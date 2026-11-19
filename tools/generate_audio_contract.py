@@ -158,6 +158,16 @@ def load_contract(path):
         raise ValueError(f"{path}: headphone admac_tx_channel breaks admac_channel_rule")
     if spk["admac_tx_channel"] != admac_channel(spk["fe_cluster"], "txa"):
         raise ValueError(f"{path}: speakers admac_tx_channel must be 4*fe_cluster + 0 (TXA)")
+    # Sense (stage 1): a capture FE of its own, a clock consumer of the speaker ports, on RXB (mca.c
+    # USE_RXB_FOR_CAPTURE) -> rx<cluster>b; its 16 x 16-bit slots fill the speaker link's BCLK.
+    sense_fe = spk["sense_fe_cluster"]
+    if sense_fe in (hp["fe_cluster"], spk["fe_cluster"]) or not 0 <= sense_fe < c["soc"]["mca_nclusters"]:
+        raise ValueError(f"{path}: speakers.sense_fe_cluster must be a cluster of its own")
+    if spk["sense_admac_rx_channel"] != admac_channel(sense_fe, "rxb"):
+        raise ValueError(f"{path}: speakers.sense_admac_rx_channel must be 4*sense_fe_cluster + 3 (RXB)")
+    if spk["sense_slots"] * spk["sense_slot_width"] != spk["bclk_ratio"] or spk["sense_slot_width"] != 16 \
+            or not spk.get("sense_source"):
+        raise ValueError(f"{path}: sense slots x 16-bit width must fill the speaker BCLK ratio (with sense_source)")
     prot = spk["protection"]
     if len(prot["speakers"]) != len(spk["amps"]):
         raise ValueError(f"{path}: one protection entry per amplifier")
@@ -300,7 +310,10 @@ def render_c(contracts):
                 f"    0x{_int(c['dma']['window_bytes']):x}u,",
                 f"    {{{c['dma']['dart_stream']}u, 0x{_int(c['dma']['iova_base']):x}ull, "
                 f"0x{_int(c['dma']['guest_ram_identity_base']):x}ull, 0x{_int(c['dma']['guest_ram_identity_end']):x}ull, "
-                f"0x{_int(c['dma']['alias_pa']):x}ull, 0x{_int(c['dma']['alias_size']):x}ull}},", "};", ""]
+                f"0x{_int(c['dma']['alias_pa']):x}ull, 0x{_int(c['dma']['alias_size']):x}ull}},",
+                f"    {{1u, {spk['sense_fe_cluster']}u, 0x{_port_mask(spk['ports']):x}u, 0u, "
+                f"{spk['sense_admac_rx_channel']}u, {spk['sense_slots']}u, {spk['sense_slot_width']}u, "
+                f"{spk['bclk_ratio']}u, {hp['max_bclk_hz']}u}}, /* sense */", "};", ""]
     names = ", ".join(f"&g_machine_{c['machine_id']}" for c in contracts)
     out += [f"const struct aa_machine *const g_aa_machines[] = {{{names}}};",
             f"const uint32_t g_aa_machine_count = {len(contracts)}u;", ""]

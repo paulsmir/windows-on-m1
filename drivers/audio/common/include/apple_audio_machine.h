@@ -135,6 +135,9 @@ struct aa_machine {
     uint8_t speakers_enabled;
     uint32_t dma_window_bytes;
     struct aa_dma_desc dma;
+    /* Speaker V/I sense capture (stage 1, diagnostic): its own FE cluster as a clock consumer of the
+     * speaker ports (be_port_mask), RXB -> admac_rx_channel (4 x cluster + 3), 16 x 16-bit slots. */
+    struct aa_link_desc sense;
 };
 
 /* Generated table. */

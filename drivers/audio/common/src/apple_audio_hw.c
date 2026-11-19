@@ -185,6 +185,18 @@ static int AaTxAllowed(const struct aa_link_config *link)
     return AaMcaLinkValid(link) && !(AaMcaLinkPorts(link) & link->forbidden_port_mask);
 }
 
+/* Provider plans (the FE drives the port clocks: headphones, speakers) refuse a consumer link, and the
+ * consumer (sense) plans refuse a provider link: no port, NCO or FE clock write can come from a sense link. */
+static int AaProviderAllowed(const struct aa_link_config *link)
+{
+    return AaTxAllowed(link) && !link->consumer;
+}
+
+static int AaConsumerAllowed(const struct aa_link_config *link)
+{
+    return AaTxAllowed(link) && link->consumer == 1u;
+}
+
 static uint32_t AaWidthBits(uint32_t slot_width)
 {
     switch (slot_width) {
@@ -204,7 +216,7 @@ int AaMcaPlanTxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     if (!plan)
         return -1;
     plan->count = 0;
-    if (!AaTxAllowed(link) || AaNcoCompute(link->nco_fin_hz, AaMcaNcoRate(link), &nco))
+    if (!AaProviderAllowed(link) || AaNcoCompute(link->nco_fin_hz, AaMcaNcoRate(link), &nco))
         return -1;
     c = link->fe_cluster;
     ports = AaMcaLinkPorts(link);
@@ -271,7 +283,7 @@ int AaMcaPlanClocksOn(const struct aa_link_config *link, struct aa_plan *plan)
     if (!plan)
         return -1;
     plan->count = 0;
-    if (!AaTxAllowed(link))
+    if (!AaProviderAllowed(link))
         return -1;
     c = link->fe_cluster;
     r |= NCO_M(link->nco_channel, AA_NCO_REG_CTRL, AA_NCO_CTRL_ENABLE, AA_NCO_CTRL_ENABLE);
@@ -289,7 +301,7 @@ int AaMcaPlanTxArm(const struct aa_link_config *link, struct aa_plan *plan)
     if (!plan)
         return -1;
     plan->count = 0;
-    if (!AaTxAllowed(link))
+    if (!AaProviderAllowed(link))
         return -1;
     c = link->fe_cluster;
     conf = AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF;
@@ -310,7 +322,7 @@ int AaMcaPlanTxRun(const struct aa_link_config *link, struct aa_plan *plan)
     if (!plan)
         return -1;
     plan->count = 0;
-    if (!AaTxAllowed(link))
+    if (!AaProviderAllowed(link))
         return -1;
     return CL_M(link->fe_cluster, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS,
                 AA_MCA_SERDES_EN | AA_MCA_SERDES_RST, AA_MCA_SERDES_EN);
@@ -321,7 +333,7 @@ int AaMcaPlanTxStop(const struct aa_link_config *link, struct aa_plan *plan)
     if (!plan)
         return -1;
     plan->count = 0;
-    if (!AaTxAllowed(link))
+    if (!AaProviderAllowed(link))
         return -1;
     return CL_M(link->fe_cluster, AA_MCA_TX_OFF + AA_MCA_SERDES_STATUS, AA_MCA_SERDES_EN, 0);
 }
@@ -334,7 +346,7 @@ int AaMcaPlanTxShutdown(const struct aa_link_config *link, struct aa_plan *plan)
     if (!plan)
         return -1;
     plan->count = 0;
-    if (!AaTxAllowed(link))
+    if (!AaProviderAllowed(link))
         return -1;
     c = link->fe_cluster;
     ports = AaMcaLinkPorts(link);
@@ -511,6 +523,7 @@ uint32_t AaRtAdmacCarveoutBlock(enum aa_rt_dir dir)
     case AA_RT_RENDER: return 0u;  /* TX SRAM block 0 */
     case AA_RT_CAPTURE: return 0u; /* RX SRAM block 0 */
     case AA_RT_SPEAKER: return 1u; /* TX SRAM block 1 */
+    case AA_RT_SENSE: return 1u;   /* RX SRAM block 1 (sense stage 1) */
     default: return 0xffffffffu;
     }
 }
@@ -559,7 +572,8 @@ int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, u
 {
     uint32_t slot = AaRtSlotBytes(window_bytes);
 
-    if (!offset || !slot || (uint32_t)dir >= AA_RT_DIRS || packet >= AA_RT_RING_PACKETS)
+    /* AA_RT_SENSE (= AA_RT_DIRS): the two slots after the speaker's (sense stage 1). */
+    if (!offset || !slot || (uint32_t)dir > AA_RT_SENSE || packet >= AA_RT_RING_PACKETS)
         return -1;
     *offset = (uint64_t)((uint32_t)dir * AA_RT_RING_PACKETS + packet) * slot;
     return 0;
@@ -689,7 +703,7 @@ int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan
     if (!plan)
         return -1;
     plan->count = 0;
-    if (!AaTxAllowed(link))
+    if (!AaProviderAllowed(link))
         return -1;
     c = link->fe_cluster;
     ports = AaMcaLinkPorts(link);
@@ -714,6 +728,71 @@ int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan
               (pad << AA_MCA_DMA_ADAPTER_TX_LSB_PAD_SHIFT) | (pad << AA_MCA_DMA_ADAPTER_RX_MSB_PAD_SHIFT);
     r |= SW_W(c, c * AA_MCA_SWITCH_STRIDE + 0x4000u, adapter);
     return r ? -1 : 0;
+}
+
+/* ------------------------------------------------------- MCA sense (consumer) -- */
+
+int AaMcaPlanSenseConfigure(const struct aa_link_config *link, struct aa_plan *plan)
+{
+    uint32_t c, conf, conf_mask, adapter, pad;
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaConsumerAllowed(link))
+        return -1;
+    c = link->fe_cluster;
+    /* mca_fe_set_fmt: I2S + IB_IF -> no BCLK_POL, bit start 1 (TXA and RX, as Linux writes both). */
+    r |= CL_M(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_CONF, AA_MCA_CONF_BCLK_POL, 0);
+    r |= CL_M(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF, AA_MCA_CONF_BCLK_POL, 0);
+    r |= CL_W(c, AA_MCA_TX_OFF + AA_MCA_TX_SERDES_BITSTART, 1);
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_BITSTART, 1);
+    /* mca_fe_hw_params (capture): mca_configure_serdes on RXB, then DMA adapter B. */
+    conf_mask = AA_MCA_CONF_WIDTH_MASK | AA_MCA_CONF_NCHANS_MASK | AA_MCA_CONF_SYNC_SEL_MASK |
+                AA_MCA_CONF_UNK1 | AA_MCA_CONF_UNK2 | AA_MCA_CONF_UNK3 | AA_MCA_CONF_NO_DATA_FEEDBACK;
+    conf = (uint32_t)(link->slots - 1u) | AaWidthBits(link->slot_width) |
+           ((c + 1u) << AA_MCA_CONF_SYNC_SEL_SHIFT) | AA_MCA_CONF_UNK1 | AA_MCA_CONF_UNK2 |
+           AA_MCA_CONF_NO_DATA_FEEDBACK;
+    r |= CL_M(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_CONF, conf_mask, conf);
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 0x0u, 0xffffffffu);
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_SLOTMASK + 0x4u, ~AaCropMask(link->slot_mask, link->channels));
+    r |= CL_W(c, AA_MCA_RX_OFF + AA_MCA_RX_SERDES_PORT, AaMcaLinkPorts(link));
+    pad = 32u - link->sample_width;
+    adapter = ((uint32_t)link->channels << AA_MCA_DMA_ADAPTER_NCHANS_SHIFT) |
+              (2u << AA_MCA_DMA_ADAPTER_TX_NCHANS_SHIFT) | (2u << AA_MCA_DMA_ADAPTER_RX_NCHANS_SHIFT) |
+              (pad << AA_MCA_DMA_ADAPTER_TX_LSB_PAD_SHIFT) | (pad << AA_MCA_DMA_ADAPTER_RX_MSB_PAD_SHIFT);
+    r |= SW_W(c, c * AA_MCA_SWITCH_STRIDE + 0x4000u, adapter); /* REG_DMA_ADAPTER_B */
+    /* !mca_fe_clocks_in_use (no port is driven by this FE): FSYNC periods and the MCLK divider.  Linux also
+     * sets the cluster's NCO rate here; this plan does not - a consumer never enables its NCO channel. */
+    r |= CL_W(c, AA_MCA_REG_SYNCGEN_HI_PERIOD, (link->bclk_ratio / 2u) - 1u);
+    r |= CL_W(c, AA_MCA_REG_SYNCGEN_LO_PERIOD, ((link->bclk_ratio + 1u) / 2u) - 1u);
+    r |= CL_W(c, AA_MCA_REG_MCLK_CONF, AA_MCA_MCLK_CONF_DIV1);
+    return r ? -1 : 0;
+}
+
+int AaMcaPlanSenseClocksOn(const struct aa_link_config *link, struct aa_plan *plan)
+{
+    int r = 0;
+
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaConsumerAllowed(link))
+        return -1;
+    r |= CL_W(link->fe_cluster, AA_MCA_REG_SYNCGEN_MCLK_SEL, link->be_port + 6u + 1u); /* the port's pins */
+    r |= CL_M(link->fe_cluster, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, AA_MCA_SYNCGEN_EN);
+    return r ? -1 : 0;
+}
+
+int AaMcaPlanSenseClocksOff(const struct aa_link_config *link, struct aa_plan *plan)
+{
+    if (!plan)
+        return -1;
+    plan->count = 0;
+    if (!AaConsumerAllowed(link))
+        return -1;
+    return CL_M(link->fe_cluster, AA_MCA_REG_SYNCGEN_STATUS, AA_MCA_SYNCGEN_EN, 0);
 }
 
 int AaMcaPlanRxArm(const struct aa_link_config *link, struct aa_plan *plan)

@@ -37,6 +37,17 @@ int AaMachineSpeakerLink(const struct aa_machine *m, uint32_t sample_rate, const
  * start).  For a speaker FE on cluster 1 the SoC rule gives 4 = 4 x cluster + 0 (DT dma-names tx1a). */
 int AaMachineSpeakerAdmacChannel(const struct aa_machine *m, uint32_t *ch);
 
+/* Sense capture (stage 1, diagnostic): the consumer link of the machine's sense FE on the speaker ports
+ * (link->consumer = 1, 16 x 16-bit slots, 4 channels), built only for the speaker model's current SENSE_START
+ * or SENSE_STOP - the same key as the speaker link.  Every provider plan refuses it (no port, NCO or FE
+ * clock write); its forbidden port is the jack's.  -1 for a machine without sense, another rate or action. */
+int AaMachineSenseLink(const struct aa_machine *m, uint32_t sample_rate, const struct aa_spk_model *model,
+                       struct aa_spk_act a, struct aa_link_config *out);
+
+/* The sense RX ADMAC channel: 0 and *ch when it is the RXB channel of the sense FE (4 x cluster + 3, an odd
+ * channel) that no other direction uses; -1 otherwise.  E.g. a sense FE on cluster 2: 11 = rx2b. */
+int AaMachineSenseAdmacChannel(const struct aa_machine *m, uint32_t *ch);
+
 #ifdef __cplusplus
 }
 #endif

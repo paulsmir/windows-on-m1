@@ -189,6 +189,10 @@ struct aa_link_config {
                              * Headphones: the one jack port.  Speakers (Asahi macaudio, the DT "Speakers" link:
                              * cpu = mca 0, mca 1): ports 0 and 1, both fed by the one FE (mca_be_startup). */
     uint32_t max_bclk_hz;   /* codec/amp bit-clock ceiling */
+    uint8_t consumer;       /* 1: the FE takes BCLK/FSYNC from be_port's pins (Linux mca.c consumer FE: no port
+                             * register, no NCO, no FE clock output) - only the AaMcaPlanSense* plans and the
+                             * shared RX arm/run/stop accept it; every provider plan refuses it, and the sense
+                             * plans refuse a provider link.  0 for the headphone and speaker links. */
 };
 
 int AaMcaLinkValid(const struct aa_link_config *link);
@@ -214,6 +218,21 @@ int AaMcaPlanRxConfigure(const struct aa_link_config *link, struct aa_plan *plan
 int AaMcaPlanRxArm(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanRxRun(const struct aa_link_config *link, struct aa_plan *plan);
 int AaMcaPlanRxStop(const struct aa_link_config *link, struct aa_plan *plan);
+
+/*
+ * Speaker V/I sense capture (stage 1, SENSE_CAPTURE_STAGE0.md section 0): a consumer link (link->consumer)
+ * whose FE cluster records the amps' sense slots from the speaker link's port pins.  Linux mca.c consumer
+ * path: no port register (mca_be_startup / mca_be_prepare return early for a non-provider FE).
+ *   Configure: mca_fe_set_fmt (I2S, IB_IF: BCLK_POL clear, bit start 1 on TXA and RXB) + mca_fe_hw_params for
+ *              capture (RXB SERDES format with SYNC_SEL = cluster + 1, slot masks, RX_SERDES_PORT = the link's
+ *              ports, DMA adapter B, FSYNC periods, MCLK divider; no NCO rate - its channel is never enabled).
+ *   ClocksOn:  mca_fe_prepare (consumer): SYNCGEN_MCLK_SEL = first port + 7, SYNCGEN_EN.
+ *   ClocksOff: mca_fe_hw_free (consumer): SYNCGEN_EN off.
+ * Arm / run / stop are the shared RX plans above (the FE's RXB).
+ */
+int AaMcaPlanSenseConfigure(const struct aa_link_config *link, struct aa_plan *plan);
+int AaMcaPlanSenseClocksOn(const struct aa_link_config *link, struct aa_plan *plan);
+int AaMcaPlanSenseClocksOff(const struct aa_link_config *link, struct aa_plan *plan);
 
 /* ------------------------------------------------------------------------
  * Apple GPIO pin registers (one 32-bit word per pin at base + 4*pin).
@@ -302,7 +321,15 @@ int AaAdmacDescriptor(uint64_t iova, uint32_t len, uint32_t words[4]);
 #define AA_SPK_RATE 48000u
 #define AA_RT_DIRS 3u
 #define AA_RT_HP_DIRS 2u /* directions of the headphone link: the window split (slot size) */
-enum aa_rt_dir { AA_RT_RENDER = 0, AA_RT_CAPTURE = 1, AA_RT_SPEAKER = 2 };
+enum aa_rt_dir { AA_RT_RENDER = 0, AA_RT_CAPTURE = 1, AA_RT_SPEAKER = 2, AA_RT_SENSE = 3 };
+/* AA_RT_SENSE is not an RT direction (no ACX stream, not counted in AA_RT_DIRS): the speaker V/I sense capture
+ * (stage 1, diagnostic) has its own two DMA chunks of AA_SENSE_CHUNK_FRAMES frames of 4 x 16-bit samples
+ * (L I, L V, R I, R V), one per IOVA slot after the speaker's (AaRtIovaOffset), RX SRAM block 1. */
+#define AA_SENSE_CHANNELS 4u
+#define AA_SENSE_SAMPLE_BYTES 2u
+#define AA_SENSE_FRAME_BYTES (AA_SENSE_CHANNELS * AA_SENSE_SAMPLE_BYTES)
+#define AA_SENSE_CHUNK_FRAMES 2400u /* 50 ms at 48 kHz: 50 periods of 1 kHz */
+#define AA_SENSE_CHUNK_BYTES (AA_SENSE_CHUNK_FRAMES * AA_SENSE_FRAME_BYTES)
 /* ADMAC SRAM carve-out block of a direction's channel (Linux apple-admac.c admac_alloc_sram_carveout:
  * TX and RX have separate SRAMs of 2 KiB blocks, one block per channel).  Headphone TX and capture RX
  * keep block 0 of their SRAM (hardware-proven); the speaker TX channel takes TX block 1.  0xffffffff for

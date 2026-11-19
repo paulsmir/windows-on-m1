@@ -95,7 +95,7 @@ static void TestRtSlots(void)
                         CHECK(off[d][p] + AaRtSlotBytes(win) <= off[e][q] ||
                               off[e][q] + AaRtSlotBytes(win) <= off[d][p]);
         }
-    CHECK(AaRtIovaOffset((enum aa_rt_dir)3, 0u, win, &off[0][0]) != 0);
+    CHECK(AaRtIovaOffset((enum aa_rt_dir)(AA_RT_SENSE + 1), 0u, win, &off[0][0]) != 0); /* 3 = sense: apple_audio_sense_test.c */
     CHECK(AaRtIovaOffset(AA_RT_SPEAKER, 2u, win, &off[0][0]) != 0);
     /* Packet validation is per slot, the same for every direction. */
     CHECK(AaRtPacketValid(3840u, AA_HP_FRAME_BYTES, win) && !AaRtPacketValid(0x40008u, AA_HP_FRAME_BYTES, win));
@@ -111,7 +111,7 @@ static void TestCarveout(void)
     CHECK(AaRtAdmacCarveoutBlock(AA_RT_RENDER) == 0u);
     CHECK(AaRtAdmacCarveoutBlock(AA_RT_CAPTURE) == 0u);
     CHECK(AaRtAdmacCarveoutBlock(AA_RT_SPEAKER) == 1u);
-    CHECK(AaRtAdmacCarveoutBlock((enum aa_rt_dir)3) == 0xffffffffu);
+    CHECK(AaRtAdmacCarveoutBlock((enum aa_rt_dir)(AA_RT_SENSE + 1)) == 0xffffffffu); /* sense: RX block 1 */
     CHECK(AaAdmacPlanChannelSetup(4u, AA_HP_CONTAINER_BYTES, AA_HP_CHANNELS, 1u, 0x1000u, &plan) == 0);
     op = Find(&plan, AA_BLOCK_ADMAC, 0, AA_ADMAC_REG_CARVEOUT(4u), 0);
     CHECK(op && op->value == 0x08000800u && AA_ADMAC_REG_CARVEOUT(4u) == 0x8850u);

@@ -1318,7 +1318,8 @@ static void TestRtRing(void)
                 CHECK(off + 0x40000u <= (uint64_t)q * 0x40000u);
         }
     CHECK(AaRtIovaOffset(AA_RT_CAPTURE, 2u, win, &off) != 0);
-    CHECK(AaRtIovaOffset((enum aa_rt_dir)AA_RT_DIRS, 0u, win, &off) != 0); /* speaker = 2: apple_audio_spk_stream_test.c */
+    CHECK(AaRtIovaOffset((enum aa_rt_dir)(AA_RT_SENSE + 1), 0u, win, &off) != 0); /* speaker = 2: apple_audio_spk_stream_test.c,
+                                                                                 * sense = 3: apple_audio_sense_test.c */
 
     /* Packet size: 10 ms at 48 kHz stereo 32-bit = 3840 B (not a 16 KiB multiple). */
     CHECK(AaRtPacketValid(3840u, fb, win));
