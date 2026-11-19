@@ -419,6 +419,24 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("int SsAmpBusPowered(const struct ss_ctx *ss);",
                       (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_supervisor.h").read_text())
 
+    def test_amp_read_back_in_the_stream_path(self):
+        # C3 / F1 (first-sound review): the glue reads the amps back in the stream path through the supervisor:
+        # before an action (latched baseline before ACTIVE, the stop read before SHUTDOWN), after it (ACTIVE),
+        # and from the protection timer at most once a second; each read-back publishes SpkAmpRcpt (registers,
+        # latched bits, model state), which the decoder prints.
+        glue = re.sub(r"/\*.*?\*/", "", SPEAKER_GLUE.read_text(), flags=re.S)
+        drain = glue[glue.index("static VOID DrainLocked"):glue.index("static VOID SubmitLocked")]
+        self.assertLess(drain.index("SsReadBackBefore(&Ctx->Spk, AmpBus(Ctx), a, now)"), drain.index("Execute(Ctx, a, now)"))
+        self.assertLess(drain.index("SsActionDone("), drain.index("SsReadBackAfter(&Ctx->Spk, AmpBus(Ctx), a, now)"))
+        timer = glue[glue.index("VOID AaSpeakerTimer"):glue.index("NTSTATUS AaSpeakerCreate")]
+        self.assertIn("SsReadBackTick(&ctx->Spk, AmpBus(ctx), now)", timer)
+        self.assertLess(timer.index("WdfWaitLockAcquire(ctx->SpkLock, NULL);"), timer.index("SsReadBackTick("))
+        self.assertIn('L"SpkAmpRcpt"', glue)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        self.assertIn("$p.SpkAmpRcpt", ps)
+        for word in ("SpkAmpRcpt v", "PLAY_CFG2", "PLAY_CFG0", "PWR_CTRL", "LAT_INT0", "LAT_INT1", "model sdz="):
+            self.assertIn(word, ps)
+
     def test_b3_runs_under_the_speaker_lock(self):
         # F-B3 (review track A item 4): B3 runs with SpkLock held, so no timer tick, sense block or model event
         # can drive SDZ or the amps in the middle of it (a mutant without the lock survived every suite).

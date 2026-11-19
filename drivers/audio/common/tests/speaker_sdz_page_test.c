@@ -813,6 +813,7 @@ struct bus {
     int nak_amp, nak_reg;   /* this amp/register NAKs (-1: any) while nak_count > 0 */
     unsigned nak_count;
     unsigned writes, naks;
+    unsigned read_naks; /* C3: the next n reads fail */
 };
 static struct bus g_bus;
 
@@ -844,6 +845,10 @@ static int BusRead(void *ctx, uint32_t amp, uint32_t reg, uint32_t *value)
     g_bus_calls++;
     if (!BusPowered() || amp > 1u || reg > 255u)
         return -1;
+    if (b->read_naks) {
+        b->read_naks--;
+        return -1;
+    }
     *value = b->reg[amp][reg];
     return 0;
 }
@@ -926,10 +931,13 @@ static unsigned Drain(struct ss_ctx *ss, uint64_t now, struct aa_spk_act *log, i
     struct aa_spk_act a;
     unsigned n = 0;
     while ((a = AaSpkNext(&ss->model)).kind != AA_SA_NONE && n < 64u) {
+        if (SsReadBackBefore(ss, &g_amp_bus, a, now))
+            continue; /* the glue: a read-back that changed the model (fault, SDZ lost) re-plans */
         if (log)
             log[n] = a;
         n++;
         Exec(ss, a, now, amp_writes);
+        (void)SsReadBackAfter(ss, &g_amp_bus, a, now);
     }
     return n;
 }
@@ -1570,6 +1578,92 @@ static void TestPauseRunCycles(void)
     CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
 }
 
+/* C3 / F1 (first-sound review): the amps are read back in the stream path - the latched-interrupt
+ * baseline before ACTIVE, every listed register after ACTIVE, at most once a second while ACTIVE (the
+ * protection timer), and before the shutdown at a stop - and the model state goes with it into the
+ * receipt.  A latched fault the reference names (OCE, OTE, VBAT OV/UV, brownout), or any latched bit that
+ * was not there before ACTIVE (the reference names no clock-error bit, so a new unnamed bit fails closed),
+ * is a protection fault: SDZ low first.  A read NAK with the grant intact is a fault; after an m1n1 revoke
+ * it is SDZ lost and ask again. */
+static void UpLat(struct ss_ctx *ss, struct fake *f, uint32_t lat1_before)
+{
+    memset(ss, 0, sizeof(*ss));
+    memset(&g_bus, 0, sizeof(g_bus));
+    g_bus.nak_amp = g_bus.nak_reg = -1;
+    FInit(f);
+    CHECK(SsPrepare(ss, g_aa_machines[0], 1, 0, f->now) == 0);
+    CHECK(SdzpAttach(&ss->page, &g_io) == 0);
+    Submit(ss, AA_SE_D0_ENTRY, f->now);
+    Submit(ss, AA_SE_POST_IRQ, f->now);
+    Submit(ss, AA_SE_CREATE, f->now);
+    Submit(ss, AA_SE_PREPARE, f->now);
+    g_bus.reg[0][TAS2770_REG_LAT_INT1] = lat1_before;
+    Submit(ss, AA_SE_RUN, f->now);
+}
+
+static void TestAmpReadBack(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    unsigned a;
+
+    UpLat(&ss, &f, 0);
+    CHECK(ss.model.amp == AA_AMP_ACTIVE && ss.rb.version == SS_RB_VERSION && ss.rb.reads == 2u);
+    CHECK(ss.rb.last_why == SS_RB_ACTIVE && ss.rb.last_result == SS_RB_OK && ss.rb.read_fail == 0u);
+    for (a = 0; a < 2u; a++) {
+        CHECK(ss.rb.amp[a][SS_RB_DVC] == TAS2770_DVC_LOCK_FLOOR);       /* ACTIVE at the floor */
+        CHECK(ss.rb.amp[a][SS_RB_GAIN] == 10u && ss.rb.amp[a][SS_RB_MODE] == TAS2770_PWR_CTRL_ACTIVE);
+        CHECK(ss.rb.amp[a][SS_RB_LAT0] == 0u && ss.rb.amp[a][SS_RB_LAT1] == 0u && ss.rb.base_lat[a][1] == 0u);
+    }
+    CHECK((ss.rb.model & SS_RB_M_SDZ) && SS_RB_M_AMP(ss.rb.model) == AA_AMP_ACTIVE &&
+          SS_RB_M_DVC(ss.rb.model) == HELD_AFTER_ACTIVE && ss.rb.held_dvc == CODE_AFTER_ACTIVE);
+    /* periodic: not within the second, then the held volume */
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && ss.rb.reads == 2u);
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && ss.rb.reads == 3u && ss.rb.last_why == SS_RB_PERIODIC);
+    CHECK(ss.rb.amp[0][SS_RB_DVC] == CODE_AFTER_ACTIVE && ss.rb.amp[1][SS_RB_DVC] == CODE_AFTER_ACTIVE);
+    /* a latched over-current on amp 1: protection fault, SDZ low first */
+    g_bus.reg[1][TAS2770_REG_LAT_INT0] = 0x02u;
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1);
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW && ss.rb.faults == 1u && ss.rb.amp[1][SS_RB_LAT0] == 0x02u);
+    CHECK(ss.prot.state == SP_STATE_FAULT);
+    /* an unnamed bit latching after ACTIVE: fault (fail closed) */
+    UpLat(&ss, &f, 0);
+    g_bus.reg[0][TAS2770_REG_LAT_INT1] = 0x80u;
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.unnamed_new == 1u);
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(ss.model.fault && !ss.model.sdz);
+    /* the same bit already latched before ACTIVE: recorded in the baseline, no fault */
+    UpLat(&ss, &f, 0x80u);
+    CHECK(ss.model.amp == AA_AMP_ACTIVE && ss.rb.base_lat[0][1] == 0x80u && !ss.model.fault);
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 0 && !ss.model.fault && ss.rb.unnamed_new == 0u);
+    /* stop: read before the shutdown */
+    f.now += SDZP_MS(10);
+    (void)SsElapse(&ss, f.now);
+    Submit(&ss, AA_SE_PAUSE, f.now);
+    CHECK(ss.rb.last_why == SS_RB_STOP && ss.rb.amp[0][SS_RB_MODE] == TAS2770_PWR_CTRL_ACTIVE && !ss.model.sdz);
+    /* a read NAK with the grant intact: fault */
+    UpLat(&ss, &f, 0);
+    g_bus.read_naks = 1;
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.read_fail == 1u && ss.rb.last_result == SS_RB_IO);
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(ss.model.fault && !ss.model.sdz);
+    /* m1n1 revoked meanwhile: the read fails, SDZ lost, ask again - no fault */
+    UpLat(&ss, &f, 0);
+    FRevoke(&f, SDZP_R_LINK_OFF);
+    f.now += SDZP_MS(1000);
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.last_result == SS_RB_REVOKED);
+    (void)Drain(&ss, f.now, NULL, NULL);
+    CHECK(!ss.model.fault && !ss.model.sdz && ss.model.sdz_denied && f.state == SDZP_LOW);
+    /* nothing is read without a grant */
+    CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now + SDZP_MS(5000)) == 0 && ss.rb.last_result == SS_RB_REVOKED);
+}
+
 /* Guard round 5: DROP is honoured even when malformed (BAD_OPCODE).  A DROP answered BAD_OPCODE with our
  * sequence and the page LOW is verified (counted apart); BAD_OPCODE with the page not LOW is a failed drop. */
 static void TestDropBadOpcode(void)
@@ -1638,6 +1732,7 @@ int main(void)
     TestCtrlResendAndLostDrop();
     TestDropBadOpcode();
     TestPauseRunCycles();
+    TestAmpReadBack();
     TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
