@@ -288,3 +288,18 @@ A5 only on span evidence. B1 is a project; its first two steps are offline and d
 - (b) ACCEPTED as hysteresis: after aged reclaim the pool keeps at most ADMISSION_POOL_SPARE_SLABS (one) empty 2 MiB
   slab above promise + reserve. Pressure reclaim keeps none. The strict test became the pin "at most one spare slab".
 - Decision table for D1..D7: `GPU-OOM-DECISIONS-TABLE.md`.
+
+## 7. D1 as decided (architect, 2026-11-19) and its stated limit
+
+- Mapped path (SM5.1 DXBC, DXIL; PSO binding map active): `ResolveMappedRoot` resolves only root parameters a
+  shader binding matches, so a stale VA on an unreferenced parameter is already ignored. Accepted as conforming;
+  a reason 6 there stays a refusal (now E_INVALIDARG, D2).
+- Identity path (SM5.0 DXBC): every visible root CBV/SRV/UAV/table with a non-zero VA is resolved. No per-PSO
+  declared-register mask is built until one U9 reading shows reason 6 there for a parameter no stage declares.
+- U9 receipt `measure-d3d12-root-unresolved` {0 draw | 1 dispatch, stage, root parameter (~0 none), parameter
+  type, VA low, VA high, path 0 identity / 1 mapped / 2 indexed draw without index buffer, declared 1/0/2 unknown}.
+  On the identity path "declared" comes from parsing the PSO's stored SM5.0 tokens with the DXBC parser on the
+  refusal path only (no new PSO state).
+- STATED LIMIT of the rule: "referenced" means DECLARED by a stage (dcl_* / DXIL resource), not proven read on a
+  live path. FXC/DXC drop unused resources, so declared approximates used; a declared-but-unread resource with a
+  stale VA is still refused.
