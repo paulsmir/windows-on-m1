@@ -16,6 +16,10 @@ SPEAKER_GLUE = WIN / "src" / "speaker.c"
 FLAG_BLOCK = re.compile(r"#ifdef AA_SPEAKER_PROTECTION\n.*?#endif[^\n]*\n", re.S)
 
 
+def _src(name):
+    return (WIN / "src" / name).read_text()
+
+
 def without_speaker_blocks(text):
     """Default-build view of a source: the flag-guarded blocks removed (nested #if blocks inside
     a flag block belong to it)."""
@@ -1453,7 +1457,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             return b[:b.index(end)]
 
         nc = lambda t: re.sub(r"/\*.*?\*/", "", t, flags=re.S)
-        sense = self._src("speaker_sense.c")
+        sense = _src("speaker_sense.c")
         code = nc(sense).strip()
         self.assertTrue(code.startswith('#include "apple_audio_device.h"\n\n#ifdef AA_SPEAKER_PROTECTION'))
         self.assertTrue(code.endswith("#endif"))
@@ -1466,7 +1470,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             self.assertNotIn("SsSenseBlock(", nc(src.read_text()), src.name)
             self.assertNotIn("AA_SE_SENSE_FRESH", nc(src.read_text()), src.name)
         # SENSE_START: the model's own link, then the start; SENSE_STOP: the stop (no NOT_SUPPORTED any more)
-        ss = nc(self._src("speaker_stream.c"))
+        ss = nc(_src("speaker_stream.c"))
         link = body(ss, "NTSTATUS AaSpeakerLinkAction(")
         st = case(link, "case AA_SA_SENSE_START:")
         self.assertNotIn("STATUS_NOT_SUPPORTED", st)
@@ -1481,7 +1485,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             self.assertLess(gate, start.index(later), later)
         self.assertIn("if (facts == SDZP_DROPPED || !(facts & SDZP_FACT_PLATFORM)) {", start)
         self.assertIn("Ctx->SenseRcpt.facts = facts;", start)
-        spk = nc(self._src("speaker.c"))
+        spk = nc(_src("speaker.c"))
         gf = body(spk, "ULONG AaSpeakerGuardFacts(")
         self.assertLess(gf.index("PageRead(Ctx, SDZP_REG_ID) != SDZP_ID_VALUE"), gf.index("PageRead(Ctx, SDZP_REG_FACTS)"))
         # the mapped check and the channel start in one StreamLock section
@@ -1502,14 +1506,14 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # the device model owns the buffers (speaker direction); UNMAP stops a running capture before the PTEs go
         un = body(s, "VOID AaSenseUnmap(")
         self.assertLess(un.index("SenseStopLocked(Ctx);"), un.index("AaDmaUnmap(Ctx, &Ctx->SenseBuf[i], Invalidate);"))
-        hp = nc(self._src("headphone.c"))
+        hp = nc(_src("headphone.c"))
         ex = body(hp, "static NTSTATUS Execute(")
         for word in ("AaSenseAllocate(Ctx);", "AaSenseFree(Ctx);", "AaSenseMap(Ctx);", "AaSenseUnmap(Ctx, mmio);"):
             self.assertIn(word, ex)
             self.assertIn("dir == AA_RT_SPEAKER", ex[max(0, ex.index(word) - 160):ex.index(word)], word)
-        self.assertIn("AaSenseDartFreed(Ctx);", body(nc(self._src("dart.c")), "VOID AaDartFreeTables("))
+        self.assertIn("AaSenseDartFreed(Ctx);", body(nc(_src("dart.c")), "VOID AaDartFreeTables("))
         # one interrupt line: the ISR acknowledges channel 11, the DPC drains it under StreamLock
-        ad = nc(self._src("admac.c"))
+        ad = nc(_src("admac.c"))
         self.assertIn("mine |= AaSenseIsrAck(ctx);", body(ad, "BOOLEAN AaAdmacIsr("))
         dpc = body(ad, "VOID AaAdmacDpc(")
         self.assertLess(dpc.index("WdfSpinLockAcquire(ctx->StreamLock);"), dpc.index("AaSenseDpc(ctx);"))
@@ -1526,7 +1530,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # Run-order change (architect, after EXP2774): the 32-register TDM/format snapshot after the amp init (and the
         # floor write that follows the release), immediately before FSM_START executes; the 5-register protective
         # read before ACTIVE stays where it is.
-        spk = re.sub(r"/\*.*?\*/", "", self._src("speaker.c"), flags=re.S)
+        spk = re.sub(r"/\*.*?\*/", "", _src("speaker.c"), flags=re.S)
         dl = spk[spk.index("static VOID DrainLocked("):]
         dl = dl[:dl.index("\n}\n")]
         self.assertLess(dl.index("SsReadBackBefore(&Ctx->Spk, AmpBus(Ctx), a, now)"),
