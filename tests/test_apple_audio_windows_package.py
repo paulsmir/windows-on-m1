@@ -1235,6 +1235,17 @@ class AppleAudioSpeakerStreamTests(unittest.TestCase):
         self.assertLess(unmap.index("KeMemoryBarrier();"), unmap.index("AaDartPlanInvalidate("))
         self.assertIn("Buffer->Mapped = FALSE;", unmap)
 
+    def test_speaker_tx_run_under_the_stream_lock(self):
+        # First-sound review F5: the device model's revoke (StreamLock) could run between the channel start and the
+        # TX run and stop the channel, then TX run set the SERDES enable again.  The TX run now happens inside the
+        # same StreamLock section as the channel start, only when the start left the stream Running.
+        ss = re.sub(r"/\*.*?\*/", "", self._src("speaker_stream.c"), flags=re.S)
+        start = ss[ss.index("case AA_SA_FSM_START:"):ss.index("case AA_SA_FSM_STOP:")]
+        locked = start[start.index("WdfSpinLockAcquire(Ctx->StreamLock);"):start.index("WdfSpinLockRelease(Ctx->StreamLock);")]
+        self.assertIn("AaMcaPlanTxRun(&l, &plan)", locked)
+        self.assertLess(locked.index("status = AaAdmacStart(Ctx, s);"), locked.index("AaMcaPlanTxRun(&l, &plan)"))
+        self.assertEqual(start.count("AaMcaPlanTxRun("), 1)
+
     def test_speaker_volume_range_and_circuit_receipt(self):
         # First-sound review F6: the element's Minimum is exactly -96 dB in KS units (not -9600 x 655 = -95.95 dB),
         # Maximum is the stage ceiling, at least one 0.5 dB step above Minimum in every build (the floor build had
