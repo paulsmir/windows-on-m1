@@ -195,6 +195,40 @@ int bcm_rsn_gmgmt_ok(const uint8_t *ie, size_t len)
     return ie[off] == 0x00u && ie[off + 1] == 0x0fu && ie[off + 2] == 0xacu && ie[off + 3] == 6u ? 1 : 0;
 }
 
+uint32_t bcm_rsn_akm_mask(const uint8_t *ie, size_t len)
+{
+    size_t off, end, cnt, i;
+    uint32_t m = 0;
+    if (!ie || len < 2u || ie[0] != 0x30u || (size_t)ie[1] + 2u > len)
+        return 0;
+    end = (size_t)ie[1] + 2u;
+    off = 2u + 2u + 4u;                       /* version, group cipher */
+    if (off + 2u > end)
+        return 0;
+    cnt = (size_t)ie[off] | (size_t)ie[off + 1] << 8;
+    off += 2u + 4u * cnt;                     /* pairwise list */
+    if (off + 2u > end)
+        return 0;
+    cnt = (size_t)ie[off] | (size_t)ie[off + 1] << 8;
+    off += 2u;
+    if (!cnt || off + 4u * cnt > end)
+        return 0;
+    for (i = 0; i < cnt; i++, off += 4u) {
+        if (ie[off] == 0x00u && ie[off + 1] == 0x0fu && ie[off + 2] == 0xacu && ie[off + 3] < 31u)
+            m |= 1u << ie[off + 3];
+        else
+            m |= 0x80000000u;
+    }
+    return m;
+}
+
+uint32_t bcm_akm_plan(uint32_t akm_mask)
+{
+    if (!akm_mask || (akm_mask & (1u << 2)))
+        return 0;
+    return 0x15u;
+}
+
 uint32_t bcm_mfp_plan(int ap_class, int host_enabled, uint32_t *fw_mfp, uint32_t *rsn_caps)
 {
     *fw_mfp = 0;

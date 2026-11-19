@@ -96,6 +96,12 @@ int bcm_rsn_gmgmt_ok(const uint8_t *ie, size_t len);
  * rsn_caps = our RSN capabilities) or the refusal 0x12 (the AP requires PMF, Windows did not
  * enable it). */
 uint32_t bcm_mfp_plan(int ap_class, int host_enabled, uint32_t *fw_mfp, uint32_t *rsn_caps);
+/* 0.1.70.3 (review): the AP's AKM suites from its RSN IE: bit n = 00-0F-AC:n (n < 31), bit 31 =
+ * any other OUI or n >= 31; 0 = no RSN IE or malformed (unknown).  bcm_akm_plan: 0 when a suite
+ * we can do (PSK, 2) is offered or the list is unknown, else the refusal 0x15 (e.g. a
+ * PSK-SHA256-only network: no firmware attempt). */
+uint32_t bcm_rsn_akm_mask(const uint8_t *ie, size_t len);
+uint32_t bcm_akm_plan(uint32_t akm_mask);
 /* MFP of an RSN IE (element id 0x30 included): 0 none, 1 capable (MFPC), 2 required (MFPR),
  * -1 malformed / truncated before the capabilities. */
 int bcm_rsn_mfp(const uint8_t *ie, size_t len);

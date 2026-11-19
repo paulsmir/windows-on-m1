@@ -30,6 +30,13 @@ extern "C" {
 #include "bcm_frame.h"
 }
 
+/* 0.1.70.3 (review): bcm_key_plan (common/bcm_join.c) takes the WDI key type as a number; pin the
+ * values it uses to the WDK header (km/dot11wificxtypes.hpp 919-922, 10.0.26100) */
+static_assert(WDI_CIPHER_KEY_TYPE_PAIRWISE_KEY == 1, "bcm_key_plan: pairwise = 1");
+static_assert(WDI_CIPHER_KEY_TYPE_GROUP_KEY == 2, "bcm_key_plan: group = 2");
+static_assert(WDI_CIPHER_KEY_TYPE_IGTK == 3, "bcm_key_plan: IGTK = 3");
+static_assert(WDI_CIPHER_KEY_TYPE_BIGTK == 4, "bcm_key_plan: BIGTK = 4 (refused)");
+
 /* Allocator hooks the WDK TLV library (WificxTLVGenParse.lib) links against: the second
  * argument is TLV_CONTEXT.AllocationContext (unused here).  Nonpaged, zeroed. */
 void * __cdecl operator new(size_t Size, size_t AllocationContext) noexcept
@@ -318,6 +325,7 @@ typedef struct WLAN_CONTEXT {
     /* 0.1.70.3 (P3 PMF): the plan's "mfp" value of the last BSS tried (0xff = refused / none yet),
      * Windows' MFPEnabled of the last connect, IGTKs installed / refused, the last IGTK fw code */
     volatile LONG MfpPlan, MfpHost, KeysIgtk, KeysIgtkRefused, IgtkFw;
+    volatile LONG ConnBssAkmMask;    /* 0.1.70.3 (review): the AP's AKM suites of the BSS tried (0 unknown) */
     bcm_idle Idle;
     volatile LONG ConnBtm, AssocExtCapBtm;   /* 0.1.19.0: Windows' connect BSSTransitionSupported (0xff unset); bit 19 of our request (0 none, 1 clear, 2 set) */
     volatile LONG ChanspecLast, ChanspecChanged, ChanspecReads;   /* 0.1.18.0: re-read after roam events / link down */
@@ -986,6 +994,7 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanConnClass", (ULONG)w->ConnClassLast);
     BcmWriteReceipt(Device, L"WlanConnBssMfp", (ULONG)w->ConnBssMfp);
     BcmWriteReceipt(Device, L"WlanMfpPlan", (ULONG)w->MfpPlan);                    /* 0.1.70.3 */
+    BcmWriteReceipt(Device, L"WlanConnBssAkmMask", (ULONG)w->ConnBssAkmMask);
     BcmWriteReceipt(Device, L"WlanMfpHost", (ULONG)w->MfpHost);
     BcmWriteReceipt(Device, L"KeysIgtk", (ULONG)w->KeysIgtk);
     BcmWriteReceipt(Device, L"KeysIgtkRefused", (ULONG)w->KeysIgtkRefused);
@@ -1855,7 +1864,7 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         size_t bieLen = 0;
         uint16_t capInfo = 0;
         int mfp = 0;
-        uint32_t fwMfp = 0, rsnCaps = 0, mfpRefuse = 0;
+        uint32_t fwMfp = 0, rsnCaps = 0, mfpRefuse = 0, akmMask = 0;
         USHORT cs = bcm_chanspec_20(b->Band == WDI_BAND_ID_5000 ? BCM_RB_5G : b->Band == WDI_BAND_ID_6000 ? BCM_RB_6G : BCM_RB_2G,
                                     b->Channel);
         if (InterlockedCompareExchange(&w->ConnTransaction, 0, 0) == -1) {
@@ -1869,6 +1878,8 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         /* 0.1.70.3 (P3, WIFI-PMF-DESIGN.md): the PMF plan of this BSS */
         fwMfp = 0;
         rsnCaps = 0;
+        akmMask = rsn ? bcm_rsn_akm_mask(rsn, 2u + (size_t)rsn[1]) : 0u;          /* review: counts only */
+        InterlockedExchange(&w->ConnBssAkmMask, (LONG)akmMask);
         mfpRefuse = c->Psk ? bcm_mfp_plan(mfp, c->MfpHost ? 1 : 0, &fwMfp, &rsnCaps) : 0u;
         if (!mfpRefuse && fwMfp && rsn && bcm_rsn_gmgmt_ok(rsn, 2u + (size_t)rsn[1]) != 1)
             mfpRefuse = 0x14u;                                 /* group management cipher not BIP-CMAC-128 */
@@ -1879,6 +1890,8 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
             ihv = 0x11;                                        /* W3 gate closed */
         } else if (!w->RadioOn || !w->Prepared) {
             as = WDI_ASSOC_STATUS_RADIO_OFF;
+        } else if (c->Psk && bcm_akm_plan(akmMask)) {
+            ihv = 0x15;                                        /* review: no AKM we can do (PSK) offered */
         } else if (mfpRefuse == 0x12u) {
             ihv = 0x12;                                        /* MFP required, Windows did not enable it */
         } else if (mfpRefuse) {

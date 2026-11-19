@@ -261,3 +261,27 @@ followed by a reset).
   4378/4387/4388.
 - The join version is read at runtime (`join_ver`), never assumed.
 - Nothing here is SoC-specific beyond the bus.
+
+## 7. Security coverage and documented limits (0.1.70.3, 2026-11-19)
+
+- **WPA2-PSK / CCMP:** supported, with **PMF** (802.11w) per BSS since 0.1.70.3:
+  - an AP with MFPR and Windows' `MFPEnabled` → `mfp` 2;
+  - an AP with MFPC and `MFPEnabled` → `mfp` 1 (PMF is used, as brcmfmac does);
+  - MFPR without `MFPEnabled` → refused 0x12;
+  - an AP group management cipher other than BIP-CMAC-128 → refused 0x14;
+  - the AP's AKM list without PSK (00-0F-AC:2) → refused **0x15** with no firmware attempt (receipt `WlanConnBssAkmMask`).
+- **PSK-SHA256 (AKM 6) is not implemented.** What it would need:
+  - Under WDI the AKM is chosen by Windows. TASK_CONNECT carries the authentication algorithms (`WDI_AUTH_ALGO_RSNA_PSK` covers both AKM 2 and 6) and, on WDI 2.x, `RsnaAkmSuites` / `RsnaAkmCipherSuites` with the exact suite.
+  - 0.1.70.2's `WlanConnAuthMask` shows only the algorithm, not the suite. A receipt of `RsnaAkmSuites` would be needed to see whether Windows ever asks for AKM 6.
+  - The driver part: AKM 6 in our RSN IE and `wpa_auth` `WPA2_AUTH_PSK_SHA256` (0x8000, brcmfmac).
+  - The 4-way's KDF (SHA-256) and the EAPOL-Key MIC (AES-CMAC, key descriptor version 3) are Windows' supplicant.
+  - Decided after the SEC-MATRIX sitting.
+- **WPA3-SAE: not supported, a documented limit.**
+  - WiFiCx runs SAE in the host (`WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED` / `WDI_SET_SAE_AUTH_PARAMS`), so the driver must send the host's SAE authentication frames, and the password never reaches the driver.
+  - The firmware runs SAE itself with the password (`cap` "sae ", "sae_h2e"; brcmfmac's WCC vendor path `set_sae_password`).
+  - None of the 30 BCM4378 firmware images held (`.local/firmware/apple-bcm/…/C-4378__s-B1`) has "sae_ext" in its capability list.
+  - **So a WPA3-only network cannot be joined.** WPA2/WPA3 transition networks connect as WPA2-PSK (with PMF from 0.1.70.3).
+  - **This reopens only with a firmware image whose capability list contains `sae_ext`** (host-run SAE).
+  - A user-mode helper that reads saved passwords to feed the firmware's own SAE is out of scope: it is a credential-handling component outside the driver model.
+- **Hidden SSID:** directed probes from Windows' scan SSID list (0.1.70.4).
+- **Not offered** (Windows never asks): WEP, WPA (v1), TKIP, 802.1X / enterprise, OWE, GCMP. A WPA2 network with a TKIP group cipher is refused 0x10.
