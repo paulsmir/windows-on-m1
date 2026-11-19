@@ -89,6 +89,21 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertGreater(int(m.group(1)), 1000)
             for g in (3, 4, 5, 6, 7):  # time steps, open, fault, disabled and lease-bound states all reached
                 self.assertGreater(int(m.group(g)), 0)
+            self.assertIn("spk model mode evidence-only ceiling-states 0", out.stdout)
+
+    def test_speaker_model_ceiling_only(self):
+        # D11 (SPEAKER_STAGE3 4.9): built with the first-sound stage (AA_SPK_STAGE_S, the gate's ceiling S =
+        # -30 dB) the model may open to the ceiling without sense data; S1 = SDZ low, OR the held volume at
+        # or below S, OR fresh evidence; floor first, ACTIVE at the floor, lease, fault -> SDZ low kept.
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "spk_s"
+            subprocess.run(CFLAGS + ["-DAA_SPK_STAGE_S", str(COMMON / "tests" / "apple_audio_spk_model_test.c"),
+                                     *SOURCES, "-o", str(exe)], check=True, cwd=ROOT)
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_model_test: ok", out.stdout)
+            m = re.search(r"spk model mode ceiling-only ceiling-states (\d+)", out.stdout)
+            self.assertIsNotNone(m, out.stdout)
+            self.assertGreater(int(m.group(1)), 0)
 
     def test_speaker_closed_loop(self):
         # Speaker stage 3: model + executor + integer protection model + a TAS2770/SDZ/m1n1-lease
