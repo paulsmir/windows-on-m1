@@ -16,6 +16,7 @@
 #include "apple_audio_machine.h"
 #include "apple_dart.h"
 #include "speaker_supervisor.h"
+#include "apple_audio_spk_link.h"
 
 static int g_failures;
 
@@ -1731,8 +1732,48 @@ static void TestStreamFsm(void)
     CHECK(AaFsmEvent(&g, AA_EV_CREATE) == 0);
 }
 
+/* Candidate (b), EXP2770: TDM_CFG2 already is Linux's value for this link and this data layout - pinned with the
+ * citations.  RX_SCFG (bits 5:4) = 01 "Left": macaudio.c macaudio_set_speaker() sets the "ASI1 Sel" enum (tas2770.c
+ * tas2770_ASI1_src_enum on TDM_CFG_REG2 bit 4: "I2C offset", "Left", "Right", "LeftRightDiv2") to "Left" for a
+ * stereo TAS5770 machine, and macaudio_j313_cfg has stereo = true.  RXW (bits 3:2) = 32: tas2770_set_bitwidth()
+ * gives RXW 32 for S32_LE, and mca.c mca_fe_hw_params() pads 32 - params_width = 0 for S32_LE - the pair (pad 0,
+ * RXW 32) is Linux's S32_LE path, which is our layout (24 valid bits MSB-aligned in 32, adapter pad 0); Linux's
+ * S24_LE pair (pad 8, RXW 24) expects 24 bits LSB-aligned, which Windows does not deliver.  RXS = 32 (set_tdm_slot,
+ * slot width 32). */
+static void TestTdmCfg2IsLinux(void)
+{
+    struct aa_spk_model sm;
+    struct aa_spk_ev e;
+    struct aa_link_config l;
+    struct aa_amp_cfg cfg = {0, 2, 0, 10, 10, 48000};
+    struct aa_plan plan;
+    static const uint8_t evs[][2] = {{AA_SE_PREPARE_HW, 3u}, {AA_SE_D0_ENTRY, 0}, {AA_SE_POST_IRQ, 0},
+                                     {AA_SE_CREATE, 0}, {AA_SE_PREPARE, 0}};
+    uint32_t i, n = 0;
+
+    AaSpkInit(&sm);
+    for (i = 0; i < sizeof(evs) / sizeof(evs[0]); i++) {
+        e.kind = evs[i][0];
+        e.arg = evs[i][1];
+        CHECK(AaSpkEvent(&sm, &e) == 0);
+    }
+    CHECK(AaMachineSpeakerLink(g_aa_machines[0], 48000u, &sm, AaSpkNext(&sm), &l) == 0);
+    CHECK(l.sample_width == 32u && l.slot_width == 32u); /* adapter pad 32 - 32 = 0: Linux's S32_LE */
+    CHECK(Tas2770PlanInit(&cfg, 0, &plan) == 0);
+    for (i = 0; i < plan.count; i++) {
+        const struct aa_op *op = &plan.ops[i];
+        if (op->kind != AA_OP_DELAY_US && op->offset == TAS2770_REG_TDM_CFG2) {
+            n++;
+            CHECK(op->kind == AA_OP_WRITE && op->value == (0x10u /* RX_SCFG Left */ | 0x0cu /* RXW_32BITS */ |
+                                                             0x02u /* RXS_32BITS */));
+        }
+    }
+    CHECK(n == 1u);
+}
+
 int main(void)
 {
+    TestTdmCfg2IsLinux();
     TestMachineTable();
     TestOptionalMmio();
     TestNco();
