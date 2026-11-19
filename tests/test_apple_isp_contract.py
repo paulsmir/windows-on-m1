@@ -366,6 +366,7 @@ class AppleIspContract(unittest.TestCase):
         for needle in ("STATUS_BUFFER_OVERFLOW", "STATUS_BUFFER_TOO_SMALL", "KS_SIZE_VIDEOHEADER", "STATUS_NO_MATCH"):
             self.assertIn(needle, body)
         self.assertNotIn("dev->", body)  # no device state in negotiation
+        self.assertNotIn("-h", body)  # never negate a caller-supplied LONG (LONG_MIN overflow)
 
     def test_round3_windows_layer_decisions(self):
         """Round 3: H1 the ISR records the fault sticky (DeviceFault) at
