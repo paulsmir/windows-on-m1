@@ -865,6 +865,36 @@ contract.
      - telemetry v8 carries the same `BootTimeUnix` / `StartCount`.
 - **Recovery:** reinstall 0.1.0.12 (folder `…-0.1.0.12/`).
 
+### B0-G — AppleSmc 0.1.0.15 on the standing profile (identity without the wall clock; EXP2794)
+
+- **Single variable:** package 0.1.0.14 → **0.1.0.15**, source commit
+  `c0c70044a642463ce004a9eea6ee6356fccd2563`.
+  - Folder `/Volumes/pwdev/public_windows/.claude/worktrees/driver-power-934be9/.local/handoff/night-20261119/drv-power-pkg-PWR-SMC-0.1.0.15/`.
+  - Hashes: sys `37f519348e18a54dc00afdca310f42dc7b9f8a5c5bbd715f1c486315d3cafe0d`, inf
+    `4435e4c68c79a88f251e5d5d425c0af5909859a9ba7f771d092761617bb4a5d1`, cat
+    `6af19d6e837c5d7201bc6484777bb7d26d4acb0ae24b36dca9fda838f662c79c`.
+  - The start path is identical to 0.1.0.14: `START-PATH-DIFF.txt`, 12 functions, all IDENTICAL.
+  - A quiet slot, no operator.
+- **Identity, from 0.1.0.15 on:**
+  - `--boot-id` replaces `--boot-time`. Read it in the guest with
+    `[Runtime.InteropServices.Marshal]::ReadInt32([IntPtr]0x7FFE02C4)`: KUSER_SHARED_DATA.BootId,
+    the OS loader's boot sequence number. The driver pins the offset with a C_ASSERT against the
+    WDK.
+  - `--start-count` = `StartCount` before the start + 1. `--device-status` = the pnputil Status
+    text.
+  - `BootTimeUnix` stays in the receipt as information only. On a cold boot it shows the
+    previous shutdown's clock (EXP2794: 152 s early).
+- **PASS:**
+  - `B0_GATE PASS` with these three arguments **on a cold boot** (the EXP2794 case) and after
+    `pnputil /restart-device` (BootId unchanged, StartCount + 1);
+  - the gate's new line `SentSystem = SyslogAcks + IoreportAcks`;
+  - telemetry v9 `CapacityPermille` = floor(Capacity × 1000 / Full);
+  - `Win32_Battery` = floor(permille / 10); `|PowerStatus − permille / 10| < 1`;
+  - every standing gate.
+- **The fresh-receipt rule still applies:** delete the receipt values before each judged boot,
+  device `Started`.
+- **Recovery:** reinstall 0.1.0.14.
+
 ### Stop rules (any one ends B0 and starts recovery)
 
 - `B0_GATE FAIL`, in particular `SentMgmt ≠ 0`, `Path ≠ 1` or WOKEN set.
