@@ -628,7 +628,7 @@ static void TestLease(void)
 
     PInit(&p, &f);
     r = SdzpRelease(&p, 0u);
-    CHECK(r.cls == SDZP_HARD && r.reason == SDZP_L_LEASE && f.n == 0);
+    CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_LEASE && f.n == 0 && !p.hard);
     PInit(&p, &f);
     r = SdzpRelease(&p, 400u);
     CHECK(r.cls == SDZP_OK && f.lease == 250u && p.lease_clamped == 1);
@@ -1149,7 +1149,11 @@ static void TestReceiptGateAndClock(void)
 }
 
 /* finding 11: SsLeaseMs never asks for 0 ms, at any point of the period */
-static void TestMinimumLease(void)
+/* D10 / F2: the lease is the time left to the model's own expiry, measured from the period base the
+ * model counts from, never a modulo: time spent inside a drain (slow I2C, preemption) shortens it,
+ * whole periods included; nothing left = 0 = refused.  (Finding 11's 1 ms minimum is gone: a lease
+ * that would outlive the model's belief is not sent.) */
+static void TestLeaseFromElapsedTime(void)
 {
     static struct ss_ctx ss;
     struct aa_spk_act a;
@@ -1159,17 +1163,25 @@ static void TestMinimumLease(void)
     memset(&ss, 0, sizeof(ss));
     ss.time_base = SDZP_MS(1000);
     for (units = 1; units <= AA_SPK_LEASE_UNITS; units++) {
-        for (into = 0; into <= SDZP_MS(SS_TICK_MS); into += 1000u) {
+        for (into = 0; into <= SDZP_MS(300); into += 1000u) {
+            uint64_t left = (uint64_t)units * SDZP_MS(SS_TICK_MS) > into ? (uint64_t)units * SDZP_MS(SS_TICK_MS) - into : 0;
             uint32_t ms;
             a.kind = AA_SA_SDZ_RENEW;
             a.arg = (uint8_t)units;
             ms = SsLeaseMs(&ss, a, ss.time_base + into);
-            CHECK(ms >= SDZP_LEASE_MS_MIN && ms <= SDZP_LEASE_MS_MAX && ms <= units * SS_TICK_MS);
+            CHECK(ms == (uint32_t)(left / 10000u));                       /* floor: never past the belief */
+            CHECK(ss.time_base + into + SDZP_MS(ms) <= ss.time_base + (uint64_t)units * SDZP_MS(SS_TICK_MS));
         }
     }
+    /* the review's probe: RENEW 2 units 75 ms into the drain -> 25 ms (the modulo gave 75) */
+    a.kind = AA_SA_SDZ_RENEW;
+    a.arg = 2;
+    CHECK(SsLeaseMs(&ss, a, ss.time_base + SDZP_MS(75)) == 25u);
+    CHECK(SsLeaseMs(&ss, a, ss.time_base + SDZP_MS(175)) == 0u);
     a.kind = AA_SA_SDZ_RELEASE;
     a.arg = 0;
-    CHECK(SsLeaseMs(&ss, a, ss.time_base + SDZP_MS(49) + 1u) >= 1u);
+    CHECK(SsLeaseMs(&ss, a, ss.time_base + SDZP_MS(151)) == 99u);
+    CHECK(SsLeaseMs(&ss, a, ss.time_base + SDZP_MS(49) + 1u) == 200u);
     /* a 1 ms lease is a valid page request */
     {
         struct sdzp p;
@@ -1177,6 +1189,35 @@ static void TestMinimumLease(void)
         PInit(&p, &f);
         CHECK(SdzpRelease(&p, 1u).cls == SDZP_OK && f.lease == 1u);
     }
+    /* a RELEASE with nothing left is not sent and is not a defect: RETRY, no page access */
+    {
+        struct sdzp p;
+        struct fake f;
+        struct sdzp_res r;
+        PInit(&p, &f);
+        r = SdzpRelease(&p, 0u);
+        CHECK(r.cls == SDZP_RETRY && r.reason == SDZP_L_LEASE && f.n == 0 && !p.hard && p.retry_pending);
+    }
+}
+
+/* F10: a sense block whose capture starts in the future is refused (it would read as age 0 and
+ * buy the longest lease). */
+static void TestSenseFromTheFuture(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    static int16_t frames[480 * 4];
+    struct aa_spk_ev ev;
+    uint32_t refused;
+
+    Up(&ss, &f, 0);
+    ss.active_seq_valid = 1;
+    ss.active_seq = 0;
+    refused = ss.sense_refused;
+    ev = SsSenseBlock(&ss, frames, 480, 48000u, f.now, 5, f.now + SDZP_MS(1));
+    CHECK(ev.kind == SS_NO_EVENT && ss.sense_refused == refused + 1u);
+    ev = SsSenseBlock(&ss, frames, 480, 48000u, f.now, 6, f.now - SDZP_MS(10));
+    CHECK(ss.sense_refused == refused + 1u);
 }
 
 int main(void)
@@ -1199,7 +1240,8 @@ int main(void)
     TestSupervisor();
     TestVolumeWrittenOnTransfer();
     TestReceiptGateAndClock();
-    TestMinimumLease();
+    TestLeaseFromElapsedTime();
+    TestSenseFromTheFuture();
     if (g_fail) {
         fprintf(stderr, "speaker_sdz_page_test: %d failures\n", g_fail);
         return 1;

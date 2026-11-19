@@ -156,8 +156,13 @@ static int Exec(struct sim *s, struct aa_spk_act a)
     case AA_SA_SDZ_RELEASE:
         if (Rnd(100) < s->grant_fail_pct)
             return 0;
-        s->sdz = 1;
-        s->lease_end = s->now + MS(SsLeaseMs(&s->ss, a, s->now));
+        {
+            uint32_t ms = SsLeaseMs(&s->ss, a, s->now);
+            if (!ms)
+                return 0; /* nothing left of the model's belief: not sent (D10) */
+            s->sdz = 1;
+            s->lease_end = s->now + MS(ms);
+        }
         for (i = 0; i < s->ss.amp_count; i++) {
             if (SsAmpInitPlan(&s->ss, i, &plan) || Apply(s, &plan, fail)) {
                 PowerDown(s); /* executor: a failed bring-up drops SDZ before reporting */
@@ -184,7 +189,12 @@ static int Exec(struct sim *s, struct aa_spk_act a)
         }
         if (Rnd(100) < s->grant_fail_pct)
             return 0;
-        s->lease_end = s->now + MS(SsLeaseMs(&s->ss, a, s->now));
+        {
+            uint32_t ms = SsLeaseMs(&s->ss, a, s->now);
+            if (!ms)
+                return 0; /* D10: refused locally, the lease runs out on its own */
+            s->lease_end = land + MS(ms); /* m1n1 starts the lease when the write lands */
+        }
         return 1;
     }
     case AA_SA_SDZ_LOW:
@@ -237,13 +247,34 @@ static void CheckHardware(const struct sim *s, int settled)
         CHECK(!s->sdz); /* H4 */
 }
 
+/* D10 / F2: time passes inside a drain (slow I2C up to 100 ms per transfer, a preempted work item):
+ * the model applies TIME only at the next event, m1n1 runs on real time. */
+static void DrainTime(struct sim *s)
+{
+    if (Rnd(100) < 6u) {
+        s->now += MS(Rnd(130));
+        M1n1(s);
+    }
+}
+
+/* The lease m1n1 holds never outlives the model's belief, except by the landing delay of the
+ * write itself (<= 15 ms here, microseconds on hardware). */
+static void CheckLeaseBelief(const struct sim *s)
+{
+    uint64_t believed = s->ss.time_base + (uint64_t)s->ss.model.lease * MS(SS_TICK_MS);
+    if (s->sdz && s->ss.model.sdz && !s->legacy_renew)
+        CHECK(s->lease_end <= believed + MS(15));
+}
+
 static void Drain(struct sim *s)
 {
     struct aa_spk_act a;
     unsigned n = 0;
     while ((a = AaSpkNext(&s->ss.model)).kind != AA_SA_NONE && n++ < 48u) {
         int was_open = s->ss.model.dvc == AA_DVC_OPEN;
-        int ok = Exec(s, a);
+        int ok;
+        DrainTime(s);
+        ok = Exec(s, a);
         if (a.kind == AA_SA_AMP_ACTIVE && ok) {
             s->active_seq = s->seq;
             s->active_seen = 1;
@@ -260,6 +291,8 @@ static void Drain(struct sim *s)
                 s->opens++;
         }
         SsActionDone(&s->ss, a, ok, s->now, s->seq);
+        if (ok && (a.kind == AA_SA_SDZ_RENEW || a.kind == AA_SA_SDZ_RELEASE))
+            CheckLeaseBelief(s);
         CheckHardware(s, 0);
     }
     CHECK(n < 48u);
@@ -271,8 +304,8 @@ static void Submit(struct sim *s, struct aa_spk_ev e)
 {
     (void)SsElapse(&s->ss, s->now);
     if (!s->ss.model.sdz && s->sdz) {
-        /* The model saw its lease belief run out: m1n1 did drop it. */
-        CHECK(s->now >= s->lease_end);
+        /* The model saw its lease belief run out: m1n1 did drop it (or will within the landing delay). */
+        CHECK(s->now + MS(15) >= s->lease_end || s->legacy_renew);
     }
     if (e.kind != SS_NO_EVENT && !AaSpkEvent(&s->ss.model, &e))
         Drain(s);
