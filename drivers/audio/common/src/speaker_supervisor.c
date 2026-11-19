@@ -385,9 +385,12 @@ uint32_t SsElapse(struct ss_ctx *ss, uint64_t now)
     if (!ss || now <= ss->time_base)
         return 0;
     while (now - ss->time_base >= SS_TICK_TICKS) {
+        uint8_t had = ss->model.sdz;
         ss->time_base += SS_TICK_TICKS;
         AaSpkTime(&ss->model);
         n++;
+        if (had && !ss->model.sdz) /* F7: m1n1 drops up to one drop bound after the deadline */
+            ss->sdz_grace_until = ss->time_base + (uint64_t)SS_SDZ_DROP_BOUND_MS * 10000u;
     }
     if (!ss->model.sdz)
         ss->held_dvc = 0xffffffffu;
@@ -610,4 +613,13 @@ int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, stru
     r->gate_refused_plans = ss->gate.refused_plans;
     r->gate_io_failed = ss->gate.io_failed;
     return 0;
+}
+
+int SsLinkAllowed(const struct ss_ctx *ss, uint64_t now)
+{
+    if (!ss)
+        return 0;
+    if (ss->model.fault || ss->prot.state == SP_STATE_FAULT)
+        return 0; /* F7: a faulted model may still have SDZ high (a stuck drop): no clock, no data */
+    return now >= ss->sdz_grace_until;
 }

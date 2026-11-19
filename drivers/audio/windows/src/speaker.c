@@ -238,7 +238,8 @@ static BOOLEAN Execute(PAA_DEVICE_CONTEXT Ctx, struct aa_spk_act A, ULONGLONG No
     case AA_SA_FSM_PREPARE:
     case AA_SA_FSM_START:
     case AA_SA_SENSE_START:
-        status = LinkAction(Ctx, A.kind);
+        /* F7: no clock or data while FAULT is latched or SDZ may still be high after a lease ran out */
+        status = SsLinkAllowed(&Ctx->Spk, Now) ? LinkAction(Ctx, A.kind) : STATUS_DEVICE_BUSY;
         break;
     case AA_SA_FSM_STOP:
     case AA_SA_FSM_UNPREPARE:

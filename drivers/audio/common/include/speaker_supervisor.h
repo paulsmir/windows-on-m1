@@ -37,6 +37,7 @@ extern "C" {
 #define SS_NO_EVENT ((uint8_t)AA_SE_COUNT)
 #define SS_TICK_MS 50u                  /* the model's time unit = the protection timer period */
 #define SS_TICK_TICKS (SS_TICK_MS * 10000ull)
+#define SS_SDZ_DROP_BOUND_MS 50u        /* m1n1 HV_SDZG_DROP_BOUND_MS: SDZ low at most this late after a deadline */
 
 struct ss_ctx {
     struct sp_ctx prot;
@@ -58,6 +59,7 @@ struct ss_ctx {
     uint8_t sdz_fresh;             /* bit 0: sdz_release, bit 1: sdz_renew not yet consumed by SsActionDone */
     struct ag_gate gate;           /* amp-write gate state (SsAmpGate) */
     uint32_t sense_refused;        /* sense blocks refused (capture_start in the future, F10) */
+    uint64_t sdz_grace_until;      /* F7: SDZ may still be high until this time (the model's lease ran out) */
 };
 
 /*
@@ -132,6 +134,9 @@ struct ss_b3_rcpt {
     uint32_t gate_refused_plans, gate_io_failed;
 };
 int SsB3Prepare(struct ss_ctx *ss, const struct ss_amp_bus *bus, int pulse, struct ss_b3_rcpt *r);
+/* F7: link bring-up (FSM_PREPARE / FSM_START / SENSE_START) allowed: not while FAULT is latched, and
+ * not within SS_SDZ_DROP_BOUND_MS after the model's lease belief ran out on its own. */
+int SsLinkAllowed(const struct ss_ctx *ss, uint64_t now);
 /* SdzGuardRcpt: SdzpReceipt plus the gate's counters and the clock sample (NULL: not sampled). */
 void SsReceipt(const struct ss_ctx *ss, const struct sdzp_probe *probe, const struct sdzp_clock *clk,
                struct sdzp_rcpt *r);
