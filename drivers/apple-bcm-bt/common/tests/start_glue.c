@@ -13,6 +13,7 @@ static struct {
     uint8_t disk_ver, mem_ver;
     bcmbt_start_boot boot;
     int lose, cas;
+    int shutdown_seen;   /* c2: the notification arrived in this boot */
     uint32_t prev;
 } g;
 
@@ -29,7 +30,12 @@ static int decide(int same_boot)
     bcmbt_start_in in;
     bcmbt_start_out o;
     memset(&in, 0, sizeof(in));
-    in.mode = 1; in.proven = 1; in.gates = 1; in.vmatch = g.mem_ver;
+    in.mode = 1; in.proven = 1; in.vmatch = g.mem_ver;
+#ifdef START_GLUE_NO_SHUTDOWN_GATE
+    in.gates = 1;                      /* 0.0.22.0 order: a shutdown does not stop a start */
+#else
+    in.gates = (uint8_t)!g.shutdown_seen;   /* c2: no chip start once a shutdown is seen */
+#endif
     in.same_boot = (uint8_t)(same_boot && g.boot.started);
     in.st = g.mem;
     bcmbt_start_decide(&in, &o);
@@ -45,7 +51,15 @@ static int decide(int same_boot)
 }
 
 void g_init(int cas) { memset(&g, 0, sizeof(g)); g.cas = cas; }
-int g_boot(void) { g.mem = g.disk; g.mem_ver = g.disk_ver; memset(&g.boot, 0, sizeof(g.boot)); return decide(0); }
+int g_boot(void) { g.mem = g.disk; g.mem_ver = g.disk_ver; memset(&g.boot, 0, sizeof(g.boot)); g.shutdown_seen = 0; return decide(0); }
+int g_boot_shutdown(void)
+{
+    g.mem = g.disk; g.mem_ver = g.disk_ver; memset(&g.boot, 0, sizeof(g.boot));
+    g.shutdown_seen = 1;
+    if (bcmbt_start_point(&g.mem, &g.boot, BCMBT_PT_SHUTDOWN, g.cas))   /* no start yet: no-op */
+        flush();
+    return decide(0);
+}
 int g_redecide(void) { return decide(1); }
 void g_lose_writes(int on) { g.lose = on; }
 uint32_t g_prev_exit(void) { return g.prev; }

@@ -17,6 +17,8 @@ enum {
 };
 void g_init(int clear_at_shutdown);   /* empty registry, StartMode 1 proven for this version */
 int g_boot(void);                     /* new boot: memory = disk; 1 = the decision started the chip */
+int g_boot_shutdown(void);            /* c2: a new boot whose shutdown notification arrives before the
+                                       * start decision (shutdown during PnP start); 1 = started anyway */
 int g_redecide(void);                 /* resume with a chip re-boot: a new decision in the same boot */
 void g_point(int pt);
 void g_lose_writes(int on);           /* environment: flushes stop reaching the disk */

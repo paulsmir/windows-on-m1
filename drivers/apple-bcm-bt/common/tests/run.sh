@@ -32,6 +32,7 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 "$build/test_lescan"
 "$build/test_start"
 "$build/test_start_walk"
+WALK_EARLY=1 WALK_DEPTH=5 "$build/test_start_walk"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -Wconversion -g \
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     "$here/../bcmbt_timing.c" "$here/test_timing.c" -o "$build/test_timing"

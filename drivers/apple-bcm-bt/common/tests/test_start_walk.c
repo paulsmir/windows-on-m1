@@ -34,7 +34,11 @@
  * (3 orderly, 4 no exit, 5 shutdown persisted but the exit clear not).
  * WALK_K (environment) overrides K for the check (the RED run uses 0.0.17.0's own M = 3);
  * WALK_SEQ="6,2,6,2,6" walks that single sequence of outcomes (o-numbers) instead;
- * WALK_NO_I3=1 checks the safety property alone (used by the RED script). */
+ * WALK_NO_I3=1 checks the safety property alone (used by the RED script).
+ * WALK_EARLY=1 (c2): every boot may also be one whose shutdown notification arrives before
+ * the start decision, and the system then shuts down with the D0Exit write lost (B4, as
+ * measured on this platform).  Such a boot is orderly and healthy: I2 must keep holding
+ * (no quarantine from shutdowns during PnP start).  Depth is limited (WALK_DEPTH). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +65,7 @@ static unsigned seq[16], nseq;
 static unsigned long boots_walked, starts_seen;
 static unsigned forced[16], nforced;   /* WALK_SEQ */
 static int check_i3 = 1;                /* WALK_NO_I3=1: the safety property alone */
+static int early_mode;                  /* WALK_EARLY=1 */
 
 static void fail(const char *why)
 {
@@ -111,12 +116,43 @@ static int healthy(unsigned o)
     return o == 6 || o == 9 || o == 12 || (o == 7 && cas);
 }
 
+static void walk(unsigned depth, unsigned run_bad, int all_healthy, unsigned want_prev);
+
+/* c2: a boot whose notification precedes the decision; if it starts anyway, the shutdown
+ * proceeds and D0Exit's write is lost (B4).  Orderly, healthy; then the walk continues. */
+static void walk_early(unsigned depth, unsigned run_bad, int all_healthy)
+{
+    int started;
+    boots_walked++;
+    seq[nseq++] = 14;   /* printed as o15 */
+    started = g_boot_shutdown();
+    if (started) {
+        g_point(G_D0EXIT_STOP);
+        g_lose_writes(1);
+        g_point(G_D0EXIT);
+        g_lose_writes(0);
+    }
+    (void)run_bad;
+    if (depth > 0)
+        walk(depth - 1, 0, all_healthy, 0);   /* PrevExit after such a boot is not checked */
+    nseq--;
+}
+
 static void walk(unsigned depth, unsigned run_bad, int all_healthy, unsigned want_prev)
 {
     unsigned char *save;
     unsigned o;
     int started;
     boots_walked++;
+    if (early_mode && depth > 0) {   /* the next boot may be an early-shutdown boot instead */
+        unsigned char *s0 = malloc(g_size());
+        if (!s0)
+            exit(2);
+        g_save(s0);
+        walk_early(depth - 1, run_bad, all_healthy);
+        g_load(s0);
+        free(s0);
+    }
     started = g_boot();
     if (check_i3 && want_prev != 0 && g_prev_exit() != 0xFFFFFFFFu)
         CHECK(g_prev_exit() == want_prev, "I3 PrevExit does not name the previous boot's end");
@@ -155,6 +191,8 @@ int main(void)
         K = (unsigned)atoi(k);
     if (getenv("WALK_NO_I3"))
         check_i3 = 0;
+    if (getenv("WALK_EARLY"))
+        early_mode = 1;
     if (d)
         depth_max = (unsigned)atoi(d);
     if (getenv("WALK_SEQ")) {

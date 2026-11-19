@@ -43,7 +43,7 @@
 C_ASSERT(RTL_FIELD_SIZE(bcmbt_policy, diag) == 14 * sizeof(ULONG));   /* = dgName[] in BtWriteCmdLog */
 
 #define BT_TAG 'tBcA'
-#define BT_VERSION_STR L"0.0.22.0"
+#define BT_VERSION_STR L"0.0.23.0"
 
 /* GUID_CONTAINERID_INTERNALLY_CONNECTED_DEVICE (serialhcibus sample pdo.c); the value is
  * not in the local 26100 headers - BT1_DESIGN.md lists it under NOT VERIFIED. */
@@ -67,6 +67,7 @@ enum {
     BTS_VERSION = 17, BTS_READY = 18, BTS_CHILD = 19, BTS_RUNNING = 20, BTS_RESUME = 21,
     BTS_ARM = 22,
     BTS_QUARANTINE = 23, BTS_SKIPPED = 24, BTS_PERSIST = 25,   /* persistent start (0.0.17.0) */
+    BTS_SHUTDOWN = 26,         /* no chip start: the system shutdown notification came first (0.0.23.0) */
 };
 
 #define FIFO_N 64u
@@ -121,6 +122,11 @@ typedef struct BT_DEV {
     ULONG ClearAtShutdown;     /* Parameters\ClearAtShutdown 1: the shutdown notification stops the
                                 * chip and ends the live period (B4 fallback, one flag) */
     BOOLEAN ShutdownRegistered;
+    /* 0.0.23.0 (c2): StartLock serialises the chip start (D0Entry), the shutdown notification
+     * and D0Exit's stop and exit write; ShutdownSeen (under it) stops any later chip start.
+     * A wait lock, not a fast mutex: the start path calls the registry (PASSIVE_LEVEL). */
+    WDFWAITLOCK StartLock;
+    BOOLEAN ShutdownSeen;
     ULONGLONG StackT0;         /* child (stack) creation time */
     ULONG StackFirstCmdMs, StackLastCmdMs, ScanOnFirstMs;   /* ms after StackT0; ~0 = never (under Lock) */
     UCHAR SetupBdAddr[6];      /* address left in the controller at setup (memory only, never a receipt) */
@@ -973,9 +979,14 @@ static NTSTATUS BtStage3(_In_ PBT_DEV Ctx)
     BtReached(Ctx, BTS_FILES);
     {   /* 0.0.17.0: one decision before the first BAR write (bcmbt_start.h) */
         BOOLEAN start = FALSE;
-        ULONG d = BtStartDecide(Ctx, Ctx->BarWritesAllowed, &start);
+        /* 0.0.23.0 (c2): no chip start once the shutdown notification was seen */
+        ULONG d = BtStartDecide(Ctx, (BOOLEAN)(Ctx->BarWritesAllowed && !Ctx->ShutdownSeen), &start);
         switch (d & 0xffu) {
         case BCMBT_SD_GATES:
+            if (Ctx->ShutdownSeen) {
+                BtFail(Ctx, BTS_SHUTDOWN, STATUS_SYSTEM_SHUTDOWN);
+                return STATUS_SYSTEM_SHUTDOWN;
+            }
             /* EXP2579: a non-posted BAR write can stall the CPU beyond any timeout */
             BtFail(Ctx, BTS_MAP, STATUS_DEVICE_CONFIGURATION_ERROR);
             return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1922,7 +1933,22 @@ static NTSTATUS BtRelease(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Xlat)
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS BtD0EntryLocked(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Prev);
+
+/* 0.0.23.0 (c2): the whole chip start runs under StartLock, so the shutdown notification
+ * can neither stop the chip in the middle of its boot nor slip in before the decision
+ * without being seen by it. */
 static NTSTATUS BtD0Entry(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Prev)
+{
+    PBT_DEV ctx = BtGet(Device);
+    NTSTATUS st;
+    WdfWaitLockAcquire(ctx->StartLock, NULL);
+    st = BtD0EntryLocked(Device, Prev);
+    WdfWaitLockRelease(ctx->StartLock);
+    return st;
+}
+
+static NTSTATUS BtD0EntryLocked(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Prev)
 {
     PBT_DEV ctx = BtGet(Device);
     NTSTATUS st = STATUS_SUCCESS;
@@ -2221,9 +2247,12 @@ _Use_decl_annotations_
 static NTSTATUS BtWdmShutdown(WDFDEVICE Device, PIRP Irp)
 {
     PBT_DEV ctx = BtGet(Device);
+    WdfWaitLockAcquire(ctx->StartLock, NULL);   /* c2: after an in-flight start, never during it */
+    ctx->ShutdownSeen = TRUE;
     if (ctx->ClearAtShutdown == 1 && ctx->StartBoot.started && ctx->StartSt.live)
         BtDeviceStop(ctx);
     (VOID)BtStartPoint(ctx, BCMBT_PT_SHUTDOWN);
+    WdfWaitLockRelease(ctx->StartLock);
     Irp->IoStatus.Status = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -2233,6 +2262,7 @@ static NTSTATUS BtWdmShutdown(WDFDEVICE Device, PIRP Irp)
 static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Target)
 {
     PBT_DEV ctx = BtGet(Device);
+    WdfWaitLockAcquire(ctx->StartLock, NULL);   /* c2: the stop and the exit write as one step */
     if (ctx->TimerOn) {
         WdfTimerStop(ctx->Timer, TRUE);
         ctx->TimerOn = FALSE;
@@ -2256,6 +2286,7 @@ static NTSTATUS BtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE Targ
             a == PowerActionShutdownOff)
             (VOID)BtStartPoint(ctx, BCMBT_PT_EXIT);
     }
+    WdfWaitLockRelease(ctx->StartLock);
     /* 0.0.11.0: no request is pending across a power transition; credit back to post-setup */
     WdfSpinLockAcquire(ctx->Lock);
     bcmbt_policy_power_reset(&ctx->Policy);
@@ -2339,6 +2370,9 @@ static NTSTATUS BtAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Init)
     WDF_OBJECT_ATTRIBUTES_INIT(&attr);
     attr.ParentObject = dev;
     st = WdfSpinLockCreate(&attr, &ctx->Lock);
+    if (!NT_SUCCESS(st))
+        return st;
+    st = WdfWaitLockCreate(&attr, &ctx->StartLock);   /* 0.0.23.0 (c2) */
     if (!NT_SUCCESS(st))
         return st;
     {   /* FIFOs live as long as the device (WDF memory parented to it) */

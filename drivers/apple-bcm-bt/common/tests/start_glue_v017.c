@@ -41,6 +41,7 @@ static int decide(void)
 
 void g_init(int cas) { (void)cas; memset(&g, 0, sizeof(g)); }
 int g_boot(void) { g.mem = g.disk; g.mem_ver = g.disk_ver; g.persistent = 0; return decide(); }
+int g_boot_shutdown(void) { return g_boot(); }   /* 0.0.17.0 had no shutdown notification */
 int g_redecide(void) { return decide(); }
 void g_lose_writes(int on) { g.lose = on; }
 uint32_t g_prev_exit(void) { return 0xFFFFFFFFu; }

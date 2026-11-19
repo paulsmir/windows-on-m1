@@ -38,3 +38,13 @@ if WALK_NO_I3=1 WALK_SEQ=14,14,14 "$old/walk18" 2> "$old/err"; then
 fi
 grep -q "FAIL .*I1" "$old/err" || { cat "$old/err"; exit 1; }
 echo "RED as required (N1, 0.0.18.0 D0Exit order): $(cat "$old/err")"
+# c2: the current module with the 0.0.22.0 start order (a shutdown notification does not
+# stop a start) must fail on shutdowns during PnP start (o15): a false quarantine (I2)
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -g -DSTART_GLUE_NO_SHUTDOWN_GATE -I"$here" \
+    "$here/../bcmbt_start.c" "$here/start_glue.c" "$here/test_start_walk.c" -o "$old/walk22"
+if WALK_EARLY=1 WALK_DEPTH=4 "$old/walk22" 2> "$old/err"; then
+    echo "UNEXPECTED: the 0.0.22.0 start order passed repeated shutdowns during PnP start"
+    exit 1
+fi
+grep -q "FAIL .*I2" "$old/err" || { cat "$old/err"; exit 1; }
+echo "RED as required (c2, 0.0.22.0 start order): $(cat "$old/err")"

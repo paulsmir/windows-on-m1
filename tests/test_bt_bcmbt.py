@@ -366,9 +366,24 @@ class Stager(unittest.TestCase):
         self.assertLess(sh.index("BtDeviceStop(ctx)"), sh.index("BCMBT_PT_SHUTDOWN"))
         self.assertIn("ctx->ClearAtShutdown == 1", sh)
         self.assertIn("IoUnregisterShutdownNotification", body("static NTSTATUS BtRelease("))
-        e = body("static NTSTATUS BtD0Entry(")
+        i = src.rindex("static NTSTATUS BtD0EntryLocked(")
+        e = src[i:src.index("\n}\n", i)]
         self.assertNotIn("BCMBT_PT_EXIT", e)
         self.assertIn("BCMBT_PT_READY : BCMBT_PT_CLEAN_FAIL", e)
+        # 0.0.23.0 (c2, model: test_start_walk WALK_EARLY): the chip start, the shutdown
+        # notification and D0Exit's stop + exit write are serialised by one wait lock; the
+        # notification marks ShutdownSeen before it stops anything; the decision's gates
+        # exclude a start once a shutdown was seen
+        w = body("static NTSTATUS BtD0Entry(")
+        self.assertLess(w.index("WdfWaitLockAcquire(ctx->StartLock"), w.index("BtD0EntryLocked(Device, Prev)"))
+        self.assertLess(w.index("BtD0EntryLocked(Device, Prev)"), w.index("WdfWaitLockRelease(ctx->StartLock)"))
+        self.assertLess(sh.index("WdfWaitLockAcquire(ctx->StartLock"), sh.index("ctx->ShutdownSeen = TRUE"))
+        self.assertLess(sh.index("ctx->ShutdownSeen = TRUE"), sh.index("BtDeviceStop(ctx)"))
+        self.assertLess(sh.index("BCMBT_PT_SHUTDOWN"), sh.index("WdfWaitLockRelease(ctx->StartLock)"))
+        self.assertLess(x.index("WdfWaitLockAcquire(ctx->StartLock"), x.index("BtDeviceStop("))
+        self.assertLess(x.index("BCMBT_PT_EXIT"), x.index("WdfWaitLockRelease(ctx->StartLock)"))
+        self.assertIn("BtStartDecide(Ctx, (BOOLEAN)(Ctx->BarWritesAllowed && !Ctx->ShutdownSeen), &start)", b3)
+        self.assertNotIn("FAST_MUTEX", src)   # the start path calls the registry: PASSIVE_LEVEL
 
     def test_guest_echo_contract(self):
         """EXP2710 (bench ledger 14604171b): `persist` printed nothing and exited 0.  Every
