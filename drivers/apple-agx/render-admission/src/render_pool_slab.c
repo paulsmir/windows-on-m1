@@ -227,6 +227,15 @@ int AdmissionPoolSlabReserveEx(ADMISSION_POOL_SLABS *Slabs, unsigned long long C
         EmergencyDraw(Slabs, Count, Flags))
       break;
     if (floor || AddSlab(Slabs) == 0) {
+      /* A4: would Windows have given a slab at this refusal? (read-only) */
+      if (floor && !drill && Slabs->TrialOnRefusal) {
+        ADMISSION_POOL_SLAB *trial = Slabs->NewSlab(Slabs->Context);
+        ++Slabs->TrialAttempts;
+        if (trial != 0) {
+          ++Slabs->TrialSlabs;
+          Slabs->FreeSlab(Slabs->Context, trial);
+        }
+      }
       Slabs->Reserved -= Count;
       ++Slabs->Stats.ReserveFailures;
       if (floor) ++Slabs->Stats.FloorRefusals;

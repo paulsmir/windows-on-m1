@@ -125,6 +125,14 @@ typedef struct _ADMISSION_POOL_SLABS {
    * grows, as before R1), and a draw also counts the overlap, so the slots
    * of a drawn reservation exist when the draw succeeds. */
   unsigned long long LiveSlots;
+  /* OOM note A4 (R4 measurement, read-only): with TrialOnRefusal nonzero, an
+   * ordinary reservation refused at the memory floor asks Windows for one
+   * slab anyway and frees it at once, counting the attempt (TrialAttempts)
+   * and whether Windows gave it (TrialSlabs). The reservation stays refused
+   * and nothing else changes; drills and must-complete draws never try.
+   * Default 0: no trial, the pool as before. */
+  unsigned int TrialOnRefusal;
+  unsigned long long TrialAttempts, TrialSlabs;
 } ADMISSION_POOL_SLABS;
 
 /* Exclusive raw 64-KiB slab slot, not a pool-window offset or GPU grant.

@@ -736,8 +736,46 @@ static void test_request_larger_than_the_reserve_is_exhausted(void)
     assert(slabs.Stats.Slabs == ES && slabs.EmergencySlabs == ES);
 }
 
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * OOM note A4 (R4 measurement): the trial on a floor refusal is read-only.
+ * Off (default): a refusal never calls NewSlab. On: exactly one NewSlab per
+ * refused ordinary reservation, freed at once (no slab kept, Reserved and
+ * held slabs unchanged, the reservation still refused), counted in
+ * TrialAttempts / TrialSlabs; a Windows refusal counts an attempt only; the
+ * drill path never tries. */
+static void test_a4_trial_on_floor_refusal_is_read_only(void)
+{
+    unsigned long long held;
+    reset(0);
+    slabs.ReserveCap = 1000;
+    slabs.MayGrow = fake_may_grow;
+    assert(AdmissionPoolSlabReserve(&slabs, 20));
+    low_memory = 1;
+    assert(!AdmissionPoolSlabReserve(&slabs, 40));          /* off: no trial */
+    assert(news == 1 && slabs.TrialAttempts == 0);
+    slabs.TrialOnRefusal = 1;
+    held = slabs.Stats.Slabs;
+    assert(!AdmissionPoolSlabReserve(&slabs, 40));          /* on: Windows gives */
+    assert(news == 2 && frees == 1 && slabs.Stats.Slabs == held && slabs.Reserved == 20);
+    assert(slabs.TrialAttempts == 1 && slabs.TrialSlabs == 1);
+    assert(slabs.Stats.ReserveFailures == 2 && slabs.Stats.FloorRefusals == 2);
+    fail_new_at = news + 1;
+    assert(!AdmissionPoolSlabReserve(&slabs, 40));          /* on: Windows refuses */
+    assert(slabs.TrialAttempts == 2 && slabs.TrialSlabs == 1 && slabs.Stats.Slabs == held);
+    fail_new_at = 0;
+    {   /* the drill path never tries */
+        unsigned long long n = news;
+        assert(!AdmissionPoolSlabReserveEx(&slabs, 1, ADMISSION_POOL_RESERVE_DRILL_FLOOR));
+        assert(news == n && slabs.TrialAttempts == 2);
+    }
+    low_memory = 0;
+    assert(AdmissionPoolSlabReserve(&slabs, 40));
+    assert(slabs.Reserved == 60);
+}
+
 int main(void)
 {
+    test_a4_trial_on_floor_refusal_is_read_only();
     test_request_larger_than_the_reserve_is_exhausted();
     test_take_leaves_the_emergency_reserve_slots();
     test_drill_forces_the_floor_path();
