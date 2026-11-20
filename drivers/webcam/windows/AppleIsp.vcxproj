@@ -59,7 +59,7 @@
       <PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);AISP_IRQ=$(AppleIspIrq);AISP_NO_CH_START=$(AppleIspNoStartEff);AISP_VARIANT=$(AppleIspVariant);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link><AdditionalDependencies>ks.lib;ksguid.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
-    <Inf><TimeStamp>0.15.$(AppleIspStage).$(AppleIspVariant)</TimeStamp></Inf>
+    <Inf><TimeStamp>0.16.$(AppleIspStage).$(AppleIspVariant)</TimeStamp></Inf>
     <ResourceCompile><PreprocessorDefinitions>AISP_STAGE=$(AppleIspStage);AISP_DIAG=$(AppleIspDiag);AISP_IRQ=$(AppleIspIrq);AISP_NO_CH_START=$(AppleIspNoStartEff);AISP_VARIANT=$(AppleIspVariant);%(PreprocessorDefinitions)</PreprocessorDefinitions></ResourceCompile>
   </ItemDefinitionGroup>
   <ItemGroup>

@@ -656,9 +656,11 @@ uint32_t aisp_dart_quiesce(const struct aisp_dart_format *f, uint32_t n,
 /* Interrupt storm guard (EXP2800): unproductive invocations (nothing to
  * acknowledge, nothing cleared) are counted per window; more than
  * AISP_STORM_LIMIT in one window trips the guard once, and the platform masks
- * the line (disconnect) and fails the device.  171 411/s trips in ~12 ms. */
+ * the line (disconnect) and fails the device.  The limit (2000/s) sits below
+ * the m1n1 IRQ_PACE ceiling (one re-enable per 200 us tick, 5000/s): a paced
+ * storm still trips within one window; 171 411/s trips in ~1.2 ms. */
 #define AISP_STORM_WINDOW_US 100000u
-#define AISP_STORM_LIMIT     2000u
+#define AISP_STORM_LIMIT     200u
 struct aisp_storm {
     uint64_t window_us, trip_us;
     uint32_t count;

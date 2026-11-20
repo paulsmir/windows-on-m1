@@ -35,8 +35,9 @@
  * 14 = 13 + PinIntersect compares against our negated height (no negation of a caller LONG),
  * 15 = 14 + EXP2800: DART status cleared and the ISR gate open before the
  *      line is connected, ISR storm guard (disconnect + receipt), DART status
- *      cleared at shutdown, one-shot arm before the start-time firmware boot. */
-#define AISP_MINOR 15
+ *      cleared at shutdown, one-shot arm before the start-time firmware boot,
+ * 16 = 15 + storm-guard limit below the m1n1 IRQ_PACE ceiling (200 per 100 ms). */
+#define AISP_MINOR 16
 #define AISP_VER_STR "0." AISP_STR(AISP_MINOR) "." AISP_STR(AISP_STAGE) "." AISP_STR(AISP_VARIANT)
 
 VS_VERSION_INFO VERSIONINFO

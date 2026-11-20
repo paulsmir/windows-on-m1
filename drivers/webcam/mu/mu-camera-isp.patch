@@ -555,7 +555,7 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h
 --- MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	1970-01-01 01:00:00
 +++ MUISP001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCameraAcpiDxe/Aisp/apple_isp.h	2026-11-17 15:46:34
-@@ -0,0 +1,884 @@
+@@ -0,0 +1,886 @@
 +/*
 + * Apple ISP camera host protocol, portable C11 and portable across Apple SoCs.
 + *
@@ -1214,9 +1214,11 @@ diff --color -ruN MUCPC001/work/mu/Silicon/Apple/AppleSiliconPkg/Drivers/AispCam
 +/* Interrupt storm guard (EXP2800): unproductive invocations (nothing to
 + * acknowledge, nothing cleared) are counted per window; more than
 + * AISP_STORM_LIMIT in one window trips the guard once, and the platform masks
-+ * the line (disconnect) and fails the device.  171 411/s trips in ~12 ms. */
++ * the line (disconnect) and fails the device.  The limit (2000/s) sits below
++ * the m1n1 IRQ_PACE ceiling (one re-enable per 200 us tick, 5000/s): a paced
++ * storm still trips within one window; 171 411/s trips in ~1.2 ms. */
 +#define AISP_STORM_WINDOW_US 100000u
-+#define AISP_STORM_LIMIT     2000u
++#define AISP_STORM_LIMIT     200u
 +struct aisp_storm {
 +    uint64_t window_us, trip_us;
 +    uint32_t count;
