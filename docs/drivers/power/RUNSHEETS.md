@@ -359,6 +359,24 @@ What the m1n1/Mu line must build:
 | GSIV | 962 is reserved for AppleSmc (`hv_smc_irq.h`). Standing guest INTIDs in use: ANS 960, input 865, Wi-Fi INTx (from ECAM, ~500 in EXP2793), camera 246/251 (camera image only). No collision | — |
 | IRQ_PACE / IRQ_STAT | the standing flags include them. The SMC line at ≤ ~5 Hz must not be paced. The m1n1 line should confirm that the pace policy leaves 962 alone, or name its threshold | — |
 
+**E1 m1n1 image, built by the m1n1 line (2026-11-20); hash re-checked here:**
+- **Image:** `m1n1-7737b19e-smcirq.macho`, sha256
+  `21f2778ce4c2846e758ced04c44cd3cc5dc90b4db2e3bf3fd1eed7a1e7ac542a`, at
+  `.local/experiments/m1n1-integration/pace-optin/artifact/` (also listed in that folder's
+  SHA256SUMS).
+- **Contents:** standing-v2 flags + `HV_SMC_IRQ_ROUTE=1`. Route 403 → vINTID 962 is opted into
+  IRQ_PACE right after registration (`hv_smc_irq_register_route`). The code differs from the
+  plain 81c450e2 SMC-IRQ build (f425feda…) only in `hv_smc_irq.o`.
+- **Budget** 61/14.
+- **Flag-off control** = `m1n1-7737b19e-standing.macho` = 68993d14…, bit for bit (same
+  SHA256SUMS).
+- **IRQ_PACE:** the trigger is > 1000 per 100 ms, so it never engages at the SMC's ≤ 10 Hz. The
+  EOI path is unchanged.
+- **SMC session contract:** untouched; no change to `smc.c`, `pcie_wlan.c`, `rtkit.c`.
+- **E1-1 uses this image.** The irq Mu (MUSMCIRQ001 rebased onto MUCPCWIFISMC001, + Interrupt
+  962) is built by the m1n1 line as its own step once E1 is scheduled. Its name and hash go into
+  the table row above.
+
 What the driver side needs (no new package for E1-1):
 - 0.1.0.14 already creates the interrupt from an Interrupt resource (PWR-E1 rev 2 plumbing:
   ISR/DPC, receive ring, IrqLocked).
