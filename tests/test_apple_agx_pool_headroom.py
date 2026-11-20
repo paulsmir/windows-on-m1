@@ -49,6 +49,18 @@ class PoolHeadroomTest(unittest.TestCase):
         self.assertIn('ops.Room = AdmissionPoolCommitRoom;', source)
         self.assertIn('AdmissionPoolSlabRoom(', source)
 
+    @unittest.expectedFailure
+    def test_b1_d4_unpromised_page_in_from_reserve(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        EXPECTED FAILURE (B1 model, OOM note D4, architect 2026-11-19): a
+        page-in of an allocation the UMD evicted and unpromised must be
+        served from the must-complete reserve and counted, failing only when
+        the reserve is empty. Today it fails with PlaceNoMemory. The KMD
+        change waits for the B1 decision (U1/U8 readings).
+        """
+        self.run_policy(extra=('-DOOM_B1_STRICT_UNPROMISED',))
+
     def test_worker_cpp_with_c_allocator_linkage(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 

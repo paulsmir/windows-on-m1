@@ -1479,7 +1479,111 @@ static void test_oom_aged_reclaim_at_most_one_spare(void) {
     assert(pool.Slabs.Stats.Slabs <= 1u + ES + 1u);
 }
 
+/* ===== B1 promise/unpromise model (OOM note D3/D4, architect 2026-11-19/20) =====
+ * In B1 an allocation is promised from its owner's MakeResident to a UMD
+ * Evict the KMD has seen complete (not from creation to destroy). The model
+ * uses the pool's real primitives: promise = AdmissionMemoryPoolReserve,
+ * unpromise = AdmissionMemoryPoolUnreserve of the same bytes WITHOUT destroy,
+ * eviction = AdmissionPoolDemandUnplace, page-in = AdmissionPoolDemandPlace
+ * under the pool lock. Windows has no page and LowMemoryCondition is set
+ * after the fixture (oom_no_windows_pages). */
+static void b1_page_in(ADMISSION_POOL_PLACEMENT *a, ULONGLONG base, ULONGLONG bytes,
+                       ADMISSION_POOL_PLACE want) {
+    ADMISSION_POOL_DEMAND *demand = AdmissionMemoryPoolLock(&context);
+    assert(AdmissionPoolDemandPlace(demand, a, base, bytes) == want);
+    AdmissionMemoryPoolUnlock(&context);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * B1 I1: a page-in of a PROMISED allocation never samples the memory floor
+ * and never needs a Windows page - also when another allocation was
+ * unpromised and evicted in between (its slots are not this promise's). */
+static void test_b1_i1_promised_page_in_needs_nothing_from_windows(void) {
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+    unsigned before;
+    oom_fixture(&a, 32, &b, 32);
+    before = allocations;
+    oom_no_windows_pages();
+    strict_floor = 0;
+    AdmissionPoolDemandUnplace(&pool.Demand, &b);   /* UMD Evict of B ... */
+    AdmissionMemoryPoolUnreserve(&context, 32 * G); /* ... seen complete: unpromised */
+    AdmissionPoolDemandUnplace(&pool.Demand, &a);   /* VidMm evicts A (still promised) */
+    AdmissionMemoryPoolReclaim(&context);
+    b1_page_in(&a, 64 * G, 32 * G, AdmissionPoolPlaced);
+    assert(floor_samples == 0 && allocations == before);
+    assert(pool.Slabs.EmergencySlabs == ES && pool.Slabs.Stats.MustCompleteDraws == 0);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * B1 I2: once an allocation is unpromised and evicted, pressure reclaim
+ * returns its pages: held slabs fall to the remaining promise plus the
+ * emergency reserve, although the allocation still exists (today's lifetime
+ * promise keeps them until destroy). */
+static void test_b1_i2_unpromise_returns_pages_without_destroy(void) {
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+    oom_fixture(&b, 32, &a, 96);                    /* B packs slab 1, A 3 more */
+    assert(pool.Slabs.Stats.Slabs == ES + 4u);
+    AdmissionPoolDemandUnplace(&pool.Demand, &a);   /* UMD Evict of A seen complete */
+    AdmissionMemoryPoolUnreserve(&context, 96 * G);
+    high = 0;
+    AdmissionMemoryPoolReclaim(&context);
+    assert(pool.Slabs.Stats.Slabs == 1u + ES);
+    assert(pool.Slabs.Reserved == 32 && pool.Slabs.EmergencySlabs == ES);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * B1 promise point is fallible and clean: re-promising an unpromised
+ * allocation (the next MakeResident) under LowMemoryCondition with no
+ * Windows page fails without changing the promise, without a slab and
+ * without touching the emergency reserve (an ordinary promise is not
+ * must-complete) - the caller can return E_OUTOFMEMORY at a legal point. */
+static void test_b1_repromise_fails_cleanly(void) {
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+    ULONGLONG reserved;
+    unsigned slabs;
+    oom_fixture(&a, 32, &b, 96);
+    AdmissionPoolDemandUnplace(&pool.Demand, &b);
+    AdmissionMemoryPoolUnreserve(&context, 96 * G);
+    high = 0;
+    AdmissionMemoryPoolReclaim(&context);
+    oom_no_windows_pages();
+    reserved = pool.Slabs.Reserved;
+    slabs = (unsigned)pool.Slabs.Stats.Slabs;
+    assert(!AdmissionMemoryPoolReserve(&context, 96 * G));
+    assert(pool.Slabs.Reserved == reserved && pool.Slabs.Stats.Slabs == slabs);
+    assert(pool.Slabs.EmergencySlabs == ES && pool.Slabs.Stats.MustCompleteDraws == 0);
+}
+
+#if defined(OOM_B1_STRICT_UNPROMISED)
+/* EXPECTED FAILURE (python: test_b1_d4_unpromised_page_in_from_reserve).
+ * B1 D4 (architect): a Place of an UNPROMISED allocation (VidMm paged in
+ * what the UMD evicted, no MakeResident) is served from the must-complete
+ * reserve and counted (U3); it fails only when the reserve is empty. Today
+ * Take never hands out the reserve's slots (R1 D4) and the page-in fails
+ * with PlaceNoMemory - the KMD part waits for the architect's B1 decision. */
+static void test_b1_d4_unpromised_page_in_from_reserve(void) {
+    ADMISSION_POOL_PLACEMENT a = {0}, b = {0};
+    oom_fixture(&a, 32, &b, 32);
+    AdmissionPoolDemandUnplace(&pool.Demand, &b);
+    AdmissionMemoryPoolUnreserve(&context, 32 * G);
+    high = 0;
+    AdmissionMemoryPoolReclaim(&context);           /* B's pages are gone */
+    oom_no_windows_pages();
+    strict_floor = 0;
+    b1_page_in(&b, 64 * G, 32 * G, AdmissionPoolPlaced);
+    assert(pool.Slabs.Stats.MustCompleteDraws == 1);
+}
+#endif
+
 int main(void) {
+#if defined(OOM_B1_STRICT_UNPROMISED)
+    test_b1_d4_unpromised_page_in_from_reserve();
+    AdmissionPoolSlabDrain(&pool.Slabs);
+    return 0;
+#endif
+    test_b1_i1_promised_page_in_needs_nothing_from_windows();
+    test_b1_i2_unpromise_returns_pages_without_destroy();
+    test_b1_repromise_fails_cleanly();
     test_oom_reserved_page_in_needs_no_windows_page();
     test_oom_page_in_before_reclaim_takes_released_slots();
     test_oom_place_reclaim_spares_own_range();
