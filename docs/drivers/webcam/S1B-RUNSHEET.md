@@ -1,5 +1,17 @@
 # Camera S1a2 + S1b: run sheets (camera off)
 
+> **Rev 5, 2026-11-20 (after EXP2800):** packages **0.16.1.1 / 0.16.1.3** (`.local/experiments/webcam-pkg-v16-35ef20d5/`, commit `35ef20d5`; sys `21e15a97…` / `f29f34b5…`). Each start must be armed at T:
+>
+> ```
+> reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0004\0\Device Parameters" /v AispArm /t REG_DWORD /d 1 /f
+> ```
+>
+> - **S1b m1n1 = `m1n1-7737b19e-cam.macho`**, sha256 `26e5e1dfc2b4cb267d190be60e39aab929ab2b8d772607939e9b0622b0b2a5b0` (`.local/experiments/m1n1-integration/pace-optin/artifact/`). It is 4dc2bcce plus the IRQ_PACE opt-in for 246 and 251, and **replaces 4dc2bcce**. Budget 61/15.
+> - **Every camera package is removed and verified before any reboot that is not an observed step.** S1b boots the 7737b19e pair with no camera package installed.
+> - **S1b pass adds:** `AispArmed` = 1, `AispIrqStorms` = 0, `AispDartStatusAtStart` recorded, no `IRQ STORM` and no `IRQ PACED` line for 246/251.
+> - **S1b stop:** any `IRQ PACED` or `IRQ STORM` line for 251, or `AispIrqStorms` ≥ 1.
+> - Details: `CAMERA-EXP2800-REPORT.md` (architect's notes).
+
 > **Rev 4, 2026-11-19 evening:** tonight's runs use **0.12.1.1 / 0.12.1.3** (`webcam-pkg-v12-708ea71a`, commit `708ea71a`). The pass lines below are unchanged except the DAPF line: `AispDapfVerifyPass` = 1, `AispDapfVerifiedSlots` = 16. The 0.10 hashes in the table below are superseded. Order and the S2a/S2/S3 steps: `NIGHT-2026-11-19.md`.
 
 Status: prepared offline 2026-11-19. Revision 2 replaces the bundled single step of revision 1 (architect's decision 2026-11-19).

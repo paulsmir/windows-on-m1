@@ -447,7 +447,7 @@
    "source_hash": "7b619fd643ce33856db65b13ac7318ceb890fcf274d70e165ae9c791ea5e5f5b",
    "artifact": ".local/experiments/webcam-pkg-v15-96221ad1/stage1-diag",
    "sys_sha256": "e8fb9c371a0685e589087215251b73b3f4f261ea875c3a9c2f678faaaf6a8ac4",
-   "status": "current",
+   "status": "superseded",
    "note": "S1a2 rerun (EXP2800 fix; needs AispArm)",
    "start_capable": false
   },
@@ -457,8 +457,28 @@
    "source_hash": "7b619fd643ce33856db65b13ac7318ceb890fcf274d70e165ae9c791ea5e5f5b",
    "artifact": ".local/experiments/webcam-pkg-v15-96221ad1/stage1-diag-irq",
    "sys_sha256": "c62a22c31c1ec422841a95792f3ad6bb2017422a83f7c18d01148e59476df310",
-   "status": "current",
+   "status": "superseded",
    "note": "S1b rerun (EXP2800 fix; needs AispArm)",
+   "start_capable": false
+  },
+  {
+   "version": "0.16.1.1",
+   "commit": "35ef20d5d1c242b2548ef1799716460f03865e29",
+   "source_hash": "f46c73fbadd73492dc91079c59165cd4d95304782f42be8a23d55c40453318b4",
+   "artifact": ".local/experiments/webcam-pkg-v16-35ef20d5/stage1-diag",
+   "sys_sha256": "21e15a979efa759deeb42d0e9ca42238124f97900599668fc6065a7b8ee8c8a2",
+   "status": "current",
+   "note": "S1a2 (needs AispArm)",
+   "start_capable": false
+  },
+  {
+   "version": "0.16.1.3",
+   "commit": "35ef20d5d1c242b2548ef1799716460f03865e29",
+   "source_hash": "f46c73fbadd73492dc91079c59165cd4d95304782f42be8a23d55c40453318b4",
+   "artifact": ".local/experiments/webcam-pkg-v16-35ef20d5/stage1-diag-irq",
+   "sys_sha256": "f29f34b51412836ce625c7beae87a2fded66c136cffb43517d9e5972e5fdb828",
+   "status": "current",
+   "note": "S1b on m1n1 7737b19e-cam (needs AispArm)",
    "start_capable": false
   }
  ]
