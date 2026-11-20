@@ -2353,6 +2353,20 @@ static void test_dart_quiesce_and_storm_guard(void)
     for (uint32_t i = 0; i < 171411 && !tripped; i++)
         tripped = aisp_storm_note(&g, t + (uint64_t)i * 1000000u / 171411u, false);
     CHECK(tripped && g.trip_us - t < AISP_STORM_WINDOW_US);
+    /* Under the m1n1 IRQ_PACE opt-in (7737b19e) an unacknowledged line is
+     * re-enabled once per 200 us tick: at most 5000/s.  The guard must still
+     * trip at that rate, within one window. */
+    aisp_storm_init(&g);
+    tripped = false;
+    for (uint32_t i = 0; i < 5000 && !tripped; i++)
+        tripped = aisp_storm_note(&g, t + (uint64_t)i * 200u, false);
+    CHECK(tripped && g.trip_us - t < AISP_STORM_WINDOW_US);
+    /* ... and a quarter of it (1250/s, one call per 800 us) does not. */
+    aisp_storm_init(&g);
+    tripped = false;
+    for (uint32_t i = 0; i < 5000 && !tripped; i++)
+        tripped = aisp_storm_note(&g, t + (uint64_t)i * 800u, false);
+    CHECK(!tripped);
 }
 
 int main(void)
