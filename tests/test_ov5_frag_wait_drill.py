@@ -479,7 +479,7 @@ class KmdWiring(unittest.TestCase):
         self.assertIn('2ULL * (ULONGLONG)frequency.QuadPart', alone)
         self.assertNotIn('ZwFlushKey', export)
         self.assertIn('ov5.Placed = runtime->Provider.QueueProvider.D3LeadPlaced;', alone)
-        self.assertIn('!runtime->Ov5DrillEnabled) ||', export)
+        self.assertIn('!runtime->Ov5DrillEnabled &&\n       (runtime->GpuPerfOff || runtime->GpuPerf.Samples == 0u)) ||', export)
         self.assertIn('KeGetCurrentIrql() != PASSIVE_LEVEL) return;', export)
 
     def test_platform_builder_flushes_the_3d_barrier_range(self):

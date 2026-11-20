@@ -271,16 +271,43 @@ class GpuPerfReceipt(unittest.TestCase):
         self.assertIn('runtime->GpuPerfOff =\n      AdmissionPlatformSwitchDisabled(Context, L"Wom1GpuPerfReceipt");',
                       text)
         export = function_body(text, 'AdmissionJobTimingExportWindows')
-        copy = export.index('RtlCopyMemory(&runtime->GpuPerfSnapshot, &runtime->GpuPerf,')
         # the snapshot is copied while JobTimingLock is held
         # (with the job-timing snapshot, after the rate-limit early return)
         held = export.index('runtime->JobTimingExportQpc = before;')
+        copy = export.index('RtlCopyMemory(&runtime->GpuPerfSnapshot, &runtime->GpuPerf,', held)
         release = 'KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);'
         self.assertLess(held, copy)
         self.assertEqual(export.find(release, held, copy), -1)
         self.assertNotEqual(export.find(release, copy), -1)
         self.assertIn('L"Wom1GpuPerf"', export)
         self.assertIn('runtime->GpuPerfSnapshot.Samples != 0u', export)
+
+    def test_exported_without_job_diagnostics_gp1(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        GP1 (EXP2816 DRIFT1): a sustained-load GravityMark loss of 22 % could not be attributed because the accepted
+        package sampled and exported Wom1GpuPerf only with Wom1JobDiagnostics, which costs ~7 % (EXP2103). The sample must
+        run without diagnostics (only Wom1GpuPerfReceipt = 0 stops it), and the export without diagnostics must have its
+        OWN two-second throttle - an export on every poll was exactly EXP2103's cost - copy the snapshot under
+        JobTimingLock, write the registry outside it, and write nothing before the first sample.
+        """
+        text = BACKEND.read_text()
+        sample = function_body(text, 'AdmissionGpuPerfSampleWindows')
+        self.assertIn('if (runtime->GpuPerfOff) return;', sample)
+        self.assertNotIn('JobDiagnostics) return;', sample)
+        export = function_body(text, 'AdmissionJobTimingExportWindows')
+        start = export.index('if (!runtime->JobDiagnostics && !runtime->GpuPerfOff &&\n      runtime->GpuPerf.Samples != 0u) {')
+        block = export[start:export.index('if (!runtime->JobDiagnostics && runtime->PresentTsEnabled) {')]
+        self.assertIn('now - runtime->GpuPerfExportQpc >= 2ULL * (ULONGLONG)frequency.QuadPart', block)
+        lock = block.index('KeAcquireSpinLock(&runtime->JobTimingLock')
+        copy = block.index('RtlCopyMemory(&runtime->GpuPerfSnapshot, &runtime->GpuPerf,')
+        release = block.index('KeReleaseSpinLock(&runtime->JobTimingLock')
+        write = block.index('ZwSetValueKey(key, &name')
+        self.assertLess(lock, copy); self.assertLess(copy, release); self.assertLess(release, write)
+        self.assertIn('L"Wom1GpuPerf"', block)
+        # the diagnostics-off branch must come before the early return of the diagnostics-off path
+        self.assertLess(start, export.index('  if (!runtime->JobDiagnostics) {\n    if (!runtime->RcExportPending) return;'))
+        self.assertIn('ULONGLONG GpuPerfExportQpc;', text)
 
 
 if __name__ == "__main__":

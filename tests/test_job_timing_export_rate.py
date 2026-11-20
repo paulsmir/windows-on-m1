@@ -33,7 +33,7 @@ HARNESS = r'''
 #include <cstdio>
 #include <cstring>
 typedef unsigned long ULONG; typedef unsigned long long ULONGLONG; typedef long NTSTATUS;
-typedef unsigned char KIRQL; typedef void *HANDLE; typedef void VOID; typedef void *PDEVICE_OBJECT;
+typedef unsigned char KIRQL; typedef unsigned char BOOLEAN; typedef void *HANDLE; typedef void VOID; typedef void *PDEVICE_OBJECT;
 typedef struct { unsigned short Length, MaximumLength; const wchar_t *Buffer; } UNICODE_STRING;
 #define PASSIVE_LEVEL 0
 #define NT_SUCCESS(s) ((s) >= 0)
@@ -54,6 +54,7 @@ typedef struct {
   ULONGLONG XprocExportQpc, IrqRxExportQpc; ADMISSION_JOB_WINDOW_XPROC_RECEIPT XprocReceipt; PRESENT_TS PresentTs; APPLE_AGX_FW_RX_RECEIPT FwRx;
   struct { unsigned Mode; } Depth2Drill;
   struct { unsigned Samples; } GpuPerf, GpuPerfSnapshot;
+  int GpuPerfOff; ULONGLONG GpuPerfExportQpc; /* GP1 */
   struct { unsigned Version; } JobPoll, JobPollSnapshot;
   unsigned Depth2Receipt, Depth2ReceiptSnapshot;
   ADMISSION_CONTEXT *Adapter; int JobTimingLock; ULONG JobTimingWorkers;
@@ -91,7 +92,18 @@ int main() {
   r.RcReceiptEnabled = 1;
   AdmissionJobTimingExportWindows(&r);
   assert(opens == 1 && rcExports == 1 && !sets && !copies); /* no timing side effects */
-  r.RcReceiptEnabled = 0; r.JobDiagnostics = 1;
+  r.RcReceiptEnabled = 0;
+  /* GP1: diagnostics off, Wom1GpuPerf sampled -> exactly one value per two seconds, nothing else. */
+  sets = opens = clocks = locks = rcExports = 0; r.GpuPerf.Samples = 5;
+  for (int i = 0; i < 15385; ++i) { AdmissionJobTimingExportWindows(&r); qpc += 15600ULL; }
+  printf("gp1 opens %d sets %d locks %d\n", opens, sets, locks);
+  assert(opens >= 5 && opens <= 6 && sets == opens && locks == opens && r.GpuPerfSnapshot.Samples == 5);
+  /* Wom1GpuPerfReceipt = 0 stops it entirely */
+  sets = opens = clocks = locks = 0; r.GpuPerfOff = 1; qpc += 48000000ULL;
+  for (int i = 0; i < 1000; ++i) AdmissionJobTimingExportWindows(&r);
+  assert(!sets && !opens && !clocks && !locks);
+  r.GpuPerfOff = 0; r.GpuPerf.Samples = 0; r.GpuPerfSnapshot.Samples = 0;
+  r.JobDiagnostics = 1;
   sets = opens = clocks = locks = rcExports = 0; r.JobTimingExportQpc = 0;
   /* 10 s of jobs 650 us apart. */
   for (int i = 0; i < 15385; ++i) { AdmissionJobTimingExportWindows(&r); qpc += 15600ULL; }

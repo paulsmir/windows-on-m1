@@ -211,6 +211,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * diagnostics-off export of Wom1IrqRx and Wom1JobPoll. */
   volatile LONG IrqOverflowLatch;
   ULONGLONG IrqRxExportQpc;
+  /* GP1: QPC of the last Wom1GpuPerf export without Wom1JobDiagnostics. */
+  ULONGLONG GpuPerfExportQpc;
   /* Wom1FwRx (receipt-only, with Wom1JobDiagnostics): the firmware->host
    * channels the KMD does not drain (stats, ktrace, fwlog), sampled
    * read-only at each export (apple_agx_fw_rx_receipt.h). */
@@ -1148,8 +1150,11 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   const APPLE_AGX_MEMORY_OBJECT *hwdata;
   ADMISSION_GPU_PERF_SAMPLE sample;
   KIRQL oldIrql;
+  /* GP1 (EXP2816 DRIFT1, 2026-11-20): sampled with or without
+   * Wom1JobDiagnostics - EXP2103's 7 % came from un-throttled exports, not
+   * from this sample (a few loads of HwDataA per completed job). Off only
+   * with Wom1GpuPerfReceipt = 0. */
   if (runtime->GpuPerfOff) return;
-  if (!runtime->JobDiagnostics) return;
   hwdata =
       &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryHwdataA];
   if (!AdmissionGpuPerfRead(hwdata->CpuAddress, hwdata->Length,
@@ -1624,7 +1629,8 @@ static VOID AdmissionJobTimingExportWindows(
        !runtime->CrossProcessPairs &&
        !runtime->PresentTsEnabled && !runtime->Ov2Enabled &&
        !runtime->Ov2CrossLead &&
-       !runtime->Ov5Waiver && !runtime->Ov5DrillEnabled) ||
+       !runtime->Ov5Waiver && !runtime->Ov5DrillEnabled &&
+       (runtime->GpuPerfOff || runtime->GpuPerf.Samples == 0u)) ||
       runtime->Adapter->PhysicalDeviceObject == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL) return;
   /* EXP1117-EXP1119: every 16th job this export (registry set and flush,
@@ -1739,6 +1745,35 @@ static VOID AdmissionJobTimingExportWindows(
           (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
               &runtime->JobPollSnapshot, sizeof(runtime->JobPollSnapshot));
         }
+        ZwClose(key);
+        key = NULL;
+      }
+    }
+  }
+  /* GP1 (EXP2816 DRIFT1): the firmware's GPU performance state, frequency,
+   * temperature and power (Wom1GpuPerf) at most every two seconds without
+   * Wom1JobDiagnostics, on its own throttle (the 2 s rule of EXP2106). */
+  if (!runtime->JobDiagnostics && !runtime->GpuPerfOff &&
+      runtime->GpuPerf.Samples != 0u) {
+    /* Samples is read without the lock only as a "has anything been
+     * sampled" hint; the snapshot itself is copied under JobTimingLock. No
+     * lock is taken unless an export is due (one per two seconds). */
+    LARGE_INTEGER frequency;
+    const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+    if (runtime->GpuPerfExportQpc == 0ULL ||
+        now - runtime->GpuPerfExportQpc >= 2ULL * (ULONGLONG)frequency.QuadPart) {
+      KIRQL perfIrql;
+      runtime->GpuPerfExportQpc = now;
+      KeAcquireSpinLock(&runtime->JobTimingLock, &perfIrql);
+      RtlCopyMemory(&runtime->GpuPerfSnapshot, &runtime->GpuPerf,
+          sizeof(runtime->GpuPerfSnapshot));
+      KeReleaseSpinLock(&runtime->JobTimingLock, perfIrql);
+      status = IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key);
+      if (NT_SUCCESS(status)) {
+        RtlInitUnicodeString(&name, L"Wom1GpuPerf");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->GpuPerfSnapshot, sizeof(runtime->GpuPerfSnapshot));
         ZwClose(key);
         key = NULL;
       }
