@@ -106,4 +106,47 @@ static inline unsigned char AgxHwdataPerfTargetApply(void *a,unsigned long long 
     }
     return 1;
 }
+/* TH1 (GPU-THERM-1, default absent): the fast-die0 release temperature, in hundredths of a degree C. ONE logical
+ * parameter with two firmware copies, both 8000 in the m1n1/Asahi profile (ADT gpu-fast-die0-release-temp absent):
+ * HwDataA fast_die0_release_temp_cc (0x8b4, before unk_87c / after the sensor mask; target unk_8cc at 0x908) and
+ * Globals = RegionC fast_die0_release_temp (0x8a6c, m1n1 V13_5 InitData_RegionC; target unk_89bc at 0x8a68 just
+ * before it, as macOS's run-time update writes target then release). Every reference writes both from one value, so
+ * a value goes to BOTH copies or to NEITHER. Range 7500..9380: 9380 = macOS's own ceiling min(target - 500, cfg) with
+ * the J313 B0 target 98.80 C; below 7500 is not a release temperature any reference uses. Byte stores only (the
+ * objects are firmware-shared write-combined memory, EXP2270). */
+#define AGX_HWDATA_A_FAST_DIE0_RELEASE 0x8b4u
+#define AGX_HWDATA_A_FAST_DIE0_TARGET 0x908u
+#define AGX_REGIONC_FAST_DIE0_TARGET 0x8a68u
+#define AGX_REGIONC_FAST_DIE0_RELEASE 0x8a6cu
+#define AGX_REGIONC_FAST_DIE_BYTES_MIN 0x8a70u
+#define AGX_FAST_DIE0_RELEASE_PROFILE 8000u
+#define AGX_FAST_DIE0_TARGET_PROFILE 9880u
+#define AGX_FAST_DIE0_RELEASE_MIN 7500u
+#define AGX_FAST_DIE0_RELEASE_MAX 9380u
+static inline unsigned char AgxFastDieReleaseValid(unsigned int cc) {
+    return cc>=AGX_FAST_DIE0_RELEASE_MIN && cc<=AGX_FAST_DIE0_RELEASE_MAX;
+}
+static inline unsigned int AgxFastDieRd(const unsigned char *p,unsigned int o) {
+    return (unsigned int)p[o]|(unsigned int)p[o+1]<<8|(unsigned int)p[o+2]<<16|(unsigned int)p[o+3]<<24;
+}
+/* 1: both copies hold cc. 0: nothing written in either object (value out of range, missing or short object, or a
+ * copy / adjacent target word that is not the profile value this lever was derived for). */
+static inline unsigned char AgxFastDieReleaseApply(void *a,unsigned long long a_bytes,
+    void *c,unsigned long long c_bytes,unsigned int cc) {
+    unsigned char *a_data=a,*c_data=c;
+    unsigned int j;
+    if(a_data==0 || c_data==0 || a_bytes<AGX_HWDATA_A_BYTES || c_bytes<AGX_REGIONC_FAST_DIE_BYTES_MIN ||
+       !AgxFastDieReleaseValid(cc)) return 0;
+    if(AgxFastDieRd(AgxHwdataAProfile,AGX_HWDATA_A_FAST_DIE0_RELEASE)!=AGX_FAST_DIE0_RELEASE_PROFILE ||
+       AgxFastDieRd(AgxHwdataAProfile,AGX_HWDATA_A_FAST_DIE0_TARGET)!=AGX_FAST_DIE0_TARGET_PROFILE ||
+       AgxFastDieRd(a_data,AGX_HWDATA_A_FAST_DIE0_RELEASE)!=AGX_FAST_DIE0_RELEASE_PROFILE ||
+       AgxFastDieRd(a_data,AGX_HWDATA_A_FAST_DIE0_TARGET)!=AGX_FAST_DIE0_TARGET_PROFILE ||
+       AgxFastDieRd(c_data,AGX_REGIONC_FAST_DIE0_RELEASE)!=AGX_FAST_DIE0_RELEASE_PROFILE ||
+       AgxFastDieRd(c_data,AGX_REGIONC_FAST_DIE0_TARGET)!=AGX_FAST_DIE0_TARGET_PROFILE) return 0;
+    for(j=0;j<4;j++){
+        a_data[AGX_HWDATA_A_FAST_DIE0_RELEASE+j]=(unsigned char)(cc>>(8*j));
+        c_data[AGX_REGIONC_FAST_DIE0_RELEASE+j]=(unsigned char)(cc>>(8*j));
+    }
+    return 1;
+}
 #endif

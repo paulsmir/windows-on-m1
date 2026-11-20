@@ -46,6 +46,9 @@
  * and the driver's Wom1PerfTgtUtilization verdict. */
 #define ADMISSION_GPU_PERF_TGT_APPLIED 0x00010000u
 #define ADMISSION_GPU_PERF_TGT_IGNORED 0x00020000u
+/* TH1: Wom1FastDieReleaseCc applied to both fast-die release copies / refused (out of range or profile guard). */
+#define ADMISSION_GPU_PERF_TH1_APPLIED 0x00040000u
+#define ADMISSION_GPU_PERF_TH1_IGNORED 0x00080000u
 
 typedef struct _ADMISSION_GPU_PERF_SAMPLE {
   unsigned long long Qpc;

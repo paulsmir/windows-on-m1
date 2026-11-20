@@ -443,6 +443,12 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * when the value is absent. */
   ULONG PerfTgtUtilization;
   ULONG PerfTgtReceipt;
+  /* TH1 (GPU-THERM-1, default absent): REG_DWORD Wom1FastDieReleaseCc, 7500..9380 (0.01 C), written to BOTH firmware
+   * copies of the fast-die0 release temperature (HwDataA 0x8b4 and Globals/RegionC 0x8a6c, AgxFastDieReleaseApply)
+   * after the profile copy and before the firmware starts. FastDieReleaseReceipt: ADMISSION_GPU_PERF_TH1_APPLIED /
+   * _IGNORED, or 0 when the value is absent; it rides in every Wom1GpuPerf sample. */
+  ULONG FastDieReleaseCc;
+  ULONG FastDieReleaseReceipt;
   ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   /* QPC of the last Wom1Ov2Receipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov2ExportQpc;
@@ -1161,6 +1167,7 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
                             AdmissionJobQpc(), &sample))
     return;
   sample.Reserved |= runtime->PerfTgtReceipt;
+  sample.Reserved |= runtime->FastDieReleaseReceipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
@@ -3665,6 +3672,13 @@ static unsigned char AdmissionRetainedPublishGraph(
     if(runtime->PerfTgtUtilization)
       runtime->PerfTgtReceipt=AgxHwdataPerfTargetApply(hwdata_a->CpuAddress,hwdata_a->Length,
           runtime->PerfTgtUtilization)?ADMISSION_GPU_PERF_TGT_APPLIED:ADMISSION_GPU_PERF_TGT_IGNORED;
+    /* TH1: one value, both copies (HwDataA + Globals/RegionC) or neither; the RegionC CPU content is complete here. */
+    if(runtime->FastDieReleaseCc) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->FastDieReleaseReceipt=AgxFastDieReleaseApply(hwdata_a->CpuAddress,hwdata_a->Length,
+          region_c->CpuAddress,region_c->Length,runtime->FastDieReleaseCc)?
+          ADMISSION_GPU_PERF_TH1_APPLIED:ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
   }
   result=AppleAgxContext0BrokerMap(&runtime->Context0Lease,&runtime->Initdata,&io,
       runtime->RetainedEpoch,runtime->RetainedRoot,AdmissionContext0Ipa,runtime);
@@ -9261,6 +9275,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         runtime->PerfTgtUtilization = percent;
       else
         runtime->PerfTgtReceipt = ADMISSION_GPU_PERF_TGT_IGNORED;
+    }
+  }
+  /* TH1: as PT1 - read before the firmware provider is started; out of range is reported, never applied. */
+  {
+    ULONG cc = 0u;
+    runtime->FastDieReleaseCc = 0u;
+    runtime->FastDieReleaseReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1FastDieReleaseCc", &cc)) {
+      if (AgxFastDieReleaseValid(cc))
+        runtime->FastDieReleaseCc = cc;
+      else
+        runtime->FastDieReleaseReceipt = ADMISSION_GPU_PERF_TH1_IGNORED;
     }
   }
 #endif
