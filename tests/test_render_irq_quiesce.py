@@ -462,8 +462,9 @@ class MailboxQuiesceWiring(unittest.TestCase):
         self.assertNotIn("ZwFlushKey", block)
         # the worker reaches the export for the line alone
         self.assertRegex(BACKEND, r"runtime->Ov5Waiver \|\|\s*(/\*.*?\*/\s*)?"
-                                  r"adapter->MailboxInterruptVector != 0u\)\s*"
-                                  r"AdmissionJobTimingExportWindows\(runtime\);")
+                                  r"adapter->MailboxInterruptVector != 0u( \|\|\s*(/\*[\s\S]*?\*/\s*)?"
+                                  r"\(!runtime->GpuPerfOff && runtime->GpuPerf\.Samples != 0u\))?\)\s*"
+                                  r"AdmissionJobTimingExportWindows\(runtime\);")  # GP1 term (EXP2827) may follow
         # without the line and without any receipt switch the export returns at once
         self.assertIn("runtime->Adapter->MailboxInterruptVector == 0u &&",
                       export[:export.index("KeGetCurrentIrql() != PASSIVE_LEVEL) return;")])

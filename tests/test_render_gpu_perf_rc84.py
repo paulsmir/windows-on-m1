@@ -310,5 +310,45 @@ class GpuPerfReceipt(unittest.TestCase):
         self.assertIn('ULONGLONG GpuPerfExportQpc;', text)
 
 
+    def test_per_job_call_site_reaches_the_export_gp1b(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        EXP2827 (DRIFT2 re-run): GP1 30.0.2825.0 exported no Wom1GpuPerf on the standing profile. The export's own early
+        exit was widened, but the per-job call site in the worker still called AdmissionJobTimingExportWindows only for
+        diagnostics / RC / drill / PresentTs / OV2 / OV5 / a listed mailbox line - none of them is set there. This test
+        compiles the REAL call-site predicate with every other switch off: a sampled GpuPerf must reach the export, and
+        Wom1GpuPerfReceipt = 0 or nothing sampled must not (no new per-job call when there is nothing to export).
+        """
+        import subprocess, tempfile, re
+        text = BACKEND.read_text()
+        end = text.index('    AdmissionJobTimingExportWindows(runtime);\n#endif')
+        start = text.rindex('  if (runtime->JobDiagnostics || runtime->RcReceiptEnabled', 0, end)
+        pred = text[start + len('  if '):end].strip()
+        pred = re.sub(r'/\*.*?\*/', '', pred, flags=re.S)
+        src = r'''
+#include <stdio.h>
+struct gp { unsigned Samples; };
+struct rt { int JobDiagnostics, RcReceiptEnabled, PresentTsEnabled, Ov2Enabled, Ov2CrossLead, Ov5DrillEnabled, Ov5Waiver,
+            GpuPerfOff; struct { int Mode; } Depth2Drill; struct gp GpuPerf; };
+struct ad { unsigned MailboxInterruptVector; };
+static int calls(struct rt *runtime, struct ad *adapter) { return (int)(@@PRED@@); }
+int main(void) {
+  struct rt r = {0}; struct ad a = {0};
+  int none = calls(&r, &a);                       /* nothing on, nothing sampled */
+  r.GpuPerf.Samples = 5; int sampled = calls(&r, &a); /* only GpuPerf: must reach the export */
+  r.GpuPerfOff = 1; int off = calls(&r, &a);      /* Wom1GpuPerfReceipt = 0 */
+  printf("%d %d %d\\n", none, sampled, off);
+  return !(none == 0 && sampled == 1 && off == 0);
+}
+'''.replace('@@PRED@@', pred)
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d) / 'p.c'; exe = Path(d) / 'p'
+            c.write_text(src)
+            b = subprocess.run(['clang', '-std=c11', '-Wall', '-Werror', str(c), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(b.returncode, 0, b.stderr + '\n' + pred)
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, 'none/sampled/off = ' + r.stdout + ' predicate: ' + pred)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8570,7 +8570,10 @@ AdoptedKicked:
       runtime->Ov5DrillEnabled ||
       runtime->Ov5Waiver ||
       /* default-on plan: Wom1IrqRx / Wom1JobPoll whenever the line is listed */
-      adapter->MailboxInterruptVector != 0u)
+      adapter->MailboxInterruptVector != 0u ||
+      /* GP1 (EXP2827): Wom1GpuPerf without diagnostics - its own 2 s
+       * throttle is inside; no call before the first sample or when off */
+      (!runtime->GpuPerfOff && runtime->GpuPerf.Samples != 0u))
     AdmissionJobTimingExportWindows(runtime);
 #endif
 #if ADMISSION_JOB_AHEAD_BUILD
