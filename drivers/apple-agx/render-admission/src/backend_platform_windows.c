@@ -5,6 +5,7 @@
 #include "render_rc_progress.h"
 #include "render_depth2_drill.h"
 #include "render_gpu_perf.h"
+#include "render_gpu_perf_hist.h"
 #include "render_gpu_recovery_snapshot.h"
 #include "render_preempt_trace.h"
 #include "render_ov2.h"
@@ -174,6 +175,13 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * each job completion (JobTimingLock). */
   ADMISSION_GPU_PERF_STATE GpuPerf;
   ADMISSION_GPU_PERF_STATE GpuPerfSnapshot;
+  /* GP1c (instrument only): temp x target and power x target histograms at
+   * every job completion (JobTimingLock), and the live fast-die words of
+   * HwDataA and Globals read at the 2-s export; render_gpu_perf_hist.h. */
+  ADMISSION_GPU_PERF_HIST GpuPerfHist;
+  ADMISSION_GPU_PERF_HIST GpuPerfHistSnapshot;
+  ADMISSION_FAST_DIE_LIVE FastDieLive;
+  ADMISSION_FAST_DIE_LIVE FastDieLiveSnapshot;
   /* GPU timestamps of completed jobs, by fence (JobTimingLock). */
   ADMISSION_GPU_TIMESTAMP_RING GpuTimestamps;
   ADMISSION_GPU_COMPLETION_RING GpuCompletions;
@@ -1170,6 +1178,7 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   sample.Reserved |= runtime->FastDieReleaseReceipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
+  AdmissionGpuPerfHistRecord(&runtime->GpuPerfHist, &sample);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
 }
 
@@ -1770,17 +1779,34 @@ static VOID AdmissionJobTimingExportWindows(
     if (runtime->GpuPerfExportQpc == 0ULL ||
         now - runtime->GpuPerfExportQpc >= 2ULL * (ULONGLONG)frequency.QuadPart) {
       KIRQL perfIrql;
+      const APPLE_AGX_MEMORY_OBJECT *liveA =
+          &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryHwdataA];
+      const APPLE_AGX_MEMORY_OBJECT *liveG =
+          &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
       runtime->GpuPerfExportQpc = now;
+      /* GP1c: the live fast-die words, read-only, once per export (worker-owned ring). */
+      (void)AdmissionFastDieLiveRecord(&runtime->FastDieLive, liveA->CpuAddress, liveA->Length,
+          liveG->CpuAddress, liveG->Length, now);
       KeAcquireSpinLock(&runtime->JobTimingLock, &perfIrql);
       RtlCopyMemory(&runtime->GpuPerfSnapshot, &runtime->GpuPerf,
           sizeof(runtime->GpuPerfSnapshot));
+      RtlCopyMemory(&runtime->GpuPerfHistSnapshot, &runtime->GpuPerfHist,
+          sizeof(runtime->GpuPerfHistSnapshot));
       KeReleaseSpinLock(&runtime->JobTimingLock, perfIrql);
+      RtlCopyMemory(&runtime->FastDieLiveSnapshot, &runtime->FastDieLive,
+          sizeof(runtime->FastDieLiveSnapshot));
       status = IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key);
       if (NT_SUCCESS(status)) {
         RtlInitUnicodeString(&name, L"Wom1GpuPerf");
         (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
             &runtime->GpuPerfSnapshot, sizeof(runtime->GpuPerfSnapshot));
+        RtlInitUnicodeString(&name, L"Wom1GpuPerfHist");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->GpuPerfHistSnapshot, sizeof(runtime->GpuPerfHistSnapshot));
+        RtlInitUnicodeString(&name, L"Wom1FastDieLive");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
         ZwClose(key);
         key = NULL;
       }
@@ -9140,6 +9166,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         (ULONGLONG)frequency.QuadPart);
     AdmissionGpuPerfInitialize(&runtime->GpuPerf,
         (ULONGLONG)frequency.QuadPart);
+    AdmissionGpuPerfHistInitialize(&runtime->GpuPerfHist,
+        (ULONGLONG)frequency.QuadPart);
+    AdmissionFastDieLiveInitialize(&runtime->FastDieLive);
     AdmissionJobTopologyWindows(runtime, NULL, 0u, NULL);
   }
 #endif
