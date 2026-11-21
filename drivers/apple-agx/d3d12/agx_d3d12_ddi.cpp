@@ -39,6 +39,7 @@ extern "C" {
 #include "agx_d3d12_tile_mapping.h"
 #include "agx_d3d12_heap_backing.h"
 #include "agx_d3d12_job_barriers.h"
+#include "agx_d3d12_copy_runs.h"
 static_assert(AGX_D3D12_HEAP_FLAG_BUFFERS == static_cast<unsigned>(D3D12DDI_HEAP_FLAG_BUFFERS), "rc87 heap flag");
 static_assert(AGX_D3D12_HEAP_FLAG_TEXTURES == (static_cast<unsigned>(D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES) |
                                                static_cast<unsigned>(D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES)),
@@ -7338,6 +7339,9 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
     AgxD3d12Device *device = nullptr;
     AgxD3d12DrawScratch *draw_scratch = nullptr; /* EXP1838: one per execution */
     AgxD3d12ClearAbsorbStats absorb = {}; /* rc76 */
+    /* COPY-RUNS receipt (GPU-COLD-3 §11b): only with the job tracker on (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1) */
+    static thread_local AgxD3d12CopyRuns copy_runs; /* per replaying thread, off the stack; reset by every take */
+    AgxD3d12CopyRuns *const runs = job_receipt ? &copy_runs : nullptr;
     AgxD3d12OwnerRefCommand(static_cast<AGX_D3D12_OWNER *>(queue->device->owner),0,0);
     if (job_receipt) {
         /* OV2: a new execution; it pairs only when every list's barriers
@@ -7372,6 +7376,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 const AgxD3d12JobBarrierRecord &r = list->job_barriers[job_barrier];
                 AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
                 AgxD3d12OwnerJobBarrierRange(r.type, r.id, r.heap, r.lo, r.hi);
+                AgxD3d12CopyRunsBreak(runs); /* an application barrier ends a copy run */
                 ReplayResolveBarrier(static_cast<AGX_D3D12_OWNER *>(list->device->owner), r);
                 AgxD3d12OwnerJobSplit(static_cast<AGX_D3D12_OWNER *>(list->device->owner)); /* OV4 */
             }
@@ -7408,6 +7413,14 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                                      command.kind != kCommandDsBind &&
                                      !(command.kind == kCommandQuery && command.query.op != kQueryResolve);
             if (job_command) AgxD3d12OwnerJobCommand(command.kind);
+            if (runs) {
+                if (command.kind == kCommandCopy)
+                    AgxD3d12CopyRunsCopy(runs, command.copy.dst, command.copy.dst_offset, command.copy.src,
+                                         command.copy.src_offset, command.copy.bytes);
+                else if (command.kind != kCommandGsBind && command.kind != kCommandHsBind &&
+                         command.kind != kCommandDsBind)
+                    AgxD3d12CopyRunsBreak(runs); /* every other command does GPU work */
+            }
             if (c >= deferred_first && c < deferred_end) {
                 /* rc76: replayed by the draw at deferred_draw (AgxD3d12OwnerDrawWithClears) */
             } else if (command.kind == kCommandCopy) {
@@ -7558,6 +7571,14 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                             static_cast<UINT>((submitted.QuadPart - replayed.QuadPart) * 1000000 / hz),
                             AdmissionUmdWaitSerial()};
     AdmissionUmdDiagnostic("measure-d3d12-execute", hr, receipt, 5);
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    /* COPY-RUNS: {copies, runs, longest run, runs >= 2, copies in them, aligned, tail, conflict splits, KiB} */
+    if (runs) {
+        UINT copy_receipt[AGX_D3D12_COPY_RUN_VALUES];
+        AgxD3d12CopyRunsTake(runs, copy_receipt);
+        if (copy_receipt[0]) AdmissionUmdDiagnostic("measure-d3d12-copy-runs", S_OK, copy_receipt, AGX_D3D12_COPY_RUN_VALUES);
+    }
+#endif
     {
         /* rc105 receipt-only: the barrier kinds of the executed lists */
         UINT barriers[AGX_D3D12_BARRIER_COUNTERS] = {};
