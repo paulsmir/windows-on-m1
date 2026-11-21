@@ -153,6 +153,10 @@ unsigned AgxWin32AsahiContextOpenRenders(struct pipe_context *);
  * word, barriers left lean, full barriers} since the last call, which resets
  * the counts. */
 void AgxWin32AsahiContextCdmBarriers(struct pipe_context *, APPLE_AGX_U32 Out[4]);
+/* BAR1 receipt-only (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): {compute jobs since
+ * the last call, then per job (at most 6) launches << 16 | application
+ * dispatches, omitted barriers}; returns the job count (0 when off). */
+unsigned AgxWin32AsahiContextCdmJobs(struct pipe_context *, APPLE_AGX_U32 Out[13]);
 /* D3D12 C47: a texture view's packed descriptor for a descriptor heap */
 APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *);
 int AgxWin32AsahiTextureDescriptor(struct pipe_context *, struct pipe_resource *,

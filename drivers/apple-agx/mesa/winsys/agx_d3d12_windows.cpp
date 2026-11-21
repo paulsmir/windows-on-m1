@@ -6417,6 +6417,11 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
   AgxWin32AsahiContextCdmBarriers(owner->Context, cdm_barriers);
   AdmissionUmdDiagnostic("measure-d3d12-cdm-barriers", S_OK, cdm_barriers, 4u);
   owner_access_set_receipt(); /* ACCESS-SET receipt (GPU-COLD-3 §4), only with APPLE_AGX_D3D12_ACCESS_SET=1 */
+  /* BAR1: per compute job {launches << 16 | app dispatches, omitted
+   * barriers}, only with APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1 */
+  UINT cdm_jobs[13];
+  if (const unsigned jobs = AgxWin32AsahiContextCdmJobs(owner->Context, cdm_jobs))
+    AdmissionUmdDiagnostic("measure-d3d12-cdm-jobs", S_OK, cdm_jobs, 1u + 2u * (jobs < 6u ? jobs : 6u));
   memset(owner->DispatchTicks, 0, sizeof(owner->DispatchTicks));
   owner->TimedDispatches = 0;
   const UINT fences[] = {static_cast<UINT>(fence - owner->ReportedFence), static_cast<UINT>(fence)};

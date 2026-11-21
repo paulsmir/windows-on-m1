@@ -712,6 +712,23 @@ void AgxWin32AsahiContextCdmBarriers(struct pipe_context *ctx, APPLE_AGX_U32 out
   (void)ctx;
 #endif
 }
+/* BAR1 receipt-only (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): CDM streams (compute
+ * jobs) finished since the last call, then per job (at most 6, oldest first)
+ * launches << 16 | application dispatches, omitted barriers; resets. 0 jobs
+ * when the receipt is off (agx_win32_cdm_barrier.h). */
+unsigned AgxWin32AsahiContextCdmJobs(struct pipe_context *ctx, APPLE_AGX_U32 out[13]) {
+  memset(out,0,13*sizeof(*out));
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(!ctx) return 0;
+  struct agx_context *n=agx_context(ctx);
+  memcpy(out,n->windows_cdm_jobs,13*sizeof(*out));
+  memset(n->windows_cdm_jobs,0,sizeof(n->windows_cdm_jobs));
+  return out[0];
+#else
+  (void)ctx;
+  return 0;
+#endif
+}
 void AgxWin32AsahiContextRetireDiagnostic(struct pipe_context *ctx,
     APPLE_AGX_U32 state[12]) {
   memset(state,0,12*sizeof(*state));
