@@ -239,8 +239,8 @@ class QueryGroup(unittest.TestCase):
             p = Path(td)
             (p / 'owner.cpp').write_text('#define APPLE_AGX_GPUVA_WINSYS 1\n' + OWNER_PRELUDE +
                                          'int AgxWin32AsahiQueryGroupBegin(pipe_context *, unsigned, pipe_query **, unsigned);\n' +
-                                         # (T) range path: switch absent in this replay -> the per-query path below
-                                         'static unsigned long GetEnvironmentVariableA(const char *, char *, unsigned long) { return 0; }\n'
+                                         # (T) range path: explicit APPLE_AGX_D3D12_RESOLVE_RANGE=0 in this replay -> the per-query path below
+                                         'static unsigned long GetEnvironmentVariableA(const char *, char *v, unsigned long) { v[0] = 48; v[1] = 0; return 1; }\n'
                                          '#include "' + str(WINSYS / 'agx_win32_resolve_range.h') + '"\n'
                                          '#define AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX 64u\n'
                                          'int AgxWin32AsahiQueryResolveTimestampRange(pipe_context *, pipe_query **, unsigned, pipe_resource *, unsigned) { abort(); }\n'

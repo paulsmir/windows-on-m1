@@ -7339,7 +7339,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
     AgxD3d12Device *device = nullptr;
     AgxD3d12DrawScratch *draw_scratch = nullptr; /* EXP1838: one per execution */
     AgxD3d12ClearAbsorbStats absorb = {}; /* rc76 */
-    /* COPY-RUNS receipt (GPU-COLD-3 §11b): only with the job tracker on (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1) */
+    /* COPY-RUNS receipt (GPU-COLD-3 §11b): only with the job tracker on - APPLE_AGX_D3D12_JOB_BARRIERS=1 with UMD
+     * measurement (owner_job_receipt_enabled); application barriers are recorded only then, and runs end at them */
     static thread_local AgxD3d12CopyRuns copy_runs; /* per replaying thread, off the stack; reset by every take */
     AgxD3d12CopyRuns *const runs = job_receipt ? &copy_runs : nullptr;
     AgxD3d12OwnerRefCommand(static_cast<AGX_D3D12_OWNER *>(queue->device->owner),0,0);

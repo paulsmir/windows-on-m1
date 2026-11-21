@@ -284,27 +284,21 @@ class LeanCdmBarrier(unittest.TestCase):
                     self.assertEqual(self.last_pattern, 'LB' * 13)
                     self.assertEqual(self.last_jobs, (0,) * 13, 'no job receipt unless asked')
 
-    def test_mode3_omits_barriers_between_direct_application_dispatches(self):
-        """BAR1: A-B omitted; full before C (precompiled) and after it (its own
-        writer barrier); D-E, E-F, F-G omitted (texture readers and image
-        writers too: this mode suspends D3D12 ordering, it is a measurement);
-        full before the indirect H; H-I omitted; full at the stream end, after
-        I. No word ever sits behind an omitted barrier: the held-back barrier
-        is written ahead of the launch that needs it."""
-        identical, receipt, words = self.stream('3')
-        self.assertFalse(identical)
-        self.assertEqual(words, [FULL] * 8)
-        self.assertEqual(self.last_pattern, 'L' 'L' 'BLB' 'L' 'L' 'L' 'L' 'BLB' 'LB' 'LB' 'LB' 'L' 'L' 'B')
-        self.assertEqual(receipt, (3, 0, 5, 8))
-        for bits in ('0x168', '0xfffff'):
-            with self.subTest(bits=bits):
-                self.assertEqual(self.stream('3', bits)[2], [FULL] * 8, 'bits apply to lean words only')
+    def test_mode3_is_closed(self):
+        """BAR1 is closed (EXP2862: mode 3 hung the GPU, TDR -> 0x116): "3" in the
+        environment must read as the full barrier - the stream byte-identical
+        to the unset case, with or without a bits override - so no process
+        environment can reach the omitting mode again."""
+        closed = self.stream('3')
+        self.assertTrue(closed[0], 'mode 3 must give the unprojected stream')
+        self.assertEqual(closed, self.stream(None))
+        self.assertEqual(self.stream('3', '0x168'), self.stream(None, '0x168'))
 
     def test_job_receipt(self):
         """APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1: one job of 9 launches, 8 of
         them application dispatches, with its omitted barriers; any other
         value keeps the receipt off. The stream itself does not change."""
-        for mode, omitted in ((None, 0), ('1', 0), ('3', 5)):
+        for mode, omitted in ((None, 0), ('1', 0), ('3', 0)):  # '3' is closed: nothing omitted
             with self.subTest(mode=mode):
                 plain = self.stream(mode)
                 with_receipt = self.stream(mode, jobs=True)

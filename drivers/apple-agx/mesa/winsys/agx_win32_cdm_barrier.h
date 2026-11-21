@@ -24,7 +24,8 @@
  *        (no image store or atomic: no PBE write) and the later reads no
  *        texture or image and has a direct grid (its indirect arguments are
  *        not fetched behind a lean barrier).
- *   3    BAR1 measurement switch (GPU-COLD-3): NO barrier between two
+ *   3    CLOSED (EXP2862 hung the GPU; parsed as the full barrier since the
+ *        promotion commit). It was the BAR1 measurement switch (GPU-COLD-3): NO barrier between two
  *        consecutive application dispatches when the later one has a direct
  *        grid. It suspends D3D12's ordering of dependent dispatches (the
  *        app's UAV barrier between a writer and a reader in one command list
@@ -97,9 +98,11 @@ agx_win32_lean_cdm_parse(const char *value)
 {
    if (!value || !value[0] || value[1])
       return AGX_WIN32_LEAN_CDM_OFF;
+   /* BAR1 closed (EXP2862): mode 3 hung the GPU (TDR -> 0x116), so the value is
+    * no longer reachable from the environment; "3" reads as the full barrier.
+    * The omit enum value is no longer produced by any input. */
    return value[0] == '1' ? AGX_WIN32_LEAN_CDM_ALL :
-          value[0] == '2' ? AGX_WIN32_LEAN_CDM_MEMORY :
-          value[0] == '3' ? AGX_WIN32_LEAN_CDM_OMIT : AGX_WIN32_LEAN_CDM_OFF;
+          value[0] == '2' ? AGX_WIN32_LEAN_CDM_MEMORY : AGX_WIN32_LEAN_CDM_OFF;
 }
 
 /* The bits override, or ~0u when absent or invalid. */

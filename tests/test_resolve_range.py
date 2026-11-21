@@ -111,7 +111,8 @@ class ResolveRange(unittest.TestCase):
 
     def test_owner_wiring(self):
         owner = OWNER.read_text()
-        self.assertIn('GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE", value, sizeof(value)) == 1 && value[0] == \'1\'',
+        # promoted after EXP2878: default ON, exactly "0" restores the per-query path
+        self.assertIn('return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE", value, sizeof(value)) == 1 && value[0] == \'0\');',
                       owner)
         fn = owner[owner.index('extern "C" HRESULT AgxD3d12OwnerResolveQueries('):]
         fn = fn[:fn.index('\n}\n')]
@@ -145,7 +146,7 @@ class ResolveRange(unittest.TestCase):
         stubs = r"""
 static unsigned long GetEnvironmentVariableA(const char *name, char *value, unsigned long size) {
  assert(!strcmp(name, "APPLE_AGX_D3D12_RESOLVE_RANGE") && size >= 2);
- if (!range_on) return 0; value[0] = '1'; value[1] = 0; return 1; }
+ value[0] = range_on ? '1' : '0'; value[1] = 0; return 1; }
 #define AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX 64u
 static int range_launch(pipe_query **q, unsigned n, pipe_resource *dst, unsigned at) {
  assert(n >= 2 && n <= 64); ++launches;

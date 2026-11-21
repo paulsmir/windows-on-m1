@@ -3631,17 +3631,18 @@ extern "C" void AgxD3d12OwnerResolveAfterDraw(AGX_D3D12_OWNER *owner) {
 
 #endif
 
-/* GPU-COLD-3 §9 (T): exactly APPLE_AGX_D3D12_RESOLVE_RANGE=1 resolves a timestamp or pipeline-statistics heap's
- * range with one launch per run of present query slots (<= 64) and one clear per run of missing ones
- * (agx_win32_resolve_range.h); absent: one launch per query slot (statistics: 11 per query), as before. Read once
- * per process. */
+/* GPU-COLD-3 §9 (T), promoted after EXP2878 (IMPROVES, RRQ identity on hardware): a timestamp or pipeline-
+ * statistics heap's range is resolved with one launch per run of present query slots (<= 64) and one clear per run of
+ * missing ones (agx_win32_resolve_range.h). DEFAULT ON. Exactly APPLE_AGX_D3D12_RESOLVE_RANGE=0 restores the per-query
+ * path (one launch per query slot; statistics: 11 per query) for bisecting; any other value or none keeps the range
+ * resolve. Read once per process. */
 #ifdef APPLE_AGX_GPUVA_WINSYS
 /* ranges above this keep the per-query path (bounded stack: 128 x 28 bytes) */
 static constexpr unsigned kResolveRangeQueries = 128u;
 static bool owner_resolve_range_enabled(void) {
   static const bool enabled = [] {
     char value[3] = {};
-    return GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE", value, sizeof(value)) == 1 && value[0] == '1';
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE", value, sizeof(value)) == 1 && value[0] == '0');
   }();
   return enabled;
 }
