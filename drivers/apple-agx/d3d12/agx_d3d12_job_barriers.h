@@ -109,6 +109,28 @@ typedef struct AGX_D3D12_JOB_CROSS {
   AGX_D3D12_JOB_RANGE_SET PlacedDst, TableDrawSet, TableDispatchSet, Compute, ShadowRender, ShadowPost;
   AGX_D3D12_JOB_VB_SKIP VbDraw, VbRender, VbLast, VbShadow;
 } AGX_D3D12_JOB_CROSS;
+/* ACCESS-SET (GPU-COLD-3 §4, receipt only; Enabled by APPLE_AGX_D3D12_ACCESS_SET=1 with the job tracker on):
+ * simulate, per application dispatch, the production barrier policy against the Windows contract - a full CDM barrier
+ * before a dispatch only when an ordering event the application recorded since the last emitted barrier applies to it:
+ *   Pend   the barrier ranges (heap, [lo, hi)) recorded since the last emitted barrier (transitions and resource UAV
+ *          barriers; AgxD3d12AccessSetBarrier), Overflow when one could not be placed (no heap) or the set filled;
+ *   Global a global UAV barrier or an aliasing barrier is pending (applies to everything);
+ *   New    barriers recorded since the last dispatch (distinguishes a fresh skip from a held one).
+ * At a dispatch's end (AgxD3d12AccessSetDispatch): no pending event -> NoBarrier; Global -> EmitGlobal; Pend overflow
+ * or the dispatch's accesses unknown (a range without heap, a full set, an unplaced descriptor table) -> EmitUnknown;
+ * a pending range overlapping an access -> EmitHit; else Skip (New) / SkipHeld - the pending events stay for later.
+ * Every Emit clears the pending set (a full barrier orders everything before it); so does a compute batch's end and
+ * any non-dispatch command in owner work (driver launches keep a full barrier on both sides). Counts only: nothing
+ * here reaches the command stream or the submission. */
+#define AGX_D3D12_ACCESS_VALUES 8u
+typedef struct AGX_D3D12_ACCESS_SET {
+  unsigned Enabled;
+  unsigned Dispatches, NoBarrier, EmitGlobal, EmitHit, EmitUnknown, Skip, SkipHeld, Events;
+  unsigned Global, New;
+  unsigned LastFlags; /* flags of the barrier just added (AgxD3d12JobBarrierAdd), for its range (AgxD3d12JobBarrierRange) */
+  AGX_D3D12_JOB_RANGE_SET Pend;
+} AGX_D3D12_ACCESS_SET;
+
 typedef struct AGX_D3D12_JOB_BARRIERS {
   AGX_D3D12_JOB_BARRIER_SET Before; /* the gap before the active command */
   AGX_D3D12_JOB_BARRIER_SET Open;   /* since the last command's Begin */
@@ -158,6 +180,8 @@ typedef struct AGX_D3D12_JOB_BARRIERS {
   unsigned DrawsSinceDispatch, LastBarrierType, LastBarrierId, LastBarrierBefore, LastBarrierAfter;
   unsigned GlobalUavSinceDispatch;
   AGX_D3D12_JOB_CROSS Cross;
+  /* ACCESS-SET (GPU-COLD-3 §4, receipt only; AgxD3d12AccessSet*): what the production barrier policy would do */
+  AGX_D3D12_ACCESS_SET Access;
 } AGX_D3D12_JOB_BARRIERS;
 #define AGX_D3D12_JOB_VERTEX 4u
 /* OV6b (receipt only): where a range came from; verdicts read bits 0 and 2 only */
@@ -214,6 +238,65 @@ static inline unsigned AgxD3d12JobRangeSetOverlaps(const AGX_D3D12_JOB_RANGE_SET
   for (i = 0; i < s->Count; ++i)
     if (s->R[i].Heap == b->Heap && b->Lo < s->R[i].Hi && s->R[i].Lo < b->Hi) return 1u;
   return 0u;
+}
+/* ACCESS-SET (receipt only): the pending ordering events are dropped (a full barrier was emitted) */
+static inline void AgxD3d12AccessSetFlush(AGX_D3D12_ACCESS_SET *a) {
+  AgxD3d12JobRangeClear(&a->Pend);
+  a->Global = 0u;
+}
+/* ACCESS-SET: the application recorded a barrier (AgxD3d12JobBarrierAdd type: 0 transition, 1 aliasing, 2 UAV with
+ * id 0 = global, 3 ranged; flags 0x8 on type 3 = aliasing) naming [lo, hi) of heap (NULL = not placeable) */
+static inline void AgxD3d12AccessSetBarrier(AGX_D3D12_ACCESS_SET *a, unsigned type, unsigned flags, unsigned id,
+                                            const void *heap, unsigned long long lo, unsigned long long hi) {
+  if (!a->Enabled) return;
+  ++a->Events;
+  ++a->New;
+  if (type == 1u || (type == 3u && (flags & 0x8u)) || (type == 2u && !id)) {
+    a->Global = 1u;
+    return;
+  }
+  AgxD3d12JobRangeAdd(&a->Pend, heap, lo, hi, 0u);
+}
+/* ACCESS-SET: an application dispatch ends; access = its root/view ranges, table = its placed descriptor-table
+ * ranges, unplaced = it bound a table the walk did not place. Returns the class (1 NoBarrier, 2 EmitGlobal,
+ * 3 EmitUnknown, 4 EmitHit, 5 Skip, 6 SkipHeld; 0 = off). */
+static inline unsigned AgxD3d12AccessSetDispatch(AGX_D3D12_ACCESS_SET *a, const AGX_D3D12_JOB_RANGE_SET *access,
+                                                 const AGX_D3D12_JOB_RANGE_SET *table, unsigned unplaced) {
+  unsigned cls, i;
+  if (!a->Enabled) return 0u;
+  ++a->Dispatches;
+  if (!a->Global && !a->Pend.Count && !a->Pend.Overflow) {
+    cls = 1u;
+  } else if (a->Global) {
+    cls = 2u;
+  } else if (a->Pend.Overflow || access->Overflow || table->Overflow || unplaced) {
+    cls = 3u;
+  } else {
+    cls = a->New ? 5u : 6u;
+    for (i = 0; i < a->Pend.Count; ++i)
+      if (AgxD3d12JobRangeSetOverlaps(access, &a->Pend.R[i]) || AgxD3d12JobRangeSetOverlaps(table, &a->Pend.R[i])) {
+        cls = 4u;
+        break;
+      }
+  }
+  switch (cls) {
+  case 1u: ++a->NoBarrier; break;
+  case 2u: ++a->EmitGlobal; break;
+  case 3u: ++a->EmitUnknown; break;
+  case 4u: ++a->EmitHit; break;
+  case 5u: ++a->Skip; break;
+  default: ++a->SkipHeld; break;
+  }
+  if (cls >= 2u && cls <= 4u) AgxD3d12AccessSetFlush(a);
+  a->New = 0u;
+  return cls;
+}
+/* ACCESS-SET receipt values {dispatches, no-barrier, emit global, emit unknown, emit hit, skip, skip held, events}
+ * since the last call, which resets the counts (not the pending events) */
+static inline void AgxD3d12AccessSetValues(AGX_D3D12_ACCESS_SET *a, unsigned values[AGX_D3D12_ACCESS_VALUES]) {
+  values[0] = a->Dispatches; values[1] = a->NoBarrier; values[2] = a->EmitGlobal; values[3] = a->EmitUnknown;
+  values[4] = a->EmitHit; values[5] = a->Skip; values[6] = a->SkipHeld; values[7] = a->Events;
+  a->Dispatches = a->NoBarrier = a->EmitGlobal = a->EmitUnknown = a->EmitHit = a->Skip = a->SkipHeld = a->Events = 0u;
 }
 /* N4c-v4 (D3D12 input assembler: a draw reads vertex data only through its
  * input layout's InputSlot; Asahi fetches only the attributes' buffers): the
@@ -336,6 +419,11 @@ static inline void AgxD3d12JobBarriersInit(AGX_D3D12_JOB_BARRIERS *j) {
   AgxD3d12JobVbSkipClear(&j->Cross.VbRender);
   AgxD3d12JobVbSkipClear(&j->Cross.VbLast);
   AgxD3d12JobVbSkipClear(&j->Cross.VbShadow);
+  /* ACCESS-SET: counts and pending events; Enabled is the caller's (environment) decision */
+  j->Access.Dispatches = j->Access.NoBarrier = j->Access.EmitGlobal = j->Access.EmitHit = 0u;
+  j->Access.EmitUnknown = j->Access.Skip = j->Access.SkipHeld = j->Access.Events = 0u;
+  j->Access.Global = j->Access.New = j->Access.LastFlags = 0u;
+  AgxD3d12JobRangeClear(&j->Access.Pend);
 }
 
 /* type 0 transition, 1 aliasing, 2 UAV (id 0 = global), 3 0022 ranged
@@ -344,6 +432,7 @@ static inline void AgxD3d12JobBarrierAdd(AGX_D3D12_JOB_BARRIERS *j, unsigned typ
                                          unsigned before, unsigned after, unsigned id) {
   AGX_D3D12_JOB_BARRIER_SET *s = &j->Open;
   unsigned i;
+  j->Access.LastFlags = flags;
   j->LastBarrierBefore = before;
   j->LastBarrierAfter = after;
   ++j->Total;
@@ -384,6 +473,7 @@ static inline void AgxD3d12JobBarrierBegin(AGX_D3D12_JOB_BARRIERS *j, unsigned k
   /* OV2: command kinds 2 dispatch, 5 draw (agx_d3d12_ddi.cpp kCommand*) */
   if (kind == 2u) ++j->DispatchesPending;
   else if (kind != 5u) {
+    AgxD3d12AccessSetFlush(&j->Access); /* ACCESS-SET: driver launches keep a full barrier on both sides */
     ++j->ForeignSince;
     j->ForeignKinds |= 1u << (kind & 31u);
     ++j->Cross.Foreign;
@@ -398,6 +488,9 @@ static inline void AgxD3d12JobBarrierBegin(AGX_D3D12_JOB_BARRIERS *j, unsigned k
 }
 
 static inline void AgxD3d12JobBarrierEnd(AGX_D3D12_JOB_BARRIERS *j) {
+  /* ACCESS-SET (receipt only): classify the ending dispatch before its ranges are merged or cleared */
+  if (j->Active == 2u)
+    (void)AgxD3d12AccessSetDispatch(&j->Access, &j->RangeDispatch, &j->Cross.TableDispatchSet, j->Cross.TableDispatch);
   /* OV2 ranges: a draw's accesses join its render batch, and the barriers
    * before it order the render's own draws only; a dispatch commits the
    * barriers before it (those after a compute batch's last dispatch order
@@ -477,6 +570,7 @@ static inline void AgxD3d12JobBarrierResolveRange(AGX_D3D12_JOB_BARRIERS *j, con
  * [lo, hi) of heap; a UAV barrier without a resource is global */
 static inline void AgxD3d12JobBarrierRange(AGX_D3D12_JOB_BARRIERS *j, unsigned type, unsigned id, const void *heap,
                                            unsigned long long lo, unsigned long long hi) {
+  AgxD3d12AccessSetBarrier(&j->Access, type, j->Access.LastFlags, id, heap, lo, hi); /* ACCESS-SET receipt */
   if (type == 2u && !id) {
     j->GlobalUavSinceDispatch = 1u;
     heap = (const void *)1;
@@ -584,6 +678,7 @@ static inline void AgxD3d12JobBarrierBatch(AGX_D3D12_JOB_BARRIERS *j, unsigned k
     j->RangeLastCompute = j->RangeCompute;
     AgxD3d12JobRangeClear(&j->RangeCompute);
     AgxD3d12JobRangeClear(&j->Cross.Compute);
+    AgxD3d12AccessSetFlush(&j->Access); /* ACCESS-SET: a CDM stream ends with the full barrier */
   }
   j->UavDrawsBase[0] = j->UavDrawsBase[1];
   j->UavDrawsBase[1] = j->UavDraws;

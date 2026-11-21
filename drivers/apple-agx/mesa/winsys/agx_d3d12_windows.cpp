@@ -682,7 +682,15 @@ extern "C" void (*AgxWin32BatchDepsExactHook)(const uint32_t *values, unsigned c
 static SRWLOCK owner_job_barriers_lock = SRWLOCK_INIT;
 static AGX_D3D12_JOB_BARRIERS owner_job_barriers;
 static INIT_ONCE owner_job_barriers_once = INIT_ONCE_STATIC_INIT;
+/* ACCESS-SET (GPU-COLD-3 §4, receipt only): exactly APPLE_AGX_D3D12_ACCESS_SET=1 turns the policy simulation on
+ * (it runs only where the job tracker runs: APPLE_AGX_D3D12_JOB_BARRIERS=1 or the OV2 features) */
+static BOOL owner_access_set_enabled(void) {
+  char value[3] = {};
+  return GetEnvironmentVariableA("APPLE_AGX_D3D12_ACCESS_SET", value, sizeof(value)) == 1 && value[0] == '1' ? TRUE
+                                                                                                              : FALSE;
+}
 static BOOL CALLBACK owner_job_barriers_init(PINIT_ONCE, PVOID, PVOID *) {
+  owner_job_barriers.Access.Enabled = owner_access_set_enabled() ? 1u : 0u;
   AgxD3d12JobBarriersInit(&owner_job_barriers);
   return TRUE;
 }
@@ -707,6 +715,18 @@ static BOOL owner_job_receipt_enabled(void) {
 extern "C" BOOL AgxD3d12OwnerJobBarriersEnabled(void) {
   InitOnceExecuteOnce(&owner_job_barriers_once, owner_job_barriers_init, NULL, NULL);
   return owner_job_receipt_enabled() || AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature ? TRUE : FALSE;
+}
+/* ACCESS-SET receipt: {dispatches, no-barrier, emit global, emit unknown, emit hit, skip, skip held, barrier events}
+ * since the last submit, only with APPLE_AGX_D3D12_ACCESS_SET=1 and the job tracker on */
+static void owner_access_set_receipt(void) {
+  UINT access_set[AGX_D3D12_ACCESS_VALUES];
+  unsigned access_on;
+  if (!AgxD3d12OwnerJobBarriersEnabled()) return;
+  AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  access_on = owner_job_barriers.Access.Enabled;
+  if (access_on) AgxD3d12AccessSetValues(&owner_job_barriers.Access, access_set);
+  ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+  if (access_on) AdmissionUmdDiagnostic("measure-d3d12-access-set", S_OK, access_set, AGX_D3D12_ACCESS_VALUES);
 }
 extern "C" void AgxD3d12OwnerJobDrawUav(void) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
@@ -6396,6 +6416,7 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
   UINT cdm_barriers[4];
   AgxWin32AsahiContextCdmBarriers(owner->Context, cdm_barriers);
   AdmissionUmdDiagnostic("measure-d3d12-cdm-barriers", S_OK, cdm_barriers, 4u);
+  owner_access_set_receipt(); /* ACCESS-SET receipt (GPU-COLD-3 §4), only with APPLE_AGX_D3D12_ACCESS_SET=1 */
   memset(owner->DispatchTicks, 0, sizeof(owner->DispatchTicks));
   owner->TimedDispatches = 0;
   const UINT fences[] = {static_cast<UINT>(fence - owner->ReportedFence), static_cast<UINT>(fence)};
