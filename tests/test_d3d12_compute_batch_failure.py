@@ -138,7 +138,8 @@ int main(int argc,char **argv) {
         # nothing in the test inserts a failure guard. Inventory all calls so
         # a new unhandled consumer cannot silently bypass this replay.
         # agx_blit.c: agx_resource_copy_region and rc103's AgxWin32AsahiCopyToLevel
-        expected = {'agx_blit.c': 2, 'agx_pipe.c': 2, 'agx_query.c': 1, 'agx_state.c': 1}
+        # agx_query.c: the native query copy plus GPU-COLD-3 (T)'s timestamp and statistics range resolves
+        expected = {'agx_blit.c': 2, 'agx_pipe.c': 2, 'agx_query.c': 3, 'agx_state.c': 1}
         for filename, count in expected.items():
             text = (self.out/'src/gallium/drivers/asahi'/filename).read_text()
             starts = list(re.finditer(r'struct agx_batch \*batch = agx_get_compute_batch\([^;]+;', text))

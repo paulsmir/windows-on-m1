@@ -12,6 +12,8 @@ extern "C" {
 #include "render_win32_transport.h"
 }
 #include "agx_win32_asahi_scene.h"
+#include "agx_win32_resolve_range.h" /* GPU-COLD-3 §9 (T) */
+#include "agx_win32_query_timestamp.h"
 #include "agx_d3d12_windows.h"
 #include "../../d3d12/agx_d3d12_shared_open.h"
 #include "../../d3d12/agx_d3d12_queue_sync.h"
@@ -3629,6 +3631,22 @@ extern "C" void AgxD3d12OwnerResolveAfterDraw(AGX_D3D12_OWNER *owner) {
 
 #endif
 
+/* GPU-COLD-3 §9 (T): exactly APPLE_AGX_D3D12_RESOLVE_RANGE=1 resolves a timestamp or pipeline-statistics heap's
+ * range with one launch per run of present query slots (<= 64) and one clear per run of missing ones
+ * (agx_win32_resolve_range.h); absent: one launch per query slot (statistics: 11 per query), as before. Read once
+ * per process. */
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* ranges above this keep the per-query path (bounded stack: 128 x 28 bytes) */
+static constexpr unsigned kResolveRangeQueries = 128u;
+static bool owner_resolve_range_enabled(void) {
+  static const bool enabled = [] {
+    char value[3] = {};
+    return GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE", value, sizeof(value)) == 1 && value[0] == '1';
+  }();
+  return enabled;
+}
+#endif
+
 extern "C" HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *owner, AGX_D3D12_QUERY_HEAP *heap, unsigned type,
                                                unsigned start, unsigned count, const AGX_D3D12_BUFFER *dst,
                                                unsigned long long offset) {
@@ -3692,6 +3710,45 @@ extern "C" HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *owner, AGX_D3D12
   if (job_heap && owner->ResolveDrained == drained) owner_job_place(job_heap, offset, offset + bytes);
 #endif
   static const UINT64 zero = 0;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  /* GPU-COLD-3 §9 (T): a timestamp heap (one value per query) or a pipeline-statistics heap (11 single-value
+   * queries per D3D12 query, result slot j = query i x 11 + value v at offset + 8 j) resolved by runs of slots */
+  const bool range_timestamps = heap->Type == 1 && values == 1u;
+  const bool range_statistics = heap->Type == 2 && heap->Slots == values;
+  const unsigned slots = count * values;
+  if (owner_resolve_range_enabled() && (range_timestamps || range_statistics) && slots >= 2u &&
+      slots <= kResolveRangeQueries) {
+    const void *present[kResolveRangeQueries];
+    struct pipe_query *queries[kResolveRangeQueries];
+    AGX_WIN32_RESOLVE_RUN runs[kResolveRangeQueries];
+    for (unsigned j = 0; j < slots; ++j) {
+      queries[j] = range_timestamps ? heap->Query[(start + j) * heap->Slots]
+                                    : heap->Query[start * heap->Slots + j];
+      present[j] = queries[j];
+    }
+    const unsigned planned = AgxWin32ResolvePlan(present, slots, AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX, runs,
+                                                 kResolveRangeQueries);
+    for (unsigned r = 0; r < planned; ++r) {
+      const AGX_WIN32_RESOLVE_RUN &run = runs[r];
+      const unsigned at = static_cast<unsigned>(offset + static_cast<unsigned long long>(run.First) * 8u);
+      if (run.Kind == AGX_WIN32_RESOLVE_ZERO) {
+        pipe->clear_buffer(pipe, resource, at, 8u * run.Count, &zero, 8);
+      } else if (run.Kind != AGX_WIN32_RESOLVE_RANGE ||
+                 !(range_timestamps
+                       ? AgxWin32AsahiQueryResolveTimestampRange(pipe, &queries[run.First], run.Count, resource, at)
+                       : AgxWin32AsahiQueryResolveCopyRange(pipe, &queries[run.First], run.Count, resource, at))) {
+        for (unsigned i = 0; i < run.Count; ++i)
+          pipe->get_query_result_resource(pipe, queries[run.First + i], PIPE_QUERY_WAIT, PIPE_QUERY_TYPE_U64, 0,
+                                          resource, at + 8u * i);
+      }
+      if (AgxWin32AsahiContextFaulted(pipe)) return owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);
+    }
+    if (planned) {
+      ++owner->PendingDispatches;
+      return S_OK;
+    }
+  }
+#endif
   for (unsigned i = 0; i < count; ++i) {
     for (unsigned v = 0; v < values; ++v) {
       const unsigned s = heap->Type == 2 ? v : (type == 1u ? 1u : 0u);

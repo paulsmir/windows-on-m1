@@ -39,7 +39,36 @@ PROGRAM = r'''
 #include "compiler/libcl/libcl.h"
 #undef KERNEL
 #define KERNEL(n) void
+static unsigned host_global_id; /* the range kernel's invocation index on the host */
+static unsigned get_global_id(unsigned dim) { (void)dim; return host_global_id; }
 #include "agx_win32_query_timestamp.cl"
+
+/* GPU-COLD-3 §9 (T): the range kernel, run as every invocation of agx_1d(32 x groups), writes exactly what the
+ * single-query kernel writes for each descriptor, and nothing past count. */
+static void range_matches_single(unsigned n, unsigned seed_base)
+{
+   static uint64_t values[64][8], addresses[64][8], single[64], range[66];
+   struct agx_win32_query_timestamp_range_desc desc[64];
+   for (unsigned q = 0; q < n; ++q) {
+      const unsigned sources = (q * 7u + seed_base) % 9u; /* 0..8 sources, some queries with none */
+      for (unsigned s = 0; s < sources; ++s) {
+         values[q][s] = (0x9e3779b97f4a7c15ull * (q + 1u) * (s + 3u)) ^ seed_base;
+         addresses[q][s] = (uintptr_t)&values[q][s];
+      }
+      desc[q].addresses_gpu = (uintptr_t)addresses[q];
+      desc[q].seed = 0x1000ull * q + seed_base;
+      desc[q].destination_gpu = (uintptr_t)&range[q + 1u];
+      desc[q].count = sources;
+      desc[q].pad = 0;
+      libagx_win32_query_timestamp((uintptr_t)addresses[q], sources, desc[q].seed, (uintptr_t)&single[q]);
+   }
+   range[0] = range[n + 1u] = 0x5a5a5a5a5a5a5a5aull;
+   for (host_global_id = 0; host_global_id < 64u + 32u; ++host_global_id)
+      libagx_win32_query_timestamp_range((uintptr_t)desc, n);
+   for (unsigned q = 0; q < n; ++q)
+      assert(range[q + 1u] == single[q]);
+   assert(range[0] == 0x5a5a5a5a5a5a5a5aull && range[n + 1u] == 0x5a5a5a5a5a5a5a5aull);
+}
 
 static void run(const uint64_t *values, unsigned count, uint64_t seed,
                 uint64_t expected)
@@ -85,6 +114,32 @@ int main(void)
    libagx_win32_query_timestamp(0, 129, 0, (uintptr_t)&destination);
    libagx_win32_query_timestamp(0, UINT32_MAX, 0, (uintptr_t)&destination);
    assert(destination == 0x1122334455667788ull);
+   for (unsigned n = 1; n <= AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX; ++n)
+      range_matches_single(n, n * 13u);
+   /* over the range cap or a descriptor over the source cap: nothing written */
+   {
+      uint64_t out = 7;
+      struct agx_win32_query_timestamp_range_desc d = {0, 0, (uintptr_t)&out, AGX_WIN32_QUERY_TIMESTAMP_MAX_SOURCES + 1u, 0};
+      host_global_id = 0;
+      libagx_win32_query_timestamp_range((uintptr_t)&d, 1);
+      assert(out == 7);
+      d.count = 0;
+      libagx_win32_query_timestamp_range((uintptr_t)&d, AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX + 1u);
+      assert(out == 7);
+      libagx_win32_query_timestamp_range((uintptr_t)&d, 1);
+      assert(out == 0); /* count 0, seed 0 */
+   }
+   /* the statistics copy: one source, seed 0 -> exactly the source value (libagx_copy_query_gl's U64 copy) */
+   {
+      static const uint64_t values[] = {0, 1, 0x8000000000000000ull, UINT64_MAX, 0x0123456789abcdefull};
+      for (unsigned i = 0; i < 5; ++i) {
+         uint64_t address = (uintptr_t)&values[i], out = 0x77;
+         struct agx_win32_query_timestamp_range_desc d = {(uintptr_t)&address, 0, (uintptr_t)&out, 1, 0};
+         host_global_id = 0;
+         libagx_win32_query_timestamp_range((uintptr_t)&d, 1);
+         assert(out == values[i]);
+      }
+   }
    return 0;
 }
 '''

@@ -9,9 +9,13 @@
 #include "compiler/libcl/libcl.h"
 #undef KERNEL
 #define KERNEL(n) static void
+/* the range kernel (GPU-COLD-3 (T)) is compiled, not replayed here: test_d3d12_query_timestamp_kernel owns it */
+static unsigned get_global_id(unsigned dim) { (void)dim; return 0; }
+#define libagx_win32_query_timestamp_range unused_timestamp_range_kernel
 #define libagx_win32_query_timestamp execute_timestamp_kernel
 #include "agx_win32_query_timestamp.cl"
 #undef libagx_win32_query_timestamp
+#undef libagx_win32_query_timestamp_range
 #define AGX_MAX_BATCHES 128
 #define AGX_MAX_OCCLUSION_QUERIES 32
 #define AGX_BO_WRITEBACK 1

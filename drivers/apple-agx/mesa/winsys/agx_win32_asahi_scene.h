@@ -161,6 +161,13 @@ unsigned AgxWin32AsahiContextCdmJobs(struct pipe_context *, APPLE_AGX_U32 Out[13
  * most 4) launches << 16 | apps, blits << 20 | further programs << 10 | other, 4 x program << 16 | launches}; returns
  * the job count (0 when off). */
 unsigned AgxWin32AsahiContextCdmKinds(struct pipe_context *, APPLE_AGX_U32 Out[25]);
+/* GPU-COLD-3 §9 (T): n (2..64) timestamp queries resolved into n consecutive U64 at Offset with ONE launch
+ * (agx_query.c, projected); 1 = recorded, 0 = not taken (resolve each query as before). */
+int AgxWin32AsahiQueryResolveTimestampRange(struct pipe_context *, struct pipe_query **Queries, unsigned Count,
+    struct pipe_resource *Resource, unsigned Offset);
+/* ... and n (2..64) single-value pipeline-statistics queries copied as U64 the same way (one launch). */
+int AgxWin32AsahiQueryResolveCopyRange(struct pipe_context *, struct pipe_query **Queries, unsigned Count,
+    struct pipe_resource *Resource, unsigned Offset);
 /* D3D12 C47: a texture view's packed descriptor for a descriptor heap */
 APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *);
 int AgxWin32AsahiTextureDescriptor(struct pipe_context *, struct pipe_resource *,
