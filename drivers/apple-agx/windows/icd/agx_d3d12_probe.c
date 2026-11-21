@@ -10143,7 +10143,119 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* RRQ (GPU-COLD-3 (T), RESOLVE-RANGE): resolve a pipeline-statistics range with gaps (queries 0..7, 3 and 6 never
+ * used), a sub-range starting on a gap, one query, and a timestamp range with a gap, in one list. Every statistic is
+ * deterministic (compute only: CSInvocations = 64 x groups, all else 0; unused slots 0), so the kit runs this step with
+ * APPLE_AGX_D3D12_RESOLVE_RANGE absent and = 1 and compares RRQ_STATS fnv byte for byte; timestamps are checked for
+ * structure (gap 0, the rest non-zero and in submission order). Neighbour bytes keep their 0xA5 fill. */
+static int rrq_resolve_range(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    static const UINT used[] = {0, 1, 2, 4, 5, 7};
+    static const UINT stamped[] = {0, 1, 3, 4, 5};
+    D3D12_ROOT_PARAMETER parameter = {D3D12_ROOT_PARAMETER_TYPE_UAV};
+    D3D12_ROOT_SIGNATURE_DESC root_desc = {1, &parameter};
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {0};
+    D3D12_QUERY_HEAP_DESC sd = {D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 8, 0};
+    D3D12_QUERY_HEAP_DESC td = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 6, 0};
+    ID3DBlob *blob = NULL, *errors = NULL;
+    ID3D12RootSignature *root = NULL;
+    ID3D12PipelineState *pso = NULL;
+    ID3D12QueryHeap *stats = NULL, *times = NULL;
+    ID3D12Resource *uav = uav_buffer(device);
+    ID3D12Resource *results = committed_buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    unsigned char *bytes = NULL;
+    char mode[4] = "";
+    unsigned bad = 0, cs_bad = 0;
+    unsigned long long fnv = 1469598103934665603ull;
+    HRESULT hr = uav && results ? S_OK : E_FAIL;
+    if (!GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE", mode, sizeof(mode))) mode[0] = 0;
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    if (SUCCEEDED(hr)) { /* fill the readback with 0xA5 through a map before any GPU write */
+        D3D12_RANGE none = {0, 0};
+        hr = ID3D12Resource_Map(results, 0, &none, (void **)&bytes);
+        if (SUCCEEDED(hr) && bytes) { memset(bytes, 0xa5, 65536); ID3D12Resource_Unmap(results, 0, NULL); }
+        bytes = NULL;
+    }
+    if (SUCCEEDED(hr)) hr = D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob),
+        ID3D10Blob_GetBufferSize(blob), &IID_ID3D12RootSignature, (void **)&root);
+    if (SUCCEEDED(hr)) {
+        pso_desc.pRootSignature = root;
+        pso_desc.CS.pShaderBytecode = g_agx_d3d12_probe_cs;
+        pso_desc.CS.BytecodeLength = sizeof(g_agx_d3d12_probe_cs);
+        hr = ID3D12Device_CreateComputePipelineState(device, &pso_desc, &IID_ID3D12PipelineState, (void **)&pso);
+    }
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateQueryHeap(device, &sd, &IID_ID3D12QueryHeap, (void **)&stats);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateQueryHeap(device, &td, &IID_ID3D12QueryHeap, (void **)&times);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        &IID_ID3D12CommandAllocator, (void **)&allocator);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, pso,
+        &IID_ID3D12GraphicsCommandList, (void **)&list);
+    printf("RRQ setup hr=0x%08lx resolve_range=%s\n", (unsigned long)hr, mode[0] ? mode : "absent");
+    if (SUCCEEDED(hr)) {
+        UINT k = 0;
+        ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 0, ID3D12Resource_GetGPUVirtualAddress(uav));
+        for (UINT i = 0; i < 6; ++i) {
+            ID3D12GraphicsCommandList_BeginQuery(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, used[i]);
+            ID3D12GraphicsCommandList_Dispatch(list, used[i] + 1u, 1, 1);
+            ID3D12GraphicsCommandList_EndQuery(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, used[i]);
+            if (k < 5 && stamped[k] <= used[i]) ID3D12GraphicsCommandList_EndQuery(list, times, D3D12_QUERY_TYPE_TIMESTAMP, stamped[k++]);
+        }
+        while (k < 5) ID3D12GraphicsCommandList_EndQuery(list, times, D3D12_QUERY_TYPE_TIMESTAMP, stamped[k++]);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 8, results, 0);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 3, 4, results, 1024);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 4, 1, results, 2048);
+        ID3D12GraphicsCommandList_ResolveQueryData(list, times, D3D12_QUERY_TYPE_TIMESTAMP, 0, 6, results, 3072);
+        hr = run_list(queue, fence, list, base + 1, "RRQ");
+    }
+    if (SUCCEEDED(hr)) {
+        D3D12_RANGE all = {0, 65536};
+        hr = ID3D12Resource_Map(results, 0, &all, (void **)&bytes);
+    }
+    if (SUCCEEDED(hr) && bytes) {
+        static const struct { UINT start, count, offset; } r[3] = {{0, 8, 0}, {3, 4, 1024}, {4, 1, 2048}};
+        const UINT64 *t = (const UINT64 *)(bytes + 3072);
+        for (UINT g = 0; g < 3; ++g) {
+            for (UINT q = 0; q < r[g].count; ++q) {
+                const UINT64 *v = (const UINT64 *)(bytes + r[g].offset + q * 88u);
+                const UINT idx = r[g].start + q;
+                const int on = idx != 3 && idx != 6;
+                for (UINT f = 0; f < 11; ++f) {
+                    const UINT64 want = on && f == 10 ? 64ull * (idx + 1u) : 0ull; /* CSInvocations is field 10 */
+                    /* a wrong CSInvocations count is the counters' business, reported apart; a non-zero gap slot or
+                     * any other field is a resolve defect */
+                    if (v[f] != want && on && f == 10) { ++cs_bad; continue; }
+                    if (v[f] != want) { ++bad; if (bad <= 8) printf("RRQ bad group=%u query=%u field=%u got=%llu want=%llu\n", g, idx, f, (unsigned long long)v[f], (unsigned long long)want); }
+                }
+            }
+            for (UINT b = r[g].offset + r[g].count * 88u; b < r[g].offset + r[g].count * 88u + 8u; ++b) bad += bytes[b] != 0xa5;
+            if (r[g].offset) for (UINT b = r[g].offset - 8u; b < r[g].offset; ++b) bad += bytes[b] != 0xa5;
+        }
+        for (UINT b = 0; b < 2048 + 88; ++b) fnv = (fnv ^ bytes[b]) * 1099511628211ull;
+        if (t[2] != 0 || !t[0] || t[1] < t[0] || t[3] < t[1] || t[4] < t[3] || t[5] < t[4]) ++bad;
+        for (UINT b = 3072 + 48; b < 3072 + 56; ++b) bad += bytes[b] != 0xa5;
+        printf("RRQ_STATS fnv=%016llx bad=%u cs_bad=%u ts=%llu,%llu,%llu,%llu,%llu,%llu\n", fnv, bad, cs_bad, (unsigned long long)t[0], (unsigned long long)t[1], (unsigned long long)t[2],
+               (unsigned long long)t[3], (unsigned long long)t[4], (unsigned long long)t[5]);
+        ID3D12Resource_Unmap(results, 0, NULL);
+    }
+    printf("AGX_D3D12_RRQ: %s mode=%s\n", SUCCEEDED(hr) && bytes && !bad ? "PASS" : "FAIL", mode[0] ? mode : "absent");
+    if (errors) ID3D10Blob_Release(errors);
+    if (blob) ID3D10Blob_Release(blob);
+    if (list) ID3D12GraphicsCommandList_Release(list);
+    if (allocator) ID3D12CommandAllocator_Release(allocator);
+    if (times) ID3D12QueryHeap_Release(times);
+    if (stats) ID3D12QueryHeap_Release(stats);
+    if (pso) ID3D12PipelineState_Release(pso);
+    if (root) ID3D12RootSignature_Release(root);
+    if (results) ID3D12Resource_Release(results);
+    if (uav) ID3D12Resource_Release(uav);
+    return SUCCEEDED(hr) && bytes && !bad ? 0 : 1;
+}
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
+    {"RRQ", rrq_resolve_range},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},

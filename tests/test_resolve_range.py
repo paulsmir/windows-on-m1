@@ -216,6 +216,23 @@ int main(int argc, char **argv) {
         self.assertTrue(all(w != 'cccccccccccccccc' and w != '0' for w in words[3:14]))
         self.assertEqual(words[14], 'cccccccccccccccc')
 
+    def test_probe_rrq_step(self):
+        """The hardware identity check: RRQ is a named isolated step, prints the arm's switch, the deterministic
+        statistics fingerprint the kit compares across arms, and covers gaps, a gap-first sub-range, one query and a
+        timestamp range."""
+        probe = (ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe.c').read_text()
+        self.assertIn('{"RRQ", rrq_resolve_range},', probe)
+        fn = probe[probe.index('static int rrq_resolve_range('):]
+        fn = fn[:fn.index('\n}\n')]
+        for line in ('GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE"',
+                     'ResolveQueryData(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 8, results, 0);',
+                     'ResolveQueryData(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 3, 4, results, 1024);',
+                     'ResolveQueryData(list, stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 4, 1, results, 2048);',
+                     'ResolveQueryData(list, times, D3D12_QUERY_TYPE_TIMESTAMP, 0, 6, results, 3072);',
+                     'printf("RRQ_STATS fnv=%016llx bad=%u cs_bad=%u', 'printf("AGX_D3D12_RRQ: %s mode=%s\\n"',
+                     'memset(bytes, 0xa5, 65536);'):
+            self.assertIn(line, fn)
+
 
 if __name__ == '__main__':
     unittest.main()
