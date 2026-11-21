@@ -48,7 +48,15 @@
 #define OPTWIN_MAX_CASES 6u
 
 enum { OPTWIN_K_S1, OPTWIN_K_S1O, OPTWIN_K_ARGS, OPTWIN_K_G1, OPTWIN_K_G1D, OPTWIN_K_G1C, OPTWIN_K_T1, OPTWIN_K_T1L,
-       OPTWIN_K_B1, OPTWIN_K_B1B, OPTWIN_K_C1, OPTWIN_K_G1U, OPTWIN_K_G1DU, OPTWIN_K_G1CU, OPTWIN_KERNELS };
+       OPTWIN_K_B1, OPTWIN_K_B1B, OPTWIN_K_C1, OPTWIN_K_G1U, OPTWIN_K_G1DU, OPTWIN_K_G1CU,
+       OPTWIN_K_G1P, OPTWIN_K_G1PU, OPTWIN_KERNELS };
+/* GATHER-SHAPE G1p: G1's independent gather over a 2^18-element (4 MiB) working set whose element e lives at
+ * (e & 4095) * 1024 + (e >> 12) of a 64 MiB region: 64 consecutive float4 (1 KiB) in each of 4096 16 KiB pages, i.e.
+ * the bytes of a 4 MB row with the pages of a 64 MB row. */
+#define OPTWIN_G1P_ELEMS_MASK 262143u
+#define OPTWIN_G1P_PAGES_MASK 4095u
+#define OPTWIN_G1P_PAGE_ELEMS 1024u
+#define OPTWIN_G1P_PAGE_SHIFT 12u
 #define OPTWIN_RES_SRC 1u      /* StructuredBuffer<float4> src / device const float4 *src (a G1 region) */
 #define OPTWIN_RES_ROWS 2u     /* cbuffer rows[912] / constant float4 *rows */
 #define OPTWIN_RES_SHADOW 4u   /* Texture2DArray<float> + comparison sampler / depth2d_array + compare sampler */
@@ -60,7 +68,13 @@ enum { OPTWIN_K_S1, OPTWIN_K_S1O, OPTWIN_K_ARGS, OPTWIN_K_G1, OPTWIN_K_G1D, OPTW
                                 * (raw UAV, no buffer SRV); compared with Apple's same G1 rows */
 /* a G1u-family kernel computes exactly what its G1-family twin computes */
 static unsigned optwin_g1_base(unsigned k) {
-    return k == OPTWIN_K_G1U ? OPTWIN_K_G1 : k == OPTWIN_K_G1DU ? OPTWIN_K_G1D : k == OPTWIN_K_G1CU ? OPTWIN_K_G1C : k;
+    return k == OPTWIN_K_G1U ? OPTWIN_K_G1 : k == OPTWIN_K_G1DU ? OPTWIN_K_G1D : k == OPTWIN_K_G1CU ? OPTWIN_K_G1C :
+           k == OPTWIN_K_G1PU ? OPTWIN_K_G1P : k;
+}
+/* the G1 gather families (their SRV forms; u forms map through optwin_g1_base) */
+static int optwin_is_gather(unsigned k) {
+    const unsigned b = optwin_g1_base(k);
+    return b == OPTWIN_K_G1 || b == OPTWIN_K_G1D || b == OPTWIN_K_G1C || b == OPTWIN_K_G1P;
 }
 
 /* Root constants b0 (8 dwords) == Metal setBytes buffer(1), same order. */
@@ -128,6 +142,16 @@ static const char optwin_body_g1c[] = /* coalesced control: consecutive lanes, c
     "  UNROLL for(uint u=0u;u<4u;++u) {\n"
     "   idx=(idx+P(pN))&P(pMask);\n"
     "   acc+=SRC(idx); } }\n"
+    " STORE(lin,acc.x+acc.y+acc.z+acc.w);\n";
+static const char optwin_body_g1p[] = /* G1's gather with the GATHER-SHAPE page spread (OPTWIN_G1P_*) */
+    " uint lin=gid.y*P(pW)+gid.x;\n"
+    " uint idx=lin;\n"
+    " float4 acc=float4(0.0f,0.0f,0.0f,0.0f);\n"
+    " LOOP for(uint i=0u;i<P(pR);++i) {\n"
+    "  UNROLL for(uint u=0u;u<4u;++u) {\n"
+    "   idx=(idx+lin)*1664525u+1013904223u;\n"
+    "   uint e=idx&262143u;\n"
+    "   acc+=SRC((e&4095u)*1024u+(e>>12u)); } }\n"
     " STORE(lin,acc.x+acc.y+acc.z+acc.w);\n";
 static const char optwin_body_t1[] = /* depth compare: uv = frac(uv*a + b), SampleCmpLevelZero, layer = i % 6 */
     " uint lin=gid.y*P(pW)+gid.x;\n"
@@ -197,6 +221,8 @@ static const optwin_kernel optwin_kernels[OPTWIN_KERNELS] = {
     {"G1u", OPTWIN_RES_SRCU, 4u, 16u, "load", optwin_body_g1},
     {"G1du", OPTWIN_RES_SRCU, 4u, 16u, "load", optwin_body_g1d},
     {"G1cu", OPTWIN_RES_SRCU, 4u, 16u, "load", optwin_body_g1c},
+    {"G1p", OPTWIN_RES_SRC, 4u, 16u, "load", optwin_body_g1p},
+    {"G1pu", OPTWIN_RES_SRCU, 4u, 16u, "load", optwin_body_g1p},
 };
 
 /* Batch 1, in run order. Shapes per variant: N32 (one 32x1 group, the variant's R_lat), L1 / L8 / W56 / W224 =
@@ -387,11 +413,15 @@ static float optwin_expect_s1o(unsigned lin, unsigned R, float a, float b, int i
 static float optwin_expect_g1(unsigned kernel, unsigned lin, const optwin_params *p, const float *region) {
     volatile float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     volatile float s;
-    unsigned idx = kernel == OPTWIN_K_G1 ? lin : lin & p->mask, i, c;
+    unsigned idx = kernel == OPTWIN_K_G1 || kernel == OPTWIN_K_G1P ? lin : lin & p->mask, i, c;
     for (i = 0u; i < p->R * 4u; ++i) {
         const float *v;
         if (kernel == OPTWIN_K_G1) { idx = (idx + lin) * 1664525u + 1013904223u; v = region + 4u * (idx & p->mask); }
         else if (kernel == OPTWIN_K_G1C) { idx = (idx + p->n) & p->mask; v = region + 4u * idx; }
+        else if (kernel == OPTWIN_K_G1P) {
+            const unsigned e = (idx = (idx + lin) * 1664525u + 1013904223u) & OPTWIN_G1P_ELEMS_MASK;
+            v = region + 4u * ((e & OPTWIN_G1P_PAGES_MASK) * OPTWIN_G1P_PAGE_ELEMS + (e >> OPTWIN_G1P_PAGE_SHIFT));
+        }
         else v = region + 4u * idx;
         for (c = 0u; c < 4u; ++c) acc[c] = acc[c] + v[c];
         if (kernel == OPTWIN_K_G1D) idx = (unsigned)v[3];
@@ -474,7 +504,7 @@ static int optwin_oracle_lane(const optwin_variant *v, const optwin_case *c, uns
                  optwin_f2u(v->kernel == OPTWIN_K_S1 ? optwin_expect_s1(lin, p.R, p.a, p.b, 0, 0) : optwin_expect_s1o(lin, p.R, p.a, p.b, 0, 0)));
         return 0;
     }
-    if (optwin_g1_base(v->kernel) != v->kernel || v->kernel == OPTWIN_K_G1 || v->kernel == OPTWIN_K_G1D || v->kernel == OPTWIN_K_G1C) {
+    if (optwin_is_gather(v->kernel)) {
         const unsigned e = optwin_f2u(optwin_expect_g1(optwin_g1_base(v->kernel), lin, &p, data + optwin_region_offset(v->region) / 4u));
         snprintf(form, form_size, "exact expect 0x%08x", e);
         return e == gpu;
@@ -514,7 +544,7 @@ static void optwin_print_case(const optwin_variant *v, const optwin_case *c, con
            "indirect=%u alt=%u na=%u nb=%u ta_ms=%.4f tb_ms=%.4f per_dispatch_ms=%.4f per_group_ns=%.3f op=%s "
            "simd_op_ns=%.4f gbps=%.3f wall_a_ms=%.3f wall_b_ms=%.3f p6_pct=%.2f\n",
            v->probe, v->variant, c->shape, k->name, c->ntx, c->nty, c->gx, c->gy, optwin_threads(c), c->R,
-           optwin_g1_base(v->kernel) == OPTWIN_K_G1 || optwin_g1_base(v->kernel) == OPTWIN_K_G1D || optwin_g1_base(v->kernel) == OPTWIN_K_G1C ? optwin_region_elems(v->region) >> 16 : 0u,
+           optwin_is_gather(v->kernel) ? optwin_region_elems(v->region) >> 16 : 0u,
            v->indirect, v->alt, c->na, c->nb, best[0], best[1], per, per > 0.0 ? per * 1e6 / groups : -1.0, k->op,
            per > 0.0 && ops > 0.0 ? per * 1e6 / (ops / 32.0) : -1.0,
            per > 0.0 && k->bytes_per_op ? ops * (double)k->bytes_per_op / (per * 1e6) : 0.0, wall[0], wall[1], p6_pct);
@@ -565,6 +595,15 @@ static const optwin_variant optwin_sweep_variants[] = {
     {"SWEEP", "G1du_16M", OPTWIN_K_G1DU, 256u, 1u, 22u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
     {"SWEEP", "G1du_64M", OPTWIN_K_G1DU, 256u, 1u, 24u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
     {"SWEEP", "G1cu_64M", OPTWIN_K_G1CU, 256u, 1u, 24u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    /* GATHER-SHAPE (GPU-COLD-3 §6): pages against bytes. G1u_32M fills the dense curve; G1cu (a new page per load)
+     * at 1..32 MB walks 64..2048 pages with few bytes; G1pu_4M64M = 4 MB of bytes over the 4096 pages of 64 MB. */
+    {"SWEEP", "G1u_32M", OPTWIN_K_G1U, 256u, 1u, 23u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1cu_1M", OPTWIN_K_G1CU, 256u, 1u, 18u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1cu_4M", OPTWIN_K_G1CU, 256u, 1u, 20u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1cu_8M", OPTWIN_K_G1CU, 256u, 1u, 21u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1cu_16M", OPTWIN_K_G1CU, 256u, 1u, 22u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1cu_32M", OPTWIN_K_G1CU, 256u, 1u, 23u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
+    {"SWEEP", "G1pu_4M64M", OPTWIN_K_G1PU, 256u, 1u, 24u, 0u, 0u, 128u, 32u, 8u, 16u, 1840u, 1u, 0.0f, 0.0f, 0.0f},
     {"SWEEP", "S1_256", OPTWIN_K_S1, 256u, 1u, 0u, 0u, 0u, 4096u, 4096u, 4096u, 1024u, 3600u, 1u, OPTWIN_A, OPTWIN_B, 0.0f},
 };
 #define OPTWIN_SWEEP_VARIANTS (sizeof(optwin_sweep_variants) / sizeof(optwin_sweep_variants[0]))

@@ -10472,8 +10472,7 @@ static int optwin_run(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fen
         for (unsigned m=0;m<n;++m) best[m][0]=best[m][1]=wall[m][0]=wall[m][1]=1e30;
         QueryPerformanceCounter(&begin);
         /* MP-1 (architect 2026-11-13): the gather rows get 5 reps (N32 4 MB spread 299..378 ns) */
-        const unsigned reps=optwin_g1_base(v->kernel)==OPTWIN_K_G1 || optwin_g1_base(v->kernel)==OPTWIN_K_G1D ||
-                            optwin_g1_base(v->kernel)==OPTWIN_K_G1C ? OPTWIN_GATHER_REPS : OPTWIN_REPS;
+        const unsigned reps=optwin_is_gather(v->kernel) ? OPTWIN_GATHER_REPS : OPTWIN_REPS;
         for (unsigned rep=0;rep<reps && SUCCEEDED(hr);++rep)
             for (unsigned m=0;m<n && SUCCEEDED(hr);++m)
                 for (unsigned k=0;k<2u && SUCCEEDED(hr);++k) {

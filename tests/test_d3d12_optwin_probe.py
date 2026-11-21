@@ -238,7 +238,10 @@ int main(void) {
     # line are what the bench and the macOS session join on; a drift on one side or in the list breaks the join.
     SWEEP_ROWS = [(f'{k}_{n}', k, b) for k in ('G1u', 'G1du') for n, b in (
         ('256K', 256 << 10), ('512K', 512 << 10), ('1M', 1 << 20), ('2M', 2 << 20), ('4M', 4 << 20),
-        ('8M', 8 << 20), ('16M', 16 << 20), ('64M', 64 << 20))] + [('G1cu_64M', 'G1cu', 64 << 20), ('S1_256', 'S1', 0)]
+        ('8M', 8 << 20), ('16M', 16 << 20), ('64M', 64 << 20))] + [('G1cu_64M', 'G1cu', 64 << 20)] \
+        + [('G1u_32M', 'G1u', 32 << 20)] + [(f'G1cu_{n}', 'G1cu', b) for n, b in (
+            ('1M', 1 << 20), ('4M', 4 << 20), ('8M', 8 << 20), ('16M', 16 << 20), ('32M', 32 << 20))] \
+        + [('G1pu_4M64M', 'G1pu', 64 << 20), ('S1_256', 'S1', 0)]
     ROW_KEYS = ['name', 'shape', 'kernel', 'region_kib', 'begin_utc', 'begin_qpc', 'end_utc', 'end_qpc', 'qpc_hz',
                 'reps', 'got', 'median_ms', 'min_ms', 'p90_ms', 'p6_pct']
 
@@ -248,8 +251,10 @@ int main(void) {
 #include "agx_d3d12_probe_cs_optwin.h"
 static const optwin_variant *classic(const optwin_variant *v) { /* the first OPTWIN row of the same kernel and group */
  unsigned i;
+ /* GATHER-SHAPE G1pu has no OPTWIN row: it takes G1u's shape, R and constants */
+ const unsigned k = v->kernel == OPTWIN_K_G1PU ? OPTWIN_K_G1U : v->kernel;
  for (i = 0; i < OPTWIN_VARIANTS; ++i)
-  if (optwin_variants[i].kernel == v->kernel && optwin_variants[i].ntx == v->ntx && optwin_variants[i].nty == v->nty &&
+  if (optwin_variants[i].kernel == k && optwin_variants[i].ntx == v->ntx && optwin_variants[i].nty == v->nty &&
       !optwin_variants[i].alt && !optwin_variants[i].indirect) return &optwin_variants[i];
  return NULL;
 }
@@ -294,6 +299,46 @@ int main(void) {
         rows = [line.split() for line in out.splitlines()]
         self.assertEqual([(r[0], r[1], int(r[2])) for r in rows], self.SWEEP_ROWS)
         self.assertTrue(all(r[3:] == ['N32', 'GM'] for r in rows))
+
+    def test_g1p_spreads_4mb_of_bytes_over_4096_pages(self):
+        """GATHER-SHAPE: G1p touches exactly 2^18 distinct float4 (4 MiB) in exactly 4096 16 KiB pages of its 64 MiB
+        region, 64 per page; its oracle (optwin_expect_g1) follows the kernel text's index walk; the u form maps to it."""
+        out = run_c(r"""
+#include <assert.h>
+#include "agx_d3d12_probe_cs_optwin.h"
+int main(void) {
+ static unsigned char seen[1u << 22], page[4096];
+ unsigned e, pages = 0, elems = 0;
+ for (e = 0; e <= OPTWIN_G1P_ELEMS_MASK; ++e) {
+  const unsigned a = (e & OPTWIN_G1P_PAGES_MASK) * OPTWIN_G1P_PAGE_ELEMS + (e >> OPTWIN_G1P_PAGE_SHIFT);
+  assert(a < (1u << 22) && !seen[a]); seen[a] = 1; ++elems;
+  if (!page[a / 1024u]++) ++pages;
+ }
+ for (e = 0; e < 4096u; ++e) assert(page[e] == 64u);
+ assert(optwin_g1_base(OPTWIN_K_G1PU) == OPTWIN_K_G1P && optwin_is_gather(OPTWIN_K_G1PU) && optwin_is_gather(OPTWIN_K_G1P));
+ assert(!strcmp(optwin_kernels[OPTWIN_K_G1PU].name, "G1pu") && optwin_kernels[OPTWIN_K_G1PU].res == OPTWIN_RES_SRCU);
+ {
+  /* oracle against a direct walk of the kernel text on a synthetic region */
+  float *r = (float *)malloc(64u << 20); optwin_params p = {3u, (1u << 22) - 1u, 0u, 0u, 1840u, 0.f, 0.f, 0.f};
+  unsigned i, lin = 777u, idx = 777u; volatile float acc[4] = {0, 0, 0, 0}; volatile float s;
+  assert(r); for (i = 0; i < (1u << 24); ++i) r[i] = (float)(i % 1000u) * 0.001f;
+  for (i = 0; i < p.R * 4u; ++i) {
+   unsigned q, c; idx = (idx + lin) * 1664525u + 1013904223u; q = idx & 262143u;
+   for (c = 0; c < 4u; ++c) acc[c] = acc[c] + r[4u * ((q & 4095u) * 1024u + (q >> 12u)) + c];
+  }
+  s = acc[0]; s = s + acc[1]; s = s + acc[2]; s = s + acc[3];
+  assert(s == optwin_expect_g1(OPTWIN_K_G1P, lin, &p, r));
+  free(r);
+ }
+ printf("G1P_OK %u %u\n", elems, pages);
+ return 0;
+}""")
+        self.assertEqual(out.split(), ['G1P_OK', str(1 << 18), '4096'])
+        body = HEADER.read_text()
+        body = body[body.index('optwin_body_g1p[]'):]
+        body = body[:body.index(';\n')]
+        self.assertIn('uint e=idx&262143u;', body)
+        self.assertIn('acc+=SRC((e&4095u)*1024u+(e>>12u));', body)
 
     def test_sweep_parameters_selector_and_row_line(self):
         out = run_c(r"""
