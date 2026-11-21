@@ -24,6 +24,21 @@
  *        (no image store or atomic: no PBE write) and the later reads no
  *        texture or image and has a direct grid (its indirect arguments are
  *        not fetched behind a lean barrier).
+ *   3    BAR1 measurement switch (GPU-COLD-3): NO barrier between two
+ *        consecutive application dispatches when the later one has a direct
+ *        grid. It suspends D3D12's ordering of dependent dispatches (the
+ *        app's UAV barrier between a writer and a reader in one command list
+ *        is not honoured inside a CDM stream); it is a bound on the barrier
+ *        cost, not a correctness claim. Every other barrier is Asahi's full
+ *        word: before an indirect-grid dispatch (its arguments are never
+ *        fetched early), on both sides of precompiled kernels and compute
+ *        blits, and at the end of every CDM stream. The omitted barrier is
+ *        never written: the launch after it emits the full word first when
+ *        the pair needs one, and agx_win32_cdm_finish emits it before the
+ *        terminator, so no other word ever sits behind a missing barrier.
+ * APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1 (receipt only, any mode): per CDM stream
+ *   (one compute job) its launches, application dispatches and omitted
+ *   barriers, reported at the next submit (AgxWin32AsahiContextCdmJobs).
  * APPLE_AGX_D3D12_LEAN_CDM_BITS=0xNNNNN (optional, with 1 or 2): bits 0..19
  *   of the lean barrier instead of the default, to bisect on hardware which
  *   unknown bits a mismatching image needs; 0xfffff makes the lean word the
@@ -51,7 +66,14 @@ enum {
    AGX_WIN32_LEAN_CDM_OFF = 0,
    AGX_WIN32_LEAN_CDM_ALL = 1,
    AGX_WIN32_LEAN_CDM_MEMORY = 2,
+   AGX_WIN32_LEAN_CDM_OMIT = 3,
 };
+
+/* AgxWin32AsahiContextCdmJobs: {jobs since the last call, then per job (at
+ * most AGX_WIN32_CDM_JOB_SLOTS, oldest first) launches << 16 | application
+ * dispatches, omitted barriers} */
+#define AGX_WIN32_CDM_JOB_SLOTS 6
+#define AGX_WIN32_CDM_JOB_WORDS (1 + 2 * AGX_WIN32_CDM_JOB_SLOTS)
 
 /* Launch class bits. 0 = not an application dispatch: always full. */
 #define AGX_WIN32_CDM_APP              (1u << 0)
@@ -67,7 +89,8 @@ agx_win32_lean_cdm_parse(const char *value)
    if (!value || !value[0] || value[1])
       return AGX_WIN32_LEAN_CDM_OFF;
    return value[0] == '1' ? AGX_WIN32_LEAN_CDM_ALL :
-          value[0] == '2' ? AGX_WIN32_LEAN_CDM_MEMORY : AGX_WIN32_LEAN_CDM_OFF;
+          value[0] == '2' ? AGX_WIN32_LEAN_CDM_MEMORY :
+          value[0] == '3' ? AGX_WIN32_LEAN_CDM_OMIT : AGX_WIN32_LEAN_CDM_OFF;
 }
 
 /* The bits override, or ~0u when absent or invalid. */
@@ -93,6 +116,17 @@ agx_win32_lean_cdm_mode(void)
    return (unsigned)mode;
 }
 
+static inline bool
+agx_win32_cdm_job_receipt(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *v = getenv("APPLE_AGX_D3D12_CDM_JOB_RECEIPT");
+      on = v && v[0] == '1' && !v[1];
+   }
+   return on != 0;
+}
+
 static inline uint32_t
 agx_win32_lean_cdm_bits(void)
 {
@@ -111,7 +145,7 @@ agx_win32_cdm_writer_lean(unsigned mode, unsigned writer)
 {
    if (!(writer & AGX_WIN32_CDM_APP))
       return false;
-   if (mode == AGX_WIN32_LEAN_CDM_ALL)
+   if (mode == AGX_WIN32_LEAN_CDM_ALL || mode == AGX_WIN32_LEAN_CDM_OMIT)
       return true;
    return mode == AGX_WIN32_LEAN_CDM_MEMORY && (writer & AGX_WIN32_CDM_NO_IMAGE_WRITES);
 }
@@ -124,6 +158,8 @@ agx_win32_cdm_pair_lean(unsigned mode, unsigned writer, unsigned reader)
       return false;
    if (mode == AGX_WIN32_LEAN_CDM_ALL)
       return true;
+   if (mode == AGX_WIN32_LEAN_CDM_OMIT)
+      return !(reader & AGX_WIN32_CDM_INDIRECT);
    return (reader & AGX_WIN32_CDM_NO_TEXTURE_READS) && !(reader & AGX_WIN32_CDM_INDIRECT);
 }
 
@@ -148,22 +184,33 @@ agx_win32_cdm_lean_barrier(uint32_t *out, enum agx_chip chip, uint32_t bits)
    return out;
 }
 
-/* Before a launch of class `cls`: keep or upgrade the batch's provisional
- * lean barrier. ctx->windows_cdm_barriers: barriers left lean, full ones. */
-static inline void
-agx_win32_cdm_before_launch(struct agx_batch *batch, enum agx_chip chip,
-                            unsigned mode, unsigned cls)
+/* Before a launch of class `cls` written at `out`: keep or upgrade the
+ * batch's provisional lean barrier (modes 1, 2: rewritten in place), or in
+ * mode 3 emit the held-back full barrier at `out` unless the pair may go
+ * without. ctx->windows_cdm_barriers: barriers left lean (mode 3: omitted),
+ * full ones. Returns where the launch goes. */
+static inline uint32_t *
+agx_win32_cdm_before_launch(struct agx_batch *batch, uint32_t *out,
+                            enum agx_chip chip, unsigned mode, unsigned cls)
 {
+   ++batch->windows_cdm_job_launches;
+   if (cls & AGX_WIN32_CDM_APP)
+      ++batch->windows_cdm_job_apps;
    uint32_t *pending = batch->windows_cdm_lean;
    if (!pending)
-      return;
+      return out;
    batch->windows_cdm_lean = NULL;
    if (agx_win32_cdm_pair_lean(mode, batch->windows_cdm_lean_writer, cls)) {
       ++batch->ctx->windows_cdm_barriers[0];
-      return;
+      if (mode == AGX_WIN32_LEAN_CDM_OMIT)
+         ++batch->windows_cdm_job_omitted;
+      return out;
    }
-   agx_cdm_barrier(pending, chip);
    ++batch->ctx->windows_cdm_barriers[1];
+   if (mode == AGX_WIN32_LEAN_CDM_OMIT)
+      return agx_cdm_barrier(out, chip);
+   agx_cdm_barrier(pending, chip);
+   return out;
 }
 
 /* After a launch of class `cls`: its barrier, lean only provisionally. */
@@ -177,20 +224,49 @@ agx_win32_cdm_after_launch(struct agx_batch *batch, uint32_t *out,
    }
    batch->windows_cdm_lean = out;
    batch->windows_cdm_lean_writer = cls;
+   if (mode == AGX_WIN32_LEAN_CDM_OMIT) {
+      batch->ctx->windows_cdm_barriers[3] = 0; /* no word is written */
+      return out;
+   }
    uint32_t *end = agx_win32_cdm_lean_barrier(out, chip, agx_win32_lean_cdm_bits());
    memcpy(&batch->ctx->windows_cdm_barriers[3], out, sizeof(uint32_t));
    return end;
 }
 
-/* The last barrier of a CDM stream is always the full one. */
+/* The job's counts into the receipt ring (APPLE_AGX_D3D12_CDM_JOB_RECEIPT). */
+static inline void
+agx_win32_cdm_record_job(struct agx_batch *batch)
+{
+   if (!batch->windows_cdm_job_launches || !agx_win32_cdm_job_receipt())
+      return;
+   uint32_t *jobs = batch->ctx->windows_cdm_jobs;
+   const uint32_t slot = jobs[0] % AGX_WIN32_CDM_JOB_SLOTS;
+   if (jobs[0] < AGX_WIN32_CDM_JOB_SLOTS) {
+      jobs[1 + 2 * slot] = (batch->windows_cdm_job_launches << 16) |
+                           (batch->windows_cdm_job_apps & 0xffffu);
+      jobs[2 + 2 * slot] = batch->windows_cdm_job_omitted;
+   }
+   ++jobs[0];
+}
+
+/* The last barrier of a CDM stream is always the full one: rewritten in
+ * place (modes 1, 2) or, held back (mode 3), written now at the stream's end
+ * before the terminator. */
 static inline void
 agx_win32_cdm_finish(struct agx_batch *batch, enum agx_chip chip)
 {
-   if (!batch->windows_cdm_lean)
-      return;
-   agx_cdm_barrier(batch->windows_cdm_lean, chip);
-   batch->windows_cdm_lean = NULL;
-   ++batch->ctx->windows_cdm_barriers[1];
+   if (batch->windows_cdm_lean) {
+      if (agx_win32_lean_cdm_mode() == AGX_WIN32_LEAN_CDM_OMIT)
+         batch->cdm.current = (void *)agx_cdm_barrier((uint32_t *)batch->cdm.current, chip);
+      else
+         agx_cdm_barrier(batch->windows_cdm_lean, chip);
+      batch->windows_cdm_lean = NULL;
+      ++batch->ctx->windows_cdm_barriers[1];
+   }
+   agx_win32_cdm_record_job(batch);
+   batch->windows_cdm_job_launches = 0;
+   batch->windows_cdm_job_apps = 0;
+   batch->windows_cdm_job_omitted = 0;
 }
 #endif /* !AGX_WIN32_CDM_BARRIER_NO_STREAM */
 

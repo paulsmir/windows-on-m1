@@ -26,7 +26,10 @@ def project_state_header(h):
              '   /* rc101: the provisional lean barrier after the last launch, and\n'
              '    * that launch\'s class (agx_win32_cdm_barrier.h) */\n'
              '   uint32_t *windows_cdm_lean;\n'
-             '   unsigned windows_cdm_lean_writer;\n};')
+             '   unsigned windows_cdm_lean_writer;\n'
+             '   /* BAR1: this CDM stream\'s launches, application dispatches and\n'
+             '    * omitted barriers (APPLE_AGX_D3D12_CDM_JOB_RECEIPT) */\n'
+             '   unsigned windows_cdm_job_launches, windows_cdm_job_apps, windows_cdm_job_omitted;\n};')
     h = once(h, '   struct agx_scratch scratch_cs;\n};',
              '   struct agx_scratch scratch_cs;\n\n'
              '   /* rc101: the class of the application dispatch being launched\n'
@@ -34,7 +37,9 @@ def project_state_header(h):
              '    * barriers left lean and full since the last receipt, the mode\n'
              '    * of the last launch and the last lean word */\n'
              '   unsigned windows_cdm_app_class, windows_cdm_launch_class;\n'
-             '   uint32_t windows_cdm_barriers[4];\n};')
+             '   uint32_t windows_cdm_barriers[4];\n'
+             '   /* BAR1: per-job counts since the last receipt (AGX_WIN32_CDM_JOB_WORDS) */\n'
+             '   uint32_t windows_cdm_jobs[13];\n};')
     h = once(h, '#include "agx_win32_stream_scratch.h"',
              '#include "agx_win32_stream_scratch.h"\n\n'
              '/* rc101: the full barrier ends every CDM stream (agx_state.c) */\n'
@@ -65,7 +70,7 @@ def project_state(s):
    ctx->windows_cdm_barriers[2] = lean_mode;
    if (grid.mode != AGX_CDM_MODE_DIRECT)
       lean_class |= AGX_WIN32_CDM_INDIRECT;
-   agx_win32_cdm_before_launch(batch, dev->chip, lean_mode, lean_class);
+   out = agx_win32_cdm_before_launch(batch, out, dev->chip, lean_mode, lean_class);
    out = agx_cdm_launch(out, dev->chip, grid, wg, launch, usc);
    out = agx_win32_cdm_after_launch(batch, out, dev->chip, lean_mode, lean_class);
 ''')
@@ -99,6 +104,8 @@ agx_win32_cdm_batch_finish(struct agx_batch *batch)
 def project_batch(s):
     return once(s, '   batch->incoherent_writes = false;\n   agx_bo_unreference(dev, batch->sampler_heap.bo);\n',
                 '   batch->incoherent_writes = false;\n   batch->windows_cdm_lean = NULL;\n'
+                '   batch->windows_cdm_job_launches = 0;\n   batch->windows_cdm_job_apps = 0;\n'
+                '   batch->windows_cdm_job_omitted = 0;\n'
                 '   agx_bo_unreference(dev, batch->sampler_heap.bo);\n')
 
 
