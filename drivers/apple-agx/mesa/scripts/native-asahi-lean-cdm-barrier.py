@@ -29,7 +29,10 @@ def project_state_header(h):
              '   unsigned windows_cdm_lean_writer;\n'
              '   /* BAR1: this CDM stream\'s launches, application dispatches and\n'
              '    * omitted barriers (APPLE_AGX_D3D12_CDM_JOB_RECEIPT) */\n'
-             '   unsigned windows_cdm_job_launches, windows_cdm_job_apps, windows_cdm_job_omitted;\n};')
+             '   unsigned windows_cdm_job_launches, windows_cdm_job_apps, windows_cdm_job_omitted;\n'
+             '   /* LAUNCH-KINDS: this CDM stream\'s driver launches by kind (receipt only) */\n'
+             '   unsigned windows_cdm_job_blits, windows_cdm_job_others, windows_cdm_job_prog_more;\n'
+             '   unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];\n};')
     h = once(h, '   struct agx_scratch scratch_cs;\n};',
              '   struct agx_scratch scratch_cs;\n\n'
              '   /* rc101: the class of the application dispatch being launched\n'
@@ -39,7 +42,11 @@ def project_state_header(h):
              '   unsigned windows_cdm_app_class, windows_cdm_launch_class;\n'
              '   uint32_t windows_cdm_barriers[4];\n'
              '   /* BAR1: per-job counts since the last receipt (AGX_WIN32_CDM_JOB_WORDS) */\n'
-             '   uint32_t windows_cdm_jobs[13];\n};')
+             '   uint32_t windows_cdm_jobs[13];\n'
+             '   /* LAUNCH-KINDS: the precompiled program being launched + 1 (agx_launch_precomp), a compute blit\n'
+             '    * being launched, and the per-job kinds since the last receipt (AGX_WIN32_CDM_KIND_WORDS) */\n'
+             '   unsigned windows_cdm_precomp, windows_cdm_blit;\n'
+             '   uint32_t windows_cdm_kinds[25];\n};')
     h = once(h, '#include "agx_win32_stream_scratch.h"',
              '#include "agx_win32_stream_scratch.h"\n\n'
              '/* rc101: the full barrier ends every CDM stream (agx_state.c) */\n'
@@ -89,14 +96,28 @@ agx_win32_cdm_batch_finish(struct agx_batch *batch)
    agx_win32_cdm_finish(batch, agx_device(batch->ctx->base.screen)->chip);
 }
 ''')
+    # LAUNCH-KINDS: the precompiled program being launched (receipt only)
+    s = once(s, '''   agx_batch_add_bo(batch, cs->bo);
+   agx_launch_internal(batch, grid, cs->b.workgroup, cs->b.launch,
+                       MESA_SHADER_COMPUTE, usc);
+}
+''', '''   agx_batch_add_bo(batch, cs->bo);
+   batch->ctx->windows_cdm_precomp = (unsigned)program + 1u;
+   agx_launch_internal(batch, grid, cs->b.workgroup, cs->b.launch,
+                       MESA_SHADER_COMPUTE, usc);
+   batch->ctx->windows_cdm_precomp = 0;
+}
+''')
     # Compute blits (asahi_compute_blit) also launch through launch_grid.
     s = once(s, '''   agx_launch(batch, grid, wg, cs, NULL, MESA_SHADER_COMPUTE,
               info->variable_shared_mem);
 ''', '''   ctx->windows_cdm_app_class = ctx->compute_blitter.active ? 0u :
       AGX_WIN32_CDM_APP | uncompiled->info.windows_cdm_class;
+   ctx->windows_cdm_blit = ctx->compute_blitter.active ? 1u : 0u;
    agx_launch(batch, grid, wg, cs, NULL, MESA_SHADER_COMPUTE,
               info->variable_shared_mem);
    ctx->windows_cdm_app_class = 0;
+   ctx->windows_cdm_blit = 0;
 ''')
     return s
 
@@ -106,6 +127,8 @@ def project_batch(s):
                 '   batch->incoherent_writes = false;\n   batch->windows_cdm_lean = NULL;\n'
                 '   batch->windows_cdm_job_launches = 0;\n   batch->windows_cdm_job_apps = 0;\n'
                 '   batch->windows_cdm_job_omitted = 0;\n'
+                '   batch->windows_cdm_job_blits = batch->windows_cdm_job_others = batch->windows_cdm_job_prog_more = 0;\n'
+                '   for (unsigned k = 0; k < 4; ++k) batch->windows_cdm_job_prog[k] = batch->windows_cdm_job_prog_n[k] = 0;\n'
                 '   agx_bo_unreference(dev, batch->sampler_heap.bo);\n')
 
 

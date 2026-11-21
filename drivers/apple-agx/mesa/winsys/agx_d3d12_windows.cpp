@@ -6422,6 +6422,10 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
   UINT cdm_jobs[13];
   if (const unsigned jobs = AgxWin32AsahiContextCdmJobs(owner->Context, cdm_jobs))
     AdmissionUmdDiagnostic("measure-d3d12-cdm-jobs", S_OK, cdm_jobs, 1u + 2u * (jobs < 6u ? jobs : 6u));
+  /* LAUNCH-KINDS: per compute job its driver launches by kind (same switch) */
+  UINT cdm_kinds[25];
+  if (const unsigned kjobs = AgxWin32AsahiContextCdmKinds(owner->Context, cdm_kinds))
+    AdmissionUmdDiagnostic("measure-d3d12-cdm-kinds", S_OK, cdm_kinds, 1u + 6u * (kjobs < 4u ? kjobs : 4u));
   memset(owner->DispatchTicks, 0, sizeof(owner->DispatchTicks));
   owner->TimedDispatches = 0;
   const UINT fences[] = {static_cast<UINT>(fence - owner->ReportedFence), static_cast<UINT>(fence)};

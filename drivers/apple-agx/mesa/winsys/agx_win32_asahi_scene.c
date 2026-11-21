@@ -729,6 +729,22 @@ unsigned AgxWin32AsahiContextCdmJobs(struct pipe_context *ctx, APPLE_AGX_U32 out
   return 0;
 #endif
 }
+/* LAUNCH-KINDS receipt-only (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): per compute job (at most 4) its launches /
+ * application dispatches, blits / further programs / other, and its first 4 precompiled programs with counts
+ * (agx_win32_cdm_barrier.h AGX_WIN32_CDM_KIND_*); resets. 0 jobs when the receipt is off. */
+unsigned AgxWin32AsahiContextCdmKinds(struct pipe_context *ctx, APPLE_AGX_U32 out[25]) {
+  memset(out,0,25*sizeof(*out));
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(!ctx) return 0;
+  struct agx_context *n=agx_context(ctx);
+  memcpy(out,n->windows_cdm_kinds,25*sizeof(*out));
+  memset(n->windows_cdm_kinds,0,sizeof(n->windows_cdm_kinds));
+  return out[0];
+#else
+  (void)ctx;
+  return 0;
+#endif
+}
 void AgxWin32AsahiContextRetireDiagnostic(struct pipe_context *ctx,
     APPLE_AGX_U32 state[12]) {
   memset(state,0,12*sizeof(*state));

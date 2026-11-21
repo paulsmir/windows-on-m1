@@ -74,6 +74,15 @@ enum {
  * dispatches, omitted barriers} */
 #define AGX_WIN32_CDM_JOB_SLOTS 6
 #define AGX_WIN32_CDM_JOB_WORDS (1 + 2 * AGX_WIN32_CDM_JOB_SLOTS)
+/* LAUNCH-KINDS (GPU-COLD-3 §8, receipt only, with APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): what each driver launch of a CDM
+ * stream (one compute job) was. AgxWin32AsahiContextCdmKinds: {jobs since the last call, then per job (at most
+ * AGX_WIN32_CDM_KIND_SLOTS, oldest first) launches << 16 | application dispatches, blits << 20 | further programs << 10 |
+ * other, then AGX_WIN32_CDM_KIND_PROGRAMS words program << 16 | launches (the first distinct precompiled libagx programs
+ * in launch order; program = enum libagx_program of the build, 0 = slot unused)} */
+#define AGX_WIN32_CDM_KIND_SLOTS 4
+#define AGX_WIN32_CDM_KIND_PROGRAMS 4
+#define AGX_WIN32_CDM_KIND_JOB_WORDS (2 + AGX_WIN32_CDM_KIND_PROGRAMS)
+#define AGX_WIN32_CDM_KIND_WORDS (1 + AGX_WIN32_CDM_KIND_JOB_WORDS * AGX_WIN32_CDM_KIND_SLOTS)
 
 /* Launch class bits. 0 = not an application dispatch: always full. */
 #define AGX_WIN32_CDM_APP              (1u << 0)
@@ -184,6 +193,34 @@ agx_win32_cdm_lean_barrier(uint32_t *out, enum agx_chip chip, uint32_t bits)
    return out;
 }
 
+/* LAUNCH-KINDS: a driver launch (not an application dispatch): a precompiled libagx program (ctx->windows_cdm_precomp =
+ * program + 1, set around agx_launch_precomp), a compute blit (ctx->windows_cdm_blit) or anything else */
+static inline void
+agx_win32_cdm_note_driver_launch(struct agx_batch *batch)
+{
+   const unsigned precomp = batch->ctx->windows_cdm_precomp;
+   unsigned i;
+   if (!precomp) {
+      if (batch->ctx->windows_cdm_blit)
+         ++batch->windows_cdm_job_blits;
+      else
+         ++batch->windows_cdm_job_others;
+      return;
+   }
+   for (i = 0; i < AGX_WIN32_CDM_KIND_PROGRAMS; ++i) {
+      if (batch->windows_cdm_job_prog[i] == precomp) {
+         ++batch->windows_cdm_job_prog_n[i];
+         return;
+      }
+      if (!batch->windows_cdm_job_prog[i]) {
+         batch->windows_cdm_job_prog[i] = precomp;
+         batch->windows_cdm_job_prog_n[i] = 1u;
+         return;
+      }
+   }
+   ++batch->windows_cdm_job_prog_more;
+}
+
 /* Before a launch of class `cls` written at `out`: keep or upgrade the
  * batch's provisional lean barrier (modes 1, 2: rewritten in place), or in
  * mode 3 emit the held-back full barrier at `out` unless the pair may go
@@ -196,6 +233,8 @@ agx_win32_cdm_before_launch(struct agx_batch *batch, uint32_t *out,
    ++batch->windows_cdm_job_launches;
    if (cls & AGX_WIN32_CDM_APP)
       ++batch->windows_cdm_job_apps;
+   else if (agx_win32_cdm_job_receipt())
+      agx_win32_cdm_note_driver_launch(batch);
    uint32_t *pending = batch->windows_cdm_lean;
    if (!pending)
       return out;
@@ -247,6 +286,21 @@ agx_win32_cdm_record_job(struct agx_batch *batch)
       jobs[2 + 2 * slot] = batch->windows_cdm_job_omitted;
    }
    ++jobs[0];
+   { /* LAUNCH-KINDS */
+      uint32_t *kinds = batch->ctx->windows_cdm_kinds;
+      if (kinds[0] < AGX_WIN32_CDM_KIND_SLOTS) {
+         uint32_t *k = kinds + 1 + AGX_WIN32_CDM_KIND_JOB_WORDS * kinds[0];
+         unsigned i;
+         k[0] = (batch->windows_cdm_job_launches << 16) | (batch->windows_cdm_job_apps & 0xffffu);
+         k[1] = ((batch->windows_cdm_job_blits & 0x3ffu) << 20) | ((batch->windows_cdm_job_prog_more & 0x3ffu) << 10) |
+                (batch->windows_cdm_job_others & 0x3ffu);
+         for (i = 0; i < AGX_WIN32_CDM_KIND_PROGRAMS; ++i)
+            k[2 + i] = batch->windows_cdm_job_prog[i]
+                          ? (((batch->windows_cdm_job_prog[i] - 1u) & 0xffffu) << 16) | (batch->windows_cdm_job_prog_n[i] & 0xffffu)
+                          : 0u;
+      }
+      ++kinds[0];
+   }
 }
 
 /* The last barrier of a CDM stream is always the full one: rewritten in
@@ -267,6 +321,9 @@ agx_win32_cdm_finish(struct agx_batch *batch, enum agx_chip chip)
    batch->windows_cdm_job_launches = 0;
    batch->windows_cdm_job_apps = 0;
    batch->windows_cdm_job_omitted = 0;
+   batch->windows_cdm_job_blits = batch->windows_cdm_job_others = batch->windows_cdm_job_prog_more = 0;
+   for (unsigned k = 0; k < AGX_WIN32_CDM_KIND_PROGRAMS; ++k)
+      batch->windows_cdm_job_prog[k] = batch->windows_cdm_job_prog_n[k] = 0;
 }
 #endif /* !AGX_WIN32_CDM_BARRIER_NO_STREAM */
 

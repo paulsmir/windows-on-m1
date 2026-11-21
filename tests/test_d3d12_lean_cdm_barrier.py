@@ -27,6 +27,8 @@ from test_d3d12_owner_allocation_failure import function
 WINSYS = ROOT / 'drivers/apple-agx/mesa/winsys'
 SCRIPT = ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-lean-cdm-barrier.py'
 FULL, LEAN = 0x600fffff, 0x60000168
+# mode 1 on the harness sequence A B C(program 7) D E F G P7 P2 BLIT OTHER H(indirect) I
+MODE1 = [LEAN, FULL, FULL, LEAN, LEAN, LEAN, FULL, FULL, FULL, FULL, FULL, LEAN, FULL]
 
 HARNESS = r'''
 #include <assert.h>
@@ -49,6 +51,8 @@ struct agx_context {
    unsigned windows_cdm_app_class, windows_cdm_launch_class;
    uint32_t windows_cdm_barriers[4];
    uint32_t windows_cdm_jobs[13];
+   unsigned windows_cdm_precomp, windows_cdm_blit;
+   uint32_t windows_cdm_kinds[25];
 };
 struct agx_encoder {uint8_t *current, *end;};
 struct agx_batch {
@@ -57,6 +61,8 @@ struct agx_batch {
    uint32_t *windows_cdm_lean;
    unsigned windows_cdm_lean_writer;
    unsigned windows_cdm_job_launches, windows_cdm_job_apps, windows_cdm_job_omitted;
+   unsigned windows_cdm_job_blits, windows_cdm_job_others, windows_cdm_job_prog_more;
+   unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];
 };
 static struct agx_device *agx_device(struct agx_screen_stub *s) {return &s->dev;}
 static void agx_flush_batch_for_reason(struct agx_context *c, struct agx_batch *b, const char *r)
@@ -67,13 +73,16 @@ LAUNCH_INTERNAL
 FINISH
 static uint32_t stream[4096], reference[4096];
 static struct agx_screen_stub screen = {{AGX_CHIP_G13G}};
-static struct agx_context ctx = {{&screen}, 0, 0, {0, 0, 0, 0}, {0}};
-static struct agx_batch batch = {&ctx, {(uint8_t *)stream, (uint8_t *)(stream + 4096)}, NULL, 0, 0, 0, 0};
+static struct agx_context ctx = {{&screen}, 0, 0, {0, 0, 0, 0}, {0}, 0, 0, {0}};
+static struct agx_batch batch = {&ctx, {(uint8_t *)stream, (uint8_t *)(stream + 4096)}, NULL, 0, 0, 0, 0, 0, 0, 0, {0}, {0}};
 static char pattern[64];
 static uint32_t *ref = reference;
 static unsigned launches;
+static unsigned next_precomp, next_blit; /* the kind of the next driver launch (LAUNCH-KINDS) */
 static void launch(unsigned cls, bool indirect)
 {
+   ctx.windows_cdm_precomp = next_precomp;
+   ctx.windows_cdm_blit = next_blit;
    struct agx_grid grid = indirect ? agx_grid_indirect(0x1500000040ull) : agx_3d(64, 1, 1);
    struct agx_workgroup wg = agx_workgroup(64, 1, 1);
    struct agx_cdm_launch_word_0_packed word;
@@ -83,6 +92,7 @@ static void launch(unsigned cls, bool indirect)
    uint32_t *start = (uint32_t *)batch.cdm.current;
    agx_launch_internal(&batch, grid, wg, word, MESA_SHADER_COMPUTE, 0x1040 + 64 * launches);
    uint32_t *end = (uint32_t *)batch.cdm.current;
+   ctx.windows_cdm_precomp = ctx.windows_cdm_blit = 0;
    assert(!ctx.windows_cdm_launch_class);
    /* B before L: a barrier written ahead of the launch; B after: behind it */
    strcat(pattern, (*start >> 29) == AGX_CDM_BLOCK_TYPE_BARRIER ? "BL" : "L");
@@ -98,11 +108,15 @@ int main(void)
    const unsigned memory = app | AGX_WIN32_CDM_NO_TEXTURE_READS | AGX_WIN32_CDM_NO_IMAGE_WRITES;
    launch(memory, false);                                /* A */
    launch(memory, false);                                /* B */
-   launch(0, false);                                     /* C: precompiled kernel or blit */
+   next_precomp = 8; launch(0, false); next_precomp = 0; /* C: precompiled program 7 */
    launch(memory, false);                                /* D */
    launch(app | AGX_WIN32_CDM_NO_IMAGE_WRITES, false);   /* E: reads textures */
    launch(app | AGX_WIN32_CDM_NO_TEXTURE_READS, false);  /* F: writes images */
    launch(memory, false);                                /* G */
+   next_precomp = 8; launch(0, false);                   /* program 7 again */
+   next_precomp = 3; launch(0, false); next_precomp = 0; /* program 2 */
+   next_blit = 1; launch(0, false); next_blit = 0;       /* a compute blit */
+   launch(0, false);                                     /* another driver launch (e.g. geometry) */
    launch(memory, true);                                 /* H: indirect grid */
    launch(memory, false);                                /* I */
    uint32_t *before_finish = (uint32_t *)batch.cdm.current;
@@ -124,6 +138,10 @@ int main(void)
    printf("jobs");
    for (int i = 0; i < 13; ++i)
       printf(" %u", ctx.windows_cdm_jobs[i]);
+   printf("\n");
+   printf("kinds");
+   for (int i = 0; i < 25; ++i)
+      printf(" %u", ctx.windows_cdm_kinds[i]);
    printf("\n");
    assert(!batch.windows_cdm_job_launches && !batch.windows_cdm_job_omitted);
    return 0;
@@ -250,6 +268,7 @@ class LeanCdmBarrier(unittest.TestCase):
         words = [int(w, 16) for w in lines[2].split()[1:]]
         self.last_pattern = lines[3].split()[1]
         self.last_jobs = tuple(map(int, lines[4].split()[1:]))
+        self.last_kinds = tuple(map(int, lines[5].split()[1:]))
         return identical, receipt, words
 
     def test_default_stream_is_byte_identical(self):
@@ -260,9 +279,9 @@ class LeanCdmBarrier(unittest.TestCase):
                 with self.subTest(value=value, bits=bits):
                     identical, receipt, words = self.stream(value, bits)
                     self.assertTrue(identical)
-                    self.assertEqual(words, [FULL] * 9)
-                    self.assertEqual(receipt, (0, 0, 0, 9))
-                    self.assertEqual(self.last_pattern, 'LB' * 9)
+                    self.assertEqual(words, [FULL] * 13)
+                    self.assertEqual(receipt, (0, 0, 0, 13))
+                    self.assertEqual(self.last_pattern, 'LB' * 13)
                     self.assertEqual(self.last_jobs, (0,) * 13, 'no job receipt unless asked')
 
     def test_mode3_omits_barriers_between_direct_application_dispatches(self):
@@ -274,12 +293,12 @@ class LeanCdmBarrier(unittest.TestCase):
         is written ahead of the launch that needs it."""
         identical, receipt, words = self.stream('3')
         self.assertFalse(identical)
-        self.assertEqual(words, [FULL] * 4)
-        self.assertEqual(self.last_pattern, 'L' 'L' 'BLB' 'L' 'L' 'L' 'L' 'BL' 'L' 'B')
-        self.assertEqual(receipt, (3, 0, 5, 4))
+        self.assertEqual(words, [FULL] * 8)
+        self.assertEqual(self.last_pattern, 'L' 'L' 'BLB' 'L' 'L' 'L' 'L' 'BLB' 'LB' 'LB' 'LB' 'L' 'L' 'B')
+        self.assertEqual(receipt, (3, 0, 5, 8))
         for bits in ('0x168', '0xfffff'):
             with self.subTest(bits=bits):
-                self.assertEqual(self.stream('3', bits)[2], [FULL] * 4, 'bits apply to lean words only')
+                self.assertEqual(self.stream('3', bits)[2], [FULL] * 8, 'bits apply to lean words only')
 
     def test_job_receipt(self):
         """APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1: one job of 9 launches, 8 of
@@ -290,19 +309,23 @@ class LeanCdmBarrier(unittest.TestCase):
                 plain = self.stream(mode)
                 with_receipt = self.stream(mode, jobs=True)
                 self.assertEqual(plain, with_receipt)
-                self.assertEqual(self.last_jobs, (1, (9 << 16) | 8, omitted) + (0,) * 10)
+                self.assertEqual(self.last_jobs, (1, (13 << 16) | 8, omitted) + (0,) * 10)
+                # LAUNCH-KINDS: 5 driver launches - program 7 twice, program 2 once, one blit, one other
+                self.assertEqual(self.last_kinds, (1, (13 << 16) | 8, (1 << 20) | 1, (7 << 16) | 2, (2 << 16) | 1, 0, 0)
+                                 + (0,) * 18)
         for value in ('0', '11', 'yes'):
             with self.subTest(value=value):
                 self.stream('3', jobs=value)
                 self.assertEqual(self.last_jobs, (0,) * 13)
+                self.assertEqual(self.last_kinds, (0,) * 25)
 
     def test_mode1_lean_between_any_application_dispatches(self):
         """Only the precompiled launch (both sides) and the stream end keep
         the full barrier."""
         identical, receipt, words = self.stream('1')
         self.assertFalse(identical)
-        self.assertEqual(words, [LEAN, FULL, FULL, LEAN, LEAN, LEAN, LEAN, LEAN, FULL])
-        self.assertEqual(receipt, (1, LEAN, 6, 3))
+        self.assertEqual(words, MODE1)
+        self.assertEqual(receipt, (1, LEAN, 5, 8))
 
     def test_mode2_lean_only_between_memory_dispatches(self):
         """A-B lean; B-C (precomp), C-D, D-E (texture reader) full; E-F
@@ -310,8 +333,8 @@ class LeanCdmBarrier(unittest.TestCase):
         images); G-H full (indirect grid); H-I lean; I full (stream end)."""
         identical, receipt, words = self.stream('2')
         self.assertFalse(identical)
-        self.assertEqual(words, [LEAN, FULL, FULL, FULL, LEAN, FULL, FULL, LEAN, FULL])
-        self.assertEqual(receipt, (2, LEAN, 3, 6))
+        self.assertEqual(words, [LEAN, FULL, FULL, FULL, LEAN, FULL, FULL, FULL, FULL, FULL, FULL, LEAN, FULL])
+        self.assertEqual(receipt, (2, LEAN, 3, 10))
 
     def test_bits_override_bisects_the_lean_word(self):
         """APPLE_AGX_D3D12_LEAN_CDM_BITS replaces bits 0..19 of the lean word
@@ -319,15 +342,15 @@ class LeanCdmBarrier(unittest.TestCase):
         default lean word."""
         identical, receipt, words = self.stream('1', '0xfffff')
         self.assertTrue(identical)
-        self.assertEqual(receipt, (1, FULL, 6, 3))
+        self.assertEqual(receipt, (1, FULL, 5, 8))
         identical, receipt, words = self.stream('1', '0x16f')
-        self.assertEqual(words, [0x6000016f, FULL, FULL] + [0x6000016f] * 5 + [FULL])
+        self.assertEqual(words, [0x6000016f if w == LEAN else w for w in MODE1])
         identical, receipt, words = self.stream('2', '367')
         self.assertEqual(words[0], 0x6000016f)
         for bits in ('0x100000', 'zz', '', '0x168 ', '-1'):
             with self.subTest(bits=bits):
                 identical, receipt, words = self.stream('1', bits)
-                self.assertEqual(words, [LEAN, FULL, FULL, LEAN, LEAN, LEAN, LEAN, LEAN, FULL])
+                self.assertEqual(words, MODE1)
 
     def test_lean_word_is_the_batch_start_barrier(self):
         """The lean word is the one Asahi already emits at the start of every
@@ -354,11 +377,18 @@ class LeanCdmBarrier(unittest.TestCase):
                         'static void\nagx_launch_grid(')
         self.assertIn('ctx->windows_cdm_app_class = ctx->compute_blitter.active ? 0u :\n'
                       '      AGX_WIN32_CDM_APP | uncompiled->info.windows_cdm_class;\n'
+                      '   ctx->windows_cdm_blit = ctx->compute_blitter.active ? 1u : 0u;\n'
                       '   agx_launch(batch, grid, wg, cs, NULL, MESA_SHADER_COMPUTE,', grid)
+        self.assertIn('   ctx->windows_cdm_blit = 0;', grid)
+        precomp_fn = function(self.state, 'void\nagx_launch_precomp(')
+        self.assertIn('   batch->ctx->windows_cdm_precomp = (unsigned)program + 1u;\n'
+                      '   agx_launch_internal(batch, grid, cs->b.workgroup, cs->b.launch,\n'
+                      '                       MESA_SHADER_COMPUTE, usc);\n'
+                      '   batch->ctx->windows_cdm_precomp = 0;', precomp_fn)
         self.assertIn('   ctx->windows_cdm_app_class = 0;', grid)
         self.assertEqual(self.state.count('ctx->windows_cdm_app_class ='), 2)
         precomp = function(self.state, 'void\nagx_launch_precomp(')
-        self.assertNotIn('windows_cdm', precomp)
+        self.assertEqual(precomp.count('windows_cdm'), 2, 'only the LAUNCH-KINDS program tag')
         self.assertEqual(self.state.count('agx_cdm_barrier(out, dev->chip)'), 0,
                          'every launch barrier goes through agx_win32_cdm_after_launch')
         shader = function(self.state, 'static void\nagx_shader_initialize(')
@@ -372,11 +402,12 @@ class LeanCdmBarrier(unittest.TestCase):
                         flush.index('CDM_STREAM_TERMINATE'))
         batch = self.header[self.header.index('struct agx_batch {'):]
         batch = batch[:batch.index('\n};')]
-        self.assertTrue(batch.endswith('unsigned windows_cdm_job_launches, windows_cdm_job_apps, '
-                                       'windows_cdm_job_omitted;'))
+        self.assertTrue(batch.endswith('unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];'))
         context = self.header[self.header.index('\nstruct agx_context {'):]
         context = context[:context.index('\n};')]
-        self.assertTrue(context.endswith('uint32_t windows_cdm_jobs[13];'))
+        self.assertTrue(context.endswith('uint32_t windows_cdm_kinds[25];'))
+        self.assertIn('#define AGX_WIN32_CDM_KIND_WORDS (1 + AGX_WIN32_CDM_KIND_JOB_WORDS * AGX_WIN32_CDM_KIND_SLOTS)',
+                      (WINSYS / 'agx_win32_cdm_barrier.h').read_text())
         barrier_h = (WINSYS / 'agx_win32_cdm_barrier.h').read_text()
         self.assertIn('#define AGX_WIN32_CDM_JOB_SLOTS 6', barrier_h)
         self.assertIn('#define AGX_WIN32_CDM_JOB_WORDS (1 + 2 * AGX_WIN32_CDM_JOB_SLOTS)', barrier_h)
