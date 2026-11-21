@@ -149,4 +149,38 @@ static inline unsigned char AgxFastDieReleaseApply(void *a,unsigned long long a_
     }
     return 1;
 }
+/* HWS3 (INITDATA-DIFF-13.5, default absent): HwDataShared3 = {unk_0, unk_4, unk_8, table[16], unk_4c} exists twice -
+ * HwDataA hws3 at 0x407c and Globals/RegionC hws3 at 0x90f0 (m1n1 fw/agx/initdata.py AGXHWDataShared3 in both
+ * AGXHWDataA and InitData_RegionC). The m1n1 Python builder our profile came from enables it (unk_0 = 1, unk_4 = 500,
+ * unk_4c = 1) whenever the chip's shared3_tab is not None, and t8103's is [0]*16; Asahi's Rust driver enables it only
+ * for a non-empty table (t8112 / t602x) and macOS 13.5 on this J313 (EXP2870 A13 initdata) has all three words 0.
+ * AgxHws3OffApply writes macOS's form (the three words 0) to BOTH copies or to NEITHER; guard: both copies hold the
+ * builder's form exactly (1 / 500 / unk_8 0 / an all-zero table / 1), in the profile and in the live objects. Byte
+ * stores only (firmware-shared write-combined memory, EXP2270). */
+#define AGX_HWDATA_A_HWS3 0x407cu
+#define AGX_REGIONC_HWS3 0x90f0u
+#define AGX_HWS3_BYTES 0x50u
+#define AGX_REGIONC_HWS3_BYTES_MIN (AGX_REGIONC_HWS3+AGX_HWS3_BYTES)
+static inline unsigned char AgxHws3BuilderForm(const unsigned char *p,unsigned int o) {
+    unsigned int i;
+    if(AgxFastDieRd(p,o)!=1u || AgxFastDieRd(p,o+4u)!=500u || AgxFastDieRd(p,o+0x4cu)!=1u) return 0;
+    for(i=8u;i<0x4cu;i++)if(p[o+i]!=0)return 0; /* unk_8 and the 16-word table */
+    return 1;
+}
+/* 1: both copies are off (macOS's form). 0: nothing written in either object (missing or short object, or a copy
+ * that is not the builder's enabled-with-zero-table form this lever was derived for). */
+static inline unsigned char AgxHws3OffApply(void *a,unsigned long long a_bytes,void *c,unsigned long long c_bytes) {
+    static const unsigned int words[3]={0x0u,0x4u,0x4cu};
+    unsigned char *a_data=a,*c_data=c;
+    unsigned int i,j;
+    if(a_data==0 || c_data==0 || a_bytes<AGX_HWDATA_A_BYTES || c_bytes<AGX_REGIONC_HWS3_BYTES_MIN ||
+       AGX_HWDATA_A_HWS3+AGX_HWS3_BYTES>AGX_HWDATA_A_BYTES) return 0;
+    if(!AgxHws3BuilderForm(AgxHwdataAProfile,AGX_HWDATA_A_HWS3) || !AgxHws3BuilderForm(a_data,AGX_HWDATA_A_HWS3) ||
+       !AgxHws3BuilderForm(c_data,AGX_REGIONC_HWS3)) return 0;
+    for(i=0;i<3;i++)for(j=0;j<4;j++){
+        a_data[AGX_HWDATA_A_HWS3+words[i]+j]=0;
+        c_data[AGX_REGIONC_HWS3+words[i]+j]=0;
+    }
+    return 1;
+}
 #endif
