@@ -269,6 +269,11 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * was empty; SlabContiguousUs/SlabChunkedUs: time of the attempts that
    * produced a slab, by shape. */
   BOOLEAN ConstructLargePages;
+  /* GATHER-SHAPE (GPU-COLD-3 §6, measurement): REG_DWORD Wom1PoolForceChunks=1
+   * makes every new slab start at the 32 x 64 KiB chunked attempt
+   * (AdmissionPoolSlabFirstAttempt); absent or other values keep the 2 MiB
+   * attempt first. Read once at pool start, like ConstructLargePages. */
+  BOOLEAN ForceChunks;
   /* POOL-PROBE: REG_DWORD Wom1PoolAllocProbe=1 (AllocProbe) runs
    * AdmissionPoolAllocProbeLocked once (AllocProbeDone, under Lock) at the
    * first AdmissionPoolNewSlab slab from the 64 KiB rung. */
@@ -349,11 +354,20 @@ static ULONG AdmissionPoolSlabAttemptFlags(ULONG Attempt,
   return flags;
 }
 
+/* GATHER-SHAPE: the first slab attempt - 0 (one contiguous 2 MiB chunk) by
+ * default, 1 (32 x 64 KiB chunks) with Wom1PoolForceChunks=1. The slab's
+ * layout, its 64 KiB slot checks, the granule mapping, residency and unmap
+ * are the same for both: only the physical contiguity of a slab changes. */
+static ULONG AdmissionPoolSlabFirstAttempt(BOOLEAN ForceChunks) {
+  return ForceChunks ? 1u : 0u;
+}
+
 /* A 2 MiB slab of fresh zeroed pages: one contiguous 2 MiB chunk when
  * Windows has one (EXP1259: one contiguous 1 GiB took 374 ms), else 32
  * 64 KiB-aligned 64 KiB chunks (EXP1246). */
 static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cost,
-                                                   BOOLEAN ConstructLargePages) {
+                                                   BOOLEAN ConstructLargePages,
+                                                   BOOLEAN ForceChunks) {
   const ULONGLONG pages = ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE;
   PHYSICAL_ADDRESS low, high, skip;
   ADMISSION_POOL_SLAB *slab;
@@ -363,7 +377,7 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cos
   if (slab == NULL) return NULL;
   low.QuadPart = 0;
   high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
-  for (attempt = 0u; attempt < 2u; ++attempt) {
+  for (attempt = AdmissionPoolSlabFirstAttempt(ForceChunks); attempt < 2u; ++attempt) {
     ULONGLONG i, j;
     PMDL mdl;
     /* Initialized for MSVC /W4 C4701: Next is reached only after the
@@ -566,7 +580,8 @@ static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *Pool) {
 static ADMISSION_POOL_SLAB *AdmissionPoolNewSlab(void *Opaque) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
   ADMISSION_POOL_SLAB_COST cost = {0};
-  ADMISSION_POOL_SLAB *slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);
+  ADMISSION_POOL_SLAB *slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages,
+                                                      pool->ForceChunks);
   AdmissionPoolAddSlabCost(pool, &cost);
   /* POOL-PROBE: once per boot, still under the pool lock, when this slab
    * came from the 64 KiB rung. Switch off: one boolean test. The unlocked
@@ -1338,7 +1353,7 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
     ExReleaseFastMutex(&pool->Lock);
     if (!wanted) break;
     start = KeQueryPerformanceCounter(NULL);
-    slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);
+    slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages, pool->ForceChunks);
     ExAcquireFastMutex(&pool->Lock);
     AdmissionPoolAddSlabCost(pool, &cost);
     pool->PrefillUs += AdmissionPoolElapsedUs(start);
@@ -1645,6 +1660,33 @@ static BOOLEAN AdmissionPoolConstructLargePagesEnabled(ADMISSION_CONTEXT *Contex
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
     return FALSE;
   RtlInitUnicodeString(&name, L"Wom1PoolConstructLargePages");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 1u)
+    enabled = TRUE;
+  ZwClose(key);
+  return enabled;
+}
+
+/* GATHER-SHAPE: only REG_DWORD Wom1PoolForceChunks=1 forces chunked slabs;
+ * absent, mistyped or other values keep the 2 MiB attempt first. */
+static BOOLEAN AdmissionPoolForceChunksEnabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN enabled = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1PoolForceChunks");
   if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
                                  value, sizeof(data.Buffer), &bytes)) &&
       value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
@@ -2063,6 +2105,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   /* rc88: without its work item the pool runs as before, unprefilled. */
   pool->PrefillEnabled = AdmissionPoolPrefillEnabled(Context);
   pool->ConstructLargePages = AdmissionPoolConstructLargePagesEnabled(Context);
+  pool->ForceChunks = AdmissionPoolForceChunksEnabled(Context);
   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);
   if (pool->PrefillEnabled)
