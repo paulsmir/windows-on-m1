@@ -457,6 +457,12 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * _IGNORED, or 0 when the value is absent; it rides in every Wom1GpuPerf sample. */
   ULONG FastDieReleaseCc;
   ULONG FastDieReleaseReceipt;
+  /* HWS3 (INITDATA-DIFF-13.5, default absent): REG_DWORD Wom1Hws3Off = 1 turns HwDataShared3 off in BOTH firmware
+   * copies (HwDataA 0x407c, Globals/RegionC 0x90f0; AgxHws3OffApply) after the profile copy and before the firmware
+   * starts - macOS 13.5's and Asahi's form on t8103. Hws3Receipt: ADMISSION_GPU_PERF_HWS3_APPLIED / _IGNORED, or 0
+   * when absent; it rides in every Wom1GpuPerf sample. */
+  ULONG Hws3Off;
+  ULONG Hws3Receipt;
   ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   /* QPC of the last Wom1Ov2Receipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov2ExportQpc;
@@ -1176,6 +1182,7 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
     return;
   sample.Reserved |= runtime->PerfTgtReceipt;
   sample.Reserved |= runtime->FastDieReleaseReceipt;
+  sample.Reserved |= runtime->Hws3Receipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
   AdmissionGpuPerfHistRecord(&runtime->GpuPerfHist, &sample);
@@ -3704,6 +3711,12 @@ static unsigned char AdmissionRetainedPublishGraph(
       runtime->FastDieReleaseReceipt=AgxFastDieReleaseApply(hwdata_a->CpuAddress,hwdata_a->Length,
           region_c->CpuAddress,region_c->Length,runtime->FastDieReleaseCc)?
           ADMISSION_GPU_PERF_TH1_APPLIED:ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+    /* HWS3: macOS's off form, both copies (HwDataA + Globals/RegionC) or neither. */
+    if(runtime->Hws3Off) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->Hws3Receipt=AgxHws3OffApply(hwdata_a->CpuAddress,hwdata_a->Length,region_c->CpuAddress,
+          region_c->Length)?ADMISSION_GPU_PERF_HWS3_APPLIED:ADMISSION_GPU_PERF_HWS3_IGNORED;
     }
   }
   result=AppleAgxContext0BrokerMap(&runtime->Context0Lease,&runtime->Initdata,&io,
@@ -9316,6 +9329,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         runtime->FastDieReleaseCc = cc;
       else
         runtime->FastDieReleaseReceipt = ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+  }
+  /* HWS3: as TH1 - read before the firmware provider is started; any value but 1 is reported, never applied. */
+  {
+    ULONG off = 0u;
+    runtime->Hws3Off = 0u;
+    runtime->Hws3Receipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1Hws3Off", &off)) {
+      if (off == 1u)
+        runtime->Hws3Off = 1u;
+      else
+        runtime->Hws3Receipt = ADMISSION_GPU_PERF_HWS3_IGNORED;
     }
   }
 #endif
