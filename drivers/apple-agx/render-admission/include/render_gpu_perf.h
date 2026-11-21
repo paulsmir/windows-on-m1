@@ -52,6 +52,11 @@
 /* HWS3: Wom1Hws3Off = 1 turned HwDataShared3 off in both copies / refused (value or profile guard). */
 #define ADMISSION_GPU_PERF_HWS3_APPLIED 0x00100000u
 #define ADMISSION_GPU_PERF_HWS3_IGNORED 0x00200000u
+/* CAL1: Wom1PowerModel = 1 wrote the macOS-form power model / refused (perf-states or profile guard); LEAK_FUSE: the
+ * leak coefficients came from the GPU eFuse (absent: today's 1000 / 45 were kept). 0x100000 / 0x200000 are HWS3's. */
+#define ADMISSION_GPU_PERF_CAL1_APPLIED 0x00400000u
+#define ADMISSION_GPU_PERF_CAL1_IGNORED 0x00800000u
+#define ADMISSION_GPU_PERF_CAL1_LEAK_FUSE 0x01000000u
 
 typedef struct _ADMISSION_GPU_PERF_SAMPLE {
   unsigned long long Qpc;
