@@ -22,6 +22,7 @@
 #include "apple_agx_gpuva_b1_completion.h"
 #endif
 #include "apple_agx_hwdata_profile.h"
+#include "apple_agx_power_model.h"
 #include "apple_agx_firmware_start_receipt.h"
 #include "apple_agx_core_topology.h"
 #include "apple_agx_fw_rx_receipt.h"
@@ -457,6 +458,13 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * _IGNORED, or 0 when the value is absent; it rides in every Wom1GpuPerf sample. */
   ULONG FastDieReleaseCc;
   ULONG FastDieReleaseReceipt;
+  /* CAL1 (CAL1-SOURCE, default absent): REG_DWORD Wom1PowerModel = 1 writes the GPU power model as macOS builds it
+   * (apple_agx_power_model.h: max_power, k, rel_max_powers, hws1 from the boot snapshot's perf-states; leak from the
+   * GPU eFuse when handed over, else today's 1000 / 45; power_zones[0] filter order; voltages_sram columns) to HwDataA,
+   * HwDataB and Globals/RegionC, all or nothing, after the profile copy and before the firmware starts.
+   * PowerModelReceipt: ADMISSION_GPU_PERF_CAL1_* or 0 when absent; it rides in every Wom1GpuPerf sample. */
+  ULONG PowerModel;
+  ULONG PowerModelReceipt;
   ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   /* QPC of the last Wom1Ov2Receipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov2ExportQpc;
@@ -1176,6 +1184,7 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
     return;
   sample.Reserved |= runtime->PerfTgtReceipt;
   sample.Reserved |= runtime->FastDieReleaseReceipt;
+  sample.Reserved |= runtime->PowerModelReceipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
   AdmissionGpuPerfHistRecord(&runtime->GpuPerfHist, &sample);
@@ -3704,6 +3713,19 @@ static unsigned char AdmissionRetainedPublishGraph(
       runtime->FastDieReleaseReceipt=AgxFastDieReleaseApply(hwdata_a->CpuAddress,hwdata_a->Length,
           region_c->CpuAddress,region_c->Length,runtime->FastDieReleaseCc)?
           ADMISSION_GPU_PERF_TH1_APPLIED:ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+    /* CAL1: the whole power model in HwDataA + HwDataB + Globals/RegionC, or nothing. The GPU eFuse word is not yet
+     * handed over by m1n1 (CAL1-SOURCE: launch-contract field pending), so the leak coefficients keep 1000 / 45 and
+     * the receipt carries no LEAK_FUSE bit. */
+    if(runtime->PowerModel) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      AGX_POWER_MODEL model;
+      runtime->PowerModelReceipt=ADMISSION_GPU_PERF_CAL1_IGNORED;
+      if(AgxPowerModelBuild(&runtime->Snapshot,0,0ULL,0ULL,8u,&model) &&
+         AgxPowerModelApply(hwdata_a->CpuAddress,hwdata_a->Length,hwdata_b->CpuAddress,hwdata_b->Length,
+             region_c->CpuAddress,region_c->Length,&model))
+        runtime->PowerModelReceipt=ADMISSION_GPU_PERF_CAL1_APPLIED|
+            (model.LeakSource==AGX_POWER_LEAK_FUSE?ADMISSION_GPU_PERF_CAL1_LEAK_FUSE:0u);
     }
   }
   result=AppleAgxContext0BrokerMap(&runtime->Context0Lease,&runtime->Initdata,&io,
@@ -9316,6 +9338,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         runtime->FastDieReleaseCc = cc;
       else
         runtime->FastDieReleaseReceipt = ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+  }
+  /* CAL1: as TH1 - read before the firmware provider is started; any value but 1 is reported, never applied. */
+  {
+    ULONG on = 0u;
+    runtime->PowerModel = 0u;
+    runtime->PowerModelReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1PowerModel", &on)) {
+      if (on == 1u)
+        runtime->PowerModel = 1u;
+      else
+        runtime->PowerModelReceipt = ADMISSION_GPU_PERF_CAL1_IGNORED;
     }
   }
 #endif
