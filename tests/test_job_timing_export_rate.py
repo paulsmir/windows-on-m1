@@ -60,6 +60,7 @@ typedef struct {
   int GpuPerfOff; ULONGLONG GpuPerfExportQpc; /* GP1 */
   struct { unsigned Samples; } GpuPerfHist, GpuPerfHistSnapshot; struct { unsigned Count; } FastDieLive, FastDieLiveSnapshot; INITDATA Initdata; /* GP1c */
   struct { unsigned Version; } JobPoll, JobPollSnapshot;
+  ULONG SgxTunablesMode, SgxWakePokeMs, SgxTunableWrites, SgxPowerOns; volatile long SgxWakePokes; /* path-B C2/C3, off here */
   unsigned Depth2Receipt, Depth2ReceiptSnapshot;
   ADMISSION_CONTEXT *Adapter; int JobTimingLock; ULONG JobTimingWorkers;
   ULONGLONG JobTimingExportQpc;
@@ -69,6 +70,7 @@ static ULONGLONG qpc = 1; static int sets, flushes, opens, clocks, locks, rcExpo
 static ULONGLONG AdmissionJobQpc(void) { ++clocks; return qpc; }
 static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f) { ++clocks; f->QuadPart = 24000000; LARGE_INTEGER n = {(long long)qpc}; return n; }
 static KIRQL KeGetCurrentIrql(void) { return PASSIVE_LEVEL; }
+static long InterlockedCompareExchange(volatile long *p, long, long) { return *p; }
 static void KeAcquireSpinLock(int *, KIRQL *p) { ++locks; *p = 0; }
 static void KeReleaseSpinLock(int *, KIRQL) {}
 static NTSTATUS IoOpenDeviceRegistryKey(PDEVICE_OBJECT, ULONG, ULONG, HANDLE *k) { ++opens; *k = (HANDLE)1; return 0; }

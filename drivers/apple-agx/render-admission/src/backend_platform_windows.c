@@ -26,6 +26,7 @@
 #include "apple_agx_firmware_start_receipt.h"
 #include "apple_agx_core_topology.h"
 #include "apple_agx_fw_rx_receipt.h"
+#include "apple_agx_sgx_power_levers.h"
 
 #define ADMISSION_PLATFORM_TAG 'pRGA'
 /* rc81: processor indexes with a known efficiency class (J313: 8). */
@@ -240,6 +241,13 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * SubmitPending (cacheable, under SubmitBracketLock) and every change is
    * published to the firmware field with a plain store. */
   BOOLEAN SubmitBracket;
+  /* Path-B C2/C3 levers (apple_agx_sgx_power_levers.h; default absent, one variable each):
+   * Wom1SgxTunables = 1 (macOS 15.7.8 power-on block) or 2 (upstream m1n1 t8103 AGX tunables), written after the
+   * GFX power-on and before the +0xd14000 poke; Wom1SgxWakePokeMs = 1..1000 re-pokes +0xd14000 before a doorbell
+   * that follows at least that many ms without one. Receipt Wom1SgxLevers (every 2 s worker export when either is on). */
+  ULONG SgxTunablesMode, SgxWakePokeMs, SgxTunableWrites, SgxPowerOns;
+  volatile LONG64 SgxLastDoorbellMs;
+  volatile LONG SgxWakePokes;
   KSPIN_LOCK SubmitBracketLock;
   LONG SubmitPending;
   /* Wom1Depth2FallbackDrill = N (diagnostic, default 0): every Nth successor
@@ -1776,6 +1784,18 @@ static VOID AdmissionJobTimingExportWindows(
           RtlInitUnicodeString(&name, L"Wom1JobPoll");
           (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
               &runtime->JobPollSnapshot, sizeof(runtime->JobPollSnapshot));
+        }
+        if (runtime->SgxTunablesMode != 0u || runtime->SgxWakePokeMs != 0u) {
+          /* Path-B C2/C3 receipt: version, mode, poke ms, writes per power-on, power-ons, pokes. */
+          ULONG levers[6];
+          levers[0] = 1u;
+          levers[1] = runtime->SgxTunablesMode;
+          levers[2] = runtime->SgxWakePokeMs;
+          levers[3] = runtime->SgxTunableWrites;
+          levers[4] = runtime->SgxPowerOns;
+          levers[5] = (ULONG)InterlockedCompareExchange(&runtime->SgxWakePokes, 0, 0);
+          RtlInitUnicodeString(&name, L"Wom1SgxLevers");
+          (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, levers, sizeof(levers));
         }
         ZwClose(key);
         key = NULL;
@@ -3478,6 +3498,16 @@ static unsigned long long AdmissionFirmwareNow(void *Context) {
   return AdmissionPlatformNowMs();
 }
 
+static unsigned int AdmissionSgxLeverRead32(void *Context, unsigned int Offset) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  return READ_REGISTER_ULONG((volatile ULONG *)(runtime->SgxBase + Offset));
+}
+
+static void AdmissionSgxLeverWrite32(void *Context, unsigned int Offset, unsigned int Value) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  WRITE_REGISTER_ULONG((volatile ULONG *)(runtime->SgxBase + Offset), Value);
+}
+
 static unsigned char AdmissionFirmwarePowerOn(
     void *Context, unsigned long long DeadlineMs) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context;
@@ -3497,6 +3527,13 @@ static unsigned char AdmissionFirmwarePowerOn(
       AdmissionPowerRead64(runtime, J313_AGX_G2_POWER_REG_RECEIPT_SEQUENCE));
   if (!acquired)
     return 0u;
+  /* Path-B C2 (Wom1SgxTunables): macOS writes its SGX tunables between the GFX power-on and the poke below. */
+  if (runtime->SgxTunablesMode != APPLE_AGX_SGX_TUNABLES_OFF) {
+    runtime->SgxTunableWrites = AppleAgxSgxApplyPowerOnTunables(runtime->SgxTunablesMode,
+        AdmissionSgxLeverRead32, AdmissionSgxLeverWrite32, runtime);
+    ++runtime->SgxPowerOns;
+    KeMemoryBarrier();
+  }
   /* Current m1n1 AGX.poke_sgx(): read then write this preparation register
    * before constructing/starting the ASC-backed AGX runtime. */
   (void)READ_REGISTER_ULONG((volatile ULONG *)(runtime->SgxBase +
@@ -4300,6 +4337,18 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
        Doorbell != APPLE_AGX_DEVICE_CONTROL_DOORBELL_CHANNEL))
     return APPLE_AGX_BACKEND_FALSE;
   message = AppleAgxRtkitDoorbell(Doorbell);
+  /* Path-B C3 (Wom1SgxWakePokeMs): macOS re-writes +0xd14000 before a doorbell after a quiet period. */
+  if (runtime->SgxWakePokeMs != 0u && runtime->Powered && runtime->SgxBase != NULL) {
+    const ULONGLONG now = AdmissionPlatformNowMs();
+    if (AppleAgxSgxWakePokeDue(runtime->SgxWakePokeMs, now,
+            (unsigned long long)InterlockedCompareExchange64(&runtime->SgxLastDoorbellMs, 0, 0))) {
+      WRITE_REGISTER_ULONG((volatile ULONG *)(runtime->SgxBase + APPLE_AGX_SGX_WAKE_POKE_OFFSET),
+                           APPLE_AGX_SGX_WAKE_POKE_VALUE);
+      KeMemoryBarrier();
+      InterlockedIncrement(&runtime->SgxWakePokes);
+    }
+    InterlockedExchange64(&runtime->SgxLastDoorbellMs, (LONG64)now);
+  }
   deadline = AdmissionPlatformNowMs() + J313_AGX_G2_INITDATA_TIMEOUT_MS;
   if (runtime->SubmitBracket && Doorbell != APPLE_AGX_DEVICE_CONTROL_DOORBELL_CHANNEL &&
       runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC].CpuAddress != NULL) {
@@ -9603,6 +9652,19 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       AdmissionPlatformSwitchEnabled(Context, L"Wom1BuildDirectReads");
   runtime->ManagerReceipt =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1ManagerReceipt");
+  /* Path-B C2/C3 levers: absent = off; only the exact values below are applied. */
+  {
+    ULONG lever = 0u;
+    runtime->SgxTunablesMode = APPLE_AGX_SGX_TUNABLES_OFF;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1SgxTunables", &lever) &&
+        (lever == APPLE_AGX_SGX_TUNABLES_MACOS || lever == APPLE_AGX_SGX_TUNABLES_ASAHI))
+      runtime->SgxTunablesMode = lever;
+    lever = 0u;
+    runtime->SgxWakePokeMs = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1SgxWakePokeMs", &lever) &&
+        lever >= 1u && lever <= APPLE_AGX_SGX_WAKE_POKE_MAX_MS)
+      runtime->SgxWakePokeMs = lever;
+  }
   runtime->ManagerSlots =
       !AdmissionPlatformSwitchDisabled(Context, L"Wom1ManagerSlots");
   runtime->JobDiagnostics =

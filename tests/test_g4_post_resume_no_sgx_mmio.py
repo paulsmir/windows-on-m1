@@ -52,6 +52,15 @@ SGX_MMIO_OWNERS = {
     'AdmissionCaptureQueueFaultSnapshot',
     # Opt-in Wom1GpuFaultControlRead at runtime start (rc82, EXP2011).
     'AdmissionPublishSoftFaults',
+    # Path-B C2 (Wom1SgxTunables, opt-in): the accessors AppleAgxSgxApplyPowerOnTunables calls; passed only from
+    # AdmissionFirmwarePowerOn, after the broker's power-on and before the firmware starts (test_sgx_power_levers).
+    'AdmissionSgxLeverRead32',
+    'AdmissionSgxLeverWrite32',
+    # Path-B C3 (Wom1SgxWakePokeMs, opt-in, default absent): one write of +0xd14000 (m1n1 poke_sgx's preparation
+    # register, not a GPU-core register like EXP2027's FAULT_INFO) before a doorbell after a quiet gap. macOS 15.7.8
+    # writes it exactly there, 205 times, while its firmware power-gates the GPU after idle (EXP2915). Hardware risk
+    # stated in PATHB2-EXP2915.md section 7: the first run of the lever needs the guest-hang watchdog.
+    'AdmissionTransportDoorbell',
 }
 
 
