@@ -6,6 +6,11 @@
 #include "render_depth2_drill.h"
 #include "render_gpu_perf.h"
 #include "render_gpu_perf_hist.h"
+#include "render_sgx_reads.h"
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* SGX-READS: defined with the registry helpers below; called ONLY from AdmissionFirmwarePowerOn (GPU powered by the KMD) */
+static unsigned int AdmissionSgxRead32(void *Context, unsigned int Offset);
+#endif
 #include "render_gpu_recovery_snapshot.h"
 #include "render_preempt_trace.h"
 #include "render_ov2.h"
@@ -183,6 +188,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_GPU_PERF_HIST GpuPerfHistSnapshot;
   ADMISSION_FAST_DIE_LIVE FastDieLive;
   ADMISSION_FAST_DIE_LIVE FastDieLiveSnapshot;
+  /* SGX-READS (path B 5b, receipt only, default absent): REG_BINARY Wom1SgxReadOffsets -> read-only SGX snapshots */
+  ADMISSION_SGX_READS SgxReads;
   /* GPU timestamps of completed jobs, by fence (JobTimingLock). */
   ADMISSION_GPU_TIMESTAMP_RING GpuTimestamps;
   ADMISSION_GPU_COMPLETION_RING GpuCompletions;
@@ -1811,6 +1818,9 @@ static VOID AdmissionJobTimingExportWindows(
       KeReleaseSpinLock(&runtime->JobTimingLock, perfIrql);
       RtlCopyMemory(&runtime->FastDieLiveSnapshot, &runtime->FastDieLive,
           sizeof(runtime->FastDieLiveSnapshot));
+      /* SGX-READS: no periodic MMIO here - the firmware powers the SGX block down 20 ms after its last work and an idle
+       * read is an external abort that wedges the guest (EXP2027 / EXP592; test_g4_post_resume_no_sgx_mmio). The export
+       * only publishes the power-on snapshot taken in AdmissionFirmwarePowerOn. */
       status = IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key);
       if (NT_SUCCESS(status)) {
@@ -1823,6 +1833,10 @@ static VOID AdmissionJobTimingExportWindows(
         RtlInitUnicodeString(&name, L"Wom1FastDieLive");
         (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
             &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
+        if (runtime->SgxReads.Status != ADMISSION_SGX_READS_OFF) {
+          RtlInitUnicodeString(&name, L"Wom1SgxReads");
+          (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->SgxReads, sizeof(runtime->SgxReads));
+        }
         ZwClose(key);
         key = NULL;
       }
@@ -3525,6 +3539,12 @@ static unsigned char AdmissionFirmwarePowerOn(
     }
   }
   runtime->Powered = TRUE;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* SGX-READS entry kind 0: our state right after the power-on and the pre-ASC poke, before the ASC starts */
+  if (runtime->SgxReads.Status == ADMISSION_SGX_READS_ON && runtime->SgxBase != NULL)
+    (void)AdmissionSgxReadsRecord(&runtime->SgxReads, AdmissionSgxRead32, runtime,
+        (unsigned long long)KeQueryPerformanceCounter(NULL).QuadPart, 0u);
+#endif
   return 1u;
 }
 
@@ -9083,6 +9103,33 @@ static BOOLEAN AdmissionPlatformSwitchDisabled(ADMISSION_CONTEXT *Context,
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 /* rc100: a REG_DWORD device value; FALSE (Value unchanged) when absent or
  * of another type. */
+/* SGX-READS: a REG_BINARY of up to ADMISSION_SGX_READS_MAX u32 offsets; Length 0 when absent or not REG_BINARY */
+static ULONG AdmissionPlatformBinaryValue(ADMISSION_CONTEXT *Context, PCWSTR ValueName, UCHAR *Out, ULONG Capacity) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u, length = 0u;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + ADMISSION_SGX_READS_MAX * sizeof(ULONG) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL || Out == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return 0u;
+  RtlInitUnicodeString(&name, ValueName);
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_BINARY) {
+    length = value->DataLength > Capacity ? Capacity + 4u : value->DataLength; /* too long -> refused by the length rule */
+    RtlCopyMemory(Out, value->Data, length > Capacity ? Capacity : length);
+  }
+  ZwClose(key);
+  return length;
+}
+static unsigned int AdmissionSgxRead32(void *Context, unsigned int Offset) {
+  ADMISSION_PLATFORM_RUNTIME *runtime = Context;
+  return READ_REGISTER_ULONG((volatile ULONG *)(runtime->SgxBase + Offset));
+}
 static BOOLEAN AdmissionPlatformDwordValue(ADMISSION_CONTEXT *Context,
                                            PCWSTR ValueName, ULONG *Value) {
   HANDLE key = NULL;
@@ -9376,6 +9423,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       else
         runtime->PowerModelReceipt = ADMISSION_GPU_PERF_CAL1_IGNORED;
     }
+  }
+  /* SGX-READS (receipt only): REG_BINARY Wom1SgxReadOffsets, validated once; absent = off, a bad list = refused, never read */
+  {
+    UCHAR offsets[ADMISSION_SGX_READS_MAX * sizeof(ULONG)];
+    const ULONG length = AdmissionPlatformBinaryValue(Context, L"Wom1SgxReadOffsets", offsets, sizeof(offsets));
+    (void)AdmissionSgxReadsConfigure(&runtime->SgxReads, length ? offsets : NULL, (unsigned int)length);
   }
 #endif
 #if defined(ADMISSION_OV2_ON)

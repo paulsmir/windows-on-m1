@@ -52,6 +52,8 @@ SGX_MMIO_OWNERS = {
     'AdmissionCaptureQueueFaultSnapshot',
     # Opt-in Wom1GpuFaultControlRead at runtime start (rc82, EXP2011).
     'AdmissionPublishSoftFaults',
+    # SGX-READS accessor (path B 5b): called only from AdmissionFirmwarePowerOn (pinned in test_agx_sgx_reads).
+    'AdmissionSgxRead32',
 }
 
 

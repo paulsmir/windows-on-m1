@@ -1,0 +1,21 @@
+{
+  "comment": "Our (Windows: m1n1 G2 + KMD) CPU-side writes into the J313 /arm-io/sgx windows during GPU bring-up, in the order they happen, in the form path B's SGXW trace gives for macOS (GPU-PATH-B-QUESTIONS.md section 5a). Read from source at gpu/promote-range e783c48bb: m1n1 G2 passes the SGX aperture 0x204000000+0x4000000 through to the guest and writes none of it (power goes through the PMGR broker, hv_agx_power_mmio.c); every write below is the KMD's (render-admission backend_platform_windows.c, shared apple_agx_asc_transport.c). The gfx-asc block 0x206400000 lies inside window 0, so its run bit and mailbox writes appear as window-0 offsets on both sides. The firmware's own writes (e.g. fault_control at 0x17620 / 0x17630, set by the firmware from initdata) are not CPU writes and are not traced on either side.",
+  "windows": {"0": {"base": "0x204000000", "size": "0x4000000"}},
+  "writes": [
+    {"t": 1, "win": 0, "offset": "0xd14000", "value": "0x70001", "width": 4, "class": "config",
+     "source": "AdmissionFirmwarePowerOn: m1n1 AGX.poke_sgx() equivalent, read then write, after the broker power acquire, before the ASC starts"},
+    {"t": 2, "win": 0, "offset": "0x2400044", "value": "0x10", "mask": "0x10", "width": 4, "class": "asc-run",
+     "source": "AppleAgxAscSetRun(TRUE): read-modify-write of gfx-asc CPU_CONTROL, sets RUN (bit 4)"},
+    {"t": 3, "win": 0, "offset": "0x2408800", "value": null, "width": 8, "class": "mailbox",
+     "source": "AppleAgxAscSend: gfx-asc INBOX0 message word (protocol traffic, one per message)"},
+    {"t": 3, "win": 0, "offset": "0x2408808", "value": null, "width": 8, "class": "mailbox",
+     "source": "AppleAgxAscSend: gfx-asc INBOX1 message word (protocol traffic, one per message)"}
+  ],
+  "reads": [
+    {"win": 0, "offset": "0xd04000", "source": "core topology: SGX ID version (EXP1317)"},
+    {"win": 0, "offset": "0xd01500", "source": "core topology: core mask 0"},
+    {"win": 0, "offset": "0x17030", "source": "fault info (queue fault snapshot)"},
+    {"win": 0, "offset": "0x17620", "source": "fault_control 0 read-back (rc77 receipt)"},
+    {"win": 0, "offset": "0x17630", "source": "fault_control 1 read-back (rc77 receipt)"}
+  ]
+}

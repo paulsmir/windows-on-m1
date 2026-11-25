@@ -40,6 +40,7 @@ typedef struct { unsigned short Length, MaximumLength; const wchar_t *Buffer; } 
 #define PLUGPLAY_REGKEY_DEVICE 1
 #define KEY_SET_VALUE 2
 #define REG_BINARY 3
+#define ADMISSION_SGX_READS_OFF 0u
 #define RtlCopyMemory(d,s,n) (++copies, memcpy(d,s,n))
 typedef struct { ULONGLONG QpcFrequency, LastExportQpcTicks; int Slot[4]; } JOB_TIMING;
 typedef struct { ULONG Version, Bytes, Count, Reserved; } FW_TIMING;
@@ -58,7 +59,7 @@ typedef struct {
   struct { unsigned Mode; } Depth2Drill;
   struct { unsigned Samples; } GpuPerf, GpuPerfSnapshot;
   int GpuPerfOff; ULONGLONG GpuPerfExportQpc; /* GP1 */
-  struct { unsigned Samples; } GpuPerfHist, GpuPerfHistSnapshot; struct { unsigned Count; } FastDieLive, FastDieLiveSnapshot; INITDATA Initdata; /* GP1c */
+  struct { unsigned Samples; } GpuPerfHist, GpuPerfHistSnapshot; struct { unsigned Count; } FastDieLive, FastDieLiveSnapshot; INITDATA Initdata; /* GP1c */ struct { unsigned Status; } SgxReads; /* SGX-READS: export only */
   struct { unsigned Version; } JobPoll, JobPollSnapshot;
   unsigned Depth2Receipt, Depth2ReceiptSnapshot;
   ADMISSION_CONTEXT *Adapter; int JobTimingLock; ULONG JobTimingWorkers;
