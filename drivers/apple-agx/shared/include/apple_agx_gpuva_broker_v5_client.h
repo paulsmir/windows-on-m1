@@ -55,4 +55,17 @@ bool AppleAgxGpuvaV5ClientDetachMailbox(APPLE_AGX_GPUVA_V5_CLIENT *);
 bool AppleAgxGpuvaV5ClientHasPrivateCached(APPLE_AGX_GPUVA_V5_CLIENT *client);
 bool AppleAgxGpuvaV5ClientHasLiveAdditive(APPLE_AGX_GPUVA_V5_CLIENT *);
 bool AppleAgxGpuvaV5ClientHasSysmem(APPLE_AGX_GPUVA_V5_CLIENT *);
+/* LB: MaxEntries of the leaf-batch extension (QUERY_CAPS bit
+ * AGX_GPUVA_V5_CAP_LEAF_BATCH, Token 1..AGX_GPUVA_V5_LEAF_BATCH_CAPACITY), or 0:
+ * absent, a failed query, no mailbox, or an out-of-range MaxEntries. */
+unsigned int AppleAgxGpuvaV5ClientLeafBatchMax(APPLE_AGX_GPUVA_V5_CLIENT *);
+/* LB: one MAP_LEAVES / UNMAP_LEAVES call. Request carries Command and
+ * TableIpa; the client writes Count entries at the batch offset of the
+ * mailbox page before the request and the doorbell. False without a mailbox,
+ * for Count outside 1..AGX_GPUVA_V5_LEAF_BATCH_CAPACITY, or as ClientCall. */
+bool AppleAgxGpuvaV5ClientCallLeafBatch(APPLE_AGX_GPUVA_V5_CLIENT *,
+                                        const AGX_GPUVA_V5_REQUEST *,
+                                        const AGX_GPUVA_V5_LEAF_ENTRY *,
+                                        unsigned int Count,
+                                        AGX_GPUVA_V5_RESPONSE *);
 #endif

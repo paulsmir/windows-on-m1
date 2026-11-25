@@ -50,6 +50,8 @@ typedef struct _APPLE_AGX_GPUVA_G3_NODE {
   APPLE_AGX_GPUVA_G3_FRAME *Frame;
   APPLE_AGX_GPUVA_G3_BACKING_KIND Kind;
   struct _APPLE_AGX_GPUVA_G3_NODE *Prev, *HashNext;
+  /* LB: the leaf batch that last planned a change of this backing (0 none). */
+  unsigned long long BatchMark;
 } APPLE_AGX_GPUVA_G3_NODE;
 
 /* rc81 (EXP2011): a successful proof of a large range (at least
@@ -153,7 +155,22 @@ typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
    * leased last (Asahi's bind token; 0 none). */
   APPLE_AGX_GPUVA_G3_SLOTS *SlotTable;
   unsigned int PreferredSlot;
+  /* LB (device value Wom1GpuvaLeafBatch = 1 with a broker that advertises
+   * AGX_GPUVA_V5_CAP_LEAF_BATCH): entries per MAP_LEAVES / UNMAP_LEAVES call,
+   * 0 = every leaf through UPDATE_LEAF (the baseline). */
+  unsigned int LeafBatch;
+  unsigned long long BatchSerial;
+  /* LB receipt-only: batches sent / refused, entries applied. */
+  unsigned long long LeafBatches, LeafBatchRefusals, LeafBatchEntries;
 } APPLE_AGX_GPUVA_G3_GRAPH;
+
+/* LB: one 16-KiB leaf update of AppleAgxGpuvaG3GraphPublishLeafBatch, with the
+ * arguments of AppleAgxGpuvaG3GraphTryLeafBackingEx (GuestIpa 0 = clear). */
+typedef struct _APPLE_AGX_GPUVA_G3_LEAF_UPDATE {
+  unsigned long long GuestIpa;
+  unsigned int Index, Writable, GpuPrivate;
+  APPLE_AGX_GPUVA_G3_BACKING_KIND Kind;
+} APPLE_AGX_GPUVA_G3_LEAF_UPDATE;
 
 #ifdef APPLE_AGX_G3_LOOKUP_STATS
 void AppleAgxGpuvaG3LookupStatsReset(void);
@@ -192,6 +209,17 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long TableIpa, unsigned int Index,
     unsigned long long GuestIpa, bool Writable,
     APPLE_AGX_GPUVA_G3_BACKING_KIND Kind, bool *Unavailable, bool gpu_private);
+/* LB: publish Updates[0..Count) of one level-2 table through leaf batches,
+ * each all or nothing at the broker, with the graph bookkeeping of
+ * TryLeafBackingEx for every update. Returns how many leading updates are
+ * published. It stops (and the caller continues with TryLeafBackingEx from
+ * there) at the first update the batch path does not take, at the first
+ * batch the broker refuses (nothing of it applied, the graph unchanged by it),
+ * or when the graph becomes Uncertain. Returns 0 at once with LeafBatch 0, a
+ * job in flight, live additive paging or no mailbox. */
+unsigned int AppleAgxGpuvaG3GraphPublishLeafBatch(APPLE_AGX_GPUVA_G3_GRAPH *,
+    unsigned long long TableIpa, const APPLE_AGX_GPUVA_G3_LEAF_UPDATE *Updates,
+    unsigned int Count);
 bool AppleAgxGpuvaG3MappingAcquire(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long GuestIpa);
 void AppleAgxGpuvaG3MappingRelease(APPLE_AGX_GPUVA_G3_GRAPH *,

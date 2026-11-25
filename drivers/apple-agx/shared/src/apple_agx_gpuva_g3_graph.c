@@ -798,6 +798,247 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   return true;
 }
 
+/* LB: one planned entry of a leaf batch. */
+typedef struct _G3_LEAF_PLAN {
+  APPLE_AGX_GPUVA_G3_NODE *Leaf, *NewLeaf, *Backing, *OldBacking;
+  unsigned int NewBacking, Retain, Revoke, Cached, Writable;
+  unsigned long long GuestIpa;
+  APPLE_AGX_GPUVA_G3_BACKING_KIND Kind;
+} G3_LEAF_PLAN;
+
+static void leaf_plan_undo(APPLE_AGX_GPUVA_G3_GRAPH *graph, G3_LEAF_PLAN *plan,
+                           unsigned int count) {
+  while (count) {
+    G3_LEAF_PLAN *p = &plan[--count];
+    if (p->NewBacking) {
+      unhash_backing(graph, p->Backing);
+      graph->Free(graph->MemoryContext, p->Backing);
+    }
+    if (p->NewLeaf) graph->Free(graph->MemoryContext, p->NewLeaf);
+  }
+}
+
+/* The bookkeeping TryLeafBackingEx does after an acknowledged UPDATE_LEAF
+ * (and, for an unused previous backing, REVOKE_BACKING or its retention). */
+static void leaf_plan_commit(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    APPLE_AGX_GPUVA_G3_NODE *table, unsigned long long table_ipa,
+    const G3_LEAF_PLAN *p, unsigned int index) {
+  APPLE_AGX_GPUVA_G3_NODE *old = p->OldBacking;
+  if (p->NewBacking) {
+    if (p->Backing->Frame) ++p->Backing->Frame->Grants;
+    push_node(&graph->Backings, p->Backing); /* hashed when planned */
+  }
+  if (p->GuestIpa) {
+    if (p->Leaf) {
+      if (old != p->Backing) {
+        --old->References;
+        reuse_backing(graph, p->Backing);
+        ++p->Backing->References;
+      }
+      p->Leaf->AuxIpa = p->GuestIpa;
+      p->Leaf->Kind = p->Kind;
+      p->Leaf->Generation = p->Backing->Generation;
+      p->Leaf->Writable = p->Writable;
+      p->Leaf->PrivateCached = p->Cached;
+    } else {
+      APPLE_AGX_GPUVA_G3_NODE *leaf = p->NewLeaf;
+      leaf->Ipa = table_ipa;
+      leaf->AuxIpa = p->GuestIpa;
+      leaf->Kind = p->Kind;
+      leaf->Generation = p->Backing->Generation;
+      leaf->Index = index;
+      leaf->Writable = p->Writable;
+      leaf->PrivateCached = p->Cached;
+      push_node(&graph->Leaves, leaf);
+      table->Slots[index] = leaf;
+      reuse_backing(graph, p->Backing);
+      ++p->Backing->References;
+    }
+  } else {
+    table->Slots[index] = 0;
+    remove_node(graph, &graph->Leaves, p->Leaf);
+    --old->References;
+  }
+  if (old && old != p->Backing && !old->References) {
+    if (p->Retain) {
+      old->Retained = 1u;
+      ++graph->RetainedLocal;
+    } else if (p->Revoke) release_grant(graph, old); /* revoked by the batch */
+  }
+  ++graph->MappingGeneration;
+}
+
+unsigned int AppleAgxGpuvaG3GraphPublishLeafBatch(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    unsigned long long table_ipa, const APPLE_AGX_GPUVA_G3_LEAF_UPDATE *updates,
+    unsigned int count) {
+  APPLE_AGX_GPUVA_G3_NODE *table;
+  AGX_GPUVA_V5_LEAF_ENTRY *entries;
+  G3_LEAF_PLAN *plan;
+  unsigned int *indices;
+  unsigned int done = 0u, cap, planned_retain;
+  if (!graph || !updates || !count || !graph->LeafBatch || !graph->Created ||
+      graph->Uncertain || graph->JobInFlight || graph->LiveAdditive ||
+      !graph->Client || !graph->Client->Mailbox ||
+      graph->MappingGeneration > ~0ULL - count ||
+      !(table = find_table(graph, table_ipa, 2u)) || !table->Slots) return 0u;
+  cap = graph->LeafBatch < AGX_GPUVA_V5_LEAF_BATCH_CAPACITY ?
+      graph->LeafBatch : AGX_GPUVA_V5_LEAF_BATCH_CAPACITY;
+  entries = graph->Allocate(graph->MemoryContext,
+      (unsigned long long)cap * (sizeof(*entries) + sizeof(*plan) + sizeof(*indices)));
+  if (!entries) return 0u;
+  plan = (G3_LEAF_PLAN *)(entries + cap);
+  indices = (unsigned int *)(plan + cap);
+  while (done < count) {
+    /* Plan one batch of one kind (MAP or UNMAP) from updates[done..]. */
+    unsigned int n = 0u, scanned = 0u, command = 0u, i;
+    bool stop = false;
+    unsigned long long mark = ++graph->BatchSerial;
+    AGX_GPUVA_V5_REQUEST request = {0};
+    AGX_GPUVA_V5_RESPONSE response = {0};
+    planned_retain = 0u;
+    while (done + scanned < count && n < cap) {
+      const APPLE_AGX_GPUVA_G3_LEAF_UPDATE *u = &updates[done + scanned];
+      const unsigned cached = graph->PrivateCached && u->GpuPrivate && u->GuestIpa ? 1u : 0u;
+      APPLE_AGX_GPUVA_G3_NODE *leaf, *backing = 0, *old = 0;
+      G3_LEAF_PLAN *p = &plan[n];
+      unsigned int this_command;
+      if ((u->Kind != AppleAgxGpuvaG3LocalBacking &&
+           u->Kind != AppleAgxGpuvaG3SystemBacking &&
+           u->Kind != AppleAgxGpuvaG3PrivateBacking) || u->Index >= 2048u ||
+          (u->GuestIpa & (G3_PAGE - 1u))) { stop = true; break; }
+      leaf = slot(table, u->Index);
+      /* The no-op cases of TryLeafBackingEx publish nothing. */
+      if (u->GuestIpa && leaf && leaf->AuxIpa == u->GuestIpa &&
+          leaf->Writable == (u->Writable ? 1u : 0u) && leaf->Kind == u->Kind &&
+          leaf->PrivateCached == cached) {
+        if (n) break; /* keep "published" a strict prefix of the batches */
+        ++done; continue;
+      }
+      if (!u->GuestIpa && !leaf) {
+        if (n) break;
+        ++done; continue;
+      }
+      this_command = u->GuestIpa ? AGX_GPUVA_V5_MAP_LEAVES : AGX_GPUVA_V5_UNMAP_LEAVES;
+      if (command && this_command != command) break;
+      if (leaf) {
+        old = find_backing(graph, leaf->AuxIpa);
+        if (!old || !old->References) { stop = true; break; }
+        /* A page touched twice in one batch splits it: the counts below
+         * decide revocation from this entry alone. */
+        if (old->BatchMark == mark) break;
+      }
+      memset(p, 0, sizeof(*p));
+      p->Leaf = leaf;
+      p->OldBacking = old;
+      p->GuestIpa = u->GuestIpa;
+      p->Kind = u->Kind;
+      p->Cached = cached;
+      p->Writable = u->Writable ? 1u : 0u;
+      memset(&entries[n], 0, sizeof(entries[n]));
+      entries[n].Index = u->Index;
+      if (u->GuestIpa) {
+        backing = find_backing(graph, u->GuestIpa);
+        if (backing && backing->BatchMark == mark) break;
+        if (backing && backing->Kind != u->Kind) { stop = true; break; }
+        if (!leaf && !(p->NewLeaf = node(graph))) { stop = true; break; }
+        if (!backing) {
+          APPLE_AGX_GPUVA_G3_FRAME *frame = 0;
+          if (u->Kind == AppleAgxGpuvaG3SystemBacking) {
+            frame = find_frame(graph, u->GuestIpa);
+            if (!frame || !frame->Mappings || frame->Grants == ~0ULL) stop = true;
+          }
+          if (u->Kind == AppleAgxGpuvaG3PrivateBacking &&
+              graph->NextGeneration == ~0ULL) stop = true;
+          if (stop || !(backing = node(graph))) {
+            if (p->NewLeaf) graph->Free(graph->MemoryContext, p->NewLeaf);
+            stop = true; break;
+          }
+          backing->Ipa = u->GuestIpa;
+          backing->Kind = u->Kind;
+          backing->Frame = frame;
+          backing->Generation = u->Kind != AppleAgxGpuvaG3PrivateBacking &&
+              graph->SharedBackingGeneration ?
+              graph->SharedBackingGeneration : ++graph->NextGeneration;
+          if (frame) backing->Generation = frame->Generation;
+          hash_backing(graph, backing);
+          p->NewBacking = 1u;
+          entries[n].Flags |= AGX_GPUVA_V5_LEAF_REGISTER;
+          if (u->Kind != AppleAgxGpuvaG3PrivateBacking &&
+              (frame || graph->SharedBackingGeneration))
+            entries[n].Flags |= AGX_GPUVA_V5_LEAF_SHARED;
+        }
+        backing->BatchMark = mark;
+        p->Backing = backing;
+        entries[n].Ipa = u->GuestIpa;
+        entries[n].AllocationGeneration = backing->Generation;
+        if (u->Writable) entries[n].Flags |= AGX_GPUVA_V5_LEAF_WRITABLE;
+        if (cached) entries[n].Flags |= AGX_GPUVA_V5_LEAF_ENTRY_PRIVATE_CACHED;
+      }
+      if (old) {
+        old->BatchMark = mark;
+        /* revoke_unused_backing for this entry's previous page. */
+        if (old != backing && old->References == 1u) {
+          if (old->Kind == AppleAgxGpuvaG3LocalBacking && !old->Frame &&
+              graph->SharedBackingGeneration &&
+              old->Generation == graph->SharedBackingGeneration &&
+              (old->Retained ||
+               graph->RetainedLocal + planned_retain < APPLE_AGX_GPUVA_G3_RETAINED_LOCAL)) {
+            if (!old->Retained) { p->Retain = 1u; ++planned_retain; }
+          } else {
+            p->Revoke = 1u;
+            entries[n].Flags |= AGX_GPUVA_V5_LEAF_REVOKE_PREVIOUS;
+            entries[n].PreviousGeneration = old->Generation;
+          }
+        }
+      }
+      indices[n] = u->Index;
+      command = this_command;
+      ++n; ++scanned;
+    }
+    if (!n) break;
+    /* V1 rule R and the proof cache, as TryLeafBackingEx before its call. */
+    if (!AppleAgxGpuvaG3GraphReleaseRetainedAt(graph,
+            (unsigned int)__LINE__ | (1u << 22))) {
+      leaf_plan_undo(graph, plan, n);
+      break;
+    }
+    for (i = 0; i < n; ++i) native_invalidate(graph, table_ipa, indices[i]);
+    request.Command = command;
+    request.TableIpa = table_ipa;
+    request.ProcessId = graph->ProcessId;
+    request.ProcessGeneration = graph->ProcessGeneration;
+    ++graph->LeafBatches;
+    if (!AppleAgxGpuvaV5ClientCallLeafBatch(graph->Client, &request, entries, n,
+                                            &response)) {
+      /* No answer, or one that breaks the all-or-nothing contract. */
+      graph->LastStatus = response.Status ? response.Status : ~0u;
+      graph->Uncertain = 1u;
+      leaf_plan_undo(graph, plan, n);
+      break;
+    }
+    graph->LastStatus = response.Status;
+    if (response.Flags || response.Status == 5u || response.Status == 6u) {
+      graph->Uncertain = 1u;
+      leaf_plan_undo(graph, plan, n);
+      break;
+    }
+    if (response.Status) {
+      /* Refused, nothing applied: the caller publishes from here leaf by
+       * leaf, which reports the same refusal with today's handling. */
+      ++graph->LeafBatchRefusals;
+      leaf_plan_undo(graph, plan, n);
+      break;
+    }
+    for (i = 0; i < n; ++i)
+      leaf_plan_commit(graph, table, table_ipa, &plan[i], indices[i]);
+    graph->LeafBatchEntries += n;
+    done += n;
+    if (stop) break;
+  }
+  graph->Free(graph->MemoryContext, entries);
+  return done;
+}
+
 bool AppleAgxGpuvaG3GraphFlush(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     unsigned long long start_va, unsigned long long end_va) {
   AGX_GPUVA_V5_REQUEST request = {0};

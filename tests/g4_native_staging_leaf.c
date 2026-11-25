@@ -92,6 +92,7 @@ enum { AppleAgxGpuvaG3SystemBacking, AppleAgxGpuvaG3LocalBacking,
 #define GROUPS 2048u
 typedef struct {
   UINT JobInFlight, LeaseToken, Uncertain, LastStatus, LiveAdditive;
+  UINT LeafBatch; /* LB: 0 here, the per-leaf path under test */
   ULONGLONG MappingGeneration, ProcessId;
   APPLE_AGX_GPUVA_G3_NODE Leaves[GROUPS];
   UINT Mappings, Publications;

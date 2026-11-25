@@ -3,6 +3,7 @@
 
 typedef char gpuva_v5_request_abi_size[(sizeof(AGX_GPUVA_V5_REQUEST) == 128) ? 1 : -1];
 typedef char gpuva_v5_response_abi_size[(sizeof(AGX_GPUVA_V5_RESPONSE) == 64) ? 1 : -1];
+typedef char gpuva_v5_leaf_entry_abi_size[(sizeof(AGX_GPUVA_V5_LEAF_ENTRY) == 32) ? 1 : -1];
 
 bool AppleAgxGpuvaV5ClientInit(APPLE_AGX_GPUVA_V5_CLIENT *client,
                                const APPLE_AGX_GPUVA_V5_IO *io)
@@ -197,4 +198,49 @@ bool AppleAgxGpuvaV5ClientHasLiveAdditive(APPLE_AGX_GPUVA_V5_CLIENT *client)
     return answered && !r.Status && !r.Flags &&
            r.Reserved[1] == AGX_GPUVA_V5_LIVE_ABI &&
            (r.Reserved[0] & AGX_GPUVA_V5_CAP_LIVE_ADDITIVE) != 0;
+}
+
+unsigned int AppleAgxGpuvaV5ClientLeafBatchMax(APPLE_AGX_GPUVA_V5_CLIENT *client)
+{
+    AGX_GPUVA_V5_REQUEST q = {0};
+    AGX_GPUVA_V5_RESPONSE r = {0};
+    if (!client || !client->Epoch || !client->Mailbox) return 0u;
+    q.Command = AGX_GPUVA_V5_QUERY_CAPS;
+    if (!AppleAgxGpuvaV5ClientCall(client, &q, &r) || r.Status || r.Flags ||
+        !(r.Reserved[0] & AGX_GPUVA_V5_CAP_LEAF_BATCH) || !r.Token ||
+        r.Token > AGX_GPUVA_V5_LEAF_BATCH_CAPACITY) return 0u;
+    return (unsigned int)r.Token;
+}
+
+bool AppleAgxGpuvaV5ClientCallLeafBatch(APPLE_AGX_GPUVA_V5_CLIENT *client,
+                                        const AGX_GPUVA_V5_REQUEST *request,
+                                        const AGX_GPUVA_V5_LEAF_ENTRY *entries,
+                                        unsigned int count,
+                                        AGX_GPUVA_V5_RESPONSE *response)
+{
+    AGX_GPUVA_V5_REQUEST q;
+    volatile unsigned long long *box;
+    unsigned long long words[sizeof(*entries) / sizeof(unsigned long long)];
+    unsigned int i, w;
+    if (!client || !client->Mailbox || !request || !entries || !response ||
+        !count || count > AGX_GPUVA_V5_LEAF_BATCH_CAPACITY ||
+        (request->Command != AGX_GPUVA_V5_MAP_LEAVES &&
+         request->Command != AGX_GPUVA_V5_UNMAP_LEAVES)) return false;
+    /* The entries precede the request in program order; the request store,
+     * the barrier and the doorbell of ClientCall publish both. */
+    box = (volatile unsigned long long *)(client->Mailbox +
+                                          AGX_GPUVA_V5_LEAF_BATCH_OFFSET);
+    for (i = 0; i < count; ++i) {
+        memcpy(words, &entries[i], sizeof(words));
+        for (w = 0; w < sizeof(words) / sizeof(words[0]); ++w)
+            box[i * (sizeof(words) / sizeof(words[0])) + w] = words[w];
+    }
+    q = *request;
+    q.Index = count;
+    q.Token = AGX_GPUVA_V5_LEAF_BATCH_OFFSET;
+    if (!AppleAgxGpuvaV5ClientCall(client, &q, response)) return false;
+    /* Atomic contract: all entries on success, none on a refusal; anything
+     * else is not an answer this client can trust. */
+    return response->Status ? response->Reserved[0] == 0ULL
+                            : response->Reserved[0] == count;
 }

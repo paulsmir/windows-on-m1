@@ -48,6 +48,19 @@ class DefaultSwitches(unittest.TestCase):
         # the GP1 instrument stays default on (receipts only) and is stopped only by an explicit 0
         self.assertIn('AdmissionPlatformSwitchDisabled(Context, L"Wom1GpuPerfReceipt")', kmd)
 
+    def test_leaf_batch_switch(self):
+        """LB: batched GPUVA publication is off unless Wom1GpuvaLeafBatch is exactly 1 (and the broker
+        advertises the capability); off, no capability query is sent and every graph keeps LeafBatch 0."""
+        g3 = (ROOT / 'drivers/apple-agx/render-admission/src/gpuva_g3_windows.c').read_text()
+        reader = g3[g3.index('static BOOLEAN AdmissionGpuvaLeafBatchRequested('):]
+        reader = reader[:reader.index('\n}\n')]
+        self.assertIn('RtlInitUnicodeString(&name, L"Wom1GpuvaLeafBatch");', reader)
+        self.assertIn('*(const ULONG *)value->Data == 1u)', reader)
+        self.assertIn('context->GpuvaLeafBatch = 0u;\n  if (AdmissionGpuvaLeafBatchRequested(context)) {', g3)
+        self.assertIn('process->Graph.LeafBatch = (unsigned int)adapter->GpuvaLeafBatch;', g3)
+        paging = (ROOT / 'drivers/apple-agx/render-admission/src/gpuva_g3_paging_windows.c').read_text()
+        self.assertIn('if (process->Graph.LeafBatch && groups) {', paging)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -430,6 +430,48 @@ static BOOLEAN AdmissionLiveAdditivePagingRequested(ADMISSION_CONTEXT *Context) 
   return enabled;
 }
 
+/* LB: device value Wom1GpuvaLeafBatch = 1 asks for MAP_LEAVES / UNMAP_LEAVES
+ * when the broker advertises them; absent or any other value keeps every leaf
+ * on UPDATE_LEAF and sends no capability query. Start-time receipt
+ * Wom1GpuvaLeafBatchState = requested | MaxEntries << 8. */
+static BOOLEAN AdmissionGpuvaLeafBatchRequested(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN enabled = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1GpuvaLeafBatch");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 1u)
+    enabled = TRUE;
+  ZwClose(key);
+  return enabled;
+}
+
+static VOID AdmissionG3RecordLeafBatch(ADMISSION_CONTEXT *Adapter, ULONG Value) {
+  UNICODE_STRING name;
+  HANDLE key = NULL;
+  if (Adapter->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Adapter->PhysicalDeviceObject,
+                                          PLUGPLAY_REGKEY_DEVICE,
+                                          KEY_SET_VALUE, &key)))
+    return;
+  RtlInitUnicodeString(&name, L"Wom1GpuvaLeafBatchState");
+  (void)ZwSetValueKey(key, &name, 0, REG_DWORD, &Value, sizeof(Value));
+  ZwClose(key);
+}
+
 /* GC (experiment): device value Wom1GpuPrivateCached = 1 (local segment), or
  * 2 (MP-1b, EXP2391: also GPU-only allocations in the pool segment, where
  * VidMm places DEFAULT-heap buffers); returns the value, 0 otherwise. */
@@ -535,6 +577,12 @@ NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *context) {
             requested : 0u;
   }
   AdmissionG3AttachMailbox(state);
+  context->GpuvaLeafBatch = 0u;
+  if (AdmissionGpuvaLeafBatchRequested(context)) {
+    /* The query needs the attached mailbox: batches travel in it. */
+    context->GpuvaLeafBatch = AppleAgxGpuvaV5ClientLeafBatchMax(&state->Client);
+    AdmissionG3RecordLeafBatch(context, 1u | (context->GpuvaLeafBatch << 8));
+  }
   context->GpuvaG3State = state;
   return STATUS_SUCCESS;
 }
@@ -3197,6 +3245,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
     goto Fail;
   }
   process->Graph.PrivateCached = adapter->GpuPrivateCached ? 1u : 0u;
+  process->Graph.LeafBatch = (unsigned int)adapter->GpuvaLeafBatch;
   /* V1: with Wom1G3RetainedSlots the process keeps its VM slot between
    * jobs; without it the graph stays unattached (lease per job). */
   if (adapter->G3RetainedSlots &&

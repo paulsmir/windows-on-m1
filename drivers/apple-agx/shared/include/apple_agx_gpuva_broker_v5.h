@@ -58,7 +58,46 @@ enum {
      * capability (LIVE_ADDITIVE or zero), AllocationGeneration is LIVE_ABI.
      * All other payload fields are zero. Negotiation requires no live jobs. */
     AGX_GPUVA_V5_NEGOTIATE_LIVE,
+    /* LB (draft ABI, investigation/analysis/GPUVA-V5-BATCH-DESIGN.md; only with
+     * AGX_GPUVA_V5_CAP_LEAF_BATCH and an attached mailbox): N leaves of the
+     * level-2 table TableIpa, Index = N, Token = AGX_GPUVA_V5_LEAF_BATCH_OFFSET,
+     * the AGX_GPUVA_V5_LEAF_ENTRY array in the mailbox page there. */
+    AGX_GPUVA_V5_MAP_LEAVES,
+    AGX_GPUVA_V5_UNMAP_LEAVES,
 };
+
+/* LB: QUERY_CAPS Reserved[0] bit; the response Token carries MaxEntries
+ * (1..AGX_GPUVA_V5_LEAF_BATCH_CAPACITY). Absent on brokers that refuse
+ * QUERY_CAPS (the standing dispatcher accepts commands up to ATTACH_MAILBOX). */
+#define AGX_GPUVA_V5_CAP_LEAF_BATCH 8ULL
+#define AGX_GPUVA_V5_LEAF_BATCH_OFFSET 0x100u
+/* Entry Flags. WRITABLE: the leaf is writable (MAP only). REGISTER: grant the
+ * page to the owner first (SHARED: as REGISTER_SHARED_BACKING, else as
+ * REGISTER_BACKING), AllocationGeneration is the grant generation; without
+ * REGISTER the owner must already hold the page with that generation.
+ * REVOKE_PREVIOUS: after the stores and the TLB invalidate, revoke the owner's
+ * grant of the page this leaf mapped before (PreviousGeneration), refused BUSY
+ * at validation if any other leaf of the owner still maps it after the batch.
+ * PRIVATE_CACHED: as AGX_GPUVA_V5_LEAF_PRIVATE_CACHED (with that capability). */
+#define AGX_GPUVA_V5_LEAF_WRITABLE 1u
+#define AGX_GPUVA_V5_LEAF_SHARED 2u
+#define AGX_GPUVA_V5_LEAF_REGISTER 4u
+#define AGX_GPUVA_V5_LEAF_REVOKE_PREVIOUS 8u
+#define AGX_GPUVA_V5_LEAF_ENTRY_PRIVATE_CACHED 0x10u
+#define AGX_GPUVA_V5_LEAF_ENTRY_FLAGS 0x1fu
+/* The batch is all or nothing. Response: Status 0 = every entry applied;
+ * otherwise nothing applied and Status is the first refusal. Reserved[0] =
+ * entries applied (0 or N), Reserved[1] = index of the first refused entry
+ * (0xffffffff when none), Token = 1 when a TLB invalidate was issued. Flags
+ * stays 0 (non-zero Flags still mean an uncertain broker state). */
+typedef struct _AGX_GPUVA_V5_LEAF_ENTRY {
+    unsigned long long Ipa;                 /* MAP: 16-KiB aligned page; UNMAP: 0 */
+    unsigned long long AllocationGeneration; /* MAP: the page's grant generation */
+    unsigned int Index, Flags;              /* leaf index (< 2048), AGX_GPUVA_V5_LEAF_* */
+    unsigned long long PreviousGeneration;  /* REVOKE_PREVIOUS: the old grant */
+} AGX_GPUVA_V5_LEAF_ENTRY;
+#define AGX_GPUVA_V5_LEAF_BATCH_CAPACITY \
+    ((AGX_GPUVA_V5_MAILBOX_BYTES - AGX_GPUVA_V5_LEAF_BATCH_OFFSET) / 32u)
 
 /* GC (experiment, m1n1 AGX_GPUVA_PRIVATE_CACHED builds only): UPDATE_LEAF
  * Flags bit 4 asks for a GPU-private cached (MEMATTR 0) leaf instead of the

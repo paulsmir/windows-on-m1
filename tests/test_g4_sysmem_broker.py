@@ -105,7 +105,7 @@ int main(void) {
 #include <string.h>
 #include "apple_agx_gpuva_broker_v5_client.h"
 typedef int NTSTATUS, BOOLEAN;
-typedef struct { void *GpuvaG3State; int SysmemGpuMap,LiveRequested; unsigned LiveAdditivePaging; unsigned GpuPrivateCached; struct {unsigned PagingNode;} ObjectAdapter; } ADMISSION_CONTEXT;
+typedef struct { void *GpuvaG3State; int SysmemGpuMap,LiveRequested; unsigned LiveAdditivePaging; unsigned GpuPrivateCached; unsigned GpuvaLeafBatch; int LeafRequested; struct {unsigned PagingNode;} ObjectAdapter; } ADMISSION_CONTEXT;
 typedef struct { ADMISSION_CONTEXT *Adapter; int Lock,JobEvent,Processes;
  APPLE_AGX_GPUVA_V5_CLIENT Client; } ADMISSION_G3_STATE;
 #define PASSIVE_LEVEL 0
@@ -138,6 +138,11 @@ bool AppleAgxGpuvaV5ClientHasSysmem(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;++que
 bool AppleAgxGpuvaV5ClientHasPrivateCached(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;assert(0);return false;}
 bool AppleAgxGpuvaV5ClientHasLiveAdditive(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;++live_queries;return live_supported;}
 static void AdmissionG3AttachMailbox(ADMISSION_G3_STATE *s) {(void)s;++attached;}
+/* LB: Wom1GpuvaLeafBatch absent -> no caps query, LeafBatch 0. */
+static int leaf_queries, leaf_receipt;
+static int AdmissionGpuvaLeafBatchRequested(ADMISSION_CONTEXT *c) {assert(irql==0);return c->LeafRequested;}
+unsigned int AppleAgxGpuvaV5ClientLeafBatchMax(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;assert(attached);++leaf_queries;return 128u;}
+static void AdmissionG3RecordLeafBatch(ADMISSION_CONTEXT *a,unsigned v) {(void)a;leaf_receipt=(int)v;}
 static void AdmissionG3RecordLiveAdditiveState(ADMISSION_CONTEXT *a,int requested,
  const APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)a;(void)requested;(void)c;}
 ''' + start + r'''
@@ -156,6 +161,9 @@ int main(void) {
  assert(AdmissionGpuvaG3Start(&c)==0 && live_queries==1 && !c.LiveAdditivePaging && !c.ObjectAdapter.PagingNode);
  free(c.GpuvaG3State);c.GpuvaG3State=NULL;live_supported=1;
  assert(AdmissionGpuvaG3Start(&c)==0 && live_queries==2 && c.LiveAdditivePaging==1 && c.ObjectAdapter.PagingNode==1);
+ assert(!leaf_queries && !c.GpuvaLeafBatch && !leaf_receipt);
+ free(c.GpuvaG3State);c.GpuvaG3State=NULL;c.LeafRequested=1;
+ assert(AdmissionGpuvaG3Start(&c)==0 && leaf_queries==1 && c.GpuvaLeafBatch==128u && leaf_receipt==(1|(128<<8)));
  free(c.GpuvaG3State);
  return 0;
 }

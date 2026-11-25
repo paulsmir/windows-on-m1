@@ -57,6 +57,7 @@ enum { AppleAgxGpuvaG3SystemBacking, AppleAgxGpuvaG3LocalBacking,
        AdmissionG3PagingFailureLeafGraph };
 typedef struct {
   UINT JobInFlight, LeaseToken, Uncertain, LastStatus, LiveAdditive;
+  UINT LeafBatch; /* LB: 0 here, the per-leaf path under test */
   ULONGLONG MappingGeneration, ProcessId;
   APPLE_AGX_GPUVA_G3_NODE Leaf, OtherLeaves[2];
   UINT Mappings, Publications;
@@ -145,6 +146,13 @@ static NTSTATUS AdmissionG3RejectPaging(ADMISSION_G3_PAGING_FAILURE *f,
 static void AdmissionG3NoteSystemShape(STATE *s, ULONGLONG allocation,
     BOOLEAN wide, BOOLEAN complete, BOOLEAN pool, ULONGLONG va, ULONGLONG ipa) {
   (void)s;(void)allocation;(void)wide;(void)complete;(void)pool;(void)va;(void)ipa;
+}
+typedef size_t SIZE_T;
+/* LB: the batch path is off (LeafBatch 0); reaching it is a harness error. */
+typedef struct { ULONGLONG GuestIpa; UINT Index, Writable, GpuPrivate, Kind; } APPLE_AGX_GPUVA_G3_LEAF_UPDATE;
+static UINT AppleAgxGpuvaG3GraphPublishLeafBatch(GRAPH *g, ULONGLONG table,
+    const APPLE_AGX_GPUVA_G3_LEAF_UPDATE *u, UINT n) {
+  (void)g; (void)table; (void)u; (void)n; abort();
 }
 #include "leaf.inc"
 

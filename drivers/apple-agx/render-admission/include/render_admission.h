@@ -1184,6 +1184,9 @@ typedef struct _ADMISSION_CONTEXT {
   ULONG LiveAdditivePaging, PagingActiveNode;
   /* GC (experiment): Wom1GpuPrivateCached = 1 and the broker capability. */
   ULONG GpuPrivateCached;
+  /* LB: Wom1GpuvaLeafBatch = 1 and the broker's CAP_LEAF_BATCH: entries per
+   * MAP_LEAVES / UNMAP_LEAVES call (0 = every leaf through UPDATE_LEAF). */
+  ULONG GpuvaLeafBatch;
   /* MP-1 coverage receipt (Wom1GpuGcReceipt, every build): 16 KiB leaf
    * groups published, by class: [0] written cached (local segment, GPU-only,
    * GpuPrivateCached on), [1] GPU-only local but coherent (switch off),

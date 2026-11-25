@@ -873,6 +873,29 @@ static BOOLEAN AdmissionG3LeafGpuPrivate(
          !handle->WrittenPrimary ? TRUE : FALSE;
 }
 
+/* A 16-KiB group is published only as four consecutive 4-KiB PTEs of one
+ * segment and flags inside the segment's window; anything else is omitted.
+ * One rule for the leaf-batch plan and the per-leaf loop. */
+static BOOLEAN AdmissionG3GroupComplete(const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *pool,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *view) {
+  ULONGLONG ipa = group[0].GuestIpa;
+  UINT segment = group[0].SegmentId, flags = group[0].Flags, j;
+  BOOLEAN complete = (flags & APPLE_AGX_GPUVA_G3_VALID) && ipa &&
+      !(ipa & 0x3fffULL) && ipa <= MAXULONGLONG - 0x3fffULL;
+  for (j = 1u; complete && j < 4u; ++j)
+    if (group[j].Flags != flags || group[j].SegmentId != segment ||
+        group[j].GuestIpa != ipa + (ULONGLONG)j * 0x1000ULL) complete = FALSE;
+  if (complete && segment == ADMISSION_MEMORY_POOL_SEGMENT &&
+      !AppleAgxGpuvaG3TableSpanWithinLocal(pool->GuestIpaAddress, pool->Bytes,
+                                           ipa, 0x4000ULL)) complete = FALSE;
+  if (complete && segment != 0u && segment != ADMISSION_MEMORY_POOL_SEGMENT &&
+      (segment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
+       !AppleAgxGpuvaG3TableSpanWithinLocal(view->GuestIpaAddress, view->Bytes,
+                                            ipa, 0x4000ULL))) complete = FALSE;
+  return complete;
+}
+
 static NTSTATUS AdmissionG3UpdateLeaf(
     ADMISSION_G3_PROCESS *process, ULONGLONG table_ipa,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
@@ -883,6 +906,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   APPLE_AGX_GPUVA_G3_NATIVE_LEAF *before = NULL;
   ADMISSION_G3_TABLE_SHADOW *shadow;
   UINT i, j, first, count, first_group, groups, acquired = 0u, published = 0u;
+  UINT batched = 0u;
   UINT scale = update->Flags.Use64KBPages ? 16u : 1u;
   UINT limit = update->Flags.Use64KBPages ? 512u : 8192u;
   ULONGLONG step = (ULONGLONG)scale * 0x1000ULL;
@@ -1023,22 +1047,38 @@ static NTSTATUS AdmissionG3UpdateLeaf(
           0u : ADMISSION_MEMORY_LOCAL_SEGMENT;
     }
   }
+#ifndef APPLE_AGX_NATIVE_STAGING
+  /* LB (Wom1GpuvaLeafBatch with the broker capability): the same groups, in
+   * the same order and with the same arguments as the loop below, published
+   * through MAP_LEAVES / UNMAP_LEAVES first; the loop then books the batched
+   * prefix and publishes the rest leaf by leaf as before. */
+  if (process->Graph.LeafBatch && groups) {
+    APPLE_AGX_GPUVA_G3_LEAF_UPDATE *plan = (APPLE_AGX_GPUVA_G3_LEAF_UPDATE *)
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)groups * sizeof(*plan),
+                        ADMISSION_POOL_TAG);
+    if (plan != NULL) {
+      for (i = 0u; i < groups; ++i) {
+        const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group = candidate + (first_group + i) * 4u;
+        UINT segment = group[0].SegmentId, flags = group[0].Flags;
+        BOOLEAN complete = AdmissionG3GroupComplete(group, &pool, &view);
+        plan[i].GuestIpa = complete ? group[0].GuestIpa : 0ULL;
+        plan[i].Index = first_group + i;
+        plan[i].Writable = complete && (flags & APPLE_AGX_GPUVA_G3_WRITE) ? 1u : 0u;
+        plan[i].GpuPrivate = AdmissionG3GcSegment(adapter, segment) && gpu_private ? 1u : 0u;
+        plan[i].Kind = ADMISSION_G3_FRAME_SEGMENT(segment) ?
+            AppleAgxGpuvaG3SystemBacking : AppleAgxGpuvaG3LocalBacking;
+      }
+      batched = AppleAgxGpuvaG3GraphPublishLeafBatch(&process->Graph, table_ipa,
+                                                     plan, groups);
+      ExFreePoolWithTag(plan, ADMISSION_POOL_TAG);
+    }
+  }
+#endif
   for (i = 0u; i < groups; ++i) {
     const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group = candidate + (first_group + i) * 4u;
     ULONGLONG ipa = group[0].GuestIpa;
     UINT segment = group[0].SegmentId, flags = group[0].Flags;
-    BOOLEAN complete = (flags & APPLE_AGX_GPUVA_G3_VALID) && ipa &&
-        !(ipa & 0x3fffULL) && ipa <= MAXULONGLONG - 0x3fffULL;
-    for (j = 1u; complete && j < 4u; ++j)
-      if (group[j].Flags != flags || group[j].SegmentId != segment ||
-          group[j].GuestIpa != ipa + (ULONGLONG)j * 0x1000ULL) complete = FALSE;
-    if (complete && segment == ADMISSION_MEMORY_POOL_SEGMENT &&
-        !AppleAgxGpuvaG3TableSpanWithinLocal(pool.GuestIpaAddress, pool.Bytes,
-                                             ipa, 0x4000ULL)) complete = FALSE;
-    if (complete && segment != 0u && segment != ADMISSION_MEMORY_POOL_SEGMENT &&
-        (segment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
-         !AppleAgxGpuvaG3TableSpanWithinLocal(view.GuestIpaAddress, view.Bytes,
-                                              ipa, 0x4000ULL))) complete = FALSE;
+    BOOLEAN complete = AdmissionG3GroupComplete(group, &pool, &view);
 #ifdef APPLE_AGX_NATIVE_STAGING
     /* A native-staging group is published only from its own ring pages;
      * every other legal VidMm mapping stays logical-only (omitted). */
@@ -1049,7 +1089,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
 #endif
     bool unavailable = false;
     BOOLEAN refused = FALSE;
-    BOOLEAN updated = AppleAgxGpuvaG3GraphTryLeafBackingEx(&process->Graph, table_ipa,
+    BOOLEAN updated = i < batched ? TRUE :
+        AppleAgxGpuvaG3GraphTryLeafBackingEx(&process->Graph, table_ipa,
         first_group + i, complete ? ipa : 0ULL,
         complete && (flags & APPLE_AGX_GPUVA_G3_WRITE),
         ADMISSION_G3_FRAME_SEGMENT(segment) ? AppleAgxGpuvaG3SystemBacking :

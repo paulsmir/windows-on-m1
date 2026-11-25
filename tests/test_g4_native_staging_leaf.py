@@ -78,6 +78,8 @@ class NativeStagingLeaf(unittest.TestCase):
                                   "AdmissionG3NativeStagingGroup",
                                   "AdmissionG3NativeStagingRebase")
                       if re.search(r"\b" + n + r"\s*\([^;]*\)\s*\{", paging)]
+            if re.search(r"\bAdmissionG3GroupComplete\s*\([^;]*\)\s*\{", paging):
+                names.append("AdmissionG3GroupComplete")
             names.append("AdmissionG3UpdateLeaf")
             (d / "leaf.inc").write_text("\n".join(body(paging, n) for n in names))
             exe = d / "replay"
