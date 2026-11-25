@@ -283,3 +283,17 @@ items marked [m1n1?] wait for the m1n1 line's answer.
   - the wire layout is checked;
   - 9 source mutations of the batch path are each caught (revoke flag, revoke bookkeeping, undo on refusal, both
     splits, retention, the applied-count check, the shared flag, the mapping generation).
+
+### Rev 2b: m1n1 line's answers (2026-11-25), adopted
+- Command numbers 20/21 and cap bit 8 are free. The batch build raises the dispatcher bound to the highest
+  implemented command, not to a fixed 21.
+- **TLBI:** one invalidate per batch, always, including an invalid->valid-only batch. Skipping it is EXP2261's
+  separate variable (MAP_NO_TLBI), not part of batching. The KMD model broker in the host test does the same.
+- **Snapshot:** the snapshot of the N entries goes into a static per-broker EL2 buffer held under v5_lock, not the EL2
+  stack. Validate every entry with no side effects, then apply; only sync and invalidate can fail after validation,
+  and they taint as today.
+- **One owner per batch:** TableIpa implies it. check() runs once per batch.
+- **Hold time per batch:** reported through BROKERLOCK; the response has no Reserved[3]. MaxEntries is fixed from the
+  m1n1 line's instr-v5 spans (check, translate, sync, invalidate), which they asked the architect to schedule.
+  Until then, size MaxEntries conservatively for <= 100 us, or less on CPU0, which carries the HV tick.
+- **Pool lists:** 1023 triples x 24 B in one 16 KiB page, with the same snapshot rule.
