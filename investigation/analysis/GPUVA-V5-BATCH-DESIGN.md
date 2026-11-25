@@ -231,3 +231,55 @@ Entry array at mailbox + 0x100, 32 B per entry:
     about 2 s, EL2DABT on 0x300000000 at GravityMark start/exit about 400k -> a few thousand per window, FULL score
     unchanged within the GATE spread.
   - Recovery: the switch at 0, or the standing m1n1 (old broker -> per-leaf path).
+
+## Rev 2 (2026-11-25): ABI as implemented on the KMD side (branch gpu/gpuva-leaf-batch)
+The KMD client and graph implement the following against the draft. The broker side (m1n1) is not written yet; the
+items marked [m1n1?] wait for the m1n1 line's answer.
+
+- **Constants** (`shared/include/apple_agx_gpuva_broker_v5.h`, the header m1n1 includes):
+  - commands `AGX_GPUVA_V5_MAP_LEAVES` (20) and `AGX_GPUVA_V5_UNMAP_LEAVES` (21), appended after NEGOTIATE_LIVE;
+  - `AGX_GPUVA_V5_CAP_LEAF_BATCH` = 8;
+  - `AGX_GPUVA_V5_LEAF_BATCH_OFFSET` = 0x100;
+  - `AGX_GPUVA_V5_LEAF_BATCH_CAPACITY` = 504.
+- **MaxEntries** travels in the QUERY_CAPS response **Token**, not Reserved[2]: the response has only Reserved[0..1],
+  and Reserved[1] is already the extension ABI number. [m1n1?]
+- **Entry (32 B):** `{u64 Ipa; u64 AllocationGeneration; u32 Index; u32 Flags; u64 PreviousGeneration}`.
+  Flags:
+  - WRITABLE 1;
+  - SHARED 2;
+  - REGISTER 4: grant the page first. The KMD says explicitly which pages are new grants, as it does today; the
+    broker does not infer them;
+  - REVOKE_PREVIOUS 8: after the stores and the TLBI, revoke the grant of the page this leaf mapped before, with
+    PreviousGeneration;
+  - PRIVATE_CACHED 0x10.
+
+  Explicit REGISTER and REVOKE flags replace "implied registration". They keep the KMD's retained-local-grant policy
+  (EXP1125: unreferenced local grants stay registered) in the KMD, where it lives today.
+- **Batch response:**
+  - Flags stays 0: non-zero Flags means an uncertain broker state, as for every command;
+  - Status 0 = all N applied, with Reserved[0] == N;
+  - Status != 0 = nothing applied, with Reserved[0] == 0 and Reserved[1] = the first refused index;
+  - Token = 1 if a TLBI was issued.
+
+  The client treats any other combination as no answer, and the graph becomes Uncertain.
+- **KMD behaviour:**
+  - The batch path runs only with `Wom1GpuvaLeafBatch` = 1 (exact), a mailbox, and CAP_LEAF_BATCH with
+    1 <= MaxEntries <= 504. With the switch absent, no QUERY_CAPS is sent.
+  - A refused batch is undone in the graph, and the same leaves then go through the unchanged per-leaf path. That path
+    reports the refusal with today's handling (an unavailable system grant becomes a clear).
+  - Without `APPLE_AGX_NATIVE_STAGING` only (that build keeps the per-leaf loop).
+- **Batches split** at a change between map and unmap, and when one page would be touched twice in one batch (a swap,
+  or a page left and re-mapped). The split avoids planning a revoke the broker must refuse with BUSY. [m1n1?] One
+  command with Ipa = 0 as clear would remove the map/unmap split: a mixed sequence went from 1075 per-leaf calls to
+  128 batches (16 entries each) because of it. A uniform table span (VidMm's usual case) is 1 call: 256 leaves map +
+  unmap = 2 calls instead of 1024.
+- **Host test** `tests/apple_agx_gpuva_g3_leaf_batch_test.c` (from `tests/test_gpuva_g3_contract.py`):
+  - a model broker with the per-entry validation table;
+  - batched vs per-leaf give identical broker state and identical graph state over local, system and private kinds,
+    with and without a shared local generation, and MaxEntries 1/16/256;
+  - refusal is atomic;
+  - old broker, forced switch, job in flight, no mailbox and out-of-range MaxEntries all stay per-leaf;
+  - a success that reports a short count makes the graph Uncertain;
+  - the wire layout is checked;
+  - 9 source mutations of the batch path are each caught (revoke flag, revoke bookkeeping, undo on refusal, both
+    splits, retention, the applied-count check, the shared flag, the mapping generation).
