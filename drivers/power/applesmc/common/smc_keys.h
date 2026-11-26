@@ -78,6 +78,10 @@ struct smc_keypath {
     smc_u32 requests, commands, refused, timeouts;
     smc_u32 smc_errors;  /* SMC error answers on this path (absent keys, size probes); kept out of
                           * the client's runtime Errors, which the battery gates read */
+    smc_u64 holdoff_us;  /* 0: a timeout disables the path until the next start (PWR10 tool path);
+                          * else: refuse for holdoff_us, then retry (PWR11 thermal path) */
+    smc_u64 resume_us;
+    smc_u32 holdoffs, resumes;
 };
 
 /* Sensor classes and "#KEY". */
@@ -87,6 +91,8 @@ int smc_key_read_allowed(smc_key key);
 enum smc_status smc_decode_milli(smc_u32 type, const smc_u8 *b, smc_u32 size, smc_s64 *milli);
 
 void smc_keypath_init(struct smc_keypath *kp, smc_u64 now_us);
+/* PWR11: after a timeout, refuse for `holdoff_us` and then retry instead of disabling for good. */
+void smc_keypath_set_holdoff(struct smc_keypath *kp, smc_u64 holdoff_us);
 /* Token bucket; returns 1 and takes `cost` tokens, or 0 and takes nothing. */
 int smc_keypath_take(struct smc_keypath *kp, smc_u64 now_us, smc_u32 cost);
 /* One request. The caller holds the lock that serializes the client (battery poll included). */

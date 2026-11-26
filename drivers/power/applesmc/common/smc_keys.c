@@ -99,6 +99,11 @@ void smc_keypath_init(struct smc_keypath *kp, smc_u64 now_us)
     kp->tokens = SMC_KEY_RATE_PER_S;
 }
 
+void smc_keypath_set_holdoff(struct smc_keypath *kp, smc_u64 holdoff_us)
+{
+    kp->holdoff_us = holdoff_us;
+}
+
 int smc_keypath_take(struct smc_keypath *kp, smc_u64 now_us, smc_u32 cost)
 {
     if (now_us > kp->last_us) {
@@ -145,6 +150,10 @@ void smc_keypath_do(struct smc_keypath *kp, struct smc_client *c, smc_u64 now_us
     zero_resp(r);
     kp->requests++;
     c->last_result = 0;
+    if (kp->disabled && kp->holdoff_us && now_us >= kp->resume_us) {
+        kp->disabled = 0;
+        kp->resumes++;
+    }
     if (kp->disabled) {
         r->refusal = SMC_KR_DISABLED;
         goto refused;
@@ -249,6 +258,10 @@ void smc_keypath_do(struct smc_keypath *kp, struct smc_client *c, smc_u64 now_us
     if (c->stats.timeouts != to0) {
         kp->timeouts += c->stats.timeouts - to0;
         kp->disabled = 1; /* one timeout, never three: the battery session must survive */
+        if (kp->holdoff_us) {
+            kp->resume_us = now_us + kp->holdoff_us;
+            kp->holdoffs++;
+        }
     }
     return;
 refused:

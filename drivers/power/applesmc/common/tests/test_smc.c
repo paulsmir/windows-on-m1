@@ -1757,6 +1757,43 @@ static void test_key_path_live(void)
     }
 }
 
+/* PWR11 thermal path: a timeout holds the path off for a while instead of disabling it for the
+ * whole start, so a sensor's fail-safe never latches on one bad exchange. */
+static void test_key_path_holdoff(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_keypath kp;
+    struct smc_key_resp r;
+    enum smc_bringup path;
+    smc_u32 cmds;
+    smc_u64 t0;
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    sensor_keys(&s);
+    CHECK(smc_client_bring_up(&c, 0, 500000, 1000000, &path) == SMC_OK && path == SMC_BU_LIVE);
+    smc_keypath_init(&kp, s.now);
+    smc_keypath_set_holdoff(&kp, 30000000u);
+    s.mute = 1;
+    t0 = s.now; /* the path's clock: the time passed to it, not the simulator's after the wait */
+    r = key_do(&kp, &c, t0, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_FLT);
+    CHECK(r.refusal == SMC_KR_SMC && kp.timeouts == 1 && kp.disabled && kp.holdoffs == 1);
+    s.mute = 0;
+    cmds = c.stats.commands;
+    r = key_do(&kp, &c, t0 + 29999999u, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_FLT);
+    CHECK(r.refusal == SMC_KR_DISABLED && c.stats.commands == cmds);
+    r = key_do(&kp, &c, t0 + 30000000u, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_FLT);
+    CHECK(r.refusal == SMC_KR_OK && r.decoded && r.milli == 98500 && !kp.disabled);
+    CHECK(kp.resumes == 1 && c.rtk.phase == RTK_READY && no_writes(&s));
+    /* holdoff 0 keeps the PWR10 rule: disabled until the next start */
+    smc_keypath_init(&kp, s.now);
+    s.mute = 1;
+    (void)key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, 0);
+    s.mute = 0;
+    r = key_do(&kp, &c, s.now + 3600000000ull, SMC_KOP_READ, 0, "Tg05", 4, 0);
+    CHECK(r.refusal == SMC_KR_DISABLED && kp.holdoffs == 0);
+}
+
 /* Shared buffer (woken session, or a future m1n1 hand-over): key info gives the real type. */
 static void test_key_path_shmem(void)
 {
@@ -1825,6 +1862,7 @@ int main(void)
     test_key_read_allowlist();
     test_key_rate();
     test_key_path_live();
+    test_key_path_holdoff();
     test_key_path_shmem();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
