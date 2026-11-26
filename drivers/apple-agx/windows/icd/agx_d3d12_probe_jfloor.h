@@ -27,12 +27,29 @@
  *   ta / pre TaEnd - TaStart, PreludeEnd - PreludeStart (renders, when stamped)
  *   submit   CPU time of the submit loop per job; period <= submit marks the shape SUBMIT_BOUND (the KMD/CPU path,
  *            not the GPU, limited it)
+ * v2 (architect 2026-11-27, after EXP2978/2979: every v1 shape was SUBMIT_BOUND at 0.5-1.65 ms of CPU per
+ * ExecuteCommandLists and the render Start stamp is stale, so v1 could not measure renders):
+ *   GPU-gated burst  JFLOOR_GATE_FILLERS W56 fillers are queued ahead (~18 ms each), then queue->Wait(gate), the N
+ *                    timed ExecuteCommandLists (no per-job Signal, one Signal after the N), then the CPU signals the
+ *                    gate: all N jobs are ready together and the KMD refills from its own queue, so the CPU submit
+ *                    path no longer limits the period. GATE_LATE marks a shape whose fillers drained before the gate
+ *                    opened (GPU idled while the CPU submitted; the period is still a burst period).
+ *   tiny shapes      their period is now the between-job path at a GPU-ready queue (KMD refill + firmware), row 3.
+ *   render ladder    L1K / L2K / L4K / L8K: one job = one DrawInstanced(4, m) of full-target quads, m = 1024..8192,
+ *                    additive blend (every layer shaded, no hidden-surface skip). Job time >> refill, so
+ *                    period(m) = floor + m * c; JFLOOR_LADDER prints the least-squares intercept over the rungs whose
+ *                    period exceeds 2x the R1 period (the refill bound). intercept = the fixed per-render-job GPU cost
+ *                    (TA + 3D setup, tile store, firmware), the number compared with Metal's ladder intercept.
  * Metal twin: tools/macos/jfloor_metal.m prints the same JFLOOR_SHAPE line format; tools/agx_jfloor_compare.py
  * subtracts them and applies the reading rule of ROW1-WORK-DEFICIT.md. PASS = every shape collected >= N - 2
  * records of this process, no lost or reset escape window, every list retired. */
 #define JFLOOR_N 64u
-#define JFLOOR_SHAPES 7u
-static const char *const jfloor_names[JFLOOR_SHAPES] = {"D1", "D2N", "D2B", "R1", "R1B", "EI", "EIB"};
+#define JFLOOR_SHAPES 11u
+#define JFLOOR_LADDER0 7u
+#define JFLOOR_GATE_FILLERS 6u
+static const char *const jfloor_names[JFLOOR_SHAPES] = {"D1", "D2N", "D2B", "R1", "R1B", "EI", "EIB",
+                                                         "L1K", "L2K", "L4K", "L8K"};
+static const UINT jfloor_ladder[JFLOOR_SHAPES - JFLOOR_LADDER0] = {1024u, 2048u, 4096u, 8192u};
 static const char jfloor_hlsl[] =
     "RWByteAddressBuffer o:register(u0);\n"
     "[numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID) { o.Store(0, id.x + 1u); }\n";
@@ -87,7 +104,8 @@ static void jfloor_record_shape(ID3D12GraphicsCommandList *list, UINT shape, ID3
     }
     if (shape == 4u || shape == 6u) ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &uavb);
     q3_bind_render(list, groot, rtv, vertices);
-    if (shape <= 4u) ID3D12GraphicsCommandList_DrawInstanced(list, 4, 1, 0, 0);
+    if (shape >= JFLOOR_LADDER0) ID3D12GraphicsCommandList_DrawInstanced(list, 4, jfloor_ladder[shape - JFLOOR_LADDER0], 0, 0);
+    else if (shape <= 4u) ID3D12GraphicsCommandList_DrawInstanced(list, 4, 1, 0, 0);
     else ID3D12GraphicsCommandList_ExecuteIndirect(list, signature, 2, vertices, 2048, vertices, 2080);
 }
 
@@ -132,12 +150,15 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gp = {0};
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = {0};
     ID3D12RootSignature *croot = NULL, *groot = NULL, *froot = NULL;
-    ID3D12PipelineState *cpso = NULL, *gpso = NULL, *fpso = NULL;
+    ID3D12PipelineState *cpso = NULL, *gpso = NULL, *apso = NULL, *fpso = NULL;
+    ID3D12Fence *gate = NULL;
     ID3D12CommandSignature *signature = NULL;
     ID3D12Resource *vertices = NULL, *uav = NULL, *texture = NULL, *fout = NULL;
     ID3D12DescriptorHeap *rtv_heap = NULL;
     ID3D12CommandAllocator *alloc[JFLOOR_N + 2];
     ID3D12GraphicsCommandList *list[JFLOOR_N + 2]; /* 0..N-1 timed, N / N+1 alternating fillers */
+    double rung_period[JFLOOR_SHAPES - JFLOOR_LADDER0], r1_period = -1.0;
+    UINT64 gate_value = 0;
     Q3_GPU_COMPLETION *got = (Q3_GPU_COMPLETION *)calloc(JFLOOR_N, sizeof(Q3_GPU_COMPLETION));
     Q3_GPU_COMPLETION_QUERY *rec = (Q3_GPU_COMPLETION_QUERY *)calloc(1, sizeof(*rec));
     UINT64 *ticks = (UINT64 *)calloc(JFLOOR_N, sizeof(UINT64));
@@ -152,7 +173,8 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
     memcpy(&constants[1], &a, 4);
     memcpy(&constants[2], &b, 4);
     fparams[0].Constants.Num32BitValues = 3;
-    printf("JFLOOR pid=%u N=%u shapes=%u\n", pid, JFLOOR_N, JFLOOR_SHAPES);
+    printf("JFLOOR pid=%u N=%u shapes=%u v2 gated fillers=%u\n", pid, JFLOOR_N, JFLOOR_SHAPES, JFLOOR_GATE_FILLERS);
+    for (UINT r = 0; r < JFLOOR_SHAPES - JFLOOR_LADDER0; ++r) rung_period[r] = -1.0;
     for (UINT r = 0; r < 3u && SUCCEEDED(hr); ++r) {
         const D3D12_ROOT_SIGNATURE_DESC *d = r == 0 ? &cdesc : r == 1 ? &gdesc : &fdesc;
         ID3D12RootSignature **out = r == 0 ? &croot : r == 1 ? &groot : &froot;
@@ -214,6 +236,11 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
     gp.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     gp.NumRenderTargets = 1; gp.RTVFormats[0] = tdesc.Format;
     if (SUCCEEDED(hr)) hr = ID3D12Device_CreateGraphicsPipelineState(device, &gp, &IID_ID3D12PipelineState, (void **)&gpso);
+    /* ladder PSO: additive blend, so every instance layer is shaded */
+    gp.BlendState.RenderTarget[0].BlendEnable = TRUE;
+    gp.BlendState.RenderTarget[0].DestBlend = gp.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateGraphicsPipelineState(device, &gp, &IID_ID3D12PipelineState, (void **)&apso);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&gate);
     for (UINT i = 0; i < JFLOOR_N + 2u && SUCCEEDED(hr); ++i) {
         hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator,
                                                  (void **)&alloc[i]);
@@ -228,11 +255,13 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
         const UINT kind = s <= 2u ? Q3_GPU_TIMESTAMP_COMPUTE : Q3_GPU_TIMESTAMP_RENDER;
         LARGE_INTEGER f, t0, t1, now;
         UINT64 last = 0;
-        UINT n = 0, lost = 0, k;
+        UINT n = 0, lost = 0, k, late = 0;
+        UINT64 ahead = 0;
         double period[3], span[3], gap[3], ta[3], pre[3], submit_us;
         for (UINT i = 0; i < JFLOOR_N && SUCCEEDED(hr); ++i) {
             hr = ID3D12CommandAllocator_Reset(alloc[i]);
-            if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Reset(list[i], alloc[i], s <= 2u ? cpso : gpso);
+            if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Reset(list[i], alloc[i],
+                                                                    s <= 2u ? cpso : s >= JFLOOR_LADDER0 ? apso : gpso);
             if (SUCCEEDED(hr)) {
                 jfloor_record_shape(list[i], s, croot, groot, uav, rtv, vertices, signature);
                 hr = ID3D12GraphicsCommandList_Close(list[i]);
@@ -249,9 +278,21 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
         if (SUCCEEDED(hr) && filler_signal[fill]) hr = clktwin_wait(fence, event, filler_signal[fill]);
         if (SUCCEEDED(hr)) hr = q3_completions(device, 0, rec);
         if (SUCCEEDED(hr)) cursor = rec->Newest;
+        /* v2 gate: fillers ahead keep the GPU at P6 while the CPU queues the burst behind queue->Wait(gate) */
+        for (UINT j = 0; j < JFLOOR_GATE_FILLERS && SUCCEEDED(hr); ++j)
+            hr = clktwin_exec(queue, fence, list[JFLOOR_N + (j & 1u)], ahead = ++signal);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(queue, gate, ++gate_value);
         QueryPerformanceCounter(&t0);
-        for (UINT i = 0; i < JFLOOR_N && SUCCEEDED(hr); ++i) hr = clktwin_exec(queue, fence, list[i], last = ++signal);
+        for (UINT i = 0; i < JFLOOR_N && SUCCEEDED(hr); ++i) {
+            ID3D12CommandList *one[] = {(ID3D12CommandList *)list[i]};
+            ID3D12CommandQueue_ExecuteCommandLists(queue, 1, one);
+        }
         QueryPerformanceCounter(&t1);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(queue, fence, last = ++signal);
+        if (SUCCEEDED(hr)) {
+            late = ID3D12Fence_GetCompletedValue(fence) >= ahead;
+            hr = ID3D12Fence_Signal(gate, gate_value);
+        }
         if (SUCCEEDED(hr)) hr = clktwin_exec(queue, fence, list[JFLOOR_N + fill], filler_signal[fill] = ++signal);
         fill ^= 1u;
         if (SUCCEEDED(hr)) hr = clktwin_wait(fence, event, last);
@@ -273,14 +314,33 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
         jfloor_stats(ticks, k, freq, ta);
         k = 0; for (UINT i = 2; i < n; ++i) if (got[i].PreludeStart && got[i].PreludeEnd > got[i].PreludeStart) ticks[k++] = got[i].PreludeEnd - got[i].PreludeStart;
         jfloor_stats(ticks, k, freq, pre);
+        if (s == 3u) r1_period = period[0];
+        if (s >= JFLOOR_LADDER0) rung_period[s - JFLOOR_LADDER0] = period[0];
+        /* the burst is queued before the gate opens, so the CPU submit time no longer bounds the period */
         printf("JFLOOR_SHAPE %s n %u period_us %.2f p10 %.2f p90 %.2f span_us %.2f gap_us %.2f ta_us %.2f pre_us %.2f "
                "submit_us %.2f lost %u%s hr=0x%08lx\n", jfloor_names[s], n, period[0], period[1], period[2], span[0], gap[0],
-               ta[0], pre[0], submit_us, lost, period[0] >= 0.0 && period[0] <= submit_us ? " SUBMIT_BOUND" : "",
-               (unsigned long)hr);
+               ta[0], pre[0], submit_us, lost, late ? " GATE_LATE" : "", (unsigned long)hr);
         if (n + 2u >= JFLOOR_N && !lost) ++complete;
     }
     if (filler_signal[0]) (void)clktwin_wait(fence, event, filler_signal[0]);
     if (filler_signal[1]) (void)clktwin_wait(fence, event, filler_signal[1]);
+    {   /* render ladder: least squares period = a + b * m over rungs above 2x the R1 (refill) period */
+        double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, a = -1.0, b = -1.0, r2 = -1.0;
+        UINT v = 0;
+        for (UINT r = 0; r < JFLOOR_SHAPES - JFLOOR_LADDER0; ++r) {
+            const double x = (double)jfloor_ladder[r] / 1000.0, y = rung_period[r];
+            if (y <= 0.0 || r1_period <= 0.0 || y <= 2.0 * r1_period) continue;
+            sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; ++v;
+        }
+        if (v >= 2u && v * sxx - sx * sx > 0.0) {
+            const double vy = v * syy - sy * sy;
+            b = (v * sxy - sx * sy) / (v * sxx - sx * sx);
+            a = (sy - b * sx) / v;
+            r2 = vy > 0.0 ? (v * sxy - sx * sy) * (v * sxy - sx * sy) / ((v * sxx - sx * sx) * vy) : 1.0;
+        }
+        printf("JFLOOR_LADDER rungs %u intercept_us %.2f slope_us_per_kinst %.3f r2 %.4f r1_period_us %.2f\n",
+               v, a, b, r2, r1_period);
+    }
     printf("AGX_D3D12_JFLOOR: %s shapes_complete=%u/%u freq=%llu hr=0x%08lx\n",
            SUCCEEDED(hr) && complete == JFLOOR_SHAPES ? "PASS" : "FAIL", complete, JFLOOR_SHAPES,
            (unsigned long long)freq, (unsigned long)hr);
@@ -295,6 +355,8 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
     if (vertices) ID3D12Resource_Release(vertices);
     if (signature) ID3D12CommandSignature_Release(signature);
     if (gpso) ID3D12PipelineState_Release(gpso);
+    if (apso) ID3D12PipelineState_Release(apso);
+    if (gate) ID3D12Fence_Release(gate);
     if (fpso) ID3D12PipelineState_Release(fpso);
     if (cpso) ID3D12PipelineState_Release(cpso);
     if (froot) ID3D12RootSignature_Release(froot);

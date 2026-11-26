@@ -10,6 +10,10 @@
 //   EI   one indirect draw (drawPrimitives:indirectBuffer:, arguments {4,1,0,0} written by the CPU). Metal has no
 //        counted indirect draw in a render encoder; D3D12's EI is counted (max 2, count 1)
 //   EIB  the same with the barrier before it
+//   L1K/L2K/L4K/L8K (v2, 2026-11-27) render ladder: one job = one instanced 4-vertex strip draw, m = 1024..8192
+//        full-target quads, additive blend (every layer shaded); JFLOOR_LADDER = least-squares intercept of
+//        period(m) over the rungs above 2x the R1 period = the fixed per-render-job GPU cost. Same rule as the D3D12
+//        probe, so the two intercepts subtract directly.
 // P6 hold: 1 s of W56 filler command buffers (the CLKTWIN kernel, R = 10000; two in flight) before each shape and one
 // filler committed behind the timed N, as clktwin_metal.m.
 // Per shape (median over the N jobs, the first two excluded), microseconds of MTLCommandBuffer GPU time (host clock):
@@ -44,8 +48,10 @@ static NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
   "vertex O vs(V v [[stage_in]]) { O o; o.pos = float4(v.pos, 0.0, 1.0); o.col = v.col; return o; }\n"
   "fragment float4 ps(O i [[stage_in]]) { return i.col; }\n";
 
-#define SHAPES 7
-static const char *names[SHAPES] = {"D1", "D2N", "D2B", "R1", "R1B", "EI", "EIB"};
+#define SHAPES 11
+#define LADDER0 7
+static const char *names[SHAPES] = {"D1", "D2N", "D2B", "R1", "R1B", "EI", "EIB", "L1K", "L2K", "L4K", "L8K"};
+static const unsigned ladder[SHAPES - LADDER0] = {1024u, 2048u, 4096u, 8192u};
 
 static int cmpd(const void *a, const void *b) {
   double x = *(const double *)a, y = *(const double *)b;
@@ -77,7 +83,11 @@ int main(void) { @autoreleasepool {
   rd.vertexFunction = [lib newFunctionWithName:@"vs"]; rd.fragmentFunction = [lib newFunctionWithName:@"ps"];
   rd.vertexDescriptor = vd; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
   id<MTLRenderPipelineState> rp = [dev newRenderPipelineStateWithDescriptor:rd error:&err];
-  if (!k1 || !kf || !rp) { printf("METAL_JFLOOR: FAIL pipeline %s\n", err.localizedDescription.UTF8String); return 1; }
+  rd.colorAttachments[0].blendingEnabled = YES;
+  rd.colorAttachments[0].sourceRGBBlendFactor = rd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+  rd.colorAttachments[0].destinationRGBBlendFactor = rd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+  id<MTLRenderPipelineState> ap = [dev newRenderPipelineStateWithDescriptor:rd error:&err];
+  if (!k1 || !kf || !rp || !ap) { printf("METAL_JFLOOR: FAIL pipeline %s\n", err.localizedDescription.UTF8String); return 1; }
   id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:256];
   id<MTLBuffer> uav = [dev newBufferWithLength:65536 options:MTLResourceStorageModePrivate];
   id<MTLBuffer> fout = [dev newBufferWithLength:(56u * 1024u * 4u) options:MTLResourceStorageModePrivate];
@@ -98,6 +108,7 @@ int main(void) { @autoreleasepool {
     [c dispatchThreadgroups:MTLSizeMake(56, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     [c endEncoding]; [cb commit]; return cb; };
   unsigned complete = 0;
+  double rung_period[SHAPES - LADDER0] = {-1, -1, -1, -1}, r1_period = -1;
   for (int s = 0; s < SHAPES; ++s) {
     id<MTLCommandBuffer> (^encode)(void) = ^{
         id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -118,8 +129,10 @@ int main(void) { @autoreleasepool {
           id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:pd];
           if (s == 4 || s == 6)
             [r memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageVertex];
-          [r setRenderPipelineState:rp]; [r setVertexBuffer:vb offset:0 atIndex:0];
-          if (s <= 4) [r drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+          [r setRenderPipelineState:s >= LADDER0 ? ap : rp]; [r setVertexBuffer:vb offset:0 atIndex:0];
+          if (s >= LADDER0)
+            [r drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:ladder[s - LADDER0]];
+          else if (s <= 4) [r drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
           else [r drawPrimitives:MTLPrimitiveTypeTriangleStrip indirectBuffer:args indirectBufferOffset:0];
           [r endEncoding];
         }
@@ -161,9 +174,26 @@ int main(void) { @autoreleasepool {
     printf("JFLOOR_SHAPE %s n %u period_us %.2f p10 %.2f p90 %.2f span_us %.2f gap_us %.2f ta_us -1.00 pre_us -1.00 "
            "submit_us %.2f lost %u%s\n", names[s], n, period[0], period[1], period[2], span[0], gap[0], submit_us, bad,
            period[0] >= 0.0 && period[0] <= submit_us ? " SUBMIT_BOUND" : "");
+    if (s == 3) r1_period = period[0];
+    if (s >= LADDER0) rung_period[s - LADDER0] = period[0];
     if (n + 2u >= N && !bad) ++complete;
     if (inflight[0]) [inflight[0] waitUntilCompleted];
     if (inflight[1]) [inflight[1] waitUntilCompleted];
+  }
+  {
+    double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, a = -1, b = -1, r2 = -1;
+    unsigned v = 0;
+    for (int r = 0; r < SHAPES - LADDER0; ++r) {
+      const double x = ladder[r] / 1000.0, y = rung_period[r];
+      if (y <= 0 || r1_period <= 0 || y <= 2.0 * r1_period) continue;
+      sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; ++v;
+    }
+    if (v >= 2 && v * sxx - sx * sx > 0) {
+      const double vy = v * syy - sy * sy;
+      b = (v * sxy - sx * sy) / (v * sxx - sx * sx); a = (sy - b * sx) / v;
+      r2 = vy > 0 ? (v * sxy - sx * sy) * (v * sxy - sx * sy) / ((v * sxx - sx * sx) * vy) : 1.0;
+    }
+    printf("JFLOOR_LADDER rungs %u intercept_us %.2f slope_us_per_kinst %.3f r2 %.4f r1_period_us %.2f\n", v, a, b, r2, r1_period);
   }
   printf("METAL_JFLOOR: %s shapes_complete=%u/%d\n", complete == SHAPES ? "PASS" : "FAIL", complete, SHAPES);
   return complete == SHAPES ? 0 : 1;

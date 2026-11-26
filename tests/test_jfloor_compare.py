@@ -19,13 +19,21 @@ sys.path.insert(0, str(ROOT / 'tools'))
 import agx_jfloor_compare as j  # noqa: E402
 
 
-def lines(spans, periods=None, status='AGX_D3D12_JFLOOR: PASS', bound=()):
+def lines(spans, periods=None, status='AGX_D3D12_JFLOOR: PASS', bound=(), ladder=None):
     out = []
     for s in j.SHAPES:
         sp = spans[s]
         pe = (periods or {}).get(s, sp + 1.0)
         out.append(f"JFLOOR_SHAPE {s} n 64 period_us {pe:.2f} p10 {pe:.2f} p90 {pe:.2f} span_us {sp:.2f} gap_us 1.00 "
                    f"ta_us -1.00 pre_us -1.00 submit_us 3.00 lost 0{' SUBMIT_BOUND' if s in bound else ''}")
+    if ladder is not None:
+        a, rungs, r2 = ladder
+        for k, m in zip(j.LADDER_SHAPES, (1, 2, 4, 8)):
+            pe = a + 250.0 * m
+            out.append(f"JFLOOR_SHAPE {k} n 64 period_us {pe:.2f} p10 {pe:.2f} p90 {pe:.2f} span_us {pe:.2f} gap_us -1.00 "
+                       f"ta_us -1.00 pre_us -1.00 submit_us 3.00 lost 0")
+        out.append(f"JFLOOR_LADDER rungs {rungs} intercept_us {a:.2f} slope_us_per_kinst 250.000 r2 {r2:.4f} "
+                   f"r1_period_us 10.00")
     out.append(status + ' shapes_complete=7/7')
     return '\n'.join(out) + '\n'
 
@@ -89,6 +97,36 @@ class Rule(unittest.TestCase):
         self.assertEqual(j.classify(o, a)[0], 'NEITHER')
 
 
+class Ladder(unittest.TestCase):
+    """v2: the render floor comes from the ladder intercepts when both sides carry a valid ladder (the D3D12 render
+    Start stamp is stale, so the R1 span is not a render floor)."""
+    def classify(self, ours_ladder, apple_ladder, ours=None, periods=None):
+        o = j.load(write(lines(ours or {k: v + 5 for k, v in APPLE.items()}, periods, ladder=ours_ladder)))[0]
+        a = j.load(write(lines(APPLE, status='METAL_JFLOOR: PASS', ladder=apple_ladder)))[0]
+        return j.classify(o, a)
+
+    def test_ladder_floor_excess_is_firmware_job(self):
+        v, d = self.classify((60.0, 4, 1.0), (8.0, 4, 1.0))
+        self.assertEqual(v, 'FIRMWARE_JOB')
+        self.assertAlmostEqual(d['render_floor_excess'], 52.0)
+
+    def test_ladder_overrides_stale_r1_span(self):
+        # stale render Start: span reads as a large excess while the burst period is at Apple's (+ 1 us)
+        stale = dict({k: v + 5 for k, v in APPLE.items()}, R1=APPLE['R1'] + 300, R1B=APPLE['R1B'] + 300)
+        periods = {k: v + 1.0 for k, v in APPLE.items()}
+        self.assertEqual(self.classify((10.0, 4, 1.0), (8.0, 4, 1.0), ours=stale, periods=periods)[0], 'NEITHER')
+        # without a ladder the same stale span is read as a render floor (the v1 rule)
+        o = j.load(write(lines(stale, periods)))[0]
+        a = j.load(write(lines(APPLE, status='METAL_JFLOOR: PASS')))[0]
+        self.assertEqual(j.classify(o, a)[0], 'FIRMWARE_JOB')
+
+    def test_invalid_ladder_falls_back(self):
+        v, d = self.classify((60.0, 1, 1.0), (8.0, 4, 1.0))
+        self.assertTrue(d.get('ladder_invalid'))
+        self.assertNotIn('render_floor_excess', d)
+        self.assertEqual(self.classify((60.0, 4, 0.90), (8.0, 4, 1.0))[1].get('ladder_invalid'), True)
+
+
 class Wiring(unittest.TestCase):
     def test_probe_step_and_metal_format(self):
         probe = (ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe.c').read_text(errors='replace')
@@ -108,6 +146,20 @@ class Wiring(unittest.TestCase):
         self.assertIn('submit_us %.2f lost %u%s', h)
         self.assertIn('submit_us %.2f lost %u%s', metal)
         self.assertIn('#define JFLOOR_N 64u', h)
+        # v2: GPU-gated burst and the render ladder on both sides, same instance counts and fit rule
+        self.assertIn('ID3D12CommandQueue_Wait(queue, gate, ++gate_value)', h)
+        self.assertIn('ID3D12Fence_Signal(gate, gate_value)', h)
+        self.assertLess(h.index('ID3D12CommandQueue_Wait(queue, gate'), h.index('ID3D12Fence_Signal(gate, gate_value)'))
+        for k in j.LADDER_SHAPES:
+            self.assertIn(f'"{k}"', h)
+            self.assertIn(f'"{k}"', metal)
+        self.assertIn('{1024u, 2048u, 4096u, 8192u}', h)
+        self.assertIn('{1024u, 2048u, 4096u, 8192u}', metal)
+        lad = 'JFLOOR_LADDER rungs %u intercept_us %.2f slope_us_per_kinst %.3f r2 %.4f r1_period_us %.2f'
+        self.assertIn(lad, h)
+        self.assertIn(lad, metal)
+        self.assertIn('y <= 2.0 * r1_period', h)
+        self.assertIn('y <= 2.0 * r1_period', metal)
         self.assertIn('const unsigned N = quick ? 8u : 64u;', metal)
 
 
