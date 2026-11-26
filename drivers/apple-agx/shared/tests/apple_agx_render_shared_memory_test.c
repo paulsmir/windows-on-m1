@@ -667,6 +667,29 @@ int main(void) {
              side[APPLE_AGX_COMPUTE_STATISTICS_OFFSET]==0x11u &&
              side[APPLE_AGX_COMPUTE_PREEMPT_OFFSET]==0u);
     }
+    /* B9: StartCompute (+0x14) and FinalizeCompute (+0x170 + 0x04) name the
+     * private block by default and the global StatsCp when the owner names
+     * it (Asahi queue/compute.rs runtime_pointers.stats.comp); nothing else
+     * in the job changes. */
+    {
+      const APPLE_AGX_U64 private_stats=output.SidecarGpuAddress+
+          APPLE_AGX_COMPUTE_STATISTICS_OFFSET;
+      const APPLE_AGX_U64 global_stats=0x1503ff0000ULL;
+      unsigned char before[0x200];
+      assert(read_u64(micro+0x14u)==private_stats);
+      assert(read_u64(micro+0x174u)==private_stats);
+      memcpy(before,micro,sizeof(before));
+      owner.ComputeStatsGpuAddress=global_stats;
+      assert(AppleAgxRenderSharedMemoryBuildCompute(&owner,&input,&output));
+      assert(read_u64(micro+0x14u)==global_stats);
+      assert(read_u64(micro+0x174u)==global_stats);
+      for(index=0u;index<sizeof(before);++index)
+        if(index<0x14u||(index>=0x1cu&&index<0x174u)||index>=0x17cu)
+          assert(micro[index]==before[index]);
+      owner.ComputeStatsGpuAddress=0ULL;
+      assert(AppleAgxRenderSharedMemoryBuildCompute(&owner,&input,&output));
+      assert(read_u64(micro+0x14u)==private_stats);
+    }
     assert(read_u32(event_count)==5u);
     input.StampValue=0x301u;
     assert(AppleAgxRenderSharedMemoryBuildCompute(&owner,&input,&output));

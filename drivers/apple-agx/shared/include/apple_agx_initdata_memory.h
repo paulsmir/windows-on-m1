@@ -112,5 +112,13 @@ APPLE_AGX_INITDATA_MEMORY_RESULT AppleAgxInitdataMemoryApplyQueueArenas(
 APPLE_AGX_BOOL AppleAgxInitdataMemoryGetRenderBindings(
     const APPLE_AGX_INITDATA_MEMORY_GRAPH *Graph,
     APPLE_AGX_RENDER_RUNTIME_BINDINGS *Bindings);
+/* B9 (Wom1ComputeStatsGlobal): the firmware-context address of RegionB
+ * StatsCp, found exactly as the TA / 3D statistics bindings are (one context-0
+ * firmware-shared read-write mapping of the whole object at its RegionB
+ * address). Separate from the render bindings so that the default path does
+ * not depend on it. */
+APPLE_AGX_BOOL AppleAgxInitdataMemoryGetComputeStatsBinding(
+    const APPLE_AGX_INITDATA_MEMORY_GRAPH *Graph,
+    unsigned long long *GpuAddress, unsigned long long *Bytes);
 
 #endif /* APPLE_AGX_INITDATA_MEMORY_H */

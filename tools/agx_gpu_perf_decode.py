@@ -27,6 +27,24 @@ HEADER = struct.Struct("<4I4Q16Q48I8I")
 SAMPLE = struct.Struct("<QQ8I")
 
 
+# Wom1GpuPerf sample Reserved verdict bits (render_gpu_perf.h); applied wins over ignored.
+LEVER_BITS = (("TH1", 0x00040000, 0x00080000), ("HWS3", 0x00100000, 0x00200000),
+              ("CAL1", 0x00400000, 0x00800000), ("TACM", 0x02000000, 0x04000000),
+              ("IDLE", 0x08000000, 0x10000000), ("CSTAT", 0x20000000, 0x40000000))
+
+
+def levers(reserved):
+    out = {}
+    for name, applied, ignored in LEVER_BITS:
+        if reserved & applied:
+            out[name] = "applied"
+        elif reserved & ignored:
+            out[name] = "ignored"
+    if reserved & 0x01000000:
+        out["CAL1_LEAK"] = "fuse"
+    return out
+
+
 def f32(bits):
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
@@ -55,6 +73,7 @@ def decode(blob):
             "cur_power_mw": s[6], "utilization": f32(s[7]), "pwr_status": s[8],
             "perf_tgt": s[9] & 0xff, "perf_tgt_2": (s[9] >> 8) & 0xff,
             "perf_tgt_applied": bool(s[9] & 0x10000), "perf_tgt_ignored": bool(s[9] & 0x20000),
+            "levers": levers(s[9]),
         })
     return {
         "version": version, "samples": samples, "invalid": invalid, "gaps": gaps,
@@ -102,6 +121,8 @@ def report(d):
     lines.append(f"temp_c min/max {d['temp_c'][0]}/{d['temp_c'][1]}; avg_power max "
                  f"{d['avg_power_max_mw']} mW; cur_power max {d['cur_power_max_mw']} mW; "
                  f"freq max {d['freq_mhz_max']:.0f} MHz")
+    if d["ring"]:
+        lines.append("levers " + (" ".join(f"{k}={v}" for k, v in d["ring"][-1]["levers"].items()) or "none"))
     if d["ring"]:
         last = d["ring"][-1]
         verdict = ("applied" if last["perf_tgt_applied"] else

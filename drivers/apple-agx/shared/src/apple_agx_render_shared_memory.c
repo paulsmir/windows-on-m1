@@ -1145,7 +1145,9 @@ APPLE_AGX_BOOL AppleAgxRenderSharedMemoryBuildCompute(
   zero_bytes(sidecar+JOB_WORD(APPLE_AGX_COMPUTE_WORK_OFFSET),
              APPLE_AGX_COMPUTE_STATISTICS_OFFSET-APPLE_AGX_COMPUTE_WORK_OFFSET);
   micro.WorkGpuAddress=gpu+JOB_WORD(APPLE_AGX_COMPUTE_WORK_OFFSET);
-  micro.StatisticsGpuAddress=gpu+APPLE_AGX_COMPUTE_STATISTICS_OFFSET;
+  /* B9: the global StatsCp when the owner names it, else the private block. */
+  micro.StatisticsGpuAddress=Owner->ComputeStatsGpuAddress ?
+      Owner->ComputeStatsGpuAddress : gpu+APPLE_AGX_COMPUTE_STATISTICS_OFFSET;
   micro.QueueInfoGpuAddress=Owner->VirtualAddresses[
       APPLE_AGX_RENDER_SHARED_MEMORY_COMPUTE_QUEUE_INFO];
   micro.NotifierBufferGpuAddress=notifier+APPLE_AGX_G13_NOTIFIER_BUFFER_OFFSET;

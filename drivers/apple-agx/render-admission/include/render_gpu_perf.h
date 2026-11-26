@@ -57,6 +57,16 @@
 #define ADMISSION_GPU_PERF_CAL1_APPLIED 0x00400000u
 #define ADMISSION_GPU_PERF_CAL1_IGNORED 0x00800000u
 #define ADMISSION_GPU_PERF_CAL1_LEAK_FUSE 0x01000000u
+/* B6 levers (2026-11-26), default absent:
+ * B8 TACM: Wom1TaCoreMask = 1 put the present-core mask in a TA job / refused (value, topology or layout guard);
+ * A4 IDLE: Wom1IdleOffMs wrote Globals idle_off_delay_ms / refused (range or profile guard);
+ * B9 CSTAT: Wom1ComputeStatsGlobal = 1 bound compute statistics to the global StatsCp / refused (value or binding). */
+#define ADMISSION_GPU_PERF_TACM_APPLIED 0x02000000u
+#define ADMISSION_GPU_PERF_TACM_IGNORED 0x04000000u
+#define ADMISSION_GPU_PERF_IDLE_APPLIED 0x08000000u
+#define ADMISSION_GPU_PERF_IDLE_IGNORED 0x10000000u
+#define ADMISSION_GPU_PERF_CSTAT_APPLIED 0x20000000u
+#define ADMISSION_GPU_PERF_CSTAT_IGNORED 0x40000000u
 
 typedef struct _ADMISSION_GPU_PERF_SAMPLE {
   unsigned long long Qpc;

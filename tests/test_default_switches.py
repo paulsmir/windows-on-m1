@@ -45,6 +45,12 @@ class DefaultSwitches(unittest.TestCase):
             self.assertIn(lever, kmd)
         for guard in ('if(runtime->FastDieReleaseCc) {', 'if(runtime->Hws3Off) {', 'if(runtime->PowerModel) {'):
             self.assertIn(guard, kmd)
+        # B6 levers (B8 / A4 / B9): absent = template / profile / private block; only 1 (or 1..100 ms) applies
+        self.assertIn('if (AdmissionPlatformDwordValue(Context, L"Wom1TaCoreMask", &on)) {\n      if (on == 1u)', kmd)
+        self.assertIn('if (AdmissionPlatformDwordValue(Context, L"Wom1IdleOffMs", &ms)) {\n      if (AgxIdleOffValid(ms))', kmd)
+        self.assertIn('if (AdmissionPlatformDwordValue(Context, L"Wom1ComputeStatsGlobal", &on)) {\n      if (on == 1u)', kmd)
+        for lever in ('runtime->TaCoreMask = 0u;', 'runtime->IdleOffMs = 0u;', 'runtime->ComputeStatsGlobal = 0u;'):
+            self.assertIn(lever, kmd)
         # the GP1 instrument stays default on (receipts only) and is stopped only by an explicit 0
         self.assertIn('AdmissionPlatformSwitchDisabled(Context, L"Wom1GpuPerfReceipt")', kmd)
 

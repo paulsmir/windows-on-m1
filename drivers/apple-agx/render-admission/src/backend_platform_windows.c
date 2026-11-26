@@ -26,6 +26,10 @@
 #include "apple_agx_firmware_start_receipt.h"
 #include "apple_agx_core_topology.h"
 #include "apple_agx_fw_rx_receipt.h"
+#include "apple_agx_ta_core_mask.h"
+#include "apple_agx_idle_off.h"
+#include "apple_agx_compute_stats.h"
+#include "apple_agx_fw_power_count.h"
 
 #define ADMISSION_PLATFORM_TAG 'pRGA'
 /* rc81: processor indexes with a known efficiency class (J313: 8). */
@@ -471,6 +475,33 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * PowerModelReceipt: ADMISSION_GPU_PERF_CAL1_* or 0 when absent; it rides in every Wom1GpuPerf sample. */
   ULONG PowerModel;
   ULONG PowerModelReceipt;
+  /* B8 (B6 audit, default absent): REG_DWORD Wom1TaCoreMask = 1 writes the present-core mask (the raw CORE_MASK
+   * registers, Asahi core_masks_packed) into every TA work item's core_mask (apple_agx_ta_core_mask.h) instead of
+   * the template's all-ones. TaCoreMaskPacked is derived at the first power-on from the ID registers;
+   * TaCoreMaskReceipt: ADMISSION_GPU_PERF_TACM_APPLIED (at least one TA job carried it) / _IGNORED (value not 1,
+   * topology or layout refused; TaCoreMaskRefusal says which), or 0 when absent; it rides in every Wom1GpuPerf
+   * sample. A refusal leaves the template words, it never fails the job. */
+  ULONG TaCoreMask;
+  ULONG TaCoreMaskReceipt;
+  ULONG TaCoreMaskRefusal;
+  BOOLEAN TaCoreMaskReady;
+  APPLE_AGX_U32 TaCoreMaskPacked[APPLE_AGX_G13_V13_5_TA_CORE_MASK_WORDS];
+  /* A4 (B6 audit, default absent): REG_DWORD Wom1IdleOffMs (1..100) written to Globals/RegionC idle_off_delay_ms
+   * (apple_agx_idle_off.h) after the profile copy and before the firmware starts; the profile keeps 20 (EXP1100).
+   * IdleOffReceipt: ADMISSION_GPU_PERF_IDLE_APPLIED / _IGNORED, or 0 when absent. */
+  ULONG IdleOffMs;
+  ULONG IdleOffReceipt;
+  /* B9 (B6 audit, default absent): REG_DWORD Wom1ComputeStatsGlobal = 1 points every compute job's statistics at
+   * the firmware's global StatsCp (apple_agx_compute_stats.h). ComputeStatsMode 0 private / 1 global / 2 refused;
+   * ComputeStatsReceipt: ADMISSION_GPU_PERF_CSTAT_APPLIED / _IGNORED, or 0 when absent. ComputeStats (receipt only,
+   * both modes, Wom1ComputeStats with the GP1 export) scans both places. */
+  ULONG ComputeStatsGlobal;
+  ULONG ComputeStatsReceipt;
+  ULONG ComputeStatsMode;
+  APPLE_AGX_COMPUTE_STATS_RECEIPT ComputeStats;
+  /* A4 instrument (receipt only, Wom1FwPower with the GP1 export): the firmware's PowerOn / PowerOff / PowerState
+   * stats messages counted cumulatively by the drain before it consumes them (apple_agx_fw_power_count.h). */
+  APPLE_AGX_FW_POWER_COUNT FwPower;
   ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   /* QPC of the last Wom1Ov2Receipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov2ExportQpc;
@@ -1192,6 +1223,9 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   sample.Reserved |= runtime->FastDieReleaseReceipt;
   sample.Reserved |= runtime->Hws3Receipt;
   sample.Reserved |= runtime->PowerModelReceipt;
+  sample.Reserved |= runtime->TaCoreMaskReceipt;
+  sample.Reserved |= runtime->IdleOffReceipt;
+  sample.Reserved |= runtime->ComputeStatsReceipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
   AdmissionGpuPerfHistRecord(&runtime->GpuPerfHist, &sample);
@@ -1622,7 +1656,91 @@ static VOID AdmissionFwRxDrainWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   view.ReadU32 = AdmissionFwRxReadWindows;
   view.PublishU32 = AdmissionFwRxPublishWindows;
   view.Context = runtime;
+  /* A4 instrument: count the unread power messages before they are consumed. */
+  if (runtime->FwPower.Version != APPLE_AGX_FW_POWER_COUNT_VERSION)
+    AppleAgxFwPowerCountInit(&runtime->FwPower);
+  (void)AppleAgxFwPowerCount(&runtime->FwPower, view.StatsState,
+      AdmissionFwRxObjectWindows(runtime, AppleAgxChannelMemoryStatsRing,
+          APPLE_AGX_FW_RX_STATS_ENTRIES * APPLE_AGX_FW_RX_STATS_ENTRY_BYTES),
+      AdmissionFwRxReadWindows, runtime);
   (void)AppleAgxFwRxDrain(&runtime->FwRx, &view);
+}
+
+/* B8: the present-core mask in this job's TA work item (template object 19),
+ * after the arena's per-job retarget and before StageJob. The template words
+ * are restored by every Prepare / snapshot restore, so this runs per job. A
+ * refusal (layout guard, short object) keeps the template words and the job. */
+static VOID AdmissionTaCoreMaskApplyWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  APPLE_AGX_EXP208_RELOCATION_OBJECT *ta;
+  APPLE_AGX_U32 result;
+  if (runtime == NULL || !runtime->TaCoreMask || !runtime->TaCoreMaskReady ||
+      runtime->Adapter == NULL)
+    return;
+  ta = &runtime->Adapter->BackendImage.Objects[APPLE_AGX_EXP208_TA_WORK_OBJECT];
+  result = AppleAgxTaCoreMaskApply(ta->Data, ta->Size, runtime->TaCoreMaskPacked);
+  if (result == APPLE_AGX_TA_CORE_MASK_OK) {
+    if (runtime->TaCoreMaskReceipt == 0u)
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_APPLIED;
+  } else {
+    /* sticky: one refused layout disables the lever for this start */
+    runtime->TaCoreMaskReady = FALSE;
+    runtime->TaCoreMaskRefusal = result;
+    runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
+}
+
+/* B9: once per start, at the first job build (the initdata graph is mapped
+ * by then): name the global StatsCp in the render owner, or refuse and keep
+ * the private block. */
+static VOID AdmissionComputeStatsBindWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  unsigned long long va = 0ULL, bytes = 0ULL;
+  if (runtime == NULL || !runtime->ComputeStatsGlobal ||
+      runtime->ComputeStatsMode != 0u)
+    return;
+  if (AppleAgxInitdataMemoryGetComputeStatsBinding(&runtime->Initdata, &va,
+          &bytes)) {
+    runtime->Initdata.RenderSharedMemory.ComputeStatsGpuAddress = va;
+    runtime->ComputeStatsMode = 1u;
+    runtime->ComputeStatsReceipt = ADMISSION_GPU_PERF_CSTAT_APPLIED;
+  } else {
+    runtime->ComputeStatsMode = 2u;
+    runtime->ComputeStatsReceipt = ADMISSION_GPU_PERF_CSTAT_IGNORED;
+  }
+}
+
+/* B9 instrument: where the firmware wrote compute statistics (read-only). */
+static VOID AdmissionComputeStatsSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  const APPLE_AGX_MEMORY_OBJECT *global =
+      &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryStatsCp];
+  const APPLE_AGX_MEMORY_OBJECT *sidecar = &runtime->Initdata.RenderSharedMemory.Objects[
+      APPLE_AGX_RENDER_SHARED_MEMORY_COMPUTE_SIDECAR];
+  ULONGLONG global_bytes = global->CpuAddress != NULL ? global->Length : 0ULL;
+  if (global_bytes > J313_AGX_G2_REGIONB_STATS_CP_SIZE)
+    global_bytes = J313_AGX_G2_REGIONB_STATS_CP_SIZE;
+  AppleAgxComputeStatsSample(&runtime->ComputeStats, runtime->ComputeStatsMode,
+      runtime->Initdata.RenderSharedMemory.ComputeStatsGpuAddress,
+      (const volatile unsigned char *)global->CpuAddress, (unsigned int)global_bytes,
+      sidecar->CpuAddress != NULL &&
+          sidecar->Length >= APPLE_AGX_COMPUTE_FIRMWARE_STAMP_OFFSET
+          ? (const volatile unsigned char *)sidecar->CpuAddress +
+                APPLE_AGX_COMPUTE_STATISTICS_OFFSET
+          : NULL);
+}
+
+/* B9 / A4 instruments with the GP1 export (worker, key open for writing):
+ * Wom1ComputeStats and Wom1FwPower, read-only in both lever states. */
+static VOID AdmissionB6ReceiptsExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
+                                             HANDLE key) {
+  UNICODE_STRING name;
+  AdmissionComputeStatsSampleWindows(runtime);
+  RtlInitUnicodeString(&name, L"Wom1ComputeStats");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+      &runtime->ComputeStats, sizeof(runtime->ComputeStats));
+  if (runtime->FwPower.Version == APPLE_AGX_FW_POWER_COUNT_VERSION) {
+    APPLE_AGX_FW_POWER_COUNT power = runtime->FwPower;
+    RtlInitUnicodeString(&name, L"Wom1FwPower");
+    (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &power, sizeof(power));
+  }
 }
 
 /* Wom1IrqRx: the worker-owned copy of the ISR counters plus the adapter's
@@ -1823,6 +1941,8 @@ static VOID AdmissionJobTimingExportWindows(
         RtlInitUnicodeString(&name, L"Wom1FastDieLive");
         (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
             &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
+        /* B9 / A4 instruments: read-only, both lever states. */
+        AdmissionB6ReceiptsExportWindows(runtime, key);
         ZwClose(key);
         key = NULL;
       }
@@ -3524,6 +3644,18 @@ static unsigned char AdmissionFirmwarePowerOn(
       runtime->Adapter->GpuCoreMask = mask;
     }
   }
+  /* B8: the packed masks from the same ID registers (read above, or at an
+   * earlier power-on), only when the lever is requested. */
+  if (runtime->Adapter != NULL && runtime->TaCoreMask &&
+      !runtime->TaCoreMaskReady && runtime->TaCoreMaskRefusal == 0u) {
+    const ULONG *id = runtime->Adapter->GpuIdRegisters;
+    runtime->TaCoreMaskRefusal = AppleAgxTaCoreMaskPacked(id[0], id[1], id[2],
+        id[3], id[4], runtime->TaCoreMaskPacked);
+    if (runtime->TaCoreMaskRefusal == APPLE_AGX_TA_CORE_MASK_OK)
+      runtime->TaCoreMaskReady = TRUE;
+    else
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
   runtime->Powered = TRUE;
   return 1u;
 }
@@ -3739,6 +3871,12 @@ static unsigned char AdmissionRetainedPublishGraph(
              region_c->CpuAddress,region_c->Length,&model))
         runtime->PowerModelReceipt=ADMISSION_GPU_PERF_CAL1_APPLIED|
             (model.LeakSource==AGX_POWER_LEAK_FUSE?ADMISSION_GPU_PERF_CAL1_LEAK_FUSE:0u);
+    }
+    /* A4: the Globals/RegionC idle_off_delay_ms, or nothing (profile guard). */
+    if(runtime->IdleOffMs) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->IdleOffReceipt=AgxIdleOffApply(region_c->CpuAddress,region_c->Length,runtime->IdleOffMs)?
+          ADMISSION_GPU_PERF_IDLE_APPLIED:ADMISSION_GPU_PERF_IDLE_IGNORED;
     }
   }
   result=AppleAgxContext0BrokerMap(&runtime->Context0Lease,&runtime->Initdata,&io,
@@ -5081,6 +5219,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
       runtime->BuildDirectReads;
   runtime->Initdata.RenderSharedMemory.ManagerSlotCount =
       runtime->ManagerSlots ? APPLE_AGX_RENDER_MANAGER_SLOTS : 0u;
+  AdmissionComputeStatsBindWindows(runtime);
   if (runtime->Adapter->BackendImage.G4Compute ||
       runtime->Adapter->BackendImage.PresentCompute)
     return AdmissionExternalBuildComputeJob(runtime, Submission, Plan, Job);
@@ -5134,6 +5273,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
           Submission->Submission.Fence,
           runtime->Adapter->G3RetainedSlots ? ADMISSION_GPUVA_G3_JOB_VM_SLOT : 0u))
     goto BuildFailure;
+  AdmissionTaCoreMaskApplyWindows(runtime);
   if (!AdmissionBackendImageStageJob(
           &runtime->Adapter->BackendImage,
           Submission->Submission.Fence, TaEvent, D3Event,
@@ -9375,6 +9515,44 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         runtime->PowerModel = 1u;
       else
         runtime->PowerModelReceipt = ADMISSION_GPU_PERF_CAL1_IGNORED;
+    }
+  }
+  /* B8: as CAL1 - any value but 1 is reported, never applied; the mask itself comes from the first power-on. */
+  {
+    ULONG on = 0u;
+    runtime->TaCoreMask = 0u;
+    runtime->TaCoreMaskReceipt = 0u;
+    runtime->TaCoreMaskRefusal = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1TaCoreMask", &on)) {
+      if (on == 1u)
+        runtime->TaCoreMask = 1u;
+      else
+        runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+    }
+  }
+  /* A4: as TH1 - read before the firmware provider is started; out of range is reported, never applied. */
+  {
+    ULONG ms = 0u;
+    runtime->IdleOffMs = 0u;
+    runtime->IdleOffReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1IdleOffMs", &ms)) {
+      if (AgxIdleOffValid(ms))
+        runtime->IdleOffMs = ms;
+      else
+        runtime->IdleOffReceipt = ADMISSION_GPU_PERF_IDLE_IGNORED;
+    }
+  }
+  /* B9: as CAL1 - any value but 1 is reported, never applied; bound at the first job build. */
+  {
+    ULONG on = 0u;
+    runtime->ComputeStatsGlobal = 0u;
+    runtime->ComputeStatsReceipt = 0u;
+    runtime->ComputeStatsMode = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1ComputeStatsGlobal", &on)) {
+      if (on == 1u)
+        runtime->ComputeStatsGlobal = 1u;
+      else
+        runtime->ComputeStatsReceipt = ADMISSION_GPU_PERF_CSTAT_IGNORED;
     }
   }
 #endif

@@ -383,6 +383,15 @@ typedef struct _APPLE_AGX_RENDER_SHARED_MEMORY_OWNER {
    * Set before AppleAgxRenderSharedMemoryInitializeComputeQueue; never
    * together with TwoNotifiers (N2 shares the render notifier list). */
   APPLE_AGX_BOOL ComputeOwnQueue;
+  /* B9 (device value Wom1ComputeStatsGlobal = 1, default absent): the GPU
+   * address of the firmware's global compute statistics object (RegionB
+   * StatsCp, the object RuntimePointers names). Every compute job's
+   * StartCompute / FinalizeCompute then points there, as Asahi
+   * queue/compute.rs does (runtime_pointers.stats.comp). 0 (zeroed owner) =
+   * the work-queue-private block at sidecar + APPLE_AGX_COMPUTE_STATISTICS_
+   * OFFSET (0x180 bytes before the firmware stamp), today's form. See
+   * apple_agx_compute_stats.h. */
+  APPLE_AGX_U64 ComputeStatsGpuAddress;
 } APPLE_AGX_RENDER_SHARED_MEMORY_OWNER;
 
 /* Cancel is valid only before a queue pointer was published. Retire requires

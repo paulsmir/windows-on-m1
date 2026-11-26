@@ -568,6 +568,25 @@ APPLE_AGX_BOOL AppleAgxInitdataMemoryGetRenderBindings(
   return APPLE_AGX_TRUE;
 }
 
+APPLE_AGX_BOOL AppleAgxInitdataMemoryGetComputeStatsBinding(
+    const APPLE_AGX_INITDATA_MEMORY_GRAPH *Graph,
+    unsigned long long *GpuAddress, unsigned long long *Bytes) {
+  unsigned long long va = 0ULL, bytes = 0ULL;
+  if (!Graph || !GpuAddress || !Bytes || !Graph->Initialized ||
+      !Graph->Built || !Graph->BrokerOnly || !Graph->MappingsReady ||
+      !AppleAgxInitdataMemoryFindRenderBinding(
+          Graph,
+          &Graph->RegionBMemory.Objects[AppleAgxRegionBMemoryStatsCp],
+          Graph->RegionBMemory.VirtualAddresses[AppleAgxRegionBMemoryStatsCp],
+          &va, &bytes) ||
+      va == 0ULL || (va & (APPLE_AGX_MEMORY_PAGE_SIZE - 1ULL)) != 0ULL ||
+      bytes < J313_AGX_G2_REGIONB_STATS_CP_SIZE)
+    return APPLE_AGX_FALSE;
+  *GpuAddress = va;
+  *Bytes = bytes;
+  return APPLE_AGX_TRUE;
+}
+
 #ifndef APPLE_AGX_FULL_CONTEXT0_BROKER
 static APPLE_AGX_INITDATA_MEMORY_RESULT AppleAgxInitdataMemoryMapPrepared(
     APPLE_AGX_INITDATA_MEMORY_GRAPH *Graph) {
