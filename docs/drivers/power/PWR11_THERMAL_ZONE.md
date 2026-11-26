@@ -1194,3 +1194,135 @@ response on the EXP2961 f3 record; `tzsim.py`):**
    plus the CPU-bound check.
 
 **Not touched:** m1n1 (9bddd9aa), the guest power plan, SMC keys (never written).
+
+## T1R KEEP rule (architect, accepted 2026-11-26)
+
+**Decision:**
+- T1b is withdrawn unrun: the Te3z overshoot happens at the MTL floor, so earlier engagement cannot
+  fix it.
+- No TZCE MTL 40 build: a deeper cap for 0.7 K over a proxy bound is the wrong trade.
+- Next thermal run: **T1R**, a repeat of TZ1002 under the amended rule. EXP2961's DROP stays
+  recorded.
+
+**KEEP (all):**
+- FULL3/FULL1 ≥ 0.97.
+- Cold FULL ≥ 8622.
+- GPU firmware low-P-state counts ≤ 1 % of T0's.
+- Te3z above 110 ≤ 30 s per FULL, and max ≤ 112.
+- No NEGATIVE U3 window.
+- Limit stability on % Passive Limit in steady load only: within a FULL from start + 20 s to
+  end − 5 s. The release ramp after the load ends is exempt.
+
+**Reasons:**
+- Te3z 110 is a proxy bound on a margin-biased key (`z` = raw + 20 K on Te3; see the raw-bound
+  section below). The GPU firmware ceiling, which is what costs score, is gated by the low-P-state
+  counts directly.
+- The release ramp is the controller working: the limit climbs back to 100 within ~15 s of the
+  load end. It is not instability (EXP2961: every rule violation sat there, 0 in steady load).
+
+**Promotion candidate:** TZ1002 + AppleSmc 0.1.0.19, if both of these hold:
+- T1R is KEEP;
+- the CPU-bound check (8 threads and P-cluster-only; arm A on TZ0002) shows a sustained loss
+  ≤ 10 % and a first-60-s loss ≤ 3 %.
+
+**Unchanged:** T1C01 and TZ2001 stay built and unqueued.
+
+## Which cluster each CPU zone throttles, and what drives Te3z (2026-11-26)
+
+**`_PSL` (R, from the built AML, `iasl -d` of TZ1002, and from `config/j313-thermal.json`
+`cooled_p_cluster`):**
+- TZCP, TZCE and TZBT all list `^SOC.CLU1.CPU4..CPU7`, the P cluster only.
+- No zone lists `CLU0.CPU0..CPU3` (the E cluster).
+
+**Te3z is an E-cluster sensor (R + I):**
+- ADT `/arm-io/smctempsensor0` `sensor` lists the keys the SMC temperature service reads for the
+  GPU firmware: `Te3z Ts5z Ta1z Tp2z Tp3z Tp4z Tp5z Tp7z Tp8z Tp9z` (R).
+- The ADT MTR sensors are named per block:
+  - `eACC MTR Temp Sensor0/3`;
+  - `pACC … 2/3/4/5/7/8/9`;
+  - `ANE … 1`;
+  - `SOC … 0-2`.
+- The key indices match the block sensor indices one to one: Tp2-Tp9 ↔ pACC 2-9, Te3 ↔ eACC 3,
+  Ta1 ↔ ANE 1 (I, from the naming).
+
+**What EXP2961 and EXP2960 show about Te3z's heat source (R):**
+- **The E cluster ran at its top state in every HV window of every FULL**, in T0 and T1 alike:
+  ps 5, 2064 MHz.
+  - E `_CPC` Highest = Nominal = 0x59F = 1439. That is 2064 × 714/1024 on the m1n1 capacity scale,
+    `cluster_capacity` {714, 1024}, m1n1 8e3f2749 `src/hv_cppc.c`.
+  - Windows asked for E Desired 1439 = full scale.
+  - The E cluster is busy and never limited: it is in no `_PSL`.
+- **The P-cluster cap moves Te3z only weakly:**
+  - Te3z max: T0 113.5 → T1 110.8 (−2.7 K), against TCMz 120.1 → 114.4 (−5.7 K).
+  - Te3z still climbed 106.2 → 108.8 → 110.8 over f1-f3 while the mean P limit fell
+    89 → 62 → 57.
+- **Inference (I):** Te3z is driven by heat the P zone does not control. That heat is the E cluster
+  at full speed and the GPU next to it, plus soak.
+- **Unknown (U):** the split between E and GPU heat. There is no live GPU-die SMC key (PWR10), and
+  E was never varied.
+
+**Answer to "TZCE: E, P or both":**
+- **TZCE should throttle the E cluster** (`_PSL` = `CLU0.CPU0..CPU3`), not the P cluster.
+  - Its sensor is an eACC sensor.
+  - The P cluster is already capped by TZCP, and Windows applies the lowest zone limit per
+    processor.
+  - A TZCE limit on P adds nothing once TZCP is at its floor, which is exactly where the EXP2961
+    overshoot happened.
+- **Not "both":** a zone has one limit for every processor in its `_PSL`. Putting P in TZCE's
+  `_PSL` again would re-couple P to an E sensor.
+- **Prerequisite (U3-E, unproven):** the E P-state must follow the limited Desired.
+  - The HV path is the same code as P: max Desired of CPU0-3 → capacity scale → first E P-state
+    ≥ it.
+  - The E table {600, 972, 1332, 1704, 2064} has 5 states, so a 50 % E limit = 1032 MHz → ps 3.
+  - `u3.py` needs an E column for that run.
+- **Cost unknown for GravityMark (U):** the E cluster carries part of the submission work. This
+  would be its own single-variable experiment (`_PSL` of TZCE only). Not built; on the architect's
+  order.
+
+## Raw hard bounds for the E and P keys (2026-11-26)
+
+**The z margin is fixed under load (R, EXP2961 `smc-log.csv`, 1816 samples per key):**
+- Te3z − Te3x = 20.00 in every sample, from 62 to 111 °C.
+- Tp4z − Tp4x = 17.00 in every sample, from 64 to 114 °C.
+- **U1 is settled:** z = raw x + a fixed per-key margin.
+- So the zone thresholds could move to x keys by a data change only.
+
+**Source for the bound (R, ADT /arm-io):**
+- **`sgx` `gpu-sochot-temp` = 0x6f = 111.** This is the GPU firmware's SOCHOT temperature.
+- **`mtrtempsensor3..16` `invokes-sochot` = 1.** This covers SOC0-2, ANE1, ISP5, eACC0, eACC3 and
+  pACC2/3/4/5/7/8/9; the GPU MTR sensors 1 and 4 do not invoke it.
+- The per-sensor `alarm0-temp` and `alarm1-temp` are 0 in the ADT: they are set at runtime and are
+  not a source.
+- **`smctempsensor0`:**
+  - `readGPUDieTemp` = 1, `timerInterval` = 1000 ms;
+  - `gpu-maxTemperature-offset-value` = 0x460 = 1120 (I: 112.0 °C in tenths);
+  - `gpu-temperature-offset-value` = 740, 730 (U: meaning not resolved).
+
+**Reading (I):**
+- The firmware reads the z keys against one common limit.
+- The per-key margins (+20 on Te3, +17 on Tp4) put every sensor on that common scale. The z keys
+  exist for the firmware's single threshold.
+- The source-backed hard bound is therefore one **z** value: SOCHOT **111** (and the GPU max
+  **112.0**).
+
+**In raw degrees:**
+
+| Bound | Te3x (E, eACC3) | Tp4x (P, pACC4) |
+|---|---|---|
+| z 111 (SOCHOT) | **91** | **94** |
+| z 112 (GPU max) | 92 | 95 |
+| The "110" proxy | 90 | 93 |
+
+**EXP2961 against these (R):**
+- Te3x max 90.73: below the z-111 point.
+- Tp4x max 96.56 (Tp4z 113.56): above it.
+- TCMz is the maximum of the z keys: 1325/1816 samples equal the maximum over the five logged z
+  keys; the rest come from z keys not logged.
+
+**macOS evidence:** none in the repository logs SMC keys under load (searched
+`.local/macos-session-20261118`). It stays U whether macOS holds Te3z or TCMz below 111.
+
+**Proposed next-rule wording (for the architect):**
+- "Te3z ≤ 111 (= Te3x 91 raw, ADT `gpu-sochot-temp` 111 on the z scale)";
+- "TCMz is reported, not bounded: the P key is regulated by the GPU firmware ceiling, whose counts
+  are already a KEEP item."
