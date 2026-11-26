@@ -69,7 +69,7 @@ int wmain(int argc, wchar_t **argv)
     DWORD role = 0xffffffffu, len, type, sensor_magic = 0, sensor_cfg = 0xffffffffu;
     BYTE receipt[256];
     BOOL have_sensor = FALSE, have_start = FALSE;
-    NTSTATUS pstatus = 0;
+    LONG pstatus = 0; /* DEVPKEY_Device_ProblemStatus (an NTSTATUS) */
     DEVPROPTYPE pt;
     ULONG psize;
 
