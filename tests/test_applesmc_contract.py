@@ -526,6 +526,16 @@ class KeyPathPwr10(unittest.TestCase):
         self.assertIn("LONGLONG due = t0.QuadPart + (LONGLONG)tick * freq.QuadPart;", self.tool)
         self.assertNotIn("CreateFileW(det->DevicePath, GENERIC_WRITE", self.tool)
 
+    def test_no_machine_sensor_keys_in_logic(self):
+        """Owner rule 2026-11-26: sensor keys, types and the thermal map are per-machine data;
+        no J313 (or any machine's) sensor key name in driver or tool logic (tests may name them)."""
+        tool_logic = self.tool[:self.tool.index("#ifdef SMCSENSOR_HOST_TEST")] + \
+            self.tool[self.tool.index("static HANDLE sensor_open(void)"):]
+        pat = re.compile(r"\"[TP][A-Za-z0-9]{3}\"|SMC_KEY4\('[TP]'")
+        for name, src in (("smc_keys.c", self.keys_c), ("keys.c", self.win), ("driver.c", self.drv),
+                          ("smcsensor.c", tool_logic)):
+            self.assertIsNone(pat.search(src), name)
+
     def test_tool_host_helpers(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

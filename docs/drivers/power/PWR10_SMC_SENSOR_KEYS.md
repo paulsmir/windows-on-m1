@@ -214,8 +214,64 @@ battery interface, and uses only `IOCTL_APPLESMC_KEY`.
 5. **After.** Delete SmcKeyAccess. Check telemetry: KeyTimeouts 0, Errors 0, SentMgmt 0, and
    SentSystem = SyslogAcks + IoreportAcks.
 
+## KEEP / DROP criteria for the bench result (decided before the run)
+
+- **KEEP the key path as standing**, all four required:
+  - B0 gate PASS with the path used;
+  - KeyTimeouts 0, Errors 0, SentMgmt 0;
+  - no heat or performance cost: about 16 reads/s, under 0.1 % of one core by the PASSIVE poll
+    estimate; measured as GM PERF within the gate;
+  - the census finds at least one die-class key, or the battery and power keys alone are worth
+    the step.
+- **KEEP the logger as a bench instrument** whatever the census finds. It never ships enabled:
+  SmcKeyAccess stays off by default.
+- **DROP (roll back to 0.1.0.15)** on any of:
+  - a key-path timeout;
+  - any battery regression (gate line);
+  - SMC traffic visible in the HV log as faults.
+- **Portability:** the path holds no machine data, so KEEP costs nothing on M4 Pro.
+
+## Guest RTC 21.7 minutes behind on one boot (plan row C4)
+
+- **SMC and RTC hardware state cannot explain it (R).** Nothing on the guest's clock path reads
+  the SMC or the PMU RTC:
+  - Mu's `VirtualRealTimeClockLib` returns a fixed base date plus the generic timer since reset
+    (`LibGetTime`: `GetPerformanceCounter() / Freq` on top of `BaseTime`);
+  - `LibSetTime` is `EFI_UNSUPPORTED`;
+  - m1n1 does not pass CLKM / rtc_offset (PWR2 §3: design only, decision R-INIT pending);
+  - AppleSmc reads no clock key.
+- **So Windows starts every boot from a firmware clock that carries no wall time**, and corrects
+  it itself.
+  - EXP2794 saw that correction land about 152 s after the AppleSmc start.
+- **Labelled hypothesis (I):** the one-boot 21.7 min gap is the off interval before that boot,
+  read before Windows' own correction ran (w32time / time seeding). Windows falls back to its
+  last saved time when the firmware clock is implausible.
+- **Distinguishing check (read-only, any boot):**
+  1. compare `Get-Date` against the host at +1, +5 and +15 min after boot;
+  2. read the time-service events: `Get-WinEvent -LogName System -ProviderName
+     Microsoft-Windows-Time-Service, Microsoft-Windows-Kernel-General` (event 1 = time change,
+     with old and new time).
+  - If the gap closes at a Kernel-General time change, the hypothesis holds.
+- **The fix is the real RTC** (PWR2 §3: m1n1 reads CLKM + rtc_offset before the guest and hands
+  them to Mu), not anything in AppleSmc.
+  - CLKM is 6 bytes, so it needs the shared buffer, the same m1n1 hand-over item as the key
+    info (PWR9 §1a).
+
 ## PORTABILITY
 
-- The key path is SoC-independent.
-- The read classes are generic SMC naming.
-- The key set differs per machine, so the census is the first step on each SoC.
+- **The key path is SoC-independent.** It holds no machine data:
+  - the read classes (T/P/V/I/B) are generic SMC naming;
+  - the tool's only default is "4-byte T/P/V/I keys decode as flt" (a class rule, not a key);
+  - a contract test forbids sensor key names in driver and tool logic.
+- **The key set differs per machine** (Asahi's binding: even on one SoC), so the census is the
+  first step on each machine, M4 Pro included.
+- **Thermal zone step (next, GPU-THERM-5): the sensor binding is per-machine data in ACPI, not
+  code.**
+  - SMC0 `_DSD` carries the zone's sensor list: key FourCC, type FourCC, size, role (e.g. `gpu`,
+    `soc`, `skin`), and a calibration offset in 0.1 K.
+  - The driver serves IOCTL_THERMAL_READ_TEMPERATURE from that list.
+  - A new machine adds a `_DSD` table (generated per machine like `tools/generate_smc_contract.py`
+    does for _CRS) and no driver code.
+- **The type decoder covers all known SMC numeric types** (flt, ioft, sp78, ints), including the
+  8-byte ioft that later SoCs use for some sensors. ioft needs the shared buffer, which is the
+  same m1n1 item on every SoC.
