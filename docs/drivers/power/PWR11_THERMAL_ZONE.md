@@ -851,3 +851,91 @@ differences are:
 - Promoting TZ0002/TZ1002 is the Mu decision, separate from the driver.
 - Rollback target stays 0.1.0.16.
 
+
+## U3 from source: how the thermal limit reaches the P-cluster (2026-11-26)
+
+**Path (R, source):**
+- **P-core `_CPC`** (Mu DSDT, MUCPCWIFISMC001):
+  - Highest = Nominal = 2988 and Lowest = 600, in MHz units.
+  - The **Desired** register is the only writable control (SystemMemory 0x300040100 + n·0x40).
+  - Minimum, Maximum and Guaranteed are null registers.
+  - The Performance Limited register (+0x18) goes HV → OS only and is never set.
+- **m1n1 `hv_cppc.c`:**
+  - A Desired write updates `desired[cpu]`.
+  - `cluster_update` takes the max over CPU4-7 and picks the lowest P-state whose MHz covers it
+    (table 600 … 2988, ps 1-12).
+  - It then calls `cpufreq_set_cluster_pstate`.
+  - Nothing reads a Maximum or Highest change.
+- **Microsoft:** "the thermal manager communicates the thermal throttling percentage to the PPM…
+  the maximum performance level should equal the throttling performance requested".
+- **Therefore:** the limit can reach the hardware only if FxPPM, having no Max register, clamps
+  Desired to the limit.
+  - It does so for PROCTHROTTLEMAX (EXP2852, R).
+  - Whether it does so for the thermal limit is not in any source we have: **U3 stays open until
+    T1**.
+
+**Expected if positive:** Desired ≤ L % × 2988, so the P-state = first P-state ≥ that. L 73 →
+2184 MHz (ps 8); L 50 → 1500 MHz (ps 5).
+
+**T1 capture and decision rule:** sent to the bench 2026-11-26.
+- Per 10-s "HV: CPPC" window with the lowest zone limit L < 100:
+  - P want-hi ≤ L % × 2988 → POSITIVE;
+  - "% Performance Limit" on CPU4-7 follows L but want-hi stays 2988 → NEGATIVE (HV/CPPC fix);
+  - "% Performance Limit" stays 100 → the thermal-to-PPM link is broken (zone or `_PSL`).
+- **If NEGATIVE, the owning layer is the HV CPPC model.** Options: expose a Maximum Performance
+  register in `_CPC` and honour it in `hv_cppc.c` as min(desired, max) per CPU. That is an
+  m1n1 + Mu change and its own experiment.
+
+## T2 design: the gentlest documented passive response (2026-11-26)
+
+**Microsoft limits on each field:**
+
+| Field | Documented range | Effect |
+|---|---|---|
+| `_PSV` | tenths of a kelvin; "The temperature at which to start throttling" | where the integral term starts |
+| `_TC1` | no range given (integer) | rate term, 10 % per K of change per sample |
+| `_TC2` | no range given (integer) | integral term, 10 % per K above `_PSV` per sample |
+| `_TSP` | "tenths of a second … Must be greater than zero" | sample period, which sets the integral rate per second |
+| MTL (`_DSM` fn 1) | "a percentage"; "Windows will not set the throttle limit below this value" | the floor |
+
+**Consequence (from the formula, R):**
+- With integer constants and dK temperatures, the smallest non-zero gain is 10 % per K per sample.
+- The die responds within seconds: TCMz moves inside one second (EXP2952). So any `_PSV` that the
+  die crosses under load gives a limit cycle between MTL and 100. `_TSP` only sets its period.
+- The only smooth outcome is for the limit to **rest at MTL**. That needs the die temperature at
+  the MTL cap to stay at or above `_PSV`.
+
+**Options considered** (simulated on a first-order die model, an assumption (I);
+script `.local/handoff/night-20261126/drv-power-mu-thermal-t2/tzsim.py`; the T_ss(L) line through 122 °C at 100 % and 102 °C at 73 % is assumed, not measured):
+
+| Option | Expected |
+|---|---|
+| T1 as built: 110/1/1/1 s/50 | 50↔100 sawtooth, about 80 changes per 160 s |
+| longer `_TSP` only (5 s, 10 s) | same amplitude, fewer changes |
+| `_TC1` 0 | removes the rate kick when the cap drops; little effect alone |
+| higher MTL (80, 85) | amplitude bounded at 20 or 15 points; may not cool enough |
+| `_PSV` lower with MTL 73 | the limit pins at 73 during load: smooth |
+
+**Pick, T2:**
+- **TZCP:** `_PSV` 100.0 °C, `_TC1` 0, `_TC2` 1, `_TSP` 50 (5 s), MTL 73.
+- **TZCE:** same constants at the T1 `_PSV` 108 (backstop).
+- **TZBT:** = T1.
+- **Why MTL 73:** EXP2853 showed a 73 % P-core cap (2184 MHz) removes the GPU firmware ceiling, at
+  −1.6 % cold.
+- All values are per-machine `_DSD`/zone data in `config/j313-thermal.json` profile `t2`; there is
+  no driver change.
+
+**Predicted trajectory for the EXP2944 load shape (I)** (Tp4z above 110 for about 70 s per FULL,
+TCMz ≥ Tp4z):
+- First sample after TCMz > 100: DP = 10 × (T − 100) % (e.g. 40 % at 104), so the limit hits the
+  floor of 73 within one or two samples (≤ 10 s).
+- It holds 73 while TCMz ≥ 100.
+- When TCMz dips d K below 100, the limit rises 10·d % per 5 s, and the cap returns as the die
+  reheats.
+- Time with TCMz above 110: about 0 s, against about 70 s per FULL.
+- FULL3/FULL1 near 1.0.
+- Cost bounded by the 73 % static-cap cold cost (−1.6 %, EXP2853).
+- **Risks:**
+  - CPU-bound loads that heat TCMz above 100 are capped at 73 % too (the CS check covers it).
+  - If the die at 73 % sits well below 100, the result is a 73↔~85 cycle every 10-20 s instead of
+    a flat 73.
