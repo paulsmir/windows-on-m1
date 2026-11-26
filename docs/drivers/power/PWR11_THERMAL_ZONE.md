@@ -1467,3 +1467,87 @@ ten-second windows):**
 - In EXP2961, TZCE was the limiting zone for P in only 4 + 37 tied seconds of f3, so P under T1E
   is expected to match T1 (TZCP alone).
 - Compare the P limit trajectory and the GM scores with EXP2961 and T1R.
+
+## AppleSmc 0.1.0.20: late SMC reply and key-path hold-off (EXP2967; architect order 2026-11-26)
+
+Labels: R = read from source or the EXP2967 evidence, I = inference, U = unknown.
+
+### Defect (R)
+
+- The client polls the I2A mailbox in the calling thread at PASSIVE_LEVEL, holding the device wait
+  lock. It waits 500 ms per command (`SMC_DEFAULT_TIMEOUT_US`, from Asahi `SMC_TIMEOUT_MS`), measured
+  on `KeQueryInterruptTime`, with `KeStallExecutionProcessor(20 µs)` between polls. No interrupt is
+  used: `IsrCalls=0`.
+- `command()` checked `now >= deadline` before pumping the FIFO. A thread descheduled past the
+  deadline therefore reported a timeout even when the reply was already queued.
+- EXP2967 evidence:
+  - one live read (`Shmem=0`, so one command) took 782 ms, from row 16:36:52.990 to 53.772;
+  - `IdMismatch=1` shows that the late reply did arrive;
+  - client `Timeouts=1` = `KeyTimeouts=1`, so the thermal path saw no timeout, no hold-off and no
+    fail-safe.
+- I: the logger ran as a schtasks task at the default priority 7 against 8 Normal hashing threads.
+- **Standing 0.1.0.16 carries the same client defect and the same key-path latch** (7d05ba6c
+  `smc_client.c:303`, `smc_keys.c:251`). This is a standing-profile defect: its battery reads use the
+  same `command()`.
+
+### Fix in 0.1.0.20 (build commit 1626cb9d)
+
+- **(a)** Past the deadline, `command()` examines up to 32 queued messages (`SMC_LATE_DRAIN_MAX`) before
+  declaring a timeout. An empty FIFO after the deadline is still a timeout. All paths share this
+  change: battery, key and thermal.
+- **(b)** The diagnostic `KeyPath` holds off for 30 s (`APPLESMC_KEY_HOLDOFF_US`) and then retries, like
+  `ThermalPath`. The smcsensor log keeps its 1 Hz cadence through a hold-off and exits 3 at the end.
+- **Tests:**
+  - host test `test_reply_after_preemption` (reply visible at the deadline after a simulated 600 ms
+    deschedule): 3 failures before (a), GREEN after;
+  - KeyPath retry: the contract test requires the KeyPath hold-off (RED on a873ab32^) and
+    `test_key_path_holdoff` covers resume after the hold-off.
+
+### The three-consecutive-timeouts rule (unchanged in 0.1.0.20)
+
+- The rule: three consecutive timeouts on any path fault the session (`rtk_timeout`), battery included.
+- Why it stays (I):
+  - After (a), a timeout means the SMC endpoint left the FIFO empty for 500 ms after the send. That
+    is a property of the one shared mailbox and endpoint, not of a path. A stuck SMC is stuck for the
+    battery, the key path and the zones alike, so per-path isolation at the transport is not possible.
+  - The counter resets on any successful exchange. The battery poll sends 24 reads every 5 s.
+  - After a timeout, the key path and the thermal path each hold off for 30 s. Each can contribute at
+    most one timeout per 30 s, so neither alone can reach three consecutive while the battery poll
+    succeeds.
+- A key-path fault therefore cannot take the battery or the zones down unless the SMC itself has
+  stopped answering. No design change is proposed.
+- Possible later change, not in 0.1.0.20: per-path attribution of the consecutive counter in
+  telemetry.
+
+### Priority of each path (R from source, quotes from Microsoft Learn)
+
+| Path | Where the SMC exchange runs |
+|---|---|
+| Battery poll (`APPLESMC_TICK_MS` 100 ms timer; refresh every 5 s) | KMDF passive-level timer |
+| Thermal sensor (`SENSOR_TICK_MS` 250 ms timer) | KMDF passive-level timer |
+| Battery class `QueryStatus` | the caller's thread |
+| `IOCTL_APPLESMC_KEY` (smcsensor) | the caller's thread |
+
+- The two passive timers run, per Microsoft, as "work items that run at PASSIVE_LEVEL" (Using
+  Timers), and work items run "in the context of a system worker thread" (Using Framework Work
+  Items).
+- `_WORK_QUEUE_TYPE`: DelayedWorkQueue "priority level is 12", CriticalWorkQueue 13. Which queue KMDF
+  uses is not stated (U). Either way it is above Normal (8) and AboveNormal (10) user threads.
+- After (a), correctness no longer depends on priority on any path: a preempted poll returns the
+  reply late instead of failing.
+- Remaining effect, latency only (I): a user thread starved while it holds the device lock
+  (`QueryStatus`, the key IOCTL) delays the system-thread paths waiting for that lock. Wait locks give
+  no priority inheritance.
+  - The thermal tick is late, not missed. Fail-safe needs 5 failed reads; a lock wait is not a failed
+    read.
+  - Bounded by the scheduler's starvation boost (I).
+- Proposed for a later package, not in 0.1.0.20: raise the calling thread's priority while it holds
+  the lock for an SMC exchange.
+
+### Bench acceptance gate (architect, required before any AppleSmc promotion)
+
+- Runs: cpuload 8 threads (affinity 0xFF) and P-cluster only (CPU4-7), 600 s each.
+- Conditions: all three zones active; the logger at its normal priority (no `/abovenormal`).
+- Pass: client `Timeouts 0` and `IdMismatch 0`, and `KeyTimeouts 0`.
+- A recovered hold-off (`KeyTimeouts > 0` with the logger continuing) is reported, but it fails the
+  gate, because after (a) it means a real non-answer.
