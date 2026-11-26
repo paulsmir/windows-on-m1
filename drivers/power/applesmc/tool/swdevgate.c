@@ -12,7 +12,11 @@
  *   - SMC role: AddDevice succeeds, PrepareHardware fails at the _CRS check before any mapping;
  *   - undecidable: AddDevice fails closed (STATUS_NOT_SUPPORTED), problem code 31.
  * PASS = the device key's AppleSmcRole equals the expected role (and, for "sensor", a v1
- * SensorReceipt exists and no StartReceipt does). Run elevated, on an ARM64 Windows that trusts
+ * SensorReceipt exists and no StartReceipt does). Each case has its own instance id
+ * (SWD\AppleSmcGate\gate-<expect>); a stale record of that id (phantom devnode and its device
+ * key, left by an earlier run) is uninstalled BEFORE the create, and the record of this run is
+ * uninstalled after the handle is closed, so receipts never carry over between cases or runs
+ * (EXP2946 tool note). Run elevated, on an ARM64 Windows that trusts
  * the package signer, with the package installed (pnputil /add-driver).
  */
 #ifndef UNICODE
@@ -34,6 +38,26 @@
 typedef HRESULT(WINAPI *pfn_create)(PCWSTR, PCWSTR, const SW_DEVICE_CREATE_INFO *, ULONG,
                                     const DEVPROPERTY *, SW_DEVICE_CREATE_CALLBACK, PVOID, PHSWDEVICE);
 typedef void(WINAPI *pfn_close)(HSWDEVICE);
+typedef CONFIGRET(WINAPI *pfn_uninstall)(DEVINST, ULONG);
+
+/* Uninstalls the (phantom or live) devnode with this instance id, deleting its device key.
+ * Returns 1 when a record existed and is gone, 0 when there was none, -1 on failure. */
+static int uninstall_record(pfn_uninstall un, const WCHAR *instance)
+{
+    DEVINST d;
+    int tries;
+    if (CM_Locate_DevNodeW(&d, (DEVINSTID_W)instance, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS)
+        return 0;
+    for (tries = 0; tries < 20; tries++) {
+        CONFIGRET cr = un(d, 0);
+        if (cr == CR_SUCCESS)
+            return 1;
+        Sleep(250);
+        if (CM_Locate_DevNodeW(&d, (DEVINSTID_W)instance, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS)
+            return 1;
+    }
+    return -1;
+}
 
 static HANDLE g_done;
 static HRESULT g_hr = E_PENDING;
@@ -62,7 +86,8 @@ static int expect_role(const wchar_t *s)
 
 int wmain(int argc, wchar_t **argv)
 {
-    WCHAR ids[1024];
+    WCHAR ids[1024], inst_id[64], full_id[128];
+    int r;
     size_t used = 0;
     int i, expect, pass;
     DWORD seconds;
@@ -80,6 +105,7 @@ int wmain(int argc, wchar_t **argv)
     ULONG psize;
     pfn_create sw_create;
     pfn_close sw_close;
+    pfn_uninstall cm_uninstall;
 
     if (argc < 4 || (expect = expect_role(argv[1])) < 0) {
         printf("usage: swdevgate <sensor|smc|none> <seconds> <hwid1> [hwid2 ...]\n");
@@ -100,13 +126,21 @@ int wmain(int argc, wchar_t **argv)
         HMODULE cm = LoadLibraryExW(L"cfgmgr32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         sw_create = cm ? (pfn_create)GetProcAddress(cm, "SwDeviceCreate") : NULL;
         sw_close = cm ? (pfn_close)GetProcAddress(cm, "SwDeviceClose") : NULL;
-        if (!sw_create || !sw_close)
+        cm_uninstall = cm ? (pfn_uninstall)GetProcAddress(cm, "CM_Uninstall_DevNode") : NULL;
+        if (!sw_create || !sw_close || !cm_uninstall)
             return printf("GATE_FAIL SwDeviceCreate not available\n"), 2;
     }
+    swprintf_s(inst_id, 64, L"gate-%ls", argv[1]);
+    swprintf_s(full_id, 128, L"SWD\\AppleSmcGate\\%ls", inst_id);
+    r = uninstall_record(cm_uninstall, full_id);
+    if (r < 0)
+        return printf("GATE_FAIL stale record %ls not removable\n", full_id), 2;
+    if (r > 0)
+        printf("STALE_REMOVED %ls\n", full_id);
     g_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     ZeroMemory(&ci, sizeof(ci));
     ci.cbSize = sizeof(ci);
-    ci.pszInstanceId = L"gate0";
+    ci.pszInstanceId = inst_id;
     ci.pszzHardwareIds = ids;
     ci.pszDeviceDescription = L"AppleSmc add-path gate";
     ci.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesSilentInstall |
@@ -117,6 +151,7 @@ int wmain(int argc, wchar_t **argv)
     if (WaitForSingleObject(g_done, 30000) != WAIT_OBJECT_0 || FAILED(g_hr)) {
         printf("GATE_FAIL create callback hr=0x%08lx\n", (unsigned long)g_hr);
         sw_close(dev);
+        uninstall_record(cm_uninstall, full_id);
         return 2;
     }
     printf("DEVNODE %ls\n", g_instance);
@@ -157,7 +192,13 @@ int wmain(int argc, wchar_t **argv)
     if (expect == 2)
         pass = pass && have_sensor && sensor_magic == 0x52534D53u && !have_start;
     printf(pass ? "GATE_PASS role %d\n" : "GATE_FAIL expected role %d\n", expect);
-    sw_close(dev); /* lifetime = this handle: the devnode is removed */
-    printf("REMOVED\n");
+    sw_close(dev); /* lifetime = this handle: the devnode is removed, its record stays a phantom */
+    r = uninstall_record(cm_uninstall, g_instance[0] ? g_instance : full_id);
+    if (r < 0) {
+        printf("GATE_WARN record not uninstalled\n");
+        printf("REMOVED\n");
+        return pass ? 0 : 3;
+    }
+    printf("REMOVED\nUNINSTALLED\n");
     return pass ? 0 : 3;
 }

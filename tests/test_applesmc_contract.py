@@ -666,6 +666,15 @@ class ThermalSensorPwr11(unittest.TestCase):
         self.assertIn("ci.pszzHardwareIds = ids;", tool)    # exact order as given
         self.assertIn('L"AppleSmcRole"', tool)
         self.assertIn("sw_close(dev);", tool)
+        # EXP2946 tool note: per-case instance id; stale and own records uninstalled (device key
+        # deleted) so receipts never carry over between cases or runs.
+        self.assertNotIn('L"gate0"', tool)
+        self.assertIn('swprintf_s(inst_id, 64, L"gate-%ls", argv[1]);', tool)
+        self.assertIn('"CM_Uninstall_DevNode"', tool)
+        self.assertIn("CM_LOCATE_DEVNODE_PHANTOM", tool)
+        main = tool[tool.index("int wmain"):]
+        self.assertLess(main.index("uninstall_record(cm_uninstall, full_id)"), main.index("sw_create("))
+        self.assertLess(main.rindex("sw_close(dev);"), main.rindex("uninstall_record("))
         self.assertIn("swdevgate.c", (DRV / "tool/build-tool.ps1").read_text())
 
 if __name__ == "__main__":
