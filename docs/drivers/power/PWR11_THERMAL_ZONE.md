@@ -1,12 +1,136 @@
 # PWR11: ACPI thermal zone with SMC sensors (plan A5 step 3, GPU-THERM-5)
 
-**Status:** DESIGN, for architect acceptance before code. Nothing built. Nothing run.
+**Status (rev 2):** design accepted by the architect 2026-11-26. Built offline: AppleSmc 0.1.0.17
+and the T0/T1 ASL fragments. Mu images: recipe ready, not built yet. Nothing run.
+
+**Read "Implementation (rev 2)" first:** where it differs from the design text below, rev 2 wins.
 
 **Goal:** remove the sustained-load loss (EXP2937: GravityMark FULL 8452 → 7437 → 6968, −18 %) the
 way macOS does it. The OS cools the P cluster before the SoC firmware's own clamp engages. The
 mechanism is the supported Windows ACPI thermal-zone path, with no power-plan change.
 
 **Evidence labels:** R = source or measurement; I = inference; U = unknown.
+
+## Implementation (rev 2, 2026-11-26): what was built and how it differs from the design
+
+**Architect ruling applied: no `_CRT` in T0 and T1.**
+- `_CRT` 125 on TCMz would sit 5 °C above the plateau the SoC holds itself (120.3, EXP2937) and
+  3 °C above the bench stop gate.
+- A critical trip makes Windows shut the machine down. A control-value spike, or a wrong margin
+  on another unit, would turn the fix into data loss.
+- The SoC and SMC have their own protection, which kept the machine safe for weeks without any
+  zone.
+- **`_CRT` becomes its own later experiment**, with its own evidence for the number (U8).
+- **Does Windows accept a zone with `_PSV` only?**
+  - The design guide requires `_CRT` on at least one zone for **Modern Standby PCs** (an HCK
+    rule). This guest is not a Modern Standby system (PWR5), so the rule does not bind it.
+  - Whether Windows binds and polls a zone without `_CRT` is not documented for other systems:
+    **U8**. T0 answers it, because the sensor receipt's WaitRequests > 0 means the thermal manager
+    is reading the zone.
+  - If a critical trip turns out to be required: `_CRT` 135 °C on TCMz (observed 120.3 plus about
+    15) with the 3-valid-readings rule. The generator already refuses any `_CRT` closer than
+    observed + 10 and any `_CRT` without its own evidence line (`crt_why`).
+
+**Architect condition 1: the fail-safe never latches, and every event is counted.**
+- After 5 polls without a valid reading, the sensor reports `_PSV` + 2 K. The next valid reading
+  reports normally again. Host test: `test_smc_thermal.c` `test_startup_and_failsafe`.
+- An SMC timeout on the thermal path holds that path off for 30 s and then retries, instead of
+  disabling it until the next start (`smc_keypath_set_holdoff`; host test
+  `test_key_path_holdoff`). The PWR10 tool path keeps its disable-until-restart rule.
+- Every transition into fail-safe is counted and written to the sensor receipt at once
+  (`SensorReceipt`, `FailsafeEntries`).
+
+**Architect condition 2: atomic contract.**
+- The Microsoft thermal design guide makes the sensor part of the zone: the zone's `_DSM`
+  function 2 names its sensor, the zone must carry `_DEP` on it, and a zone has at most one
+  sensor.
+- The ASL fragment (zone + sensor devices) and the AppleSmc version that serves `APPL0009` are
+  therefore **one variable**. They move together in every experiment.
+- T0 runs first and also proves U2/U8. T1 runs only after T0 passes.
+
+**Other differences from the design text:**
+
+| Design text | Built (rev 2) | Why |
+|---|---|---|
+| HID APPL0010 | **APPL0009** | The shared HID registry is append-only and APPL0009 was the next free id. Claimed there. |
+| Internal IOCTL + remote I/O target to the SMC role | **In-driver registry.** The SMC role registers at the end of PrepareHardware and unregisters first in ReleaseHardware. The sensor reads through `AppleSmcThermalRead` while holding the registry lock. | Same binary, so no I/O path is needed. **No new IOCTL surface at all**, and nothing new is reachable from user mode. Unregister waits out a read in progress. |
+| Sensor `_DEP` on SMC0 | **No `_DEP` on SMC0.** The zone keeps `_DEP` on its sensor (required). | A `_DEP` whose provider never signals would keep the sensor from starting. The sensor reports the fail-safe value until the SMC role appears. |
+| Class=System section | **The same INF (Class=Battery), second model `ACPI\APPL0009` with its own install section, no battery.inf, same service** | One package, one service, one rollback. The sensor devnode shows under Batteries; it registers no battery interface (contract test). |
+| Telemetry v11 | **SMC telemetry unchanged (v10). A per-sensor receipt `SensorReceipt` (33 × u32) on each APPL0009 device key** | The B0 gate is untouched. The bench reads one receipt per zone (`smc_receipt_decode.py --sensor-gate`). |
+
+**_DSD read.** `IOCTL_ACPI_EVAL_METHOD` for `_DSD` on the sensor's own PDO. The property lookup
+(`common/smc_acpi_props.c`) bounds-checks every length and does not depend on how the evaluator
+flattens the outer package (host tests).
+- If evaluation fails, the device does not start, and the receipt says `ConfigStatus dsd-eval`.
+  **U9:** that `_DSD` evaluates through this IOCTL on the guest. T0 shows it.
+
+**Wait completion** follows the WDK `thermal/simsensor` sample:
+- the request completes when the temperature is strictly below Low or strictly above High;
+- a timeout completes with STATUS_SUCCESS and the current temperature;
+- Timeout 0 completes at once; Timeout -1 never times out;
+- the output is one ULONG in tenths of a kelvin.
+- Expiry resolution is 250 ms; the SMC is read every `poll-ms` (1000).
+
+**Built artifacts:**
+- **AppleSmc 0.1.0.17**, build commit `c296ddf27c68c0c47ee84186b6c6a2bf5bece385`:
+  - Code Analysis /W4 /WX: 0 warnings;
+  - InfVerif: VALID;
+  - signer: 35F48BAE.
+- **Hashes** (in `.local/handoff/night-20261126/drv-power-pkg-PWR-SMC-0.1.0.17/SHA256SUMS`):
+
+| File | sha256 |
+|---|---|
+| sys | `f9287038a4dae1a6f7ba9ddac0b8e434f63813f4555f672a3a96f2cb16ecf73c` |
+| inf | `5f9b22982470a1ad68608bd8dbbf30830d5cc78010eb8a7fb152c081b6309b92` |
+| cat | `9d14392b0c88a7a9a783aaf4ff1f77ebb48053f8521e554b49cbb94b228a1fde` |
+| pdb | `2689e5f10926470817f2864215e55dffb829638268cfdd9e79d7e31e5fd1a14e` |
+| smcsensor.exe | `cf623c22e885ec80014c174109f7dd75076fb86136a6990d6e4845f00bbc1dbf` (rebuilt from the same source as d555f181's tool; the hash differs from that build) |
+
+- **ASL fragments:** `drivers/power/applesmc/acpi/J313AppleSmcThermalT0.asl.inc` and `…T1.asl.inc`,
+  generated from `config/j313-thermal.json`.
+- **Offline iasl check:** compiled inside the standing DSDT (DSDTAnsDirectKbd + all includes)
+  with 0 errors and 0 warnings. Disassembled, the result is a pure addition: 345 lines added, 0
+  removed, against the same source without the fragment.
+
+## Mu build inputs (Mu owns inclusion; the power line wrote the fragment and generator)
+
+**Base:** the standing MUCPCWIFISMC001 tree (`/Users/pavel/pwdev-offload/MUCPCWIFISMC001/work`,
+image `40a8d7fd…`). The same docker image `windows-on-m1-build:local`, `--network none`,
+profile `gpu-direct`, `KBD_FLAG='BLD_*_J313_KBD_BACKLIGHT=TRUE BLD_*_J313_WIFI_PCIE=TRUE'`.
+
+**Three inputs change in `Platform/MacBookAirMid2020Pkg/AcpiTables/`:**
+1. `DSDT.asl`: one block at the end of `Scope(\_SB)`, after the processor containers so the
+   `_PSL` paths are already defined:
+   ```
+   #ifdef J313_SMC_THERMAL_ACPI
+           Include ("J313AppleSmcThermal.asl.inc")
+   #endif
+   ```
+2. `DSDTAnsDirectKbd.asl`: `#define J313_SMC_THERMAL_ACPI 1`.
+3. `J313AppleSmcThermal.asl.inc`: the T0 or the T1 fragment, copied verbatim.
+
+**Nothing else changes.** No other table, no `_CRS`, no interrupt, no stage-2 map, no IRQ route.
+So the launch budget stays 61/13.
+
+**Files and recipe:** `.local/handoff/night-20261126/drv-power-mu-thermal/` in the power worktree.
+- It holds `new-t0/` and `new-t1/` (the three files each), `repro-thermal.sh` and `SHA256SUMS`.
+- The script clones the tree (APFS), rebuilds the base, and gates on it reproducing 40a8d7fd. It
+  then builds T0 and T1 and prints each hash.
+- **Run it only when no bench launcher is active** (heavy host load).
+
+**Expected identifiers:**
+- **MUCPCWIFISMCTZ0001** (T0) and **MUCPCWIFISMCTZ1001** (T1), output files
+  `J313_EFI-mucpcwifismctz0001.fd` / `…tz1001.fd`.
+- Hashes come from the script's shasum output when it is run. None is quoted before that.
+
+**A new Mu is a new standing-pair member.** Pair = standing m1n1 (unchanged) + MUCPCWIFISMCTZ0001
++ AppleSmc 0.1.0.17. **Recovery stays the current pair:** m1n1 standing + MUCPCWIFISMC001
+40a8d7fd + AppleSmc 0.1.0.16.
+
+**Mu-only gate before T0** (the same pattern as MUCPCWIFISMC001):
+- G1: base = 40a8d7fd;
+- G2: iasl -d DSDT diff = pure addition of TSN0–2 and TZCP/TZCE/TZBT;
+- G3: every other generated table byte-identical.
 
 ## Sources inspected
 
@@ -132,7 +256,7 @@ Windows source 2.
 key it serves from its own data, so one zone has exactly one sensor:
 
 ```
-Device (\_SB.TSN0) { Name (_HID, "APPL0010") Name (_UID, 0)       // CPU-P
+Device (\_SB.TSN0) { Name (_HID, "APPL0009") Name (_UID, 0)       // CPU-P
     Name (_DEP, Package () { \_SB.SMC0 })
     Name (_DSD, Package () { ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"), Package () {
         Package () { "apple,sensor-key",  "TCMz" },
@@ -170,7 +294,7 @@ ID.
 - It is not gated by `SmcKeyAccess`: that gate covers the diagnostic user path only, and the
   thermal read is production. It gets its own rate bucket and counters (telemetry v11).
 
-`ACPI\APPL0010` is the **sensor role**:
+`ACPI\APPL0009` is the **sensor role**:
 - a new INF model, Class=System, with no battery class and no preprocess;
 - it reads its `_DSD` at PrepareHardware;
 - it opens the SMC role through a remote I/O target found by interface arrival, closed on
@@ -314,7 +438,7 @@ fragment. The Mu image is a new standing candidate image.
 | `windows/src/sensor.c` (new) | sensor role: `_DSD` read, remote target, timer, wait-read queue, fail-safe |
 | `common/smc_thermal.[ch]` (new, host-tested) | dK conversion, wait-read completion predicate, fail-safe and CRT debounce state machine, validity range |
 | `windows/include/applesmc_ioctl.h` | internal IOCTL and GUID; telemetry v11 sensor counters |
-| `windows/AppleSmc.inf` | APPL0010 model, Class=System section, same service |
+| `windows/AppleSmc.inf` | APPL0009 model, Class=System section, same service |
 | `tools/smc_receipt_decode.py` | v11 decode; B0 gate unchanged plus "SensorTimeouts 0" |
 
 **m1n1:** no change unless U3 fails. If it fails: `_CPC` Max register plus an hv_cppc clamp, as
@@ -367,41 +491,74 @@ a max key. This is a JSON choice, not code.
 - the sensor role creates no battery interface;
 - no machine key names appear in the new files.
 
-## BENCH PLAN (one variable per run; nothing scheduled until the architect accepts)
+## BENCH PLAN AND KIT TEXT (rev 2; one variable per experiment = the atomic contract)
 
-**T0: zone present, thresholds unreachable.** Variable: the Mu image with the thermal fragment
-plus AppleSmc 0.1.0.17.
-- Generated with `_PSV` 150 °C and `_CRT` 160 °C (same JSON, test row).
-- Expect:
-  - three `ACPI\ThermalZone` devices and three APPL0010 sensors Started;
-  - the perf counter `\Thermal Zone Information(*)\Temperature` equals TCMz/Te3z/TB0T ±1 K at the
-    same second (logger);
-  - "% Passive Limit" 100 throughout;
-  - GravityMark FULL×3 equal to the EXP2937 control ±2 % per FULL;
-  - B0 gate PASS; SensorTimeouts 0.
-- Verdict: **PASS = no behaviour change, the zone wiring is proven.** Any difference = DROP and
-  diagnose.
+**T0 — zone present, thresholds unreachable** (`_PSV` 150 °C on all three zones, no `_CRT`).
+- **Variable:** MUCPCWIFISMCTZ0001 + AppleSmc 0.1.0.17, together.
+- **m1n1:** standing, unchanged.
 
-**T1: real thresholds (the table above).** Variable: the JSON thresholds only.
-- GravityMark FULL×3 back to back without cool-down. Logger set as standing. HV P-state
-  histogram.
-- **KEEP if:**
+1. **BEFORE entry.**
+   - Standing pair; the Mu G1–G3 gate PASS; package hashes checked against `SHA256SUMS`.
+   - Recovery: the current pair (MUCPCWIFISMC001 40a8d7fd + 0.1.0.16).
+   - Power source named; presence check.
+2. **On the current standing boot** (old Mu: no APPL0009 devnodes exist, so this is 0.1.0.16 plus
+   the dormant sensor code):
+   - `pnputil /add-driver AppleSmc.inf /install`, then check DriverVer 0.1.0.17 and the sys hash;
+   - B0 gate (`--b0-gate --boot-id`) PASS;
+   - shut down in order.
+3. **Boot MUCPCWIFISMCTZ0001** with the standing m1n1 and launcher (FD pin = the T0 hash).
+4. **Checks, read-only:**
+   - `Get-PnpDevice -InstanceId 'ACPI\APPL0009\*'`: 3 devices, Status OK;
+   - `Get-PnpDevice -InstanceId 'ACPI\THERMALZONE\*'`: 3 zones;
+   - each sensor:
+     `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0009\<n>\Device Parameters"`, then
+     `smc_receipt_decode.py <file> --sensor-gate --boot-id <id>`: **SENSOR_GATE PASS**. This
+     needs ConfigStatus ok (U9), ReadOk > 0, Failsafe 0, FailsafeEntries 0, and **WaitRequests > 0**
+     (the thermal manager reads the zone: U2/U8);
+   - `typeperf "\Thermal Zone Information(*)\Temperature" "\Thermal Zone Information(*)\% Passive Limit" "\Thermal Zone Information(*)\Throttle Reasons" -si 1`
+     logged for the whole run;
+   - the standing 1 Hz SMC logger set (TCMz, Te3z, TB0T included) beside it;
+   - the B0 gate PASS again.
+5. **Load:** GravityMark FULL × 3 back to back without cool-down (the EXP2937 shape), then 300 s
+   idle.
+6. **T0 PASS (all required):**
+   - the sensor gate PASS on all 3 sensors at the end;
+   - zone Temperature (in K) equals the logger's TCMz / Te3z / TB0T within ±1 K at the same second;
+   - "% Passive Limit" = 100 throughout;
+   - GravityMark per FULL within ±2 % of EXP2937 (8452 / 7437 / 6968);
+   - KeyTimeouts 0 and Errors 0 in the SMC telemetry; SentMgmt 0.
+7. **T0 FAIL** = DROP to the recovery pair, then diagnose from the receipts.
+   - WaitRequests 0 means the zone is not bound (U2/U8 negative).
+   - ConfigStatus dsd-eval means U9 is negative.
+
+**T1 — real thresholds.** Only after T0 PASS.
+- **Variable:** MUCPCWIFISMCTZ1001 + AppleSmc 0.1.0.17. The package is the same as T0, so only the
+  ASL numbers move.
+- **Steps 3–5 as T0, plus the HV CPPC lines** (P-cluster P-state per second from the hv_cppc
+  trace) in the same run. The CPPC fold (U3) is confirmed or falsified there.
+- **KEEP (all required):**
   - Te3z above 110 for 0 s;
-  - FULL3/FULL1 ≥ 0.97;
-  - "% Passive Limit" < 100 coincides with a P-cluster P-state below 12 (U3 proven);
-  - no oscillation beyond the limits above;
-  - cold Counter-Strike and a CPU-bound load within −2 % of today (the zone idle when cold).
-- **U3 fails** (limit < 100 but the P-state stays at 12): stop. The CPPC Max fix goes to m1n1.
+  - FULL3 / FULL1 ≥ 0.97;
+  - every second with "% Passive Limit" < 100 shows a P-cluster P-state below 12 (U3 confirmed);
+  - no oscillation: over 60 s of steady load, "% Passive Limit" swings at most 15 points and
+    TCMz stays within ±3 °C;
+  - cold Counter-Strike and a CPU-bound load within −2 % of today (the zone idle while cold);
+  - sensor gate PASS; KeyTimeouts 0; SentMgmt 0.
+- **U3 falsified** ("% Passive Limit" < 100 while the P-state stays at 12): stop. A `_CPC` Max
+  register plus an hv_cppc clamp goes to the m1n1 line as its own change.
+- **Other failure:** DROP to the recovery pair, then one tuning variable per run (TZCE `_PSV`,
+  MTL, `_TC1`/`_TC2`).
 
-**T2..n: tuning.** One constant per run (TZCE _PSV, MTL, TC1/TC2), with the same rules.
+**Recovery (both runs):**
+- Boot the current pair (MUCPCWIFISMC001 40a8d7fd): the zones and sensors disappear with the ASL.
+- Package rollback, only if needed: delete the 0.1.0.17 OEM package with `/uninstall`, reinstall
+  0.1.0.16, and check the version.
+- **No critical shutdown is possible in T0 or T1:** there is no `_CRT`.
 
-**Recovery:**
-- the previous standing Mu image without the fragment, plus 0.1.0.16;
-- or, keeping the image, delete the APPL0010 devnodes: the zones fall back to the fail-safe value,
-  which never triggers `_CRT`.
-- A zone that misbehaves cannot cause a critical shutdown loop: `_CRT` is debounced and needs real
-  readings above 125.
+**KEEP/DROP** weighs:
+- correctness: U2, U3, U8 and U9 proven, and no fail-safe entries;
+- heat: Te3z and TCMz;
+- performance: sustained gain with no cold loss;
+- portability: no machine data in code (contract tests).
 
-**KEEP/DROP** weighs correctness (no false `_CRT`, U2/U3 proven), heat (Te3z, TCMz), performance
-(sustained gain, no cold loss) and portability (no machine data in code). KEEP makes the zone
-standing; DROP returns to the previous image and package.
+KEEP makes the T1 pair standing. DROP returns to the recovery pair.
