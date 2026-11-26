@@ -1204,14 +1204,34 @@ response on the EXP2961 f3 record; `tzsim.py`):**
 - Next thermal run: **T1R**, a repeat of TZ1002 under the amended rule. EXP2961's DROP stays
   recorded.
 
-**KEEP (all):**
-- FULL3/FULL1 ≥ 0.97.
-- Cold FULL ≥ 8622.
-- GPU firmware low-P-state counts ≤ 1 % of T0's.
-- Te3z above 110 ≤ 30 s per FULL, and max ≤ 112.
-- No NEGATIVE U3 window.
-- Limit stability on % Passive Limit in steady load only: within a FULL from start + 20 s to
-  end − 5 s. The release ramp after the load ends is exempt.
+**KEEP (all; final wording as the bench received it from the architect, about 14:20Z):**
+1. FULL3/FULL1 ≥ 0.97, and the cold FULL 1 ≥ 8622.
+2. GPU firmware low P-states: the delta of the states 4+5 target counts per FULL is ≤ 365 in every
+   FULL.
+   - 365 = 1 % of T0 EXP2960 f3 (36477).
+   - One absolute bound, not a per-FULL ratio.
+3. Te3z above 110 °C for at most 30 s per FULL, and max ≤ 112. Tp4z seconds above 110 are
+   reported, with no bound.
+4. U3: no NEGATIVE window.
+5. Limit stability on the controller output, in steady load only (load start + 20 s to load
+   end − 5 s):
+   - the % Passive Limit swing is ≤ 15.0 points (inclusive) within any 10 s window;
+   - no MTL and 100 within the same 30 s.
+   - The release ramp after a load is exempt.
+6. Sensor gates, B0 and telemetry clean, as before.
+
+**From the run after T1R** (architect, accepted 2026-11-26), the E bound reads:
+- "Te3z ≤ 111 (raw Te3x 91; ADT `gpu-sochot-temp`)";
+- TCMz is reported;
+- the P cluster is gated by the firmware low-P-state counts.
+
+**Dry run of rules 2, 3 and 5 on EXP2961 (bench): all pass.**
+- Rule 2 per FULL: 10 / 39 / 36.
+- Rule 3: Te3z above 110 for 0 / 0 / 11 s, max 110.73.
+- Rule 5, maximum 10 s swing TZCP / TZCE: f1 13 / 0, f2 15 / 2, f3 14 / 11. 0 MTL-and-100
+  windows.
+- Bench's new lines: both CPU zones at MTL 50 for 37 s in f3. TZCE first engaged at f2 +99 s and
+  f3 +66 s.
 
 **Reasons:**
 - Te3z 110 is a proxy bound on a margin-biased key (`z` = raw + 20 K on Te3; see the raw-bound
@@ -1220,10 +1240,11 @@ response on the EXP2961 f3 record; `tzsim.py`):**
 - The release ramp is the controller working: the limit climbs back to 100 within ~15 s of the
   load end. It is not instability (EXP2961: every rule violation sat there, 0 in steady load).
 
-**Promotion candidate:** TZ1002 + AppleSmc 0.1.0.19, if both of these hold:
-- T1R is KEEP;
-- the CPU-bound check (8 threads and P-cluster-only; arm A on TZ0002) shows a sustained loss
-  ≤ 10 % and a first-60-s loss ≤ 3 %.
+**Promotion candidate:** TZ1002 + AppleSmc 0.1.0.19, if T1R is KEEP and the CPU check passes.
+- **The CPU check:** B (TZ1002) against A (TZ0002, inert). A is void unless it shows
+  % Passive Limit 100 and Throttle Reasons 0 throughout.
+- **Bounds:** sustained loss over minutes 3-10 ≤ 10 % and first-60-s loss ≤ 3 %, in both shapes
+  (8 threads on all cores; 4 threads on CPU4-7).
 
 **Unchanged:** T1C01 and TZ2001 stay built and unqueued.
 
@@ -1326,3 +1347,123 @@ response on the EXP2961 f3 record; `tzsim.py`):**
 - "Te3z ≤ 111 (= Te3x 91 raw, ADT `gpu-sochot-temp` 111 on the z scale)";
 - "TCMz is reported, not bounded: the P key is regulated by the GPU firmware ceiling, whose counts
   are already a KEEP item."
+
+## T1E: TZCE throttles the E cluster (architect order 2026-11-26; built, not queued until T1R's verdict)
+
+**Change (one variable):** TZ1002 with TZCE `_PSL` = `\_SB.SOC.CLU0.CPU0..CPU3` instead of
+`CLU1.CPU4..CPU7`. `_PSV`, the constants and MTL 50 are as T1.
+
+**Per-machine data (portability):**
+- `_PSL` membership is now a per-machine table: `config/j313-thermal.json`
+  `processor_groups` {`p_cluster`, `e_cluster`}.
+- Each zone row names its group (`psl`), and a profile may move a zone to another group.
+- The generator holds no cluster paths. It validates:
+  - every group is non-empty;
+  - a processor belongs to one group only;
+  - device names are unique;
+  - every zone (in every profile) names a defined group.
+- An M4 Pro row lists its own clusters; the code does not change.
+- G4 (`check_thermal_aml.py`) now asserts each zone's `_PSL` against the group its effective row
+  names. Tests: T1E against the t1 row fails, and T1 against the t1e row fails.
+
+### U3-E: what an E limit maps to (R, m1n1 8e3f2749 `src/hv_cppc.c` and `src/cppc_scale.h`; E `_CPC` from TZ1002 `iasl -d`)
+
+**Inputs:**
+- E `_CPC`: Highest = Nominal = 0x59F = 1439, Lowest = 0x1A2 = 418.
+- `cluster_capacity` = {714, 1024}.
+  - Desired → MHz = ceil(Desired × 1024 / 714) (`cppc_scale_mhz_from_perf`).
+  - Then the first `t8103_e_mhz` {600, 972, 1332, 1704, 2064} at or above it, using the max
+    Desired over CPU0-3.
+- That capacity scaling is in effect on the standing image (R by observation): Desired 1439
+  gives ps 5 in every EXP2961 window, while unscaled 1439 MHz would give ps 4.
+
+**Expected E P-state under a TZCE limit L** (Desired cap = floor(L × 1439 / 100), the same
+reading as the P rule in u3.py):
+
+| TZCE limit L | Desired cap | MHz needed | Expected E ps (MHz) |
+|---|---|---|---|
+| 100 … 83 | 1439 … 1194 | 2064 … 1713 | 5 (2064): no change |
+| 82 … 65 | 1180 … 935 | 1693 … 1341 | ≤ 4 (1704) |
+| 64 … 50 (MTL) | 920 … 719 | 1320 … 1032 | ≤ 3 (1332) |
+
+- **Threshold (R, arithmetic):** E ps 5 needs Desired > 1188 (L > 82.6 %), and ps 4 needs
+  Desired > 928 (L > 64.5 %).
+- With only 5 states, TZCE changes nothing on E until its limit falls below about 83.
+- **The E floor at MTL 50 is ps 3 = 1332 MHz.**
+
+**u3.py E column (for the bench):**
+- Parse `E wr=… want=lo..hi tr=… ps=N` from the same `HV: CPPC` line.
+- Per 10 s window with the TZCE limit below 100: lowest TZCE limit L in the window → Desired cap
+  above → expected ps.
+- Verdicts:
+  - POSITIVE: E ps ≤ expected;
+  - UNCLEAR: ps lies between the expectation at the window's lowest and highest limit (a limit
+    change inside the window, as for P), or within +1 step;
+  - NEGATIVE: E ps = 5 in a window whose highest TZCE limit is ≤ 80.
+- `want=0..0 wr=0` windows (no E write in the window; 80 of 151 in EXP2961) keep the previous
+  ps. Judge them only by ps.
+- **This is the first time the E path is limited on hardware.** The first T1E run is also its
+  discriminator: a NEGATIVE means the PPM limit does not fold into E Desired. Then stop, and the E
+  path becomes an HV/CPPC item.
+
+### Risk: CPU0 carries the HV tick (R from source and EL2-time runs; I for the scaling)
+
+**What runs on CPU0:**
+- The interruptible CPU is `boot_cpu_idx` = CPU0, an E core.
+- `HV: tick rates boot=5000Hz secondary=100Hz` (EXP2961 boot log; `hv_tick_policy.c`): a
+  200 µs period.
+- Each `hv_tick` does:
+  - pet the 1 s HV watchdog (`hv_wdt.c`, WDT_TIMEOUT 1);
+  - the uartproxy event and read poll;
+  - `hv_vuart_poll`, `hv_ans_tick`, `hv_fb_stream_tick` and `hv_cppc_tick`;
+  - one bounded AGX scanout service step;
+  - IRQ pacing.
+
+**Measured EL2 load at the E top state (R, el2_us builds EXP2913, EXP2914 and EXP2917; 512
+ten-second windows):**
+
+| Metric | Value |
+|---|---|
+| CPU0 EL2 busy, median | 2.8-3.4 % |
+| CPU0 EL2 busy, p90 | 4.4-5.1 % |
+| CPU0 EL2 busy, max | 15-24 % |
+| FIQ class (tick and timers) | about 3.5 % of one CPU, which is about 7 µs per 200 µs tick |
+
+**At the MTL floor, 1332 MHz (I: worst case, all EL2 work core-bound, × 2064/1332 = 1.55):**
+
+| Metric | Estimate |
+|---|---|
+| Tick service | about 11 µs per 200 µs |
+| CPU0 EL2 busy, median | about 5 % |
+| CPU0 EL2 busy, p90 | about 8 % |
+| CPU0 EL2 busy, spikes | up to about 37 % |
+
+- Watchdog margin: 1 s against a 200 µs tick, so it is not at risk.
+
+**MTL 50 is not unsafe from source and evidence (R):**
+- The E cluster already drops to ps 1 (600 MHz) whenever Windows writes its Lowest Desired 418.
+- EXP2961 has 71 windows with E transitions and EXP2960 two windows ending at ps 1, with the HV
+  serving normally.
+- The T1E floor of 1332 MHz is above that. MTL stays 50, as ordered.
+
+**What a slower CPU0 can cost (I):**
+- Latency, not safety: the scanout step and the broker service run once per tick on CPU0, and
+  the proxy/vUART polls with them.
+- A GravityMark present path through the broker could lose a little.
+- MMIO emulation (`dabt`) on the E cores is 1.55× slower.
+
+**HV lines that show trouble, for the bench to diff against EXP2961:**
+- `HV: BROKERLOCK` service/scanout hold totals and maxima (`h<total>,<max>`): a growth beyond
+  the T1 level means broker service is slowed.
+- `HV: EXITS` fiq per 10 s: a drop at equal load means missed ticks.
+- `HV: IRQSTAT` v857 per 10 s: the proxy link floor, about 65-70 per 10 s; per the memory note, a
+  flat floor with an unreachable guest is the link path.
+- Any `HV_WDT_BARK`, "pre-rendezvous watchdog snapshot" or `HV: User interrupt` line: should be
+  0, as in EXP2961.
+- `HV: CPPC` E ps against the table above.
+- Guest side: SSH reachability and the session stay as in T1.
+
+**P-cluster effect:**
+- In EXP2961, TZCE was the limiting zone for P in only 4 + 37 tied seconds of f3, so P under T1E
+  is expected to match T1 (TZCP alone).
+- Compare the P limit trajectory and the GM scores with EXP2961 and T1R.
