@@ -23,6 +23,9 @@ void AppleSmcKeyPathReset(PAPPLESMC_DEVICE Ctx)
 {
     WdfWaitLockAcquire(Ctx->Lock, NULL);
     smc_keypath_init(&Ctx->KeyPath, AppleSmcNowUs());
+    /* EXP2967: a timeout holds the diagnostic path off and then retries, like the thermal path;
+     * the client's three-consecutive-timeouts fault still protects the battery session. */
+    smc_keypath_set_holdoff(&Ctx->KeyPath, APPLESMC_KEY_HOLDOFF_US);
     smc_keypath_init(&Ctx->ThermalPath, AppleSmcNowUs());
     smc_keypath_set_holdoff(&Ctx->ThermalPath, APPLESMC_THERMAL_HOLDOFF_US);
     WdfWaitLockRelease(Ctx->Lock);

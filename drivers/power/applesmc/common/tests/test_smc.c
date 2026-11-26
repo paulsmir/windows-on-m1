@@ -836,6 +836,27 @@ static void test_client_timeout(void)
     CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) != SMC_OK);
 }
 
+/* EXP2967: the polling thread is descheduled past the 500 ms deadline while the reply is already
+ * in the FIFO. That is a reply, not a timeout: drain once more before declaring one. */
+static void test_reply_after_preemption(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    smc_u8 b[2];
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    s.reply_delay_us = 100;      /* not visible at the first poll */
+    s.preempt_us = 600000;       /* first stall: descheduled for 600 ms */
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
+    CHECK(c.stats.timeouts == 0 && c.consecutive_timeouts == 0);
+    /* a reply that truly never comes is still a timeout */
+    s.drop_next_reply = 1;
+    s.preempt_us = 600000;
+    CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) == SMC_E_RESULT);
+    CHECK(c.stats.timeouts == 1);
+}
+
 /* Review findings 2, 3, 9, 11 (RED before the fix). */
 static void test_review_fixes(void)
 {
@@ -1839,6 +1860,7 @@ int main(void)
     test_client_battery(1);
     test_client_battery(0);
     test_client_timeout();
+    test_reply_after_preemption();
     test_review_fixes();
     test_live_attach();
     test_ring();

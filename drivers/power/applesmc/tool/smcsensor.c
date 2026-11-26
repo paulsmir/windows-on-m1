@@ -479,7 +479,7 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
 {
     LARGE_INTEGER freq, t0, now;
     FILE *f;
-    unsigned int tick, i;
+    unsigned int tick, i, disabled_ticks = 0;
     APPLESMC_KEY_RESPONSE r;
     DWORD e0;
     memset(&r, 0, sizeof(r));
@@ -516,17 +516,20 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
                             &s[i], &r, line, sizeof(line));
             fprintf(f, "%s\n", line);
             if (r.Refusal == 9u) {
-                fclose(f);
-                fprintf(stderr, "key path disabled after a timeout; stopping\n");
-                return 3;
+                /* held off after a timeout: the driver retries after its hold-off, so keep the
+                 * 1 Hz cadence and log the "disabled" rows instead of ending the log (EXP2967) */
+                if (!disabled_ticks++)
+                    fprintf(stderr, "key path held off after a timeout; logging continues\n");
+                break;
             }
         }
         fflush(f);
     }
     fclose(f);
-    printf("log done: requests %u, SMC commands %u, refused %u, errors %u, timeouts %u\n",
-           r.Requests, r.Commands, r.Refused, r.Errors, r.Timeouts);
-    return 0;
+    printf("log done: requests %u, SMC commands %u, refused %u, errors %u, timeouts %u, "
+           "held-off ticks %u\n",
+           r.Requests, r.Commands, r.Refused, r.Errors, r.Timeouts, disabled_ticks);
+    return disabled_ticks ? 3 : 0;
 }
 
 static int sensor_specs(int argc, char **argv, int first, struct sensor_spec *s, unsigned int *n)

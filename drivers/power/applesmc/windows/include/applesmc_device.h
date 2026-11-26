@@ -25,6 +25,7 @@
 #define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
 #define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
 #define APPLESMC_TELEMETRY_EVERY_POLLS 6u
+#define APPLESMC_KEY_HOLDOFF_US 30000000u     /* PWR10 diagnostic path: retry after 30 s (EXP2967) */
 #define APPLESMC_THERMAL_HOLDOFF_US 30000000u /* registry snapshot at least every 30 s (EXP2787) */
 
 typedef struct _APPLESMC_DEVICE {
@@ -102,7 +103,8 @@ typedef struct _APPLESMC_DEVICE {
     WDFQUEUE LidWaitQueue, PwrWaitQueue;
 
     /* PWR10: read-only key path for the sensor tool (IOCTL_APPLESMC_KEY). Guarded by Lock;
-     * re-initialised at every PrepareHardware, so a timeout disables it for one start only. */
+     * re-initialised at every PrepareHardware. A timeout holds it off for
+     * APPLESMC_KEY_HOLDOFF_US, then it retries (EXP2967; before: disabled for the start). */
     struct smc_keypath KeyPath;
     ULONG KeyAccess;           /* SmcKeyAccess as read at the last key request */
     /* PWR11: the thermal sensors' own read-only key path (guarded by Lock). A timeout holds it

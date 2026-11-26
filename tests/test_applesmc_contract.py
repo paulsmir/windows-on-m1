@@ -585,7 +585,8 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_thermal_path_holds_off_instead_of_latching(self):
         self.assertIn("smc_keypath_set_holdoff(&Ctx->ThermalPath, APPLESMC_THERMAL_HOLDOFF_US)", self.keys)
-        self.assertNotIn("set_holdoff(&Ctx->KeyPath", self.keys)   # PWR10 tool path unchanged
+        # EXP2967: the PWR10 tool path holds off and retries too (it latched for the start before)
+        self.assertIn("smc_keypath_set_holdoff(&Ctx->KeyPath, APPLESMC_KEY_HOLDOFF_US)", self.keys)
 
     def test_sensor_has_no_battery_or_smc_ownership(self):
         for bad in ("GUID_DEVICE_BATTERY", "BatteryClass", "MmMapIoSpace", "smc_client_",

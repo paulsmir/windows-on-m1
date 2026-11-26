@@ -6,6 +6,7 @@
 #define SMC_DEFAULT_TIMEOUT_US 500000u /* Asahi SMC_TIMEOUT_MS */
 #define SMC_POLL_STALL_US 20u
 #define SMC_MAX_CONSECUTIVE_TIMEOUTS 3u
+#define SMC_LATE_DRAIN_MAX 32u /* messages examined after the deadline (I2A FIFO depth order) */
 #define SMC_KEY_COUNT_KEY SMC_KEY4('#', 'K', 'E', 'Y')
 
 static smc_u64 now(struct smc_client *c) { return c->p.now_us(c->p.ctx); }
@@ -270,6 +271,7 @@ static int command_allowed(smc_u64 msg)
 static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc_u64 *reply)
 {
     smc_u64 deadline;
+    smc_u32 late = 0;
     if (c->rtk.phase != RTK_READY || !command_allowed(msg)) {
         smc_id_release(&c->ids, id);
         return c->rtk.phase != RTK_READY ? SMC_E_RESULT : SMC_E_POLICY;
@@ -300,8 +302,14 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
                 smc_id_release(&c->ids, rid);
             }
         }
-        if (now(c) >= deadline)
-            goto timeout;
+        if (now(c) >= deadline) {
+            /* EXP2967: the polling thread can be descheduled past the deadline while the reply
+             * already waits in the FIFO. Drain what is there (bounded) before calling it a
+             * timeout; an empty FIFO after the deadline is a timeout as before. */
+            if (late++ >= SMC_LATE_DRAIN_MAX || !pump_one(c, deadline))
+                goto timeout;
+            continue;
+        }
         if (!pump_one(c, deadline))
             c->p.stall_us(c->p.ctx, SMC_POLL_STALL_US);
     }

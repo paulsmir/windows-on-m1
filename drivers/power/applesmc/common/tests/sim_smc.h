@@ -43,6 +43,8 @@ struct sim_smc {
     struct rtk_msg log[SIM_LOG];
     smc_u32 nlog;
     smc_u64 now;
+    smc_u64 preempt_us;        /* one-shot: the next stall also advances the clock this much
+                                * (the polling thread descheduled past its deadline, EXP2967) */
 };
 
 void sim_init(struct sim_smc *s, smc_u64 sram_base);

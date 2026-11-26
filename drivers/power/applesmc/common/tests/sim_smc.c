@@ -219,7 +219,12 @@ static void shmem_read(void *ctx, smc_u64 pa, smc_u8 *buf, smc_u32 len)
 }
 
 static smc_u64 now_us(void *ctx) { return ((struct sim_smc *)ctx)->now; }
-static void stall(void *ctx, smc_u32 us) { ((struct sim_smc *)ctx)->now += us; }
+static void stall(void *ctx, smc_u32 us)
+{
+    struct sim_smc *s = ctx;
+    s->now += us + s->preempt_us;
+    s->preempt_us = 0;
+}
 
 void sim_platform(struct sim_smc *s, struct smc_platform *p)
 {
