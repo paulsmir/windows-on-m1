@@ -29,6 +29,12 @@
 #include <string.h>
 #include <wchar.h>
 
+/* SwDeviceCreate/SwDeviceClose live in cfgmgr32.dll; resolved at run time because the SDK
+ * import library on the builder does not carry them. */
+typedef HRESULT(WINAPI *pfn_create)(PCWSTR, PCWSTR, const SW_DEVICE_CREATE_INFO *, ULONG,
+                                    const DEVPROPERTY *, SW_DEVICE_CREATE_CALLBACK, PVOID, PHSWDEVICE);
+typedef void(WINAPI *pfn_close)(HSWDEVICE);
+
 static HANDLE g_done;
 static HRESULT g_hr = E_PENDING;
 static WCHAR g_instance[512];
@@ -72,6 +78,8 @@ int wmain(int argc, wchar_t **argv)
     LONG pstatus = 0; /* DEVPKEY_Device_ProblemStatus (an NTSTATUS) */
     DEVPROPTYPE pt;
     ULONG psize;
+    pfn_create sw_create;
+    pfn_close sw_close;
 
     if (argc < 4 || (expect = expect_role(argv[1])) < 0) {
         printf("usage: swdevgate <sensor|smc|none> <seconds> <hwid1> [hwid2 ...]\n");
@@ -88,6 +96,13 @@ int wmain(int argc, wchar_t **argv)
     }
     ids[used] = 0;
 
+    {
+        HMODULE cm = LoadLibraryExW(L"cfgmgr32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        sw_create = cm ? (pfn_create)GetProcAddress(cm, "SwDeviceCreate") : NULL;
+        sw_close = cm ? (pfn_close)GetProcAddress(cm, "SwDeviceClose") : NULL;
+        if (!sw_create || !sw_close)
+            return printf("GATE_FAIL SwDeviceCreate not available\n"), 2;
+    }
     g_done = CreateEventW(NULL, TRUE, FALSE, NULL);
     ZeroMemory(&ci, sizeof(ci));
     ci.cbSize = sizeof(ci);
@@ -96,12 +111,12 @@ int wmain(int argc, wchar_t **argv)
     ci.pszDeviceDescription = L"AppleSmc add-path gate";
     ci.CapabilityFlags = SWDeviceCapabilitiesRemovable | SWDeviceCapabilitiesSilentInstall |
                          SWDeviceCapabilitiesDriverRequired;
-    hr = SwDeviceCreate(L"AppleSmcGate", L"HTREE\\ROOT\\0", &ci, 0, NULL, created, NULL, &dev);
+    hr = sw_create(L"AppleSmcGate", L"HTREE\\ROOT\\0", &ci, 0, NULL, created, NULL, &dev);
     if (FAILED(hr))
         return printf("GATE_FAIL SwDeviceCreate 0x%08lx\n", (unsigned long)hr), 2;
     if (WaitForSingleObject(g_done, 30000) != WAIT_OBJECT_0 || FAILED(g_hr)) {
         printf("GATE_FAIL create callback hr=0x%08lx\n", (unsigned long)g_hr);
-        SwDeviceClose(dev);
+        sw_close(dev);
         return 2;
     }
     printf("DEVNODE %ls\n", g_instance);
@@ -142,7 +157,7 @@ int wmain(int argc, wchar_t **argv)
     if (expect == 2)
         pass = pass && have_sensor && sensor_magic == 0x52534D53u && !have_start;
     printf(pass ? "GATE_PASS role %d\n" : "GATE_FAIL expected role %d\n", expect);
-    SwDeviceClose(dev); /* lifetime = this handle: the devnode is removed */
+    sw_close(dev); /* lifetime = this handle: the devnode is removed */
     printf("REMOVED\n");
     return pass ? 0 : 3;
 }

@@ -662,10 +662,10 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_addpath_gate_tool(self):
         tool = (DRV / "tool/swdevgate.c").read_text()
-        self.assertIn("SwDeviceCreate(", tool)
+        self.assertIn("\"SwDeviceCreate\"", tool)
         self.assertIn("ci.pszzHardwareIds = ids;", tool)    # exact order as given
         self.assertIn('L"AppleSmcRole"', tool)
-        self.assertIn("SwDeviceClose(dev);", tool)
+        self.assertIn("sw_close(dev);", tool)
         self.assertIn("swdevgate.c", (DRV / "tool/build-tool.ps1").read_text())
 
 if __name__ == "__main__":
