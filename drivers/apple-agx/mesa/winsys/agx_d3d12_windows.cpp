@@ -1339,6 +1339,9 @@ static unsigned owner_batch_kind(unsigned kind) {
    * (PF1, AGX_D3D12_JOB_FOLDED << 8) for a batch that took part in a fold */
   const unsigned prelude = (kind >> 8) & 1u;
   const unsigned folded = (kind >> 8) & AGX_D3D12_JOB_FOLDED;
+  /* FOLD-SEAL receipt bits (agx_win32_expand_ahead.h AGX_WIN32_FOLD_SEAL_*
+   * << AGX_WIN32_FOLD_SEAL_KIND_SHIFT): args BO, count BO, bound target */
+  const unsigned seal = (kind >> 10) & 7u;
   kind &= 0xffu;
   if (!AgxD3d12OwnerJobBarriersEnabled()) return 0u;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
@@ -1346,7 +1349,8 @@ static unsigned owner_batch_kind(unsigned kind) {
   /* R6-ADMIT (receipt only): every render-after-compute batch, OV2 feature or not */
   if (kind == 1u && owner_job_barriers.PreviousKind == 2u)
     AgxD3d12JobAdmitNote(&owner_admission, AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude | folded),
-                         AgxD3d12JobRenderTaRefusal(&owner_job_barriers, folded));
+                         AgxD3d12JobRenderTaRefusal(&owner_job_barriers, folded), seal,
+                         AgxD3d12JobArgsOverlap(&owner_job_barriers));
   if (kind == 1u && AgxWin32Ov2Feature && owner_job_barriers.PreviousKind == 2u) {
     const unsigned ta = AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude | folded);
     if (owner_ov5_renders < 8u) {

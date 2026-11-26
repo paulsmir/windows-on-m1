@@ -32,7 +32,8 @@ static void render(unsigned long long lo, unsigned long long hi, unsigned flags,
   AgxD3d12JobBarrierDrawRange(&j, A, lo, hi, flags);
   AgxD3d12JobBarrierEnd(&j);
   if (j.PreviousKind == 2u)
-    AgxD3d12JobAdmitNote(&a, AgxD3d12JobRenderTaRefusal(&j, prelude), AgxD3d12JobRenderTaRefusal(&j, 0u));
+    AgxD3d12JobAdmitNote(&a, AgxD3d12JobRenderTaRefusal(&j, prelude), AgxD3d12JobRenderTaRefusal(&j, prelude & 2u),
+                         5u, AgxD3d12JobArgsOverlap(&j));
   AgxD3d12JobBarrierBatch(&j, 1u, values);
 }
 int main(void) {
@@ -56,12 +57,43 @@ int main(void) {
   assert(AgxD3d12JobAdmitExecution(&a) == 1u && a.Real[0][1] == 1u && a.Executions == 2u);
   assert(AgxD3d12JobAdmitExecution(&a) == 0u && a.Executions == 2u); /* empty execution */
   AgxD3d12JobAdmitValues(&a, 2u, row);
-  assert(row[0] == 2u && row[1] == 2u && row[2] == 5u && row[3 + 1] == 1u && row[3 + 6 + 2] == 1u);
-  assert(AgxD3d12JobAdmitBucket(11u) == 3u && AgxD3d12JobAdmitBucket(6u) == 4u && AgxD3d12JobAdmitBucket(13u) == 5u);
+  assert(row[0] == 2u && row[1] == 2u && row[2] == 2u && row[3] == 5u && row[4 + 1] == 1u && row[4 + 10 + 2] == 1u);
+  assert(AgxD3d12JobAdmitBucket(11u) == 3u && AgxD3d12JobAdmitBucket(6u) == 4u && AgxD3d12JobAdmitBucket(1u) == 5u &&
+         AgxD3d12JobAdmitBucket(2u) == 6u && AgxD3d12JobAdmitBucket(12u) == 7u && AgxD3d12JobAdmitBucket(13u) == 8u &&
+         AgxD3d12JobAdmitBucket(7u) == 9u);
+  /* a folded render (13, the PF1 mark): its own bucket, seal causes and args state counted */
+  AgxD3d12JobBarrierExecution(&j, 1u);
+  compute();
+  AgxD3d12JobBarrierBegin(&j, 5);
+  AgxD3d12JobBarrierDrawRange(&j, A, 32, 48, AGX_D3D12_JOB_VERTEX | AGX_D3D12_JOB_SRC_IND_ARGS);
+  AgxD3d12JobBarrierEnd(&j);
+  assert(AgxD3d12JobArgsOverlap(&j) == AGX_D3D12_JOB_ARGS_OVERLAP);
+  AgxD3d12JobAdmitNote(&a, AgxD3d12JobRenderTaRefusal(&j, AGX_D3D12_JOB_FOLDED),
+                       AgxD3d12JobRenderTaRefusal(&j, AGX_D3D12_JOB_FOLDED), 4u, AgxD3d12JobArgsOverlap(&j));
+  assert(a.Real[0][8] == 1u && a.NoPrelude[0][8] == 1u && a.Seal[0][4] == 1u && a.Args[0][1] == 1u);
+  /* seal/args are counted only for folded renders */
+  assert(a.Seal[1][5] == 0u && a.Args[1][3] == 0u);
+  AgxD3d12JobBarrierBatch(&j, 1u, values);
+  AgxD3d12JobAdmitExecution(&a);
+  /* args states: none without indirect ranges, disjoint when the compute writes elsewhere */
+  AgxD3d12JobBarrierExecution(&j, 1u);
+  compute(); AgxD3d12JobBarrierBegin(&j, 5);
+  AgxD3d12JobBarrierDrawRange(&j, A, 64, 96, AGX_D3D12_JOB_VERTEX | AGX_D3D12_JOB_SRC_VB);
+  AgxD3d12JobBarrierEnd(&j);
+  assert(AgxD3d12JobArgsOverlap(&j) == AGX_D3D12_JOB_ARGS_NONE);
+  AgxD3d12JobBarrierBegin(&j, 5);
+  AgxD3d12JobBarrierDrawRange(&j, A, 128, 160, AGX_D3D12_JOB_VERTEX | AGX_D3D12_JOB_SRC_IND_ARGS);
+  AgxD3d12JobBarrierEnd(&j);
+  assert(AgxD3d12JobArgsOverlap(&j) == AGX_D3D12_JOB_ARGS_DISJOINT);
   /* positions past the last are counted in Renders only */
-  for (unsigned i = 0; i < AGX_D3D12_JOB_ADMIT_POSITIONS + 2u; ++i) AgxD3d12JobAdmitNote(&a, 0u, 0u);
-  assert(a.Renders == 5u + AGX_D3D12_JOB_ADMIT_POSITIONS + 2u);
+  {
+    const unsigned before = a.Renders;
+    a.Position = 0u;
+    for (unsigned i = 0; i < AGX_D3D12_JOB_ADMIT_POSITIONS + 2u; ++i) AgxD3d12JobAdmitNote(&a, 0u, 0u, 0u, 0u);
+    assert(a.Renders == before + AGX_D3D12_JOB_ADMIT_POSITIONS + 2u);
+  }
   a.Real[0][0] = 0xffffffffu; AgxD3d12JobAdmitCount(&a.Real[0][0]); assert(a.Real[0][0] == 0xffffffffu);
+  assert(AGX_D3D12_JOB_ADMIT_VALUES == 36u);
   return 0;
 }
 '''
@@ -84,7 +116,7 @@ class R6AdmissionReceipt(unittest.TestCase):
         """the receipt must not hide behind the OV2 feature gate (standing profile has it off)"""
         text = (D3D12.parent / 'mesa/winsys/agx_d3d12_windows.cpp').read_text()
         at = text.index('/* R6-ADMIT (receipt only): every render-after-compute batch')
-        block = text[at:at + 400]
+        block = text[at:at + 600]
         self.assertIn('if (kind == 1u && owner_job_barriers.PreviousKind == 2u)', block)
         self.assertNotIn('Ov2Feature', block.split('AgxD3d12JobAdmitNote')[0])
 
