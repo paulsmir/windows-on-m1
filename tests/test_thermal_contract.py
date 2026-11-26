@@ -140,8 +140,29 @@ class ThermalContract(unittest.TestCase):
     def test_checked_in_fragments_current(self):
         for profile, name in (("t0-unreachable", "J313AppleSmcThermalT0.asl.inc"),
                               ("t1", "J313AppleSmcThermalT1.asl.inc"),
-                              ("t2", "J313AppleSmcThermalT2.asl.inc")):
+                              ("t2", "J313AppleSmcThermalT2.asl.inc"),
+                              ("t1b", "J313AppleSmcThermalT1B.asl.inc"),
+                              ("t1c", "J313AppleSmcThermalT1C.asl.inc")):
             self.assertEqual((ACPI / name).read_text(), gen.render(cfg(), profile), name)
+
+    def aml_lines_vs_t1(self, profile):
+        """Lines that differ from T1, comments and the profile header excluded."""
+        code = lambda a: [l for l in a.splitlines() if not l.lstrip().startswith("//")]
+        t1, other = code(gen.render(cfg(), "t1")), code(gen.render(cfg(), profile))
+        self.assertEqual(len(t1), len(other))
+        return [(a.strip(), b.strip()) for a, b in zip(t1, other) if a != b]
+
+    def test_t1b_is_t1_with_one_change(self):
+        # architect order 2026-11-26: TZ1002 with exactly one change, TZCE _PSV 108 -> 106;
+        # the TSN1 fail-safe is derived from that _PSV (+2 K) by contract
+        self.assertEqual(self.aml_lines_vs_t1("t1b"), [
+            ('Package () { "apple,sensor-failsafe-dk", 3832 },', 'Package () { "apple,sensor-failsafe-dk", 3812 },'),
+            ("Name (_PSV, 3812)", "Name (_PSV, 3792)")])
+
+    def test_t1c_constants(self):
+        self.assertEqual(self.aml_lines_vs_t1("t1c"), [
+            ("Name (_TC1, 1)", "Name (_TC1, 0)"), ("Name (_TC2, 1)", "Name (_TC2, 3)"),   # TZCP
+            ("Name (_TC1, 1)", "Name (_TC1, 0)"), ("Name (_TC2, 1)", "Name (_TC2, 3)")])  # TZCE
 
     def test_render_t2(self):
         asl = gen.render(cfg(), "t2")

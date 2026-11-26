@@ -35,6 +35,13 @@
              "TZCP": {"psv_c": 100.0, "tc1": 0, "tc2": 1, "tsp_ds": 50, "mtl_pct": 73,
                       "why": "_PSV below the die temperature at the 73 % cap so the integral term holds the floor; _TC1 0 drops the 5 s rate kick; _TSP 5 s cuts PPM transitions"},
              "TZCE": {"tc1": 0, "tc2": 1, "tsp_ds": 50, "mtl_pct": 73,
-                      "why": "backstop on Te3z at the T1 _PSV 108 with the same gentle constants and floor"}}}
+                      "why": "backstop on Te3z at the T1 _PSV 108 with the same gentle constants and floor"}}},
+    "t1b": {"why": "T1b: T1 with one change, TZCE _PSV 108 -> 106: EXP2961 Te3z reached 110.73 for 11 s with TZCE limiting in only 9 samples; at the measured ~1 %/K per sample it needs earlier engagement (2 K more room)",
+            "zones": {
+              "TZCE": {"psv_c": 106.0, "why": "engage 2 K earlier on Te3z; TSN1 fail-safe follows (_PSV + 2 K)"}}},
+    "t1c": {"why": "T1c: T1 _PSV/MTL with TC1 0, TC2 3, TSP 1 s on both CPU zones: 3 %/K per second at the measured gain, no rate term on a sensor with a 1.7 K p90 1 s step (EXP2960/EXP2961)",
+            "zones": {
+              "TZCP": {"tc1": 0, "tc2": 3, "tsp_ds": 10, "why": "integral only, 3x the T1 slope"},
+              "TZCE": {"tc1": 0, "tc2": 3, "tsp_ds": 10, "why": "integral only, 3x the T1 slope"}}}
   }
 }

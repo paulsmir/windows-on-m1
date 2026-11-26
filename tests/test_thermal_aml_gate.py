@@ -63,7 +63,9 @@ class ThermalAmlGate(unittest.TestCase):
     def test_checked_in_fragments_pass(self):
         for name, profile in (("J313AppleSmcThermalT0.asl.inc", "t0-unreachable"),
                               ("J313AppleSmcThermalT1.asl.inc", "t1"),
-                              ("J313AppleSmcThermalT2.asl.inc", "t2")):
+                              ("J313AppleSmcThermalT2.asl.inc", "t2"),
+                              ("J313AppleSmcThermalT1B.asl.inc", "t1b"),
+                              ("J313AppleSmcThermalT1C.asl.inc", "t1c")):
             self.assertEqual(self.run_gate(self.build((ACPI / name).read_text()), profile), 0, name)
 
     def test_exp2947_device_return_fails(self):
