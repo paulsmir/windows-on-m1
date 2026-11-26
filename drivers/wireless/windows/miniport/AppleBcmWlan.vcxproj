@@ -42,8 +42,8 @@
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><LanguageStandard>stdcpp17</LanguageStandard><AdditionalIncludeDirectories>..\..\common;..\bcmbus;$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
-    <!-- INF DriverVer is 0.1.71.0 (0.1.70.1 + radio state: RADIO_STATUS after every SET_RADIO_STATE, D0 follows the host's software radio state; WLAN_VERSION 71, ProbeVersion 0x10047); no VERSIONINFO, so it cannot mismatch -->
-    <Inf><TimeStamp>0.1.71.0</TimeStamp></Inf>
+    <!-- INF DriverVer is 0.1.71.1 (0.1.71.0 + RADIO_STATUS PortId WDI_PORT_ANY and the per-task radio ring receipt; WLAN_VERSION 71, ProbeVersion 0x10047); no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.1.71.1</TimeStamp></Inf>
     <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>
