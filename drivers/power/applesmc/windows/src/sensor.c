@@ -97,23 +97,45 @@ void AppleSmcUnregisterSmc(PAPPLESMC_DEVICE Ctx)
 
 /* EXP2941: Windows lists "ACPI\VEN_APPL&DEV_0009" FIRST, then "ACPI\APPL0009", "*APPL0009".
  * 0.1.0.17 compared only the first string, so the sensor devnodes took the SMC role and failed
- * PrepareHardware (_CRS check, 0xC0000182). Every string is checked now (common/smc_hwid.c). */
-_Use_decl_annotations_
-BOOLEAN AppleSmcIsSensorDevice(PWDFDEVICE_INIT DeviceInit)
+ * PrepareHardware (_CRS check, 0xC0000182). Now every hardware ID is checked, the compatible IDs
+ * decide only when the hardware IDs name neither device, and an undecidable devnode fails closed
+ * (common/smc_hwid.c). The decision is written to the device key as AppleSmcRole (receipt). */
+static WDFMEMORY QueryIds(PWDFDEVICE_INIT DeviceInit, DEVICE_REGISTRY_PROPERTY Property, const smc_u16 **Ids,
+                          smc_u32 *Chars)
 {
-    WDFMEMORY mem;
+    WDFMEMORY mem = NULL;
     WDF_OBJECT_ATTRIBUTES attrs;
-    BOOLEAN sensor;
     size_t len = 0;
-    const smc_u16 *ids;
+    *Ids = NULL;
+    *Chars = 0;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-    if (!NT_SUCCESS(WdfFdoInitAllocAndQueryProperty(DeviceInit, DevicePropertyHardwareID, NonPagedPoolNx,
-                                                    &attrs, &mem)))
-        return FALSE;
-    ids = (const smc_u16 *)WdfMemoryGetBuffer(mem, &len);
-    sensor = smc_hwid_is_sensor(ids, (smc_u32)(len / sizeof(WCHAR))) != 0;
-    WdfObjectDelete(mem);
-    return sensor;
+    if (!NT_SUCCESS(WdfFdoInitAllocAndQueryProperty(DeviceInit, Property, NonPagedPoolNx, &attrs, &mem)))
+        return NULL;
+    *Ids = (const smc_u16 *)WdfMemoryGetBuffer(mem, &len);
+    *Chars = (smc_u32)(len / sizeof(WCHAR));
+    return mem;
+}
+
+_Use_decl_annotations_
+ULONG AppleSmcSelectRole(PWDFDEVICE_INIT DeviceInit)
+{
+    const smc_u16 *hw, *cid;
+    smc_u32 nhw, ncid;
+    WDFMEMORY mhw = QueryIds(DeviceInit, DevicePropertyHardwareID, &hw, &nhw);
+    WDFMEMORY mcid = QueryIds(DeviceInit, DevicePropertyCompatibleIDs, &cid, &ncid);
+    ULONG role = (ULONG)smc_hwid_role(hw, nhw, cid, ncid);
+    WDFKEY key;
+    DECLARE_CONST_UNICODE_STRING(name, L"AppleSmcRole");
+    if (mhw)
+        WdfObjectDelete(mhw);
+    if (mcid)
+        WdfObjectDelete(mcid);
+    if (NT_SUCCESS(WdfFdoInitOpenRegistryKey(DeviceInit, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                             WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (void)WdfRegistryAssignULong(key, &name, role);
+        WdfRegistryClose(key);
+    }
+    return role;
 }
 
 /* ---------------- receipt ---------------- */

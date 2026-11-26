@@ -608,7 +608,7 @@ class ThermalSensorPwr11(unittest.TestCase):
         first = rel[rel.index("{"):][:400]
         self.assertIn("AppleSmcUnregisterSmc(ctx);", first)
         self.assertLess(rel.index("AppleSmcUnregisterSmc"), rel.index("WdfWaitLockAcquire(ctx->Lock"))
-        self.assertIn("if (AppleSmcIsSensorDevice(DeviceInit))", self.drv)
+        self.assertIn("ULONG role = AppleSmcSelectRole(DeviceInit);", self.drv)
 
     def test_receipt_matches_decoder(self):
         hdr = self.ioctl[self.ioctl.index("typedef struct _APPLESMC_SENSOR_RECEIPT"):]
@@ -632,7 +632,7 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_inf_version(self):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
-        self.assertIn("DriverVer=11/26/2026,0.1.0.18", inf)
+        self.assertIn("DriverVer=11/26/2026,0.1.0.19", inf)
 
     def test_dsd_names_match_generator(self):
         """Every _DSD property the sensor reads is emitted by the generator, and vice versa."""
@@ -644,14 +644,29 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_role_selection_checks_every_hardware_id(self):
         """EXP2941: Windows lists ACPI\\VEN_APPL&DEV_0009 first; 0.1.0.17 compared only the
-        first string and the sensors took the SMC role (Code 10, 0xC0000182)."""
-        body = self.sensor[self.sensor.index("BOOLEAN AppleSmcIsSensorDevice("):]
+        first string and the sensors took the SMC role (Code 10, 0xC0000182). Architect order:
+        scan every hardware ID and the compatible IDs; an undecidable devnode fails closed."""
+        body = self.sensor[self.sensor.index("ULONG AppleSmcSelectRole("):]
         body = body[:body.index("\n}\n")]
-        self.assertIn("smc_hwid_is_sensor(ids, (smc_u32)(len / sizeof(WCHAR)))", body)
-        self.assertNotIn("RtlEqualUnicodeString", body)
+        self.assertIn("DevicePropertyHardwareID", body)
+        self.assertIn("DevicePropertyCompatibleIDs", body)
+        self.assertIn("smc_hwid_role(hw, nhw, cid, ncid)", body)
+        self.assertIn('L"AppleSmcRole"', body)
+        self.assertNotIn("RtlEqualUnicodeString", self.sensor)
+        add = self.drv[self.drv.index("NTSTATUS AppleSmcEvtDeviceAdd"):]
+        add = add[:add.index("WdfDeviceInitSetDeviceType")]
+        self.assertIn("if (role == SMC_ROLE_SENSOR)\n            return AppleSmcSensorDeviceAdd(DeviceInit);", add)
+        self.assertIn("if (role != SMC_ROLE_SMC)\n            return STATUS_NOT_SUPPORTED;", add)
         self.assertIn('<ClCompile Include="..\\common\\smc_hwid.c" />',
                       (DRV / "windows/AppleSmc.vcxproj").read_text())
 
+    def test_addpath_gate_tool(self):
+        tool = (DRV / "tool/swdevgate.c").read_text()
+        self.assertIn("SwDeviceCreate(", tool)
+        self.assertIn("ci.pszzHardwareIds = ids;", tool)    # exact order as given
+        self.assertIn('L"AppleSmcRole"', tool)
+        self.assertIn("SwDeviceClose(dev);", tool)
+        self.assertIn("swdevgate.c", (DRV / "tool/build-tool.ps1").read_text())
 
 if __name__ == "__main__":
     unittest.main()

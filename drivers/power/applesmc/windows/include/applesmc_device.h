@@ -15,6 +15,7 @@
 #include "smc_ring.h"
 #include "smc_buttons.h"
 #include "smc_keys.h"
+#include "smc_hwid.h"
 #include "applesmc_ioctl.h"
 
 #define APPLESMC_POOL_TAG 'cmSA'
@@ -157,7 +158,9 @@ _IRQL_requires_(PASSIVE_LEVEL) BOOLEAN AppleSmcThermalRead(_Inout_ PAPPLESMC_DEV
 
 /* sensor.c (PWR11): thermal-zone sensor role (ACPI\APPL0009) and the in-driver SMC registry. */
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcSensorDriverInit(_In_ WDFDRIVER Driver);
-_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN AppleSmcIsSensorDevice(_In_ PWDFDEVICE_INIT DeviceInit);
+/* enum smc_role (common/smc_hwid.h) from every hardware ID, then the compatible IDs; also written
+ * to the device key as AppleSmcRole. SMC_ROLE_NONE: the caller fails AddDevice (fail closed). */
+_IRQL_requires_(PASSIVE_LEVEL) ULONG AppleSmcSelectRole(_In_ PWDFDEVICE_INIT DeviceInit);
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcSensorDeviceAdd(_Inout_ PWDFDEVICE_INIT DeviceInit);
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcRegisterSmc(_In_ PAPPLESMC_DEVICE Ctx);
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcUnregisterSmc(_In_ PAPPLESMC_DEVICE Ctx);

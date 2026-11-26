@@ -42,9 +42,16 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     BOOLEAN buttons = FALSE;
     UNREFERENCED_PARAMETER(Driver);
 
-    /* PWR11: the same binary serves the thermal-zone sensors (ACPI\APPL0009). */
-    if (AppleSmcIsSensorDevice(DeviceInit))
-        return AppleSmcSensorDeviceAdd(DeviceInit);
+    /* PWR11: the same binary serves the thermal-zone sensors (ACPI\APPL0009). The role comes from
+     * every hardware ID (EXP2941); a devnode that names neither device, or both, fails closed with
+     * its own status and never reaches the SMC/battery role. */
+    {
+        ULONG role = AppleSmcSelectRole(DeviceInit);
+        if (role == SMC_ROLE_SENSOR)
+            return AppleSmcSensorDeviceAdd(DeviceInit);
+        if (role != SMC_ROLE_SMC)
+            return STATUS_NOT_SUPPORTED;
+    }
 
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_BATTERY);
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);

@@ -16,4 +16,10 @@ $exe = Join-Path $OutDir 'smcsensor.exe'
 $cmd = "`"$vcvars`" x64_arm64 >nul && cl /nologo /W4 /WX /O2 /MT /std:c11 `"$src`" /Fo`"$OutDir\\`" /Fe`"$exe`" /link setupapi.lib"
 cmd /c $cmd
 if ($LASTEXITCODE -ne 0) { throw "smcsensor build failed: $LASTEXITCODE" }
-Get-FileHash -Algorithm SHA256 $exe | Format-Table Hash, Path -AutoSize
+# PWR11 add-path gate tool (software devnode with an exact hardware-ID order).
+$gsrc = Join-Path $PSScriptRoot 'swdevgate.c'
+$gexe = Join-Path $OutDir 'swdevgate.exe'
+$gcmd = "`"$vcvars`" x64_arm64 >nul && cl /nologo /W4 /WX /O2 /MT /std:c11 `"$gsrc`" /Fo`"$OutDir\\`" /Fe`"$gexe`" /link cfgmgr32.lib"
+cmd /c $gcmd
+if ($LASTEXITCODE -ne 0) { throw "swdevgate build failed: $LASTEXITCODE" }
+Get-FileHash -Algorithm SHA256 $exe, $gexe | Format-Table Hash, Path -AutoSize

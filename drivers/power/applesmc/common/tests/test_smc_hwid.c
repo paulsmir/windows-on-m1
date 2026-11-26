@@ -81,8 +81,35 @@ static void test_malformed(void)
     CHECK(!smc_hwid_is_sensor(b, 16));
 }
 
+static void test_role(void)
+{
+    const char *sensor[] = { "ACPI\\VEN_APPL&DEV_0009", "ACPI\\APPL0009", "*APPL0009" };
+    const char *smc[] = { "ACPI\\VEN_APPL&DEV_0008", "ACPI\\APPL0008", "*APPL0008" };
+    const char *other[] = { "ACPI\\VEN_APPL&DEV_0099", "ACPI\\APPL0099", "*APPL0099" };
+    const char *both[] = { "ACPI\\APPL0008", "ACPI\\APPL0009" };
+    const char *smc_only_star[] = { "*APPL0008" };
+    smc_u16 hw[128], cid[64];
+    smc_u32 n, m;
+    n = multisz(hw, 128, sensor, 3);
+    CHECK(smc_hwid_role(hw, n, NULL, 0) == SMC_ROLE_SENSOR);
+    n = multisz(hw, 128, smc, 3);
+    CHECK(smc_hwid_role(hw, n, NULL, 0) == SMC_ROLE_SMC);
+    n = multisz(hw, 128, other, 3);
+    CHECK(smc_hwid_role(hw, n, NULL, 0) == SMC_ROLE_NONE);   /* fail closed, never the SMC role */
+    n = multisz(hw, 128, both, 2);
+    CHECK(smc_hwid_role(hw, n, NULL, 0) == SMC_ROLE_NONE);   /* ambiguous: fail closed */
+    CHECK(smc_hwid_role(NULL, 0, NULL, 0) == SMC_ROLE_NONE);
+    /* compatible IDs decide only when the hardware IDs name neither role */
+    n = multisz(hw, 128, other, 3);
+    m = multisz(cid, 64, smc_only_star, 1);
+    CHECK(smc_hwid_role(hw, n, cid, m) == SMC_ROLE_SMC);
+    n = multisz(hw, 128, sensor, 3);
+    CHECK(smc_hwid_role(hw, n, cid, m) == SMC_ROLE_SENSOR);  /* hardware IDs win */
+}
+
 int main(void)
 {
+    test_role();
     test_real_order();
     test_each_form_alone();
     test_near_misses();
