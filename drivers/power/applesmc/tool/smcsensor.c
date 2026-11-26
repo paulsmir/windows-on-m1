@@ -458,6 +458,7 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
     FILE *f = fopen(path, "a");
     unsigned int tick, i;
     APPLESMC_KEY_RESPONSE r;
+    memset(&r, 0, sizeof(r));
     if (!f)
         return fprintf(stderr, "cannot write %s\n", path), 2;
     if (ftell(f) == 0)
