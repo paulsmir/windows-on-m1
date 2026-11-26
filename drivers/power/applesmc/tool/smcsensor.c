@@ -205,6 +205,21 @@ static void sensor_log_line(const char *utc, double t_s, const struct sensor_spe
     snprintf(buf, n, "%s,%.3f,%s,%s,%s,%s,%s", utc, t_s, s->name, value, hex, type, status);
 }
 
+/* The one-line cause for a failed open or IOCTL (Win32 codes, spelled out for the host test).
+ * Printed on stdout and stderr: a scheduled task often keeps only one of them. */
+static void sensor_error_text(const char *what, unsigned long e, char *buf, size_t n)
+{
+    if (e == 5ul) /* ERROR_ACCESS_DENIED */
+        snprintf(buf, n, "smcsensor: ERROR %s: access denied; the key path needs an elevated "
+                         "administrator token (a scheduled task: run as SYSTEM or with highest "
+                         "privileges)", what);
+    else if (e == 50ul) /* ERROR_NOT_SUPPORTED */
+        snprintf(buf, n, "smcsensor: ERROR %s: key path off (device value SmcKeyAccess is not 1)",
+                 what);
+    else
+        snprintf(buf, n, "smcsensor: ERROR %s: Win32 error %lu", what, e);
+}
+
 #ifdef SMCSENSOR_HOST_TEST
 /* ---------------- host tests (no Win32) ---------------- */
 static int failures;
@@ -269,6 +284,14 @@ int main(void)
     r.Result = 0x84;
     sensor_log_line("t", 2.5, &s, &r, buf, sizeof(buf));
     CHECK(strcmp(buf, "t,2.500,Tg05,,,raw,smc-error:0x84") == 0);
+
+    sensor_error_text("read", 5ul, buf, sizeof(buf));
+    CHECK(strstr(buf, "ERROR read: access denied") && strstr(buf, "elevated") &&
+          strstr(buf, "SYSTEM"));
+    sensor_error_text("count", 50ul, buf, sizeof(buf));
+    CHECK(strstr(buf, "ERROR count: key path off") && strstr(buf, "SmcKeyAccess"));
+    sensor_error_text("open", 2ul, buf, sizeof(buf));
+    CHECK(strcmp(buf, "smcsensor: ERROR open: Win32 error 2") == 0);
 
     if (failures) {
         fprintf(stderr, "test_smcsensor: %d failure(s)\n", failures);
@@ -360,12 +383,11 @@ static void sensor_utc(char *buf, size_t n)
 
 static int sensor_fail(const char *what, DWORD e)
 {
-    if (e == ERROR_ACCESS_DENIED)
-        fprintf(stderr, "%s: access denied (run elevated)\n", what);
-    else if (e == ERROR_NOT_SUPPORTED)
-        fprintf(stderr, "%s: key path off (device value SmcKeyAccess is not 1)\n", what);
-    else
-        fprintf(stderr, "%s: Win32 error %lu\n", what, (unsigned long)e);
+    char line[256];
+    sensor_error_text(what, (unsigned long)e, line, sizeof(line));
+    printf("%s\n", line);
+    fflush(stdout);
+    fprintf(stderr, "%s\n", line);
     return 2;
 }
 
@@ -385,7 +407,8 @@ static int sensor_census(HANDLE h, const char *path, unsigned int rate)
     if (!f)
         return fprintf(stderr, "cannot write %s\n", path), 2;
     fprintf(f, "index,key,size,raw_hex,type,value,status,shared_buffer\n");
-    printf("census: %u keys, %u commands/s\n", count, rate);
+    /* One name per key at `rate`, plus 1..3 reads per sensor key: plan the timeout above this. */
+    printf("census: %u keys, %u commands/s, at least %u s\n", count, rate, count / rate + 1u);
     for (i = 0; i < count; i++) {
         char name[5], hex[80], value[40], status[40], type[5];
         unsigned int key, size, found = 0;
@@ -455,10 +478,16 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
                       unsigned int n)
 {
     LARGE_INTEGER freq, t0, now;
-    FILE *f = fopen(path, "a");
+    FILE *f;
     unsigned int tick, i;
     APPLESMC_KEY_RESPONSE r;
+    DWORD e0;
     memset(&r, 0, sizeof(r));
+    /* Access check before the CSV is touched (the count is cached: at most one #KEY read). */
+    e0 = sensor_ioctl(h, APPLESMC_KOP_COUNT, 0, 0, 0, 0, &r);
+    if (e0)
+        return sensor_fail("count", e0);
+    f = fopen(path, "a");
     if (!f)
         return fprintf(stderr, "cannot write %s\n", path), 2;
     if (ftell(f) == 0)
