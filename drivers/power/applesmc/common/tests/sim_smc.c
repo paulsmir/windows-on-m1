@@ -107,6 +107,16 @@ static void smc_cmd(struct sim_smc *s, smc_u64 m)
         sh[5] = k->flags;
         reply(s, id, 0, 6, 0);
         return;
+    case SMC_MSG_GET_KEY_BY_INDEX:
+        /* the name comes back inline, byte-swapped (m1n1 smc.py get_key_by_index) */
+        if (arg >= s->nkeys) {
+            reply(s, id, 0x84, 0, 0);
+            return;
+        }
+        k = &s->keys[arg];
+        reply(s, id, 0, 4, ((k->key & 0xffu) << 24) | ((k->key & 0xff00u) << 8) |
+                               ((k->key >> 8) & 0xff00u) | (k->key >> 24));
+        return;
     case SMC_MSG_WRITE_KEY:
     case SMC_MSG_RW_KEY:
         k = find(s, arg);

@@ -125,6 +125,7 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
      * boot and this start. A start that dies before D0Entry's result leaves "started, no
      * result", never the previous start's success. */
     AppleSmcBeginStartReceipt(ctx);
+    AppleSmcKeyPathReset(ctx); /* PWR10: counters only, no SMC message */
 
     for (i = 0; i < WdfCmResourceListGetCount(Translated); i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(Translated, i);
@@ -674,7 +675,16 @@ NTSTATUS AppleSmcWdmDeviceControl(WDFDEVICE Device, PIRP Irp)
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
     NTSTATUS status = STATUS_NOT_SUPPORTED;
 
-    if (stack->Parameters.DeviceIoControl.IoControlCode != IOCTL_APPLESMC_TELEMETRY) {
+    if (stack->Parameters.DeviceIoControl.IoControlCode == IOCTL_APPLESMC_KEY) {
+        /* PWR10: checked here, in the caller's context, before the framework queues it. */
+        status = AppleSmcKeyPreprocess(ctx, Irp);
+        if (!NT_SUCCESS(status)) {
+            Irp->IoStatus.Status = status;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return status;
+        }
+    } else if (stack->Parameters.DeviceIoControl.IoControlCode != IOCTL_APPLESMC_TELEMETRY) {
         WdfWaitLockAcquire(ctx->ClassLock, NULL);
         if (ctx->ClassHandle)
             status = BatteryClassIoctl(ctx->ClassHandle, Irp);
@@ -742,6 +752,12 @@ VOID AppleSmcEvtIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request, size_t Outpu
             WdfRequestComplete(Request, status);
         }
         UNREFERENCED_PARAMETER(OutputLength);
+        return;
+    }
+
+    if (IoControlCode == IOCTL_APPLESMC_KEY) {
+        UNREFERENCED_PARAMETER(OutputLength);
+        AppleSmcKeyIoctl(ctx, Request);
         return;
     }
 

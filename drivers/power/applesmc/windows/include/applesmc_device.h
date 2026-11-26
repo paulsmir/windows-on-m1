@@ -14,6 +14,7 @@
 #include "smc_client.h"
 #include "smc_ring.h"
 #include "smc_buttons.h"
+#include "smc_keys.h"
 #include "applesmc_ioctl.h"
 
 #define APPLESMC_POOL_TAG 'cmSA'
@@ -97,6 +98,11 @@ typedef struct _APPLESMC_DEVICE {
     ULONG ButtonReadErrors;
     ULONG LidReported, PwrReported;
     WDFQUEUE LidWaitQueue, PwrWaitQueue;
+
+    /* PWR10: read-only key path for the sensor tool (IOCTL_APPLESMC_KEY). Guarded by Lock;
+     * re-initialised at every PrepareHardware, so a timeout disables it for one start only. */
+    struct smc_keypath KeyPath;
+    ULONG KeyAccess;           /* SmcKeyAccess as read at the last key request */
 } APPLESMC_DEVICE, *PAPPLESMC_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLESMC_DEVICE, AppleSmcGetDevice)
@@ -131,6 +137,12 @@ _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcButtonsCreate(_Inout_ PWDFDEVICE
                                                               _Out_ PBOOLEAN Enabled);
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcButtonsCreateObjects(_Inout_ PAPPLESMC_DEVICE Ctx);
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsSetInterfaces(_Inout_ PAPPLESMC_DEVICE Ctx);
+
+/* keys.c (PWR10) */
+/* Caller context (WDM preprocess): elevated administrator and SmcKeyAccess=1, else an error. */
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcKeyPreprocess(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ PIRP Irp);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcKeyIoctl(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ WDFREQUEST Request);
+void AppleSmcKeyPathReset(_Inout_ PAPPLESMC_DEVICE Ctx);
 
 /* platform.c */
 void AppleSmcPlatformInit(_In_ PAPPLESMC_DEVICE Ctx, _Out_ struct smc_platform *Platform);

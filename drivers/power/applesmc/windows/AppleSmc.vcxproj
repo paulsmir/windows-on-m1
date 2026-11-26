@@ -40,6 +40,7 @@
     <ClCompile Include="src\platform.c" />
     <ClCompile Include="src\battery.c" />
     <ClCompile Include="src\events.c" />
+    <ClCompile Include="src\keys.c" />
     <ClCompile Include="..\common\smc_proto.c" />
     <ClCompile Include="..\common\smc_value.c" />
     <ClCompile Include="..\common\smc_battery.c" />
@@ -48,6 +49,7 @@
     <ClCompile Include="..\common\smc_client.c" />
     <ClCompile Include="..\common\smc_ring.c" />
     <ClCompile Include="..\common\smc_buttons.c" />
+    <ClCompile Include="..\common\smc_keys.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\applesmc_device.h" />

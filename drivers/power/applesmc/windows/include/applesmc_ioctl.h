@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 9u
+#define APPLESMC_TELEMETRY_VERSION 10u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -63,6 +63,14 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int BootId;         /* KUSER_SHARED_DATA.BootId: the OS loader's boot sequence number */
     unsigned int CapacityPermille; /* Capacity * 1000 / FullCapacity, truncated (0xffffffff unknown) */
     unsigned int SinceBootMs;    /* time since boot at this start (interrupt time), ms */
+    /* v10 (0.1.0.16, PWR10): read-only key path for the sensor tool, counted since this start */
+    unsigned int KeyAccess;      /* device value SmcKeyAccess at the last key request (1 = on) */
+    unsigned int KeyRequests;    /* IOCTL_APPLESMC_KEY requests that reached the key path */
+    unsigned int KeyCommands;    /* SMC commands they sent (also counted in SentSmc) */
+    unsigned int KeyRefused;     /* refused without an SMC command (rate cap, policy, size) */
+    unsigned int KeyTimeouts;    /* key-path command timeouts (the first one disables the path) */
+    unsigned int KeyDisabled;    /* 1: key path disabled for this start after a timeout */
+    unsigned int KeyErrors;      /* SMC error answers on the key path (not in Errors) */
 } APPLESMC_TELEMETRY;
 
 /* PWR-B0: device key SmcStartMode (DWORD). Absent or 1 = standing: live attach ONLY by
@@ -110,5 +118,55 @@ typedef struct _APPLESMC_START_RECEIPT {
 #define FILE_DEVICE_APPLESMC 0x8a53u
 #define IOCTL_APPLESMC_TELEMETRY \
     CTL_CODE(FILE_DEVICE_APPLESMC, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+/*
+ * PWR10: read-only SMC key access for a diagnostic tool (GPU thermal step 0).
+ *
+ * WINDOWS CONTRACT: METHOD_BUFFERED on the battery device interface; the caller must be an
+ * elevated administrator (user-mode requests from any other token: STATUS_ACCESS_DENIED), and
+ * the device value SmcKeyAccess (DWORD, Device Parameters, admin-writable only) must be 1,
+ * read at every request (absent/0: STATUS_NOT_SUPPORTED, no SMC message). A well-formed request
+ * completes STATUS_SUCCESS; Refusal says whether the SMC was asked (APPLESMC_KR_*).
+ * SMC CONTRACT: only READ_KEY, GET_KEY_INFO and GET_KEY_BY_INDEX can be sent (the client's
+ * command allow-list); reads only of T/P/V/I/B keys and "#KEY"; at most 25 SMC commands per
+ * second for the whole key path; one timeout disables the path until the next device start.
+ * Op/Refusal/TypeSource values equal enum smc_kop / smc_krefusal / smc_type_source (smc_keys.h).
+ */
+#define APPLESMC_KEY_VERSION 1u
+#define APPLESMC_KOP_COUNT 1u
+#define APPLESMC_KOP_BY_INDEX 2u
+#define APPLESMC_KOP_INFO 3u
+#define APPLESMC_KOP_READ 4u
+
+typedef struct _APPLESMC_KEY_REQUEST {
+    unsigned int Version;   /* APPLESMC_KEY_VERSION */
+    unsigned int Op;        /* APPLESMC_KOP_* */
+    unsigned int Index;     /* BY_INDEX */
+    unsigned int Key;       /* INFO / READ: FourCC, first character in the top byte ("Tg05") */
+    unsigned int Size;      /* READ: bytes (1..4 without a shared buffer, 1..32 with one) */
+    unsigned int TypeHint;  /* READ: FourCC to decode with when no key info exists (0: none) */
+} APPLESMC_KEY_REQUEST;
+
+typedef struct _APPLESMC_KEY_RESPONSE {
+    unsigned int Version, Op;
+    unsigned int Refusal;    /* 0 ok, 7 SMC error (Status/Result), others: nothing was sent */
+    unsigned int Status;     /* enum smc_status of the SMC command */
+    unsigned int Result;     /* SMC result byte (0x84: no such key) */
+    unsigned int Count;      /* COUNT */
+    unsigned int Key;        /* key read / described / found at Index */
+    unsigned int Index;
+    unsigned int Size;       /* INFO: declared size; READ: bytes in Data */
+    unsigned int Type;       /* FourCC used: key info, or the hint */
+    unsigned int TypeSource; /* 0 none, 1 key info, 2 hint */
+    unsigned int Flags;      /* key-info flags: 0x80 read, 0x40 write, 0x10 function */
+    unsigned int Decoded;    /* 1: Milli is valid */
+    unsigned int SharedBuffer; /* 1: the session has a shared buffer (key info, reads > 4 bytes) */
+    long long Milli;         /* value * 1000 in the key's unit (degC, W, V, A) */
+    unsigned char Data[32];  /* raw bytes as the SMC returned them (little-endian) */
+    unsigned int Requests, Commands, Refused, Timeouts, Disabled, Errors; /* key-path counters */
+} APPLESMC_KEY_RESPONSE;
+
+#define IOCTL_APPLESMC_KEY \
+    CTL_CODE(FILE_DEVICE_APPLESMC, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 #endif

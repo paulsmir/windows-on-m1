@@ -467,5 +467,77 @@ class HostCore(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+class KeyPathPwr10(unittest.TestCase):
+    """PWR10 (GPU thermal step 0): a read-only key path for a user-mode sensor tool."""
+
+    def setUp(self):
+        strip = lambda t: re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+        self.keys_c = strip((DRV / "common/smc_keys.c").read_text())
+        self.win = strip((DRV / "windows/src/keys.c").read_text())
+        self.drv = strip((DRV / "windows/src/driver.c").read_text())
+        self.ioctl = (DRV / "windows/include/applesmc_ioctl.h").read_text()
+        self.tool = strip((DRV / "tool/smcsensor.c").read_text())
+
+    def test_no_write_reachable(self):
+        client = (DRV / "common/smc_client.c").read_text()
+        allowed = client[client.index("static int command_allowed("):]
+        allowed = allowed[:allowed.index("\n}\n")]
+        self.assertNotIn("WRITE", allowed)
+        self.assertNotIn("RW_KEY", allowed)
+        for src in (self.keys_c, self.win, self.tool):
+            for bad in ("smc_msg_write", "smc_msg_rw", "WRITE_KEY", "smc_client_write"):
+                self.assertNotIn(bad, src)
+
+    def test_ioctl_shape_and_gates(self):
+        self.assertRegex(self.ioctl, r"IOCTL_APPLESMC_KEY \\\s*CTL_CODE\(FILE_DEVICE_APPLESMC, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS\)")
+        for needle in ("SeTokenIsAdmin(", "Irp->RequestorMode == UserMode", 'L"SmcKeyAccess"',
+                       "return Ctx->KeyAccess == 1u ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;",
+                       "C_ASSERT(sizeof(APPLESMC_KEY_RESPONSE) == 120);", "WdfWaitLockAcquire(Ctx->Lock, NULL);"):
+            self.assertIn(needle, self.win)
+        # checked in the caller's context before the queue, and never handed to battc
+        pre = self.drv[self.drv.index("NTSTATUS AppleSmcWdmDeviceControl("):]
+        pre = pre[:pre.index("\n}\n")]
+        self.assertLess(pre.index("IOCTL_APPLESMC_KEY"), pre.index("BatteryClassIoctl"))
+        self.assertIn("AppleSmcKeyPreprocess(ctx, Irp)", pre)
+        inf = (DRV / "windows/AppleSmc.inf").read_text()
+        self.assertNotIn("SmcKeyAccess", inf)  # off by default; an admin turns it on
+
+    def test_read_classes_and_rate(self):
+        self.assertIn("cls == 'T' || cls == 'P' || cls == 'V' || cls == 'I' || cls == 'B'", self.keys_c)
+        hdr = (DRV / "common/smc_keys.h").read_text()
+        self.assertIn("#define SMC_KEY_RATE_PER_S 25u", hdr)
+        self.assertIn("kp->disabled = 1;", self.keys_c)
+        self.assertIn("c->stats.errors = err0;", self.keys_c)  # battery Errors gate unchanged
+
+    def test_start_path_untouched(self):
+        prep = self.drv[self.drv.index("NTSTATUS AppleSmcEvtPrepareHardware("):]
+        prep = prep[:prep.index("\n}\n")]
+        self.assertIn("AppleSmcKeyPathReset(ctx);", prep)
+        for fn in ("NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE", "NTSTATUS AppleSmcEvtD0Exit(",
+                   "NTSTATUS AppleSmcEvtReleaseHardware("):
+            body = self.drv[self.drv.index(fn):]
+            body = body[:body.index("\n}\n")]
+            self.assertNotIn("KeyPath", body)
+            self.assertNotIn("smc_keypath", body)
+
+    def test_tool_rates(self):
+        self.assertIn("#define SENSOR_MAX_KEYS 16", self.tool)
+        self.assertIn("#define SENSOR_CENSUS_MAX_RATE 25u", self.tool)
+        self.assertIn("LONGLONG due = t0.QuadPart + (LONGLONG)tick * freq.QuadPart;", self.tool)
+        self.assertNotIn("CreateFileW(det->DevicePath, GENERIC_WRITE", self.tool)
+
+    def test_tool_host_helpers(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "t"
+            b = subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                                "-fsanitize=address,undefined", "-DSMCSENSOR_HOST_TEST",
+                                str(DRV / "tool/smcsensor.c"), "-o", str(exe)],
+                               capture_output=True, text=True)
+            self.assertEqual(b.returncode, 0, b.stderr)
+            r = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("test_smcsensor: OK", r.stdout)
+
 if __name__ == "__main__":
     unittest.main()

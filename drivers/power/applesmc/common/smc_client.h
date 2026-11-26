@@ -121,6 +121,8 @@ SMC_INLINE int smc_client_is_live(const struct smc_client *c) { return (c->rtk.f
 enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, smc_u32 size);
 enum smc_status smc_client_key_info(struct smc_client *c, smc_key key, struct smc_key_info *info);
 enum smc_status smc_client_key_count(struct smc_client *c, smc_u32 *count);
+/* GET_KEY_BY_INDEX: the name comes back inline, so it works in live mode too. */
+enum smc_status smc_client_key_by_index(struct smc_client *c, smc_u32 index, smc_key *key);
 /* Drain pending mailbox messages (system endpoints, notifications). */
 void smc_client_service(struct smc_client *c, smc_u32 budget);
 int smc_client_pop_event(struct smc_client *c, smc_u32 *id);

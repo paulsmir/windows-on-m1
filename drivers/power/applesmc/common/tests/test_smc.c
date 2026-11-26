@@ -8,6 +8,7 @@
 #include "../smc_client.h"
 #include "../smc_ring.h"
 #include "../smc_buttons.h"
+#include "../smc_keys.h"
 #include "sim_smc.h"
 #include <math.h>
 #include <stdio.h>
@@ -1589,6 +1590,200 @@ static void test_capacity_permille(void)
     CHECK(smc_battery_permille(&v) == 1000u);
 }
 
+/* PWR10: typed decode for the key tool (value * 1000, integer only: no FPU in the kernel). */
+static void test_key_decode(void)
+{
+    smc_u8 b[8];
+    smc_s64 m = 0;
+    smc_u32 bits = 0x42c50000u; /* 98.5f */
+    memcpy(b, &bits, 4);
+    CHECK(smc_decode_milli(SMC_TYPE_FLT, b, 4, &m) == SMC_OK && m == 98500);
+    bits = 0xc0500000u; /* -3.25f */
+    memcpy(b, &bits, 4);
+    CHECK(smc_decode_milli(SMC_TYPE_FLT, b, 4, &m) == SMC_OK && m == -3250);
+    bits = 0x7fc00000u; /* NaN */
+    memcpy(b, &bits, 4);
+    CHECK(smc_decode_milli(SMC_TYPE_FLT, b, 4, &m) == SMC_E_INVAL);
+    CHECK(smc_decode_milli(SMC_TYPE_FLT, b, 2, &m) == SMC_E_SIZE);
+    { smc_u64 v = 0x18000ull; memcpy(b, &v, 8); } /* ioft 48.16: 1.5 */
+    CHECK(smc_decode_milli(SMC_TYPE_IOFT, b, 8, &m) == SMC_OK && m == 1500);
+    b[0] = 0x80; b[1] = 0x62; /* sp78 98.5 = 0x6280, little-endian like every other type here */
+    CHECK(smc_decode_milli(SMC_TYPE_SP78, b, 2, &m) == SMC_OK && m == 98500);
+    b[0] = 0x80; b[1] = 0xfe; /* sp78 -1.5 */
+    CHECK(smc_decode_milli(SMC_TYPE_SP78, b, 2, &m) == SMC_OK && m == -1500);
+    b[0] = 0x2c; b[1] = 0x01; /* ui16 300 */
+    CHECK(smc_decode_milli(SMC_TYPE_UI16, b, 2, &m) == SMC_OK && m == 300000);
+    b[0] = 0xfe; b[1] = 0xff; /* si16 -2 */
+    CHECK(smc_decode_milli(SMC_TYPE_SI16, b, 2, &m) == SMC_OK && m == -2000);
+    b[0] = 1;
+    CHECK(smc_decode_milli(SMC_TYPE_FLAG, b, 1, &m) == SMC_OK && m == 1000);
+    memset(b, 0xff, 8); /* ui64 max saturates */
+    CHECK(smc_decode_milli(SMC_TYPE_UI64, b, 8, &m) == SMC_OK && m == INT64_MAX);
+    CHECK(smc_decode_milli(SMC_TYPE_CH8, b, 4, &m) == SMC_E_INVAL);
+    CHECK(smc_decode_milli(SMC_TYPE_HEX, b, 4, &m) == SMC_E_INVAL);
+    CHECK(smc_decode_milli(0, b, 4, &m) == SMC_E_INVAL);
+}
+
+static void test_key_read_allowlist(void)
+{
+    static const char *yes[] = { "Tg05", "Tp09", "TB0T", "PSTR", "PHPC", "VD0R", "ID0R",
+                                 "B0AT", "#KEY" };
+    static const char *no[] = { "MBSE", "NTAP", "CH0B", "CHWA", "F0Ac", "RGEN", "tp09", "#KEZ" };
+    smc_u32 i;
+    for (i = 0; i < sizeof(yes) / sizeof(yes[0]); i++)
+        CHECK(smc_key_read_allowed(smc_key_from_str(yes[i])));
+    for (i = 0; i < sizeof(no) / sizeof(no[0]); i++)
+        CHECK(!smc_key_read_allowed(smc_key_from_str(no[i])));
+}
+
+static void test_key_rate(void)
+{
+    struct smc_keypath kp;
+    smc_u32 i, ok = 0;
+    smc_keypath_init(&kp, 1000);
+    for (i = 0; i < 30; i++)
+        ok += (smc_u32)smc_keypath_take(&kp, 1000, 1);
+    CHECK(ok == SMC_KEY_RATE_PER_S);
+    CHECK(!smc_keypath_take(&kp, 1000 + 39999, 1));  /* < 1/25 s later: nothing yet */
+    CHECK(smc_keypath_take(&kp, 1000 + 40000, 1));   /* one token after 40 ms */
+    CHECK(!smc_keypath_take(&kp, 1000 + 40000, 1));
+    for (ok = 0, i = 0; i < 60; i++)                 /* refill caps at the burst */
+        ok += (smc_u32)smc_keypath_take(&kp, 1000 + 10000000, 1);
+    CHECK(ok == SMC_KEY_RATE_PER_S);
+    CHECK(smc_keypath_take(&kp, 5, 0));              /* free requests; a clock step back is safe */
+}
+
+static struct smc_key_resp key_do(struct smc_keypath *kp, struct smc_client *c, smc_u64 t,
+                                  smc_u32 op, smc_u32 index, const char *key, smc_u32 size,
+                                  smc_u32 hint)
+{
+    struct smc_key_req q;
+    struct smc_key_resp r;
+    memset(&q, 0, sizeof(q));
+    q.op = op;
+    q.index = index;
+    q.key = key ? smc_key_from_str(key) : 0;
+    q.size = size;
+    q.type_hint = hint;
+    smc_keypath_do(kp, c, t, &q, &r);
+    return r;
+}
+
+static void sensor_keys(struct sim_smc *s)
+{
+    smc_u32 tg = 0x42c50000u, pw = 0x41200000u; /* 98.5 degC, 10.0 W */
+    smc_u32 mbse = 0;
+    smc_u64 io = 0x18000ull;
+    sim_add_key(s, "Tg05", "flt ", 4, SMC_KEYFLAG_READ, &tg);
+    sim_add_key(s, "PSTR", "flt ", 4, SMC_KEYFLAG_READ, &pw);
+    sim_add_key(s, "TIOF", "ioft", 8, SMC_KEYFLAG_READ, &io);
+    sim_add_key(s, "MBSE", "ui32", 4, SMC_KEYFLAG_READ | SMC_KEYFLAG_WRITE, &mbse);
+}
+
+/* Live mode (standing profile): names and <= 4-byte reads; no key info; never a write. */
+static void test_key_path_live(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_keypath kp;
+    struct smc_key_resp r;
+    enum smc_bringup path;
+    smc_u32 cmds, i, tg_index = 0;
+    char name[5];
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    sensor_keys(&s);
+    for (i = 0; i < s.nkeys; i++)
+        if (s.keys[i].key == smc_key_from_str("Tg05"))
+            tg_index = i;
+    CHECK(smc_client_bring_up(&c, 0, 500000, 1000000, &path) == SMC_OK && path == SMC_BU_LIVE);
+    smc_keypath_init(&kp, s.now);
+    cmds = c.stats.commands;
+    r = key_do(&kp, &c, s.now, SMC_KOP_COUNT, 0, 0, 0, 0);
+    CHECK(r.refusal == SMC_KR_OK && r.count == 1280u && c.stats.commands == cmds); /* cached */
+    r = key_do(&kp, &c, s.now, SMC_KOP_BY_INDEX, tg_index, 0, 0, 0);
+    smc_key_to_str(r.key, name);
+    CHECK(r.refusal == SMC_KR_OK && strcmp(name, "Tg05") == 0);
+    r = key_do(&kp, &c, s.now, SMC_KOP_BY_INDEX, 1280u, 0, 0, 0);
+    CHECK(r.refusal == SMC_KR_RANGE);
+    cmds = c.stats.commands;
+    r = key_do(&kp, &c, s.now, SMC_KOP_INFO, 0, "Tg05", 0, 0);
+    CHECK(r.refusal == SMC_KR_NO_SHMEM && c.stats.commands == cmds); /* nothing sent */
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_FLT);
+    CHECK(r.refusal == SMC_KR_OK && r.size == 4 && r.decoded && r.milli == 98500);
+    CHECK(r.type == SMC_TYPE_FLT && r.type_source == SMC_TS_HINT);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "PSTR", 4, 0);       /* no hint: raw only */
+    CHECK(r.refusal == SMC_KR_OK && !r.decoded && r.type_source == SMC_TS_NONE);
+    CHECK(r.data[3] == 0x41 && r.data[2] == 0x20);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 2, 0);       /* wrong size */
+    CHECK(r.refusal == SMC_KR_SMC && r.result == 0x85);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tz99", 4, 0);       /* absent */
+    CHECK(r.refusal == SMC_KR_SMC && r.result == 0x84);
+    cmds = c.stats.commands;
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "MBSE", 4, 0);
+    CHECK(r.refusal == SMC_KR_NOT_ALLOWED && c.stats.commands == cmds);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "TIOF", 8, SMC_TYPE_IOFT);
+    CHECK(r.refusal == SMC_KR_BAD_SIZE && c.stats.commands == cmds);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 0, 0);
+    CHECK(r.refusal == SMC_KR_BAD_SIZE);
+    r = key_do(&kp, &c, s.now, 99, 0, 0, 0, 0);
+    CHECK(r.refusal == SMC_KR_BAD_OP);
+    for (i = 0; i < s.nlog; i++) /* only SMC-endpoint reads, names, never a write */
+        CHECK(s.log[i].ep == SMC_ENDPOINT && (smc_msg_cmd(s.log[i].msg) == SMC_MSG_READ_KEY ||
+                                             smc_msg_cmd(s.log[i].msg) == SMC_MSG_GET_KEY_BY_INDEX));
+    CHECK(no_writes(&s) && c.stats.sent_mgmt == 0);
+    CHECK(kp.timeouts == 0 && !kp.disabled && kp.smc_errors == 2 && c.stats.errors == 0);
+    /* the rate cap refuses without sending */
+    smc_keypath_init(&kp, s.now);
+    for (i = 0; i < SMC_KEY_RATE_PER_S; i++)
+        CHECK(key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, 0).refusal == SMC_KR_OK);
+    cmds = c.stats.commands;
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, 0);
+    CHECK(r.refusal == SMC_KR_RATE && c.stats.commands == cmds && kp.refused == 1);
+    /* one timeout disables the key path; the battery session survives (limit is 3) */
+    smc_keypath_init(&kp, s.now);
+    s.mute = 1;
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, 0);
+    CHECK(r.refusal == SMC_KR_SMC && kp.timeouts == 1 && kp.disabled);
+    s.mute = 0;
+    cmds = c.stats.commands;
+    r = key_do(&kp, &c, s.now + 10000000, SMC_KOP_READ, 0, "Tg05", 4, 0);
+    CHECK(r.refusal == SMC_KR_DISABLED && c.stats.commands == cmds);
+    CHECK(c.rtk.phase == RTK_READY);
+    {
+        struct smc_battery_raw raw;
+        CHECK(smc_client_probe_battery(&c) == SMC_OK);
+        CHECK(smc_client_poll_battery(&c, &raw) == SMC_OK);
+    }
+}
+
+/* Shared buffer (woken session, or a future m1n1 hand-over): key info gives the real type. */
+static void test_key_path_shmem(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    struct smc_keypath kp;
+    struct smc_key_resp r;
+    enum smc_bringup path;
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    sensor_keys(&s);
+    s.require_wake = 1;
+    CHECK(smc_client_bring_up(&c, 1, 500000, 1000000, &path) == SMC_OK && path == SMC_BU_WOKEN);
+    smc_keypath_init(&kp, s.now);
+    r = key_do(&kp, &c, s.now, SMC_KOP_INFO, 0, "Tg05", 0, 0);
+    CHECK(r.refusal == SMC_KR_OK && r.type == SMC_TYPE_FLT && r.size == 4 &&
+          r.flags == SMC_KEYFLAG_READ && r.type_source == SMC_TS_KEY_INFO);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_UI32); /* info wins */
+    CHECK(r.refusal == SMC_KR_OK && r.decoded && r.milli == 98500 &&
+          r.type_source == SMC_TS_KEY_INFO);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "TIOF", 8, 0);
+    CHECK(r.refusal == SMC_KR_OK && r.size == 8 && r.decoded && r.milli == 1500);
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "TIOF", 33, 0);
+    CHECK(r.refusal == SMC_KR_BAD_SIZE);
+    CHECK(no_writes(&s));
+}
+
 int main(void)
 {
     test_keys();
@@ -1626,6 +1821,11 @@ int main(void)
     test_live_unique_id();
     test_boot_identity();
     test_capacity_permille();
+    test_key_decode();
+    test_key_read_allowlist();
+    test_key_rate();
+    test_key_path_live();
+    test_key_path_shmem();
     if (failures) {
         fprintf(stderr, "test_smc: %d failure(s)\n", failures);
         return 1;

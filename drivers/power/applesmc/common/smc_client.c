@@ -381,6 +381,31 @@ enum smc_status smc_client_key_count(struct smc_client *c, smc_u32 *count)
     return st;
 }
 
+enum smc_status smc_client_key_by_index(struct smc_client *c, smc_u32 index, smc_key *key)
+{
+    smc_u8 id;
+    smc_u64 reply;
+    struct smc_reply r;
+    enum smc_status st;
+    if (!key)
+        return SMC_E_INVAL;
+    if (!alloc_id(c, &id))
+        return SMC_E_ID;
+    st = command(c, smc_msg_key_by_index(id, index), id, &reply);
+    if (st == SMC_OK) {
+        smc_reply_decode(reply, &r);
+        if (r.result) {
+            c->last_result = r.result;
+            st = SMC_E_RESULT;
+        } else {
+            *key = smc_key_from_index_reply(r.value);
+        }
+    }
+    if (st != SMC_OK)
+        c->stats.errors++;
+    return st;
+}
+
 /* AP QUIESCED then IOP QUIESCED, `ack_us` for each ack (Asahi apple_rtkit_quiesce: 1 s per
  * ack, rtkit.c:896-918). Only a session this AP woke (live mode: never); allowed from READY and
  * from a non-crash fault while RTKit runs (wake review D1). */

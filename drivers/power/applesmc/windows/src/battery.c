@@ -494,6 +494,13 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->BootId = Ctx->BootId;
     T->SinceBootMs = Ctx->SinceBootMs;
     T->CapacityPermille = Ctx->ViewValid ? smc_battery_permille(&Ctx->View) : 0xffffffffu;
+    T->KeyAccess = Ctx->KeyAccess;
+    T->KeyRequests = Ctx->KeyPath.requests;
+    T->KeyCommands = Ctx->KeyPath.commands;
+    T->KeyRefused = Ctx->KeyPath.refused;
+    T->KeyTimeouts = Ctx->KeyPath.timeouts;
+    T->KeyDisabled = Ctx->KeyPath.disabled ? 1u : 0u;
+    T->KeyErrors = Ctx->KeyPath.smc_errors;
 }
 
 _Use_decl_annotations_

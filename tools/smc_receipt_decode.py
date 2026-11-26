@@ -46,6 +46,7 @@ T_V6 = "SentMgmt SentSystem SentSmc WakeFallback".split()
 T_V7 = "ProbeMisses LastResult CapacityPct TelemetryWrites IdFallback".split()
 T_V8 = "BootTimeUnix StartCount".split()
 T_V9 = "BootId CapacityPermille SinceBootMs".split()
+T_V10 = "KeyAccess KeyRequests KeyCommands KeyRefused KeyTimeouts KeyDisabled KeyErrors".split()
 R_V1 = ("Magic Version StartCount Mode Path ClientStatus NtStatus DurationUs RtkPhase RtkFault "
         "RtkFlags Commands Timeouts KeysUsable BatteryUsable PrevQuiesce").split()
 R_V2 = ("WakeFallback SentMgmt SentSystem SentSmc PowerState Capacity FullCapacity "
@@ -103,6 +104,9 @@ def decode_telemetry(b):
         t.update(x)
     if v >= 9:
         x, off = _u32s(b, off, T_V9)
+        t.update(x)
+    if v >= 10:
+        x, off = _u32s(b, off, T_V10)
         t.update(x)
     return t
 
@@ -178,7 +182,9 @@ def b0_gate(vals, boot_id=None, start_count=None, device_status=None):
             ("WakeFallback 0", t.get("WakeFallback") == 0),
             ("capacity in mWh (not relative)", not t["PowerState"] & 0x40000000
              and t["DesignCapacity"] > 100 and t["FullCapacity"] > 100),
-            ("StartReceipt present", r is not None)]
+            ("StartReceipt present", r is not None),
+            ("KeyDisabled 0 (no key-path timeout, v10)", t.get("KeyDisabled", 0) == 0),
+            ("KeyTimeouts 0 (v10)", t.get("KeyTimeouts", 0) == 0)]
     if r is not None:
         need += [("receipt Path 1", r["Path"] == 1), ("receipt SentMgmt 0", r.get("SentMgmt") == 0),
                  ("receipt NtStatus 0", r["NtStatus"] == 0)]
@@ -282,6 +288,16 @@ def selftest():
     v9s = bytearray(v9)
     struct.pack_into("<I", v9s, 712, 5)  # SentSystem 5, SyslogAcks 0
     assert any(f.startswith("SentSystem = SyslogAcks") for f in b0_gate({"SmcTelemetry": bytes(v9s), "StartReceipt": bytes(r4)}, boot_id, 2, "Started")[0])
+    # v10: key-path counters decode; a key-path timeout fails the gate; key traffic alone does not
+    v10 = bytearray(v9)
+    struct.pack_into("<I", v10, 4, 10)
+    v10 += struct.pack("<7I", 1, 40, 38, 2, 0, 0, 5)
+    t10 = decode_telemetry(bytes(v10))
+    assert (t10["KeyRequests"], t10["KeyCommands"], t10["KeyErrors"]) == (40, 38, 5)
+    assert b0_gate({"SmcTelemetry": bytes(v10), "StartReceipt": bytes(r4)}, boot_id, 2, "Started")[0] == []
+    v10t = bytearray(v10)
+    struct.pack_into("<2I", v10t, len(v9) + 16, 1, 1)
+    assert "KeyDisabled 0 (no key-path timeout, v10)" in b0_gate({"SmcTelemetry": bytes(v10t), "StartReceipt": bytes(r4)}, boot_id, 2, "Started")[0]
     text = ("    SmcTelemetry    REG_BINARY    " + bytes(v6).hex().upper() + "\n"
             "    StartCount    REG_DWORD    0x2\n")
     assert parse_reg(text)["StartCount"] == 2
