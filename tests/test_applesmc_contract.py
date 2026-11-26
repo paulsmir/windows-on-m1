@@ -634,6 +634,14 @@ class ThermalSensorPwr11(unittest.TestCase):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
         self.assertIn("DriverVer=11/26/2026,0.1.0.18", inf)
 
+    def test_dsd_names_match_generator(self):
+        """Every _DSD property the sensor reads is emitted by the generator, and vice versa."""
+        read = set(re.findall(r'"(apple,sensor-[a-z-]+)"', self.sensor))
+        asl = (DRV / "acpi/J313AppleSmcThermalT0.asl.inc").read_text()
+        emitted = set(re.findall(r'"(apple,sensor-[a-z-]+)"', asl))
+        self.assertEqual(read, emitted)
+        self.assertEqual(asl.count('"APPL0009"'), 3)
+
     def test_role_selection_checks_every_hardware_id(self):
         """EXP2941: Windows lists ACPI\\VEN_APPL&DEV_0009 first; 0.1.0.17 compared only the
         first string and the sensors took the SMC role (Code 10, 0xC0000182)."""
