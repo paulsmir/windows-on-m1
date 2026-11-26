@@ -13,7 +13,10 @@
  *   off_time;
  * - tag 3 PowerOff {on_time: U64}: it powers off after being on for
  *   on_time;
- * - tag 0xb PowerState {..., poweroff u32 at +24}.
+ * - tag 0xb PowerState {..., poweroff u32 at +24};
+ * - tag 4 Utilization {timestamp U64, util1..util4 u32 at +12..+24}: the
+ *   last values and, per channel, how many messages carried a non-zero value
+ *   (B9: EXP2733 showed one channel at 0 under load).
  *
  * Wom1FwRx is only a histogram of the last 256 ring entries (and only with
  * JobDiagnostics), so it cannot give a rate. This counts every message the
@@ -27,20 +30,23 @@
  * gap (256 entries) loses messages and is counted in Overflows.
  *
  * Read-only: every load goes through ReadU32, and nothing is written. */
-#define APPLE_AGX_FW_POWER_COUNT_VERSION 1u
+#define APPLE_AGX_FW_POWER_COUNT_VERSION 2u
 #define APPLE_AGX_FW_POWER_TAG_ON 0x2u
 #define APPLE_AGX_FW_POWER_TAG_OFF 0x3u
 #define APPLE_AGX_FW_POWER_TAG_STATE 0xbu
+#define APPLE_AGX_FW_POWER_TAG_UTIL 0x4u
 
 typedef struct _APPLE_AGX_FW_POWER_COUNT {
   unsigned int Version, Bytes;
   unsigned long long Calls, Scanned, Failures, Overflows;
   unsigned long long PowerOn, PowerOff, PowerState, PowerStateOff;
   unsigned long long OffTimeSum, OnTimeSum, LastOffTime, LastOnTime;
+  unsigned long long Utilization;
+  unsigned int UtilLast[4], UtilNonzero[4];
 } APPLE_AGX_FW_POWER_COUNT;
 
 typedef char apple_agx_fw_power_count_size[
-    sizeof(APPLE_AGX_FW_POWER_COUNT) == 104u ? 1 : -1];
+    sizeof(APPLE_AGX_FW_POWER_COUNT) == 144u ? 1 : -1];
 
 static inline void AppleAgxFwPowerCountInit(APPLE_AGX_FW_POWER_COUNT *c) {
   unsigned char *b = (unsigned char *)c;
@@ -107,6 +113,17 @@ static inline unsigned int AppleAgxFwPowerCount(APPLE_AGX_FW_POWER_COUNT *c,
         ++c->PowerOn; c->OffTimeSum += t; c->LastOffTime = t;
       } else {
         ++c->PowerOff; c->OnTimeSum += t; c->LastOnTime = t;
+      }
+    } else if (tag == APPLE_AGX_FW_POWER_TAG_UTIL) {
+      unsigned int i, u = 0u;
+      ++c->Utilization;
+      for (i = 0u; i < 4u; ++i) {
+        if (!AppleAgxFwPowerRd(ReadU32, Context, StatsRing, at + 12u + 4u * i, &u)) {
+          ++c->Failures;
+          return 0u;
+        }
+        c->UtilLast[i] = u;
+        if (u) ++c->UtilNonzero[i];
       }
     } else if (tag == APPLE_AGX_FW_POWER_TAG_STATE) {
       ++c->PowerState;

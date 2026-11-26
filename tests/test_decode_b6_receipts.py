@@ -16,9 +16,11 @@ import agx_gpu_perf_decode as perf  # noqa: E402
 
 class DecodeB6(unittest.TestCase):
     def test_fw_power_layout(self):
-        blob = struct.pack('<2I12Q', 1, 104, 9, 40, 0, 1, 3, 4, 5, 2, 300, 100, 7, 8)
+        blob = struct.pack('<2I13Q8I', 2, 144, 9, 40, 0, 1, 3, 4, 5, 2, 300, 100, 7, 8, 6,
+                           100, 100, 0, 100, 6, 6, 0, 6)
         d = dec.fw_power(blob)
         self.assertEqual((d['power_on'], d['power_off'], d['overflows']), (3, 4, 1))
+        self.assertEqual((d['utilization'], d['util_last'], d['util_nonzero']), (6, [100, 100, 0, 100], [6, 6, 0, 6]))
         self.assertEqual(d['gated_fraction'], 0.75)
         text = 'Wom1FwPower ' + blob.hex() + '\nWom1Other 00\n'
         self.assertEqual(dec.from_text(text)['Wom1FwPower'], blob)

@@ -87,14 +87,18 @@ static void msg(unsigned slot, unsigned tag, unsigned long long t, unsigned off)
   unsigned char *e = ring + slot * 0x40;
   memset(e, 0, 0x40); put32(e, tag); put64(e + 4, t); put32(e + 24, off);
 }
+static void util(unsigned slot, unsigned a, unsigned b, unsigned c, unsigned d) {
+  unsigned char *e = ring + slot * 0x40;
+  memset(e, 0, 0x40); put32(e, 4); put64(e + 4, 9); put32(e + 12, a); put32(e + 16, b); put32(e + 20, c); put32(e + 24, d);
+}
 
 static void power_count(void) {
   APPLE_AGX_FW_POWER_COUNT c;
   unsigned char ring_before[sizeof(ring)], state_before[sizeof(state)];
   AppleAgxFwPowerCountInit(&c);
-  assert(c.Version == 1u && c.Bytes == 104u);
-  /* [250, 3): wraps; on/off/state/other */
-  msg(250, 3, 1000, 0); msg(251, 2, 400, 0); msg(252, 0xb, 0, 1); msg(253, 4, 7, 0);
+  assert(c.Version == 2u && c.Bytes == 144u);
+  /* [250, 3): wraps; on/off/state/utilization */
+  msg(250, 3, 1000, 0); msg(251, 2, 400, 0); msg(252, 0xb, 0, 1); util(253, 100, 100, 0, 100);
   msg(254, 0xb, 0, 0); msg(255, 3, 2000, 0); msg(0, 2, 600, 0); msg(1, 0xd, 0, 0); msg(2, 3, 50, 0);
   put32(state + 0x00, 250); put32(state + 0x20, 3);
   memcpy(ring_before, ring, sizeof(ring)); memcpy(state_before, state, sizeof(state));
@@ -103,6 +107,8 @@ static void power_count(void) {
   assert(c.OnTimeSum == 3050u && c.OffTimeSum == 1000u);
   assert(c.LastOnTime == 50u && c.LastOffTime == 600u);
   assert(c.PowerState == 2u && c.PowerStateOff == 1u && c.Overflows == 0u);
+  assert(c.Utilization == 1u && c.UtilLast[0] == 100u && c.UtilLast[2] == 0u && c.UtilLast[3] == 100u);
+  assert(c.UtilNonzero[0] == 1u && c.UtilNonzero[1] == 1u && c.UtilNonzero[2] == 0u && c.UtilNonzero[3] == 1u);
   /* read-only */
   assert(!memcmp(ring_before, ring, sizeof(ring)) && !memcmp(state_before, state, sizeof(state)));
   /* nothing unread: no change but the call */

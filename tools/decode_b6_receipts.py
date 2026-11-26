@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode the B6 instruments: Wom1FwPower (apple_agx_fw_power_count.h, 104 bytes) and Wom1ComputeStats
+"""Decode the B6 instruments: Wom1FwPower (apple_agx_fw_power_count.h, v2 144 bytes) and Wom1ComputeStats
 (apple_agx_compute_stats.h, 48 bytes).
 
 Usage: decode_b6_receipts.py <kmd-receipts.txt | Wom1FwPower.bin | Wom1ComputeStats.bin> ...
@@ -8,17 +8,19 @@ A kmd-receipts text dump holds '<Name> <hex>' lines; the last line of each name 
 import struct
 import sys
 
-FW_POWER = struct.Struct('<2I12Q')
+FW_POWER = struct.Struct('<2I13Q8I')
 COMPUTE_STATS = struct.Struct('<10IQ')
-assert FW_POWER.size == 104 and COMPUTE_STATS.size == 48
+assert FW_POWER.size == 144 and COMPUTE_STATS.size == 48
 MODES = {0: 'private', 1: 'global', 2: 'refused'}
 
 
 def fw_power(blob):
     v = FW_POWER.unpack_from(blob)
     names = ('version bytes calls scanned failures overflows power_on power_off power_state power_state_off '
-             'off_time_sum on_time_sum last_off_time last_on_time').split()
-    d = dict(zip(names, v))
+             'off_time_sum on_time_sum last_off_time last_on_time utilization').split()
+    d = dict(zip(names, v[:15]))
+    d['util_last'] = list(v[15:19])
+    d['util_nonzero'] = list(v[19:23])
     total = d['off_time_sum'] + d['on_time_sum']
     d['gated_fraction'] = round(d['off_time_sum'] / total, 4) if total else None
     return d
