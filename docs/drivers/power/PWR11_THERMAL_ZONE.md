@@ -658,3 +658,61 @@ object. It is the only object in the zone whose type is not plain Integer/Buffer
 - `_TMP` absent. A design-guide sentence asks for it but was not verified verbatim, and the sensor
   sample has none.
 - `_PSL` versus `_TZD` (both are documented).
+
+### Zone objects against the primary source (EXP2947 order, 2026-11-26)
+
+**Sources**, re-read on 2026-11-26:
+- MS-BRINGUP: "Device-specific method for Microsoft thermal extensions" (bringup).
+- MS-GUIDE: the thermal design guide (device-experiences/design-guide).
+- MS-DEVTM: device-level thermal management.
+
+The quotes are short excerpts, and the samples are named by what they return.
+
+| Object | Requirement (source) | Our AML (decompiled) | Verdict |
+|---|---|---|---|
+| `_DSM` fn 0 | the query function, "always required" (MS-BRINGUP). Samples return a Buffer bitmask, e.g. `Buffer() {0x5}` (MS-GUIDE). | `Return (Buffer (One) {0x07})` | OK |
+| `_DSM` fn 1 | "An integer value with the current minimum throttle limit, expressed as a percentage" (MS-BRINGUP). | `Return (0x32)` | OK |
+| `_DSM` fn 2 | Prose: "A reference to the device that will return the temperature" (MS-BRINGUP, MS-GUIDE). The only sample is `Return ("\_SB.TSEN")`, a String (MS-GUIDE). | TZ0001: `Return (TSN0) /* \_SB_.TSN0 */`, a Device object. TZ0002: `Return ("\\_SB.TSN0")`. | **TZ0001 WRONG TYPE** (EXP2947 0xC0140009; ACPICA: AE_TYPE). TZ0002 OK. |
+| `_DEP` | "required to include a _DEP object" when fn 2 reports a sensor (MS-BRINGUP). Sample: `Package() {\_SB.TSEN}`. | `Name (_DEP, Package (0x01) {TSN0})` | OK |
+| `_PSV` | starts throttling; sample `Return (3530)`, an Integer in tenths of a kelvin (MS-GUIDE). | `Name (_PSV, 0x1088)` | OK |
+| `_TC1` `_TC2` | samples `Name(_TC1, 1)`, `Name(_TC2, 1)` (MS-GUIDE). | `One`, `One` | OK |
+| `_TSP` | "Must be greater than zero"; tenths of a second (MS-GUIDE). | `0x0A` | OK |
+| `_PSL` | "(Optional) Lists the processors… may be included in _TZD instead—Windows supports both" (MS-GUIDE). No sample. | Package of 4 references to ACPI0007 devices CPU4-7 | OK by the text; acceptance by acpi.sys **unverified** |
+| `_TMP` | For Modern Standby PCs (an HCK rule): "Each thermal zone must report actual temperature on the sensor (_TMP)". For ACPI-based temperature: "should support _TMP". The sensor-driver sample has none (MS-GUIDE). | absent | **unverified** (not a Modern Standby PC; no sentence requires it with a sensor driver) |
+| `_CRT` | at least one zone "must have _CRT specified. If not, the system does not go through the shutdown path" (MS-GUIDE). | absent (T0/T1 ruling) | accepted gap; a later experiment of its own |
+| `_HOT` `_TZP` | `_HOT` optional; `_TZP` appears only in a sample (`Name(_TZP, 0)`). | absent | OK |
+
+**Pre-bench gate G4.** `tools/check_thermal_aml.py` (commit 0eb3086b) runs on the BUILT DSDT/SSDT.
+- ACPICA `acpiexec` evaluates every zone object: `_DSM` fn 0/1/2, `_DEP`, `_PSV`, `_TC1`, `_TC2`,
+  `_TSP`, `_PSL`, `_CRT`, `_HOT`, the sensor `_HID` and every `_PSL` processor's `_HID`.
+- It asserts the type and value of each object against the table above and the config.
+- It reports the presence of `_TMP`, `_TZP` and `_TZD`.
+- `tests/test_thermal_aml_gate.py` compiles each fragment in a minimal DSDT. The EXP2947 fragment
+  fails: ACPICA rejects `Return` of a Device object with AE_TYPE. So this gate would have stopped
+  TZ0001 before the bench.
+
+**What else can be checked without the J313:**
+- Load the image's tables in a Windows ARM64 VM (QEMU virt + the same DSDT as an override) to see
+  whether acpi.sys starts the zones. Not done. It needs a Windows ARM64 VM with an ACPI table
+  override, and the APPL0009 sensor would have no SMC behind it, so the zone could start but would
+  read only the fail-safe value.
+
+**Unverified before hardware:**
+- whether acpi.sys accepts a zone without `_TMP` when a sensor driver serves it;
+- `_PSL` versus `_TZD`;
+- any acpi.sys type rule beyond the published samples (acpiexec is ACPICA, not Windows).
+
+**If T0 fails again, collect before rollback:**
+1. Per ThermalZone devnode: problem code, DEVPKEY_Device_ProblemStatus, DriverInfPath, and
+   `DEVPKEY_Device_PowerRelations` / dependency state.
+2. The System log since boot from the providers Microsoft-Windows-Kernel-Acpi,
+   Microsoft-Windows-Kernel-PnP and Microsoft-Windows-Kernel-Power (thermal events 86/125), as
+   `wevtutil qe System /q:"*[System[Provider[@Name='<provider>']]]" /f:text`.
+3. The Microsoft-Windows-Kernel-PnP/Configuration log for the three zone instance paths.
+4. An ETW capture of the zone start, all levels. Providers: Microsoft-Windows-Kernel-Acpi
+   {C514638F-7723-485B-BCFC-96565D735D4A} and Microsoft-Windows-Kernel-PnP
+   {9C205A39-1250-487D-ABD7-E831C6290539}.
+   - Run it around one `pnputil /restart-device "ACPI\ThermalZone\TZBT"`. That is a PnP step
+     and needs its own BEFORE.
+5. The SensorReceipt of each APPL0009, WaitRequests in particular.
+6. typeperf "Thermal Zone Information" instances.
