@@ -205,20 +205,40 @@ static void sensor_log_line(const char *utc, double t_s, const struct sensor_spe
     snprintf(buf, n, "%s,%.3f,%s,%s,%s,%s,%s", utc, t_s, s->name, value, hex, type, status);
 }
 
-/* The tick to run after a read cycle (EXP2976). `next` is the tick that follows the one just
- * logged; ticks are whole periods of `freq` counts from t0. A logger stalled by CPU load must
- * not replay the missed ticks back to back: that bursts the reads past the driver's key-path rate
- * limit (25/s) and turns a slow logger into "rate" rows. When the clock is already past the end of
- * tick `next` (more than one period late), skip to the current tick and count the skipped ones. */
-static unsigned int sensor_next_tick(long long t0, long long now, long long freq, unsigned int next,
-                                     unsigned int *skipped)
+/* Key-path rate cap of the driver: SMC_KEY_RATE_PER_S tokens per second, burst of the same size
+ * (common/smc_keys.h; the contract test keeps the two equal). A READ costs 2 tokens when the
+ * session has a shared buffer (key info first), else 1 (smc_keypath_do). */
+#define SENSOR_KEY_RATE_PER_S 25u
+
+/* Counts the logger must leave between the end of one read cycle and the start of the next so the
+ * driver's bucket holds at least n*cost tokens again: (n*cost + 1) tokens of refill, the extra one
+ * covering the tool/driver clock rounding. 0 when one cycle cannot fit in the burst at all. */
+static long long sensor_cycle_gap(unsigned int n, unsigned int cost, long long freq)
 {
-    if (freq > 0 && now - t0 >= ((long long)next + 1) * freq) {
-        unsigned int cur = (unsigned int)((now - t0) / freq);
-        *skipped += cur - next;
-        return cur;
-    }
-    return next;
+    unsigned long long t = (unsigned long long)n * cost + 1u;
+    if (t > SENSOR_KEY_RATE_PER_S || freq <= 0)
+        return 0;
+    return (long long)((t * (unsigned long long)freq + SENSOR_KEY_RATE_PER_S - 1u) /
+                       SENSOR_KEY_RATE_PER_S);
+}
+
+/* The tick to run after a read cycle that ended at `end` (EXP2976). `next` is the tick that follows
+ * the one just logged; ticks are whole periods of `freq` counts from t0. The next cycle starts at
+ * the first tick boundary at or after end + gap, so every cycle (n*cost <= burst) finds n*cost
+ * tokens whatever the stalls were: a slow logger never bursts into "rate" refusals, it skips
+ * ticks, and the skipped ones are counted. On time (a cycle of a few ms) the 1 Hz grid is kept. */
+static unsigned int sensor_next_tick(long long t0, long long end, long long freq, long long gap,
+                                     unsigned int next, unsigned int *skipped)
+{
+    long long need, k;
+    if (freq <= 0)
+        return next;
+    need = end + gap - t0;
+    k = need <= 0 ? 0 : (need + freq - 1) / freq;
+    if (k <= (long long)next)
+        return next;
+    *skipped += (unsigned int)(k - (long long)next);
+    return (unsigned int)k;
 }
 
 /* The one-line cause for a failed open or IOCTL (Win32 codes, spelled out for the host test).
@@ -246,6 +266,46 @@ static int failures;
             failures++;                                                          \
         }                                                                        \
     } while (0)
+
+/* Simulated logger against the driver's bucket (us clock): random keys/cost, wake-up delays,
+ * stalls inside a cycle and before its end is measured. Returns the number of refused reads. */
+static unsigned int sim_rng(unsigned int *x) { *x = *x * 1103515245u + 12345u; return (*x >> 8) & 0xffffu; }
+struct sim_bucket { unsigned long long last, frac; unsigned int tokens; };
+static int sim_take(struct sim_bucket *b, unsigned long long now, unsigned int cost)
+{
+    const unsigned long long per = 1000000u / SENSOR_KEY_RATE_PER_S;
+    if (now > b->last) {
+        unsigned long long el = now - b->last + b->frac, add = el / per;
+        b->frac = el % per;
+        if (b->tokens + add >= SENSOR_KEY_RATE_PER_S) { b->tokens = SENSOR_KEY_RATE_PER_S; b->frac = 0; }
+        else b->tokens += (unsigned int)add;
+    }
+    b->last = now;
+    if (cost > b->tokens) return 0;
+    b->tokens -= cost;
+    return 1;
+}
+static unsigned int sim_logger(unsigned int seed, int use_gap)
+{
+    const long long f = 1000000;
+    struct sim_bucket b = { 0, 0, SENSOR_KEY_RATE_PER_S };
+    unsigned int x = seed, cost = 1 + (sim_rng(&x) & 1u), n = 1 + sim_rng(&x) % ((SENSOR_KEY_RATE_PER_S - 1) / cost);
+    unsigned int tick = 0, sk = 0, refused = 0, c, i;
+    long long now = 0, gap = use_gap ? sensor_cycle_gap(n, cost, f) : 0;
+    sim_take(&b, 0, 1); /* COUNT at start */
+    for (c = 0; c < 60; c++) {
+        if (now < tick * f) now = tick * f;
+        if (sim_rng(&x) % 8 == 0) now += (long long)(sim_rng(&x) % 2500) * 1000; /* late wake-up */
+        for (i = 0; i < n; i++) {
+            now += 300 + sim_rng(&x) % 500;
+            if (sim_rng(&x) % 40 == 0) now += (long long)(sim_rng(&x) % 3000) * 1000; /* stall */
+            refused += !sim_take(&b, (unsigned long long)now, cost);
+        }
+        if (sim_rng(&x) % 16 == 0) now += (long long)(sim_rng(&x) % 2000) * 1000; /* before end */
+        tick = sensor_next_tick(0, now, f, gap, tick + 1, &sk);
+    }
+    return refused;
+}
 
 int main(void)
 {
@@ -310,30 +370,31 @@ int main(void)
     CHECK(strcmp(buf, "smcsensor: ERROR open: Win32 error 2") == 0);
 
     {
-        /* EXP2976: tick 5 logged, then a 3.4 s stall (freq 1000 counts/s, t0 0, now 8400) */
-        unsigned int skipped = 0, nt = sensor_next_tick(0, 8400, 1000, 6, &skipped);
-        CHECK(nt == 8 && skipped == 2);
-        /* exactly one cycle (at most SENSOR_MAX_KEYS reads) runs before the next wait */
-        CHECK(8 * 1000LL <= 8400 && 8400 < (long long)(nt + 1) * 1000);
-        /* on time or late by less than one period: no skip, the 1 Hz grid is kept */
+        /* EXP2976 (freq 1000 counts/s, t0 0); 16 keys at cost 1 -> gap (16+1)/25 s = 680 */
+        unsigned int skipped = 0, nt;
+        long long g = sensor_cycle_gap(16, 1, 1000);
+        CHECK(g == 680);
+        CHECK(sensor_cycle_gap(12, 2, 1000) == 1000 && sensor_cycle_gap(13, 2, 1000) == 0);
+        CHECK(sensor_cycle_gap(24, 1, 1000) == 1000 && sensor_cycle_gap(25, 1, 1000) == 0);
+        /* on time: cycle of tick 6 ended at 6010 -> tick 7, no skip */
+        CHECK(sensor_next_tick(0, 6010, 1000, g, 7, &skipped) == 7 && skipped == 0);
+        /* (a) bench case: tick 6 ran late and ended at 6900 -> not tick 7 (due 100 ms later) but
+         * the first boundary >= 6900 + 680, tick 8 */
+        nt = sensor_next_tick(0, 6900, 1000, g, 7, &skipped);
+        CHECK(nt == 8 && skipped == 1 && nt * 1000LL >= 6900 + g);
+        /* (b) 3.4 s stall inside the cycle after tick 5 (ended 8400): first boundary >= 9080 */
         skipped = 0;
-        CHECK(sensor_next_tick(0, 6900, 1000, 6, &skipped) == 6 && skipped == 0);
-        CHECK(sensor_next_tick(0, 5100, 1000, 6, &skipped) == 6 && skipped == 0);
-        CHECK(sensor_next_tick(0, 7000, 1000, 6, &skipped) == 7 && skipped == 1);
-        /* the replay the old loop did: count the cycles that would start without a wait */
+        nt = sensor_next_tick(0, 8400, 1000, g, 6, &skipped);
+        CHECK(nt == 10 && skipped == 4);
+        /* (c) a token bucket identical to smc_keypath_take over 1000 random stall patterns */
         {
-            long long now = 8400;
-            unsigned int t = 6, burst = 0;
-            skipped = 0;
-            for (;;) {
-                t = sensor_next_tick(0, now, 1000, t, &skipped);
-                if ((long long)t * 1000 > now)
-                    break;
-                burst++;
-                now += 7; /* one cycle of reads takes ~7 ms */
-                t++;
+            unsigned int seed, refused_gap = 0, refused_nogap = 0;
+            for (seed = 1; seed <= 1000; seed++) {
+                refused_gap += sim_logger(seed, 1);
+                refused_nogap += sim_logger(seed, 0);
             }
-            CHECK(burst == 1);
+            CHECK(refused_gap == 0);
+            CHECK(refused_nogap > 0); /* the simulation does reach the cap without the gap */
         }
     }
 
@@ -524,6 +585,7 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
     LARGE_INTEGER freq, t0, now;
     FILE *f;
     unsigned int tick, i, disabled_ticks = 0, skipped_ticks = 0;
+    long long gap;
     APPLESMC_KEY_RESPONSE r;
     DWORD e0;
     memset(&r, 0, sizeof(r));
@@ -531,13 +593,18 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
     e0 = sensor_ioctl(h, APPLESMC_KOP_COUNT, 0, 0, 0, 0, &r);
     if (e0)
         return sensor_fail("count", e0);
+    QueryPerformanceFrequency(&freq);
+    gap = sensor_cycle_gap(n, r.SharedBuffer ? 2u : 1u, freq.QuadPart);
+    if (!gap)
+        return fprintf(stderr, "smcsensor: %u keys at %u token(s) each do not fit the key-path "
+                               "burst of %u per second\n", n, r.SharedBuffer ? 2u : 1u,
+                       SENSOR_KEY_RATE_PER_S), 1;
     f = fopen(path, "a");
     if (!f)
         return fprintf(stderr, "cannot write %s\n", path), 2;
     if (ftell(f) == 0)
         fprintf(f, "utc,t_s,key,value,raw_hex,type,status\n");
     SetConsoleCtrlHandler(sensor_ctrl, TRUE);
-    QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
     for (tick = 0; !sensor_stop && (seconds == 0 || tick < seconds);) {
         LONGLONG due = t0.QuadPart + (LONGLONG)tick * freq.QuadPart; /* 1 Hz, no drift */
@@ -571,7 +638,7 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
         QueryPerformanceCounter(&now);
         {
             unsigned int before = skipped_ticks;
-            tick = sensor_next_tick(t0.QuadPart, now.QuadPart, freq.QuadPart, tick + 1,
+            tick = sensor_next_tick(t0.QuadPart, now.QuadPart, freq.QuadPart, gap, tick + 1,
                                     &skipped_ticks);
             if (before == 0 && skipped_ticks)
                 fprintf(stderr, "logger fell behind; missed ticks are skipped, not replayed\n");

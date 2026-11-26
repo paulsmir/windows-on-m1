@@ -543,6 +543,14 @@ class KeyPathPwr10(unittest.TestCase):
                           ("smcsensor.c", tool_logic)):
             self.assertIsNone(pat.search(src), name)
 
+    def test_tool_rate_matches_driver(self):
+        # EXP2976: the logger's cycle gap is computed against the driver's key-path bucket
+        drv = re.search(r"#define SMC_KEY_RATE_PER_S (\d+)u", (DRV / "common/smc_keys.h").read_text())
+        tool = re.search(r"#define SENSOR_KEY_RATE_PER_S (\d+)u", (DRV / "tool/smcsensor.c").read_text())
+        self.assertTrue(drv and tool)
+        self.assertEqual(drv.group(1), tool.group(1))
+        self.assertIn("cost = shmem ? 2 : 1;", (DRV / "common/smc_keys.c").read_text())
+
     def test_tool_host_helpers(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
