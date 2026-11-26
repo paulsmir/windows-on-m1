@@ -18,6 +18,7 @@ C_ASSERT(APPLESMC_KOP_INFO == SMC_KOP_INFO && APPLESMC_KOP_READ == SMC_KOP_READ)
 
 static ULONGLONG AppleSmcNowUs(void) { return KeQueryInterruptTime() / 10u; }
 
+_Use_decl_annotations_
 void AppleSmcKeyPathReset(PAPPLESMC_DEVICE Ctx)
 {
     WdfWaitLockAcquire(Ctx->Lock, NULL);
@@ -82,6 +83,8 @@ void AppleSmcKeyIoctl(PAPPLESMC_DEVICE Ctx, WDFREQUEST Request)
     q.size = in->Size;
     q.type_hint = in->TypeHint;
     status = WdfRequestRetrieveOutputBuffer(Request, sizeof(*out), (PVOID *)&out, &len);
+    if (NT_SUCCESS(status) && len < sizeof(*out))
+        status = STATUS_BUFFER_TOO_SMALL;
     if (!NT_SUCCESS(status)) {
         WdfRequestComplete(Request, status);
         return;

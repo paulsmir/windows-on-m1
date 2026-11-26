@@ -142,7 +142,7 @@ _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsSetInterfaces(_Inout_ PAPPLES
 /* Caller context (WDM preprocess): elevated administrator and SmcKeyAccess=1, else an error. */
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcKeyPreprocess(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ PIRP Irp);
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcKeyIoctl(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ WDFREQUEST Request);
-void AppleSmcKeyPathReset(_Inout_ PAPPLESMC_DEVICE Ctx);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcKeyPathReset(_Inout_ PAPPLESMC_DEVICE Ctx);
 
 /* platform.c */
 void AppleSmcPlatformInit(_In_ PAPPLESMC_DEVICE Ctx, _Out_ struct smc_platform *Platform);
