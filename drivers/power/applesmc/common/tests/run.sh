@@ -17,3 +17,7 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
     -fsanitize=address,undefined -fno-omit-frame-pointer \
     "$here/../smc_acpi_props.c" "$here/test_smc_acpi_props.c" -o "$build/test_smc_acpi_props"
 "$build/test_smc_acpi_props"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -g \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    "$here/../smc_hwid.c" "$here/test_smc_hwid.c" -o "$build/test_smc_hwid"
+"$build/test_smc_hwid"

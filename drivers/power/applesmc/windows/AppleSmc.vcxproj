@@ -53,6 +53,7 @@
     <ClCompile Include="..\common\smc_keys.c" />
     <ClCompile Include="..\common\smc_thermal.c" />
     <ClCompile Include="..\common\smc_acpi_props.c" />
+    <ClCompile Include="..\common\smc_hwid.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\applesmc_device.h" />

@@ -632,7 +632,17 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_inf_version(self):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
-        self.assertIn("DriverVer=11/26/2026,0.1.0.17", inf)
+        self.assertIn("DriverVer=11/26/2026,0.1.0.18", inf)
+
+    def test_role_selection_checks_every_hardware_id(self):
+        """EXP2941: Windows lists ACPI\\VEN_APPL&DEV_0009 first; 0.1.0.17 compared only the
+        first string and the sensors took the SMC role (Code 10, 0xC0000182)."""
+        body = self.sensor[self.sensor.index("BOOLEAN AppleSmcIsSensorDevice("):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("smc_hwid_is_sensor(ids, (smc_u32)(len / sizeof(WCHAR)))", body)
+        self.assertNotIn("RtlEqualUnicodeString", body)
+        self.assertIn('<ClCompile Include="..\\common\\smc_hwid.c" />',
+                      (DRV / "windows/AppleSmc.vcxproj").read_text())
 
 
 if __name__ == "__main__":

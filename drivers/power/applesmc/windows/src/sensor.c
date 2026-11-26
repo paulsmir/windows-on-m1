@@ -20,6 +20,7 @@
 #include "applesmc_device.h"
 #include "smc_thermal.h"
 #include "smc_acpi_props.h"
+#include "smc_hwid.h"
 
 #define SENSOR_TICK_MS 250u            /* wait-expiry resolution; the SMC is read every PollMs */
 #define SENSOR_RECEIPT_EVERY_READS 30u
@@ -94,27 +95,23 @@ void AppleSmcUnregisterSmc(PAPPLESMC_DEVICE Ctx)
 
 /* ---------------- role selection ---------------- */
 
+/* EXP2941: Windows lists "ACPI\VEN_APPL&DEV_0009" FIRST, then "ACPI\APPL0009", "*APPL0009".
+ * 0.1.0.17 compared only the first string, so the sensor devnodes took the SMC role and failed
+ * PrepareHardware (_CRS check, 0xC0000182). Every string is checked now (common/smc_hwid.c). */
 _Use_decl_annotations_
 BOOLEAN AppleSmcIsSensorDevice(PWDFDEVICE_INIT DeviceInit)
 {
-    static const WCHAR id[] = L"ACPI\\APPL0009";
     WDFMEMORY mem;
     WDF_OBJECT_ATTRIBUTES attrs;
-    BOOLEAN sensor = FALSE;
+    BOOLEAN sensor;
     size_t len = 0;
-    PWCHAR ids;
+    const smc_u16 *ids;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     if (!NT_SUCCESS(WdfFdoInitAllocAndQueryProperty(DeviceInit, DevicePropertyHardwareID, NonPagedPoolNx,
                                                     &attrs, &mem)))
         return FALSE;
-    ids = (PWCHAR)WdfMemoryGetBuffer(mem, &len);
-    if (len >= sizeof(id) - sizeof(WCHAR)) {
-        UNICODE_STRING have, want;
-        have.Buffer = ids;
-        have.Length = have.MaximumLength = (USHORT)(sizeof(id) - sizeof(WCHAR));
-        RtlInitUnicodeString(&want, id);
-        sensor = RtlEqualUnicodeString(&have, &want, TRUE);
-    }
+    ids = (const smc_u16 *)WdfMemoryGetBuffer(mem, &len);
+    sensor = smc_hwid_is_sensor(ids, (smc_u32)(len / sizeof(WCHAR))) != 0;
     WdfObjectDelete(mem);
     return sensor;
 }
