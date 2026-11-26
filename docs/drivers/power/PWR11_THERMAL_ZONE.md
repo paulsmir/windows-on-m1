@@ -127,6 +127,9 @@ So the launch budget stays 61/13.
 + AppleSmc 0.1.0.17. **Recovery stays the current pair:** m1n1 standing + MUCPCWIFISMC001
 40a8d7fd + AppleSmc 0.1.0.16.
 
+**Build window:** the power line runs `repro-thermal.sh` only after the bench says "bench free"
+(J313 idle at the resident proxy, no launcher). The base must reproduce 40a8d7fd first.
+
 **Mu-only gate before T0** (the same pattern as MUCPCWIFISMC001):
 - G1: base = 40a8d7fd;
 - G2: iasl -d DSDT diff = pure addition of TSN0–2 and TZCP/TZCE/TZBT;
@@ -531,7 +534,8 @@ a max key. This is a JSON choice, not code.
    - WaitRequests 0 means the zone is not bound (U2/U8 negative).
    - ConfigStatus dsd-eval means U9 is negative.
 
-**T1 — real thresholds.** Only after T0 PASS.
+**T1 — real thresholds.** Only after T0 PASS, and only on the architect's explicit order (FULL ×3
+back to back).
 - **Variable:** MUCPCWIFISMCTZ1001 + AppleSmc 0.1.0.17. The package is the same as T0, so only the
   ASL numbers move.
 - **Steps 3–5 as T0, plus the HV CPPC lines** (P-cluster P-state per second from the hv_cppc
@@ -542,7 +546,9 @@ a max key. This is a JSON choice, not code.
   - every second with "% Passive Limit" < 100 shows a P-cluster P-state below 12 (U3 confirmed);
   - no oscillation: over 60 s of steady load, "% Passive Limit" swings at most 15 points and
     TCMz stays within ±3 °C;
-  - cold Counter-Strike and a CPU-bound load within −2 % of today (the zone idle while cold);
+  - one cold FULL not below 8461.2 by more than 1.2 % (≥ 8359.7; architect rule);
+  - cold Counter-Strike only with the owner's Steam word for the day; a CPU-bound load within
+    −2 % of today (the zone idle while cold);
   - sensor gate PASS; KeyTimeouts 0; SentMgmt 0.
 - **U3 falsified** ("% Passive Limit" < 100 while the P-state stays at 12): stop. A `_CPC` Max
   register plus an hv_cppc clamp goes to the m1n1 line as its own change.
