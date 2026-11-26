@@ -410,6 +410,8 @@ Why two devices and not the SMC device itself:
   kelvins, it gives 1 %.
 - T1 measures which one applies (the slope of "% Passive Limit" against the temperature excess)
   before any tuning.
+- **Settled by EXP2961 (R):** about 1 % per kelvin per unit constant. See "Measured law" in the T1
+  reading aid.
 
 **Bench targets** (from the architect):
 1. no time with Te3z above 110 under sustained GravityMark FULL×3;
@@ -775,25 +777,38 @@ quantities.
 
 ### Numbers for TZCP in T1 (_PSV 3832 dK = 110.0 °C, _TC1 = _TC2 = 1, _TSP 1 s, MTL 50)
 
-These follow from the documented formula. Temperatures are in dK, so 1 K = 10 units.
+**Measured law (R, EXP2961, on this Windows build; replaces the dK reading, which was 10× too fast):**
+- `DP [%] ≈ 0.1 × (_TC1 × (Tn − Tn-1) + _TC2 × (Tn − _PSV))` per `_TSP` sample, Tn in dK. That is
+  1 % per K per unit constant.
+- **How it was fitted:**
+  - least squares over the typeperf samples where the limit was unclamped (MTL < P < 100), with
+    regressors ΔT and T − `_PSV`;
+  - TZCP: 0.06 / 0.10 %/dK, n 276, R² 0.70;
+  - TZCE: 0.09 / 0.08 %/dK, n 116, R² 0.74.
+- **Validation:** replaying this law on the recorded temperatures reproduces the recorded limit
+  within a mean of 0.6 / 2.6 / 1.9 points (f3 / f2 / f1). Tool:
+  `.local/handoff/night-20261126/drv-power-mu-thermal-t1b/tzsim.py`.
+- **Settles U4:** whole kelvins, equivalently constants in tenths. Which of the two Windows does
+  internally is not separable and does not matter.
 
 | TCMz (steady) | DP per sample | % Passive Limit |
 |---|---|---|
 | ≤ 110.0 °C | none | 100 |
-| 110.5 °C | +5 % per second | 95 → 90 → … |
-| 112.5 °C | +25 % per second | 50 (MTL) within 2 samples |
-| 115 °C (EXP2937 runs sat at 118-120 unthrottled) | +50 % per second | 50 after 1 sample |
+| 111 °C | +1 % per second (plus the rate term) | 100 → 50 in ~50 s |
+| 113 °C | +3 % per second | 50 (MTL) in ~17 s |
+| 115 °C | +5 % per second | 50 in ~10 s |
 
-- **Recovery:** below 110 the TC2 term turns negative, and the limit climbs back by (110 – T) × 10 %
-  per second, plus the TC1 rate term.
-- **Expected shape (I):** a fast drop to 50 and a sawtooth between 50 and 100 while GravityMark
-  holds the die near 110, damped by the TC1 term.
-- **Risk to the T1 KEEP criteria:** the "no oscillation (≤ 15 points swing, ±3 °C)" criterion may
-  fail on the constants alone. With TC2 = 1 per dK, a 1.5 K overshoot is a 15-point step. This is a
-  prediction to read T1 against, not a change: the constants are the architect's accepted T1 rows.
-- **TZCE (Te3z, _PSV 108):** same shape, and it may engage first: Te3z ran above 110 for 98/103 s
-  in EXP2937.
-- **TZBT (TB0T, _PSV 45):** should stay at 100 (EXP2937 peak 39.5 °C).
+- **Recovery:** below 110 the limit climbs by about (110 − T) % per second, plus the rate term. At
+  a load end (T falls 5-10 K in a few seconds) that is 6-14 points per second (R, EXP2961 ends of
+  f2/f3).
+- **Observed shape (R):** a slow integral descent (100 → 79 in 40 s at 1-3 K over), then the floor
+  of 50 during sustained load in f2/f3, and a fast return to 100 within about 15 s of the load end.
+  There is no sawtooth.
+- *Superseded prediction (kept for the record):* "+5 % per second at 110.5 °C, MTL within
+  2 samples, sawtooth 50↔100" assumed 1 %/dK.
+- **TZCE (Te3z, _PSV 108):** the same law. In EXP2961 it limited first in only 4 samples, because
+  TZCP was already lower.
+- **TZBT (TB0T, _PSV 45):** stayed at 100 (R, EXP2961).
 
 ### Counters, in order of how well they are documented
 
@@ -1017,3 +1032,165 @@ TCMz ≥ Tp4z):
     second with no noise term.
   - Or TZ2001 with `_TSP` 10, which restores the 5× rate.
 - The gate in `tools/check_thermal_aml.py` takes either from the profile row unchanged.
+
+## T1 analysis for the architect's order (2026-11-26, offline from EXP2961 and EXP2960 evidence)
+
+**Sources:**
+- EXP2961 and EXP2960 `evidence/lev/`: `typeperf.csv` at 1 s, `cppc-ts.log`, `run.log` (MARK,
+  GM_RESULT, SMCFULL, U3WIN).
+- Phase windows from the run.log MARKs (UTC). typeperf stamps are local time (UTC+1) and were
+  converted.
+
+### Limit trajectory per FULL (R)
+
+| FULL | Score (T0 EXP2960) | Limited s / n | Limiting zone (CP / CE / tie) | Mean limit | s at MTL 50 | P-cluster ps in 10 s windows | TCMz max | Te3z max | Te3z > 110 s |
+|---|---|---|---|---|---|---|---|---|---|
+| f1 | 8843 (8861) | 92 / 187 | 92 / 0 / 0 | 89.1 | 0 | 1-12, median 9 | 114.8 | 106.2 | 0 |
+| f2 | 8850 (7646) | 181 / 184 | 181 / 0 / 0 | 62.1 | 75 | 5-12, median 6 | 114.2 | 108.8 | 0 |
+| f3 | 8719 (7061) | 185 / 185 | 144 / 4 / 37 | 57.3 | 124 | 5-11, median 7 | 114.4 | 110.8 | 14 (typeperf); 11 (SMC logger) |
+
+- **Against the corrected model** (`tzsim.py` rev 2, measured law): replaying the T1 constants on
+  the recorded temperatures reproduces the recorded limit within a mean of 1.9 / 2.6 / 0.6 points.
+  The controller behaves as the measured law says.
+- **Against the old aid's model** (1 %/dK): wrong by 10×. It predicted a 50↔100 sawtooth; the
+  observed shape is a slow descent, a floor at 50 under sustained load, and a fast recovery at each
+  load end.
+
+### Which zone did the work in f2/f3 (R)
+
+- **TZCP (TCMz) did essentially all of it.** It was the lowest zone in 181/181 limited s of f2,
+  and in 144 + 37 tied of the 185 in f3.
+- TZCE engaged only in f2/f3 (Te3z > 108: 36 s in f2, 105 s in f3). It reached 95 in f2. In f3 it
+  went to 50, but only after TZCP was already there.
+- **The failed point (Te3z > 110) happened at the floor.** All 14 typeperf seconds with
+  Te3z > 110 in f3 had **both** zones at MTL 50 (13:37:20-13:37:49Z). The mean at the floor was
+  TCMz 112.0 and Te3z 109.0.
+- **So the overshoot is not late engagement but an insufficient floor.** At a 50 % P-cluster cap,
+  the GPU-dominated heat still carries Te3z to 110-111 by the third back-to-back FULL (heat soak:
+  Te3z max 106.2 → 108.8 → 110.8).
+
+### Why 487 s at limits down to 50 % cost almost nothing in GravityMark (R + I)
+
+- **R:**
+  - f1 8843 against T0 8861 (−0.2 %) at a mean limit of 89.
+  - f3 8719 at a mean of 57: −1.4 % against f1 for 32 more points of cap.
+  - In f2/f3 the P cluster ran at ps 5-7 (1500-1956 MHz) most of the time; in T0 the HV windows
+    showed ps 12.
+  - EXP2853 independently: a static 73 % cap cost −1.6 % cold.
+- **I:** GravityMark's CPU work (submission and driver threads) fits in about 1.5-2.0 GHz on the
+  P cluster. The score is GPU-bound, so the cap removes CPU heat, not frames.
+- **The gain against T0** (f2 +15.7 %, f3 +23.5 %) is the GPU firmware ceiling not engaging:
+  Tp4z > 110 for 25/84 s against 177/183 s.
+- **U:** per-core CPU utilisation was not recorded. The bench CPU-bound check (built-in load) is
+  what prices the cap on CPU work. Expect it to scale with the cap on a CPU-bound load.
+
+### The 13 UNCLEAR U3 windows (R)
+
+- Every UNCLEAR window's P-state lies between the cap from the window's lowest limit and the
+  P-state for its highest limit. The limit moved within the 10 s HV window, and the HV line reports
+  one P-state for the window.
+- 0 NEGATIVE. The path `% Passive Limit → PPM → CPPC Desired → P-state` is confirmed on 9bddd9aa,
+  so no `_CPC` Max work is needed.
+
+### Criteria amended (architect, accepted 2026-11-26; for future runs, T1's recorded verdict unchanged)
+
+- **The ±3 °C temperature bound is withdrawn.**
+  - The TCMz 1 s step jitter above 100 °C is p90 1.7 K unthrottled (T0) and 1.8 K throttled (T1).
+  - The bound cannot separate a good controller from a bad one.
+  - (An intermediate wording, the ±3 °C bound applied only while the zone's limit is below 100,
+    was superseded the same day by the rule below.)
+- **Replacement: limit stability is judged on the controller output.** While a zone's
+  % Passive Limit is below 100:
+  - it may not swing more than 15 points within any 10 s window;
+  - it may not touch MTL and 100 within the same 30 s.
+
+**T1 against the replacement rule (information; R, EXP2961 typeperf):**
+- TZCP: 32 ten-second windows above 15 points (max swing 37) and 13 thirty-second MTL&100 windows.
+- TZCE: 13 and 14.
+- **Every one is at a load transition:** the last seconds of a FULL or the gap after it, where the
+  die falls 5-10 K in a few seconds and the limit climbs 6-14 points per second back to 100.
+- **None is in steady load:** 0 windows lie wholly inside a FULL from start + 20 s to end − 5 s.
+- As written, the rule fails T1 on the recovery at each load end. The architect should decide
+  whether the rule covers the release after the load stops. A controller that releases fast when
+  the load is gone is the desired behaviour.
+
+### T1b and T1c (built, gated; T1b queued by the architect, T1c not queued)
+
+| Image | Path | sha256 (shasum) | Change against TZ1002 (iasl -d) |
+|---|---|---|---|
+| MUCPCWIFISMCTZ1B01 (T1b) | `/Users/pavel/pwdev-offload/MUCPCWIFISMCTZ1B01/J313_EFI-mucpcwifismctz1b01.fd` | `87e926724eccac86a8bc279cec27b9f0e29ef2c7594fc3d6ed22bae45fb3fca5` | TZCE `_PSV` 0x0EE4 → 0x0ED0 (108 → 106 °C); TSN1 `apple,sensor-failsafe-dk` 0x0EF8 → 0x0EE4 (derived: `_PSV` + 2 K, by contract) |
+| MUCPCWIFISMCTZ1C01 (T1c) | `/Users/pavel/pwdev-offload/MUCPCWIFISMCTZ1B01/J313_EFI-mucpcwifismctz1c01.fd` | `a17ebe39a6d2381ed249ba2fe1c24a2e4006091e9f2a6c46afecb15246d03fba` | TZCP and TZCE `_TC1` 1 → 0, `_TC2` 1 → 3 (`_TSP` already 1 s; `_PSV`/MTL as T1) |
+
+**Gates:**
+- G1: the base rebuilds 40a8d7fd bit for bit.
+- G2: the `iasl -d` diff against TZ1002 is only the rows above.
+- G3: the 8 other tables are byte-identical.
+- G4: `check_thermal_aml --profile t1b` and `--profile t1c` both report THERMAL_AML PASS with
+  0 failures.
+- Inputs: `.local/handoff/night-20261126/drv-power-mu-thermal-t1b/` (SHA256SUMS, repro-thermal.sh,
+  gate-t1b.txt, gate-t1c.txt, dis/, tzsim.py).
+
+**Predicted f3 for T1b, before the run (I: corrected model = measured law + counterfactual die
+response on the EXP2961 f3 record; `tzsim.py`):**
+- Same as T1: mean limit 57.0, 132 s at MTL, Te3z max ≈ 110.7, **Te3z > 110 ≈ 14 s**, and the
+  stability rule clean in steady load.
+- **Reason:** TZCE engages about 25 s earlier, but the overshoot happens with the limit already at
+  the floor of 50. A lower `_PSV` cannot go below MTL.
+- **So T1b is expected to fail the same KEEP point.**
+
+**Other variants, on the same model (I):**
+- **T1c:** the same Te3z, and noisier. TC2 3 on the 1.7 K p90 sensor step gives 29-47 ten-second
+  swings above 15 points per FULL in the replay.
+- **T2 (100/0/1/5 s/73):** worse for Te3z (≈ 97 s > 110 in f3), because its floor of 73 is higher.
+  The T2 premise was already rejected.
+- **An illustrative, not-built variant:** TZCE MTL 40 with `_PSV` 106. It gives Te3z max ≈ 109.9,
+  0 s above 110, and a mean limit of 50.9.
+- MTL is per zone (`_DSM` fn 1), so the Te3z backstop can have a lower floor than TZCP without
+  touching TZCP.
+- **Model risk:** k_Te3z 0.09 K per point and the 20 s soak are inferred from T0 against T1 f3, not
+  measured. T1b's result calibrates them.
+
+### T1b or T2 as the end state (I, with reasons)
+
+- **T1-family (TZCP 110/1/1/1 s/50) is the better end state.** T2 is not.
+  - TZCP under T1 did the measured job: FULL3/FULL1 0.986, and Tp4z > 110 cut from 183 to 84 s
+    in f3.
+  - The steady-load limit is stable under the replacement rule.
+  - The GPU-bound cost is −0.2 % to −1.4 %.
+  - T2's floor of 73 cannot hold Te3z: the model gives 97 s above 110 in f3. Its premise (a
+    bang-bang controller) is rejected.
+- **The open point is the Te3z floor, not the engagement.** If T1b fails as predicted, the next
+  single variable is TZCE MTL (`_DSM` fn 1) 50 → 40, with T1b's `_PSV` 106 kept. Not built; on
+  order.
+- **The CPU-bound check prices both:** a P-cluster cap of 50 % (or 40 % from TZCE) is a large cost
+  on a CPU-bound load that heats Te3z. The built-in load the bench proposes is the right gate.
+
+### Promotion path (prepared; one step when ordered)
+
+**What the standing change touches:**
+1. **The Mu image** in the standing launcher (`run_uefi.py` first argument) and
+   `--ans-production-fd-sha256`.
+   - Today: `MUCPCWIFISMC001/J313_EFI.fd` 40a8d7fd…
+   - New: the passing TZ image, for example TZ1B01 `87e92672…` at the path above.
+   - The two sha256 lines in the launcher header change with it (the EXP2961 launcher form: one
+     `shasum -c` line per artifact).
+2. **The AppleSmc driver package** on the guest: 0.1.0.19 (already installed since EXP2946;
+   0462e69a).
+   - It binds `ACPI\APPL0009` only when the TZ Mu exposes the sensors.
+   - On the standing Mu it changes nothing but the AppleSmcRole value (see the promotion delta
+     above).
+3. **Per-machine data:** `config/j313-thermal.json`, profile row `t1b` (or the passing one).
+   - Rendered into `drivers/power/applesmc/acpi/J313AppleSmcThermal<profile>.asl.inc`.
+   - Included by DSDT.asl / DSDTAnsDirectKbd.asl (the Include block and define, in the handoff
+     new-* dirs).
+   - The driver carries no J313 constants.
+   - Standing Mu source: the MUCPCWIFISMC001 tree's `patch-src/new/` takes the three files from
+     `new-t1b/`. Its build is then the TZ1B01 bytes: same inputs, G1-reproducible.
+4. **The recovery pair:** MUCPCWIFISMC001 40a8d7fd + AppleSmc 0.1.0.16 (unchanged; the bench
+   already uses it for DROP).
+   - Rollback = launcher back to 40a8d7fd. An older driver needs `pnputil /delete-driver` of the
+     newer oem first (rollback rule).
+5. **The ledger:** a CHANGES row with status=validated referencing the passing run and its repeat,
+   plus the CPU-bound check.
+
+**Not touched:** m1n1 (9bddd9aa), the guest power plan, SMC keys (never written).
