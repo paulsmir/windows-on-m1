@@ -1,6 +1,6 @@
 # PWR11: ACPI thermal zone with SMC sensors (plan A5 step 3, GPU-THERM-5)
 
-**Status (rev 2):** design accepted by the architect 2026-11-26. Built offline: AppleSmc 0.1.0.17
+**Status (rev 2):** design accepted by the architect 2026-11-26. Built offline: AppleSmc 0.1.0.18 (0.1.0.17 rejected by EXP2941)
 and the T0/T1 ASL fragments. Mu images: recipe ready, not built yet. Nothing run.
 
 **Read "Implementation (rev 2)" first:** where it differs from the design text below, rev 2 wins.
@@ -92,6 +92,32 @@ flattens the outer package (host tests).
   with 0 errors and 0 warnings. Disassembled, the result is a pure addition: 345 lines added, 0
   removed, against the same source without the fragment.
 
+**Correction after EXP2941: T0 runs with AppleSmc 0.1.0.18, not 0.1.0.17.**
+- **What failed:** all three APPL0009 devnodes showed Code 10 (`0xC0000182`) and no zone
+  enumerated.
+- **Cause, read from the guest:**
+  - Windows lists the hardware IDs as `ACPI\VEN_APPL&DEV_0009`, `ACPI\APPL0009`, `*APPL0009`,
+    with the VEN/DEV form first.
+  - 0.1.0.17 compared only the first string, so the sensors ran the SMC role.
+  - The SMC role's `_CRS` check then failed PrepareHardware.
+  - No SMC access happened: it failed before mapping.
+- **Fix:** every string is checked (`common/smc_hwid.c`). Regression test: `test_smc_hwid.c`,
+  using the guest's order. It failed against the old first-string rule and passes now.
+- **0.1.0.18 build commit:** `defa8c92b63ee0a98f77b49d7011f1e1906d1789`.
+- **Hashes:**
+
+| File | sha256 |
+|---|---|
+| sys | `ada5501c7b2361e201d1e3e68e4fbefc1788e3ac9de027e1114d429441a08649` |
+| inf | `fae18ca45a35dc8385be90f3c745d71cd65b67a50fc8ba51a1799a7f43a28424` |
+| cat | `70f098f6341e9e82f9a7cc196b8b4f70db8421f2a9b14bdd7e60f81c7fc79993` |
+
+- **Build checks:** /W4 /WX + Code Analysis 0 warnings, InfVerif VALID, signer 35F48BAE.
+- **Mu images unchanged:**
+  - TZ0001 `457080c4d01262b6c63f5aa447d3b77700e1892e42236ddb3b430bb8aaf75d97`;
+  - TZ1001 `9a55e95aeee43d2bba9489439c05f792402122c58c4b05466f66e011d9d0a7d7`.
+  - Both reproduced bit for bit by the bench.
+
 ## Mu build inputs (Mu owns inclusion; the power line wrote the fragment and generator)
 
 **Base:** the standing MUCPCWIFISMC001 tree (`/Users/pavel/pwdev-offload/MUCPCWIFISMC001/work`,
@@ -124,7 +150,7 @@ So the launch budget stays 61/13.
 - Hashes come from the script's shasum output when it is run. None is quoted before that.
 
 **A new Mu is a new standing-pair member.** Pair = standing m1n1 (unchanged) + MUCPCWIFISMCTZ0001
-+ AppleSmc 0.1.0.17. **Recovery stays the current pair:** m1n1 standing + MUCPCWIFISMC001
++ AppleSmc 0.1.0.18. **Recovery stays the current pair:** m1n1 standing + MUCPCWIFISMC001
 40a8d7fd + AppleSmc 0.1.0.16.
 
 **Build window:** the power line runs `repro-thermal.sh` only after the bench says "bench free"
@@ -497,7 +523,7 @@ a max key. This is a JSON choice, not code.
 ## BENCH PLAN AND KIT TEXT (rev 2; one variable per experiment = the atomic contract)
 
 **T0 — zone present, thresholds unreachable** (`_PSV` 150 °C on all three zones, no `_CRT`).
-- **Variable:** MUCPCWIFISMCTZ0001 + AppleSmc 0.1.0.17, together.
+- **Variable:** MUCPCWIFISMCTZ0001 + AppleSmc 0.1.0.18, together (0.1.0.17 was rejected by EXP2941).
 - **m1n1:** standing, unchanged.
 
 1. **BEFORE entry.**
@@ -506,7 +532,7 @@ a max key. This is a JSON choice, not code.
    - Power source named; presence check.
 2. **On the current standing boot** (old Mu: no APPL0009 devnodes exist, so this is 0.1.0.16 plus
    the dormant sensor code):
-   - `pnputil /add-driver AppleSmc.inf /install`, then check DriverVer 0.1.0.17 and the sys hash;
+   - `pnputil /add-driver AppleSmc.inf /install`, then check DriverVer 0.1.0.18 and the sys hash;
    - B0 gate (`--b0-gate --boot-id`) PASS;
    - shut down in order.
 3. **Boot MUCPCWIFISMCTZ0001** with the standing m1n1 and launcher (FD pin = the T0 hash).
@@ -536,7 +562,7 @@ a max key. This is a JSON choice, not code.
 
 **T1 — real thresholds.** Only after T0 PASS, and only on the architect's explicit order (FULL ×3
 back to back).
-- **Variable:** MUCPCWIFISMCTZ1001 + AppleSmc 0.1.0.17. The package is the same as T0, so only the
+- **Variable:** MUCPCWIFISMCTZ1001 + AppleSmc 0.1.0.18. The package is the same as T0, so only the
   ASL numbers move.
 - **Steps 3–5 as T0, plus the HV CPPC lines** (P-cluster P-state per second from the hv_cppc
   trace) in the same run. The CPPC fold (U3) is confirmed or falsified there.
@@ -557,7 +583,7 @@ back to back).
 
 **Recovery (both runs):**
 - Boot the current pair (MUCPCWIFISMC001 40a8d7fd): the zones and sensors disappear with the ASL.
-- Package rollback, only if needed: delete the 0.1.0.17 OEM package with `/uninstall`, reinstall
+- Package rollback, only if needed: delete the 0.1.0.18 OEM package with `/uninstall`, reinstall
   0.1.0.16, and check the version.
 - **No critical shutdown is possible in T0 or T1:** there is no `_CRT`.
 
