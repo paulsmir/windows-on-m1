@@ -594,7 +594,7 @@ a max key. This is a JSON choice, not code.
      - "Same second" mixed two unsynchronised 1 Hz clocks. TCMz moves within a second, so idle
        same-second matches were only 39/55/60 of 60.
      - At the nearest sample, all three zones matched within 0.05 K.
-     - Pending the architect's acceptance (his order: no change to the T0/T1 criteria);
+     - ACCEPTED by the architect 2026-11-26 (on the EXP2952 numbers above); applies to T0 and T1.
    - "% Passive Limit" = 100 throughout;
    - GravityMark per FULL within ±2 % of EXP2937 (8452 / 7437 / 6968);
    - KeyTimeouts 0 and Errors 0 in the SMC telemetry; SentMgmt 0.
