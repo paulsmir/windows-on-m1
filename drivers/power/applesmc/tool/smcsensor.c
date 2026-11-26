@@ -205,6 +205,22 @@ static void sensor_log_line(const char *utc, double t_s, const struct sensor_spe
     snprintf(buf, n, "%s,%.3f,%s,%s,%s,%s,%s", utc, t_s, s->name, value, hex, type, status);
 }
 
+/* The tick to run after a read cycle (EXP2976). `next` is the tick that follows the one just
+ * logged; ticks are whole periods of `freq` counts from t0. A logger stalled by CPU load must
+ * not replay the missed ticks back to back: that bursts the reads past the driver's key-path rate
+ * limit (25/s) and turns a slow logger into "rate" rows. When the clock is already past the end of
+ * tick `next` (more than one period late), skip to the current tick and count the skipped ones. */
+static unsigned int sensor_next_tick(long long t0, long long now, long long freq, unsigned int next,
+                                     unsigned int *skipped)
+{
+    if (freq > 0 && now - t0 >= ((long long)next + 1) * freq) {
+        unsigned int cur = (unsigned int)((now - t0) / freq);
+        *skipped += cur - next;
+        return cur;
+    }
+    return next;
+}
+
 /* The one-line cause for a failed open or IOCTL (Win32 codes, spelled out for the host test).
  * Printed on stdout and stderr: a scheduled task often keeps only one of them. */
 static void sensor_error_text(const char *what, unsigned long e, char *buf, size_t n)
@@ -292,6 +308,34 @@ int main(void)
     CHECK(strstr(buf, "ERROR count: key path off") && strstr(buf, "SmcKeyAccess"));
     sensor_error_text("open", 2ul, buf, sizeof(buf));
     CHECK(strcmp(buf, "smcsensor: ERROR open: Win32 error 2") == 0);
+
+    {
+        /* EXP2976: tick 5 logged, then a 3.4 s stall (freq 1000 counts/s, t0 0, now 8400) */
+        unsigned int skipped = 0, nt = sensor_next_tick(0, 8400, 1000, 6, &skipped);
+        CHECK(nt == 8 && skipped == 2);
+        /* exactly one cycle (at most SENSOR_MAX_KEYS reads) runs before the next wait */
+        CHECK(8 * 1000LL <= 8400 && 8400 < (long long)(nt + 1) * 1000);
+        /* on time or late by less than one period: no skip, the 1 Hz grid is kept */
+        skipped = 0;
+        CHECK(sensor_next_tick(0, 6900, 1000, 6, &skipped) == 6 && skipped == 0);
+        CHECK(sensor_next_tick(0, 5100, 1000, 6, &skipped) == 6 && skipped == 0);
+        CHECK(sensor_next_tick(0, 7000, 1000, 6, &skipped) == 7 && skipped == 1);
+        /* the replay the old loop did: count the cycles that would start without a wait */
+        {
+            long long now = 8400;
+            unsigned int t = 6, burst = 0;
+            skipped = 0;
+            for (;;) {
+                t = sensor_next_tick(0, now, 1000, t, &skipped);
+                if ((long long)t * 1000 > now)
+                    break;
+                burst++;
+                now += 7; /* one cycle of reads takes ~7 ms */
+                t++;
+            }
+            CHECK(burst == 1);
+        }
+    }
 
     if (failures) {
         fprintf(stderr, "test_smcsensor: %d failure(s)\n", failures);
@@ -479,7 +523,7 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
 {
     LARGE_INTEGER freq, t0, now;
     FILE *f;
-    unsigned int tick, i, disabled_ticks = 0;
+    unsigned int tick, i, disabled_ticks = 0, skipped_ticks = 0;
     APPLESMC_KEY_RESPONSE r;
     DWORD e0;
     memset(&r, 0, sizeof(r));
@@ -495,7 +539,7 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
     SetConsoleCtrlHandler(sensor_ctrl, TRUE);
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
-    for (tick = 0; !sensor_stop && (seconds == 0 || tick < seconds); tick++) {
+    for (tick = 0; !sensor_stop && (seconds == 0 || tick < seconds);) {
         LONGLONG due = t0.QuadPart + (LONGLONG)tick * freq.QuadPart; /* 1 Hz, no drift */
         for (;;) {
             QueryPerformanceCounter(&now);
@@ -524,11 +568,19 @@ static int sensor_log(HANDLE h, const char *path, unsigned int seconds, struct s
             }
         }
         fflush(f);
+        QueryPerformanceCounter(&now);
+        {
+            unsigned int before = skipped_ticks;
+            tick = sensor_next_tick(t0.QuadPart, now.QuadPart, freq.QuadPart, tick + 1,
+                                    &skipped_ticks);
+            if (before == 0 && skipped_ticks)
+                fprintf(stderr, "logger fell behind; missed ticks are skipped, not replayed\n");
+        }
     }
     fclose(f);
     printf("log done: requests %u, SMC commands %u, refused %u, errors %u, timeouts %u, "
-           "held-off ticks %u\n",
-           r.Requests, r.Commands, r.Refused, r.Errors, r.Timeouts, disabled_ticks);
+           "held-off ticks %u, skipped ticks %u\n",
+           r.Requests, r.Commands, r.Refused, r.Errors, r.Timeouts, disabled_ticks, skipped_ticks);
     return disabled_ticks ? 3 : 0;
 }
 
