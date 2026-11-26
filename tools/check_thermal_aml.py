@@ -15,7 +15,8 @@ types come from the Microsoft pages (quotes in docs/drivers/power/PWR11_THERMAL_
                           name failed every zone with STATUS_ACPI_INVALID_OBJTYPE (EXP2947)
   _DEP                    Package of references, contains the fn 2 device
   _PSV _TC1 _TC2 _TSP     Integer (samples "Return (3530)", "Name(_TC1, 1)"); _TSP > 0
-  _PSL                    Package of references to processor devices (_HID ACPI0007)
+  _PSL                    Package of references to processor devices (_HID ACPI0007), exactly the
+                          per-machine processor group the zone's (profile) row names
   _CRT                    absent unless the profile row sets crt_c; _HOT absent
   _TMP _TZP _TZD          presence reported only (absence of _TMP stays UNVERIFIED, not a gate)
 Exit 0 = every check passed; 1 = a check failed; 2 = tool or input error.
@@ -94,7 +95,7 @@ def check(c, profile, amls):
         for o in ("_DEP", "_PSV", "_TC1", "_TC2", "_TSP", "_PSL", "_CRT", "_HOT", "_TMP", "_TZP", "_TZD"):
             ev(f"{zp}.{o}", (z["name"], o))
         ev(f"{ZONE_SCOPE}.{z['sensor']}._HID", (z["name"], "sensor _HID"))
-    for p in c["cooled_p_cluster"]:
+    for p in gen.all_processors(c):
         ev(f"{p}._HID", ("PSL", p))
     out = run_acpiexec(amls, cmds)
     got = parse(out)
@@ -142,8 +143,9 @@ def check(c, profile, amls):
         want(tsp == z["tsp_ds"] and tsp > 0, (n, "_TSP"), f"{r[(n, '_TSP')][0]} (Integer {z['tsp_ds']} > 0)")
         t, v = r[(n, "_PSL")]
         refs = re.findall(r"Object Reference.*Name (\w+) Device", v)
-        want(t == "Package" and refs == [p.split(".")[-1] for p in c["cooled_p_cluster"]], (n, "_PSL"),
-             f"{t} {refs} (Package of processor references)")
+        expect = [p.split(".")[-1] for p in gen.zone_processors(c, z)]
+        want(t == "Package" and refs == expect, (n, "_PSL"),
+             f"{t} {refs} (Package of processor references = group {z['psl']} {expect})")
         if crt_dk:
             want(integer((n, "_CRT")) == crt_dk, (n, "_CRT"), f"{r[(n, '_CRT')][0]} (Integer {crt_dk})")
         else:
@@ -151,7 +153,7 @@ def check(c, profile, amls):
         want(r[(n, "_HOT")][0] == "NotFound", (n, "_HOT"), f"{r[(n, '_HOT')][0]} (absent)")
         for o in ("_TMP", "_TZP", "_TZD"):
             notes.append(f"INFO {n} {o}: {'absent' if r[(n, o)][0] == 'NotFound' else r[(n, o)][0]}")
-    for p in c["cooled_p_cluster"]:
+    for p in gen.all_processors(c):
         t, v = r[("PSL", p)]
         want(t == "String" and '"ACPI0007"' in v, ("PSL", p), f"_HID {t} {v} (ACPI0007)")
     for n in notes:

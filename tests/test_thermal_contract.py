@@ -116,7 +116,11 @@ class ThermalContract(unittest.TestCase):
         refuses(lambda c: c["sensors"][0].__setitem__("key", "TCM"))
         refuses(lambda c: c["sensors"][0].__setitem__("type", "flt"))
         refuses(lambda c: c["sensors"][0].__setitem__("failsafe_after", 0))
-        refuses(lambda c: c.__setitem__("cooled_p_cluster", []))
+        refuses(lambda c: c.__setitem__("processor_groups", {}))
+        refuses(lambda c: c["processor_groups"].__setitem__("p_cluster", []))
+        refuses(lambda c: c["processor_groups"]["e_cluster"].append("\\_SB.SOC.CLU1.CPU4"))  # one CPU, two groups
+        refuses(lambda c: c["zones"][0].__setitem__("psl", "g_cluster"))                       # unknown group
+        refuses(lambda c: c["profiles"]["t1e"]["zones"]["TZCE"].__setitem__("psl", "x"))    # profile override too
         refuses(lambda c: c["sensors"][1].__setitem__("uid", 0))
         refuses(lambda c: c["zones"][0].__setitem__("psv_c", 150.5))     # never reportable by the sensor
         # per-profile zone rows: only the documented constants, inside their ranges
@@ -142,7 +146,8 @@ class ThermalContract(unittest.TestCase):
                               ("t1", "J313AppleSmcThermalT1.asl.inc"),
                               ("t2", "J313AppleSmcThermalT2.asl.inc"),
                               ("t1b", "J313AppleSmcThermalT1B.asl.inc"),
-                              ("t1c", "J313AppleSmcThermalT1C.asl.inc")):
+                              ("t1c", "J313AppleSmcThermalT1C.asl.inc"),
+                              ("t1e", "J313AppleSmcThermalT1E.asl.inc")):
             self.assertEqual((ACPI / name).read_text(), gen.render(cfg(), profile), name)
 
     def aml_lines_vs_t1(self, profile):
@@ -158,6 +163,18 @@ class ThermalContract(unittest.TestCase):
         self.assertEqual(self.aml_lines_vs_t1("t1b"), [
             ('Package () { "apple,sensor-failsafe-dk", 3832 },', 'Package () { "apple,sensor-failsafe-dk", 3812 },'),
             ("Name (_PSV, 3812)", "Name (_PSV, 3792)")])
+
+    def test_t1e_is_t1_with_tzce_psl_on_the_e_cluster(self):
+        # architect order 2026-11-26: TZ1002 with exactly one change, TZCE _PSL = CLU0.CPU0-3
+        self.assertEqual(self.aml_lines_vs_t1("t1e"), [
+            (f"Name (_PSL, Package () {{ \\_SB.SOC.CLU1.CPU4,", f"Name (_PSL, Package () {{ \\_SB.SOC.CLU0.CPU0,"),
+            ("\\_SB.SOC.CLU1.CPU5,", "\\_SB.SOC.CLU0.CPU1,"),
+            ("\\_SB.SOC.CLU1.CPU6,", "\\_SB.SOC.CLU0.CPU2,"),
+            ("\\_SB.SOC.CLU1.CPU7 })", "\\_SB.SOC.CLU0.CPU3 })")])
+        asl = gen.render(cfg(), "t1e")
+        zone = lambda n: asl[asl.index(f"ThermalZone ({n})"):].split("\n}\n")[0]
+        self.assertIn("CLU0.CPU0", zone("TZCE"))
+        self.assertNotIn("CLU0", zone("TZCP") + zone("TZBT"))
 
     def test_t1c_constants(self):
         self.assertEqual(self.aml_lines_vs_t1("t1c"), [

@@ -26,9 +26,7 @@ WRAPPER = """DefinitionBlock ("", "DSDT", 2, "TEST", "THERMAL", 1)
     Scope (\\_SB)
     {
         Device (SOC) { Name (_HID, "ACPI0010") Name (_UID, 0)
-            Device (CLU1) { Name (_HID, "ACPI0010") Name (_UID, 1)
-%CPUS%
-            }
+%CLUSTERS%
         }
         Include ("frag.asl.inc")
     }
@@ -47,11 +45,16 @@ def have_tools():
 class ThermalAmlGate(unittest.TestCase):
     def build(self, fragment):
         d = Path(tempfile.mkdtemp())
-        cpus = "\n".join(
-            f'                Device ({p.split(".")[-1]}) {{ Name (_HID, "ACPI0007") Name (_UID, {i}) }}'
-            for i, p in enumerate(CFG["cooled_p_cluster"]))
+        by_cluster, uid = {}, 0
+        for p in (x for g in CFG["processor_groups"].values() for x in g):
+            by_cluster.setdefault(p.split(".")[-2], []).append(
+                f'                Device ({p.split(".")[-1]}) {{ Name (_HID, "ACPI0007") Name (_UID, {uid}) }}')
+            uid += 1
+        clusters = "\n".join(
+            f'            Device ({cl}) {{ Name (_HID, "ACPI0010") Name (_UID, {i + 1})\n' + "\n".join(devs) + "\n            }"
+            for i, (cl, devs) in enumerate(by_cluster.items()))
         (d / "frag.asl.inc").write_text(fragment)
-        (d / "t.asl").write_text(WRAPPER.replace("%CPUS%", cpus))
+        (d / "t.asl").write_text(WRAPPER.replace("%CLUSTERS%", clusters))
         r = subprocess.run(["iasl", "-p", str(d / "t"), str(d / "t.asl")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return d / "t.aml"
@@ -65,7 +68,8 @@ class ThermalAmlGate(unittest.TestCase):
                               ("J313AppleSmcThermalT1.asl.inc", "t1"),
                               ("J313AppleSmcThermalT2.asl.inc", "t2"),
                               ("J313AppleSmcThermalT1B.asl.inc", "t1b"),
-                              ("J313AppleSmcThermalT1C.asl.inc", "t1c")):
+                              ("J313AppleSmcThermalT1C.asl.inc", "t1c"),
+                              ("J313AppleSmcThermalT1E.asl.inc", "t1e")):
             self.assertEqual(self.run_gate(self.build((ACPI / name).read_text()), profile), 0, name)
 
     def test_exp2947_device_return_fails(self):
@@ -75,6 +79,11 @@ class ThermalAmlGate(unittest.TestCase):
             self.assertIn(new, frag)
             frag = frag.replace(new, EXP2947_FN2.format(s=z["sensor"]))
         self.assertEqual(self.run_gate(self.build(frag), "t0-unreachable"), 1)
+
+    def test_psl_membership_is_checked(self):
+        # T1E AML (TZCE _PSL = E cluster) checked against the T1 row (P cluster) must fail, and back
+        self.assertEqual(self.run_gate(self.build((ACPI / "J313AppleSmcThermalT1E.asl.inc").read_text()), "t1"), 1)
+        self.assertEqual(self.run_gate(self.build((ACPI / "J313AppleSmcThermalT1.asl.inc").read_text()), "t1e"), 1)
 
     def test_wrong_profile_numbers_fail(self):
         # T0 AML checked against the T1 profile: every _PSV differs

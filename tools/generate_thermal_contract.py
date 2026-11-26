@@ -56,8 +56,22 @@ def validate(c):
             raise ValueError("poll_ms")
         if not 1 <= s["failsafe_after"] <= 60:
             raise ValueError("failsafe_after")
-    if not c.get("cooled_p_cluster"):
-        raise ValueError("cooled_p_cluster must list processors")
+    groups = c.get("processor_groups") or {}
+    if not groups:
+        raise ValueError("processor_groups must name at least one group")
+    seen_cpu = set()
+    for gname, cpus in groups.items():
+        if not re.fullmatch(r"[a-z0-9_]+", gname) or not cpus:
+            raise ValueError(f"processor group {gname!r} must be named and list processors")
+        for cpu in cpus:
+            if not re.fullmatch(r"\\_SB(\.[A-Z0-9_]{1,4})+", cpu):
+                raise ValueError(f"processor path {cpu!r}")
+            if cpu in seen_cpu:
+                raise ValueError(f"{cpu} is in two processor groups")
+            seen_cpu.add(cpu)
+    leaves = [cpu.split(".")[-1] for cpu in seen_cpu]
+    if len(set(leaves)) != len(leaves):
+        raise ValueError("processor device names must be unique across groups (the AML gate matches _PSL by name)")
     used = set()
     profiles = c.get("profiles", {})
     for name, p in profiles.items():
@@ -79,8 +93,9 @@ def validate(c):
             raise ValueError("_HOT requests S4, which this platform does not support")
         for ez in [effective_zone(c, z, pn) for pn in profiles] or [z]:
             check_zone_numbers(ez)
-        if z.get("psl") != "cooled_p_cluster":
-            raise ValueError("psl must name cooled_p_cluster")
+        for ez in [effective_zone(c, z, pn) for pn in profiles] or [z]:
+            if ez.get("psl") not in groups:
+                raise ValueError(f"zone {z['name']}: psl must name a processor group")
         crt = z.get("crt_c")
         if crt is not None:
             key = sensors[z["sensor"]]["key"]
@@ -99,7 +114,17 @@ def validate(c):
 # Per-profile zone constants (a profile row may change these, nothing else). Ranges: _TSP "in
 # tenths of a second ... Must be greater than zero"; the minimum throttle limit is "a percentage";
 # _TC1/_TC2 have no documented range (Microsoft thermal design guide), so non-negative integers.
-ZONE_OVERRIDES = {"psv_c", "tc1", "tc2", "tsp_ds", "mtl_pct", "why"}
+# A profile may also move a zone's _PSL to another per-machine processor group (psl).
+ZONE_OVERRIDES = {"psv_c", "tc1", "tc2", "tsp_ds", "mtl_pct", "psl", "why"}
+
+
+def zone_processors(c, z):
+    """The processors in a (effective) zone's _PSL: the per-machine group it names."""
+    return list(c["processor_groups"][z["psl"]])
+
+
+def all_processors(c):
+    return [p for g in c["processor_groups"].values() for p in g]
 
 
 def effective_zone(c, z, profile):
@@ -171,11 +196,11 @@ def render(c, profile):
             "    })",
             "}",
         ]
-    psl = ",\n                             ".join(c["cooled_p_cluster"])
     for z0 in c["zones"]:
         psv_dk, crt_dk = zone_numbers(c, z0, profile)
         z = effective_zone(c, z0, profile)
         sensor = f"\\_SB.{z['sensor']}"
+        psl = ",\n                             ".join(zone_processors(c, z))
         out += [
             f"// zone {z['name']}: {z['why']}",
             f"ThermalZone ({z['name']})",
@@ -244,7 +269,7 @@ def inline_includes(path, depth=0):
 
 def check_dsdt(c, text):
     paths = _asl_paths(text)
-    for p in list(c["cooled_p_cluster"]) + [c["smc_device"]]:
+    for p in all_processors(c) + [c["smc_device"]]:
         if p not in paths:
             raise ValueError(f"{p} is not defined in the DSDT")
 

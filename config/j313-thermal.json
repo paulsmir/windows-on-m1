@@ -17,14 +17,16 @@
      "margin_mc": 0, "poll_ms": 1000, "failsafe_after": 5,
      "why": "battery hotspot (Asahi hwmon-laptop label); 31 idle, 39.5 peak (EXP2937)"}
   ],
-  "cooled_p_cluster": ["\\_SB.SOC.CLU1.CPU4", "\\_SB.SOC.CLU1.CPU5", "\\_SB.SOC.CLU1.CPU6", "\\_SB.SOC.CLU1.CPU7"],
+  "processor_groups": {
+    "p_cluster": ["\\_SB.SOC.CLU1.CPU4", "\\_SB.SOC.CLU1.CPU5", "\\_SB.SOC.CLU1.CPU6", "\\_SB.SOC.CLU1.CPU7"],
+    "e_cluster": ["\\_SB.SOC.CLU0.CPU0", "\\_SB.SOC.CLU0.CPU1", "\\_SB.SOC.CLU0.CPU2", "\\_SB.SOC.CLU0.CPU3"]},
   "zones": [
     {"name": "TZCP", "sensor": "TSN0", "psv_c": 110.0, "crt_c": null, "tc1": 1, "tc2": 1, "tsp_ds": 10, "mtl_pct": 50,
-     "psl": "cooled_p_cluster", "why": "OS acts ~10 C under the firmware plateau, as CLPC keeps the SoC off its clamp"},
+     "psl": "p_cluster", "why": "OS acts ~10 C under the firmware plateau, as CLPC keeps the SoC off its clamp"},
     {"name": "TZCE", "sensor": "TSN1", "psv_c": 108.0, "crt_c": null, "tc1": 1, "tc2": 1, "tsp_ds": 10, "mtl_pct": 50,
-     "psl": "cooled_p_cluster", "why": "keep Te3z off 110 (bench target); its heat source is the P cluster"},
+     "psl": "p_cluster", "why": "keep Te3z off 110 (bench target); its heat source is the P cluster"},
     {"name": "TZBT", "sensor": "TSN2", "psv_c": 45.0, "crt_c": null, "tc1": 1, "tc2": 1, "tsp_ds": 10, "mtl_pct": 50,
-     "psl": "cooled_p_cluster", "why": "margin under common Li-ion charge limits (U: Apple limit unknown)"}
+     "psl": "p_cluster", "why": "margin under common Li-ion charge limits (U: Apple limit unknown)"}
   ],
   "profiles": {
     "t0-unreachable": {"psv_override_c": 150.0,
@@ -42,6 +44,9 @@
     "t1c": {"why": "T1c: T1 _PSV/MTL with TC1 0, TC2 3, TSP 1 s on both CPU zones: 3 %/K per second at the measured gain, no rate term on a sensor with a 1.7 K p90 1 s step (EXP2960/EXP2961)",
             "zones": {
               "TZCP": {"tc1": 0, "tc2": 3, "tsp_ds": 10, "why": "integral only, 3x the T1 slope"},
-              "TZCE": {"tc1": 0, "tc2": 3, "tsp_ds": 10, "why": "integral only, 3x the T1 slope"}}}
+              "TZCE": {"tc1": 0, "tc2": 3, "tsp_ds": 10, "why": "integral only, 3x the T1 slope"}}},
+    "t1e": {"why": "T1E: T1 with one change, TZCE _PSL = the E cluster: Te3z is an eACC sensor (ADT smctempsensor0 key list vs MTR names) and the E cluster ran at its top state, never limited, in every FULL of EXP2960/EXP2961",
+            "zones": {
+              "TZCE": {"psl": "e_cluster", "why": "limit the cluster whose sensor this is; TZCP keeps the P cluster"}}}
   }
 }
