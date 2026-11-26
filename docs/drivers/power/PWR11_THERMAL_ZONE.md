@@ -630,3 +630,31 @@ back to back).
 - portability: no machine data in code (contract tests).
 
 KEEP makes the T1 pair standing. DROP returns to the recovery pair.
+
+## EXP2947 correction: zone `_DSM` function 2 returns a String (2026-11-26)
+
+**EXP2947 (TZ0001 + 0.1.0.19): the sensor half passed and the zone half failed.**
+- Sensors: APPL0009 0..2 started, `_DSD` evaluated (U9 positive), ReadOk 240, 0 fail-safe.
+- Zones: all three `ACPI\ThermalZone` devnodes Code 10, ProblemStatus 0xC0140009
+  STATUS_ACPI_INVALID_OBJTYPE. WaitRequests 0, so the thermal manager never opened a sensor.
+
+**Cause (strongest, offline).** Function 2 was `Return (\_SB.TSN0)`, which evaluates to a Device
+object. It is the only object in the zone whose type is not plain Integer/Buffer/Package.
+- Microsoft's prose says "a reference to the device".
+- Microsoft's only published sample (design guide, temperature sensors) returns the path as a
+  String: `Case (2) { Return ("\_SB.TSEN") }`.
+
+**Fix.** Commit 3017404d: function 2 returns `"\\_SB.TSN<n>"`.
+- In AML: StringPrefix 0x0D followed by `\_SB.TSN<n>`. Checked with iasl: 0 errors, and the
+  disassembly differs from the earlier fragment only in those three lines.
+- `test_dsm_fn2_returns_path_string` fails on the old generator and passes on the new one.
+- AppleSmc stays at 0.1.0.19.
+
+**Mu inputs** (Mu ids MUCPCWIFISMCTZ0002 / TZ1002): `.local/handoff/night-20261126/drv-power-mu-thermal-v2/`.
+- Same tree, flags and G1 gate as before.
+- Not built yet: the build needs the bench free.
+
+**Next suspects if the zones still fail:**
+- `_TMP` absent. A design-guide sentence asks for it but was not verified verbatim, and the sensor
+  sample has none.
+- `_PSL` versus `_TZD` (both are documented).
