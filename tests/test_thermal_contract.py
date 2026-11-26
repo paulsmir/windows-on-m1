@@ -119,6 +119,12 @@ class ThermalContract(unittest.TestCase):
         refuses(lambda c: c.__setitem__("cooled_p_cluster", []))
         refuses(lambda c: c["sensors"][1].__setitem__("uid", 0))
         refuses(lambda c: c["zones"][0].__setitem__("psv_c", 150.5))     # never reportable by the sensor
+        # per-profile zone rows: only the documented constants, inside their ranges
+        refuses(lambda c: c["profiles"]["t2"]["zones"]["TZCP"].__setitem__("tsp_ds", 0))
+        refuses(lambda c: c["profiles"]["t2"]["zones"]["TZCP"].__setitem__("mtl_pct", 101))
+        refuses(lambda c: c["profiles"]["t2"]["zones"]["TZCP"].__setitem__("tc2", 0.5))   # integers only
+        refuses(lambda c: c["profiles"]["t2"]["zones"]["TZCP"].__setitem__("sensor", "TSN1"))
+        refuses(lambda c: c["profiles"]["t2"]["zones"].__setitem__("TZXX", {"tc1": 0}))
         gen.validate(cfg())
 
     def test_crt_when_allowed(self):
@@ -133,8 +139,25 @@ class ThermalContract(unittest.TestCase):
 
     def test_checked_in_fragments_current(self):
         for profile, name in (("t0-unreachable", "J313AppleSmcThermalT0.asl.inc"),
-                              ("t1", "J313AppleSmcThermalT1.asl.inc")):
+                              ("t1", "J313AppleSmcThermalT1.asl.inc"),
+                              ("t2", "J313AppleSmcThermalT2.asl.inc")):
             self.assertEqual((ACPI / name).read_text(), gen.render(cfg(), profile), name)
+
+    def test_render_t2(self):
+        asl = gen.render(cfg(), "t2")
+        zone = lambda n: asl[asl.index(f"ThermalZone ({n})"):].split("\n}\n")[0]
+        cp, ce, bt = zone("TZCP"), zone("TZCE"), zone("TZBT")
+        for z in (cp, ce):
+            self.assertIn("Return (73) }", z)                 # MTL 73 (EXP2853 cap)
+            self.assertIn("Name (_TC1, 0)", z)
+            self.assertIn("Name (_TC2, 1)", z)
+            self.assertIn("Name (_TSP, 50)", z)
+        self.assertIn("Name (_PSV, 3732)", cp)                # 100.0 C
+        self.assertIn("Name (_PSV, 3812)", ce)                # T1 108.0 C kept
+        t1 = gen.render(cfg(), "t1")
+        self.assertEqual(bt, t1[t1.index("ThermalZone (TZBT)"):].split("\n}\n")[0])  # battery zone = T1
+        self.assertIn('"apple,sensor-failsafe-dk", 3752', asl)  # fail-safe follows the T2 _PSV (+2 K)
+        self.assertNotIn("_CRT", asl)
 
     def test_no_machine_keys_in_generator(self):
         src = GEN.read_text()

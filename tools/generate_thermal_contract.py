@@ -59,6 +59,14 @@ def validate(c):
     if not c.get("cooled_p_cluster"):
         raise ValueError("cooled_p_cluster must list processors")
     used = set()
+    profiles = c.get("profiles", {})
+    for name, p in profiles.items():
+        for zn, ov in p.get("zones", {}).items():
+            if zn not in {z["name"] for z in c["zones"]}:
+                raise ValueError(f"profile {name}: unknown zone {zn}")
+            bad = set(ov) - ZONE_OVERRIDES
+            if bad:
+                raise ValueError(f"profile {name} zone {zn}: not overridable {sorted(bad)}")
     for z in c["zones"]:
         if not re.fullmatch(r"[A-Z0-9_]{4}", z["name"]):
             raise ValueError(f"zone name {z['name']}")
@@ -69,14 +77,8 @@ def validate(c):
         used.add(z["sensor"])
         if "hot_c" in z:
             raise ValueError("_HOT requests S4, which this platform does not support")
-        if not 0 < z["tsp_ds"] <= 600:
-            raise ValueError("_TSP must be > 0 (tenths of a second)")
-        if not 0 <= z["mtl_pct"] <= 100:
-            raise ValueError("mtl_pct")
-        if z["tc1"] < 0 or z["tc2"] < 0:
-            raise ValueError("_TC1/_TC2")
-        if not 0 < z["psv_c"] < SENSOR_MAX_C:
-            raise ValueError("_PSV must lie inside the sensor's valid range")
+        for ez in [effective_zone(c, z, pn) for pn in profiles] or [z]:
+            check_zone_numbers(ez)
         if z.get("psl") != "cooled_p_cluster":
             raise ValueError("psl must name cooled_p_cluster")
         crt = z.get("crt_c")
@@ -94,8 +96,32 @@ def validate(c):
             raise ValueError("profile name")
 
 
+# Per-profile zone constants (a profile row may change these, nothing else). Ranges: _TSP "in
+# tenths of a second ... Must be greater than zero"; the minimum throttle limit is "a percentage";
+# _TC1/_TC2 have no documented range (Microsoft thermal design guide), so non-negative integers.
+ZONE_OVERRIDES = {"psv_c", "tc1", "tc2", "tsp_ds", "mtl_pct", "why"}
+
+
+def effective_zone(c, z, profile):
+    ov = c["profiles"][profile].get("zones", {}).get(z["name"], {})
+    return {**z, **ov}
+
+
+def check_zone_numbers(z):
+    if not isinstance(z["tsp_ds"], int) or not 0 < z["tsp_ds"] <= 600:
+        raise ValueError("_TSP must be an integer > 0 (tenths of a second)")
+    if not isinstance(z["mtl_pct"], int) or not 0 <= z["mtl_pct"] <= 100:
+        raise ValueError("mtl_pct")
+    for k in ("tc1", "tc2"):
+        if not isinstance(z[k], int) or z[k] < 0:
+            raise ValueError("_TC1/_TC2 must be non-negative integers")
+    if not 0 < z["psv_c"] < SENSOR_MAX_C:
+        raise ValueError("_PSV must lie inside the sensor's valid range")
+
+
 def zone_numbers(c, z, profile):
     p = c["profiles"][profile]
+    z = effective_zone(c, z, profile)
     psv = p.get("psv_override_c", z["psv_c"])
     crt = z.get("crt_c")
     return dk(psv), (dk(crt) if crt is not None else 0)
@@ -146,8 +172,9 @@ def render(c, profile):
             "}",
         ]
     psl = ",\n                             ".join(c["cooled_p_cluster"])
-    for z in c["zones"]:
-        psv_dk, crt_dk = zone_numbers(c, z, profile)
+    for z0 in c["zones"]:
+        psv_dk, crt_dk = zone_numbers(c, z0, profile)
+        z = effective_zone(c, z0, profile)
         sensor = f"\\_SB.{z['sensor']}"
         out += [
             f"// zone {z['name']}: {z['why']}",

@@ -114,9 +114,10 @@ def check(c, profile, amls):
         m = re.match(r"=\s*([0-9A-Fa-f]+)", v)
         return int(m.group(1), 16) if t == "Integer" and m else None
 
-    for z in c["zones"]:
+    for z0 in c["zones"]:
+        z = gen.effective_zone(c, z0, profile)
         n = z["name"]
-        psv_dk, crt_dk = gen.zone_numbers(c, z, profile)
+        psv_dk, crt_dk = gen.zone_numbers(c, z0, profile)
         sensor_path = f"{ZONE_SCOPE}.{z['sensor']}"
         t, v = r[(n, "_DSM fn0")]
         mask = re.search(r"0000:\s*([0-9A-Fa-f]{2})", v)

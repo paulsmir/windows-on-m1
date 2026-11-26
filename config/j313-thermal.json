@@ -29,6 +29,12 @@
   "profiles": {
     "t0-unreachable": {"psv_override_c": 150.0,
                        "why": "T0: zone and sensors present, trip points never reached: no behaviour change (proves wiring and U2)"},
-    "t1": {"why": "T1: the real thresholds above"}
+    "t1": {"why": "T1: the real thresholds above"},
+    "t2": {"why": "T2: gentlest documented response with integer constants: the limit pins at MTL 73 (EXP2853: a 73 % P-core cap removes the GPU firmware ceiling at -1.6 % cold) while TCMz stays above 100, instead of a 50<->100 sawtooth",
+           "zones": {
+             "TZCP": {"psv_c": 100.0, "tc1": 0, "tc2": 1, "tsp_ds": 50, "mtl_pct": 73,
+                      "why": "_PSV below the die temperature at the 73 % cap so the integral term holds the floor; _TC1 0 drops the 5 s rate kick; _TSP 5 s cuts PPM transitions"},
+             "TZCE": {"tc1": 0, "tc2": 1, "tsp_ds": 50, "mtl_pct": 73,
+                      "why": "backstop on Te3z at the T1 _PSV 108 with the same gentle constants and floor"}}}
   }
 }
