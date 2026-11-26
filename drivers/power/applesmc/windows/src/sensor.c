@@ -196,13 +196,13 @@ static NTSTATUS SensorReadDsd(PAPPLESMC_SENSOR S)
     status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(S->Device), NULL, IOCTL_ACPI_EVAL_METHOD,
                                                &inD, &outD, NULL, &info);
     if (!NT_SUCCESS(status) || out->Signature != ACPI_EVAL_OUTPUT_BUFFER_SIGNATURE ||
-        out->Length > SENSOR_DSD_BYTES || out->Length < FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument)) {
+        out->Length > SENSOR_DSD_BYTES || out->Length < (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument)) {
         S->ConfigStatus = APPLESMC_SENSOR_CFG_DSD_EVAL;
         ExFreePoolWithTag(out, SENSOR_TAG);
         return NT_SUCCESS(status) ? STATUS_DEVICE_CONFIGURATION_ERROR : status;
     }
     args = (const UCHAR *)out->Argument;
-    len = out->Length - FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
+    len = out->Length - (ULONG)FIELD_OFFSET(ACPI_EVAL_OUTPUT_BUFFER, Argument);
     count = out->Count;
 
     RtlZeroMemory(&S->Cfg, sizeof(S->Cfg));
