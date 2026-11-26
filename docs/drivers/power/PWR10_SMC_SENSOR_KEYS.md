@@ -231,6 +231,63 @@ battery interface, and uses only `IOCTL_APPLESMC_KEY`.
   - SMC traffic visible in the HV log as faults.
 - **Portability:** the path holds no machine data, so KEEP costs nothing on M4 Pro.
 
+## Bench result EXP2937 (2026-11-26): KEEP
+
+Run by the bench line on the standing pair; package 0.1.0.16 from build `7d05ba6c` (sys hash
+`741c5895`). Evidence: `.local/experiments/EXP2937-lev-smcsensor/evidence/lev/` in the main
+checkout (smc-log.csv sha256 `ec6e1defdccb54069a4eaa499a4a3cfb146d0c822113d8f1ae34da543e8370b8`,
+smc-census.csv sha256 `6dddddbf7f00d2a5c43cf3742539fb58c25219f6f3116619c64d9ac6cea68a64`).
+
+**Measured (R):**
+- B0 gate PASS after install (boot 5305, start 88, Started); battery read 96 %.
+- Census: 1413 of 1529 names before the bench's 120 s alarm cut it at index 1413 (`rLD7`).
+  Names sort in ASCII order, so every `T*`/`P*` key was already covered.
+- Live temperature families that decode as `flt` with plausible values: `Tp*`/`Te*` (CPU
+  clusters), `Tc*`/`Th*`/`Ts*`, `TCMz`/`TCMb`, `TVD0`, `TB0T`..`TB2T`, `TH0x`, `TCHP`, `TW0P`.
+  Power: `PSTR`, `PHPC`, `PDTR`, `PMVC` and others.
+- No live GPU-die SMC key: `Tg1b` and `Tg4b` read 0.0; `TG0B`, `TG0C`, `TG0H`, `TG0V`, `TG1B`,
+  `TG2B` and `TR*d` answer an error at sizes 4, 2 and 1. 76 census rows are errors; they are the
+  KeyErrors 417 of the size probes, kept out of the battery Errors as designed.
+- Logger: 16 keys at 1 Hz for 909 s next to GravityMark, 14546 rows, 0 non-ok rows. Ranges
+  under load: `Tp4z` 64.6..119.9, `TCMz` 64.6..120.3, `Te3z` 62.6..111.3, `Th0z` 41.2..88.2,
+  `TB0T` 31.1..39.5 (degC); `PSTR` 7.0..23.0, `PHPC` 2.6..18.2 (W).
+- Telemetry after the run: KeyCount 1529, Commands 23290, KeyCommands 16614, KeyTimeouts 0,
+  KeyDisabled 0, Errors 0, SentMgmt 0, KeyRefused 0.
+- Rollback verified: SmcKeyAccess deleted, the 0.1.0.16 OEM package removed with `/uninstall`,
+  sys hash back to `37f51934` (0.1.0.15), battery 94 % and charging.
+
+**Interpretation (I):**
+- The SMC exposes CPU-cluster and SoC/board temperatures but no GPU-die temperature on this
+  machine. That supports the unknown-1 reading above: GPU_MTR_Temp_Sensor4 is the on-die
+  PMGR/AGX sensor, not an SMC key. A GPU-die reading from Windows needs the direct sensor path
+  (unknown 4), not more SMC keys.
+- `TCMz` and `Tp*z` reach about 120 under GravityMark. The `z` suffix behaves like a cluster
+  maximum. With the CPU heat finding (P cores drive the firmware ceiling), these keys are the
+  input for the thermal zone.
+- The error rows that report result 0x00 are probably size mismatches on keys larger than 4 bytes (live
+  mode reads at most 4). Key info through the shared buffer will settle them.
+
+**Verdict: KEEP.**
+- All four KEEP criteria hold: B0 PASS; KeyTimeouts 0, Errors 0, SentMgmt 0; the
+  logger load is 16 reads/s, inside the measured burst; die-class CPU keys exist.
+- Heat: no measurable cost, and the run produced the heat map the thermal zone needs.
+- Portability: no machine data in the path; the key list for J313 is now measured data for the
+  per-machine table.
+- The logger stays a bench instrument; SmcKeyAccess stays off by default.
+
+**Tool notes from the run, fixed after it (tool only, driver unchanged):**
+- A log started from a non-elevated scheduled task left a header-only CSV with the cause only on
+  stderr. The tool now checks access with a count request before it opens the CSV and prints
+  the cause on stdout and stderr (`smcsensor: ERROR ...: access denied; ... run as SYSTEM or with
+  highest privileges`).
+- The census prints its lower duration bound (`at least N s`: one name per key at the rate). For
+  1529 keys at 20/s that is at least 77 s plus the sensor reads: give it a timeout of 180 s or
+  more.
+- Rebuilt tool: commit `d555f181`, `smcsensor.exe` sha256
+  `826a842a803819ad26f46fea40c7ff9fbf670d76041683c57e803877bbe4e358`, in
+  `.local/handoff/night-20261126/drv-power-tool-smcsensor-d555/` (power worktree). The driver
+  package stays 0.1.0.16 from `7d05ba6c`.
+
 ## Guest RTC 21.7 minutes behind on one boot (plan row C4)
 
 - **SMC and RTC hardware state cannot explain it (R).** Nothing on the guest's clock path reads
