@@ -41,6 +41,7 @@
     <ClCompile Include="src\battery.c" />
     <ClCompile Include="src\events.c" />
     <ClCompile Include="src\keys.c" />
+    <ClCompile Include="src\sensor.c" />
     <ClCompile Include="..\common\smc_proto.c" />
     <ClCompile Include="..\common\smc_value.c" />
     <ClCompile Include="..\common\smc_battery.c" />
@@ -50,6 +51,8 @@
     <ClCompile Include="..\common\smc_ring.c" />
     <ClCompile Include="..\common\smc_buttons.c" />
     <ClCompile Include="..\common\smc_keys.c" />
+    <ClCompile Include="..\common\smc_thermal.c" />
+    <ClCompile Include="..\common\smc_acpi_props.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\applesmc_device.h" />

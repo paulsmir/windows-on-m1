@@ -19,10 +19,14 @@ _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG config;
+    WDFDRIVER driver;
+    NTSTATUS status;
     WDF_DRIVER_CONFIG_INIT(&config, AppleSmcEvtDeviceAdd);
     config.DriverPoolTag = APPLESMC_POOL_TAG;
-    return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config,
-                           WDF_NO_HANDLE);
+    status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
+    if (!NT_SUCCESS(status))
+        return status;
+    return AppleSmcSensorDriverInit(driver); /* PWR11 in-driver SMC registry */
 }
 
 _Use_decl_annotations_
@@ -37,6 +41,10 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     NTSTATUS status;
     BOOLEAN buttons = FALSE;
     UNREFERENCED_PARAMETER(Driver);
+
+    /* PWR11: the same binary serves the thermal-zone sensors (ACPI\APPL0009). */
+    if (AppleSmcIsSensorDevice(DeviceInit))
+        return AppleSmcSensorDeviceAdd(DeviceInit);
 
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_BATTERY);
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
@@ -208,6 +216,7 @@ NTSTATUS AppleSmcEvtPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRES
             WdfRegistryClose(key);
         }
     }
+    AppleSmcRegisterSmc(ctx); /* PWR11: thermal sensors read through this device from now on */
     return STATUS_SUCCESS;
 }
 
@@ -342,6 +351,7 @@ NTSTATUS AppleSmcEvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
 {
     PAPPLESMC_DEVICE ctx = AppleSmcGetDevice(Device);
     UNREFERENCED_PARAMETER(Translated);
+    AppleSmcUnregisterSmc(ctx); /* PWR11: waits out a sensor read; sensors go fail-safe after 5 s */
     /* Device removal (not system shutdown, not Dx): hand back a session this driver woke, as
      * Asahi macsmc does on unbind (apple_smc_rtkit_shutdown -> apple_rtkit_quiesce) and m1n1
      * smc_shutdown does after its own use. A live-attached session is left exactly as found. */

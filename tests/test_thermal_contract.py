@@ -44,7 +44,7 @@ class ThermalContract(unittest.TestCase):
 
     def test_render_t1(self):
         asl = gen.render(cfg(), "t1")
-        self.assertIn('Name (_HID, "APPL0010")', asl)
+        self.assertIn('Name (_HID, "APPL0009")', asl)
         for name, key, psv in (("TZCP", "TCMz", 3832), ("TZCE", "Te3z", 3812), ("TZBT", "TB0T", 3182)):
             self.assertRegex(asl, rf"ThermalZone \({name}\)")
             self.assertIn(f'"apple,sensor-key", "{key}"', asl)

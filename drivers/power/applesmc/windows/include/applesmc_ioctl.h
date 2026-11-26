@@ -169,4 +169,40 @@ typedef struct _APPLESMC_KEY_RESPONSE {
 #define IOCTL_APPLESMC_KEY \
     CTL_CODE(FILE_DEVICE_APPLESMC, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS)
 
+/*
+ * PWR11 thermal-zone sensor (ACPI\APPL0009, one devnode per zone). It answers the Windows
+ * IOCTL_THERMAL_READ_TEMPERATURE (poclass.h) in tenths of a kelvin and writes this receipt to
+ * its device key as REG_BINARY "SensorReceipt" at start, on every fail-safe transition and
+ * every 30 readings. No new IOCTL: the sensor reads the SMC inside the driver (same binary as
+ * the SMC role), through a separate read-only key path.
+ */
+#define APPLESMC_SENSOR_RECEIPT_MAGIC 0x52534D53u /* 'SMSR' */
+#define APPLESMC_SENSOR_RECEIPT_VERSION 1u
+/* ConfigStatus */
+#define APPLESMC_SENSOR_CFG_OK 0u
+#define APPLESMC_SENSOR_CFG_DSD_EVAL 1u   /* _DSD evaluation failed */
+#define APPLESMC_SENSOR_CFG_MISSING 2u    /* a required property is absent */
+#define APPLESMC_SENSOR_CFG_INVALID 3u    /* values out of range (smc_thermal_cfg_check) */
+
+typedef struct _APPLESMC_SENSOR_RECEIPT {
+    unsigned int Magic, Version;
+    unsigned int Uid;            /* ACPI _UID of the sensor device (0 if unknown) */
+    unsigned int Key, Size, Type;
+    unsigned int PollMs;
+    unsigned int ConfigStatus;   /* APPLESMC_SENSOR_CFG_* */
+    unsigned int ReportedDk;     /* what Windows gets now */
+    unsigned int LastValidDk;
+    unsigned int FailsafeDk;
+    unsigned int Failsafe;       /* 1: reporting the fail-safe value now */
+    unsigned int Ticks, Valid, Invalid;
+    unsigned int FailsafeEntries;/* normal -> fail-safe transitions (startup excluded) */
+    unsigned int FailsafeTicks;
+    unsigned int CrtSuppressed;
+    unsigned int ReadOk, ReadRefused, ReadSmcError, ReadNoSmc, ReadUndecoded;
+    unsigned int LastRefusal;    /* enum smc_krefusal of the last failed read */
+    unsigned int WaitRequests, WaitImmediate, WaitQueued, WaitSatisfied, WaitExpired, WaitBad;
+    unsigned int BootId, SinceBootMs;
+    unsigned int Writes;
+} APPLESMC_SENSOR_RECEIPT;
+
 #endif

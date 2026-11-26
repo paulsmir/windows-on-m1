@@ -23,7 +23,8 @@
 #define APPLESMC_QUIESCE_ACK_US SMC_QUIESCE_ACK_US /* per ack; Asahi apple_rtkit_quiesce 1 s */
 #define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
 #define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
-#define APPLESMC_TELEMETRY_EVERY_POLLS 6u /* registry snapshot at least every 30 s (EXP2787) */
+#define APPLESMC_TELEMETRY_EVERY_POLLS 6u
+#define APPLESMC_THERMAL_HOLDOFF_US 30000000u /* registry snapshot at least every 30 s (EXP2787) */
 
 typedef struct _APPLESMC_DEVICE {
     WDFDEVICE Device;
@@ -103,6 +104,9 @@ typedef struct _APPLESMC_DEVICE {
      * re-initialised at every PrepareHardware, so a timeout disables it for one start only. */
     struct smc_keypath KeyPath;
     ULONG KeyAccess;           /* SmcKeyAccess as read at the last key request */
+    /* PWR11: the thermal sensors' own read-only key path (guarded by Lock). A timeout holds it
+     * off for APPLESMC_THERMAL_HOLDOFF_US, then it retries: a sensor's fail-safe never latches. */
+    struct smc_keypath ThermalPath;
 } APPLESMC_DEVICE, *PAPPLESMC_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(APPLESMC_DEVICE, AppleSmcGetDevice)
@@ -143,6 +147,20 @@ _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsSetInterfaces(_Inout_ PAPPLES
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcKeyPreprocess(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ PIRP Irp);
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcKeyIoctl(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ WDFREQUEST Request);
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcKeyPathReset(_Inout_ PAPPLESMC_DEVICE Ctx);
+
+/* keys.c (PWR11): one read of a sensor key for a thermal sensor. Returns TRUE and the decoded
+ * value when the read and its decode succeeded; *Refusal gets enum smc_krefusal otherwise
+ * (SMC_KR_NOT_READY when the device is not in D0). Takes Ctx->Lock. */
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN AppleSmcThermalRead(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ smc_key Key,
+                                                           _In_ ULONG Size, _In_ ULONG Type,
+                                                           _Out_ LONGLONG *Milli, _Out_ PULONG Refusal);
+
+/* sensor.c (PWR11): thermal-zone sensor role (ACPI\APPL0009) and the in-driver SMC registry. */
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcSensorDriverInit(_In_ WDFDRIVER Driver);
+_IRQL_requires_(PASSIVE_LEVEL) BOOLEAN AppleSmcIsSensorDevice(_In_ PWDFDEVICE_INIT DeviceInit);
+_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcSensorDeviceAdd(_Inout_ PWDFDEVICE_INIT DeviceInit);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcRegisterSmc(_In_ PAPPLESMC_DEVICE Ctx);
+_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcUnregisterSmc(_In_ PAPPLESMC_DEVICE Ctx);
 
 /* platform.c */
 void AppleSmcPlatformInit(_In_ PAPPLESMC_DEVICE Ctx, _Out_ struct smc_platform *Platform);

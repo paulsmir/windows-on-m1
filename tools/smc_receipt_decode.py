@@ -55,6 +55,12 @@ R_V3 = "BootTimeUnix State".split()
 R_V4 = "BootId SinceBootMs".split()
 RECEIPT_STARTED, RECEIPT_RESULT = 1, 2
 BOOT_TOLERANCE_S = 30
+# PWR11 thermal sensor receipt (APPLESMC_SENSOR_RECEIPT v1, "SensorReceipt" on each APPL0009 devnode)
+SENSOR_V1 = ("Magic Version Uid Key Size Type PollMs ConfigStatus ReportedDk LastValidDk FailsafeDk "
+             "Failsafe Ticks Valid Invalid FailsafeEntries FailsafeTicks CrtSuppressed ReadOk "
+             "ReadRefused ReadSmcError ReadNoSmc ReadUndecoded LastRefusal WaitRequests WaitImmediate "
+             "WaitQueued WaitSatisfied WaitExpired WaitBad BootId SinceBootMs Writes").split()
+SENSOR_CFG = {0: "ok", 1: "dsd-eval", 2: "missing", 3: "invalid"}
 SIGNED = {"LastStartStatus", "Rate", "ClientStatus", "NtStatus"}
 
 
@@ -125,6 +131,45 @@ def decode_receipt(b):
         x, off = _u32s(b, off, R_V4)
         r.update(x)
     return r
+
+
+def decode_sensor(b):
+    r, _ = _u32s(b, 0, SENSOR_V1)
+    if r["Magic"] != 0x52534D53:
+        raise ValueError("not SMSR sensor receipt")
+    return r
+
+
+def fourcc(v):
+    return "".join(chr(c) if 32 <= c < 127 else "?" for c in v.to_bytes(4, "big"))
+
+
+def dk_c(dk):
+    return f"{(dk - 2731.5) / 10:.1f}C"
+
+
+def sensor_gate(vals, boot_id=None):
+    """T0/T1 per-sensor gate: configured, reading the SMC, not in fail-safe now, no fail-safe
+    entry, no critical suppression, this boot."""
+    if "SensorReceipt" not in vals:
+        return ["no SensorReceipt"]
+    r = decode_sensor(vals["SensorReceipt"])
+    fails = []
+    if r["ConfigStatus"]:
+        fails.append(f"ConfigStatus {SENSOR_CFG.get(r['ConfigStatus'], r['ConfigStatus'])}")
+    if not r["ReadOk"]:
+        fails.append("ReadOk 0 (never read the SMC)")
+    if r["Failsafe"]:
+        fails.append("Failsafe 1 now")
+    if r["FailsafeEntries"]:
+        fails.append(f"FailsafeEntries {r['FailsafeEntries']}")
+    if r["CrtSuppressed"]:
+        fails.append(f"CrtSuppressed {r['CrtSuppressed']}")
+    if r["WaitRequests"] == 0:
+        fails.append("WaitRequests 0 (no thermal-manager read: zone not bound, U2)")
+    if boot_id is not None and r["BootId"] != boot_id:
+        fails.append(f"BootId {r['BootId']} != {boot_id}")
+    return fails
 
 
 def parse_reg(text):
@@ -214,6 +259,14 @@ def show(vals):
         if "ChargeState" in r:
             r["ChargeState"] = CHARGE.get(r["ChargeState"], r["ChargeState"])
         print("START_RECEIPT", " ".join(f"{k}={v}" for k, v in r.items()))
+    if "SensorReceipt" in vals:
+        r = decode_sensor(vals["SensorReceipt"])
+        out = dict(r)
+        out["Key"], out["Type"] = fourcc(r["Key"]), fourcc(r["Type"])
+        out["ConfigStatus"] = SENSOR_CFG.get(r["ConfigStatus"], r["ConfigStatus"])
+        for k in ("ReportedDk", "LastValidDk", "FailsafeDk"):
+            out[k] = f"{r[k]}({dk_c(r[k])})"
+        print("SENSOR_RECEIPT", " ".join(f"{k}={v}" for k, v in out.items() if k != "Magic"))
     for k in ("StartCount", "QuiesceReceipt", "SmcStartMode", "SmcWakeFallback", "AllowRtkitWake"):
         if k in vals:
             print(f"{k}={vals[k]}")
@@ -301,6 +354,23 @@ def selftest():
     text = ("    SmcTelemetry    REG_BINARY    " + bytes(v6).hex().upper() + "\n"
             "    StartCount    REG_DWORD    0x2\n")
     assert parse_reg(text)["StartCount"] == 2
+
+    # PWR11 sensor receipt
+    import struct as _st
+    sv = dict.fromkeys(SENSOR_V1, 0)
+    sv.update(Magic=0x52534D53, Version=1, Key=0x54434D7A, Type=0x666C7420, Size=4, PollMs=1000,
+              ReportedDk=3632, LastValidDk=3632, FailsafeDk=3852, Ticks=60, Valid=60, ReadOk=60,
+              WaitRequests=12, BootId=5305, Writes=3)
+    blob = b"".join(_st.pack("<I", sv[n]) for n in SENSOR_V1)
+    assert len(blob) == 33 * 4
+    d = decode_sensor(blob)
+    assert fourcc(d["Key"]) == "TCMz" and fourcc(d["Type"]) == "flt " and dk_c(3632) == "90.0C"
+    assert sensor_gate({"SensorReceipt": blob}, 5305) == []
+    sv.update(Failsafe=1, FailsafeEntries=1)
+    bad = b"".join(_st.pack("<I", sv[n]) for n in SENSOR_V1)
+    f = sensor_gate({"SensorReceipt": bad}, 5305)
+    assert "Failsafe 1 now" in f and "FailsafeEntries 1" in f, f
+    assert sensor_gate({}, None) == ["no SensorReceipt"]
     print("smc_receipt_decode selftest OK")
 
 
@@ -310,6 +380,14 @@ def main(argv):
         return 0
     vals = parse_reg(open(argv[1], encoding="utf-8", errors="replace").read())
     show(vals)
+    def arg(name, conv):
+        if name not in argv or argv.index(name) + 1 >= len(argv):
+            return None
+        return conv(argv[argv.index(name) + 1])
+    if "--sensor-gate" in argv:
+        fails = sensor_gate(vals, arg("--boot-id", int))
+        print("SENSOR_GATE PASS" if not fails else "SENSOR_GATE FAIL " + "; ".join(fails))
+        return 0 if not fails else 1
     if "--b0-gate" in argv:
         def arg(name, conv):
             if name not in argv or argv.index(name) + 1 >= len(argv):

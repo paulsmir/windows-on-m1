@@ -182,7 +182,14 @@ class ReadOnlyPolicy(unittest.TestCase):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
         self.assertIn("Class=Battery", inf)
         self.assertIn("{72631E54-78A4-11D0-BCF7-00AA00B7B32A}", inf)
-        self.assertEqual(re.findall(r"ACPI\\\\?APPL\d{4}", inf), ["ACPI\\APPL0008"])
+        # PWR11: APPL0009 (thermal sensor) binds the same binary without the battery class code
+        self.assertEqual(re.findall(r"ACPI\\\\?APPL\d{4}", inf), ["ACPI\\APPL0008", "ACPI\\APPL0009"])
+        self.assertIn("AppleSmc_Install,ACPI\\APPL0008", inf)
+        self.assertIn("AppleSmcSensor_Install,ACPI\\APPL0009", inf)
+        sensor = inf[inf.index("[AppleSmcSensor_Install.NT]"):inf.index("[AppleSmcSensor_Install.NT.Services]")]
+        self.assertNotIn("Battery_Inst", sensor)
+        self.assertNotIn("battery.inf", sensor)
+        self.assertEqual(len(re.findall(r"AddService=AppleSmc,", inf)), 2)
 
 
 class DriverMessagePolicy(unittest.TestCase):
@@ -548,6 +555,85 @@ class KeyPathPwr10(unittest.TestCase):
             r = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("test_smcsensor: OK", r.stdout)
+
+class ThermalSensorPwr11(unittest.TestCase):
+    """PWR11: thermal-zone sensor role (ACPI\\APPL0009) in the same binary."""
+
+    def setUp(self):
+        strip = lambda t: re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+        self.sensor = strip((DRV / "windows/src/sensor.c").read_text())
+        self.keys = strip((DRV / "windows/src/keys.c").read_text())
+        self.drv = strip((DRV / "windows/src/driver.c").read_text())
+        self.thermal = strip((DRV / "common/smc_thermal.c").read_text())
+        self.props = strip((DRV / "common/smc_acpi_props.c").read_text())
+        self.ioctl = (DRV / "windows/include/applesmc_ioctl.h").read_text()
+
+    def test_no_new_ioctl_surface(self):
+        # the sensor answers only the Windows thermal IOCTL; the SMC read is an in-driver call
+        self.assertEqual(re.findall(r"IOCTL_\w+", self.sensor),
+                         ["IOCTL_ACPI_EVAL_METHOD", "IOCTL_THERMAL_READ_TEMPERATURE"])
+        self.assertNotIn("IOCTL_APPLESMC", self.sensor)
+        callers = [n for n, src in (("sensor.c", self.sensor), ("driver.c", self.drv))
+                   if "AppleSmcThermalRead(" in src]
+        self.assertEqual(callers, ["sensor.c"])
+        # the thermal read is the read-only key path (allow-list + read commands), its own bucket
+        body = self.keys[self.keys.index("BOOLEAN AppleSmcThermalRead("):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("SMC_KOP_READ", body)
+        self.assertIn("smc_keypath_do(&Ctx->ThermalPath", body)
+        self.assertNotIn("KeyAccess", body)
+
+    def test_thermal_path_holds_off_instead_of_latching(self):
+        self.assertIn("smc_keypath_set_holdoff(&Ctx->ThermalPath, APPLESMC_THERMAL_HOLDOFF_US)", self.keys)
+        self.assertNotIn("set_holdoff(&Ctx->KeyPath", self.keys)   # PWR10 tool path unchanged
+
+    def test_sensor_has_no_battery_or_smc_ownership(self):
+        for bad in ("GUID_DEVICE_BATTERY", "BatteryClass", "MmMapIoSpace", "smc_client_",
+                    "smc_rtkit", "WdfInterruptCreate"):
+            self.assertNotIn(bad, self.sensor, bad)
+
+    def test_every_read_feeds_the_state_machine(self):
+        body = self.sensor[self.sensor.index("static void SensorReadOnce"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("smc_thermal_tick(&S->St, &S->Cfg, ok ? 1 : 0, milli)", body)
+        # a fail-safe transition writes the receipt at once (architect condition 1)
+        self.assertIn("failsafe_entries != S->LastFailsafeEntries", body)
+
+    def test_registry_lifecycle(self):
+        prep = self.drv[self.drv.index("NTSTATUS AppleSmcEvtPrepareHardware"):]
+        prep = prep[:prep.index("\n}\n")]
+        self.assertTrue(prep.rstrip().endswith("return STATUS_SUCCESS;"))
+        self.assertRegex(prep, r"AppleSmcRegisterSmc\(ctx\);\s*\n\s*return STATUS_SUCCESS;$")
+        rel = self.drv[self.drv.index("NTSTATUS AppleSmcEvtReleaseHardware"):]
+        first = rel[rel.index("{"):][:400]
+        self.assertIn("AppleSmcUnregisterSmc(ctx);", first)
+        self.assertLess(rel.index("AppleSmcUnregisterSmc"), rel.index("WdfWaitLockAcquire(ctx->Lock"))
+        self.assertIn("if (AppleSmcIsSensorDevice(DeviceInit))", self.drv)
+
+    def test_receipt_matches_decoder(self):
+        hdr = self.ioctl[self.ioctl.index("typedef struct _APPLESMC_SENSOR_RECEIPT"):]
+        hdr = hdr[:hdr.index("} APPLESMC_SENSOR_RECEIPT;")]
+        hdr = re.sub(r"/\*.*?\*/", "", hdr, flags=re.S)
+        names = []
+        for decl in re.findall(r"unsigned int ([^;]+);", hdr):
+            names += [n.strip() for n in decl.split(",")]
+        self.assertEqual(len(names), 33)
+        self.assertIn("C_ASSERT(sizeof(APPLESMC_SENSOR_RECEIPT) == 33 * sizeof(unsigned int));",
+                      (DRV / "windows/src/sensor.c").read_text())
+        sys.path.insert(0, str(ROOT / "tools"))
+        import smc_receipt_decode as dec
+        self.assertEqual(dec.SENSOR_V1, names)
+
+    def test_no_machine_keys(self):
+        pat = re.compile(r"\"[TP][A-Za-z0-9]{3}\"|SMC_KEY4\('[TP]'")
+        for name, src in (("sensor.c", self.sensor), ("smc_thermal.c", self.thermal),
+                          ("smc_acpi_props.c", self.props)):
+            self.assertIsNone(pat.search(src), name)
+
+    def test_inf_version(self):
+        inf = (DRV / "windows/AppleSmc.inf").read_text()
+        self.assertIn("DriverVer=11/26/2026,0.1.0.17", inf)
+
 
 if __name__ == "__main__":
     unittest.main()

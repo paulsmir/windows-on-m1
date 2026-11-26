@@ -4,7 +4,7 @@
   "soc": "t8103",
   "source": "EXP2937 SMC sensor decode (drv-power-exp2937-smc-temperature-decode); PWR11_THERMAL_ZONE.md",
   "smc_device": "\\_SB.SMC0",
-  "sensor_hid": "APPL0010",
+  "sensor_hid": "APPL0009",
   "observed_max_c": {"TCMz": 120.3, "Te3z": 111.3, "TB0T": 39.5},
   "sensors": [
     {"name": "TSN0", "uid": 0, "role": "cpu-p", "key": "TCMz", "type": "flt ", "size": 4,

@@ -5,7 +5,7 @@
 Windows contract (Microsoft thermal design guide): the zone's _DSM (UUID 14d399cd-...) function 2
 returns the temperature-sensor device and the zone carries _DEP on it; the sensor driver answers
 IOCTL_THERMAL_READ_TEMPERATURE in tenths of a kelvin. The zone and its sensor are one unit, so
-the ASL fragment and the AppleSmc version that serves APPL0010 move together.
+the ASL fragment and the AppleSmc version that serves APPL0009 move together.
 
 Every machine value (keys, margins, thresholds, cooled processors) lives in the JSON; the
 generator and the driver hold none.

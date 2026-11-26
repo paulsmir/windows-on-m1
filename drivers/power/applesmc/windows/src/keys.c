@@ -23,7 +23,41 @@ void AppleSmcKeyPathReset(PAPPLESMC_DEVICE Ctx)
 {
     WdfWaitLockAcquire(Ctx->Lock, NULL);
     smc_keypath_init(&Ctx->KeyPath, AppleSmcNowUs());
+    smc_keypath_init(&Ctx->ThermalPath, AppleSmcNowUs());
+    smc_keypath_set_holdoff(&Ctx->ThermalPath, APPLESMC_THERMAL_HOLDOFF_US);
     WdfWaitLockRelease(Ctx->Lock);
+}
+
+/* PWR11: not reachable from any IOCTL; called by the sensor role inside this driver only. The
+ * key path's allow-list (sensor classes) and read-only command set apply unchanged, and the
+ * SmcKeyAccess gate does not: that gate covers the diagnostic user path (PWR10). */
+_Use_decl_annotations_
+BOOLEAN AppleSmcThermalRead(PAPPLESMC_DEVICE Ctx, smc_key Key, ULONG Size, ULONG Type, LONGLONG *Milli,
+                            PULONG Refusal)
+{
+    struct smc_key_req q;
+    struct smc_key_resp r;
+    RtlZeroMemory(&q, sizeof(q));
+    RtlZeroMemory(&r, sizeof(r));
+    q.op = SMC_KOP_READ;
+    q.key = Key;
+    q.size = Size;
+    q.type_hint = Type;
+    *Milli = 0;
+    WdfWaitLockAcquire(Ctx->Lock, NULL);
+    if (!Ctx->InD0) {
+        r.refusal = SMC_KR_NOT_READY;
+        Ctx->ThermalPath.requests++;
+        Ctx->ThermalPath.refused++;
+    } else {
+        smc_keypath_do(&Ctx->ThermalPath, &Ctx->Client, AppleSmcNowUs(), &q, &r);
+    }
+    WdfWaitLockRelease(Ctx->Lock);
+    *Refusal = r.refusal;
+    if (r.refusal != SMC_KR_OK || !r.decoded)
+        return FALSE;
+    *Milli = r.milli;
+    return TRUE;
 }
 
 static ULONG AppleSmcKeyAccessValue(PAPPLESMC_DEVICE Ctx)
