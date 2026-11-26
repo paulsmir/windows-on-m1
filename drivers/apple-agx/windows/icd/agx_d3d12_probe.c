@@ -10143,7 +10143,11 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* JFLOOR (job-floor microbenchmark, named step): agx_d3d12_probe_jfloor.h */
+#include "agx_d3d12_probe_jfloor.h"
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
+    {"JFLOOR", jfloor},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
