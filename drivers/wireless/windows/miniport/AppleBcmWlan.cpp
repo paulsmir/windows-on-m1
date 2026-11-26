@@ -213,6 +213,7 @@ typedef struct WLAN_CONTEXT {
     volatile LONG RadioTaskOps, RadioStatusInds, RadioStatusLast, RadioStatusGen, RadioTaskLast, RadioOffAssoc;
     volatile LONG SwRadioOn;         /* 0.1.71.0: the host's software radio state (1 until a SET_RADIO_STATE off) */
     volatile LONG RadioReported;     /* 0.1.71.0: the software state last indicated, BCM_RADIO_NONE before any */
+    bcm_radio_ring RadioRing;        /* 0.1.71.1: one entry per SET_RADIO_STATE task (worker only) */
     volatile LONG Aborts, AbortsRunning, AbortsQueued, AbortsNoTarget, AbortTargetId, AbortScanFw;
     volatile LONG LocationPrivacy;   /* last WDI_SET_LOCATION_PRIVACY value, -1 = never set */
     volatile LONG IdsBeyondTable;
@@ -834,6 +835,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanRadioStatusLast", (ULONG)w->RadioStatusLast);
     BcmWriteReceipt(Device, L"WlanRadioStatusGen", (ULONG)w->RadioStatusGen);
     BcmWriteReceipt(Device, L"WlanRadioOffAssoc", (ULONG)w->RadioOffAssoc);
+    BcmWriteReceipt(Device, L"WlanRadioTaskSeq", w->RadioRing.seq);                  /* 0.1.71.1 */
+    BcmWriteReceiptBinary(Device, L"WlanRadioTaskRing", (PVOID)w->RadioRing.e, (ULONG)sizeof(w->RadioRing.e));
     BcmWriteReceipt(Device, L"WlanRadioOn", w->RadioOn ? 1u : 0u);
     BcmWriteReceipt(Device, L"WlanAborts", (ULONG)w->Aborts);
     BcmWriteReceipt(Device, L"WlanAbortsRunning", (ULONG)w->AbortsRunning);
@@ -1582,8 +1585,10 @@ static VOID WlanIndicateDisassociation(_In_ WDFDEVICE Device, _In_ USHORT PortId
 }
 
 /* 0.1.71.0, PASSIVE: unsolicited WDI_INDICATION_RADIO_STATUS (WiFiCxModel.xml: RadioState =
- * WDI_RADIO_STATUS {HardwareState, SoftwareState}; object Port, so the station adapter's port).
- * No hardware switch exists on this machine: HardwareState is always TRUE. */
+ * WDI_RADIO_STATUS {HardwareState, SoftwareState}).  0.1.71.1 (EXP2975: with the station adapter's
+ * port the host kept its radio state On): PortId WDI_PORT_ANY, as Microsoft's WDI sample sends it
+ * (Windows-driver-samples network/wlan/WDI: wdiext_IndicateRadioStatus ->
+ * wdi_UnsolicitedIndication(bAdapterObj TRUE)).  No hardware switch: HardwareState is TRUE. */
 static VOID WlanIndicateRadioStatus(_In_ WDFDEVICE Device, _In_ ULONG SoftwareOn)
 {
     PWLAN_CONTEXT w = WlanGetContext(Device);
@@ -1600,7 +1605,7 @@ static VOID WlanIndicateRadioStatus(_In_ WDFDEVICE Device, _In_ ULONG SoftwareOn
         WDFMEMORY mem = NULL;
         PWDI_MESSAGE_HEADER m = (PWDI_MESSAGE_HEADER)buf;
         RtlZeroMemory(m, sizeof(*m));
-        m->PortId = w->Adapter ? (WDI_PORT_ID)WifiAdapterGetPortId(w->Adapter) : WDI_PORT_ID_ADAPTER;
+        m->PortId = WDI_PORT_ANY;
         m->TransactionId = 0;
         m->Status = NDIS_STATUS_SUCCESS;
         if (NT_SUCCESS(WdfMemoryCreatePreallocated(WDF_NO_OBJECT_ATTRIBUTES, buf, len, &mem))) {
@@ -2223,6 +2228,9 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             now = bcm_radio_reported(work->Arg, was ? 1u : 0u, NT_SUCCESS(st) ? 1 : 0);
             w->RadioTaskLast = (LONG)((work->Arg ? 1u : 0u) | (was ? 2u : 0u) | (now << 2) | (op << 4));
             InterlockedIncrement(&w->RadioTaskOps);
+            bcm_radio_ring_push(&w->RadioRing, work->Hdr.PortId, work->Hdr.TransactionId, work->Arg,
+                                was ? 1u : 0u, now, op, NT_SUCCESS(st) ? 1u : 0u,
+                                (uint32_t)InterlockedCompareExchange(&w->ResetTasks, 0, 0), BcmBusNowMs(bus));
             WlanIndicateRadioStatus(device, now);
             WlanIndicateHeader(device, WDI_INDICATION_SET_RADIO_STATE_COMPLETE, &work->Hdr,
                                NT_SUCCESS(st) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
@@ -3654,6 +3662,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
         w->SwRadioOn = 1;                         /* 0.1.71.0: capability SoftwareRadioState TRUE */
         w->RadioReported = (LONG)BCM_RADIO_NONE;
+        bcm_radio_ring_init(&w->RadioRing);       /* 0.1.71.1 */
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
         {

@@ -604,6 +604,27 @@ static void test_radio_state(void)
     assert(bcm_radio_d0_indicate(1, 1) == 0 && bcm_radio_d0_indicate(0, 0) == 0);
     assert(bcm_radio_d0_indicate(1, 0) == 1);                   /* off reported, now up: say on */
     assert(bcm_radio_d0_indicate(0, 1) == 1);                   /* on reported, now down: say off */
+    /* 0.1.71.1 (EXP2975: five SET_RADIO_STATE per WinRT Off): one ring entry per task */
+    {
+        bcm_radio_ring r;
+        uint32_t i;
+        memset(&r, 0xa5, sizeof(r));
+        bcm_radio_ring_init(&r);
+        assert(r.seq == 0);
+        for (i = 0; i < BCM_RADIO_RING_N; i++)
+            assert(r.e[i][0] == 0xffffffffu && r.e[i][1] == 0xffffffffu && r.e[i][2] == 0xffffffffu);
+        bcm_radio_ring_push(&r, 0xffff, 0x1234, 0, 1, 0, BCM_RADIO_DOWN, 1, 7, 1000);
+        assert(r.seq == 1);
+        assert(r.e[0][0] == (0xffffu << 16 | 0x1234u));
+        assert(r.e[0][1] == (0u | 1u << 1 | 0u << 2 | BCM_RADIO_DOWN << 4 | 1u << 6 | 7u << 16));
+        assert(r.e[0][2] == 1000);
+        bcm_radio_ring_push(&r, 0, 0x10005, 1, 0, 0, BCM_RADIO_UP, 0, 0x12345, 2000);   /* txid / resets truncated */
+        assert(r.e[1][0] == 0x0005u && r.e[1][1] == (1u | BCM_RADIO_UP << 4 | 0x2345u << 16));
+        for (i = 0; i < 2 * BCM_RADIO_RING_N; i++)
+            bcm_radio_ring_push(&r, 1, i, 1, 1, 1, BCM_RADIO_KEEP, 1, i, i);
+        assert(r.seq == 2 + 2 * BCM_RADIO_RING_N);
+        assert(r.e[(r.seq - 1) % BCM_RADIO_RING_N][2] == 2 * BCM_RADIO_RING_N - 1);   /* newest wins */
+    }
 }
 
 int main(void)

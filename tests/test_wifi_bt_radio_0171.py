@@ -43,9 +43,13 @@ class Radio0171(unittest.TestCase):
         self.assertIn("d.RadioState.SoftwareState = SoftwareOn ? TRUE : FALSE;", f)
         self.assertIn("GenerateWdiIndicationRadioStatusFromIhv(&d, sizeof(WDI_MESSAGE_HEADER), &ctx, &len, &buf)", f)
         self.assertIn("WifiDeviceReceiveIndication(Device, WDI_INDICATION_RADIO_STATUS, mem);", f)
-        # unsolicited: TransactionId 0; object Port: the station adapter's port, else the adapter id
+        # unsolicited: TransactionId 0.  0.1.71.1 (EXP2975: with the station port the host kept
+        # its radio state On): PortId WDI_PORT_ANY, as Microsoft's WDI sample
+        # (Windows-driver-samples network/wlan/WDI, WDI_Common.c wdiext_IndicateRadioStatus ->
+        # wdi_UnsolicitedIndication(bAdapterObj TRUE) -> PortId = WDI_PORT_ANY)
         self.assertIn("m->TransactionId = 0;", f)
-        self.assertIn("m->PortId = w->Adapter ? (WDI_PORT_ID)WifiAdapterGetPortId(w->Adapter) : WDI_PORT_ID_ADAPTER;", f)
+        self.assertIn("m->PortId = WDI_PORT_ANY;", f)
+        self.assertNotIn("WifiAdapterGetPortId", f)
         self.assertIn("FreeGenerated(buf);", f)
 
     def test_d0_follows_the_host_software_state(self):
@@ -60,6 +64,14 @@ class Radio0171(unittest.TestCase):
         self.assertIn("InterlockedExchange(&w->RadioReported, SoftwareOn ? 1 : 0);", f)
         self.assertIn("w->SwRadioOn = 1;", MINI)
         self.assertIn("w->RadioReported = (LONG)BCM_RADIO_NONE;", MINI)
+
+    def test_per_task_ring(self):
+        c = case(MINI, "        case WLAN_WORK_RADIO: {")
+        self.assertIn("bcm_radio_ring_push(&w->RadioRing, work->Hdr.PortId, work->Hdr.TransactionId, work->Arg,", c)
+        self.assertLess(c.index("bcm_radio_ring_push("), c.index("WDI_INDICATION_SET_RADIO_STATE_COMPLETE"))
+        self.assertIn("bcm_radio_ring_init(&w->RadioRing);", MINI)
+        self.assertIn('BcmWriteReceiptBinary(Device, L"WlanRadioTaskRing", (PVOID)w->RadioRing.e, (ULONG)sizeof(w->RadioRing.e));', MINI)
+        self.assertIn('BcmWriteReceipt(Device, L"WlanRadioTaskSeq", w->RadioRing.seq);', MINI)
 
     def test_receipts(self):
         for r in ("WlanRadioStatusInds", "WlanRadioStatusLast", "WlanRadioStatusGen", "WlanRadioTaskLast",

@@ -543,5 +543,16 @@ uint32_t bcm_radio_reported(uint32_t want_on, uint32_t was_on, int ok);
 #define BCM_RADIO_NONE 0xffffffffu
 uint32_t bcm_radio_d0_up(uint32_t host_on);
 uint32_t bcm_radio_d0_indicate(uint32_t is_on, uint32_t last_reported);
+/* 0.1.71.1: per SET_RADIO_STATE task, 3 words: [0] header PortId << 16 | TransactionId & 0xffff;
+ * [1] asked | was on << 1 | now << 2 | op << 4 | completed OK << 6 | DOT11_RESET tasks so far << 16;
+ * [2] ms since start.  Slot = seq % N (newest overwrites the oldest); unused slots 0xffffffff. */
+#define BCM_RADIO_RING_N 8u
+typedef struct bcm_radio_ring {
+    uint32_t seq;
+    uint32_t e[BCM_RADIO_RING_N][3];
+} bcm_radio_ring;
+void bcm_radio_ring_init(bcm_radio_ring *r);
+void bcm_radio_ring_push(bcm_radio_ring *r, uint32_t port, uint32_t txid, uint32_t asked, uint32_t was,
+                         uint32_t now, uint32_t op, uint32_t ok, uint32_t resets, uint32_t ms);
 
 #endif

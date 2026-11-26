@@ -974,3 +974,20 @@ uint32_t bcm_radio_d0_indicate(uint32_t is_on, uint32_t last_reported)
         return on ? 0u : 1u;             /* the host assumes the capability's software state on */
     return (last_reported != 0u ? 1u : 0u) != on ? 1u : 0u;
 }
+
+void bcm_radio_ring_init(bcm_radio_ring *r)
+{
+    memset(r, 0xff, sizeof(*r));
+    r->seq = 0;
+}
+
+void bcm_radio_ring_push(bcm_radio_ring *r, uint32_t port, uint32_t txid, uint32_t asked, uint32_t was,
+                         uint32_t now, uint32_t op, uint32_t ok, uint32_t resets, uint32_t ms)
+{
+    uint32_t *e = r->e[r->seq % BCM_RADIO_RING_N];
+    e[0] = (port & 0xffffu) << 16 | (txid & 0xffffu);
+    e[1] = (asked ? 1u : 0u) | (was ? 2u : 0u) | (now ? 4u : 0u) | (op & 3u) << 4 | (ok ? 0x40u : 0u) |
+           (resets & 0xffffu) << 16;
+    e[2] = ms;
+    r->seq++;
+}
