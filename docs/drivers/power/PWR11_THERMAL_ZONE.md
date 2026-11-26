@@ -1551,3 +1551,39 @@ Labels: R = read from source or the EXP2967 evidence, I = inference, U = unknown
 - Pass: client `Timeouts 0` and `IdMismatch 0`, and `KeyTimeouts 0`.
 - A recovered hold-off (`KeyTimeouts > 0` with the logger continuing) is reported, but it fails the
   gate, because after (a) it means a real non-answer.
+
+## Trip values after the AGX mailbox IRQ (architect question 2026-11-26; note only, no build)
+
+**Context (R, EXP2969, ACTUAL 0bbd1bd01):**
+- With MUCPCWIFISMCIRQ01 (line 887), the KMD completion spin is gone.
+- FULL ×3 = 8776 / 8777 / 8774 with no zone. Tp4z above 110 for 0 / 0 / 6 / 15 s. The P cluster runs at 1305 MHz instead of 2962.
+- The zones are now judged on CPU-bound load and as protection.
+- TZ0003 / TZ1003 / TZ1E02 carry the zone deltas of TZ0002 / TZ1002 / TZ1E01 unchanged on that base.
+
+**Where each number came from:**
+
+| Zone | _PSV | Derived from | Depends on the GPU-load data? |
+|---|---|---|---|
+| TZCE (Te3z) | 108 | 3 K under the source-backed bound: ADT `gpu-sochot-temp` 111 on the z scale; eACC3 `invokes-sochot` = 1 (R, "Raw hard bounds") | No. It is a hardware bound. |
+| TZCP (TCMz) | 110 | Rev 1: "about 10 °C under the firmware plateau 118–120 seen under GravityMark" (EXP2937) | The reasoning does, the value does not. TCMz is the maximum of the z keys, pACC2–9 invoke SOCHOT (R), so 110 sits 1 K under the same bound 111. |
+
+**Answer (I, with the reason):**
+1. **Keep both values as protection.** Both are anchored to one source-backed bound, SOCHOT 111 on the z scale. That bound is a firmware limit read from the ADT, not a workload measurement, so it does not change because the GPU heat went away.
+2. **The 118–120 plateau argument is retired.** It described the GPU firmware's own ceiling under GPU load, a regime IRQ01 largely removes. TZCP's justification becomes "1 K under SOCHOT 111", the same rule as TZCE. On M4 Pro this is derivable from the ADT, unlike a plateau that needs a sustained run.
+3. **Do not re-derive from performance data in general.** Re-derive only on one of three predeclared outcomes of the CPU check's arm A (IRQ01, no zone, cpuload 8-thread and P-only, 600 s):
+   - **(a) Zones inert under CPU load:** max TCMz < 110 and max Te3z < 108. Keep. The zones are pure protection and cost nothing; T1/T1E judged only on "never worse".
+   - **(b) The firmware clamps first:** a z key crosses 111, and CPU frequency falls in steps that %Passive Limit does not explain. Lower that zone's _PSV so the OS acts first and gently: 2 K per step, one zone per run, never below the arm-A steady value minus 5 K.
+   - **(c) The zone costs CPU score with no firmware clamp in arm A:** the zone engages in the T1 arm, the score falls outside the −2 % band, and arm A shows no clamp at the same load. Raise that _PSV toward 111, never above it.
+4. **TZCE's cooled cluster is a data question under CPU load (I).** The P-cluster choice (rev 1) rested on GPU-load runs where Te3z followed the P load. In an 8-thread run the E cores are loaded too. Arm A's Te3x slope against E and P utilisation decides between T1 and T1E without new theory.
+5. **Instruments:** z maxima and time above 108/110/111 per key from `smc-log.csv`; %Passive Limit and P/E frequency from typeperf. The GPUCOL ring temperatures are idle means and are not used (they are not load temperatures).
+
+**Portability (per-SoC table; the rule is "_PSV = ADT SOCHOT bound − margin, on the z scale", with margins as JSON data):**
+
+| SoC (machine) | Bound source | P key | SoC-hot / E key | _PSV rule | Status |
+|---|---|---|---|---|---|
+| t8103 (J313) | ADT `sgx` `gpu-sochot-temp` 111; `mtrtempsensor*` `invokes-sochot` | TCMz (max of z) | Te3z (eACC3, +20 margin) | 111 − 1 (TCMz), 111 − 3 (Te3z) | R: bound and margins; I: margins chosen |
+| M4 Pro (next) | Same ADT properties, if present (U) | One zone per P cluster or a max key (census) | Census | Same rule; margins re-checked by its own arm A | U: needs the SMC key census + ADT read |
+| M2..M5 others | Same | Census | Census | Same | U |
+
+Nothing in this rule needs code. The generator reads the bound and margins from the per-machine JSON.
+If an SoC's ADT lacks `gpu-sochot-temp`, the fallback is the rev-1 method (a sustained-load plateau minus 10 K), recorded as I in that row.
