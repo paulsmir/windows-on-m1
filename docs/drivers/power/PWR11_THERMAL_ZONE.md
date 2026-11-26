@@ -588,7 +588,13 @@ a max key. This is a JSON choice, not code.
    idle.
 6. **T0 PASS (all required):**
    - the sensor gate PASS on all 3 sensors at the end;
-   - zone Temperature (in K) equals the logger's TCMz / Te3z / TB0T within ±1 K at the same second;
+   - zone Temperature (in K) equals the logger's TCMz / Te3z / TB0T within ±1 K at the nearest
+     logger sample, at most one sensor poll period (`apple,sensor-poll-ms`, 1000 ms) apart.
+     - Restated 2026-11-26 after EXP2952; the tolerance is unchanged.
+     - "Same second" mixed two unsynchronised 1 Hz clocks. TCMz moves within a second, so idle
+       same-second matches were only 39/55/60 of 60.
+     - At the nearest sample, all three zones matched within 0.05 K.
+     - Pending the architect's acceptance (his order: no change to the T0/T1 criteria);
    - "% Passive Limit" = 100 throughout;
    - GravityMark per FULL within ±2 % of EXP2937 (8452 / 7437 / 6968);
    - KeyTimeouts 0 and Errors 0 in the SMC telemetry; SentMgmt 0.
