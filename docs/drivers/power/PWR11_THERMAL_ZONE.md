@@ -939,3 +939,81 @@ TCMz ≥ Tp4z):
   - CPU-bound loads that heat TCMz above 100 are capped at 73 % too (the CS check covers it).
   - If the die at 73 % sits well below 100, the result is a 73↔~85 cycle every 10-20 s instead of
     a flat 73.
+
+## T1 reading, EXP2961 (2026-11-26, offline from the bench's typeperf.csv; no hardware run here)
+
+**Source:** EXP2961 `evidence/lev/typeperf.csv`: 1791 samples at 1 s. Columns: zone temperatures
+(High Precision, dK), % Passive Limit, Throttle Reasons, Processor Information. The U3WIN lines in
+`run.log`. EXP2960 (T0) typeperf for the like-for-like noise comparison.
+
+**U3 (R):**
+- 0 NEGATIVE, 18 POSITIVE, 13 UNCLEAR.
+- Each of the 13 UNCLEAR windows has its P-state between the cap from the window's lowest limit and
+  the P-state for the window's highest limit. The limit changed inside the 10 s window; this is not
+  a gap in the path.
+- The mechanism `% Passive Limit → PPM → CPPC Desired → P-state` holds on 9bddd9aa. The `_CPC` Max
+  register fix is not needed.
+
+**Engagement (R):**
+- 487 limited samples. TZCP was the limiting zone in 440, TZCE in 9, and the two were tied in 38.
+- Performance Limit Flags = 4 in every limited sample, and 0 otherwise.
+- Throttle Reasons on the limiting zone was 1.
+- Processor Information(0,4) % Performance Limit = (zone limit − 1) in most samples.
+- MTL 50 was reached 13 times, for 198 samples in total.
+
+**Effective gain: about one tenth of the dK formula (R, least squares on unclamped samples).**
+
+| Zone | n | Fitted `_TC1` | Fitted `_TC2` | Fit (R²) |
+|---|---|---|---|---|
+| TZCP | 276 | 0.06 % per dK | 0.10 % per dK | 0.70 |
+| TZCE | 116 | 0.09 % per dK | 0.08 % per dK | 0.74 |
+
+- The constants in the AML are 1 and 1. With the T1 aid's reading (temperatures in dK, 1 %/dK),
+  the gain would be 1 % per dK. The observed gain is about 1 % per **K** per sample.
+  - Example: TCMz at 111-113 °C lowered the limit by 2-4 points per second, not 10-30.
+- So Windows applies the formula about 10× more gently than the design guide's wording implies:
+  either temperatures in K or the constants in tenths. Which of the two is unknown (U); the fit
+  cannot separate them.
+  - The fit uses typeperf samples, which are not aligned with Windows' own `_TSP` samples. That
+    explains R² of about 0.7, not a different law.
+- **Corrections:**
+  - T1 aid table: "+5 % per second at 110.5 °C, MTL within 2 samples at 112.5" was 10× too fast.
+  - T2 design premise: "the smallest non-zero gain is 10 % per K per sample, so any crossed `_PSV`
+    gives a limit cycle" is **rejected**. T1 shows a slow integral descent (100 → 79 over 40 s at
+    1-3 K above `_PSV`), not an MTL↔100 cycle on single samples.
+
+**Sensor noise (R):**
+
+| Run | TCMz 1 s step above 100 °C, median | p90 | Te3z p90 |
+|---|---|---|---|
+| T0, EXP2960 (no throttling) | 0.4 K | 1.7 K | 0.8 K |
+| T1, EXP2961 | 0.5 K | 1.8 K | 0.9 K |
+
+- Throttling did not add temperature jitter.
+- Most of the ±3 °C TCMz swing therefore comes from the hot-spot sensor and the load itself, and is
+  present unthrottled.
+- The T1 KEEP bound "±3 °C" can be failed by an ideal controller. This bears on the criterion
+  (architect), not on the zone.
+
+**Te3z above 110 for 11 s (R + I):**
+- TZCE (`_PSV` 108) was the limiting zone in only 9 samples.
+- At 1 %/K, Te3z 2 K above `_PSV` lowers the limit by 2 points per second. Too slow to hold Te3z
+  under 110 when TZCP is not already limiting.
+- T0 had 158 s above 110, so T1 cut that by 93 %.
+
+**What this changes for T2 / T1b (I, for the architect's ruling):**
+- **The controller is gentle, not bang-bang.**
+  - Larger integer constants are usable: `_TC2` 10 ≈ the 10 %/K the aid assumed. `_TC2` 3-5 gives
+    3-5 %/K.
+  - The `_TC1` rate term acts on a sensor with a 1.7 K p90 step. At 1 %/K it adds about ±2 points
+    of noise per second. `_TC1` 0 removes that noise without slowing the response.
+- **TZ2001 as built** (`_PSV` 100, `_TC1` 0, `_TC2` 1, `_TSP` 5 s, MTL 73):
+  - Under the measured law it descends at about 1 % per K **per 5 s**: 100 → 73 needs about 27 K·samples
+    (about 27 s at 5 K over `_PSV`).
+  - It is smooth, but its "pin at 73 within 10 s" prediction is wrong by the same 10×.
+  - It still caps the die well before 110, because `_PSV` is 100.
+- **Candidate T1b** (one variable class: zone constants only; not built, awaiting the ruling):
+  - TZCP and TZCE `_TC1` 0, `_TC2` 3, `_TSP` 10 (1 s), `_PSV` and MTL as T1. That is 3 %/K per
+    second with no noise term.
+  - Or TZ2001 with `_TSP` 10, which restores the 5× rate.
+- The gate in `tools/check_thermal_aml.py` takes either from the profile row unchanged.
