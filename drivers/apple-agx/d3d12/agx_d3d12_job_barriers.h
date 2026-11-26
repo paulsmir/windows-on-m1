@@ -1455,4 +1455,57 @@ static inline unsigned AgxD3d12JobCrossCount(unsigned histogram, unsigned reason
   return histogram;
 }
 
+/* R6-ADMIT (receipt only, measure-d3d12-r6-admission): per position of a
+ * render-after-compute batch inside one ExecuteCommandLists (position 2 is
+ * GravityMark's R6, the render behind C5), how often each OV5 verdict
+ * (AgxD3d12JobRenderTaRefusal) came out: with the render's real prelude
+ * flag, and as if it had no prelude (the range check reason 9 hides).
+ * Buckets: 0 admitted, 1 reason 9 (CDM prelude), 2 reason 10 (vertex-stage
+ * conflict), 3 reason 11 (unplaceable), 4 reason 6 (non-draw work since the
+ * compute), 5 any other reason. Counts saturate at 0xffffffff. Nothing here
+ * reaches the command stream or the submission. */
+#define AGX_D3D12_JOB_ADMIT_POSITIONS 8u
+#define AGX_D3D12_JOB_ADMIT_BUCKETS 6u
+typedef struct AGX_D3D12_JOB_ADMISSION {
+  unsigned Executions, Renders, Position;
+  unsigned Real[AGX_D3D12_JOB_ADMIT_POSITIONS][AGX_D3D12_JOB_ADMIT_BUCKETS];
+  unsigned NoPrelude[AGX_D3D12_JOB_ADMIT_POSITIONS][AGX_D3D12_JOB_ADMIT_BUCKETS];
+} AGX_D3D12_JOB_ADMISSION;
+static inline unsigned AgxD3d12JobAdmitBucket(unsigned reason) {
+  return reason == 0u ? 0u : reason == 9u ? 1u : reason == 10u ? 2u : reason == 11u ? 3u : reason == 6u ? 4u : 5u;
+}
+static inline void AgxD3d12JobAdmitCount(unsigned *slot) {
+  if (*slot != 0xffffffffu) ++*slot;
+}
+/* one render-after-compute batch of the current execution; positions past
+ * the last are counted in Renders only */
+static inline void AgxD3d12JobAdmitNote(AGX_D3D12_JOB_ADMISSION *a, unsigned real, unsigned noprelude) {
+  if (a->Position < AGX_D3D12_JOB_ADMIT_POSITIONS) {
+    AgxD3d12JobAdmitCount(&a->Real[a->Position][AgxD3d12JobAdmitBucket(real)]);
+    AgxD3d12JobAdmitCount(&a->NoPrelude[a->Position][AgxD3d12JobAdmitBucket(noprelude)]);
+  }
+  ++a->Position;
+  AgxD3d12JobAdmitCount(&a->Renders);
+}
+/* an execution ended: 1 when it held a render-after-compute batch */
+static inline unsigned AgxD3d12JobAdmitExecution(AGX_D3D12_JOB_ADMISSION *a) {
+  const unsigned had = a->Position ? 1u : 0u;
+  if (had) AgxD3d12JobAdmitCount(&a->Executions);
+  a->Position = 0u;
+  return had;
+}
+/* receipt row for one position: {position, executions, renders, real buckets 0-5, no-prelude buckets 0-5} */
+#define AGX_D3D12_JOB_ADMIT_VALUES (3u + 2u * AGX_D3D12_JOB_ADMIT_BUCKETS)
+static inline void AgxD3d12JobAdmitValues(const AGX_D3D12_JOB_ADMISSION *a, unsigned position,
+                                          unsigned values[AGX_D3D12_JOB_ADMIT_VALUES]) {
+  unsigned b;
+  values[0] = position;
+  values[1] = a->Executions;
+  values[2] = a->Renders;
+  for (b = 0; b < AGX_D3D12_JOB_ADMIT_BUCKETS; ++b) {
+    values[3u + b] = a->Real[position][b];
+    values[3u + AGX_D3D12_JOB_ADMIT_BUCKETS + b] = a->NoPrelude[position][b];
+  }
+}
+
 #endif

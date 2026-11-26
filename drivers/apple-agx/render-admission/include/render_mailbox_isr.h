@@ -34,4 +34,22 @@ static __inline ADMISSION_MAILBOX_ISR_ACTION AdmissionMailboxIsrAction(
                                : AdmissionMailboxIsrDiscardFault;
 }
 
+
+/* L1b (GMCPU 2026-11-26: every standing Mu lacked line 887 and the default-on
+ * Wom1IrqCompletion stayed silently inert, the worker spinning half a P core):
+ * the KMD writes REG_DWORD Wom1IrqCompletionState at start so an inert
+ * feature reports itself.  Low byte: 1 armed (line listed, switch on), 2 inert
+ * (no line listed), 3 disabled (Wom1IrqCompletion = 0 with the line listed),
+ * 4 disabled and no line.  Bit 8: line listed; bit 9: switch on. */
+#define ADMISSION_IRQ_COMPLETION_ARMED 1u
+#define ADMISSION_IRQ_COMPLETION_INERT 2u
+#define ADMISSION_IRQ_COMPLETION_DISABLED 3u
+#define ADMISSION_IRQ_COMPLETION_DISABLED_INERT 4u
+static __inline unsigned int AdmissionIrqCompletionState(int LineListed, int SwitchOn) {
+  const unsigned int state =
+      LineListed ? (SwitchOn ? ADMISSION_IRQ_COMPLETION_ARMED : ADMISSION_IRQ_COMPLETION_DISABLED)
+                 : (SwitchOn ? ADMISSION_IRQ_COMPLETION_INERT : ADMISSION_IRQ_COMPLETION_DISABLED_INERT);
+  return state | (LineListed ? 0x100u : 0u) | (SwitchOn ? 0x200u : 0u);
+}
+
 #endif

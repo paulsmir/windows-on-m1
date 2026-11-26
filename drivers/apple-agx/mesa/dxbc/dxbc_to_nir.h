@@ -215,6 +215,17 @@ bool dxbc_nir_srv_dimensions(const struct nir_shader *nir,
 bool dxbc_nir_uav_dimensions(const struct nir_shader *nir,
                             uint8_t dimensions[DXBC_UAV_DIMENSION_SLOTS]);
 
+/* OV6c (job-tracker ranges only): how the translated shader reaches
+ * UAV-class memory. 2 it writes globally visible memory (a UAV store or
+ * atomic, an SSBO/global store or atomic: nir_intrinsic_writes_external_memory);
+ * 1 it only reads such memory (any image, SSBO, global or atomic intrinsic,
+ * by name, or a deref access to SSBO/global variables); 0 none. A NULL shader
+ * counts as 2. Read-only; gather before native consumes NIR. */
+#define DXBC_NIR_MEMORY_NONE 0u
+#define DXBC_NIR_MEMORY_READ 1u
+#define DXBC_NIR_MEMORY_WRITE 2u
+unsigned dxbc_nir_memory_access(const struct nir_shader *nir);
+
 /* The thread-group size (dcl_thread_group) and groupshared bytes of a
  * translated compute shader: the block the frontend's Dispatch launches and
  * the static shared memory of its pipe_compute_state. */
