@@ -949,3 +949,28 @@ uint32_t bcm_txburst_tick(bcm_txburst *b, uint32_t nz, const uint32_t hist_now[1
     b->bursts++;
     return 1;
 }
+
+uint32_t bcm_radio_action(uint32_t want_on, uint32_t is_on)
+{
+    if ((want_on != 0u) == (is_on != 0u))
+        return BCM_RADIO_KEEP;
+    return want_on ? BCM_RADIO_UP : BCM_RADIO_DOWN;
+}
+
+uint32_t bcm_radio_reported(uint32_t want_on, uint32_t was_on, int ok)
+{
+    return ok ? (want_on != 0u ? 1u : 0u) : (was_on != 0u ? 1u : 0u);
+}
+
+uint32_t bcm_radio_d0_up(uint32_t host_on)
+{
+    return host_on != 0u ? 1u : 0u;
+}
+
+uint32_t bcm_radio_d0_indicate(uint32_t is_on, uint32_t last_reported)
+{
+    uint32_t on = is_on != 0u ? 1u : 0u;
+    if (last_reported == BCM_RADIO_NONE)
+        return on ? 0u : 1u;             /* the host assumes the capability's software state on */
+    return (last_reported != 0u ? 1u : 0u) != on ? 1u : 0u;
+}

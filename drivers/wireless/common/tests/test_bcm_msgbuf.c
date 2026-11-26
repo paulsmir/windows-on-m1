@@ -578,8 +578,37 @@ static void test_txburst_and_chanclass(void)
     assert(b.first[3 + 4] == 0u && b.first[3 + 1] == 600u);   /* the code that went back reads 0 */
 }
 
+/* 0.1.71.0 (EXP2970 radio off -> on never reconnects): the SET_RADIO_STATE plan and the software
+ * radio state reported in WDI_INDICATION_RADIO_STATUS - what the radio IS after the task */
+static void test_radio_state(void)
+{
+    assert(bcm_radio_action(1, 1) == BCM_RADIO_KEEP);
+    assert(bcm_radio_action(0, 0) == BCM_RADIO_KEEP);
+    assert(bcm_radio_action(1, 0) == BCM_RADIO_UP);
+    assert(bcm_radio_action(0, 1) == BCM_RADIO_DOWN);
+    assert(bcm_radio_action(7, 0) == BCM_RADIO_UP);         /* any non-zero = on */
+    /* success: the requested state; failure: the state the radio stayed in */
+    assert(bcm_radio_reported(0, 1, 1) == 0);
+    assert(bcm_radio_reported(1, 0, 1) == 1);
+    assert(bcm_radio_reported(0, 1, 0) == 1);
+    assert(bcm_radio_reported(1, 0, 0) == 0);
+    assert(bcm_radio_reported(1, 1, 1) == 1 && bcm_radio_reported(1, 1, 0) == 1);
+    assert(bcm_radio_reported(0, 0, 1) == 0 && bcm_radio_reported(0, 0, 0) == 0);
+    assert(bcm_radio_reported(5, 0, 1) == 1);
+    /* D0 entry: the radio follows the host's last software state; RADIO_STATUS only when the host
+     * would otherwise hold a state the radio is not in (last = what was last indicated:
+     * BCM_RADIO_NONE before any indication, the host then assumes the capability's "on") */
+    assert(bcm_radio_d0_up(1) == 1 && bcm_radio_d0_up(0) == 0);
+    assert(bcm_radio_d0_indicate(1, BCM_RADIO_NONE) == 0);      /* boot, radio up: as before */
+    assert(bcm_radio_d0_indicate(0, BCM_RADIO_NONE) == 1);      /* boot, radio failed: say off */
+    assert(bcm_radio_d0_indicate(1, 1) == 0 && bcm_radio_d0_indicate(0, 0) == 0);
+    assert(bcm_radio_d0_indicate(1, 0) == 1);                   /* off reported, now up: say on */
+    assert(bcm_radio_d0_indicate(0, 1) == 1);                   /* on reported, now down: say off */
+}
+
 int main(void)
 {
+    test_radio_state();
     test_txburst_and_chanclass();
     test_recover_machine();
     test_fwhealth();

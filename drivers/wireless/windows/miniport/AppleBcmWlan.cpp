@@ -208,6 +208,11 @@ typedef struct WLAN_CONTEXT {
     volatile LONG ScanDoneActive, ScanDonePassive;   /* W3: what the bus actually ran */
     volatile LONG BssReported, BssDropped, BssNoFrame, BssIndications, BssIndicationErrors;
     volatile LONG ResetTasks, StatsGets, RadioTasks;
+    /* 0.1.71.0: SET_RADIO_STATE runs on the worker, RADIO_STATUS indications sent, the last one's
+     * software state (bit 0) / hardware (bit 1) / generator status, the last task's plan word */
+    volatile LONG RadioTaskOps, RadioStatusInds, RadioStatusLast, RadioStatusGen, RadioTaskLast, RadioOffAssoc;
+    volatile LONG SwRadioOn;         /* 0.1.71.0: the host's software radio state (1 until a SET_RADIO_STATE off) */
+    volatile LONG RadioReported;     /* 0.1.71.0: the software state last indicated, BCM_RADIO_NONE before any */
     volatile LONG Aborts, AbortsRunning, AbortsQueued, AbortsNoTarget, AbortTargetId, AbortScanFw;
     volatile LONG LocationPrivacy;   /* last WDI_SET_LOCATION_PRIVACY value, -1 = never set */
     volatile LONG IdsBeyondTable;
@@ -823,6 +828,12 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanResetTasks", (ULONG)w->ResetTasks);
     BcmWriteReceipt(Device, L"WlanStatsGets", (ULONG)w->StatsGets);
     BcmWriteReceipt(Device, L"WlanRadioTasks", (ULONG)w->RadioTasks);
+    BcmWriteReceipt(Device, L"WlanRadioTaskOps", (ULONG)w->RadioTaskOps);          /* 0.1.71.0 */
+    BcmWriteReceipt(Device, L"WlanRadioTaskLast", (ULONG)w->RadioTaskLast);
+    BcmWriteReceipt(Device, L"WlanRadioStatusInds", (ULONG)w->RadioStatusInds);
+    BcmWriteReceipt(Device, L"WlanRadioStatusLast", (ULONG)w->RadioStatusLast);
+    BcmWriteReceipt(Device, L"WlanRadioStatusGen", (ULONG)w->RadioStatusGen);
+    BcmWriteReceipt(Device, L"WlanRadioOffAssoc", (ULONG)w->RadioOffAssoc);
     BcmWriteReceipt(Device, L"WlanRadioOn", w->RadioOn ? 1u : 0u);
     BcmWriteReceipt(Device, L"WlanAborts", (ULONG)w->Aborts);
     BcmWriteReceipt(Device, L"WlanAbortsRunning", (ULONG)w->AbortsRunning);
@@ -1570,6 +1581,40 @@ static VOID WlanIndicateDisassociation(_In_ WDFDEVICE Device, _In_ USHORT PortId
         FreeGenerated(buf);
 }
 
+/* 0.1.71.0, PASSIVE: unsolicited WDI_INDICATION_RADIO_STATUS (WiFiCxModel.xml: RadioState =
+ * WDI_RADIO_STATUS {HardwareState, SoftwareState}; object Port, so the station adapter's port).
+ * No hardware switch exists on this machine: HardwareState is always TRUE. */
+static VOID WlanIndicateRadioStatus(_In_ WDFDEVICE Device, _In_ ULONG SoftwareOn)
+{
+    PWLAN_CONTEXT w = WlanGetContext(Device);
+    WDI_INDICATION_RADIO_STATUS_PARAMETERS d;
+    TLV_CONTEXT ctx = WlanTlvContext(Device);
+    UINT8 *buf = NULL;
+    ULONG len = 0;
+    NDIS_STATUS gs;
+    d.RadioState.HardwareState = TRUE;
+    d.RadioState.SoftwareState = SoftwareOn ? TRUE : FALSE;
+    gs = GenerateWdiIndicationRadioStatusFromIhv(&d, sizeof(WDI_MESSAGE_HEADER), &ctx, &len, &buf);
+    InterlockedExchange(&w->RadioStatusGen, (LONG)gs);
+    if (gs == NDIS_STATUS_SUCCESS && buf && len >= sizeof(WDI_MESSAGE_HEADER)) {
+        WDFMEMORY mem = NULL;
+        PWDI_MESSAGE_HEADER m = (PWDI_MESSAGE_HEADER)buf;
+        RtlZeroMemory(m, sizeof(*m));
+        m->PortId = w->Adapter ? (WDI_PORT_ID)WifiAdapterGetPortId(w->Adapter) : WDI_PORT_ID_ADAPTER;
+        m->TransactionId = 0;
+        m->Status = NDIS_STATUS_SUCCESS;
+        if (NT_SUCCESS(WdfMemoryCreatePreallocated(WDF_NO_OBJECT_ATTRIBUTES, buf, len, &mem))) {
+            WifiDeviceReceiveIndication(Device, WDI_INDICATION_RADIO_STATUS, mem);
+            WdfObjectDelete(mem);
+            InterlockedIncrement(&w->RadioStatusInds);
+            InterlockedExchange(&w->RadioStatusLast, (LONG)((SoftwareOn ? 1u : 0u) | 2u));
+            InterlockedExchange(&w->RadioReported, SoftwareOn ? 1 : 0);
+        }
+    }
+    if (buf)
+        FreeGenerated(buf);
+}
+
 /* 0.1.55.0, PASSIVE on the worker (serialised with scans and connects): a trapped firmware
  * (shared trap address or FWHALT).  An association is dropped and reported first, so Windows
  * never keeps a connected adapter that moves nothing; then the bus decides: restart the
@@ -2145,20 +2190,40 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             break;
         switch (work->Kind) {
         case WLAN_WORK_RADIO: {
+            /* 0.1.71.0 (EXP2970): the host's radio state follows WDI_INDICATION_RADIO_STATUS only,
+             * so every SET_RADIO_STATE - also a no-op or a failed one - reports what the radio is
+             * now, before the task completes (bcm_radio_action / bcm_radio_reported) */
             NTSTATUS st = STATUS_SUCCESS;
-            if (work->Arg && !w->RadioOn)
+            BOOLEAN was = w->RadioOn;
+            InterlockedExchange(&w->SwRadioOn, work->Arg ? 1 : 0);   /* D0 entry follows it */
+            ULONG op = bcm_radio_action(work->Arg, was ? 1u : 0u), now;
+            if (op == BCM_RADIO_UP) {
                 st = WlanRadioUp(device);
-            else if (!work->Arg && w->RadioOn) {
+            } else if (op == BCM_RADIO_DOWN) {
                 UCHAR v[4] = {0, 0, 0, 0};
                 LONG fw = 0;
                 ULONG rl = 0;
+                if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED) {
+                    /* the host disconnects before radio off (oid-wdi-task-set-radio-state); if it
+                     * did not, the link is ended and reported as any loss, before C_DOWN */
+                    (VOID)BcmBusDisconnect(bus, w->Bssid, 3u /* DEAUTH_LEAVING */, &fw);
+                    WlanDropPeer(device);
+                    WlanIndicateDisassociation(device, w->ConnPort, WDI_ASSOC_STATUS_RADIO_OFF);
+                    InterlockedIncrement(&w->RadioOffAssoc);
+                }
                 st = BcmIoctl(bus, 3u /* BRCMF_C_DOWN */, v, sizeof(v), NULL, 0, &fw, &rl);
-                if (st == STATUS_SUCCESS && fw == 0) {
+                if (st == STATUS_SUCCESS && fw != 0)
+                    st = STATUS_UNSUCCESSFUL;
+                if (st == STATUS_SUCCESS) {
                     w->RadioOn = FALSE;
                     w->Prepared = FALSE; /* C_UP again on the next radio on */
                 }
                 BcmWriteReceipt(device, L"WlanRadioDownFw", st == STATUS_SUCCESS ? (ULONG)fw : (ULONG)st);
             }
+            now = bcm_radio_reported(work->Arg, was ? 1u : 0u, NT_SUCCESS(st) ? 1 : 0);
+            w->RadioTaskLast = (LONG)((work->Arg ? 1u : 0u) | (was ? 2u : 0u) | (now << 2) | (op << 4));
+            InterlockedIncrement(&w->RadioTaskOps);
+            WlanIndicateRadioStatus(device, now);
             WlanIndicateHeader(device, WDI_INDICATION_SET_RADIO_STATE_COMPLETE, &work->Hdr,
                                NT_SUCCESS(st) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
             break;
@@ -3391,8 +3456,13 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
     BcmBusD0EntryPostInterruptsEnabled(Device); /* msgbuf up, ver, preinit + blobs */
     if (InterlockedCompareExchange(&BcmBusGetContext(Device)->RingsUp, 0, 0)) {
         WlanQueryFirmware(Device);
-        /* SoftwareRadioState is reported on: the radio is up when the adapter is (R6 sequence) */
-        (VOID)WlanRadioUp(Device);
+        /* 0.1.71.0: the radio follows the host's software state (on until a SET_RADIO_STATE off;
+         * the capability says on); RADIO_STATUS when the host would otherwise hold another state */
+        PWLAN_CONTEXT w = WlanGetContext(Device);
+        if (bcm_radio_d0_up((ULONG)InterlockedCompareExchange(&w->SwRadioOn, 0, 0)))
+            (VOID)WlanRadioUp(Device);
+        if (bcm_radio_d0_indicate(w->RadioOn ? 1u : 0u, (ULONG)InterlockedCompareExchange(&w->RadioReported, 0, 0)))
+            WlanIndicateRadioStatus(Device, w->RadioOn ? 1u : 0u);
         {
             /* W4 4b: data path hooks, then the RX pool (proven no-transmit in EXP2527) */
             PBCM_BUS bus = BcmBusGetContext(Device);
@@ -3582,6 +3652,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         }
         w->BeaconHeader = v <= BCM_BEACON_IES ? v : BCM_BEACON_BODY;
         w->ConnBtm = 0xff;                        /* 0.1.19.0: no connect parsed yet */
+        w->SwRadioOn = 1;                         /* 0.1.71.0: capability SoftwareRadioState TRUE */
+        w->RadioReported = (LONG)BCM_RADIO_NONE;
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
         {

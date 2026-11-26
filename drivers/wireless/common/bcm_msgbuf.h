@@ -531,4 +531,17 @@ uint32_t bcm_fwrecover_plan(uint32_t report_only, uint32_t max, uint64_t window,
                             uint32_t store_ok);
 uint32_t bcm_fwrecover_commit(uint32_t action, uint32_t write_ok);
 
+/* 0.1.71.0: WDI_TASK_SET_RADIO_STATE.  The host's software radio state follows only
+ * WDI_INDICATION_RADIO_STATUS ("is sent both when a software radio change is triggered by the
+ * host and when a hardware radio state change is detected", oid-wdi-task-set-radio-state);
+ * the indication reports what the radio is after the task, not what was asked. */
+#define BCM_RADIO_KEEP 0u
+#define BCM_RADIO_UP   1u
+#define BCM_RADIO_DOWN 2u
+uint32_t bcm_radio_action(uint32_t want_on, uint32_t is_on);
+uint32_t bcm_radio_reported(uint32_t want_on, uint32_t was_on, int ok);
+#define BCM_RADIO_NONE 0xffffffffu
+uint32_t bcm_radio_d0_up(uint32_t host_on);
+uint32_t bcm_radio_d0_indicate(uint32_t is_on, uint32_t last_reported);
+
 #endif
