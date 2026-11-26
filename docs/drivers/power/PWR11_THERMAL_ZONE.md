@@ -1,6 +1,6 @@
 # PWR11: ACPI thermal zone with SMC sensors (plan A5 step 3, GPU-THERM-5)
 
-**Status (rev 2):** design accepted by the architect 2026-11-26. Built offline: AppleSmc 0.1.0.18 (0.1.0.17 rejected by EXP2941)
+**Status (rev 2):** design accepted by the architect 2026-11-26. Built offline: AppleSmc 0.1.0.19 (0.1.0.17 rejected by EXP2941; 0.1.0.18 superseded unrun)
 and the T0/T1 ASL fragments. Mu images: recipe ready, not built yet. Nothing run.
 
 **Read "Implementation (rev 2)" first:** where it differs from the design text below, rev 2 wins.
@@ -92,7 +92,35 @@ flattens the outer package (host tests).
   with 0 errors and 0 warnings. Disassembled, the result is a pure addition: 345 lines added, 0
   removed, against the same source without the fragment.
 
-**Correction after EXP2941: T0 runs with AppleSmc 0.1.0.18, not 0.1.0.17.**
+**Correction after EXP2941: T0 runs with AppleSmc 0.1.0.19.** 0.1.0.17 was rejected by EXP2941.
+0.1.0.18 is superseded unrun: it walked every ID but neither failed closed nor read the
+compatible IDs.
+
+**0.1.0.19, build commit `5612304ec5fcbfc68b4df104b027e07546effbe8`:**
+- **Role selection:**
+  - the role comes from every hardware ID, then the compatible IDs;
+  - a devnode naming neither device, or both, fails AddDevice with STATUS_NOT_SUPPORTED;
+  - the decision is written to the device key as `AppleSmcRole`.
+- **Hashes:**
+
+| File | sha256 |
+|---|---|
+| sys | `0462e69a93dabb7e6949e1c348a9afc3f8d7adc41f28940b131dfb5fdcaaef60` |
+| inf | `e5e8dc8a454d04fd68bd4a499cb7371a07af8e540166b73b7eb643cbcff783e6` |
+| cat | `84efa2e776de96238ab1c1d80f58d0ccac8aba8e13ff388e21f3eb0f21771cf1` |
+| swdevgate.exe | `728eeb1b2076e233a0f6653d86714e9c8d8c9b528855322100e7cd49c13fb618` |
+
+- **Why the earlier tests passed:**
+  - they covered only the common code and the ASL;
+  - role selection was Windows-only code that no test fed a real ID list;
+  - the role never ran on Windows before the bench.
+- **Add-path gate:**
+  - the builder is AMD64 and cannot load the ARM64 driver, so the gate runs on the guest with
+    `swdevgate.exe` (software devnodes with the exact ID order);
+  - kit step 2b; details in the package BUILD-INFO;
+  - it cannot cover the SMC, `_DSD` (U9) or zone binding (U2/U8).
+
+The 0.1.0.18 notes that follow are history.
 - **What failed:** all three APPL0009 devnodes showed Code 10 (`0xC0000182`) and no zone
   enumerated.
 - **Cause, read from the guest:**
@@ -150,7 +178,7 @@ So the launch budget stays 61/13.
 - Hashes come from the script's shasum output when it is run. None is quoted before that.
 
 **A new Mu is a new standing-pair member.** Pair = standing m1n1 (unchanged) + MUCPCWIFISMCTZ0001
-+ AppleSmc 0.1.0.18. **Recovery stays the current pair:** m1n1 standing + MUCPCWIFISMC001
++ AppleSmc 0.1.0.19. **Recovery stays the current pair:** m1n1 standing + MUCPCWIFISMC001
 40a8d7fd + AppleSmc 0.1.0.16.
 
 **Build window:** the power line runs `repro-thermal.sh` only after the bench says "bench free"
@@ -523,7 +551,7 @@ a max key. This is a JSON choice, not code.
 ## BENCH PLAN AND KIT TEXT (rev 2; one variable per experiment = the atomic contract)
 
 **T0 — zone present, thresholds unreachable** (`_PSV` 150 °C on all three zones, no `_CRT`).
-- **Variable:** MUCPCWIFISMCTZ0001 + AppleSmc 0.1.0.18, together (0.1.0.17 was rejected by EXP2941).
+- **Variable:** MUCPCWIFISMCTZ0001 + AppleSmc 0.1.0.19, together (0.1.0.17 rejected by EXP2941, 0.1.0.18 superseded).
 - **m1n1:** standing, unchanged.
 
 1. **BEFORE entry.**
@@ -532,8 +560,16 @@ a max key. This is a JSON choice, not code.
    - Power source named; presence check.
 2. **On the current standing boot** (old Mu: no APPL0009 devnodes exist, so this is 0.1.0.16 plus
    the dormant sensor code):
-   - `pnputil /add-driver AppleSmc.inf /install`, then check DriverVer 0.1.0.18 and the sys hash;
-   - B0 gate (`--b0-gate --boot-id`) PASS;
+   - `pnputil /add-driver AppleSmc.inf /install`, then check DriverVer 0.1.0.19 and the sys hash;
+   - B0 gate (`--b0-gate --boot-id --start-count`) PASS;
+   - **2b. Add-path gate**, elevated, run on this boot (no real APPL0009 devnode exists here). All
+     three must print GATE_PASS:
+     - `swdevgate sensor 15 "ACPI\VEN_APPL&DEV_0009" "ACPI\APPL0009" "*APPL0009"` (role 2,
+       SensorReceipt config 1);
+     - `swdevgate smc 15 "ACPI\VEN_APPL&DEV_0008" "ACPI\APPL0008" "*APPL0008"` (role 1, Code 10
+       0xc0000182, stops at `_CRS`);
+     - `swdevgate none 15 "ACPI\APPL0008" "ACPI\APPL0009"` (role 0, Code 31).
+     Then check that the real APPL0008 is still Started and the B0 gate still PASS;
    - shut down in order.
 3. **Boot MUCPCWIFISMCTZ0001** with the standing m1n1 and launcher (FD pin = the T0 hash).
 4. **Checks, read-only:**
@@ -562,7 +598,7 @@ a max key. This is a JSON choice, not code.
 
 **T1 — real thresholds.** Only after T0 PASS, and only on the architect's explicit order (FULL ×3
 back to back).
-- **Variable:** MUCPCWIFISMCTZ1001 + AppleSmc 0.1.0.18. The package is the same as T0, so only the
+- **Variable:** MUCPCWIFISMCTZ1001 + AppleSmc 0.1.0.19. The package is the same as T0, so only the
   ASL numbers move.
 - **Steps 3–5 as T0, plus the HV CPPC lines** (P-cluster P-state per second from the hv_cppc
   trace) in the same run. The CPPC fold (U3) is confirmed or falsified there.
@@ -583,7 +619,7 @@ back to back).
 
 **Recovery (both runs):**
 - Boot the current pair (MUCPCWIFISMC001 40a8d7fd): the zones and sensors disappear with the ASL.
-- Package rollback, only if needed: delete the 0.1.0.18 OEM package with `/uninstall`, reinstall
+- Package rollback, only if needed: delete the 0.1.0.19 OEM package with `/uninstall`, reinstall
   0.1.0.16, and check the version.
 - **No critical shutdown is possible in T0 or T1:** there is no `_CRT`.
 
