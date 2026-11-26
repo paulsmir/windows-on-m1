@@ -160,7 +160,9 @@ def render(c, profile):
             "        {",
             "            If (LEqual (Arg2, Zero)) { Return (Buffer (One) { 0x07 }) }",
             f"            If (LEqual (Arg2, One)) {{ Return ({z['mtl_pct']}) }}",
-            f"            If (LEqual (Arg2, 2)) {{ Return ({sensor}) }}",
+            # fn 2 = the sensor's path as a String, as in Microsoft's design-guide sample; a bare
+            # Device name failed every zone with STATUS_ACPI_INVALID_OBJTYPE (EXP2947).
+            f'            If (LEqual (Arg2, 2)) {{ Return ("\\{sensor}") }}',
             "        }",
             "        Return (Buffer (One) { 0x00 })",
             "    }",

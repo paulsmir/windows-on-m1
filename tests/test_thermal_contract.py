@@ -67,6 +67,19 @@ class ThermalContract(unittest.TestCase):
         self.assertIn('"apple,sensor-crt-dk", 0', asl)
         self.assertNotIn("\\_SB.SMC0", asl)  # the sensor needs no ACPI dependency on the SMC
 
+    def test_dsm_fn2_returns_path_string(self):
+        # EXP2947: every zone Code 10, ProblemStatus 0xC0140009 STATUS_ACPI_INVALID_OBJTYPE with
+        # fn 2 written as Return (\\_SB.TSN0) (a Device object). Microsoft's design-guide sample
+        # returns the sensor's path as a String: Case (2) { Return ("\\_SB.TSEN") }.
+        for profile in ("t0-unreachable", "t1"):
+            asl = gen.render(cfg(), profile)
+            for z in cfg()["zones"]:
+                zone = asl[asl.index(f"ThermalZone ({z['name']})"):]
+                zone = zone[:zone.index("\n}\n")]
+                fn2 = re.search(r"If \(LEqual \(Arg2, 2\)\) \{ Return \((.*)\) \}", zone).group(1)
+                self.assertEqual(fn2, '"\\\\_SB.%s"' % z["sensor"])   # ASL "\\_SB.X" = AML \_SB.X
+                self.assertIn("Name (_DEP, Package () { \\_SB.%s })" % z["sensor"], zone)
+
     def test_render_t0_unreachable(self):
         asl = gen.render(cfg(), "t0-unreachable")
         self.assertEqual(asl.count("Name (_PSV, 4232)"), 3)

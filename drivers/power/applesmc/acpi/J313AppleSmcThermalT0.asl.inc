@@ -82,7 +82,7 @@ ThermalZone (TZCP)
         {
             If (LEqual (Arg2, Zero)) { Return (Buffer (One) { 0x07 }) }
             If (LEqual (Arg2, One)) { Return (50) }
-            If (LEqual (Arg2, 2)) { Return (\_SB.TSN0) }
+            If (LEqual (Arg2, 2)) { Return ("\\_SB.TSN0") }
         }
         Return (Buffer (One) { 0x00 })
     }
@@ -105,7 +105,7 @@ ThermalZone (TZCE)
         {
             If (LEqual (Arg2, Zero)) { Return (Buffer (One) { 0x07 }) }
             If (LEqual (Arg2, One)) { Return (50) }
-            If (LEqual (Arg2, 2)) { Return (\_SB.TSN1) }
+            If (LEqual (Arg2, 2)) { Return ("\\_SB.TSN1") }
         }
         Return (Buffer (One) { 0x00 })
     }
@@ -128,7 +128,7 @@ ThermalZone (TZBT)
         {
             If (LEqual (Arg2, Zero)) { Return (Buffer (One) { 0x07 }) }
             If (LEqual (Arg2, One)) { Return (50) }
-            If (LEqual (Arg2, 2)) { Return (\_SB.TSN2) }
+            If (LEqual (Arg2, 2)) { Return ("\\_SB.TSN2") }
         }
         Return (Buffer (One) { 0x00 })
     }
