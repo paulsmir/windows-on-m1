@@ -214,6 +214,11 @@ typedef struct WLAN_CONTEXT {
     volatile LONG SwRadioOn;         /* 0.1.71.0: the host's software radio state (1 until a SET_RADIO_STATE off) */
     volatile LONG RadioReported;     /* 0.1.71.0: the software state last indicated, BCM_RADIO_NONE before any */
     bcm_radio_ring RadioRing;        /* 0.1.71.1: one entry per SET_RADIO_STATE task (worker only) */
+    /* 0.1.71.2 (receipts only): driver-start time base; per Windows scan the results reported and
+     * those on the last join channel (DPC hook), one ring entry per scan (worker); since radio up */
+    LONG64 DrvT0;
+    volatile LONG ScanCurBss, ScanCurJoinBss, ScansSinceUp, ScanJoinBssSinceUp;
+    bcm_scan_ring ScanRing;
     volatile LONG Aborts, AbortsRunning, AbortsQueued, AbortsNoTarget, AbortTargetId, AbortScanFw;
     volatile LONG LocationPrivacy;   /* last WDI_SET_LOCATION_PRIVACY value, -1 = never set */
     volatile LONG IdsBeyondTable;
@@ -636,6 +641,20 @@ static BOOLEAN WlanQueueWorkData(_In_ WDFDEVICE Device, _In_ ULONG Kind, _In_ UL
 
 /* DISPATCH (DPC): one accepted escan result -> a queued BSS entry (copy; no SSID or BSSID
  * ever reaches a receipt). */
+/* 0.1.71.2: ms since the device was added (KeQueryInterruptTime; never reset at a connect, unlike
+ * the bus trace base) */
+static ULONG WlanMonoMs(_In_ PWLAN_CONTEXT w)
+{
+    return (ULONG)(((LONG64)KeQueryInterruptTime() - w->DrvT0) / 10000);
+}
+
+/* 0.1.71.2: the "since radio up" scan receipts start again at every radio up */
+static VOID WlanScanSinceUpReset(_In_ PWLAN_CONTEXT w)
+{
+    InterlockedExchange(&w->ScansSinceUp, 0);
+    InterlockedExchange(&w->ScanJoinBssSinceUp, 0);
+}
+
 static VOID WlanScanHook(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCHAR *Data, _In_ ULONG Len)
 {
     WDFDEVICE device = (WDFDEVICE)HookCtx;
@@ -644,6 +663,7 @@ static VOID WlanScanHook(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCH
     PWLAN_BSS e;
     size_t fl;
     KIRQL irql;
+    BOOLEAN onJoin;
     if (!device)
         return;
     w = WlanGetContext(device);
@@ -671,6 +691,9 @@ static VOID WlanScanHook(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCH
             : bss.band == BCM_BAND_6G ? WDI_BAND_ID_6000 : WDI_BAND_ID_UNKNOWN;
     e->FrameLen = (ULONG)fl;
     RtlSecureZeroMemory(&bss, sizeof(bss));
+    /* 0.1.71.2 receipts: decided before the entry is queued (the worker may take it at once) */
+    onJoin = e->Channel == (UINT8)InterlockedCompareExchange(&w->JoinChannel, 0, 0) &&
+             e->Band == (WDI_BAND_ID)InterlockedCompareExchange(&w->JoinBand, 0, 0);
     KeAcquireSpinLock(&w->Lock, &irql);
     if (w->BssQueued >= WLAN_BSS_QUEUE_MAX) {
         KeReleaseSpinLock(&w->Lock, irql);
@@ -684,6 +707,11 @@ static VOID WlanScanHook(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCH
     InsertTailList(&w->BssQueue, &e->Link);
     w->BssQueued++;
     KeReleaseSpinLock(&w->Lock, irql);
+    InterlockedIncrement(&w->ScanCurBss);                 /* 0.1.71.2 receipts only */
+    if (onJoin) {
+        InterlockedIncrement(&w->ScanCurJoinBss);
+        InterlockedIncrement(&w->ScanJoinBssSinceUp);
+    }
 }
 
 /* PASSIVE: up to WLAN_BSS_BATCH queued entries as one unsolicited BSS_ENTRY_LIST
@@ -837,6 +865,12 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanRadioOffAssoc", (ULONG)w->RadioOffAssoc);
     BcmWriteReceipt(Device, L"WlanRadioTaskSeq", w->RadioRing.seq);                  /* 0.1.71.1 */
     BcmWriteReceiptBinary(Device, L"WlanRadioTaskRing", (PVOID)w->RadioRing.e, (ULONG)sizeof(w->RadioRing.e));
+    BcmWriteReceipt(Device, L"WlanMonoMs", WlanMonoMs(w));                         /* 0.1.71.2 */
+    BcmWriteReceipt(Device, L"WlanScanRingSeq", w->ScanRing.seq);
+    BcmWriteReceiptBinary(Device, L"WlanScanRing", (PVOID)w->ScanRing.e, (ULONG)sizeof(w->ScanRing.e));
+    BcmWriteReceipt(Device, L"WlanScansSinceUp", (ULONG)w->ScansSinceUp);
+    BcmWriteReceipt(Device, L"WlanScanJoinBssSinceUp", (ULONG)w->ScanJoinBssSinceUp);
+    BcmWriteReceipt(Device, L"WlanScanJoinKey", bcm_join_key((uint32_t)w->JoinBand, (uint32_t)w->JoinChannel));
     BcmWriteReceipt(Device, L"WlanRadioOn", w->RadioOn ? 1u : 0u);
     BcmWriteReceipt(Device, L"WlanAborts", (ULONG)w->Aborts);
     BcmWriteReceipt(Device, L"WlanAbortsRunning", (ULONG)w->AbortsRunning);
@@ -2204,6 +2238,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             ULONG op = bcm_radio_action(work->Arg, was ? 1u : 0u), now;
             if (op == BCM_RADIO_UP) {
                 st = WlanRadioUp(device);
+                if (NT_SUCCESS(st))
+                    WlanScanSinceUpReset(w);           /* 0.1.71.2 receipts only */
             } else if (op == BCM_RADIO_DOWN) {
                 UCHAR v[4] = {0, 0, 0, 0};
                 LONG fw = 0;
@@ -2230,7 +2266,7 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             InterlockedIncrement(&w->RadioTaskOps);
             bcm_radio_ring_push(&w->RadioRing, work->Hdr.PortId, work->Hdr.TransactionId, work->Arg,
                                 was ? 1u : 0u, now, op, NT_SUCCESS(st) ? 1u : 0u,
-                                (uint32_t)InterlockedCompareExchange(&w->ResetTasks, 0, 0), BcmBusNowMs(bus));
+                                (uint32_t)InterlockedCompareExchange(&w->ResetTasks, 0, 0), WlanMonoMs(w));
             WlanIndicateRadioStatus(device, now);
             WlanIndicateHeader(device, WDI_INDICATION_SET_RADIO_STATE_COMPLETE, &work->Hdr,
                                NT_SUCCESS(st) ? NDIS_STATUS_SUCCESS : NDIS_STATUS_FAILURE);
@@ -2252,6 +2288,9 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             BOOLEAN probe = (work->Arg & 1u) && mode != 3 ? TRUE : FALSE;
             w->VarScanAssocMode = mode;
             w->VarRecreateAtScanEnd = 0;               /* 0.1.54.0: re-read below only for an escan */
+            ULONG rPassive = 0xffffu, rNch = 0, rFlags = (probe ? 2u : 0u) | (self ? 0x10u : 0u);
+            InterlockedExchange(&w->ScanCurBss, 0);    /* 0.1.71.2 receipts only */
+            InterlockedExchange(&w->ScanCurJoinBss, 0);
             if (w->RadioOn && w->Prepared && InterlockedCompareExchange(&bus->RingsUp, 0, 0))
                 WlanScanPassiveTime(w, bus, mode == 4 ? TRUE : FALSE);
             if (BcmBusFwDead(bus)) {
@@ -2299,6 +2338,16 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                         BcmBusScanHomeAway(device, bus);   /* 0.1.42.0: key ScanHomeAwayMs (0 = no set) */
                     if (assoc0)
                         BcmBusPhaseArm(bus, (ULONG)w->JoinChannel); /* 0.1.30.0 M1; 0.1.41.0 home */
+                    {
+                        /* 0.1.71.2 receipts only: the request's channels as the bus will build
+                         * them (BcmBusEscanRunEx: home channel only / the country list / all) */
+                        BOOLEAN ca = BcmBusCountryApplied(bus);
+                        const UINT16 *rcs = bus->ScanOneCs ? &bus->ScanOneCs : bus->ScanCs;
+                        ULONG rn = !ca ? 0u : bus->ScanOneCs ? 1u : bus->ScanCsN;
+                        rNch = rn ? rn : 0xffffu;
+                        rPassive = bcm_scan_passive_count(rcs, rn, probe && ca ? 1 : 0);
+                        rFlags |= 1u;
+                    }
                     final = BcmBusEscanRunEx(device, bus, w->ScanVer, WLAN_SCAN_TIMEOUT_MS,
                                              probe, WlanScanPump, device);
                     if (InterlockedCompareExchange(&bus->ScanActiveRuns, 0, 0) != a0)
@@ -2338,6 +2387,12 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                     NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);  /* Advance posts them */
             }
             WlanScanRecord(w, bus, assoc0, (probe ? 1u : 0u) | (self ? 0x10u : 0u) | mode << 8, final, txp0, txs0);
+            if (!self)
+                InterlockedIncrement(&w->ScansSinceUp);    /* 0.1.71.2 receipts only */
+            bcm_scan_ring_push(&w->ScanRing, WlanMonoMs(w), final,
+                               (uint32_t)InterlockedCompareExchange(&w->ScanCurJoinBss, 0, 0),
+                               (uint32_t)InterlockedCompareExchange(&w->ScanCurBss, 0, 0), rPassive, rNch,
+                               bcm_join_key((uint32_t)w->JoinBand, (uint32_t)w->JoinChannel), rFlags);
             if (assoc0 && InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED)
                 WlanStaInfoRead(device, 2);                /* 0.1.60.0: the peer's flags after the scan */
             BcmBusWriteScanParseReceipts(device, bus); /* EXP2523: per-rule parse counters */
@@ -3467,8 +3522,10 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
         /* 0.1.71.0: the radio follows the host's software state (on until a SET_RADIO_STATE off;
          * the capability says on); RADIO_STATUS when the host would otherwise hold another state */
         PWLAN_CONTEXT w = WlanGetContext(Device);
-        if (bcm_radio_d0_up((ULONG)InterlockedCompareExchange(&w->SwRadioOn, 0, 0)))
+        if (bcm_radio_d0_up((ULONG)InterlockedCompareExchange(&w->SwRadioOn, 0, 0))) {
             (VOID)WlanRadioUp(Device);
+            WlanScanSinceUpReset(w);                   /* 0.1.71.2 receipts only */
+        }
         if (bcm_radio_d0_indicate(w->RadioOn ? 1u : 0u, (ULONG)InterlockedCompareExchange(&w->RadioReported, 0, 0)))
             WlanIndicateRadioStatus(Device, w->RadioOn ? 1u : 0u);
         {
@@ -3663,6 +3720,8 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         w->SwRadioOn = 1;                         /* 0.1.71.0: capability SoftwareRadioState TRUE */
         w->RadioReported = (LONG)BCM_RADIO_NONE;
         bcm_radio_ring_init(&w->RadioRing);       /* 0.1.71.1 */
+        bcm_scan_ring_init(&w->ScanRing);         /* 0.1.71.2 */
+        w->DrvT0 = KeQueryInterruptTime();
         w->KeyFlagsPw = w->KeyFlagsGrp = 0xff;    /* 0.1.22.0: no key added yet */
         w->RxHoldOpenEv = 0xff;                   /* 0.1.23.0 */
         {

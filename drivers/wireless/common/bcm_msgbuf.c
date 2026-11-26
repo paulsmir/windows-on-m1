@@ -991,3 +991,45 @@ void bcm_radio_ring_push(bcm_radio_ring *r, uint32_t port, uint32_t txid, uint32
     e[2] = ms;
     r->seq++;
 }
+
+void bcm_scan_ring_init(bcm_scan_ring *r)
+{
+    memset(r, 0xff, sizeof(*r));
+    r->seq = 0;
+}
+
+static uint32_t bcm_sat16(uint32_t v)
+{
+    return v > 0xffffu ? 0xffffu : v;
+}
+
+void bcm_scan_ring_push(bcm_scan_ring *r, uint32_t ms, uint32_t final, uint32_t join_bss, uint32_t bss,
+                        uint32_t passive, uint32_t nch, uint32_t join_key, uint32_t flags)
+{
+    uint32_t *e = r->e[r->seq % BCM_SCAN_RING_N];
+    e[0] = ms;
+    e[1] = final;
+    e[2] = bcm_sat16(join_bss) << 16 | bcm_sat16(bss);
+    e[3] = bcm_sat16(passive) << 16 | bcm_sat16(nch);
+    e[4] = (join_key & 0xffffu) << 16 | (flags & 0xffffu);
+    r->seq++;
+}
+
+uint32_t bcm_scan_passive_count(const uint16_t *cs, size_t n, int active)
+{
+    size_t i;
+    uint32_t c = 0, band, width, dfs;
+    if (!cs || !n)
+        return 0xffffu;
+    if (!active)
+        return bcm_sat16((uint32_t)n);
+    for (i = 0; i < n; i++)
+        if (bcm_chanspec_class(cs[i], &band, &width, &dfs) && dfs)
+            c++;
+    return c;
+}
+
+uint32_t bcm_join_key(uint32_t band, uint32_t channel)
+{
+    return (band & 0xffu) << 8 | (channel & 0xffu);
+}

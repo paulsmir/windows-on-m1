@@ -627,8 +627,39 @@ static void test_radio_state(void)
     }
 }
 
+/* 0.1.71.2 (EXP2977 A2 NO_VISIBLE_AP): per Windows scan, channel and count receipts only */
+static void test_scan_receipts(void)
+{
+    /* 2.4 GHz ch 1 / 6 (20 MHz), 5 GHz ch 36 (non-DFS) and 100 (DFS), chanspecs as the bus builds */
+    static const uint16_t cs[4] = {0x1001, 0x1006, 0xd024, 0xd064};
+    bcm_scan_ring r;
+    uint32_t i;
+    assert(bcm_scan_passive_count(cs, 4, 1) == 1);            /* active: only the DFS channel */
+    assert(bcm_scan_passive_count(cs, 4, 0) == 4);            /* passive scan: every channel */
+    assert(bcm_scan_passive_count(cs, 0, 1) == 0xffffu);      /* "all channels" request: unknown */
+    assert(bcm_scan_passive_count(NULL, 3, 1) == 0xffffu);
+    assert(bcm_join_key(5, 100) == (5u << 8 | 100u) && bcm_join_key(2, 6) == 0x0206u);
+    memset(&r, 0x5a, sizeof(r));
+    bcm_scan_ring_init(&r);
+    assert(r.seq == 0 && r.e[0][0] == 0xffffffffu && r.e[BCM_SCAN_RING_N - 1][4] == 0xffffffffu);
+    bcm_scan_ring_push(&r, 1234, 0, 3, 40, 1, 4, 0x0564, 0x3);
+    assert(r.seq == 1);
+    assert(r.e[0][0] == 1234 && r.e[0][1] == 0);
+    assert(r.e[0][2] == (3u << 16 | 40u) && r.e[0][3] == (1u << 16 | 4u));
+    assert(r.e[0][4] == (0x0564u << 16 | 0x3u));
+    bcm_scan_ring_push(&r, 2000, 0xfffffffeu, 0x12345, 0x23456, 0xffff, 0x10000, 0x10564, 0x10);
+    assert(r.e[1][1] == 0xfffffffeu);
+    assert(r.e[1][2] == 0xffffffffu);                          /* counts saturate at 0xffff */
+    assert(r.e[1][3] == (0xffffu << 16 | 0xffffu));
+    assert(r.e[1][4] == (0x0564u << 16 | 0x10u));
+    for (i = 0; i < 2 * BCM_SCAN_RING_N; i++)
+        bcm_scan_ring_push(&r, i, 0, 0, 0, 0, 0, 0, 0);
+    assert(r.seq == 2 + 2 * BCM_SCAN_RING_N && r.e[(r.seq - 1) % BCM_SCAN_RING_N][0] == 2 * BCM_SCAN_RING_N - 1);
+}
+
 int main(void)
 {
+    test_scan_receipts();
     test_radio_state();
     test_txburst_and_chanclass();
     test_recover_machine();

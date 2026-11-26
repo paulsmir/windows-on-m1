@@ -554,5 +554,23 @@ typedef struct bcm_radio_ring {
 void bcm_radio_ring_init(bcm_radio_ring *r);
 void bcm_radio_ring_push(bcm_radio_ring *r, uint32_t port, uint32_t txid, uint32_t asked, uint32_t was,
                          uint32_t now, uint32_t op, uint32_t ok, uint32_t resets, uint32_t ms);
+/* 0.1.71.2: per Windows scan (EXP2977 A2: NO_VISIBLE_AP with no channel evidence), 5 words:
+ * [0] ms (driver-start monotonic); [1] the escan's final status (0xffffffff not run);
+ * [2] results on the join channel << 16 | results reported (each saturated at 0xffff);
+ * [3] channels the firmware scans passively << 16 | channels in the request (0xffff = all / unknown);
+ * [4] join key (band << 8 | channel, the last join's) << 16 | flags (bit0 ran, bit1 probe allowed,
+ * bit4 bench self-scan).  Channel numbers and counts only: no name or address. */
+#define BCM_SCAN_RING_N 8u
+typedef struct bcm_scan_ring {
+    uint32_t seq;
+    uint32_t e[BCM_SCAN_RING_N][5];
+} bcm_scan_ring;
+void bcm_scan_ring_init(bcm_scan_ring *r);
+void bcm_scan_ring_push(bcm_scan_ring *r, uint32_t ms, uint32_t final, uint32_t join_bss, uint32_t bss,
+                        uint32_t passive, uint32_t nch, uint32_t join_key, uint32_t flags);
+/* channels the firmware scans without probing: all of them for a passive scan, the DFS ones for
+ * an active scan (bcm_chanspec_class); 0xffff when the request is "all channels" (n == 0) */
+uint32_t bcm_scan_passive_count(const uint16_t *cs, size_t n, int active);
+uint32_t bcm_join_key(uint32_t band, uint32_t channel);
 
 #endif
