@@ -722,3 +722,132 @@ The quotes are short excerpts, and the samples are named by what they return.
      and needs its own BEFORE.
 5. The SensorReceipt of each APPL0009, WaitRequests in particular.
 6. typeperf "Thermal Zone Information" instances.
+
+## T1 reading aid (2026-11-26): what the counters should show when _PSV 110 engages on TCMz
+
+**Sources:**
+- MS thermal design guide: https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/design-guide
+- MS thermal-extensions _DSM: https://learn.microsoft.com/en-us/windows-hardware/drivers/bringup/device-specific-method-for-microsoft-thermal-extensions
+- WDK simsensor sample, for the sensor IOCTL semantics.
+
+**Not found in any Microsoft page:**
+- the help text of the "Thermal Zone Information" counters (% Passive Limit, Throttle Reasons);
+- the Processor Information "Performance Limit Flags" bits;
+- the Kernel-Power thermal event ids.
+
+For those the expectation below is labelled I, and the T1 verdict must rest on the documented
+quantities.
+
+### The algorithm (R, design guide "Thermal throttling algorithm")
+
+- `DP [%] = _TC1 × (Tn – Tn-1) + _TC2 × (Tn – Tt)`
+  - Tn and Tt are "in tenths of a degree Kelvin"; Tt is `_PSV`.
+  - DP is "a linear value between 0 (fully throttled) and 100 percent (unthrottled)".
+- `Pn = max(Pn-1 – DP, MTL)`. MTL is `_DSM` fn 1, read "at boot and any time the thermal zone
+  receives ACPI Notify (0x81)".
+- When it runs: "evaluated and applied when … (_PSV) is exceeded, and at every temperature sampling
+  interval (_TSP) until the temperature is cooled below it and the thermal limit returns to 100
+  percent".
+- Processors: "the thermal manager communicates the thermal throttling percentage to the processor
+  power manager (PPM)… the maximum performance level should equal the throttling performance
+  requested by the thermal manager".
+- Several zones: if a cooling device is in several zones, "the thermal limit that constrains the
+  device the most (that is, the lowest percentage) is passed". TZCP, TZCE and TZBT all list
+  CPU4-7, so the lowest of the three limits applies.
+- A policy driver, if present, makes trip points and constants "completely ignored". The guest has
+  none (I; check `Get-PnpDevice` for a thermal policy device if T1 shows no reaction).
+
+### How engagement reaches us without Notify 0x80 (R + I)
+
+- The guide says the hardware "must signal" a `_PSV` crossing with Notify 0x80. That is the ACPI
+  `_TMP` path.
+- With a temperature-sensor driver, the crossing arrives as the completion of a pending
+  `IOCTL_THERMAL_READ_TEMPERATURE`:
+  - THERMAL_WAIT_READ carries `{Timeout, LowTemperature, HighTemperature}`;
+  - simsensor semantics: the request completes when temp > High or temp < Low, or on Timeout.
+- EXP2952 idle saw 1479 wait requests in 300 s, so the thermal manager is polling with timeouts or
+  thresholds (R).
+- **T1 expectation (I):** the first TCMz sample above 110.0 °C completes a pending wait within one
+  `apple,sensor-poll-ms` (1000 ms). Polling then continues at `_TSP` = 10 = 1 s.
+  - The guide's own example writes `_TSP = 5000 milliseconds` against its tenths-of-a-second
+    definition.
+  - We follow the definition (10 = 1.0 s); the measured interval between limit changes settles it.
+
+### Numbers for TZCP in T1 (_PSV 3832 dK = 110.0 °C, _TC1 = _TC2 = 1, _TSP 1 s, MTL 50)
+
+These follow from the documented formula. Temperatures are in dK, so 1 K = 10 units.
+
+| TCMz (steady) | DP per sample | % Passive Limit |
+|---|---|---|
+| ≤ 110.0 °C | none | 100 |
+| 110.5 °C | +5 % per second | 95 → 90 → … |
+| 112.5 °C | +25 % per second | 50 (MTL) within 2 samples |
+| 115 °C (EXP2937 runs sat at 118-120 unthrottled) | +50 % per second | 50 after 1 sample |
+
+- **Recovery:** below 110 the TC2 term turns negative, and the limit climbs back by (110 – T) × 10 %
+  per second, plus the TC1 rate term.
+- **Expected shape (I):** a fast drop to 50 and a sawtooth between 50 and 100 while GravityMark
+  holds the die near 110, damped by the TC1 term.
+- **Risk to the T1 KEEP criteria:** the "no oscillation (≤ 15 points swing, ±3 °C)" criterion may
+  fail on the constants alone. With TC2 = 1 per dK, a 1.5 K overshoot is a 15-point step. This is a
+  prediction to read T1 against, not a change: the constants are the architect's accepted T1 rows.
+- **TZCE (Te3z, _PSV 108):** same shape, and it may engage first: Te3z ran above 110 for 98/103 s
+  in EXP2937.
+- **TZBT (TB0T, _PSV 45):** should stay at 100 (EXP2937 peak 39.5 °C).
+
+### Counters, in order of how well they are documented
+
+- **"% Passive Limit"** (Thermal Zone Information, per zone).
+  - Expected to equal Pn above (I): the counter's help text is not in the docs.
+  - Read the lowest zone at each second.
+- **"Throttle Reasons"** (Thermal Zone Information).
+  - Bits undocumented (U). Expected 0 at idle (EXP2952 R) and non-zero while passive throttling
+    holds (I).
+  - Record the raw value; no criterion rests on it.
+- **Processor Information(0,4..0,7):** "% Performance Limit", "Performance Limit Flags",
+  "% Processor Performance", "Processor Frequency".
+  - Expected (I): "% Performance Limit" on CPU4-7 follows the lowest zone limit, and CPU0-3 stay at
+    100 (not in `_PSL`).
+  - Flags: a thermal bit, value undocumented (U). Record the raw value.
+- **HV CPPC P-cluster P-state** (the U3 test, already a KEEP criterion).
+  - Every second with a limit below 100 should show a P-state below 12.
+  - If "% Performance Limit" drops but the P-state stays at 12, the PPM limit does not fold into
+    CPPC Desired on this guest. `_CPC` exposes only Desired, and Max is null. That is U3 negative,
+    and the fix is in the hypervisor CPPC model, not in the zone.
+- **Kernel-Power events:** no documented thermal event ids were found. Collect the whole
+  Kernel-Power provider for the run window; no criterion rests on ids.
+
+## Standing-promotion delta (2026-11-26): AppleSmc 0.1.0.19 against 0.1.0.16
+
+**Source diff:** 7d05ba6c (0.1.0.16) .. 5612304e (0.1.0.19), drivers/power/applesmc, without the
+host tests. 15 files, +1072/−4.
+
+**What runs on the standing Mu (MUCPCWIFISMC001, no APPL0009 devices):**
+
+| Change | Effect on the standing machine |
+|---|---|
+| DriverEntry: `WdfDriverCreate` now keeps the handle, then `AppleSmcSensorDriverInit` = one `WdfWaitLockCreate` | New failure point only on WDF allocation failure, which would fail the driver load. R: 0.1.0.19 loads on the standing pair (EXP2946, EXP2951). |
+| EvtDeviceAdd: `AppleSmcSelectRole` reads the HardwareID and CompatibleIDs properties and writes REG_DWORD `AppleSmcRole` on the device key | APPL0008 → role 1 → the unchanged SMC path. **New registry value on SMC0's device key.** Undecidable → STATUS_NOT_SUPPORTED (cannot happen for APPL0008). R: AppleSmcRole=1, B0 PASS (EXP2946, EXP2951, EXP2952). |
+| PrepareHardware end: `AppleSmcRegisterSmc` (stores the context under the lock) | No reader without sensors. |
+| ReleaseHardware start: `AppleSmcUnregisterSmc` | Takes the registry lock; only a sensor read can hold it, and there is none. |
+| keys.c: a second key path `ThermalPath` (init + 30 s hold-off); `AppleSmcThermalRead` | Called only by the sensor role, so dead on the standing Mu. |
+| smc_keys.c: hold-off fields, used only when `holdoff_us != 0` | The PWR10 tool path keeps `holdoff_us = 0`: behaviour unchanged (host test `test_key_path_holdoff`; KeyTimeouts 0 in the EXP2951 logger). |
+| sensor.c, smc_thermal.c, smc_acpi_props.c, smc_hwid.c | Linked in; only `AppleSmcSelectRole` (via smc_hwid) runs on the standing Mu. |
+| INF: second model `ACPI\APPL0009` with its own section (no battery.inf) | No devnode on the standing Mu matches it. The APPL0008 section is unchanged. |
+| IOCTL surface | Unchanged. The sensor IOCTL exists only on APPL0009 devnodes. |
+
+**Net on the standing Mu (R/I):** the battery and SMC behaviour is identical. The only observable
+differences are:
+- the `AppleSmcRole` value on the SMC0 device key;
+- the binary's size and version.
+
+**Hardware evidence on the standing pair (R):**
+- EXP2946 and EXP2951 (9bddd9aa + 40a8d7fd, 0.1.0.19): APPL0008 Started, B0 PASS, logger 960/960,
+  KeyTimeouts 0, Errors 0, SentMgmt 0.
+- EXP2952 (TZ0002): the same SMC gates PASS with the sensors live.
+
+**For the ruling after T1:**
+- Promoting 0.1.0.19 alone (standing Mu unchanged) changes nothing observable but AppleSmcRole.
+- Promoting TZ0002/TZ1002 is the Mu decision, separate from the driver.
+- Rollback target stays 0.1.0.16.
+

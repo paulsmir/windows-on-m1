@@ -332,3 +332,38 @@ smc-census.csv sha256 `6dddddbf7f00d2a5c43cf3742539fb58c25219f6f3116619c64d9ac6c
 - **The type decoder covers all known SMC numeric types** (flt, ioft, sp78, ints), including the
   8-byte ioft that later SoCs use for some sensors. ioft needs the shared buffer, which is the
   same m1n1 item on every SoC.
+
+## C4 update 2026-11-26: mechanism confirmed from the EXP2903 boot log
+
+**Mechanism confirmed from an existing boot log (R).** Source: EXP2903 `evidence/linkev/linkev.txt`,
+read-only, already collected.
+- Kernel-Boot 238: "Firmware time: 2019-01-01T00:01:10Z". This is Mu's `VirtualRealTimeClockLib`
+  base plus about 70 s since reset; it carries no wall time.
+- Kernel-General 13: shutdown at 10:20:04.247Z.
+- Kernel-General 25: "system time was initialized to 10:20:18.17Z. Loader time: 10:20:04.272Z".
+  - The boot started from the **last shutdown time**: the loader time equals the shutdown stamp,
+    25 ms later.
+  - The 14 s are counter time from the loader to kernel init.
+- Time-Service 37 at +25 s, then Kernel-General 1 at +85 s: "Time Delta: 59249 ms". NTP moved the
+  clock forward by 59 s.
+
+**Result:** the error equals the real off interval (shutdown → firmware → chainload → loader). It
+lasts until the first NTP sync.
+- Hypothesis I from PWR10 is now **R** for the mechanism.
+- The 21.7 min boot is the same mechanism with a 21.7 min off interval, read before the NTP sync.
+  That boot itself was not re-observed.
+
+**Consequences:**
+- Guest timestamps in the first ~1.5 min after boot, or for a whole session without network/NTP,
+  are behind by the preceding off time.
+- Bench ledgers use host UTC, so they are unaffected.
+- Any guest-side time comparison must start after the Kernel-General 1 event, or use host time.
+
+**Fix (unchanged):** the hardware RTC through m1n1 to Mu (PWR2 §3): CLKM + PMU rtc_offset read
+before the guest, then `BaseTime` in Mu.
+- Needs the m1n1 shared-buffer hand-over item and the R-INIT decision.
+- An interim option (I): the launcher passes host UTC + CNTPCT to Mu. This works only for
+  host-attached launches, so it is not a product fix.
+
+**Cheap check if wanted (read-only, any boot):** Kernel-General 25/1 and Kernel-Boot 238 from the
+System log, which the bench's linkev collector already captures.
