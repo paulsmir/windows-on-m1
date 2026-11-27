@@ -1834,3 +1834,59 @@ The P cluster runs at 600 MHz instead of 2988 MHz (item 2). DRAM sits in its slo
 - **Local check on a host Mac** (fake `id`/`powermetrics`, 20 s blocks):
   - both load paths produce CSV;
   - the verdict reads MACOS_NO_THROTTLE on a flat stub and MACOS_THROTTLES on a stub that drops frequency and pressure at sample 41.
+
+## EXP2995 TX-class timeout and AppleSmc 0.1.0.22 (retry discriminator, architect order 2026-11-27)
+
+### 1. The record, decoded (R: m1n1 proxyclient `hw/asc.py` R_MBOX_CTRL)
+CONTROL fields: FIFOCNT 23:20, OVERFLOW 18, EMPTY 17, FULL 16, RPTR 15:12, WPTR 11:8, ENABLE 0. Both directions are FIFOs with a count and 4-bit read/write pointers, not a one-entry register pair. Asahi `apple-mailbox.c` likewise describes "two FIFOs" and only checks FULL before a send. A write while FULL sets OVERFLOW (the m1n1 field name, inferred). A second write into a non-full FIFO queues behind the first; it does not replace it.
+
+| word | value | decoded |
+|---|---|---|
+| A2I before the write | 0x26601 | cnt0 r6 w6 EMPTY |
+| A2I after the write | 0x100101 | cnt1 r0 w1 |
+| A2I at the timeout | 0x100101 | cnt1 r0 w1 |
+| I2A at the timeout | 0x20001 | cnt0 r0 w0 EMPTY |
+
+- Across our one write, A2I went from r6 w6 to r0 w1. One write should give r6 w7. Either the A2I pointers were reset between the "before" read and the write, or this jump is normal hardware behaviour. The single record cannot tell which (labelled hypothesis). v12 `A2iPrevOk` gives the after-write word of a normal answered command, which settles it.
+- **Correction to my first reading:** I wrote that "the SMC had 2.4 s to take the message". That is not established. The 500 ms deadline is computed before the send, and the record has no time for the write. The ~1.9 s preemption could lie:
+  - **(V1) between reading A2I and the write.** The write then lands after the deadline: one empty drain attempt, then a timeout. The SMC had microseconds. That matches the identical after/at-timeout words and `late_drained_msgs=0`.
+  - **(V2) after the write.** The SMC had about 2 s and did not take the message.
+
+  A pointer reset fits a long gap before the write (V1) better than a microsecond window (V2). If V1 holds, thread starvation did cause this timeout. v12 `WriteUs` decides it.
+- Commands 66781, RxMessages 66780, IdMismatch 0: the original was never answered, while the retry was.
+
+### 2. What 0.1.0.22 records (telemetry v12, appended `TimeoutDetail[8]`, joined by Seq)
+- `WriteUs`, `FullWaitUs`: send start → both words written, and the A2I FULL wait inside it.
+- `A2iPrevOk`, `I2aPrevOk`, `PrevOkAgeUs`: the last answered command's A2I word after its write and I2A word after its reply. This is the baseline pointer pattern.
+- `ProbeA2i`, `ProbeI2a`, `ProbeDelayUs`: both CONTROL words read ~10 ms (`SMC_RETRY_PROBE_US`) after the timeout, before the retry. Nothing is drained.
+- `RetryA2iBefore/After`, `RetryI2aAfter`, `RetryWriteUs`, `RetryFullWaitUs`: around the retry's write.
+- `RetryA2iReply`, `RetryI2aReply`, `RetryReplyUs`: when the retry's reply is read (0 = no reply).
+
+The only behaviour change is the 10 ms busy wait before a retry, once per timeout, under the client lock. The gate, retry policy and classification are unchanged (TimeoutsTx still FAILs RETRY_GATE). The decoder prints TIMEOUT_CTRL and TIMEOUT_DETAIL lines and a `DISCRIMINATOR` class, and the TIMEOUT line gets an `a2i_ptr=ok|JUMP(...)` note. The note also works on v11 records.
+
+### 3. What each hypothesis would show
+| hypothesis | at timeout | probe (+10 ms) | retry after write | retry reply | class |
+|---|---|---|---|---|---|
+| SMC took the original before the deadline and never answered | cnt0 E | cnt0 E | cnt1 (or cnt0 if already taken) | cnt0 | TAKEN_NO_REPLY |
+| still queued at the deadline, taken in the probe window, never answered | cnt1 | cnt0 E | cnt0/1 | cnt0 | TAKEN_LATE_NO_REPLY |
+| original still queued when the retry was written; SMC drains both, answers only the retry | cnt1 | cnt1 | cnt2 | cnt0 E | QUEUED_AT_RETRY (both drained…) |
+| "overwritten by the retry" | — | — | OVERFLOW bit (only possible while FULL; FullWaitUs > 0) | — | OVERWRITE |
+
+"Overwritten" is ruled out by the hardware description unless A2I was FULL; MboxFull 0 in EXP2995 says it never was. Pairing V1/V2 with `WriteUs` says whether the SMC had microseconds or seconds.
+
+### 4. Is the wait interrupt-driven? (R, source at c3f7746d)
+- Polled. `command()` spins at PASSIVE_LEVEL under `Ctx->Lock` (a WDFWAITLOCK). It uses `KeStallExecutionProcessor(20)` between I2A reads, on the caller's thread: the key-path IOCTL thread, the zone-sensor IOCTL thread, or the 100 ms passive tick.
+- The interrupt path exists: `AppleSmcEvtInterruptIsr` → ring → DPC → work item, with `recv` taken from the ring. On J313 it is inactive: APPL0008 `_CRS` has no Interrupt (InterruptPresent 0). The route exists (AIC 403 → GSIV 962, m1n1 `hv_smc_irq.h`, PWR2 B3).
+- A starved thread cannot turn an already-served reply into a timeout, provided the reply is in I2A. After the deadline the client drains I2A (bounded at 32) before declaring a timeout (EXP2967, `late_drained`). One command is outstanding, so I2A cannot overflow while the thread sleeps.
+- What a starved thread *can* do:
+  - **(a)** Lose the SMC's whole window. The deadline starts before the write, so preemption between deadline and write (V1) leaves the SMC microseconds.
+  - **(b)** Stall every other SMC user for the preemption time: zone `_TMP` reads queue on `Ctx->Lock`.
+  - **(c)** Burn a core spinning for up to 500 ms per command.
+- Proposal, not in 0.1.0.22, to be decided with the v12 evidence:
+  - **(1) 0.1.0.23, correctness:** start the reply deadline when the write completes, not before the send. `mbox_send` keeps its own FULL deadline. That closes (a) in polled mode, with no ACPI change.
+  - **(2) Latency and CPU:** an interrupt-driven wait. Mu `_CRS` Interrupt GSIV 962 on APPL0008; the ISR fills the ring as today; the DPC sets a KEVENT with a priority increment; `command()` waits with `KeWaitForSingleObject` and a timeout instead of spinning. The event boost addresses (b), the wait removes (c), and the timeout decision stays "reply in the ring?".
+  - Completing the IOCTL from the DPC would need the key and zone paths to become asynchronous: a larger change, not needed once (1) and (2) are in.
+  - Layer ownership: (1) driver; (2) Mu ACPI and driver. m1n1 already routes the interrupt.
+
+### PORTABILITY
+The CONTROL field layout comes from m1n1's generic ASC register map, not J313. GSIV 962 is a J313 value and belongs in the Mu generator's per-SoC data, not in the driver.
