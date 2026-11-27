@@ -33,8 +33,14 @@ def build(incdir, d):
 
 def run(exe, d, *args):
     r = subprocess.run([str(exe), str(d)] + list(args), check=True, capture_output=True, text=True).stdout
-    receipts = [l.split()[2:] for l in r.splitlines() if l.startswith("RECEIPT measure-d3d12-k48-gate")]
+    receipts = [l.split()[2:] for l in r.splitlines() if l.split()[:2] == ["RECEIPT", "measure-d3d12-k48-gate"]]
     return r, receipts
+
+
+def mem(out):
+    """measure-d3d12-k48-gate-mem receipts: [phase, available MB, three sets KB, held ms] as ints"""
+    return [[int(w, 16) for w in l.split()[3:]] for l in out.splitlines()
+            if l.split()[:2] == ["RECEIPT", "measure-d3d12-k48-gate-mem"]]
 
 
 @unittest.skipUnless(CXX, "no host C++ compiler")
@@ -69,6 +75,54 @@ class GateHost(unittest.TestCase):
         v, o = self.verdict(d)
         self.assertIn("K48_GATE_COUNTER candidates [3, 4] -> counter/flag-only [4]", o)
         self.assertEqual(v, "PASS_SORTED", o)
+
+    def test_sets_freed_before_the_dispatch_returns(self):
+        """EXP3015: one pool floor refusal (LowMemoryCondition at a slab growth) in the gate run, with the three
+        readback sets (3 x 24.07 MB) held from the gate dispatch to a later dispatch (~4.1 s between the hardware
+        receipts). The gate now waits for its batch once, writes the file and frees the sets before returning; the
+        available-memory line is logged before allocating, after allocating and after freeing. RED with the 33d3ede6c
+        header: the sets are still live when the gate returns."""
+        d = self.d / "sync"; d.mkdir()
+        out, rec = run(self.exe, d, "gm3015")
+        self.assertEqual([r[1] for r in rec], ["00000001", "00000002"], out)
+        self.assertIn("AFTER_GATE live 0", out)
+        m = mem(out)
+        self.assertEqual([x[0] for x in m], [0, 1, 2], out)
+        self.assertEqual(m[0][1], 4516)
+        self.assertEqual(m[1][2], m[0][2])
+        self.assertEqual(self.verdict(d)[0], "PASS_SORTED")
+
+    def test_33d3ede6c_header_holds_the_sets_past_the_dispatch(self):
+        old = subprocess.run(["git", "-C", str(ROOT), "show", "33d3ede6c:drivers/apple-agx/mesa/winsys/agx_d3d12_k48_gate.h"],
+                             capture_output=True)
+        if old.returncode:
+            self.skipTest("33d3ede6c not in this checkout")
+        inc = self.d / "old3008"; inc.mkdir()
+        (inc / "agx_d3d12_k48_gate.h").write_bytes(old.stdout)
+        shutil.copy(WINSYS / "agx_d3d12_k48_gate_windows.h", inc)
+        exe = build(inc, inc)
+        d = self.d / "old3008run"; d.mkdir()
+        out, rec = run(exe, d, "gm3015")
+        self.assertNotIn("AFTER_GATE live 0", out)
+        self.assertIn("AFTER_POLL live 0", out)
+
+    def test_deferred_write_when_the_synchronised_read_fails(self):
+        d = self.d / "noread"; d.mkdir()
+        out, rec = run(self.exe, d, "gm3015", "noread")
+        self.assertNotIn("AFTER_GATE live 0", out)
+        self.assertIn("AFTER_POLL live 0", out)
+        self.assertEqual([r[1] for r in rec], ["00000001", "00000002"], out)
+        self.assertEqual(self.verdict(d)[0], "PASS_SORTED")
+
+    def test_low_memory_refuses_before_allocating(self):
+        d = self.d / "lowmem"; d.mkdir()
+        out, rec = run(self.exe, d, "gm3015", "lowmem")
+        self.assertEqual(len(rec), 1, out)
+        self.assertEqual((rec[0][1], rec[0][5], rec[0][6]), ("00000003", "00000006", f"{4100:08x}"))
+        self.assertIn("AFTER_GATE live 0", out)
+        self.assertEqual([x[0] for x in mem(out)], [0], out)
+        self.assertIn("APP_STATE counter 57", out)   # ours ran alone
+        self.assertEqual(self.verdict(d)[0], "INCONCLUSIVE")
 
     def test_small_views_full_capture(self):
         d = self.d / "small"; d.mkdir()

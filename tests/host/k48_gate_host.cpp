@@ -3,7 +3,8 @@
  * (counter add at cb[12]+55 on u4, a slot word at cb[6]+n on u3, nine vec4 at vec4 cb[4]+9n on u1, n < cb[0]); the
  * shadow pipeline appends the same items in reverse order (atomics reorder, the verdict sorts).
  * EXP3007 lesson: the gate was never run before hardware and refused at its first region on GM's 128-256 MiB root views.
- * usage: k48_gate_host <dir> <big|small>   prints RECEIPT <name> <hr> <words...>, writes <dir>/k48gate.bin */
+ * usage: k48_gate_host <dir> <big|small|gm3015> [noreadback|noread|lowmem]   prints RECEIPT <name> <hr> <words...>,
+ * AFTER_GATE / AFTER_POLL live <readback buffers>, writes <dir>/k48gate.bin */
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -44,6 +45,14 @@ static HANDLE CreateFileA(const char *path, unsigned, unsigned, void *, unsigned
 }
 static BOOL WriteFile(HANDLE f, const void *p, DWORD n, DWORD *w, void *) { *w = (DWORD)fwrite(p, 1, n, f); return *w == n; }
 static BOOL CloseHandle(HANDLE f) { fclose(f); return TRUE; }
+typedef union { struct { DWORD LowPart; LONG HighPart; } u; long long QuadPart; } LARGE_INTEGER;
+typedef struct { DWORD dwLength, dwMemoryLoad; unsigned long long ullTotalPhys, ullAvailPhys, ullTotalPageFile,
+                 ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; } MEMORYSTATUSEX;
+static unsigned long long g_avail_mb = 4516; /* EXP3015 start_avail */
+static BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX *m) { m->ullAvailPhys = g_avail_mb << 20; return TRUE; }
+static long long g_qpc = 0;
+static BOOL QueryPerformanceCounter(LARGE_INTEGER *t) { t->QuadPart = (g_qpc += 24000); return TRUE; } /* 1 ms */
+static BOOL QueryPerformanceFrequency(LARGE_INTEGER *f) { f->QuadPart = 24000000; return TRUE; }
 
 /* the owner types the gate uses (field names as in agx_d3d12_windows.h) */
 typedef struct { void *Resource; unsigned long long GpuVa; void *Cpu; unsigned long long Bytes; } AGX_D3D12_BUFFER;
@@ -71,19 +80,35 @@ static void AdmissionUmdDiagnostic(const char *name, HRESULT hr, const UINT *v, 
   printf("\n");
 }
 static bool g_fail_readback = false;
+/* EXP3015 model: the gate's copies stay busy until a synchronised read waits for their batch (or, without one, until a
+ * later dispatch submits it) */
+static bool g_busy = false, g_fail_read = false;
+static int g_live = 0;
 static void AgxD3d12OwnerSetReadbackIntent(AGX_D3D12_OWNER *, BOOL) {}
 static HRESULT AgxD3d12OwnerCreateBuffer(AGX_D3D12_OWNER *, unsigned long long bytes, BOOL, AGX_D3D12_BUFFER *out) {
   if (g_fail_readback) return E_OUTOFMEMORY;
   out->Cpu = calloc(1, bytes); out->Resource = out->Cpu; out->Bytes = bytes; out->GpuVa = 0;
+  if (out->Cpu) ++g_live;
   return out->Cpu ? S_OK : E_OUTOFMEMORY;
 }
-static void AgxD3d12OwnerDestroyBuffer(AGX_D3D12_OWNER *, AGX_D3D12_BUFFER *b) { free(b->Cpu); memset(b, 0, sizeof(*b)); }
+static void AgxD3d12OwnerDestroyBuffer(AGX_D3D12_OWNER *, AGX_D3D12_BUFFER *b) {
+  if (b->Cpu) --g_live;
+  free(b->Cpu); memset(b, 0, sizeof(*b));
+}
+static HRESULT AgxD3d12OwnerReadBuffer(AGX_D3D12_OWNER *, const AGX_D3D12_BUFFER *b, unsigned long long off, unsigned n,
+                                       void *d) {
+  if (g_fail_read) return E_FAIL;
+  g_busy = false;
+  memcpy(d, static_cast<const char *>(b->Cpu) + off, n);
+  return S_OK;
+}
 static BOOL AgxD3d12OwnerCpuMapIsPrivate(AGX_D3D12_OWNER *, const void *) { return FALSE; }
-static BOOL AgxWin32AsahiResourceBusy(void *, struct pipe_resource *) { return FALSE; }
+static BOOL AgxWin32AsahiResourceBusy(void *, struct pipe_resource *) { return g_busy; }
 static HRESULT AgxD3d12OwnerCopy(AGX_D3D12_OWNER *, const AGX_D3D12_BUFFER *dst, unsigned long long doff,
                                  const AGX_D3D12_BUFFER *src, unsigned long long soff, unsigned long long n) {
   if (doff + n > dst->Bytes || soff + n > src->Bytes) return E_FAIL;
   memmove(static_cast<char *>(dst->Cpu) + doff, static_cast<const char *>(src->Cpu) + soff, n);
+  g_busy = true;
   return S_OK;
 }
 static const UINT kItems = 5;
@@ -114,6 +139,8 @@ int main(int argc, char **argv) {
   const bool gm3015 = !strcmp(argv[2], "gm3015");
   const bool big = gm3015 || !strcmp(argv[2], "big");
   g_fail_readback = argc > 3 && !strcmp(argv[3], "noreadback");
+  g_fail_read = argc > 3 && !strcmp(argv[3], "noread");
+  if (argc > 3 && !strcmp(argv[3], "lowmem")) g_avail_mb = 4100; /* under 4096 MB + the three sets */
   AGX_D3D12_OWNER owner = {};
   /* GM-like bindings: five root UAV views spanning the rest of their buffers; params b1 as root constants */
   const unsigned long long sizes_big[5] = {128ull << 20, 210ull << 20, 64ull << 20, 32ull << 20, 256ull << 20};
@@ -151,11 +178,14 @@ int main(int argc, char **argv) {
   const HRESULT hr = AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 1, 1, 1, nullptr, argv[1],
                                           0x97efffb3u);
   printf("GATE_HR 0x%08x\n", (unsigned)hr);
+  printf("AFTER_GATE live %d\n", g_live);
   /* the application continues with OUR outputs: counter = 7 + 5, records in our order */
   const UINT c = *reinterpret_cast<UINT *>(static_cast<char *>(buf[4].Cpu) + 0x1000 + 4 * ctrw);
   const UINT s0 = *reinterpret_cast<UINT *>(static_cast<char *>(buf[3].Cpu) + 0x1000 + 4 * (params[6] + before));
   printf("APP_STATE counter %u first_slot %u\n", c, s0);
+  g_busy = false; /* the next dispatch's batch submitted: the deferred write can run */
   AgxD3d12OwnerK48GatePoll(&owner);
+  printf("AFTER_POLL live %d\n", g_live);
   k48_gate_destroy(&owner);
   return 0;
 }

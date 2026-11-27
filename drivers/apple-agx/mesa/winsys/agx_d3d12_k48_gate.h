@@ -8,8 +8,15 @@
  *   shadow  dispatch the shadow pipeline (the transplant blob)
  *   C  copy the UAVs (the shadow's outputs)
  *      restore the UAVs from B (the application continues with our outputs)
- * Once no batch holds the buffers, <dir>\k48gate.bin is written (tools/agx_k48_gate.py compares B with C,
- * append-sorted) and the buffers are freed. One shot per process.
+ * Then one synchronised read waits for that batch, <dir>\k48gate.bin is written (tools/agx_k48_gate.py compares B
+ * with C, append-sorted) and the buffers are freed before the dispatch returns, so the application never runs with
+ * the three sets allocated (EXP3015: one pool floor refusal in the gate run, the sets held ~4.1 s by the deferred
+ * write). If the read fails, the write falls back to the next dispatch (AgxD3d12OwnerK48GatePoll). One shot per
+ * process.
+ * Memory (EXP3015): the gate refuses (reason 6) when available physical memory minus the three sets would fall under
+ * AGX_K48_GATE_MIN_AVAIL_MB (GM's pool-OOM regime starts near 3.8 GB available). Receipt measure-d3d12-k48-gate-mem
+ * {phase, available MB, three sets in KB, held ms}: phase 0 at the gate dispatch before allocating, 1 after
+ * allocating, 2 after freeing (held ms = allocation to free).
  * Windows (EXP3007: a GM root UAV view spans the rest of a 128-256 MiB buffer, over the 96 MiB cap, and the gate
  * refused at its first region): when the full views exceed the cap, each UAV is captured only where k48 writes,
  * from the params CBV (slot AGX_K48_GATE_PARAMS, our b1 = Metal buffer(1)) read on the CPU at record time. Apple's
@@ -23,7 +30,8 @@
  * view; 0 for whole views), then sets x bytes (A[, B, C]).
  * Receipt measure-d3d12-k48-gate {state, regions, total bytes, tag, fnv B, fnv C}: state 1 armed, 2 written,
  * 3 refused (the dispatch ran ours only; then fnv B = reason, fnv C = detail: 1 region too large (detail bytes >> 16),
- * 2 no readback memory, 3 params CBV not CPU-readable, 4 capacity cb[0] = 0, 5 copy or dispatch failed (detail hr)),
+ * 2 no readback memory, 3 params CBV not CPU-readable, 4 capacity cb[0] = 0, 5 copy or dispatch failed (detail hr),
+ * 6 available memory under the floor (detail available MB)),
  * 4 file error. */
 #ifndef AGX_D3D12_K48_GATE_H
 #define AGX_D3D12_K48_GATE_H
@@ -33,6 +41,7 @@
 #define AGX_K48_GATE_RECORDS 1u    /* UAV of Metal buffer(3), the 9-vec4 records */
 #include "agx_d3d12_k48_gate_windows.h"
 #define AGX_K48_GATE_MAX_TOTAL (96ull << 20) /* per set; three sets of UAVs */
+#define AGX_K48_GATE_MIN_AVAIL_MB 4096ull    /* available physical memory left after the three sets */
 
 struct AgxK48GateRegion {
   UINT Kind, Slot, Sets;
@@ -43,6 +52,7 @@ struct AgxK48GateRegion {
 struct AgxK48Gate {
   UINT State, Count, Tag;
   unsigned long long Total;
+  LARGE_INTEGER Alloc;
   struct AgxK48GateRegion R[AGX_K48_GATE_REGIONS];
   char Dir[MAX_PATH];
 };
@@ -50,6 +60,24 @@ struct AgxK48Gate {
 static void k48_gate_receipt(UINT state, const AgxK48Gate *g, UINT fnv_b, UINT fnv_c) {
   const UINT v[6] = {state, g ? g->Count : 0u, g ? static_cast<UINT>(g->Total) : 0u, g ? g->Tag : 0u, fnv_b, fnv_c};
   AdmissionUmdDiagnostic("measure-d3d12-k48-gate", state == 1u || state == 2u ? S_OK : E_FAIL, v, 6);
+}
+
+static unsigned long long k48_avail_mb(void) {
+  MEMORYSTATUSEX m = {};
+  m.dwLength = sizeof(m);
+  return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys >> 20 : 0ull;
+}
+
+static void k48_gate_mem(UINT phase, const AgxK48Gate *g, unsigned long long avail) {
+  UINT held = 0u;
+  if (phase == 2u && g->Alloc.QuadPart) {
+    LARGE_INTEGER now = {}, f = {};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    if (f.QuadPart) held = static_cast<UINT>((now.QuadPart - g->Alloc.QuadPart) * 1000 / f.QuadPart);
+  }
+  const UINT v[4] = {phase, static_cast<UINT>(avail), static_cast<UINT>((3ull * g->Total) >> 10), held};
+  AdmissionUmdDiagnostic("measure-d3d12-k48-gate-mem", S_OK, v, 4);
 }
 
 static void k48_gate_free(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
@@ -114,6 +142,8 @@ static unsigned long long k48_uav_bytes(const AGX_D3D12_UAV &u) {
   if (!u.Buffer || u.Texture || u.Offset > u.Buffer->Bytes) return 0ull;
   return u.Bytes ? u.Bytes : u.Buffer->Bytes - u.Offset;
 }
+
+static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g);
 
 extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_COMPUTE *ours,
                                         const AGX_D3D12_COMPUTE *shadow, const AGX_D3D12_UAV uavs[AGX_D3D12_UAV_SLOTS],
@@ -185,12 +215,23 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   if (ok && indirect && indirect->Buffer && indirect->Offset <= indirect->Buffer->Bytes &&
       indirect->Buffer->Bytes - indirect->Offset >= 12u)
     ok = k48_gate_add(g, 2u, 0u, 1u, 12u);
+  if (ok) {
+    const unsigned long long avail = k48_avail_mb();
+    k48_gate_mem(0u, g, avail);
+    if (avail < AGX_K48_GATE_MIN_AVAIL_MB + ((3ull * g->Total) >> 20)) {
+      ok = false;
+      reason = 6u;
+      detail = static_cast<UINT>(avail);
+    }
+  }
+  if (ok) QueryPerformanceCounter(&g->Alloc);
   for (UINT i = 0; ok && i < g->Count; ++i)
     for (UINT s = 0; ok && s < g->R[i].Sets; ++s)
       if (!g->R[i].Root) {
         ok = k48_gate_buffer(owner, g->R[i].Bytes, &g->R[i].Set[s]);
         if (!ok) reason = 2u;
       }
+  if (ok) k48_gate_mem(1u, g, k48_avail_mb());
   if (!ok) {
     k48_gate_free(owner, g);
     g->State = 3u;
@@ -228,6 +269,13 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
                              &g->R[i].Set[1], 0u, g->R[i].Bytes);
   g->State = SUCCEEDED(hr) ? 1u : 3u;
   k48_gate_receipt(g->State, g, g->State == 3u ? 5u : 0u, g->State == 3u ? static_cast<UINT>(hr) : 0u);
+  if (g->State == 3u) return hr; /* the batch may still hold the sets: freed at owner destruction, as before */
+  /* wait for the batch once (a synchronised map of the last copy's destination), then write and free now */
+  UINT probe = 0u;
+  const AgxK48GateRegion *last = NULL;
+  for (UINT i = 0; i < g->Count; ++i)
+    if (g->R[i].Kind == 0u) last = &g->R[i];
+  if (last && SUCCEEDED(AgxD3d12OwnerReadBuffer(owner, &last->Set[2], 0ull, 4u, &probe))) k48_gate_finish(owner, g);
   return hr;
 }
 
@@ -237,10 +285,7 @@ static bool k48_gate_write(HANDLE f, const void *p, unsigned long long n) {
 }
 
 /* after each dispatch: write the file once no batch holds the buffers (never waits) */
-extern "C" void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *owner) {
-  OwnerLock lock(owner);
-  AgxK48Gate *g = owner ? owner->K48Gate : NULL;
-  if (!g || g->State != 1u) return;
+static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
   for (UINT i = 0; i < g->Count; ++i)
     for (UINT s = 0; s < g->R[i].Sets; ++s)
       if (g->R[i].Set[s].Resource &&
@@ -272,6 +317,13 @@ extern "C" void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *owner) {
   k48_gate_free(owner, g);
   g->State = ok ? 2u : 4u;
   k48_gate_receipt(g->State, g, fnv_b, fnv_c);
+  k48_gate_mem(2u, g, k48_avail_mb());
+}
+
+extern "C" void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  AgxK48Gate *g = owner ? owner->K48Gate : NULL;
+  if (g && g->State == 1u) k48_gate_finish(owner, g);
 }
 
 static void k48_gate_destroy(AGX_D3D12_OWNER *owner) {
