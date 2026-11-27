@@ -23,7 +23,9 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_view_mapping.h"
 #include "agx_d3d12_shared_open.h"
 #include "agx_d3d12_queue_sync.h"
-#include "agx_d3d12_ingress_probe.h" /* C84 premise diagnostic */
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS) /* C84 premise diagnostic: diagnostic builds only */
+#include "agx_d3d12_ingress_probe.h"
+#endif
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
 #include "agx_d3d12_zero_cache_library.h"
@@ -3663,8 +3665,10 @@ static D3D12DDI_GPU_DESCRIPTOR_HANDLE APIENTRY GetGPUDescriptorHandleForHeapStar
  * the D3D11 device uses (ADMISSION_WIN32_CONTEXT_CREATE). */
 struct AgxD3d12CommandQueue {
     bool gpu_wait;
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
     bool ingress_probe; /* C84 premise diagnostic (APPLE_AGX_D3D12_INGRESS_PROBE=1) */
     AgxD3d12IngressProbe ingress;
+#endif
     D3D12DDI_HRTCOMMANDQUEUE runtime;
     UINT flags;
     HANDLE context;
@@ -3845,7 +3849,7 @@ static VOID APIENTRY GetMipPacking(D3D12DDI_HDEVICE, D3D12DDI_HRESOURCE resource
     if (packed_tiles) *packed_tiles = geometry ? geometry->PackedTiles : 0u;
 }
 #endif
-#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
 /* C84 premise diagnostic: a second kernel context on the same runtime queue and two UMD
  * monitored fences (agx_d3d12_ingress_probe.h). Receipt measure-d3d12-ingress-setup
  * {requested, second context, fences}. Any failure leaves the queue unprobed. */
@@ -3948,7 +3952,9 @@ static HRESULT APIENTRY CreateCommandQueue(D3D12DDI_HDEVICE handle, const D3D12D
         queue->gpu_wait = enabled && device->kernel && device->kernel->pfnWaitForSynchronizationObjectFromGpuCb;
         const UINT values[] = {enabled ? 1u : 0u, queue->gpu_wait ? 1u : 0u};
         AdmissionUmdDiagnostic("measure-d3d12-queue-sync", queue->gpu_wait ? S_OK : S_FALSE, values, 2);
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
         IngressProbeCreate(device, queue, arg->hRTCommandQueue, &contract, &context);
+#endif
     }
 #endif
     const UINT receipt[] = {queue->flags, arg->NodeMask, queue->context != nullptr ? 1u : 0u};
@@ -3959,7 +3965,7 @@ static VOID APIENTRY DestroyCommandQueue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMM
     AgxD3d12Device *device = DeviceOf(handle);
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (!device || !queue || !queue->context || !device->callbacks || !device->callbacks->pfnDestroyContextCb) return;
-#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
     IngressProbeDestroy(device, queue);
 #endif
     D3DDDICB_DESTROYCONTEXT destroy = {};
@@ -7722,8 +7728,8 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
         }
     }
     auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
-#ifdef APPLE_AGX_GPUVA_WINSYS
-    IngressProbeExecute(queue); /* C84 premise diagnostic, default off */
+#if defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    IngressProbeExecute(queue); /* C84 premise diagnostic: diagnostic builds only, default off */
 #endif
     const int wait_profile = AdmissionUmdWaitExecuteBegin();
     {

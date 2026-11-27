@@ -29,6 +29,8 @@
     <AppleAgxNativeFrontendDefinition Condition="'$(EnableNativeFrontend)' == 'true'">APPLE_AGX_UMD_NATIVE_FRONTEND=1;</AppleAgxNativeFrontendDefinition>
     <AppleAgxGpuvaDefinition Condition="'$(EnableGpuvaWinsys)' == 'true'">APPLE_AGX_GPUVA_WINSYS=1;</AppleAgxGpuvaDefinition>
     <AppleAgxFrameReceiptDefinition Condition="'$(EnableGpuvaWinsys)' == 'true'">APPLE_AGX_EXP907_FRAME_RECEIPT=1;</AppleAgxFrameReceiptDefinition>
+    <!-- diagnostic builds only (D3D12-C84): never set by the standing recipe; tools/agx_diag_absent.py checks packages -->
+    <AppleAgxDiagIngressDefinition Condition="'$(AppleAgxDiagIngress)' == 'true'">APPLE_AGX_D3D12_DIAG_INGRESS=1;</AppleAgxDiagIngressDefinition>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(EnablePreparedNirOwner)' == 'true'">
     <ClCompile><PreprocessorDefinitions>APPLE_AGX_D3D12_PREPARED_NIR_OWNER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
@@ -39,7 +41,7 @@
     </ResourceCompile>
     <ClCompile>
       <AdditionalIncludeDirectories>include;..\include;..\..\shared\include;..\..\mesa\winsys;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>$(AppleAgxUmdAdmissionTraceDefinition)$(AppleAgxNativeFrontendDefinition)$(AppleAgxGpuvaDefinition)$(AppleAgxFrameReceiptDefinition)%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>$(AppleAgxUmdAdmissionTraceDefinition)$(AppleAgxNativeFrontendDefinition)$(AppleAgxGpuvaDefinition)$(AppleAgxFrameReceiptDefinition)$(AppleAgxDiagIngressDefinition)%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
       <SDLCheck>true</SDLCheck>
