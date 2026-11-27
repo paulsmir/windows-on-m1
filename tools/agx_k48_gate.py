@@ -48,17 +48,24 @@ def load(path):
     if len(b) < 16:
         raise ValueError(f"gate file has {len(b)} bytes")
     magic, ver, n, tag = struct.unpack_from("<4I", b)
-    if magic != 0x4734384B or ver not in (1, 2):
-        raise ValueError("not a K48G v1/v2 file")
+    if magic != 0x4734384B or ver not in (1, 2, 3):
+        raise ValueError("not a K48G v1/v2/v3 file")
     o, regions = 16, []
+    if ver == 3:   # profile, nth, x, y, z (agx_d3d12_k48_gate.h, traversal gate)
+        if len(b) < 36:
+            raise ValueError("truncated v3 header")
+        load.meta = dict(zip(("profile", "nth", "x", "y", "z"), struct.unpack_from("<5I", b, 16)))
+        o = 36
+    else:
+        load.meta = {"profile": 0, "nth": 0, "x": 0, "y": 0, "z": 0}
     for _ in range(n):
-        head = 24 if ver == 2 else 16
+        head = 24 if ver >= 2 else 16
         if o + head > len(b):
             raise ValueError("truncated region header")
         kind, slot, sets, size = struct.unpack_from("<4I", b, o)
         o += 16
         base = 0
-        if ver == 2:
+        if ver >= 2:
             base = struct.unpack_from("<Q", b, o)[0]
             o += 8
         if o + sets * size > len(b):

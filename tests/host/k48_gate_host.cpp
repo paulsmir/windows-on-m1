@@ -70,7 +70,12 @@ typedef struct { unsigned Filter; } AGX_D3D12_SAMPLER;
 typedef struct { const AGX_D3D12_BUFFER *Buffer; unsigned long long Offset; } AGX_D3D12_INDIRECT;
 typedef struct { int Id; } AGX_D3D12_COMPUTE; /* 1 ours, 2 shadow */
 struct AgxK48Gate;
-typedef struct AGX_D3D12_OWNER { struct AgxK48Gate *K48Gate; void *Context; } AGX_D3D12_OWNER;
+struct AgxTravObs;
+typedef struct AGX_D3D12_OWNER { struct AgxK48Gate *K48Gate; void *Context; struct AgxTravObs *TravObs; } AGX_D3D12_OWNER;
+#define AGX_GATE_PROFILE_K48 0u
+#define AGX_GATE_PROFILE_TRAV 1u
+#define AGX_GATE_PROFILE_K49 2u
+static unsigned g_shader_replace_profile = AGX_GATE_PROFILE_K48;
 struct OwnerLock { explicit OwnerLock(AGX_D3D12_OWNER *) {} };
 struct pipe_resource;
 
@@ -112,6 +117,7 @@ static HRESULT AgxD3d12OwnerCopy(AGX_D3D12_OWNER *, const AGX_D3D12_BUFFER *dst,
   return S_OK;
 }
 static const UINT kItems = 5;
+static UINT g_trav_items = 5, g_trav_leaves = 3;
 static HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *, const AGX_D3D12_COMPUTE *c, const AGX_D3D12_UAV *u,
                                      const AGX_D3D12_CBV *cb, const AGX_D3D12_SRV *, const AGX_D3D12_SAMPLER *, unsigned,
                                      unsigned, unsigned, const AGX_D3D12_INDIRECT *) {
@@ -119,6 +125,26 @@ static HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *, const AGX_D3D12_COMPUTE 
   auto at = [&](int slot, unsigned long long byte) {
     return reinterpret_cast<UINT *>(static_cast<char *>(u[slot].Buffer->Cpu) + u[slot].Offset + byte);
   };
+  if (g_shader_replace_profile == AGX_GATE_PROFILE_TRAV) { /* traversal model: records/ids/leaves appended */
+    UINT *rc = at(6, 4ull * (p[5] + 31u)), *lc = at(5, 4ull * (p[5] + 8u)), *fl = at(6, 4ull * p[5]);
+    for (UINT k = 0; k < g_trav_items; ++k) {
+      const UINT item = c->Id == 2 ? g_trav_items - 1u - k : k;
+      const UINT n = (*rc)++;
+      if (n >= p[1]) { *fl |= 128u; --*rc; continue; }
+      UINT *r = at(2, 16ull * p[3] + 64ull * n);
+      r[0] = item; r[1] = 9u * item + p[2]; r[2] = (item << 16) | 3u; r[3] = 0u;
+      for (UINT w = 4; w < 16; ++w) r[w] = 0x3f800000u + item * 64u + w; /* float rows */
+      *at(3, 4ull * (p[4] + n)) = 2000u + item;
+    }
+    for (UINT k = 0; k < g_trav_leaves; ++k) {
+      const UINT item = c->Id == 2 ? g_trav_leaves - 1u - k : k;
+      const UINT j = (*lc)++;
+      if (j >= p[0]) { *fl |= 4u; --*lc; continue; }
+      UINT *l = at(4, 16ull * j);
+      l[0] = 7u; l[1] = (item << 26) | 1u; l[2] = 2u * item; l[3] = 3u * item;
+    }
+    return S_OK;
+  }
   UINT *ctr = at(4, 4ull * (p[12] + 55u));
   for (UINT k = 0; k < kItems; ++k) {
     const UINT item = c->Id == 2 ? kItems - 1u - k : k; /* the shadow appends in reverse order */
@@ -131,13 +157,86 @@ static HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *, const AGX_D3D12_COMPUTE 
   return S_OK;
 }
 #include "agx_d3d12_k48_gate.h"
+#ifdef AGX_D3D12_TRAV_GATE_WINDOWS_H
+#include "agx_d3d12_trav_observe.h"
+#define GATE_NTH , 600u
+#else
+#define GATE_NTH
+#endif
+
+#ifdef AGX_D3D12_TRAV_GATE_WINDOWS_H
+/* traversal scenarios: trav (small views, whole capture), travbig (GM-sized views, windows), travoob (UAV 6 too short
+ * for the flags/counter words: refused, reason 7), travovf (record capacity reached: flag 128), travobs (observer ring) */
+static int run_trav(const char *dir, const char *mode) {
+  g_shader_replace_profile = AGX_GATE_PROFILE_TRAV;
+  const bool big = !strcmp(mode, "travbig");
+  AGX_D3D12_OWNER owner = {};
+  static UINT params[16] = {};
+  params[0] = 64;    /* leaf capacity */
+  params[1] = 32;    /* record capacity */
+  params[2] = 5;     /* node record base */
+  params[3] = 100;   /* records at vec4 100 */
+  params[4] = 4000;  /* ids at word 4000 */
+  params[5] = 6000;  /* flags at word 6000, record counter 6031, leaf counter 6008 */
+  if (!strcmp(mode, "travovf")) params[1] = 9; /* 7 before + 5 demanded > 9 */
+  AGX_D3D12_BUFFER buf[7] = {};
+  AGX_D3D12_UAV uavs[AGX_D3D12_UAV_SLOTS] = {};
+  for (int i = 0; i < 7; ++i) {
+    buf[i].Bytes = big ? (64ull << 20) : (1u << 20);
+    if (!strcmp(mode, "travoob") && i == 6) buf[i].Bytes = 0x1000 + 4ull * params[5] + 100; /* < 4 cb5 + 128 */
+    buf[i].Cpu = calloc(1, buf[i].Bytes);
+    buf[i].Resource = buf[i].Cpu;
+    uavs[i].Buffer = &buf[i];
+    uavs[i].Offset = 0x1000;
+  }
+  *reinterpret_cast<UINT *>(static_cast<char *>(buf[6].Cpu) + 0x1000 + 4 * (params[5] + 31)) = 7; /* records before */
+  *reinterpret_cast<UINT *>(static_cast<char *>(buf[5].Cpu) + 0x1000 + 4 * (params[5] + 8)) = 2;  /* leaves before */
+  AGX_D3D12_CBV cbvs[AGX_D3D12_CBV_SLOTS] = {};
+  cbvs[1].Data = params;
+  cbvs[1].Bytes = sizeof(params);
+  AGX_D3D12_SRV srvs[AGX_D3D12_SRV_SLOTS] = {};
+  AGX_D3D12_SAMPLER samplers[AGX_D3D12_SAMPLER_SLOTS] = {};
+  AGX_D3D12_COMPUTE ours = {1}, shadow = {2};
+  if (!strcmp(mode, "travobs")) {
+    for (UINT seq = 1; seq <= 70; ++seq) {
+      g_busy = false; /* the previous batches completed */
+      AgxD3d12OwnerTravObserve(&owner, 0u, seq, uavs, cbvs);
+      AgxD3d12OwnerDispatch(&owner, &ours, uavs, cbvs, srvs, samplers, 1, 1, 1, nullptr);
+      AgxD3d12OwnerTravObserve(&owner, 1u, seq, uavs, cbvs);
+    }
+    g_busy = false;
+    AgxD3d12OwnerTravObserve(&owner, 0u, 71u, uavs, cbvs); /* polls the full chunk */
+    trav_observe_destroy(&owner);
+    printf("AFTER_OBS live %d\n", g_live);
+    return 0;
+  }
+  AgxD3d12OwnerLaunchDump(&owner, 0x7aa43c6cu, 0x1234u, 600u, 12, 1, 1, uavs, cbvs);
+  const HRESULT hr = AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 12, 1, 1, nullptr, dir,
+                                          0x7aa43c6cu, 600u);
+  printf("GATE_HR 0x%08x\n", (unsigned)hr);
+  printf("AFTER_GATE live %d\n", g_live);
+  const UINT rc = *reinterpret_cast<UINT *>(static_cast<char *>(buf[6].Cpu) + 0x1000 + 4 * (params[5] + 31));
+  const UINT id0 = *reinterpret_cast<UINT *>(static_cast<char *>(buf[3].Cpu) + 0x1000 + 4 * (params[4] + 7));
+  printf("APP_STATE records %u first_id %u\n", rc, id0);
+  g_busy = false;
+  AgxD3d12OwnerK48GatePoll(&owner);
+  k48_gate_destroy(&owner);
+  return 0;
+}
+#endif
 
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
+#ifdef AGX_D3D12_TRAV_GATE_WINDOWS_H
+  if (!strncmp(argv[2], "trav", 4)) return run_trav(argv[1], argv[2]);
+#endif
   /* gm3015: EXP3015's real params - cb[6] = cb[12] = 0 (slots and counter each at the start of their own UAV view),
    * so the counter word 55 lies inside the slots range; 52 items before, so the appended slot words cover word 55. */
   const bool gm3015 = !strcmp(argv[2], "gm3015");
   const bool big = gm3015 || !strcmp(argv[2], "big");
+#ifdef AGX_D3D12_TRAV_GATE_WINDOWS_H
+  if (argc > 3 && !strncmp(argv[3], "k49", 3)) g_shader_replace_profile = AGX_GATE_PROFILE_K49; /* k49, k49oob, k49obs */
+#endif
   g_fail_readback = argc > 3 && !strcmp(argv[3], "noreadback");
   g_fail_read = argc > 3 && !strcmp(argv[3], "noread");
   if (argc > 3 && !strcmp(argv[3], "lowmem")) g_avail_mb = 300; /* under 256 MB + the three sets (69 MB) */
@@ -169,14 +268,30 @@ int main(int argc, char **argv) {
   }
   const UINT ctrw = params[12] + 55;
   *reinterpret_cast<UINT *>(static_cast<char *>(buf[4].Cpu) + 0x1000 + 4 * ctrw) = before; /* items before */
+  if (argc > 3 && !strcmp(argv[3], "k49oob")) buf[4].Bytes = 0x1000 + 4ull * ctrw + 2u; /* counter word cut by the view */
   AGX_D3D12_CBV cbvs[AGX_D3D12_CBV_SLOTS] = {};
   cbvs[1].Data = params;
   cbvs[1].Bytes = sizeof(params);
   AGX_D3D12_SRV srvs[AGX_D3D12_SRV_SLOTS] = {};
   AGX_D3D12_SAMPLER samplers[AGX_D3D12_SAMPLER_SLOTS] = {};
   AGX_D3D12_COMPUTE ours = {1}, shadow = {2};
+#ifdef AGX_D3D12_TRAV_GATE_WINDOWS_H
+  if (argc > 3 && !strcmp(argv[3], "k49obs")) { /* observer on the k49 words: flag cb12, counter cb12 + 55 (UAV 4) */
+    for (UINT seq = 1; seq <= 64; ++seq) {
+      g_busy = false;
+      AgxD3d12OwnerTravObserve(&owner, 0u, seq, uavs, cbvs);
+      AgxD3d12OwnerDispatch(&owner, &ours, uavs, cbvs, srvs, samplers, 1, 1, 1, nullptr);
+      AgxD3d12OwnerTravObserve(&owner, 1u, seq, uavs, cbvs);
+    }
+    g_busy = false;
+    AgxD3d12OwnerTravObserve(&owner, 0u, 65u, uavs, cbvs);
+    trav_observe_destroy(&owner);
+    printf("AFTER_OBS live %d\n", g_live);
+    return 0;
+  }
+#endif
   const HRESULT hr = AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 1, 1, 1, nullptr, argv[1],
-                                          0x97efffb3u);
+                                          0x97efffb3u GATE_NTH);
   printf("GATE_HR 0x%08x\n", (unsigned)hr);
   printf("AFTER_GATE live %d\n", g_live);
   /* the application continues with OUR outputs: counter = 7 + 5, records in our order */

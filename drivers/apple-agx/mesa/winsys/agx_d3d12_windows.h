@@ -327,8 +327,24 @@ HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *Ou
                              const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS],
                              const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],
                              const AGX_D3D12_SAMPLER Samplers[AGX_D3D12_SAMPLER_SLOTS], unsigned X, unsigned Y,
-                             unsigned Z, const AGX_D3D12_INDIRECT *Indirect, const char *Dir, unsigned Tag);
+                             unsigned Z, const AGX_D3D12_INDIRECT *Indirect, const char *Dir, unsigned Tag,
+                             unsigned Nth);
 void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *Owner);
+/* Traversal transplant diagnostics (agx_d3d12_trav_observe.h). LaunchDumpTag: the tag of
+ * APPLE_AGX_D3D12_LAUNCH_DUMP=<hex> (0 = off). LaunchDump writes measure-d3d12-launch {tag, pso, seq, x, y, z,
+ * readable, cb0..cb5, guard bytes of UAV 5 and 6} for one dispatch. SplitAfterTag: APPLE_AGX_D3D12_SPLIT_AFTER=<hex>
+ * ends the batch right after each dispatch of that tag. TravObserve (APPLE_AGX_D3D12_TRAV_OBSERVE=1): phase 0 before
+ * the dispatch's split, phase 1 after the split that follows it, copies the flags, record counter and leaf counter
+ * words into a readback ring; completed entries become measure-d3d12-trav-observe {seq, flags, records, leaves before,
+ * flags, records, leaves after}. */
+unsigned AgxD3d12OwnerLaunchDumpTag(void);
+unsigned AgxD3d12OwnerSplitAfterTag(void);
+unsigned AgxD3d12OwnerTravObserveEnabled(void);
+void AgxD3d12OwnerLaunchDump(AGX_D3D12_OWNER *Owner, unsigned Tag, unsigned Pso, unsigned Seq, unsigned X, unsigned Y,
+                             unsigned Z, const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS],
+                             const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS]);
+void AgxD3d12OwnerTravObserve(AGX_D3D12_OWNER *Owner, unsigned Phase, unsigned Seq,
+                              const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS]);
 #endif
 /* C6a (investigation/analysis/D3D12-C6-graphics.md): textures. Bytes of
  * one texel block of a DXGI format the owner can create (uncompressed,
