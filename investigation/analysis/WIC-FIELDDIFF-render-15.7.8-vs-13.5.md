@@ -155,3 +155,20 @@ Target: the ~0.9 ms render residual in GM HD, 0.37 ms of it TA (ROW1-REPORT-2 se
 - `agx_build_bg_eot` then packs nr_tex = 0, no sampler, and the empty program's push_count / nr_preamble_gprs, which the genxml packer clamps to one group each: our 0x1012.
 - The programs are generated at run time, so there is no binary to disassemble offline. The NIR is empty by construction (S). The compiled code is the compiler's minimal fragment program for an empty shader (I: a stop).
 - **Verdict: C1 CLOSED, no per-tile work on the depth-only pass beyond the launch itself, which Apple also pays.** Not reopened.
+
+## Job-structure price (architect item 5; EXP3005 / EXP2997 doorbell timestamps only)
+- **Apple** (a1, 2335 frames of the two dominant patterns):
+  - the frame's 18-19 doorbells go out in a 3.09 ms burst (median kick-to-kick 0.16 ms);
+  - each TA doorbell follows the compute doorbell before it by a median 0.159 ms (p90 0.285 ms);
+  - the 3D has no doorbell; the firmware starts it behind the TA.
+- **Ours** (EXP2997, 144 render triples): compute, then 3D after a median 3.39 ms, then TA 1.09 ms later. That is 4.43 ms from compute doorbell to TA doorbell, in a traced run with 28.6 ms frames.
+- **Arithmetic:**
+  - The only GPU work our order can lose against Apple's is TA beside the preceding compute. The 3D cannot overlap there: Apple's 3D waits on the compute output too (GMCPU-ANALYSIS correction of 2026-11-26).
+  - Per pair, the hideable time is min(TA span, the compute's remaining span after the TA doorbell).
+  - Apple's TA doorbell lands 0.16 ms into the preceding compute, so its TA can hide almost all of itself.
+  - Ours lands 4.43 ms after the compute doorbell. GM's compute jobs run 0.6-0.9 ms, so in this run our TA never overlaps compute.
+  - Therefore the cost of our order is the TA span of the pairs Apple overlaps: R5 to_ta 0.19 ms + R7 0.18 ms of ours. Against Apple's own pairs (c15/R16, c19/R20) the bound stays **≤ 0.22 ms HD**.
+  - **The new data do not move the bound.** They confirm only that Apple's submission order makes it reachable and ours, as captured, does not.
+- **3D doorbells:** ours rings 4 per frame that Apple does not. We ring the 3D before the TA (EXP2987), and the 3D waits on the TA barrier in firmware, so the doorbell adds no GPU-visible time. CPU cost is one MMIO write plus a firmware ring scan per job, µs-scale: **≈ 0 ms/frame**.
+- **Caveat:** EXP2997 is a traced dump run (28.6 ms frames). The 4.43 ms is a CPU replay figure (EXP2985: 9.9 ms CPU per Execute), not a production gap. The standing-run TA doorbell timing is unmeasured.
+- **No package** (architect). The lever, if pursued, is submit order: TA submitted beside the compute of the same Execute, which needs the C84 ingress work and R6's dependency answer first. Bound 0.22 ms.
