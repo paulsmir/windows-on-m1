@@ -2175,3 +2175,28 @@ The script printed INCOMPLETE only because of its stand-in check `samples >= SEC
 - Rule (`b17_verdict.py`, preregistered), applied in order: MODEL → DRIFT → R1 CLOCK_STEAL (F < 0.95 x 2988) → R2 MEMORY_PATH (C64 ≥ 1.07 x C8) → R3 LIBRARY (I64 ≥ 1.07 x C64) → R4 LIBRARY_OR_CORE_PENDING_IMAC. B18 classes are printed per half-rate thread.
 - **Amendment before any data:** the draft R3 compared I64 with the macOS rate Rm. On the host Mac (M4 Pro), `sha256_i` measures about 16 % below CommonCrypto (2645 vs 3155 MB/s; an ordering variant made no difference). So that comparison could not attribute the gap to the library. R3 is now Windows-internal. Rm only enters the printed gap, which is why the missing raw `load-p4.csv` does not block the run. The library-vs-corecrypto split needs `cpuload_mac -DWITH_SHA256_I … i` in the next macOS session.
 - Per-SoC constants: the `SOC` table in `b17_verdict.py` (t8103: P 2988 nominal, 3204 single). The M4 Pro row is added after a measurement.
+
+### Results (EXP3008 Windows, EXP3010 macOS, raw twin folder fetched in EXP3010)
+- **B17 → LIBRARY.**
+  - EXP3008 b17bench gave R4 LIBRARY_OR_CORE_PENDING_IMAC: F 2916 MHz, C8 1928.4, C64 1937.8, I64 1918.7 MB/s; no half-rate thread.
+  - EXP3010 b17mac (my rerun of `b17mac_verdict.py`): F 2975 MHz, CC64 2188.8, I64 1951.3; r_same_code = 0.997; CommonCrypto vs BCrypt per clock 1.107.
+  - The same code runs at the same speed per clock on both OSes. Memory is flat on Windows (C64/C8 = 1.005), and the clock is 2.4 % below 2988.
+  - The per-thread gap is the hash library: SymCrypt vs corecrypto, about 10 % per clock. **B17 closes as a measurement artefact.** There is no platform defect behind the 11 %.
+- **Rm from the raw `load-p4.csv`:** 2173.9–2174.0 MB/s on every thread (60 rows), as assumed.
+  - macOS shows no half-rate thread in p4 or all8; all eight all8 threads run at 1759–1761 MB/s.
+  - The B18 half thread is therefore Windows-side. It did not appear in EXP3008.
+- **Twin coverage (p4):** `twin_check.py` on the raw folder gives coverage PASS: first sample 4 s before LOAD_START, last 4 s after LOAD_END, max gap 2 s, 599 samples. The P frequency held 2988/2988 with 0/599 non-Nominal samples.
+  - **VERDICT p4: MACOS_NO_THROTTLE.** Per the ruling, the frozen consequence applies: TZCP gets no passive trip for sustained CPU load, critical trip only.
+- **Twin folder incomplete after p4 (fact; cause is a hypothesis):** `run.log` ends at `LOAD_START all8`, and SUMMARY.txt, pfreq-*, top-after and SHA256SUMS are absent. `powermetrics-all8.txt` holds 580 samples against the 601 the printed summary counted. A likely cause is that the macOS writes of the last minutes were not on disk when the session was stopped, 6 s after "twin done". p4 is complete.
+- **all8, H1 vs H2:** evidence favours H2 (a temperature loop); this remains a hypothesis because macOS exposes no die temperature here. Per 60 s window after LOAD_START:
+
+  | window (s) | P freq median (MHz) | CPU power mean (W) |
+  |---|---|---|
+  | 0–60 | 2988 | 7.31 |
+  | 180–240 | 2988 | 8.08 |
+  | 240–300 | 2952 | 7.94 |
+  | 540–600 | 2791 | 6.95 |
+
+  - At constant frequency, power rises 7.3 → 8.1 W over 4 min, consistent with leakage rising with temperature.
+  - The frequency then keeps sliding while power falls below its earlier level. A fixed power ceiling (H1) would hold power flat at the cap.
+  - No zone is derived from all8; it is ungated.
