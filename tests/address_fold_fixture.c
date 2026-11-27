@@ -301,16 +301,21 @@ run_case(const struct fold_case *c)
    ralloc_free(before);
 }
 
+struct stats {
+   unsigned threads, instrs, scratch, spills, preamble;
+};
+
 static void
-better(const char *name, unsigned f_threads, unsigned f_instrs, unsigned f_scratch, unsigned f_spills,
-       unsigned u_threads, unsigned u_instrs, unsigned u_scratch, unsigned u_spills)
+better(const char *name, struct stats folded, struct stats unfolded, unsigned simdgroups)
 {
    struct agx2_stats f, u;
    memset(&f, 0, sizeof(f));
    memset(&u, 0, sizeof(u));
-   f.threads = f_threads, f.instrs = f_instrs, f.scratch = f_scratch, f.spills = f_spills;
-   u.threads = u_threads, u.instrs = u_instrs, u.scratch = u_scratch, u.spills = u_spills;
-   printf("better %s %d\n", name, agx_win32_address_fold_better(&f, &u));
+   f.threads = folded.threads, f.instrs = folded.instrs, f.scratch = folded.scratch;
+   f.spills = folded.spills, f.preamble_inst = folded.preamble;
+   u.threads = unfolded.threads, u.instrs = unfolded.instrs, u.scratch = unfolded.scratch;
+   u.spills = unfolded.spills, u.preamble_inst = unfolded.preamble;
+   printf("better %s %d\n", name, agx_win32_address_fold_better(&f, &u, simdgroups));
 }
 
 int
@@ -319,14 +324,22 @@ main(void)
    glsl_type_singleton_init_or_ref();
    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
       run_case(&cases[i]);
-   /* folded threads instrs scratch spills, unfolded threads instrs scratch spills */
-   better("fewer_instrs", 832, 789, 0, 0, 832, 801, 0, 0);
-   better("more_threads", 896, 801, 0, 0, 832, 801, 0, 0);
-   better("fewer_threads_fewer_instrs", 832, 790, 0, 0, 896, 810, 0, 0);
-   better("equal", 832, 801, 0, 0, 832, 801, 0, 0);
-   better("more_instrs", 832, 802, 0, 0, 832, 801, 0, 0);
-   better("more_scratch", 832, 790, 64, 0, 832, 801, 0, 0);
-   better("more_spills", 832, 790, 0, 2, 832, 801, 0, 0);
+   /* {threads, instrs, scratch, spills, preamble}: folded, unfolded, SIMD groups per workgroup */
+   better("fewer_instrs", (struct stats){832, 789, 0, 0, 22}, (struct stats){832, 801, 0, 0, 22}, 8);
+   better("more_threads", (struct stats){896, 801, 0, 0, 22}, (struct stats){832, 801, 0, 0, 22}, 8);
+   better("fewer_threads_fewer_instrs", (struct stats){832, 790, 0, 0, 22}, (struct stats){896, 810, 0, 0, 22}, 8);
+   better("equal", (struct stats){832, 801, 0, 0, 22}, (struct stats){832, 801, 0, 0, 22}, 8);
+   better("more_instrs", (struct stats){832, 802, 0, 0, 22}, (struct stats){832, 801, 0, 0, 22}, 8);
+   better("more_scratch", (struct stats){832, 790, 64, 0, 22}, (struct stats){832, 801, 0, 0, 22}, 8);
+   better("more_spills", (struct stats){832, 790, 0, 2, 22}, (struct stats){832, 801, 0, 0, 22}, 8);
+   /* preamble growth against main instructions saved per workgroup (k48:
+    * +30 preamble, 12 saved x 8 groups = 96) */
+   better("preamble_within_bound", (struct stats){832, 789, 0, 0, 52}, (struct stats){832, 801, 0, 0, 22}, 8);
+   better("preamble_at_bound", (struct stats){832, 789, 0, 0, 118}, (struct stats){832, 801, 0, 0, 22}, 8);
+   better("preamble_past_bound", (struct stats){832, 789, 0, 0, 119}, (struct stats){832, 801, 0, 0, 22}, 8);
+   /* 9aa3f9aaf71c9106: +175 preamble, 36 saved x 1 group */
+   better("preamble_one_group", (struct stats){1024, 907, 0, 0, 175}, (struct stats){1024, 943, 0, 0, 0}, 1);
+   better("preamble_shrinks", (struct stats){832, 789, 0, 0, 10}, (struct stats){832, 801, 0, 0, 22}, 1);
    glsl_type_singleton_decref();
    return 0;
 }
