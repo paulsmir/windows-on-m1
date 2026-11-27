@@ -179,11 +179,9 @@ class Windowed(unittest.TestCase):
         self.assertEqual(r, "INCONCLUSIVE", o)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
-def build_overlap(c_word8_ulp=0, c_int_change=False):
+def build_overlap(c_word8_ulp=0, c_int_change=False, c_word8=None):
     """EXP3015 shape: cb[6] = cb[12] = 0, so the counter word (55) lies inside the slot range [0, cap) of the slots UAV
     too; 60 items appended after 3. Optionally C's record word 8 (a float) is off by some ULP, or an integer word
     differs."""
@@ -199,13 +197,15 @@ def build_overlap(c_word8_ulp=0, c_int_change=False):
         w[8] = struct.unpack("<I", struct.pack("<f", 4751.0 + i))[0]
         items.append((rng.randrange(8) * 256, w))
 
-    def run(order, ulp=0, intchg=False):
+    def run(order, ulp=0, intchg=False, w8=None):
         r, s, c = bytearray(A[0]), bytearray(A[1]), bytearray(A[2])
         for k, i in enumerate(order):
             idx = 3 + k
             slot, w = items[i]
             w = list(w)
             w[8] += ulp
+            if w8 is not None and k == 0:
+                w[8] = w8(w[8])
             if intchg and k == 0:
                 w[3] ^= 1
             struct.pack_into("<I", s, 4 * idx, slot)
@@ -213,7 +213,7 @@ def build_overlap(c_word8_ulp=0, c_int_change=False):
         struct.pack_into("<I", c, 4 * 55, 3 + len(order))
         return [bytes(r), bytes(s), bytes(c)]
     B = run(list(range(60)))
-    C = run(list(reversed(range(60))), c_word8_ulp, c_int_change)
+    C = run(list(reversed(range(60))), c_word8_ulp, c_int_change, c_word8)
     regions = [(3, 1, [struct.pack("<13I", *cb)], 0)]
     for s, slot in ((0, 1), (1, 3), (2, 4)):
         for lo, hi in host_windows(cb, slot == 1, len(A[s])):
@@ -227,10 +227,22 @@ def build_overlap(c_word8_ulp=0, c_int_change=False):
     return str(d / "k48gate.bin")
 
 
+def f2u(x):
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def u2f(u):
+    return struct.unpack("<f", struct.pack("<I", u))[0]
+
+
+EXP3015_FILE = ROOT.parents[1] / ".local/experiments/EXP3015-k48/evidence/gate/k48gate.bin"
+
+
 class Exp3015(unittest.TestCase):
     """EXP3015 (K48W): the counter word also sat in the slots UAV's captured range (cb[6] = cb[12] = 0) -> 'counter UAV
-    not found: [3, 4]'. The counter is the UAV whose changes stay on the counter / flag words. A FAIL whose difference is
-    float rounding in some record words is reported as K48_GATE_FLOAT_ONLY True; the preregistered verdict stays FAIL."""
+    not found: [3, 4]'. The counter is the UAV whose changes stay on the counter / flag words. Architect ruling
+    2026-11-27 (registered before the K48W2 repeat): PASS_FLOAT = same items, slots and integer words; float words same
+    sign and class and within relative 1e-4. EXP3015 itself stays INCONCLUSIVE as run and FAIL under the strict rule."""
     def v(self, path):
         out = io.StringIO()
         return g.verdict(path, out=out), out.getvalue()
@@ -239,14 +251,54 @@ class Exp3015(unittest.TestCase):
         r, o = self.v(build_overlap())
         self.assertIn("K48_GATE_COUNTER candidates [3, 4] -> counter/flag-only [4]", o)
         self.assertEqual(r, "PASS_SORTED", o)
+        self.assertIn("K48_GATE_FLOAT_DIST items 60 no float word differs", o)
 
-    def test_float_only_difference(self):
+    def test_float_rounding_is_pass_float(self):
         r, o = self.v(build_overlap(c_word8_ulp=3))
-        self.assertEqual(r, "FAIL", o)
-        self.assertIn("K48_GATE_FLOAT_ONLY True", o)
-        self.assertIn("word8: 60 items ulp p50 3 max 3", o)
+        self.assertEqual(r, "PASS_FLOAT", o)
+        self.assertIn("w8 60/60 (100.0%) ulp p50 3 p99 3 max 3", o)
 
-    def test_integer_difference_is_not_float_only(self):
-        r, o = self.v(build_overlap(c_int_change=True))
+    def test_integer_difference_fails(self):
+        r, o = self.v(build_overlap(c_word8_ulp=3, c_int_change=True))
         self.assertEqual(r, "FAIL", o)
-        self.assertNotIn("K48_GATE_FLOAT_ONLY True (every other word equal with these masked: True; word8", o)
+        self.assertIn("slot or integer word differs", o)
+
+    def test_just_outside_relative_bound_fails(self):
+        r, o = self.v(build_overlap(c_word8=lambda u: f2u(u2f(u) * (1 + 1.2e-4))))
+        self.assertEqual(r, "FAIL", o)
+        self.assertIn("w8 rel>0.0001 x1", o)
+
+    def test_just_inside_relative_bound_passes(self):
+        r, o = self.v(build_overlap(c_word8=lambda u: f2u(u2f(u) * (1 + 0.8e-4))))
+        self.assertEqual(r, "PASS_FLOAT", o)
+
+    def test_nan_class_fails(self):
+        r, o = self.v(build_overlap(c_word8=lambda u: 0x7fc00000))
+        self.assertEqual(r, "FAIL", o)
+        self.assertIn("w8 class num/nan x1", o)
+
+    def test_zero_vs_nonzero_and_sign_fail(self):
+        r, o = self.v(build_overlap(c_word8=lambda u: 0))
+        self.assertEqual(r, "FAIL", o)
+        self.assertIn("w8 class num/zero x1", o)
+        r, o = self.v(build_overlap(c_word8=lambda u: u ^ 0x80000000))
+        self.assertEqual(r, "FAIL", o)
+        self.assertIn("w8 sign x1", o)
+
+    @unittest.skipUnless(EXP3015_FILE.exists(), "EXP3015 gate file not in this checkout (.local)")
+    def test_exp3015_file_strict_fail_then_pass_float(self):
+        """RED/GREEN on the real file: the strict tool (c2b6c86c7) says FAIL, this one PASS_FLOAT."""
+        old = subprocess.run(["git", "-C", str(ROOT), "show", "c2b6c86c7:tools/agx_k48_gate.py"], capture_output=True)
+        if old.returncode:
+            self.skipTest("c2b6c86c7 not in this checkout")
+        d = pathlib.Path(tempfile.mkdtemp())
+        (d / "old_gate.py").write_bytes(old.stdout)
+        strict = subprocess.run([sys.executable, str(d / "old_gate.py"), str(EXP3015_FILE)], capture_output=True, text=True)
+        self.assertIn("K48_GATE_VERDICT FAIL", strict.stdout)
+        r, o = self.v(str(EXP3015_FILE))
+        self.assertEqual(r, "PASS_FLOAT", o)
+        self.assertIn("w8 24939/50266", o)
+
+
+if __name__ == "__main__":
+    unittest.main()

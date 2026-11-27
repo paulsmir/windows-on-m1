@@ -12,17 +12,29 @@ Verdict (fixed before the run):
   PASS_EXACT    every UAV of B equals C byte for byte, and the dispatch appended at least one item
   PASS_SORTED   counter words equal; the appended (slot, record) pairs of B and C are the same multiset; every byte
                 outside the appended ranges equal; at least one item appended
+  PASS_FLOAT    (architect ruling 2026-11-27, registered before the K48W2 repeat) counter words equal; the appended items
+                pair up with the same slots and every integer record word equal (sorted-set form as in PASS_SORTED);
+                every float record word equal in sign and class (no NaN / Inf / zero-vs-nonzero mismatch) and within
+                relative error 1e-4 (|a - b| / max(|a|, |b|, 1e-30)); every byte outside the appended ranges equal
   FAIL          anything else (a differing byte outside the appended ranges, a different counter or multiset)
   INCONCLUSIVE  no item appended (A counter == B counter), the roles could not be found, or (windowed file) the
                 params read on the CPU at record time differ from the GPU copy of the params CBV
 Windowed files (v2, EXP3007 fix): a UAV is captured only in the windows k48 writes (counter words, slot words,
 record vec4s up to the capacity); the comparisons then cover exactly those windows.
+Float record words (FLOAT_WORDS, from our NIR of a8260e4297efffb3, the nine record vec4 stores): w8 = (|c - p| - r) * s
+(fmul), w9 = clamped fade from w8 (fadd), w12-w23 = the item's matrix rows (bcsel of a loaded or fadd-computed float),
+w24-w35 = scaled rows (fmul / fneg). Integer words: w0-w3 (the loaded item record, w0 its id), w4-w7 (shared load,
+counter phi, iadd), w10-w11 (constant 0). Every run prints K48_GATE_FLOAT_DIST: per differing float word the share of
+items differing and p50 / p99 / max in ULP and relative error.
 """
 import argparse
 import struct
 import sys
 
 REC_VEC4 = 9
+FLOAT_WORDS = frozenset([8, 9] + list(range(12, 36)))
+FLOAT_REL = 1e-4
+FLOAT_ABS_FLOOR = 1e-30
 
 
 def load(path):
@@ -179,10 +191,14 @@ def verdict(path, params_slot=1, out=sys.stdout):
         same = pairs(1) == pairs(2)
     else:
         same = all(sorted(items_of(uavs[s], 1, rng)) == sorted(items_of(uavs[s], 2, rng)) for s, rng in roles.values())
-    v = "PASS_SORTED" if same else "FAIL"
-    if not same and "records" in roles and "slots" in roles:
-        float_only_report(uavs, roles, out)
-    print(f"K48_GATE_VERDICT {v} (roles {sorted(roles)}{'' if same else ': appended items differ'})", file=out)
+    v, note = ("PASS_SORTED", "") if same else ("FAIL", ": appended items differ")
+    if "records" in roles and "slots" in roles:
+        fv, fnote = float_gate(uavs, roles, out)
+        if not same and fv:
+            v, note = "PASS_FLOAT", ": float words within the PASS_FLOAT bound"
+        elif not same:
+            note += f" ({fnote})"
+    print(f"K48_GATE_VERDICT {v} (roles {sorted(roles)}{note})", file=out)
     return v
 
 
@@ -191,39 +207,67 @@ def _ulp(a, b):
     return abs(key(a) - key(b))
 
 
-def float_only_report(uavs, roles, out):
-    """Informational, after a FAIL (EXP3015): which record words differ once the appended items are matched by their
-    other words, and by how many float ULP. The preregistered verdict is unchanged; this line says whether the
-    difference is float rounding confined to some words (same items, same slots, same integer fields)."""
+def _fclass(u):
+    e, m = (u >> 23) & 0xff, u & 0x7fffff
+    if e == 0xff:
+        return "nan" if m else "inf"
+    return "zero" if e == 0 and m == 0 else "num"
+
+
+def _f(u):
+    return struct.unpack("<f", struct.pack("<I", u))[0]
+
+
+def float_gate(uavs, roles, out):
+    """PASS_FLOAT check and the float distribution (printed on every run). Items are paired by (slot, integer words):
+    that multiset must be equal; inside a group of equal keys the float vectors are paired in sorted order. Returns
+    (within_bound, reason)."""
     import collections
     (rs, rr), (ss, sr) = roles["records"], roles["slots"]
+    ints = [i for i in range(4 * REC_VEC4) if i not in FLOAT_WORDS]
+    flts = sorted(FLOAT_WORDS)
 
     def rows(k):
         recs = uavs[rs].get(k, rr[0], rr[1]); slots = uavs[ss].get(k, sr[0], sr[1])
         n = (rr[1] - rr[0]) // rr[2]
-        return [(struct.unpack_from("<I", slots, 4 * i)[0], struct.unpack_from("<36I", recs, 144 * i)) for i in range(n)]
+        g = collections.defaultdict(list)
+        for i in range(n):
+            w = struct.unpack_from("<36I", recs, 144 * i)
+            g[(struct.unpack_from("<I", slots, 4 * i)[0],) + tuple(w[j] for j in ints)].append(tuple(w[j] for j in flts))
+        return g
     b, c = rows(1), rows(2)
-    words = set()
-    by_id = lambda r: collections.Counter((s, w[0]) for s, w in r)
-    if by_id(b) != by_id(c):
-        print("K48_GATE_FLOAT_ONLY False (the appended item ids or slots differ)", file=out)
-        return
-    # find the minimal set of differing word positions: compare unique-id items directly
-    nb = collections.Counter(w[0] for _, w in b); nc = collections.Counter(w[0] for _, w in c)
-    cb_ = {w[0]: (s, w) for s, w in b if nb[w[0]] == 1}; cc_ = {w[0]: (s, w) for s, w in c if nc[w[0]] == 1}
-    ulps = collections.defaultdict(list)
-    for k, (s, w) in cb_.items():   # ids appended once on both sides; repeated ids are covered by the masked multiset
-        if k not in cc_:
-            continue
-        s2, w2 = cc_[k]
-        for i in range(36):
-            if w[i] != w2[i]:
-                ulps[i].append(_ulp(w[i], w2[i]))
-    words = set(ulps)
-    masked = lambda r: collections.Counter((s,) + tuple(x for j, x in enumerate(w) if j not in words) for s, w in r)
-    ok = masked(b) == masked(c)
-    parts = " ".join(f"word{i}: {len(v)} items ulp p50 {sorted(v)[len(v) // 2]} max {max(v)}" for i, v in sorted(ulps.items()))
-    print(f"K48_GATE_FLOAT_ONLY {ok} (every other word equal with these masked: {ok}; {parts})", file=out)
+    total = sum(len(v) for v in b.values())
+    if {k: len(v) for k, v in b.items()} != {k: len(v) for k, v in c.items()}:
+        print("K48_GATE_FLOAT_DIST not computed (the items differ in slot or an integer word)", file=out)
+        return False, "slot or integer word differs"
+    ulps, rels, bad = collections.defaultdict(list), collections.defaultdict(list), collections.Counter()
+    for k, vb in b.items():
+        for fb, fc in zip(sorted(vb), sorted(c[k])):
+            for j, (x, y) in enumerate(zip(fb, fc)):
+                if x == y:
+                    continue
+                w = flts[j]
+                cx, cy = _fclass(x), _fclass(y)
+                if cx != cy or "nan" in (cx, cy) or "inf" in (cx, cy):
+                    bad[f"w{w} class {cx}/{cy}"] += 1
+                    continue
+                a, d = _f(x), _f(y)
+                if cx == "num" and (a < 0) != (d < 0):
+                    bad[f"w{w} sign"] += 1
+                    continue
+                r = abs(a - d) / max(abs(a), abs(d), FLOAT_ABS_FLOOR)
+                ulps[w].append(_ulp(x, y)); rels[w].append(r)
+                if r > FLOAT_REL:
+                    bad[f"w{w} rel>{FLOAT_REL:g}"] += 1
+    q = lambda v, p: v[min(len(v) - 1, int(p * len(v)))]
+    parts = []
+    for w in sorted(ulps):
+        u, r = sorted(ulps[w]), sorted(rels[w])
+        parts.append(f"w{w} {len(u)}/{total} ({100.0 * len(u) / max(total, 1):.1f}%) ulp p50 {q(u, .5)} p99 {q(u, .99)} "
+                     f"max {u[-1]} rel p50 {q(r, .5):.3g} p99 {q(r, .99):.3g} max {r[-1]:.3g}")
+    print(f"K48_GATE_FLOAT_DIST items {total} {'; '.join(parts) if parts else 'no float word differs'}"
+          f"{'; OUTSIDE ' + ', '.join(f'{k} x{n}' for k, n in sorted(bad.items())) if bad else ''}", file=out)
+    return not bad, ", ".join(sorted(bad)) if bad else ""
 
 
 def main(argv=None):
