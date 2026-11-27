@@ -1810,3 +1810,27 @@ The P cluster runs at 600 MHz instead of 2988 MHz (item 2). DRAM sits in its slo
 
 - **macOS keeps the P cluster at full frequency for 600 s with thermal pressure Nominal:** our TZCP at 110 is stricter than Apple. The T1R/CPU-check-B cost then decides whether to raise it.
 - **macOS reduces frequency or reports pressure:** the time and level at which it does so is the Apple-way trip to copy.
+
+## Critical trip and the macOS twin kit (architect order 2026-11-27)
+
+**Critical trip (answer).** A `_CRT` is needed for safety regardless of the passive policy. `_HOT` is not usable: it requests S4, which this platform does not support.
+
+- **Why it is needed:** once the macOS twin may make the P zone inert, `_CRT` is Windows' only response if the firmware's own regulation fails or a runaway outruns it. No source gives a hardware CPU limit (section "Outcome (d) follow-up"), so the OS must not assume one exists below any given value.
+- **Value: TCMz 130 on the z scale.** No source gives the value, so it is chosen from observation:
+  - it must clear every legitimate reading by the generator's 10 K rule (`CRT_CLEARANCE_C`, `tools/generate_thermal_contract.py`);
+  - the highest TCMz ever seen with the firmware still regulating is 120.3 (EXP2937, sustained GravityMark);
+  - 130 z ≈ 113 raw on pACC with its fixed +17 margin.
+- **How it trips:** the driver reports a reading at or above `_CRT` only after 3 consecutive valid readings (`CRT_DEBOUNCE`). A dead sensor reports the fail-safe value instead (`_PSV` + 2 K, below `_CRT`), so a sensor loss cannot shut the machine down.
+- **If the hardware's own emergency point is lower,** the hardware acts first, which costs nothing. **If it is higher,** 130 gives an orderly shutdown before a hard power cut.
+- **Placement:** TZCP only. TCMz is the maximum of the z keys, so it covers Te3z too. The battery stays with the SMC's charge control.
+- **Status:** a JSON data change (`crt_c: 130`, `crt_why`) plus a Mu rebuild. Its own atomic run checks that a `_CRT` that never fires changes nothing. Not built; for the architect's queue.
+
+**Kit:** `tools/macos_cpuload/` (`cpuload_mac.c`, `run-twin.sh`).
+
+- **Run:** the owner types `sudo …/run-twin.sh` once. sudo asks for the password itself, and nothing stores one. No network, no download.
+- **Sequence:** 15 min idle → 600 s 4-thread → 15 min idle → 600 s 8-thread, with `powermetrics --samplers cpu_power,thermal -i 1000` and `pmset -g thermlog` alongside, and `date -u` stamps.
+- **Load:** CommonCrypto SHA256 when Xcode tools exist. Otherwise the LibreSSL `speed -evp sha256` loop: per-child 8192-byte rate every ~15 s.
+- **Verdict:** `SUMMARY.txt`, computed with awk only, by the rule written in the script header.
+- **Local check on a host Mac** (fake `id`/`powermetrics`, 20 s blocks):
+  - both load paths produce CSV;
+  - the verdict reads MACOS_NO_THROTTLE on a flat stub and MACOS_THROTTLES on a stub that drops frequency and pressure at sample 41.
