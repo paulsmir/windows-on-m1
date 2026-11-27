@@ -165,3 +165,14 @@ with QWAIT CPULATE/OTHERQ (RED). The premise holds iff, on the runtime-waited qu
 not pass before the CPU Signal and passes within 1 ms after it, while unwaited queues pass within the poll.
 If the premise fails, there is no UMD-only fix that keeps replay overlapped. The remaining option is a
 queue-owned submission redesign (per-queue owner timeline, option A), which is a multi-week change.
+
+## RESULT EXP2994 (C84E, 2026-11-27): premise holds; design C's fast path fails on GM
+- QWAIT with the diagnostic: all 16 waited Executes held on the second context and released at the next Execute;
+  unwaited pass p50 0 / p90 1 / max 1 us. A runtime queue Wait holds every kernel context of the queue.
+- QWAIT CPULATE / OTHERQ FAIL with and without the switch: the defect is documented on hardware.
+- GM traced PERF with the switch set: 91 % of 4706 Executes had the second context still held after 5 ms. The lag
+  is mostly one Execute and never accumulates, so GM's queue nearly always carries a pending runtime Wait on GPU progress
+  (source not identified; DXGI flip-model buffer waits or frame fences are the candidates).
+- Consequence: deferring replay on a held ingress (design C) would defer ~91 % of GM Executes and serialise replay
+  (9.9 ms per Execute) behind the GPU. Redesign or scope decision pending the architect's review (options: identify GM's
+  waits by DxgKrnl ETW; gate submission rather than replay; or park C84 as a documented limitation).
