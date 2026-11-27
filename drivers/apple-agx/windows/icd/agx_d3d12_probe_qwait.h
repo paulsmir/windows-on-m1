@@ -221,4 +221,143 @@ static int qwait(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *u
     printf("AGX_D3D12_QWAIT: %s\n", failed ? "FAIL" : "PASS");
     return failed;
 }
+/* QWAITLIFE (D3D12-C84 REVISION 2 step 5, C2 lifetime regression; named step, fresh device, opt-in). An application
+ * may Reset a command list right after ExecuteCommandLists returns, and may reset its allocator and release the
+ * list's resources right after its own fence after the Execute completes. Under C2 the Execute is deferred behind a
+ * pending queue Wait, so the driver must replay what was recorded at Execute (not the list's later content) and must
+ * not touch anything after the application's fence has passed. Lines AGX_D3D12_QWAITLIFE_<V>:
+ *   SNAP  Wait(F,1); Execute(L: chunk 0 <- U0); Reset(L) at once and record chunk 1 <- U1; Execute(L) again;
+ *         Signal(G,1); 50 ms (both chunks still fill, G not reached); CPU Signal(F,1); await G: chunk 0 = U0's bytes and
+ *         chunk 1 = U1's (a replay of the reset list's new content into chunk 0, or a lost first Execute, fails).
+ *   FREE  right after G: reset both allocators, release L, U0, U1; new UPLOAD buffers of the same size filled with
+ *         0x55; 50 ms: the READBACK is unchanged (no replay after the fence). Then a fresh Execute on the same queue
+ *         copies a third chunk and completes (the device and queue still work).
+ * RED today is impossible (nothing is deferred without C2); the step guards the C2 prototype (switch on) and must stay
+ * GREEN with the switch off. */
+#define QWAITLIFE_GARBAGE 0x55u
+static unsigned char qwaitlife_pattern(unsigned buffer, unsigned i) { return (unsigned char)(i * 13u + 7u + buffer * 101u); }
+static ID3D12Resource *qwaitlife_upload(ID3D12Device *device, unsigned buffer, unsigned char fill_or_pattern) {
+    ID3D12Resource *upload = committed_buffer(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    unsigned char *bytes = NULL;
+    if (upload && SUCCEEDED(ID3D12Resource_Map(upload, 0, NULL, (void **)&bytes))) {
+        for (unsigned i = 0; i < QWAIT_CHUNK; ++i) bytes[i] = fill_or_pattern ? fill_or_pattern : qwaitlife_pattern(buffer, i);
+        ID3D12Resource_Unmap(upload, 0, NULL);
+    }
+    return upload;
+}
+/* chunk k of the READBACK against buffer b's pattern: 0 = all fill, 1 = all pattern, 2 = mixed */
+static int qwaitlife_chunk(const unsigned char *rb, unsigned k, unsigned b) {
+    unsigned fill = 0, pat = 0;
+    for (unsigned i = 0; i < QWAIT_CHUNK; ++i) {
+        fill += rb[k * QWAIT_CHUNK + i] == QWAIT_FILL;
+        pat += rb[k * QWAIT_CHUNK + i] == qwaitlife_pattern(b, i);
+    }
+    return fill == QWAIT_CHUNK ? 0 : pat == QWAIT_CHUNK ? 1 : 2;
+}
+static int qwait_life(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *unused, UINT64 base) {
+    ID3D12Resource *u0 = NULL, *u1 = NULL, *u2 = NULL, *rb = NULL;
+    ID3D12CommandAllocator *a0 = NULL, *a1 = NULL, *a2 = NULL;
+    ID3D12GraphicsCommandList *l = NULL, *l2 = NULL;
+    ID3D12Fence *f = NULL, *g = NULL;
+    unsigned char *bytes = NULL;
+    int failed = 0, snap0 = -1, snap1 = -1, before0 = -1, before1 = -1, gbefore = -1;
+    HRESULT hr;
+    (void)unused; (void)base;
+    u0 = qwaitlife_upload(device, 0, 0);
+    u1 = qwaitlife_upload(device, 1, 0);
+    u2 = qwaitlife_upload(device, 2, 0);
+    rb = committed_buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    hr = u0 && u1 && u2 && rb ? S_OK : E_FAIL;
+    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(rb, 0, NULL, (void **)&bytes);
+    if (SUCCEEDED(hr)) memset(bytes, QWAIT_FILL, 3u * QWAIT_CHUNK);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&a0);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&a1);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&a2);
+    if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &f);
+    if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &g);
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, a0, NULL,
+                                                           &IID_ID3D12GraphicsCommandList, (void **)&l);
+    printf("QWAITLIFE setup hr=0x%08lx\n", (unsigned long)hr);
+    if (FAILED(hr)) { printf("AGX_D3D12_QWAITLIFE: FAIL setup\n"); failed = 1; goto done; }
+
+    {   /* SNAP */
+        ID3D12CommandList *one[] = {(ID3D12CommandList *)l};
+        ID3D12GraphicsCommandList_CopyBufferRegion(l, rb, 0, u0, 0, QWAIT_CHUNK);
+        hr = ID3D12GraphicsCommandList_Close(l);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(queue, f, 1);
+        if (SUCCEEDED(hr)) ID3D12CommandQueue_ExecuteCommandLists(queue, 1, one);
+        /* legal at once: the list (not its allocator a0) is reset onto a1 and re-recorded */
+        if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Reset(l, a1, NULL);
+        if (SUCCEEDED(hr)) {
+            ID3D12GraphicsCommandList_CopyBufferRegion(l, rb, QWAIT_CHUNK, u1, 0, QWAIT_CHUNK);
+            hr = ID3D12GraphicsCommandList_Close(l);
+        }
+        if (SUCCEEDED(hr)) ID3D12CommandQueue_ExecuteCommandLists(queue, 1, one);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(queue, g, 1);
+        Sleep(50);
+        before0 = qwaitlife_chunk(bytes, 0, 0);
+        before1 = qwaitlife_chunk(bytes, 1, 1);
+        gbefore = (int)ID3D12Fence_GetCompletedValue(g);
+        qwait_signal_cpu(f, 1, "QWAITLIFE");
+        if (SUCCEEDED(hr) && qwait_await(g, 1, 2000)) {
+            snap0 = qwaitlife_chunk(bytes, 0, 0);
+            snap1 = qwaitlife_chunk(bytes, 1, 1);
+        }
+        printf("QWAITLIFE SNAP hr=0x%08lx before %d %d g_before %d after %d %d\n", (unsigned long)hr, before0, before1,
+               gbefore, snap0, snap1);
+        /* before: reported, not gated (a driver without C2 runs the lists before the Signal: QWAIT CPULATE gates that) */
+        printf("AGX_D3D12_QWAITLIFE_SNAP: %s\n", SUCCEEDED(hr) && snap0 == 1 && snap1 == 1 ? "PASS" : "FAIL");
+        failed |= !(SUCCEEDED(hr) && snap0 == 1 && snap1 == 1);
+    }
+    if (snap0 < 0) {
+        /* G never reached: the deferred work may still be pending, so nothing is released early (that is SNAP's fail) */
+        printf("AGX_D3D12_QWAITLIFE_FREE: FAIL (skipped: G not reached)\n");
+        failed = 1;
+    } else {   /* FREE: everything the deferred lists used goes right after the application's fence */
+        ID3D12Resource *junk[2] = {NULL, NULL};
+        unsigned char kept[2 * QWAIT_CHUNK];
+        int unchanged, fresh = -1;
+        memcpy(kept, bytes, sizeof(kept));
+        hr = ID3D12CommandAllocator_Reset(a0);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandAllocator_Reset(a1);
+        ID3D12GraphicsCommandList_Release(l); l = NULL;
+        ID3D12Resource_Release(u0); u0 = NULL;
+        ID3D12Resource_Release(u1); u1 = NULL;
+        junk[0] = qwaitlife_upload(device, 0, QWAITLIFE_GARBAGE); /* likely to reuse the released memory */
+        junk[1] = qwaitlife_upload(device, 1, QWAITLIFE_GARBAGE);
+        Sleep(50);
+        unchanged = !memcmp(kept, bytes, sizeof(kept));
+        if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, a2, NULL,
+                                                               &IID_ID3D12GraphicsCommandList, (void **)&l2);
+        if (SUCCEEDED(hr)) {
+            ID3D12CommandList *one[] = {(ID3D12CommandList *)l2};
+            ID3D12GraphicsCommandList_CopyBufferRegion(l2, rb, 2u * QWAIT_CHUNK, u2, 0, QWAIT_CHUNK);
+            hr = ID3D12GraphicsCommandList_Close(l2);
+            if (SUCCEEDED(hr)) ID3D12CommandQueue_ExecuteCommandLists(queue, 1, one);
+            if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(queue, g, 2);
+            if (SUCCEEDED(hr) && qwait_await(g, 2, 2000)) fresh = qwaitlife_chunk(bytes, 2, 2);
+        }
+        unchanged &= !memcmp(kept, bytes, sizeof(kept));
+        printf("QWAITLIFE FREE hr=0x%08lx unchanged %d fresh %d removed 0x%08lx\n", (unsigned long)hr, unchanged, fresh,
+               (unsigned long)ID3D12Device_GetDeviceRemovedReason(device));
+        printf("AGX_D3D12_QWAITLIFE_FREE: %s\n", SUCCEEDED(hr) && unchanged && fresh == 1 ? "PASS" : "FAIL");
+        failed |= !(SUCCEEDED(hr) && unchanged && fresh == 1);
+        if (junk[0]) ID3D12Resource_Release(junk[0]);
+        if (junk[1]) ID3D12Resource_Release(junk[1]);
+    }
+    printf("AGX_D3D12_QWAITLIFE: %s\n", failed ? "FAIL" : "PASS");
+done:
+    if (l) ID3D12GraphicsCommandList_Release(l);
+    if (l2) ID3D12GraphicsCommandList_Release(l2);
+    if (a0) ID3D12CommandAllocator_Release(a0);
+    if (a1) ID3D12CommandAllocator_Release(a1);
+    if (a2) ID3D12CommandAllocator_Release(a2);
+    if (f) ID3D12Fence_Release(f);
+    if (g) ID3D12Fence_Release(g);
+    if (rb) { if (bytes) ID3D12Resource_Unmap(rb, 0, NULL); ID3D12Resource_Release(rb); }
+    if (u0) ID3D12Resource_Release(u0);
+    if (u1) ID3D12Resource_Release(u1);
+    if (u2) ID3D12Resource_Release(u2);
+    return failed;
+}
 #endif

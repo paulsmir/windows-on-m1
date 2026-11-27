@@ -44,5 +44,44 @@ class ProbeQwait(unittest.TestCase):
         self.assertLess(block.index('before = qwait_state('), block.index('qwait_signal_cpu(h, 1, "OTHERQ")'))
 
 
+class ProbeQwaitLife(unittest.TestCase):
+    """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+    QWAITLIFE (D3D12-C84 C2 lifetime regression): under C2 a deferred Execute must replay what was recorded at Execute
+    even when the application Resets the list at once and re-records it, and nothing may be touched after the
+    application's own fence (allocators reset, list and sources released right after it). The step must Reset the list
+    before the Signal that releases the deferral, release only after its fence was reached, and gate on the bytes."""
+    def setUp(self):
+        self.header = (ICD / 'agx_d3d12_probe_qwait.h').read_text()
+        self.probe = (ICD / 'agx_d3d12_probe.c').read_text()
+
+    def test_registered_opt_in(self):
+        self.assertIn('{"QWAITLIFE", qwait_life},', self.probe)
+        main = self.probe[self.probe.index('int main(int argc'):]
+        self.assertNotIn('run_isolated(adapter, "QWAITLIFE"', main)  # named steps run only when asked for
+
+    def test_snap_resets_the_deferred_list_before_the_release(self):
+        start = self.header.index('/* SNAP */')
+        block = self.header[start:self.header.index('/* FREE', start)]
+        order = ['ID3D12CommandQueue_Wait(queue, f, 1)', 'ID3D12CommandQueue_ExecuteCommandLists(queue, 1, one)',
+                 'ID3D12GraphicsCommandList_Reset(l, a1, NULL)', 'CopyBufferRegion(l, rb, QWAIT_CHUNK, u1',
+                 'ID3D12CommandQueue_Signal(queue, g, 1)', 'qwait_signal_cpu(f, 1, "QWAITLIFE")', 'qwait_await(g, 1, 2000)']
+        at = [block.index(o) for o in order]
+        self.assertEqual(at, sorted(at))
+        self.assertIn('snap0 == 1 && snap1 == 1', block)
+
+    def test_free_only_after_the_fence(self):
+        start = self.header.index('if (snap0 < 0) {')
+        block = self.header[start:self.header.index('AGX_D3D12_QWAITLIFE: %s', start)]
+        self.assertIn('skipped: G not reached', block)
+        free = block[block.index('/* FREE'):]
+        order = ['ID3D12CommandAllocator_Reset(a0)', 'ID3D12GraphicsCommandList_Release(l)', 'ID3D12Resource_Release(u0)',
+                 'qwaitlife_upload(device, 0, QWAITLIFE_GARBAGE)', 'unchanged = !memcmp(kept, bytes, sizeof(kept))',
+                 'ID3D12CommandQueue_Signal(queue, g, 2)']
+        at = [free.index(o) for o in order]
+        self.assertEqual(at, sorted(at))
+        for v in ('SNAP', 'FREE'):
+            self.assertIn('AGX_D3D12_QWAITLIFE_%s:' % v, self.header)
+
+
 if __name__ == '__main__':
     unittest.main()

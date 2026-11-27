@@ -126,8 +126,9 @@ class IngressProbe(unittest.TestCase):
         source = DDI.read_text()
         create = body(source, 'static void IngressProbeCreate(')
         self.assertIn('"APPLE_AGX_D3D12_INGRESS_PROBE"', create)
-        # mode 1 (premise probe) or 2 (C84 receipt, tests/test_d3d12_ingress_receipt.py); anything else = off
-        self.assertRegex(create, r"!= 1 \|\|\s+\(option\[0\] != '1' && option\[0\] != '2'\)\)\s+return;")
+        # mode 1 (premise probe), 2 (C84 receipt, tests/test_d3d12_ingress_receipt.py) or 3 (C2 prototype,
+        # tests/test_d3d12_c2_ddi.py); anything else = off
+        self.assertRegex(create, r"!= 1 \|\|\s+\(option\[0\] != '1' && option\[0\] != '2' && option\[0\] != '3'\)\)\s+return;")
         execute = body(source, 'static void IngressProbeExecute(')
         self.assertTrue(execute.lstrip().split('{', 1)[1].lstrip().startswith('if (!queue->ingress_probe) return;'))
         # nothing waits on the probe fences: no GPU or CPU wait callback in the diagnostic

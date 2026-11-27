@@ -20,6 +20,11 @@ FEATURES = {
     # D3D12-C84 premise diagnostic (agx_d3d12_ingress_probe.h, APPLE_AGX_D3D12_DIAG_INGRESS)
     "c84-ingress": (b"APPLE_AGX_D3D12_INGRESS_PROBE", b"measure-d3d12-ingress-probe", b"measure-d3d12-ingress-setup",
                     b"measure-d3d12-ingress-final", b"measure-d3d12-ingress-exec"),
+    # D3D12-C84 C2 prototype (agx_d3d12_c2_gate.h, APPLE_AGX_D3D12_INGRESS_PROBE=3) and the present receipts, same define;
+    # a package built with APPLE_AGX_D3D12_DIAG_INGRESS carries both c84 features (--expect c84-ingress --expect c84-c2)
+    "c84-c2": (b"measure-d3d12-c2-setup", b"measure-d3d12-c2-defer", b"measure-d3d12-c2-replay", b"measure-d3d12-c2-batch",
+               b"measure-d3d12-c2-fail", b"measure-d3d12-c2-final", b"measure-d3d12-present-path",
+               b"measure-d3d12-present-config", b"measure-d3d12-present-release"),
     # K48 transplant hook (agx_win32_shader_replace.h, APPLE_AGX_D3D12_SHADER_REPLACE_BUILD)
     "k48-replace": (b"APPLE_AGX_D3D12_SHADER_REPLACE", b"measure-d3d12-shader-replace-setup",
                     b"measure-d3d12-shader-replace", b"APPLE_AGX_D3D12_K48_GATE", b"measure-d3d12-k48-gate",

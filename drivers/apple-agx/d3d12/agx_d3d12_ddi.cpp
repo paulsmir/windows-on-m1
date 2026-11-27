@@ -26,6 +26,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #if defined(APPLE_AGX_D3D12_DIAG_INGRESS) /* C84 premise diagnostic: diagnostic builds only */
 #include "agx_d3d12_ingress_probe.h"
 #include "agx_d3d12_ingress_ring.h"
+#include "agx_d3d12_c2_gate.h" /* C84 C2 prototype (mode 3) */
 #endif
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
@@ -645,6 +646,11 @@ struct AgxD3d12Device {
      * entries an R2+ runtime leaves empty bridged to its core-layer
      * pfnAllocateCb/pfnDeallocateCb (KernelAllocationBridge) */
     D3DDDI_DEVICECALLBACKS kernel_bridge;
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    /* C84 present receipts (diagnostic builds): live presentable resources, and a counter bumped at every release
+     * (queues restart their back-buffer slot table) */
+    volatile LONG present_live, present_epoch;
+#endif
 };
 struct AgxD3d12PipelineState;
 static SRWLOCK identity_registry_lock = SRWLOCK_INIT;
@@ -1775,6 +1781,9 @@ static constexpr UINT64 kCpuVisibleMaximum = ADMISSION_WIN32_ALLOCATION_LEGACY_M
 struct AgxD3d12Heap {
     void *native; /* C4b: the owner's buffer resource (pipe_resource) */
     void *presentation; /* C7b: the owner presentation record of a shareable render target */
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    UINT present_counted; /* C84 present receipt: counted in device->present_live */
+#endif
     BOOL volume;  /* C21: DEFAULT volume heaps are never CPU mapped */
     BOOL alias;   /* C8c: a placed resource's view of its parent heap (owns nothing) */
     D3DKMT_HANDLE allocation;
@@ -2165,6 +2174,13 @@ static void ReleaseHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
     HeapFreeSpans(heap); /* OV6 */
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (heap->native && heap->presentation) {
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+        if (heap->present_counted) { /* C84 present receipt: {live presentable resources after this release} */
+            const UINT live[] = {static_cast<UINT>(InterlockedDecrement(&device->present_live))};
+            InterlockedIncrement(&device->present_epoch);
+            AdmissionUmdDiagnostic("measure-d3d12-present-release", S_OK, live, 1);
+        }
+#endif
         AgxD3d12OwnerDestroyPresentationTexture(static_cast<AGX_D3D12_OWNER *>(device->owner), heap->presentation);
         memset(heap, 0, sizeof(*heap));
         return;
@@ -2700,6 +2716,22 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
                                 bind | (presentable ? 0x100u : 0u) | (placed ? 0x200u : 0u) |
                                     (runtime_primary ? 0x400u : 0u)};
         AdmissionUmdDiagnostic("measure-d3d12-committed-texture", hr, receipt, 5);
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+        /* C84 present receipt (diagnostic builds): per presentable (swapchain) resource, once at creation
+         * {format, width, height, sample count, quality, runtime primary, heap flags, resource flags, layout,
+         * live presentable resources on the device after this one, MiB/16}. A swapchain's buffers arrive as
+         * consecutive rows of one format and size; the live count is the buffer count the UMD can see. */
+        if (SUCCEEDED(hr) && presentable) {
+            const LONG live = InterlockedIncrement(&device->present_live);
+            texture_heap->present_counted = 1u;
+            const UINT config[] = {static_cast<UINT>(resource_arg->Format), static_cast<UINT>(resource_arg->Width),
+                                   resource_arg->Height, resource_arg->SampleDesc.Count, resource_arg->SampleDesc.Quality,
+                                   runtime_primary ? 1u : 0u, static_cast<UINT>(heap_arg->Flags),
+                                   static_cast<UINT>(resource_arg->Flags), static_cast<UINT>(resource_arg->Layout),
+                                   static_cast<UINT>(live), static_cast<UINT>(bytes >> 16)};
+            AdmissionUmdDiagnostic("measure-d3d12-present-config", hr, config, 11);
+        }
+#endif
         if(SUCCEEDED(hr) && AdmissionUmdWatchVa()) {
             const UINT64 native=(UINT64)(uintptr_t)texture_heap->native;
             const UINT join[]={(UINT)placed,(UINT)native,(UINT)(native>>32),
@@ -3679,12 +3711,30 @@ struct AgxD3d12CommandQueue {
     UINT64 ingress_executes;
     UINT ingress_position;
     LONGLONG ingress_hz;
+    /* C84 C2 prototype (APPLE_AGX_D3D12_INGRESS_PROBE=3): the queue's FIFO, worker and egress (null when off), and the
+     * context the owner's outgoing wait goes on while the worker replays a deferred entry (owner lock) */
+    struct AgxD3d12C2Queue *c2;
+    HANDLE c2_submit_context;
+    /* C84 present receipts: the presentation records this queue presented (back-buffer slots) */
+    void *present_source[8];
+    UINT present_sources;
+    LONG present_epoch;
+    UINT64 presents;
 #endif
     D3D12DDI_HRTCOMMANDQUEUE runtime;
     UINT flags;
     HANDLE context;
     AgxD3d12Device *device;
 };
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+/* C84 C2 prototype: defined with ExecuteCommandLists */
+static void C2Start(AgxD3d12Device *device, AgxD3d12CommandQueue *queue, const ADMISSION_WIN32_CONTEXT_CREATE *contract,
+                    const D3DDDICB_CREATECONTEXTVIRTUAL *first);
+static void C2Stop(AgxD3d12Device *device, AgxD3d12CommandQueue *queue);
+struct AgxD3d12Resource;
+static bool C2PresentGate(AgxD3d12CommandQueue *queue, const AgxD3d12Resource *source, HRESULT *hr, UINT *allocation,
+                          UINT *path);
+#endif
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error) {
     auto *queue = static_cast<AgxD3d12CommandQueue *>(handle.pDrvPrivate);
     if (!queue) return;
@@ -4004,7 +4054,7 @@ static void IngressProbeCreate(AgxD3d12Device *device, AgxD3d12CommandQueue *que
                                const ADMISSION_WIN32_CONTEXT_CREATE *contract, const D3DDDICB_CREATECONTEXTVIRTUAL *first) {
     char option[2] = {};
     if (GetEnvironmentVariableA("APPLE_AGX_D3D12_INGRESS_PROBE", option, sizeof(option)) != 1 ||
-        (option[0] != '1' && option[0] != '2'))
+        (option[0] != '1' && option[0] != '2' && option[0] != '3'))
         return;
     ADMISSION_WIN32_CONTEXT_CREATE second_contract = *contract;
     D3DDDICB_CREATECONTEXTVIRTUAL second = {};
@@ -4024,15 +4074,17 @@ static void IngressProbeCreate(AgxD3d12Device *device, AgxD3d12CommandQueue *que
     if (SUCCEEDED(hr) && SUCCEEDED(fences)) {
         queue->ingress.second = second.hContext;
         queue->ingress_probe = true;
-        queue->ingress_mode = option[0] == '2' ? 2 : 1;
+        queue->ingress_mode = option[0] == '3' ? 3 : option[0] == '2' ? 2 : 1;
     }
     UINT worker = 0u;
     if (queue->ingress_probe && queue->ingress_mode == 2) worker = IngressReceiptStart(queue) ? 1u : 0u;
+    if (queue->ingress_probe && queue->ingress_mode == 3) C2Start(device, queue, contract, first); /* C84 C2 prototype */
     const UINT values[] = {static_cast<UINT>(option[0] - '0'), SUCCEEDED(hr) ? 1u : 0u, SUCCEEDED(fences) ? 1u : 0u, worker};
     AdmissionUmdDiagnostic("measure-d3d12-ingress-setup", FAILED(hr) ? hr : fences, values, 4);
 }
 static void IngressProbeDestroy(AgxD3d12Device *device, AgxD3d12CommandQueue *queue) {
     if (!queue->ingress_probe) return;
+    C2Stop(device, queue);     /* mode 3: pending entries dropped (never replayed) before the fences go */
     IngressReceiptStop(queue); /* mode 2: the worker drains pending entries with the shutdown code first */
     const UINT64 final_values[2] = {queue->ingress.value[0] ? *queue->ingress.value[0] : 0,
                                     queue->ingress.value[1] ? *queue->ingress.value[1] : 0};
@@ -4052,6 +4104,7 @@ static void IngressProbeDestroy(AgxD3d12Device *device, AgxD3d12CommandQueue *qu
 static void IngressProbeExecute(AgxD3d12CommandQueue *queue, UINT swapchain) {
     if (!queue->ingress_probe) return;
     if (queue->ingress_mode == 2) { IngressReceiptExecute(queue, swapchain); return; }
+    if (queue->ingress_mode == 3) return; /* C2 signals and reads in C2Admit */
     AgxD3d12Device *device = queue->device;
     LARGE_INTEGER frequency = {}, now = {};
     QueryPerformanceFrequency(&frequency);
@@ -4728,6 +4781,42 @@ static VOID APIENTRY ResourceCopy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOUR
 static UINT APIENTRY GetPresentPrivateDriverDataSize(D3D12DDI_HDEVICE, const D3D12DDIARG_PRESENT_0001 *) {
     return 0;
 }
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+/* C84 present receipt (diagnostic builds, also with the C2 switch off), emitted right after measure-d3d12-present
+ * (which has the reason, surfaces, Flags.Value, FlipInterval, allocation, blt destination and the source's format /
+ * size): measure-d3d12-present-path {present number on the queue, back-buffer slot (index of the source among the
+ * presentation records this queue presented since the last presentable release; 0xff = table full / no source),
+ * records seen, VidPnSourceID, DirtyRects, OptimizeForComposition, DstSubResourceIndex, PrivateDriverDataSize,
+ * C2 path (0xff off, else AGX_C2_ADMIT_*), qpc lo, qpc hi}. The UMD never sees the swap effect, the buffer count as
+ * declared, DO_NOT_WAIT, the refresh rate or the composed / independent-flip decision. */
+static void PresentPathReceipt(AgxD3d12CommandQueue *queue, const AgxD3d12Resource *source,
+                               const D3D12DDIARG_PRESENT_0001 *arg, UINT c2_path) {
+    UINT number = 0u, slot = 0xffu, records = 0u;
+    if (queue) {
+        number = static_cast<UINT>(++queue->presents);
+        const LONG epoch = queue->device ? queue->device->present_epoch : 0;
+        if (epoch != queue->present_epoch) {
+            queue->present_epoch = epoch;
+            queue->present_sources = 0u;
+        }
+        void *record = source && source->heap ? source->heap->presentation : nullptr;
+        for (UINT i = 0; record && i < queue->present_sources; ++i)
+            if (queue->present_source[i] == record) slot = i;
+        if (record && slot == 0xffu && queue->present_sources < 8u) {
+            slot = queue->present_sources;
+            queue->present_source[queue->present_sources++] = record;
+        }
+        records = queue->present_sources;
+    }
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    const UINT values[] = {number, slot, records, arg ? static_cast<UINT>(arg->VidPnSourceID) : 0u,
+                           arg ? arg->DirtyRects : 0u, arg ? static_cast<UINT>(arg->OptimizeForComposition) : 0u,
+                           arg ? arg->DstSubResourceIndex : 0u, arg ? arg->PrivateDriverDataSize : 0u, c2_path,
+                           static_cast<UINT>(now.QuadPart), static_cast<UINT>(static_cast<ULONGLONG>(now.QuadPart) >> 32)};
+    AdmissionUmdDiagnostic("measure-d3d12-present-path", S_OK, values, 11);
+}
+#endif
 static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEUE queue_handle,
                              const D3D12DDIARG_PRESENT_0001 *arg, D3D12DDI_PRESENT_0003 *out) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -4745,6 +4834,12 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
     UINT allocation = 0;
     HRESULT hr = reason ? E_INVALIDARG : E_NOTIMPL;
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+#if defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    UINT c2_path = 0xffu; /* C84: 0xff C2 off, else the AGX_C2_ADMIT_* decision */
+    if (!reason && C2PresentGate(queue, source, &hr, &allocation, &c2_path)) {
+        if (FAILED(hr)) reason = 6u; /* refused after removal / during destroy */
+    } else
+#endif
     if (!reason) {
         AGX_D3D12_OWNER *owner = static_cast<AGX_D3D12_OWNER *>(list->device->owner);
         hr = owner ? AgxD3d12OwnerPreparePresent(owner, source->heap->presentation, &allocation) : E_INVALIDARG;
@@ -4767,6 +4862,9 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
                             source ? source->width | (source->height << 16) : 0u,
                             source ? static_cast<UINT>(source->bytes >> 16) : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-present", reason ? hr : S_OK, receipt, 9);
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    PresentPathReceipt(queue, source, arg, c2_path); /* right after measure-d3d12-present: pairs 1:1 */
+#endif
     if (reason && list) ListError(list, hr);
 }
 /* C10 (D3D12-C10-uav-clears.md): UAV clears record the CPU descriptor
@@ -7829,9 +7927,16 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
     AdmissionUmdWaitSetPhase(AgxWaitPhaseSubmit);
     if (SUCCEEDED(hr) && device && device->owner) {
         auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
+#if defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+        /* C84 C2: a deferred entry's outgoing wait goes on the egress context (set by the worker under the owner lock) */
+        hr = queue && queue->gpu_wait
+                 ? AgxD3d12OwnerSubmitForQueue(owner, queue->c2_submit_context ? queue->c2_submit_context : queue->context)
+                 : AgxD3d12OwnerSubmitAndWait(owner);
+#else
         hr = queue && queue->gpu_wait
                  ? AgxD3d12OwnerSubmitForQueue(owner, queue->context)
                  : AgxD3d12OwnerSubmitAndWait(owner);
+#endif
     }
     if (FAILED(hr) && device && device->callbacks && device->callbacks->pfnSetErrorCb)
         device->callbacks->pfnSetErrorCb(device->runtime, hr);
@@ -7899,6 +8004,509 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 #endif
     return hr;
 }
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+/* C84 C2 prototype (D3D12-C84-incoming-queue-wait.md, REVISION 2 TRANSLATION (C2) steps 1-7; RULING after EXP3027).
+ * APPLE_AGX_D3D12_INGRESS_PROBE=3, sampled at queue creation, diagnostic builds only.
+ * Execute / Present: one ingress signal on the queue's second context, one non-blocking read. Passed and the FIFO
+ * empty: today's path, unchanged. Otherwise the work goes into the queue's FIFO (agx_d3d12_c2_gate.h) with a snapshot
+ * of the lists (a list may be Reset right after Execute returns), the queue context gets a GPU wait on the queue's
+ * egress fence at the entry's egress value (so the runtime's later Signal / Present on the queue follows the deferred
+ * work), and the call returns. The queue's persistent worker, woken by the OS (hAsyncEvent), replays the head under
+ * the owner lock with the immediate path's code, submits with the C83 outgoing wait on the egress context (a device
+ * context the runtime does not know, so no runtime Wait ever holds it), then signals the egress value there. */
+struct AgxD3d12C2Queue {
+    SRWLOCK lock; /* the gate only; never held across a wait, a replay or a runtime callback */
+    AgxC2Gate gate;
+    HANDLE wake, stop, worker;
+    HANDLE egress_context;
+    D3DKMT_HANDLE egress_fence;
+    volatile UINT64 *egress_value;
+    UINT64 sequence; /* queue work number (Execute and Present) */
+    UINT64 wakes;    /* worker wake-ups (receipt) */
+    LONGLONG hz;
+};
+/* the deferred Execute's lists: deep copies (commands, ExecuteIndirect states, barrier log), replayed as replay
+ * lists (no runtime list errors through a handle the application may have released) */
+struct AgxD3d12C2Lists {
+    UINT count;
+    UINT64 bytes;
+    D3D12DDI_HCOMMANDLIST handle[1];
+};
+enum : UINT {
+    kC2FailRemovedDrop = 1, kC2FailShutdownDrop = 2, kC2FailArmReplay = 3, kC2FailIngressRefused = 4,
+    kC2FailSnapshot = 5, kC2FailFifo = 6, kC2FailEgressWait = 7, kC2FailRejectedRemoved = 8, kC2FailReplay = 9,
+    kC2FailEgressSignal = 10, kC2FailWorkerWait = 11
+};
+static UINT C2Us(LONGLONG ticks, LONGLONG hz) {
+    if (ticks <= 0 || hz <= 0) return 0u;
+    const UINT64 t = static_cast<UINT64>(ticks), h = static_cast<UINT64>(hz);
+    const UINT64 us = t / h * 1000000ull + t % h * 1000000ull / h;
+    return us > 0xfffffff0ull ? 0xfffffff0u : static_cast<UINT>(us);
+}
+static void C2Fail(UINT code, const AgxC2Entry &e, UINT pending, int state, HRESULT status) {
+    const UINT values[] = {code, static_cast<UINT>(e.sequence), e.kind, static_cast<UINT>(e.ingress),
+                           static_cast<UINT>(e.egress), pending, static_cast<UINT>(state)};
+    AdmissionUmdDiagnostic("measure-d3d12-c2-fail", status, values, 7);
+}
+static void C2FreeLists(void *payload) {
+    auto *lists = static_cast<AgxD3d12C2Lists *>(payload);
+    if (!lists) return;
+    for (UINT i = 0; i < lists->count; ++i) {
+        auto *list = static_cast<AgxD3d12CommandList *>(lists->handle[i].pDrvPrivate);
+        if (!list) continue;
+        if (list->command) HeapFree(GetProcessHeap(), 0, list->command);
+        if (list->indirect_states) HeapFree(GetProcessHeap(), 0, list->indirect_states);
+        if (list->job_barriers) HeapFree(GetProcessHeap(), 0, list->job_barriers);
+        HeapFree(GetProcessHeap(), 0, list);
+    }
+    HeapFree(GetProcessHeap(), 0, lists);
+}
+static void *C2CopyArray(const void *from, SIZE_T bytes, UINT64 *total, bool *failed) {
+    if (!from || !bytes) return nullptr;
+    void *to = HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (!to) {
+        *failed = true;
+        return nullptr;
+    }
+    memcpy(to, from, bytes);
+    *total += bytes;
+    return to;
+}
+static AgxD3d12C2Lists *C2SnapshotLists(UINT count, const D3D12DDI_HCOMMANDLIST *lists) {
+    const SIZE_T head = offsetof(AgxD3d12C2Lists, handle) + static_cast<SIZE_T>(count) * sizeof(D3D12DDI_HCOMMANDLIST);
+    auto *snapshot = static_cast<AgxD3d12C2Lists *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, head));
+    if (!snapshot) return nullptr;
+    snapshot->count = count;
+    bool failed = false;
+    for (UINT i = 0; i < count && !failed; ++i) {
+        const auto *from = static_cast<const AgxD3d12CommandList *>(lists[i].pDrvPrivate);
+        auto *to = static_cast<AgxD3d12CommandList *>(HeapAlloc(GetProcessHeap(), 0, sizeof(AgxD3d12CommandList)));
+        if (!to) {
+            failed = true;
+            break;
+        }
+        memcpy(to, from, sizeof(*to));
+        to->command = nullptr;
+        to->indirect_states = nullptr;
+        to->job_barriers = nullptr;
+        snapshot->handle[i].pDrvPrivate = to;
+        snapshot->bytes += sizeof(*to);
+        to->command = static_cast<AgxD3d12Command *>(
+            C2CopyArray(from->command, static_cast<SIZE_T>(from->commands) * sizeof(AgxD3d12Command), &snapshot->bytes, &failed));
+        to->capacity = to->command ? from->commands : 0u;
+        if (!to->command) to->commands = 0;
+        to->indirect_states = static_cast<AgxD3d12IndirectState *>(
+            C2CopyArray(from->indirect_states, static_cast<SIZE_T>(from->indirect_state_count) * sizeof(AgxD3d12IndirectState),
+                        &snapshot->bytes, &failed));
+        to->indirect_state_capacity = to->indirect_state_count = to->indirect_states ? from->indirect_state_count : 0u;
+        to->job_barriers = static_cast<AgxD3d12JobBarrierRecord *>(
+            C2CopyArray(from->job_barriers, static_cast<SIZE_T>(from->job_barrier_count) * sizeof(AgxD3d12JobBarrierRecord),
+                        &snapshot->bytes, &failed));
+        to->job_barrier_capacity = to->job_barrier_count = to->job_barriers ? from->job_barrier_count : 0u;
+        to->bundle = nullptr; /* a direct list's bundles were replayed into its commands at record time */
+        to->bundle_bytes = to->bundle_capacity = 0;
+        to->replay = 1;
+    }
+    if (failed) {
+        C2FreeLists(snapshot);
+        return nullptr;
+    }
+    return snapshot;
+}
+/* one signal on the second context (fence 1); 0 when refused */
+static UINT64 C2SignalIngress(AgxD3d12CommandQueue *queue, HRESULT *status) {
+    AgxD3d12Device *device = queue->device;
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    *status = E_INVALIDARG;
+    if (!k || !k->pfnSignalSynchronizationObjectFromGpuCb || !queue->ingress.fence[1] || !queue->ingress.second) return 0;
+    UINT64 value = queue->ingress.sequence + 1u;
+    D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU signal = {};
+    signal.hContext = queue->ingress.second;
+    signal.ObjectCount = 1;
+    signal.ObjectHandleArray = &queue->ingress.fence[1];
+    signal.MonitoredFenceValueArray = &value;
+    *status = k->pfnSignalSynchronizationObjectFromGpuCb(device->runtime.handle, &signal);
+    if (FAILED(*status)) return 0;
+    queue->ingress.sequence = value;
+    return value;
+}
+static HRESULT C2SignalEgressGpu(AgxD3d12CommandQueue *queue, UINT64 value) {
+    AgxD3d12Device *device = queue->device;
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    if (!k || !k->pfnSignalSynchronizationObjectFromGpuCb) return E_INVALIDARG;
+    D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU signal = {};
+    signal.hContext = queue->c2->egress_context;
+    signal.ObjectCount = 1;
+    signal.ObjectHandleArray = &queue->c2->egress_fence;
+    signal.MonitoredFenceValueArray = &value;
+    return k->pfnSignalSynchronizationObjectFromGpuCb(device->runtime.handle, &signal);
+}
+/* fail-closed release of a dropped entry's egress (removal / shutdown): the queue context never stays blocked on a
+ * value the worker will not deliver */
+static HRESULT C2SignalEgressCpu(AgxD3d12CommandQueue *queue, UINT64 value) {
+    AgxD3d12Device *device = queue->device;
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    if (!k || !k->pfnSignalSynchronizationObjectFromCpuCb) return E_INVALIDARG;
+    D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {};
+    signal.ObjectCount = 1;
+    signal.ObjectHandleArray = &queue->c2->egress_fence;
+    signal.FenceValueArray = &value;
+    return k->pfnSignalSynchronizationObjectFromCpuCb(device->runtime.handle, &signal);
+}
+static void C2Release(const AgxC2Entry &e) {
+    if (e.kind == AGX_C2_KIND_EXECUTE) C2FreeLists(e.payload);
+    if (e.event) CloseHandle(static_cast<HANDLE>(e.event));
+}
+static void C2Drop(AgxD3d12CommandQueue *queue, const AgxC2Entry &e, UINT code, UINT pending, int state) {
+    const HRESULT released = C2SignalEgressCpu(queue, e.egress);
+    C2Fail(code, e, pending, state, released);
+    C2Release(e);
+}
+/* the immediate path's replay and submission, on the worker; the submission's outgoing wait goes on the egress
+ * context (ReplayAndSubmit reads c2_submit_context under the owner lock) */
+static HRESULT C2Replay(AgxD3d12CommandQueue *queue, const AgxC2Entry &e) {
+    auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
+    if (!owner) return E_INVALIDARG;
+    HRESULT hr = S_OK;
+    const int wait_profile = AdmissionUmdWaitExecuteBegin();
+    {
+        AgxUmdWaitScope lock_timing(AgxWaitOwnerLock);
+        AgxD3d12OwnerLock(owner);
+    }
+    queue->c2_submit_context = queue->c2->egress_context;
+    if (e.kind == AGX_C2_KIND_EXECUTE) {
+        const auto *lists = static_cast<const AgxD3d12C2Lists *>(e.payload);
+        AgxD3d12OwnerMeasureHeapStaging(owner, TRUE);
+        AgxD3d12OwnerStageUploads(owner);
+        hr = lists ? ReplayAndSubmit(queue, lists->count, lists->handle) : E_INVALIDARG;
+        AgxD3d12OwnerMeasureHeapStaging(owner, FALSE);
+    } else {
+        /* a deferred Present: its owner work (conversion / resolve blit, present flush) after the deferred
+         * Executes, then the outgoing wait for it */
+        UINT allocation = 0;
+        hr = AgxD3d12OwnerPreparePresent(owner, e.payload, &allocation);
+        if (SUCCEEDED(hr))
+            hr = queue->gpu_wait ? AgxD3d12OwnerSubmitForQueue(owner, queue->c2->egress_context)
+                                 : AgxD3d12OwnerSubmitAndWait(owner);
+        if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+    }
+    queue->c2_submit_context = nullptr;
+    AgxD3d12OwnerUnlock(owner);
+    if (wait_profile) AdmissionUmdWaitExecuteEnd(hr);
+    return hr;
+}
+static bool C2Removal(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET;
+}
+static void C2Batch(AgxD3d12C2Queue *c2, UINT entries, UINT64 last, UINT reason) {
+    const UINT values[] = {entries, static_cast<UINT>(last - entries + 1u), static_cast<UINT>(last), reason,
+                           static_cast<UINT>(c2->wakes)};
+    AdmissionUmdDiagnostic("measure-d3d12-c2-batch", S_OK, values, 5);
+}
+static DWORD WINAPI C2Worker(void *context) {
+    auto *queue = static_cast<AgxD3d12CommandQueue *>(context);
+    AgxD3d12C2Queue *c2 = queue->c2;
+    UINT64 last = 0; /* the last replayed work number (batch receipt) */
+    for (;;) {
+        if (WaitForSingleObject(c2->stop, 0) == WAIT_OBJECT_0) {
+            /* destroy requested: no replay starts after this point */
+            AcquireSRWLockExclusive(&c2->lock);
+            (void)agx_c2_stop(&c2->gate);
+            ReleaseSRWLockExclusive(&c2->lock);
+        }
+        AgxC2Entry head = {};
+        UINT closed = 0;
+        const UINT64 completed = *queue->ingress.value[1];
+        AcquireSRWLockExclusive(&c2->lock);
+        const int step = agx_c2_step(&c2->gate, completed, &head, &closed);
+        ReleaseSRWLockExclusive(&c2->lock);
+        if (closed) C2Batch(c2, closed, last, step == AGX_C2_STEP_SLEEP ? 0u : step == AGX_C2_STEP_WAIT ? 1u : 2u);
+        if (step == AGX_C2_STEP_EXIT) break;
+        if (step == AGX_C2_STEP_WAIT && !head.event) {
+            /* unreachable by construction (a pending entry is ARMED or ARM_FAILED): recorded, re-read in 1 ms */
+            C2Fail(kC2FailWorkerWait, head, 0u, step, E_UNEXPECTED);
+            Sleep(1);
+            continue;
+        }
+        if (step == AGX_C2_STEP_SLEEP || step == AGX_C2_STEP_WAIT) {
+            const HANDLE wait[3] = {c2->stop, c2->wake, static_cast<HANDLE>(head.event)};
+            const DWORD which = WaitForMultipleObjects(step == AGX_C2_STEP_WAIT ? 3u : 2u, wait, FALSE, INFINITE);
+            ++c2->wakes;
+            if (which == WAIT_FAILED) {
+                C2Fail(kC2FailWorkerWait, head, 0u, step, HRESULT_FROM_WIN32(GetLastError()));
+                Sleep(1); /* bounded: never a busy loop */
+            }
+            continue;
+        }
+        if (step == AGX_C2_STEP_DROP) {
+            AgxC2Entry dropped = {};
+            AcquireSRWLockExclusive(&c2->lock);
+            const int taken = agx_c2_take(&c2->gate, &dropped);
+            const UINT pending = c2->gate.count;
+            ReleaseSRWLockExclusive(&c2->lock);
+            if (taken) C2Drop(queue, dropped, kC2FailRemovedDrop, pending, AGX_C2_REMOVED);
+            continue;
+        }
+        /* AGX_C2_STEP_REPLAY */
+        LARGE_INTEGER start = {}, end = {};
+        QueryPerformanceCounter(&start);
+        const HRESULT hr = C2Replay(queue, head);
+        QueryPerformanceCounter(&end);
+        const bool removed = C2Removal(hr);
+        /* the entry's egress only after its own replay: on the egress context behind the owner wait, or from the
+         * CPU when the replay failed (the runtime gets the error through pfnSetErrorCb) */
+        const HRESULT egress = SUCCEEDED(hr) ? C2SignalEgressGpu(queue, head.egress) : C2SignalEgressCpu(queue, head.egress);
+        AcquireSRWLockExclusive(&c2->lock);
+        (void)agx_c2_replayed(&c2->gate, removed ? 1 : 0, &closed);
+        const UINT pending = c2->gate.count;
+        const UINT position = c2->gate.batch;
+        ReleaseSRWLockExclusive(&c2->lock);
+        last = head.sequence;
+        const UINT values[] = {static_cast<UINT>(head.sequence), head.kind, static_cast<UINT>(head.ingress),
+                               static_cast<UINT>(head.egress),
+                               C2Us(start.QuadPart - static_cast<LONGLONG>(head.qpc), c2->hz),
+                               C2Us(end.QuadPart - start.QuadPart, c2->hz), pending, position, head.flags};
+        AdmissionUmdDiagnostic("measure-d3d12-c2-replay", hr, values, 9);
+        if (head.flags & (AGX_C2_ENTRY_ARM_FAILED | AGX_C2_ENTRY_NO_INGRESS))
+            C2Fail(kC2FailArmReplay, head, pending, AGX_C2_DRAINING, S_OK);
+        if (FAILED(hr) && !removed) C2Fail(kC2FailReplay, head, pending, AGX_C2_DRAINING, hr);
+        if (FAILED(egress)) C2Fail(kC2FailEgressSignal, head, pending, AGX_C2_DRAINING, egress);
+        if (closed) C2Batch(c2, closed, last, 2u);
+        C2Release(head);
+    }
+    /* STOPPED: pending entries are dropped, never replayed after destroy */
+    for (;;) {
+        AgxC2Entry dropped = {};
+        AcquireSRWLockExclusive(&c2->lock);
+        const int taken = agx_c2_take(&c2->gate, &dropped);
+        const UINT pending = c2->gate.count;
+        ReleaseSRWLockExclusive(&c2->lock);
+        if (!taken) break;
+        C2Drop(queue, dropped, kC2FailShutdownDrop, pending, AGX_C2_STOPPED);
+    }
+    return 0;
+}
+/* queue creation, mode 3, after IngressProbeCreate made the second context and its fences: the egress context and
+ * fence, the gate and the worker. Any failure leaves C2 off for the queue (receipt). */
+static void C2Start(AgxD3d12Device *device, AgxD3d12CommandQueue *queue, const ADMISSION_WIN32_CONTEXT_CREATE *contract,
+                    const D3DDDICB_CREATECONTEXTVIRTUAL *first) {
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    auto *c2 = static_cast<AgxD3d12C2Queue *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12C2Queue)));
+    HRESULT hr = c2 && k && k->pfnCreateContextVirtualCb && k->pfnDestroyContextCb && k->pfnCreateSynchronizationObject2Cb &&
+                         k->pfnSignalSynchronizationObjectFromCpuCb && k->pfnWaitForSynchronizationObjectFromCpuCb &&
+                         k->pfnWaitForSynchronizationObjectFromGpuCb
+                     ? S_OK : E_INVALIDARG;
+    UINT context_ok = 0, fence_ok = 0, worker_ok = 0;
+    if (SUCCEEDED(hr)) {
+        ADMISSION_WIN32_CONTEXT_CREATE egress_contract = *contract;
+        D3DDDICB_CREATECONTEXTVIRTUAL egress = {};
+        egress.NodeOrdinal = first->NodeOrdinal;
+        egress.EngineAffinity = first->EngineAffinity;
+        egress.pPrivateDriverData = &egress_contract;
+        egress.PrivateDriverDataSize = sizeof(egress_contract);
+        hr = k->pfnCreateContextVirtualCb(device->runtime.handle, &egress); /* a device context, not the queue's */
+        if (SUCCEEDED(hr) && !egress.hContext) hr = E_FAIL;
+        if (SUCCEEDED(hr)) {
+            c2->egress_context = egress.hContext;
+            context_ok = 1;
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {};
+        create.Info.Type = D3DDDI_MONITORED_FENCE;
+        create.Info.MonitoredFence.InitialFenceValue = 0;
+        create.Info.MonitoredFence.EngineAffinity = 1;
+        hr = k->pfnCreateSynchronizationObject2Cb(device->runtime.handle, &create);
+        if (SUCCEEDED(hr) && (!create.hSyncObject || !create.Info.MonitoredFence.FenceValueCPUVirtualAddress)) hr = E_FAIL;
+        if (SUCCEEDED(hr)) {
+            c2->egress_fence = create.hSyncObject;
+            c2->egress_value = static_cast<volatile UINT64 *>(create.Info.MonitoredFence.FenceValueCPUVirtualAddress);
+            fence_ok = 1;
+        } else if (create.hSyncObject) {
+            D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = {};
+            destroy.hSyncObject = create.hSyncObject;
+            (void)k->pfnDestroySynchronizationObjectCb(device->runtime.handle, &destroy);
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        LARGE_INTEGER frequency = {};
+        QueryPerformanceFrequency(&frequency);
+        c2->hz = frequency.QuadPart ? frequency.QuadPart : 1;
+        InitializeSRWLock(&c2->lock);
+        c2->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        c2->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        queue->c2 = c2;
+        if (c2->wake && c2->stop) c2->worker = CreateThread(nullptr, 0, C2Worker, queue, 0, nullptr);
+        worker_ok = c2->worker ? 1u : 0u;
+        if (!worker_ok) hr = E_OUTOFMEMORY;
+    }
+    if (FAILED(hr) && c2) {
+        queue->c2 = nullptr;
+        if (c2->wake) CloseHandle(c2->wake);
+        if (c2->stop) CloseHandle(c2->stop);
+        if (c2->egress_fence) {
+            D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = {};
+            destroy.hSyncObject = c2->egress_fence;
+            (void)k->pfnDestroySynchronizationObjectCb(device->runtime.handle, &destroy);
+        }
+        if (c2->egress_context) {
+            D3DDDICB_DESTROYCONTEXT destroy = {};
+            destroy.hContext = c2->egress_context;
+            (void)k->pfnDestroyContextCb(device->runtime.handle, &destroy);
+        }
+        HeapFree(GetProcessHeap(), 0, c2);
+    }
+    const UINT values[] = {3u, 1u, context_ok, fence_ok, worker_ok, queue->gpu_wait ? 1u : 0u};
+    AdmissionUmdDiagnostic("measure-d3d12-c2-setup", hr, values, 6);
+}
+/* queue destroy (before the second context and its fences go): stop, join, drop what is pending (worker), release.
+ * The worker never waits without the stop event, and a replay is bounded by the owner's retire timeout, so the join
+ * returns even when an ingress event never fires (never-signalled Wait, TDR). */
+static void C2Stop(AgxD3d12Device *device, AgxD3d12CommandQueue *queue) {
+    AgxD3d12C2Queue *c2 = queue->c2;
+    if (!c2) return;
+    SetEvent(c2->stop);
+    WaitForSingleObject(c2->worker, INFINITE);
+    CloseHandle(c2->worker);
+    CloseHandle(c2->wake);
+    CloseHandle(c2->stop);
+    const AgxC2Gate &g = c2->gate;
+    const UINT values[] = {static_cast<UINT>(c2->sequence), static_cast<UINT>(g.immediate), static_cast<UINT>(g.deferred),
+                           static_cast<UINT>(g.replayed), static_cast<UINT>(g.dropped), static_cast<UINT>(g.refused),
+                           static_cast<UINT>(g.batches), g.max_depth, static_cast<UINT>(g.state)};
+    AdmissionUmdDiagnostic("measure-d3d12-c2-final", S_OK, values, 9);
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT fence = {};
+    fence.hSyncObject = c2->egress_fence;
+    (void)k->pfnDestroySynchronizationObjectCb(device->runtime.handle, &fence);
+    D3DDDICB_DESTROYCONTEXT destroy = {};
+    destroy.hContext = c2->egress_context;
+    (void)k->pfnDestroyContextCb(device->runtime.handle, &destroy);
+    queue->c2 = nullptr;
+    HeapFree(GetProcessHeap(), 0, c2);
+}
+/* Execute (kind EXECUTE, lists) or Present (kind PRESENT, payload = presentation record). Returns
+ * AGX_C2_ADMIT_IMMEDIATE when the caller runs today's path; otherwise the work was deferred (DEFER_*) or refused
+ * (REMOVED / STOPPED, with the error reported here, *status = the error). */
+static int C2Admit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists, void *record,
+                   HRESULT *status) {
+    AgxD3d12C2Queue *c2 = queue->c2;
+    AgxD3d12Device *device = queue->device;
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    AgxC2Entry e = {};
+    e.kind = kind;
+    e.lists = count;
+    e.qpc = static_cast<UINT64>(now.QuadPart);
+    *status = S_OK;
+    HRESULT signalled = S_OK;
+    const UINT64 value = C2SignalIngress(queue, &signalled);       /* step 1: the one signal */
+    const UINT64 completed = value ? *queue->ingress.value[1] : 0; /* step 1: the one non-blocking read */
+    if (!value) {
+        e.flags |= AGX_C2_ENTRY_NO_INGRESS;
+        e.ingress = queue->ingress.sequence;
+    } else {
+        e.ingress = value;
+    }
+    AcquireSRWLockExclusive(&c2->lock);
+    e.sequence = ++c2->sequence;
+    /* a refused signal tells nothing: today's path on an empty FIFO (recorded), queued behind a non-empty one */
+    const int admit = value ? agx_c2_admit(&c2->gate, completed, value)
+                            : agx_c2_admit(&c2->gate, AGX_C2_COMPLETED_REMOVED - 1u, 0u);
+    if (admit == AGX_C2_ADMIT_IMMEDIATE) agx_c2_immediate(&c2->gate);
+    if (admit == AGX_C2_ADMIT_REMOVED) (void)agx_c2_remove(&c2->gate);
+    const int state = c2->gate.state;
+    ReleaseSRWLockExclusive(&c2->lock);
+    if (admit == AGX_C2_ADMIT_IMMEDIATE) {                        /* step 2: today's path */
+        if (!value) C2Fail(kC2FailIngressRefused, e, 0u, state, signalled);
+        return admit;
+    }
+    if (admit == AGX_C2_ADMIT_REMOVED || admit == AGX_C2_ADMIT_STOPPED) {
+        SetEvent(c2->wake); /* the worker drops what is pending */
+        *status = DXGI_ERROR_DEVICE_REMOVED;
+        C2Fail(kC2FailRejectedRemoved, e, 0u, state, *status);
+        if (kind == AGX_C2_KIND_EXECUTE) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, *status);
+        return admit;
+    }
+    /* step 3: defer. A pending ingress arms the OS wait now (hAsyncEvent: returns at once). */
+    if (value && agx_c2_passed(completed, value)) {
+        e.flags |= AGX_C2_ENTRY_PASSED;
+    } else if (value) {
+        HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HRESULT armed = event ? E_FAIL : E_OUTOFMEMORY;
+        if (event) {
+            D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
+            wait.ObjectCount = 1;
+            wait.ObjectHandleArray = &queue->ingress.fence[1];
+            wait.FenceValueArray = &e.ingress;
+            wait.hAsyncEvent = event;
+            armed = device->kernel->pfnWaitForSynchronizationObjectFromCpuCb(device->runtime.handle, &wait);
+        }
+        if (SUCCEEDED(armed)) {
+            e.flags |= AGX_C2_ENTRY_ARMED;
+            e.event = event;
+        } else {
+            if (event) CloseHandle(event);
+            e.flags |= AGX_C2_ENTRY_ARM_FAILED; /* replayed when it is the head (receipted), never a hang */
+        }
+    }
+    UINT64 bytes = 0;
+    if (kind == AGX_C2_KIND_EXECUTE) {
+        AgxD3d12C2Lists *snapshot = C2SnapshotLists(count, lists);
+        if (!snapshot) {
+            *status = E_OUTOFMEMORY;
+            C2Fail(kC2FailSnapshot, e, 0u, state, *status);
+            if (e.event) CloseHandle(static_cast<HANDLE>(e.event));
+            ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, *status);
+            return AGX_C2_ADMIT_STOPPED;
+        }
+        bytes = snapshot->bytes;
+        e.payload = snapshot;
+    } else {
+        e.payload = record;
+    }
+    AcquireSRWLockExclusive(&c2->lock);
+    const int pushed = agx_c2_push(&c2->gate, &e);
+    const int after = c2->gate.state;
+    ReleaseSRWLockExclusive(&c2->lock);
+    if (!pushed) {
+        *status = after == AGX_C2_REMOVED || after == AGX_C2_STOPPED ? DXGI_ERROR_DEVICE_REMOVED : E_OUTOFMEMORY;
+        C2Fail(kC2FailFifo, e, AGX_C2_FIFO_ENTRIES, after, *status);
+        C2Release(e);
+        if (kind == AGX_C2_KIND_EXECUTE) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, *status);
+        return AGX_C2_ADMIT_STOPPED;
+    }
+    /* the queue context waits for the entry's egress: the runtime's later Signal / Present on this queue follows the
+     * deferred work (step 5) */
+    const HRESULT egress = AgxD3d12QueueWaitForOwner(device->kernel, device->runtime.handle, queue->context,
+                                                     c2->egress_fence, e.egress);
+    SetEvent(c2->wake);
+    if (egress != S_OK) C2Fail(kC2FailEgressWait, e, e.depth, after, egress);
+    const UINT values[] = {static_cast<UINT>(e.sequence), kind, static_cast<UINT>(e.ingress), static_cast<UINT>(e.egress),
+                           e.depth, static_cast<UINT>(admit), e.flags, count, static_cast<UINT>(bytes >> 10),
+                           static_cast<UINT>(e.qpc), static_cast<UINT>(e.qpc >> 32)};
+    AdmissionUmdDiagnostic("measure-d3d12-c2-defer", egress, values, 11);
+    return admit;
+}
+/* Present: true when C2 deferred the Present's owner work (allocation from the presentation heap, hr S_OK) or
+ * refused it (hr = the error); false = today's path. *path = the AGX_C2_ADMIT_* decision (0xff when C2 is off). */
+static bool C2PresentGate(AgxD3d12CommandQueue *queue, const AgxD3d12Resource *source, HRESULT *hr, UINT *allocation,
+                          UINT *path) {
+    *path = 0xffu;
+    if (!queue || !queue->c2 || !source || !source->heap) return false;
+    HRESULT status = S_OK;
+    const int admit = C2Admit(queue, AGX_C2_KIND_PRESENT, 0u, nullptr, source->heap->presentation, &status);
+    *path = static_cast<UINT>(admit);
+    if (admit == AGX_C2_ADMIT_IMMEDIATE) return false;
+    if (admit == AGX_C2_ADMIT_DEFER_INGRESS || admit == AGX_C2_ADMIT_DEFER_FIFO) {
+        *hr = S_OK;
+        *allocation = source->heap->allocation; /* the presentation allocation PreparePresent would return */
+        return true;
+    }
+    *hr = FAILED(status) ? status : DXGI_ERROR_DEVICE_REMOVED;
+    return true;
+}
+#endif
 /* EXP1822: one replay and its submission run under the device owner's lock,
  * so lists executed from several threads (the nBody async compute thread
  * and its render thread) never interleave on the one pipe_context. */
@@ -7924,6 +8532,10 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
         for (UINT i = 0; i < count; ++i)
             if (static_cast<const AgxD3d12CommandList *>(lists[i].pDrvPrivate)->ingress_swapchain) swapchain = 1u;
         IngressProbeExecute(queue, swapchain); /* C84 diagnostic: diagnostic builds only, default off */
+    }
+    if (queue->c2) { /* C84 C2 prototype (mode 3): deferred or refused unless the ingress passed on an empty FIFO */
+        HRESULT c2_status = S_OK;
+        if (C2Admit(queue, AGX_C2_KIND_EXECUTE, count, lists, nullptr, &c2_status) != AGX_C2_ADMIT_IMMEDIATE) return;
     }
 #endif
     const int wait_profile = AdmissionUmdWaitExecuteBegin();

@@ -10143,11 +10143,12 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
-/* QWAIT (D3D12-C84): queue Wait orders later Executes: agx_d3d12_probe_qwait.h */
+/* QWAIT (D3D12-C84): queue Wait orders later Executes; QWAITLIFE: C2 lifetime regression: agx_d3d12_probe_qwait.h */
 #include "agx_d3d12_probe_qwait.h"
 
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"QWAIT", qwait},
+    {"QWAITLIFE", qwait_life}, /* C84 C2 lifetime regression (agx_d3d12_probe_qwait.h) */
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
