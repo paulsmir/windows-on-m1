@@ -383,6 +383,44 @@ replaces 4.2.
 - Coherent in one direction only gives NonCoherent: the whole cached path stays off. No per-direction half-measure.
 - A UAV in a WRITE_BACK custom heap is GPU-accessed through the same shared leaf (MEMATTR 2). Nothing changes on the GPU side.
 
+
+### 4.7 Before code (architect, rev 2 accepted): exact header lines, obligations, existing segment-1 users
+**Header lines** (pinned WDK 26100, `.local/reference/wdk26100`, re-read 2026-11-27):
+- `d3dkmddi.h:2569  UINT    CacheCoherent                     : 1;    // 0x00000010`
+  - It sits in DXGK_SEGMENTFLAGS (struct at d3dkmddi.h:2560-2600). DXGK_SEGMENTDESCRIPTOR5 carries the segment's flags (`d3dkmddi.h:11105 DXGK_SEGMENTFLAGS Flags;`). That is the descriptor we return from AdmissionDdiQuerySegment5 (memory_windows.c, AdmissionDescribeSegment5).
+- `d3dkmddi.h:2123  UINT CacheCoherentMemorySupported           : 1;` (DXGK_GPUMMUCAPS).
+- `d3dkmddi.h:4668  UINT    CacheCoherent   : 1;    // 0x00000001`
+  - This is DXGK_MAPAPERTUREFLAGS, carried in DXGKARG_BUILDPAGINGBUFFER.MapApertureSegment.Flags (`d3dkmddi.h:4957 DXGK_MAPAPERTUREFLAGS Flags;`).
+- `d3dukmdt.h:323   ULONGLONG CacheCoherent         :  1;` (DXGK_PTE).
+- `d3dkmddi.h:1956  UINT    NoCacheCoherentApertureMemory   : 1;` stays 0.
+
+**Segment 1 is mapped in two ways (R), and both must honour the flag.**
+1. **Aperture mapping.** VidMm calls DXGK_OPERATION_MAP_APERTURE_SEGMENT. Our handler (paging_windows.c:62-74) passes offset, MDL and page count to AdmissionMemoryRuntimeMapAperture and **ignores MapApertureSegment.Flags** today.
+2. **Process GPU VA.** GpuMmu UpdatePageTable PTEs with Segment 1 go through the G3 validator (gpuva_g3_paging_windows.c:945, :1890), which refuses PTE.CacheCoherent today.
+
+**Obligations of declaring segment 1 CacheCoherent** (R for the fields, documentation in 1.3; I where marked):
+- (a) A cacheable page that VidMm maps into the segment must be accessed coherently by the GPU. VidMm therefore does no CPU cache flushing for Cached allocations in this segment (1.3, Cached: VidMm flushes only for non-coherent segments).
+  - So `MapApertureSegment.Flags.CacheCoherent = 1` must map those pages with the snooping GPU attribute.
+  - `PTE.CacheCoherent = 1` must be accepted for Segment 1 and mapped with the same attribute.
+- (b) **I.** VidMm sets those bits only for allocations created with `Cached = 1` (the Cached text in 1.3 ties coherent treatment to the allocation flag). Every other allocation in segment 1 arrives with Flags.CacheCoherent = 0 / PTE.CacheCoherent = 0.
+  - This is checked by receipt: the first diagnostic boot counts map operations by flag value. A coherent map for an allocation we did not create Cached stops the experiment.
+- (c) GPUMMUCAPS.CacheCoherentMemorySupported = 1 is the GpuMmu half of (a). Without it VidMm would not send PTE.CacheCoherent (I) and the process-VA view of a Cached allocation would be mapped without the coherent attribute.
+- (d) **SupportKernelModeCommandBuffer stays 0.** Declaring the aperture coherent makes it *allowed*, not required (DXGK_PRESENTATIONCAPS text in 1.3). Out of scope.
+
+**What changes for the existing WC users of segment 1: nothing.**
+- **Native staging arena slices** are ExistingSysMem, aperture segment 1, created without Cached (allocation_windows.c:670-689). Their MapApertureSegment.Flags.CacheCoherent stays 0 (I, (b)). They keep today's mapping, i.e. the same UAT leaf attribute, and their CPU view remains the arena's user WC map.
+- **Other segment-1 allocations** (CpuVisible fallbacks with no Cached): unchanged, for the same reason.
+- **Guarantee in code:**
+  - the mapping attribute is chosen per map operation from the flag, never per segment;
+  - the default branch is exactly today's call;
+  - a regression test pins that `Flags.Value == 0` produces a byte-identical aperture mapping (same leaf words) before and after the change.
+- **On the GPU side, MEMATTR is unchanged too.** If RBSTALE shows today's shared leaf (MEMATTR 2) is already snooping, the "coherent attribute" *is* today's attribute, and the flag only gates acceptance. If it is not snooping, the coherent case needs a different leaf attribute; that option is not designed until RBSTALE says so.
+
+**Sequence (architect):**
+1. RBBW baseline on 2883 (slotted now).
+2. Diagnostic package: switch default off, RBSTALE both orders, plus the map-flag receipt from (b).
+3. Only then the stage-1 product change, with the RBBW ratio as acceptance.
+
 ---
 
 ## 5. Stale-line probe design (catches a non-coherent GPU)
