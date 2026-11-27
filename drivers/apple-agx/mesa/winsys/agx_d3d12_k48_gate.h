@@ -10,19 +10,33 @@
  *      restore the UAVs from B (the application continues with our outputs)
  * Once no batch holds the buffers, <dir>\k48gate.bin is written (tools/agx_k48_gate.py compares B with C,
  * append-sorted) and the buffers are freed. One shot per process.
- * File: "K48G" u32 version 1, u32 regions, u32 tag; per region u32 kind (0 UAV, 1 CBV, 2 indirect record),
- * u32 slot, u32 sets (1 or 3), u32 bytes, then sets x bytes (A[, B, C]).
+ * Windows (EXP3007: a GM root UAV view spans the rest of a 128-256 MiB buffer, over the 96 MiB cap, and the gate
+ * refused at its first region): when the full views exceed the cap, each UAV is captured only where k48 writes,
+ * from the params CBV (slot AGX_K48_GATE_PARAMS, our b1 = Metal buffer(1)) read on the CPU at record time. Apple's
+ * m208 listing has exactly three store sites: atomic or/add on buffer(6) words cb[12] and cb[12]+55, nine vec4
+ * device_store on buffer(3) at vec4 cb[4]+9n, one word device_store on buffer(5) at cb[6]+n, all for n < cb[0].
+ * Window per UAV: words [cb[12], cb[12]+56) and [cb[6], cb[6]+cb[0]) on every UAV; vec4 [cb[4], cb[4]+9 cb[0])
+ * on UAV 1 (buffer(3), ABI_EQUALITY). The CPU-read params go in the file (kind 3) so the verdict can check them
+ * against the GPU copy of the CBV taken in A.
+ * File: "K48G" u32 version 2, u32 regions, u32 tag; per region u32 kind (0 UAV, 1 CBV, 2 indirect record,
+ * 3 params read on the CPU), u32 slot, u32 sets (1 or 3), u32 bytes, u64 base (byte offset of the window in the
+ * view; 0 for whole views), then sets x bytes (A[, B, C]).
  * Receipt measure-d3d12-k48-gate {state, regions, total bytes, tag, fnv B, fnv C}: state 1 armed, 2 written,
- * 3 refused (too large / no readback memory / write failure; the dispatch ran ours only), 4 file error. */
+ * 3 refused (the dispatch ran ours only; then fnv B = reason, fnv C = detail: 1 region too large (detail bytes >> 16),
+ * 2 no readback memory, 3 params CBV not CPU-readable, 4 capacity cb[0] = 0, 5 copy or dispatch failed (detail hr)),
+ * 4 file error. */
 #ifndef AGX_D3D12_K48_GATE_H
 #define AGX_D3D12_K48_GATE_H
 
-#define AGX_K48_GATE_REGIONS (AGX_D3D12_UAV_SLOTS + AGX_D3D12_CBV_SLOTS + 1u)
+#define AGX_K48_GATE_REGIONS (3u * AGX_D3D12_UAV_SLOTS + AGX_D3D12_CBV_SLOTS + 2u)
+#define AGX_K48_GATE_PARAMS 1u     /* params CBV slot (our b1) */
+#define AGX_K48_GATE_RECORDS 1u    /* UAV of Metal buffer(3), the 9-vec4 records */
+#include "agx_d3d12_k48_gate_windows.h"
 #define AGX_K48_GATE_MAX_TOTAL (96ull << 20) /* per set; three sets of UAVs */
 
 struct AgxK48GateRegion {
   UINT Kind, Slot, Sets;
-  unsigned long long Bytes;
+  unsigned long long Bytes, Base;
   AGX_D3D12_BUFFER Set[3];
   void *Root; /* root constants: a CPU copy instead of Set[0] */
 };
@@ -62,7 +76,8 @@ static bool k48_gate_buffer(AGX_D3D12_OWNER *owner, unsigned long long bytes, AG
   return true;
 }
 
-static bool k48_gate_add(AgxK48Gate *g, UINT kind, UINT slot, UINT sets, unsigned long long bytes) {
+static bool k48_gate_add(AgxK48Gate *g, UINT kind, UINT slot, UINT sets, unsigned long long bytes,
+                         unsigned long long base = 0ull) {
   if (!bytes || bytes > 0xffffffffull || g->Count >= AGX_K48_GATE_REGIONS) return false;
   if (kind == 0u) {
     if (g->Total + bytes > AGX_K48_GATE_MAX_TOTAL) return false;
@@ -74,6 +89,24 @@ static bool k48_gate_add(AgxK48Gate *g, UINT kind, UINT slot, UINT sets, unsigne
   r.Slot = slot;
   r.Sets = sets;
   r.Bytes = bytes;
+  r.Base = base;
+  return true;
+}
+
+/* the params words as the application left them for this dispatch (root constants, or the CPU view of the CBV) */
+static bool k48_gate_params(const AGX_D3D12_CBV &c, UINT cb[AGX_K48_GATE_PARAM_WORDS]) {
+  const unsigned char *p = NULL;
+  unsigned long long n = 0;
+  if (c.Data) {
+    p = static_cast<const unsigned char *>(c.Data);
+    n = c.Bytes;
+  } else if (c.Buffer && c.Buffer->Cpu && c.Offset < c.Buffer->Bytes) {
+    p = static_cast<const unsigned char *>(c.Buffer->Cpu) + c.Offset;
+    n = c.Buffer->Bytes - c.Offset;
+    if (c.Bytes && c.Bytes < n) n = c.Bytes;
+  }
+  if (!p || n < 4ull * AGX_K48_GATE_PARAM_WORDS) return false;
+  memcpy(cb, p, 4u * AGX_K48_GATE_PARAM_WORDS);
   return true;
 }
 
@@ -98,11 +131,45 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   g->Tag = tag;
   strncpy_s(g->Dir, sizeof(g->Dir), dir, _TRUNCATE);
   bool ok = true;
-  for (UINT i = 0; ok && i < AGX_D3D12_UAV_SLOTS; ++i)
-    if (uavs[i].Buffer) ok = k48_gate_add(g, 0u, i, 3u, k48_uav_bytes(uavs[i]));
+  UINT reason = 0u, detail = 0u;
+  unsigned long long full = 0ull;
+  for (UINT i = 0; i < AGX_D3D12_UAV_SLOTS; ++i)
+    if (uavs[i].Buffer) full += k48_uav_bytes(uavs[i]);
+  if (full <= AGX_K48_GATE_MAX_TOTAL) {
+    for (UINT i = 0; ok && i < AGX_D3D12_UAV_SLOTS; ++i)
+      if (uavs[i].Buffer && k48_uav_bytes(uavs[i])) { /* an empty view cannot be written */
+        ok = k48_gate_add(g, 0u, i, 3u, k48_uav_bytes(uavs[i]));
+        if (!ok) { reason = 1u; detail = static_cast<UINT>(k48_uav_bytes(uavs[i]) >> 16); }
+      }
+  } else {
+    UINT cb[AGX_K48_GATE_PARAM_WORDS] = {};
+    ok = k48_gate_params(cbvs[AGX_K48_GATE_PARAMS], cb);
+    if (!ok) reason = 3u;
+    if (ok && !cb[0]) { ok = false; reason = 4u; }
+    if (ok) {
+      ok = k48_gate_add(g, 3u, AGX_K48_GATE_PARAMS, 1u, sizeof(cb));
+      if (ok) {
+        AgxK48GateRegion &r = g->R[g->Count - 1u];
+        r.Root = HeapAlloc(GetProcessHeap(), 0, sizeof(cb));
+        ok = r.Root != NULL;
+        if (ok) memcpy(r.Root, cb, sizeof(cb));
+      }
+      if (!ok) reason = 2u;
+    }
+    for (UINT i = 0; ok && i < AGX_D3D12_UAV_SLOTS; ++i) {
+      if (!uavs[i].Buffer || !k48_uav_bytes(uavs[i])) continue;
+      unsigned long long lo[3], hi[3];
+      const UINT n = agx_k48_gate_windows(cb, i == AGX_K48_GATE_RECORDS, k48_uav_bytes(uavs[i]), lo, hi);
+      for (UINT k = 0; ok && k < n; ++k) {
+        ok = k48_gate_add(g, 0u, i, 3u, hi[k] - lo[k], lo[k]);
+        if (!ok) { reason = 1u; detail = static_cast<UINT>((hi[k] - lo[k]) >> 16); }
+      }
+    }
+  }
   for (UINT i = 0; ok && i < AGX_D3D12_CBV_SLOTS; ++i) {
     if (cbvs[i].Data) {
       ok = k48_gate_add(g, 1u, i, 1u, cbvs[i].Bytes);
+      if (!ok) reason = 1u;
       if (ok) {
         AgxK48GateRegion &r = g->R[g->Count - 1u];
         r.Root = HeapAlloc(GetProcessHeap(), 0, cbvs[i].Bytes);
@@ -112,6 +179,7 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
     } else if (cbvs[i].Buffer && cbvs[i].Offset < cbvs[i].Buffer->Bytes) {
       const unsigned long long rest = cbvs[i].Buffer->Bytes - cbvs[i].Offset;
       ok = k48_gate_add(g, 1u, i, 1u, cbvs[i].Bytes && cbvs[i].Bytes < rest ? cbvs[i].Bytes : (rest < 65536u ? rest : 65536u));
+      if (!ok) reason = 1u;
     }
   }
   if (ok && indirect && indirect->Buffer && indirect->Offset <= indirect->Buffer->Bytes &&
@@ -119,11 +187,14 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
     ok = k48_gate_add(g, 2u, 0u, 1u, 12u);
   for (UINT i = 0; ok && i < g->Count; ++i)
     for (UINT s = 0; ok && s < g->R[i].Sets; ++s)
-      if (!g->R[i].Root) ok = k48_gate_buffer(owner, g->R[i].Bytes, &g->R[i].Set[s]);
+      if (!g->R[i].Root) {
+        ok = k48_gate_buffer(owner, g->R[i].Bytes, &g->R[i].Set[s]);
+        if (!ok) reason = 2u;
+      }
   if (!ok) {
     k48_gate_free(owner, g);
     g->State = 3u;
-    k48_gate_receipt(3u, g, 0u, 0u);
+    k48_gate_receipt(3u, g, reason, detail);
     return AgxD3d12OwnerDispatch(owner, ours, uavs, cbvs, srvs, samplers, x, y, z, indirect);
   }
   /* A: every view, before anything runs */
@@ -131,7 +202,7 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i) {
     const AgxK48GateRegion &r = g->R[i];
     if (r.Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, &r.Set[0], 0u, uavs[r.Slot].Buffer, uavs[r.Slot].Offset, r.Bytes);
+      hr = AgxD3d12OwnerCopy(owner, &r.Set[0], 0u, uavs[r.Slot].Buffer, uavs[r.Slot].Offset + r.Base, r.Bytes);
     else if (r.Kind == 1u && !r.Root)
       hr = AgxD3d12OwnerCopy(owner, &r.Set[0], 0u, cbvs[r.Slot].Buffer, cbvs[r.Slot].Offset, r.Bytes);
     else if (r.Kind == 2u)
@@ -140,19 +211,23 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   if (SUCCEEDED(hr)) hr = AgxD3d12OwnerDispatch(owner, ours, uavs, cbvs, srvs, samplers, x, y, z, indirect);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i) /* B, then restore A */
     if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, &g->R[i].Set[1], 0u, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset, g->R[i].Bytes);
+      hr = AgxD3d12OwnerCopy(owner, &g->R[i].Set[1], 0u, uavs[g->R[i].Slot].Buffer,
+                             uavs[g->R[i].Slot].Offset + g->R[i].Base, g->R[i].Bytes);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i)
     if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset, &g->R[i].Set[0], 0u, g->R[i].Bytes);
+      hr = AgxD3d12OwnerCopy(owner, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset + g->R[i].Base,
+                             &g->R[i].Set[0], 0u, g->R[i].Bytes);
   if (SUCCEEDED(hr)) hr = AgxD3d12OwnerDispatch(owner, shadow, uavs, cbvs, srvs, samplers, x, y, z, indirect);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i) /* C, then restore B */
     if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, &g->R[i].Set[2], 0u, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset, g->R[i].Bytes);
+      hr = AgxD3d12OwnerCopy(owner, &g->R[i].Set[2], 0u, uavs[g->R[i].Slot].Buffer,
+                             uavs[g->R[i].Slot].Offset + g->R[i].Base, g->R[i].Bytes);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i)
     if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset, &g->R[i].Set[1], 0u, g->R[i].Bytes);
+      hr = AgxD3d12OwnerCopy(owner, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset + g->R[i].Base,
+                             &g->R[i].Set[1], 0u, g->R[i].Bytes);
   g->State = SUCCEEDED(hr) ? 1u : 3u;
-  k48_gate_receipt(g->State, g, 0u, 0u);
+  k48_gate_receipt(g->State, g, g->State == 3u ? 5u : 0u, g->State == 3u ? static_cast<UINT>(hr) : 0u);
   return hr;
 }
 
@@ -175,12 +250,13 @@ extern "C" void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *owner) {
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\k48gate.bin", g->Dir);
   HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   bool ok = f != INVALID_HANDLE_VALUE;
-  const UINT head[4] = {0x4734384bu /* "K48G" */, 1u, g->Count, g->Tag};
+  const UINT head[4] = {0x4734384bu /* "K48G" */, 2u, g->Count, g->Tag};
   ok = ok && k48_gate_write(f, head, sizeof(head));
   UINT fnv_b = 2166136261u, fnv_c = 2166136261u;
   for (UINT i = 0; ok && i < g->Count; ++i) {
     const AgxK48GateRegion &r = g->R[i];
-    const UINT rh[4] = {r.Kind, r.Slot, r.Sets, static_cast<UINT>(r.Bytes)};
+    const UINT rh[6] = {r.Kind, r.Slot, r.Sets, static_cast<UINT>(r.Bytes), static_cast<UINT>(r.Base),
+                        static_cast<UINT>(r.Base >> 32)};
     ok = k48_gate_write(f, rh, sizeof(rh));
     for (UINT s = 0; ok && s < r.Sets; ++s) {
       const void *data = r.Root ? r.Root : r.Set[s].Cpu;

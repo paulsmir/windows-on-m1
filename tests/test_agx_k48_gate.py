@@ -3,8 +3,15 @@ The K48 output gate verdict must accept the transplant's outputs only when they 
 byte-equal UAVs (PASS_EXACT), or equal counters, the same multiset of (slot, record) items and every other byte
 equal (PASS_SORTED). A differing record, slot pairing, counter or any byte outside the appended ranges is FAIL;
 no appended item is INCONCLUSIVE (the gate proved nothing). The file layout matches agx_d3d12_k48_gate.h.
+EXP3007 (gate refused at its first region: a GM root UAV view spans the rest of a 128-256 MiB buffer, over the 96 MiB
+cap): the windowed v2 file must give the same verdicts from only the windows agx_k48_gate_windows() computes (the
+real header, compiled on the host), the windows must cover every k48 store site for n < capacity, and params read on
+the CPU that differ from the CBV at dispatch must make the verdict INCONCLUSIVE.
 """
 import io
+import os
+import shutil
+import subprocess
 import pathlib
 import random
 import struct
@@ -19,7 +26,34 @@ import agx_k48_gate as g  # noqa: E402
 CB = [64, 0, 0, 0, 10, 0, 20, 0, 0, 0, 0, 0, 30]     # capacity 64, records at vec4 10, slots at word 20, counter 85
 
 
-def build(order_c=None, n=6, tamper=None, before=3):
+WINDOWS_H = ROOT / "drivers/apple-agx/mesa/winsys/agx_d3d12_k48_gate_windows.h"
+SLOT_OF = {0: 1, 1: 3, 2: 4}      # test buffers -> our UAV slots (records u1 = buffer(3), slots u3, counter u4)
+
+
+def host_windows(cb, records, view):
+    """agx_k48_gate_windows() from the real header, compiled with the host C compiler."""
+    cc = shutil.which("cc") or shutil.which("clang")
+    if not cc:
+        raise unittest.SkipTest("no host C compiler")
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "w.c").write_text(f'''#include <stdio.h>
+#include <stdlib.h>
+#include "{WINDOWS_H}"
+int main(int c, char **v) {{
+  unsigned cb[13]; unsigned long long lo[3], hi[3]; unsigned i, n;
+  for (i = 0; i < 13; ++i) cb[i] = (unsigned)strtoul(v[1 + i], 0, 0);
+  n = agx_k48_gate_windows(cb, atoi(v[14]), strtoull(v[15], 0, 0), lo, hi);
+  for (i = 0; i < n; ++i) printf("%llu %llu\\n", lo[i], hi[i]);
+  return 0;
+}}
+''')
+    subprocess.run([cc, "-std=c99", "-Wall", "-Werror", "-o", str(d / "w"), str(d / "w.c")], check=True)
+    r = subprocess.run([str(d / "w")] + [str(x) for x in cb] + [str(int(records)), str(view)], check=True,
+                       capture_output=True, text=True)
+    return [tuple(int(x) for x in line.split()) for line in r.stdout.splitlines()]
+
+
+def build(order_c=None, n=6, tamper=None, before=3, windowed=False, cpu_cb=None):
     rng = random.Random(1)
     rec_buf = bytearray(16 * (10 + 9 * 64))
     slot_buf = bytearray(4 * (20 + 64))
@@ -43,12 +77,23 @@ def build(order_c=None, n=6, tamper=None, before=3):
     if tamper:
         slot_i, off = tamper
         C[slot_i] = C[slot_i][:off] + bytes([C[slot_i][off] ^ 1]) + C[slot_i][off + 1:]
-    regions = [(0, s, [A[s], B[s], C[s]]) for s in range(3)]
-    regions.append((1, 1, [struct.pack(f"<{len(CB)}I", *CB) + bytes(64)]))
-    regions.append((1, 0, [bytes(912 * 4)]))
-    blob = struct.pack("<4I", 0x4734384B, 1, len(regions), 0x97efffb3)
-    for kind, slot, sets in regions:
-        blob += struct.pack("<4I", kind, slot, len(sets), len(sets[0])) + b"".join(sets)
+    if windowed:
+        regions = [(3, 1, [struct.pack(f"<{len(CB)}I", *(cpu_cb or CB))], 0)]
+        for s in range(3):
+            slot = SLOT_OF[s]
+            for lo, hi in host_windows(CB, slot == 1, len(A[s])):
+                regions.append((0, slot, [A[s][lo:hi], B[s][lo:hi], C[s][lo:hi]], lo))
+    else:
+        regions = [(0, s, [A[s], B[s], C[s]], 0) for s in range(3)]
+    regions.append((1, 1, [struct.pack(f"<{len(CB)}I", *CB) + bytes(64)], 0))
+    regions.append((1, 0, [bytes(912 * 4)], 0))
+    ver = 2 if windowed else 1
+    blob = struct.pack("<4I", 0x4734384B, ver, len(regions), 0x97efffb3)
+    for kind, slot, sets, base in regions:
+        blob += struct.pack("<4I", kind, slot, len(sets), len(sets[0]))
+        if ver == 2:
+            blob += struct.pack("<Q", base)
+        blob += b"".join(sets)
     d = pathlib.Path(tempfile.mkdtemp())
     (d / "k48gate.bin").write_bytes(blob)
     return str(d / "k48gate.bin")
@@ -80,6 +125,44 @@ class Verdict(unittest.TestCase):
 
     def test_nothing_appended(self):
         self.assertEqual(self.v(build(n=0))[0], "INCONCLUSIVE")
+
+
+class Windowed(unittest.TestCase):
+    def v(self, path):
+        out = io.StringIO()
+        return g.verdict(path, out=out), out.getvalue()
+
+    def test_windows_cover_every_store_site(self):
+        # counter/flag words cb[12], cb[12]+55; slot words cb[6]+n; record vec4s cb[4]+9n.., n < cb[0]
+        view = 1 << 30
+        w_rec = host_windows(CB, True, view)
+        w_any = host_windows(CB, False, view)
+        inside = lambda ws, lo, hi: any(a <= lo and hi <= b for a, b in ws)
+        for ws in (w_rec, w_any):
+            self.assertTrue(inside(ws, 4 * CB[12], 4 * CB[12] + 4))
+            self.assertTrue(inside(ws, 4 * (CB[12] + 55), 4 * (CB[12] + 56)))
+            self.assertTrue(inside(ws, 4 * CB[6], 4 * (CB[6] + CB[0])))
+        self.assertTrue(inside(w_rec, 16 * CB[4], 16 * (CB[4] + 9 * CB[0])))
+        self.assertFalse(inside(w_any, 16 * CB[4] + 4 * 256, 16 * (CB[4] + 9 * CB[0])))
+        # clipped to the view, merged, sorted, at most 3
+        self.assertEqual(host_windows([4, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0], True, 100), [(0, 100)])
+        self.assertEqual(host_windows(CB, True, 0), [])
+
+    def test_windowed_verdicts(self):
+        r, o = self.v(build(order_c=[5, 3, 1, 0, 2, 4], windowed=True))
+        self.assertEqual(r, "PASS_SORTED", o)
+        self.assertIn("windowed True", o)
+        self.assertEqual(self.v(build(windowed=True))[0], "PASS_EXACT")
+        off = 16 * (10 + 9 * 4) + 7
+        self.assertEqual(self.v(build(order_c=[1, 0, 2, 3, 4, 5], tamper=(0, off), windowed=True))[0], "FAIL")
+        self.assertEqual(self.v(build(tamper=(2, 4 * 85), windowed=True))[0], "FAIL")
+        self.assertEqual(self.v(build(n=0, windowed=True))[0], "INCONCLUSIVE")
+
+    def test_cpu_params_mismatch(self):
+        bad = list(CB)
+        bad[4] += 1
+        r, o = self.v(build(windowed=True, cpu_cb=bad))
+        self.assertEqual(r, "INCONCLUSIVE", o)
 
 
 if __name__ == "__main__":

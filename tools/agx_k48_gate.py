@@ -13,7 +13,10 @@ Verdict (fixed before the run):
   PASS_SORTED   counter words equal; the appended (slot, record) pairs of B and C are the same multiset; every byte
                 outside the appended ranges equal; at least one item appended
   FAIL          anything else (a differing byte outside the appended ranges, a different counter or multiset)
-  INCONCLUSIVE  no item appended (A counter == B counter) or the roles could not be found
+  INCONCLUSIVE  no item appended (A counter == B counter), the roles could not be found, or (windowed file) the
+                params read on the CPU at record time differ from the GPU copy of the params CBV
+Windowed files (v2, EXP3007 fix): a UAV is captured only in the windows k48 writes (counter words, slot words,
+record vec4s up to the capacity); the comparisons then cover exactly those windows.
 """
 import argparse
 import struct
@@ -23,17 +26,22 @@ REC_VEC4 = 9
 
 
 def load(path):
+    """Regions of a K48G file: v1 (whole views) or v2 (u64 window base per region; kind 3 = params read on the CPU)."""
     b = open(path, "rb").read()
     magic, ver, n, tag = struct.unpack_from("<4I", b)
-    if magic != 0x4734384B or ver != 1:
-        raise SystemExit("K48_GATE_VERDICT INCONCLUSIVE (not a K48G v1 file)")
+    if magic != 0x4734384B or ver not in (1, 2):
+        raise SystemExit("K48_GATE_VERDICT INCONCLUSIVE (not a K48G v1/v2 file)")
     o, regions = 16, []
     for _ in range(n):
         kind, slot, sets, size = struct.unpack_from("<4I", b, o)
         o += 16
+        base = 0
+        if ver == 2:
+            base = struct.unpack_from("<Q", b, o)[0]
+            o += 8
         data = [b[o + s * size:o + (s + 1) * size] for s in range(sets)]
         o += sets * size
-        regions.append({"kind": kind, "slot": slot, "data": data})
+        regions.append({"kind": kind, "slot": slot, "base": base, "data": data})
     return tag, regions
 
 
@@ -41,24 +49,50 @@ def word(buf, i):
     return struct.unpack_from("<I", buf, 4 * i)[0] if 0 <= i and 4 * i + 4 <= len(buf) else None
 
 
+class View:
+    """One UAV slot: its captured windows (base, [A, B, C]); byte offsets are relative to the view start."""
+
+    def __init__(self):
+        self.win = []
+
+    def get(self, k, lo, hi):
+        for base, d in self.win:
+            if base <= lo and hi <= base + len(d[k]):
+                return d[k][lo - base:hi - base]
+        return None
+
+    def word(self, k, i):
+        w = self.get(k, 4 * i, 4 * i + 4)
+        return struct.unpack("<I", w)[0] if w is not None else None
+
+
 def verdict(path, params_slot=1, out=sys.stdout):
     tag, regions = load(path)
-    uavs = {r["slot"]: r["data"] for r in regions if r["kind"] == 0 and len(r["data"]) == 3}
+    uavs = {}
+    for r in regions:
+        if r["kind"] == 0 and len(r["data"]) == 3:
+            uavs.setdefault(r["slot"], View()).win.append((r["base"], r["data"]))
     cbs = {r["slot"]: r["data"][0] for r in regions if r["kind"] == 1}
-    print(f"K48_GATE tag {tag:08x} uavs {sorted(uavs)} cbvs {sorted(cbs)}", file=out)
-    exact = all(d[1] == d[2] for d in uavs.values())
+    cpu = next((r["data"][0] for r in regions if r["kind"] == 3), None)
+    windowed = any(base or len(v.win) > 1 for v in uavs.values() for base, _ in v.win)
+    print(f"K48_GATE tag {tag:08x} uavs {sorted(uavs)} cbvs {sorted(cbs)} windowed {windowed}", file=out)
+    exact = all(d[1] == d[2] for v in uavs.values() for _, d in v.win)
     p = cbs.get(params_slot)
     if p is None or len(p) < 13 * 4:
         print("K48_GATE_VERDICT INCONCLUSIVE (no params CBV)", file=out)
         return "INCONCLUSIVE"
     cb = [word(p, i) for i in range(13)]
+    if cpu is not None and [word(cpu, i) for i in range(13)] != cb:
+        print("K48_GATE_VERDICT INCONCLUSIVE (params read on the CPU differ from the CBV at dispatch: windows invalid)",
+              file=out)
+        return "INCONCLUSIVE"
     ctr_word = cb[12] + 55
-    counter = [s for s, d in uavs.items() if word(d[0], ctr_word) is not None and word(d[0], ctr_word) != word(d[1], ctr_word)]
+    counter = [s for s, v in uavs.items() if v.word(0, ctr_word) is not None and v.word(0, ctr_word) != v.word(1, ctr_word)]
     if len(counter) != 1:
         print(f"K48_GATE_VERDICT INCONCLUSIVE (counter UAV not found: {counter}; exact {exact})", file=out)
         return "INCONCLUSIVE"
     cs = counter[0]
-    c0, c1, c1s = (word(uavs[cs][k], ctr_word) for k in range(3))
+    c0, c1, c1s = (uavs[cs].word(k, ctr_word) for k in range(3))
     items = c1 - c0
     print(f"K48_GATE_ITEMS slot {cs} before {c0} ours {c1} transplant {c1s} capacity {cb[0]}", file=out)
     if items <= 0:
@@ -74,16 +108,23 @@ def verdict(path, params_slot=1, out=sys.stdout):
     rec = (16 * (cb[4] + REC_VEC4 * n0), 16 * (cb[4] + REC_VEC4 * n1), 16 * REC_VEC4)
     slot = (4 * (cb[6] + n0), 4 * (cb[6] + n1), 4)
 
-    def items_of(buf, rng):
+    def items_of(view, k, rng):
         lo, hi, step = rng
-        return [buf[a:a + step] for a in range(lo, hi, step)] if hi <= len(buf) else None
+        buf = view.get(k, lo, hi)
+        return [buf[a:a + step] for a in range(0, hi - lo, step)] if buf is not None else None
+
+    def fits_window(base, d, lo, hi):
+        n = len(d[1])
+        a, b = min(max(lo - base, 0), n), min(max(hi - base, 0), n)
+        return d[1][:a] == d[2][:a] and d[1][b:] == d[2][b:]
 
     fits, why = {}, []
-    for s, d in uavs.items():
-        if d[1] == d[2]:
+    for s, v in uavs.items():
+        diff = [(base, d) for base, d in v.win if d[1] != d[2]]
+        if not diff:
             continue
         fits[s] = [name for name, (lo, hi, _) in (("records", rec), ("slots", slot))
-                   if hi <= len(d[1]) and d[1][:lo] == d[2][:lo] and d[1][hi:] == d[2][hi:]]
+                   if v.get(1, lo, hi) is not None and all(fits_window(base, d, lo, hi) for base, d in diff)]
         if not fits[s]:
             why.append(f"slot {s} differs outside the appended ranges")
     if why:
@@ -106,10 +147,10 @@ def verdict(path, params_slot=1, out=sys.stdout):
         return "FAIL"
     if "records" in roles and "slots" in roles:
         (rs, rr), (ss, sr) = roles["records"], roles["slots"]
-        pairs = lambda k: sorted(zip(items_of(uavs[ss][k], sr), items_of(uavs[rs][k], rr)))
+        pairs = lambda k: sorted(zip(items_of(uavs[ss], k, sr), items_of(uavs[rs], k, rr)))
         same = pairs(1) == pairs(2)
     else:
-        same = all(sorted(items_of(uavs[s][1], rng)) == sorted(items_of(uavs[s][2], rng)) for s, rng in roles.values())
+        same = all(sorted(items_of(uavs[s], 1, rng)) == sorted(items_of(uavs[s], 2, rng)) for s, rng in roles.values())
     v = "PASS_SORTED" if same else "FAIL"
     print(f"K48_GATE_VERDICT {v} (roles {sorted(roles)}{'' if same else ': appended items differ'})", file=out)
     return v
