@@ -147,3 +147,11 @@ Target: the ~0.9 ms render residual in GM HD, 0.37 ms of it TA (ROW1-REPORT-2 se
 - **First hardware test after this correction:** none from this diff on performance grounds.
   - C4 (core_mask, package already built) is the only remaining (c) item whose price is not bounded at ~0.
   - The conformance set (C2, C3, C5, C6) stays a conformance item.
+
+## C1 closed (architect 2026-11-27: "close or reopen C1 from the disassembly")
+- The tile programs our D3D12 path uses are mesa's (agx_win32_asahi_batch.c captures `drm_asahi_cmd_render` bg/eot/partial programs built by gallium `agx_build_bg_eot`).
+- For a render without colour attachments every `key.op[rt]` is `AGX_BG_EOT_NONE`.
+- `agx_get_bg_eot_shader` (src/asahi/lib/agx_bg_eot.c 182-201) builds an end-of-tile shader only when some op is `AGX_EOT_STORE`. Otherwise both the background and the end-of-tile slot get `agx_build_background_shader` with no `nir_store_output`, i.e. an empty fragment program (105-140).
+- `agx_build_bg_eot` then packs nr_tex = 0, no sampler, and the empty program's push_count / nr_preamble_gprs, which the genxml packer clamps to one group each: our 0x1012.
+- The programs are generated at run time, so there is no binary to disassemble offline. The NIR is empty by construction (S). The compiled code is the compiler's minimal fragment program for an empty shader (I: a stop).
+- **Verdict: C1 CLOSED, no per-tile work on the depth-only pass beyond the launch itself, which Apple also pays.** Not reopened.
