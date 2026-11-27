@@ -172,3 +172,30 @@ Target: the ~0.9 ms render residual in GM HD, 0.37 ms of it TA (ROW1-REPORT-2 se
 - **3D doorbells:** ours rings 4 per frame that Apple does not. We ring the 3D before the TA (EXP2987), and the 3D waits on the TA barrier in firmware, so the doorbell adds no GPU-visible time. CPU cost is one MMIO write plus a firmware ring scan per job, µs-scale: **≈ 0 ms/frame**.
 - **Caveat:** EXP2997 is a traced dump run (28.6 ms frames). The 4.43 ms is a CPU replay figure (EXP2985: 9.9 ms CPU per Execute), not a production gap. The standing-run TA doorbell timing is unmeasured.
 - **No package** (architect). The lever, if pursued, is submit order: TA submitted beside the compute of the same Execute, which needs the C84 ingress work and R6's dependency answer first. Bound 0.22 ms.
+
+## Compute work items (architect 2026-11-27 item 1)
+- **Capture:**
+  - EXP3005 a1 holds exactly one Apple compute item: ring 9, item 1, one submission = a type-3 RunCompute plus a type-4 barrier, 12 pointee reads of 0x200, no 2 KiB read.
+  - a2 captured no compute ring (rings 7 and 8 only, safe preset).
+  - Ours (EXP2997): 144 type-3 items, 36 per position C0 C2 C4 C6.
+  - One Apple item gives one value per field: "varies" on our side only, and Apple's spread is unknown.
+- **Layout:**
+  - Apple RunCompute is 0x340 bytes (ours 0x320). Identical offsets up to 0x2a4; inserts of 4 B at 0x2a8 and 20 B at 0x2e8.
+  - 15.7.8 compute ops: StartCompute 0x0b, FinalizeCompute 0x0c (13.5: 0x29 / 0x2a, a 0x1e shift; render ops shift 0x1d). StartCompute is 8 bytes longer.
+  - Apple's microsequence is 0x280 bytes, so the 0x200 read cuts the FinalizeCompute body.
+  - Full output: .local/analysis/wicdiff/diff-a1-2997-compute.txt.
+- **(c) items:**
+
+| # | Field | Ours | Apple | Asahi | Price |
+|---|---|---|---|---|---|
+| K1 | compute_info helper_cfg / iogpu_unk_40 (+0xc0 / +0xd0) | 0 / 0. Our C0 and C6 run a helper program (0x11e81) with both 0 | 0x40 / 0x1c with its helper (0x41) | helper.cfg (mesa: preamble scratch << 16, its `|= 0x40` commented out) / 0. compute.rs comments: "0x40 if internal program used", "0x1c if internal program used" | ~0 (I). The helper positions show the lowest per-job ratios vs Apple (C0 1.08, C6 1.10 against C2 1.16, C4 1.21; ROW1-2), so the helper path is not an excess source. Semantics unknown. |
+| K2 | encoder_params unk_mask (+0x270) | 0 | 0xffffffff | 0xffffffff | 0: CM-1, tested on hardware and rejected (ROW1-2) |
+| K3 | encoder_params sampler heap (seq_buffer / count / max) | none | 12-entry heap | cmdbuf.sampler_heap | 0: binding model, as render |
+| K4 | StartCompute attachment list | 0 entries | 5 entries | from the submission | ≤ 0.01 ms: firmware DCMP error checks |
+| K5 | timestamps (ts / user ts pointers) | set | user ts 0, end a global | set | ≤ 0.01 ms (as C8) |
+
+- Bookkeeping fields (counter, encoder_id, stamp slot, evctl_index 2 vs 0) are (b), price 0.
+- **Verdict:** no compute work-item parameter carries the ~1 ms compute residual. This agrees with the proportional per-job ratios (1.08-1.21) that ROW1-2 found.
+- **Capture change for a real compute diff** (m1n1 line, one variable against the a2 safe preset): WIC_RINGS=9 only, WIC_N=40, everything else unchanged.
+  - WIC_SUB_BYTES stays 0x200, so the FinalizeCompute body stays cut. A full microsequence needs 0x400, a separate later variable.
+  - Why ring 9 stopped at one item in a1 (53931 compute doorbells in 120 s) is for the m1n1 line to read from its WIC ITEM lines.

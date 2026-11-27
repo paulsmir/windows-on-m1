@@ -44,7 +44,8 @@ SEQ = {"TA": ("StartTA", "Timestamp", "Timestamp", "FinalizeTA", "Retire"),
        "3D": ("Start3D", "Timestamp", "Timestamp", "Finalize3D", "Retire")}
 FIELDMAP_CLASSES = {"TA": "WorkCommandTA", "3D": "WorkCommand3D", "StartTA": "StartTACmd",
                     "FinalizeTA": "FinalizeTACmd", "Start3D": "Start3DCmd", "Finalize3D": "Finalize3DCmd",
-                    "Timestamp": "TimestampCmd"}
+                    "Timestamp": "TimestampCmd", "CL": "WorkCommandCP", "StartCompute": "StartComputeCmd",
+                    "FinalizeCompute": "FinalizeComputeCmd"}
 
 
 # ---------------------------------------------------------------- field map (m1n1 construct -> flat JSON)
@@ -80,7 +81,7 @@ def fieldmap(m1n1_dir, fwver="V13_5", gpu="G13"):
             return sz
         return walk(sc.subcon, off, prefix, out)
 
-    mods = {"WorkCommandTA": cq, "WorkCommand3D": cq}
+    mods = {"WorkCommandTA": cq, "WorkCommand3D": cq, "WorkCommandCP": cq}
     res = {"fwver": fwver, "gpu": gpu, "source": "m1n1 proxyclient m1n1/fw/agx cmdqueue.py + microsequence.py"}
     for key, cls in FIELDMAP_CLASSES.items():
         out = []
