@@ -467,6 +467,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateContext(
   flags = Args->Flags.Value;
   if ((flags & ~ADMISSION_CONTEXT_VALID_FLAGS) != 0u)
     return STATUS_NOT_SUPPORTED;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* B23 (D1a): a user context without VirtualAddressing would get a
+   * patch-list context outside its process graph. Refused (fail closed);
+   * the input receipt above records the flags. */
+  if (!AdmissionObjectsG3ContextAllowed(flags))
+    return STATUS_NOT_SUPPORTED;
+#endif
   systemOrGdi = ((flags & ADMISSION_CONTEXT_SYSTEM) != 0u ||
                  Args->Flags.GdiContext || Args->Flags.TestContext)
                     ? APPLE_AGX_TRUE
