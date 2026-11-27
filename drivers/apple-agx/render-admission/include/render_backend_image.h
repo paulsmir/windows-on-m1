@@ -187,6 +187,14 @@ APPLE_AGX_BOOL AdmissionBackendImageSelectVmSlot(
 APPLE_AGX_BOOL AdmissionBackendImageRetargetVmSlot(
     ADMISSION_BACKEND_IMAGE *Image, APPLE_AGX_U32 Fence,
     APPLE_AGX_U32 DefaultSlot);
+/* B23 (U1): the VM slot a G3 job's firmware commands name is the slot
+ * BeginJob leased for the bound job (1..ADMISSION_BACKEND_IMAGE_MAX_JOB_SLOT;
+ * m1n1 v5 leases 1..62, slot 63 stays the legacy KMD context). JobVmSlot 0
+ * (no lease) has no safe default: FALSE, and *Slot is 0. */
+#define ADMISSION_BACKEND_IMAGE_MAX_JOB_SLOT 62u
+APPLE_AGX_BOOL AdmissionBackendImageJobSlot(
+    const ADMISSION_BACKEND_IMAGE *Image, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 *Slot);
 /* Objects a G4 job can change: the CPU writes the command objects (< 36)
  * and the relocation fields of 41, 42 and 63; the GPU reaches only the
  * arena-backed GBM objects 36..40. Every other relocation target is rebound

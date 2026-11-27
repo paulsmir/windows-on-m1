@@ -750,6 +750,20 @@ APPLE_AGX_BOOL AdmissionBackendImageRetargetVmSlot(
       Image->ArenaCapacity, slot, 0);
 }
 
+APPLE_AGX_BOOL AdmissionBackendImageJobSlot(
+    const ADMISSION_BACKEND_IMAGE *Image, APPLE_AGX_U32 Fence,
+    APPLE_AGX_U32 *Slot) {
+  if (Slot == ADMISSION_BACKEND_IMAGE_NULL) return APPLE_AGX_FALSE;
+  *Slot = 0u;
+  if (Image == ADMISSION_BACKEND_IMAGE_NULL ||
+      Image->Ready != APPLE_AGX_TRUE || Fence == 0u ||
+      Image->BoundFence != Fence || Image->JobVmSlot == 0u ||
+      Image->JobVmSlot > ADMISSION_BACKEND_IMAGE_MAX_JOB_SLOT)
+    return APPLE_AGX_FALSE;
+  *Slot = Image->JobVmSlot;
+  return APPLE_AGX_TRUE;
+}
+
 APPLE_AGX_BOOL AdmissionBackendImageRestartQueueLifetime(
     ADMISSION_BACKEND_IMAGE *Image) {
   if (Image == ADMISSION_BACKEND_IMAGE_NULL ||

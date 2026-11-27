@@ -4,6 +4,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - D1a: under G3 a user (non-system, non-GDI) context created without
   VirtualAddressing gets a patch-list context whose streams are not tied to
   the process graph.
+- U1: a compute, prelude, present or template job whose BeginJob leased no
+  VM slot (JobVmSlot 0) is built for slot 1 anyway, where another process's
+  translation or no translation may be live.
 """
 from pathlib import Path
 import os
@@ -29,6 +32,34 @@ def function(source, name):
         depth += {'{': 1, '}': -1}.get(source[pos], 0)
         pos += 1
     return source[match.start():pos]
+
+
+def g3_only(source):
+    """The source as the G3 build sees it at the B23 sites: every
+    '#else ... #endif' branch of '#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)'
+    removed (non-G3 builds have no lease and keep their slot)."""
+    out, pos = [], 0
+    opener = '#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n'
+    while True:
+        start = source.find(opener, pos)
+        if start < 0:
+            out.append(source[pos:])
+            return ''.join(out)
+        depth, i, else_at = 1, start + len(opener), None
+        while True:
+            line_end = source.index('\n', i)
+            line = source[i:line_end].strip()
+            if line.startswith('#if'):
+                depth += 1
+            elif line.startswith('#endif'):
+                depth -= 1
+                if depth == 0:
+                    break
+            elif line.startswith('#else') and depth == 1:
+                else_at = i
+            i = line_end + 1
+        out.append(source[pos:else_at if else_at is not None else i])
+        pos = i
 
 
 def compile_run(test, case, sources, defines=(), includes=()):
@@ -77,6 +108,67 @@ int main(void) {
         guard = callback[:rule]
         self.assertGreater(guard.rindex('#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)'),
                            guard.rindex('#endif'))
+
+
+class G3JobSlot(unittest.TestCase):
+    """U1: every G3 builder takes the slot BeginJob leased; with no lease
+    the build fails (receipt: BuildStep NO_JOB_SLOT and a refusal count)."""
+
+    def test_job_slot_requires_a_lease(self):
+        helper = function((RENDER / 'src/render_backend_image.c').read_text(),
+                          'AdmissionBackendImageJobSlot')
+        compile_run(self, r'''
+#include <assert.h>
+typedef unsigned int APPLE_AGX_U32; typedef unsigned char APPLE_AGX_BOOL;
+#define APPLE_AGX_TRUE 1
+#define APPLE_AGX_FALSE 0
+#define ADMISSION_BACKEND_IMAGE_NULL ((void *)0)
+#define ADMISSION_BACKEND_IMAGE_MAX_JOB_SLOT 62u
+typedef struct { APPLE_AGX_BOOL Ready; APPLE_AGX_U32 BoundFence, JobVmSlot; } ADMISSION_BACKEND_IMAGE;
+''' + helper + r'''
+int main(void) {
+  ADMISSION_BACKEND_IMAGE i = {APPLE_AGX_TRUE, 7u, 0u};
+  APPLE_AGX_U32 slot = 99u;
+  /* No lease: refused, and the output names no slot. */
+  assert(!AdmissionBackendImageJobSlot(&i, 7u, &slot) && slot == 0u);
+  i.JobVmSlot = 1u; assert(AdmissionBackendImageJobSlot(&i, 7u, &slot) && slot == 1u);
+  i.JobVmSlot = 4u; assert(AdmissionBackendImageJobSlot(&i, 7u, &slot) && slot == 4u);
+  /* Another fence's slot, the legacy context 63, out-of-range values. */
+  assert(!AdmissionBackendImageJobSlot(&i, 8u, &slot) && slot == 0u);
+  assert(!AdmissionBackendImageJobSlot(&i, 0u, &slot));
+  i.JobVmSlot = 63u; assert(!AdmissionBackendImageJobSlot(&i, 7u, &slot));
+  i.JobVmSlot = 64u; assert(!AdmissionBackendImageJobSlot(&i, 7u, &slot));
+  i.JobVmSlot = 62u; assert(AdmissionBackendImageJobSlot(&i, 7u, &slot) && slot == 62u);
+  i.Ready = APPLE_AGX_FALSE; assert(!AdmissionBackendImageJobSlot(&i, 7u, &slot));
+  assert(!AdmissionBackendImageJobSlot((void *)0, 7u, &slot));
+  i.Ready = APPLE_AGX_TRUE; assert(!AdmissionBackendImageJobSlot(&i, 7u, (void *)0));
+  return 0;
+}
+''', [])
+
+    def test_builders_have_no_slot_one_fallback(self):
+        text = (RENDER / 'src/backend_platform_windows.c').read_text()
+        g3 = g3_only(text)
+        self.assertNotRegex(g3, r'JobVmSlot\s*\?\s*\S*JobVmSlot\s*:')
+        self.assertNotIn('VmSlot = ADMISSION_GPUVA_G3_JOB_VM_SLOT', g3)
+        compute = function(text, 'AdmissionExternalBuildComputeJob')
+        self.assertIn('AdmissionJobSlotWindows(runtime, fence, &input.VmSlot)', compute)
+        build = function(text, 'AdmissionExternalBuildJob')
+        self.assertGreaterEqual(build.count('AdmissionJobSlotWindows(runtime,'), 2)
+        self.assertLess(build.index('AdmissionJobSlotWindows(runtime,'),
+                        build.index('AdmissionBackendImageRetargetVmSlot('))
+        slot = function(text, 'AdmissionJobSlotWindows')
+        self.assertIn('ADMISSION_KICK_BUILD_NO_JOB_SLOT', slot)
+        self.assertIn('G3JobSlotRefusals', slot)
+        prepare = function(text, 'AdmissionPrepareUnmanagedInitBm')
+        self.assertNotIn('ADMISSION_GPUVA_G3_JOB_VM_SLOT', prepare)
+
+    def test_begin_job_always_publishes_the_lease(self):
+        begin = function((RENDER / 'src/gpuva_g3_windows.c').read_text(),
+                         'AdmissionGpuvaG3BeginJobAs')
+        self.assertIn('adapter->BackendImage.JobVmSlot = process->Graph.Slot;', begin)
+        self.assertNotIn('if (process->Graph.SlotTable)\n'
+                         '      adapter->BackendImage.JobVmSlot', begin)
 
 
 if __name__ == '__main__':

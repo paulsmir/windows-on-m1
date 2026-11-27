@@ -423,7 +423,8 @@ class CrossProcessPairWiring(unittest.TestCase):
         worker = function(self.backend, 'AdmissionPlatformWorker')
         at = worker.index('if (adopted && runtime->CrossProcessPairs && adapter->G3RetainedSlots &&')
         self.assertLess(at, worker.index('goto AdoptedKicked;'))
-        self.assertIn('runtime->RunningVmSlot = adapter->BackendImage.JobVmSlot ?',
+        # B23 (U1): the leased slot itself (0 = none; no slot-1 fallback)
+        self.assertIn('runtime->RunningVmSlot = adapter->BackendImage.JobVmSlot;',
                       worker[at:at + 300])
 
     def test_g3_begins_ends_and_aborts_on_the_job_own_process(self):
