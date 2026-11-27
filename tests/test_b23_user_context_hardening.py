@@ -7,6 +7,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - U1: a compute, prelude, present or template job whose BeginJob leased no
   VM slot (JobVmSlot 0) is built for slot 1 anyway, where another process's
   translation or no translation may be live.
+- D1b: a UMD-written compute stream (mixed batch) scheduled in VM slot 63,
+  the legacy KMD context that maps the local reserve and backend arena.
 """
 from pathlib import Path
 import os
@@ -169,6 +171,22 @@ int main(void) {
         self.assertIn('adapter->BackendImage.JobVmSlot = process->Graph.Slot;', begin)
         self.assertNotIn('if (process->Graph.SlotTable)\n'
                          '      adapter->BackendImage.JobVmSlot', begin)
+
+
+class G3NoUserStreamInContext63(unittest.TestCase):
+    """D1b: no G3 builder schedules a stream in the legacy KMD context 63;
+    the mixed-batch compute stream (written by the UMD) runs in the leased
+    process slot or is refused."""
+
+    def test_mixed_batch_compute_takes_the_leased_slot(self):
+        text = g3_only((RENDER / 'src/backend_platform_windows.c').read_text())
+        build = function(text, 'AdmissionExternalBuildJob')
+        mixed = build[build.index('APPLE_AGX_WIN32_COMMAND_VERSION_MIXED_BATCH'):]
+        mixed = mixed[:mixed.index('AppleAgxRenderSharedMemoryBuildCompute(')]
+        self.assertNotIn('ADMISSION_MEMORY_UAT_CONTEXT', mixed)
+        self.assertIn('AdmissionJobSlotWindows(runtime,Submission->Submission.Fence,'
+                      '&input.VmSlot)', mixed)
+        self.assertNotRegex(text, r'VmSlot\s*=\s*ADMISSION_MEMORY_UAT_CONTEXT')
 
 
 if __name__ == '__main__':
