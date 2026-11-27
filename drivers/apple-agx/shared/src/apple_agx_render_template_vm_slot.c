@@ -82,3 +82,27 @@ APPLE_AGX_BOOL AppleAgxRenderTemplateRetargetVmSlot(
   if (Previous != 0) *Previous = current;
   return APPLE_AGX_TRUE;
 }
+
+APPLE_AGX_BOOL AppleAgxRenderTemplateCopiedVmSlotIs(
+    const APPLE_AGX_EXP208_RELOCATION_OBJECT *Objects,
+    APPLE_AGX_U32 ObjectCount, APPLE_AGX_U32 Slot,
+    APPLE_AGX_BOOL IncludeInitBm)
+{
+  APPLE_AGX_U32 index;
+  if (Objects == 0 || Slot == 0u || Slot >= 63u ||
+      ObjectCount < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT)
+    return APPLE_AGX_FALSE;
+  for (index = 0u; index < sizeof(VmSlotFields)/sizeof(VmSlotFields[0]); ++index) {
+    const APPLE_AGX_VM_SLOT_FIELD *field = &VmSlotFields[index];
+    const APPLE_AGX_EXP208_RELOCATION_OBJECT *object = &Objects[field->Object];
+    const volatile unsigned char *bytes;
+    if (field->Object == 16u && !IncludeInitBm) continue;
+    if (object->Data == 0 || field->Offset > object->Size ||
+        object->Size - field->Offset < 4u)
+      return APPLE_AGX_FALSE;
+    bytes = object->Data + field->Offset;
+    if (bytes[0] != Slot || bytes[1] != 0u || bytes[2] != 0u || bytes[3] != 0u)
+      return APPLE_AGX_FALSE;
+  }
+  return APPLE_AGX_TRUE;
+}

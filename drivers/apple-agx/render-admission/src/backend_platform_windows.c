@@ -27,6 +27,7 @@
 #include "apple_agx_core_topology.h"
 #include "apple_agx_fw_rx_receipt.h"
 #include "apple_agx_ta_core_mask.h"
+#include "apple_agx_render_template_vm_slot.h"
 
 #define ADMISSION_PLATFORM_TAG 'pRGA'
 /* rc81: processor indexes with a known efficiency class (J313: 8). */
@@ -5275,6 +5276,21 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
            AdmissionDynamicOverlaySuccess))
     goto BuildFailure;
   runtime->Depth2BuildStep = ADMISSION_KICK_BUILD_RENDER_BUILT;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* B23 (U2): the firmware reads this job's copies of the command objects,
+   * not the arena; each copy must name the job's leased slot. */
+  {
+    APPLE_AGX_U32 jobSlot;
+    if (!AdmissionJobSlotWindows(runtime, Submission->Submission.Fence,
+                                 &jobSlot) ||
+        !AppleAgxRenderTemplateCopiedVmSlotIs(runtime->QueueObjects,
+            APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, jobSlot,
+            Plan->IncludeInitBm ? APPLE_AGX_TRUE : APPLE_AGX_FALSE)) {
+      runtime->Depth2BuildStep = ADMISSION_KICK_BUILD_NO_JOB_SLOT;
+      goto BuildFailure;
+    }
+  }
+#endif
   if(dynamic && dynamicView.Bindings->CommandVersion==
        APPLE_AGX_WIN32_COMMAND_VERSION_MIXED_BATCH) {
     const ADMISSION_DYNAMIC_OVERLAY_ENTRY *compute=NULL;

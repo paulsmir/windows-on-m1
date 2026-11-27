@@ -13,6 +13,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   memory, the private pool, the backend arena with the firmware queue
   objects) and backend-arena shader aliases GPU-writable under G3, where no
   job runs in it.
+- U2: a render job whose firmware-visible command copies name another VM
+  slot than its lease (the shared template arena is retargeted per job).
 """
 from pathlib import Path
 import os
@@ -226,6 +228,77 @@ class G3Context63Window(unittest.TestCase):
         self.assertNotIn('AppleAgxUatGpuPipelineShared', g3)
         self.assertNotIn('AdmissionDynamicOverlayShaderAliases', g3)
         self.assertIn('AppleAgxUatPublishJ313Context(', g3)
+
+
+class TemplateSlotPerJobCopies(unittest.TestCase):
+    """U2: the template arena is a CPU-side template. Each render build
+    copies its command objects 15..19 (Start/Finalize 3D and TA, the 3D/TA
+    work commands, InitBM only with InitBM) into the job's own render-slot
+    copies, which the firmware reads (bind_relocation_objects); the window
+    never reuses a render slot while its job is in flight. The arena's
+    context_id fields are rewritten before a build, so a running job's
+    commands do not change. The build now refuses a job whose own copies do
+    not all name its leased slot (a stale or concurrently retargeted arena
+    fails closed instead of running in another slot)."""
+
+    def test_copied_context_ids_must_name_the_job_slot(self):
+        compile_run(self, r'''
+#include <assert.h>
+#include <stdlib.h>
+#include "apple_agx_render_template.h"
+#include "apple_agx_render_template_vm_slot.h"
+static const struct { unsigned o, off; } F[] = {
+  {16u, 0x004u}, {18u, 0x00cu}, {19u, 0x00cu}, {15u, 0x04cu},
+  {15u, 0x284u}, {17u, 0x034u}, {17u, 0x22cu}};
+int main(void) {
+  const APPLE_AGX_RENDER_TEMPLATE_OBJECT_LAYOUT *l = AppleAgxRenderTemplateObjectLayouts();
+  APPLE_AGX_EXP208_RELOCATION_OBJECT o[APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT] = {{0}};
+  unsigned i;
+  for (i = 15u; i <= 19u; ++i) {
+    o[i].Size = l[i].Size; o[i].Data = calloc(1, l[i].Size); assert(o[i].Data);
+  }
+  for (i = 0u; i < 7u; ++i) o[F[i].o].Data[F[i].off] = 4u;
+  assert(AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_TRUE));
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 3u, APPLE_AGX_FALSE));
+  /* One TA Finalize copy still naming another slot. */
+  o[17].Data[0x22c] = 2u;
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_FALSE));
+  o[17].Data[0x22c] = 4u;
+  o[17].Data[0x22d] = 1u; /* upper bytes of the 32-bit field */
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_FALSE));
+  o[17].Data[0x22d] = 0u;
+  /* InitBM's copy belongs to this job only when the job includes InitBM. */
+  o[16].Data[0x004] = 2u;
+  assert(AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_FALSE));
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_TRUE));
+  o[16].Data[0x004] = 4u;
+  /* Slot range, missing copies, short copies, short arrays. */
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 0u, APPLE_AGX_TRUE));
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 63u, APPLE_AGX_TRUE));
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, 19u, 4u, APPLE_AGX_TRUE));
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs((void *)0, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_TRUE));
+  o[15].Size = 0x284u;
+  assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_TRUE));
+  o[15].Size = l[15].Size;
+  { unsigned char *d = o[18].Data; o[18].Data = (void *)0;
+    assert(!AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_TRUE));
+    o[18].Data = d; }
+  assert(AppleAgxRenderTemplateCopiedVmSlotIs(o, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, 4u, APPLE_AGX_TRUE));
+  for (i = 15u; i <= 19u; ++i) free(o[i].Data);
+  return 0;
+}
+''', [SHARED / 'src/apple_agx_render_template_vm_slot.c',
+              SHARED / 'src/apple_agx_render_template.generated.c',
+              SHARED / 'src/apple_agx_relocation.c'], includes=[SHARED / 'include'])
+
+    def test_render_build_checks_the_copies_before_returning_the_job(self):
+        text = g3_only((RENDER / 'src/backend_platform_windows.c').read_text())
+        build = function(text, 'AdmissionExternalBuildJob')
+        built = build.index('ADMISSION_KICK_BUILD_RENDER_BUILT;')
+        check = build.index('AppleAgxRenderTemplateCopiedVmSlotIs(')
+        self.assertLess(built, check)
+        self.assertLess(build.index('AdmissionBackendImageRetargetVmSlot('), built)
+        self.assertIn('Plan->IncludeInitBm', build[check:check + 300])
 
 
 if __name__ == '__main__':
