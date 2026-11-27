@@ -23,6 +23,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_view_mapping.h"
 #include "agx_d3d12_shared_open.h"
 #include "agx_d3d12_queue_sync.h"
+#include "agx_d3d12_ingress_probe.h" /* C84 premise diagnostic */
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
 #include "agx_d3d12_zero_cache_library.h"
@@ -3661,6 +3662,8 @@ static D3D12DDI_GPU_DESCRIPTOR_HANDLE APIENTRY GetGPUDescriptorHandleForHeapStar
  * the D3D11 device uses (ADMISSION_WIN32_CONTEXT_CREATE). */
 struct AgxD3d12CommandQueue {
     bool gpu_wait;
+    bool ingress_probe; /* C84 premise diagnostic (APPLE_AGX_D3D12_INGRESS_PROBE=1) */
+    AgxD3d12IngressProbe ingress;
     D3D12DDI_HRTCOMMANDQUEUE runtime;
     UINT flags;
     HANDLE context;
@@ -3841,6 +3844,77 @@ static VOID APIENTRY GetMipPacking(D3D12DDI_HDEVICE, D3D12DDI_HRESOURCE resource
     if (packed_tiles) *packed_tiles = geometry ? geometry->PackedTiles : 0u;
 }
 #endif
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+/* C84 premise diagnostic: a second kernel context on the same runtime queue and two UMD
+ * monitored fences (agx_d3d12_ingress_probe.h). Receipt measure-d3d12-ingress-setup
+ * {requested, second context, fences}. Any failure leaves the queue unprobed. */
+static void IngressProbeCreate(AgxD3d12Device *device, AgxD3d12CommandQueue *queue, D3D12DDI_HRTCOMMANDQUEUE runtime,
+                               const ADMISSION_WIN32_CONTEXT_CREATE *contract, const D3DDDICB_CREATECONTEXTVIRTUAL *first) {
+    char option[2] = {};
+    if (GetEnvironmentVariableA("APPLE_AGX_D3D12_INGRESS_PROBE", option, sizeof(option)) != 1 || option[0] != '1') return;
+    ADMISSION_WIN32_CONTEXT_CREATE second_contract = *contract;
+    D3DDDICB_CREATECONTEXTVIRTUAL second = {};
+    second.NodeOrdinal = first->NodeOrdinal;
+    second.EngineAffinity = first->EngineAffinity;
+    second.pPrivateDriverData = &second_contract;
+    second.PrivateDriverDataSize = sizeof(second_contract);
+    HRESULT hr = device->callbacks->pfnCreateContextVirtualCb(runtime, &second);
+    if (SUCCEEDED(hr) && !second.hContext) hr = E_FAIL;
+    const HRESULT fences = SUCCEEDED(hr) ? AgxD3d12IngressProbeCreateFences(device->kernel, device->runtime.handle, &queue->ingress)
+                                         : E_ABORT;
+    if (SUCCEEDED(hr) && FAILED(fences)) {
+        D3DDDICB_DESTROYCONTEXT destroy = {};
+        destroy.hContext = second.hContext;
+        (void)device->callbacks->pfnDestroyContextCb(runtime, &destroy);
+    }
+    if (SUCCEEDED(hr) && SUCCEEDED(fences)) {
+        queue->ingress.second = second.hContext;
+        queue->ingress_probe = true;
+    }
+    const UINT values[] = {1u, SUCCEEDED(hr) ? 1u : 0u, SUCCEEDED(fences) ? 1u : 0u};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-setup", FAILED(hr) ? hr : fences, values, 3);
+}
+static void IngressProbeDestroy(AgxD3d12Device *device, AgxD3d12CommandQueue *queue) {
+    if (!queue->ingress_probe) return;
+    const UINT64 final_values[2] = {queue->ingress.value[0] ? *queue->ingress.value[0] : 0,
+                                    queue->ingress.value[1] ? *queue->ingress.value[1] : 0};
+    const UINT values[] = {static_cast<UINT>(queue->ingress.sequence), static_cast<UINT>(final_values[0]),
+                           static_cast<UINT>(final_values[1])};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-final", S_OK, values, 3);
+    (void)AgxD3d12IngressProbeDestroyFences(device->kernel, device->runtime.handle, &queue->ingress);
+    D3DDDICB_DESTROYCONTEXT destroy = {};
+    destroy.hContext = queue->ingress.second;
+    (void)device->callbacks->pfnDestroyContextCb(queue->runtime, &destroy);
+    queue->ingress.second = nullptr;
+    queue->ingress_probe = false;
+}
+/* Per Execute, before replay: {value, us until the queue-context fence passed, us until the
+ * second-context fence passed (0xffffffff = not within 5 ms), the values seen before signalling
+ * (lo words), qpc lo, qpc hi}. Joined with QWAIT_SIGNAL_QPC offline. */
+static void IngressProbeExecute(AgxD3d12CommandQueue *queue) {
+    if (!queue->ingress_probe) return;
+    AgxD3d12Device *device = queue->device;
+    LARGE_INTEGER frequency = {}, now = {};
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    const UINT64 seen[2] = {*queue->ingress.value[0], *queue->ingress.value[1]};
+    HRESULT status = S_OK;
+    const UINT64 value = AgxD3d12IngressProbeSignal(device->kernel, device->runtime.handle, &queue->ingress,
+                                                    queue->context, &status);
+    UINT passed[2] = {0xffffffffu, 0xffffffffu};
+    const LONGLONG hz = frequency.QuadPart ? frequency.QuadPart : 1;
+    AgxD3d12IngressProbePoll(&queue->ingress, value, 5000u, [hz]() {
+        LARGE_INTEGER t = {};
+        QueryPerformanceCounter(&t);
+        const UINT64 ticks = static_cast<UINT64>(t.QuadPart), rate = static_cast<UINT64>(hz);
+        return ticks / rate * 1000000ull + ticks % rate * 1000000ull / rate;
+    }, passed);
+    const UINT values[] = {static_cast<UINT>(value), passed[0], passed[1], static_cast<UINT>(seen[0]),
+                           static_cast<UINT>(seen[1]), static_cast<UINT>(now.QuadPart),
+                           static_cast<UINT>(static_cast<ULONGLONG>(now.QuadPart) >> 32)};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-probe", status, values, 7);
+}
+#endif
 static SIZE_T APIENTRY CalcPrivateCommandQueueSize(D3D12DDI_HDEVICE, const D3D12DDIARG_CREATECOMMANDQUEUE_0001 *) {
     return sizeof(AgxD3d12CommandQueue);
 }
@@ -3873,6 +3947,7 @@ static HRESULT APIENTRY CreateCommandQueue(D3D12DDI_HDEVICE handle, const D3D12D
         queue->gpu_wait = enabled && device->kernel && device->kernel->pfnWaitForSynchronizationObjectFromGpuCb;
         const UINT values[] = {enabled ? 1u : 0u, queue->gpu_wait ? 1u : 0u};
         AdmissionUmdDiagnostic("measure-d3d12-queue-sync", queue->gpu_wait ? S_OK : S_FALSE, values, 2);
+        IngressProbeCreate(device, queue, arg->hRTCommandQueue, &contract, &context);
     }
 #endif
     const UINT receipt[] = {queue->flags, arg->NodeMask, queue->context != nullptr ? 1u : 0u};
@@ -3883,6 +3958,9 @@ static VOID APIENTRY DestroyCommandQueue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMM
     AgxD3d12Device *device = DeviceOf(handle);
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (!device || !queue || !queue->context || !device->callbacks || !device->callbacks->pfnDestroyContextCb) return;
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+    IngressProbeDestroy(device, queue);
+#endif
     D3DDDICB_DESTROYCONTEXT destroy = {};
     destroy.hContext = queue->context;
     (void)device->callbacks->pfnDestroyContextCb(queue->runtime, &destroy);
@@ -7622,6 +7700,9 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
         }
     }
     auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    IngressProbeExecute(queue); /* C84 premise diagnostic, default off */
+#endif
     const int wait_profile = AdmissionUmdWaitExecuteBegin();
     {
         AgxUmdWaitScope lock_timing(AgxWaitOwnerLock);

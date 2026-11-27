@@ -1,0 +1,167 @@
+# D3D12 C84: incoming queue Wait orders later work (design)
+
+Defect (EXP2991, JFLOOR-GATE-LATE-ROOT): `ID3D12CommandQueue::Wait(F, X)` followed by
+`ExecuteCommandLists` on that queue runs the lists before F reaches X. The runtime signalled
+F from the CPU only after the Execute loop, yet every burst job had KMD submit and completion
+stamps inside the loop (all on the app thread, tid 5388). C83 recorded this as a known baseline
+limitation ("an earlier application queue Wait does not gate owner CPU replay").
+
+## WINDOWS CONTRACT
+
+- `d3d12umddi.h:2712-2737`: `pfnSignalFence` / `pfnWaitForFence` exist in the queue table,
+  but the 26100 runtime does not call them for core queues. EXP2991's umd.log has zero
+  `measure-d3d12-rejected` rows although the probe calls Wait about 30 times, and both DDIs are
+  AGX_REJECT. The runtime issues the kernel wait itself, on the context it created for the
+  queue (`CreateContextVirtualCb(hRTCommandQueue)`, `agx_d3d12_ddi.cpp:3850-3867`).
+- `d3dumddi.h` WAITFORSYNCHRONIZATIONOBJECTFROMGPU: VidSch holds every later packet *on that
+  context* until the monitored values are reached. Microsoft's intended UMD model is
+  that the queue's work is submitted on the queue's context, so VidSch orders it.
+- D3D12 API rules that bound the design:
+  1. A queue Wait never blocks the CPU. The legal single-thread sequence B.Wait(F,1),
+     B.Execute(consumer), A.Execute(producer), A.Signal(F,1) must enqueue without blocking
+     (C83).
+  2. A command list may be Reset or released right after ExecuteCommandLists returns.
+     It may also be executed again while an earlier execution is pending. Allocators, PSOs,
+     root signatures, heaps and resources must stay alive until the queue's later
+     signal completes.
+  3. Wait on an already-reached value is a no-op. Waits on a never-signalled fence
+     block that queue only; queue and device teardown must not hang.
+
+## AGX CONTRACT (current source)
+
+- One owner context and one monotonic owner render fence for all queues
+  (`umd_runtime_device.c:463-501`, `agx_win32_gpuva_batch.c:841-848`). Mesa batches,
+  retire, residency and the submission window (16 since Q20, `agx_d3d12_windows.cpp:571-585`)
+  assume completion in submission order on that timeline.
+- Replay is CPU work at Execute: Gallium recording, upload-ring copies, CPU texture copies,
+  indirect expansion, and CPU waits for older owner work (retire_held, sync readers/writers).
+- Outgoing edge (C83, `GPU_WAIT=1` in the bench guest, queue-sync receipt 1/1): after the
+  owner submits, the queue context waits for owner fence V, so the runtime's later Signal on
+  that context follows the work.
+- Recorded commands live in the list object (`AgxD3d12CommandList::command`, bundle,
+  indirect states, job barriers). Reset reuses them.
+
+## OPTIONS
+
+A. Submit Execute work on the queue's own context. Rejected. Held submissions would complete out
+   of order on the one owner timeline (fence 11 done while 10 is held), which breaks retire, Mesa
+   hazard tracking and residency. CPU replay waits (window, sync writers) on a held submission
+   deadlock rule 1. This needs per-queue owners or timelines, i.e. the C83 "move the owner per
+   queue" rewrite.
+B. GPU wait on the owner context. Rejected: one owner context serialises all queues, so rule 1's
+   sequence deadlocks (A's producer sits behind B's wait in the owner FIFO).
+C. **Deferred replay with an ingress fence (chosen, UMD only).** VidSch still decides when the
+   wait is satisfied, on the queue's own context. The UMD replays the queue's work only after
+   that point, in queue order, on the unchanged owner timeline.
+
+## TRANSLATION (option C)
+
+Per queue: two UMD-owned monitored fences, ingress `I_q` and egress `E_q`, created with
+`pfnCreateSynchronizationObject2Cb` like the owner render fence. Per-queue sequence `s`.
+Also a FIFO of deferred items and one worker thread per device (created on first deferral).
+
+ExecuteCommandLists(q, lists):
+1. `s = ++q.seq`. `SignalSynchronizationObjectFromGpu2(q.context, I_q, s)`. That packet sits
+   behind any runtime Wait already queued on q.context, so `I_q >= s` means every earlier Wait
+   on q is satisfied.
+2. Fast path: if q's FIFO is empty, poll `I_q`'s CPU-visible value for at most
+   `AGX_INGRESS_POLL_US` (designed 50 µs; measured on hardware and receipted). If `I_q >= s`,
+   replay inline exactly as today (C83 outgoing edge unchanged).
+3. Otherwise defer. Take a reference on each list's recording, append {q, s, recording refs} to
+   q's FIFO, then queue on q.context `WaitForSynchronizationObjectFromGpu(E_q, s)`, so the runtime's
+   later Signal/Present on q follows the deferred work. Return to the app without blocking.
+4. Worker: waits with `WaitForSynchronizationObjectFromCpuCb` (event) on the oldest item's
+   `I_q >= s` across all queues, plus a shutdown event. Then, under the owner lock, it replays the
+   item exactly as inline replay does, submits on the owner context, and enqueues
+   `SignalSynchronizationObjectFromGpu2(owner context, E_q, s)`. That is ordered after the owner
+   work in owner-FIFO order. Items of one queue replay in FIFO order. Items of different queues
+   replay in ingress-completion order.
+5. While q has a non-empty FIFO, later Executes on q skip the fast path and append.
+   This keeps queue order.
+
+Recordings become refcounted (`AgxD3d12Recording`: commands + bundle + indirect states +
+job barriers + replay-relevant list state). List Reset drops the list's reference and
+allocates a fresh recording when the old one is shared. Destroy drops its reference. A list
+executed twice while pending shares one recording. Inline replay takes no reference
+(today's cost).
+
+Other queue-ordered entry points get the same treatment: UpdateTileMappings, CopyTileMappings
+and Present (the command-list Present DDIs that take the queue). With a non-empty FIFO they
+are appended as items. Otherwise they use the fast-path check. Present stays a no-op item for
+the worker if the UMD Present has no owner work.
+
+## DEADLOCK AND TDR ANALYSIS
+
+- Rule-1 sequence: B.Execute defers (I_B is behind F's wait) and returns. A.Execute's I_A
+  passes, so A replays inline. A.Signal(F,1) releases B's queue context, I_B reaches s, and the
+  worker replays B. No CPU or GPU cycle forms: the owner context never waits on an app fence, and
+  the app thread never waits on an ingress fence beyond the bounded poll.
+- Two queues waiting on each other's earlier values (A waits B's value 1, B waits A's value 1,
+  each signalled before the other's Wait in API order): each Signal is on its own queue
+  context after its own deferred or inline work. VidSch resolves the edges and the worker
+  replays both FIFOs as their ingress fences pass. A genuine cycle (each waits on a value
+  only the other's later work signals) is an application deadlock, as on any driver. It
+  blocks those two queue contexts and their FIFOs only.
+- Never-signalled fence: q.context is held in VidSch. The worker waits on an event, so it does
+  not spin and no GPU packet is running, which means no TDR. The 2 s TDR path covers running
+  owner packets only, and the owner context never carries an app-fence wait. Other queues and the
+  owner keep running.
+- Teardown: DestroyCommandQueue or device destroy sets the shutdown event, joins the worker
+  (bounded), drops q's undelivered items and releases their recordings with a receipt
+  `measure-d3d12-ingress-drop {queue, items}`. It never waits for I_q. E_q values never
+  delivered leave q.context blocked; the runtime destroys that context, and VidSch
+  discards its pending packets. Device removal: the owner reports DEVICE_HUNG as today, and the
+  worker sees the fault flag and drops items.
+- Lock order: worker takes the owner lock only around replay+submit, never while waiting.
+  Execute holds the owner lock only on the inline path, as today. The FIFO has its own lock,
+  never held across a wait.
+
+## WHAT IS STILL UNKNOWN
+
+- VidSch latency from SignalFromGpu2 on an idle queue context to the CPU-visible value. This
+  sets the fast-path hit rate. A miss is only slower (the worker replays), never wrong.
+  Receipt: `measure-d3d12-ingress {hit, poll_us, deferred}` per Execute.
+- Whether the runtime places a Present on q.context after our E_q wait in all present models
+  (flip and blt). Checked by the RED/GREEN Present variant.
+- GM cost: two extra GPU-side sync packets per Execute (signal I_q, plus the existing C83
+  wait). GM does about 2.4 Executes per frame (4654 / 4118 frames, EXP2985). Gate: GM within the usual
+  bounds.
+
+## Checkpoint (RED before the fix, GREEN after)
+
+Probe step `QWAIT` (fresh device, own PASS/FAIL lines):
+1. `cpu-late`: Wait(F,1) on Q; Execute 8 timestamped lists; sleep 50 ms; CPU Signal(F,1);
+   await. PASS iff the earliest list's KMD submit QPC (measure-gpu-completion word 7) and the
+   firmware start come after the Signal's QPC. RED today: lists finish before the Signal.
+2. `other-queue`: Q waits F; Q2 Executes a 20 ms filler, then Q2.Signal(F,1). PASS iff
+   Q's lists start after the filler ends.
+3. `already`: F=1 already; Wait(F,1); Execute. PASS iff Execute returns in < 2 ms and lists
+   complete without any Signal.
+4. `cross`: A: Signal(FA,1), Wait(FB,1), Execute. B: Signal(FB,1), Wait(FA,1), Execute.
+   Both finish within 1 s.
+5. `teardown`: Wait(F, never), Execute, release the queue and device. PASS iff release
+   returns within 2 s, no TDR, and the next fresh device works.
+The output of 1-2 is also checked (UAV contents written by lists in order).
+
+## REVISION 1 (same day): the ingress must not share the queue context FIFO with the egress
+
+Measured on EXP2985 GM p1 (measure-d3d12-execute): CPU replay is 9.9 ms per Execute (median
+9994 us, p90 12081 us), 11.2 ms per frame of a 19.78 ms frame. It only fits because replay of
+Execute k+1 overlaps GPU work k. In the bench guest C83 is on (queue-sync 1/1), so every Execute k
+leaves `wait(owner fence V_k)` on q.context. An ingress signal for Execute k+1 queued on the same
+context passes only when V_k completes. The fast path would then miss on every GM Execute, and the
+worker would replay k+1 only after GPU work k finished. That serialises roughly 11 ms of CPU replay
+per frame against the GPU, which is unacceptable.
+
+Revised placement (F): each queue gets a second context from `pfnCreateContextVirtualCb(hRTCommandQueue)`.
+Ingress signals go there; the C83/C84 egress waits stay on the first context. This is correct only if
+the runtime applies `ID3D12CommandQueue::Wait` to every kernel context the queue owns. The
+headers and learn.microsoft.com do not state that (searched 2026-11-27), so it is a hypothesis.
+
+Premise checkpoint (diagnostic, default off, one bench run): `APPLE_AGX_D3D12_INGRESS_PROBE=1`
+creates the second context per queue. At each Execute it signals a UMD monitored fence on each of the
+two contexts and receipts `measure-d3d12-ingress-probe {ctx, value, passed_after_us}` (poll up to 5 ms). Run
+with QWAIT CPULATE/OTHERQ (RED). The premise holds iff, on the runtime-waited queue, the ctx2 signal does
+not pass before the CPU Signal and passes within 1 ms after it, while unwaited queues pass within the poll.
+If the premise fails, there is no UMD-only fix that keeps replay overlapped. The remaining option is a
+queue-owned submission redesign (per-queue owner timeline, option A), which is a multi-week change.
