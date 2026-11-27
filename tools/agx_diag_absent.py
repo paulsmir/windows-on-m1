@@ -21,7 +21,9 @@ FEATURES = {
     # K48 transplant hook (agx_win32_shader_replace.h, APPLE_AGX_D3D12_SHADER_REPLACE_BUILD)
     "k48-replace": (b"APPLE_AGX_D3D12_SHADER_REPLACE", b"measure-d3d12-shader-replace-setup",
                     b"measure-d3d12-shader-replace", b"APPLE_AGX_D3D12_K48_GATE", b"measure-d3d12-k48-gate",
-                    b"measure-d3d12-split-replay"),
+                    b"measure-d3d12-split-replay",
+                    # M2 fold gate (agx_d3d12_windows.cpp, the same define)
+                    b"APPLE_AGX_D3D12_FOLD_GATE", b"measure-d3d12-fold-gate"),
 }
 SUFFIXES = {".dll", ".sys", ".exe"}
 

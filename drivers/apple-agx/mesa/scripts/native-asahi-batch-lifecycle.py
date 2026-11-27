@@ -1008,6 +1008,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_soft_faults(out,save)
     project_shader_replace(out,save)
     project_address_fold(out,save)
+    project_fold_gate(out,save)
     project_wait_timing(out,save)
 
 
@@ -1444,6 +1445,49 @@ def project_address_fold(out,save):
          agx_compile_shader_nir(nir, &key, &compiled->b);
    }
 ''')+state[b:]
+    save(sp,state)
+
+
+def project_fold_gate(out,save):
+    """M2 fold gate (winsys/agx_d3d12_windows.cpp APPLE_AGX_D3D12_FOLD_GATE), diagnostic builds only: every
+    inserted line sits inside #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD, so the standing preprocessed source is
+    unchanged and agx_compile_nir's text is the same in both builds.  In this build a macro routes its
+    agx_win32_compile_address_fold call to agx_win32_fold_gate_compile, which asks agx_win32_fold_gate_mode() (the
+    compiling thread's override: 0 = APPLE_AGX_D3D_ADDRESS_FOLD as in production, 1 = fold off, 2 = fold on) and,
+    under an override, writes measure-d3d12-fold-gate {mode, fold result, binary fnv, bytes, instructions}.
+    """
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    a,b=function(state,'agx_compile_nir')
+    if state[a:b].count('agx_win32_compile_address_fold(nir, &key, &compiled->b, NULL);')!=1:
+        raise RuntimeError('Native lifecycle anchor mismatch: agx_win32_compile_address_fold')
+    sig='\nagx_compile_nir('
+    if state.count(sig)!=1: raise RuntimeError('Native lifecycle anchor mismatch: agx_compile_nir')
+    head=state.rindex('\n\n',0,state.index(sig))+1
+    glue='''#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* agx_d3d12_windows.cpp: this thread's address-fold override and the fold-gate receipt */
+int agx_win32_fold_gate_mode(void);
+void agx_win32_fold_gate_receipt(uint32_t mode, uint32_t result, uint32_t fnv, uint32_t bytes, uint32_t instrs);
+
+static enum agx_win32_address_fold_result
+agx_win32_fold_gate_compile(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *part,
+                            unsigned *rewrites)
+{
+   const int mode = agx_win32_fold_gate_mode();
+   const bool enabled = mode == 1 ? false : mode == 2 ? true : agx_win32_address_fold_enabled();
+   const enum agx_win32_address_fold_result result =
+      agx_win32_compile_address_fold_mode(nir, key, part, rewrites, enabled);
+   if (mode)
+      agx_win32_fold_gate_receipt((uint32_t)mode, (uint32_t)result,
+                                  agx_win32_replace_fnv((const uint8_t *)part->binary, part->info.binary_size),
+                                  part->info.binary_size, part->info.stats.instrs);
+   return result;
+}
+/* agx_compile_nir below: the D3D compute compile takes the override in this build */
+#define agx_win32_compile_address_fold agx_win32_fold_gate_compile
+#endif
+
+'''
+    state=state[:head]+glue+state[head:]
     save(sp,state)
 
 

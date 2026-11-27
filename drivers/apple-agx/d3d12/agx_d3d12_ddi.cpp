@@ -5457,14 +5457,23 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
     }
 #else
     RootViews(root, &pso->root_views);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* M2 fold gate: ours is compiled with the address fold off, whatever the environment */
+    const bool fold_gate = owner && AgxD3d12OwnerFoldGate(pso->cs_tag) != 0u;
+    if (fold_gate) AgxD3d12OwnerFoldGateMode(1);
+#endif
     pso->compiled = owner ? AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->compute)
                           : E_FAIL;
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
-    /* K48 gate mode: the same translation once more, compiled with the replacement (shadow) */
+    if (fold_gate) AgxD3d12OwnerFoldGateMode(0);
+    /* K48 gate mode: the same translation once more, compiled with the replacement (shadow); in the fold gate the
+     * shadow is our own compile with the fold on (a separate compute state: its own compile, no shared variant) */
     if (pso->compiled == S_OK && AgxD3d12OwnerShaderReplaceGate(pso->cs_tag, NULL, 0u)) {
-        AgxD3d12OwnerShaderReplaceForce(1);
+        if (fold_gate) AgxD3d12OwnerFoldGateMode(2);
+        else AgxD3d12OwnerShaderReplaceForce(1);
         const HRESULT shadow = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->shadow);
-        AgxD3d12OwnerShaderReplaceForce(0);
+        if (fold_gate) AgxD3d12OwnerFoldGateMode(0);
+        else AgxD3d12OwnerShaderReplaceForce(0);
         pso->gate_nth = SUCCEEDED(shadow) ? AgxD3d12OwnerShaderReplaceGate(pso->cs_tag, NULL, 0u) : 0u;
     }
 #endif
