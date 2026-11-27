@@ -1587,3 +1587,30 @@ Labels: R = read from source or the EXP2967 evidence, I = inference, U = unknown
 
 Nothing in this rule needs code. The generator reads the bound and margins from the per-machine JSON.
 If an SoC's ADT lacks `gpu-sochot-temp`, the fallback is the rev-1 method (a sustained-load plateau minus 10 K), recorded as I in that row.
+
+## EXP2981 key timeout: an absent reply, not a late one (offline analysis, 2026-11-27)
+
+**Observation (R, `.local/experiments/EXP2981-lev-cpua/evidence/lev/`, run.log + smcmid):**
+- 8-thread block 00:23:45Z–00:33:49Z.
+- One key READ (Tc7z): the IOCTL returned after 2.36 s with `smc-error:0x00`. The logger had stalled 4.4 s just before.
+- Client counters, preload → after the block (read 00:33:53Z, about 114 s after the event):
+  - Commands 9734 → 37627;
+  - Timeouts 0 → 1, = KeyTimeouts 1; the thermal and battery paths had none;
+  - **IdMismatch 0 → 0**;
+  - MboxFull 0;
+  - Notifications, SyslogAcks, IoreportAcks, UnknownMsgs, SentSystem, SweepDiscarded, RingDropped all 0;
+  - IsrCalls 0 (polled).
+- Telemetry is written at least every 6 battery polls (30 s), so the readout covers at least 80 s of commands after the event.
+
+**Reading (R from source + counters):**
+1. **No interrupt or DPC is involved.** The key READ polls the I2A FIFO in the caller's thread at PASSIVE, holding `Ctx->Lock`. A starved thread can only be descheduled past its 500 ms deadline. 0.1.0.20 then drains the FIFO before declaring a timeout, and at 2.36 s it found the FIFO **empty**.
+2. **The reply never came.** A late reply is counted as IdMismatch wherever it arrives: `pump_one` frees a timed-out id and increments `id_mismatch`. It would have arrived during the thousands of later thermal and battery commands, and none did. Compare EXP2967: IdMismatch 1, a late reply, the case (a) fixed.
+3. **Nothing else could fill or steal from the mailbox.** The SMC sent no other traffic at all (every non-reply counter is 0), and every client user serialises on `Ctx->Lock`. So I2A overflow from notifications or syslog is excluded, and so is a reply consumed by another path.
+4. **So neither a longer timeout nor a thread priority boost would have helped.** The command was either lost on delivery or dropped by the SMC firmware; with MboxFull 0, the A2I write found room. Which of the two is U. Either way, it is one absent reply in 28 000 commands during the block.
+5. The 4.4 s user-mode stall explains only the wall-clock length of the IOCTL (the poller was descheduled). It does not explain the missing reply.
+
+**Proposals for the architect (none built; one variable each):**
+- **P1, driver, key and thermal READ:** on a timeout, retry the read once at once with a new id. The old id stays outstanding, as now. Hold off only if the retry also times out. A READ is idempotent; writes are never sent. Counters: Timeouts still counts the absent reply; a new RetryOk counts the recoveries.
+- **P2, telemetry:** count `TimeoutsAbsent` (FIFO empty at the drain and the id never answered) separately from late replies. A verdict then needs no hand analysis.
+- **P3, gate wording (architect's decision):** the gate "Timeouts 0" assumes the SMC never drops a command. With P1, the read-visible gate is "KeyErrors 0, no hold-off rows, IdMismatch 0". Absent replies are then reported with a bound, for example at most 1 per 10 000 commands, instead of failing the run.
+- The caller-thread priority boost stays a latency item, unrelated to this event.
