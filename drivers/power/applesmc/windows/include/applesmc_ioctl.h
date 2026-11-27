@@ -90,7 +90,8 @@ typedef struct _APPLESMC_TELEMETRY {
         unsigned int Outcome;    /* 0 not retried, 1 retry ok, 2 retry failed, 3 is the retry */
         unsigned int A2iBefore, A2iAfter, A2iAtTimeout, I2aAtTimeout; /* CONTROL words */
         unsigned int TxTotal, RxTotal; /* mailbox writes / reads before this send */
-        unsigned int RxSinceSend, IrqSinceSend, LateDrained;
+        unsigned int RxSinceSend, IrqSinceSend;
+        unsigned int LateDrained; /* drain attempts after the deadline; messages = LateDrained - 1 */
     } TimeoutRecords[8];
 } APPLESMC_TELEMETRY;
 

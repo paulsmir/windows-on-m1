@@ -300,7 +300,8 @@ def show(vals):
                   f"outcome={TO_OUTCOME.get(r['Outcome'], r['Outcome'])} tx_written={r['TxWritten']} "
                   f"a2i={r['A2iBefore']:#x}/{r['A2iAfter']:#x}/{r['A2iAtTimeout']:#x} "
                   f"i2a={r['I2aAtTimeout']:#x} tx_total={r['TxTotal']} rx_total={r['RxTotal']} "
-                  f"rx_since={r['RxSinceSend']} irq_since={r['IrqSinceSend']} late={r['LateDrained']} "
+                  f"rx_since={r['RxSinceSend']} irq_since={r['IrqSinceSend']} "
+                  f"late_drained_msgs={max(r['LateDrained'] - 1, 0)} "
                   f"elapsed_us={r['ElapsedUs']}")
         if t.get("Version", 0) >= 11:
             g = retry_gate(t)

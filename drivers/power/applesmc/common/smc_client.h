@@ -77,7 +77,10 @@ struct smc_timeout_record {
     smc_u8 outcome;        /* enum smc_to_outcome */
     smc_u32 a2i_before, a2i_after, a2i_at_timeout, i2a_at_timeout;
     smc_u32 tx_total, rx_total;   /* mailbox writes / reads before this send */
-    smc_u32 rx_since_send, irq_since_send, late_drained;
+    smc_u32 rx_since_send, irq_since_send;
+    smc_u32 late_drained;  /* drain ATTEMPTS after the deadline (0.1.0.21 wire meaning): the last
+                            * one found the FIFO empty or hit the cap, so messages drained after
+                            * the deadline = late_drained - 1; 0 when the send itself timed out */
 };
 
 /* Per battery key: the GET_KEY_INFO answer and why the key is (not) used (telemetry v4). */

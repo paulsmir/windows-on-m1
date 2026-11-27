@@ -891,6 +891,7 @@ static void test_read_retry(void)
     CHECK(r1->msg_type == SMC_MSG_READ_KEY && r1->key_class == 'B');
     CHECK((r1->a2i_at_timeout & SMC_MBOX_EMPTY) && (r1->i2a_at_timeout & SMC_MBOX_EMPTY));
     CHECK(r1->rx_since_send == 0 && r1->irq_since_send == 0 && s.irq == irq0 + 1);
+    CHECK(r1->late_drained == 1); /* drain attempts: one, which found the FIFO empty (0 messages) */
     CHECK(r1->elapsed_us >= c.cmd_timeout_us && r1->tx_total > 0);
     /* the late reply of the first id arrives later: counted, frees the id, never matched */
     sim_push(&s, SMC_ENDPOINT, s.dropped_reply);
