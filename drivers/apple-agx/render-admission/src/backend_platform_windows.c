@@ -11,6 +11,11 @@
 #include "render_ov2.h"
 #include "render_ov5.h"
 #include "render_mailbox_isr.h"
+/* WICDUMP (receipt only, device value Wom1WorkItemDump): render_wic_dump.h */
+#define ADMISSION_WIC_INC(p) ((unsigned int)InterlockedIncrement((volatile LONG *)(p)))
+#define ADMISSION_WIC_STORE(p, v) ((void)InterlockedExchange((volatile LONG *)(p), (LONG)(v)))
+#define ADMISSION_WIC_LOAD(p) ((unsigned int)InterlockedCompareExchange((volatile LONG *)(p), 0, 0))
+#include "render_wic_dump.h"
 
 /* Fault diagnostics: first nonzero transition stores file tag 4 and
  * source line. Consumers retain zero/nonzero semantics; reset clears it. */
@@ -565,6 +570,15 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   volatile LONG FwRestartActive;
   ULONG FwRestartRetainedMask, FwRestartRetainedFlags;
   ULONGLONG FwRestartEpochSeen;
+  /* WICDUMP (receipt only, device value Wom1WorkItemDump, render_wic_dump.h): our TA / 3D work items in the WIC1
+   * record form, armed and read through the APTS escape. Nothing runs while WicArmed = 0; the buffers exist only
+   * between ARM and FREE. WicCurrentPid is the process of the job being published (set before the backend submit
+   * while armed). */
+  BOOLEAN WicSwitch;
+  volatile LONG WicArmed, WicInFlight, WicCurrentPid, WicEscapeBusy;
+  ULONGLONG WicStartQpc, WicQpcFrequency;
+  ADMISSION_WIC_STATE Wic;
+  ADMISSION_WIC_OBJECT WicObjects[APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT];
 } ADMISSION_PLATFORM_RUNTIME;
 
 /* rc90 build-ahead runs in the GPUVA G3 worker only (no SUBMIT receipts,
@@ -4284,6 +4298,87 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
   return APPLE_AGX_BACKEND_TRUE;
 }
 
+/* WICDUMP: one capture per TA / 3D doorbell of the armed process, after PublishRun put the run message in the
+ * channel ring. Bounded copies of firmware objects of the queue-object table only (render_wic_dump.h). */
+static VOID AdmissionWicDoorbell(ADMISSION_PLATFORM_RUNTIME *runtime, APPLE_AGX_BACKEND_U32 Doorbell) {
+  const APPLE_AGX_PLATFORM_TX_CHANNEL_BINDING *binding;
+  const APPLE_AGX_G13_QUEUE_RUNTIME *queue;
+  const unsigned char *message;
+  const APPLE_AGX_BACKEND_U64 *ring;
+  ULONGLONG now, tus;
+  ULONG pipe, channel, write, capacity, index, count = 0u;
+  InterlockedIncrement(&runtime->WicInFlight);
+  if (InterlockedCompareExchange(&runtime->WicArmed, 0, 0) == 0 || runtime->WicQpcFrequency == 0u)
+    goto Out;
+  now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  if (now < runtime->WicStartQpc ||
+      (runtime->Wic.Pid != 0u && (ULONG)InterlockedCompareExchange(&runtime->WicCurrentPid, 0, 0) != runtime->Wic.Pid))
+    goto Out;
+  tus = (now - runtime->WicStartQpc) * 1000000ull / runtime->WicQpcFrequency;
+  AdmissionWicKick(&runtime->Wic, Doorbell, tus);
+  queue = &runtime->Provider.QueueProvider.Runtime;
+  if (Doorbell == APPLE_AGX_PLATFORM_TA_DOORBELL) {
+    pipe = ADMISSION_WIC_PIPE_TA; channel = APPLE_AGX_PLATFORM_TA_CHANNEL_INDEX;
+    binding = &runtime->Provider.Channels.Ta;
+    ring = queue->Config.Ta.RingCpuAddress; capacity = queue->Config.Ta.RingCapacity;
+  } else if (Doorbell == APPLE_AGX_PLATFORM_D3_DOORBELL) {
+    pipe = ADMISSION_WIC_PIPE_3D; channel = APPLE_AGX_PLATFORM_D3_CHANNEL_INDEX;
+    binding = &runtime->Provider.Channels.D3;
+    ring = queue->Config.D3.RingCpuAddress; capacity = queue->Config.D3.RingCapacity;
+  } else {
+    goto Out;
+  }
+  if (binding->StateCpuAddress == NULL || binding->RingCpuAddress == NULL || ring == NULL || capacity == 0u)
+    goto Out;
+  write = *(volatile ULONG *)(binding->StateCpuAddress + APPLE_AGX_PLATFORM_CHANNEL_WRITE_POINTER_OFFSET);
+  if (write >= APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT)
+    goto Out;
+  message = binding->RingCpuAddress +
+      ((write + APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT - 1u) % APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT) *
+          APPLE_AGX_G13_RUN_MESSAGE_SIZE;
+  for (index = 0u; index < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT; ++index) {
+    const APPLE_AGX_EXP208_RELOCATION_OBJECT *object = &runtime->QueueObjects[index];
+    if (object->Data == NULL || object->Size == 0u) continue;
+    runtime->WicObjects[count].GpuVa = object->GpuVa;
+    runtime->WicObjects[count].Data = object->Data;
+    runtime->WicObjects[count].Size = object->Size;
+    runtime->WicObjects[count].Reserved = 0u;
+    ++count;
+  }
+  /* ring numbers mirror the macOS v15 table: channel index + 1 */
+  (void)AdmissionWicCapture(&runtime->Wic, channel + 1u, pipe, message, ring, capacity, runtime->WicObjects, count,
+                            tus);
+  if (ADMISSION_WIC_LOAD(&runtime->Wic.CapturedTa) >= runtime->Wic.MaxTa &&
+      ADMISSION_WIC_LOAD(&runtime->Wic.Captured3d) >= runtime->Wic.Max3d)
+    InterlockedExchange(&runtime->WicArmed, 0);   /* DONE: both limits reached */
+Out:
+  InterlockedDecrement(&runtime->WicInFlight);
+}
+
+/* WICDUMP: disarm, wait for in-flight captures, free the buffers (PASSIVE). */
+static VOID AdmissionWicFree(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  LARGE_INTEGER delay;
+  ULONG spins = 0u;
+  InterlockedExchange(&runtime->WicArmed, 0);
+  delay.QuadPart = -10000LL;   /* 1 ms */
+  while (InterlockedCompareExchange(&runtime->WicInFlight, 0, 0) != 0 && spins++ < 5000u)
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+  if (runtime->Wic.Buffer) ExFreePoolWithTag(runtime->Wic.Buffer, ADMISSION_PLATFORM_TAG);
+  if (runtime->Wic.SlotUsed) ExFreePoolWithTag(runtime->Wic.SlotUsed, ADMISSION_PLATFORM_TAG);
+  if (runtime->Wic.Kicks) ExFreePoolWithTag(runtime->Wic.Kicks, ADMISSION_PLATFORM_TAG);
+  RtlZeroMemory(&runtime->Wic, sizeof(runtime->Wic));
+}
+
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* WICDUMP: the process of the job about to be published (armed only). */
+static VOID AdmissionWicNotePid(ADMISSION_PLATFORM_RUNTIME *runtime, const ADMISSION_RENDER_CONTEXT *context) {
+  ULONG pid = 0u;
+  if (context != NULL && context->GpuvaG3Process != NULL)
+    pid = (ULONG)((const ADMISSION_G3_PROCESS *)context->GpuvaG3Process)->OsProcessId;
+  InterlockedExchange(&runtime->WicCurrentPid, (LONG)pid);
+}
+#endif
+
 static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
     void *Context, APPLE_AGX_BACKEND_U32 Doorbell) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context;
@@ -4299,6 +4394,8 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
        Doorbell != APPLE_AGX_PLATFORM_COMPUTE_DOORBELL &&
        Doorbell != APPLE_AGX_DEVICE_CONTROL_DOORBELL_CHANNEL))
     return APPLE_AGX_BACKEND_FALSE;
+  if (InterlockedCompareExchange(&runtime->WicArmed, 0, 0) != 0)
+    AdmissionWicDoorbell(runtime, Doorbell);
   message = AppleAgxRtkitDoorbell(Doorbell);
   deadline = AdmissionPlatformNowMs() + J313_AGX_G2_INITDATA_TIMEOUT_MS;
   if (runtime->SubmitBracket && Doorbell != APPLE_AGX_DEVICE_CONTROL_DOORBELL_CHANNEL &&
@@ -6654,6 +6751,120 @@ static NTSTATUS AdmissionGpuCompletionEscape(
   return STATUS_SUCCESS;
 }
 
+/* WICDUMP escape (receipt only; render_wic_dump.h ADMISSION_WIC_QUERY). PASSIVE. The device value is re-read at
+ * every call, so the kit sets or deletes Wom1WorkItemDump without a device restart. */
+static BOOLEAN AdmissionPlatformSwitchEnabled(ADMISSION_CONTEXT *Context, PCWSTR ValueName);
+C_ASSERT(sizeof(ADMISSION_WIC_QUERY) != sizeof(ADMISSION_GPU_COMPLETION_QUERY));
+C_ASSERT(sizeof(ADMISSION_WIC_QUERY) != sizeof(ADMISSION_GPU_TIMESTAMP_QUERY));
+static NTSTATUS AdmissionWicEscape(ADMISSION_CONTEXT *context, const DXGKARG_ESCAPE *args) {
+  ADMISSION_WIC_QUERY *query;
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  NTSTATUS status = STATUS_SUCCESS;
+  ULONG i;
+  if (!context || !args || !args->pPrivateDriverData || args->PrivateDriverDataSize != sizeof(*query) ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return STATUS_INVALID_PARAMETER;
+  query = (ADMISSION_WIC_QUERY *)args->pPrivateDriverData;
+  if (query->Magic != ADMISSION_GPU_TIMESTAMP_QUERY_MAGIC || query->Version != ADMISSION_WIC_QUERY_VERSION ||
+      query->Bytes != sizeof(*query))
+    return STATUS_INVALID_PARAMETER;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)context->PlatformRuntime;
+  if (!runtime) return STATUS_DEVICE_NOT_READY;
+  runtime->WicSwitch = AdmissionPlatformSwitchEnabled(context, L"Wom1WorkItemDump");
+  if (!runtime->WicSwitch && runtime->Wic.Buffer == NULL) {
+    query->Status = ADMISSION_WIC_STATUS_SWITCH_ABSENT;
+    return STATUS_SUCCESS;
+  }
+  if (InterlockedCompareExchange(&runtime->WicEscapeBusy, 1, 0) != 0) return STATUS_DEVICE_BUSY;
+  switch (query->Command) {
+  case ADMISSION_WIC_CMD_ARM: {
+    LARGE_INTEGER freq, now;
+    ULONG slots;
+    if (runtime->Wic.Buffer != NULL || query->MaxTa == 0u || query->Max3d == 0u ||
+        query->MaxTa > ADMISSION_WIC_MAX_SLOTS / 2u || query->Max3d > ADMISSION_WIC_MAX_SLOTS / 2u ||
+        query->ArmDelayMs > 600000u) {
+      status = runtime->Wic.Buffer != NULL ? STATUS_DEVICE_BUSY : STATUS_INVALID_PARAMETER;
+      break;
+    }
+    slots = query->MaxTa + query->Max3d;
+    RtlZeroMemory(&runtime->Wic, sizeof(runtime->Wic));
+    runtime->Wic.Buffer = (unsigned char *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        (SIZE_T)slots * ADMISSION_WIC_SLOT_BYTES, ADMISSION_PLATFORM_TAG);
+    runtime->Wic.SlotUsed = (unsigned int *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        (SIZE_T)slots * sizeof(unsigned int), ADMISSION_PLATFORM_TAG);
+    runtime->Wic.Kicks = (ADMISSION_WIC_KICK *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        (SIZE_T)ADMISSION_WIC_KICK_CAPACITY * sizeof(ADMISSION_WIC_KICK), ADMISSION_PLATFORM_TAG);
+    if (!runtime->Wic.Buffer || !runtime->Wic.SlotUsed || !runtime->Wic.Kicks) {
+      AdmissionWicFree(runtime);
+      status = STATUS_INSUFFICIENT_RESOURCES;
+      break;
+    }
+    runtime->Wic.Slots = slots;
+    runtime->Wic.MaxTa = query->MaxTa;
+    runtime->Wic.Max3d = query->Max3d;
+    runtime->Wic.Pid = query->Pid;
+    now = KeQueryPerformanceCounter(&freq);
+    runtime->WicQpcFrequency = (ULONGLONG)freq.QuadPart;
+    runtime->WicStartQpc = (ULONGLONG)now.QuadPart +
+        (ULONGLONG)query->ArmDelayMs * (ULONGLONG)freq.QuadPart / 1000u;
+    InterlockedExchange(&runtime->WicCurrentPid, 0);
+    InterlockedExchange(&runtime->WicArmed, 1);
+    break;
+  }
+  case ADMISSION_WIC_CMD_READ_SLOT:
+    query->Count = AdmissionWicReadSlot(&runtime->Wic, query->Index, query->Data, ADMISSION_WIC_QUERY_DATA);
+    break;
+  case ADMISSION_WIC_CMD_READ_KICKS: {
+    const ULONG total = ADMISSION_WIC_LOAD(&runtime->Wic.KickCount);
+    const ULONG have = total < ADMISSION_WIC_KICK_CAPACITY ? total : ADMISSION_WIC_KICK_CAPACITY;
+    ULONG n = 0u;
+    if (runtime->Wic.Kicks != NULL && query->Index < have) {
+      n = have - query->Index;
+      if (n > ADMISSION_WIC_QUERY_DATA / sizeof(ADMISSION_WIC_KICK)) n = ADMISSION_WIC_QUERY_DATA / sizeof(ADMISSION_WIC_KICK);
+      RtlCopyMemory(query->Data, &runtime->Wic.Kicks[query->Index], n * sizeof(ADMISSION_WIC_KICK));
+    }
+    query->Count = n;
+    break;
+  }
+  case ADMISSION_WIC_CMD_FREE:
+    AdmissionWicFree(runtime);
+    break;
+  case ADMISSION_WIC_CMD_STATUS:
+    break;
+  default:
+    status = STATUS_INVALID_PARAMETER;
+    break;
+  }
+  query->Status = runtime->Wic.Buffer == NULL ? ADMISSION_WIC_STATUS_OFF :
+      InterlockedCompareExchange(&runtime->WicArmed, 0, 0) != 0 ? ADMISSION_WIC_STATUS_ARMED : ADMISSION_WIC_STATUS_DONE;
+  query->Slots = runtime->Wic.Slots;
+  query->NextSlot = ADMISSION_WIC_LOAD(&runtime->Wic.NextSlot);
+  query->CapturedTa = ADMISSION_WIC_LOAD(&runtime->Wic.CapturedTa);
+  query->Captured3d = ADMISSION_WIC_LOAD(&runtime->Wic.Captured3d);
+  query->Drops = ADMISSION_WIC_LOAD(&runtime->Wic.Drops);
+  query->Skipped = ADMISSION_WIC_LOAD(&runtime->Wic.Skipped);
+  query->Misses = ADMISSION_WIC_LOAD(&runtime->Wic.Misses);
+  query->KickCount = ADMISSION_WIC_LOAD(&runtime->Wic.KickCount);
+  query->KickDrops = ADMISSION_WIC_LOAD(&runtime->Wic.KickDrops);
+  query->TaDoorbell = APPLE_AGX_PLATFORM_TA_DOORBELL;
+  query->D3Doorbell = APPLE_AGX_PLATFORM_D3_DOORBELL;
+  query->ComputeDoorbell = APPLE_AGX_PLATFORM_COMPUTE_DOORBELL;
+  query->TaRing = APPLE_AGX_PLATFORM_TA_CHANNEL_INDEX + 1u;
+  query->D3Ring = APPLE_AGX_PLATFORM_D3_CHANNEL_INDEX + 1u;
+  query->SlotBytes = ADMISSION_WIC_SLOT_BYTES;
+  query->QpcFrequency = runtime->WicQpcFrequency;
+  query->VaLow = ~0ull;
+  query->VaHigh = 0u;
+  for (i = 0u; i < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT; ++i) {
+    const APPLE_AGX_EXP208_RELOCATION_OBJECT *object = &runtime->QueueObjects[i];
+    if (object->Data == NULL || object->Size == 0u) continue;
+    if (object->GpuVa < query->VaLow) query->VaLow = object->GpuVa;
+    if (object->GpuVa + object->Size - 1u > query->VaHigh) query->VaHigh = object->GpuVa + object->Size - 1u;
+  }
+  InterlockedExchange(&runtime->WicEscapeBusy, 0);
+  return status;
+}
+
 /* GPU timestamps: the caller's completed job's firmware start/end. */
 _Use_decl_annotations_ NTSTATUS AdmissionPlatformGpuTimestampEscape(
     ADMISSION_CONTEXT *Context, const DXGKARG_ESCAPE *Args) {
@@ -6665,6 +6876,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformGpuTimestampEscape(
   int found;
   if (Args && Args->PrivateDriverDataSize == sizeof(ADMISSION_GPU_COMPLETION_QUERY))
     return AdmissionGpuCompletionEscape(Context, Args);
+  if (Args && Args->PrivateDriverDataSize == sizeof(ADMISSION_WIC_QUERY))
+    return AdmissionWicEscape(Context, Args);
   if (Context == NULL || Args == NULL || Args->pPrivateDriverData == NULL ||
       Args->PrivateDriverDataSize != sizeof(query))
     return STATUS_INVALID_PARAMETER;
@@ -7673,6 +7886,8 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   AdmissionJobTimingMarkWindows(runtime, next, AdmissionJobPhaseBackendBefore);
   stageSequence = image->Sequence;
   stageDynamic = image->Dynamic;
+  if (InterlockedCompareExchange(&runtime->WicArmed, 0, 0) != 0)
+    AdmissionWicNotePid(runtime, context);
   result = AppleAgxBackendRuntimeSubmitSuccessor(&runtime->Backend, &submission);
   AdmissionRcSampleWindows(runtime, result == AppleAgxBackendRuntimeResultOk ?
       ADMISSION_RC_SUBMITTED : ADMISSION_RC_FAILED, 0u, (ULONG)result);
@@ -8082,6 +8297,8 @@ AdoptedJob:
   AdmissionJobTimingMarkWindows(runtime, description.Fence,
       AdmissionJobPhaseBackendBefore);
   AdmissionJobTimingCpuWindows(runtime, description.Fence, FALSE);
+  if (InterlockedCompareExchange(&runtime->WicArmed, 0, 0) != 0)
+    AdmissionWicNotePid(runtime, (const ADMISSION_RENDER_CONTEXT *)(ULONG_PTR)description.ContextToken);
 #endif
   result = AppleAgxBackendRuntimeSubmit(&runtime->Backend, &submission);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
@@ -9597,6 +9814,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
       AdmissionPlatformSwitchEnabled(Context, L"Wom1GpuFaultInfoRead");
   runtime->PreludeTimestampsOff =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1PreludeTimestampsOff");
+  runtime->WicSwitch =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1WorkItemDump");
   runtime->TaStartTimestamps =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1TaStartTimestamps");
   runtime->BuildDirectReads =
@@ -9987,6 +10206,7 @@ Fail:
 #endif
     if(!NT_SUCCESS(cleanup)) return STATUS_DEVICE_BUSY;
   }
+  AdmissionWicFree(runtime);
   Context->PlatformRuntime = NULL;
   ExFreePoolWithTag(runtime, ADMISSION_PLATFORM_TAG);
   return status;
@@ -10013,6 +10233,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStop(
     (void)ExSetTimerResolution(0u, FALSE);
     runtime->TimerResolutionRaised = FALSE;
   }
+  AdmissionWicFree(runtime);
   Context->PlatformRuntime = NULL;
   ExFreePoolWithTag(runtime, ADMISSION_PLATFORM_TAG);
   return STATUS_SUCCESS;

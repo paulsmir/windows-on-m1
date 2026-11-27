@@ -1,0 +1,252 @@
+#ifndef APPLE_AGX_RENDER_WIC_DUMP_H
+#define APPLE_AGX_RENDER_WIC_DUMP_H
+/*
+ * WICDUMP (architect 2026-11-27, GPU line WIC-OURS-DUMP-PLAN.md): receipt-only capture of our own TA / 3D work items
+ * in the WIC1 record format of the macOS 15.7.8 path-B capture (trace_macos15_workitems.py), so one decoder
+ * (tools/agx_wic15.py) reads both sides.
+ *
+ * Portable and host-testable: no WDK types. The includer provides three atomics before including this header:
+ *   ADMISSION_WIC_INC(p)        atomically ++*p (unsigned int *), returns the NEW value
+ *   ADMISSION_WIC_STORE(p, v)   release store of v to *p (unsigned int *)
+ *   ADMISSION_WIC_LOAD(p)       acquire load of *p
+ *
+ * Contract:
+ * - Nothing here runs unless the platform armed the state (device value Wom1WorkItemDump + an ARM escape). The
+ *   platform calls AdmissionWicCapture from the pipe doorbell, after the run message is in the channel ring; it never
+ *   allocates (the platform allocates Buffer / SlotUsed / Kicks at ARM and frees them at FREE).
+ * - Copies are bounded: one MSG (the 0x30 G13 run message), at most ADMISSION_WIC_WI_PER_MSG work items of at most
+ *   ADMISSION_WIC_WI_BYTES each, at most ADMISSION_WIC_SUB_MAX pointees of at most ADMISSION_WIC_SUB_BYTES each.
+ *   Only memory inside the caller's firmware-object table (the render template's queue objects) is ever read; a
+ *   pointer outside it stays a value inside the copied item and is never dereferenced.
+ * - A capture that finds no free slot is a counted drop; capture never waits.
+ * - Records: <4sHHIQQI kind, ring, flags, item, t_us, va, len> + payload, the WIC1 record header of the macOS capture.
+ */
+
+#if !defined(ADMISSION_WIC_INC) || !defined(ADMISSION_WIC_STORE) || !defined(ADMISSION_WIC_LOAD)
+#error "define ADMISSION_WIC_INC / ADMISSION_WIC_STORE / ADMISSION_WIC_LOAD before including render_wic_dump.h"
+#endif
+
+#define ADMISSION_WIC_VERSION 1u
+#define ADMISSION_WIC_REC_BYTES 32u
+#define ADMISSION_WIC_MSG_BYTES 0x30u
+#define ADMISSION_WIC_WI_BYTES 0x1000u
+#define ADMISSION_WIC_WI_PER_MSG 2u
+#define ADMISSION_WIC_SUB_BYTES 0x200u
+#define ADMISSION_WIC_SUB_MAX 24u
+/* worst case: MSG + 2 WI + 24 SUB, each with its record header (MISS headers replace WI ones) */
+#define ADMISSION_WIC_SLOT_BYTES 0x5400u
+#define ADMISSION_WIC_MAX_SLOTS 384u
+#define ADMISSION_WIC_KICK_CAPACITY 8192u
+
+#define ADMISSION_WIC_PIPE_TA 0u
+#define ADMISSION_WIC_PIPE_3D 1u
+
+typedef struct _ADMISSION_WIC_OBJECT {
+  unsigned long long GpuVa;
+  const void *Data;
+  unsigned int Size, Reserved;
+} ADMISSION_WIC_OBJECT;
+
+typedef struct _ADMISSION_WIC_KICK {
+  unsigned int TUs;
+  unsigned int Kick;
+} ADMISSION_WIC_KICK;
+
+typedef struct _ADMISSION_WIC_STATE {
+  /* set at ARM, before the platform marks the state armed */
+  unsigned int Slots, MaxTa, Max3d, Pid;
+  unsigned char *Buffer;          /* Slots * ADMISSION_WIC_SLOT_BYTES */
+  unsigned int *SlotUsed;         /* Slots; 0 = not committed, else bytes used (release-stored) */
+  ADMISSION_WIC_KICK *Kicks;      /* ADMISSION_WIC_KICK_CAPACITY */
+  /* capture-side counters (atomic) */
+  unsigned int NextSlot, CapturedTa, Captured3d, Drops, Skipped, KickCount, KickDrops, Misses;
+  /* per pipe: the previous message head, to know how many work items a publish added */
+  unsigned int PrevHead[2], PrevValid[2];
+} ADMISSION_WIC_STATE;
+
+/*
+ * Escape (receipt only): rides the "APTS" GPU-timestamp magic and is told apart by its size (the platform's
+ * AdmissionPlatformGpuTimestampEscape dispatches on PrivateDriverDataSize; the size differs from the timestamp and
+ * completion queries). Every command needs the device value Wom1WorkItemDump = 1 (else Status = SWITCH_ABSENT).
+ *   STATUS      counters only
+ *   ARM         Pid (0 = any process), ArmDelayMs, MaxTa, Max3d (each <= ADMISSION_WIC_MAX_SLOTS / 2): allocates the
+ *               slot buffer and the kick ring, then arms; refused while a buffer is held
+ *   READ_SLOT   Index -> Count bytes of that committed slot in Data (0 = not committed)
+ *   READ_KICKS  Index (first kick) -> Count kicks (ADMISSION_WIC_KICK, 8 bytes each) in Data
+ *   FREE        disarms, waits for in-flight captures, frees everything
+ * Status: 0 OFF (no buffer), 1 ARMED (waiting for the delay or capturing), 2 DONE (both limits reached, disarmed,
+ * buffer held), 3 SWITCH_ABSENT.
+ */
+#define ADMISSION_WIC_QUERY_VERSION 1u
+#define ADMISSION_WIC_QUERY_DATA ADMISSION_WIC_SLOT_BYTES
+#define ADMISSION_WIC_CMD_STATUS 0u
+#define ADMISSION_WIC_CMD_ARM 1u
+#define ADMISSION_WIC_CMD_READ_SLOT 2u
+#define ADMISSION_WIC_CMD_READ_KICKS 3u
+#define ADMISSION_WIC_CMD_FREE 4u
+#define ADMISSION_WIC_STATUS_OFF 0u
+#define ADMISSION_WIC_STATUS_ARMED 1u
+#define ADMISSION_WIC_STATUS_DONE 2u
+#define ADMISSION_WIC_STATUS_SWITCH_ABSENT 3u
+typedef struct _ADMISSION_WIC_QUERY {
+  unsigned int Magic, Version, Bytes, Command;
+  unsigned int Pid, ArmDelayMs, MaxTa, Max3d;
+  unsigned int Index, Count, Status, Slots;
+  unsigned int NextSlot, CapturedTa, Captured3d, Drops;
+  unsigned int Skipped, Misses, KickCount, KickDrops;
+  unsigned int TaDoorbell, D3Doorbell, ComputeDoorbell, SlotBytes;
+  unsigned int TaRing, D3Ring, Reserved[2];
+  unsigned long long QpcFrequency, VaLow, VaHigh, Reserved2;
+  unsigned char Data[ADMISSION_WIC_QUERY_DATA];
+} ADMISSION_WIC_QUERY;
+
+static unsigned int AdmissionWicGetU32(const unsigned char *p) {
+  return (unsigned int)p[0] | (unsigned int)p[1] << 8 | (unsigned int)p[2] << 16 | (unsigned int)p[3] << 24;
+}
+static unsigned long long AdmissionWicGetU64(const unsigned char *p) {
+  return (unsigned long long)AdmissionWicGetU32(p) | (unsigned long long)AdmissionWicGetU32(p + 4) << 32;
+}
+static void AdmissionWicPutU16(unsigned char *p, unsigned int v) {
+  p[0] = (unsigned char)(v & 0xffu);
+  p[1] = (unsigned char)((v >> 8) & 0xffu);
+}
+static void AdmissionWicPutU32(unsigned char *p, unsigned int v) {
+  AdmissionWicPutU16(p, v & 0xffffu);
+  AdmissionWicPutU16(p + 2, v >> 16);
+}
+static void AdmissionWicPutU64(unsigned char *p, unsigned long long v) {
+  AdmissionWicPutU32(p, (unsigned int)(v & 0xffffffffu));
+  AdmissionWicPutU32(p + 4, (unsigned int)(v >> 32));
+}
+static void AdmissionWicCopy(unsigned char *d, const unsigned char *s, unsigned int n) {
+  unsigned int i;
+  for (i = 0u; i < n; ++i) d[i] = s[i];
+}
+
+/* the object containing Va, or 0; *Offset = Va - object start */
+static const ADMISSION_WIC_OBJECT *AdmissionWicFind(const ADMISSION_WIC_OBJECT *Objects, unsigned int Count,
+    unsigned long long Va, unsigned int *Offset) {
+  unsigned int i;
+  for (i = 0u; i < Count; ++i) {
+    const ADMISSION_WIC_OBJECT *o = &Objects[i];
+    if (o->Data != 0 && o->Size != 0u && Va >= o->GpuVa && Va - o->GpuVa < (unsigned long long)o->Size) {
+      *Offset = (unsigned int)(Va - o->GpuVa);
+      return o;
+    }
+  }
+  return 0;
+}
+
+/* append one record; returns the new used count (the slot bound guarantees space) */
+static unsigned int AdmissionWicRecord(unsigned char *Slot, unsigned int Used, const char *Kind, unsigned int Ring,
+    unsigned int Flags, unsigned int Item, unsigned long long TUs, unsigned long long Va, const unsigned char *Data,
+    unsigned int Bytes) {
+  unsigned char *h = Slot + Used;
+  unsigned int i;
+  for (i = 0u; i < 4u; ++i) h[i] = (unsigned char)Kind[i];
+  AdmissionWicPutU16(h + 4, Ring);
+  AdmissionWicPutU16(h + 6, Flags);
+  AdmissionWicPutU32(h + 8, Item);
+  AdmissionWicPutU64(h + 12, TUs);
+  AdmissionWicPutU64(h + 20, Va);
+  AdmissionWicPutU32(h + 28, Bytes);
+  if (Bytes) AdmissionWicCopy(h + ADMISSION_WIC_REC_BYTES, Data, Bytes);
+  return Used + ADMISSION_WIC_REC_BYTES + Bytes;
+}
+
+/*
+ * Capture one TA (Pipe 0) or 3D (Pipe 1) publish. Message = the 0x30 run message just written to the channel ring
+ * (cmdqueue VA @+4, new head @+12); WorkRing = the queue's GPUWorkQueue.RB (u64 work-item VAs, Capacity entries).
+ * Returns 1 captured, 0 skipped (this pipe's limit reached or bad input), -1 dropped (no slot).
+ */
+static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsigned int Pipe,
+    const unsigned char *Message, const unsigned long long *WorkRing, unsigned int Capacity,
+    const ADMISSION_WIC_OBJECT *Objects, unsigned int ObjectCount, unsigned long long TUs) {
+  unsigned int slot, used = 0u, head, count, k, subs = 0u, seen = 0u;
+  unsigned long long seenVa[ADMISSION_WIC_SUB_MAX];
+  unsigned char *d;
+  unsigned int *captured;
+  unsigned int limit;
+  if (!S || !S->Buffer || !S->SlotUsed || !Message || !WorkRing || !Capacity || Pipe > 1u) return 0;
+  captured = Pipe == ADMISSION_WIC_PIPE_TA ? &S->CapturedTa : &S->Captured3d;
+  limit = Pipe == ADMISSION_WIC_PIPE_TA ? S->MaxTa : S->Max3d;
+  head = AdmissionWicGetU32(Message + 12) % Capacity;
+  /* how many ring entries this publish added (at most WI_PER_MSG); tracked even when not captured */
+  count = S->PrevValid[Pipe] ? (head + Capacity - S->PrevHead[Pipe]) % Capacity : 1u;
+  if (count == 0u) count = 1u;
+  if (count > ADMISSION_WIC_WI_PER_MSG) count = ADMISSION_WIC_WI_PER_MSG;
+  S->PrevHead[Pipe] = head;
+  S->PrevValid[Pipe] = 1u;
+  if (ADMISSION_WIC_LOAD(captured) >= limit) {
+    (void)ADMISSION_WIC_INC(&S->Skipped);
+    return 0;
+  }
+  slot = ADMISSION_WIC_INC(&S->NextSlot) - 1u;
+  if (slot >= S->Slots) {
+    (void)ADMISSION_WIC_INC(&S->Drops);
+    return -1;
+  }
+  d = S->Buffer + (unsigned long long)slot * ADMISSION_WIC_SLOT_BYTES;
+  used = AdmissionWicRecord(d, used, "MSG ", Ring, Pipe, slot, TUs, AdmissionWicGetU64(Message + 4), Message,
+                            ADMISSION_WIC_MSG_BYTES);
+  for (k = 0u; k < count; ++k) {
+    const unsigned long long va = WorkRing[(head + Capacity - count + k) % Capacity];
+    unsigned int off = 0u, n, w;
+    const ADMISSION_WIC_OBJECT *o = AdmissionWicFind(Objects, ObjectCount, va, &off);
+    const unsigned char *wi;
+    if (!o) {
+      used = AdmissionWicRecord(d, used, "MISS", Ring, Pipe, slot, TUs, va, 0, 0u);
+      (void)ADMISSION_WIC_INC(&S->Misses);
+      continue;
+    }
+    n = o->Size - off;
+    if (n > ADMISSION_WIC_WI_BYTES) n = ADMISSION_WIC_WI_BYTES;
+    wi = (const unsigned char *)o->Data + off;
+    used = AdmissionWicRecord(d, used, "WI  ", Ring, Pipe, slot, TUs, va, wi, n);
+    /* one level of pointees, firmware objects only, de-duplicated per item */
+    for (w = 0u; w + 8u <= n && subs < ADMISSION_WIC_SUB_MAX; w += 8u) {
+      const unsigned long long p = AdmissionWicGetU64(wi + w);
+      unsigned int poff = 0u, m, j, dup = 0u;
+      const ADMISSION_WIC_OBJECT *po;
+      if (p == 0u || p == va) continue;
+      po = AdmissionWicFind(Objects, ObjectCount, p, &poff);
+      if (!po) continue;
+      for (j = 0u; j < seen; ++j) dup |= seenVa[j] == p ? 1u : 0u;
+      if (dup) continue;
+      seenVa[seen++] = p;
+      m = po->Size - poff;
+      if (m > ADMISSION_WIC_SUB_BYTES) m = ADMISSION_WIC_SUB_BYTES;
+      used = AdmissionWicRecord(d, used, "SUB ", Ring, Pipe, slot, TUs, p, (const unsigned char *)po->Data + poff, m);
+      ++subs;
+    }
+  }
+  (void)ADMISSION_WIC_INC(captured);
+  ADMISSION_WIC_STORE(&S->SlotUsed[slot], used);
+  return 1;
+}
+
+/* every pipe doorbell while armed: (t_us, doorbell); bounded, counted when full */
+static void AdmissionWicKick(ADMISSION_WIC_STATE *S, unsigned int Kick, unsigned long long TUs) {
+  unsigned int i;
+  if (!S || !S->Kicks) return;
+  i = ADMISSION_WIC_INC(&S->KickCount) - 1u;
+  if (i >= ADMISSION_WIC_KICK_CAPACITY) {
+    (void)ADMISSION_WIC_INC(&S->KickDrops);
+    return;
+  }
+  S->Kicks[i].TUs = (unsigned int)(TUs & 0xffffffffu);
+  S->Kicks[i].Kick = Kick;
+}
+
+/* bytes of a committed slot (0 if not committed or too large for Out) */
+static unsigned int AdmissionWicReadSlot(ADMISSION_WIC_STATE *S, unsigned int Index, unsigned char *Out,
+    unsigned int OutBytes) {
+  unsigned int used;
+  if (!S || !S->Buffer || !S->SlotUsed || Index >= S->Slots) return 0u;
+  used = ADMISSION_WIC_LOAD(&S->SlotUsed[Index]);
+  if (!used || used > OutBytes || used > ADMISSION_WIC_SLOT_BYTES) return 0u;
+  AdmissionWicCopy(Out, S->Buffer + (unsigned long long)Index * ADMISSION_WIC_SLOT_BYTES, used);
+  return used;
+}
+
+#endif

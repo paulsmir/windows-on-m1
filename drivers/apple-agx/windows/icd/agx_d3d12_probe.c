@@ -10143,6 +10143,8 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+#include "agx_d3d12_probe_wicdump.h"
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
@@ -10153,6 +10155,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"MEMBWLONG", mem_bw_long},
     {"MEMBWATOM", mem_bw_atom},
     {"CLKTWIN", clk_twin},
+    {"WICDUMP", wicdump},
     {"MPOKMT", mpo_kmt},
     {"Q3PC", q3_pc}, {"Q3CP", q3_cp},
     {"Q3CR", q3_cr}, {"Q3RC", q3_rc_pair}, {"Q3RCR", q3_rcr}, {"Q3RR", q3_rr},
