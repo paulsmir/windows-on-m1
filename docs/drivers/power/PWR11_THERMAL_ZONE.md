@@ -1688,3 +1688,35 @@ A bounded quarantine (e.g. free a timed-out id after N later successful commands
 - Nothing in 0.1.0.21 is J313-specific. The mailbox CONTROL bits are the ASC layout used by the SMC on M1 and later SoCs (m1n1 `asc.c`, Linux `mailbox.c` ASC variant); the separate "m3" mailbox variant in Linux uses other offsets and would be mapped by the platform layer if an SoC used it for the SMC (U, M4 Pro: check its ADT `compatible`).
 - The retry and the records live in `common/`.
 - The record keeps no key names: class only.
+
+## Arm A (EXP2981, TZ0003 inert zones, IRQ01): outcome against rules (a)/(b)/(c) (offline, 2026-11-27)
+
+**Data (R; `.local/experiments/EXP2981-lev-cpua/evidence/lev/`: smc-log.csv, typeperf.csv, cppc-ts.log, run.log):**
+
+| Block (600 s) | Throughput | CPU4 MHz (typeperf) | TCMz max / steady* | time TCMz > 108 / 110 / 111 | Te3z max / steady | Te3x steady | Tp4x steady | any z ≥ 111 |
+|---|---|---|---|---|---|---|---|---|
+| all8 (8 threads, 0xFF) | 4993 MB/s | **600** (344 of 393 samples) | 75.7 / 70.4 | 0 / 0 / 0 s | 71.0 / 69.1 | 49.1 | 53.2 | 0 s |
+| P-only (4 threads, 0xF0) | 7766 MB/s | 2988 (every sample) | **113.2 / 109.8** | 237 / 154 / 86 s | 102.0 / 99.1 | 79.1 | 92.7 | 87 s |
+
+\*steady = mean of the last 300 s. %Passive Limit was 100 throughout, %Performance Limit 100 and Performance Limit Flags 0 in both blocks. TB0T max 36.2.
+
+**all8 is not a thermal case (R; cause U):**
+- The P cluster sat at 600 MHz for the whole 8-thread block.
+- The hypervisor CPPC log shows `P ... ps=1` and no E-cluster writes (`E wr=0 want=0..0`), against `ps=12` in the P-only block.
+- So all8 delivered less throughput than P-only and stayed cool. This is a CPPC/scheduling observation, not a thermal one. It belongs to the CPPC owner and is reported, not analysed here.
+
+**Rules applied to the P-only block:**
+- **(a) zones inert** (TCMz < 110 and Te3z < 108): **not met for TZCP.** TCMz settles at 109.8 and is above 110 for 154 s of 600. **Met for TZCE:** Te3z max 102.0, 6 K under 108.
+- **(b) the firmware clamps first** (a z key over 111 and an unexplained frequency fall): **not met.** z keys exceed 111 for 87 s while CPU4 stays at 2988 MHz in every sample. No CPU clamp is visible at 113 °C. So SOCHOT 111 does not act on the CPU frequency here (I: it is the GPU's SOCHOT, `sgx gpu-sochot-temp`).
+- **(c) the zone costs CPU score with no firmware clamp:** decided by the T1 arm. Arm A now supplies the "no clamp" half.
+
+**What that means (I):**
+- **TZCP 110 will engage on sustained P-only load.** Its trip sits at the steady state of an unthrottled P cluster at this ambient (109.8). The T1 arm is the deciding run.
+  - If it costs more than 2 % of the P-only score: rule (c) raises TZCP toward 111. Given no clamp at 113, the next rule decision would be whether 111 is still a protection bound for the CPU at all.
+  - If it costs ≤ 2 %: TZCP stays at 110.
+- **TZCE (Te3z 108) never engaged:** 6 K of margin on P-only, 37 K on all8 (where the P cluster was at 600 MHz).
+- **Te3x against E/P load:**
+  - With the E cores idle and the P cores loaded, Te3x reached 79.1.
+  - With the E cores fully loaded and the P cores at 600 MHz, it reached 49.1.
+  - So the Te3 heat comes from the P cluster. That supports T1's `_PSL` (TZCE → P cluster) and does not support T1E (TZCE → E cluster).
+  - Caveat: all8 did not load the P cluster, so a mixed-load slope is still unmeasured.
