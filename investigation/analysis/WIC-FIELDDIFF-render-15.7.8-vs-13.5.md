@@ -199,3 +199,15 @@ Target: the ~0.9 ms render residual in GM HD, 0.37 ms of it TA (ROW1-REPORT-2 se
 - **Capture change for a real compute diff** (m1n1 line, one variable against the a2 safe preset): WIC_RINGS=9 only, WIC_N=40, everything else unchanged.
   - WIC_SUB_BYTES stays 0x200, so the FinalizeCompute body stays cut. A full microsequence needs 0x400, a separate later variable.
   - Why ring 9 stopped at one item in a1 (53931 compute doorbells in 120 s) is for the m1n1 line to read from its WIC ITEM lines.
+
+## Note 2026-11-27: WIC item order is void (m1n1 v15 parse paired some rings with the wrong write-pointer cells)
+- **Item order and "newest item" are void.** Captured ring-7/8 items are real, but not the newest and not in order.
+- **What still stands:**
+  - Every field value in the render and compute diffs. They come from item content grouped by scene key (TA x_max/y_max, 3D tile_count), never from item order.
+  - The job-structure section and its price (77aed0079). They use only the KSEQ doorbell timestamps: frame bursts, the `c×8 T c×3 T c T T c T` order, TA 0.159 ms after the compute doorbell before it, and no 0x09 doorbell. 0x0a = group-2 compute holds by the doorbell encoding (pipe | group << 2), as the m1n1 line now confirms.
+- **Downgraded from R to I:** "the 2880x1800 pass is occasional (4/40 in a2, 1/64 in a1)" and the per-kind shares of the sampled 3D items.
+  - Those are sample proportions of a capture that is neither ordered nor uniform.
+  - The pass set (four 720p ZLS kinds, 4096², 2880x1800) is still R as content: each kind exists. How often each occurs per frame is not established.
+  - The Metal per-frame structure is R from the Metal hazard trace (MACOS-20261105-hazard, 300/300 command buffers): 11 compute + 5 blit + 5 render encoders.
+- No statement in the render or compute diff uses a per-frame item count or a pass sequence taken from captured item order.
+- The single Apple compute item stays the only one until the fixed capture (GM, runtime-derived ring→cell map).
