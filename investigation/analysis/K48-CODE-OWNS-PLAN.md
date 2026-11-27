@@ -1,0 +1,137 @@
+# CODE_OWNS branch after EXP3022: compiler pass plan and transplant ceiling (GPU line, 2026-11-27, offline; nothing built)
+
+EXP3022 (K48W2H) accepted:
+- D = 0.1893 ms, CI [0.1883, 0.1902], code_share 0.906 -> CODE_OWNS.
+- Apple's k48 code runs 26 % faster on our binding, launch, firmware and memory.
+- Plan source: K48W-TWO-BRANCH-PLAN.md, section A.
+
+## 0. Facts checked offline on the EXP3022 files
+
+**Whole-frame effect (order 5).**
+- fps: off 54.907 / 55.020 (mean 54.963), on 55.453 / 55.641 (mean 55.547), +1.06 %.
+- Frame time: 18.194 -> 18.003 ms, so 0.191 ms saved per frame.
+- k48 jobs per frame in the window: (3200 + 3203) / 2 / (54.963 x 60 s) = 0.971.
+- Predicted saving: D x 0.971 = 0.184 ms, i.e. 55.524 fps, +1.02 %.
+- It adds up within 4 % of the saving: k48 is on the frame's critical path, and the frame is GPU-bound in this section.
+
+**Gate held_ms 4240 (order 4), from gm3022kg-umd.log; QPC at 24 MHz.**
+- Timeline:
+  - phase 0 -> phase 1 (allocation of the three 24.07 MB sets, with paging waits and three BO creates): 171 ms;
+  - state 1, then the flush (measure-umd-submit, command VA 0x11_09190000): +14 ms;
+  - that batch (job 5081, compute) was submitted by the KMD immediately and completed in 15.7 ms (firmware exact 15.13 ms);
+  - measure-bo-cpu-access (VA 0xaa980000) at +4062 ms, state 2 at +8.5 ms after that, phase 2 right after.
+- The next measure-umd-submit carries the thread's wait accounting since the gate's submit: 14.0 / 15.7 / 15.7 / 1.9 ms per
+  class, i.e. the GPU completion wait only.
+- So about 4.04 s is uninstrumented CPU time inside the gate's synchronous finish. It is not a fence wait, not a timeout,
+  and not the GPU.
+- Hypothesis (I), not proven:
+  - WriteFile (72 MB) and the byte-wise FNV over B and C (48 MB) read the readback sets through their CPU mapping.
+  - If that mapping is uncached or write-combined, a byte loop over 48 MB at ~30 MB/s costs ~4 s.
+  - The bo-cpu-access receipt then marks the first set's release; phase 2 is logged 8.5 ms later.
+- Effect: one ~4 s stall of GM in the gate arm only. The timing arms do not run the gate, so the measurement is unaffected.
+- Fix, for the next K48-harness package (the transplant work in section 2 needs one anyway):
+  - copy each set once into a cached heap buffer with one memcpy per region;
+  - write the file and compute the hash from that copy;
+  - add per-step QPC (map, copy, write, hash, free) to the mem receipt's phase 2, so the split is measured, not inferred.
+  - Until then: documented here and in CHANGES.
+
+**Alignment share (order 4).**
+- agx_k48_timing.py prints K48_TIMING_ALIGN per arm (a49bb084c).
+- EXP3022: va_match 1.0000 in all four arms (46849 / 46839 / 47209 / 47409 jobs, 9312 / 9310 / 9384 / 9424 replays).
+- The verdict reproduces exactly offline.
+
+## 1. Compiler: batch the dynamic CB row loads (order 1)
+
+**Class O (optimisation)**, with an I part:
+- The pass exists only for speed. It is default off behind a compiler limit flag (per-process diagnostic word in the
+  harness) until the K48 harness shows the gain. It is enabled in the standing recipe only with that gain, beyond noise.
+- Its receipt (waits and loads-per-wait per shader in measure-d3d12-shader-stats) is the I part: zero cost when off.
+
+**Shader-lowering cost gate** (Mesa 9aa1215f, the tree in mesa-source.lock.json):
+- Asahi compiler and Honeykrisp (src/asahi/compiler, shared by gallium asahi and the Vulkan driver) have:
+  - agx_pressure_schedule.c: a bottom-up local scheduler that minimises register pressure, so it pulls loads down to their uses;
+  - agx_insert_waits.c: scoreboard waits.
+  - Nothing that clusters loads for latency.
+- NIR has nir_opt_group_loads.c (MIT, AMD; used by radeonsi and i915, not by Asahi). It groups loads by indirection level
+  inside a block, but:
+  - it handles tex / image / load_ssbo / load_global only, not load_global_constant or load_ubo ("usually cheap"), and our
+    k48 CB rows are load_global_constant;
+  - it runs in NIR, and agx_pressure_schedule runs afterwards in the backend, pre-RA, and undoes the grouping (its goal is
+    the opposite).
+- So the existing pass is not usable as is. It stays the reference for the grouping rule (indirection levels). The new pass
+  sits in the backend, after agx_pressure_schedule and before agx_ra, where the order it builds survives into RA.
+- NIR cost: none added (backend pass).
+- Static counts before / after on k48's listing:
+  - ours: 54 dynamic CB loads, waits 54 vs Apple 32 (kernel-cost REPORT);
+  - target: one wait per group, at most ~15 loads in flight (Apple's form).
+
+**Design (ROW1-REPORT-3 §2, unchanged).**
+- Per basic block, hoist independent device / uniform-indexed CB loads above their first use, in groups of at most K.
+  - K = min(16 - live scoreboard entries: 2 slots x 8 pending, the AGX limit; the free GPR budget at that point recomputed
+    with agx liveness so the kernel never leaves its threads/core tier: k48 832, our 127 GPRs).
+- agx_insert_waits then emits one wait per group.
+- Loads with a memory dependency (stores, atomics, barriers between them) are never moved across it.
+
+**Tests (deterministic, host).**
+1. k48's NIR (r11-c0-dynload a8260e4297efffb3.nir.txt) through the backend with and without the pass:
+   - the instruction multiset is identical except waits;
+   - every data dependency and memory order edge is preserved;
+   - loads per wait goes up, waits go down;
+   - the tier is unchanged (GPR count within the 832 tier).
+2. The pass is off by default: the compile output is byte-identical to today for every shader of the corpus.
+3. Unit cases: a store or barrier between two loads (no hoist); GPR budget exhausted (group split); a block with no loads
+   (no-op).
+4. Hardware: suite 119/0 with the pass on.
+
+**Hardware instrument: the K48 harness.**
+- Same boot: off = our k48 without the pass; on = our k48 with the pass (per-process word); split tags 97efffb3,b1db88bf in
+  every arm; order off1 on1 off2 on2.
+- Apple's 0.541 ms (EXP3022) is the reference. Optionally a fifth arm with the blob, same boot.
+
+**Preregistered expectation** (my pricing, ROW1-REPORT-3 §1):
+- Gain in k48 D_pass = 0.072 ms (C1-priced bound): k48 0.731 -> ~0.659 ms.
+- HIT: D_pass >= 0.05 ms (>= 70 % of the price) with CI width <= 0.02 and off drift <= 0.02.
+- PARTIAL: 0.02-0.05 ms.
+- MISS: < 0.02 ms. Then the number of CB loads in flight is not what Apple's code buys. The remaining ~0.19 ms is in the
+  per-group constant work (preamble / prologue, the two shared-memory phases) or the instruction form, and order 3 (the
+  partial transplant: Apple main with our preamble against the reverse) becomes the discriminator.
+- Outside k48 the same pass acts on k49 (54 dynamic CB loads, priced 0.12) and the C0 traversal (20, priced <= 0.06):
+  frame ceiling 0.1-0.25 ms. Not claimed before the k48 result.
+
+**Cost.** About one day for the implementation and host tests, one diagnostic package, and one bench run in the existing
+K48 harness (~1.5 h; the gate arm is not needed for a pass on our own code, so the kit gets a timing-only knob).
+
+## 2. The whole prize: transplant the next kernels (order 2)
+
+**Ranking by per-frame excess, ours - Apple.**
+- Job excess: C0 +0.55 / C2 +0.49 / C4 +0.32 / C6 +0.07 = +1.43 ms (ROW1-WORK-DEFICIT; per-encoder split, EXP2978).
+- Per kernel: kernel-cost REPORT (2026-11-12) and ROW1-REPORT-3.
+
+| kernel | job | per-frame excess ms | dynCB | status |
+|---|---|---|---|---|
+| 7aa43c6c C0 traversal (launches d23-d25) | C0 | ~0.31 (all launches) | 20 | top 1 |
+| C4's single dispatch (BY_APPS C4 = 1) | C4 | ~0.23 (0.229, kernel-cost) | 0-1 | top 2 |
+| 97efffb3 k48 | C0 | 0.209 | 54 | done: D 0.189 (EXP3022) |
+| 6cf11e8a k49 | C0 | 0.157 | 54 | third: cheapest (same family and form as k48) |
+| C2 traversal | C2 | 0.09-0.14 | | fourth |
+
+**Per kernel, offline first** (the k48 path):
+- the Apple binary from the Metal oracle (.local, every GravityMark kernel extracted);
+- the input mapping (Metal arguments -> our root layout by access role);
+- ABI_EQUALITY emulation of the preamble against our NIR's address expressions;
+- the gate: full capture where all views fit in 96 MiB per set, otherwise store-site windows derived from Apple's listing
+  as for k48 (the current windows are k48-specific);
+- split tags = the kernel and its successor.
+- The traversal has three launches per frame, so the gate takes the nth dispatch and timing reads every launch's job.
+
+**Ceiling.**
+- k48 measured 0.189 + traversal <= 0.31 + C4 <= 0.23 = <= 0.73 ms (51 % of 1.43). With k49: <= 0.89 ms (62 %).
+- If each is code-owned like k48 (90 %): ~0.66 ms, or ~0.80 with k49.
+- The countable-code pricing of 11-12 undercounts (k48 priced <= 0.09, measured 0.189), so the transplant D is the only
+  ceiling I would put a number on. The rest of the 1.43 (C2 beyond its traversal, C6) stays with the memory path line.
+
+**Cost.** About 1-1.5 days offline per kernel (mapping, ABI_EQUALITY, gate windows, host tests). One diagnostic package
+can carry both transplants with separate tags, gates and timing arms (one boot), if the bench time is short.
+
+## 3. Order 3 (partial transplant)
+Only if order 1's result is PARTIAL or MISS.
