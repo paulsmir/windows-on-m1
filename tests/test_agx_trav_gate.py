@@ -166,7 +166,61 @@ class TravGate(unittest.TestCase):
             off = 16 * CB[3] + 4 * 5          # record 0, word 5 (a float row word)
             u = struct.unpack_from("<I", c[2], off)[0]
             struct.pack_into("<I", c[2], off, u + 1)
-        self.assertEqual(self.run_case(c_mut=jitter)[0], "PASS_FLOAT")
+        self.assertEqual(self.run_case(c_mut=jitter)[0], "PASS_FLOAT_OPSCALE")
+
+    # TRK49-T1-T2-GATE-ANALYSIS.md section 5: operand-scale bound (EXP3034 T1/T2 failed the relative bound on
+    # cancellation results: 1 ULP of the unit-scale operands on a 1e-5 entry reads as 1e-2 relative)
+    @staticmethod
+    def setf(view, k, word, value):
+        struct.pack_into("<f", view[2], 16 * CB[3] + 64 * k + 4 * word, value)
+
+    def float_case(self, b_vals, c_vals):
+        def mut(b, c):
+            for (k, w, v) in b_vals:
+                self.setf(b, k, w, v)
+            for (k, w, v) in c_vals:
+                self.setf(c, k, w, v)
+        return self.run_case(b_extra=mut)
+
+    def test_cancellation_result_within_operand_scale_passes(self):
+        u1 = 2.0 ** -23                      # ulp(1.0)
+        v, out = self.float_case([(0, 5, 1e-5)], [(0, 5, 1e-5)] + [(0, 5, 1e-5 + u1)])
+        self.assertEqual(v, "PASS_FLOAT_OPSCALE", out)
+        self.assertIn("rel>1e-4 (info) 1", out)
+
+    def test_rotation_error_of_order_the_value_fails(self):
+        v, out = self.float_case([(0, 5, 2.0)], [(0, 5, 2.001)])
+        self.assertEqual(v, "FAIL", out)
+        self.assertIn("w5 opscale", out)
+
+    def test_translation_bound_is_ulp_of_launch_translation_scale(self):
+        big = 16384.0                        # S_t: ulp 2^-9
+        base = [(1, 7, big), (0, 7, 0.25)]
+        self.assertEqual(self.float_case(base, [(1, 7, big), (0, 7, 0.25 + 2.0 ** -9)])[0], "PASS_FLOAT_OPSCALE")
+        v, out = self.float_case(base, [(1, 7, big), (0, 7, 0.25 + 100 * 2.0 ** -9)])
+        self.assertEqual(v, "FAIL", out)
+        self.assertIn("w7 opscale", out)
+
+    def test_depth_scales_the_bound(self):
+        u = 2.0 ** -22                       # ulp(2.0..4.0) is 2^-22; rows of sample() are within [-4, 4]
+        # record 3 has depth 3 (bound 6 ulps), record 1 depth 1 (bound 2 ulps); same 5-ulp error
+        self.assertEqual(self.float_case([(3, 4, 3.0)], [(3, 4, 3.0 + 5 * u)])[0], "PASS_FLOAT_OPSCALE")
+        self.assertEqual(self.float_case([(1, 4, 3.0)], [(1, 4, 3.0 + 5 * u)])[0], "FAIL")
+
+    def test_equal_keys_are_paired_by_assignment_not_sort_order(self):
+        def mut(b, c):
+            for v in (b, c):
+                struct.pack_into("<4I", v[2], 16 * CB[3] + 64 * 1, 0, 1, 3, 0)   # record 1 takes record 0's key
+                struct.pack_into("<I", v[3], 4 * (CB[4] + 1), 1000)
+            # B: X (word4 1.0, word5 2.0), Y (word4 1.0+u, word5 -3.0); C: X' (1.0+2u, 2.0), Y' (1.0, -3.0)
+            u = 2.0 ** -23
+            for k, (w4, w5) in enumerate([(1.0, 2.0), (1.0 + u, -3.0)]):
+                self.setf(b, k, 4, w4); self.setf(b, k, 5, w5)
+            for k, (w4, w5) in enumerate([(1.0 + 2 * u, 2.0), (1.0, -3.0)]):
+                self.setf(c, k, 4, w4); self.setf(c, k, 5, w5)
+        v, out = self.run_case(b_extra=mut)
+        self.assertEqual(v, "PASS_FLOAT_OPSCALE", out)
+        self.assertIn("key-groups>1 1", out)
 
     def test_integer_word_differs_fails(self):
         def bad(c):

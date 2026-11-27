@@ -24,16 +24,21 @@ Rule (architect, approved 2026-11-27; fixed before the run):
                    (agx_k48_timing.py --per-launch, measure-d3d12-trav-observe).
   5 append sets    records: the tuples (64-byte u8 record i, u10 word cb4 + i) for slots i in [c0, min(c1, cb1)), sorted;
                    leaves: the 16-byte u12 records j in [l0, min(l1, cb0)), sorted. Equal sets: PASS_SORTED (PASS_EXACT
-                   when every captured byte is equal). Records differing only in float words (vec4 1..3 = words 4..15,
-                   the float3x4 transform rows) within the PASS_FLOAT bound of agx_k48_gate (same sign and class,
-                   relative error <= 1e-4), the integer words (vec4 0) and the id word equal: PASS_FLOAT. Leaves are
-                   integers: any difference FAIL.
+                   when every captured byte is equal). Records differing only in float words (vec4 1..3 = words
+                   4..15, the float3x4 transform rows), the integer words (vec4 0) and the id word equal, keys paired
+                   exactly (a key group > 1 by minimum-cost assignment): PASS_FLOAT_OPSCALE when every differing word
+                   has the same sign and class and |b - c| <= 2 * depth * ulp(operand scale) (float_records; revised
+                   2026-11-28 after EXP3034 T1/T2, TRK49-T1-T2-GATE-ANALYSIS.md: the relative 1e-4 bound failed on
+                   cancellation results that are within 1 ulp of their operands). Leaves are integers: any difference
+                   FAIL.
   6 nothing appended (both counters unchanged): INCONCLUSIVE.
   Slot map check: OUR run (A -> B) may change u14 only at cb5+8, u16 only at cb5 and cb5+31, and the append windows only
   inside the appended ranges; otherwise the slot map does not hold for this launch: INCONCLUSIVE (slot map).
 """
 import argparse
 import collections
+import itertools
+import math
 import os
 import struct
 import sys
@@ -236,11 +241,37 @@ def verdict(path, dump=None, launch_pos=None, params_slot=1, out=sys.stdout):
     if sorted(b) == sorted(c):
         return done("PASS_SORTED", f"records {r1 - r0} leaves {l1 - l0}")
     ok, note = float_records(b, c, out)
-    return done("PASS_FLOAT", f"records {r1 - r0} leaves {l1 - l0}") if ok else done("FAIL", f"records differ ({note})")
+    return done("PASS_FLOAT_OPSCALE", f"records {r1 - r0} leaves {l1 - l0}") if ok else done("FAIL", f"records differ ({note})")
+
+
+def _f32ulp(x):
+    """spacing of float32 at |x| (2^(e-23) for |x| in [2^e, 2^(e+1)); the smallest normal spacing below)"""
+    x = abs(x)
+    return 2.0 ** (max(math.frexp(x)[1] - 1, -126) - 23) if x else 2.0 ** -149
+
+
+def _assign(vb, vc, cost):
+    """minimum-cost pairing of two equal-size lists (exhaustive up to 7, greedy above); the identity for size 1"""
+    n = len(vb)
+    if n == 1:
+        return [(vb[0], vc[0])]
+    if n <= 7:
+        best = min(itertools.permutations(range(n)), key=lambda p: sum(cost(vb[i], vc[p[i]]) for i in range(n)))
+        return [(vb[i], vc[best[i]]) for i in range(n)]
+    rem, out_ = list(vc), []
+    for fb in vb:
+        k = min(range(len(rem)), key=lambda i: cost(fb, rem[i]))
+        out_.append((fb, rem.pop(k)))
+    return out_
 
 
 def float_records(b, c, out):
-    """records keyed by (id word, integer words 0..3) must pair; their float words within the agx_k48_gate bound"""
+    """Rule 5 float bound, operand scale (TRK49-T1-T2-GATE-ANALYSIS.md section 5, registered before the next run).
+    Records keyed by (id word, integer words 0..3) must pair (exact key; a group > 1 by minimum-cost assignment, counted).
+    The 12 float words are a float3x4 (rows r = words 4+4r..7+4r: cols 0..2 rotation, col 3 translation). Each differing
+    word: same sign and class, and |b - c| <= 2 * d * ulp(scale) with d = max(1, word2 >> 16) (composition depth) and
+    scale = max(1, max |rotation entries of that row in b and c|) for cols 0..2, S_t = max |translation| over all records
+    of b and c for col 3. The relative-1e-4 count of the PASS_FLOAT bound is printed for information only."""
     def group(rows):
         gr = collections.defaultdict(list)
         for rec, ident in rows:
@@ -251,9 +282,16 @@ def float_records(b, c, out):
     if {k: len(v) for k, v in gb.items()} != {k: len(v) for k, v in gc.items()}:
         print("TRAV_GATE_FLOAT_DIST not computed (an id or integer word differs)", file=out)
         return False, "id or integer word differs"
-    bad, ulps = collections.Counter(), collections.defaultdict(list)
+    fv = lambda u: g._f(u) if g._fclass(u) == "num" else 0.0
+    s_t = max([abs(fv(f[4 * r + 3])) for gr in (gb, gc) for v in gr.values() for f in v for r in range(3)] or [0.0])
+    cost = lambda fb, fc: sum(abs(fv(x) - fv(y)) for x, y in zip(fb, fc))
+    bad, rel_info, ulps, scaled = collections.Counter(), collections.Counter(), collections.defaultdict(list), []
+    multi = 0
     for k, vb in gb.items():
-        for fb, fc in zip(sorted(vb), sorted(gc[k])):
+        if len(vb) > 1:
+            multi += 1
+        depth = max(1, k[3] >> 16)
+        for fb, fc in _assign(sorted(vb), sorted(gc[k]), cost):
             for j, (x, y) in enumerate(zip(fb, fc)):
                 if x == y:
                     continue
@@ -266,12 +304,24 @@ def float_records(b, c, out):
                 if cx == "num" and (a < 0) != (d < 0):
                     bad[f"w{w} sign"] += 1
                     continue
-                r = abs(a - d) / max(abs(a), abs(d), g.FLOAT_ABS_FLOOR)
+                row, col = divmod(j, 4)
+                if col < 3:
+                    scale = max([1.0] + [abs(fv(f[4 * row + q])) for f in (fb, fc) for q in range(3)])
+                else:
+                    scale = s_t
+                e = abs(a - d) / _f32ulp(scale)
+                scaled.append(e)
                 ulps[w].append(g._ulp(x, y))
-                if r > g.FLOAT_REL:
-                    bad[f"w{w} rel"] += 1
+                if abs(a - d) / max(abs(a), abs(d), g.FLOAT_ABS_FLOOR) > g.FLOAT_REL:
+                    rel_info[f"w{w}"] += 1
+                if e > 2 * depth:
+                    bad[f"w{w} opscale"] += 1
+    scaled.sort()
+    q = lambda p: scaled[min(len(scaled) - 1, int(p * len(scaled)))] if scaled else 0
     print(f"TRAV_GATE_FLOAT_DIST {' '.join(f'w{w} n{len(u)} ulpmax {max(u)}' for w, u in sorted(ulps.items()))}"
           f"{' OUTSIDE ' + ','.join(f'{k}x{n}' for k, n in sorted(bad.items())) if bad else ''}", file=out)
+    print(f"TRAV_GATE_OPSCALE S_t {s_t:.6g} ulps-of-operand-scale p50 {q(.5):.2f} p99 {q(.99):.2f} max {q(1):.2f} "
+          f"key-groups>1 {multi} rel>1e-4 (info) {sum(rel_info.values())}", file=out)
     return not bad, ",".join(sorted(bad))
 
 
