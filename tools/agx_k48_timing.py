@@ -3,8 +3,13 @@
 
 Arms: GM HD PERF traced, APPLE_AGX_D3D12_SPLIT_TAGS=<tag>,<next> in every arm (k48 is its own compute job), off1 on1 off2
 on2 (on = APPLE_AGX_D3D12_SHADER_REPLACE set). The diagnostic build writes measure-d3d12-split-replay {tag, qpc} at each
-split dispatch's replay, after the split submitted the batch before it; the k48 job is the first job submitted after
-the k48 replay and at or before the next split replay. T = that job's firmware exact time (agx_gpu_frame_breakdown).
+split dispatch's replay, after the split submitted the batch before it. The k48 job is the batch the NEXT split submits:
+the one UMD submit (measure-umd-submit, UMD clock) that starts after the k48 replay and returns before the next split
+replay; its completion record (measure-gpu-completion, same order and command VA as the UMD submits of the process) gives
+T = the job's firmware exact time (agx_gpu_frame_breakdown).
+K48 audit 2026-11-27: the completion record's submit QPC is the KMD's DdiSubmitCommandVirtual time, which dxgkrnl's
+scheduler calls 7-20 ms (p50 12.3 ms, 99.9 % of jobs) after the UMD submit returns (EXP2310 b, EXP2315 c1: 81791 /
+76547 jobs, every pair VA-matched), so it cannot be compared with the UMD replay QPC; the first version did that.
 
 Window: jobs completed 10..70 s after the first present (the PERF window). Per arm the median; D = median(off) -
 median(on) over the pooled arms; CI = 95 % bootstrap interval of D (2000 resamples, seed 48).
@@ -34,7 +39,56 @@ def split_replays(lines, tags):
     return sorted(out)
 
 
+def umd_submits(lines, pid):
+    """(command VA, QPC before, QPC after) of the process's successful UMD submits, in log order."""
+    out = []
+    for l in lines:
+        if not l.startswith("measure-umd-submit "):
+            continue
+        p = l.split()
+        if p[2] != f"pid={pid}":
+            continue
+        w = [int(x, 16) for x in p[6:]]
+        if len(w) >= 14 and w[9] == 0:
+            out.append((w[2] | w[3] << 32, w[10] | w[11] << 32, w[12] | w[13] << 32))
+    return out
+
+
+def align(jobs, submits):
+    """Jobs (sequence order) and UMD submits pair one to one in order; returns the share whose command VAs agree."""
+    n = min(len(jobs), len(submits))
+    if not n or len(jobs) != len(submits):
+        return 0.0
+    return sum(1 for j, s in zip(jobs, submits) if j.get("va") == s[0]) / n
+
+
+def k48_times_umd(jobs, submits, replays, tag, compute_kind, t_lo=None, t_hi=None):
+    """jobs in sequence order, submits aligned with them; replays sorted (qpc, tag). The k48 job is the only submit
+    with before >= the k48 replay and after <= the next other-tag replay. Returns [(cmp, exact ms)]."""
+    import bisect
+    befores = [s[1] for s in submits]
+    out = []
+    for k, (q, t) in enumerate(replays):
+        if t != tag:
+            continue
+        q2 = next((qq for qq, tt in replays[k + 1:] if tt != tag), None)
+        if q2 is None:
+            continue
+        a = bisect.bisect_left(befores, q)
+        idx = [i for i in range(a, len(submits)) if submits[i][1] <= q2 and submits[i][2] <= q2]
+        idx = [i for i in idx if befores[i] >= q]
+        if len(idx) != 1:
+            continue
+        j = jobs[idx[0]]
+        if j["kind"] == compute_kind and j.get("exact") is not None:
+            if (t_lo is None or j["cmp"] >= t_lo) and (t_hi is None or j["cmp"] <= t_hi):
+                out.append((j["cmp"], j["exact"]))
+    return out
+
+
 def k48_times(jobs, replays, tag, compute_kind, t_lo=None, t_hi=None):
+    """First version (KMD submit QPC against the UMD replay QPC): wrong clock point on hardware, kept for the
+    regression test only."""
     """jobs: dicts with sub, cmp, kind, exact; replays: sorted (qpc, tag). Returns [(cmp, exact ms)]."""
     subs = sorted((j["sub"], i) for i, j in enumerate(jobs))
     keys = [s for s, _ in subs]
@@ -87,11 +141,25 @@ def verdict(off1, off2, on1, on2, gap=0.209, out=sys.stdout, n_boot=2000):
 def load_arm(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0):
     import agx_gpu_frame_breakdown as B
     with open(path, errors="ignore") as fh:
-        raw = [l.rstrip("\r\n") for l in fh if l.startswith(TAGS) or l.startswith("measure-d3d12-split-replay ")]
+        raw = [l.rstrip("\r\n") for l in fh if l.startswith(TAGS) or l.startswith(("measure-d3d12-split-replay ",
+                                                                                     "measure-umd-submit "))]
     pid, hz, jobs, presents = B.parse([l for l in raw if l.startswith(TAGS)])
     B.timeline(jobs, hz)
+    vas = {}
+    for l in raw:
+        if l.startswith("measure-gpu-completion ") and f" pid={pid} " in l:
+            w = [int(x, 16) for x in l.split()[6:]]
+            if len(w) == 13:
+                vas[w[0] | w[1] << 32] = w[2] | w[3] << 32
+    for j in jobs:
+        j["va"] = vas.get(j["seq"])
+    submits = umd_submits(raw, pid)
+    share = align(jobs, submits)
+    if share < 0.99:
+        raise ValueError(f"{path}: UMD submits ({len(submits)}) do not pair with completions ({len(jobs)}): VA match {share:.3f}")
     t0 = presents[0] if presents else 0
-    rows = k48_times(jobs, split_replays(raw, {tag, nxt}), tag, B.COMPUTE, t0 + int(t_lo_s * hz), t0 + int(t_hi_s * hz))
+    rows = k48_times_umd(jobs, submits, split_replays(raw, {tag, nxt}), tag, B.COMPUTE, t0 + int(t_lo_s * hz),
+                         t0 + int(t_hi_s * hz))
     return [e for _, e in rows]
 
 
@@ -104,7 +172,11 @@ def main(argv=None):
     ap.add_argument("--gap", type=float, default=0.209)
     a = ap.parse_args(argv)
     tag, nxt = int(a.tag, 16), int(a.next, 16)
-    arms = [load_arm(p, tag, nxt) for p in (a.off[0], a.off[1], a.on[0], a.on[1])]
+    try:
+        arms = [load_arm(p, tag, nxt) for p in (a.off[0], a.off[1], a.on[0], a.on[1])]
+    except (OSError, ValueError) as e:
+        print(f"K48_TIMING_VERDICT INVALID (arm log unusable: {e})")
+        return 1
     v, _ = verdict(arms[0], arms[1], arms[2], arms[3], a.gap)
     return 0 if v in ("CODE_OWNS", "NOT_CODE", "MIXED") else 1
 
