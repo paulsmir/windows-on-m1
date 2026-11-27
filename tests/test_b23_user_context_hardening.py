@@ -448,12 +448,86 @@ int main(void) {
 ''', [SHARED / 'src/apple_agx_g4_submit.c'], includes=[SHARED / 'include', ROOT / 'tests'])
 
     def test_every_g3_render_parse_passes_the_flag(self):
+        """Every parse of a UMD envelope passes the flag. The one exception is
+        BeginJobAs's reparse of the bound image (next class): its input is
+        the KMD's own v2 recomposition, not the UMD envelope."""
         g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
         flags = function(g3, 'AdmissionG4RenderParseFlags')
         self.assertIn('APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY', flags)
         self.assertEqual(len(re.findall(r'AppleAgxG4ParseSubmit(?:Compute)?FlagsEx\(', g3)),
-                         len(re.findall(r'ADMISSION_G4_RENDER_PARSE_FLAGS\(adapter\)', g3)))
+                         len(re.findall(r'ADMISSION_G4_RENDER_PARSE_FLAGS\(adapter\)', g3)) +
+                         len(re.findall(r'AdmissionG4BoundRenderParseFlags\(adapter\)', g3)))
         self.assertNotRegex(g3, r'AppleAgxG4ParseSubmit(?:Compute)?Ex\(')
+
+
+class G3BeginReparseOfBoundImage(unittest.TestCase):
+    """EXP3035 (B23A 30.0.3021.0 rejected at validity): every native render
+    without a compute prelude was refused in BeginJobAs (refusal 4,
+    SchedulerFaulted 0x40000 | line 8236, an engine reset each time).
+    The bind (render_backend_image.c) stores the submission as a KMD-composed
+    v2 header (AppleAgxG4ComposeHeaderV2, version PROCESS_VA) with the lease
+    kept apart in G4Lease; BeginJobAs reparses that v2 header. C10 passed
+    KMD_SCENE_ONLY to that reparse too, so the KMD refused its own
+    recomposition. The tests above modelled only UMD envelopes."""
+
+    def test_bound_image_is_a_v2_recomposition_with_the_lease_apart(self):
+        img = (RENDER / 'src/render_backend_image.c').read_text()
+        self.assertRegex(img, r'AppleAgxG4ComposeHeaderV2\(&Image->G4Header,')
+        self.assertIn('Image->G4Lease = View->Lease;', img)
+        hdr = (SHARED / 'include/apple_agx_g4_submit.h').read_text()
+        compose = function(hdr, 'AppleAgxG4ComposeHeaderV2')
+        self.assertIn('header->Base.Version = APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA;', compose)
+
+    def test_v2_recomposition_is_refused_by_the_kmd_scene_flag(self):
+        """why the bound reparse must not pass the flag: the parser refuses
+        exactly the form the bind stores"""
+        compile_run(self, r'''
+#define main render_compute_submit_main
+#include "apple_agx_g4_render_compute_submit_test.c"
+#undef main
+static APPLE_AGX_G4_PARSE_RESULT run(void *d, unsigned bytes, unsigned flags, SPACE *s) {
+  APPLE_AGX_G4_SUBMIT_VIEW v; APPLE_AGX_G4_FAILURE f;
+  return AppleAgxG4ParseSubmitComputeFlagsEx(d, bytes, bytes, DMA_VA,
+      bytes - ((const APPLE_AGX_G4_PRIVATE_HEADER *)d)->HeaderBytes, PREEMPT,
+      flags, access_ex, s, &v, &f);
+}
+int main(void) {
+  PACKET p; SPACE s;
+  struct { APPLE_AGX_G4_PRIVATE_HEADER_V2 Header; APPLE_AGX_G4_NATIVE_HEADER RH;
+           APPLE_AGX_G4_NATIVE_RENDER R; } bound;
+  make(&p, &s);
+  memset(&bound, 0, sizeof(bound));
+  bound.Header = p.Header.V3.V2;
+  bound.Header.Base.Version = APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA;
+  bound.Header.Base.HeaderBytes = sizeof(bound.Header);
+  bound.Header.Base.CommandBytes = sizeof(bound) - sizeof(bound.Header);
+  bound.RH = p.RenderHeader; bound.RH.VdmBarrier = 0u; bound.RH.CdmBarrier = 0u; bound.R = p.Render;
+  assert(run(&bound, sizeof(bound), APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY, &s) == AppleAgxG4ParseUnsupported);
+  assert(run(&bound, sizeof(bound), 0u, &s) == AppleAgxG4ParseOk);
+  assert(run(&bound, sizeof(bound), APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT, &s) == AppleAgxG4ParseOk);
+  (void)render_compute_submit_main;
+  return 0;
+}
+''', [SHARED / 'src/apple_agx_g4_submit.c'], includes=[SHARED / 'include', ROOT / 'tests'])
+
+    def test_begin_reparse_of_the_bound_v2_header_omits_the_flag_and_requires_the_lease(self):
+        g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
+        bound = function(g3, 'AdmissionG4BoundRenderParseFlags')
+        self.assertIn('& ~APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY', bound)
+        self.assertIn('AdmissionG4RenderParseFlags(adapter)', bound)
+        begin = function(g3, 'AdmissionGpuvaG3BeginJobAs')
+        # the non-compute reparse of the bound v2 header uses the bound flags
+        reparse = re.search(r'AppleAgxG4ParseSubmitFlagsEx\(&image->G4Header,(.*?)!= AppleAgxG4ParseOk', begin, re.S)
+        self.assertIsNotNone(reparse)
+        self.assertIn('AdmissionG4BoundRenderParseFlags(adapter)', reparse.group(1))
+        self.assertNotIn('ADMISSION_G4_RENDER_PARSE_FLAGS', reparse.group(1))
+        # the v5 path recomposes v5 from the v2 header and the lease: it keeps the flag
+        v5 = re.search(r'AppleAgxG4ParseSubmitComputeFlagsEx\(&state->G4ReparseV5,(.*?)&g4_view', begin, re.S)
+        self.assertIn('ADMISSION_G4_RENDER_PARSE_FLAGS(adapter)', v5.group(1))
+        # what the flag proved at submit is re-proved from the bound image: a render carries a leased scene
+        self.assertRegex(begin, r'!image->G4WithCompute && image->G4Lease\.SceneId == 0u')
+        # exactly one bound reparse
+        self.assertEqual(len(re.findall(r'AdmissionG4BoundRenderParseFlags\(adapter\)', g3)), 1)
 
 
 class TilerListRestore(unittest.TestCase):
