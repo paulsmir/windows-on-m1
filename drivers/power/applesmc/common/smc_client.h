@@ -95,6 +95,11 @@ struct smc_timeout_record {
     smc_u32 retry_write_us, retry_full_wait_us;
     smc_u32 retry_a2i_reply, retry_i2a_reply; /* when the retry's reply was read (0: none) */
     smc_u32 retry_reply_us;    /* retry send start -> its reply (0: none) */
+    /* 0.1.0.23: when, which key, which caller (bench timeline) */
+    smc_u64 send_us;           /* platform clock (Windows: interrupt time, us since boot) at send start */
+    smc_u32 retry_offset_us;   /* original send start -> retry send start (0: no retry) */
+    smc_u32 key;               /* READ_KEY: the key; else 0 */
+    smc_u32 caller;            /* enum smc_caller set by the platform before the request */
 };
 
 /* Mailbox snapshot of the last command() (0.1.0.22). */
@@ -104,6 +109,17 @@ struct smc_cmd_snap {
     smc_u32 a2i_reply, i2a_reply, reply_us; /* 0 when no reply */
 };
 #define SMC_RETRY_PROBE_US 10000u
+
+/* Who issued the current request (0.1.0.23 timeout records). Set by the platform glue under
+ * its lock before calling into the client; the client never interprets it. */
+enum smc_caller {
+    SMC_CALLER_UNKNOWN = 0,
+    SMC_CALLER_KEYPATH,   /* IOCTL_APPLESMC_KEY: the sensor logger tool */
+    SMC_CALLER_THERMAL,   /* zone sensor reads (PWR11) */
+    SMC_CALLER_BATTERY,   /* battery poll / battery class queries */
+    SMC_CALLER_EVENTS,    /* lid / power button reads */
+    SMC_CALLER_START      /* bring-up, key probe */
+};
 
 /* Per battery key: the GET_KEY_INFO answer and why the key is (not) used (telemetry v4). */
 enum smc_kverdict {
@@ -148,10 +164,13 @@ struct smc_client {
     struct smc_timeout_record to_rec[SMC_TIMEOUT_RECORDS]; /* ring: seq n at [(n-1) % N] */
     /* 0.1.0.22 */
     struct smc_cmd_snap last_cmd;
+    smc_u64 last_cmd_t_send;      /* send start of the last command() */
     smc_u32 last_full_wait_us;    /* of the last mbox_send */
     smc_u32 ok_a2i, ok_i2a;       /* last answered command: A2I after write, I2A after reply */
     smc_u64 ok_t;                 /* its reply time (0: none yet) */
+    smc_u32 caller;               /* enum smc_caller of the current request */
 };
+SMC_INLINE void smc_client_set_caller(struct smc_client *c, enum smc_caller who) { c->caller = (smc_u32)who; }
 /* The timeout record `seq` (1-based) while it is still in the ring, else NULL. */
 SMC_INLINE const struct smc_timeout_record *smc_client_timeout_record(const struct smc_client *c,
                                                                      smc_u32 seq)

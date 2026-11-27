@@ -331,6 +331,10 @@ static void record_timeout(struct smc_client *c, smc_u64 msg, const struct cmd_t
     r->retry_a2i_before = r->retry_a2i_after = r->retry_i2a_after = 0;
     r->retry_write_us = r->retry_full_wait_us = 0;
     r->retry_a2i_reply = r->retry_i2a_reply = r->retry_reply_us = 0;
+    r->send_us = t->t_send;
+    r->retry_offset_us = 0;
+    r->key = r->msg_type == SMC_MSG_READ_KEY ? (smc_u32)(msg >> 32) : 0u;
+    r->caller = c->caller;
     /* "absent": the SMC took our message (A2I empty, we are the only sender) and never answered;
      * anything else is our message not taken: a send-side defect */
     if (t->written && (r->a2i_at_timeout & SMC_MBOX_EMPTY))
@@ -360,7 +364,13 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
     t.written = (smc_u8)mbox_send(c, (smc_u8)SMC_ENDPOINT, msg, deadline);
     t.write_us = us32(now(c) - t.t_send);
     t.full_wait_us = c->last_full_wait_us;
+    /* 0.1.0.23 (EXP2995 V1): the SMC's window starts when our message is in A2I. The deadline
+     * above only bounds the wait for a not-FULL A2I; a thread descheduled before the write
+     * must not spend the reply budget. */
+    if (t.written)
+        deadline = now(c) + c->cmd_timeout_us;
     t.a2i_after = t.written ? c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL) : t.a2i_before;
+    c->last_cmd_t_send = t.t_send;
     c->last_cmd.a2i_before = t.a2i_before;
     c->last_cmd.a2i_after = t.a2i_after;
     c->last_cmd.i2a_after = c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL);
@@ -471,6 +481,7 @@ enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, 
             r1->retry_a2i_reply = c->last_cmd.a2i_reply;
             r1->retry_i2a_reply = c->last_cmd.i2a_reply;
             r1->retry_reply_us = c->last_cmd.reply_us;
+            r1->retry_offset_us = us32(c->last_cmd_t_send - r1->send_us);
         }
         if (c->last_timed_out)
             c->to_rec[(c->stats.timeouts - 1u) % SMC_TIMEOUT_RECORDS].outcome = SMC_TO_IS_RETRY;

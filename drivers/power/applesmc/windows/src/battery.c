@@ -49,6 +49,7 @@ BOOLEAN AppleSmcBatteryRefreshLocked(PAPPLESMC_DEVICE Ctx)
         Ctx->ViewValid = FALSE;
         return changed;
     }
+    smc_client_set_caller(&Ctx->Client, SMC_CALLER_BATTERY);
     if (smc_client_poll_battery(&Ctx->Client, &Ctx->Raw) != SMC_OK ||
         !SMC_BRAW_HAS(&Ctx->Raw, SMC_BK_B0AV)) {
         /* Asahi: B0AV is fundamental; without it there is no battery. */
@@ -96,6 +97,7 @@ static ULONG ReadStringKey(PAPPLESMC_DEVICE Ctx, const char *Key, WCHAR *Out, UL
     /* No SMC I/O out of D0 (review-applesmc-0105 #5): fall back like a missing key. */
     if (!Ctx->InD0)
         return 0;
+    smc_client_set_caller(&Ctx->Client, SMC_CALLER_BATTERY);
     if (OutChars == 0 || smc_client_key_info(&Ctx->Client, k, &info) != SMC_OK ||
         !(info.flags & SMC_KEYFLAG_READ) || (info.flags & SMC_KEYFLAG_FUNCTION) ||
         info.size == 0 || info.size > sizeof(raw))
@@ -551,6 +553,11 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
             T->TimeoutDetail[n].RetryA2iReply = r->retry_a2i_reply;
             T->TimeoutDetail[n].RetryI2aReply = r->retry_i2a_reply;
             T->TimeoutDetail[n].RetryReplyUs = r->retry_reply_us;
+            T->TimeoutDetail[n].SendUsLo = (ULONG)(r->send_us & 0xffffffffu);
+            T->TimeoutDetail[n].SendUsHi = (ULONG)(r->send_us >> 32);
+            T->TimeoutDetail[n].RetryOffsetUs = r->retry_offset_us;
+            T->TimeoutDetail[n].Key = r->key;
+            T->TimeoutDetail[n].Caller = r->caller;
             n++;
         }
     }

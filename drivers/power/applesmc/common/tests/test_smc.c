@@ -1026,6 +1026,47 @@ static void test_retry_discriminator(void)
     CHECK(no_writes(&s));
 }
 
+/* 0.1.0.23 (EXP2995 V1): the reply deadline starts when the write has landed. A thread
+ * descheduled between the A2I control read and the write must still give the SMC its full
+ * window; one descheduled after the write still gets a served reply through the late drain. */
+static void test_deadline_after_write(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    smc_u8 b[2];
+    smc_u32 t0;
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+    s.reply_delay_us = 1000; /* the SMC answers 1 ms after the write */
+
+    /* V1: 2 s between the control read and the write */
+    t0 = c.stats.timeouts;
+    s.preempt_on_write_us = 2000000;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
+    CHECK(c.stats.timeouts == t0);
+    CHECK(c.last_cmd.write_us >= 2000000 && c.last_cmd.reply_us >= c.last_cmd.write_us + 1000);
+
+    /* V2: 2 s after the write (first poll stall): the late drain takes the waiting reply */
+    s.preempt_us = 2000000;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
+    CHECK(c.stats.timeouts == t0);
+
+    /* an absent reply still times out cmd_timeout_us after the write, not before */
+    s.preempt_on_write_us = 2000000;
+    s.drop_next_reply = 1;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK); /* retry answers */
+    {
+        const struct smc_timeout_record *r = smc_client_timeout_record(&c, c.stats.timeouts);
+        CHECK(r && r->write_us >= 2000000);
+        CHECK(r->elapsed_us - r->write_us >= c.cmd_timeout_us); /* the SMC had the full window */
+        CHECK(r->key == smc_key_from_str("BUIC") && r->send_us > 0);
+        CHECK(r->retry_offset_us >= r->elapsed_us && r->caller == SMC_CALLER_UNKNOWN);
+    }
+    s.reply_delay_us = 0;
+    CHECK(no_writes(&s));
+}
+
 /* Review findings 2, 3, 9, 11 (RED before the fix). */
 static void test_review_fixes(void)
 {
@@ -2041,6 +2082,7 @@ int main(void)
     test_reply_after_preemption();
     test_read_retry();
     test_retry_discriminator();
+    test_deadline_after_write();
     test_review_fixes();
     test_live_attach();
     test_ring();

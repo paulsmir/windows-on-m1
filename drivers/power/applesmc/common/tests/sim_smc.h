@@ -58,6 +58,8 @@ struct sim_smc {
     struct rtk_msg log[SIM_LOG];
     smc_u32 nlog;
     smc_u64 now;
+    smc_u64 preempt_on_write_us; /* one-shot: the clock jumps this much between A2I SEND0 and
+                                  * SEND1 (thread descheduled before the write lands, EXP2995 V1) */
     smc_u64 preempt_us;        /* one-shot: the next stall also advances the clock this much
                                 * (the polling thread descheduled past its deadline, EXP2967) */
 };

@@ -40,12 +40,14 @@ BOOLEAN AppleSmcDrainEventsLocked(PAPPLESMC_DEVICE Ctx)
 
 static int ReadMsld(PAPPLESMC_DEVICE Ctx, smc_u8 *closed)
 {
+    smc_client_set_caller(&Ctx->Client, SMC_CALLER_EVENTS);
     return smc_client_read(&Ctx->Client, SMC_KEY_MSLD, closed, 1) == SMC_OK;
 }
 
 static int ReadBhld(PAPPLESMC_DEVICE Ctx, smc_u32 *v)
 {
     smc_u8 b[4];
+    smc_client_set_caller(&Ctx->Client, SMC_CALLER_EVENTS);
     if (smc_client_read(&Ctx->Client, SMC_KEY_BHLD, b, 4) != SMC_OK)
         return 0;
     *v = (smc_u32)b[0] | ((smc_u32)b[1] << 8) | ((smc_u32)b[2] << 16) | ((smc_u32)b[3] << 24);

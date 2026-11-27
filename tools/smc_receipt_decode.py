@@ -20,6 +20,7 @@ Usage:
         a cold boot, so the identity no longer uses it).
   smc_receipt_decode.py --selftest
 """
+import datetime
 import re
 import struct
 import sys
@@ -55,6 +56,9 @@ TO_RECORDS = 8
 TO_DET = ("Seq WriteUs FullWaitUs A2iPrevOk I2aPrevOk PrevOkAgeUs ProbeA2i ProbeI2a ProbeDelayUs "
           "RetryA2iBefore RetryA2iAfter RetryI2aAfter RetryWriteUs RetryFullWaitUs RetryA2iReply "
           "RetryI2aReply RetryReplyUs").split()
+TO_DET13 = TO_DET + "SendUsLo SendUsHi RetryOffsetUs Key Caller".split()
+CALLER = {0: "unknown", 1: "keypath", 2: "thermal", 3: "battery", 4: "events", 5: "start"}
+SMC_WINDOW_US = 500000  # architect 2026-11-27 (0.1.0.23 gate): the SMC must have had 500 ms after the write
 TO_OUTCOME = {0: "not-retried", 1: "retry-ok", 2: "retry-failed", 3: "is-retry"}
 MBOX_EMPTY = 1 << 17
 ABSENT_PER_COMMANDS = 10000  # architect 2026-11-27: at most 1 absent reply per 10 000 commands
@@ -137,13 +141,35 @@ def decode_telemetry(b):
     if v >= 12:
         det = {}
         for i in range(TO_RECORDS):
-            r, off = _u32s(b, off, TO_DET)
+            r, off = _u32s(b, off, TO_DET13 if v >= 13 else TO_DET)
+            if v >= 13:
+                r["SendUs"] = r["SendUsLo"] | (r["SendUsHi"] << 32)
             if r["Seq"]:
                 det[r["Seq"]] = r
         for r in t["TimeoutRecords"]:
             if r["Seq"] in det:
                 r["Detail"] = det[r["Seq"]]
     return t
+
+
+def timeline_line(t, r):
+    """0.1.0.23: absolute times of one timeout (interrupt time since boot; UTC via BootTimeUnix,
+    informative: the driver takes BootTimeUnix at start, before a cold-boot clock correction)."""
+    d = r["Detail"]
+    s0 = d["SendUs"]
+
+    def at(us):
+        utc = datetime.datetime.fromtimestamp(t.get("BootTimeUnix", 0) + us / 1e6, datetime.timezone.utc)
+        return f"{us / 1e6:.6f}s({utc.strftime('%H:%M:%S.%f')[:-3]}Z)"
+    key = d["Key"].to_bytes(4, "big").decode("latin1") if d["Key"] else "-"
+    parts = [f"TIMEOUT_TIME seq={r['Seq']} key={key} caller={CALLER.get(d['Caller'], d['Caller'])}",
+             f"send={at(s0)}", f"write={at(s0 + d['WriteUs'])}", f"timeout={at(s0 + r['ElapsedUs'])}",
+             f"smc_window_us={smc_window_us(r)}"]
+    if d["RetryOffsetUs"]:
+        parts.append(f"retry_send={at(s0 + d['RetryOffsetUs'])}")
+        if d["RetryReplyUs"]:
+            parts.append(f"retry_reply={at(s0 + d['RetryOffsetUs'] + d['RetryReplyUs'])}")
+    return " ".join(parts)
 
 
 def mbox_ctrl(w):
@@ -188,6 +214,51 @@ def discriminate(r):
                 "retry answered with A2I still non-empty" if d["RetryReplyUs"] else "retry not answered")
         return f"QUEUED_AT_RETRY (original still in A2I when the retry was written; {tail})"
     return f"UNCLASSIFIED (at_timeout cnt{at['cnt']} probe cnt{pr['cnt']} retry_after cnt{ra['cnt']})"
+
+
+def smc_window_us(r):
+    """Time the SMC had between our write landing and the timeout decision (v12+)."""
+    d = r.get("Detail")
+    if not d or not r["TxWritten"]:
+        return None
+    return r["ElapsedUs"] - d["WriteUs"]
+
+
+def retry_gate_0123(t):
+    """0.1.0.23 runs (architect, fixed 2026-11-27): the v11 totals except TimeoutsTx, and per
+    timeout a class instead of 'TX accepted, no RX'. TAKEN_NO_REPLY / TAKEN_LATE_NO_REPLY with
+    the retry OK, and QUEUED_AT_RETRY when the SMC had >= 500 ms (reported as an SMC stall), are
+    allowed up to 1 per 10 000 commands. Any timeout where the SMC had < 500 ms after the write
+    fails (the deadline fix did not hold); every other class fails. Returns (fails, notes)."""
+    fails, notes = [], []
+    for label, ok in (("KeyErrors 0", t["KeyErrors"] == 0),
+                      ("KeyDisabled 0 (no hold-off)", t["KeyDisabled"] == 0),
+                      ("IdMismatch 0", t["IdMismatch"] == 0),
+                      ("RetriesFailed 0", t["RetriesFailed"] == 0),
+                      ("KeyRefused 0", t["KeyRefused"] == 0),
+                      ("every timeout has a record (<= 8)", t["TimeoutRecordCount"] <= TO_RECORDS
+                       and len(t["TimeoutRecords"]) == t["TimeoutRecordCount"])):
+        if not ok:
+            fails.append(label)
+    allowed = 0
+    for r in t["TimeoutRecords"]:
+        w = smc_window_us(r)
+        cls = discriminate(r) or ""
+        if w is not None and w < SMC_WINDOW_US:
+            fails.append(f"timeout {r['Seq']}: SMC had {w} us after the write (< {SMC_WINDOW_US}; deadline fix did not hold)")
+            continue
+        if r["Outcome"] == 1 and cls.startswith(("TAKEN_NO_REPLY", "TAKEN_LATE_NO_REPLY")):
+            allowed += 1
+            notes.append(f"timeout {r['Seq']}: {cls.split(' ')[0]} recovered (SMC window {w} us)")
+        elif r["Outcome"] == 1 and cls.startswith("QUEUED_AT_RETRY"):
+            allowed += 1
+            notes.append(f"timeout {r['Seq']}: SMC_STALL (QUEUED_AT_RETRY, SMC window {w} us) - report with the timeline")
+        else:
+            fails.append(f"timeout {r['Seq']}: class {cls.split(' ')[0] or 'none'} outcome "
+                         f"{TO_OUTCOME.get(r['Outcome'], r['Outcome'])} not allowed")
+    if allowed * ABSENT_PER_COMMANDS > t["Commands"]:
+        fails.append(f"allowed timeouts {allowed} > Commands/{ABSENT_PER_COMMANDS}")
+    return fails, notes
 
 
 def retry_gate(t):
@@ -375,9 +446,16 @@ def show(vals):
                 v = discriminate(r)
                 if v:
                     print(f"DISCRIMINATOR seq={r['Seq']} {v}")
+                if "SendUs" in d:
+                    print(timeline_line(t, r))
         if t.get("Version", 0) >= 11:
             g = retry_gate(t)
             print("RETRY_GATE", "PASS" if not g else "FAIL " + "; ".join(g))
+        if t.get("Version", 0) >= 13:
+            g, notes = retry_gate_0123(t)
+            print("GATE_0123", "PASS" if not g else "FAIL " + "; ".join(g))
+            for n in notes:
+                print("GATE_0123_NOTE", n)
         if "KeyInfo" in t:
             print("KEYS", " ".join(f"{k}:{vi[3]}/{vi[1]}" + (f"/r{vi[4]:#x}" if vi[4] else "")
                                    for k, vi in t["KeyInfo"].items()))
@@ -531,6 +609,41 @@ def selftest():
     assert discriminate(dict(q, Detail=dict(det, RetryA2iAfter=0x206801 | (1 << 18)))).startswith("OVERWRITE")
     assert discriminate(dict(q, Outcome=0, Detail=det)) is None
     assert retry_gate(t12) and "TimeoutsTx 0 (our TX always accepted)" in retry_gate(t12)
+    # v13 (0.1.0.23): timeline fields + GATE_0123 classes
+    def v13(recs, dets, commands=40000):
+        b = bytearray(v11(tx=1, recs=recs, commands=commands))
+        struct.pack_into("<I", b, 4, 13)
+        for i in range(TO_RECORDS):
+            d = dets[i] if i < len(dets) else dict.fromkeys(TO_DET13, 0)
+            b += struct.pack(f"<{len(TO_DET13)}I", *(d[n] for n in TO_DET13))
+        return bytes(b)
+    taken = dict(ok_rec, ElapsedUs=520000, A2iBefore=0x26601, A2iAfter=0x106701, A2iAtTimeout=0x27701)
+    d13 = dict.fromkeys(TO_DET13, 0)
+    d13.update(Seq=1, WriteUs=5, ProbeDelayUs=10010, ProbeA2i=0x27701, RetryA2iAfter=0x27801,
+               RetryReplyUs=40, RetryA2iReply=0x28801, PrevOkAgeUs=40000, SendUsLo=0x5000_0000,
+               SendUsHi=1, RetryOffsetUs=531000, Key=0x54434D7A, Caller=2)
+    t13 = decode_telemetry(v13([taken], [d13]))
+    dd = t13["TimeoutRecords"][0]["Detail"]
+    assert dd["SendUs"] == (1 << 32) | 0x5000_0000 and dd["Caller"] == 2
+    g, notes = retry_gate_0123(t13)
+    assert g == [] and "TAKEN_NO_REPLY recovered" in notes[0], (g, notes)
+    line = timeline_line(t13, t13["TimeoutRecords"][0])
+    assert "key=TCMz caller=thermal" in line and "smc_window_us=519995" in line and "retry_reply=" in line
+    # the SMC had < 500 ms after the write -> FAIL (EXP2995 V1 shape)
+    v1 = dict(taken, ElapsedUs=2428532)
+    g, _ = retry_gate_0123(decode_telemetry(v13([v1], [dict(d13, WriteUs=2000000)])))
+    assert any("deadline fix did not hold" in f for f in g), g
+    # queued at the retry with a full window -> allowed, SMC_STALL note
+    q13 = dict(taken, A2iAtTimeout=0x106701)
+    g, notes = retry_gate_0123(decode_telemetry(v13([q13], [dict(d13, ProbeA2i=0x106701, RetryA2iAfter=0x206801)])))
+    assert g == [] and "SMC_STALL" in notes[0], (g, notes)
+    # not written / not retried / ratio -> FAIL
+    g, _ = retry_gate_0123(decode_telemetry(v13([dict(taken, TxWritten=0)], [d13])))
+    assert any("NOT_WRITTEN" in f for f in g), g
+    g, _ = retry_gate_0123(decode_telemetry(v13([dict(taken, Outcome=0)], [d13])))
+    assert any("not allowed" in f for f in g), g
+    g, _ = retry_gate_0123(decode_telemetry(v13([taken], [d13], commands=9999)))
+    assert any("Commands/10000" in f for f in g), g
     text = ("    SmcTelemetry    REG_BINARY    " + bytes(v6).hex().upper() + "\n"
             "    StartCount    REG_DWORD    0x2\n")
     assert parse_reg(text)["StartCount"] == 2

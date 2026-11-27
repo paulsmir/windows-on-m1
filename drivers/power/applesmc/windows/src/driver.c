@@ -476,6 +476,7 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     smc_client_init(&ctx->Client, &platform, (smc_u64)ctx->SramPhysical.QuadPart,
                     (smc_u64)ctx->SramLength);
     ctx->Probed = FALSE;
+    smc_client_set_caller(&ctx->Client, SMC_CALLER_START);
     /*
      * Default (not armed): live attach only, one SMC READ_KEY "#KEY", no management message.
      * Armed (device key AllowRtkitWake=1, one-shot): the Asahi wake directly, without a live

@@ -209,6 +209,8 @@ static void w64(void *ctx, smc_u32 off, smc_u64 v)
     struct sim_smc *s = ctx;
     if (off == SMC_MBOX_A2I_SEND0) {
         s->pending_send0 = v;
+        s->now += s->preempt_on_write_us;
+        s->preempt_on_write_us = 0;
         return;
     }
     assert(off == SMC_MBOX_A2I_SEND1);

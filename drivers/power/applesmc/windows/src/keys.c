@@ -53,6 +53,7 @@ BOOLEAN AppleSmcThermalRead(PAPPLESMC_DEVICE Ctx, smc_key Key, ULONG Size, ULONG
         Ctx->ThermalPath.requests++;
         Ctx->ThermalPath.refused++;
     } else {
+        smc_client_set_caller(&Ctx->Client, SMC_CALLER_THERMAL);
         smc_keypath_do(&Ctx->ThermalPath, &Ctx->Client, AppleSmcNowUs(), &q, &r);
     }
     WdfWaitLockRelease(Ctx->Lock);
@@ -134,6 +135,7 @@ void AppleSmcKeyIoctl(PAPPLESMC_DEVICE Ctx, WDFREQUEST Request)
         Ctx->KeyPath.requests++;
         Ctx->KeyPath.refused++;
     } else {
+        smc_client_set_caller(&Ctx->Client, SMC_CALLER_KEYPATH);
         smc_keypath_do(&Ctx->KeyPath, &Ctx->Client, AppleSmcNowUs(), &q, &r);
     }
     RtlZeroMemory(out, sizeof(*out));

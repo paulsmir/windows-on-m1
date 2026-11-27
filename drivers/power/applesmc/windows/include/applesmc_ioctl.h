@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 12u
+#define APPLESMC_TELEMETRY_VERSION 13u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -105,6 +105,14 @@ typedef struct _APPLESMC_TELEMETRY {
         unsigned int RetryA2iBefore, RetryA2iAfter, RetryI2aAfter; /* around the retry's write */
         unsigned int RetryWriteUs, RetryFullWaitUs;
         unsigned int RetryA2iReply, RetryI2aReply, RetryReplyUs; /* at its reply (0: none) */
+        /* v13 (0.1.0.23): interrupt time (us since boot, same base as SinceBootMs) at the
+         * original send start; write = +WriteUs, timeout = +ElapsedUs, retry send =
+         * +RetryOffsetUs, retry reply = +RetryOffsetUs+RetryReplyUs */
+        unsigned int SendUsLo, SendUsHi;
+        unsigned int RetryOffsetUs;            /* 0: no retry */
+        unsigned int Key;                      /* READ_KEY key (big-endian 4CC); else 0 */
+        unsigned int Caller;                   /* 0 unknown, 1 key path (logger), 2 thermal zone,
+                                                * 3 battery, 4 lid/buttons, 5 start/probe */
     } TimeoutDetail[8];
 } APPLESMC_TELEMETRY;
 

@@ -641,7 +641,7 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_inf_version(self):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
-        self.assertIn("DriverVer=11/27/2026,0.1.0.22", inf)
+        self.assertIn("DriverVer=11/27/2026,0.1.0.23", inf)
 
     def test_dsd_names_match_generator(self):
         """Every _DSD property the sensor reads is emitted by the generator, and vice versa."""
