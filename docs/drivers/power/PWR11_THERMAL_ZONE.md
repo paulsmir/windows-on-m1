@@ -2163,3 +2163,15 @@ The script printed INCOMPLETE only because of its stand-in check `samples >= SEC
 - Seen in EXP2990 and EXP2999 p4 (one thread at 0.545×) and in every full-speed all8 run (0.50–0.52×).
 - No visible process accounts for the lost time.
 - "DPC/ISR or HV steal on one vCPU" is a **hypothesis**. The B17 tool's per-thread GetThreadTimes and processor histogram test it.
+
+### B17/B18 tool: `tools/b17_cpubench` (e638ef7e; kit `.local/handoff/night-20261126/b17bench-1`)
+- Blocks on P (process affinity 0xF0, 4 threads, 60 s each):
+  - F: a dependent add/xor chain, 2 single-cycle ops per step. The MSVC ARM64 listing shows 32 dependent add/eor per loop.
+  - C8 and C64: BCrypt SHA256.
+  - I8 and I64: the portable ARMv8 `sha256_i`. The listing shows 16 sha256h, 16 sha256h2, 12 su0, 12 su1.
+  - Every hash message is 128 x 64 KiB updates plus a finish. The 8 MiB blocks stream a per-thread buffer; the 64 KiB blocks reuse one cache-resident chunk. So the call pattern is identical and only the memory footprint differs.
+- E (0x0F): C8 and I8, reported only.
+- Per thread: the mask actually obtained, user and kernel time, QueryThreadCycleTime, a GetCurrentProcessorNumber histogram, and a 3 s pre-block clock (fpre) for the drift check.
+- Rule (`b17_verdict.py`, preregistered), applied in order: MODEL → DRIFT → R1 CLOCK_STEAL (F < 0.95 x 2988) → R2 MEMORY_PATH (C64 ≥ 1.07 x C8) → R3 LIBRARY (I64 ≥ 1.07 x C64) → R4 LIBRARY_OR_CORE_PENDING_IMAC. B18 classes are printed per half-rate thread.
+- **Amendment before any data:** the draft R3 compared I64 with the macOS rate Rm. On the host Mac (M4 Pro), `sha256_i` measures about 16 % below CommonCrypto (2645 vs 3155 MB/s; an ordering variant made no difference). So that comparison could not attribute the gap to the library. R3 is now Windows-internal. Rm only enters the printed gap, which is why the missing raw `load-p4.csv` does not block the run. The library-vs-corecrypto split needs `cpuload_mac -DWITH_SHA256_I … i` in the next macOS session.
+- Per-SoC constants: the `SOC` table in `b17_verdict.py` (t8103: P 2988 nominal, 3204 single). The M4 Pro row is added after a measurement.
