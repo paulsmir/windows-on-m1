@@ -1685,6 +1685,6 @@ A bounded quarantine (e.g. free a timed-out id after N later successful commands
 
 ### PORTABILITY
 
-- Nothing in 0.1.0.21 is J313-specific. The mailbox CONTROL bits are the ASC layout shared by M1–M3 (m1n1 `asc.c`, Linux `mailbox.c` `apple_mbox_asc`); the M3 mailbox layout in Linux uses other offsets, which the platform layer would map.
+- Nothing in 0.1.0.21 is J313-specific. The mailbox CONTROL bits are the ASC layout used by the SMC on M1 and later SoCs (m1n1 `asc.c`, Linux `mailbox.c` ASC variant); the separate "m3" mailbox variant in Linux uses other offsets and would be mapped by the platform layer if an SoC used it for the SMC (U, M4 Pro: check its ADT `compatible`).
 - The retry and the records live in `common/`.
 - The record keeps no key names: class only.
