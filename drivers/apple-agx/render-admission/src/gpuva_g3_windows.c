@@ -4050,6 +4050,15 @@ static unsigned int AdmissionG4RenderParseFlags(ADMISSION_CONTEXT *adapter) {
       ? APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT : 0u);
 }
 
+/* B23 (C10 fix, EXP3035): BeginJobAs reparses the BOUND image, whose header
+ * the bind composed itself as v2 (AppleAgxG4ComposeHeaderV2, PROCESS_VA) with
+ * the lease kept apart in G4Lease. The submit parse of the UMD envelope
+ * already required a leased scene; the reparse re-proves the ranges of that
+ * v2 recomposition without the flag, and the leased scene from G4Lease. */
+static unsigned int AdmissionG4BoundRenderParseFlags(ADMISSION_CONTEXT *adapter) {
+  return AdmissionG4RenderParseFlags(adapter) & ~APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY;
+}
+
 /* Packet: the job's own description (rc102: a successor's is its kicked
  * entry's). *Refusal (rc102 receipt, may be NULL): 0 begun, 1 the active-
  * job state (depth 1: another job; successor: not N's process, or a
@@ -4177,6 +4186,7 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       }
     }
     if ((image->G4Lease.SceneId && !private_scene) || image->BoundFence != fence ||
+        (!image->G4WithCompute && image->G4Lease.SceneId == 0u) ||
         image->G4CommandBytes == 0u ||
         image->G4CommandBytes > APPLE_AGX_G4_NATIVE_MAX_BYTES ||
         !prelude_valid ||
@@ -4184,7 +4194,7 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
             (unsigned int)sizeof(image->G4Header) + image->G4CommandBytes,
             (unsigned int)sizeof(image->G4Header) + image->G4CommandBytes,
             image->G4Header.Base.CommandVa, image->G4CommandBytes,
-            ADMISSION_G4_RENDER_PARSE_FLAGS(adapter),
+            AdmissionG4BoundRenderParseFlags(adapter),
             private_scene ? AdmissionG4PrivateGraphAccess : AdmissionG4GraphAccessTyped,
             private_scene ? (void *)private_scene : (void *)process,
             &g4_view, NULL) != AppleAgxG4ParseOk) ||
