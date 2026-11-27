@@ -1,7 +1,7 @@
 # thermal-guard.ps1: kit-side stop rule for unclamped CPU blocks (PWR11 TZ1P01, architect condition 2026-11-27).
 # With no TZCP passive trip and no _CRT, this script is the run's only thermal guard. It reads the bench SMC log
 # (smcsensor.exe log, columns utc,t_s,key,value,raw_hex,type,status) and stops the load when a bound is crossed:
-#   TCMz >= 118.0 C on every row for >= 10 s, or any TCMz row >= 120.5 C, or Te3z >= 111.0 C for >= 10 s,
+#   TCMz >= 118.0 C on every row for >= 10 s, or any TCMz row >= 120.5 C, or Te3z >= 110.0 C for >= 10 s (below SOCHOT 111; architect 2026-11-27),
 #   or no fresh TCMz row for 30 s (the guard cannot see the die: stop rather than run blind).
 # Bounds (from the record): Windows P-only TCMz maxima 109.8-113.2 (EXP2981/2990/2995/2999), all-core 117.3 (EXP2990)
 # unclamped; GravityMark firmware plateau 118-120, observed maximum 120.3 (EXP2937); Te3z SOCHOT 111.
@@ -9,7 +9,7 @@
 # Exit 0 = window ended without a stop, 1 = stopped (bound crossed), 2 = stopped (log stale or unreadable).
 param([string]$SmcLog = 'C:\Users\pavel\smc016\smc-log.csv', [string]$KillMatch = 'cpuload.ps1',
       [int]$Seconds = 1500, [string]$Out = 'C:\Users\pavel\thermal-guard.txt',
-      [double]$TcmzHold = 118.0, [double]$TcmzTrip = 120.5, [double]$Te3zHold = 111.0,
+      [double]$TcmzHold = 118.0, [double]$TcmzTrip = 120.5, [double]$Te3zHold = 110.0,
       [int]$HoldS = 10, [int]$StaleS = 30)
 $ErrorActionPreference = 'Stop'
 function Stamp { [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') }
