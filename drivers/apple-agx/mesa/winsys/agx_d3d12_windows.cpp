@@ -155,6 +155,9 @@ struct AGX_D3D12_OWNER {
   unsigned long long DiagArgsWritten[AGX_D3D12_DIAG_ARGS_SLOTS];
   unsigned long long DiagArgsNext;
   UINT DiagArgsState;
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+  struct AgxK48Gate *K48Gate; /* agx_d3d12_k48_gate.h */
+#endif
   unsigned long long LevelRingUsed;
   void *LevelScratch;
   unsigned long long LevelScratchBytes;
@@ -505,6 +508,90 @@ static void shader_stats_message(void *data, unsigned *id, enum util_debug_type 
   v[AGX_WIN32_STATS_SHARED] = tag ? tag->Shared : 0u;
   AdmissionUmdDiagnostic("measure-d3d12-shader-stats", S_OK, v, AGX_WIN32_STATS_COUNT);
 }
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* K48 transplant (agx_win32_shader_replace.h), diagnostic builds only:
+ * APPLE_AGX_D3D12_SHADER_REPLACE=<16 hex hash>:<path> names one compute
+ * shader (the hash of the stats tag) and the blob that replaces its code.
+ * The file is read once; measure-d3d12-shader-replace-setup says whether it
+ * was taken {loaded, bytes, hash hi, hash lo}, measure-d3d12-shader-replace
+ * names each swap {hash hi, hash lo, result, code bytes, fnv, push count}. */
+#include "agx_win32_shader_replace.h"
+static void k48_gate_destroy(AGX_D3D12_OWNER *owner); /* agx_d3d12_k48_gate.h */
+static INIT_ONCE g_shader_replace_once = INIT_ONCE_STATIC_INIT;
+static unsigned long long g_shader_replace_hash;
+static uint8_t *g_shader_replace_data;
+static size_t g_shader_replace_size;
+static unsigned g_shader_replace_gate; /* gate mode: the dispatch index (1-based) of the gate */
+static char g_shader_replace_dir[MAX_PATH];
+static thread_local bool t_shader_replace_force;
+static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
+  char spec[600];
+  UINT v[4] = {};
+  const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_SHADER_REPLACE", spec, sizeof(spec));
+  const char *path = NULL;
+  unsigned long long hash = 0;
+  if (!length || length >= sizeof(spec)) return TRUE;
+  if (agx_win32_replace_spec(spec, &hash, &path)) {
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    LARGE_INTEGER bytes = {};
+    if (file != INVALID_HANDLE_VALUE) {
+      if (GetFileSizeEx(file, &bytes) && bytes.QuadPart > static_cast<LONGLONG>(AGX_WIN32_REPLACE_HEADER) &&
+          bytes.QuadPart <= static_cast<LONGLONG>(AGX_WIN32_REPLACE_HEADER + AGX_WIN32_REPLACE_MAX_CODE)) {
+        uint8_t *data = static_cast<uint8_t *>(malloc(static_cast<size_t>(bytes.QuadPart)));
+        DWORD got = 0;
+        if (data && ReadFile(file, data, static_cast<DWORD>(bytes.QuadPart), &got, NULL) && static_cast<LONGLONG>(got) == bytes.QuadPart) {
+          g_shader_replace_data = data;
+          g_shader_replace_size = got;
+          g_shader_replace_hash = hash;
+        } else {
+          free(data);
+        }
+      }
+      CloseHandle(file);
+    }
+  }
+  char gate[MAX_PATH + 16];
+  const DWORD gate_length = GetEnvironmentVariableA("APPLE_AGX_D3D12_K48_GATE", gate, sizeof(gate));
+  if (gate_length && gate_length < sizeof(gate)) {
+    char *colon = NULL;
+    const unsigned long nth = strtoul(gate, &colon, 10);
+    if (nth && colon && *colon == ':' && colon[1]) {
+      g_shader_replace_gate = static_cast<unsigned>(nth);
+      strncpy_s(g_shader_replace_dir, sizeof(g_shader_replace_dir), colon + 1, _TRUNCATE);
+    }
+  }
+  v[0] = (g_shader_replace_data ? 1u : 0u) | (g_shader_replace_gate ? 2u : 0u);
+  v[1] = static_cast<UINT>(g_shader_replace_size);
+  v[2] = static_cast<UINT>(hash >> 32);
+  v[3] = static_cast<UINT>(hash);
+  AdmissionUmdDiagnostic("measure-d3d12-shader-replace-setup", g_shader_replace_data ? S_OK : E_INVALIDARG, v, 4);
+  return TRUE;
+}
+extern "C" const uint8_t *agx_win32_shader_replace_lookup(mesa_shader_stage stage, size_t *size) {
+  if (stage != MESA_SHADER_COMPUTE || !size) return NULL;
+  InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
+  const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
+  if (!g_shader_replace_data || !tag || tag->Hash != g_shader_replace_hash) return NULL;
+  if (g_shader_replace_gate && !t_shader_replace_force) return NULL; /* gate mode: only the shadow compile */
+  *size = g_shader_replace_size;
+  return g_shader_replace_data;
+}
+/* gate mode (APPLE_AGX_D3D12_K48_GATE=<nth dispatch>:<dir>, agx_d3d12_k48_gate.h): the normal compile stays
+ * ours and the DDI compiles a shadow pipeline with the force flag; 0 = not the gate shader / not configured */
+extern "C" void AgxD3d12OwnerShaderReplaceForce(int on) { t_shader_replace_force = on != 0; }
+extern "C" unsigned AgxD3d12OwnerShaderReplaceGate(unsigned tag, char *dir, unsigned dir_bytes) {
+  InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
+  if (!g_shader_replace_gate || !g_shader_replace_data || static_cast<unsigned>(g_shader_replace_hash) != tag) return 0u;
+  if (dir && dir_bytes) strncpy_s(dir, dir_bytes, g_shader_replace_dir, _TRUNCATE);
+  return g_shader_replace_gate;
+}
+extern "C" void agx_win32_shader_replace_receipt(uint32_t result, uint32_t code_size, uint32_t fnv, uint32_t push_count) {
+  const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
+  const UINT v[6] = {tag ? static_cast<UINT>(tag->Hash >> 32) : 0u, tag ? static_cast<UINT>(tag->Hash) : 0u, result,
+                     code_size, fnv, push_count};
+  AdmissionUmdDiagnostic("measure-d3d12-shader-replace", result == AGX_WIN32_REPLACE_OK ? S_OK : E_INVALIDARG, v, 6);
+}
+#endif
 /* the tags of one compile (compute) or one draw (graphics), restored after */
 struct ShaderStatsScope {
   const ShaderStatsTag *saved[MESA_SHADER_COMPUTE + 1];
@@ -1588,6 +1675,9 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   if (owner->LevelRing.Resource) AgxD3d12OwnerDestroyBuffer(owner, &owner->LevelRing);
   for (UINT i = 0; i < AGX_D3D12_DIAG_ARGS_SLOTS; ++i) /* K48G */
     if (owner->DiagArgs[i].Resource) AgxD3d12OwnerDestroyBuffer(owner, &owner->DiagArgs[i]);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+  k48_gate_destroy(owner);
+#endif
   if (owner->LevelScratch) HeapFree(GetProcessHeap(), 0, owner->LevelScratch);
   owner->LevelScratch = NULL;
   owner->LevelScratchBytes = 0;
@@ -2271,6 +2361,10 @@ extern "C" unsigned AgxD3d12OwnerDiagIndirectArgs(AGX_D3D12_OWNER *owner, const 
     owner->DiagArgsWritten[w] = k + 1u;
   return source;
 }
+
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+#include "agx_d3d12_k48_gate.h"
+#endif
 
 /* C5: the D3D11 frontend's compute path (agx_d3d11_ddi.cpp
  * CreateComputeShader11/Dispatch11) on this owner's context. */
