@@ -226,6 +226,12 @@ agx_win32_fold_prepare(struct agx_context *ctx, struct agx_batch *wb,
                           "Indirect stream count");
       return;
    }
+   /* FOLD-SEAL receipt: what makes Wb hold this draw's inputs (read-only) */
+   render->windows_fold_marks |=
+      (agx_win32_fold_writer(ctx, wb, in->buffer) ? AGX_WIN32_FOLD_SEAL_ARGS : 0u) |
+      (in->indirect_draw_count && agx_win32_fold_writer(ctx, wb, in->indirect_draw_count)
+          ? AGX_WIN32_FOLD_SEAL_COUNT : 0u) |
+      (agx_win32_fold_target(ctx, wb) ? AGX_WIN32_FOLD_SEAL_TARGET : 0u);
    if (agx_win32_fold_owner(wb) == render)
       return;
    wb->windows_expand_fold = true;

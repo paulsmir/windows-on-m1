@@ -604,7 +604,7 @@ int main(void) {
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
         self.assertIn('const unsigned ta = AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude | folded);', owner)
         batch = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c').read_text()
-        self.assertIn('AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch));', batch)
+        self.assertIn('AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |\n                                agx_win32_fold_seal_kind(batch));', batch)
         # the flag: only a plain render (no compute command), only with the KMD feature
         self.assertIn('command_header=compute ? agx_cmd_header(false,DRM_ASAHI_BARRIER_NONE,1) :\n'
                       '#ifdef _MSC_VER\n'

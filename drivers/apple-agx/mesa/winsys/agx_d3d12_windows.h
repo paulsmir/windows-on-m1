@@ -554,6 +554,11 @@ typedef struct {
    * tokens, which tag their compiled statistics (0 bytes: no stage) */
   unsigned long long StatsHash[5];
   unsigned StatsBytes[5];
+  /* OV6c (job-tracker ranges only, never the command stream): how the
+   * compiled VS reaches UAV-class memory (dxbc_nir_memory_access): 0 none
+   * (its UAV bindings are not accessed), 1 reads only, 2 writes. Read only
+   * when Vs is set; a zeroed struct (not compiled) is treated as writing. */
+  unsigned VsMemoryAccess;
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);

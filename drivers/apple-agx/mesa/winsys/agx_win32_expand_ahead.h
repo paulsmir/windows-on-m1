@@ -214,6 +214,25 @@ agx_win32_fold_kind(const struct agx_batch *batch)
    return batch->windows_fold_marks ? AGX_WIN32_FOLD_KIND_FLAG : 0u;
 }
 
+/* FOLD-SEAL (receipt only, GMCPU/OV6C follow-up): why a render's sealed
+ * expansion batch Wb holds its folded draws, OR-ed over them in the render's
+ * windows_fold_marks: Wb is the recorded writer of the arguments BO, of the
+ * count BO, or of a bound target (agx_win32_fold_writer / _target, per BO).
+ * The render-batch kind carries them << AGX_WIN32_FOLD_SEAL_KIND_SHIFT
+ * (0x400 args, 0x800 count, 0x1000 target) for the D3D12 receipt. No
+ * decision reads these bits: agx_win32_fold_kind and the MARK_* tests are
+ * unchanged by them (they are set only next to MARK_RENDER). */
+#define AGX_WIN32_FOLD_SEAL_ARGS 0x10u
+#define AGX_WIN32_FOLD_SEAL_COUNT 0x20u
+#define AGX_WIN32_FOLD_SEAL_TARGET 0x40u
+#define AGX_WIN32_FOLD_SEAL_MASK 0x70u
+#define AGX_WIN32_FOLD_SEAL_KIND_SHIFT 6u
+static inline unsigned
+agx_win32_fold_seal_kind(const struct agx_batch *batch)
+{
+   return (batch->windows_fold_marks & AGX_WIN32_FOLD_SEAL_MASK) << AGX_WIN32_FOLD_SEAL_KIND_SHIFT;
+}
+
 /* Wb's render while Wb is sealed for it, else NULL. */
 static inline struct agx_batch *
 agx_win32_fold_owner(struct agx_batch *wb)

@@ -771,6 +771,10 @@ static UINT owner_ov8_sequence[3];
  * nibble = render set Overflow bits | compute set Overflow bits << 2
  * (AGX_D3D12_JOB_RANGE_FULL 1, _NULL 2), 0 = both sets placeable. */
 static UINT owner_ov5_overflow_sequence;
+/* R6-ADMIT receipt (agx_d3d12_job_barriers.h AGX_D3D12_JOB_ADMISSION): per
+ * position of a render-after-compute batch, the OV5 verdict buckets with and
+ * without the prelude flag, under any job tracker (no OV2 feature needed) */
+static AGX_D3D12_JOB_ADMISSION owner_admission;
 extern "C" volatile unsigned AgxWin32Ov5Feature;
 /* OV4 (opt-in APPLE_AGX_D3D12_OV4=1, only with the OV2 feature) */
 static BOOL owner_ov4(void) {
@@ -1142,9 +1146,22 @@ extern "C" void AgxD3d12OwnerJobSplit(AGX_D3D12_OWNER *owner) {
   (void)split;
 #endif
 }
+/* R6-ADMIT: cumulative rows, one per position, every 64th execution that
+ * held a render-after-compute batch (the last block of a log is the total) */
+static void owner_admission_receipt_locked(void) {
+  if (!AgxD3d12JobAdmitExecution(&owner_admission) || (owner_admission.Executions & 63u) ||
+      !AdmissionUmdMeasureEnabled())
+    return;
+  for (unsigned p = 0; p < AGX_D3D12_JOB_ADMIT_POSITIONS; ++p) {
+    UINT values[AGX_D3D12_JOB_ADMIT_VALUES];
+    AgxD3d12JobAdmitValues(&owner_admission, p, values);
+    AdmissionUmdDiagnostic("measure-d3d12-r6-admission", S_OK, values, AGX_D3D12_JOB_ADMIT_VALUES);
+  }
+}
 extern "C" void AgxD3d12OwnerJobExecution(unsigned known) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   owner_ov2_receipt_locked();
+  owner_admission_receipt_locked();
   AgxD3d12JobBarrierExecution(&owner_job_barriers, known);
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
@@ -1322,10 +1339,18 @@ static unsigned owner_batch_kind(unsigned kind) {
    * (PF1, AGX_D3D12_JOB_FOLDED << 8) for a batch that took part in a fold */
   const unsigned prelude = (kind >> 8) & 1u;
   const unsigned folded = (kind >> 8) & AGX_D3D12_JOB_FOLDED;
+  /* FOLD-SEAL receipt bits (agx_win32_expand_ahead.h AGX_WIN32_FOLD_SEAL_*
+   * << AGX_WIN32_FOLD_SEAL_KIND_SHIFT): args BO, count BO, bound target */
+  const unsigned seal = (kind >> 10) & 7u;
   kind &= 0xffu;
   if (!AgxD3d12OwnerJobBarriersEnabled()) return 0u;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   owner_cross_exact_next = 0u; /* N4c-v4: set again below for an execution-first compute */
+  /* R6-ADMIT (receipt only): every render-after-compute batch, OV2 feature or not */
+  if (kind == 1u && owner_job_barriers.PreviousKind == 2u)
+    AgxD3d12JobAdmitNote(&owner_admission, AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude | folded),
+                         AgxD3d12JobRenderTaRefusal(&owner_job_barriers, folded), seal,
+                         AgxD3d12JobArgsOverlap(&owner_job_barriers));
   if (kind == 1u && AgxWin32Ov2Feature && owner_job_barriers.PreviousKind == 2u) {
     const unsigned ta = AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude | folded);
     if (owner_ov5_renders < 8u) {
@@ -4745,7 +4770,7 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
                            uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], uint32_t passthrough_registers = 0,
                            uint32_t passthrough_positions = 0, const struct dxbc_nir_xfb *xfb = NULL,
                            unsigned tir_samples = 0, struct nir_shader **tir_clone = NULL,
-                           const struct nir_shader *tir_wrap_ps = NULL) {
+                           const struct nir_shader *tir_wrap_ps = NULL, unsigned *memory_access = NULL) {
   struct dxbc_nir_error error = {};
   /* C37: a hull shader also takes its output signature's pass-through
    * registers (the D3D11 frontend's create_tessellation_shader); C39: the
@@ -4760,6 +4785,8 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
     dump_shader_input(tokens, stage, 1u);
     return NULL;
   }
+  /* OV6c (job-tracker ranges only): none / read / write of UAV-class memory */
+  if (memory_access) *memory_access = dxbc_nir_memory_access(nir);
   /* EXP1878G: name the slot-gathering refusal (2 SRV, 3 UAV dimensions) */
   const bool srv_ok = dxbc_nir_srv_dimensions(nir, dimensions);
   const bool uav_ok = srv_ok && dxbc_nir_uav_dimensions(nir, uav_dimensions);
@@ -4925,7 +4952,9 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
             (desc->Gs ? 1u : 0u) | (desc->Hs ? 2u : 0u) | (so ? 4u : 0u) | (desc->ConservativeRaster ? 8u : 0u), 0u);
   struct nir_shader *vs_io = NULL, *ds_io = NULL, *fs_io = NULL;
   graphics->Vs = create_shader(pipe, desc->Vs, MESA_SHADER_VERTEX, &graphics->VsBindings, graphics->VsSrvDimensions,
-                               graphics->VsUavDimensions, 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL);
+                               graphics->VsUavDimensions, 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL,
+                               NULL, &graphics->VsMemoryAccess);
+  if (!graphics->Vs) graphics->VsMemoryAccess = DXBC_NIR_MEMORY_WRITE;
   graphics->Hs = desc->Hs ? create_shader(pipe, desc->Hs, MESA_SHADER_TESS_CTRL, &graphics->HsBindings, graphics->HsSrvDimensions,
                                           graphics->HsUavDimensions, desc->HsPassthroughRegisters, desc->HsPassthroughPositions) : NULL;
   graphics->Ds = desc->Ds ? create_shader(pipe, desc->Ds, MESA_SHADER_TESS_EVAL, &graphics->DsBindings, graphics->DsSrvDimensions,
