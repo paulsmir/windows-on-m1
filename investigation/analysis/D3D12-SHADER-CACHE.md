@@ -192,9 +192,24 @@ Recovery: the feature is off with the opt-out switch; the package rollback is th
 - Cold runs still pay it: first start after install, after a driver update (the build id changes the key), and after cache eviction or cleanup. Test and corpus compiles pay it too, because the cache is off for them.
 - So the cache removes the per-run cost but not the cold-start cost. The static device-address predicate stays worthwhile if it reproduces the kept set exactly. Without it, compile-twice remains correct and its cost moves to cold starts only. (I)
 
-**Security.** Cached values are executable GPU code, loaded from a per-user location on disk. Any value from another driver build, or tampered by another user or process, must fail closed: a miss followed by a compile, never execution. The design requires:
-- the header carries magic, format version, the full key digest (the build id included) and the payload length;
-- an integrity check over the header and payload that a writer cannot forge without the driver's secret. A plain CRC is not enough against tampering. The candidate is a keyed MAC, with the key derived per driver build and stored inside the signed driver binary. (U: whether a per-user secret is needed instead, for when another user can write into this user's D3DSCache.)
-- the decoded binary is checked structurally before use: sizes, offsets, register counts, push ranges and rodata bounds within the limits our compile path enforces. A value that passes the MAC but fails these checks is still a miss.
-- verify mode (recompile on a hit and compare) is on in every diagnostic run and in the first hardware checkpoint.
-- the cache is off whenever any diagnostic or compile-affecting switch is set outside the key.
+**Security (corrected after architect review).** Cached values are executable GPU code, loaded from disk.
+
+Threat model, stated plainly:
+1. **Same-user code.** Any process running as this user can already run arbitrary code as this user, including arbitrary D3D12 work. Out of scope.
+2. **Another user, or a lower-integrity process of this user, writing into this user's cache.** This is the case to settle. The answer depends on where the runtime's D3DSCache lives and on its ACL and integrity label, not on any check we add.
+   - (U) To be read from Microsoft documentation and on the guest: the path; `icacls` on the directory and its files, including the mandatory integrity label; whether a low-integrity process can write it.
+   - (I) A directory under the user's %LOCALAPPDATA% inherits a user-only ACL at medium integrity. Windows' "no write up" policy would then block low-integrity writers. If the guest confirms this, case 2 is closed by the OS.
+   - If the guest shows the directory is writable by others or by low integrity, the cache must not be enabled until the location is fixed.
+3. **Stale or foreign-build values, disk corruption.** The header holds magic, format version, the full key digest (build id included) and the length. An ordinary strong hash (BLAKE3 or SHA-256) covers header and payload. A mismatch is a miss and triggers a compile.
+
+**The MAC is dropped.** Its key would sit in the driver binary, which every local user can read. Under this model it authenticates nothing against case 2's attacker, who can read that binary. Against case 3 the plain strong hash does the same job. Keeping it would claim protection the design does not have.
+
+**The real execution boundary is the structural validator.** A cached binary is used only if it passes every bound our own compile path guarantees: code size, preamble/main offsets, register and preamble-register counts, push ranges, rodata base and size, shared-memory size, and texture/sampler state counts against the PSO's layout. Anything else is a miss and triggers a compile.
+
+**Can a structurally valid hostile binary reach state that a compiled shader cannot?**
+- (I) The application can already run arbitrary shaders through the API. It can also aim root descriptors at any 64-bit GPU VA of its own address space: root UAV and SRV addresses are app-supplied and unguarded. So arbitrary loads and stores inside the process's GPU VA space are already reachable through compiled code. A cached binary adds nothing there.
+- (U) What a raw binary could reach that our compiler never emits:
+  - (a) GPU VA mappings in the process's UAT context that are not app allocations: driver-internal or kernel-visible structures mapped into the user context, such as owner/shared regions, ring or doorbell pages, firmware-visible buffers. This needs a review of what our KMD maps into each user context and with what permissions.
+  - (b) special or uniform registers our compiler never reads, e.g. uniforms beyond the pushed range. Whether they hold another launch's data needs the hardware/firmware model.
+  - (c) instruction encodings our compiler never emits, which could fault or hang the GPU. This is no worse than an app's infinite loop under TDR, but needs the recovery path to hold.
+- Until (a) is reviewed and shows nothing kernel-visible writable from a user context, the claim "no worse than the API" is not made. (a) is a prerequisite of the cache, alongside the D3DSCache ACL check for case 2.
