@@ -38,6 +38,14 @@ struct sim_smc {
     int a2i_hold;              /* one-shot: the next SMC command is never taken from A2I */
     int a2i_held;              /* a message sits untaken in A2I (control reads not-empty) */
     int a2i_full;              /* A2I reads FULL (nothing can be written) */
+    smc_u64 a2i_full_until;    /* != 0: A2I reads FULL while now < this */
+    int a2i_defer;             /* one-shot: the next SMC command (after any hold) stays queued
+                                * behind a held one until the next stall, then both are drained
+                                * in FIFO order (the held one dropped, this one answered) */
+    smc_u64 a2i_deferred;      /* that queued command */
+    int a2i_deferred_n;
+    smc_u64 a2i_take_held_at;  /* != 0: at this time the SMC takes the held message (no reply) */
+    smc_u8 a2i_r, a2i_w;       /* FIFO pointers (CONTROL RPTR/WPTR, 4 bits) */
     smc_u64 inject_before_reply; /* != 0: pushed just before the next SMC reply, then cleared */
     smc_u32 irq;               /* "interrupts": one per message pushed to I2A */
     int crash_after_commands;  /* >0: send a crashlog after this many SMC commands */

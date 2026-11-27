@@ -513,6 +513,7 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     {
         ULONG seq, n = 0, first;
         C_ASSERT(SMC_TIMEOUT_RECORDS == RTL_NUMBER_OF(T->TimeoutRecords));
+        C_ASSERT(SMC_TIMEOUT_RECORDS == RTL_NUMBER_OF(T->TimeoutDetail));
         first = c->stats.timeouts > SMC_TIMEOUT_RECORDS ? c->stats.timeouts - SMC_TIMEOUT_RECORDS + 1u : 1u;
         for (seq = first; seq <= c->stats.timeouts; seq++) {
             const struct smc_timeout_record *r = smc_client_timeout_record(c, seq);
@@ -533,6 +534,23 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
             T->TimeoutRecords[n].RxSinceSend = r->rx_since_send;
             T->TimeoutRecords[n].IrqSinceSend = r->irq_since_send;
             T->TimeoutRecords[n].LateDrained = r->late_drained;
+            T->TimeoutDetail[n].Seq = r->seq;
+            T->TimeoutDetail[n].WriteUs = r->write_us;
+            T->TimeoutDetail[n].FullWaitUs = r->full_wait_us;
+            T->TimeoutDetail[n].A2iPrevOk = r->a2i_prev_ok;
+            T->TimeoutDetail[n].I2aPrevOk = r->i2a_prev_ok;
+            T->TimeoutDetail[n].PrevOkAgeUs = r->prev_ok_age_us;
+            T->TimeoutDetail[n].ProbeA2i = r->probe_a2i;
+            T->TimeoutDetail[n].ProbeI2a = r->probe_i2a;
+            T->TimeoutDetail[n].ProbeDelayUs = r->probe_delay_us;
+            T->TimeoutDetail[n].RetryA2iBefore = r->retry_a2i_before;
+            T->TimeoutDetail[n].RetryA2iAfter = r->retry_a2i_after;
+            T->TimeoutDetail[n].RetryI2aAfter = r->retry_i2a_after;
+            T->TimeoutDetail[n].RetryWriteUs = r->retry_write_us;
+            T->TimeoutDetail[n].RetryFullWaitUs = r->retry_full_wait_us;
+            T->TimeoutDetail[n].RetryA2iReply = r->retry_a2i_reply;
+            T->TimeoutDetail[n].RetryI2aReply = r->retry_i2a_reply;
+            T->TimeoutDetail[n].RetryReplyUs = r->retry_reply_us;
             n++;
         }
     }

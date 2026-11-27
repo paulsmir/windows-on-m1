@@ -13,11 +13,21 @@ static smc_u64 now(struct smc_client *c) { return c->p.now_us(c->p.ctx); }
 
 static int mbox_send(struct smc_client *c, smc_u8 ep, smc_u64 msg, smc_u64 deadline)
 {
+    smc_u64 t0 = 0;
+    c->last_full_wait_us = 0;
     while (c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL) & SMC_MBOX_FULL) {
+        smc_u64 t = now(c);
         c->stats.mbox_full++;
-        if (now(c) >= deadline)
+        if (!t0)
+            t0 = t ? t : 1u;
+        c->last_full_wait_us = t - t0 > 0xffffffffull ? 0xffffffffu : (smc_u32)(t - t0);
+        if (t >= deadline)
             return 0;
         c->p.stall_us(c->p.ctx, SMC_POLL_STALL_US);
+    }
+    if (t0) {
+        smc_u64 t = now(c);
+        c->last_full_wait_us = t - t0 > 0xffffffffull ? 0xffffffffu : (smc_u32)(t - t0);
     }
     c->p.write64(c->p.ctx, SMC_MBOX_A2I_SEND0, msg);
     c->p.write64(c->p.ctx, SMC_MBOX_A2I_SEND1, ep);
@@ -284,8 +294,11 @@ static smc_u32 tx_total(const struct smc_client *c)
 struct cmd_trace {
     smc_u64 t_send;
     smc_u32 a2i_before, a2i_after, tx0, rx0, irq0, late;
+    smc_u32 write_us, full_wait_us;
     smc_u8 written;
 };
+
+static smc_u32 us32(smc_u64 v) { return v > 0xffffffffull ? 0xffffffffu : (smc_u32)v; }
 
 static void record_timeout(struct smc_client *c, smc_u64 msg, const struct cmd_trace *t)
 {
@@ -309,6 +322,15 @@ static void record_timeout(struct smc_client *c, smc_u64 msg, const struct cmd_t
     r->rx_since_send = c->stats.received - t->rx0;
     r->irq_since_send = irq_count(c) - t->irq0;
     r->late_drained = t->late;
+    r->write_us = t->write_us;
+    r->full_wait_us = t->full_wait_us;
+    r->a2i_prev_ok = c->ok_a2i;
+    r->i2a_prev_ok = c->ok_i2a;
+    r->prev_ok_age_us = c->ok_t ? us32(t->t_send - c->ok_t) : 0xffffffffu;
+    r->probe_a2i = r->probe_i2a = r->probe_delay_us = 0;
+    r->retry_a2i_before = r->retry_a2i_after = r->retry_i2a_after = 0;
+    r->retry_write_us = r->retry_full_wait_us = 0;
+    r->retry_a2i_reply = r->retry_i2a_reply = r->retry_reply_us = 0;
     /* "absent": the SMC took our message (A2I empty, we are the only sender) and never answered;
      * anything else is our message not taken: a send-side defect */
     if (t->written && (r->a2i_at_timeout & SMC_MBOX_EMPTY))
@@ -336,7 +358,15 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
     t.irq0 = irq_count(c);
     t.a2i_before = c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL);
     t.written = (smc_u8)mbox_send(c, (smc_u8)SMC_ENDPOINT, msg, deadline);
+    t.write_us = us32(now(c) - t.t_send);
+    t.full_wait_us = c->last_full_wait_us;
     t.a2i_after = t.written ? c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL) : t.a2i_before;
+    c->last_cmd.a2i_before = t.a2i_before;
+    c->last_cmd.a2i_after = t.a2i_after;
+    c->last_cmd.i2a_after = c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL);
+    c->last_cmd.write_us = t.write_us;
+    c->last_cmd.full_wait_us = t.full_wait_us;
+    c->last_cmd.a2i_reply = c->last_cmd.i2a_reply = c->last_cmd.reply_us = 0;
     if (!t.written)
         goto timeout;
     for (;;) {
@@ -348,6 +378,15 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
             smc_u8 rid = smc_msg_id(c->reply);
             c->reply_valid = 0;
             if (rid == id) {
+                smc_u64 tr = now(c);
+                c->last_cmd.a2i_reply = c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL);
+                c->last_cmd.i2a_reply = c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL);
+                c->last_cmd.reply_us = us32(tr - t.t_send);
+                if (!c->last_cmd.reply_us)
+                    c->last_cmd.reply_us = 1u; /* 0 means "no reply" on the wire */
+                c->ok_a2i = t.a2i_after;
+                c->ok_i2a = c->last_cmd.i2a_reply;
+                c->ok_t = tr ? tr : 1u;
                 *reply = c->reply;
                 smc_id_release(&c->ids, id);
                 c->consecutive_timeouts = 0;
@@ -410,11 +449,28 @@ enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, 
          * the answer to this one. Writes and other commands are never retried. */
         smc_u32 first = c->stats.timeouts;
         struct smc_timeout_record *r1 = &c->to_rec[(first - 1u) % SMC_TIMEOUT_RECORDS];
+        smc_u64 tp = now(c);
+        /* 0.1.0.22 (EXP2995): look at both mailbox sides once more before writing the retry,
+         * without draining anything: is the original still in A2I (FIFOCNT), did a late reply
+         * appear in I2A. */
+        while (now(c) - tp < SMC_RETRY_PROBE_US)
+            c->p.stall_us(c->p.ctx, SMC_POLL_STALL_US);
+        r1->probe_a2i = c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL);
+        r1->probe_i2a = c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL);
+        r1->probe_delay_us = us32(now(c) - tp);
         if (!alloc_id(c, &id)) {
             st = SMC_E_ID;
         } else {
             msg = smc_msg_read(id, key, size);
             st = command(c, msg, id, &reply);
+            r1->retry_a2i_before = c->last_cmd.a2i_before;
+            r1->retry_a2i_after = c->last_cmd.a2i_after;
+            r1->retry_i2a_after = c->last_cmd.i2a_after;
+            r1->retry_write_us = c->last_cmd.write_us;
+            r1->retry_full_wait_us = c->last_cmd.full_wait_us;
+            r1->retry_a2i_reply = c->last_cmd.a2i_reply;
+            r1->retry_i2a_reply = c->last_cmd.i2a_reply;
+            r1->retry_reply_us = c->last_cmd.reply_us;
         }
         if (c->last_timed_out)
             c->to_rec[(c->stats.timeouts - 1u) % SMC_TIMEOUT_RECORDS].outcome = SMC_TO_IS_RETRY;

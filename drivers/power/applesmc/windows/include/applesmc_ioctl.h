@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 11u
+#define APPLESMC_TELEMETRY_VERSION 12u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -93,6 +93,19 @@ typedef struct _APPLESMC_TELEMETRY {
         unsigned int RxSinceSend, IrqSinceSend;
         unsigned int LateDrained; /* drain attempts after the deadline; messages = LateDrained - 1 */
     } TimeoutRecords[8];
+    /* v12 (0.1.0.22, EXP2995): the retry discriminator, one entry per TimeoutRecords slot (same
+     * Seq). CONTROL words decode as FIFOCNT 23:20, OVERFLOW 18, EMPTY 17, FULL 16, RPTR 15:12,
+     * WPTR 11:8, ENABLE 0 (m1n1 proxyclient hw/asc.py). Times in microseconds. */
+    struct {
+        unsigned int Seq;
+        unsigned int WriteUs, FullWaitUs;      /* send start -> written; of that, A2I FULL wait */
+        unsigned int A2iPrevOk, I2aPrevOk;     /* last answered command: A2I after write, I2A after reply */
+        unsigned int PrevOkAgeUs;              /* its reply -> this send (0xffffffff: none) */
+        unsigned int ProbeA2i, ProbeI2a, ProbeDelayUs; /* ~10 ms after the timeout, before the retry */
+        unsigned int RetryA2iBefore, RetryA2iAfter, RetryI2aAfter; /* around the retry's write */
+        unsigned int RetryWriteUs, RetryFullWaitUs;
+        unsigned int RetryA2iReply, RetryI2aReply, RetryReplyUs; /* at its reply (0: none) */
+    } TimeoutDetail[8];
 } APPLESMC_TELEMETRY;
 
 /* PWR-B0: device key SmcStartMode (DWORD). Absent or 1 = standing: live attach ONLY by

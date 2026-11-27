@@ -52,6 +52,9 @@ T_V11 = ("RxMessages TimeoutsAbsent TimeoutsTx RetriesOk RetriesFailed KeyRetrie
 TO_REC = ("Seq ElapsedUs MsgType KeyClass TxWritten Outcome A2iBefore A2iAfter A2iAtTimeout "
           "I2aAtTimeout TxTotal RxTotal RxSinceSend IrqSinceSend LateDrained").split()
 TO_RECORDS = 8
+TO_DET = ("Seq WriteUs FullWaitUs A2iPrevOk I2aPrevOk PrevOkAgeUs ProbeA2i ProbeI2a ProbeDelayUs "
+          "RetryA2iBefore RetryA2iAfter RetryI2aAfter RetryWriteUs RetryFullWaitUs RetryA2iReply "
+          "RetryI2aReply RetryReplyUs").split()
 TO_OUTCOME = {0: "not-retried", 1: "retry-ok", 2: "retry-failed", 3: "is-retry"}
 MBOX_EMPTY = 1 << 17
 ABSENT_PER_COMMANDS = 10000  # architect 2026-11-27: at most 1 absent reply per 10 000 commands
@@ -131,7 +134,60 @@ def decode_telemetry(b):
             if r["Seq"]:
                 recs.append(r)
         t["TimeoutRecords"] = recs
+    if v >= 12:
+        det = {}
+        for i in range(TO_RECORDS):
+            r, off = _u32s(b, off, TO_DET)
+            if r["Seq"]:
+                det[r["Seq"]] = r
+        for r in t["TimeoutRecords"]:
+            if r["Seq"] in det:
+                r["Detail"] = det[r["Seq"]]
     return t
+
+
+def mbox_ctrl(w):
+    """ASC mailbox CONTROL word, fields from m1n1 proxyclient hw/asc.py R_MBOX_CTRL."""
+    return {"cnt": (w >> 20) & 15, "ovf": (w >> 18) & 1, "empty": (w >> 17) & 1,
+            "full": (w >> 16) & 1, "r": (w >> 12) & 15, "w": (w >> 8) & 15, "en": w & 1}
+
+
+def ctrl_str(w):
+    c = mbox_ctrl(w)
+    return (f"{w:#x}[cnt{c['cnt']} r{c['r']} w{c['w']}" + (" E" if c["empty"] else "") +
+            (" F" if c["full"] else "") + (" OVF" if c["ovf"] else "") + "]")
+
+
+def a2i_pointer_note(before, after):
+    """One write between the two reads: WPTR advances by one (mod 16) and RPTR does not go
+    backwards. Anything else means the FIFO pointers were reset or moved by someone else."""
+    b, a = mbox_ctrl(before), mbox_ctrl(after)
+    if a["w"] == (b["w"] + 1) % 16 and (a["r"] - b["r"]) % 16 <= 1:
+        return "a2i_ptr=ok"
+    return f"a2i_ptr=JUMP(r{b['r']}w{b['w']}->r{a['r']}w{a['w']})"
+
+
+def discriminate(r):
+    """0.1.0.22: what happened to the original message (EXP2995 question)."""
+    d = r.get("Detail")
+    if not d or r["Outcome"] not in (1, 2) or not d["ProbeDelayUs"]:
+        return None
+    at, pr = mbox_ctrl(r["A2iAtTimeout"]), mbox_ctrl(d["ProbeA2i"])
+    ra, rr = mbox_ctrl(d["RetryA2iAfter"]), mbox_ctrl(d["RetryA2iReply"])
+    if pr["ovf"] or ra["ovf"]:
+        return "OVERWRITE (A2I overflow bit: a write while full)"
+    if not r["TxWritten"]:
+        return "NOT_WRITTEN (A2I full to the deadline)"
+    if at["cnt"] == 0 and at["empty"]:
+        return "TAKEN_NO_REPLY (SMC took the original before the deadline and never answered)"
+    if pr["cnt"] == 0 and pr["empty"]:
+        return "TAKEN_LATE_NO_REPLY (queued at the timeout, taken within the probe window, never answered)"
+    if pr["cnt"] >= 1 and ra["cnt"] >= pr["cnt"] + 1:
+        tail = ("both drained at the retry's reply: the SMC took the original and answered only the retry"
+                if d["RetryReplyUs"] and rr["cnt"] == 0 else
+                "retry answered with A2I still non-empty" if d["RetryReplyUs"] else "retry not answered")
+        return f"QUEUED_AT_RETRY (original still in A2I when the retry was written; {tail})"
+    return f"UNCLASSIFIED (at_timeout cnt{at['cnt']} probe cnt{pr['cnt']} retry_after cnt{ra['cnt']})"
 
 
 def retry_gate(t):
@@ -302,7 +358,23 @@ def show(vals):
                   f"i2a={r['I2aAtTimeout']:#x} tx_total={r['TxTotal']} rx_total={r['RxTotal']} "
                   f"rx_since={r['RxSinceSend']} irq_since={r['IrqSinceSend']} "
                   f"late_drained_msgs={max(r['LateDrained'] - 1, 0)} "
-                  f"elapsed_us={r['ElapsedUs']}")
+                  f"elapsed_us={r['ElapsedUs']} {a2i_pointer_note(r['A2iBefore'], r['A2iAfter'])}")
+            print(f"TIMEOUT_CTRL seq={r['Seq']} a2i_before={ctrl_str(r['A2iBefore'])} "
+                  f"a2i_after={ctrl_str(r['A2iAfter'])} a2i_at_timeout={ctrl_str(r['A2iAtTimeout'])} "
+                  f"i2a_at_timeout={ctrl_str(r['I2aAtTimeout'])}")
+            d = r.get("Detail")
+            if d:
+                age = "none" if d["PrevOkAgeUs"] == 0xFFFFFFFF else d["PrevOkAgeUs"]
+                print(f"TIMEOUT_DETAIL seq={r['Seq']} write_us={d['WriteUs']} full_wait_us={d['FullWaitUs']} "
+                      f"prev_ok a2i={ctrl_str(d['A2iPrevOk'])} i2a={ctrl_str(d['I2aPrevOk'])} age_us={age} "
+                      f"probe(+{d['ProbeDelayUs']}us) a2i={ctrl_str(d['ProbeA2i'])} i2a={ctrl_str(d['ProbeI2a'])} "
+                      f"retry a2i={ctrl_str(d['RetryA2iBefore'])}->{ctrl_str(d['RetryA2iAfter'])} "
+                      f"i2a={ctrl_str(d['RetryI2aAfter'])} write_us={d['RetryWriteUs']} "
+                      f"full_wait_us={d['RetryFullWaitUs']} reply a2i={ctrl_str(d['RetryA2iReply'])} "
+                      f"i2a={ctrl_str(d['RetryI2aReply'])} reply_us={d['RetryReplyUs']}")
+                v = discriminate(r)
+                if v:
+                    print(f"DISCRIMINATOR seq={r['Seq']} {v}")
         if t.get("Version", 0) >= 11:
             g = retry_gate(t)
             print("RETRY_GATE", "PASS" if not g else "FAIL " + "; ".join(g))
@@ -435,6 +507,30 @@ def selftest():
     assert "RetriesFailed 0" in retry_gate(decode_telemetry(v11(rfail=1, recs=[ok_rec])))
     assert "TimeoutsAbsent <= Commands/10000" in retry_gate(decode_telemetry(v11(commands=9999, recs=[ok_rec])))
     assert "every timeout has a record (<= 8)" in retry_gate(decode_telemetry(v11(recs=[], count=1)))
+    # EXP2995 record (v11): the A2I pointers jumped from r6w6 to r0w1 across one write
+    assert a2i_pointer_note(0x26601, 0x100101) == "a2i_ptr=JUMP(r6w6->r0w1)"
+    assert a2i_pointer_note(0x26601, 0x106701) == "a2i_ptr=ok"
+    assert ctrl_str(0x100101) == "0x100101[cnt1 r0 w1]" and ctrl_str(0x20001) == "0x20001[cnt0 r0 w0 E]"
+    # v12: details joined by Seq; each discriminator class
+    def v12(recs, dets):
+        b = bytearray(v11(tx=1, recs=recs))
+        struct.pack_into("<I", b, 4, 12)
+        for i in range(TO_RECORDS):
+            d = dets[i] if i < len(dets) else dict.fromkeys(TO_DET, 0)
+            b += struct.pack(f"<{len(TO_DET)}I", *(d[n] for n in TO_DET))
+        return bytes(b)
+    q = dict(ok_rec, A2iBefore=0x26601, A2iAfter=0x106701, A2iAtTimeout=0x106701)
+    det = dict.fromkeys(TO_DET, 0)
+    det.update(Seq=1, WriteUs=3, ProbeDelayUs=10010, ProbeA2i=0x106701, RetryA2iBefore=0x106701,
+               RetryA2iAfter=0x206801, RetryReplyUs=40, RetryA2iReply=0x28801, PrevOkAgeUs=0xFFFFFFFF)
+    t12 = decode_telemetry(v12([q], [det]))
+    assert t12["TimeoutRecords"][0]["Detail"]["RetryA2iAfter"] == 0x206801
+    assert discriminate(t12["TimeoutRecords"][0]).startswith("QUEUED_AT_RETRY") and "answered only the retry" in discriminate(t12["TimeoutRecords"][0])
+    assert discriminate(dict(q, Detail=dict(det, ProbeA2i=0x27701))).startswith("TAKEN_LATE_NO_REPLY")
+    assert discriminate(dict(q, A2iAtTimeout=0x27701, Detail=det)).startswith("TAKEN_NO_REPLY")
+    assert discriminate(dict(q, Detail=dict(det, RetryA2iAfter=0x206801 | (1 << 18)))).startswith("OVERWRITE")
+    assert discriminate(dict(q, Outcome=0, Detail=det)) is None
+    assert retry_gate(t12) and "TimeoutsTx 0 (our TX always accepted)" in retry_gate(t12)
     text = ("    SmcTelemetry    REG_BINARY    " + bytes(v6).hex().upper() + "\n"
             "    StartCount    REG_DWORD    0x2\n")
     assert parse_reg(text)["StartCount"] == 2

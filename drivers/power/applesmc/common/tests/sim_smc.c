@@ -179,8 +179,14 @@ static smc_u32 r32(void *ctx, smc_u32 off)
     struct sim_smc *s = ctx;
     if (off == SMC_MBOX_I2A_CONTROL)
         return (s->i2a_count && s->i2a_vis[s->i2a_head] <= s->now) ? 0 : SMC_MBOX_EMPTY;
-    if (off == SMC_MBOX_A2I_CONTROL)
-        return s->a2i_full ? SMC_MBOX_FULL : s->a2i_held ? 0 : SMC_MBOX_EMPTY;
+    if (off == SMC_MBOX_A2I_CONTROL) {
+        /* m1n1 proxyclient hw/asc.py R_MBOX_CTRL: FIFOCNT 23:20, EMPTY 17, FULL 16,
+         * RPTR 15:12, WPTR 11:8, ENABLE 0 */
+        smc_u32 cnt = (smc_u32)s->a2i_held + (smc_u32)s->a2i_deferred_n;
+        int full = s->a2i_full || (s->a2i_full_until && s->now < s->a2i_full_until);
+        return 1u | ((smc_u32)(s->a2i_w & 15u) << 8) | ((smc_u32)(s->a2i_r & 15u) << 12) |
+               (full ? SMC_MBOX_FULL : 0u) | (cnt ? 0u : SMC_MBOX_EMPTY) | (cnt << 20);
+    }
     assert(!"unexpected read32");
     return 0;
 }
@@ -210,14 +216,27 @@ static void w64(void *ctx, smc_u32 off, smc_u64 v)
     s->log[s->nlog].ep = (smc_u8)v;
     s->log[s->nlog].msg = s->pending_send0;
     s->nlog++;
-    s->a2i_held = 0; /* model: a later write means the IOP drained A2I (one-deep hold) */
-    if (s->mute)
+    s->a2i_w++;
+    if (s->a2i_held && !(s->a2i_defer && v == SMC_ENDPOINT && !s->a2i_hold)) {
+        s->a2i_held = 0; /* model: a later write means the IOP drained A2I (one-deep hold) */
+        s->a2i_r++;      /* the held message is taken and dropped */
+    }
+    if (s->mute) {
+        s->a2i_r++;
         return;
+    }
     if (s->a2i_hold && v == SMC_ENDPOINT) {
         s->a2i_hold = 0;
         s->a2i_held = 1;
         return;
     }
+    if (s->a2i_defer && v == SMC_ENDPOINT) {
+        s->a2i_defer = 0;
+        s->a2i_deferred = s->pending_send0;
+        s->a2i_deferred_n = 1;
+        return;
+    }
+    s->a2i_r++;
     if (v == RTK_EP_MGMT)
         mgmt(s, s->pending_send0);
     else if (v == SMC_ENDPOINT)
@@ -238,6 +257,20 @@ static void stall(void *ctx, smc_u32 us)
     struct sim_smc *s = ctx;
     s->now += us + s->preempt_us;
     s->preempt_us = 0;
+    if (s->a2i_held && s->a2i_take_held_at && s->now >= s->a2i_take_held_at) {
+        s->a2i_held = 0;
+        s->a2i_r++;
+        s->a2i_take_held_at = 0;
+    }
+    if (s->a2i_deferred_n) {
+        if (s->a2i_held) {
+            s->a2i_held = 0;
+            s->a2i_r++; /* FIFO order: the held one first, dropped */
+        }
+        s->a2i_deferred_n = 0;
+        s->a2i_r++;
+        smc_cmd(s, s->a2i_deferred);
+    }
 }
 
 void sim_platform(struct sim_smc *s, struct smc_platform *p)

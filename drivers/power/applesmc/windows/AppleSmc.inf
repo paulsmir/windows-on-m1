@@ -4,7 +4,7 @@ Signature="$WINDOWS NT$"
 Class=Battery
 ClassGuid={72631E54-78A4-11D0-BCF7-00AA00B7B32A}
 Provider=%ProviderName%
-DriverVer=11/27/2026,0.1.0.21
+DriverVer=11/27/2026,0.1.0.22
 CatalogFile=AppleSmc.cat
 PnpLockdown=1
 

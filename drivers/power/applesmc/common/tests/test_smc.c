@@ -961,6 +961,71 @@ static void test_read_retry(void)
     CHECK(no_writes(&s));
 }
 
+#define A2I_CNT(w) (((w) >> 20) & 15u)
+/* 0.1.0.22 (EXP2995): the retry discriminator. Case A: the original was taken by the SMC and
+ * never answered -> probe A2I empty, retry written into an empty FIFO. Case B: the original is
+ * still queued when the retry is written -> probe FIFOCNT 1, retry_a2i_after FIFOCNT 2, and at
+ * the retry's reply FIFOCNT 0 (both drained, only the retry answered). */
+static void test_retry_discriminator(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    const struct smc_timeout_record *r1;
+    smc_u8 b[2];
+    smc_u32 rx0;
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+
+    /* a normal read leaves a snapshot and the "last answered" baseline */
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+    CHECK(c.last_cmd.reply_us > 0 && (c.last_cmd.a2i_reply & SMC_MBOX_EMPTY));
+    CHECK(c.ok_t != 0 && (c.ok_a2i & 1u) && (c.ok_i2a & SMC_MBOX_EMPTY));
+    CHECK(c.last_cmd.full_wait_us == 0);
+
+    /* A2I full for 300 us: the wait is measured */
+    s.a2i_full_until = s.now + 300;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+    CHECK(c.last_cmd.full_wait_us >= 280 && c.last_cmd.write_us >= c.last_cmd.full_wait_us);
+    s.a2i_full_until = 0;
+
+    /* Case A: consumed, never answered */
+    s.drop_next_reply = 1;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+    r1 = smc_client_timeout_record(&c, c.stats.timeouts);
+    CHECK(r1 && r1->outcome == SMC_TO_RETRY_OK);
+    CHECK(r1->probe_delay_us >= SMC_RETRY_PROBE_US);
+    CHECK((r1->probe_a2i & SMC_MBOX_EMPTY) && A2I_CNT(r1->probe_a2i) == 0);
+    CHECK(r1->probe_i2a & SMC_MBOX_EMPTY);
+    CHECK(r1->retry_reply_us > 0 && (r1->retry_a2i_reply & SMC_MBOX_EMPTY));
+    CHECK(r1->prev_ok_age_us != 0xffffffffu && (r1->a2i_prev_ok & 1u));
+    CHECK(r1->full_wait_us == 0 && r1->write_us < c.cmd_timeout_us);
+
+    /* Case B: the original still queued when the retry is written */
+    rx0 = c.stats.received;
+    s.a2i_hold = 1;
+    s.a2i_defer = 1;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
+    r1 = smc_client_timeout_record(&c, c.stats.timeouts);
+    CHECK(r1 && r1->outcome == SMC_TO_RETRY_OK && r1->tx_written == 1);
+    CHECK(A2I_CNT(r1->a2i_after) == 1 && A2I_CNT(r1->a2i_at_timeout) == 1);
+    CHECK(A2I_CNT(r1->probe_a2i) == 1 && !(r1->probe_a2i & SMC_MBOX_EMPTY));
+    CHECK(A2I_CNT(r1->retry_a2i_before) == 1);
+    CHECK(A2I_CNT(r1->retry_a2i_after) == 2);
+    CHECK(A2I_CNT(r1->retry_a2i_reply) == 0 && (r1->retry_a2i_reply & SMC_MBOX_EMPTY));
+    CHECK(c.stats.received == rx0 + 1); /* only the retry was answered */
+
+    /* Case C: still queued at the timeout, taken by the SMC during the probe window, never
+     * answered: the probe sees A2I empty although the timeout saw FIFOCNT 1 */
+    s.a2i_hold = 1;
+    s.a2i_take_held_at = s.now + c.cmd_timeout_us + SMC_RETRY_PROBE_US / 2;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+    r1 = smc_client_timeout_record(&c, c.stats.timeouts);
+    CHECK(r1 && A2I_CNT(r1->a2i_at_timeout) == 1);
+    CHECK((r1->probe_a2i & SMC_MBOX_EMPTY) && A2I_CNT(r1->retry_a2i_before) == 0);
+    CHECK(no_writes(&s));
+}
+
 /* Review findings 2, 3, 9, 11 (RED before the fix). */
 static void test_review_fixes(void)
 {
@@ -1975,6 +2040,7 @@ int main(void)
     test_client_timeout();
     test_reply_after_preemption();
     test_read_retry();
+    test_retry_discriminator();
     test_review_fixes();
     test_live_attach();
     test_ring();

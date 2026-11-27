@@ -81,7 +81,29 @@ struct smc_timeout_record {
     smc_u32 late_drained;  /* drain ATTEMPTS after the deadline (0.1.0.21 wire meaning): the last
                             * one found the FIFO empty or hit the cap, so messages drained after
                             * the deadline = late_drained - 1; 0 when the send itself timed out */
+    /* 0.1.0.22 (EXP2995): where the time went and what A2I looked like around the retry.
+     * CONTROL fields (m1n1 proxyclient hw/asc.py R_MBOX_CTRL): FIFOCNT 23:20, OVERFLOW 18,
+     * EMPTY 17, FULL 16, RPTR 15:12, WPTR 11:8, ENABLE 0. */
+    smc_u32 write_us;          /* send start -> both A2I words written (includes the not-FULL wait) */
+    smc_u32 full_wait_us;      /* of that: waiting for A2I not FULL (0 = never full) */
+    smc_u32 a2i_prev_ok;       /* A2I after the write of the last answered command */
+    smc_u32 i2a_prev_ok;       /* I2A right after that command's reply was read */
+    smc_u32 prev_ok_age_us;    /* that reply -> this send (0xffffffff: none yet) */
+    smc_u32 probe_a2i, probe_i2a; /* SMC_RETRY_PROBE_US after the timeout, before the retry */
+    smc_u32 probe_delay_us;    /* timeout decision -> probe (0: no probe, i.e. not retried) */
+    smc_u32 retry_a2i_before, retry_a2i_after, retry_i2a_after; /* around the retry's write */
+    smc_u32 retry_write_us, retry_full_wait_us;
+    smc_u32 retry_a2i_reply, retry_i2a_reply; /* when the retry's reply was read (0: none) */
+    smc_u32 retry_reply_us;    /* retry send start -> its reply (0: none) */
 };
+
+/* Mailbox snapshot of the last command() (0.1.0.22). */
+struct smc_cmd_snap {
+    smc_u32 a2i_before, a2i_after, i2a_after;
+    smc_u32 write_us, full_wait_us;
+    smc_u32 a2i_reply, i2a_reply, reply_us; /* 0 when no reply */
+};
+#define SMC_RETRY_PROBE_US 10000u
 
 /* Per battery key: the GET_KEY_INFO answer and why the key is (not) used (telemetry v4). */
 enum smc_kverdict {
@@ -124,6 +146,11 @@ struct smc_client {
     smc_u8 last_result; /* SMC result byte of the last failing command (0 = none yet) */
     smc_u8 last_timed_out; /* the last command() ended in a timeout */
     struct smc_timeout_record to_rec[SMC_TIMEOUT_RECORDS]; /* ring: seq n at [(n-1) % N] */
+    /* 0.1.0.22 */
+    struct smc_cmd_snap last_cmd;
+    smc_u32 last_full_wait_us;    /* of the last mbox_send */
+    smc_u32 ok_a2i, ok_i2a;       /* last answered command: A2I after write, I2A after reply */
+    smc_u64 ok_t;                 /* its reply time (0: none yet) */
 };
 /* The timeout record `seq` (1-based) while it is still in the ring, else NULL. */
 SMC_INLINE const struct smc_timeout_record *smc_client_timeout_record(const struct smc_client *c,
