@@ -127,6 +127,20 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.v(build(n=0))[0], "INCONCLUSIVE")
 
 
+class MissingFile(unittest.TestCase):
+    def test_missing_empty_truncated_are_inconclusive(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        out = io.StringIO()
+        self.assertEqual(g.verdict(str(d / "absent.bin"), out=out), "INCONCLUSIVE")
+        (d / "empty.bin").write_bytes(b"")
+        self.assertEqual(g.verdict(str(d / "empty.bin"), out=out), "INCONCLUSIVE")
+        (d / "trunc.bin").write_bytes(pathlib.Path(build()).read_bytes()[:60])
+        self.assertEqual(g.verdict(str(d / "trunc.bin"), out=out), "INCONCLUSIVE")
+        self.assertIn("no gate file", out.getvalue())
+        self.assertIn("gate file has 0 bytes", out.getvalue())
+        self.assertIn("truncated", out.getvalue())
+
+
 class Windowed(unittest.TestCase):
     def v(self, path):
         out = io.StringIO()

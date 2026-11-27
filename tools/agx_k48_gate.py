@@ -27,18 +27,30 @@ REC_VEC4 = 9
 
 def load(path):
     """Regions of a K48G file: v1 (whole views) or v2 (u64 window base per region; kind 3 = params read on the CPU)."""
-    b = open(path, "rb").read()
+    """Raises ValueError with the reason when the file is missing, empty, foreign or truncated (EXP3007: no file)."""
+    try:
+        with open(path, "rb") as fh:
+            b = fh.read()
+    except OSError as e:
+        raise ValueError(f"no gate file ({e.strerror})") from None
+    if len(b) < 16:
+        raise ValueError(f"gate file has {len(b)} bytes")
     magic, ver, n, tag = struct.unpack_from("<4I", b)
     if magic != 0x4734384B or ver not in (1, 2):
-        raise SystemExit("K48_GATE_VERDICT INCONCLUSIVE (not a K48G v1/v2 file)")
+        raise ValueError("not a K48G v1/v2 file")
     o, regions = 16, []
     for _ in range(n):
+        head = 24 if ver == 2 else 16
+        if o + head > len(b):
+            raise ValueError("truncated region header")
         kind, slot, sets, size = struct.unpack_from("<4I", b, o)
         o += 16
         base = 0
         if ver == 2:
             base = struct.unpack_from("<Q", b, o)[0]
             o += 8
+        if o + sets * size > len(b):
+            raise ValueError("truncated region data")
         data = [b[o + s * size:o + (s + 1) * size] for s in range(sets)]
         o += sets * size
         regions.append({"kind": kind, "slot": slot, "base": base, "data": data})
@@ -67,7 +79,11 @@ class View:
 
 
 def verdict(path, params_slot=1, out=sys.stdout):
-    tag, regions = load(path)
+    try:
+        tag, regions = load(path)
+    except ValueError as e:
+        print(f"K48_GATE_VERDICT INCONCLUSIVE ({e})", file=out)
+        return "INCONCLUSIVE"
     uavs = {}
     for r in regions:
         if r["kind"] == 0 and len(r["data"]) == 3:
