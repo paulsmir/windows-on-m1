@@ -10,12 +10,13 @@
  *   WICDUMP_PID       target process id; default: the first process whose image name starts with "GravityMark"
  *                     (0 = every process)
  *   WICDUMP_DELAY_MS  arm delay after the process is found, default 45000 (past GravityMark's scene load)
- *   WICDUMP_MAX       TA items and 3D items to capture, each, default 160 (40 frames of R1/R3/R5/R7), max 192
+ *   WICDUMP_MAX       TA items and 3D items to capture, each, default 144 (36 frames of R1/R3/R5/R7)
+ *   WICDUMP_MAX_CL    compute items to capture, default 144 (36 frames of C0/C2/C4/C6); TA + 3D + CL <= 448
  *   WICDUMP_OUT       output file, default wicdump-<pid>.bin in the current directory
  *   WICDUMP_TIMEOUT_S how long to wait for the capture after the delay, default 120
  *   WICDUMP_WAIT_S    how long to wait for the GravityMark process to appear (the step may start before it), default 180
  * Lines: WICDUMP_STATUS ..., WICDUMP_FILE <path> bytes <n> slots <n> kicks <n>, AGX_D3D12_WICDUMP: PASS|FAIL.
- * PASS = the KMD reported DONE (both limits reached), every committed slot was read, no slot drop, file written.
+ * PASS = the KMD reported DONE (all limits reached), every committed slot was read, no slot drop, file written.
  * The mirror struct below must stay identical to ADMISSION_WIC_QUERY (tests/test_render_wic_dump.py checks it). */
 #include <tlhelp32.h>
 
@@ -35,8 +36,9 @@ typedef struct _WICQ {
     unsigned int NextSlot, CapturedTa, Captured3d, Drops;
     unsigned int Skipped, Misses, KickCount, KickDrops;
     unsigned int TaDoorbell, D3Doorbell, ComputeDoorbell, SlotBytes;
-    unsigned int TaRing, D3Ring, Reserved[2];
-    unsigned long long QpcFrequency, VaLow, VaHigh, Reserved2;
+    unsigned int TaRing, D3Ring, ClRing, MaxCl;
+    unsigned int CapturedCl, Reserved[3];
+    unsigned long long QpcFrequency, VaLow, VaHigh, VaLow2, VaHigh2;
     unsigned char Data[WICQ_DATA];
 } WICQ;
 
@@ -94,7 +96,7 @@ static int wicdump(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     D3DKMT_OPENADAPTERFROMLUID open;
     D3DKMT_CLOSEADAPTER close;
     WICQ *q = (WICQ *)calloc(1, sizeof(WICQ));
-    unsigned int pid, delay, max, timeout, slots_read = 0u, kicks_read = 0u, i, done = 0u, ok = 0u;
+    unsigned int pid, delay, max, maxcl, timeout, slots_read = 0u, kicks_read = 0u, i, done = 0u, ok = 0u;
     char out[MAX_PATH], json[1024];
     unsigned char *kicks = NULL;
     FILE *f = NULL;
@@ -113,16 +115,17 @@ static int wicdump(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
         while ((pid = wicq_find_pid("GravityMark")) == 0u && GetTickCount64() - w0 < 1000ull * wait_s) Sleep(500);
     }
     delay = wicq_env("WICDUMP_DELAY_MS", 45000u);
-    max = wicq_env("WICDUMP_MAX", 160u);
+    max = wicq_env("WICDUMP_MAX", 144u);
+    maxcl = wicq_env("WICDUMP_MAX_CL", 144u);
     timeout = wicq_env("WICDUMP_TIMEOUT_S", 120u);
     if (!GetEnvironmentVariableA("WICDUMP_OUT", out, sizeof(out))) sprintf_s(out, sizeof(out), "wicdump-%u.bin", pid);
-    printf("WICDUMP pid=%u delay_ms=%u max=%u timeout_s=%u out=%s\n", pid, delay, max, timeout, out);
+    printf("WICDUMP pid=%u delay_ms=%u max=%u max_cl=%u timeout_s=%u out=%s\n", pid, delay, max, maxcl, timeout, out);
     st = wicq_call(escape, open.hAdapter, q, WICQ_STATUS);
     printf("WICDUMP_STATUS initial st=0x%08lx status=%u\n", (unsigned long)st, q->Status);
     if (st < 0 || q->Status == 3u) { printf("AGX_D3D12_WICDUMP: FAIL %s\n", st < 0 ? "escape" : "switch absent (Wom1WorkItemDump)"); goto Close; }
     if (q->Status != 0u) (void)wicq_call(escape, open.hAdapter, q, WICQ_FREE);
     if (!pid && wicq_env("WICDUMP_PID", 0xffffffffu) != 0u) { puts("AGX_D3D12_WICDUMP: FAIL GravityMark process not found"); goto Close; }
-    q->Pid = pid; q->ArmDelayMs = delay; q->MaxTa = max; q->Max3d = max;
+    q->Pid = pid; q->ArmDelayMs = delay; q->MaxTa = max; q->Max3d = max; q->MaxCl = maxcl;
     st = wicq_call(escape, open.hAdapter, q, WICQ_ARM);
     printf("WICDUMP_STATUS arm st=0x%08lx status=%u slots=%u\n", (unsigned long)st, q->Status, q->Slots);
     if (st < 0 || q->Status != 1u) { puts("AGX_D3D12_WICDUMP: FAIL arm"); goto Free; }
@@ -133,21 +136,24 @@ static int wicdump(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
         if (st < 0) break;
         if (q->Status == 2u) { done = 1u; break; }
     }
-    printf("WICDUMP_STATUS end st=0x%08lx status=%u ta=%u 3d=%u next=%u drops=%u skipped=%u misses=%u kicks=%u kick_drops=%u "
-           "ta_kick=%u d3_kick=%u cl_kick=%u rings=%u,%u va=0x%llx-0x%llx\n", (unsigned long)st, q->Status, q->CapturedTa,
-           q->Captured3d, q->NextSlot, q->Drops, q->Skipped, q->Misses, q->KickCount, q->KickDrops, q->TaDoorbell,
-           q->D3Doorbell, q->ComputeDoorbell, q->TaRing, q->D3Ring, q->VaLow, q->VaHigh);
+    printf("WICDUMP_STATUS end st=0x%08lx status=%u ta=%u 3d=%u cl=%u next=%u drops=%u skipped=%u misses=%u kicks=%u "
+           "kick_drops=%u ta_kick=%u d3_kick=%u cl_kick=%u rings=%u,%u,%u va=0x%llx-0x%llx va2=0x%llx-0x%llx\n",
+           (unsigned long)st, q->Status, q->CapturedTa, q->Captured3d, q->CapturedCl, q->NextSlot, q->Drops, q->Skipped,
+           q->Misses, q->KickCount, q->KickDrops, q->TaDoorbell, q->D3Doorbell, q->ComputeDoorbell, q->TaRing, q->D3Ring,
+           q->ClRing, q->VaLow, q->VaHigh, q->VaLow2, q->VaHigh2);
     {
         const unsigned int next = q->NextSlot < q->Slots ? q->NextSlot : q->Slots;
         const unsigned int nk = q->KickCount < WICQ_KICK_CAPACITY ? q->KickCount : WICQ_KICK_CAPACITY;
-        const unsigned int ta = q->TaDoorbell, d3 = q->D3Doorbell, cl = q->ComputeDoorbell, tr = q->TaRing, dr = q->D3Ring;
+        const unsigned int ta = q->TaDoorbell, d3 = q->D3Doorbell, cl = q->ComputeDoorbell, tr = q->TaRing, dr = q->D3Ring,
+                           cr = q->ClRing;
         const unsigned long long lo = q->VaLow, hi = q->VaHigh;
+        const unsigned long long lo2 = q->VaLow2 <= q->VaHigh2 ? q->VaLow2 : lo, hi2 = q->VaLow2 <= q->VaHigh2 ? q->VaHigh2 : hi;
         const unsigned int drops = q->Drops, misses = q->Misses, kdrops = q->KickDrops;
         int n = sprintf_s(json, sizeof(json),
-            "{\"source\":\"ours\",\"chan_layout\":\"v13\",\"msg_layout\":\"v13\",\"rings\":[%u,%u],\"ta_kick\":%u,"
-            "\"d3_kick\":%u,\"cl_kick\":%u,\"frame_period\":4,\"va_ranges\":[[\"0x%llx\",\"0x%llx\"]],\"pid\":%u,"
-            "\"delay_ms\":%u,\"max\":%u,\"drops\":%u,\"misses\":%u,\"kick_drops\":%u,\"done\":%u}",
-            tr, dr, ta, d3, cl, lo, hi, pid, delay, max, drops, misses, kdrops, done);
+            "{\"source\":\"ours\",\"chan_layout\":\"v13\",\"msg_layout\":\"v13\",\"rings\":[%u,%u,%u],\"ta_kick\":%u,"
+            "\"d3_kick\":%u,\"cl_kick\":%u,\"frame_period\":4,\"va_ranges\":[[\"0x%llx\",\"0x%llx\"],[\"0x%llx\",\"0x%llx\"]],"
+            "\"pid\":%u,\"delay_ms\":%u,\"max\":%u,\"max_cl\":%u,\"drops\":%u,\"misses\":%u,\"kick_drops\":%u,\"done\":%u}",
+            tr, dr, cr, ta, d3, cl, lo, hi, lo2, hi2, pid, delay, max, maxcl, drops, misses, kdrops, done);
         unsigned int ver = 1u, jl = (unsigned int)(n > 0 ? n : 0), flags = 0u;
         if (fopen_s(&f, out, "wb") != 0 || !f) { puts("AGX_D3D12_WICDUMP: FAIL open output"); goto Free; }
         fwrite("WIC1", 1, 4, f); fwrite(&ver, 4, 1, f); fwrite(&jl, 4, 1, f); fwrite(&flags, 4, 1, f); fwrite(json, 1, jl, f);

@@ -66,6 +66,9 @@ int main(int argc, char **argv) {
   s.MaxTa = 100; s.Max3d = 100;
   msg(m, BASE + 0x50000, 6); printf("cap5 %d\n", AdmissionWicCapture(&s, 4, 0, m, rb, 16, objs, 4, 500));
   msg(m, BASE + 0x50000, 7); printf("cap6 %d\n", AdmissionWicCapture(&s, 4, 0, m, rb, 16, objs, 4, 600));
+  /* compute pipe: limit 0 -> skipped; pipe 3 is refused as bad input */
+  printf("cap7 %d\n", AdmissionWicCapture(&s, 6, 2, m, rb, 16, objs, 4, 700));
+  printf("cap8 %d\n", AdmissionWicCapture(&s, 6, 3, m, rb, 16, objs, 4, 700));
   AdmissionWicKick(&s, 4, 100); AdmissionWicKick(&s, 5, 150);
   printf("counts ta %u d3 %u drops %u skipped %u misses %u kicks %u next %u\n", s.CapturedTa, s.Captured3d, s.Drops,
          s.Skipped, s.Misses, s.KickCount, s.NextSlot);
@@ -101,8 +104,8 @@ class WicDumpCore(unittest.TestCase):
 
     def test_results_and_counters(self):
         o = self.out
-        for line in ("cap1 1", "cap2 1", "cap3 0", "cap4 1", "cap5 1", "cap6 -1",
-                     "counts ta 3 d3 1 drops 1 skipped 1 misses 2 kicks 2 next 5", "kick 100 4", "kick 150 5"):
+        for line in ("cap1 1", "cap2 1", "cap3 0", "cap4 1", "cap5 1", "cap6 -1", "cap7 0", "cap8 0",
+                     "counts ta 3 d3 1 drops 1 skipped 2 misses 2 kicks 2 next 5", "kick 100 4", "kick 150 5"):
             self.assertIn(line, o)
         self.assertIn("slot 4 used 0", o)   # never written beyond Slots
         # cap5 follows the skipped cap3 (head 5 tracked while skipped): one entry rb[5] = 0, not in the table -> MISS

@@ -578,7 +578,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   volatile LONG WicArmed, WicInFlight, WicCurrentPid, WicEscapeBusy;
   ULONGLONG WicStartQpc, WicQpcFrequency;
   ADMISSION_WIC_STATE Wic;
-  ADMISSION_WIC_OBJECT WicObjects[APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT];
+  ADMISSION_WIC_OBJECT WicObjects[APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT +
+                                  APPLE_AGX_RENDER_SHARED_MEMORY_OBJECT_COUNT];
 } ADMISSION_PLATFORM_RUNTIME;
 
 /* rc90 build-ahead runs in the GPUVA G3 worker only (no SUBMIT receipts,
@@ -4298,8 +4299,9 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
   return APPLE_AGX_BACKEND_TRUE;
 }
 
-/* WICDUMP: one capture per TA / 3D doorbell of the armed process, after PublishRun put the run message in the
- * channel ring. Bounded copies of firmware objects of the queue-object table only (render_wic_dump.h). */
+/* WICDUMP: one capture per TA / 3D / compute doorbell of the armed process, after PublishRun put the run message in the
+ * channel ring. Bounded copies of firmware objects only: the render template's queue objects and the render shared
+ * memory objects (the compute work items live in its sidecar, APPLE_AGX_RENDER_SHARED_MEMORY_COMPUTE_SIDECAR). */
 static VOID AdmissionWicDoorbell(ADMISSION_PLATFORM_RUNTIME *runtime, APPLE_AGX_BACKEND_U32 Doorbell) {
   const APPLE_AGX_PLATFORM_TX_CHANNEL_BINDING *binding;
   const APPLE_AGX_G13_QUEUE_RUNTIME *queue;
@@ -4325,6 +4327,10 @@ static VOID AdmissionWicDoorbell(ADMISSION_PLATFORM_RUNTIME *runtime, APPLE_AGX_
     pipe = ADMISSION_WIC_PIPE_3D; channel = APPLE_AGX_PLATFORM_D3_CHANNEL_INDEX;
     binding = &runtime->Provider.Channels.D3;
     ring = queue->Config.D3.RingCpuAddress; capacity = queue->Config.D3.RingCapacity;
+  } else if (Doorbell == APPLE_AGX_PLATFORM_COMPUTE_DOORBELL && queue->Config.HasCompute) {
+    pipe = ADMISSION_WIC_PIPE_CL; channel = APPLE_AGX_PLATFORM_COMPUTE_CHANNEL_INDEX;
+    binding = &runtime->Provider.Channels.Compute;
+    ring = queue->Config.Compute.RingCpuAddress; capacity = queue->Config.Compute.RingCapacity;
   } else {
     goto Out;
   }
@@ -4345,12 +4351,23 @@ static VOID AdmissionWicDoorbell(ADMISSION_PLATFORM_RUNTIME *runtime, APPLE_AGX_
     runtime->WicObjects[count].Reserved = 0u;
     ++count;
   }
+  for (index = 0u; index < APPLE_AGX_RENDER_SHARED_MEMORY_OBJECT_COUNT; ++index) {
+    const APPLE_AGX_MEMORY_OBJECT *object = &runtime->Initdata.RenderSharedMemory.Objects[index];
+    const ULONGLONG va = runtime->Initdata.RenderSharedMemory.VirtualAddresses[index];
+    if (object->CpuAddress == NULL || object->Length == 0u || va == 0u) continue;
+    runtime->WicObjects[count].GpuVa = va;
+    runtime->WicObjects[count].Data = object->CpuAddress;
+    runtime->WicObjects[count].Size = object->Length > 0xffffffffull ? 0xffffffffu : (unsigned int)object->Length;
+    runtime->WicObjects[count].Reserved = 0u;
+    ++count;
+  }
   /* ring numbers mirror the macOS v15 table: channel index + 1 */
   (void)AdmissionWicCapture(&runtime->Wic, channel + 1u, pipe, message, ring, capacity, runtime->WicObjects, count,
                             tus);
   if (ADMISSION_WIC_LOAD(&runtime->Wic.CapturedTa) >= runtime->Wic.MaxTa &&
-      ADMISSION_WIC_LOAD(&runtime->Wic.Captured3d) >= runtime->Wic.Max3d)
-    InterlockedExchange(&runtime->WicArmed, 0);   /* DONE: both limits reached */
+      ADMISSION_WIC_LOAD(&runtime->Wic.Captured3d) >= runtime->Wic.Max3d &&
+      ADMISSION_WIC_LOAD(&runtime->Wic.CapturedCl) >= runtime->Wic.MaxCl)
+    InterlockedExchange(&runtime->WicArmed, 0);   /* DONE: all limits reached */
 Out:
   InterlockedDecrement(&runtime->WicInFlight);
 }
@@ -6781,12 +6798,13 @@ static NTSTATUS AdmissionWicEscape(ADMISSION_CONTEXT *context, const DXGKARG_ESC
     LARGE_INTEGER freq, now;
     ULONG slots;
     if (runtime->Wic.Buffer != NULL || query->MaxTa == 0u || query->Max3d == 0u ||
-        query->MaxTa > ADMISSION_WIC_MAX_SLOTS / 2u || query->Max3d > ADMISSION_WIC_MAX_SLOTS / 2u ||
-        query->ArmDelayMs > 600000u) {
+        query->MaxTa > ADMISSION_WIC_MAX_SLOTS || query->Max3d > ADMISSION_WIC_MAX_SLOTS ||
+        query->MaxCl > ADMISSION_WIC_MAX_SLOTS ||
+        query->MaxTa + query->Max3d + query->MaxCl > ADMISSION_WIC_MAX_SLOTS || query->ArmDelayMs > 600000u) {
       status = runtime->Wic.Buffer != NULL ? STATUS_DEVICE_BUSY : STATUS_INVALID_PARAMETER;
       break;
     }
-    slots = query->MaxTa + query->Max3d;
+    slots = query->MaxTa + query->Max3d + query->MaxCl;
     RtlZeroMemory(&runtime->Wic, sizeof(runtime->Wic));
     runtime->Wic.Buffer = (unsigned char *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
         (SIZE_T)slots * ADMISSION_WIC_SLOT_BYTES, ADMISSION_PLATFORM_TAG);
@@ -6802,6 +6820,7 @@ static NTSTATUS AdmissionWicEscape(ADMISSION_CONTEXT *context, const DXGKARG_ESC
     runtime->Wic.Slots = slots;
     runtime->Wic.MaxTa = query->MaxTa;
     runtime->Wic.Max3d = query->Max3d;
+    runtime->Wic.MaxCl = query->MaxCl;
     runtime->Wic.Pid = query->Pid;
     now = KeQueryPerformanceCounter(&freq);
     runtime->WicQpcFrequency = (ULONGLONG)freq.QuadPart;
@@ -6841,6 +6860,9 @@ static NTSTATUS AdmissionWicEscape(ADMISSION_CONTEXT *context, const DXGKARG_ESC
   query->NextSlot = ADMISSION_WIC_LOAD(&runtime->Wic.NextSlot);
   query->CapturedTa = ADMISSION_WIC_LOAD(&runtime->Wic.CapturedTa);
   query->Captured3d = ADMISSION_WIC_LOAD(&runtime->Wic.Captured3d);
+  query->CapturedCl = ADMISSION_WIC_LOAD(&runtime->Wic.CapturedCl);
+  query->MaxCl = runtime->Wic.MaxCl;
+  query->ClRing = APPLE_AGX_PLATFORM_COMPUTE_CHANNEL_INDEX + 1u;
   query->Drops = ADMISSION_WIC_LOAD(&runtime->Wic.Drops);
   query->Skipped = ADMISSION_WIC_LOAD(&runtime->Wic.Skipped);
   query->Misses = ADMISSION_WIC_LOAD(&runtime->Wic.Misses);
@@ -6860,6 +6882,16 @@ static NTSTATUS AdmissionWicEscape(ADMISSION_CONTEXT *context, const DXGKARG_ESC
     if (object->Data == NULL || object->Size == 0u) continue;
     if (object->GpuVa < query->VaLow) query->VaLow = object->GpuVa;
     if (object->GpuVa + object->Size - 1u > query->VaHigh) query->VaHigh = object->GpuVa + object->Size - 1u;
+  }
+  /* second range: the render shared memory objects (compute sidecar, queue infos) */
+  query->VaLow2 = ~0ull;
+  query->VaHigh2 = 0u;
+  for (i = 0u; i < APPLE_AGX_RENDER_SHARED_MEMORY_OBJECT_COUNT; ++i) {
+    const APPLE_AGX_MEMORY_OBJECT *object = &runtime->Initdata.RenderSharedMemory.Objects[i];
+    const ULONGLONG va = runtime->Initdata.RenderSharedMemory.VirtualAddresses[i];
+    if (object->CpuAddress == NULL || object->Length == 0u || va == 0u) continue;
+    if (va < query->VaLow2) query->VaLow2 = va;
+    if (va + object->Length - 1u > query->VaHigh2) query->VaHigh2 = va + object->Length - 1u;
   }
   InterlockedExchange(&runtime->WicEscapeBusy, 0);
   return status;

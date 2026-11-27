@@ -35,11 +35,12 @@
 #define ADMISSION_WIC_SUB_MAX 24u
 /* worst case: MSG + 2 WI + 24 SUB, each with its record header (MISS headers replace WI ones) */
 #define ADMISSION_WIC_SLOT_BYTES 0x5400u
-#define ADMISSION_WIC_MAX_SLOTS 384u
+#define ADMISSION_WIC_MAX_SLOTS 448u   /* TA + 3D + CL; <= 9.4 MiB of slots */
 #define ADMISSION_WIC_KICK_CAPACITY 8192u
 
 #define ADMISSION_WIC_PIPE_TA 0u
 #define ADMISSION_WIC_PIPE_3D 1u
+#define ADMISSION_WIC_PIPE_CL 2u   /* compute (architect 2026-11-27: the compute gap is larger than the render one) */
 
 typedef struct _ADMISSION_WIC_OBJECT {
   unsigned long long GpuVa;
@@ -54,14 +55,14 @@ typedef struct _ADMISSION_WIC_KICK {
 
 typedef struct _ADMISSION_WIC_STATE {
   /* set at ARM, before the platform marks the state armed */
-  unsigned int Slots, MaxTa, Max3d, Pid;
+  unsigned int Slots, MaxTa, Max3d, MaxCl, Pid;
   unsigned char *Buffer;          /* Slots * ADMISSION_WIC_SLOT_BYTES */
   unsigned int *SlotUsed;         /* Slots; 0 = not committed, else bytes used (release-stored) */
   ADMISSION_WIC_KICK *Kicks;      /* ADMISSION_WIC_KICK_CAPACITY */
   /* capture-side counters (atomic) */
-  unsigned int NextSlot, CapturedTa, Captured3d, Drops, Skipped, KickCount, KickDrops, Misses;
+  unsigned int NextSlot, CapturedTa, Captured3d, CapturedCl, Drops, Skipped, KickCount, KickDrops, Misses;
   /* per pipe: the previous message head, to know how many work items a publish added */
-  unsigned int PrevHead[2], PrevValid[2];
+  unsigned int PrevHead[3], PrevValid[3];
 } ADMISSION_WIC_STATE;
 
 /*
@@ -69,12 +70,12 @@ typedef struct _ADMISSION_WIC_STATE {
  * AdmissionPlatformGpuTimestampEscape dispatches on PrivateDriverDataSize; the size differs from the timestamp and
  * completion queries). Every command needs the device value Wom1WorkItemDump = 1 (else Status = SWITCH_ABSENT).
  *   STATUS      counters only
- *   ARM         Pid (0 = any process), ArmDelayMs, MaxTa, Max3d (each <= ADMISSION_WIC_MAX_SLOTS / 2): allocates the
- *               slot buffer and the kick ring, then arms; refused while a buffer is held
+ *   ARM         Pid (0 = any process), ArmDelayMs, MaxTa, Max3d, MaxCl (TA and 3D >= 1, the sum <= ADMISSION_WIC_MAX_SLOTS):
+ *               allocates the slot buffer and the kick ring, then arms; refused while a buffer is held
  *   READ_SLOT   Index -> Count bytes of that committed slot in Data (0 = not committed)
  *   READ_KICKS  Index (first kick) -> Count kicks (ADMISSION_WIC_KICK, 8 bytes each) in Data
  *   FREE        disarms, waits for in-flight captures, frees everything
- * Status: 0 OFF (no buffer), 1 ARMED (waiting for the delay or capturing), 2 DONE (both limits reached, disarmed,
+ * Status: 0 OFF (no buffer), 1 ARMED (waiting for the delay or capturing), 2 DONE (all three limits reached, disarmed,
  * buffer held), 3 SWITCH_ABSENT.
  */
 #define ADMISSION_WIC_QUERY_VERSION 1u
@@ -95,8 +96,9 @@ typedef struct _ADMISSION_WIC_QUERY {
   unsigned int NextSlot, CapturedTa, Captured3d, Drops;
   unsigned int Skipped, Misses, KickCount, KickDrops;
   unsigned int TaDoorbell, D3Doorbell, ComputeDoorbell, SlotBytes;
-  unsigned int TaRing, D3Ring, Reserved[2];
-  unsigned long long QpcFrequency, VaLow, VaHigh, Reserved2;
+  unsigned int TaRing, D3Ring, ClRing, MaxCl;
+  unsigned int CapturedCl, Reserved[3];
+  unsigned long long QpcFrequency, VaLow, VaHigh, VaLow2, VaHigh2;
   unsigned char Data[ADMISSION_WIC_QUERY_DATA];
 } ADMISSION_WIC_QUERY;
 
@@ -155,7 +157,7 @@ static unsigned int AdmissionWicRecord(unsigned char *Slot, unsigned int Used, c
 }
 
 /*
- * Capture one TA (Pipe 0) or 3D (Pipe 1) publish. Message = the 0x30 run message just written to the channel ring
+ * Capture one TA (Pipe 0), 3D (Pipe 1) or compute (Pipe 2) publish. Message = the 0x30 run message just written to the channel ring
  * (cmdqueue VA @+4, new head @+12); WorkRing = the queue's GPUWorkQueue.RB (u64 work-item VAs, Capacity entries).
  * Returns 1 captured, 0 skipped (this pipe's limit reached or bad input), -1 dropped (no slot).
  */
@@ -167,9 +169,9 @@ static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsign
   unsigned char *d;
   unsigned int *captured;
   unsigned int limit;
-  if (!S || !S->Buffer || !S->SlotUsed || !Message || !WorkRing || !Capacity || Pipe > 1u) return 0;
-  captured = Pipe == ADMISSION_WIC_PIPE_TA ? &S->CapturedTa : &S->Captured3d;
-  limit = Pipe == ADMISSION_WIC_PIPE_TA ? S->MaxTa : S->Max3d;
+  if (!S || !S->Buffer || !S->SlotUsed || !Message || !WorkRing || !Capacity || Pipe > 2u) return 0;
+  captured = Pipe == ADMISSION_WIC_PIPE_TA ? &S->CapturedTa : Pipe == ADMISSION_WIC_PIPE_3D ? &S->Captured3d : &S->CapturedCl;
+  limit = Pipe == ADMISSION_WIC_PIPE_TA ? S->MaxTa : Pipe == ADMISSION_WIC_PIPE_3D ? S->Max3d : S->MaxCl;
   head = AdmissionWicGetU32(Message + 12) % Capacity;
   /* how many ring entries this publish added (at most WI_PER_MSG); tracked even when not captured */
   count = S->PrevValid[Pipe] ? (head + Capacity - S->PrevHead[Pipe]) % Capacity : 1u;
