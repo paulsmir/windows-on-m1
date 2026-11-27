@@ -17,7 +17,9 @@
  * (dxbc_tir.h, the contract the expansion GS and pixel shader implement);
  * then the same draw as TIR into a single-sample R32_FLOAT render target with
  * ONE + ONE blending, which must hold the same counts.
- * Usage: agx_d3d11_fl111_probe.exe */
+ * STAGERB (named only): see step_stagerb.
+ * Usage: agx_d3d11_fl111_probe.exe            (default suite: D11LOGIC, D11UAVCOMPACT, D11TIR)
+ *        agx_d3d11_fl111_probe.exe only STAGERB [STEP...] */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
@@ -494,8 +496,179 @@ static int step_tir(void) {
   return SUCCEEDED(hr) && !bad ? 0 : 1;
 }
 
-int main(void) {
+/* STAGERB (diagnostic, named step only: "only STAGERB"; defect B21,
+ * READBACK-WC-DEFECT.md): D3D11 twin of AGX_D3D12_RBBW. Per size (1, 32,
+ * 64 MiB): a CPU_ACCESS_WRITE staging buffer (pattern A) -> CopyResource ->
+ * DEFAULT buffer -> CopyResource -> CPU_ACCESS_READ staging buffer; Map(READ),
+ * memcpy into VirtualAlloc memory 3x (QPC, best of 3), check pattern A;
+ * reference memcpy VirtualAlloc -> VirtualAlloc 3x. D3D11 needs Unmap before
+ * the next GPU write to a mapped staging resource, so the second pattern runs
+ * after Unmap: pattern B through the same chain, Map(READ) again, a partial
+ * read inside a 64-byte line across a 16 KiB boundary, then the whole range
+ * (stale=). FAIL = ratio < 0.5, a pattern mismatch, or an HRESULT failure; the
+ * ratio FAIL is expected until B21 (write-combined staging reads) is fixed. */
+#define STAGERB_PARTIAL_OFFSET (16384u - 40u) /* 16344 % 64 = 24 */
+#define STAGERB_PARTIAL_BYTES 100u            /* ends at 16444 (% 64 = 60) */
+static UINT stagerb_word(UINT64 index, UINT seed) {
+  UINT x = (UINT)index * 2654435761u ^ seed;
+  x ^= x >> 15;
+  return x * 0x2c1b3c6du + seed;
+}
+static UINT64 stagerb_bad_words(const UINT *words, UINT64 count, UINT seed) {
+  UINT64 bad = 0;
+  for (UINT64 i = 0; i < count; ++i) bad += words[i] != stagerb_word(i, seed);
+  return bad;
+}
+static void stagerb_fill(UINT *words, UINT64 count, UINT seed) {
+  for (UINT64 i = 0; i < count; ++i) words[i] = stagerb_word(i, seed);
+}
+static double stagerb_memcpy_mbps(void *dst, const void *src, size_t bytes, double ms[3]) {
+  LARGE_INTEGER f, t0, t1;
+  double best = 1e30;
+  QueryPerformanceFrequency(&f);
+  for (int r = 0; r < 3; ++r) {
+    QueryPerformanceCounter(&t0);
+    memcpy(dst, src, bytes);
+    QueryPerformanceCounter(&t1);
+    ms[r] = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+    if (ms[r] < best) best = ms[r];
+  }
+  return best > 0.0 ? (double)bytes / 1e6 / (best / 1000.0) : 0.0;
+}
+static ID3D11Buffer *stagerb_buffer(ID3D11Device1 *device, UINT bytes, D3D11_USAGE usage, UINT cpu, HRESULT *hr) {
+  D3D11_BUFFER_DESC bd;
+  ID3D11Buffer *buffer = NULL;
+  memset(&bd, 0, sizeof(bd));
+  bd.ByteWidth = bytes; bd.Usage = usage; bd.CPUAccessFlags = cpu;
+  /* a DEFAULT copy-only buffer still gets a bind flag, the most portable form */
+  bd.BindFlags = usage == D3D11_USAGE_DEFAULT ? D3D11_BIND_SHADER_RESOURCE : 0;
+  *hr = ID3D11Device1_CreateBuffer(device, &bd, NULL, &buffer);
+  return SUCCEEDED(*hr) ? buffer : NULL;
+}
+/* pattern seed -> upload staging -> DEFAULT -> readback staging */
+static HRESULT stagerb_gpu_pass(ID3D11DeviceContext *ctx, ID3D11Buffer *upload, ID3D11Buffer *gpu,
+                                ID3D11Buffer *readback, UINT bytes, UINT seed, const char **stage) {
+  D3D11_MAPPED_SUBRESOURCE map;
+  HRESULT hr;
+  *stage = "upload-map";
+  hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)upload, 0, D3D11_MAP_WRITE, 0, &map);
+  if (SUCCEEDED(hr) && !map.pData) hr = E_POINTER;
+  if (FAILED(hr)) return hr;
+  stagerb_fill((UINT *)map.pData, bytes / 4u, seed);
+  ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)upload, 0);
+  ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)gpu, (ID3D11Resource *)upload);
+  ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)readback, (ID3D11Resource *)gpu);
+  return S_OK;
+}
+static int stagerb_size(ID3D11Device1 *device, ID3D11DeviceContext *ctx, UINT size_mib) {
+  const UINT bytes = size_mib << 20;
+  const UINT seed_a = 0xa5a50000u ^ size_mib, seed_b = 0x5a5a0000u ^ (size_mib * 0x9e37u);
+  ID3D11Buffer *upload = NULL, *gpu = NULL, *readback = NULL;
+  UINT *dst = (UINT *)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  UINT *src = (UINT *)VirtualAlloc(NULL, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  D3D11_MAPPED_SUBRESOURCE map;
+  const char *stage = "create-upload";
+  double rb_ms[3] = {0}, ref_ms[3] = {0}, rb_mbps = 0.0, ref_mbps = 0.0, ratio = 0.0;
+  UINT64 bad_a = 0, bad_b = 0, bad_partial = 0;
+  HRESULT hr = dst && src ? S_OK : E_OUTOFMEMORY;
+  if (FAILED(hr)) stage = "virtualalloc";
+  if (SUCCEEDED(hr)) upload = stagerb_buffer(device, bytes, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE, &hr);
+  if (SUCCEEDED(hr)) { stage = "create-default"; gpu = stagerb_buffer(device, bytes, D3D11_USAGE_DEFAULT, 0, &hr); }
+  if (SUCCEEDED(hr)) {
+    stage = "create-staging-read";
+    readback = stagerb_buffer(device, bytes, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, &hr);
+  }
+  if (SUCCEEDED(hr)) hr = stagerb_gpu_pass(ctx, upload, gpu, readback, bytes, seed_a, &stage);
+  if (SUCCEEDED(hr)) {
+    stage = "staging-map-a";
+    memset(&map, 0, sizeof(map));
+    hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)readback, 0, D3D11_MAP_READ, 0, &map);
+    if (SUCCEEDED(hr) && !map.pData) { ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)readback, 0); hr = E_POINTER; }
+  }
+  if (SUCCEEDED(hr)) {
+    memset(dst, 0, bytes); /* fault both ranges in before timing */
+    stagerb_fill(src, bytes / 4u, seed_a);
+    rb_mbps = stagerb_memcpy_mbps(dst, map.pData, bytes, rb_ms);
+    bad_a = stagerb_bad_words(dst, bytes / 4u, seed_a);
+    ref_mbps = stagerb_memcpy_mbps(dst, src, bytes, ref_ms);
+    ratio = ref_mbps > 0.0 ? rb_mbps / ref_mbps : 0.0;
+    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)readback, 0);
+  }
+  if (SUCCEEDED(hr)) hr = stagerb_gpu_pass(ctx, upload, gpu, readback, bytes, seed_b, &stage);
+  if (SUCCEEDED(hr)) {
+    stage = "staging-map-b";
+    memset(&map, 0, sizeof(map));
+    hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)readback, 0, D3D11_MAP_READ, 0, &map);
+    if (SUCCEEDED(hr) && !map.pData) { ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)readback, 0); hr = E_POINTER; }
+  }
+  if (SUCCEEDED(hr)) {
+    unsigned char partial[STAGERB_PARTIAL_BYTES];
+    memcpy(partial, (const unsigned char *)map.pData + STAGERB_PARTIAL_OFFSET, STAGERB_PARTIAL_BYTES);
+    for (UINT k = 0; k < STAGERB_PARTIAL_BYTES; ++k) {
+      const UINT byte = STAGERB_PARTIAL_OFFSET + k;
+      const UINT word = stagerb_word(byte / 4u, seed_b);
+      bad_partial += partial[k] != (unsigned char)(word >> (8u * (byte % 4u)));
+    }
+    bad_b = stagerb_bad_words((const UINT *)map.pData, bytes / 4u, seed_b);
+    ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)readback, 0);
+  }
+  if (SUCCEEDED(hr)) {
+    stage = "device-removed";
+    hr = ID3D11Device1_GetDeviceRemovedReason(device);
+  }
+  if (FAILED(hr)) {
+    printf("AGX_D3D11_STAGERB: FAIL size_mib=%u hr=0x%08lx stage=%s\n", size_mib, (unsigned long)hr, stage);
+  } else {
+    const int pattern_ok = bad_a == 0, stale_ok = bad_b == 0 && bad_partial == 0;
+    const int pass = pattern_ok && stale_ok && ratio >= 0.5;
+    printf("STAGERB size_mib=%u rb_ms=%.3f,%.3f,%.3f ref_ms=%.3f,%.3f,%.3f bad_a=%llu bad_b=%llu bad_partial=%llu\n",
+           size_mib, rb_ms[0], rb_ms[1], rb_ms[2], ref_ms[0], ref_ms[1], ref_ms[2], (unsigned long long)bad_a,
+           (unsigned long long)bad_b, (unsigned long long)bad_partial);
+    printf("AGX_D3D11_STAGERB: %s size_mib=%u rb_mbps=%.1f ref_mbps=%.1f ratio=%.3f pattern=%s stale=%s\n",
+           pass ? "PASS" : "FAIL", size_mib, rb_mbps, ref_mbps, ratio, pattern_ok ? "ok" : "bad",
+           stale_ok ? "ok" : "bad");
+    if (!pass) hr = E_FAIL;
+  }
+  if (readback) ID3D11Buffer_Release(readback);
+  if (gpu) ID3D11Buffer_Release(gpu);
+  if (upload) ID3D11Buffer_Release(upload);
+  if (src) VirtualFree(src, 0, MEM_RELEASE);
+  if (dst) VirtualFree(dst, 0, MEM_RELEASE);
+  return FAILED(hr) ? 1 : 0;
+}
+static int step_stagerb(void) {
+  static const UINT sizes_mib[] = {1u, 32u, 64u};
+  ID3D11Device1 *device = NULL;
+  ID3D11DeviceContext *ctx = NULL;
+  D3D_FEATURE_LEVEL level = (D3D_FEATURE_LEVEL)0;
+  int failed = 0;
+  HRESULT hr = create_device(&device, &ctx, &level);
+  puts("AGX_D3D11_STAGERB_DEFECT B21 (a ratio FAIL is the known write-combined readback defect until B21 is fixed)");
+  if (FAILED(hr)) {
+    printf("AGX_D3D11_STAGERB: FAIL hr=0x%08lx stage=create-device\n", (unsigned long)hr);
+  } else {
+    for (UINT i = 0; i < sizeof(sizes_mib) / sizeof(sizes_mib[0]); ++i) failed |= stagerb_size(device, ctx, sizes_mib[i]);
+  }
+  if (ctx) ID3D11DeviceContext_Release(ctx);
+  if (device) ID3D11Device1_Release(device);
+  return FAILED(hr) || failed ? 1 : 0;
+}
+
+/* Named steps for "only <STEP>..."; STAGERB runs only when named, never by default. */
+static const struct { const char *name; int (*step)(void); } named_steps[] = {
+  {"D11LOGIC", step_logic}, {"D11UAVCOMPACT", step_uav_compact}, {"D11TIR", step_tir}, {"STAGERB", step_stagerb}};
+
+int main(int argc, char **argv) {
   int failures = 0;
+  for (int a = 1; a < argc; ++a) {
+    if (strcmp(argv[a], "only")) continue;
+    for (int b = a + 1; b < argc; ++b)
+      for (unsigned i = 0; i < sizeof(named_steps) / sizeof(named_steps[0]); ++i)
+        if (!strcmp(argv[b], named_steps[i].name)) failures += named_steps[i].step();
+    printf("AGX_D3D11_FL111_PROBE_DONE failures=%d\n", failures);
+    return failures ? 1 : 0;
+  }
+  /* default suite: unchanged */
   failures += step_logic();
   failures += step_uav_compact();
   failures += step_tir();

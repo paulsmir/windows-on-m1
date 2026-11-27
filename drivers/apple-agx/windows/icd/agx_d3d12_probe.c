@@ -10143,6 +10143,216 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* RBBW (diagnostic, named step only: "only RBBW"; defect B21, READBACK-WC-DEFECT.md):
+ * CPU read bandwidth of a mapped READBACK committed buffer against a cached
+ * VirtualAlloc -> VirtualAlloc memcpy, plus a stale-line (coherency) check.
+ * Per size (1 MiB = native staging arena slice, 32 MiB = pfnLockCb path, 64 MiB):
+ * UPLOAD(pattern A) -> DEFAULT -> READBACK, fence wait; Map READBACK once and keep
+ * it mapped; memcpy the range into VirtualAlloc memory 3x (QPC, best of 3) and
+ * check pattern A; reference memcpy VirtualAlloc -> VirtualAlloc 3x; then, still
+ * mapped, the GPU writes pattern B through the same chain and the CPU reads it
+ * through the old pointer: first a partial read that starts and ends inside a
+ * 64-byte line and crosses a 16 KiB boundary, then the whole range.
+ * FAIL = ratio < 0.5 or any pattern mismatch or any HRESULT failure. Until B21 is
+ * fixed (readback memory is write-combined today) the ratio FAIL is expected. */
+#define RBBW_LINE_BYTES 64u
+#define RBBW_PARTIAL_OFFSET (16384u - 40u) /* 16344 % 64 = 24: inside a line */
+#define RBBW_PARTIAL_BYTES 100u            /* ends at 16444 (% 64 = 60), crosses 16 KiB */
+static UINT rbbw_word(UINT64 index, UINT seed) {
+    UINT x = (UINT)index * 2654435761u ^ seed;
+    x ^= x >> 15;
+    return x * 0x2c1b3c6du + seed;
+}
+static UINT64 rbbw_bad_words(const UINT *words, UINT64 count, UINT seed) {
+    UINT64 bad = 0;
+    for (UINT64 i = 0; i < count; ++i) bad += words[i] != rbbw_word(i, seed);
+    return bad;
+}
+static void rbbw_fill(UINT *words, UINT64 count, UINT seed) {
+    for (UINT64 i = 0; i < count; ++i) words[i] = rbbw_word(i, seed);
+}
+static double rbbw_qpc_ms(LARGE_INTEGER t0, LARGE_INTEGER t1, LARGE_INTEGER f) {
+    return (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+}
+/* Best of three memcpy timings; returns MB/s (10^6 bytes per second). */
+static double rbbw_memcpy_mbps(void *dst, const void *src, size_t bytes, double ms[3]) {
+    LARGE_INTEGER f, t0, t1;
+    double best = 1e30;
+    QueryPerformanceFrequency(&f);
+    for (int r = 0; r < 3; ++r) {
+        QueryPerformanceCounter(&t0);
+        memcpy(dst, src, bytes);
+        QueryPerformanceCounter(&t1);
+        ms[r] = rbbw_qpc_ms(t0, t1, f);
+        if (ms[r] < best) best = ms[r];
+    }
+    return best > 0.0 ? (double)bytes / 1e6 / (best / 1000.0) : 0.0;
+}
+/* Upload pattern seed into the UPLOAD buffer, then record UPLOAD -> DEFAULT ->
+ * READBACK, execute, signal and wait (event, 10 s). *default_state tracks DEFAULT. */
+static HRESULT rbbw_gpu_pass(ID3D12CommandQueue *queue, ID3D12Fence *fence, HANDLE event,
+                             ID3D12CommandAllocator *allocator, ID3D12GraphicsCommandList *list,
+                             ID3D12Resource *upload, ID3D12Resource *gpu, ID3D12Resource *readback,
+                             UINT64 bytes, UINT seed, D3D12_RESOURCE_STATES *default_state,
+                             UINT64 *signal, const char **stage) {
+    D3D12_RANGE none = {0, 0};
+    UINT *words = NULL;
+    D3D12_RESOURCE_BARRIER barrier = {D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+    HRESULT hr;
+    *stage = "upload-map";
+    hr = ID3D12Resource_Map(upload, 0, &none, (void **)&words);
+    if (SUCCEEDED(hr) && !words) hr = E_POINTER;
+    if (FAILED(hr)) return hr;
+    rbbw_fill(words, bytes / 4u, seed);
+    ID3D12Resource_Unmap(upload, 0, NULL);
+    *stage = "list-reset";
+    hr = ID3D12CommandAllocator_Reset(allocator);
+    if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Reset(list, allocator, NULL);
+    if (FAILED(hr)) return hr;
+    barrier.Transition.pResource = gpu;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    if (*default_state != D3D12_RESOURCE_STATE_COPY_DEST) {
+        barrier.Transition.StateBefore = *default_state;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+    }
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, gpu, 0, upload, 0, bytes);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+    *default_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, gpu, 0, bytes);
+    *stage = "list-close";
+    hr = ID3D12GraphicsCommandList_Close(list);
+    if (FAILED(hr)) return hr;
+    {
+        ID3D12CommandList *lists[] = {(ID3D12CommandList *)list};
+        ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
+    }
+    *stage = "signal";
+    ++*signal;
+    hr = ID3D12CommandQueue_Signal(queue, fence, *signal);
+    if (SUCCEEDED(hr)) hr = ID3D12Fence_SetEventOnCompletion(fence, *signal, event);
+    if (FAILED(hr)) return hr;
+    *stage = "fence-wait";
+    /* always consume the auto-reset event: SetEventOnCompletion signals it at once when already complete */
+    if (WaitForSingleObject(event, 10000) != WAIT_OBJECT_0)
+        return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    if (ID3D12Fence_GetCompletedValue(fence) == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED; /* removal completes every fence */
+    if (ID3D12Fence_GetCompletedValue(fence) < *signal) return E_FAIL;
+    return S_OK;
+}
+static int rbbw_size(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, HANDLE event,
+                     UINT64 *signal, UINT size_mib) {
+    const UINT64 bytes = (UINT64)size_mib << 20;
+    const UINT seed_a = 0xa5a50000u ^ size_mib, seed_b = 0x5a5a0000u ^ (size_mib * 0x9e37u);
+    ID3D12Resource *upload = c21_buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_FLAG_NONE,
+                                        D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *gpu = c21_buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE,
+                                     D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource *readback = c21_buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE,
+                                          D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    D3D12_RESOURCE_STATES default_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    UINT *dst = (UINT *)VirtualAlloc(NULL, (SIZE_T)bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    UINT *src = (UINT *)VirtualAlloc(NULL, (SIZE_T)bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    const UINT *mapped = NULL;
+    const char *stage = "create-resources";
+    double rb_ms[3] = {0}, ref_ms[3] = {0}, rb_mbps = 0.0, ref_mbps = 0.0, ratio = 0.0;
+    UINT64 bad_a = 0, bad_b = 0, bad_partial = 0;
+    int mapped_ok = 0;
+    HRESULT hr = upload && gpu && readback ? S_OK : E_OUTOFMEMORY;
+    if (SUCCEEDED(hr) && (!dst || !src)) { stage = "virtualalloc"; hr = E_OUTOFMEMORY; }
+    if (SUCCEEDED(hr)) {
+        stage = "create-list";
+        hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                 &IID_ID3D12CommandAllocator, (void **)&allocator);
+    }
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
+                                            &IID_ID3D12GraphicsCommandList, (void **)&list);
+    /* created open: close so rbbw_gpu_pass can Reset it uniformly */
+    if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Close(list);
+    /* pattern A */
+    if (SUCCEEDED(hr))
+        hr = rbbw_gpu_pass(queue, fence, event, allocator, list, upload, gpu, readback, bytes, seed_a,
+                           &default_state, signal, &stage);
+    if (SUCCEEDED(hr)) {
+        D3D12_RANGE all = {0, (SIZE_T)bytes};
+        stage = "readback-map";
+        hr = ID3D12Resource_Map(readback, 0, &all, (void **)&mapped);
+        if (SUCCEEDED(hr)) mapped_ok = 1;
+        if (SUCCEEDED(hr) && !mapped) hr = E_POINTER;
+    }
+    if (SUCCEEDED(hr)) {
+        /* touch both VirtualAlloc ranges first so page faults stay out of the timings */
+        memset(dst, 0, (size_t)bytes);
+        rbbw_fill(src, bytes / 4u, seed_a);
+        rb_mbps = rbbw_memcpy_mbps(dst, mapped, (size_t)bytes, rb_ms);
+        bad_a = rbbw_bad_words(dst, bytes / 4u, seed_a);
+        ref_mbps = rbbw_memcpy_mbps(dst, src, (size_t)bytes, ref_ms);
+        ratio = ref_mbps > 0.0 ? rb_mbps / ref_mbps : 0.0;
+    }
+    /* pattern B through the still-mapped pointer: the stale-line check */
+    if (SUCCEEDED(hr))
+        hr = rbbw_gpu_pass(queue, fence, event, allocator, list, upload, gpu, readback, bytes, seed_b,
+                           &default_state, signal, &stage);
+    if (SUCCEEDED(hr)) {
+        unsigned char partial[RBBW_PARTIAL_BYTES];
+        memcpy(partial, (const unsigned char *)mapped + RBBW_PARTIAL_OFFSET, RBBW_PARTIAL_BYTES);
+        for (UINT k = 0; k < RBBW_PARTIAL_BYTES; ++k) {
+            const UINT64 byte = (UINT64)RBBW_PARTIAL_OFFSET + k;
+            const UINT word = rbbw_word(byte / 4u, seed_b);
+            bad_partial += partial[k] != (unsigned char)(word >> (8u * (UINT)(byte % 4u)));
+        }
+        bad_b = rbbw_bad_words(mapped, bytes / 4u, seed_b);
+    }
+    if (mapped_ok) {
+        D3D12_RANGE none = {0, 0};
+        ID3D12Resource_Unmap(readback, 0, &none);
+    }
+    if (FAILED(hr)) {
+        HRESULT removed = ID3D12Device_GetDeviceRemovedReason(device);
+        printf("AGX_D3D12_RBBW: FAIL size_mib=%u hr=0x%08lx stage=%s removed=0x%08lx\n", size_mib,
+               (unsigned long)hr, stage, (unsigned long)removed);
+    } else {
+        const int pattern_ok = bad_a == 0, stale_ok = bad_b == 0 && bad_partial == 0;
+        const int pass = pattern_ok && stale_ok && ratio >= 0.5;
+        printf("RBBW size_mib=%u rb_ms=%.3f,%.3f,%.3f ref_ms=%.3f,%.3f,%.3f bad_a=%llu bad_b=%llu bad_partial=%llu "
+               "partial_offset=%u partial_bytes=%u\n", size_mib, rb_ms[0], rb_ms[1], rb_ms[2],
+               ref_ms[0], ref_ms[1], ref_ms[2], (unsigned long long)bad_a, (unsigned long long)bad_b,
+               (unsigned long long)bad_partial, RBBW_PARTIAL_OFFSET, RBBW_PARTIAL_BYTES);
+        printf("AGX_D3D12_RBBW: %s size_mib=%u rb_mbps=%.1f ref_mbps=%.1f ratio=%.3f pattern=%s stale=%s\n",
+               pass ? "PASS" : "FAIL", size_mib, rb_mbps, ref_mbps, ratio, pattern_ok ? "ok" : "bad",
+               stale_ok ? "ok" : "bad");
+        if (!pass) hr = E_FAIL;
+    }
+    if (src) VirtualFree(src, 0, MEM_RELEASE);
+    if (dst) VirtualFree(dst, 0, MEM_RELEASE);
+    if (list) ID3D12GraphicsCommandList_Release(list);
+    if (allocator) ID3D12CommandAllocator_Release(allocator);
+    if (readback) ID3D12Resource_Release(readback);
+    if (gpu) ID3D12Resource_Release(gpu);
+    if (upload) ID3D12Resource_Release(upload);
+    return FAILED(hr);
+}
+static int step_rbbw(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    static const UINT sizes_mib[] = {1u, 32u, 64u};
+    HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    UINT64 signal = base;
+    int failed = 0;
+    puts("AGX_D3D12_RBBW_DEFECT B21 (a ratio FAIL is the known write-combined readback defect until B21 is fixed)");
+    if (!event) {
+        printf("AGX_D3D12_RBBW: FAIL hr=0x%08lx stage=create-event\n", (unsigned long)HRESULT_FROM_WIN32(GetLastError()));
+        return 1;
+    }
+    for (UINT i = 0; i < sizeof(sizes_mib) / sizeof(sizes_mib[0]); ++i)
+        failed |= rbbw_size(device, queue, fence, event, &signal, sizes_mib[i]);
+    CloseHandle(event);
+    return failed;
+}
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
@@ -10154,6 +10364,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"MEMBWATOM", mem_bw_atom},
     {"CLKTWIN", clk_twin},
     {"MPOKMT", mpo_kmt},
+    {"RBBW", step_rbbw},
     {"Q3PC", q3_pc}, {"Q3CP", q3_cp},
     {"Q3CR", q3_cr}, {"Q3RC", q3_rc_pair}, {"Q3RCR", q3_rcr}, {"Q3RR", q3_rr},
     {"RC57C", step_rc57c}, {"RC57U", step_rc57u}, {"RC57M", step_rc57m}, {"RC59G", step_rc59g}, {"RC63G", rc63_gravitymark_stream}, {"RC89S", rc89_stream_capacity},
