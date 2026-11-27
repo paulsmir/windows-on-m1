@@ -215,12 +215,20 @@ def analyse(hdr, recs):
     ft = [x[0] for x in fr]
     ta = [(k, v) for k, v in views.items() if rl.get(k[0], {}).get("role") == "TA"]
     d3 = [(k, v) for k, v in views.items() if rl.get(k[0], {}).get("role") == "3D"]
+    cl = [(k, v) for k, v in views.items() if rl.get(k[0], {}).get("role") == "CL"]
     pos, fid = {}, {}
     for k, v in ta:
         i = max((j for j, t in enumerate(ft) if t <= v["t_us"]), default=None)
         pos[k] = label(fr[i][1], fr[i][2]) if i is not None else "unframed"
         if i is not None:
             fid[k] = fr[i][3]
+    # compute items: the position of the render they precede (frame C0 R1 C2 R3 C4 R5 C6 R7; Apple's several compute
+    # encoders per gap share one label)
+    for k, v in cl:
+        j = min((j for j, t in enumerate(ft) if t >= v["t_us"]), default=None)
+        if j is not None:
+            o = fr[j][1]
+            pos[k] = f"C{2 * o}" if fr[j][2] in (4, 5) else f"Cpos{o}"
     pairs, used = [], set()
     for k, v in sorted(ta, key=lambda kv: kv[1]["t_us"]):
         best, score = None, 0
@@ -236,7 +244,7 @@ def analyse(hdr, recs):
         pairs.append((k, best, score))
     stable = {}
     for p in sorted(set(pos.values())):
-        for role in ("TA", "3D"):
+        for role in ("TA", "3D", "CL"):
             vs = [views[k]["values"] for k in pos if pos[k] == p and rl[k[0]]["role"] == role]
             if vs:
                 stable[(p, role)] = set.intersection(*vs) if len(vs) > 1 else vs[0]
