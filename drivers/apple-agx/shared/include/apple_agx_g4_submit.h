@@ -231,6 +231,24 @@ typedef struct {
 #define APPLE_AGX_G4_OCCLUSION_HEAP_BYTES (APPLE_AGX_G4_OCCLUSION_QUERIES * 8u)
 #define APPLE_AGX_G4_CDM_STREAM_MAX_BYTES 0x10000000u
 
+/* B19 conformance set (architect 2026-11-27; WIC field diff C2/C3/C5/C6, investigation/analysis/
+ * WIC-FIELDDIFF-render-15.7.8-vs-13.5.md): four render flags above the Asahi UAPI bits, each one variable, default
+ * absent. The UMD sets them per process from APPLE_AGX_D3D12_CONFORMANCE (winsys/agx_win32_conformance.h); the KMD
+ * accepts them only with the G13/V13_5 layout and patches the named field instead of keeping the template value:
+ *   C2 TPC_SIZE   RunVertex +0x46c tpc_size = Asahi render.rs tpc_size (one cluster; the UMD's TPC range reserves
+ *                 eight, AppleAgxG4ProcessRequiredBytes raw[6])
+ *   C3 VTX_UNK_F0 RunVertex +0x130 = 0x1c + align(meta1_blocks, 4); meta1_blocks = 0 with one cluster (render.rs 455)
+ *   C5 UNK_290    RunFragment JobParameters3 +0x658 = the per-generation g14_unk (render.rs 434-436: G13 0, G14
+ *                 0x4040404; no source for later generations, see AppleAgxG4Unk290)
+ *   C6 AUX_FB     RunFragment aux_fb width/height (+0xb8/+0xbc, +0x6e0/+0x6e4) = the render's pixels (render.rs 613-621) */
+#define APPLE_AGX_G4_RENDER_CONF_TPC_SIZE (1u << 24)
+#define APPLE_AGX_G4_RENDER_CONF_VTX_UNK_F0 (1u << 25)
+#define APPLE_AGX_G4_RENDER_CONF_UNK_290 (1u << 26)
+#define APPLE_AGX_G4_RENDER_CONF_AUX_FB (1u << 27)
+#define APPLE_AGX_G4_RENDER_CONF_MASK (0xfu << 24)
+#define APPLE_AGX_G4_RENDER_UAPI_FLAGS ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 18))
+#define APPLE_AGX_G4_RENDER_FLAGS_ALLOWED (APPLE_AGX_G4_RENDER_UAPI_FLAGS | APPLE_AGX_G4_RENDER_CONF_MASK)
+
 /* The current MIT Asahi UAPI render payload. Offset and size assertions in
  * the production parser and native Mesa build gate future layout changes. */
 typedef struct {
@@ -300,6 +318,30 @@ static inline int AppleAgxG4TileBufferValid(unsigned int sample_bytes,
   return (sample_bytes || samples == 1u) && (sample_bytes & 7u) == 0u && samples &&
       (unsigned long long)sample_bytes * samples * utile_width * utile_height <=
           APPLE_AGX_G4_TILE_BUFFER_BYTES;
+}
+
+/* C2: Asahi queue/render.rs get_tiling_params tpc_size for one cluster:
+ * 4 * tpc_mtile_stride * mtiles * layers, tpc_mtile_stride = 8 * utiles_per_tile * tiles_per_mtile / 4. 0 = invalid. */
+static inline unsigned long long AppleAgxG4TpcBytes(const APPLE_AGX_G4_NATIVE_RENDER *render) {
+  unsigned long long tiles_x, tiles_y, tpm_x, tpm_y, utiles;
+  if (!render || !render->WidthPx || !render->HeightPx || !render->Layers ||
+      !render->UtileWidthPx || !render->UtileHeightPx ||
+      32u % render->UtileWidthPx || 32u % render->UtileHeightPx)
+    return 0ULL;
+  tiles_x = ((unsigned long long)render->WidthPx + 31ULL) / 32ULL;
+  tiles_y = ((unsigned long long)render->HeightPx + 31ULL) / 32ULL;
+  tpm_x = ((((tiles_x + 3ULL) / 4ULL) + 3ULL) / 4ULL) * 4ULL;
+  tpm_y = ((((tiles_y + 3ULL) / 4ULL) + 3ULL) / 4ULL) * 4ULL;
+  utiles = (32ULL / render->UtileWidthPx) * (32ULL / render->UtileHeightPx);
+  return 4ULL * (8ULL * utiles * tpm_x * tpm_y / 4ULL) * 16ULL * render->Layers;
+}
+
+/* C5: RunFragment JobParameters3 unk_290 per GPU generation (Asahi render.rs g14_unk: G13 0, G14 0x4040404). The
+ * template carries the G14 value. G14X and later (M2 Pro/Max class, M3, M4 / M4 Pro class) have no G13-layout
+ * RunFragment and no primary source for this word: returns 0 with *Known = 0 there, and the builder refuses the flag. */
+static inline unsigned long long AppleAgxG4Unk290(unsigned gpu_generation, int *Known) {
+  if (Known) *Known = gpu_generation == 13u || gpu_generation == 14u;
+  return gpu_generation == 14u ? 0x4040404ULL : 0ULL;
 }
 
 static inline int AppleAgxG4ProcessRequiredBytes(

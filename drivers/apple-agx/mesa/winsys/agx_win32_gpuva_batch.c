@@ -3,10 +3,12 @@
 #include "agx_win32_asahi_bo.h"
 #include "agx_device.h"
 #include "apple_agx_g4_submit.h"
+#include "agx_win32_conformance.h"
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "util/os_time.h"
+_Static_assert(AGX_WIN32_CONF_MASK == APPLE_AGX_G4_RENDER_CONF_MASK, "B19 conformance bits: winsys and ABI agree");
 #include "util/format/u_format.h"
 
 #ifndef APPLE_AGX_GPUVA_WINSYS
@@ -1037,6 +1039,8 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   /* The first G13 scene constructor uses one cluster. Asahi selects this
    * firmware path with the UAPI NO_VERTEX_CLUSTERING bit. */
   native_render.Flags|=1u<<2;
+  /* B19 conformance set: the process's APPLE_AGX_D3D12_CONFORMANCE selection (none by default) */
+  native_render.Flags|=agx_win32_conformance_flags();
   if(!prepare_process_buffers(b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
 #ifdef _MSC_VER
   /* rc110 receipt (MSVC only, like the render trace: the host models extract
