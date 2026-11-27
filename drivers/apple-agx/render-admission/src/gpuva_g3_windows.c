@@ -531,7 +531,8 @@ NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *context) {
     /* the capability is queried only when the switch asks for it */
     const unsigned int requested = (unsigned int)AdmissionGpuPrivateCachedRequested(context);
     context->GpuPrivateCached =
-        requested != 0u && AppleAgxGpuvaV5ClientHasPrivateCached(&state->Client) ?
+        requested != 0u && AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED &&
+        AppleAgxGpuvaV5ClientHasPrivateCached(&state->Client) ?
             requested : 0u;
   }
   AdmissionG3AttachMailbox(state);
@@ -3196,7 +3197,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
     status = STATUS_DEVICE_HARDWARE_ERROR;
     goto Fail;
   }
-  process->Graph.PrivateCached = adapter->GpuPrivateCached ? 1u : 0u;
+  process->Graph.PrivateCached =
+      AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED && adapter->GpuPrivateCached ? 1u : 0u;
   /* V1: with Wom1G3RetainedSlots the process keeps its VM slot between
    * jobs; without it the graph stays unattached (lease per job). */
   if (adapter->G3RetainedSlots &&

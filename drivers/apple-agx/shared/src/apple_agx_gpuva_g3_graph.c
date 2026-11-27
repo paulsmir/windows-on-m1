@@ -643,7 +643,8 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     APPLE_AGX_GPUVA_G3_BACKING_KIND kind, bool *unavailable, bool gpu_private) {
   AGX_GPUVA_V5_REQUEST request = {0};
   /* GC: cached only when the graph opted in and the leaf maps memory. */
-  const unsigned cached = graph && graph->PrivateCached && gpu_private && guest_ipa ? 1u : 0u;
+  const unsigned cached = AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED && graph &&
+      graph->PrivateCached && gpu_private && guest_ipa ? 1u : 0u;
   APPLE_AGX_GPUVA_G3_NODE *leaf, *new_leaf = 0, *backing = 0;
   APPLE_AGX_GPUVA_G3_NODE *old_backing = 0, *table;
   bool new_backing = false;
