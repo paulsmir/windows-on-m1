@@ -5292,7 +5292,14 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
     input.CdmStreamBytes=compute->Bytes;
     input.Counter=Submission->Submission.Fence;
     input.UscExecutionBase=0x1100000000ULL;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+    /* B23 (D1b): the UMD wrote this stream; it runs in the slot BeginJob
+     * leased to its process, never in the KMD's context 63. */
+    if(!AdmissionJobSlotWindows(runtime,Submission->Submission.Fence,&input.VmSlot))
+      goto BuildFailure;
+#else
     input.VmSlot=ADMISSION_MEMORY_UAT_CONTEXT;
+#endif
     input.EventNumber=runtime->Provider.QueueProvider.Config.Compute.EventNumber;
     input.StampValue=Submission->Submission.Fence;
     input.EventSequence=Submission->Submission.Fence;
