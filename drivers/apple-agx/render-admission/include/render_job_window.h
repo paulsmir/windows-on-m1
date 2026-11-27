@@ -668,6 +668,7 @@ typedef struct _ADMISSION_JOB_WINDOW_RECEIPT {
 #define ADMISSION_KICK_BUILD_COMPUTE_BUILT     23u
 #define ADMISSION_KICK_BUILD_COMPUTE_LEAD      24u
 #define ADMISSION_KICK_BUILD_RELOCATED         30u /* the platform relocate returned */
+#define ADMISSION_KICK_BUILD_NO_JOB_SLOT       31u /* B23: no leased VM slot, refused */
 typedef struct _ADMISSION_JOB_WINDOW_KICK_FAILURE {
   unsigned int Version, Bytes;
   unsigned int Failures;        /* failed kicks so far */

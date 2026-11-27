@@ -4549,6 +4549,24 @@ static ULONG AdmissionPrepareFailureLine(const ADMISSION_PLATFORM_RUNTIME *runti
   return __LINE__; /* none of the known terms: an unlisted refusal */
 }
 
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* B23 (U1): every G3 builder names the VM slot BeginJob leased for the
+ * bound job. Without a lease there is no safe slot (slot 1 may hold another
+ * process's translation, or none): the build fails closed. Receipt: the
+ * kick-failure BuildStep NO_JOB_SLOT, a refusal count and the last refused
+ * fence on the adapter. */
+static APPLE_AGX_BACKEND_BOOL AdmissionJobSlotWindows(
+    ADMISSION_PLATFORM_RUNTIME *runtime, ULONG fence, APPLE_AGX_U32 *slot) {
+  if (AdmissionBackendImageJobSlot(&runtime->Adapter->BackendImage,
+                                   fence, slot))
+    return APPLE_AGX_BACKEND_TRUE;
+  runtime->Depth2BuildStep = ADMISSION_KICK_BUILD_NO_JOB_SLOT;
+  InterlockedIncrement(&runtime->Adapter->G3JobSlotRefusals);
+  InterlockedExchange(&runtime->Adapter->G3JobSlotRefusalFence, (LONG)fence);
+  return APPLE_AGX_BACKEND_FALSE;
+}
+#endif
+
 /* V1 (Wom1G3RetainedSlots): an unmanaged render (no private-scene buffer
  * manager) reuses the template buffer manager, whose queue InitBM copy --
  * with its context_id -- is refreshed only when the plan includes InitBM.
@@ -4561,8 +4579,10 @@ static APPLE_AGX_BACKEND_BOOL AdmissionPrepareUnmanagedInitBm(
   ADMISSION_BACKEND_IMAGE *image=&runtime->Adapter->BackendImage;
   APPLE_AGX_U32 slot;
   if (!runtime->Adapter->G3RetainedSlots) return APPLE_AGX_BACKEND_TRUE;
-  slot=image->JobVmSlot ? image->JobVmSlot : ADMISSION_GPUVA_G3_JOB_VM_SLOT;
+  /* B23 (U1): the leased slot; no lease (0) is refused, as by the build. */
+  slot=image->JobVmSlot;
   runtime->RunningVmSlot=slot;
+  if (slot==0u) return APPLE_AGX_BACKEND_FALSE;
   if (image->G4Compute || image->PresentCompute) return APPLE_AGX_BACKEND_TRUE;
   if (image->G4Manager) {
     if (!runtime->Provider.QueueProvider.Runtime.BufferManagerInitialized)
@@ -4973,9 +4993,13 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildComputeJob(
   input.CdmStreamBytes = (APPLE_AGX_U32)streamBytes;
   input.Counter = fence;
   input.UscExecutionBase = APPLE_AGX_G4_USC_EXECUTION_BASE;
-  /* V1: the slot BeginJob leased for this job (0: the baseline slot). */
-  input.VmSlot = image->JobVmSlot ? image->JobVmSlot :
-      ADMISSION_GPUVA_G3_JOB_VM_SLOT;
+  /* V1: the slot BeginJob leased for this job; B23 (U1): none, no job. */
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (!AdmissionJobSlotWindows(runtime, fence, &input.VmSlot))
+    return APPLE_AGX_BACKEND_FALSE;
+#else
+  input.VmSlot = ADMISSION_GPUVA_G3_JOB_VM_SLOT;
+#endif
   input.EventNumber =
       runtime->Provider.QueueProvider.Config.Compute.EventNumber;
   input.StampValue = fence;
@@ -5176,11 +5200,23 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
   runtime->Initdata.RenderSharedMemory.TaStartTimestamps =
       runtime->TaStartTimestamps ? APPLE_AGX_TRUE : APPLE_AGX_FALSE;
   /* V1: the render template's seven context_id fields (InitBM, TA, 3D)
-   * name the VM slot BeginJob leased for this job. */
+   * name the VM slot BeginJob leased for this job. B23 (U1): a job without
+   * a lease is refused here, before anything is staged. */
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  {
+    APPLE_AGX_U32 jobSlot;
+    if (!AdmissionJobSlotWindows(runtime, Submission->Submission.Fence,
+                                 &jobSlot) ||
+        !AdmissionBackendImageRetargetVmSlot(&runtime->Adapter->BackendImage,
+            Submission->Submission.Fence, jobSlot))
+      goto BuildFailure;
+  }
+#else
   if (!AdmissionBackendImageRetargetVmSlot(&runtime->Adapter->BackendImage,
           Submission->Submission.Fence,
           runtime->Adapter->G3RetainedSlots ? ADMISSION_GPUVA_G3_JOB_VM_SLOT : 0u))
     goto BuildFailure;
+#endif
   AdmissionTaCoreMaskApplyWindows(runtime);
   if (!AdmissionBackendImageStageJob(
           &runtime->Adapter->BackendImage,
@@ -5295,8 +5331,13 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
     input.CdmStreamBytes = (APPLE_AGX_U32)streamBytes;
     input.Counter = Submission->Submission.Fence;
     input.UscExecutionBase = APPLE_AGX_G4_USC_EXECUTION_BASE;
-    input.VmSlot = image->JobVmSlot ? image->JobVmSlot :
-        ADMISSION_GPUVA_G3_JOB_VM_SLOT;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+    if (!AdmissionJobSlotWindows(runtime, Submission->Submission.Fence,
+                                 &input.VmSlot))
+      goto BuildFailure;
+#else
+    input.VmSlot = ADMISSION_GPUVA_G3_JOB_VM_SLOT;
+#endif
     input.EventNumber = runtime->Provider.QueueProvider.Config.Compute.EventNumber;
     input.StampValue = Submission->Submission.Fence;
     input.EventSequence = Submission->Submission.Fence;
@@ -7998,8 +8039,7 @@ AdoptedJob:
    * The same value for a same-process successor. */
   if (adopted && runtime->CrossProcessPairs && adapter->G3RetainedSlots &&
       adapter->BackendImage.BoundFence == description.Fence)
-    runtime->RunningVmSlot = adapter->BackendImage.JobVmSlot ?
-        adapter->BackendImage.JobVmSlot : ADMISSION_GPUVA_G3_JOB_VM_SLOT;
+    runtime->RunningVmSlot = adapter->BackendImage.JobVmSlot; /* B23: 0 = none */
   if (adopted)
     goto AdoptedKicked;
 #endif

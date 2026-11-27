@@ -4242,9 +4242,10 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
           private_scene->HeapBlocks*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK;
     }
     /* V1: the builders put the leased slot into this job's firmware
-     * commands (compute, prelude, present VmSlot; render context_id). */
-    if (process->Graph.SlotTable)
-      adapter->BackendImage.JobVmSlot = process->Graph.Slot;
+     * commands (compute, prelude, present VmSlot; render context_id).
+     * B23 (U1): published with or without a retained table (the baseline
+     * lease is slot 1); the builders refuse a job whose slot is 0. */
+    adapter->BackendImage.JobVmSlot = process->Graph.Slot;
     /* rc81 receipt: would the generation alone have proven this reparse
      * redundant (no page-table update since the submission's parse)? */
     AdmissionJobTimingNoteWindows(adapter, fence, ADMISSION_JOB_FLAG_BEGIN_JOB |

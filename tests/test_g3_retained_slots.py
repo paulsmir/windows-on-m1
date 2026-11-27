@@ -141,19 +141,19 @@ int main(void) {
         template is retargeted before staging, and BeginJob publishes the
         slot only with a retained table (switch off: the baseline slot)."""
         text = (RENDER / 'src/backend_platform_windows.c').read_text()
+        # B23 (U1): the leased slot or no job (test_b23_user_context_hardening).
         compute = function(text, 'AdmissionExternalBuildComputeJob')
-        self.assertRegex(compute, r'input\.VmSlot = image->JobVmSlot \? image->JobVmSlot :\s*'
-                                  r'ADMISSION_GPUVA_G3_JOB_VM_SLOT;')
+        self.assertIn('AdmissionJobSlotWindows(runtime, fence, &input.VmSlot)', compute)
         build = function(text, 'AdmissionExternalBuildJob')
-        self.assertRegex(build, r'input\.VmSlot = image->JobVmSlot \? image->JobVmSlot :\s*'
-                                r'ADMISSION_GPUVA_G3_JOB_VM_SLOT;')
+        self.assertIn('AdmissionJobSlotWindows(runtime, Submission->Submission.Fence,\n'
+                      '                                 &input.VmSlot)', build)
         self.assertLess(build.index('AdmissionBackendImageRetargetVmSlot('),
                         build.index('AdmissionBackendImageStageJob('))
-        self.assertNotIn('input.VmSlot = ADMISSION_GPUVA_G3_JOB_VM_SLOT', text)
+        from test_b23_user_context_hardening import g3_only
+        self.assertNotIn('input.VmSlot = ADMISSION_GPUVA_G3_JOB_VM_SLOT', g3_only(text))
         g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
         begin = function(g3, 'AdmissionGpuvaG3BeginJobAs')
-        self.assertIn('if (process->Graph.SlotTable)\n'
-                      '      adapter->BackendImage.JobVmSlot = process->Graph.Slot;', begin)
+        self.assertIn('    adapter->BackendImage.JobVmSlot = process->Graph.Slot;', begin)
         self.assertIn('image->G4ManagerKey.VmSlot=process->Graph.Slot;', begin)
         create = function(g3, 'AdmissionDdiCreateProcess')
         self.assertIn('if (adapter->G3RetainedSlots &&', create)
@@ -265,8 +265,11 @@ int main(void) {
   i->JobVmSlot = 3u;
   assert(AdmissionPrepareUnmanagedInitBm(&r) && requires == 1 && r.UnmanagedInitBmSlot == 3u);
   r.Provider.QueueProvider.Runtime.BufferManagerInitialized = 1;
-  /* A job without a retained lease runs in slot 1. */
+  /* B23 (U1): a job without a lease is refused, nothing is required. */
   i->JobVmSlot = 0u;
+  assert(!AdmissionPrepareUnmanagedInitBm(&r) && requires == 1 &&
+         r.UnmanagedInitBmSlot == 3u && r.RunningVmSlot == 0u);
+  i->JobVmSlot = 1u;
   assert(AdmissionPrepareUnmanagedInitBm(&r) && requires == 2 &&
          r.UnmanagedInitBmSlot == 1u && r.RunningVmSlot == 1u);
   r.Provider.QueueProvider.Runtime.BufferManagerInitialized = 1;

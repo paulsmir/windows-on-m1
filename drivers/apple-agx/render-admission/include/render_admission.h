@@ -1001,6 +1001,10 @@ typedef struct _ADMISSION_CONTEXT {
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   PVOID GpuvaG3State;
+  /* B23 (U1) receipt: G3 jobs refused at build for want of a leased VM
+   * slot, and the last refused fence (dump-visible). */
+  volatile LONG G3JobSlotRefusals;
+  volatile LONG G3JobSlotRefusalFence;
   volatile LONG G3CopyQueryFailureClaim;
   ULONG G3CopyQueryFailurePredicate, G3CopyQueryFailureStatus;
   APPLE_AGX_G3_COPY_QUERY_RECEIPT G3CopyQueryFailure;
