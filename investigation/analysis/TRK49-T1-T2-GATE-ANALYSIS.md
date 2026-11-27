@@ -91,3 +91,47 @@ The traversal gate keeps rules 1-4 and 6 unchanged. Rule 5's float bound becomes
   - T4: nothing appended;
   - no key group > 1 in any file.
 - **Next run:** T1, T2 and T3 are re-gated under this rule in the revised kit. A FAIL there is a real finding and leads to per-instruction alignment of the contraction sites.
+
+## 5b. Revision of the constant (architect review 2026-11-28, before the kit is sealed, no new data)
+
+**Objection:** the old data "reaches the bound". Clarification: the figures printed by the tool (p99 1.00, max 1.00) are in ulp(scale), not fractions of the bound.
+- The old bound 2·depth is at least 2 ulp, so the observed maximum was 50 % of the bound at depth 1 and ≤ 25 % at depth ≥ 2.
+- It still had no derivation, so it is replaced.
+
+**Derivation from the code forms (one composition step):**
+- *Rotation entry:* a 3-term dot product.
+  - Fused form: mul + 2 fma = 3 roundings. Unfused form: 3 mul + 2 add = 5 roundings. The binaries differ only in which pairs they fuse (op census, section 3), so 3 vs 5 is the extreme pairing.
+  - Each rounding is ≤ 0.5 ulp of its result.
+  - Every partial sum is ≤ |row|₂·|col|₂ = the output row's 2-norm (a scaled rotation), which is ≤ √3·max|entry|. That is ≤ 2·ulp(scale), with scale = max(1, max|entry|).
+  - Worst case: (3 + 5) · 0.5 · 2 = **8 ulp(scale)**.
+- *Translation:* a 4-term sum, P_i·l + p_i.
+  - Fused form: mul + 3 fma = 4 roundings. Unfused form: 3 mul + 3 add = 6 roundings.
+  - Partial sums: |P_i·l| = |t_i − p_i| ≤ 2·S_t per component. Over the whole vector ‖P l‖ ≤ 2√3·S_t, plus |p_i| ≤ S_t, so ≤ 4.5·S_t. That is at most two binades above S_t: ≤ 8·ulp(S_t).
+  - Worst case: (4 + 6) · 0.5 · 8 = **40 ulp(S_t)**.
+- *Several levels inside one thread:*
+  - For rotations, propagation through a scaled orthonormal multiply preserves the norm of the error vector. Each level adds ≤ 8·√3 ≈ 14 ulp, which is linear in depth.
+  - For translations, the parent's rotation error enters multiplied by |l|, so growth is at most quadratic.
+
+**What the data says about depth** (shares in ulp(scale), every word, equal words counted as 0):
+
+| arm, kind | depths | = 0 | ≤ 0.5 | ≤ 1 | max |
+|---|---|---|---|---|---|
+| T1 rotation | 2-6 | 64-67 % | 95.4-98.7 % | 100 % | 1.00 |
+| T2 rotation | 1-6 | 73-77 % | 96.5-98.0 % | 100 % | 1.00 |
+| T1 translation | 2-6 | — | 95.3-100 % | 100 % | ≤ 1.00 |
+| T2 translation | 1-6 | — | 96.7-100 % | 100 % | ≤ 1.00 |
+
+- The error does **not** grow with depth: the same shares and the same max at depth 1 and depth 6.
+- Inside these launches every record is therefore one composition step from inputs that are identical on both sides. That falsifies in-register multi-level composition here, and it is why the maximum sits at whole or half ULPs at every depth (quantisation at the top binade of the scale).
+
+**Registered bound:** 2 × the single-step worst case, multiplied by depth (kept as margin for a launch that does compose several levels; at linear growth 14·d it stays inside the rotation bound):
+- rotation |b − c| ≤ **16 · depth · ulp(scale)**;
+- translation |b − c| ≤ **80 · depth · ulp(S_t)**.
+- Tool: `tools/agx_trav_gate.py` gpu/trav-gate f7a2e6639 (C_ROT 16, C_TRN 80), sha256 f8127d4d22c5044418d3e1ac4bb2bd57d2d3d299ba6bb6cb5b18d636c6e152e1, tests 27 OK.
+- Exact-key pairing with minimum-cost assignment and the informational relative count are unchanged.
+
+**Sensitivity that remains** (smallest error the rule still catches):
+- *Rotation* (|entries| < 2, ulp(scale) = 1.19e-7 or 2.4e-7): absolute threshold 1.9e-6 at depth 1, up to 2.3e-5 at depth 6. A wrong operand or a missing term in a unit-scale rotation (order 0.01-1) is caught by 3-5 orders of magnitude.
+- *Translation* (S_t ≈ 1.8e4, ulp(S_t) = 1.95e-3): absolute threshold 0.16 at depth 1, 0.94 at depth 6. A missing term of order the world coordinates (10²-10⁴) is caught. A translation error below 0.16-0.94 world units (≈ 1e-4-6e-4 of the median |t| 1.5e3) passes. This weakness is stated, not hidden.
+
+**Consistency check on EXP3034 (not a pass claim):** T0, T1 and T2 all PASS_FLOAT_OPSCALE. The observed maximum is 1 ulp: 6 % of the depth-1 rotation bound, 1.25 % of the translation bound.
