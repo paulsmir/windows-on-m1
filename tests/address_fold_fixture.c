@@ -106,6 +106,16 @@ c_variable_shift(struct env *e)
    return nir_amul(e->b, nir_ishl(e->b, e->x, nir_iand_imm(e->b, y, 3)), nir_imm_int(e->b, 4));
 }
 
+/* refused: amul(ishl(x, 2), 4) used as a stored value (shared-memory index
+ * math in a real shader), not as a device address; the address is x alone */
+static nir_def *
+c_not_an_address(struct env *e)
+{
+   nir_def *index = nir_amul(e->b, nir_ishl_imm(e->b, e->x, 2), nir_imm_int(e->b, 4));
+   nir_store_global(e->b, index, nir_imm_int64(e->b, 0x1000), .write_mask = 1, .align_mul = 4);
+   return e->x;
+}
+
 struct fold_case {
    const char *name;
    offset_fn offset;
@@ -124,6 +134,7 @@ static const struct fold_case cases[] = {
    {"big_k", c_big_k, 1u << 29, true},
    {"scale_overflow", c_scale_overflow, 1u << 2, true},
    {"variable_shift", c_variable_shift, 1u << 26, true},
+   {"not_an_address", c_not_an_address, 1u << 28, true},
 };
 
 static nir_shader *

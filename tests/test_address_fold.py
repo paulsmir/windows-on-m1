@@ -19,6 +19,9 @@ device accesses carrying the scale.  The invariants:
     32-lane SIMD groups: safe if the preamble runs once per workgroup);
     9aa3f9aaf71c9106 (+175 preamble for 36 saved in 32-thread groups) keeps
     the unfolded binary;
+  - only values that feed a device-memory address are rewritten: a shift
+    used as a stored value, or shared-memory index math (cf9f8a3ef17a16d1),
+    is not a candidate and compiles once;
   - the D3D compute compile of the projected Gallium driver (agx_compile_nir)
     goes through agx_win32_compile_address_fold; GL contexts, internal
     kernels and other stages keep agx_compile_shader_nir;
@@ -119,7 +122,8 @@ class Rules(unittest.TestCase):
                 self.assertEqual(equal, samples)
 
     def test_shapes_that_could_wrap_are_refused(self):
-        for name in ('peel_non_uniform_base', 'negative_k', 'big_k', 'scale_overflow', 'variable_shift'):
+        for name in ('peel_non_uniform_base', 'negative_k', 'big_k', 'scale_overflow', 'variable_shift',
+                     'not_an_address'):
             with self.subTest(case=name):
                 rewrites, _, equal, samples = self.case(name)
                 self.assertEqual(rewrites, 0)
@@ -200,6 +204,16 @@ class Production(unittest.TestCase):
                 self.assertGreater(after['mem_lsl'], before['mem_lsl'])
                 self.assertEqual(after['spills'] + after['fills'], before['spills'] + before['fills'])
                 self.assertEqual(after.get('address-fold'), 1)
+
+    def test_shared_memory_index_math_is_not_a_candidate(self):
+        # cf9f8a3ef17a16d1: 449 shared loads, no device load; folded it compiled to 6791 instructions at 255 GPRs
+        # (unfolded 4325 at 183). Only device-address values are rewritten, so it has no candidate: one compile.
+        blob = CORPUS / 'capture' / 'cf9f8a3ef17a16d1-s5-r0.bin' if CORPUS else None
+        if not blob or not blob.exists():
+            self.skipTest('EXP2070 capture set not under .local/experiments')
+        before, after = self.compile(blob, 0, 1, '0'), self.compile(blob, 0, 1, '1')  # gm2070a masks
+        self.assertEqual((after.get('address-fold'), after.get('address-rewrites')), (0, 0))
+        self.assertEqual(after['binary-fnv'], before['binary-fnv'])
 
     def test_preamble_growth_past_the_workgroup_saving_keeps_the_unfolded_binary(self):
         blob = CORPUS / 'capture' / '9aa3f9aaf71c9106-s5-r0.bin' if CORPUS else None
