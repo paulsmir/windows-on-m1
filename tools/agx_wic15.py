@@ -261,9 +261,16 @@ def analyse(hdr, recs):
             if vs:
                 stable[(p, role)] = set.intersection(*vs) if len(vs) > 1 else vs[0]
     ms = collections.Counter()
+    ms_frames = collections.defaultdict(set)   # (position, role) -> frame ids whose item carries a microsequence
     for k, v in views.items():
         if v["microseq"]:
             ms[(pos.get(k, "?"), rl[k[0]]["role"], tuple(n for _, n in v["microseq"]))] += 1
+            f = fid.get(k)
+            if f is None and k in pos:   # a 3D item takes its TA partner's frame
+                f = next((fid.get(ta) for ta, b, _ in pairs if b == k), None)
+            if f is not None:
+                ms_frames[(pos.get(k), rl[k[0]]["role"])].add(f)
+    low_subs = sum(1 for r in recs if r["kind"] == "SUB" and r["va"] < MIN_VA)
     # complete frames: R1 R3 R5 R7 each present as a TA item paired with a 3D item (the WICDUMP pass criterion)
     have = collections.defaultdict(set)
     for k, b, _ in pairs:
@@ -271,7 +278,30 @@ def analyse(hdr, recs):
             have[fid[k]].add(pos[k])
     complete = sum(1 for f in have.values() if {"R1", "R3", "R5", "R7"} <= f)
     return {"roles": rl, "positions": pos, "pairs": pairs, "stable": stable, "microseq": ms,
-            "frames": sum(1 for x in fr if x[1] == 0), "complete_frames": complete}
+            "frames": sum(1 for x in fr if x[1] == 0), "complete_frames": complete,
+            "ms_frames": {k: len(v) for k, v in ms_frames.items()}, "low_subs": low_subs}
+
+
+CHECK_FRAMES = 32
+
+
+def check(a, out=sys.stdout):
+    """WICDUMP pass predicates (architect 2026-11-27, fixed before the re-dump boot): complete R1-R7 TA+3D frames >= 32;
+    render microsequence (a Start*/Finalize* pair, microseq_ops) for R5 and R7, TA and 3D, in >= 32 frames each; 0 SUB
+    records resolved below 4 GiB. Returns True when all hold."""
+    ok = a["complete_frames"] >= CHECK_FRAMES
+    print(f"WIC_CHECK complete_frames {a['complete_frames']} (need >= {CHECK_FRAMES}) {'OK' if ok else 'FAIL'}", file=out)
+    for p in ("R5", "R7"):
+        for role in ("TA", "3D"):
+            n = a["ms_frames"].get((p, role), 0)
+            good = n >= CHECK_FRAMES
+            ok &= good
+            print(f"WIC_CHECK render_microseq {p} {role} frames {n} (need >= {CHECK_FRAMES}) {'OK' if good else 'FAIL'}", file=out)
+    good = a["low_subs"] == 0
+    ok &= good
+    print(f"WIC_CHECK low_subs {a['low_subs']} (need 0) {'OK' if good else 'FAIL'}", file=out)
+    print(f"WIC_CHECK_VERDICT {'PASS' if ok else 'FAIL'}", file=out)
+    return ok
 
 
 def report(a, ours=None, out=sys.stdout):
@@ -302,10 +332,13 @@ def main(argv=None):
     ap.add_argument("macos")
     ap.add_argument("--ours")
     ap.add_argument("--json")
+    ap.add_argument("--check", action="store_true", help="WICDUMP pass predicates; exit 1 on FAIL")
     a = ap.parse_args(argv)
     am = analyse(*read(a.macos))
     ao = analyse(*read(a.ours)) if a.ours else None
     report(am, ao)
+    if a.check and not check(am):
+        return 1
     if a.json:
         json.dump({"roles": am["roles"], "positions": {f"{k[0]}:{k[1]}": v for k, v in am["positions"].items()},
                    "microseq": [[list(k), n] for k, n in am["microseq"].items()]}, open(a.json, "w"), indent=1)
