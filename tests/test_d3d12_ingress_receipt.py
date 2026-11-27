@@ -144,5 +144,21 @@ class Analysis(unittest.TestCase):
         self.assertIn('N_PRICE frames 2 mean 0.000 ms/frame', o)
 
 
+class PriceClocks(unittest.TestCase):
+    """EXP3027 (C84R): C2_PRICE 333075 ms/frame and frame 177 ms on a 55.9 fps run - the frame period came from the range
+    of a GPU-start word that is not on the QPC axis, and a job without a mapped start still priced. The period now comes
+    from the presents (passed in) and a first job with no mapped GPU start skips its Execute."""
+    def test_frame_period_from_presents_and_unmapped_first_job(self):
+        import agx_ingress_exec as t
+        hz = 1_000_000
+        rows = [Analysis.line(1, 1, 1, 0, 0, 5000), Analysis.line(2, 1, 1, 0, 10000, 5000)]
+        jobs = [(100, 2000, 0), (10100, None, 1)]       # Execute 2's first job has no mapped GPU start
+        out = io.StringIO()
+        t.summary(t.receipts(rows), hz, jobs, out, frame_ms=17.9)
+        o = out.getvalue()
+        self.assertIn('C2_PRICE frames 2 mean 1.550 ms/frame share 0.0866 (frame 17.900 ms', o)
+        self.assertIn('pending Executes skipped for an unmapped first job 1', o)
+
+
 if __name__ == '__main__':
     unittest.main()

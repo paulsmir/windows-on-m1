@@ -51,7 +51,7 @@ def pct(v, p):
     return v[min(len(v) - 1, int(p * len(v)))]
 
 
-def summary(rows, hz=None, jobs=None, out=sys.stdout):
+def summary(rows, hz=None, jobs=None, out=sys.stdout, frame_ms=None):
     n = len(rows)
     pend = [r for r in rows if r["pending"] == 1]
     real = [r for r in pend if r["wait"] not in CODES]
@@ -71,11 +71,12 @@ def summary(rows, hz=None, jobs=None, out=sys.stdout):
     res = {"n": n, "share": share, "p50": p50}
     if jobs is not None and hz:
         for name, sel in (("C2", lambda r: True), ("N", lambda r: r["swap"] == 1)):
-            cost = price(rows, jobs, hz, sel)
+            cost = price(rows, jobs, hz, sel, frame_ms)
             if cost:
                 frames, mean_ms, frame_ms = cost
                 print(f"{name}_PRICE frames {frames} mean {mean_ms:.3f} ms/frame share {mean_ms / frame_ms:.4f} "
-                      f"(frame {frame_ms:.3f} ms; upper bound: GPU backlog after the job not credited)", file=out)
+                      f"(frame {frame_ms:.3f} ms; upper bound: GPU backlog after the job not credited; "
+                      f"pending Executes skipped for an unmapped first job {price.skipped})", file=out)
                 res[name] = mean_ms / frame_ms
     if n == 0:
         v = "NO_DATA"
@@ -90,7 +91,7 @@ def summary(rows, hz=None, jobs=None, out=sys.stdout):
     return res
 
 
-def price(rows, jobs, hz, sel):
+def price(rows, jobs, hz, sel, frame_ms=None):
     """jobs: [(submit qpc, gpu start qpc, frame id)] sorted by submit. Each Execute's first job = the first submitted at
     or after its issue and before the next Execute's issue."""
     if not jobs:
@@ -99,6 +100,7 @@ def price(rows, jobs, hz, sel):
     issues = [r["qpc"] for r in rows]
     per_frame = collections.defaultdict(float)
     frames = set(j[2] for j in jobs)
+    price.skipped = 0
     for i, r in enumerate(rows):
         k = bisect.bisect_left(subs, r["qpc"])
         nxt = issues[i + 1] if i + 1 < len(rows) else float("inf")
@@ -107,28 +109,74 @@ def price(rows, jobs, hz, sel):
         sub, start, frame = jobs[k]
         if r["pending"] != 1 or r["wait"] in CODES or not sel(r):
             continue
+        if start is None:   # first job's GPU start not on the QPC axis (gm_jobs)
+            price.skipped = getattr(price, "skipped", 0) + 1
+            continue
         w = r["wait"] * hz / 1e6
         delay = max(0.0, sub + w - start) * 1e3 / hz
         per_frame[frame] = max(per_frame[frame], delay)
     if not frames:
         return None
-    span = (max(j[1] for j in jobs) - min(j[1] for j in jobs)) * 1e3 / hz
-    frame_ms = span / max(1, len(frames))
+    if frame_ms is None:   # synthetic callers with one clock; gm_jobs passes the present period
+        span = (max(j[1] for j in jobs if j[1] is not None) - min(j[1] for j in jobs if j[1] is not None)) * 1e3 / hz
+        frame_ms = span / max(1, len(frames))
     return len(frames), sum(per_frame.values()) / len(frames), frame_ms
 
 
+def umd_submits(lines, pid):
+    """(command VA, QPC before) of the process's successful UMD submits (measure-umd-submit, UMD clock), in log order"""
+    out = []
+    for l in lines:
+        if not l.startswith("measure-umd-submit "):
+            continue
+        p = l.split()
+        if p[2] != f"pid={pid}":
+            continue
+        w = [int(x, 16) for x in p[6:]]
+        if len(w) >= 14 and w[9] == 0:
+            out.append((w[2] | w[3] << 32, w[10] | w[11] << 32))
+    return out
+
+
 def gm_jobs(lines):
+    """EXP3027 fix (C2_PRICE 333075 ms/frame, frame 177 ms on a 55.9 fps run): the first version mixed three clocks -
+    the Execute issue QPC (UMD), the job's KMD submit QPC (DdiSubmitCommandVirtual, 7-20 ms after the UMD submit; K48 audit
+    T1) and the raw j['start'] word, which is not on the QPC axis (its range spanned 736 s over a 98 s run); and the frame
+    period came from that range. Now: submit = the job's own UMD submit (measure-umd-submit, paired with the completions
+    by order and command VA, >= 0.99 or refused), GPU start = the firmware start mapped onto the QPC axis by
+    agx_gpu_frame_breakdown.timeline (compute: end_q - exact; render: lo_fw + prelude_kick; jobs without either are left
+    out and counted), frame = the present interval holding the UMD submit, frame period = the mean present interval.
+    Returns (hz, [(umd submit qpc, mapped gpu start qpc, frame)], frame_ms, facts)."""
     import agx_gpu_frame_breakdown as fb
     pid, hz, jobs, presents = fb.parse(lines)
     fb.timeline(jobs, hz)
-    out = []
-    for j in jobs:
-        if not j.get("start"):
-            continue
-        f = bisect.bisect_right(presents, j["sub"])
-        out.append((j["sub"], j["start"], f))
-    out.sort()
-    return hz, out
+    vas = {}
+    for l in lines:
+        if l.startswith("measure-gpu-completion ") and f" pid={pid} " in l:
+            w = [int(x, 16) for x in l.split()[6:]]
+            if len(w) == 13:
+                vas[w[0] | w[1] << 32] = w[2] | w[3] << 32
+    subs = umd_submits(lines, pid)
+    n = min(len(jobs), len(subs))
+    match = sum(1 for j, s in zip(jobs, subs) if vas.get(j["seq"]) == s[0]) / n if n and len(jobs) == len(subs) else 0.0
+    if match < 0.99:
+        raise ValueError(f"UMD submits ({len(subs)}) do not pair with completions ({len(jobs)}): VA match {match:.3f}")
+    if len(presents) < 2:
+        raise ValueError("fewer than two presents")
+    out, missing = [], 0
+    for j, s in zip(jobs, subs):
+        if j.get("exact") is not None:
+            start = j["end_q"] - j["exact"] * hz / 1e3
+        elif j.get("prelude_kick") is not None:
+            start = j["lo_fw"] + j["prelude_kick"] * hz / 1e3
+        else:   # kept, so an Execute whose first job is unmapped is skipped, not paired with a later job
+            missing += 1
+            start = None
+        out.append((s[1], start, bisect.bisect_right(presents, s[1])))
+    out.sort(key=lambda t: t[0])
+    gaps = sorted(b - a for a, b in zip(presents, presents[1:]))
+    frame_ms = gaps[len(gaps) // 2] * 1e3 / hz   # median present interval (the loading phase is not a frame)
+    return hz, out, frame_ms, {"jobs": len(jobs), "mapped": len(out) - missing, "unmapped": missing, "va_match": match}
 
 
 def main(argv=None):
@@ -137,13 +185,15 @@ def main(argv=None):
     ap.add_argument("--jobs", action="store_true")
     a = ap.parse_args(argv)
     lines = open(a.umd, encoding="utf-8", errors="replace").readlines()
-    hz = jobs = None
+    hz = jobs = frame_ms = None
     if a.jobs:
         try:
-            hz, jobs = gm_jobs(lines)
+            hz, jobs, frame_ms, facts = gm_jobs(lines)
+            print(f"INGRESS_JOBS jobs {facts['jobs']} mapped {facts['mapped']} unmapped {facts['unmapped']} "
+                  f"va_match {facts['va_match']:.4f} frame {frame_ms:.3f} ms")
         except ValueError as e:
             print(f"INGRESS_JOBS none ({e})")
-    summary(receipts(lines), hz, jobs)
+    summary(receipts(lines), hz, jobs, frame_ms=frame_ms)
     return 0
 
 
