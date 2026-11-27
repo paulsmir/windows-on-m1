@@ -2200,3 +2200,10 @@ The script printed INCOMPLETE only because of its stand-in check `samples >= SEC
   - At constant frequency, power rises 7.3 → 8.1 W over 4 min, consistent with leakage rising with temperature.
   - The frequency then keeps sliding while power falls below its earlier level. A fixed power ceiling (H1) would hold power flat at the cap.
   - No zone is derived from all8; it is ungated.
+
+### Correction (appended 2026-11-27): the "macOS +12 % / +16 %" twin comparison
+- The EXP3005 ACTUAL and the plan row B17 compared run totals: macOS 8695.8 vs Windows 7652.9–7766.3 MB/s (P-only), and 14065.0 vs 11922–12101.8 (8 threads). Read as "macOS +12 % / +16 %", those numbers mixed three things:
+  1. **The hash library.** cpuload.ps1 hashes through .NET → BCrypt/SymCrypt; cpuload_mac uses CommonCrypto/corecrypto. With the same code (sha256_i) the per-clock ratio is 0.997 (EXP3008 vs EXP3010). The library alone accounts for about 10 % per clock (CC/BCrypt 1.107).
+  2. **The B18 half-rate thread.** It lowered several Windows totals: about 6.9 % of an 8-thread total, and 1/8 of a P-only total in EXP2990/EXP2999.
+  3. **Scheduling class.** The Windows runs used process priority class Normal (cpuload.ps1 and b17bench), with affinity 0xF0 for P-only. The macOS runs used QoS user-initiated with no affinity. Placement only moves the 8-thread number, because macOS spreads threads over P and E. The P-only comparison is like for like, and the same-code result shows that the class costs nothing per clock.
+- **Corrected statement:** with the same code, Windows and macOS run at the same speed per clock on the P cores. The earlier 12 % / 16 % is not a platform gap. The original numbers above are left unedited.
