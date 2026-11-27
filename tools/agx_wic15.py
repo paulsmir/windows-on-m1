@@ -12,8 +12,8 @@ Known (R, EXP2965 agxring-scene-ch01..12 under v4c's v15 table):
 
 Derived per capture:
   roles       ring -> TA / 3D / CL by majority pipe type of its messages (cross-checked with (ring-1) % 3)
-  pairs       TA item <-> 3D item of the same render: the 3D item later in time with the largest shared set of kernel-half
-              pointers (render context, buffer manager, scene objects), within PAIR_WINDOW_US
+  pairs       TA item <-> 3D item of the same render: the 3D item within +-PAIR_WINDOW_US with the largest shared set of
+              firmware-object pointers (render context, buffer manager, scene objects), nearest in time on a tie
   positions   frame = TA kicks (0x08) separated by gaps > FRAME_GAP_US; a TA item gets the ordinal of the newest TA kick at or
               before its capture time; ordinals 0..4 of a 5-TA frame are labelled R1 R3 R5 R7 e17 (Apple encoder order,
               EXP2915: 5 vertex kicks per frame), 0..3 of a 4-TA frame (ours) R1 R3 R5 R7, otherwise pos<k>
@@ -36,6 +36,7 @@ K_LO, K_HI = 0xffffffa0_00000000, 0xffffffaf_ffffffff
 PIPES = {0: "TA", 1: "3D", 2: "CL"}
 FRAME_GAP_US = 4000
 PAIR_WINDOW_US = 50000
+PAIR_NEAR_US = 2000
 APPLE5 = ("R1", "R3", "R5", "R7", "e17")
 # opcode -> name (Asahi fw/microseq.rs OpCode; m1n1 fw/agx/microsequence.py magics)
 OPS = {0x01: "WaitForIdle", 0x02: "WaitForIdle2", 0x18: "RetireStamp", 0x19: "Timestamp", 0x22: "StartVertex",
@@ -49,8 +50,12 @@ RANGES = [(K_LO, K_HI)]   # firmware-object VA ranges; a WIC1 header may replace
                           # as our dump does (render template objects at 0x15_0380_0000, apple_agx_render_template.h)
 
 
+MIN_VA = 1 << 32   # no firmware object lives below 4 GiB on either side; EXP2987's dump carried a queue object at GpuVa 0
+                   # (range 0..), which made small integers look like pointers (KMD fix: render_wic_dump.h skips such objects)
+
+
 def kva(v):
-    return any(lo <= v <= hi for lo, hi in RANGES)
+    return v >= MIN_VA and any(lo <= v <= hi for lo, hi in RANGES)
 
 
 def set_ranges(hdr):
@@ -157,8 +162,8 @@ def roles(hdr, items):
 
 
 def item_view(hdr, grp):
-    wi = next((r for r in grp if r["kind"] == "WI"), None)
-    subs = [r for r in grp if r["kind"] == "SUB"]
+    wi = next((r for r in grp if r["kind"] == "WI" and r["va"] >= MIN_VA), None)
+    subs = [r for r in grp if r["kind"] == "SUB" and r["va"] >= MIN_VA]
     msg = next((decode_msg(hdr, r["data"]) for r in grp if r["kind"] == "MSG"), None)
     ptrs = pointers(wi["data"]) if wi else set()
     for s in subs:
@@ -231,13 +236,20 @@ def analyse(hdr, recs):
             pos[k] = f"C{2 * o}" if fr[j][2] in (4, 5) else f"Cpos{o}"
     pairs, used = [], set()
     for k, v in sorted(ta, key=lambda kv: kv[1]["t_us"]):
-        best, score = None, 0
-        for k3, v3 in d3:
-            if k3 in used or not (0 <= v3["t_us"] - v["t_us"] <= PAIR_WINDOW_US):
+        # either order (our KMD publishes the 3D run message ~0.7 ms before the TA one, EXP2987). First the nearest 3D
+        # item within PAIR_NEAR_US (one job's two publishes); else the most shared firmware-object pointers within
+        # PAIR_WINDOW_US, nearest in time on a tie (shared pointers alone are too few: R3 shares none, EXP2987)
+        near = [(abs(v3["t_us"] - v["t_us"]), k3) for k3, v3 in d3
+                if k3 not in used and abs(v3["t_us"] - v["t_us"]) <= PAIR_NEAR_US]
+        best, score = (min(near)[1], len(v["ptrs"] & views[min(near)[1]]["ptrs"])) if near else (None, 0)
+        bdt = None
+        for k3, v3 in ([] if near else d3):
+            dt = abs(v3["t_us"] - v["t_us"])
+            if k3 in used or dt > PAIR_WINDOW_US:
                 continue
-            s = len(v["ptrs"] & v3["ptrs"])
-            if s > score:
-                best, score = k3, s
+            sc = len(v["ptrs"] & v3["ptrs"])
+            if sc > score or (sc == score and sc > 0 and bdt is not None and dt < bdt):
+                best, score, bdt = k3, sc, dt
         if best is not None:
             used.add(best)
             pos[best] = pos[k]

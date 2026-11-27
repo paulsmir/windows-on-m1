@@ -103,6 +103,13 @@ class Decode(unittest.TestCase):
         self.assertEqual(labels[:5], ["R1", "R3", "R5", "R7", "e17"])
         self.assertEqual(sorted(v for v in set(a["positions"].values()) if not v.startswith("C")), sorted(w.APPLE5))
 
+    def test_low_addresses_never_pointers(self):
+        # EXP2987: a header range starting at 0 must not turn small integers into pointers or SUBs into items
+        w.set_ranges({"va_ranges": [["0x0", "0xffffffa0210479db"]]})
+        self.assertFalse(w.kva(0x88))
+        self.assertTrue(w.kva(0xffffffa000400000))
+        w.set_ranges({})
+
     def test_header_va_ranges(self):
         w.set_ranges({"va_ranges": [["0x1500000000", "0x15ffffffff"]]})
         self.assertTrue(w.kva(0x1503800000) and not w.kva(KV))
