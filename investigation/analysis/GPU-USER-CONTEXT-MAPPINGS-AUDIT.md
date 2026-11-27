@@ -142,3 +142,9 @@ Defect count by class: FIRMWARE-REACHING/CROSS-PROCESS **2** (D1 latent, reachab
 
 - D1: the offline call graph is done (`B23-ANALYSIS.md` §0, MAY BE OPEN). The remaining checkpoint is the create-only acceptance probe described there; it allocates and submits nothing. Recovery: none needed. The CreateContext refusal fix applies whatever the outcome.
 - U1/U2: offline proof or regression test that a G3 kick with `JobVmSlot == 0` is refused, and that the unmanaged arena is never retargeted with a job in flight.
+
+## D1 status update (2026-11-27)
+- **Admission step reachable (EXP3033, accepted driver 30.0.2883.0).** An ordinary process obtained a context without virtual addressing through the non-virtual context-creation call. This happened with and without the legacy device flag. Nothing beyond create/destroy was exercised.
+- **Rest of the path not exercised.** The rest of the path (render/submit in slot 63) was not exercised, and is closed independently by the B23 fixes D1b, D1c and U1.
+- **D1a is now a defect fix:** it refuses such contexts under G3. Every product path (D3D11/DXGI/DWM UMD, D3D12, OpenGL ICD) creates virtual-addressing contexts; GDI and system contexts are exempt.
+- **Regression check:** the probe stays in every later acceptance. On a fixed driver both variants must be refused with STATUS_NOT_SUPPORTED.
