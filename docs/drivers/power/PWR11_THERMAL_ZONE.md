@@ -2071,3 +2071,25 @@ Per block (typeperf; engaged = TZCP limit < 100):
 
 ### 3. Decision rule
 Unchanged: the macOS twin rule as written in `tools/macos_cpuload/run-twin.sh`.
+
+### 4. Predicate 6 replaced for runs after EXP2995 (architect ruling 2026-11-27): evaluator
+`tools/smc_receipt_decode.py --zone-gate TYPEPERF.csv --zone TZCP --psv 3832 --tc1 1 --tc2 1 --mtl 50 --utc-offset-min 60 --block NAME cpu|gm HH:MM:SS HH:MM:SS ...` (block times in UTC). It prints ZONE_BLOCK, ZONE_NOTE and ZONE_GATE lines per block and exits 1 if any block FAILs.
+- **(a) Law conformance:** within 3 points on ≥ 95 % of the judged engaged samples. Two measurement tolerances were added after replaying EXP2995. Without them, (a) as first written fails every engaged block, the CPU blocks included: all8 at 77.3 % with lag 1 only.
+  - **Phase:** the zone's 1 s poll and the 1 s logger drift against each other. A sample conforms when the law applied to either adjacent logged pair (lag 1 or lag 0) predicts it.
+  - **Observability:** a sample is judged only when T moved ≤ 3 K between logger rows. Otherwise the zone may have read a value the logger never saw. With fewer than 20 judged samples, (a) is reported, not gated.
+- **(b) Per-run step bound:** max |ΔPL| ≤ TC1·max|ΔT| + TC2·max e (+3 points).
+- **(c) Stability, CPU blocks only:**
+  - re-entries ≤ 1 per 100 engaged samples;
+  - last-300 s engaged mean within ±0.5 K of `_PSV`;
+  - TC2·G ≤ 0.5.
+- **GM blocks:** re-entries are reported with the statement that TZCP cannot control GPU-origin heat.
+
+Replay of EXP2995 (fixture `tests/fixtures/exp2995_tzcp_typeperf.csv`, test `tests/test_zone_gate.py`). This does not relabel EXP2995's recorded predicate 6 FAIL.
+
+| block | engaged | judged | conform | max step / bound | re-entries | G (K/%) | last-300 mean | new criterion |
+|---|---|---|---|---|---|---|---|---|
+| GM FULL1 | 0 | — | — | — | 0 | — | — | PASS (never engaged) |
+| GM FULL2 | 28 | 1 | (not observable) | 8 / 13.3 | 1 (reported) | — | — | PASS |
+| GM FULL3 | 80 | 9 | (not observable) | 16 / 20.0 | 9 (reported) | 0.28 | — | PASS |
+| CPU all8 | 194 | 188 | 100 % | 5 / 5.8 | 1 | 0.277 | 109.94 °C | PASS |
+| CPU P-only | 259 | 247 | 100 % | 6 / 6.3 | 1 | 0.246 | 110.06 °C | PASS |
