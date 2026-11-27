@@ -1,0 +1,119 @@
+"""GPU-line WIC decoder (tools/agx_wic15.py) on synthetic WIC1 captures shaped like macOS 15.7.8 (EXP2965 rings).
+
+WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+The macOS work-item capture is diffed against our own items by position (R5/R7) without trusting 15.x offsets. A wrong
+ring role (the v15 message pipe-type field at +0x10), a wrong TA<->3D pairing, a frame-ordinal error or a microsequence
+false positive would compare the wrong jobs or report noise as a firmware difference.
+"""
+import io
+import json
+import pathlib
+import struct
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import agx_wic15 as w  # noqa: E402
+
+REC = struct.Struct("<4sHHIQQI")
+KV = 0xffffffa0_c0500000
+
+
+def rec(kind, ring, item, t_us, va, data, flags=0):
+    return REC.pack(kind.ljust(4).encode(), ring, flags, item, t_us, va, len(data)) + data
+
+
+def msg(cq, pipe, queue, seq):
+    return struct.pack("<QQII", 0, cq, pipe, (queue << 16) | seq)
+
+
+def microseq(start, fin):
+    return struct.pack("<8I", 0x101, start, 0, 0, fin, 0x40000018, 0, 0) + bytes(0x1e0)
+
+
+def work_item(shared, config, own):
+    body = struct.pack("<4Q", *shared) + struct.pack("<Q", own) + struct.pack(f"<{len(config)}I", *config)
+    return body + bytes(0x200 - len(body))
+
+
+def capture(frames=3, r5_config=0xfe, with_ms=True):
+    """frames of 5 TA kicks (R1 R3 R5 R7 e17) with CL kicks between; TA ring 7, 3D ring 8, CL ring 9 (pipe types 0/1/2)."""
+    out, kseq, item, t = [], [], 0, 1000
+    for f in range(frames):
+        for o in range(5):
+            kseq.append((t, 0x0a)); t += 100
+            kseq.append((t, 0x08))
+            shared = [KV + 0x10000 * (f * 5 + o) + 0x40 * j for j in range(4)]
+            cfg = [0x1234, r5_config if o == 2 else 0xff, 0x8000 + o]
+            ta = work_item(shared, cfg, KV + 0x900000 + item * 0x40)
+            out.append(rec("MSG", 7, item, t + 10, KV, msg(KV + 0x10000, 0, 14, item * 3)))
+            out.append(rec("WI", 7, item, t + 10, KV + 0x200000 + item * 0x1000, ta))
+            if with_ms:
+                out.append(rec("SUB", 7, item, t + 10, KV + 0x300000 + item * 0x200, microseq(0x22, 0x23)))
+            item += 1
+            d3 = work_item(shared, cfg + [0x4242], KV + 0xa00000 + item * 0x40)
+            out.append(rec("MSG", 8, item, t + 40, KV, msg(KV + 0x12cc0, 1, 15, item * 3)))
+            out.append(rec("WI", 8, item, t + 40, KV + 0x200000 + item * 0x1000, d3))
+            if with_ms:
+                out.append(rec("SUB", 8, item, t + 40, KV + 0x300000 + item * 0x200, microseq(0x24, 0x25)))
+            item += 1
+            t += 300
+        t += 10000   # frame gap > 4 ms
+    ks = b"".join(struct.pack("<IB", a, b) for a, b in kseq)
+    out.append(rec("KSEQ", 0, 0, t, 0, ks))
+    hdr = json.dumps({"chan_layout": "v15", "msg_layout": "v15", "rings": [7, 8]}).encode()
+    blob = b"WIC1" + struct.pack("<III", 1, len(hdr), 0) + hdr + b"".join(out)
+    f = tempfile.NamedTemporaryFile(suffix=".wic", delete=False)
+    f.write(blob); f.close()
+    return f.name
+
+
+class Decode(unittest.TestCase):
+    def test_v15_message_fields(self):
+        m = w.decode_msg_v15(msg(0xffffffa0c0510000, 1, 15, 0x1234))
+        self.assertEqual((m["cq"], m["pipe"], m["queue"], m["seq"]), (0xffffffa0c0510000, 1, 15, 0x1234))
+
+    def test_roles_pairs_positions(self):
+        a = w.analyse(*w.read(capture()))
+        self.assertEqual(a["roles"][7]["role"], "TA")
+        self.assertEqual(a["roles"][8]["role"], "3D")
+        self.assertTrue(a["roles"][7]["index_agrees"] and a["roles"][8]["index_agrees"])
+        self.assertEqual(a["roles"][7]["group"], 2)
+        self.assertEqual(a["frames"], 3)
+        self.assertEqual(sum(1 for _, b, _ in a["pairs"] if b is not None), 15)
+        # every pair shares the 4 render pointers, never a neighbour's
+        self.assertTrue(all(s == 4 for _, b, s in a["pairs"] if b is not None))
+        labels = [a["positions"][k] for k in sorted(a["positions"]) if k[0] == 7]
+        self.assertEqual(labels[:5], ["R1", "R3", "R5", "R7", "e17"])
+        self.assertEqual(sorted(set(a["positions"].values())), sorted(w.APPLE5))
+
+    def test_labels_apple_and_ours(self):
+        self.assertEqual([w.label(i, 5) for i in range(5)], list(w.APPLE5))
+        self.assertEqual([w.label(i, 4) for i in range(4)], ["R1", "R3", "R5", "R7"])
+        self.assertEqual(w.label(2, 7), "pos2")
+
+    def test_microseq_ops_and_noise(self):
+        ops = w.microseq_ops(microseq(0x24, 0x25))
+        self.assertEqual([n for _, n in ops], ["WaitForIdle", "StartFragment", "FinalizeFragment", "RetireStamp"])
+        # counts and small integers are not a microsequence (no Start/Finalize pair)
+        self.assertIsNone(w.microseq_ops(struct.pack("<8I", 1, 2, 3, 0x10, 0x18, 0x19, 2, 1) + bytes(0x1e0)))
+        self.assertIsNone(w.microseq_ops(struct.pack("<4I", 0x22, 1, 2, 3) + bytes(0x1f0)))   # Start without Finalize
+
+    def test_stable_value_diff_by_position(self):
+        mac = w.analyse(*w.read(capture(r5_config=0xfe)))
+        ours = w.analyse(*w.read(capture(r5_config=0xffffffff)))
+        out = io.StringIO()
+        w.report(mac, ours, out)
+        text = out.getvalue()
+        r5 = [l for l in text.splitlines() if l.startswith("WIC_DIFF R5 TA")][0]
+        self.assertIn("macos_only=['0xfe']", r5)
+        self.assertIn("ours_only=['0xffffffff']", r5)
+        r7 = [l for l in text.splitlines() if l.startswith("WIC_DIFF R7 TA")][0]
+        self.assertIn("macos_only=[] ours_only=[]", r7)
+        self.assertIn("WIC_MICROSEQ R5 3D macos=4 ops ours=4 ops same=True", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
