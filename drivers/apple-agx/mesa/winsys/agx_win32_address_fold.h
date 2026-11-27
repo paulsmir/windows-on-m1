@@ -41,8 +41,21 @@
  * pressure.  A shader the pass changes is therefore compiled twice, unfolded
  * and folded, and the folded binary is kept only when it is no worse in
  * threads per core, scratch, spills + fills and instructions and better in
- * threads or instructions; otherwise the unfolded binary (the compile
- * without this pass, bit for bit) is kept.  A shader without a candidate
+ * threads or instructions, and whose preamble grows by no more than the
+ * main-program instructions it saves per workgroup; otherwise the unfolded
+ * binary (the compile without this pass, bit for bit) is kept.
+ *
+ * Preamble bound.  The peel moves base + K into the preamble (a uniform
+ * 64-bit add per distinct constant): over the 73 GravityMark kernels the
+ * fold improved, the preamble grew by 0..37 instructions and once by 175
+ * (9aa3f9aaf71c9106, 32-thread workgroups, 36 main instructions saved).
+ * Whether the preamble runs once per dispatch or once per workgroup is not
+ * yet measured, so the bound is the per-workgroup break-even: a workgroup
+ * of T threads issues the main program once per 32-lane SIMD group, so it
+ * saves (instructions saved) * ceil(T / 32) issue slots, and the preamble
+ * growth must not exceed that.  If the preamble runs once per dispatch the
+ * bound is conservative (it refuses folds that would also pay off).  A
+ * variable workgroup size counts as one SIMD group.  A shader without a candidate
  * compiles once.  APPLE_AGX_D3D_ADDRESS_FOLD=0 (read per compile) keeps the
  * unfolded compile.
  */
@@ -183,12 +196,29 @@ enum agx_win32_address_fold_result {
    AGX_WIN32_ADDRESS_FOLD_REJECTED = 2, /* compiled twice, unfolded binary kept */
 };
 
-/* the folded compile is no worse anywhere and better somewhere */
+/* SIMD groups of 32 lanes per workgroup (1 when the size is variable) */
+static inline unsigned
+agx_win32_address_fold_simdgroups(const nir_shader *nir)
+{
+   if (nir->info.workgroup_size_variable)
+      return 1;
+   const unsigned threads = (unsigned)nir->info.workgroup_size[0] * nir->info.workgroup_size[1] *
+                            nir->info.workgroup_size[2];
+   return threads ? (threads + 31) / 32 : 1;
+}
+
+/* the folded compile is no worse anywhere and better somewhere; its
+ * preamble grows by at most the main instructions saved per workgroup */
 static inline bool
-agx_win32_address_fold_better(const struct agx2_stats *f, const struct agx2_stats *u)
+agx_win32_address_fold_better(const struct agx2_stats *f, const struct agx2_stats *u,
+                              unsigned simdgroups)
 {
    if (f->threads < u->threads || f->scratch > u->scratch ||
        f->spills + f->fills > u->spills + u->fills || f->instrs > u->instrs)
+      return false;
+   if (f->preamble_inst > u->preamble_inst &&
+       (uint64_t)(f->preamble_inst - u->preamble_inst) >
+          (uint64_t)(u->instrs - f->instrs) * simdgroups)
       return false;
    return f->threads > u->threads || f->instrs < u->instrs;
 }
@@ -220,13 +250,14 @@ agx_win32_compile_address_fold(nir_shader *nir, struct agx_shader_key *key,
    if (rewrites)
       *rewrites = count;
    struct agx_shader_key folded_key = *key;
+   const unsigned simdgroups = agx_win32_address_fold_simdgroups(nir);
    agx_compile_shader_nir(nir, key, out);
    if (!folded)
       return AGX_WIN32_ADDRESS_FOLD_NONE;
    struct agx_shader_part alt;
    agx_compile_shader_nir(folded, &folded_key, &alt);
    ralloc_free(folded);
-   if (!agx_win32_address_fold_better(&alt.info.stats, &out->info.stats)) {
+   if (!agx_win32_address_fold_better(&alt.info.stats, &out->info.stats, simdgroups)) {
       free(alt.binary);
       return AGX_WIN32_ADDRESS_FOLD_REJECTED;
    }

@@ -14,7 +14,11 @@ device accesses carrying the scale.  The invariants:
     value, a peel off a base that is not a uniform);
   - the never-worse comparison keeps the folded binary only when it is no
     worse in threads per core, scratch, spills + fills and instructions and
-    better in threads or instructions;
+    better in threads or instructions, and its preamble grows by no more
+    than the main instructions it saves per workgroup (instructions saved x
+    32-lane SIMD groups: safe if the preamble runs once per workgroup);
+    9aa3f9aaf71c9106 (+175 preamble for 36 saved in 32-thread groups) keeps
+    the unfolded binary;
   - the D3D compute compile of the projected Gallium driver (agx_compile_nir)
     goes through agx_win32_compile_address_fold; GL contexts, internal
     kernels and other stages keep agx_compile_shader_nir;
@@ -125,7 +129,9 @@ class Rules(unittest.TestCase):
         better = dict(l.split()[1:] for l in self.lines if l.startswith('better '))
         self.assertEqual(better, {
             'fewer_instrs': '1', 'more_threads': '1', 'fewer_threads_fewer_instrs': '0', 'equal': '0',
-            'more_instrs': '0', 'more_scratch': '0', 'more_spills': '0'})
+            'more_instrs': '0', 'more_scratch': '0', 'more_spills': '0',
+            'preamble_within_bound': '1', 'preamble_at_bound': '1', 'preamble_past_bound': '0',
+            'preamble_one_group': '0', 'preamble_shrinks': '1'})
 
 
 class Projection(unittest.TestCase):
@@ -195,6 +201,15 @@ class Production(unittest.TestCase):
                 self.assertEqual(after['spills'] + after['fills'], before['spills'] + before['fills'])
                 self.assertEqual(after.get('address-fold'), 1)
 
+    def test_preamble_growth_past_the_workgroup_saving_keeps_the_unfolded_binary(self):
+        blob = CORPUS / 'capture' / '9aa3f9aaf71c9106-s5-r0.bin' if CORPUS else None
+        if not blob or not blob.exists():
+            self.skipTest('EXP2070 capture set not under .local/experiments')
+        before, after = self.compile(blob, 0x3f, 0, '0'), self.compile(blob, 0x3f, 0, '1')  # gm2070a masks
+        self.assertEqual(before['block'], '32x1x1')
+        self.assertEqual(after.get('address-fold'), 2)
+        self.assertEqual(after['binary-fnv'], before['binary-fnv'])
+
     def test_never_worse_over_the_capture_set(self):
         if not CORPUS or not (CORPUS / 'gm2070a-umd.log.gz').exists():
             self.skipTest('EXP2070 capture set not under .local/experiments')
@@ -217,6 +232,10 @@ class Production(unittest.TestCase):
                 self.assertLessEqual(after['spills'] + after['fills'], before['spills'] + before['fills'])
                 if after['address-fold'] != 1:
                     self.assertEqual(after['binary-fnv'], before['binary-fnv'])
+                else:
+                    x, y, z = map(int, before['block'].split('x'))
+                    self.assertLessEqual(after['preamble'] - before['preamble'],
+                                         (before['instrs'] - after['instrs']) * -(-(x * y * z) // 32))
             kept += after['address-fold'] == 1
             rejected += after['address-fold'] == 2
         self.assertGreater(kept, 0)
