@@ -33,7 +33,17 @@ static inline unsigned agx_win32_conformance_flags(void) {
   static int read = 0;
   static unsigned flags = 0u;
   if (!read) {
+#ifdef _MSC_VER
+    /* MSVC /W4 /WX /sdl: getenv is C4996 in the C++ TU (B19C build 3010 failed on it); _dupenv_s needs no windows.h */
+    char *value = NULL;
+    size_t length = 0;
+    if (_dupenv_s(&value, &length, "APPLE_AGX_D3D12_CONFORMANCE") == 0 && value) {
+      flags = agx_win32_conformance_parse(value) & AGX_WIN32_CONF_MASK;
+      free(value);
+    }
+#else
     flags = agx_win32_conformance_parse(getenv("APPLE_AGX_D3D12_CONFORMANCE")) & AGX_WIN32_CONF_MASK;
+#endif
     read = 1;
   }
   return flags;
