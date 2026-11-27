@@ -511,11 +511,11 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->ThermalRetriesOk = Ctx->ThermalPath.retries_ok;
     T->TimeoutRecordCount = c->stats.timeouts;
     {
-        ULONG i, n = 0, first;
+        ULONG seq, n = 0, first;
         C_ASSERT(SMC_TIMEOUT_RECORDS == RTL_NUMBER_OF(T->TimeoutRecords));
         first = c->stats.timeouts > SMC_TIMEOUT_RECORDS ? c->stats.timeouts - SMC_TIMEOUT_RECORDS + 1u : 1u;
-        for (i = first; i <= c->stats.timeouts; i++) {
-            const struct smc_timeout_record *r = smc_client_timeout_record(c, i);
+        for (seq = first; seq <= c->stats.timeouts; seq++) {
+            const struct smc_timeout_record *r = smc_client_timeout_record(c, seq);
             if (!r)
                 continue;
             T->TimeoutRecords[n].Seq = r->seq;
