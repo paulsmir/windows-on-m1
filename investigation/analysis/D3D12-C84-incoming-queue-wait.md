@@ -196,3 +196,37 @@ Consequences for C84 design:
    queue depth. That is not 91 % stalls.
 3. Unknown: whether any early start in the 130 frames actually wrote the unreleased buffer. ETW does
    not show resources; a UMD receipt (Execute touches back buffer N, present-release value) would.
+
+## Review answers (architect's five questions on EXP2994, answered with EXP2996-dx)
+
+1. "held 4267 of 4706" on GM's queue. The queue is not unwaited: every frame the runtime puts the swapchain
+   back-buffer release wait on it (fence CPU-signalled by pid 0x540, FUTURE at issue 413/413, unwait p50 29 ms,
+   17-43 ms), next to our own C83 egress wait (owner fence, QUEUED_GPU 413/413, unwait p50 38.7 ms). A held release wait
+   holds the second context too (EXP2994 premise). So an Execute issued in that window has its ingress fence not pass
+   within the 5 ms poll ("held"). The 2.5 % that pass at up to 4.6-5 ms are the Executes whose release arrived inside
+   the poll window: the tail is the 5 ms poll bound, not a second mechanism. Limit: EXP2994 and EXP2996-dx are
+   different runs, so this is per-frame structure, not an Execute-by-Execute join.
+2. Design C. 91 % of Executes would defer (lag 1), not 2.5 %, so C fails the acceptance bar (new hot-path thread for
+   most Executes). Rejected, as you ruled. The ETW now gives the honest cost of the semantics themselves. In 130/411
+   frames (32 %) owner work submitted after the release wait started on the GPU before the release, early by
+   p50 2.7 ms (max 6.0 ms). The upper bound on the GPU time that honoring the wait costs is 4.2 % (869 us/frame,
+   no overlap credit). Which Executes: the frame's first owner submissions after the Present (the next frame's start).
+3. Single non-blocking check instead of a poll. Yes: one read of the ingress fence's completed value, deferral only
+   on "not passed", no poll. A false deferral costs one worker hand-off (replay later, GPU start delayed by the worker
+   latency). Moot for C at 91 %; it is the form for a narrow gate (below).
+4. Lifetime under deferred replay. What a recorded list references: the command stream in allocator memory, PSOs,
+   root signatures, descriptor heaps (GPU handles resolved at replay), resources and heaps, query heaps, indirect
+   argument/count buffers; root constants and the IA/OM state are copied at record. Which survive by API contract:
+   the app may not Reset an allocator, release a resource or overwrite descriptors until its fence after the Execute
+   completes, and C83 signals that fence only after owner completion. So a deferred replay is still before anything
+   the app may legally reclaim, provided the egress wait stays behind the deferred work. A PSO or heap released
+   early by a buggy app would need refcounting; the test would be a probe that releases or resets right after its own
+   fence wait. Not built: no C84 code before your answer.
+5. Present ordering and the depth-two window. A deferred list in the owner FIFO keeps later Executes behind it
+   (in order), so the window holds nothing new until it replays. The Present's flip waits on the frame's owner fence
+   (our present path), so ordering holds but the frame serialises behind the deferral, which is the cost in 2.
+   Narrow design to evaluate instead of C: gate only the owner work of Executes that reference the swapchain buffer
+   the release wait protects. The release fence value is runtime-internal, but the second-context ingress check tells
+   the UMD when every runtime wait queued ahead has been satisfied. Missing measurement before designing it: a UMD
+   receipt per Execute (touches back buffer N?, ingress passed at replay?) to see whether back-buffer Executes are
+   at frame end (release usually already arrived) or at frame start (they would stall).
