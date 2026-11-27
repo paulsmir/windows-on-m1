@@ -1796,7 +1796,7 @@ The P cluster runs at 600 MHz instead of 2988 MHz (item 2). DRAM sits in its slo
 - `pmset -g thermlog > thermlog-p4.txt &`: thermal warning and CPU speed limit notifications with timestamps.
 - `pmset -g therm` before and after the run.
 - **Die temperatures:** powermetrics on Apple silicon has no temperature sampler (the `smc` sampler is Intel-only).
-  - With the Command Line Tools, a small Objective-C reader of the IOHIDEventSystem temperature services (`IOHIDEventSystemClientCreate`, usage page 0xff00 / usage 5) prints the SoC sensors every second. Its names differ from our SMC keys, so match them by trend, not by name.
+  - With the Command Line Tools, a small Objective-C reader of the IOHIDEventSystem temperature services (`IOHIDEventSystemClientCreate`, usage page 0xff00 / usage 5; I, from public sample code, verify on the machine) prints the SoC sensors every second. Its names differ from our SMC keys, so match them by trend, not by name.
   - Without the tools: no temperatures. Frequency residency and thermal pressure answer the question by themselves: does macOS reduce the P-cluster frequency during 600 s of 4-thread SHA, when, and how far.
 
 **Conditions to match EXP2981:**
