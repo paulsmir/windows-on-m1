@@ -2207,3 +2207,78 @@ The script printed INCOMPLETE only because of its stand-in check `samples >= SEC
   2. **The B18 half-rate thread.** It lowered several Windows totals: about 6.9 % of an 8-thread total, and 1/8 of a P-only total in EXP2990/EXP2999.
   3. **Scheduling class.** The Windows runs used process priority class Normal (cpuload.ps1 and b17bench), with affinity 0xF0 for P-only. The macOS runs used QoS user-initiated with no affinity. Placement only moves the 8-thread number, because macOS spreads threads over P and E. The P-only comparison is like for like, and the same-code result shows that the class costs nothing per clock.
 - **Corrected statement:** with the same code, Windows and macOS run at the same speed per clock on the P cores. The earlier 12 % / 16 % is not a platform gap. The original numbers above are left unedited.
+
+## Zones after EXP3005/EXP3010 (architect rulings 2026-11-27)
+
+### Truncated twin raw: what rests on it
+- The fetched `twin-20261127T104855Z/` holds **580 of 601** all8 powermetrics samples. `run.log` ends at `LOAD_START all8`, and `load-all8.csv` has 57 of 60 rows. SUMMARY.txt, pfreq-*, top-after and SHA256SUMS are absent.
+- The p4 block is complete: 599 samples, coverage PASS, and `load-p4.csv` has 60 rows.
+- **Rests on the truncated file** (all8 only):
+  - the all8 last-300 median of 2837 MHz (the full-file SUMMARY printed 2831);
+  - the onset at +298 s;
+  - the per-minute power/frequency table and the H2 reading;
+  - the all8 per-thread rates (1759–1761 MB/s);
+  - the all8 coverage FAIL (no LOAD_END).
+- **Does not rest on it:**
+  - the p4 verdict MACOS_NO_THROTTLE;
+  - Rm 2174;
+  - the B17 result (b17mac files, complete).
+- The full-file all8 figures from SUMMARY.txt (601 samples, last-300 2831 MHz, 14065.0 MB/s) exist only in the bench's EXP3005 copy of SUMMARY.txt.
+- The bench now runs `sync` before every macOS stop, and `run-twin.sh` syncs after TWIN_DONE.
+
+### TZ1P01 (built, offline; queued behind the GPU items)
+- TZ1P01 is IRQ01 + T1P. One variable against TZ1003: TZCP has no passive objects.
+- Kit: `.local/handoff/night-20261126/drv-power-mu-thermal-t1p/`.
+  - Image `J313_EFI-mucpcwifismctz1p01.fd` 13f051e3fbb5cb5ffe282f29d75ad34cd354067e0b3410f6461a38bb55126f3d.
+  - BEFORE `bef-tz1p01.txt`.
+  - Guard `thermal-guard.ps1`.
+- Gates G1–G4 PASS (`repro.out`):
+  - the base rebuilds 170a91b4 bit for bit;
+  - only `DSDTAnsDirectKbd.aml` differs from TZ1003;
+  - the t1p DSDT fails the t1 profile with 5 failures, as it must.
+- Source 410a1b3c (generator, gate, tests); guard and parity tools 0d68205d.
+- T1R passive (TZ1003) is **not promoted**: "not Apple behaviour for this load". Its images stay as reference.
+
+### Critical-only image definition: TZCR01 (prepared; built only on the owner's word)
+- **Name:** MUCPCWIFISMCTZCR01, base IRQ01 170a91b4.
+- **Profile "c1"** in `config/j313-thermal.json`:
+  - all three zones `passive: false` (temperature reporting only);
+  - TZCP `crt_c` with its own `crt_why`.
+  - Against standing, the one behavioural change is a TZCP `_CRT` on TCMz. The zones and sensors are the reporting surface.
+- **Clearance conflict:** the generator requires `_CRT` ≥ observed maximum + 10 K. TCMz's observed maximum is 120.3 (EXP2937), so 130 is refused by 0.3 K and **131 is the rule-compliant value**. If the owner says 130, the clearance rule changes by an explicit ruling, not silently.
+- **Code needed when ordered:**
+  - `crt_c`/`crt_why` become profile-overridable;
+  - the `_CRT > _PSV` check applies only to passive zones;
+  - the gate already checks `_CRT` as Integer and absence when unset.
+- **What Windows does at `_CRT`** (Microsoft design guide, ACPI object table):
+  - "The temperature at which the operating system initiates critical shutdown", with "no user-mode notification".
+  - Without `_CRT`, the firmware fail-safe trips and "the power is likely pulled from under the operating system".
+  - The design guide also requires "at least one thermal zone that implements a critical shutdown temperature". Standing IRQ01 does not meet this today.
+  - **Not documented:** whether the shutdown is orderly, immediate or a bugcheck, and which event is logged. It is measured only by the optional fire test.
+  - AppleSmc's sensor already debounces readings at `_CRT`: `apple,sensor-crt-dk` with `apple,sensor-crt-debounce` 3.
+- **Test plan:**
+  1. Offline: profiles `c1-inert` (`_CRT` 149, unreachable) and `c1` (131). Gate: TZCP `_CRT` Integer, no passive objects on any zone. Negative: the c1 DSDT against t1p fails.
+  2. Hardware A, the inert guard (TZCR01-inert, `_CRT` 149):
+     - acpi.sys accepts zones with `_CRT` and no `_PSV` (unverified offline);
+     - the zones enumerate with no Code 10, typeperf temperatures read, and there is no shutdown through GM FULL ×3 and the CPU blocks;
+     - read `MSAcpi_ThermalZoneTemperature.CriticalTripPoint` if the class exists (the doc page was not found, so this is informative only).
+     - Recovery: IRQ01.
+  3. Hardware B, the real image (TZCR01, `_CRT` 131): the same acceptance, with no shutdown expected (maximum seen 120.3). The critical path itself is not exercised.
+  4. Optional, owner present: a fire test with a debug profile, `_CRT` a few K above idle, to observe the shutdown type and the event log. Recovery: power button, then boot IRQ01. Risk: one unclean stop.
+
+### All-core parity: macOS onset temperature → all-core passive law (tools ready; no bench until queued)
+- **Logger:** `tools/macos_smclog/smclog.c`.
+  - It reads the AppleSMC user client through IOKit (selector 2, 80-byte SMCKeyData; commands 9 key info, 5 read).
+  - Keys TCMz, Te3z, TB0T at 1 Hz, written as smc-log.csv-style rows.
+  - **No sudo:** tested as uid 502 on the host Mac (M4 Pro; Darwin 27). TCMz and TB0T read; Te3z is absent on the M4 Pro, as expected for an M1 key.
+  - Not yet run on the bench's macOS 15.7.8. If reads fail there, the owner's one-line fallback is `sudo ./smclog smc-all8.csv 620 TCMz Te3z TB0T`.
+  - `run-twin.sh` now builds smclog and runs it, as the invoking user, beside each block (`smc-p4.csv`, `smc-all8.csv`).
+- **Rule:** `tools/macos_smclog/allcore_law.py`, preregistered in its docstring.
+  - Onset = start of the slide: first sample below 99 % of the first-60 P median, after which every later 30-sample median stays below.
+  - T_on(key) = median over the 10 s before onset.
+  - The key must clear the P-only maximum by ≥ 1 K: Windows P-only maxima TCMz 113.2 and Te3z 102.0 (EXP2981/2990/2995/2999), and the macOS p4 block of the same session.
+  - Of the qualifying keys, choose the larger margin.
+  - Law: `_PSV` = T_on, `_TC1` 0, `_TSP` 1 s, `_TC2` = max(1, round(g)), where g = (P slide % over 120 s / 120) / mean(T − T_on). The machine row's MTL stays as a floor.
+  - Outcomes: NO_SLIDE and NO_TEMPERATURE_SEPARATION stop the rule (exit 3).
+  - Windows all-core maxima for orientation: TCMz 112.9–117.3, Te3z 102.8–107.5. Te3z separates the loads better, as an eACC-side sensor that P-only load leaves cool.
+- **Per-SoC:** the `SOC` table in `allcore_law.py` (t8103). The M4 Pro row comes from `smclog --list T` and its own twin.
