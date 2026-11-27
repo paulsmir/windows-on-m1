@@ -1614,3 +1614,77 @@ If an SoC's ADT lacks `gpu-sochot-temp`, the fallback is the rev-1 method (a sus
 - **P2, telemetry:** count `TimeoutsAbsent` (FIFO empty at the drain and the id never answered) separately from late replies. A verdict then needs no hand analysis.
 - **P3, gate wording (architect's decision):** the gate "Timeouts 0" assumes the SMC never drops a command. With P1, the read-visible gate is "KeyErrors 0, no hold-off rows, IdMismatch 0". Absent replies are then reported with a bound, for example at most 1 per 10 000 commands, instead of failing the run.
 - The caller-thread priority boost stays a latency item, unrelated to this event.
+
+## AppleSmc 0.1.0.21: missing-reply source review, READ retry, timeout records (architect order 2026-11-27)
+
+### 1. How the references handle a missing reply (R)
+
+| Source | Timeout | Retry | Outstanding id after a timeout | A2I send |
+|---|---|---|---|---|
+| Linux `drivers/mfd/macsmc.c` (mainline, the Asahi driver; the old `drivers/platform/apple/smc_rtkit.c` path is gone) | `SMC_TIMEOUT_MS 500`, `wait_for_completion_timeout` in `apple_smc_cmd_locked` | none: `dev_err "Command timed out"`, `-ETIMEDOUT` | not marked. The next command advances `msg_id = (msg_id + 1) & 0xf`. The reply handler stores any reply and completes; only the id check after the wait rejects a stale one ("Command sequence mismatch", `-EIO`) | one command at a time under `smc->mutex` |
+| Linux `drivers/soc/apple/mailbox.c` `apple_mbox_send` | TX wait `APPLE_MBOX_TX_TIMEOUT 500` ms | — | — | checks A2I `control_full` under `tx_lock` and waits for send-empty; relaxed `writeq` of SEND0 then SEND1; `dma_wmb()` in `rtkit.c apple_rtkit_send_message` before it |
+| m1n1 `src/smc.c` (8e3f2749) | none: `smc_cmd` spins `while (smc->outstanding[id]) smc_work(smc)` | none | `outstanding[id]` cleared only by its reply; `assert(!smc->outstanding[id])` on reuse | `asc.c asc_send`: waits up to 200 ms for !FULL, `dma_wmb()`, SEND0, SEND1 |
+
+Neither reference retries. Asahi, like us, waits 500 ms, so a longer timeout has no reference behind it.
+Our id quarantine (a timed-out id stays outstanding until its reply comes) is stricter than Asahi's sequence check: a late reply can never match.
+
+### 2. Can our send path lose a message? (R, source at build 51038f7d)
+
+- **TX full:** `mbox_send` (smc_client.c) polls A2I `SMC_MBOX_FULL` until the command's deadline. It writes only when there is room; otherwise it returns 0 and the command is a timeout. In 0.1.0.21 that case is recorded as `TxWritten 0`. EXP2981: MboxFull 0.
+- **Barrier and order:** `MboxWrite64` (platform.c) issues `KeMemoryBarrier` before each `WRITE_REGISTER_ULONG64`. SEND0 is written, then SEND1. Same order and barrier as m1n1 `asc_send_unchecked` and Linux.
+- **Send racing the ISR:** the ISR (`AppleSmcEvtInterruptIsr`) only reads I2A into the ring, and never writes A2I. On J313 there is no interrupt (InterruptPresent 0, IsrCalls 0).
+- **A second sender in Windows:** every SMC user — key IOCTL, zone sensor reads (`AppleSmcThermalRead`), battery poll, events and buttons — holds `Ctx->Lock` (WDF wait lock) around the client, so one command is in flight at a time.
+- **A second sender outside Windows:**
+  - m1n1 opens the SMC once in `pcie_wlan_rail_on`, called from `pcie_init` during kboot (and on a proxy command), to write the Wi-Fi rail key.
+  - No `hv_*` file calls `rtkit_send`/`rtkit_recv`, and no `hv_map_hook` covers the SMC mailbox (m1n1 8e3f2749, the source of the standing line). So m1n1 does not touch the mailbox while Windows runs. `hv_smc_irq.h` routes the interrupt only, and "never sends to or reads from the SMC mailbox".
+  - Mu has no SMC runtime driver.
+- **The 25/s cap path:** `smc_keypath_take` refuses before anything is sent (refusal `SMC_KR_RATE`), so it cannot drop a sent message.
+- **Zone sensor path:** same client and same lock as the logger; it cannot interleave a send with another command or steal its reply.
+
+**Conclusion (R from source, I for the hardware):** no software path in Windows, m1n1 or Mu can drop our A2I write or consume our reply.
+The remaining question — whether the SMC took our message (A2I empty after it) and then did not answer — is a hardware observation. 0.1.0.21 records it per timeout.
+
+### 3. P1: one READ retry (implemented)
+
+- **Scope:** only `smc_client_read` (SMC READ_KEY) is retried.
+  - Key info, key-by-index and the live probe are never retried.
+  - The client has no write path, and SMC writes stay forbidden.
+- **The retry gets a new id.** The timed-out id stays in `ids.timed_out`, so its late reply is dropped in `pump_one` (IdMismatch +1, id freed), and `command()` rejects any reply id other than its own. Either guard alone suffices.
+- **Key and zone paths:** a request counts as failed (disable, hold-off, KeyErrors) only when the retry failed too: `timeouts - to0 > retries_ok - rok0`. KeyTimeouts counts every absent reply.
+- **Three consecutive absent replies still fault the session.** A failed read uses two, so the next read's first timeout faults it. That is the same 1.5 s of silence as before.
+
+### 4. P2: the record per timeout (implemented)
+
+Fields (smc_client.h `struct smc_timeout_record`, telemetry v11 `TimeoutRecords[8]`):
+- seq, elapsed µs, command byte;
+- key class (first character only: no key names, portable);
+- TxWritten;
+- A2I CONTROL before and after the send and at the timeout; I2A CONTROL at the timeout;
+- TX/RX totals before the send, RX and IRQ counts since the send, messages drained after the deadline;
+- outcome.
+
+Totals: RxMessages, TimeoutsAbsent (written and A2I EMPTY at the timeout: the SMC took it), TimeoutsTx (anything else), RetriesOk, RetriesFailed, KeyRetriesOk, ThermalTimeouts, ThermalRetriesOk.
+
+`tools/smc_receipt_decode.py` prints one `TIMEOUT` line per record and `RETRY_GATE PASS|FAIL`.
+
+### 5. Gate for runs from 0.1.0.21 on (architect, fixed 2026-11-27)
+
+- **Pass requires all of:**
+  - KeyErrors 0, no hold-off rows, IdMismatch 0, RetriesFailed 0, KeyRefused 0;
+  - absent replies ≤ 1 per 10 000 commands;
+  - every absent reply explained by its record as "TX accepted, no RX": TxWritten 1, A2iAtTimeout EMPTY, RxSinceSend 0.
+- **FAIL, as our defect:** a record that shows our TX was not accepted (TimeoutsTx > 0).
+- **Zone sensors, unchanged:** ReadRefused 0, Failsafe 0.
+- `retry_gate()` checks the telemetry part. The bench checks the hold-off rows (smc-log.csv) and the sensor receipts.
+
+### 6. Still open (proposal only, not in 0.1.0.21)
+
+**P4, id quarantine.** An absent reply keeps its id outstanding forever; with 16 ids, 16 absent replies in one start fault the session (`alloc_id` → `rtk_timeout`).
+At the EXP2981 rate (1 per ~28 000 commands, about 1 per 10 min of that load) that would take hours of sustained load.
+A bounded quarantine (e.g. free a timed-out id after N later successful commands) would trade that for a tiny risk of matching a very late reply. On EXP2967 and EXP2981 evidence, the only late reply seen came within 1 s. Architect's decision; measure the record data first.
+
+### PORTABILITY
+
+- Nothing in 0.1.0.21 is J313-specific. The mailbox CONTROL bits are the ASC layout shared by M1–M3 (m1n1 `asc.c`, Linux `mailbox.c` `apple_mbox_asc`); the M3 mailbox layout in Linux uses other offsets, which the platform layer would map.
+- The retry and the records live in `common/`.
+- The record keeps no key names: class only.
