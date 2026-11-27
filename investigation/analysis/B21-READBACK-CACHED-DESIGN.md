@@ -245,7 +245,7 @@ What VidMm requires for a Cached CPU-visible allocation:
        (GetCustomHeapProperties: UPLOAD = WC on non-CC UMA).
 - Query heaps and timestamp BOs (agx_query.c:72/167, agx_pipe.c:1836) get WB through (3). This matches Asahi.
 
-### 4.2 Backing: a separate cached native arena
+### 4.2 Backing: a separate cached native arena (SUPERSEDED by 4.5 after the architect review; kept for the record)
 - One MDL has one cache type (`MmAllocatePagesForMdlEx` CacheType). The cached request therefore uses **a second
   native arena family** (`NativeStagingCached[]`) beside today's WC rings. (Note: "native_staging" names one MDL
   per ring.)
@@ -306,6 +306,82 @@ What VidMm requires for a Cached CPU-visible allocation:
   - **Unknown:** stay WC (today's behaviour), with the switch forced off and a receipt reason.
 - The D3D12 caps answer (`IOCoherent TRUE`, `CacheCoherent FALSE`) does not change in any branch.
   CacheCoherentUMA would also make UPLOAD write-back, which is a separate decision.
+
+
+### 4.5 Revision 2 (architect review of df500c1f3): every readback size, not only arena slices
+
+**Review gap.** With the canonical path left write-combined, readback buffers above the 16 MiB arena slice stay slow.
+Those are the cases that matter: a 4K BGRA frame is about 33 MB, and capture and compute results are large.
+
+**What bounds each backing today (R).**
+| backing | size limit | who manages residency / trim | CPU attribute |
+|---|---|---|---|
+| native staging arena slices (ExistingSysMem, aperture segment 1) | slice <= 16 MiB; ring <= `ADMISSION_NATIVE_STAGING_MAX_BYTES` 128 MiB (render_win32_transport.h:15); all native staging charged against `ADMISSION_NATIVE_STAGING_BUDGET_BYTES` 64 MiB and a quarter of the aperture CommitLimit (:20-21, pool_windows.c:1075-1084, RC62 / EXP1984) | the driver (rings, retirement); VidMm sees pinned ExistingSysMem | WC |
+| aperture segment 1 (DXGK_SEGMENTTYPE_SYSMEM, memory_windows.c AdmissionDescribeSegment5) | `ADMISSION_APERTURE_BYTES` = 0x10000000 = 256 MiB GPU VA window (memory_runtime_windows.c:9-10); EXP1984: a 256 MiB NON_LOCAL budget | VidMm (budget group NonLocal) | per allocation (Cached flag) |
+| canonical allocations (segments 2 firmware DDR and 3 driver pool) | segment sizes (GBs) | VidMm, segment 3 backed by the driver pool | VidMm's CPU view of CpuTranslatedAddress; pool pages also have kernel WC mappings |
+
+**Size distribution the fix must cover.**
+- **D3D12 READBACK and CUSTOM WRITE_BACK heaps** are created rarely and stay alive: query and timestamp resolves (bytes), per-frame captures (8 MB at 1080p, 33 MB at 4K BGRA, about 66 MB at 4K FP16), and compute outputs (unbounded).
+- **D3D11 STAGING:** the same, plus per-frame Map of small staging textures.
+- **GM itself:** not known. measure-d3d12-heap carries no CPU page property, so GM's READBACK sizes are not visible in the EXP3022 receipts. EXP3022 shows 3 query heaps. The diagnostic package (sequence step 2) adds the page property and size to that receipt. Expected beneficiaries: capture, compute and the RBBW probe sizes (1 / 32 / 64 MiB), not GM's score.
+- **Rule.** Every size up to the largest single allocation the GPU can keep resident must be cached. Only an allocation that cannot be resident at all may fall back.
+
+**Choice: VidMm-managed cached allocations in a cache-coherent system-memory (aperture) segment.** No cached arena; this
+replaces 4.2.
+- **Documented form (R, pinned WDK 26100 headers; semantics in 1.3).**
+  - `d3dkmddi.h:3806 Cached` (DXGK_ALLOCATIONINFOFLAGS_WDDM2_0): the backing store is cached. Requires CpuVisible. Meant for allocations the application or UMD reads.
+  - `d3dkmddi.h:2569 CacheCoherent` (DXGK_SEGMENTFLAGS): an aperture segment that keeps coherency with cacheable pages mapped into it. Aperture-only.
+  - `d3dkmddi.h:2123 CacheCoherentMemorySupported` (DXGK_GPUMMUCAPS): the driver honours `d3dukmdt.h:323` DXGK_PTE.CacheCoherent.
+  - `d3dkmddi.h:1956 NoCacheCoherentApertureMemory` (DXGK_PRESENTATIONCAPS): stays 0. We already never set it.
+- **Why VidMm and not a grown arena.** The architect's list for a large cached arena is limit, growth, trim under memory pressure, and exhaustion behaviour. That list is exactly what VidMm already does for system-memory segment allocations: budget per NonLocal group, trim, eviction, offer/reclaim. With an arena we would re-implement it and still be bound by the same aperture budget (RC62: arena BOs over the NonLocal budget made MakeResident fail with CantTrimFurther). VidMm allocates fresh pages per allocation with the requested cache type and the KMD never maps them, so the WC / WB alias rule (4.3) holds by construction.
+- **Why not Cached on the canonical memory-segment path.**
+  - The documentation gives memory segments no coherent mode: CacheCoherent is aperture-only.
+  - The cache type of VidMm's CPU view of a memory segment is not documented (U, 1.3).
+  - Segment 3 pool pages already carry kernel WC mappings (pool_windows.c:136-138, :1138, :2196-2197). A cached user view would alias them, violating 4.3.
+- **Changes, all behind `AgxReadbackCached` AND `CpuIoCoherent == Coherent` (4.4).**
+  1. **Segment 1:** `Flags.CacheCoherent = 1` in AdmissionDescribeSegment5. Non-Cached allocations in it stay WC: the flag says the segment *can* keep coherency, not that every page is cached.
+  2. **GpuMmu caps:** `CacheCoherentMemorySupported = 1` (lifecycle.c:1428-1440 today zeroes caps). VidMm then sets PTE.CacheCoherent for Cached allocations (I, per the caps text).
+  3. **PTE validator** (gpuva_g3_paging_windows.c:945, :1890):
+     - accept `pte->CacheCoherent` only for segment 1 pages, only when the field is Coherent and the switch is on; refuse it on segments 2 and 3 as today;
+     - the GPU leaf keeps the shared attribute (MEMATTR 2, AP_GPU), with no new UAT attribute. RBSTALE proves that this attribute snoops.
+  4. **Create-allocation for a CpuCached request (4.1):**
+     - `FlagsWddm2.Cached = 1`, `CpuVisible = 1`;
+     - not ExistingSysMem;
+     - `PreferredSegment.SegmentId0 = 1`, Supported{Read,Write}SegmentSet = aperture only (allocation_windows.c:542-552 today prefer segment 2).
+  5. **Aperture size:** `ADMISSION_APERTURE_BYTES` 256 MiB -> 2 GiB.
+     - Cost: the aperture page map grows from 65536 to 524288 entries (ApertureEntries, 4 KiB pages, 8 bytes each = 4 MiB of nonpaged map) plus 1.75 GiB more GPU VA in the window at 0x1600000000. The window must not collide with the local GPU VA layout; to check in the GPU VA map before code.
+     - **I:** VidMm's NonLocal budget follows the segment size (EXP1984 budget 256 MiB = the aperture). To be confirmed on the first boot with the larger aperture: the guest's QueryVideoMemoryInfo NonLocal budget.
+     - This is the only change that touches every aperture user, so it is staged separately (stage 2 below).
+- **Exhaustion.**
+  - A cached allocation larger than half the aperture is not attempted cached: the UMD routes it to the canonical WC path and writes `measure-readback-cached-fallback {bytes, reason 1 size}`.
+  - A cached create or MakeResident that fails is retried once on the canonical WC path: same receipt, reason 2 create / 3 residency.
+  - The application never sees a failure caused by the cache choice.
+- **Stages.**
+  - **Stage 1:** steps 1-4 with the 256 MiB aperture. Every readback up to 128 MiB is cached; larger ones fall back and are counted. This is the stated first stage, not the end state.
+  - **Stage 2:** step 5, the 2 GiB aperture. Readbacks up to 1 GiB are cached.
+  - Each stage has its own RBBW ratio acceptance at 1 / 32 / 64 MiB plus one size above the previous stage's limit (256 MiB for stage 2).
+- **NonCoherent result (RBSTALE mismatch).**
+  - The documentation describes VidMm flushing Cached allocations only for non-coherent *segments* in the paging sense (1.3, U under GpuMmu). It does not see GPU writes.
+  - So the field becomes NonCoherent, the switch has no effect, and readback stays WC.
+  - A maintenance design (DC CIVAC at fence completion, DC CVAC before GPU use, 4.4) is priced separately before any build.
+
+### 4.6 D3D11 STAGING Map(READ_WRITE), D3D12 CUSTOM WRITE_BACK, and resources both written and read
+| request | backing | why |
+|---|---|---|
+| D3D11 STAGING with CPU_ACCESS_READ (Map READ or READ_WRITE) | cached (4.5) | the contract: staging is CPU-read memory; READ_WRITE adds CPU writes to the same pages |
+| D3D11 STAGING with CPU_ACCESS_WRITE only | WC (today) | write-only: Cached is documented for read allocations only (`Cached` text) |
+| D3D12 READBACK heap | cached | CPUPageProperty WRITE_BACK |
+| D3D12 CUSTOM heap, CPUPageProperty WRITE_BACK (any MemoryPool L0) | cached | the application asked for WRITE_BACK explicitly |
+| D3D12 CUSTOM heap WRITE_COMBINE, UPLOAD heap, DEFAULT heap | WC / not CPU-visible (today) | not a cache request; 4.1 keeps the blanket PIPE_USAGE_STAGING from turning them cached |
+
+**A resource the application both writes and reads on the CPU** (READ_WRITE staging, a CUSTOM WRITE_BACK heap used as an upload source and a readback target, a UAV in a WRITE_BACK custom heap):
+- It stays on one cached allocation. It is never split, never remapped, and never moved to WC while alive (4.3).
+- It is correct only if coherency holds in both directions:
+  - a GPU read must see CPU-written lines that are still dirty in the CPU cache;
+  - a CPU read must see GPU writes without a stale line.
+- RBSTALE therefore tests both orders (CPU write -> GPU read; GPU write -> CPU read), at line and page boundaries and across sizes, repeated (architect's sequence step 2).
+- Coherent in one direction only gives NonCoherent: the whole cached path stays off. No per-direction half-measure.
+- A UAV in a WRITE_BACK custom heap is GPU-accessed through the same shared leaf (MEMATTR 2). Nothing changes on the GPU side.
 
 ---
 
