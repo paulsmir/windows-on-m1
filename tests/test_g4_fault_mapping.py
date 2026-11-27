@@ -331,6 +331,8 @@ static int ZwSetValueKey(HANDLE key,UNICODE_STRING *name,int title,int type,
 }
 static int ZwFlushKey(HANDLE key) {(void)key;++flushed;return 0;}
 static void ZwClose(HANDLE key) {(void)key;}
+/* B23: Wom1B23Counters has its own test (test_b23_receipts). */
+static void AdmissionPublishB23CountersWindows(ADMISSION_PLATFORM_RUNTIME *r, int refusal) {(void)r;(void)refusal;}
 @@PUBLISH@@
 '''
 

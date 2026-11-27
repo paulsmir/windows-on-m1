@@ -28,6 +28,7 @@
 #include "apple_agx_fw_rx_receipt.h"
 #include "apple_agx_ta_core_mask.h"
 #include "apple_agx_render_template_vm_slot.h"
+#include "render_b23_receipt.h"
 
 #define ADMISSION_PLATFORM_TAG 'pRGA'
 /* rc81: processor indexes with a known efficiency class (J313: 8). */
@@ -343,6 +344,9 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_GPU_FAULT_MAPPING GpuFaultMapping;
   ADMISSION_GPU_FAULT_MAPPING GpuFaultMappingLast;
   BOOLEAN GpuFaultUnpublished;
+  /* B23: the last Wom1B23Counters written, and when a refusal last wrote. */
+  ADMISSION_B23_COUNTERS PublishedB23;
+  ULONGLONG B23RefusalPublishMs;
   BOOLEAN ReadFaultInfo;
   /* rc77: Wom1GpuFaultRecoverChannel / Wom1GpuFaultControlRead switches and
    * the Wom1GpuFaultPostResume receipt of the last reset quiescence wait. */
@@ -4206,6 +4210,14 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
   }
   KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* B23: the VM slot this job's firmware commands named (its lease). */
+  if (adapter->BackendImage.BoundFence == Fence &&
+      adapter->BackendImage.JobVmSlot != 0u) {
+    Event->JobVmSlot = adapter->BackendImage.JobVmSlot;
+    Event->Flags |= ADMISSION_GPU_FAULT_JOB_SLOT_KNOWN;
+  }
+#endif
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   {
     const ADMISSION_JOB_TIMING_SLOT *slot;
     KeAcquireSpinLock(&Runtime->JobTimingLock, &oldIrql);
@@ -4551,6 +4563,8 @@ static ULONG AdmissionPrepareFailureLine(const ADMISSION_PLATFORM_RUNTIME *runti
 }
 
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+static VOID AdmissionPublishB23CountersWindows(
+    ADMISSION_PLATFORM_RUNTIME *runtime, BOOLEAN refusal);
 /* B23 (U1): every G3 builder names the VM slot BeginJob leased for the
  * bound job. Without a lease there is no safe slot (slot 1 may hold another
  * process's translation, or none): the build fails closed. Receipt: the
@@ -4564,6 +4578,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionJobSlotWindows(
   runtime->Depth2BuildStep = ADMISSION_KICK_BUILD_NO_JOB_SLOT;
   InterlockedIncrement(&runtime->Adapter->G3JobSlotRefusals);
   InterlockedExchange(&runtime->Adapter->G3JobSlotRefusalFence, (LONG)fence);
+  AdmissionPublishB23CountersWindows(runtime, TRUE);
   return APPLE_AGX_BACKEND_FALSE;
 }
 #endif
@@ -6625,6 +6640,48 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeSlotChanged(
     KeSetEvent(&runtime->SlotEvent, IO_NO_INCREMENT, FALSE);
 }
 
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* B23 production receipt Wom1B23Counters (render_b23_receipt.h). PASSIVE
+ * only; written when a counter changed. A refusal writes at most once a
+ * second; the firmware-recovery publisher writes whatever remains. */
+static VOID AdmissionPublishB23CountersWindows(
+    ADMISSION_PLATFORM_RUNTIME *runtime, BOOLEAN refusal) {
+  ADMISSION_CONTEXT *adapter = runtime->Adapter;
+  const ADMISSION_G3_STATE *state;
+  ADMISSION_B23_COUNTERS counters;
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONGLONG now;
+  if (KeGetCurrentIrql() != PASSIVE_LEVEL || adapter == NULL ||
+      adapter->GpuvaG3State == NULL)
+    return;
+  state = (const ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  AdmissionB23CountersFill(&counters,
+      (ULONG)InterlockedCompareExchange(&adapter->G3JobSlotRefusals, 0, 0),
+      (ULONG)InterlockedCompareExchange(&adapter->G3JobSlotRefusalFence, 0, 0),
+      *(const volatile ULONGLONG *)&state->ListRestoreChecks,
+      *(const volatile ULONGLONG *)&state->ListRestoredWords,
+      *(const volatile ULONG *)&state->ListRestoreLastFence);
+  if (RtlCompareMemory(&counters, &runtime->PublishedB23, sizeof(counters)) ==
+      sizeof(counters))
+    return;
+  now = AdmissionPlatformNowMs();
+  if (refusal && runtime->B23RefusalPublishMs != 0ULL &&
+      now - runtime->B23RefusalPublishMs < 1000ULL)
+    return;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key)))
+    return;
+  RtlInitUnicodeString(&name, L"Wom1B23Counters");
+  if (NT_SUCCESS(ZwSetValueKey(key, &name, 0u, REG_BINARY, &counters,
+          sizeof(counters)))) {
+    runtime->PublishedB23 = counters;
+    if (refusal) runtime->B23RefusalPublishMs = now;
+  }
+  ZwClose(key);
+}
+#endif
+
 /* PASSIVE_LEVEL, after a worker or a reset polled the provider. EXP1075
  * receipt: {recoveries, last event kind, last fence}; G4-recovery adds {last
  * and max submit-to-recovery ms, jobs past the KMD deadline, longest job ms,
@@ -6640,6 +6697,9 @@ static VOID AdmissionPublishFirmwareRecovery(
   UNICODE_STRING name;
   ULONG value[8];
   ADMISSION_GPU_FAULT_RECEIPT receipt;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  AdmissionPublishB23CountersWindows(runtime, FALSE);
+#endif
   if (!recovery && !fault)
     return;
   runtime->FirmwareRecoveryUnpublished = FALSE;

@@ -83,7 +83,8 @@ RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
 EVENT_KINDS = {0: 'fault', 1: 'flag', 4: 'timeout'}
-EVENT_FLAGS = (('resumed', 1), ('info_read', 2), ('info_valid', 4), ('job_known', 8))
+EVENT_FLAGS = (('resumed', 1), ('info_read', 2), ('info_valid', 4), ('job_known', 8),
+               ('job_slot_known', 16))
 FAULT_REASONS = ('unmapped', 'af_fault', 'write_only', 'read_only', 'no_access')
 UNIT_LOW = ('DCMP', 'UL1C', 'CMP', 'GSL1', 'IAP', 'VCE', 'TE', 'RAS', 'VDM', 'PPP',
             'IPF', 'IPF_CPF', 'VF', 'VF_CPF', 'ZLS')
@@ -187,11 +188,11 @@ def decode_fault_info(value):
 
 
 def decode_event(data, offset):
-    (sequence, kind, fence, pid, ms, halt_count, flags, _reserved,
+    (sequence, kind, fence, pid, ms, halt_count, flags, job_vm_slot,
      context, info) = EVENT.unpack_from(data, offset)
     if sequence == 0:
         return None
-    if flags & ~0xf:
+    if flags & ~0x1f:
         raise ValueError('unknown event flags')
     return {
         'sequence': sequence,
@@ -200,6 +201,8 @@ def decode_event(data, offset):
         'submit_to_event_ms': ms, 'halt_count': halt_count,
         'flags': [name for name, bit in EVENT_FLAGS if flags & bit],
         'context': f'{context:#x}',
+        # B23: the VM slot the job's commands named (job_slot_known).
+        'job_vm_slot': job_vm_slot if flags & 0x10 else None,
         'fault_info': decode_fault_info(info),
     }
 

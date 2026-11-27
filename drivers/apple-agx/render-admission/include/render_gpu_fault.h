@@ -17,6 +17,7 @@
 #define ADMISSION_GPU_FAULT_INFO_READ 2u   /* FaultInfo holds the register */
 #define ADMISSION_GPU_FAULT_INFO_VALID 4u  /* FAULT_INFO bit 0 (Asahi regs.rs) */
 #define ADMISSION_GPU_FAULT_JOB_KNOWN 8u   /* the event's fence owned the slot */
+#define ADMISSION_GPU_FAULT_JOB_SLOT_KNOWN 16u /* B23: JobVmSlot is valid */
 
 typedef struct _ADMISSION_GPU_FAULT_EVENT {
   unsigned int Sequence;        /* 1-based event number of this boot */
@@ -26,7 +27,8 @@ typedef struct _ADMISSION_GPU_FAULT_EVENT {
   unsigned int SubmitToEventMs; /* job kick to event */
   unsigned int HaltCount;       /* firmware status halt_count (+0x10) */
   unsigned int Flags;           /* ADMISSION_GPU_FAULT_* */
-  unsigned int Reserved;
+  unsigned int JobVmSlot;       /* B23: VM slot the job's commands named
+                                   (with JOB_SLOT_KNOWN; was Reserved 0) */
   unsigned long long ContextToken; /* ADMISSION_RENDER_CONTEXT of the job */
   unsigned long long FaultInfo;    /* raw FAULT_INFO or ..._NOT_READ */
 } ADMISSION_GPU_FAULT_EVENT;
