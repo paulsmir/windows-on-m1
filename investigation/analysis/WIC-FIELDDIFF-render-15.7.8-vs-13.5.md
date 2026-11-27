@@ -129,3 +129,21 @@ Target: the ~0.9 ms render residual in GM HD, 0.37 ms of it TA (ROW1-REPORT-2 se
   - Offline gate: depth buffer bytes of the 4096² pass identical with the switch on and off; the output gate comes before any timing.
 - **Conformance items without a performance price:** C2 (per-pass tpc_size from the Asahi formula), C3 (0x1c), C5 (0 on G13), counter increment. Each is cheap and can carry a later package as its own variable, not as a performance lever.
 - C4 stays the existing B8 candidate.
+
+## Correction 2026-11-27 (C1 withdrawn before any build; the table above is kept as written)
+- Primary source missed in the first pass: mesa `src/asahi/genxml/agx_pack_header.h`.
+  - `__gen_to_groups()` cannot represent zero ("Zero is not representable, clamp to minimum": 0 -> 1 group).
+  - `__gen_from_groups()` decodes a field value of 0 as the maximum: `group_size * (1 << length)`.
+  - mesa's own precompiled launch says `texture_state_register_count = 8 /* same encoding as 0 */`.
+- So our 0x1012 / 0xffff1012 (uniform 1, texture 1, preshader 1 group) is mesa's encoding of "none or a few":
+  - `agx_build_bg_eot` (gallium agx_state.c 3053-3245) packs nr_tex = 0 and no preshader for a batch without colour attachments, and the packer turns each 0 into 1 group.
+  - Apple's 0x2 leaves those fields 0. Under the genxml reading that is the maximum, not none; what the hardware does with 0 is not documented.
+- The C1 mechanism ("ours loads 8 texture states and runs a 16-register preshader per tile that Apple does not") is therefore not supported by the evidence.
+  - Both sides launch a per-tile background and end-of-tile program on the 4096² pass (Apple's addresses are non-zero too).
+  - The remaining field differences are encodings: the upper 16 bits 0xffff on our background spec, mesa `cfg.unknown = 0xFFFF` for non-store programs, and the 0 vs 1 group fields.
+- **C1 revised price: about 0 (I).** Not a lever and not a hardware experiment.
+  - What could still differ is program content, not counts. Offline check before any change: disassemble our depth-only background / end-of-tile programs (expected: no tile-buffer work, a stop).
+  - A program that does real work there would reopen C1 with a measured instruction count.
+- **First hardware test after this correction:** none from this diff on performance grounds.
+  - C4 (core_mask, package already built) is the only remaining (c) item whose price is not bounded at ~0.
+  - The conformance set (C2, C3, C5, C6) stays a conformance item.
