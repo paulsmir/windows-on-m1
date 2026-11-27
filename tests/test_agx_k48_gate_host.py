@@ -121,6 +121,17 @@ class GateHost(unittest.TestCase):
         out, rec = run(exe, d, "gm3015")
         self.assertEqual((rec[0][1], rec[0][5], rec[0][6]), ("00000003", "00000006", f"{1053:08x}"), out)
 
+    def test_steps_receipt_times_each_phase_from_a_staged_copy(self):
+        """EXP3022: held 4240 ms with ~4.04 s uninstrumented. The finish copies each set into a cached heap buffer and
+        writes / hashes from it; measure-d3d12-k48-gate-steps {map, copy, write, hash, free us, staged} times each step."""
+        d = self.d / "steps"; d.mkdir()
+        out, rec = run(self.exe, d, "gm3015")
+        steps = [l.split()[3:] for l in out.splitlines() if l.split()[:2] == ["RECEIPT", "measure-d3d12-k48-gate-steps"]]
+        self.assertEqual(len(steps), 1, out)
+        self.assertEqual(len(steps[0]), 6)
+        self.assertEqual(steps[0][5], "00000001")       # staged
+        self.assertEqual(self.verdict(d)[0], "PASS_SORTED")
+
     def test_deferred_write_when_the_synchronised_read_fails(self):
         d = self.d / "noread"; d.mkdir()
         out, rec = run(self.exe, d, "gm3015", "noread")

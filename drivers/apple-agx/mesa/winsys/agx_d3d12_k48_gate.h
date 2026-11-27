@@ -56,6 +56,7 @@ struct AgxK48Gate {
   UINT State, Count, Tag;
   unsigned long long Total;
   LARGE_INTEGER Alloc;
+  UINT MapUs; /* the synchronised read that waits for the gate's batch (EXP3022: phase timing) */
   struct AgxK48GateRegion R[AGX_K48_GATE_REGIONS];
   char Dir[MAX_PATH];
 };
@@ -278,7 +279,13 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   const AgxK48GateRegion *last = NULL;
   for (UINT i = 0; i < g->Count; ++i)
     if (g->R[i].Kind == 0u) last = &g->R[i];
-  if (last && SUCCEEDED(AgxD3d12OwnerReadBuffer(owner, &last->Set[2], 0ull, 4u, &probe))) k48_gate_finish(owner, g);
+  LARGE_INTEGER m0 = {}, m1 = {}, mf = {};
+  QueryPerformanceCounter(&m0);
+  const bool read = last && SUCCEEDED(AgxD3d12OwnerReadBuffer(owner, &last->Set[2], 0ull, 4u, &probe));
+  QueryPerformanceCounter(&m1);
+  QueryPerformanceFrequency(&mf);
+  g->MapUs = mf.QuadPart ? static_cast<UINT>((m1.QuadPart - m0.QuadPart) * 1000000 / mf.QuadPart) : 0u;
+  if (read) k48_gate_finish(owner, g);
   return hr;
 }
 
@@ -294,6 +301,19 @@ static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
       if (g->R[i].Set[s].Resource &&
           AgxWin32AsahiResourceBusy(owner->Context, static_cast<struct pipe_resource *>(g->R[i].Set[s].Resource)))
         return;
+  /* EXP3022 (held 4240 ms, ~4.04 s of uninstrumented CPU time): copy each set once into a cached heap buffer and
+   * write / hash from it instead of reading the readback mapping byte by byte; time every step
+   * (measure-d3d12-k48-gate-steps {map, copy, write, hash, free in us, staged 1|0}). */
+  LARGE_INTEGER qf = {}, q0 = {}, q1 = {};
+  QueryPerformanceFrequency(&qf);
+  auto us = [&](const LARGE_INTEGER &a, const LARGE_INTEGER &b) {
+    return qf.QuadPart ? static_cast<UINT>((b.QuadPart - a.QuadPart) * 1000000 / qf.QuadPart) : 0u;
+  };
+  UINT copy_us = 0u, write_us = 0u, hash_us = 0u, free_us = 0u;
+  unsigned long long biggest = 0ull;
+  for (UINT i = 0; i < g->Count; ++i)
+    if (g->R[i].Bytes > biggest) biggest = g->R[i].Bytes;
+  unsigned char *staging = biggest ? static_cast<unsigned char *>(HeapAlloc(GetProcessHeap(), 0, biggest)) : NULL;
   char path[MAX_PATH + 16];
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\k48gate.bin", g->Dir);
   HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -308,19 +328,38 @@ static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
     ok = k48_gate_write(f, rh, sizeof(rh));
     for (UINT s = 0; ok && s < r.Sets; ++s) {
       const void *data = r.Root ? r.Root : r.Set[s].Cpu;
+      if (staging && !r.Root) {
+        QueryPerformanceCounter(&q0);
+        memcpy(staging, data, static_cast<size_t>(r.Bytes));
+        QueryPerformanceCounter(&q1);
+        copy_us += us(q0, q1);
+        data = staging;
+      }
+      QueryPerformanceCounter(&q0);
       ok = k48_gate_write(f, data, r.Bytes);
+      QueryPerformanceCounter(&q1);
+      write_us += us(q0, q1);
       if (r.Kind == 0u && s >= 1u) {
+        QueryPerformanceCounter(&q0);
         const unsigned char *p = static_cast<const unsigned char *>(data);
         UINT &h = s == 1u ? fnv_b : fnv_c;
         for (unsigned long long k = 0; k < r.Bytes; ++k) h = (h ^ p[k]) * 16777619u;
+        QueryPerformanceCounter(&q1);
+        hash_us += us(q0, q1);
       }
     }
   }
   if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+  if (staging) HeapFree(GetProcessHeap(), 0, staging);
+  QueryPerformanceCounter(&q0);
   k48_gate_free(owner, g);
+  QueryPerformanceCounter(&q1);
+  free_us = us(q0, q1);
   g->State = ok ? 2u : 4u;
   k48_gate_receipt(g->State, g, fnv_b, fnv_c);
   k48_gate_mem(2u, g, k48_avail_mb());
+  const UINT steps[6] = {g->MapUs, copy_us, write_us, hash_us, free_us, staging ? 1u : 0u};
+  AdmissionUmdDiagnostic("measure-d3d12-k48-gate-steps", S_OK, steps, 6);
 }
 
 extern "C" void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *owner) {
