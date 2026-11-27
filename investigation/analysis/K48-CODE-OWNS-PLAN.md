@@ -198,3 +198,13 @@ targets in decimal, and I read them as hex.
 - Each measured D is an upper bound for what a compiler can reach on our input, because the algorithm is the same.
 - The compiler work items come from the M1..M3 "mutation" variants: one of our forms inserted into Apple's binary per
   switch. They price each form instead of inferring it from static counts.
+
+## Correction 2026-11-27 (after EXP3023): load shift count
+- **Wrong claim.** The K48MUT preregistration (KIT-K48MUT-8729d2a8e/BEFORE-K48MUT.txt) said "our 69 loads all use lsl 0". It is wrong. The `#0x0` in Mesa's AGX IR print is the generic I->imm field (agx_print.c:195), not the load shift.
+- **Actual counts (applegpu disassembly).**
+  - Our production k48: 69 device_load, of which 40 have lsl 2, 1 has lsl 1 and 28 have none.
+  - Apple m208: 72 loads, 65 with lsl 2.
+- **What still holds.** EXP3023's M2 result (+0.094 ms for a separate dependent shift in front of 30 of Apple's loads) prices that op in Apple's code.
+- **What does not carry over.** It is not the size of the same defect in ours: our k48 has 6 pure-shift sites of that form, 1 of them in the loop.
+- **Static estimate of the fix.** The address-fusing fix (fold `amul(ishl(x,b),c)` in our D3D lowering, optional peel) removes 6-19 address ops in k48, a static estimate of 0.02-0.06 ms.
+- **Larger static difference, still to be priced.** The loop has 38 register-to-register movs in ours vs 4 in Apple's, plus Apple's shared 64-bit row base in GPRs. Diagnosis evidence is in the GPU-line scratchpad m2diag/.
