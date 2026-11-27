@@ -164,6 +164,7 @@ def gm_jobs(lines):
     if len(presents) < 2:
         raise ValueError("fewer than two presents")
     out, missing = [], 0
+    ends = sorted((s[1], j["end_q"]) for j, s in zip(jobs, subs))
     for j, s in zip(jobs, subs):
         if j.get("exact") is not None:
             start = j["end_q"] - j["exact"] * hz / 1e3
@@ -176,7 +177,34 @@ def gm_jobs(lines):
     out.sort(key=lambda t: t[0])
     gaps = sorted(b - a for a, b in zip(presents, presents[1:]))
     frame_ms = gaps[len(gaps) // 2] * 1e3 / hz   # median present interval (the loading phase is not a frame)
-    return hz, out, frame_ms, {"jobs": len(jobs), "mapped": len(out) - missing, "unmapped": missing, "va_match": match}
+    return hz, out, frame_ms, {"jobs": len(jobs), "mapped": len(out) - missing, "unmapped": missing, "va_match": match,
+                               "ends": ends, "frames": len(presents) - 1}
+
+
+def idle(rows, ends, hz, frames, frame_ms):
+    """C2_IDLE (architect 2026-11-27: the price that matters is the frame-rate change, not the sum of waits): for each
+    pending Execute, the GPU backlog at its issue = (latest mapped GPU end of the jobs submitted before it) - issue; had
+    the Execute been held for its wait, the GPU would idle max(0, wait - backlog). Static estimate on today's submission
+    timeline; the steady-state frame-rate change needs a C2 prototype behind a switch. Returns (n, idle p50, backlog p50,
+    share with idle, mean idle ms per frame, share of the frame)."""
+    keys = [a for a, _ in ends]
+    runmax, m = [], 0
+    for _, e in ends:
+        m = max(m, e)
+        runmax.append(m)
+    idl, back = [], []
+    for r in rows:
+        if r["pending"] != 1 or r["wait"] in CODES:
+            continue
+        k = bisect.bisect_left(keys, r["qpc"]) - 1
+        b = (runmax[k] - r["qpc"]) * 1e3 / hz if k >= 0 else 0.0
+        back.append(b)
+        idl.append(max(0.0, r["wait"] / 1e3 - b))
+    if not idl or not frames:
+        return None
+    per_frame = sum(idl) / frames
+    return (len(idl), pct(idl, 0.5), pct(back, 0.5), sum(1 for x in idl if x > 0) / len(idl), per_frame,
+            per_frame / frame_ms)
 
 
 def main(argv=None):
@@ -193,7 +221,14 @@ def main(argv=None):
                   f"va_match {facts['va_match']:.4f} frame {frame_ms:.3f} ms")
         except ValueError as e:
             print(f"INGRESS_JOBS none ({e})")
-    summary(receipts(lines), hz, jobs, frame_ms=frame_ms)
+    rows = receipts(lines)
+    summary(rows, hz, jobs, frame_ms=frame_ms)
+    if jobs is not None:
+        r = idle(rows, facts["ends"], hz, facts["frames"], frame_ms)
+        if r:
+            print(f"C2_IDLE n {r[0]} idle_p50 {r[1]:.3f} ms backlog_p50 {r[2]:.3f} ms share_idle {r[3]:.3f} "
+                  f"mean {r[4]:.3f} ms/frame share {r[5]:.4f} (static: GPU idle if each pending Execute were held for its "
+                  f"wait on today's timeline; the fps change needs a C2 prototype)")
     return 0
 
 

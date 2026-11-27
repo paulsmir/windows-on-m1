@@ -160,5 +160,26 @@ class PriceClocks(unittest.TestCase):
         self.assertIn('pending Executes skipped for an unmapped first job 1', o)
 
 
+class Exp3027Shape(unittest.TestCase):
+    """EXP3027 (C84R, GM 55.9 fps): a 40-present slice of the real gm3027ir UMD log (receipts only; jobs selected with their
+    own UMD submits by the full-log order/VA pairing). The first tool printed C2_PRICE 183616.765 ms/frame, frame 17695.783 ms
+    on this slice (333075 ms/frame on the whole log): sane magnitudes are required - frame 15-25 ms, price below one frame,
+    VA pairing 1.0, idle estimate below one frame."""
+    def test_slice_magnitudes(self):
+        tools = pathlib.Path(__file__).resolve().parents[1] / 'tools'
+        fx = pathlib.Path(__file__).resolve().parent / 'fixtures_exp3027_ingress_slice.log'
+        r = subprocess.run([sys.executable, str(tools / 'agx_ingress_exec.py'), str(fx), '--jobs'], capture_output=True, text=True)
+        o = r.stdout
+        m = re.search(r'C2_PRICE frames (\d+) mean ([0-9.]+) ms/frame share ([0-9.]+) \(frame ([0-9.]+) ms', o)
+        self.assertIsNotNone(m, o)
+        frames, mean, share, frame = int(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
+        self.assertTrue(15.0 <= frame <= 25.0, o)
+        self.assertTrue(0.0 < mean < frame and 0.0 < share < 1.0, o)
+        self.assertIn('va_match 1.0000', o)
+        i = re.search(r'C2_IDLE n \d+ .* mean ([0-9.]+) ms/frame', o)
+        self.assertIsNotNone(i, o)
+        self.assertTrue(0.0 <= float(i.group(1)) < frame, o)   # the slice starts without the earlier backlog: no tighter bound
+
+
 if __name__ == '__main__':
     unittest.main()
