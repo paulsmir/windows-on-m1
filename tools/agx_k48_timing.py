@@ -138,6 +138,54 @@ def verdict(off1, off2, on1, on2, gap=0.209, out=sys.stdout, n_boot=2000):
     return v, share
 
 
+def verdict_arms(off, variants, gap=0.189, out=sys.stdout, n_boot=2000, own=0.05, contrib=0.02):
+    """Mutation series (architect 2026-11-27): off = [off1, off2] job-time lists, variants = {name: list}. Each variant's
+    dT = median(variant) - median(off pooled), CI = 95 % bootstrap; class OWNS >= own ms, CONTRIBUTES >= contrib, NONE
+    below (a mutation slows Apple's binary toward ours, so dT > 0 is the expected sign). INVALID per variant on < 500 jobs
+    or CI wider than 0.02; the whole series INVALID on < 500 off jobs or off drift > 0.02. Returns {name: (class, dT)}."""
+    pooled = off[0] + off[1]
+    med = lambda v: st.median(v) if v else None
+    print("K48_MUT off1 n %d median %s off2 n %d median %s" % (len(off[0]), "%.4f" % med(off[0]) if off[0] else "-",
+          len(off[1]), "%.4f" % med(off[1]) if off[1] else "-"), file=out)
+    if len(off[0]) < 500 or len(off[1]) < 500:
+        print("K48_MUT_SERIES INVALID (off arms < 500 jobs)", file=out)
+        return {k: ("INVALID", None) for k in variants}
+    drift = abs(med(off[0]) - med(off[1]))
+    if drift > 0.02:
+        print(f"K48_MUT_SERIES INVALID (off drift {drift:.4f} > 0.02 ms)", file=out)
+        return {k: ("INVALID", None) for k in variants}
+    rng = random.Random(48)
+    res = {}
+    for name, v in variants.items():
+        if len(v) < 500:
+            print(f"K48_MUT {name} n {len(v)} INVALID (< 500 jobs)", file=out)
+            res[name] = ("INVALID", None)
+            continue
+        d = med(v) - med(pooled)
+        boots = sorted(st.median(rng.choices(v, k=len(v))) - st.median(rng.choices(pooled, k=len(pooled)))
+                       for _ in range(n_boot))
+        lo, hi = boots[int(0.025 * n_boot)], boots[int(0.975 * n_boot) - 1]
+        if hi - lo > 0.02:
+            cls = "INVALID"
+        else:
+            cls = "OWNS" if d >= own else "CONTRIBUTES" if d >= contrib else "NONE"
+        print(f"K48_MUT {name} n {len(v)} median {med(v):.4f} dT {d:.4f} ms CI [{lo:.4f}, {hi:.4f}] share {d / gap:.3f} "
+              f"class {cls}", file=out)
+        res[name] = (cls, d)
+    named = [res[k][1] for k in ("M1", "M2", "M3") if k in res and res[k][1] is not None]
+    if len(named) == 3:
+        tot = sum(named)
+        print(f"K48_MUT_SUM M1+M2+M3 {tot:.4f} ms = {tot / gap:.3f} of {gap} -> "
+              f"{'EXPLAINED' if tot >= 0.6 * gap else 'RESIDUAL (next set from the preregistered list)'}", file=out)
+        if "M_all" in res and res["M_all"][1] is not None:
+            print(f"K48_MUT_INTERACTION M_all {res['M_all'][1]:.4f} vs sum {tot:.4f} (difference "
+                  f"{res['M_all'][1] - tot:+.4f})", file=out)
+    if "M4a" in res and "M4b" in res and res["M4a"][1] is not None and res["M4b"][1]:
+        print(f"K48_MUT_ITER M4a/M4b = {res['M4a'][1] / res['M4b'][1]:.2f} (mean loop iterations per thread, proxy)",
+              file=out)
+    return res
+
+
 def load_arm(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0):
     import agx_gpu_frame_breakdown as B
     with open(path, errors="ignore") as fh:
@@ -168,12 +216,25 @@ def load_arm(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--off", nargs=2, required=True)
-    ap.add_argument("--on", nargs=2, required=True)
+    ap.add_argument("--on", nargs=2)
+    ap.add_argument("--variant", action="append", default=[], metavar="NAME=LOG",
+                    help="mutation series: one arm per variant (the series verdict replaces the on/off verdict)")
+    ap.add_argument("--gap", type=float, default=0.209)
     ap.add_argument("--tag", default="97efffb3")
     ap.add_argument("--next", default="b1db88bf")
-    ap.add_argument("--gap", type=float, default=0.209)
     a = ap.parse_args(argv)
     tag, nxt = int(a.tag, 16), int(a.next, 16)
+    if a.variant:
+        try:
+            off = [load_arm(p, tag, nxt) for p in a.off]
+            var = {kv.split("=", 1)[0]: load_arm(kv.split("=", 1)[1], tag, nxt) for kv in a.variant}
+        except (OSError, ValueError) as e:
+            print(f"K48_MUT_SERIES INVALID (arm log unusable: {e})")
+            return 1
+        res = verdict_arms(off, var, a.gap)
+        return 0 if all(c != "INVALID" for c, _ in res.values()) else 1
+    if not a.on:
+        ap.error("--on is required without --variant")
     try:
         arms = [load_arm(p, tag, nxt) for p in (a.off[0], a.off[1], a.on[0], a.on[1])]
     except (OSError, ValueError) as e:

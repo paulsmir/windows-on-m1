@@ -100,5 +100,36 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.v(*wide)[0], "INVALID")
 
 
+class MutationSeries(unittest.TestCase):
+    """Architect 2026-11-27: each mutation of Apple's binary is priced against the pooled off arms; OWNS >= 0.05 ms,
+    CONTRIBUTES 0.02-0.05, NONE below; residual rule M1+M2+M3 < 0.6 x 0.189; M_all interaction; M4a/M4b iterations."""
+    def v(self, off, var):
+        return t.verdict_arms(off, var, 0.189, out=io.StringIO(), n_boot=300)
+
+    def test_classes_and_sum(self):
+        off = [arm(0.541, seed=1), arm(0.541, seed=2)]
+        r = self.v(off, {"M1": arm(0.546, seed=3), "M2": arm(0.571, seed=4), "M3": arm(0.611, seed=5),
+                         "M_all": arm(0.651, seed=6), "M4a": arm(0.600, seed=7), "M4b": arm(0.551, seed=8)})
+        self.assertEqual(r["M1"][0], "NONE")
+        self.assertEqual(r["M2"][0], "CONTRIBUTES")
+        self.assertEqual(r["M3"][0], "OWNS")
+        out = io.StringIO()
+        t.verdict_arms(off, {"M1": arm(0.546, seed=3), "M2": arm(0.571, seed=4), "M3": arm(0.631, seed=5),
+                             "M4a": arm(0.600, seed=7), "M4b": arm(0.551, seed=8)}, 0.189, out=out, n_boot=300)
+        self.assertIn("-> EXPLAINED", out.getvalue())
+        self.assertRegex(out.getvalue(), r"K48_MUT_ITER M4a/M4b = [56]\.\d\d")
+
+    def test_residual_and_invalid(self):
+        off = [arm(0.541, seed=1), arm(0.541, seed=2)]
+        out = io.StringIO()
+        t.verdict_arms(off, {"M1": arm(0.546, seed=3), "M2": arm(0.546, seed=4), "M3": arm(0.546, seed=5)}, 0.189,
+                       out=out, n_boot=300)
+        self.assertIn("RESIDUAL", out.getvalue())
+        r = self.v([arm(0.541, seed=1), arm(0.571, seed=2)], {"M1": arm(0.55, seed=3)})
+        self.assertEqual(r["M1"][0], "INVALID")
+        r = self.v(off, {"M1": arm(0.55, n=100, seed=3)})
+        self.assertEqual(r["M1"][0], "INVALID")
+
+
 if __name__ == "__main__":
     unittest.main()
