@@ -168,16 +168,26 @@ def item_view(hdr, grp):
     ptrs = pointers(wi["data"]) if wi else set()
     for s in subs:
         ptrs |= pointers(s["data"])
-    ms = None
-    for s in subs:
-        ms = microseq_ops(s["data"])
-        if ms:
-            break
-    if ms is None and wi:
-        ms = microseq_ops(wi["data"])
+    # EXP2992: only pointees can be microsequences (a work item's own bytes may embed an unrelated compute sidecar
+    # microsequence, the TA-ring barrier); scan each pointee at full length (the KMD captures them up to 0x800)
+    seqs = [m for m in (microseq_ops(s["data"], limit=len(s["data"])) for s in subs) if m]
     vals = {w for w in words(wi["data"]) if w and not kva(w)} if wi else set()
-    return {"t_us": grp[0]["t_us"], "msg": msg, "wi_va": wi["va"] if wi else None, "ptrs": ptrs, "microseq": ms,
-            "values": vals}
+    return {"t_us": grp[0]["t_us"], "msg": msg, "wi_va": wi["va"] if wi else None, "ptrs": ptrs, "microseqs": seqs,
+            "microseq": seqs[0] if seqs else None, "values": vals}
+
+
+ROLE_PAIR = {"TA": "Vertex", "3D": "Fragment", "CL": "Compute"}
+
+
+def role_microseq(view, role):
+    """The item's microsequence of its own pipe: TA a StartVertex..FinalizeVertex pair, 3D StartFragment..
+    FinalizeFragment, CL StartCompute..FinalizeCompute (EXP2987: a compute sequence must not count as render)."""
+    kind = ROLE_PAIR.get(role)
+    for seq in view["microseqs"]:
+        names = [n for _, n in seq]
+        if kind and "Start" + kind in names and "Finalize" + kind in names[names.index("Start" + kind) + 1:]:
+            return seq
+    return None
 
 
 def frames(kk, kick=0x08, period=None):
@@ -263,8 +273,9 @@ def analyse(hdr, recs):
     ms = collections.Counter()
     ms_frames = collections.defaultdict(set)   # (position, role) -> frame ids whose item carries a microsequence
     for k, v in views.items():
-        if v["microseq"]:
-            ms[(pos.get(k, "?"), rl[k[0]]["role"], tuple(n for _, n in v["microseq"]))] += 1
+        seq = role_microseq(v, rl[k[0]]["role"])
+        if seq:
+            ms[(pos.get(k, "?"), rl[k[0]]["role"], tuple(n for _, n in seq))] += 1
             f = fid.get(k)
             if f is None and k in pos:   # a 3D item takes its TA partner's frame
                 f = next((fid.get(ta) for ta, b, _ in pairs if b == k), None)

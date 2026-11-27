@@ -33,12 +33,25 @@ def microseq(start, fin):
     return struct.pack("<8I", 0x101, start, 0, 0, fin, 0x40000018, 0, 0) + bytes(0x1e0)
 
 
+def long_microseq(start, fin):
+    """EXP2992 shape: a render microsequence whose Finalize lies past 0x200 (the KMD captures pointees up to 0x800)."""
+    return struct.pack("<2I", 0x101, start) + bytes(0x3f8) + struct.pack("<2I", fin, 0x40000018) + bytes(0x3f8)
+
+
+def ms_blob(mode, start, fin):
+    if mode == "compute":   # EXP2987: the TA-ring barrier's compute sequence must not count as render
+        return microseq(0x29, 0x2a)
+    if mode == "long":
+        return long_microseq(start, fin)
+    return microseq(start, fin)
+
+
 def work_item(shared, config, own):
     body = struct.pack("<4Q", *shared) + struct.pack("<Q", own) + struct.pack(f"<{len(config)}I", *config)
     return body + bytes(0x200 - len(body))
 
 
-def capture(frames=3, r5_config=0xfe, with_ms=True, with_cl=False):
+def capture(frames=3, r5_config=0xfe, with_ms=True, with_cl=False, ms_mode="sub"):
     """frames of 5 TA kicks (R1 R3 R5 R7 e17) with CL kicks between; TA ring 7, 3D ring 8, CL ring 9 (pipe types 0/1/2)."""
     out, kseq, item, t = [], [], 0, 1000
     for f in range(frames):
@@ -53,16 +66,18 @@ def capture(frames=3, r5_config=0xfe, with_ms=True, with_cl=False):
             shared = [KV + 0x10000 * (f * 5 + o) + 0x40 * j for j in range(4)]
             cfg = [0x1234, r5_config if o == 2 else 0xff, 0x8000 + o]
             ta = work_item(shared, cfg, KV + 0x900000 + item * 0x40)
+            if with_ms and ms_mode == "wi":   # inside the work item only: not a pointee
+                ta = ta[:0x100] + microseq(0x22, 0x23)[:0x100]
             out.append(rec("MSG", 7, item, t + 10, KV, msg(KV + 0x10000, 0, 14, item * 3)))
             out.append(rec("WI", 7, item, t + 10, KV + 0x200000 + item * 0x1000, ta))
-            if with_ms:
-                out.append(rec("SUB", 7, item, t + 10, KV + 0x300000 + item * 0x200, microseq(0x22, 0x23)))
+            if with_ms and ms_mode != "wi":
+                out.append(rec("SUB", 7, item, t + 10, KV + 0x300000 + item * 0x200, ms_blob(ms_mode, 0x22, 0x23)))
             item += 1
             d3 = work_item(shared, cfg + [0x4242], KV + 0xa00000 + item * 0x40)
             out.append(rec("MSG", 8, item, t + 40, KV, msg(KV + 0x12cc0, 1, 15, item * 3)))
             out.append(rec("WI", 8, item, t + 40, KV + 0x200000 + item * 0x1000, d3))
-            if with_ms:
-                out.append(rec("SUB", 8, item, t + 40, KV + 0x300000 + item * 0x200, microseq(0x24, 0x25)))
+            if with_ms and ms_mode != "wi":
+                out.append(rec("SUB", 8, item, t + 40, KV + 0x300000 + item * 0x200, ms_blob(ms_mode, 0x24, 0x25)))
             item += 1
             t += 300
         t += 10000   # frame gap > 4 ms
@@ -94,6 +109,17 @@ class Decode(unittest.TestCase):
         self.assertFalse(w.check(w.analyse(*w.read(capture(frames=34, with_ms=False))), out))
         self.assertIn("WIC_CHECK render_microseq R7 TA frames 0 (need >= 32) FAIL", out.getvalue())
         self.assertFalse(w.check(w.analyse(*w.read(capture(frames=3))), io.StringIO()))
+
+    def test_render_microseq_is_role_specific_and_full_length(self):
+        # EXP2987/2992: a compute sequence in the TA/3D items, or one inside the work item's own bytes, is not render
+        for mode in ("compute", "wi"):
+            out = io.StringIO()
+            self.assertFalse(w.check(w.analyse(*w.read(capture(frames=34, ms_mode=mode))), out), mode)
+            self.assertIn("WIC_CHECK render_microseq R5 TA frames 0", out.getvalue(), mode)
+        # a render sequence whose Finalize lies past 0x200 of a 0x800 pointee counts
+        out = io.StringIO()
+        self.assertTrue(w.check(w.analyse(*w.read(capture(frames=34, ms_mode="long"))), out), out.getvalue())
+        self.assertIn("WIC_CHECK render_microseq R7 3D frames 34", out.getvalue())
 
     def test_v15_message_fields(self):
         m = w.decode_msg_v15(msg(0xffffffa0c0510000, 1, 15, 0x1234))
