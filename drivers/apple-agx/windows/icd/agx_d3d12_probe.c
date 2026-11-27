@@ -10414,6 +10414,9 @@ int main(int argc, char **argv) {
         hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
         if (SUCCEEDED(hr) && desc.VendorId == 0x4c505041) {
             int failed;
+            /* EXP3024: name the adapter every step runs on in the first output line */
+            printf("AGX_D3D12_ADAPTER [%u \"%ls\" vendor=0x%04x device=0x%04x AGX] agx=1\n", i, desc.Description,
+                   desc.VendorId, desc.DeviceId);
             /* toolrun.ps1 passes its output file first: find "teardown <mode>" */
             for (int a = 1; a + 1 < argc; ++a)
                 if (!strcmp(argv[a], "teardown")) return teardown(adapter, argv[a + 1]);
@@ -10540,6 +10543,7 @@ int main(int argc, char **argv) {
         IDXGIAdapter1_Release(adapter);
         adapter = NULL;
     }
+    printf("AGX_D3D12_ADAPTER agx=0\n");
     puts("AGX adapter not found");
     IDXGIFactory1_Release(factory);
     return 2;

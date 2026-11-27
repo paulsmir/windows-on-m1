@@ -36,18 +36,48 @@
 #include "agx_d3d11_fl111_ps_tirrt.h"
 #include "dxbc_tir.h"
 
+/* EXP3024: STAGERB ran on the default (non-AGX) adapter of a guest where AGX was not bound and reported a ratio of about
+ * 1.0, which reads like "no defect". Every step targets our driver, so only the AGX adapter (VendorId 0x4c505041, as the
+ * D3D12 probe's RBBW) is ever used; adapter_banner() prints the adapter first and main refuses without it. */
+#define AGX_PROBE_VENDOR_ID 0x4c505041u
 static IDXGIAdapter1 *hardware_adapter(void) {
   IDXGIFactory1 *factory = NULL;
   IDXGIAdapter1 *adapter = NULL, *pick = NULL;
   if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) return NULL;
   for (UINT i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
     DXGI_ADAPTER_DESC1 d;
-    IDXGIAdapter1_GetDesc1(adapter, &d);
-    if (!pick && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) { pick = adapter; continue; }
+    if (!pick && SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &d)) && d.VendorId == AGX_PROBE_VENDOR_ID) {
+      pick = adapter;
+      continue;
+    }
     IDXGIAdapter1_Release(adapter);
   }
   IDXGIFactory1_Release(factory);
   return pick;
+}
+
+/* first output line: every adapter (description, vendor, device); returns 1 when the AGX adapter is present */
+static int adapter_banner(void) {
+  IDXGIFactory1 *factory = NULL;
+  IDXGIAdapter1 *adapter = NULL;
+  int agx = 0;
+  if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) {
+    puts("AGX_D3D11_ADAPTER none (CreateDXGIFactory1 failed)");
+    return 0;
+  }
+  printf("AGX_D3D11_ADAPTER");
+  for (UINT i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+    DXGI_ADAPTER_DESC1 d;
+    if (SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &d))) {
+      printf(" [%u \"%ls\" vendor=0x%04x device=0x%04x%s]", i, d.Description, d.VendorId, d.DeviceId,
+             d.VendorId == AGX_PROBE_VENDOR_ID ? " AGX" : "");
+      if (d.VendorId == AGX_PROBE_VENDOR_ID) agx = 1;
+    }
+    IDXGIAdapter1_Release(adapter);
+  }
+  printf(" agx=%d\n", agx);
+  IDXGIFactory1_Release(factory);
+  return agx;
 }
 
 /* The highest of 11_1, 11_0 the driver accepts. */
@@ -660,6 +690,10 @@ static const struct { const char *name; int (*step)(void); } named_steps[] = {
 
 int main(int argc, char **argv) {
   int failures = 0;
+  if (!adapter_banner()) { /* refuse exactly as the D3D12 probe's RBBW */
+    puts("AGX adapter not found");
+    return 2;
+  }
   for (int a = 1; a < argc; ++a) {
     if (strcmp(argv[a], "only")) continue;
     for (int b = a + 1; b < argc; ++b)
