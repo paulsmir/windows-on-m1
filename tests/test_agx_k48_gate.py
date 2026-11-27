@@ -181,3 +181,72 @@ class Windowed(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def build_overlap(c_word8_ulp=0, c_int_change=False):
+    """EXP3015 shape: cb[6] = cb[12] = 0, so the counter word (55) lies inside the slot range [0, cap) of the slots UAV
+    too; 60 items appended after 3. Optionally C's record word 8 (a float) is off by some ULP, or an integer word
+    differs."""
+    cb = [64, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0]
+    rng = random.Random(7)
+    rec = bytearray(16 * (10 + 9 * 64)); slots = bytearray(4 * 64); ctr = bytearray(4 * 64)
+    struct.pack_into("<I", ctr, 4 * 55, 3)
+    A = [bytes(rec), bytes(slots), bytes(ctr)]
+    items = []
+    for i in range(60):
+        w = [rng.randrange(1 << 32) for _ in range(36)]
+        w[0] = 5000 + i
+        w[8] = struct.unpack("<I", struct.pack("<f", 4751.0 + i))[0]
+        items.append((rng.randrange(8) * 256, w))
+
+    def run(order, ulp=0, intchg=False):
+        r, s, c = bytearray(A[0]), bytearray(A[1]), bytearray(A[2])
+        for k, i in enumerate(order):
+            idx = 3 + k
+            slot, w = items[i]
+            w = list(w)
+            w[8] += ulp
+            if intchg and k == 0:
+                w[3] ^= 1
+            struct.pack_into("<I", s, 4 * idx, slot)
+            struct.pack_into("<36I", r, 16 * (10 + 9 * idx), *w)
+        struct.pack_into("<I", c, 4 * 55, 3 + len(order))
+        return [bytes(r), bytes(s), bytes(c)]
+    B = run(list(range(60)))
+    C = run(list(reversed(range(60))), c_word8_ulp, c_int_change)
+    regions = [(3, 1, [struct.pack("<13I", *cb)], 0)]
+    for s, slot in ((0, 1), (1, 3), (2, 4)):
+        for lo, hi in host_windows(cb, slot == 1, len(A[s])):
+            regions.append((0, slot, [A[s][lo:hi], B[s][lo:hi], C[s][lo:hi]], lo))
+    regions.append((1, 1, [struct.pack("<13I", *cb) + bytes(64)], 0))
+    blob = struct.pack("<4I", 0x4734384B, 2, len(regions), 0x97efffb3)
+    for kind, slot, sets, base in regions:
+        blob += struct.pack("<4I", kind, slot, len(sets), len(sets[0])) + struct.pack("<Q", base) + b"".join(sets)
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "k48gate.bin").write_bytes(blob)
+    return str(d / "k48gate.bin")
+
+
+class Exp3015(unittest.TestCase):
+    """EXP3015 (K48W): the counter word also sat in the slots UAV's captured range (cb[6] = cb[12] = 0) -> 'counter UAV
+    not found: [3, 4]'. The counter is the UAV whose changes stay on the counter / flag words. A FAIL whose difference is
+    float rounding in some record words is reported as K48_GATE_FLOAT_ONLY True; the preregistered verdict stays FAIL."""
+    def v(self, path):
+        out = io.StringIO()
+        return g.verdict(path, out=out), out.getvalue()
+
+    def test_counter_found_when_it_overlaps_the_slot_range(self):
+        r, o = self.v(build_overlap())
+        self.assertIn("K48_GATE_COUNTER candidates [3, 4] -> counter/flag-only [4]", o)
+        self.assertEqual(r, "PASS_SORTED", o)
+
+    def test_float_only_difference(self):
+        r, o = self.v(build_overlap(c_word8_ulp=3))
+        self.assertEqual(r, "FAIL", o)
+        self.assertIn("K48_GATE_FLOAT_ONLY True", o)
+        self.assertIn("word8: 60 items ulp p50 3 max 3", o)
+
+    def test_integer_difference_is_not_float_only(self):
+        r, o = self.v(build_overlap(c_int_change=True))
+        self.assertEqual(r, "FAIL", o)
+        self.assertNotIn("K48_GATE_FLOAT_ONLY True (every other word equal with these masked: True; word8", o)

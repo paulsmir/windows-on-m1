@@ -104,6 +104,18 @@ def verdict(path, params_slot=1, out=sys.stdout):
         return "INCONCLUSIVE"
     ctr_word = cb[12] + 55
     counter = [s for s, v in uavs.items() if v.word(0, ctr_word) is not None and v.word(0, ctr_word) != v.word(1, ctr_word)]
+    if len(counter) > 1:
+        # EXP3015: cb[6] = cb[12] = 0 puts the counter word inside the slot range, so a slots UAV changes there too.
+        # The counter UAV is the one whose A -> B changes stay on k48's counter / flag words (cb[12], cb[12] + 55).
+        def only_counter_words(v):
+            for base, d in v.win:
+                for k in range(0, len(d[0]) - 3, 4):
+                    if d[0][k:k + 4] != d[1][k:k + 4] and (base + k) // 4 not in (cb[12], ctr_word):
+                        return False
+            return True
+        narrowed = [s for s in counter if only_counter_words(uavs[s])]
+        print(f"K48_GATE_COUNTER candidates {counter} -> counter/flag-only {narrowed}", file=out)
+        counter = narrowed
     if len(counter) != 1:
         print(f"K48_GATE_VERDICT INCONCLUSIVE (counter UAV not found: {counter}; exact {exact})", file=out)
         return "INCONCLUSIVE"
@@ -168,8 +180,50 @@ def verdict(path, params_slot=1, out=sys.stdout):
     else:
         same = all(sorted(items_of(uavs[s], 1, rng)) == sorted(items_of(uavs[s], 2, rng)) for s, rng in roles.values())
     v = "PASS_SORTED" if same else "FAIL"
+    if not same and "records" in roles and "slots" in roles:
+        float_only_report(uavs, roles, out)
     print(f"K48_GATE_VERDICT {v} (roles {sorted(roles)}{'' if same else ': appended items differ'})", file=out)
     return v
+
+
+def _ulp(a, b):
+    key = lambda x: x if x < 0x80000000 else 0x80000000 - x
+    return abs(key(a) - key(b))
+
+
+def float_only_report(uavs, roles, out):
+    """Informational, after a FAIL (EXP3015): which record words differ once the appended items are matched by their
+    other words, and by how many float ULP. The preregistered verdict is unchanged; this line says whether the
+    difference is float rounding confined to some words (same items, same slots, same integer fields)."""
+    import collections
+    (rs, rr), (ss, sr) = roles["records"], roles["slots"]
+
+    def rows(k):
+        recs = uavs[rs].get(k, rr[0], rr[1]); slots = uavs[ss].get(k, sr[0], sr[1])
+        n = (rr[1] - rr[0]) // rr[2]
+        return [(struct.unpack_from("<I", slots, 4 * i)[0], struct.unpack_from("<36I", recs, 144 * i)) for i in range(n)]
+    b, c = rows(1), rows(2)
+    words = set()
+    by_id = lambda r: collections.Counter((s, w[0]) for s, w in r)
+    if by_id(b) != by_id(c):
+        print("K48_GATE_FLOAT_ONLY False (the appended item ids or slots differ)", file=out)
+        return
+    # find the minimal set of differing word positions: compare unique-id items directly
+    nb = collections.Counter(w[0] for _, w in b); nc = collections.Counter(w[0] for _, w in c)
+    cb_ = {w[0]: (s, w) for s, w in b if nb[w[0]] == 1}; cc_ = {w[0]: (s, w) for s, w in c if nc[w[0]] == 1}
+    ulps = collections.defaultdict(list)
+    for k, (s, w) in cb_.items():   # ids appended once on both sides; repeated ids are covered by the masked multiset
+        if k not in cc_:
+            continue
+        s2, w2 = cc_[k]
+        for i in range(36):
+            if w[i] != w2[i]:
+                ulps[i].append(_ulp(w[i], w2[i]))
+    words = set(ulps)
+    masked = lambda r: collections.Counter((s,) + tuple(x for j, x in enumerate(w) if j not in words) for s, w in r)
+    ok = masked(b) == masked(c)
+    parts = " ".join(f"word{i}: {len(v)} items ulp p50 {sorted(v)[len(v) // 2]} max {max(v)}" for i, v in sorted(ulps.items()))
+    print(f"K48_GATE_FLOAT_ONLY {ok} (every other word equal with these masked: {ok}; {parts})", file=out)
 
 
 def main(argv=None):
