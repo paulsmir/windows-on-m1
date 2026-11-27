@@ -157,6 +157,8 @@ def load_arm(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0):
     share = align(jobs, submits)
     if share < 0.99:
         raise ValueError(f"{path}: UMD submits ({len(submits)}) do not pair with completions ({len(jobs)}): VA match {share:.3f}")
+    print(f"K48_TIMING_ALIGN {os.path.basename(path)} jobs {len(jobs)} submits {len(submits)} va_match {share:.4f} "
+          f"replays {len(split_replays(raw, {tag, nxt}))}")
     t0 = presents[0] if presents else 0
     rows = k48_times_umd(jobs, submits, split_replays(raw, {tag, nxt}), tag, B.COMPUTE, t0 + int(t_lo_s * hz),
                          t0 + int(t_hi_s * hz))
