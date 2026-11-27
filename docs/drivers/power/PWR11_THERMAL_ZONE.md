@@ -1720,3 +1720,93 @@ A bounded quarantine (e.g. free a timed-out id after N later successful commands
   - With the E cores fully loaded and the P cores at 600 MHz, it reached 49.1.
   - So the Te3 heat comes from the P cluster. That supports T1's `_PSL` (TZCE → P cluster) and does not support T1E (TZCE → E cluster).
   - Caveat: all8 did not load the P cluster, so a mixed-load slope is still unmeasured.
+
+## Outcome (d) follow-up: what the hardware does at which temperature, and the 8-thread loss (offline, 2026-11-27)
+
+The architect's ruling recorded outcome (d): above 110, no clamp, no cost.
+Trips stay 110/108 for T1R and CPU-check B. Promotion bound: sustained loss ≤ 10 %, first 60 s ≤ 3 %.
+
+### 1. Is there a CPU protection threshold in the sources? (R)
+
+**What the ADT says** (`adt-WBT000d-L.bin`, J313, read with adtgrep):
+
+- **SOCHOT sources:** `mtrtempsensor3..16` have `invokes-sochot` = 1, and their `alarm0-temp` / `alarm1-temp` = **0**. Every `tempsensor0..2` also has alarm temps 0.
+  - The ADT gives each alarm a register offset (`sensor-offset-alarm0..3`) but no temperature.
+  - The thresholds are therefore set at run time by whoever owns the sensors; on macOS that is the OS.
+- **GPU (`sgx`):**
+  - `gpu-sochot-temp` = 111;
+  - `gpu-fast-die0-target` = 0x5e = **94** and `gpu-fast-die0-alarm-threshold` = 94;
+  - `gpu-fast-die0-sensor-mask` = 0x12, i.e. GPU MTR sensors 1 and 4.
+  - These are GPU firmware regulation parameters on GPU sensors in raw degrees. Asahi passes them to the GPU firmware (m1n1 `initdata.py` `fast_die0_*`; Asahi `hw/t8103.rs` `fast_sensor_mask: [0x12, 0]`).
+- **CLPC (`pmgr/clpc`):** power limiters only (`pkg-avg-limiter-*`, `cpu-avg-limiter-*`, `pkg-peak-power-target-tc`, `thermal-interval-ms` 12). No temperature target.
+- **`pmgr`:** `soc-tvm`, `gfx-tvm`, `dcs-tvm`, `disp-tvm` = 1 (thermal voltage management enabled), no threshold.
+
+**What the other sources say:**
+
+- **m1n1 (8e3f2749):** no code reads or arms `tempsensor`, `mtrtempsensor` or `invokes-sochot` (grep). The only SOCHOT-named file routes the SMC mailbox interrupt.
+- **Linux mainline `t8103.dtsi`:** no `thermal-zones` and no temperature-sensor node; only the SMC hwmon child.
+- **`macsmc-hwmon.c`:** read-only temperatures (`HWMON_T_INPUT`), with no max/crit limit.
+- **Asahi GPU driver:** uses `fast-die0-*` for the GPU only. It does not use `gpu-sochot-temp`.
+
+**Conclusion:**
+
+1. No primary source gives a CPU temperature threshold or a CPU action. (R)
+2. The SOCHOT path exists in hardware: MTR alarm → PMGR. But its thresholds are programmed at run time, and in our stack nobody programs them — not m1n1, not Mu, not Windows. Whether the SMC firmware arms them is U. (I)
+3. "SOCHOT 111 on the z scale" was my inference, and EXP2981 refutes it as a CPU bound: TCMz reached 113.2 and z keys stayed above 111 for 87 s with the P cluster at 2988 MHz throughout. 111 is the GPU firmware's SOCHOT parameter, as the property name says.
+4. The z margins themselves (Te3 +20, Tp4 +17) are measured (R, EXP2961). What is refuted is the claim that a firmware limit sits at z 111 for the CPU. (R)
+5. **What the hardware does at which z value: unknown from the sources.**
+   - The only measured firmware temperature regulation is the GPU's: under GPU load TCMz plateaued at 118–120 (EXP2937), consistent with the GPU firmware holding its own die sensors near the 94 raw target.
+   - Under CPU-only load the P cluster settles at 109.8 (EXP2981) with no reaction. A last-resort SMC/PMU thermal shutdown surely exists, but its value is not in any source. (U)
+6. **Consequence for the trips:** 110/108 are OS policy values, not "1 K under a hardware bound". The basis written on 2026-11-26 ("both anchored to SOCHOT 111") is superseded by this section. Policy should follow Apple's own behaviour (item 3), which only a macOS twin run can show.
+
+### 2. 8-thread own_decay 0.936 at 75.7 °C: not thermal (R)
+
+- **The loss is one window.** `cpu2981all8-load.csv`: the first 10 s window totals 6720 MB/s; every later window 4911–4979 MB/s. own_decay compares the first 60 s with minutes 3–10, so it measures that first window.
+- **Cause: the P cluster runs at its lowest performance state.**
+  - typeperf CPU4 "Processor Frequency": 600 MHz in 344 of 393 one-second samples, `% Processor Performance` ≈ 20 (= 600/2988). P-only: 2988 MHz in every sample.
+  - Hypervisor CPPC log, 10 s snapshots: `P ... ps=1` in every snapshot but two (`ps=12`, `ps=4`), `E wr=0 want=0..0`, `dram_fast=0`. P-only: `ps=12`, `dram_fast=1`.
+- **Why the P cluster stays at ps=1 while eight threads are busy is U.**
+  - The guest writes requests in the full range (`want=600..2988`).
+  - Not thermal: TCMz 75.7, Performance Limit Flags 0, %Passive 100.
+  - **This is a CPPC/scheduling defect for the CPPC owner (m1n1 `hv_cppc.c` + Windows PPM),** not a zone question.
+- **Thread shares:** under 0xFF all eight threads get equal shares (about 670 MB/s each; one at about 320). So they migrate across both clusters rather than being pinned.
+
+### 4. Why 8 threads are 36 % slower than 4 P threads (R, one line)
+
+The P cluster runs at 600 MHz instead of 2988 MHz (item 2). DRAM sits in its slow state too (`dram_fast=0`), but SHA256 on an 8 MiB buffer per thread is compute-bound, so the frequency is the cause. E-core DRAM contention is not supported by the logs.
+
+### 3. macOS twin of cpuload (for the next owner macOS session; nothing downloaded)
+
+**Workload: equal to Windows cpuload.ps1** (.NET `SHA256.ComputeHash` → BCrypt with ARMv8 SHA, 8 MiB random buffer per thread, 10 s windows, CSV).
+
+- **Preferred, if Xcode Command Line Tools exist** (`xcode-select -p` prints a path): a 60-line C file built with `clang -O2`.
+  - Each of N pthreads hashes its own 8 MiB buffer with CommonCrypto `CC_SHA256` (hardware SHA on Apple silicon) in a loop and adds bytes to a per-thread counter.
+  - The main thread prints `utc,window_s,t0..tN-1,total_mb_s` every 10 s for 600 s.
+  - Threads get QoS `QOS_CLASS_USER_INITIATED` (P cores first). macOS has no user affinity, so placement is checked in powermetrics.
+  - Run: `./cpuload_mac 4 600 > cpuload-mac-p4.csv`, and `./cpuload_mac 8 600` for the all-core twin.
+- **Fallback without the tools:** `/usr/bin/openssl speed -seconds 600 -multi 4 sha256` (LibreSSL, on every macOS). It reports throughput per block size; use the 8192-byte column.
+  - Calibrate it once against cpuload_mac if both exist, because LibreSSL's SHA path may not use the SHA instructions.
+- **Calibration check:** compare one-thread MB/s with the Windows P-only per-thread value (about 1965 MB/s). A large gap means a different kernel, not a different machine.
+
+**Samplers during the run** (built-in, sudo):
+
+- `sudo powermetrics --samplers cpu_power,thermal -i 1000 -n 620 -o powermetrics-p4.txt`
+  - **cpu_power:** per-cluster HW active frequency and residency histogram (E and P), per-CPU active residency, CPU power (mW).
+  - **thermal:** "Current pressure level" (Nominal / Moderate / Heavy / Trapping / Sleeping) every second.
+- `pmset -g thermlog > thermlog-p4.txt &`: thermal warning and CPU speed limit notifications with timestamps.
+- `pmset -g therm` before and after the run.
+- **Die temperatures:** powermetrics on Apple silicon has no temperature sampler (the `smc` sampler is Intel-only).
+  - With the Command Line Tools, a small Objective-C reader of the IOHIDEventSystem temperature services (`IOHIDEventSystemClientCreate`, usage page 0xff00 / usage 5) prints the SoC sensors every second. Its names differ from our SMC keys, so match them by trend, not by name.
+  - Without the tools: no temperatures. Frequency residency and thermal pressure answer the question by themselves: does macOS reduce the P-cluster frequency during 600 s of 4-thread SHA, when, and how far.
+
+**Conditions to match EXP2981:**
+
+- AC power, lid open, same room.
+- Machine idle 15 min before the run (EXP2981 waited for TCMz < 80).
+- No other load: check `top -l 1` beforehand.
+- Record start and end times with `date -u`.
+
+**What it decides:**
+
+- **macOS keeps the P cluster at full frequency for 600 s with thermal pressure Nominal:** our TZCP at 110 is stricter than Apple. The T1R/CPU-check-B cost then decides whether to raise it.
+- **macOS reduces frequency or reports pressure:** the time and level at which it does so is the Apple-way trip to copy.
