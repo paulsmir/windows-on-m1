@@ -10145,9 +10145,12 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
 
 /* JFLOOR (job-floor microbenchmark, named step): agx_d3d12_probe_jfloor.h */
 #include "agx_d3d12_probe_jfloor.h"
+/* QWAIT (D3D12-C84): queue Wait orders later Executes: agx_d3d12_probe_qwait.h */
+#include "agx_d3d12_probe_qwait.h"
 
 static const struct { const char *name; probe_step step; } named_steps[] = {
     {"JFLOOR", jfloor},
+    {"QWAIT", qwait},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},

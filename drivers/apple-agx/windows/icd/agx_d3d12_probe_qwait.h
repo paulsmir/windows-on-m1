@@ -1,0 +1,224 @@
+#ifndef AGX_D3D12_PROBE_QWAIT_H
+#define AGX_D3D12_PROBE_QWAIT_H
+/* QWAIT (D3D12-C84-incoming-queue-wait.md): ID3D12CommandQueue::Wait must order later
+ * ExecuteCommandLists on that queue. Each list copies one 8 KiB chunk UPLOAD -> READBACK; the
+ * READBACK bytes are the observable: before the fence the waited lists' chunks must still hold
+ * the 0xAA fill, after it the pattern. Variants, each with its own AGX_D3D12_QWAIT_<V> line:
+ *   CPULATE  Wait(F,1), Execute, 50 ms, CPU Signal(F,1)
+ *   OTHERQ   Wait(F,1) on Q; Q2: Wait(H,1), Signal(F,1); 50 ms; CPU Signal(H,1)
+ *   ALREADY  F already 1: Wait(F,1), Execute; Execute returns < 50 ms, no Signal needed
+ *   CROSS    A: Signal(FA,1) Wait(FB,1) Execute; B: Signal(FB,1) Wait(FA,1) Execute; both < 2 s
+ *   TEARDOWN Q3: Wait(N,1) never signalled, Execute, Release(Q3) in a thread; reported, not
+ *            gated: the runtime may itself wait for the queue's work (then N is signalled).
+ * QWAIT_SIGNAL_QPC lines give the CPU Signal time for joining with umd.log KMD stamps. */
+#define QWAIT_CHUNK 8192u
+#define QWAIT_LISTS 8u
+#define QWAIT_FILL 0xAAu
+
+static unsigned char qwait_pattern(unsigned i) { return (unsigned char)(i * 29u + 11u); }
+
+typedef struct {
+    ID3D12Device *device;
+    ID3D12Resource *upload, *readback;
+    unsigned char *rb; /* persistently mapped READBACK */
+    ID3D12CommandAllocator *alloc;
+    ID3D12GraphicsCommandList *list[QWAIT_LISTS];
+} QWAIT_CTX;
+
+/* chunks [first, first + count) of the READBACK buffer: 0 = all fill, 1 = all pattern, 2 = mixed */
+static int qwait_state(const QWAIT_CTX *c, unsigned first, unsigned count) {
+    unsigned fill = 0, pat = 0, n = count * QWAIT_CHUNK;
+    for (unsigned i = first * QWAIT_CHUNK; i < first * QWAIT_CHUNK + n; ++i) {
+        fill += c->rb[i] == QWAIT_FILL;
+        pat += c->rb[i] == qwait_pattern(i);
+    }
+    return fill == n ? 0 : pat == n ? 1 : 2;
+}
+static void qwait_reset(QWAIT_CTX *c) { memset(c->rb, QWAIT_FILL, QWAIT_CHUNK * QWAIT_LISTS); }
+
+static HRESULT qwait_setup(ID3D12Device *device, QWAIT_CTX *c) {
+    unsigned char *bytes = NULL;
+    HRESULT hr;
+    memset(c, 0, sizeof(*c));
+    c->device = device;
+    c->upload = committed_buffer(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    c->readback = committed_buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    hr = c->upload && c->readback ? S_OK : E_FAIL;
+    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(c->upload, 0, NULL, (void **)&bytes);
+    if (SUCCEEDED(hr)) {
+        for (unsigned i = 0; i < QWAIT_CHUNK * QWAIT_LISTS; ++i) bytes[i] = qwait_pattern(i);
+        ID3D12Resource_Unmap(c->upload, 0, NULL);
+        hr = ID3D12Resource_Map(c->readback, 0, NULL, (void **)&c->rb);
+    }
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                                &IID_ID3D12CommandAllocator, (void **)&c->alloc);
+    for (unsigned k = 0; k < QWAIT_LISTS && SUCCEEDED(hr); ++k) {
+        hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, c->alloc, NULL,
+                                            &IID_ID3D12GraphicsCommandList, (void **)&c->list[k]);
+        if (SUCCEEDED(hr)) {
+            ID3D12GraphicsCommandList_CopyBufferRegion(c->list[k], c->readback, k * QWAIT_CHUNK, c->upload,
+                                                       k * QWAIT_CHUNK, QWAIT_CHUNK);
+            hr = ID3D12GraphicsCommandList_Close(c->list[k]);
+        }
+    }
+    if (SUCCEEDED(hr)) qwait_reset(c);
+    printf("QWAIT setup hr=0x%08lx\n", (unsigned long)hr);
+    return hr;
+}
+static void qwait_free(QWAIT_CTX *c) {
+    for (unsigned k = 0; k < QWAIT_LISTS; ++k) if (c->list[k]) ID3D12GraphicsCommandList_Release(c->list[k]);
+    if (c->alloc) ID3D12CommandAllocator_Release(c->alloc);
+    if (c->readback) { if (c->rb) ID3D12Resource_Unmap(c->readback, 0, NULL); ID3D12Resource_Release(c->readback); }
+    if (c->upload) ID3D12Resource_Release(c->upload);
+}
+static void qwait_exec(ID3D12CommandQueue *q, QWAIT_CTX *c, unsigned first, unsigned count) {
+    for (unsigned k = first; k < first + count; ++k) {
+        ID3D12CommandList *one[] = {(ID3D12CommandList *)c->list[k]};
+        ID3D12CommandQueue_ExecuteCommandLists(q, 1, one);
+    }
+}
+static HRESULT qwait_fence(ID3D12Device *device, UINT64 initial, ID3D12Fence **out) {
+    return ID3D12Device_CreateFence(device, initial, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)out);
+}
+static int qwait_await(ID3D12Fence *f, UINT64 v, DWORD ms) {
+    for (DWORD t = 0; t < ms; t += 5) { if (ID3D12Fence_GetCompletedValue(f) >= v) return 1; Sleep(5); }
+    return ID3D12Fence_GetCompletedValue(f) >= v;
+}
+static void qwait_signal_cpu(ID3D12Fence *f, UINT64 v, const char *variant) {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    printf("QWAIT_SIGNAL_QPC %s %lld\n", variant, (long long)q.QuadPart);
+    (void)ID3D12Fence_Signal(f, v);
+}
+static HRESULT qwait_queue(ID3D12Device *device, ID3D12CommandQueue **out) {
+    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    return ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)out);
+}
+
+typedef struct { ID3D12CommandQueue *queue; volatile LONG done; } QWAIT_RELEASE;
+static DWORD WINAPI qwait_release_thread(LPVOID p) {
+    QWAIT_RELEASE *r = (QWAIT_RELEASE *)p;
+    ID3D12CommandQueue_Release(r->queue);
+    InterlockedExchange(&r->done, 1);
+    return 0;
+}
+
+static int qwait(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *unused, UINT64 base) {
+    QWAIT_CTX c;
+    ID3D12Fence *f = NULL, *g = NULL, *h = NULL, *fa = NULL, *fb = NULL, *ga = NULL, *gb = NULL, *n = NULL;
+    ID3D12CommandQueue *q2 = NULL, *q3 = NULL;
+    int failed = 0;
+    (void)unused; (void)base;
+    HRESULT hr = qwait_setup(device, &c);
+    if (SUCCEEDED(hr)) hr = qwait_queue(device, &q2);
+    if (FAILED(hr)) { printf("AGX_D3D12_QWAIT: FAIL setup hr=0x%08lx\n", (unsigned long)hr); qwait_free(&c); return 1; }
+
+    {   /* CPULATE */
+        int before, after, gdone;
+        hr = qwait_fence(device, 0, &f);
+        if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &g);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(queue, f, 1);
+        if (SUCCEEDED(hr)) { qwait_exec(queue, &c, 0, QWAIT_LISTS); hr = ID3D12CommandQueue_Signal(queue, g, 1); }
+        Sleep(50);
+        before = qwait_state(&c, 0, QWAIT_LISTS);
+        gdone = (int)ID3D12Fence_GetCompletedValue(g);
+        if (f) qwait_signal_cpu(f, 1, "CPULATE");
+        after = g && qwait_await(g, 1, 2000) ? qwait_state(&c, 0, QWAIT_LISTS) : -1;
+        printf("QWAIT CPULATE hr=0x%08lx before %d g_before %d after %d\n", (unsigned long)hr, before, gdone, after);
+        printf("AGX_D3D12_QWAIT_CPULATE: %s\n", SUCCEEDED(hr) && before == 0 && !gdone && after == 1 ? "PASS" : "FAIL");
+        failed |= !(SUCCEEDED(hr) && before == 0 && !gdone && after == 1);
+    }
+    qwait_reset(&c);
+    {   /* OTHERQ: F is signalled by Q2 behind its own CPU-gated wait on H */
+        int before, after;
+        ID3D12Fence *f2 = NULL;
+        hr = qwait_fence(device, 0, &f2);
+        if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &h);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(queue, f2, 1);
+        if (SUCCEEDED(hr)) { qwait_exec(queue, &c, 0, QWAIT_LISTS); hr = ID3D12CommandQueue_Signal(queue, g, 2); }
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(q2, h, 1);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(q2, f2, 1);
+        Sleep(50);
+        before = qwait_state(&c, 0, QWAIT_LISTS);
+        if (h) qwait_signal_cpu(h, 1, "OTHERQ");
+        after = qwait_await(g, 2, 2000) ? qwait_state(&c, 0, QWAIT_LISTS) : -1;
+        printf("QWAIT OTHERQ hr=0x%08lx before %d after %d\n", (unsigned long)hr, before, after);
+        printf("AGX_D3D12_QWAIT_OTHERQ: %s\n", SUCCEEDED(hr) && before == 0 && after == 1 ? "PASS" : "FAIL");
+        failed |= !(SUCCEEDED(hr) && before == 0 && after == 1);
+        if (f2) ID3D12Fence_Release(f2);
+    }
+    qwait_reset(&c);
+    {   /* ALREADY: a reached value must not delay the Execute or need a Signal */
+        LARGE_INTEGER fq, t0, t1;
+        double ms;
+        int after;
+        QueryPerformanceFrequency(&fq);
+        hr = ID3D12CommandQueue_Wait(queue, f, 1); /* f reached 1 in CPULATE */
+        QueryPerformanceCounter(&t0);
+        if (SUCCEEDED(hr)) { qwait_exec(queue, &c, 0, QWAIT_LISTS); hr = ID3D12CommandQueue_Signal(queue, g, 3); }
+        QueryPerformanceCounter(&t1);
+        ms = 1e3 * (double)(t1.QuadPart - t0.QuadPart) / (double)fq.QuadPart;
+        after = qwait_await(g, 3, 2000) ? qwait_state(&c, 0, QWAIT_LISTS) : -1;
+        printf("QWAIT ALREADY hr=0x%08lx execute_ms %.2f after %d\n", (unsigned long)hr, ms, after);
+        printf("AGX_D3D12_QWAIT_ALREADY: %s\n", SUCCEEDED(hr) && ms < 50.0 && after == 1 ? "PASS" : "FAIL");
+        failed |= !(SUCCEEDED(hr) && ms < 50.0 && after == 1);
+    }
+    qwait_reset(&c);
+    {   /* CROSS: each queue waits on the value the other signalled first */
+        int a = 0, b = 0, sa = -1, sb = -1;
+        hr = qwait_fence(device, 0, &fa);
+        if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &fb);
+        if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &ga);
+        if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &gb);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(queue, fa, 1);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(queue, fb, 1);
+        if (SUCCEEDED(hr)) { qwait_exec(queue, &c, 0, QWAIT_LISTS / 2); hr = ID3D12CommandQueue_Signal(queue, ga, 1); }
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(q2, fb, 1);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(q2, fa, 1);
+        if (SUCCEEDED(hr)) { qwait_exec(q2, &c, QWAIT_LISTS / 2, QWAIT_LISTS / 2); hr = ID3D12CommandQueue_Signal(q2, gb, 1); }
+        if (SUCCEEDED(hr)) { a = qwait_await(ga, 1, 2000); b = qwait_await(gb, 1, 2000); }
+        if (a) sa = qwait_state(&c, 0, QWAIT_LISTS / 2);
+        if (b) sb = qwait_state(&c, QWAIT_LISTS / 2, QWAIT_LISTS / 2);
+        printf("QWAIT CROSS hr=0x%08lx a %d b %d chunks %d %d\n", (unsigned long)hr, a, b, sa, sb);
+        printf("AGX_D3D12_QWAIT_CROSS: %s\n", SUCCEEDED(hr) && sa == 1 && sb == 1 ? "PASS" : "FAIL");
+        failed |= !(SUCCEEDED(hr) && sa == 1 && sb == 1);
+    }
+    qwait_reset(&c);
+    {   /* TEARDOWN: reported; a never-signalled Wait must not hang the process */
+        QWAIT_RELEASE r = {NULL, 0};
+        HANDLE t = NULL;
+        int returned = 0, rescued = 0, nfence = 0;
+        hr = qwait_queue(device, &q3);
+        if (SUCCEEDED(hr)) hr = qwait_fence(device, 0, &n);
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(q3, n, 1);
+        if (SUCCEEDED(hr)) qwait_exec(q3, &c, 0, 1);
+        if (SUCCEEDED(hr)) {
+            r.queue = q3; q3 = NULL;
+            t = CreateThread(NULL, 0, qwait_release_thread, &r, 0, NULL);
+            for (int i = 0; t && i < 600 && !r.done; ++i) Sleep(5);
+            returned = (int)r.done;
+            if (!returned) { qwait_signal_cpu(n, 1, "TEARDOWN"); rescued = 1; for (int i = 0; t && i < 400 && !r.done; ++i) Sleep(5); }
+            nfence = (int)r.done;
+        }
+        printf("QWAIT TEARDOWN hr=0x%08lx released_unsignalled %d rescued %d released %d\n",
+               (unsigned long)hr, returned, rescued, nfence);
+        printf("AGX_D3D12_QWAIT_TEARDOWN: %s (%s)\n", SUCCEEDED(hr) && nfence ? "PASS" : "FAIL",
+               returned ? "released without the signal" : rescued && nfence ? "runtime waited for the queue" : "hang");
+        failed |= !(SUCCEEDED(hr) && nfence);
+        if (t) { if (r.done) CloseHandle(t); /* else leaked: the process exit reclaims it */ }
+    }
+    if (f) ID3D12Fence_Release(f);
+    if (g) ID3D12Fence_Release(g);
+    if (h) ID3D12Fence_Release(h);
+    if (fa) ID3D12Fence_Release(fa);
+    if (fb) ID3D12Fence_Release(fb);
+    if (ga) ID3D12Fence_Release(ga);
+    if (gb) ID3D12Fence_Release(gb);
+    if (n) ID3D12Fence_Release(n);
+    if (q2) ID3D12CommandQueue_Release(q2);
+    if (q3) ID3D12CommandQueue_Release(q3);
+    qwait_free(&c);
+    printf("AGX_D3D12_QWAIT: %s\n", failed ? "FAIL" : "PASS");
+    return failed;
+}
+#endif
