@@ -18,8 +18,10 @@
  *   ADMISSION_WIC_WI_BYTES each, at most ADMISSION_WIC_SUB_MAX pointees of at most ADMISSION_WIC_SUB_BYTES each, of
  *   which at most ADMISSION_WIC_SUB_BIG_MAX (pointees inside objects flagged ADMISSION_WIC_OBJECT_BIG, the render
  *   microsequences) get ADMISSION_WIC_SUB_BIG_BYTES.
- * - Pointers are found at every 4-byte offset: first the 8-aligned ones, then those at 4 mod 8 (EXP2992: the TA and 3D
- *   work commands hold their microsequence pointer at +0x474 / +0x14, which the 8-step scan never read).
+ * - Pointers are found at every 4-byte offset (EXP2992: the TA and 3D work commands hold their microsequence pointer at
+ *   +0x474 / +0x14, which an 8-step scan never read). Pointees inside ADMISSION_WIC_OBJECT_BIG objects are taken first,
+ *   in a pass of their own over every 4-byte offset; then the 8-aligned others, then those at 4 mod 8 (EXP2993: a TA
+ *   publish whose first work item is the barrier sidecar filled the 24-pointee budget before +0x474 was reached).
  *   Only memory inside the caller's firmware-object table (the render template's queue objects) is ever read; a
  *   pointer outside it stays a value inside the copied item and is never dereferenced.
  * - A capture that finds no free slot is a counted drop; capture never waits.
@@ -187,6 +189,9 @@ static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsign
     const ADMISSION_WIC_OBJECT *Objects, unsigned int ObjectCount, unsigned long long TUs) {
   unsigned int slot, used = 0u, head, count, k, subs = 0u, seen = 0u, bigs = 0u, phase;
   unsigned long long seenVa[ADMISSION_WIC_SUB_MAX];
+  unsigned long long wiVa[ADMISSION_WIC_WI_PER_MSG];
+  const unsigned char *wiData[ADMISSION_WIC_WI_PER_MSG];
+  unsigned int wiBytes[ADMISSION_WIC_WI_PER_MSG];
   unsigned char *d;
   unsigned int *captured;
   unsigned int limit;
@@ -212,11 +217,12 @@ static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsign
   d = S->Buffer + (unsigned long long)slot * ADMISSION_WIC_SLOT_BYTES;
   used = AdmissionWicRecord(d, used, "MSG ", Ring, Pipe, slot, TUs, AdmissionWicGetU64(Message + 4), Message,
                             ADMISSION_WIC_MSG_BYTES);
+  /* the work items first (WI or MISS records), then their pointees over all of them */
   for (k = 0u; k < count; ++k) {
     const unsigned long long va = WorkRing[(head + Capacity - count + k) % Capacity];
-    unsigned int off = 0u, n, w;
+    unsigned int off = 0u, n;
     const ADMISSION_WIC_OBJECT *o = AdmissionWicFind(Objects, ObjectCount, va, &off);
-    const unsigned char *wi;
+    wiVa[k] = va; wiData[k] = 0; wiBytes[k] = 0u;
     if (!o) {
       used = AdmissionWicRecord(d, used, "MISS", Ring, Pipe, slot, TUs, va, 0, 0u);
       (void)ADMISSION_WIC_INC(&S->Misses);
@@ -224,17 +230,26 @@ static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsign
     }
     n = o->Size - off;
     if (n > ADMISSION_WIC_WI_BYTES) n = ADMISSION_WIC_WI_BYTES;
-    wi = (const unsigned char *)o->Data + off;
-    used = AdmissionWicRecord(d, used, "WI  ", Ring, Pipe, slot, TUs, va, wi, n);
-    /* one level of pointees, firmware objects only, de-duplicated per item; 8-aligned offsets first, then 4 mod 8 */
-    for (phase = 0u; phase < 2u; ++phase)
-    for (w = phase * 4u; w + 8u <= n && subs < ADMISSION_WIC_SUB_MAX; w += 8u) {
+    wiData[k] = (const unsigned char *)o->Data + off; wiBytes[k] = n;
+    used = AdmissionWicRecord(d, used, "WI  ", Ring, Pipe, slot, TUs, va, wiData[k], n);
+  }
+  /* one level of pointees, firmware objects only, de-duplicated per slot: phase 0 = pointees into BIG objects at any
+   * 4-byte offset of every work item (EXP2993: a barrier sidecar listed first must not spend the budget before the
+   * TA microsequence), phase 1 = the other 8-aligned ones, phase 2 = the other ones at 4 mod 8 */
+  for (phase = 0u; phase < 3u; ++phase)
+  for (k = 0u; k < count; ++k) {
+    const unsigned char *wi = wiData[k];
+    const unsigned long long va = wiVa[k];
+    unsigned int n = wiBytes[k], w;
+    if (!wi) continue;
+    for (w = phase == 2u ? 4u : 0u; w + 8u <= n && subs < ADMISSION_WIC_SUB_MAX; w += phase == 0u ? 4u : 8u) {
       const unsigned long long p = AdmissionWicGetU64(wi + w);
       unsigned int poff = 0u, m, j, dup = 0u;
       const ADMISSION_WIC_OBJECT *po;
       if (p == 0u || p == va) continue;
       po = AdmissionWicFind(Objects, ObjectCount, p, &poff);
       if (!po) continue;
+      if ((phase == 0u) != ((po->Reserved & ADMISSION_WIC_OBJECT_BIG) != 0u)) continue;
       for (j = 0u; j < seen; ++j) dup |= seenVa[j] == p ? 1u : 0u;
       if (dup) continue;
       seenVa[seen++] = p;

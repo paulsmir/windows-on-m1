@@ -248,6 +248,12 @@ int main(int argc, char **argv) {
   printf("ta %d\n", AdmissionWicCapture(&s, 4, 0, m, rb, 8, objs, 5, 10));
   rb[3] = BASE + 0x20000; head = 4; memcpy(m + 12, &head, 4);
   printf("d3 %d\n", AdmissionWicCapture(&s, 5, 1, m, rb, 8, objs, 5, 20));
+  /* EXP2993: one TA publish adds two entries, a barrier sidecar whose 30 pointees alone exceed the budget, then the TA work command;
+   * the TA microsequence must still be captured (the 24-pointee budget is shared by the slot) */
+  for (i = 0; i < 30; ++i) put64(other + 0x100 + 8 * i, BASE + 0x50200 + 0x10 * i);
+  s.MaxTa = 2; rb[4] = BASE + 0x50100; rb[5] = BASE + 0x10000; head = 6; memcpy(m + 12, &head, 4);
+  s.PrevHead[0] = 4;
+  printf("ta2 %d\n", AdmissionWicCapture(&s, 4, 0, m, rb, 8, objs, 5, 30));
   f = fopen(argv[1], "wb");
   for (i = 0; i < 4; ++i) { unsigned n = AdmissionWicReadSlot(&s, i, out, ADMISSION_WIC_SLOT_BYTES); if (n) fwrite(out, 1, n, f); }
   fclose(f);
@@ -270,16 +276,21 @@ class WicDumpAlignment(unittest.TestCase):
         self.assertIn("flags 1 0 0 0", out)
         self.assertIn("ta 1", out)
         self.assertIn("d3 1", out)
+        self.assertIn("ta2 1", out)
         hdr = json.dumps({"chan_layout": "v13", "msg_layout": "v13", "va_ranges": [["0x1500000000", "0x15ffffffff"]]}).encode()
         p = pathlib.Path(tmp) / "a.wic"
         p.write_bytes(b"WIC1" + struct.pack("<III", 1, len(hdr), 0) + hdr + rec.read_bytes())
         _, recs = w.read(str(p))
         for item, micro, fill in ((0, 0x1503830000, 0x11), (1, 0x1503840000, 0x33)):
             subs = [r for r in recs if r["item"] == item and r["kind"] == "SUB"]
-            self.assertEqual([r["va"] for r in subs], [0x1503850000, micro])   # aligned first, then 4 mod 8
-            self.assertEqual(len(subs[0]["data"]), 0x200)
-            self.assertEqual(len(subs[1]["data"]), 0x800)
-            self.assertEqual(subs[1]["data"], bytes([fill]) * 0x800)
+            self.assertEqual([r["va"] for r in subs], [micro, 0x1503850000])   # microsequence object first (EXP2993)
+            self.assertEqual(len(subs[1]["data"]), 0x200)
+            self.assertEqual(len(subs[0]["data"]), 0x800)
+            self.assertEqual(subs[0]["data"], bytes([fill]) * 0x800)
+        subs2 = [r for r in recs if r["item"] == 2 and r["kind"] == "SUB"]
+        self.assertEqual(len(subs2), 24)                                  # budget exhausted by the sidecar ...
+        self.assertIn(0x1503830000, [r["va"] for r in subs2])             # ... yet the TA microsequence is there
+        self.assertEqual(len([r for r in subs2 if r["va"] == 0x1503830000][0]["data"]), 0x800)
 
     def test_backend_flags_template_microsequences(self):
         cap = body(BACKEND.read_text(), "static VOID AdmissionWicDoorbell(")
