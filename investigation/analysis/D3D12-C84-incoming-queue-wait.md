@@ -165,3 +165,34 @@ with QWAIT CPULATE/OTHERQ (RED). The premise holds iff, on the runtime-waited qu
 not pass before the CPU Signal and passes within 1 ms after it, while unwaited queues pass within the poll.
 If the premise fails, there is no UMD-only fix that keeps replay overlapped. The remaining option is a
 queue-owned submission redesign (per-queue owner timeline, option A), which is a multi-week change.
+
+## EXP2996-dx (2026-11-27): which waits hold GM's queue (DxgKrnl ETW, `tools/agx_dxg_wait_census.py`)
+
+GM PERF on standing 2883, 55.8 fps, 8.59 s DxgKrnl trace. 827 kernel GPU wait packets (event 244):
+- 413 on GM's queue context, fence signalled only by the owner context, all QUEUED_GPU at issue:
+  our own C83 egress wait (`QueueWaitForOwner`). Unwait p50 38.7 ms is two frames of GPU queue.
+- 413 on GM's queue context, fence signalled from the CPU by pid 0x540, all FUTURE at issue. One per
+  Present, value +1 per frame. The same pid owns the VSyncWaiterChange events, so it is probably dwm
+  (the name was not captured). This is the swapchain back-buffer release wait that DXGI/the runtime
+  inserts, not an application `ID3D12CommandQueue::Wait`. Unwait p50 29 ms (17-43 ms).
+- 1 wait in another process (DWM's own contexts).
+GM issues no application queue Wait that reaches the kernel. The 91 % "pending wait" from EXP2994
+is this present-release wait.
+
+The idea of gating only waits that already-submitted owner work cannot satisfy does not exempt it: the
+fence is CPU-signalled by another process, FUTURE on 413/413.
+
+Early starts (owner work submitted after the wait issue that the GPU started before the release):
+130/411 frames (32 %), 24-6046 us, p50 2.7 ms. Today the frame's first owner work can run while the
+previous back buffer is still not released. Upper bound on the GPU time honoring the wait would cost:
+sum of early time / trace = 4.2 % (869 us/frame mean). There is no overlap credit, so the real cost
+is lower if the GPU had backlog.
+
+Consequences for C84 design:
+1. In GM the only external wait to honor is the present-release wait. Its protected resource is known
+   (the back buffer the next frame writes). That allows a narrower design than holding all replay:
+   hold only owner work that references the swapchain buffer, or at least measure correctness on it.
+2. Holding the whole replay until release (design C) costs at most about 4 % GPU time in GM at today's
+   queue depth. That is not 91 % stalls.
+3. Unknown: whether any early start in the 130 frames actually wrote the unreleased buffer. ETW does
+   not show resources; a UMD receipt (Execute touches back buffer N, present-release value) would.
