@@ -7,6 +7,21 @@
 #define ADMISSION_PRIVATE_BYTES APPLE_AGX_LOCAL_RESERVE_PRIVATE_BYTES
 #define ADMISSION_BACKEND_BYTES APPLE_AGX_LOCAL_RESERVE_BACKEND_BYTES
 #define ADMISSION_APERTURE_GPU_VA 0x1600000000ULL
+/* B23 (D1c): the bytes of the local reserve that get UAT leaves in the
+ * legacy context 63. Under G3 no job runs in context 63 (every builder takes
+ * the process's leased slot, the render template is selected to slot 1 at
+ * start and never retargeted to 63), so no part of the reserve -- VidMm
+ * segment 2 of every process, the private pool, the backend arena with the
+ * firmware queue objects -- is mapped there, and neither are the
+ * backend-arena shader aliases. The VA assignment (0x1500000000.., the
+ * backend arena GPU address the template relocations name) and the
+ * published TTBR pair stay. Builds whose template jobs run in context 63
+ * keep the full window. */
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+#define ADMISSION_CONTEXT63_WINDOW_BYTES(Length) 0ULL
+#else
+#define ADMISSION_CONTEXT63_WINDOW_BYTES(Length) (Length)
+#endif
 #define ADMISSION_APERTURE_BYTES 0x10000000ULL
 #define ADMISSION_UAT_PAGE_CAPACITY 64u
 #define ADMISSION_UAT_MAPPING_CAPACITY 8u
@@ -36,6 +51,8 @@ typedef struct _ADMISSION_MEMORY_RUNTIME {
   BOOLEAN LocalReady;
   BOOLEAN ResidencyReady;
   BOOLEAN MappingReady;
+  /* B23 (D1c): LocalObject bytes mapped in context 63 (unmapped likewise). */
+  ULONGLONG LocalWindowBytes;
   BOOLEAN PublicationReady;
 } ADMISSION_MEMORY_RUNTIME;
 
@@ -199,9 +216,9 @@ static NTSTATUS AdmissionMemoryRuntimeDestroy(
     Runtime->PublicationReady = FALSE;
   }
   if (Runtime->MappingReady) {
-    if (!AppleAgxResidencyUnmap64K(
+    if (!AppleAgxResidencyUnmap64KWindow(
             &Runtime->LocalObject, &Runtime->Residency.Roots,
-            &Runtime->Residency.Allocator,
+            Runtime->LocalWindowBytes, &Runtime->Residency.Allocator,
             &Runtime->Residency.Inventory, &residencyStatus))
       return STATUS_DEVICE_BUSY;
     Runtime->MappingReady = FALSE;
@@ -382,9 +399,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionMemoryRuntimeStart(
   runtime->ResidencyReady = TRUE;
   AdmissionMemoryRecordStart(Context, AdmissionMemoryStartMapping,
                              STATUS_PENDING);
-  if (!AppleAgxResidencyMap64K(
+  runtime->LocalWindowBytes =
+      ADMISSION_CONTEXT63_WINDOW_BYTES(runtime->LocalObject.Length);
+  if (!AppleAgxResidencyMap64KWindow(
           &runtime->LocalObject, ADMISSION_MEMORY_UAT_CONTEXT,
           &runtime->Residency.Roots, ADMISSION_LOCAL_GPU_VA,
+          runtime->LocalWindowBytes,
           &runtime->Residency.Allocator, &runtime->Residency.Inventory,
           &residencyStatus)) {
     status = STATUS_INVALID_ADDRESS;
@@ -393,6 +413,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionMemoryRuntimeStart(
   /* Own the completed mapping immediately so failures in later alias setup
    * still unmap the memory object before freeing its backing. */
   runtime->MappingReady = TRUE;
+#if !defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* B23 (D1c): context-63 jobs only (see ADMISSION_CONTEXT63_WINDOW_BYTES). */
   {
     static const ULONGLONG fixedGpuVa[
         APPLE_AGX_RENDER_TEMPLATE_FIXED_INPUT_COUNT] = {
@@ -494,6 +516,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionMemoryRuntimeStart(
       }
     }
   }
+#endif
   AdmissionMemoryRecordStart(Context, AdmissionMemoryStartTtbr,
                              STATUS_PENDING);
   if (AppleAgxUatEncodeTtbrPair(
