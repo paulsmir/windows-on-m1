@@ -45,8 +45,17 @@ OPS = {0x01: "WaitForIdle", 0x02: "WaitForIdle2", 0x18: "RetireStamp", 0x19: "Ti
 # indistinguishable from counts, so the scan would report noise
 
 
+RANGES = [(K_LO, K_HI)]   # firmware-object VA ranges; a WIC1 header may replace them ("va_ranges": [[lo, hi], ...]),
+                          # as our dump does (render template objects at 0x15_0380_0000, apple_agx_render_template.h)
+
+
 def kva(v):
-    return K_LO <= v <= K_HI
+    return any(lo <= v <= hi for lo, hi in RANGES)
+
+
+def set_ranges(hdr):
+    global RANGES
+    RANGES = [tuple(int(x, 0) if isinstance(x, str) else x for x in r) for r in hdr.get("va_ranges", [])] or [(K_LO, K_HI)]
 
 
 def read(path):
@@ -174,6 +183,7 @@ def label(ordinal, size):
 
 
 def analyse(hdr, recs):
+    set_ranges(hdr)
     items = groups(recs)
     rl = roles(items)
     views = {k: item_view(g) for k, g in items.items()}

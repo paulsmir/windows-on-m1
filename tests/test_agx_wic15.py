@@ -89,6 +89,12 @@ class Decode(unittest.TestCase):
         self.assertEqual(labels[:5], ["R1", "R3", "R5", "R7", "e17"])
         self.assertEqual(sorted(set(a["positions"].values())), sorted(w.APPLE5))
 
+    def test_header_va_ranges(self):
+        w.set_ranges({"va_ranges": [["0x1500000000", "0x15ffffffff"]]})
+        self.assertTrue(w.kva(0x1503800000) and not w.kva(KV))
+        w.set_ranges({})
+        self.assertTrue(w.kva(KV) and not w.kva(0x1503800000))
+
     def test_labels_apple_and_ours(self):
         self.assertEqual([w.label(i, 5) for i in range(5)], list(w.APPLE5))
         self.assertEqual([w.label(i, 4) for i in range(4)], ["R1", "R3", "R5", "R7"])
