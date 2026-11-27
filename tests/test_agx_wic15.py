@@ -38,12 +38,17 @@ def work_item(shared, config, own):
     return body + bytes(0x200 - len(body))
 
 
-def capture(frames=3, r5_config=0xfe, with_ms=True):
+def capture(frames=3, r5_config=0xfe, with_ms=True, with_cl=False):
     """frames of 5 TA kicks (R1 R3 R5 R7 e17) with CL kicks between; TA ring 7, 3D ring 8, CL ring 9 (pipe types 0/1/2)."""
     out, kseq, item, t = [], [], 0, 1000
     for f in range(frames):
         for o in range(5):
-            kseq.append((t, 0x0a)); t += 100
+            kseq.append((t, 0x0a))
+            if with_cl:
+                cw = work_item([KV + 0xc00000 + 0x40 * j for j in range(4)], [0x7700 + o], KV + 0xb00000 + item * 0x40)
+                out.append(rec("MSG", 9, 10000 + item, t, KV, msg(KV + 0x66acc0, 2, 13, item)))
+                out.append(rec("WI", 9, 10000 + item, t, KV + 0x400000 + item * 0x1000, cw))
+            t += 100
             kseq.append((t, 0x08))
             shared = [KV + 0x10000 * (f * 5 + o) + 0x40 * j for j in range(4)]
             cfg = [0x1234, r5_config if o == 2 else 0xff, 0x8000 + o]
@@ -71,6 +76,14 @@ def capture(frames=3, r5_config=0xfe, with_ms=True):
 
 
 class Decode(unittest.TestCase):
+    def test_compute_positions(self):
+        a = w.analyse(*w.read(capture(with_cl=True)))
+        self.assertEqual(a["roles"][9]["role"], "CL")
+        labels = [a["positions"][k] for k in sorted(a["positions"]) if k[0] == 9]
+        self.assertEqual(labels[:5], ["C0", "C2", "C4", "C6", "C8"])
+        self.assertIn(("C4", "CL"), a["stable"])
+        self.assertIn(0x7702, a["stable"][("C4", "CL")])
+
     def test_v15_message_fields(self):
         m = w.decode_msg_v15(msg(0xffffffa0c0510000, 1, 15, 0x1234))
         self.assertEqual((m["cq"], m["pipe"], m["queue"], m["seq"]), (0xffffffa0c0510000, 1, 15, 0x1234))
@@ -88,7 +101,7 @@ class Decode(unittest.TestCase):
         self.assertTrue(all(s == 4 for _, b, s in a["pairs"] if b is not None))
         labels = [a["positions"][k] for k in sorted(a["positions"]) if k[0] == 7]
         self.assertEqual(labels[:5], ["R1", "R3", "R5", "R7", "e17"])
-        self.assertEqual(sorted(set(a["positions"].values())), sorted(w.APPLE5))
+        self.assertEqual(sorted(v for v in set(a["positions"].values()) if not v.startswith("C")), sorted(w.APPLE5))
 
     def test_header_va_ranges(self):
         w.set_ranges({"va_ranges": [["0x1500000000", "0x15ffffffff"]]})
