@@ -22,12 +22,14 @@ The captures are evidence outside the repository (CAPTURE below, 10476 and
 15416 bytes): the tests that need them skip with that reason when absent.
 """
 import io
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -116,8 +118,14 @@ class RobustnessFilter(unittest.TestCase):
 
 
 class Compiled(unittest.TestCase):
+    # M2: GUEST rows come from packages without the address fold
+    # (winsys/agx_win32_address_fold.h); APPLE_AGX_D3D_ADDRESS_FOLD=0
+    # compiles what those guests compiled (the fold: test_address_fold)
     @classmethod
     def setUpClass(cls):
+        patch = mock.patch.dict(os.environ, {'APPLE_AGX_D3D_ADDRESS_FOLD': '0'})
+        patch.start()
+        cls.addClassCleanup(patch.stop)
         cls.tmp = tempfile.TemporaryDirectory(prefix='cost-production-')
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.binary = tool.build(Path(cls.tmp.name))

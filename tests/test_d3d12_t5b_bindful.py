@@ -21,12 +21,14 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 The capture is evidence outside the repository (EXP1969); tests that need it
 skip with that reason when absent.
 """
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -107,7 +109,10 @@ class Compiled(unittest.TestCase):
         return [(int(r), int(s)) for r, s in rows]
 
     def test_both_switches_off_is_the_guest_compile_and_the_register_order_map(self):
-        out = self.lighting()
+        # M2: the EXP2319 guest compiled without the address fold
+        # (winsys/agx_win32_address_fold.h); APPLE_AGX_D3D_ADDRESS_FOLD=0 is that compile
+        with mock.patch.dict(os.environ, {'APPLE_AGX_D3D_ADDRESS_FOLD': '0'}):
+            out = self.lighting()
         c = cost_fields(out)
         self.assertEqual(tuple(int(c[k]) for k in FIELDS), LIGHTING_GUEST)
         self.assertEqual(samples(out), ((3, 13, 5), (16, 12, 1), 0))
