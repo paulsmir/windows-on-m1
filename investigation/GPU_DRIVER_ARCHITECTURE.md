@@ -174,3 +174,37 @@ driver-internal hazards -- the same per-resource model Apple's kext uses
   = the next package build.
 - Bench m1n1 identity: ledger BEFORE "m1n1 0d3a75b3" (EXP2300/2301) is the gitlink checkout; the launched image is
   ansdirect-bugcheck4 83a9cf74 (correction appended to EXPERIMENTS.md).
+
+## 6. Per-generation portability of the standing work-item fields (2026-11-27, standing candidate 3015 STDC4B, e1f86b64d)
+
+What each GPU part gets from the C4 and B19 defaults today. The builder layout table holds one entry, G13 / firmware
+V13_5 (J313). Every other part needs its own layout entry, with the RunVertex / RunFragment offsets for its firmware, before
+any render runs there.
+Sources:
+- Asahi drivers/gpu/drm/asahi `fw/vertex.rs`, `queue/render.rs` (local reference `.local/reference/asahi-linux-asahi`);
+- `apple_agx_ta_core_mask.h`;
+- `apple_agx_g4_submit.h` / `apple_agx_g4_builder.c`;
+- `apple_agx_core_topology.h`.
+
+| item | G13 one cluster (M1; J313, V13_5) | G13 multi-cluster (M1 Pro / Max / Ultra) | G14 (M2) | G14X (M2 Pro / Max) | G15 / G16 (M3, M4, M4 Pro) |
+|---|---|---|---|---|---|
+| C4 TA core_mask (RunVertex +0xa8) | written: raw CORE_MASK_0/1 (0xfe here) | refused: the topology check requires one cluster, so the template's all-ones stays; needs a cluster topology model (one mask word per register, as Asahi) | refused (ID_VERSION generation byte != 4); all-ones stays. The field does not exist there: vertex.rs `#[ver(G < G14)] core_mask` | refused; no field | refused; no field |
+| C2 tpc_size | render.rs tpc_size, one cluster (0x3000 at 1280x720, 0x20000 at 4096^2) | formula needs the cluster count (Asahi multiplies per cluster); not supported | needs the G14 layout entry | needs the G14X layout entry | needs a layout entry |
+| C3 vtx unk_f0 | 0x1c + align(meta1_blocks, 4), meta1_blocks = 0 with one cluster -> 0x1c | meta1_blocks = meta1_layer_stride x layers when clustered (render.rs 156); not supported | layout entry first | layout entry first | layout entry first |
+| C5 unk_290 (JP3 +0x658) | table: 0 (render.rs `g14_unk` 0 for G13) | 0 (same generation) | table: 0x4040404; also feeds `unk_58_g14_0` (render.rs 662), a field our G13 template has no slot for | no primary source: table "unknown" -> the builder refuses the render | unknown -> refused |
+| C6 aux_fb width / height | the render's pixels (JP1 +0xb8/+0xbc, JP3 +0x6e0/+0x6e4) | same formula | same formula, offsets per layout | same, offsets per layout | same, offsets per layout |
+
+Notes:
+- Fail-safe direction:
+  - C4 refuses by keeping the template words; the job runs.
+  - C5 "unknown" refuses the render; the job does not run with a value that has no source.
+  - The layout guard (template words must be the captured form) protects both against a silent wrong offset.
+- Correction: the comment in apple_agx_ta_core_mask.h says the field exists "only before G14X". The source has
+  `#[ver(G < G14)]`, i.e. G13 only. Behaviour is unaffected, because G14 is refused by its generation byte. The comment is
+  fixed with the next code change, so as not to move the built candidate's source.
+- The M4 Pro port starts here and needs:
+  - a G16 layout entry (RunVertex / RunFragment for its firmware);
+  - a multi-cluster topology model;
+  - C2 / C3 per cluster;
+  - a primary source for unk_290 / unk_58 on G16 (none today);
+  - no core_mask (no field).
