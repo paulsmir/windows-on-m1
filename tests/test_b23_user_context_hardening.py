@@ -22,6 +22,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - U4: KMD-owned tiler list words corrupted by a user shader carried into
   the next scene, or a restore that runs while a scene is in flight or
   rewrites words the KMD does not own.
+- U4 measurement: a list observation that writes the lists, misses scenes,
+  or ships in a production build.
 """
 from pathlib import Path
 import os
@@ -531,6 +533,94 @@ int main(void) {
         self.assertIn('AppleAgxG3PrivateRestoreLists(', helper)
         self.assertIn('s->Started && !s->GpuDone', helper)
         self.assertIn('ListRestoredWords', helper)
+
+
+class TilerListObservationDiagnostic(unittest.TestCase):
+    """U4 measurement (diagnostic build APPLE_AGX_G3_DIAG_TILER_LISTS only):
+    after every scene retires, partial renders included, the tiler lists of
+    its manager are read (never written) and summarized: KMD-owned words
+    differing from the KMD function, odd block-list words that are not
+    zero, and one hash of all observed words. The receipt decides whether
+    extents 0-1 can be mapped GPU read-only. Production builds carry none
+    of it (agx_diag_absent feature u4-list-hash)."""
+
+    CASE = r'''
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include "apple_agx_g3_private_storage.h"
+int main(void) {
+  APPLE_AGX_G3_PRIVATE_MANAGER m; APPLE_AGX_G3_PRIVATE_LIST_OBSERVATION a, b;
+  unsigned char *cpu = calloc(1, 0x40000), *copy = malloc(0x40000);
+  unsigned *page, *block, restored;
+  assert(cpu && copy);
+  memset(&m, 0, sizeof(m));
+  m.Generation = 5u; m.VaBase = 0x1180000000ULL; m.Blocks = 8u;
+  m.Extents[0].Bytes = APPLE_AGX_G4_TVB_HEAP_BLOCKS * 16u;
+  m.Extents[1].Offset = 0x20000u; m.Extents[1].Bytes = APPLE_AGX_G4_TVB_HEAP_BLOCKS * 8u;
+  page = (unsigned *)cpu; block = (unsigned *)(cpu + 0x20000u);
+  m.Blocks = APPLE_AGX_G4_TVB_HEAP_BLOCKS;
+  assert(AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored));
+  m.Blocks = 8u;
+  memcpy(copy, cpu, 0x40000);
+  assert(AppleAgxG3PrivateObserveLists(cpu, &m, &a));
+  assert(a.Blocks == 8u && a.OwnedMismatches == 0u && a.OddNonZero == 0u && a.Hash);
+  assert(!memcmp(copy, cpu, 0x40000)); /* read-only */
+  block[3] = 9u;
+  assert(AppleAgxG3PrivateObserveLists(cpu, &m, &b));
+  assert(b.OddNonZero == 1u && b.OwnedMismatches == 0u && b.Hash != a.Hash);
+  page[31] ^= 0x10u; block[14] = 0u;
+  assert(AppleAgxG3PrivateObserveLists(cpu, &m, &b));
+  assert(b.OwnedMismatches == 2u && b.OddNonZero == 1u);
+  /* Unbacked blocks are outside the scene. */
+  page[4u*8u] = 0u; block[2u*8u+1u] = 1u;
+  assert(AppleAgxG3PrivateObserveLists(cpu, &m, &b) && b.OwnedMismatches == 2u &&
+         b.OddNonZero == 1u);
+  m.Generation = 0u;
+  assert(!AppleAgxG3PrivateObserveLists(cpu, &m, &b));
+  free(cpu); free(copy);
+  return 0;
+}
+'''
+
+    def test_observation_is_read_only_and_classifies_words(self):
+        compile_run(self, self.CASE, [], includes=[SHARED / 'include'])
+
+    def test_kmd_observation_exists_only_in_the_diagnostic_build(self):
+        g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
+        self.assertIn('AppleAgxG3PrivateObserveLists(', g3)
+        self.assertIn('L"Wom1TilerListHashReceipt"', g3)
+        # Every use sits inside the diagnostic define, in the completion
+        # path (scene retired) and in the receipt export.
+        stripped, pos, out = g3, 0, []
+        opener = '#if defined(APPLE_AGX_G3_DIAG_TILER_LISTS)\n'
+        while True:
+            start = stripped.find(opener, pos)
+            if start < 0:
+                out.append(stripped[pos:]); break
+            out.append(stripped[pos:start])
+            pos = stripped.index('#endif /* APPLE_AGX_G3_DIAG_TILER_LISTS */', start)
+        production = ''.join(out)
+        for word in ('AppleAgxG3PrivateObserveLists', 'Wom1TilerListHashReceipt',
+                     'TilerListRing', 'AdmissionG3ObserveSceneLists'):
+            self.assertNotIn(word, production)
+        complete = function(g3, 'AdmissionGpuvaG3CompleteJobTimestamp')
+        self.assertIn('AdmissionG3ObserveSceneLists(', complete)
+        self.assertLess(complete.index('s->GpuDone=1u;'),
+                        complete.index('AdmissionG3ObserveSceneLists('))
+        self.assertNotIn('APPLE_AGX_G3_DIAG_TILER_LISTS',
+                         (RENDER / 'AppleAgxRenderAdmission.vcxproj').read_text())
+        private = (RENDER / 'src/gpuva_g3_private.h').read_text()
+        self.assertLess(private.index('#if defined(APPLE_AGX_G3_DIAG_TILER_LISTS)'),
+                        private.index('TilerListRing;'))
+        self.assertNotIn('#define APPLE_AGX_G3_DIAG_TILER_LISTS', g3 + private)
+
+    def test_package_check_knows_the_feature(self):
+        import sys
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import agx_diag_absent
+        self.assertEqual(agx_diag_absent.FEATURES['u4-list-hash'],
+                         ('Wom1TilerListHashReceipt'.encode('utf-16-le'),))
 
 
 if __name__ == '__main__':
