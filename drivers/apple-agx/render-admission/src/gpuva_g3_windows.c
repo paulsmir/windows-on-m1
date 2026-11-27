@@ -4044,9 +4044,10 @@ static unsigned int AdmissionG4ComputeParseFlags(ADMISSION_CONTEXT *adapter) {
  * render without a compute command) only while the device reports
  * AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT. */
 static unsigned int AdmissionG4RenderParseFlags(ADMISSION_CONTEXT *adapter) {
-  return adapter != NULL &&
+  /* B23 (C10): every G3 render carries a KMD leased scene (v3/v5). */
+  return APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY | (adapter != NULL &&
       InterlockedCompareExchange(&adapter->GpuRenderTaIndependent, 0, 0) != 0
-      ? APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT : 0u;
+      ? APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT : 0u);
 }
 
 /* Packet: the job's own description (rc102: a successor's is its kicked

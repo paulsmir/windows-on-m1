@@ -225,7 +225,8 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
   if (view != 0) memset(view, 0, sizeof(*view));
   if (access && access->Failure) memset(access->Failure, 0, sizeof(*access->Failure));
   if (!private_data || !view || !access || (!access->Old && !access->Typed) ||
-      (flags & ~APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT) != 0u ||
+      (flags & ~(APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT |
+                 APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY)) != 0u ||
       private_capacity < sizeof(header) ||
       umd_private_bytes < sizeof(header) ||
       umd_private_bytes > private_capacity ||
@@ -252,6 +253,9 @@ static APPLE_AGX_G4_PARSE_RESULT parse_submit(
       header.CommandVa != dma_va || header.CommandBytes != dma_bytes ||
       umd_private_bytes != (unsigned int)header.HeaderBytes + dma_bytes)
     return AppleAgxG4ParseInvalid;
+  if ((flags & APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY) &&
+      header.Version != APPLE_AGX_G4_PRIVATE_VERSION_PRIVATE_VA && !with_compute)
+    return AppleAgxG4ParseUnsupported;
   if (header.Version >= APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA) {
     if (!AppleAgxG4ColorClassValid(header.Reserved))
       return AppleAgxG4ParseUnsupported;
