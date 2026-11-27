@@ -48,7 +48,7 @@ static BOOL CloseHandle(HANDLE f) { fclose(f); return TRUE; }
 typedef union { struct { DWORD LowPart; LONG HighPart; } u; long long QuadPart; } LARGE_INTEGER;
 typedef struct { DWORD dwLength, dwMemoryLoad; unsigned long long ullTotalPhys, ullAvailPhys, ullTotalPageFile,
                  ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; } MEMORYSTATUSEX;
-static unsigned long long g_avail_mb = 4516; /* EXP3015 start_avail */
+static unsigned long long g_avail_mb = 1053; /* EXP3020: available MB at the gate dispatch inside GM */
 static BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX *m) { m->ullAvailPhys = g_avail_mb << 20; return TRUE; }
 static long long g_qpc = 0;
 static BOOL QueryPerformanceCounter(LARGE_INTEGER *t) { t->QuadPart = (g_qpc += 24000); return TRUE; } /* 1 ms */
@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
   const bool big = gm3015 || !strcmp(argv[2], "big");
   g_fail_readback = argc > 3 && !strcmp(argv[3], "noreadback");
   g_fail_read = argc > 3 && !strcmp(argv[3], "noread");
-  if (argc > 3 && !strcmp(argv[3], "lowmem")) g_avail_mb = 4100; /* under 4096 MB + the three sets */
+  if (argc > 3 && !strcmp(argv[3], "lowmem")) g_avail_mb = 300; /* under 256 MB + the three sets (69 MB) */
   AGX_D3D12_OWNER owner = {};
   /* GM-like bindings: five root UAV views spanning the rest of their buffers; params b1 as root constants */
   const unsigned long long sizes_big[5] = {128ull << 20, 210ull << 20, 64ull << 20, 32ull << 20, 256ull << 20};
