@@ -2093,3 +2093,27 @@ Replay of EXP2995 (fixture `tests/fixtures/exp2995_tzcp_typeperf.csv`, test `tes
 | GM FULL3 | 80 | 9 | (not observable) | 16 / 20.0 | 9 (reported) | 0.28 | — | PASS |
 | CPU all8 | 194 | 188 | 100 % | 5 / 5.8 | 1 | 0.277 | 109.94 °C | PASS |
 | CPU P-only | 259 | 247 | 100 % | 6 / 6.3 | 1 | 0.246 | 110.06 °C | PASS |
+
+### 5. Negative controls and the frozen tolerances (architect ruling 2026-11-27)
+The phase and observability tolerances are accepted on two conditions: negative controls must FAIL, and CPU blocks with less than 80 % of engaged samples judgeable are INCONCLUSIVE (instrument). The tolerances are frozen from here; the next zone run is their independent check.
+- **Controls** (`tests/test_zone_gate.py`, class NegativeControls, five seeds each). Closed-loop synthetic CPU block: first-order plant, 0.7 K noise (the EXP2995 CPU ripple), logger phase slips with probability 0.25.
+
+  | Control | Per-sample rules (a)/(b)/(c) | With the model check |
+  |---|---|---|
+  | (i) no proportional term | **passed** | FAIL |
+  | (ii) lag 3 | FAIL | FAIL |
+  | (iii) limit frozen while T rises 5 K over the trip (closed loop, plus an explicit ramp) | FAIL | FAIL |
+  | (iv) correct law with gains 2/2 | FAIL | FAIL |
+  | correct law (positive control) | PASS | PASS |
+
+- **Why (i) slipped through:** with |ΔT| ≤ 3 K judged, the per-sample error from a missing TC1·ΔT term is ≤ 3 points. The 3-point tolerance could never see it. The cause is the 3-point rule combined with the observability cap, not the phase tolerance.
+- **Tightening (part of (a)): model check.**
+  - On the judged samples (four consecutive rows), the mean residual of the declared law, using the best phase, must be ≤ 0.8 × that of the best wrong model.
+  - Wrong models: no proportional term (0, TC2), no integral term (TC1, 0), gains ×2, and the law at lag 3/2.
+  - A wrong model is compared only if its predictions differ from the declared law's by ≥ 0.5 points on average. Otherwise the block cannot identify it, and that is reported as a ZONE_NOTE, not a FAIL.
+  - EXP2995 CPU blocks:
+    - all8: declared 0.36 vs best wrong 0.82 (no integral);
+    - P-only: declared 0.30 vs 0.66.
+    - All separations are ≥ 0.71.
+- **INCONCLUSIVE:** a CPU block with judged/engaged < 80 % prints `ZONE_GATE <block> INCONCLUSIVE (instrument)`, and the tool exits 2 when no block FAILs. ZONE_BLOCK prints `judged_share`, `conform` (share of judged samples), `lag1_only_all` and the model residuals.
+- **EXP2995 replay unchanged:** all8 and P-only PASS (judged 96.9 % / 95.4 %). GM blocks PASS with (a) not observable.
