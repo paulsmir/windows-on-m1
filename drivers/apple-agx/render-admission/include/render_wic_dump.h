@@ -15,7 +15,11 @@
  *   platform calls AdmissionWicCapture from the pipe doorbell, after the run message is in the channel ring; it never
  *   allocates (the platform allocates Buffer / SlotUsed / Kicks at ARM and frees them at FREE).
  * - Copies are bounded: one MSG (the 0x30 G13 run message), at most ADMISSION_WIC_WI_PER_MSG work items of at most
- *   ADMISSION_WIC_WI_BYTES each, at most ADMISSION_WIC_SUB_MAX pointees of at most ADMISSION_WIC_SUB_BYTES each.
+ *   ADMISSION_WIC_WI_BYTES each, at most ADMISSION_WIC_SUB_MAX pointees of at most ADMISSION_WIC_SUB_BYTES each, of
+ *   which at most ADMISSION_WIC_SUB_BIG_MAX (pointees inside objects flagged ADMISSION_WIC_OBJECT_BIG, the render
+ *   microsequences) get ADMISSION_WIC_SUB_BIG_BYTES.
+ * - Pointers are found at every 4-byte offset: first the 8-aligned ones, then those at 4 mod 8 (EXP2992: the TA and 3D
+ *   work commands hold their microsequence pointer at +0x474 / +0x14, which the 8-step scan never read).
  *   Only memory inside the caller's firmware-object table (the render template's queue objects) is ever read; a
  *   pointer outside it stays a value inside the copied item and is never dereferenced.
  * - A capture that finds no free slot is a counted drop; capture never waits.
@@ -33,9 +37,13 @@
 #define ADMISSION_WIC_WI_PER_MSG 2u
 #define ADMISSION_WIC_SUB_BYTES 0x200u
 #define ADMISSION_WIC_SUB_MAX 24u
-/* worst case: MSG + 2 WI + 24 SUB, each with its record header (MISS headers replace WI ones) */
-#define ADMISSION_WIC_SLOT_BYTES 0x5400u
-#define ADMISSION_WIC_MAX_SLOTS 448u   /* TA + 3D + CL; <= 9.4 MiB of slots */
+#define ADMISSION_WIC_SUB_BIG_BYTES 0x800u   /* a render microsequence (StartFragment..RetireStamp) exceeds 0x200 */
+#define ADMISSION_WIC_SUB_BIG_MAX 2u
+#define ADMISSION_WIC_OBJECT_BIG 1u          /* ADMISSION_WIC_OBJECT.Reserved flag */
+/* worst case: MSG + 2 WI + 24 SUB (2 of them big), each with its record header (MISS headers replace WI ones):
+ * 0x50 + 2 * 0x1020 + 24 * 0x220 + 2 * 0x600 = 0x5f90 */
+#define ADMISSION_WIC_SLOT_BYTES 0x6000u
+#define ADMISSION_WIC_MAX_SLOTS 448u   /* TA + 3D + CL; <= 10.5 MiB of slots */
 #define ADMISSION_WIC_KICK_CAPACITY 8192u
 #define ADMISSION_WIC_MIN_GPU_VA 0x10000ull   /* objects below this are never resolvable (no firmware object lives there) */
 
@@ -46,8 +54,18 @@
 typedef struct _ADMISSION_WIC_OBJECT {
   unsigned long long GpuVa;
   const void *Data;
-  unsigned int Size, Reserved;
+  unsigned int Size, Reserved;   /* Reserved: ADMISSION_WIC_OBJECT_* flags */
 } ADMISSION_WIC_OBJECT;
+
+/* the flags of a render-template object by its layout name: the GPUMicroSequence objects get the big pointee budget */
+static unsigned int AdmissionWicObjectFlags(const char *Name) {
+  static const char micro[] = "GPUMicroSequence";
+  unsigned int i;
+  if (!Name) return 0u;
+  for (i = 0u; i + 1u < sizeof(micro); ++i)
+    if (Name[i] != micro[i]) return 0u;
+  return ADMISSION_WIC_OBJECT_BIG;
+}
 
 typedef struct _ADMISSION_WIC_KICK {
   unsigned int TUs;
@@ -167,7 +185,7 @@ static unsigned int AdmissionWicRecord(unsigned char *Slot, unsigned int Used, c
 static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsigned int Pipe,
     const unsigned char *Message, const unsigned long long *WorkRing, unsigned int Capacity,
     const ADMISSION_WIC_OBJECT *Objects, unsigned int ObjectCount, unsigned long long TUs) {
-  unsigned int slot, used = 0u, head, count, k, subs = 0u, seen = 0u;
+  unsigned int slot, used = 0u, head, count, k, subs = 0u, seen = 0u, bigs = 0u, phase;
   unsigned long long seenVa[ADMISSION_WIC_SUB_MAX];
   unsigned char *d;
   unsigned int *captured;
@@ -208,8 +226,9 @@ static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsign
     if (n > ADMISSION_WIC_WI_BYTES) n = ADMISSION_WIC_WI_BYTES;
     wi = (const unsigned char *)o->Data + off;
     used = AdmissionWicRecord(d, used, "WI  ", Ring, Pipe, slot, TUs, va, wi, n);
-    /* one level of pointees, firmware objects only, de-duplicated per item */
-    for (w = 0u; w + 8u <= n && subs < ADMISSION_WIC_SUB_MAX; w += 8u) {
+    /* one level of pointees, firmware objects only, de-duplicated per item; 8-aligned offsets first, then 4 mod 8 */
+    for (phase = 0u; phase < 2u; ++phase)
+    for (w = phase * 4u; w + 8u <= n && subs < ADMISSION_WIC_SUB_MAX; w += 8u) {
       const unsigned long long p = AdmissionWicGetU64(wi + w);
       unsigned int poff = 0u, m, j, dup = 0u;
       const ADMISSION_WIC_OBJECT *po;
@@ -220,7 +239,12 @@ static int AdmissionWicCapture(ADMISSION_WIC_STATE *S, unsigned int Ring, unsign
       if (dup) continue;
       seenVa[seen++] = p;
       m = po->Size - poff;
-      if (m > ADMISSION_WIC_SUB_BYTES) m = ADMISSION_WIC_SUB_BYTES;
+      if ((po->Reserved & ADMISSION_WIC_OBJECT_BIG) && bigs < ADMISSION_WIC_SUB_BIG_MAX) {
+        if (m > ADMISSION_WIC_SUB_BIG_BYTES) m = ADMISSION_WIC_SUB_BIG_BYTES;
+        ++bigs;
+      } else if (m > ADMISSION_WIC_SUB_BYTES) {
+        m = ADMISSION_WIC_SUB_BYTES;
+      }
       used = AdmissionWicRecord(d, used, "SUB ", Ring, Pipe, slot, TUs, p, (const unsigned char *)po->Data + poff, m);
       ++subs;
     }

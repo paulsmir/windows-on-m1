@@ -209,11 +209,82 @@ class Wiring(unittest.TestCase):
         norm = lambda v: [x.replace("ADMISSION_WIC_QUERY_DATA", "D").replace("WICQ_DATA", "D") for x in v]
         self.assertEqual(norm(fields(kq)), norm(fields(pq)))
         self.assertIn("#define ADMISSION_WIC_QUERY_DATA ADMISSION_WIC_SLOT_BYTES", k)
-        self.assertIn("#define ADMISSION_WIC_SLOT_BYTES 0x5400u", k)
-        self.assertIn("#define WICQ_DATA 0x5400u", PROBE_H.read_text())
+        self.assertIn("#define ADMISSION_WIC_SLOT_BYTES 0x6000u", k)
+        self.assertIn("#define WICQ_DATA 0x6000u", PROBE_H.read_text())
         for name, val in (("STATUS", 0), ("ARM", 1), ("READ_SLOT", 2), ("READ_KICKS", 3), ("FREE", 4)):
             self.assertIn(f"#define ADMISSION_WIC_CMD_{name} {val}u", k)
             self.assertIn(f"#define WICQ_{name} {val}u", PROBE_H.read_text())
+
+
+ALIGN_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define ADMISSION_WIC_INC(p) __atomic_add_fetch((p), 1u, __ATOMIC_SEQ_CST)
+#define ADMISSION_WIC_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define ADMISSION_WIC_LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#include "render_wic_dump.h"
+#define BASE 0x1503800000ULL
+static unsigned char ta[1564], d3[2420], msta[4096], ms3d[4096], other[4096];
+static void put64(unsigned char *p, unsigned long long v) { memcpy(p, &v, 8); }
+int main(int argc, char **argv) {
+  static ADMISSION_WIC_STATE s; static unsigned used[4]; static ADMISSION_WIC_KICK kicks[16];
+  ADMISSION_WIC_OBJECT objs[5]; unsigned long long rb[8] = {0}; unsigned char m[0x30] = {0}; unsigned i, head;
+  unsigned char *buf = calloc(4, ADMISSION_WIC_SLOT_BYTES), *out = malloc(ADMISSION_WIC_SLOT_BYTES); FILE *f;
+  (void)argc;
+  printf("flags %u %u %u %u\n", AdmissionWicObjectFlags("GPUMicroSequence"), AdmissionWicObjectFlags("WorkCommandTA"),
+         AdmissionWicObjectFlags("GPUMicro"), AdmissionWicObjectFlags(0));
+  for (i = 0; i < sizeof(msta); ++i) { msta[i] = 0x11; ms3d[i] = 0x33; other[i] = 0x77; }
+  objs[0] = (ADMISSION_WIC_OBJECT){BASE + 0x10000, ta, sizeof(ta), 0};
+  objs[1] = (ADMISSION_WIC_OBJECT){BASE + 0x20000, d3, sizeof(d3), 0};
+  objs[2] = (ADMISSION_WIC_OBJECT){BASE + 0x30000, msta, sizeof(msta), AdmissionWicObjectFlags("GPUMicroSequence")};
+  objs[3] = (ADMISSION_WIC_OBJECT){BASE + 0x40000, ms3d, sizeof(ms3d), AdmissionWicObjectFlags("GPUMicroSequence")};
+  objs[4] = (ADMISSION_WIC_OBJECT){BASE + 0x50000, other, sizeof(other), 0};
+  /* EXP2992 layout: WorkCommandTA +0x474 and WorkCommand3D +0x14 (4 mod 8) hold the microsequence pointers */
+  put64(ta + 0x474, BASE + 0x30000); put64(ta + 0x50, BASE + 0x50000);
+  put64(d3 + 0x14, BASE + 0x40000); put64(d3 + 0x20, BASE + 0x50000);
+  s.Slots = 4; s.MaxTa = 1; s.Max3d = 1; s.Buffer = buf; s.SlotUsed = used; s.Kicks = kicks;
+  rb[1] = BASE + 0x10000; head = 2; memcpy(m + 12, &head, 4);
+  printf("ta %d\n", AdmissionWicCapture(&s, 4, 0, m, rb, 8, objs, 5, 10));
+  rb[3] = BASE + 0x20000; head = 4; memcpy(m + 12, &head, 4);
+  printf("d3 %d\n", AdmissionWicCapture(&s, 5, 1, m, rb, 8, objs, 5, 20));
+  f = fopen(argv[1], "wb");
+  for (i = 0; i < 4; ++i) { unsigned n = AdmissionWicReadSlot(&s, i, out, ADMISSION_WIC_SLOT_BYTES); if (n) fwrite(out, 1, n, f); }
+  fclose(f);
+  return 0;
+}
+"""
+
+
+class WicDumpAlignment(unittest.TestCase):
+    """EXP2992: the microsequence pointers sit at 4-mod-8 offsets of the work commands; they must be captured, with the
+    big budget, after the 8-aligned pointees (so the existing SUB order and budget are unchanged)."""
+    def test_unaligned_microsequence_pointers(self):
+        tmp = tempfile.mkdtemp()
+        src = pathlib.Path(tmp) / "a.c"; exe = pathlib.Path(tmp) / "a"; rec = pathlib.Path(tmp) / "r.bin"
+        src.write_text(ALIGN_C)
+        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                        "-fsanitize=address,undefined", "-I", str(INC), str(src), "-o", str(exe)], check=True,
+                       capture_output=True)
+        out = subprocess.run([str(exe), str(rec)], check=True, capture_output=True, text=True).stdout
+        self.assertIn("flags 1 0 0 0", out)
+        self.assertIn("ta 1", out)
+        self.assertIn("d3 1", out)
+        hdr = json.dumps({"chan_layout": "v13", "msg_layout": "v13", "va_ranges": [["0x1500000000", "0x15ffffffff"]]}).encode()
+        p = pathlib.Path(tmp) / "a.wic"
+        p.write_bytes(b"WIC1" + struct.pack("<III", 1, len(hdr), 0) + hdr + rec.read_bytes())
+        _, recs = w.read(str(p))
+        for item, micro, fill in ((0, 0x1503830000, 0x11), (1, 0x1503840000, 0x33)):
+            subs = [r for r in recs if r["item"] == item and r["kind"] == "SUB"]
+            self.assertEqual([r["va"] for r in subs], [0x1503850000, micro])   # aligned first, then 4 mod 8
+            self.assertEqual(len(subs[0]["data"]), 0x200)
+            self.assertEqual(len(subs[1]["data"]), 0x800)
+            self.assertEqual(subs[1]["data"], bytes([fill]) * 0x800)
+
+    def test_backend_flags_template_microsequences(self):
+        cap = body(BACKEND.read_text(), "static VOID AdmissionWicDoorbell(")
+        self.assertIn("AdmissionWicObjectFlags(layouts[index].Name)", cap)
+        self.assertIn("index < layoutCount", cap)
 
 
 if __name__ == "__main__":

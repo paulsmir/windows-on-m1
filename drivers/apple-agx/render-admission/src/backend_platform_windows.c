@@ -4309,6 +4309,8 @@ static VOID AdmissionWicDoorbell(ADMISSION_PLATFORM_RUNTIME *runtime, APPLE_AGX_
   const APPLE_AGX_BACKEND_U64 *ring;
   ULONGLONG now, tus;
   ULONG pipe, channel, write, capacity, index, count = 0u;
+  const APPLE_AGX_RENDER_TEMPLATE_OBJECT_LAYOUT *layouts;
+  APPLE_AGX_U32 layoutCount;
   InterlockedIncrement(&runtime->WicInFlight);
   if (InterlockedCompareExchange(&runtime->WicArmed, 0, 0) == 0 || runtime->WicQpcFrequency == 0u)
     goto Out;
@@ -4342,13 +4344,17 @@ static VOID AdmissionWicDoorbell(ADMISSION_PLATFORM_RUNTIME *runtime, APPLE_AGX_
   message = binding->RingCpuAddress +
       ((write + APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT - 1u) % APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT) *
           APPLE_AGX_G13_RUN_MESSAGE_SIZE;
+  layouts = AppleAgxRenderTemplateObjectLayouts();
+  layoutCount = AppleAgxRenderTemplateObjectCount();
   for (index = 0u; index < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT; ++index) {
     const APPLE_AGX_EXP208_RELOCATION_OBJECT *object = &runtime->QueueObjects[index];
     if (object->Data == NULL || object->Size == 0u) continue;
     runtime->WicObjects[count].GpuVa = object->GpuVa;
     runtime->WicObjects[count].Data = object->Data;
     runtime->WicObjects[count].Size = object->Size;
-    runtime->WicObjects[count].Reserved = 0u;
+    /* EXP2992: the render microsequences (template GPUMicroSequence objects) get the big pointee budget */
+    runtime->WicObjects[count].Reserved =
+        layouts != NULL && index < layoutCount ? AdmissionWicObjectFlags(layouts[index].Name) : 0u;
     ++count;
   }
   for (index = 0u; index < APPLE_AGX_RENDER_SHARED_MEMORY_OBJECT_COUNT; ++index) {
