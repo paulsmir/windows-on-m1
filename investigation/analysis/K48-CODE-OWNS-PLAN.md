@@ -152,3 +152,49 @@ Only if order 1's result is PARTIAL or MISS.
   transplant shows that code owns its gap.
 - Next: the partial k48 transplant (Apple main + our preamble, and the reverse) as the discriminator for the >= 0.1 ms the
   countable differences do not explain; and a per-group accounting of fixed work.
+
+## 5. Source or compiler? (architect order 2026-11-27, items 1 and 3; evidence R unless marked)
+
+**Apple's inputs.**
+- The macOS Metal cache (.local/reference/macos-metal-cache-20261028, com.apple.metal/32024/libraries.data) holds 248
+  metallibs with AIR bitcode. Homebrew llvm-dis reads them; the dumps are in .local/metal-oracle/air (.local only).
+- GravityMark generates its MSL and its HLSL from one engine source.
+
+| kernel | AIR twin (fingerprint) | loop shape, Apple vs ours | verdict |
+|---|---|---|---|
+| k48 97efffb3 (m208) | lib184 / lib200 (2 atomic add + 1 or, constants 55 and 0x2000, 9 vec4 record stores) | same guard chain and one data-dependent for.body on both sides | (C), no loop-level transformation |
+| traversal 7aa43c6c (m183) | lib169 (9 buffers, 5 add + 3 or atomics, one loop with 18 device loads = m183's in-loop count) | one loop on both sides: ours 21 / Apple 18 in-loop loads | (C) |
+| k49 6cf11e8a (m207, medium) | lib194 / lib199 (a826 family, loop 8 device + 1 threadgroup load) | one loop: ours 11 + 3 threadgroup / Apple 8 + 1 | (C) |
+
+**k48, instruction level (production compile vs m208).**
+- Before the loop: ours 620 instrs, 60 loads, 55 waits, 11 shared ops; Apple 592, 64, 35, 6.
+- Loop: ours 173, 9 loads, 15 waits; Apple 142, 8 loads, 12 waits. Total 801 vs 745.
+- Guard sequence: Apple "X LL w" against ours "B LL ww". The same guards and the same loads; no load is hoisted above an
+  early exit.
+- The extra waits are the per-slot split (two loads on slots 0 and 1 -> two waits). EXP2315 measured that kind of wait
+  removal in k48 at -0.005 ms.
+- So the counts explain little of the measured 0.189 ms (I). The remaining candidates are dynamic instruction forms:
+  - load address arithmetic (a 64-bit address per load, the C1 form);
+  - register-cache hints;
+  - instruction order and pairing.
+
+**Traversal and k49: the known form differences (T6, 2026-11-10).**
+- Adjacent CB words (193 / 195) are loaded separately.
+- CB reads whose index comes from threadgroup memory are not hoisted or merged: load_shared is not reorderable in NIR.
+- In k49 the opt-in LICM switch skips the kernel, because its body sits in a one-pass wrapper loop headed by a barrier.
+- These are compiler items, with legality on our side:
+  - no threadgroup store, atomic or barrier in the loop;
+  - CB size known, or soft-fault loads.
+- EXP2183 (the switch on the traversal) showed no frame gain.
+
+**Correction.** The earlier "loop 398 instrs / 42 loads" accounting was a parse error: our binary listing prints branch
+targets in decimal, and I read them as hex.
+
+## 6. The quantity we can legitimately chase (architect item 4)
+- For each kernel: T_ours - T_best(our DXIL).
+  - T_best is Apple's binary where the source is the same (all three kernels above are (C)).
+  - Otherwise it is hand-written AGX for the hot loop.
+- k48: 0.189 ms measured (EXP3022). Traversal and k49: their transplant D, once measured.
+- Each measured D is an upper bound for what a compiler can reach on our input, because the algorithm is the same.
+- The compiler work items come from the M1..M3 "mutation" variants: one of our forms inserted into Apple's binary per
+  switch. They price each form instead of inferring it from static counts.
