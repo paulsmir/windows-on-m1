@@ -308,3 +308,29 @@ Per Execute measure-d3d12-ingress-exec {Execute number, ingress value, pending a
 swapchain buffer, position since the queue's Present, issue qpc, us from issue to pass}. The pass time comes from the
 same OS wait C2 uses (hAsyncEvent + one persistent worker per queue), so the run also tests the C2 mechanism.
 tools/agx_ingress_exec.py → INGRESS_EXEC / _WAIT / _SWAPCHAIN / _POSITION, C2_PRICE / N_PRICE, ETW_CHECK.
+
+## RULING after EXP3027 (architect, 2026-11-27): N dropped, C2 prototype
+- **Variant N is dropped.** In EXP3027 every pending Execute writes a swapchain buffer (swap1_pending1 = 4320 = all pending, swap0_pending1 = 0), so N would gate exactly the same Executes as C2.
+- **Corrected price** (tool fix 6a8ead46e, 4d8f786e8; the earlier tool mixed three clocks):
+  - C2_PRICE: 4.33 ms per frame, share 0.22 of a 19.7 ms traced frame. This is an upper bound.
+  - C2_IDLE: 3.8 ms per frame, a static estimate. GPU backlog at issue p50 30.3 ms vs wait p50 33.4 ms; the GPU would run dry in 58 % of the waits.
+  - Only a run decides. The C2 prototype is built OFF by default on the standing lineage, with the verdict on the FULL change in frames per second.
+
+## Present-release timeline (offline, EXP2996-dx DxgKrnl ETW; event ids from the 26100 manifest)
+| what | event | finding |
+|---|---|---|
+| release signal | 551 by pid 0x540 | always at a VSync: 411/411 within 0.065 ms after VSyncDPC (id 17), p50 0.016 ms |
+| release cadence | 551 | one value per composed frame; 75 % of consecutive releases exactly one refresh apart (16.72 ms) |
+| GM wait target | 244 FUTURE on GM's queue | the value two releases ahead of the last released (401/411; 10 one ahead) |
+| wait length | 244 → 551 | crosses 2 VSyncs (292) or 3 (119); p50 29.1 ms |
+| wait issue | 244 | 5.3 ms (p50) after the preceding present token submission (PresentHistory 172, pid 4) |
+| compositor pick-up | 172 pid 4 → 172 pid 0 | each present token is consumed at the first VSync after its submission (p50 11.1 ms = alignment to the next refresh); the release of the previous buffer follows 16 us later |
+| our GPU today | owner context DMA packets | idle 0.9 % of the trace: saturated, kept busy by the early starts |
+
+**Reading (labels: R from the trace, I inference).**
+- (R) The release is VSync-locked and our present token is picked up at the next VSync. The compositor's pick-up of our present is therefore not the long interval: it is bounded by refresh alignment.
+- (R) What makes the wait about two refresh periods long: GM issues the next frame's first Execute two presents ahead of the compositor. The buffer it needs is released only after the compositor has consumed two more frames.
+- (I) Under the contract, that frame's GPU work cannot start before the release VSync, so the GPU idles from finishing the preceding frame to the next VSync. That is the refresh-phase quantization, 0 to 16.7 ms, mitigated only by the GPU depth left at that moment.
+- (I) A conformant driver pays the same in this configuration: windowed flip model, GPU-bound below the refresh rate, two releases ahead. The release is "normally already satisfied" only when the frame rate exceeds the refresh rate or the swapchain gives one more buffer of slack.
+- (U) The 29 % of waits that cross three VSyncs are missed refreshes. Whether GM's own 55.8 fps explains them or our present-to-flip latency adds to them needs the per-frame join below.
+- **Measurement that would settle U.** Join the UMD present and GPU-completion receipts with this ETW through the sync anchor (dxg-sync-anchor.txt). Per frame, take GPU completion of frame K, then the token submission, then the VSync consumption. If completion is followed by consumption at the next VSync in nearly all frames, the cost is the contract plus the refresh, not our present timing.
