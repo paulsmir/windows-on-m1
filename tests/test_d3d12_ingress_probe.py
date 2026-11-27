@@ -164,5 +164,55 @@ class IngressProbe(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, target + result.stdout + result.stderr)
 
 
+class DiagnosticBuildOnly(unittest.TestCase):
+    """Architect 2026-11-27: the diagnostic is compiled in only under APPLE_AGX_D3D12_DIAG_INGRESS, which only the
+    experiment recipe sets (vcxproj AppleAgxDiagIngress / env AppleAgxDiagIngress=true for the x64/x86 scripts), and
+    tools/agx_diag_absent.py refuses a standing candidate that carries its markers."""
+    def test_every_diagnostic_site_is_under_the_define(self):
+        src = DDI.read_text()
+        for site in ('#include "agx_d3d12_ingress_probe.h"', 'AgxD3d12IngressProbe ingress;',
+                     'IngressProbeCreate(device, queue, arg->hRTCommandQueue', 'IngressProbeDestroy(device, queue);',
+                     'IngressProbeExecute(queue);', 'static void IngressProbeCreate('):
+            i = src.index(site)
+            guard = src.rfind('#if', 0, i)
+            self.assertGreater(src.rfind('#endif', 0, i), -2)
+            self.assertLess(src.rfind('#endif', 0, i), guard, site)
+            self.assertIn('APPLE_AGX_D3D12_DIAG_INGRESS', src[guard:src.index('\n', guard)], site)
+
+    def test_build_paths_set_the_define_only_on_request(self):
+        umd = ROOT / 'drivers/apple-agx/render-admission/umd'
+        proj = (umd / 'AppleAgxRenderAdmissionUmd.vcxproj').read_text()
+        self.assertIn("<AppleAgxDiagIngressDefinition Condition=\"'$(AppleAgxDiagIngress)' == 'true'\">"
+                      "APPLE_AGX_D3D12_DIAG_INGRESS=1;</AppleAgxDiagIngressDefinition>", proj)
+        self.assertIn('$(AppleAgxDiagIngressDefinition)%(PreprocessorDefinitions)', proj)
+        self.assertEqual(proj.count('APPLE_AGX_D3D12_DIAG_INGRESS'), 1)
+        for f in ('build-umd-x64.ps1', 'build-umd-x86-native.ps1'):
+            text = (umd / f).read_text()
+            self.assertIn("if ($env:AppleAgxDiagIngress -eq 'true') { $defines += '/DAPPLE_AGX_D3D12_DIAG_INGRESS=1' }", text)
+            self.assertEqual(text.count('APPLE_AGX_D3D12_DIAG_INGRESS'), 1, f)
+
+    def test_package_check(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('g', ROOT / 'tools/agx_diag_absent.py')
+        g = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(g)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            (p / 'AppleAgxRenderAdmissionUmd.dll').write_bytes(b'MZ' + b'\0' * 64 + b'measure-d3d12-queue-sync\0')
+            self.assertEqual(g.main([d]), 0)                              # standing: absent
+            self.assertEqual(g.main([d, '--expect', 'c84-ingress']), 1)   # experiment built without the define
+            markers = b'\0'.join(g.FEATURES['c84-ingress'])
+            (p / 'AppleAgxRenderAdmissionUmdX64.dll').write_bytes(b'MZ' + markers)
+            self.assertEqual(g.main([d]), 1)                              # standing candidate carrying it: refused
+            self.assertEqual(g.main([d, '--expect', 'c84-ingress']), 0)
+            (p / 'AppleAgxRenderAdmissionUmdX64.dll').write_bytes(b'MZ' + g.FEATURES['c84-ingress'][1])
+            self.assertEqual(g.main([d, '--expect', 'c84-ingress']), 1)   # partial
+            self.assertEqual(g.main([d]), 1)
+        # the receipt tags the DDI emits are exactly the markers the check looks for
+        src = DDI.read_text()
+        for m in g.FEATURES['c84-ingress']:
+            self.assertIn('"' + m.decode() + '"', src)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -34,6 +34,8 @@ if ($result.exit -ne 0 -or $result.architecture -ne 'x86') { throw 'closure is n
 $defines = @('/DAPPLE_AGX_UMD_NATIVE_FRONTEND=1', '/DADMISSION_UMD_PIPE_FACTORY_TEST=1',
   '/DAPPLE_AGX_GPUVA_WINSYS=1', '/DAPPLE_AGX_EXP907_FRAME_RECEIPT=1',
   '/DAPPLE_AGX_D3D12_NATIVE_OWNER=1', '/DAPPLE_AGX_UMD_ADMISSION_TRACE=1', '/DNOMINMAX=1')
+# diagnostic builds only (D3D12-C84; vcxproj AppleAgxDiagIngress): never set by the standing recipe
+if ($env:AppleAgxDiagIngress -eq 'true') { $defines += '/DAPPLE_AGX_D3D12_DIAG_INGRESS=1' }
 # C44: a closure with the DXIL frontend (agx_dxil_to_nir) also brings the
 # dxil-spirv libraries (its NativeRuntime.props defines APPLE_AGX_D3D12_DXIL)
 $resultText = Get-Content (Join-Path $Closure 'result.json') -Raw
