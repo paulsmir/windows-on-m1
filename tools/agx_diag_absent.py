@@ -17,7 +17,7 @@ import sys
 FEATURES = {
     # D3D12-C84 premise diagnostic (agx_d3d12_ingress_probe.h, APPLE_AGX_D3D12_DIAG_INGRESS)
     "c84-ingress": (b"APPLE_AGX_D3D12_INGRESS_PROBE", b"measure-d3d12-ingress-probe", b"measure-d3d12-ingress-setup",
-                    b"measure-d3d12-ingress-final"),
+                    b"measure-d3d12-ingress-final", b"measure-d3d12-ingress-exec"),
 }
 SUFFIXES = {".dll", ".sys", ".exe"}
 

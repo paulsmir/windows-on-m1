@@ -126,7 +126,8 @@ class IngressProbe(unittest.TestCase):
         source = DDI.read_text()
         create = body(source, 'static void IngressProbeCreate(')
         self.assertIn('"APPLE_AGX_D3D12_INGRESS_PROBE"', create)
-        self.assertRegex(create, r"!= 1 \|\| option\[0\] != '1'\) return;")
+        # mode 1 (premise probe) or 2 (C84 receipt, tests/test_d3d12_ingress_receipt.py); anything else = off
+        self.assertRegex(create, r"!= 1 \|\|\s+\(option\[0\] != '1' && option\[0\] != '2'\)\)\s+return;")
         execute = body(source, 'static void IngressProbeExecute(')
         self.assertTrue(execute.lstrip().split('{', 1)[1].lstrip().startswith('if (!queue->ingress_probe) return;'))
         # nothing waits on the probe fences: no GPU or CPU wait callback in the diagnostic
@@ -135,7 +136,7 @@ class IngressProbe(unittest.TestCase):
             self.assertNotIn('WaitForSynchronizationObject', text, name)
         self.assertIn('5000u', execute)  # bounded poll
         ecl = body(source, 'static VOID APIENTRY ExecuteCommandLists(')
-        self.assertLess(ecl.index('IngressProbeExecute(queue)'), ecl.index('AgxD3d12OwnerLock(owner)'))
+        self.assertLess(ecl.index('IngressProbeExecute(queue, swapchain)'), ecl.index('AgxD3d12OwnerLock(owner)'))
         destroy = body(source, 'static VOID APIENTRY DestroyCommandQueue(')
         self.assertLess(destroy.index('IngressProbeDestroy(device, queue)'), destroy.index('pfnDestroyContextCb(queue->runtime, &destroy)'))
 
@@ -172,7 +173,7 @@ class DiagnosticBuildOnly(unittest.TestCase):
         src = DDI.read_text()
         for site in ('#include "agx_d3d12_ingress_probe.h"', 'AgxD3d12IngressProbe ingress;',
                      'IngressProbeCreate(device, queue, arg->hRTCommandQueue', 'IngressProbeDestroy(device, queue);',
-                     'IngressProbeExecute(queue);', 'static void IngressProbeCreate('):
+                     'IngressProbeExecute(queue, swapchain);', 'static void IngressProbeCreate('):
             i = src.index(site)
             guard = src.rfind('#if', 0, i)
             self.assertGreater(src.rfind('#endif', 0, i), -2)
