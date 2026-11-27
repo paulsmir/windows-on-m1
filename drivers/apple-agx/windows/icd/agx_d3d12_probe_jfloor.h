@@ -46,7 +46,8 @@
 #define JFLOOR_N 64u
 #define JFLOOR_SHAPES 11u
 #define JFLOOR_LADDER0 7u
-#define JFLOOR_GATE_FILLERS 6u
+#define JFLOOR_GATE_FILLERS 6u      /* v2 fixed prefix; v2.1 sizes it per shape, never below this */
+#define JFLOOR_GATE_FILLERS_MAX 96u
 static const char *const jfloor_names[JFLOOR_SHAPES] = {"D1", "D2N", "D2B", "R1", "R1B", "EI", "EIB",
                                                          "L1K", "L2K", "L4K", "L8K"};
 static const UINT jfloor_ladder[JFLOOR_SHAPES - JFLOOR_LADDER0] = {1024u, 2048u, 4096u, 8192u};
@@ -173,7 +174,7 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
     memcpy(&constants[1], &a, 4);
     memcpy(&constants[2], &b, 4);
     fparams[0].Constants.Num32BitValues = 3;
-    printf("JFLOOR pid=%u N=%u shapes=%u v2 gated fillers=%u\n", pid, JFLOOR_N, JFLOOR_SHAPES, JFLOOR_GATE_FILLERS);
+    printf("JFLOOR pid=%u N=%u shapes=%u v2.1 gated fillers>=%u sized per shape\n", pid, JFLOOR_N, JFLOOR_SHAPES, JFLOOR_GATE_FILLERS);
     for (UINT r = 0; r < JFLOOR_SHAPES - JFLOOR_LADDER0; ++r) rung_period[r] = -1.0;
     for (UINT r = 0; r < 3u && SUCCEEDED(hr); ++r) {
         const D3D12_ROOT_SIGNATURE_DESC *d = r == 0 ? &cdesc : r == 1 ? &gdesc : &fdesc;
@@ -257,7 +258,8 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
         UINT64 last = 0;
         UINT n = 0, lost = 0, k, late = 0;
         UINT64 ahead = 0;
-        double period[3], span[3], gap[3], ta[3], pre[3], submit_us;
+        UINT holds = 0, fillers = JFLOOR_GATE_FILLERS;
+        double period[3], span[3], gap[3], ta[3], pre[3], submit_us, filler_us = 0.0, pass_us = 0.0;
         for (UINT i = 0; i < JFLOOR_N && SUCCEEDED(hr); ++i) {
             hr = ID3D12CommandAllocator_Reset(alloc[i]);
             if (SUCCEEDED(hr)) hr = ID3D12GraphicsCommandList_Reset(list[i], alloc[i],
@@ -273,13 +275,34 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
             if (SUCCEEDED(hr) && filler_signal[fill]) hr = clktwin_wait(fence, event, filler_signal[fill]);
             if (SUCCEEDED(hr)) hr = clktwin_exec(queue, fence, list[JFLOOR_N + fill], filler_signal[fill] = ++signal);
             fill ^= 1u;
+            ++holds;
             QueryPerformanceCounter(&now);
         } while (SUCCEEDED(hr) && now.QuadPart - t0.QuadPart < f.QuadPart);
         if (SUCCEEDED(hr) && filler_signal[fill]) hr = clktwin_wait(fence, event, filler_signal[fill]);
+        /* v2.1 (EXP2982: every v2 shape GATE_LATE, render submits 2.3-3.7 ms each at P 600 MHz): the filler GPU time from
+         * the hold (two in flight, so one filler per completion) and the CPU submit time of an unrecorded pass of the same
+         * N lists size the prefix: fillers >= 1.5 x N x submit / filler + 2, clamped to [6, 96]. The pass runs before the
+         * timed burst; its records are older than t0 and never collected. */
+        QueryPerformanceCounter(&now);
+        filler_us = holds ? 1e6 * (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart / (double)holds : 0.0;
+        QueryPerformanceCounter(&t0);
+        for (UINT i = 0; i < JFLOOR_N && SUCCEEDED(hr); ++i) {
+            ID3D12CommandList *one[] = {(ID3D12CommandList *)list[i]};
+            ID3D12CommandQueue_ExecuteCommandLists(queue, 1, one);
+        }
+        QueryPerformanceCounter(&t1);
+        pass_us = 1e6 * (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart;
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(queue, fence, last = ++signal);
+        if (SUCCEEDED(hr)) hr = clktwin_wait(fence, event, last);
+        if (filler_us > 0.0) {
+            const double want = 1.5 * pass_us / filler_us + 2.0;
+            fillers = want < (double)JFLOOR_GATE_FILLERS ? JFLOOR_GATE_FILLERS
+                    : want > (double)JFLOOR_GATE_FILLERS_MAX ? JFLOOR_GATE_FILLERS_MAX : (UINT)want + 1u;
+        }
         if (SUCCEEDED(hr)) hr = q3_completions(device, 0, rec);
         if (SUCCEEDED(hr)) cursor = rec->Newest;
         /* v2 gate: fillers ahead keep the GPU at P6 while the CPU queues the burst behind queue->Wait(gate) */
-        for (UINT j = 0; j < JFLOOR_GATE_FILLERS && SUCCEEDED(hr); ++j)
+        for (UINT j = 0; j < fillers && SUCCEEDED(hr); ++j)
             hr = clktwin_exec(queue, fence, list[JFLOOR_N + (j & 1u)], ahead = ++signal);
         if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(queue, gate, ++gate_value);
         QueryPerformanceCounter(&t0);
@@ -320,6 +343,8 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
         printf("JFLOOR_SHAPE %s n %u period_us %.2f p10 %.2f p90 %.2f span_us %.2f gap_us %.2f ta_us %.2f pre_us %.2f "
                "submit_us %.2f lost %u%s hr=0x%08lx\n", jfloor_names[s], n, period[0], period[1], period[2], span[0], gap[0],
                ta[0], pre[0], submit_us, lost, late ? " GATE_LATE" : "", (unsigned long)hr);
+        printf("JFLOOR_GATE %s fillers %u filler_us %.1f pass_submit_us %.1f late %u\n", jfloor_names[s], fillers,
+               filler_us, pass_us, late);
         if (n + 2u >= JFLOOR_N && !lost) ++complete;
     }
     if (filler_signal[0]) (void)clktwin_wait(fence, event, filler_signal[0]);

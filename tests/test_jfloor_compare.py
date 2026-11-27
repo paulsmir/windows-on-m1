@@ -160,6 +160,11 @@ class Wiring(unittest.TestCase):
         self.assertIn(lad, metal)
         self.assertIn('y <= 2.0 * r1_period', h)
         self.assertIn('y <= 2.0 * r1_period', metal)
+        # v2.1: the filler prefix is sized per shape from a measured submit pass (EXP2982: v2 GATE_LATE on every shape)
+        self.assertIn('#define JFLOOR_GATE_FILLERS_MAX 96u', h)
+        self.assertIn('const double want = 1.5 * pass_us / filler_us + 2.0;', h)
+        self.assertIn('for (UINT j = 0; j < fillers && SUCCEEDED(hr); ++j)', h)
+        self.assertLess(h.index('pass_us = 1e6'), h.index('hr = q3_completions(device, 0, rec);'))
         self.assertIn('const unsigned N = quick ? 8u : 64u;', metal)
 
 
