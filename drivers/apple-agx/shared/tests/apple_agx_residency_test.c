@@ -196,6 +196,79 @@ static void test_scattered_physical_leaves_map_without_contiguous_claim(void) {
                                    &status));
 }
 
+/* B23 (D1c): a window maps only the object's first WindowBytes (0: none)
+ * while the object keeps its GPU VA assignment; unmap removes exactly that
+ * window. Out-of-range or unaligned windows change nothing. */
+static void test_window_maps_only_its_prefix(void) {
+  FAKE_RESIDENCY_ALLOCATOR fake;
+  APPLE_AGX_UAT_ALLOCATOR allocator;
+  APPLE_AGX_UAT_INVENTORY inventory;
+  APPLE_AGX_UAT_PAGE pages[TEST_PAGE_COUNT];
+  APPLE_AGX_UAT_MAPPING mappings[TEST_MAPPING_COUNT];
+  APPLE_AGX_UAT_ROOTS roots;
+  APPLE_AGX_MEMORY_OBJECT object;
+  APPLE_AGX_RESIDENCY_STATUS status;
+  unsigned long long gpu_va = 0x1800000000ULL, physical = 0, descriptor = 0;
+  const unsigned long long scattered[16] = {
+      0x20000000ULL, 0x20004000ULL, 0x20008000ULL, 0x2000c000ULL,
+      0x28000000ULL, 0x28004000ULL, 0x28008000ULL, 0x2800c000ULL,
+      0x30000000ULL, 0x30004000ULL, 0x30008000ULL, 0x3000c000ULL,
+      0x38000000ULL, 0x38004000ULL, 0x38008000ULL, 0x3800c000ULL};
+
+  init_uat(&fake, &allocator, &inventory, pages, mappings, &roots);
+  init_prepared_object(&object);
+  object.Length = 4u * TEST_WDDM_PAGE_SIZE;
+  /* Refused windows leave both owners untouched. */
+  assert(!AppleAgxResidencyMap64KWindow(&object, 3u, &roots, gpu_va,
+      object.Length + TEST_WDDM_PAGE_SIZE, &allocator, &inventory, &status));
+  assert(!AppleAgxResidencyMap64KWindow(&object, 3u, &roots, gpu_va,
+      TEST_UAT_PAGE_SIZE, &allocator, &inventory, &status));
+  assert(object.State == AppleAgxMemoryPrepared && inventory.MappingCount == 0u);
+
+  assert(AppleAgxResidencyMap64KWindow(&object, 3u, &roots, gpu_va,
+      2u * TEST_WDDM_PAGE_SIZE, &allocator, &inventory, &status));
+  assert(object.State == AppleAgxMemoryGpuMapped);
+  assert(object.GpuVirtualAddress == gpu_va && object.Context == 3u);
+  assert(inventory.MappingCount == 1u);
+  assert(inventory.Mappings[0].Length == 2u * TEST_WDDM_PAGE_SIZE);
+  assert(AppleAgxUatResolvePage(3u, &roots, gpu_va + 2u * TEST_WDDM_PAGE_SIZE -
+      TEST_UAT_PAGE_SIZE, &inventory, &physical, &descriptor) ==
+      AppleAgxUatResultOk);
+  assert(physical == object.DeviceAddress + 2u * TEST_WDDM_PAGE_SIZE -
+                         TEST_UAT_PAGE_SIZE);
+  assert(AppleAgxUatResolvePage(3u, &roots, gpu_va + 2u * TEST_WDDM_PAGE_SIZE,
+      &inventory, &physical, &descriptor) != AppleAgxUatResultOk);
+  assert(!AppleAgxResidencyUnmap64KWindow(&object, &roots,
+      object.Length + TEST_WDDM_PAGE_SIZE, &allocator, &inventory, &status));
+  assert(AppleAgxResidencyUnmap64KWindow(&object, &roots,
+      2u * TEST_WDDM_PAGE_SIZE, &allocator, &inventory, &status));
+  assert(object.State == AppleAgxMemoryPrepared && inventory.MappingCount == 0u);
+
+  /* Window 0: the VA is assigned, no leaf exists. */
+  assert(AppleAgxResidencyMap64KWindow(&object, 3u, &roots, gpu_va, 0ULL,
+      &allocator, &inventory, &status));
+  assert(object.State == AppleAgxMemoryGpuMapped &&
+         object.GpuVirtualAddress == gpu_va && inventory.MappingCount == 0u);
+  assert(AppleAgxUatResolvePage(3u, &roots, gpu_va, &inventory, &physical,
+                                &descriptor) != AppleAgxUatResultOk);
+  assert(AppleAgxResidencyUnmap64KWindow(&object, &roots, 0ULL, &allocator,
+                                         &inventory, &status));
+  assert(object.State == AppleAgxMemoryPrepared);
+
+  /* A scattered page list maps its first pages only. */
+  object.DevicePages = scattered;
+  object.DevicePageCount = 16u;
+  assert(AppleAgxResidencyMap64KWindow(&object, 3u, &roots, gpu_va,
+      TEST_WDDM_PAGE_SIZE, &allocator, &inventory, &status));
+  assert(inventory.MappingCount == 1u &&
+         inventory.Mappings[0].Length == TEST_WDDM_PAGE_SIZE);
+  assert(AppleAgxUatResolvePage(3u, &roots, gpu_va + TEST_WDDM_PAGE_SIZE,
+      &inventory, &physical, &descriptor) != AppleAgxUatResultOk);
+  assert(AppleAgxResidencyUnmap64KWindow(&object, &roots, TEST_WDDM_PAGE_SIZE,
+                                         &allocator, &inventory, &status));
+  assert(inventory.MappingCount == 0u);
+}
+
 static void test_alignment_and_inflight_state_are_fail_closed(void) {
   FAKE_RESIDENCY_ALLOCATOR fake;
   APPLE_AGX_UAT_ALLOCATOR allocator;
@@ -315,6 +388,7 @@ int main(void) {
   test_map_failure_rolls_back_both_owners();
   test_scattered_physical_leaves_map_without_contiguous_claim();
   test_alignment_and_inflight_state_are_fail_closed();
+  test_window_maps_only_its_prefix();
   test_owned_render_context_maps_and_releases_exactly();
   test_context_creation_failure_releases_partial_ttbr_owner();
   return 0;

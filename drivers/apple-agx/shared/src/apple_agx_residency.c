@@ -143,13 +143,13 @@ APPLE_AGX_BOOL AppleAgxResidencyContextDestroy(
   return APPLE_AGX_TRUE;
 }
 
-APPLE_AGX_BOOL AppleAgxResidencyMap64K(
+APPLE_AGX_BOOL AppleAgxResidencyMap64KWindow(
     APPLE_AGX_MEMORY_OBJECT *Object, unsigned int Context,
     const APPLE_AGX_UAT_ROOTS *Roots, unsigned long long GpuVirtualAddress,
-    const APPLE_AGX_UAT_ALLOCATOR *Allocator,
+    unsigned long long WindowBytes, const APPLE_AGX_UAT_ALLOCATOR *Allocator,
     APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status) {
   APPLE_AGX_MEMORY_RESULT memory_result;
-  APPLE_AGX_UAT_RESULT uat_result;
+  APPLE_AGX_UAT_RESULT uat_result = AppleAgxUatResultOk;
 
   AppleAgxResidencySetStatus(Status, AppleAgxMemoryResultInvalidArgument,
                              AppleAgxUatResultInvalidArgument);
@@ -157,23 +157,27 @@ APPLE_AGX_BOOL AppleAgxResidencyMap64K(
       Status == APPLE_AGX_RESIDENCY_NULL ||
       Object->State != AppleAgxMemoryPrepared || Context == 0u ||
       !AppleAgxResidencyAligned64K(Object->Length) ||
-      !AppleAgxResidencyAligned64K(GpuVirtualAddress))
+      !AppleAgxResidencyAligned64K(GpuVirtualAddress) ||
+      (WindowBytes != 0ULL && !AppleAgxResidencyAligned64K(WindowBytes)) ||
+      WindowBytes > Object->Length)
     return APPLE_AGX_FALSE;
 
   if (Object->DevicePages != APPLE_AGX_RESIDENCY_NULL) {
     if (Object->DevicePageCount !=
         Object->Length / APPLE_AGX_MEMORY_PAGE_SIZE)
       return APPLE_AGX_FALSE;
-    uat_result = AppleAgxUatMapPageList(
-        Context, Roots, GpuVirtualAddress, Object->DevicePages,
-        Object->DevicePageCount, AppleAgxUatGpuSharedReadWrite, Allocator,
-        Inventory);
+    if (WindowBytes != 0ULL)
+      uat_result = AppleAgxUatMapPageList(
+          Context, Roots, GpuVirtualAddress, Object->DevicePages,
+          (unsigned int)(WindowBytes / APPLE_AGX_MEMORY_PAGE_SIZE),
+          AppleAgxUatGpuSharedReadWrite, Allocator, Inventory);
   } else {
     if (!AppleAgxResidencyAligned64K(Object->DeviceAddress))
       return APPLE_AGX_FALSE;
-    uat_result = AppleAgxUatMap(
-        Context, Roots, GpuVirtualAddress, Object->DeviceAddress,
-        Object->Length, AppleAgxUatGpuSharedReadWrite, Allocator, Inventory);
+    if (WindowBytes != 0ULL)
+      uat_result = AppleAgxUatMap(
+          Context, Roots, GpuVirtualAddress, Object->DeviceAddress,
+          WindowBytes, AppleAgxUatGpuSharedReadWrite, Allocator, Inventory);
   }
   if (uat_result != AppleAgxUatResultOk) {
     AppleAgxResidencySetStatus(Status, AppleAgxMemoryResultOk, uat_result);
@@ -183,8 +187,9 @@ APPLE_AGX_BOOL AppleAgxResidencyMap64K(
   memory_result = AppleAgxMemoryMarkGpuMapped(Object, Context,
                                               GpuVirtualAddress);
   if (memory_result != AppleAgxMemoryResultOk) {
-    uat_result = AppleAgxUatUnmap(Context, Roots, GpuVirtualAddress,
-                                  Object->Length, Allocator, Inventory);
+    if (WindowBytes != 0ULL)
+      uat_result = AppleAgxUatUnmap(Context, Roots, GpuVirtualAddress,
+                                    WindowBytes, Allocator, Inventory);
     AppleAgxResidencySetStatus(Status, memory_result, uat_result);
     return APPLE_AGX_FALSE;
   }
@@ -194,12 +199,26 @@ APPLE_AGX_BOOL AppleAgxResidencyMap64K(
   return APPLE_AGX_TRUE;
 }
 
-APPLE_AGX_BOOL AppleAgxResidencyUnmap64K(
-    APPLE_AGX_MEMORY_OBJECT *Object, const APPLE_AGX_UAT_ROOTS *Roots,
+APPLE_AGX_BOOL AppleAgxResidencyMap64K(
+    APPLE_AGX_MEMORY_OBJECT *Object, unsigned int Context,
+    const APPLE_AGX_UAT_ROOTS *Roots, unsigned long long GpuVirtualAddress,
     const APPLE_AGX_UAT_ALLOCATOR *Allocator,
     APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status) {
+  if (Object == APPLE_AGX_RESIDENCY_NULL) {
+    AppleAgxResidencySetStatus(Status, AppleAgxMemoryResultInvalidArgument,
+                               AppleAgxUatResultInvalidArgument);
+    return APPLE_AGX_FALSE;
+  }
+  return AppleAgxResidencyMap64KWindow(Object, Context, Roots,
+      GpuVirtualAddress, Object->Length, Allocator, Inventory, Status);
+}
+
+APPLE_AGX_BOOL AppleAgxResidencyUnmap64KWindow(
+    APPLE_AGX_MEMORY_OBJECT *Object, const APPLE_AGX_UAT_ROOTS *Roots,
+    unsigned long long WindowBytes, const APPLE_AGX_UAT_ALLOCATOR *Allocator,
+    APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status) {
   APPLE_AGX_MEMORY_RESULT memory_result;
-  APPLE_AGX_UAT_RESULT uat_result;
+  APPLE_AGX_UAT_RESULT uat_result = AppleAgxUatResultOk;
   unsigned int context;
   unsigned long long gpu_virtual_address;
 
@@ -217,7 +236,9 @@ APPLE_AGX_BOOL AppleAgxResidencyUnmap64K(
        Object->State != AppleAgxMemoryCompleted) ||
       Object->Context == 0u ||
       !AppleAgxResidencyAligned64K(Object->GpuVirtualAddress) ||
-      !AppleAgxResidencyAligned64K(Object->Length))
+      !AppleAgxResidencyAligned64K(Object->Length) ||
+      (WindowBytes != 0ULL && !AppleAgxResidencyAligned64K(WindowBytes)) ||
+      WindowBytes > Object->Length)
     return APPLE_AGX_FALSE;
   if (Object->DevicePages == APPLE_AGX_RESIDENCY_NULL &&
       !AppleAgxResidencyAligned64K(Object->DeviceAddress))
@@ -225,8 +246,9 @@ APPLE_AGX_BOOL AppleAgxResidencyUnmap64K(
 
   context = Object->Context;
   gpu_virtual_address = Object->GpuVirtualAddress;
-  uat_result = AppleAgxUatUnmap(context, Roots, gpu_virtual_address,
-                                Object->Length, Allocator, Inventory);
+  if (WindowBytes != 0ULL)
+    uat_result = AppleAgxUatUnmap(context, Roots, gpu_virtual_address,
+                                  WindowBytes, Allocator, Inventory);
   if (uat_result != AppleAgxUatResultOk) {
     AppleAgxResidencySetStatus(Status, AppleAgxMemoryResultOk, uat_result);
     return APPLE_AGX_FALSE;
@@ -235,15 +257,15 @@ APPLE_AGX_BOOL AppleAgxResidencyUnmap64K(
   memory_result = AppleAgxMemoryMarkGpuUnmapped(Object);
   if (memory_result != AppleAgxMemoryResultOk) {
     /* Preserve atomic ownership if an unexpected memory-state invariant fails. */
-    if (Object->DevicePages != APPLE_AGX_RESIDENCY_NULL)
+    if (WindowBytes != 0ULL && Object->DevicePages != APPLE_AGX_RESIDENCY_NULL)
       uat_result = AppleAgxUatMapPageList(
           context, Roots, gpu_virtual_address, Object->DevicePages,
-          Object->DevicePageCount, AppleAgxUatGpuSharedReadWrite, Allocator,
-          Inventory);
-    else
+          (unsigned int)(WindowBytes / APPLE_AGX_MEMORY_PAGE_SIZE),
+          AppleAgxUatGpuSharedReadWrite, Allocator, Inventory);
+    else if (WindowBytes != 0ULL)
       uat_result = AppleAgxUatMap(
           context, Roots, gpu_virtual_address, Object->DeviceAddress,
-          Object->Length, AppleAgxUatGpuSharedReadWrite, Allocator, Inventory);
+          WindowBytes, AppleAgxUatGpuSharedReadWrite, Allocator, Inventory);
     AppleAgxResidencySetStatus(Status, memory_result, uat_result);
     return APPLE_AGX_FALSE;
   }
@@ -251,4 +273,17 @@ APPLE_AGX_BOOL AppleAgxResidencyUnmap64K(
   AppleAgxResidencySetStatus(Status, AppleAgxMemoryResultOk,
                              AppleAgxUatResultOk);
   return APPLE_AGX_TRUE;
+}
+
+APPLE_AGX_BOOL AppleAgxResidencyUnmap64K(
+    APPLE_AGX_MEMORY_OBJECT *Object, const APPLE_AGX_UAT_ROOTS *Roots,
+    const APPLE_AGX_UAT_ALLOCATOR *Allocator,
+    APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status) {
+  if (Object == APPLE_AGX_RESIDENCY_NULL) {
+    AppleAgxResidencySetStatus(Status, AppleAgxMemoryResultInvalidArgument,
+                               AppleAgxUatResultInvalidArgument);
+    return APPLE_AGX_FALSE;
+  }
+  return AppleAgxResidencyUnmap64KWindow(Object, Roots, Object->Length,
+      Allocator, Inventory, Status);
 }

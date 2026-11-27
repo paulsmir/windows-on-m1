@@ -61,10 +61,24 @@ APPLE_AGX_BOOL AppleAgxResidencyMap64K(
     const APPLE_AGX_UAT_ALLOCATOR *Allocator,
     APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status);
 
+/* B23 (D1c): as Map64K, but only the object's first WindowBytes (64-KiB
+ * aligned, 0..Length; 0 maps no leaf) get UAT leaves. The object still owns
+ * GpuVirtualAddress..+Length as its VA assignment; the caller keeps
+ * WindowBytes and passes the same value to Unmap64KWindow. */
+APPLE_AGX_BOOL AppleAgxResidencyMap64KWindow(
+    APPLE_AGX_MEMORY_OBJECT *Object, unsigned int Context,
+    const APPLE_AGX_UAT_ROOTS *Roots, unsigned long long GpuVirtualAddress,
+    unsigned long long WindowBytes, const APPLE_AGX_UAT_ALLOCATOR *Allocator,
+    APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status);
+
 /* Removes the exact mapping only when no submitted fence remains in flight. */
 APPLE_AGX_BOOL AppleAgxResidencyUnmap64K(
     APPLE_AGX_MEMORY_OBJECT *Object, const APPLE_AGX_UAT_ROOTS *Roots,
     const APPLE_AGX_UAT_ALLOCATOR *Allocator,
+    APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status);
+APPLE_AGX_BOOL AppleAgxResidencyUnmap64KWindow(
+    APPLE_AGX_MEMORY_OBJECT *Object, const APPLE_AGX_UAT_ROOTS *Roots,
+    unsigned long long WindowBytes, const APPLE_AGX_UAT_ALLOCATOR *Allocator,
     APPLE_AGX_UAT_INVENTORY *Inventory, APPLE_AGX_RESIDENCY_STATUS *Status);
 
 #endif /* APPLE_AGX_RESIDENCY_H */

@@ -9,6 +9,10 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   translation or no translation may be live.
 - D1b: a UMD-written compute stream (mixed batch) scheduled in VM slot 63,
   the legacy KMD context that maps the local reserve and backend arena.
+- D1c: context 63 mapping the whole local reserve (every process's local
+  memory, the private pool, the backend arena with the firmware queue
+  objects) and backend-arena shader aliases GPU-writable under G3, where no
+  job runs in it.
 """
 from pathlib import Path
 import os
@@ -37,16 +41,19 @@ def function(source, name):
 
 
 def g3_only(source):
-    """The source as the G3 build sees it at the B23 sites: every
-    '#else ... #endif' branch of '#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)'
-    removed (non-G3 builds have no lease and keep their slot)."""
+    """The source as the G3 build sees it: the '#else' branch of every
+    '#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)' and the '#if' branch of
+    every '#if !defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)' removed."""
     out, pos = [], 0
-    opener = '#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n'
+    positive = '#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n'
+    negative = '#if !defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n'
     while True:
-        start = source.find(opener, pos)
-        if start < 0:
+        hits = [(source.find(o, pos), o) for o in (positive, negative)]
+        hits = [h for h in hits if h[0] >= 0]
+        if not hits:
             out.append(source[pos:])
             return ''.join(out)
+        start, opener = min(hits)
         depth, i, else_at = 1, start + len(opener), None
         while True:
             line_end = source.index('\n', i)
@@ -60,8 +67,12 @@ def g3_only(source):
             elif line.startswith('#else') and depth == 1:
                 else_at = i
             i = line_end + 1
-        out.append(source[pos:else_at if else_at is not None else i])
-        pos = i
+        if opener == positive:
+            out.append(source[pos:else_at if else_at is not None else i])
+            pos = i
+        else:
+            out.append(source[pos:start])
+            pos = else_at if else_at is not None else i
 
 
 def compile_run(test, case, sources, defines=(), includes=()):
@@ -187,6 +198,34 @@ class G3NoUserStreamInContext63(unittest.TestCase):
         self.assertIn('AdmissionJobSlotWindows(runtime,Submission->Submission.Fence,'
                       '&input.VmSlot)', mixed)
         self.assertNotRegex(text, r'VmSlot\s*=\s*ADMISSION_MEMORY_UAT_CONTEXT')
+
+
+class G3Context63Window(unittest.TestCase):
+    """D1c: under G3 the legacy context 63 maps no part of the local reserve
+    (VidMm segment 2 of every process, the private pool, the backend arena
+    with the firmware queue objects) and no backend-arena shader alias; its
+    TTBR pair stays published and the CPU-side VA assignment (0x1500000000,
+    the backend arena GPU address the template relocations use) is kept.
+    Non-G3 builds, whose template jobs run in context 63, keep the full
+    window. The window behaviour itself: test_apple_agx_residency."""
+
+    def test_memory_runtime_maps_no_local_window_under_g3(self):
+        text = (RENDER / 'src/memory_runtime_windows.c').read_text()
+        start = function(text, 'AdmissionMemoryRuntimeStart')
+        self.assertIn('AppleAgxResidencyMap64KWindow(', start)
+        self.assertNotIn('AppleAgxResidencyMap64K(', start)
+        self.assertRegex(text, r'#if defined\(APPLE_AGX_GPUVA_G3_QUALIFICATION\)\n'
+                               r'#define ADMISSION_CONTEXT63_WINDOW_BYTES\(Length\) 0ULL\n'
+                               r'#else\n'
+                               r'#define ADMISSION_CONTEXT63_WINDOW_BYTES\(Length\) \(Length\)\n'
+                               r'#endif')
+        destroy = function(text, 'AdmissionMemoryRuntimeDestroy')
+        self.assertIn('AppleAgxResidencyUnmap64KWindow(', destroy)
+        self.assertIn('Runtime->LocalWindowBytes', destroy)
+        g3 = g3_only(start)
+        self.assertNotIn('AppleAgxUatGpuPipelineShared', g3)
+        self.assertNotIn('AdmissionDynamicOverlayShaderAliases', g3)
+        self.assertIn('AppleAgxUatPublishJ313Context(', g3)
 
 
 if __name__ == '__main__':
