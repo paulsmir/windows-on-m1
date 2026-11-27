@@ -4060,6 +4060,34 @@ static unsigned int AdmissionG4RenderParseFlags(ADMISSION_CONTEXT *adapter) {
 /* L1b: inside BeginJobAs only, the graph begin is the timed one. */
 #define AppleAgxGpuvaG3GraphBeginJob(g, s) AdmissionG3TimedGraphBeginJob(state, (g), (s))
 #endif
+#if defined(APPLE_AGX_G3_DIAG_TILER_LISTS)
+/* B23 (U4 measurement): under State->Lock when a scene of this process
+ * retires (its GPU work done, partial renders included): read the lists,
+ * write nothing. */
+static VOID AdmissionG3ObserveSceneLists(ADMISSION_G3_STATE *state,
+    ADMISSION_G3_PROCESS *process, ULONG fence) {
+  ADMISSION_BACKEND_MEMORY_VIEW view;
+  APPLE_AGX_G3_PRIVATE_LIST_OBSERVATION o;
+  ULONG slot;
+  if (!process->PrivateManager.Generation ||
+      !NT_SUCCESS(AdmissionMemoryRuntimePrivateView(state->Adapter, &view)) ||
+      view.CpuAddress == NULL ||
+      !AppleAgxG3PrivateObserveLists((const unsigned char *)view.CpuAddress,
+          &process->PrivateManager, &o))
+    return;
+  slot = state->TilerListRing.Next++ % 32u;
+  state->TilerListRing.Ring[slot].Fence = fence;
+  state->TilerListRing.Ring[slot].Process = (ULONG)process->OsProcessId;
+  state->TilerListRing.Ring[slot].Blocks = o.Blocks;
+  state->TilerListRing.Ring[slot].OwnedMismatches = o.OwnedMismatches;
+  state->TilerListRing.Ring[slot].OddNonZero = o.OddNonZero;
+  state->TilerListRing.Ring[slot].Hash = o.Hash;
+  ++state->TilerListRing.Scenes;
+  if (o.OwnedMismatches) ++state->TilerListRing.ScenesOwnedChanged;
+  if (o.OddNonZero) ++state->TilerListRing.ScenesOddNonZero;
+}
+#endif /* APPLE_AGX_G3_DIAG_TILER_LISTS */
+
 /* B23 (U4): under State->Lock, before a scene of this process starts.
  * Restores the KMD-owned tiler list words only while the manager is idle
  * (no started scene of the process has finished its GPU work yet). */
@@ -4631,6 +4659,18 @@ VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
     RtlInitUnicodeString(&name, L"Wom1G3RetainedSlotsReceipt");
     (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slots, sizeof(slots));
   }
+#if defined(APPLE_AGX_G3_DIAG_TILER_LISTS)
+  {
+    /* B23 (U4 measurement): version, bytes, then the ring as kept. */
+    static ULONGLONG lists[2u + sizeof(state->TilerListRing) / sizeof(ULONGLONG)];
+    lists[0] = 1u; lists[1] = sizeof(lists);
+    ExAcquireFastMutex(&state->Lock);
+    RtlCopyMemory(&lists[2], &state->TilerListRing, sizeof(state->TilerListRing));
+    ExReleaseFastMutex(&state->Lock);
+    RtlInitUnicodeString(&name, L"Wom1TilerListHashReceipt");
+    (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, lists, sizeof(lists));
+  }
+#endif /* APPLE_AGX_G3_DIAG_TILER_LISTS */
   {
     /* MP-1 coverage receipt: version, bytes, GpuPrivateCached, GcLeaves[8] */
     ULONG gc[11];
@@ -4712,6 +4752,9 @@ BOOLEAN AdmissionGpuvaG3CompleteJobTimestamp(ADMISSION_CONTEXT *adapter,
     for (s=process->PrivateScenes;s;s=s->Next)
       if (s->Queued && s->Started && s->Fence==fence) {
         s->GpuDone=1u;state->PrivateCompletionFence=fence;
+#if defined(APPLE_AGX_G3_DIAG_TILER_LISTS)
+        AdmissionG3ObserveSceneLists(state, process, fence);
+#endif /* APPLE_AGX_G3_DIAG_TILER_LISTS */
       }
     if (state->SuccessorFence != 0u) {
       /* rc102: the job kicked behind it is the active job now; the graph

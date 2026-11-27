@@ -129,6 +129,18 @@ typedef struct _ADMISSION_G3_STATE {
    * rewrite. */
   ULONGLONG ListRestoreChecks, ListRestoredWords;
   ULONG ListRestoreLastFence;
+#if defined(APPLE_AGX_G3_DIAG_TILER_LISTS)
+  /* B23 (U4 measurement): one record per retired scene (partial renders
+   * included); exported as Wom1TilerListHashReceipt. */
+  struct {
+    ULONG Next, Reserved;
+    ULONGLONG Scenes, ScenesOwnedChanged, ScenesOddNonZero;
+    struct {
+      ULONG Fence, Process, Blocks, OwnedMismatches, OddNonZero, Reserved;
+      ULONGLONG Hash;
+    } Ring[32];
+  } TilerListRing;
+#endif /* APPLE_AGX_G3_DIAG_TILER_LISTS */
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;

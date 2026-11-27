@@ -185,6 +185,43 @@ static inline int AppleAgxG3PrivateRestoreLists(unsigned char *cpu,
   return 1;
 }
 
+/* B23 (U4 measurement, diagnostic builds): read-only summary of the lists
+ * of the backed blocks: KMD-owned words that differ from the KMD function,
+ * odd block-list words that are not zero, and an FNV-1a hash of all of
+ * them. Returns 0 for no manager or invalid lists. */
+typedef struct {
+  unsigned Blocks, OwnedMismatches, OddNonZero, Reserved;
+  unsigned long long Hash;
+} APPLE_AGX_G3_PRIVATE_LIST_OBSERVATION;
+
+static inline int AppleAgxG3PrivateObserveLists(const unsigned char *cpu,
+    const APPLE_AGX_G3_PRIVATE_MANAGER *m,
+    APPLE_AGX_G3_PRIVATE_LIST_OBSERVATION *o) {
+  unsigned long long number, hash=0xcbf29ce484222325ULL;
+  unsigned blocks;
+  const unsigned *page_list, *block_list;
+  if (o) memset(o,0,sizeof(*o));
+  if (!cpu || !m || !m->Generation || !o) return 0;
+  blocks=m->Blocks<APPLE_AGX_G4_TVB_HEAP_BLOCKS ? m->Blocks :
+      APPLE_AGX_G4_TVB_HEAP_BLOCKS;
+  number=(m->VaBase+APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET)>>15;
+  if (m->Extents[0].Bytes<(unsigned long long)blocks*16u ||
+      m->Extents[1].Bytes<(unsigned long long)blocks*8u) return 0;
+  page_list=(const unsigned *)(cpu+m->Extents[0].Offset);
+  block_list=(const unsigned *)(cpu+m->Extents[1].Offset);
+  for (unsigned i=0;i<blocks;++i) {
+    unsigned first=(unsigned)(number+4ULL*i), word[6];
+    word[0]=block_list[2*i]; word[1]=block_list[2*i+1];
+    for (unsigned j=0;j<4;++j) word[2+j]=page_list[4*i+j];
+    if (word[0]!=first) ++o->OwnedMismatches;
+    if (word[1]) ++o->OddNonZero;
+    for (unsigned j=0;j<4;++j) if (word[2+j]!=first+j) ++o->OwnedMismatches;
+    for (unsigned j=0;j<6;++j) { hash^=word[j]; hash*=0x100000001b3ULL; }
+  }
+  o->Blocks=blocks; o->Hash=hash;
+  return 1;
+}
+
 /* Asahi buffer.rs ensure_blocks: back heap blocks [Blocks, blocks) at their
  * window VA. CPU-only: the caller maps *grown (NULL when nothing was needed)
  * before a render names the new blocks, and grows only an idle manager.
