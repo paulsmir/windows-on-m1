@@ -36,6 +36,15 @@
  * neither form reads the tested address: Asahi's fused index is already not
  * the wrapped value, so the fold adds no new class of out-of-bounds read.
  *
+ * Scope.  Only ALU values that feed a device-memory address (load_global,
+ * load_global_constant and their bounded forms, store_global,
+ * global_atomic, global_atomic_swap) are rewritten: the fold pays off only
+ * where agx_nir_lower_address can fuse the scale into the load.  Shared-
+ * memory index math has no such target, and folding it only breaks the
+ * reuse of ishl(x, #b) between users (GravityMark cf9f8a3ef17a16d1, a
+ * shared-memory kernel: 4325 -> 6791 instructions, 183 -> 255 GPRs when
+ * folded); such a shader now has no candidate and compiles once.
+ *
  * Never worse (agx_win32_compile_address_fold).  The fold keeps x live next
  * to ishl(x, #b) when the shift has other users, so it can raise register
  * pressure.  A shader the pass changes is therefore compiled twice, unfolded
@@ -69,6 +78,8 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "asahi/compiler/agx_compile.h"
+#include "util/set.h"
+#include "util/u_dynarray.h"
 
 static inline bool
 agx_win32_fold_scalar_op(nir_scalar s, nir_op op)
@@ -157,11 +168,66 @@ agx_win32_fold_peel(nir_builder *b, nir_alu_instr *alu)
    return false;
 }
 
+/* the address source of a device-memory access, NULL for anything else */
+static inline nir_src *
+agx_win32_fold_device_address(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_bounded:
+   case nir_intrinsic_load_global_constant_bounded:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+      return &intr->src[0];
+   case nir_intrinsic_store_global:
+      return &intr->src[1];
+   default:
+      return NULL;
+   }
+}
+
+/* every ALU value a device-memory address is computed from */
+static inline void
+agx_win32_fold_device_values(nir_shader *nir, struct set *values)
+{
+   struct util_dynarray stack;
+   util_dynarray_init(&stack, NULL);
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_src *address = agx_win32_fold_device_address(nir_instr_as_intrinsic(instr));
+            if (address)
+               util_dynarray_append(&stack, address->ssa);
+         }
+      }
+   }
+   while (stack.size) {
+      nir_def *def = util_dynarray_pop(&stack, nir_def *);
+      nir_instr *instr = nir_def_instr(def);
+      if (instr->type != nir_instr_type_alu || _mesa_set_search(values, def))
+         continue;
+      _mesa_set_add(values, def);
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         util_dynarray_append(&stack, alu->src[i].src.ssa);
+   }
+   util_dynarray_fini(&stack);
+}
+
+struct agx_win32_fold_state {
+   struct set *device; /* agx_win32_fold_device_values */
+   unsigned *count;
+};
+
 static inline bool
 agx_win32_fold_address_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 {
-   unsigned *count = (unsigned *)data;
-   if (alu->def.num_components != 1)
+   struct agx_win32_fold_state *state = (struct agx_win32_fold_state *)data;
+   unsigned *count = state->count;
+   if (alu->def.num_components != 1 || !_mesa_set_search(state->device, &alu->def))
       return false;
    bool progress = false;
    if (alu->op == nir_op_amul && alu->def.bit_size == 32)
@@ -172,21 +238,27 @@ agx_win32_fold_address_instr(nir_builder *b, nir_alu_instr *alu, void *data)
    return progress;
 }
 
-/* the rewrites above to a fixed point; *count: rewrites made */
+/* the rewrites above, on device-address values, to a fixed point; *count:
+ * rewrites made */
 static inline bool
 agx_win32_fold_address_scale(nir_shader *nir, unsigned *count)
 {
    bool any = false, progress;
+   struct set *device = _mesa_pointer_set_create(NULL);
    do {
       progress = false;
+      _mesa_set_clear(device, NULL);
+      agx_win32_fold_device_values(nir, device);
+      struct agx_win32_fold_state state = {device, count};
       NIR_PASS(progress, nir, nir_shader_alu_pass, agx_win32_fold_address_instr,
-               nir_metadata_control_flow, count);
+               nir_metadata_control_flow, &state);
       if (progress) {
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_dce);
       }
       any |= progress;
    } while (progress);
+   _mesa_set_destroy(device, NULL);
    return any;
 }
 
