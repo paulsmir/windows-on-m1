@@ -164,7 +164,9 @@ class Projection(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_call_right_after_the_compile_inside_the_define(self):
-        self.assertRegex(self.state, r"agx_compile_shader_nir\(nir, &key, &compiled->b\);\n"
+        # M2: the D3D compute compile is the address-fold block (agx_win32_address_fold.h), whose
+        # else branch ends in this call; the swap follows the block, so it takes the kept binary
+        self.assertRegex(self.state, r"agx_compile_shader_nir\(nir, &key, &compiled->b\);\n(   \}\n)?"
                                      r"#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD\n"
                                      r"   agx_win32_shader_replace_part\(&compiled->b\);\n#endif\n")
         for needle in ("agx_win32_shader_replace", "agx_win32_replace_"):
