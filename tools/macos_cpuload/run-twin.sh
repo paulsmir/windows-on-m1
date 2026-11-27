@@ -82,7 +82,9 @@ block() { # $1 threads, $2 tag
     local pm=$!
     sleep 5
     say "LOAD_START $2 threads=$1"
+    date +%s > "$OUT/load-start-$2.epoch"
     run_load "$1" "$2"
+    date +%s > "$OUT/load-end-$2.epoch"
     say "LOAD_END $2"
     sleep 5
     kill "$tl" 2>/dev/null
@@ -93,6 +95,19 @@ block() { # $1 threads, $2 tag
 block 4 p4
 block 8 all8
 top -l 1 -n 15 -o cpu > "$OUT/top-after.txt" 2>&1
+
+# ---- coverage (architect ruling on EXP3005, 2026-11-27): the block is covered when the first powermetrics sample
+# is at or before LOAD_START, the last at or after LOAD_END, and no gap between samples exceeds 3 s. This replaces the
+# earlier stand-in "samples >= SECONDS_BLOCK", which assumed exactly 1.000 s per sample (EXP3005: 599 samples / ~610 s).
+coverage() { # $1 tag -> prints "PASS|FAIL detail"
+    local pm="$OUT/powermetrics-$1.txt" s e
+    s=$(cat "$OUT/load-start-$1.epoch" 2>/dev/null); e=$(cat "$OUT/load-end-$1.epoch" 2>/dev/null)
+    sed -n 's/^\*\*\* Sampled system activity (\([^)]*\)).*/\1/p' "$pm" | while read -r stamp; do
+        date -j -f "%a %b %d %H:%M:%S %Y %z" "$(echo "$stamp" | tr -s ' ')" +%s 2>/dev/null
+    done | awk -v s="${s:-0}" -v e="${e:-0}" 'NR == 1 {f = $1} {if (NR > 1 && $1 - p > g) g = $1 - p; p = $1; n++}
+        END {ok = (n > 0 && s > 0 && e > 0 && f <= s && p >= e && g <= 3)
+             printf "%s first_minus_start=%+ds last_minus_end=%+ds max_gap=%ds n=%d\n", ok ? "PASS" : "FAIL", f - s, p - e, g, n}'
+}
 
 # ---- summary + verdict (awk only: macOS without developer tools has no python)
 summ() { # $1 tag
@@ -107,12 +122,17 @@ summ() { # $1 tag
     nonnom=$(grep -vc '^Nominal' "$OUT/pressure-$1.txt")
     local firstnon
     firstnon=$(grep -vn '^Nominal' "$OUT/pressure-$1.txt" | head -1)
-    echo "$1: samples=$n pfreq_median_first60=${med_first}MHz pfreq_median_last300=${med_last}MHz non_nominal_samples=$nonnom first_non_nominal=${firstnon:-none}"
+    local cov npress
+    cov=$(coverage "$1")
+    npress=$(wc -l < "$OUT/pressure-$1.txt" | tr -d ' ')
+    echo "$1: samples=$n pfreq_median_first60=${med_first}MHz pfreq_median_last300=${med_last}MHz non_nominal_samples=$nonnom first_non_nominal=${firstnon:-none} coverage=$cov"
     if [ "$1" = p4 ]; then
-        if [ "$n" -ge "$SECONDS_BLOCK" ] && [ "$med_first" -gt 0 ] && [ $((med_last * 100)) -ge $((med_first * 97)) ] && [ "$nonnom" = 0 ]; then
+        if [ "${cov%% *}" != PASS ]; then
+            echo "VERDICT p4: INCOMPLETE (coverage) => no decision"
+        elif [ "$med_first" -gt 0 ] && [ $((med_last * 100)) -ge $((med_first * 97)) ] && [ "$nonnom" = 0 ] && [ "$npress" -gt 0 ]; then
             echo "VERDICT p4: MACOS_NO_THROTTLE (full P frequency + Nominal for ${SECONDS_BLOCK} s) => TZCP 110 is stricter than Apple: P zone inert, _CRT only"
         else
-            echo "VERDICT p4: MACOS_THROTTLES or INCOMPLETE (see first_non_nominal and pfreq-p4.txt) => copy the onset as the TZCP trip"
+            echo "VERDICT p4: MACOS_THROTTLES (see first_non_nominal and pfreq-p4.txt) => copy the onset as the TZCP trip"
         fi
     fi
 }

@@ -2117,3 +2117,49 @@ The phase and observability tolerances are accepted on two conditions: negative 
     - All separations are ≥ 0.71.
 - **INCONCLUSIVE:** a CPU block with judged/engaged < 80 % prints `ZONE_GATE <block> INCONCLUSIVE (instrument)`, and the tool exits 2 when no block FAILs. ZONE_BLOCK prints `judged_share`, `conform` (share of judged samples), `lag1_only_all` and the model residuals.
 - **EXP2995 replay unchanged:** all8 and P-only PASS (judged 96.9 % / 95.4 %). GM blocks PASS with (a) not observable.
+
+## EXP3005 macOS twin: result, coverage ruling, B17/B18 (architect rulings 2026-11-27, plan commit f36d2b70 on gpu/memory-latency)
+
+Sources: EXP3005 `evidence/pathb5/twin-SUMMARY.txt` and `run.log`; ACTUAL 2830cb0f9. Deployed kit: `run-twin.sh` cdc28356 and `cpuload_mac.c` 0d25842b, which match the tree at 63915edd. The raw twin folder (`twin-20261127T104855Z/`) has not reached the host.
+
+### What the script printed (record, unedited)
+```
+p4: samples=599 pfreq_median_first60=2988MHz pfreq_median_last300=2988MHz non_nominal_samples=0 first_non_nominal=none
+VERDICT p4: MACOS_THROTTLES or INCOMPLETE (see first_non_nominal and pfreq-p4.txt) => copy the onset as the TZCP trip
+all8: samples=601 pfreq_median_first60=2988MHz pfreq_median_last300=2831MHz non_nominal_samples=0 first_non_nominal=none
+```
+
+The script printed INCOMPLETE only because of its stand-in check `samples >= SECONDS_BLOCK`. That check assumed exactly 1.000 s per sample. powermetrics ran from 5 s before LOAD_START to 5 s after LOAD_END, about 610 s, so 599 samples works out to about 1.018 s per sample.
+
+### Architect ruling (p4)
+- The verdict follows the frozen rule text and coverage, checked from the raw `powermetrics-p4.txt`.
+- Coverage holds when all three are true:
+  - the first sample is at or before LOAD_START;
+  - the last sample is at or after LOAD_END;
+  - no gap between samples is longer than 3 s.
+- Coverage holds → NO_THROTTLE, and the frozen consequence applies:
+  - TZCP: no passive trip for sustained CPU load, critical trip only;
+  - TZCE 108 and TZBT unchanged;
+  - _CRT 130 stays a proposal that needs the owner.
+- Coverage fails → INCOMPLETE, no decision.
+- **Status now: NO_THROTTLE pending coverage.** No image is built on it.
+- Check: `tools/macos_cpuload/twin_check.py <twin-folder>`.
+  - It applies the coverage ruling and keeps the script's frozen median and Nominal definitions.
+  - Exit codes: 0 NO_THROTTLE, 2 INCOMPLETE, 3 THROTTLES.
+  - Tests: `tests/test_twin_check.py`, including the EXP3005 shape of 599 samples at 1.018 s.
+- For future runs only, `run-twin.sh` now records LOAD_START and LOAD_END epochs and judges coverage the same way.
+
+### all8 (not gated)
+- No zone is derived from all8.
+- H1 (power budget on the weak bench cable; the battery went 100 → 80 % on "AC attached; not charging") vs H2 (a die-temperature loop below the pressure notifier) is decided from the raw cpu_power trace. `twin_check.py` prints the onset second and CPU power before and after it.
+- If H1: bench artefact. The architect asks the owner about a rerun on the hub charging input.
+
+### B17: Windows about 11 % below macOS per P thread (plan row, corrected)
+- macOS: 8695.8 / 4 = 2174 MB/s per thread. To be re-checked from the raw `load-p4.csv`.
+- Windows full-rate threads: 1925–1957 MB/s in EXP2981/2990/2995/2999 p4.
+- The discriminating tool is `tools/b17_cpubench/` (next section).
+
+### B18: one thread at half rate (own plan row)
+- Seen in EXP2990 and EXP2999 p4 (one thread at 0.545×) and in every full-speed all8 run (0.50–0.52×).
+- No visible process accounts for the lost time.
+- "DPC/ISR or HV steal on one vCPU" is a **hypothesis**. The B17 tool's per-thread GetThreadTimes and processor histogram test it.
