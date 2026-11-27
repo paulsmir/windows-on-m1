@@ -18,6 +18,7 @@ Verdict: CODE_OWNS >= 0.7, NOT_CODE <= 0.3, else MIXED; INVALID when the CI is w
 medians differ by more than 0.02 ms, or an arm has fewer than 500 k48 jobs.
 """
 import argparse
+import collections
 import os
 import random
 import statistics as st
@@ -155,7 +156,7 @@ def verdict_arms(off, variants, gap=0.189, out=sys.stdout, n_boot=2000, own=0.05
         print(f"K48_MUT_SERIES INVALID (off drift {drift:.4f} > 0.02 ms)", file=out)
         return {k: ("INVALID", None) for k in variants}
     rng = random.Random(48)
-    res = {}
+    res, ci = {}, {}
     for name, v in variants.items():
         if len(v) < 500:
             print(f"K48_MUT {name} n {len(v)} INVALID (< 500 jobs)", file=out)
@@ -165,6 +166,7 @@ def verdict_arms(off, variants, gap=0.189, out=sys.stdout, n_boot=2000, own=0.05
         boots = sorted(st.median(rng.choices(v, k=len(v))) - st.median(rng.choices(pooled, k=len(pooled)))
                        for _ in range(n_boot))
         lo, hi = boots[int(0.025 * n_boot)], boots[int(0.975 * n_boot) - 1]
+        ci[name] = (lo, hi)
         if hi - lo > 0.02:
             cls = "INVALID"
         else:
@@ -180,9 +182,15 @@ def verdict_arms(off, variants, gap=0.189, out=sys.stdout, n_boot=2000, own=0.05
         if "M_all" in res and res["M_all"][1] is not None:
             print(f"K48_MUT_INTERACTION M_all {res['M_all'][1]:.4f} vs sum {tot:.4f} (difference "
                   f"{res['M_all'][1] - tot:+.4f})", file=out)
-    if "M4a" in res and "M4b" in res and res["M4a"][1] is not None and res["M4b"][1]:
-        print(f"K48_MUT_ITER M4a/M4b = {res['M4a'][1] / res['M4b'][1]:.2f} (mean loop iterations per thread, proxy)",
-              file=out)
+    if "M4a" in res and "M4b" in res and res["M4a"][1] is not None and res["M4b"][1] is not None:
+        # EXP3023: M4a 0.0009 CI [-0.0001, 0.0019], M4b -0.0006 CI [-0.0018, 0.0004] printed a meaningless -1.35
+        if any(res[k][0] == "INVALID" or ci.get(k, (0.0, 0.0))[0] <= 0.0 for k in ("M4a", "M4b")):
+            print(f"K48_MUT_ITER undefined (M4a {res['M4a'][1]:.4f} CI [{ci['M4a'][0]:.4f}, {ci['M4a'][1]:.4f}], M4b "
+                  f"{res['M4b'][1]:.4f} CI [{ci['M4b'][0]:.4f}, {ci['M4b'][1]:.4f}]: the ratio needs both CIs above 0)",
+                  file=out)
+        else:
+            print(f"K48_MUT_ITER M4a/M4b = {res['M4a'][1] / res['M4b'][1]:.2f} (mean loop iterations per thread, proxy)",
+                  file=out)
     return res
 
 
@@ -213,6 +221,136 @@ def load_arm(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0):
     return [e for _, e in rows]
 
 
+def launch_jobs(jobs, submits, replays, tag):
+    """--per-launch: every replay of the tag (in order) -> index of its kernel job: the FIRST UMD submit that starts
+    after the replay and before the next replay of any split tag. With APPLE_AGX_D3D12_SPLIT_AFTER=<tag> the kernel's
+    job ends at its dispatch, and the overflow observer's phase-1 copies (and the next launch's phase 0) are submitted
+    after it, so the first submit is the kernel alone. Returns a list aligned with the tag's replays (None = no job)."""
+    import bisect
+    befores = [s[1] for s in submits]
+    out = []
+    for k, (q, t) in enumerate(replays):
+        if t != tag:
+            continue
+        q2 = replays[k + 1][0] if k + 1 < len(replays) else None
+        a = bisect.bisect_left(befores, q)
+        i = a if a < len(submits) and (q2 is None or befores[a] <= q2) else None
+        out.append(i)
+    return out
+
+
+def load_arm_per_launch(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0, out=sys.stdout, overflow_mask=0x84):
+    """--per-launch arm: {position in frame: [exact ms]} plus observer facts. Launch records (measure-d3d12-launch,
+    written right after each split replay of the tag) pair with the tag's replays in order; position = index among the
+    pipeline's launches since the last present (agx_trav_gate.positions)."""
+    import agx_gpu_frame_breakdown as B
+    import agx_trav_gate as T
+    with open(path, errors="ignore") as fh:
+        raw = [l.rstrip("\r\n") for l in fh if l.startswith(TAGS) or l.startswith((
+            "measure-d3d12-split-replay ", "measure-umd-submit ", "measure-d3d12-launch ", "measure-d3d12-trav-observe"))]
+    pid, hz, jobs, presents = B.parse([l for l in raw if l.startswith(TAGS)])
+    B.timeline(jobs, hz)
+    vas = {}
+    for l in raw:
+        if l.startswith("measure-gpu-completion ") and f" pid={pid} " in l:
+            w = [int(x, 16) for x in l.split()[6:]]
+            if len(w) == 13:
+                vas[w[0] | w[1] << 32] = w[2] | w[3] << 32
+    for j in jobs:
+        j["va"] = vas.get(j["seq"])
+    submits = umd_submits(raw, pid)
+    share = align(jobs, submits)
+    if share < 0.99:
+        raise ValueError(f"{path}: UMD submits ({len(submits)}) do not pair with completions ({len(jobs)}): VA match {share:.3f}")
+    reps = split_replays(raw, {tag, nxt})
+    launches, pres_qpc = T.parse_launches(raw, tag)
+    T.positions(launches, pres_qpc)
+    idx = launch_jobs(jobs, submits, reps, tag)
+    if len(idx) != len(launches):
+        raise ValueError(f"{path}: {len(idx)} replays of the tag but {len(launches)} launch records")
+    obs = {}
+    drops = 0
+    for l in raw:
+        if l.startswith("measure-d3d12-trav-observe-drop "):
+            drops += 1
+        elif l.startswith("measure-d3d12-trav-observe "):
+            w = [int(x, 16) for x in l.split()[6:]]
+            if len(w) == 7:
+                obs[w[0]] = w[1:]
+    t0 = presents[0] if presents else 0
+    lo, hi = t0 + int(t_lo_s * hz), t0 + int(t_hi_s * hz)
+    times = collections.defaultdict(list)
+    seen, observed, overflow = collections.Counter(), collections.Counter(), collections.Counter()
+    for x, i in zip(launches, idx):
+        if i is None:
+            continue
+        j = jobs[i]
+        if j["kind"] != B.COMPUTE or j.get("exact") is None or not (lo <= j["cmp"] <= hi) or x["pos"] is None:
+            continue
+        p = x["pos"]
+        seen[p] += 1
+        o = obs.get(x["seq"])
+        if o is not None:
+            observed[p] += 1
+            f0, f1 = o[0], o[3]
+            if (f1 & ~f0) & overflow_mask:
+                overflow[p] += 1
+        times[p].append(j["exact"])
+    print(f"K48_LAUNCH_ARM {os.path.basename(path)} va_match {share:.4f} launches {len(launches)} drops {drops} " +
+          " ".join(f"pos{p} n {seen[p]} observed {observed[p]} overflow {overflow[p]}" for p in sorted(seen)), file=out)
+    return {"times": dict(times), "seen": seen, "observed": observed, "overflow": overflow}
+
+
+def verdict_per_launch(off, on, gap, out=sys.stdout, n_boot=2000, min_jobs=500, observe=True):
+    """Per launch class (position in frame): D_p = median(off) - median(on) over the pooled arms with its 95 % bootstrap
+    CI; a class is INVALID on < min_jobs in an arm, CI wider than 0.02 ms, off drift > 0.02 ms, an observed overflow in
+    any arm, or (observe) observer coverage < 99 % in an arm. D_frame = sum of the valid classes' D_p (each class runs
+    once per frame); code_share = D_frame / gap, verdict as the pooled one (CODE_OWNS >= 0.7, NOT_CODE <= 0.3) only when
+    every class present in all arms is valid."""
+    arms = off + on
+    classes = sorted(set.intersection(*[set(a["times"]) for a in arms])) if arms else []
+    rng = random.Random(48)
+    total, why_all = 0.0, []
+    for p in classes:
+        why = []
+        for name, a in zip(("off1", "off2", "on1", "on2"), arms):
+            n = len(a["times"][p])
+            if n < min_jobs:
+                why.append(f"{name} n {n} < {min_jobs}")
+            if a["overflow"][p]:
+                why.append(f"{name} overflow in {a['overflow'][p]} launches")
+            if observe and a["seen"][p] and a["observed"][p] < 0.99 * a["seen"][p]:
+                why.append(f"{name} observed {a['observed'][p]}/{a['seen'][p]}")
+        if why:
+            print(f"K48_LAUNCH_CLASS pos {p} INVALID ({'; '.join(why)})", file=out)
+            why_all.append(f"pos {p}")
+            continue
+        o = off[0]["times"][p] + off[1]["times"][p]
+        n_ = on[0]["times"][p] + on[1]["times"][p]
+        drift = abs(st.median(off[0]["times"][p]) - st.median(off[1]["times"][p]))
+        d = st.median(o) - st.median(n_)
+        boots = sorted(st.median(rng.choices(o, k=len(o))) - st.median(rng.choices(n_, k=len(n_))) for _ in range(n_boot))
+        lo, hi = boots[int(0.025 * n_boot)], boots[int(0.975 * n_boot) - 1]
+        bad = [w for w, c in ((f"CI width {hi - lo:.4f}", hi - lo > 0.02), (f"off drift {drift:.4f}", drift > 0.02)) if c]
+        print(f"K48_LAUNCH_CLASS pos {p} off median {st.median(o):.4f} on median {st.median(n_):.4f} D {d:.4f} "
+              f"CI [{lo:.4f}, {hi:.4f}]{' INVALID (' + '; '.join(bad) + ')' if bad else ''}", file=out)
+        if bad:
+            why_all.append(f"pos {p}")
+            continue
+        total += d
+    if not classes:
+        print("K48_LAUNCH_VERDICT INVALID (no launch class present in every arm)", file=out)
+        return "INVALID", None
+    share = total / gap
+    if why_all:
+        print(f"K48_LAUNCH_VERDICT INVALID (classes {', '.join(why_all)}) D_frame_valid {total:.4f}", file=out)
+        return "INVALID", share
+    v = "CODE_OWNS" if share >= 0.7 else "NOT_CODE" if share <= 0.3 else "MIXED"
+    print(f"K48_LAUNCH_VERDICT {v} D_frame {total:.4f} ms classes {len(classes)} code_share {share:.3f} (gap {gap})",
+          file=out)
+    return v, share
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--off", nargs=2, required=True)
@@ -222,8 +360,23 @@ def main(argv=None):
     ap.add_argument("--gap", type=float, default=0.209)
     ap.add_argument("--tag", default="97efffb3")
     ap.add_argument("--next", default="b1db88bf")
+    ap.add_argument("--per-launch", action="store_true",
+                    help="traversal: one job per launch, verdict per launch class (position in frame)")
+    ap.add_argument("--no-observe", action="store_true", help="--per-launch without the overflow observer coverage rule")
+    ap.add_argument("--overflow-mask", default="84", help="observer flag bits that mean overflow (hex): traversal 84, k49 2000")
     a = ap.parse_args(argv)
     tag, nxt = int(a.tag, 16), int(a.next, 16)
+    if a.per_launch:
+        if not a.on:
+            ap.error("--per-launch needs --on")
+        try:
+            arms = [load_arm_per_launch(p, tag, nxt, overflow_mask=int(a.overflow_mask, 16))
+                    for p in (a.off[0], a.off[1], a.on[0], a.on[1])]
+        except (OSError, ValueError) as e:
+            print(f"K48_LAUNCH_VERDICT INVALID (arm log unusable: {e})")
+            return 1
+        v, _ = verdict_per_launch(arms[:2], arms[2:], a.gap, observe=not a.no_observe)
+        return 0 if v in ("CODE_OWNS", "NOT_CODE", "MIXED") else 1
     if a.variant:
         try:
             off = [load_arm(p, tag, nxt) for p in a.off]

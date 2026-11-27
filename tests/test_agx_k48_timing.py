@@ -119,6 +119,13 @@ class MutationSeries(unittest.TestCase):
         self.assertIn("-> EXPLAINED", out.getvalue())
         self.assertRegex(out.getvalue(), r"K48_MUT_ITER M4a/M4b = [56]\.\d\d")
 
+    def test_iteration_proxy_undefined_inside_noise(self):
+        """EXP3023: M4a 0.0009 and M4b -0.0006 (CIs include 0) printed K48_MUT_ITER M4a/M4b = -1.35."""
+        off = [arm(0.5416, seed=1), arm(0.5418, seed=2)]
+        out = io.StringIO()
+        t.verdict_arms(off, {"M4a": arm(0.5426, seed=7), "M4b": arm(0.5410, seed=8)}, 0.189, out=out, n_boot=300)
+        self.assertIn("K48_MUT_ITER undefined", out.getvalue())
+
     def test_residual_and_invalid(self):
         off = [arm(0.541, seed=1), arm(0.541, seed=2)]
         out = io.StringIO()
