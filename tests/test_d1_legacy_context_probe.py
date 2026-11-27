@@ -19,16 +19,28 @@ class D1Probe(unittest.TestCase):
 
     def test_scope_is_create_and_destroy_only(self):
         calls = set(re.findall(r"\bD3DKMT([A-Za-z]+)\(", self.s))
+        self.assertNotIn("for (;;)", self.s)
         self.assertEqual(calls, {"OpenAdapterFromLuid", "CreateDevice", "CreateContext", "DestroyContext", "DestroyDevice",
                                  "CloseAdapter"})
         for bad in ("Render", "Submit", "CreateAllocation", "Lock", "while (", "for (;;)"):
             self.assertNotIn(bad + ("" if bad.endswith("(") else "("), self.s.replace("D3DKMT_", ""), bad)
 
     def test_adapter_line_first_and_agx_only(self):
-        main = self.s[self.s.index("int main(void)"):]
+        main = self.s[self.s.index("int main(int argc, char **argv)"):]
         self.assertLess(main.index("find_agx"), main.index("variant("))
+        self.assertLess(main.index("usage:"), main.index("find_agx"))       # no argument / wrong argument = refused
+        self.assertEqual(main.count("variant("), 1)                          # one variant per run
         self.assertIn('puts("AGX adapter not found"); return 2;', main)
         self.assertIn("d.VendorId == AGX_VENDOR_ID", self.s)
+
+    def test_holds_the_context_for_the_receipt_read(self):
+        """EXP (bench, 2026-11-27): Wom1G3ContextInput is one registry value overwritten by every CreateContext; A then B
+        back to back lost A's receipt. The probe now holds its context after a READY line for a stated delay."""
+        self.assertIn("#define HOLD_MS 8000u", self.s)
+        i = self.s.index("_READY legacy=")
+        self.assertLess(i, self.s.index("Sleep(HOLD_MS)"))
+        self.assertLess(self.s.index("Sleep(HOLD_MS)"), self.s.index("D3DKMTDestroyContext(&dc)"))
+        self.assertIn("expect PrivDataSize=", self.s)
 
     def test_blob_matches_the_kmd_layout(self):
         h = HDR.read_text()
