@@ -167,3 +167,5 @@ class RealTrace(unittest.TestCase):
         self.assertEqual(r['signature'], 'CRCRCRCR')
         self.assertAlmostEqual(r['ta'][2], 0.191, delta=0.01)
         self.assertAlmostEqual(r['r7'], 0.186, delta=0.01)
+        two = cv.arm_ta(str(self.LOG) + ',' + str(self.LOG).replace('3007p1', '3007p2'))
+        self.assertAlmostEqual(two['sum'], (r['sum'] + cv.arm_ta(str(self.LOG).replace('3007p1', '3007p2'))['sum']) / 2, places=9)

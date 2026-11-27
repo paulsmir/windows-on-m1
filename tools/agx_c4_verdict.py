@@ -12,7 +12,7 @@ R5 0.191, R7 0.186); all four are reported. TA_R7 = the 4096x4096 pass alone. Op
   NO_EFFECT   otherwise
   INVALID     spread > 0.02 ms, a different frame signature between arms, a read-back not APPLIED/ABSENT as required,
               or an arm marked --invalid (e.g. a Defender update during it)
-usage: agx_c4_verdict.py --off L1 L2 --on L3 L4 [--tacm-off R1 R2 --tacm-on R3 R4] [--invalid ARM ...]"""
+usage: agx_c4_verdict.py --off L1 L2 --on L3 L4   (each L may be 'p1.log,p2.log': averaged) [--tacm-off R1 R2 --tacm-on R3 R4] [--invalid ARM ...]"""
 import argparse
 import os
 import sys
@@ -25,6 +25,14 @@ ARMS = ("off1", "on1", "off2", "on2")
 
 
 def arm_ta(path, skip=0.3):
+    """One log, or a comma-separated list (the boot's two perf-gate runs p1,p2): per-render values averaged."""
+    if "," in path:
+        rs = [arm_ta(x, skip) for x in path.split(",")]
+        if any(r is None for r in rs) or len({r["signature"] for r in rs}) != 1:
+            return None
+        ta = [sum(r["ta"][i] for r in rs) / len(rs) for i in range(4)]
+        return {"signature": rs[0]["signature"], "frames": sum(r["frames"] for r in rs), "ta": ta,
+                "sum": ta[2] + ta[3], "r7": ta[3]}
     with open(path, encoding="utf-8", errors="replace") as fh:
         p = fb.positions(fh.readlines(), skip)
     tas = [r.get("to_ta") for r in p["positions"] if r["kind"] == "R"]
