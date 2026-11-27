@@ -25,6 +25,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_queue_sync.h"
 #if defined(APPLE_AGX_D3D12_DIAG_INGRESS) /* C84 premise diagnostic: diagnostic builds only */
 #include "agx_d3d12_ingress_probe.h"
+#include "agx_d3d12_ingress_ring.h"
 #endif
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
@@ -3668,6 +3669,16 @@ struct AgxD3d12CommandQueue {
 #if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
     bool ingress_probe; /* C84 premise diagnostic (APPLE_AGX_D3D12_INGRESS_PROBE=1) */
     AgxD3d12IngressProbe ingress;
+    /* C84 receipt diagnostic (APPLE_AGX_D3D12_INGRESS_PROBE=2): per Execute one ingress signal on the second context,
+     * one non-blocking read; a pending ingress arms an OS wait (hAsyncEvent) and the queue's persistent worker
+     * timestamps its pass. No behaviour change: nothing is held. */
+    int ingress_mode;
+    SRWLOCK ingress_lock;
+    AgxD3d12IngressRing *ingress_ring;
+    HANDLE ingress_items, ingress_stop, ingress_worker;
+    UINT64 ingress_executes;
+    UINT ingress_position;
+    LONGLONG ingress_hz;
 #endif
     D3D12DDI_HRTCOMMANDQUEUE runtime;
     UINT flags;
@@ -3850,13 +3861,151 @@ static VOID APIENTRY GetMipPacking(D3D12DDI_HDEVICE, D3D12DDI_HRESOURCE resource
 }
 #endif
 #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+/* C84 receipt diagnostic (mode 2). One receipt per Execute, measure-d3d12-ingress-exec {Execute number, ingress
+ * value, pending at issue (0 passed at the single read, 1 not passed, 2 signal refused), writes a swapchain buffer,
+ * position (Executes on this queue since its last Present), issue qpc lo, hi, us from issue to pass (0 when passed at
+ * issue; AGX_D3D12_INGRESS_WAIT_* codes)}. A pending entry's OS wait is armed by the Execute thread
+ * (pfnWaitForSynchronizationObjectFromCpuCb with hAsyncEvent: returns at once); the queue's one persistent worker only
+ * waits on those events (no runtime call, no polling) and writes the receipt when the event fires. */
+static void IngressReceiptEmit(const AgxD3d12IngressEntry &e, UINT pending, UINT wait_us, HRESULT status) {
+    const UINT values[] = {static_cast<UINT>(e.sequence), static_cast<UINT>(e.value), pending, e.swapchain, e.position,
+                           static_cast<UINT>(e.qpc), static_cast<UINT>(e.qpc >> 32), wait_us};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-exec", status, values, 8);
+}
+static DWORD WINAPI IngressReceiptWorker(void *context) {
+    auto *queue = static_cast<AgxD3d12CommandQueue *>(context);
+    for (;;) {
+        const HANDLE head[2] = {queue->ingress_items, queue->ingress_stop};
+        const DWORD which = WaitForMultipleObjects(2, head, FALSE, INFINITE);
+        if (which != WAIT_OBJECT_0) break; /* stop (or a failed wait): drain below */
+        AgxD3d12IngressEntry e = {};
+        AcquireSRWLockExclusive(&queue->ingress_lock);
+        const int have = AgxD3d12IngressRingPeek(queue->ingress_ring, &e);
+        ReleaseSRWLockExclusive(&queue->ingress_lock);
+        if (!have) continue;
+        const HANDLE pass[2] = {static_cast<HANDLE>(e.event), queue->ingress_stop};
+        const DWORD done = WaitForMultipleObjects(2, pass, FALSE, INFINITE);
+        LARGE_INTEGER now = {};
+        QueryPerformanceCounter(&now);
+        if (done != WAIT_OBJECT_0) {
+            /* stop with this entry pending: it is drained with the shutdown code */
+            break;
+        }
+        AcquireSRWLockExclusive(&queue->ingress_lock);
+        (void)AgxD3d12IngressRingPop(queue->ingress_ring);
+        ReleaseSRWLockExclusive(&queue->ingress_lock);
+        IngressReceiptEmit(e, 1u, AgxD3d12IngressWaitUs(e.qpc, static_cast<UINT64>(now.QuadPart),
+                                                        static_cast<UINT64>(queue->ingress_hz)), S_OK);
+        CloseHandle(static_cast<HANDLE>(e.event));
+    }
+    AgxD3d12IngressEntry e = {};
+    for (;;) {
+        AcquireSRWLockExclusive(&queue->ingress_lock);
+        const int have = AgxD3d12IngressRingPeek(queue->ingress_ring, &e);
+        if (have) (void)AgxD3d12IngressRingPop(queue->ingress_ring);
+        ReleaseSRWLockExclusive(&queue->ingress_lock);
+        if (!have) break;
+        IngressReceiptEmit(e, 1u, AGX_D3D12_INGRESS_WAIT_SHUTDOWN, S_OK);
+        CloseHandle(static_cast<HANDLE>(e.event));
+    }
+    return 0;
+}
+static bool IngressReceiptStart(AgxD3d12CommandQueue *queue) {
+    LARGE_INTEGER hz = {};
+    QueryPerformanceFrequency(&hz);
+    queue->ingress_hz = hz.QuadPart ? hz.QuadPart : 1;
+    InitializeSRWLock(&queue->ingress_lock);
+    queue->ingress_ring = static_cast<AgxD3d12IngressRing *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12IngressRing)));
+    queue->ingress_items = CreateSemaphoreW(nullptr, 0, AGX_D3D12_INGRESS_RING_ENTRIES, nullptr);
+    queue->ingress_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (queue->ingress_ring && queue->ingress_items && queue->ingress_stop)
+        queue->ingress_worker = CreateThread(nullptr, 0, IngressReceiptWorker, queue, 0, nullptr);
+    if (queue->ingress_worker) return true;
+    if (queue->ingress_items) CloseHandle(queue->ingress_items);
+    if (queue->ingress_stop) CloseHandle(queue->ingress_stop);
+    if (queue->ingress_ring) HeapFree(GetProcessHeap(), 0, queue->ingress_ring);
+    queue->ingress_items = queue->ingress_stop = nullptr;
+    queue->ingress_ring = nullptr;
+    queue->ingress_mode = 1; /* no worker: fall back to the premise probe's form */
+    return false;
+}
+static void IngressReceiptStop(AgxD3d12CommandQueue *queue) {
+    if (!queue->ingress_worker) return;
+    SetEvent(queue->ingress_stop);
+    WaitForSingleObject(queue->ingress_worker, INFINITE);
+    CloseHandle(queue->ingress_worker);
+    CloseHandle(queue->ingress_items);
+    CloseHandle(queue->ingress_stop);
+    const UINT values[] = {static_cast<UINT>(queue->ingress_executes), static_cast<UINT>(queue->ingress_ring->pushed),
+                           static_cast<UINT>(queue->ingress_ring->popped), static_cast<UINT>(queue->ingress_ring->refused)};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-exec-final", S_OK, values, 4);
+    HeapFree(GetProcessHeap(), 0, queue->ingress_ring);
+    queue->ingress_worker = queue->ingress_items = queue->ingress_stop = nullptr;
+    queue->ingress_ring = nullptr;
+}
+static void IngressReceiptExecute(AgxD3d12CommandQueue *queue, UINT swapchain) {
+    AgxD3d12Device *device = queue->device;
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    AgxD3d12IngressEntry e = {};
+    e.sequence = ++queue->ingress_executes;
+    e.qpc = static_cast<UINT64>(now.QuadPart);
+    e.position = queue->ingress_position++;
+    e.swapchain = swapchain;
+    /* one signal on the second context only (fence 1); the queue context is left untouched, as in C2 */
+    HRESULT status = E_INVALIDARG;
+    UINT64 value = 0;
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    if (k && k->pfnSignalSynchronizationObjectFromGpuCb && queue->ingress.fence[1]) {
+        value = queue->ingress.sequence + 1u;
+        D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU signal = {};
+        signal.hContext = queue->ingress.second;
+        signal.ObjectCount = 1;
+        signal.ObjectHandleArray = &queue->ingress.fence[1];
+        signal.MonitoredFenceValueArray = &value;
+        status = k->pfnSignalSynchronizationObjectFromGpuCb(device->runtime.handle, &signal);
+        if (SUCCEEDED(status)) queue->ingress.sequence = value;
+    }
+    e.value = SUCCEEDED(status) ? value : 0;
+    if (!e.value) { IngressReceiptEmit(e, 2u, 0u, status); return; }
+    /* the single non-blocking read */
+    const UINT64 completed = *queue->ingress.value[1];
+    if (completed >= value && completed != ~static_cast<UINT64>(0)) { IngressReceiptEmit(e, 0u, 0u, S_OK); return; }
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HRESULT armed = event ? E_FAIL : E_OUTOFMEMORY;
+    if (event && k->pfnWaitForSynchronizationObjectFromCpuCb) {
+        D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
+        wait.ObjectCount = 1;
+        wait.ObjectHandleArray = &queue->ingress.fence[1];
+        wait.FenceValueArray = &value;
+        wait.hAsyncEvent = event;
+        armed = k->pfnWaitForSynchronizationObjectFromCpuCb(device->runtime.handle, &wait);
+    }
+    if (FAILED(armed)) {
+        if (event) CloseHandle(event);
+        IngressReceiptEmit(e, 1u, AGX_D3D12_INGRESS_WAIT_ARM_FAILED, armed);
+        return;
+    }
+    e.event = event;
+    AcquireSRWLockExclusive(&queue->ingress_lock);
+    const int pushed = AgxD3d12IngressRingPush(queue->ingress_ring, &e);
+    ReleaseSRWLockExclusive(&queue->ingress_lock);
+    if (!pushed) {
+        CloseHandle(event);
+        IngressReceiptEmit(e, 1u, AGX_D3D12_INGRESS_WAIT_OVERFLOW, S_OK);
+        return;
+    }
+    ReleaseSemaphore(queue->ingress_items, 1, nullptr);
+}
 /* C84 premise diagnostic: a second kernel context on the same runtime queue and two UMD
  * monitored fences (agx_d3d12_ingress_probe.h). Receipt measure-d3d12-ingress-setup
  * {requested, second context, fences}. Any failure leaves the queue unprobed. */
 static void IngressProbeCreate(AgxD3d12Device *device, AgxD3d12CommandQueue *queue, D3D12DDI_HRTCOMMANDQUEUE runtime,
                                const ADMISSION_WIN32_CONTEXT_CREATE *contract, const D3DDDICB_CREATECONTEXTVIRTUAL *first) {
     char option[2] = {};
-    if (GetEnvironmentVariableA("APPLE_AGX_D3D12_INGRESS_PROBE", option, sizeof(option)) != 1 || option[0] != '1') return;
+    if (GetEnvironmentVariableA("APPLE_AGX_D3D12_INGRESS_PROBE", option, sizeof(option)) != 1 ||
+        (option[0] != '1' && option[0] != '2'))
+        return;
     ADMISSION_WIN32_CONTEXT_CREATE second_contract = *contract;
     D3DDDICB_CREATECONTEXTVIRTUAL second = {};
     second.NodeOrdinal = first->NodeOrdinal;
@@ -3875,12 +4024,16 @@ static void IngressProbeCreate(AgxD3d12Device *device, AgxD3d12CommandQueue *que
     if (SUCCEEDED(hr) && SUCCEEDED(fences)) {
         queue->ingress.second = second.hContext;
         queue->ingress_probe = true;
+        queue->ingress_mode = option[0] == '2' ? 2 : 1;
     }
-    const UINT values[] = {1u, SUCCEEDED(hr) ? 1u : 0u, SUCCEEDED(fences) ? 1u : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-ingress-setup", FAILED(hr) ? hr : fences, values, 3);
+    UINT worker = 0u;
+    if (queue->ingress_probe && queue->ingress_mode == 2) worker = IngressReceiptStart(queue) ? 1u : 0u;
+    const UINT values[] = {static_cast<UINT>(option[0] - '0'), SUCCEEDED(hr) ? 1u : 0u, SUCCEEDED(fences) ? 1u : 0u, worker};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-setup", FAILED(hr) ? hr : fences, values, 4);
 }
 static void IngressProbeDestroy(AgxD3d12Device *device, AgxD3d12CommandQueue *queue) {
     if (!queue->ingress_probe) return;
+    IngressReceiptStop(queue); /* mode 2: the worker drains pending entries with the shutdown code first */
     const UINT64 final_values[2] = {queue->ingress.value[0] ? *queue->ingress.value[0] : 0,
                                     queue->ingress.value[1] ? *queue->ingress.value[1] : 0};
     const UINT values[] = {static_cast<UINT>(queue->ingress.sequence), static_cast<UINT>(final_values[0]),
@@ -3896,8 +4049,9 @@ static void IngressProbeDestroy(AgxD3d12Device *device, AgxD3d12CommandQueue *qu
 /* Per Execute, before replay: {value, us until the queue-context fence passed, us until the
  * second-context fence passed (0xffffffff = not within 5 ms), the values seen before signalling
  * (lo words), qpc lo, qpc hi}. Joined with QWAIT_SIGNAL_QPC offline. */
-static void IngressProbeExecute(AgxD3d12CommandQueue *queue) {
+static void IngressProbeExecute(AgxD3d12CommandQueue *queue, UINT swapchain) {
     if (!queue->ingress_probe) return;
+    if (queue->ingress_mode == 2) { IngressReceiptExecute(queue, swapchain); return; }
     AgxD3d12Device *device = queue->device;
     LARGE_INTEGER frequency = {}, now = {};
     QueryPerformanceFrequency(&frequency);
@@ -4268,6 +4422,9 @@ struct AgxD3d12CommandList {
     /* OV2: a ResourceBarrier of this recording was not logged (logging off
      * when recorded, or the log could not grow): its executions never pair */
     UINT job_barriers_lost;
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    UINT ingress_swapchain; /* C84 receipt diagnostic: a recorded command writes a swapchain buffer */
+#endif
 };
 /* EXP1363: creating/resetting a list makes the runtime set its default
  * state (topology, viewports, scissors, blend factor, stencil ref, PSO,
@@ -4334,6 +4491,9 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     memset(list->barriers, 0, sizeof(list->barriers));
     list->job_barrier_count = 0;
     list->job_barriers_lost = 0;
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    list->ingress_swapchain = 0;
+#endif
     list->state = 0;
     list->pso = nullptr;
     list->compute_root = nullptr;
@@ -4468,6 +4628,9 @@ static VOID APIENTRY ClearRenderTargetView(D3D12DDI_HCOMMANDLIST handle, D3D12DD
     AgxD3d12Command &command = *slot;
     command.kind = kCommandClear;
     command.clear.rtv = *rtv;
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    if (rtv->heap->presentation) list->ingress_swapchain = 1;
+#endif
     memcpy(command.clear.color, color, sizeof(command.clear.color));
     command.clear.rects = rects;
     for (UINT i = 0; i < rects; ++i) {
@@ -4491,6 +4654,9 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
                        : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
                        : dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers ? 5u
                        : list->commands >= kListCommands ? 3u : 0u;
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    if (!refusal && d->heap->presentation) list->ingress_swapchain = 1;
+#endif
     const UINT receipt[] = {refusal, dst_sub, src_sub, static_cast<UINT>(format)};
     AdmissionUmdDiagnostic("measure-d3d12-resolve-record", refusal ? E_INVALIDARG : S_OK, receipt, 4);
     if (refusal) {
@@ -4513,6 +4679,9 @@ static VOID APIENTRY ResourceCopy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOUR
     if (!list) return;
     auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
     auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    if (d && d->heap && d->heap->presentation) list->ingress_swapchain = 1;
+#endif
     if(d && s && (d->type==D3D12DDI_RT_TEXTURE3D || s->type==D3D12DDI_RT_TEXTURE3D || d->type==D3D12DDI_RT_TEXTURE1D || s->type==D3D12DDI_RT_TEXTURE1D)) {
         if(!d->heap || !s->heap || !d->heap->native || !s->heap->native || d->type!=s->type || d->format!=s->format || d->width!=s->width ||
             d->height!=s->height || d->layers!=s->layers || d->levels!=s->levels || list->commands>=kListCommands) {
@@ -4567,6 +4736,9 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
     const AgxD3d12Resource *source = arg && arg->SurfacesToPresent == 1 && arg->phSurfacesToPresent
                                          ? static_cast<const AgxD3d12Resource *>(arg->phSurfacesToPresent[0].hSurface.pDrvPrivate)
                                          : nullptr;
+#if defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    if (queue) queue->ingress_position = 0u; /* C84 receipt: Execute position counts from this Present */
+#endif
     UINT reason = !list || !list->device || !queue || !queue->context || !arg || !out ? 1u
                 : !source || !source->heap || !source->heap->presentation ? 2u
                 : arg->phSurfacesToPresent[0].SubResourceIndex != 0 ? 3u : 0u;
@@ -4895,6 +5067,9 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
     UINT refusal = !CopySide(dst_placement, dst_layout, &dst) || !CopySide(src_placement, src_layout, &src) ? 1u
                  : dst.footprint && src.footprint ? 4u /* buffer <-> buffer footprints */
                  : list->commands >= kListCommands ? 3u : 0u;
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+    if (!refusal && dst.resource && dst.resource->heap && dst.resource->heap->presentation) list->ingress_swapchain = 1;
+#endif
     if(!refusal && (dst.resource->type==D3D12DDI_RT_TEXTURE1D || src.resource->type==D3D12DDI_RT_TEXTURE1D)) {
         CopyLineTextureRegion(list,dst,src,dst_x,dst_y,dst_z,box);return;
     }
@@ -5131,6 +5306,9 @@ static VOID APIENTRY OMSetRenderTargets(D3D12DDI_HCOMMANDLIST handle, UINT count
         const SIZE_T at = single_range ? rtvs[0].ptr + i * DescriptorBytes(D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV) : rtvs[i].ptr;
         const auto *view = reinterpret_cast<const AgxD3d12Descriptor *>(at);
         list->rtv[i] = view && view->kind == kDescriptorRtv ? *view : AgxD3d12Descriptor{};
+#if defined(APPLE_AGX_D3D12_DIAG_INGRESS)
+        if (list->rtv[i].heap && list->rtv[i].heap->presentation) list->ingress_swapchain = 1;
+#endif
     }
     list->rtvs = count;
 }
@@ -7741,7 +7919,12 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
     }
     auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
 #if defined(APPLE_AGX_GPUVA_WINSYS) && defined(APPLE_AGX_D3D12_DIAG_INGRESS)
-    IngressProbeExecute(queue); /* C84 premise diagnostic: diagnostic builds only, default off */
+    {
+        UINT swapchain = 0u; /* C84 receipt: a list of this Execute writes a swapchain buffer */
+        for (UINT i = 0; i < count; ++i)
+            if (static_cast<const AgxD3d12CommandList *>(lists[i].pDrvPrivate)->ingress_swapchain) swapchain = 1u;
+        IngressProbeExecute(queue, swapchain); /* C84 diagnostic: diagnostic builds only, default off */
+    }
 #endif
     const int wait_profile = AdmissionUmdWaitExecuteBegin();
     {
