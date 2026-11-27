@@ -121,5 +121,92 @@ class Synthetic(unittest.TestCase):
         self.assertIn("TZCP cannot control GPU-origin heat", out)
 
 
+TT = PSV / 10.0
+T0 = datetime.datetime(2026, 11, 27, 7, 0, 0)
+
+
+def zone_law(tz, p, tc1=1.0, tc2=1.0, prop=True, freeze=False, lag=1):
+    """One zone evaluation on the zone's own reads tz (the law uses the read `lag` back)."""
+    a, b, prev = tz[-lag], tz[-lag - 1], p[-1]
+    if not (a > TT or prev < 100):
+        return 100
+    if freeze and prev < 100:
+        return prev
+    dp = (tc1 * (a - b) if prop else 0.0) + tc2 * (a - TT)
+    return int(round(max(50, min(100, prev - dp))))
+
+
+def closed_loop(ctl, seed, slip=0.25, n=600):
+    """Synthetic CPU block: first-order plant toward 390 K - 0.6 K per % of throttle, 0.7 K noise
+    (EXP2995 CPU ripple). The 1 s logger row i shows limit p[i] and the zone's read t[i]; with
+    probability `slip` the logger samples after the next read (t[i+1]: the lag-0 phase)."""
+    import random
+    rnd = random.Random(seed)
+    t, p = [380.0] * 4, [100] * 4
+    for _ in range(4, n):
+        tss = 390.0 - 0.6 * (100 - p[-1])
+        t.append(round(t[-1] + 0.3 * (tss - t[-1]) + rnd.gauss(0, 0.7), 1))
+        p.append(ctl(t, p))
+    tl = [t[i + 1] if i + 1 < n and rnd.random() < slip else t[i] for i in range(n)]
+    return [(T0 + datetime.timedelta(seconds=i), tl[i], p[i]) for i in range(n)]
+
+
+class NegativeControls(unittest.TestCase):
+    """Architect 2026-11-27: with the phase and observability tolerances on, a controller that
+    violates the declared law (TC1 = TC2 = 1) must FAIL. Several seeds per case."""
+    SEEDS = (1, 2, 3, 4, 5)
+
+    def verdict(self, ctl, seed):
+        r, f, _ = dec.zone_eval(closed_loop(ctl, seed), PSV, 1, 1, 50, "cpu")
+        return r, f
+
+    def test_correct_law_passes(self):
+        for seed in self.SEEDS:
+            r, f = self.verdict(lambda t, p: zone_law(t, p), seed)
+            self.assertEqual(f, [], (seed, r))
+            self.assertFalse(r["inconclusive"], (seed, r))
+
+    def test_i_no_proportional_term_fails(self):
+        for seed in self.SEEDS:
+            r, f = self.verdict(lambda t, p: zone_law(t, p, prop=False), seed)
+            self.assertTrue(any("(a) model check" in x for x in f), (seed, r, f))
+
+    def test_ii_lag_3_fails(self):
+        for seed in self.SEEDS:
+            r, f = self.verdict(lambda t, p: zone_law(t, p, lag=3), seed)
+            self.assertTrue(f, (seed, r))
+
+    def test_iii_frozen_while_hot_fails(self):
+        for seed in self.SEEDS:
+            r, f = self.verdict(lambda t, p: zone_law(t, p, freeze=True), seed)
+            self.assertTrue(f, (seed, r))
+        # the frozen limit holds while the temperature rises 5 K over the trip
+        ramp = [TT - 1.0 + 0.5 * i for i in range(14)] + [TT + 5.5] * 386
+        lim = [100, 100] + [100 if x <= TT else 95 for x in ramp[1:-1]]
+        s = [(T0 + datetime.timedelta(seconds=i), ramp[i], lim[i]) for i in range(400)]
+        r, f, _ = dec.zone_eval(s, PSV, 1, 1, 50, "cpu")
+        self.assertTrue(any(x.startswith("(a)") for x in f), (r, f))
+
+    def test_iv_gains_2_2_fails(self):
+        for seed in self.SEEDS:
+            r, f = self.verdict(lambda t, p: zone_law(t, p, 2.0, 2.0), seed)
+            self.assertTrue(f, (seed, r))
+
+
+class Inconclusive(unittest.TestCase):
+    def test_cpu_block_mostly_unobservable(self):
+        # the law obeyed, but T swings 4 K between logger rows: (a) cannot be evaluated
+        temps = [386.0] * 8 + [TT + (2.0 if i % 2 else -2.0) for i in range(392)]
+        s = [(T0 + datetime.timedelta(seconds=i), temps[i], 0) for i in range(400)]
+        p = [100, 100]
+        for n in range(2, 400):
+            a, b, prev = temps[n - 1], temps[n - 2], p[-1]
+            p.append(int(round(max(50, min(100, prev - (a - b) - (a - TT))))) if (a > TT or prev < 100) else 100)
+        s = [(x[0], x[1], p[i]) for i, x in enumerate(s)]
+        r, f, _ = dec.zone_eval(s, PSV, 1, 1, 50, "cpu")
+        self.assertTrue(r["inconclusive"] and "instrument" in r["inconclusive"][0], r)
+        self.assertLess(r["judged_share"], 0.8)
+
+
 if __name__ == "__main__":
     unittest.main()

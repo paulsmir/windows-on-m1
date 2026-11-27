@@ -22,7 +22,8 @@ Usage:
         --utc-offset-min 60 --block NAME cpu|gm HH:MM:SS HH:MM:SS [--block ...]
         PWR11 zone controller predicates (architect 2026-11-27, replaces predicate 6 for runs after
         EXP2995): law conformance, per-run step bound, stability (CPU blocks). Block times in UTC;
-        the typeperf timestamps are local = UTC + offset. Exit 1 when any block FAILs.
+        the typeperf timestamps are local = UTC + offset. Exit 1 when any block FAILs, else 2 when
+        any block is INCONCLUSIVE (CPU block with < 80 % of engaged samples judgeable), else 0.
   smc_receipt_decode.py --selftest
 """
 import datetime
@@ -699,6 +700,10 @@ def read_typeperf(path, zone, utc_offset_min):
 
 ZONE_SLEW_K = 3.0              # |dT| per logger second above which the zone's own read is not observable
 ZONE_MIN_JUDGED = 20          # fewer judgeable samples: (a) reported, not gated
+ZONE_CPU_JUDGED_SHARE = 0.80  # CPU blocks: judged/engaged below this -> INCONCLUSIVE (instrument)
+ZONE_MODEL_RATIO = 0.80       # declared law's mean residual <= this x the best wrong model's
+ZONE_MODEL_SEPARATION = 0.5   # a wrong model is compared only if its predictions differ from the
+                              # declared law's by >= this many points on average (identifiable)
 
 
 def zone_eval(samples, psv_dk, tc1, tc2, mtl, kind):
@@ -717,6 +722,27 @@ def zone_eval(samples, psv_dk, tc1, tc2, mtl, kind):
 
     def law(prev, a, b):
         return max(mtl, min(100.0, prev - tc1 * (a - b) - tc2 * (a - tt)))
+    # Model check (architect negative controls 2026-11-27): the declared law must explain the log
+    # better than plausible wrong laws; a per-sample 3-point tolerance alone cannot see a missing
+    # proportional term when |dT| <= 3 K. Same phase tolerance (lag 1 or 0) for every model;
+    # the late model uses lag 3 or 2.
+    models = {"declared": (tc1, tc2, (1, 0)), "no_proportional": (0.0, tc2, (1, 0)),
+              "no_integral": (tc1, 0.0, (1, 0)), "gains_x2": (2 * tc1, 2 * tc2, (1, 0)),
+              "late_lag3": (tc1, tc2, (3, 2))}
+    mres = {k: [0.0, 0] for k in models}
+    msep = {k: 0.0 for k in models}
+
+    def model_residual(n, k1, k2, lags):
+        prev = samples[n - 1][2]
+        best = None
+        for lag in lags:
+            a, b = samples[n - lag][1], samples[n - lag - 1][1]
+            pr = max(mtl, min(100.0, prev - k1 * (a - b) - k2 * (a - tt)))
+            if prev == 100 and a <= tt:
+                pr = 100.0
+            r = abs(pr - samples[n][2])
+            best = r if best is None else min(best, r)
+        return best
     ev = []  # (n, ok_either, ok_lag1, observable, dT, e)
     for n in range(2, len(samples)):
         if not consec(n, 2):
@@ -731,6 +757,14 @@ def zone_eval(samples, psv_dk, tc1, tc2, mtl, kind):
             preds = [pr if c[0] > tt else 100.0 for pr, c in zip(preds, (c1, c0))]
         logged = samples[n][2]
         obs = max(abs(c0[0] - c0[1]), abs(c1[0] - c1[1])) <= ZONE_SLEW_K
+        if obs and n >= 4 and consec(n, 4):
+            prev = samples[n - 1][2]
+            d0 = prev - tc1 * (c1[0] - c1[1]) - tc2 * (c1[0] - tt)
+            for k, (k1, k2, lags) in models.items():
+                mres[k][0] += model_residual(n, k1, k2, lags)
+                mres[k][1] += 1
+                a, b = samples[n - lags[0]][1], samples[n - lags[0] - 1][1]
+                msep[k] += abs((prev - k1 * (a - b) - k2 * (a - tt)) - d0)
         ev.append((n, min(abs(pr - logged) for pr in preds) <= ZONE_CONFORM_POINTS,
                    abs(preds[0] - logged) <= ZONE_CONFORM_POINTS, obs, c1[0] - c1[1], c1[0] - tt))
     res["engaged"] = len(ev)
@@ -743,12 +777,35 @@ def zone_eval(samples, psv_dk, tc1, tc2, mtl, kind):
     res["judged"] = len(judged)
     res["conform"] = sum(x[1] for x in judged) / len(judged) if judged else None
     res["conform_lag1_all"] = sum(x[2] for x in ev) / len(ev)
-    if len(judged) < ZONE_MIN_JUDGED:
+    res["judged_share"] = len(judged) / len(ev)
+    res["model"] = {k: (v[0] / v[1] if v[1] else None) for k, v in mres.items()}
+    inconclusive = []
+    if kind == "cpu" and res["judged_share"] < ZONE_CPU_JUDGED_SHARE:
+        inconclusive.append(f"(a) judged {len(judged)}/{len(ev)} = {res['judged_share']:.0%} of engaged samples "
+                            f"(< {ZONE_CPU_JUDGED_SHARE:.0%}): instrument cannot evaluate the law")
+    elif len(judged) < ZONE_MIN_JUDGED:
         notes.append(f"(a) not observable from a 1 s logger: {len(judged)} of {len(ev)} engaged samples with "
                      f"|dT| <= {ZONE_SLEW_K} K per logger second (< {ZONE_MIN_JUDGED}); reported, not gated")
-    elif res["conform"] < ZONE_CONFORM_SHARE:
-        fails.append(f"(a) law conformance {sum(x[1] for x in judged)}/{len(judged)} = {res['conform']:.1%} "
-                     f"within {ZONE_CONFORM_POINTS} points (< {ZONE_CONFORM_SHARE:.0%})")
+    else:
+        if res["conform"] < ZONE_CONFORM_SHARE:
+            fails.append(f"(a) law conformance {sum(x[1] for x in judged)}/{len(judged)} = {res['conform']:.1%} "
+                         f"within {ZONE_CONFORM_POINTS} points (< {ZONE_CONFORM_SHARE:.0%})")
+        md = res["model"]
+        res["separation"] = {k: (msep[k] / mres[k][1] if mres[k][1] else 0.0) for k in models}
+        wrong = {k: v for k, v in md.items() if k != "declared" and v is not None
+                 and res["separation"][k] >= ZONE_MODEL_SEPARATION}
+        unid = [k for k in md if k != "declared" and k not in wrong]
+        if unid:
+            notes.append("(a) model check: not identifiable in this block (predictions within "
+                         f"{ZONE_MODEL_SEPARATION} points of the declared law): " + ", ".join(unid))
+        if md["declared"] is None:
+            fails.append("(a) model check: no sample with four consecutive rows")
+        elif wrong:
+            alt = min(wrong, key=wrong.get)
+            if md["declared"] > ZONE_MODEL_RATIO * wrong[alt]:
+                fails.append(f"(a) model check: declared law mean residual {md['declared']:.2f} not <= "
+                             f"{ZONE_MODEL_RATIO} x {alt} {wrong[alt]:.2f}")
+    res["inconclusive"] = inconclusive
     bound = tc1 * max(abs(x[4]) for x in ev) + tc2 * max(max(x[5] for x in ev), 0.0)
     step = max(abs(samples[n][2] - samples[n - 1][2]) for n, *_ in ev)
     res.update(step_bound=bound, max_step=step)
@@ -820,15 +877,26 @@ def zone_gate_main(argv):
         g = "n/a" if r.get("G") is None else f"{r['G']:.3f}"
         m = "n/a" if r.get("last300_mean_k") is None else f"{r['last300_mean_k'] - 273.15:.2f}C"
         conf = "n/a" if r.get("conform") is None else f"{r['conform']:.1%}"
-        conf += f" judged={r.get('judged', 0)} lag1_only_all={r.get('conform_lag1_all', 0):.1%}"
+        conf += (f" judged={r.get('judged', 0)} judged_share={r.get('judged_share', 0):.1%}"
+                 f" lag1_only_all={r.get('conform_lag1_all', 0):.1%}")
+        md = r.get("model") or {}
+        conf += " model_mean_residual=" + ",".join(
+            f"{k}:{'n/a' if v is None else f'{v:.2f}'}" for k, v in md.items()) if md else ""
         print(f"ZONE_BLOCK {name} kind={kind} zone={zone} samples={r['samples']} engaged={r['engaged']} "
               f"conform={conf} max_step={r.get('max_step', 'n/a')} step_bound={r.get('step_bound', 0):.1f} "
               f"reentries={r.get('reentries', 0)} G={g}K/% last300_engaged_mean={m}")
         for n in notes:
             print(f"ZONE_NOTE {name} {n}")
-        print(f"ZONE_GATE {name}", "PASS" if not f else "FAIL " + "; ".join(f))
-        bad |= bool(f)
-    return 1 if bad else 0
+        inc = r.get("inconclusive") or []
+        if f:
+            print(f"ZONE_GATE {name} FAIL " + "; ".join(f + inc))
+            bad |= 1
+        elif inc:
+            print(f"ZONE_GATE {name} INCONCLUSIVE (instrument) " + "; ".join(inc))
+            bad |= 2
+        else:
+            print(f"ZONE_GATE {name} PASS")
+    return 1 if bad & 1 else (2 if bad else 0)
 
 
 def main(argv):
