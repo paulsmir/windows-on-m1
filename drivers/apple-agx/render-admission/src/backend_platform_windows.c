@@ -26,6 +26,7 @@
 #include "apple_agx_firmware_start_receipt.h"
 #include "apple_agx_core_topology.h"
 #include "apple_agx_fw_rx_receipt.h"
+#include "apple_agx_ta_core_mask.h"
 
 #define ADMISSION_PLATFORM_TAG 'pRGA'
 /* rc81: processor indexes with a known efficiency class (J313: 8). */
@@ -471,6 +472,21 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * PowerModelReceipt: ADMISSION_GPU_PERF_CAL1_* or 0 when absent; it rides in every Wom1GpuPerf sample. */
   ULONG PowerModel;
   ULONG PowerModelReceipt;
+  /* C4 / B8 (default absent): REG_DWORD Wom1TaCoreMask = 1 writes the present-core mask (the raw CORE_MASK registers,
+   * Asahi core_masks_packed) into every TA work item's core_mask (apple_agx_ta_core_mask.h) instead of the template's
+   * all-ones. TaCoreMaskPacked is derived at the first power-on from the ID registers; TaCoreMaskReceipt:
+   * ADMISSION_GPU_PERF_TACM_APPLIED (at least one TA job carried it) / _IGNORED (value not 1, topology or layout
+   * refused; TaCoreMaskRefusal says which), or 0 when absent; it rides in every Wom1GpuPerf sample. TaCoreMaskSent is
+   * the read-back of the two words in the last TA object written, TaCoreMaskJobs the jobs that carried it; both are
+   * exported as Wom1TaCoreMaskSent (only when the switch is present; never the switch name). A refusal leaves the
+   * template words and the job. */
+  ULONG TaCoreMask;
+  ULONG TaCoreMaskReceipt;
+  ULONG TaCoreMaskRefusal;
+  BOOLEAN TaCoreMaskReady;
+  APPLE_AGX_U32 TaCoreMaskPacked[APPLE_AGX_G13_V13_5_TA_CORE_MASK_WORDS];
+  APPLE_AGX_U32 TaCoreMaskSent[APPLE_AGX_G13_V13_5_TA_CORE_MASK_WORDS];
+  ULONG TaCoreMaskJobs;
   ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   /* QPC of the last Wom1Ov2Receipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov2ExportQpc;
@@ -1192,6 +1208,7 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   sample.Reserved |= runtime->FastDieReleaseReceipt;
   sample.Reserved |= runtime->Hws3Receipt;
   sample.Reserved |= runtime->PowerModelReceipt;
+  sample.Reserved |= runtime->TaCoreMaskReceipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
   AdmissionGpuPerfHistRecord(&runtime->GpuPerfHist, &sample);
@@ -1648,6 +1665,26 @@ static VOID AdmissionIrqRxSnapshotWindows(
       &runtime->Adapter->IrqScanoutHandled, 0, 0);
 }
 
+/* C4 read-back, only with the switch present: Wom1TaCoreMaskSent = {version 1, receipt, refusal, packed0, packed1,
+ * sent0, sent1, jobs}; sent = the words read back from the last TA object written (AdmissionTaCoreMaskApplyWindows).
+ * Never under the switch's own name (Wom1TaCoreMask), which the export would overwrite. */
+static VOID AdmissionTaCoreMaskExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime, HANDLE key) {
+  UNICODE_STRING name;
+  ULONG tacm[8];
+  if (runtime == NULL || key == NULL || (!runtime->TaCoreMask && !runtime->TaCoreMaskReceipt))
+    return;
+  tacm[0] = 1u;
+  tacm[1] = runtime->TaCoreMaskReceipt;
+  tacm[2] = runtime->TaCoreMaskRefusal;
+  tacm[3] = runtime->TaCoreMaskPacked[0];
+  tacm[4] = runtime->TaCoreMaskPacked[1];
+  tacm[5] = runtime->TaCoreMaskSent[0];
+  tacm[6] = runtime->TaCoreMaskSent[1];
+  tacm[7] = runtime->TaCoreMaskJobs;
+  RtlInitUnicodeString(&name, L"Wom1TaCoreMaskSent");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, tacm, sizeof(tacm));
+}
+
 static VOID AdmissionJobTimingExportWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime) {
   HANDLE key = NULL;
@@ -1823,6 +1860,8 @@ static VOID AdmissionJobTimingExportWindows(
         RtlInitUnicodeString(&name, L"Wom1FastDieLive");
         (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
             &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
+        /* C4 read-back (only with the switch present). */
+        AdmissionTaCoreMaskExportWindows(runtime, key);
         ZwClose(key);
         key = NULL;
       }
@@ -3524,6 +3563,18 @@ static unsigned char AdmissionFirmwarePowerOn(
       runtime->Adapter->GpuCoreMask = mask;
     }
   }
+  /* C4 / B8: the packed masks from the same ID registers (read above, or at an
+   * earlier power-on), only when the lever is requested. */
+  if (runtime->Adapter != NULL && runtime->TaCoreMask &&
+      !runtime->TaCoreMaskReady && runtime->TaCoreMaskRefusal == 0u) {
+    const ULONG *id = runtime->Adapter->GpuIdRegisters;
+    runtime->TaCoreMaskRefusal = AppleAgxTaCoreMaskPacked(id[0], id[1], id[2],
+        id[3], id[4], runtime->TaCoreMaskPacked);
+    if (runtime->TaCoreMaskRefusal == APPLE_AGX_TA_CORE_MASK_OK)
+      runtime->TaCoreMaskReady = TRUE;
+    else
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
   runtime->Powered = TRUE;
   return 1u;
 }
@@ -5058,6 +5109,34 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBuildTaComputeBarrier(
   return APPLE_AGX_BACKEND_TRUE;
 }
 
+/* C4 / B8: the present-core mask in this job's TA work item (template object 19),
+ * after the arena's per-job retarget and before StageJob. The template words
+ * are restored by every Prepare / snapshot restore, so this runs per job. A
+ * refusal (layout guard, short object) keeps the template words and the job.
+ * The words are read back from the object after the write (TaCoreMaskSent). */
+static VOID AdmissionTaCoreMaskApplyWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  APPLE_AGX_EXP208_RELOCATION_OBJECT *ta;
+  APPLE_AGX_U32 result, k;
+  if (runtime == NULL || !runtime->TaCoreMask || !runtime->TaCoreMaskReady ||
+      runtime->Adapter == NULL)
+    return;
+  ta = &runtime->Adapter->BackendImage.Objects[APPLE_AGX_EXP208_TA_WORK_OBJECT];
+  result = AppleAgxTaCoreMaskApply(ta->Data, ta->Size, runtime->TaCoreMaskPacked);
+  if (result == APPLE_AGX_TA_CORE_MASK_OK) {
+    for (k = 0u; k < APPLE_AGX_G13_V13_5_TA_CORE_MASK_WORDS; ++k)
+      runtime->TaCoreMaskSent[k] = AppleAgxTaCoreMaskRd(
+          (const unsigned char *)ta->Data + APPLE_AGX_G13_V13_5_TA_CORE_MASK_OFFSET + 4u * k);
+    ++runtime->TaCoreMaskJobs;
+    if (runtime->TaCoreMaskReceipt == 0u)
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_APPLIED;
+  } else {
+    /* sticky: one refused layout disables the lever for this start */
+    runtime->TaCoreMaskReady = FALSE;
+    runtime->TaCoreMaskRefusal = result;
+    runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
+}
+
 static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
     void *Context, const unsigned char *SubmissionBytes,
     APPLE_AGX_BACKEND_U32 SubmissionByteCount,
@@ -5134,6 +5213,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
           Submission->Submission.Fence,
           runtime->Adapter->G3RetainedSlots ? ADMISSION_GPUVA_G3_JOB_VM_SLOT : 0u))
     goto BuildFailure;
+  AdmissionTaCoreMaskApplyWindows(runtime);
   if (!AdmissionBackendImageStageJob(
           &runtime->Adapter->BackendImage,
           Submission->Submission.Fence, TaEvent, D3Event,
@@ -9375,6 +9455,20 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         runtime->PowerModel = 1u;
       else
         runtime->PowerModelReceipt = ADMISSION_GPU_PERF_CAL1_IGNORED;
+    }
+  }
+  /* C4 / B8: as CAL1 - any value but 1 is reported, never applied; the mask itself comes from the first power-on. */
+  {
+    ULONG on = 0u;
+    runtime->TaCoreMask = 0u;
+    runtime->TaCoreMaskReceipt = 0u;
+    runtime->TaCoreMaskRefusal = 0u;
+    runtime->TaCoreMaskJobs = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1TaCoreMask", &on)) {
+      if (on == 1u)
+        runtime->TaCoreMask = 1u;
+      else
+        runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
     }
   }
 #endif

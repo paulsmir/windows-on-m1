@@ -57,6 +57,10 @@
 #define ADMISSION_GPU_PERF_CAL1_APPLIED 0x00400000u
 #define ADMISSION_GPU_PERF_CAL1_IGNORED 0x00800000u
 #define ADMISSION_GPU_PERF_CAL1_LEAK_FUSE 0x01000000u
+/* C4 / B8 (2026-11-27), default absent: Wom1TaCoreMask = 1 put the present-core mask (GPU ID registers) in a TA job /
+ * refused (value, topology or layout guard). Same bits as the B6L candidate. */
+#define ADMISSION_GPU_PERF_TACM_APPLIED 0x02000000u
+#define ADMISSION_GPU_PERF_TACM_IGNORED 0x04000000u
 
 typedef struct _ADMISSION_GPU_PERF_SAMPLE {
   unsigned long long Qpc;

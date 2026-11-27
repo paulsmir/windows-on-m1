@@ -84,6 +84,7 @@ static void AdmissionRcExportWindows(ADMISSION_PLATFORM_RUNTIME *r, HANDLE) {
 }
 static void AdmissionIrqRxSnapshotWindows(ADMISSION_PLATFORM_RUNTIME *, ADMISSION_IRQ_RX_RECEIPT *rx) { memset(rx, 0, sizeof(*rx)); }
 static void AdmissionFwRxSampleWindows(ADMISSION_PLATFORM_RUNTIME *, ULONGLONG) {}
+static void AdmissionTaCoreMaskExportWindows(ADMISSION_PLATFORM_RUNTIME *, HANDLE) {}
 static int lives;   /* GP1c: one read-only live record per export, never per call */
 template <class T> static int AdmissionFastDieLiveRecord(T *l, void *, ULONGLONG, void *, ULONGLONG, ULONGLONG) { ++lives; ++l->Count; return 1; }
 @@FUNC@@
