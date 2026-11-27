@@ -179,7 +179,10 @@ class CompiledCost(unittest.TestCase):
         for source in ('--synthetic-uav-reads=4', FIXTURE):
             with self.subTest(source=str(source)):
                 robust, unchecked = self.costs(source)
-                root = self.tool.cost(self.binary, source, '--root-views=ff,3fff')
+                # M2: the D3D context's address fold (winsys/agx_win32_address_fold.h)
+                # is not a bounds check; unchecked (--no-d3d-robust) compiles without it
+                root = self.tool.cost(self.binary, source, '--root-views=ff,3fff',
+                                      env={'APPLE_AGX_D3D_ADDRESS_FOLD': '0'})
                 self.assertGreater(root['root-marked'], 0)
                 for key in ('instrs', 'alu', 'gprs', 'loads', 'stores', 'hot-branches', 'nir-mem'):
                     self.assertEqual(root[key], unchecked[key], key)

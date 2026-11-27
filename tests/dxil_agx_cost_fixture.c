@@ -71,6 +71,7 @@
 #include "agx_win32_d3d_robustness.h"
 #include "agx_win32_d3d_texture_crawl.h"
 #include "agx_win32_soft_fault.h"
+#include "agx_win32_address_fold.h"
 #include "asahi/lib/agx_abi.h"
 #include "genxml/agx_pack.h"
 
@@ -1571,7 +1572,14 @@ translated:
    struct agx_shader_part part = {0};
    if (production)
       key.reserved_preamble = reserved_preamble; /* agx_nir_layout_uniforms */
-   agx_compile_shader_nir(nir, &key, &part);
+   /* M2 (native projection: agx_compile_nir, D3D compute): the never-worse
+    * address fold (winsys/agx_win32_address_fold.h) */
+   unsigned fold_rewrites = 0;
+   enum agx_win32_address_fold_result fold = AGX_WIN32_ADDRESS_FOLD_NONE;
+   if (d3d_robust && !fragment)
+      fold = agx_win32_compile_address_fold(nir, &key, &part, &fold_rewrites);
+   else
+      agx_compile_shader_nir(nir, &key, &part);
    if (shared_store_oracle)
       print_shared_oracle(nir);
    if (print_selected) {
@@ -1589,13 +1597,13 @@ translated:
    printf("COST stage %s block %ux%ux%u shared %u nir-ifs %u guarded-loads %u loads %u stores %u txf %u mem-blocks %u hot-mem-blocks %u hot-nir %u hot-branches %u "
           "instrs %u alu %u fscib %u ic %u gprs %u threads %u scratch %u spills %u fills %u loops %u code %u "
           "preamble %u nir-alu %u nir-mem %u nir-tex %u nir-shared %u barriers %u atomics %u root-marked %u "
-          "crawl-speculated %u tex-speculated %u binary-fnv %08x shape %s\n",
+          "crawl-speculated %u tex-speculated %u binary-fnv %08x address-fold %u address-rewrites %u shape %s\n",
           mesa_shader_stage_name(fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE), block[0], block[1], block[2], shared, counts.ifs,
           counts.guarded_loads, counts.loads, counts.stores, counts.txf, mem_blocks, hot.memory_blocks, hot.instrs, hot.branches, s->instrs, s->alu, s->fscib, s->ic,
           s->gprs, s->threads, s->scratch, s->spills, s->fills, s->loops, s->code_size, s->preamble_inst,
           classes.alu, classes.mem, classes.tex, classes.shared, classes.barriers, classes.atomics, marked,
-          speculated, tex_speculated, binary_fnv(part.binary, part.info.binary_size),
-          production ? "production" : "stand-in");
+          speculated, tex_speculated, binary_fnv(part.binary, part.info.binary_size), (unsigned)fold,
+          fold_rewrites, production ? "production" : "stand-in");
    /* T5b: samples by form (register / bindless) in innermost loops, other
     * loops, outside loops; step A's moved count */
    if (print_samples || crawl_bindful || srv_static_first)

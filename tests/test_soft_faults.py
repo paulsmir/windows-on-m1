@@ -181,7 +181,11 @@ class Projection(unittest.TestCase):
         body = function_body(self.state, 'agx_compile_nir')
         call = re.search(r'if \(agx_win32_soft_faults\(dev\)\)\s+'
                          r'NIR_PASS\(_, nir, agx_win32_speculate_soft_fault_loads\);\s+'
-                         r'agx_compile_shader_nir\(nir, &key, &compiled->b\);', body)
+                         # M2: the next statement is the backend compile, direct
+                         # or through the D3D address fold (test_address_fold)
+                         r'(\{\s+const AGX_WIN32_ASAHI_BACKEND \*windows_fold = dev->windows_private;\s+'
+                         r'if \([^)]*\)\s+agx_win32_compile_address_fold\(nir, &key, &compiled->b, NULL\);\s+'
+                         r'else\s+)?agx_compile_shader_nir\(nir, &key, &compiled->b\);', body)
         self.assertTrue(call, 'soft-fault pass before agx_compile_shader_nir')
         self.assertEqual(self.state.count('agx_win32_speculate_soft_fault_loads'), 1)
 

@@ -1006,6 +1006,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_d3d_robustness(out,save)
     project_crawl_bindful(out,save)
     project_soft_faults(out,save)
+    project_address_fold(out,save)
     project_wait_timing(out,save)
 
 
@@ -1330,6 +1331,32 @@ agx_has_soft_fault(struct agx_device *dev)
       NIR_PASS(_, nir, agx_win32_speculate_soft_fault_loads);
 
    agx_compile_shader_nir(nir, &key, &compiled->b);
+''')+state[b:]
+    save(sp,state)
+
+
+def project_address_fold(out,save):
+    """M2 (winsys/agx_win32_address_fold.h): a D3D context's compute shader
+    is compiled through agx_win32_compile_address_fold, which folds
+    shift-scaled buffer offsets into the loads' scaled index and keeps the
+    folded binary only when it is no worse (threads per core, scratch,
+    spills + fills, instructions) and better than the unfolded compile; a
+    shader without a candidate compiles once, as before.  GL contexts,
+    internal kernels and other stages keep agx_compile_shader_nir.
+    """
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    state=replace(state,'#include "agx_win32_soft_fault.h"\n',
+        '#include "agx_win32_soft_fault.h"\n#include "agx_win32_address_fold.h"\n')
+    a,b=function(state,'agx_compile_nir')
+    state=state[:a]+replace(state[a:b],'''   agx_compile_shader_nir(nir, &key, &compiled->b);
+''','''   {
+      const AGX_WIN32_ASAHI_BACKEND *windows_fold = dev->windows_private;
+      if (windows_fold && windows_fold->D3dRobustness && !internal_kernel &&
+          nir->info.stage == MESA_SHADER_COMPUTE)
+         agx_win32_compile_address_fold(nir, &key, &compiled->b, NULL);
+      else
+         agx_compile_shader_nir(nir, &key, &compiled->b);
+   }
 ''')+state[b:]
     save(sp,state)
 
