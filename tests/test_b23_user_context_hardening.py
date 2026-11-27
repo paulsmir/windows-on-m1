@@ -15,6 +15,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   job runs in it.
 - U2: a render job whose firmware-visible command copies name another VM
   slot than its lease (the shared template arena is retargeted per job).
+- D2: GPU-private cached leaves published while unmap performs no GPU cache
+  invalidation before page reuse (stale lines across processes).
 """
 from pathlib import Path
 import os
@@ -299,6 +301,82 @@ int main(void) {
         self.assertLess(built, check)
         self.assertLess(build.index('AdmissionBackendImageRetargetVmSlot('), built)
         self.assertIn('Plan->IncludeInitBm', build[check:check + 300])
+
+
+class PrivateCachedRefused(unittest.TestCase):
+    """D2: GPU-private cached leaves are refused until unmap invalidates the
+    GPU caches before a page is reused: a graph that asks for them (the
+    Wom1GpuPrivateCached switch) still publishes coherent leaves."""
+
+    def test_cached_switch_publishes_coherent_leaves(self):
+        compile_run(self, r'''
+#include "apple_agx_gpuva_g3_graph.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+struct fixture { AGX_GPUVA_V5_REQUEST request; AGX_GPUVA_V5_RESPONSE response;
+  unsigned leaf_updates, cached_updates; };
+static bool write64(void *o, unsigned off, unsigned long long v) {
+  struct fixture *f = o;
+  if (off < AGX_GPUVA_V5_OFFSET || off + 8u > AGX_GPUVA_V5_OFFSET + sizeof(f->request)) return false;
+  memcpy((unsigned char *)&f->request + off - AGX_GPUVA_V5_OFFSET, &v, sizeof(v)); return true;
+}
+static bool write32(void *o, unsigned off, unsigned int v) {
+  struct fixture *f = o;
+  if (off != AGX_GPUVA_V5_OFFSET + AGX_GPUVA_V5_DOORBELL || v != 1u) return false;
+  if (f->request.Command == AGX_GPUVA_V5_UPDATE_LEAF) {
+    ++f->leaf_updates;
+    if (f->request.Flags & AGX_GPUVA_V5_LEAF_PRIVATE_CACHED) ++f->cached_updates;
+  }
+  memset(&f->response, 0, sizeof(f->response));
+  f->response.Receipt = f->request.Sequence; f->response.Epoch = 7u;
+  if (f->request.Command == AGX_GPUVA_V5_LEASE) f->response.Token = 0x77u;
+  return true;
+}
+static bool read64(void *o, unsigned off, unsigned long long *v) {
+  struct fixture *f = o;
+  if (off < AGX_GPUVA_V5_OFFSET + AGX_GPUVA_V5_RESPONSE_OFFSET ||
+      off + 8u > AGX_GPUVA_V5_OFFSET + AGX_GPUVA_V5_RESPONSE_OFFSET + sizeof(f->response)) return false;
+  memcpy(v, (const unsigned char *)&f->response + off - AGX_GPUVA_V5_OFFSET -
+         AGX_GPUVA_V5_RESPONSE_OFFSET, sizeof(*v)); return true;
+}
+static void barrier(void *o) { (void)o; }
+static void *allocate(void *o, unsigned long long b) { (void)o; return malloc((size_t)b); }
+static void release(void *o, void *p) { (void)o; free(p); }
+int main(void) {
+  struct fixture f; APPLE_AGX_GPUVA_V5_CLIENT client; APPLE_AGX_GPUVA_G3_GRAPH g;
+  APPLE_AGX_GPUVA_V5_IO io = {&f, write64, read64, write32, barrier, 0};
+  bool unavailable = true;
+  memset(&f, 0, sizeof(f));
+  assert(AppleAgxGpuvaV5ClientInit(&client, &io));
+  assert(AppleAgxGpuvaG3GraphInit(&g, &client, 1u, 1u, allocate, release, 0));
+  assert(AppleAgxGpuvaG3GraphCreate(&g, 0x10000000ULL, false));
+  assert(AppleAgxGpuvaG3GraphRegisterTable(&g, 0x10004000ULL, 1u));
+  assert(AppleAgxGpuvaG3GraphRegisterTable(&g, 0x10008000ULL, 2u));
+  assert(AppleAgxGpuvaG3GraphUpdateParent(&g, 0x10000000ULL, 0u, 0x10004000ULL));
+  assert(AppleAgxGpuvaG3GraphUpdateParent(&g, 0x10004000ULL, 0u, 0x10008000ULL));
+  g.PrivateCached = 1u; /* the switch as the KMD would set it */
+  assert(AppleAgxGpuvaG3GraphTryLeafBackingEx(&g, 0x10008000ULL, 3u, 0x20000000ULL,
+      true, AppleAgxGpuvaG3LocalBacking, &unavailable, true));
+  assert(!unavailable && f.leaf_updates == 1u && f.cached_updates == 0u);
+  /* Unmap, then reuse of the page for another mapping: still coherent. */
+  assert(AppleAgxGpuvaG3GraphTryLeafBackingEx(&g, 0x10008000ULL, 3u, 0ULL,
+      false, AppleAgxGpuvaG3LocalBacking, &unavailable, true));
+  assert(AppleAgxGpuvaG3GraphTryLeafBackingEx(&g, 0x10008000ULL, 4u, 0x20000000ULL,
+      true, AppleAgxGpuvaG3LocalBacking, &unavailable, true));
+  assert(f.leaf_updates == 3u && f.cached_updates == 0u);
+  assert(!AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED);
+  return 0;
+}
+''', [SHARED / 'src/apple_agx_gpuva_g3_graph.c',
+              SHARED / 'src/apple_agx_gpuva_broker_v5_client.c'],
+            includes=[SHARED / 'include'])
+
+    def test_kmd_never_enables_the_switch_while_refused(self):
+        g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
+        start = function(g3, 'AdmissionGpuvaG3Start')
+        self.assertRegex(start, r'requested != 0u && AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED &&')
+        self.assertIn('AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED && adapter->GpuPrivateCached', g3)
 
 
 if __name__ == '__main__':

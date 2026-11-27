@@ -66,6 +66,10 @@ enum {
  * without the capability rejects the bit (Flags > 15). Unmaps do not issue
  * the Asahi FwCtl cache invalidation: measurement only, not production. */
 #define AGX_GPUVA_V5_LEAF_PRIVATE_CACHED 0x10u
+/* B23 (D2): cached leaves are refused until unmap invalidates the GPU
+ * caches before a page is reused; 0 keeps every leaf coherent whatever the
+ * switch or the broker capability says. */
+#define AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED 0u
 
 typedef struct _AGX_GPUVA_V5_REQUEST {
     unsigned int Version, Bytes, Command, Flags;
