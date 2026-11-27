@@ -1890,3 +1890,111 @@ The only behaviour change is the 10 ms busy wait before a retry, once per timeou
 
 ### PORTABILITY
 The CONTROL field layout comes from m1n1's generic ASC register map, not J313. GSIV 962 is a J313 value and belongs in the Mu generator's per-SoC data, not in the driver.
+
+### 5. 0.1.0.23 (built, architect decision 2026-11-27)
+- 0.1.0.23 = 0.1.0.22 + the reply deadline taken when the write lands. Before, the deadline was computed before the send.
+- RED/GREEN tests:
+  - preemption between the control read and the write timed out before the fix and is answered after it;
+  - preemption after the write is still answered through the late drain;
+  - an absent reply gets ≥ 500 ms after the write.
+- New receipts:
+  - send time (interrupt time; same base as SinceBootMs, UTC via BootTimeUnix);
+  - retry offset;
+  - READ key;
+  - caller tag, set by the glue under the lock (key path, thermal, battery, events, start).
+- 0.1.0.22 was never run and is superseded.
+- Decoder: GATE_0123 implements the architect's classes:
+  - SMC window `ElapsedUs − WriteUs` below 500 ms is a FAIL;
+  - TAKEN_* with the retry OK is allowed;
+  - QUEUED_AT_RETRY with a window of at least 500 ms is allowed and reported as SMC_STALL;
+  - everything else is a FAIL;
+  - allowed timeouts are capped at 1 per 10 000 commands.
+
+## Interrupt-driven SMC client: design (architect order 2026-11-27; no build, queued behind the zone decision)
+
+### Sources
+- m1n1 8e3f2749: `src/hv_smc_irq.h/.c`, Makefile lines 308-312, `src/hv.c` lines 31/271, `tests/hv_smc_irq_test.c`.
+- Driver at b8664076: `windows/src/driver.c` (interrupt create), `platform.c` (ISR, DPC, `IrqRecv`), `events.c`, `smc_client.c`.
+- PWR2 B3 and PWR5 (962 is reserved as a wake source).
+- Asahi `apple-mailbox.c` (the four ASC interrupts; recv-not-empty drives the receive path).
+- Microsoft Learn: WdfInterruptCreate, WdfInterruptQueueDpcForIsr, KeSetEvent (priority increment), KeWaitForSingleObject.
+
+### What exists today
+- **m1n1.**
+  - `HV_SMC_IRQ_ROUTE=1` is a compile-time opt-in; the default is off.
+  - With it, m1n1 reads `/arm-io/smc` "interrupts" index 3 (recv-not-empty, ASC order send-empty, send-not-empty, recv-empty, recv-not-empty). It requires the reviewed value AIC 403 and registers a level route to guest vINTID 962. Any other value refuses the route.
+  - The line stays masked until the guest enables 962 in its vGIC distributor. It is masked on inject and unmasked on the guest's EOI.
+  - m1n1 never reads or writes the mailbox. Status today is "routed and reserved".
+  - Whether the standing image was built with the flag is not verified here; that is the first item of the checkpoint below.
+- **Mu.** APPL0008 `_CRS` has the mailbox MMIO and the SRAM, but no Interrupt descriptor, so InterruptPresent stays 0.
+- **Driver.**
+  - On the first CmResourceTypeInterrupt, PrepareHardware creates a WDFINTERRUPT.
+  - The ISR reads I2A into a ring (`IrqRecv`) and queues a DPC. The DPC queues the events work item.
+  - `smc_client` reads the ring through `p.recv` instead of the I2A FIFO.
+  - `command()` still spins on `pump_one` + `KeStallExecutionProcessor(20)`. Only the source of messages changes, not the wait.
+
+### Layer split (target)
+| layer | owns | change |
+|---|---|---|
+| m1n1 | AIC 403 → vINTID 962 level route, mask/unmask at inject/EOI | build the standing image with `HV_SMC_IRQ_ROUTE=1` (no code change) |
+| Mu | advertising the interrupt | APPL0008 `_CRS`: `Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) {962}`. Value from the generator's per-SoC table. Level, because m1n1 routes it level and unmasks at EOI. Wake capability stays out until PWR2 B3. |
+| driver | ISR/DPC, waiting, arbitration | below |
+
+### ISR/DPC contract
+- **ISR** (DIRQL, under the interrupt spin lock, as today):
+  - drain I2A into the ring until EMPTY (bounded by the ring size);
+  - count drops;
+  - never write A2I;
+  - return TRUE only if something was read;
+  - queue the DPC.
+  - Reading I2A acknowledges the level source; the EOI then unmasks the line in m1n1.
+- **DPC** (DISPATCH):
+  - `KeSetEvent(&ReplyEvent, IO_NO_INCREMENT + 1, FALSE)`, so the waiter wakes with a one-step priority boost;
+  - queue the events work item only if the ring holds a notification;
+  - no SMC command from the DPC.
+- **Waiter** (`command()`, PASSIVE, under the transaction lock):
+  - write A2I, take the deadline as in 0.1.0.23, then loop:
+    - pump the ring;
+    - if no matching reply, `KeWaitForSingleObject(&ReplyEvent, Executive, KernelMode, FALSE, &remaining)`.
+  - On wake the decision is still "is the reply in the ring?", never "did the event fire in time?". A late-woken thread therefore still takes a served reply, the same contract as the polled late drain.
+  - No spin and no `KeStallExecutionProcessor`.
+- **Event type.** Synchronization (auto-reset), cleared before the write, so a stale signal cannot satisfy a new command.
+- **Not done: completing requests from the DPC.**
+  - It would make the key and zone IOCTLs asynchronous: send in dispatch, complete in DPC.
+  - It would move id matching and the retry policy to DISPATCH.
+  - It gains little once the waiter no longer spins and gets a boost.
+
+### Zone reads behind a logger client
+- Today every caller serializes on one `WDFWAITLOCK` for the whole transaction. A zone `_TMP` read queues behind a 500 ms key-path command or a starved thread holding the lock. The SMC itself takes one command at a time.
+- Target: two-class arbitration in the driver.
+  - A small dispatcher owns the mailbox.
+  - Requests enter one of two FIFO queues: thermal (zone sensors and battery critical reads) and bulk (logger key path, battery class queries).
+  - When the mailbox is free, thermal is served first.
+  - A bulk request is never preempted mid-command; one command is outstanding, as the protocol requires.
+  - The lock is held only to pick the next request and for the command itself, which is now a blocking wait, not a spin. A waiting thermal caller's priority does not depend on the logger thread.
+- Bound: a thermal read waits at most one in-flight bulk command plus its own, ≤ 2 × (window + retry) in the worst case, instead of an unbounded queue.
+- The logger's 25/s token bucket stays in front of the bulk queue.
+
+### Fallback when the interrupt is absent (older Mu, or m1n1 without the flag)
+- No Interrupt resource means `p.recv = NULL`, and the client polls exactly as 0.1.0.23: deadline after the write, late drain. The arbitration above still applies.
+- A resource present but the line never firing (route refused by m1n1, ADT mismatch) is detected at start:
+  - the live `#KEY` probe is answered in polled mode while the ISR count stays 0;
+  - the driver then logs `IrqDead=1` in telemetry and runs polled for that start.
+  - Never a hang: every wait has the deadline and a ring re-check.
+
+### Smallest falsifiable checkpoint (when scheduled)
+1. A standing m1n1 built with `HV_SMC_IRQ_ROUTE=1`: its log line shows "routed 403→962".
+2. A Mu image with the APPL0008 Interrupt.
+3. A driver with the event wait.
+4. Expect:
+   - IsrCalls ≈ RxMessages;
+   - IsrSpurious ≈ 0;
+   - RingDropped 0;
+   - no CPU spin (the polling thread's CPU time drops);
+   - zone read latency p99 under the 8-thread load below the 0.1.0.23 polled baseline;
+   - GATE_0123 PASS.
+5. Recovery: the 0.1.0.23 polled package on the old Mu; both are already in use.
+
+### PORTABILITY
+- The ASC mailbox interrupt order (index 3 = recv-not-empty) is generic to Apple ASC mailboxes.
+- AIC 403 and GSIV 962 are J313 values. They live in m1n1's reviewed table and in the Mu generator's per-SoC data. The driver takes whatever Interrupt resource it is given.
