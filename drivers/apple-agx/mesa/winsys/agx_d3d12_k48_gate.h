@@ -34,8 +34,20 @@
  * Receipt measure-d3d12-k48-gate {state, regions, total bytes, tag, fnv B, fnv C}: state 1 armed, 2 written,
  * 3 refused (the dispatch ran ours only; then fnv B = reason, fnv C = detail: 1 region too large (detail bytes >> 16),
  * 2 no readback memory, 3 params CBV not CPU-readable, 4 capacity cb[0] = 0, 5 copy or dispatch failed (detail hr),
- * 6 available memory under the floor (detail available MB)),
- * 4 file error. */
+ * 6 available memory under the floor (detail available MB), 7 traversal: a core window outside its view (detail slot), 8
+ * traversal: a role UAV unbound (detail slot)),
+ * 4 file error.
+ * Profile 1 (APPLE_AGX_D3D12_GATE_PROFILE=trav, agx_d3d12_trav_gate_windows.h): the params are b1 words 0..5 and are always
+ * read on the CPU (kind 3), because the traversal transplant is valid only on in-bounds data: Apple's kernel has no
+ * bounds checks, ours guards its three atomics with exactly the core windows' words (ABI_EQUALITY "guard word" rows),
+ * so a core window outside its view refuses the gate (reason 7) instead of comparing two different behaviours. When
+ * the full views fit the cap they are captured whole (every byte compared); otherwise each role UAV is captured over
+ * its core window plus AGX_TRAV_GATE_MARGIN bytes on each side (writes next to a window must not differ either), and
+ * the restore before the shadow run covers the same regions (neither kernel stores outside its core windows).
+ * Profile 2 (APPLE_AGX_D3D12_GATE_PROFILE=k49): k48's windows and verdict, plus the same in-bounds refusal (reason 7) for the
+ * three role windows of m207.
+ * File version 3 adds u32 profile, u32 nth (the gated dispatch's index of this pipeline, = the launch dump seq),
+ * u32 x, y, z (workgroups) after the tag. */
 #ifndef AGX_D3D12_K48_GATE_H
 #define AGX_D3D12_K48_GATE_H
 
@@ -43,6 +55,7 @@
 #define AGX_K48_GATE_PARAMS 1u     /* params CBV slot (our b1) */
 #define AGX_K48_GATE_RECORDS 1u    /* UAV of Metal buffer(3), the 9-vec4 records */
 #include "agx_d3d12_k48_gate_windows.h"
+#include "agx_d3d12_trav_gate_windows.h"
 #define AGX_K48_GATE_MAX_TOTAL (96ull << 20) /* per set; three sets of UAVs */
 #define AGX_K48_GATE_MIN_AVAIL_MB 256ull     /* available physical memory left after the three sets (EXP3020) */
 
@@ -53,7 +66,7 @@ struct AgxK48GateRegion {
   void *Root; /* root constants: a CPU copy instead of Set[0] */
 };
 struct AgxK48Gate {
-  UINT State, Count, Tag;
+  UINT State, Count, Tag, Profile, Nth, Groups[3];
   unsigned long long Total;
   LARGE_INTEGER Alloc;
   UINT MapUs; /* the synchronised read that waits for the gate's batch (EXP3022: phase timing) */
@@ -126,7 +139,7 @@ static bool k48_gate_add(AgxK48Gate *g, UINT kind, UINT slot, UINT sets, unsigne
 }
 
 /* the params words as the application left them for this dispatch (root constants, or the CPU view of the CBV) */
-static bool k48_gate_params(const AGX_D3D12_CBV &c, UINT cb[AGX_K48_GATE_PARAM_WORDS]) {
+static bool k48_gate_params(const AGX_D3D12_CBV &c, UINT *cb, UINT words = AGX_K48_GATE_PARAM_WORDS) {
   const unsigned char *p = NULL;
   unsigned long long n = 0;
   if (c.Data) {
@@ -137,14 +150,58 @@ static bool k48_gate_params(const AGX_D3D12_CBV &c, UINT cb[AGX_K48_GATE_PARAM_W
     n = c.Buffer->Bytes - c.Offset;
     if (c.Bytes && c.Bytes < n) n = c.Bytes;
   }
-  if (!p || n < 4ull * AGX_K48_GATE_PARAM_WORDS) return false;
-  memcpy(cb, p, 4u * AGX_K48_GATE_PARAM_WORDS);
+  if (!p || n < 4ull * words) return false;
+  memcpy(cb, p, 4u * words);
   return true;
 }
 
 static unsigned long long k48_uav_bytes(const AGX_D3D12_UAV &u) {
   if (!u.Buffer || u.Texture || u.Offset > u.Buffer->Bytes) return 0ull;
   return u.Bytes ? u.Bytes : u.Buffer->Bytes - u.Offset;
+}
+/* the size the shader's bounds guards see (set_shader_buffers buffer_size in bind_stage: the view, clipped to the rest of
+ * the buffer); a root UAV has Bytes 0, so it is the rest of its heap from the root VA */
+static unsigned long long trav_guard_bytes(const AGX_D3D12_UAV &u) {
+  if (!u.Buffer || u.Texture || u.Offset >= u.Buffer->Bytes) return 0ull;
+  const unsigned long long room = u.Buffer->Bytes - u.Offset;
+  return u.Bytes && u.Bytes < room ? u.Bytes : room;
+}
+
+/* profile 1: params, refusal for out-of-bounds data, then whole views or the role windows */
+static bool trav_gate_regions(AgxK48Gate *g, const AGX_D3D12_UAV uavs[AGX_D3D12_UAV_SLOTS],
+                              const AGX_D3D12_CBV cbvs[AGX_D3D12_CBV_SLOTS], UINT *reason, UINT *detail) {
+  UINT cb[AGX_TRAV_GATE_PARAM_WORDS] = {};
+  if (!k48_gate_params(cbvs[AGX_K48_GATE_PARAMS], cb, AGX_TRAV_GATE_PARAM_WORDS)) { *reason = 3u; return false; }
+  unsigned long long core_lo[AGX_D3D12_UAV_SLOTS], core_hi[AGX_D3D12_UAV_SLOTS], lo[AGX_D3D12_UAV_SLOTS],
+      hi[AGX_D3D12_UAV_SLOTS];
+  int role[AGX_D3D12_UAV_SLOTS] = {};
+  for (UINT s = AGX_TRAV_SLOT_RECORDS; s <= AGX_TRAV_SLOT_FLAGS && s < AGX_D3D12_UAV_SLOTS; ++s) {
+    const unsigned long long view = trav_guard_bytes(uavs[s]);
+    if (!view) { *reason = 8u; *detail = s; return false; }
+    role[s] = agx_trav_gate_window(cb, s, view, &core_lo[s], &core_hi[s], &lo[s], &hi[s]);
+    if (role[s] < 0) { *reason = 7u; *detail = s; return false; }
+  }
+  if (!k48_gate_add(g, 3u, AGX_K48_GATE_PARAMS, 1u, sizeof(cb))) { *reason = 2u; return false; }
+  AgxK48GateRegion &p = g->R[g->Count - 1u];
+  p.Root = HeapAlloc(GetProcessHeap(), 0, sizeof(cb));
+  if (!p.Root) { *reason = 2u; return false; }
+  memcpy(p.Root, cb, sizeof(cb));
+  unsigned long long full = 0ull;
+  for (UINT i = 0; i < AGX_D3D12_UAV_SLOTS; ++i) full += trav_guard_bytes(uavs[i]);
+  for (UINT i = 0; i < AGX_D3D12_UAV_SLOTS; ++i) {
+    const unsigned long long view = trav_guard_bytes(uavs[i]);
+    if (!view) continue;
+    if (full <= AGX_K48_GATE_MAX_TOTAL) {
+      if (!k48_gate_add(g, 0u, i, 3u, view)) { *reason = 1u; *detail = static_cast<UINT>(view >> 16); return false; }
+    } else if (role[i] > 0) {
+      if (!k48_gate_add(g, 0u, i, 3u, hi[i] - lo[i], lo[i])) {
+        *reason = 1u;
+        *detail = static_cast<UINT>((hi[i] - lo[i]) >> 16);
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g);
@@ -155,7 +212,7 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
                                         const AGX_D3D12_SRV srvs[AGX_D3D12_SRV_SLOTS],
                                         const AGX_D3D12_SAMPLER samplers[AGX_D3D12_SAMPLER_SLOTS], unsigned x,
                                         unsigned y, unsigned z, const AGX_D3D12_INDIRECT *indirect, const char *dir,
-                                        unsigned tag) {
+                                        unsigned tag, unsigned nth) {
   OwnerLock lock(owner);
   if (!owner || owner->K48Gate || !shadow || !dir)
     return AgxD3d12OwnerDispatch(owner, ours, uavs, cbvs, srvs, samplers, x, y, z, indirect);
@@ -164,12 +221,35 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   owner->K48Gate = g; /* one shot, refused or not */
   g->Tag = tag;
   strncpy_s(g->Dir, sizeof(g->Dir), dir, _TRUNCATE);
+  g->Profile = g_shader_replace_profile;
+  g->Nth = nth;
+  g->Groups[0] = x;
+  g->Groups[1] = y;
+  g->Groups[2] = z;
   bool ok = true;
   UINT reason = 0u, detail = 0u;
   unsigned long long full = 0ull;
   for (UINT i = 0; i < AGX_D3D12_UAV_SLOTS; ++i)
     if (uavs[i].Buffer) full += k48_uav_bytes(uavs[i]);
-  if (full <= AGX_K48_GATE_MAX_TOTAL) {
+  if (g->Profile == AGX_GATE_PROFILE_K49) {
+    /* k49 (m207): k48's store-site layout (records UAV 1 vec4 [cb4, cb4 + 9 cb0), slots UAV 3 [cb6, cb6 + cb0),
+     * counter/flag UAV 4 words cb12, cb12 + 55; the k49 REPORT store-site table), but Apple's kernel has no bounds checks
+     * and ours guards the UAV 4 atomics: a window outside its view refuses (reason 7), as in the traversal profile */
+    UINT cb[AGX_K48_GATE_PARAM_WORDS] = {};
+    const UINT role[3] = {1u, 3u, 4u};
+    if (!k48_gate_params(cbvs[AGX_K48_GATE_PARAMS], cb)) { ok = false; reason = 3u; }
+    for (UINT k = 0; ok && k < 3u; ++k) {
+      const unsigned long long view = trav_guard_bytes(uavs[role[k]]);
+      const unsigned long long hi = k == 0u ? 16ull * cb[4] + 144ull * cb[0] : k == 1u ? 4ull * cb[6] + 4ull * cb[0]
+                                                                                   : 4ull * cb[12] + 224ull;
+      if (!view) { ok = false; reason = 8u; detail = role[k]; }
+      else if (hi > view || hi > 0xffffffffull) { ok = false; reason = 7u; detail = role[k]; }
+    }
+  }
+  if (!ok) {
+  } else if (g->Profile == AGX_GATE_PROFILE_TRAV) {
+    ok = trav_gate_regions(g, uavs, cbvs, &reason, &detail);
+  } else if (full <= AGX_K48_GATE_MAX_TOTAL) {
     for (UINT i = 0; ok && i < AGX_D3D12_UAV_SLOTS; ++i)
       if (uavs[i].Buffer && k48_uav_bytes(uavs[i])) { /* an empty view cannot be written */
         ok = k48_gate_add(g, 0u, i, 3u, k48_uav_bytes(uavs[i]));
@@ -318,7 +398,8 @@ static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\k48gate.bin", g->Dir);
   HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   bool ok = f != INVALID_HANDLE_VALUE;
-  const UINT head[4] = {0x4734384bu /* "K48G" */, 2u, g->Count, g->Tag};
+  const UINT head[9] = {0x4734384bu /* "K48G" */, 3u, g->Count, g->Tag, g->Profile, g->Nth,
+                        g->Groups[0], g->Groups[1], g->Groups[2]};
   ok = ok && k48_gate_write(f, head, sizeof(head));
   UINT fnv_b = 2166136261u, fnv_c = 2166136261u;
   for (UINT i = 0; ok && i < g->Count; ++i) {

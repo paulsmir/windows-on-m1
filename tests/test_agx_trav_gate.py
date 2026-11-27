@@ -1,0 +1,275 @@
+"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+The traversal transplant gate (profile 1 of agx_d3d12_k48_gate.h, verdict tools/agx_trav_gate.py, per-launch timing
+tools/agx_k48_timing.py --per-launch) must apply the rule the architect approved before the run:
+- the windows the C header computes (compiled on the host) cover every m183 store site for slots below the capacity, and
+  a core window outside its view is -1 (the gate refuses: the transplant is valid only on in-bounds data);
+- counters and flags byte-exact, every captured byte outside the append ranges byte-exact, records compared as sorted
+  (record, id) tuples, leaves as sorted 16-byte records, float transform words by the PASS_FLOAT bound, an overflow
+  flag newly set = INCONCLUSIVE, no appended item = INCONCLUSIVE;
+- the compared launch must be the one the rule names (position in frame from the launch dump), else INCONCLUSIVE;
+- per-launch timing takes the kernel's own job (the first submit after its replay) and invalidates a class with an
+  observed overflow or < 99 % observer coverage.
+"""
+import io
+import pathlib
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+import agx_trav_gate as t  # noqa: E402
+import agx_k48_timing as tm  # noqa: E402
+
+WINDOWS_H = ROOT / "drivers/apple-agx/mesa/winsys/agx_d3d12_trav_gate_windows.h"
+CB = [8, 6, 0, 4, 40, 100]          # leaf cap 8, record cap 6, records at vec4 4, ids at word 40, cb5 = 100
+TAG, NTH = 0x7AA43C6C, 600
+
+
+def host_window(cb, slot, view):
+    cc = shutil.which("cc") or shutil.which("clang")
+    if not cc:
+        raise unittest.SkipTest("no host C compiler")
+    d = pathlib.Path(tempfile.mkdtemp())
+    (d / "w.c").write_text(f'''#include <stdio.h>
+#include <stdlib.h>
+#include "{WINDOWS_H}"
+int main(int c, char **v) {{
+  unsigned cb[6]; unsigned long long a = 0, b = 0, lo = 0, hi = 0; int i, r;
+  for (i = 0; i < 6; ++i) cb[i] = (unsigned)strtoul(v[1 + i], 0, 0);
+  r = agx_trav_gate_window(cb, (unsigned)atoi(v[7]), strtoull(v[8], 0, 0), &a, &b, &lo, &hi);
+  printf("%d %llu %llu %llu %llu\\n", r, a, b, lo, hi);
+  return 0;
+}}
+''')
+    subprocess.run([cc, "-std=c99", "-Wall", "-Werror", "-o", str(d / "w"), str(d / "w.c")], check=True)
+    r = subprocess.run([str(d / "w")] + [str(x) for x in cb] + [str(slot), str(view)], check=True, capture_output=True,
+                       text=True)
+    return tuple(int(x) for x in r.stdout.split())
+
+
+def views(cb, recs, leaves, perm_rec=None, perm_leaf=None, flags=0, ctr_before=(0, 0)):
+    """A, B for the five role UAVs (whole views); recs = [(64-byte record, id)], leaves = [16-byte record]"""
+    size = {2: 16 * cb[3] + 64 * cb[1] + 256, 3: 4 * (cb[4] + cb[1]) + 64, 4: 16 * cb[0] + 64, 5: 4 * cb[5] + 512,
+            6: 4 * cb[5] + 512}
+    rng = random.Random(7)
+    a = {s: bytearray(rng.randrange(256) for _ in range(n)) for s, n in size.items()}
+    r0, l0 = ctr_before
+    struct.pack_into("<I", a[6], 4 * (cb[5] + 31), r0)
+    struct.pack_into("<I", a[5], 4 * (cb[5] + 8), l0)
+    struct.pack_into("<I", a[6], 4 * cb[5], 0)
+    b = {s: bytearray(v) for s, v in a.items()}
+    order = perm_rec or list(range(len(recs)))
+    for k, i in enumerate(order):
+        rec, ident = recs[i]
+        b[2][16 * cb[3] + 64 * (r0 + k):16 * cb[3] + 64 * (r0 + k + 1)] = rec
+        struct.pack_into("<I", b[3], 4 * (cb[4] + r0 + k), ident)
+    lorder = perm_leaf or list(range(len(leaves)))
+    for k, i in enumerate(lorder):
+        b[4][16 * (l0 + k):16 * (l0 + k + 1)] = leaves[i]
+    struct.pack_into("<I", b[6], 4 * (cb[5] + 31), r0 + len(recs))
+    struct.pack_into("<I", b[5], 4 * (cb[5] + 8), l0 + len(leaves))
+    struct.pack_into("<I", b[6], 4 * cb[5], flags)
+    return a, b
+
+
+def sample(n_rec=5, n_leaf=3):
+    rng = random.Random(3)
+    recs = []
+    for i in range(n_rec):
+        ints = [i, 9 * i + 1, (i << 16) | 3, 0]
+        floats = [struct.unpack("<I", struct.pack("<f", rng.uniform(-4, 4)))[0] for _ in range(12)]
+        recs.append((struct.pack("<16I", *(ints + floats)), 1000 + i))
+    leaves = [struct.pack("<4I", 7, (i << 26) | 1, 2 * i, 3 * i) for i in range(n_leaf)]
+    return recs, leaves
+
+
+def write_file(path, cb, a, b, c, cpu_cb=None, gpu_cb=None, nth=NTH, groups=(12, 1, 1)):
+    regions = [(3, 1, [struct.pack("<6I", *(cpu_cb or cb))]), (1, 1, [struct.pack("<6I", *(gpu_cb or cb)) + bytes(40)])]
+    for s in sorted(a):
+        regions.append((0, s, [bytes(a[s]), bytes(b[s]), bytes(c[s])]))
+    out = struct.pack("<9I", 0x4734384B, 3, len(regions), TAG, 1, nth, *groups)
+    for kind, slot, sets in regions:
+        out += struct.pack("<4IQ", kind, slot, len(sets), len(sets[0]), 0) + b"".join(sets)
+    pathlib.Path(path).write_bytes(out)
+
+
+def dump_text(cb, nth=NTH, pos_of_nth=2, per_frame=5, frames=200, groups=(12, 1, 1)):
+    lines, qpc, seq = [], 1000, 0
+    for f in range(frames):
+        qpc += 10
+        lines.append(f"measure-d3d12-present hr=0x00000000 pid=1 tid=1 session=1 qpc={qpc} 0")
+        for p in range(per_frame):
+            seq += 1
+            qpc += 10
+            if seq == nth and p != pos_of_nth:
+                pass
+            w = [TAG, 0x1234, seq, *groups, 1, *cb, 0x10000, 0x10000]
+            lines.append(f"measure-d3d12-launch hr=0x00000000 pid=1 tid=1 session=1 qpc={qpc} " +
+                         " ".join(f"{x:08x}" for x in w))
+    return "\n".join(lines) + "\n"
+
+
+class TravGate(unittest.TestCase):
+    def run_case(self, c_mut=None, b_extra=None, pos=None, cpu_cb=None, flags=0, n_rec=5, n_leaf=3, perm=None,
+                 dump=True, nth=NTH):
+        recs, leaves = sample(n_rec, n_leaf)
+        a, b = views(CB, recs, leaves, flags=flags)
+        _, c = views(CB, recs, leaves, perm_rec=perm, flags=flags)
+        if c_mut:
+            c_mut(c)
+        if b_extra:
+            b_extra(b, c)
+        d = pathlib.Path(tempfile.mkdtemp())
+        write_file(d / "g.bin", CB, a, b, c, cpu_cb=cpu_cb, nth=nth)
+        (d / "umd.log").write_text(dump_text(CB))
+        # seq 600 is position (600 - 1) % 5 = 4 in this dump
+        out = io.StringIO()
+        v = t.verdict(str(d / "g.bin"), str(d / "umd.log") if dump else None, 4 if pos is None else pos, out=out)
+        return v, out.getvalue()
+
+    def test_windows_header_matches_and_covers_store_sites(self):
+        for slot, (lo, hi) in t.core_windows(CB).items():
+            r, a, b, wlo, whi = host_window(CB, slot, 1 << 20)
+            self.assertEqual((r, a, b), (1, lo, hi), slot)
+            self.assertEqual((wlo, whi), (max(0, lo - 4096), min(1 << 20, hi + 4096)))
+        # store sites for every slot below the capacity (record i: 4 vec4, id word; leaf j; the three atomics)
+        w = t.core_windows(CB)
+        for i in range(CB[1]):
+            for k in range(4):
+                self.assertTrue(w[2][0] <= 16 * (CB[3] + 4 * i + k) and 16 * (CB[3] + 4 * i + k) + 16 <= w[2][1])
+            self.assertTrue(w[3][0] <= 4 * (CB[4] + i) < w[3][1])
+        for j in range(CB[0]):
+            self.assertTrue(w[4][0] <= 16 * j and 16 * j + 16 <= w[4][1])
+        self.assertTrue(w[5][0] <= 4 * (CB[5] + 8) < w[5][1])
+        self.assertTrue(w[6][0] <= 4 * CB[5] < w[6][1] and w[6][0] <= 4 * (CB[5] + 31) < w[6][1])
+
+    def test_window_outside_view_refuses(self):
+        self.assertEqual(host_window(CB, 6, 4 * CB[5] + 127)[0], -1)       # flags+counter span needs 4 cb5 + 128
+        self.assertEqual(host_window(CB, 6, 4 * CB[5] + 128)[0], 1)
+        self.assertEqual(host_window(CB, 5, 4 * CB[5] + 35)[0], -1)        # leaf counter word cb5 + 8
+        self.assertEqual(host_window([8, 6, 0, 4, 40, 0x3fffffff], 6, 1 << 40)[0], -1)   # 32-bit guard wrap
+        self.assertEqual(host_window([0, 0, 0, 4, 40, 100], 2, 1 << 20)[0], 0)          # capacity 0: nothing written
+
+    def test_exact(self):
+        self.assertEqual(self.run_case()[0], "PASS_EXACT")
+
+    def test_sorted(self):
+        self.assertEqual(self.run_case(perm=[4, 2, 0, 1, 3])[0], "PASS_SORTED")
+
+    def test_float_jitter_is_pass_float(self):
+        def jitter(c):
+            off = 16 * CB[3] + 4 * 5          # record 0, word 5 (a float row word)
+            u = struct.unpack_from("<I", c[2], off)[0]
+            struct.pack_into("<I", c[2], off, u + 1)
+        self.assertEqual(self.run_case(c_mut=jitter)[0], "PASS_FLOAT")
+
+    def test_integer_word_differs_fails(self):
+        def bad(c):
+            struct.pack_into("<I", c[2], 16 * CB[3] + 4 * 1, 0xdead)
+        self.assertEqual(self.run_case(c_mut=bad)[0], "FAIL")
+
+    def test_id_word_differs_fails(self):
+        self.assertEqual(self.run_case(c_mut=lambda c: struct.pack_into("<I", c[3], 4 * CB[4], 7))[0], "FAIL")
+
+    def test_leaf_differs_fails(self):
+        self.assertEqual(self.run_case(c_mut=lambda c: struct.pack_into("<I", c[4], 4, 99))[0], "FAIL")
+
+    def test_counter_differs_fails(self):
+        self.assertEqual(self.run_case(c_mut=lambda c: struct.pack_into("<I", c[6], 4 * (CB[5] + 31), 4))[0], "FAIL")
+
+    def test_byte_outside_append_ranges_fails(self):
+        self.assertEqual(self.run_case(c_mut=lambda c: c[2].__setitem__(5, c[2][5] ^ 1))[0], "FAIL")
+
+    def test_overflow_is_inconclusive(self):
+        v, out = self.run_case(flags=128)
+        self.assertEqual(v, "INCONCLUSIVE")
+        self.assertIn("overflow", out)
+
+    def test_overflow_with_different_counters_fails(self):
+        v, _ = self.run_case(flags=128, c_mut=lambda c: struct.pack_into("<I", c[6], 4 * (CB[5] + 31), 2))
+        self.assertEqual(v, "FAIL")
+
+    def test_nothing_appended(self):
+        self.assertEqual(self.run_case(n_rec=0, n_leaf=0)[0], "INCONCLUSIVE")
+
+    def test_wrong_launch_position_is_inconclusive(self):
+        v, out = self.run_case(pos=1)
+        self.assertEqual(v, "INCONCLUSIVE")
+        self.assertIn("position 4, the rule names 1", out)
+
+    def test_no_dump_is_inconclusive(self):
+        self.assertIn("launch class not settled", self.run_case(dump=False)[1])
+
+    def test_cpu_params_differ_from_gpu_copy(self):
+        self.assertIn("differ from the GPU copy", self.run_case(cpu_cb=[8, 6, 0, 4, 41, 100])[1])
+
+    def test_slot_map_violation_is_inconclusive(self):
+        def ours_writes_elsewhere(b, c):
+            b[3][0] ^= 0xff
+            c[3][0] ^= 0xff
+        v, out = self.run_case(b_extra=ours_writes_elsewhere)
+        self.assertEqual(v, "INCONCLUSIVE")
+        self.assertIn("slot map", out)
+
+
+class PerLaunchTiming(unittest.TestCase):
+    def test_kernel_job_is_first_submit_after_replay(self):
+        replays = [(100, TAG), (200, TAG), (300, 0xB1DB88BF)]
+        submits = [(0, 110, 120), (0, 150, 160), (0, 210, 220), (0, 250, 260)]
+        self.assertEqual(tm.launch_jobs(None, submits, replays, TAG), [0, 2])
+
+    def arm(self, times, overflow=0, observed=None):
+        import collections
+        seen = collections.Counter({p: len(v) for p, v in times.items()})
+        obs = collections.Counter({p: (observed if observed is not None else len(v)) for p, v in times.items()})
+        return {"times": times, "seen": seen, "observed": obs, "overflow": collections.Counter({0: overflow})}
+
+    def test_classes_sum_and_overflow_invalidates(self):
+        rng = random.Random(1)
+        off = lambda: {p: [0.10 + 0.01 * p + rng.gauss(0, 0.001) for _ in range(600)] for p in range(5)}
+        on = lambda: {p: [0.06 + 0.01 * p + rng.gauss(0, 0.001) for _ in range(600)] for p in range(5)}
+        out = io.StringIO()
+        v, share = tm.verdict_per_launch([self.arm(off()), self.arm(off())], [self.arm(on()), self.arm(on())], 0.25,
+                                         out=out)
+        self.assertEqual(v, "CODE_OWNS")
+        self.assertAlmostEqual(share * 0.25, 0.20, delta=0.005)
+        v, _ = tm.verdict_per_launch([self.arm(off(), overflow=1), self.arm(off())], [self.arm(on()), self.arm(on())],
+                                     0.25, out=io.StringIO())
+        self.assertEqual(v, "INVALID")
+
+    def test_observer_coverage(self):
+        rng = random.Random(2)
+        mk = lambda m: {0: [m + rng.gauss(0, 0.001) for _ in range(600)]}
+        v, _ = tm.verdict_per_launch([self.arm(mk(0.1), observed=500), self.arm(mk(0.1))],
+                                     [self.arm(mk(0.05)), self.arm(mk(0.05))], 0.05, out=io.StringIO())
+        self.assertEqual(v, "INVALID")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class LaunchPositions(unittest.TestCase):
+    def test_gm_cycle_two_per_present_and_odd_present(self):
+        """EXP3022 off1: 5 launches per present (period 5), 522 presents with 10 (two cycles), 35 with none; a present
+        with a count that is not a multiple of the period is excluded rather than mislabelled."""
+        lines, qpc, seq = [], 0, 0
+        for f, n in enumerate([5, 10, 5, 7, 5]):
+            qpc += 10
+            lines.append(f"measure-d3d12-present hr=0x0 pid=1 tid=1 session=1 qpc={qpc} 0")
+            for _ in range(n):
+                seq += 1
+                qpc += 1
+                w = [TAG, 1, seq, 16, 1, 1, 1] + CB + [0, 0]
+                lines.append(f"measure-d3d12-launch hr=0x0 pid=1 tid=1 session=1 qpc={qpc} " + " ".join(f"{x:08x}" for x in w))
+        launches, pres = t.parse_launches(lines, TAG)
+        t.positions(launches, pres)
+        self.assertEqual(t.positions.period, 5)
+        self.assertEqual([x["pos"] for x in launches[5:15]], [0, 1, 2, 3, 4] * 2)
+        self.assertEqual({x["pos"] for x in launches[20:27]}, {None})
+        self.assertEqual(t.positions.excluded, 7)

@@ -1567,7 +1567,8 @@ struct AgxD3d12PipelineState {
     UINT ps_tag;
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
     /* K48 transplant output gate (agx_d3d12_k48_gate.h): the shadow pipeline (the replacement blob), the
-     * dispatch index of the gate (0 = none) and the dispatches seen */
+     * dispatch index of the gate (0 = none) and the dispatches seen (counted when the gate or the launch dump names
+     * this pipeline; the launch dump's seq is the same count, agx_d3d12_trav_observe.h) */
     AGX_D3D12_COMPUTE shadow;
     UINT gate_nth;
     volatile LONG gate_seen;
@@ -6904,6 +6905,18 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* traversal transplant diagnostics: launch seq (shared with the gate), the overflow observer's phase 0 before the
+     * split so its copies land in the previous job */
+    AgxD3d12PipelineState *gate_pso = const_cast<AgxD3d12PipelineState *>(dispatch.pso);
+    const UINT dump_tag = AgxD3d12OwnerLaunchDumpTag();
+    const bool dumped = gate_pso && !variant && dump_tag && gate_pso->cs_tag == dump_tag;
+    const UINT launch_seq = gate_pso && !variant && (dumped || gate_pso->gate_nth)
+                                ? static_cast<UINT>(InterlockedIncrement(&gate_pso->gate_seen)) : 0u;
+    const bool gated = launch_seq && gate_pso->gate_nth && launch_seq == gate_pso->gate_nth;
+    const bool observed = dumped && !gated && AgxD3d12OwnerTravObserveEnabled();
+    if (observed) AgxD3d12OwnerTravObserve(owner, 0u, launch_seq, bind.uavs, bind.cbvs);
+#endif
     if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) {
         AgxD3d12OwnerSplitBatch(owner);
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
@@ -6917,16 +6930,19 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
 #endif
     }
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* after the split replay record, so the timing tool pairs launches and replays in order */
+    if (dumped)
+        AgxD3d12OwnerLaunchDump(owner, gate_pso->cs_tag, static_cast<UINT>(reinterpret_cast<uintptr_t>(gate_pso)),
+                                launch_seq, dispatch.groups[0], dispatch.groups[1], dispatch.groups[2], bind.uavs,
+                                bind.cbvs);
     AgxD3d12OwnerK48GatePoll(owner);
-    AgxD3d12PipelineState *gate_pso = const_cast<AgxD3d12PipelineState *>(dispatch.pso);
-    if (gate_pso && gate_pso->gate_nth && !variant &&
-        static_cast<UINT>(InterlockedIncrement(&gate_pso->gate_seen)) == gate_pso->gate_nth) {
+    if (gated) {
         char gate_dir[MAX_PATH] = {};
         AgxD3d12OwnerShaderReplaceGate(gate_pso->cs_tag, gate_dir, sizeof(gate_dir));
         const HRESULT gate_hr = AgxD3d12OwnerK48Gate(owner, pipeline, &gate_pso->shadow, bind.uavs, bind.cbvs, bind.srvs,
                                                      bind.samplers, dispatch.groups[0], dispatch.groups[1],
                                                      dispatch.groups[2], indirect.Buffer ? &indirect : nullptr,
-                                                     gate_dir, gate_pso->cs_tag);
+                                                     gate_dir, gate_pso->cs_tag, launch_seq);
         if (heap) HeapFree(GetProcessHeap(), 0, heap);
         return gate_hr;
     }
@@ -6935,6 +6951,12 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],
                                              indirect.Buffer ? &indirect : nullptr);
     if (SUCCEEDED(hr) && indirect.Buffer) DiagIndirectArgs(owner, dispatch, args); /* K48G: after the dispatch */
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* the traversal's job ends at its dispatch; the observer's phase 1 lands in the next job */
+    if (dispatch.pso && AgxD3d12OwnerSplitAfterTag() && dispatch.pso->cs_tag == AgxD3d12OwnerSplitAfterTag())
+        AgxD3d12OwnerSplitBatch(owner);
+    if (observed) AgxD3d12OwnerTravObserve(owner, 1u, launch_seq, bind.uavs, bind.cbvs);
+#endif
     if (heap) HeapFree(GetProcessHeap(), 0, heap);
     return hr;
 }

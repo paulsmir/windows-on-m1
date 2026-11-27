@@ -182,3 +182,98 @@ class GateHost(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(CXX, "no host C++ compiler")
+class TravGateHost(unittest.TestCase):
+    """The traversal gate (profile 1) end to end on the host: the real header writes a v3 file the verdict tool reads;
+    an out-of-bounds view refuses (reason 7); a capacity overflow is INCONCLUSIVE; the observer ring reports a chunk."""
+    CB = [64, 32, 5, 100, 4000, 6000]
+
+    def setUp(self):
+        self.d = pathlib.Path(tempfile.mkdtemp())
+        self.exe = build(WINSYS, self.d)
+
+    def gate(self, mode, pos=4, cb=None):
+        import io
+        import agx_trav_gate as t
+        sys.path.insert(0, str(ROOT / "tests"))
+        from test_agx_trav_gate import dump_text
+        d = self.d / mode; d.mkdir()
+        out, rec = run(self.exe, d, mode)
+        (d / "umd.log").write_text(dump_text(cb or self.CB, groups=(12, 1, 1)))
+        o = io.StringIO()
+        return out, rec, t.verdict(str(d / "k48gate.bin"), str(d / "umd.log"), pos, out=o), o.getvalue()
+
+    def test_small_views_whole_capture(self):
+        out, rec, v, o = self.gate("trav")
+        self.assertEqual([r[1] for r in rec], ["00000001", "00000002"], out)
+        self.assertIn("APP_STATE records 12 first_id 2000", out)   # the app continues with OUR outputs
+        self.assertEqual(v, "PASS_SORTED", o)
+
+    def test_gm_sized_views_windows(self):
+        out, rec, v, o = self.gate("travbig")
+        self.assertEqual([r[1] for r in rec], ["00000001", "00000002"], out)
+        self.assertEqual(v, "PASS_SORTED", o)
+
+    def test_out_of_bounds_refuses(self):
+        out, rec, v, o = self.gate("travoob")
+        self.assertIn("RECEIPT measure-d3d12-k48-gate 0x80004005 00000003", out)
+        self.assertTrue(out.split("RECEIPT measure-d3d12-k48-gate 0x80004005 00000003")[1].split("\n")[0]
+                        .split()[-2:] == ["00000007", "00000006"], out)
+        self.assertEqual(v, "INCONCLUSIVE", o)
+
+    def test_overflow_is_inconclusive(self):
+        out, rec, v, o = self.gate("travovf", cb=[64, 9, 5, 100, 4000, 6000])
+        self.assertEqual(v, "INCONCLUSIVE", o)
+        self.assertIn("overflow", o)
+
+    def test_wrong_position(self):
+        self.assertEqual(self.gate("trav", pos=0)[2], "INCONCLUSIVE")
+
+    def test_observer_ring(self):
+        d = self.d / "obs"; d.mkdir()
+        out = subprocess.run([str(self.exe), str(d), "travobs"], check=True, capture_output=True, text=True).stdout
+        obs = [l.split()[3:] for l in out.splitlines() if l.startswith("RECEIPT measure-d3d12-trav-observe ")]
+        self.assertEqual(len(obs), 64, out[-2000:])                  # one full chunk read back
+        first = [int(x, 16) for x in obs[0]]
+        self.assertEqual(first[0], 1)                                  # seq
+        self.assertEqual(first[2], 7)                                  # records before launch 1
+        self.assertEqual(first[5], 12)                                 # records after: 5 appended
+        self.assertEqual((first[3], first[6]), (2, 5))                 # leaves 2 -> 5
+        self.assertNotIn("trav-observe-drop", out)
+        self.assertIn("AFTER_OBS live 0", out)
+
+
+@unittest.skipUnless(CXX, "no host C++ compiler")
+class K49GateHost(unittest.TestCase):
+    """k49 profile (2): k48's windows and verdict (m207 has k48's store-site layout), plus the in-bounds refusal."""
+
+    def setUp(self):
+        self.d = pathlib.Path(tempfile.mkdtemp())
+        self.exe = build(WINSYS, self.d)
+
+    def test_k49_profile_same_verdict(self):
+        d = self.d / "k49"; d.mkdir()
+        out, rec = run(self.exe, d, "big", "k49")
+        self.assertEqual([r[1] for r in rec], ["00000001", "00000002"], out)
+        import io
+        o = io.StringIO()
+        self.assertEqual(g.verdict(str(d / "k48gate.bin"), out=o), "PASS_SORTED", o.getvalue())
+
+    def test_k49_out_of_bounds_refuses(self):
+        d = self.d / "k49oob"; d.mkdir()
+        out, rec = run(self.exe, d, "small", "k49oob")
+        line = out.split("RECEIPT measure-d3d12-k48-gate 0x80004005 00000003")[1].split("\n")[0].split()
+        self.assertEqual(line[-2:], ["00000007", "00000004"], out)
+
+    def test_k49_observer_words(self):
+        """architect 2026-11-27: the overflow observer covers k49 (flag word cb12 bit 0x2000, counter cb12 + 55, UAV 4)"""
+        d = self.d / "k49obs"; d.mkdir()
+        out = subprocess.run([str(self.exe), str(d), "small", "k49obs"], check=True, capture_output=True, text=True).stdout
+        obs = [[int(x, 16) for x in l.split()[3:]] for l in out.splitlines()
+               if l.startswith("RECEIPT measure-d3d12-trav-observe ")]
+        self.assertEqual(len(obs), 64, out[-1500:])
+        self.assertEqual((obs[0][2], obs[0][5]), (7, 12))       # counter before / after launch 1 (7 items before, 5 added)
+        self.assertEqual((obs[1][2], obs[1][5]), (12, 17))
+        self.assertNotIn("trav-observe-drop", out)
