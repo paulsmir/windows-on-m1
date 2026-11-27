@@ -135,3 +135,20 @@ can carry both transplants with separate tags, gates and timing arms (one boot),
 
 ## 3. Order 3 (partial transplant)
 Only if order 1's result is PARTIAL or MISS.
+
+## 4. WITHDRAWN 2026-11-27: the load-clustering pass for k48 (architect decision (a), after an offline check before any code)
+- Production-form compile of k48:
+  - tools/agx_shader_cost.py fixture, EXP2070 capture, --production --root-views=1f,3 --soft-fault-loads;
+  - guest-equal: 127 GPR, 832 threads, 801 instructions.
+- Main: 120 blocks, 69 loads, 70 waits. Loads covered per wait: 1 (12 waits), 2 (23), 3 (1), 4 (2). Only 3 waits target an
+  empty slot.
+- Apple m208 main (oracle disassembly): 71 loads / atomics, 47 waits. Loads per wait: 1 (15), 2 (20), maximum 5.
+- The "about 15 in flight per wait" figure was the C1 microbenchmark form, not k48's code. The real difference is 23 waits,
+  already measured in k48 at 0.004 ms (kernel-cost REPORT). A block-local clustering pass therefore predicts a MISS
+  (< 0.02 ms).
+- The robustness guards are not the cause. Production with root views already removes them (98 -> 37 ifs); the remaining
+  branches are k48's own control flow.
+- For k49, the pass is a candidate only after the same production-form check against its oracle twin, and only after a k49
+  transplant shows that code owns its gap.
+- Next: the partial k48 transplant (Apple main + our preamble, and the reverse) as the discriminator for the >= 0.1 ms the
+  countable differences do not explain; and a per-group accounting of fixed work.
