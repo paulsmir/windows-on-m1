@@ -818,18 +818,20 @@ static void test_client_timeout(void)
     setup(&s, &c);
     sim_battery_keys(&s, 1, 0, 0);
     CHECK(smc_client_start(&c, 1000000) == SMC_OK);
-    s.drop_next_reply = 1;
+    s.drop_next_reply = 2; /* the read and its one retry (0.1.0.21) */
+    s.ndropped = 0;
     CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) == SMC_E_RESULT);
-    CHECK(c.stats.timeouts == 1);
-    /* the late reply arrives now; the next command must not take it */
-    sim_push(&s, SMC_ENDPOINT, s.dropped_reply);
+    CHECK(c.stats.timeouts == 2 && c.stats.retries_failed == 1);
+    /* the late replies arrive now; the next command must not take them */
+    sim_push(&s, SMC_ENDPOINT, s.dropped[0]);
+    sim_push(&s, SMC_ENDPOINT, s.dropped[1]);
     CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
-    CHECK(c.stats.id_mismatch == 1);
-    /* three consecutive timeouts latch the client faulted */
-    s.drop_next_reply = 1;
+    CHECK(c.stats.id_mismatch == 2);
+    /* three consecutive timeouts latch the client faulted: a failed read (2) and the next
+     * read's first attempt (3); no retry once the session is faulted */
+    s.drop_next_reply = 2;
     smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
-    s.drop_next_reply = 1;
-    smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
+    CHECK(c.rtk.phase == RTK_READY && c.consecutive_timeouts == 2);
     s.drop_next_reply = 1;
     smc_client_read(&c, smc_key_from_str("B0AV"), b, 2);
     CHECK(c.rtk.phase == RTK_FAULT && c.rtk.fault == RTK_FAULT_TIMEOUT);
@@ -850,11 +852,112 @@ static void test_reply_after_preemption(void)
     s.preempt_us = 600000;       /* first stall: descheduled for 600 ms */
     CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
     CHECK(c.stats.timeouts == 0 && c.consecutive_timeouts == 0);
-    /* a reply that truly never comes is still a timeout */
-    s.drop_next_reply = 1;
+    /* a reply that truly never comes is still a timeout (and so is its retry's) */
+    s.drop_next_reply = 2;
     s.preempt_us = 600000;
     CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) == SMC_E_RESULT);
-    CHECK(c.stats.timeouts == 1);
+    CHECK(c.stats.timeouts == 2);
+}
+
+/* EXP2981 (0.1.0.21): an absent reply. One retry of a READ with a new id; the old id stays
+ * outstanding, a late reply to it is counted and never matched; every timeout leaves a record. */
+static void test_read_retry(void)
+{
+    static struct sim_smc s;
+    static struct smc_client c;
+    const struct smc_timeout_record *r1, *r2;
+    smc_u8 b[2];
+    smc_u32 n0, i, irq0;
+    smc_u8 id_first, id_retry;
+    setup(&s, &c);
+    sim_battery_keys(&s, 1, 0, 0);
+    CHECK(smc_client_start(&c, 1000000) == SMC_OK);
+
+    /* 1: one reply absent: the retry gets its own reply; no error, no consecutive count */
+    n0 = s.nlog;
+    irq0 = s.irq;
+    s.drop_next_reply = 1;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
+    CHECK(c.stats.timeouts == 1 && c.stats.retries_ok == 1 && c.stats.retries_failed == 0);
+    CHECK(c.stats.timeouts_absent == 1 && c.stats.timeouts_tx == 0);
+    CHECK(c.stats.errors == 0 && c.consecutive_timeouts == 0);
+    CHECK(s.nlog == n0 + 2);                                   /* exactly one retry sent */
+    id_first = smc_msg_id(s.log[n0].msg);
+    id_retry = smc_msg_id(s.log[n0 + 1].msg);
+    CHECK(id_first != id_retry);                               /* a new id */
+    CHECK(c.ids.timed_out & (1u << id_first));                 /* the old id stays outstanding */
+    r1 = smc_client_timeout_record(&c, 1);
+    CHECK(r1 && r1->seq == 1 && r1->outcome == SMC_TO_RETRY_OK && r1->tx_written == 1);
+    CHECK(r1->msg_type == SMC_MSG_READ_KEY && r1->key_class == 'B');
+    CHECK((r1->a2i_at_timeout & SMC_MBOX_EMPTY) && (r1->i2a_at_timeout & SMC_MBOX_EMPTY));
+    CHECK(r1->rx_since_send == 0 && r1->irq_since_send == 0 && s.irq == irq0 + 1);
+    CHECK(r1->elapsed_us >= c.cmd_timeout_us && r1->tx_total > 0);
+    /* the late reply of the first id arrives later: counted, frees the id, never matched */
+    sim_push(&s, SMC_ENDPOINT, s.dropped_reply);
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK && b[0] == 50);
+    CHECK(c.stats.id_mismatch == 1 && !(c.ids.timed_out & (1u << id_first)));
+
+    /* 2: mutation check: the old id's reply, carrying another key's value, arrives during the
+     * retry, ahead of the retry's own reply; the retry must take only its own */
+    /* drop attempt 1, then inject its reply (another value) right before the retry's reply */
+    s.drop_next_reply = 1;
+    s.ndropped = 0;
+    n0 = s.nlog;
+    {
+        smc_u32 mm0 = c.stats.id_mismatch;
+        /* the sim pushes inject_before_reply before the next (retry) reply; build it from the
+         * id the first attempt will use: the client allocates ids round-robin */
+        smc_u8 next_id = c.ids.next;
+        s.inject_before_reply = ((smc_u64)next_id << 12) | ((smc_u64)1 << 16) | ((smc_u64)0x77u << 32);
+        CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+        CHECK(smc_msg_id(s.log[n0].msg) == next_id && smc_msg_id(s.log[n0 + 1].msg) != next_id);
+        CHECK(b[0] == 50);                                     /* not 0x77 */
+        CHECK(c.stats.id_mismatch == mm0 + 1);
+    }
+
+    /* 3: both replies absent: one failed read, two records, the retry marked as such */
+    s.drop_next_reply = 2;
+    CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) == SMC_E_RESULT);
+    CHECK(c.stats.retries_failed == 1 && c.stats.errors == 1);
+    r1 = smc_client_timeout_record(&c, c.stats.timeouts - 1);
+    r2 = smc_client_timeout_record(&c, c.stats.timeouts);
+    CHECK(r1 && r2 && r1->outcome == SMC_TO_RETRY_FAILED && r2->outcome == SMC_TO_IS_RETRY);
+    CHECK(c.consecutive_timeouts == 2 && c.rtk.phase == RTK_READY);
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+    CHECK(c.consecutive_timeouts == 0);
+
+    /* 4: our message never taken (A2I not empty at the timeout): a TX defect, not "absent" */
+    i = c.stats.timeouts_tx;
+    s.a2i_hold = 1;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK); /* the retry works */
+    r1 = smc_client_timeout_record(&c, c.stats.timeouts);
+    CHECK(c.stats.timeouts_tx == i + 1 && r1 && r1->tx_written == 1);
+    CHECK(!(r1->a2i_at_timeout & SMC_MBOX_EMPTY) && r1->outcome == SMC_TO_RETRY_OK);
+
+    /* 5: A2I full to the deadline: never written; the retry is also blocked */
+    i = c.stats.timeouts_tx;
+    s.a2i_full = 1;
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_E_RESULT);
+    s.a2i_full = 0;
+    r2 = smc_client_timeout_record(&c, c.stats.timeouts);
+    CHECK(c.stats.timeouts_tx == i + 2 && r2 && r2->tx_written == 0 && r2->outcome == SMC_TO_IS_RETRY);
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+
+    /* 6: only READ_KEY is retried: key-by-index is not */
+    s.drop_next_reply = 1;
+    n0 = s.nlog;
+    {
+        smc_key k;
+        CHECK(smc_client_key_by_index(&c, 0, &k) != SMC_OK);
+    }
+    CHECK(s.nlog == n0 + 1);
+    r1 = smc_client_timeout_record(&c, c.stats.timeouts);
+    CHECK(r1 && r1->outcome == SMC_TO_NOT_RETRIED && r1->key_class == 0);
+    CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
+
+    /* 7: the ring keeps the last SMC_TIMEOUT_RECORDS */
+    CHECK(smc_client_timeout_record(&c, 1) == 0 || c.stats.timeouts <= SMC_TIMEOUT_RECORDS);
+    CHECK(no_writes(&s));
 }
 
 /* Review findings 2, 3, 9, 11 (RED before the fix). */
@@ -870,9 +973,11 @@ static void test_review_fixes(void)
     sim_battery_keys(&s, 1, 0, 0);
     CHECK(smc_client_start(&c, 1000000) == SMC_OK);
     for (i = 0; i < 40; i++) {
-        s.drop_next_reply = 1;
+        s.drop_next_reply = 2;
+        s.ndropped = 0;
         CHECK(smc_client_read(&c, smc_key_from_str("B0AV"), b, 2) != SMC_OK);
-        sim_push(&s, SMC_ENDPOINT, s.dropped_reply);
+        sim_push(&s, SMC_ENDPOINT, s.dropped[0]);
+        sim_push(&s, SMC_ENDPOINT, s.dropped[1]);
         CHECK(smc_client_read(&c, smc_key_from_str("BUIC"), b, 1) == SMC_OK);
     }
     CHECK(c.rtk.phase == RTK_READY && c.ids.outstanding == 0);
@@ -1761,11 +1866,18 @@ static void test_key_path_live(void)
     cmds = c.stats.commands;
     r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, 0);
     CHECK(r.refusal == SMC_KR_RATE && c.stats.commands == cmds && kp.refused == 1);
-    /* one timeout disables the key path; the battery session survives (limit is 3) */
+    /* EXP2981: one absent reply whose retry answers is not a failed request: no disable */
+    smc_keypath_init(&kp, s.now);
+    s.drop_next_reply = 1;
+    r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_FLT);
+    CHECK(r.refusal == SMC_KR_OK && r.milli == 98500 && kp.timeouts == 1 && kp.retries_ok == 1);
+    CHECK(!kp.disabled && kp.smc_errors == 0 && c.stats.errors == 0);
+    /* a read failed by timeout (retry too) disables the key path; the battery session survives
+     * (limit is 3 consecutive) */
     smc_keypath_init(&kp, s.now);
     s.mute = 1;
     r = key_do(&kp, &c, s.now, SMC_KOP_READ, 0, "Tg05", 4, 0);
-    CHECK(r.refusal == SMC_KR_SMC && kp.timeouts == 1 && kp.disabled);
+    CHECK(r.refusal == SMC_KR_SMC && kp.timeouts == 2 && kp.disabled);
     s.mute = 0;
     cmds = c.stats.commands;
     r = key_do(&kp, &c, s.now + 10000000, SMC_KOP_READ, 0, "Tg05", 4, 0);
@@ -1798,7 +1910,7 @@ static void test_key_path_holdoff(void)
     s.mute = 1;
     t0 = s.now; /* the path's clock: the time passed to it, not the simulator's after the wait */
     r = key_do(&kp, &c, t0, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_FLT);
-    CHECK(r.refusal == SMC_KR_SMC && kp.timeouts == 1 && kp.disabled && kp.holdoffs == 1);
+    CHECK(r.refusal == SMC_KR_SMC && kp.timeouts == 2 && kp.disabled && kp.holdoffs == 1);
     s.mute = 0;
     cmds = c.stats.commands;
     r = key_do(&kp, &c, t0 + 29999999u, SMC_KOP_READ, 0, "Tg05", 4, SMC_TYPE_FLT);
@@ -1861,6 +1973,7 @@ int main(void)
     test_client_battery(0);
     test_client_timeout();
     test_reply_after_preemption();
+    test_read_retry();
     test_review_fixes();
     test_live_attach();
     test_ring();

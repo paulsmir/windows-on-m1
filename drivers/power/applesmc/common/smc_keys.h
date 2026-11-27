@@ -74,8 +74,10 @@ struct smc_keypath {
     smc_u64 last_us;
     smc_u32 tokens;      /* whole commands available */
     smc_u32 frac_us;     /* microseconds not yet turned into a token */
-    int disabled;        /* a timeout on this path: refuse everything until the next start */
-    smc_u32 requests, commands, refused, timeouts;
+    int disabled;        /* a request failed by timeout: refuse until resume_us / the next start */
+    smc_u32 requests, commands, refused;
+    smc_u32 timeouts;    /* absent replies on this path, a recovered READ retry's included */
+    smc_u32 retries_ok;  /* READs whose one retry got its reply (0.1.0.21): not failures */
     smc_u32 smc_errors;  /* SMC error answers on this path (absent keys, size probes); kept out of
                           * the client's runtime Errors, which the battery gates read */
     smc_u64 holdoff_us;  /* 0: a timeout disables the path until the next start (PWR10 tool path);

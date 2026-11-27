@@ -25,6 +25,7 @@
 #define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
 #define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
 #define APPLESMC_TELEMETRY_EVERY_POLLS 6u
+#define APPLESMC_TELEMETRY_TAG 'mTSA' /* telemetry snapshot buffers (v11: 1.3 KB) */
 #define APPLESMC_KEY_HOLDOFF_US 30000000u     /* PWR10 diagnostic path: retry after 30 s (EXP2967) */
 #define APPLESMC_THERMAL_HOLDOFF_US 30000000u /* registry snapshot at least every 30 s (EXP2787) */
 

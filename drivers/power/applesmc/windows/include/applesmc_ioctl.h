@@ -5,7 +5,7 @@
  * REG_BINARY "SmcTelemetry" (readable with `reg query` over SSH, PWR-R2). */
 
 #define APPLESMC_TELEMETRY_MAGIC 0x31434D53u /* "SMC1" */
-#define APPLESMC_TELEMETRY_VERSION 10u
+#define APPLESMC_TELEMETRY_VERSION 11u
 
 typedef struct _APPLESMC_TELEMETRY {
     unsigned int Magic, Version;
@@ -71,6 +71,27 @@ typedef struct _APPLESMC_TELEMETRY {
     unsigned int KeyTimeouts;    /* key-path command timeouts (the first one disables the path) */
     unsigned int KeyDisabled;    /* 1: key path disabled for this start after a timeout */
     unsigned int KeyErrors;      /* SMC error answers on the key path (not in Errors) */
+    /* v11 (0.1.0.21, EXP2981): absent replies, one READ retry, and one record per timeout.
+     * KeyTimeouts (v10) now counts every absent reply on the key path, recovered ones included;
+     * a request fails (KeyErrors, hold-off) only when its retry failed too. */
+    unsigned int RxMessages;     /* every message read from the I2A side */
+    unsigned int TimeoutsAbsent; /* our message taken by the SMC (A2I empty), no reply */
+    unsigned int TimeoutsTx;     /* our message not taken: A2I full to the deadline / not empty */
+    unsigned int RetriesOk, RetriesFailed; /* READ retried once with a new id */
+    unsigned int KeyRetriesOk;   /* key path share of RetriesOk */
+    unsigned int ThermalTimeouts, ThermalRetriesOk; /* zone sensor path (PWR11) */
+    unsigned int TimeoutRecordCount; /* = Timeouts; the last 8 are below, oldest first */
+    struct {
+        unsigned int Seq;        /* 1-based timeout number (0: empty slot) */
+        unsigned int ElapsedUs;  /* send -> timeout decision */
+        unsigned int MsgType;    /* SMC command byte (0x10 READ_KEY ...) */
+        unsigned int KeyClass;   /* READ_KEY: first key character; else 0 */
+        unsigned int TxWritten;  /* 1: written to A2I; 0: A2I full to the deadline */
+        unsigned int Outcome;    /* 0 not retried, 1 retry ok, 2 retry failed, 3 is the retry */
+        unsigned int A2iBefore, A2iAfter, A2iAtTimeout, I2aAtTimeout; /* CONTROL words */
+        unsigned int TxTotal, RxTotal; /* mailbox writes / reads before this send */
+        unsigned int RxSinceSend, IrqSinceSend, LateDrained;
+    } TimeoutRecords[8];
 } APPLESMC_TELEMETRY;
 
 /* PWR-B0: device key SmcStartMode (DWORD). Absent or 1 = standing: live attach ONLY by

@@ -418,17 +418,21 @@ static BOOLEAN AppleSmcConsumeWakeArm(PAPPLESMC_DEVICE ctx)
 /* One receipt per wake attempt: the telemetry snapshot right after it, plus the client status. */
 static void AppleSmcWriteWakeReceipt(PAPPLESMC_DEVICE ctx, enum smc_status ws)
 {
-    APPLESMC_TELEMETRY t;
+    APPLESMC_TELEMETRY *t;
     WDFKEY key;
     DECLARE_CONST_UNICODE_STRING(name, L"RtkitWakeReceipt");
     DECLARE_CONST_UNICODE_STRING(st, L"RtkitWakeStatus");
-    AppleSmcFillTelemetry(ctx, &t);
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+    t = (APPLESMC_TELEMETRY *)ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*t), APPLESMC_TELEMETRY_TAG);
+    if (!t)
         return;
-    (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(t), &t);
-    (void)WdfRegistryAssignULong(key, &st, (ULONG)ws);
-    WdfRegistryClose(key);
+    AppleSmcFillTelemetry(ctx, t);
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(*t), t);
+        (void)WdfRegistryAssignULong(key, &st, (ULONG)ws);
+        WdfRegistryClose(key);
+    }
+    ExFreePoolWithTag(t, APPLESMC_TELEMETRY_TAG);
 }
 
 _Use_decl_annotations_

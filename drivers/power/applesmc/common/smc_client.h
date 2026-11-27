@@ -34,6 +34,8 @@ struct smc_platform {
     /* Optional (interrupt mode): receive one message from the ISR ring instead of reading
      * the I2A FIFO directly. Returns 1 with (m0, m1) or 0 when nothing is waiting. */
     int (*recv)(void *ctx, smc_u64 *m0, smc_u64 *m1);
+    /* Optional: mailbox interrupts taken so far (timeout records only; NULL counts 0). */
+    smc_u32 (*irq_count)(void *ctx);
 };
 
 #define SMC_EVENT_RING 16u
@@ -49,6 +51,33 @@ struct smc_client_stats {
     smc_u32 mbox_ep_high, send_dropped;
     smc_u32 discarded;           /* stale SMC-endpoint replies dropped before a session's first command */
     smc_u32 sweep_mgmt;          /* RTKit management messages seen before a session: count only */
+    /* EXP2981 (0.1.0.21): every message read from the I2A side, and what each timeout was */
+    smc_u32 received;
+    smc_u32 timeouts_absent;     /* our message left A2I (SMC took it) and no reply came */
+    smc_u32 timeouts_tx;         /* our message was not taken: A2I full to the deadline, or not
+                                  * empty at the timeout (our send defect, never the SMC's) */
+    smc_u32 retries_ok, retries_failed; /* READ retried once after a timeout */
+};
+
+/* One record per command timeout (EXP2981). Mailbox control words are raw A2I/I2A CONTROL reads;
+ * SMC_MBOX_EMPTY in a2i_at_timeout means the SMC had taken our message. */
+#define SMC_TIMEOUT_RECORDS 8u
+enum smc_to_outcome {
+    SMC_TO_NOT_RETRIED = 0, /* not a READ, or the session faulted first */
+    SMC_TO_RETRY_OK,        /* the READ was retried with a new id and that reply came */
+    SMC_TO_RETRY_FAILED,    /* the retry did not get its reply either */
+    SMC_TO_IS_RETRY         /* this timeout was the retry itself */
+};
+struct smc_timeout_record {
+    smc_u32 seq;           /* 1-based timeout number in this session */
+    smc_u32 elapsed_us;    /* send -> timeout decision */
+    smc_u8 msg_type;       /* SMC command byte (0x10 READ_KEY ...) */
+    smc_u8 key_class;      /* READ_KEY: first key character; else 0 (no key names kept) */
+    smc_u8 tx_written;     /* 1: written to A2I; 0: A2I stayed full to the deadline */
+    smc_u8 outcome;        /* enum smc_to_outcome */
+    smc_u32 a2i_before, a2i_after, a2i_at_timeout, i2a_at_timeout;
+    smc_u32 tx_total, rx_total;   /* mailbox writes / reads before this send */
+    smc_u32 rx_since_send, irq_since_send, late_drained;
 };
 
 /* Per battery key: the GET_KEY_INFO answer and why the key is (not) used (telemetry v4). */
@@ -90,7 +119,16 @@ struct smc_client {
      * 0 (PWR-B0 standing mode): never send the RTKit quiesce (EXP2410/EXP2414). */
     smc_u8 quiesce_on_fail;
     smc_u8 last_result; /* SMC result byte of the last failing command (0 = none yet) */
+    smc_u8 last_timed_out; /* the last command() ended in a timeout */
+    struct smc_timeout_record to_rec[SMC_TIMEOUT_RECORDS]; /* ring: seq n at [(n-1) % N] */
 };
+/* The timeout record `seq` (1-based) while it is still in the ring, else NULL. */
+SMC_INLINE const struct smc_timeout_record *smc_client_timeout_record(const struct smc_client *c,
+                                                                     smc_u32 seq)
+{
+    const struct smc_timeout_record *r = &c->to_rec[(seq - 1u) % SMC_TIMEOUT_RECORDS];
+    return (seq && r->seq == seq) ? r : 0;
+}
 
 /* PWR-B0: how the session came up (start receipt). */
 enum smc_bringup {

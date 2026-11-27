@@ -67,6 +67,7 @@ static int pump_one(struct smc_client *c, smc_u64 deadline)
         m0 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
         m1 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1) & 0xffffffffull;
     }
+    c->stats.received++;
     o.count = 0;
     if (m1 >= 0x100u)
         c->stats.mbox_ep_high++; /* Asahi/m1n1 truncate msg1 to u8 */
@@ -145,6 +146,7 @@ static void sweep_pending(struct smc_client *c, smc_u64 deadline)
             m0 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV0);
             m1 = c->p.read64(c->p.ctx, SMC_MBOX_I2A_RECV1) & 0xffffffffull;
         }
+        c->stats.received++;
         if (m1 >= 0x100u)
             c->stats.mbox_ep_high++;
         if ((smc_u8)m1 == SMC_ENDPOINT) {
@@ -268,10 +270,58 @@ static int command_allowed(smc_u64 msg)
 
 /* Sends one SMC command and waits for the reply carrying its id. The id is released on every
  * path except a time-out; a timed-out id is released when its late reply arrives. */
+static smc_u32 irq_count(struct smc_client *c)
+{
+    return c->p.irq_count ? c->p.irq_count(c->p.ctx) : 0u;
+}
+
+static smc_u32 tx_total(const struct smc_client *c)
+{
+    return c->stats.sent_mgmt + c->stats.sent_system + c->stats.sent_smc;
+}
+
+/* EXP2981: what the mailbox looked like around a timed-out command (one record per timeout). */
+struct cmd_trace {
+    smc_u64 t_send;
+    smc_u32 a2i_before, a2i_after, tx0, rx0, irq0, late;
+    smc_u8 written;
+};
+
+static void record_timeout(struct smc_client *c, smc_u64 msg, const struct cmd_trace *t)
+{
+    struct smc_timeout_record *r;
+    smc_u32 seq = c->stats.timeouts; /* already counted */
+    smc_u64 el = now(c) - t->t_send;
+    r = &c->to_rec[(seq - 1u) % SMC_TIMEOUT_RECORDS];
+    r->seq = seq;
+    r->elapsed_us = el > 0xffffffffull ? 0xffffffffu : (smc_u32)el;
+    r->msg_type = (smc_u8)(msg & 0xffu);
+    /* the key is the message argument, first character in the top byte (smc_key_from_str) */
+    r->key_class = r->msg_type == SMC_MSG_READ_KEY ? (smc_u8)(msg >> 56) : 0u;
+    r->tx_written = t->written;
+    r->outcome = SMC_TO_NOT_RETRIED;
+    r->a2i_before = t->a2i_before;
+    r->a2i_after = t->a2i_after;
+    r->a2i_at_timeout = c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL);
+    r->i2a_at_timeout = c->p.read32(c->p.ctx, SMC_MBOX_I2A_CONTROL);
+    r->tx_total = t->tx0;
+    r->rx_total = t->rx0;
+    r->rx_since_send = c->stats.received - t->rx0;
+    r->irq_since_send = irq_count(c) - t->irq0;
+    r->late_drained = t->late;
+    /* "absent": the SMC took our message (A2I empty, we are the only sender) and never answered;
+     * anything else is our message not taken: a send-side defect */
+    if (t->written && (r->a2i_at_timeout & SMC_MBOX_EMPTY))
+        c->stats.timeouts_absent++;
+    else
+        c->stats.timeouts_tx++;
+}
+
 static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc_u64 *reply)
 {
     smc_u64 deadline;
-    smc_u32 late = 0;
+    struct cmd_trace t;
+    c->last_timed_out = 0;
     if (c->rtk.phase != RTK_READY || !command_allowed(msg)) {
         smc_id_release(&c->ids, id);
         return c->rtk.phase != RTK_READY ? SMC_E_RESULT : SMC_E_POLICY;
@@ -279,7 +329,15 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
     deadline = now(c) + c->cmd_timeout_us;
     c->reply_valid = 0;
     c->stats.commands++;
-    if (!mbox_send(c, (smc_u8)SMC_ENDPOINT, msg, deadline))
+    t.t_send = now(c);
+    t.late = 0;
+    t.tx0 = tx_total(c);
+    t.rx0 = c->stats.received;
+    t.irq0 = irq_count(c);
+    t.a2i_before = c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL);
+    t.written = (smc_u8)mbox_send(c, (smc_u8)SMC_ENDPOINT, msg, deadline);
+    t.a2i_after = t.written ? c->p.read32(c->p.ctx, SMC_MBOX_A2I_CONTROL) : t.a2i_before;
+    if (!t.written)
         goto timeout;
     for (;;) {
         if (c->rtk.phase == RTK_FAULT) {
@@ -306,7 +364,7 @@ static enum smc_status command(struct smc_client *c, smc_u64 msg, smc_u8 id, smc
             /* EXP2967: the polling thread can be descheduled past the deadline while the reply
              * already waits in the FIFO. Drain what is there (bounded) before calling it a
              * timeout; an empty FIFO after the deadline is a timeout as before. */
-            if (late++ >= SMC_LATE_DRAIN_MAX || !pump_one(c, deadline))
+            if (t.late++ >= SMC_LATE_DRAIN_MAX || !pump_one(c, deadline))
                 goto timeout;
             continue;
         }
@@ -317,6 +375,8 @@ timeout:
     /* The id stays outstanding so a late reply can never match a new command. */
     c->ids.timed_out = (smc_u16)(c->ids.timed_out | (1u << id));
     c->stats.timeouts++;
+    c->last_timed_out = 1;
+    record_timeout(c, msg, &t);
     if (++c->consecutive_timeouts >= SMC_MAX_CONSECUTIVE_TIMEOUTS)
         rtk_timeout(&c->rtk);
     return SMC_E_RESULT;
@@ -344,6 +404,28 @@ enum smc_status smc_client_read(struct smc_client *c, smc_key key, smc_u8 *buf, 
         return SMC_E_ID;
     msg = smc_msg_read(id, key, size);
     st = command(c, msg, id, &reply);
+    if (st != SMC_OK && c->last_timed_out && c->rtk.phase == RTK_READY) {
+        /* EXP2981: one retry of a READ (idempotent) with a new id. The timed-out id stays
+         * outstanding, so its late reply is counted (id_mismatch) and can never be taken as
+         * the answer to this one. Writes and other commands are never retried. */
+        smc_u32 first = c->stats.timeouts;
+        struct smc_timeout_record *r1 = &c->to_rec[(first - 1u) % SMC_TIMEOUT_RECORDS];
+        if (!alloc_id(c, &id)) {
+            st = SMC_E_ID;
+        } else {
+            msg = smc_msg_read(id, key, size);
+            st = command(c, msg, id, &reply);
+        }
+        if (c->last_timed_out)
+            c->to_rec[(c->stats.timeouts - 1u) % SMC_TIMEOUT_RECORDS].outcome = SMC_TO_IS_RETRY;
+        if (r1->seq == first) {
+            r1->outcome = st == SMC_OK ? SMC_TO_RETRY_OK : SMC_TO_RETRY_FAILED;
+        }
+        if (st == SMC_OK)
+            c->stats.retries_ok++;
+        else
+            c->stats.retries_failed++;
+    }
     if (st != SMC_OK)
         goto out;
     st = smc_reply_check(reply, id, size, buf, size);

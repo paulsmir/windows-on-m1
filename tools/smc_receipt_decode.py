@@ -47,6 +47,14 @@ T_V7 = "ProbeMisses LastResult CapacityPct TelemetryWrites IdFallback".split()
 T_V8 = "BootTimeUnix StartCount".split()
 T_V9 = "BootId CapacityPermille SinceBootMs".split()
 T_V10 = "KeyAccess KeyRequests KeyCommands KeyRefused KeyTimeouts KeyDisabled KeyErrors".split()
+T_V11 = ("RxMessages TimeoutsAbsent TimeoutsTx RetriesOk RetriesFailed KeyRetriesOk ThermalTimeouts "
+         "ThermalRetriesOk TimeoutRecordCount").split()
+TO_REC = ("Seq ElapsedUs MsgType KeyClass TxWritten Outcome A2iBefore A2iAfter A2iAtTimeout "
+          "I2aAtTimeout TxTotal RxTotal RxSinceSend IrqSinceSend LateDrained").split()
+TO_RECORDS = 8
+TO_OUTCOME = {0: "not-retried", 1: "retry-ok", 2: "retry-failed", 3: "is-retry"}
+MBOX_EMPTY = 1 << 17
+ABSENT_PER_COMMANDS = 10000  # architect 2026-11-27: at most 1 absent reply per 10 000 commands
 R_V1 = ("Magic Version StartCount Mode Path ClientStatus NtStatus DurationUs RtkPhase RtkFault "
         "RtkFlags Commands Timeouts KeysUsable BatteryUsable PrevQuiesce").split()
 R_V2 = ("WakeFallback SentMgmt SentSystem SentSmc PowerState Capacity FullCapacity "
@@ -114,7 +122,41 @@ def decode_telemetry(b):
     if v >= 10:
         x, off = _u32s(b, off, T_V10)
         t.update(x)
+    if v >= 11:
+        x, off = _u32s(b, off, T_V11)
+        t.update(x)
+        recs = []
+        for i in range(TO_RECORDS):
+            r, off = _u32s(b, off, TO_REC)
+            if r["Seq"]:
+                recs.append(r)
+        t["TimeoutRecords"] = recs
     return t
+
+
+def retry_gate(t):
+    """0.1.0.21+ (architect, fixed 2026-11-27): the telemetry part of the run gate.
+    Hold-off rows (smc-log.csv) and the zone sensor receipts are checked by the bench."""
+    if t.get("Version", 0) < 11:
+        return ["telemetry v11 required (0.1.0.21 timeout records)"]
+    fails = []
+    for label, ok in (("KeyErrors 0", t["KeyErrors"] == 0),
+                      ("KeyDisabled 0 (no hold-off)", t["KeyDisabled"] == 0),
+                      ("IdMismatch 0", t["IdMismatch"] == 0),
+                      ("RetriesFailed 0", t["RetriesFailed"] == 0),
+                      ("KeyRefused 0", t["KeyRefused"] == 0),
+                      ("TimeoutsTx 0 (our TX always accepted)", t["TimeoutsTx"] == 0),
+                      (f"TimeoutsAbsent <= Commands/{ABSENT_PER_COMMANDS}",
+                       t["TimeoutsAbsent"] * ABSENT_PER_COMMANDS <= t["Commands"]),
+                      ("every timeout has a record (<= 8)", t["TimeoutRecordCount"] <= TO_RECORDS
+                       and len(t["TimeoutRecords"]) == t["TimeoutRecordCount"])):
+        if not ok:
+            fails.append(label)
+    for r in t["TimeoutRecords"]:
+        if not (r["TxWritten"] == 1 and r["A2iAtTimeout"] & MBOX_EMPTY and r["RxSinceSend"] == 0):
+            fails.append(f"timeout {r['Seq']} not 'TX accepted, no RX' (TxWritten {r['TxWritten']} "
+                         f"A2iAtTimeout {r['A2iAtTimeout']:#x} RxSinceSend {r['RxSinceSend']})")
+    return fails
 
 
 def decode_receipt(b):
@@ -228,8 +270,11 @@ def b0_gate(vals, boot_id=None, start_count=None, device_status=None):
             ("capacity in mWh (not relative)", not t["PowerState"] & 0x40000000
              and t["DesignCapacity"] > 100 and t["FullCapacity"] > 100),
             ("StartReceipt present", r is not None),
-            ("KeyDisabled 0 (no key-path timeout, v10)", t.get("KeyDisabled", 0) == 0),
-            ("KeyTimeouts 0 (v10)", t.get("KeyTimeouts", 0) == 0)]
+            ("KeyDisabled 0 (no key-path timeout, v10)", t.get("KeyDisabled", 0) == 0)]
+    if t["Version"] >= 11:
+        need += [(f, False) for f in retry_gate(t)]
+    else:
+        need.append(("KeyTimeouts 0 (v10)", t.get("KeyTimeouts", 0) == 0))
     if r is not None:
         need += [("receipt Path 1", r["Path"] == 1), ("receipt SentMgmt 0", r.get("SentMgmt") == 0),
                  ("receipt NtStatus 0", r["NtStatus"] == 0)]
@@ -242,13 +287,24 @@ def b0_gate(vals, boot_id=None, start_count=None, device_status=None):
 def show(vals):
     if "SmcTelemetry" in vals:
         t = decode_telemetry(vals["SmcTelemetry"])
-        keep = {k: v for k, v in t.items() if k not in ("Raw", "KeyInfo")}
+        keep = {k: v for k, v in t.items() if k not in ("Raw", "KeyInfo", "TimeoutRecords")}
         keep["ChargeState"] = CHARGE.get(t["ChargeState"], t["ChargeState"])
         if "BringUpPath" in t:
             keep["BringUpPath"] = PATH.get(t["BringUpPath"], t["BringUpPath"])
             keep["QuiesceResult"] = QUIESCE.get(t["QuiesceResult"], t["QuiesceResult"])
         print("TELEMETRY", " ".join(f"{k}={v:#x}" if k in ("RtkFlags", "Shmem", "LastStartStatus")
                                     and isinstance(v, int) else f"{k}={v}" for k, v in keep.items()))
+        for r in t.get("TimeoutRecords", []):
+            cls = chr(r["KeyClass"]) if 32 < r["KeyClass"] < 127 else "-"
+            print(f"TIMEOUT seq={r['Seq']} type={r['MsgType']:#04x} class={cls} "
+                  f"outcome={TO_OUTCOME.get(r['Outcome'], r['Outcome'])} tx_written={r['TxWritten']} "
+                  f"a2i={r['A2iBefore']:#x}/{r['A2iAfter']:#x}/{r['A2iAtTimeout']:#x} "
+                  f"i2a={r['I2aAtTimeout']:#x} tx_total={r['TxTotal']} rx_total={r['RxTotal']} "
+                  f"rx_since={r['RxSinceSend']} irq_since={r['IrqSinceSend']} late={r['LateDrained']} "
+                  f"elapsed_us={r['ElapsedUs']}")
+        if t.get("Version", 0) >= 11:
+            g = retry_gate(t)
+            print("RETRY_GATE", "PASS" if not g else "FAIL " + "; ".join(g))
         if "KeyInfo" in t:
             print("KEYS", " ".join(f"{k}:{vi[3]}/{vi[1]}" + (f"/r{vi[4]:#x}" if vi[4] else "")
                                    for k, vi in t["KeyInfo"].items()))
@@ -351,6 +407,33 @@ def selftest():
     v10t = bytearray(v10)
     struct.pack_into("<2I", v10t, len(v9) + 16, 1, 1)
     assert "KeyDisabled 0 (no key-path timeout, v10)" in b0_gate({"SmcTelemetry": bytes(v10t), "StartReceipt": bytes(r4)}, boot_id, 2, "Started")[0]
+    # v11: an explained absent reply passes; a TX not accepted, a failed retry, a ratio over the bound fail
+    v10clean = bytearray(v10)
+    struct.pack_into("<I", v10clean, len(v9) + 4 * T_V10.index("KeyRefused"), 0)
+    struct.pack_into("<I", v10clean, len(v9) + 4 * T_V10.index("KeyErrors"), 0)
+
+    def v11(commands=40000, absent=1, tx=0, rok=1, rfail=0, recs=None, count=None):
+        b = bytearray(v10clean)
+        struct.pack_into("<I", b, 4, 11)
+        struct.pack_into("<I", b, 40 + 4 * T_MID.index("Commands"), commands)
+        b += struct.pack("<9I", 500, absent, tx, rok, rfail, 0, 0, 0,
+                         len(recs or []) if count is None else count)
+        for i in range(TO_RECORDS):
+            r = (recs or [])[i] if i < len(recs or []) else dict.fromkeys(TO_REC, 0)
+            b += struct.pack(f"<{len(TO_REC)}I", *(r[n] for n in TO_REC))
+        return bytes(b)
+    ok_rec = dict.fromkeys(TO_REC, 0)
+    ok_rec.update(Seq=1, ElapsedUs=2360000, MsgType=0x10, KeyClass=ord("T"), TxWritten=1, Outcome=1,
+                  A2iBefore=MBOX_EMPTY, A2iAfter=MBOX_EMPTY, A2iAtTimeout=MBOX_EMPTY,
+                  I2aAtTimeout=MBOX_EMPTY, TxTotal=100, RxTotal=99)
+    t11 = decode_telemetry(v11(recs=[ok_rec]))
+    assert t11["TimeoutRecords"][0]["ElapsedUs"] == 2360000 and retry_gate(t11) == []
+    assert retry_gate(decode_telemetry(bytes(v10clean))) == ["telemetry v11 required (0.1.0.21 timeout records)"]
+    bad_rec = dict(ok_rec, A2iAtTimeout=0)
+    assert any("not 'TX accepted, no RX'" in f for f in retry_gate(decode_telemetry(v11(tx=1, recs=[bad_rec]))))
+    assert "RetriesFailed 0" in retry_gate(decode_telemetry(v11(rfail=1, recs=[ok_rec])))
+    assert "TimeoutsAbsent <= Commands/10000" in retry_gate(decode_telemetry(v11(commands=9999, recs=[ok_rec])))
+    assert "every timeout has a record (<= 8)" in retry_gate(decode_telemetry(v11(recs=[], count=1)))
     text = ("    SmcTelemetry    REG_BINARY    " + bytes(v6).hex().upper() + "\n"
             "    StartCount    REG_DWORD    0x2\n")
     assert parse_reg(text)["StartCount"] == 2

@@ -141,10 +141,17 @@ static void sent(struct smc_key_resp *r, struct smc_client *c, enum smc_status s
     }
 }
 
+/* EXP2981 (0.1.0.21): a READ whose one retry got its reply is not a failed request. */
+static int unrecovered(const struct smc_client *c, smc_u32 to0, smc_u32 rok0)
+{
+    return c->stats.timeouts - to0 > c->stats.retries_ok - rok0;
+}
+
 void smc_keypath_do(struct smc_keypath *kp, struct smc_client *c, smc_u64 now_us,
                     const struct smc_key_req *q, struct smc_key_resp *r)
 {
     smc_u32 cmds0 = c->stats.commands, to0 = c->stats.timeouts, err0 = c->stats.errors, cost = 1;
+    smc_u32 rok0 = c->stats.retries_ok;
     int shmem = c->rtk.shmem != 0;
     enum smc_status st;
     zero_resp(r);
@@ -234,7 +241,7 @@ void smc_keypath_do(struct smc_keypath *kp, struct smc_client *c, smc_u64 now_us
             r->type = q->type_hint;
             r->type_source = SMC_TS_HINT;
         }
-        if (c->rtk.phase != RTK_READY || c->stats.timeouts != to0) {
+        if (c->rtk.phase != RTK_READY || unrecovered(c, to0, rok0)) {
             sent(r, c, SMC_E_RESULT);
             break;
         }
@@ -255,9 +262,12 @@ void smc_keypath_do(struct smc_keypath *kp, struct smc_client *c, smc_u64 now_us
     kp->commands += c->stats.commands - cmds0;
     kp->smc_errors += c->stats.errors - err0;
     c->stats.errors = err0;
-    if (c->stats.timeouts != to0) {
-        kp->timeouts += c->stats.timeouts - to0;
-        kp->disabled = 1; /* one timeout, never three: the battery session must survive */
+    kp->timeouts += c->stats.timeouts - to0; /* every absent reply, recovered ones included */
+    kp->retries_ok += c->stats.retries_ok - rok0;
+    if (unrecovered(c, to0, rok0)) {
+        /* a request that failed by timeout (its READ retry, if any, failed too): one such
+         * request, never three: the battery session must survive */
+        kp->disabled = 1;
         if (kp->holdoff_us) {
             kp->resume_us = now_us + kp->holdoff_us;
             kp->holdoffs++;

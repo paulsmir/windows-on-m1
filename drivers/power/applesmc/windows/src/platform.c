@@ -44,6 +44,12 @@ static smc_u64 NowUs(void *c)
     return (smc_u64)KeQueryInterruptTimePrecise(&qpc) / 10u;
 }
 
+/* EXP2981 timeout records: mailbox interrupts taken so far (0 in polled mode). */
+static smc_u32 IrqCount(void *c)
+{
+    return (smc_u32)((PAPPLESMC_DEVICE)c)->IsrCalls;
+}
+
 static void StallUs(void *c, smc_u32 us)
 {
     UNREFERENCED_PARAMETER(c);
@@ -119,5 +125,6 @@ void AppleSmcPlatformInit(PAPPLESMC_DEVICE Ctx, struct smc_platform *P)
     P->shmem_read = SramRead;
     P->now_us = NowUs;
     P->stall_us = StallUs;
+    P->irq_count = IrqCount;
     P->recv = Ctx->Interrupt ? IrqRecv : NULL; /* interrupt mode: the ISR ring */
 }

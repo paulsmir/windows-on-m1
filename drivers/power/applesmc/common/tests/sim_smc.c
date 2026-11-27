@@ -34,6 +34,7 @@ void sim_push(struct sim_smc *s, smc_u8 ep, smc_u64 msg)
     s->i2a1[i] = ep;
     s->i2a_vis[i] = s->now + s->reply_delay_us;
     s->i2a_count++;
+    s->irq++;
 }
 
 static struct sim_key *find(struct sim_smc *s, smc_key k)
@@ -48,10 +49,16 @@ static struct sim_key *find(struct sim_smc *s, smc_key k)
 static void reply(struct sim_smc *s, smc_u8 id, smc_u8 result, smc_u32 size, smc_u32 value)
 {
     smc_u64 m = result | ((smc_u64)id << 12) | ((smc_u64)size << 16) | ((smc_u64)value << 32);
-    if (s->drop_next_reply) {
-        s->drop_next_reply = 0;
+    if (s->drop_next_reply > 0) {
+        s->drop_next_reply--;
         s->dropped_reply = m;
+        if (s->ndropped < 8)
+            s->dropped[s->ndropped++] = m;
         return;
+    }
+    if (s->inject_before_reply) {
+        sim_push(s, SMC_ENDPOINT, s->inject_before_reply);
+        s->inject_before_reply = 0;
     }
     sim_push(s, SMC_ENDPOINT, m);
 }
@@ -173,7 +180,7 @@ static smc_u32 r32(void *ctx, smc_u32 off)
     if (off == SMC_MBOX_I2A_CONTROL)
         return (s->i2a_count && s->i2a_vis[s->i2a_head] <= s->now) ? 0 : SMC_MBOX_EMPTY;
     if (off == SMC_MBOX_A2I_CONTROL)
-        return 0;
+        return s->a2i_full ? SMC_MBOX_FULL : s->a2i_held ? 0 : SMC_MBOX_EMPTY;
     assert(!"unexpected read32");
     return 0;
 }
@@ -203,8 +210,14 @@ static void w64(void *ctx, smc_u32 off, smc_u64 v)
     s->log[s->nlog].ep = (smc_u8)v;
     s->log[s->nlog].msg = s->pending_send0;
     s->nlog++;
+    s->a2i_held = 0; /* model: a later write means the IOP drained A2I (one-deep hold) */
     if (s->mute)
         return;
+    if (s->a2i_hold && v == SMC_ENDPOINT) {
+        s->a2i_hold = 0;
+        s->a2i_held = 1;
+        return;
+    }
     if (v == RTK_EP_MGMT)
         mgmt(s, s->pending_send0);
     else if (v == SMC_ENDPOINT)
@@ -219,6 +232,7 @@ static void shmem_read(void *ctx, smc_u64 pa, smc_u8 *buf, smc_u32 len)
 }
 
 static smc_u64 now_us(void *ctx) { return ((struct sim_smc *)ctx)->now; }
+static smc_u32 irq_count(void *ctx) { return ((struct sim_smc *)ctx)->irq; }
 static void stall(void *ctx, smc_u32 us)
 {
     struct sim_smc *s = ctx;
@@ -235,6 +249,7 @@ void sim_platform(struct sim_smc *s, struct smc_platform *p)
     p->shmem_read = shmem_read;
     p->now_us = now_us;
     p->stall_us = stall;
+    p->irq_count = irq_count;
     p->recv = 0; /* direct FIFO reads; interrupt-mode tests install their own */
 }
 

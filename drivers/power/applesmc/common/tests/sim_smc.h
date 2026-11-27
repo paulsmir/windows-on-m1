@@ -31,8 +31,15 @@ struct sim_smc {
     int hello;                 /* send HELLO + EPMAP after INIT (else just ack) */
     smc_u32 hello_min, hello_max;
     smc_u64 shmem_override;    /* != 0: report this shared buffer instead */
-    int drop_next_reply;
-    smc_u64 dropped_reply;
+    int drop_next_reply;       /* drop this many next SMC replies (count down) */
+    smc_u64 dropped_reply;     /* the last one dropped */
+    smc_u64 dropped[8];        /* every dropped reply, in order (first 8) */
+    smc_u32 ndropped;
+    int a2i_hold;              /* one-shot: the next SMC command is never taken from A2I */
+    int a2i_held;              /* a message sits untaken in A2I (control reads not-empty) */
+    int a2i_full;              /* A2I reads FULL (nothing can be written) */
+    smc_u64 inject_before_reply; /* != 0: pushed just before the next SMC reply, then cleared */
+    smc_u32 irq;               /* "interrupts": one per message pushed to I2A */
     int crash_after_commands;  /* >0: send a crashlog after this many SMC commands */
     smc_u32 smc_commands;
     int ntap;                  /* NTAP value (notifications) */

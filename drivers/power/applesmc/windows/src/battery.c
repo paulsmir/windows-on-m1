@@ -501,20 +501,60 @@ void AppleSmcFillTelemetry(PAPPLESMC_DEVICE Ctx, APPLESMC_TELEMETRY *T)
     T->KeyTimeouts = Ctx->KeyPath.timeouts;
     T->KeyDisabled = Ctx->KeyPath.disabled ? 1u : 0u;
     T->KeyErrors = Ctx->KeyPath.smc_errors;
+    T->RxMessages = c->stats.received;
+    T->TimeoutsAbsent = c->stats.timeouts_absent;
+    T->TimeoutsTx = c->stats.timeouts_tx;
+    T->RetriesOk = c->stats.retries_ok;
+    T->RetriesFailed = c->stats.retries_failed;
+    T->KeyRetriesOk = Ctx->KeyPath.retries_ok;
+    T->ThermalTimeouts = Ctx->ThermalPath.timeouts;
+    T->ThermalRetriesOk = Ctx->ThermalPath.retries_ok;
+    T->TimeoutRecordCount = c->stats.timeouts;
+    {
+        ULONG i, n = 0, first;
+        C_ASSERT(SMC_TIMEOUT_RECORDS == RTL_NUMBER_OF(T->TimeoutRecords));
+        first = c->stats.timeouts > SMC_TIMEOUT_RECORDS ? c->stats.timeouts - SMC_TIMEOUT_RECORDS + 1u : 1u;
+        for (i = first; i <= c->stats.timeouts; i++) {
+            const struct smc_timeout_record *r = smc_client_timeout_record(c, i);
+            if (!r)
+                continue;
+            T->TimeoutRecords[n].Seq = r->seq;
+            T->TimeoutRecords[n].ElapsedUs = r->elapsed_us;
+            T->TimeoutRecords[n].MsgType = r->msg_type;
+            T->TimeoutRecords[n].KeyClass = r->key_class;
+            T->TimeoutRecords[n].TxWritten = r->tx_written;
+            T->TimeoutRecords[n].Outcome = r->outcome;
+            T->TimeoutRecords[n].A2iBefore = r->a2i_before;
+            T->TimeoutRecords[n].A2iAfter = r->a2i_after;
+            T->TimeoutRecords[n].A2iAtTimeout = r->a2i_at_timeout;
+            T->TimeoutRecords[n].I2aAtTimeout = r->i2a_at_timeout;
+            T->TimeoutRecords[n].TxTotal = r->tx_total;
+            T->TimeoutRecords[n].RxTotal = r->rx_total;
+            T->TimeoutRecords[n].RxSinceSend = r->rx_since_send;
+            T->TimeoutRecords[n].IrqSinceSend = r->irq_since_send;
+            T->TimeoutRecords[n].LateDrained = r->late_drained;
+            n++;
+        }
+    }
 }
 
 _Use_decl_annotations_
 void AppleSmcWriteTelemetry(PAPPLESMC_DEVICE Ctx)
 {
-    APPLESMC_TELEMETRY t;
+    APPLESMC_TELEMETRY *t;
     WDFKEY key;
     DECLARE_CONST_UNICODE_STRING(name, L"SmcTelemetry");
     Ctx->TelemetryWrites++;
     Ctx->PollsSinceWrite = 0;
-    AppleSmcFillTelemetry(Ctx, &t);
-    if (!NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key)))
+    /* v11 is 1.3 KB: from pool, not the kernel stack */
+    t = (APPLESMC_TELEMETRY *)ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*t), APPLESMC_TELEMETRY_TAG);
+    if (!t)
         return;
-    (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(t), &t);
-    WdfRegistryClose(key);
+    AppleSmcFillTelemetry(Ctx, t);
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(Ctx->Device, PLUGPLAY_REGKEY_DEVICE, KEY_WRITE,
+                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        (void)WdfRegistryAssignValue(key, &name, REG_BINARY, sizeof(*t), t);
+        WdfRegistryClose(key);
+    }
+    ExFreePoolWithTag(t, APPLESMC_TELEMETRY_TAG);
 }
