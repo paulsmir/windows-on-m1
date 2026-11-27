@@ -642,6 +642,10 @@ APPLE_AGX_G4_PARSE_RESULT AppleAgxG4ParseSubmitEx(
  * AppleAgxG4ParseInvalid, as is CdmBarrier NONE after a compute command.
  * Unknown flags are invalid. The *Ex entry points are these with Flags 0. */
 #define APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT 0x2u
+/* B23 (C10, the G3 KMD always passes it): a render envelope must carry a
+ * KMD leased scene (v3, v5). v1 and v2, whose buffer-manager lists come
+ * from the template or from the UMD, are AppleAgxG4ParseUnsupported. */
+#define APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY 0x8u
 /* The KMD maps this to its device-feature state (render_ov5.h); elsewhere
  * (host replays of single KMD functions) no flag is passed. */
 #ifndef ADMISSION_G4_RENDER_PARSE_FLAGS

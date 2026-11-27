@@ -17,6 +17,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   slot than its lease (the shared template arena is retargeted per job).
 - D2: GPU-private cached leaves published while unmap performs no GPU cache
   invalidation before page reuse (stale lines across processes).
+- C10: a v1/v2 render envelope admitted on the G3 path, where v2 lets the
+  UMD hand the firmware buffer manager page and block lists it built.
 """
 from pathlib import Path
 import os
@@ -377,6 +379,76 @@ int main(void) {
         start = function(g3, 'AdmissionGpuvaG3Start')
         self.assertRegex(start, r'requested != 0u && AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED &&')
         self.assertIn('AGX_GPUVA_V5_PRIVATE_CACHED_PERMITTED && adapter->GpuPrivateCached', g3)
+
+
+class G3RenderEnvelopeVersions(unittest.TestCase):
+    """T1.5 C10: on the G3 path a render envelope is v3 or v5 (the KMD's
+    leased scene supplies the buffer-manager lists). v1 (template ranges)
+    and v2 (the UMD supplies all nine process ranges, the page and block
+    lists among them) are refused; the UMD emits neither."""
+
+    def test_parser_refuses_v1_and_v2_under_the_kmd_scene_flag(self):
+        compile_run(self, r'''
+#define main render_compute_submit_main
+#include "apple_agx_g4_render_compute_submit_test.c"
+#undef main
+#define FLAG APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY
+static APPLE_AGX_G4_PARSE_RESULT run(void *d, unsigned bytes, unsigned flags, SPACE *s) {
+  APPLE_AGX_G4_SUBMIT_VIEW v; APPLE_AGX_G4_FAILURE f;
+  return AppleAgxG4ParseSubmitComputeFlagsEx(d, bytes, bytes, DMA_VA,
+      bytes - ((const APPLE_AGX_G4_PRIVATE_HEADER *)d)->HeaderBytes, PREEMPT,
+      flags, access_ex, s, &v, &f);
+}
+int main(void) {
+  PACKET p; SPACE s;
+  struct { APPLE_AGX_G4_PRIVATE_HEADER_V3 Header; APPLE_AGX_G4_NATIVE_HEADER RH;
+           APPLE_AGX_G4_NATIVE_RENDER R; } v3;
+  struct { APPLE_AGX_G4_PRIVATE_HEADER_V2 Header; APPLE_AGX_G4_NATIVE_HEADER RH;
+           APPLE_AGX_G4_NATIVE_RENDER R; } v2;
+  struct { APPLE_AGX_G4_PRIVATE_HEADER Header; APPLE_AGX_G4_NATIVE_HEADER RH;
+           APPLE_AGX_G4_NATIVE_RENDER R; } v1;
+  make(&p, &s);
+  memset(&v3, 0, sizeof(v3)); memset(&v2, 0, sizeof(v2)); memset(&v1, 0, sizeof(v1));
+  v3.Header = p.Header.V3;
+  v3.Header.V2.Base.Version = APPLE_AGX_G4_PRIVATE_VERSION_PRIVATE_VA;
+  v3.Header.V2.Base.HeaderBytes = sizeof(v3.Header);
+  v3.Header.V2.Base.CommandBytes = sizeof(v3) - sizeof(v3.Header);
+  v3.RH = p.RenderHeader; v3.RH.VdmBarrier = 0u; v3.RH.CdmBarrier = 0u; v3.R = p.Render;
+  v2.Header = p.Header.V3.V2;
+  v2.Header.Base.Version = APPLE_AGX_G4_PRIVATE_VERSION_PROCESS_VA;
+  v2.Header.Base.HeaderBytes = sizeof(v2.Header);
+  v2.Header.Base.CommandBytes = sizeof(v2) - sizeof(v2.Header);
+  v2.RH = v3.RH; v2.R = p.Render;
+  v1.Header = p.Header.V3.V2.Base;
+  v1.Header.Version = APPLE_AGX_G4_PRIVATE_VERSION;
+  v1.Header.Reserved = 0u;
+  v1.Header.HeaderBytes = sizeof(v1.Header);
+  v1.Header.CommandBytes = sizeof(v1) - sizeof(v1.Header);
+  v1.RH = v3.RH; v1.R = p.Render;
+  /* Without the flag every version parses (non-G3 callers). */
+  assert(run(&p, sizeof(p), 0u, &s) == AppleAgxG4ParseOk);
+  assert(run(&v3, sizeof(v3), 0u, &s) == AppleAgxG4ParseOk);
+  assert(run(&v2, sizeof(v2), 0u, &s) == AppleAgxG4ParseOk);
+  assert(run(&v1, sizeof(v1), 0u, &s) == AppleAgxG4ParseOk);
+  /* G3: only the leased-scene versions. */
+  assert(run(&p, sizeof(p), FLAG, &s) == AppleAgxG4ParseOk);
+  assert(run(&v3, sizeof(v3), FLAG, &s) == AppleAgxG4ParseOk);
+  assert(run(&v2, sizeof(v2), FLAG, &s) == AppleAgxG4ParseUnsupported);
+  assert(run(&v1, sizeof(v1), FLAG, &s) == AppleAgxG4ParseUnsupported);
+  assert(run(&v2, sizeof(v2), FLAG | APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT, &s) ==
+         AppleAgxG4ParseUnsupported);
+  (void)render_compute_submit_main;
+  return 0;
+}
+''', [SHARED / 'src/apple_agx_g4_submit.c'], includes=[SHARED / 'include', ROOT / 'tests'])
+
+    def test_every_g3_render_parse_passes_the_flag(self):
+        g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
+        flags = function(g3, 'AdmissionG4RenderParseFlags')
+        self.assertIn('APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY', flags)
+        self.assertEqual(len(re.findall(r'AppleAgxG4ParseSubmit(?:Compute)?FlagsEx\(', g3)),
+                         len(re.findall(r'ADMISSION_G4_RENDER_PARSE_FLAGS\(adapter\)', g3)))
+        self.assertNotRegex(g3, r'AppleAgxG4ParseSubmit(?:Compute)?Ex\(')
 
 
 if __name__ == '__main__':
