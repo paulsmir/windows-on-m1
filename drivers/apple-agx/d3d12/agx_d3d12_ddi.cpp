@@ -1565,6 +1565,13 @@ struct AgxD3d12PipelineState {
     /* rc119 receipt-only: the same tag of the PS tokens, set by the first
      * graphics compile; the 7th measure-d3d12-draw value */
     UINT ps_tag;
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* K48 transplant output gate (agx_d3d12_k48_gate.h): the shadow pipeline (the replacement blob), the
+     * dispatch index of the gate (0 = none) and the dispatches seen */
+    AGX_D3D12_COMPUTE shadow;
+    UINT gate_nth;
+    volatile LONG gate_seen;
+#endif
     UINT cs[1]; /* the CS program, then the VS, the PS, the GS (C27), the HS and the DS (C37) */
 };
 static void PublishPsoIdentity(AgxD3d12PipelineState *pso, AgxD3d12Device *device) {
@@ -5451,6 +5458,15 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
     RootViews(root, &pso->root_views);
     pso->compiled = owner ? AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->compute)
                           : E_FAIL;
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* K48 gate mode: the same translation once more, compiled with the replacement (shadow) */
+    if (pso->compiled == S_OK && AgxD3d12OwnerShaderReplaceGate(pso->cs_tag, NULL, 0u)) {
+        AgxD3d12OwnerShaderReplaceForce(1);
+        const HRESULT shadow = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->shadow);
+        AgxD3d12OwnerShaderReplaceForce(0);
+        pso->gate_nth = SUCCEEDED(shadow) ? AgxD3d12OwnerShaderReplaceGate(pso->cs_tag, NULL, 0u) : 0u;
+    }
+#endif
 #endif
     const HRESULT result = pso->compiled;
     ReleaseSRWLockExclusive(&pso->compile_lock);
@@ -5602,6 +5618,9 @@ static VOID APIENTRY DestroyPipelineState(D3D12DDI_HDEVICE handle, D3D12DDI_HPIP
     if (device && device->owner && pso && pso->compiled == S_OK) {
         AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->compute);
         AgxD3d12OwnerDestroyGraphics(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->graphics);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+        if (pso->shadow.State) AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->shadow);
+#endif
     }
     if (pso && pso->minmax) {
         for (UINT i = 0; device && device->owner && i < pso->minmax_count; ++i)
@@ -6885,7 +6904,32 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
-    if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) AgxD3d12OwnerSplitBatch(owner);
+    if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) {
+        AgxD3d12OwnerSplitBatch(owner);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+        /* K48 timing (diagnostic builds): the replay time of a split dispatch, after the split submitted the batch
+         * before it; the job holding it is the first one submitted after this and up to the next split */
+        LARGE_INTEGER now = {};
+        QueryPerformanceCounter(&now);
+        const UINT v[3] = {dispatch.pso->cs_tag, static_cast<UINT>(now.QuadPart), static_cast<UINT>(now.QuadPart >> 32)};
+        AdmissionUmdDiagnostic("measure-d3d12-split-replay", S_OK, v, 3);
+#endif
+    }
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    AgxD3d12OwnerK48GatePoll(owner);
+    AgxD3d12PipelineState *gate_pso = const_cast<AgxD3d12PipelineState *>(dispatch.pso);
+    if (gate_pso && gate_pso->gate_nth && !variant &&
+        static_cast<UINT>(InterlockedIncrement(&gate_pso->gate_seen)) == gate_pso->gate_nth) {
+        char gate_dir[MAX_PATH] = {};
+        AgxD3d12OwnerShaderReplaceGate(gate_pso->cs_tag, gate_dir, sizeof(gate_dir));
+        const HRESULT gate_hr = AgxD3d12OwnerK48Gate(owner, pipeline, &gate_pso->shadow, bind.uavs, bind.cbvs, bind.srvs,
+                                                     bind.samplers, dispatch.groups[0], dispatch.groups[1],
+                                                     dispatch.groups[2], indirect.Buffer ? &indirect : nullptr,
+                                                     gate_dir, gate_pso->cs_tag);
+        if (heap) HeapFree(GetProcessHeap(), 0, heap);
+        return gate_hr;
+    }
+#endif
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],
                                              indirect.Buffer ? &indirect : nullptr);

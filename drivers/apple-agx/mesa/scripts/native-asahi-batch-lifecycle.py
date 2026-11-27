@@ -1006,6 +1006,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_d3d_robustness(out,save)
     project_crawl_bindful(out,save)
     project_soft_faults(out,save)
+    project_shader_replace(out,save)
     project_wait_timing(out,save)
 
 
@@ -1331,6 +1332,91 @@ agx_has_soft_fault(struct agx_device *dev)
 
    agx_compile_shader_nir(nir, &key, &compiled->b);
 ''')+state[b:]
+    save(sp,state)
+
+
+def project_shader_replace(out,save):
+    """K48 transplant (winsys/agx_win32_shader_replace.h), diagnostic builds
+    only: every inserted line sits inside #ifdef
+    APPLE_AGX_D3D12_SHADER_REPLACE_BUILD, which the standing recipe never
+    defines, so the standing preprocessed source is unchanged.  Right after
+    agx_compile_shader_nir, the compute part named by
+    APPLE_AGX_D3D12_SHADER_REPLACE (agx_d3d12_windows.cpp lookup) takes the
+    blob's code, offsets and register counts; bindings and push ranges stay
+    ours.
+    """
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    a,b=function(state,'agx_compile_nir')
+    state=state[:a]+replace(state[a:b],'''   agx_compile_shader_nir(nir, &key, &compiled->b);
+''','''   agx_compile_shader_nir(nir, &key, &compiled->b);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+   agx_win32_shader_replace_part(&compiled->b);
+#endif
+''')+state[b:]
+    sig='\nagx_compile_nir('
+    if state.count(sig)!=1: raise RuntimeError('Native lifecycle anchor mismatch: agx_compile_nir')
+    head=state.rindex('\n\n',0,state.index(sig))+1
+    glue='''#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+#include "agx_win32_shader_replace.h"
+/* agx_d3d12_windows.cpp: the blob for the part being compiled on this
+ * thread (the compute shader named by APPLE_AGX_D3D12_SHADER_REPLACE), or
+ * NULL; the receipt names what ran (measure-d3d12-shader-replace). */
+const uint8_t *agx_win32_shader_replace_lookup(mesa_shader_stage stage, size_t *size);
+void agx_win32_shader_replace_receipt(uint32_t result, uint32_t code_size, uint32_t fnv,
+                                      uint32_t push_count);
+
+static void
+agx_win32_shader_replace_part(struct agx_shader_part *part)
+{
+   size_t size = 0;
+   const uint8_t *data = agx_win32_shader_replace_lookup(part->info.stage, &size);
+   if (!data)
+      return;
+   struct agx_win32_replace_blob blob;
+   const int result = agx_win32_replace_parse(data, size, &blob);
+   void *code = result == AGX_WIN32_REPLACE_OK ? malloc(blob.code_size) : NULL;
+   if (!code) {
+      agx_win32_shader_replace_receipt(result == AGX_WIN32_REPLACE_OK ? 4u : (uint32_t)result, 0, 0,
+                                       part->info.push_count);
+      return;
+   }
+   memcpy(code, blob.code, blob.code_size);
+   struct agx_shader_info *info = &part->info;
+   struct agx_win32_replace_info w = {
+      .binary_size = info->binary_size, .main_offset = info->main_offset,
+      .main_size = info->main_size, .preamble_offset = info->preamble_offset,
+      .scratch_size = info->scratch_size,
+      .preamble_scratch_size = info->preamble_scratch_size,
+      .push_count = info->push_count, .nr_gprs = info->nr_gprs,
+      .nr_preamble_gprs = info->nr_preamble_gprs,
+      .rodata_size_16 = info->rodata.size_16, .has_preamble = info->has_preamble,
+      .texture_state_count = info->texture_state_count,
+      .sampler_state_count = info->sampler_state_count,
+   };
+   agx_win32_replace_apply(&blob, &w);
+   info->binary_size = w.binary_size;
+   info->main_offset = w.main_offset;
+   info->main_size = w.main_size;
+   info->preamble_offset = w.preamble_offset;
+   info->scratch_size = w.scratch_size;
+   info->preamble_scratch_size = w.preamble_scratch_size;
+   info->push_count = w.push_count;
+   info->nr_gprs = w.nr_gprs;
+   info->nr_preamble_gprs = w.nr_preamble_gprs;
+   info->rodata.size_16 = w.rodata_size_16;
+   info->has_preamble = w.has_preamble;
+   info->texture_state_count = w.texture_state_count;
+   info->sampler_state_count = w.sampler_state_count;
+   free(part->binary);
+   part->binary = code;
+   agx_win32_shader_replace_receipt(AGX_WIN32_REPLACE_OK, blob.code_size,
+                                    agx_win32_replace_fnv(blob.code, blob.code_size),
+                                    w.push_count);
+}
+#endif
+
+'''
+    state=state[:head]+glue+state[head:]
     save(sp,state)
 
 
