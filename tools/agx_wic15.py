@@ -86,6 +86,19 @@ def decode_msg_v15(data):
     return {"zero": z, "cq": cq, "pipe": pipe, "queue": qs >> 16, "seq": qs & 0xffff}
 
 
+def decode_msg_v13(data):
+    """Our G13 V13_5 run message (apple_agx_g13_codec.c AppleAgxG13EncodeRunCommand): queue type @0, cmdqueue @4,
+    head @12, event @16, new_queue @20, timestamp @24."""
+    if len(data) < 0x30:
+        return None
+    pipe, cq, head, event, new = struct.unpack_from("<IQIII", data, 0)
+    return {"zero": 0, "cq": cq, "pipe": pipe, "queue": None, "seq": head, "event": event, "new_queue": new}
+
+
+def decode_msg(hdr, data):
+    return decode_msg_v13(data) if hdr.get("msg_layout") == "v13" else decode_msg_v15(data)
+
+
 def kicks(recs):
     out = []
     for r in recs:
@@ -127,12 +140,12 @@ def microseq_ops(blob, limit=0x200):
     return ops if len(ops) >= 3 and paired else None
 
 
-def roles(items):
+def roles(hdr, items):
     votes = collections.defaultdict(collections.Counter)
     for (ring, _), grp in items.items():
         for r in grp:
             if r["kind"] == "MSG":
-                m = decode_msg_v15(r["data"])
+                m = decode_msg(hdr, r["data"])
                 if m:
                     votes[ring][m["pipe"]] += 1
     out = {}
@@ -143,10 +156,10 @@ def roles(items):
     return out
 
 
-def item_view(grp):
+def item_view(hdr, grp):
     wi = next((r for r in grp if r["kind"] == "WI"), None)
     subs = [r for r in grp if r["kind"] == "SUB"]
-    msg = next((decode_msg_v15(r["data"]) for r in grp if r["kind"] == "MSG"), None)
+    msg = next((decode_msg(hdr, r["data"]) for r in grp if r["kind"] == "MSG"), None)
     ptrs = pointers(wi["data"]) if wi else set()
     for s in subs:
         ptrs |= pointers(s["data"])
@@ -162,16 +175,27 @@ def item_view(grp):
             "values": vals}
 
 
-def frames(kk, kick=0x08):
-    """[(t_us, ordinal, frame_size)] for every TA kick."""
+def frames(kk, kick=0x08, period=None):
+    """[(t_us, ordinal, frame_size, frame_id)] for every TA kick.
+    Apple (period None): frames are TA-kick bursts separated by gaps > FRAME_GAP_US (EXP2915: macOS submits a frame in
+    a burst). Ours (period P, header frame_period): GPU-bound back-to-back frames have no gap, so the frame is P
+    consecutive TA kicks and the phase is the one whose preceding gap is the largest (median): the gap before R1 holds
+    the frame-first compute C0, the longest job of the frame."""
     ts = [t for t, k in kk if k == kick]
-    out, cur = [], []
+    if period:
+        if len(ts) < 2 * period:
+            return []
+        gaps = [ts[i] - ts[i - 1] for i in range(1, len(ts))]
+        med = lambda v: sorted(v)[len(v) // 2] if v else 0
+        phase = max(range(period), key=lambda ph: med([gaps[i - 1] for i in range(1, len(ts)) if i % period == ph]))
+        return [(t, (i - phase) % period, period, (i - phase) // period) for i, t in enumerate(ts) if i >= phase]
+    out, cur, fid = [], [], 0
     for t in ts:
         if cur and t - cur[-1] > FRAME_GAP_US:
-            out += [(x, i, len(cur)) for i, x in enumerate(cur)]
-            cur = []
+            out += [(x, i, len(cur), fid) for i, x in enumerate(cur)]
+            cur, fid = [], fid + 1
         cur.append(t)
-    out += [(x, i, len(cur)) for i, x in enumerate(cur)]
+    out += [(x, i, len(cur), fid) for i, x in enumerate(cur)]
     return out
 
 
@@ -185,16 +209,18 @@ def label(ordinal, size):
 def analyse(hdr, recs):
     set_ranges(hdr)
     items = groups(recs)
-    rl = roles(items)
-    views = {k: item_view(g) for k, g in items.items()}
-    fr = frames(kicks(recs))
-    ft = [t for t, _, _ in fr]
+    rl = roles(hdr, items)
+    views = {k: item_view(hdr, g) for k, g in items.items()}
+    fr = frames(kicks(recs), hdr.get("ta_kick", 0x08), hdr.get("frame_period"))
+    ft = [x[0] for x in fr]
     ta = [(k, v) for k, v in views.items() if rl.get(k[0], {}).get("role") == "TA"]
     d3 = [(k, v) for k, v in views.items() if rl.get(k[0], {}).get("role") == "3D"]
-    pos = {}
+    pos, fid = {}, {}
     for k, v in ta:
         i = max((j for j, t in enumerate(ft) if t <= v["t_us"]), default=None)
         pos[k] = label(fr[i][1], fr[i][2]) if i is not None else "unframed"
+        if i is not None:
+            fid[k] = fr[i][3]
     pairs, used = [], set()
     for k, v in sorted(ta, key=lambda kv: kv[1]["t_us"]):
         best, score = None, 0
@@ -218,7 +244,14 @@ def analyse(hdr, recs):
     for k, v in views.items():
         if v["microseq"]:
             ms[(pos.get(k, "?"), rl[k[0]]["role"], tuple(n for _, n in v["microseq"]))] += 1
-    return {"roles": rl, "positions": pos, "pairs": pairs, "stable": stable, "microseq": ms, "frames": sum(1 for x in fr if x[1] == 0)}
+    # complete frames: R1 R3 R5 R7 each present as a TA item paired with a 3D item (the WICDUMP pass criterion)
+    have = collections.defaultdict(set)
+    for k, b, _ in pairs:
+        if b is not None and k in fid:
+            have[fid[k]].add(pos[k])
+    complete = sum(1 for f in have.values() if {"R1", "R3", "R5", "R7"} <= f)
+    return {"roles": rl, "positions": pos, "pairs": pairs, "stable": stable, "microseq": ms,
+            "frames": sum(1 for x in fr if x[1] == 0), "complete_frames": complete}
 
 
 def report(a, ours=None, out=sys.stdout):
@@ -226,7 +259,8 @@ def report(a, ours=None, out=sys.stdout):
         print(f"ring {ring}: {r['role']} group {r['group']} index_agrees={r['index_agrees']} messages={r['messages']}",
               file=out)
     paired = sum(1 for _, b, _ in a["pairs"] if b is not None)
-    print(f"frames {a['frames']} ta_items {len(a['pairs'])} paired_with_3d {paired}", file=out)
+    print(f"frames {a['frames']} ta_items {len(a['pairs'])} paired_with_3d {paired} "
+          f"complete_frames {a['complete_frames']}", file=out)
     for (p, role, seq), n in sorted(a["microseq"].items()):
         print(f"microseq {p} {role} x{n}: {' '.join(seq)}", file=out)
     if ours is not None:

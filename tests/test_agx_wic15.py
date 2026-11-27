@@ -82,6 +82,7 @@ class Decode(unittest.TestCase):
         self.assertTrue(a["roles"][7]["index_agrees"] and a["roles"][8]["index_agrees"])
         self.assertEqual(a["roles"][7]["group"], 2)
         self.assertEqual(a["frames"], 3)
+        self.assertEqual(a["complete_frames"], 3)
         self.assertEqual(sum(1 for _, b, _ in a["pairs"] if b is not None), 15)
         # every pair shares the 4 render pointers, never a neighbour's
         self.assertTrue(all(s == 4 for _, b, s in a["pairs"] if b is not None))
@@ -94,6 +95,20 @@ class Decode(unittest.TestCase):
         self.assertTrue(w.kva(0x1503800000) and not w.kva(KV))
         w.set_ranges({})
         self.assertTrue(w.kva(KV) and not w.kva(0x1503800000))
+
+    def test_ours_period_frames_and_v13_message(self):
+        # ours: back-to-back frames, the longest gap (C0) precedes R1; start mid-frame (first kick is R5)
+        cyc = [7000, 3800, 3000, 2700]
+        kk, t = [(0, 4)], 0
+        for i in range(13):
+            t += cyc[(i + 2) % 4]                      # gap before kick i+1
+            kk.append((t, 4))
+        fr = w.frames(kk, kick=4, period=4)
+        labels = [w.label(o, s) for _, o, s, _ in fr]
+        self.assertEqual(labels[:4], ["R1", "R3", "R5", "R7"])
+        self.assertEqual(len({f for *_, f in fr}), len(fr) // 4 + (1 if len(fr) % 4 else 0))
+        m = w.decode_msg({"msg_layout": "v13"}, struct.pack("<IQIIIQ", 1, 0x1503850000, 7, 3, 0, 0).ljust(0x30, b"\0"))
+        self.assertEqual((m["pipe"], m["cq"], m["seq"]), (1, 0x1503850000, 7))
 
     def test_labels_apple_and_ours(self):
         self.assertEqual([w.label(i, 5) for i in range(5)], list(w.APPLE5))
