@@ -120,3 +120,50 @@ class Decode(unittest.TestCase):
         self.assertEqual(self.run_d([1, 0x02000000, 0, 0xff, 0, 0xff, 0, 1234]), 'MISMATCH')   # not the expected mask
         self.assertEqual(self.run_d([1, 0x04000000, 3, 0xfe, 0, 0, 0, 0]), 'REFUSED')
         self.assertEqual(self.run_d(None), 'ABSENT')
+
+
+class Verdict(unittest.TestCase):
+    def v(self, sums, sig='CRCRCRCR', tacm=None, invalid=()):
+        import io
+        import sys
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import agx_c4_verdict as cv
+        fake = {a: {'signature': sig, 'frames': 500, 'ta': [1.4, 1.4, s / 2, s / 2], 'sum': s, 'r7': s / 2}
+                for a, s in sums.items()}
+        out = io.StringIO()
+        return cv.verdict({a: a for a in sums}, tacm, invalid, out, measure=lambda a: fake[a])
+
+    def test_rules(self):
+        self.assertEqual(self.v({'off1': 0.60, 'off2': 0.602, 'on1': 0.55, 'on2': 0.552}), 'LEVER')
+        self.assertEqual(self.v({'off1': 0.60, 'off2': 0.602, 'on1': 0.598, 'on2': 0.605}), 'NO_EFFECT')
+        self.assertEqual(self.v({'off1': 0.60, 'off2': 0.602, 'on1': 0.65, 'on2': 0.66}), 'REGRESSION')
+        self.assertEqual(self.v({'off1': 0.60, 'off2': 0.63, 'on1': 0.55, 'on2': 0.55}), 'INVALID')   # spread
+        # effect inside 2 x spread -> NO_EFFECT, not LEVER
+        self.assertEqual(self.v({'off1': 0.60, 'off2': 0.615, 'on1': 0.59, 'on2': 0.59}), 'NO_EFFECT')
+        self.assertEqual(self.v({'off1': 0.60, 'off2': 0.602, 'on1': 0.55, 'on2': 0.552}, invalid=['on1']), 'INVALID')
+
+    def test_read_back_required(self):
+        with tempfile.TemporaryDirectory() as t:
+            ok = Path(t) / 'on.txt'
+            ok.write_text('Wom1TaCoreMaskSent ' + struct.pack('<8I', 1, 0x02000000, 0, 0xfe, 0, 0xfe, 0, 9).hex() + '\n')
+            off = Path(t) / 'off.txt'
+            off.write_text('Wom1GpuPerf 00\n')
+            sums = {'off1': 0.60, 'off2': 0.602, 'on1': 0.55, 'on2': 0.552}
+            good = {'off1': str(off), 'off2': str(off), 'on1': str(ok), 'on2': str(ok)}
+            self.assertEqual(self.v(sums, tacm=good), 'LEVER')
+            bad = dict(good, on2=str(off))
+            self.assertEqual(self.v(sums, tacm=bad), 'INVALID')
+
+
+class RealTrace(unittest.TestCase):
+    LOG = Path('/Volumes/pwdev/public_windows/.local/experiments/EXP3007-k48/evidence/gate/gm-gm3007p1/gm3007p1-umd.log')
+
+    @unittest.skipUnless(LOG.exists(), 'EXP3007 trace not present')
+    def test_standing_trace_gives_r5_r7(self):
+        import sys
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import agx_c4_verdict as cv
+        r = cv.arm_ta(str(self.LOG))
+        self.assertEqual(r['signature'], 'CRCRCRCR')
+        self.assertAlmostEqual(r['ta'][2], 0.191, delta=0.01)
+        self.assertAlmostEqual(r['r7'], 0.186, delta=0.01)
