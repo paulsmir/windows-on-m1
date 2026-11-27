@@ -84,6 +84,17 @@ class Decode(unittest.TestCase):
         self.assertIn(("C4", "CL"), a["stable"])
         self.assertIn(0x7702, a["stable"][("C4", "CL")])
 
+    def test_check_predicates(self):
+        # positive: 34 frames, every TA/3D item with a Start/Finalize microsequence, no low SUBs
+        out = io.StringIO()
+        self.assertTrue(w.check(w.analyse(*w.read(capture(frames=34))), out))
+        self.assertIn("WIC_CHECK render_microseq R5 3D frames 34", out.getvalue())
+        # negative: no microsequence (the EXP2987 shape), too few frames
+        out = io.StringIO()
+        self.assertFalse(w.check(w.analyse(*w.read(capture(frames=34, with_ms=False))), out))
+        self.assertIn("WIC_CHECK render_microseq R7 TA frames 0 (need >= 32) FAIL", out.getvalue())
+        self.assertFalse(w.check(w.analyse(*w.read(capture(frames=3))), io.StringIO()))
+
     def test_v15_message_fields(self):
         m = w.decode_msg_v15(msg(0xffffffa0c0510000, 1, 15, 0x1234))
         self.assertEqual((m["cq"], m["pipe"], m["queue"], m["seq"]), (0xffffffa0c0510000, 1, 15, 0x1234))
