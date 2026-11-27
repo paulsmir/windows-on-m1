@@ -34,10 +34,12 @@ Rule (architect, approved 2026-11-27; fixed before the run):
 """
 import argparse
 import collections
+import os
 import struct
 import sys
 
-import agx_k48_gate as g
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # kits run tools with python3 -I (no script dir on sys.path)
+import agx_k48_gate as g  # noqa: E402
 
 SLOT = {"records": 2, "ids": 3, "leaves": 4, "leafctr": 5, "flags": 6}
 PARAM_WORDS = 6
