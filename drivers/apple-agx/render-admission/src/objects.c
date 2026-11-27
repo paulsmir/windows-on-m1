@@ -122,3 +122,8 @@ int AdmissionObjectsDestroyContext(ADMISSION_OBJECT_CONTEXT *Context) {
   --device->ContextCount;
   return 1;
 }
+
+int AdmissionObjectsG3ContextAllowed(unsigned int Flags) {
+  return (Flags & (ADMISSION_CONTEXT_VIRTUAL_ADDRESSING |
+                   ADMISSION_CONTEXT_SYSTEM | ADMISSION_CONTEXT_GDI)) != 0u;
+}
