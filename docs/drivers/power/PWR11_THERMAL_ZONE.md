@@ -1998,3 +1998,76 @@ The CONTROL field layout comes from m1n1's generic ASC register map, not J313. G
 ### PORTABILITY
 - The ASC mailbox interrupt order (index 3 = recv-not-empty) is generic to Apple ASC mailboxes.
 - AIC 403 and GSIV 962 are J313 values. They live in m1n1's reviewed table and in the Mu generator's per-SoC data. The driver takes whatever Interrupt resource it is given.
+
+## EXP2995 zone controller: the FULL3 step, steady state, cost/benefit (offline, architect questions 2026-11-27)
+
+Source: `.local/experiments/EXP2995-lev-cpub/evidence/lev/typeperf.csv`.
+- 1 s samples, local time = UTC+1 (`utcoffset.txt` 60; PDH header -60).
+- Columns: TZCP High Precision Temperature (tenths of K) and TZCP % Passive Limit.
+- TZCP in TZ1003 (J313AppleSmcThermal.asl.inc): `_PSV` 3832 (110.05 °C), `_TC1` 1, `_TC2` 1, `_TSP` 10 (1 s), `_DSM` minimum throttle 50.
+- Microsoft (design guide, "Thermal throttling algorithm"): `DP[%] = _TC1 × (Tn − Tn−1) + _TC2 × (Tn − Tt)`, `Pn = max(Pn−1 − DP, MTL)`. It is evaluated from `_PSV` on, every `_TSP`, until the limit is back at 100 %.
+
+### 1. The 18-point FULL3 step is the control law, not a sampling artefact
+Model: the passive limit logged at second n uses the temperature logged at n−1, i.e. one sample of lag between the counter's temperature and the limit computation. Temperatures are taken in whole kelvin.
+
+| UTC | T logged (K) | evaluated T (n−1) | slope term TC1·ΔT | error term TC2·(T−Tt) | predicted limit | logged limit |
+|---|---|---|---|---|---|---|
+| 06:10:10 | 385.7 | 377.9 | — | below the trip | 100 | 100 |
+| 06:10:11 | 388.3 | 385.7 | +7.8 | +2.5 | 100 − 10.3 = 89.7 | 90 |
+| 06:10:12 | 378.2 | 388.3 | +2.6 | +5.1 | 89.7 − 7.7 = 82.0 | 82 |
+| 06:10:13 | 378.0 | 378.2 | −10.1 | −5.0 | 82 + 15.1 = 97.1 | 97 |
+| 06:10:14 | … | 378.0 | −0.2 | −5.2 | 100 (clamp) | 100 |
+
+- Every engaged sample in the run (610): mean |error| 1.5 points; 469 of 610 within 2 points. Without the lag (lag 0) the mean is 2.1, so the lag is real.
+- The larger residuals (max 12.6) are where the 1 s logger and the zone's own 1 s poll fall out of phase. The FULL3 event itself fits within 0.3 points.
+- So the law gave 10.3 + 7.7 = 18 points in two evaluations. The 15-point / 2 s bound is tighter than the law whenever (ΔT + T − Tt) summed over two consecutive evaluations exceeds 15 K. At 06:10:11/12 it was 10.3 + 7.7.
+- Units: the guide says temperatures are in tenths of a kelvin. The measured behaviour is whole kelvin: a 7.7 K drive gave 7.7 points; tenths would have given 77. The guide's own worked example also uses whole kelvin ("325 K").
+- The guide gives no recommended `_TC1`/`_TC2`/`_TSP` values, no tuning procedure and no stability statement. Only the qualitative effect of each constant is given. Everything below is our own analysis.
+
+**Controller terms.** The law is a velocity-form PI controller on the zone temperature:
+- `_TC1` is the proportional gain on temperature change (% per K);
+- `_TC2` is the integral gain per sample (% per K per `_TSP`);
+- one sample of lag;
+- clamped at [MTL, 100].
+
+**Plant gain (hypothesis: closed-loop regression, confounded by the controller itself).** dT(n) on dP(n−1) over consecutive engaged samples:
+- all8: 0.27 K/%;
+- P-only: 0.25 K/%;
+- GM FULL3: 0.28 K/%.
+
+With a ≈ TC2·G ≈ 0.25 per sample, the discrete loop `x(n) = x(n−1) − a·x(n−2)` is stable for a < 1 and non-oscillatory for a ≤ 0.25. TC1·G ≈ 0.25 < 1. The data agree:
+- CPU blocks: one return to 100 followed by re-engagement within 3 s per block (all8: 263 engaged samples; P-only: 251).
+- GM FULL3: 9 such re-entries in 58 engaged samples. That is not loop instability. TZCP `_PSL` holds only the P cores, while the FULL3 heat comes from the GPU in sub-second bursts (10 K within 1 s) that a 1 s, CPU-only actuator cannot follow.
+
+**Proposal for future runs (no build).**
+- Keep `_TC1` 1, `_TC2` 1, `_TSP` 10 for TZCP. They are integers, so 1 is the smallest non-zero gain, and the CPU loop already sits at the damped boundary.
+- Replace the fixed-slope predicate 6 with predicates in the controller's own terms:
+  - **(a) law conformance:** |PL(n) − clamp(PL(n−1) − TC1·(T(n−1) − T(n−2)) − TC2·(T(n−1) − Tt), MTL, 100)| ≤ 3 points, for at least 95 % of engaged samples (the residual budget covers logger/poll phase);
+  - **(b) per-step bound:** derived per run as TC1·max|ΔT| + TC2·max(T − Tt) over the evaluated samples, instead of a constant;
+  - **(c) stability under steady CPU load:**
+    - re-entries ≤ 1 per 100 engaged samples;
+    - mean evaluated T over the last 300 s within ±0.5 K of `_PSV` while the limit is below 100;
+    - a = TC2·Ĝ ≤ 0.5, with Ĝ from the regression above.
+- GM peaks are not a TZCP controller property. Bounding GPU heat needs a zone whose `_PSL` includes the GPU (AGX), or the firmware GPU limit (`gpu-sochot-temp` 111 / `gpu-fast-die0` 94, from the outcome (d) follow-up). Not a constant change.
+
+### 2. Steady state: the zone holds 110, not 113
+Per block (typeperf; engaged = TZCP limit < 100):
+
+| block | TCMz mean | p95 | max | s engaged | T while engaged (mean) | last 300 s: T mean / limit mean |
+|---|---|---|---|---|---|---|
+| GM FULL2 | 102.1 | 110.2 | 112.9 | 17 | 107.9 | — |
+| GM FULL3 | 106.0 | 114.1 | 118.2 | 58 | 109.4 | — |
+| CPU all8 | 105.8 | 111.5 | 112.5 | 263 | **110.0** | 109.8 / 93.0 |
+| CPU P-only | 104.8 | 111.0 | 113.1 | 251 | **110.1** | 109.9 / 94.9 |
+
+- The integral term removes any steady-state offset: under sustained CPU load the mean sits at `_PSV` (110.0/110.1).
+- 112.9 is the peak of a ±1.5 K ripple (p95 111.5), not an offset. In GM the zone does not hold, for the actuator reason above.
+- all8 logged 449 samples in 607 s: typeperf was starved too.
+
+**Cost/benefit line for the owner:**
+- **8-thread CPU load:** zones on cost 1.5 % throughput. In return the peak drops by 4.4 K (117.3 → 112.9 °C), Tp4z time above 110 drops by about half (85 → 48 s), and the mean is regulated to 110.0 °C.
+- **P-only load:** 1.5 % with no measurable peak benefit against EXP2981 (max 113.1 vs 113.2; time above 110: 173 vs 154 s). This compares two boots, so it is a weak comparison.
+- **GPU (GravityMark):** no cost (score 1.003×) and no control. The third FULL still peaks at 118.2 °C, because TZCP does not throttle the GPU.
+
+### 3. Decision rule
+Unchanged: the macOS twin rule as written in `tools/macos_cpuload/run-twin.sh`.
