@@ -127,6 +127,27 @@ class Ladder(unittest.TestCase):
         self.assertEqual(self.classify((60.0, 4, 0.90), (8.0, 4, 1.0))[1].get('ladder_invalid'), True)
 
 
+class Sweep(unittest.TestCase):
+    """v2.2: per-group launch cost difference x GM group count; thresholds fixed before the run."""
+    def verdict(self, ours_ns, apple_ns, r2=0.99, points=4):
+        o = {'_sweep': {'points': points, 'per_group_ns': ours_ns, 'intercept': 5.0, 'r2': r2}}
+        a = {'_sweep': {'points': 4, 'per_group_ns': apple_ns, 'intercept': 5.0, 'r2': 0.99}}
+        return j.sweep_verdict(o, a)
+
+    def test_thresholds(self):
+        self.assertEqual(self.verdict(12.0, 2.0)[0], 'LAUNCH_FORM_OWNS')     # 10 ns x 57000 = 0.57 ms
+        self.assertEqual(self.verdict(3.0, 2.0)[0], 'LAUNCH_FORM_NOT')       # 0.057 ms
+        self.assertEqual(self.verdict(6.0, 2.0)[0], 'LAUNCH_FORM_PART')      # 0.228 ms
+        self.assertEqual(self.verdict(12.0, 2.0, r2=0.8)[0], 'SWEEP_INVALID')
+        self.assertEqual(self.verdict(12.0, 2.0, points=2)[0], 'SWEEP_INVALID')
+
+    def test_parse(self):
+        p = write("JFLOOR_SWEEP points 4 per_group_ns 1.341 intercept_us 4.80 r2 0.9960 threads 1048576\n"
+                  "AGX_D3D12_JFLOOR: PASS shapes_complete=15/15\n")
+        d = j.load(p)[0]
+        self.assertAlmostEqual(d['_sweep']['per_group_ns'], 1.341)
+
+
 class Wiring(unittest.TestCase):
     def test_probe_step_and_metal_format(self):
         probe = (ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe.c').read_text(errors='replace')
@@ -165,6 +186,17 @@ class Wiring(unittest.TestCase):
         self.assertIn('const double want = 1.5 * pass_us / filler_us + 2.0;', h)
         self.assertIn('for (UINT j = 0; j < fillers && SUCCEEDED(hr); ++j)', h)
         self.assertLess(h.index('pass_us = 1e6'), h.index('hr = q3_completions(device, 0, rec);'))
+        # v2.2 group sweep on both sides: whole SIMD groups, same thread count, same fit line
+        for k in j.SWEEP_SHAPES:
+            self.assertIn(f'"{k}"', h)
+            self.assertIn(f'"{k}"', metal)
+        self.assertIn('{1024u, 256u, 64u, 32u}', h)
+        self.assertIn('{1024u, 256u, 64u, 32u}', metal)
+        self.assertIn('#define JFLOOR_SWEEP_THREADS 1048576u', h)
+        self.assertIn('#define SWEEP_THREADS 1048576u', metal)
+        sw = 'JFLOOR_SWEEP points %u per_group_ns %.3f intercept_us %.2f r2 %.4f threads %u'
+        self.assertIn(sw, h)
+        self.assertIn(sw, metal)
         self.assertIn('const unsigned N = quick ? 8u : 64u;', metal)
 
 

@@ -25,6 +25,13 @@ v2 (2026-11-27): the render span is stale in the D3D12 firmware stamps, so when 
 line (render ladder L1K..L8K, intercept of period(m) = the fixed per-render-job cost) the render floor is
 ours_intercept - apple_intercept and replaces the R1 span excess in the FIRMWARE_JOB rule. A ladder with fewer than
 two valid rungs or r2 < 0.98 is not used (printed as LADDER_INVALID).
+v2.2 group sweep (rule fixed 2026-11-27 before either run): GS1024/GS256/GS64/GS32, 1M threads, trivial work;
+JFLOOR_SWEEP per_group_ns = slope of compute span vs group count. explained_ms = (ours - Apple) per_group_ns x
+GM_GROUPS_PER_FRAME (>= 57000: 55107 direct groups in the EXP2310 frame census + k48's 1748 indirect; a lower bound).
+  LAUNCH_FORM_OWNS   explained >= 0.5 ms: the per-group launch form owns the ~1 ms compute residual
+  LAUNCH_FORM_NOT    explained < 0.1 ms: it does not; the residual is per-thread after all
+  LAUNCH_FORM_PART   in between
+  SWEEP_INVALID      fewer than 3 points or r2 < 0.95 on either side
 Usage: agx_jfloor_compare.py OURS.txt METAL.txt [--pair OURS2.txt]
 """
 import argparse
@@ -33,10 +40,13 @@ import sys
 
 SHAPES = ('D1', 'D2N', 'D2B', 'R1', 'R1B', 'EI', 'EIB')
 LADDER_SHAPES = ('L1K', 'L2K', 'L4K', 'L8K')
+SWEEP_SHAPES = ('GS1024', 'GS256', 'GS64', 'GS32')
+GM_GROUPS_PER_FRAME = 57000
 T_US = 20.0
 LINE = re.compile(r'^JFLOOR_SHAPE (\S+) n (\d+) period_us (\S+) p10 (\S+) p90 (\S+) span_us (\S+) gap_us (\S+) '
                   r'ta_us (\S+) pre_us (\S+) submit_us (\S+) lost (\d+)(.*)$')
 LADDER = re.compile(r'^JFLOOR_LADDER rungs (\d+) intercept_us (\S+) slope_us_per_kinst (\S+) r2 (\S+)')
+SWEEP = re.compile(r'^JFLOOR_SWEEP points (\d+) per_group_ns (\S+) intercept_us (\S+) r2 (\S+)')
 
 
 def load(path):
@@ -52,6 +62,10 @@ def load(path):
                                'gap': float(m.group(7)), 'ta': float(m.group(8)), 'pre': float(m.group(9)),
                                'submit': float(m.group(10)), 'lost': int(m.group(11)),
                                'bound': 'SUBMIT_BOUND' in m.group(12)}
+        elif SWEEP.match(line):
+            m = SWEEP.match(line)
+            out['_sweep'] = {'points': int(m.group(1)), 'per_group_ns': float(m.group(2)), 'intercept': float(m.group(3)),
+                             'r2': float(m.group(4))}
         elif LADDER.match(line):
             m = LADDER.match(line)
             ladder = {'rungs': int(m.group(1)), 'intercept': float(m.group(2)), 'slope': float(m.group(3)),
@@ -61,6 +75,17 @@ def load(path):
     if ladder is not None:
         out['_ladder'] = ladder
     return out, status
+
+
+def sweep_verdict(ours, apple):
+    """-> (verdict, delta_ns_per_group, explained_ms)"""
+    so, sa = ours.get('_sweep'), apple.get('_sweep')
+    if not so or not sa or so['points'] < 3 or sa['points'] < 3 or so['r2'] < 0.95 or sa['r2'] < 0.95:
+        return 'SWEEP_INVALID', None, None
+    delta = so['per_group_ns'] - sa['per_group_ns']
+    ms = delta * GM_GROUPS_PER_FRAME / 1e6
+    v = 'LAUNCH_FORM_OWNS' if ms >= 0.5 else 'LAUNCH_FORM_NOT' if ms < 0.1 else 'LAUNCH_FORM_PART'
+    return v, delta, ms
 
 
 def ladder_ok(d):
@@ -123,7 +148,7 @@ def classify(ours, apple, pair=None):
 
 def report(ours, apple, pair, out=sys.stdout):
     print('shape   ours_span  apple_span  excess   ours_period  apple_period  excess', file=out)
-    for s in SHAPES + LADDER_SHAPES:
+    for s in SHAPES + LADDER_SHAPES + SWEEP_SHAPES:
         if s not in ours or s not in apple:
             continue
         o, a = ours[s], apple[s]
@@ -141,6 +166,10 @@ def report(ours, apple, pair, out=sys.stdout):
     elif d.get('ladder_invalid'):
         print('LADDER_INVALID (fewer than 2 valid rungs, r2 < 0.98 or one side missing): render floor from R1 span',
               file=out)
+    if '_sweep' in ours or '_sweep' in apple:
+        sv, sd, sm = sweep_verdict(ours, apple)
+        print(f"GROUP_SWEEP_VERDICT {sv}" + (f" ours-apple {sd:+.3f} ns/group x {GM_GROUPS_PER_FRAME} groups/frame = "
+                                             f"{sm:+.3f} ms" if sd is not None else ""), file=out)
     if 'pair_delta' in d:
         print('pair_span_delta_us ' + ' '.join(f'{k}={v:+.2f}' for k, v in d['pair_delta'].items()), file=out)
     print(f'JFLOOR_VERDICT {verdict} (T={T_US:.0f} us; * = SUBMIT_BOUND)', file=out)

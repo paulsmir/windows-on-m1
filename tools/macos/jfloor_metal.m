@@ -36,6 +36,7 @@
 
 static NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
   "kernel void floor1(device uint *o [[buffer(0)]], uint id [[thread_position_in_grid]]) { o[0] = id + 1u; }\n"
+  "kernel void sweep(device uint *o [[buffer(0)]], uint id [[thread_position_in_grid]]) { o[id & 16383u] = id + 1u; }\n"
   "struct P { uint R; float a; float b; };\n"
   "[[max_total_threads_per_threadgroup(1024)]] kernel void filler(device uint *o [[buffer(0)]], constant P &p [[buffer(1)]],\n"
   "  uint id [[thread_position_in_grid]]) {\n"
@@ -48,10 +49,16 @@ static NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
   "vertex O vs(V v [[stage_in]]) { O o; o.pos = float4(v.pos, 0.0, 1.0); o.col = v.col; return o; }\n"
   "fragment float4 ps(O i [[stage_in]]) { return i.col; }\n";
 
-#define SHAPES 11
+#define SHAPES 15
 #define LADDER0 7
-static const char *names[SHAPES] = {"D1", "D2N", "D2B", "R1", "R1B", "EI", "EIB", "L1K", "L2K", "L4K", "L8K"};
-static const unsigned ladder[SHAPES - LADDER0] = {1024u, 2048u, 4096u, 8192u};
+#define LADDER_N 4
+#define SWEEP0 11
+#define SWEEP_N 4
+#define SWEEP_THREADS 1048576u
+static const char *names[SHAPES] = {"D1", "D2N", "D2B", "R1", "R1B", "EI", "EIB", "L1K", "L2K", "L4K", "L8K",
+                                    "GS1024", "GS256", "GS64", "GS32"};
+static const unsigned ladder[LADDER_N] = {1024u, 2048u, 4096u, 8192u};
+static const unsigned sweep_local[SWEEP_N] = {1024u, 256u, 64u, 32u};
 
 static int cmpd(const void *a, const void *b) {
   double x = *(const double *)a, y = *(const double *)b;
@@ -74,6 +81,7 @@ int main(void) { @autoreleasepool {
   id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
   if (!lib) { printf("METAL_JFLOOR: FAIL compile %s\n", err.localizedDescription.UTF8String); return 1; }
   id<MTLComputePipelineState> k1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"floor1"] error:&err];
+  id<MTLComputePipelineState> ks = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"sweep"] error:&err];
   id<MTLComputePipelineState> kf = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"filler"] error:&err];
   MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
   MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
@@ -87,7 +95,7 @@ int main(void) { @autoreleasepool {
   rd.colorAttachments[0].sourceRGBBlendFactor = rd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
   rd.colorAttachments[0].destinationRGBBlendFactor = rd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
   id<MTLRenderPipelineState> ap = [dev newRenderPipelineStateWithDescriptor:rd error:&err];
-  if (!k1 || !kf || !rp || !ap) { printf("METAL_JFLOOR: FAIL pipeline %s\n", err.localizedDescription.UTF8String); return 1; }
+  if (!k1 || !ks || !kf || !rp || !ap) { printf("METAL_JFLOOR: FAIL pipeline %s\n", err.localizedDescription.UTF8String); return 1; }
   id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:256];
   id<MTLBuffer> uav = [dev newBufferWithLength:65536 options:MTLResourceStorageModePrivate];
   id<MTLBuffer> fout = [dev newBufferWithLength:(56u * 1024u * 4u) options:MTLResourceStorageModePrivate];
@@ -108,11 +116,17 @@ int main(void) { @autoreleasepool {
     [c dispatchThreadgroups:MTLSizeMake(56, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
     [c endEncoding]; [cb commit]; return cb; };
   unsigned complete = 0;
-  double rung_period[SHAPES - LADDER0] = {-1, -1, -1, -1}, r1_period = -1;
+  double rung_period[LADDER_N] = {-1, -1, -1, -1}, r1_period = -1, sweep_span[SWEEP_N] = {-1, -1, -1, -1};
   for (int s = 0; s < SHAPES; ++s) {
     id<MTLCommandBuffer> (^encode)(void) = ^{
         id<MTLCommandBuffer> cb = [q commandBuffer];
-        if (s <= 2) {
+        if (s >= SWEEP0) {
+          id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+          const unsigned l = sweep_local[s - SWEEP0];
+          [c setComputePipelineState:ks]; [c setBuffer:uav offset:0 atIndex:0];
+          [c dispatchThreadgroups:MTLSizeMake(SWEEP_THREADS / l, 1, 1) threadsPerThreadgroup:MTLSizeMake(l, 1, 1)];
+          [c endEncoding];
+        } else if (s <= 2) {
           id<MTLComputeCommandEncoder> c = s == 0 ? [cb computeCommandEncoder]
                                                   : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
           [c setComputePipelineState:k1]; [c setBuffer:uav offset:0 atIndex:0];
@@ -175,7 +189,8 @@ int main(void) { @autoreleasepool {
            "submit_us %.2f lost %u%s\n", names[s], n, period[0], period[1], period[2], span[0], gap[0], submit_us, bad,
            period[0] >= 0.0 && period[0] <= submit_us ? " SUBMIT_BOUND" : "");
     if (s == 3) r1_period = period[0];
-    if (s >= LADDER0) rung_period[s - LADDER0] = period[0];
+    if (s >= LADDER0 && s < SWEEP0) rung_period[s - LADDER0] = period[0];
+    if (s >= SWEEP0) sweep_span[s - SWEEP0] = span[0];
     if (n + 2u >= N && !bad) ++complete;
     if (inflight[0]) [inflight[0] waitUntilCompleted];
     if (inflight[1]) [inflight[1] waitUntilCompleted];
@@ -183,7 +198,7 @@ int main(void) { @autoreleasepool {
   {
     double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, a = -1, b = -1, r2 = -1;
     unsigned v = 0;
-    for (int r = 0; r < SHAPES - LADDER0; ++r) {
+    for (int r = 0; r < LADDER_N; ++r) {
       const double x = ladder[r] / 1000.0, y = rung_period[r];
       if (y <= 0 || r1_period <= 0 || y <= 2.0 * r1_period) continue;
       sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; ++v;
@@ -194,6 +209,21 @@ int main(void) { @autoreleasepool {
       r2 = vy > 0 ? (v * sxy - sx * sy) * (v * sxy - sx * sy) / ((v * sxx - sx * sx) * vy) : 1.0;
     }
     printf("JFLOOR_LADDER rungs %u intercept_us %.2f slope_us_per_kinst %.3f r2 %.4f r1_period_us %.2f\n", v, a, b, r2, r1_period);
+  }
+  {
+    double sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, a = -1, b = -1, r2 = -1;
+    unsigned v = 0;
+    for (int g = 0; g < SWEEP_N; ++g) {
+      const double x = (double)(SWEEP_THREADS / sweep_local[g]), y = sweep_span[g];
+      if (y <= 0) continue;
+      sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; ++v;
+    }
+    if (v >= 2 && v * sxx - sx * sx > 0) {
+      const double vy = v * syy - sy * sy;
+      b = (v * sxy - sx * sy) / (v * sxx - sx * sx); a = (sy - b * sx) / v;
+      r2 = vy > 0 ? (v * sxy - sx * sy) * (v * sxy - sx * sy) / ((v * sxx - sx * sx) * vy) : 1.0;
+    }
+    printf("JFLOOR_SWEEP points %u per_group_ns %.3f intercept_us %.2f r2 %.4f threads %u\n", v, b * 1000.0, a, r2, SWEEP_THREADS);
   }
   printf("METAL_JFLOOR: %s shapes_complete=%u/%d\n", complete == SHAPES ? "PASS" : "FAIL", complete, SHAPES);
   return complete == SHAPES ? 0 : 1;
