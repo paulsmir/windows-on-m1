@@ -867,6 +867,16 @@ def zone_gate_main(argv):
     if not blocks:
         print("ZONE_GATE FAIL no --block given")
         return 1
+    for b in blocks:
+        ok = len(b) == 4 and b[1] in ("cpu", "gm")
+        for x in b[2:4] if ok else ():
+            try:
+                datetime.datetime.strptime(x, "%H:%M:%S")
+            except ValueError:
+                ok = False
+        if not ok:
+            print(f"ZONE_GATE FAIL bad --block {' '.join(b)}: expected NAME cpu|gm HH:MM:SS HH:MM:SS (UTC clock time, not epoch)")
+            return 1
     bad = 0
     for name, kind, a, z in blocks:
         day = data[0][0].date() if data else datetime.date.today()

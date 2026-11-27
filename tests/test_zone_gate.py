@@ -49,6 +49,11 @@ class Exp2995Replay(unittest.TestCase):
         self.assertIn("ZONE_NOTE gm3 (a) not observable from a 1 s logger: 9 of 80", out)
         self.assertIn("max_step=16 step_bound=20.0", out)  # the FULL3 06:10:10-12 steps stay inside (b)
 
+    def test_bad_block_time_is_a_usage_fail(self):
+        rc, out = run([("all8", "cpu", "1795768000", "1795768600")])
+        self.assertEqual(rc, 1)
+        self.assertIn("expected NAME cpu|gm HH:MM:SS HH:MM:SS", out)
+
     def test_lag1_only_would_fail(self):
         # without the phase tolerance the same law fits all8 on 77.3 % only: why (a) accepts either phase
         _, out = run([BLOCKS[3]])
