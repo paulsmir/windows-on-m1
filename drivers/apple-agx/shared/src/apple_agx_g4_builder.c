@@ -450,26 +450,21 @@ APPLE_AGX_BOOL AppleAgxG4PatchRenderScalars(
     g4_put64(work + 0x6b8u, st->CompBase);          /* s_partial_comp */
     g4_put64(work + 0x768u, Render->IspZlsPixels);  /* JP3 isp_zls_pixels */
   }
-  /* B19 conformance set (apple_agx_g4_submit.h APPLE_AGX_G4_RENDER_CONF_*): each flag replaces one template value
-   * by Asahi's for this G13 / V13_5 layout; without the flags the template bytes stay as they are. */
-  if (Render->Flags & APPLE_AGX_G4_RENDER_CONF_TPC_SIZE) {
-    const APPLE_AGX_U64 tpc = AppleAgxG4TpcBytes(Render);
-    if (!tpc) return APPLE_AGX_FALSE;
-    g4_put64(ta + 0x46cu, tpc);                    /* RunVertex tpc_size (m1n1 "tvb_size") */
-  }
-  if (Render->Flags & APPLE_AGX_G4_RENDER_CONF_VTX_UNK_F0)
-    g4_put64(ta + 0x130u, 0x1cu);                  /* JP1 unk_f0: 0x1c + align(meta1_blocks, 4), one cluster */
-  if (Render->Flags & APPLE_AGX_G4_RENDER_CONF_UNK_290) {
+  /* B19 defaults (architect 2026-11-27, EXP3021 C2/C3/C5/C6 NO_REGRESSION, KEEP on parity): four fields take Asahi's
+   * value for this G13 / V13_5 layout instead of the EXP208 template's (WIC field diff, investigation/analysis/
+   * WIC-FIELDDIFF-render-15.7.8-vs-13.5.md). Each refusal fails the render closed. */
+  {
+    const APPLE_AGX_U64 tpc = AppleAgxG4TpcBytes(Render);   /* C2: queue/render.rs tpc_size, one cluster */
     int known = 0;
-    const APPLE_AGX_U64 unk290 = AppleAgxG4Unk290(13u, &known);   /* this layout is G13 */
-    if (!known) return APPLE_AGX_FALSE;
-    g4_put64(work + 0x658u, unk290);               /* JP3 unk_290 (template: the G14 0x4040404) */
-  }
-  if (Render->Flags & APPLE_AGX_G4_RENDER_CONF_AUX_FB) {
-    g4_put32(work + 0xb8u, Render->WidthPx);       /* JP1 aux_fb width */
-    g4_put32(work + 0xbcu, Render->HeightPx);      /* JP1 aux_fb height */
-    g4_put32(work + 0x6e0u, Render->WidthPx);      /* JP3 aux_fb width */
-    g4_put32(work + 0x6e4u, Render->HeightPx);     /* JP3 aux_fb height */
+    const APPLE_AGX_U64 unk290 = AppleAgxG4Unk290(13u, &known);   /* C5: this layout is G13 */
+    if (!tpc || !known) return APPLE_AGX_FALSE;
+    g4_put64(ta + 0x46cu, tpc);                    /* RunVertex tpc_size (m1n1 "tvb_size"; template 0x4000) */
+    g4_put64(ta + 0x130u, 0x1cu);                  /* C3 JP1 unk_f0: 0x1c + align(meta1_blocks, 4), one cluster (template 0x20) */
+    g4_put64(work + 0x658u, unk290);               /* C5 JP3 unk_290 (template: the G14 0x4040404) */
+    g4_put32(work + 0xb8u, Render->WidthPx);       /* C6 JP1 aux_fb width (template 16) */
+    g4_put32(work + 0xbcu, Render->HeightPx);      /* C6 JP1 aux_fb height */
+    g4_put32(work + 0x6e0u, Render->WidthPx);      /* C6 JP3 aux_fb width */
+    g4_put32(work + 0x6e4u, Render->HeightPx);     /* C6 JP3 aux_fb height */
   }
   return APPLE_AGX_TRUE;
 }

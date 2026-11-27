@@ -1,7 +1,6 @@
 /* Host boundaries, with the production batch finish/retirement and parser.
  * No external Mesa implementation is copied into this replay. */
 #include "apple_agx_g4_submit.h"
-#include "agx_win32_conformance.h" /* B19: the batch body ORs the process conformance selection */
 #include "agx_win32_gpuva.h"
 #include <assert.h>
 #include <stdbool.h>

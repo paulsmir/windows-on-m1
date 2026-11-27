@@ -1,11 +1,10 @@
 """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-C4 (architect 2026-11-27; the B8 lever of B6L ported alone onto the standing-candidate lineage): REG_DWORD
-Wom1TaCoreMask = 1 puts the present-core mask from the GPU ID registers (Asahi core_masks_packed = raw CORE_MASK_0/1)
-in the TA work item instead of the template's all-ones, never a constant; absent = template words, no new registry
-write. The mask must pass the topology check, the template words must be the captured all-ones form (or the same
-mask) before anything is written, a refusal keeps the template and the job, it is applied per job between the arena
-retarget and StageJob, and the words actually written are read back from the TA object and exported
-(Wom1TaCoreMaskSent - never under the switch's own name, which would overwrite the switch - {1, receipt, refusal, packed0, packed1, sent0, sent1, jobs}) only when the switch is present.
+C4 default (architect 2026-11-27 after EXP3016-3019 NO_EFFECT, KEEP on parity / portability): every TA work item carries
+the present-core mask from the GPU ID registers (Asahi core_masks_packed = raw CORE_MASK_0/1) instead of the template's
+all-ones, never a constant, with no registry switch and no read-back export. The mask must pass the topology check
+(G13, one cluster: a G14 / G14X part is refused and keeps the template), the template words must be the captured
+all-ones form (or the same mask) before anything is written, a refusal keeps the template and the job, and it is
+applied per job between the arena retarget and StageJob. The receipt bits ride in Wom1GpuPerf.
 """
 from pathlib import Path
 import re
@@ -53,11 +52,12 @@ class C4CoreMask(unittest.TestCase):
         self.assertEqual(struct.unpack('<2I', image[ta + 0xa8:ta + 0xb0]), (0xffffffff, 0xffffffff))
         self.assertEqual(struct.unpack('<I', image[ta + 0x88:ta + 0x8c])[0], 0xa000)
 
-    def test_switch_exact_and_default_absent(self):
+    def test_default_on_without_switch(self):
         text = BACKEND.read_text()
-        self.assertIn('if (AdmissionPlatformDwordValue(Context, L"Wom1TaCoreMask", &on)) {\n      if (on == 1u)\n'
-                      '        runtime->TaCoreMask = 1u;', text)
-        for reset in ('runtime->TaCoreMask = 0u;', 'runtime->TaCoreMaskReceipt = 0u;', 'runtime->TaCoreMaskJobs = 0u;'):
+        self.assertNotIn('Wom1TaCoreMask', text)               # neither the switch nor the read-back export
+        self.assertNotIn('TaCoreMaskSent', text)
+        self.assertNotIn('runtime->TaCoreMask = ', text)
+        for reset in ('runtime->TaCoreMaskReceipt = 0u;', 'runtime->TaCoreMaskRefusal = 0u;'):
             self.assertIn(reset, text)
         self.assertIn('sample.Reserved |= runtime->TaCoreMaskReceipt;', text)
         perf = PERF.read_text()
@@ -73,7 +73,7 @@ class C4CoreMask(unittest.TestCase):
         for v in values:
             self.assertEqual(v & (v - 1), 0)
 
-    def test_applied_per_job_between_retarget_and_stage_with_read_back(self):
+    def test_applied_per_job_between_retarget_and_stage(self):
         text = BACKEND.read_text()
         build = text[text.index('if (!AdmissionBackendImageRetargetVmSlot(&runtime->Adapter->BackendImage,'):]
         self.assertLess(build.index('AdmissionTaCoreMaskApplyWindows(runtime);'),
@@ -81,23 +81,13 @@ class C4CoreMask(unittest.TestCase):
         apply = body(text, 'static VOID AdmissionTaCoreMaskApplyWindows(')
         self.assertIn('APPLE_AGX_EXP208_TA_WORK_OBJECT', apply)
         self.assertIn('AppleAgxTaCoreMaskApply(', apply)
-        self.assertIn('runtime->TaCoreMaskReady = FALSE;', apply)
-        self.assertLess(apply.index('AppleAgxTaCoreMaskApply('), apply.index('runtime->TaCoreMaskSent[k] = AppleAgxTaCoreMaskRd('))
+        self.assertIn('runtime->TaCoreMaskReady = FALSE;', apply)       # fail-safe: sticky refusal keeps the template
+        self.assertIn('if (runtime == NULL || !runtime->TaCoreMaskReady || runtime->Adapter == NULL)', apply)
         power = body(text, 'static unsigned char AdmissionFirmwarePowerOn(')
         self.assertLess(power.index('AppleAgxG13CoreTopology('), power.index('AppleAgxTaCoreMaskPacked('))
-        self.assertIn('runtime->TaCoreMask &&', power)
+        self.assertIn('if (runtime->Adapter != NULL &&\n      !runtime->TaCoreMaskReady && runtime->TaCoreMaskRefusal == 0u) {',
+                      power)
 
-    def test_read_back_export_only_with_the_switch(self):
-        text = BACKEND.read_text()
-        self.assertNotIn('RtlInitUnicodeString(&name, L"Wom1TaCoreMask");', text)   # the switch's own name
-        exp = body(text, 'static VOID AdmissionTaCoreMaskExportWindows(')
-        self.assertIn('(!runtime->TaCoreMask && !runtime->TaCoreMaskReceipt))\n    return;', exp)
-        self.assertIn('RtlInitUnicodeString(&name, L"Wom1TaCoreMaskSent");', exp)
-        for k, field in enumerate(('1u', 'TaCoreMaskReceipt', 'TaCoreMaskRefusal', 'TaCoreMaskPacked[0]',
-                                   'TaCoreMaskPacked[1]', 'TaCoreMaskSent[0]', 'TaCoreMaskSent[1]', 'TaCoreMaskJobs')):
-            self.assertRegex(exp, rf'tacm\[{k}\] = (runtime->)?{re.escape(field)};')
-        job = body(text, 'static VOID AdmissionJobTimingExportWindows(')
-        self.assertIn('AdmissionTaCoreMaskExportWindows(runtime, key);', job)
 
 class Decode(unittest.TestCase):
     def run_d(self, words, expect=0xfe):

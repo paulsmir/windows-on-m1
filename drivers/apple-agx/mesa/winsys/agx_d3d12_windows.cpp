@@ -14,7 +14,6 @@ extern "C" {
 #include "agx_win32_asahi_scene.h"
 #include "agx_win32_resolve_range.h" /* GPU-COLD-3 §9 (T) */
 #include "agx_win32_query_timestamp.h"
-#include "agx_win32_conformance.h"
 #include "agx_d3d12_windows.h"
 #include "../../d3d12/agx_d3d12_shared_open.h"
 #include "../../d3d12/agx_d3d12_queue_sync.h"
@@ -1887,14 +1886,6 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
   if (FAILED(hr)) {
     (void)AgxD3d12OwnerDestroy(owner);
     return hr;
-  }
-  /* B19 conformance set: which items this process selected (receipt only when one is set) */
-  {
-    const UINT conf = agx_win32_conformance_flags() >> AGX_WIN32_CONF_SHIFT;
-    if (conf) {
-      const UINT v[1] = {conf};
-      AdmissionUmdDiagnostic("measure-d3d12-conformance", S_OK, v, 1u);
-    }
   }
   *out = owner;
   return S_OK;

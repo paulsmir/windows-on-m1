@@ -61,7 +61,8 @@ static APPLE_AGX_G4_PARSE_RESULT validate_render(
 } while (0)
 #define AGX4_ADDRESS(value, write) AGX4_RANGE(value, 1u, write)
   memcpy(&render, data, sizeof(render));
-  if ((render.Flags & ~APPLE_AGX_G4_RENDER_FLAGS_ALLOWED) != 0u ||
+  if ((render.Flags & ~((1u << 0) | (1u << 1) | (1u << 2) |
+                        (1u << 18))) != 0u ||
       !render.WidthPx || !render.HeightPx ||
       render.WidthPx > 16384u || render.HeightPx > 16384u ||
       !render.Layers || render.Layers > 2048u ||

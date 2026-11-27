@@ -3,7 +3,7 @@
 
 #include "apple_agx_core_topology.h"
 
-/* B8 (B6 audit 2026-11-26, CM-3; default absent: REG_DWORD Wom1TaCoreMask = 1).
+/* B8 (B6 audit 2026-11-26, CM-3; the default since EXP3016-3019 C4 NO_EFFECT, KEEP on parity / portability).
  *
  * The TA work item (RunVertex) carries the GPU's present-core mask. Asahi
  * drm/asahi queue/render.rs passes gpu.core_masks_packed() there, and

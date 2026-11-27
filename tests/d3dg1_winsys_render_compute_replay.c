@@ -2,7 +2,6 @@
  * production batch finish, GPUVA submit and KMD parser. Host boundaries only;
  * no external Mesa implementation is copied into this replay. */
 #include "apple_agx_g4_submit.h"
-#include "agx_win32_conformance.h" /* B19: the batch body ORs the process conformance selection */
 #include "apple_agx_g13_compute_work.h"
 #include "agx_win32_gpuva.h"
 #include <assert.h>

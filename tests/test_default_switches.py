@@ -45,9 +45,8 @@ class DefaultSwitches(unittest.TestCase):
             self.assertIn(lever, kmd)
         for guard in ('if(runtime->FastDieReleaseCc) {', 'if(runtime->Hws3Off) {', 'if(runtime->PowerModel) {'):
             self.assertIn(guard, kmd)
-        # C4 / B8: absent = template words; only 1 applies
-        self.assertIn('if (AdmissionPlatformDwordValue(Context, L"Wom1TaCoreMask", &on)) {\n      if (on == 1u)', kmd)
-        self.assertIn('runtime->TaCoreMask = 0u;', kmd)
+        # C4 / B8 is a default since EXP3016-3019: no switch is read
+        self.assertNotIn('Wom1TaCoreMask', kmd)
         # the GP1 instrument stays default on (receipts only) and is stopped only by an explicit 0
         self.assertIn('AdmissionPlatformSwitchDisabled(Context, L"Wom1GpuPerfReceipt")', kmd)
 
