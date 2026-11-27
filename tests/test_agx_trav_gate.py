@@ -273,3 +273,12 @@ class LaunchPositions(unittest.TestCase):
         self.assertEqual([x["pos"] for x in launches[5:15]], [0, 1, 2, 3, 4] * 2)
         self.assertEqual({x["pos"] for x in launches[20:27]}, {None})
         self.assertEqual(t.positions.excluded, 7)
+
+
+class IsolatedRun(unittest.TestCase):
+    def test_runs_under_python_isolated_mode(self):
+        """kits call the tools with python3 -I, which does not put the script directory on sys.path; the first version
+        failed with ModuleNotFoundError: agx_k48_gate (found by the TRK49 kit self-check)"""
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/agx_trav_gate.py"), "/nonexistent.bin"],
+                           capture_output=True, text=True)
+        self.assertIn("TRAV_GATE_VERDICT INCONCLUSIVE", r.stdout, r.stderr)
