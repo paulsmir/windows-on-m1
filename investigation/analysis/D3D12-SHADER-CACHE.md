@@ -177,3 +177,24 @@ Recovery: the feature is off with the opt-out switch; the package rollback is th
 - U The 1.26 s graphics PSO (row 230 of the EXP3022 receipt list): a one-time init inside it or a real compile.
 - U D3DSCache read latency on the guest's ANS-direct disk (sets the warm-start floor in P3).
 - U macOS cache key composition and exact location (inferred from the captured directory layout only).
+
+## Architect review (plan row B22, 7b0a1ffb4): order, the address-fold question, security
+**Order of work** (behind the fold A/B package, C2 result handling and the K48MUT3 follow-up):
+1. A probe-only diagnostic build, run under its own experiment ID. It only accepts D3D12DDI_FEATURE_0021, keeps the callbacks, does one dummy Store and one Get, and writes receipts for:
+   - whether the 26100 runtime offers 0021 to us at all;
+   - what a Get on an absent key returns;
+   - which threads and which DDIs invoke the callbacks.
+   Nothing is compiled into the cache.
+2. Then the cache itself. Offline tests come first, on the 215-shader corpus: round trip, key sensitivity per field, corrupt value = miss, verify mode. After that, the GM-twice checkpoint.
+
+**Address fold and the static predicate (item 3).**
+- The fold decision and the fold rule version go into the compile-config struct from the start. The cached value is the binary the compile-twice rule kept, so a warm run pays nothing for compile-twice. (I)
+- Cold runs still pay it: first start after install, after a driver update (the build id changes the key), and after cache eviction or cleanup. Test and corpus compiles pay it too, because the cache is off for them.
+- So the cache removes the per-run cost but not the cold-start cost. The static device-address predicate stays worthwhile if it reproduces the kept set exactly. Without it, compile-twice remains correct and its cost moves to cold starts only. (I)
+
+**Security.** Cached values are executable GPU code, loaded from a per-user location on disk. Any value from another driver build, or tampered by another user or process, must fail closed: a miss followed by a compile, never execution. The design requires:
+- the header carries magic, format version, the full key digest (the build id included) and the payload length;
+- an integrity check over the header and payload that a writer cannot forge without the driver's secret. A plain CRC is not enough against tampering. The candidate is a keyed MAC, with the key derived per driver build and stored inside the signed driver binary. (U: whether a per-user secret is needed instead, for when another user can write into this user's D3DSCache.)
+- the decoded binary is checked structurally before use: sizes, offsets, register counts, push ranges and rodata bounds within the limits our compile path enforces. A value that passes the MAC but fails these checks is still a miss.
+- verify mode (recompile on a hit and compare) is on in every diagnostic run and in the first hardware checkpoint.
+- the cache is off whenever any diagnostic or compile-affecting switch is set outside the key.
