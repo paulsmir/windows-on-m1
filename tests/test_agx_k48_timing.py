@@ -33,6 +33,50 @@ class Jobs(unittest.TestCase):
         self.assertEqual(t.k48_times(jobs, [(100, K48), (200, NXT)], K48, C, 200, 300), [])
 
 
+class UmdClockMapping(unittest.TestCase):
+    """K48 audit 2026-11-27 (real EXP2310 b / EXP2315 c1 traces, 81791 / 76547 jobs VA-matched): the completion
+    record's submit QPC is the KMD DdiSubmitCommandVirtual time, 7-20 ms (p50 12.3 ms) after the UMD submit returns,
+    so it cannot be compared with the UMD-clock split replay QPC. The k48 job is the one UMD submit between the k48
+    replay and the next split replay (measure-umd-submit, aligned with the completions by order and command VA).
+    On the real traces with the replay receipts placed where the driver writes them, the first version picked other
+    jobs (n 1743, median 0.7038 ms) and this one exactly the k48 job (n 2362, median 0.7392 ms)."""
+    LAG = 12000   # KMD submit 12 ms after the UMD return (ticks of 1 us)
+
+    def frame(self):
+        # UMD: job A submitted [0, 10] by the k48 split (replay at 15); job K (k48) submitted [100, 110] by the next
+        # split (replay at 115); job N [200, 210]. KMD submit QPCs lag by LAG.
+        jobs = [dict(seq=1, va=0xa, sub=10 + self.LAG, cmp=20 + self.LAG, kind=C, exact=0.5),
+                dict(seq=2, va=0xb, sub=110 + self.LAG, cmp=130 + self.LAG, kind=C, exact=0.87),
+                dict(seq=3, va=0xc, sub=210 + self.LAG, cmp=230 + self.LAG, kind=C, exact=0.3)]
+        subs = [(0xa, 0, 10), (0xb, 100, 110), (0xc, 200, 210)]
+        return jobs, subs, [(15, K48), (115, NXT)]
+
+    def test_k48_is_the_submit_between_the_replays(self):
+        jobs, subs, rep = self.frame()
+        self.assertEqual(t.align(jobs, subs), 1.0)
+        self.assertEqual(t.k48_times_umd(jobs, subs, rep, K48, C), [(130 + self.LAG, 0.87)])
+
+    def test_first_version_misses_it_with_the_kmd_lag(self):
+        jobs, subs, rep = self.frame()
+        self.assertEqual(t.k48_times(jobs, rep, K48, C), [])     # RED form: KMD submits all lie after both replays
+
+    def test_two_submits_between_the_replays_are_refused(self):
+        jobs, subs, rep = self.frame()
+        self.assertEqual(t.k48_times_umd(jobs, subs, [(15, K48), (215, NXT)], K48, C), [])
+
+    def test_misaligned_streams_report_low_share(self):
+        jobs, subs, _ = self.frame()
+        self.assertLess(t.align(jobs, subs[1:] + [(0xd, 300, 310)]), 0.99)
+
+    def test_unusable_log_is_invalid_not_a_traceback(self):
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = t.main(["--off", "/nonexistent/a", "/nonexistent/b", "--on", "/nonexistent/c", "/nonexistent/d"])
+        self.assertEqual(rc, 1)
+        self.assertIn("K48_TIMING_VERDICT INVALID (arm log unusable", buf.getvalue())
+
+
 def arm(center, n=800, sd=0.01, seed=1):
     r = random.Random(seed)
     return [r.gauss(center, sd) for _ in range(n)]
