@@ -19,6 +19,12 @@ Inputs:
 2. Per-group constant work: preamble/prologue per workgroup, the two shared-memory phases with barriers Apple drops, no thread-0 skip. **≈ 0.066 ms** (38 ns × 1748). This is the share a CODE_OWNS verdict newly attributes to code.
 3. Remaining instruction form: addressing chains vs lsl-folded indices, compare/select shape. **≤ 0.07 ms** (the residual 0.209 - 0.072 - 0.066).
 4. Registers / occupancy: same threads-per-core tier (832; ours 127 GPRs, Apple 120 half-regs). **0.**
+5. Float-expression form at the record's distance word w8 (found by the EXP3015 gate, BEFORE-K48W2F; `investigation/analysis/K48-GATE-W8-OPERAND-SCALE.md`):
+   (a) the sphere radius: Apple takes one square root of the product, sqrt(maxcol^2 * ext^2) (one rsqrt_special + fmul32). Ours takes the product of two square roots, sqrt(maxcol^2) * sqrt(ext^2) (NIR `fmul(fsqrt, fsqrt)`: two rsqrts + two fmuls).
+   (b) Apple fuses the eye distance into the subtraction: `fmadd32 rsqrt(d2) * d2 - r`. Ours rounds sqrt(d2) on its own (fmul) and fuses the radius product instead.
+   (c) d2 is accumulated x, y, z by Apple and y, x, z by us.
+   Cost: one rsqrt and one fmul per item thread (a, b), executed once per appended item (~50k per dispatch), so **≈ 0 ms** (≤ 0.002 ms). (c) costs nothing.
+   They are codegen items: `fsqrt(a) * fsqrt(b) -> fsqrt(a * b)` as an inexact algebraic rule gated by NIR `exact`, and contraction of the lowered `x * rsqrt(x)` into a following fadd (fsqrt lowering happens after `nir_opt_algebraic`'s ffma fusion). They explain the gate's rounding, not the time.
 
 **Compiler change first:** the pre-RA load-clustering pass (design in ROW1-REPORT-3 §2).
 - It hoists independent device/CB loads ahead of first use in groups bounded by the free GPR budget, without dropping the kernel's threads-per-core tier.
