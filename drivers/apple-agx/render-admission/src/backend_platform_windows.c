@@ -9786,6 +9786,24 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->Initdata.RenderSharedMemory.ManagerEvictContext = runtime;
 #endif
   RtlZeroMemory(&runtime->RcCurrent, sizeof(runtime->RcCurrent));
+  /* L1b: report whether interrupt-driven completion is armed, inert (no
+   * ACPI mailbox line) or disabled, once per start (after the switch block, outside the depth-2 host models), independent of
+   * Wom1JobDiagnostics (render_mailbox_isr.h AdmissionIrqCompletionState).
+   * Receipt only: nothing reads it back. */
+  if (Context->PhysicalDeviceObject != NULL) {
+    HANDLE stateKey = NULL;
+    if (NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+            PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &stateKey))) {
+      UNICODE_STRING stateName;
+      ULONG stateValue = (ULONG)AdmissionIrqCompletionState(
+          Context->MailboxInterruptVector != 0u ? 1 : 0,
+          runtime->IrqCompletion ? 1 : 0);
+      RtlInitUnicodeString(&stateName, L"Wom1IrqCompletionState");
+      (void)ZwSetValueKey(stateKey, &stateName, 0u, REG_DWORD, &stateValue,
+                          (ULONG)sizeof(stateValue));
+      ZwClose(stateKey);
+    }
+  }
   RtlZeroMemory(&runtime->RcReceipt, sizeof(runtime->RcReceipt));
   AdmissionRcInitialize(&runtime->RcReceipt);
   RtlZeroMemory(&runtime->RcDecisions, sizeof(runtime->RcDecisions));

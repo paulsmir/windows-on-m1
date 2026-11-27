@@ -968,7 +968,7 @@ class ExpandFoldDependency(unittest.TestCase):
             self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         batch=(WINSYS/'agx_win32_gpuva_batch.c').read_text()
         self.assertIn('AgxWin32RenderTaHook(agx_win32_fold_kind(batch) >> 8) ?',batch)
-        self.assertIn('AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch));',batch)
+        self.assertIn('AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |\n                                agx_win32_fold_seal_kind(batch));',batch)
         self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch)) &&',batch)
         header=(WINSYS/'agx_win32_expand_ahead.h').read_text()
         self.assertIn('#define AGX_WIN32_FOLD_KIND_FLAG 0x200u',header)

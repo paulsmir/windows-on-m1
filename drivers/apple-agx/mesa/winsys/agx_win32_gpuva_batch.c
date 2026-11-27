@@ -1190,7 +1190,8 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   /* OV5 receipt: 0x100 = the render has a CDM prelude (it queues on compute);
    * PF1: AGX_WIN32_FOLD_KIND_FLAG = it reads a stream a compute batch wrote */
   if(AgxWin32BatchKindHook)
-    (void)AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch));
+    (void)AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |
+                                agx_win32_fold_seal_kind(batch));
   note_batch_deps(batch,1u);
 #endif
   capture_native_refs(batch);

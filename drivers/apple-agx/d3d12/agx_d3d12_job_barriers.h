@@ -1455,4 +1455,120 @@ static inline unsigned AgxD3d12JobCrossCount(unsigned histogram, unsigned reason
   return histogram;
 }
 
+/* R6-ADMIT v2 (receipt only, measure-d3d12-r6-admission): per position of a
+ * render-after-compute batch inside one ExecuteCommandLists (position 2 is
+ * GravityMark's R6, the render behind C5), how often each OV5 verdict
+ * (AgxD3d12JobRenderTaRefusal) came out: with the render's real prelude
+ * flag, and as if it had no prelude (the range check reason 9 hides).
+ * Buckets: 0 admitted, 1 reason 9 (CDM prelude), 2 reason 10 (vertex-stage
+ * conflict), 3 reason 11 (unplaceable), 4 reason 6 (non-draw work since the
+ * compute), 5 reason 1 (barriers not all known), 6 reason 2 (previous batch
+ * not this execution's compute), 7 reason 12 (global UAV barrier, UAVs on
+ * both sides), 8 reason 13 (FOLDED: PF1 sealed the render's stream expansion
+ * into that compute batch), 9 any other reason (v1 had 6 buckets: 1, 2, 12
+ * and 13 were "other", EXP2974).
+ * For renders refused with 13 (real column): Seal[] counts the PF1 seal
+ * causes OR-ed over the render's folded draws (bit 0 the compute batch is
+ * the recorded writer of the arguments BO, bit 1 of the count BO, bit 2 of
+ * a bound target; agx_win32_expand_ahead.h AGX_WIN32_FOLD_SEAL_*), and
+ * Args[] the OV6 exact-range test of the render's indirect argument/count
+ * ranges against the compute batch's written ranges (AgxD3d12JobArgsOverlap).
+ * Counts saturate at 0xffffffff. Nothing here reaches the command stream or
+ * the submission. */
+#define AGX_D3D12_JOB_ADMIT_POSITIONS 8u
+#define AGX_D3D12_JOB_ADMIT_BUCKETS 10u
+#define AGX_D3D12_JOB_ADMIT_FOLDED_BUCKET 8u
+#define AGX_D3D12_JOB_ADMIT_SEALS 8u
+#define AGX_D3D12_JOB_ARGS_DISJOINT 0u
+#define AGX_D3D12_JOB_ARGS_OVERLAP 1u
+#define AGX_D3D12_JOB_ARGS_UNPLACED 2u
+#define AGX_D3D12_JOB_ARGS_NONE 3u
+#define AGX_D3D12_JOB_ADMIT_ARGS 4u
+typedef struct AGX_D3D12_JOB_ADMISSION {
+  unsigned Executions, Renders, Position;
+  unsigned Real[AGX_D3D12_JOB_ADMIT_POSITIONS][AGX_D3D12_JOB_ADMIT_BUCKETS];
+  unsigned NoPrelude[AGX_D3D12_JOB_ADMIT_POSITIONS][AGX_D3D12_JOB_ADMIT_BUCKETS];
+  unsigned Seal[AGX_D3D12_JOB_ADMIT_POSITIONS][AGX_D3D12_JOB_ADMIT_SEALS];
+  unsigned Args[AGX_D3D12_JOB_ADMIT_POSITIONS][AGX_D3D12_JOB_ADMIT_ARGS];
+} AGX_D3D12_JOB_ADMISSION;
+static inline unsigned AgxD3d12JobAdmitBucket(unsigned reason) {
+  switch (reason) {
+  case 0u: return 0u;
+  case 9u: return 1u;
+  case 10u: return 2u;
+  case 11u: return 3u;
+  case 6u: return 4u;
+  case 1u: return 5u;
+  case 2u: return 6u;
+  case 12u: return 7u;
+  case AGX_D3D12_JOB_REFUSAL_FOLDED: return AGX_D3D12_JOB_ADMIT_FOLDED_BUCKET;
+  default: return 9u;
+  }
+}
+static inline void AgxD3d12JobAdmitCount(unsigned *slot) {
+  if (*slot != 0xffffffffu) ++*slot;
+}
+/* OV6 exact ranges: do the render's indirect argument/count reads overlap a
+ * range the last compute batch may write? Unplaceable sets (Overflow) are
+ * UNPLACED; a render without indirect ranges is NONE. */
+static inline unsigned AgxD3d12JobArgsOverlap(const AGX_D3D12_JOB_BARRIERS *j) {
+  const AGX_D3D12_JOB_RANGE_SET *c = &j->RangeLastCompute, *r = &j->RangeRender;
+  unsigned a, b, any = 0u;
+  for (a = 0; a < r->Count; ++a)
+    if (r->R[a].Uav & (AGX_D3D12_JOB_SRC_IND_ARGS | AGX_D3D12_JOB_SRC_IND_CNT)) any = 1u;
+  if (c->Overflow || r->Overflow) return AGX_D3D12_JOB_ARGS_UNPLACED;
+  if (!any) return AGX_D3D12_JOB_ARGS_NONE;
+  for (a = 0; a < r->Count; ++a) {
+    const AGX_D3D12_JOB_RANGE *x = &r->R[a];
+    if (!(x->Uav & (AGX_D3D12_JOB_SRC_IND_ARGS | AGX_D3D12_JOB_SRC_IND_CNT))) continue;
+    for (b = 0; b < c->Count; ++b) {
+      const AGX_D3D12_JOB_RANGE *y = &c->R[b];
+      if (y->Heap == x->Heap && x->Lo < y->Hi && y->Lo < x->Hi && (y->Uav & 1u)) return AGX_D3D12_JOB_ARGS_OVERLAP;
+    }
+  }
+  return AGX_D3D12_JOB_ARGS_DISJOINT;
+}
+/* one render-after-compute batch of the current execution; seal = the PF1
+ * seal-cause bits (0-7), args = AgxD3d12JobArgsOverlap; positions past the
+ * last are counted in Renders only */
+static inline void AgxD3d12JobAdmitNote(AGX_D3D12_JOB_ADMISSION *a, unsigned real, unsigned noprelude,
+                                        unsigned seal, unsigned args) {
+  if (a->Position < AGX_D3D12_JOB_ADMIT_POSITIONS) {
+    const unsigned bucket = AgxD3d12JobAdmitBucket(real);
+    AgxD3d12JobAdmitCount(&a->Real[a->Position][bucket]);
+    AgxD3d12JobAdmitCount(&a->NoPrelude[a->Position][AgxD3d12JobAdmitBucket(noprelude)]);
+    if (bucket == AGX_D3D12_JOB_ADMIT_FOLDED_BUCKET) {
+      AgxD3d12JobAdmitCount(&a->Seal[a->Position][seal & (AGX_D3D12_JOB_ADMIT_SEALS - 1u)]);
+      AgxD3d12JobAdmitCount(&a->Args[a->Position][args & (AGX_D3D12_JOB_ADMIT_ARGS - 1u)]);
+    }
+  }
+  ++a->Position;
+  AgxD3d12JobAdmitCount(&a->Renders);
+}
+/* an execution ended: 1 when it held a render-after-compute batch */
+static inline unsigned AgxD3d12JobAdmitExecution(AGX_D3D12_JOB_ADMISSION *a) {
+  const unsigned had = a->Position ? 1u : 0u;
+  if (had) AgxD3d12JobAdmitCount(&a->Executions);
+  a->Position = 0u;
+  return had;
+}
+/* receipt row for one position (hex words in the UMD log, decoded to decimal by
+ * tools/agx_r6_admission_decode.py): {version 2, position, executions, renders,
+ * real buckets 0-9, no-prelude buckets 0-9, seal causes 0-7, args states 0-3} */
+#define AGX_D3D12_JOB_ADMIT_VERSION 2u
+#define AGX_D3D12_JOB_ADMIT_VALUES \
+  (4u + 2u * AGX_D3D12_JOB_ADMIT_BUCKETS + AGX_D3D12_JOB_ADMIT_SEALS + AGX_D3D12_JOB_ADMIT_ARGS)
+static inline void AgxD3d12JobAdmitValues(const AGX_D3D12_JOB_ADMISSION *a, unsigned position,
+                                          unsigned values[AGX_D3D12_JOB_ADMIT_VALUES]) {
+  unsigned b, at = 4u;
+  values[0] = AGX_D3D12_JOB_ADMIT_VERSION;
+  values[1] = position;
+  values[2] = a->Executions;
+  values[3] = a->Renders;
+  for (b = 0; b < AGX_D3D12_JOB_ADMIT_BUCKETS; ++b) values[at++] = a->Real[position][b];
+  for (b = 0; b < AGX_D3D12_JOB_ADMIT_BUCKETS; ++b) values[at++] = a->NoPrelude[position][b];
+  for (b = 0; b < AGX_D3D12_JOB_ADMIT_SEALS; ++b) values[at++] = a->Seal[position][b];
+  for (b = 0; b < AGX_D3D12_JOB_ADMIT_ARGS; ++b) values[at++] = a->Args[position][b];
+}
+
 #endif

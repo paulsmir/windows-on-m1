@@ -6763,10 +6763,14 @@ static void JobIndirectRanges(JobRangeSink sink, const AgxD3d12Indirect &indirec
     }
     JobHeapRange(sink, indirect.count, indirect.count_offset, 4u, flags | AGX_D3D12_JOB_SRC_IND_CNT);
 }
-static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage) {
-    for (UINT u = 0; u < kUavSlots; ++u) {
-        JobDescriptorRange(sink, b.uav_descriptor[u], 1u | stage | AGX_D3D12_JOB_SRC_VIEW);
-        JobHeapRange(sink, b.uav_heap[u], b.uav_offset[u], 0, 1u | stage | AGX_D3D12_JOB_SRC_ROOT);
+/* OV6c: uav is how the stage's compiled shader reaches UAV-class memory:
+ * 2 (default) its UAV bindings may be written, 1 they are only read, 0 the
+ * shader accesses none of them and they are left out. */
+static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage, unsigned uav = 2u) {
+    const unsigned uav_write = uav >= 2u ? 1u : 0u;
+    for (UINT u = 0; uav && u < kUavSlots; ++u) {
+        JobDescriptorRange(sink, b.uav_descriptor[u], uav_write | stage | AGX_D3D12_JOB_SRC_VIEW);
+        JobHeapRange(sink, b.uav_heap[u], b.uav_offset[u], 0, uav_write | stage | AGX_D3D12_JOB_SRC_ROOT);
     }
     for (UINT t = 0; t < kSrvSlots; ++t) {
         JobDescriptorRange(sink, b.srv_descriptor[t], stage | AGX_D3D12_JOB_SRC_VIEW);
@@ -7027,7 +7031,15 @@ static void JobDrawRanges(const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &op
         JobHeapRange(sink, d.so[t].heap, d.so[t].offset, d.so[t].size, 1u | vertex | AGX_D3D12_JOB_SRC_SO);
         JobHeapRange(sink, d.so[t].filled, d.so[t].filled_offset, 0, 1u | vertex | AGX_D3D12_JOB_SRC_SO);
     }
-    JobStageRanges(sink, d.vs_bind, vertex);
+    /* OV6c (EXP2280: R6's vertex-stage root UAV *binding* counted as a write
+     * vs the compute's write): a VS whose compiled program stores nowhere only
+     * reads its UAVs; one that reaches no UAV-class memory accesses none.
+     * Unknown (not compiled, no pipeline) stays a write. */
+    unsigned vs_uav = 2u;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (d.pso && d.pso->graphics.Vs && d.pso->graphics.VsMemoryAccess < 2u) vs_uav = d.pso->graphics.VsMemoryAccess;
+#endif
+    JobStageRanges(sink, d.vs_bind, vertex, vs_uav);
     JobStageRanges(sink, d.ps_bind, 0u);
     /* VS/PS heap tables: placed by the heap walk or reported unplaced (ReplayDraw) */
 }
