@@ -154,6 +154,37 @@ Fail:
   return 0;
 }
 
+/* B23 (U4): the page list and block-list word 0 are KMD-owned and a pure
+ * function of the manager VA (Prepare above). Only while the manager is
+ * idle (idle != 0: no started scene unfinished), compare the words of the
+ * backed blocks with it and rewrite those that differ; *restored counts
+ * them. Odd block-list words (no known owner) and unbacked blocks are not
+ * touched. Returns 0, touching nothing, if not idle or the lists are
+ * invalid. */
+static inline int AppleAgxG3PrivateRestoreLists(unsigned char *cpu,
+    const APPLE_AGX_G3_PRIVATE_MANAGER *m, int idle, unsigned *restored) {
+  unsigned long long number;
+  unsigned blocks, count=0, *page_list, *block_list;
+  if (restored) *restored=0;
+  if (!idle || !cpu || !m || !m->Generation || !restored) return 0;
+  blocks=m->Blocks<APPLE_AGX_G4_TVB_HEAP_BLOCKS ? m->Blocks :
+      APPLE_AGX_G4_TVB_HEAP_BLOCKS;
+  number=(m->VaBase+APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET)>>15;
+  if (number+4ULL*APPLE_AGX_G4_TVB_HEAP_BLOCKS>0xffffffffULL ||
+      m->Extents[0].Bytes<(unsigned long long)blocks*16u ||
+      m->Extents[1].Bytes<(unsigned long long)blocks*8u) return 0;
+  page_list=(unsigned *)(cpu+m->Extents[0].Offset);
+  block_list=(unsigned *)(cpu+m->Extents[1].Offset);
+  for (unsigned i=0;i<blocks;++i) {
+    unsigned first=(unsigned)(number+4ULL*i);
+    if (block_list[2*i]!=first) { block_list[2*i]=first; ++count; }
+    for (unsigned j=0;j<4;++j)
+      if (page_list[4*i+j]!=first+j) { page_list[4*i+j]=first+j; ++count; }
+  }
+  *restored=count;
+  return 1;
+}
+
 /* Asahi buffer.rs ensure_blocks: back heap blocks [Blocks, blocks) at their
  * window VA. CPU-only: the caller maps *grown (NULL when nothing was needed)
  * before a render names the new blocks, and grows only an idle manager.

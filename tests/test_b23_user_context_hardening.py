@@ -19,6 +19,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   invalidation before page reuse (stale lines across processes).
 - C10: a v1/v2 render envelope admitted on the G3 path, where v2 lets the
   UMD hand the firmware buffer manager page and block lists it built.
+- U4: KMD-owned tiler list words corrupted by a user shader carried into
+  the next scene, or a restore that runs while a scene is in flight or
+  rewrites words the KMD does not own.
 """
 from pathlib import Path
 import os
@@ -449,6 +452,85 @@ int main(void) {
         self.assertEqual(len(re.findall(r'AppleAgxG4ParseSubmit(?:Compute)?FlagsEx\(', g3)),
                          len(re.findall(r'ADMISSION_G4_RENDER_PARSE_FLAGS\(adapter\)', g3)))
         self.assertNotRegex(g3, r'AppleAgxG4ParseSubmit(?:Compute)?Ex\(')
+
+
+class TilerListRestore(unittest.TestCase):
+    """U4: the page list and block-list word 0 are KMD-owned and a pure
+    function of the manager's VA. While the manager is idle (no started
+    scene that has not finished), before a scene starts, the KMD compares
+    the words the backed blocks use with that function and rewrites any
+    that differ (Asahi writes the same words and changes the lists only with
+    no active scene). Odd block-list words have no known owner and are left
+    alone; blocks not backed yet are restored when they are."""
+
+    CASE = r'''
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include "apple_agx_g3_private_storage.h"
+int main(void) {
+  APPLE_AGX_G3_PRIVATE_MANAGER m; unsigned restored = 99u, i;
+  unsigned char *cpu = calloc(1, 0x40000);
+  unsigned *page, *block, number;
+  assert(cpu);
+  memset(&m, 0, sizeof(m));
+  m.Generation = 5u; m.Owner = 1u; m.VaBase = 0x1180000000ULL; m.Blocks = 10u;
+  m.Extents[0].Offset = 0x0u;     m.Extents[0].Bytes = APPLE_AGX_G4_TVB_HEAP_BLOCKS * 16u;
+  m.Extents[1].Offset = 0x20000u; m.Extents[1].Bytes = APPLE_AGX_G4_TVB_HEAP_BLOCKS * 8u;
+  page = (unsigned *)(cpu + m.Extents[0].Offset);
+  block = (unsigned *)(cpu + m.Extents[1].Offset);
+  number = (unsigned)((m.VaBase + APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET) >> 15);
+  /* A fresh manager's lists as Prepare writes them: nothing to restore. */
+  for (i = 0u; i < APPLE_AGX_G4_TVB_HEAP_BLOCKS; ++i) {
+    unsigned j;
+    block[2u*i] = number + 4u*i;
+    for (j = 0u; j < 4u; ++j) page[4u*i+j] = number + 4u*i + j;
+  }
+  assert(AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored) && restored == 0u);
+  /* Corrupted owned words in the backed prefix are restored. */
+  page[7] = 0xdeadbeefu; block[2u*9u] = 0u; page[4u*9u+3u] ^= 1u;
+  assert(AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored) && restored == 3u);
+  assert(page[7] == number + 7u && block[18] == number + 36u &&
+         page[39] == number + 39u);
+  /* Not idle: refused, nothing touched. */
+  page[0] = 1u;
+  assert(!AppleAgxG3PrivateRestoreLists(cpu, &m, 0, &restored) && restored == 0u);
+  assert(page[0] == 1u);
+  assert(AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored) && restored == 1u &&
+         page[0] == number);
+  /* Words the KMD does not own: odd block-list words stay as they are. */
+  block[1] = 0x1234u; block[2u*9u+1u] = 0x5678u;
+  assert(AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored) && restored == 0u);
+  assert(block[1] == 0x1234u && block[19] == 0x5678u);
+  /* Blocks not backed yet are outside this scene's lists. */
+  page[4u*10u] = 7u; block[2u*10u] = 7u;
+  assert(AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored) && restored == 0u);
+  assert(page[40] == 7u && block[20] == 7u);
+  m.Blocks = 11u;
+  assert(AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored) && restored == 2u);
+  /* No manager, or lists too short for the backed blocks: refused. */
+  m.Extents[1].Bytes = 11u * 8u - 4u;
+  assert(!AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored));
+  m.Extents[1].Bytes = APPLE_AGX_G4_TVB_HEAP_BLOCKS * 8u;
+  m.Generation = 0u;
+  assert(!AppleAgxG3PrivateRestoreLists(cpu, &m, 1, &restored));
+  free(cpu);
+  return 0;
+}
+'''
+
+    def test_restore_rewrites_only_owned_words_while_idle(self):
+        compile_run(self, self.CASE, [], includes=[SHARED / 'include'])
+
+    def test_begin_job_restores_before_the_scene_starts(self):
+        g3 = (RENDER / 'src/gpuva_g3_windows.c').read_text()
+        begin = function(g3, 'AdmissionGpuvaG3BeginJobAs')
+        restore = begin.index('AdmissionG3RestoreManagerLists(')
+        self.assertLess(restore, begin.index('private_scene->Started=1u;'))
+        helper = function(g3, 'AdmissionG3RestoreManagerLists')
+        self.assertIn('AppleAgxG3PrivateRestoreLists(', helper)
+        self.assertIn('s->Started && !s->GpuDone', helper)
+        self.assertIn('ListRestoredWords', helper)
 
 
 if __name__ == '__main__':

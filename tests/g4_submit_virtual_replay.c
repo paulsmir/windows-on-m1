@@ -627,6 +627,13 @@ static unsigned g4BindRefusals;
 static void AdmissionG4RecordBindRefusal(ADMISSION_CONTEXT *adapter, ULONG kind, ULONG fence) {
   (void)adapter; (void)kind; (void)fence; ++g4BindRefusals;
 }
+/* B23 (U4): the idle tiler-list restore has its own host test
+ * (test_b23_user_context_hardening TilerListRestore). */
+static unsigned g4ListRestores;
+static void AdmissionG3RestoreManagerLists(ADMISSION_G3_STATE *state,
+    ADMISSION_G3_PROCESS *process, ULONG fence) {
+  (void)state; (void)process; (void)fence; ++g4ListRestores;
+}
 #include "g4_submit_virtual_functions.inc"
 
 typedef struct {
