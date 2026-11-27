@@ -113,11 +113,12 @@ def block(folder, tag, seconds):
             "nonnom": nonnom, "npress": len(press), "cov_ok": cov_ok, "cov_why": cov_why}
 
 
-def onset(pm, first60, start):
-    """First sample after LOAD_START that is itself below 97 % of first60 and from which every later 30-sample median stays below."""
+def onset(pm, first60, start, share_pct=97):
+    """First sample after LOAD_START that is itself below share_pct % of first60 and from which every later 30-sample median stays below."""
     xs = [(s["t"], s["pfreq"]) for s in pm if s["pfreq"] is not None and (start is None or s["t"] >= start)]
     for i in range(len(xs) - 30 + 1):
-        if xs[i][1] * 100 < first60 * 97 and all(median_lo([f for _, f in xs[j:j + 30]]) * 100 < first60 * 97 for j in range(i, len(xs) - 30 + 1)):
+        if xs[i][1] * 100 < first60 * share_pct and all(median_lo([f for _, f in xs[j:j + 30]]) * 100 < first60 * share_pct
+                                                           for j in range(i, len(xs) - 30 + 1)):
             return xs[i][0]
     return None
 

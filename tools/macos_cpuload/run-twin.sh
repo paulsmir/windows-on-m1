@@ -52,6 +52,15 @@ if xcode-select -p >/dev/null 2>&1 && /usr/bin/clang --version >/dev/null 2>&1; 
     fi
 fi
 say "LOAD_IMPL $IMPL"
+# SMC temperature logger beside each block (all-core parity item, architect order 2026-11-27): same keys as the Windows
+# sensor set; unprivileged. Skipped (logged) when no compiler or source is present.
+SMCLOG=""
+if [ -f "$HERE/../macos_smclog/smclog.c" ] && /usr/bin/clang --version >/dev/null 2>&1; then
+    /usr/bin/clang -O2 -Wall -Wextra -framework IOKit -framework CoreFoundation -o "$OUT/smclog" "$HERE/../macos_smclog/smclog.c" >> "$LOG" 2>&1 && SMCLOG="$OUT/smclog"
+elif [ -f "$HERE/smclog.c" ] && /usr/bin/clang --version >/dev/null 2>&1; then
+    /usr/bin/clang -O2 -Wall -Wextra -framework IOKit -framework CoreFoundation -o "$OUT/smclog" "$HERE/smclog.c" >> "$LOG" 2>&1 && SMCLOG="$OUT/smclog"
+fi
+say "SMCLOG ${SMCLOG:-none}"
 
 run_load() { # $1 threads, $2 tag
     if [ "$IMPL" = ccsha ]; then
@@ -79,7 +88,11 @@ block() { # $1 threads, $2 tag
     local tl=$!
     disown "$tl" 2>/dev/null
     powermetrics --samplers cpu_power,thermal -i 1000 -n $((SECONDS_BLOCK + 30)) -o "$OUT/powermetrics-$2.txt" > /dev/null 2>&1 &
-    local pm=$!
+    local pm=$! sl=""
+    if [ -n "$SMCLOG" ]; then
+        sudo -u "${SUDO_USER:-root}" "$SMCLOG" "$OUT/smc-$2.csv" $((SECONDS_BLOCK + 20)) TCMz Te3z TB0T > /dev/null 2>> "$OUT/smc-$2.err" &
+        sl=$!
+    fi
     sleep 5
     say "LOAD_START $2 threads=$1"
     date +%s > "$OUT/load-start-$2.epoch"
@@ -89,6 +102,7 @@ block() { # $1 threads, $2 tag
     sleep 5
     kill "$tl" 2>/dev/null
     kill -INT "$pm" 2>/dev/null; wait "$pm" 2>/dev/null
+    [ -n "$sl" ] && { kill "$sl" 2>/dev/null; wait "$sl" 2>/dev/null; }
     pmset -g therm > "$OUT/therm-after-$2.txt" 2>&1
 }
 
@@ -142,3 +156,4 @@ cat "$OUT/SUMMARY.txt" | tee -a "$LOG"
 ( cd "$OUT" && shasum -a 256 * 2>/dev/null | grep -v SHA256SUMS > SHA256SUMS )
 [ -n "${SUDO_USER:-}" ] && chown -R "$SUDO_USER" "$OUT"
 say "TWIN_DONE $OUT"
+sync  # EXP3005: writes after p4 were lost when the session stopped seconds after TWIN_DONE
