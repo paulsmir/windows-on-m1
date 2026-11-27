@@ -37,6 +37,7 @@
 #define ADMISSION_WIC_SLOT_BYTES 0x5400u
 #define ADMISSION_WIC_MAX_SLOTS 448u   /* TA + 3D + CL; <= 9.4 MiB of slots */
 #define ADMISSION_WIC_KICK_CAPACITY 8192u
+#define ADMISSION_WIC_MIN_GPU_VA 0x10000ull   /* objects below this are never resolvable (no firmware object lives there) */
 
 #define ADMISSION_WIC_PIPE_TA 0u
 #define ADMISSION_WIC_PIPE_3D 1u
@@ -131,7 +132,9 @@ static const ADMISSION_WIC_OBJECT *AdmissionWicFind(const ADMISSION_WIC_OBJECT *
   unsigned int i;
   for (i = 0u; i < Count; ++i) {
     const ADMISSION_WIC_OBJECT *o = &Objects[i];
-    if (o->Data != 0 && o->Size != 0u && Va >= o->GpuVa && Va - o->GpuVa < (unsigned long long)o->Size) {
+    /* EXP2987: a queue object at GpuVa 0 made small integers look like pointers and spent the pointee budget on them */
+    if (o->Data != 0 && o->Size != 0u && o->GpuVa >= ADMISSION_WIC_MIN_GPU_VA && Va >= o->GpuVa &&
+        Va - o->GpuVa < (unsigned long long)o->Size) {
       *Offset = (unsigned int)(Va - o->GpuVa);
       return o;
     }

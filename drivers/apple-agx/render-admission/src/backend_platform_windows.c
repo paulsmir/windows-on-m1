@@ -6879,7 +6879,7 @@ static NTSTATUS AdmissionWicEscape(ADMISSION_CONTEXT *context, const DXGKARG_ESC
   query->VaHigh = 0u;
   for (i = 0u; i < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT; ++i) {
     const APPLE_AGX_EXP208_RELOCATION_OBJECT *object = &runtime->QueueObjects[i];
-    if (object->Data == NULL || object->Size == 0u) continue;
+    if (object->Data == NULL || object->Size == 0u || object->GpuVa < ADMISSION_WIC_MIN_GPU_VA) continue;
     if (object->GpuVa < query->VaLow) query->VaLow = object->GpuVa;
     if (object->GpuVa + object->Size - 1u > query->VaHigh) query->VaHigh = object->GpuVa + object->Size - 1u;
   }

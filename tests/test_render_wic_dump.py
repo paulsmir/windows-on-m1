@@ -37,6 +37,11 @@ static void msg(unsigned char *m, unsigned long long cq, unsigned head) {
   memset(m, 0, 0x30); put64(m + 4, cq); memcpy(m + 12, &head, 4); }
 int main(int argc, char **argv) {
   static ADMISSION_WIC_STATE s; static unsigned used[8]; static ADMISSION_WIC_KICK kicks[ADMISSION_WIC_KICK_CAPACITY];
+  { /* EXP2987: an object at GpuVa 0 must never resolve a small integer */
+    static unsigned char low[256]; unsigned off = 0;
+    ADMISSION_WIC_OBJECT zero = {0ULL, low, sizeof(low), 0};
+    printf("lowobj %d\n", AdmissionWicFind(&zero, 1, 0x88, &off) != 0);
+  }
   unsigned char m[0x30]; unsigned i; FILE *f; (void)argc;
   unsigned char *buf = calloc(8, ADMISSION_WIC_SLOT_BYTES), *out = malloc(ADMISSION_WIC_SLOT_BYTES);
   for (i = 0; i < sizeof(ta); ++i) ta[i] = (unsigned char)i;
@@ -104,7 +109,7 @@ class WicDumpCore(unittest.TestCase):
 
     def test_results_and_counters(self):
         o = self.out
-        for line in ("cap1 1", "cap2 1", "cap3 0", "cap4 1", "cap5 1", "cap6 -1", "cap7 0", "cap8 0",
+        for line in ("lowobj 0", "cap1 1", "cap2 1", "cap3 0", "cap4 1", "cap5 1", "cap6 -1", "cap7 0", "cap8 0",
                      "counts ta 3 d3 1 drops 1 skipped 2 misses 2 kicks 2 next 5", "kick 100 4", "kick 150 5"):
             self.assertIn(line, o)
         self.assertIn("slot 4 used 0", o)   # never written beyond Slots
