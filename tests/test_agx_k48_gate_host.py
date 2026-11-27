@@ -88,7 +88,7 @@ class GateHost(unittest.TestCase):
         self.assertIn("AFTER_GATE live 0", out)
         m = mem(out)
         self.assertEqual([x[0] for x in m], [0, 1, 2], out)
-        self.assertEqual(m[0][1], 4516)
+        self.assertEqual(m[0][1], 1053)   # EXP3020: the gate refused here with the 4096 MB floor (57787f3ec)
         self.assertEqual(m[1][2], m[0][2])
         self.assertEqual(self.verdict(d)[0], "PASS_SORTED")
 
@@ -106,6 +106,21 @@ class GateHost(unittest.TestCase):
         self.assertNotIn("AFTER_GATE live 0", out)
         self.assertIn("AFTER_POLL live 0", out)
 
+    def test_57787f3ec_header_refuses_at_the_exp3020_level(self):
+        """EXP3020 (K48W2F, hardware): receipt {3, 10, 016f3600, 97efffb3, 6, 0x41d} = refused at 1053 MB available by
+        the 4096 MB floor; inside GM available memory is ~1 GB. RED with the 57787f3ec header, GREEN now."""
+        old = subprocess.run(["git", "-C", str(ROOT), "show", "57787f3ec:drivers/apple-agx/mesa/winsys/agx_d3d12_k48_gate.h"],
+                             capture_output=True)
+        if old.returncode:
+            self.skipTest("57787f3ec not in this checkout")
+        inc = self.d / "old3013"; inc.mkdir()
+        (inc / "agx_d3d12_k48_gate.h").write_bytes(old.stdout)
+        shutil.copy(WINSYS / "agx_d3d12_k48_gate_windows.h", inc)
+        exe = build(inc, inc)
+        d = self.d / "old3013run"; d.mkdir()
+        out, rec = run(exe, d, "gm3015")
+        self.assertEqual((rec[0][1], rec[0][5], rec[0][6]), ("00000003", "00000006", f"{1053:08x}"), out)
+
     def test_deferred_write_when_the_synchronised_read_fails(self):
         d = self.d / "noread"; d.mkdir()
         out, rec = run(self.exe, d, "gm3015", "noread")
@@ -118,7 +133,7 @@ class GateHost(unittest.TestCase):
         d = self.d / "lowmem"; d.mkdir()
         out, rec = run(self.exe, d, "gm3015", "lowmem")
         self.assertEqual(len(rec), 1, out)
-        self.assertEqual((rec[0][1], rec[0][5], rec[0][6]), ("00000003", "00000006", f"{4100:08x}"))
+        self.assertEqual((rec[0][1], rec[0][5], rec[0][6]), ("00000003", "00000006", f"{300:08x}"))
         self.assertIn("AFTER_GATE live 0", out)
         self.assertEqual([x[0] for x in mem(out)], [0], out)
         self.assertIn("APP_STATE counter 57", out)   # ours ran alone

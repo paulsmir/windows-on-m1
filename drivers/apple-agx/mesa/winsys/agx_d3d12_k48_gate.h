@@ -14,7 +14,10 @@
  * write). If the read fails, the write falls back to the next dispatch (AgxD3d12OwnerK48GatePoll). One shot per
  * process.
  * Memory (EXP3015): the gate refuses (reason 6) when available physical memory minus the three sets would fall under
- * AGX_K48_GATE_MIN_AVAIL_MB (GM's pool-OOM regime starts near 3.8 GB available). Receipt measure-d3d12-k48-gate-mem
+ * AGX_K48_GATE_MIN_AVAIL_MB. EXP3020: inside GM available memory is ~1 GB (1053 MB at the gate dispatch; 4516 MB was
+ * the kit's reading before GM started), so the first floor (4096 MB) refused every run. The floor guards Windows'
+ * low-memory condition, which the pool's slab growth waits on: Microsoft documents its default as about 32 MB per 4 GB,
+ * at most 64 MB (CreateMemoryResourceNotification); 256 MB left after the sets is four times that. Receipt measure-d3d12-k48-gate-mem
  * {phase, available MB, three sets in KB, held ms}: phase 0 at the gate dispatch before allocating, 1 after
  * allocating, 2 after freeing (held ms = allocation to free).
  * Windows (EXP3007: a GM root UAV view spans the rest of a 128-256 MiB buffer, over the 96 MiB cap, and the gate
@@ -41,7 +44,7 @@
 #define AGX_K48_GATE_RECORDS 1u    /* UAV of Metal buffer(3), the 9-vec4 records */
 #include "agx_d3d12_k48_gate_windows.h"
 #define AGX_K48_GATE_MAX_TOTAL (96ull << 20) /* per set; three sets of UAVs */
-#define AGX_K48_GATE_MIN_AVAIL_MB 4096ull    /* available physical memory left after the three sets */
+#define AGX_K48_GATE_MIN_AVAIL_MB 256ull     /* available physical memory left after the three sets (EXP3020) */
 
 struct AgxK48GateRegion {
   UINT Kind, Slot, Sets;
