@@ -315,6 +315,21 @@ HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *C
                               const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],
                               const AGX_D3D12_SAMPLER Samplers[AGX_D3D12_SAMPLER_SLOTS], unsigned X, unsigned Y,
                               unsigned Z, const AGX_D3D12_INDIRECT *Indirect);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* K48 transplant (diagnostic builds only; agx_win32_shader_replace.h, agx_d3d12_k48_gate.h). Gate mode
+ * (APPLE_AGX_D3D12_K48_GATE=<nth>:<dir>): the dispatch index of the gate for the shader whose tag (low 32 bits
+ * of the token hash) APPLE_AGX_D3D12_SHADER_REPLACE names, 0 otherwise; Dir receives <dir>. Force: compiles on
+ * this thread take the replacement (the shadow pipeline). K48Gate runs ours and the shadow on the same inputs
+ * (see the gate header); K48GatePoll writes the gate file once its buffers are free. */
+unsigned AgxD3d12OwnerShaderReplaceGate(unsigned Tag, char *Dir, unsigned DirBytes);
+void AgxD3d12OwnerShaderReplaceForce(int On);
+HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *Ours, const AGX_D3D12_COMPUTE *Shadow,
+                             const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS],
+                             const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],
+                             const AGX_D3D12_SAMPLER Samplers[AGX_D3D12_SAMPLER_SLOTS], unsigned X, unsigned Y,
+                             unsigned Z, const AGX_D3D12_INDIRECT *Indirect, const char *Dir, unsigned Tag);
+void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *Owner);
+#endif
 /* C6a (investigation/analysis/D3D12-C6-graphics.md): textures. Bytes of
  * one texel block of a DXGI format the owner can create (uncompressed,
  * 1x1 blocks), 0 otherwise. */
