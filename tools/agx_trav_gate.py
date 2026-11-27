@@ -27,7 +27,7 @@ Rule (architect, approved 2026-11-27; fixed before the run):
                    when every captured byte is equal). Records differing only in float words (vec4 1..3 = words
                    4..15, the float3x4 transform rows), the integer words (vec4 0) and the id word equal, keys paired
                    exactly (a key group > 1 by minimum-cost assignment): PASS_FLOAT_OPSCALE when every differing word
-                   has the same sign and class and |b - c| <= 2 * depth * ulp(operand scale) (float_records; revised
+                   has the same sign and class and |b - c| <= C * depth * ulp(operand scale), C_ROT 16 / C_TRN 80 (float_records; revised
                    2026-11-28 after EXP3034 T1/T2, TRK49-T1-T2-GATE-ANALYSIS.md: the relative 1e-4 bound failed on
                    cancellation results that are within 1 ulp of their operands). Leaves are integers: any difference
                    FAIL.
@@ -244,6 +244,14 @@ def verdict(path, dump=None, launch_pos=None, params_slot=1, out=sys.stdout):
     return done("PASS_FLOAT_OPSCALE", f"records {r1 - r0} leaves {l1 - l0}") if ok else done("FAIL", f"records differ ({note})")
 
 
+# Registered per-level constants (TRK49-T1-T2-GATE-ANALYSIS.md section 5b, derived from the code forms, safety factor 2):
+# one composition step of a rotation entry is a 3-term dot product, 3 roundings fused (mul + 2 fma) vs 5 unfused (3 mul +
+# 2 add); each <= 0.5 ulp of a partial sum <= the row 2-norm <= sqrt(3) * max|entry| (<= 2 ulp(scale)): worst case
+# (3 + 5) * 0.5 * 2 = 8 ulp(scale). A translation is a 4-term sum (3 products + the parent translation), 4 vs 6 roundings,
+# partial sums <= 4.5 S_t (<= 8 ulp(S_t)): (4 + 6) * 0.5 * 8 = 40 ulp(S_t). Registered = 2 x worst case, per depth level.
+C_ROT, C_TRN = 16, 80
+
+
 def _f32ulp(x):
     """spacing of float32 at |x| (2^(e-23) for |x| in [2^e, 2^(e+1)); the smallest normal spacing below)"""
     x = abs(x)
@@ -269,7 +277,7 @@ def float_records(b, c, out):
     """Rule 5 float bound, operand scale (TRK49-T1-T2-GATE-ANALYSIS.md section 5, registered before the next run).
     Records keyed by (id word, integer words 0..3) must pair (exact key; a group > 1 by minimum-cost assignment, counted).
     The 12 float words are a float3x4 (rows r = words 4+4r..7+4r: cols 0..2 rotation, col 3 translation). Each differing
-    word: same sign and class, and |b - c| <= 2 * d * ulp(scale) with d = max(1, word2 >> 16) (composition depth) and
+    word: same sign and class, and |b - c| <= C * d * ulp(scale) (C_ROT 16 for cols 0..2, C_TRN 80 for col 3) with d = max(1, word2 >> 16) (composition depth) and
     scale = max(1, max |rotation entries of that row in b and c|) for cols 0..2, S_t = max |translation| over all records
     of b and c for col 3. The relative-1e-4 count of the PASS_FLOAT bound is printed for information only."""
     def group(rows):
@@ -314,7 +322,7 @@ def float_records(b, c, out):
                 ulps[w].append(g._ulp(x, y))
                 if abs(a - d) / max(abs(a), abs(d), g.FLOAT_ABS_FLOOR) > g.FLOAT_REL:
                     rel_info[f"w{w}"] += 1
-                if e > 2 * depth:
+                if e > (C_ROT if col < 3 else C_TRN) * depth:
                     bad[f"w{w} opscale"] += 1
     scaled.sort()
     q = lambda p: scaled[min(len(scaled) - 1, int(p * len(scaled)))] if scaled else 0

@@ -197,15 +197,17 @@ class TravGate(unittest.TestCase):
         big = 16384.0                        # S_t: ulp 2^-9
         base = [(1, 7, big), (0, 7, 0.25)]
         self.assertEqual(self.float_case(base, [(1, 7, big), (0, 7, 0.25 + 2.0 ** -9)])[0], "PASS_FLOAT_OPSCALE")
-        v, out = self.float_case(base, [(1, 7, big), (0, 7, 0.25 + 100 * 2.0 ** -9)])
+        v, out = self.float_case(base, [(1, 7, big), (0, 7, 0.25 + 100 * 2.0 ** -9)])  # record 0: depth 1, bound 80 ulp(S_t)
         self.assertEqual(v, "FAIL", out)
         self.assertIn("w7 opscale", out)
 
     def test_depth_scales_the_bound(self):
         u = 2.0 ** -22                       # ulp(2.0..4.0) is 2^-22; rows of sample() are within [-4, 4]
-        # record 3 has depth 3 (bound 6 ulps), record 1 depth 1 (bound 2 ulps); same 5-ulp error
-        self.assertEqual(self.float_case([(3, 4, 3.0)], [(3, 4, 3.0 + 5 * u)])[0], "PASS_FLOAT_OPSCALE")
-        self.assertEqual(self.float_case([(1, 4, 3.0)], [(1, 4, 3.0 + 5 * u)])[0], "FAIL")
+        # record 3 has depth 3 (bound 48 ulps), record 1 depth 1 (bound 16 ulps); same 20-ulp error
+        self.assertEqual(self.float_case([(3, 4, 3.0)], [(3, 4, 3.0 + 20 * u)])[0], "PASS_FLOAT_OPSCALE")
+        self.assertEqual(self.float_case([(1, 4, 3.0)], [(1, 4, 3.0 + 20 * u)])[0], "FAIL")
+        # the registered constants (TRK49-T1-T2-GATE-ANALYSIS.md 5b)
+        self.assertEqual((t.C_ROT, t.C_TRN), (16, 80))
 
     def test_equal_keys_are_paired_by_assignment_not_sort_order(self):
         def mut(b, c):
