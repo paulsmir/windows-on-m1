@@ -640,6 +640,69 @@ int main(void) {
           APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
       assert((get64(objects[19].Data + 0x568u) & 0xffffffffULL) == 0u);
     }
+    /* B19 conformance set (apple_agx_g4_submit.h APPLE_AGX_G4_RENDER_CONF_*): the template values the WIC diff found
+     * (tpc_size 0x4000, unk_f0 0x20, unk_290 = the G14 0x4040404, aux_fb 16x16), the off path leaves every byte, and
+     * each flag changes exactly its field to Asahi's value. */
+    {
+      static unsigned char work0[0x1000], ta0[0x1000];
+      const unsigned wsz = objects[18].Size, tsz = objects[19].Size;
+      APPLE_AGX_G4_NATIVE_RENDER c = render;
+      unsigned i;
+      assert(wsz <= sizeof(work0) && tsz <= sizeof(ta0));
+      assert(get64(objects[19].Data + 0x46cu) == 0x4000ULL);
+      assert(get64(objects[19].Data + 0x130u) == 0x20ULL);
+      assert(get64(objects[18].Data + 0x658u) == 0x4040404ULL);
+      assert((get64(objects[18].Data + 0xb8u) & 0xffffffffULL) == 16u && (get64(objects[18].Data + 0xbcu) & 0xffffffffULL) == 16u);
+      assert((get64(objects[18].Data + 0x6e0u) & 0xffffffffULL) == 16u && (get64(objects[18].Data + 0x6e4u) & 0xffffffffULL) == 16u);
+      memcpy(work0, objects[18].Data, wsz); memcpy(ta0, objects[19].Data, tsz);
+      assert(AppleAgxG4PatchRenderScalars(&render, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert(!memcmp(work0, objects[18].Data, wsz) && !memcmp(ta0, objects[19].Data, tsz));   /* off path */
+      /* C2: Asahi tpc_size, one cluster; within the UMD's 8-cluster TPC range */
+      c.Flags = render.Flags | APPLE_AGX_G4_RENDER_CONF_TPC_SIZE;
+      assert(AppleAgxG4PatchRenderScalars(&c, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert(get64(objects[19].Data + 0x46cu) == 0x3000ULL);
+      for (i = 0; i < tsz; ++i) if (i < 0x46cu || i >= 0x474u) assert(objects[19].Data[i] == ta0[i]);
+      assert(!memcmp(work0, objects[18].Data, wsz));
+      {
+        APPLE_AGX_G4_NATIVE_RENDER big = c;
+        unsigned int bytes[APPLE_AGX_G4_PROCESS_RANGE_COUNT];
+        big.WidthPx = 4096u; big.HeightPx = 4096u;
+        assert(AppleAgxG4TpcBytes(&big) == 0x20000ULL);
+        assert(AppleAgxG4TpcBytes(&c) == 0x3000ULL);
+        assert(AppleAgxG4ProcessRequiredBytes(&big, bytes) && bytes[6] >= 0x20000u);
+        assert(AppleAgxG4ProcessRequiredBytes(&c, bytes) && bytes[6] >= 0x3000u);
+      }
+      memcpy(objects[19].Data, ta0, tsz);
+      /* C3 */
+      c.Flags = render.Flags | APPLE_AGX_G4_RENDER_CONF_VTX_UNK_F0;
+      assert(AppleAgxG4PatchRenderScalars(&c, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert(get64(objects[19].Data + 0x130u) == 0x1cULL);
+      for (i = 0; i < tsz; ++i) if (i < 0x130u || i >= 0x138u) assert(objects[19].Data[i] == ta0[i]);
+      memcpy(objects[19].Data, ta0, tsz);
+      /* C5: the per-generation table */
+      {
+        int known = 0;
+        assert(AppleAgxG4Unk290(13u, &known) == 0ULL && known);
+        assert(AppleAgxG4Unk290(14u, &known) == 0x4040404ULL && known);
+        assert(AppleAgxG4Unk290(15u, &known) == 0ULL && !known);
+        assert(AppleAgxG4Unk290(16u, &known) == 0ULL && !known);
+      }
+      c.Flags = render.Flags | APPLE_AGX_G4_RENDER_CONF_UNK_290;
+      assert(AppleAgxG4PatchRenderScalars(&c, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert(get64(objects[18].Data + 0x658u) == 0ULL);
+      for (i = 0; i < wsz; ++i) if (i < 0x658u || i >= 0x660u) assert(objects[18].Data[i] == work0[i]);
+      memcpy(objects[18].Data, work0, wsz);
+      /* C6 */
+      c.Flags = render.Flags | APPLE_AGX_G4_RENDER_CONF_AUX_FB;
+      assert(AppleAgxG4PatchRenderScalars(&c, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert((get64(objects[18].Data + 0xb8u) & 0xffffffffULL) == 1280u && (get64(objects[18].Data + 0xbcu) & 0xffffffffULL) == 720u);
+      assert((get64(objects[18].Data + 0x6e0u) & 0xffffffffULL) == 1280u && (get64(objects[18].Data + 0x6e4u) & 0xffffffffULL) == 720u);
+      for (i = 0; i < wsz; ++i)
+        if ((i < 0xb8u || i >= 0xc0u) && (i < 0x6e0u || i >= 0x6e8u)) assert(objects[18].Data[i] == work0[i]);
+      memcpy(objects[18].Data, work0, wsz);
+      /* an unknown bit above the conformance mask stays refused by the submit view parser */
+      assert((APPLE_AGX_G4_RENDER_FLAGS_ALLOWED & (1u << 28)) == 0u);
+    }
     /* D3D-G4: multisampling (Asahi queue/render.rs). utile_config carries
      * log2(samples) in the 3D and TA jobs, tib_blocks covers sample_size
      * x pixels per utile x samples in 2 KiB blocks, and the 3D job's sample
