@@ -359,13 +359,13 @@ static void prepare_channel_memory(APPLE_AGX_CHANNEL_MEMORY_OWNER *Owner,
     Owner->VirtualAddresses[index] =
         0xffffffa000100000ULL + index * 0x8000ULL;
   }
-  Owner->Objects[AppleAgxChannelMemoryCommandRingBase + 3u].Length = 0x3000u;
-  Owner->Objects[AppleAgxChannelMemoryCommandRingBase + 4u].Length = 0x3000u;
-  Owner->Objects[AppleAgxChannelMemoryCommandRingBase + 5u].Length = 0x3000u;
+  Owner->Objects[AppleAgxChannelMemoryCommandRingBase + 6u].Length = 0x3000u;
+  Owner->Objects[AppleAgxChannelMemoryCommandRingBase + 7u].Length = 0x3000u;
+  Owner->Objects[AppleAgxChannelMemoryCommandRingBase + 8u].Length = 0x3000u;
   Owner->Objects[AppleAgxChannelMemoryEventRing].Length = 0x3800u;
 }
 
-static void test_exact_group1_bindings(void) {
+static void test_exact_group2_bindings(void) {
   APPLE_AGX_CHANNEL_MEMORY_OWNER owner;
   APPLE_AGX_PLATFORM_CHANNEL_BINDINGS bindings;
   unsigned char storage[35][0x4000];
@@ -373,21 +373,21 @@ static void test_exact_group1_bindings(void) {
   memset(&bindings, 0, sizeof(bindings));
 
   assert(AppleAgxPlatformProviderBindChannels(&owner, &bindings));
-  assert(bindings.Ta.StateCpuAddress == storage[3]);
-  assert(bindings.Ta.RingCpuAddress == storage[15]);
-  assert(bindings.Ta.StateGpuAddress == owner.VirtualAddresses[3]);
-  assert(bindings.Ta.RingGpuAddress == owner.VirtualAddresses[15]);
-  assert(bindings.Ta.Doorbell == 4u);
-  assert(bindings.D3.StateCpuAddress == storage[4]);
-  assert(bindings.D3.RingCpuAddress == storage[16]);
-  assert(bindings.D3.StateGpuAddress == owner.VirtualAddresses[4]);
-  assert(bindings.D3.RingGpuAddress == owner.VirtualAddresses[16]);
-  assert(bindings.D3.Doorbell == 5u);
-  assert(bindings.Compute.StateCpuAddress == storage[5]);
-  assert(bindings.Compute.RingCpuAddress == storage[17]);
-  assert(bindings.Compute.StateGpuAddress == owner.VirtualAddresses[5]);
-  assert(bindings.Compute.RingGpuAddress == owner.VirtualAddresses[17]);
-  assert(bindings.Compute.Doorbell == 6u);
+  assert(bindings.Ta.StateCpuAddress == storage[6]);
+  assert(bindings.Ta.RingCpuAddress == storage[18]);
+  assert(bindings.Ta.StateGpuAddress == owner.VirtualAddresses[6]);
+  assert(bindings.Ta.RingGpuAddress == owner.VirtualAddresses[18]);
+  assert(bindings.Ta.Doorbell == 8u);
+  assert(bindings.D3.StateCpuAddress == storage[7]);
+  assert(bindings.D3.RingCpuAddress == storage[19]);
+  assert(bindings.D3.StateGpuAddress == owner.VirtualAddresses[7]);
+  assert(bindings.D3.RingGpuAddress == owner.VirtualAddresses[19]);
+  assert(bindings.D3.Doorbell == 9u);
+  assert(bindings.Compute.StateCpuAddress == storage[8]);
+  assert(bindings.Compute.RingCpuAddress == storage[20]);
+  assert(bindings.Compute.StateGpuAddress == owner.VirtualAddresses[8]);
+  assert(bindings.Compute.RingGpuAddress == owner.VirtualAddresses[20]);
+  assert(bindings.Compute.Doorbell == 10u);
   assert(bindings.Event.StateCpuAddress == storage[26]);
   assert(bindings.Event.RingCpuAddress == storage[27]);
   assert(bindings.Event.StateGpuAddress == owner.VirtualAddresses[26]);
@@ -396,7 +396,7 @@ static void test_exact_group1_bindings(void) {
   owner.Built = 0u;
   assert(!AppleAgxPlatformProviderBindChannels(&owner, &bindings));
   owner.Built = 1u;
-  owner.Objects[15].Length = 0x2fffu;
+  owner.Objects[18].Length = 0x2fffu;
   assert(!AppleAgxPlatformProviderBindChannels(&owner, &bindings));
 }
 
@@ -417,37 +417,37 @@ static void test_exact_run_channel_publication(void) {
   for (index = 0u; index < sizeof(message); ++index)
     message[index] = (unsigned char)(index + 1u);
 
-  read = (volatile APPLE_AGX_BACKEND_U32 *)(storage[3] + 0x00u);
-  write = (volatile APPLE_AGX_BACKEND_U32 *)(storage[3] + 0x20u);
+  read = (volatile APPLE_AGX_BACKEND_U32 *)(storage[6] + 0x00u);
+  write = (volatile APPLE_AGX_BACKEND_U32 *)(storage[6] + 0x20u);
   *read = 0u;
   *write = 0u;
   assert(AppleAgxPlatformProviderPublishRun(
       &bindings, &io, AppleAgxG13QueueTa, message));
   assert(*write == 1u);
-  assert(memcmp(storage[15], message, sizeof(message)) == 0);
-  assert(fake.LastDoorbell == 4u);
+  assert(memcmp(storage[18], message, sizeof(message)) == 0);
+  assert(fake.LastDoorbell == 8u);
 
-  read = (volatile APPLE_AGX_BACKEND_U32 *)(storage[4] + 0x00u);
-  write = (volatile APPLE_AGX_BACKEND_U32 *)(storage[4] + 0x20u);
+  read = (volatile APPLE_AGX_BACKEND_U32 *)(storage[7] + 0x00u);
+  write = (volatile APPLE_AGX_BACKEND_U32 *)(storage[7] + 0x20u);
   *read = 2u;
   *write = 255u;
   assert(AppleAgxPlatformProviderPublishRun(
       &bindings, &io, AppleAgxG13Queue3d, message));
   assert(*write == 0u);
-  assert(memcmp(storage[16] + 255u * sizeof(message), message,
+  assert(memcmp(storage[19] + 255u * sizeof(message), message,
                 sizeof(message)) == 0);
-  assert(fake.LastDoorbell == 5u);
+  assert(fake.LastDoorbell == 9u);
 
-  read=(volatile APPLE_AGX_BACKEND_U32 *)(storage[5]+0x00u);
-  write=(volatile APPLE_AGX_BACKEND_U32 *)(storage[5]+0x20u);
+  read=(volatile APPLE_AGX_BACKEND_U32 *)(storage[8]+0x00u);
+  write=(volatile APPLE_AGX_BACKEND_U32 *)(storage[8]+0x20u);
   *read=0u; *write=0u;
   assert(AppleAgxPlatformProviderPublishRun(
       &bindings,&io,AppleAgxG13QueueCompute,message));
-  assert(*write==1u && memcmp(storage[17],message,sizeof(message))==0);
-  assert(fake.LastDoorbell==6u);
+  assert(*write==1u && memcmp(storage[20],message,sizeof(message))==0);
+  assert(fake.LastDoorbell==10u);
 
-  read = (volatile APPLE_AGX_BACKEND_U32 *)(storage[4] + 0x00u);
-  write = (volatile APPLE_AGX_BACKEND_U32 *)(storage[4] + 0x20u);
+  read = (volatile APPLE_AGX_BACKEND_U32 *)(storage[7] + 0x00u);
+  write = (volatile APPLE_AGX_BACKEND_U32 *)(storage[7] + 0x20u);
   *read = 1u;
   *write = 0u;
   assert(!AppleAgxPlatformProviderPublishRun(
@@ -922,7 +922,7 @@ static void test_deferred_bind_does_not_authorize_queue_creation(void) {
 
 int main(void) {
   test_deferred_bind_does_not_authorize_queue_creation();
-  test_exact_group1_bindings();
+  test_exact_group2_bindings();
   test_exact_run_channel_publication();
   test_persistent_owner_and_bounded_event_drain();
   test_bounded_poll_checks_timeout_after_empty_event_ring();

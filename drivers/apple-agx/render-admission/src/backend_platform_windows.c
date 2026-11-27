@@ -4290,7 +4290,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
   ULONGLONG message;
   ULONGLONG deadline;
   /* The pipe doorbells of the bound group-1 channels (Asahi gpu.rs run_job:
-   * pipe type | priority << 2 -> vertex 4, fragment 5, compute 6) and the
+   * pipe type | priority << 2 -> priority 2: vertex 8, fragment 9, compute 10) and the
    * device-control doorbell. */
   if (runtime == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
       runtime->Rtkit.Running == APPLE_AGX_RTKIT_FALSE ||

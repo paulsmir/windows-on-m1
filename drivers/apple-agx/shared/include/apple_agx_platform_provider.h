@@ -12,16 +12,23 @@
  *   m1n1/proxyclient/m1n1/fw/agx/channels.py (ChannelInfo group 1)
  *   m1n1/proxyclient/m1n1/fw/agx/initdata.py (ChannelInfo[13])
  *   m1n1/proxyclient/m1n1/agx/channels.py (TX/RX pointer publication)
- * Group-1 TA/3D use command state 3/4, ring 15/16 and doorbell 4/5.
+ * Group-2 (priority 2) TA/3D/compute use command state 6/7/8, ring 18/19/20
+ * and doorbell 8/9/10 (pipe type | priority << 2).  PIPE-PRIO2 2026-11-27:
+ * priority 2 is Asahi's default queue (Mesa DRM_ASAHI_PRIORITY_MEDIUM,
+ * file.rs queue_create: REALTIME - MEDIUM = 2; priority 1 is HIGH, which
+ * Asahi refuses to userspace) and the index macOS 15.7.8 rings for
+ * GravityMark (doorbells 0x08/0x09/0x0a, PATHB2-EXP2915).  The driver
+ * allocates and publishes all twelve command channels, so only the bound
+ * index changes; the QueueInfo priority tuple is a separate variable.
  * ChannelInfo[13] uses event state 26 and ring 27, with 0x100 entries of
  * 0x38 bytes.  Generated J313 sizes remain independently validated below.
  */
-#define APPLE_AGX_PLATFORM_TA_CHANNEL_INDEX 3u
-#define APPLE_AGX_PLATFORM_D3_CHANNEL_INDEX 4u
-#define APPLE_AGX_PLATFORM_COMPUTE_CHANNEL_INDEX 5u
-#define APPLE_AGX_PLATFORM_TA_DOORBELL 4u
-#define APPLE_AGX_PLATFORM_D3_DOORBELL 5u
-#define APPLE_AGX_PLATFORM_COMPUTE_DOORBELL 6u
+#define APPLE_AGX_PLATFORM_TA_CHANNEL_INDEX 6u
+#define APPLE_AGX_PLATFORM_D3_CHANNEL_INDEX 7u
+#define APPLE_AGX_PLATFORM_COMPUTE_CHANNEL_INDEX 8u
+#define APPLE_AGX_PLATFORM_TA_DOORBELL 8u
+#define APPLE_AGX_PLATFORM_D3_DOORBELL 9u
+#define APPLE_AGX_PLATFORM_COMPUTE_DOORBELL 10u
 #define APPLE_AGX_PLATFORM_COMMAND_RING_ENTRY_COUNT 0x100u
 #define APPLE_AGX_PLATFORM_EVENT_RING_ENTRY_COUNT 0x100u
 #define APPLE_AGX_PLATFORM_CHANNEL_READ_POINTER_OFFSET 0x00u
