@@ -4060,6 +4060,31 @@ static unsigned int AdmissionG4RenderParseFlags(ADMISSION_CONTEXT *adapter) {
 /* L1b: inside BeginJobAs only, the graph begin is the timed one. */
 #define AppleAgxGpuvaG3GraphBeginJob(g, s) AdmissionG3TimedGraphBeginJob(state, (g), (s))
 #endif
+/* B23 (U4): under State->Lock, before a scene of this process starts.
+ * Restores the KMD-owned tiler list words only while the manager is idle
+ * (no started scene of the process has finished its GPU work yet). */
+static VOID AdmissionG3RestoreManagerLists(ADMISSION_G3_STATE *state,
+    ADMISSION_G3_PROCESS *process, ULONG fence) {
+  ADMISSION_BACKEND_MEMORY_VIEW view;
+  const ADMISSION_G3_PRIVATE_SCENE *s;
+  unsigned restored = 0u;
+  for (s = process->PrivateScenes; s; s = s->Next)
+    if (s->Started && !s->GpuDone) return;
+  if (!process->PrivateManager.Generation ||
+      !NT_SUCCESS(AdmissionMemoryRuntimePrivateView(state->Adapter, &view)) ||
+      view.CpuAddress == NULL)
+    return;
+  if (!AppleAgxG3PrivateRestoreLists((unsigned char *)view.CpuAddress,
+          &process->PrivateManager, 1, &restored))
+    return;
+  ++state->ListRestoreChecks;
+  if (restored) {
+    state->ListRestoredWords += restored;
+    state->ListRestoreLastFence = fence;
+    KeMemoryBarrier();
+  }
+}
+
 static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
     ADMISSION_RENDER_CONTEXT *context, ULONG fence, BOOLEAN successor,
     const ADMISSION_RENDER_PACKET_DESCRIPTION *packet, ULONG *Refusal) {
@@ -4231,6 +4256,7 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
   if (refusal == 0u) {
     if (private_scene) {
       ADMISSION_BACKEND_IMAGE *image=&adapter->BackendImage;
+      AdmissionG3RestoreManagerLists(state, process, fence);
       private_scene->Started=1u;
       /* The exact scene hold pins this snapshot through joined completion. */
       image->G4Manager=&process->FirmwareManager;
