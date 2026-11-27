@@ -230,3 +230,81 @@ Consequences for C84 design:
    the UMD when every runtime wait queued ahead has been satisfied. Missing measurement before designing it: a UMD
    receipt per Execute (touches back buffer N?, ingress passed at replay?) to see whether back-buffer Executes are
    at frame end (release usually already arrived) or at frame start (they would stall).
+
+## REVISION 2 (architect review 2026-11-27): event-driven C2, narrow variant N, receipt run first
+Architect ruling: 91 % of GM Executes are issued while a runtime wait is pending, and in 32 % of frames our owner work
+starts on the GPU before the release (p50 2.7 ms early). That is the Windows contract being skipped. C reopens in an
+event-driven form, C2. N stays as a fallback variant, not a replacement. No C2 code runs on the bench before the receipt
+run (KIT-C84R) has priced C2 and N.
+
+### WINDOWS CONTRACT
+- `ID3D12CommandQueue::Wait(F, X)` orders every later `ExecuteCommandLists` on the queue behind `F >= X` (GPU-side
+  wait). DXGI/the runtime insert the swapchain back-buffer release wait the same way: CPU-signalled by the compositor
+  (pid 0x540 in EXP2996-dx), FUTURE at issue, one per Present.
+- The runtime does not tell the UMD about the wait (no pfnWaitForFence call for core queues, EXP2991). It submits the wait
+  to the kernel contexts it knows for the queue. EXP2994 PREMISE_HOLDS: a pending runtime Wait holds the queue's second
+  context, created with `pfnCreateContextVirtualCb(hRTCommandQueue)`. Unwaited ingress signals passed in 0-1 us, so a
+  single read right after the signal tells "no wait pending".
+- `pfnWaitForSynchronizationObjectFromCpuCb` with `hAsyncEvent` returns at once and signals the event when the fence
+  reaches the value (d3dumddi.h). This is the documented non-polling CPU wait.
+- App-visible lifetime: the app may not reset an allocator, release a resource or rewrite descriptors before its own
+  fence after the Execute completes. C83 signals that fence only after owner completion.
+
+### AGX / ASAHI CONTRACT
+- Our replay builds owner jobs on the owner context. The firmware only sees those jobs, never the runtime queue, so the
+  ordering has to be enforced in the UMD before the owner submission. Asahi has no Windows counterpart: its syncobj waits
+  are in the submit ioctl, in the same position. No KMD or firmware change.
+- C83 egress: every Execute leaves `wait(owner fence V_k)` on the queue context, so the app's fence orders behind owner
+  completion. It must stay behind deferred work (C2 keeps it in FIFO order).
+
+### TRANSLATION (C2)
+1. Execute k: `v = ++seq`, one `SignalSynchronizationObjectFromGpu` on the second context with `v`, then **one
+   non-blocking read** of the CPU-visible completed value. No poll.
+2. Passed and the owner FIFO empty: today's path, byte-identical (record → replay → submit → C83 egress signal).
+3. Not passed, or the FIFO not empty: the Execute's lists go into the owner FIFO {lists, v, the egress value} behind a
+   gate. Later Executes queue behind it in order, including their egress signals. The Execute call returns.
+4. One persistent worker per device (not per Execute) waits on the head's event. The event is armed by the Execute thread
+   with `pfnWaitForSynchronizationObjectFromCpuCb(hAsyncEvent)`. When it fires, the worker replays and submits the head
+   under the owner lock with the same code as step 2. It then drains every following FIFO entry whose own ingress has
+   passed, re-arming on the first that has not.
+5. Egress: an entry's C83 egress wait is issued only after its own replay, so the app's fence never passes before
+   deferred work. Answer 4's lifetime argument holds. Regression probe: an app thread that, right after its own fence
+   wait, resets the allocator and releases the resources of a list that was deferred. GREEN = no use-after-free receipt
+   and correct output; RED today is impossible because nothing is deferred.
+6. State machine (offline RED/GREEN, a host-compiled header like the receipt ring), queue state
+   IDLE → DEFERRING (FIFO non-empty) → DRAINING → IDLE, plus terminal REMOVED:
+   - device removal: pending entries are dropped and receipted, their egress fences are signalled with the error path
+     the runtime expects (device-removed HRESULT on the next Execute);
+   - worker shutdown with entries pending (queue or device destroy): entries are dropped with a receipt, fail-closed,
+     never replayed after destroy;
+   - a wait-arm failure: the entry replays at once with a receipt (deliberate, recorded contract violation) rather than
+     hanging.
+   GREEN requires every transition tested, including an event that never fires (TDR path: the worker exits on stop).
+7. No added latency when no wait is pending: the hot path adds one signal and one read (EXP2994 unwaited pass 0-1 us).
+   Measured on the CS path and the QWAIT probe in the C2 run.
+
+### NARROW VARIANT N (fallback, the owner chooses)
+Same machinery, but the gate holds only Executes whose lists write a swapchain buffer (RTV / clear / copy / resolve
+destination is a presentation resource), plus everything queued behind them. It does not make QWAIT CPULATE / OTHERQ pass
+(they gate ordinary resources), so it is not conformance. It protects the back buffer the release wait guards and costs
+only what the swapchain Executes wait.
+
+### ACCEPTANCE (architect)
+QWAIT CPULATE and OTHERQ PASS; suite unchanged; no added latency without a pending wait (CS path and probe); GM FULL cost
+reported against the 4.2 % bound. If FULL costs > 1 %, the full-vs-narrow choice goes to the owner with the numbers.
+
+### WHAT IS STILL UNKNOWN
+- Whether dxgkrnl queues the swapchain release wait on our second context in every presentation mode. The receipt run
+  covers GM windowed 1280x720 (DXGI flip model through DWM, the bench's GM configuration), the GM FULL run (the same
+  window mode at the benchmark's FULL length) and the QWAIT probe (an application Wait, not a swapchain).
+  Not covered: true exclusive fullscreen / independent flip, DWM-off paths, and multi-adapter.
+- Whether swapchain-writing Executes sit at frame end (release already arrived: N cheap) or at frame start (they wait).
+  The receipt's position field answers this.
+- The GPU backlog credit. The receipt's C2/N price is an upper bound: today's GPU start of each Execute's first job is
+  compared with submit + wait. The FULL run of C2 itself gives the real number.
+
+### Receipt run (diagnostic package, point 5), mode APPLE_AGX_D3D12_INGRESS_PROBE=2
+Per Execute measure-d3d12-ingress-exec {Execute number, ingress value, pending at issue (single read), writes a
+swapchain buffer, position since the queue's Present, issue qpc, us from issue to pass}. The pass time comes from the
+same OS wait C2 uses (hAsyncEvent + one persistent worker per queue), so the run also tests the C2 mechanism.
+tools/agx_ingress_exec.py → INGRESS_EXEC / _WAIT / _SWAPCHAIN / _POSITION, C2_PRICE / N_PRICE, ETW_CHECK.
