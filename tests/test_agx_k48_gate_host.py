@@ -57,6 +57,19 @@ class GateHost(unittest.TestCase):
         self.assertEqual(v, "PASS_SORTED", o)
         self.assertIn("windowed True", o)
 
+    def test_exp3015_params_counter_inside_slot_range(self):
+        """EXP3015 (K48W 3008, hardware): GM binds slots and counter at the start of their own views (cb[6] = cb[12] = 0),
+        so the counter word (55) also lies in the slots window, and the slots UAV changes there once the appended items
+        reach slot 55. The mock above assumed separate offsets (2000 / 3000), so the tool never saw two counter
+        candidates; on hardware it refused 'counter UAV not found: [3, 4]'. RED with the tool before c2b6c86c7."""
+        d = self.d / "g3015"; d.mkdir()
+        out, rec = run(self.exe, d, "gm3015")
+        self.assertEqual([r[1] for r in rec], ["00000001", "00000002"], out)
+        self.assertIn("APP_STATE counter 57 first_slot 1000", out)
+        v, o = self.verdict(d)
+        self.assertIn("K48_GATE_COUNTER candidates [3, 4] -> counter/flag-only [4]", o)
+        self.assertEqual(v, "PASS_SORTED", o)
+
     def test_small_views_full_capture(self):
         d = self.d / "small"; d.mkdir()
         out, rec = run(self.exe, d, "small")

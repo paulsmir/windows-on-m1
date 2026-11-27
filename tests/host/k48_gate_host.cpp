@@ -109,7 +109,10 @@ static HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *, const AGX_D3D12_COMPUTE 
 
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
-  const bool big = !strcmp(argv[2], "big");
+  /* gm3015: EXP3015's real params - cb[6] = cb[12] = 0 (slots and counter each at the start of their own UAV view),
+   * so the counter word 55 lies inside the slots range; 52 items before, so the appended slot words cover word 55. */
+  const bool gm3015 = !strcmp(argv[2], "gm3015");
+  const bool big = gm3015 || !strcmp(argv[2], "big");
   g_fail_readback = argc > 3 && !strcmp(argv[3], "noreadback");
   AGX_D3D12_OWNER owner = {};
   /* GM-like bindings: five root UAV views spanning the rest of their buffers; params b1 as root constants */
@@ -129,7 +132,16 @@ int main(int argc, char **argv) {
   params[4] = 100;     /* records at vec4 100 */
   params[6] = 2000;    /* slots at word 2000 */
   params[12] = 3000;   /* counter at word 3055 */
-  *reinterpret_cast<UINT *>(static_cast<char *>(buf[4].Cpu) + 0x1000 + 4 * 3055) = 7; /* items before */
+  UINT before = 7;
+  if (gm3015) {
+    params[0] = 0x249f0;
+    params[4] = 0x92860;
+    params[6] = 0;
+    params[12] = 0;
+    before = 52;
+  }
+  const UINT ctrw = params[12] + 55;
+  *reinterpret_cast<UINT *>(static_cast<char *>(buf[4].Cpu) + 0x1000 + 4 * ctrw) = before; /* items before */
   AGX_D3D12_CBV cbvs[AGX_D3D12_CBV_SLOTS] = {};
   cbvs[1].Data = params;
   cbvs[1].Bytes = sizeof(params);
@@ -140,8 +152,8 @@ int main(int argc, char **argv) {
                                           0x97efffb3u);
   printf("GATE_HR 0x%08x\n", (unsigned)hr);
   /* the application continues with OUR outputs: counter = 7 + 5, records in our order */
-  const UINT c = *reinterpret_cast<UINT *>(static_cast<char *>(buf[4].Cpu) + 0x1000 + 4 * 3055);
-  const UINT s0 = *reinterpret_cast<UINT *>(static_cast<char *>(buf[3].Cpu) + 0x1000 + 4 * (2000 + 7));
+  const UINT c = *reinterpret_cast<UINT *>(static_cast<char *>(buf[4].Cpu) + 0x1000 + 4 * ctrw);
+  const UINT s0 = *reinterpret_cast<UINT *>(static_cast<char *>(buf[3].Cpu) + 0x1000 + 4 * (params[6] + before));
   printf("APP_STATE counter %u first_slot %u\n", c, s0);
   AgxD3d12OwnerK48GatePoll(&owner);
   k48_gate_destroy(&owner);
