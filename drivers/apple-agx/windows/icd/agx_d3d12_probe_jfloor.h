@@ -308,6 +308,9 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
          * timed burst; its records are older than t0 and never collected. */
         QueryPerformanceCounter(&now);
         filler_us = holds ? 1e6 * (double)(now.QuadPart - t0.QuadPart) / (double)f.QuadPart / (double)holds : 0.0;
+        /* v2.3 (EXP2989: submits behind queue->Wait run 1.5-4.4x slower than ungated ones, so an ungated pass undersized
+         * the prefix): the sizing pass is queued behind its own gate value, like the timed burst */
+        if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Wait(queue, gate, ++gate_value);
         QueryPerformanceCounter(&t0);
         for (UINT i = 0; i < JFLOOR_N && SUCCEEDED(hr); ++i) {
             ID3D12CommandList *one[] = {(ID3D12CommandList *)list[i]};
@@ -316,6 +319,7 @@ static int jfloor(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *
         QueryPerformanceCounter(&t1);
         pass_us = 1e6 * (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart;
         if (SUCCEEDED(hr)) hr = ID3D12CommandQueue_Signal(queue, fence, last = ++signal);
+        if (SUCCEEDED(hr)) hr = ID3D12Fence_Signal(gate, gate_value);
         if (SUCCEEDED(hr)) hr = clktwin_wait(fence, event, last);
         if (filler_us > 0.0) {
             const double want = 1.5 * pass_us / filler_us + 2.0;

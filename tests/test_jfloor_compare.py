@@ -186,6 +186,9 @@ class Wiring(unittest.TestCase):
         self.assertIn('const double want = 1.5 * pass_us / filler_us + 2.0;', h)
         self.assertIn('for (UINT j = 0; j < fillers && SUCCEEDED(hr); ++j)', h)
         self.assertLess(h.index('pass_us = 1e6'), h.index('hr = q3_completions(device, 0, rec);'))
+        # v2.3: the sizing pass sits behind its own gate value (EXP2989: gated submits are 1.5-4.4x slower)
+        sz = h[h.index('v2.3 (EXP2989'):h.index('pass_us = 1e6')]
+        self.assertIn('ID3D12CommandQueue_Wait(queue, gate, ++gate_value)', sz)
         # v2.2 group sweep on both sides: whole SIMD groups, same thread count, same fit line
         for k in j.SWEEP_SHAPES:
             self.assertIn(f'"{k}"', h)
