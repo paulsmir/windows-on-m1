@@ -147,7 +147,8 @@ class ThermalContract(unittest.TestCase):
                               ("t2", "J313AppleSmcThermalT2.asl.inc"),
                               ("t1b", "J313AppleSmcThermalT1B.asl.inc"),
                               ("t1c", "J313AppleSmcThermalT1C.asl.inc"),
-                              ("t1e", "J313AppleSmcThermalT1E.asl.inc")):
+                              ("t1e", "J313AppleSmcThermalT1E.asl.inc"),
+                              ("t1p", "J313AppleSmcThermalT1P.asl.inc")):
             self.assertEqual((ACPI / name).read_text(), gen.render(cfg(), profile), name)
 
     def aml_lines_vs_t1(self, profile):
@@ -175,6 +176,38 @@ class ThermalContract(unittest.TestCase):
         zone = lambda n: asl[asl.index(f"ThermalZone ({n})"):].split("\n}\n")[0]
         self.assertIn("CLU0.CPU0", zone("TZCE"))
         self.assertNotIn("CLU0", zone("TZCP") + zone("TZBT"))
+
+    def test_t1p_is_t1_without_tzcp_passive_objects(self):
+        # architect go 2026-11-27 (TZ1P01): MACOS_NO_THROTTLE on the P-only twin -> TZCP carries no passive
+        # trip; one variable against T1. Every other line, the TSN0 fail-safe and TZCE/TZBT included, is T1's.
+        code = lambda a: [l.strip() for l in a.splitlines() if not l.lstrip().startswith("//")]
+        t1, t1p = code(gen.render(cfg(), "t1")), code(gen.render(cfg(), "t1p"))
+        from collections import Counter
+        removed = list((Counter(t1) - Counter(t1p)).elements())
+        self.assertEqual(list((Counter(t1p) - Counter(t1)).elements()), [])  # nothing added
+        asl, ref = gen.render(cfg(), "t1p"), gen.render(cfg(), "t1")
+        tz = lambda a, n: a[a.index(f"ThermalZone ({n})"):].split("\n}\n")[0]
+        for o in ("_PSV", "_TC1", "_TC2", "_TSP", "_PSL", "_CRT", "_HOT"):
+            self.assertNotIn(f"Name ({o},", tz(asl, "TZCP"), o)
+        self.assertIn("Name (_DEP, Package () { \\_SB.TSN0 })", tz(asl, "TZCP"))
+        self.assertEqual(tz(asl, "TZCE"), tz(ref, "TZCE"))
+        self.assertEqual(tz(asl, "TZBT"), tz(ref, "TZBT"))
+        head = lambda a: code(a[:a.index("ThermalZone")])
+        self.assertEqual(head(asl), head(ref))  # sensor devices and their fail-safe values unchanged
+        self.assertEqual(sorted(removed), sorted(["Name (_PSV, 3832)", "Name (_TC1, 1)", "Name (_TC2, 1)",
+                                                  "Name (_TSP, 10)", "Name (_PSL, Package () { \\_SB.SOC.CLU1.CPU4,",
+                                                  "\\_SB.SOC.CLU1.CPU5,", "\\_SB.SOC.CLU1.CPU6,", "\\_SB.SOC.CLU1.CPU7 })"]))
+        self.assertEqual(len(t1) - len(t1p), 8)
+
+    def test_passive_false_refusals(self):
+        def refuses(mut):
+            c = cfg()
+            mut(c)
+            with self.assertRaises(ValueError):
+                gen.validate(c)
+        refuses(lambda c: c["profiles"]["t1p"]["zones"]["TZCP"].__setitem__("passive", "no"))     # boolean only
+        refuses(lambda c: c["profiles"]["t1p"]["zones"]["TZCP"].__setitem__("tc2", 3))           # no passive constants beside passive false
+        gen.validate(cfg())
 
     def test_t1c_constants(self):
         self.assertEqual(self.aml_lines_vs_t1("t1c"), [

@@ -47,6 +47,9 @@
               "TZCE": {"tc1": 0, "tc2": 3, "tsp_ds": 10, "why": "integral only, 3x the T1 slope"}}},
     "t1e": {"why": "T1E: T1 with one change, TZCE _PSL = the E cluster: Te3z is an eACC sensor (ADT smctempsensor0 key list vs MTR names) and the E cluster ran at its top state, never limited, in every FULL of EXP2960/EXP2961",
             "zones": {
-              "TZCE": {"psl": "e_cluster", "why": "limit the cluster whose sensor this is; TZCP keeps the P cluster"}}}
+              "TZCE": {"psl": "e_cluster", "why": "limit the cluster whose sensor this is; TZCP keeps the P cluster"}}},
+    "t1p": {"why": "T1P: T1 with one change, TZCP has no passive trip: the macOS twin held the P cluster at 2988 MHz with Nominal pressure for the whole 600 s P-only block (EXP3005, coverage PASS on the raw file in EXP3010), so a TCMz passive trip is not Apple behaviour for that load; the zone stays for temperature reporting",
+            "zones": {
+              "TZCP": {"passive": false, "why": "no _PSV/_TC1/_TC2/_TSP/_PSL; TZCE (Te3z, P-cluster _PSL) remains the CPU passive zone; _CRT only by the owner's word"}}}
   }
 }
