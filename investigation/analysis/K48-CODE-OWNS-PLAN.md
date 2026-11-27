@@ -208,3 +208,27 @@ targets in decimal, and I read them as hex.
 - **What does not carry over.** It is not the size of the same defect in ours: our k48 has 6 pure-shift sites of that form, 1 of them in the loop.
 - **Static estimate of the fix.** The address-fusing fix (fold `amul(ishl(x,b),c)` in our D3D lowering, optional peel) removes 6-19 address ops in k48, a static estimate of 0.02-0.06 ms.
 - **Larger static difference, still to be priced.** The loop has 38 register-to-register movs in ours vs 4 in Apple's, plus Apple's shared 64-bit row base in GPRs. Diagnosis evidence is in the GPU-line scratchpad m2diag/.
+
+## Where the two candidate compiler items are decided today (architect item 3; note only, for use if M5 or M6 comes out OWNS)
+Source: upstream Mesa 9aa1215 at `.local/reference/mesa/src/asahi/compiler`. Our projection touches only scheduling (agx_compile.c, agx_compiler.h, agx_pressure_schedule.c).
+
+**M5: in-loop register moves (ours 38, Apple 4).**
+- **Phi webs.** `agx_ra` builds phi webs with union-find (`agx_register_allocate.c:1430-1444`).
+- **Allocation is greedy.** `pick_regs` tries to give a phi source the register of its phi: `try_coalesce_with`, then the already-assigned loop phi register (`:980-997`).
+- **When that fails, RA inserts copies.** The register is taken by a value still live, which is likely at 127 GPRs (I). The copies are:
+  - `agx_emit_move_before_phi` (`:556-600`);
+  - predecessor-end parallel copies joined by a new phi (`:690-724`);
+  - both lowered to movs/swaps by `agx_lower_parallel_copy.c`.
+- **No coalescing pass.** There is no separate pre-RA coalescing pass. The decision is the greedy assignment order plus register pressure.
+- **Fix sites, in order of locality:**
+  - (a) Priority to phi webs on address chains inside `pick_regs`: reserve the web's register when the loop header is entered.
+  - (b) Lower pressure ahead of RA so the greedy coalescing succeeds, in our projected `agx_pressure_schedule.c`.
+  - (c) A pre-RA web-based coalescer: larger, upstream-shaped.
+- **Measure first.** The xor swaps seen in the fold+peel builds come from the same parallel-copy lowering.
+
+**M6: a shared 64-bit row base vs uniform base + per-load add.**
+- **The base.** It is a `load_preamble` uniform, hoisted by `agx_nir_opt_preamble` (`agx_compile.c:2983`).
+- **The per-load add.** Each load keeps `iadd(row, k)` as its 32-bit index. The k differ per load, so CSE cannot merge them: NIR `nir_opt_cse` (`agx_compile.c:2798`, `:3019`, `:3042`) and backend `agx_opt_cse` (`:3379`).
+- **Apple's form already exists in Mesa, 64-bit only.** `fuse_lea` has it as `A + (#b + c)·2^s -> ulea(ulea(a, c, s), b, s)` (`agx_nir_algebraic.py`, 64-bit block at lines 239-265, rule at 244). That gives one shared 64-bit base `ulea(a, c, s)` and an immediate index b per load.
+- **Why our offsets miss it.** They reach the pass as 32-bit `u2u64(iadd(#K, amul(c, d)))`, which the relaxed 32-bit rules (268-311) fold into a 32-bit index instead.
+- **Work item.** A 32-bit-offset variant of the 244 rule, gated on sharing: the same `c` used by ≥ N loads in one block. The diagnosis's unconditional version (M2_FUSE mode 4) raised GPRs to 143 and occupancy fell to 704. The gate must be part of the rule, and the never-worse corpus gate applies.
