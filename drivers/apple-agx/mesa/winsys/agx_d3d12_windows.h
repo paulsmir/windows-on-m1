@@ -323,6 +323,11 @@ HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *C
  * (see the gate header); K48GatePoll writes the gate file once its buffers are free. */
 unsigned AgxD3d12OwnerShaderReplaceGate(unsigned Tag, char *Dir, unsigned DirBytes);
 void AgxD3d12OwnerShaderReplaceForce(int On);
+/* M2 fold gate (APPLE_AGX_D3D12_FOLD_GATE=<16 hex hash>:<nth>:<dir>): FoldGate is nonzero for the named shader's tag;
+ * FoldGateMode sets this thread's address-fold override for the next compiles (0 environment, 1 off, 2 on). The
+ * gate then runs as above with the shadow = the same translation compiled with the fold on, ours with it off. */
+unsigned AgxD3d12OwnerFoldGate(unsigned Tag);
+void AgxD3d12OwnerFoldGateMode(int Mode);
 HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *Ours, const AGX_D3D12_COMPUTE *Shadow,
                              const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS],
                              const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],

@@ -302,17 +302,18 @@ agx_win32_address_fold_enabled(void)
    return !(env && env[0] == '0' && !env[1]);
 }
 
-/* agx_compile_shader_nir with the never-worse address fold. nir is compiled
- * unfolded as before (and is left as that compile leaves it); a clone is
- * compiled folded when the fold changes it, and out receives the better
- * binary. *rewrites (may be NULL): the fold's rewrite count. */
+/* agx_compile_shader_nir with the never-worse address fold, the fold tried
+ * only when enabled. nir is compiled unfolded as before (and is left as
+ * that compile leaves it); a clone is compiled folded when the fold changes
+ * it, and out receives the better binary. *rewrites (may be NULL): the
+ * fold's rewrite count. */
 static inline enum agx_win32_address_fold_result
-agx_win32_compile_address_fold(nir_shader *nir, struct agx_shader_key *key,
-                               struct agx_shader_part *out, unsigned *rewrites)
+agx_win32_compile_address_fold_mode(nir_shader *nir, struct agx_shader_key *key,
+                                    struct agx_shader_part *out, unsigned *rewrites, bool enabled)
 {
    unsigned count = 0;
    nir_shader *folded = NULL;
-   if (agx_win32_address_fold_enabled()) {
+   if (enabled) {
       folded = nir_shader_clone(NULL, nir);
       if (!agx_win32_fold_address_scale(folded, &count)) {
          ralloc_free(folded);
@@ -336,6 +337,14 @@ agx_win32_compile_address_fold(nir_shader *nir, struct agx_shader_key *key,
    free(out->binary);
    *out = alt;
    return AGX_WIN32_ADDRESS_FOLD_KEPT;
+}
+
+/* the production entry: the fold unless APPLE_AGX_D3D_ADDRESS_FOLD=0 */
+static inline enum agx_win32_address_fold_result
+agx_win32_compile_address_fold(nir_shader *nir, struct agx_shader_key *key,
+                               struct agx_shader_part *out, unsigned *rewrites)
+{
+   return agx_win32_compile_address_fold_mode(nir, key, out, rewrites, agx_win32_address_fold_enabled());
 }
 
 #endif

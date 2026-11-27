@@ -533,6 +533,13 @@ static unsigned g_split_after_tag;        /* APPLE_AGX_D3D12_SPLIT_AFTER=<hex> *
 static unsigned g_trav_observe;           /* APPLE_AGX_D3D12_TRAV_OBSERVE=1 */
 static char g_shader_replace_dir[MAX_PATH];
 static thread_local bool t_shader_replace_force;
+/* M2 fold gate (APPLE_AGX_D3D12_FOLD_GATE=<16 hex hash>:<nth>:<dir>): the gate of the K48 machinery with no blob; the
+ * main pipeline of that shader is compiled with the address fold forced off and the shadow with it forced on
+ * (agx_win32_address_fold.h, the projected agx_win32_fold_gate_compile reads t_fold_gate_mode before the
+ * APPLE_AGX_D3D_ADDRESS_FOLD environment). Mode 0 = environment, 1 = off, 2 = on; set only around those two
+ * compiles on the compiling thread. */
+static unsigned g_fold_gate;
+static thread_local int t_fold_gate_mode;
 static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
   char spec[600];
   UINT v[4] = {};
@@ -559,9 +566,28 @@ static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
       CloseHandle(file);
     }
   }
+  char fold[MAX_PATH + 40];
+  const DWORD fold_length = GetEnvironmentVariableA("APPLE_AGX_D3D12_FOLD_GATE", fold, sizeof(fold));
+  if (fold_length && fold_length < sizeof(fold)) {
+    unsigned long long fold_hash = 0;
+    const char *rest = NULL;
+    char *colon = NULL;
+    const unsigned long nth = agx_win32_replace_spec(fold, &fold_hash, &rest) ? strtoul(rest, &colon, 10) : 0ul;
+    if (nth && colon && *colon == ':' && colon[1]) {
+      /* no blob in this mode: a blob named by APPLE_AGX_D3D12_SHADER_REPLACE is not used */
+      free(g_shader_replace_data);
+      g_shader_replace_data = NULL;
+      g_shader_replace_size = 0;
+      g_fold_gate = 1u;
+      hash = fold_hash;
+      g_shader_replace_hash = fold_hash;
+      g_shader_replace_gate = static_cast<unsigned>(nth);
+      strncpy_s(g_shader_replace_dir, sizeof(g_shader_replace_dir), colon + 1, _TRUNCATE);
+    }
+  }
   char gate[MAX_PATH + 16];
   const DWORD gate_length = GetEnvironmentVariableA("APPLE_AGX_D3D12_K48_GATE", gate, sizeof(gate));
-  if (gate_length && gate_length < sizeof(gate)) {
+  if (!g_fold_gate && gate_length && gate_length < sizeof(gate)) {
     char *colon = NULL;
     const unsigned long nth = strtoul(gate, &colon, 10);
     if (nth && colon && *colon == ':' && colon[1]) {
@@ -580,18 +606,20 @@ static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
   n = GetEnvironmentVariableA("APPLE_AGX_D3D12_TRAV_OBSERVE", knob, sizeof(knob));
   g_trav_observe = n == 1u && knob[0] == '1';
   v[0] = (g_shader_replace_data ? 1u : 0u) | (g_shader_replace_gate ? 2u : 0u) | (g_shader_replace_profile << 2) |
+         (g_fold_gate ? 64u : 0u) |
          (g_launch_dump_tag ? 8u : 0u) | (g_split_after_tag ? 16u : 0u) | (g_trav_observe ? 32u : 0u);
   v[1] = static_cast<UINT>(g_shader_replace_size);
   v[2] = static_cast<UINT>(hash >> 32);
   v[3] = static_cast<UINT>(hash);
-  AdmissionUmdDiagnostic("measure-d3d12-shader-replace-setup", g_shader_replace_data ? S_OK : E_INVALIDARG, v, 4);
+  AdmissionUmdDiagnostic("measure-d3d12-shader-replace-setup", g_shader_replace_data || g_fold_gate ? S_OK : E_INVALIDARG,
+                         v, 4);
   return TRUE;
 }
 extern "C" const uint8_t *agx_win32_shader_replace_lookup(mesa_shader_stage stage, size_t *size) {
   if (stage != MESA_SHADER_COMPUTE || !size) return NULL;
   InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
   const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
-  if (!g_shader_replace_data || !tag || tag->Hash != g_shader_replace_hash) return NULL;
+  if (g_fold_gate || !g_shader_replace_data || !tag || tag->Hash != g_shader_replace_hash) return NULL;
   if (g_shader_replace_gate && !t_shader_replace_force) return NULL; /* gate mode: only the shadow compile */
   *size = g_shader_replace_size;
   return g_shader_replace_data;
@@ -599,6 +627,24 @@ extern "C" const uint8_t *agx_win32_shader_replace_lookup(mesa_shader_stage stag
 /* gate mode (APPLE_AGX_D3D12_K48_GATE=<nth dispatch>:<dir>, agx_d3d12_k48_gate.h): the normal compile stays
  * ours and the DDI compiles a shadow pipeline with the force flag; 0 = not the gate shader / not configured */
 extern "C" void AgxD3d12OwnerShaderReplaceForce(int on) { t_shader_replace_force = on != 0; }
+/* M2 fold gate: nonzero when APPLE_AGX_D3D12_FOLD_GATE names the shader with this tag */
+extern "C" unsigned AgxD3d12OwnerFoldGate(unsigned tag) {
+  InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
+  return g_fold_gate && g_shader_replace_gate && static_cast<unsigned>(g_shader_replace_hash) == tag ? 1u : 0u;
+}
+extern "C" void AgxD3d12OwnerFoldGateMode(int mode) { t_fold_gate_mode = mode == 1 || mode == 2 ? mode : 0; }
+/* the projected agx_win32_fold_gate_compile (agx_state.c, this build only) */
+extern "C" int agx_win32_fold_gate_mode(void) { return t_fold_gate_mode; }
+/* measure-d3d12-fold-gate {hash hi, hash lo, mode (1 main: fold off, 2 shadow: fold on), fold result (0 no
+ * candidate, 1 folded binary kept, 2 unfolded kept), binary fnv, binary bytes, instructions}; the shadow's
+ * result 1 is "fold kept 1", anything else makes the gate vacuous (agx_fold_gate.py: INCONCLUSIVE) */
+extern "C" void agx_win32_fold_gate_receipt(uint32_t mode, uint32_t result, uint32_t fnv, uint32_t bytes,
+                                            uint32_t instrs) {
+  const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
+  const UINT v[7] = {tag ? static_cast<UINT>(tag->Hash >> 32) : 0u, tag ? static_cast<UINT>(tag->Hash) : 0u, mode,
+                     result, fnv, bytes, instrs};
+  AdmissionUmdDiagnostic("measure-d3d12-fold-gate", S_OK, v, 7);
+}
 extern "C" unsigned AgxD3d12OwnerLaunchDumpTag(void) {
   InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
   return g_launch_dump_tag;
@@ -613,7 +659,9 @@ extern "C" unsigned AgxD3d12OwnerTravObserveEnabled(void) {
 }
 extern "C" unsigned AgxD3d12OwnerShaderReplaceGate(unsigned tag, char *dir, unsigned dir_bytes) {
   InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
-  if (!g_shader_replace_gate || !g_shader_replace_data || static_cast<unsigned>(g_shader_replace_hash) != tag) return 0u;
+  if (!g_shader_replace_gate || !(g_shader_replace_data || g_fold_gate) ||
+      static_cast<unsigned>(g_shader_replace_hash) != tag)
+    return 0u;
   if (dir && dir_bytes) strncpy_s(dir, dir_bytes, g_shader_replace_dir, _TRUNCATE);
   return g_shader_replace_gate;
 }
