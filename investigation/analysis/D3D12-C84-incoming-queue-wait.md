@@ -334,3 +334,17 @@ tools/agx_ingress_exec.py → INGRESS_EXEC / _WAIT / _SWAPCHAIN / _POSITION, C2_
 - (I) A conformant driver pays the same in this configuration: windowed flip model, GPU-bound below the refresh rate, two releases ahead. The release is "normally already satisfied" only when the frame rate exceeds the refresh rate or the swapchain gives one more buffer of slack.
 - (U) The 29 % of waits that cross three VSyncs are missed refreshes. Whether GM's own 55.8 fps explains them or our present-to-flip latency adds to them needs the per-frame join below.
 - **Measurement that would settle U.** Join the UMD present and GPU-completion receipts with this ETW through the sync anchor (dxg-sync-anchor.txt). Per frame, take GPU completion of frame K, then the token submission, then the VSync consumption. If completion is followed by consumption at the next VSync in nearly all frames, the cost is the contract plus the refresh, not our present timing.
+
+## For the owner, and the C2 kit's recording list (architect, 2026-11-27)
+**Comparison with macOS.** macOS GravityMark is itself display-paced by its drawable pool. The like-for-like comparison is therefore a conformant Windows run against macOS. If C2 costs frames, today's 8770 FULL is not that number, because it is measured while skipping the present-release wait.
+
+**Per GM arm, the C2 kit records:**
+- output refresh rate;
+- swapchain buffer count, swap effect, sync interval and present flags as GM passes them (tearing allowed or not);
+- presentation mode per frame (composed flip or independent flip), from receipts or DxgKrnl ETW;
+- median present interval and its spread;
+- frames whose wait crosses 2 VSyncs vs 3.
+
+**Extra arm pair, only if constructible without new code paths.** Run the same GM in a mode whose release is not VSync-paced: borderless fullscreen / independent flip, or tearing allowed if GM offers it. If C2 costs nothing there, the configuration model is confirmed. If our driver does not support that mode today, that is stated in the kit and becomes its own plan row.
+
+**Per-frame join for the 29 % of waits that cross three VSyncs.** Done after the C2 run, unless the C2 result is ambiguous without it.
