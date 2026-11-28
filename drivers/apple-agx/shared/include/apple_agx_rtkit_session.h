@@ -57,6 +57,18 @@ typedef struct _APPLE_AGX_RTKIT_SESSION {
   /* System messages answered during the stop as both references do: syslog
    * LOG and ioreport 0x8 / 0xc echoed on their endpoint. */
   APPLE_AGX_RTKIT_U32 StopEchoed;
+  /* Runtime drain (robustness row, 2026-11-28): system-endpoint messages
+   * seen, echoed (syslog LOG, ioreport 0x8/0xc), skipped (buffer requests;
+   * syslog INIT, debug, oslog, tracekit and unknown types), echoes deferred
+   * by a full inbox and dropped when the deferral ring was full. */
+  APPLE_AGX_RTKIT_U32 RuntimeSystemSeen, RuntimeEchoed;
+  APPLE_AGX_RTKIT_U32 RuntimeSkippedBuffer, RuntimeSkippedOther;
+  APPLE_AGX_RTKIT_U32 RuntimeEchoPending, RuntimeEchoDropped;
+  APPLE_AGX_RTKIT_U32 RuntimeSeenByEndpoint[16];
+  APPLE_AGX_RTKIT_U32 RuntimeLastSystemEndpoint;
+  APPLE_AGX_RTKIT_U64 RuntimeLastSystemPayload;
+  APPLE_AGX_RTKIT_U64 RuntimePendingPayload[8];
+  APPLE_AGX_RTKIT_U32 RuntimePendingEndpoint[8];
 } APPLE_AGX_RTKIT_SESSION;
 
 /* Called only after CPU_READY and handoff initialization, before HELLO. */

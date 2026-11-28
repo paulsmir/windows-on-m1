@@ -1,4 +1,5 @@
 #include "apple_agx_rtkit_session.h"
+#include "apple_agx_rtkit_endpoints.h"
 
 #define APPLE_AGX_RTKIT_SESSION_NULL ((void *)0)
 
@@ -55,6 +56,58 @@ static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionForceRunOff(
              : AppleAgxRtkitSessionResultCleanupFailed;
 }
 
+static void AppleAgxRtkitSessionRuntimeReset(APPLE_AGX_RTKIT_SESSION *Session) {
+  unsigned int i;
+  Session->RuntimeSystemSeen = Session->RuntimeEchoed = 0u;
+  Session->RuntimeSkippedBuffer = Session->RuntimeSkippedOther = 0u;
+  Session->RuntimeEchoPending = Session->RuntimeEchoDropped = 0u;
+  Session->RuntimeLastSystemEndpoint = 0u;
+  Session->RuntimeLastSystemPayload = 0u;
+  for (i = 0u; i < 16u; ++i) Session->RuntimeSeenByEndpoint[i] = 0u;
+  for (i = 0u; i < 8u; ++i) {
+    Session->RuntimePendingPayload[i] = 0u;
+    Session->RuntimePendingEndpoint[i] = 0u;
+  }
+}
+
+/* Runtime echo, non-blocking: a full inbox defers it (8 slots, oldest first
+ * on the next drain); a full deferral ring drops and counts it. */
+static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionRuntimeEcho(
+    APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io,
+    APPLE_AGX_RTKIT_U64 Payload, APPLE_AGX_RTKIT_U32 Endpoint) {
+  APPLE_AGX_ASC_BOOL sent = APPLE_AGX_ASC_FALSE;
+  APPLE_AGX_RTKIT_SESSION_RESULT result;
+  if (Session->RuntimeEchoPending == 0u) {
+    result = AppleAgxRtkitSessionAscResult(AppleAgxAscTrySend(Io, Payload, Endpoint, &sent));
+    if (result != AppleAgxRtkitSessionResultOk) return result;
+    if (sent) { ++Session->RuntimeEchoed; return AppleAgxRtkitSessionResultOk; }
+  }
+  if (Session->RuntimeEchoPending >= 8u) { ++Session->RuntimeEchoDropped; return AppleAgxRtkitSessionResultOk; }
+  Session->RuntimePendingPayload[Session->RuntimeEchoPending] = Payload;
+  Session->RuntimePendingEndpoint[Session->RuntimeEchoPending] = Endpoint;
+  ++Session->RuntimeEchoPending;
+  return AppleAgxRtkitSessionResultOk;
+}
+
+static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionRuntimeFlush(
+    APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io) {
+  while (Session->RuntimeEchoPending != 0u) {
+    APPLE_AGX_ASC_BOOL sent = APPLE_AGX_ASC_FALSE;
+    unsigned int i;
+    APPLE_AGX_RTKIT_SESSION_RESULT result = AppleAgxRtkitSessionAscResult(AppleAgxAscTrySend(
+        Io, Session->RuntimePendingPayload[0], Session->RuntimePendingEndpoint[0], &sent));
+    if (result != AppleAgxRtkitSessionResultOk) return result;
+    if (!sent) return AppleAgxRtkitSessionResultOk;
+    ++Session->RuntimeEchoed;
+    --Session->RuntimeEchoPending;
+    for (i = 0u; i < Session->RuntimeEchoPending; ++i) {
+      Session->RuntimePendingPayload[i] = Session->RuntimePendingPayload[i + 1u];
+      Session->RuntimePendingEndpoint[i] = Session->RuntimePendingEndpoint[i + 1u];
+    }
+  }
+  return AppleAgxRtkitSessionResultOk;
+}
+
 void AppleAgxRtkitSessionInitialize(APPLE_AGX_RTKIT_SESSION *Session) {
   if (Session == APPLE_AGX_RTKIT_SESSION_NULL)
     return;
@@ -81,6 +134,7 @@ void AppleAgxRtkitSessionInitialize(APPLE_AGX_RTKIT_SESSION *Session) {
   Session->StopFirstSkippedEndpoint = 0u;
   Session->StopFirstSkippedPayload = 0u;
   Session->StopEchoed = 0u;
+  AppleAgxRtkitSessionRuntimeReset(Session);
   Session->StopPhase = AppleAgxRtkitStopIdle;
 }
 
@@ -121,6 +175,7 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
   Session->StopFirstSkippedEndpoint = 0u;
   Session->StopFirstSkippedPayload = 0u;
   Session->StopEchoed = 0u;
+  AppleAgxRtkitSessionRuntimeReset(Session);
   AppleAgxRtkitBootInitialize(&Session->Boot);
 
   result = AppleAgxRtkitSessionAscResult(
@@ -277,7 +332,10 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionDrainRuntime(
       !AppleAgxRtkitBootIsReady(&Session->Boot) ||
       Session->StopPhase != AppleAgxRtkitStopIdle)
     return AppleAgxRtkitSessionResultInvalidState;
+  result = AppleAgxRtkitSessionRuntimeFlush(Session, Io);
+  if (result != AppleAgxRtkitSessionResultOk) return result;
   for (count = 0u; count < MaxMessages; ++count) {
+    APPLE_AGX_RTKIT_SYSTEM_ACTION action;
     result = AppleAgxRtkitSessionAscResult(
         AppleAgxAscTryReceive(Io, &message, &available));
     if (result != AppleAgxRtkitSessionResultOk) {
@@ -295,11 +353,31 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionDrainRuntime(
         decoded.Type == AppleAgxRtkitManagementPong) continue;
     /* The crash buffer was provisioned during bootstrap.  Do not allocate or
      * enter a blocking reply handshake from runtime notification polling. */
-    if (message.Endpoint == 1u && (message.Payload >> 52u) == 1u &&
+    if (message.Endpoint == APPLE_AGX_RTKIT_EP_CRASHLOG &&
+        APPLE_AGX_RTKIT_SYSTEM_TYPE(message.Payload) == APPLE_AGX_RTKIT_TYPE_CRASHLOG_CRASH &&
         Session->CrashlogReplySent) {
       Session->CrashlogCrashed = APPLE_AGX_RTKIT_TRUE;
       AppleAgxRtkitSessionCaptureFailureMailbox(Session, Io);
       return AppleAgxRtkitSessionResultFirmwareCrashed;
+    }
+    action = AppleAgxRtkitSystemClassify(message.Endpoint, message.Payload);
+    if (action != AppleAgxRtkitSystemNotSystem) {
+      /* Robustness row (2026-11-28): system endpoints the boot started are
+       * answered as Linux / m1n1 do (apple_agx_rtkit_endpoints.h), not
+       * treated as a protocol violation that fails the scheduler. */
+      ++Session->RuntimeSystemSeen;
+      ++Session->RuntimeSeenByEndpoint[message.Endpoint & 0xfu];
+      Session->RuntimeLastSystemEndpoint = message.Endpoint;
+      Session->RuntimeLastSystemPayload = message.Payload;
+      if (action == AppleAgxRtkitSystemEcho) {
+        result = AppleAgxRtkitSessionRuntimeEcho(Session, Io, message.Payload, message.Endpoint);
+        if (result != AppleAgxRtkitSessionResultOk) return result;
+      } else if (action == AppleAgxRtkitSystemSkipBuffer) {
+        ++Session->RuntimeSkippedBuffer;
+      } else {
+        ++Session->RuntimeSkippedOther; /* incl. crashlog messages other than a crash after the reply */
+      }
+      continue;
     }
     AppleAgxRtkitSessionCaptureFailureMailbox(Session, Io);
     return AppleAgxRtkitSessionResultProtocolViolation;
@@ -376,9 +454,8 @@ static void AppleAgxRtkitSessionNoteSkipped(APPLE_AGX_RTKIT_SESSION *Session,
  * are skipped and counted; syslog INIT (8) gets no reply in either. */
 static APPLE_AGX_RTKIT_BOOL AppleAgxRtkitSessionNeedsEcho(
     const APPLE_AGX_ASC_MESSAGE *Message) {
-  const APPLE_AGX_RTKIT_U32 type = (APPLE_AGX_RTKIT_U32)((Message->Payload >> 52u) & 0xffu);
-  return (APPLE_AGX_RTKIT_BOOL)((Message->Endpoint == 2u && type == 5u) ||
-                                (Message->Endpoint == 4u && (type == 0x8u || type == 0xcu)));
+  return (APPLE_AGX_RTKIT_BOOL)(AppleAgxRtkitSystemClassify(Message->Endpoint, Message->Payload) ==
+                                AppleAgxRtkitSystemEcho);
 }
 
 static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionWaitPower(

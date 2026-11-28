@@ -32,3 +32,24 @@ class AppleAgxRtkitSessionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RuntimeSystemMessageWiring(unittest.TestCase):
+    """Robustness row (2026-11-28): one endpoint table for boot, stop wait and runtime drain; every KMD runtime drain is
+    followed by the counts publisher (Wom1RtkitRuntimeMessages)."""
+
+    def test_one_table_no_literals(self):
+        boot = (SHARED / "src" / "apple_agx_rtkit_boot.c").read_text()
+        session = (SHARED / "src" / "apple_agx_rtkit_session.c").read_text()
+        self.assertIn("APPLE_AGX_RTKIT_SYSTEM_ENDPOINTS_STARTED", boot)
+        self.assertNotIn("0x51eu", boot)
+        self.assertIn("AppleAgxRtkitSystemClassify(", session)
+        self.assertNotIn("Endpoint == 2u && type == 5u", session)
+
+    def test_every_kmd_drain_publishes_the_counts(self):
+        import re
+        k = (ROOT / "drivers" / "apple-agx" / "render-admission" / "src" / "backend_platform_windows.c").read_text()
+        drains = re.findall(r"AppleAgxRtkitSessionDrainRuntime\(&runtime->Rtkit, &runtime->AscIo,\n\s*"
+                            r"APPLE_AGX_RTKIT_RUNTIME_DRAIN_LIMIT, &notifications\);\n\s*AdmissionRtkitRuntimePublish\(runtime\);", k)
+        self.assertEqual(len(drains), k.count("AppleAgxRtkitSessionDrainRuntime("))
+        self.assertGreaterEqual(len(drains), 3)

@@ -149,6 +149,27 @@ APPLE_AGX_ASC_RESULT AppleAgxAscSend(const APPLE_AGX_ASC_IO *Io,
   return AppleAgxAscResultOk;
 }
 
+APPLE_AGX_ASC_RESULT AppleAgxAscTrySend(const APPLE_AGX_ASC_IO *Io,
+                                        APPLE_AGX_ASC_U64 Payload,
+                                        APPLE_AGX_ASC_U32 Endpoint,
+                                        APPLE_AGX_ASC_BOOL *Sent) {
+  APPLE_AGX_ASC_U32 control;
+  if (Sent != APPLE_AGX_ASC_NULL) *Sent = APPLE_AGX_ASC_FALSE;
+  if (Io == APPLE_AGX_ASC_NULL || Io->Read32 == APPLE_AGX_ASC_NULL ||
+      Io->Write64 == APPLE_AGX_ASC_NULL || Sent == APPLE_AGX_ASC_NULL ||
+      Endpoint > 0xffu)
+    return AppleAgxAscResultInvalidArgument;
+  if (!Io->Read32(Io->Context, J313_AGX_G2_ASC_INBOX_CTRL_OFFSET, &control))
+    return AppleAgxAscResultTransportFailed;
+  if ((control & APPLE_AGX_ASC_MAILBOX_FULL) != 0u) return AppleAgxAscResultOk;
+  if (!Io->Write64(Io->Context, J313_AGX_G2_ASC_INBOX0_OFFSET, Payload) ||
+      !Io->Write64(Io->Context, J313_AGX_G2_ASC_INBOX1_OFFSET,
+                   (APPLE_AGX_ASC_U64)Endpoint))
+    return AppleAgxAscResultTransportFailed;
+  *Sent = APPLE_AGX_ASC_TRUE;
+  return AppleAgxAscResultOk;
+}
+
 APPLE_AGX_ASC_RESULT AppleAgxAscTryReceive(const APPLE_AGX_ASC_IO *Io,
     APPLE_AGX_ASC_MESSAGE *Message, APPLE_AGX_ASC_BOOL *Available) {
   APPLE_AGX_ASC_U32 control;

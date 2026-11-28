@@ -579,6 +579,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   /* H1 follow-up: the RTKit session result of the last restart ASC stop
    * (0xffffffff = not reached). */
   ULONG FwRestartSessionResult;
+  /* Wom1RtkitRuntimeMessages: the counts last written (seen + dropped + pending). */
+  ULONG RtkitRuntimePublished;
 } ADMISSION_PLATFORM_RUNTIME;
 
 /* rc90 build-ahead runs in the GPUVA G3 worker only (no SUBMIT receipts,
@@ -3933,6 +3935,18 @@ static unsigned char AdmissionFirmwareStopAsc(
     return 0u;
   AppleAgxRenderFlightStopped(&runtime->Initdata.RenderSharedMemory);
   return 1u;
+}
+
+/* Robustness row (2026-11-28): after a runtime drain, publish the system
+ * message counts when they changed (rare: the firmware's syslog / ioreport /
+ * debug traffic). PASSIVE_LEVEL only (the job worker's drains). */
+static VOID AdmissionRtkitRuntimePublish(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  const ULONG mark = runtime->Rtkit.RuntimeSystemSeen + runtime->Rtkit.RuntimeEchoDropped +
+                     runtime->Rtkit.RuntimeEchoPending + runtime->Rtkit.RuntimeEchoed;
+  if (mark == runtime->RtkitRuntimePublished || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  runtime->RtkitRuntimePublished = mark;
+  AdmissionRecordRtkitRuntime(runtime->Adapter, &runtime->Rtkit);
 }
 
 /* Warm restart (design 8.2 item 1): stop an ASC CPU whose firmware does not
@@ -8042,6 +8056,7 @@ AdoptedJob:
     APPLE_AGX_RTKIT_SESSION_RESULT notificationResult =
         AppleAgxRtkitSessionDrainRuntime(&runtime->Rtkit, &runtime->AscIo,
             APPLE_AGX_RTKIT_RUNTIME_DRAIN_LIMIT, &notifications);
+    AdmissionRtkitRuntimePublish(runtime);
     if (notificationResult != AppleAgxRtkitSessionResultOk) {
       InterlockedCompareExchange(&adapter->SchedulerFaulted,
           0x40000L | __LINE__, 0);
@@ -8314,6 +8329,7 @@ AdoptedKicked:
       APPLE_AGX_RTKIT_SESSION_RESULT notificationResult =
           AppleAgxRtkitSessionDrainRuntime(&runtime->Rtkit, &runtime->AscIo,
               APPLE_AGX_RTKIT_RUNTIME_DRAIN_LIMIT, &notifications);
+      AdmissionRtkitRuntimePublish(runtime);
       if (notificationResult != AppleAgxRtkitSessionResultOk) {
         InterlockedCompareExchange(&adapter->SchedulerFaulted,
             0x40000L | __LINE__, 0);
@@ -10944,6 +10960,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
       APPLE_AGX_RTKIT_SESSION_RESULT drain =
           AppleAgxRtkitSessionDrainRuntime(&runtime->Rtkit, &runtime->AscIo,
               APPLE_AGX_RTKIT_RUNTIME_DRAIN_LIMIT, &notifications);
+      AdmissionRtkitRuntimePublish(runtime);
       if (drain != AppleAgxRtkitSessionResultOk) {
         runtime->PostResume.PollFailure = AdmissionPostResumePollFailure(
             ADMISSION_GPU_POST_RESUME_POLL_RTKIT, (ULONG)drain, 0u, 0u);

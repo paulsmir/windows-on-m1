@@ -857,7 +857,65 @@ static void TestStopEchoesSyslogLogAndIoreportUnknowns(void) {
   assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) == 0u);
 }
 
+
+/* Architect order 2026-11-28 (robustness row): the runtime drain answered
+ * no system message and failed the scheduler closed on any syslog LOG or
+ * ioreport 0x8/0xc, although the boot starts endpoints 1, 2, 3, 4, 8, 0xa.
+ * As Linux rtkit.c and m1n1 rtkit.c:630-634 / 702-705 do, those are echoed
+ * on their endpoint (non-blocking: a full inbox defers the echo to the next
+ * drain), syslog INIT / buffer requests / unknown system types are counted
+ * and skipped, a crashlog crash stays fatal, and unexpected traffic on a
+ * non-system endpoint stays a protocol violation. */
+static void TestRuntimeDrainAnswersSystemMessages(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+  unsigned int drained, sends;
+
+  BootFresh(&fake, &io, &session);
+  fake.ReceiveIndex = fake.ReceiveCount = 0u; sends = fake.SendCount;
+  QueueEp(&fake, 0x0042000000000000ULL, 0x20u);      /* event wake (routine) */
+  QueueEp(&fake, 0x0050000000000007ULL, 0x02u);      /* syslog LOG -> echo */
+  QueueEp(&fake, 0x0080001000200030ULL, 0x02u);      /* syslog INIT -> no reply */
+  QueueEp(&fake, 0x0010000400000000ULL, 0x02u);      /* syslog buffer request -> skipped */
+  QueueEp(&fake, 0x0080000000000000ULL, 0x04u);      /* ioreport 0x8 -> echo */
+  QueueEp(&fake, 0x00c0000000000005ULL, 0x04u);      /* ioreport 0xc -> echo */
+  QueueEp(&fake, 0x0300000000000000ULL, 0x08u);      /* oslog unknown -> skipped */
+  QueueEp(&fake, 0x0000000000000001ULL, 0x03u);      /* debug -> skipped */
+  assert(AppleAgxRtkitSessionDrainRuntime(&session, &io, 64u, &drained) ==
+         AppleAgxRtkitSessionResultOk && drained == 8u);
+  assert(fake.SendCount == sends + 3u);
+  assert(fake.SendPayload[sends] == 0x0050000000000007ULL && fake.SendEndpoint[sends] == 2u);
+  assert(fake.SendPayload[sends + 1u] == 0x0080000000000000ULL && fake.SendEndpoint[sends + 1u] == 4u);
+  assert(fake.SendPayload[sends + 2u] == 0x00c0000000000005ULL && fake.SendEndpoint[sends + 2u] == 4u);
+  assert(session.RuntimeSystemSeen == 7u && session.RuntimeEchoed == 3u &&
+         session.RuntimeSkippedBuffer == 1u && session.RuntimeSkippedOther == 3u &&
+         session.RuntimeEchoPending == 0u && session.RuntimeEchoDropped == 0u);
+  assert(session.RuntimeSeenByEndpoint[2] == 3u && session.RuntimeSeenByEndpoint[4] == 2u &&
+         session.RuntimeSeenByEndpoint[8] == 1u && session.RuntimeSeenByEndpoint[3] == 1u);
+  assert(session.RuntimeLastSystemEndpoint == 3u && session.RuntimeLastSystemPayload == 1ULL);
+
+  /* A full inbox defers the echo to the next drain; nothing blocks. */
+  fake.ReceiveIndex = fake.ReceiveCount = 0u; sends = fake.SendCount;
+  QueueEp(&fake, 0x0050000000000009ULL, 0x02u);
+  fake.InboxControl[0] = APPLE_AGX_ASC_MAILBOX_FULL; fake.InboxControlCount = 1u; fake.InboxControlIndex = 0u;
+  assert(AppleAgxRtkitSessionDrainRuntime(&session, &io, 64u, &drained) ==
+         AppleAgxRtkitSessionResultOk && drained == 1u);
+  assert(fake.SendCount == sends && session.RuntimeEchoPending == 1u);
+  assert(AppleAgxRtkitSessionDrainRuntime(&session, &io, 64u, &drained) ==
+         AppleAgxRtkitSessionResultOk && drained == 0u);
+  assert(fake.SendCount == sends + 1u && fake.SendPayload[sends] == 0x0050000000000009ULL &&
+         fake.SendEndpoint[sends] == 2u && session.RuntimeEchoPending == 0u && session.RuntimeEchoed == 4u);
+
+  /* Unexpected traffic on a non-system endpoint is still a violation. */
+  fake.ReceiveIndex = fake.ReceiveCount = 0u;
+  QueueEp(&fake, 0x0001000000000000ULL, 0x21u);
+  assert(AppleAgxRtkitSessionDrainRuntime(&session, &io, 64u, &drained) ==
+         AppleAgxRtkitSessionResultProtocolViolation);
+}
+
 int main(void) {
+  TestRuntimeDrainAnswersSystemMessages();
   TestStopEchoesSyslogLogAndIoreportUnknowns();
   TestStopWaitsThroughUnrelatedMessagesBeforeEachAck();
   TestStopAckOfAnotherStateKeepsWaiting();

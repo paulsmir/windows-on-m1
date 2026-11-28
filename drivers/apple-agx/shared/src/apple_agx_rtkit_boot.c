@@ -1,4 +1,5 @@
 #include "apple_agx_rtkit_boot.h"
+#include "apple_agx_rtkit_endpoints.h"
 
 #define APPLE_AGX_RTKIT_BOOT_NULL ((void *)0)
 
@@ -108,7 +109,7 @@ APPLE_AGX_RTKIT_BOOT_RESULT AppleAgxRtkitBootHandle(
       /* StandardASC starts the advertised crashlog/syslog/kdebug/ioreport/
        * oslog/tracekit endpoints before requesting AP power. These starts
        * are required by RTKit; they do not imply buffer service is ready. */
-      const unsigned int supported_system_endpoints = 0x51eu;
+      const unsigned int supported_system_endpoints = APPLE_AGX_RTKIT_SYSTEM_ENDPOINTS_STARTED;
       Boot->EndpointMapComplete = APPLE_AGX_RTKIT_TRUE;
       for (endpoint = 1u; endpoint < 16u; ++endpoint) {
         unsigned int bit = 1u << endpoint;

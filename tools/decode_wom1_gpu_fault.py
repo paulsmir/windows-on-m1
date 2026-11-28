@@ -68,6 +68,7 @@ import struct
 FAULT_NAME = 'Wom1GpuFault'
 RESET_NAME = 'Wom1GpuReset'
 DRILL_NAME = 'Wom1FwRestartDrill'
+RTKIT_RUNTIME_NAME = 'Wom1RtkitRuntimeMessages'
 RECOVERY_NAME = 'Wom1FirmwareRecovery'
 OMITTED_NAME = 'Wom1G4OmittedLeaves'
 POOL_NAME = 'Wom1M2PoolDemand'
@@ -79,7 +80,7 @@ POST_RESUME_NAME = 'Wom1GpuFaultPostResume'
 # rc82: whether the KMD reports soft faults to the UMD (Wom1SoftFaults = 1).
 SOFT_FAULTS_NAME = 'Wom1SoftFaultState'
 NAMES = (FAULT_NAME, RESET_NAME, RECOVERY_NAME, OMITTED_NAME, MAPPING_NAME, MAPPING_LAST_NAME,
-         POST_RESUME_NAME, SOFT_FAULTS_NAME, DRILL_NAME)
+         POST_RESUME_NAME, SOFT_FAULTS_NAME, DRILL_NAME, RTKIT_RUNTIME_NAME)
 RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
@@ -883,11 +884,24 @@ def decode_fw_restart_drill(data):
     }
 
 
+def decode_rtkit_runtime(data):
+    """Wom1RtkitRuntimeMessages v1 (receipts.c AdmissionRecordRtkitRuntime): 27 ULONGs."""
+    if len(data) != 108:
+        raise ValueError('unsupported Wom1RtkitRuntimeMessages length')
+    v = struct.unpack('<27I', data)
+    if v[0] != 1 or v[1] != 108:
+        raise ValueError('unsupported Wom1RtkitRuntimeMessages version')
+    names = {1: 'crashlog', 2: 'syslog', 3: 'debug', 4: 'ioreport', 8: 'oslog', 10: 'tracekit'}
+    return {'seen': v[2], 'echoed': v[3], 'skipped_buffer': v[4], 'skipped_other': v[5], 'echo_pending': v[6],
+            'echo_dropped': v[7], 'last': {'endpoint': v[8], 'payload': '0x%016x' % (v[9] | v[10] << 32)},
+            'seen_by_endpoint': {names.get(i, str(i)): n for i, n in enumerate(v[11:27]) if n}}
+
+
 DECODERS = {MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
             OMITTED_NAME: decode_omitted_leaves, FAULT_NAME: decode_fault, RESET_NAME: decode_reset,
             RECOVERY_NAME: decode_recovery, POOL_NAME: decode_pool,
             POST_RESUME_NAME: decode_post_resume, SOFT_FAULTS_NAME: decode_soft_faults,
-            DRILL_NAME: decode_fw_restart_drill}
+            DRILL_NAME: decode_fw_restart_drill, RTKIT_RUNTIME_NAME: decode_rtkit_runtime}
 
 
 def read_receipts(path):
