@@ -33,5 +33,14 @@ class DefJudge(unittest.TestCase):
         dw = dw.replace('ev19=2026-11-27T14:38:39 ev19msg=Virtualisation Based Security new timer creation status', 'ev19=none ev19msg=')
         r = self.run_tool(dw, RUN)
         self.assertEqual(r['gm3015p1'], 'OK'); self.assertEqual(r['gm3015kg'], 'INVALID')
+    def test_arm_after_midnight_uses_the_evening_poll(self):
+        # EXP3037: arms starting after 00:00Z were NO_DATA because stamps are time of day only.
+        dw = ("23:33:35Z DEFWATCH sig=1.463.500.0 sigupd=x engine=1.1.26100.4 ev19=2026-11-27T23:29:58 ev19msg=Virtualisation Based Security new timer creati\n"
+              "00:20:00Z DEFWATCH sig=1.463.501.0 sigupd=x engine=1.1.26100.4 ev19=2026-11-28T00:19:30 ev19msg=Installation Successful: Windows successfully installed the following update: Security\n")
+        run = ("23:52:00Z GM_START gmA kind=full\n23:55:00Z GM_RESULT gmA VALID\n"
+               "00:07:00Z GM_START gmB kind=full\n00:10:11Z GM_RESULT gmB VALID\n"
+               "00:18:00Z GM_START gmC kind=perf\n00:21:00Z GM_RESULT gmC VALID\n")
+        r = self.run_tool(dw, run)
+        self.assertEqual(r['gmA'], 'OK'); self.assertEqual(r['gmB'], 'OK'); self.assertEqual(r['gmC'], 'INVALID')
 if __name__ == '__main__':
     unittest.main()
