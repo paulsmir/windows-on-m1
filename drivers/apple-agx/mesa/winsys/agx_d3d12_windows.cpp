@@ -546,8 +546,9 @@ static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
   const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_SHADER_REPLACE", spec, sizeof(spec));
   const char *path = NULL;
   unsigned long long hash = 0;
-  if (!length || length >= sizeof(spec)) return TRUE;
-  if (agx_win32_replace_spec(spec, &hash, &path)) {
+  /* no early return: the gate, fold, launch-dump, split-after and observer knobs below hold without a blob (the
+   * timing off arms, EXP3041), and the setup receipt is always written */
+  if (length && length < sizeof(spec) && agx_win32_replace_spec(spec, &hash, &path)) {
     HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     LARGE_INTEGER bytes = {};
     if (file != INVALID_HANDLE_VALUE) {
