@@ -91105,3 +91105,74 @@ EXP3039 ACTUAL 2026-11-28T00:34:40Z (refs EXP3039 BEFORE; ordered-recovery stand
 - GPU_RESET resets 1 (line 10393, completed 0xffc, last 0xffe). This is a stale devnode-scoped receipt, value identical to the EXP3038 cleanup read. It is unchanged across the cold boot, the suite and two minutes of desktop; no reset happened in this boot.
 - VERDICT: recovery clean (architect ruling). Guest left up as the D1A staging guest (EXP3040).
 - Preflight note (architect): a kit that does not remove the devnode should clear or snapshot Wom1GpuReset at its end, so the next baseline is not read against a stale receipt.
+
+EXP3040 HARDWARE BEFORE 2026-11-28T00:37:33Z:
+D1A - standing candidate: 3015 (accepted 2883 + PIPE-PRIO2 + kept receipts + C4/B19 defaults) + B23 D1a ONLY. Full acceptance
+preregistration (architect order 2026-11-28 after EXP3035 rejected 30.0.3021.0; written before any run).
+
+WHAT: AppleAgx 30.0.3022.0 from gpu/d1a-only a7548c18a4ccaa6c5bc34cff6ad448a1a17a9a5c = e1f86b64d (3015) + D1a (cherry-pick of
+8f37a198d): under G3, CreateContext admits a context without VirtualAddressing only for the dxgkrnl system (paging) and GDI
+contexts; a user context without VA fails with STATUS_NOT_SUPPORTED. Diff against 3015: render_objects.h (+4), callbacks.c (+7),
+objects.c (+5), tests/test_b23_user_context_hardening.py (new). Nothing else: no other B23 commit, no receipt export, no C10.
+Single variable: the CreateContext refusal. It closes the reachable D1 path (EXP3033: a LegacyMode / non-VA user context was
+admitted on 3015).
+
+WHY THIS HYPOTHESIS (D1a is behaviour-identical on every product path):
+1. EXP3033: the D1 probe's non-virtual D3DKMTCreateContext was admitted on 3015 (A and B created) - the defect D1a closes.
+2. Every product path creates VA contexts: umd_runtime_device.c:627-633 under APPLE_AGX_GPUVA_WINSYS (ARM64 build-driver.ps1
+   :143/216, x64/x86 build scripts); the D3D12 and GL ICDs use the Virtual call; only one-shot tools use the non-virtual call.
+   dxgkrnl's own system and GDI contexts stay admitted (the D1a predicate names them).
+3. EXP3035's rejection was C10 (the KMD refusing its own v2 recomposition at the begin reparse), not D1a: D1a does not touch the
+   parse, BeginJob or the builders; the refusal at backend_platform_windows.c:8236 is not on its path.
+
+PREREGISTERED VERDICT (gate_verdict.py), reference and floors exactly as STDC4C (accepted 2883 on the standing pair Mu 170a91b4 +
+m1n1 9bddd9aa):
+  VALIDITY first (stops in minutes: package bound with its hashes, base switches, IRQ start gate, DWM up)
+  SUITE   TOOL_SUITE PASS >= 119 and FAIL == 0
+  RRQ     RRQ_IDENTITY IDENTICAL
+  PERF    both PERF points VALID and GATE_GM PASS vs standing-perf-baseline.json (47.551, -2 % floor 46.600)
+  FULL    >= 2 of 3 FULL points VALID, mean >= 8740, no VALID point < 8700
+  DEFAULT median C6 driver launches == 1;  TACM TACM_CHECK APPLIED;  DWM DWM_FAULTS new 0
+  D1A_REGRESSION PASS (step d1a, after the suite):
+    - D1 probe (PROBE-D1-a59528bc1 exe 4dfca66b...; one variant per run) B then A: each line must read create_device=0x00000000
+      create_context=0xc00000bb. B (control, LegacyMode=0) is expected REFUSED as well: D1a keys on the context's
+      VirtualAddressing, not on the device's LegacyMode, and the non-virtual call never sets VA. Either created = FAIL, stop.
+      A different non-zero status (a dxgkrnl mapping) is a FAIL to be explained, not a pass.
+    - D3D11 FL11.1 probe default suite (stagerb2 exe e31393c0...): failures=0 (D3D11 / DXGI UMD path, VA contexts).
+    - x86 GL smoke agx_gl_smoke_x86.exe (sha256 131be2e244aa9713cf7065e18ca70609f3b2c9e9d9775fdbbfd8997eab07e5cd, built on the
+      builder with cl /O2 /W3 /MT x86 from a7548c18a's drivers/apple-agx/windows/icd/agx_gl_smoke.c, source sha256 b9f1a328...),
+      run with 120 frames from icd-sys, which must hold no opengl32.dll (Microsoft's opengl32 + the package's registered ICD):
+      AGX_GL_SMOKE: PASS and a GL_RENDERER that is not "GDI Generic". No 3015 reference exists for this smoke on the standing
+      pair; a FAIL is bisected against 3015 (D1a does not touch the ICD's VA context path), not read as a D1a verdict alone.
+  No counter check: this package has no Wom1B23Counters export.
+  HEALTH  no KIT_STOP / STOP_TEMP; measured points VALID; no GPU reset / TDR / BUGCHECK
+  CS      separate (STEAM_OK=1 only), never blocks GATE_PASS
+  GATE_PASS = all main checks -> 30.0.3022.0 supersedes 3015 as the standing candidate and closes the reachable D1 defect.
+  RESTART: rollback restart shows BUGCHECK code=0x0 in the m1n1 log and 2883 bound again.
+  CORPUS: NOT RUN (same waiver basis as STDC4C: no shader / compiler / D3D translation change; reported as not run).
+
+DEFENDER RULE: as STDC4C (versions before/after every measured arm; a change invalidates the arm, one repeat, second change stops).
+STOP: Code 43/31, GPU reset / TDR / bugcheck, firmware error receipt, suite FAIL, D1A_REGRESSION FAIL.
+RECOVERY: rollback to 30.0.2883.0 (accepted, hashes in the standing record; gate-boot.sh does it at the end).
+
+PACKAGE: .local/experiments/AGX-D1A-a7548c18a-signed
+- SHA256SUMS sha256 eb4108d07b9bec31d78aa39217efcf5c9868433a92ea8562f7b26b91a39b573f
+- AppleAgxRenderAdmission.sys 57b3bb3fd62a496eb9e98f22cac6fba022991c3396e2bba559afebed0aae17da (UMD arm64 85a315b1..., Umd32 X86B589 343be9b8...)
+- kmd-build-receipt.json SourceCommit a7548c18a4ccaa6c5bc34cff6ad448a1a17a9a5c, PackageBuild 3022, Umd32Source X86B589; INF DriverVer 11/28/2026,30.0.3022.0; builder D1A_3022_PACKAGE_BUILD_PASS,
+  D1A_FINAL_PACKAGE_PASS, versions coherent 30.0.3022.0, source integrity PASS 1009 files, STACK_FRAMES PASS, X64 gates PASS;
+  builder-listed hashes equal the fetched files; no Wom1B23Counters string in the KMD (no receipt export, as intended).
+- tools/agx_diag_absent.py: all six features ABSENT, DIAG_CHECK PASS.
+- Host: test_b23_user_context_hardening (the D1a tests) 2 OK on a7548c18a.
+KIT: .local/experiments/KIT-D1A-a7548c18a (STDC4C form via the B23A kit: step d1a with the D1 probe, the D3D11 probe and the GL
+smoke; no counter check; self-test with import closure, a stubbed dry run entering every step, foreign names).
+
+BENCH ADDENDUM (before the run):
+- Package AGX-D1A-a7548c18a-signed 30.0.3022.0 SHA256SUMS eb4108d0 (9 OK); kit KIT-D1A-a7548c18a SHA256SUMS 3bee14b6 (54 OK); BEFORE-D1A cbf29f2c. All checked by both bench and architect.
+- Run: CAND_DIR=<package> gate-boot.sh 3040 3039 EXP3039-std <this body>.
+- Previous guest: EXP3039-std (ordered-recovery standing boot after EXP3038 TDRH1R H1 FAIL; 2883 bound, drill switch absent). Bound base at start: 30.0.2883.0. The kit's own pins and guard decide; on a guard refusal the bench stops and reports.
+- Sequencing (architect): next after TDRH1R, after the EXP3039 recovery boot, ahead of TRK49R (now EXP3041).
+- Watched live: boot, DWM start, validity. A GPU reset counter above 0 at validity = stop, receipts first, rollback (EXP3035 pattern).
+- d1a step: both D1 variants must read create_device=0 and create_context=0xc00000bb, else D1A_REGRESSION FAIL and stop. A GL smoke FAIL alone is reported, not a D1a verdict.
+- Pre-kit: presence clear, AppX busy=0, MoUsoCoreWorker absent (up to 10 min).
+- Disk: diskgate2 before; diskwatch3 during (rule: SSD < 1536 MiB or drop > W0 + 512 MiB); defwatch2 + defjudge (midnight fix 4521e181c). Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3040-d1a/.
+- Launcher launch-kbd3040.sh sha256 c42379f2a3b22704 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD eac65ec1d.
