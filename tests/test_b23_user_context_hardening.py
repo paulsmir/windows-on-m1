@@ -455,7 +455,7 @@ int main(void) {
         flags = function(g3, 'AdmissionG4RenderParseFlags')
         self.assertIn('APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY', flags)
         self.assertEqual(len(re.findall(r'AppleAgxG4ParseSubmit(?:Compute)?FlagsEx\(', g3)),
-                         len(re.findall(r'ADMISSION_G4_RENDER_PARSE_FLAGS\(adapter\)', g3)) +
+                         len(re.findall(r'ADMISSION_G4_RENDER_PARSE_FLAGS\(adapter\),', g3)) +
                          len(re.findall(r'AdmissionG4BoundRenderParseFlags\(adapter\)', g3)))
         self.assertNotRegex(g3, r'AppleAgxG4ParseSubmit(?:Compute)?Ex\(')
 
@@ -525,7 +525,8 @@ int main(void) {
         v5 = re.search(r'AppleAgxG4ParseSubmitComputeFlagsEx\(&state->G4ReparseV5,(.*?)&g4_view', begin, re.S)
         self.assertIn('ADMISSION_G4_RENDER_PARSE_FLAGS(adapter)', v5.group(1))
         # what the flag proved at submit is re-proved from the bound image: a render carries a leased scene
-        self.assertRegex(begin, r'!image->G4WithCompute && image->G4Lease\.SceneId == 0u')
+        self.assertRegex(begin, r'\(ADMISSION_G4_RENDER_PARSE_FLAGS\(adapter\) & APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY\) &&\s*'
+                                r'!image->G4WithCompute && image->G4Lease\.SceneId == 0u')
         # exactly one bound reparse
         self.assertEqual(len(re.findall(r'AdmissionG4BoundRenderParseFlags\(adapter\)', g3)), 1)
 

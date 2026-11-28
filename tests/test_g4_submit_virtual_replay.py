@@ -14,7 +14,7 @@ PAGING = ROOT / "drivers/apple-agx/render-admission/src/gpuva_g3_paging_windows.
 def function_body(source, name):
     matches = list(re.finditer(
         r"(?m)^(?:_Use_decl_annotations_\s+)?(?:static\s+)?"
-        r"(?:NTSTATUS|BOOLEAN|ULONG|int|void|VOID|ADMISSION_G3_PRIVATE_SCENE \*)\s*" + name +
+        r"(?:NTSTATUS|BOOLEAN|ULONG|unsigned int|int|void|VOID|ADMISSION_G3_PRIVATE_SCENE \*)\s*" + name +
         r"\s*\([^;]*?\)\s*\{", source, re.S))
     if not matches:
         raise AssertionError(f"missing production function {name}")
@@ -28,6 +28,23 @@ def function_body(source, name):
             depth -= 1
         pos += 1
     return source[source.rfind("\n", 0, match.start()) + 1:pos]
+
+
+def production_parse_flags(production):
+    """The G3 file's own parse-flag functions and the macro render_ov5.h binds to
+    them. Without this the replay compiled the submit and BeginJob paths with the
+    shared header's default ADMISSION_G4_RENDER_PARSE_FLAGS (0u), so a flag the
+    KMD passes never reached the replay (EXP3035: C10's KMD_SCENE_ONLY on the
+    BeginJob reparse of the bound v2 image refused every native render)."""
+    names = [n for n in ("AdmissionG4RenderParseFlags", "AdmissionG4BoundRenderParseFlags")
+             if re.search(r"\b%s\s*\(ADMISSION_CONTEXT" % n, production)]
+    # replay_kmd_scene_only: 1 = exactly the production flags (the v3 private-scene sections); 0 = the
+    # KMD_SCENE_ONLY bit stripped for the pre-C10 v2 fixtures, which the G3 path now refuses at submit.
+    return ("static int replay_kmd_scene_only;\n" +
+            "\n".join(function_body(production, n) for n in names) +
+            "\n#undef ADMISSION_G4_RENDER_PARSE_FLAGS\n"
+            "#define ADMISSION_G4_RENDER_PARSE_FLAGS(adapter) (AdmissionG4RenderParseFlags(adapter) & "
+            "(replay_kmd_scene_only ? ~0u : ~APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY))\n")
 
 
 def replay_functions(production):
@@ -50,7 +67,8 @@ def replay_functions(production):
         "AdmissionG3OutputMatchesLocalFor", "AdmissionG3OutputAccessibleFor", "AdmissionGpuvaG3BeginJobAs", "AdmissionGpuvaG3BeginJob", "AdmissionGpuvaG3PendingManager", "AdmissionG4SubmitTouch",
         "AdmissionDdiSubmitCommandVirtualInner",
         "AdmissionDdiSubmitCommandVirtual"))
-    functions = function_body(production, "AdmissionG4SubmitRejectDetail") + "\n" + functions
+    functions = (function_body(production, "AdmissionG4SubmitRejectDetail") + "\n" +
+                 production_parse_flags(production) + functions)
     return functions
 
 

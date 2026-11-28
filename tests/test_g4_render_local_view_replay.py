@@ -1,7 +1,7 @@
 """Ordinary render output is bounded by local memory, not the DCP pool."""
 from pathlib import Path
 import os, re, subprocess, tempfile, unittest
-from test_g4_submit_virtual_replay import function_body
+from test_g4_submit_virtual_replay import function_body, production_parse_flags
 ROOT=Path(__file__).resolve().parents[1]
 class G4RenderLocalViewReplay(unittest.TestCase):
     def test_actual_submit_accepts_high_local_output_without_widening_scanout(self):
@@ -38,7 +38,7 @@ class G4RenderLocalViewReplay(unittest.TestCase):
           'AdmissionG4SubmitComputeLocked','AdmissionG4SubmitVirtualEnvelope',
           'AdmissionG3OutputMatchesLocalFor','AdmissionG3OutputAccessibleFor','AdmissionGpuvaG3BeginJobAs',
           'AdmissionGpuvaG3BeginJob','AdmissionGpuvaG3BeginSuccessorJob','AdmissionGpuvaG3AbortJob')
-        functions+='\n'.join(function_body(source,n) for n in names)
+        functions+=production_parse_flags(source)+'\n'.join(function_body(source,n) for n in names)
         shim=(ROOT/'tests/g4_submit_virtual_replay.c').read_text()
         prefix=shim.split('int main(void) {',1)[0]
         old=function_body(prefix,'AdmissionMemoryRuntimeScanoutView')
