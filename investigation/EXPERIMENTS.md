@@ -91067,3 +91067,19 @@ BENCH ADDENDUM (before the run):
 - STOP classes as in the BEFORE: receipts first, ORDERED_RECOVERY_REQUIRED, no second attempt; switch removal read twice; SWITCH_REMOVAL_PENDING means the next boot removes it before anything else.
 - Disk: diskgate2 before; diskwatch during. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3038-tdrh1r/.
 - Launcher launch-kbd3038.sh sha256 c2807c69b2eb2e4d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 71826ef29.
+
+EXP3038 ACTUAL 2026-11-28T00:25:49Z (refs EXP3038 BEFORE; TDRH1R, tdrh1-boot.sh 3038 3037 EXP3037-c84; kit d88118ea; evidence .local/experiments/EXP3038-tdrh1r/evidence):
+- Pre-kit: DISKGATE2 PASS (inside 22189, SSD 3096); presence clear; quiet pre-check OK. HASHES_OK; GUARD_PREV ACCEPT 2883.
+- Switch set on the previous guest; ordered end of EXP3037 at 00:21:32Z. Boot 00:21:57Z, READY 00:22:15Z; launcher guard post ACCEPT 2883; CONTRACT_CHECKS PASS.
+- validity: PKG_BOUND 2883 PASS. IRQ_GATE start STANDING_GPU_IRQ PASS (armed, vector 2817, DpcWakes 7523); the reseal fixed the EXP3036 import. qgate clean.
+- BASE_SMOKE PASS: C30A drawn=512, centre 0,0,255, corner 255,0,0; rrq fnv=f0188f81facdd45e; dwm 1320->1320; tdr 0.
+- drill1, the first run of agx_fw_restart_drill.exe: CYCLE 1 ATTEMPT 0 status 0xc0000483 stage 2 restarts 1 succeeded 0 RESTART_FAILED.
+  - CYCLE_RECEIPT v6: stage=stop-warm status=0xc0000483 stop=orderly cpu_run_after_stop=None epoch=1->0.
+  - HOSTLOG_VERDICT FAIL (no QUERY_ARENA in the window).
+  - CYCLE_STATE dwm=1320->2708 tdr=0->0 devnode=OK.
+  - CYCLE_VERDICT 1 FAIL STOP_NOT_PROVEN.
+- STOP_RECEIPTS: GPU_RESET resets 1 ok 1 entry ENGINE faulted tag 4 line 10393 packet 0, completed 0xffc, last 0xffe.
+- STOP_STATE: TDR4101 0, STOPS1001_41 0, DEVNODE OK, adapter OK. DWM restarted (PID 1320->2708) with no DWM crash dump; C:\CrashDumps holds only old live dumps.
+- Cleanup: receipts read first; switch removed and read absent twice (SWITCH_REMOVED_OK); drill exe deleted. ORDERED_RECOVERY_REQUIRED. TDRH1_BOOT_3038_DONE rc=9. V857GATE OK; DW_BREACH_LINES 0.
+- VERDICT: H1 FAIL (STOP_NOT_PROVEN in cycle 1; warm stop returned STATUS_DEVICE_HARDWARE_ERROR). No second attempt.
+- Recovery (named path): ordered end, then plain 2883 standing boot EXP3039 with baseverify.
