@@ -139,3 +139,49 @@ Method: both trees extracted with `git show`. Each cited line range was mapped t
 | `AGX_RR_RECOVER` | absent (git grep) | not implemented |
 
 Consequence for W5 (I): a cold power cycle that relies on the pre-90f2878f ops would be a no-op. The RECOVER op must run on a build with `HV_AGX_REAL_OFF=1` and must refuse to report success otherwise (`AGX-RR-RECOVER-SPEC.md`).
+
+## 5. W0 result: EXP3038 (H1, first drill run, 2026-11-28): FAIL STOP_NOT_PROVEN
+
+Bench: KIT-TDRH1R-e783c48bb, standing pair, accepted 2883, idle desktop. The IRQ gate, validity, quiet gate and baseline smoke all passed.
+
+**Cycle 1:** `status 0xc0000483 stage 2 restarts 1 succeeded 0`.
+- Receipt v6:
+  - stage stop-warm, backend_stop_result 10 (CleanupFailed);
+  - firmware phase 12 (Failed), completed_mask 0x7 (POWERED | UAT_READY | ASC_RUNNING), cleanup_mask 0x4 (ASC_RUNNING), last_result 6 (CleanupFailed);
+  - StopMs 0 (KeQueryInterruptTime / 10000, i.e. under one clock tick, about 15.6 ms);
+  - cpu_control None.
+- Host log: no broker op.
+- Afterwards: GPU_RESET ENGINE, faulted tag 4 line 10393; DWM restarted (PID 1320 → 2708) with no dump; no TDR event.
+
+**Source (e783c48bb):**
+- `AdmissionPlatformRuntimeRestartOwned` → `AppleAgxBackendRuntimeStopWarm` (backend_platform_windows.c:10164) returned CleanupFailed. That maps to 0xc0000483 at :10166-10168.
+- Inside it, `AppleAgxFirmwareStopWarm` (apple_agx_firmware.c:403-438) completed the initdata unpublish and both endpoint stops (their bits are cleared). It then failed at `Io->StopAsc`, the only step whose bit is left in cleanup_mask.
+- That step is `AdmissionFirmwareStopAscForRestart` (bpw:3880-3890) → `AppleAgxRtkitSessionStopForRestart` (apple_agx_rtkit_session.c). Its possible failures:
+  - InvalidState: the boot is not Ready (the boot-time receipt says Ready, phase 4; the live state is not recorded), or StopPhase is past IopAcknowledged;
+  - an AP or IOP power 0x10 send failure;
+  - `AppleAgxRtkitSessionWaitPower`: it takes the NEXT mailbox message and returns ProtocolViolation on any message that is not the endpoint-0 power ack, e.g. a reply to the endpoint stops just sent, or a firmware-endpoint event already in the ring;
+  - SetRun(false) failed, or RUN still reads set: CleanupFailed.
+- A timeout of the 1000 ms class is excluded by StopMs 0. The receipt carries neither the session result nor StopPhase, so which of the rest it was is not recorded.
+- cpu_control is None because the CPU_CONTROL read sits in the stop-proof stage (:10176-10180), which is never reached after a failed stop. It was not read; the read did not fail.
+
+**Against EXP2340 (H0):** H0 sent the firmware's own halt command on endpoint 0x21 (message 0x0085…). It was acked in 2 ms, halt_count 0 → 1, under a hung GM job. H1 uses another path: the RTKit management power-down (AP 0x10, IOP 0x10) and clearing ASC CPU_CONTROL RUN, on an idle desktop. That path had never run on hardware. H0 says nothing about it.
+
+**Broker silence:** expected. Before the warm publish (QUERY_ARENA at start-warm) the stop sequence contains no broker op, and the unpublish is KMD-local (its bit cleared with no host-log op).
+
+**Fail-closed path:**
+- RestartOwned failed, so SchedulerFaulted = 0x40000 | :10393 (bpw:10388-10390) and the adapter takes no more work.
+- The stop had already unpublished initdata and stopped the endpoints, so this was not a refusal: the GPU was half-stopped.
+- dxgkrnl's device-lost handling restarted DWM. That user-visible restart is the correct outcome for a destructive step that failed. A drill whose preconditions fail must refuse BEFORE the first destructive step, and today it cannot.
+
+**Status:**
+- U1 is NOT proven; the warm ASC stop is not proven on this stack.
+- Blocked: W4 (stage 3 dead-firmware class) and the warm half of W5.
+- NOT blocked: W1 / W2 (R1 builds on the acknowledged halt of H0 / EXP2340, not on the warm stop). The architect's "W1 blocked" needs that correction.
+
+**Smallest next step (no hardware until reviewed):**
+1. A receipt-only KMD change (diagnostic define), recording:
+   - at drill entry: Boot.Phase, StopPhase, Running, CpuReady, the number of messages pending in the ISR ring and the raw CPU_CONTROL / inbox / outbox words (read-only register reads);
+   - at the failing step: the RTKit session result, the StopPhase reached, and the endpoint and payload of the first unexpected message in WaitPower.
+2. A non-destructive drill mode that does only the entry reads and returns, so the preconditions are seen without stopping anything.
+3. The protocol question, offline first: Asahi's rtkit shutdown processes other endpoints' messages while it waits for the power ack (to check in the Asahi source). Our strict "next message must be the ack" is a candidate defect. Fixing it is a code change with host tests, not a hardware guess.
+4. The m1n1 line: an opt-in HV trace of guest writes to gfx-asc +0x44 and of the mailbox traffic in the drill window. That shows whether the guest write reaches the ASC on the standing image (m1n1 reads +0x44 itself in hv_agx_retained_platform.c:341-344; no guest trap for it was found in this pass, which is a hypothesis to confirm).
