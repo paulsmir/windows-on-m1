@@ -112,6 +112,8 @@ class TdrDrillPoisonedCompletion(unittest.TestCase):
 
 
 SHIM = retire_source() + r'''
+/* robustness row 2026-11-28: the runtime-message counts publisher (receipts only) */
+static void AdmissionRtkitRuntimePublish(void *runtime) { (void)runtime; }
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>

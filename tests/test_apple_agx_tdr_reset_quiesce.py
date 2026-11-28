@@ -146,6 +146,8 @@ class TdrResetQuiesce(unittest.TestCase):
 
 
 SHIM = r'''
+/* robustness row 2026-11-28: the runtime-message counts publisher (receipts only) */
+static void AdmissionRtkitRuntimePublish(void *runtime) { (void)runtime; }
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

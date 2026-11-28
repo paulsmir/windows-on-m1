@@ -1761,6 +1761,13 @@ void AdmissionRecordEndpoint(_In_ ADMISSION_CONTEXT *Context,
 void AdmissionRecordRtkitBoot(_In_ ADMISSION_CONTEXT *Context,
                               _In_ APPLE_AGX_RTKIT_SESSION_RESULT Result,
                               _In_ const APPLE_AGX_RTKIT_SESSION *Session);
+/* Robustness row (2026-11-28): Wom1RtkitRuntimeMessages, REG_BINARY of 27
+ * ULONGs: version 1, bytes, system messages seen, echoed, skipped buffer
+ * requests, skipped other, echoes pending, echoes dropped, last endpoint,
+ * last payload low / high, seen per endpoint 0..15. Written by the job
+ * worker at PASSIVE_LEVEL only when the counts changed (rare). */
+void AdmissionRecordRtkitRuntime(_In_ ADMISSION_CONTEXT *Context,
+                                 _In_ const APPLE_AGX_RTKIT_SESSION *Session);
 void AdmissionRecordPreManagementUat(_In_ ADMISSION_CONTEXT *Context,
                                      _In_ BOOLEAN Published,
                                      _In_ const APPLE_AGX_UAT_PUBLICATION_STATE *State);
