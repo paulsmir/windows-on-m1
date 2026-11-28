@@ -255,6 +255,7 @@ typedef struct {
   ULONG LiveAdditivePaging;
   ULONG G3CrossProcessPairs; /* C1: Wom1CrossProcessPairs, off here */
   ULONG G3CrossProcessRenderPairs; /* K1: off here */
+  volatile int GpuRenderTaIndependent; /* AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT: off here */
   ADMISSION_RENDER_PACKET RenderPacket;
   ADMISSION_G4_PENDING G4Pending[ADMISSION_G4_PENDING_CAPACITY];
   ULONG G4PendingHead, G4PendingCount, DispatchedFence;
@@ -1565,6 +1566,9 @@ int main(void) {
   args.DmaBufferSize = packet.Header.Base.CommandBytes;
   args.SubmissionFenceId=7u;
   args.Flags.Value=0x80u; /* A documented nonpaging resubmission flag. */
+  /* B23 C10: the v2 sections run with the KMD_SCENE_ONLY bit stripped
+   * (replay_kmd_scene_only 0); the G3 path refuses a v2 envelope at submit
+   * (test_b23_user_context_hardening G3RenderEnvelopeVersions). */
   assert(AdmissionG4SubmitVirtualEnvelope(&adapter, &context, &args) ==
          STATUS_SUCCESS);
   args.Flags.Value=0u;
@@ -1788,6 +1792,9 @@ int main(void) {
   assert(AdmissionDdiSubmitCommandVirtual(&adapter, &args) ==
          STATUS_INVALID_PARAMETER);
   packet.Render.Bg.Usc=0;
+  /* EXP3035: from here on (v3 private scene, submit -> bind -> BeginJob) the
+   * replay runs with exactly the production G3 parse flags. */
+  replay_kmd_scene_only=1;
   struct { APPLE_AGX_G4_PRIVATE_HEADER_V3 Header; unsigned char Native[280]; } v3={0};
   ADMISSION_G3_PRIVATE_SCENE scene={0};
   scene.Context=&context;scene.Geometry=packet.Render;scene.Storage.Generation=9;

@@ -4054,7 +4054,8 @@ static unsigned int AdmissionG4RenderParseFlags(ADMISSION_CONTEXT *adapter) {
  * the bind composed itself as v2 (AppleAgxG4ComposeHeaderV2, PROCESS_VA) with
  * the lease kept apart in G4Lease. The submit parse of the UMD envelope
  * already required a leased scene; the reparse re-proves the ranges of that
- * v2 recomposition without the flag, and the leased scene from G4Lease. */
+ * v2 recomposition without the flag, and (when the render flags require a
+ * KMD scene, always on G3) the leased scene from G4Lease. */
 static unsigned int AdmissionG4BoundRenderParseFlags(ADMISSION_CONTEXT *adapter) {
   return AdmissionG4RenderParseFlags(adapter) & ~APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY;
 }
@@ -4186,7 +4187,8 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       }
     }
     if ((image->G4Lease.SceneId && !private_scene) || image->BoundFence != fence ||
-        (!image->G4WithCompute && image->G4Lease.SceneId == 0u) ||
+        ((ADMISSION_G4_RENDER_PARSE_FLAGS(adapter) & APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY) &&
+         !image->G4WithCompute && image->G4Lease.SceneId == 0u) ||
         image->G4CommandBytes == 0u ||
         image->G4CommandBytes > APPLE_AGX_G4_NATIVE_MAX_BYTES ||
         !prelude_valid ||
