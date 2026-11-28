@@ -91193,3 +91193,166 @@ EXP3040 ACTUAL 2026-11-28T00:42:17Z (refs EXP3040 BEFORE; D1A 30.0.3022.0 accept
 - VERDICT: no verdict on D1A from this run (architect). Not run: D1 refusal, GL draw, RRQ, PERF, FULL, restart confirmation. D1A reruns in full on a resealed kit (single-argument invocation, adapter-line gate, usage/empty output = INCONCLUSIVE).
 
 EXP3040 NOTE 2026-11-28T00:42:54Z (refs EXP3040 ACTUAL; architect wording): rejected by kit defect / D1A not judged. KIT_STOP cause: gate-steps.sh:142 (D1) and :153 (GL smoke) pass arguments through a runner that prepends an output-file argument. The fix list was handed to the GPU line through the architect.
+
+EXP3041 HARDWARE BEFORE 2026-11-28T00:51:44Z:
+TRK49R - revision of the TRK49 preregistration (architect 2026-11-28, after EXP3034 boot 1 and the bench's finding that
+KIT-TRK49 k48-steps.sh:174 armed every class in timing-only mode). Same package 30.0.3017.0, same blobs, same timing rules;
+three changes, all host-side (kit scripts and the traversal verdict tool). Written before any boot-2 run.
+
+REVISION (what changes against the TRK49 text below):
+R1 admission. K48_TIMING_ONLY is withdrawn (setting it stops the kit). K48_GATE_RUN names the gate classes run live in this
+   boot (default all). Every other class is admitted ONLY from a prior verdict file: K48_PRIOR_GATES=<dir> with
+   k48-gate-verdict-<key>.txt listed in its GATE-FILES-SHA256.txt; K48_PRIOR_SHA must equal the sha256 of that list, each
+   verdict file must match its listed hash, and K48_PRIOR_PKG must equal this boot's candidate SHA256SUMS hash. Otherwise that
+   class is REFUSED. Live and prior verdicts go through one admission function with the old rules (traversal: pos 0 PASS_*,
+   no class FAIL or INCONCLUSIVE other than "nothing appended"; k49: K PASS_*; H1: H and C PASS_*). Every boot writes its own
+   GATE-FILES-SHA256.txt and logs its hash (TRK49_GATE_FILES) for a later timing boot.
+   Selftest (selftest/admit-check.sh, the real EXP3034 verdict files):
+   - timing-only from boot 1 arms K and H, NOT traversal (T1/T2 FAIL, T3 not quiet);
+   - re-gating T1-T3 live keeps traversal pending on the live arms;
+   - a wrong pinned hash, another package, no prior dir: every prior class refused;
+   - a verdict file edited after hashing: that class refused;
+   - C missing: H not armed.
+R2 traversal gate rule 5 (tools/agx_trav_gate.py from gpu/trav-gate f7a2e6639, sha256
+   f8127d4d22c5044418d3e1ac4bb2bd57d2d3d299ba6bb6cb5b18d636c6e152e1). Float transform words are bounded at operand scale,
+   per composition level: |b - c| <= C * depth * ulp(scale), depth = max(1, word2 >> 16).
+   - Rotation (cols 0..2): C_ROT = 16, scale = max(1, max |rotation entries of the row|).
+   - Translation (col 3): C_TRN = 80, scale = S_t = max |translation| over the launch's appended records.
+   Constants derived from the code forms (TRK49-T1-T2-GATE-ANALYSIS.md section 5b), one composition step:
+   - rotation entry = 3-term dot, 3 vs 5 roundings, partial sums <= 2 ulp(scale) -> worst case 8;
+   - translation = 4-term sum, 4 vs 6 roundings, partial sums <= 8 ulp(S_t) -> worst case 40;
+   - registered = 2 x worst case.
+   Data (EXP3034, consistency only): the error does not grow with depth (max 1 ulp at depths 1..6, same shares), so each record
+   is one step from identical inputs; the maximum is 6 % of the depth-1 rotation bound. Equal keys are paired by minimum-cost
+   assignment; sign and class must still be equal; integer, id, leaf, counter and flag words stay byte-exact. The relative-1e-4
+   count is printed as information only. Verdict PASS_FLOAT_OPSCALE.
+   Sensitivity still caught: rotation errors above 1.9e-6 (depth 1) to 2.3e-5 (depth 6) absolute; translation errors above
+   0.16 (depth 1) to 0.94 (depth 6) world units at S_t 1.8e4. A translation drift below that passes (stated).
+R3 a gate arm NOT_STARTED because the guest was not quiet (EXP3034 T3: MoUsoCoreWorker for 120 s) is retried once with a
+   600 s quiet wait (tag <arm>r); NOT_STARTED again -> verdict INCONCLUSIVE (not quiet), class not admitted.
+
+R4 self-test rule (architect 2026-11-28): import closure of every kit Python tool under python3 -I; a stubbed dry run of
+   k48-steps.sh in every mode (default, K48_GATE_ONLY=1, timing only from the EXP3034 prior, T1-T3 live + prior) that enters
+   every step function (gate-only: validity qgate settle k48 by design, suite and perfgate listed as not entered) and reaches the
+   expected admission on the real EXP3034 verdicts (timing only: traversal=0, k49=1, h1=1).
+
+WHY THIS HYPOTHESIS (unchanged transplant hypothesis; the revision only repairs the gate and admission):
+1. EXP3034 boot 1: K, H, C PASS_FLOAT and T0 PASS_FLOAT; T1/T2 FAIL only on the relative float bound. The analysis shows the
+   differences are <= 1 ulp of operand scale (rotation abs diff <= 6e-8 independent of value; translation floor 1.2-1.8e-4 =
+   1 ulp of world coordinates ~2^10-2^11). Ints, ids, leaves and counters are byte-equal. So the bound, not the transplant,
+   failed.
+2. The kit defect (line 174) and T3 NOT_STARTED are execution faults, not data. R1/R3 remove them.
+
+BOOT 2 PLAN (proposal; the architect sets the knobs):
+- Knobs:
+  - K48_GATE_RUN="T1 T2 T3" (live, under R2);
+  - T0, T4, K, H, C admitted from boot 1: K48_PRIOR_GATES=.local/experiments/EXP3034-k48/evidence/gate,
+    K48_PRIOR_SHA=26c40536eaad2577fab6768cdccae32ca11a65b20fc92585b07d5b0f2956f052,
+    K48_PRIOR_PKG=f927e34061d1d5a57942d30ca3e7b7f4013667e9a35818cb3aa24c81c6af4354 (= AGX-TRK49-7711ad8e8-signed SHA256SUMS).
+- Then the timing arms:
+  - k49 (4) and H1 (3), owed from boot 1;
+  - traversal (4) only if T1-T3 pass.
+  - Length: 3 gate arms + 7-11 timing arms, ~3-4 h. K48_GATE_ONLY=1 still splits gates from timing.
+- If T1-T3 FAIL under R2, that is a real finding: per-instruction alignment of the contraction sites next.
+
+----- TRK49 text (unchanged except where R1-R3 above apply) -----
+TRK49 - transplant package: traversal (7aa43c6c <- Apple m183) and k49 (b1db88bf <- Apple m207), each with its own switch,
+gates and timing; H1 preamble-frequency rider (architect orders 2026-11-27) - preregistration, written before any run
+
+WHAT: AppleAgx 30.0.3017.0 from gpu/trav-gate 7711ad8e8c32c3071ad4b0a38aac24679e2fe891 = K48MUT driver (8729d2a8e, EXP3023) +
+diagnostic-only additions (APPLE_AGX_D3D12_SHADER_REPLACE_BUILD; inert without the environment words):
+- gate profile trav (APPLE_AGX_D3D12_GATE_PROFILE=trav): b1 cb0..5 read on the CPU, role windows (+4 KiB margins) or whole views,
+  refusal when a core window lies outside its view (state 3 reason 7, same predicate as our atomics' guards), file v3
+  (profile, nth, workgroups); profile k49: k48's windows + the same refusal;
+- APPLE_AGX_D3D12_LAUNCH_DUMP=<tag>: measure-d3d12-launch {tag, pso, seq (= the gate's nth), x, y, z, readable, cb0..5, guard
+  bytes UAV5/6} per dispatch; APPLE_AGX_D3D12_SPLIT_AFTER=<tag>: the batch ends at each dispatch of the tag;
+- APPLE_AGX_D3D12_TRAV_OBSERVE=1: flags/counters copied before and after every launch into a readback ring, outside the timed
+  job (traversal: u16[cb5], u16[cb5+31], u14[cb5+8]; k49: UAV4 cb12 (bit 0x2000), cb12+55).
+Tools from gpu/trav-gate 4aff48f89 (7711ad8e8 + the python3 -I import fix found by the kit self-check).
+Blobs (Apple bytes, blob/ only): traversal-transplant.agxr f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831;
+k49-transplant.agxr 8297ee6426f7f42aad1eb9c01181cc4e874a45dec7c8e48ec7ddc6e8307fded0; k48-h1-k16.agxr
+9decb17ba0a9cec34bcdbbf78eb3555555498cacdeeca00a8ae53c67c2479695; k48-h1-ctl.agxr
+828103e379158c1522ffd2d39f359027e1a4a9a3dff99f138052f5b03136d709.
+Construction proofs (.local only): traversal ABI_EQUALITY PASS rows 26 / 2000 trials, MUTATE_SWEEP 14/14 killed (incl. the
+oracle-constant row); k49 ABI_EQUALITY PASS rows 26, MUTATE_SWEEP 31/31 killed by behaviour rows; H1 K16 and ctl: Apple preamble,
+main and the k48 stub byte-equal to k48t (EXP3022 blob), ABI_EQUALITY PASS, K=0 tool control = k48t byte for byte, ctl differs
+from K16 only inside the dummy block (16 device_loads + wait vs 16 iadd + wait).
+
+WHY THIS HYPOTHESIS:
+1. EXP3022/EXP3023: Apple's k48 binary on our binding/firmware runs 0.189 ms faster and 61 % of that is priced to our code forms
+   (M2 address form OWNS 0.094); the traversal (~0.31 ms all launches) and k49 (0.157) carry the same code-form differences
+   (indexed loads with lsl 0, source-vs-compiler verdict (C) for both), so the transplant D of each is the price of its code.
+2. GM's real launch structure (EXP3022 UMD logs, three runs identical): traversal 5 launches per cycle (pos 0 direct 16x1x1,
+   pos 1-4 indirect), seq 601 = pos 0; k49 one indirect launch per frame (3543 receipts, EXP2310) right after k48.
+3. H1: Apple's k48 preamble precomputes per-dispatch constants; whether the preamble runs once per dispatch or once per
+   workgroup decides whether such constants can live there; 16 extra preamble loads are free once per dispatch (< 0.005 ms) and
+   cost tens of us once per workgroup (1748 groups).
+
+GATES (one-shot each, APPLE_AGX_D3D12_K48_GATE=<nth>:C:\Users\pavel\k48, ours stays, the blob runs as a shadow on identical inputs):
+- traversal x5: nth 601..605 = launch positions 0..4, GATE_PROFILE=trav, LAUNCH_DUMP=7aa43c6c; verdict tools/agx_trav_gate.py
+  --dump <arm UMD log> --launch-pos <nth-601>. Rule (architect-approved): the gated seq must sit at the named position with
+  b1 and workgroups equal to the file, else INCONCLUSIVE; counters (u14[cb5+8], u16[cb5+31]) and flags (u16[cb5]) byte-exact
+  and every captured byte outside the append ranges byte-exact, any difference FAIL; a flag 4/128 newly set with equal counters
+  INCONCLUSIVE (overflow); records = sorted (64-byte u8 record, u10 id) tuples, leaves = sorted 16-byte u12 records: equal
+  PASS_SORTED (PASS_EXACT when all bytes equal), float transform rows (words 4..15) within 1e-4 relative, same sign/class,
+  integers equal PASS_FLOAT; nothing appended INCONCLUSIVE; our run writing outside the store sites INCONCLUSIVE (slot map).
+  Traversal timing runs only if position 0 is PASS_* and no class is FAIL or INCONCLUSIVE for a reason other than
+  "nothing appended" (an empty indirect class carries no work).
+- k49: nth 600, GATE_PROFILE=k49; verdict tools/agx_k48_gate.py (k49's record layout = k48's: 9 vec4 + slot word, float words
+  8, 9, 12..35); PASS_EXACT / PASS_SORTED / PASS_FLOAT admits k49 timing.
+- H1 and ctl: k48 gate (nth 600) for each; both must PASS_* to admit the H1 timing.
+A reason-7 refusal (core window outside its view) is INCONCLUSIVE "transplant not valid on this data", reported, not a FAIL.
+
+TIMING (same boot, GM HD PERF traced, GPU cold gate before each arm, Defender rule as before):
+- traversal: toff1 ton1 toff2 ton2 with SPLIT_TAGS=7aa43c6c SPLIT_AFTER=7aa43c6c LAUNCH_DUMP=7aa43c6c TRAV_OBSERVE=1
+  GATE_PROFILE=trav (on = + the traversal blob); agx_k48_timing.py --per-launch --gap 0.31: per launch position D_p =
+  median(off) - median(on), 95 % bootstrap CI; class INVALID on < 500 jobs per arm, CI > 0.02, off drift > 0.02, ANY observed
+  newly set overflow flag in any arm (timing is never read from a run where either side overflowed), observer coverage < 99 %;
+  D_frame = sum of the classes; code_share = D_frame / 0.31; CODE_OWNS >= 0.7, NOT_CODE <= 0.3, MIXED between, only when every
+  class present in all arms is valid. Launch record count must equal the replay count (else INVALID).
+- k49: koff1 kon1 koff2 kon2 with SPLIT_TAGS=b1db88bf SPLIT_AFTER=b1db88bf LAUNCH_DUMP=b1db88bf TRAV_OBSERVE=1 GATE_PROFILE=k49;
+  --per-launch --overflow-mask 2000 --gap 0.157 (period 1: one class).
+- H1: hoff1 (ctl) hH1 (K16) hoff2 (ctl) with SPLIT_TAGS=97efffb3,b1db88bf; agx_k48_timing.py --variant H1 (series mode against
+  the pooled ctl arms).
+PRICED EXPECTATIONS:
+- traversal: D_frame 0.15-0.31 ms if code-owned like k48 (90 %); expect position 0 to carry most of it if the indirect
+  launches are small (unknown: their group counts are GPU-written).
+- k49: D 0.10-0.157 ms (same family and form as k48).
+- H1: dT < 0.005 ms = preamble once per dispatch (expected, I); dT >= 0.02 ms = once per workgroup (then the preamble-placement
+  classes PREAMBLE_OWNS / MAIN_OWNS / SPLIT from the earlier note apply).
+FIRST-RUN ITEMS (fail closed, TRAV-GATE-AUDIT-2026-11-27.md section 6): traversal b1 CPU readability (dump `readable`), traversal
+view sizes and the reason-7 predicate (dump guard bytes), launch-record/replay pairing, kernel job = first submit after the
+replay with SPLIT_AFTER, observer coverage and overhead, k49 b1 sharing with k48 (dump of both tags).
+KNOBS: K48_GATE_ONLY=1 (gates only); K48_GATE_RUN / K48_PRIOR_GATES / K48_PRIOR_SHA / K48_PRIOR_PKG (R1; K48_TIMING_ONLY withdrawn).
+LENGTH: 8 gate arms + up to 11 timing arms (~17 min each with the cool-down) ~ 5.5 h after the suite and perf gate: split
+K48_GATE_ONLY=1 first and K48_GATE_RUN='' with the prior-verdict knobs in the next boot (R1).
+STOP: Code 43/31, GPU reset / TDR / bugcheck, firmware error receipt, suite FAIL, perf gate FAIL with every switch unset.
+RECOVERY: rollback to 30.0.2883.0 (accepted).
+
+PACKAGE: .local/experiments/AGX-TRK49-7711ad8e8-signed
+- SHA256SUMS sha256 f927e34061d1d5a57942d30ca3e7b7f4013667e9a35818cb3aa24c81c6af4354
+- AppleAgxRenderAdmission.sys 27732d30c069cd8e8f19cf7c56f56fae2a9671aea56e68c67c511e88764aa1bf
+- AppleAgxRenderAdmissionUmdArm64.dll fa4641c372401142f78eec49e8a5077413263638ed125d12967bbc15b08c81eb
+- kmd-build-receipt.json SourceCommit 7711ad8e8c32c3071ad4b0a38aac24679e2fe891, PackageBuild 3017, Umd32Source X86B584;
+  TRK49_3017_PACKAGE_BUILD_PASS, STACK_FRAMES_PASS, TRK49_FINAL_PACKAGE_PASS, versions coherent 30.0.3017.0, source integrity
+  PASS 1013 files.
+- agx_diag_absent.py --expect k48-replace: DIAG_PRESENT 6/6, DIAG_CHECK PASS; the new receipts (measure-d3d12-launch,
+  measure-d3d12-trav-observe) and APPLE_AGX_D3D12_SPLIT_AFTER present in the ARM64 UMD.
+- Host tests on 7711ad8e8: test_agx_trav_gate (21), test_agx_k48_gate_host (TravGateHost trav/travbig/travoob/travovf/position/
+  observer, K49GateHost k49/k49oob/k49obs), test_agx_k48_gate, test_agx_k48_timing (per-launch classes, overflow, coverage,
+  iteration-proxy undefined); builder syncheck ddi+windows ARM64 /W4 /WX with the diagnostic define rc=0; full host suite: NEW set
+  identical to the base commit's run (the worktree lacks .local/reference).
+- Audit: investigation/analysis/TRAV-GATE-AUDIT-2026-11-27.md (conditions 1-6, constants vs GM).
+KIT: .local/experiments/KIT-TRK49R-4377491b9 (from KIT-TRK49-7711ad8e8: k48-steps.sh step 7 admission/retry block replaced (R1, R3),
+tools/agx_trav_gate.py from f7a2e6639 (R2), evidence suffix trk49r, selftest/admit-check.sh with the EXP3034 verdict fixture,
+trk49-check.sh pinned to the f7a2e6639 tools, this BEFORE). Kit selftest: SELFTEST_PASS incl. PREAMBLE_RUN_OK (k48-boot/k48-steps),
+TRK49_CHECK_OK, TRK49_ADMIT_CHECK_OK, KIT_IMPORT_CLOSURE_OK and the four DRYRUN_MODE runs (R4).
+
+BENCH ADDENDUM (before the run):
+- Kit KIT-TRK49R-4377491b9 SHA256SUMS db75e30b (70 OK, bench and architect), BEFORE-TRK49R e97f9597. The earlier seal of the same name (SHA256SUMS c04e09e2) is superseded. Package AGX-TRK49-7711ad8e8-signed 30.0.3017.0, SHA256SUMS f927e340 (unchanged).
+- Run: k48-boot.sh 3041 3040 EXP3040-d1a <this body>, one boot, default mode; K48_TIMING_ONLY not set (setting it stops the kit). K48_GATE_RUN="T1 T2 T3"; K48_PRIOR_GATES=.local/experiments/EXP3034-k48/evidence/gate; K48_PRIOR_SHA=26c40536 (the bench verified it equals the sha256 of that folder's GATE-FILES-SHA256.txt, and the listed files re-check OK); K48_PRIOR_PKG=f927e340.
+- Admitted from EXP3034: T0 PASS_FLOAT, T4 nothing appended, k49, H1, ctl. Live: T1-T3 under the operand-scale rule (T3 is a first capture). Timing: k49 x4 and H1 x3 in any case; traversal x4 only if T1-T3 pass. A not-quiet gate arm gets one retry with a 600 s wait.
+- Previous guest: EXP3040-d1a (D1A acceptance; its rollback leaves 2883 staged). The kit's pins and guard decide.
+- Sequencing (architect): after TDRH1R (EXP3038) and D1A (EXP3040), ahead of K48MUT3R.
+- Pre-kit: presence clear, AppX busy=0, MoUsoCoreWorker absent (up to 10 min). Disk: diskgate2 before; diskwatch during; defwatch2 + defjudge. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3041-trk49r/.
+- Launcher launch-kbd3041.sh sha256 42f155a150a2a2c6 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 402f7011c.
