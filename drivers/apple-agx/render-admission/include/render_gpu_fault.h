@@ -287,6 +287,7 @@ typedef enum _ADMISSION_FW_RESTART_STAGE {
 #define ADMISSION_FW_RESTART_REFUSED_FAULTED 4u /* SchedulerFaulted already set */
 #define ADMISSION_FW_RESTART_REFUSED_BUSY 5u    /* a job, packet or reset in flight */
 #define ADMISSION_FW_RESTART_REFUSED_WORKER 6u  /* the worker did not go idle */
+#define ADMISSION_FW_RESTART_REFUSED_PRECONDITION 7u /* Wom1FwRestartDrill.Preconditions != 0: refused before the first destructive step */
 typedef struct _ADMISSION_GPU_FW_RESTART_RECEIPT {
   unsigned int Restarts, Succeeded, Refused, RefusedReason;
   unsigned int Stage;             /* ADMISSION_FW_RESTART_STAGE */
@@ -408,6 +409,9 @@ typedef struct _ADMISSION_GPU_RESET_RECEIPT {
 #define ADMISSION_FW_RESTART_DRILL_MAGIC 0x52525746u /* "FWRR" */
 #define ADMISSION_FW_RESTART_DRILL_VERSION 1u
 #define ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY 1u
+/* H1 follow-up (EXP3038): read the entry state and the precondition verdict
+ * only (Wom1FwRestartDrill); nothing is stopped. */
+#define ADMISSION_FW_RESTART_DRILL_READ_ENTRY 2u
 typedef struct _ADMISSION_FW_RESTART_DRILL {
   unsigned int Magic, Version, Bytes, Operation;
   unsigned int Status, Stage, Restarts, Succeeded;

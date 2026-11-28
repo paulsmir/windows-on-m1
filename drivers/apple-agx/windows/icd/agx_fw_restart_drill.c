@@ -10,7 +10,11 @@
  * retried up to <retries> times, <delay_ms> apart. The verdict of each cycle
  * is the payload plus Wom1GpuReset v5 (tools/decode_wom1_gpu_fault.py).
  * Every line is written through, so the log survives a bugcheck.
- * Usage: agx_fw_restart_drill.exe <out.txt> [cycles] [delay_ms] [retries] */
+ * Usage: agx_fw_restart_drill.exe <out.txt> [cycles] [delay_ms] [retries]
+ *        agx_fw_restart_drill.exe <out.txt> reads [delay_ms] [retries]
+ * "reads" (H1 follow-up, EXP3038): ADMISSION_FW_RESTART_DRILL_READ_ENTRY, one
+ * escape that records the entry state and the precondition verdict in
+ * Wom1FwRestartDrill and stops nothing. */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
@@ -25,6 +29,8 @@
 #define ADMISSION_FW_RESTART_DRILL_MAGIC 0x52525746u
 #define ADMISSION_FW_RESTART_DRILL_VERSION 1u
 #define ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY 1u
+#define ADMISSION_FW_RESTART_DRILL_READ_ENTRY 2u
+static unsigned int g_operation = ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY;
 typedef struct {
   unsigned int Magic, Version, Bytes, Operation;
   unsigned int Status, Stage, Restarts, Succeeded;
@@ -67,7 +73,7 @@ static long restart(LUID luid, ADMISSION_FW_RESTART_DRILL *drill) {
   drill->Magic = ADMISSION_FW_RESTART_DRILL_MAGIC;
   drill->Version = ADMISSION_FW_RESTART_DRILL_VERSION;
   drill->Bytes = sizeof(*drill);
-  drill->Operation = ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY;
+  drill->Operation = g_operation;
   memset(&escape, 0, sizeof(escape));
   escape.hAdapter = open.hAdapter;
   escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
@@ -92,12 +98,18 @@ int main(int argc, char **argv) {
     printf("usage: agx_fw_restart_drill.exe <out.txt> [cycles] [delay_ms] [retries]\n");
     return 2;
   }
-  if (argc > 2) cycles = (unsigned int)strtoul(argv[2], NULL, 10);
+  if (argc > 2 && strcmp(argv[2], "reads") == 0) {
+    g_operation = ADMISSION_FW_RESTART_DRILL_READ_ENTRY;
+    cycles = 1u;
+  } else if (argc > 2) {
+    cycles = (unsigned int)strtoul(argv[2], NULL, 10);
+  }
   if (argc > 3) delay_ms = (unsigned int)strtoul(argv[3], NULL, 10);
   if (argc > 4) retries = (unsigned int)strtoul(argv[4], NULL, 10);
   out = CreateFileA(argv[1], GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
-  say("FW_RESTART_DRILL cycles %u delay_ms %u retries %u pid %lu", cycles, delay_ms,
+  say("FW_RESTART_DRILL operation %s cycles %u delay_ms %u retries %u pid %lu",
+      g_operation == ADMISSION_FW_RESTART_DRILL_READ_ENTRY ? "read-entry" : "warm-orderly", cycles, delay_ms,
       retries, GetCurrentProcessId());
   hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
   if (FAILED(hr)) { say("CreateDXGIFactory1 0x%08lx", (unsigned long)hr); return 1; }
@@ -125,6 +137,11 @@ int main(int argc, char **argv) {
       Sleep(delay_ms);
     }
     if (status < 0) { say("ESCAPE_REFUSED"); return 1; }
+    if (g_operation == ADMISSION_FW_RESTART_DRILL_READ_ENTRY) {
+      /* nothing was stopped; the entry state is in Wom1FwRestartDrill */
+      say("FW_RESTART_DRILL_READS_DONE status 0x%08x", drill.Status);
+      return drill.Status == 0u ? 0 : 1;
+    }
     if (drill.Status != 0u) { say("RESTART_FAILED cycle %u", cycle); return 1; }
     ++passed;
     Sleep(delay_ms);

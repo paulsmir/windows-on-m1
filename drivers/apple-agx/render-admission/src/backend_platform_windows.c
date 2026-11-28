@@ -576,6 +576,9 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   volatile LONG FwRestartActive;
   ULONG FwRestartRetainedMask, FwRestartRetainedFlags;
   ULONGLONG FwRestartEpochSeen;
+  /* H1 follow-up: the RTKit session result of the last restart ASC stop
+   * (0xffffffff = not reached). */
+  ULONG FwRestartSessionResult;
 } ADMISSION_PLATFORM_RUNTIME;
 
 /* rc90 build-ahead runs in the GPUVA G3 worker only (no SUBMIT receipts,
@@ -3904,11 +3907,14 @@ static unsigned char AdmissionFirmwareCompleteManagement(
  * (the stop conversation's replies still came through the ring). */
 static unsigned char AdmissionFirmwareStopAscForRestart(
     ADMISSION_PLATFORM_RUNTIME *runtime, unsigned long long DeadlineMs) {
-  if (runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE &&
-      AppleAgxRtkitSessionStopForRestart(
-          &runtime->Rtkit, &runtime->AscIo, DeadlineMs) !=
-          AppleAgxRtkitSessionResultOk)
-    return 0u;
+  if (runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE) {
+    const APPLE_AGX_RTKIT_SESSION_RESULT stop =
+        AppleAgxRtkitSessionStopForRestart(&runtime->Rtkit, &runtime->AscIo,
+                                           DeadlineMs);
+    runtime->FwRestartSessionResult = (ULONG)stop; /* Wom1FwRestartDrill */
+    if (stop != AppleAgxRtkitSessionResultOk)
+      return 0u;
+  }
   AdmissionMailboxIsrClose(runtime);
   AppleAgxRenderFlightStopped(&runtime->Initdata.RenderSharedMemory);
   return 1u;
@@ -10399,8 +10405,46 @@ static VOID AdmissionFwRestartPublish(ADMISSION_CONTEXT *Context) {
   AdmissionRecordGpuReset(Context);
 }
 
+/* H1 follow-up (EXP3038): the state the restart starts from, read with the
+ * runtime owned (worker idle). Register reads only: CPU_CONTROL and the two
+ * mailbox control words; nothing is written and nothing is popped. */
+static VOID AdmissionFwRestartCaptureEntry(ADMISSION_CONTEXT *Context,
+    ADMISSION_PLATFORM_RUNTIME *runtime, ADMISSION_FW_RESTART_ENTRY *Entry) {
+  APPLE_AGX_ASC_U32 word = 0u;
+  RtlZeroMemory(Entry, sizeof(*Entry));
+  Entry->BootPhase = (unsigned int)runtime->Rtkit.Boot.Phase;
+  Entry->StopPhase = (unsigned int)runtime->Rtkit.StopPhase;
+  Entry->Running = runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE ? 1u : 0u;
+  Entry->CpuReady = runtime->Rtkit.CpuReady != APPLE_AGX_RTKIT_FALSE ? 1u : 0u;
+  Entry->Crashed = runtime->Rtkit.CrashlogCrashed != APPLE_AGX_RTKIT_FALSE ? 1u : 0u;
+  Entry->LineListed = Context->MailboxInterruptVector != 0u ? 1u : 0u;
+  Entry->IsrOwnsRuntime = Context->MailboxIsrRuntime == (PVOID)runtime ? 1u : 0u;
+  Entry->RingPending = (unsigned int)(runtime->IrqRingHead - runtime->IrqRingTail);
+  if (AppleAgxAscReadCpuControl(&runtime->AscIo, &word) == AppleAgxAscResultOk) {
+    Entry->CpuControl = word;
+    Entry->CpuControlValid = 1u;
+  }
+  word = 0u;
+  if (AppleAgxAscReadInboxControl(&runtime->AscIo, &word) == AppleAgxAscResultOk) {
+    Entry->InboxControl = word;
+    Entry->InboxValid = 1u;
+  }
+  word = 0u;
+  if (AppleAgxAscReadOutboxControl(&runtime->AscIo, &word) == AppleAgxAscResultOk) {
+    Entry->OutboxControl = word;
+    Entry->OutboxValid = 1u;
+  }
+}
+
 _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeRestart(
     ADMISSION_CONTEXT *Context) {
+  return AdmissionPlatformRuntimeRestartEx(
+      Context, ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY);
+}
+
+_Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeRestartEx(
+    ADMISSION_CONTEXT *Context, ULONG Operation) {
+  ADMISSION_FW_RESTART_DRILL_RECEIPT *drill;
   ADMISSION_PLATFORM_RUNTIME *runtime;
   ADMISSION_GPU_FW_RESTART_RECEIPT *receipt;
   LARGE_INTEGER interval;
@@ -10452,9 +10496,49 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeRestart(
     return status;
   }
 
+  /* H1 follow-up (EXP3038): owned, nothing touched yet. Record the entry
+   * state and refuse here, before AppleAgxBackendRuntimeStopWarm (the first
+   * destructive step), when a precondition does not hold; the read-only
+   * drill stops here in every case. Neither path sets SchedulerFaulted. */
+  drill = &Context->FwDrill;
+  RtlZeroMemory(drill, sizeof(*drill));
+  drill->Version = ADMISSION_FW_RESTART_DRILL_RECEIPT_VERSION;
+  drill->Bytes = (unsigned int)sizeof(*drill);
+  drill->Operation = Operation;
+  drill->SessionResult = 0xffffffffu;
+  AdmissionFwRestartCaptureEntry(Context, runtime, &drill->Entry);
+  drill->Preconditions = AdmissionFwRestartPreconditions(
+      &drill->Entry, (unsigned int)AppleAgxRtkitBootReady,
+      (unsigned int)AppleAgxRtkitStopIdle, APPLE_AGX_ASC_CPU_RUN);
+  if (Operation == ADMISSION_FW_RESTART_DRILL_READ_ENTRY ||
+      drill->Preconditions != 0u) {
+    if (Operation != ADMISSION_FW_RESTART_DRILL_READ_ENTRY) {
+      drill->Refused = 1u;
+      ++receipt->Refused;
+      receipt->RefusedReason = ADMISSION_FW_RESTART_REFUSED_PRECONDITION;
+      status = STATUS_DEVICE_NOT_READY;
+    }
+    InterlockedExchange(&Context->FwDrillValid, 1);
+    InterlockedExchange(&runtime->Resetting, 0);
+    KeSetEvent(&runtime->SlotEvent, IO_NO_INCREMENT, FALSE);
+    AdmissionFwRestartPublish(Context);
+    AdmissionDispatchQueuedWork(Context);
+    return status;
+  }
+
+  runtime->FwRestartSessionResult = 0xffffffffu;
   InterlockedExchange(&runtime->FwRestartActive, 1);
   status = AdmissionPlatformRuntimeRestartOwned(Context, runtime, receipt);
   InterlockedExchange(&runtime->FwRestartActive, 0);
+  drill->Stage = receipt->Stage;
+  drill->Status = (unsigned int)status;
+  drill->SessionResult = runtime->FwRestartSessionResult;
+  drill->StopPhaseReached = (unsigned int)runtime->Rtkit.StopPhase;
+  drill->StopSkipped = runtime->Rtkit.StopSkipped;
+  drill->StopEchoed = runtime->Rtkit.StopEchoed;
+  drill->StopFirstSkippedEndpoint = runtime->Rtkit.StopFirstSkippedEndpoint;
+  drill->StopFirstSkippedPayload = runtime->Rtkit.StopFirstSkippedPayload;
+  InterlockedExchange(&Context->FwDrillValid, 1);
   /* Fail closed: a runtime that did not come back takes no more work and
    * DxgkDdiRestartFromTimeout / the engine status report it not ready. */
   if (!NT_SUCCESS(status))
@@ -10487,13 +10571,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformFwRestartDrillEscape(
   if (drill.Magic != ADMISSION_FW_RESTART_DRILL_MAGIC ||
       drill.Version != ADMISSION_FW_RESTART_DRILL_VERSION ||
       drill.Bytes != sizeof(drill) ||
-      drill.Operation != ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY) {
+      (drill.Operation != ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY &&
+       drill.Operation != ADMISSION_FW_RESTART_DRILL_READ_ENTRY)) {
     ++Context->GpuReset.Restart.Refused;
     Context->GpuReset.Restart.RefusedReason =
         ADMISSION_FW_RESTART_REFUSED_PAYLOAD;
     return STATUS_INVALID_PARAMETER;
   }
-  status = AdmissionPlatformRuntimeRestart(Context);
+  status = AdmissionPlatformRuntimeRestartEx(Context, drill.Operation);
   drill.Status = (unsigned int)status;
   drill.Stage = Context->GpuReset.Restart.Stage;
   drill.Restarts = Context->GpuReset.Restart.Restarts;

@@ -53,6 +53,7 @@
 #include "render_qualification.h"
 #include "render_output_queue.h"
 #include "render_gpu_fault.h"
+#include "render_fw_restart_drill.h"
 #include "apple_agx_wddm_feature_contract.h"
 #include "apple_agx_scheduler.h"
 #include "apple_agx_platform_provider.h"
@@ -1285,6 +1286,11 @@ typedef struct _ADMISSION_CONTEXT {
   /* G4-r3 (EXP1296): Wom1GpuReset; written by the reset thread only
    * (first-level synchronization). */
   ADMISSION_GPU_RESET_RECEIPT GpuReset;
+  /* H1 follow-up (EXP3038): Wom1FwRestartDrill, the drill's entry state,
+   * precondition verdict and ASC-stop failure detail; written with
+   * Wom1GpuReset once FwDrillValid is set (the drill escape only). */
+  ADMISSION_FW_RESTART_DRILL_RECEIPT FwDrill;
+  LONG FwDrillValid;
   /* EXP1899N receipt-only (Wom1PreemptRefusal, published with Wom1GpuReset):
    * the scheduler at the first DxgkDdiPreemptCommand whose boundary
    * preemption could not begin (scheduler_windows.c), and the last one that
@@ -2638,6 +2644,14 @@ NTSTATUS AdmissionPlatformTdrDrillEscape(_Inout_ ADMISSION_CONTEXT *Context,
  * ordinary teardown. No reset DDI calls this yet: its only caller is the
  * drill escape below. Wom1GpuReset v5 (Restart) records every call. */
 NTSTATUS AdmissionPlatformRuntimeRestart(_Inout_ ADMISSION_CONTEXT *Context);
+/* H1 follow-up (EXP3038): Operation ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY
+ * is the restart above, now refused BEFORE its first destructive step when a
+ * precondition (render_fw_restart_drill.h) does not hold: nothing stopped,
+ * SchedulerFaulted untouched. ADMISSION_FW_RESTART_DRILL_READ_ENTRY takes
+ * the runtime only to read the entry state and returns it untouched. Both
+ * fill Wom1FwRestartDrill. */
+NTSTATUS AdmissionPlatformRuntimeRestartEx(_Inout_ ADMISSION_CONTEXT *Context,
+                                           ULONG Operation);
 /* Firmware restart drill escape (ADMISSION_FW_RESTART_DRILL): refused with
  * STATUS_NOT_SUPPORTED unless the device value Wom1FwRestartDrillAllowed
  * was 1 at runtime start. */

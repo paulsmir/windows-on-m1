@@ -67,6 +67,7 @@ import struct
 
 FAULT_NAME = 'Wom1GpuFault'
 RESET_NAME = 'Wom1GpuReset'
+DRILL_NAME = 'Wom1FwRestartDrill'
 RECOVERY_NAME = 'Wom1FirmwareRecovery'
 OMITTED_NAME = 'Wom1G4OmittedLeaves'
 POOL_NAME = 'Wom1M2PoolDemand'
@@ -78,7 +79,7 @@ POST_RESUME_NAME = 'Wom1GpuFaultPostResume'
 # rc82: whether the KMD reports soft faults to the UMD (Wom1SoftFaults = 1).
 SOFT_FAULTS_NAME = 'Wom1SoftFaultState'
 NAMES = (FAULT_NAME, RESET_NAME, RECOVERY_NAME, OMITTED_NAME, MAPPING_NAME, MAPPING_LAST_NAME,
-         POST_RESUME_NAME, SOFT_FAULTS_NAME)
+         POST_RESUME_NAME, SOFT_FAULTS_NAME, DRILL_NAME)
 RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
@@ -143,7 +144,7 @@ FW_RESTART_FLAGS = ('cpu_control_read', 'isr_closed', 'isr_reopened', 'warm_publ
                     'lifetime_fresh', 'forced_after_boot', 'status_before',
                     'status_after', 'line_listed', 'inbox_read', 'outbox_read')
 FW_RESTART_REFUSALS = ('none', 'not-allowed', 'payload', 'state', 'faulted', 'busy',
-                       'worker')
+                       'worker', 'precondition')
 # apple_agx_retained_root_abi.h AGX_RR_*; a restart may send none of these.
 RR_COMMANDS = {1: 'PREPARE', 2: 'ACTIVATE', 3: 'MAP', 4: 'UNMAP', 5: 'QUERY', 6: 'CLOSE',
                7: 'VERIFY_ABSENT', 8: 'QUERY_ARENA', 9: 'QUERY_TABLE_HASH'}
@@ -848,10 +849,45 @@ def decode_soft_faults(data):
     }
 
 
+# render_fw_restart_drill.h ADMISSION_FW_RESTART_DRILL_RECEIPT v1 (H1 follow-up, EXP3038)
+DRILL_PRE = ('rtkit_not_running', 'boot_not_ready', 'stop_in_progress', 'crashed',
+             'cpu_control_unread', 'run_clear', 'no_isr')
+DRILL_OPERATIONS = {1: 'warm-orderly', 2: 'read-entry'}
+DRILL_ENTRY = ('boot_phase', 'stop_phase', 'running', 'cpu_ready', 'crashed', 'line_listed',
+               'isr_owns_runtime', 'ring_pending', 'cpu_control', 'cpu_control_valid',
+               'inbox_control', 'inbox_valid', 'outbox_control', 'outbox_valid')
+RTKIT_SESSION_RESULTS = ('ok', 'invalid-argument', 'invalid-state', 'timeout', 'clock-regression',
+                         'transport-failed', 'protocol-violation', 'cleanup-failed',
+                         'firmware-crashed')
+
+
+def decode_fw_restart_drill(data):
+    fmt = '<7I14I5IQ'
+    if len(data) != struct.calcsize(fmt):
+        raise ValueError('unsupported Wom1FwRestartDrill length')
+    v = struct.unpack(fmt, data)
+    version, size, operation, pre, refused, stage, status = v[:7]
+    if version != 1 or size != len(data):
+        raise ValueError('unsupported Wom1FwRestartDrill version')
+    entry = dict(zip(DRILL_ENTRY, v[7:21]))
+    entry['cpu_run'] = bool(entry['cpu_control'] & 0x10) if entry['cpu_control_valid'] else None
+    sres, phase, skipped, echoed, first_ep, first_payload = v[21:27]
+    return {
+        'version': version, 'operation': DRILL_OPERATIONS.get(operation, operation),
+        'preconditions': [n for i, n in enumerate(DRILL_PRE) if pre >> i & 1],
+        'refused': bool(refused), 'stage': FW_RESTART_STAGES[stage] if stage < len(FW_RESTART_STAGES) else stage,
+        'status': '0x%08x' % status, 'entry': entry,
+        'session_result': None if sres == 0xffffffff else (RTKIT_SESSION_RESULTS[sres] if sres < len(RTKIT_SESSION_RESULTS) else sres),
+        'stop_phase_reached': phase, 'stop_skipped': skipped, 'stop_echoed': echoed,
+        'stop_first_skipped': {'endpoint': first_ep, 'payload': '0x%016x' % first_payload} if skipped else None,
+    }
+
+
 DECODERS = {MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
             OMITTED_NAME: decode_omitted_leaves, FAULT_NAME: decode_fault, RESET_NAME: decode_reset,
             RECOVERY_NAME: decode_recovery, POOL_NAME: decode_pool,
-            POST_RESUME_NAME: decode_post_resume, SOFT_FAULTS_NAME: decode_soft_faults}
+            POST_RESUME_NAME: decode_post_resume, SOFT_FAULTS_NAME: decode_soft_faults,
+            DRILL_NAME: decode_fw_restart_drill}
 
 
 def read_receipts(path):

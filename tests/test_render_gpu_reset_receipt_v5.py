@@ -192,7 +192,7 @@ class ReceiptV5(unittest.TestCase):
                          [(name, 1 << bit) for bit, name in enumerate(DECODER.FW_RESTART_FLAGS)])
         refusals = re.findall(r"#define ADMISSION_FW_RESTART_REFUSED_(\w+) (\d+)u", HEADER)
         self.assertEqual([(name.lower().replace('_', '-'), int(value)) for name, value in refusals],
-                         list(zip(DECODER.FW_RESTART_REFUSALS[1:], range(1, 7))))
+                         list(zip(DECODER.FW_RESTART_REFUSALS[1:], range(1, len(DECODER.FW_RESTART_REFUSALS)))))
         self.assertEqual(re.search(r"#define ADMISSION_GPU_RESET_RECEIPT_VERSION (\d+)u",
                                    HEADER).group(1), '6')
 

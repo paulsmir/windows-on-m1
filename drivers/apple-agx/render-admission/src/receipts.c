@@ -3487,6 +3487,9 @@ _Use_decl_annotations_ void AdmissionRecordGpuReset(ADMISSION_CONTEXT *Context) 
     return;
   WriteBinary(key, L"Wom1GpuReset", &Context->GpuReset,
               sizeof(Context->GpuReset));
+  if (InterlockedCompareExchange(&Context->FwDrillValid, 0, 0) != 0)
+    WriteBinary(key, L"Wom1FwRestartDrill", &Context->FwDrill,
+                sizeof(Context->FwDrill));
   /* EXP1899N: the refused preemption that led to the reset, when one did */
   if (InterlockedCompareExchange(&Context->PreemptRefusalClaim, 0, 0) == 2)
     WriteBinary(key, L"Wom1PreemptRefusal", &Context->PreemptRefusal,

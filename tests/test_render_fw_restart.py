@@ -301,12 +301,14 @@ STOP_PRIMITIVES = TYPES + r'''
 #define APPLE_AGX_RTKIT_FALSE 0
 enum { AppleAgxRtkitSessionResultOk = 0, AppleAgxRtkitSessionResultTimeout = 5,
        AppleAgxRtkitSessionResultCleanupFailed = 7 };
+typedef int APPLE_AGX_RTKIT_SESSION_RESULT;
 typedef struct { int Running; } APPLE_AGX_RTKIT_SESSION;
 typedef struct { int unused; } APPLE_AGX_ASC_IO;
 typedef struct {
   APPLE_AGX_RTKIT_SESSION Rtkit;
   APPLE_AGX_ASC_IO AscIo;
   volatile LONG FwRestartActive;
+  ULONG FwRestartSessionResult;
   struct { int RenderSharedMemory; } Initdata;
 } ADMISSION_PLATFORM_RUNTIME;
 enum { EV_STOP = 1, EV_STOP_RESTART, EV_FORCE, EV_ISR_CLOSE, EV_FLIGHT_STOPPED };
@@ -368,6 +370,8 @@ int main(void) {
   assert(AdmissionFirmwareStopAsc(&rt, 1000ULL) == 0u);
   expect((const int[]){EV_STOP_RESTART}, 1);
   assert(rt.Rtkit.Running);
+  /* H1 follow-up (EXP3038): the session's own result is kept for the receipt. */
+  assert(rt.FwRestartSessionResult == (ULONG)AppleAgxRtkitSessionResultTimeout);
 
   /* The named forced stop: no close unless RUN is proven clear. */
   session_result = AppleAgxRtkitSessionResultCleanupFailed;
@@ -676,6 +680,11 @@ int main(void) {
 
 ENTRY = TYPES + r'''
 #include "render_gpu_fault.h"
+#include "render_fw_restart_drill.h"
+#define APPLE_AGX_RTKIT_FALSE 0
+#define APPLE_AGX_ASC_CPU_RUN (1u << 4u)
+typedef unsigned int APPLE_AGX_ASC_U32;
+enum { AppleAgxRtkitBootReady = 4, AppleAgxRtkitStopIdle = 0, AppleAgxAscResultOk = 0, AppleAgxAscResultTransportFailed = 5 };
 #define PASSIVE_LEVEL 0
 #define Executive 0
 #define KernelMode 0
@@ -699,6 +708,10 @@ typedef struct {
   APPLE_AGX_SCHEDULER Scheduler;
   ADMISSION_GPU_RESET_RECEIPT GpuReset;
   BOOLEAN FwRestartDrillAllowed;
+  ADMISSION_FW_RESTART_DRILL_RECEIPT FwDrill;
+  volatile LONG FwDrillValid;
+  ULONG MailboxInterruptVector;
+  PVOID MailboxIsrRuntime;
 } ADMISSION_CONTEXT;
 struct _RUNTIME {
   BOOLEAN BackendStarted, ProviderReady;
@@ -713,7 +726,23 @@ struct _RUNTIME {
     int Phase; ULONG PendingFence;
     struct { ULONG PendingFence; struct { ULONG Fence; } Successor; } Runtime;
   } QueueProvider; } Provider;
+  struct {
+    struct { int Phase; } Boot;
+    int StopPhase, Running, CpuReady, CrashlogCrashed;
+    ULONG StopSkipped, StopEchoed, StopFirstSkippedEndpoint;
+    ULONGLONG StopFirstSkippedPayload;
+  } Rtkit;
+  struct { int unused; } AscIo;
+  volatile LONG IrqRingHead, IrqRingTail;
+  ULONG FwRestartSessionResult;
 };
+static int cpu_control_readable = 1;
+static APPLE_AGX_ASC_U32 cpu_control_value = APPLE_AGX_ASC_CPU_RUN;
+static int AppleAgxAscReadCpuControl(const void *io, APPLE_AGX_ASC_U32 *v) {
+  (void)io; if (!cpu_control_readable) return AppleAgxAscResultTransportFailed; *v = cpu_control_value; return AppleAgxAscResultOk;
+}
+static int AppleAgxAscReadInboxControl(const void *io, APPLE_AGX_ASC_U32 *v) { (void)io; *v = 0x20000u; return AppleAgxAscResultOk; }
+static int AppleAgxAscReadOutboxControl(const void *io, APPLE_AGX_ASC_U32 *v) { (void)io; *v = 0x20000u; return AppleAgxAscResultOk; }
 typedef struct { void *pPrivateDriverData; ULONG PrivateDriverDataSize; } DXGKARG_ESCAPE;
 
 static int irql, worker_stuck, restart_calls, publishes, dispatches;
@@ -769,6 +798,8 @@ static void idle(void) {
   rt.FirmwareIo.RevalidateFirmwareUat = &revalidate_marker;
   rt.Backend.Phase = AppleAgxBackendRuntimeReady;
   rt.Provider.QueueProvider.Phase = AppleAgxG13QueueProviderCreated;
+  rt.Rtkit.Running = 1; rt.Rtkit.CpuReady = 1; rt.Rtkit.Boot.Phase = AppleAgxRtkitBootReady;
+  cpu_control_readable = 1; cpu_control_value = APPLE_AGX_ASC_CPU_RUN;
   irql = PASSIVE_LEVEL; worker_stuck = 0; restart_calls = publishes = dispatches = 0;
   restart_result = STATUS_SUCCESS;
 }
@@ -801,7 +832,7 @@ int main(void) {
     if (index == 0) d.Magic ^= 1u;
     if (index == 1) d.Version = 2u;
     if (index == 2) d.Bytes -= 4u;
-    if (index == 3) d.Operation = 2u; /* forced (H1b) is not offered */
+    if (index == 3) d.Operation = 3u; /* forced (H1b) is not offered; 2 = read entry */
     assert(escape(&d, index == 4 ? sizeof(d) - 4u : sizeof(d)) == STATUS_INVALID_PARAMETER);
     assert(restart_calls == 0 && rt.Resetting == 0);
   }
@@ -840,6 +871,51 @@ int main(void) {
     assert(context.SchedulerFaulted == 0 && dispatches == 0 && publishes == 1);
     assert(context.GpuReset.Restart.Refused == 1u && context.GpuReset.Restart.Restarts == 0u &&
            context.GpuReset.Restart.RefusedReason == ADMISSION_FW_RESTART_REFUSED_BUSY);
+  }
+
+  /* H1 follow-up (EXP3038): every precondition that does not hold refuses
+   * BEFORE the first destructive step: no restart, no fault, ownership given
+   * back, queued work dispatched, the verdict in Wom1FwRestartDrill. */
+  for (index = 0; index < 7; ++index) {
+    unsigned want = 0u;
+    idle(); d = payload();
+    switch (index) {
+    case 0: rt.Rtkit.Running = 0; want = ADMISSION_FW_PRE_RTKIT_NOT_RUNNING; break;
+    case 1: rt.Rtkit.Boot.Phase = 3; want = ADMISSION_FW_PRE_BOOT_NOT_READY; break;
+    case 2: rt.Rtkit.StopPhase = 3; want = ADMISSION_FW_PRE_STOP_IN_PROGRESS; break;
+    case 3: rt.Rtkit.CrashlogCrashed = 1; want = ADMISSION_FW_PRE_CRASHED; break;
+    case 4: cpu_control_readable = 0; want = ADMISSION_FW_PRE_CPU_CONTROL_UNREAD; break;
+    case 5: cpu_control_value = 0u; want = ADMISSION_FW_PRE_RUN_CLEAR; break;
+    default: context.MailboxInterruptVector = 7u; context.MailboxIsrRuntime = NULL;
+             want = ADMISSION_FW_PRE_NO_ISR; break;
+    }
+    assert(escape(&d, sizeof(d)) == STATUS_SUCCESS);
+    assert(d.Status == (unsigned)STATUS_DEVICE_NOT_READY);
+    assert(restart_calls == 0 && rt.Resetting == 0 && rt.FwRestartActive == 0);
+    assert(context.SchedulerFaulted == 0 && dispatches == 1 && publishes == 1);
+    assert(context.GpuReset.Restart.RefusedReason == ADMISSION_FW_RESTART_REFUSED_PRECONDITION);
+    assert(context.FwDrillValid == 1 && context.FwDrill.Refused == 1u &&
+           context.FwDrill.Preconditions == want && context.FwDrill.SessionResult == 0xffffffffu);
+  }
+  /* All preconditions held: the entry state is recorded with the attempt. */
+  idle(); rt.IrqRingHead = 5; rt.IrqRingTail = 3; d = payload();
+  assert(escape(&d, sizeof(d)) == STATUS_SUCCESS && restart_calls == 1);
+  assert(context.FwDrill.Preconditions == 0u && context.FwDrill.Refused == 0u &&
+         context.FwDrill.Entry.RingPending == 2u && context.FwDrill.Entry.CpuControlValid == 1u &&
+         (context.FwDrill.Entry.CpuControl & APPLE_AGX_ASC_CPU_RUN) != 0u &&
+         context.FwDrill.Entry.BootPhase == AppleAgxRtkitBootReady &&
+         context.FwDrill.Stage == AdmissionFwRestartStageComplete);
+  /* Read-entry drill: reads only, never a restart, the GPU left running. */
+  for (index = 0; index < 2; ++index) {
+    idle(); d = payload(); d.Operation = ADMISSION_FW_RESTART_DRILL_READ_ENTRY;
+    if (index == 1) rt.Rtkit.Boot.Phase = 3;  /* a failing precondition is reported, not refused */
+    assert(escape(&d, sizeof(d)) == STATUS_SUCCESS && d.Status == 0u);
+    assert(restart_calls == 0 && rt.Resetting == 0 && context.SchedulerFaulted == 0 &&
+           dispatches == 1 && publishes == 1);
+    assert(context.FwDrillValid == 1 && context.FwDrill.Refused == 0u &&
+           context.FwDrill.Operation == ADMISSION_FW_RESTART_DRILL_READ_ENTRY &&
+           context.FwDrill.Preconditions == (index ? ADMISSION_FW_PRE_BOOT_NOT_READY : 0u) &&
+           context.GpuReset.Restart.Refused == 0u);
   }
 
   /* A reset owns the runtime: refused, and ITS Resetting is left alone. */
@@ -938,6 +1014,7 @@ class RestartSequence(unittest.TestCase):
     def test_entry_ownership_and_drill_gate(self):
         run_c(ENTRY.replace("%CODE%", code(
             "AdmissionFwRestartIdleLocked", "AdmissionFwRestartPublish",
+            "AdmissionFwRestartCaptureEntry", "AdmissionPlatformRuntimeRestartEx",
             "AdmissionPlatformRuntimeRestart", "AdmissionPlatformFwRestartDrillEscape")),
             includes=(RENDER / "include",))
 
@@ -960,15 +1037,19 @@ class RestartSequence(unittest.TestCase):
         calls = []
         for path in sorted((RENDER / "src").glob("*.c")):
             source = re.sub(r"/\*.*?\*/", "", path.read_text(), flags=re.S)
-            for match in re.finditer(r"\bAdmissionPlatformRuntimeRestart\s*\(", source):
+            for match in re.finditer(r"\bAdmissionPlatformRuntimeRestart(?:Ex)?\s*\(", source):
                 line_start = source.rfind("\n", 0, match.start()) + 1
                 if "NTSTATUS" in source[line_start:match.start()]:
                     continue  # the definition
                 calls.append((path.name, source[:match.start()].count("\n")))
-        self.assertEqual(len(calls), 1, calls)
-        self.assertEqual(calls[0][0], "backend_platform_windows.c")
+        # the drill escape (Ex) and the warm wrapper (Ex), nothing else
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual({c[0] for c in calls}, {"backend_platform_windows.c"})
         self.assertEqual(function(BACKEND, "AdmissionPlatformFwRestartDrillEscape").count(
-            "AdmissionPlatformRuntimeRestart(Context)"), 1)
+            "AdmissionPlatformRuntimeRestartEx(Context, drill.Operation)"), 1)
+        # the warm wrapper is the Ex form with the orderly operation, nothing else
+        self.assertIn("return AdmissionPlatformRuntimeRestartEx(\n      Context, ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY);",
+                      function(BACKEND, "AdmissionPlatformRuntimeRestart"))
         # The gate value is read in one place, with the "= 1 enables" reader.
         self.assertEqual(len(re.findall(r"FwRestartDrillAllowed\s*=[^=]", "".join(
             p.read_text() for p in sorted((RENDER / "src").glob("*.c"))))), 1)
@@ -988,7 +1069,7 @@ class RestartSequence(unittest.TestCase):
 class DrillTool(unittest.TestCase):
     def test_tool_payload_matches_the_kmd_abi(self):
         for name in ("ADMISSION_FW_RESTART_DRILL_MAGIC", "ADMISSION_FW_RESTART_DRILL_VERSION",
-                     "ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY"):
+                     "ADMISSION_FW_RESTART_DRILL_WARM_ORDERLY", "ADMISSION_FW_RESTART_DRILL_READ_ENTRY"):
             kmd = re.search(r"#define " + name + r" (0x[0-9a-f]+u|\d+u)", HEADER).group(1)
             self.assertIn(f"#define {name} {kmd}", TOOL)
         layout = (r"typedef struct[^{]*\{\s*unsigned int Magic, Version, Bytes, Operation;\s*"
