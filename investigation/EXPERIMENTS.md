@@ -91191,3 +91191,5 @@ EXP3040 ACTUAL 2026-11-28T00:42:17Z (refs EXP3040 BEFORE; D1A 30.0.3022.0 accept
 - STOP_RECEIPTS GPU_RESET none, POOL failures 0; STOP_WER WER_REPORTS 2 STOPS 0.
 - Rollback: 3022 removed, 2883 restaged (InfHash 45C1E2B8...), GUARD_END ACCEPT; GATE_BOOT_3040_DONE rc=9. V857GATE OK; diskwatch3 DW_BREACH_LINES 0 (drop 172, limit 1434).
 - VERDICT: no verdict on D1A from this run (architect). Not run: D1 refusal, GL draw, RRQ, PERF, FULL, restart confirmation. D1A reruns in full on a resealed kit (single-argument invocation, adapter-line gate, usage/empty output = INCONCLUSIVE).
+
+EXP3040 NOTE 2026-11-28T00:42:54Z (refs EXP3040 ACTUAL; architect wording): rejected by kit defect / D1A not judged. KIT_STOP cause: gate-steps.sh:142 (D1) and :153 (GL smoke) pass arguments through a runner that prepends an output-file argument. The fix list was handed to the GPU line through the architect.
