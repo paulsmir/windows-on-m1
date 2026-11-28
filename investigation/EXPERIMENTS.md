@@ -91476,3 +91476,5 @@ BENCH ADDENDUM (before the run):
 - Power: host-Mac port + hub charging input.
 - Evidence .local/experiments/EXP3042-d1a/.
 - Launcher launch-kbd3042.sh sha256 642d2f9054d738b8 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 95d01cec6.
+
+EXP3041 CORRECTION 2026-11-28T01:35:10Z (refs EXP3041 ACTUAL): only the no-transplant arms lack launch records. Bench count of the UMD logs: toff1 launch 0 / observe 0; ton1 launch 22235 / observe 22208; toff2 0 / 0; ton2 22375 / 22336. The kit verdict line names toff1, the first unusable arm. Cause per the GPU line: on 3017, shader_replace_load returns early when SHADER_REPLACE is unset, so the off arms never read LAUNCH_DUMP / SPLIT_AFTER / TRAV_OBSERVE / GATE_PROFILE (fix b866355e2). Traversal timing stays INVALID, because the off arms have no per-launch data. The same cause makes KIT-FOLDABR's FOLD_GATE inert without SHADER_REPLACE, so FOLDABR is held for the architect.
