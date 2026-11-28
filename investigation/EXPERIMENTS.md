@@ -91096,3 +91096,12 @@ CHECKS (recovery confirmed = all):
 AFTER: guest left up as the D1A staging guest (EXP3040).
 Disk: diskgate2 before. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3039-std/.
 - Launcher launch-kbd3039.sh sha256 4cc518a6dc183f6a (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1236c7899.
+
+EXP3039 ACTUAL 2026-11-28T00:34:40Z (refs EXP3039 BEFORE; ordered-recovery standing boot after EXP3038; chain3039 + stagerun2; evidence .local/experiments/EXP3039-std/evidence):
+- DISKGATE2 PASS (inside 22167, SSD 3096); presence clear; mousocore=0. END_PREV LAUNCH_WIFI_3038_ENDED 00:28:52Z. Boot 00:28:56Z, STD_DONE 00:31:02Z. STAGERUN_3039_DONE.
+- ADAPTER status=OK drv=30.0.2883.0; APPL0002 problem=CM_PROB_NONE. SMCDV 0.1.0.23 OK. Battery 99 %.
+- Wom1FwRestartDrillAllowed: 0 values (absent). DWM crash dumps 0. TDRCOUNT tdr4101=0 bugcheck1001=0. HV PACED=0 STORM=0 UNH=0 BUGCHECK=0.
+- DWM stable: PID 1352 at 00:31:32Z and 00:33:38Z. Suite smoke e2459: PASS=119 FAIL=0.
+- GPU_RESET resets 1 (line 10393, completed 0xffc, last 0xffe). This is a stale devnode-scoped receipt, value identical to the EXP3038 cleanup read. It is unchanged across the cold boot, the suite and two minutes of desktop; no reset happened in this boot.
+- VERDICT: recovery clean (architect ruling). Guest left up as the D1A staging guest (EXP3040).
+- Preflight note (architect): a kit that does not remove the devnode should clear or snapshot Wom1GpuReset at its end, so the next baseline is not read against a stale receipt.
