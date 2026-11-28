@@ -162,3 +162,25 @@ These include faults on **unmapped control-stream fetches** (EXP1964/1965 on rea
 - D1 states the gates and the outcome, without a step-by-step sequence;
 - section 5 points to this file for the probe;
 - the D1 status and the T1 classification are updated from sections 0 and 2.
+
+## EXP3035: B23A 30.0.3021.0 rejected at validity (2026-11-28)
+
+- **Observation:** every DWM native render without a compute prelude was refused in BeginJobAs before submission.
+  - Receipt: SchedulerFaulted 0x40000 | backend_platform_windows.c:8236, "faulted tag 4 line 8236".
+  - One engine reset per refusal: 19 by the stop, fences advancing.
+  - No GPU fault: Wom1GpuFault absent, RegionC fault_info zero, no firmware halt.
+- **Cause:** C10 (c7feb82d6) put APPLE_AGX_G4_PARSE_KMD_SCENE_ONLY into AdmissionG4RenderParseFlags, which is used on every render parse.
+  - That includes the BeginJob reparse of the bound image.
+  - The bind (render_backend_image.c:368) stores the submission as a v2 header the KMD composes itself (AppleAgxG4ComposeHeaderV2, PROCESS_VA), with the lease kept apart in G4Lease. The KMD therefore refused its own recomposition.
+- **Refuted by the receipts:** D1c (no GPU fault anywhere) and U1/U2 (JobSlotRefusals 0; both act after begin).
+- **Fix:**
+  - b841ab1e5: the bound reparse runs without the flag, and the leased scene is re-proved from G4Lease.
+  - f7bf49297: the replays carry the production flags. The v3 private-scene section fails on dda47d3fc at BeginJob (RED) and passes with the fix.
+- **Lesson:** a replay that does not carry the production flags does not test the production path.
+  - The replays extracted BeginJobAs but not AdmissionG4RenderParseFlags, so ADMISSION_G4_RENDER_PARSE_FLAGS fell back to the shared header default (0u).
+  - C10's own test asserted the flag on every parse and so encoded the bug.
+  - Rule from now on: any replay of a production path compiles the production functions that select its flags and modes, and at least one section runs with exactly the production values.
+- **Consequences:**
+  - 3015 stays the confirmed candidate.
+  - D1a ships alone first (30.0.3022.0, a7548c18a = 3015 + D1a).
+  - The rest of the set follows behind a validity-only first stage.
