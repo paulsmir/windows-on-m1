@@ -90891,3 +90891,13 @@ EXP3037 ACTUAL 2026-11-28T00:20:34Z (refs EXP3037 BEFORE; C2P 30.0.3018.0, c84r-
 - Defender: sig 1.463.500.0 / engine 1.1.26100.4 throughout, guest read 00:18:36Z. The bench defjudge first showed NO_DATA for fon2/poff/pon, a midnight-wrap bug fixed in 4521e181c. Re-judged: all 8 arms OK.
 - Rollback: 3018 removed, 2883 restaged; GUARD_END ACCEPT. V857GATE OK. DW_BREACH_LINES 3 (old rule; diskwatch3 flags 0 on this series).
 - Guest copies of the poff/pon UMD logs hash-verified (783cca62, 80e0e26d) and deleted. Kit/CHAIN rc=143.
+
+EXP3037 VERDICT 2026-11-28T00:21:28Z (refs EXP3037 ACTUAL; architect ruling, recorded as given):
+- Conformance PASS: QWAIT =3 all five; QWAITLIFE; suite 119/0 with the switch on.
+- FULL off 8795 / 8804, on 8719 / 8736, all VALID.
+- Verdict line as the kit would have produced it: INVALID. Kit defect: c84r-steps.sh:200 passes the whole score string, and c2p_verdict.py reads "M:".
+- Cost reading (offline, corrected input formatting; not the kit's verdict): the unchanged tool on the numeric scores from the same strings gives DEFAULT_NEXT_STANDING cost 0.0082, off/off spread 0.0010.
+- Fullscreen pair NOT RUN (diskwatch stop); owed.
+- Observation outside the verdict: traced PERF on vs off - fps 54.827 vs 55.693, presents n 2633 vs 4209, present interval median 35.42 vs 19.812 ms, spread 22.1 vs 6.0 ms, 3478 deferred lists all replayed.
+- DECISION: C2 is NOT promoted yet. The score cost is within the <= 1 % class, but presents per second nearly halve in the traced arm while the reported frame rate barely moves. The default stays off until the GPU line explains whether frames stop reaching the screen.
+- This acceptance condition was added by the architect on new evidence. The preregistered rule covered the score only.
