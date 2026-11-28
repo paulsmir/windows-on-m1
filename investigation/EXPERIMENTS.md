@@ -91356,3 +91356,21 @@ BENCH ADDENDUM (before the run):
 - Sequencing (architect): after TDRH1R (EXP3038) and D1A (EXP3040), ahead of K48MUT3R.
 - Pre-kit: presence clear, AppX busy=0, MoUsoCoreWorker absent (up to 10 min). Disk: diskgate2 before; diskwatch during; defwatch2 + defjudge. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3041-trk49r/.
 - Launcher launch-kbd3041.sh sha256 42f155a150a2a2c6 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 402f7011c.
+
+EXP3041 ACTUAL 2026-11-28T01:32:45Z (refs EXP3041 BEFORE; TRK49R one boot, default mode, k48-boot.sh 3041 3040 EXP3040-d1a, package 3017; evidence .local/experiments/EXP3041-trk49r/evidence):
+- Pre-kit: DISKGATE2 PASS (inside 22129, SSD 3428); presence clear. AppX busy for 7 tries: trust-label validations of image-extension and widget packages (AppX events 8100/8101/8106), and MoUsoCoreWorker at tries 3-4. Quiet at try 8 (00:49:48Z). Prior pins checked (26c40536 / f927e340).
+- Staging: 2883 staged, removed; 3017 staged; GUARD_STAGED ACCEPT; launcher guard post ACCEPT 3017.
+- TOOL_SUITE PASS=119 FAIL=0. PERF p1 55.756 and p2 55.71 fps, both VALID. PERF_GATE PASS worst=47.589 baseline=47.007 delta=+1.24% (kit-pinned baseline).
+- Admission:
+  - From the prior: T0 PASS_FLOAT, T4 INCONCLUSIVE (nothing appended), K / H / C PASS_FLOAT.
+  - Live T1: TRAV_GATE_OPSCALE S_t 18088.7, ulps-of-operand-scale p50 0.25, p99 1.00, max 2.00, key-groups>1 0, rel>1e-4 (info) 1; records [2,1505,1505], leaves [0,3992,3992]; PASS_FLOAT_OPSCALE (records 1503, leaves 3992).
+  - Live T2: S_t 18082.3, p50 0.25, p99 1.00, max 2.00, rel>1e-4 (info) 53; records [1470,41186,41186], leaves [0,2114,2114]; PASS_FLOAT_OPSCALE (records 39716, leaves 2114).
+  - Live T3 (first capture): S_t 17998.3, p50 0.25, p99 1.00, max 2.00, rel>1e-4 (info) 6; records [41233,46121,46121], leaves 0; PASS_FLOAT_OPSCALE (records 4888, leaves 0).
+  - TRK49_GATES traversal=1 (pos0 pass 1) k49=1 h1=1.
+  - TRK49_GATE_FILES 7d07507c5a90b64265a2e359a9b26b3b636bc20f2c376982570a866653404476 (the prior for a later timing boot of 3017 if the defect is in the kit).
+  - Gate-phase available memory about 900-1000 MB, against about 4.5 GB at each arm start (TRK49_AVAIL); no refusal.
+- Traversal timing: INVALID. K48_LAUNCH_VERDICT INVALID: 22925 split replays but 0 measure-d3d12-launch and 0 measure-d3d12-trav-observe records on the split-replay timing path, although LAUNCH_DUMP / TRAV_OBSERVE were set (guest/gm3041toff1.ps1). This is a package or kit defect, not a result.
+- k49 and H1 timing: NOT RUN (stopped by the architect's order after koff1, which also had launches=0). stop-at-arm-boundary2.sh stopped the steps (PID 62881) at 01:30:44Z. GATE_BOOT_3041_DONE rc=143.
+- Observation only, no attribution without per-launch records: whole-frame toff1 53.759, ton1 52.425, toff2 53.78, ton2 52.726 fps, all VALID. The transplanted traversal is consistently about 2.2 % lower.
+- Defender: all 10 arms OK at 1.463.503.0. Rollback: 2883 restaged, GUARD_END ACCEPT. V857GATE OK; diskwatch3 0 breaches (SSD 2970).
+- Traversal timing UMD logs handed to the GPU line with sha256 (TRAV-TIMING-UMD-SHA256.txt).
