@@ -821,7 +821,44 @@ static void TestStopCrashlogMessageIsFirmwareCrashed(void) {
   assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) != 0u);
 }
 
+
+/* Asahi Linux rtkit.c (apple_rtkit_syslog_rx_log: every path ends with
+ * apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_SYSLOG, msg, ...); ioreport
+ * 0x8 / 0xc: send the same msg back on EP_IOREPORT, "must be ACKed or the
+ * co-processor will hang") and m1n1 rtkit.c:630-634 echo these system
+ * messages, also while waiting for a power ack. A stop that swallowed one
+ * could time out because the firmware waits for the reply. Syslog INIT and
+ * other system messages get no reply (as in both references). */
+static void TestStopEchoesSyslogLogAndIoreportUnknowns(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+  unsigned int sends;
+
+  BootFresh(&fake, &io, &session);
+  fake.ReceiveIndex = fake.ReceiveCount = 0u;
+  QueueEp(&fake, 0x0050000000000007ULL, 0x02u);      /* syslog LOG (5) */
+  QueueEp(&fake, 0x0080000000000000ULL, 0x04u);      /* ioreport 0x8 */
+  QueueEp(&fake, 0x0080001000200030ULL, 0x02u);      /* syslog INIT (8): no reply */
+  Queue(&fake, 0x00b0000000000010ULL);
+  QueueEp(&fake, 0x00c0000000000005ULL, 0x04u);      /* ioreport 0xc */
+  Queue(&fake, 0x0070000000000010ULL);
+  sends = fake.SendCount;
+  assert(AppleAgxRtkitSessionStopForRestart(&session, &io, 5000u) ==
+         AppleAgxRtkitSessionResultOk);
+  /* AP request, syslog echo, ioreport echo, IOP request, ioreport echo */
+  assert(fake.SendCount == sends + 5u);
+  assert(fake.SendPayload[sends] == 0x00b0000000000010ULL && fake.SendEndpoint[sends] == 0u);
+  assert(fake.SendPayload[sends + 1u] == 0x0050000000000007ULL && fake.SendEndpoint[sends + 1u] == 2u);
+  assert(fake.SendPayload[sends + 2u] == 0x0080000000000000ULL && fake.SendEndpoint[sends + 2u] == 4u);
+  assert(fake.SendPayload[sends + 3u] == 0x0060000000000010ULL && fake.SendEndpoint[sends + 3u] == 0u);
+  assert(fake.SendPayload[sends + 4u] == 0x00c0000000000005ULL && fake.SendEndpoint[sends + 4u] == 4u);
+  assert(session.StopEchoed == 3u && session.StopSkipped == 1u);
+  assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) == 0u);
+}
+
 int main(void) {
+  TestStopEchoesSyslogLogAndIoreportUnknowns();
   TestStopWaitsThroughUnrelatedMessagesBeforeEachAck();
   TestStopAckOfAnotherStateKeepsWaiting();
   TestStopUnrelatedTrafficStillTimesOut();
