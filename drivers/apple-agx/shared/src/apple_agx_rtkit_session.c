@@ -77,6 +77,9 @@ void AppleAgxRtkitSessionInitialize(APPLE_AGX_RTKIT_SESSION *Session) {
   Session->CrashlogRequestedBytes = 0u;
   Session->CrashlogReplySent = APPLE_AGX_RTKIT_FALSE;
   Session->CrashlogCrashed = APPLE_AGX_RTKIT_FALSE;
+  Session->StopSkipped = 0u;
+  Session->StopFirstSkippedEndpoint = 0u;
+  Session->StopFirstSkippedPayload = 0u;
   Session->StopPhase = AppleAgxRtkitStopIdle;
 }
 
@@ -113,6 +116,9 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
   Session->CrashlogRequestedBytes = 0u;
   Session->CrashlogReplySent = APPLE_AGX_RTKIT_FALSE;
   Session->CrashlogCrashed = APPLE_AGX_RTKIT_FALSE;
+  Session->StopSkipped = 0u;
+  Session->StopFirstSkippedEndpoint = 0u;
+  Session->StopFirstSkippedPayload = 0u;
   AppleAgxRtkitBootInitialize(&Session->Boot);
 
   result = AppleAgxRtkitSessionAscResult(
@@ -337,9 +343,30 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionHeartbeat(
   }
 }
 
+/* Orderly stop: wait for the management power ack of exactly this state.
+ * As Asahi Linux (rtkit.c: the power-state waiters sleep on a completion
+ * while the RX work keeps dispatching every endpoint) and m1n1 (rtkit.c
+ * rtkit_switch_power_state: an unexpected message is logged, the wait goes
+ * on) do, messages that are not that ack are skipped and counted: other
+ * endpoints (firmware events, syslog, the replies to the endpoint stops just
+ * sent), other management types and an ack of another state. EXP3038: the
+ * old form took the NEXT message and failed on anything else. A crashlog
+ * message is the firmware dying: FirmwareCrashed, no further wait. The
+ * deadline still bounds the whole wait (every receive checks it). */
+static void AppleAgxRtkitSessionNoteSkipped(APPLE_AGX_RTKIT_SESSION *Session,
+                                            const APPLE_AGX_ASC_MESSAGE *Message) {
+  if (Session->StopSkipped == 0u) {
+    Session->StopFirstSkippedEndpoint = Message->Endpoint;
+    Session->StopFirstSkippedPayload = Message->Payload;
+  }
+  if (Session->StopSkipped != 0xffffffffu)
+    ++Session->StopSkipped;
+}
+
 static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionWaitPower(
-    const APPLE_AGX_ASC_IO *Io, APPLE_AGX_RTKIT_MANAGEMENT_TYPE Type,
-    APPLE_AGX_RTKIT_U32 State, APPLE_AGX_ASC_U64 DeadlineMs) {
+    APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io,
+    APPLE_AGX_RTKIT_MANAGEMENT_TYPE Type, APPLE_AGX_RTKIT_U32 State,
+    APPLE_AGX_ASC_U64 DeadlineMs) {
   APPLE_AGX_ASC_MESSAGE message;
   APPLE_AGX_RTKIT_MANAGEMENT decoded;
   APPLE_AGX_RTKIT_SESSION_RESULT result;
@@ -348,13 +375,16 @@ static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionWaitPower(
         AppleAgxAscReceive(Io, &message, DeadlineMs));
     if (result != AppleAgxRtkitSessionResultOk)
       return result;
-    if (message.Endpoint != 0u ||
-        AppleAgxRtkitDecodeManagement(message.Payload, &decoded) ==
-            APPLE_AGX_RTKIT_FALSE)
-      return AppleAgxRtkitSessionResultProtocolViolation;
-    if (decoded.Type == Type && decoded.State == State)
+    if (message.Endpoint == 0u &&
+        AppleAgxRtkitDecodeManagement(message.Payload, &decoded) !=
+            APPLE_AGX_RTKIT_FALSE &&
+        decoded.Type == Type && decoded.State == State)
       return AppleAgxRtkitSessionResultOk;
-    return AppleAgxRtkitSessionResultProtocolViolation;
+    if (message.Endpoint == 1u) {
+      Session->CrashlogCrashed = APPLE_AGX_RTKIT_TRUE;
+      return AppleAgxRtkitSessionResultFirmwareCrashed;
+    }
+    AppleAgxRtkitSessionNoteSkipped(Session, &message);
   }
 }
 
@@ -375,6 +405,11 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStop(
     return AppleAgxRtkitSessionResultInvalidState;
 
   if (Session->StopPhase == AppleAgxRtkitStopIdle) {
+    /* A new stop: the skipped-message record covers this stop only (a
+     * resumed stop after a timeout keeps it). */
+    Session->StopSkipped = 0u;
+    Session->StopFirstSkippedEndpoint = 0u;
+    Session->StopFirstSkippedPayload = 0u;
     result = AppleAgxRtkitSessionAscResult(
         AppleAgxAscSend(Io, AppleAgxRtkitSetApPower(0x10u), 0u, DeadlineMs));
     if (result != AppleAgxRtkitSessionResultOk)
@@ -383,7 +418,7 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStop(
   }
   if (Session->StopPhase == AppleAgxRtkitStopApRequested) {
     result = AppleAgxRtkitSessionWaitPower(
-        Io, AppleAgxRtkitManagementSetApPower, 0x10u, DeadlineMs);
+        Session, Io, AppleAgxRtkitManagementSetApPower, 0x10u, DeadlineMs);
     if (result != AppleAgxRtkitSessionResultOk)
       return result;
     Session->StopPhase = AppleAgxRtkitStopApAcknowledged;
@@ -397,7 +432,7 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStop(
   }
   if (Session->StopPhase == AppleAgxRtkitStopIopRequested) {
     result = AppleAgxRtkitSessionWaitPower(
-        Io, AppleAgxRtkitManagementIopPowerAck, 0x10u, DeadlineMs);
+        Session, Io, AppleAgxRtkitManagementIopPowerAck, 0x10u, DeadlineMs);
     if (result != AppleAgxRtkitSessionResultOk)
       return result;
     Session->StopPhase = AppleAgxRtkitStopIopAcknowledged;

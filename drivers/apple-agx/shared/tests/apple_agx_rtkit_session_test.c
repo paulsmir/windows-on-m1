@@ -6,8 +6,8 @@
 typedef struct _FAKE_SESSION_ASC {
   unsigned long long Now;
   unsigned int Control;
-  unsigned long long ReceivePayload[8];
-  unsigned int ReceiveEndpoint[8];
+  unsigned long long ReceivePayload[16];
+  unsigned int ReceiveEndpoint[16];
   unsigned int ReceiveCount;
   unsigned int ReceiveIndex;
   unsigned long long SendPayload[16];
@@ -720,7 +720,112 @@ static void TestOrderlyRestartStopNeedsProofAndNeverForces(void) {
   assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) == 0u);
 }
 
+
+static void QueueEp(FAKE_SESSION_ASC *Fake, unsigned long long Payload,
+                    unsigned int Endpoint) {
+  Queue(Fake, Payload);
+  Fake->ReceiveEndpoint[Fake->ReceiveCount - 1u] = Endpoint;
+}
+
+/* EXP3038 (H1, first warm stop on hardware): the stop failed at once with
+ * CleanupFailed while firmware traffic was live. Asahi Linux (rtkit.c: the
+ * power-state waiters sleep on a completion while the RX work dispatches
+ * every other endpoint normally) and m1n1 (rtkit.c rtkit_switch_power_state:
+ * "unexpected message to non-system endpoint ... continue") both keep
+ * waiting for the management power ack through unrelated messages. The
+ * old WaitPower took the NEXT message and returned ProtocolViolation for
+ * anything else: an endpoint-stop reply, a firmware event (ep 0x20/0x21),
+ * a syslog message. */
+static void TestStopWaitsThroughUnrelatedMessagesBeforeEachAck(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+  unsigned int sends;
+
+  BootFresh(&fake, &io, &session);
+  fake.ReceiveIndex = fake.ReceiveCount = 0u;
+  QueueEp(&fake, 0x0042000000000000ULL, 0x20u);      /* firmware event */
+  QueueEp(&fake, 0x0050000000200002ULL, 0u);         /* other management type */
+  QueueEp(&fake, 0x0000000000001234ULL, 0x02u);      /* syslog */
+  Queue(&fake, 0x00b0000000000010ULL);               /* AP ack */
+  QueueEp(&fake, 0x0001000000000000ULL, 0x21u);      /* doorbell endpoint */
+  QueueEp(&fake, 0x0042000000000001ULL, 0x20u);
+  Queue(&fake, 0x0070000000000010ULL);               /* IOP ack */
+  sends = fake.SendCount;
+  assert(AppleAgxRtkitSessionStopForRestart(&session, &io, 5000u) ==
+         AppleAgxRtkitSessionResultOk);
+  assert(fake.SendCount == sends + 2u);
+  assert(fake.SendPayload[sends] == 0x00b0000000000010ULL);
+  assert(fake.SendPayload[sends + 1u] == 0x0060000000000010ULL);
+  assert(!session.Running && session.StopPhase == AppleAgxRtkitStopComplete);
+  assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) == 0u);
+  assert(session.StopSkipped == 5u);
+  assert(session.StopFirstSkippedEndpoint == 0x20u &&
+         session.StopFirstSkippedPayload == 0x0042000000000000ULL);
+}
+
+/* m1n1 waits until the acknowledged state IS the target; an ack of another
+ * state (a late reply to an earlier request) is not the answer. */
+static void TestStopAckOfAnotherStateKeepsWaiting(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+
+  BootFresh(&fake, &io, &session);
+  fake.ReceiveIndex = fake.ReceiveCount = 0u;
+  Queue(&fake, 0x00b0000000000020ULL);               /* stale AP ack (ON) */
+  Queue(&fake, 0x00b0000000000010ULL);
+  Queue(&fake, 0x0070000000000220ULL);               /* stale IOP ack */
+  Queue(&fake, 0x0070000000000010ULL);
+  assert(AppleAgxRtkitSessionStopForRestart(&session, &io, 5000u) ==
+         AppleAgxRtkitSessionResultOk);
+  assert(session.StopSkipped == 2u);
+  assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) == 0u);
+}
+
+/* The deadline still bounds the wait: unrelated traffic and no ack is a
+ * Timeout with the stop phase kept for a resume and RUN untouched. */
+static void TestStopUnrelatedTrafficStillTimesOut(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+  unsigned int i;
+
+  BootFresh(&fake, &io, &session);
+  fake.ReceiveIndex = fake.ReceiveCount = 0u;
+  for (i = 0u; i < 6u; ++i)
+    QueueEp(&fake, 0x0042000000000000ULL + i, 0x20u);
+  assert(AppleAgxRtkitSessionStopForRestart(&session, &io, fake.Now + 40u) ==
+         AppleAgxRtkitSessionResultTimeout);
+  assert(session.Running);
+  assert(session.StopPhase == AppleAgxRtkitStopApRequested);
+  assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) != 0u);
+  assert(session.StopSkipped == 6u);
+}
+
+/* A crashlog message during the stop is the firmware dying: no further
+ * wait, FirmwareCrashed, RUN untouched (the orderly stop never forces). */
+static void TestStopCrashlogMessageIsFirmwareCrashed(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+
+  BootFresh(&fake, &io, &session);
+  fake.ReceiveIndex = fake.ReceiveCount = 0u;
+  QueueEp(&fake, 0x0042000000000000ULL, 0x20u);
+  QueueEp(&fake, 0x0010000000000000ULL, 1u);         /* crashlog */
+  Queue(&fake, 0x00b0000000000010ULL);
+  assert(AppleAgxRtkitSessionStopForRestart(&session, &io, 5000u) ==
+         AppleAgxRtkitSessionResultFirmwareCrashed);
+  assert(session.Running);
+  assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) != 0u);
+}
+
 int main(void) {
+  TestStopWaitsThroughUnrelatedMessagesBeforeEachAck();
+  TestStopAckOfAnotherStateKeepsWaiting();
+  TestStopUnrelatedTrafficStillTimesOut();
+  TestStopCrashlogMessageIsFirmwareCrashed();
   TestCrashlogRefusesUnbackedRequestsAndDetectsCrash();
   TestCrashlogGrantUsesOnlyRegisteredUatBuffer();
   TestSplitBootDefersMailboxAndRetainsFailedRunOff();

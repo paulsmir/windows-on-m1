@@ -48,6 +48,12 @@ typedef struct _APPLE_AGX_RTKIT_SESSION {
   APPLE_AGX_RTKIT_U32 CrashlogRequestedBytes;
   APPLE_AGX_RTKIT_BOOL CrashlogReplySent;
   APPLE_AGX_RTKIT_BOOL CrashlogCrashed;
+  /* Orderly stop: messages received while waiting for a management power
+   * ack that were not that ack (other endpoints, other management types, an
+   * ack of another state), and the first of them as received. */
+  APPLE_AGX_RTKIT_U32 StopSkipped;
+  APPLE_AGX_RTKIT_U32 StopFirstSkippedEndpoint;
+  APPLE_AGX_RTKIT_U64 StopFirstSkippedPayload;
 } APPLE_AGX_RTKIT_SESSION;
 
 /* Called only after CPU_READY and handoff initialization, before HELLO. */
