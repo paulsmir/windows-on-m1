@@ -91083,3 +91083,16 @@ EXP3038 ACTUAL 2026-11-28T00:25:49Z (refs EXP3038 BEFORE; TDRH1R, tdrh1-boot.sh 
 - Cleanup: receipts read first; switch removed and read absent twice (SWITCH_REMOVED_OK); drill exe deleted. ORDERED_RECOVERY_REQUIRED. TDRH1_BOOT_3038_DONE rc=9. V857GATE OK; DW_BREACH_LINES 0.
 - VERDICT: H1 FAIL (STOP_NOT_PROVEN in cycle 1; warm stop returned STATUS_DEVICE_HARDWARE_ERROR). No second attempt.
 - Recovery (named path): ordered end, then plain 2883 standing boot EXP3039 with baseverify.
+
+EXP3039 HARDWARE BEFORE 2026-11-28T00:29:00Z:
+Ordered-recovery standing boot after EXP3038 (TDRH1R H1 FAIL STOP_NOT_PROVEN in cycle 1: warm stop returned 0xc0000483; one ENGINE reset; DWM restarted; switch removed and read absent twice)
+
+WHAT: ordered end of EXP3038 (launch-wifi end), then a plain standing boot: m1n1 9bddd9aa + Mu IRQ01 170a91b4, package 2883, launcher guard standing on STANDING.json (2883). Cold firmware start and broker reset are the recovery the kit named (ORDERED_RECOVERY_REQUIRED).
+CHECKS (recovery confirmed = all):
+- APPL0002 status=OK problem CM_PROB_NONE, drv 30.0.2883.0.
+- GPU_RESET none (receipts are devnode-scoped, but a fresh boot must show no new resets).
+- Wom1FwRestartDrillAllowed absent.
+- No new DWM crash dump. TDR 0. HV PACED/STORM/UNH/BUGCHECK 0.
+AFTER: guest left up as the D1A staging guest (EXP3040).
+Disk: diskgate2 before. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3039-std/.
+- Launcher launch-kbd3039.sh sha256 4cc518a6dc183f6a (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1236c7899.
