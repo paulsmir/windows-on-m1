@@ -106,3 +106,39 @@ Otherwise the difference must be shown to be the contract's behaviour: the ingre
 ## Kit defect found in EXP3037
 
 c84r-steps.sh:200 passes the whole GM_SCORE string ("M:  2:56.573: Score: 8795") to c2p_verdict.py, which takes split()[0] = "M:", so the kit's verdict would print INVALID. Offline with the numeric scores the tool prints DEFAULT_NEXT_STANDING cost 0.0082. Fix: extract the number after "Score:" in the steps, and make c2p_verdict.py accept the real line form. The revised kit's self-test feeds that exact string to every verdict tool. This goes in the ETW-pair kit.
+
+## Presentation path: what our stack can do (source read 2026-11-28, read-only; d1a tree = 3015 + D1a)
+
+**KMD driver caps** (render-admission/src/lifecycle.c:1337-1371):
+- Set: MaxQueuedFlipOnVSync 1, FlipCaps.FlipOnVSyncMmIo, FlipCaps.FlipIndependent, SupportDirectFlip.
+- Not set: FlipImmediateMmIo, FlipOnVSyncWithNoWait, FlipImmediateOnHSync, DdiPresentForIFlip.
+- MPO caps only while the m1n1 scanout broker negotiates two planes (Wom1MpoTwoPlanes, default on): SupportMultiPlaneOverlay, MaxOverlayPlanes 2, SupportMultiPlaneOverlayImmediateFlip FALSE, MaxQueuedMultiPlaneOverlayFlipVSync 1.
+
+**UMD side:**
+- The D3D11 UMD is DWM's device. Its CheckDirectFlipSupport always answers FALSE (mesa/d3d11/agx_wddm2_ddi.cpp:679-684), so DWM never DirectFlips an app buffer and independent flip is unreachable.
+- agx_dxgi_mpo.h holds the D3D11 UMD's MPO answers: 2 planes, one RGB group, sRGB SDR.
+
+**Flip execution:**
+- The scanout queue ignores Flags.FlipImmediate. scanout_windows.c AdmissionScanoutQueuePresent never reads it; mpo_windows.c:1005/1090 copy it, but nothing honours it.
+- Every flip is a broker PRESENT that latches at the next DCP swap_complete.
+
+**Why GM is Blt:**
+- Flags and OptimizeForComposition are runtime inputs (d3d12umddi.h:1643; dxgiddi.h:853 "DWM is involved in composition").
+- A windowed flip-model chain reaches the UMD as Blt into composition unless DWM promotes the buffer. For a 1280x720 window the only promotion is the overlay plane (Check3 acceptance).
+- Hypothesis: the ~5 % of presents with OptimizeForComposition = 0 are stretches on or near plane promotion. The ETW model per present and the KMD MPO receipts of the same arm settle it.
+- EXP2363/2365/2366 had GM on plane 2: FULL about +4 %, PERF about +6 % (GPU_CURRENT_STATE).
+
+**DCP** (Asahi dcp.c / iomfb.c, m1n1 dcp_iomfb_present.c):
+- Swaps complete on swap_complete only. Asahi has no async page flip.
+- 4 swap surface slots in the ABI; J313 has 2 usable layers.
+- An is_tearing_allowed surface byte exists, but neither Asahi nor m1n1 sets it. Whether DCP latches mid-scan with it is unknown: it needs macOS kext RE and a falsifiable m1n1 checkpoint.
+- Measured: a swap submitted ≥ 4.1 ms before vblank latches at that vblank.
+
+**Consequence:**
+- Even a promoted window would be a VSync-paced plane flip, not a tear.
+- The realistic lever is to keep GM reliably on the overlay plane. Release is then paced by our latch, still VSync, but without DWM's frame or the composition copy.
+- Tearing flips would need:
+  - the immediate-flip caps;
+  - honouring FlipImmediate in the scanout / MPO paths, with more than one outstanding flip;
+  - a broker op without the one-outstanding rule;
+  - a proven DCP primitive. None of these exists today.
