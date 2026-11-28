@@ -91176,3 +91176,18 @@ BENCH ADDENDUM (before the run):
 - Pre-kit: presence clear, AppX busy=0, MoUsoCoreWorker absent (up to 10 min).
 - Disk: diskgate2 before; diskwatch3 during (rule: SSD < 1536 MiB or drop > W0 + 512 MiB); defwatch2 + defjudge (midnight fix 4521e181c). Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3040-d1a/.
 - Launcher launch-kbd3040.sh sha256 c42379f2a3b22704 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD eac65ec1d.
+
+EXP3040 ACTUAL 2026-11-28T00:42:17Z (refs EXP3040 BEFORE; D1A 30.0.3022.0 acceptance, gate-boot.sh 3040 3039 EXP3039-std; evidence .local/experiments/EXP3040-d1a/evidence):
+- Launch attempt with a zsh glob abort (rm of a non-matching mt3040-*.st pattern) started nothing; relaunched. DISKGATE2 PASS (inside 22140, SSD 3600); presence clear; AppX busy=0, mousocore=0.
+- Staging: base 2883 bound, removed; 3022 staged (InfHash F8D901B9...); GUARD_STAGED ACCEPT. Architect condition met: POSTSTAGE_RESET ABSENT at 00:37:02Z (Wom1GpuReset read after staging, before the candidate booted). Launcher guard post ACCEPT 3022.
+- Clean lines:
+  - BASELINE gpu_resets=0 tdr4101=0 boot_age_s=75; DWM_DUMPS_START 0.
+  - STEP_END validity gpu_resets=0 tdr4101=0, HV deltas 0.
+  - TOOL_SUITE PASS=119 FAIL=0.
+  - D1A_D3D11 AGX_D3D11_FL111_PROBE_DONE failures=0 (adapter AGX).
+- GL smoke: icd-sys opengl32.dll present=False. ICD_INFO loaded AppleAgxOpenGL32.dll from the DriverStore; GL_RENDERER Apple M1 (G13G), GL_VERSION 2.1 Mesa 26.3.0-devel; "UNEXPECTED_RENDERER (want 120)". Runner defect: run-tool-long passes <tag>-out.txt as argv[1], so frames=atoi(path)=0 and want="120" (agx_gl_smoke.c:232/239). No frame was drawn.
+- d1a step: NOT RUN (kit runner defect, gate-steps.sh:142/145). Both probes received argv [out.txt, B|A] and printed only usage; gate-steps.sh:145 reads a missing AGX_D1_<v> line as "NOT REFUSED with STATUS_NOT_SUPPORTED".
+- D1A_REGRESSION FAIL and KIT_STOP came from these runner defects, not from the driver.
+- STOP_RECEIPTS GPU_RESET none, POOL failures 0; STOP_WER WER_REPORTS 2 STOPS 0.
+- Rollback: 3022 removed, 2883 restaged (InfHash 45C1E2B8...), GUARD_END ACCEPT; GATE_BOOT_3040_DONE rc=9. V857GATE OK; diskwatch3 DW_BREACH_LINES 0 (drop 172, limit 1434).
+- VERDICT: no verdict on D1A from this run (architect). Not run: D1 refusal, GL draw, RRQ, PERF, FULL, restart confirmation. D1A reruns in full on a resealed kit (single-argument invocation, adapter-line gate, usage/empty output = INCONCLUSIVE).
