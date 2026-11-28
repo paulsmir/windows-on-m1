@@ -90864,3 +90864,30 @@ BENCH ADDENDUM (before the run):
 - Kit text (architect ruling 2026-11-27, no reseal): README.md "Run:" line names AGX-C84R-f5be6bb77-signed and c84r-steps.sh:2 names KIT-C84R-f5be6bb77/BEFORE-C84R.txt; both are stale documentation inherited from KIT-C84R. Executable checks pin GP1_COMMIT 2b8853a9 and fail closed on a wrong candidate. Run with CAND_DIR=AGX-C2P-2b8853a91-signed.
 - Evidence folder EXP3037-c84 is the name c84r-boot.sh writes (D=EXP$N-c84); this is the C2P run, NOT a C84R rerun.
 - Launcher launch-kbd3037.sh sha256 aa50bce5deca739c (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b3be1e427.
+
+EXP3037 ACTUAL 2026-11-28T00:20:34Z (refs EXP3037 BEFORE; C2P 30.0.3018.0, c84r-boot.sh 3037 3036 EXP3036-tdrh1; evidence .local/experiments/EXP3037-c84/evidence):
+- Start: DISKGATE2 PASS (inside 22663, SSD 3518); presence clear; AppX busy=0, mousocore=0; CAND_DIR = AGX-C2P-2b8853a91-signed.
+- Staging: base 2883 bound (CHECK_INSTALLED PASS), removed; 3018 staged (InfHash 022F137C...); GUARD_STAGED ACCEPT; launcher guard post ACCEPT 3018.
+- validity / qgate / settle passed. TOOL_SUITE PASS=119 FAIL=0.
+- PERF p1 55.706 fps and p2 55.913 fps, both VALID. PERF_GATE gravitymark_hd_perf PASS worst=47.586 baseline=47.007 delta=+1.23% (the kit pins the 2026-11-12 re-based baseline).
+- Conformance:
+  - q0 QWAIT switch off: CPULATE FAIL, OTHERQ FAIL, ALREADY/CROSS/TEARDOWN PASS. This is the expected RED half.
+  - q3 QWAIT =3: all five PASS, AGX_D3D12_QWAIT PASS.
+  - QWAITLIFE l0 and l3: SNAP/FREE PASS.
+  - C2P_CONFORMANCE PASS; C2P_SUITE_ON PASS=119 FAIL=0.
+- C2P_DISPLAY refresh=59 2560x1600.
+- FULL (all VALID): foff1 8795, fon1 8719, foff2 8804, fon2 8736. The first on arm was watched live: no reset, TDR or DWM fault, and the kit continued.
+- PERF poff (mode 2) 55.693 fps: C2P_DEFER n 0; C2P_PRESENT n 4209, interval median 19.812 ms, p10 18.067, p90 24.073.
+- PERF pon (mode 3) 54.827 fps VALID (verbatim in run.log):
+  - C2P_DEFER n 3478 reasons {1: 2026, 2: 1452}, kinds {1: 2731, 2: 747}, depth_max 5.
+  - C2P_REPLAY n 3478; deferred_us p50 16668, p90 34109, max 55214; C2P_FAIL {}.
+  - C2P_PRESENT n 2633, interval median 35.42 ms, p10 21.015, p90 43.161.
+  - Flags {'0x31': 2633}, flip_interval {0: 2633}; c2_path {0: 1886, 2: 747}.
+  - C2P_WAIT_PERIODS at 60 Hz: {1: 1739, 2: 1337, '3+': 402}.
+- Diskwatch (old rule) BREACH at 00:13:40Z: drop 300 > limit 299, SSD 3218 MiB. Per the standing rule, steps were stopped at the arm boundary after pon's C2P_PERF (stop-at-arm-boundary2.sh, STOPARM 00:17:05Z). GATE_BOOT_3037_DONE rc=143 (steps terminated). C2P_FS fullscreen pair NOT RUN (kit stopped by diskwatch); owed.
+- Verdict tool:
+  - The kit step did not run. Offline run with the kit's argument form gives "C2P_VERDICT INVALID (missing FULL score: [None, None, None, None])". This is a kit defect: c84r-steps.sh:200 passes the GM_SCORE string and c2p_verdict.py reads its first token.
+  - Offline run with numeric scores gives "C2P_VERDICT DEFAULT_NEXT_STANDING cost 0.0082 (FULL off 8799.5 on 8727.5; off/off spread 0.0010; fps cost None)". Which counts is the architect's ruling.
+- Defender: sig 1.463.500.0 / engine 1.1.26100.4 throughout, guest read 00:18:36Z. The bench defjudge first showed NO_DATA for fon2/poff/pon, a midnight-wrap bug fixed in 4521e181c. Re-judged: all 8 arms OK.
+- Rollback: 3018 removed, 2883 restaged; GUARD_END ACCEPT. V857GATE OK. DW_BREACH_LINES 3 (old rule; diskwatch3 flags 0 on this series).
+- Guest copies of the poff/pon UMD logs hash-verified (783cca62, 80e0e26d) and deleted. Kit/CHAIN rc=143.
