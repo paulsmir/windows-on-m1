@@ -54,6 +54,9 @@ typedef struct _APPLE_AGX_RTKIT_SESSION {
   APPLE_AGX_RTKIT_U32 StopSkipped;
   APPLE_AGX_RTKIT_U32 StopFirstSkippedEndpoint;
   APPLE_AGX_RTKIT_U64 StopFirstSkippedPayload;
+  /* System messages answered during the stop as both references do: syslog
+   * LOG and ioreport 0x8 / 0xc echoed on their endpoint. */
+  APPLE_AGX_RTKIT_U32 StopEchoed;
 } APPLE_AGX_RTKIT_SESSION;
 
 /* Called only after CPU_READY and handoff initialization, before HELLO. */

@@ -80,6 +80,7 @@ void AppleAgxRtkitSessionInitialize(APPLE_AGX_RTKIT_SESSION *Session) {
   Session->StopSkipped = 0u;
   Session->StopFirstSkippedEndpoint = 0u;
   Session->StopFirstSkippedPayload = 0u;
+  Session->StopEchoed = 0u;
   Session->StopPhase = AppleAgxRtkitStopIdle;
 }
 
@@ -119,6 +120,7 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
   Session->StopSkipped = 0u;
   Session->StopFirstSkippedEndpoint = 0u;
   Session->StopFirstSkippedPayload = 0u;
+  Session->StopEchoed = 0u;
   AppleAgxRtkitBootInitialize(&Session->Boot);
 
   result = AppleAgxRtkitSessionAscResult(
@@ -363,6 +365,22 @@ static void AppleAgxRtkitSessionNoteSkipped(APPLE_AGX_RTKIT_SESSION *Session,
     ++Session->StopSkipped;
 }
 
+/* System messages the firmware waits to have answered, with the reply both
+ * references send: the same message echoed on its own endpoint.
+ *   syslog (ep 2) LOG, type 5 (bits 59:52): Linux rtkit.c
+ *     apple_rtkit_syslog_rx_log ends in apple_rtkit_send_message(rtk,
+ *     APPLE_RTKIT_EP_SYSLOG, msg, ...); m1n1 rtkit.c:630-634.
+ *   ioreport (ep 4) types 0x8 and 0xc: Linux rtkit.c ioreport rx, "must be
+ *     ACKed or the co-processor will hang"; m1n1 rtkit.c:630-634, 702-705.
+ * Buffer requests (type 1) need an allocation the stop path cannot make and
+ * are skipped and counted; syslog INIT (8) gets no reply in either. */
+static APPLE_AGX_RTKIT_BOOL AppleAgxRtkitSessionNeedsEcho(
+    const APPLE_AGX_ASC_MESSAGE *Message) {
+  const APPLE_AGX_RTKIT_U32 type = (APPLE_AGX_RTKIT_U32)((Message->Payload >> 52u) & 0xffu);
+  return (APPLE_AGX_RTKIT_BOOL)((Message->Endpoint == 2u && type == 5u) ||
+                                (Message->Endpoint == 4u && (type == 0x8u || type == 0xcu)));
+}
+
 static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionWaitPower(
     APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io,
     APPLE_AGX_RTKIT_MANAGEMENT_TYPE Type, APPLE_AGX_RTKIT_U32 State,
@@ -383,6 +401,16 @@ static APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionWaitPower(
     if (message.Endpoint == 1u) {
       Session->CrashlogCrashed = APPLE_AGX_RTKIT_TRUE;
       return AppleAgxRtkitSessionResultFirmwareCrashed;
+    }
+    if (AppleAgxRtkitSessionNeedsEcho(&message)) {
+      /* Answered as Linux / m1n1 do; a failed reply is the transport's. */
+      result = AppleAgxRtkitSessionAscResult(
+          AppleAgxAscSend(Io, message.Payload, message.Endpoint, DeadlineMs));
+      if (result != AppleAgxRtkitSessionResultOk)
+        return result;
+      if (Session->StopEchoed != 0xffffffffu)
+        ++Session->StopEchoed;
+      continue;
     }
     AppleAgxRtkitSessionNoteSkipped(Session, &message);
   }
@@ -410,6 +438,7 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStop(
     Session->StopSkipped = 0u;
     Session->StopFirstSkippedEndpoint = 0u;
     Session->StopFirstSkippedPayload = 0u;
+    Session->StopEchoed = 0u;
     result = AppleAgxRtkitSessionAscResult(
         AppleAgxAscSend(Io, AppleAgxRtkitSetApPower(0x10u), 0u, DeadlineMs));
     if (result != AppleAgxRtkitSessionResultOk)
