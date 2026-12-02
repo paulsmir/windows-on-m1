@@ -119,3 +119,17 @@ Device loads in the loop body, our production compile against Apple m183 (tool l
   - Ours at the matching places uses a uniform base with a computed index: 0x1644 / 0x1654 `u0_u1, r14 / r13` (d2), and several `u6_u7, rN` loads at d3.
   - This is the inverse of k48's M6 form: there Apple used a GPR base and ours a uniform base plus iadd index. Here Apple keeps the GPR pair and saves the per-load index op.
 - Still to map: which of our d3 loads correspond to which of Apple's d1 vector loads, the CB reads indexed from threadgroup memory (MT3), and the bounds-check form (MT4). After that come the prices per variant, registered before any run.
+
+## MT price registration rule (architect 2026-12-02; prices filled in from the site map BEFORE any run)
+- Each MT variant (Apple m183 with one of our forms) gets two registered predictions, as off/on ratios per launch class at
+  pos 2 and pos 3 (variant time / Apple time):
+  - the LOAD-COUNT reading: ratio = (Apple loop device loads + loads the variant adds) / Apple loop device loads;
+  - the DEPTH reading: ratio = (Apple loop chain sum + depth the variant adds) / Apple loop chain sum.
+- Verdict per variant and class:
+  - LOAD_COUNT if the measured ratio's CI contains the load-count prediction and not the depth one;
+  - DEPTH in the mirror case;
+  - MIXED if it lies between the two and its CI contains neither (no win for either reading);
+  - NEITHER if it lies outside both;
+  - TIED if the CI contains both (the variant cannot discriminate; this should not happen for MT1 vs MT2 by construction).
+- MT1 (adjacent words split: +loads, depth unchanged) and MT2 (deeper chains, load count unchanged) are built so that the two
+  readings predict different ratios; that is the discriminator.

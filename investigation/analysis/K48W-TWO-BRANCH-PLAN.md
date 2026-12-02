@@ -48,3 +48,8 @@ Remaining owners of the ~1 ms compute residual, ranked by evidence:
 - Everything else identical (threadgroup memory, workgroup, CDM words).
 - If T falls by ≥ 0.07 ms (a third of the gap): the per-workgroup uniform load owns it, and the fix is a tight push range in our binding for every compute pipeline.
 - If not: the next variable is the CDM launch-word set (one word group per run), then owner 2 (barrier count A/B).
+
+## SUPERSEDED 2026-12-02 (the old text above is kept as written)
+The static bound "codegen <= ~0.45 ms for the whole +1.43 ms compute excess" is superseded by measurement: transplants
+own 0.189 ms (k48, EXP3022) + 0.3185 ms (traversal, EXP3048) = 0.508 ms with k49 and C0 still unmeasured. See the measured
+table in K48-CODE-OWNS-PLAN.md, section "Measured code-owned gap (2026-12-02, measured values only)".
