@@ -91745,3 +91745,46 @@ BENCH ADDENDUM (before the run):
 - Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet (up to 10 min). Wi-Fi: NOT RUN (new router, profile absent).
 - Disk: diskgate2; diskwatch3; defwatch + defjudge. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3048-trk49t/.
 - Launcher launch-kbd3048.sh sha256 abef83fd046cd31d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9977e5d32.
+
+EXP3048 ACTUAL 2026-12-02T15:43:56Z (refs EXP3048 BEFORE; chain3048.sh -> KIT-TRK49T-4377491b9 k48-boot.sh 3048 3047 EXP3047-std; evidence .local/experiments/EXP3048-trk49t/evidence):
+- abort1 (14:35:28Z, before the BEFORE and the launch): GATE_BOOT_3048_FAIL copy-base-check at k48-boot.sh:111. The scratchpad purge had removed $S/cache1a/guest/steam-exit.ps1.
+  - Only guest effect: an empty C:\Users\pavel\EXP3048 directory. APPL0002 still read OK 30.0.3022.0. No package change.
+  - cache1a restored from .local/scratchpad-tools-backup (every file hash equal to the backup). Abort evidence kept as EXP3048-trk49t-abort1.
+  - chainlint.py gained check (6): every $S/$S2 path named by the chain or the kit scripts must exist. Verified FAIL with cache1a hidden, PASS restored.
+- Rerun: DISKGATE2 PASS (inside 18729, SSD 2941). Presence clear.
+  - Pre-kit quiet at try 6 (14:43:30Z). Tries 1-5 were busy: AppX deploy events, MoUsoCoreWorker up to 7.
+- Staging over the 3022-bound EXP3047 guest:
+  - BASE_PREV bound FAIL (3022). DEVIATION path: 1 staged package removed (gates PASS).
+  - 3017 staged (InfHash EEFD9EE5..., Problem 28). GUARD_STAGED ACCEPT pre and post.
+- Boot and pre-arm gates:
+  - Wi-Fi leg NOT RUN (new router, guest_wifi_find.py missing).
+  - VALIDITY filter=1, emergency=0. BASELINE gpu_resets=0, tdr4101=0.
+  - IRQ_GATE PASS (vector 2817, 0x301). QGATE rc=0. GP1C_OK. LEVER_RECEIPTS all absent.
+  - TOOL_SUITE PASS=119 FAIL=0.
+  - PERF_GATE gravitymark_hd_perf PASS: worst 47.659, baseline 47.007, +1.39%. Perf arms p1 55.797 / p2 55.851 fps_frames.
+- Admission from prior: T0 PASS_FLOAT, T1-T3 PASS_FLOAT_OPSCALE, T4 INCONCLUSIVE, K/H/C PASS_FLOAT.
+  - TRK49_GATES traversal=1 k49=1 h1=1. TRK49_GATE_FILES c044a92c...
+- Arm validity:
+  - toff1 INVALID (Defender sig 1.463.570.0 -> 1.463.572.0 during the arm, engine unchanged). The kit retry toff1b was used. defjudge agrees: toff1 INVALID, all other 14 arms OK.
+  - Knob parity trav OK, k49 OK.
+  - Every armcheck PASS: off arms setup 0x3c/0x38 replace 0; on arms setup 0x3d/0x39 replace 1; launches = split replays in each arm. The first line (toff1b) was sent to the architect before the series continued.
+- TRAVERSAL (trav-timing.txt sha256 e1dadbc40f27ea5f75c43b3f8de9a727cbf81e7ee61a25789275e4a71d6b96e3):
+  - K48_LAUNCH_VERDICT CODE_OWNS D_frame 0.3185 ms classes 5 code_share 1.027 (gap 0.31).
+  - Per-pos D: 0.0061 / 0.0165 / 0.2052 / 0.0907 / 0.0000.
+  - va_match 1.0000, drops 0, overflow 0.
+  - fps_frames off 51.849 / 51.617, on 52.444 / 52.735.
+- K49 (k49-timing.txt sha256 b69d5ea0105abdb8be9723f963c7a412e4ecb4069af0bbea287b1ab8fa53a218):
+  - K48_LAUNCH_VERDICT MIXED D_frame 0.0858 ms classes 1 code_share 0.546 (gap 0.157).
+  - pos0 off 0.2617, on 0.1759.
+  - fps_frames off 54.836 / 54.693, on 55.322 / 54.976.
+- H1 (h1-timing.txt sha256 e4ec2e6e4d188ad06c9b5eac32516cab920204928ac7970f970f3bd5d99a8f8b):
+  - K48_MUT H1 median 0.5413 vs off 0.5405 / 0.5411. dT 0.0004 ms, CI [-0.0007, 0.0017], share 0.002, class NONE.
+  - fps_frames hoff1 55.471, hH1 55.215, hoff2 55.477.
+- Health: every STEP_END dBUGCHECK=0, dUNHANDLED=0, gpu_resets=0, tdr4101=0. KMD_RECEIPTS_BEFORE_REMOVAL GPU_RESET none.
+  - V857GATE OK. DW_BREACH_LINES 0. All 14 UMD logs fetched with hashes, then the guest copies deleted.
+- Rollback:
+  - 3017 removed (gates PASS). 2883 staged (InfHash 45C1E2B8...). GUARD_END ACCEPT package-30.0.2883.0.
+  - TH1 switch 0 values as expected. GATE_BOOT_3048_DONE rc=0, CHAIN3048_END rc=0.
+  - POST_KIT: PendingFileRename=4. Last WU install 14:56:59Z (security update during the kit).
+- Verdict: confirmed (TRK49T timing series valid and complete). The three registered readings above go to the architect.
+- Next: H1RW on the 3022 base (guest left with 2883 staged; H1RW's staging and end guard are first-run items).
