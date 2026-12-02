@@ -150,8 +150,8 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
 }
 
 /* Warm restart (EXP3049 / EXP3052 H1RWT ASCT_VERDICT C1): after an orderly stop (AP and IOP power 0x10, then RUN off)
- * the firmware is quiesced, not reset. On RUN it does not run a boot path of its own: EXP3052 traced CPU_STATUS 0x40
- * for 74 reads (RUNNING and STOPPED clear) and an empty outbox for 3 s. m1n1 rtkit_boot (rtkit.c) re-boots an IOP by
+ * the firmware is quiesced, not reset. On RUN it does not run a boot path of its own: EXP3052 traced CPU_STATUS 0x28
+ * (IDLE and bit 3; RUNNING and STOPPED clear) for 74 reads and an empty outbox for 3 s. m1n1 rtkit_boot (rtkit.c) re-boots an IOP by
  * setting RUN and sending IOP_PWR_STATE INIT (0x220) at once, "unconditionally to wake up a possibly sleeping IOP",
  * then waits for HELLO; its ASC model counts a CPU as running when STOPPED is clear (proxyclient hw/asc.py).
  * So the warm start: RUN; one CPU_STATUS read that must not show STOPPED (no RUNNING wait: that gate holds only on a

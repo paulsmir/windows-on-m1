@@ -870,7 +870,7 @@ static unsigned int CountSent(const FAKE_SESSION_ASC *Fake, unsigned int From,
 }
 
 /* EXP3052 (KIT-H1RWT, ASCT_VERDICT C1): after the orderly warm stop the RUN write reached CPU_CONTROL, CPU_STATUS read
- * 0x40 for 74 samples (RUNNING and STOPPED clear) and the firmware sent nothing for 3 s. The cold start's RUNNING wait
+ * 0x28 for 74 samples (IDLE and bit 3 set, RUNNING and STOPPED clear) and the firmware sent nothing for 3 s. The cold start's RUNNING wait
  * never ends on that CPU; the warm start sends the IOP power wake (0x220) right after RUN, as m1n1 rtkit_boot does, and
  * the management bootstrap then completes from HELLO without sending 0x220 a second time. */
 static void TestWarmStartWakesAQuiescedIopWithoutRunningWait(void) {
@@ -886,14 +886,14 @@ static void TestWarmStartWakesAQuiescedIopWithoutRunningWait(void) {
          AppleAgxRtkitSessionResultOk);
   assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) == 0u);
   fake.HaveDefaultStatus = 1u;
-  fake.DefaultCpuStatus = 0x40u;             /* EXP3052: every sample after RUN */
+  fake.DefaultCpuStatus = 0x28u;             /* EXP3052: every sample after RUN */
 
   mark = fake.SendCount;
   assert(AppleAgxRtkitSessionStartCpuWarm(&session, &io, NULL, fake.Now + 1000u) ==
          AppleAgxRtkitSessionResultOk);
   assert(session.Running && session.CpuReady);
   assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) != 0u);
-  assert(session.WarmCpuStatus == 0x40u);
+  assert(session.WarmCpuStatus == 0x28u);
   assert(fake.SendCount == mark + 1u && fake.SendPayload[mark] == 0x0060000000000220ULL &&
          fake.SendEndpoint[mark] == 0u);
   QueueBoot(&fake);
@@ -904,7 +904,7 @@ static void TestWarmStartWakesAQuiescedIopWithoutRunningWait(void) {
   assert(fake.SendPayload[fake.SendCount - 1u] == 0x00b0000000000020ULL);  /* AP power on, as the cold boot */
 }
 
-/* The EXP3049 / EXP3052 failure itself: the cold primitive after an orderly stop, on a CPU that reads 0x40, times out
+/* The EXP3049 / EXP3052 failure itself: the cold primitive after an orderly stop, on a CPU that reads 0x28, times out
  * in the RUNNING wait and clears RUN again, having sent nothing. */
 static void TestColdStartAfterOrderlyStopTimesOutOnAQuiescedIop(void) {
   FAKE_SESSION_ASC fake;
@@ -918,7 +918,7 @@ static void TestColdStartAfterOrderlyStopTimesOutOnAQuiescedIop(void) {
   assert(AppleAgxRtkitSessionStopForRestart(&session, &io, 1000u) ==
          AppleAgxRtkitSessionResultOk);
   fake.HaveDefaultStatus = 1u;
-  fake.DefaultCpuStatus = 0x40u;
+  fake.DefaultCpuStatus = 0x28u;
   mark = fake.SendCount;
   assert(AppleAgxRtkitSessionStartCpuAndInitializeHandoff(&session, &io, NULL, fake.Now + 50u) ==
          AppleAgxRtkitSessionResultTimeout);

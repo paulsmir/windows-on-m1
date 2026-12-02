@@ -118,3 +118,9 @@ Evidence labels: R = read in source, M = measured on hardware, H = hypothesis.
   - no POP after the 0x220 within 3 s: the wake is not the answer, and the reset-needed class remains;
   - STOPPED at the single read: refused by design, no message sent.
 - Recovery: as KIT-H1RWT (receipts, switch removal, candidate removal, cold standing boot on 9bddd9aa).
+
+## 2026-12-02 correction: the EXP3052 CPU_STATUS value is 0x28, not 0x40
+- The raw trace (ASCT ev 14-87) reads `val=0x28`. agx_asct_verdict.py printed the set in decimal ([40]), which was read as
+  0x40, so the "bit 6, unnamed" lines above never held.
+- 0x28 = IDLE (bit 5, m1n1 asc.py) + bit 3 (FIQ_NOT_PEND, "guess"); RUNNING and STOPPED clear: a quiesced RTKit CPU waiting.
+- The change is unaffected: it refuses only STOPPED and sends the wake without a RUNNING wait. The host tests now use 0x28.
