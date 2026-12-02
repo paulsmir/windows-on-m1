@@ -337,3 +337,130 @@ Consequence:
 - Even full SERIAL at DRAM latency covers a third of 0.189 ms.
 - Traversal-loop mirror: not built yet. It needs the same slot move in m183's loop (+6 per trip) and is offered for the next
   boot.
+
+## Cut series for k48 region 3 (architect order 2026-12-02; offline map and blobs, no run yet)
+
+### Offline check: device loads and stores on both sides (item 4)
+Inputs: our standing k48 main (a8260e4297efffb3, production compile, root views 1f,3) and Apple m208 (the k48 transplant main).
+
+| | ours | m208 |
+|---|---|---|
+| device loads, whole kernel / region 3 | 69 / 65 | 72 / 67 (*) |
+| 32-bit words loaded, whole kernel | 192 | 226 |
+| masks x / xy / xyz / xyzw | 18 / 2 / 26 / 23 | 7 / 7 / 27 / 31 |
+| addressing | base uniform + index register (lsl 2): du0 35, du4 25, du6 4, du8 3, du10 2 | 64-bit record pointer + immediate: r54_r55 30, u4_u5 27, u6_u7 4, u8_u9 3, u10_u11 3, r48_r49 2, r46_r47 2, r11_r12 1 |
+| cascade loads (15 stages, 2 loads each) | 30, in pairs, same stage order | 30, xyzw + xyz per stage, same order |
+| device stores | 10 (9 xyzw + 1 x), spread over 0x12aa..0x1418 with computation between | 10 (9 xyzw + 1 x), back to back at 0x12b4..0x12fc, 8 B apart |
+| device atomics | 3 (add with return, or, add), inside the loop | 3, the same kinds, inside the loop |
+| threadgroup loads in region 3 | 8, the same word (u25l) reloaded | 1 |
+| threadgroup stores / barriers in region 3 | 0 / 0 | 0 / 0 |
+
+(*) applegpu decodes the load at 0xcc (right after the second barrier) as the variant `device_load.TODO`. Counting it, Apple
+has 67 region-3 loads, not 66.
+
+Same on both sides:
+- the record fields are loaded in the same order;
+- the store count and widths match.
+
+Different:
+- Apple loads wider vectors (34 more words in all);
+- Apple addresses through a pointer plus an immediate;
+- Apple stores back to back;
+- we reload the threadgroup word in region 3 eight times where Apple loads it once.
+
+### Structure and cut points
+The kernel has three parts:
+- the first nest (if r == 2 / else);
+- a 15-stage early-out cascade: each stage tests, loads two record fields, computes, and leaves the next test's value;
+- a post-cascade part, then the loop that does the 3 atomics and the 10 stores.
+
+The two compilers build the cascade differently:
+- Apple nests all 15 stages; a failing lane stays masked to the end.
+- We split it into three groups of 5 / 6 / 4 stages. Each else sets the flag r42l = 0, and the next group's `if r42l != 0`
+  restores Apple's active set.
+
+At each cut point, the active lanes on both sides are exactly those that passed every test so far.
+
+| cut | where | ours: offset, depth, region-3 loads before, instrs before | m208: offset, depth, loads, instrs |
+|---|---|---|---|
+| K1 | before stage 1's test (after the first nest and the record loads) | 0x612, 2, 17, 207 | 0x650, 2, 22, 204 |
+| K2 | before stage 6's test | 0x846, 2, 27, 292 | 0x88a, 7, 32, 284 |
+| K3 | before stage 12's test | 0xad8, 3, 39, 391 | 0xb36, 13, 44, 380 |
+| K4 | before the post-cascade guard | 0xc9c, 4, 47, 459 | 0xd38, 14, 52, 451 |
+| K5 | loop entry (inside the pre-loop guard) | 0x101a, 7, 56, 591 | 0x101a, 17, 59, 556 |
+| K6 | right after the loop exit (control: all work done) | 0x1456, 8, 65, 764 | 0x13c6, 19, 67, 699 |
+
+Region-3 loads per segment, ours / m208:
+
+| segment | loads |
+|---|---|
+| start..K1 | 17 / 22 |
+| K1..K2 | 10 / 10 |
+| K2..K3 | 12 / 12 |
+| K3..K4 | 8 / 8 |
+| K4..K5 | 9 / 7 |
+| K5..K6 | 9 / 8 |
+
+### Instrument
+A cut blob is the base blob with one sequence inserted before P, which takes P's branch label:
+- `wait 0; wait 1;`
+- `pop_exec r0l, depth` (split into pieces of at most 3);
+- `stop`.
+
+Every invocation that reaches P therefore waits for its loads in flight, ends with the full mask as at the normal end, and
+does nothing after P.
+
+Tool: .local/k48-cuts/tools/build_k48_cuts.py. It is fail-closed:
+- the op at P, the region-3 load count and the depth must equal the table;
+- the tool asserts that region 3 holds no barrier and no threadgroup store.
+
+`--verify` re-decodes each blob and checks that:
+- every original instruction is byte-identical except branch offsets;
+- every branch lands on its target's image;
+- a branch to P lands on the cut.
+
+m208 cuts: all 6 verify OK.
+
+| cut | blob sha256 |
+|---|---|
+| K1 | 6e282ed3cc83a4fd732d282a9f43d9d3a633364917b888c183d049ee3b80dfb3 |
+| K2 | afcc41553e5c9e1f69658f66fa5f70ec4c7bdd16a20731c238ae29c5c21b526b |
+| K3 | 67b752315399b1c422729bde6f04fa6873f0e51f8ddb7690c620519d8d707687 |
+| K4 | 317ea83367c710d9429256824aa4f61fed54b2a65d06c20fd239ad1ab9bbc1d9 |
+| K5 | 1fd6fc7451d3d889084f05694b56a3c181d5b467e92701f6a29cbb17543fe309 |
+| K6 | def5785f2cb4d068b8de41b33cf609eeb4a649a4de3a3c4dc61a6985e9ce87fb |
+
+Ours cuts: the same tool runs on the ours-relocated blob (build_ours_agxr.py). That waits for the fixture build in a host
+gap, and for the ours-relocated PASS_EXACT gate against the standing pipeline.
+
+### Reading, registered before data
+Notation:
+- Δ_i = median per-dispatch time of ours-cut_i minus median of m208-cut_i (the same launch, interleaved arms);
+- Δ_full = ours-relocated minus m208 full;
+- r = the base repeat spread, 0.0006..0.0015 ms; the rule uses r = 0.0015;
+- segment increments: δ_1 = Δ_K1 (the prefix), δ_i = Δ_Ki - Δ_K(i-1).
+
+Instrument checks (before any shape word):
+- on each side |cut_K6 - full| <= r; otherwise INSTRUMENT_FAIL and no shape is read;
+- ours-relocated is PASS_EXACT against the standing pipeline, and its time is within r of the standing time.
+
+Shape words:
+- NOISE: max_i Δ_Ki - min_i Δ_Ki < 2r. The gap does not accrue inside region 3 at this resolution, or Δ_full itself is
+  below it.
+- FLAT_THEN_STEP: one segment s has δ_s >= 4r and δ_s >= 0.5 (Δ_K6 - min_i Δ_Ki), and every other |δ_i| < 2r. The step is
+  named by its segment.
+- LINEAR: no segment holds 0.5 of the rise; every δ_i >= -2r; and a least-squares line of Δ_Ki against our region-3
+  instruction count before K_i leaves every residual < 2r.
+- Anything else: UNCLASSIFIED, with no claim.
+
+### Risks stated for the BEFORE
+- No output gate is possible for K1..K5: they drop the atomics and stores. Instrument correctness rests on:
+  - cut_K6 == full within r on both sides;
+  - the ours-relocated PASS_EXACT.
+- K1..K5 also skip the loop's slot-allocating atomic add and its 10 stores. Downstream passes then read stale data.
+  Whether GM survives that is unproven:
+  - the first arm is short and runs under the watchdog;
+  - a TDR or device removal stops the series.
+- Barriers: region 3 contains no threadgroup barrier and no threadgroup store (the tool checks both), so a cut cannot
+  deadlock or skip a barrier another lane waits on. Both barriers and all 12 B of threadgroup memory writes come before
+  region 3.
