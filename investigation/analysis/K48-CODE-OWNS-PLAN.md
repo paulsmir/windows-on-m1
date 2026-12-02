@@ -232,3 +232,13 @@ Source: upstream Mesa 9aa1215 at `.local/reference/mesa/src/asahi/compiler`. Our
 - **Apple's form already exists in Mesa, 64-bit only.** `fuse_lea` has it as `A + (#b + c)·2^s -> ulea(ulea(a, c, s), b, s)` (`agx_nir_algebraic.py`, 64-bit block at lines 239-265, rule at 244). That gives one shared 64-bit base `ulea(a, c, s)` and an immediate index b per load.
 - **Why our offsets miss it.** They reach the pass as 32-bit `u2u64(iadd(#K, amul(c, d)))`, which the relaxed 32-bit rules (268-311) fold into a 32-bit index instead.
 - **Work item.** A 32-bit-offset variant of the 244 rule, gated on sharing: the same `c` used by ≥ N loads in one block. The diagnosis's unconditional version (M2_FUSE mode 4) raised GPRs to 143 and occupancy fell to 704. The gate must be part of the rule, and the never-worse corpus gate applies.
+
+## Measured code-owned gap (2026-12-02, measured values only)
+- Compute job excess, ours vs macOS: +1.43 ms per frame (C0 +0.55 / C2 +0.49 / C4 +0.32 / C6 +0.07; EXP2978, this note line 107).
+- Owned by the code, measured by transplant (Apple's binary in our driver, same DXIL):
+  - k48: 0.189 ms (EXP3022, code_share 0.906);
+  - traversal: 0.3185 ms per frame over 5 launches (EXP3048, code_share 1.027);
+  - total 0.508 ms = 36 % of the 1.43 ms.
+- Not yet measured: k49 (configured gap 0.157 ms, TRK49T k49 arms running); C0 = m164 (about 0.23 ms, no transplant yet).
+- The earlier static bound "codegen <= ~0.45 ms for the whole excess" (K48W-TWO-BRANCH-PLAN.md) is exceeded by two kernels alone. It was an undercount, as that note's own correction suspected.
+- Ceiling: the compiler can recover at most the code-owned sum on our DXIL. Today that is >= 0.508 ms measured, plus whatever k49 and C0 show.

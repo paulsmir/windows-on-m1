@@ -74,3 +74,35 @@ Only these three kernels (plus C0 = m164) have a verified Apple twin. A ranking 
   - offset count: 0.085 ms;
   - pre-loop depth sum: 0.131 ms.
 - k49 shows the same split (49 / 25 imm-adds with 17 movs on Apple's side), so its offset reading is weakened the same way; its TRK49T transplant D still decides between the readings.
+
+## Test 1: the traversal (EXP3048 TRK49T, validated; architect 2026-12-02)
+Measured per launch class (M, verbatim):
+
+| pos | off (ms) | on (ms) | D (ms) | off/on | D/off |
+|---|---|---|---|---|---|
+| 0 | 0.0259 | 0.0198 | 0.0061 | 1.308 | 0.236 |
+| 1 | 0.0831 | 0.0667 | 0.0165 | 1.246 | 0.197 |
+| 2 | 1.0807 | 0.8755 | 0.2052 | 1.234 | 0.190 |
+| 3 | 0.2995 | 0.2088 | 0.0907 | 1.434 | 0.303 |
+| 4 | 0.0008 | 0.0008 | 0 | - | - |
+
+D_frame 0.3185 ms, code_share 1.027.
+
+**The registered prediction failed in its absolute form.**
+- I predicted |D| ≲ 0.03 ms per launch "unless the loop runs more than ~3 trips". D at pos 2 is 0.205 ms.
+- With the k48 price (3.13 µs per unit per dispatch), the per-launch formula 3.13 × (11·N − 34) needs N ≈ 9.1 trips at pos 2, 5.7 at pos 3, 3.6 at pos 1 and 3.3 at pos 0.
+- The receipts carry no per-thread trip count, so N cannot be checked directly.
+- More importantly, the k48 price is per dispatch of one kernel of fixed size. It does not transfer to a kernel whose work per launch varies 40× between positions. So the absolute form was not a valid prediction for this kernel. That is a model defect: the price must be per executed unit (threads × trips), not per dispatch.
+
+**The relative form holds.** The cost scales with the work: D/off is 0.19–0.30 at every non-empty position, while the work spans 0.026 to 1.08 ms. So the per-trip ratio of the loop body predicts off/on. Loop body only, ours / Apple (R, same tool):
+
+| quantity | ours | Apple | ratio | measured off/on it matches |
+|---|---|---|---|---|
+| instructions | 561 | 602 | 0.93 | none: it predicts ours faster, so it is refuted as the cost |
+| ALU | 331 | 395 | | |
+| waits | 28 | 16 | 1.75 | |
+| device loads | 21 | 17 | 1.24 | pos 2 (1.234), which carries 64 % of D |
+| chain sum | 39 | 28 | 1.39 | pos 3 (1.434) and pos 0 (1.31) |
+
+- Reading: our traversal loop runs about as long as the load-address path says (load count or summed chain depth), not as long as its instruction count says. This is the second kernel where the address path, not the instruction count, owns the gap (H, from two quantities that both fit within the spread).
+- Next discriminator: a mutation that moves Apple's loop to our load count without changing its depth, and one that changes only the depth. That is the traversal set.
