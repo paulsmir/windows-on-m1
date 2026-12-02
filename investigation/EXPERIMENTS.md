@@ -91863,3 +91863,57 @@ BENCH ADDENDUM (before the run):
   4eb7e653b0713254b0e4db58677d15a6e8447aed6db8eb5b5f91862d32dfc25d  EXP3049-std/evidence/restage/stage-cand.txt
   1810a123c2dcaeccc91e7d3b72374a6f3fad22d6ad9e42cdf98eed130b2b720d  EXP3049-std/evidence/restage/switches-cand.txt
 - Launcher launch-kbd3049.sh sha256 a6f2c52a2744157d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 657e92ecd.
+
+EXP3049 ACTUAL 2026-12-02T15:54:39Z (refs EXP3049 BEFORE; chain3049.sh -> restage3022.sh 3049 + KIT-H1RW-db748b7bd tdrh1-boot.sh 3049 3048 EXP3048-trk49t; evidence .local/experiments/EXP3049-h1rw/evidence and EXP3049-std/evidence/restage):
+- Preparation (architect approval): restage3022.sh 3049 on the running EXP3048 guest.
+  - Steps: removed the staged 2883 (gates PASS), devnode absent -> rescan 28, staged 3022 (InfHash F8D901B9...).
+  - Gate met: GUARD_STANDING ACCEPT package-30.0.3022.0.
+  - The six restage file hashes were appended to the BEFORE body by the chain.
+- Kit preflight:
+  - HASHES_OK (base 3022, candidate 3023 db748b7bd, drill 452666f5, kit 9809d2d6).
+  - GUARD_PREV ACCEPT 3022.
+  - 3022 removed (gates PASS); 3023 staged (InfHash 6F948E92..., Problem 28); GUARD_STAGED ACCEPT.
+  - Wom1FwRestartDrillAllowed set to 0x1 and read back.
+  - EXP3048 ended in order at 15:49:43Z; launch up 15:50:39Z; launcher guard post ACCEPT 3023; CONTRACT_CHECKS PASS.
+- Gates: Wi-Fi leg NOT RUN (new router; guest_wifi_find.py missing). VALIDITY, IRQ_GATE PASS (vector 2817), QGATE rc=0.
+- BASE_STATE: dwm=1304, tdr4101=0, devnode OK 0, Wom1FirmwarePowerState 3, Wom1GpuReset absent.
+- BASE_SMOKE PASS: C30A pixels correct, RRQ fnv f0188f81facdd45e, DWM unchanged, TDR 0.
+- DRILL (one cycle, tool argv "<out> 1 2000 20"):
+  - Tool: CYCLE 1 ATTEMPT 0 status 0xc0000483 stage 9 restarts 1 succeeded 0 RESTART_FAILED.
+  - H1W_STOP operation 1 session_result ok stop_phase_reached complete skipped 0 echoed 0 first_skipped none entry_cpu_control 0x10 (valid 1) stage 9 status 0xc0000483.
+  - CYCLE_RECEIPT 1 version=6, stage=start-warm, stop=orderly, cpu_run_after_stop=False, cpu_control=0x0, epoch=1->0, completed=0x3, phase=2, last_result=3.
+    - Timings ms: stop 14, rebuild 21, boot 3002, total 3037.
+    - backend_stop=0, backend_start=6, provider=0x7, rtkit_crashed=False, inbox=0x24401, outbox=0x2ff01.
+  - CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1. SchedulerFaulted expected (backend_platform_windows.c:10393).
+  - HOSTLOG_1: bugcheck 0, exceptions 0, power_receipts [], HOSTLOG_VERDICT FAIL no QUERY_ARENA in the window (the warm publish did not reach the broker).
+  - CYCLE_STATE: dwm 1304->2292, tdr 0->0, devnode OK 0, pbfp absent->1, power 3->3.
+  - Desktop: DWM restarted (H1W_DWM RESTARTED 1304 -> 2292). No visual observation was possible from the bench.
+  - Raw Wom1FwRestartDrill: kmd-receipts-drill.txt sha256 c62e846fdf6a9e7fc3ab6e3e25fcef11ffe0ff00b763832c26b79421ea3f52fc.
+  - h1w-drill.txt sha256 92d3d9bdccda795e2c869f4bcf16f12177ff54af0976730733696623636661cb. run.log sha256 676fad35...
+- STOP path (rule as EXP3038):
+  - STOP_RECEIPTS before switch removal: GPU_RESET resets 1 ok 1 entry ENGINE status 0x0 faulted tag 4 line 10546 completed 0x106a last 0x106c halted 0.
+  - Switch removed; read back absent twice (SWITCH_REMOVED_OK). Drill exe deleted from the guest.
+  - 3023 removed (gates PASS); 3022 restaged with base switches; GUARD_END ACCEPT package-30.0.3022.0.
+  - H1RW_BOOT_3049_DONE rc=9 ORDERED_RECOVERY_REQUIRED. V857GATE OK. DW_BREACH_LINES 0. CHAIN3049_END rc=9.
+- Verdict: RESTART_FAILED, class NO_HELLO_OR_HANDOFF (the drill's registered FAIL class).
+  - Confirmed: the orderly warm stop on this build completes (session_result ok, stop phase complete, CPU stopped).
+  - Rejected: a warm restart of the stopped ASC reaches HELLO/handoff on this package.
+  - No TDR, no bugcheck, guest reachable throughout. No second attempt.
+- Verbatim receipt and verdict lines (evidence/tdrh1/run.log; the desktop was NOT observed visually, only through the DWM PID):
+  15:52:53Z STEPS_RC 9 H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir
+  15:52:58Z SWITCH_REMOVED_OK Wom1FwRestartDrillAllowed absent (read back twice: reg query and h1-switch.ps1)
+  15:53:57Z ORDERED_RECOVERY_REQUIRED (H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir; steps rc 9): bench standard path - collect done above; ordered end (launch-wifi.sh end) then a standing boot (cold firmware start, broker state reset); guest unreachable or reset -> HV watchdog -> proxy -> recover.sh with AGX_RECOVERY_ALLOW_AT_PROXY=1 (dump first). No second H1 attempt in this run.
+  15:53:57Z H1RW_BOOT_3049_DONE rc=9 H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir
+  15:52:39Z TOOL_RUN h13049d1 drill done=[exit  seconds 3] CYCLE 1 ATTEMPT 0 escape 0x00000000 status 0xc0000483 stage 9 restarts 1 succeeded 0 RESTART_FAILED cycle 1 
+  15:52:50Z HOSTLOG_1 HOSTLOG window=[3253,3700] ops={UNMAP:207,VERIFY_ABSENT:207} status_nonzero=0 tainted=0 forbidden=[] flags_not7=0 epoch_mismatch=0 query_arena=0 broker_init_lines=1 boot_epoch=1 power_receipts=[] exceptions=0 bugcheck=0 HOSTLOG_VERDICT FAIL no QUERY_ARENA in the window (the warm publish did not reach the broker) 
+  15:52:50Z CYCLE_TOOL 1 attempts=1 last=[CYCLE 1 ATTEMPT 0 escape 0x00000000 status 0xc0000483 stage 9 restarts 1 succeeded 0] done=False refused=False
+  15:52:50Z CYCLE_RECEIPT 1 version=6 resets=1 restarts=1 succeeded=0 refused=0 reason=none stage=start-warm status=0xc0000483 stop=orderly cpu_run_after_stop=False cpu_control=0x0 flags=cpu_control_read|isr_closed|isr_reopened|status_before|line_listed|inbox_read|outbox_read rr= rr_forbidden= rr_flags=0x0 epoch=1->0 unchanged=None completed=0x3 phase=2 last_result=3 ms={"stop":14,"rebuild":21,"boot":3002,"total":3037} backend_stop=0 backend_start=6 provider=0x7 rtkit_crashed=False inbox=0x24401 outbox=0x2ff01 status_before=0x3c000,0xffffffa0,0x44000,0xffffffa0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0 status_after=none
+  15:52:50Z CYCLE_STATE 1 dwm=1304->2292 tdr=0->0 devnode=OK 0 pbfp=absent->1 power=3->3 rr_last=2/0
+  15:52:50Z CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expected backend_platform_windows.c:10393
+  15:52:50Z H1W_STOP operation 1 session_result ok stop_phase_reached complete skipped 0 echoed 0 first_skipped none entry_cpu_control 0x10 (valid 1) stage 9 status 0xc0000483
+  15:52:50Z H1W_DWM RESTARTED 1304 -> 2292 (expected unchanged; judged separately)
+  15:52:50Z H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect
+  15:52:50Z KIT_STOP drill: H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir
+  15:52:53Z STOP_RECEIPTS GPU_RESET resets 1 ok 1 entry ENGINE status 0x0 faulted tag 4 line 10546 packet 0 fence 0x0 completed 0x106a last 0x106c active 0x0 halted 0 
+  Wom1FwRestartDrill 010000007000000001000000000000000000000009000000830400c0040000000000000001000000010000000000000001000000010000000000000010000000010000000100020001000000000002000100000000000000050000000000000000000000000000000000000000000000
+- Next: ordered recovery = EXP3050 cold standing boot (stdboot3022.sh). The follow-up drill experiment waits for the architect's order.
