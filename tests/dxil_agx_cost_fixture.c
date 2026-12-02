@@ -1169,6 +1169,52 @@ synthetic_shared_forward(unsigned mode)
    return b.shader;
 }
 
+/* MC1 (APPLE_AGX_SPLIT_MEM_CHAINS): device load A (u0) is stored to threadgroup memory, then device load B (u0,
+ * independent index) is stored to u1. Mode = what sits between "store A to threadgroup memory" and "load B":
+ *  0 nothing: with split chains B may be scheduled above A's threadgroup store
+ *  1 a device store to u1: B never crosses it
+ *  2 a workgroup barrier: B never crosses it
+ *  3 a device atomic on u1: B never crosses it
+ *  4 the traversal entry shape: three loads, each stored to threadgroup memory before the next
+ *  5 the entry shape, a workgroup barrier, then three more loads (stored to u1): no load crosses the barrier */
+static nir_shader *
+synthetic_mem_chains(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "mc1-mem-chains");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 64;
+   b.shader->info.num_ssbos = 2;
+   nir_def *e = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   const unsigned loads = mode == 4 || mode == 5 ? 3 : 1;
+   for (unsigned k = 0; k < loads; ++k) {
+      nir_def *a = nir_load_ssbo(&b, 2, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 1000 * k), 8),
+                                 .access = ACCESS_NON_WRITEABLE, .align_mul = 8);
+      nir_store_shared(&b, a, nir_imm_int(&b, 8 * k), .write_mask = 3, .align_mul = 8);
+   }
+   if (mode == 1)
+      nir_store_ssbo(&b, e, nir_imm_int(&b, 1), nir_amul_imm(&b, e, 4), .write_mask = 1, .access = ACCESS_NON_READABLE,
+                     .align_mul = 4);
+   if (mode == 2 || mode == 5)
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+   if (mode == 3)
+      nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0), nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+   for (unsigned k = 0; mode == 5 && k < 2; ++k) {
+      nir_def *w = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 5000 + 1000 * k), 4),
+                                 .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      nir_store_ssbo(&b, w, nir_imm_int(&b, 1), nir_iadd_imm(&b, nir_amul_imm(&b, e, 4), 8192 * (k + 2)), .write_mask = 1,
+                     .access = ACCESS_NON_READABLE, .align_mul = 4);
+   }
+   nir_def *v = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 77777), 4),
+                              .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+   nir_store_ssbo(&b, v, nir_imm_int(&b, 1), nir_iadd_imm(&b, nir_amul_imm(&b, e, 4), 4096), .write_mask = 1,
+                  .access = ACCESS_NON_READABLE, .align_mul = 4);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 static void
 print_forward_oracle(nir_shader *nir)
 {
@@ -1434,6 +1480,7 @@ main(int argc, char **argv)
    bool production = false, root_views = false;
    bool d3d_robust = true, print_nir = false, print_lowered = false, in_bounds = false;
    bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false, hex_main = false;
+   bool print_part = false;
    bool shared_store_oracle = false;
    bool shared_forward_oracle = false;
    bool crawl_bindful = false, srv_static_first = false, print_bindings = false, print_samples = false;
@@ -1449,6 +1496,7 @@ main(int argc, char **argv)
       print_nir |= !strcmp(argv[a], "--print-nir");
       print_selected |= !strcmp(argv[a], "--print-selected");
       hex_main |= !strcmp(argv[a], "--hex-main"); /* N6: the main function's bytes */
+      print_part |= !strcmp(argv[a], "--print-part"); /* M1/Q3: the part layout the replace path rewrites */
       fs_backend |= !strcmp(argv[a], "--fs-backend"); /* rc123: FS through the backend */
       print_lowered |= !strcmp(argv[a], "--print-lowered"); /* after the D3D lowering */
       crawl_bindful |= !strcmp(argv[a], "--crawl-bindful"); /* T5b step A */
@@ -1485,6 +1533,8 @@ main(int argc, char **argv)
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-stores=%u", &reads) == 1 && reads <= 8) {
       nir = synthetic_shared_stores(reads);
       shared_store_oracle = true;
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-mem-chains=%u", &reads) == 1 && reads <= 5) {
+      nir = synthetic_mem_chains(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-forward=%u", &reads) == 1 && reads <= 14) {
       nir = synthetic_shared_forward(reads);
       shared_forward_oracle = true;
@@ -1700,6 +1750,13 @@ translated:
       agx2_disassemble((uint8_t *)part.binary + part.info.main_offset, part.info.main_size, stdout);
       puts("SELECTED MAIN END");
    }
+   if (print_part)
+      printf("PART binary %u preamble_offset %u main_offset %u main_size %u has_preamble %u nr_gprs %u nr_preamble_gprs %u "
+             "push_count %u rodata_offset %u rodata_size_16 %u scratch %u preamble_scratch %u texture_states %u sampler_states %u\n",
+             part.info.binary_size, part.info.preamble_offset, part.info.main_offset, part.info.main_size,
+             (unsigned)part.info.has_preamble, part.info.nr_gprs, part.info.nr_preamble_gprs, part.info.push_count,
+             part.info.rodata.offset, part.info.rodata.size_16, part.info.scratch_size, part.info.preamble_scratch_size,
+             part.info.texture_state_count, part.info.sampler_state_count);
    if (hex_main) {
       printf("MAIN HEX ");
       for (unsigned i = 0; i < part.info.main_size; ++i)
