@@ -215,3 +215,42 @@ instruction assembled from text. The assembler reproduces each of Apple's 11 aff
 - Both name the same instructions. Checked: the builder's 11 sites decode to the same text and bytes as the oracle lines
   0x100 higher.
 - Neither registered text was wrong; only the numbering differed and was not stated.
+
+## MT0 counts and the per-lane / per-trip split (2026-12-02T16:37Z, offline; MT0 = EXP3051, D = EXP3048; MT1/MT2 registrations unchanged)
+Counts (M, EXP3051, all gates PASS):
+- lanes entering / lane-trips: pos 0 2048 / 6682; pos 1 30592 / 96170; pos 2 512128 / 1304494; pos 3 270464 / 319920; pos 4 0;
+  k48 50196 / 50196.
+- pos 0 is a direct 16x1x1 launch, and its 2048 lanes = 16 x 128, so every launched thread entered the loop. The other classes
+  are indirect; their launched-thread count is not in the dump, so threads that never enter cannot be counted. Any such threads
+  fall into the per-launch and per-lane terms below.
+Fit (H, model D = c + a x lanes + b x lane-trips, coefficients equal for every class):
+- least squares over pos 0-3 (4 points, 3 parameters, 1 degree of freedom): c = 4.4 us per launch, a = 0.256 ns per lane,
+  b = 0.053 ns per trip. Residuals <= 0.001 ms.
+- the a / b split rests on pos 2 against pos 3 (2.55 against 1.18 trips per lane). Over the measured CIs of D at those two
+  classes: a 0.267-0.290 ns per lane, b 0.041-0.056 ns per trip.
+- per-lane share of D: 0.65-0.74 at pos 2, 0.80-0.86 at pos 3; per-trip share 0.26-0.35 and 0.14-0.20.
+- What it cannot support:
+  - a per-lane term absorbs everything that scales with entering lanes: pre-loop code, the loop's first-trip setup, per-thread
+    memory effects;
+  - it cannot tell code from data, since the classes traverse different data;
+  - one spare degree of freedom does not test the linear model; it only fits it.
+  - A records-appended regressor instead of lanes fails: negative coefficient, pos 1 off by 65 %.
+- Consequence (H): the loop body carries about a third of the traversal gap at pos 2 and a fifth at pos 3. MT1 / MT2 change
+  only in-loop loads, so their whole-launch ratios are expected well below the registered loop-body prices. A reading of
+  NEITHER near 1.0 would confirm this fit, not refute the loads-versus-depth question. The registrations stay as written.
+Per-lane code, ours / Apple (R, same tool; pre-loop = kernel entry to the loop head; post-loop = 2 instructions on both sides):
+- instructions 555 / 470;
+- device loads 33 / 33;
+- chain sum 48 / 82 (ours is shallower);
+- waits 26 / 16;
+- threadgroup-memory ops 104 / 37 (stores 79 / 27, loads 25 / 10), almost all inside if-blocks (ours 102 of 104, Apple 35 of
+  37: thread-0 or index-limited sections), so how many each lane executes is not static.
+- The load-chain model does not explain the per-lane part: ours is shallower there and still slower. The candidates are
+  waits (+10) and threadgroup traffic (+67 ops), whose per-lane execution count is unknown.
+k48 against the traversal (H):
+- k48 runs 1 trip per lane: 0.189 ms / 50196 lanes = 3.77 ns per lane, with a chain-sum excess of +48 units per thread.
+- The traversal's per-lane part costs about 0.27 ns per lane with a pre-loop chain-sum excess of -34.
+- One price per depth unit cannot cover both: the traversal pays per lane with fewer depth units. Refuted for the per-lane part.
+MT5 (our pre-loop form in Apple's kernel) cannot be registered from this pass:
+- the pre-loop is not one local form; it needs a site map of our 79 / 25 threadgroup ops against Apple's 27 / 10 and of the
+  10 extra waits, inside their guards.
