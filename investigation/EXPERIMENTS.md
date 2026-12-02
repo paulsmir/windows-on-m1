@@ -92949,3 +92949,47 @@ BENCH ADDENDUM (before the run):
 - Power: host-Mac port + hub charging input.
 - Evidence: .local/experiments/EXP3058-mtw1/.
 - Launcher launch-kbd3058.sh sha256 0e14e26d3041e6d1 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4ce41e585.
+
+EXP3058 ACTUAL 2026-12-02T20:30:08Z (refs EXP3058 BEFORE; chain3058.sh -> KIT-MTW1-981c5dc7f k48-boot.sh 3058 3057 EXP3057-k48mut4; evidence .local/experiments/EXP3058-mtw1/evidence):
+- Pre-kit:
+  - DISKGATE2 PASS (inside 11970, SSD 4820). Presence clear. Quiet at try 1.
+  - HOST_SUITES none at chain start. hostsuitewatch ran from 19:50:07Z: 153/153 samples NONE through 20:28:15Z.
+- Staging and gates:
+  - BASE_PREV bound FAIL (3022 staged), DEVIATION path.
+  - 3017 staged (InfHash EEFD9EE5...). GUARD_STAGED ACCEPT pre/post.
+  - First-run gate passed. Validity, qgate, settle clean.
+  - TOOL_SUITE PASS=119 FAIL=0. PERF_GATE PASS worst 47.613 (+1.29%), p1 55.857 / p2 55.865.
+- Bench deviation, my own: the K48SW offline selftest (bash, nice 10) ran 19:59:00-19:59:42Z, during perf arm gm3058p2 (started 19:58:21Z).
+  - hostsuitewatch does not see bash work.
+  - p2 equals p1 within 0.01 fps. Only the perf gate was touched, not the MTW1 gates or timing arms. Reported to the architect.
+  - Rule adopted: no offline kit work while any measured arm runs.
+- Gates, verbatim:
+  W1 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 1492 leaves 3981)
+  W2 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 39751 leaves 2090)
+  W3 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 4888 leaves 0)
+  - Loader receipt in all three gate arms = MTW1 [00001ce8 e79ea568], as wanted. Gate hr=0x0.
+  - MTW1_GATE_FILES 9b38d2a419e7a0853342604cd85919a5c9891e5e11de4de69e55152d0b6b5e19.
+  - MTW1_ADMIT timing (all three PASS_FLOAT_OPSCALE). MTW1_KNOB_PARITY OK.
+- Armcheck, verbatim:
+  20:16:19Z MTW1_ARMCHECK tb1 blob=base setup=0000003d receipts=[00001ce0 a37fc72b;] want=[00001ce0 a37fc72b] split_replays_tag=22485 launches=22485
+  20:19:53Z MTW1_ARMCHECK tw1 blob=mtw1 setup=0000003d receipts=[00001ce8 e79ea568;] want=[00001ce8 e79ea568] split_replays_tag=22325 launches=22325
+  20:23:59Z MTW1_ARMCHECK tb2 blob=base setup=0000003d receipts=[00001ce0 a37fc72b;] want=[00001ce0 a37fc72b] split_replays_tag=22340 launches=22340
+  20:28:04Z MTW1_ARMCHECK tw2 blob=mtw1 setup=0000003d receipts=[00001ce8 e79ea568;] want=[00001ce8 e79ea568] split_replays_tag=22335 launches=22335
+- Timing arms (fps_frames): tb1 52.754, tw1 52.608, tb2 52.83, tw2 52.665.
+  - All VALID, wer 0, err empty, va_match 1.0000, drops 0, overflow 0.
+  - Defender .574 unchanged (DEFJUDGE OK x9).
+  - Host load in the timing window, no suite: min 1.61, median 2.26, max 3.13 (61 samples). This is the bench's own load.
+- mtw1-summary.txt (sha256 1b4b7e5cc468ecdf8a7cc55b40ca40d7ea1ad8778d5fb7ef8d80a0170c4f58f9):
+  MTW1_CLASS pos 0 D 0.0002 CI [0.0002, 0.0002] (unregistered class)
+  MTW1_CLASS pos 1 D 0.0011 CI [0.0009, 0.0014] (unregistered class)
+  MTW1_CLASS pos 2 D 0.0093 CI [0.0060, 0.0123] predicted 0.020 -> BELOW
+  MTW1_CLASS pos 3 D 0.0030 CI [0.0023, 0.0037] predicted 0.011 -> BELOW
+  MTW1_CLASS pos 4 D 0.0000 CI [0.0000, 0.0000] (unregistered class)
+  MTW1_FRAME D_frame 0.0136 ms bounds [0.0094, 0.0176] classes 5 predicted 0.125 exclusion 0.03 confirm 0.087
+  MTW1_VERDICT EXCLUDED D_frame 0.0136 ms
+- Health: every STEP_END clean. V857GATE OK. DW_BREACH_LINES 0.
+- Rollback: 3017 removed; 3022 restaged; GUARD_END ACCEPT package-30.0.3022.0. GATE_BOOT_3058_DONE rc=0.
+- Verdict: confirmed (MTW1_VERDICT EXCLUDED).
+  - The 4 inserted waits cost 0.0136 ms per frame, bounds [0.0094, 0.0176], against the registered 0.125 (exclusion 0.03).
+  - pos2 0.0093 vs 0.020 and pos3 0.0030 vs 0.011, both BELOW.
+- Next: disk step, then K48SW (EXP3059).
