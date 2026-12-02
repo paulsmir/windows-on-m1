@@ -194,5 +194,60 @@ class InstrumentArmRefused(unittest.TestCase):
         self.assertIn("declared instrument blob", out)
 
 
+class MtSeries(unittest.TestCase):
+    """MT1..MT4 per-launch variant series (architect 2026-12-02): ratio = variant / Apple base per class with a bootstrap
+    CI, read against the registered load-count and depth ratios: LOAD_COUNT / DEPTH when the CI holds exactly one of
+    them, TIED both, MIXED between and neither, NEITHER outside; a class without its registration, with < 500 jobs or an
+    overflow is INVALID."""
+
+    @staticmethod
+    def arm(center, n=800, pos=2, sd=0.001, seed=1, overflow=0):
+        import collections as c
+        rng = random.Random(seed)
+        return {"times": {pos: [center + rng.gauss(0, sd) for _ in range(n)]}, "seen": c.Counter({pos: n}),
+                "observed": c.Counter({pos: n}), "overflow": c.Counter({pos: overflow})}
+
+    def run_series(self, centers, prices, **k):
+        base = [self.arm(1.0, seed=1), self.arm(1.0, seed=2)]
+        var = {name: self.arm(c, seed=3 + i, **k) for i, (name, c) in enumerate(centers.items())}
+        buf = io.StringIO()
+        return t.verdict_per_launch_series(base, var, prices, out=buf), buf.getvalue()
+
+    def test_readings(self):
+        reg = {"2": {"load": 1.2222, "depth": 1.0}}
+        res, out = self.run_series({"MT1a": 1.2222, "MT1b": 1.0, "MT1c": 1.11, "MT1d": 1.5},
+                                   {k: reg for k in ("MT1a", "MT1b", "MT1c", "MT1d")})
+        self.assertEqual({k: v[2] for k, v in res.items()},
+                         {"MT1a": "LOAD_COUNT", "MT1b": "DEPTH", "MT1c": "MIXED", "MT1d": "NEITHER"}, out)
+        self.assertIn("registered load 1.2222 depth 1.0000 -> LOAD_COUNT", out)
+
+    def test_tied_when_the_predictions_are_inside_one_ci(self):
+        _, out = self.run_series({"MTx": 1.0}, {"MTx": {"2": {"load": 2.0, "depth": 3.0}}})
+        r = float(out.split(" ratio ")[1].split()[0])          # the measured ratio; both predictions within 1e-6 of it
+        res, out = self.run_series({"MTx": 1.0}, {"MTx": {"2": {"load": r * (1 + 1e-6), "depth": r * (1 - 1e-6)}}})
+        self.assertEqual(res["MTx"][2], "TIED", out)
+
+    def test_invalid_cases(self):
+        res, out = self.run_series({"MT2": 1.1}, {"MT2": {"2": {"load": 1.0, "depth": 1.1}}}, n=100)
+        self.assertEqual(res["MT2"][2], "INVALID")
+        self.assertIn("n 100 < 500", out)
+        res, out = self.run_series({"MT2": 1.1}, {"MT2": {"2": {"load": 1.0, "depth": 1.1}}}, overflow=3)
+        self.assertEqual(res["MT2"][2], "INVALID")
+        res, out = self.run_series({"MT3": 1.1}, {})
+        self.assertEqual(res["MT3"], {})
+        self.assertIn("MT3 INVALID (no registered prices)", out)
+
+    def test_reading_rule_edges(self):
+        self.assertEqual(t.mt_reading((1.0, 1.1), 1.2, 0.9), "MIXED")
+        self.assertEqual(t.mt_reading((1.3, 1.4), 1.2, 0.9), "NEITHER")
+        self.assertEqual(t.mt_reading((0.8, 1.25), 1.2, 0.9), "TIED")
+        self.assertEqual(t.mt_reading((1.15, 1.25), 1.2, 0.9), "LOAD_COUNT")
+        self.assertEqual(t.mt_reading((0.85, 0.95), 1.2, 0.9), "DEPTH")
+
+    def test_cli_needs_prices(self):
+        with self.assertRaises(SystemExit):
+            t.main(["--per-launch", "--off", "a", "b", "--variant", "MT1=c"])
+
+
 if __name__ == "__main__":
     unittest.main()

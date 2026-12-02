@@ -19,6 +19,7 @@ medians differ by more than 0.02 ms, or an arm has fewer than 500 k48 jobs.
 """
 import argparse
 import collections
+import json
 import os
 import random
 import statistics as st
@@ -406,6 +407,73 @@ def verdict_per_launch(off, on, gap, out=sys.stdout, n_boot=2000, min_jobs=500, 
     return v, share
 
 
+def mt_reading(ci, load, depth):
+    """MT registration rule (architect 2026-12-02): LOAD_COUNT if the ratio CI contains the load-count prediction and not
+    the depth one, DEPTH in the mirror case, TIED if it contains both, MIXED if it lies between them and contains
+    neither, NEITHER if it lies outside both."""
+    lo, hi = ci
+    has_l, has_d = lo <= load <= hi, lo <= depth <= hi
+    if has_l and has_d:
+        return "TIED"
+    if has_l:
+        return "LOAD_COUNT"
+    if has_d:
+        return "DEPTH"
+    a, b = min(load, depth), max(load, depth)
+    return "MIXED" if a < lo and hi < b else "NEITHER"
+
+
+def verdict_per_launch_series(base, variants, prices, out=sys.stdout, n_boot=2000, min_jobs=500, observe=True):
+    """Per-launch variant series (MT1..MT4): base = the two Apple-transplant arms (m183 unmodified), variants = {name: arm}
+    (m183 with one of our forms). Per registered class p and variant: ratio = median(variant) / median(base pooled) with a
+    95 % bootstrap CI (seed 48) and the reading from mt_reading against prices[name][p] = {"load": r, "depth": r}. A class
+    is INVALID on < min_jobs in any arm, an observed overflow, observer coverage < 99 % (observe), base drift > 0.02 ms or
+    a time CI wider than 0.02 ms. Returns {name: {p: reading or INVALID}}."""
+    rng = random.Random(48)
+    res = {}
+    for name, arm in variants.items():
+        res[name] = {}
+        reg = prices.get(name)
+        if not reg:
+            print(f"K48_MT_SERIES {name} INVALID (no registered prices)", file=out)
+            continue
+        for p in sorted(reg, key=int):
+            q, pr = int(p), reg[p]
+            why = []
+            for an, a in (("base1", base[0]), ("base2", base[1]), (name, arm)):
+                n = len(a["times"].get(q, []))
+                if n < min_jobs:
+                    why.append(f"{an} n {n} < {min_jobs}")
+                if a["overflow"][q]:
+                    why.append(f"{an} overflow in {a['overflow'][q]} launches")
+                if observe and a["seen"][q] and a["observed"][q] < 0.99 * a["seen"][q]:
+                    why.append(f"{an} observed {a['observed'][q]}/{a['seen'][q]}")
+            if why:
+                print(f"K48_MT {name} pos {q} INVALID ({'; '.join(why)})", file=out)
+                res[name][q] = "INVALID"
+                continue
+            b = base[0]["times"][q] + base[1]["times"][q]
+            v = arm["times"][q]
+            drift = abs(st.median(base[0]["times"][q]) - st.median(base[1]["times"][q]))
+            mb, mv = st.median(b), st.median(v)
+            ratios, ds = [], []
+            for _ in range(n_boot):
+                x, y = st.median(rng.choices(v, k=len(v))), st.median(rng.choices(b, k=len(b)))
+                ratios.append(x / y)
+                ds.append(x - y)
+            ratios.sort()
+            ds.sort()
+            ci = (ratios[int(0.025 * n_boot)], ratios[int(0.975 * n_boot) - 1])
+            dw = ds[int(0.975 * n_boot) - 1] - ds[int(0.025 * n_boot)]
+            bad = [w for w, c in ((f"time CI width {dw:.4f}", dw > 0.02), (f"base drift {drift:.4f}", drift > 0.02)) if c]
+            reading = "INVALID" if bad else mt_reading(ci, pr["load"], pr["depth"])
+            print(f"K48_MT {name} pos {q} base median {mb:.4f} variant median {mv:.4f} ratio {mv / mb:.4f} "
+                  f"CI [{ci[0]:.4f}, {ci[1]:.4f}] registered load {pr['load']:.4f} depth {pr['depth']:.4f} -> {reading}"
+                  f"{' (' + '; '.join(bad) + ')' if bad else ''}", file=out)
+            res[name][q] = reading
+    return res
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--off", nargs=2, required=True)
@@ -419,6 +487,7 @@ def main(argv=None):
                     help="traversal: one job per launch, verdict per launch class (position in frame)")
     ap.add_argument("--no-observe", action="store_true", help="--per-launch without the overflow observer coverage rule")
     ap.add_argument("--overflow-mask", default="84", help="observer flag bits that mean overflow (hex): traversal 84, k49 2000")
+    ap.add_argument("--prices", metavar="JSON", help="--per-launch --variant: registered ratios {variant: {pos: {load, depth}}}")
     ap.add_argument("--instrument-blob", action="append", default=[], metavar="AGXR",
                     help="another instrument blob whose receipt refuses an arm (the MT0 blobs are built in)")
     a = ap.parse_args(argv)
@@ -426,6 +495,20 @@ def main(argv=None):
     arm_paths = list(a.off) + list(a.on or []) + [kv.split("=", 1)[-1] for kv in a.variant]
     if refuse_instrument(arm_paths, a.instrument_blob):
         return 3
+    if a.per_launch and a.variant:
+        # MT series: --off = the two Apple-transplant (unmodified m183) arms, --variant NAME=LOG per mutation, --prices
+        if not a.prices:
+            ap.error("--per-launch --variant needs --prices (the registered off/on ratios)")
+        try:
+            prices = json.load(open(a.prices))
+            base = [load_arm_per_launch(p, tag, nxt, overflow_mask=int(a.overflow_mask, 16)) for p in a.off]
+            var = {kv.split("=", 1)[0]: load_arm_per_launch(kv.split("=", 1)[1], tag, nxt, overflow_mask=int(a.overflow_mask, 16))
+                   for kv in a.variant}
+        except (OSError, ValueError) as e:
+            print(f"K48_MT_SERIES INVALID (arm log or prices unusable: {e})")
+            return 1
+        res = verdict_per_launch_series(base, var, prices, observe=not a.no_observe)
+        return 0 if res and all(r != "INVALID" for v in res.values() for r in v.values()) and all(res.values()) else 1
     if a.per_launch:
         if not a.on:
             ap.error("--per-launch needs --on")
