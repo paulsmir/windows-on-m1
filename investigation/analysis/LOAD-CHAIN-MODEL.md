@@ -61,3 +61,16 @@ Only these three kernels (plus C0 = m164) have a verified Apple twin. A ranking 
   - Otherwise keep the add.
 - The cost is uniform registers. It lives next to `agx_nir_lower_address` in the projection.
 - Apple's 25 remaining offset adds show it is not universal: it is a selection, which the same never-worse rule as M2's fold would govern.
+
+## Correction 2026-12-02 (same day, before any data): the constant-offset count is a form, not extra work (k48)
+- Ops on load-address paths by region, ours / Apple (R, same tool):
+  - before the loop: 58 / 57. Ours = 48 imm-add + 9 reg-add + 1 mov; Apple = 21 imm-add + 19 reg-add + 17 mov.
+  - in the loop: 16 / 13.
+- Our extra imm-adds are the per-stage `iadd rT, k, r36` of the 16-stage early-exit chain (0x4f8..0xccc). Apple re-forms its row base at every stage with `iadd r55, r47, u1 ; mov r54, r46`: two ops per stage, as ours (.local/k48-mutations2/REPORT.md, premise correction 2).
+- The "+27 offset sites -> 0.085 ms" prediction above is therefore withdrawn as a count of extra work; it stays registered as the offset reading of the test below.
+- What remains is the depth-sum reading: +48 units, +42 of them before the loop (0.131 ms). Equal op count, longer serial paths from the loaded row in our form (H).
+- The test is the existing mutation M6 (our base form at the 32 pre-loop loads of Apple's k48; k48-M6.agxr ff25f5c5..., CHECK PASS, M6_ADDR_EQ PASS, ABI_EQUALITY PASS, 128 GPRs, 832-thread tier). Three registered readings:
+  - op count: 0.003 ms (NONE);
+  - offset count: 0.085 ms;
+  - pre-loop depth sum: 0.131 ms.
+- k49 shows the same split (49 / 25 imm-adds with 17 movs on Apple's side), so its offset reading is weakened the same way; its TRK49T transplant D still decides between the readings.
