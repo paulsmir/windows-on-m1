@@ -93166,3 +93166,23 @@ EXP3060 CORRECTION 2026-12-02T22:57:01Z (refs EXP3060 BEFORE 21:17:31Z; arm A do
   - The architect asked for "not older than the previous guest's end". The bench uses the session window instead, because the last live read always precedes the guest's end.
 - The same pattern exists in KIT-CAL1, KIT-TRACE0 and KIT-TRACE0B base2883-check.sh. Their selftests are not to be run. KIT-K48CUT selftests are not run as sealed; a reseal with a temp record is pending from the GPU line.
 - Next: arm B relaunch under EXP3060 (chain3060b.sh: diskgate2, host-suite hold, freshness gate, arm B, cold standing EXP3061 plus guard), then B18OBS.
+
+EXP3060 HARDWARE BEFORE 2026-12-02T22:57:34Z:
+L1 pair repeat, arm B = lever: m1n1-idle-l1-aba559e7.macho (sha256 aba559e72d980b898d6915f3f99b9af61676024ffe7c6f528c08120ced6abacb) = arm A + HV_DEEP_WFI=1 + HV_DEEP_WFI_SELFCHECK=1 (flags only; policy xnu, P cluster cpu4-7, CPU0 excluded). One variable vs arm A. Arm B knobs: L1=1.
+WHY THIS HYPOTHESIS: (1) A13-M1-L1-BUILD: with WFI mode 2 the P cores never power-gate (IDLEPS PCPU*/PCPM off ~0, EXP2962); (2) deep WFI is the macOS/XNU idle policy on P cores; (3) idle PHPC/PSTR is a parity gap the lever addresses; (4) EXP3001 on 2883 armed deep WFI with no stop condition before it was stopped by order, so the full arm is still owed.
+Repeat on STANDING 3022 (architect rulings 2026-12-02): the EXP3000 (arm A) / EXP3001 (arm B, partial) pair ran on package 2883. Arm B alone on 3022 against arm A on 2883 would change two variables (m1n1 idle image and GPU package), and pinning 2883 would not answer for the standing profile, so BOTH arms are repeated on 3022. The EXP3000/EXP3001 numbers stay in the ledger unchanged. The verdict rules are the EXP3001 registered rules, unchanged.
+Form: two consecutive boots under EXP3060, arm A first (EXP3060-lev-l1a), then arm B (EXP3060-lev-l1b). After that, a cold standing boot EXP3061 (standing m1n1 9bddd9aa) with the standing-image guard (quoted sha256 pair of the standing m1n1 in launch-wifi3061.sh, trace/idle images absent).
+Runner: l1run.sh dc359c42 (copied to l1run-3060.sh) through run3060a.sh / run3060b.sh. Both arms share the same knobs, except where an arm differs:
+- SMC_VER 0.1.0.23 (standing since EXP2999/3000), SMC_SYS_SHA 79834c2e, SMCLOG_ABOVENORMAL=1, SKIP_EL2_GATES=1, NEED_SESSION=1, QUIET_MIN=3700.
+- SMC23_CONFIRM=0: the 0.1.0.23 acceptance confirmation is not repeated.
+- L1_SOAK_S=1800 in both arms (same soak).
+- Decoder smc_receipt_decode-139f037c (pin c2575df8); smcsensor 79fca911.
+- Disk: diskgate2 replaces the old df -g >= 8 floor, which read the SSD-capped df.
+- Host suites: chain-start hold plus hostsuitewatch (report-only, every 15 s) across both boots.
+Standing profile: Mu IRQ01 170a91b4, STANDING 30.0.3022.0 bound, temp pair <image>+170a91b4 added and restored by the runner. Power: host-Mac port + hub charging input, identical in both arms, battery/charging logged at both ends of the idle block (charging inside = block invalid, repeated once).
+Recovery: ordered end (stdend). On hang: HV watchdog -> proxy -> recover.sh (dump first). Arm B recovers on 9bddd9aa.
+B additions: gate line 'HV: DEEPWFI v1 armed ... retention=1 selfcheck=1' (l1stops.py gate; DISABLED = STOP); after every block and every 300 s of a 30 min soak (after the FULL): l1stops.py stops (any IDLE sc=sys/mem/simd > 0 = STOP, lever FAIL), GSIV 887 flat between checks = STOP, TDR 4101 > 0 = STOP (verdict "deep WFI not transparent to IRQs", recover on 9bddd9aa); deep and irq wakes per cpu4-7 logged (l1stops.py deep). First minutes watched live by the bench (deep-WFI wake by AIC IRQ unproven on this bench).
+PASS (A13 build note): deep > 0 on cpu4-7, irq wakes > 0, every IDLE line sc=sys:0,mem:0,simd:0 through all blocks and the soak, IDLEPS PCPU*/PCPM off > 0 in idle (cpu5/cpu7 at least), 0 bugchecks/HV faults, PERF/FULL inside the standing window, PHPC/PSTR idle vs A reported (EXP2959 noise ~±0.05 W).
+STOP-predicate dry run: l1stops.py on doc-format lines (OK / sc=sys:2 -> L1_STOP / DISABLED -> L1_GATE_FAIL) and on the real EXP2962 A-image log (no sc fields -> OK); flat-887 stop fires on a synthetic flat sequence. No real B line exists yet.
+Stop-check asymmetry: l1stops checks run in this arm only (L1=1), following from the image. Evidence .local/experiments/EXP3060-lev-l1b/.
+- Launcher launch-kbd3060.sh sha256 b651b6f5ee55c4fd (launch-kbd.sh 26ea26b598a9d2b9); m1n1 aba559e72d980b898d6915f3f99b9af61676024ffe7c6f528c08120ced6abacb; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5b0a0899b.
