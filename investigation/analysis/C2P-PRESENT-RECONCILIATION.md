@@ -126,6 +126,7 @@ c84r-steps.sh:200 passes the whole GM_SCORE string ("M:  2:56.573: Score: 8795")
 - Flags and OptimizeForComposition are runtime inputs (d3d12umddi.h:1643; dxgiddi.h:853 "DWM is involved in composition").
 - A windowed flip-model chain reaches the UMD as Blt into composition unless DWM promotes the buffer. For a 1280x720 window the only promotion is the overlay plane (Check3 acceptance).
 - Hypothesis: the ~5 % of presents with OptimizeForComposition = 0 are stretches on or near plane promotion. The ETW model per present and the KMD MPO receipts of the same arm settle it.
+- CORRECTION 2026-12-02: the "~5 % ... OptimizeForComposition = 0" figure has no data source: the field is not logged (agx_d3d12_ddi.cpp:4582-4590). Withdrawn. The plane is held on the 2883 line (EXP2996: 413 IndependentFlip events for 413 GM presents) and on 3022 (EXP3042: 91-93 % two-plane Set3 commits); see P1-OVERLAY-PLANE-PROMOTION.md, Review.
 - EXP2363/2365/2366 had GM on plane 2: FULL about +4 %, PERF about +6 % (GPU_CURRENT_STATE).
 
 **DCP** (Asahi dcp.c / iomfb.c, m1n1 dcp_iomfb_present.c):

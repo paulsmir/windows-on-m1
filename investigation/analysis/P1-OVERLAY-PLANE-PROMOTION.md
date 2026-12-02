@@ -288,3 +288,24 @@ share of EXP2363-2366 above, so the count may have been read with the flag's mea
 
 **Recovery:** the standing profile's visible recovery. The receipt word changes no decision, so rollback is the
 accepted package with its hashes verified.
+
+## Review 2026-12-02 (GPU line, line by line against the sources; the note was drafted by a subagent)
+- Checked and holding (R): AdmissionMpoCheckAnswer sets only FailingPlane, never TryAgain (mpo_windows.c:531-541);
+  the UMD plane-list reasons (agx_dxgi_mpo.h:133-166); CheckDirectFlipSupport always FALSE (agx_wddm2_ddi.cpp:679-685);
+  reason 24 panel geometry (mpo_contract.c:284-288); Set3RefusedAfterSupport and ConsecutiveBusy exist in the v9 receipt
+  (render_admission.h:241, :259); RejectReason undecoded (GPU_CURRENT_STATE.md:6133); EXP2369/2373 1682x840 supported
+  (EXPERIMENTS.md:78448).
+- Checked and holding (M): EXP2363 dwm.xml event counts 223 = 313, 290 = 144, 218 = 220 = 4.
+- Word offsets in the header line (Set3Calls 45 ...) are the v2 receipt of EXP2363-2366; the v9 receipt of the standing line
+  has 40 reason slots (Set3Calls at word 53).
+- Added evidence (M): the plane holds on a later line too. EXP2996-dx (2883 line, windowed GM, DxgKrnl all keywords, 8.6 s
+  steady window): DxgKrnl IndependentFlip (266) 413 events for 413 GM presents, MMIOFlipMultiPlaneOverlay3 (386) 414. Every
+  GM present in that window was an independent flip on the overlay plane. And on today's standing pair (EXP3042, 3022,
+  Wom1MpoReceipt v9): Effective 1, Check3 2/2 supported, two-plane commits 4054 of 4440 Set3 in PERF p1 (91 %), 92.7 % over the
+  boot, Set3Refusals = BrokerRefusals = 0.
+- Corrected premise (my C2P note, not this note): "~5 % of presents with OptimizeForComposition = 0" had no data source - the
+  field is not logged anywhere (agx_d3d12_ddi.cpp:4582-4590). It is withdrawn; this note's open question about it is answered
+  by the independent-flip counts above rather than by that number.
+- Consequence for B24: the overlay plane is not the missing lever. The open questions move to what C2PE records: why the
+  back-buffer release is still VSync-paced two presents ahead with GM on the plane, and why rendered frames do not reach a
+  Present. The receipt word (OptimizeForComposition) stays useful as a per-present cross-check and rides in B23F.
