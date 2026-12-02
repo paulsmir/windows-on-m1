@@ -91642,3 +91642,22 @@ BENCH ADDENDUM (before the run):
 - Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet. Wi-Fi: NOT RUN (new router, profile absent).
 - Disk: diskgate2; diskwatch3. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3046-h1rd/.
 - Launcher launch-kbd3046.sh sha256 2a4b21652db229dc (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b896107d0.
+
+EXP3046 ACTUAL 2026-12-02T14:25:56Z (refs EXP3046 BEFORE; H1RD reads-only drill, tdrh1-boot.sh 3046 3044 EXP3044-std, candidate 30.0.3023.0; evidence .local/experiments/EXP3046-h1rd/evidence):
+- Pre-kit: DISKGATE2 PASS (inside 18824, SSD 2949); presence clear; quiet at try 4, after AppX deploy events and MoUsoCoreWorker at tries 1-3.
+- HASHES_OK (m1n1 9bddd9aa, Mu 170a91b4, base 2883, candidate 3023, drill 452666f5, kit e80f17f5). GUARD_PREV ACCEPT 2883.
+- Staging: 2883 removed; 3023 staged (InfHash 6F948E92...); GUARD_STAGED ACCEPT. Switch set on the staged devnode: Wom1FwRestartDrillAllowed 0x1, read back.
+- Boot: ordered end of EXP3044 at 14:21:00Z. LAUNCH_WIFI_3046_UP 14:21:54Z; launcher guard post ACCEPT 3023; CONTRACT_CHECKS PASS. Wi-Fi NOT RUN (new router, profile absent).
+- validity: PKG_BOUND 30.0.3023.0 PASS; IRQ_GATE STANDING_GPU_IRQ PASS (vector 2817, DpcWakes 6669). qgate clean. BASE_RECEIPT Wom1GpuReset absent.
+- BASE_SMOKE PASS: C30A drawn=512, centre 0,0,255, corner 255,0,0; rrq fnv=f0188f81facdd45e; dwm 1324->1324; tdr 0.
+- Reads, one run:
+  - TOOL_RUN h13046r1: status 0x00000000, stage 0, restarts 0, FW_RESTART_DRILL_READS_DONE status 0x00000000. READS_SIDE_EFFECTS none.
+  - READS_ENTRY boot_phase 4 stop_phase 0 running 1 cpu_ready 1 crashed 0 ring_pending 1 cpu_control 0x10 run True inbox 0x24401 outbox 0x0 line_listed 1 isr_owns 1 preconditions none.
+  - READS_VERDICT PASS (preconditions all held, RUN set, boot Ready, ring_pending 1, no side effect). READS_HOST window [3281,3302], retained_ops 0, bugcheck 0.
+  - Raw Wom1FwRestartDrill (112 bytes) is in kmd-receipts-reads.txt, sent verbatim to the architect.
+- SMOKE after: PASS (dwm 1324->1324, tdr 0, devnode OK).
+- H1R_VERDICT PASS (reads only: preconditions all held, GPU and DWM untouched, smoke before and after PASS). STEPS_RC 0. No visible desktop disturbance.
+- Cleanup: GPU_RESET resets 0 before the switch removal. SWITCH_REMOVED_OK (absent, read twice); drill exe deleted. 3023 removed, 2883 restaged; GUARD_END ACCEPT. END_STATE reads done. H1RD_BOOT_3046_DONE rc=0. V857GATE OK; diskwatch3 0 breaches.
+- Kit-text note: the start banner prints the inherited TDRH1 text ("accepted 2883 bound; 3 drill cycles"). The run itself staged 3023 and did one reads run.
+- VERDICT: PASS.
+- Next: switch STANDING.json to 3022 (rollback 2883), stage 3022 as the base, and run one standing boot to show the standing-mode guard ACCEPTs 3022.
