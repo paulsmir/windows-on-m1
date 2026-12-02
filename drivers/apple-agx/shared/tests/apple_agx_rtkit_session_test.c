@@ -914,7 +914,75 @@ static void TestRuntimeDrainAnswersSystemMessages(void) {
          AppleAgxRtkitSessionResultProtocolViolation);
 }
 
+/* Architect ruling 2026-11-28: the boot handler took every non-management,
+ * non-crashlog message to AppleAgxRtkitBootHandle, which fails on any
+ * endpoint other than 0, so a firmware that logs (syslog LOG / INIT), asks
+ * for a syslog/ioreport/oslog buffer or sends ioreport 0x8/0xc before AP
+ * power is acked would make the adapter fail to start. Both references
+ * dispatch system endpoints during boot exactly as at runtime (Linux
+ * rtkit.c rx work; m1n1 rtkit_recv handles syslog/ioreport/oslog inside
+ * the boot loop). After the endpoint map, system messages take the same
+ * classifier as the runtime drain: echo, or count and skip. */
+static void TestBootAnswersSystemMessagesAfterEndpointMap(void) {
+  FAKE_SESSION_ASC fake;
+  APPLE_AGX_ASC_IO io;
+  APPLE_AGX_RTKIT_SESSION session;
+
+  memset(&fake, 0, sizeof(fake));
+  Queue(&fake, 0x0010000000040001ULL);              /* HELLO */
+  Queue(&fake, 0x008800000000001cULL);              /* endpoint map, last: syslog, debug, ioreport */
+  QueueEp(&fake, 0x0010000400000000ULL, 0x02u);      /* syslog buffer request -> skipped */
+  QueueEp(&fake, 0x0080001000200030ULL, 0x02u);      /* syslog INIT -> skipped */
+  QueueEp(&fake, 0x0050000000000007ULL, 0x02u);      /* syslog LOG -> echo */
+  QueueEp(&fake, 0x0080000000000000ULL, 0x04u);      /* ioreport 0x8 -> echo */
+  QueueEp(&fake, 0x0010000200000000ULL, 0x04u);      /* ioreport buffer request -> skipped */
+  QueueEp(&fake, 0x0000000000000001ULL, 0x03u);      /* debug -> skipped */
+  Queue(&fake, 0x0070000000000020ULL);              /* IOP power ack */
+  Queue(&fake, 0x00b0000000000020ULL);              /* AP power ack */
+  io = MakeIo(&fake);
+  AppleAgxRtkitSessionInitialize(&session);
+  assert(AppleAgxRtkitSessionBoot(&session, &io, NULL, NULL, NULL, 100u) ==
+         AppleAgxRtkitSessionResultOk);
+  assert(session.Running && AppleAgxRtkitBootIsReady(&session.Boot));
+  /* wake, HELLO ack, map ack, start 2/3/4, AP power, then the two echoes */
+  assert(fake.SendCount == 9u);
+  assert(fake.SendPayload[0] == 0x0060000000000220ULL);
+  assert(fake.SendPayload[1] == 0x0020000000040004ULL);
+  assert(fake.SendPayload[2] == 0x0088000000000000ULL);
+  assert(fake.SendPayload[3] == 0x0050000200000002ULL && fake.SendPayload[4] == 0x0050000300000002ULL &&
+         fake.SendPayload[5] == 0x0050000400000002ULL);
+  assert(fake.SendPayload[6] == 0x00b0000000000020ULL);
+  assert(fake.SendPayload[7] == 0x0050000000000007ULL && fake.SendEndpoint[7] == 2u);
+  assert(fake.SendPayload[8] == 0x0080000000000000ULL && fake.SendEndpoint[8] == 4u);
+  assert(session.BootSystemSeen == 6u && session.RuntimeSystemSeen == 6u &&
+         session.RuntimeEchoed == 2u && session.RuntimeSkippedBuffer == 2u &&
+         session.RuntimeSkippedOther == 2u);
+  assert(session.RuntimeSeenByEndpoint[2] == 3u && session.RuntimeSeenByEndpoint[4] == 2u &&
+         session.RuntimeSeenByEndpoint[3] == 1u);
+
+  /* Before the endpoint map no system endpoint is started: still a violation. */
+  memset(&fake, 0, sizeof(fake));
+  Queue(&fake, 0x0010000000040001ULL);
+  QueueEp(&fake, 0x0050000000000007ULL, 0x02u);
+  io = MakeIo(&fake);
+  AppleAgxRtkitSessionInitialize(&session);
+  assert(AppleAgxRtkitSessionBoot(&session, &io, NULL, NULL, NULL, 100u) ==
+         AppleAgxRtkitSessionResultProtocolViolation);
+  assert((fake.Control & APPLE_AGX_ASC_CPU_RUN) == 0u);
+
+  /* A non-system endpoint during boot is still a violation. */
+  memset(&fake, 0, sizeof(fake));
+  Queue(&fake, 0x0010000000040001ULL);
+  Queue(&fake, 0x0088000000000000ULL);
+  QueueEp(&fake, 0x0001000000000000ULL, 0x21u);
+  io = MakeIo(&fake);
+  AppleAgxRtkitSessionInitialize(&session);
+  assert(AppleAgxRtkitSessionBoot(&session, &io, NULL, NULL, NULL, 100u) ==
+         AppleAgxRtkitSessionResultProtocolViolation);
+}
+
 int main(void) {
+  TestBootAnswersSystemMessagesAfterEndpointMap();
   TestRuntimeDrainAnswersSystemMessages();
   TestStopEchoesSyslogLogAndIoreportUnknowns();
   TestStopWaitsThroughUnrelatedMessagesBeforeEachAck();
