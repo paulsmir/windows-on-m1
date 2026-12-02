@@ -152,3 +152,25 @@ Device loads in the loop body, our production compile against Apple m183 (tool l
   builders, where the loop head is 0xc3a).
 - Consequence for the MT price registration: the LOAD-COUNT reading uses Apple's 18 as the base (MT1 adding k single-word
   loads predicts (18 + k) / 18), and words loaded is a third reading (it predicts the opposite sign: Apple loads more words).
+
+## MT price registration, first part (2026-12-02, before any MT build or run; static, loop body once; ratio = variant / Apple)
+Base (R, forms map, m183 loop): 18 device loads, chain sum 28, 61 words. Registered per class pos 2 and pos 3 alike (the static
+model has no per-position term; the verdict tool reads each class against the same pair):
+
+| variant | construction (Apple m183 + one of our forms) | load-count reading | depth reading |
+|---|---|---|---|
+| MT1 adjacent words split | the two xyz loads 0x1708 / 0x1710 (depth 2) become three single-word loads each, as ours at 0x1722..0x1742: word 0 keeps the index (lsl 2, depth 2); words 1, 2 use `iadd r51, k, rIdx, lsl 2` (depth 3) | (18 + 4) / 18 = 1.2222 | (28 + 2 x (2 + 3 + 3 - 2)) / 28 = (28 + 12) / 28 = 1.4286 |
+| MT2 deeper chains | one dependent op (`iadd r51, rIdx, 0`, index taken from r51) on the 11 register-index loads with a load-derived index 0x0d64 0x0d6c 0x1698 0x16d0 0x1708 0x1710 0x1760 0x17a4 0x17ec 0x17f4 0x17fc (ours' loop excess is +11) | 18 / 18 = 1.0000 | (28 + 11) / 28 = 1.3929 |
+
+- Why MT2 is not "our form at Apple's GPR-pair sites" (R): Apple forms the row base once, `imadd r13_r14, r18, u30l, u0 ;
+  iadd r10, r14, u1 ; mov r9, r13` (oracle 0x1496..0x14a6), and loads [r9_r10, 49] / [r9_r10, 50] at depth 2; our form there
+  (uniform base u0_u1 + computed index, ours 0x1644 / 0x1654) is also depth 2. The difference at those sites is the number of
+  index operations (one shared pair formation vs one index op per load), not depth. That is an op-count form, registered with
+  MT3 / MT4 once the remaining sites are mapped.
+- MT1 vs MT2 discriminate by construction: MT2 is 1.00 under the load reading and 1.39 under the depth reading; MT1 is
+  1.22 / 1.43. If MT2 measures near 1.0 the load count owns the traversal gap; near 1.39 the depth does.
+- Free registers: only r51 (Apple's main uses r0..r50; 104 halfregs = the 1024-thread tier). Both variants need one temporary
+  at a time; r51 is reused (a device_load reads its index at issue).
+- MT3 (CB reads indexed from threadgroup memory) and MT4 (bounds-check form) are not registered: their sites are not mapped yet.
+- Measured base for the comparison: the MT0 trip counts convert these per-trip ratios into per-executed-unit prices; the
+  ratios themselves need no trip count.
