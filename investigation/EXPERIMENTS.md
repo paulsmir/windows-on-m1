@@ -92870,3 +92870,82 @@ EXP3057 ACTUAL 2026-12-02T19:49:23Z (refs EXP3057 BEFORE; chain3057.sh -> KIT-K4
   - CONTRIBUTES: M8a 0.0237 and M_all4 0.0407. Interaction +0.0029.
   - M6xM9 is additive within the rule. The M9 model reading is issue-only.
 - Next: MTW1 (EXP3058), with hostsuitewatch started before the kit.
+
+EXP3058 HARDWARE BEFORE 2026-12-02T19:51:45Z:
+MTW1 - D test of exposed region-1 load latency in the traversal: Apple m183 (the transplant) vs m183 + 4 scoreboard waits in region 1
+(the lane-0 section before the first barrier), timed per launch class in the TRK49T series form (architect order 2026-12-02).
+Written before any run. Registration: LOAD-CHAIN-MODEL.md at 346615cbe.
+Kit from KIT-SSV-981c5dc7f (steps 1-6 as TRK49T: validity, quiet gate, settle, suite, perf gate); package 30.0.3017.0 =
+AGX-TRK49-7711ad8e8-signed (TRK49 diagnostic build: gate profile trav, launch dump, split-after, observer); base / rollback STANDING
+30.0.3022.0. Guest address from bench-net.conf. One variable: the blob (four inserted waits).
+
+BLOBS (Apple bytes, .local only):
+- base traversal-transplant.agxr f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831, loader receipt 00001ce0 a37fc72b
+  (Apple m183, EXP3041 / EXP3048 / EXP3054).
+- MTW1 traversal-MTW1.agxr 1bd32562b4058b23125c69229309ec05adee2e72fd8f9c9eaf98cf32d5fd791f, loader receipt 00001ce8 e79ea568
+  (.local/traversal-transplant/tools/build_traversal_mtw1.py --verify):
+  - wait 0 after 0x4a, wait 1 after 0x52, wait 0 after 0x13c, wait 0 after 0x51c (main numbering);
+  - each wait is the instruction right after a device_load on its slot, so it lands on a pending load;
+  - independent checker CHECK PASS (1060 -> 1064, inserted 4, undeclared 0); ABI_EQUALITY PASS 26 rows; 102 halfregs (tier 1024,
+    as base).
+
+WHY THIS HYPOTHESIS:
+1. Global properties are equal (LOAD-CHAIN-MODEL.md b817f28df): thread tier, threadgroup memory as timed, barrier count and
+   region structure. The traversal's unassigned ~0.25 ms per frame must therefore come from local code.
+2. EXP3054 (MT1 / MT2, < 0.05 ms) and EXP3055 (SSV, 0.022 ms) priced in-loop load forms and shared stores as small. The fit's
+   per-lane part (0.65-0.86 of D) stays unassigned.
+3. In region 1 only lane 0 runs while 127 lanes wait at barrier 1, so a stall on a device load is not hidden by other threads.
+   Our region 1 serializes load batches that m183 overlaps (the entry batch: load -> wait three times against three loads behind
+   two waits). MTW1 puts our exposure into m183 and nothing else.
+
+REGISTERED PRICE (346615cbe; D = median(MTW1) - median(base); waves = workgroups / 64; n = exposed latencies per workgroup; L =
+device-load latency, EXP2266):
+- central (n 2.5, L 130 ns): D_1 = 0.0012 ms, D_2 = 0.0203 ms, D_3 = 0.0107 ms, D_frame 0.033 ms;
+- low (n 2, L 64 ns): D_frame 0.013 ms; high (n 3, L 417 ns): D_frame 0.125 ms;
+- exclusion 0.03 ms per frame.
+READING RULE (mtw1_summary.py; per-launch tool agx_k48_timing.py --per-launch, gpu/trav-gate 981c5dc7f, with off = the two MTW1
+arms and on = the two base arms; the tool's validity rules: >= 500 jobs per arm, no overflow, observer >= 99 %, drift <= 0.02 ms,
+CI width <= 0.02 ms):
+- EXCLUDED: the CI highs sum < 0.03 (FASTER if < 0).
+- CONFIRMED: the lows sum >= 0.03 and D_frame >= 0.0875 (70 % of the high case).
+- PARTIAL: the lows sum >= 0.03 and D_frame < 0.0875.
+- INCONCLUSIVE: otherwise. INVALID: any class INVALID, or pos 2 / 3 absent.
+- Expected at the central latency: near 0.03 (PARTIAL / INCONCLUSIVE).
+- Consequence: CONFIRMED / PARTIAL means the compiler target is region-1 load scheduling. EXCLUDED means the R1 splice and its slot
+  map come next.
+
+ARMS:
+- Gates first: the traversal output gate of MTW1 at pos 1, 2, 3 (nth 602-604) against our pipeline (agx_trav_gate.py).
+  - A gate arm whose loader receipt is not MTW1's is INVALID.
+  - Timing runs only when all three are PASS_*. No prior admits; K48_TIMING_ONLY / K48_PRIOR_GATES stop the kit.
+- Timing: tb1, tw1, tb2, tw2, each a GM HD PERF arm with the traversal knobs (SPLIT_TAGS / SPLIT_AFTER / LAUNCH_DUMP 7aa43c6c,
+  TRAV_OBSERVE=1, GATE_PROFILE=trav). Every arm carries its blob.
+  - Knob parity before the series: base and MTW1 scripts differ only in SHADER_REPLACE.
+  - Armcheck after every arm: setup 0x38, the loader receipt equals the arm's blob fingerprint, launches = split replays.
+  - A Defender change repeats the arm once (<arm>b).
+FAILURE CRITERIA: a GPU reset / TDR / bugcheck, a lost guest, an armcheck or knob-parity stop, TempMax >= 94. A gate FAIL is a
+result (the waits changed outputs, which they must not); it is not a kit failure.
+RECOVERY: the kit's rollback (candidate removed, 3022 restaged); the bench's standard path for an unreachable guest.
+
+BENCH ADDENDUM (before the run):
+- Kit KIT-MTW1-981c5dc7f: SHA256SUMS 14b3c752 (55 OK), BEFORE-MTW1 ce9026f4, blob traversal-MTW1.agxr 1bd32562.
+  - Offline selftest: SELFTEST_PASS. No missing path.
+  - Verified by the bench and the architect.
+- Package: AGX-TRK49-7711ad8e8-signed 30.0.3017.0 (8 OK).
+- Run: CAND_DIR=<package> k48-boot.sh 3058 3057 EXP3057-k48mut4 <this body>.
+- Previous guest: EXP3057-k48mut4. Its rollback left 3022 staged (GUARD_END ACCEPT).
+- Host suites (architect, after the EXP3057 overlap):
+  - The chain holds before the kit if hostsuites.sh finds a running suite.
+  - hostsuitewatch.sh (report-only, every 15 s, UTC + load + HOST_SUITES) runs from chain start, so every measured arm has its host state in evidence/hostsuites.log.
+- First-run gate: the bench watches the first step rc. On an environment defect it stops and reports; it does not patch the sealed kit.
+- Reported verbatim:
+  - three gate verdicts;
+  - armcheck per arm;
+  - per-class lines;
+  - the MTW1 verdict line with D_frame and bounds;
+  - GUARD_END.
+- Pre-kit: diskgate2, presence clear, AppX/servicing/MoUsoCoreWorker quiet. Wi-Fi: NOT RUN.
+- Monitors: diskwatch3 + defwatch/defjudge + v857gate.
+- Power: host-Mac port + hub charging input.
+- Evidence: .local/experiments/EXP3058-mtw1/.
+- Launcher launch-kbd3058.sh sha256 0e14e26d3041e6d1 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4ce41e585.
