@@ -556,3 +556,33 @@ Readings:
      Not built; needs its own registration.
 5. Consequence for the hardware path: item 4 does not support building ours-as-AGXR for k48. For the traversal, MTW1 (queued)
    prices the region-1 entry exposure that MC1 removes. k49's +12 is a separate candidate.
+
+## EXP3058 (KIT-MTW1) recorded by its registered rule (2026-12-02)
+Source: architect relay of the bench summary (sha256 1b4b7e5c..., in the EXP3058 evidence).
+
+Validity: every gate PASS_FLOAT_OPSCALE, loader receipts matched in every arm (MTW1 [00001ce8 e79ea568]), va_match 1.0000,
+no host suites during the arms.
+
+| | pos 0 | pos 1 | pos 2 | pos 3 | pos 4 | D_frame |
+|---|---|---|---|---|---|---|
+| measured D_W (ms) | 0.0002 | 0.0011 | 0.0093, CI [0.0060, 0.0123] | 0.0030, CI [0.0023, 0.0037] | 0 | 0.0136, bounds [0.0094, 0.0176] |
+| registered central (ms) | 0.0003 | 0.0012 | 0.0203 | 0.0107 | - | 0.033 |
+
+Verdict: EXCLUDED. The high bound, 0.0176 ms, is below the 0.03 ms rule. Positions 2 and 3 fall below the central prediction.
+pos 2 is near the low case (0.0080); pos 3 is under it (0.0042).
+
+Consequences:
+- The exposed region-1 load latency is not the traversal's per-lane cost.
+- MC1, which removes exactly these exposures, is worth about 0.014 ms per frame. It stays as a small correct improvement for
+  the switches package, with no ours-as-AGXR kit for MC1 alone.
+- Traversal tally so far (four form and exposure tests):
+
+  | | ms |
+  |---|---|
+  | in-loop load forms | < 0.05 |
+  | stores | 0.022 |
+  | region-1 waits | 0.014 |
+  | still unassigned, of 0.3185 | about 0.23 |
+
+  The cut series (POS knob, needs the package) is therefore the plan for the traversal too. The k48 cut series is the next
+  hardware step that can localize anything.
