@@ -4509,8 +4509,10 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
                             /* C66: which surface a refused present named */
                             source ? static_cast<UINT>(source->format) : 0u,
                             source ? source->width | (source->height << 16) : 0u,
-                            source ? static_cast<UINT>(source->bytes >> 16) : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-present", reason ? hr : S_OK, receipt, 9);
+                            source ? static_cast<UINT>(source->bytes >> 16) : 0u,
+                            /* B24 / P1 (2026-12-02): the runtime's composition hint, appended (receipt only) */
+                            arg && arg->OptimizeForComposition ? 1u : 0u};
+    AdmissionUmdDiagnostic("measure-d3d12-present", reason ? hr : S_OK, receipt, 10);
     if (reason && list) ListError(list, hr);
 }
 /* C10 (D3D12-C10-uav-clears.md): UAV clears record the CPU descriptor
