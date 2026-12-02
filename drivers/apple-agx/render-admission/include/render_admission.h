@@ -1768,6 +1768,13 @@ void AdmissionRecordRtkitBoot(_In_ ADMISSION_CONTEXT *Context,
  * worker at PASSIVE_LEVEL only when the counts changed (rare). */
 void AdmissionRecordRtkitRuntime(_In_ ADMISSION_CONTEXT *Context,
                                  _In_ const APPLE_AGX_RTKIT_SESSION *Session);
+/* Wom1RtkitStop v1 (11 ULONGs): version, bytes, session result, stop phase
+ * reached, messages skipped / echoed while waiting, first skipped endpoint and
+ * payload (lo, hi), elapsed ms, cold-stop count. PASSIVE_LEVEL only. */
+void AdmissionRecordRtkitStop(_In_ ADMISSION_CONTEXT *Context,
+                              _In_ const APPLE_AGX_RTKIT_SESSION *Session,
+                              _In_ ULONG Result, _In_ ULONG ElapsedMs,
+                              _In_ ULONG Count);
 void AdmissionRecordPreManagementUat(_In_ ADMISSION_CONTEXT *Context,
                                      _In_ BOOLEAN Published,
                                      _In_ const APPLE_AGX_UAT_PUBLICATION_STATE *State);

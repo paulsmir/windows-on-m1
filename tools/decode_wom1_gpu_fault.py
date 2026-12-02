@@ -68,6 +68,7 @@ import struct
 FAULT_NAME = 'Wom1GpuFault'
 RESET_NAME = 'Wom1GpuReset'
 RTKIT_RUNTIME_NAME = 'Wom1RtkitRuntimeMessages'
+RTKIT_STOP_NAME = 'Wom1RtkitStop'
 RECOVERY_NAME = 'Wom1FirmwareRecovery'
 OMITTED_NAME = 'Wom1G4OmittedLeaves'
 POOL_NAME = 'Wom1M2PoolDemand'
@@ -79,7 +80,7 @@ POST_RESUME_NAME = 'Wom1GpuFaultPostResume'
 # rc82: whether the KMD reports soft faults to the UMD (Wom1SoftFaults = 1).
 SOFT_FAULTS_NAME = 'Wom1SoftFaultState'
 NAMES = (FAULT_NAME, RESET_NAME, RECOVERY_NAME, OMITTED_NAME, MAPPING_NAME, MAPPING_LAST_NAME,
-         POST_RESUME_NAME, SOFT_FAULTS_NAME, RTKIT_RUNTIME_NAME)
+         POST_RESUME_NAME, SOFT_FAULTS_NAME, RTKIT_RUNTIME_NAME, RTKIT_STOP_NAME)
 RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
@@ -865,11 +866,30 @@ def decode_rtkit_runtime(data):
             'seen_by_endpoint': {names.get(i, str(i)): n for i, n in enumerate(v[11:27]) if n}}
 
 
+
+RTKIT_RESULTS = ('ok', 'invalid-argument', 'invalid-state', 'timeout', 'clock-regression', 'transport-failed',
+                 'protocol-violation', 'cleanup-failed', 'firmware-crashed')
+RTKIT_STOP_PHASES = ('idle', 'ap-requested', 'ap-acknowledged', 'iop-requested', 'iop-acknowledged', 'complete')
+
+
+def decode_rtkit_stop(data):
+    """Wom1RtkitStop v1 (receipts.c AdmissionRecordRtkitStop): 11 ULONGs."""
+    if len(data) != 44:
+        raise ValueError('unsupported Wom1RtkitStop length')
+    v = struct.unpack('<11I', data)
+    if v[0] != 1 or v[1] != 44:
+        raise ValueError('unsupported Wom1RtkitStop version')
+    return {'result': RTKIT_RESULTS[v[2]] if v[2] < len(RTKIT_RESULTS) else v[2],
+            'stop_phase': RTKIT_STOP_PHASES[v[3]] if v[3] < len(RTKIT_STOP_PHASES) else v[3], 'skipped': v[4], 'echoed': v[5],
+            'first_skipped': {'endpoint': v[6], 'payload': '0x%016x' % (v[7] | v[8] << 32)} if v[4] else None,
+            'elapsed_ms': v[9], 'cold_stops': v[10]}
+
+
 DECODERS = {MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
             OMITTED_NAME: decode_omitted_leaves, FAULT_NAME: decode_fault, RESET_NAME: decode_reset,
             RECOVERY_NAME: decode_recovery, POOL_NAME: decode_pool,
             POST_RESUME_NAME: decode_post_resume, SOFT_FAULTS_NAME: decode_soft_faults,
-            RTKIT_RUNTIME_NAME: decode_rtkit_runtime}
+            RTKIT_RUNTIME_NAME: decode_rtkit_runtime, RTKIT_STOP_NAME: decode_rtkit_stop}
 
 
 def read_receipts(path):

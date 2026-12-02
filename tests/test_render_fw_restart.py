@@ -318,6 +318,10 @@ static int AppleAgxRtkitSessionStop(APPLE_AGX_RTKIT_SESSION *s, const APPLE_AGX_
   if (session_result == AppleAgxRtkitSessionResultOk) s->Running = 0;
   return session_result;
 }
+/* the cold-stop recorder (AdmissionRtkitColdStop): the session stop, then Wom1RtkitStop; the model keeps the stop */
+static int AdmissionRtkitColdStop(ADMISSION_PLATFORM_RUNTIME *runtime, unsigned long long deadline) {
+  return AppleAgxRtkitSessionStop(&runtime->Rtkit, &runtime->AscIo, deadline);
+}
 static int AppleAgxRtkitSessionStopForRestart(APPLE_AGX_RTKIT_SESSION *s,
     const APPLE_AGX_ASC_IO *io, unsigned long long deadline) {
   (void)io; (void)deadline; ev(EV_STOP_RESTART);

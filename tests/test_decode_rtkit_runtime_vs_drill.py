@@ -83,5 +83,18 @@ class DecoderReadsCandidateAndH1rd(unittest.TestCase):
         self.assertTrue(dr["entry"]["cpu_run"])
 
 
+    def test_cold_stop_receipt(self):
+        # receipts.c AdmissionRecordRtkitStop: ok, phase complete, 2 skipped (first ep 0x20), 1 echoed, 37 ms, stop 1
+        data = struct.pack("<11I", 1, 44, 0, 5, 2, 1, 0x20, 0x00000001, 0x00420000, 37, 1)
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "stop.reg"
+            p.write_text(reg({"Wom1RtkitStop": data}))
+            rc, out, err = run(TOOL, p)
+        self.assertEqual(rc, 0, err)
+        st = json.loads(out)["Wom1RtkitStop"]
+        self.assertEqual((st["result"], st["stop_phase"], st["skipped"], st["echoed"]), ("ok", "complete", 2, 1))
+        self.assertEqual(st["first_skipped"], {"endpoint": 0x20, "payload": "0x0042000000000001"})
+        self.assertEqual((st["elapsed_ms"], st["cold_stops"]), (37, 1))
+
 if __name__ == "__main__":
     unittest.main()

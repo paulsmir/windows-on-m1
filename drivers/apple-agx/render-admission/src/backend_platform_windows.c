@@ -583,6 +583,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ULONGLONG FwRestartEpochSeen;
   /* Wom1RtkitRuntimeMessages: the counts last written (seen + dropped + pending). */
   ULONG RtkitRuntimePublished;
+  /* Wom1RtkitStop: orderly cold stops so far (device stop, removal, shutdown). */
+  ULONG RtkitColdStops;
 } ADMISSION_PLATFORM_RUNTIME;
 
 /* rc90 build-ahead runs in the GPUVA G3 worker only (no SUBMIT receipts,
@@ -3921,6 +3923,21 @@ static unsigned char AdmissionFirmwareStopAscForRestart(
   return 1u;
 }
 
+/* Architect ruling 2026-12-02: every orderly cold stop (device stop, driver
+ * removal, shutdown, transport quiesce) goes through here and writes
+ * Wom1RtkitStop, so what the firmware sends during a stop (the shared
+ * WaitPower skips / echoes, 66f794bc4 / 6b8429ccb) is readable on hardware. */
+static APPLE_AGX_RTKIT_SESSION_RESULT AdmissionRtkitColdStop(
+    ADMISSION_PLATFORM_RUNTIME *runtime, unsigned long long DeadlineMs) {
+  const ULONGLONG t0 = AdmissionPlatformNowMs();
+  const APPLE_AGX_RTKIT_SESSION_RESULT result =
+      AppleAgxRtkitSessionStop(&runtime->Rtkit, &runtime->AscIo, DeadlineMs);
+  ++runtime->RtkitColdStops;
+  AdmissionRecordRtkitStop(runtime->Adapter, &runtime->Rtkit, (ULONG)result,
+                           (ULONG)(AdmissionPlatformNowMs() - t0), runtime->RtkitColdStops);
+  return result;
+}
+
 static unsigned char AdmissionFirmwareStopAsc(
     void *Context, unsigned long long DeadlineMs) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context;
@@ -3929,8 +3946,7 @@ static unsigned char AdmissionFirmwareStopAsc(
   if (InterlockedCompareExchange(&runtime->FwRestartActive, 0, 0) != 0)
     return AdmissionFirmwareStopAscForRestart(runtime, DeadlineMs);
   if (runtime->Rtkit.Running != APPLE_AGX_RTKIT_FALSE &&
-      AppleAgxRtkitSessionStop(&runtime->Rtkit, &runtime->AscIo, DeadlineMs) !=
-          AppleAgxRtkitSessionResultOk)
+      AdmissionRtkitColdStop(runtime, DeadlineMs) != AppleAgxRtkitSessionResultOk)
     return 0u;
   AppleAgxRenderFlightStopped(&runtime->Initdata.RenderSharedMemory);
   return 1u;
@@ -4397,8 +4413,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportQuiesce(
       KeGetCurrentIrql() != PASSIVE_LEVEL)
     return APPLE_AGX_BACKEND_FALSE;
   deadline = AdmissionPlatformNowMs() + J313_AGX_G2_STOP_TIMEOUT_MS;
-  return AppleAgxRtkitSessionStop(
-             &runtime->Rtkit, &runtime->AscIo, deadline) ==
+  return AdmissionRtkitColdStop(runtime, deadline) ==
                  AppleAgxRtkitSessionResultOk
              ? APPLE_AGX_BACKEND_TRUE
              : APPLE_AGX_BACKEND_FALSE;

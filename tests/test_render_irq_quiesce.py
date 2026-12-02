@@ -384,8 +384,9 @@ class MailboxQuiesceWiring(unittest.TestCase):
         self.assertIn("InterlockedExchange(&Runtime->MailboxIrqArmed, 1);", reopen)
         self.assertIn("MailboxInterruptVector == 0u", reopen)
         # StopAsc is the sender stop: RTKit shutdown, then the CPU RUN bit
-        self.assertIn("AppleAgxRtkitSessionStop(&runtime->Rtkit",
-                      body(BACKEND, "AdmissionFirmwareStopAsc"))
+        # (2026-12-02) through the cold-stop recorder, which writes Wom1RtkitStop after the session stop
+        self.assertIn("AdmissionRtkitColdStop(runtime, DeadlineMs)", body(BACKEND, "AdmissionFirmwareStopAsc"))
+        self.assertIn("AppleAgxRtkitSessionStop(&runtime->Rtkit", body(BACKEND, "AdmissionRtkitColdStop"))
         session = (SHARED / "src" / "apple_agx_rtkit_session.c").read_text()
         self.assertIn("AppleAgxAscSetRun(Io, APPLE_AGX_ASC_FALSE)",
                       body(session, "AppleAgxRtkitSessionStop"))

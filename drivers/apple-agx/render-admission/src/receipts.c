@@ -1600,6 +1600,28 @@ _Use_decl_annotations_ void AdmissionRecordRtkitRuntime(
   ZwClose(key);
 }
 
+_Use_decl_annotations_ void AdmissionRecordRtkitStop(
+    ADMISSION_CONTEXT *Context, const APPLE_AGX_RTKIT_SESSION *Session,
+    ULONG Result, ULONG ElapsedMs, ULONG Count) {
+  ULONG v[11];
+  HANDLE key = NULL;
+  if (Context == NULL || Session == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+                                          PLUGPLAY_REGKEY_DEVICE,
+                                          KEY_SET_VALUE, &key)))
+    return;
+  v[0] = 1u; v[1] = (ULONG)sizeof(v);
+  v[2] = Result; v[3] = (ULONG)Session->StopPhase;
+  v[4] = Session->StopSkipped; v[5] = Session->StopEchoed;
+  v[6] = Session->StopFirstSkippedEndpoint;
+  v[7] = (ULONG)Session->StopFirstSkippedPayload;
+  v[8] = (ULONG)(Session->StopFirstSkippedPayload >> 32);
+  v[9] = ElapsedMs; v[10] = Count;
+  WriteBinary(key, L"Wom1RtkitStop", v, sizeof(v));
+  ZwClose(key);
+}
+
 _Use_decl_annotations_ void AdmissionRecordRtkitCrashlog(
     ADMISSION_CONTEXT *Context, const VOID *Data, ULONG Bytes) {
   HANDLE key = NULL;
