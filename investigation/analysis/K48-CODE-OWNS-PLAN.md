@@ -262,3 +262,43 @@ Source: upstream Mesa 9aa1215 at `.local/reference/mesa/src/asahi/compiler`. Our
     < 0.002 ms per dispatch. The residual sits in the main program's per-thread work.
 - The earlier static bound "codegen <= ~0.45 ms for the whole excess" (K48W-TWO-BRANCH-PLAN.md) is exceeded by two kernels alone. It was an undercount, as that note's own correction suspected.
 - Ceiling: the compiler can recover at most the code-owned sum on our DXIL. Today that is >= 0.508 ms measured, plus whatever k49 and C0 show.
+
+## EXP3057 (KIT-K48MUT4) recorded by its registered rules (2026-12-02)
+Data (architect relay; k48-mut.txt 683e217e..., summary 2bc499fb... in EXP3057):
+- off1 0.5412, off2 0.5397 ms;
+- dT: M2pBF 0.0045, M2pBE 0.0032, M8a 0.0237 (CI 0.0227-0.0247), M8b 0.0051, M9 0.0022, M10 -0.0004, M6 0.0018, M6M9 0.0049,
+  M_all4 0.0407 (CI 0.0395-0.0420).
+- Host-suite overlap on off1 only (off1 - off2 = 0.0015 ms). NONE values under ~0.005 are unresolved; no class changes.
+
+Rules as registered in BEFORE-K48MUT4.txt:
+- CLASSES: M8a and M_all4 CONTRIBUTES (0.02-0.05); every other variant NONE (< 0.02); none OWNS.
+- R3 RESIDUAL RULE: explained = M2pBE + M8a + M8b + M10 + M6M9 = 0.0032 + 0.0237 + 0.0051 - 0.0004 + 0.0049 = 0.0365 ms
+  < 0.1134. **RESIDUAL**; 0.1525 ms of the 0.189 is unexplained.
+- R2 (M6, before data: op-count 0.003 NONE, offset 0.085, depth sum 0.131): M6 = 0.0018 is below OWNS.
+  - The depth-sum and offset readings are refuted for the pre-loop chain; the op-count reading holds.
+  - Per R2, the residual moves to the loop or to non-address forms.
+- M9: 0.0022 ms. Model (b), exec-mask ops cost only their issue (0.006 predicted), holds. Model (a), 3.14 us per dependent op
+  (0.110), is refuted. That is the summary's "M9_MODEL issue-only closer".
+- M10: -0.0004, NONE; reading (a) 0.000 is consistent.
+- M6 x M9: pair 0.0049 vs sum 0.0040. Not below 0.7 x the sum, and the sum is under 0.02, so no double-count finding.
+- INTERACTION: M_all4 0.0407 vs M2pBF + M8a + M8b + M10 + M6M9 = 0.0378. Additive within about 8 %.
+- M3_SPLIT: M8a + M8b = 0.0288 vs M3 0.0207. The split exceeds M3 by 0.008 ms, at the resolution of the NONE terms.
+- CALIBRATION: b = M2pBF - M2pBE = 0.0013, a = (0.0941 - 5b) / 18 = 0.0049 ms.
+  - a > 0, so MODEL_FALSIFIED does not fire on a.
+  - b's upper bound needs the M2pBF / M2pBE CIs, which the relay does not carry. The b clause stays unresolved.
+- Together with the traversal: whole-kernel transplants own the gap (k48 0.189, traversal 0.3185 ms). Our forms put into
+  Apple's code return a fifth or less (k48 M_all4 0.041; traversal MT1 + MT2 + SSV < 0.07).
+
+## Concurrency model for the wait price (architect question, 2026-12-02)
+- Resident work per core = whole workgroups that fit in the thread count:
+  - k48 (97efffb3): workgroup 256x1x1 (receipt BLOCK 0x00400900), 832 threads per core -> 3 workgroups (768 threads) per core;
+    with 8 cores, 24 workgroups (6144 threads) run concurrently.
+  - Traversal (7aa43c6c): 128x1x1 at 1024 -> 8 per core, 64 concurrent (the model used for MTW1).
+  - The kernels differ by workgroup size and tier, not by model.
+- k48's dispatch is indirect. MT0 counts 50196 lanes with 50196 trips (one trip each): about 196 workgroups, so 8.2 waves.
+  - The "60 waves" figure divided 50196 by 832 for the whole GPU, i.e. one core.
+- Per wave, k48's D is 0.189 / 8.2 = 23 us. Spread over +18 extra raw waits, that is 1.28 us per wait. That is three times the
+  DRAM latency (EXP2266: 64 / 130 / 417 ns).
+  - So even if every staggered wait were a full exposure on the executed path, waits would explain at most
+    18 x 417 ns x 8.2 = 0.062 ms, a third of k48's gap; 0.019 ms at the central 130 ns.
+  - The serial model cannot own k48. It can at most contribute.
