@@ -91788,3 +91788,78 @@ EXP3048 ACTUAL 2026-12-02T15:43:56Z (refs EXP3048 BEFORE; chain3048.sh -> KIT-TR
   - POST_KIT: PendingFileRename=4. Last WU install 14:56:59Z (security update during the kit).
 - Verdict: confirmed (TRK49T timing series valid and complete). The three registered readings above go to the architect.
 - Next: H1RW on the 3022 base (guest left with 2883 staged; H1RW's staging and end guard are first-run items).
+
+EXP3049 HARDWARE BEFORE 2026-12-02T15:49:51Z:
+H1RW - ONE warm-orderly H1 drill cycle on the diagnostic package 30.0.3023.0 over STANDING 3022 (architect order 2026-12-02,
+after EXP3046 H1RD H1R_VERDICT PASS). Preregistration, written before any run. Kit from KIT-H1RD-db748b7bd; same package.
+
+WHAT: AppleAgx 30.0.3023.0 = AGX-H1RD-db748b7bd-signed (gpu/rtkit-stop-wait db748b7bd = a7548c18a + tolerant stop wait with
+echo + precondition refusal + drill receipt), SHA256SUMS 6393150d788317c38585f8714305825e612587670aeef5b0c3a33e34d5e98989.
+No new build. Drill tool agx_fw_restart_drill.exe DSHA 452666f5d361639edd7046dfa8a9e84fa8ed4e266afda004c2d7f8f8c65bec2f, probe errq1
+PSHA 86c101b2b53b93c2ecd9393b728c1107ee623c874c20e29951964478082122eb. Base and rollback: STANDING 30.0.3022.0 (BASE-3022-bench).
+Bench m1n1 9bddd9aa unchanged (HV_AGX_REAL_OFF absent), Mu MUCPCWIFISMCIRQ01; the m1n1 trace image is NOT armed.
+Variable: Wom1FwRestartDrillAllowed=1 and ONE warm-orderly cycle (tool argv "<out> 1 2000 20", one cycle per run, never
+re-invoked), on an idle desktop.
+
+WHY THIS HYPOTHESIS:
+1. EXP3038 (TDRH1, 2883): the first warm stop failed at once (STOP_NOT_PROVEN) while firmware traffic was live; the old strict
+   wait returned ProtocolViolation on the first message that was not the power ack.
+2. EXP3046 (H1RD reads, this package): every precondition holds on an idle desktop (boot_phase 4, running, cpu_ready, CPU_CONTROL
+   0x10 RUN set, line listed, ISR owns the runtime) and ONE message is pending in the ISR ring at entry (ring_pending 1, inbox
+   0x24401). That pending message alone would have failed the old wait in under a tick; this package's wait skips / echoes it.
+3. The receipt now carries the stop's session result, phase reached, skipped / echoed counts and the first skipped message, so
+   one cycle tells which way it went without the trace.
+
+STEPS: validity -> quiet gate -> A baseline (state, receipt, host counts, smoke C30A + RRQ) -> D ONE warm-orderly drill cycle
+(h1_verdict.py cycle: tool + Wom1GpuReset restart record + host log + desktop; h1rw_verdict.py: the drill receipt) -> E smoke
+C30A + RRQ in fresh processes -> H1W verdict.
+
+CLASSES (fixed before the run; h1rw_verdict.py):
+- PASS: not refused; ASC stop session result ok; cycle PASS = stop proven (CPU_CONTROL RUN clear after the stop) and the restart
+  record complete (HELLO, handoff, endpoints, initdata, DC init: CompletedMask 0x1ff); smoke identical (C30A pixels, RRQ fnv
+  f0188f81facdd45e). Printed with the stop detail (H1W_STOP).
+  DWM: expected UNCHANGED (the warm restart keeps the adapter; dxgkrnl sees no reset and no TDR). A DWM PID change with no TDR
+  and the devnode OK / 0 is recorded on its own line (H1W_DWM RESTARTED) and judged separately; it does not change the class.
+- STOP_FAILED <session result>: the ASC stop's session result is not ok, or cycle STOP_NOT_PROVEN. Next run: the same single
+  cycle with the m1n1 trace image m1n1-asct-91cbc47e armed, its own experiment, under the unarmed / armed comparison rule.
+- RESTART_FAILED <class>: a proven stop and an incomplete restart (NO_HELLO_OR_HANDOFF, BOOT_PHASE_FAILED, RESTART_FAILED,
+  BROKER_*) or WRONG_PIXELS after it: fail-closed adapter, ordered recovery.
+- REFUSED: a precondition bit at entry -> refused before the first destructive step: a clean refusal and a FINDING; the desktop
+  must be untouched (DWM PID and TDR count unchanged, devnode OK / 0), else FAIL DESKTOP.
+- INCOMPLETE: a receipt or verdict line missing.
+
+STOP (as TDRH1R): any bugcheck line, unreachable guest, TDR or unrecovered adapter ends the run: receipts first, ordered
+recovery, no second attempt. The drill tool stops at its first failure and is not re-invoked.
+
+WHAT THIS CAN AND CANNOT PROVE (HV_AGX_REAL_OFF): the standing image 9bddd9aa (el2/levers 8e3f2749) does not contain 90f2878f;
+the broker OFF there writes nothing and GFX stays ACTIVE. H1RW CAN prove that the firmware CPU is stopped and restarted and the
+RTKit / handoff / initdata / queue state replayed on a powered, clocked GFX domain with the retained root untouched (the warm
+half). It CANNOT prove anything about a power cycle (cold path), a forced stop or a stalled GPU. A cycle window with an
+"HV: AGX power receipt" line fails (BROKER_CONTRACT).
+
+RECOVERY: receipts and logs first, switch removal with read-back, rollback to 3022 (bench removal order); on STOP_FAILED /
+RESTART_FAILED the bench standard path (ordered end + standing boot; unreachable / reset guest -> HV watchdog -> proxy ->
+recover.sh AT_PROXY, dump first).
+
+BENCH ADDENDUM (before the run):
+- Package AGX-H1RD-db748b7bd-signed 30.0.3023.0, SHA256SUMS 6393150d (9 OK). The same package ran in EXP3046.
+- Kit KIT-H1RW-db748b7bd, SHA256SUMS 9809d2d6 (41 OK). BEFORE-H1RW e8bd9e51. Verified by bench and architect.
+- Paths: chainlint check (6) finds no missing $S/$S2 path in the kit scripts.
+- Run: CAND_DIR=<package> tdrh1-boot.sh 3049 3048 EXP3048-trk49t <this body>.
+- Base and rollback: STANDING 30.0.3022.0 via BASE-3022-bench (pinned.cer 97145866, sheet b07e0235). First kit on the 3022 base.
+- Bench preparation step (not an experiment variable): TRK49T's rollback left 2883 staged on the EXP3048 guest, and the kit's
+  GUARD_PREV (tdrh1-boot.sh:124) requires exactly 3022. restage3022.sh 3049 (9f4fb991, no --switch) therefore runs on the live
+  guest first: bench-order removal, need28, stage 3022, GUARD_STANDING. Evidence: EXP3049-std/evidence/restage. No boot between.
+- Watched live: the bench reports what the desktop did during the cycle (flicker, DWM restart, nothing). The H1W_STOP line and
+  the decoded Wom1FwRestartDrill receipt go to the architect verbatim, whatever the class. STOP rule as EXP3038: no second
+  attempt; recovery is a cold standing boot via stdboot3022.sh.
+- Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet. Wi-Fi: NOT RUN (new router, profile absent).
+- Disk: diskgate2 + diskwatch3. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3049-h1rw/.
+- Restage evidence (preparation step, architect approval 2026-12-02; gate GUARD_STANDING ACCEPT met): 15:48:09Z GUARD_STANDING AGX_GUARD ACCEPT mode=standing phase=pre source=live package-30.0.3022.0-matches-record
+  96ef5abe25f7236f69d7bc2e03106337deaa07cedeef075dc2cbfa3e2f50ac7a  EXP3049-std/evidence/restage/agxpkg-prev.json
+  cfccd61cb164f0ce8b1e61b26eb9c416f39dbc411c7887bd41d6e53c31b3344e  EXP3049-std/evidence/restage/agxpkg-staged.json
+  be31e19f72d12051a012338885a11efaa14018c6f05480a58874e320e262fd9c  EXP3049-std/evidence/restage/removal-prev.txt
+  69cff8d9d3a4608b41fdd895ddc9a2235ca33aa815ae72989eac507b0d3d90b7  EXP3049-std/evidence/restage/run.log
+  4eb7e653b0713254b0e4db58677d15a6e8447aed6db8eb5b5f91862d32dfc25d  EXP3049-std/evidence/restage/stage-cand.txt
+  1810a123c2dcaeccc91e7d3b72374a6f3fad22d6ad9e42cdf98eed130b2b720d  EXP3049-std/evidence/restage/switches-cand.txt
+- Launcher launch-kbd3049.sh sha256 a6f2c52a2744157d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 657e92ecd.
