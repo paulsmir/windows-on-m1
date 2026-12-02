@@ -93068,3 +93068,48 @@ BENCH ADDENDUM (before the run):
 - Power: host-Mac port + hub charging input.
 - Evidence: .local/experiments/EXP3059-k48sw/.
 - Launcher launch-kbd3059.sh sha256 069447201901f627 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b3e250728.
+
+EXP3058 CORRECTION 2026-12-02T21:04:54Z (refs EXP3058 ACTUAL; host activity during measured arms, architect message with file-stamp times):
+- Besides my selftest (19:59:00-19:59:42Z), the architect ran nice'd du scans of the SSD and the image from about 19:59:54Z, with further passes until about 20:10Z.
+  - hostsuitewatch load: 10.83 at 19:59:54Z, 9.47 at 20:00:09Z, decaying to about 3 by 20:03Z and 2.3 by 20:09Z.
+- Arms overlapped:
+  - perf arm gm3058p2 (19:58:21-20:01:39Z);
+  - gate arms gW1 (about 20:02-20:05:26Z) and gW2 (about 20:05:37-20:09:00Z).
+- Results of those arms: p2 55.865 vs p1 55.857 fps; perf gate PASS; gW1 and gW2 PASS_FLOAT_OPSCALE.
+- No MTW1 timing arm was touched (timing from 20:12:47Z at load <= 3.1). The MTW1 verdict stands.
+
+EXP3059 ACTUAL 2026-12-02T21:04:54Z (refs EXP3059 BEFORE; chain3059.sh -> KIT-K48SW-8729d2a8e k48-boot.sh 3059 3058 EXP3058-mtw1; evidence .local/experiments/EXP3059-k48sw/evidence):
+- Pre-kit:
+  - DISKGATE2 PASS (inside 10713, SSD 3413). Presence clear. Quiet at try 1. HOST_SUITES none.
+  - hostsuitewatch: NONE in every sample.
+- Staging:
+  - BASE_PREV bound FAIL (3022 staged): DEVIATION path.
+  - 3016 staged (InfHash 1C5E3333...). GUARD_STAGED ACCEPT pre/post.
+- Steps: first-run gate passed; validity, qgate and settle clean; TOOL_SUITE PASS=119 FAIL=0.
+  - PERF_GATE PASS worst 47.571 (+1.20%); p1 55.749, p2 55.841.
+- Gate (verbatim fields): K48_GATE SW1 ITEMS slot 4 before 2 ours 50237 transplant 50237 capacity 150000 | FLOAT_DIST items 50235 w8 25198/50235 (50.2%) ulp p50 1 p99 14 max 46 rel max 3.05e-06 | K48_GATE_VERDICT PASS_FLOAT.
+  - Followed by "K48SW SW1 admitted: timing arms SW1 and SW1R (same blob)".
+- Timing arms (fps_frames): off1 55.592, SW1 55.422, SW1R 55.302, off2 55.351.
+  - All VALID, wer 0, err empty, 1 replace receipt each, va_match 1.0000. DEFJUDGE OK x7.
+- k48-sw.txt (sha256 a309ee1952f2623ae4d06fd0d2ab74534b6869aaad14d1561d3bc3faa4232920):
+  K48_MUT off1 n 3218 median 0.5397 off2 n 3191 median 0.5421
+  K48_MUT SW1 n 3195 median 0.5610 dT 0.0200 ms CI [0.0191, 0.0209] share 0.106 class CONTRIBUTES
+  K48_MUT SW1R n 3192 median 0.5612 dT 0.0202 ms CI [0.0192, 0.0212] share 0.107 class CONTRIBUTES
+- k48-sw-summary.txt (sha256 3da29648d3a0501f82d93a2611d2b9dd13d824bfc5f2cdcade736096e3e3ee14):
+  K48SW_ARM SW1 dT 0.0200 ms CI [0.0191, 0.0209] -> SERIAL (remainder <= 0.002; serial 0.008 / 0.016 / 0.051)
+  K48SW_ARM SW1R dT 0.0202 ms CI [0.0192, 0.0212] -> SERIAL (remainder <= 0.002; serial 0.008 / 0.016 / 0.051)
+  K48SW_VERDICT SERIAL mean dT 0.0201 ms
+- Host activity in measured arms (architect, file stamps):
+  - du at about 20:44:54Z inside gate arm kgSW1 (passed).
+  - rm of 63 obsolete SSD-driver folders at about 20:51:35-20:52:30Z, in the first minute of timing arm SW1 (GM_START 20:51:32Z). Load 1.68-2.55; HOST_SUITES NONE.
+  - SW1 0.0200 vs its repeat SW1R 0.0202: no visible effect.
+- Base repeat: off1 0.5397 vs off2 0.5421 ms (difference 0.0024).
+  - Neither base arm overlapped host activity. This is the widest clean base spread recorded so far (EXP3048 H1 0.0006).
+  - It is about 1/8 of dT and does not threaten SERIAL (CI low 0.019 vs threshold 0.008).
+- Health: V857GATE OK. DW_BREACH_LINES 0. Every STEP_END clean.
+- Rollback: 3016 removed; 3022 restaged; GUARD_END ACCEPT package-30.0.3022.0. GATE_BOOT_3059_DONE rc=0.
+- Verdict: confirmed (K48SW_VERDICT SERIAL, mean dT 0.0201 ms). Re-placing Apple's k48 waits into our staggered form at 15 sites costs 0.020 ms per launch.
+- Next:
+  - The architect is told the timing arms ended at 21:02:50Z (GPU-line suite and inventory may run).
+  - The approved UMD gzip step follows.
+  - Then the EXP3001 remainder, after the architect's relay.
