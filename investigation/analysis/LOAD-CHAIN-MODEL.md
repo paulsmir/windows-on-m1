@@ -274,3 +274,55 @@ Registered readings (a number for "near 1.0"):
   neighbourhood of the loop-body prices 1.22 / 1.39 / 1.43.
 - Between the bands: MIXED. The series tool's own LOAD_COUNT / DEPTH / ... readings against the loop-body prices stay the
   registered verdict; this block is the fit's test.
+
+## Per-lane part: source attribution, first pass (2026-12-02T16:49Z, offline)
+Sources:
+- ours: the production NIR of 7aa43c6c (.local/traversal-transplant/trav.dump, final NIR, workgroup 128x1x1, shared_size 548)
+  and the binary listing;
+- Apple: AIR lib169.ll (compute_main -> ShaderMain body, 984 lines, first loop at line 609) and the m183 listing.
+1. What our 104 pre-loop threadgroup ops are (R). The NIR has exactly 104 shared ops before the loop, the same count as the
+   binary:
+   - 79 store_shared, all wrmask=x: one word each;
+   - 25 load_shared.
+   - Apple stores 76 words in 27 instructions (12 xyzw, 6 xyz, 1 xy, 8 x) and loads with 10.
+   - The data volume is the same (79 / 76 words). Ours is scalarized.
+   - Example, the same source construct on both sides: the thread-0 copy of one 16-byte record from device memory into
+     threadgroup memory.
+     - Apple's AIR has llvm.memcpy.p3.p1.i64(..., i64 16) (lib169.ll:109), one xyzw store.
+     - Our NIR loads a vec4 (@load_agx 32x4) and stores four scalar @store_shared at offsets 16, 20, 24, 28.
+   - Which pass: DXIL has no vector groupshared store, so the DXIL->NIR path arrives scalar. The dense shared-store vectorizer
+     (APPLE_AGX_SHARED_STORE_VECTORIZE, CHG 8c94634a) exists but is off by default. On the K3 fixture it takes 7aa43c6c from
+     79 to 37 local stores.
+2. Guard weighting (R, NIR guards):
+   - %3 = lid.x == 0 (thread 0 only): 58 stores + 10 loads over exclusive branches (%42, %284, %55); about 25 stores on any
+     one path;
+   - %468 = lid.x < 6: 14 stores + 8 loads;
+   - %591 = lid.x < 4: 7 stores + 4 loads;
+   - unguarded: 2 loads.
+   - All guarded sections run in SIMD group 0 of the workgroup. The other three SIMD groups wait at the two pre-loop
+     threadgroup barriers.
+   - So the cost is per workgroup, not per lane. The fit's a = 0.27 ns per lane is about 35 ns per 128-lane workgroup of
+     serial SIMD-group-0 work plus barrier.
+   - Per workgroup, SIMD group 0 issues about 25 + 14 + 7 = 46 scalar shared stores where Apple issues its vector form.
+     Apple has the same guard structure (its if-depth split 23 / 12 / 2 against ours 44 / 58 / 2).
+3. The 10 extra waits (R): ours 26 / Apple 16 before the loop.
+   - Waits after a mixed device + threadgroup load group: ours 12, Apple 2, all in guarded code.
+   - Ours re-reads threadgroup memory it has just written in the same thread (25 load_shared against Apple's 10); Apple keeps
+     those values in registers.
+   - So the extra waits are forced by form: store, then reload, then wait. Scheduling does not force them.
+4. Candidates, classified (GPU_DRIVER_ARCHITECTURE C / I / O / D):
+   - D (no compiler change, existing switch): per-launch timing of our own kernel with APPLE_AGX_SHARED_STORE_VECTORIZE 0 / 1
+     (TRK49T series form, our kernel both arms).
+     - The only earlier measurement was whole-frame GM fps (EXP pairs c->d -0.24 %, f->e -0.09 % at 41 fps). The traversal's
+       per-lane part is about 0.2 ms, about 0.8 % of that frame. Weak evidence against; it does not exclude.
+   - I: store-to-load forwarding for shared memory in one invocation when no barrier lies between the store and the load
+     (copy-prop of nir_var_mem_shared; deterministic NIR test: a store then a load of the same constant offset in one block ->
+     no load_shared). This removes the re-reads and their waits.
+   - Smallest pair: the D test first (no package, the switch exists); the I change after it.
+5. Predicted gain (H). Assumption: the per-workgroup cost is proportional to SIMD-group-0 shared instructions.
+   - The vectorizer removes 42 of our 52 excess stores. 0.81 x the per-lane part = about 0.106 ms at pos 2 and 0.056 ms at
+     pos 3, about 0.17 ms per frame.
+   - Forwarding (15 of the 25 loads, with their waits) is not priced: no per-op price exists for a wait.
+   - If the D test reads below 0.03 ms per frame, store count is excluded and forwarding (waits) is next.
+- k48's per-lane price (3.77 ns, 14 x) is left unexplained; no model is forced onto both kernels.
+- MT5 is not needed for this: the D test separates the store-count candidate on hardware without a blob.
