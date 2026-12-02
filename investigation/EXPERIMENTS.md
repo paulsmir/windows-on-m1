@@ -92330,3 +92330,141 @@ EXP3054 ACTUAL 2026-12-02T17:25:52Z (refs EXP3054 BEFORE; chain3054.sh -> KIT-MT
   - MT2 (one extra dependent op on 11 loads): CONSISTENT MIXED, ratio 1.0276 / 1.0255.
   - Both CIs are above 1 at pos 2 and pos 3. The DERIVED prices go to the GPU line; they are not verdict inputs.
 - Next: SSV (EXP3055).
+
+EXP3055 HARDWARE BEFORE 2026-12-02T17:29:04Z:
+SSV - D test of OUR traversal 7aa43c6c with the shared-store vectorizer: APPLE_AGX_SHARED_STORE_VECTORIZE unset (scalar, the
+default) vs 1, timed per launch class in the TRK49T series form (architect order 2026-12-02). Written before any run.
+Kit from KIT-MT12-981c5dc7f (steps 1-6 as TRK49T: validity, quiet gate, settle, suite, perf gate); package 30.0.3017.0 =
+AGX-TRK49-7711ad8e8-signed (TRK49 diagnostic build: gate profile trav, launch dump, split-after, observer); base / rollback
+STANDING 30.0.3022.0. Guest address from bench-net.conf. One variable: the SSV word in the GravityMark process environment.
+
+THE SWITCH (facts, not hypotheses):
+- Where it exists: the UMD reads it through getenv once per process (native-asahi-latency-schedule.py,
+  agx_win32_shared_store_vectorize: on only for the exact value "1"). The string is in both the 3017 UMD
+  (AGX-TRK49-7711ad8e8-signed) and the STANDING 30.0.3022.0 UMD (BASE-3022-bench). The kit runs on 3017, because only 3017 has the
+  per-launch instrument knobs. No disk shader cache in the UMD: every GM process compiles with its own setting (every kit window also sets
+  MESA_SHADER_CACHE_DISABLE=true).
+- Why it was left off when written (CHG 8c94634a, 2026-11-03):
+  - the row says "estimated ~0.09 ms/frame, below run-to-run noise; not hardware-tested";
+  - EXP2211 (2026-11-06) then measured it only at whole-frame level, HD PERF ABBA 41.134 / 41.037 / 40.731 / 40.766 fps, pairs
+    -0.24 % / -0.09 %: "SSV REJECTED (no gain)".
+  - A 0.17 ms gain on a ~24.4 ms frame is 0.7 %, so the whole-frame instrument could not resolve it; that is why this test is
+    per launch.
+- Correctness concern: none was recorded. The commit's tests (test_d3d12_shared_store_vectorize.py) cover holes, partial
+  masks, overlaps / aliasing, intervening loads / atomics and barriers. The pass only merges full-mask 32-bit store_shared
+  pairs that NIR's vectorizer already proves adjacent with no intervening access. EXP2211 ran it through four GM arms with no
+  fault, but nobody ever compared its outputs. The gate below covers that: the vectorized shader's traversal outputs on real
+  launches.
+
+WHAT THE KNOB CHANGES (offline production-shape compile, ref/ssv-offline-compile.txt):
+- Traversal 97ae4b027aa43c6c:
+  - main part 79 -> 37 local stores (lstore), loads unchanged (70);
+  - 1118 -> 1080 instructions, code 8026 -> 7714 bytes;
+  - the same registers (79 halfregs) and threads (1024).
+- Compile receipt fingerprints (measure-d3d12-shader-stats INSTRS / CODE):
+  - unset: traversal 0000045e 00001f5a, k49 0000032a 0000153a, k48 00000321 00001518;
+  - SSV=1: traversal 00000438 00001e22, k49 00000328 00001522, k48 00000320 00001510.
+  - Hardware proof: these are exactly the receipts of EXP2211 arms c / f (unset) and d / e (SSV=1).
+  - At the unset setting the offline compile equals the 3017 receipts of EXP3048 (verify EQUAL).
+- Other GM kernels (38 of the 82 compared change):
+  - k48 a8260e4297efffb3: 3 -> 2 stores, -1 instruction;
+  - k49 6cf11e8ab1db88bf: 9 -> 3 stores, -2 instructions;
+  - C0 = m164 806ee7b1bdb1944a: unchanged;
+  - large changes without a per-launch harness: 2308298b53aff18d 159 -> 113, ad199f974b58caf5 / e5ffd902fc968f7a 64 -> 23,
+    6b1bbe13e4d8b786 44 -> 25, fc87b2869726b186 44 -> 26, de951f8f520e6881 45 -> 28;
+  - 9aa3f9aaf71c9106 16 -> 4 stores but +24 halfregs and 64 fewer threads (448 -> 384): a possible loss.
+- k48 / k49 are NOT timed here (no prediction is registered for them; their change is 1-2 instructions per launch). Their
+  compile receipts are still checked in every arm, so the kit proves the switch is process-wide. The whole-frame effect of all 38 kernels, including the 9aa3f9aa occupancy, is decided by
+  the perf gate of the package that flips the default, not by this kit.
+
+WHY THIS HYPOTHESIS:
+1. EXP3051 (MT0 counts) + the two-term fit (b636f7f3f):
+   - the per-lane (per-workgroup) part is 0.65-0.86 of D at the timed classes;
+   - per-lane attribution (e5de0bbc0) puts that part in the guarded pre-loop sections run by SIMD group 0: 79 scalar shared
+     stores (Apple: 27 instructions carrying 76 words) plus the barriers the other groups wait at.
+2. The vectorizer removes 42 of those 79 stores (79 -> 37) with no other change to the program (loads, registers, threads equal).
+   No other single switch acts on the attributed part.
+3. EXP3048 (TRK49T) resolves per-launch differences of 0.006-0.2 ms with CIs of 0.0000-0.0075 ms; EXP2211's whole-frame test
+   could not resolve the predicted 0.7 %.
+
+REGISTERED PREDICTION (architect 2026-12-02, before any data): D = median(unset) - median(SSV=1), D > 0 = the vectorized shader
+is faster:
+- D_2 = 0.106 ms at pos 2;
+- D_3 = 0.056 ms at pos 3;
+- about 0.17 ms per frame;
+- exclusion 0.03 ms per frame.
+READING RULE (ssv_summary.py; on the K48_LAUNCH_CLASS lines of agx_k48_timing.py --per-launch, gpu/trav-gate 981c5dc7f):
+- Per class: D_p with the tool's 95 % bootstrap CI and its validity rules: >= 500 jobs per arm, no observed overflow, observer
+  coverage >= 99 %, off drift <= 0.02 ms, CI width <= 0.02 ms.
+  - Classes 2 / 3: AT_PREDICTION if the CI holds the prediction, ABOVE / BELOW otherwise.
+- D_frame = the sum of D_p over every class; bounds = [sum of CI lows, sum of CI highs] (conservative).
+- SSV_VERDICT:
+  - INVALID: any class INVALID, or class 2 / 3 absent;
+  - EXCLUDED: sum of highs < 0.03; tagged REGRESSION if < 0;
+  - CONFIRMED: sum of lows >= 0.03 and D_frame >= 0.119 ms (70 % of 0.17, the CODE_OWNS share rule);
+  - PARTIAL: sum of lows >= 0.03 and D_frame < 0.119 ms, i.e. a resolved gain smaller than predicted;
+  - INCONCLUSIVE: otherwise.
+- Consequence:
+  - CONFIRMED: the default flips in the next package; that package's own perf gate, whole frame, all kernels, still applies;
+  - PARTIAL: explicit KEEP / DROP line by the architect;
+  - EXCLUDED / INCONCLUSIVE: the default stays off.
+
+ARMS:
+- Gates first (admission): the traversal output gate of the VECTORIZED shader at pos 0-3 (nth 601-604, --launch-pos 0-3) with
+  the trav profile and launch dump, agx_trav_gate.py.
+  - The gate compares our pipeline (B) with a replaced pipeline (C) on the same restored input (A). SSV is one process-global
+    switch read once, so no process holds both our scalar and our vectorized form: no byte-exact comparison against our
+    scalar output exists in this harness.
+  - Inputs also differ between runs (pos 2 records 39716 in EXP3041 vs 39801 in EXP3051), so no cross-run byte comparison exists
+    either.
+  - The reference is therefore Apple m183 (traversal-transplant.agxr f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831).
+    Our scalar form passed against it in EXP3041 / EXP3048 / EXP3051 at pos 0-3 (PASS_FLOAT_OPSCALE, the same rule). Rule 3 of
+    the gate is byte-exact on the counters, flags, leaves and every byte outside the append ranges.
+  - A gate arm whose compile receipts are not the SSV=1 fingerprint is INVALID (the knob did not act).
+  - Timing runs only when ALL FOUR are PASS_*. A subset run never admits; no prior admits; K48_TIMING_ONLY / K48_PRIOR_GATES
+    stop the kit.
+- Timing: toff1, ton1, toff2, ton2 (TRK49T form), each a GM HD PERF arm with the traversal knobs (SPLIT_TAGS / SPLIT_AFTER /
+  LAUNCH_DUMP 7aa43c6c, TRAV_OBSERVE=1, GATE_PROFILE=trav).
+  - Every arm carries the all-zero SHADER_REPLACE naming an absent file, so the 3017 loader reads every knob and replaces
+    nothing.
+  - on = the same plus APPLE_AGX_SHARED_STORE_VECTORIZE=1; every window starts with the SSV word cleared, and the kit renders
+    only the exact word =1.
+  - Knob parity before the series: the rendered scripts differ only in the SSV line.
+  - Armcheck after every arm:
+    - setup 0x38;
+    - 0 replace receipts;
+    - the compile receipts are the registered fingerprint of the arm's setting: unset 0000045e 00001f5a, SSV=1 00000438 00001e22,
+      plus k49 / k48; the knob changed the compiled shader, 79 vs 37 stores by the offline record of the same fingerprint;
+    - launches = split replays.
+  - A Defender change repeats the arm once (<arm>b).
+- Timing call: agx_k48_timing.py --per-launch --tag 7aa43c6c --off toff1 toff2 --on ton1 ton2 --gap 0.17. The tool's own
+  CODE_OWNS / NOT_CODE word is printed against 0.17 and is not the verdict; ssv_summary.py is.
+FAILURE CRITERIA: a GPU reset / TDR / bugcheck, a lost guest, an armcheck or knob-parity stop (the series cannot enter a verdict),
+TempMax >= 94. A gate FAIL is a result: the vectorized shader is not equivalent, which is a compiler defect to fix before any
+flip. It is not a kit failure.
+RECOVERY: the kit's rollback (candidate removed, 3022 restaged); the bench's standard path for an unreachable guest.
+
+BENCH ADDENDUM (before the run):
+- Kit: KIT-SSV-981c5dc7f, SHA256SUMS 0c4e63a9 (55 OK), BEFORE-SSV d5442d02.
+  - Offline selftest SELFTEST_PASS. No missing path.
+  - Verified by the bench and the architect.
+- Package: AGX-TRK49-7711ad8e8-signed 30.0.3017.0, 8 OK.
+- Run: CAND_DIR=<package> k48-boot.sh 3055 3054 EXP3054-mt12 <this body>.
+- Previous guest: EXP3054-mt12. Its rollback left 3022 staged (GUARD_END ACCEPT package-30.0.3022.0); the kit's base path handles it.
+- First-run gate (new kit): the first step rc is watched. On an environment defect the bench stops and reports; the sealed kit is not patched.
+- Extra watch in every SSV=1 arm (architect: 38 of 82 GM shaders change). Reported even if the verdict tool passes:
+  - WER count;
+  - device removed;
+  - suite failures;
+  - the GM err= field / error log.
+- Reports (verbatim):
+  - four gate verdicts;
+  - armcheck per arm with the shader fingerprint;
+  - per-class lines;
+  - the SSV verdict line with D_frame and bounds;
+  - GUARD_END.
+- Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet. Wi-Fi: NOT RUN.
+- Monitoring: diskgate2 + diskwatch3 + defwatch/defjudge + v857gate.
+- Power: host-Mac port + hub charging input.
+- Evidence: .local/experiments/EXP3055-ssv/.
+- Launcher launch-kbd3055.sh sha256 da2f21e0cb9c725f (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 78f7402b1.
