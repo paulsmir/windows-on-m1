@@ -92468,3 +92468,40 @@ BENCH ADDENDUM (before the run):
 - Power: host-Mac port + hub charging input.
 - Evidence: .local/experiments/EXP3055-ssv/.
 - Launcher launch-kbd3055.sh sha256 da2f21e0cb9c725f (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 78f7402b1.
+
+EXP3055 ACTUAL 2026-12-02T18:11:46Z (refs EXP3055 BEFORE; chain3055.sh -> KIT-SSV-981c5dc7f k48-boot.sh 3055 3054 EXP3054-mt12; evidence .local/experiments/EXP3055-ssv/evidence):
+- Pre-launch:
+  - DISKGATE2 PASS (inside 10875, SSD 2892). Presence clear. Quiet at try 2.
+  - BASE_PREV bound FAIL: 3022 staged, not bound, after the MT12 rollback; DEVIATION path. 3017 staged; GUARD_STAGED ACCEPT pre/post.
+  - First-run gate passed (validity clean).
+- Steps: QGATE, settle, TOOL_SUITE PASS=119 FAIL=0, PERF_GATE PASS worst 47.489 (+1.03%). Every STEP_END clean (no bugcheck / GPU reset / TDR). Wi-Fi NOT RUN.
+- Gates (SSV=1), verbatim:
+  S0 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 2 leaves 238)
+  S1 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 1486 leaves 4015)
+  S2 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 39788 leaves 2099)
+  S3 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 4912 leaves 0)
+  - SSV stats fingerprint in all four gate arms: [00000438 00001e22]. Replace/gate receipts hr=0x0.
+  - SSV_GATE_FILES 55f07e30e7d21dbf6eb1a3a442f1bff07e983c2ed46fd819f1527fe27a234322. SSV_ADMIT timing (all four PASS_FLOAT_OPSCALE). SSV_KNOB_PARITY OK.
+- Defender during gate arm gS0: kit line "SSV_DEFENDER gS0 end sig=1.463.574.0 ... CHANGED/UNKNOWN (gate arm: recorded; does not void a gate PASS)". Bench defjudge:
+  18:11:20Z DEFJUDGE gm3055gS0 INVALID ref=1.463.572.0/1.1.26100.4 poll_change=1.463.574.0/1.1.26100.4 install_in_arm=[Installation Successful: Windows successfully installed the following update: Security Int]
+  - Defender bears on timing only. gS0 is an output gate, so its PASS stands by the kit rule. All four timing arms ran on an unchanged .574 (defjudge OK).
+- Armcheck (verbatim):
+  17:57:16Z SSV_ARMCHECK toff1 kind=off setup=0000003c replace=0 stats=[0000045e 00001f5a;] want=[0000045e 00001f5a;] k49=[0000032a 0000153a;] k48=[00000321 00001518;] split_replays_tag=22165 launches=22165
+  18:00:52Z SSV_ARMCHECK ton1 kind=on setup=0000003c replace=0 stats=[00000438 00001e22;] want=[00000438 00001e22;] k49=[00000328 00001522;] k48=[00000320 00001510;] split_replays_tag=21980 launches=21980
+  18:06:02Z SSV_ARMCHECK toff2 kind=off setup=0000003c replace=0 stats=[0000045e 00001f5a;] want=[0000045e 00001f5a;] k49=[0000032a 0000153a;] k48=[00000321 00001518;] split_replays_tag=21925 launches=21925
+  18:09:37Z SSV_ARMCHECK ton2 kind=on setup=0000003c replace=0 stats=[00000438 00001e22;] want=[00000438 00001e22;] k49=[00000328 00001522;] k48=[00000320 00001510;] split_replays_tag=22010 launches=22010
+- Fingerprints: off arms carry stats/k49/k48 = 0000045e 00001f5a / 0000032a 0000153a / 00000321 00001518; on arms carry 00000438 00001e22 / 00000328 00001522 / 00000320 00001510. The values reproduce exactly across both pairs, and the switch also recompiles k49 and k48.
+- Timing arms (fps_frames): toff1 51.683, ton1 51.838, toff2 51.704, ton2 51.748. All VALID, wer 0, err empty, va_match 1.0000, drops 0, overflow 0.
+- ssv-summary.txt (sha256 898c53783aa7998b573e559d8ca22936d7728d9d81c5f1a76284b4e89b3950ca):
+  SSV_CLASS pos 0 D 0.0004 CI [0.0004, 0.0005] (unregistered class)
+  SSV_CLASS pos 1 D 0.0009 CI [0.0006, 0.0012] (unregistered class)
+  SSV_CLASS pos 2 D 0.0116 CI [0.0085, 0.0150] predicted 0.106 -> BELOW
+  SSV_CLASS pos 3 D 0.0095 CI [0.0086, 0.0104] predicted 0.056 -> BELOW
+  SSV_CLASS pos 4 D 0.0000 CI [0.0000, 0.0000] (unregistered class)
+  SSV_FRAME D_frame 0.0224 ms bounds [0.0181, 0.0271] classes 5 predicted 0.17 exclusion 0.03 confirm 0.119
+  SSV_VERDICT EXCLUDED D_frame 0.0224 ms
+- SSV=1 side-effect watch (4 gate + 2 timing arms): wer 0, err= empty, no device removed, no TDR, no bugcheck. Suite 119/0 (baseline boot).
+- Health: V857GATE OK. DW_BREACH_LINES 0.
+- Rollback: 3017 removed; 3022 restaged; GUARD_END ACCEPT package-30.0.3022.0. GATE_BOOT_3055_DONE rc=0, CHAIN3055_END rc=0.
+- Verdict: confirmed (SSV_VERDICT EXCLUDED). SHARED_STORE_VECTORIZE=1 saves 0.0224 ms per frame, bounds [0.0181, 0.0271], against the registered 0.17 ms (exclusion 0.03). Both registered classes came in BELOW: pos2 0.0116 vs 0.106, pos3 0.0095 vs 0.056. No breakage outside the traversal was observed.
+- Next: lossless log compression (inside image 10875 MiB before this kit), then K48MUT4.
