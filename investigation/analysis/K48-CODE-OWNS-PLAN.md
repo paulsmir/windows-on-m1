@@ -302,3 +302,38 @@ Rules as registered in BEFORE-K48MUT4.txt:
   - So even if every staggered wait were a full exposure on the executed path, waits would explain at most
     18 x 417 ns x 8.2 = 0.062 ms, a third of k48's gap; 0.019 ms at the central 130 ns.
   - The serial model cannot own k48. It can at most contribute.
+
+## K48SW registration (2026-12-02, before any run): does a staggered wait cost a full latency?
+Kit KIT-K48SW-8729d2a8e (sealed: SHA256SUMS 1d55e2e89b19eb66214a10786b1b74e07a1723e675b36cecee852b136a151121; BEFORE-K48SW.txt
+98a8c0d23ec0adb14f4a9a1955fca69352bdb1bf93dc44dc25e964d67c4c4abb; SELFTEST_PASS).
+- Package 3016 (AGX-K48MUT-8729d2a8e-signed), the K48MUT4 form.
+
+Variant SW1 = Apple m208 plus our staggering at 15 region-3 sites (k48-SW1.agxr
+a7ce2f757f985b5c49f5a204d35b19f4dc13d8a6cb13ed626e4fef7f2ac35c84, build_k48_sw.py --verify; check_mutation2 CHECK PASS,
+inserted 15, patched 15, undeclared 0; 120 halfregs, 832 tier).
+- Why a slot change is needed: Apple puts each batch on slot 0 and waits once. Only 7 sites in m208 region 3 already have
+  loads pending on the other slot, so insertion alone cannot reproduce our form, in which a batch spreads over both slots and
+  the second slot is waited later.
+- Per site:
+  - the batch's last slot-0 load moves to slot 1 (field g only);
+  - 'wait 1' goes right before its first reader, after Apple's 'wait 0', with at least one instruction between: a zero-load
+    group that waits a load issued with the batch.
+- Legality: load, wait and reader lie in one straight-line run with no branch target in between, so every reader sees the
+  completed load.
+
+Concurrency: k48 runs 256-thread workgroups at 832 threads per core, i.e. 3 per core and 24 concurrent; 50196 threads gives
+8.2 waves.
+
+Prices (dT = SW median - pooled off median):
+- remainder model: <= 0.002 ms;
+- serial model: 15 x L x 8.2 = 0.008 (64 ns) / 0.016 (130 ns) / 0.051 ms (417 ns), with at most 15 sites on a path.
+
+Reading per arm (SW1, SW1R, the same blob): REMAINDER if the CI high < 0.004; SERIAL if the CI low >= 0.008; else INCONCLUSIVE.
+SPLIT if the arms disagree.
+
+Consequence:
+- SERIAL: raw exposed waits are the metric, and wait placement / load issue order (agx_insert_waits) is the target.
+- REMAINDER: the batch-wait metric stands.
+- Even full SERIAL at DRAM latency covers a third of 0.189 ms.
+- Traversal-loop mirror: not built yet. It needs the same slot move in m183's loop (+6 per trip) and is offered for the next
+  boot.
