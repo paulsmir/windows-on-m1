@@ -430,8 +430,28 @@ m208 cuts: all 6 verify OK.
 | K5 | 1fd6fc7451d3d889084f05694b56a3c181d5b467e92701f6a29cbb17543fe309 |
 | K6 | def5785f2cb4d068b8de41b33cf609eeb4a649a4de3a3c4dc61a6985e9ce87fb |
 
-Ours cuts: the same tool runs on the ours-relocated blob (build_ours_agxr.py). That waits for the fixture build in a host
-gap, and for the ours-relocated PASS_EXACT gate against the standing pipeline.
+Ours-relocated (host gap 2026-12-02, after EXP3059):
+- built with .local/ours-agxr/tools/build_ours_agxr.py, --verify OK, from the production compile of a8260e4297efffb3
+  (root views 1f,3, soft-fault loads, no APPLE_AGX_ switches);
+- k48-ours.agxr sha256 6eedf78927bc777c91b843dfc8a2e387301be5485f202d66b2c2e93ef8142a8b, loader receipt 00001598 e3203ffb;
+- layout: 12-instruction rodata stub (uniforms 50..61), then our 22-instruction preamble, then main at 256 (5272 bytes,
+  unchanged); 128 GPRs, 8 preamble GPRs, push 62.
+- Correction to the builder's verify: Mesa ends each function with its trap footer (0x0800 halfwords after stop,
+  agx_pack.c "Match the blob"). The check now strips that footer before requiring stop.
+- The hardware PASS_EXACT gate (ours-relocated vs the standing pipeline) is the first arm of the cut kit after the survival
+  arm.
+
+Ours cuts: all 6 points match the table (op, loads, depth), which also confirms that the relocated main is the standing
+listing. All verify OK.
+
+| cut | blob sha256 |
+|---|---|
+| K1 | 2f5777383d60d1eb364dbb10cb49c92f062d37df44df251ec21e15d5d2cc97e7 |
+| K2 | 0138f2e1f2b9a2894ca5df5cb951e019e960ed516424885ed6e6248164325822 |
+| K3 | de3d5383bb7277c3d8bb7764ca0b5e72c23e1edd7d56fa97776abed468e7cebb |
+| K4 | 9c85e58343ffa76b1b2e2799b9027e604e1b44ac9c5b50fd4c56300d24a52b67 |
+| K5 | 35d914e14ed90c90c97864d5ae0b33b8a177ffdbcc47e23c556713a23f6da8b4 |
+| K6 | f5eba9403fcd9716b8232894575d7c989c6f56ece2faa8baaaa6ceadbbe1e267 |
 
 ### Reading, registered before data
 Notation:
