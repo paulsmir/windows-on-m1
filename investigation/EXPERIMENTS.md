@@ -91574,3 +91574,71 @@ EXP3045 ACTUAL 2026-12-02T14:16:09Z (refs EXP3045 BEFORE; d1run.sh here on the E
 - A: AGX_D1_A legacy=1 open=0x00000000 create_device=0x00000000 create_context=0xc00000bb alloc_list=0 patch_list=0 cmdbuf=0; destroy_device=0x00000000.
 - Fetch hash-verified; outputs and exe deleted from the guest. TDRCOUNT 0/0.
 - VERDICT: PASS. Both variants were refused with STATUS_NOT_SUPPORTED after the restart, as in EXP3042. The isolation fix holds on 3022 across a cold boot. 3022 is STANDING by architect ruling (2026-12-02).
+
+EXP3046 HARDWARE BEFORE 2026-12-02T14:21:08Z:
+H1RD - TDR-H1 follow-up: ONE read-entry drill (reads only, no stop) on the diagnostic candidate 30.0.3023.0. Header-less body
+(the launcher writes the ledger header). Architect order 2026-11-28 after EXP3038 (H1 FAIL STOP_NOT_PROVEN) and the review of 36d048f17.
+
+WHAT: AppleAgx 30.0.3023.0 from gpu/rtkit-stop-wait db748b7bdb18cba854cd9f5f456b90258a57e503 = a7548c18a (3015 + D1a, the D1A
+candidate) + 66f794bc4 (RTKit orderly stop waits for the power ack through unrelated messages) + 6b8429ccb (echo syslog LOG and
+ioreport 0x8/0xc while waiting) + 36d048f17 (Wom1FwRestartDrill entry receipt, refusal before the first destructive step, READ_ENTRY
+drill operation) + ledger commits. Drill tool agx_fw_restart_drill.exe sha256
+452666f5d361639edd7046dfa8a9e84fa8ed4e266afda004c2d7f8f8c65bec2f, built on the builder (cl /O2 /W3 /MT, x64_arm64) from db748b7bd's
+drivers/apple-agx/windows/icd/agx_fw_restart_drill.c (sha256 0f403bad2697610b4db5c6dc7bce3c9eb96cbfe1a1ca84eccc543697bc937f64).
+Probe errq1 86c101b2b53b93c2ecd9393b728c1107ee623c874c20e29951964478082122eb for the smoke (C30A pixels, RRQ fnv f0188f81facdd45e).
+Variables: the candidate (staged over the base 2883, removed and the base restaged at the end) and the device value
+Wom1FwRestartDrillAllowed=1 (set on the staged devnode before the ordered end, read back; removed in the cleanup and read absent
+twice, receipts first). Standing m1n1 9bddd9aa, Mu 170a91b4 unchanged. No destructive drill: the drill tool runs once with
+"<out.txt> reads 2000 20" (ADMISSION_FW_RESTART_DRILL_READ_ENTRY). The KMD takes the runtime (worker idle), reads the entry state
+(register reads of CPU_CONTROL and the two mailbox control words; nothing written, nothing popped), publishes Wom1FwRestartDrill
+and gives the runtime back untouched.
+
+WHY THIS HYPOTHESIS: the reads step is safe and decides the next one -
+1. EXP3038: the warm stop failed inside the ASC stop (backend_stop 10, firmware cleanup_mask 0x4 = ASC_RUNNING, under one tick)
+   with no session result and no entry state recorded; the stop had already unpublished initdata and stopped the endpoints, so
+   the GPU was left half-stopped (DWM restarted). Nothing in the receipts says from which state it started.
+2. 36d048f17: READ_ENTRY never reaches AdmissionPlatformRuntimeRestartOwned (host model: no restart, no fault, ownership returned,
+   queued work dispatched); the only hardware access is three register reads the restart's own stop proof already performs.
+3. Before any further destructive drill the architect requires the entry reads: whether every precondition of the orderly stop
+   holds on an idle desktop of this build.
+
+EXPECTED (reads only, no stop): READS_VERDICT PASS with preconditions none, CPU_CONTROL readable with RUN (bit 4) set, boot_phase 4
+(Ready), stop_phase 0 (Idle), running 1, cpu_ready 1, crashed 0, line_listed 1 with isr_owns 1, ring_pending recorded (any value:
+messages there are the stop wait's to skip or echo since 66f794bc4); the tool prints FW_RESTART_DRILL_READS_DONE status 0x00000000;
+DWM PID unchanged across the step, no Display 4101 event, devnode OK 0, Wom1GpuReset restarts unchanged (no restart attempted); the
+smoke (C30A + RRQ in fresh processes) PASS before and after.
+PRECONDITION BITS (each set bit is the finding - a destructive drill would refuse there before touching anything):
+  rtkit_not_running   the session believes the ASC CPU is stopped: nothing to stop; the session state disagrees with a live GPU
+  boot_not_ready      the management boot is not Ready: AppleAgxRtkitSessionStop would clear RUN without the handshake (a forced
+                      stop), which the orderly drill refuses
+  stop_in_progress    StopPhase is not Idle: an earlier stop was left half-way (after a timeout); a new orderly stop cannot start
+  crashed             the RTKit crash latch is set: the firmware will not answer an orderly power-down
+  cpu_control_unread  CPU_CONTROL could not be read: the stop proof could not be made either
+  run_clear           RUN already reads 0 on a working GPU: the register path (or a trap under the HV) does not show the CPU state
+  no_isr              the mailbox line is listed but the ISR does not own the runtime: the stop wait could not see replies
+FINDING is reported, not a failure of the step: H1R_VERDICT FINDING with the bits; the architect decides the next step.
+FAIL (stop): any side effect - DWM PID change, a Display 4101 event, the devnode not OK 0, a restart attempted, a refused or non
+read-entry record, a tool status other than 0 - or a smoke failure, a bugcheck, an unreachable guest.
+STOP: validity, IRQ start gate, quiet gate, baseline smoke not PASS, a GPU application running before the reads, READS_VERDICT FAIL,
+smoke after the reads not PASS, BUGCHECK lines.
+RECOVERY: receipts read first; switch removed and read absent twice; candidate removed and the base 2883 restaged (binds at the next
+standing boot). An unreachable guest: the bench's standard path (HV watchdog -> proxy -> recover.sh AT_PROXY, dump first); the switch
+removal is then owed on the first reachable guest.
+PACKAGE: .local/experiments/AGX-H1RD-db748b7bd-signed - SHA256SUMS 6393150d788317c38585f8714305825e612587670aeef5b0c3a33e34d5e98989;
+AppleAgxRenderAdmission.sys 7df9346655fc9e96bb6d2b5a60fc1c157242122ff92fc6729550c5c875875c2d; UMD arm64 16f99539...; Umd32 X86B590
+a4d03966...; INF DriverVer 30.0.3023.0; kmd-build-receipt SourceCommit db748b7bd, PackageBuild 3023; builder H1R_3023_PACKAGE_BUILD_PASS,
+H1R_FINAL_PACKAGE_PASS, versions coherent, source integrity PASS 1010 files, STACK_FRAMES PASS, X64 gates PASS; builder-listed
+hashes equal the fetched files; agx_diag_absent DIAG_CHECK PASS (no diagnostic feature); the KMD carries the Wom1FwRestartDrill name.
+KIT: .local/experiments/KIT-H1RD-db748b7bd (from KIT-TDRH1R-e783c48bb: steps validity / qgate / baseline / reads / smoke, the drill
+loop replaced by one reads step with h1r_reads_verdict.py; candidate staging and rollback from KIT-D1A-a7548c18a's boot script;
+self-test: import closure, stubbed dry run of every step, the drill tool's argv contract, reads verdict cases, smoke on real lines).
+
+BENCH ADDENDUM (before the run):
+- Package AGX-H1RD-db748b7bd-signed 30.0.3023.0 SHA256SUMS 6393150d (9 OK); kit KIT-H1RD-db748b7bd SHA256SUMS e80f17f5 (41 OK); BEFORE-H1RD cea770a0. All verified by bench and architect. Drill tool tool/agx_fw_restart_drill.exe 452666f5. kitargscan: 0 hits.
+- Run: CAND_DIR=<package> tdrh1-boot.sh 3046 3044 EXP3044-std <this body>.
+- Previous guest: EXP3044-std (3022 restart confirmation PASS; its rollback leaves 2883 staged on Problem 28). STANDING.json stays at 2883 until H1RD, TRK49T and K48MUT3R have run (architect, option a); tdrh1-boot.sh:98 requires STANDING accepted_gpu_package = 2883.
+- Condition (architect): runs after the D1A acceptance (EXP3042 PASS, confirmed EXP3044/3045).
+- Watched live: the reads run must not disturb the desktop at all. Any visible disturbance is a FAIL. The decoded Wom1FwRestartDrill receipt goes to the architect verbatim whatever the verdict.
+- Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet. Wi-Fi: NOT RUN (new router, profile absent).
+- Disk: diskgate2; diskwatch3. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3046-h1rd/.
+- Launcher launch-kbd3046.sh sha256 2a4b21652db229dc (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b896107d0.
