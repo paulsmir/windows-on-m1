@@ -91525,3 +91525,24 @@ Disk: diskgate2 PASS (inside 18869, SSD 2949). Power: host-Mac port + hub chargi
 EXP3045 HARDWARE BEFORE 2026-12-02T14:07:42Z:
 D1 regression check on the D1A restart-confirmation guest (EXP3044, 30.0.3022.0 bound), architect ruling 2026-12-02. Probe v2 PROBE-D1-a59528bc1 exe 4dfca66b, BEFORE-D1 0c775a78; runner run-d1tool.sh / d1toolrun.ps1 6d6da84f / arm-d1toolrun.ps1 188fea4f (argv = the variant word only, proven EXP3033). Order B then A, each exactly once; runs only after CONF_VERDICT PASS.
 EXPECTED: both AGX_D1_<v> lines read create_device=0x00000000 create_context=0xc00000bb (refused, STATUS_NOT_SUPPORTED), as in EXP3042. FAIL: either create_context=0x00000000 (regression). INCONCLUSIVE: usage / missing line / adapter line not agx=1 (reported with raw files). Exe and outputs deleted from the guest after a hash-verified fetch. Evidence .local/experiments/EXP3045-d1/.
+
+EXP3044 HARDWARE BEFORE 2026-12-02T14:09:44Z:
+D1A restart confirmation: 30.0.3022.0 (3015 + D1a, EXP3042 GATE_PASS) bound from a cold standing boot, plus the D1 regression check (architect ruling 2026-12-02)
+
+WHAT: conf3022.sh (from conf3015.sh, the EXP3031 path). It runs on the EXP3043 standing guest (2883 bound) in this order:
+- Removal in the bench order.
+- need28.
+- Stage 3022 through KIT-D1A's gstage/base_render with the EXP3042 cand-sheet (8 files) and the base switches read back.
+- Guard experiment against cand-EXP3044.json (EXP3042's 8 files, experiment_id EXP3044).
+- Ordered end of EXP3043.
+- Standing-pair boot with launcher guard pre/post on that record.
+CHECKS (PASS = all):
+- APPL0002 OK, CM_PROB_NONE, drv 30.0.3022.0.
+- Suite e2459 119/0.
+- TACM_CHECK APPLIED.
+- DWM dump count unchanged.
+- HV totals and TDR recorded.
+THEN, only on PASS, the D1 regression check as its own experiment EXP3045 (d1run.sh here, run-d1tool.sh): "B" then "A", each exactly once. Both must read create_context=0xc00000bb; either created = regression.
+AFTER: remove 3022, need28, restage 2883, guard standing against STANDING.json (still 2883 at launch). The guest is left up. The architect rules the STANDING switch to 3022 on PASS.
+Pre-kit: presence clear; quiet (AppX, TiWorker / TrustedInstaller servicing, MoUsoCoreWorker) up to 15 min. Wi-Fi: NOT RUN (new router, profile absent). Power: host-Mac port + hub charging input. Disk: diskgate2. Evidence: .local/experiments/EXP3044-std/ and EXP3045-d1/.
+- Launcher launch-kbd3044.sh sha256 ed04456177624f46 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b3684c2be.
