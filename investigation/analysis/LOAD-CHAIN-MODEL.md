@@ -174,3 +174,17 @@ model has no per-position term; the verdict tool reads each class against the sa
 - MT3 (CB reads indexed from threadgroup memory) and MT4 (bounds-check form) are not registered: their sites are not mapped yet.
 - Measured base for the comparison: the MT0 trip counts convert these per-trip ratios into per-executed-unit prices; the
   ratios themselves need no trip count.
+
+## Test 2: k49 (EXP3048 TRK49T, validated; architect 2026-12-02). Recorded against the rule written before data
+Measured (M, verbatim): K48_LAUNCH_CLASS pos 0 off 0.2617 on 0.1759 D 0.0858 CI [0.0854, 0.0862]; K48_LAUNCH_VERDICT MIXED
+D_frame 0.0858 ms code_share 0.546 (gap 0.157). Armcheck passed in all four arms, va_match 1.0000, drops 0, overflow 0.
+Registered (section "Predictions", before data): offset reading D ~ +0.075 ms; depth-sum reading D ~ -0.03 ms; rule "a measured D
+near +0.07 means the offset count is the causal quantity; near 0 or negative means it is the depth sum". No numeric tolerance
+was registered.
+- By that rule: D = +0.0858 is "near +0.07", not "near 0 or negative". The depth-sum reading's prediction (-0.03) is REJECTED
+  (opposite sign, CI 0.0854-0.0862). The offset reading's direction and order HELD; its value (0.075) lies outside the
+  measured CI (measured 14 % higher). With no tolerance written, "held within tolerance" is not claimed.
+- Registered caveat, also before data (Correction section above): the offset count is a form, not extra work in k48, and k49's
+  offset reading "is weakened the same way". This result does not lift that caveat; it rejects the depth-sum reading for k49.
+- The configured gap 0.157 is not a like-for-like figure (see K48-CODE-OWNS-PLAN.md, measured code-owned gap): code_share
+  0.546 and the "MIXED residual 0.071 ms" are not findings.

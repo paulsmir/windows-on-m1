@@ -240,5 +240,25 @@ Source: upstream Mesa 9aa1215 at `.local/reference/mesa/src/asahi/compiler`. Our
   - traversal: 0.3185 ms per frame over 5 launches (EXP3048, code_share 1.027);
   - total 0.508 ms = 36 % of the 1.43 ms.
 - Not yet measured: k49 (configured gap 0.157 ms, TRK49T k49 arms running); C0 = m164 (about 0.23 ms, no transplant yet).
+
+### Update 2026-12-02 (EXP3048 complete: traversal, k49, H1)
+| kernel | transplant D ms per frame | experiment | verdict as printed |
+|---|---|---|---|
+| k48 97efffb3 | 0.189 | EXP3022 | CODE_OWNS (share 0.906 of 0.209) |
+| traversal 7aa43c6c (5 launches) | 0.3185 | EXP3048 | CODE_OWNS (share 1.027 of 0.31) |
+| k49 6cf11e8a | 0.0858 (CI 0.0854-0.0862) | EXP3048 | MIXED (share 0.546 of 0.157) |
+| total | 0.5933 = 41.5 % of 1.43 | | |
+- The k49 "MIXED" is an artefact of its gap, not a finding. 0.157 is not like-for-like with the transplant arms:
+  - it came from macOS per-dispatch rows set against one of our jobs (R11, 2026-11-10);
+  - GPU_CURRENT_STATE.md 2026-11-10T04:30:46Z withdrew it as a piece-mapping error: our job held five dispatches (d49-d53);
+  - Apple's per-dispatch rows carry a fixed cost of 0.014-0.016 ms each;
+  - the corrected piece excess is 0.045-0.09 ms.
+  - The transplant D 0.0858 lies inside that corrected range. The residual 0.157 - 0.0858 = 0.071 ms therefore has no
+    like-for-like reference. A like-for-like k49 gap would be ours minus Apple in the same split job on our machine.
+    That gap is the transplant D itself; nothing is left over.
+- H1 (preamble frequency, EXP3048): dT 0.0004 ms, CI [-0.0007, 0.0017], class NONE.
+  - Registered rule (KIT-TRK49 BEFORE, item 3): dT < 0.005 ms = preamble once per dispatch, the expected outcome. HELD.
+  - So no part of the k48 residual 0.073 ms comes from preamble placement or frequency. 16 extra preamble loads cost
+    < 0.002 ms per dispatch. The residual sits in the main program's per-thread work.
 - The earlier static bound "codegen <= ~0.45 ms for the whole excess" (K48W-TWO-BRANCH-PLAN.md) is exceeded by two kernels alone. It was an undercount, as that note's own correction suspected.
 - Ceiling: the compiler can recover at most the code-owned sum on our DXIL. Today that is >= 0.508 ms measured, plus whatever k49 and C0 show.
