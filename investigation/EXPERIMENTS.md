@@ -91661,3 +91661,17 @@ EXP3046 ACTUAL 2026-12-02T14:25:56Z (refs EXP3046 BEFORE; H1RD reads-only drill,
 - Kit-text note: the start banner prints the inherited TDRH1 text ("accepted 2883 bound; 3 drill cycles"). The run itself staged 3023 and did one reads run.
 - VERDICT: PASS.
 - Next: switch STANDING.json to 3022 (rollback 2883), stage 3022 as the base, and run one standing boot to show the standing-mode guard ACCEPTs 3022.
+
+EXP3047 HARDWARE BEFORE 2026-12-02T14:28:58Z:
+First plain standing boot on 30.0.3022.0 after the STANDING.json switch (architect ruling 2026-12-02: 3022 standing since 14:45Z, rollback 2883; switch after H1RD)
+
+WHAT: stdboot3022.sh 3047 3046 EXP3046-h1rd --switch. The steps:
+- restage3022.sh (new; dry-run shown below) backs up STANDING.json and sets accepted_gpu_package = 30.0.3022.0. The files are the EXP3042 cand-sheet, 8 entries; switches and valid pairs are unchanged. previous_accepted_gpu_package becomes 30.0.2883.0 (role: rollback).
+- On the running EXP3046 guest it then removes the staged 2883 (bench order), runs need28, and stages 3022 from AGX-D1A-a7548c18a-signed with the base switches.
+- Guard standing pre against the new STANDING.json.
+- Ordered end of EXP3046, then the standing-pair boot.
+DRY-RUN before launch (copy of STANDING.json): the switched record gives AGX_GUARD ACCEPT on the EXP3044 3022 staged read and REFUSE on the EXP3046 2883 staged read.
+CHECKS: launcher guard standing pre and post ACCEPT package-30.0.3022.0; APPL0002 OK, CM_PROB_NONE, drv 30.0.3022.0; HV totals.
+AFTER: guest left up with 3022 bound. From now on every plain standing boot restages 3022 first (stdboot3022.sh). Kits that pin 2883 (TRK49T, K48MUT3R, C2PE) read only standing_pair from STANDING.json and keep their own base records.
+Wi-Fi: NOT RUN (new router, profile absent). Power: host-Mac port + hub charging input. Disk: diskgate2. Evidence: .local/experiments/EXP3047-std/.
+- Launcher launch-kbd3047.sh sha256 77fd0a262f22413b (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8ea95fc4a.
