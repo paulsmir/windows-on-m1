@@ -92218,3 +92218,77 @@ EXP3053 ACTUAL 2026-12-02T16:40:36Z (refs EXP3053 BEFORE, written by KIT-H1RWT a
   - Reported to the architect; the kit fix is for its next seal.
 - Verdict: confirmed by direct evidence. Cold standing boot on standing m1n1 9bddd9aa + Mu 170a91b4 with 3022 bound OK, after the EXP3052 failed warm restart. The kit's NOT_PROVEN is recorded as a kit read-back defect, not a bench state.
 - Next: MT12 (EXP3054) after the architect's word on EXP3053.
+
+EXP3054 HARDWARE BEFORE 2026-12-02T16:43:15Z:
+MT12 - traversal mutation series MT1 / MT2: Apple m183 with one of our load forms at a time, timed per launch class against
+Apple's own m183 (architect order 2026-12-02). Written before any run. Kit from KIT-MT0-e1b4e9c6c (steps 1-6 as TRK49T:
+validity, quiet gate, settle, suite, perf gate); package 30.0.3017.0 = AGX-TRK49-7711ad8e8-signed (TRK49 diagnostic build: gate
+profile trav, launch dump, split-after, observer); base / rollback STANDING 30.0.3022.0. Guest address from bench-net.conf.
+
+BLOBS (Apple bytes, .local only; .local/traversal-transplant/tools/build_traversal_mt.py 624d173b..., --verify):
+- base traversal-transplant.agxr f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831 (Apple m183, EXP3041 / EXP3048);
+- MT1 traversal-MT1.agxr 02e7629e2ddf15e4a3bc1d897f1c6dbab4779dfdedc18ab30380b9fedeb7c899: Apple's xyz loads at main-only
+  0x1608 / 0x1610 (oracle 0x1708 / 0x1710) split into three single-word loads each, our form (word 0 keeps the index, words 1-2
+  through 'iadd r51, k, rI, lsl 2'); loop 22 loads, 61 words, depth sum 40;
+- MT2 traversal-MT2.agxr 525edc6975767b85c59622ec439b101cdba130fc0c16ae6fde4ce5888cb59659: 'iadd r51, rI, 0' before each of 11
+  register-index loads with a load-derived index, the load indexed by r51; loop 18 loads, 61 words, depth sum 39.
+Both: independent checker CHECK PASS (0 undeclared), ABI_EQUALITY PASS 26 rows, 104 halfregs (1024-thread tier, as base).
+Addresses: the registration uses the oracle numbering, the builder the main-only numbering (dated note 4b9f368e0; same
+instructions, checked text and bytes).
+
+WHY THIS HYPOTHESIS:
+1. EXP3048 (TRK49T): the traversal gap scales with the work per launch (D/off 0.19-0.30 at every non-empty class), and the
+   absolute per-dispatch price failed; the loop's static ratios are the remaining predictor (LOAD-CHAIN-MODEL.md Test 1).
+2. After the 2026-12-02 correction (Apple's loop has 18 loads, not 17) the load-count ratio 21/18 = 1.167 lies below every
+   measured off/on, while the chain-sum ratio 39/28 = 1.39 still fits pos 3 and pos 0: the two readings make different
+   predictions for a variant that adds loads without depth (MT1-like) and one that adds depth without loads (MT2).
+3. The forms map (agx_load_chain.py forms) shows exactly these two differences in our loop: 9 single-word loads (Apple 0) and
+   Apple's base-pair + immediate form (ours 0); MT1 and MT2 put our form, one at a time, into Apple's binary.
+
+REGISTERED PRICES (LOAD-CHAIN-MODEL.md 9701f7b67, before any build; mt-prices.json carries them; ratio = variant / Apple base,
+the same pair at pos 2 and pos 3):
+- MT1: load-count 1.2222, depth 1.4286;   MT2: load-count 1.0000, depth 1.3929.
+READING RULE (architect, registered): per variant and class, the ratio's 95 % bootstrap CI (agx_k48_timing.py --per-launch
+--variant --prices, gpu/trav-gate 981c5dc7f): LOAD_COUNT if it holds the load-count price and not the depth one, DEPTH in the
+mirror case, TIED if both, MIXED if between and neither, NEITHER if outside both; INVALID on < 500 jobs, an overflow, observer
+coverage < 99 %, base drift > 0.02 ms or a time CI wider than 0.02 ms. MT12_VARIANT CONSISTENT <reading> when pos 2 and pos 3
+agree, else SPLIT. Expected discriminator: MT2 near 1.00 = load count owns the traversal gap; near 1.39 = depth owns it.
+
+ARMS:
+- Gates first (admission): per variant the traversal output gate at pos 2 (nth 603) and pos 3 (nth 604) with the trav profile and
+  launch dump, agx_trav_gate.py (byte-exact / PASS_FLOAT_OPSCALE). A variant enters timing only when both are PASS_*; any other
+  word excludes it (logged MT12_ADMIT ... EXCLUDED). No admission from a prior; K48_TIMING_ONLY / K48_PRIOR_GATES stop the kit.
+- Timing: tb1 (base), tmt1, tmt2 (the admitted variants), tb2 (base), each a GM HD PERF arm with the traversal knobs
+  (SPLIT_TAGS / SPLIT_AFTER / LAUNCH_DUMP 7aa43c6c, TRAV_OBSERVE=1, GATE_PROFILE=trav); knob parity (rendered scripts differ only
+  in SHADER_REPLACE) before the series; armcheck after every arm (setup 0x38, the loader receipt equals the arm's blob
+  fingerprint: base 00001ce0 a37fc72b, MT1 00001d20 c93eeb8f, MT2 00001d38 fca5ee93; launches = split replays). A Defender change
+  repeats the arm once (<arm>b).
+- Summary: mt12_summary.py. With MT0's counts (MT0_SUMMARY=<EXP3051 mt0-summary.txt>) it also prints the price per executed unit
+  (dT / (units added per trip x lane_trips)), marked DERIVED, never a verdict input.
+FAILURE CRITERIA: a GPU reset / TDR / bugcheck, a lost guest, an armcheck or knob-parity stop (the series cannot enter a verdict),
+TempMax >= 94. A gate FAIL is a result (the variant is not equivalent), not a kit failure.
+RECOVERY: the kit's rollback (candidate removed, 3022 restaged); the bench's standard path for an unreachable guest.
+
+BENCH ADDENDUM (before the run):
+- Kit: KIT-MT12-981c5dc7f, SHA256SUMS 8c30db1e (57 OK), BEFORE-MT12 2132d648.
+  - Offline selftest: SELFTEST_PASS (guest calls stubbed).
+  - Path scan: nothing missing. Verified by the bench and the architect.
+- Package: AGX-TRK49-7711ad8e8-signed 30.0.3017.0, 8 OK.
+- Input: MT0_SUMMARY = EXP3051-mt0/evidence/gate/mt0-summary.txt, sha256 0264fadce70a23013e4c22be3af39e4e64940eee5383553724f8adbfc6ebc45f. The chain holds if the hash differs.
+- Run: CAND_DIR=<package> MT0_SUMMARY=<file> k48-boot.sh 3054 3053 EXP3053-std <this body>. K48_TIMING_ONLY and K48_PRIOR_GATES are unset (no prior admitted; by design either one stops the kit).
+- Previous guest: EXP3053-std, the cold standing boot after the EXP3052 H1RWT failed warm restart.
+  - Standing m1n1 9bddd9aa, 3022 bound OK (launcher guard ACCEPT pre/post, PAIR line).
+  - Its kit guard printed STANDING_BOOT_NOT_PROVEN. That line is a read-back false negative (see EXP3053 ACTUAL). Architect ruling 2026-12-02: EXP3053 accepted as a proven cold standing boot, no re-run (independently checked: full standing hash once, no 91cbc47e, PAIR line, image file hashes to 9bddd9aa).
+- First-run gate (new kit): the bench watches the first step rc. On an environment defect it stops and reports; the sealed kit is not patched.
+- Reported verbatim:
+  - the four gate verdicts;
+  - per-class variant lines with ratio, CI and reading;
+  - the mt12 summary lines, including the DERIVED price lines;
+  - the armcheck result per arm;
+  - GUARD_END.
+- Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet.
+- Wi-Fi: NOT RUN.
+- Watchers: diskgate2 + diskwatch3 + defwatch/defjudge + v857gate.
+- Power: host-Mac port + hub charging input.
+- Evidence: .local/experiments/EXP3054-mt12/.
+- Launcher launch-kbd3054.sh sha256 1a9207dc557cfb98 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fa6901405.
