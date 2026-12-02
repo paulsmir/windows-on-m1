@@ -338,3 +338,73 @@ class IsolatedRun(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/agx_trav_gate.py"), "/nonexistent.bin"],
                            capture_output=True, text=True)
         self.assertIn("TRAV_GATE_VERDICT INCONCLUSIVE", r.stdout, r.stderr)
+
+
+CB0 = [8, 6, 0, 4, 40, 0]           # cb5 = 0: the MT0 traversal blob's counters are the absolute words 16 / 17
+MT0 = {"trips": 16, "entries": 17}
+
+
+class Mt0Instrument(unittest.TestCase):
+    """MT0 (architect 2026-12-02): the instrumented arm's gate masks only the declared counter words; every other word
+    keeps the full rule (so a PASS proves the instrument did not change the kernel's outputs, a FAIL = instrument wrong);
+    counts = C - A per word; B (ours) must not touch them; trips >= entries > 0; a count >= 2^31 is refused (wrap guard);
+    the blob's immediate indexes need cb5 = 0. The free-word proof on an uninstrumented file needs A == B == C there."""
+
+    def run_mt0(self, cb=CB0, trips=1234, entries=100, b_mut=None, c_mut=None, instrument=MT0, free=None):
+        recs, leaves = sample()
+        a, b = views(cb, recs, leaves)
+        _, c = views(cb, recs, leaves)
+        for name, n in (("trips", trips), ("entries", entries)):
+            w = cb[5] + MT0[name]
+            if n is not None:
+                struct.pack_into("<I", c[6], 4 * w, (struct.unpack_from("<I", a[6], 4 * w)[0] + n) & 0xFFFFFFFF)
+        if b_mut:
+            b_mut(b)
+        if c_mut:
+            c_mut(c)
+        d = pathlib.Path(tempfile.mkdtemp())
+        write_file(d / "g.bin", cb, a, b, c)
+        (d / "umd.log").write_text(dump_text(cb))
+        o = io.StringIO()
+        v = t.verdict(str(d / "g.bin"), str(d / "umd.log"), 4, out=o, instrument_words=instrument, free=free)
+        return v, o.getvalue()
+
+    def test_counts_read_and_only_declared_words_masked(self):
+        v, out = self.run_mt0()
+        self.assertTrue(v.startswith("PASS"), out)
+        self.assertIn("TRAV_GATE_INSTRUMENT trips 1234 (word 16) entries 100 (word 17) limit 2147483648 width 32", out)
+        self.assertIn("TRAV_GATE_LOOP lanes 100 lane_trips 1234 mean_trips_per_lane 12.3400", out)
+        v, out = self.run_mt0(instrument=None)          # the same file without the declaration: the counters differ
+        self.assertEqual(v, "FAIL", out)
+
+    def test_counter_wraps_modulo_word(self):
+        v, out = self.run_mt0(trips=(1 << 32) - 5 + 1300, entries=100)   # C - A wraps inside 32 bits: count 1295
+        self.assertIn("trips 1295", out)
+
+    def test_other_word_changed_by_instrument_fails(self):
+        v, out = self.run_mt0(c_mut=lambda c: struct.pack_into("<I", c[6], 4 * 18, 7))
+        self.assertEqual(v, "FAIL", out)
+
+    def test_ours_touching_a_counter_word_is_instrument_wrong(self):
+        v, out = self.run_mt0(b_mut=lambda b: struct.pack_into("<I", b[6], 4 * 16, 1))
+        self.assertEqual(v, "INSTRUMENT_WRONG", out)
+
+    def test_wrap_guard_and_consistency(self):
+        self.assertEqual(self.run_mt0(trips=1 << 31)[0], "INVALID")
+        v, out = self.run_mt0(trips=50, entries=100)
+        self.assertEqual(v, "INVALID")
+        self.assertIn("trips 50 < entries 100", out)
+        self.assertIn("no lane entered", self.run_mt0(trips=0, entries=0)[1])
+
+    def test_nonzero_cb5_is_invalid(self):
+        v, out = self.run_mt0(cb=CB)
+        self.assertEqual(v, "INVALID")
+        self.assertIn("cb5 must be 0", out)
+
+    def test_free_word_proof(self):
+        v, out = self.run_mt0(trips=None, entries=None, instrument=None, free=[16, 17])
+        self.assertIn("TRAV_GATE_FREE_WORDS PASS", out)
+        self.assertTrue(v.startswith("PASS"), out)
+        v, out = self.run_mt0(trips=3, entries=None, instrument=None, free=[16, 17])
+        self.assertEqual(v, "FAIL")
+        self.assertIn("free-word proof", out)

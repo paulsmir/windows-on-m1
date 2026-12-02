@@ -97,7 +97,70 @@ class View:
         return struct.unpack("<I", w)[0] if w is not None else None
 
 
-def verdict(path, params_slot=1, out=sys.stdout):
+M32 = 0xFFFFFFFF
+INSTRUMENT_LIMIT = 1 << 31   # a 32-bit counter readout at or above 2^31 is refused (wrap guard, MT0)
+
+
+def free_words(view, words, out, prefix):
+    """Free-word proof on an UNINSTRUMENTED gate file: every declared word captured and equal before, after ours and
+    after the transplant (neither kernel writes it). Returns None (proved) or the reason."""
+    for w in words:
+        v = [view.word(k, w) for k in range(3)]
+        if None in v:
+            why = f"word {w} not captured"
+        elif not v[0] == v[1] == v[2]:
+            why = f"word {w} changed: {v}"
+        else:
+            continue
+        print(f"{prefix}_FREE_WORDS FAIL ({why})", file=out)
+        return why
+    print(f"{prefix}_FREE_WORDS PASS words {list(words)} equal in A, B and C", file=out)
+    return None
+
+
+def instrument(view, words, out, prefix):
+    """MT0 instrument readout (instrumented arm only; the timing tool refuses that arm for D).
+    words = {name: word index in this view}. Rules: every declared word captured; B == A there (our kernel never
+    writes it, else the slot map is wrong: INSTRUMENT_WRONG); count = (C - A) mod 2^32; a count >= 2^31 is refused
+    (INVALID, wrap guard). Then C's declared words are set to B's, so every gate rule after this runs on all words
+    except the declared ones (gate FAIL then = the instrument changed the kernel's behaviour).
+    Returns (None, counts) or (state, reason) with state INVALID / INSTRUMENT_WRONG."""
+    vals = {}
+    for n, w in words.items():
+        v = [view.word(k, w) for k in range(3)]
+        if None in v:
+            return "INVALID", f"instrument word {n} ({w}) not captured"
+        if v[0] != v[1]:
+            return "INSTRUMENT_WRONG", f"our run changed instrument word {n} ({w}): {v[0]} -> {v[1]}"
+        vals[n] = v
+    counts = {n: (v[2] - v[0]) & M32 for n, v in vals.items()}
+    print(f"{prefix}_INSTRUMENT " + " ".join(f"{n} {c} (word {words[n]})" for n, c in counts.items())
+          + f" limit {INSTRUMENT_LIMIT} width 32", file=out)
+    big = [n for n, c in counts.items() if c >= INSTRUMENT_LIMIT]
+    if big:
+        return "INVALID", f"count at or above 2^31 (wrap guard): {big}"
+    for w in words.values():
+        for base, d in view.win:
+            lo = 4 * w - base
+            if 0 <= lo and lo + 4 <= len(d[2]):
+                d[2] = d[2][:lo] + d[1][lo:lo + 4] + d[2][lo + 4:]
+    return None, counts
+
+
+def loop_counts(counts, out, prefix):
+    """trips / entries consistency: every lane that enters runs the loop head at least once, so trips >= entries > 0."""
+    t, e = counts["trips"], counts["entries"]
+    if e == 0:
+        return "no lane entered the loop"
+    if t < e:
+        return f"trips {t} < entries {e} (wrap or a wrong counter)"
+    print(f"{prefix}_LOOP lanes {e} lane_trips {t} mean_trips_per_lane {t / e:.4f}", file=out)
+    return None
+
+
+def verdict(path, params_slot=1, out=sys.stdout, instrument_words=None, free=None):
+    """instrument_words: MT0 arm, word offsets from cb[12] in the counter UAV ({'trips': 16, 'entries': 17});
+    free: word offsets from cb[12] for the free-word proof on an uninstrumented file."""
     try:
         tag, regions = load(path)
     except ValueError as e:
@@ -139,6 +202,17 @@ def verdict(path, params_slot=1, out=sys.stdout):
         print(f"K48_GATE_VERDICT INCONCLUSIVE (counter UAV not found: {counter}; exact {exact})", file=out)
         return "INCONCLUSIVE"
     cs = counter[0]
+    if free:
+        if free_words(uavs[cs], [cb[12] + w for w in free], out, "K48_GATE"):
+            print("K48_GATE_VERDICT FAIL (free-word proof)", file=out)
+            return "FAIL"
+    if instrument_words:
+        st, res = instrument(uavs[cs], {n: cb[12] + w for n, w in instrument_words.items()}, out, "K48_GATE")
+        why = res if st else loop_counts(res, out, "K48_GATE")
+        if st or why:
+            print(f"K48_GATE_VERDICT {st or 'INVALID'} ({why})", file=out)
+            return st or "INVALID"
+        exact = all(d[1] == d[2] for v in uavs.values() for _, d in v.win)
     c0, c1, c1s = (uavs[cs].word(k, ctr_word) for k in range(3))
     items = c1 - c0
     print(f"K48_GATE_ITEMS slot {cs} before {c0} ours {c1} transplant {c1s} capacity {cb[0]}", file=out)
@@ -281,8 +355,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("file")
     ap.add_argument("--params-slot", type=int, default=1)
+    ap.add_argument("--instrument", metavar="TRIPS,ENTRIES",
+                    help="MT0 arm: word offsets from cb[12] of the trip / entry counters (MT0-k48: 16,17)")
+    ap.add_argument("--free-words", metavar="W,W", help="uninstrumented file: prove these cb[12]-relative words untouched")
     a = ap.parse_args(argv)
-    return 0 if verdict(a.file, a.params_slot).startswith("PASS") else 1
+    iw = dict(zip(("trips", "entries"), map(int, a.instrument.split(",")))) if a.instrument else None
+    fw = [int(x) for x in a.free_words.split(",")] if a.free_words else None
+    return 0 if verdict(a.file, a.params_slot, instrument_words=iw, free=fw).startswith("PASS") else 1
 
 
 if __name__ == "__main__":
