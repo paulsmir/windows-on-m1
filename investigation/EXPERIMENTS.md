@@ -91504,3 +91504,20 @@ EXP3042 ACTUAL 2026-12-02T13:58:49Z (refs EXP3042 BEFORE; D1A 30.0.3022.0 accept
 - DEFJUDGE OK on all 7 arms (1.463.503.0 / 1.1.26100.4). V857GATE OK. diskwatch3 DW_BREACH_LINES 0 (DISK_END ssd 2946, inside 18863).
 - Rollback: 3022 removed, 2883 restaged on Problem 28, GUARD_END ACCEPT. GATE_BOOT_3042_DONE rc=0.
 - VERDICT (architect 2026-12-02): PASS. 30.0.3022.0 (3015 + D1a) is the standing candidate, supersedes 3015 and closes the reachable isolation defect. Next: its restart confirmation (D1 B then A as the regression check).
+
+EXP3043 HARDWARE BEFORE 2026-12-02T14:04:03Z:
+Plain standing boot after the quota stop (2026-11-28 -> 2026-12-02) and the owner's router change: the staging guest for the 3022 restart confirmation (architect order 2026-12-02)
+
+WHAT: standing pair from the proxy: m1n1 9bddd9aa + Mu IRQ01 170a91b4, package 2883 (staged on Problem 28 by the EXP3042 rollback; it binds at this boot). Launcher guard standing on STANDING.json (2883). No package change, no measurement.
+WHY:
+- The EXP3042 guest is gone. Its run_uefi ended while the bench was idle, and the J313 restarted into the proxy at 13:54Z.
+- The 3022 restart confirmation (conf3022.sh) stages the candidate on a running guest, so it needs this boot first.
+- The new router may have changed the guest's wired address (new lease). The bench discovers it from the host ARP table during this boot. No scanning outside our own devices.
+CHECKS:
+- APPL0002 OK, CM_PROB_NONE, drv 30.0.2883.0.
+- TDR 0; HV PACED/STORM/UNH/BUGCHECK 0.
+- Battery; guest C:; Defender and WU state after four idle days.
+- Wi-Fi legs: NOT RUN (new router, profile absent). The owner connects by hand.
+AFTER: guest left up as the staging guest for EXP3044, the 3022 restart confirmation.
+Disk: diskgate2 PASS (inside 18869, SSD 2949). Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3043-std/.
+- Launcher launch-kbd3043.sh sha256 8aff7fa4e2787d61 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7fb6b64ed.
