@@ -91935,3 +91935,15 @@ FAILURE: STD_DONE missing, guard REFUSE, APPL0002 not OK, or the guest unreachab
 AFTER: guest up with 3022 bound, as the standing profile between experiments. Next experiment: MT0 (architect queue).
 Wi-Fi: NOT RUN (new router, profile absent). Power: host-Mac port + hub charging input. Disk: diskgate2. Evidence: .local/experiments/EXP3050-std/.
 - Launcher launch-kbd3050.sh sha256 49e7c34a129f1891 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fa6018d33.
+
+EXP3050 ACTUAL 2026-12-02T15:58:39Z (refs EXP3050 BEFORE; stdboot3022.sh 3050 3049 EXP3049-h1rw; evidence .local/experiments/EXP3050-std/evidence):
+- DISKGATE2 PASS (inside 15335, SSD 2910). Presence clear.
+- restage3022.sh 3050 (no --switch) on the EXP3049 guest:
+  - It found the 3022 staged by H1RW's rollback, removed it (gates PASS), devnode absent -> rescan 28.
+  - Staged the same 3022 again (InfHash F8D901B9...). GUARD_STANDING ACCEPT package-30.0.3022.0. RESTAGE_3050_DONE.
+- EXP3049 ended in order (LAUNCH_WIFI_3049_ENDED 15:55:59Z) after the failed warm restart. Then a cold standing-pair boot.
+- STD_DONE. Launcher guard standing pre ACCEPT (last-known) and post ACCEPT (live) package-30.0.3022.0.
+- ADAPTERS: APPL0002 status=OK problem=CM_PROB_NONE, drv=30.0.3022.0. STDBOOT_3050_DONE 3022 bound.
+- Wom1ProviderBootFailurePhase is absent in the new boot (registry value not found). The EXP3049 failure state did not carry over.
+- Verdict: confirmed. The ordered recovery after the H1RW RESTART_FAILED is complete, and the guest is on the standing profile.
+- Next: MT0 (EXP3051).
