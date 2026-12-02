@@ -92062,3 +92062,81 @@ EXP3051 ACTUAL 2026-12-02T16:27:11Z (refs EXP3051 BEFORE; chain3051.sh -> KIT-MT
   - The guest is left up with 3022 staged (the standing package) for the next kit.
 - Verdict: confirmed. MT0 instrument record complete, 6/6 classes with counts. The counts go to the GPU line / architect for the model; no D input.
 - Next: H1RWT as EXP3052 (EXP3053 kept free for its cold standing boot), after the atomic asctrace host_request.py replace.
+
+EXP3052 HARDWARE BEFORE 2026-12-02T16:30:48Z:
+H1RWT - the EXP3049 warm-restart drill once more, on the ASC trace image (architect order 2026-12-02 after the H1RW analysis
+ab36a91ec, investigation/analysis/H1RW-WARM-RESTART-CAUSE.md). Written before any run. Kit from KIT-H1RW-db748b7bd.
+
+SINGLE VARIABLE: the drill boot's m1n1 is m1n1-asct-91cbc47e
+  (91cbc47eb256d33e14c76591cad66f19bc7bcc8241d157597431f73624c41883, built with the standing image's flags plus
+  AGX_ASC_TRACE=1 only; the same build matrix produced the standing 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691).
+  The kit arms the trace (host request 'asctrace arm', P_HV_ASC_TRACE 0xc60) right before the drill.
+Unchanged: package 30.0.3023.0 (AGX-H1RD-db748b7bd-signed, GP1_COMMIT db748b7bd), Wom1FwRestartDrillAllowed=1, ONE warm-orderly
+drill cycle (agx_fw_restart_drill.exe "<out> 1 2000 20", 452666f5d361639edd7046dfa8a9e84fa8ed4e266afda004c2d7f8f8c65bec2f),
+probe errq1 86c101b2b53b93c2ecd9393b728c1107ee623c874c20e29951964478082122eb, idle desktop, the H1RW verdicts (h1rw_verdict.py,
+h1_verdict.py). Base / rollback STANDING 30.0.3022.0 on the standing pair (9bddd9aa + Mu 170a91b4) for the boots before and after.
+
+WHY THIS HYPOTHESIS:
+1. EXP3049 receipts (kmd-receipts-drill.txt c62e846f...): Wom1RtkitCpuReady 0, Wom1RtkitBootResult 3 (Timeout),
+   ProviderBootFailurePhase 1, boot 3002 ms, both mailboxes EMPTY: the warm start timed out in AppleAgxAscWaitRunning on
+   CPU_STATUS (0x48) after setting RUN; nothing was sent, nothing came back.
+2. m1n1 rtkit_boot (rtkit.c:725) wakes a sleeping IOP by sending IOP_PWR_STATE INIT 0x220 right after RUN; our warm start sends
+   nothing and gates on CPU_STATUS. The cold path passes the same gate only on a CPU booting from reset.
+3. The receipts do not hold the two words that decide between the candidates: the RUN read-back after the write and the
+   CPU_STATUS values after it. The trace image records exactly those (hv_asc_trace.c) without changing the driver.
+
+READINGS (registered in ab36a91ec, unchanged; outcome order as decided by tools/agx_asct_verdict.py bbbb70f81):
+- RUN set = the first CPU_CONTROL write with bit 4 after the stop's RUN-clearing write.
+- write reached: the read-back event after the RUN set has bit 4 = 1.
+- C2 (write lost): that read-back has bit 4 = 0. Decided first.
+- C3 (reset needed): a CPU_STATUS read after the RUN set has bit 1 (STOPPED) = 1.
+- C1 (wake missing): every CPU_STATUS read after the RUN set has bit 0 = 0 and bit 1 = 0, and no POP after it. Second clause
+  (bit 0 = 0 while quiesced with RUN still on): our stop path reads no CPU_STATUS while RUN is on, so it is reported as
+  NOT_SAMPLED unless such a read appears (architect asked 2026-12-02; not reworded).
+- INVALID (fifth outcome, architect condition 1): no record, the arm expired (end=no-start-10s), the window closed before the RUN
+  set, or fewer than 2 CPU_STATUS samples after it. INVALID is NOT C1.
+- OTHER: none of the above (RUNNING seen, or a POP without RUNNING): no cause named.
+
+WINDOW MARGIN (condition 1, from EXP3049 and hv_asc_trace.c): the window opens on the stop's AP-power message (0x00B0000000000010),
+the RUN clear follows within the 14 ms stop, the window closes no earlier than RUN clear + 200 ms (>= open + 200 ms; the close is
+checked on the next hooked access or tick, so it can only be later). The warm RUN set comes at <= open + 38 ms (stop 14 + rebuild 21
++ 3 ms rounding; total 3037 = their sum). Margin >= 162 ms. About 60 events precede the RUN set; WaitRunning reads CPU_STATUS in a
+loop (one event each), so the 512-event record holds about 450 samples after it. The image's constants (200 ms after RUN clear,
+2 s window, 10 s arm expiry, 512 events) cannot change without a rebuild. Arm-to-open must stay under 10 s: the kit arms
+immediately before starting the drill task; a busy-retried drill that opens later ends INVALID (no-start-10s).
+
+EXPECTED: H1W_VERDICT RESTART_FAILED as EXP3049 (the driver is unchanged), with ASCT_VERDICT C1 if the named cause holds.
+FAILURE CRITERIA (kit stop): trace not armed (no 'HOST_REQUEST asctrace cmd=1 ret=0'), a bugcheck / TDR / lost guest, a drill
+switch not removed. A trace verdict other than C1 is a result, not a failure.
+PREREQUISITE (blocker, asked 2026-12-02): the launcher's tools/host_request.py must carry the asctrace verb
+(.local/experiments/m1n1-asct/host_request-asctrace.patch); the boot's hash gate refuses to start without it.
+
+CHAIN END (condition 3, in tdrh1-boot.sh, not left to the bench): receipts first, drill exe removed, switch removed, candidate
+removed and 3022 restaged, then a COLD STANDING BOOT (stdboot3022.sh <N+1>, d32ec06b...) and the after-boot guard: launcher
+'PAIR m1n1 9bddd9aa mu 170a91b4', the full standing hash line in its launch script and no trace-image hash (condition 4). A GPU that
+failed a restart never carries into the next experiment. Guest unreachable: HV watchdog -> proxy -> recover.sh AT_PROXY (dump first).
+RECOVERY: as above; no second drill in this run. No StartWarm change is built before this verdict (condition 5).
+
+BENCH ADDENDUM (before the run):
+- Kit KIT-H1RWT-db748b7bd: SHA256SUMS 50829434 (42 OK), BEFORE-H1RWT c0f20695.
+  - Offline selftest SELFTEST_PASS (guest calls stubbed).
+  - Verified by the bench and the architect.
+- Package AGX-H1RD-db748b7bd-signed 30.0.3023.0 (SHA256SUMS 6393150d), the same package as EXP3046/EXP3049.
+- Trace image m1n1-asct-91cbc47e; standing m1n1 9bddd9aa for the chain's cold boot.
+- Preparation step (architect order; bench owns the integration tree): tools/host_request.py gained the asctrace verb.
+  - Source: .local/experiments/m1n1-asct/host_request-asctrace.patch (sha256 18c8ab8e8df92d787c7a44e17e2f7df0d813852a61e1cb1c1479f91944ecec07).
+  - Method: a patched copy was imported and ran tests.test_host_request (33 OK); it was then moved over the file by atomic rename.
+  - Timing: after CHAIN3051_END, while the EXP3051 guest idled, with no host-request file present and no HOST_REQUEST line in its full.log.
+  - Result: tools/host_request.py sha256 e1e54b2741c5b409b97bd230ea7bb4240516008d0e2ffe36635790dc08259e07. It equals the kit reference host_request.asct.py. The previous file was ff3f9504 (= the kit's host_request.orig.py).
+  - In-tree check: import OK (P_HV_ASC_TRACE 0xc60), 33 tests OK.
+  - Commits: 1fb641b5007bac646c7d12f51f1e02476cb5dcdd; CHANGES row C-BENCH-HOSTREQ-ASCTRACE.
+  - Import mode: run_uefi.py imports tools.host_request lazily, per request (run_uefi.py:468, inside the SIGUSR1 handler). It does not import it at start. The EXP3051 run_uefi had never imported it, and no host request was sent to the EXP3051 guest after the replace.
+  - Chain gate: chain3052 holds unless host_request.py hashes to e1e54b27.
+- Run: CAND_DIR=<package> tdrh1-boot.sh 3052 3051 EXP3051-mt0 <this body>. EXP3053 is kept free for the chain's cold standing boot.
+- Previous guest: EXP3051-mt0. Its rollback left 3022 staged (GUARD_END ACCEPT package-30.0.3022.0), which satisfies GUARD_PREV.
+- Stop: no "HOST_REQUEST asctrace cmd=1 ret=0" -> no drill, ordered end, cold standing boot, report. No second drill in any case.
+- Reports (verbatim): the ASCT verdict line, H1W_STOP, CYCLE_RECEIPT, the after-boot guard line.
+  - The desktop can only be observed through the DWM PID (no visual observation).
+- Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet. Wi-Fi: NOT RUN.
+- Monitoring: diskgate2 + diskwatch3 + defwatch + v857gate. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3052-h1rwt/.
+- Launcher launch-kbd3052.sh sha256 d4620eba5b4f93a8 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 91cbc47eb256d33e14c76591cad66f19bc7bcc8241d157597431f73624c41883; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 10e25ab33.
