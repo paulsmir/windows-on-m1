@@ -37,7 +37,8 @@ Rule (architect, approved 2026-11-27; fixed before the run):
 MT0 instrument arm (--instrument 16,17; architect 2026-12-02): before rule 3 the counter words u16[cb5+16] (lane-trips
   of the loop) and u16[cb5+17] (lanes entering it) are read as C - A (mod 2^32) and masked (C := B there); every other
   word keeps the rules above, so PASS = the instrument left the outputs unchanged and FAIL = the instrument is wrong.
-  B != A at a counter word: INSTRUMENT_WRONG. A count >= 2^31, trips < entries or no entry: INVALID. cb5 != 0: INVALID
+  B != A at a counter word: INSTRUMENT_WRONG. A count >= 2^31, trips < entries, or trips without an entry: INVALID.
+  No entry and no trip is a zero count (TRAV_GATE_LOOP lanes 0; the output rules give the verdict). cb5 != 0: INVALID
   (the blob's atomics use the immediate words 16 / 17). --free-words 16,17 on an uninstrumented file proves A == B == C.
 """
 import argparse

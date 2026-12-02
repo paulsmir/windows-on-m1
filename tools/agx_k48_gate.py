@@ -148,10 +148,16 @@ def instrument(view, words, out, prefix):
 
 
 def loop_counts(counts, out, prefix):
-    """trips / entries consistency: every lane that enters runs the loop head at least once, so trips >= entries > 0."""
+    """trips / entries consistency: every lane that enters runs the loop head at least once, so trips >= entries.
+    trips = entries = 0 is a valid zero count (no lane entered: the class runs no loop trip; architect 2026-12-02 T4: the
+    gate then gives its output verdict, the same reading as the MT0 summary's VALID_ZERO, instead of INVALID). Trips without
+    an entry are INVALID."""
     t, e = counts["trips"], counts["entries"]
+    if e == 0 and t == 0:
+        print(f"{prefix}_LOOP lanes 0 lane_trips 0 (no lane entered the loop: zero count)", file=out)
+        return None
     if e == 0:
-        return "no lane entered the loop"
+        return f"trips {t} with no entry (wrap or a wrong counter)"
     if t < e:
         return f"trips {t} < entries {e} (wrap or a wrong counter)"
     print(f"{prefix}_LOOP lanes {e} lane_trips {t} mean_trips_per_lane {t / e:.4f}", file=out)
