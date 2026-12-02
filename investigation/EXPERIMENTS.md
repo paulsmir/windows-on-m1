@@ -91675,3 +91675,14 @@ CHECKS: launcher guard standing pre and post ACCEPT package-30.0.3022.0; APPL000
 AFTER: guest left up with 3022 bound. From now on every plain standing boot restages 3022 first (stdboot3022.sh). Kits that pin 2883 (TRK49T, K48MUT3R, C2PE) read only standing_pair from STANDING.json and keep their own base records.
 Wi-Fi: NOT RUN (new router, profile absent). Power: host-Mac port + hub charging input. Disk: diskgate2. Evidence: .local/experiments/EXP3047-std/.
 - Launcher launch-kbd3047.sh sha256 77fd0a262f22413b (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8ea95fc4a.
+
+EXP3047 ACTUAL 2026-12-02T14:31:18Z (refs EXP3047 BEFORE; stdboot3022.sh 3047 3046 EXP3046-h1rd --switch; evidence .local/experiments/EXP3047-std/evidence):
+- DISKGATE2 PASS (inside 18800, SSD 2941). Presence clear.
+- restage3022.sh (new, sha256 prefix 9f4fb991; dry-run before launch on a STANDING.json copy: ACCEPT on a 3022 staged read, REFUSE on a 2883 staged read):
+  - STANDING_SWITCH accepted_gpu_package=30.0.3022.0, previous=30.0.2883.0. STANDING.json backup kept in .local/experiments.
+  - 2883 removed (gates PASS), devnode 28. 3022 staged (InfHash F8D901B9...).
+  - GUARD_STANDING AGX_GUARD ACCEPT mode=standing package-30.0.3022.0-matches-record.
+- Ordered end of EXP3046 at 14:28:50Z. STD_DONE 14:30:59Z.
+- LAUNCH_GUARD: AGX_GUARD ACCEPT mode=standing phase=pre (last-known) and phase=post (live), package-30.0.3022.0-matches-record.
+- Device and platform: ADAPTER status=OK drv=30.0.3022.0; APPL0002 problem=CM_PROB_NONE. SMC DEV OK StartCount=191. HV PACED=0 STORM=0 UNH=0 BUGCHECK=0. Wi-Fi NOT RUN (new router, profile absent).
+- VERDICT: the standing-mode guard ACCEPTs 3022. STANDING.json now reads accepted_gpu_package 30.0.3022.0 (rollback 30.0.2883.0). Every plain standing boot from now on goes through stdboot3022.sh (restage 3022 first). Guest left up with 3022 bound.
