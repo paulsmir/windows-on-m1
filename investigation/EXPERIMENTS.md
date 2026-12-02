@@ -91521,3 +91521,7 @@ CHECKS:
 AFTER: guest left up as the staging guest for EXP3044, the 3022 restart confirmation.
 Disk: diskgate2 PASS (inside 18869, SSD 2949). Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3043-std/.
 - Launcher launch-kbd3043.sh sha256 8aff7fa4e2787d61 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7fb6b64ed.
+
+EXP3045 HARDWARE BEFORE 2026-12-02T14:07:42Z:
+D1 regression check on the D1A restart-confirmation guest (EXP3044, 30.0.3022.0 bound), architect ruling 2026-12-02. Probe v2 PROBE-D1-a59528bc1 exe 4dfca66b, BEFORE-D1 0c775a78; runner run-d1tool.sh / d1toolrun.ps1 6d6da84f / arm-d1toolrun.ps1 188fea4f (argv = the variant word only, proven EXP3033). Order B then A, each exactly once; runs only after CONF_VERDICT PASS.
+EXPECTED: both AGX_D1_<v> lines read create_device=0x00000000 create_context=0xc00000bb (refused, STATUS_NOT_SUPPORTED), as in EXP3042. FAIL: either create_context=0x00000000 (regression). INCONCLUSIVE: usage / missing line / adapter line not agx=1 (reported with raw files). Exe and outputs deleted from the guest after a hash-verified fetch. Evidence .local/experiments/EXP3045-d1/.
