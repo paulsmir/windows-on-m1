@@ -140,3 +140,15 @@ Recovery for both runs: the H1RW kit's rollback (this run ended with no TDR, no 
   - re-arm the handoff (L1).
   So a C1 verdict justifies that group, not one of the two causes alone.
 - The sealed kit's tool prints "ASCT_VERDICT C1" without this sentence; this note is the reading that applies.
+
+## Correction 2026-12-02T16:45Z (after EXP3052; text above not edited)
+- Latent defect L1 ("the warm path never re-arms the GFX handoff") is withdrawn. provider_revalidate_uat
+  (apple_agx_firmware_provider.c, the provider's RevalidateFirmwareUat that wraps AdmissionFirmwareRevalidateUat) calls
+  AppleAgxGfxHandoffRearm on provider->Handoff. That handle is &runtime->Handoff (backend_platform_windows.c:9546). The analysis
+  read only the Windows primitive.
+- EXP3052 (KIT-H1RWT): ASCT_VERDICT C1. write_reached True, 74 CPU_STATUS samples all 0x40, no POP. C2 and C3 are rejected.
+- CPU_STATUS 0x40 by source: bit 6 is unnamed. m1n1 proxyclient hw/asc.py names RUNNING 0, STOPPED 1, IRQ_NOT_PEND 2 /
+  FIQ_NOT_PEND 3 ("guess") and IDLE 5. By m1n1's is_running() (= not STOPPED) the CPU was running.
+- Inbox control 0x24401 against 0x28801: both EMPTY, RPTR = WPTR. Only the ring position differs; it does not matter.
+- The fix group (gpu/rtkit-warm-wake, design H1-WARM-WAKE-C1-FIX.md) therefore consists of the IOP power wake after RUN and no
+  RUNNING wait on the warm path; the handoff re-arm already exists.
