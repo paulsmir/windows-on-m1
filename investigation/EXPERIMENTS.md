@@ -92292,3 +92292,41 @@ BENCH ADDENDUM (before the run):
 - Power: host-Mac port + hub charging input.
 - Evidence: .local/experiments/EXP3054-mt12/.
 - Launcher launch-kbd3054.sh sha256 1a9207dc557cfb98 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fa6901405.
+
+EXP3054 ACTUAL 2026-12-02T17:25:52Z (refs EXP3054 BEFORE; chain3054.sh -> KIT-MT12-981c5dc7f k48-boot.sh 3054 3053 EXP3053-std, MT0_SUMMARY = EXP3051 mt0-summary.txt 0264fadc; evidence .local/experiments/EXP3054-mt12/evidence):
+- Pre-kit: DISKGATE2 PASS (inside 13541, SSD 2904); presence clear; quiet try 1.
+- Kit preflight: BASE_PREV bound PASS (3022, EXP3053 guest); 3017 staged (InfHash EEFD9EE5...); GUARD_STAGED ACCEPT pre/post.
+- First-run gate passed: validity clean.
+- Steps: QGATE, settle, TOOL_SUITE PASS=119 FAIL=0, PERF_GATE gravitymark_hd_perf PASS worst 47.536 vs 47.007 (+1.13%). Every STEP_END dBUGCHECK=0, gpu_resets=0, tdr4101=0. Wi-Fi NOT RUN.
+- Gates (verbatim):
+  M1T2 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 39788 leaves 2099)
+  M1T3 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 4931 leaves 0)
+  M2T2 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 39823 leaves 2079)
+  M2T3 TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 4960 leaves 0)
+- Admission: MT12_ADMIT MT1 and MT2 timing (both gates PASS each). Knob parity OK for both. MT12_GATE_FILES b244a030a36dbcf9bb2a12a836e829beef5e9b381ddad9da8b419326fdaa2c12.
+- Gate receipts: every replace/gate receipt hr=0x0.
+- Armcheck (verbatim):
+  17:11:53Z MT12_ARMCHECK tb1 blob=base setup=0000003d receipts=[00001ce0 a37fc72b;] want=[00001ce0 a37fc72b] split_replays_tag=22500 launches=22500
+  17:15:56Z MT12_ARMCHECK tmt1 blob=mt1 setup=0000003d receipts=[00001d20 c93eeb8f;] want=[00001d20 c93eeb8f] split_replays_tag=22415 launches=22415
+  17:19:58Z MT12_ARMCHECK tmt2 blob=mt2 setup=0000003d receipts=[00001d38 fca5ee93;] want=[00001d38 fca5ee93] split_replays_tag=22365 launches=22365
+  17:24:00Z MT12_ARMCHECK tb2 blob=base setup=0000003d receipts=[00001ce0 a37fc72b;] want=[00001ce0 a37fc72b] split_replays_tag=22260 launches=22260
+- Timing arms: tb1 52.619, tmt1 52.605, tmt2 52.648, tb2 52.559 fps_frames. All VALID, wer 0, err empty, va_match 1.0000, drops 0, overflow 0. Defender unchanged in every arm (DEFJUDGE OK x10).
+- mt12-summary.txt (sha256 af63ece85e13087e8348478922f2e5091dedbe513c978f66971a507997086450):
+  MT12_CLASS MT1 pos 2 ratio 1.0166 CI [1.0114, 1.0209] reading NEITHER
+  MT12_DERIVED MT1 pos 2 dT 0.0146 ms lane_trips 1304494 load 0.0028 ns/unit depth 0.0009 ns/unit (DERIVED, not a verdict input)
+  MT12_CLASS MT1 pos 3 ratio 1.0157 CI [1.0122, 1.0194] reading NEITHER
+  MT12_DERIVED MT1 pos 3 dT 0.0033 ms lane_trips 319920 load 0.0026 ns/unit depth 0.0009 ns/unit (DERIVED, not a verdict input)
+  MT12_CLASS MT2 pos 2 ratio 1.0276 CI [1.0216, 1.0321] reading MIXED
+  MT12_DERIVED MT2 pos 2 dT 0.0242 ms lane_trips 1304494 depth 0.0017 ns/unit (DERIVED, not a verdict input)
+  MT12_CLASS MT2 pos 3 ratio 1.0255 CI [1.0213, 1.0295] reading MIXED
+  MT12_DERIVED MT2 pos 3 dT 0.0054 ms lane_trips 319920 depth 0.0015 ns/unit (DERIVED, not a verdict input)
+  MT12_VARIANT MT1 CONSISTENT NEITHER
+  MT12_VARIANT MT2 CONSISTENT MIXED
+  MT12_SUMMARY_DONE variants 2
+- Health: V857GATE OK. DW_BREACH_LINES 0.
+- Rollback: 3017 removed; 3022 restaged; GUARD_END ACCEPT package-30.0.3022.0. GATE_BOOT_3054_DONE rc=0. The guest is left up with 3022 staged.
+- Verdict: confirmed. Timing record complete.
+  - MT1 (split word loads): CONSISTENT NEITHER, ratio 1.0166 / 1.0157.
+  - MT2 (one extra dependent op on 11 loads): CONSISTENT MIXED, ratio 1.0276 / 1.0255.
+  - Both CIs are above 1 at pos 2 and pos 3. The DERIVED prices go to the GPU line; they are not verdict inputs.
+- Next: SSV (EXP3055).
