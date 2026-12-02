@@ -92993,3 +92993,78 @@ EXP3058 ACTUAL 2026-12-02T20:30:08Z (refs EXP3058 BEFORE; chain3058.sh -> KIT-MT
   - The 4 inserted waits cost 0.0136 ms per frame, bounds [0.0094, 0.0176], against the registered 0.125 (exclusion 0.03).
   - pos2 0.0093 vs 0.020 and pos3 0.0030 vs 0.011, both BELOW.
 - Next: disk step, then K48SW (EXP3059).
+
+EXP3059 HARDWARE BEFORE 2026-12-02T20:33:49Z:
+K48SW - staggered-wait discriminator on k48: Apple m208 (the transplant) vs m208 with our wait STAGGERING at 15 region-3 sites,
+timed per variant in the K48MUT4 form (architect order 2026-12-02). Written before any run. Registration also in
+investigation/analysis/K48-CODE-OWNS-PLAN.md (claude/gpu-perf-parity-aaa98a).
+Kit KIT-K48SW-8729d2a8e from KIT-K48MUT4-8729d2a8e (steps 1-6 unchanged); package 30.0.3016.0 = AGX-K48MUT-8729d2a8e-signed
+(the K48MUT4 package); base / rollback STANDING 30.0.3022.0. Guest address from .local/bench-net.conf. One variable: the blob.
+
+BLOBS (Apple bytes, .local only):
+- base k48t.agxr d7ae1dd78ff29ba4e1fb4ff0c02e049577e1b7fc0638942bed4e144b8628761d (Apple m208, the K48MUT4 off arms);
+- SW1 k48-SW1.agxr a7ce2f757f985b5c49f5a204d35b19f4dc13d8a6cb13ed626e4fef7f2ac35c84
+  (.local/k48-mutations2/tools/build_k48_sw.py --verify):
+  - 15 region-3 sites (main 0x66a .. 0xcc4): the batch's last slot-0 load moves to slot 1 (field g only), and 'wait 1' is
+    inserted right before that load's first reader, after Apple's own 'wait 0' with at least one instruction between;
+  - every untouched instruction byte-identical, every branch on its image;
+  - check_mutation2 CHECK PASS (745 -> 760, inserted 15, patched 15, undeclared 0); nr_gprs 120 (832 tier, as base).
+
+WHY THIS HYPOTHESIS:
+1. Every wait analysis so far assumed that a staggered wait (a second wait on a batch issued together, a zero-load group) costs
+   only the remainder of a latency already being waited. That was asserted, not measured.
+2. Raw exposed waits: ours exceed Apple's in every kernel (k48 region 3 60 vs 42 = 26 vs 8 zero-load groups; k49 64 vs 41;
+   traversal region 1 20 vs 13, loop 22 vs 16), while batch-waits are equal for k48 (34 vs 35).
+3. K48MUT4 (EXP3057) left 0.1525 of k48's 0.189 ms unexplained: no form put into Apple's code returned more than 0.041 ms.
+
+CONCURRENCY MODEL (for the price): k48 workgroup 256x1x1 at 832 threads per core -> 3 workgroups per core, 24 concurrent on 8
+cores; about 50196 threads (MT0) -> 196 workgroups -> 8.2 waves. A stall on the per-thread path costs once per wave.
+
+REGISTERED PRICES (dT = SW median - pooled off median, ms):
+- remainder model: dT <= 0.002 (15 sites x 8.2 waves x <= ~16 ns: the later load of a batch completes within the batch's
+  issue spread);
+- serial model (each staggered wait is a full exposure): dT = 15 x L x 8.2 = 0.008 (L 64 ns) / 0.016 (130 ns) / 0.051 (417 ns,
+  DRAM), with at most 15 sites on one thread's path.
+READING RULE (sw_summary.py, per arm SW1 and SW1R; the timing tool's validity rules: >= 500 jobs, off drift <= 0.02 ms,
+CI <= 0.02):
+- REMAINDER if the CI high < 0.004;
+- SERIAL if the CI low >= 0.008;
+- INCONCLUSIVE otherwise.
+- K48SW_VERDICT is the common word of SW1 and SW1R; SPLIT if they differ; INVALID if an arm is invalid or absent.
+- Consequence:
+  - SERIAL: raw exposed waits are the metric, and the compiler target is wait placement / load issue order (agx_insert_waits).
+  - REMAINDER: the batch-wait metric stands, and staggered waits are free.
+- Bound for both: even a full SERIAL at DRAM latency (0.051 ms) covers a third of k48's 0.189.
+
+ARMS:
+- Gate first: SW1 as the shadow at the 600th k48 dispatch (agx_k48_gate.py). PASS_EXACT / PASS_SORTED / PASS_FLOAT admits it;
+  a FAIL excludes it and is a construction defect.
+- Timing: off1, SW1, SW1R (the same blob, no second gate), off2. GM HD PERF traced, SPLIT_TAGS=97efffb3,b1db88bf; Defender
+  repeat as K48MUT4.
+FAILURE CRITERIA: a GPU reset / TDR / bugcheck, a lost guest, TempMax >= 94.
+RECOVERY: the kit's rollback (candidate removed, 3022 restaged); the bench's standard path for an unreachable guest.
+
+BENCH ADDENDUM (before the run):
+- Kit KIT-K48SW-8729d2a8e: SHA256SUMS 1d55e2e8 (65 OK), BEFORE-K48SW 98a8c0d2, blob k48-SW1.agxr a7ce2f75.
+  - Offline selftest SELFTEST_PASS. That selftest ran during the EXP3058 perf arm p2; see the EXP3058 ACTUAL.
+  - No missing path. Verified by the bench and the architect.
+- Package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0, SHA256SUMS bd0cc042 (8 OK).
+- Run: CAND_DIR=<package> k48-boot.sh 3059 3058 EXP3058-mtw1 <this body>.
+- Previous guest: EXP3058-mtw1. Its rollback left 3022 staged (GUARD_END ACCEPT). Base and rollback are STANDING 3022.
+- Disk: lossless gzip of 10 EXP303x logs (939 MiB; EXP3034 excluded), manifest kept. Inside the image was 9804 MiB, now 10713 MiB; diskgate2 PASS.
+- Host suites:
+  - The chain holds before the kit if a suite is found.
+  - hostsuitewatch (report-only, every 15 s) runs from chain start, so every arm is covered.
+  - The bench tells the architect when the timing arms end, so the GPU line can run its suite.
+- First-run gate: the bench watches the first step's rc. On an environment defect it stops and reports, and does not patch the sealed kit.
+- Reported verbatim:
+  - the gate verdict;
+  - the two arm lines;
+  - K48SW_VERDICT;
+  - the base repeat medians;
+  - GUARD_END.
+- Pre-kit: presence clear; AppX/servicing/MoUsoCoreWorker quiet. Wi-Fi: NOT RUN.
+- Watchers: diskwatch3 + defwatch/defjudge + v857gate.
+- Power: host-Mac port + hub charging input.
+- Evidence: .local/experiments/EXP3059-k48sw/.
+- Launcher launch-kbd3059.sh sha256 069447201901f627 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b3e250728.
