@@ -93126,3 +93126,21 @@ EXP3008 CORRECTION 2026-12-02T21:13:13Z (refs EXP3008 ACTUAL 2026-11-27T12:43:27
 - B18 now stands as: one of four threads pinned to 0xF0 runs at about half rate, at process priority Normal with EcoQoS off.
 - The planned "cpuload P4 Normal" step is dropped (architect 2026-12-02), because there is no variable left to change.
 - No new hardware step until the existing per-CPU evidence is read for the cause.
+
+EXP3060 HARDWARE BEFORE 2026-12-02T21:17:31Z:
+L1 pair repeat, arm A = reference: m1n1-idle-m1-f34b8efd.macho (sha256 f34b8efd164814ad16549e5c8501f60a89892bb6dde146cb688d926b21d0a737) = standing 9bddd9aa + HV_IDLE_STATS (read-only counters). Arm A knobs: L1=0 (this image has no deep WFI, so the L1 gate would fail by construction).
+WHY THIS HYPOTHESIS: (1) the registered L1 comparison needs its reference arm on the same profile as arm B; (2) arm A on 2883 (EXP3000) cannot serve as reference for arm B on 3022; (3) deep WFI (arm B) is the only intended variable.
+Repeat on STANDING 3022 (architect rulings 2026-12-02): the EXP3000 (arm A) / EXP3001 (arm B, partial) pair ran on package 2883. Arm B alone on 3022 against arm A on 2883 would change two variables (m1n1 idle image and GPU package), and pinning 2883 would not answer for the standing profile, so BOTH arms are repeated on 3022. The EXP3000/EXP3001 numbers stay in the ledger unchanged. The verdict rules are the EXP3001 registered rules, unchanged.
+Form: two consecutive boots under EXP3060, arm A first (EXP3060-lev-l1a), then arm B (EXP3060-lev-l1b). After that, a cold standing boot EXP3061 (standing m1n1 9bddd9aa) with the standing-image guard (quoted sha256 pair of the standing m1n1 in launch-wifi3061.sh, trace/idle images absent).
+Runner: l1run.sh dc359c42 (copied to l1run-3060.sh) through run3060a.sh / run3060b.sh. Both arms share the same knobs, except where an arm differs:
+- SMC_VER 0.1.0.23 (standing since EXP2999/3000), SMC_SYS_SHA 79834c2e, SMCLOG_ABOVENORMAL=1, SKIP_EL2_GATES=1, NEED_SESSION=1, QUIET_MIN=3700.
+- SMC23_CONFIRM=0: the 0.1.0.23 acceptance confirmation is not repeated.
+- L1_SOAK_S=1800 in both arms (same soak).
+- Decoder smc_receipt_decode-139f037c (pin c2575df8); smcsensor 79fca911.
+- Disk: diskgate2 replaces the old df -g >= 8 floor, which read the SSD-capped df.
+- Host suites: chain-start hold plus hostsuitewatch (report-only, every 15 s) across both boots.
+Standing profile: Mu IRQ01 170a91b4, STANDING 30.0.3022.0 bound, temp pair <image>+170a91b4 added and restored by the runner. Power: host-Mac port + hub charging input, identical in both arms, battery/charging logged at both ends of the idle block (charging inside = block invalid, repeated once).
+Recovery: ordered end (stdend). On hang: HV watchdog -> proxy -> recover.sh (dump first). Arm B recovers on 9bddd9aa.
+Stop-check asymmetry (follows from the image): l1stops.py stop checks (sc counters, DEEPWFI gate) run only with L1=1. In arm A the 30 min soak runs the generic stopcheck every 300 s without l1stops.
+Expected arm A: IDLESTATS gate PASS, per-CPU idle shares / wakes / IDLEPS (no P-core gating with WFI mode 2: PCPU*/PCPM off ~0), PERF/FULL in the standing window, soak without stop. Evidence .local/experiments/EXP3060-lev-l1a/.
+- Launcher launch-kbd3060.sh sha256 d285be8b910ee102 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 f34b8efd164814ad16549e5c8501f60a89892bb6dde146cb688d926b21d0a737; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 71abf41f0.
