@@ -188,3 +188,19 @@ was registered.
   offset reading "is weakened the same way". This result does not lift that caveat; it rejects the depth-sum reading for k49.
 - The configured gap 0.157 is not a like-for-like figure (see K48-CODE-OWNS-PLAN.md, measured code-owned gap): code_share
   0.546 and the "MIXED residual 0.071 ms" are not findings.
+
+## MT1 / MT2 blobs built (2026-12-02, offline; .local only, Apple bytes)
+Builder `.local/traversal-transplant/tools/build_traversal_mt.py` (sha256 624d173b...), from the m183 transplant blob, every
+instruction assembled from text. The assembler reproduces each of Apple's 11 affected loads byte for byte.
+| variant | blob sha256 | loop loads / words / single-word / depth sum (R, forms map) | checker | ABI |
+|---|---|---|---|---|
+| MT1 | 02e7629e2ddf15e4a3bc1d897f1c6dbab4779dfdedc18ab30380b9fedeb7c899 | 22 / 61 / 6 / 40 (registered 22 / 40) | CHECK PASS, 10 replaced, 0 undeclared | PASS 26 rows |
+| MT2 | 525edc6975767b85c59622ec439b101cdba130fc0c16ae6fde4ce5888cb59659 | 18 / 61 / 0 / 39 (registered 18 / 39) | CHECK PASS, 22 replaced, 0 undeclared | PASS 26 rows |
+- Both have 104 halfregs (r51 is the only added register): the 1024-thread tier, the same as the transplant.
+- No hazard is added:
+  - MT1's extra index ops read r9 / r11 at the place where Apple's own load read them, after the same wait.
+  - MT2's 0x0c6c load overwrites its own index register r5. With r51 as the index this is unchanged in effect.
+- Not done yet:
+  - a gate (the traversal output gate must pass each variant before any timing);
+  - the kit (MT series: Apple base arms + MT1 + MT2 per launch class, agx_k48_timing.py --per-launch --variant --prices
+    from gpu/trav-gate 981c5dc7f, prices = the registration above).
