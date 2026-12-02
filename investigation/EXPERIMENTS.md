@@ -92027,3 +92027,38 @@ BENCH ADDENDUM (before the run):
 - Pre-kit checks: presence clear; AppX, servicing and MoUsoCoreWorker quiet. Wi-Fi: NOT RUN (new router, profile absent).
 - Disk: diskgate2 + diskwatch3 + defwatch/defjudge + v857gate. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3051-mt0/.
 - Launcher launch-kbd3051.sh sha256 8748fd975df8d963 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6350d6424.
+
+EXP3051 ACTUAL 2026-12-02T16:27:11Z (refs EXP3051 BEFORE; chain3051.sh -> KIT-MT0-e1b4e9c6c k48-boot.sh 3051 3050 EXP3050-std; evidence .local/experiments/EXP3051-mt0/evidence):
+- Pre-launch:
+  - Offline: selftest SELFTEST_PASS, kit 56 OK, chainlint PASS.
+  - DISKGATE2 PASS (inside 15325, SSD 2910). Presence clear. Quiet at try 2.
+- Kit preflight (first-run gate passed: validity rc clean):
+  - BASE_PREV bound PASS (3022, on the EXP3050 guest). Base removed by the v3 rule.
+  - 3017 staged (InfHash EEFD9EE5...). GUARD_STAGED ACCEPT pre and post.
+- Gates:
+  - Wi-Fi NOT RUN.
+  - VALIDITY emergency=0. IRQ_GATE PASS (vector 2817, 0x301). QGATE rc=0. Settle clean.
+  - K48_GATE_ONLY by design: no suite, no perf gate, no timing.
+  - MT0_BLOBS staged, hashes verified local and guest.
+- Six instrument gate arms: all GM VALID (fps_frames 55.18-55.71, wer 0); Defender unchanged in each; every replace/gate receipt hr=0x0.
+- mt0-summary.txt (sha256 0264fadce70a2301...):
+  MT0_CLASS T0 pos 0 VALID lanes 2048 lane_trips 6682 mean_trips_per_lane 3.2627 (PASS_FLOAT_OPSCALE)
+  MT0_CLASS T1 pos 1 VALID lanes 30592 lane_trips 96170 mean_trips_per_lane 3.1436 (PASS_FLOAT_OPSCALE)
+  MT0_CLASS T2 pos 2 VALID lanes 512128 lane_trips 1304494 mean_trips_per_lane 2.5472 (PASS_FLOAT_OPSCALE)
+  MT0_CLASS T3 pos 3 VALID lanes 270464 lane_trips 319920 mean_trips_per_lane 1.1829 (PASS_FLOAT_OPSCALE)
+  MT0_CLASS T4 pos 4 VALID_ZERO lanes 0 lane_trips 0 mean_trips_per_lane 0.0000 (no lane entered the loop)
+  MT0_CLASS K k48 VALID lanes 50196 lane_trips 50196 mean_trips_per_lane 1.0000 (PASS_FLOAT)
+  MT0_SUMMARY_DONE classes_with_counts 6/6 (trip counts only; no class is a D input)
+- Gate verdict notes:
+  - T4: k48-gate-verdict-T4.txt reads TRAV_GATE_VERDICT INVALID (no lane entered the loop); the summary classes it VALID_ZERO.
+  - T4: in the second gate receipt record the last two words are equal (042a2b80 042a2b80); in T0-T3 they differ.
+  - K: K48_GATE_ITEMS slot 4 before 2 ours 50198 transplant 50198 capacity 150000.
+  - MT0_GATE_FILES 3c2104c37e63a89f5e70cf30cab35e5af08084b754695a14b3b2b88c3fdce08d.
+- Health: every STEP_END dBUGCHECK=0, gpu_resets=0, tdr4101=0. KMD_RECEIPTS_BEFORE_REMOVAL GPU_RESET none.
+  - V857GATE OK. DW_BREACH_LINES 0. DEFJUDGE OK on all six arms.
+  - Six UMD logs fetched with hashes; guest copies deleted.
+- Rollback: 3017 removed (gates PASS); 3022 restaged (InfHash F8D901B9...); GUARD_END ACCEPT package-30.0.3022.0.
+  - GATE_BOOT_3051_DONE rc=0, CHAIN3051_END rc=0. POST_KIT PendingFileRename=4.
+  - The guest is left up with 3022 staged (the standing package) for the next kit.
+- Verdict: confirmed. MT0 instrument record complete, 6/6 classes with counts. The counts go to the GPU line / architect for the model; no D input.
+- Next: H1RWT as EXP3052 (EXP3053 kept free for its cold standing boot), after the atomic asctrace host_request.py replace.
