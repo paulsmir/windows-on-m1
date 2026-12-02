@@ -610,3 +610,27 @@ Readings per arm (dT = SS1 median - ours median):
 
 At the 0.0024 repeat spread this separates the two readings, which EXP2315's scene-aligned method could not do at this
 size. Arms of ours vs SS1 also give the per-wait sign on k48 directly.
+
+## KIT-K48CUT registration notes (2026-12-02)
+Kit: .local/experiments/KIT-K48CUT-8729d2a8e, preregistration BEFORE-K48CUT.txt. Two boots by cut index:
+- A: instrument gate, survival arm (m208 K1, FAST), bases, K1..K3, bases;
+- B: instrument gate, bases, K4..K6, bases, then the SS1 / SS1+W1 gates and arms and a closing ours-full arm.
+Within a boot the side order alternates by cut index. Delta_Ki is a within-boot difference, so boot offsets cancel.
+
+Deviation from "PASS_EXACT only" for the instrument gate, stated before the run:
+- k48 appends its items through an atomic counter, so two runs of the same code differ in append order.
+- agx_k48_gate.py PASS_SORTED is the bit-identical-up-to-order verdict: every byte outside the appended ranges equal, and
+  the same (slot, record) multiset.
+- Every prior k48 gate (Apple vs ours) was PASS_FLOAT; none was PASS_EXACT.
+- So the gate accepts PASS_EXACT or PASS_SORTED. PASS_FLOAT or worse is INSTRUMENT_FAIL.
+
+What the wait arms close (architect question):
+- SS1+W1 gives our k48 36 raw waits against Apple's 43, and our traversal loop 19 against 16. With it we would wait less
+  than Apple on k48.
+- If the SS1 arm reads MERGE_CANCELS again (|dT| < 0.006 ms, as EXP2315), wait count is not a lever on k48 at all, and
+  both wait switches stay off (APPLE_AGX_WAIT_SINGLE_SLOT, APPLE_AGX_WAIT_GLOBAL).
+- If it reads FIXED (dT <= -0.020 ms), SS1 / SS1+W1 become a compiler candidate for an acceptance kit.
+- The topic closes either way.
+
+SPEC1 keep rule: moved from batch-waits to raw waits (every wait instruction of the main part). EXP3059 refuted the
+batch-wait metric. There is no SPEC1 arm in this kit; its test expectations are recomputed with the next host build.
