@@ -38,6 +38,7 @@ typedef struct _APPLE_AGX_RTKIT_SESSION {
   APPLE_AGX_RTKIT_U32 InboxControlBeforeInit;
   APPLE_AGX_RTKIT_U32 InboxControlAfterInit;
   APPLE_AGX_RTKIT_U32 InboxControlAtFailure;
+  APPLE_AGX_RTKIT_U32 WarmCpuStatus; /* CPU_STATUS read once by a warm start (receipt) */
   APPLE_AGX_RTKIT_U32 OutboxControlAtFailure;
   APPLE_AGX_RTKIT_U32 ReceivedCount;
   APPLE_AGX_RTKIT_U32 LastRxEndpoint;
@@ -65,6 +66,11 @@ typedef APPLE_AGX_RTKIT_BOOL (*APPLE_AGX_RTKIT_PRE_MANAGEMENT)(
 
 void AppleAgxRtkitSessionInitialize(APPLE_AGX_RTKIT_SESSION *Session);
 APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
+    APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io,
+    APPLE_AGX_GFX_HANDOFF_STATE *Handoff, APPLE_AGX_ASC_U64 DeadlineMs);
+/* Warm restart only (after AppleAgxRtkitSessionStopForRestart / ForceStop): RUN, one CPU_STATUS read that must not
+ * show STOPPED, the IOP power wake (0x220) sent at once, CPU ready, then the GFX handoff. No RUNNING wait. */
+APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuWarm(
     APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io,
     APPLE_AGX_GFX_HANDOFF_STATE *Handoff, APPLE_AGX_ASC_U64 DeadlineMs);
 APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionCompleteManagementBootstrap(

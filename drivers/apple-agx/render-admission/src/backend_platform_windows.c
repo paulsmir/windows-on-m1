@@ -3874,8 +3874,14 @@ static unsigned char AdmissionFirmwareBootAsc(
   APPLE_AGX_RTKIT_SESSION_RESULT result;
   if (runtime == NULL)
     return 0u;
-  result = AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
-      &runtime->Rtkit, &runtime->AscIo, &runtime->Handoff, DeadlineMs);
+  /* Warm restart (EXP3052 H1RWT C1): a quiesced IOP is woken by the IOP power message right after RUN; the cold
+   * CPU_STATUS RUNNING wait holds only on a CPU booting from reset (apple_agx_rtkit_session.c). */
+  if (InterlockedCompareExchange(&runtime->FwRestartActive, 0, 0) != 0)
+    result = AppleAgxRtkitSessionStartCpuWarm(
+        &runtime->Rtkit, &runtime->AscIo, &runtime->Handoff, DeadlineMs);
+  else
+    result = AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
+        &runtime->Rtkit, &runtime->AscIo, &runtime->Handoff, DeadlineMs);
   AdmissionRecordRtkitBoot(runtime->Adapter, result, &runtime->Rtkit);
   return result == AppleAgxRtkitSessionResultOk ? 1u : 0u;
 }

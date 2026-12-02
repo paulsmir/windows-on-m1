@@ -1561,6 +1561,7 @@ _Use_decl_annotations_ void AdmissionRecordRtkitBoot(
   WriteDword(key, L"Wom1RtkitApPower", (ULONG)Session->Boot.ApPowerReady);
   WriteDword(key, L"Wom1RtkitInboxControl", Session->InboxControlAtFailure);
   WriteDword(key, L"Wom1RtkitOutboxControl", Session->OutboxControlAtFailure);
+  WriteDword(key, L"Wom1RtkitWarmCpuStatus", Session->WarmCpuStatus);
   WriteDword(key, L"Wom1RtkitReceivedCount", Session->ReceivedCount);
   WriteDword(key, L"Wom1RtkitLastRxEndpoint", Session->LastRxEndpoint);
   WriteDword(key, L"Wom1RtkitLastRxPayloadLow", (ULONG)Session->LastRxPayload);

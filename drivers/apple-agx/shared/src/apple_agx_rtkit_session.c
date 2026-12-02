@@ -68,6 +68,7 @@ void AppleAgxRtkitSessionInitialize(APPLE_AGX_RTKIT_SESSION *Session) {
   Session->InboxControlBeforeInit = 0u;
   Session->InboxControlAfterInit = 0u;
   Session->InboxControlAtFailure = 0u;
+  Session->WarmCpuStatus = 0u;
   Session->OutboxControlAtFailure = 0u;
   Session->ReceivedCount = 0u;
   Session->LastRxEndpoint = 0u;
@@ -94,6 +95,23 @@ static void AppleAgxRtkitSessionCaptureFailureMailbox(
     Session->OutboxAtFailureValid = APPLE_AGX_RTKIT_TRUE;
 }
 
+/* Per-start session state; the boot state machine starts over at AwaitingHello. */
+static void AppleAgxRtkitSessionResetForStart(APPLE_AGX_RTKIT_SESSION *Session) {
+  Session->StopPhase = AppleAgxRtkitStopIdle;
+  Session->CpuReady = APPLE_AGX_RTKIT_FALSE;
+  Session->ReceivedCount = 0u;
+  Session->LastRxEndpoint = 0u;
+  Session->LastRxPayload = 0u;
+  Session->CrashlogRequestedBytes = 0u;
+  Session->CrashlogReplySent = APPLE_AGX_RTKIT_FALSE;
+  Session->CrashlogCrashed = APPLE_AGX_RTKIT_FALSE;
+  Session->StopSkipped = 0u;
+  Session->StopFirstSkippedEndpoint = 0u;
+  Session->StopFirstSkippedPayload = 0u;
+  Session->StopEchoed = 0u;
+  AppleAgxRtkitBootInitialize(&Session->Boot);
+}
+
 APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
     APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io,
     APPLE_AGX_GFX_HANDOFF_STATE *Handoff,
@@ -109,19 +127,7 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
   if (Session->StopPhase != AppleAgxRtkitStopIdle &&
       Session->StopPhase != AppleAgxRtkitStopComplete)
     return AppleAgxRtkitSessionResultInvalidState;
-  Session->StopPhase = AppleAgxRtkitStopIdle;
-  Session->CpuReady = APPLE_AGX_RTKIT_FALSE;
-  Session->ReceivedCount = 0u;
-  Session->LastRxEndpoint = 0u;
-  Session->LastRxPayload = 0u;
-  Session->CrashlogRequestedBytes = 0u;
-  Session->CrashlogReplySent = APPLE_AGX_RTKIT_FALSE;
-  Session->CrashlogCrashed = APPLE_AGX_RTKIT_FALSE;
-  Session->StopSkipped = 0u;
-  Session->StopFirstSkippedEndpoint = 0u;
-  Session->StopFirstSkippedPayload = 0u;
-  Session->StopEchoed = 0u;
-  AppleAgxRtkitBootInitialize(&Session->Boot);
+  AppleAgxRtkitSessionResetForStart(Session);
 
   result = AppleAgxRtkitSessionAscResult(
       AppleAgxAscSetRun(Io, APPLE_AGX_ASC_TRUE));
@@ -135,6 +141,63 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
   Session->CpuReady = APPLE_AGX_RTKIT_TRUE;
   /* Asahi initializes the firmware handoff after CPU_READY and before the
    * management HELLO exchange; firmware otherwise waits for this transition. */
+  if (Handoff != APPLE_AGX_RTKIT_SESSION_NULL &&
+      AppleAgxGfxHandoffInitialize(Handoff, DeadlineMs) !=
+          AppleAgxGfxHandoffResultOk)
+    return AppleAgxRtkitSessionForceRunOff(
+        Session, Io, AppleAgxRtkitSessionResultTimeout);
+  return AppleAgxRtkitSessionResultOk;
+}
+
+/* Warm restart (EXP3049 / EXP3052 H1RWT ASCT_VERDICT C1): after an orderly stop (AP and IOP power 0x10, then RUN off)
+ * the firmware is quiesced, not reset. On RUN it does not run a boot path of its own: EXP3052 traced CPU_STATUS 0x40
+ * for 74 reads (RUNNING and STOPPED clear) and an empty outbox for 3 s. m1n1 rtkit_boot (rtkit.c) re-boots an IOP by
+ * setting RUN and sending IOP_PWR_STATE INIT (0x220) at once, "unconditionally to wake up a possibly sleeping IOP",
+ * then waits for HELLO; its ASC model counts a CPU as running when STOPPED is clear (proxyclient hw/asc.py).
+ * So the warm start: RUN; one CPU_STATUS read that must not show STOPPED (no RUNNING wait: that gate holds only on a
+ * CPU booting from reset); the boot machine's own first message (IOP power 0x220) sent now; CPU ready; then the GFX
+ * handoff exactly as the cold path (the provider re-armed it in RevalidateFirmwareUat). The management bootstrap that
+ * follows continues from AwaitingHello without sending 0x220 a second time. */
+APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuWarm(
+    APPLE_AGX_RTKIT_SESSION *Session, const APPLE_AGX_ASC_IO *Io,
+    APPLE_AGX_GFX_HANDOFF_STATE *Handoff, APPLE_AGX_ASC_U64 DeadlineMs) {
+  APPLE_AGX_RTKIT_SESSION_RESULT result;
+  APPLE_AGX_RTKIT_BOOT_OUTPUT output;
+  APPLE_AGX_ASC_U32 cpu_status = 0u;
+
+  if (Session == APPLE_AGX_RTKIT_SESSION_NULL ||
+      Io == APPLE_AGX_RTKIT_SESSION_NULL)
+    return AppleAgxRtkitSessionResultInvalidArgument;
+  if (Session->Running != APPLE_AGX_RTKIT_FALSE ||
+      Session->StopPhase != AppleAgxRtkitStopComplete)
+    return AppleAgxRtkitSessionResultInvalidState;
+  AppleAgxRtkitSessionResetForStart(Session);
+
+  result = AppleAgxRtkitSessionAscResult(
+      AppleAgxAscSetRun(Io, APPLE_AGX_ASC_TRUE));
+  if (result != AppleAgxRtkitSessionResultOk)
+    return result;
+  Session->Running = APPLE_AGX_RTKIT_TRUE;
+  result = AppleAgxRtkitSessionAscResult(AppleAgxAscReadCpuStatus(Io, &cpu_status));
+  if (result != AppleAgxRtkitSessionResultOk)
+    return AppleAgxRtkitSessionForceRunOff(Session, Io, result);
+  Session->WarmCpuStatus = cpu_status;
+  if ((cpu_status & APPLE_AGX_ASC_CPU_STOPPED) != 0u)
+    return AppleAgxRtkitSessionForceRunOff(
+        Session, Io, AppleAgxRtkitSessionResultInvalidState);
+  if (AppleAgxRtkitBootBegin(&Session->Boot, &output) != AppleAgxRtkitBootResultOk)
+    return AppleAgxRtkitSessionForceRunOff(
+        Session, Io, AppleAgxRtkitSessionResultInvalidState);
+  if (AppleAgxAscReadInboxControl(Io, &Session->InboxControlBeforeInit) ==
+      AppleAgxAscResultOk)
+    Session->InboxBeforeInitValid = APPLE_AGX_RTKIT_TRUE;
+  result = AppleAgxRtkitSessionSendOutput(Io, &output, DeadlineMs);
+  if (result != AppleAgxRtkitSessionResultOk)
+    return AppleAgxRtkitSessionForceRunOff(Session, Io, result);
+  if (AppleAgxAscReadInboxControl(Io, &Session->InboxControlAfterInit) ==
+      AppleAgxAscResultOk)
+    Session->InboxAfterInitValid = APPLE_AGX_RTKIT_TRUE;
+  Session->CpuReady = APPLE_AGX_RTKIT_TRUE;
   if (Handoff != APPLE_AGX_RTKIT_SESSION_NULL &&
       AppleAgxGfxHandoffInitialize(Handoff, DeadlineMs) !=
           AppleAgxGfxHandoffResultOk)
@@ -193,20 +256,27 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionCompleteManagementBootstrap(
       Session->StopPhase != AppleAgxRtkitStopIdle ||
       AppleAgxRtkitBootIsReady(&Session->Boot))
     return AppleAgxRtkitSessionResultInvalidState;
-  AppleAgxRtkitBootInitialize(&Session->Boot);
-  boot_result = AppleAgxRtkitBootBegin(&Session->Boot, &output);
-  if (boot_result != AppleAgxRtkitBootResultOk)
+  /* A warm start (AppleAgxRtkitSessionStartCpuWarm) already sent the boot machine's first message, the IOP power
+   * wake; continue from AwaitingHello. The cold path always arrives with Begun clear. */
+  if (Session->Boot.Begun == APPLE_AGX_RTKIT_FALSE) {
+    AppleAgxRtkitBootInitialize(&Session->Boot);
+    boot_result = AppleAgxRtkitBootBegin(&Session->Boot, &output);
+    if (boot_result != AppleAgxRtkitBootResultOk)
+      return AppleAgxRtkitSessionForceRunOff(
+          Session, Io, AppleAgxRtkitSessionResultInvalidState);
+    if (AppleAgxAscReadInboxControl(Io, &Session->InboxControlBeforeInit) ==
+        AppleAgxAscResultOk)
+      Session->InboxBeforeInitValid = APPLE_AGX_RTKIT_TRUE;
+    result = AppleAgxRtkitSessionSendOutput(Io, &output, DeadlineMs);
+    if (result != AppleAgxRtkitSessionResultOk)
+      return AppleAgxRtkitSessionForceRunOff(Session, Io, result);
+    if (AppleAgxAscReadInboxControl(Io, &Session->InboxControlAfterInit) ==
+        AppleAgxAscResultOk)
+      Session->InboxAfterInitValid = APPLE_AGX_RTKIT_TRUE;
+  } else if (Session->Boot.Phase != AppleAgxRtkitBootAwaitingHello) {
     return AppleAgxRtkitSessionForceRunOff(
         Session, Io, AppleAgxRtkitSessionResultInvalidState);
-  if (AppleAgxAscReadInboxControl(Io, &Session->InboxControlBeforeInit) ==
-      AppleAgxAscResultOk)
-    Session->InboxBeforeInitValid = APPLE_AGX_RTKIT_TRUE;
-  result = AppleAgxRtkitSessionSendOutput(Io, &output, DeadlineMs);
-  if (result != AppleAgxRtkitSessionResultOk)
-    return AppleAgxRtkitSessionForceRunOff(Session, Io, result);
-  if (AppleAgxAscReadInboxControl(Io, &Session->InboxControlAfterInit) ==
-      AppleAgxAscResultOk)
-    Session->InboxAfterInitValid = APPLE_AGX_RTKIT_TRUE;
+  }
 
   while (AppleAgxRtkitBootIsReady(&Session->Boot) ==
          APPLE_AGX_RTKIT_FALSE) {
