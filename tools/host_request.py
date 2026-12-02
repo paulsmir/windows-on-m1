@@ -118,6 +118,13 @@ STATUS_FIELDS = ("latch_deadline_expiries", "latch_poll_errors", "late_latches_i
                  "injected_refusals", "dropped_latches", "pending_refuse_swaps",
                  "pending_drop_latches", "abandoned_swap_id")
 MAX_COUNT = 64
+# AGX_ASC_TRACE images (m1n1 e15b41cb): host-armed GPU ASC trace for the TDR warm-stop drill.
+#   asctrace arm     arm the window (it opens on the management AP-power message, closes 200 ms after RUN
+#                    clears or 2 s after opening; an arm that never opens expires after 10 s)
+#   asctrace state   0 idle, 1 armed, 2 window open, 3 done;  asctrace disarm  close now and print the record
+# ret -1 = image without the gfx-asc node, -2 = already armed, Bad Command = image without the flag.
+P_HV_ASC_TRACE = 0xc60
+ASCT_COMMANDS = {"arm": 1, "state": 2, "disarm": 3}
 PCI_COMMAND = 0x04
 PCI_COMMAND_MSE = 0x2
 
@@ -167,6 +174,9 @@ def parse(text):
             continue
         if verb == "apgpio" and len(words) == 1:
             requests.append(("apgpio", 0))
+            continue
+        if verb == "asctrace" and len(words) == 2 and words[1].lower() in ASCT_COMMANDS:
+            requests.append(("asctrace", ASCT_COMMANDS[words[1].lower()]))
             continue
         if verb == "mmucfg" and len(words) == 1:
             requests.append(("mmucfg", 0))
@@ -267,6 +277,16 @@ def execute(proxy, requests):
                     lines.append(f"HOST_REQUEST trackb {tag} 0x{a:x}=0x{proxy.read32(a):08x}")
             if not active:
                 lines.extend(f"HOST_REQUEST trackb {tag} skipped (MCA1 not active)" for tag, _ in TRACKB_CLUSTER1)
+            continue
+        if verb == "asctrace":
+            try:
+                ret = proxy.request(P_HV_ASC_TRACE, count)
+            except Exception as error:  # Bad Command on images built without AGX_ASC_TRACE
+                lines.append(f"HOST_REQUEST asctrace unavailable {type(error).__name__}: {error}")
+                continue
+            if ret >= 1 << 63:
+                ret -= 1 << 64
+            lines.append(f"HOST_REQUEST asctrace cmd={count} ret={ret} (record + summary: HV: ASCT ...)")
             continue
         if verb == "apgpio":
             try:
