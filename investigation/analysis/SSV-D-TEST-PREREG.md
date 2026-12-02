@@ -57,3 +57,24 @@ d5442d02c19662f34947f05b5282481b21fc189f299240226dbe204593cd082e). Self-test SEL
   - Knob parity: the arm scripts differ only in the SSV line.
   - Armcheck: setup 0x38, 0 replace receipts, the registered fingerprint of the arm's setting for the traversal, k49 and k48,
     and launches = split replays.
+
+## EXP3055 result, recorded 2026-12-02 by the registered rule
+Relayed verbatim by the architect (summary sha256 898c5378... in EXP3055):
+
+| class | D (ms) | CI | prediction | reading |
+|---|---|---|---|---|
+| pos 0 | 0.0004 | | | |
+| pos 1 | 0.0009 | | | |
+| pos 2 | 0.0116 | [0.0085, 0.0150] | 0.106 | BELOW |
+| pos 3 | 0.0095 | [0.0086, 0.0104] | 0.056 | BELOW |
+| pos 4 | 0 | | | |
+
+- D_frame 0.0224 ms, bounds [0.0181, 0.0271].
+- The highs sum to 0.0271 < 0.03, so **SSV_VERDICT EXCLUDED** (not REGRESSION: the highs are > 0).
+- Armcheck: off [0000045e 00001f5a] and on [00000438 00001e22] in both pairs; k49 / k48 fingerprints changed as registered.
+  va_match 1.0000, drops 0.
+- Gates pos 0-3: all PASS_FLOAT_OPSCALE against Apple m183. SSV=1 arms: wer 0, err empty, suite 119/0.
+- Consequence, by the registered rule: the default stays off. The architect will decide KEEP / DROP later together with I1 in
+  a package; the 448 -> 384 thread case of 9aa3f9aaf71c9106 decides it.
+- The shared-store prediction (0.17 ms from the per-lane attribution) over-priced the stores ~8x. Store instruction count is
+  not where the per-lane part of D lives.
