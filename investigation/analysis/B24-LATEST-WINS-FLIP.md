@@ -237,3 +237,35 @@ Corrections:
   Not edited here (driver source, separate change).
 - GPU_CURRENT_STATE.md:6271 says "from existing traces" without naming EXP2382; the EXP2382 name comes from the ledger lines.
 No claim changed its conclusion. The proposal, invariants, UNKNOWN items and P1-P3 stand as written.
+
+## Result and registration 2026-12-02T16:24Z (architect ruling; text above not edited)
+P3 from existing receipts (EXP3037, package 3018, windowed GM 1280x720, tools/agx_mpo_receipt.py f0a8392e4).
+- Arms: poff 193 s, foff1 337 s, foff2 337 s. Receipts fresh: PublishWorkerRuns +86 / +162 / +162.
+- Delta H3SameLayerBusyL1 = 0 and delta HoldBusy = 0 in all three. HoldMerges = Set3Calls.
+- By the registered rule this is 0 /s, so **LEAD_ARM**.
+- Caveat, verbatim from the report: layer 1 accepts about 21 flips/s while GM renders about 48/s, so the zero proves that
+  latest-wins in the hold has nothing to recover (no same-layer refusal ever happened); it does not prove that the lead is the
+  lever for GM.
+- The "windowed GM presents by Blt" half of that caveat is withdrawn: EXP2996's ETW shows windowed GM independent-flipping
+  (266 IndependentFlip 413, 386 MMIOFlipMultiPlaneOverlay3 414 in 8.6 s).
+- What stays: in EXP3037, layer 1 accepted 21.2 flips/s and layer 0 2.2/s, while 47.7 presents/s reached the UMD. About 26/s
+  of the presents that reach the UMD neither flip nor get composed.
+**Decision: the KMD hold-overwrite half of this note (TRANSLATION items 1-2 and the S4/H4 counters) is DROP.** The hold never
+answered BUSY. The caps half (MaxQueuedMultiPlaneOverlayFlipVSync) stays open as a candidate below.
+
+Open: where the refused presents are refused. The KMD refuses none, so the refusal is above us: dxgkrnl / the DXGI flip queue.
+Two candidates. Deciders, registered before the C2PE run.
+- Data: the C2PE ETW pair. Per GM present (184 Present of the GM pid), take the next 266 IndependentFlip, then the 386
+  MMIOFlipMultiPlaneOverlay3 that hands the flip to us. A present without a 386 before the GM pid's next present is "not
+  flipped". Arrival phase = 184's QPC relative to the next 17 VSyncDPC.
+- **Cap (MaxQueuedMultiPlaneOverlayFlipVSync 1):**
+  - Reading: at least 80 % of not-flipped presents arrive while the previous layer-1 flip is still unreported (its 386 issued,
+    its 273 VSyncDPCMultiPlane report not yet seen).
+  - And their arrival phase is uniform: the share in the last 5.0 ms of the frame is 30 % +- 10 %.
+- **Lead (5.0 ms deadline):**
+  - Reading: at least 60 % of not-flipped or late presents arrive in the last 5.0 ms before the vblank. Uniform would be 30 %.
+  - The KMD timing ring agrees: SET3 after COMMIT_DEADLINE, committed at the next frame.
+- MIXED if both hold, NEITHER if neither does.
+- Events that would add evidence for the cap if present: 268 CancelFlip, 508 FlipManagerIFlipPresentCancel, 517 MmIoFlipRetry
+  (all absent in EXP2996).
+- P1 / P2 stay as written above.

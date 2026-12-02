@@ -204,3 +204,14 @@ instruction assembled from text. The assembler reproduces each of Apple's 11 aff
   - a gate (the traversal output gate must pass each variant before any timing);
   - the kit (MT series: Apple base arms + MT1 + MT2 per launch class, agx_k48_timing.py --per-launch --variant --prices
     from gpu/trav-gate 981c5dc7f, prices = the registration above).
+
+## Address note 2026-12-02T16:24Z (before any MT run; architect asked; the ratios do not move)
+- The registration ("MT price registration, first part") gives addresses in the oracle listing's numbering
+  (.local/metal-oracle/m183_e5c40.s, main program at +0x100):
+  - MT1 loads 0x1708 / 0x1710;
+  - MT2 loads 0x0d64 0x0d6c 0x1698 0x16d0 0x1708 0x1710 0x1760 0x17a4 0x17ec 0x17f4 0x17fc.
+- The blob section and the builder use the main-only numbering of the transplant blob (oracle minus 0x100): 0x1608 / 0x1610,
+  0x0c64 ... 0x16fc.
+- Both name the same instructions. Checked: the builder's 11 sites decode to the same text and bytes as the oracle lines
+  0x100 higher.
+- Neither registered text was wrong; only the numbering differed and was not stated.

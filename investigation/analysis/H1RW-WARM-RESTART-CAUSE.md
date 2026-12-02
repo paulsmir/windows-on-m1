@@ -128,3 +128,15 @@ Recovery for both runs: the H1RW kit's rollback (this run ended with no TDR, no 
   - (b) via the drill, the desktop stays: scanout is DCP, not the GPU firmware, but no new frame is ever rendered and
     applications fail at device creation or on the first submit.
 - Neither is recovery. B25 should record "warm restart not yet functional: firmware dead until reboot".
+
+## Note 2026-12-02T16:24Z (before EXP3052 / KIT-H1RWT runs; architect ruling; the registered readings above are not edited)
+- C1 is decided by its first clause: after the RUN set, every CPU_STATUS read has bit 0 = 0 and bit 1 = 0, and there is no
+  POP. The second clause ("bit 0 = 0 while quiesced with RUN still on") has no sample. Our stop path never reads 0x48 while
+  RUN is on, and no read is added to it. The verdict tool reports that clause as NOT_SAMPLED.
+- What C1 does not separate: difference 1 ("no wake message after RUN on a quiesced IOP") and difference 2 ("our CPU_STATUS
+  gate is valid only on a CPU booting from reset") give the same trace. The C1 fix group covers both:
+  - send IOP_PWR_STATE INIT after RUN;
+  - wait for the power ack / HELLO instead of CPU_STATUS on the warm path;
+  - re-arm the handoff (L1).
+  So a C1 verdict justifies that group, not one of the two causes alone.
+- The sealed kit's tool prints "ASCT_VERDICT C1" without this sentence; this note is the reading that applies.
