@@ -91485,3 +91485,22 @@ EXP3041 CORRECTION-2 2026-11-28T01:35:25Z (refs EXP3041 ACTUAL; architect wordin
 - The on arms did log: 22235 / 22375 launch records, 22208 / 22336 observe records, setup flags 0x3d.
 - The "about 2.2 % lower with the transplant" reading is withdrawn.
 - Cause: package defect in agx_d3d12_windows.cpp (shader_replace_load early return), GPU line fix b866355e2.
+
+EXP3042 ACTUAL 2026-12-02T13:58:49Z (refs EXP3042 BEFORE; D1A 30.0.3022.0 acceptance rerun on the resealed kit 669449f2, gate-boot.sh 3042 3041 EXP3041-trk49r; evidence .local/experiments/EXP3042-d1a/evidence). Written on 2026-12-02 after the quota stop. The chain ended on its own on 2026-11-28 (CHAIN3042_END rc=0 at 03:29:14Z); I verified every line below from the evidence, and nothing was re-run.
+- POSTSTAGE_RESET ABSENT (01:34:21Z). GUARD_STAGED / launcher guard post ACCEPT 3022.
+- Validity: BASELINE gpu_resets=0 tdr4101=0 at boot_age_s=55; DWM_DUMPS_START 0; validity gpu_resets=0.
+- TOOL_SUITE PASS=119 FAIL=0.
+- d1a step:
+  - D1A_D1 B D1_PASS: create_device=0x00000000, create_context=0xc00000bb.
+  - D1A_D1 A D1_PASS: legacy=1, create_context=0xc00000bb.
+  - D1A_D3D11 failures=0 on AGX.
+  - D1A_GL GL_PASS, GL_RENDERER Apple M1 (G13G).
+  - D1A_REGRESSION PASS.
+- RRQ_IDENTITY IDENTICAL fnv=f0188f81facdd45e, resets 0->0, tdr 0->0.
+- PERF: p1 55.886 fps and p2 55.79 fps, both VALID. PERF_GATE PASS worst=47.556 baseline=47.551 delta=+0.01%.
+- FULL: f1 8789, f2 8807, f3 8782, all VALID, mean 8792.7 (warm-up 8718). Recheck rc 55.827 fps.
+- Final checks: TACM_CHECK APPLIED 32/32; DWM_FAULTS 0 new 0; FINAL_RECEIPTS GPU_RESET none, pool failures 0; HV_TOTAL PACED=0 STORM=0 UNH=0 BUGCHECK=0; FINAL_WER WER_REPORTS 2 STOPS 0.
+- GATE_POINTS suite=119/0 rrq=IDENTICAL perf=[p1:VALID p2:VALID] full=[8789 8807 8782] mean=8792.7 default_c6=1. GATE_CS SKIPPED (no owner word for Steam). GATE_VERDICT GATE_PASS.
+- DEFJUDGE OK on all 7 arms (1.463.503.0 / 1.1.26100.4). V857GATE OK. diskwatch3 DW_BREACH_LINES 0 (DISK_END ssd 2946, inside 18863).
+- Rollback: 3022 removed, 2883 restaged on Problem 28, GUARD_END ACCEPT. GATE_BOOT_3042_DONE rc=0.
+- VERDICT (architect 2026-12-02): PASS. 30.0.3022.0 (3015 + D1a) is the standing candidate, supersedes 3015 and closes the reachable isolation defect. Next: its restart confirmation (D1 B then A as the regression check).
