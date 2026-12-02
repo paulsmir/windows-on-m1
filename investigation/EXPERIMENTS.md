@@ -92505,3 +92505,150 @@ EXP3055 ACTUAL 2026-12-02T18:11:46Z (refs EXP3055 BEFORE; chain3055.sh -> KIT-SS
 - Rollback: 3017 removed; 3022 restaged; GUARD_END ACCEPT package-30.0.3022.0. GATE_BOOT_3055_DONE rc=0, CHAIN3055_END rc=0.
 - Verdict: confirmed (SSV_VERDICT EXCLUDED). SHARED_STORE_VECTORIZE=1 saves 0.0224 ms per frame, bounds [0.0181, 0.0271], against the registered 0.17 ms (exclusion 0.03). Both registered classes came in BELOW: pos2 0.0116 vs 0.106, pos3 0.0095 vs 0.056. No breakage outside the traversal was observed.
 - Next: lossless log compression (inside image 10875 MiB before this kit), then K48MUT4.
+
+EXP3056 HARDWARE BEFORE 2026-12-02T18:15:51Z:
+K48MUT4 - K48MUT3R's reshaped mutation set 2 + M6, M6M9, M_all4 (architect order 2026-12-02 after the load-chain correction).
+Preregistration, written before any run. Kit from KIT-K48MUT3R-8729d2a8e (that kit has not run; it is withdrawn in favour of this one).
+
+REVISION (what changes against the K48MUT3 text below):
+R1 variants added (Apple bytes under blob/ only; built in .local/k48-mutations2, tools/build_mutations4.py for the two new ones):
+   - M6     our row-base form at the 32 pre-loop loads of Apple's k48 (uniform base u0_u1 + per-load `iadd rT, k, row`
+            instead of Apple's re-formed GPR pair `iadd r55, r47, u1 ; mov r54, r46`), the existing set-2 blob, unchanged:
+            ff25f5c549d5c70aff181ec118340f1e584b71dc13729a80e083196d91aec7ed; CHECK PASS undeclared_diffs 0, M6_ADDR_EQ PASS 20000
+            trials, ABI_EQUALITY PASS, nr_gprs 128 (832-thread tier).
+   - M6M9   M6 + M9 (both edit the 16-stage early-exit chain): cec548b5c3ec06b2e524e3fd98f11fc1da13e20969a0d8d01af7483805ff2fc4;
+   - M_all4 M2pBF + M8a + M8b + M9 + M10 + M6 (replaces M_all3): 8a2392cc81712fb1ac034bd5c5db765a51bf79661f932bd42d7453950d788054.
+   Both new ones: check_mutation2.py CHECK PASS undeclared_diffs 0, ABI_EQUALITY PASS, CFSIM_EQUIV PASS (600 trials x 32 lanes,
+   0 mismatches), nr_gprs 128 / max r63 (832-thread tier). In the combinations M6 uses r61 / r62 / r63 (M9 holds its stage flag in
+   r60l across the chain); proven a register rename only: the set-4 builder with r60/r61/r62 reproduces the M6 blob's main bytes
+   exactly and the r61-63 form equals it after renaming (summary.json _m6_rename).
+R2 registered readings for M6 (before data): op-count model 0.003 ms (NONE); offset count 0.085 ms (withdrawn as extra work,
+   kept as a reading the data may refute; LOAD-CHAIN-MODEL.md correction a92ba6b43); pre-loop depth sum 0.131 ms. Class OWNS at
+   >= 0.05 ms. If M6 is below OWNS, the depth-sum and offset readings are refuted for the pre-loop chain and the residual moves to
+   the loop (+3 ops, +6 depth: M2pBF - M2pBE prices site F) or to non-address forms.
+R3 RESIDUAL RULE over the enlarged set, no double counting: explained = dT(M2pBE) + dT(M8a) + dT(M8b) + dT(M10) + dT(M6M9) (the
+   pair replaces both M6 and M9 in the sum: they edit the same chain); EXPLAINED if explained >= 0.6 x 0.189 = 0.1134 ms.
+   M6 x M9: dT(M6M9) against dT(M6) + dT(M9); a pair well below the sum (< 0.7 x, with the sum > 0.02 ms) = one chain counted twice.
+   INTERACTION: M_all4 against dT(M2pBF) + dT(M8a) + dT(M8b) + dT(M10) + dT(M6M9).
+R4 base and rollback STANDING 30.0.3022.0 (BASE-3022-bench); guest address from .local/bench-net.conf (no address in the kit).
+   Exclusion as before: a variant whose gate is not PASS_* is excluded; M6M9 needs M6 and M9, M_all4 needs all its parts.
+   Timing arms: off1, the passed variants (9), off2 - two arms more than K48MUT3 (about 25 min).
+
+WHY THIS HYPOTHESIS (in addition to K48MUT3's):
+1. EXP3023: M2 (+1 dependent op on 30 of Apple's load-address paths) +0.094 ms; residual 0.073 ms after M1-M3.
+2. LOAD-CHAIN-MODEL (834c73a16 + a92ba6b43): before the loop ours and Apple have the same op count on load-address paths
+   (58 / 57) but ours is deeper (chain sum +42 there); M6 is exactly that form and discriminates the three readings.
+
+--- K48MUT3 text (parent, unchanged) ---
+K48MUT3 - reshaped mutation set 2 of Apple's k48 binary (architect reshape 2026-11-27; replaces the withdrawn KIT-K48MUT2) -
+preregistration, written before any run
+
+WHAT: the hardware-validated K48MUT package (AGX-K48MUT-8729d2a8e-signed, 30.0.3016.0, EXP3023; SHA256SUMS
+bd0cc042bb394dad7614e724e704f64a5cad8a8a461a0c82fa9b5f61f3f1a621), unchanged; tools from gpu/trav-gate 4aff48f89. Each variant =
+Apple's k48 main with exactly one of OUR forms (blobs under blob/ only; .local/k48-mutations2 REPORT.md):
+- base   k48t.agxr d7ae1dd78ff29ba4e1fb4ff0c02e049577e1b7fc0638942bed4e144b8628761d (EXP3022/3023 reference = off arms)
+- M2pBF  the M2 shift split at Apple's loads matching OUR real pure-shift sites B..F (9 loads; byte-identical to set-1 M2 there);
+         79d1d30f470c66350b35e87e99ffba721f86d3dd68829444c653f3e4af3abf6f
+- M2pBE  the same without in-loop site F; 23a2ca7a8b04aa028d7b5c816224ddce2bffdbd9069aefc1b30025a7ea2f5d07
+  (site A, the unverified 0xcc .TODO encoding, is dropped: M2pBF, M2pBE and through M2pBF M_all3 each lost it; ~3-5 us)
+- M8a    register-cache hints cleared only; 1f8a4994de8bfb26512a4fe61ef416abaadd368d6c20f634bf57bf63628ae285
+- M8b    discard hints cleared only (M8a + M8b = the set-1 M3 bytes); 845d96bd31ab82d22e3dae996a98433b1e4fb0ea0fb735e9dabc74871a886c39
+- M9     our 16-stage pre-loop early-exit form (per-stage else_fcmp / mov_imm / pop_exec triplets + flag re-test) in place of Apple's
+         shared pop_exec ladder; fda547e11e6c0b84bcbcfa55b7f460c4065101205b091c5bc574e4d3c1f17923
+- M10    our in-loop order: the 0x1160 / 0x117a loads issued before the guard on 0x1134 (Apple: guard first); pure permutation,
+         data flow unchanged; a439b39e1f1f0fc375340fd6145772578fc5598dfed6c3faf5efacce9c04c2c9
+- M_all3 M2pBF + M8a + M8b + M9 + M10; fb16a416bbec9fc5116002f14a65534ecff0204b588ddc042dbcdae1d8b7312c
+NOT BUILT (premise did not survive the listing; evidence in REPORT.md): M5 (our 34 extra loop movs are store-data copies, not on
+load chains), M6 (the GPR row base serves only the 32 pre-loop loads, same op count and depth per stage as ours), M7 (only a
+2-load safe subset possible, predicted 0.000). M11 (ballot/atomic sequence) not built: not cheap.
+Construction proof: agx_rewrite declared edits; check_mutation CHECK PASS undeclared_diffs 0 (M2pBF M2pBE M8a M8b M10 with the set-1
+checker; M9 and M_all3 with check_mutation2.py, which additionally admits exactly two declared edit kinds - branch retarget to a new
+instruction (8) and branch deletion (3), on the branch-offset encoding the rewriter already re-encodes - and fails on anything
+else: passes all 11 earlier variants, fails a tampered retarget); ABI_EQUALITY PASS (20 rows, 2000 trials) for all; all <= 128
+GPRs (832 tier). New instruction bytes: else_fcmp / pop_exec identical to Apple's own at 0x306 / 0x4f2; if_icmp / mov_imm /
+fcmpsel non-field bits equal to the same kinds in Apple's and our binaries. Control flow: per-lane exec-stack simulator
+(applegpu semantics) CFSIM_EQUIV PASS 600 trials x 32 lanes, 0 mismatches for M9, M10, M_all3 (which lanes exit at which stage,
+later lane masks, final exec state); negative controls fail (flipped stage-6 flag, wrong re-test polarity). Not covered: data
+values, timing, hardware exec-mask behaviour beyond applegpu's model, a stage jump retargeted to a wrong triplet (taken only with
+no active lanes; rests on the checker). M10's early loads: same encoding class as our speculatively issued loads, same address
+set for the lanes that passed the 0x1110 guard; hardware speculation behaviour not proven - the output gate decides.
+
+WHY THIS HYPOTHESIS:
+1. EXP3023: k48 is bound by serial-chain latency (M2 ~3 us per dependent op on a load-address path; M4: instruction count free).
+2. The two forms still on the serial path and unpriced are control flow: the pre-loop 16-stage exit form and the in-loop
+   guard-vs-load order; the hints (M3) are split to know which kind carries the 0.021 ms.
+3. M2pBF/M2pBE preregister the fold fix's hardware number on our k48 and the in-loop per-site price.
+
+PRICED EXPECTATIONS (two models for control flow):
+- M9: (a) 3.14 us per dependent op added on the serial path: 35 ops per thread outside the loop -> 0.110 ms (Rule E 0-0.18), OWNS;
+  (b) exec-mask ops cost only their issue (bounded by M4: <= ~0.16 us per op) -> 0.006 ms, NONE. dT(M9) decides between them.
+- M10: (a) 0 ops added -> 0.000; (b) zero or negative (one exposed load latency saved per iteration vs 2 speculative loads for
+  failing lanes).
+- M2pBF 0.028 (S) / 0.019-0.021 (E); M2pBE 0.025 (S) / 0-0.021 (E); M8a 0.011, M8b 0.010; M_all3 0.159 (a) / 0.055 (b).
+CLASSES (fixed): OWNS >= 0.05 ms; CONTRIBUTES 0.02-0.05; NONE < 0.02; INVALID per variant on < 500 jobs or CI > 0.02; series
+INVALID on off drift > 0.02 ms or < 500 off jobs.
+RESIDUAL RULE (fixed now, set2_summary.py): explained = dT(M2pBE) + dT(M8a) + dT(M8b) + dT(M9) + dT(M10) against 0.189 (M3 not
+counted separately); EXPLAINED if explained >= 0.6 x 0.189 = 0.1134. Predicted: 0.156 under (a) EXPLAINED, 0.052 under (b)
+RESIDUAL.
+CALIBRATION: b = dT(M2pBF) - dT(M2pBE), a = (0.0941 - 5b)/18; MODEL_FALSIFIED if a < 0 or b's upper bound < 0.
+INTERACTION: M_all3 vs the sum of M2pBF, M8a, M8b, M9, M10.
+GATE: every variant first runs the output gate (600th k48 dispatch, the variant as the shadow); PASS_EXACT / PASS_SORTED /
+PASS_FLOAT admits it to timing (criterion unchanged). M9 and M10 change control flow and load order: a gate FAIL excludes them
+and is reported as a construction defect, not a price.
+TIMING: same boot, GM HD PERF traced, SPLIT_TAGS=97efffb3,b1db88bf; arms off1 (base) M2pBF M2pBE M8a M8b M9 M10 M_all3 off2 (base);
+agx_k48_timing.py --variant; set2_summary.py on its output.
+EXCLUSION RULE (architect ruling 2026-11-27): a variant whose gate is not PASS_EXACT / PASS_SORTED / PASS_FLOAT is excluded and
+recorded. A hang, reset or TDR in a variant's gate arm stops the kit (STOP rule) and excludes that variant and its dependants
+(M_all3 if M9 or M10 falls); the remaining variants continue only in a new boot on a cleanly recovered device, with
+K48_VARS=<the remaining subset> (validated against the variant list before any arm). Edit kinds: branch retarget and branch
+deletion on verified branch encodings are permitted (architect ruling, explicit extension), each admitted by its own checker
+with a negative control (check_mutation2.py).
+DEFENDER RULE, KNOBS (K48_GATE_ONLY / K48_TIMING_ONLY / K48_VARS), STOP and RECOVERY as K48MUT. LENGTH: 7 gate arms + 9 timing arms ~ 4.5 h:
+K48_GATE_ONLY=1 first, K48_TIMING_ONLY=1 in the next boot.
+RECOVERY: rollback to 30.0.2883.0 (accepted).
+KIT (parent, superseded by R4/this kit) = KIT-K48MUT3R-8729d2a8e. Kit selftest: SELFTEST_PASS (blob pins, set2_summary on a synthetic series,
+k48 preamble run).
+Run: CAND_DIR=/Volumes/pwdev/public_windows/.local/experiments/AGX-K48MUT-8729d2a8e-signed bash k48-boot.sh <N> <prevN> <prevDir> <before-file>
+
+RESEAL 2026-11-28 (architect: the TRK49 timing-only defect class and the self-test rule after EXP3036). Package, gates, timing
+arms, verdict rules and every tool unchanged. Changes:
+- K48_TIMING_ONLY=1 no longer arms anything by itself. Each class is admitted only from a prior verdict file of THIS package:
+  K48_PRIOR_GATES=<prior evidence dir> (verdict files + GATE-FILES-SHA256.txt), K48_PRIOR_SHA=<sha256 of that list>,
+  K48_PRIOR_PKG=<sha256 of this candidate's SHA256SUMS>; a missing, unlisted or mismatched file refuses that class; the live
+  pass test decides. Every gate boot writes GATE-FILES-SHA256.txt and logs its hash (GATE_FILES) for a later timing-only boot.
+- self-test: import closure of every kit Python tool under python3 -I; stubbed dry runs of k48-steps.sh in every mode (default,
+  K48_GATE_ONLY=1, timing-only with a synthetic prior that contains a FAILED class, wrong list hash, wrong package, no prior,
+  and the class selection knob where the kit has one) entering every step function (gate-only enters validity qgate settle k48
+  by design); the failed class is never armed; foreign names.
+
+BENCH ADDENDUM (before the run):
+- Kit KIT-K48MUT4-8729d2a8e:
+  - SHA256SUMS 092bf70b, 70 OK. BEFORE-K48MUT4 2f6cbd00.
+  - Offline selftest SELFTEST_PASS. No missing path.
+  - The guest address comes from .local/bench-net.conf; parse checked earlier, and a missing file stops the kit before any guest call.
+  - Verified by the bench and the architect.
+  - Replaces the retired KIT-K48MUT3R-8729d2a8e, which was never run.
+- Package: AGX-K48MUT-8729d2a8e-signed 30.0.3016.0, SHA256SUMS bd0cc042, 8 OK.
+- Run form, boot 1 of 2: CAND_DIR=<package> K48_GATE_ONLY=1 k48-boot.sh 3056 3055 EXP3055-ssv <this body>.
+  - Nine gate arms. No suite, no perf gate, no timing.
+- Boot 2 (EXP3057) is planned as K48_TIMING_ONLY=1 with:
+  - K48_PRIOR_GATES = this boot's evidence;
+  - K48_PRIOR_SHA = sha256 of this boot's GATE-FILES-SHA256.txt, recomputed by the bench;
+  - K48_PRIOR_PKG = bd0cc042....
+  - The admission lines go to the architect before the first timing arm.
+- Exclusion rule (architect): a hang, reset or TDR in a gate arm stops the kit and excludes that variant and its dependants:
+  - M9 or M6 falling takes M6M9 and M_all4 with it;
+  - M10 falling takes M_all4.
+  - Continuation goes in a new boot, with K48_VARS, on a cleanly recovered device.
+- Base / rollback: STANDING 3022 (BASE-3022-bench). The previous guest EXP3055-ssv has 3022 staged after the SSV rollback (GUARD_END ACCEPT).
+- Disk: inside the image there was 8297 MiB before this run.
+  - Lossless gzip of 95 logs (EXP28xx-EXP302x, older than 2 days, 10.3 GiB) was done first, with a manifest in COMPRESSED_LOGS_MANIFEST.tsv.
+  - diskgate2 runs again in the chain.
+- Pre-kit checks:
+  - Presence clear.
+  - AppX, servicing and MoUsoCoreWorker quiet.
+  - Wi-Fi: NOT RUN.
+- Monitoring: diskwatch3 + defwatch/defjudge + v857gate.
+- Power: host-Mac port + hub charging input.
+- Evidence: .local/experiments/EXP3056-k48mut4/.
+- Launcher launch-kbd3056.sh sha256 4698fb1fbdd55dd8 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f607d0d5d.
