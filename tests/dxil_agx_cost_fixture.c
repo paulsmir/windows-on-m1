@@ -1215,6 +1215,52 @@ synthetic_mem_chains(unsigned mode)
    return b.shader;
 }
 
+/* SPEC1 (APPLE_AGX_SPEC_GUARDED): a = load u0[e]; if (a.x != 0) { <arm>; store u1[e] = b }.
+ * The arm's load b reads u0 at an index independent of a unless noted. Loads get
+ * ACCESS_CAN_SPECULATE only from the UMD's soft-fault pass (--soft-fault-loads), as in production.
+ *  0 b = load u0[e + 4096]   -> hoisted with --soft-fault-loads, kept without (no CAN_SPECULATE)
+ *  2 a device store to u1 before b in the arm       -> kept (rule 3)
+ *  3 c = load u0[e + 8192]; b = load u0[c]          -> both hoisted (c leaves first, then b's source is outside)
+ *  (VOLATILE / COHERENT refusal is covered on real captures: the synthetic lowering drops those flags)
+ *  5 the whole thing inside a loop                  -> hoisted above the if, still inside the loop */
+static nir_shader *
+synthetic_spec(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "spec1-guarded");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+   const enum gl_access_qualifier ro = ACCESS_NON_WRITEABLE;
+   nir_def *e = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_loop *loop = mode == 5 ? nir_push_loop(&b) : NULL;
+   nir_def *a = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, e, 4),
+                              .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE, .align_mul = 4);
+   nir_push_if(&b, nir_ine_imm(&b, a, 0));
+   if (mode == 2)
+      nir_store_ssbo(&b, a, nir_imm_int(&b, 1), nir_amul_imm(&b, e, 4), .write_mask = 1, .access = ACCESS_NON_READABLE,
+                     .align_mul = 4);
+   nir_def *idx = nir_iadd_imm(&b, e, 4096);
+   if (mode == 3) {
+      nir_def *c = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, nir_iadd_imm(&b, e, 8192), 4),
+                                 .access = ro, .align_mul = 4);
+      idx = nir_iand_imm(&b, c, 0xffff);
+   }
+   nir_def *v = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_amul_imm(&b, idx, 4), .access = ro, .align_mul = 4);
+   nir_store_ssbo(&b, v, nir_imm_int(&b, 1), nir_iadd_imm(&b, nir_amul_imm(&b, e, 4), 1 << 20), .write_mask = 1,
+                  .access = ACCESS_NON_READABLE, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   if (loop) {
+      nir_break_if(&b, nir_ieq_imm(&b, a, 7));
+      nir_pop_loop(&b, loop);
+   }
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* SPEC1: loads the projected compiler moved onto untaken paths (weak: the pinned compiler has none) */
+__attribute__((weak)) unsigned agx_win32_spec_hoisted = 0;
+
 static void
 print_forward_oracle(nir_shader *nir)
 {
@@ -1481,6 +1527,7 @@ main(int argc, char **argv)
    bool d3d_robust = true, print_nir = false, print_lowered = false, in_bounds = false;
    bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false, hex_main = false;
    bool print_part = false;
+   const char *emit_part = NULL;
    bool shared_store_oracle = false;
    bool shared_forward_oracle = false;
    bool crawl_bindful = false, srv_static_first = false, print_bindings = false, print_samples = false;
@@ -1497,6 +1544,8 @@ main(int argc, char **argv)
       print_selected |= !strcmp(argv[a], "--print-selected");
       hex_main |= !strcmp(argv[a], "--hex-main"); /* N6: the main function's bytes */
       print_part |= !strcmp(argv[a], "--print-part"); /* M1/Q3: the part layout the replace path rewrites */
+      if (!strncmp(argv[a], "--emit-part=", 12))
+         emit_part = argv[a] + 12; /* ours-as-AGXR: the compiled part's binary bytes */
       fs_backend |= !strcmp(argv[a], "--fs-backend"); /* rc123: FS through the backend */
       print_lowered |= !strcmp(argv[a], "--print-lowered"); /* after the D3D lowering */
       crawl_bindful |= !strcmp(argv[a], "--crawl-bindful"); /* T5b step A */
@@ -1533,6 +1582,8 @@ main(int argc, char **argv)
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-stores=%u", &reads) == 1 && reads <= 8) {
       nir = synthetic_shared_stores(reads);
       shared_store_oracle = true;
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-spec=%u", &reads) == 1 && reads <= 5 && reads != 1 && reads != 4) {
+      nir = synthetic_spec(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-mem-chains=%u", &reads) == 1 && reads <= 5) {
       nir = synthetic_mem_chains(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-forward=%u", &reads) == 1 && reads <= 14) {
@@ -1740,7 +1791,18 @@ translated:
    struct agx_shader_part part = {0};
    if (production)
       key.reserved_preamble = reserved_preamble; /* agx_nir_layout_uniforms */
+   agx_win32_spec_hoisted = 0;
    agx_compile_shader_nir(nir, &key, &part);
+   if (print_part)
+      printf("SPEC hoisted %u\n", agx_win32_spec_hoisted);
+   if (emit_part) {
+      FILE *f = fopen(emit_part, "wb");
+      if (!f || fwrite(part.binary, 1, part.info.binary_size, f) != part.info.binary_size) {
+         fprintf(stderr, "cannot write %s\n", emit_part);
+         return 4;
+      }
+      fclose(f);
+   }
    if (shared_store_oracle)
       print_shared_oracle(nir);
    if (shared_forward_oracle)
@@ -1752,10 +1814,10 @@ translated:
    }
    if (print_part)
       printf("PART binary %u preamble_offset %u main_offset %u main_size %u has_preamble %u nr_gprs %u nr_preamble_gprs %u "
-             "push_count %u rodata_offset %u rodata_size_16 %u scratch %u preamble_scratch %u texture_states %u sampler_states %u\n",
+             "push_count %u rodata_offset %u rodata_base %u rodata_size_16 %u scratch %u preamble_scratch %u texture_states %u sampler_states %u\n",
              part.info.binary_size, part.info.preamble_offset, part.info.main_offset, part.info.main_size,
              (unsigned)part.info.has_preamble, part.info.nr_gprs, part.info.nr_preamble_gprs, part.info.push_count,
-             part.info.rodata.offset, part.info.rodata.size_16, part.info.scratch_size, part.info.preamble_scratch_size,
+             part.info.rodata.offset, part.info.rodata.base_uniform, part.info.rodata.size_16, part.info.scratch_size, part.info.preamble_scratch_size,
              part.info.texture_state_count, part.info.sampler_state_count);
    if (hex_main) {
       printf("MAIN HEX ");

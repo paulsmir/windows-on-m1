@@ -1544,6 +1544,287 @@ agx_win32_shared_forward(nir_shader *nir)
 '''
 
 
+# SPEC1 (investigation/analysis/SPECULATE-GUARDED-LOADS.md): GravityMark's k49
+# (6cf11e8ab1db88bf) evaluates short-circuit conditions on fields of one
+# record: load field 193 -> test -> if -> load field 195 inside the arm. Apple's
+# m207 loads the record once before the branch. Under soft faults (the
+# feature that set ACCESS_CAN_SPECULATE) the arm's load may run on the untaken
+# path, but nir_opt_peephole_select only flattens small arms and nothing else
+# hoists it. APPLE_AGX_SPEC_GUARDED=1 moves such loads, with their pure ALU
+# address chain, into the block before the if. Default off pending a hardware D
+# test. Read once per process.
+SPEC_KEEP = r'''/* SPEC1 keep rule (RC96 kind): with APPLE_AGX_SPEC_GUARDED=1 a compute shader is
+ * compiled twice, as is and with the hoisting pass, and the hoisted result is
+ * kept only if the pass moved a load, the thread count holds and the main
+ * part's batch-waits (wait groups that wait on a device load issued since the
+ * previous group) do not rise; otherwise the unchanged result is used. */
+static thread_local int agx_win32_spec_depth;
+
+static unsigned
+agx_win32_batch_waits(const struct agx_shader_part *p)
+{
+   static FILE *sink;
+   if (!sink) {
+#ifdef _WIN32
+      sink = fopen("NUL", "w");
+#else
+      sink = fopen("/dev/null", "w");
+#endif
+   }
+   if (!sink || !p->binary)
+      return UINT32_MAX;
+   uint8_t *code = (uint8_t *)p->binary + p->info.main_offset;
+   unsigned i = 0, loads = 0, bw = 0;
+   bool prev_wait = false;
+   while (i + 1 < p->info.main_size) {
+      if (code[i] == 0x08 && code[i + 1] == 0x00)
+         break;
+      signed len = agx2_disassemble_instr((BITSET_WORD *)(code + i), sink, i, false);
+      if (len == 0)
+         return UINT32_MAX;
+      const unsigned l = (unsigned)abs(len);
+      if ((code[i] & 0x7f) == 0x38 && l == 2) { /* wait */
+         if (!prev_wait) {
+            bw += loads > 0;
+            loads = 0;
+         }
+         prev_wait = true;
+      } else {
+         prev_wait = false;
+         if ((code[i] & 0x7f) == 0x05) /* device_load */
+            ++loads;
+      }
+      i += l;
+   }
+   return bw;
+}
+
+static void agx_win32_compile_shader_nir_inner(nir_shader *nir, struct agx_shader_key *key,
+                                               struct agx_shader_part *out);
+
+void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                       struct agx_shader_part *out)
+{
+   if (agx_win32_spec_depth || nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_spec_guarded_enabled()) {
+      agx_win32_compile_shader_nir_inner(nir, key, out);
+      return;
+   }
+   nir_shader *clone = nir_shader_clone(NULL, nir);
+   struct agx_shader_part spec;
+   ++agx_win32_spec_depth;
+   agx_win32_spec_active = false;
+   agx_win32_compile_shader_nir_inner(nir, key, out);
+   agx_win32_spec_active = true;
+   agx_win32_spec_moved = 0;
+   agx_win32_compile_shader_nir_inner(clone, key, &spec);
+   agx_win32_spec_active = false;
+   --agx_win32_spec_depth;
+   const unsigned bw0 = agx_win32_batch_waits(out), bw1 = agx_win32_batch_waits(&spec);
+   const bool keep = agx_win32_spec_moved > 0 &&
+                     (agx_win32_spec_guarded_level() == 2 ||
+                      (spec.info.stats.threads >= out->info.stats.threads && bw1 != UINT32_MAX && bw1 <= bw0));
+   agx_win32_spec_hoisted = keep ? agx_win32_spec_moved : 0;
+   if (keep) {
+      free(out->binary);
+      *out = spec;
+   } else {
+      free(spec.binary);
+   }
+   ralloc_free(clone);
+}
+
+static void
+agx_win32_compile_shader_nir_inner(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out)
+{
+'''
+SPEC_KEEP_ANCHOR = '''void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                       struct agx_shader_part *out)
+{'''
+SPEC_GUARDED = r'''/* SPEC1 (native-asahi-latency-schedule.py, APPLE_AGX_SPEC_GUARDED=1): hoist
+ * guarded buffer loads above their if. In the first block of an if's then- or
+ * else-arm, a load L moves to the end of the block before the if when
+ *  1 L is a buffer load (load_global, load_global_constant, load_ssbo) with
+ *    ACCESS_CAN_SPECULATE and without VOLATILE / COHERENT / ATOMIC. The UMD sets
+ *    CAN_SPECULATE only when the KMD reports soft faults (RegionC fault_control
+ *    0xb read back; EXP2013: an unmapped compute read returns 0, no fault), so
+ *    running L on the untaken path cannot fault, and its value is then unused;
+ *  2 every source of L is defined outside the arm, or by ALU / load_const
+ *    instructions earlier in the same block whose sources satisfy the same
+ *    rule (at most AGX_WIN32_SPEC_CHAIN of them, moved with L in order);
+ *  3 nothing before L in that block is a store, atomic, barrier, call or any
+ *    other intrinsic with a side effect (it would otherwise order L);
+ *  4 at most AGX_WIN32_SPEC_PER_ARM loads leave one arm per round, so the added
+ *    work and live ranges stay bounded.
+ * The block before the if ends at the if, so L only crosses the branch and the
+ * computation of its condition. That computation is a read of registers, and
+ * this invocation writes no memory there. Repeated rounds let a load climb
+ * nested ifs. A loop is never left: an if inside a loop has its preceding
+ * block in the same loop. */
+#include "c11/threads.h"
+
+#define AGX_WIN32_SPEC_PER_ARM 2
+#define AGX_WIN32_SPEC_CHAIN 8
+#define AGX_WIN32_SPEC_ROUNDS 4
+
+/* loads moved onto paths that did not run them in the kept result (read by
+ * the offline fixture; nothing in the driver reads it) */
+unsigned agx_win32_spec_hoisted;
+/* set only by the keep-rule wrapper around agx_compile_shader_nir */
+static thread_local bool agx_win32_spec_active;
+static thread_local unsigned agx_win32_spec_moved;
+
+/* 0 off; 1 on with the keep rule; 2 measurement only (keep any hoisted result,
+ * even at a lower thread count): exactly "1" or "2" */
+static int
+agx_win32_spec_guarded_level(void)
+{
+   static int level = -1;
+   if (level < 0) {
+      const char *env = getenv("APPLE_AGX_SPEC_GUARDED");
+      level = env && (env[0] == '1' || env[0] == '2') && !env[1] ? env[0] - '0' : 0;
+   }
+   return level;
+}
+
+static bool
+agx_win32_spec_guarded_enabled(void)
+{
+   return agx_win32_spec_guarded_level() != 0;
+}
+
+static bool
+agx_win32_spec_candidate(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_global && intr->intrinsic != nir_intrinsic_load_global_constant &&
+       intr->intrinsic != nir_intrinsic_load_ssbo)
+      return false;
+   const enum gl_access_qualifier a = nir_intrinsic_access(intr);
+   return (a & ACCESS_CAN_SPECULATE) && !(a & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+}
+
+static bool
+agx_win32_spec_side_effect(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call || instr->type == nir_instr_type_jump)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   return !(nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE);
+}
+
+struct agx_win32_spec_chain {
+   nir_instr *ins[AGX_WIN32_SPEC_CHAIN];
+   unsigned n;
+};
+
+/* rule 2: add the in-block definitions L needs (depth first, definitions
+ * before uses); false if one is not movable or the chain is too long */
+static bool
+agx_win32_spec_collect(nir_block *block, nir_def *def, struct agx_win32_spec_chain *c)
+{
+   nir_instr *d = nir_def_instr(def);
+   if (d->block != block)
+      return true;
+   for (unsigned k = 0; k < c->n; ++k) {
+      if (c->ins[k] == d)
+         return true;
+   }
+   if (d->type != nir_instr_type_alu && d->type != nir_instr_type_load_const)
+      return false;
+   if (d->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(d);
+      for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
+         if (!agx_win32_spec_collect(block, alu->src[s].src.ssa, c))
+            return false;
+      }
+   }
+   if (c->n == AGX_WIN32_SPEC_CHAIN)
+      return false;
+   c->ins[c->n++] = d;
+   return true;
+}
+
+static bool
+agx_win32_spec_arm(nir_block *pred, nir_block *head)
+{
+   unsigned moved = 0;
+   bool progress = false;
+   nir_foreach_instr_safe(instr, head) {
+      if (moved == AGX_WIN32_SPEC_PER_ARM)
+         break;
+      if (agx_win32_spec_candidate(instr)) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         struct agx_win32_spec_chain c = {.n = 0};
+         bool ok = true;
+         for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs && ok; ++s)
+            ok = agx_win32_spec_collect(head, intr->src[s].ssa, &c);
+         if (!ok)
+            continue;
+         for (unsigned k = 0; k < c.n; ++k)
+            nir_instr_move(nir_after_block(pred), c.ins[k]);
+         nir_instr_move(nir_after_block(pred), instr);
+         ++moved;
+         ++agx_win32_spec_moved;
+         progress = true;
+         continue;
+      }
+      if (agx_win32_spec_side_effect(instr))
+         break; /* rule 3 */
+   }
+   return progress;
+}
+
+static bool
+agx_win32_spec_cf_list(struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         nir_block *pred = nir_cf_node_as_block(nir_cf_node_prev(node));
+         progress |= agx_win32_spec_arm(pred, nir_if_first_then_block(nif));
+         progress |= agx_win32_spec_arm(pred, nir_if_first_else_block(nif));
+         progress |= agx_win32_spec_cf_list(&nif->then_list);
+         progress |= agx_win32_spec_cf_list(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop:
+         progress |= agx_win32_spec_cf_list(&nir_cf_node_as_loop(node)->body);
+         break;
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+static bool
+agx_win32_spec_guarded(nir_shader *nir)
+{
+   if (!agx_win32_spec_active)
+      return false;
+   bool any = false;
+   for (unsigned round = 0; round < AGX_WIN32_SPEC_ROUNDS; ++round) {
+      bool progress = false;
+      nir_foreach_function_impl(impl, nir)
+         progress |= nir_progress(agx_win32_spec_cf_list(&impl->body), impl, nir_metadata_control_flow);
+      if (!progress)
+         break;
+      any = true;
+   }
+   return any;
+}
+
+'''
+
+
 # RC124 (EXP2140): GravityMark's full-screen PS 428487da needs 296 halfregs
 # against 256 and spills 152 values. At the peak about 27 of ~190 live 32-bit
 # values are interpolated inputs loaded at the top (nir_opt_sink places a load
@@ -1787,13 +2068,15 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + REMAT + 'static void\nagx_optimize_nir(')
+                SHARED_VECTORIZE + SHARED_FORWARD + SPEC_GUARDED + REMAT + 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
+    text = once(text, SPEC_KEEP_ANCHOR, SPEC_KEEP)
     text = once(text, '''   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |''',
                 '''   /* I1 (native-asahi-latency-schedule.py): before the vectorizer */
    NIR_PASS(_, nir, agx_win32_shared_forward);
+   NIR_PASS(_, nir, agx_win32_spec_guarded);
    NIR_PASS(_, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |''')
