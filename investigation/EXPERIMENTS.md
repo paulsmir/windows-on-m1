@@ -92146,3 +92146,75 @@ Cold standing boot after KIT-H1RWT EXP3052 (chain end, architect 2026-12-02): ST
 WHY THIS HYPOTHESIS: (1) EXP3052 ran a warm firmware restart on the trace image; a GPU that ran a restart and an HV image other than the standing one must not carry into the next experiment (EXP3049 chain rule); (2) the standing pair is the bench's validated profile (STANDING.json).
 Expected: standing launch guard ACCEPT pre/post on 3022, APPL0002 OK with drv 30.0.3022.0, launcher PAIR m1n1 9bddd9aa. Failure: any of these not read back -> the bench's recovery path.
 - Launcher launch-kbd3053.sh sha256 7e029652b1dae6bf (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6de3e1e57.
+
+EXP3052 ACTUAL 2026-12-02T16:40:36Z (refs EXP3052 BEFORE; chain3052.sh -> KIT-H1RWT-db748b7bd tdrh1-boot.sh 3052 3051 EXP3051-mt0; evidence .local/experiments/EXP3052-h1rwt/evidence):
+- Preparation done before the run: tools/host_request.py asctrace (e1e54b27, commit 1fb641b50, CHANGES C-BENCH-HOSTREQ-ASCTRACE). The chain's HOST_REQUEST_PY gate read e1e54b27.
+- Pre-launch checks and staging:
+  - DISKGATE2 PASS (inside 13688, SSD 2904); presence clear; quiet at try 1.
+  - HASHES_OK: trace m1n1 91cbc47e, Mu 170a91b4, base 3022, candidate 3023, drill 452666f5, kit 50829434.
+  - GUARD_PREV ACCEPT 3022 (MT0's rollback state). 3022 removed (gates PASS).
+  - 3023 staged (InfHash 6F948E92...); GUARD_STAGED ACCEPT; drill switch set.
+  - EXP3051 ended in order 16:30:40Z. Launch on the trace image up 16:31:28Z. Guard post ACCEPT 3023. CONTRACT_CHECKS PASS.
+- Gates before the drill:
+  - Wi-Fi NOT RUN. VALIDITY, IRQ_GATE PASS (vector 2817), QGATE clean.
+  - BASE_SMOKE PASS (C30A, RRQ f0188f81facdd45e, DWM 1316 unchanged, TDR 0).
+- Drill (one cycle, trace armed). Verbatim from evidence/tdrh1 run.log/boot.log:
+  16:34:38Z STEPS_RC 9 H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir
+  16:34:43Z SWITCH_REMOVED_OK Wom1FwRestartDrillAllowed absent (read back twice: reg query and h1-switch.ps1)
+  16:35:43Z ORDERED_RECOVERY_REQUIRED (H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir; steps rc 9): bench standard path - collect done above; ordered end (launch-wifi.sh end) then a standing boot (cold firmware start, broker state reset); guest unreachable or reset -> HV watchdog -> proxy -> recover.sh with AGX_RECOVERY_ALLOW_AT_PROXY=1 (dump first). No second H1 attempt in this run.
+  16:35:43Z TRACE ASCT_VERDICT C1
+  16:39:24Z STANDING_BOOT_NOT_PROVEN EXP3053 rc=0 (stdboot / PAIR / hash line not all read back): ORDERED_RECOVERY_REQUIRED - bench standard path; no GPU work before a standing boot is proven
+  16:39:24Z H1RWT_BOOT_3052_DONE rc=9 H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir ASCT_VERDICT C1
+  16:34:14Z ASCT_ARM HOST_REQUEST asctrace cmd=1 ret=0 (record + summary: HV: ASCT ...)
+  16:34:23Z TOOL_RUN h13052d1 drill done=[exit  seconds 3] CYCLE 1 ATTEMPT 0 escape 0x00000000 status 0xc0000483 stage 9 restarts 1 succeeded 0 RESTART_FAILED cycle 1 
+  16:34:27Z ASCT_STATE HOST_REQUEST asctrace cmd=2 ret=3 (record + summary: HV: ASCT ...)
+  16:34:27Z ASCT_FACTS end=runclear+200ms events=88 dropped=0 run_clear_t_us=4900 run_set_t_us=26683 status_samples_after=74 pops_after=0 status_values=[40] write_reached=True c1_quiesced_clause=NOT_SAMPLED
+  16:34:27Z ASCT_VERDICT C1
+  16:34:35Z HOSTLOG_1 HOSTLOG window=[3365,3932] ops={UNMAP:207,VERIFY_ABSENT:207} status_nonzero=0 tainted=0 forbidden=[] flags_not7=0 epoch_mismatch=0 query_arena=0 broker_init_lines=1 boot_epoch=1 power_receipts=[] exceptions=0 bugcheck=0 HOSTLOG_VERDICT FAIL no QUERY_ARENA in the window (the warm publish did not reach the broker) 
+  16:34:35Z CYCLE_RECEIPT 1 version=6 resets=1 restarts=1 succeeded=0 refused=0 reason=none stage=start-warm status=0xc0000483 stop=orderly cpu_run_after_stop=False cpu_control=0x0 flags=cpu_control_read|isr_closed|isr_reopened|status_before|line_listed|inbox_read|outbox_read rr= rr_forbidden= rr_flags=0x0 epoch=1->0 unchanged=None completed=0x3 phase=2 last_result=3 ms={"stop":15,"rebuild":12,"boot":3002,"total":3029} backend_stop=0 backend_start=6 provider=0x7 rtkit_crashed=False inbox=0x28801 outbox=0x2ff01 status_before=0x3c000,0xffffffa0,0x44000,0xffffffa0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0,0x0 status_after=none
+  16:34:35Z CYCLE_STATE 1 dwm=1316->9768 tdr=0->0 devnode=OK 0 pbfp=absent->1 power=3->3 rr_last=2/0
+  16:34:35Z CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expected backend_platform_windows.c:10393
+  16:34:35Z H1W_STOP operation 1 session_result ok stop_phase_reached complete skipped 0 echoed 0 first_skipped none entry_cpu_control 0x10 (valid 1) stage 9 status 0xc0000483
+  16:34:35Z H1W_DWM RESTARTED 1316 -> 9768 (expected unchanged; judged separately)
+  16:34:35Z H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect
+  16:34:35Z KIT_STOP drill: H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF: | CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3002, ProviderBootFailurePhase 1 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expect | RECOVERY ORDERED_RECOVERY collect receipts/tool logs/full.log first, remove the switch, ordered end + standing boot; unreachable or reset guest -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump fir
+  16:34:38Z STOP_RECEIPTS GPU_RESET resets 1 ok 1 entry ENGINE status 0x0 faulted tag 4 line 10546 packet 0 fence 0x0 completed 0x11fc last 0x11fe active 0x0 halted 0 
+  Wom1FwRestartDrill 010000007000000001000000000000000000000009000000830400c0040000000000000001000000010000000000000001000000010000000000000010000000010000000144020001000000000002000100000000000000050000000000000000000000000000000000000000000000
+- Evidence sha256:
+  - asct-record.txt 2a49580a6329dd306662a083fde46ce8701e7b3d3847759a648f767ea66005be
+  - asct-verdict.txt 38544cd37bbf89d04703a9479c6876b5087c2dc5c525f8c38443ccb3f32e93fa
+  - kmd-receipts-drill.txt 62d7b77305801a4f73c4d369016cc2b38219fb202a7463744846bdfcf2fdbb53
+  - run.log 7e6eac7e5024d23b1dc9ee11b990fc08f996a1519f46bb05bf47815558287e94
+- Desktop: NOT observed visually; the DWM PID changed 1316 -> 9768.
+- STOP path:
+  - Receipts read before switch removal.
+  - Switch read back absent twice. Drill exe deleted.
+  - 3023 removed (gates PASS). 3022 restaged.
+  - GUARD_END ACCEPT package-30.0.3022.0.
+  - Chain cold standing boot = EXP3053.
+  - CHAIN3052_END rc=9 (drill FAIL class).
+  - V857GATE OK. DW_BREACH_LINES 0.
+- Verdict:
+  - RESTART_FAILED NO_HELLO_OR_HANDOFF, reproduced from EXP3049 on the trace image.
+  - ASCT_VERDICT C1: write reached, RUN cleared at 4900 us and set at 26683 us, status 40 in all 74 samples after, 0 pops, 88 events, 0 dropped. c1_quiesced_clause NOT_SAMPLED.
+  - Only differences from the EXP3049 receipt: inbox 0x28801 (was 0x24401), rebuild 12 ms (was 21 ms).
+  - No TDR, no bugcheck, no second attempt. Cause analysis is with the GPU line.
+- Kit after-boot guard: STANDING_BOOT_NOT_PROVEN is a false negative of the kit's read-back pattern. See EXP3053 ACTUAL.
+
+EXP3053 ACTUAL 2026-12-02T16:40:36Z (refs EXP3053 BEFORE, written by KIT-H1RWT at its chain end; stdboot3022.sh 3053 3052 EXP3052-h1rwt; evidence .local/experiments/EXP3053-std/evidence):
+- Run:
+  - restage3022 (GUARD_STANDING ACCEPT 3022).
+  - Ordered end of EXP3052; cold standing-pair boot.
+  - STD_DONE. Launcher guard standing pre ACCEPT (last-known) / post ACCEPT (live) package-30.0.3022.0.
+  - ADAPTERS APPL0002 OK, drv 30.0.3022.0. STDBOOT_3053_DONE 3022 bound.
+- Standing image check:
+  - evidence/lc/start.out line 2: "PAIR m1n1 9bddd9aa mu 170a91b4 env [...] 16:37:11Z".
+  - launch-wifi3053.sh verifies sha256 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691 and chainloads m1n1-standing-socps-9bddd9aa.macho.
+  - The trace image hash 91cbc47e is absent from it.
+- Kit guard line (verbatim): STANDING_BOOT_NOT_PROVEN EXP3053 rc=0 (stdboot / PAIR / hash line not all read back): ORDERED_RECOVERY_REQUIRED - bench standard path; no GPU work before a standing boot is proven.
+  - Cause: a defect in KIT-H1RWT tdrh1-boot.sh:251. It greps "^<sha>  <path>$" in launch-wifi<N>.sh.
+  - The launcher writes that pair inside 'echo "<sha>  <path>" | shasum -a 256 -c -' (line 6), so the anchored pattern cannot match.
+  - The other three conditions were met (rc 0, STDBOOT_..._DONE, PAIR line, trace image absent).
+  - Reported to the architect; the kit fix is for its next seal.
+- Verdict: confirmed by direct evidence. Cold standing boot on standing m1n1 9bddd9aa + Mu 170a91b4 with 3022 bound OK, after the EXP3052 failed warm restart. The kit's NOT_PROVEN is recorded as a kit read-back defect, not a bench state.
+- Next: MT12 (EXP3054) after the architect's word on EXP3053.
