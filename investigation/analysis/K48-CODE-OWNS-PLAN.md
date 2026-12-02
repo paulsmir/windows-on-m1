@@ -515,3 +515,98 @@ Consequences:
 - The batch-wait metric was the wrong one. The tables must be redone on raw wait counts.
 - The next step is the per-wait cost check (architect hypothesis: a fixed cost per executed wait, whether or not its load is
   still pending), using the existing data first.
+
+## Per-wait cost check on existing data (architect hypothesis after EXP3059, 2026-12-02; offline)
+Hypothesis (architect, to be attacked): a wait costs a fixed amount per executing SIMD group whether or not its load is
+pending.
+
+Price units: per executed SIMD-group wait, as a whole-GPU throughput cost. This needs no "one of four SIMD groups"
+factor; that factor belongs only to a latency-per-wave view.
+
+### (1) The two direct measurements
+
+| measurement | waits added | executions | price per SIMD-group wait |
+|---|---|---|---|
+| K48SW (EXP3059), dT 0.0201 ms | 15 staggered (load already issued with its batch) | 15 x 1569 groups (50196 / 32), every group at every site; an upper weight, since the sites sit in cascade stages that fully failed groups skip | <= 0.85 ns, i.e. a lower bound |
+| MTW1 pos 2 (EXP3058), 0.0093 ms | 4 right after their load (genuinely pending) | 4 x 4001 (SIMD group 0 of each WG only) | 0.58 ns (0.93 per exposed latency at n = 2.5) |
+| MTW1 pos 3, 0.0030 ms | the same | 4 x 2113 | 0.36 ns (0.57 per exposed) |
+
+- In throughput units the two kinds agree within about 2.4x: 0.36-0.93 ns. A wait on a load that should already be complete
+  (K48SW) costs as much as one on a load just issued (MTW1). That supports the hypothesis at this level.
+
+### (2) Changes that moved no wait
+- MT1 / MT2, M_all4 and SSV added or removed no waits and came out small. That is consistent with the hypothesis, but they
+  carry no information about wait cost.
+
+### (3) Raw-wait excess priced at p = 0.85 ns
+Counts are from today's fixture compile, cells raw waits / wait groups (wait groups = runs of consecutive waits).
+
+| kernel, region | ours | Apple | executions | prediction | measured |
+|---|---|---|---|---|---|
+| k48 region 3 | 66 / 60 | 43 / 42 | 1569 groups (upper) | 23 x 1569 x 0.85 = 0.031 ms (groups: 0.024) | code-owned D 0.189 ms |
+| k49 region 2 | 71 / 64 | 42 / 41 | k49's launched threads are not in my data | break-even for the whole D 0.0858 at 29 excess: 3480 groups = 111k threads | 0.0858 |
+| traversal region 1 | 22 / 20 | 13 / 13 | 6369 WGs per frame x 1 group | 9 x 6369 x 0.85 = 0.049 ms (groups: 0.038) | MTW1 calibrates its own price here |
+| traversal loop, per trip | 28 / 22 | 16 / 16 | >= 1,727,266 lane-trips / 32 = 53,977 group-trips (more with divergence) | >= 12 x 53977 x 0.85 = 0.55 ms (groups: 0.28) | fit's per-trip term b x lane-trips = 0.053 ns x 1.727M = 0.092 ms |
+
+How the single price fits:
+- It undershoots k48: waits are at most 16 % of 0.189 ms.
+- It overshoots the traversal loop by >= 6x on raw waits (>= 3x on groups) at the minimum weight. Divergence only raises the
+  weight, so it makes the overshoot worse.
+- So the per-wait cost is not fixed. It depends on how much other work can hide it:
+  - the loop runs 32 SIMD groups per core in scattered phases;
+  - k48 runs 26 groups per core in near-lockstep phases (H).
+
+Counter-evidence on k48 itself, EXP2315:
+- SS1 (`APPLE_AGX_WAIT_SINGLE_SLOT=1`) took the same k48 form (fixture counts then 70 / 43, identical to today's) from 64 to
+  43 wait groups.
+- It measured 0.871 -> 0.866 ms per dispatch, i.e. -0.005 ms, against 21 x 1569 x 0.85 = 0.028 ms predicted: a 5.6x
+  overshoot.
+- Either the fixed cost is wrong, or SS1's merging cancels it. On one slot, a wait also covers loads issued after the batch
+  it serves.
+- K48SW (+1 wait per site, +0.020) and SS1 (-21 groups, -0.005) are asymmetric by about 6x per wait.
+
+### (4) What the sources say a wait does
+- applegpu: `wait_for_loads()`, with "TODO: queue loads" in its executor. No timing statement.
+- Mesa agx_insert_waits.c:
+  - the slot choice is "first slot with nr_pending == 0", so a batch spreads over both slots;
+  - the local pass drains every slot at each non-exit block end ("This should be optimized");
+  - no statement of a wait's cost.
+- No m1n1 or Asahi experiment on wait cost was found.
+- Whether a wait blocks until its slot is ready or yields / reschedules is UNKNOWN from primary sources. The Metal oracle
+  shows only Apple's practice: a batch on slot 0, waited once, and the other slot for a second batch in flight (7 such sites
+  in m208 region 3).
+
+### Fix design (class O, deterministic offline)
+The "one slot per batch, one wait per batch" form already exists as SS1, and W1 removes the block-end drains. Today's counts:
+
+| | k48 region 3 | k49 region 2 | traversal region 1 | traversal loop |
+|---|---|---|---|---|
+| default | 66 / 60 | 71 / 64 | 22 / 20 | 28 / 22 |
+| SS1 | 39 / 39 | 52 / 52 | 16 / 16 | 20 / 20 |
+| W1 | 60 / 57 | 65 / 61 | 19 / 18 | 25 / 21 |
+| SS1 + W1 | 36 / 36 | 49 / 49 | 15 / 15 | 19 / 19 |
+| Apple | 43 / 42 | 42 / 41 | 13 / 13 | 16 / 16 |
+
+- SS1 + W1 puts k48 below Apple. k49 stays 7 above, and the loop 3 above.
+- What SS1 does not reproduce: Apple's second slot for a batch issued while the previous one is still pending. On one slot,
+  that wait merges the two.
+- Two-slot batch policy, if needed (not implemented):
+  - each load gets its first-reader index (deadline) in the block;
+  - a load joins the open slot when its deadline is not before that slot's earliest pending deadline (one wait covers both
+    without stalling the earlier reader on a later load);
+  - otherwise it takes the other slot;
+  - hazard, barrier and overflow rules are unchanged.
+
+### Smallest discriminating measurement
+Blobs (ours-as-AGXR, --verify OK, the same instrument as the cut series):
+- k48 ours: 6eedf789... (loader 00001598 e3203ffb);
+- k48 ours SS1: 0ccd3184011f0db183967cce8a5c7d63332aa716aebc84db023daf8987cad161 (loader 00001562 9ec65071);
+- k48 ours SS1+W1: 82fe071014033570bd8892df744b2315ee5e63553da77f4ac9bdc6b921be11ea (loader 0000155e 03055f37).
+
+Readings per arm (dT = SS1 median - ours median):
+- FIXED: dT <= -0.020 (fixed cost, 21 groups x 1569 x 0.85 ns = -0.028);
+- MERGE_CANCELS: |dT| < 0.006, reproducing EXP2315;
+- INCONCLUSIVE otherwise.
+
+At the 0.0024 repeat spread this separates the two readings, which EXP2315's scene-aligned method could not do at this
+size. Arms of ours vs SS1 also give the per-wait sign on k48 directly.
