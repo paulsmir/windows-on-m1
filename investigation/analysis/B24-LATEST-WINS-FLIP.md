@@ -280,3 +280,14 @@ Two candidates. Deciders, registered before the C2PE run.
   INCONCLUSIVE (small sample), registered now.
 - The refusal the B24 row describes (frames rendered that never reach a Present call) lies above the UMD. The C2PE ETW pair
   measures it: DXGI Present_Start / WAS_STILL_DRAWING. P1 / P2 stay the instruments.
+
+## 2026-12-02 window legend for the figures above (no number changed; the 14 % stands)
+- 55.7 rendered fps: GravityMark fps_frames, agx_gm_perf.py PERF window (anchor = present after the last >= 1 s gap in the
+  first 60 s, + 10 s, 60 s long).
+- 47.7 presents/s: ETW Present calls over an 8.6 s steady-state GM window (EXP2996). The UMD present rows over the PERF window
+  give the same: 47.60 / 47.57 /s on 3022 (EXP3042 p1 / p2), 47.67 on EXP3037 poff. So 55.7 vs 47.7 = 14 % is a
+  same-window comparison.
+- 21.2 flips/s (EXP3037): receipt delta AcceptedIds1 over the 193 s arm span (pre/post kmd snapshots), which includes
+  non-GM time. Over GM's present span the same delta is 40.8 /s (GM-DISPLAYED-FLIPS-BY-PACKAGE.md).
+- ~42 presents/s: UMD present rows over GM's whole present span (first to last present, ~98 s, includes ~12 s of loading).
+  Not comparable with fps_frames.

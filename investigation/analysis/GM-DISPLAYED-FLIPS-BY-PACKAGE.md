@@ -40,3 +40,20 @@ arms: 7081-7166 per 336 s arm.
 - What remains is above the UMD: UMD presents (42 /s over the GM span) against rendered frames (55.8 fps_frames). These are
   different windows (fps_frames is GM's own measured window; the present span includes GM's load and end), so no refusal share
   is computed from them here. The B24 ETW figure (47.7 Present calls/s against 55.7 rendered) stays the reference.
+
+## 2026-12-02 dated note: 55.8 rendered fps vs 42 UMD presents/s (25 %) against B24's 14 % - which is right
+- Instrument: the measure-d3d12-present rows of GM's process per second, EXP3042 p1 (standing 3022, fps_frames 55.886).
+  - Seconds 0-12 of the 98.4 s present span carry 45 presents: GM is loading.
+  - From second 13 on: 50-56 /s, with scene dips to 31-44 /s.
+  - Steady windows: 46.8 /s over 10-70 s, 47.65 /s over 20-80 s.
+- So the 42 /s of the table is the whole-span average (4148 presents / 98.4 s) and includes the load phase. Over GM's measured
+  window the UMD sees 47-48 presents/s: 14.7 % below the 55.886 rendered fps.
+- This agrees with B24's ETW count (47.7 Present calls/s against 55.7 rendered, 14 %). **B24's 14 % is right**, by two
+  instruments over the same steady window (ETW Present calls, UMD present rows). The 25 % mixes a span-average numerator with a
+  window-average denominator.
+- The flips-per-present share (97 %) is not affected: numerator and denominator cover the same span.
+- The displayed-frames guard (tools/agx_displayed_frames.py) therefore compares presents/s only against the base arm of the
+  same boot (same span definition), never against fps_frames.
+- Guard window (architect 2026-12-02): tools/agx_displayed_frames.py compares PERF-window presents/s (the agx_gm_perf.py
+  window) against a pinned standing reference. REF_PPS = 47.58, the mean of EXP3042 p1 47.600 and p2 47.567. FAIL below
+  45.20. The flips-per-present share stays whole-arm (receipt delta / all GM presents), FAIL below 95.0 %.
