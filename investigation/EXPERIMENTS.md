@@ -91947,3 +91947,83 @@ EXP3050 ACTUAL 2026-12-02T15:58:39Z (refs EXP3050 BEFORE; stdboot3022.sh 3050 30
 - Wom1ProviderBootFailurePhase is absent in the new boot (registry value not found). The EXP3049 failure state did not carry over.
 - Verdict: confirmed. The ordered recovery after the H1RW RESTART_FAILED is complete, and the guest is on the standing profile.
 - Next: MT0 (EXP3051).
+
+EXP3051 HARDWARE BEFORE 2026-12-02T16:01:42Z:
+MT0 - loop trip counts of Apple's traversal (m183) and k48 (m208) kernels on real GravityMark launches (architect order
+2026-12-02: "MT0 approved, build it first with the site map"). INSTRUMENT ARMS ONLY. Written before any run.
+Kit from KIT-TRK49T-4377491b9 (step 7 replaced; steps 1-3 unchanged; suite / perf gate / timing never run). Package
+30.0.3017.0 (the TRK49 diagnostic build with gate profiles trav / k49 and the launch dump), base / rollback STANDING 30.0.3022.0.
+
+WHAT IS MEASURED
+Per launch class (traversal pos 0..4 = gate nth 601..605; k48 nth 600): lanes entering the loop (ENTRIES), lane-trips of the
+loop (TRIPS), mean trips per lane = TRIPS / ENTRIES. These are counts, not times. No arm of this kit is a D input; the timing
+tool refuses an arm that carries either MT0 blob's loader receipt (condition 6).
+
+BLOBS (Apple bytes, .local only; builders under .local, both with --verify):
+- traversal-mt0.agxr 9543c2d8ace58a3a1003ccdc879139d101e50661a8e4b779e4402464e1d3d3a7 (build_traversal_mt0.py): m183 + mov_imm
+  r51,1 and 'atomic add u16_u17[17] += r51' after 0xc32 (preheader), 'atomic add u16_u17[16] += r51' at the loop head 0xc3a
+  (the only backward branch 0x1bd2 targets it). Encoding = Apple's own atomic at 0x1ae0 with an immediate index (Ot=1) and
+  source r51. Apple's main uses r0..r50: r51 is free; 104 halfregs = the same 1024-thread tier (Mesa agx_performance.c).
+- k48-MT0.agxr 940d0cb1a3b4a7634fe6a647d5e45da0951bfe911bbcde18ff4c28db93ff9843 (build_k48_mt0.py): m208 + r60 = 1, r61 = u30 + 17,
+  atomic add [r61] after the 0x101a push_exec, r61 = u30 + 16 kept for the loop, atomic add [r61] at the loop head 0x1020 (the
+  only backward branch 0x13c0). u30 = cb[12] (Apple's own flags-atomic index). r60/r61 unused by m208 (r0..r59): 124 halfregs,
+  the same 832-thread tier as Apple's 120.
+- k48 is instrumented because its loop count is NOT static (condition 5): m208's loop exits on loaded data (if_icmp r11 vs u31h
+  at 0x103a, r31 < 4 at 0x1396, r10 vs r35 at 0x13ae).
+Proofs (selftest/mt0-check.sh): both blobs rebuild bit-identical; independent checker CHECK PASS (3 / 5 declared inserts, 0
+undeclared differences; every branch on the image of its target); ABI_EQUALITY PASS on each blob (26 / 20 rows); preamble region
+byte-identical to the validated transplant blobs.
+
+COUNTER WORDS (conditions 1-3)
+- Traversal: flags view (UAV slot 6 = u16_u17) words cb5+16 (TRIPS), cb5+17 (ENTRIES), inside the captured flags window
+  [cb5, cb5+32). m183 writes only cb5 (u23, atomic or) and cb5+31 (u24, atomic add) there. cb5 = 0 in 21755 of 21755 traversal
+  launches of EXP3048; the blob uses the absolute words 16 / 17, so the gate refuses a file with cb5 != 0 (INVALID).
+- k48: counter UAV (Metal buffer(6) = u12_u13) words cb12+16 / cb12+17, inside the captured window [cb12, cb12+56); m208 writes
+  only cb12 (u30) and cb12+55 (u15).
+- Untouched by both kernels on the gate files (agx_trav_gate.py / agx_k48_gate.py --free-words 16,17: A == B == C): traversal
+  EXP3034 T0, EXP3041 T1 T2 T3, EXP3034 T4; k48 EXP3022, EXP3034 K, EXP3023 M2 - all PASS.
+- Width 32 bits: at most 4294967295 per launch. The guard refuses a count >= 2^31 (INVALID) and trips < entries (INVALID: every
+  lane that enters runs the head at least once). Physical bound: Apple's pos-2 traversal launch took 0.876 ms (EXP3048 on
+  arm); at 1024 lanes x 1.278 GHz and >= 10 instructions per trip that is <= 1.15e8 lane-trips, 5.3 % of 2^31 (an 8-core upper bound).
+
+GATE (condition 4): agx_trav_gate.py / agx_k48_gate.py --instrument 16,17 read the counts as C - A (mod 2^32) at the two words,
+require B == A there (else INSTRUMENT_WRONG), then mask those two words and apply the unchanged gate rule to every other word
+(traversal: byte-exact / PASS_FLOAT_OPSCALE; k48: PASS_SORTED / PASS_FLOAT). Gate FAIL = the instrument changed the kernel's
+outputs = no count from that class. Shown on real data: EXP3041 T2 patched as the instrument would change it (+812345 / +40000)
+-> PASS_FLOAT_OPSCALE with the counts; the same patch without the declaration -> FAIL at (6, 64); one more word changed -> FAIL.
+
+WHY THIS HYPOTHESIS:
+1. EXP3048 (TRK49T, validated): the traversal transplant gap scales with the work per launch (D/off 0.19-0.30 at every non-empty
+   position while off spans 0.026-1.08 ms), and the absolute per-dispatch price failed: it needs N = 9.1 / 5.7 / 3.6 / 3.3 trips
+   per thread at pos 2 / 3 / 1 / 0. The receipts carry no trip count, so the per-executed-unit price (threads x trips) cannot be
+   formed without this measurement.
+2. The MT1..MT4 price registration (off/on ratios at pos 2 / 3 under the load-count and depth readings) and the k48 code-owns
+   residual both need loop trips per lane, the multiplier of every in-loop site's cost.
+3. k48's loop is data-dependent (above), so its in-loop share of the 0.189 ms gap cannot be computed from the source.
+
+PREDICTIONS (registered before the run):
+P1 every class with a loop entry: gate PASS on all words but the two counters (instrument correct). Any FAIL voids that class.
+P2 traversal: mean trips per lane > 1 at pos 0..3, and the lane-trip order follows Apple's off-arm time order pos 2 > pos 3 >
+   pos 1 > pos 0 (0.876 / 0.209 / 0.067 / 0.020 ms on arm). If the per-trip cost is constant, lane_trips(pos 2) / lane_trips(pos 3)
+   lies within a factor 2 of 0.876 / 0.209 = 4.2.
+P3 pos 4 (0.0008 ms): no lane enters the loop (VALID_ZERO) or very few.
+P4 k48: mean trips per lane > 1 (the loop is entered and repeats).
+Failure criteria: a gate FAIL or INSTRUMENT_WRONG in any class; INVALID by the wrap guard or trips < entries; a TDR / reset /
+bugcheck; any timing arm entered (the kit has none: a dry-run check).
+
+ARMS: validity, quiet gate, settle (unchanged steps 1-3), then six one-shot gate arms mT0..mT4 (traversal, GATE_PROFILE=trav,
+LAUNCH_DUMP=7aa43c6c) and mK (k48, profile 0), each with the 120 s / 600 s NOT_STARTED retry; the candidate's real loader reads
+every arm's knobs (selftest/loader-env-check.py). Summary: mt0_summary.py (VALID / VALID_ZERO / INSTRUMENT_WRONG / NO_COUNT).
+Recovery: the kit's rollback (candidate removed, 3022 re-staged); the standing profile is unchanged otherwise.
+
+BENCH ADDENDUM (before the run):
+- Kit: KIT-MT0-e1b4e9c6c, SHA256SUMS 0a31c7ac (56 OK), BEFORE-MT0 edbb441a. Blobs traversal-mt0 9543c2d8, k48-MT0 940d0cb1. Verified by the bench and the architect.
+- Offline checks: selftest/run-selftest.sh SELFTEST_PASS (guest calls stubbed). No missing $S/$S2 path. No address literal (guest address comes from .local/bench-net.conf, parse checked).
+- Package: AGX-TRK49-7711ad8e8-signed 30.0.3017.0, 8 OK.
+- Run: CAND_DIR=<package> k48-boot.sh 3051 3050 EXP3050-std <this body>. Kit defaults: all six gates; K48_TIMING_ONLY and K48_PRIOR_GATES unset.
+- Previous guest: EXP3050-std, the cold standing boot after the EXP3049 H1RW RESTART_FAILED (3022 bound). The kit's DEVIATION/base path removes 3022, stages 3017, and rolls back to 3022.
+- First-run gate (new kit): the first step rc is watched. On an environment defect the bench stops and reports; the sealed kit is not patched.
+- Reports, verbatim: the six gate verdict lines with TRIPS/ENTRIES per position, any INVALID guard, GUARD_END.
+- Pre-kit checks: presence clear; AppX, servicing and MoUsoCoreWorker quiet. Wi-Fi: NOT RUN (new router, profile absent).
+- Disk: diskgate2 + diskwatch3 + defwatch/defjudge + v857gate. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3051-mt0/.
+- Launcher launch-kbd3051.sh sha256 8748fd975df8d963 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6350d6424.
