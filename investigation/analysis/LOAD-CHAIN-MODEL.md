@@ -254,3 +254,23 @@ k48 against the traversal (H):
 MT5 (our pre-loop form in Apple's kernel) cannot be registered from this pass:
 - the pre-loop is not one local form; it needs a site map of our 79 / 25 threadgroup ops against Apple's 27 / 10 and of the
   10 extra waits, inside their guards.
+
+## Fit prediction for KIT-MT12, registered 2026-12-02T16:46Z (before data; the MT1 / MT2 loop-body registrations above are unchanged)
+Model (H): the fit's per-trip term b is the cost of OUR loop excess over Apple per lane-trip. That excess is +3 loads and +11
+depth units per trip. Put into Apple's kernel, a variant adds:
+- load reading: (added loads / 3) x b x lane-trips;
+- depth reading: (added depth / 11) x b x lane-trips.
+The whole-launch ratio is 1 + added / Apple's on-arm median (EXP3048: pos 2 0.8755 ms, pos 3 0.2088 ms). Lane-trips from
+EXP3051: pos 2 1304494, pos 3 319920. b = 0.053 ns (range over the CIs 0.041-0.056):
+| variant | added per trip | pos 2 load / depth reading | pos 3 load / depth reading |
+|---|---|---|---|
+| MT1 | +4 loads, +12 depth | 1.105 (1.081-1.111) / 1.086 (1.067-1.091) | 1.108 (1.084-1.114) / 1.089 (1.069-1.094) |
+| MT2 | 0 loads, +11 depth | 1.000 / 1.079 (1.061-1.083) | 1.000 / 1.081 (1.063-1.086) |
+Registered readings (a number for "near 1.0"):
+- FIT_HOLDS: at both classes MT1 lies in [1.04, 1.16] and MT2 in [1.00, 1.12]. These bands are the b range widened by +-0.03
+  for the model.
+  - Inside that, MT2 <= 1.03 favours the load reading of the in-loop part; MT2 in [1.05, 1.12] favours the depth reading.
+- FIT_REFUTED (the loop body owns more than the fit allows): MT1 >= 1.20 or MT2 >= 1.20 at either class, which is the
+  neighbourhood of the loop-body prices 1.22 / 1.39 / 1.43.
+- Between the bands: MIXED. The series tool's own LOAD_COUNT / DEPTH / ... readings against the loop-body prices stay the
+  registered verdict; this block is the fit's test.
