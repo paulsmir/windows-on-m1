@@ -93144,3 +93144,25 @@ Recovery: ordered end (stdend). On hang: HV watchdog -> proxy -> recover.sh (dum
 Stop-check asymmetry (follows from the image): l1stops.py stop checks (sc counters, DEEPWFI gate) run only with L1=1. In arm A the 30 min soak runs the generic stopcheck every 300 s without l1stops.
 Expected arm A: IDLESTATS gate PASS, per-CPU idle shares / wakes / IDLEPS (no P-core gating with WFI mode 2: PCPU*/PCPM off ~0), PERF/FULL in the standing window, soak without stop. Evidence .local/experiments/EXP3060-lev-l1a/.
 - Launcher launch-kbd3060.sh sha256 d285be8b910ee102 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 f34b8efd164814ad16549e5c8501f60a89892bb6dde146cb688d926b21d0a737; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 71abf41f0.
+
+EXP3060 CORRECTION 2026-12-02T22:57:01Z (refs EXP3060 BEFORE 21:17:31Z; arm A done, arm B refused; architect ruling with the cause read from the kit):
+- Host activity during arm A: the KIT-K48CUT-8729d2a8e selftest (selftest/after-boot-real.sh line 29) ran on the host at about 21:47:56Z.
+  - That is between arm A's idle600 (ended 21:45:21Z) and its PERF block.
+  - It called tools/agx_pkg_guard.py with --read on EXP3052 evidence (agxpkg-staged.json, read 16:30Z, 3023 staged) and --last-known on the REAL .local/experiments/AGX-LAST-KNOWN.json.
+  - agx_pkg_guard.py:115 rewrites the record on every --read, so the record became the 16:30Z H1RWT staging read (utc 16:30:12Z, 3023 staged, APPL0002 problem 28).
+  - Stale copy kept: .local/experiments/EXP3060-pair/AGX-LAST-KNOWN.stale-2147Z.json (sha256 prefix 07924719).
+- Arm A PERF/FULL stand: PERF_GATE PASS worst 47.708 (+1.49%), COLD_FULL 8763 inside the reference set. No effect is visible.
+- Arm B refusal (22:53:26Z), verbatim:
+  AGX_GUARD REFUSE mode=standing phase=pre source=last-known appleagxopengl32.dll-hash-differs
+  LAUNCH_WIFI_3060_FAIL agx-guard-pre-proxy
+  - No boot happened and no BEFORE was written. Evidence moved aside: EXP3060-lev-l1b-abort1.
+- Repair (architect approval):
+  - AGX-LAST-KNOWN.json rewritten from arm A's launcher post read, EXP3060-lev-l1a/evidence/agxpkg-post.json (utc 21:17:48Z, staged 30.0.3022.0, APPL0002 problem 0 version 30.0.3022.0); new sha256 prefix b9e58c0f.
+  - Dry run with a temp STANDING copy plus arm B's temp pair: AGX_GUARD ACCEPT mode=standing phase=pre source=last-known package-30.0.3022.0-matches-record. The record was not modified by the dry run.
+  - A live read before launch is impossible: the machine is at the proxy with no guest. The launcher's post read decides after boot.
+- New pre-launch gate: lastknown_fresh.py (sha256 prefix 560aeec3).
+  - The record is trusted pre-proxy only if its live-read utc lies inside the previous guest's session (LC_START <= utc <= LAUNCH_WIFI_<N>_ENDED).
+  - Dry runs: restored record PASS (21:17:48Z inside 21:17:23-22:53:24Z); stale record FAIL.
+  - The architect asked for "not older than the previous guest's end". The bench uses the session window instead, because the last live read always precedes the guest's end.
+- The same pattern exists in KIT-CAL1, KIT-TRACE0 and KIT-TRACE0B base2883-check.sh. Their selftests are not to be run. KIT-K48CUT selftests are not run as sealed; a reseal with a temp record is pending from the GPU line.
+- Next: arm B relaunch under EXP3060 (chain3060b.sh: diskgate2, host-suite hold, freshness gate, arm B, cold standing EXP3061 plus guard), then B18OBS.
