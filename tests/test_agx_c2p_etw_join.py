@@ -74,6 +74,14 @@ class RealExp2996(unittest.TestCase):
         self.assertEqual(field(out, "tokens", "consumed_by_pid"), "1344")  # dwm.exe on that boot
         self.assertAlmostEqual(float(field(out, "displayed_interval_ms", "median")), 16.726, places=3)
 
+    def test_execute_link_on_real_rows(self):
+        rc, out = run(["--umd", str(FX / "exp2996-present-umd.txt"), "--csv", str(FX / "exp2996-dxgkrnl-1500ms.csv"),
+                       "--anchor", str(FX / "exp2996-anchor.txt")])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(field(out, "execute", "executes"), "78")
+        self.assertIn("(n 78)", out)
+        self.assertTrue(50.0 < float(field(out, "execute", "p50")) < 150.0, out)  # last Execute -> Present, microseconds
+
     def test_filetime_needs_anchor(self):
         rc, out = run(["--umd", str(FX / "exp2996-present-umd.txt"), "--csv", str(FX / "exp2996-dxgkrnl-1500ms.csv")])
         self.assertEqual(rc, 1)
@@ -120,6 +128,55 @@ class SyntheticQpc(unittest.TestCase):
         self.assertIn("'gpu-signal:pid4': 1", out)
         self.assertIn("'no-signal-in-wait': 1", out)
         self.assertEqual(field(out, "tokens", "consumed_by_pid"), str(dwm))
+
+
+def join_text(displayed, spread):
+    return (f"C2PE_JOIN tokens 10 consumed_by_pid 1 displayed 10 superseded 0 pending_at_end 0 displayed_per_s {displayed} "
+            f"superseded_per_s 0.00\nC2PE_JOIN displayed_interval_ms median 16.7 p10 16.5 p90 32.6 spread_p90_p10 {spread} "
+            f"vsync_edges 9\nC2PE_JOIN_DONE\n")
+
+
+class MarginVerdict(unittest.TestCase):
+    """The preregistered C2 default rule: on displayed fps >= off x 0.98; on spread <= off + max(2 ms, 2 x |off1 - off2|)."""
+
+    def margin(self, arms):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, (dp, sp) in enumerate(arms):
+                q = pathlib.Path(d) / f"a{i}.txt"
+                q.write_text(join_text(dp, sp) if dp is not None else "C2PE_JOIN_FAIL no ETW rows\n")
+                paths.append(str(q))
+            return run(["margin"] + paths)
+
+    def test_real_arm_against_itself_passes(self):
+        rc, real = run(["--umd", str(FX / "exp2996-present-umd.txt"), "--csv", str(FX / "exp2996-dxgkrnl-1500ms.csv"),
+                        "--anchor", str(FX / "exp2996-anchor.txt")])
+        with tempfile.TemporaryDirectory() as d:
+            q = pathlib.Path(d) / "real.txt"
+            q.write_text(real)
+            rc, out = run(["margin", str(q), str(q), str(q), str(q)])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("C2PE_MARGIN_VERDICT PASS", out)
+
+    def test_fps_floor(self):
+        rc, out = self.margin([(50.0, 16.0), (50.0, 16.0), (49.0, 16.0), (49.1, 16.0)])   # 49.05 >= 49.00
+        self.assertIn("C2PE_MARGIN_VERDICT PASS", out)
+        rc, out = self.margin([(50.0, 16.0), (50.0, 16.0), (48.9, 16.0), (49.0, 16.0)])   # 48.95 < 49.00
+        self.assertIn("BELOW", out)
+        self.assertIn("C2PE_MARGIN_VERDICT FAIL", out)
+
+    def test_spread_cap_two_ms_floor_and_run_to_run_term(self):
+        rc, out = self.margin([(50, 16.0), (50, 16.5), (50, 18.2), (50, 18.2)])   # cap 16.25 + max(2, 1.0) = 18.25
+        self.assertIn("C2PE_MARGIN_VERDICT PASS", out)
+        rc, out = self.margin([(50, 16.0), (50, 16.5), (50, 18.3), (50, 18.3)])
+        self.assertIn("ABOVE", out)
+        rc, out = self.margin([(50, 14.0), (50, 16.0), (50, 18.9), (50, 18.9)])   # cap 15 + max(2, 4) = 19
+        self.assertIn("C2PE_MARGIN_VERDICT PASS", out)
+
+    def test_incomplete_arm_is_invalid(self):
+        rc, out = self.margin([(50, 16.0), (None, None), (50, 16.0), (50, 16.0)])
+        self.assertEqual(rc, 2)
+        self.assertIn("C2PE_MARGIN INVALID", out)
 
 
 if __name__ == "__main__":

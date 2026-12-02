@@ -23,7 +23,8 @@ C2 wake: UMD measure-d3d12-c2-defer / c2-replay qpcs (paired in order); per repl
 Clock: tracerpt Clock-Time is QPC when the session used -ct perf (C2PE), FILETIME (100 ns) otherwise (EXP2996); a
 FILETIME trace is mapped to QPC with the session's ANCHOR line (qpc / freq / filetime) and then corrected by the median
 of (VSyncDPC field 5, a QPC stamp) - (mapped time): EXP2996 -2.88 ms without it.
-Usage: agx_c2p_etw_join.py --umd ARM-umd.log --csv pres-ARM.csv [--manifest pres-ARM-manifests.xml] [--anchor pres-ARM-anchor.txt]
+Usage: agx_c2p_etw_join.py margin <off1> <off2> <on1> <on2>   (the preregistered C2 default rule on four arms' join outputs)
+       agx_c2p_etw_join.py --umd ARM-umd.log --csv pres-ARM.csv [--manifest pres-ARM-manifests.xml] [--anchor pres-ARM-anchor.txt]
 Prints C2PE_JOIN lines (one per output) and C2PE_JOIN_DONE, or C2PE_JOIN_FAIL <reason>."""
 import argparse
 import bisect
@@ -93,10 +94,11 @@ def load_csv(path, to_qpc, dxgi_ids):
 
 
 def load_umd(path):
-    pres, defer, replay, pid = [], [], [], None
+    pres, defer, replay, exe, pid = [], [], [], [], None
     with open(path, errors="replace") as fh:
         for l in fh:
-            if not l.startswith(("measure-d3d12-present ", "measure-d3d12-c2-defer ", "measure-d3d12-c2-replay ")):
+            if not l.startswith(("measure-d3d12-present ", "measure-d3d12-c2-defer ", "measure-d3d12-c2-replay ",
+                                 "measure-d3d12-execute ")):
                 continue
             p = l.split()
             q = next((int(f[4:]) for f in p if f.startswith("qpc=")), None)
@@ -108,16 +110,19 @@ def load_umd(path):
                 except (IndexError, ValueError):
                     continue
                 pid = pid or int(p[2][4:])
+            elif p[0] == "measure-d3d12-execute":
+                exe.append(q)
             elif p[0] == "measure-d3d12-c2-defer":
                 defer.append(q)
             else:
                 replay.append(q)
-    return pid, pres, defer, replay
+    return pid, pres, defer, replay, sorted(exe)
 
 
 def join(umd, rows, hz, out=None):
     out = out or sys.stdout
-    pid, pres, defer, replay = umd
+    pid, pres, defer, replay = umd[:4]
+    exe = umd[4] if len(umd) > 4 else []
     if not rows:
         print("C2PE_JOIN_FAIL no ETW rows", file=out)
         return 1
@@ -197,6 +202,15 @@ def join(umd, rows, hz, out=None):
               f"was_still_drawing {still} ({still / secs:.2f}/s) do_not_wait {dnw} raw_start {ex_s} raw_stop {ex_e}", file=out)
     else:
         print("C2PE_JOIN dxgi none (no DXGI Present events or no manifest)", file=out)
+    # Execute -> Present: the last ExecuteCommandLists before each UMD present (the frame's submission)
+    e2p = []
+    for q, _ in upres:
+        j = bisect.bisect_left(exe, q) - 1
+        if j >= 0 and q - exe[j] < hz // 10:
+            e2p.append((q - exe[j]) * 1e6 / hz)
+    nexe = sum(1 for q in exe if t0 <= q <= t1)
+    print(f"C2PE_JOIN execute executes {nexe} ({nexe / secs:.2f}/s) last_execute_to_present_us p50 {pct(e2p, 0.5) or 0:.1f} "
+          f"p90 {pct(e2p, 0.9) or 0:.1f} (n {len(e2p)})", file=out)
     print(f"C2PE_JOIN rates umd_present_ddi_per_s {len(upres) / secs:.2f} kernel_present_per_s {len(kpres) / secs:.2f}",
           file=out)
     # C2 wake latency and the signalling source
@@ -230,7 +244,46 @@ def _hex(x):
         return None
 
 
+def arm_facts(path):
+    """displayed_per_s and the displayed-interval spread (p90 - p10, ms) from one arm's C2PE_JOIN output."""
+    t = open(path, errors="replace").read()
+    d = re.search(r"displayed_per_s ([0-9.]+)", t)
+    sp = re.search(r"spread_p90_p10 ([0-9.]+)", t)
+    if not d or not sp or "C2PE_JOIN_DONE" not in t:
+        raise ValueError(f"{path}: no complete C2PE_JOIN output")
+    return float(d.group(1)), float(sp.group(1))
+
+
+def margin(off1, off2, on1, on2, out=None):
+    """Preregistered C2 default rule (C2P-PRESENT-RECONCILIATION.md): displayed fps on >= off x 0.98 and the displayed-
+    interval spread on <= off + max(2 ms, 2 x |off1 - off2|). Arms pooled by mean."""
+    out = out or sys.stdout
+    try:
+        f = [arm_facts(p) for p in (off1, off2, on1, on2)]
+    except (OSError, ValueError) as e:
+        print(f"C2PE_MARGIN INVALID ({e})", file=out)
+        return 2
+    (d_o1, s_o1), (d_o2, s_o2), (d_n1, s_n1), (d_n2, s_n2) = f
+    d_off, d_on = (d_o1 + d_o2) / 2, (d_n1 + d_n2) / 2
+    s_off, s_on = (s_o1 + s_o2) / 2, (s_n1 + s_n2) / 2
+    fps_floor = d_off * 0.98
+    spread_cap = s_off + max(2.0, 2 * abs(s_o1 - s_o2))
+    ok_fps, ok_sp = d_on >= fps_floor, s_on <= spread_cap
+    print(f"C2PE_MARGIN displayed_fps off {d_o1:.2f}/{d_o2:.2f} on {d_n1:.2f}/{d_n2:.2f} -> on {d_on:.2f} vs floor {fps_floor:.2f} "
+          f"{'OK' if ok_fps else 'BELOW'} | spread_ms off {s_o1:.3f}/{s_o2:.3f} on {s_n1:.3f}/{s_n2:.3f} -> on {s_on:.3f} vs cap "
+          f"{spread_cap:.3f} {'OK' if ok_sp else 'ABOVE'}", file=out)
+    v = "PASS" if ok_fps and ok_sp else "FAIL"
+    print(f"C2PE_MARGIN_VERDICT {v} (C2 may become the default only on PASS; FAIL = show it is the contract's behaviour)", file=out)
+    return 0 if v == "PASS" else 1
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "margin":
+        if len(argv) != 5:
+            print("usage: agx_c2p_etw_join.py margin <off1-join.txt> <off2-join.txt> <on1-join.txt> <on2-join.txt>")
+            return 2
+        return margin(*argv[1:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--umd", required=True)
     ap.add_argument("--csv", required=True)
