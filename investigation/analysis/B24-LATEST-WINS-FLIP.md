@@ -218,3 +218,22 @@ reboot of the same standing profile. The package is otherwise the accepted one.
   on a fixed-refresh panel tears or replaces the pending frame (latest-wins). On J313 that depends on DCP's tearing
   primitive, which is unproven (C2P note, DCP). It is unknown whether the macOS GravityMark twin ran with
   displaySyncEnabled false. This comparison gives no number for B24.
+
+## Review 2026-12-02 (GPU line, line by line against source and ledger)
+Checked and holding (R): caps lifecycle.c:816-852 (MaxQueuedFlipOnVSync 1, SupportMultiPlaneOverlayImmediateFlip FALSE,
+MaxQueuedMultiPlaneOverlayFlipVSync 1); the field in the WDDM2_1 block of 26100 d3dkmddi.h; AdmissionMpoHoldAdmit refuses
+a layer already held, deadline = start + Period - Lead (mpo_hold.c); Wom1MpoLeadUs default 5000 clamped 1000..12000
+(scanout_windows.c:725-733); OVERLAY2 interrupt (scanout_windows.c:2125-2141); Set3 candidate rule mpo_windows.c:1117-1128;
+plane-disable refusal while held :1090-1095; timing ring :1252-1267; gate-free commit :1269-1282; FlipImmediate copied at
+mpo_windows.c:988 / :1073 and display.c:1342, read nowhere; latch report scanout_windows.c:2044-2054; m1n1 broker BUSY
+(hv_agx_scanout_broker.c:225-236); Asahi one event per CRTC (apple_drv.c:144-150), completion from swap_complete
+(dcp.c:143-158), the ~2.3 ms HDMI comment (dcp.c:92-102); EXP2386 / EXP2387 numbers (GPU_CURRENT_STATE.md:6348-6350,
+:6361-6362, :6398-6400); HoldBusy +16 / 158 s (EXPERIMENTS.md:79323).
+Corrections:
+- INVARIANTS, receipt identity: the reported-ids counter is scanout_windows.c:2146-2152, not mpo_windows.c:2146-2151
+  (mpo_windows.c has 1501 lines). The accepted side mpo_windows.c:671-677 is right.
+- The 4.08 ms attribution in this note (EXP2382 traces, EXPERIMENTS.md:78708, item (3) of the EXP2385 WHY line; also
+  :78664) is right. The driver comment at scanout_windows.c:729 attributes it to EXP2384; that comment is the wrong one.
+  Not edited here (driver source, separate change).
+- GPU_CURRENT_STATE.md:6271 says "from existing traces" without naming EXP2382; the EXP2382 name comes from the ledger lines.
+No claim changed its conclusion. The proposal, invariants, UNKNOWN items and P1-P3 stand as written.
