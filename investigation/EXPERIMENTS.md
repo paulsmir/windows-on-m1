@@ -92652,3 +92652,31 @@ BENCH ADDENDUM (before the run):
 - Power: host-Mac port + hub charging input.
 - Evidence: .local/experiments/EXP3056-k48mut4/.
 - Launcher launch-kbd3056.sh sha256 4698fb1fbdd55dd8 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f607d0d5d.
+
+EXP3056 ACTUAL 2026-12-02T18:52:16Z (refs EXP3056 BEFORE; chain3056.sh -> KIT-K48MUT4-8729d2a8e K48_GATE_ONLY=1 k48-boot.sh 3056 3055 EXP3055-ssv; evidence .local/experiments/EXP3056-k48mut4/evidence):
+- Pre-launch:
+  - Disk step before the chain: lossless gzip of 95 logs (EXP28xx-EXP302x, older than 2 days, 10.3 GiB), listed in COMPRESSED_LOGS_MANIFEST.tsv. Inside the image 8297 -> 17690 MiB; SSD 2887 -> 5002 MiB.
+  - DISKGATE2 PASS (inside 17690, SSD 4986). Presence clear. Quiet at try 1.
+- Kit preflight:
+  - BASE_PREV bound FAIL, because the SSV rollback left 3022 staged; DEVIATION path, removed (gates PASS).
+  - 3016 staged (InfHash 1C5E3333...). GUARD_STAGED ACCEPT pre and post.
+- First-run gate passed: validity, qgate and settle clean. K48_GATE_ONLY 1, so no suite, perf gate or timing. Wi-Fi NOT RUN.
+- Gate arms, all nine PASS_FLOAT. Verbatim key fields from run.log:
+  M2pBF: ITEMS slot 4 before 2 ours 50517 transplant 50517 capacity 150000| FLOAT_DIST items 50515 w8 25266/50515 (50.0%) ulp p50 1 p99 14 max 44 rel p50 1.03e-07 p99 1.08e-06 max 2.9e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M2pBE: ITEMS slot 4 before 2 ours 50239 transplant 50239 capacity 150000| FLOAT_DIST items 50237 w8 25148/50237 (50.1%) ulp p50 1 p99 14 max 35 rel p50 1.03e-07 p99 1.09e-06 max 2.96e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M8a: ITEMS slot 4 before 2 ours 50249 transplant 50249 capacity 150000| FLOAT_DIST items 50247 w8 25178/50247 (50.1%) ulp p50 1 p99 14 max 34 rel p50 1.04e-07 p99 1.12e-06 max 2.91e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M8b: ITEMS slot 4 before 2 ours 50221 transplant 50221 capacity 150000| FLOAT_DIST items 50219 w8 25106/50219 (50.0%) ulp p50 1 p99 14 max 52 rel p50 1.04e-07 p99 1.14e-06 max 3.91e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M9: ITEMS slot 4 before 2 ours 50232 transplant 50232 capacity 150000| FLOAT_DIST items 50230 w8 25022/50230 (49.8%) ulp p50 1 p99 14 max 34 rel p50 1.03e-07 p99 1.06e-06 max 3.21e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M10: ITEMS slot 4 before 2 ours 50256 transplant 50256 capacity 150000| FLOAT_DIST items 50254 w8 25074/50254 (49.9%) ulp p50 1 p99 14 max 29 rel p50 1.03e-07 p99 1.07e-06 max 3.21e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M6: ITEMS slot 4 before 2 ours 50254 transplant 50254 capacity 150000| FLOAT_DIST items 50252 w8 25173/50252 (50.1%) ulp p50 1 p99 14 max 56 rel p50 1.04e-07 p99 1.07e-06 max 3.44e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M6M9: ITEMS slot 4 before 2 ours 50240 transplant 50240 capacity 150000| FLOAT_DIST items 50238 w8 25369/50238 (50.5%) ulp p50 1 p99 14 max 33 rel p50 1.04e-07 p99 1.08e-06 max 3.1e-06 | K48_GATE_VERDICT PASS_FLOAT
+  M_all4: ITEMS slot 4 before 2 ours 50263 transplant 50263 capacity 150000| FLOAT_DIST items 50261 w8 25076/50261 (49.9%) ulp p50 1 p99 14 max 45 rel p50 1.03e-07 p99 1.08e-06 max 2.79e-06 | K48_GATE_VERDICT PASS_FLOAT
+- K48_STEPS_DONE gates_passed=[M2pBF M2pBE M8a M8b M9 M10 M6 M6M9 M_all4]. No hang, reset or TDR, so nothing is excluded.
+- GATE_FILES d9541d3b0e176e6bcc4d26193dfed6f637fc594599542a7e9219755e927a422a.
+  - The bench recomputed it from GATE-FILES-SHA256.txt: equal, shasum -c gives 18 OK. This is K48_PRIOR_SHA for boot 2.
+- Health:
+  - Every STEP_END clean. V857GATE OK. DW_BREACH_LINES 0.
+  - DEFJUDGE OK on all nine arms; Defender stayed at 1.463.574.0.
+- Rollback: 3016 removed; 3022 restaged; GUARD_END ACCEPT package-30.0.3022.0. GATE_BOOT_3056_DONE rc=0, CHAIN3056_END rc=0.
+- Verdict: confirmed. K48MUT4 boot 1 admitted all nine variants for timing.
+- Next: boot 2, EXP3057 (K48_TIMING_ONLY with this prior). The architect has relayed that the host suites finished; chain3057 re-checks them with hostsuites.sh.
