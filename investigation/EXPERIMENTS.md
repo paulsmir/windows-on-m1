@@ -91686,3 +91686,62 @@ EXP3047 ACTUAL 2026-12-02T14:31:18Z (refs EXP3047 BEFORE; stdboot3022.sh 3047 30
 - LAUNCH_GUARD: AGX_GUARD ACCEPT mode=standing phase=pre (last-known) and phase=post (live), package-30.0.3022.0-matches-record.
 - Device and platform: ADAPTER status=OK drv=30.0.3022.0; APPL0002 problem=CM_PROB_NONE. SMC DEV OK StartCount=191. HV PACED=0 STORM=0 UNH=0 BUGCHECK=0. Wi-Fi NOT RUN (new router, profile absent).
 - VERDICT: the standing-mode guard ACCEPTs 3022. STANDING.json now reads accepted_gpu_package 30.0.3022.0 (rollback 30.0.2883.0). Every plain standing boot from now on goes through stdboot3022.sh (restage 3022 first). Guest left up with 3022 bound.
+
+EXP3048 HARDWARE BEFORE 2026-12-02T14:45:14Z:
+TRK49T - timing-only rerun of the TRK49 transplant series on package 30.0.3017.0 (architect order 2026-11-28 after EXP3041's
+traversal timing INVALID). Written before any run. Kit from KIT-TRK49R-4377491b9 (its BEFORE-TRK49R.txt, sha256
+e97f9597d4d45ea0eccb6f396bd2b42fee89902e5094141affd418240bc08abc, carries the transplant hypothesis, gate rules R1-R4 and the
+timing verdict rules; all unchanged here). Same package, same blobs, same timing tool and constants.
+
+WHAT CHANGES (host-side kit only; the package is unchanged):
+T1 off-arm spelling. Package 3017's shader_replace_load returns before reading APPLE_AGX_D3D12_LAUNCH_DUMP, SPLIT_AFTER,
+   TRAV_OBSERVE and GATE_PROFILE when SHADER_REPLACE is unset (agx_d3d12_windows.cpp:542 at 7711ad8e8; fixed for later packages
+   in b866355e2). EXP3041's off arms therefore had no launch records, no observer and no split after the kernel. Off arms now
+   set APPLE_AGX_D3D12_SHADER_REPLACE=0000000000000000:C:\Users\pavel\k48\absent-off.agxr: the spec parses, the file does not
+   exist, no blob loads, nothing is replaced, every knob is read, setup receipt logged (flags 0x3c traversal, 0x38 k49).
+   The kit deletes that path on the guest and stops unless Test-Path says False.
+T2 knob parity (before each series): the rendered guest scripts of an off and an on arm must differ only in the
+   SHADER_REPLACE line; the off line must be the all-zero one, the on line a blob. H arms (ctl vs h1, both blobs) must name the
+   same knobs. Violation stops the kit.
+T3 arm structure (after every timing arm, from its own UMD log): setup receipt present with 0x38; off arm 0 replace receipts,
+   on arm >= 1; launch records = split replays of the tag (> 0). Violation stops the kit; the arm never enters a verdict.
+T4 admission. Default = timing only (K48_GATE_RUN='') from the EXP3041 gate files:
+   K48_PRIOR_GATES=.local/experiments/EXP3041-trk49r/evidence/gate
+   K48_PRIOR_SHA=7d07507c5a90b64265a2e359a9b26b3b636bc20f2c376982570a866653404476
+   K48_PRIOR_PKG=f927e34061d1d5a57942d30ca3e7b7f4013667e9a35818cb3aa24c81c6af4354 (= AGX-TRK49-7711ad8e8-signed SHA256SUMS).
+   EXP3041 listed T0/T4/K/H/C as k48-gate-verdict-<key>.prior.txt (its hash-verified copies of the EXP3034 verdicts). The
+   predecessor's lookup accepted only <key>.txt and would have REFUSED all five (traversal withheld, k49/H1 not armed; shown on
+   the fixture). The lookup now takes <key>.txt, else <key>.prior.txt, each hash-checked against the pinned list.
+   Admission from that prior: T0 PASS_FLOAT, T1-T3 PASS_FLOAT_OPSCALE, T4 INCONCLUSIVE (nothing appended), K/H/C PASS_FLOAT
+   -> traversal=1 k49=1 h1=1.
+
+WHY THIS HYPOTHESIS (unchanged transplant hypothesis; the rerun only repairs the comparison):
+1. EXP3041: every traversal class passed its gate (T1-T3 PASS_FLOAT_OPSCALE live), but the timing was INVALID: off arms logged
+   22925 split replays, 0 launch and 0 observer records and no setup receipt; on arms 22235 launches, 22208 observer records,
+   setup 0x3d. The loader return explains exactly that pattern.
+2. A host run of the real 7711ad8e8 loader (selftest/loader-env-check.py) reads every knob with the T1 spelling (off and on
+   arms alike) and nothing with EXP3041's spelling, so the rerun's off and on arms have the same job structure.
+3. EXP3022's k48 result is not affected (its off arms used SPLIT_TAGS only, read by the DDI; 100 % of k48 replays alone in a
+   compute job in all four arms), so the series method itself stands.
+
+ARMS (as the predecessor, in this order; each a <arm>b repeat on a Defender change):
+- traversal: toff1 ton1 toff2 ton2, per-launch verdict (agx_k48_timing.py --per-launch --tag 7aa43c6c --gap 0.31);
+- k49: koff1 kon1 koff2 kon2 (--per-launch --tag b1db88bf --overflow-mask 2000 --gap 0.157);
+- H1: hoff1 hH1 hoff2 (series mode, --gap 0.189).
+Expected: T3 armcheck passes on every arm; verdicts CODE_OWNS / NOT_CODE / MIXED per class. Failure criteria: any armcheck or
+knob-parity stop (kit defect, no verdict), INVALID per the tool's own rules (CI width, off drift, < 500 jobs).
+Offline reading of EXP3041 (not a verdict): on arms only give traversal-only job times; off arms had no traversal-only time,
+so no per-position off/on comparison exists from that boot.
+Recovery: the predecessor's rollback to accepted 30.0.2883.0 (k48-boot.sh unchanged apart from the evidence suffix -trk49t).
+Self-test: bash selftest/run-selftest.sh -> SELFTEST_PASS (adds loader-env-check.py, armcheck-check.sh on the real EXP3041
+logs, admission cases 10/11 on the EXP3041 gate files, and the default dry run = timing only from that prior).
+
+BENCH ADDENDUM (before the run):
+- Kit KIT-TRK49T-4377491b9 SHA256SUMS 024b2afe (77 OK, checked by both bench and architect); BEFORE-TRK49T c3314807. Package AGX-TRK49-7711ad8e8-signed 30.0.3017.0, SHA256SUMS f927e340 (unchanged). kitargscan finds 0 hits.
+- Prior: EXP3041-trk49r/evidence/gate/GATE-FILES-SHA256.txt has sha256 7d07507c5a90b642 (bench-verified); its 11 listed files re-check OK. The chain re-checks this at launch.
+- Run: CAND_DIR=<package> k48-boot.sh 3048 3047 EXP3047-std <this body>. Kit defaults apply: timing only (K48_GATE_RUN=''), prior pinned to EXP3041. K48_TIMING_ONLY is not set.
+- Previous guest: EXP3047-std, with STANDING 30.0.3022.0 bound (architect ruling 2026-12-02). From its boot script, the kit imposes no guard on the previous guest. check_installed against its 2883 sheet reports "bound FAIL", and with 1 AppleAgx package in the store it takes its DEVIATION path (remove the staged/bound package, then stage the candidate). Its rollback restages its own 2883 base. STANDING.json stays at 3022; the kit reads only standing_pair. No guard was adjusted. The next plain standing boot restages 3022 (stdboot3022.sh).
+- Watched: the kit's armcheck after every timing arm. Its first armcheck line goes to the architect when it lands. The kit does not pause, so the series continues unless armcheck itself stops it.
+- Pre-kit: presence clear; AppX, servicing and MoUsoCoreWorker quiet (up to 10 min). Wi-Fi: NOT RUN (new router, profile absent).
+- Disk: diskgate2; diskwatch3; defwatch + defjudge. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3048-trk49t/.
+- Launcher launch-kbd3048.sh sha256 abef83fd046cd31d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9977e5d32.
