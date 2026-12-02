@@ -34,6 +34,11 @@ agx_compiler.h: agx_context gains the target and the reordered-block count
 APPLE_AGX_LATENCY_SCHED=0 restores the pinned compiler; =N (1..64) makes N
 the first target (default 16). Read once per process.
 
+I1: APPLE_AGX_SHARED_FORWARD=1 forwards a lane-0 section's workgroup-memory
+store to a later load of the same bytes when no barrier and no other
+invocation's write can intervene (agx_win32_shared_forward). Default off
+pending hardware timing.
+
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
@@ -1044,6 +1049,389 @@ agx_win32_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 '''
 
 
+# I1 (investigation/analysis/SHARED-STORE-LOAD-FORWARD.md): compute shaders that
+# publish workgroup data from one invocation (GravityMark's traversal 7aa43c6c:
+# `if (lid.x == 0) { ... }` before its first barrier) re-read the slots that
+# invocation just stored: 19 load_shared of the traversal read a value stored
+# earlier in the same lane-0 section (offline: 70 -> 59 local loads). Nothing in NIR forwards them once
+# shared memory is explicit (offsets, not derefs). APPLE_AGX_SHARED_FORWARD=1
+# replaces such a load with the stored value under the legality rule below;
+# default off pending a hardware D test (I-class). Read once per process.
+SHARED_FORWARD = r'''/* I1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_FORWARD=1):
+ * workgroup-memory store-to-load forwarding in compute shaders. A load_shared
+ * L takes the value of a store_shared S only when
+ *  1 S dominates L; both addresses are constant; L reads whole components of
+ *    S's value (same bit size, inside S's write mask); neither is volatile;
+ *  2 no instruction that can run after S and before L in this invocation is
+ *    a barrier of any kind or a workgroup-memory write that may overlap L's
+ *    bytes (an unknown address overlaps everything);
+ *  3 every loop containing L also contains S;
+ *  4 no other invocation can write L's bytes meanwhile: S is in the then-branch
+ *    of an if admitting exactly one invocation (local_invocation_index == 0,
+ *    or local_invocation_id.x == 0 with a fixed workgroup of y = z = 1), and
+ *    every write that may overlap L's bytes in the same barrier segment is in
+ *    such a branch too. Segments are split by workgroup execution barriers
+ *    with acquire-release semantics on shared memory; the shader is refused
+ *    unless every execution barrier is such a barrier in the function's
+ *    top-level control flow (all invocations cross the same barriers in the
+ *    same order), and refused on calls or deref access to workgroup memory.
+ * Then invocation 0 is the only writer of those bytes in the segment and S is
+ * its latest write on every path to L, so L can only read S's value. */
+static bool
+agx_win32_shared_forward_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_SHARED_FORWARD");
+      enabled = env && env[0] == '1' && !env[1];
+   }
+   return enabled != 0;
+}
+
+#define AGX_WIN32_SF_MAX_SEGMENTS 250
+
+/* 0: not a write; 1: writes [*lo, *hi); 2: may write any byte */
+static unsigned
+agx_win32_sf_write_range(nir_intrinsic_instr *intr, int64_t *lo, int64_t *hi)
+{
+   if (intr->intrinsic == nir_intrinsic_store_shared) {
+      if (!nir_src_is_const(intr->src[1]))
+         return 2;
+      unsigned bytes = nir_src_bit_size(intr->src[0]) / 8;
+      *lo = (int64_t)nir_intrinsic_base(intr) + (int64_t)nir_src_as_uint(intr->src[1]);
+      *hi = *lo + (int64_t)bytes * intr->num_components;
+      return 1;
+   }
+   const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+   if (strstr(name, "shared") && strncmp(name, "load_shared", 11) != 0)
+      return 2; /* shared atomics and any other workgroup-memory write */
+   return 0;
+}
+
+static bool
+agx_win32_sf_is_barrier(nir_instr *instr)
+{
+   return instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier;
+}
+
+static bool
+agx_win32_sf_segment_barrier(nir_intrinsic_instr *intr)
+{
+   return nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP &&
+          (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared) &&
+          (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_ACQ_REL) == NIR_MEMORY_ACQ_REL &&
+          nir_intrinsic_memory_scope(intr) >= SCOPE_WORKGROUP;
+}
+
+static bool
+agx_win32_sf_lane0_cond(const nir_shader *s, nir_def *cond)
+{
+   nir_scalar c = nir_scalar_chase_movs(nir_get_scalar(cond, 0));
+   if (nir_def_instr(c.def)->type != nir_instr_type_alu || nir_scalar_alu_op(c) != nir_op_ieq)
+      return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar z = nir_scalar_chase_movs(nir_scalar_chase_alu_src(c, i));
+      nir_scalar v = nir_scalar_chase_movs(nir_scalar_chase_alu_src(c, 1 - i));
+      if (!nir_scalar_is_const(z) || nir_scalar_as_uint(z) != 0 ||
+          nir_def_instr(v.def)->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_op op = nir_scalar_intrinsic_op(v);
+      if (op == nir_intrinsic_load_local_invocation_index)
+         return true;
+      if (op == nir_intrinsic_load_local_invocation_id && v.comp == 0 &&
+          !s->info.workgroup_size_variable &&
+          s->info.workgroup_size[1] == 1 && s->info.workgroup_size[2] == 1)
+         return true;
+   }
+   return false;
+}
+
+/* inside the then-branch of an if that admits exactly one invocation */
+static bool
+agx_win32_sf_lane0(const nir_shader *s, nir_block *block)
+{
+   for (nir_cf_node *node = &block->cf_node; node->parent; node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node->parent);
+      bool then_branch = false;
+      foreach_list_typed(nir_cf_node, n, node, &nif->then_list) {
+         if (n == node) {
+            then_branch = true;
+            break;
+         }
+      }
+      if (then_branch && agx_win32_sf_lane0_cond(s, nif->condition.ssa))
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_win32_sf_inside(nir_block *block, nir_cf_node *outer)
+{
+   for (nir_cf_node *node = &block->cf_node; node; node = node->parent) {
+      if (node == outer)
+         return true;
+   }
+   return false;
+}
+
+/* rule 3: every loop containing L also contains S */
+static bool
+agx_win32_sf_loops_ok(nir_block *s_block, nir_block *l_block)
+{
+   for (nir_cf_node *node = l_block->cf_node.parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop && !agx_win32_sf_inside(s_block, node))
+         return false;
+   }
+   return true;
+}
+
+/* pass_flags = barrier segment of every instruction; false refuses the shader */
+static bool
+agx_win32_sf_segments(nir_function_impl *impl)
+{
+   unsigned seg = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            instr->pass_flags = seg;
+            if (agx_win32_sf_is_barrier(instr)) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP) {
+                  if (!agx_win32_sf_segment_barrier(intr) || ++seg >= AGX_WIN32_SF_MAX_SEGMENTS)
+                     return false;
+               }
+            }
+         }
+         continue;
+      }
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_foreach_instr(instr, block) {
+            instr->pass_flags = seg;
+            if (agx_win32_sf_is_barrier(instr) &&
+                nir_intrinsic_execution_scope(nir_instr_as_intrinsic(instr)) >= SCOPE_WORKGROUP)
+               return false; /* an execution barrier in nested control flow */
+         }
+      }
+   }
+   return true;
+}
+
+/* rule 2 for one instruction */
+static bool
+agx_win32_sf_kills(nir_instr *instr, int64_t lo, int64_t hi)
+{
+   if (agx_win32_sf_is_barrier(instr))
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   int64_t wlo = 0, whi = 0;
+   unsigned w = agx_win32_sf_write_range(nir_instr_as_intrinsic(instr), &wlo, &whi);
+   return w == 2 || (w == 1 && wlo < hi && lo < whi);
+}
+
+static bool
+agx_win32_sf_region_clean(nir_function_impl *impl, nir_instr *s, nir_instr *l,
+                          int64_t lo, int64_t hi)
+{
+   if (s->block == l->block) {
+      for (nir_instr *i = nir_instr_next(s); i != l; i = nir_instr_next(i)) {
+         if (agx_win32_sf_kills(i, lo, hi))
+            return false;
+      }
+      return true;
+   }
+   for (nir_instr *i = nir_instr_next(s); i; i = nir_instr_next(i)) {
+      if (agx_win32_sf_kills(i, lo, hi))
+         return false;
+   }
+   nir_foreach_instr(i, l->block) {
+      if (i == l)
+         break;
+      if (agx_win32_sf_kills(i, lo, hi))
+         return false;
+   }
+   /* every other block on a path from S to L: a block from which L's block
+    * is reachable without passing S's block (backward from L, stopping at S).
+    * S dominates L, so each such block is also reachable from S. */
+   BITSET_WORD *seen = calloc(BITSET_WORDS(impl->num_blocks), sizeof(BITSET_WORD));
+   nir_block **stack = malloc(sizeof(nir_block *) * (impl->num_blocks + 1));
+   if (!seen || !stack) {
+      free(seen);
+      free(stack);
+      return false;
+   }
+   unsigned top = 0;
+   bool clean = true;
+   BITSET_SET(seen, s->block->index);
+   BITSET_SET(seen, l->block->index);
+   nir_foreach_pred(p, l->block) {
+      if (!BITSET_TEST(seen, p->index)) {
+         BITSET_SET(seen, p->index);
+         stack[top++] = p;
+      }
+   }
+   while (top && clean) {
+      nir_block *b = stack[--top];
+      nir_foreach_instr(i, b) {
+         if (agx_win32_sf_kills(i, lo, hi)) {
+            clean = false;
+            break;
+         }
+      }
+      nir_foreach_pred(p, b) {
+         if (!BITSET_TEST(seen, p->index)) {
+            BITSET_SET(seen, p->index);
+            stack[top++] = p;
+         }
+      }
+   }
+   free(seen);
+   free(stack);
+   return clean;
+}
+
+struct agx_win32_sf_writer {
+   nir_intrinsic_instr *intr;
+   int64_t lo, hi;
+   bool any;
+};
+
+/* rule 4: every write that may overlap [lo, hi) in the segment runs only in invocation 0 */
+static bool
+agx_win32_sf_lane0_only(const nir_shader *s, const struct agx_win32_sf_writer *w, unsigned n,
+                        unsigned seg, int64_t lo, int64_t hi)
+{
+   for (unsigned k = 0; k < n; ++k) {
+      if (w[k].intr->instr.pass_flags != seg || (!w[k].any && (w[k].hi <= lo || hi <= w[k].lo)))
+         continue;
+      if (!agx_win32_sf_lane0(s, w[k].intr->instr.block))
+         return false;
+   }
+   return true;
+}
+
+static bool
+agx_win32_sf_impl(nir_shader *s, nir_function_impl *impl)
+{
+   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index | nir_metadata_instr_index);
+   if (!agx_win32_sf_segments(impl))
+      return false;
+   unsigned nw = 0, cap = 0, nl = 0, lcap = 0;
+   struct agx_win32_sf_writer *w = NULL;
+   nir_intrinsic_instr **loads = NULL;
+   bool refuse = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            refuse = true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_infos[intr->intrinsic].num_srcs > 0 && intr->src[0].ssa &&
+             (intr->intrinsic == nir_intrinsic_load_deref || intr->intrinsic == nir_intrinsic_store_deref ||
+              intr->intrinsic == nir_intrinsic_copy_deref || intr->intrinsic == nir_intrinsic_deref_atomic ||
+              intr->intrinsic == nir_intrinsic_deref_atomic_swap)) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || nir_deref_mode_may_be(d, nir_var_mem_shared))
+               refuse = true;
+            if (intr->intrinsic == nir_intrinsic_copy_deref) {
+               nir_deref_instr *e = nir_src_as_deref(intr->src[1]);
+               if (!e || nir_deref_mode_may_be(e, nir_var_mem_shared))
+                  refuse = true;
+            }
+            continue;
+         }
+         int64_t lo = 0, hi = 0;
+         unsigned kind = agx_win32_sf_write_range(intr, &lo, &hi);
+         if (kind) {
+            if (nw == cap) {
+               cap = cap ? cap * 2 : 32;
+               struct agx_win32_sf_writer *grown = realloc(w, cap * sizeof(*w));
+               if (!grown) {
+                  free(w);
+                  free(loads);
+                  return false;
+               }
+               w = grown;
+            }
+            w[nw++] = (struct agx_win32_sf_writer){intr, lo, hi, kind == 2};
+         } else if (intr->intrinsic == nir_intrinsic_load_shared && nir_src_is_const(intr->src[0]) &&
+                    !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC))) {
+            if (nl == lcap) {
+               lcap = lcap ? lcap * 2 : 32;
+               nir_intrinsic_instr **grown = realloc(loads, lcap * sizeof(*loads));
+               if (!grown) {
+                  free(w);
+                  free(loads);
+                  return false;
+               }
+               loads = grown;
+            }
+            loads[nl++] = intr;
+         }
+      }
+   }
+   bool progress = false;
+   for (unsigned k = 0; k < nl && !refuse; ++k) {
+      nir_intrinsic_instr *l = loads[k];
+      unsigned size = l->def.bit_size / 8;
+      int64_t lo = (int64_t)nir_intrinsic_base(l) + (int64_t)nir_src_as_uint(l->src[0]);
+      int64_t hi = lo + (int64_t)size * l->def.num_components;
+      for (unsigned j = 0; j < nw; ++j) {
+         nir_intrinsic_instr *st = w[j].intr;
+         if (w[j].any || st->intrinsic != nir_intrinsic_store_shared || w[j].lo > lo || hi > w[j].hi ||
+             nir_src_bit_size(st->src[0]) != l->def.bit_size || (lo - w[j].lo) % size ||
+             (nir_intrinsic_access(st) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+            continue;
+         unsigned first = (unsigned)((lo - w[j].lo) / size);
+         unsigned mask = BITFIELD_RANGE(first, l->def.num_components);
+         if ((nir_intrinsic_write_mask(st) & mask) != mask)
+            continue;
+         nir_instr *si = &st->instr, *li = &l->instr;
+         if (si->block == li->block ? si->index >= li->index : !nir_block_dominates(si->block, li->block))
+            continue;
+         if (si->pass_flags != li->pass_flags || !agx_win32_sf_lane0(s, si->block) ||
+             !agx_win32_sf_loops_ok(si->block, li->block) ||
+             !agx_win32_sf_lane0_only(s, w, nw, li->pass_flags, lo, hi) ||
+             !agx_win32_sf_region_clean(impl, si, li, lo, hi))
+            continue;
+         nir_builder b = nir_builder_at(nir_before_instr(li));
+         nir_def *v = nir_channels(&b, st->src[0].ssa, mask);
+         nir_def_rewrite_uses(&l->def, v);
+         nir_instr_remove(li);
+         progress = true;
+         break;
+      }
+   }
+   free(w);
+   free(loads);
+   if (refuse)
+      return false;
+   return progress;
+}
+
+static bool
+agx_win32_shared_forward(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_shared_forward_enabled())
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool p = agx_win32_sf_impl(nir, impl);
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+'''
+
+
 # RC124 (EXP2140): GravityMark's full-screen PS 428487da needs 296 halfregs
 # against 256 and spills 152 values. At the peak about 27 of ~190 live 32-bit
 # values are interpolated inputs loaded at the top (nir_opt_sink places a load
@@ -1287,8 +1675,16 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + REMAT + 'static void\nagx_optimize_nir(')
+                SHARED_VECTORIZE + SHARED_FORWARD + REMAT + 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
+    text = once(text, '''   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+            &(const nir_load_store_vectorize_options){
+               .modes = nir_var_mem_global | nir_var_mem_constant |''',
+                '''   /* I1 (native-asahi-latency-schedule.py): before the vectorizer */
+   NIR_PASS(_, nir, agx_win32_shared_forward);
+   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+            &(const nir_load_store_vectorize_options){
+               .modes = nir_var_mem_global | nir_var_mem_constant |''')
     text = once(text, '''               .modes = nir_var_mem_global | nir_var_mem_constant |
                         nir_var_shader_temp,
                .callback = agx_mem_vectorize_cb,''',

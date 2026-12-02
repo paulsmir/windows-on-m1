@@ -1080,6 +1080,121 @@ synthetic_shared_stores(unsigned mode)
    return b.shader;
 }
 
+/* I1: one store_shared / load_shared pair per mode, the load's value observed
+ * by a store_shared at byte 256 (FWD_STORE 256 prints it when it became a
+ * constant, i.e. forwarded; outside every slot the modes test).
+ * Workgroup 64x1x1 unless noted; "lane 0" = if (local_invocation_id.x == 0).
+ *  0 lane 0: store 0x41 @0, load @0                          -> forwarded
+ *  1 lane 0: store, memory-only barrier, load                -> kept (rule 2)
+ *  2 lane 0: store, load; every lane stores @0 later in the same segment -> kept (rule 4)
+ *  3 as 2, but the other lanes' store is after a top-level barrier -> forwarded
+ *  4 no guard: every lane stores and loads @0                -> kept (rule 4)
+ *  5 lane 0 store/load; every lane stores at lid*4 in the segment -> kept (unknown overlap)
+ *  6 as 0 plus an execution barrier nested in an if          -> kept (shader refused)
+ *  7 lane 0: store 0x41, store 0x42, load                    -> forwarded 0x42 (latest)
+ *  8 lane 0: if/else store 0x41 / 0x42, load after           -> kept (no dominating store)
+ *  9 lane 0: store vec2 (0x41, 0x42) @0, load @4             -> forwarded 0x42
+ * 10 lane 0: store 16-bit @0, load 32-bit @0                 -> kept (bit size)
+ * 11 lane 0: store @0, loop { load @0; store @0 } (L's loop lacks S) -> kept (rule 3)
+ * 12 workgroup 64x2x1 with lid.x == 0                        -> kept (not one invocation)
+ * 13 workgroup 8x8x1 with local_invocation_index == 0        -> forwarded
+ * 14 lane 0: store @0, shared atomic @64, load @0            -> kept (atomic address unknown to the rule) */
+static nir_shader *
+synthetic_shared_forward(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "i1-shared-forward");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = mode == 13 ? 8 : 64;
+   b.shader->info.workgroup_size[1] = mode == 12 ? 2 : mode == 13 ? 8 : 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512;
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *lane0 = mode == 13 ? nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0)
+                               : nir_ieq_imm(&b, nir_channel(&b, lid, 0), 0);
+   const unsigned bits = mode == 10 ? 16 : 32;
+#define I1_BARRIER(exec) nir_barrier(&b, .execution_scope = (exec), .memory_scope = SCOPE_WORKGROUP, \
+                                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared)
+#define I1_OBSERVE(v) nir_store_shared(&b, (v), nir_imm_int(&b, 256), .write_mask = 1, .align_mul = 4)
+   if (mode == 6) {
+      nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 0));
+      I1_BARRIER(SCOPE_WORKGROUP);
+      nir_pop_if(&b, NULL);
+   }
+   if (mode == 4) {
+      nir_store_shared(&b, nir_channel(&b, lid, 0), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+      I1_OBSERVE(nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4));
+   } else {
+      nir_push_if(&b, lane0);
+      if (mode == 8) {
+         nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 0));
+         nir_store_shared(&b, nir_imm_int(&b, 0x41), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_push_else(&b, NULL);
+         nir_store_shared(&b, nir_imm_int(&b, 0x42), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      } else if (mode == 9) {
+         nir_store_shared(&b, nir_imm_ivec2(&b, 0x41, 0x42), nir_imm_int(&b, 0), .write_mask = 3, .align_mul = 8);
+      } else {
+         nir_store_shared(&b, nir_imm_intN_t(&b, 0x41, bits), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = bits / 8);
+      }
+      if (mode == 1)
+         I1_BARRIER(SCOPE_NONE);
+      if (mode == 7)
+         nir_store_shared(&b, nir_imm_int(&b, 0x42), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+      if (mode == 14)
+         nir_shared_atomic(&b, 32, nir_imm_int(&b, 64), nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+      if (mode == 11) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_def *v = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+         I1_OBSERVE(v);
+         nir_store_shared(&b, nir_iadd_imm(&b, v, 1), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_break_if(&b, nir_uge_imm(&b, v, 0x48));
+         nir_pop_loop(&b, loop);
+      } else {
+         nir_def *v = nir_load_shared(&b, 1, 32, nir_imm_int(&b, mode == 9 ? 4 : 0), .align_mul = 4);
+         I1_OBSERVE(v);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   if (mode == 3)
+      I1_BARRIER(SCOPE_WORKGROUP);
+   if (mode == 2 || mode == 3)
+      nir_store_shared(&b, nir_channel(&b, lid, 0), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+   if (mode == 5)
+      nir_store_shared(&b, nir_channel(&b, lid, 0), nir_imul_imm(&b, nir_channel(&b, lid, 0), 4),
+                       .write_mask = 1, .align_mul = 4);
+   I1_BARRIER(SCOPE_WORKGROUP);
+#undef I1_BARRIER
+#undef I1_OBSERVE
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static void
+print_forward_oracle(nir_shader *nir)
+{
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_shared) {
+            puts("FWD_LOAD");
+         } else if (intr->intrinsic == nir_intrinsic_store_shared) {
+            nir_scalar a = nir_scalar_resolved(intr->src[1].ssa, 0);
+            nir_scalar v = nir_scalar_resolved(intr->src[0].ssa, 0);
+            if (nir_scalar_is_const(a))
+               printf("FWD_STORE %u", (unsigned)nir_scalar_as_uint(a));
+            else
+               printf("FWD_STORE ?");
+            if (nir_scalar_is_const(v))
+               printf(" 0x%x\n", (unsigned)nir_scalar_as_uint(v));
+            else
+               puts(" ?");
+         }
+      }
+   }
+}
+
 /* Emit the actual optimized NIR's shared-memory operations, including values
  * and masks, for a byte-addressed Python oracle. Fail rather than invent a
  * value when a fixture stops being constant. Backend code shape is checked
@@ -1320,6 +1435,7 @@ main(int argc, char **argv)
    bool d3d_robust = true, print_nir = false, print_lowered = false, in_bounds = false;
    bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false, hex_main = false;
    bool shared_store_oracle = false;
+   bool shared_forward_oracle = false;
    bool crawl_bindful = false, srv_static_first = false, print_bindings = false, print_samples = false;
    bool srv_ssbo = false;
    unsigned root_uavs = 0, root_cbvs = 0;
@@ -1369,6 +1485,9 @@ main(int argc, char **argv)
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-stores=%u", &reads) == 1 && reads <= 8) {
       nir = synthetic_shared_stores(reads);
       shared_store_oracle = true;
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-forward=%u", &reads) == 1 && reads <= 14) {
+      nir = synthetic_shared_forward(reads);
+      shared_forward_oracle = true;
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-local-array=%u", &reads) == 1 && reads && reads <= 256) {
       nir = synthetic_local_array(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-array-samples=%u", &reads) == 1 && reads && reads <= 16) {
@@ -1574,6 +1693,8 @@ translated:
    agx_compile_shader_nir(nir, &key, &part);
    if (shared_store_oracle)
       print_shared_oracle(nir);
+   if (shared_forward_oracle)
+      print_forward_oracle(nir);
    if (print_selected) {
       puts("SELECTED MAIN BEGIN");
       agx2_disassemble((uint8_t *)part.binary + part.info.main_offset, part.info.main_size, stdout);
