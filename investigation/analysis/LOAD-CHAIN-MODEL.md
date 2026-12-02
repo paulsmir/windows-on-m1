@@ -485,3 +485,31 @@ the sums of the CI ends):
   - CONFIRMED / PARTIAL: the compiler target is region-1 load scheduling (batch independent loads before the first wait, as
     Apple's 29 loads behind 13 waits).
   - EXCLUDED: the R1 splice and its slot map are built next (architect).
+
+## 2026-12-02 while KIT-MTW1 waits: where our region-1 waits come from (R: source and our listing; no run)
+Our entry section, in order (7aa43c6c main, offline production compile = 3017 receipt):
+- `load du4 [r2]` -> `wait` -> 4 lstore of the result -> `lload r2_r3` re-reads two of the just-stored words (an I1 forwarding
+  site) -> index math;
+- then three device loads with independent indices (all from r2 / r3): `load du6 [r4]` -> wait -> lstore x2;
+  `load du6 [r3+17]` -> wait -> lstore; `load du6 [r2+16]` -> wait -> lstore x2.
+- Apple issues the matching three loads back to back into distinct registers and waits once per slot.
+
+Why ours serializes:
+- Asahi's pressure scheduler (agx_pressure_schedule.c create_dag, pinned 9aa1215f, lines 88-95) puts every load and every store
+  of any address space into ONE serialization chain: loads `serialize(node, &memory_store)`, stores `add_dep(node,
+  memory_load)` plus the same chain.
+- A device_load therefore cannot move above an earlier local_store (threadgroup memory), although the two spaces cannot alias.
+  The source order (each loaded value stored to threadgroup memory before the next load) is kept.
+- agx_insert_waits then places each wait right before the first use, the lstore that follows the load.
+- Our RC96 second pass reuses the same DAG ("loads, stores, atomics, barriers ... serialized as before"), so it cannot lift
+  these loads either.
+- Upstream Mesa main could not be checked: gitlab.freedesktop.org refuses automated fetches (Anubis), and the GitHub mirror
+  repository is gone. The pinned tree is the reference.
+
+Candidate fix (C/I-class compiler change, only if MTW1 is CONFIRMED / PARTIAL; registered here, not implemented):
+- split the DAG's memory chains by address space: device (global, image, atomic), local (threadgroup), stack. A load is ordered
+  only against stores of its own space; barriers still serialize everything.
+- Expected effect on region 1: the three du6 loads issue together, one exposed latency instead of three, as MTW1 measures in
+  reverse.
+- Legality: distinct address spaces never alias on AGX. local_* addresses threadgroup memory only; device_* goes through the
+  UAT.
