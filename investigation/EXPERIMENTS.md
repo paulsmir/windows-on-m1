@@ -92816,3 +92816,57 @@ BENCH ADDENDUM (before the run):
 - Power: host-Mac port + hub charging input.
 - Evidence: .local/experiments/EXP3057-k48mut4/.
 - Launcher launch-kbd3057.sh sha256 23bf80ebc05a662e (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4beb047d1.
+
+EXP3057 ACTUAL 2026-12-02T19:49:23Z (refs EXP3057 BEFORE; chain3057.sh -> KIT-K48MUT4-8729d2a8e K48_TIMING_ONLY=1 K48_PRIOR_GATES=EXP3056 gate K48_PRIOR_SHA=d9541d3b K48_PRIOR_PKG=bd0cc042 k48-boot.sh 3057 3056 EXP3056-k48mut4; evidence .local/experiments/EXP3057-k48mut4/evidence):
+- Pre-kit:
+  - DISKGATE2 PASS (inside 15000, SSD 6605). Presence clear. Quiet at try 1.
+  - HOST_SUITES none at 18:52:46Z (chain hold check).
+  - BASE_PREV bound FAIL (3022 staged, boot-1 rollback): DEVIATION path, removed. 3016 staged (InfHash 1C5E3333...). GUARD_STAGED ACCEPT pre and post.
+- Steps: validity, qgate and settle clean. TOOL_SUITE PASS=119 FAIL=0.
+  - PERF_GATE PASS: worst 47.537 (+1.13%), perf arms p1 55.854 / p2 55.704. Every STEP_END clean.
+- Admission, verbatim (no PRIOR REFUSED; sent to the architect before the first timing arm):
+  19:05:16Z K48_PRIOR M2pBF PASS_FLOAT
+  19:05:16Z K48_PRIOR M2pBE PASS_FLOAT
+  19:05:16Z K48_PRIOR M8a PASS_FLOAT
+  19:05:16Z K48_PRIOR M8b PASS_FLOAT
+  19:05:16Z K48_PRIOR M9 PASS_FLOAT
+  19:05:16Z K48_PRIOR M10 PASS_FLOAT
+  19:05:16Z K48_PRIOR M6 PASS_FLOAT
+  19:05:16Z K48_PRIOR M6M9 PASS_FLOAT
+  19:05:16Z K48_PRIOR M_all4 PASS_FLOAT
+- Host-suite overlap (architect ruling 2026-12-02):
+  - A GPU-line run_against_baseline.py (nice 19, load about 2.2-2.6) started about 19:06Z, after the chain-start check, and was stopped at about 19:09Z by the architect's order.
+  - hostsuitewatch.sh, report-only, ran from 19:08:24Z. State changes:
+     1 19:08:24Z 11193
+   163 19:08:39Z NONE
+  - Overlap window: about 19:06Z - 19:08:39Z. The only arm touched is off1 (about 19:05:20 - 19:08:39Z). All later arms ran at HOST_SUITES NONE.
+  - Base repeat: off1 median 0.5412, off2 median 0.5397, difference +0.0015 ms. The clean repeat spread reference is EXP3048 H1 off1/off2 0.5405/0.5411 (0.0006 ms); this is 2.5x that.
+  - Ruling: the series stands as measured. No class changes under a shift of that size, and RESIDUAL is far from its boundary.
+  - NONE-class dT values below about 0.005 ms are not resolved in this series and must not be quoted as measured costs.
+- k48-mut.txt (sha256 683e217e4c095700e54aea6f0f588f7c916bfda4812a6ac8f892105ca4650380):
+  K48_MUT off1 n 3194 median 0.5412 off2 n 3205 median 0.5397
+  K48_MUT M2pBF n 3196 median 0.5450 dT 0.0045 ms CI [0.0037, 0.0055] share 0.024 class NONE
+  K48_MUT M2pBE n 3212 median 0.5437 dT 0.0032 ms CI [0.0021, 0.0042] share 0.017 class NONE
+  K48_MUT M8a n 3184 median 0.5642 dT 0.0237 ms CI [0.0227, 0.0247] share 0.125 class CONTRIBUTES
+  K48_MUT M8b n 3202 median 0.5456 dT 0.0051 ms CI [0.0042, 0.0063] share 0.027 class NONE
+  K48_MUT M9 n 3210 median 0.5427 dT 0.0022 ms CI [0.0013, 0.0033] share 0.012 class NONE
+  K48_MUT M10 n 3216 median 0.5401 dT -0.0004 ms CI [-0.0015, 0.0009] share -0.002 class NONE
+  K48_MUT M6 n 3202 median 0.5423 dT 0.0018 ms CI [0.0006, 0.0028] share 0.009 class NONE
+  K48_MUT M6M9 n 3190 median 0.5454 dT 0.0049 ms CI [0.0038, 0.0059] share 0.026 class NONE
+  K48_MUT M_all4 n 3194 median 0.5812 dT 0.0407 ms CI [0.0395, 0.0420] share 0.215 class CONTRIBUTES
+- k48-mut4-summary.txt (sha256 2bc499fb838d0a12de756b6131168eab4d93e1737113c906de430310ffccc067):
+  K48MUT4_EXPLAINED 0.0365 ms = M2pBE 0.0032 + M8a 0.0237 + M8b 0.0051 + M10 -0.0004 + M6M9 0.0049 -> RESIDUAL (threshold 0.1134; gap left 0.1525)
+  K48MUT4_M6 dT 0.0018 CI [0.0006, 0.0028] class below OWNS -> closest reading op count 0.003
+  K48MUT4_M6xM9 pair 0.0049 vs M6 + M9 0.0040 (difference +0.0009; additive within the rule)
+  K48MUT4_M9_MODEL dT 0.0022 vs (a) 0.110 / (b) 0.006 -> issue-only model closer
+  K48MUT4_CALIBRATION b 1.30 us per in-loop site (CI -0.50..3.40) a 4.87 us per executed out-of-loop site -> MODEL_OK
+  K48MUT4_M3_SPLIT M8a 0.0237 M8b 0.0051 sum 0.0288 vs M3 (EXP3023) 0.0207
+  K48MUT4_INTERACTION M_all4 0.0407 vs sum 0.0378 (difference +0.0029)
+- Arms:
+  - All 11 VALID: wer 0, err empty, 1 replace receipt each, Defender 1.463.574.0 throughout. fps_frames 55.21-55.63. No bugcheck, GPU reset or TDR.
+- Rollback: 3016 removed; 3022 restaged; GUARD_END ACCEPT package-30.0.3022.0.
+- Verdict: confirmed.
+  - K48MUT4 RESIDUAL: explained 0.0365 ms vs threshold 0.1134; gap left 0.1525.
+  - CONTRIBUTES: M8a 0.0237 and M_all4 0.0407. Interaction +0.0029.
+  - M6xM9 is additive within the rule. The M9 model reading is issue-only.
+- Next: MTW1 (EXP3058), with hostsuitewatch started before the kit.
