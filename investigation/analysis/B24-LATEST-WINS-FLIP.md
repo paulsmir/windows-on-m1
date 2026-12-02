@@ -269,3 +269,14 @@ Two candidates. Deciders, registered before the C2PE run.
 - Events that would add evidence for the cap if present: 268 CancelFlip, 508 FlipManagerIFlipPresentCancel, 517 MmIoFlipRetry
   (all absent in EXP2996).
 - P1 / P2 stay as written above.
+
+## Correction 2026-12-02T16:35Z (to "Result and registration" above; that text is not edited)
+- Withdrawn: "about 26/s of the presents that reach the UMD neither flip nor get composed".
+  - It set 47.7 presents/s (an ETW rate over a GM window) against 21.2 flips/s (a receipt delta over the 193 s arm span).
+  - Over the same GM span, 97 % of the UMD presents become accepted layer-1 flips in every package from 2883 to 3022
+    (GM-DISPLAYED-FLIPS-BY-PACKAGE.md).
+- The cap-versus-lead deciders stay registered as written. Their population is the not-flipped presents. Expected from these
+  receipts: about 3 % of UMD presents, so both readings may rest on few events. Below 100 such presents per arm the reading is
+  INCONCLUSIVE (small sample), registered now.
+- The refusal the B24 row describes (frames rendered that never reach a Present call) lies above the UMD. The C2PE ETW pair
+  measures it: DXGI Present_Start / WAS_STILL_DRAWING. P1 / P2 stay the instruments.
