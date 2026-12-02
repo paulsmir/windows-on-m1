@@ -91917,3 +91917,21 @@ EXP3049 ACTUAL 2026-12-02T15:54:39Z (refs EXP3049 BEFORE; chain3049.sh -> restag
   15:52:53Z STOP_RECEIPTS GPU_RESET resets 1 ok 1 entry ENGINE status 0x0 faulted tag 4 line 10546 packet 0 fence 0x0 completed 0x106a last 0x106c active 0x0 halted 0 
   Wom1FwRestartDrill 010000007000000001000000000000000000000009000000830400c0040000000000000001000000010000000000000001000000010000000000000010000000010000000100020001000000000002000100000000000000050000000000000000000000000000000000000000000000
 - Next: ordered recovery = EXP3050 cold standing boot (stdboot3022.sh). The follow-up drill experiment waits for the architect's order.
+
+EXP3050 HARDWARE BEFORE 2026-12-02T15:56:07Z:
+Ordered recovery after EXP3049 H1RW RESTART_FAILED (NO_HELLO_OR_HANDOFF): cold standing boot on STANDING 30.0.3022.0 (architect STOP rule as EXP3038: recovery via stdboot3022.sh, no second drill attempt)
+
+WHAT: stdboot3022.sh 3050 3049 EXP3049-h1rw. The steps:
+- diskgate2 and presence.
+- restage3022.sh 3050 (no --switch) on the running EXP3049 guest. The kit's rollback already left 3022 staged (GUARD_END ACCEPT package-30.0.3022.0), so restage removes that staged 3022 and stages the same package again. Its log records what it found.
+- Ordered end of EXP3049 (the GPU firmware is in the failed-restart state; the KMD faulted closed, devnode OK 0, no TDR, guest reachable). Then a cold standing-pair boot.
+
+WHY THIS HYPOTHESIS (recovery, not an experiment): EXP3049's warm restart left the firmware without HELLO/handoff (CompletedMask 0x3 without ASC_RUNNING, ProviderBootFailurePhase 1). Only a cold boot re-initialises the AGX from m1n1/Mu. The drill switch Wom1FwRestartDrillAllowed was removed and read back absent twice before the rollback, so the new boot has no drill state.
+
+CHECKS: launcher guard standing pre and post ACCEPT package-30.0.3022.0. APPL0002 OK, CM_PROB_NONE, drv 30.0.3022.0. Wom1ProviderBootFailurePhase absent in the new boot (devnode-scoped receipts dropped by the removal).
+
+FAILURE: STD_DONE missing, guard REFUSE, APPL0002 not OK, or the guest unreachable -> HV watchdog -> proxy -> recover.sh AT_PROXY (dump first).
+
+AFTER: guest up with 3022 bound, as the standing profile between experiments. Next experiment: MT0 (architect queue).
+Wi-Fi: NOT RUN (new router, profile absent). Power: host-Mac port + hub charging input. Disk: diskgate2. Evidence: .local/experiments/EXP3050-std/.
+- Launcher launch-kbd3050.sh sha256 49e7c34a129f1891 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fa6018d33.
