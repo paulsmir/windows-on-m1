@@ -394,7 +394,13 @@ class Mt0Instrument(unittest.TestCase):
         v, out = self.run_mt0(trips=50, entries=100)
         self.assertEqual(v, "INVALID")
         self.assertIn("trips 50 < entries 100", out)
-        self.assertIn("no lane entered", self.run_mt0(trips=0, entries=0)[1])
+        # T4 (architect 2026-12-02): no entry and no trip is a zero count, not INVALID; the outputs decide the verdict
+        v, out = self.run_mt0(trips=0, entries=0)
+        self.assertTrue(v.startswith("PASS"), out)
+        self.assertIn("TRAV_GATE_LOOP lanes 0 lane_trips 0 (no lane entered the loop: zero count)", out)
+        v, out = self.run_mt0(trips=5, entries=0)
+        self.assertEqual(v, "INVALID", out)
+        self.assertIn("trips 5 with no entry", out)
 
     def test_nonzero_cb5_is_invalid(self):
         v, out = self.run_mt0(cb=CB)
