@@ -1,4 +1,5 @@
 """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+Old kits' UMD logs may be gzip-compressed (PATH.gz): the guard must read them exactly like the plain logs.
 The acceptance kits' displayed-frames guard (tools/agx_displayed_frames.py, thresholds registered by the architect on
 2026-12-02) must FAIL a package whose GM frames stop reaching layer 1 (below 95.0 % of the UMD presents, absolute) or whose
 GM presents per second in the PERF window (agx_gm_perf.py anchor + 10 s, 60 s) fall more than 5 % under the pinned standing
@@ -106,7 +107,23 @@ class DisplayedFrames(unittest.TestCase):
         self.assertEqual(self.run_verdict(40.0, bad)[0], 'INVALID')
         self.assertEqual(self.run_verdict(0, self.arm('y', 40.0, 0.97))[0], 'INVALID')
 
-    @unittest.skipUnless((EXPS / 'EXP3042-d1a/evidence/gate/gm-gm3042p1/gm3042p1-umd.log').exists(), 'evidence not on host')
+    def test_compressed_log_reads_like_the_plain_one(self):
+        import gzip
+        plain = self.d / 'p-umd.log'
+        umd(plain, int(40.0 * 98) + 1, 98.0)
+        want = T.umd_presents(str(plain))
+        packed = self.d / 'z-umd.log'
+        with open(plain, 'rb') as src, gzip.open(str(packed) + '.gz', 'wb') as dst:
+            dst.write(src.read())
+        self.assertEqual(T.umd_presents(str(packed)), want, 'PATH missing, PATH.gz present')
+        self.assertEqual(T.umd_presents(str(packed) + '.gz'), want, 'gz named directly')
+        self.assertTrue(T.log_exists(str(packed)))
+        with self.assertRaises(FileNotFoundError):
+            T.umd_presents(str(self.d / 'absent-umd.log'))
+
+    @unittest.skipUnless(T.log_exists(str(EXPS / 'EXP3042-d1a/evidence/gate/gm-gm3042p1/gm3042p1-umd.log')) and
+                         T.log_exists(str(EXPS / 'EXP3037-c84/evidence/gate/gm-gm3037pon/gm3037pon-umd.log')),
+                         'evidence not on host')
     def test_real_standing_reference_and_c2_on(self):
         g = EXPS / 'EXP3042-d1a/evidence/gate'
         r = [T.umd_presents(str(g / f'gm-gm3042{a}/gm3042{a}-umd.log'))[1] for a in ('p1', 'p2')]

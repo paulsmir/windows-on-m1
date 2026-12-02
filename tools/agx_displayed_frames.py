@@ -34,10 +34,25 @@ REF_PPS_3022 = 47.58
 SKIP_S, WINDOW_S, ANCHOR_SEARCH_S, MIN_WINDOW_PRESENTS = 10, 60, 60, 100
 
 
+def open_log(path):
+    """Text reader for a UMD log kept plain or gzip-compressed (the bench compresses old kits' logs losslessly): PATH itself
+    when it exists (gzip by its magic, else plain), else PATH.gz. Raises FileNotFoundError naming PATH when neither exists."""
+    import gzip
+    if not os.path.exists(path) and os.path.exists(path + ".gz"):
+        path = path + ".gz"
+    with open(path, "rb") as fh:
+        gz = fh.read(2) == b"\x1f\x8b"
+    return gzip.open(path, "rt", errors="ignore") if gz else open(path, errors="ignore")
+
+
+def log_exists(path):
+    return os.path.exists(path) or os.path.exists(path + ".gz")
+
+
 def umd_presents(path):
     """(all presents, PERF-window presents/s) of GravityMark's process; raises ValueError when unreadable"""
     pres, rates = {}, set()
-    with open(path, errors="ignore") as fh:
+    with open_log(path) as fh:
         for line in fh:
             if line.startswith("measure-d3d12-present "):
                 meta = dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
