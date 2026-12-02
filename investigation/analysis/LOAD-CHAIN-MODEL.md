@@ -437,3 +437,51 @@ Smallest cut available with no splice at all: Apple's own m183 with the 9 extra 
 position-only scoreboard instructions, so the variant is waits added without instructions, which is H-WAIT's test, localized
 to region 1. It is buildable with the existing mutation builder and checker, and its price is registrable from the estimate
 above. It needs the architect's go (H-WAIT is held).
+
+## MTW1 registration (2026-12-02, before any kit run; architect go 2026-12-02)
+Blob traversal-MTW1.agxr (.local, build_traversal_mtw1.py):
+- sha256 1bd32562b4058b23125c69229309ec05adee2e72fd8f9c9eaf98cf32d5fd791f, loader receipt 00001ce8 e79ea568;
+- independent checker CHECK PASS (1060 -> 1064, inserted 4, undeclared 0), ABI_EQUALITY PASS 26 rows, 102 halfregs (tier
+  1024, as base).
+Variant: Apple m183 plus 4 scoreboard waits in region 1, each the instruction right after a device_load on the same slot. Each
+lands on a load issued one instruction earlier, which cannot have completed (minimum latency 64 ns, EXP2266).
+
+How "our positions" map onto m183's region 1 (R: disassembly of both; matching by binding, component shape and block order,
+H where noted):
+| m183 site (main) | inserted | Apple batch | ours at the same place | exposed latencies Apple -> MTW1 |
+|---|---|---|---|---|
+| after 0x4a | wait 0 | entry: u6_u7 loads 0x4a (s0), 0x52, 0x5a (s1), waited 0x80 / 0x8e | 0x76 / 0x98 / 0xb2, each load -> wait | 1 -> 3 |
+| after 0x52 | wait 1 | (same batch) | | |
+| after 0x13c | wait 0 | u8_u9 x3 (s0) then pointer loads imm 8..11 (s1), waits 0x164 / 0x1de | du8 x3 (0x128..0x148) waited, then xyz 0x2f6 -> wait (H: the imm-11 xyz match) | 1 -> 2 |
+| after 0x51c | wait 0 | u8_u9 x3 (s0) then xyz imm 11 (s1), waits 0x52c / 0x6ac | du8 x3 (0x6c4..0x6e4) waited, then xyz 0x78c -> wait (H) | 1 -> 2 |
+
+- Correction to the "+9 waits" of the table above: it counts static waits. Back-to-back waits (ours `wait a; wait b`) share one
+  latency, and our else-block 0xa2c..0xae6 (4 serialized loads) has no m183 counterpart, so it is not reproduced.
+- MTW1 adds +2 exposed latencies on every lane-0 path (the entry batch) and +1 on the paths through 0x13c or 0x51c: 2-3 per
+  workgroup.
+
+Price (from the per-workgroup model, independent latency):
+- Formula: D_W(p) = median(MTW1) - median(base) = waves_p x n x L.
+- Waves: workgroups / 64 resident (8 per core x 8 cores). Workgroups: pos 0 16 (gate file), pos 1 239, pos 2 4001, pos 3
+  2113 (MT0 entries / 128). That gives 0.25 (counted as 1), 3.73, 62.5 and 33.0 waves.
+- n = 2.5 exposed latencies per workgroup (range 2-3); L = 130 ns central (EXP2266 256 KiB chase), range 64 ns (same line)
+  to 417 ns (64 MiB, DRAM).
+
+| | pos 0 | pos 1 | pos 2 | pos 3 | D_frame |
+|---|---|---|---|---|---|
+| central (n 2.5, L 130 ns) | 0.0003 | 0.0012 | 0.0203 | 0.0107 | 0.033 ms |
+| low (n 2, L 64 ns) | 0.0001 | 0.0005 | 0.0080 | 0.0042 | 0.013 ms |
+| high (n 3, L 417 ns) | 0.0013 | 0.0047 | 0.0782 | 0.0413 | 0.125 ms |
+
+Reading (SSV form; per-launch tool, D_W per class with its 95 % CI and the tool's validity rules; D_frame = the sum, bounds =
+the sums of the CI ends):
+- EXCLUDED: the highs sum < 0.03 ms. Exposed region-1 load latency is not where the traversal gap is.
+- CONFIRMED: the lows sum >= 0.03 and D_frame >= 0.0875 (70 % of the high case). Region-1 load latency is a major share of the
+  0.25 ms unassigned.
+- PARTIAL: the lows sum >= 0.03 and D_frame < 0.0875. Real but minor.
+- INCONCLUSIVE: otherwise. INVALID: any class INVALID, or pos 2 / 3 absent.
+- Expected at the central latency: near the 0.03 boundary (PARTIAL / INCONCLUSIVE). CONFIRMED only if these loads go to DRAM.
+- Consequence:
+  - CONFIRMED / PARTIAL: the compiler target is region-1 load scheduling (batch independent loads before the first wait, as
+    Apple's 29 loads behind 13 waits).
+  - EXCLUDED: the R1 splice and its slot map are built next (architect).
