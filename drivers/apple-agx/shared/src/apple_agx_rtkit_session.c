@@ -134,6 +134,7 @@ void AppleAgxRtkitSessionInitialize(APPLE_AGX_RTKIT_SESSION *Session) {
   Session->StopFirstSkippedEndpoint = 0u;
   Session->StopFirstSkippedPayload = 0u;
   Session->StopEchoed = 0u;
+  Session->BootSystemSeen = 0u;
   AppleAgxRtkitSessionRuntimeReset(Session);
   Session->StopPhase = AppleAgxRtkitStopIdle;
 }
@@ -175,6 +176,7 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionStartCpuAndInitializeHandoff(
   Session->StopFirstSkippedEndpoint = 0u;
   Session->StopFirstSkippedPayload = 0u;
   Session->StopEchoed = 0u;
+  Session->BootSystemSeen = 0u;
   AppleAgxRtkitSessionRuntimeReset(Session);
   AppleAgxRtkitBootInitialize(&Session->Boot);
 
@@ -280,6 +282,36 @@ APPLE_AGX_RTKIT_SESSION_RESULT AppleAgxRtkitSessionCompleteManagementBootstrap(
       if (result != AppleAgxRtkitSessionResultOk) {
         Session->Boot.Phase = AppleAgxRtkitBootFailed;
         return AppleAgxRtkitSessionForceRunOff(Session, Io, result);
+      }
+      continue;
+    }
+    /* Architect ruling 2026-11-28: after the endpoint map, a message on a
+     * system endpoint the boot started takes the runtime classifier (both
+     * references dispatch syslog/ioreport/oslog inside the boot loop): echo
+     * syslog LOG and ioreport 0x8/0xc, count and skip the rest (buffer
+     * requests included). Never a violation for routine system traffic. */
+    if (message.Endpoint != APPLE_AGX_RTKIT_EP_MANAGEMENT &&
+        Session->Boot.EndpointMapComplete && message.Endpoint < 16u &&
+        (Session->Boot.EndpointMap[0] & APPLE_AGX_RTKIT_SYSTEM_ENDPOINTS_STARTED &
+         (1u << message.Endpoint)) != 0u) {
+      APPLE_AGX_RTKIT_SYSTEM_ACTION action =
+          AppleAgxRtkitSystemClassify(message.Endpoint, message.Payload);
+      ++Session->BootSystemSeen;
+      ++Session->RuntimeSystemSeen;
+      ++Session->RuntimeSeenByEndpoint[message.Endpoint & 0xfu];
+      Session->RuntimeLastSystemEndpoint = message.Endpoint;
+      Session->RuntimeLastSystemPayload = message.Payload;
+      if (action == AppleAgxRtkitSystemEcho) {
+        /* the boot path is already bounded by DeadlineMs: a blocking send */
+        result = AppleAgxRtkitSessionAscResult(
+            AppleAgxAscSend(Io, message.Payload, message.Endpoint, DeadlineMs));
+        if (result != AppleAgxRtkitSessionResultOk)
+          return AppleAgxRtkitSessionForceRunOff(Session, Io, result);
+        ++Session->RuntimeEchoed;
+      } else if (action == AppleAgxRtkitSystemSkipBuffer) {
+        ++Session->RuntimeSkippedBuffer;
+      } else {
+        ++Session->RuntimeSkippedOther;
       }
       continue;
     }

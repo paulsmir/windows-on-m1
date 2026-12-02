@@ -61,6 +61,10 @@ typedef struct _APPLE_AGX_RTKIT_SESSION {
    * seen, echoed (syslog LOG, ioreport 0x8/0xc), skipped (buffer requests;
    * syslog INIT, debug, oslog, tracekit and unknown types), echoes deferred
    * by a full inbox and dropped when the deferral ring was full. */
+  /* Boot (architect ruling 2026-11-28): system messages received between the
+   * endpoint map and Ready, on endpoints the boot started; counted in the
+   * Runtime* counters below as well. */
+  APPLE_AGX_RTKIT_U32 BootSystemSeen;
   APPLE_AGX_RTKIT_U32 RuntimeSystemSeen, RuntimeEchoed;
   APPLE_AGX_RTKIT_U32 RuntimeSkippedBuffer, RuntimeSkippedOther;
   APPLE_AGX_RTKIT_U32 RuntimeEchoPending, RuntimeEchoDropped;
