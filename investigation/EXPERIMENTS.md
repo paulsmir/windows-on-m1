@@ -93113,3 +93113,16 @@ EXP3059 ACTUAL 2026-12-02T21:04:54Z (refs EXP3059 BEFORE; chain3059.sh -> KIT-K4
   - The architect is told the timing arms ended at 21:02:50Z (GPU-line suite and inventory may run).
   - The approved UMD gzip step follows.
   - Then the EXP3001 remainder, after the architect's relay.
+
+EXP3008 CORRECTION 2026-12-02T21:13:13Z (refs EXP3008 ACTUAL 2026-11-27T12:43:27Z, the line "Hypothesis, not tested: the B18 half-rate thread ... came from those loads running at BelowNormal as task actions"):
+- The EXP2999 evidence refutes the premise for the P4 block, at the process level.
+- EXP2999-lev-smc23cpu/evidence/lev/run.log, verbatim:
+  08:23:32Z QOS cpu2999p4 pid=4488 session=0 user=NT AUTHORITY\SYSTEM priority=Normal affinity=0xF0 throttle_control=0x0 throttle_state=0x0 (EXECUTION_SPEED bit 0x1 in state = EcoQoS on)
+  (and for the 8-thread block: QOS cpu2999all8 pid=1896 session=1 user=J313-WIN\pavel priority=Normal affinity=0xFF throttle_control=0x0 throttle_state=0x0).
+- How to read that line:
+  - The parenthesis is a fixed legend string in b15qos.ps1 (027fe0ca, line 22).
+  - throttle_state=0x0 has the EXECUTION_SPEED bit clear, so EcoQoS was OFF in both blocks.
+  - The P4 block ran at process priority Normal, and its half-rate thread (t2 10570 vs t0/t1/t3 about 19.4k MB/s) appeared there.
+- B18 now stands as: one of four threads pinned to 0xF0 runs at about half rate, at process priority Normal with EcoQoS off.
+- The planned "cpuload P4 Normal" step is dropped (architect 2026-12-02), because there is no variable left to change.
+- No new hardware step until the existing per-CPU evidence is read for the cause.
