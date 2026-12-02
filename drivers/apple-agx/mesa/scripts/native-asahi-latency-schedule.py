@@ -370,12 +370,124 @@ def once(text, old, new):
     return text.replace(old, new, 1)
 
 
+# MC1 (investigation/analysis/SPLIT-MEMORY-CHAINS.md): create_dag keeps ONE
+# chain for every load and store of any address space, so a device_load can
+# never move above an earlier local_store (threadgroup memory) although the two
+# cannot alias. GravityMark's traversal stores each loaded value to threadgroup
+# memory before issuing the next independent device load, so its lane-0 section
+# pays one exposed latency per load where Apple's compiler pays one per batch.
+# APPLE_AGX_SPLIT_MEM_CHAINS=1 keeps one chain per address space (device /
+# threadgroup-local / stack); barriers and every unclassified memory op still
+# join all chains. Default off pending a hardware D test. Read once per process.
+SPLIT_CHAINS_ANCHOR = """static struct dag *
+create_dag(agx_context *ctx, agx_block *block, void *memctx)
+{"""
+SPLIT_CHAINS = r"""/* MC1 (native-asahi-latency-schedule.py, APPLE_AGX_SPLIT_MEM_CHAINS=1) */
+#define AGX_WIN32_MEM_SPACES 3
+enum { AGX_WIN32_MEM_DEVICE = 0, AGX_WIN32_MEM_LOCAL = 1, AGX_WIN32_MEM_STACK = 2 };
+
+static bool
+agx_win32_split_mem_chains(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_SPLIT_MEM_CHAINS");
+      enabled = env && env[0] == '1' && !env[1];
+   }
+   return enabled != 0;
+}
+
+/* The address space of a load / store / atomic; -1 = unknown (joins every
+ * chain). Device memory (buffers and images, through the UAT), threadgroup
+ * memory (local_*) and the stack (stack_*, scratch) are disjoint storage. */
+static int
+agx_win32_mem_space(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_BLOCK_IMAGE_STORE:
+      return AGX_WIN32_MEM_DEVICE;
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_LOCAL_ATOMIC:
+      return AGX_WIN32_MEM_LOCAL;
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_STACK_STORE:
+   case AGX_OPCODE_STACK_ADJUST:
+      return AGX_WIN32_MEM_STACK;
+   default:
+      return -1;
+   }
+}
+
+"""
+SPLIT_DECL_ANCHOR = """   /* Last memory store, to serialize loads and stores against */
+   struct sched_node *memory_store = NULL;
+"""
+SPLIT_DECL = SPLIT_DECL_ANCHOR + """   /* MC1: one chain per address space when enabled */
+   const bool split = agx_win32_split_mem_chains();
+   struct sched_node *space_load[AGX_WIN32_MEM_SPACES] = {NULL};
+   struct sched_node *space_store[AGX_WIN32_MEM_SPACES] = {NULL};
+"""
+SPLIT_LOGIC_ANCHOR = """      if (dep == AGX_SCHEDULE_CLASS_STORE)
+         add_dep(node, memory_load);
+      else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+         serialize(node, &memory_load);
+
+      if (dep == AGX_SCHEDULE_CLASS_LOAD || dep == AGX_SCHEDULE_CLASS_STORE ||
+          dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+         serialize(node, &memory_store);
+"""
+SPLIT_LOGIC = """      if (!split) {
+         if (dep == AGX_SCHEDULE_CLASS_STORE)
+            add_dep(node, memory_load);
+         else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+            serialize(node, &memory_load);
+
+         if (dep == AGX_SCHEDULE_CLASS_LOAD || dep == AGX_SCHEDULE_CLASS_STORE ||
+             dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+            serialize(node, &memory_store);
+      } else if (dep == AGX_SCHEDULE_CLASS_LOAD || dep == AGX_SCHEDULE_CLASS_STORE ||
+                 dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier) {
+         /* MC1: the same rules per chain; a barrier or an unclassified memory
+          * op joins (and so orders against) every chain */
+         const int sp = barrier ? -1 : agx_win32_mem_space(I->op);
+         const unsigned lo = sp < 0 ? 0 : (unsigned)sp;
+         const unsigned hi = sp < 0 ? AGX_WIN32_MEM_SPACES : (unsigned)sp + 1;
+         for (unsigned s = lo; s < hi; ++s) {
+            if (dep == AGX_SCHEDULE_CLASS_STORE)
+               add_dep(node, space_load[s]);
+            else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+               serialize(node, &space_load[s]);
+            serialize(node, &space_store[s]);
+         }
+      }
+"""
+SPLIT_DISCARD_ANCHOR = """      if (discards)
+         add_dep(node, memory_store);
+"""
+SPLIT_DISCARD = """      if (discards) {
+         add_dep(node, memory_store);
+         for (unsigned s = 0; split && s < AGX_WIN32_MEM_SPACES; ++s)
+            add_dep(node, space_store[s]);
+      }
+"""
+
+
 def project_schedule(text):
     """agx_pressure_schedule.c source -> RC96 projection (the anchors must
     occur exactly once; projecting twice is an error)."""
     if 'agx_win32_latency_schedule' in text:
         raise RuntimeError('agx_pressure_schedule.c already projected')
     text = once(text, ANCHOR_NODE, NODE)
+    text = once(text, SPLIT_CHAINS_ANCHOR, SPLIT_CHAINS + SPLIT_CHAINS_ANCHOR)
+    text = once(text, SPLIT_DECL_ANCHOR, SPLIT_DECL)
+    text = once(text, SPLIT_LOGIC_ANCHOR, SPLIT_LOGIC)
+    text = once(text, SPLIT_DISCARD_ANCHOR, SPLIT_DISCARD)
     text = once(text, ANCHOR_CHOOSE, LATENCY + ANCHOR_CHOOSE)
     text = once(text, ANCHOR_MAIN, ANCHOR_MAIN.replace(
         '      pressure_schedule_block(ctx, block, &sctx);\n   }\n', MAIN_AFTER))
