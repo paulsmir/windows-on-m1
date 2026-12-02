@@ -513,3 +513,46 @@ Candidate fix (C/I-class compiler change, only if MTW1 is CONFIRMED / PARTIAL; r
   reverse.
 - Legality: distinct address spaces never alias on AGX. local_* addresses threadgroup memory only; device_* goes through the
   UAT.
+
+## 2026-12-02 exposed waits against device loads: bound, batch-waits, mechanism (offline computation, no run)
+Method (scratchpad loaddag.py; R on the listings, the same rules for both compilers):
+- Chain bound B: the longest load -> address -> load chain through register dataflow, over the region as one sequence.
+  Dependences carried through threadgroup memory (store, then reload) are not followed.
+- "Batch-waits": wait groups that wait on at least one device load issued since the previous wait group. A wait group
+  with no new load waits on a load already in flight since an earlier group (staggered `wait b ... wait a`) and costs at most
+  the remainder of that same latency.
+
+| region | ours: wait groups / batch-waits / loads / B | Apple: wait groups / batch-waits / loads / B |
+|---|---|---|
+| traversal region 1 | 20 / 16 / 29 / - (MC1: 16 / 10) | 13 / 8 / 29 / 5 |
+| traversal loop | 22 / 12 / 21 / 4 | 16 / 10 / 18 / 4 |
+| k48 region 3 | 60 / 34 / 65 / 6 | 42 / 35 / 67 / 5 |
+| k48 loop | 13 / 7 / 9 / 4 | 11 / 8 / 8 / 4 |
+| k49 region 2 | 64 / 47 / 68 / 6 | 41 / 35 / 67 / 5 |
+| k49 loop | 14 / 8 / 11 / 4 | 11 / 8 / 8 / 4 |
+
+Readings:
+1. Neither compiler is near its chain bound (B 5-6 against 35-47 batch-waits in the big regions), because the regions are
+   chains of data-dependent branches: each arm loads, waits and branches on the value. The dependency depth is the same for
+   both (B 6 vs 5), so the excess is not dependency structure (the architect's case 3 is ruled out).
+2. "We wait once per load" was mostly staggered waits. Counting batch-waits, k48 has NO exposure excess: region 3 34 vs 35,
+   loop 7 vs 8. Its 26 zero-load groups (Apple 8) wait on loads already in flight.
+   - So k48's 0.189 ms (the 14x per-lane price) is not wait exposure. Item 4 does not reproduce it: the batch-wait delta is
+     about 0, and even the raw delta (60 - 42) prices staggered waits that cost at most a fraction of one latency.
+3. The real exposure excess:
+   - traversal region 1 (+8; MC1 closes it to +2: the store-chain cause);
+   - traversal loop (+2);
+   - k49 region 2 (+12, not touched by MC1).
+4. k49 region 2 mechanism (R, listing of 6cf11e8ab1db88bf):
+   - redundant reloads: `lload r2, u24l` -> `load r2, du0, [r2]` -> wait -> `if` (0x112 / 0x122 / 0x12c), then inside the
+     taken arm `lload r2, u24l` -> `load r2, du0, [r2]` again (0x140 / 0x150) with its own batch-wait 0x158. Same buffer, same
+     address expression, no store in between: a dominated identical load is re-executed instead of reused.
+   - The same pattern repeats with u27l / u27h / u26l re-reads before du4 loads (0xb0 .. 0x17c).
+   - Upstream form (H): the device loads are not CSE'd because the UAV is writable (no ACCESS_CAN_REORDER); the shared
+     re-reads are the I1 pattern outside a lane-0 section.
+   - Legality: re-using the first value is a valid execution (no intervening store in this invocation, no synchronization
+     with other writers).
+   - Candidate change: redundant device-load elimination along dominance with no intervening store or barrier.
+     Not built; needs its own registration.
+5. Consequence for the hardware path: item 4 does not support building ours-as-AGXR for k48. For the traversal, MTW1 (queued)
+   prices the region-1 entry exposure that MC1 removes. k49's +12 is a separate candidate.
