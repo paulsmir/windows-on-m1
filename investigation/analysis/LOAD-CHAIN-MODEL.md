@@ -363,3 +363,14 @@ Why MT2 (one dependent op on 11 loads, no extra load) costs more than MT1 (four 
   (agx_load_chain.py forms walk): ~35 supports H-ISSUE as the per-trip term; far fewer means b is not a loop-instruction
   cost.
 - No new MT variant until EXP3055's verdict (architect).
+- Falsifier, answered from the loop table above (static, same tool): our loop body has 561 instructions against Apple's 602
+  (41 fewer, not ~35 more).
+  - H-ISSUE can explain the MT1 / MT2 prices (added instructions inside Apple's loop), but not the fit's b: our per-trip excess
+    is not an instruction-count excess.
+  - The static difference left that can carry a per-trip term is the waits (28 vs 16). A wait is a stall on a load-result
+    scoreboard, which an added independent instruction does not create, so it is consistent with MT1 / MT2 being cheap.
+  - H-WAIT (hypothesis, not tested): b is the price of our +12 waits per trip. Offline next: whether MT1 / MT2 added waits
+    (wait count in the MT blobs vs the base), and the wait count per trip of our loop on the hot path.
+  - Checked: the MT1 / MT2 diffs (traversal-MT1/MT2.diff.txt) add and remove no wait. That is consistent with H-WAIT: both
+    forms added issue only, and were cheap. The test that separates H-WAIT is a variant that adds waits without
+    instructions, which per the architect is not before EXP3055's verdict.
