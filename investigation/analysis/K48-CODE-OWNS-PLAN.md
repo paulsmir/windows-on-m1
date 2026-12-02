@@ -491,3 +491,27 @@ Shape words:
 - The first hardware use of a cut is also the GM survival test. Arm 1 of the kit is therefore the m208 K1 cut, which leaves
   the most downstream data stale. It runs short, under the watchdog, before any series arm. A TDR or device removal stops
   the kit.
+
+## EXP3059 (KIT-K48SW) recorded by its registered rule (2026-12-02)
+Source: architect relay of the bench summary (k48-sw.txt a309ee19..., summary 3da29648..., in the EXP3059 evidence).
+
+Validity: gate PASS_FLOAT, va_match 1.0000, no host suite during the arms.
+- The base repeat spread was 0.0024 ms, the widest so far and clean.
+- The architect's rm overlapped SW1's first minute. SW1 and SW1R agree to 0.0002 ms.
+
+| arm | median (ms) | dT vs pooled off (ms) | 95 % CI |
+|---|---|---|---|
+| off1 / off2 | 0.5397 / 0.5421 | - | - |
+| SW1 | 0.5610 | 0.0200 | [0.0191, 0.0209] |
+| SW1R (the same blob) | 0.5612 | 0.0202 | [0.0192, 0.0212] |
+
+Verdict: SERIAL. Both CI lows are >= 0.008 (registered rule).
+
+Mean dT 0.0201 ms over 15 zero-load waits and 8.2 waves gives 163 ns per wait per wave. That matches the registered serial
+model at L = 130 ns (0.016) and exceeds it slightly.
+
+Consequences:
+- The remainder assumption is refuted: a wait on a load of a batch already being waited costs about a full latency.
+- The batch-wait metric was the wrong one. The tables must be redone on raw wait counts.
+- The next step is the per-wait cost check (architect hypothesis: a fixed cost per executed wait, whether or not its load is
+  still pending), using the existing data first.
