@@ -164,6 +164,20 @@ class InstrumentArmRefused(unittest.TestCase):
             sys.stdout = old
         return rc, buf.getvalue()
 
+    def test_compressed_arm_log_reads_like_the_plain_one(self):
+        """Old kits' UMD logs are gzip-compressed by the bench (PATH.gz): receipts and the instrument refusal must not change."""
+        import gzip
+        plain = self.log(0x1CF8, 0x72FA5673)
+        packed = plain.replace("arm-umd.log", "packed-umd.log")
+        with open(plain, "rb") as src, gzip.open(packed + ".gz", "wb") as dst:
+            dst.write(src.read())
+        self.assertEqual(t.replace_receipts(packed), t.replace_receipts(plain))
+        self.assertEqual(t.replace_receipts(packed + ".gz"), t.replace_receipts(plain))
+        rc, out = self.run_main(["--off", plain, plain, "--variant", f"MT0={packed}"])
+        self.assertEqual(rc, 3, out)
+        with self.assertRaises(FileNotFoundError):
+            t.replace_receipts(plain + ".absent")
+
     def test_every_mode_refuses_the_instrument_arm(self):
         plain, instr = self.log(0x1CE0, 0xA37FC72B), self.log(0x1CF8, 0x72FA5673)
         for argv in (["--off", plain, plain, "--on", instr, plain],

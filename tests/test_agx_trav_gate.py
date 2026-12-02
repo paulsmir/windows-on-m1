@@ -306,8 +306,6 @@ class PerLaunchTiming(unittest.TestCase):
         self.assertEqual(v, "INVALID")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class LaunchPositions(unittest.TestCase):
@@ -414,3 +412,24 @@ class Mt0Instrument(unittest.TestCase):
         v, out = self.run_mt0(trips=3, entries=None, instrument=None, free=[16, 17])
         self.assertEqual(v, "FAIL")
         self.assertIn("free-word proof", out)
+
+
+class CompressedDump(unittest.TestCase):
+    """The bench gzips old kits' UMD logs (PATH.gz); the launch dump reader must return the same lines for either form."""
+
+    def test_open_log_plain_gz_and_missing(self):
+        import gzip
+        d = pathlib.Path(tempfile.mkdtemp())
+        text = "measure-d3d12-launch a b c\nmeasure-d3d12-present x\n"
+        (d / "a-umd.log").write_text(text)
+        with gzip.open(d / "b-umd.log.gz", "wt") as fh:
+            fh.write(text)
+        for p in ("a-umd.log", "b-umd.log", "b-umd.log.gz"):
+            with t.open_log(str(d / p)) as fh:
+                self.assertEqual(fh.read(), text, p)
+        with self.assertRaises(FileNotFoundError):
+            t.open_log(str(d / "c-umd.log"))
+
+
+if __name__ == "__main__":
+    unittest.main()
