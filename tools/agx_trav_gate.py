@@ -52,6 +52,17 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # kits run tools with python3 -I (no script dir on sys.path)
 import agx_k48_gate as g  # noqa: E402
 
+
+def open_log(path):
+    """Text reader for a UMD log kept plain or gzip-compressed (the bench compresses old kits' logs losslessly): PATH itself
+    when it exists (gzip by its magic, else plain), else PATH.gz. Raises FileNotFoundError naming PATH when neither exists."""
+    import gzip
+    if not os.path.exists(path) and os.path.exists(path + ".gz"):
+        path = path + ".gz"
+    with open(path, "rb") as fh:
+        gz = fh.read(2) == b"\x1f\x8b"
+    return gzip.open(path, "rt", errors="ignore") if gz else open(path, errors="ignore")
+
 SLOT = {"records": 2, "ids": 3, "leaves": 4, "leafctr": 5, "flags": 6}
 PARAM_WORDS = 6
 FLAG_LEAF, FLAG_REC = 4, 128
@@ -129,7 +140,7 @@ def launch_classes(launches, out):
 
 def check_launch(path_dump, meta, tag, cb, launch_pos, out):
     try:
-        with open(path_dump, errors="ignore") as fh:
+        with open_log(path_dump) as fh:
             lines = [l.rstrip("\r\n") for l in fh]
     except OSError as e:
         return f"launch dump unreadable ({e.strerror})"

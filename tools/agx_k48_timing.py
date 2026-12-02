@@ -26,6 +26,19 @@ import statistics as st
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+
+def open_log(path):
+    """Text reader for a UMD log kept plain or gzip-compressed (the bench compresses old kits' logs losslessly): PATH itself
+    when it exists (gzip by its magic, else plain), else PATH.gz. Raises FileNotFoundError naming PATH when neither exists."""
+    import gzip
+    if not os.path.exists(path) and os.path.exists(path + ".gz"):
+        path = path + ".gz"
+    with open(path, "rb") as fh:
+        gz = fh.read(2) == b"\x1f\x8b"
+    return gzip.open(path, "rt", errors="ignore") if gz else open(path, errors="ignore")
+
+
 TAGS = ("measure-gpu-completion", "measure-gpu-stages", "measure-gpu-prelude", "measure-gpu-tvb", "measure-d3d12-present")
 
 
@@ -53,7 +66,7 @@ def blob_receipt(path):
 def replace_receipts(path):
     """set of (code_size, fnv) of the successful shader-replace receipts in one arm log"""
     got = set()
-    with open(path, errors="ignore") as fh:
+    with open_log(path) as fh:
         for l in fh:
             if l.startswith("measure-d3d12-shader-replace "):
                 p = l.split()
@@ -252,7 +265,7 @@ def verdict_arms(off, variants, gap=0.189, out=sys.stdout, n_boot=2000, own=0.05
 
 def load_arm(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0):
     import agx_gpu_frame_breakdown as B
-    with open(path, errors="ignore") as fh:
+    with open_log(path) as fh:
         raw = [l.rstrip("\r\n") for l in fh if l.startswith(TAGS) or l.startswith(("measure-d3d12-split-replay ",
                                                                                      "measure-umd-submit "))]
     pid, hz, jobs, presents = B.parse([l for l in raw if l.startswith(TAGS)])
@@ -301,7 +314,7 @@ def load_arm_per_launch(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0, out=sys.stdout
     pipeline's launches since the last present (agx_trav_gate.positions)."""
     import agx_gpu_frame_breakdown as B
     import agx_trav_gate as T
-    with open(path, errors="ignore") as fh:
+    with open_log(path) as fh:
         raw = [l.rstrip("\r\n") for l in fh if l.startswith(TAGS) or l.startswith((
             "measure-d3d12-split-replay ", "measure-umd-submit ", "measure-d3d12-launch ", "measure-d3d12-trav-observe"))]
     pid, hz, jobs, presents = B.parse([l for l in raw if l.startswith(TAGS)])
