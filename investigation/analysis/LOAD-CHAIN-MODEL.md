@@ -374,3 +374,66 @@ Why MT2 (one dependent op on 11 loads, no extra load) costs more than MT1 (four 
   - Checked: the MT1 / MT2 diffs (traversal-MT1/MT2.diff.txt) add and remove no wait. That is consistent with H-WAIT: both
     forms added issue only, and were cheap. The test that separates H-WAIT is a variant that adds waits without
     instructions, which per the architect is not before EXP3055's verdict.
+
+## 2026-12-02 after EXP3055 (SSV EXCLUDED, 0.022 ms): global properties, ours vs Apple (architect step a; existing data, no run)
+Sources:
+- ours: production-shape offline compile (= guest receipts EXP3048 / EXP2211);
+- Apple: transplant blob headers and applegpu disassembly of main;
+- tiers: Mesa agx_performance.c {104: 1024, 112: 896, 128: 832, ...};
+- threadgroup memory of the TIMED transplant arms: the hook keeps ours (traversal-transplant REPORT.md: 548 >= 448).
+
+| property | traversal ours 7aa43c6c | Apple m183 | k48 ours 97efffb3 | Apple m208 |
+|---|---|---|---|---|
+| halfregs -> threads/core | 79 -> 1024 | 102 (hdr; 104 encoded) -> 1024 | 127 -> 832 | 120 -> 832 |
+| threadgroup memory (as timed) | 548 B | 548 B (Apple's own 448) | 12 B | 12 B |
+| workgroup | 128x1x1 | same dispatch | (ours) | same dispatch |
+| main instructions / code | 1118 / 8026 B | 1060 / 7392 B (blob) | 801 / 5400 B | 745 / 5508 B (blob) |
+| preamble instructions | 30 | 22 | 22 | 20 hdr preamble_gprs |
+| barriers | 2 (at instr 400, 547) | 2 (at 337, 447) | 2 | 2 |
+| region 1 (entry -> barrier 1): instrs / waits / tg-load / tg-store / dev-load | 400 / 22 / 11 / 58 / 29 | 337 / 13 / 0 / 21 / 29 | 12 / 1 / 0 / 2 / 1 | 16 / 1 / 0 / 2 / 2 |
+| region 2 (barrier 1 -> 2) | 147 / 3 / 12 / 21 / 3 | 110 / 2 / 8 / 6 / 3 | 16 / 3 / 2 / 1 / 3 | 19 / 3 / 2 / 1 / 3 |
+| region 3 (loop + exit) | 571 / 29 / 47 / 0 / 22 | 613 / 17 / 45 / 0 / 19 | 773 / 66 / 8 / 0 / 65 | 710 / 43 / 1 / 0 / 67 |
+
+Answer (a): **no global property differs.**
+- Same thread tier in both kernels (traversal 1024 / 1024, k48 832 / 832), the same threadgroup memory as timed, the same
+  barrier count and region structure.
+- No dead-register tier discriminator is needed: the tier is already equal.
+- k48's 14x per-lane price is not a tier effect either. Its difference is local: region 3 has +63 instructions, +23 waits and
+  +7 shared loads.
+
+What (a) does localize for the traversal (R; the reading is H):
+- Region 1 is the lane-0 / SIMD-group-0 section the other lanes wait for at barrier 1. There one lane runs, so a wait on a
+  device load is NOT hidden by other threads.
+- Ours has the same 29 device loads there but 22 waits against 13: +9 exposed full-latency stalls per workgroup.
+- Order of magnitude: pos 2 runs 512128 lanes = 4001 workgroups, in ~63 waves at 8 cores x 8 workgroups. The fit's per-lane
+  part (0.65-0.86 of D 0.2052) is ~0.15 ms, about 2.4 us per workgroup per wave. That equals 9 x ~270 ns, i.e. one device-load
+  latency per extra wait.
+- Stores (SSV, measured) and shared re-reads (I1, offline) do not touch these waits. That fits SSV's 0.022 ms.
+
+## Step (b) feasibility: region splices at the two barrier seams
+Both kernels have the same 3 regions split by the 2 barriers, so the seams are natural cut points. What a splice "Apple with
+OUR region k" needs:
+1. Threadgroup-memory slot map (the blocking item): regions communicate only through threadgroup memory at the barriers, and
+   the layouts differ (ours 548 B, 58 + 21 stores; Apple 448 B, 21 + 6 stores). A splice must make our region write Apple's
+   slots, or rewrite Apple's readers. Needed: a slot correspondence, which of our offsets holds which of Apple's words.
+   - Derivable offline from the NIR (our store offsets with their DXIL expressions) and Apple's AIR / disassembly, checked by
+     the same ABI_EQUALITY value method (25 uniform rows already mapped).
+   - Estimate: the largest single piece.
+2. Registers live across a seam: lane state only (lid, workgroup id, base pointers). Moves at the seam map them. Ours (79
+   halfregs) fits Apple's 102 budget, so the tier stays 1024.
+3. Uniforms: our region references our preamble's uniforms. The hybrid needs both preambles' outputs without overlap (push
+   66 / u0..u32 Apple). ABI_EQUALITY already maps Apple's uniforms to our expressions.
+4. Gate and timing: the existing traversal gate (vs Apple m183) and the per-launch series, unchanged.
+
+Feasible set, by cost:
+- R1 (ours in Apple): slot map for the region-1 stores, then the seam.
+  - Highest value: it is where the per-workgroup term plausibly lives (+9 exposed waits).
+  - Registered price if it holds: R1-hybrid D_pos2 / D ~ 0.65-0.86 (the per-lane share).
+- R2: small (147 vs 110 instructions) and needs the same slot map. Build it together with R1 once the map exists.
+- R3 (the loop): the MT series already priced its forms (< 0.05 ms). Region 3 has no shared stores, but it reads region 1 / 2
+  slots, so it needs the same map.
+
+Smallest cut available with no splice at all: Apple's own m183 with the 9 extra region-1 waits inserted. Waits are
+position-only scoreboard instructions, so the variant is waits added without instructions, which is H-WAIT's test, localized
+to region 1. It is buildable with the existing mutation builder and checker, and its price is registrable from the estimate
+above. It needs the architect's go (H-WAIT is held).
