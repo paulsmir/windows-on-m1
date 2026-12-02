@@ -74,7 +74,8 @@ def verdict(events, summary):
     rb = next((e for e in after if e["kind"] == RB), None)
     f.update({"run_clear_t_us": events[clear]["t"], "run_set_t_us": events[rset]["t"],
               "status_samples_after": len(status), "pops_after": len(pops),
-              "status_values": sorted({e["val"] for e in status})})
+              # hex (EXP3052: the decimal list [40] was misread as 0x40; the register read 0x28)
+              "status_values": ",".join(f"0x{v:x}" for v in sorted({e["val"] for e in status})) or "none"})
     if len(status) < 2:
         f["why"] = f"{len(status)} CPU_STATUS sample(s) after the RUN set (< 2)"
         return "INVALID", f

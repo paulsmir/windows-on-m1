@@ -18,6 +18,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import agx_asct_verdict as V  # noqa: E402
 
+EXP3052 = next((p / 'experiments/EXP3052-h1rwt/evidence/tdrh1/fulllog-drill.log' for p in (ROOT / '.local', ROOT.parents[2] / '.local')
+                if (p / 'experiments/EXP3052-h1rwt/evidence/tdrh1/fulllog-drill.log').exists()), pathlib.Path('/nonexistent'))
+
 # hv_asc_trace.c print_record / asct_summary formats (m1n1 e15b41cb image 91cbc47e)
 EV_FMT = "ASCT ev %u t_us=%lu kind=%u off=0x%x val=0x%lx aux=0x%lx"
 SUM_FMT = ("ASCT summary state=%u end=%s events=%u dropped=%u w44=%u reached=%u r44=%u r48=%u inbox=%u pops=%u "
@@ -94,6 +97,20 @@ class AsctVerdict(unittest.TestCase):
         o, f = self.run_log(log(ev))
         self.assertEqual(o, "C1")
         self.assertEqual(f["c1_quiesced_clause"], "EVALUATED bit0=0")
+
+    def test_status_values_print_in_hex(self):
+        # EXP3052 correction (2026-12-02): the decimal list [40] was misread as CPU_STATUS 0x40; it was 0x28
+        o, f = self.run_log(log(warm([0x28, 0x28])))
+        self.assertEqual(o, "C1")
+        self.assertEqual(f["status_values"], "0x28")
+
+    @unittest.skipUnless(EXP3052.exists(), "EXP3052 evidence not on this host")
+    def test_real_exp3052_record_reads_0x28(self):
+        with open(EXP3052, errors="ignore") as fh:
+            events, summary = V.parse(fh.read())
+        o, f = V.verdict(events, summary)
+        self.assertEqual(o, "C1")
+        self.assertEqual((f["status_samples_after"], f["status_values"], f["pops_after"]), (74, "0x28", 0))
 
     def test_last_record_counts(self):
         o, _ = self.run_log(log(warm([0x2, 0x2])) + log(warm([0x0, 0x0])))

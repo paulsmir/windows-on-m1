@@ -152,3 +152,15 @@ Recovery for both runs: the H1RW kit's rollback (this run ended with no TDR, no 
 - Inbox control 0x24401 against 0x28801: both EMPTY, RPTR = WPTR. Only the ring position differs; it does not matter.
 - The fix group (gpu/rtkit-warm-wake, design H1-WARM-WAKE-C1-FIX.md) therefore consists of the IOP power wake after RUN and no
   RUNNING wait on the warm path; the handoff re-arm already exists.
+
+## 2026-12-02 correction: CPU_STATUS was 0x28, not 0x40 (affects the EXP3052 lines above; the verdict C1 is unchanged)
+- The raw record (EXP3052 evidence/tdrh1/fulllog-drill.log, ASCT ev 14-87) reads `kind=2 off=0x48 val=0x28` in all 74
+  samples after the RUN set.
+- agx_asct_verdict.py printed the value set as a decimal Python list (`status_values=[40]`), which was read as 0x40. Bit 6 and
+  "unnamed" were therefore never observed. The tool now prints hex, with a test on that real record.
+- 0x28 = bit 3 + bit 5. By m1n1 proxyclient hw/asc.py: bit 5 IDLE; bit 3 FIQ_NOT_PEND ("guess"); RUNNING (0) and STOPPED (1)
+  clear.
+- Reading: after RUN, the IOP CPU sits IDLE (waiting) rather than reset or stopped. That is the expected state of a quiesced
+  RTKit that waits for a message. C1 (wake missing) now fits better, and the C1 fix (wake message right after RUN, refuse only
+  STOPPED) is unchanged.
+- The second C1 clause (RUNNING bit 0 = 0 while quiesced) stays NOT_SAMPLED.
