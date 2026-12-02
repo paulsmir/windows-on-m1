@@ -199,6 +199,37 @@ def fmt(s):
             f"loop_chain_sum {s['loop_sum']}")
 
 
+COMPS = {"x": 1, "xy": 2, "xyz": 3, "xyzw": 4}
+
+
+def forms(ins):
+    """Form map of the device_loads inside the loop body (MT site map): per load its address, components (words loaded),
+    base kind (U = uniform pair, R = GPR pair), index kind (imm = immediate, reg = register) and chain depth."""
+    loads, _ = analyze(ins)
+    depth = {i: d for i, d, _ in loads}
+    lp = loops(ins)
+    rows = []
+    for i, (a, op, ops) in enumerate(ins):
+        if op != "device_load" or not any(s <= i <= e for s, e in lp):
+            continue
+        comps = ops[2] if len(ops) > 2 else "?"
+        base = ops[4].split()[0] if len(ops) > 4 and ops[4] else "?"
+        idx = ops[5].split()[0] if len(ops) > 5 and ops[5] else "?"
+        rows.append({"addr": a, "comps": comps, "words": COMPS.get(comps, 0), "base": "U" if base.startswith("u") else "R",
+                     "index": "imm" if re.match(r"^-?\d+$", idx) else "reg", "depth": depth.get(i)})
+    return rows
+
+
+def form_summary(rows):
+    k = lambda r: f"{r['base']}+{r['index']} {r['comps']}"
+    c = {}
+    for r in rows:
+        c[k(r)] = c.get(k(r), 0) + 1
+    return {"loads": len(rows), "words": sum(r["words"] for r in rows), "single_word": sum(r["words"] == 1 for r in rows),
+            "gpr_imm": sum(r["base"] == "R" and r["index"] == "imm" for r in rows),
+            "depth_sum": sum(r["depth"] or 0 for r in rows), "forms": dict(sorted(c.items()))}
+
+
 def mesa_to_applegpu(src, out):
     sys.path.insert(0, APPLEGPU)
     import disassemble  # noqa: E402
@@ -221,7 +252,18 @@ def main(argv=None):
     a2.add_argument("--dispatches", type=float, required=True, help="dispatches per frame")
     a2.add_argument("--price-us", type=float, default=PRICE_US)
     a3 = sub.add_parser("mesa-to-applegpu"); a3.add_argument("src"); a3.add_argument("out")
+    a4 = sub.add_parser("forms", help="loop-body load form map, ours against Apple's (MT site map)")
+    a4.add_argument("ours"); a4.add_argument("apple")
     a = ap.parse_args(argv)
+    if a.cmd == "forms":
+        for name, ins in (("ours", parse(open(a.ours).read())), ("apple", parse(open(a.apple).read(), main_after_stop=True))):
+            rows = forms(ins)
+            for r in rows:
+                print(f"LOAD_FORM {name} {r['addr']:#06x} {r['base']}+{r['index']} {r['comps']} words {r['words']} depth {r['depth']}")
+            s = form_summary(rows)
+            print(f"LOAD_FORMS {name} loads {s['loads']} words {s['words']} single_word {s['single_word']} gpr_imm {s['gpr_imm']} "
+                  f"depth_sum {s['depth_sum']} forms {s['forms']}")
+        return 0
     if a.cmd == "mesa-to-applegpu":
         print(f"LOAD_CHAIN_DISASM {mesa_to_applegpu(a.src, a.out)} instructions -> {a.out}")
         return 0

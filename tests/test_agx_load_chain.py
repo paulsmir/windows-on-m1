@@ -51,5 +51,40 @@ class LoadChain(unittest.TestCase):
         self.assertEqual(len(L.parse(text, main_after_stop=True)), len(L.parse(LISTING)))
 
 
+FORMS = """\
+   0: 00 get_sr           r1, sr48 (thread_position_in_threadgroup.x)
+   4: 00 device_load      0, i32, xy, r8_r9, u6_u7, r1, unsigned, lsl 2
+   c: 00 device_load      0, i32, x, r4, u6_u7, r8, unsigned
+  14: 00 device_load      0, i32, x, r5, u6_u7, r9, unsigned
+  1c: 00 device_load      0, i32, xyzw, r12_r13_r14_r15, r8_r9, 48, signed, lsl 2
+  24: 00 iadd             r1, r4, r5
+  2c: 00 jmp_exec_any     0x4
+  32: 00 device_load      0, i32, x, r6, u6_u7, r1, unsigned
+"""
+
+
+class Forms(unittest.TestCase):
+    """MT site map: only loop-body loads; single-word loads (MT1 form) and GPR-pair base + immediate index (MT2 form) are
+    told apart from uniform base + register index; words = components; a load after the loop is not in the map."""
+
+    def test_forms(self):
+        rows = L.forms(L.parse(FORMS))
+        self.assertEqual([(hex(r["addr"]), r["base"], r["index"], r["words"], r["depth"]) for r in rows],
+                         [("0x4", "U", "reg", 2, None), ("0xc", "U", "reg", 1, 0), ("0x14", "U", "reg", 1, 0),
+                          ("0x1c", "R", "imm", 4, 0)])
+        s = L.form_summary(rows)
+        self.assertEqual((s["loads"], s["words"], s["single_word"], s["gpr_imm"], s["depth_sum"]), (4, 8, 2, 1, 0))
+        self.assertEqual(s["forms"], {"R+imm xyzw": 1, "U+reg x": 2, "U+reg xy": 1})
+
+    def test_real_traversal_counts(self):
+        """m183 (Metal oracle) has 18 device loads in its loop (K48-CODE-OWNS-PLAN section 5); a table that used 17 was
+        corrected. Skipped where the .local oracle listing is absent."""
+        p = pathlib.Path("/Volumes/pwdev/public_windows/.local/metal-oracle/m183_e5c40.s")
+        if not p.exists():
+            self.skipTest("no oracle listing")
+        s = L.form_summary(L.forms(L.parse(p.read_text(), main_after_stop=True)))
+        self.assertEqual((s["loads"], s["words"], s["single_word"], s["gpr_imm"], s["depth_sum"]), (18, 61, 0, 3, 28))
+
+
 if __name__ == "__main__":
     unittest.main()

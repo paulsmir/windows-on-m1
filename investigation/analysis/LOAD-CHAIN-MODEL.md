@@ -133,3 +133,22 @@ Device loads in the loop body, our production compile against Apple m183 (tool l
   - TIED if the CI contains both (the variant cannot discriminate; this should not happen for MT1 vs MT2 by construction).
 - MT1 (adjacent words split: +loads, depth unchanged) and MT2 (deeper chains, load count unchanged) are built so that the two
   readings predict different ratios; that is the discriminator.
+
+## Correction 2026-12-02 (form map, before any MT run): Apple's traversal loop has 18 device loads, not 17
+- `agx_load_chain.py forms` (R, test `Forms.test_real_traversal_counts`) on the oracle listing m183_e5c40.s: 18 device loads in
+  the loop 0xd3a..0x1cd2, the same count as the Method line above (K48-CODE-OWNS-PLAN section 5: traversal 21/18). The Test-1
+  table's "device loads 21 | 17 | 1.24" used 17; that row is wrong.
+- Corrected load-count ratio 21 / 18 = 1.167. It lies below every measured off/on (pos 0 1.308, pos 1 1.246, pos 2 1.234,
+  pos 3 1.434), so "the load count matches pos 2" is WITHDRAWN. The chain-sum ratio 39 / 28 = 1.39 is unchanged (pos 3, pos 0).
+- Form map, loop body (R):
+
+  | | loads | words loaded | single-word loads | GPR-pair base + immediate index | depth sum |
+  |---|---|---|---|---|---|
+  | ours | 21 | 52 | 9 | 0 | 39 |
+  | Apple | 18 | 61 | 0 | 3 | 28 |
+
+  Apple loads more words (61 vs 52) in fewer loads: ours splits words (MT1 form) and never uses Apple's base-pair + constant
+  index (MT2 form: 0x14ac / 0x14b4 / 0x1758 in the oracle listing, = 0x13ac / 0x13b4 / 0x1658 in the main-only numbering of the blob
+  builders, where the loop head is 0xc3a).
+- Consequence for the MT price registration: the LOAD-COUNT reading uses Apple's 18 as the base (MT1 adding k single-word
+  loads predicts (18 + k) / 18), and words loaded is a third reading (it predicts the opposite sign: Apple loads more words).
