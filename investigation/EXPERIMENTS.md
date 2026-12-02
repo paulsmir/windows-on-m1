@@ -91546,3 +91546,31 @@ THEN, only on PASS, the D1 regression check as its own experiment EXP3045 (d1run
 AFTER: remove 3022, need28, restage 2883, guard standing against STANDING.json (still 2883 at launch). The guest is left up. The architect rules the STANDING switch to 3022 on PASS.
 Pre-kit: presence clear; quiet (AppX, TiWorker / TrustedInstaller servicing, MoUsoCoreWorker) up to 15 min. Wi-Fi: NOT RUN (new router, profile absent). Power: host-Mac port + hub charging input. Disk: diskgate2. Evidence: .local/experiments/EXP3044-std/ and EXP3045-d1/.
 - Launcher launch-kbd3044.sh sha256 ed04456177624f46 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b3684c2be.
+
+EXP3043 ACTUAL 2026-12-02T14:16:09Z (refs EXP3043 BEFORE; plain 2883 standing boot after the quota stop and the router change; evidence .local/experiments/EXP3043-std/evidence):
+- J313 was at the proxy (fresh endpoints 13:54Z); no run_uefi left from EXP3042.
+- Boot: DISKGATE2 PASS (inside 18869, SSD 2949). Launcher guard standing post ACCEPT 2883. LAUNCH_WIFI_3043_UP 14:04:48Z; CONTRACT_CHECKS PASS; STD_DONE 14:06:09Z.
+- Network: the guest wired adapter received its previous address on the new router (host ARP 14:04:42Z). No script or kit change. The addresses are recorded in an untracked .local config.
+- Device: ADAPTER status=OK drv=30.0.2883.0; APPL0002 problem=CM_PROB_NONE. SMC DEV OK StartCount=188. HV PACED/STORM/UNH/BUGCHECK 0. TDRCOUNT 0/0.
+- Guest state: C: 21.79 GB free; battery 100 %.
+- Defender 1.463.527.0 (updated 2026-11-29 during the idle period), engine 1.1.26100.4. RebootPending 0; last WU install 2026-11-29T17:31:45Z (Security Intelligence). Servicing (TiWorker / TrustedInstaller) was active just after boot and quiet by 14:08:01Z.
+- Wi-Fi: NOT RUN (new router, profile absent; the guest_wifi_find helper was also lost in the scratchpad purge). Not a driver result.
+- Bench note: the /private/tmp scratchpad lost many helpers over the idle days.
+  - launch-kbd-hr.sh rev2 was rebuilt by replaying the recorded edit (sha256 4e1023b0..., equal to its CHANGES row). The S2 helpers were restored from backup with matching hashes.
+  - adapters.ps1 (9d161bbe), defwatch.sh (43167b2e), v857watch.sh (5656cf68) and arpwatch.sh (8a8dbda0) are NEW files, rewritten. Each was dry-run on real lines before use.
+  - defwatch.ps1 was fetched back from the guest (5341300b).
+
+EXP3044 ACTUAL 2026-12-02T14:16:09Z (refs EXP3044 BEFORE; conf3022.sh f7dfbba2; evidence .local/experiments/EXP3044-std/evidence):
+- Staging: 2883 removed (gates PASS), devnode 28. 3022 staged (InfHash F8D901B9...). GUARD_STAGED ACCEPT. Ordered end of EXP3043 at 14:09:36Z.
+- Boot 14:09:38Z, STD_DONE 14:11:50Z. Launcher guard ACCEPT pre (last-known) and post (live), package-30.0.3022.0.
+- Checks: ADAPTER status=OK drv=30.0.3022.0; APPL0002 problem=CM_PROB_NONE. TOOL_SUITE PASS=119 FAIL=0. TACM_CHECK APPLIED 32/32. DWM_FAULTS 0 new 0. HV PACED=0 STORM=0 UNH=0 BUGCHECK=0. TDRCOUNT tdr4101=0 bugcheck1001=0.
+- CONF_VERDICT PASS (30.0.3022.0 restart confirmation).
+- Rollback: 3022 removed, 2883 restaged, GUARD_END ACCEPT mode=standing 2883. diskwatch3 0 breaches. CONF_3044_DONE PASS. CHAIN3044_END rc=0.
+- VERDICT (architect 2026-12-02): AppleAgx 30.0.3022.0 is the STANDING GPU driver from this ruling (14:45Z), rollback 30.0.2883.0.
+- STANDING.json switches after H1RD (bench mechanics; H1RD's tdrh1-boot.sh:98 pins accepted_gpu_package = 2883).
+
+EXP3045 ACTUAL 2026-12-02T14:16:09Z (refs EXP3045 BEFORE; d1run.sh here on the EXP3044 guest, drv=30.0.3022.0; evidence .local/experiments/EXP3045-d1/evidence/d1):
+- B: AGX_D1_ADAPTER ... AGX; AGX_D1_B legacy=0 open=0x00000000 create_device=0x00000000 create_context=0xc00000bb alloc_list=0 patch_list=0 cmdbuf=0; destroy_device=0x00000000.
+- A: AGX_D1_A legacy=1 open=0x00000000 create_device=0x00000000 create_context=0xc00000bb alloc_list=0 patch_list=0 cmdbuf=0; destroy_device=0x00000000.
+- Fetch hash-verified; outputs and exe deleted from the guest. TDRCOUNT 0/0.
+- VERDICT: PASS. Both variants were refused with STATUS_NOT_SUPPORTED after the restart, as in EXP3042. The isolation fix holds on 3022 across a cold boot. 3022 is STANDING by architect ruling (2026-12-02).
