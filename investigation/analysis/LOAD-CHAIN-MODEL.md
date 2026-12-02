@@ -106,3 +106,16 @@ D_frame 0.3185 ms, code_share 1.027.
 
 - Reading: our traversal loop runs about as long as the load-address path says (load count or summed chain depth), not as long as its instruction count says. This is the second kernel where the address path, not the instruction count, owns the gap (H, from two quantities that both fit within the spread).
 - Next discriminator: a mutation that moves Apple's loop to our load count without changing its depth, and one that changes only the depth. That is the traversal set.
+
+## Traversal site map, first pass (R; input to the MT mutation set; not yet a per-site correspondence)
+Device loads in the loop body, our production compile against Apple m183 (tool listing; d = chain depth):
+- **Adjacent words loaded separately (MT1 form).**
+  - Ours issues single-word `x` loads where Apple issues one vector load:
+    - ours 0x1722 / 0x1732 / 0x1742 (x, x, x, d2–d3) against Apple 0x1708 / 0x1710 (xyz, xyz, d2);
+    - ours 0x17dc / 0x17ec (x, x, d3).
+  - Ours has 21 device loads in the loop, Apple 18.
+- **Apple's row base in a GPR pair with an immediate index (MT2 form).**
+  - Apple: 0x14ac / 0x14b4 `r9_r10, 49 / 50` (d2) and 0x1758 `r13_r14, 48` (d1). The address is a base pair plus a constant: no index chain per load.
+  - Ours at the matching places uses a uniform base with a computed index: 0x1644 / 0x1654 `u0_u1, r14 / r13` (d2), and several `u6_u7, rN` loads at d3.
+  - This is the inverse of k48's M6 form: there Apple used a GPR base and ours a uniform base plus iadd index. Here Apple keeps the GPR pair and saves the per-load index op.
+- Still to map: which of our d3 loads correspond to which of Apple's d1 vector loads, the CB reads indexed from threadgroup memory (MT3), and the bounds-check form (MT4). After that come the prices per variant, registered before any run.
