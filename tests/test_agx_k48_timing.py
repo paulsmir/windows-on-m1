@@ -138,5 +138,61 @@ class MutationSeries(unittest.TestCase):
         self.assertEqual(r["M1"][0], "INVALID")
 
 
+import struct  # noqa: E402
+import tempfile  # noqa: E402
+
+
+class InstrumentArmRefused(unittest.TestCase):
+    """MT0: an arm whose shader-replace receipt (code_size, FNV-1a of the code) is an instrument blob's is never a D
+    input, in the on/off, per-launch and variant-series modes; the built-in fingerprints are those of the MT0 blobs and
+    blob_receipt() computes the loader's fingerprint from an AGXR file (the transplant receipt of EXP3048,
+    0x1ce0 / a37fc72b, checks the hash)."""
+
+    def log(self, size, fnv):
+        d = pathlib.Path(tempfile.mkdtemp())
+        p = d / "arm-umd.log"
+        p.write_text("measure-d3d12-shader-replace hr=0x00000000 pid=1 tid=1 session=1 qpc=5 97ae4b02 7aa43c6c 00000001 "
+                     f"{size:08x} {fnv:08x} 00000092\n")
+        return str(p)
+
+    def run_main(self, argv):
+        buf, old = io.StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            rc = t.main(argv)
+        finally:
+            sys.stdout = old
+        return rc, buf.getvalue()
+
+    def test_every_mode_refuses_the_instrument_arm(self):
+        plain, instr = self.log(0x1CE0, 0xA37FC72B), self.log(0x1CF8, 0x72FA5673)
+        for argv in (["--off", plain, plain, "--on", instr, plain],
+                     ["--off", plain, plain, "--on", plain, instr, "--per-launch"],
+                     ["--off", plain, plain, "--variant", f"MT0={instr}"],
+                     ["--off", instr, plain, "--on", plain, plain]):
+            rc, out = self.run_main(argv)
+            self.assertEqual(rc, 3, out)
+            self.assertIn("K48_TIMING_REFUSED INSTRUMENT_ARM MT0 traversal", out)
+        rc, out = self.run_main(["--off", plain, plain, "--on", self.log(0x15AC, 0x75FB46C6), plain])
+        self.assertIn("MT0-k48", out)
+
+    def test_plain_transplant_is_not_refused(self):
+        plain = self.log(0x1CE0, 0xA37FC72B)
+        rc, out = self.run_main(["--off", plain, plain, "--on", plain, plain])
+        self.assertNotIn("REFUSED", out)
+
+    def test_declared_blob_fingerprint(self):
+        d = pathlib.Path(tempfile.mkdtemp())
+        code = bytes(range(64))
+        blob = struct.pack("<4sIIIIIII", b"AGXR", 1, 0, 0, 8, 8, 2, len(code)) + code
+        (d / "x.agxr").write_bytes(blob)
+        n, h = t.blob_receipt(str(d / "x.agxr"))
+        self.assertEqual(n, 64)
+        rc, out = self.run_main(["--off", self.log(1, 2), self.log(1, 2), "--on", self.log(n, h), self.log(1, 2),
+                                 "--instrument-blob", str(d / "x.agxr")])
+        self.assertEqual(rc, 3, out)
+        self.assertIn("declared instrument blob", out)
+
+
 if __name__ == "__main__":
     unittest.main()

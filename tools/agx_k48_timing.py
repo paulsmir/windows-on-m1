@@ -28,6 +28,61 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 TAGS = ("measure-gpu-completion", "measure-gpu-stages", "measure-gpu-prelude", "measure-gpu-tvb", "measure-d3d12-present")
 
 
+# MT0 instrument blobs: the shader-replace receipt (measure-d3d12-shader-replace {hash hi, hash lo, result, code_size, fnv,
+# push}; fnv = agx_win32_replace_fnv, FNV-1a over the blob's code) identifies the installed blob. An arm whose receipt
+# matches is an INSTRUMENT arm (extra atomics per loop trip): its time is never a D input, in any mode.
+INSTRUMENT_RECEIPTS = {(0x1CF8, 0x72FA5673): "MT0 traversal (traversal-mt0.agxr 9543c2d8)",
+                       (0x15AC, 0x75FB46C6): "MT0-k48 (k48-MT0.agxr 940d0cb1)"}
+
+
+def blob_receipt(path):
+    """(code_size, fnv) of an AGXR blob file, as the loader's receipt reports it."""
+    import struct
+    with open(path, "rb") as fh:
+        b = fh.read()
+    if len(b) < 32 or b[:4] != b"AGXR":
+        raise ValueError(f"{path}: not an AGXR blob")
+    n = struct.unpack_from("<I", b, 28)[0]
+    h = 2166136261
+    for x in b[32:32 + n]:
+        h = ((h ^ x) * 16777619) & 0xFFFFFFFF
+    return n, h
+
+
+def replace_receipts(path):
+    """set of (code_size, fnv) of the successful shader-replace receipts in one arm log"""
+    got = set()
+    with open(path, errors="ignore") as fh:
+        for l in fh:
+            if l.startswith("measure-d3d12-shader-replace "):
+                p = l.split()
+                try:
+                    w = [int(x, 16) for x in p[6:12]]
+                except ValueError:
+                    continue
+                if len(w) == 6 and w[2] == 1:
+                    got.add((w[3], w[4]))
+    return got
+
+
+def refuse_instrument(paths, extra=(), out=None):
+    """K48_TIMING_REFUSED when any arm log carries an instrument receipt; returns True when refused."""
+    out = out or sys.stdout
+    known = dict(INSTRUMENT_RECEIPTS)
+    for p in extra:
+        known[blob_receipt(p)] = f"declared instrument blob {p}"
+    hit = []
+    for p in paths:
+        try:
+            r = replace_receipts(p)
+        except OSError:
+            continue        # an unreadable log is reported by the arm loader
+        hit += [(p, known[k]) for k in sorted(r) if k in known]
+    for p, name in hit:
+        print(f"K48_TIMING_REFUSED INSTRUMENT_ARM {name} in {p}: an instrumented arm is never a D input", file=out)
+    return bool(hit)
+
+
 def split_replays(lines, tags):
     out = []
     for l in lines:
@@ -364,8 +419,13 @@ def main(argv=None):
                     help="traversal: one job per launch, verdict per launch class (position in frame)")
     ap.add_argument("--no-observe", action="store_true", help="--per-launch without the overflow observer coverage rule")
     ap.add_argument("--overflow-mask", default="84", help="observer flag bits that mean overflow (hex): traversal 84, k49 2000")
+    ap.add_argument("--instrument-blob", action="append", default=[], metavar="AGXR",
+                    help="another instrument blob whose receipt refuses an arm (the MT0 blobs are built in)")
     a = ap.parse_args(argv)
     tag, nxt = int(a.tag, 16), int(a.next, 16)
+    arm_paths = list(a.off) + list(a.on or []) + [kv.split("=", 1)[-1] for kv in a.variant]
+    if refuse_instrument(arm_paths, a.instrument_blob):
+        return 3
     if a.per_launch:
         if not a.on:
             ap.error("--per-launch needs --on")

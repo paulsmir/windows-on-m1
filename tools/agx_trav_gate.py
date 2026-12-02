@@ -34,6 +34,11 @@ Rule (architect, approved 2026-11-27; fixed before the run):
   6 nothing appended (both counters unchanged): INCONCLUSIVE.
   Slot map check: OUR run (A -> B) may change u14 only at cb5+8, u16 only at cb5 and cb5+31, and the append windows only
   inside the appended ranges; otherwise the slot map does not hold for this launch: INCONCLUSIVE (slot map).
+MT0 instrument arm (--instrument 16,17; architect 2026-12-02): before rule 3 the counter words u16[cb5+16] (lane-trips
+  of the loop) and u16[cb5+17] (lanes entering it) are read as C - A (mod 2^32) and masked (C := B there); every other
+  word keeps the rules above, so PASS = the instrument left the outputs unchanged and FAIL = the instrument is wrong.
+  B != A at a counter word: INSTRUMENT_WRONG. A count >= 2^31, trips < entries or no entry: INVALID. cb5 != 0: INVALID
+  (the blob's atomics use the immediate words 16 / 17). --free-words 16,17 on an uninstrumented file proves A == B == C.
 """
 import argparse
 import collections
@@ -149,7 +154,11 @@ def check_launch(path_dump, meta, tag, cb, launch_pos, out):
     return None
 
 
-def verdict(path, dump=None, launch_pos=None, params_slot=1, out=sys.stdout):
+def verdict(path, dump=None, launch_pos=None, params_slot=1, out=sys.stdout, instrument_words=None, free=None):
+    """instrument_words: MT0 arm ({'trips': 16, 'entries': 17}, offsets from cb5 in the flags view, slot 6). The MT0
+    blob indexes its atomics with the immediates 16 / 17, so the arm is valid only for cb5 == 0 (every traversal launch of
+    EXP3048 had cb5 = 0); the counts are read and the declared words masked by agx_k48_gate.instrument before any rule.
+    free: offsets from cb5 for the free-word proof on an uninstrumented file (A == B == C at those words)."""
     def done(v, why=""):
         print(f"TRAV_GATE_VERDICT {v}{f' ({why})' if why else ''}", file=out)
         return v
@@ -181,6 +190,17 @@ def verdict(path, dump=None, launch_pos=None, params_slot=1, out=sys.stdout):
     for s, (lo, hi) in core.items():
         if lo < hi and (s not in uavs or uavs[s].get(0, lo, hi) is None):
             return done("INCONCLUSIVE", f"core window of slot {s} not captured")
+    if free:
+        if g.free_words(uavs[SLOT["flags"]], [cb[5] + w for w in free], out, "TRAV_GATE"):
+            return done("FAIL", "free-word proof")
+    if instrument_words:
+        if cb[5] != 0:
+            return done("INVALID", f"MT0 counters are the absolute words {sorted(instrument_words.values())}: cb5 must be "
+                                   f"0, the file has {cb[5]}")
+        st, res = g.instrument(uavs[SLOT["flags"]], {n: cb[5] + w for n, w in instrument_words.items()}, out, "TRAV_GATE")
+        why = res if st else g.loop_counts(res, out, "TRAV_GATE")
+        if st or why:
+            return done(st or "INVALID", why)
     w5, w6 = cb[5] + 8, cb[5]
     lc = [uavs[SLOT["leafctr"]].word(k, w5) for k in range(3)]
     rc = [uavs[SLOT["flags"]].word(k, w6 + 31) for k in range(3)]
@@ -339,8 +359,14 @@ def main(argv=None):
     ap.add_argument("--dump", help="the run's UMD log (measure-d3d12-launch, measure-d3d12-present)")
     ap.add_argument("--launch-pos", type=int, help="the launch position the BEFORE names")
     ap.add_argument("--params-slot", type=int, default=1)
+    ap.add_argument("--instrument", metavar="TRIPS,ENTRIES",
+                    help="MT0 arm: cb5-relative words of the trip / entry counters (MT0 traversal: 16,17; needs cb5 = 0)")
+    ap.add_argument("--free-words", metavar="W,W", help="uninstrumented file: prove these cb5-relative flags words untouched")
     a = ap.parse_args(argv)
-    return 0 if verdict(a.file, a.dump, a.launch_pos, a.params_slot).startswith("PASS") else 1
+    iw = dict(zip(("trips", "entries"), map(int, a.instrument.split(",")))) if a.instrument else None
+    fw = [int(x) for x in a.free_words.split(",")] if a.free_words else None
+    return 0 if verdict(a.file, a.dump, a.launch_pos, a.params_slot, instrument_words=iw,
+                        free=fw).startswith("PASS") else 1
 
 
 if __name__ == "__main__":

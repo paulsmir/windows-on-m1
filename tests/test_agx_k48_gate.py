@@ -300,5 +300,62 @@ class Exp3015(unittest.TestCase):
         self.assertIn("w8 24939/50266", o)
 
 
+class Mt0K48(unittest.TestCase):
+    """MT0-k48: counters at cb[12] + 16 / + 17 of the counter UAV (inside the captured window [cb12, cb12 + 56)),
+    index computed from u30 = cb[12] in the blob, so any cb12 works; the same masking, readout and refusal rules as the
+    traversal gate (agx_k48_gate.instrument)."""
+
+    def path(self, trips=500, entries=64, b_word=None, c_extra=None, windowed=True):
+        p = build(windowed=windowed)
+        tag, regions = g.load(p)
+        blob = bytearray(pathlib.Path(p).read_bytes())
+        # locate the counter UAV region (slot 4) windows in the file and patch C (and B) words in place
+        o = 16
+        for r in range(len(regions)):
+            kind, slot, sets, size = struct.unpack_from("<4I", blob, o)
+            o += 16
+            base = 0
+            if windowed:
+                base = struct.unpack_from("<Q", blob, o)[0]
+                o += 8
+            if kind == 0 and slot == 4:
+                for w, n, k in ((CB[12] + 16, trips, 2), (CB[12] + 17, entries, 2)) + ((b_word, 1, 1),) * bool(b_word) \
+                        + ((c_extra, 9, 2),) * bool(c_extra):
+                    if n is None or not (base <= 4 * w < base + size):
+                        continue
+                    at = o + k * size + 4 * w - base
+                    a0 = struct.unpack_from("<I", blob, o + 4 * w - base)[0]
+                    struct.pack_into("<I", blob, at, (a0 + n) & 0xFFFFFFFF)
+            o += sets * size
+        pathlib.Path(p).write_bytes(bytes(blob))
+        return p
+
+    def v(self, p, **k):
+        out = io.StringIO()
+        return g.verdict(p, out=out, **k), out.getvalue()
+
+    def test_counts_and_masking(self):
+        v, out = self.v(self.path(), instrument_words={"trips": 16, "entries": 17})
+        self.assertTrue(v.startswith("PASS"), out)
+        self.assertIn("K48_GATE_INSTRUMENT trips 500 (word 46) entries 64 (word 47)", out)
+        self.assertIn("mean_trips_per_lane 7.8125", out)
+        self.assertEqual(self.v(self.path())[0], "FAIL")    # undeclared: the counter words differ
+
+    def test_other_word_fails_and_ours_touching_is_wrong(self):
+        self.assertEqual(self.v(self.path(c_extra=CB[12] + 18), instrument_words={"trips": 16, "entries": 17})[0], "FAIL")
+        self.assertEqual(self.v(self.path(b_word=CB[12] + 16), instrument_words={"trips": 16, "entries": 17})[0],
+                         "INSTRUMENT_WRONG")
+
+    def test_wrap_guard(self):
+        self.assertEqual(self.v(self.path(trips=1 << 31), instrument_words={"trips": 16, "entries": 17})[0], "INVALID")
+        self.assertEqual(self.v(self.path(trips=10, entries=64), instrument_words={"trips": 16, "entries": 17})[0],
+                         "INVALID")
+
+    def test_free_word_proof(self):
+        v, out = self.v(self.path(trips=None, entries=None), free=[16, 17])
+        self.assertIn("K48_GATE_FREE_WORDS PASS", out)
+        self.assertEqual(self.v(self.path(trips=2, entries=None), free=[16, 17])[0], "FAIL")
+
+
 if __name__ == "__main__":
     unittest.main()
