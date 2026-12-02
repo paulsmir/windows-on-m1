@@ -464,3 +464,10 @@ Shape words:
 - Barriers: region 3 contains no threadgroup barrier and no threadgroup store (the tool checks both), so a cut cannot
   deadlock or skip a barrier another lane waits on. Both barriers and all 12 B of threadgroup memory writes come before
   region 3.
+
+### Architect notes on the cut kit (2026-12-02, accepted)
+- The words loaded (192 vs 226 with the same field order) and the threadgroup reloads (8 vs 1) are observed differences
+  only. Neither gets a price until the cut series shows where the time goes.
+- The first hardware use of a cut is also the GM survival test. Arm 1 of the kit is therefore the m208 K1 cut, which leaves
+  the most downstream data stale. It runs short, under the watchdog, before any series arm. A TDR or device removal stops
+  the kit.
