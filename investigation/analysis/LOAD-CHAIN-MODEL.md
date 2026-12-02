@@ -326,3 +326,40 @@ Sources:
    - If the D test reads below 0.03 ms per frame, store count is excluded and forwarding (waits) is next.
 - k48's per-lane price (3.77 ns, 14 x) is left unexplained; no model is forced onto both kernels.
 - MT5 is not needed for this: the D test separates the store-count candidate on hardware without a blob.
+
+## EXP3054 (KIT-MT12) result, recorded 2026-12-02 against the registrations above (9701f7b67 series, b51d87608 fit)
+Data (architect relay, summary sha256 af63ece8...; every arm VALID, fingerprints match, va_match 1.0000, drops 0):
+| variant | pos 2 ratio (CI), dT | pos 3 ratio (CI), dT | series reading |
+|---|---|---|---|
+| MT1 | 1.0166 (1.0114-1.0209), 0.0146 ms | 1.0157 (1.0122-1.0194), 0.0033 ms | CONSISTENT NEITHER |
+| MT2 | 1.0276 (1.0216-1.0321), 0.0242 ms | 1.0255 (1.0213-1.0295), 0.0054 ms | CONSISTENT MIXED |
+
+Registered outcomes, applied as written:
+- Series (9701f7b67 prices, the registered verdict): MT1 NEITHER and MT2 MIXED at both classes. Neither the load-count nor the
+  depth price of the loop-body model holds.
+- Fit (b51d87608): **not FIT_HOLDS** (MT1 lies below [1.04, 1.16] at both classes) and **not FIT_REFUTED** (no ratio >= 1.20).
+  - By the registration's catch-all that is MIXED. The registration named no case below the FIT_HOLDS band; the observed case is
+    that one.
+  - MT2 (1.026-1.028) lies inside its band [1.00, 1.12] but between the two sub-readings (<= 1.03 load, >= 1.05 depth): no
+    sub-reading.
+  - Direction: the fit's per-trip coefficient b over-prices both forms (MT1 by ~6x, MT2 by ~3x against the depth reading).
+- What follows: the two in-loop forms together cost 0.018 ms (MT1) and 0.030 ms (MT2) per frame of the traversal's
+  0.3185 ms D_frame (EXP3048). The loop-body load forms are not where the traversal gap is. The per-lane (per-workgroup,
+  pre-loop) part is at least as dominant as the fit said. That is the target of SSV (EXP3055) and I1.
+
+Why MT2 (one dependent op on 11 loads, no extra load) costs more than MT1 (four extra loads) - HYPOTHESIS:
+- Added instructions (checker, traversal-MT-summary.json): MT1 1060 -> 1068 (+8: the split loads and their address ops), MT2
+  1060 -> 1071 (+11 iadd).
+- Price per added instruction per lane-trip (lane-trips from EXP3051):
+  - MT1: 1.40 ps at pos 2, 1.29 ps at pos 3;
+  - MT2: 1.69 ps at pos 2, 1.53 ps at pos 3.
+- The two variants cost nearly the same per added instruction, whatever its kind. A load costs no more than an ALU op: load
+  latency is hidden at this occupancy. MT2's ops are ~20 % dearer each, the share their position on the load-address
+  dependency adds.
+- Hypothesis H-ISSUE: the traversal loop is issue-bound; cost tracks issued instructions (issue slots) with a small
+  dependency surcharge, not load count or chain depth.
+- Falsifiable offline: at ~1.5 ps per instruction per lane-trip, the fit's b (0.053 ns per lane-trip) would need ~35 extra
+  issued instructions per trip in our loop over Apple's. Count the static per-trip instruction difference of the two loops
+  (agx_load_chain.py forms walk): ~35 supports H-ISSUE as the per-trip term; far fewer means b is not a loop-instruction
+  cost.
+- No new MT variant until EXP3055's verdict (architect).
