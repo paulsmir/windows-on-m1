@@ -53,3 +53,30 @@ image byte for byte.
 - Promoting aba559e7 to standing would also carry HV_IDLE_STATS and HV_DEEP_WFI_SELFCHECK, the diagnostic flags.
   The l1prod build (HV_DEEP_WFI=1 only, 23e826a5…, m1n1-idle matrix) was never run on hardware. Choosing between them
   is a separate ruling.
+
+## Addendum 2026-12-03: production-only candidate (Architect ruling: HV_DEEP_WFI=1 alone; diagnostics stay out)
+
+- Rebuilt from the same clean worktree (57541fa9, dirty = 0), `run3.sh`, output in `result3.txt`. Only EXP3061-std was
+  running (no measured step); built with -j4 and nice 19.
+- Standing set + HV_DEEP_WFI=1 → 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40. This equals the
+  existing `.local/experiments/m1n1-idle/artifact/m1n1-idle-l1prod.macho` (shasum of both files). Copy:
+  `.local/experiments/m1n1-57541fa9-verify/artifact/m1n1-57541fa9-l1prod.macho`.
+- Boot line, still present, R from `src/hv_idle.c` at 57541fa9 (idle_init):
+  `HV: DEEPWFI v1 armed policy=xnu bound_us=.. exit_us=.. mode=3/2 eligible=P(cl1) cpus=.. cpu0=excluded(HV tick ..)
+  retention=1 selfcheck=0`. It prints `DISABLED(no arch retention)` instead of `armed` when the core lacks
+  architectural retention. The bench can gate on "HV: DEEPWFI v1 armed" and `selfcheck=0`.
+- Periodic lines: with HV_DEEP_WFI the 10 s EXITS print still calls hv_idle_report (hv_exc.c:2002). It emits
+  `HV: IDLE cpu=N cl=X deep=.. deep_us=.. skip=noret:..,elig:..,tick:..,dl:..` per CPU. Without IDLE_STATS there are
+  no idle_us/bins/wake-source fields; without SELFCHECK there is no `sc=` field.
+- What SELFCHECK detected, and what remains without it:
+  - SELFCHECK snapshots about 100 retained system registers, the SP and a checksum of the SIMD save area around each
+    deep WFI, and counts any change (sc=sys/mem/simd). It detects state loss across the power-losing WFI.
+  - Compiled out, nothing detects such a loss; a loss would surface as a guest or HV fault.
+  - Kept unconditionally, so the design protections stay:
+    - the retention gate: `supports_arch_retention()`, otherwise DISABLED and no deep WFI;
+    - explicit SIMD/FPCR/FPSR save and restore, plus x18-x30 around the WFI (`_deep_wfi_helper`);
+    - deep WFI only on clusters the per-SoC table marks deep (P cluster), the HV tick CPU excluded, and the
+      deadline/bound policy.
+  - Evidence for dropping the detector: EXP3060 arm B full.log has 5120 `HV: IDLE` rows, all `sc=sys:0,mem:0,simd:0`
+    (`grep -a -o 'sc=sys:...' | sort | uniq -c`), with deep WFI active over the 30-min soak.
+  - Caveat (I): that is one boot on one machine. A rare loss would only be caught by its crash signature.
