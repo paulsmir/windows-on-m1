@@ -94374,3 +94374,25 @@ Cold standing boot after KIT-H1WW EXP3072 (chain end, architect 2026-12-02): STA
 WHY THIS HYPOTHESIS: (1) EXP3072 ran a warm firmware restart on the trace image; a GPU that ran a restart and an HV image other than the standing one must not carry into the next experiment (EXP3049 chain rule); (2) the standing pair is the bench's validated profile (STANDING.json).
 Expected: standing launch guard ACCEPT pre/post on 3022, APPL0002 OK with drv 30.0.3022.0, launcher PAIR m1n1 9bddd9aa. Failure: any of these not read back -> the bench's recovery path.
 - Launcher launch-kbd3073.sh sha256 fc538f4909a31253 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 01b4f1253.
+
+EXP3072 ACTUAL 2026-12-03T13:55:12Z (refs EXP3072 HARDWARE BEFORE; KIT-H1WW-f55c1332b 6687320a, package 30.0.3029.0 AGX-H1WW b6351cc8; chain3072.sh -> tdrh1-boot.sh; evidence .local/experiments/EXP3072-h1ww):
+- Selftest 13:30:2x-13:30:32Z SELFTEST_PASS; real last-known sha256 unchanged (a5df08bd...). Launcher host_request.py is the asctrace build e1e54b27.
+- hostsuites5 NONE at 13:44:19Z, 13:44:35Z and 13:44:50Z. KIT_LAUNCH_ACTUAL 13:45:00Z (planned 13:45:00Z).
+- Trace-image boot; validity and qgate clean; BASE_SMOKE_VERDICT PASS (c30a readback, tdr 0->0, devnode OK).
+- Drill, verbatim:
+  - "CYCLE 1 ATTEMPT 0 escape 0x00000000 status 0xc0000483 stage 9 restarts 1 succeeded 0 RESTART_FAILED"
+  - "CYCLE_VERDICT 1 FAIL NO_HELLO_OR_HANDOFF: CompletedMask 0x3 without ASC_RUNNING, last_result 3, boot_ms 3043, ProviderBootFailurePhase 3 (1 CPU/handoff, 2 roots, 3 management); SchedulerFaulted expected backend_platform_windows.c:10393"
+  - "H1W_VERDICT FAIL NO_HELLO_OR_HANDOFF"
+- Trace, verbatim:
+  - "ASCT_FACTS end=runclear+200ms events=17 dropped=0 run_clear_t_us=2979 run_set_t_us=34087 status_samples_after=1 pops_after=0 status_values=0x28 wake=SENT t_us=34091 pops_after_wake=0 write_reached=True c1_quiesced_clause=NOT_SAMPLED"
+  - "ASCT_VERDICT WAKE_NO_POP_IN_WINDOW"
+  - The warm wake (IOP_PWR_STATE 0x220) was sent and the write reached; the IOP did not pop. Same failure class as EXP3049/EXP3052.
+- Stop state: GPU_RESET resets 1 ok 1 (entry ENGINE); TDR4101 0; bugcheck 0; devnode OK. DWM restarted 1336 -> 5712 (judged separately by the kit).
+- Recovery: KIT_STOP -> ORDERED_RECOVERY (receipts/tool logs/full.log collected first, switch removed, ordered end) -> cold standing EXP3073.
+- hostsuitewatch5 92 samples, nonnone=0. CHAIN3072_END rc=9 (the kit's FAIL stop) at 13:54:08Z.
+- Verdict: FAIL NO_HELLO_OR_HANDOFF; wake sent, no POP.
+
+EXP3073 ACTUAL 2026-12-03T13:55:12Z (refs EXP3073 BEFORE; cold standing boot run by the H1WW kit, stdboot3022.sh d32ec06b; evidence .local/experiments/EXP3073-std):
+- "LAUNCH_GUARD AGX_GUARD ACCEPT mode=standing phase=pre source=last-known ...; AGX_GUARD ACCEPT mode=standing phase=post source=live package-30.0.3022.0-matches-record"; APPL0002 status=OK problem=CM_PROB_NONE drv=30.0.3022.0.
+- "STDBOOT_3073_DONE 3022 bound"; "STANDING_IMAGE_BACK EXP3073 m1n1 9bddd9aa (launcher PAIR + hash line; trace image absent), 3022 bound". Guest left up.
+- POST_KIT RebootPending 0, PendingFileRename 1. DISKGATE2 PASS after (ssd 21631 MiB).
