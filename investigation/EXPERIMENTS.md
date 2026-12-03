@@ -93714,3 +93714,16 @@ EXP3063 ACTUAL 2026-12-03T04:43:09Z (refs EXP3063 HARDWARE BEFORE; K48CUT boot B
 - Rollback: GUARD_END AGX_GUARD ACCEPT (3022). DISK_END ssd 25599 / inside 56323 MiB OK (drop 5983). POST_KIT RebootPending 0, PendingFileRename 4. hostsuitewatch2 397 samples, nonnone=0. CHAIN3063_END rc=0 at 04:42:19Z; guest left up on 3022.
 - Verdict: the hardware run is clean. The registered B series is INVALID (m208 K6 control 0.0017 > r 0.0015), so SHAPE is INSTRUMENT_FAIL and K0 is INVALID. Wait SS1 MERGE_CANCELS; SS1W1 INCONCLUSIVE.
   - Bench observation for the architect: the control miss is the size of the m208 base drift in this boot (0.0013), while drift up to 0.02 is tolerated. Next step per the architect's ruling.
+
+EXP3063 CORRECTION 2026-12-03T04:43:39Z (refs EXP3063 ACTUAL; architect ruling 2026-12-03, recorded verbatim in substance):
+1. The registered verdicts stay as printed: K48CUT_K0 INVALID, K48CUT_SHAPE INSTRUMENT_FAIL, SERIES INVALID part B.
+2. RULE DEFECT (kit, not hardware): the control r 0.0015 is smaller than the base drift the same kit tolerates (0.02) and smaller than the measured m208 drift aF1-aF2 (0.0013). The control missed by 0.0002. Next cut kits: control r = max(0.0015, 2 x measured base drift of that side), fixed before the run.
+3. POST-HOC READING (labelled post-hoc, architect, not a registered verdict):
+   - ref = Delta_K1 of boot A, 0.1265 (fulls 0.1900 vs 0.1907, within 0.006, no scaling). s0 = 0.0002/0.1265 = 0.002, against a threshold of 0.2 (0.0253 ms); a control miss of 0.0017 ms cannot move Delta_K0 across it.
+   - Reading IN_CODE_BEFORE_K1. Regions 1-2 = Delta_K05 - Delta_K0 = -0.0001 (zero). Region 3 (after barrier 2 up to K1) = 0.1264 ms. Region 3 absolute: ours 0.3240, m208 0.1976.
+   - OUTSIDE_BODY (the preamble/GPR hypothesis) is rejected for k48.
+4. Gap profile over the kernel, both boots: K0 0.0002, K05 0.0001, K1 0.1265, K2 0.1368, K3 0.1512, K4 0.1608, K5 0.1740, K6 0.1878, full 0.1907.
+5. Waits: SS1 MERGE_CANCELS accepted; both wait switches stay off. SS1W1 INCONCLUSIVE, no rerun.
+6. No rerun of boot B. The next cut series lies inside region 3 only; the GPU line prepares it.
+7. The queue is unchanged: C2PE next, by the start protocol.
+8. Seals verified by the architect at 04:43Z: AGX-FOLD3 (bff97ed7..., 8/8) and AGX-SPX (b697d3ac..., 8/8).
