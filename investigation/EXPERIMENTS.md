@@ -95159,3 +95159,14 @@ EXP3079 ACTUAL 2026-12-03T20:54:22Z (refs EXP3079 HARDWARE BEFORE; KIT-K48WAR-87
 - End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=36560 inside=75972 OK; DW_BREACH_LINES 0; "HOSTSUITES_SAMPLES 275 nonnone=0" (the first chain on hostsuites7: no self-hit, v5 had 2 in EXP3076).
 - POST_KIT: PendingFileRename=4, RebootPending=0, lastWUinstall 19:53:22Z (the Defender update above). "CHAIN3079_END rc=0" at 20:53:06Z; guest left up.
 - Verdict: no verdict (PAIR_SHIFT). The registered instrument check (SM reproduces 0.0860 within r) fails on the new pair: 0.0883 is 0.0023 over, outside r 0.0015. The kit records the raw SW saving 0.0008 as no evidence. H-WAR / H-ORDER stay undecided by this boot.
+
+CORRECTION 2026-12-03T20:57:47Z to EXP3071 ACTUAL and EXP3075 ACTUAL (per-arm "GPU job ms/frame | GPU busy" lines; architect ruling 2026-12-03). The old lines stay as written. They came from scratchpad jobsplit2.py 7a685d04, which has two defects:
+(1) "GPU job" is the sum of COMPUTE job firmware times only (agx_gpu_frame_breakdown sets exact for COMPUTE jobs only); render jobs are not included.
+(2) Its job window starts at the first present +10 s, while the fps divisor uses the agx_gm_perf anchor (the present after the last >= 1 s gap in the first 60 s). That anchor is 10.7-11.2 s later on these logs.
+Recomputed with jobsplit3.py 73be5c36 (one window = agx_gm_perf's; parser modules agx_gpu_frame_breakdown bd390997 / agx_k48_timing c9475ef9, the same in every kit). EXP3071 logs read from temporary decompressed copies of the .gz evidence, deleted afterwards.
+Per arm (fps | compute_exact ms/frame | coverage | render_span ms/frame | anchor s):
+- EXP3071: off1 52.757 | 11.239 | 1.000 | 6.445 | 10.95; L1 52.314 | 11.396 | 1.000 | 6.424 | 10.81; L1R 52.209 | 11.407 | 1.000 | 6.416 | 10.83; off2 52.709 | 11.256 | 1.000 | 6.428 | 10.68; off3 52.581 | 11.267 | 1.000 | 6.437 | 10.74.
+- EXP3071 derived: off mean 11.254, spread 0.028; L1 mean 11.402; L1 - off = +0.148 ms/frame (the old line said +0.17). The L1 cost stands; its size is +0.148.
+- EXP3075: oF1 54.915 | 11.222 | 1.000 | 6.289 | 10.85; SM 54.991 | 11.139 | 1.000 | 6.316 | 10.97; M1 55.001 | 11.208 | 1.000 | 6.296 | 10.81; SMR 55.122 | 11.139 | 1.000 | 6.297 | 10.92; oF2 54.734 | 11.239 | 1.000 | 6.310 | 10.82; oK1 62.999 | 10.433 | 1.000 | 4.758 | 11.00; aF1 55.456 | 11.032 | 1.000 | 6.302 | 10.86; aK1 63.457 | 10.307 | 1.000 | 4.767 | 11.22.
+- EXP3075 derived: oF mean 11.2305, spread 0.017; SM mean 11.139; oF - SM = +0.0915 ms/frame; oF - M1 = +0.0225; oK1 - aK1 = +0.126.
+- Coverage is 1.000 on every arm (all v3 readings valid). The registered k48 verdicts of both experiments use the per-launch timing, not this line, and are unchanged.
