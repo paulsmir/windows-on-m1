@@ -93281,3 +93281,19 @@ EXP3061 B18OBS HARDWARE BEFORE 2026-12-03T00:49:13Z (step on the running EXP3061
 - Gates: host suites none; presence clear; quiet gate >= 3700 MB with no servicing; battery >= 40 %. Guest left up after the step.
 - Failure (no verdict): the load produced no done file, or typeperf produced no CSV.
 - Evidence: .local/experiments/EXP3061-std/evidence/b18obs/.
+
+EXP3061 B18OBS CORRECTION 2026-12-03T01:01:20Z (refs EXP3061 B18OBS HARDWARE BEFORE):
+- B18OBS (b18obs.sh) was launched at 00:49:30Z. The architect's later messages (8-thread step and per-thread processor required; planned start time first; GPU-line host tests running) arrived after the launch.
+- Aborted at 00:50:08Z, before any load. Reached by then:
+  - HOST_SUITES none (the old hostsuites.sh did not see the GPU line's compiles);
+  - presence clear, quiet 3891 MB, battery 99 %, COUNTERS_PRESENT 80 MISSING=[];
+  - TYPEPERF_B18_STARTED 00:49:56Z.
+- The CPU and procsample tasks were never created. B18TP was ended and deleted; no cpuload, procsample or typeperf process remained on the guest.
+- Evidence moved to EXP3061-std/evidence/b18obs-abort1. No verdict.
+- Accepted by the architect.
+- Replacement: B18OBS v2 (b18obs2.sh), architect form (b):
+  - P4 then all8 windows, EXP2999 load unchanged.
+  - Per-thread sampling: tid, CPU ms, ideal processor.
+  - One 30 s NT Kernel Logger CSwitch slice per window; rate means exclude the slice.
+  - Hypotheses H-E (all8 only), H-PARK, H-CONT, or NONE.
+  - New host-job check hostsuites2.sh (compiles, fixture builds, tests, hot worktree processes).
