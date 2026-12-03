@@ -93251,3 +93251,33 @@ EXP3061 ACTUAL 2026-12-03T00:48:28Z (refs EXP3061 BEFORE; std-el2v3.sh 3061 EXP3
   - Fixed predicate: fixed-string match of the quoted standing pair in launch-wifi3061.sh, plus ^PAIR m1n1 9bddd9aa mu 170a91b4, plus no f34b8efd / aba559e7.
   - Dry-run on EXP3053 / EXP3000 files before use. CHAIN3060B_END rc=0.
 - Verdict: confirmed. Standing profile restored, and the guest is left up for B18OBS.
+
+EXP3061 B18OBS HARDWARE BEFORE 2026-12-03T00:49:13Z (step on the running EXP3061 standing guest; architect rulings 2026-12-02; runner b18obs.sh 1830f609f3d09687, verdict b18verdict.py 72af3b3c03f0ca7e):
+- Question: does the STANDING profile (Mu IRQ01 170a91b4, m1n1 9bddd9aa, STANDING 3022) show the B18 slow thread at all?
+- This does not reproduce EXP2999's firmware: EXP2999 ran on Mu TZ0003, a thermal-zone experiment image, not the standing Mu.
+- The P4 block runs alone. The 8-thread block and the TCMz cool gate belong to the TZ experiment form, not to this question.
+- Load, unchanged from EXP2999's P4 block:
+  - cpuload.ps1 29ee4a1c, -Threads 4 -Affinity 0xF0 -Seconds 600;
+  - SYSTEM task /RL HIGHEST (session 0);
+  - procsample.ps1 0134b83a alongside; b15qos.ps1 027fe0ca read.
+  - No tool, priority or guest-setting change.
+- Single addition (observation): typeperf at 1 s as a SYSTEM task.
+  - Processor Information(0,0..0,7): % Processor Time, % Interrupt Time, % DPC Time, % Privileged Time, Parking Status, Processor Frequency, % Processor Performance, % Performance Limit.
+  - Processor(0..7): Interrupts/sec, DPCs Queued/sec.
+  - Counters missing on this guest are logged, never substituted.
+- Verdict words:
+  - STANDING_HAS_IT: the slowest of t0..t3 is more than 5 % under the other three's mean. It is then classified as SHARED_IRQ / SHARED_THREAD / SLOW_CORE / PARKED / NONE_OF_THESE:
+    - SHARED_IRQ: one of CPU4-7 irq+dpc >= 10 % while the others are <= 2 %.
+    - SHARED_THREAD: all four busy >= 95 %, no interrupt share, and another process >= 10 % in procsample.
+    - SLOW_CORE: one core's frequency or %performance >= 5 % below the other three.
+    - PARKED: Parking Status mean > 0.5 on one of 4-7.
+  - STANDING_CLEAN: all four threads within 5 %.
+- Existing data (no run), for the record:
+  - P4 slow thread: EXP2999 t2 10569 / EXP2990 t0 10682 (both TZ0003); none on EXP2995 (TZ1003).
+  - 8-thread blocks: one slow thread on all three (t6 / t6 / t2), on both Mu versions.
+  - No per-core limit in the TZ0003 P4 windows (all 100 %, zones 100 %, throttle 0). On TZ1003 the four cores were limited together (min 88 %, TZCP passive).
+  - Verdict-script dry run on EXP2999: STANDING_HAS_IT t2 0.545 class=NONE_OF_THESE. Its procsample showed TiWorker 9.5 % mean in the P4 window, just under the SHARED_THREAD 10 % bar.
+  - Dry run on EXP2995: STANDING_CLEAN 0.997.
+- Gates: host suites none; presence clear; quiet gate >= 3700 MB with no servicing; battery >= 40 %. Guest left up after the step.
+- Failure (no verdict): the load produced no done file, or typeperf produced no CSV.
+- Evidence: .local/experiments/EXP3061-std/evidence/b18obs/.
