@@ -93311,3 +93311,21 @@ EXP3060 CORRECTION 2026-12-03T01:02:16Z (refs EXP3060 ACTUAL; lineage for the ar
   - It gets one registered promotion boot after C2PE.
   - PASS: PSTR_mean within +/-0.15 W of 6.85 and at least 0.35 W below 7.42, PERF gate PASS, no TDR/bugcheck/stall.
   - The runner is built once the m1n1 line reports the l1prod hash and a gateable boot line.
+
+EXP3061 B18OBS2 ACTUAL 2026-12-03T01:34:31Z (refs EXP3061 B18OBS CORRECTION, which carried the v2 plan; runner b18obs2.sh fd7aa49c26c6753c, verdict b18v2.py 71e2234c4a45875e, fixtures b18v2fix.py a9189fd224a118fd; evidence .local/experiments/EXP3061-std/evidence/b18obs2):
+- Note: no separate "B18OBS2 HARDWARE BEFORE" row was written; the plan was the CORRECTION's replacement block plus the architect's start rule. Recorded here so it is not read as missing.
+- Start rule: the architect confirmed the GPU line stopped at 01:07:13Z and allowed a start on three consecutive hostsuites2 NONE. Samples at 01:07:44Z, 01:07:59Z and 01:08:14Z were NONE (prestart-hostsuites2.txt). B18OBS2_START 01:08:22Z, DONE 01:33:30Z. hostsuitewatch2: 101 samples, nonnone=0, so no window is marked.
+- Fixtures before launch: HCONT -> VERDICT H-CONT (cpu5: other threads 50% of slice, irq+dpc 0.2%); HPARK -> VERDICT H-PARK (parked=[7] shared_main_cpus=[5]); NONE -> VERDICT NONE (slow=['t2'] candidate tid 103 cpu5 other=0% irq+dpc=0.2% parked=[] shared=[]).
+- p4 (SYSTEM /RL HIGHEST, 4 threads, 0xF0): mean 7797.2 MB/s.
+  - THREADS t0=19672 t1=19620 t2=19614 t3=19605 median=19617 slow=[].
+  - CPU4-7 busy 99.4-99.5 %, park 0, freq 2976.
+  - VERDICT STANDING_CLEAN (all 4 threads within 5 % of the median).
+- all8 (interactive /IT, 8 threads, 0xFF): mean 12257.4 MB/s.
+  - THREADS t0..t6 = 16567-16954, t7=8641, median=16743, slow=[t7]. The slice shows the same: t7=8558, the others 16325-16862.
+  - All 8 busy TIDs: cpu%=82; run_s in the slice 30.86-30.94 s; 262-349 migrations each; each TID spread 7-18 % over all 8 CPUs.
+  - CPU0-7 busy 99.0-99.2 %, park 0, irq <= 0.83, dpc <= 1.24; the largest other thread is dwm at 4 % on CPU6.
+  - E_P_SPLIT busy_on_E=4 busy_on_P=4 slow_count=1.
+  - VERDICT H-PARK (parked=[] shared_main_cpus=[3, 5]).
+- Reading (implementer; the architect's ruling is pending): the all8 H-PARK string is a rule artefact. Nothing is parked, and with about 300 migrations per thread "main_cpu" holds only 16-18 %, so "shared main CPU" carries no meaning. Every thread got the same CPU time on the same E/P mix while t7 did half the work. The slowness is therefore per-thread efficiency at equal CPU time, not scheduling, parking, contention or E-vs-P. The slow P4 thread of EXP2999 did not reproduce on standing.
+- TDR 0, bugcheck 0, guest boot 2026-12-03T00:45:08Z, guest left up. All guest files were fetched with hash verification and then deleted; raw ETL/XML were not kept, by design.
+- Verdict: p4 CLEAN on standing; all8 slow thread confirmed, cause class open (not scheduling). Next: the architect's ruling on the b18v2 rule fix (H-PARK needs a main share of at least 50 %; new class H-EFF for equal run_s at unequal rate).
