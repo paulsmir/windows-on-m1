@@ -94793,3 +94793,33 @@ BENCH ADDENDUM (K48R3M part R3M RETRY, before the run, 2026-12-03):
 - Retry of EXP3074 (ENVIRONMENT stop, not hardware): its gate arm kgSM was NOT_STARTED because the guest WU orchestrator MoUsoCoreWorker.exe stayed up for 120 s after a Defender security-intelligence update installed at 15:12:32Z inside p2 (KIT_STOP, KIT_STEPS_STOPPED; health clean). This chain adds a hard precondition: guest MoUsoCoreWorker absent in all three pre-launch samples, else HOLD.
 - 15:31:36Z HOLD before this launch: "CHAIN3075_HOLD AppX busy" (guest servicing after the 15:12:32Z Defender update: MoUsoCoreWorker, AppXSvc/ClipSVC/InstallService, AppX deploy events). Architect ruling option (a): read-only re-check every 5 min, no guest restart, no Defender/WU/Store action. QUIET at 15:37:05Z (procs=[] deploy_events_120s=0 busy=0 mousocore=0); NEXT START 15:53:00Z (samples 15:52:15Z, GPU line stop 15:50:00Z).
 - Launcher launch-kbd3075.sh sha256 e7fc0033f6d738e1 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f8ac99346.
+
+EXP3075 ACTUAL 2026-12-03T16:48:06Z (refs EXP3075 HARDWARE BEFORE; KIT-K48R3M-8729d2a8e 80c3e64a, part R3M, retry of EXP3074; chain3075.sh; evidence .local/experiments/EXP3075-k48r3):
+- First arm: HOLD at 15:31:36Z, "CHAIN3075_HOLD AppX busy". Guest servicing after the 15:12:32Z Defender update (MoUsoCoreWorker; AppXSvc, ClipSVC and InstallService; AppX deploy events).
+- Architect option (a): read-only re-check every 5 min, no guest restart, no Defender/WU/Store action. QUIET at 15:37:05Z (procs=[] deploy_events_120s=0 busy=0 mousocore=0).
+- Re-armed from /tmp. Samples at 15:52:16Z, 15:52:32Z and 15:52:47Z: hostsuites5 NONE and guest_MoUsoCoreWorker=0 each time. KIT_LAUNCH_ACTUAL 15:53:00Z (planned 15:53:00Z).
+- Steps: every step ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0. TOOL_SUITE 119/0. PERF_GATE PASS worst=47.499 (+1.05 %); p1/p2 VALID 55.799 / 55.785.
+- Gates: oF, SM and M1 items ours = transplant (50521 / 50220 / 50194), no float word differs.
+- Arms (n/median ms): oF1 3178/0.7323, SM 3182/0.6465, M1 3186/0.7288, SMR 3189/0.6455, oF2 3169/0.7312, oK1 3623/0.4106, aF1 3195/0.5413, aK1 3629/0.2846.
+- Registered read, verbatim:
+  - "K48R3M_BASE oF1 0.7323 oF2 0.7312 drift 0.0011 r 0.0022"
+  - "K48R3M_CONTROL oK1 0.4106 want 0.4109 dev 0.0003 r 0.0022 PASS"
+  - "K48R3M_CONTROL aK1 0.2846 want 0.2841 dev 0.0005 r 0.0022 PASS"
+  - "K48R3M SM n 6371 median 0.6459 (SM 0.6465 SMR 0.6455) saving 0.0860 CI [0.0846, 0.0873] bound 0.095 CONFIRMED"
+  - "K48R3M M1 n 3186 median 0.7288 saving 0.0031 CI [0.0016, 0.0047] (hypothesis 'a wait is not exec-masked': KEPT; reorder alone if KEPT)"
+  - "K48R3M SM_MINUS_M1 0.0829 CI [0.0812, 0.0843] ((ii)+(iii)+test-before-wait alone; reported, no verdict)"
+  - "K48R3M_VERDICT R3M SM CONFIRMED M1 KEPT -> next: single-form substitutions (ii) / (iii) / test order, one at a time"
+- Not a registered read, per arm (fps | frame ms | GPU job ms/frame | GPU busy):
+  - oF1 54.92 | 18.21 | 10.69 | 0.59
+  - SM 54.99 | 18.19 | 10.62 | 0.58
+  - M1 55.00 | 18.18 | 10.70 | 0.59
+  - SMR 55.12 | 18.14 | 10.62 | 0.59
+  - oF2 54.73 | 18.27 | 10.71 | 0.59
+  - oK1 63.00 | 15.87 | 9.91 | 0.62
+  - aF1 55.46 | 18.03 | 10.49 | 0.58
+  - aK1 63.46 | 15.76 | 9.74 | 0.62
+  - Table file: evidence/jobsplit2.txt.
+- DEFJUDGE 13/13 OK (Defender 1.463.586.0 constant).
+- Rollback: GUARD_END ACCEPT (3022); guest left up. DISK_END ssd 42484 / inside 81957 MiB OK.
+- hostsuitewatch5: 272 samples, 31 non-NONE. 28 of them (15:37-15:44Z) were the GPU line's run_against_baseline in its gap. 2 were this boot's own reparented k48-steps.sh (hostsuites6 fix pending). None was foreign during the measured part.
+- CHAIN3075_END rc=0 at 16:46:56Z. Verdict: VALID; SM CONFIRMED (0.0860 ms of the 0.095 M bound); M1 KEPT.
