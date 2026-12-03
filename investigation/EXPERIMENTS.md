@@ -94984,3 +94984,23 @@ Standing items: Wi-Fi not connected (no saved profile; owner action pending). Po
 Recovery: ordered end; on hang HV watchdog -> proxy -> recover.sh (dump first) on 9bddd9aa (previous_standing_m1n1); on a FAIL the switch is reverted from its .bak on the architect's word.
 Evidence .local/experiments/EXP3077-lev-l1proof/.
 - Launcher launch-kbd3077.sh sha256 d581dcf873ede1b4 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 0cb6e6b50.
+
+EXP3077 ACTUAL 2026-12-03T18:44:53Z (refs EXP3077 HARDWARE BEFORE; proof boot of the L1PROD standing switch on 23e826a5+170a91b4; chain3077.sh, run3077.sh 48880fb1, l1guard2.sh 5fb9d04c, l1stops_prod.py 2b7d7923; evidence .local/experiments/EXP3077-lev-l1proof):
+- Samples at 18:04:16Z, 18:04:32Z and 18:04:48Z: hostsuites5 NONE and guest_MoUsoCoreWorker=0 each time. CHAIN3077_START 18:05:00Z (planned 18:05:00Z). LEVRUN_START image=23e826a5.
+- Boot: HV_START_OK at 18:05:46Z, STD rc=0 at 18:07:40Z. APPL0002 Started, 27 devices OK, battery 99 % on the charger.
+- Launch guard: "AGX_GUARD ACCEPT mode=standing phase=pre source=live package-30.0.3022.0-matches-record" and the same at phase=post (evidence/lc/start.out). The guard line does not print the pair; the launched image is 23e826a5 (LEVRUN_START) with Mu 170a91b4.
+- Gate: "L1P_GATE_OK disabled=0 selfcheck1=0" (DEEPWFI v1 armed, retention=1, selfcheck=0).
+- Cool waits: p1 901 s (75.031 -> 66.765); p2 901 s (92.125 -> 69.328). The p2 start reading is higher than EXP3066 (88.359); it is the reading straight after p1's load, below the 94 stop.
+- Points: gm3077p1 fps_frames=55.961, gm3077p2 fps_frames=55.962 (both "TIMEOUT CLOSED seconds 102 wer 0"). For comparison, EXP3066 p1 was 55.793 and EXP3065 p1 56.02.
+- Registered read, verbatim:
+  - "PERF_GATE gravitymark_hd_perf PASS worst=47.410 baseline=47.007 delta=+0.86% tolerance=-2.0%"
+  - "DISPLAYED_ARM p1 presents 4010 flips 3880 flips_per_present 96.8 %"
+  - "DISPLAYED_ARM p2 presents 4165 flips 4047 flips_per_present 97.2 %"
+  - "DISPLAYED_VERDICT PASS"
+  - "TDRCOUNT tdr4101=0 bugcheck1001=0"
+  - "fulllog_bugcheck=0 clock_watchdog=0"
+  - "L1G_GUARD PASS (registered: DISPLAYED_VERDICT PASS + PERF_GATE PASS; promotion ruling is the architect's)"
+- Stop checks: L1P_STOPS_OK after p1, after p2 and at the end. The end check ran after the 25 s wait (the EXP3066 fix); deep advanced on cpu4..7 (end: cpu4=4481920 cpu5=1235304 cpu6=1191463 cpu7=2738386). L1P_TDR 0 at every point.
+- Observation (not a criterion): PRE_SHUTDOWN reported "lastWUinstall=2026-12-03T18:17:10Z Installation Successful: Windows successfully installed the following update: Se". The field is cut at "Se", and the guest was already down when read. That is during the p1 cool wait, before p1 started (18:23:23Z); p1 and p2 are equal (55.961 / 55.962). Hypothesis: a Defender Security Intelligence update through WU; not verified. PendingFileRename=1, RebootPending=0.
+- End: LEVRUN_3077_DONE and "STANDING_RESTORED from STANDING.json.pre-lev3077-20261203T180502Z.bak" (that backup is the switched file, sha256 038ad26d; STANDING.json is 038ad26d after the run). CHAIN3077_END rc=0 at 18:43:52Z.
+- Verdict: PASS on all registered criteria: launch guard ACCEPT on the new pair, DISPLAYED_VERDICT PASS, PERF_GATE PASS, and 0 TDR / bugcheck / watchdog. The L1PROD standing switch (m1n1 23e826a5, m1n1 commit 57541fa9) is validated by this boot.
