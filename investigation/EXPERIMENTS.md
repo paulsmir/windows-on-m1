@@ -94200,3 +94200,12 @@ EXP3070 ACTUAL 2026-12-03T12:39:58Z (refs EXP3070 HARDWARE BEFORE; TRAVCUT part 
 - Rollback: GUARD_END ACCEPT (3022); guest left up. DISK_END ssd 23117 / inside 54672 MiB OK; no BREACH. POST_KIT RebootPending 0, PendingFileRename 4.
 - hostsuitewatch5: 275 samples, 15 non-NONE. 14 of them (11:27-11:30Z) were the GPU line's KIT-L1CSE selftest in its gap before the 11:42Z stop. One (12:33:09Z) was this boot's own k48-steps.sh; its parent chain was broken, so HS_ROOT missed it (exclusion fix agreed as hostsuites6).
 - CHAIN3070_END rc=0 at 12:37:16Z. Verdict: hardware run clean; series INVALID (kit rule defect).
+
+EXP3070 CORRECTION 2026-12-03T12:58:08Z (refs EXP3070 ACTUAL; POST-HOC, architect-accepted re-read under the r2 rule of KIT-TRAVCUT2-d0b73d0a1, seal 6bf72b1e...7cff verified by the architect; source note TRAVCUT-R2-EXP3070-REREAD.md from the GPU line):
+- The registered verdict stays "TRAVCUT_SERIES pos 2 INVALID".
+- Re-read (post-hoc, not registered):
+  - all six POS-2 arms VALID at period 5;
+  - D_full 0.2030 CI [0.1984, 0.2076]; control PASS vs EXP3048 D_2 0.2052;
+  - D_C1 0.0575, D_C2 0.1161;
+  - regions R1 0.0575, R2 0.0586, R3 0.0869; no region owns.
+- TRAVCUT2 POS 3 is queued behind K48R3M and H1WW.
