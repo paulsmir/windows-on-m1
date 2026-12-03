@@ -94936,3 +94936,37 @@ BENCH ADDENDUM (TRAVCUT2 TRAVCUT_POS=3, before the run, 2026-12-03):
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Guest WU orchestrator MoUsoCoreWorker absent in all three pre-launch samples (hard precondition since EXP3074/3075).
 - Launcher launch-kbd3076.sh sha256 a88e8c6cdac996f1 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a623ca0e5.
+
+EXP3076 ACTUAL 2026-12-03T17:54:24Z (refs EXP3076 HARDWARE BEFORE; KIT-TRAVCUT2-d0b73d0a1 6bf72b1e, TRAVCUT pos 3; chain3076t.sh; evidence .local/experiments/EXP3076-travcut):
+- Samples at 17:01:19Z, 17:01:35Z and 17:01:51Z: hostsuites5 NONE and guest_MoUsoCoreWorker=0 each time. KIT_LAUNCH_ACTUAL 17:02:00Z (planned 17:02:00Z).
+- PERF_GATE PASS worst=47.555 baseline=47.007 (+1.17 %).
+- Gate oR: "TRAV_GATE_VERDICT PASS_SORTED (records 4895 leaves 0)", TRAV_LAUNCH_PERIOD 5, excluded 0.
+- Validity: all six measured arms VALID at pos 3 with period 5, mode 5 and share 1.000 (aF 4416, oR 4385, oC1 4516, aC1 4519, aC2 4523, oC2 4492 receipts).
+- Arms (median ms): off1 0.2992, off2 0.2997, aF 0.2092, oR 0.3014, aC1 0.0345, oC1 0.0641, aC2 0.0558, oC2 0.1170.
+- Registered read, verbatim:
+  - "TRAVCUT_D full pos 3 0.0902 CI [0.0894, 0.0914]"
+  - "TRAVCUT_D reloc pos 3 0.0020 CI [0.0009, 0.0031]"
+  - "TRAVCUT_D C1 pos 3 0.0296 CI [0.0293, 0.0299]"
+  - "TRAVCUT_D C2 pos 3 0.0612 CI [0.0605, 0.0616]"
+  - "TRAVCUT_CONTROL pos 3 PASS (D_full 0.0902 vs EXP3048 0.0907, rc 0.0015)"
+- Derived from the deltas (not a printed line): region 1 = 0.0296, region 2 = 0.0316, region 3 = 0.0290. The position-3 gap is spread evenly over the three regions; no region owns it.
+- Not a registered read, per arm (fps | frame ms | GPU job ms/frame | traversal ms/frame | GPU busy):
+  - off1 51.99 | 19.24 | 10.78 | 1.459 | 0.56
+  - off2 51.96 | 19.25 | 10.77 | 1.455 | 0.56
+  - aF 52.08 | 19.20 | 10.70 | 1.370 | 0.56
+  - oR 51.73 | 19.33 | 10.79 | 1.464 | 0.56
+  - aC1 53.57 | 18.67 | 10.35 | 1.188 | 0.55
+  - oC1 53.62 | 18.65 | 10.39 | 1.220 | 0.56
+  - aC2 53.43 | 18.72 | 10.40 | 1.214 | 0.56
+  - oC2 53.17 | 18.81 | 10.46 | 1.273 | 0.56
+  - Table file: evidence/jobsplit2.txt.
+- DEFJUDGE 11/11 OK (Defender 1.463.586.0 constant). GUARD_END ACCEPT (3022) at 17:48:53Z. DISK_END ssd=39625 inside=79087 OK. hostsuitewatch5: 240 samples, 2 non-NONE (our own kit; hostsuites7 pending). Resets, TDR and bugcheck 0 on every step. CHAIN3076_END rc=0 at 17:48:54Z.
+- Verdict: VALID; position-3 decomposition measured, no single region owns it. Next: no further TRAVCUT position without an architect order.
+
+L1PROD STANDING SWITCH APPLIED 2026-12-03T17:49:22Z (refs L1PROD PROMOTION RULED; evidence EXP3065, EXP3066; standing-switch-l1prod.sh 26973238, agx_pkg_guard.py 74f21bb4):
+- "SWITCH_START target=.local/experiments/STANDING.json mode=apply current_pair=[9bddd9aa 170a91b4]"
+- "SWITCH_WRITTEN standing_pair.m1n1=23e826a5 pair 23e826a5+170a91b4 added to accepted/previous valid_on_pairs"
+- "GUARD AGX_GUARD ACCEPT mode=standing phase=pre source=live package-30.0.3022.0-matches-record"
+- "SWITCH_DONE standing_pair.m1n1=23e826a5"
+- STANDING.json sha256 b090818a -> 038ad26d. Backups: STANDING.json.pre-l1prod-20261203T174920Z.bak and AGX-LAST-KNOWN.json.pre-l1prod-switch-20261203T174920Z.bak. Recovery m1n1 = previous_standing_m1n1 9bddd9aa.
+- The switch counts as standing only after the EXP3077 proof boot PASS.
