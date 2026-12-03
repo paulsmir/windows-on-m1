@@ -94177,3 +94177,26 @@ BENCH ADDENDUM (TRAVCUT part 1, TRAVCUT_POS=2, before the run, 2026-12-03):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not up: no profile (owner action pending).
 - Launcher launch-kbd3070.sh sha256 3b84ac79190942c2 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 972c5e3e4.
+
+EXP3070 ACTUAL 2026-12-03T12:39:58Z (refs EXP3070 HARDWARE BEFORE; TRAVCUT part 1 TRAVCUT_POS=2, chain3070.sh; KIT-TRAVCUT-d0b73d0a1 9fdb3f69, package 30.0.3027.0 AGX-POSK 60c8dca6; evidence .local/experiments/EXP3070-travcut):
+- Selftest 11:24:48-11:26:17Z: TRAVCUT_REAL OK pos2 n 2972 median 1.08098 (gzipped EXP3048 toff2 read through open_log), AFTER_BOOT_REAL_OK, all dry-run modes OK, LAST_KNOWN_UNCHANGED OK, SELFTEST_PASS. Real record sha256 9089f5f0... before and after.
+- hostsuites5 NONE at 11:44:18Z, 11:44:34Z and 11:44:49Z. KIT_LAUNCH_ACTUAL 11:45:00Z (planned 11:45:00Z).
+- Every step ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0. TOOL_SUITE 119/0. PERF_GATE PASS worst=47.531 (+1.11 %).
+- "TRAV_GATE_VERDICT PASS_SORTED (records 39739 leaves 2105)". Survival arm m183 C1 at POS 2: clean.
+- Registered verdict, verbatim: "TRAVCUT_SERIES pos 2 INVALID (aC1 validity; oC1 validity; aC2 validity; oC2 validity)". Example: "TRAVCUT_VALIDITY gm3070aC1 pos 2 INVALID receipts=5783 bad_fields=0 after_pos_p=2277/4554 launches_at_p=2277 covered=2277 period=10". The full arms aF and oR are VALID with period 5.
+- KIT RULE DEFECT (architect ruling 2026-12-03): the position mapping assumes 5 traversal launches per present; the cut arms have 10. A period-aware re-read can only come from the kit owner, as a correction if accepted. TRAVCUT part 2 (POS 3) is not run as sealed; it waits for r2 and is removed from the standing-switch conditions.
+- Not a registered read, pos-2 medians (ms): off1 1.0809, off2 1.0813, aF 0.8780, oR 1.0832, aC1 0.0620, oC1 0.1178, aC2 0.1025, oC2 0.2153.
+- Not a registered read, per arm (fps | frame ms | GPU job ms/frame | traversal ms/frame | traversal launches/frame | GPU busy):
+  - off1 51.67 | 19.36 | 10.80 | 1.461 | 4.85 | 0.56
+  - aF 52.33 | 19.11 | 10.54 | 1.259 | 4.81 | 0.55
+  - oR 51.54 | 19.40 | 10.78 | 1.457 | 4.82 | 0.56
+  - aC1 68.75 | 14.55 | 7.82 | 0.126 | 3.90 | 0.54
+  - oC1 68.50 | 14.60 | 7.85 | 0.164 | 3.87 | 0.54
+  - aC2 68.35 | 14.63 | 7.82 | 0.150 | 3.79 | 0.53
+  - oC2 67.75 | 14.76 | 7.92 | 0.224 | 3.75 | 0.54
+  - off2 51.66 | 19.36 | 10.72 | 1.446 | 4.80 | 0.55
+  - Table file: evidence/jobsplit2.txt.
+- DEFJUDGE: every timing arm OK on 1.463.584.0. The gate arm reads "gm3070kgoR INVALID ... poll_change=1.463.584.0 install_in_arm=[... Security Int...]": a Defender update during the gate arm; the gate verdict is PASS_SORTED.
+- Rollback: GUARD_END ACCEPT (3022); guest left up. DISK_END ssd 23117 / inside 54672 MiB OK; no BREACH. POST_KIT RebootPending 0, PendingFileRename 4.
+- hostsuitewatch5: 275 samples, 15 non-NONE. 14 of them (11:27-11:30Z) were the GPU line's KIT-L1CSE selftest in its gap before the 11:42Z stop. One (12:33:09Z) was this boot's own k48-steps.sh; its parent chain was broken, so HS_ROOT missed it (exclusion fix agreed as hostsuites6).
+- CHAIN3070_END rc=0 at 12:37:16Z. Verdict: hardware run clean; series INVALID (kit rule defect).
