@@ -93347,3 +93347,139 @@ EXP3061 B18OBS2 CORRECTION 2026-12-03T01:37:34Z (refs EXP3061 B18OBS2 ACTUAL; ar
   - 3061 all8 t7 0.516, 3061 p4 none.
   - So it is a property fixed at thread start. cpuload.ps1 logs nothing per thread at start (no TID, order or buffer address).
 - Next: an instrumented load design, queued after C2PE.
+
+EXP3062 HARDWARE BEFORE 2026-12-03T01:42:01Z:
+KIT-K48CUT-8729d2a8e: where the k48 code-owned gap accrues (cut series) + two wait arms. Candidate 30.0.3016.0
+(AGX-K48MUT-8729d2a8e-signed, SHADER_REPLACE hook) over STANDING 30.0.3022.0; rollback 30.0.3022.0. Two boots:
+K48CUT_PART=A then K48CUT_PART=B (B with K48CUT_A_SUMMARY = boot A's evidence/gate/k48-cut-summary.txt). Run under the bench
+watchdog (guest-watchdog.sh) in both boots.
+
+HYPOTHESIS
+The 0.189 ms k48 gap (EXP3022 transplant D) accrues somewhere in region 3. Timing prefixes of the same kernel on both sides
+(ours = our standing compile relocated into an AGXR blob, m208 = Apple's binary), cut at six corresponding points, shows
+where: Delta_Ki = median(ours-cut_i) - median(m208-cut_i).
+
+WHY THIS HYPOTHESIS:
+1. Four form and exposure tests left most of the gap unassigned:
+   - K48MUT4 (EXP3057) RESIDUAL 0.0365 of 0.189;
+   - K48SW (EXP3059) SERIAL: 15 waits = 0.020 ms;
+   - the per-wait check: a single wait price explains at most 0.031 ms of k48.
+   Further forms cannot localize it, so the kernel is cut instead (architect order 2026-12-02).
+2. The cut points correspond structurally on both sides (K48-CODE-OWNS-PLAN.md "Cut series"):
+   - the same 15-stage cascade with the same record field order;
+   - per-segment region-3 loads 17/22, 10/10, 12/12, 8/8, 9/7, 9/8;
+   - at each cut the active lanes are exactly those that passed every test so far.
+3. Region 3 has no threadgroup barrier and no threadgroup store (checked by the cut tool), so a cut cannot deadlock or skip
+   a barrier another lane waits on.
+
+INSTRUMENT
+- Blobs. All 16 are pinned in k48-steps.sh BLOBS, with sha256 and loader fingerprint (code_size, FNV-1a as the replace
+  receipt prints them):
+  - ours-relocated k48-ours.agxr 6eedf78927bc777c91b843dfc8a2e387301be5485f202d66b2c2e93ef8142a8b (00001598 e3203ffb);
+  - m208 k48t.agxr d7ae1dd78ff29ba4e1fb4ff0c02e049577e1b7fc0638942bed4e144b8628761d (00001584 912cec80);
+  - cuts k48-{ours,m208}-K1..K6.agxr;
+  - waits k48-ours-SS1.agxr 0ccd3184011f0db183967cce8a5c7d63332aa716aebc84db023daf8987cad161 (00001562 9ec65071) and
+    k48-ours-SS1W1.agxr 82fe071014033570bd8892df744b2315ee5e63553da77f4ac9bdc6b921be11ea (0000155e 03055f37).
+- A cut inserts `wait 0; wait 1; pop_exec r0l, depth (pieces of <= 3); stop` before point Ki. The insertion takes Ki's
+  branch label. Every original instruction is byte-identical except branch offsets (build_k48_cuts.py --verify; the
+  self-test rebuilds all 12 cuts bit-exact).
+- Cut points (ours / m208 offset in main):
+  - K1 before stage 1 (0x612 / 0x650);
+  - K2 before stage 6 (0x846 / 0x88a);
+  - K3 before stage 12 (0xad8 / 0xb36);
+  - K4 before the post-cascade guard (0xc9c / 0xd38);
+  - K5 at the loop entry (0x101a / 0x101a);
+  - K6 right after the loop exit (0x1456 / 0x13c6) = the control.
+- No output gate is possible for K1..K5: they drop the loop's atomics and its 10 stores. Instrument correctness rests on:
+  (a) the ours-relocated output gate against our standing pipeline;
+  (b) cut_K6 == full within r on each side.
+- (a) passes on PASS_EXACT or PASS_SORTED. Deviation from "PASS_EXACT only", stated before the run:
+  - k48 appends its items through an atomic counter, so two runs of the SAME code differ in append order;
+  - agx_k48_gate.py PASS_SORTED = every byte outside the appended ranges equal and the same (slot, record) multiset, i.e.
+    bit-identical results up to order;
+  - every prior k48 gate (Apple vs ours) was PASS_FLOAT.
+  PASS_FLOAT or worse is INSTRUMENT_FAIL: stop.
+- Every arm:
+  - split tags 97efffb3,b1db88bf;
+  - a Defender read before and after (a change voids the arm, which repeats once);
+  - armcheck: a setup receipt, and every successful replace receipt equal to the arm's blob fingerprint, else stop;
+  - armguard: Wom1GpuReset, Display 4101, BUGCHECK lines, GravityMark end state "TIMEOUT CLOSED|EXIT ... wer 0", an empty
+    error file, no device-removed line in the UMD log; any violation stops the kit.
+- No prior verdict is admitted (K48_TIMING_ONLY is refused, and the gate runs live in both boots).
+
+ARMS (in order; each PERF arm ~3.5 min, cold gate before each)
+- Boot A (K48CUT_PART=A):
+  1. gate kgoF (ours-relocated, 600th k48 dispatch);
+  2. survival arm sv = m208 K1 cut, GravityMark FAST (55 s window), its own step (the boot-wide reset / TDR / bugcheck stop
+     applies too). K1 leaves the most downstream data stale. A TDR, reset, device removal or GM error stops the kit, with
+     the ordered end (rollback) as usual;
+  3. oF1 aF1, then aK1 oK1, oK2 aK2, aK3 oK3 (the side order alternates by cut index), then aF2 oF2.
+- Boot B (K48CUT_PART=B):
+  1. gate kgoF;
+  2. oF1 aF1, aK4 oK4, oK5 aK5, aK6 oK6, aF2 oF2;
+  3. wait gates kgSS1, kgSS1W1 (PASS_EXACT / PASS_SORTED / PASS_FLOAT; a gate that fails excludes that variant);
+  4. SS1 SS1W1 SS1R SS1W1R oF3.
+- Split reason: 12 / 17 GravityMark arms (about 45 / 65 min of arms) and about 0.4 GB of UMD log per arm locally. The
+  Delta_Ki are within-boot differences (ours - m208 in the same boot), so boot-to-boot offsets cancel.
+
+READING RULE (cut_summary.py; registered 2026-12-02 in K48-CODE-OWNS-PLAN.md before any data)
+r = 0.0015 ms (the upper end of the base repeat spread 0.0006..0.0015).
+- Validity:
+  - an arm with < 500 jobs or a CI wider than 0.02 ms is INVALID;
+  - base drift > 0.02 ms on one side makes that boot INVALID.
+- Controls (boot B): |median(cut_K6) - median(full pooled)| <= r on each side, else INSTRUMENT_FAIL (no shape is read).
+- Shape over K1..K6. Segment increments: delta_1 = Delta_K1, delta_i = Delta_Ki - Delta_K(i-1); rise = Delta_K6 - min Delta.
+  - NOISE: max Delta - min Delta < 2r.
+  - FLAT_THEN_STEP: one segment s has delta_s >= 4r and delta_s >= 0.5 rise, and every other |delta_i| < 2r. Named by s.
+  - LINEAR: no segment holds >= 0.5 of the rise; every delta_i >= -2r; a least-squares line of Delta against our region-3
+    instruction count before Ki (207 292 391 459 591 764) leaves every residual < 2r.
+  - UNCLASSIFIED: anything else, with no claim.
+- Where each shape sends us next (registered):
+  - FLAT_THEN_STEP Ki (i <= 5): read that segment's code on both sides (loads, waits, ALU, control flow per stage) and
+    localize further inside it.
+  - FLAT_THEN_STEP K6 (NOISE over K1..K5, a step only at K6): the loop (atomics, the 10 stores, the per-trip body). Next is
+    the loop on both sides, not the cascade.
+  - LINEAR: a per-operation property. Compare per-instruction class costs (ALU forms, register cache, load forms) between
+    the two binaries, not one segment.
+  - NOISE: the gap is not inside region 3 at this resolution. Next are regions 1-2 and the dispatch itself (Delta_full vs
+    Delta_K1).
+- Wait arms (per arm, dT = median(arm) - median(ours full pooled oF1 oF2 oF3)):
+  - FIXED: dT <= -0.020 ms. This is the fixed per-wait cost: 21-24 fewer wait groups x 1569 groups x 0.85 ns
+    = -0.028..-0.032 ms.
+  - MERGE_CANCELS: |dT| < 0.006 ms (EXP2315 reproduced).
+  - INCONCLUSIVE: otherwise.
+  - A variant whose two arms disagree is SPLIT.
+  - SS1+W1 has the same thresholds (24 fewer groups in region 3 at the same price: -0.032 ms).
+- What the wait arms close:
+  - SS1+W1 gives our k48 36 raw waits against Apple's 43; with it we wait less than Apple.
+  - If SS1 reads MERGE_CANCELS again, wait count is not a lever on k48 at all, and both wait switches stay off
+    (APPLE_AGX_WAIT_SINGLE_SLOT, APPLE_AGX_WAIT_GLOBAL). The topic closes either way: FIXED makes SS1 / SS1+W1 a compiler
+    candidate for an acceptance kit; MERGE_CANCELS closes it.
+
+FAILURE CRITERIA / STOPS
+- A GPU reset / TDR / bugcheck / device removal / GM error in any arm.
+- INSTRUMENT_FAIL (gate kgoF not PASS_EXACT / PASS_SORTED; cut_K6 != full within r).
+- Armcheck mismatch, a Defender change in both runs of an arm, TempMax >= 94, a lost guest.
+
+RECOVERY
+- The ordered end of each boot removes the candidate and restages 30.0.3022.0 (DR2 rollback in k48-boot.sh); the standing
+  boot after it binds 3022.
+- A hang: the bench watchdog and recover.sh. Collect the evidence first, then remove the exact candidate package.
+- The GPU-hidden image stays the emergency rollback.
+
+EVIDENCE
+evidence/gate/: boot.log, run.log, k48-gate-verdict-*.txt, k48gate-*.bin, k48-cut-summary.txt, (B) k48-cut-shape.txt and
+k48-wait-summary.txt, gm-gm<N><arm>/ per arm.
+
+BENCH ADDENDUM (boot A, before the run):
+- Kit KIT-K48CUT-8729d2a8e-r2: SHA256SUMS 172781d0 (81 files, all OK), BEFORE-K48CUT f4274d74. r2 = the same kit with the selftest fix only; blobs, BEFORE, boot and step scripts are byte-identical.
+- Offline selftest SELFTEST_PASS (r2): result and the AGX-LAST-KNOWN.json sha256 before/after are in the EXP3062 ACTUAL.
+- Package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0, SHA256SUMS bd0cc042 (8 OK).
+- Run: K48CUT_PART=A CAND_DIR=<package> k48-boot.sh 3062 3061 EXP3061-std <this body>.
+- Previous guest: EXP3061-std, standing (m1n1 9bddd9aa + Mu IRQ01 170a91b4, 3022 bound, guard PASS), B18OBS2 ran on it and left it up.
+- Pre-proxy last-known gate: lastknown_fresh2.py 525129b4 must PASS against EXP3061-std. v1 560aeec3 printed FAIL end=NA in preflight because the EXP3061 guest is still up; v2 accepts an unended session only while its run_uefi process is alive (end=LIVE@now).
+- Host jobs: hostsuites2 must be NONE before the kit. hostsuitewatch2 (report-only, every 15 s) runs from chain start, and every arm with a non-NONE sample is marked in the ACTUAL. The GPU line stays stopped through boot B; the bench tells the architect when boot B ends.
+- Watchers: diskgate2, diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check (as in EXP3059).
+- First-run gate: the bench watches the first step's rc. On an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run.
+- Launcher launch-kbd3062.sh sha256 012b9444709a8893 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7367fd376.
