@@ -10,8 +10,8 @@ test fails if the pass merges:
 It also fails if the pass stops merging the legal cases (nothing between, a disjoint store between, a prefix component,
 the same SSA offset, a write-free loop), if the switch acts on any value other than exactly "1", if switching it off
 changes any of the 82 GravityMark compute compiles (binary FNV pinned from the base compiler 48429593f), if I1's cases
-change with both switches on, or if the real k48 / traversal / k49 compiles lose the re-read drop or grow in
-instructions, registers or occupancy.
+change with both switches on, or if the real k48 / traversal / k49 compiles change from their recorded off / on values
+(local loads must drop and occupancy hold; the recorded instruction and register costs are pinned exactly).
 """
 import json
 import os
@@ -136,10 +136,10 @@ class SharedLoadCse(unittest.TestCase):
                 off, on = self.real('0', h, rv), self.real('1', h, rv)
                 self.assertEqual(off, pin[name]['off'])
                 self.assertEqual(on, pin[name]['on'])
-                self.assertLess(on[0], off[0], 'uniform re-reads must drop')
-                self.assertLessEqual(on[1], off[1], 'instructions must not grow')
-                self.assertLessEqual(on[2], off[2], 'registers must not grow')
+                self.assertLess(on[0], off[0], 'local loads must drop')
                 self.assertGreaterEqual(on[3], off[3], 'occupancy must not drop')
+                # instructions / registers are pinned exactly, not bounded: traversal +8 half-registers at held
+                # occupancy and k49 +10 instructions are known offline costs; hardware time decides (architect 2026-12-03)
 
 
 if __name__ == '__main__':
