@@ -1374,6 +1374,14 @@ agx_win32_l1_end(uint32_t out[9])
    return 0;
 }
 
+/* C-ORDER keep receipt (weak default: the pinned compiler has none, so a pinned fixture prints no ORDERKEEP line) */
+__attribute__((weak)) int
+agx_win32_order_end(uint32_t out[8])
+{
+   (void)out;
+   return 0;
+}
+
 static void
 print_forward_oracle(nir_shader *nir)
 {
@@ -1931,6 +1939,12 @@ translated:
       if (agx_win32_l1_end(l1) && l1_tagged) /* the receipt only with --tag, so untagged outputs stay comparable */
          printf("L1KEEP level %u replaced %u kept %u threads %u->%u waits %u->%u nest %u\n", l1[1], l1[2], l1[3], l1[4],
                 l1[5], l1[6], l1[7], l1[8]);
+   }
+   {
+      uint32_t order[8] = {0};
+      if (agx_win32_order_end(order) && l1_tagged) /* only with --tag, like L1KEEP */
+         printf("ORDERKEEP kept %u waits %u->%u threads %u->%u instrs %u->%u\n", order[1], order[2], order[3], order[4],
+                order[5], order[6], order[7]);
    }
    if (print_part)
       printf("SPEC hoisted %u\n", agx_win32_spec_hoisted);

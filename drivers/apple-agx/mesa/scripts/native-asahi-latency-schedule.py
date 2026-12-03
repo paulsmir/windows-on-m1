@@ -56,6 +56,18 @@ use (no footprint growth; else the unchanged first fit). APPLE_AGX_RA_ASYNC_SRC_
 limits it to the named kernels (the L1 tag). Default off pending hardware timing
 (K48-MT-COMPILER-DESIGN.md: H-WAR).
 
+C-ORDER: APPLE_AGX_SCHED_ORDER=1 (exactly "1"; APPLE_AGX_SCHED_ORDER_TAGS limits
+it to the named kernels, the L1 tag) compiles a compute function once more
+with a second-pass choice that removes serial memory rounds: when the pinned
+choice is a long-latency node and a consumer of another, not yet placed
+long-latency node of the block is ready, the consumer is placed first
+(bottom-up), so independent loads are issued before the wait instead of after
+it; that variant also splits the memory chains (MC1), so a device load can
+pass a threadgroup store. Kept only if it changed the code, holds the thread
+count, adds no register, spill, fill or scratch, at most 1/32 more instructions
+and no raw wait; receipt measure-d3d12-order-keep. Default off pending hardware timing
+(K48-MT-COMPILER-DESIGN.md section L).
+
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
@@ -230,11 +242,88 @@ agx_win32_block_order(agx_block *block, agx_instr **order)
 /* Bottom-up choice: the pinned heuristic, except that a long-latency node
  * that became ready fewer than `target` placements ago is passed over while
  * another ready node keeps the live size (allocator widths) within budget. */
+/* Live size above I if I is placed now (bottom-up): its destinations die,
+ * its sources become live. */
+static signed
+agx_win32_size_above(struct sched_ctx *s, const agx_instr *I, const uint8_t *width, signed live_size)
+{
+   signed size = live_size;
+   agx_foreach_ssa_dest(I, d) {
+      if (u_sparse_bitset_test(&s->live, I->dest[d].value))
+         size -= width[I->dest[d].value];
+   }
+   agx_foreach_ssa_src(I, src) {
+      bool dupe = false;
+      for (unsigned i = 0; i < src; ++i)
+         dupe |= agx_is_equiv(I->src[i], I->src[src]);
+      if (!dupe && !u_sparse_bitset_test(&s->live, I->src[src].value))
+         size += width[I->src[src].value];
+   }
+   return size;
+}
+
+/* C-ORDER: a ready node that reads the result of a long-latency node of this
+ * block not placed yet (bottom-up: that load sits above it in program order,
+ * so agx_insert_waits puts a wait right before this node). */
+static bool
+agx_win32_reads_pending(const agx_instr *I, struct u_sparse_bitset *pending)
+{
+   agx_foreach_ssa_src(I, src) {
+      if (u_sparse_bitset_test(pending, I->src[src].value))
+         return true;
+   }
+   return false;
+}
+
+/* C-ORDER (bottom-up): when the pinned choice is a long-latency node L2 and a
+ * consumer C of another, still unplaced long-latency node L1 is ready, place C
+ * first, so that L2 lands above C in program order: L2 is issued before the
+ * wait C needs instead of after it (one serial memory round less). Among such
+ * consumers the smallest live size wins; the budget is RC96's. Every choice
+ * is a DAG head, so the order stays a topological order of the graph. */
+static struct sched_node *
+agx_win32_choose_order(struct sched_ctx *s, struct sched_node *fallback, const uint8_t *width,
+                       signed live_size, signed budget, struct u_sparse_bitset *pending, unsigned consumers_left)
+{
+   struct sched_node *best = NULL, *delay = NULL;
+   signed best_size = INT32_MAX, delay_size = INT32_MAX;
+   list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+      agx_instr *I = n->instr;
+      if (I->op == AGX_OPCODE_SAMPLE_MASK || I->op == AGX_OPCODE_ZS_EMIT || agx_win32_long_latency(I))
+         continue;
+      const signed size = agx_win32_size_above(s, I, width, live_size);
+      if (size > budget)
+         continue;
+      if (agx_win32_reads_pending(I, pending)) {
+         if (size < best_size) {
+            best = n;
+            best_size = size;
+         }
+      } else if (size < delay_size) {
+         delay = n;
+         delay_size = size;
+      }
+   }
+   if (best)
+      return best;
+   /* v2: a consumer of another pending load is not ready yet (bottom-up its
+    * own successors are still unplaced): delay L2 with any other ready
+    * non-long-latency node within budget while such consumers remain, so L2
+    * still ends above them in program order */
+   return consumers_left && delay ? delay : fallback;
+}
+
 static struct sched_node *
 agx_win32_choose_latency(struct sched_ctx *s, unsigned placed, unsigned target, const uint8_t *width,
-                         signed live_size, signed budget)
+                         signed live_size, signed budget, struct u_sparse_bitset *pending,
+                         unsigned consumers_left)
 {
    struct sched_node *fallback = choose_instr(s);
+   if (pending && agx_win32_long_latency(fallback->instr)) {
+      struct sched_node *c = agx_win32_choose_order(s, fallback, width, live_size, budget, pending, consumers_left);
+      if (c != fallback)
+         return c;
+   }
    if (!agx_win32_long_latency(fallback->instr) || placed - fallback->windows_ready_at >= target)
       return fallback;
 
@@ -246,20 +335,7 @@ agx_win32_choose_latency(struct sched_ctx *s, unsigned placed, unsigned target, 
          continue;
       if (agx_win32_long_latency(I) && placed - n->windows_ready_at < target)
          continue;
-      /* live size above this instruction: its destinations die, its
-       * sources become live */
-      signed size = live_size;
-      agx_foreach_ssa_dest(I, d) {
-         if (u_sparse_bitset_test(&s->live, I->dest[d].value))
-            size -= width[I->dest[d].value];
-      }
-      agx_foreach_ssa_src(I, src) {
-         bool dupe = false;
-         for (unsigned i = 0; i < src; ++i)
-            dupe |= agx_is_equiv(I->src[i], I->src[src]);
-         if (!dupe && !u_sparse_bitset_test(&s->live, I->src[src].value))
-            size += width[I->src[src].value];
-      }
+      const signed size = agx_win32_size_above(s, I, width, live_size);
       if (size > budget)
          continue;
       if (size < best_size) {
@@ -308,6 +384,27 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    agx_instr **order = ralloc_array(memctx, agx_instr *, nr_ins);
    signed live_size = agx_win32_live_size(&sctx.live, b->width);
    unsigned placed = 0;
+
+   /* C-ORDER: the results of this block's long-latency nodes not placed yet */
+   struct u_sparse_bitset pending_set, *pending = NULL;
+   unsigned consumers_left = 0; /* unplaced non-long-latency readers of a pending result */
+   if (ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER) {
+      u_sparse_bitset_init(&pending_set, ctx->alloc, memctx);
+      pending = &pending_set;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         if (agx_win32_long_latency(I)) {
+            agx_foreach_ssa_dest(I, d)
+               u_sparse_bitset_set(pending, I->dest[d].value);
+         }
+      }
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         consumers_left += !agx_win32_long_latency(I) && agx_win32_reads_pending(I, pending);
+      }
+   }
    while (!list_is_empty(&sctx.dag->heads)) {
       list_for_each_entry(struct sched_node, n, &sctx.dag->heads, dag.link) {
          if (!n->windows_ready) {
@@ -316,8 +413,15 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
          }
       }
       struct sched_node *node =
-         agx_win32_choose_latency(&sctx, placed, target, b->width, live_size, (signed)b->max_raw);
+         agx_win32_choose_latency(&sctx, placed, target, b->width, live_size, (signed)b->max_raw, pending,
+                                  consumers_left);
       dag_prune_head(sctx.dag, &node->dag);
+      if (pending && !agx_win32_long_latency(node->instr) && agx_win32_reads_pending(node->instr, pending))
+         consumers_left--;
+      if (pending) {
+         agx_foreach_ssa_dest(node->instr, d)
+            u_sparse_bitset_clear(pending, node->instr->dest[d].value);
+      }
       agx_liveness_ins_update(&sctx.live, node->instr);
       live_size = agx_win32_live_size(&sctx.live, b->width);
       if (placed == nr_ins)
@@ -396,6 +500,8 @@ def once(text, old, new):
 # APPLE_AGX_SPLIT_MEM_CHAINS=1 keeps one chain per address space (device /
 # threadgroup-local / stack); barriers and every unclassified memory op still
 # join all chains. Default off pending a hardware D test. Read once per process.
+# APPLE_AGX_SPLIT_MEM_CHAINS_TAGS limits it to the named kernels (C-ORDER
+# attribution arm "MC1 alone"; unset = every kernel, as before).
 SPLIT_CHAINS_ANCHOR = """static struct dag *
 create_dag(agx_context *ctx, agx_block *block, void *memctx)
 {"""
@@ -403,15 +509,49 @@ SPLIT_CHAINS = r"""/* MC1 (native-asahi-latency-schedule.py, APPLE_AGX_SPLIT_MEM
 #define AGX_WIN32_MEM_SPACES 3
 enum { AGX_WIN32_MEM_DEVICE = 0, AGX_WIN32_MEM_LOCAL = 1, AGX_WIN32_MEM_STACK = 2 };
 
+/* C-ORDER attribution arm: APPLE_AGX_SPLIT_MEM_CHAINS_TAGS (8-hex list, the L1
+ * kernel tag) limits MC1 to the named kernels, so a hardware kit can run "MC1
+ * alone" with the same TAGS as the C-ORDER arms; unset = every kernel (as
+ * before); set but unparsable, or an untagged compile under a list = none. */
+uint32_t agx_win32_cs_tag(int *tagged);
+
 static bool
 agx_win32_split_mem_chains(void)
 {
    static int enabled = -1;
+   static unsigned count;
+   static uint32_t tags[16];
    if (enabled < 0) {
       const char *env = getenv("APPLE_AGX_SPLIT_MEM_CHAINS");
       enabled = env && env[0] == '1' && !env[1];
+      const char *t = getenv("APPLE_AGX_SPLIT_MEM_CHAINS_TAGS");
+      count = 0;
+      if (t && *t) {
+         const char *c = t;
+         while (*c && count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            tags[count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!count)
+            count = ~0u;
+      }
    }
-   return enabled != 0;
+   if (!enabled)
+      return false;
+   if (!count)
+      return true;
+   int tagged = 0;
+   const uint32_t tag = agx_win32_cs_tag(&tagged);
+   if (count == ~0u || !tagged)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      if (tags[i] == tag)
+         return true;
+   return false;
 }
 
 /* The address space of a load / store / atomic; -1 = unknown (joins every
@@ -446,7 +586,9 @@ SPLIT_DECL_ANCHOR = """   /* Last memory store, to serialize loads and stores ag
    struct sched_node *memory_store = NULL;
 """
 SPLIT_DECL = SPLIT_DECL_ANCHOR + """   /* MC1: one chain per address space when enabled */
-   const bool split = agx_win32_split_mem_chains();
+   /* C-ORDER: a C-ORDER variant always splits (its traversal rounds are
+    * device loads behind threadgroup stores of the previous load) */
+   const bool split = agx_win32_split_mem_chains() || (ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER);
    struct sched_node *space_load[AGX_WIN32_MEM_SPACES] = {NULL};
    struct sched_node *space_store[AGX_WIN32_MEM_SPACES] = {NULL};
 """
@@ -544,7 +686,9 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
 /* RC123: reserve pending phi-web registers (agx_register_allocate.c) */
 #define AGX_WIN32_RA_WEB           0x400u
 /* O1: bound a compute function to one more resident workgroup */
-#define AGX_WIN32_RA_GROUPS        0x800u'''
+#define AGX_WIN32_RA_GROUPS        0x800u
+/* C-ORDER: issue independent loads before waits (agx_pressure_schedule.c) */
+#define AGX_WIN32_SCHED_ORDER      0x1000u'''
 
 
 def project_compiler_h(text):
@@ -864,7 +1008,68 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {'''
-FUNCTION = DIAG_CUT + '''static unsigned
+ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_ORDER=1): the raw
+ * wait count of the function compiled last (every wait instruction after
+ * agx_insert_waits), and the kernel's keep receipt {considered, kept, raw
+ * waits off, raw waits C-ORDER, threads off, threads C-ORDER, instrs off,
+ * instrs C-ORDER}; reset by agx_win32_l1_begin, read by agx_win32_order_end.
+ * Both are declared with the L1 receipt (agx_win32_l1_begin precedes this). */
+int agx_win32_order_end(uint32_t out[8]);
+
+/* Exactly "1" enables; APPLE_AGX_SCHED_ORDER_TAGS (8-hex list, the L1 kernel
+ * tag) limits it to the named kernels; a set but unparsable list or an
+ * untagged compile selects nothing. Read once per process. */
+static bool
+agx_win32_sched_order_selected(void)
+{
+   static int enabled = -1;
+   static unsigned count;
+   static uint32_t tags[16];
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_SCHED_ORDER");
+      enabled = env && env[0] == '1' && !env[1];
+      const char *t = getenv("APPLE_AGX_SCHED_ORDER_TAGS");
+      count = 0;
+      if (t && *t) {
+         const char *c = t;
+         while (*c && count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            tags[count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!count)
+            count = ~0u;
+      }
+   }
+   if (!enabled)
+      return false;
+   if (!count)
+      return true;
+   int tagged = 0;
+   const uint32_t tag = agx_win32_cs_tag(&tagged);
+   if (count == ~0u || !tagged)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      if (tags[i] == tag)
+         return true;
+   return false;
+}
+
+/* 0: C-ORDER not considered for the kernel compiled since agx_win32_l1_begin */
+int
+agx_win32_order_end(uint32_t out[8])
+{
+   memcpy(out, agx_win32_order_receipt, sizeof(agx_win32_order_receipt));
+   const int considered = agx_win32_order_receipt[0] != 0;
+   memset(agx_win32_order_receipt, 0, sizeof(agx_win32_order_receipt));
+   return considered;
+}
+
+'''
+FUNCTION = DIAG_CUT + ORDER_DECL + '''static unsigned
 agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_key *key,
                          struct util_dynarray *binary,
@@ -886,6 +1091,10 @@ RETURN_ANCHOR = '''   ralloc_free(ctx);
 '''
 RETURN = '''   if (windows_latency_blocks)
       *windows_latency_blocks = ctx->windows_latency_blocks;
+   /* C-ORDER keep rule: raw waits of this compile */
+   agx_win32_fn_waits = 0;
+   agx_foreach_instr_global(ctx, I)
+      agx_win32_fn_waits += I->op == AGX_OPCODE_WAIT;
    agx_win32_diag_cut_record(ctx, binary);
    ralloc_free(ctx);
    return offset;
@@ -990,6 +1199,7 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
    const unsigned start = binary->size;
    unsigned offset = agx_compile_function_nir(nir, impl, key, binary, out, 0, NULL);
    struct agx_shader_info pinned = *out;
+   unsigned chosen_waits = agx_win32_fn_waits; /* C-ORDER: raw waits of the kept compile */
    unsigned bytes = binary->size - start;
    void *code = malloc(bytes ? bytes : 1);
    if (!code)
@@ -1018,6 +1228,7 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
             pinned = *out;
             offset = webbed;
             base_target = web;
+            chosen_waits = agx_win32_fn_waits;
          }
       }
    }
@@ -1046,6 +1257,7 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
             kept_variant = true;
             chosen_target = target;
             chosen = *out;
+            chosen_waits = agx_win32_fn_waits;
             offset = variant;
             bytes = binary->size - start;
             void *kept = realloc(code, bytes ? bytes : 1);
@@ -1053,6 +1265,52 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
                break;
             code = kept;
             memcpy(code, (uint8_t *)binary->data + start, bytes);
+         }
+      }
+   }
+
+   /* C-ORDER (opt-in APPLE_AGX_SCHED_ORDER=1 + _TAGS, compute only): the
+    * chosen variant again with the C-ORDER choice in the second pass (and
+    * split memory chains); kept only when it changed the code, holds the
+    * thread count, adds no spill, fill or scratch, at most 1/32 more
+    * instructions (agx_win32_latency_keeps against the chosen result), no
+    * raw wait and no register (the architect's invariant: GPRs not up even
+    * inside the occupancy step). The chosen variant's distance, else the first distance
+    * bounded to the pinned demand. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected()) {
+      const unsigned order_target =
+         ((chosen_target & AGX_WIN32_LATENCY_DISTANCE) ? chosen_target : (chosen_target | first | AGX_WIN32_LATENCY_TIGHT)) |
+         AGX_WIN32_SCHED_ORDER;
+      binary->size = start;
+      *out = before;
+      unsigned blocks = 0;
+      const unsigned ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
+      const unsigned order_waits = agx_win32_fn_waits;
+      const unsigned order_bytes = binary->size - start;
+      const bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
+      const bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
+                        out->stats.gprs <= chosen.stats.gprs;
+      uint32_t *r = agx_win32_order_receipt;
+      r[0] = 1;
+      r[1] = keep;
+      r[2] = chosen_waits;
+      r[3] = order_waits;
+      r[4] = chosen.stats.threads;
+      r[5] = out->stats.threads;
+      r[6] = chosen.stats.instrs;
+      r[7] = out->stats.instrs;
+      if (keep) {
+         void *kept = realloc(code, order_bytes ? order_bytes : 1);
+         if (kept) {
+            code = kept;
+            bytes = order_bytes;
+            memcpy(code, (uint8_t *)binary->data + start, bytes);
+            chosen_target = order_target;
+            chosen = *out;
+            chosen_waits = order_waits;
+            offset = ordered;
+         } else {
+            r[1] = 0;
          }
       }
    }
@@ -1611,6 +1869,9 @@ static thread_local int agx_win32_l1_tagged;
 /* {considered, level, replaced, kept, threads off, threads L1, raw waits off, raw waits L1, nest}; nest 1 = L1 outer of
  * SPEC1 (both compiles under this process's SPEC1 state) */
 static thread_local uint32_t agx_win32_l1_receipt[9];
+/* C-ORDER (see agx_win32_order_end): raw waits of the last function compile and the kernel's keep receipt */
+static thread_local unsigned agx_win32_fn_waits;
+static thread_local uint32_t agx_win32_order_receipt[8];
 
 static bool
 agx_win32_l1_tag_selected(void)
@@ -1655,6 +1916,7 @@ agx_win32_l1_begin(uint32_t tag)
    agx_win32_l1_tag = tag;
    agx_win32_l1_tagged = 1;
    memset(agx_win32_l1_receipt, 0, sizeof(agx_win32_l1_receipt));
+   memset(agx_win32_order_receipt, 0, sizeof(agx_win32_order_receipt));
 }
 
 /* C-WAR: the kernel tag of the compile in progress (the L1 tag; agx_register_allocate.c) */

@@ -471,6 +471,7 @@ extern "C" int agx_win32_diag_cut_end(uint32_t out[4]);
 /* L1 r2 (SHARED-LOAD-CSE-L1-R2.md): the kernel's tag for APPLE_AGX_SHARED_LOAD_CSE_TAGS and the keep receipt */
 extern "C" void agx_win32_l1_begin(uint32_t tag);
 extern "C" int agx_win32_l1_end(uint32_t out[9]);
+extern "C" int agx_win32_order_end(uint32_t out[8]);
 static ShaderStatsTag shader_stats_tag(const UINT *tokens) {
   ShaderStatsTag tag = {};
   if (tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u) {
@@ -2613,6 +2614,14 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
       const UINT v[10] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), l1[1], l1[2], l1[3],
                           l1[4], l1[5], l1[6], l1[7], l1[8]};
       AdmissionUmdDiagnostic("measure-d3d12-l1-keep", S_OK, v, 10);
+    }
+    /* C-ORDER: {hash hi, hash lo, kept, raw waits off, raw waits C-ORDER, threads off, threads C-ORDER, instrs off,
+     * instrs C-ORDER}; written only for a kernel C-ORDER was considered for */
+    uint32_t order[8] = {};
+    if (agx_win32_order_end(order)) {
+      const UINT v[9] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), order[1], order[2], order[3],
+                         order[4], order[5], order[6], order[7]};
+      AdmissionUmdDiagnostic("measure-d3d12-order-keep", S_OK, v, 9);
     }
   }
   const HRESULT hr = compute->State && block[0] && block[1] && block[2] ? S_OK : E_OUTOFMEMORY;
