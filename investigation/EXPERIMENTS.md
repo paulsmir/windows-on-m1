@@ -93871,3 +93871,22 @@ Standing items: Wi-Fi not up: no profile (owner action pending). Power: host-Mac
 Recovery: ordered end (stdend); on hang: HV watchdog -> proxy -> recover.sh (dump first), recovery on standing 9bddd9aa.
 Evidence .local/experiments/EXP3066-lev-l1guard/.
 - Launcher launch-kbd3066.sh sha256 06a42adcc89e3644 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 504664ec1.
+
+EXP3066 ACTUAL 2026-12-03T09:45:25Z (refs EXP3066 HARDWARE BEFORE; displayed-frames guard arm for the l1prod promotion; chain3066.sh -> run3066.sh -> l1guard.sh e9f4e85a + l1stops_prod.py 2b7d7923; image 23e826a5, Mu 170a91b4, STANDING 3022; evidence .local/experiments/EXP3066-lev-l1guard):
+- Arming: the first chain run (08:45:04Z) held on a pre-boot presence check copied from chain3065, while the guest was down at the proxy after EXP3065's ordered end ("PRESENCE_UNKNOWN" -> CHAIN3066_HOLD presence; no guest action). The check was removed (the runner checks presence after its standing boot) and the chain re-armed at 08:45:28Z: lastknown_fresh3 PASS vs EXP3065, DISKGATE2 PASS; hostsuites4 three NONE from 08:54:15Z; launch 08:55:00Z.
+- STD_DONE 08:57:06Z. Quiet gate: avail 3401-3583 MB < 3700 in all 11 tries (servicing=1 at tries 4-5; MsMpEng 105 % once at 09:06Z) -> QUIET_FLOOR_NOT_MET; this arm has no FULL, so the PERF arms ran as designed.
+- "L1P_GATE_OK disabled=0 selfcheck1=0 first=[HV: DEEPWFI v1 armed ... retention=1 selfcheck=0]" (09:08:33Z).
+- Measured:
+  - kmd-receipts pre/post for p1 and p2: 212 lines each, with Wom1MpoReceipt.
+  - p1: cool 901 s, fps_frames 55.793. p2: fps_frames 55.755. TEMPMAX boot_max 65.
+  - "PERF_GATE gravitymark_hd_perf PASS worst=47.385 baseline=47.007 delta=+0.80%" (p1 + p2).
+- Guard (agx_displayed_frames.py, KIT-SWX tools copy 20cde87f / agx_mpo_receipt.py 458caba2, --ref 47.58):
+  - "DISPLAYED_ARM p1 presents 4015 flips 3887 flips_per_present 96.8 % -> PASS | perf_window_presents_per_s 47.45 vs ref 47.58 (-0.3 %) -> PASS"
+  - "DISPLAYED_ARM p2 presents 4112 flips 3997 flips_per_present 97.2 % -> PASS | 47.38 (-0.4 %) -> PASS"
+  - "DISPLAYED_VERDICT PASS" (rc 0).
+- Stops: L1P_STOPS_OK after p1 and after p2.
+- RUNNER DEFECT (not hardware): "stopcheck end" ran 7 s after the p2 check. IDLE rows print every 10 s, so idle_rows stayed 2328 and the result was "L1P_STOP ... deep_flat=['4','5','6','7']" -> LEVRUN_3066_FAIL, rc=1. l1run-prod keeps 95 s of idle before that check; l1guard dropped it.
+  - The same check re-run read-only 15 s later: "L1P_STOPS_OK ... deep_flat=[] idle_rows=2368".
+  - Read-only TDRCOUNT tdr4101=0 bugcheck1001=0 (boot 08:55:24Z); full.log bugcheck 0, clock watchdog 0.
+  - The fail path skipped the runner's TDR line and stdend: the guest was left up on l1prod + 3022. STANDING.json was restored by the runner trap. hostsuitewatch4: 190 samples, nonnone=0.
+- Verdict: guard PASS (DISPLAYED_VERDICT PASS + PERF_GATE PASS; no TDR, bugcheck or HV fault). The runner FAIL is an instrument defect in the bench runner, recorded verbatim. Promotion ruling is the architect's.
