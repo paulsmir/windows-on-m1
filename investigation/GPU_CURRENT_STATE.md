@@ -9106,3 +9106,25 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Owner observation under study: on macOS the GravityMark rate is high at once, under Windows it climbs slowly; the
   PERF window (anchor + 10 s) hides it. Ramp curve from existing per-frame times files (EXP3065 f1, EXP2831) pending.
 - Bench order: TRAVCUT (EXP3070 running), L1CSE, K48R3M; then H1WW, standing switch, SWX, B23F, FOLD3, B18EFF.
+
+## UPDATE 2026-12-03T13:39Z (architect): TRAVCUT pos 2, L1CSE, segment M correction
+
+- EXP3070 KIT-TRAVCUT pos 2: registered verdict "TRAVCUT_SERIES pos 2 INVALID" (KIT RULE DEFECT: position mapping
+  assumed 5 traversal launches per present; cut arms carry 10). Post-hoc re-read under the r2 rule of
+  KIT-TRAVCUT2-d0b73d0a1 (seal 6bf72b1e..., period = smallest count c with >= 95 % of presents a multiple of c),
+  accepted as a correction, not a replacement: D_full 0.2030 ms (control PASS vs EXP3048 D_2 0.2052); regions
+  R1 0.0575, R2 0.0586, R3 (loop) 0.0869. No region owns at pos 2. 0.3185 is the per-frame sum over all five
+  launches (pos 2 0.2052 + pos 3 0.0907 + ~0.023). Cut arms 68 fps vs 52: downstream work collapses, not a lever.
+  TRAVCUT2 pos 3 queued behind K48R3M and H1WW.
+- EXP3071 KIT-L1CSE (package 3032): registered verdict INVALID for k48/k49/traversal (KIT/PACKAGE DEFECT: the
+  split-replay receipt exists only on the K48 diagnostic lineage, not in gpu/switches-cse; armcheck passed 0
+  replays). Not a registered read: L1 on is +0.17 ms/frame GPU job, -0.8 % fps in both L1 arms; off arms within
+  0.1 fps. L1 stays default off. k49 excluded as carrier by source (loop shared loads 3 -> 2). Open lead: L1
+  changes other GravityMark kernels; the gate checked OFF equality only. Rule: every switch gate lists all kernels
+  whose binary changes with the switch on. r2: fail-closed armcheck, receipt in the package, per-kernel enable.
+- k48 segment M: hypothesis M1 (m208 overlaps M with A) WITHDRAWN by source reading, not hardware: every cut drains
+  M+T on both sides, and m208 waits before its skip, so both run serial M -> A. Fact that stands: ours' M+T costs
+  0.095 ms more with both drained. K48R3M redefined: SM = fail-closed substitution of m208's M+T form (one slot,
+  loads back to back, test before wait) with A's wait 0 moved up (ATOMIC CONTRACT); M1 one falsifier arm;
+  optional part R3MJ prices the join. Blobs built on 6eedf789; kit not sealed yet.
+- Standing switch to l1prod waits for K48R3M and H1WW (EXP3072 running, then cold boot EXP3073).
