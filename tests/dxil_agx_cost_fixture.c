@@ -1172,6 +1172,8 @@ synthetic_shared_forward(unsigned mode)
 /* L1: every lane reads one workgroup slot twice after a publishing barrier (lane 0 stores 0x41 @0, barrier); the
  * oracle prints one FWD_LOAD per load_shared left, so 1 = the re-read took the first load's value, 2 = kept. The loads'
  * values reach a store at byte 256 (outside every slot tested). "between" = between the first and the second load.
+ * The two loads sit in different blocks (an if that stores the first value to a device buffer follows the first
+ * load), as GravityMark's re-reads do: inside one block the default shared-load vectorizer (K2) already merges them.
  *  0 nothing between                                        -> CSE
  *  1 a store @0 between                                     -> kept (overlapping write)
  *  2 a store at lid*4 between                               -> kept (unknown address)
@@ -1186,7 +1188,11 @@ synthetic_shared_forward(unsigned mode)
  * 11 both at the same SSA offset lid*4                      -> CSE
  * 12 both at offset lid*4, a store @64 between              -> kept (unknown bytes: every write kills)
  * 13 second load in a loop without workgroup writes         -> CSE
- * 14 first 16-bit @0, second 32-bit @0                      -> kept (bit size) */
+ * 14 first 16-bit @0, second 32-bit @0                      -> kept (bit size)
+ * 15 as 6 inside an outer loop: the inner loop's body stores @0 after the second load -> kept (nested back edge)
+ * 16 second load in an inner loop; the OUTER loop stores @0 after the inner loop -> kept (outer back edge)
+ * With the switch off every mode must leave exactly 2 loads (the fixture exits 4 otherwise: a mode the default
+ * pipeline already merges tests nothing). */
 static nir_shader *
 synthetic_shared_cse(unsigned mode)
 {
@@ -1195,6 +1201,7 @@ synthetic_shared_cse(unsigned mode)
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.shared_size = 512;
+   b.shader->info.num_ssbos = 1;
    nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
 #define L1_BARRIER(exec) nir_barrier(&b, .execution_scope = (exec), .memory_scope = SCOPE_WORKGROUP, \
                                      .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared)
@@ -1218,6 +1225,10 @@ synthetic_shared_cse(unsigned mode)
    } else {
       v1 = nir_load_shared(&b, 1, 32, off, .align_mul = 4);
    }
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 5));
+   nir_store_ssbo(&b, v1, nir_imm_int(&b, 0), nir_imul_imm(&b, lid, 4), .write_mask = 1, .access = ACCESS_NON_READABLE,
+                  .align_mul = 4);
+   nir_pop_if(&b, NULL);
    if (mode == 1)
       nir_store_shared(&b, nir_imm_int(&b, 0x42), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
    if (mode == 2)
@@ -1231,14 +1242,21 @@ synthetic_shared_cse(unsigned mode)
    if (mode == 8 || mode == 12)
       nir_store_shared(&b, lid, nir_imm_int(&b, 64), .write_mask = 1, .align_mul = 4);
    nir_def *o2 = mode == 10 ? nir_imm_int(&b, 4) : off;
-   if (mode == 6 || mode == 13) {
+   if (mode == 6 || mode == 13 || mode == 15 || mode == 16) {
+      nir_loop *outer = mode >= 15 ? nir_push_loop(&b) : NULL;
       nir_loop *loop = nir_push_loop(&b);
       nir_def *v2 = nir_load_shared(&b, 1, 32, o2, .align_mul = 4);
       L1_OBSERVE(nir_iadd(&b, v1, v2));
-      if (mode == 6)
+      if (mode == 6 || mode == 15)
          nir_store_shared(&b, nir_iadd_imm(&b, v2, 1), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
       nir_break_if(&b, nir_uge_imm(&b, nir_iadd(&b, v2, lid), 0x48));
       nir_pop_loop(&b, loop);
+      if (outer) {
+         if (mode == 16)
+            nir_store_shared(&b, nir_iadd_imm(&b, lid, 1), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+         nir_break_if(&b, nir_uge_imm(&b, nir_load_shared(&b, 1, 32, nir_imm_int(&b, 128), .align_mul = 4), 3));
+         nir_pop_loop(&b, outer);
+      }
    } else {
       L1_OBSERVE(nir_iadd(&b, v1, nir_load_shared(&b, 1, 32, o2, .align_mul = 4)));
    }
@@ -1610,6 +1628,7 @@ main(int argc, char **argv)
    const char *emit_part = NULL;
    bool shared_store_oracle = false;
    bool shared_forward_oracle = false;
+   bool shared_cse_check = false; /* L1 modes: off must leave exactly 2 loads of the tested slot */
    bool crawl_bindful = false, srv_static_first = false, print_bindings = false, print_samples = false;
    bool srv_ssbo = false;
    unsigned root_uavs = 0, root_cbvs = 0;
@@ -1669,9 +1688,10 @@ main(int argc, char **argv)
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-forward=%u", &reads) == 1 && reads <= 14) {
       nir = synthetic_shared_forward(reads);
       shared_forward_oracle = true;
-   } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-cse=%u", &reads) == 1 && reads <= 14) {
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-cse=%u", &reads) == 1 && reads <= 16) {
       nir = synthetic_shared_cse(reads);
       shared_forward_oracle = true;
+      shared_cse_check = true;
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-local-array=%u", &reads) == 1 && reads && reads <= 256) {
       nir = synthetic_local_array(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-array-samples=%u", &reads) == 1 && reads && reads <= 16) {
@@ -1890,6 +1910,25 @@ translated:
       print_shared_oracle(nir);
    if (shared_forward_oracle)
       print_forward_oracle(nir);
+   if (shared_cse_check) {
+      const char *cse = getenv("APPLE_AGX_SHARED_LOAD_CSE");
+      const bool on = cse && cse[0] == '1' && !cse[1];
+      unsigned n = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_shared &&
+                !(nir_src_is_const(nir_instr_as_intrinsic(instr)->src[0]) &&
+                  nir_src_as_uint(nir_instr_as_intrinsic(instr)->src[0]) == 128))
+               ++n;
+         }
+      }
+      printf("CSE_LOADS %u\n", n);
+      if ((!on && n != 2) || (on && n != 1 && n != 2)) {
+         fprintf(stderr, "L1_FIXTURE_REJECT mode leaves %u tested loads with the switch %s\n", n, on ? "on" : "off");
+         return 4;
+      }
+   }
    if (print_selected) {
       puts("SELECTED MAIN BEGIN");
       agx2_disassemble((uint8_t *)part.binary + part.info.main_offset, part.info.main_size, stdout);

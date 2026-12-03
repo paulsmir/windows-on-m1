@@ -1564,8 +1564,9 @@ SHARED_LOAD_CSE = r'''/* L1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_
  *    L1's; neither is volatile or atomic;
  *  2 L1 dominates L2;
  *  3 no instruction that can run after L1 and before L2 in this invocation
- *    (agx_win32_sf_region_clean: a loop that contains L2 but not L1
- *    contributes its whole body) is a barrier of any kind or a
+ *    (agx_win32_sf_region_clean, plus the whole body of every loop that
+ *    contains L2 but not L1: through its back edge any of it can run between
+ *    them, also the part of L2's own block after L2) is a barrier of any kind or a
  *    workgroup-memory write that may overlap L2's bytes (an unknown address,
  *    or an L2 with a non-constant offset, overlaps everything);
  *  4 the shader has no call and no deref access to workgroup memory.
@@ -1601,6 +1602,23 @@ agx_win32_lc_same_bytes(nir_intrinsic_instr *a, nir_intrinsic_instr *b, int64_t 
       return false;
    *lo = INT64_MIN / 2;
    *hi = INT64_MAX / 2;
+   return true;
+}
+
+/* rule 3, back edges: every loop that contains L2 but not L1 runs whole between them */
+static bool
+agx_win32_lc_loops_clean(nir_instr *i1, nir_instr *i2, int64_t lo, int64_t hi)
+{
+   for (nir_cf_node *node = i2->block->cf_node.parent; node; node = node->parent) {
+      if (node->type != nir_cf_node_loop || agx_win32_sf_inside(i1->block, node))
+         continue;
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_foreach_instr(i, block) {
+            if (agx_win32_sf_kills(i, lo, hi))
+               return false;
+         }
+      }
+   }
    return true;
 }
 
@@ -1660,7 +1678,7 @@ agx_win32_lc_impl(nir_function_impl *impl)
          nir_instr *i1 = &l1->instr, *i2 = &l2->instr;
          if (i1->block == i2->block ? i1->index >= i2->index : !nir_block_dominates(i1->block, i2->block))
             continue;
-         if (!agx_win32_sf_region_clean(impl, i1, i2, lo, hi))
+         if (!agx_win32_lc_loops_clean(i1, i2, lo, hi) || !agx_win32_sf_region_clean(impl, i1, i2, lo, hi))
             continue;
          nir_builder b = nir_builder_at(nir_before_instr(i2));
          nir_def *v = nir_channels(&b, &l1->def, BITFIELD_MASK(l2->def.num_components));

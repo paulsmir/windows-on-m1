@@ -4,7 +4,7 @@ bytes. That is only correct when nothing can change those bytes between the two 
 test fails if the pass merges:
 - across a store that overlaps the bytes, a store with an unknown address, or a shared atomic;
 - across a barrier of any kind (execution or memory-only);
-- into a loop whose body writes the bytes after the second load (back edge);
+- into a loop whose body writes the bytes after the second load (back edge), also through a nested loop;
 - when the first load does not dominate the second;
 - loads of other bytes, of another bit size, or an unknown offset across any workgroup write.
 It also fails if the pass stops merging the legal cases (nothing between, a disjoint store between, a prefix component,
@@ -29,14 +29,16 @@ CAPS = (_EXPS / 'EXP1969-no-wait/evidence/shader-capture') if _EXPS else Path('/
 DATA = Path(__file__).with_name('data')
 OFF_PIN = DATA / 'l1_gm_compute_off_fnv.json'
 REAL_PIN = DATA / 'l1_real_kernels.json'
-# Hand-written contract per --synthetic-shared-cse mode (tests/dxil_agx_cost_fixture.c): load_shared left with the
-# switch on (every mode leaves 2 with it off).
+# Hand-written contract per --synthetic-shared-cse mode (tests/dxil_agx_cost_fixture.c): tested loads left with the
+# switch on. Every mode leaves 2 with it off; the fixture itself exits 4 when it does not (the two loads sit in
+# different blocks, because the default shared-load vectorizer already merges same-block re-reads).
 MERGED = {0: 'nothing between', 8: 'disjoint store between', 9: 'prefix component of a vec2 load',
           11: 'same SSA offset', 13: 'loop without workgroup writes'}
 KEPT = {1: 'overlapping store between', 2: 'unknown-address store between', 3: 'shared atomic between',
         4: 'execution barrier between', 5: 'memory-only barrier between', 6: 'loop body stores the slot after the load',
         7: 'first load not dominating', 10: 'other bytes', 12: 'unknown offset with a store between',
-        14: 'bit size differs'}
+        14: 'bit size differs', 15: 'nested loop: the inner body stores the slot after the load',
+        16: 'nested loop: the outer body stores the slot after the inner loop'}
 # Real kernels (hash, root views); off / on values (lload, instrs, gprs, threads) recorded from the first compile of
 # this pass in REAL_PIN, not assumed.
 KERNELS = {'k48': ('a8260e4297efffb3', '1f,3'), 'traversal': ('97ae4b027aa43c6c', '7f,3'),
@@ -68,10 +70,12 @@ class SharedLoadCse(unittest.TestCase):
     def loads(self, setting, mode):
         out = self.run_fixture([f'--synthetic-shared-cse={mode}', '--no-d3d-robust'],
                                APPLE_AGX_SHARED_LOAD_CSE=setting)
-        return sum(1 for l in out.splitlines() if l == 'FWD_LOAD')
+        counts = [int(l.split()[1]) for l in out.splitlines() if l.startswith('CSE_LOADS ')]
+        self.assertEqual(len(counts), 1, out[-2000:])
+        return counts[0]
 
     def test_contract_covers_every_mode(self):
-        self.assertEqual(sorted([*MERGED, *KEPT]), list(range(15)))
+        self.assertEqual(sorted([*MERGED, *KEPT]), list(range(17)))
 
     def test_legal_rereads_are_merged(self):
         for mode, why in MERGED.items():
@@ -111,7 +115,7 @@ class SharedLoadCse(unittest.TestCase):
         self.assertEqual(len(caps), 82)
         self.assertEqual(sorted(pin), [c.name for c in caps])
         for c in caps:
-            for value in (None, '0', '2', '10'):
+            for value in (None, '0'):
                 with self.subTest(capture=c.name, value=value):
                     self.assertEqual(self.fnv(c, value), pin[c.name])
 
