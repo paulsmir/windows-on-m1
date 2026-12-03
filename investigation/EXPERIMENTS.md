@@ -94044,3 +94044,38 @@ BENCH ADDENDUM (R3C boot, before the run, 2026-12-03):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not up: no profile (owner action pending).
 - Launcher launch-kbd3068.sh sha256 21db2b46973e41f7 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c7b6ef140.
+
+EXP3067 ACTUAL 2026-12-03T11:27:28Z (refs EXP3067 HARDWARE BEFORE; bridge standing boot in chain3068; evidence .local/experiments/EXP3067-std):
+- BRIDGE_PRE lastknown_fresh3 PASS vs EXP3066 (live); DISKGATE2 PASS. STD_DONE 09:54:53Z, guest left up.
+- "STANDING_IMAGE_BACK EXP3067 m1n1 9bddd9aa (PAIR line + quoted hash pair; idle/l1prod images absent), 3022 bound OK".
+- No measurement. The guest was handed to EXP3068 (K48R3 R3C).
+
+EXP3068 ACTUAL 2026-12-03T11:27:28Z (refs EXP3068 HARDWARE BEFORE; K48R3 part R3C, chain3068.sh; KIT-K48R3-8729d2a8e fa820f60, package 30.0.3016.0; evidence .local/experiments/EXP3068-k48r3):
+- Selftest 09:45:09-09:52:28Z: CUT_SUMMARY_REAL OK n 3186 median 0.7312, CUT_SUMMARY_K48R3_CASES OK, LAST_KNOWN_UNCHANGED OK, SELFTEST_PASS rc=0. Real record sha256 54870c87... before and after. The first arming (09:50Z) held as designed because the selftest had not finished; re-armed to wait for it.
+- hostsuites4 NONE at 09:58:17Z, 09:58:32Z and 09:58:48Z. KIT_LAUNCH_ACTUAL 09:59:00Z (planned 09:59:00Z).
+- Every step ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0. TOOL_SUITE 119/0. PERF_GATE gravitymark_hd_perf PASS worst=47.665 (+1.40 %). Instrument gate oF items 50210 = 50210.
+- Arms: 16 timing arms, every ARMGUARD clean and every ARMCHECK receipt equal to its blob. Defender 1.463.583.0 constant.
+- Cut summary (n/median ms):
+  - oF1 3193/0.7304, oF2 3191/0.7314; aF1 3200/0.5414, aF2 3222/0.5407;
+  - CN 0.1002/0.0998; CM 0.1137/0.1099; CA 0.3479/0.2491; CA1 0.3558/0.2583; CJ 0.3805/0.2678; K1 0.4112/0.2841.
+  - BASE_DRIFT oF 0.0010, aF 0.0006. DELTA_FULL 0.1900 CI [0.1890, 0.1910].
+  - DELTA (all VALID): CN 0.0004; CM 0.0038; CA 0.0988; CA1 0.0975; CJ 0.1127; K1 0.1271.
+  - "K48R3_CONTROL K1 ... PASS"; "K48CUT_SERIES VALID part R3C".
+- Registered read, verbatim:
+  - "K48R3_SEGMENTS T 0.1270 E 0.0003 (share 0.00) N 0.0034 (0.03) M 0.0950 (0.75) A1 -0.0013 (-0.01) A2 0.0152 (0.12) J 0.0144 (0.11)"
+  - "K48R3_NEXT_TARGET M 0.0950 ... -> M + T: the matrix rows, the type test and its load (ours waits for all M loads before the test)"
+  - "K48R3_VERDICT SEGMENT M OWNS". Accepted by the architect.
+- Observation, per GM frame (architect request; read-only from the fetched UMD logs; GPU job time = sum of exact job times in the 10-70 s window, frames = fps_frames x 60):
+  - oF1: GPU jobs 10.759 ms/frame (k48 0.719, other 10.040); frame 18.229 ms; GPU busy 0.59.
+  - oCN: 9.619 (k48 0.099, other 9.520); frame 15.536; busy 0.62.
+  - oK1: 9.925 (k48 0.403, other 9.522); frame 15.937; busy 0.62.
+  - Every cut arm shows the same fixed 0.52 ms/frame drop of non-k48 GPU work. The 2.3-2.7 ms frame-time gain contains only 0.8-1.1 ms of GPU job time.
+  - fps_frames: cut arms 62.7-64.4 vs bases 54.9-55.5. Draws per frame are unchanged (draws/s scale 1.153 vs fps 1.161), so scene content is the same and the GM number only reflects the k48 shortcut (table evidence/armtable.txt).
+  - traversal and k49 are not isolable in this boot (split-after set for k48 only).
+- Bench defects (instrument-side, recorded):
+  - (a) chain3068 was derived from chain3063 and its watchers pointed at EXP3068-k48cut; chainlint was not run before arming. Covered at launch by correct-path diskwatch3/v857watch; defjudge re-run on the correct gate log: 19/19 OK.
+  - (b) hostsuitewatch4 flagged 321/329 samples, all of them the running kit itself (/KIT- path); no foreign job was seen. Fixed: hostsuites5 32b77e25 with HS_ROOT.
+- Rollback: GUARD_END AGX_GUARD ACCEPT (3022); guest left up. DISK_END ssd 26458 / inside 57980 MiB OK; no BREACH. POST_KIT RebootPending 0, PendingFileRename 4. CHAIN3068_END rc=0 at 11:21:44Z.
+- Verdict: VALID; SEGMENT M OWNS.
+
+EXP3069 NOTE 2026-12-03T11:27:28Z: reserved for K48R3 R3E and never launched on hardware. The architect deferred R3E at 11:2xZ (its edits target A/J, bounded by R3C at 0.028 ms; no M arm). chain3069 was stopped by exact PID at 11:24:24Z while waiting for its 11:36:15Z samples: no kit launch, no BEFORE row, no guest action. TRAVCUT part 1 takes EXP3070.
