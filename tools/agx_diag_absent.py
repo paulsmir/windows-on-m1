@@ -30,6 +30,8 @@ FEATURES = {
     "c4-switch": ("Wom1TaCoreMask".encode("utf-16-le"),),
     # B19 per-process conformance selection (2852372db / 6df4531ac); C2/C3/C5/C6 are defaults since EXP3021
     "b19-conformance": (b"APPLE_AGX_D3D12_CONFORMANCE", b"measure-d3d12-conformance"),
+    # position-selective replace (traversal cut series; agx_win32_shader_replace.h, same define)
+    "replace-pos": (b"APPLE_AGX_D3D12_SHADER_REPLACE_POS", b"measure-d3d12-replace-pos"),
 }
 SUFFIXES = {".dll", ".sys", ".exe"}
 

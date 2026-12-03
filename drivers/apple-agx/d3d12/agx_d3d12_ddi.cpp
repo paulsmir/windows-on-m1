@@ -36,6 +36,9 @@ extern "C" {
 #include "render_win32_transport.h"
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 #include "agx_d3d12_windows.h"
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+#include "agx_win32_shader_replace.h" /* position mode: agx_win32_replace_pos_take */
+#endif
 #include "agx_d3d12_tile_mapping.h"
 #include "agx_d3d12_heap_backing.h"
 #include "agx_d3d12_job_barriers.h"
@@ -1572,6 +1575,11 @@ struct AgxD3d12PipelineState {
     AGX_D3D12_COMPUTE shadow;
     UINT gate_nth;
     volatile LONG gate_seen;
+    /* position mode (APPLE_AGX_D3D12_SHADER_REPLACE_POS): p + 1 (0 = off), the period, the in-frame launch counter
+     * and the shadow dispatches so far */
+    UINT pos_plus1, pos_period;
+    agx_win32_replace_pos_state pos_state;
+    volatile LONG pos_shadow;
 #endif
     UINT cs[1]; /* the CS program, then the VS, the PS, the GS (C27), the HS and the DS (C37) */
 };
@@ -4483,8 +4491,16 @@ static VOID APIENTRY ResourceCopy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOUR
 static UINT APIENTRY GetPresentPrivateDriverDataSize(D3D12DDI_HDEVICE, const D3D12DDIARG_PRESENT_0001 *) {
     return 0;
 }
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* position mode: Present DDI calls so far (a launch's frame); the replay of a frame's command lists precedes its
+ * Present call, the order of the measure-d3d12-launch / measure-d3d12-present receipts agx_trav_gate.py reads */
+static volatile LONG g_replace_present_seq;
+#endif
 static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEUE queue_handle,
                              const D3D12DDIARG_PRESENT_0001 *arg, D3D12DDI_PRESENT_0003 *out) {
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    InterlockedIncrement(&g_replace_present_seq);
+#endif
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (out) memset(out, 0, sizeof(*out));
@@ -5466,6 +5482,18 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
         const HRESULT shadow = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->shadow);
         AgxD3d12OwnerShaderReplaceForce(0);
         pso->gate_nth = SUCCEEDED(shadow) ? AgxD3d12OwnerShaderReplaceGate(pso->cs_tag, NULL, 0u) : 0u;
+    }
+    /* position mode: the same shadow compile; the dispatch binds it at one in-frame position */
+    UINT pos_period = 0;
+    const UINT pos_plus1 = pso->compiled == S_OK ? AgxD3d12OwnerShaderReplacePos(pso->cs_tag, &pos_period) : 0u;
+    if (pos_plus1 && !pso->shadow.State) {
+        AgxD3d12OwnerShaderReplaceForce(1);
+        const HRESULT shadow = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->shadow);
+        AgxD3d12OwnerShaderReplaceForce(0);
+        if (SUCCEEDED(shadow)) {
+            pso->pos_plus1 = pos_plus1;
+            pso->pos_period = pos_period;
+        }
     }
 #endif
 #endif
@@ -6945,6 +6973,19 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
                                                      gate_dir, gate_pso->cs_tag, launch_seq);
         if (heap) HeapFree(GetProcessHeap(), 0, heap);
         return gate_hr;
+    }
+    /* position mode: the shadow at the registered in-frame position; one receipt per shadow dispatch
+     * {tag, present seq, in-frame index, position, period, shadow dispatches so far} */
+    if (gate_pso && !variant && gate_pso->pos_plus1) {
+        const LONG frame = g_replace_present_seq;
+        UINT index = 0;
+        if (agx_win32_replace_pos_take(&gate_pso->pos_state, frame, gate_pso->pos_plus1 - 1u, gate_pso->pos_period,
+                                       &index)) {
+            pipeline = &gate_pso->shadow;
+            const UINT v[6] = {gate_pso->cs_tag, static_cast<UINT>(frame), index, gate_pso->pos_plus1 - 1u,
+                               gate_pso->pos_period, static_cast<UINT>(InterlockedIncrement(&gate_pso->pos_shadow))};
+            AdmissionUmdDiagnostic("measure-d3d12-replace-pos", S_OK, v, 6);
+        }
     }
 #endif
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,

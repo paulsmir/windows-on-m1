@@ -535,6 +535,8 @@ static unsigned g_shader_replace_profile; /* APPLE_AGX_D3D12_GATE_PROFILE=trav -
 static unsigned g_launch_dump_tag;        /* APPLE_AGX_D3D12_LAUNCH_DUMP=<hex> */
 static unsigned g_split_after_tag;        /* APPLE_AGX_D3D12_SPLIT_AFTER=<hex> */
 static unsigned g_trav_observe;           /* APPLE_AGX_D3D12_TRAV_OBSERVE=1 */
+static unsigned g_replace_pos;            /* APPLE_AGX_D3D12_SHADER_REPLACE_POS=<p>/<period>: p + 1 (0 = off) */
+static unsigned g_replace_period;
 static char g_shader_replace_dir[MAX_PATH];
 static thread_local bool t_shader_replace_force;
 static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
@@ -583,8 +585,16 @@ static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
   if (n && n < sizeof(knob)) g_split_after_tag = static_cast<unsigned>(strtoul(knob, NULL, 16));
   n = GetEnvironmentVariableA("APPLE_AGX_D3D12_TRAV_OBSERVE", knob, sizeof(knob));
   g_trav_observe = n == 1u && knob[0] == '1';
+  /* position mode never combines with gate mode (the gate is its own arm) */
+  n = GetEnvironmentVariableA("APPLE_AGX_D3D12_SHADER_REPLACE_POS", knob, sizeof(knob));
+  unsigned pos = 0, period = 0;
+  if (n && n < sizeof(knob) && !g_shader_replace_gate && agx_win32_replace_pos_spec(knob, &pos, &period)) {
+    g_replace_pos = pos + 1u;
+    g_replace_period = period;
+  }
   v[0] = (g_shader_replace_data ? 1u : 0u) | (g_shader_replace_gate ? 2u : 0u) | (g_shader_replace_profile << 2) |
-         (g_launch_dump_tag ? 8u : 0u) | (g_split_after_tag ? 16u : 0u) | (g_trav_observe ? 32u : 0u);
+         (g_launch_dump_tag ? 8u : 0u) | (g_split_after_tag ? 16u : 0u) | (g_trav_observe ? 32u : 0u) |
+         (g_replace_pos ? 64u | (pos << 8) | (period << 12) : 0u);
   v[1] = static_cast<UINT>(g_shader_replace_size);
   v[2] = static_cast<UINT>(hash >> 32);
   v[3] = static_cast<UINT>(hash);
@@ -596,7 +606,8 @@ extern "C" const uint8_t *agx_win32_shader_replace_lookup(mesa_shader_stage stag
   InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
   const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
   if (!g_shader_replace_data || !tag || tag->Hash != g_shader_replace_hash) return NULL;
-  if (g_shader_replace_gate && !t_shader_replace_force) return NULL; /* gate mode: only the shadow compile */
+  /* gate and position modes: only the shadow compile takes the blob */
+  if ((g_shader_replace_gate || g_replace_pos) && !t_shader_replace_force) return NULL;
   *size = g_shader_replace_size;
   return g_shader_replace_data;
 }
@@ -620,6 +631,13 @@ extern "C" unsigned AgxD3d12OwnerShaderReplaceGate(unsigned tag, char *dir, unsi
   if (!g_shader_replace_gate || !g_shader_replace_data || static_cast<unsigned>(g_shader_replace_hash) != tag) return 0u;
   if (dir && dir_bytes) strncpy_s(dir, dir_bytes, g_shader_replace_dir, _TRUNCATE);
   return g_shader_replace_gate;
+}
+/* position mode: p + 1 for the shader the replace names (0 = off / another shader); *period receives the period */
+extern "C" unsigned AgxD3d12OwnerShaderReplacePos(unsigned tag, unsigned *period) {
+  InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
+  if (!g_replace_pos || !g_shader_replace_data || static_cast<unsigned>(g_shader_replace_hash) != tag) return 0u;
+  if (period) *period = g_replace_period;
+  return g_replace_pos;
 }
 extern "C" void agx_win32_shader_replace_receipt(uint32_t result, uint32_t code_size, uint32_t fnv, uint32_t push_count) {
   const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
