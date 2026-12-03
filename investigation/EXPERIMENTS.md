@@ -94209,3 +94209,82 @@ EXP3070 CORRECTION 2026-12-03T12:58:08Z (refs EXP3070 ACTUAL; POST-HOC, architec
   - D_C1 0.0575, D_C2 0.1161;
   - regions R1 0.0575, R2 0.0586, R3 0.0869; no region owns.
 - TRAVCUT2 POS 3 is queued behind K48R3M and H1WW.
+
+EXP3071 HARDWARE BEFORE 2026-12-03T12:59:43Z:
+KIT-L1CSE-c7a16baa3: compiler switch L1 (APPLE_AGX_SHARED_LOAD_CSE, workgroup-memory load CSE) on the hardware, against off
+in the same boot. Candidate 30.0.3032.0 (AGX-LCF-c7a16baa3-signed, SHA256SUMS 1bc13b3e129fcda1e45320ec65617306364cc76437d7649b9bc85fc333435ff9)
+= SPX 3030 (48429593f: STANDING 3022 + I1 / MC1 / SPEC1 with the raw-wait keep rule) + L1 + its loop fix, every switch
+default off; rollback 30.0.3022.0. I1, MC1 and SPEC1 stay off in every arm. Package 3031 (4910ebdf4) is VOID: its L1
+merged a re-read inside a loop whose body stores the slot (synthetic mode 6); never staged. Pair: standing 9bddd9aa + Mu
+170a91b4 (runs before the l1prod standing switch, architect 2026-12-03).
+
+WHY THIS HYPOTHESIS:
+1. Our standing compiles re-read uniform workgroup slots after their publishing barrier at every use; Apple's do not (uniform
+   threadgroup re-reads on the AGX listings, same counter: ours k48 7 / traversal 6 / k49 8, Apple's 0 / 2 / 1; the fixture's
+   counter on our off compiles reads 7 / 5 / 7). nir_opt_cse never merges load_shared (CAN_ELIMINATE without CAN_REORDER) and the default shared-load
+   vectorizer merges only inside one block; these re-reads cross blocks.
+2. L1 removes all of them offline (re-reads -> 0 on all three) without changing occupancy: k48 832 / traversal 1024 / k49 896
+   threads in both settings (l1-compiles.json below).
+3. Region 3 of k48 holds two of the re-reads (the N-block tg loads at 0xd2 / 0x1a6 that KIT-K48R3 E3 replaces by a register
+   copy); E3's registered prediction is 0.027 ms. L1 removes those two plus the other five on k48.
+   Evidence against (registered): the wait-count levers on k48 read MERGE_CANCELS (EXP3063 SS1 -0.0037 ms, W1 -0.0031 ms
+   against ~0.05 predicted), so a removed local load whose latency was already hidden may be worth ~0.
+
+KNOWN OFFLINE COSTS (architect 2026-12-03: recorded, not a gate; time decides)
+  traversal +8 half-registers (79 -> 87) at held occupancy 1024; k49 +10 instructions (810 -> 820), -1 wait, -6 local loads.
+  No keep rule in 3032: a per-kernel keep rule is a second variable, designed only if the kernels disagree.
+
+EQUALITY FIRST (the package must equal 3022 with the switches off)
+- Offline (host gap 2026-12-03): the 82 GM compute compiles (soft-fault loads, all APPLE_AGX_ unset and L1 = "0") are
+  byte-identical (binary FNV) between the 3032-source compiler and the base 48429593f compiler (L1_OFF_PIN PASS 82/82);
+  Synthetic contract (host gap 2026-12-03 11:24Z, c7a16baa3 fixture): 17 modes pass (merged 0/8/9/11/13; kept 1-7/10/12/14/15/16 incl. the 3031 loop shape 6 and nested twins 15/16; every mode reads off 2 loads), exact-"1" switch, I1 modes SAME with both switches; test_d3d12_shared_load_cse + test_d3d12_shared_forward 12/12 OK at bc46a3a71.
+- On the bench, step 6: the PERF gate against 3022 and the displayed-frames guard, as KIT-SWX. A gate FAIL stops the kit.
+
+ARMS (after the equality gate; each PERF arm ~3.5 min, cold gate before each)
+  off1, L1, off2, L1R, off3    (R = repeat; every switch arm sits between two off arms)
+  Every arm: APPLE_AGX_D3D12_SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c; kernel groups as KIT-SWX: k48 (97efffb3 -> b1db88bf),
+  k49 (b1db88bf -> 7aa43c6c), traversal (7aa43c6c -> 97efffb3). L1: APPLE_AGX_SHARED_LOAD_CSE=1; knob parity checked
+  in-boot (the L1 arm = off + exactly its word); the guest scripts clear all four compiler switches in every arm and refuse
+  any other compiler-switch word.
+  Armcheck per arm: the compile receipts (measure-d3d12-shader-stats: instructions, code bytes) of k48 / k49 / traversal equal
+  l1-compiles.json for that setting, else the arm did not run the registered compile: stop.
+
+OFFLINE COMPILES (l1-compiles.json, sha256 f69e9280a7b976762edde9e3d5b2ac1a885297f6564e8d93937073e75922a46b; 3032-source fixture, production shape, EXP1969 captures,
+guest root views, soft-fault loads; instrs / gprs / threads / raw waits / local loads / uniform re-reads / binary FNV)
+  k48       off instrs 801 gprs 127 threads 832 raw_waits 70 local_loads 10 rereads 7 code 5400 fnv a504c537
+  k48       L1  instrs 778 gprs 127 threads 832 raw_waits 70 local_loads 3 rereads 0 code 5246 fnv c9a8defd
+  traversal off instrs 1118 gprs 79 threads 1024 raw_waits 54 local_loads 70 rereads 5 code 8026 fnv f693a248
+  traversal L1  instrs 1109 gprs 87 threads 1024 raw_waits 54 local_loads 63 rereads 0 code 7958 fnv 78df44ba
+  k49       off instrs 810 gprs 111 threads 896 raw_waits 74 local_loads 16 rereads 7 code 5434 fnv 2fb2deb8
+  k49       L1  instrs 820 gprs 111 threads 896 raw_waits 73 local_loads 10 rereads 0 code 5512 fnv 32662759
+
+PREDICTION (registered): k48 dT <= -0.027 ms (E3's prediction for its two re-reads as the lower bound of L1's seven; R3E is
+deferred (EXP3068 R3C: segment M owns the gap), so 0.027 stays the registered bound); traversal and k49:
+direction only (IMPROVES or NEUTRAL), no size registered.
+
+READING RULE (per kernel group g in {k48 97efffb3, traversal 7aa43c6c, k49 b1db88bf}; registered before data)
+  dT_g = median(L1 arms pooled, g) - median(off arms pooled, g), 95 % bootstrap CI; r_g = max |median(off_i) - median(off_j)|
+  over this boot's three off arms, floored at 0.0015 ms.
+  - IMPROVES: dT_g <= -2 r_g with the CI below 0;
+  - NEUTRAL: |dT_g| < 2 r_g;
+  - WORSE: dT_g >= 2 r_g with the CI above 0;
+  - INCONCLUSIVE otherwise; SPLIT when the two L1 arms disagree in sign beyond r_g; INVALID when the CI is wider than
+    0.02 ms or a group has < 500 segments in an arm.
+  ENVIRONMENT: L1 changes all three compiles, so there is no unchanged group; the off arms' drift is the control.
+  KEEP / DROP per kernel (architect 2026-12-03): L1_KERNEL g KEEP when IMPROVES (time drops beyond the CI), DROP otherwise.
+  L1_VERDICT KEEP when all three keep, DROP when none does, PER_KERNEL when they disagree (then a per-kernel keep rule is
+  designed as its own variable). Frame: each L1 arm's PERF-window fps against the off arms is reported with the kernels.
+
+STOPS: GPU reset / TDR / bugcheck / device removal / GM error; equality gate FAIL; armcheck mismatch; Defender change in both runs
+of an arm; TempMax >= 94; lost guest. RECOVERY: ordered end removes the candidate, restages 3022.
+
+BENCH ADDENDUM (L1CSE boot, before the run, 2026-12-03):
+- Kit KIT-L1CSE-c7a16baa3: SHA256SUMS cd94099a (69/69 OK; verified by the architect 12:38Z and the bench 12:39Z), BEFORE-L1CSE 4e2a73470845a0dd. Package AGX-LCF-c7a16baa3-signed 30.0.3032.0, SHA256SUMS 1bc13b3e (8/8 OK). Kit selftest SELFTEST_PASS required before the run (result in the EXP3071 ACTUAL).
+- Order (architect 2026-12-03): TRAVCUT part 2 is NOT run as sealed (EXP3070 KIT RULE DEFECT, position mapping); L1CSE next. EXP3071 was earlier drafted for TRAVCUT part 2 and never armed (no dir, no BEFORE); it is used for L1CSE.
+- Run: CAND_DIR=<package> k48-boot.sh 3071 3070 EXP3070-travcut <this body>, on the EXP3070 guest after its rollback; the kit boots the pair 9bddd9aa + 170a91b4 over STANDING 3022.
+- Pre-proxy last-known gate: lastknown_fresh3 PASS vs EXP3070-travcut (live session).
+- Host jobs: start protocol (planned start 12:58:00Z, the GPU line stops 12:55:00Z); hostsuites5 32b77e25 with HS_ROOT = this chain's pid, three consecutive NONE right before the kit; hostsuitewatch5 report-only. chainlint PASS before arming.
+- Watchers: diskgate2, diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3071.sh sha256 fa56394bd9b61ab4 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f6b3a913f.
