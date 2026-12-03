@@ -9128,3 +9128,31 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   loads back to back, test before wait) with A's wait 0 moved up (ATOMIC CONTRACT); M1 one falsifier arm;
   optional part R3MJ prices the join. Blobs built on 6eedf789; kit not sealed yet.
 - Standing switch to l1prod waits for K48R3M and H1WW (EXP3072 running, then cold boot EXP3073).
+
+## UPDATE 2026-12-03T16:48Z (architect): K48R3M confirmed, H1WW, L1 keep rule, environment stops
+
+- EXP3075 K48R3M part R3M: SM CONFIRMED. Saving 0.0860 ms CI [0.0846, 0.0873] of the
+  0.095 bound for segment M+T (SM 0.6465 / SMR 0.6455 vs off 0.7323 / 0.7312).
+  M1 (reorder alone) 0.0031: KEPT, so the hypothesis "a wait is not exec-masked" stands
+  and issue order alone is not the lever. SM - M1 0.0829. Controls PASS (oK1 dev 0.0003,
+  aK1 dev 0.0005, r 0.0022). GPU job 10.62 vs 10.70 ms/frame. Part R3MJ not run (join is
+  not the owner). NEXT CAUSAL TARGET: compiler emits the m208 form for node-row loads
+  (one slot, one wait, loads back to back, type test before the wait) as a general pass
+  change with an on-list over the 82 GM compute kernels; then the same pattern in the
+  traversal loop (R3).
+- EXP3074 (first K48R3M run): ENVIRONMENT stop before any timing arm (Defender
+  intelligence update, MoUsoCoreWorker not quiet). No verdict. EXP3075 start was held
+  once more by Store/AppX servicing; no guest setting was changed.
+- EXP3072 H1WW: FAIL (NO_HELLO_OR_HANDOFF; ASC wake sent, no pop in window). H1 rejected
+  as sufficient. Warm restart needs a new hypothesis; cold recovery clean.
+- Shared-load CSE (L1): on-list over 82 kernels = 36 changed; thread-bucket loss only in
+  de951f8f (832 -> 768), one more wait in fc87b286. r2 = compiler keep rule (keep L1 only
+  if threads >= off and waits <= off), commits 0d100cf5c and ae6a27926 on
+  gpu/switches-cse, candidate package 30.0.3033.0. FIXED RULE for standing: KEEP needs
+  gain >= 0.05 ms/frame GPU job AND launch wall cost <= 0.5 s; otherwise DROP
+  (diagnostic switch only). Not measured yet.
+- Standing switch to m1n1 23e826a5 (HV_DEEP_WFI) + Mu 170a91b4: conditions met after
+  EXP3076 (TRAVCUT2 pos 3); proof boot follows under its own EXP id.
+- Housekeeping 2026-12-03 (owner word): removed duplicate UMD/OpenGL DLL copies and
+  unreferenced compressed logs of EXP19xx-24xx; lists in
+  .local/experiments/DELETED-old-*-20261203.txt.
