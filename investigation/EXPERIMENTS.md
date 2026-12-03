@@ -94971,3 +94971,16 @@ L1PROD STANDING SWITCH APPLIED 2026-12-03T17:49:22Z (refs L1PROD PROMOTION RULED
 - STANDING.json sha256 b090818a -> 038ad26d. Backups: STANDING.json.pre-l1prod-20261203T174920Z.bak and AGX-LAST-KNOWN.json.pre-l1prod-switch-20261203T174920Z.bak. Recovery m1n1 = previous_standing_m1n1 9bddd9aa.
 - The switch counts as standing only after the EXP3077 proof boot PASS.
 - CORRECTION 2026-12-03T17:55:09Z to the L1PROD STANDING SWITCH APPLIED note: the SWITCH_START quote is not verbatim. The log names the absolute STANDING.json path, shortened here to .local/experiments/STANDING.json for redaction. All other fields are as logged. Found by the new quotecheck.py (every quoted string must occur in the evidence).
+
+EXP3077 HARDWARE BEFORE 2026-12-03T18:05:29Z:
+Proof boot EXP3077 for the l1prod standing switch (architect ruling 2026-12-03: promotion ruled, applied after K48R3M, H1WW and TRAVCUT2 pos 3; this boot is the proof). Single purpose: show that the new standing pair (m1n1 m1n1-idle-l1prod.macho 23e826a5 + Mu IRQ01 170a91b4 + STANDING 30.0.3022.0), as written into STANDING.json by standing-switch-l1prod.sh 26973238 (architect-approved), boots cold and passes guard ACCEPT + displayed-frames guard + PERF gate.
+WHY THIS HYPOTHESIS: (1) EXP3065 (l1prod, L1P_CRIT PASS, PSTR 6.84 W, soak 1800 s clean) and EXP3066 (DISPLAYED_VERDICT PASS, PERF_GATE PASS) ran the same image on a temp pair; (2) the switch changes only the STANDING.json record (standing_pair.m1n1 and valid_on_pairs), so the guard path on the new record is the one thing not yet exercised; (3) the next kits (SWX, L1CSE2 re-pinned) need a proven standing pair.
+One variable vs EXP3066: the STANDING.json record (switched pair) instead of a runner temp pair; image, Mu, package, runner form unchanged.
+Runner: l1guard2.sh (l1guard e9f4e85a + the end stop-check 25 s wait, EXP3066 defect fix) + l1stops_prod.py 2b7d7923 via run3077.sh; same knobs as EXP3066 (L1_SOAK_S=0). Chain refuses unless STANDING.json names 23e826a5+170a91b4.
+Gate: DEEPWFI armed retention=1 selfcheck=0. Measured: kmd-receipts pre-p1 -> PERF p1 -> post-p1 -> same for p2; stops after each arm and at the end (deep sums cpu4-7 advancing, GSIV 887, TDR 0, no HV fault/bugcheck).
+PASS: launch guard AGX_GUARD ACCEPT (standing, pre and post) on the new pair; DISPLAYED_VERDICT PASS (agx_displayed_frames.py --ref 47.58); PERF_GATE PASS on p1 and p2; 0 TDR / bugcheck / watchdog. Then a CHANGES.csv row for the switch.
+Start protocol: architect-confirmed time; three hostsuites5 NONE + guest MoUsoCoreWorker=0; lastknown_fresh3 vs EXP3076-travcut (live).
+Standing items: Wi-Fi not connected (no saved profile; owner action pending). Power: host-Mac port + hub charging input.
+Recovery: ordered end; on hang HV watchdog -> proxy -> recover.sh (dump first) on 9bddd9aa (previous_standing_m1n1); on a FAIL the switch is reverted from its .bak on the architect's word.
+Evidence .local/experiments/EXP3077-lev-l1proof/.
+- Launcher launch-kbd3077.sh sha256 d581dcf873ede1b4 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 0cb6e6b50.
