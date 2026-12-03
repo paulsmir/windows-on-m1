@@ -93727,3 +93727,67 @@ EXP3063 CORRECTION 2026-12-03T04:43:39Z (refs EXP3063 ACTUAL; architect ruling 2
 6. No rerun of boot B. The next cut series lies inside region 3 only; the GPU line prepares it.
 7. The queue is unchanged: C2PE next, by the start protocol.
 8. Seals verified by the architect at 04:43Z: AGX-FOLD3 (bff97ed7..., 8/8) and AGX-SPX (b697d3ac..., 8/8).
+
+EXP3064 HARDWARE BEFORE 2026-12-03T05:41:46Z:
+C2PE - C2P presentation ETW pair (architect order 2026-11-28 after EXP3037; preregistration, written before any run). Measurement only:
+no promotion decision is made inside this kit.
+
+WHAT: AppleAgx 30.0.3018.0 (AGX-C2P-2b8853a91-signed, SHA256SUMS c725150d..., the EXP3037 package, unchanged) over accepted 2883.
+Traced GM HD PERF off1 on1 off2 on2 (off = APPLE_AGX_D3D12_INGRESS_PROBE=2: C2 off with ingress-exec receipts; on = 3: C2 on).
+Each arm has an 8 s ETW window 30 s into the steady scene. Providers by GUID, level 5, all keywords, QPC clock:
+- DxgKrnl {802EC45A-1E99-4B83-9920-87C98277BA9D}: Present / Blit / Flip, PresentHistory with the presentation model (composed copy /
+  composed flip / independent flip / overlay), MPO flips, VSyncDPC, monitored-fence signal and wait, DMA packets;
+- DXGI {CA11C036-0102-4A2D-A6AD-F03CFED5D3C9}: Present_Start / Present_Stop (flags incl. DO_NOT_WAIT, sync interval, result incl.
+  WAS_STILL_DRAWING), swap-chain creation (swap effect, buffer count, flags, maximum frame latency);
+- Dwm-Core {9E9BBA3C-2E38-40CB-99F4-9E8281425164}: composition frames and the present token each consumed.
+The UMD receipts (execute, present, present-path, c2-defer, c2-replay, ingress-exec) and the KMD receipts before / after every arm
+(incl. the MPO commit receipts) are kept as in EXP3037.
+
+WHY THIS HYPOTHESIS:
+1. EXP3037: one Execute per GM frame in both arms (55.7 / 54.9 per s = GM fps). Present DDIs reaching the UMD: 47.7 off, 29.7 on. Our
+   queue dropped nothing (C2P_FINAL dropped 0). So the loss is above the UMD: 14 % (off) and 46 % (on) of rendered frames are never
+   presented (C2P-PRESENT-RECONCILIATION.md).
+2. Presents are Blt | AllowTearing | AllowFlexibleRefresh at interval 0, so back-buffer release is paced by DWM composition. C2 holds
+   about 0.7 of Executes for 1-2 refresh periods on that release wait.
+3. Source (read 2026-11-28): the D3D11 UMD (DWM's device) answers CheckDirectFlipSupport FALSE (mesa/d3d11/agx_wddm2_ddi.cpp:679-684).
+   The KMD advertises FlipOnVSyncMmIo, FlipIndependent and SupportDirectFlip, and a 2-plane MPO only when the m1n1 scanout broker
+   negotiates it. It advertises no immediate-flip cap (lifecycle.c:1337-1371). Every flip latches at a DCP swap_complete.
+   A windowed GM present can therefore leave composition only through the overlay plane.
+
+QUESTIONS THE CAPTURE ANSWERS (offline join, C2P-PRESENT-RECONCILIATION.md):
+- Per arm: frames rendered / s, DXGI presents called / s, WAS_STILL_DRAWING / s (or presents never called), Present DDIs / s,
+  presents displayed (consumed by a DWM frame or flipped on a plane) / s, superseded / s, displayed-interval median / p10 / p90.
+- The presentation model dxgkrnl chose for each present, and whether any present was promoted (overlay plane / independent flip).
+  Compare with the presents whose OptimizeForComposition = 0.
+- C2 only: for every deferral, the defer -> ingress-fence signal -> replay times (wake latency), and which component signals the fence
+  (DWM composition / VSync, or our KMD's present completion).
+
+MARGIN (architect-approved 2026-11-28): C2 may become the default only if displayed fps on >= off x 0.98 AND displayed-interval
+spread on <= off + max(2 ms, 2 x |off1 - off2|). Otherwise the difference must be shown to be the contract's behaviour: the ingress
+fence is signalled by dxgkrnl / DWM at composition, and our replay follows it within 1 ms. Otherwise it is a prototype defect to fix.
+
+SIZES: per arm etl <= 45 MB, csv <= 140 MB, manifests about 1 MB. Basis: EXP2996-dx DxgKrnl alone, 8 s, gave etl 32.5 MB and csv
+103 MB; DXGI + Dwm-Core are estimated at +10-30 %. Four arms: <= about 750 MB on pwdev. Guest C:: at most one arm's files at a time;
+they are deleted after the hash-verified fetch, and the window refuses below 2048 MB free. Mac: tools/diskgate2.sh before every arm
+(pwdev is a sparsebundle: inside-image free >= 8192 MiB AND SSD free >= worst-case band growth + 1024 MiB AND sysdata >= 2048 MiB;
+stop otherwise; df avail of /Volumes/pwdev is the SSD's free space and is not used). The tracerpt conversion and the fetch run after GravityMark exits, so they do not load the measured run.
+STOP: as KIT-C2P (validity, Code 43/31, reset / TDR / bugcheck, suite FAIL), plus the diskgate2 disk gate. An ETW window that fails is
+recorded (C2PE_CAPTURE INCOMPLETE) and does not stop the other arms.
+RECOVERY: rollback to 30.0.2883.0 (c84r-boot.sh does it at the end).
+KIT: .local/experiments/KIT-C2PE-2b8853a91 (from KIT-C2P-2b8853a91; step 7 replaced; etw/dxg-pres.ps1 and etw/dxg-pres-window.sh,
+hashes pinned in c84r-steps.sh; c2p_verdict.py parses the GravityMark result line). Self-test: SELFTEST_PASS (verdict on the real
+score line, import closure 21, stubbed dry run entering every step with all four arms reached and the stubbed ETW reported
+INCOMPLETE without network access, foreign names).
+
+BENCH ADDENDUM (before the run, 2026-12-03):
+- Kit KIT-C2PE-2b8853a91, re-admitted unchanged 2026-12-02: SHA256SUMS bed50a6b (59/59 OK), kitargscan hits=0. Package AGX-C2P-2b8853a91-signed 30.0.3018.0, SHA256SUMS c725150d.
+- Offline selftest SELFTEST_PASS required. The real AGX-LAST-KNOWN.json sha256 is recorded before and after; result in the EXP3064 ACTUAL.
+- Base 2883 by design (architect 2026-12-03, option 1: keeps the comparison with EXP3037; no reseal). The guest enters on standing 3022 (EXP3063 rolled back to 3022) through the kit's DEVIATION path, and ends on 2883. restage3022 follows before any other boot, then guard ACCEPT (3022), then the l1prod promotion boot. The C2PE result reads on 3018/2883 only; the architect rules separately on transfer to 3022.
+- Run: CAND_DIR=<package> c84r-boot.sh 3064 3063 EXP3063-k48cut <this body>.
+- Pre-proxy last-known gate: lastknown_fresh3.py 1e75941b must PASS against EXP3063-k48cut (live session).
+- Host jobs: start protocol. The planned start of 05:40:00Z was confirmed by the architect, with the GPU line held off from 05:25Z. hostsuites2 three consecutive NONE samples before the kit; hostsuitewatch2 (report-only, every 15 s) from chain start, and any arm with a non-NONE sample is marked in the ACTUAL.
+- Watchers: diskgate2, diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc. On an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run.
+- Standing items: Wi-Fi not up: no profile (owner action pending).
+- Launcher launch-kbd3064.sh sha256 4fd1ff0a3abe52aa (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 911d89b2c.
