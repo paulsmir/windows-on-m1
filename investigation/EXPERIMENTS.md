@@ -93890,3 +93890,12 @@ EXP3066 ACTUAL 2026-12-03T09:45:25Z (refs EXP3066 HARDWARE BEFORE; displayed-fra
   - Read-only TDRCOUNT tdr4101=0 bugcheck1001=0 (boot 08:55:24Z); full.log bugcheck 0, clock watchdog 0.
   - The fail path skipped the runner's TDR line and stdend: the guest was left up on l1prod + 3022. STANDING.json was restored by the runner trap. hostsuitewatch4: 190 samples, nonnone=0.
 - Verdict: guard PASS (DISPLAYED_VERDICT PASS + PERF_GATE PASS; no TDR, bugcheck or HV fault). The runner FAIL is an instrument defect in the bench runner, recorded verbatim. Promotion ruling is the architect's.
+
+EXP3066 CORRECTION 2026-12-03T09:45:53Z (refs EXP3066 ACTUAL; architect ruling 2026-12-03):
+- The printed "LEVRUN_3066_FAIL L1P STOP (... deep_flat=['4','5','6','7'] idle_rows=2328 ...)" rc=1 is a RUNNER DEFECT: the end stop check ran 7 s after the previous one, while IDLE rows print every 10 s. The evidence is the read-only recheck 15 s later, "L1P_STOPS_OK ... deep_flat=[] idle_rows=2368". l1guard must be fixed under a new name before any reuse.
+- QUIET_FLOOR_NOT_MET (3400-3583 MB) is recorded as a deviation. The PERF arms are accepted, since both PERF gates and the displayed-frames guard pass.
+
+L1PROD PROMOTION RULED 2026-12-03T09:45:53Z (architect): the standing profile becomes m1n1 l1prod sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu IRQ01 170a91b4 + STANDING 30.0.3022.0.
+- Evidence: EXP3060 arm B (KEEP); EXP3065 L1P_CRIT PASS (PSTR 6.84 W, soak 1800 s clean, FULL 8770); EXP3066 DISPLAYED_VERDICT PASS (47.45 / 47.38 vs 47.58) and PERF_GATE PASS +0.80 %.
+- Not measured, recorded as such: PCPU off-time on the production image.
+- "promotion ruled 2026-12-03T09:45:53Z, applied after series K48R3 and TRAVCUT": STANDING.json and the accepted-3022 valid_on_pairs switch to 23e826a5+170a91b4 only after the K48R3 (R3C + R3E) and TRAVCUT series. Those kits pin 9bddd9aa (k48-boot.sh lines 26/93) and run like-for-like with EXP3062/3063. The switch goes through the guard's registered path, never a hand edit. Until then STANDING.json still names 9bddd9aa; that is not the ruling.
