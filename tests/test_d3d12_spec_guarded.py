@@ -6,8 +6,9 @@ The test fails if:
 - a hoisted load leaves its loop;
 - a chain of speculatable loads (the address of one from the other) is not hoisted;
 - the switch acts on anything but exactly "1" or "2";
-- the keep rule ("1") admits a result with a lower thread count or more batch-waits (k49 and k48 must compile unchanged)
-  or rejects the traversal's gain;
+- the keep rule ("1") admits a result with a lower thread count (k49 and k48 must compile unchanged), compares anything
+  but the raw wait count (every wait instruction; EXP3059 K48SW: a wait on an already-issued batch costs about a full
+  latency, so de951f8f, 85 -> 83 raw waits with batch-waits 50 -> 55, must be kept) or rejects the traversal's gain;
 - the measurement level ("2") stops reproducing k49's batched form at 832 threads.
 """
 import os
@@ -25,18 +26,8 @@ CAPS = (_EXPS / 'EXP1969-no-wait/evidence/shader-capture') if _EXPS else Path('/
 OPS = re.compile(r'^[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]+[ \t]+(\S+)', re.M)
 
 
-def batch_waits(ops):
-    n = bw = 0
-    prev = None
-    for o in ops:
-        if o == 'wait':
-            if prev != 'wait':
-                bw += n > 0
-                n = 0
-        elif o == 'load':
-            n += 1
-        prev = o
-    return bw
+def raw_waits(ops):
+    return ops.count('wait')
 
 
 class SpecGuarded(unittest.TestCase):
@@ -102,23 +93,29 @@ class SpecGuarded(unittest.TestCase):
     def real(self, level, h, rv):
         ops, hoisted, gprs, threads = self.run_fixture(level, [str(CAPS / f'{h}-s5-r0.bin'), '--production',
                                                                 f'--root-views={rv}', '--soft-fault-loads'])
-        return batch_waits(ops), hoisted, gprs, threads
+        return raw_waits(ops), hoisted, gprs, threads
 
     @unittest.skipUnless((CAPS / '6cf11e8ab1db88bf-s5-r0.bin').exists(), 'GravityMark captures not on this host')
     def test_keep_rule_holds_the_tier_and_measurement_level_does_not(self):
         k49 = '6cf11e8ab1db88bf'
-        self.assertEqual(self.real('0', k49, '1f,3'), (50, 0, 111, 896))
-        self.assertEqual(self.real('1', k49, '1f,3'), (50, 0, 111, 896), 'keep rule must reject the tier drop')
-        self.assertEqual(self.real('2', k49, '1f,3'), (40, 110, 127, 832), 'measurement level: Apple-tier batching')
+        self.assertEqual(self.real('0', k49, '1f,3'), (74, 0, 111, 896))
+        self.assertEqual(self.real('1', k49, '1f,3'), (74, 0, 111, 896), 'keep rule must reject the tier drop')
+        self.assertEqual(self.real('2', k49, '1f,3'), (60, 110, 127, 832), 'measurement level: Apple-tier batching')
         k48 = 'a8260e4297efffb3'
-        self.assertEqual(self.real('1', k48, '1f,3'), self.real('0', k48, '1f,3'), 'k48: more batch-waits and a lower tier')
-        worse = 'de951f8f520e6881'   # same tier with SPEC1, more batch-waits (50 -> 55)
-        self.assertEqual(self.real('2', worse, '1f,3')[3], self.real('0', worse, '1f,3')[3])
-        self.assertGreater(self.real('2', worse, '1f,3')[0], self.real('0', worse, '1f,3')[0])
-        self.assertEqual(self.real('1', worse, '1f,3'), self.real('0', worse, '1f,3'), 'keep rule must reject more batch-waits')
+        self.assertEqual(self.real('0', k48, '1f,3'), (70, 0, 127, 832))
+        self.assertEqual(self.real('1', k48, '1f,3'), (70, 0, 127, 832), 'k48: lower tier with SPEC1 (768)')
+        fewer = 'de951f8f520e6881'   # same tier, raw waits 85 -> 83 while batch-waits rise 50 -> 55
+        self.assertEqual(self.real('0', fewer, '1f,3'), (85, 0, 127, 832))
+        self.assertEqual(self.real('1', fewer, '1f,3'), (83, 79, 127, 832), 'keep rule compares raw waits, not batch-waits')
         trav = '97ae4b027aa43c6c'
-        self.assertEqual(self.real('0', trav, '7f,3'), (32, 0, 79, 1024))
-        self.assertEqual(self.real('1', trav, '7f,3'), (28, 35, 95, 1024), 'keep rule must keep a tier-neutral gain')
+        self.assertEqual(self.real('0', trav, '7f,3'), (54, 0, 79, 1024))
+        self.assertEqual(self.real('1', trav, '7f,3'), (48, 35, 95, 1024), 'keep rule must keep a tier-neutral gain')
+
+    def test_keep_rule_source_counts_every_wait(self):
+        src = (ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py').read_text()
+        self.assertIn('bw0 = agx_win32_raw_waits(out), bw1 = agx_win32_raw_waits(&spec);', src)
+        self.assertIn('if ((code[i] & 0x7f) == 0x38 && l == 2) /* wait */\n         ++waits;', src)
+        self.assertNotIn('agx_win32_batch_waits', src)
 
 
 if __name__ == '__main__':
