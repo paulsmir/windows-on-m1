@@ -94079,3 +94079,101 @@ EXP3068 ACTUAL 2026-12-03T11:27:28Z (refs EXP3068 HARDWARE BEFORE; K48R3 part R3
 - Verdict: VALID; SEGMENT M OWNS.
 
 EXP3069 NOTE 2026-12-03T11:27:28Z: reserved for K48R3 R3E and never launched on hardware. The architect deferred R3E at 11:2xZ (its edits target A/J, bounded by R3C at 0.028 ms; no M arm). chain3069 was stopped by exact PID at 11:24:24Z while waiting for its 11:36:15Z samples: no kit launch, no BEFORE row, no guest action. TRAVCUT part 1 takes EXP3070.
+
+EXP3070 HARDWARE BEFORE 2026-12-03T11:46:44Z:
+KIT-TRAVCUT-d0b73d0a1: where the traversal's ~0.23 ms unassigned gap accrues, per in-frame position, by
+timing prefixes of the same kernel on both sides with the POS knob. Candidate 30.0.3027.0 (AGX-POSK-d0b73d0a1-signed,
+SHA256SUMS 60c8dca6042d5b26c316d3a5b48025655784137ec83ca35fb440d82e16dd8f4a; diagnostic SHADER_REPLACE build + POS knob) over
+STANDING 30.0.3022.0; rollback 30.0.3022.0. Two boots: TRAVCUT_POS=2 (boot A) then TRAVCUT_POS=3 (boot B).
+
+HYPOTHESIS
+The unassigned ~0.23 ms of the traversal's D_frame 0.3185 (EXP3048) accrues in one of its three barrier-delimited regions.
+Cutting the kernel right after barrier 1 (C1) and right after barrier 2 (C2) on both sides, at one in-frame position at a time,
+gives D_R1 = D_C1, D_R2 = D_C2 - D_C1, D_R3 = D_full - D_C2 per position.
+
+WHY THIS HYPOTHESIS:
+1. Four form and exposure tests left about 0.23 ms of 0.3185 unassigned (LOAD-CHAIN-MODEL.md tally: in-loop load forms < 0.05,
+   stores 0.022, region-1 waits 0.014 (EXP3058 MTW1 EXCLUDED)); further forms cannot localize it.
+2. Pos 2 and pos 3 carry 0.2959 of the 0.3185 (EXP3048 D 0.2052 / 0.0907) and each position's input is real every frame
+   (pos 0 re-seeded each frame, EXP3034 / EXP3051; pos k+1 consumes pos k), so a cut at pos p leaves positions < p intact.
+3. Both binaries have exactly two threadgroup barriers in main at the same structural points (m183 0x912 / 0xbfc, ours 0xb1a /
+   0xf50; build_trav_cuts.py, depth 0 at both), so C1 / C2 correspond and a stop after a barrier cannot skip a barrier another
+   lane waits on.
+
+INSTRUMENT
+- POS knob: APPLE_AGX_D3D12_SHADER_REPLACE_POS=<p>/5 with APPLE_AGX_D3D12_SHADER_REPLACE=97ae4b027aa43c6c:<blob>: our compile
+  everywhere except the launches at in-frame index = p mod 5 (index since the last Present DDI call).
+- Blobs (sha256, loader receipt):
+  m183 full  trav-m183.agxr = traversal-transplant.agxr, EXP3048's on blob:
+             f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831  00001ce0 a37fc72b
+  m183 C1    5b8f8a7d478480b6e23a95bdef0ad611ce6830804afea569c8163c590e36623c  00001ce6 c5e9e39c
+  m183 C2    4702ec650de39f48521728cb9b3191e6cb034b1ed2d9d5b1dfbda1cbaa28443f  00001ce6 441d19c0
+  ours rel.  81f205ae2bc1de9171a70577f6bd767616278dae8bfe8c5ecb156218d2dd04e0  000021da 978cdff4 (= guest compile: verify EQUAL)
+  ours C1    d3e613e6271fce5bc652e5c37b3690658934a37826bdf7d1db12c8314b64a578  000021e0 23cd8553
+  ours C2    d3e8c8023d5aae0a554e42bf3376368fcf7c2d57c2746c21357664e813a85294  000021e0 ef6df827
+- Arm validity (architect 2026-12-03), from the arm's own measure-d3d12-replace-pos receipts {tag, present_seq, index, pos,
+  period, count}: every receipt has pos = p, period = 5 and index mod 5 = p; and in >= 99 % of the frames inside the PERF window
+  whose traversal launch count is a multiple of 5, the frame (present_seq) holds exactly count/5 receipts. Otherwise the arm is
+  INVALID (not a timing). Plus the loader receipts = the arm blob's fingerprint (armcheck) and the setup receipt bit 64 with
+  pos/period nibbles (p, 5).
+- Control (architect 2026-12-03): blob = m183 full at POS p. D_full(p) = median(ours off, pos p) - median(m183 full @POS p, pos p)
+  must reproduce EXP3048's D_p (pos 2 0.2052, pos 3 0.0907) within r_p, else the knob is not trusted (KNOB_UNTRUSTED: no cut
+  reading). This control also tests the unverified premise that a frame's command-list replay precedes its Present DDI call
+  (the knob's in-frame index): if it did not, the shadow would land on another position and D_full(p) would miss.
+- Relocation check: |median(ours relocated @POS p, pos p) - median(ours off, pos p)| <= r_p, else INSTRUMENT_FAIL.
+- r_p (registered rule, numbers computed from EXP3048's existing logs before this kit's data): r_p = max(2 x half-width of
+  EXP3048's D_p CI, |median(off1, p) - median(off2, p)|, |median(on1, p) - median(on2, p)|). From the printed CIs alone:
+  pos 2 half-width 0.0038, pos 3 0.0008. Drift terms (2026-12-03, EXP3048 gate logs toff1b / toff2 / ton1 / ton2 through
+  travcut_summary.load_times, int tag): pos 2 off 1.08058 / 1.08098 (0.0004), on 0.87583 / 0.87513 (0.0007); pos 3 off
+  0.29925 / 0.30004 (0.0008), on 0.20888 / 0.20875 (0.0001). Hence r_2 = 0.0075, r_3 = 0.0015 (rp.json; the boot refuses
+  step 7 without it).
+- Control r (architect 2026-12-03, after the EXP3063 K0 rule defect): the control and relocation checks use
+  rc = max(r_p, 2 x |median(off1, p) - median(off2, p)|) of this boot, never a tolerance below twice the measured base drift.
+- Tag type (EXP3062 KIT-K48CUT r2 defect, found here before sealing): travcut_summary passes the split tag as an integer;
+  the selftest runs the real EXP3048 toff2 log through it (pos 2 n 2972, median 1.08098).
+
+ARMS (each PERF arm ~3.5 min; cold gate before each; Defender read before/after; armguard as KIT-K48CUT)
+- Boot A (p = 2):
+  1. survival: m183 C1 @POS 2, GravityMark FAST (55 s): later positions and the downstream draws read stale data; a TDR /
+     reset / device removal / GM error stops the kit (ordered end, rollback).
+  2. the ours-relocated output gate at launch position 2 (nth 603, trav profile): PASS_EXACT / PASS_SORTED, else INSTRUMENT_FAIL
+     (stop before any timing arm);
+  3. off1, aF, oR, aC1 oC1, oC2 aC2, off2 (order alternates side by cut).
+- Boot B (p = 3): the gate at position 3 (nth 604), then off1, aF, oR, oC1 aC1, aC2 oC2, off2.
+- Every timing arm: the EXP3048 traversal knobs (SPLIT_TAGS / SPLIT_AFTER / LAUNCH_DUMP 7aa43c6c, TRAV_OBSERVE=1, GATE_PROFILE=trav)
+  plus POS p/5; off arms name the all-zero SHADER_REPLACE with an absent file (the 3017 loader reads the knobs only with
+  SHADER_REPLACE set), so off and blob arms differ only in the SHADER_REPLACE line (knob parity check before the first arm).
+- Time: about 8 PERF arms (+ gate, + survival in A) of ~3.5 min per boot.
+  (off = the package without a blob: no replace; aF = m183 full; oR = ours relocated; aCk / oCk = the cuts.)
+
+READING RULE (travcut_summary.py; registered before data)
+Per position p, within the boot:
+- validity: each arm >= 500 jobs at pos p; every bootstrap CI <= 0.02 ms wide; off drift (off1 vs off2 at pos p) <= r_p; every
+  blob arm VALID by the replace-pos rule; else INVALID.
+- control and relocation as above (order: KNOB_UNTRUSTED, INSTRUMENT_FAIL, then the shape).
+- D_R1 = D_C1, D_R2 = D_C2 - D_C1, D_R3 = D_full - D_C2 (each with a bootstrap CI); shares s_k = D_Rk / D_full.
+- Shape per position: REGION k OWNS if s_k >= 0.6 and the lower CI bound of D_Rk >= 0.3 D_full (R1: D_C1's own bound; R2 / R3:
+  conservative difference of the bounds); SPLIT if no region owns, naming every region with s_k >= 0.25, largest first; NONE if
+  all three |D_Rk| < 2 r_p (cannot happen when the control holds; reported for completeness).
+- Next step registered per outcome: R1 owns -> region 1 on both sides (entry loads, the scalarized shared stores, SIMD-group
+  ops); R2 owns -> the region between the barriers (shared re-reads and their waits); R3 owns -> the loop (per-trip body, the
+  28 vs 16 waits per trip, the 10 stores / atomics); SPLIT -> the two largest regions, one at a time.
+
+FAILURE CRITERIA / STOPS
+GPU reset / TDR / bugcheck / device removal / GM error in any arm; armcheck mismatch; Defender change in both runs of an arm;
+TempMax >= 94; lost guest. KNOB_UNTRUSTED and INSTRUMENT_FAIL end the reading (no shape), not the boot.
+
+RECOVERY
+Ordered end of each boot removes the candidate and restages 30.0.3022.0; the standing boot after it binds 3022. Hang: bench
+watchdog + recover.sh, evidence first, then remove the exact candidate. GPU-hidden image = emergency rollback.
+
+BENCH ADDENDUM (TRAVCUT part 1, TRAVCUT_POS=2, before the run, 2026-12-03):
+- Kit KIT-TRAVCUT-d0b73d0a1: SHA256SUMS 9fdb3f69 (73/73 OK; seal verified by the architect), BEFORE-TRAVCUT d5f317b1. Package AGX-POSK-d0b73d0a1-signed 30.0.3027.0, SHA256SUMS 60c8dca6 (8/8 OK). Kit selftest SELFTEST_PASS required before the run (result in the EXP3070 ACTUAL); its real-log step reads EXP3048 toff2 (gzip-compressed losslessly 2026-12-02; the kit's open_log reads .gz).
+- Order (architect 2026-12-03): R3E deferred (no M arm; R3C bounds A1+A2+J at 0.028 ms; the gap owner is M); TRAVCUT part 1 next. EXP3069 was reserved for R3E and never launched hardware (its chain was stopped by PID while waiting; no BEFORE row, no guest action); TRAVCUT takes EXP3070.
+- Run: TRAVCUT_POS=2 CAND_DIR=<package> k48-boot.sh 3070 3068 EXP3068-k48r3 <this body>, on the EXP3068 guest after its rollback; the kit boots 9bddd9aa + 170a91b4 (pin ruling option 1, like-for-like with EXP3048/3062/3063).
+- Pre-proxy last-known gate: lastknown_fresh3 PASS vs EXP3068-k48r3 (live session).
+- Host jobs: start protocol; hostsuites5 32b77e25 with HS_ROOT = this chain's pid (the running kit is not counted; EXP3068 lesson) three consecutive NONE right before the kit; hostsuitewatch5 report-only.
+- Watchers: diskgate2, diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check; chainlint PASS before arming.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not up: no profile (owner action pending).
+- Launcher launch-kbd3070.sh sha256 3b84ac79190942c2 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 972c5e3e4.
