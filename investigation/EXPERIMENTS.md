@@ -94592,3 +94592,18 @@ BENCH ADDENDUM (K48R3M part R3M, before the run, 2026-12-03):
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - 14:44:47Z HOLD before this launch (recorded per the architect): "CHAIN3074_HOLD host jobs seen in the three samples". All three samples flagged pid 38663 KIT_CWD (cwd KIT-TRAVCUT2): the bench's own arming wrapper (bash -c waiting for the selftest, then running chain3074), which inherited the session cwd of the TRAVCUT2 selftest. A bench self-hit; no kit launch, no guest action, no measurement affected. Re-armed with the wrapper cwd /tmp and HS_ROOT = the wrapper pid; NEXT START 15:00:00Z confirmed by the architect (samples 14:59:15Z, GPU line stop 14:57:00Z).
 - Launcher launch-kbd3074.sh sha256 95677863ac935a04 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5fb3b2c8b.
+
+EXP3074 ACTUAL 2026-12-03T15:21:33Z (refs EXP3074 HARDWARE BEFORE; KIT-K48R3M-8729d2a8e 80c3e64a, part R3M, package 30.0.3016.0; chain3074.sh; evidence .local/experiments/EXP3074-k48r3):
+- Selftest 14:28-14:37:31Z: SELFTEST_PASS, LAST_KNOWN_UNCHANGED OK.
+- First arm: HOLD at 14:44:47Z. It was a bench self-hit (the arming wrapper inherited a kit cwd; recorded in the BEFORE). Re-armed from /tmp with HS_ROOT = the wrapper pid. hostsuites5 NONE at 14:59:16Z, 14:59:32Z and 14:59:47Z. KIT_LAUNCH_ACTUAL 15:00:00Z (planned 15:00:00Z).
+- validity, qgate, settle, suite (119/0) and perfgate ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0.
+- Gate arm kgoF: GM_RESULT VALID fps_frames 55.196; K48_GATE oF items ours 50488 = transplant 50488, no float word differs. These gate facts are kept.
+- ENVIRONMENT STOP (architect ruling):
+  - A Defender security-intelligence update was installed at 15:12:32Z, inside p2.
+  - The WU orchestrator MoUsoCoreWorker.exe then stayed up, and the gate arm kgSM did not start: "GM_RESULT gm3074kgSM NOT_STARTED available=4313MB (gate 3500) not_quiet=[1 MoUsoCoreWorker.exe] after 120 s" -> "KIT_STOP K48CUT arm kgSM: GravityMark end state []" -> KIT_STEPS_STOPPED.
+  - MoUsoCoreWorker was still up at 15:20:23Z (pid 2556).
+- Health: resets 0, TDR 0, bugcheck 0, device_removed 0; GPU_RESET none; pool clean; STOP_WER WER_REPORTS 2, STOPS 0.
+- DEFJUDGE: p1 OK; p2 INVALID (install_in_arm); kgoF INVALID (poll_change 1.463.584.0 -> 1.463.586.0).
+- Rollback: GUARD_END ACCEPT (3022); BASE_RESTAGED 3022 (Problem 28); guest left up. DISK_END ssd 46880 / inside 86641 MiB OK.
+- hostsuitewatch5: 30 hits, all 14:37:40-14:47:01Z (the first-arm self-hit and one GPU-line unittest in its gap); none after the samples. CHAIN3074_END rc=9 at 15:20:16Z.
+- Verdict: timing part NOT_RUN (inconclusive). Retry as EXP3075 at 15:40:00Z, with guest MoUsoCoreWorker absence as a hard precondition at the three samples. No Defender or WU setting on the guest was touched; the architect asks the owner about a pre-run signature update.
