@@ -42,7 +42,11 @@ pending hardware timing.
 L1: APPLE_AGX_SHARED_LOAD_CSE=1 lets a compute load_shared take the value of
 an earlier load_shared of the same bytes when the earlier dominates it and no
 barrier and no workgroup-memory write that may overlap can intervene
-(agx_win32_shared_load_cse). Default off pending hardware timing.
+(agx_win32_shared_load_cse). Default off pending hardware timing. r2: "1" adds a
+keep rule (the L1 result is used only if it holds the thread count and adds no
+raw wait against the same kernel compiled without L1, SPEC1 nested inside), "2"
+keeps any L1 result (measurement only); APPLE_AGX_SHARED_LOAD_CSE_TAGS limits L1
+to the named kernels (agx_win32_l1_begin tags each compute compile).
 
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
@@ -1572,15 +1576,86 @@ SHARED_LOAD_CSE = r'''/* L1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_
  *  4 the shader has no call and no deref access to workgroup memory.
  * Without a barrier between L1 and L2 no other invocation's write is ordered
  * before L2, so L2 may observe the same value as L1; every barrier kills. */
-static bool
-agx_win32_shared_load_cse_enabled(void)
+/* L1 r2 (SHARED-LOAD-CSE-L1-R2.md): APPLE_AGX_SHARED_LOAD_CSE = exactly "1" (keep
+ * rule: the L1 result is kept only when it replaced a load, holds the thread
+ * count and does not add a raw wait against the same kernel compiled without
+ * L1 under the same other switches) or exactly "2" (measurement only: any L1
+ * result is kept); anything else is off. APPLE_AGX_SHARED_LOAD_CSE_TAGS =
+ * hex[,hex...] (up to 16 low-half shader hashes, the cs_tag of
+ * measure-d3d12-dispatch) limits L1 to those kernels; a compile without a tag
+ * (agx_win32_l1_begin not called) then gets no L1 (fail closed). Read once per
+ * process. */
+static int
+agx_win32_shared_load_cse_level(void)
 {
-   static int enabled = -1;
-   if (enabled < 0) {
+   static int level = -1;
+   if (level < 0) {
       const char *env = getenv("APPLE_AGX_SHARED_LOAD_CSE");
-      enabled = env && env[0] == '1' && !env[1];
+      level = env && (env[0] == '1' || env[0] == '2') && !env[1] ? env[0] - '0' : 0;
    }
-   return enabled != 0;
+   return level;
+}
+
+static thread_local bool agx_win32_l1_active;   /* set only by the keep-rule wrapper */
+static thread_local unsigned agx_win32_l1_replaced;
+static thread_local uint32_t agx_win32_l1_tag;
+static thread_local int agx_win32_l1_tagged;
+/* {considered, level, replaced, kept, threads off, threads L1, raw waits off, raw waits L1, nest}; nest 1 = L1 outer of
+ * SPEC1 (both compiles under this process's SPEC1 state) */
+static thread_local uint32_t agx_win32_l1_receipt[9];
+
+static bool
+agx_win32_l1_tag_selected(void)
+{
+   static int parsed = 0;
+   static unsigned count;
+   static uint32_t tags[16];
+   if (!parsed) {
+      const char *env = getenv("APPLE_AGX_SHARED_LOAD_CSE_TAGS");
+      count = 0;
+      if (env && *env) {
+         const char *c = env;
+         while (*c && count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            tags[count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!count)
+            count = ~0u; /* set but unparsable: select nothing */
+      }
+      parsed = 1;
+   }
+   if (!count)
+      return true;
+   if (count == ~0u || !agx_win32_l1_tagged)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      if (tags[i] == agx_win32_l1_tag)
+         return true;
+   return false;
+}
+
+void agx_win32_l1_begin(uint32_t tag);
+int agx_win32_l1_end(uint32_t out[9]);
+
+void
+agx_win32_l1_begin(uint32_t tag)
+{
+   agx_win32_l1_tag = tag;
+   agx_win32_l1_tagged = 1;
+   memset(agx_win32_l1_receipt, 0, sizeof(agx_win32_l1_receipt));
+}
+
+/* 0: L1 not considered for the kernel compiled since agx_win32_l1_begin */
+int
+agx_win32_l1_end(uint32_t out[9])
+{
+   agx_win32_l1_tagged = 0;
+   memcpy(out, agx_win32_l1_receipt, sizeof(agx_win32_l1_receipt));
+   return agx_win32_l1_receipt[0] != 0;
 }
 
 /* rule 1; [*lo, *hi) = L2's bytes, the whole range when its offset is not constant */
@@ -1686,6 +1761,7 @@ agx_win32_lc_impl(nir_function_impl *impl)
          nir_instr_remove(i2);
          loads[k] = NULL;
          progress = true;
+         ++agx_win32_l1_replaced;
          break;
       }
    }
@@ -1696,7 +1772,7 @@ agx_win32_lc_impl(nir_function_impl *impl)
 static bool
 agx_win32_shared_load_cse(nir_shader *nir)
 {
-   if (nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_shared_load_cse_enabled())
+   if (nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_l1_active)
       return false;
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
@@ -1759,10 +1835,70 @@ agx_win32_raw_waits(const struct agx_shader_part *p)
 
 static void agx_win32_compile_shader_nir_inner(nir_shader *nir, struct agx_shader_key *key,
                                                struct agx_shader_part *out);
+static void agx_win32_compile_spec(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
+
+/* L1 r2 keep rule (SHARED-LOAD-CSE-L1-R2.md; nesting: L1 outer, SPEC1 inner, so
+ * both L1 compiles run under the same SPEC1 state and each is SPEC1's own kept
+ * result). The L1 compile runs first; when L1 replaced no load its NIR is the
+ * unchanged one and that compile is the off compile (one compile). Otherwise
+ * the clone is compiled without L1 and the L1 result is kept only if it holds
+ * the thread count and does not add a raw wait (level 1), or always (level 2,
+ * measurement only). */
+static thread_local int agx_win32_l1_depth;
 
 void
 agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                        struct agx_shader_part *out)
+{
+   const int level = agx_win32_shared_load_cse_level();
+   if (agx_win32_l1_depth || nir->info.stage != MESA_SHADER_COMPUTE || !level || !agx_win32_l1_tag_selected()) {
+      agx_win32_compile_spec(nir, key, out);
+      return;
+   }
+   nir_shader *clone = nir_shader_clone(NULL, nir);
+   ++agx_win32_l1_depth;
+   agx_win32_l1_active = true;
+   agx_win32_l1_replaced = 0;
+   agx_win32_compile_spec(nir, key, out);
+   agx_win32_l1_active = false;
+   const unsigned replaced = agx_win32_l1_replaced;
+   const unsigned w1 = agx_win32_raw_waits(out);
+   uint32_t *r = agx_win32_l1_receipt;
+   r[0] = 1;
+   r[1] = (uint32_t)level;
+   r[2] = replaced;
+   r[5] = out->info.stats.threads;
+   r[7] = w1;
+   r[8] = 1;
+   if (!replaced) {
+      /* nothing replaced: the result is the off compile */
+      r[3] = 0;
+      r[4] = r[5];
+      r[6] = r[7];
+      --agx_win32_l1_depth;
+      ralloc_free(clone);
+      return;
+   }
+   struct agx_shader_part off;
+   agx_win32_compile_spec(clone, key, &off);
+   --agx_win32_l1_depth;
+   const unsigned w0 = agx_win32_raw_waits(&off);
+   const bool keep = level == 2 || (out->info.stats.threads >= off.info.stats.threads && w1 != UINT32_MAX &&
+                                    w0 != UINT32_MAX && w1 <= w0);
+   r[3] = keep;
+   r[4] = off.info.stats.threads;
+   r[6] = w0;
+   if (keep) {
+      free(off.binary);
+   } else {
+      free(out->binary);
+      *out = off;
+   }
+   ralloc_free(clone);
+}
+
+static void
+agx_win32_compile_spec(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
 {
    if (agx_win32_spec_depth || nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_spec_guarded_enabled()) {
       agx_win32_compile_shader_nir_inner(nir, key, out);

@@ -468,6 +468,9 @@ static thread_local const ShaderStatsTag *t_stats_tag[MESA_SHADER_COMPUTE + 1];
  * mesa/scripts/native-asahi-latency-schedule.py) */
 extern "C" void agx_win32_diag_cut_begin(uint32_t tag);
 extern "C" int agx_win32_diag_cut_end(uint32_t out[4]);
+/* L1 r2 (SHARED-LOAD-CSE-L1-R2.md): the kernel's tag for APPLE_AGX_SHARED_LOAD_CSE_TAGS and the keep receipt */
+extern "C" void agx_win32_l1_begin(uint32_t tag);
+extern "C" int agx_win32_l1_end(uint32_t out[9]);
 static ShaderStatsTag shader_stats_tag(const UINT *tokens) {
   ShaderStatsTag tag = {};
   if (tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u) {
@@ -2595,12 +2598,21 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
      * half of this hash; the compiler reports where it cut it. Without the
      * variable nothing is compiled differently and no line is written. */
     agx_win32_diag_cut_begin(static_cast<uint32_t>(tag.Hash));
+    agx_win32_l1_begin(static_cast<uint32_t>(tag.Hash));
     compute->State = pipe->create_compute_state(pipe, &state);
     t5b_receipt(tokens, MESA_SHADER_COMPUTE, &compute->Bindings);
     uint32_t cut[4] = {};
     if (agx_win32_diag_cut_end(cut)) {
       const UINT v[6] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), cut[0], cut[1], cut[2], cut[3]};
       AdmissionUmdDiagnostic("measure-d3d12-diag-cut", S_OK, v, 6);
+    }
+    /* L1 r2: {hash hi, hash lo, level, replaced, kept, threads off, threads L1, raw waits off, raw waits L1, nest}
+     * (nest 1 = L1 outer of SPEC1); written only for a kernel L1 was considered for */
+    uint32_t l1[9] = {};
+    if (agx_win32_l1_end(l1)) {
+      const UINT v[10] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), l1[1], l1[2], l1[3],
+                          l1[4], l1[5], l1[6], l1[7], l1[8]};
+      AdmissionUmdDiagnostic("measure-d3d12-l1-keep", S_OK, v, 10);
     }
   }
   const HRESULT hr = compute->State && block[0] && block[1] && block[2] ? S_OK : E_OUTOFMEMORY;

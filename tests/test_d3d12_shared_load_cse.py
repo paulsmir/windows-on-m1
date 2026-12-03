@@ -14,7 +14,10 @@ change with both switches on, or if the real k48 / traversal / k49 compiles chan
 (local loads must drop and occupancy hold; the recorded instruction and register costs are pinned exactly).
 L1 r2 invariant (architect 2026-12-03, SHARED-LOAD-CSE-L1-R2.md): with the switch on, no GravityMark compute kernel
 compiles to fewer threads or more raw waits than the same kernel with it off (EXP3071: L1 as compiled cost +0.17 ms per
-frame; de951f8f fell from 832 to 768 threads and fc87b286 gained a wait).
+frame; de951f8f fell from 832 to 768 threads and fc87b286 gained a wait). The keep rule ("1") must give, per kernel,
+exactly the measurement-only L1 result ("2") when that holds threads and raw waits, else exactly the off binary; the
+L1KEEP receipt must say so; APPLE_AGX_SHARED_LOAD_CSE_TAGS must limit L1 to the named kernels and give an untagged compile
+no L1 (fail closed).
 """
 import json
 import os
@@ -86,15 +89,17 @@ class SharedLoadCse(unittest.TestCase):
             with self.subTest(mode=mode, why=why):
                 self.assertEqual(self.loads('0', mode), 2)
                 self.assertEqual(self.loads('1', mode), 1, why)
+                self.assertEqual(self.loads('2', mode), 1, why)
 
     def test_illegal_rereads_are_kept(self):
         for mode, why in KEPT.items():
             with self.subTest(mode=mode, why=why):
                 self.assertEqual(self.loads('0', mode), 2)
                 self.assertEqual(self.loads('1', mode), 2, why)
+                self.assertEqual(self.loads('2', mode), 2, why)
 
-    def test_only_exactly_one_enables_the_pass(self):
-        for value in (None, '', '0', '2', '10', 'true', '1 '):
+    def test_only_exactly_one_or_two_enables_the_pass(self):
+        for value in (None, '', '0', '3', '10', '12', 'true', '1 ', '2 '):
             with self.subTest(value=value):
                 self.assertEqual(self.loads(value, 0), 2)
 
@@ -153,6 +158,44 @@ class SharedLoadCse(unittest.TestCase):
                 off, on = self.prod(c, views[c.name], '0'), self.prod(c, views[c.name], '1')
                 self.assertGreaterEqual(on[0], off[0], 'threads must not drop with L1 on')
                 self.assertLessEqual(on[1], off[1], 'raw waits must not rise with L1 on')
+
+    @unittest.skipUnless(ROOT_VIEWS.exists() and CAPS.exists(), 'GravityMark captures or root views missing')
+    def test_keep_rule_is_level_two_or_the_exact_off_binary(self):
+        views = json.loads(ROOT_VIEWS.read_text())['root_views']
+        fallbacks = []
+        for c in sorted(CAPS.glob('*-s5-r0.bin')):
+            with self.subTest(capture=c.name):
+                off, two, one = (self.prod(c, views[c.name], v) for v in ('0', '2', '1'))
+                holds = two[0] >= off[0] and two[1] <= off[1]
+                self.assertEqual(one[2], two[2] if holds else off[2])
+                if not holds:
+                    fallbacks.append(c.name[:16])
+        # regression case from EXP3071 (production ON list): the kernel that lost a thread bucket falls back
+        self.assertIn('de951f8f520e6881', fallbacks)
+
+    @unittest.skipUnless(ROOT_VIEWS.exists() and CAPS.exists(), 'GravityMark captures or root views missing')
+    def test_keep_receipt(self):
+        c = CAPS / 'de951f8f520e6881-s5-r0.bin'
+        rv = json.loads(ROOT_VIEWS.read_text())['root_views'][c.name]
+        line = lambda out: next(l for l in out.splitlines() if l.startswith('L1KEEP '))
+        one = line(self.prod(c, rv, '1', '--tag=520e6881')[3])
+        two = line(self.prod(c, rv, '2', '--tag=520e6881')[3])
+        self.assertRegex(one, r'^L1KEEP level 1 replaced [1-9]\d* kept 0 threads 832->768 waits \d+->\d+ nest 1$')
+        self.assertRegex(two, r'^L1KEEP level 2 replaced [1-9]\d* kept 1 threads 832->768 waits \d+->\d+ nest 1$')
+        self.assertNotIn('L1KEEP ', self.prod(c, rv, '0', '--tag=520e6881')[3])
+
+    @unittest.skipUnless(ROOT_VIEWS.exists() and CAPS.exists(), 'GravityMark captures or root views missing')
+    def test_tags_limit_l1_and_fail_closed(self):
+        views = json.loads(ROOT_VIEWS.read_text())['root_views']
+        k48, k49 = (CAPS / f'{h}-s5-r0.bin' for h in ('a8260e4297efffb3', '6cf11e8ab1db88bf'))
+        fnv = lambda c, *a, **e: self.prod(c, views[c.name], '2', *a, **e)[2]
+        off = lambda c: self.prod(c, views[c.name], '0')[2]
+        sel = {'APPLE_AGX_SHARED_LOAD_CSE_TAGS': '97efffb3'}
+        self.assertEqual(fnv(k48, '--tag=97efffb3', **sel), fnv(k48))
+        self.assertNotEqual(fnv(k48), off(k48))
+        self.assertEqual(fnv(k49, '--tag=b1db88bf', **sel), off(k49))
+        self.assertEqual(fnv(k48, **sel), off(k48), 'an untagged compile gets no L1 when TAGS is set')
+        self.assertEqual(fnv(k48, '--tag=97efffb3', APPLE_AGX_SHARED_LOAD_CSE_TAGS='zz'), off(k48))
 
     @unittest.skipUnless(REAL_PIN.exists() and CAPS.exists(), 'GravityMark captures or recorded kernel values missing')
     def test_real_kernels_drop_rereads_without_cost(self):

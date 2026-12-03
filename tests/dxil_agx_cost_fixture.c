@@ -58,6 +58,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "agx_dxil_to_nir.h"
 #include "dxbc_to_nir.h"
@@ -1358,6 +1359,20 @@ synthetic_spec(unsigned mode)
 
 /* SPEC1: loads the projected compiler moved onto untaken paths (weak: the pinned compiler has none) */
 __attribute__((weak)) unsigned agx_win32_spec_hoisted = 0;
+/* L1 r2 (SHARED-LOAD-CSE-L1-R2.md): the projected compiler's kernel tag and keep receipt (weak defaults: the pinned
+ * compiler has neither, so a pinned fixture prints no L1KEEP line) */
+__attribute__((weak)) void
+agx_win32_l1_begin(uint32_t tag)
+{
+   (void)tag;
+}
+
+__attribute__((weak)) int
+agx_win32_l1_end(uint32_t out[9])
+{
+   (void)out;
+   return 0;
+}
 
 static void
 print_forward_oracle(nir_shader *nir)
@@ -1632,8 +1647,14 @@ main(int argc, char **argv)
    bool crawl_bindful = false, srv_static_first = false, print_bindings = false, print_samples = false;
    bool srv_ssbo = false;
    unsigned root_uavs = 0, root_cbvs = 0;
+   unsigned l1_tag = 0;
+   bool compile_time = false; /* --compile-time: COMPILE_US line (L1 r2 cost; off by default so outputs stay comparable) */
+   bool l1_tagged = false; /* --tag=<hex>: the kernel's low-half shader hash (cs_tag), as the owner passes it */
    for (int a = 2; a < argc; ++a) {
       unsigned uav, cbv;
+      if (sscanf(argv[a], "--tag=%x", &l1_tag) == 1)
+         l1_tagged = true;
+      compile_time |= !strcmp(argv[a], "--compile-time");
       production |= !strcmp(argv[a], "--production");
       root_views |= sscanf(argv[a], "--root-views=%x,%x", &uav, &cbv) == 2;
       if (sscanf(argv[a], "--root-views=%x,%x", &root_uavs, &root_cbvs) == 2)
@@ -1895,7 +1916,22 @@ translated:
    if (production)
       key.reserved_preamble = reserved_preamble; /* agx_nir_layout_uniforms */
    agx_win32_spec_hoisted = 0;
+   if (l1_tagged)
+      agx_win32_l1_begin(l1_tag);
+   struct timespec compile_t0, compile_t1;
+   clock_gettime(CLOCK_MONOTONIC, &compile_t0);
    agx_compile_shader_nir(nir, &key, &part);
+   clock_gettime(CLOCK_MONOTONIC, &compile_t1);
+   /* L1 r2 cost: the backend compile alone (both compiles when the keep rule recompiles) */
+   if (compile_time)
+      printf("COMPILE_US %lld\n", (long long)(compile_t1.tv_sec - compile_t0.tv_sec) * 1000000LL +
+                                  (compile_t1.tv_nsec - compile_t0.tv_nsec) / 1000);
+   {
+      uint32_t l1[9] = {0};
+      if (agx_win32_l1_end(l1) && l1_tagged) /* the receipt only with --tag, so untagged outputs stay comparable */
+         printf("L1KEEP level %u replaced %u kept %u threads %u->%u waits %u->%u nest %u\n", l1[1], l1[2], l1[3], l1[4],
+                l1[5], l1[6], l1[7], l1[8]);
+   }
    if (print_part)
       printf("SPEC hoisted %u\n", agx_win32_spec_hoisted);
    if (emit_part) {
@@ -1912,7 +1948,7 @@ translated:
       print_forward_oracle(nir);
    if (shared_cse_check) {
       const char *cse = getenv("APPLE_AGX_SHARED_LOAD_CSE");
-      const bool on = cse && cse[0] == '1' && !cse[1];
+      const bool on = cse && (cse[0] == '1' || cse[0] == '2') && !cse[1]; /* L1 r2: level 1 or 2 */
       unsigned n = 0;
       nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
          nir_foreach_instr(instr, block) {

@@ -6885,7 +6885,18 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
-    if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) AgxD3d12OwnerSplitBatch(owner);
+    if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) {
+        AgxD3d12OwnerSplitBatch(owner);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+        /* K48 timing (diagnostic builds; ported from 8729d2a8e for the L1 r2 kit): the replay time of a split
+         * dispatch, after the split submitted the batch before it; the job holding it is the first one submitted
+         * after this and up to the next split */
+        LARGE_INTEGER now = {};
+        QueryPerformanceCounter(&now);
+        const UINT v[3] = {dispatch.pso->cs_tag, static_cast<UINT>(now.QuadPart), static_cast<UINT>(now.QuadPart >> 32)};
+        AdmissionUmdDiagnostic("measure-d3d12-split-replay", S_OK, v, 3);
+#endif
+    }
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],
                                              indirect.Buffer ? &indirect : nullptr);
