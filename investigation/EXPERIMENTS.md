@@ -93483,3 +93483,36 @@ BENCH ADDENDUM (boot A, before the run):
 - First-run gate: the bench watches the first step's rc. On an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run.
 - Launcher launch-kbd3062.sh sha256 012b9444709a8893 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7367fd376.
+
+EXP3062 ACTUAL 2026-12-03T02:43:50Z (refs EXP3062 HARDWARE BEFORE; K48CUT boot A, chain3062.sh; KIT-K48CUT-8729d2a8e-r2, K48CUT_PART=A, package 30.0.3016.0; evidence .local/experiments/EXP3062-k48cut):
+- Offline selftest (r2) before the run, 01:35:06-01:38:54Z: KIT_FOREIGN_NAMES_OK, LAST_KNOWN_UNCHANGED OK, SELFTEST_PASS rc=0. The real AGX-LAST-KNOWN.json sha256 was 2e9b1205e43c4bb5... before and after. Dry-run modes gateonly and timing: KIT_DRYRUN_OK rc=0.
+- Preflight:
+  - lastknown_fresh v1 printed "FAIL ... end=NA", because the previous guest was still up. lastknown_fresh2.py 525129b4 (accepted by the architect) printed "PASS ... end=LIVE@01:40:09Z run_uefi_pid=86151". Refuse case: EXP3060-lev-l1b -> FAIL.
+  - hostsuites2 NONE; DISKGATE2 PASS; chainlint PASS. diskwatch3.sh had been purged from the scratchpad and was restored from backup.
+- Standing items: Wi-Fi not up: no profile (owner action pending). wfup: profiles=0 -> WIFI_IPV4_PRESENT NO -> WFUP_STOP, the same in every launch since EXP3028. P6 also failed "can't open .../gwf/guest_wifi_find.py" (purged since EXP3043); restored after this launch.
+- Boot: CHAIN3062_START 01:40:13Z. Previous guest ended LAUNCH_WIFI_3061_ENDED 01:41:54Z. STARTOVERRIDE_CLEAR_OK. CHAIN3062_END rc=0 at 02:39:58Z.
+- Steps:
+  - validity, qgate, settle, suite (TOOL_SUITE PASS=119 FAIL=0), perfgate (PERF_GATE gravitymark_hd_perf PASS worst=47.414 baseline=47.007 +0.87 %), k48, survival, k48b.
+  - Every step: dPACED=0 dSTORM=0 dUNHANDLED=0 dBUGCHECK=0 gpu_resets=0 tdr4101=0.
+  - A WU worker was seen at the end of gm3062p2 (pid 7432, cpu_s=0, ws 27 MB, not killed).
+- Instrument gate oF: K48_GATE_VERDICT PASS_SORTED (items ours 50265 = transplant 50265; no float word differs).
+- Survival arm sv (m208 K1, FAST): resets 0, tdr 0, bugcheck 0, device_removed 0, wer 0; receipt 00001590 4fd45323 = aK1.
+- Timing arms oF1 aF1 aK1 oK1 oK2 aK2 aK3 oK3 aF2 oF2:
+  - every ARMGUARD clean;
+  - every ARMCHECK receipt equals its blob's fingerprint;
+  - Defender 1.463.577.0 / 1.1.26100.4 unchanged; DEFJUDGE OK for all;
+  - UMD logs fetched with hash verification, guest copies deleted.
+- In-boot summary, verbatim: "K48CUT_BASES INVALID (arms oF1 oF2 aF1 aF2 < 500 jobs)" / "K48CUT_SERIES INVALID"; ALIGN lines "replays 0".
+  - KIT DEFECT: cut_summary.py:42 passes the k48 tags as strings to agx_k48_timing.load_arm, while split_replays compares int words (the tool's CLI converts with int(a.tag,16) at line 507).
+  - Direct check on oF1: string tags give 0 jobs; int tags give 3186 jobs from 9302 replays.
+  - Not a hardware result. The r2 selftest never loads a real arm log through cut_summary.
+- POST-HOC summary (labelled; cutsum_posthoc.py b6f23bba imports the sealed cut_summary.py unchanged and replaces only load() with int tags; evidence/gate/k48-cut-summary-POSTHOC.txt):
+  - arm n/median ms:
+    - oF1 3186/0.7312, oF2 3186/0.7309; aF1 3205/0.5412, aF2 3218/0.5410;
+    - oK1 3615/0.4105, aK1 3678/0.2840;
+    - oK2 3626/0.4754, aK2 3651/0.3386;
+    - oK3 3617/0.5500, aK3 3657/0.3988.
+  - BASE_DRIFT oF 0.0003, aF 0.0002.
+  - DELTA_FULL 0.1900 CI [0.1889, 0.1912]; K1 0.1265 [0.1260, 0.1272] VALID; K2 0.1368 [0.1362, 0.1375] VALID; K3 0.1512 [0.1505, 0.1520] VALID; SERIES VALID part A.
+- Rollback: GUARD_END AGX_GUARD ACCEPT (package 30.0.3022.0 matches the record). DISK_END ssd 31595 / inside 62341 MiB OK. POST_KIT RebootPending 0, PendingFileRename 4, last WU install 00:55:37Z (before this boot). hostsuitewatch2 238 samples, nonnone=0.
+- Verdict: boot A hardware run VALID and clean. In-boot summary INVALID by a kit defect; the post-hoc series is VALID (the reading is the architect's). Boot B is held for the architect's ruling: (a) r2 with a post-hoc summary, or (b) reseal r3 with the int-tag fix and a real-log selftest.
