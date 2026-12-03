@@ -9156,3 +9156,33 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Housekeeping 2026-12-03 (owner word): removed duplicate UMD/OpenGL DLL copies and
   unreferenced compressed logs of EXP19xx-24xx; lists in
   .local/experiments/DELETED-old-*-20261203.txt.
+
+## UPDATE 2026-12-03T21:00Z (architect): standing switch validated, TRAVCUT pos 3, K48WAR, metric correction
+
+- STANDING since EXP3077 (proof boot PASS): m1n1 23e826a5 (HV_DEEP_WFI) + Mu 170a91b4 +
+  AppleAgx 30.0.3022.0. CHANGES row C-M1N1-L1PROD-STANDING, validated.
+- EXP3076 TRAVCUT2 pos 3: D_full 0.0902 CI [0.0894, 0.0914], control PASS vs 0.0907.
+  Regions R1 0.0296, R2 0.0316, R3 0.0290: even, no owner (as pos 2). Offline exclusions
+  by the GPU line: thread bucket (both 1024), uniform per-instruction cost, barrier form,
+  store vectorisation (SSV already measured small). Open: in-region shared re-reads
+  (L1 family, measured by L1CSE2), B1 tail serial load->wait->store rounds (4 vs 1),
+  R3 loop form (6 while vs 1).
+- EXP3079 K48WAR: registered verdict PAIR_SHIFT (no verdict): SM 0.0883 vs want
+  0.0860 +- 0.0015 on the new pair. RAW, same boot, not a verdict: SW (three register
+  renames alone) - off 0.0008; SM - off 0.0883. Planning reading (labelled): H-WAR has
+  no support. Singly excluded for segment M: test-before-wait (M1), renames (SW), slot
+  merge (SS1). Remaining: issue order (loads back to back before the first wait), alone
+  or with one slot. New-pair SM reference 0.0883.
+  NEXT CAUSAL TARGET: C-ORDER (scheduler pass clustering independent loads), design note
+  + discriminating blob arm SO (SM without the slot merge).
+- C-WAR (allocator keeps a pending load's address register out of default choice):
+  commit 0fea46818 on gpu/ra-war, package 30.0.3034.0 built, switch default off.
+  On-list 39 of 82, threads/waits/spills unchanged everywhere. Not measured; expectation
+  after K48WAR raw: ~0. One all-on boot planned to close it.
+- METRIC CORRECTION: the bench per-arm "GPU job ms/frame" (jobsplit2) was compute-only
+  and used a window offset from the fps window. jobsplit3 (sha 73be5c36) uses the
+  agx_gm_perf window. v3 recompute (bench ledger correction 438a5e926): EXP3071 L1 - off
+  +0.148 ms/frame (was quoted +0.17); EXP3075 oF - SM +0.0915. KEEP rules for L1 and
+  C-WAR read jobsplit3 compute_exact_ms_per_frame: gain >= max(0.05, 2 x off spread).
+- Owner word 2026-12-03: manual Defender signature update before each series allowed
+  (signature trigger only).
