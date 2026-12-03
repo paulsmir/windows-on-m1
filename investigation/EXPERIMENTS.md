@@ -93193,3 +93193,61 @@ WHY THIS HYPOTHESIS: (1) both EXP3060 arms ran non-standing m1n1 images; an HV i
 Expected: launcher guard standing ACCEPT pre/post on 3022, APPL0002 OK drv 30.0.3022.0, PAIR m1n1 9bddd9aa mu 170a91b4 in lc/start.out, quoted pair "9bddd9aaâ€¦61691  â€¦m1n1-standing-socps-9bddd9aa.macho" in launch-wifi3061.sh, no f34b8efd / aba559e7. Failure: any not read back -> recovery path.
 Wi-Fi: NOT RUN. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3061-std/.
 - Launcher launch-kbd3061.sh sha256 3db259c73f656a2b (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a4b3b43d1.
+
+EXP3060 ACTUAL 2026-12-03T00:48:28Z (refs EXP3060 BEFOREs, arm A 21:17:31Z and arm B relaunch; EXP3060 CORRECTION for the last-known overwrite; chains chain3060.sh (arm A) and chain3060b.sh (arm B); evidence .local/experiments/EXP3060-lev-l1a, EXP3060-lev-l1b, EXP3060-pair; arm B abort1 kept as EXP3060-lev-l1b-abort1):
+- Pair repeat on STANDING 3022, Mu IRQ01 170a91b4, same knobs in both arms, battery 99 % on AC and not charging in every block:
+  - arm A = m1n1-idle-m1-f34b8efd (L1=0);
+  - arm B = m1n1-idle-l1-aba559e7 (L1=1);
+  - both L1_SOAK_S=1800, SMC23_CONFIRM=0.
+- Arm A, verbatim key lines (lev/run.log):
+  21:19:56Z QUIET_GATE try=1 avail_mb=3827 servicing=0 TOPCPU System:4.4%/0MB powershell:0.6%/87MB WmiApSrv:0.6%/13MB logi_lamparray_service.ARM64:0.3%/15MB msedgewebview2:0.3
+  21:19:57Z FIRST_RUN_GATE_IDLESTATS IDLESTATS_GATE_OK ready=[HV: IDLESTATS v1 ready soc=t8103 cpus=EEEEPPPP---------------- ps=10/10 bins_us=200/1000/10000 tick_cpu=0 tick_hz=5000 cost=no new trap; per WFI exit 2 CNTPCT + 9 timer + 6 wake-source sysreg reads; P
+  22:02:44Z PERF_POINT gm3060p1 fps_frames=55.96 done=[ÿþTIMEOUT CLOSED seconds 102 wer 0] TEMPMAX boot_max=72 boot_min=37 avg_power_max_mw=5867 samples=38993 limited_ms=136 target_count={1: 2600, 3: 11, 4: 3, 5: 7, 6: 36372}
+  22:02:45Z GATE_GM (vs perf-baseline.json) PERF_GATE gravitymark_hd_perf PASS worst=47.708 baseline=47.007 delta=+1.49% tolerance=-2.0% source=Re-based 2026-11-12 on the three normal-path two-plane control boots EXP2366 (DP-1 04850c6ba) / EXP2
+  22:21:13Z COLD_FULL gm3060f1 score=[M:  2:57.473: Score: 8763] (reference set 8727/8861/8843 on 9bddd9aa)
+  22:51:16Z L1_CRIT soak FAIL samples=177056 cpu5=PCPU1:0.00 cpu7=PCPU3:0.00 PCPM:0.00
+  22:52:56Z SMCIDLE idle600 s=600 n=600 PSTR_mean=7.42 PSTR_max=12.91 PHPC_mean=3.01 TCMz_mean=65.24 Tp4z_mean=65.23 Te3z_mean=62.80 Tcaz_mean=48.67 Th0z_mean=40.53 Ts2z_mean=48.35 TB0T_mean=31.12
+  22:52:56Z SMCFULL gm3060f1 TCMz_start=63.75 TCMz_max=107.437 s_Tp4z_gt110=0 s_Te3z_gt110=0 PSTR_max=21.907 TB0T_max=32.5
+  22:52:56Z SMCFULL gm3060p1 TCMz_start=67.796 TCMz_max=100.578 s_Tp4z_gt110=0 s_Te3z_gt110=0 PSTR_max=22.449 TB0T_max=31.199
+  22:52:57Z TDRCOUNT tdr4101=0 bugcheck1001=0 boot=2026-12-02T21:17:53Z fulllog_bugcheck=0 clock_watchdog=0
+  22:53:24Z LEVRUN_3060_DONE
+  - Host activity: the K48CUT selftest ran on the host 21:47-21:50:12Z, between idle600 and PERF (GPU line), and rewrote AGX-LAST-KNOWN.json (see CORRECTION). No effect visible in PERF/FULL.
+- Arm B (relaunched 22:57:25Z after the record repair), verbatim key lines:
+  23:11:01Z QUIET_GATE try=11 avail_mb=3747 servicing=0 TOPCPU System:4.7%/0MB MsMpEng:0.9%/292MB logi_lamparray_service.ARM64:0.6%/16MB dwm:0.6%/107MB services:0.3%/13MB power
+  23:11:01Z FIRST_RUN_GATE_IDLESTATS IDLESTATS_GATE_OK ready=[HV: IDLESTATS v1 ready soc=t8103 cpus=EEEEPPPP---------------- ps=10/10 bins_us=200/1000/10000 tick_cpu=0 tick_hz=5000 cost=no new trap; per WFI exit 2 CNTPCT + 9 timer + 6 wake-source sysreg reads; P
+  23:11:01Z L1_GATE L1_GATE_OK HV: DEEPWFI v1 armed policy=xnu bound_us=0 exit_us=10 mode=3/2 eligible=P(cl1) cpus=EEEEPPPP---------------- cpu0=excluded(HV tick 5000 Hz) retention=1 selfcheck=1
+  23:36:28Z L1_DEEP cpu4=deep:6533327,irq:1342 cpu5=deep:1821064,irq:5 cpu6=deep:1486093,irq:0 cpu7=deep:794139,irq:0 (idle600)
+  23:36:28Z L1_CRIT idle600 PASS samples=59418 cpu5=PCPU1:94.01 cpu7=PCPU3:95.81 PCPM:0.14
+  23:53:45Z PERF_POINT gm3060p1 fps_frames=55.979 done=[ÿþTIMEOUT CLOSED seconds 102 wer 0] TEMPMAX boot_max=65 boot_min=34 avg_power_max_mw=5783 samples=39542 limited_ms=218 target_count={1: 2967, 2: 2, 3: 6, 4: 5, 5: 11, 6: 36551}
+  23:53:46Z GATE_GM (vs perf-baseline.json) PERF_GATE gravitymark_hd_perf PASS worst=47.725 baseline=47.007 delta=+1.53% tolerance=-2.0% source=Re-based 2026-11-12 on the three normal-path two-plane control boots EXP2366 (DP-1 04850c6ba) / EXP2
+  00:12:14Z COLD_FULL gm3060f1 score=[M:  2:57.594: Score: 8752] (reference set 8727/8861/8843 on 9bddd9aa)
+  00:42:24Z L1_CRIT soak PASS samples=179201 cpu5=PCPU1:94.67 cpu7=PCPU3:95.81 PCPM:0.15
+  00:44:03Z SMCIDLE idle600 s=600 n=600 PSTR_mean=6.85 PSTR_max=9.40 PHPC_mean=2.48 TCMz_mean=60.11 Tp4z_mean=60.10 Te3z_mean=58.04 Tcaz_mean=43.72 Th0z_mean=36.20 Ts2z_mean=43.01 TB0T_mean=28.75
+  00:44:03Z SMCFULL gm3060f1 TCMz_start=66.484 TCMz_max=96.64 s_Tp4z_gt110=0 s_Te3z_gt110=0 PSTR_max=18.857 TB0T_max=30.599
+  00:44:03Z SMCFULL gm3060p1 TCMz_start=67.015 TCMz_max=92.64 s_Tp4z_gt110=0 s_Te3z_gt110=0 PSTR_max=18.22 TB0T_max=29.299
+  00:44:05Z TDRCOUNT tdr4101=0 bugcheck1001=0 boot=2026-12-02T22:57:54Z fulllog_bugcheck=0 clock_watchdog=0
+  00:44:36Z LEVRUN_3060_DONE
+  - Quiet gate: tries 1-10 were below 3700 MB (3523-3642; servicing=1 at tries 8-9). Try 11 = 3747 MB.
+  - L1 stop checks: all 8 L1_STOPS_OK (idle600, p1, f1, soak300-1800, end); 5104 IDLE lines with sc counters, sc_nonzero=0, deep WFI disabled 0.
+  - GSIV 887: 2522 in idle600, 40947 after p1 (not flat). tdr4101=0 at every check.
+- Host: hostsuitewatch across both boots, 812 samples, 0 with a suite.
+- A vs B:
+  - idle600 PSTR 7.42 -> 6.85 W (-0.57); PHPC 3.01 -> 2.48 W (-0.53); TCMz 65.2 -> 60.1. EXP2959 noise is about +/-0.05 W.
+  - PERF_GATE +1.49% vs +1.53%. COLD_FULL 8763 vs 8752 (reference 8727/8861/8843).
+  - FULL TCMz_max 107.4 vs 96.6; PSTR_max 21.9 vs 18.9 W.
+- Verdict (EXP3001 registered rules): arm B PASS.
+  - deep > 0 on cpu4-7 (idle600 deep_pct 86.7 / 93.2 / 93.5 / 95.7), irq wakes > 0.
+  - Every IDLE line sc=0 through all blocks and the soak.
+  - IDLEPS PCPU1 94.0 / PCPU3 95.8 % off in idle (soak 94.7 / 95.8); arm A 0.00.
+  - 0 bugchecks / HV faults / TDR. PERF and FULL inside the standing window.
+  - Idle PSTR -0.57 W vs arm A.
+  - Arm A's L1_CRIT soak FAIL (all 0.00) is the expected reference reading.
+  - Promotion is the architect's ruling.
+
+EXP3061 ACTUAL 2026-12-03T00:48:28Z (refs EXP3061 BEFORE; std-el2v3.sh 3061 EXP3061-std, called by chain3060b.sh; evidence .local/experiments/EXP3061-std):
+- Cold standing boot after the EXP3060 idle images: STD_DONE 00:46:48Z.
+- ADAPTERS APPL0002 status=OK problem=CM_PROB_NONE drv=30.0.3022.0.
+- Guard, verbatim: STANDING_IMAGE_BACK EXP3061 m1n1 9bddd9aa (PAIR line + quoted hash pair; idle images absent), 3022 bound OK.
+  - Fixed predicate: fixed-string match of the quoted standing pair in launch-wifi3061.sh, plus ^PAIR m1n1 9bddd9aa mu 170a91b4, plus no f34b8efd / aba559e7.
+  - Dry-run on EXP3053 / EXP3000 files before use. CHAIN3060B_END rc=0.
+- Verdict: confirmed. Standing profile restored, and the guest is left up for B18OBS.
