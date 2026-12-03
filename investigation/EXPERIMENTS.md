@@ -93899,3 +93899,10 @@ L1PROD PROMOTION RULED 2026-12-03T09:45:53Z (architect): the standing profile be
 - Evidence: EXP3060 arm B (KEEP); EXP3065 L1P_CRIT PASS (PSTR 6.84 W, soak 1800 s clean, FULL 8770); EXP3066 DISPLAYED_VERDICT PASS (47.45 / 47.38 vs 47.58) and PERF_GATE PASS +0.80 %.
 - Not measured, recorded as such: PCPU off-time on the production image.
 - "promotion ruled 2026-12-03T09:45:53Z, applied after series K48R3 and TRAVCUT": STANDING.json and the accepted-3022 valid_on_pairs switch to 23e826a5+170a91b4 only after the K48R3 (R3C + R3E) and TRAVCUT series. Those kits pin 9bddd9aa (k48-boot.sh lines 26/93) and run like-for-like with EXP3062/3063. The switch goes through the guard's registered path, never a hand edit. Until then STANDING.json still names 9bddd9aa; that is not the ruling.
+
+EXP3067 HARDWARE BEFORE 2026-12-03T09:53:05Z:
+Bridge standing boot EXP3067-std (no measurement): STANDING pair m1n1 9bddd9aa + Mu IRQ01 170a91b4, STANDING 30.0.3022.0 bound; guest LEFT UP for the K48R3 R3C kit boot EXP3068, which stages its candidate on the previous boot's guest (k48-boot.sh line 110 refuses guest-not-up) and pins 9bddd9aa (line 93).
+WHY: EXP3066 ends with an ordered stdend (no guest); the queue order (architect 2026-12-03) is K48R3 R3C next on 9bddd9aa (l1prod promotion applied to STANDING.json only after K48R3 and TRAVCUT).
+Gates: lastknown_fresh3 PASS vs EXP3066-lev-l1guard before the boot; after the boot STANDING_IMAGE_BACK check (APPL0002 started on 3022, PAIR line 9bddd9aa/170a91b4, quoted standing hash pair in the launcher, no idle/l1prod image named); else stop, recovery path.
+Standing items: Wi-Fi not up: no profile (owner action pending). Power: host-Mac port + hub charging input. Recovery: ordered end / recover.sh on 9bddd9aa. Evidence .local/experiments/EXP3067-std/.
+- Launcher launch-kbd3067.sh sha256 99148700b72f7ccc (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 858e50fac.
