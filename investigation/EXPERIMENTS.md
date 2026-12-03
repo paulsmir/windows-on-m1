@@ -94288,3 +94288,22 @@ BENCH ADDENDUM (L1CSE boot, before the run, 2026-12-03):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3071.sh sha256 fa56394bd9b61ab4 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f6b3a913f.
+
+EXP3071 ACTUAL 2026-12-03T13:31:16Z (refs EXP3071 HARDWARE BEFORE; KIT-L1CSE-c7a16baa3 cd94099a, package 30.0.3032.0 AGX-LCF 1bc13b3e; chain3071.sh; evidence .local/experiments/EXP3071-l1cse):
+- Selftest 12:39:04-12:41:38Z: STATSOF_REAL OK, L1_GROUP_REAL OK k48 n 3186 median 0.7312, LAST_KNOWN_UNCHANGED OK, SELFTEST_PASS. Real record sha256 2e7bd223... before and after.
+- hostsuites5 NONE at 12:57:18Z, 12:57:33Z and 12:57:48Z. KIT_LAUNCH_ACTUAL 12:58:00Z (planned 12:58:00Z).
+- Every step ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0. TOOL_SUITE 119/0. PERF_GATE PASS worst=47.475 (+1.00 %). DISPLAYED_VERDICT PASS (p1 97.0 % flips/present, 47.73/s vs 47.58). DEFJUDGE 7/7 OK.
+- Registered verdict, verbatim: "L1_GROUP k48 INVALID (arms < 500 jobs or segment shape: [... "submit count not constant (modes [0], share < 0.95: ['off1','off2','off3','L1','L1R'])"]; off arms ['off1','off2','off3'])"; the same for k49 and traversal (every group n 0). Every L1_ARMCHECK reads "split_replays=0".
+- KIT/PACKAGE DEFECT (architect ruling 2026-12-03): the UMD logs hold no measure-d3d12-split-replay rows although the kit passes APPLE_AGX_D3D12_SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c, and the armcheck passes 0 replays. L1 stays default off; no KEEP/DROP. An r2 kit with a per-kernel switch decides.
+- Compile receipts (equal to l1-compiles.json): k48 0x321 -> 0x30a instructions (code 0x1518 -> 0x147e); k49 0x32a -> 0x334 (0x153a -> 0x1588); traversal 0x45e -> 0x455 (0x1f5a -> 0x1f16).
+- Not a registered read, whole frame (fps | frame ms | GPU job ms/frame | GPU busy):
+  - p1 55.85 | 17.91 | 10.65 | 0.59
+  - off1 52.76 | 18.96 | 10.71 | 0.56
+  - L1 52.31 | 19.12 | 10.91 | 0.57
+  - off2 52.71 | 18.97 | 10.74 | 0.57
+  - L1R 52.21 | 19.15 | 10.89 | 0.57
+  - off3 52.58 | 19.02 | 10.75 | 0.57
+  - L1 vs the off mean: +0.17 ms/frame GPU job time and -0.8 % fps, in both L1 arms. Table file: evidence/jobsplit2.txt.
+- Host: hostsuitewatch5 188 samples, 26 non-NONE, all 12:42-12:49Z (the GPU line's KIT-TRAVCUT2 selftest in its gap). The GPU line reported a grep 12:53-12:55:18Z past its 12:55:00Z stop; the watch read NONE at 12:55:06Z (no detector pattern matches a grep) and the load fell 2.39 -> 1.39. The first measured step (perf gate) began after 13:02:47Z, so there is no overlap.
+- Rollback: GUARD_END ACCEPT (3022); guest left up. DISK_END ssd 21692 / inside 53196 MiB OK; no BREACH. CHAIN3071_END rc=0 at 13:29:45Z.
+- Verdict: hardware run clean; series INVALID (kit/package defect).
