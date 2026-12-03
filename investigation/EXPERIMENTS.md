@@ -94368,3 +94368,9 @@ BENCH ADDENDUM (H1WW boot, before the run, 2026-12-03):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3072.sh sha256 36be41dfd51fddb3 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 91cbc47eb256d33e14c76591cad66f19bc7bcc8241d157597431f73624c41883; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5b9e60715.
+
+EXP3073 HARDWARE BEFORE 2026-12-03T13:52:03Z:
+Cold standing boot after KIT-H1WW EXP3072 (chain end, architect 2026-12-02): STANDING 30.0.3022.0 on the standing pair m1n1 9bddd9aa + Mu 170a91b4; no experiment variable.
+WHY THIS HYPOTHESIS: (1) EXP3072 ran a warm firmware restart on the trace image; a GPU that ran a restart and an HV image other than the standing one must not carry into the next experiment (EXP3049 chain rule); (2) the standing pair is the bench's validated profile (STANDING.json).
+Expected: standing launch guard ACCEPT pre/post on 3022, APPL0002 OK with drv 30.0.3022.0, launcher PAIR m1n1 9bddd9aa. Failure: any of these not read back -> the bench's recovery path.
+- Launcher launch-kbd3073.sh sha256 fc538f4909a31253 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 01b4f1253.
