@@ -94607,3 +94607,189 @@ EXP3074 ACTUAL 2026-12-03T15:21:33Z (refs EXP3074 HARDWARE BEFORE; KIT-K48R3M-87
 - Rollback: GUARD_END ACCEPT (3022); BASE_RESTAGED 3022 (Problem 28); guest left up. DISK_END ssd 46880 / inside 86641 MiB OK.
 - hostsuitewatch5: 30 hits, all 14:37:40-14:47:01Z (the first-arm self-hit and one GPU-line unittest in its gap); none after the samples. CHAIN3074_END rc=9 at 15:20:16Z.
 - Verdict: timing part NOT_RUN (inconclusive). Retry as EXP3075 at 15:40:00Z, with guest MoUsoCoreWorker absence as a hard precondition at the three samples. No Defender or WU setting on the guest was touched; the architect asks the owner about a pre-run signature update.
+
+EXP3075 HARDWARE BEFORE 2026-12-03T15:54:39Z:
+KIT-K48R3M-8729d2a8e (from KIT-K48R3-8729d2a8e): does segment M+T's code form own k48's 0.095 ms M delta? SM = m208's form
+of M+T substituted into ours; M1 = the exec-mask falsifier; optional R3MJ = the join price.
+Candidate 30.0.3016.0 (AGX-K48MUT-8729d2a8e-signed, SHADER_REPLACE hook) over STANDING 30.0.3022.0; rollback 30.0.3022.0.
+ONE boot, K48CUT_PART=R3M (default). K48CUT_PART=R3MJ is optional and runs only on the architect's word. Under the bench
+watchdog. Written before any data of this kit (architect ruling 2026-12-03: SM first; draft approved).
+Base blob: the standing ours-relocated k48 6eedf78927bc777c91b843dfc8a2e387301be5485f202d66b2c2e93ef8142a8b. L1 is not a
+candidate standing blob (EXP3071 INVALID), so SM is built on 6eedf789.
+
+HYPOTHESIS
+Segment M+T (ours 0x12c..0x1a0, m208 0x144..0x1a0 + 0x384 head) costs ours 0.0950 more than m208, measured from the drained CM
+cut to the drained CA cut (EXP3068 R3C, share 0.75). SM tests whether M+T's code form owns that delta: m208's form of M+T,
+substituted into ours, removes >= half of it.
+
+WHY THIS HYPOTHESIS:
+1. EXP3068 R3C: M = 0.0950 (share 0.75), N = 0.0034, control PASS. Every cut drains (wait 0; wait 1; stop), so the 0.095 is
+   M+T to a full drain on both sides, not an overlap with A (M1-overlap mechanism withdrawn by source reading, 2026-12-03).
+2. Nothing is in flight at CM on either side: ours drains N at 0x108/0x10a (wait 0; wait 1), and m208 drains N at 0x120
+   (wait 0, every N load on slot 0). So the delta starts inside M+T, unless the cache state differs (branch below).
+3. M+T differs in form only:
+   (ii) ours row 1 on slot 1 and two waits; m208 one slot and one wait;
+   (iii) ours interleaves iadd / load; m208 issues three iadds, then four loads back to back;
+   test order: ours waits, then tests; m208 tests, waits, then jumps;
+   (i) node word: ours x @ (r4<<2)+1, m208 xy @ r5 lsl 2 (m208's x word is dead: overwritten at 0x278 before any read);
+   (iv) the join: ours runs a second divergent if on r2 plus jmp_exec_none 0x3AC; m208 nests it and tail-duplicates A at 0x384.
+
+ARMS (ruling)
+  Part R3M (default): kgoF kgSM kgM1 | off1 SM M1 SM' off2 | oK1 aK1 control (as in K48R3). No CM1 / CM2 cuts.
+  Part R3MJ (optional, architect's word only): off1 oPJ oCA off2 | oK1 (oPJ = ours cut before the join 0x19a).
+  Each edit arm passes its own output gate (agx_k48_gate.py at the 600th dispatch, PASS_EXACT / PASS_SORTED; the
+  survival / sorted rule as in TRAVCUT). A failed gate = EDIT_GATE_FAIL: that arm is not timed (not a kit stop).
+
+SM CONSTRUCTION (fail-closed; .local/k48-cuts/tools build_k48_edits.py lineage; exact original text checked at every offset)
+- Replaced: ours 0x12c..0x194 (the M loads, M waits, type test, T, else, pop). Kept byte-identical: the join at
+  0x19a / 0x1a0 and everything else, except branch offsets.
+- Substituted form, in ours' registers:
+  - three row-address iadds from ours' row base r2 (m208 r10) first;
+  - then four loads back to back, ALL ON SLOT 0: node word, rows +1 / +2 / +3;
+  - then if_icmp r8 == 2 (m208 r1);
+  - then wait 0 BEFORE any type-2 work (m208's order);
+  - type-2 arm: T load, wait 0;
+  - else: mov_imm r2, 0;
+  - pop_exec.
+- Live-in map (fail closed if any map is not unique): ours r8 <-> m208 r1 (type), r4 <-> r5 (node index), r2 <-> r10 (row
+  base), r9 <-> r2 (type address).
+- Live-out (must match ours): r10 = node word (read at the B head 0x3b8); r12..r15, r20..r27 = matrix rows (read in A / B);
+  r2 = T result on type-2 lanes, 0 otherwise (read by the join at 0x19a).
+- Dead after T (free in ours from the segment end to their next write):
+  - r9 (type address; T is its last read);
+  - r11 (next written at 0x1ae);
+  - r2 after the join (rewritten by the threadgroup load at 0x1a6);
+  - r8: dead within region 3 (no read after 0x170 in region 3). The builder liveness pass checks the whole kernel, fail-closed.
+- Address temps: m208 holds three row addresses live at once. Ours needs three temps that are dead across the segment:
+  r11, r2 (after its row-3 use) and one more, picked by the liveness pass. No free register = BUILD_FAIL, no arm.
+- Two forms are NOT substituted, stated before data:
+  - (i) the node word and T keep ours' x form at word +1. m208 loads xy and uses only the y word (the same 4 bytes in the
+    same 16-byte record), so the extra word carries no data. Taking xy would move ours' live-out r10 or need a mov.
+  - (iv) the join and tail duplication stay ours'. m208's copy of A at 0x384 is A's code, not M+T's.
+  So SM = (ii) + (iii) + the test-before-wait order.
+- SLOT USE (ii) — YES, SM changes it. All four M loads go to slot 0, and slot 1 carries nothing from M. That changes what
+  A's waits see:
+  - A reads M rows r21 / r25 at 0x1e6 / 0x1ec after only `wait 1` (0x1de);
+  - in ours today, M's `wait 0` (0x16c) has drained them;
+  - in SM they are drained by the `wait 0` that follows the type test;
+  - if a wait is exec-masked (the hypothesis M1 tests), a wave with no active lane there would reach A with the rows unwaited.
+  Source (k48-ours-r3.s, standing 6eedf789):
+    idx 54 0x154 device_load 0, xyzw, r20_r21_r22_r23 (row +2, slot 0)
+    idx 56 0x164 device_load 0, xyzw, r24_r25_r26_r27 (row +3, slot 0)
+    idx 57 0x16c wait 0 (drains them today)
+    idx 75 0x1de wait 1
+    idx 77 0x1e6 fmul32 r17, r32, r21
+    idx 78 0x1ec fmul32 r19, r32, r25   <- slot-0 rows read after only wait 1
+    idx 79 0x1f2 wait 0
+  ATOMIC CONTRACT: SM = M+T form + A's first wait 0 moved from 0x1f2 up to 0x1e0 (before the three fmul32 that read the slot-0
+  rows), so SM is hazard-free under either answer about exec masking. If waits are not exec-masked the reorder costs only
+  three ALU of overlap, about 0.
+- M1 (ONE arm; tests the labelled hypothesis "a wait is not exec-masked"):
+  - ours' waits at 0x16c / 0x16e move after the type test at 0x170;
+  - A's wait 0 moves from 0x1f2 up to 0x1e0 (same ATOMIC CONTRACT);
+  - code size unchanged.
+  Under the hypothesis a wave with no type-2 lane still executes the moved waits (ours' type-2 arm has no jmp_exec_none), so
+  the schedule is unchanged. Prediction <= 0.01. A gain >= 0.03 REJECTS the hypothesis (waits are exec-masked, and the
+  M-overlap question reopens).
+
+READING RULE (registered)
+  saving_X = median(off1 off2 pooled) - median(X), bootstrap CI; SM = SM and SM' pooled, with |SM - SM'| <= r required.
+  r = max(0.0015, 2 x |median(off1) - median(off2)|).
+  SM: CONFIRMED at saving >= 0.0475 (half of 0.095), REJECTED at <= 0.02, INCONCLUSIVE between.
+  M1: hypothesis kept at <= 0.01; REJECTED at >= 0.03; INCONCLUSIVE between.
+  Decomposition (architect 2026-12-03). SM and M1 carry the same A-wait reorder, so:
+    SM - M1 (= saving_SM - saving_M1, bootstrap CI)  the effect of (ii) + (iii) + test-before-wait alone;
+    M1 - off (= saving_M1)                           the reorder alone (M1's own wait sink is a no-op under the
+                                                     not-exec-masked hypothesis; if M1 >= 0.03 that premise fails and
+                                                     M1 - off is reorder + sink, stated with the verdict).
+  The verdict thresholds apply to SM - off only; SM - M1 is reported next to it, with no verdict of its own.
+  Control: oK1 / aK1 against the EXP3062 references with r_x as in K48R3; outside on either side = INSTRUMENT_FAIL.
+
+IF SM IS REJECTED: the state entering M, and form (iv) (text for the BEFORE of the next kit)
+- In flight at CM, by source: nothing on either side. Ours waits both slots at 0x108 / 0x10a; m208 waits slot 0 at 0x120 with
+  every N load on slot 0. "In flight but unpaid before CM" is therefore empty, and D_N = 0.0034 agrees.
+- What still differs when entering M (none of it is in flight):
+  (a) cache residency:
+      - N's node load: ours xyz at word 4n+13 (unaligned 12 B); m208 xyzw at 4n+12 (aligned 16 B), the same line;
+      - per-ray loads: ours u0_u1 + 912*ray + 772; m208 64-bit base + 768 xyzw, the same 64 B line;
+      so probably equal.
+  (b) ours' threadgroup re-read of the node index at N's head (0xd2): waited inside N, and paid inside the 0.0034.
+  (c) m208 computes M's three row addresses inside N's block (0x144..0x154), before N's jmp_exec_none: three ALU.
+- So a REJECTED SM leaves form (iv) as the remaining code difference, the only one SM does not substitute:
+  - ours' second divergent if on r2 plus jmp_exec_none 0x3AC, then A at 0x1a6;
+  - m208 nests and jumps (0x18a -> 0x384) to a tail-duplicated A.
+  REGISTERED NEXT STEP, built into THIS kit as the optional part K48CUT_PART=R3MJ (no new seal; runs only on the
+  architect's word): one cut of ours just before the join (0x19a; same exit convention as CA), plus oCA on the same boot,
+  with off1 / off2 and the K1 control:
+  D(CA) - D(pre-join) prices the join itself. Cache state (a) would follow only if that is also ~0.
+
+L1 (read the L1CSE result before sealing)
+- L1 removes k48's seven uniform re-reads (7 -> 0). Region-3 threadgroup loads in ours: 0xa4 (E), 0xd2 (N), 0x1a6 (A head),
+  and later ones. NONE lies in M+T (0x12c..0x1a0 has no threadgroup_load). So L1 takes nothing of the 0.095 directly.
+  The re-read at 0x1a6 belongs to A, and the one at 0xd2 to N (0.0034 total).
+- L1 does change k48's code (801 -> 778 instructions, re-allocation). If L1CSE is accepted as the candidate standing blob,
+  SM and M1 are rebuilt against the L1 k48 blob:
+  - M+T is re-located by its instruction pattern;
+  - the live-in / live-out map is re-derived;
+  - the build fails closed on any mismatch;
+  - and the cuts' control references are re-measured, not reused.
+
+BLOBS (encoded 2026-12-03 13:32Z; .local/k48-cuts/tools/build_k48_r3m.py on base 6eedf789; --verify OK for all three;
+out .local/k48-cuts/r3m/). Loader FNV is still to compute at kit assembly.
+  SM  k48-ours-SM.agxr  09bc4fa1f577db2d70be607d6d8e2a11fb461426cfbe15a3d44ac99a4bee02e9  code_size 00001596
+  M1  k48-ours-M1.agxr  94b37a1c3725d0d102f2133c9b555732eaf3ef03ded710aa426308545fb3e3a3  code_size 00001598
+  PJ  k48-ours-PJ.agxr  fee744f711a9a9d97137fb3dba7754a127a538cdb9e3f0f6236ce0eff1c21e87  code_size 000015a4
+SM as encoded (disassembly):
+  0x12c iadd r10,1,r4<<2
+  0x134 iadd r12,r2,1
+  0x13c iadd r20,2,r2
+  0x144 iadd r24,3,r2
+  0x14c..0x164 four device_loads, slot 0 (x r10; xyzw r12, r20, r24, each at its own first destination register)
+  0x16c if_icmp r8==2
+  0x172 wait 0
+  T unchanged
+  join 0x198
+  A: wait 1 at 0x1dc, wait 0 at 0x1de, then the fmul32 at 0x1e0 / 0x1e6 / 0x1ec
+  The moved wait 0 also covers r13 (slot 0 in SM) at 0x1e0. It waits for A's own slot-0 loads r28 / r36 three ALU early,
+  which is the stated cost of the reorder.
+  r11 is no longer written in M: dead (written at 0x1ae on A and 0x3c0 on B before any read).
+Not yet done (next gap): the kit (parts R3M / R3MJ, cut_summary reading for R3M, selftest cases, loader FNV pins, BEFORE),
+  then the seal.
+
+ARMS AS RUN (k48-steps.sh)
+  R3M:  kgoF (instrument gate), kgSM, kgM1 (edit output gates), then timed oF1 SM M1 SMR oF2, then control oK1 aF1 aK1.
+        aF1 is added to the ruling's list: the aK1 control scales by this boot's m208 full (REF rule of K48R3).
+  R3MJ: kgoF, then timed oF1 oPJ oCA oF2 oK1. No edit gates; cuts have no output gate, as in K48CUT.
+  Each timed arm: split tags 97efffb3 -> b1db88bf as integers, PERF window, cold gate, Defender read, armcheck = the arm's
+  loader fingerprint, armguard. Blob table rows (name file sha256 code_size fnv):
+    SM  k48-ours-SM.agxr 09bc4fa1f577db2d70be607d6d8e2a11fb461426cfbe15a3d44ac99a4bee02e9 00001596 e16ccbbc
+    M1  k48-ours-M1.agxr 94b37a1c3725d0d102f2133c9b555732eaf3ef03ded710aa426308545fb3e3a3 00001598 8ff3d6c7
+    oPJ k48-ours-PJ.agxr fee744f711a9a9d97137fb3dba7754a127a538cdb9e3f0f6236ce0eff1c21e87 000015a4 cbf2583c
+  The selftest rebuilds all three bit-exact (.local/k48-cuts/tools/build_k48_r3m.py --verify).
+  Reading: cut_summary.py r3m --part R3M|R3MJ (in-boot, evidence/gate/k48-r3m-summary.txt).
+
+FAILURE CRITERIA / STOPS
+- A GPU reset / TDR / bugcheck / device removal / GM error in any arm.
+- INSTRUMENT_FAIL: gate kgoF not PASS_EXACT / PASS_SORTED, or a K1 control outside r.
+- Armcheck mismatch; a Defender change in both runs of an arm; TempMax >= 94; a lost guest; K48CUT_PART other than R3M / R3MJ.
+- An edit gate other than PASS_EXACT / PASS_SORTED = EDIT_GATE_FAIL. That arm is not timed; this is not a kit stop.
+
+RECOVERY
+- The ordered end removes the candidate and restages 30.0.3022.0 (DR2 rollback in k48-boot.sh); the standing boot after it
+  binds 3022.
+- A hang: the bench watchdog and recover.sh. Collect the evidence first, then remove the exact candidate package.
+- The GPU-hidden image stays the emergency rollback.
+
+BENCH ADDENDUM (K48R3M part R3M RETRY, before the run, 2026-12-03):
+- Kit KIT-K48R3M-8729d2a8e: SHA256SUMS 80c3e64a (108/108 OK; verified by the architect 14:27:56Z and the bench 14:28Z), BEFORE-K48R3M 73e03a3d. Package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0 (SHA256SUMS bd0cc042). Kit selftest SELFTEST_PASS at 14:37:31Z before EXP3074 (same seal; not repeated). Pins 9bddd9aa + 170a91b4.
+- Order (architect 2026-12-03 14:2xZ): K48R3M confirmed for the 14:45:00Z slot as EXP3074; TRAVCUT2 pos 3 moves to the next slot and id (its chain was stopped by PID while waiting; no kit launch, no guest action; its dir renamed EXP3074-travcut-superseded). Part R3MJ only on the architect's word.
+- Run: K48CUT_PART=R3M CAND_DIR=<package> k48-boot.sh 3075 3074 EXP3074-k48r3 <this body>, on the EXP3074 guest after its rollback (3022 restaged; the kit boots 9bddd9aa + 170a91b4). Arms: kgoF kgSM kgM1 | oF1 SM M1 SMR oF2 | oK1 aF1 aK1.
+- Pre-proxy last-known gate: lastknown_fresh3 PASS vs EXP3074-k48r3 (live session).
+- Disk before the run (14:21Z, after the architect's owner-approved deletion of old EXP19xx-24xx DLL copies and logs): DISKGATE2 PASS inside_free_mib=87587 ssd_free_mib=45874 need_ssd_mib=44220; diskutil Volume Free Space 48.1 GB.
+- Host jobs: start protocol (planned start 15:00:00Z after the 14:44:47Z self-hit hold, the GPU line stops 14:57:00Z); hostsuites5 with HS_ROOT = this chain's pid, three consecutive NONE right before the kit; hostsuitewatch5 report-only. chainlint PASS before arming.
+- Watchers: diskgate2, diskwatch3 (evidence/gate/run.log), defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Retry of EXP3074 (ENVIRONMENT stop, not hardware): its gate arm kgSM was NOT_STARTED because the guest WU orchestrator MoUsoCoreWorker.exe stayed up for 120 s after a Defender security-intelligence update installed at 15:12:32Z inside p2 (KIT_STOP, KIT_STEPS_STOPPED; health clean). This chain adds a hard precondition: guest MoUsoCoreWorker absent in all three pre-launch samples, else HOLD.
+- 15:31:36Z HOLD before this launch: "CHAIN3075_HOLD AppX busy" (guest servicing after the 15:12:32Z Defender update: MoUsoCoreWorker, AppXSvc/ClipSVC/InstallService, AppX deploy events). Architect ruling option (a): read-only re-check every 5 min, no guest restart, no Defender/WU/Store action. QUIET at 15:37:05Z (procs=[] deploy_events_120s=0 busy=0 mousocore=0); NEXT START 15:53:00Z (samples 15:52:15Z, GPU line stop 15:50:00Z).
+- Launcher launch-kbd3075.sh sha256 e7fc0033f6d738e1 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f8ac99346.
