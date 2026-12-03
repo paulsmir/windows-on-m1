@@ -9074,3 +9074,35 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Bench queue: C2PE, l1prod promotion boot, B18EFF, K48R3, TRAVCUT, SWX equality gate + MC1/I1, H1WW, B23F, FOLD3.
 - Standing gap: the guest has no saved Wi-Fi profile (owner action); "Wi-Fi in every launch" is unmet and named in
   every BEFORE.
+
+## UPDATE 2026-12-03T11:34:26Z (architect): k48 gap owner = segment M; l1prod promotion ruled; C2 DROP; L1 CSE package ready
+
+- EXP3064 C2PE (3018 over 2883): C2 DROP, stays off. Displayed rate on/off 0.61 and 0.50 against a 0.98 floor (46.2 /s off,
+  28.0 and 23.2 /s on); interval spread 23 ms vs 6.27 ms. CAP indicated (deferrals quantized to refresh periods); the
+  registered 1 ms follow test was not shown. Open under B24: off loses ~17 % before Present (55.6-55.9 rendered, 46.2 consumed).
+- EXP3065 l1prod (m1n1 23e826a5..., production image with HV_DEEP_WFI): L1P_CRIT PASS, PSTR 6.84 W, PERF +1.23 %,
+  FULL 8770, FULL TCMz_max 100.4, soak 1800 s clean. EXP3066 guard: DISPLAYED_VERDICT PASS (47.45 / 47.38 vs 47.58),
+  PERF_GATE PASS +0.80 %; printed LEVRUN_3066_FAIL is a RUNNER DEFECT (end stop check 7 s after the previous one).
+  PROMOTION RULED: l1prod + Mu 170a91b4 + 3022 is the standing profile; applied to STANDING.json after the series pinned
+  to 9bddd9aa (TRAVCUT, L1CSE, K48R3M, H1WW). Not measured: PCPU off-time on the production image.
+- EXP3068 K48R3 R3C (cuts inside region 3, VALID, K1 control PASS): per-segment delta ours - m208: E 0.0003, N 0.0034,
+  M 0.0950 (share 0.75), A1 -0.0013, A2 0.0152, J 0.0144; K1 0.1271. VERDICT SEGMENT M OWNS. The A-block load-round
+  hypothesis and the R3E edits (bounded at 0.028 ms) are deferred.
+  Segment M diff (hypothesis M1): rows, width, alignment, address form equal in kind; ours waits on all four M loads
+  before the type test (which does not need them), so M and A are serial device rounds; m208 tests without a wait and
+  tail-duplicates A, so M overlaps A. W1 (EXP3063 SS1W1, 0.003 ms) does not produce that order: it re-inserts a
+  slot wait at the join. Next k48 boot: K48R3M = M1 edit (two reorders, one atomic contract) + cuts inside M + M
+  substitution as the bound; predicted up to 0.095 ms.
+- Cut arms run 63-64 fps vs 55 base: not a lever. Frame timeline (EXP3068 vs unsplit EXP3066 p1): GPU ~93 % occupied,
+  idle 0.02 ms/frame; with k48 writing nothing the render after k49 loses 1.76 ms and k49 0.32 ms of work. Cut-arm
+  frame time cannot price k48; kernel times stay the instrument. Split instrumentation costs +0.44 ms/frame.
+  Open structural question: the KMD runs one job at a time; whether macOS overlaps render and compute needs one macOS
+  capture with per-ring job start/end (owner session).
+- L1 shared-load CSE (APPLE_AGX_SHARED_LOAD_CSE, default off), gpu/switches-cse c7a16baa3 (+ tests bc46a3a71): package
+  3031 VOID (loop legality bug caught by synthetic mode 6); 3032 AGX-LCF-c7a16baa3 SHA256SUMS 1bc13b3e...; 17/17
+  synthetic modes, off pin 82/82 byte-identical, uniform re-reads off -> on k48 7 -> 0, traversal 5 -> 0, k49 7 -> 0.
+  Known offline costs: traversal +8 gprs at held 1024 threads, k49 +10 instrs. KIT-L1CSE-c7a16baa3 sealed (cd94099a...),
+  per-kernel KEEP/DROP by time; no keep rule yet. Not run on hardware.
+- Owner observation under study: on macOS the GravityMark rate is high at once, under Windows it climbs slowly; the
+  PERF window (anchor + 10 s) hides it. Ramp curve from existing per-frame times files (EXP3065 f1, EXP2831) pending.
+- Bench order: TRAVCUT (EXP3070 running), L1CSE, K48R3M; then H1WW, standing switch, SWX, B23F, FOLD3, B18EFF.
