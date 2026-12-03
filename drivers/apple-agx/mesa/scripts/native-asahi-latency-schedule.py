@@ -1556,12 +1556,15 @@ agx_win32_shared_forward(nir_shader *nir)
 SPEC_KEEP = r'''/* SPEC1 keep rule (RC96 kind): with APPLE_AGX_SPEC_GUARDED=1 a compute shader is
  * compiled twice, as is and with the hoisting pass, and the hoisted result is
  * kept only if the pass moved a load, the thread count holds and the main
- * part's batch-waits (wait groups that wait on a device load issued since the
- * previous group) do not rise; otherwise the unchanged result is used. */
+ * part's raw wait count (every wait instruction) does not rise; otherwise the
+ * unchanged result is used. Raw waits, not batch-waits: EXP3059 (K48SW SERIAL)
+ * measured a wait on an already-issued batch at about a full latency, so the
+ * batch-wait metric (which counted only waits with a load issued since the
+ * previous group) was the wrong one. */
 static thread_local int agx_win32_spec_depth;
 
 static unsigned
-agx_win32_batch_waits(const struct agx_shader_part *p)
+agx_win32_raw_waits(const struct agx_shader_part *p)
 {
    static FILE *sink;
    if (!sink) {
@@ -1574,8 +1577,7 @@ agx_win32_batch_waits(const struct agx_shader_part *p)
    if (!sink || !p->binary)
       return UINT32_MAX;
    uint8_t *code = (uint8_t *)p->binary + p->info.main_offset;
-   unsigned i = 0, loads = 0, bw = 0;
-   bool prev_wait = false;
+   unsigned i = 0, waits = 0;
    while (i + 1 < p->info.main_size) {
       if (code[i] == 0x08 && code[i + 1] == 0x00)
          break;
@@ -1583,20 +1585,11 @@ agx_win32_batch_waits(const struct agx_shader_part *p)
       if (len == 0)
          return UINT32_MAX;
       const unsigned l = (unsigned)abs(len);
-      if ((code[i] & 0x7f) == 0x38 && l == 2) { /* wait */
-         if (!prev_wait) {
-            bw += loads > 0;
-            loads = 0;
-         }
-         prev_wait = true;
-      } else {
-         prev_wait = false;
-         if ((code[i] & 0x7f) == 0x05) /* device_load */
-            ++loads;
-      }
+      if ((code[i] & 0x7f) == 0x38 && l == 2) /* wait */
+         ++waits;
       i += l;
    }
-   return bw;
+   return waits;
 }
 
 static void agx_win32_compile_shader_nir_inner(nir_shader *nir, struct agx_shader_key *key,
@@ -1620,7 +1613,7 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    agx_win32_compile_shader_nir_inner(clone, key, &spec);
    agx_win32_spec_active = false;
    --agx_win32_spec_depth;
-   const unsigned bw0 = agx_win32_batch_waits(out), bw1 = agx_win32_batch_waits(&spec);
+   const unsigned bw0 = agx_win32_raw_waits(out), bw1 = agx_win32_raw_waits(&spec);
    const bool keep = agx_win32_spec_moved > 0 &&
                      (agx_win32_spec_guarded_level() == 2 ||
                       (spec.info.stats.threads >= out->info.stats.threads && bw1 != UINT32_MAX && bw1 <= bw0));
