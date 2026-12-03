@@ -533,6 +533,11 @@ def main():
         if args.gpuva:
             c_flags.append('/DAPPLE_AGX_GPUVA_WINSYS=1')
             cpp_flags.append('/DAPPLE_AGX_GPUVA_WINSYS=1')
+        # K48 transplant (agx_win32_shader_replace.h): diagnostic builds only,
+        # never set by the standing recipe (tools/agx_diag_absent.py)
+        if os.environ.get('AppleAgxDiagShaderReplace') == 'true':
+            c_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
+            cpp_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
         toolchain = Path(r'C:\VS2022Community\VC\Tools\MSVC\14.44.35207')
         sdk = Path(r'C:\Program Files (x86)\Windows Kits\10')
         env = os.environ.copy()

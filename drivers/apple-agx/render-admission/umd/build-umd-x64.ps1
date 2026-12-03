@@ -41,6 +41,8 @@ $defines = @('/DAPPLE_AGX_UMD_NATIVE_FRONTEND=1', '/DADMISSION_UMD_PIPE_FACTORY_
 $resultText = Get-Content (Join-Path $Closure 'result.json') -Raw
 $dxil = $resultText -match 'agx_dxil_to_nir\.c'
 if ($dxil) { $defines += '/DAPPLE_AGX_D3D12_DXIL=1' }
+# K48 transplant: diagnostic builds only (vcxproj AppleAgxDiagShaderReplace): never set by the standing recipe
+if ($env:AppleAgxDiagShaderReplace -eq 'true') { $defines += '/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1' }
 $cflags = @($result.compiler.c_flags) + $defines
 $cppflags = @($result.compiler.cpp_flags) + $defines + @('/std:c++17')
 $agx = Join-Path $Repository 'drivers\apple-agx'

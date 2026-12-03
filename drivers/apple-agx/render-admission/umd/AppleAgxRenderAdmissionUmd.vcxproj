@@ -29,6 +29,7 @@
     <AppleAgxNativeFrontendDefinition Condition="'$(EnableNativeFrontend)' == 'true'">APPLE_AGX_UMD_NATIVE_FRONTEND=1;</AppleAgxNativeFrontendDefinition>
     <AppleAgxGpuvaDefinition Condition="'$(EnableGpuvaWinsys)' == 'true'">APPLE_AGX_GPUVA_WINSYS=1;</AppleAgxGpuvaDefinition>
     <AppleAgxFrameReceiptDefinition Condition="'$(EnableGpuvaWinsys)' == 'true'">APPLE_AGX_EXP907_FRAME_RECEIPT=1;</AppleAgxFrameReceiptDefinition>
+    <AppleAgxDiagShaderReplaceDefinition Condition="'$(AppleAgxDiagShaderReplace)' == 'true'">APPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1;</AppleAgxDiagShaderReplaceDefinition>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(EnablePreparedNirOwner)' == 'true'">
     <ClCompile><PreprocessorDefinitions>APPLE_AGX_D3D12_PREPARED_NIR_OWNER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
@@ -39,7 +40,7 @@
     </ResourceCompile>
     <ClCompile>
       <AdditionalIncludeDirectories>include;..\include;..\..\shared\include;..\..\mesa\winsys;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
-      <PreprocessorDefinitions>$(AppleAgxUmdAdmissionTraceDefinition)$(AppleAgxNativeFrontendDefinition)$(AppleAgxGpuvaDefinition)$(AppleAgxFrameReceiptDefinition)%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>$(AppleAgxUmdAdmissionTraceDefinition)$(AppleAgxNativeFrontendDefinition)$(AppleAgxGpuvaDefinition)$(AppleAgxFrameReceiptDefinition)$(AppleAgxDiagShaderReplaceDefinition)%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
       <SDLCheck>true</SDLCheck>
