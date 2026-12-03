@@ -22,6 +22,8 @@ FEATURES = {
     "k48-replace": (b"APPLE_AGX_D3D12_SHADER_REPLACE", b"measure-d3d12-shader-replace-setup",
                     b"measure-d3d12-shader-replace", b"APPLE_AGX_D3D12_K48_GATE", b"measure-d3d12-k48-gate",
                     b"measure-d3d12-split-replay"),
+    # position-selective replace (traversal cut series; agx_win32_shader_replace.h, same define)
+    "replace-pos": (b"APPLE_AGX_D3D12_SHADER_REPLACE_POS", b"measure-d3d12-replace-pos"),
 }
 SUFFIXES = {".dll", ".sys", ".exe"}
 

@@ -7,6 +7,9 @@ K48 transplant hook (agx_win32_shader_replace.h), a diagnostic build feature:
   agx_compile_shader_nir, so the standing preprocessed source is unchanged (byte-identical off path);
 - the define reaches the closure, the arm64 vcxproj and the x64/x86 scripts only from AppleAgxDiagShaderReplace;
 - agx_diag_absent.py tells a standing package (markers absent) from a k48-replace package;
+- position mode (APPLE_AGX_D3D12_SHADER_REPLACE_POS=<p>/<period>, traversal cut series): the knob parser refuses
+  malformed values, the selector binds the shadow exactly at in-frame index p modulo the period and restarts at each
+  present, its code sits inside the define, and the knob does not combine with gate mode;
 - when the untracked transplant material exists, its offline address-arithmetic equality passes.
 """
 import os
@@ -60,6 +63,22 @@ int main(void) {
   printf("spec_bad %d %d %d\n", agx_win32_replace_spec("a8260e4297efffb:x", &h, &p),
          agx_win32_replace_spec("a8260e4297efffb3", &h, &p), agx_win32_replace_spec("g8260e4297efffb3:x", &h, &p));
   printf("fnv %08x\n", agx_win32_replace_fnv((const uint8_t *)"a", 1));
+  unsigned pp = 9, pn = 9;
+  printf("pos %d %u %u\n", agx_win32_replace_pos_spec("2/5", &pp, &pn), pp, pn);
+  printf("pos_edge %d %d\n", agx_win32_replace_pos_spec("0/1", &pp, &pn), agx_win32_replace_pos_spec("14/15", &pp, &pn));
+  printf("pos_bad %d %d %d %d %d %d %d %d\n", agx_win32_replace_pos_spec("5/5", &pp, &pn),
+         agx_win32_replace_pos_spec("1/0", &pp, &pn), agx_win32_replace_pos_spec("1/16", &pp, &pn),
+         agx_win32_replace_pos_spec("2", &pp, &pn), agx_win32_replace_pos_spec("/5", &pp, &pn),
+         agx_win32_replace_pos_spec("2/", &pp, &pn), agx_win32_replace_pos_spec("2/5x", &pp, &pn),
+         agx_win32_replace_pos_spec("0002/5", &pp, &pn));
+  struct agx_win32_replace_pos_state st = {0, 0};
+  char seq[64]; unsigned k = 0, idx = 0;
+  /* frame 1: 5 launches, frame 2: 10 launches (two cycles), frame 3: 3 launches */
+  const long frames[] = {1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3};
+  for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i)
+    seq[k++] = agx_win32_replace_pos_take(&st, frames[i], 2, 5, &idx) ? '1' : '0';
+  seq[k] = 0;
+  printf("take %s %u\n", seq, idx);
   return 0;
 }
 '''
@@ -86,6 +105,15 @@ class Header(unittest.TestCase):
     def test_apply(self):
         self.assertEqual(self.out["apply"], "1024 384 640 0 0 0 66 120 20 0 1 0 0")
         self.assertEqual(self.out["push_keep"], "90")
+
+    def test_pos_knob(self):
+        self.assertEqual(self.out["pos"], "1 2 5")
+        self.assertEqual(self.out["pos_edge"], "1 1")
+        self.assertEqual(self.out["pos_bad"], "0 0 0 0 0 0 0 0")
+
+    def test_pos_selector(self):
+        # the shadow exactly at index 2 of each 5-cycle; the counter restarts at each present; last index of frame 3 = 2
+        self.assertEqual(self.out["take"], "001000010000100001 2")
 
     def test_spec_and_fnv(self):
         self.assertEqual(self.out["spec"], "1 a8260e4297efffb3 C:\\k48.agxr")
@@ -123,14 +151,22 @@ class Wiring(unittest.TestCase):
     def test_gate_code_only_in_diagnostic_builds(self):
         ddi = (ROOT / "drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp").read_text()
         for needle in ("AgxD3d12OwnerK48Gate", "AgxD3d12OwnerShaderReplace", "gate_nth", "->shadow",
-                       "measure-d3d12-split-replay"):
+                       "measure-d3d12-split-replay", "pos_plus1", "pos_state", "agx_win32_replace_pos_take",
+                       "g_replace_present_seq", "measure-d3d12-replace-pos", "agx_win32_shader_replace.h"):
             self.assertTrue(inside(ddi, needle, self.D), needle)
         hdr = (WINSYS / "agx_d3d12_windows.h").read_text()
         for needle in ("AgxD3d12OwnerK48Gate", "AgxD3d12OwnerShaderReplaceGate"):
             self.assertTrue(inside(hdr, needle, self.D), needle)
         src = (WINSYS / "agx_d3d12_windows.cpp").read_text()
-        for needle in ("agx_d3d12_k48_gate.h", "K48Gate", "APPLE_AGX_D3D12_K48_GATE"):
+        for needle in ("agx_d3d12_k48_gate.h", "K48Gate", "APPLE_AGX_D3D12_K48_GATE", "APPLE_AGX_D3D12_SHADER_REPLACE_POS",
+                       "g_replace_pos", "AgxD3d12OwnerShaderReplacePos"):
             self.assertTrue(inside(src, needle, self.D), needle)
+        self.assertTrue(inside(hdr, "AgxD3d12OwnerShaderReplacePos", self.D))
+
+    def test_pos_mode_never_with_gate_and_compiles_ours(self):
+        src = (WINSYS / "agx_d3d12_windows.cpp").read_text()
+        self.assertIn("!g_shader_replace_gate && agx_win32_replace_pos_spec(knob, &pos, &period)", src)
+        self.assertIn("if ((g_shader_replace_gate || g_replace_pos) && !t_shader_replace_force) return NULL;", src)
 
     def test_define_only_from_the_switch(self):
         closure = (ROOT / "drivers/apple-agx/mesa/scripts/build-asahi-runtime-closure.py").read_text()
@@ -194,6 +230,11 @@ class DiagAbsent(unittest.TestCase):
                 self.assertEqual(agx_diag_absent.main([self.pkg(markers)]), 1)
                 self.assertEqual(agx_diag_absent.main([self.pkg(markers), "--expect", "k48-replace"]), 0)
                 self.assertEqual(agx_diag_absent.main([self.pkg(b"standing"), "--expect", "k48-replace"]), 1)
+                both = markers + b"".join(agx_diag_absent.FEATURES["replace-pos"])
+                self.assertEqual(agx_diag_absent.main([self.pkg(both), "--expect", "k48-replace",
+                                                       "--expect", "replace-pos"]), 0)
+                self.assertEqual(agx_diag_absent.main([self.pkg(markers), "--expect", "k48-replace",
+                                                       "--expect", "replace-pos"]), 1)
             finally:
                 sys.stdout = saved
 

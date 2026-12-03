@@ -107,4 +107,40 @@ static inline int agx_win32_replace_spec(const char *spec, unsigned long long *h
   return 1;
 }
 
+/* Position-selective replace (traversal cut series), APPLE_AGX_D3D12_SHADER_REPLACE_POS="<p>/<period>": the normal
+ * compile stays ours, the DDI compiles the shadow pipeline (the blob, as in gate mode) and binds it only for the
+ * launches of that pipeline whose in-frame index (its launches since the last Present DDI call) modulo <period> is
+ * <p>, the definition tools/agx_trav_gate.py positions() uses offline. 1 <= period <= 15 and p < period; anything else
+ * is malformed (0, knob off). */
+static inline int agx_win32_replace_pos_spec(const char *s, unsigned *pos, unsigned *period) {
+  unsigned p = 0, n = 0;
+  int dp = 0, dn = 0;
+  if (!s) return 0;
+  while (*s >= '0' && *s <= '9' && dp < 3) { p = p * 10u + (unsigned)(*s++ - '0'); ++dp; }
+  if (!dp || *s != '/') return 0;
+  ++s;
+  while (*s >= '0' && *s <= '9' && dn < 3) { n = n * 10u + (unsigned)(*s++ - '0'); ++dn; }
+  if (!dn || *s || n < 1u || n > 15u || p >= n) return 0;
+  *pos = p;
+  *period = n;
+  return 1;
+}
+
+/* per-pipeline launch counter, zero-initialised (frame 0 = before the first present) */
+struct agx_win32_replace_pos_state {
+  long frame;
+  unsigned count;
+};
+
+/* one launch of the pipeline while the present counter is <frame>: *index = its in-frame index; 1 = bind the shadow */
+static inline int agx_win32_replace_pos_take(struct agx_win32_replace_pos_state *st, long frame, unsigned pos,
+                                             unsigned period, unsigned *index) {
+  if (st->frame != frame) {
+    st->frame = frame;
+    st->count = 0;
+  }
+  *index = st->count++;
+  return period && *index % period == pos;
+}
+
 #endif

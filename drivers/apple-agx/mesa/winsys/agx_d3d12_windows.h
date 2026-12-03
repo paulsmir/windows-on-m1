@@ -323,6 +323,9 @@ HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *C
  * (see the gate header); K48GatePoll writes the gate file once its buffers are free. */
 unsigned AgxD3d12OwnerShaderReplaceGate(unsigned Tag, char *Dir, unsigned DirBytes);
 void AgxD3d12OwnerShaderReplaceForce(int On);
+/* Position mode (APPLE_AGX_D3D12_SHADER_REPLACE_POS=<p>/<period>, agx_win32_shader_replace.h): p + 1 for the shader
+ * the replace names, 0 otherwise; Period receives the period. The DDI binds the shadow pipeline at that position. */
+unsigned AgxD3d12OwnerShaderReplacePos(unsigned Tag, unsigned *Period);
 HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *Ours, const AGX_D3D12_COMPUTE *Shadow,
                              const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS],
                              const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],
