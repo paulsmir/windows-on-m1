@@ -94396,3 +94396,14 @@ EXP3073 ACTUAL 2026-12-03T13:55:12Z (refs EXP3073 BEFORE; cold standing boot run
 - "LAUNCH_GUARD AGX_GUARD ACCEPT mode=standing phase=pre source=last-known ...; AGX_GUARD ACCEPT mode=standing phase=post source=live package-30.0.3022.0-matches-record"; APPL0002 status=OK problem=CM_PROB_NONE drv=30.0.3022.0.
 - "STDBOOT_3073_DONE 3022 bound"; "STANDING_IMAGE_BACK EXP3073 m1n1 9bddd9aa (launcher PAIR + hash line; trace image absent), 3022 bound". Guest left up.
 - POST_KIT RebootPending 0, PendingFileRename 1. DISKGATE2 PASS after (ssd 21631 MiB).
+
+EXP3072 CORRECTION 2026-12-03T13:58:20Z (refs EXP3072 ACTUAL; architect ruling 2026-12-03):
+- The verdict FAIL NO_HELLO_OR_HANDOFF stands as printed. H1 (warm wake via IOP_PWR_STATE 0x220) is REJECTED as sufficient: the wake was sent and the write reached, but the IOP never popped.
+- The H1WW condition for the standing switch is met by "run and recovered clean". The warm-restart drill on l1prod is cancelled until there is a new hypothesis. Warm restart stays fail-closed, with cold recovery in standing.
+- DWM restarted 1336 -> 5712 during the drill, as the kit judged it (H1W_DWM RESTARTED; judged separately).
+- Order: K48R3M (pinned 9bddd9aa), then the standing switch, then SWX (to be sealed on the new pair).
+
+BENCH DISK NOTE 2026-12-03T13:58:20Z (no hardware run; architect approval 2026-12-03): lossless compress-verify.sh on the GM UMD logs of EXP3068 (minus oF1/oF2/oK1/aK1/aF1/aF2), EXP3070 (minus aC1/aF) and EXP3071 (all); EXP3072 has none.
+- Run 13:56:31-13:57:52Z: COMPRESS_VERIFY_DONE files=30 original_MiB=7429.
+- Kept plain and checked: those 8, plus EXP3062 gm3062oF1 and all EXP3064 logs. The GPU line confirmed no other plain-open pins. Nothing deleted.
+- Inside free 53176 -> 59933 MiB; SSD free 21061, need_ssd 19397; DISKGATE2 PASS.
