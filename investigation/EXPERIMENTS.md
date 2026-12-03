@@ -93681,3 +93681,36 @@ BENCH ADDENDUM (boot B, before the run):
 - Power: host-Mac port + hub charging input, no cable change mid-run.
 - Standing items: Wi-Fi not up: no profile (owner action pending). Every launch since EXP3028 shows profiles=0 -> WFUP_STOP. The P6 helper gwf/guest_wifi_find.py, purged from the scratchpad since EXP3043, was restored 2026-12-03 (chainlint now follows $BK references).
 - Launcher launch-kbd3063.sh sha256 ba669b48063f38e8 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD ec80b464c.
+
+EXP3062 CORRECTION 2026-12-03T04:43:09Z (refs EXP3062 ACTUAL; architect ruling 2026-12-03):
+- The boot A hardware run is VALID. The sealed in-boot summary stays INVALID: the kit's string-tag defect, recorded verbatim in the ACTUAL.
+- The POST-HOC table in the ACTUAL is accepted as a labelled provisional reading: DELTA_FULL 0.1900, K1 0.1265, K2 0.1368, K3 0.1512.
+- The kit owner resealed the kit as r3: int tags, a real-log selftest, and new cuts K0 and K05. r3's own "cuts --part A" over the EXP3062 arm logs reproduces the post-hoc table exactly. File: evidence/gate/k48-cut-summary-A-r3.txt, sha256 ffb5d3743d0ff43ae38161b1961b6e57194f0c763dd1e8ab6ac1ce466c048ad2; it is the K48CUT_A_SUMMARY used for EXP3063.
+
+EXP3063 ACTUAL 2026-12-03T04:43:09Z (refs EXP3063 HARDWARE BEFORE; K48CUT boot B, chain3063.sh; KIT-K48CUT-8729d2a8e-r3, K48CUT_PART=B, K48CUT_A_SUMMARY = EXP3062 k48-cut-summary-A-r3.txt; package 30.0.3016.0; evidence .local/experiments/EXP3063-k48cut):
+- r3 kit: SHA256SUMS 3e468f5c, 86/86 OK. Unsealed __pycache__ was removed before the selftest.
+- Selftest 02:56:06-03:00:36Z: "CUT_SUMMARY_REAL OK n 3186 median 0.7312", LAST_KNOWN_UNCHANGED OK, SELFTEST_PASS rc=0. The real record sha256 was 522669... before and after.
+- Preflight: lastknown_fresh3.py 1e75941b printed "PASS ... launch_start=01:42:09Z(gate) end=LIVE@03:02:46Z run_uefi_pid=26920". Refuse cases EXP3060-lev-l1b and EXP3059-k48sw -> FAIL. hostsuites2 NONE; DISKGATE2 PASS; chainlint PASS.
+- Standing items: Wi-Fi not up: no profile (owner action pending). P6 now runs (GUEST_WIFI_NOT_FOUND).
+- Boot: CHAIN3063_START 03:02:50Z.
+  - DEVIATION: the previous guest had 3022 staged but not bound (Problem 28), so that package was removed before staging (REMOVE1 rc=0).
+  - Every step ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0; TOOL_SUITE PASS=119 FAIL=0; PERF_GATE gravitymark_hd_perf PASS worst=47.705 (+1.48 %).
+- Instrument gate oF: PASS_SORTED (50256 = 50256, no float word differs). Every ARMGUARD clean; every ARMCHECK receipt equals its blob's fingerprint; DEFJUDGE 24 OK.
+- Defender sig was 1.463.578.0 throughout B (1.463.577.0 in A). WU install at 03:15:38Z, before the instrument gate.
+- Cut summary (r3, in-boot), arm n/median ms:
+  - oF1 3156/0.7316, oF2 3177/0.7315; aF1 3209/0.5412, aF2 3204/0.5399;
+  - oK0 3711/0.0090, aK0 3696/0.0088; oK05 3683/0.0865, aK05 3714/0.0864;
+  - oK4 3596/0.5815, aK4 3629/0.4208; oK5 3577/0.6333, aK5 3600/0.4593;
+  - oK6 3183/0.7303, aK6 3204/0.5425.
+  - BASE_DRIFT oF 0.0001, aF 0.0013. DELTA_FULL 0.1907 CI [0.1898, 0.1919].
+  - DELTA (all VALID): K0 0.0002 [0.0001, 0.0002]; K05 0.0001 [-0.0001, 0.0003]; K4 0.1608 [0.1600, 0.1618]; K5 0.1740 [0.1727, 0.1755]; K6 0.1878 [0.1865, 0.1891].
+  - "K48CUT_CONTROL K6 ours |cut-full| 0.0012 m208 0.0017 (r 0.0015) INSTRUMENT_FAIL" -> "K48CUT_SERIES INVALID part B".
+- Registered reads, verbatim:
+  - "K48CUT_SHAPE INSTRUMENT_FAIL (cut_K6 != full within r on a side)"
+  - "K48CUT_K0 INVALID (valid A True B False; full A 0.19 B 0.1907; K1 in A True; K0 / K05 in B True / True)"
+- Waits: gates SS1 and SS1W1 passed. Base oF1/oF2/oF3 = 0.7316/0.7315/0.7311.
+  - SS1 dT -0.0037 [-0.0050, -0.0026] MERGE_CANCELS; SS1R -0.0038 MERGE_CANCELS -> "K48CUT_WAIT_VERDICT SS1 MERGE_CANCELS -> wait count is not a lever on k48; both wait switches stay off".
+  - SS1W1 dT -0.0068 [-0.0080, -0.0054]; SS1W1R -0.0073 -> "K48CUT_WAIT_VERDICT SS1W1 INCONCLUSIVE".
+- Rollback: GUARD_END AGX_GUARD ACCEPT (3022). DISK_END ssd 25599 / inside 56323 MiB OK (drop 5983). POST_KIT RebootPending 0, PendingFileRename 4. hostsuitewatch2 397 samples, nonnone=0. CHAIN3063_END rc=0 at 04:42:19Z; guest left up on 3022.
+- Verdict: the hardware run is clean. The registered B series is INVALID (m208 K6 control 0.0017 > r 0.0015), so SHAPE is INSTRUMENT_FAIL and K0 is INVALID. Wait SS1 MERGE_CANCELS; SS1W1 INCONCLUSIVE.
+  - Bench observation for the architect: the control miss is the size of the m208 base drift in this boot (0.0013), while drift up to 0.02 is tolerated. Next step per the architect's ruling.
