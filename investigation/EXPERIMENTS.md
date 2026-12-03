@@ -93841,3 +93841,20 @@ EXP3064 VERDICT 2026-12-03T06:48:11Z (refs EXP3064 ACTUAL; GPU line offline read
 - C2 DROP. The displayed rate on/off is 0.61 and 0.50 against a 0.98 floor; the present-interval spread is 23 ms on vs 6.27 ms off.
 - CAP indicated; the 1 ms follow test was not shown. C2 stays off.
 - poff1 stays INVALID as judged (Defender update in-arm), and no rerun was made; this verdict rests on the GPU line's reading of the clean arms.
+
+EXP3065 ACTUAL 2026-12-03T08:22:52Z (refs EXP3065 HARDWARE BEFORE; l1prod promotion boot; chain3065.sh -> run3065.sh -> l1run-prod.sh 3d3419ec + l1stops_prod.py 2b7d7923; image m1n1-idle-l1prod.macho 23e826a5, Mu IRQ01 170a91b4, STANDING 3022; evidence .local/experiments/EXP3065-lev-l1prod):
+- Arming: the first arm at 06:17:12Z was a bench error (a zsh wall-clock wait fell through). It ran only preflight and was stopped by exact PID before any guest action (chain3065-early-abort.out). Re-armed under bash at 06:35:00Z.
+- Preflight: lastknown_fresh3 PASS (EXP3064 live); DISKGATE2 PASS (ssd 32160, need 30505); PRESENCE_CLEAR; hostsuites2 NONE at 06:44:19Z, 06:44:34Z and 06:44:49Z; launch 06:45:00Z.
+- Detector gap: the GPU line's KIT-SWX selftest ran 06:38:00-06:45:58Z (and KIT-H1WW about 06:42-06:45Z). hostsuites2 and hostsuitewatch2 read NONE through it (relative args, stdin heredocs, kit-cwd tools). idle600_start was 07:03:14Z, after 06:45:58Z, so no measured step overlaps. Fixed for the next boots in hostsuites4.sh 8bf79253 (args + python '-I -' + kit/k48-cuts cwd).
+- Gate: STD_DONE 06:47:30Z; QUIET_GATE try=1 avail 3840 servicing 0. "L1P_GATE_OK disabled=0 selfcheck1=0 first=[HV: DEEPWFI v1 armed policy=xnu bound_us=0 exit_us=10 mode=3/2 eligible=P(cl1) ... retention=1 selfcheck=0]".
+- Measured:
+  - idle600 07:03:14-07:13:14Z: SMCIDLE PSTR_mean=6.84 PSTR_max=10.66 PHPC_mean=2.50 TCMz_mean=59.83; EXITRATE 107868/s.
+  - PERF gm3065p1: fps_frames=56.02, TEMPMAX boot_max=65; "PERF_GATE gravitymark_hd_perf PASS worst=47.584 baseline=47.007 delta=+1.23%".
+  - COLD_FULL gm3065f1 Score 8770 (reference 8727/8861/8843); SMCFULL f1 TCMz_max 100.4 (p1 92.0).
+  - Soak 1800 s 07:49:03-08:19:10Z.
+- Stops: L1P_STOPS_OK at idle600, p1, f1, soak300-1800 and end; deep_flat=[] every time. Final deep sums cpu4=15051522 cpu5=3550492 cpu6=2393865 cpu7=3894029 (4568 IDLE rows). GSIV 887 advancing and TDR 4101 = 0 at each check. TDRCOUNT tdr4101=0 bugcheck1001=0; fulllog_bugcheck=0, clock_watchdog=0.
+- Criteria: "L1P_CRIT PASS PSTR_mean=6.84 within_6.85+-0.15=True le_7.07=True perf_pass=True (bugcheck=0 watchdog=0)".
+- Runner artefact (not a registered criterion): "L1_CRIT soak FAIL samples=0 cpu5=PCPU1:0.00 cpu7=PCPU3:0.00 PCPM:0.00". l1run-prod.sh kept the m1n1 l1crit parser call in its soak block, and that parser needs IDLEPS rows, which this image (no IDLE_STATS) does not print. PCPU off-time is not measured in this boot.
+- Displayed-frames guard: not evaluable in this boot (no PRE/POST KMD receipt dumps around the PERF step); the architect ordered the separate guard arm EXP3066.
+- End: PRE_SHUTDOWN RebootPending 0, PendingFileRename 1. STDEND LAUNCH_WIFI_3065_ENDED 08:21:19Z; STANDING_RESTORED. hostsuitewatch2 384 samples, nonnone=0. CHAIN3065_END rc=0.
+- Verdict per the registered criteria: PASS. Promotion is the architect's ruling after the guard arm.
