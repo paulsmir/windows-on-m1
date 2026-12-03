@@ -19,7 +19,14 @@ Readings, as registered in H1RW-WARM-RESTART-CAUSE.md (ab36a91ec) before the run
               set. Its second registered clause (bit 0 = 0 while quiesced with RUN still on) is reported separately:
               EVALUATED when a +0x48 read exists after the window opened and before the RUN clear, else NOT_SAMPLED.
   OTHER       none of the above (e.g. RUNNING seen, or a POP without RUNNING): reported with the counts, no cause named.
-Prints ASCT_VERDICT <outcome> and the facts it used. Exit 0 for C1/C2/C3, 1 for OTHER, 2 for INVALID.
+Warm-wake reading (KIT-H1WW, C1 fix package 3029, H1-WARM-WAKE-C1-FIX.md; architect TODO 2026-12-02):
+  wake sent   after the RUN set, an INBOX0 (+0x8800) write of 0x0060000000000220 (IOP_PWR_STATE 0x220) followed by the
+              INBOX1 (+0x8808) write of endpoint 0. With the wake sent, C2 and C3 are decided first as above; otherwise
+              WAKE_POPPED (a POP after the wake) or WAKE_NO_POP_IN_WINDOW. The trace window ends 200 ms after the RUN
+              clear, so a missing POP inside it is NOT a wake failure: the wake is judged by the KMD receipts
+              (Wom1RtkitHelloSeen, completed mask, Wom1RtkitWarmCpuStatus) and the drill verdict. The fewer-than-2-samples
+              INVALID rule applies only without a wake (the fixed driver reads CPU_STATUS once, then wakes).
+Prints ASCT_VERDICT <outcome> and the facts it used. Exit 0 for C1/C2/C3/WAKE_*, 1 for OTHER, 2 for INVALID.
 """
 import re
 import sys
@@ -28,6 +35,7 @@ EV = re.compile(r"ASCT ev (\d+) t_us=(\d+) kind=(\d+) off=0x([0-9a-fA-F]+) val=0
 SUM = re.compile(r"HV: ASCT summary state=(\d+) end=(\S+) events=(\d+) dropped=(\d+)")
 CPU_CONTROL, CPU_STATUS, RUN, RUNNING, STOPPED = 0x44, 0x48, 1 << 4, 1 << 0, 1 << 1
 W, R, RB, POP = 1, 2, 3, 4
+INBOX0, INBOX1, WAKE_MSG = 0x8800, 0x8808, 0x0060000000000220
 
 
 def parse(text):
@@ -76,7 +84,13 @@ def verdict(events, summary):
               "status_samples_after": len(status), "pops_after": len(pops),
               # hex (EXP3052: the decimal list [40] was misread as 0x40; the register read 0x28)
               "status_values": ",".join(f"0x{v:x}" for v in sorted({e["val"] for e in status})) or "none"})
-    if len(status) < 2:
+    wk = next((k for k in range(len(after) - 1) if after[k]["kind"] == W and after[k]["off"] == INBOX0
+               and after[k]["val"] == WAKE_MSG and after[k + 1]["kind"] == W and after[k + 1]["off"] == INBOX1
+               and after[k + 1]["val"] == 0), None)
+    f["wake"] = "NOT_SENT" if wk is None else f"SENT t_us={after[wk]['t']}"
+    if wk is not None:
+        f["pops_after_wake"] = sum(1 for e in after[wk + 2:] if e["kind"] == POP)
+    if wk is None and len(status) < 2:
         f["why"] = f"{len(status)} CPU_STATUS sample(s) after the RUN set (< 2)"
         return "INVALID", f
     f["write_reached"] = None if rb is None else bool(rb["val"] & RUN)
@@ -87,6 +101,8 @@ def verdict(events, summary):
         return "C2", f
     if any(e["val"] & STOPPED for e in status):
         return "C3", f
+    if wk is not None:
+        return ("WAKE_POPPED" if f["pops_after_wake"] else "WAKE_NO_POP_IN_WINDOW"), f
     if all(not e["val"] & (RUNNING | STOPPED) for e in status) and not pops:
         return "C1", f
     return "OTHER", f
@@ -101,7 +117,7 @@ def main(argv):
     outcome, f = verdict(events or [], summary)
     print("ASCT_FACTS " + " ".join(f"{k}={v}" for k, v in f.items()))
     print(f"ASCT_VERDICT {outcome}")
-    return {"C1": 0, "C2": 0, "C3": 0, "OTHER": 1}.get(outcome, 2)
+    return {"C1": 0, "C2": 0, "C3": 0, "WAKE_POPPED": 0, "WAKE_NO_POP_IN_WINDOW": 0, "OTHER": 1}.get(outcome, 2)
 
 
 if __name__ == "__main__":

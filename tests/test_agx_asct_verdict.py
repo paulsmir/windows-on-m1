@@ -7,7 +7,11 @@ the run (H1RW-WARM-RESTART-CAUSE.md, ab36a91ec) plus INVALID:
 - C2 (read-back bit 4 = 0) is decided before C3 / C1; C3 = STOPPED seen after the RUN set; C1 = no RUNNING, no STOPPED and
   no POP after it; RUNNING seen = OTHER (no cause named);
 - the C1 quiesced clause is NOT_SAMPLED when no +0x48 read precedes the RUN clear (our stop path reads none);
-- the line format is the one hv_asc_trace.c prints (printf formats copied below), and the LAST record of a log counts.
+- the line format is the one hv_asc_trace.c prints (printf formats copied below), and the LAST record of a log counts;
+- KIT-H1WW warm wake: the 0x0060000000000220 INBOX write on endpoint 0 after the RUN set is reported (SENT / NOT_SENT),
+  a POP after it gives WAKE_POPPED, none gives WAKE_NO_POP_IN_WINDOW (not a failure), a single CPU_STATUS read before the
+  wake is not INVALID, STOPPED is still C3, a wake on another endpoint or with another payload is not a wake, and the real
+  EXP3052 trace (no wake) keeps its C1.
 """
 import pathlib
 import sys
@@ -46,6 +50,14 @@ STOP = [(0, 1, 0x8800, 0x00B0000000000010, 0), (1, 1, 0x8808, 0, 0), (900, 4, 0x
 def warm(status, readback=0x10, pops=()):
     ev = STOP + [(35000, 2, 0x44, 0x0, 0), (35001, 1, 0x44, 0x10, 0), (35002, 3, 0x44, readback, 0x10)]
     ev += [(35003 + k, 2, 0x48, s, 0) for k, s in enumerate(status)]
+    ev += [(36000 + k, 4, 0x8838, p, 0) for k, p in enumerate(pops)]
+    return ev
+
+
+def woke(status, pops=(), msg=0x0060000000000220, ep=0, readback=0x10):
+    ev = STOP + [(35000, 2, 0x44, 0x0, 0), (35001, 1, 0x44, 0x10, 0), (35002, 3, 0x44, readback, 0x10)]
+    ev += [(35003 + k, 2, 0x48, s, 0) for k, s in enumerate(status)]
+    ev += [(35100, 1, 0x8800, msg, 0), (35101, 1, 0x8808, ep, 0)]
     ev += [(36000 + k, 4, 0x8838, p, 0) for k, p in enumerate(pops)]
     return ev
 
@@ -115,6 +127,39 @@ class AsctVerdict(unittest.TestCase):
     def test_last_record_counts(self):
         o, _ = self.run_log(log(warm([0x2, 0x2])) + log(warm([0x0, 0x0])))
         self.assertEqual(o, "C1")
+
+
+class WarmWake(unittest.TestCase):
+    run_log = AsctVerdict.run_log
+
+    def test_wake_then_pop(self):
+        o, f = self.run_log(log(woke([0x28], pops=(0x0010000000000001,))))
+        self.assertEqual(o, "WAKE_POPPED", f)
+        self.assertEqual((f["wake"], f["pops_after_wake"]), ("SENT t_us=35100", 1))
+
+    def test_wake_without_pop_in_window_is_not_a_failure(self):
+        o, f = self.run_log(log(woke([0x28])))
+        self.assertEqual(o, "WAKE_NO_POP_IN_WINDOW", f)
+
+    def test_stopped_is_still_c3_with_a_wake(self):
+        o, f = self.run_log(log(woke([0x2])))
+        self.assertEqual(o, "C3", f)
+
+    def test_lost_write_is_still_c2_with_a_wake(self):
+        o, f = self.run_log(log(woke([0x28], readback=0x0)))
+        self.assertEqual(o, "C2", f)
+
+    def test_other_payload_or_endpoint_is_not_a_wake(self):
+        for kw in ({"msg": 0x0060000000000010}, {"ep": 1}):
+            o, f = self.run_log(log(woke([0x28], **kw)))
+            self.assertEqual(f["wake"], "NOT_SENT", kw)
+            self.assertEqual(o, "INVALID", kw)   # one status sample, no wake
+
+    @unittest.skipUnless(EXP3052.exists(), "EXP3052 trace not on this host")
+    def test_real_exp3052_has_no_wake_and_stays_c1(self):
+        events, summary = V.parse(EXP3052.read_text(errors="ignore"))
+        o, f = V.verdict(events or [], summary)
+        self.assertEqual((o, f["wake"]), ("C1", "NOT_SENT"), f)
 
 
 if __name__ == "__main__":
