@@ -94970,3 +94970,4 @@ L1PROD STANDING SWITCH APPLIED 2026-12-03T17:49:22Z (refs L1PROD PROMOTION RULED
 - "SWITCH_DONE standing_pair.m1n1=23e826a5"
 - STANDING.json sha256 b090818a -> 038ad26d. Backups: STANDING.json.pre-l1prod-20261203T174920Z.bak and AGX-LAST-KNOWN.json.pre-l1prod-switch-20261203T174920Z.bak. Recovery m1n1 = previous_standing_m1n1 9bddd9aa.
 - The switch counts as standing only after the EXP3077 proof boot PASS.
+- CORRECTION 2026-12-03T17:55:09Z to the L1PROD STANDING SWITCH APPLIED note: the SWITCH_START quote is not verbatim. The log names the absolute STANDING.json path, shortened here to .local/experiments/STANDING.json for redaction. All other fields are as logged. Found by the new quotecheck.py (every quoted string must occur in the evidence).
