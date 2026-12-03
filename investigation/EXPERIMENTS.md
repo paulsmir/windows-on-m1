@@ -95170,3 +95170,15 @@ Per arm (fps | compute_exact ms/frame | coverage | render_span ms/frame | anchor
 - EXP3075: oF1 54.915 | 11.222 | 1.000 | 6.289 | 10.85; SM 54.991 | 11.139 | 1.000 | 6.316 | 10.97; M1 55.001 | 11.208 | 1.000 | 6.296 | 10.81; SMR 55.122 | 11.139 | 1.000 | 6.297 | 10.92; oF2 54.734 | 11.239 | 1.000 | 6.310 | 10.82; oK1 62.999 | 10.433 | 1.000 | 4.758 | 11.00; aF1 55.456 | 11.032 | 1.000 | 6.302 | 10.86; aK1 63.457 | 10.307 | 1.000 | 4.767 | 11.22.
 - EXP3075 derived: oF mean 11.2305, spread 0.017; SM mean 11.139; oF - SM = +0.0915 ms/frame; oF - M1 = +0.0225; oK1 - aK1 = +0.126.
 - Coverage is 1.000 on every arm (all v3 readings valid). The registered k48 verdicts of both experiments use the per-launch timing, not this line, and are unchanged.
+
+EXP3080 HARDWARE BEFORE (written after the run, 2026-12-03T21:46:04Z): the kit refused before its own launcher wrote the BEFORE, so this entry records the intended run.
+- Intended: KIT-L1CSE2-ae6a27926 (SHA256SUMS 3206ca3a, 73/73 OK), candidate AGX-L1R2-ae6a27926-signed 30.0.3033.0 (SHA256SUMS a21426ad, 8/8 OK), on the EXP3079-k48war guest (left up, 3022 bound). BEFORE body: scratchpad bef3080body.txt (BEFORE-L1CSE2 5c29a8b8 plus the bench addendum: the architect's KEEP rule on jobsplit3 73be5c36, Defender step last before the samples).
+- Armed 20:59:34Z (chain3080.sh, chainlint PASS, kit selftest SELFTEST_PASS 20:59:16Z), launch planned 21:45:00Z.
+
+EXP3080 ACTUAL 2026-12-03T21:46:04Z (chain3080.sh; evidence .local/experiments/EXP3080-l1cse2):
+- Defender step at 21:20:26Z: "SIGUPD_BEFORE av=1.463.590.0", "SIGUPD_AFTER av=1.463.590.0", "SIGUPD_DONE rc=0". Quiet loop: try=1 busy=0 mousocore=0 at 21:20:29Z.
+- Samples at 21:44:20Z, 21:44:36Z and 21:44:52Z: HOSTSUITES7 NONE and guest_MoUsoCoreWorker=0 each time. "KIT_LAUNCH_ACTUAL (planned 214500)".
+- Kit refusal, verbatim: "GATE_BOOT_3080_FAIL candidate carries diagnostic markers (cand-diag.txt)". cand-diag.txt: "DIAG_ABSENT c84-ingress markers 0/4 (want ABSENT)", "DIAG_PARTIAL k48-replace markers 1/6 (want ABSENT)", "DIAG_CHECK FAIL".
+- The matching marker (bench scan of the candidate binaries): measure-d3d12-split-replay, in 3 binaries; the other five k48-replace markers are in 0. The kit README says the candidate is "3032 + L1 r2 + split-replay receipt", so the receipt is intended. The kit's tools/agx_diag_absent.py lists the same string under "k48-replace" (want ABSENT). The kit's diagnostic check contradicts its own candidate, and its selftest does not run that check on the real candidate.
+- No guest action: no staging, no boot, no package change; the guest stays the EXP3079 guest on 3022 (run_uefi alive). DISK_END ssd=36495 OK; "HOSTSUITES_SAMPLES 96 nonnone=0". "CHAIN3080_END rc=1" at 21:45:02Z. The chain's defjudge step raised FileNotFoundError on the absent kit run.log (the kit never started its steps); harmless, recorded.
+- Verdict: KIT DEFECT (refused at the candidate diagnostic gate; not a hardware or candidate result). The sealed kit is not patched by the bench; the fix and a reseal belong to the GPU line.
