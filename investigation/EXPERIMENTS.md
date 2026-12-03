@@ -93812,3 +93812,11 @@ EXP3064 ACTUAL 2026-12-03T06:08:26Z (refs EXP3064 HARDWARE BEFORE; C2PE, chain30
 - Rollback: GUARD_END AGX_GUARD ACCEPT (package 30.0.2883.0 matches the record); the guest is on 2883 as registered. DISK_END ssd 23656 / inside 54545 MiB OK. POST_KIT RebootPending 0, PendingFileRename 4. hostsuitewatch2 107 samples, nonnone=0. CHAIN3064_END rc=0 at 06:06:54Z.
 - No in-boot verdict line: the analysis is offline (C2P-PRESENT-RECONCILIATION.md). CSVs and summaries were handed to the GPU line (evidence/gate/etw/pres-gm3064*.csv, c2p-*.txt).
 - Verdict: run VALID and clean. poff1 is marked by DEFJUDGE. The result reads on 3018/2883 only; transfer to 3022 is the architect's separate ruling. Next: restage3022, guard ACCEPT 3022, then the l1prod promotion boot.
+
+BENCH DISK NOTE 2026-12-03T06:16:47Z (no hardware run; architect approval 2026-12-03, extended lossless scope):
+- Scope: the gm-*/*-umd.log files of EXP3059-k48sw, EXP3062-k48cut and EXP3063-k48cut, 44 files, 10261 MiB plain. EXP3064-c2pe stays plain until the GPU line reports the C2P reconciliation done.
+- KEEP: EXP3062-k48cut/evidence/gate/gm-gm3062oF1/gm3062oF1-umd.log (the r3 selftest pin), only. Kits checked: KIT-K48CUT-8729d2a8e-r3, KIT-TRAVCUT-d0b73d0a1, KIT-K48R3-8729d2a8e, KIT-SWX-af609fcb6.
+  - Path grep: the only log path is the oF1 pin; the other umd.log references are templated per boot.
+  - Hash grep: 156 pinned 64-hex values against the 44 candidate sha256 -> 0 hits.
+- Tool: compress-verify.sh (gzip -6, gzip -t, sha256 of the decompressed stream equal to the plain sha256 before the plain file is removed, one manifest row each in COMPRESSED_LOGS_MANIFEST.tsv). Run 06:14:14-06:16:13Z: COMPRESS_VERIFY_DONE files=44 original_MiB=10261. Nothing else deleted.
+- Freed: inside-image free 54546 -> 63829 MiB (+9283), SSD free 23655 -> 27074 MiB (+3419); DISKGATE2 PASS.
