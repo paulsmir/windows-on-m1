@@ -93186,3 +93186,10 @@ PASS (A13 build note): deep > 0 on cpu4-7, irq wakes > 0, every IDLE line sc=sys
 STOP-predicate dry run: l1stops.py on doc-format lines (OK / sc=sys:2 -> L1_STOP / DISABLED -> L1_GATE_FAIL) and on the real EXP2962 A-image log (no sc fields -> OK); flat-887 stop fires on a synthetic flat sequence. No real B line exists yet.
 Stop-check asymmetry: l1stops checks run in this arm only (L1=1), following from the image. Evidence .local/experiments/EXP3060-lev-l1b/.
 - Launcher launch-kbd3060.sh sha256 b651b6f5ee55c4fd (launch-kbd.sh 26ea26b598a9d2b9); m1n1 aba559e72d980b898d6915f3f99b9af61676024ffe7c6f528c08120ced6abacb; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5b0a0899b.
+
+EXP3061 HARDWARE BEFORE 2026-12-03T00:44:47Z:
+Cold standing boot after EXP3060 (L1 pair repeat on non-standing idle images f34b8efd / aba559e7): STANDING 30.0.3022.0 on the standing pair m1n1 9bddd9aa + Mu 170a91b4. No experiment variable.
+WHY THIS HYPOTHESIS: (1) both EXP3060 arms ran non-standing m1n1 images; an HV image other than the standing one must not carry into the next experiment (EXP3049 chain rule); (2) the standing pair is the validated profile (STANDING.json).
+Expected: launcher guard standing ACCEPT pre/post on 3022, APPL0002 OK drv 30.0.3022.0, PAIR m1n1 9bddd9aa mu 170a91b4 in lc/start.out, quoted pair "9bddd9aa…61691  …m1n1-standing-socps-9bddd9aa.macho" in launch-wifi3061.sh, no f34b8efd / aba559e7. Failure: any not read back -> recovery path.
+Wi-Fi: NOT RUN. Power: host-Mac port + hub charging input. Evidence: .local/experiments/EXP3061-std/.
+- Launcher launch-kbd3061.sh sha256 3db259c73f656a2b (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a4b3b43d1.
