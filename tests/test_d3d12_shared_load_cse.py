@@ -12,6 +12,9 @@ the same SSA offset, a write-free loop), if the switch acts on any value other t
 changes any of the 82 GravityMark compute compiles (binary FNV pinned from the base compiler 48429593f), if I1's cases
 change with both switches on, or if the real k48 / traversal / k49 compiles change from their recorded off / on values
 (local loads must drop and occupancy hold; the recorded instruction and register costs are pinned exactly).
+L1 r2 invariant (architect 2026-12-03, SHARED-LOAD-CSE-L1-R2.md): with the switch on, no GravityMark compute kernel
+compiles to fewer threads or more raw waits than the same kernel with it off (EXP3071: L1 as compiled cost +0.17 ms per
+frame; de951f8f fell from 832 to 768 threads and fc87b286 gained a wait).
 """
 import json
 import os
@@ -29,6 +32,7 @@ CAPS = (_EXPS / 'EXP1969-no-wait/evidence/shader-capture') if _EXPS else Path('/
 DATA = Path(__file__).with_name('data')
 OFF_PIN = DATA / 'l1_gm_compute_off_fnv.json'
 REAL_PIN = DATA / 'l1_real_kernels.json'
+ROOT_VIEWS = DATA / 'l1_root_views.json'
 # Hand-written contract per --synthetic-shared-cse mode (tests/dxil_agx_cost_fixture.c): tested loads left with the
 # switch on. Every mode leaves 2 with it off; the fixture itself exits 4 when it does not (the two loads sit in
 # different blocks, because the default shared-load vectorizer already merges same-block re-reads).
@@ -127,6 +131,28 @@ class SharedLoadCse(unittest.TestCase):
         cost = next(l for l in out.splitlines() if l.startswith('COST '))
         field = lambda k: int(re.search(rf'\b{k} (\d+)', cost).group(1))
         return [ops.count('lload'), field('instrs'), field('gprs'), field('threads')]
+
+    def prod(self, capture, rv, setting, *extra, **env):
+        """(threads, raw waits, binary fnv, stdout) of one production compile; raw waits = every wait of the main part,
+        the keep rule's metric (agx_win32_raw_waits)."""
+        out = self.run_fixture([str(capture), '--production', f'--root-views={rv}', '--soft-fault-loads',
+                                '--print-selected', *extra], APPLE_AGX_SHARED_LOAD_CSE=setting, **env)
+        main = out.split('SELECTED MAIN BEGIN\n')[1].split('SELECTED MAIN END')[0]
+        ops = re.findall(r'^[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]+[ \t]+(\S+)', main, re.M)
+        cost = next(l for l in out.splitlines() if l.startswith('COST '))
+        return (int(re.search(r'\bthreads (\d+)', cost).group(1)), ops.count('wait'),
+                re.search(r'\bbinary-fnv (\S+)', cost).group(1), out)
+
+    @unittest.skipUnless(ROOT_VIEWS.exists() and CAPS.exists(), 'GravityMark captures or root views missing')
+    def test_switch_on_never_lowers_occupancy_or_adds_waits(self):
+        views = json.loads(ROOT_VIEWS.read_text())['root_views']
+        caps = sorted(CAPS.glob('*-s5-r0.bin'))
+        self.assertEqual(sorted(views), [c.name for c in caps])
+        for c in caps:
+            with self.subTest(capture=c.name):
+                off, on = self.prod(c, views[c.name], '0'), self.prod(c, views[c.name], '1')
+                self.assertGreaterEqual(on[0], off[0], 'threads must not drop with L1 on')
+                self.assertLessEqual(on[1], off[1], 'raw waits must not rise with L1 on')
 
     @unittest.skipUnless(REAL_PIN.exists() and CAPS.exists(), 'GravityMark captures or recorded kernel values missing')
     def test_real_kernels_drop_rereads_without_cost(self):
