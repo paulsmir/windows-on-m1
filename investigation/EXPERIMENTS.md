@@ -93791,3 +93791,24 @@ BENCH ADDENDUM (before the run, 2026-12-03):
 - Power: host-Mac port + hub charging input, no cable change mid-run.
 - Standing items: Wi-Fi not up: no profile (owner action pending).
 - Launcher launch-kbd3064.sh sha256 4fd1ff0a3abe52aa (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 911d89b2c.
+
+EXP3064 ACTUAL 2026-12-03T06:08:26Z (refs EXP3064 HARDWARE BEFORE; C2PE, chain3064.sh; KIT-C2PE-2b8853a91, package 30.0.3018.0 over sealed base 2883 by design; evidence .local/experiments/EXP3064-c2pe):
+- Start protocol: the architect confirmed a planned 05:40:00Z start, with the GPU line held off from 05:25Z.
+  - Selftest 05:25:03-05:25:40Z: hostsuites2 NONE; PREAMBLE_RUN_OK x2, KIT_IMPORT_CLOSURE_OK 21, KIT_DRYRUN_OK rc=0, KIT_FOREIGN_NAMES_OK, SELFTEST_PASS. The real AGX-LAST-KNOWN.json sha256 was 3b92f3a5dd183454... before and after.
+  - hostsuites2 05:39:16Z, 05:39:31Z and 05:39:46Z: NONE x3. CHAIN3064_LAUNCH_ACTUAL 05:40:00Z.
+  - lastknown_fresh3: PASS (EXP3063 live, end=LIVE@05:40:00Z).
+- Standing items: Wi-Fi not up: no profile (owner action pending); P6 GUEST_WIFI_NOT_FOUND.
+- Boot: the guest entered on 3022 staged and unbound (Problem 28) through the DEVIATION path. PKG_BOUND 30.0.3018.0 PASS.
+  - Every step ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0. TOOL_SUITE PASS=119 FAIL=0. PERF_GATE gravitymark_hd_perf PASS worst=47.569 (+1.20 %).
+- Arms (GM HD PERF windowed 1280x720; 8 s ETW windows; etw 3/3 fetched each):
+  - poff1: fps 55.647. DEFER n 0. PRESENT n 4176, interval median 19.903 ms (p10 17.994, p90 24.056). c2_path {255: 4176}. WAIT_PERIODS {1: 580, 2: 1668, 3+: 2092}.
+  - pon1: fps 54.567.
+    - SETUP [[3,1,1,1,1,1]]. DEFER n 3704, reasons {1: 1992, 2: 1712}, kinds {1: 2793, 2: 911}, depth_max 5.
+    - REPLAY deferred_us p50 17172 / p90 33391 / max 61361, replay_us p50 2543. FAIL {}. FINAL [7322, 3618, 3704, 3704, 0, 0, 2487, 5, 4].
+    - PRESENT n 2670, median 33.894 ms (p10 20.035, p90 43.241). c2_path {0: 1759, 2: 911}. WAIT_PERIODS {1: 1704, 2: 1627, 3+: 373}.
+  - poff2: fps 55.854. DEFER n 0. PRESENT n 4201, median 19.74 ms.
+  - pon2: fps 54.643. DEFER n 3425, reasons {1: 2056, 2: 1369}. REPLAY deferred p50 16725 / p90 30636 / max 47567. FAIL {}. PRESENT n 2606, median 35.331 ms.
+- DEFJUDGE: p1, p2, pon1, poff2 and pon2 OK. "gm3064poff1 INVALID ref=1.463.578.0/1.1.26100.4 poll_change=1.463.581.0/1.1.26100.4 install_in_arm=[... Security Int...]": a Defender intelligence update was installed inside poff1 (lastWUinstall 05:52:35Z).
+- Rollback: GUARD_END AGX_GUARD ACCEPT (package 30.0.2883.0 matches the record); the guest is on 2883 as registered. DISK_END ssd 23656 / inside 54545 MiB OK. POST_KIT RebootPending 0, PendingFileRename 4. hostsuitewatch2 107 samples, nonnone=0. CHAIN3064_END rc=0 at 06:06:54Z.
+- No in-boot verdict line: the analysis is offline (C2P-PRESENT-RECONCILIATION.md). CSVs and summaries were handed to the GPU line (evidence/gate/etw/pres-gm3064*.csv, c2p-*.txt).
+- Verdict: run VALID and clean. poff1 is marked by DEFJUDGE. The result reads on 3018/2883 only; transfer to 3022 is the architect's separate ruling. Next: restage3022, guard ACCEPT 3022, then the l1prod promotion boot.
