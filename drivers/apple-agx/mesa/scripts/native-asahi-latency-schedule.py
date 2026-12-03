@@ -39,6 +39,11 @@ store to a later load of the same bytes when no barrier and no other
 invocation's write can intervene (agx_win32_shared_forward). Default off
 pending hardware timing.
 
+L1: APPLE_AGX_SHARED_LOAD_CSE=1 lets a compute load_shared take the value of
+an earlier load_shared of the same bytes when the earlier dominates it and no
+barrier and no workgroup-memory write that may overlap can intervene
+(agx_win32_shared_load_cse). Default off pending hardware timing.
+
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
@@ -1544,6 +1549,148 @@ agx_win32_shared_forward(nir_shader *nir)
 '''
 
 
+# L1 (side note SHARED-LOAD-CSE-L1.md): GravityMark's k48, traversal and k49
+# re-read uniform workgroup slots after their publishing barrier at every use
+# (uniform threadgroup re-reads 7 / 6 / 8 vs Apple's 0 / 2 / 1). nir_opt_cse
+# never merges load_shared (CAN_ELIMINATE, not CAN_REORDER) and I1 only
+# forwards a store inside its own barrier segment. APPLE_AGX_SHARED_LOAD_CSE=1
+# replaces such a re-read with the earlier load's value under I1's region rule;
+# default off pending a hardware D test (I-class). Read once per process.
+SHARED_LOAD_CSE = r'''/* L1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_LOAD_CSE=1):
+ * workgroup-memory load CSE in compute shaders. A load_shared L2 takes the
+ * value of an earlier load_shared L1 only when
+ *  1 both read the same bytes: equal base and either equal constant offsets or
+ *    the same SSA offset; equal bit size; L2's components are a prefix of
+ *    L1's; neither is volatile or atomic;
+ *  2 L1 dominates L2;
+ *  3 no instruction that can run after L1 and before L2 in this invocation
+ *    (agx_win32_sf_region_clean: a loop that contains L2 but not L1
+ *    contributes its whole body) is a barrier of any kind or a
+ *    workgroup-memory write that may overlap L2's bytes (an unknown address,
+ *    or an L2 with a non-constant offset, overlaps everything);
+ *  4 the shader has no call and no deref access to workgroup memory.
+ * Without a barrier between L1 and L2 no other invocation's write is ordered
+ * before L2, so L2 may observe the same value as L1; every barrier kills. */
+static bool
+agx_win32_shared_load_cse_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_SHARED_LOAD_CSE");
+      enabled = env && env[0] == '1' && !env[1];
+   }
+   return enabled != 0;
+}
+
+/* rule 1; [*lo, *hi) = L2's bytes, the whole range when its offset is not constant */
+static bool
+agx_win32_lc_same_bytes(nir_intrinsic_instr *a, nir_intrinsic_instr *b, int64_t *lo, int64_t *hi)
+{
+   if (a->def.bit_size != b->def.bit_size || b->def.num_components > a->def.num_components ||
+       nir_intrinsic_base(a) != nir_intrinsic_base(b) ||
+       ((nir_intrinsic_access(a) | nir_intrinsic_access(b)) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+      return false;
+   if (nir_src_is_const(a->src[0]) && nir_src_is_const(b->src[0])) {
+      if (nir_src_as_uint(a->src[0]) != nir_src_as_uint(b->src[0]))
+         return false;
+      *lo = (int64_t)nir_intrinsic_base(b) + (int64_t)nir_src_as_uint(b->src[0]);
+      *hi = *lo + (int64_t)(b->def.bit_size / 8) * b->def.num_components;
+      return true;
+   }
+   if (a->src[0].ssa != b->src[0].ssa)
+      return false;
+   *lo = INT64_MIN / 2;
+   *hi = INT64_MAX / 2;
+   return true;
+}
+
+static bool
+agx_win32_lc_impl(nir_function_impl *impl)
+{
+   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index | nir_metadata_instr_index);
+   unsigned nl = 0, cap = 0;
+   nir_intrinsic_instr **loads = NULL;
+   bool refuse = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            refuse = true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_infos[intr->intrinsic].num_srcs > 0 && intr->src[0].ssa &&
+             (intr->intrinsic == nir_intrinsic_load_deref || intr->intrinsic == nir_intrinsic_store_deref ||
+              intr->intrinsic == nir_intrinsic_copy_deref || intr->intrinsic == nir_intrinsic_deref_atomic ||
+              intr->intrinsic == nir_intrinsic_deref_atomic_swap)) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || nir_deref_mode_may_be(d, nir_var_mem_shared))
+               refuse = true;
+            if (intr->intrinsic == nir_intrinsic_copy_deref) {
+               nir_deref_instr *e = nir_src_as_deref(intr->src[1]);
+               if (!e || nir_deref_mode_may_be(e, nir_var_mem_shared))
+                  refuse = true;
+            }
+            continue;
+         }
+         if (intr->intrinsic != nir_intrinsic_load_shared)
+            continue;
+         if (nl == cap) {
+            cap = cap ? cap * 2 : 32;
+            nir_intrinsic_instr **grown = realloc(loads, cap * sizeof(*loads));
+            if (!grown) {
+               free(loads);
+               return false;
+            }
+            loads = grown;
+         }
+         loads[nl++] = intr;
+      }
+   }
+   /* loads[] is in program order; a candidate L1 is any earlier load still present */
+   bool progress = false;
+   for (unsigned k = 1; k < nl && !refuse; ++k) {
+      nir_intrinsic_instr *l2 = loads[k];
+      for (unsigned j = 0; j < k; ++j) {
+         nir_intrinsic_instr *l1 = loads[j];
+         int64_t lo = 0, hi = 0;
+         if (!l1 || !agx_win32_lc_same_bytes(l1, l2, &lo, &hi))
+            continue;
+         nir_instr *i1 = &l1->instr, *i2 = &l2->instr;
+         if (i1->block == i2->block ? i1->index >= i2->index : !nir_block_dominates(i1->block, i2->block))
+            continue;
+         if (!agx_win32_sf_region_clean(impl, i1, i2, lo, hi))
+            continue;
+         nir_builder b = nir_builder_at(nir_before_instr(i2));
+         nir_def *v = nir_channels(&b, &l1->def, BITFIELD_MASK(l2->def.num_components));
+         nir_def_rewrite_uses(&l2->def, v);
+         nir_instr_remove(i2);
+         loads[k] = NULL;
+         progress = true;
+         break;
+      }
+   }
+   free(loads);
+   return !refuse && progress;
+}
+
+static bool
+agx_win32_shared_load_cse(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_shared_load_cse_enabled())
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool p = agx_win32_lc_impl(impl);
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+'''
+
+
 # SPEC1 (investigation/analysis/SPECULATE-GUARDED-LOADS.md): GravityMark's k49
 # (6cf11e8ab1db88bf) evaluates short-circuit conditions on fields of one
 # record: load field 193 -> test -> if -> load field 195 inside the arm. Apple's
@@ -2061,7 +2208,8 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + SPEC_GUARDED + REMAT + 'static void\nagx_optimize_nir(')
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT +
+                'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
     text = once(text, SPEC_KEEP_ANCHOR, SPEC_KEEP)
     text = once(text, '''   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
@@ -2069,6 +2217,8 @@ def project_compile(text):
                .modes = nir_var_mem_global | nir_var_mem_constant |''',
                 '''   /* I1 (native-asahi-latency-schedule.py): before the vectorizer */
    NIR_PASS(_, nir, agx_win32_shared_forward);
+   /* L1 after I1 (a forwarded load is no longer a CSE candidate) */
+   NIR_PASS(_, nir, agx_win32_shared_load_cse);
    NIR_PASS(_, nir, agx_win32_spec_guarded);
    NIR_PASS(_, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){

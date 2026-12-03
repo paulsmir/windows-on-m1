@@ -1169,6 +1169,86 @@ synthetic_shared_forward(unsigned mode)
    return b.shader;
 }
 
+/* L1: every lane reads one workgroup slot twice after a publishing barrier (lane 0 stores 0x41 @0, barrier); the
+ * oracle prints one FWD_LOAD per load_shared left, so 1 = the re-read took the first load's value, 2 = kept. The loads'
+ * values reach a store at byte 256 (outside every slot tested). "between" = between the first and the second load.
+ *  0 nothing between                                        -> CSE
+ *  1 a store @0 between                                     -> kept (overlapping write)
+ *  2 a store at lid*4 between                               -> kept (unknown address)
+ *  3 a shared atomic @64 between                            -> kept (any workgroup-memory atomic)
+ *  4 a workgroup execution barrier between                  -> kept (barrier)
+ *  5 a memory-only barrier between                          -> kept (barrier of any kind)
+ *  6 second load in a loop whose body later stores @0       -> kept (the back edge brings the store before it)
+ *  7 first load inside an if, second after it               -> kept (not dominated)
+ *  8 a store @64 between                                    -> CSE (disjoint bytes)
+ *  9 first load vec2 @0, second scalar @0                   -> CSE (prefix component)
+ * 10 first @0, second @4                                    -> kept (other bytes)
+ * 11 both at the same SSA offset lid*4                      -> CSE
+ * 12 both at offset lid*4, a store @64 between              -> kept (unknown bytes: every write kills)
+ * 13 second load in a loop without workgroup writes         -> CSE
+ * 14 first 16-bit @0, second 32-bit @0                      -> kept (bit size) */
+static nir_shader *
+synthetic_shared_cse(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "l1-shared-load-cse");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512;
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+#define L1_BARRIER(exec) nir_barrier(&b, .execution_scope = (exec), .memory_scope = SCOPE_WORKGROUP, \
+                                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared)
+#define L1_OBSERVE(v) nir_store_shared(&b, (v), nir_imm_int(&b, 256), .write_mask = 1, .align_mul = 4)
+   nir_push_if(&b, nir_ieq_imm(&b, lid, 0));
+   nir_store_shared(&b, nir_imm_int(&b, 0x41), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   L1_BARRIER(SCOPE_WORKGROUP);
+   nir_def *off = mode == 11 || mode == 12 ? nir_imul_imm(&b, lid, 4) : nir_imm_int(&b, 0);
+   nir_def *v1;
+   if (mode == 7) {
+      nir_push_if(&b, nir_ieq_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 0));
+      L1_OBSERVE(nir_load_shared(&b, 1, 32, off, .align_mul = 4));
+      nir_pop_if(&b, NULL);
+      v1 = nir_imm_int(&b, 0);
+   } else if (mode == 9) {
+      nir_def *v = nir_load_shared(&b, 2, 32, off, .align_mul = 8);
+      v1 = nir_iadd(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1));
+   } else if (mode == 14) {
+      v1 = nir_u2u32(&b, nir_load_shared(&b, 1, 16, off, .align_mul = 2));
+   } else {
+      v1 = nir_load_shared(&b, 1, 32, off, .align_mul = 4);
+   }
+   if (mode == 1)
+      nir_store_shared(&b, nir_imm_int(&b, 0x42), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+   if (mode == 2)
+      nir_store_shared(&b, lid, nir_imul_imm(&b, lid, 4), .write_mask = 1, .align_mul = 4);
+   if (mode == 3)
+      nir_shared_atomic(&b, 32, nir_imm_int(&b, 64), nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+   if (mode == 4)
+      L1_BARRIER(SCOPE_WORKGROUP);
+   if (mode == 5)
+      L1_BARRIER(SCOPE_NONE);
+   if (mode == 8 || mode == 12)
+      nir_store_shared(&b, lid, nir_imm_int(&b, 64), .write_mask = 1, .align_mul = 4);
+   nir_def *o2 = mode == 10 ? nir_imm_int(&b, 4) : off;
+   if (mode == 6 || mode == 13) {
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *v2 = nir_load_shared(&b, 1, 32, o2, .align_mul = 4);
+      L1_OBSERVE(nir_iadd(&b, v1, v2));
+      if (mode == 6)
+         nir_store_shared(&b, nir_iadd_imm(&b, v2, 1), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+      nir_break_if(&b, nir_uge_imm(&b, nir_iadd(&b, v2, lid), 0x48));
+      nir_pop_loop(&b, loop);
+   } else {
+      L1_OBSERVE(nir_iadd(&b, v1, nir_load_shared(&b, 1, 32, o2, .align_mul = 4)));
+   }
+   L1_BARRIER(SCOPE_WORKGROUP);
+#undef L1_BARRIER
+#undef L1_OBSERVE
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
 /* MC1 (APPLE_AGX_SPLIT_MEM_CHAINS): device load A (u0) is stored to threadgroup memory, then device load B (u0,
  * independent index) is stored to u1. Mode = what sits between "store A to threadgroup memory" and "load B":
  *  0 nothing: with split chains B may be scheduled above A's threadgroup store
@@ -1588,6 +1668,9 @@ main(int argc, char **argv)
       nir = synthetic_mem_chains(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-forward=%u", &reads) == 1 && reads <= 14) {
       nir = synthetic_shared_forward(reads);
+      shared_forward_oracle = true;
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-cse=%u", &reads) == 1 && reads <= 14) {
+      nir = synthetic_shared_cse(reads);
       shared_forward_oracle = true;
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-local-array=%u", &reads) == 1 && reads && reads <= 256) {
       nir = synthetic_local_array(reads);

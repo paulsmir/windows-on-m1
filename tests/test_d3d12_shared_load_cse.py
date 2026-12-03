@@ -1,0 +1,142 @@
+"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+L1 (APPLE_AGX_SHARED_LOAD_CSE=1) replaces a compute load_shared with the value of an earlier load_shared of the same
+bytes. That is only correct when nothing can change those bytes between the two loads as seen by this invocation. The
+test fails if the pass merges:
+- across a store that overlaps the bytes, a store with an unknown address, or a shared atomic;
+- across a barrier of any kind (execution or memory-only);
+- into a loop whose body writes the bytes after the second load (back edge);
+- when the first load does not dominate the second;
+- loads of other bytes, of another bit size, or an unknown offset across any workgroup write.
+It also fails if the pass stops merging the legal cases (nothing between, a disjoint store between, a prefix component,
+the same SSA offset, a write-free loop), if the switch acts on any value other than exactly "1", if switching it off
+changes any of the 82 GravityMark compute compiles (binary FNV pinned from the base compiler 48429593f), if I1's cases
+change with both switches on, or if the real k48 / traversal / k49 compiles lose the re-read drop or grow in
+instructions, registers or occupancy.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+from test_d3d12_latency_schedule import ROOT, load
+from test_dxbc_to_nir import local_tree
+
+_EXPS = local_tree('experiments')
+CAPS = (_EXPS / 'EXP1969-no-wait/evidence/shader-capture') if _EXPS else Path('/nonexistent')
+DATA = Path(__file__).with_name('data')
+OFF_PIN = DATA / 'l1_gm_compute_off_fnv.json'
+REAL_PIN = DATA / 'l1_real_kernels.json'
+# Hand-written contract per --synthetic-shared-cse mode (tests/dxil_agx_cost_fixture.c): load_shared left with the
+# switch on (every mode leaves 2 with it off).
+MERGED = {0: 'nothing between', 8: 'disjoint store between', 9: 'prefix component of a vec2 load',
+          11: 'same SSA offset', 13: 'loop without workgroup writes'}
+KEPT = {1: 'overlapping store between', 2: 'unknown-address store between', 3: 'shared atomic between',
+        4: 'execution barrier between', 5: 'memory-only barrier between', 6: 'loop body stores the slot after the load',
+        7: 'first load not dominating', 10: 'other bytes', 12: 'unknown offset with a store between',
+        14: 'bit size differs'}
+# Real kernels (hash, root views); off / on values (lload, instrs, gprs, threads) recorded from the first compile of
+# this pass in REAL_PIN, not assumed.
+KERNELS = {'k48': ('a8260e4297efffb3', '1f,3'), 'traversal': ('97ae4b027aa43c6c', '7f,3'),
+           'k49': ('6cf11e8ab1db88bf', '1f,3')}
+
+
+def clean_env(**extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
+    env.update({k: v for k, v in extra.items() if v is not None})
+    return env
+
+
+class SharedLoadCse(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='shared-load-cse-')
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.tool = load(ROOT / 'tools/agx_shader_cost.py', 'l1_shader_cost')
+        cls.binary = cls.tool.build(Path(cls.tmp.name))
+        if not cls.binary:
+            raise unittest.SkipTest('host Mesa / dxil-spirv trees not available')
+
+    def run_fixture(self, args, **env):
+        run = subprocess.run([str(self.binary), *args], env=clean_env(**env), capture_output=True, text=True,
+                             timeout=300)
+        self.assertEqual(run.returncode, 0, run.stderr[-3000:])
+        return run.stdout
+
+    def loads(self, setting, mode):
+        out = self.run_fixture([f'--synthetic-shared-cse={mode}', '--no-d3d-robust'],
+                               APPLE_AGX_SHARED_LOAD_CSE=setting)
+        return sum(1 for l in out.splitlines() if l == 'FWD_LOAD')
+
+    def test_contract_covers_every_mode(self):
+        self.assertEqual(sorted([*MERGED, *KEPT]), list(range(15)))
+
+    def test_legal_rereads_are_merged(self):
+        for mode, why in MERGED.items():
+            with self.subTest(mode=mode, why=why):
+                self.assertEqual(self.loads('0', mode), 2)
+                self.assertEqual(self.loads('1', mode), 1, why)
+
+    def test_illegal_rereads_are_kept(self):
+        for mode, why in KEPT.items():
+            with self.subTest(mode=mode, why=why):
+                self.assertEqual(self.loads('0', mode), 2)
+                self.assertEqual(self.loads('1', mode), 2, why)
+
+    def test_only_exactly_one_enables_the_pass(self):
+        for value in (None, '', '0', '2', '10', 'true', '1 '):
+            with self.subTest(value=value):
+                self.assertEqual(self.loads(value, 0), 2)
+
+    def test_i1_cases_unchanged_with_both_switches(self):
+        from test_d3d12_shared_forward import FORWARDED, KEPT as I1_KEPT
+        for mode in sorted([*FORWARDED, *I1_KEPT]):
+            with self.subTest(mode=mode):
+                args = [f'--synthetic-shared-forward={mode}', '--no-d3d-robust']
+                self.assertEqual(self.run_fixture(args, APPLE_AGX_SHARED_FORWARD='1', APPLE_AGX_SHARED_LOAD_CSE='1'),
+                                 self.run_fixture(args, APPLE_AGX_SHARED_FORWARD='1'))
+
+    def fnv(self, capture, setting):
+        out = self.run_fixture([str(capture), '--soft-fault-loads'], APPLE_AGX_SHARED_LOAD_CSE=setting)
+        line = next((l for l in out.splitlines() if l.startswith('COST ')), '')
+        m = re.search(r'\bbinary-fnv (\S+)', line)
+        return m.group(1) if m else None
+
+    @unittest.skipUnless(OFF_PIN.exists() and CAPS.exists(), 'GravityMark captures or off pin not on this host')
+    def test_off_is_byte_identical_on_all_gm_compute_compiles(self):
+        pin = json.loads(OFF_PIN.read_text())
+        caps = sorted(CAPS.glob('*-s5-r0.bin'))
+        self.assertEqual(len(caps), 82)
+        self.assertEqual(sorted(pin), [c.name for c in caps])
+        for c in caps:
+            for value in (None, '0', '2', '10'):
+                with self.subTest(capture=c.name, value=value):
+                    self.assertEqual(self.fnv(c, value), pin[c.name])
+
+    def real(self, setting, h, rv):
+        out = self.run_fixture([str(CAPS / f'{h}-s5-r0.bin'), '--production', f'--root-views={rv}',
+                                '--soft-fault-loads', '--print-selected'], APPLE_AGX_SHARED_LOAD_CSE=setting)
+        main = out.split('SELECTED MAIN BEGIN\n')[1].split('SELECTED MAIN END')[0]
+        ops = re.findall(r'^[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]+[ \t]+(\S+)', main, re.M)
+        cost = next(l for l in out.splitlines() if l.startswith('COST '))
+        field = lambda k: int(re.search(rf'\b{k} (\d+)', cost).group(1))
+        return [ops.count('lload'), field('instrs'), field('gprs'), field('threads')]
+
+    @unittest.skipUnless(REAL_PIN.exists() and CAPS.exists(), 'GravityMark captures or recorded kernel values missing')
+    def test_real_kernels_drop_rereads_without_cost(self):
+        pin = json.loads(REAL_PIN.read_text())
+        for name, (h, rv) in KERNELS.items():
+            with self.subTest(kernel=name):
+                off, on = self.real('0', h, rv), self.real('1', h, rv)
+                self.assertEqual(off, pin[name]['off'])
+                self.assertEqual(on, pin[name]['on'])
+                self.assertLess(on[0], off[0], 'uniform re-reads must drop')
+                self.assertLessEqual(on[1], off[1], 'instructions must not grow')
+                self.assertLessEqual(on[2], off[2], 'registers must not grow')
+                self.assertGreaterEqual(on[3], off[3], 'occupancy must not drop')
+
+
+if __name__ == '__main__':
+    unittest.main()
