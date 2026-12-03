@@ -95182,3 +95182,110 @@ EXP3080 ACTUAL 2026-12-03T21:46:04Z (chain3080.sh; evidence .local/experiments/E
 - The matching marker (bench scan of the candidate binaries): measure-d3d12-split-replay, in 3 binaries; the other five k48-replace markers are in 0. The kit README says the candidate is "3032 + L1 r2 + split-replay receipt", so the receipt is intended. The kit's tools/agx_diag_absent.py lists the same string under "k48-replace" (want ABSENT). The kit's diagnostic check contradicts its own candidate, and its selftest does not run that check on the real candidate.
 - No guest action: no staging, no boot, no package change; the guest stays the EXP3079 guest on 3022 (run_uefi alive). DISK_END ssd=36495 OK; "HOSTSUITES_SAMPLES 96 nonnone=0". "CHAIN3080_END rc=1" at 21:45:02Z. The chain's defjudge step raised FileNotFoundError on the absent kit run.log (the kit never started its steps); harmless, recorded.
 - Verdict: KIT DEFECT (refused at the candidate diagnostic gate; not a hardware or candidate result). The sealed kit is not patched by the bench; the fix and a reseal belong to the GPU line.
+
+EXP3081 HARDWARE BEFORE 2026-12-03T22:51:38Z:
+KIT-L1CSE2-ae6a27926 (from KIT-L1CSE-c7a16baa3): L1 r2 on the hardware. Each kernel's L1 arm, at measurement level and
+selected by TAGS, prices that kernel. all-keep against all-L2 prices the keep rule's two fallbacks.
+Candidate 30.0.3033.0 = AGX-L1R2-ae6a27926-signed (gpu/switches-cse ae6a279265cd1aa0f04607f9deb882b4bf4f7196 = 3032 c7a16baa3
++ L1 r2 0d100cf5ca4c6316da4f3ef87dd83531dc906386: keep rule, level 2, TAGS, measure-d3d12-l1-keep; + the split-replay receipt,
+diagnostic build AppleAgxDiagShaderReplace=true). Every switch is default off. Rollback 30.0.3022.0. I1, MC1 and SPEC1 stay off
+in every arm.
+Package hashes (local shasum = builder): UmdArm64 6eb4e6d62ec10eb44af71b628994f8300d067caeac851efe12bc8a4380de6473,
+Umd fb7173b7a3b53b28db9ac64102d32a04a865ab20d2f9dd17ad9c621c0c8e48eb, UmdX64 f1e2b3cca1048252375394c2ad3a4e8e793530851f1919786caa5dab45e17849,
+Umd32 ba2a140188434f49413977589173234deb4185203cd0067012edb8ce37e85af7, sys 8eec407328c5f3c2bb17fdf75213d331bfb31e92a4cdc6dc7728b21eb53be59d,
+inf 2c9270179bd7f1a7f1fc545739a74ddce7bbfcc56df2f18dfafa5a15dd4e9e0b, cat 1d56d1dd4ca31899d8a3b33af830b255a6f98be62bf1933ba52b9859eb89f1fd,
+OpenGL32 afc814e85edd24c8978f2b0dd2fc0433195f2642a484829f49ecbbf0e66e021c (L1R2_FINAL_PACKAGE_PASS, STACK_FRAMES PASS x4).
+Pair: the NEW standing pair m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 +
+Mu MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b. Launch-contract reference:
+contract.bin.
+
+WHY THIS HYPOTHESIS:
+1. EXP3071 (L1CSE; per kernel INVALID because there was no split receipt): whole-frame GPU job 10.71 / 10.74 / 10.75 ms off,
+   against 10.91 (L1) and 10.89 (L1R). L1 as compiled was about +0.17 ms per frame slower, the same in both arms.
+2. Production on-list (82 GravityMark compute kernels, c7a16baa3 fixture with root views): L1 changes 36 of them.
+   - Exactly one loses a thread bucket: de951f8f (gprs 127 -> 135, threads 832 -> 768, 6 loops).
+   - One gains a raw wait: fc87b286 (50 -> 51).
+   - The three gated kernels hold occupancy. k49's extra instructions are one-time xor swaps outside its loop (source reading).
+   So de951f8f is the strongest candidate for the loss.
+3. The keep rule (APPLE_AGX_SHARED_LOAD_CSE=1) is RED / GREEN offline: c7a16baa3 fails the invariant on exactly de951f8f and
+   fc87b286 (3c1e9e9ab). With r2 those two fall back to their exact off binaries; l1r2-compiles.json (sha256 9671e3bf3c8db2637b3684522d1166fe82d6e64d337d6618ad8b6195f875dcfb)
+   holds the 3033-source kept / fallback sets.
+
+ARMS (after the equality gate; each PERF arm about 3.5 min, cold gate before each)
+  off1 | k48 | traversal | k49 | de951f8f | off2 | allkeep | allL2 | off3
+  - Kernel arms k48 / traversal / k49 / de951f8f: APPLE_AGX_SHARED_LOAD_CSE=2 + APPLE_AGX_SHARED_LOAD_CSE_TAGS = that kernel's
+    low-half hash. The value is looked up from l1r2-compiles.json by kernel name (l1r2_check.py tag), never typed.
+  - allkeep: APPLE_AGX_SHARED_LOAD_CSE=1 (no TAGS). allL2: =2 (no TAGS).
+  - Every arm: APPLE_AGX_D3D12_SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c,520e6881, looked up and checked against this list.
+    Groups as the parent plus de951f8f; a group runs from its tag's split replay to the next split replay of any of the
+    four tags.
+  - Knob parity: each arm = off + its own switch words (1 word for allkeep / allL2, 2 for a kernel arm).
+  - ARMCHECK per arm (fail-closed; a mismatch = arm INVALID and the kit stops):
+    (a) compile receipts (measure-d3d12-shader-stats instructions, code bytes) of the four kernels = l1r2-compiles.json for
+        the arm's setting (a kernel arm: its kernel at level 2, the other three off);
+    (b) measure-d3d12-l1-keep rows (l1r2_check.py keepcheck):
+        - off: no row;
+        - kernel arm: exactly one kernel, level 2, replaced > 0, kept 1;
+        - allkeep: the kept set (replaced > 0, kept 1) and the fallback set (replaced > 0, kept 0) equal the offline sets;
+        - allL2: every replaced > 0 row kept 1, and the replaced set equals the offline set;
+    (c) split_replays = 0 -> arm INVALID.
+
+PREDICTION (registered)
+  - de951f8f arm: its kernel WORSE (occupancy 832 -> 768), and the frame GPU job above off by most of the EXP3071 +0.17.
+  - allkeep: frame GPU job not above off (dF <= +r_F).
+  - allL2 - allkeep: about +0.17 ms per frame (the price of the two fallbacks).
+  - k48 <= -0.027 ms (the parent's bound); traversal and k49 direction only.
+
+READING RULE (l1_summary.py r2)
+  - Per arm and kernel group: dT_g = median(arm) - median(off1..off3 pooled), with a 95 % bootstrap CI;
+    r_g = max off-pair drift, floored at 0.0015. Words as the parent: IMPROVES / NEUTRAL / WORSE / INCONCLUSIVE / INVALID.
+    A kernel arm's own group gives that kernel's word (L1R2_KERNEL KEEP when IMPROVES, else DROP). Its other three groups
+    run off code and must read NEUTRAL, else ENVIRONMENT.
+  - GPU job per frame: per present interval inside the PERF window (10..70 s), the sum of the firmware exact times of the
+    jobs completing in it (compute jobs; render jobs carry no exact time).
+    dF_arm = median(arm) - median(off pooled), with CI; r_F = off drift, floored at 0.0015.
+  - LAUNCH COST: per arm, the sum and the span (QPC assumed 24 MHz, labelled) of the measure-d3d12-pso-eager compute rows,
+    in ms. allkeep sum minus the off mean = the keep rule's added compile time (the second compile of every changed
+    kernel).
+  - STANDING KEEP RULE (architect 2026-12-03): L1 is KEEP for standing only if BOTH hold:
+    - allkeep gains >= 0.05 ms per frame of GPU job against off (dF <= -0.05, CI below 0);
+    - its launch wall cost is <= 0.5 s after the production form (stop the off compile after wait insertion, or a
+      concurrent off compile; designed only after a registered gain).
+    Otherwise DROP: L1 stays a diagnostic switch. L1R2_VERDICT prints GAIN_MET (launch cost judged next) or DROP.
+  - allL2 - allkeep frame delta: reported, no verdict (the fallbacks' price).
+
+DEVIATION from the parent: the pair is re-pinned to the new standing pair (architect order 2026-12-03 after the standing
+switch). The equality gate keeps the parent's references (perf-baseline GM HD PERF 47.007, gate -2 %). They were measured on
+the old pair, but EXP3065 FULL 8770 on the new pair equals the old pair's 8770, so the gate stays a stop criterion. All
+switch readings compare arms within this one boot.
+
+STOPS / RECOVERY: as the parent:
+  - reset / TDR / bugcheck / device removal / GM error;
+  - equality gate FAIL;
+  - armcheck mismatch (a, b or c above);
+  - a Defender change in both runs of an arm;
+  - TempMax >= 94;
+  - lost guest.
+  The ordered end removes the candidate and restages 3022. RECOVERY: rollback to 30.0.3022.0 with hashes verified; the
+  GPU-visible recovery guest is unchanged.
+Run: CAND_DIR=/Volumes/pwdev/public_windows/.local/experiments/AGX-L1R2-ae6a27926-signed bash k48-boot.sh <N> <prevN> <prevDir> <before-file>.
+
+KNOWN OFFLINE COMPILES (l1r2-compiles.json, 3033 source, production root views; instrs / code bytes / threads per level 0 / 1 / 2):
+  k48 97efffb3        801/5400/832   778/5246/832   778/5246/832
+  traversal 7aa43c6c  1118/8026/1024 1109/7958/1024 1109/7958/1024
+  k49 b1db88bf        810/5434/896   820/5512/896   820/5512/896
+  de951f8f 520e6881   1212/8262/832  1212/8262/832 (keep rule: off binary)  1190/8080/768
+  82-kernel sets: level 1 kept 35, fallback exactly de951f8f520e6881 + fc87b2869726b186 (as registered); level 2 replaced 37.
+
+BENCH ADDENDUM (L1CSE2 reseal r2, before the run, 2026-12-03; retry of EXP3080 KIT DEFECT):
+- Kit KIT-L1CSE2-ae6a27926: SHA256SUMS 074ab092 (74/74 OK; reseal r2 verified by the architect 21:59Z and the bench 21:59:30Z; r1 3206ca3a superseded), BASE.env pins m1n1 23e826a5 + Mu 170a91b4 (the standing pair, validated EXP3077). Candidate AGX-L1R2-ae6a27926-signed 30.0.3033.0 (SHA256SUMS a21426ad, 8/8 OK) over STANDING 3022; rollback 3022. Kit selftest: result in the EXP3081 ACTUAL (run by the bench before arming).
+- Order (architect 2026-12-03): L1CSE2 after K48WAR (EXP3079), own EXP id and boot. Run: CAND_DIR=<candidate> k48-boot.sh 3081 3079 EXP3079-k48war <this body>, on the EXP3079 guest (left up by its rollback, 3022 bound); the kit boots 23e826a5 + 170a91b4 itself.
+- KEEP rule reading (architect ruling 2026-12-03, before any L1CSE2 arm): jobsplit3.py 73be5c36 compute_exact_ms_per_frame in the agx_gm_perf window; gain >= max(0.05, 2 x spread of the off arms in this boot); coverage < 0.99 on an arm = that arm's v3 reading INVALID. v3 (all columns) and v2 printed for every arm.
+- Defender pre-series step (owner decision 2026-12-03, Pavel's "Да" relayed by the architect), now LAST before the samples (EXP3079 lesson: WU installed 1.463.590.0 eleven minutes after a manual step right after the boot): at SIGAT one MpCmdRun -SignatureUpdate (600 s cap, no retry, versions before/after recorded; SIGUPD_SKIPPED on failure); then the AppX / MoUsoCoreWorker quiet loop. No Defender setting, exclusion, schedule, real-time, WU or Store change.
+- Host jobs: start protocol; hostsuites7 9dfa863c three consecutive NONE + guest MoUsoCoreWorker=0 right before the kit (first use EXP3079: 275 samples, nonnone=0); hostsuitewatch7 f51face1 report-only. chainlint PASS (with check (8) CAND_DIAG: the kit's exact agx_diag_absent call --expect split-replay on the real candidate) last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Gates and watchers: STANDING.json names 23e826a5+170a91b4; lastknown_fresh3 vs EXP3079-k48war (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Temperature note (architect): the TCMz cool-wait start reading exists only in l1guard runner boots; this kit does not produce it (its COLD_GATE temp_c is a different instrument). Reported as not available.
+- EXP3080 (21:45:00Z) was refused by the r1 kit at its candidate diagnostic gate (measure-d3d12-split-replay listed as forbidden although the candidate carries it by design); no guest action. r2 gate: --expect split-replay, DIAG_CHECK PASS on the real candidate (architect 21:59Z, bench 21:59:30Z: c84 0/4, k48-replace 0/5, split-replay 1/1 PRESENT).
+- Launcher launch-kbd3081.sh sha256 a5a50adc39f27d1d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b12b76b20.
