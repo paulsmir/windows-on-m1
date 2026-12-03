@@ -93906,3 +93906,141 @@ WHY: EXP3066 ends with an ordered stdend (no guest); the queue order (architect 
 Gates: lastknown_fresh3 PASS vs EXP3066-lev-l1guard before the boot; after the boot STANDING_IMAGE_BACK check (APPL0002 started on 3022, PAIR line 9bddd9aa/170a91b4, quoted standing hash pair in the launcher, no idle/l1prod image named); else stop, recovery path.
 Standing items: Wi-Fi not up: no profile (owner action pending). Power: host-Mac port + hub charging input. Recovery: ordered end / recover.sh on 9bddd9aa. Evidence .local/experiments/EXP3067-std/.
 - Launcher launch-kbd3067.sh sha256 99148700b72f7ccc (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 858e50fac.
+
+EXP3068 HARDWARE BEFORE 2026-12-03T10:00:47Z:
+KIT-K48R3-8729d2a8e (from KIT-K48CUT-8729d2a8e r3), v2: where inside region 3 (barrier 2 -> K1) the 0.1264 ms k48 gap
+accrues (the cuts: the primary result), plus single-variable edit arms of OUR k48 that test the ranked forms directly.
+Candidate 30.0.3016.0 (AGX-K48MUT-8729d2a8e-signed, SHADER_REPLACE hook) over STANDING 30.0.3022.0; rollback 30.0.3022.0.
+TWO boots, each under ~90 min: K48CUT_PART=R3C (cuts) then K48CUT_PART=R3E (edit arms); no other part is accepted. Under the
+bench watchdog. Written before any data of this kit.
+
+HYPOTHESIS
+The segment K05 -> K1 is straight-line code on both sides (no loop before K1); its 0.3240 vs 0.1976 ms difference comes
+from the form differences of the offline diff (side-session-notes K48-REGION3-DIFF.md), all labelled hypotheses:
+  H1 load schedule: A's +7/+8 pair issued only after A's first group is waited, and every slot drained at A's end before
+     J's per-ray loads issue (Asahi agx_insert_waits_local: "waits for everything at the end of the block"); ours has 6
+     dependent device rounds on the main path, Apple 5.
+  H2 threadgroup re-reads: the uniform node index is re-read from threadgroup memory before N and at A's head (Apple
+     reads it once and keeps it in a register).
+  H3 phi resolution by 24 xor swaps at A's end.
+  H4 N's load forms: ours xyz at word 193 (per-ray, per-lane lines) and node+13, offset 1 mod 4; Apple aligned xyzw at
+     192 / +12.
+  H5 per-ray address form: ours 32-bit imadd 228*ray+193 / 57*ray+k chains; Apple a 64-bit base + immediate offsets.
+
+WHY THIS HYPOTHESIS:
+1. EXP3063 with EXP3062: Delta_K0 0.0002, Delta_K05 0.0001, Delta_K1 0.1265: the gap lies between barrier 2 and K1.
+2. Offline diff: same block structure (E node record, N node+13 / per-ray, M matrix rows, T type == 2, A / B, J per-ray +
+   box math), 207 vs 204 instructions, the same occupancy bucket (128 / 120 half-registers, 832 threads); the differences
+   are the forms above. Scale (architect): 0.324 / 6 = 0.054 and 0.198 / 5 = 0.040 ms per round, so one round explains
+   about 0.04-0.05 of 0.126 and ranks 1 and 2 may both matter.
+3. The edits are encodable without changing anything else: the rewriter keeps every other instruction byte-identical; r60
+   is free before 0x636 (first written there, after K1), r11 / r15 are dead where E5b widens N's loads.
+PRIOR (registered verbatim, architect 2026-12-03): W1 (APPLE_AGX_WAIT_GLOBAL) removed our wait at A's end and moved it after
+J's loads (k48-ours-SS1W1.agxr), overlapping A's pair with J; SS1W1 - SS1 = -0.0031 ms on full k48 (EXP3063 SS1W1 0.7246 /
+0.7241 vs SS1 0.7277 / 0.7275). The round model predicts ~0.05 for removing that serialized round, an order of magnitude
+above the measurement, so H1 enters this kit with evidence against it and the round model is itself under test.
+
+INSTRUMENT
+- Cuts (.local/k48-cuts/tools/build_k48_r3b.py; exit convention of K1..K6; fail-closed on op / region-3 device-load count
+  in instruction order / depth; every point after its block's empty-wave jump; A / B is uniform per wave, so every path is
+  cut at the corresponding point, twins):
+    CN   head of N (after E)          ours 0xd2                   m208 0x110
+    CM   head of M (after N)          ours 0x12c                  m208 0x162   (same bytes as build_k48_r3.py's CM)
+    CA   head of A / A' / B           ours 0x1a6, 0x3b8           m208 0x1ce, 0x354, 0x3ba
+    CA1  after the first wait there   ours 0x1f4, 0x406           m208 0x1f8, 0x366, 0x3e4
+         (asymmetry: m208's first group is all five A loads and the cut also waits the pair; ours has not issued the pair
+         yet. A1 + A2 together is the A block on both sides.)
+    CJ   the join (J entry)           ours 0x456                  m208 0x4f8   (= build_k48_r3.py's CJ, same bytes)
+    K1   control (parent kit blobs)
+- Edits of ours (.local/k48-cuts/tools/build_k48_edits.py; exact original text checked at every edited offset):
+    E3  the node index read once (0xa4) and kept in r60; the re-reads at 0xd2 / 0x1a6 become movs. Load order as ours.
+    E1  A's +7/+8 pair issued at A's head with the first three loads, on slot 1 (two iadd + one load each, inserted after
+        the threadgroup load at 0x1a6); the late loads (0x222, 0x2a0) deleted.
+        ATOMIC CONTRACT: with two scoreboards the hoist is invalid without the slot changes - the pair must not be waited
+        by the first group's waits - so A1's middle load (0x1c6) moves to slot 0 and its wait 1 (0x1de) becomes wait 0, as
+        part of E1. Nothing else moves.
+    E2  E1 + Apple's join order: the slot-1 drain at A's end (0x3aa) deleted; J's xyzw load (0x476) to slot 0; a wait 1
+        before J's first use of the pair (0x47e).
+    E4  E2 + E3 (dropped first if a boot runs long: derivable as E2 + E3 when they are additive).
+    E5b Apple's aligned vector form for N's two loads: node+13 xyz -> node+12 xyzw, per-ray word 193 xyz -> word 192 xyzw
+        (offsets and widths only; the used words keep their registers). One variable: the load form.
+    E5a (Apple's per-ray address form, H5) is NOT built: our base is u0_u1 + 912 x ray with no uniform holding 912 (Apple's
+        u31l); it needs a new 64-bit multiply-add chain plus three load re-encodings (0x100, 0x466, 0x476) whose register-
+        base immediate form appears only as .TODO encodings: more than one independent edit. Reported, not run.
+  Every edit arm passes its own output gate first (agx_k48_gate.py at the 600th dispatch: PASS_EXACT / PASS_SORTED, no
+  float word differs from ours full); a failed gate is EDIT_GATE_FAIL and that edit is not timed (not a kit stop).
+- Blobs (name, file, sha256, loader fingerprint code_size fnv; encoded 2026-12-03 after EXP3064, pinned in k48-steps.sh BLOBS):
+    oCN k48-ours-CN.agxr e94e248edfbe7d0d6bf236d431c5d73ba33ec49af584935e14906774c51c467b 000015a4 c5e25b40
+    oCA k48-ours-CA.agxr e795e078bf6281572c4c57af3f3e157684cf5c5b9400d56096b59183f29501d3 000015b0 cd9b57fb
+    oCA1 k48-ours-CA1.agxr 721212c43853f1e159e857d3e722f6f808ea820c83a66fae77fc25590df0d243 000015b0 cdeb9eab
+    aCN k48-m208-CN.agxr ccdc0fb2eef3e3cd7f3a689de0ade39e9441b65269db97d58cc1d289824bb361 00001590 5746aaaf
+    aCA k48-m208-CA.agxr dfcfda5a7c32bbb0ee36dd5dac9adbd4da2e75bdaf99e3438d8c173c333a2211 000015b4 cfa81f25
+    aCA1 k48-m208-CA1.agxr a7c8b123b6ddd84bb75c20dded34749b1bbf90e02c62975ab8388099efe6822a 000015b4 77ac057d
+    E1 k48-ours-E1.agxr 4bce5e69209f24499b444dfd514b22476ae5851ac4b3e3263756a75dd5fed097 000015b8 7c7c5517
+    E2 k48-ours-E2.agxr 68069642df9c0db5a14d320b9375f7e8c4cd5a9ef993f4711d0d57c815cfea2e 000015b8 2e525711
+    E3 k48-ours-E3.agxr ad64a63f723109f9fd0b75ebd208a16529e996a98ad5c0d98ed203943640bfe8 0000159a 14810136
+    E4 k48-ours-E4.agxr 0c7d806926f737201961b1d52f7d2d38ae178b6210e651067c6164b3ad08640f 000015ba 2256b904
+    E5b k48-ours-E5b.agxr 5a5d43bc95c5059bc7affe05005460b10f6e45adc6564bbf2a44f4a73e895247 00001598 64e806bb
+    oCM k48-ours-CM.agxr bcdd91f621e863f22182e9e607002554e32acfe8a8b2300ff327480f905da865 000015a4 3436c2a4
+    aCM k48-m208-CM.agxr 54584e417f052962174313b86da6d781308f568a9908eeaf3e7976587cc0c5b8 00001590 5fd04963
+    oCJ k48-ours-CJ.agxr 702f419312983e0b95ff475735ddc7d99189cd05361a38726a18cd7a77e36697 000015a4 ab23c948
+    aCJ k48-m208-CJ.agxr ec56367db6dc08c5f17d793c490dcc7ff887249cb9309c84ac9b3beefc0ca503 00001590 e7facb23
+- Arms (split tags 97efffb3 -> b1db88bf as integers, PERF window, cold gate, Defender read, armcheck = loader fingerprint,
+  armguard):
+    R3C: kgoF | oF1 aF1 | aCN oCN | oCM aCM | aCA oCA | oCA1 aCA1 | aCJ oCJ | oK1 aK1 | aF2 oF2   (16 timing arms + 1 gate)
+    R3E: kgoF kgE3 kgE1 kgE2 kgE4 kgE5b | oF1 E3 E1 oF2 E2 E4 E5b oF3                        (8 timing arms + 6 gates)
+
+READING RULE (cut_summary.py cuts --part R3C, r3, edits; registered before data)
+- Validity: each arm >= 500 jobs, every CI <= 0.02 ms wide, base drift <= 0.02 ms per side, else INVALID.
+- Control at K1, per side x: |median(xK1) - REF_K1[x] * median(xF pooled) / REF_F[x]| <= r_x,
+  r_x = max(0.0015, 2 x |median(xF1) - median(xF2)|); REF = EXP3062 boot A (oK1 0.4105, oF 0.73105, aK1 0.2840, aF 0.5411).
+  Outside on either side -> INSTRUMENT_FAIL (no segment reading).
+- PRIMARY: per-segment delta ours - m208 (D_K05 = 0.0001, EXP3063):
+    E = D_CN - D_K05, N = D_CM - D_CN, M = D_CA - D_CM (M and T), A1 = D_CA1 - D_CA, A2 = D_CJ - D_CA1, J = D_K1 - D_CJ.
+  K48R3_NEXT_TARGET = the segment with the largest delta: the next target, whatever the edit arms return.
+  Shape: T = D_K1 - D_K05; share s_k = S_k / T; lower bounds lo_E = lo(D_CN) - D_K05, lo_k = lo(D_k) - hi(D_(k-1)).
+    NONE             every |S_k| < 2 x 0.0015 (unreachable while the control passes)
+    SEGMENT k OWNS   s_k >= 0.6 and lo_k >= 0.3 T
+    SPLIT            otherwise, naming every segment with s_k >= 0.25, largest first (A2 + J exactly -> H1 as one, E2)
+- Edits: saving_k = median(oF1 oF2 oF3 pooled) - median(E_k), bootstrap CI. Predictions (labelled):
+    E3 0.027 (two threadgroup latencies, a quarter round each)
+    E1 0.054 (round model)
+    E2 = E1 + 0.003: E1's MEASURED saving + 0.003 (the J overlap measured by W1), not model output
+    E4 = E2's prediction + E3's (additivity)
+    E5b 0.020 (labelled guess: one extra memory access per lane on the N round, about a third of a round)
+    CONFIRMED  p/2 <= saving <= 2p and the CI overlaps [p/2, 2p];  REJECTED  saving < 0.01 ms;  PARTIAL otherwise.
+WHAT EACH HYPOTHESIS RETURNS IF TRUE
+  H1  cuts: A2 (and J) carry the gap (SEGMENT A2 OWNS, or SPLIT A2,J); edits: E1 CONFIRMED (~0.054), E2 within E1 + 0.003.
+      If false (the W1 prior): E1 REJECTED (< 0.01), E2 REJECTED.
+  H2  cuts: N and A1 carry part of the gap (the re-reads sit before N and at A's head); edits: E3 CONFIRMED (~0.027),
+      E4 - E2 ~ E3. If false: E3 REJECTED.
+  H3  cuts: A2 carries a share that E1 / E2 do not remove; next = the phi / swap form.
+  H4  cuts: N carries the gap; edits: E5b CONFIRMED or PARTIAL; E3 REJECTED.
+  H5  not tested by an arm (E5a not encodable as one variable); a large N or J with E3 / E5b / E2 REJECTED points here.
+  Ranks 1 and 2 both true (architect expectation): A2 and N / A1 carry the gap, E1 and E3 CONFIRMED, E4 ~ E1 + E3 + 0.003.
+- Next (registered): the cut reading names the target (largest segment). A CONFIRMED edit -> the compiler change behind a
+  default-off switch with its own kit (H1: global wait insertion / load hoisting; H2: threadgroup-load CSE between barriers
+  and stores, which also covers traversal 6 vs 2 and k49 8 vs 1 uniform re-reads). If every edit arm REJECTS and the cuts put
+  the delta in one segment, the next step is that segment's instruction-by-instruction substitution (m208's instructions
+  into ours, one at a time), not more hypotheses. No package build before this kit's result.
+
+FAILURE CRITERIA / STOPS
+- A GPU reset / TDR / bugcheck / device removal / GM error in any arm.
+- INSTRUMENT_FAIL (gate kgoF not PASS_EXACT / PASS_SORTED; K1 control outside r_x on a side).
+- Armcheck mismatch, a Defender change in both runs of an arm, TempMax >= 94, a lost guest, K48CUT_PART other than R3C / R3E.
+
+RECOVERY
+- The ordered end of each boot removes the candidate and restages 30.0.3022.0 (DR2 rollback in k48-boot.sh); the standing
+  boot after it binds 3022.
+- A hang: the bench watchdog and recover.sh. Collect the evidence first, then remove the exact candidate package.
+- The GPU-hidden image stays the emergency rollback.
+
+BENCH ADDENDUM (R3C boot, before the run, 2026-12-03):
+- Kit KIT-K48R3-8729d2a8e: SHA256SUMS fa820f60 (103/103 OK, verified by the architect 06:36Z and the bench 08:46Z), BEFORE-K48R3 b80926d3. Package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0 (SHA256SUMS bd0cc042). Kit selftest SELFTEST_PASS required before the run (result in the EXP3068 ACTUAL).
+- Run: K48CUT_PART=R3C CAND_DIR=<package> k48-boot.sh 3068 3067 EXP3067-std <this body>, on the bridge standing guest EXP3067-std (9bddd9aa + 170a91b4, 3022 bound), like-for-like with EXP3062/3063 (architect pin ruling option 1).
+- Pre-proxy last-known gate: lastknown_fresh3 PASS vs EXP3067-std (live session).
+- Host jobs: start protocol; hostsuites4 8bf79253 three consecutive NONE right before the kit; hostsuitewatch4 report-only through the boot. The GPU line stops host jobs 15 min before the planned start.
+- Watchers: diskgate2, diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not up: no profile (owner action pending).
+- Launcher launch-kbd3068.sh sha256 21db2b46973e41f7 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c7b6ef140.
