@@ -93297,3 +93297,17 @@ EXP3061 B18OBS CORRECTION 2026-12-03T01:01:20Z (refs EXP3061 B18OBS HARDWARE BEF
   - One 30 s NT Kernel Logger CSwitch slice per window; rate means exclude the slice.
   - Hypotheses H-E (all8 only), H-PARK, H-CONT, or NONE.
   - New host-job check hostsuites2.sh (compiles, fixture builds, tests, hot worktree processes).
+
+EXP3060 CORRECTION 2026-12-03T01:02:16Z (refs EXP3060 ACTUAL; lineage for the arm B image, architect ruling 2026-12-03):
+- m1n1 lineage: the idle images were built from m1n1 57541fa9, while standing 9bddd9aa came from 8e3f2749. 8e3f2749..57541fa9 is 4 commits: b5ebde4f, 49b3cb07, 90f2878f, 57541fa9; 25 files, +2432 -9.
+- The m1n1 line rebuilt 57541fa9 clean and reproduced byte for byte:
+  - 9bddd9aa (standing flags);
+  - f34b8efd (+HV_IDLE_STATS);
+  - aba559e7 (+HV_IDLE_STATS, HV_DEEP_WFI, HV_DEEP_WFI_SELFCHECK).
+  - Proof note: M1N1_57541FA9_FLAGS_ONLY_PROOF.md, commit 5621e19cf.
+  - So arm B = standing + flags only, and the EXP3060 pair compares exactly one variable (HV_DEEP_WFI + SELFCHECK).
+- Architect ruling: deep WFI KEEP.
+- Promotion candidate: a production-only image "l1prod" (standing set + HV_DEEP_WFI=1 alone, without the IDLE_STATS / SELFCHECK diagnostics).
+  - It gets one registered promotion boot after C2PE.
+  - PASS: PSTR_mean within +/-0.15 W of 6.85 and at least 0.35 W below 7.42, PERF gate PASS, no TDR/bugcheck/stall.
+  - The runner is built once the m1n1 line reports the l1prod hash and a gateable boot line.
