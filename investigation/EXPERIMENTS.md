@@ -94307,3 +94307,64 @@ EXP3071 ACTUAL 2026-12-03T13:31:16Z (refs EXP3071 HARDWARE BEFORE; KIT-L1CSE-c7a
 - Host: hostsuitewatch5 188 samples, 26 non-NONE, all 12:42-12:49Z (the GPU line's KIT-TRAVCUT2 selftest in its gap). The GPU line reported a grep 12:53-12:55:18Z past its 12:55:00Z stop; the watch read NONE at 12:55:06Z (no detector pattern matches a grep) and the load fell 2.39 -> 1.39. The first measured step (perf gate) began after 13:02:47Z, so there is no overlap.
 - Rollback: GUARD_END ACCEPT (3022); guest left up. DISK_END ssd 21692 / inside 53196 MiB OK; no BREACH. CHAIN3071_END rc=0 at 13:29:45Z.
 - Verdict: hardware run clean; series INVALID (kit/package defect).
+
+EXP3072 HARDWARE BEFORE 2026-12-03T13:46:40Z:
+H1WW - the EXP3052 warm-restart drill on the C1 warm-wake package (architect order 2026-12-03; design
+investigation/analysis/H1-WARM-WAKE-C1-FIX.md on gpu/rtkit-warm-wake). Written before any run. Kit from KIT-H1RWT-db748b7bd.
+
+SINGLE VARIABLE (against EXP3052): the candidate package. 30.0.3029.0 = AGX-H1WW-f55c1332b-signed, GP1_COMMIT
+  f55c1332bd57927f0977f3383bad09883566efb1 = H1RD db748b7bd (30.0.3023.0, EXP3052's package) + the C1 fix: the warm start sets RUN,
+  reads CPU_STATUS once and refuses STOPPED, then sends the boot machine's first message (IOP_PWR_STATE INIT 0x220) at once,
+  without waiting for RUNNING. Candidate SHA256SUMS b6351cc86599b474bba152396af3e837061b04851071ba33ccbb7233a3ee8695; its KMD
+  carries the receipt name Wom1RtkitWarmCpuStatus (3023's does not; the boot checks it).
+Unchanged: trace image m1n1-asct-91cbc47e (91cbc47eb256d33e14c76591cad66f19bc7bcc8241d157597431f73624c41883) with 'asctrace arm'
+right before the drill, Wom1FwRestartDrillAllowed=1, ONE warm-orderly drill cycle (agx_fw_restart_drill.exe "<out> 1 2000 20",
+452666f5d361639edd7046dfa8a9e84fa8ed4e266afda004c2d7f8f8c65bec2f, source unchanged between db748b7bd and f55c1332b), probe errq1
+86c101b2b53b93c2ecd9393b728c1107ee623c874c20e29951964478082122eb, idle desktop, the H1RW verdicts (h1rw_verdict.py, h1_verdict.py).
+Base / rollback STANDING 30.0.3022.0 on the standing pair (9bddd9aa24d384e2034a1cda60b18d971cad99b6338ddbcf57aeade743e61691 +
+Mu 170a91b4) for the boots before and after.
+
+WHY THIS HYPOTHESIS:
+1. EXP3052 trace (ASCT_VERDICT C1): after the warm RUN set the CPU_STATUS reads were all 0x28 (IDLE + bit 3; RUNNING and
+   STOPPED clear) for 74 reads and no POP came in 3 s: a quiesced RTKit CPU waiting, with the RUN write reaching the register
+   (read-back bit 4 = 1). Not C2 (write lost), not C3 (STOPPED).
+2. m1n1 rtkit_boot (rtkit.c) re-boots an IOP by setting RUN and sending IOP_PWR_STATE INIT 0x220 at once, "to wake up a
+   possibly sleeping IOP"; our warm start sent nothing and waited for RUNNING, which only a CPU booting from reset shows.
+3. The cold start is unchanged and keeps passing (EXP3049 / EXP3052 cold boots), so the fix touches only the warm path.
+
+READINGS (registered now; tools/agx_asct_verdict.py at the warm-wake commit pinned by the self-test):
+- PASS: H1W_VERDICT PASS (stop proven, restart complete) and SMOKE_VERDICT PASS in fresh processes after the cycle, with the
+  receipts Wom1RtkitHelloSeen 1 and the completed mask past ASC_RUNNING; Wom1RtkitWarmCpuStatus = the single CPU_STATUS read
+  (expected 0x28 class: STOPPED clear).
+- Trace: the RUN set, then an INBOX0 (+0x8800) write of 0x0060000000000220 followed by the INBOX1 (+0x8808) endpoint 0 write
+  (ASCT wake=SENT); POPs after it give WAKE_POPPED. The trace window ends 200 ms after the RUN clear (hv_asc_trace.c e15b41cb),
+  so WAKE_NO_POP_IN_WINDOW is NOT a wake failure; the wake is judged by the receipts and the drill verdict above.
+- C2 (write lost) and C3 (reset needed) keep their EXP3052 meaning and are decided before the wake reading.
+- FAIL: H1W_VERDICT RESTART_FAILED with no HELLO within 3 s after the 0x220 (receipts: Wom1RtkitHelloSeen 0): the wake is not
+  the answer and the reset-needed class remains. REFUSED with Wom1RtkitWarmCpuStatus showing STOPPED: refused by design, no
+  message sent (a finding, not a kit failure).
+
+EXPECTED: H1W_VERDICT PASS, ASCT wake=SENT (WAKE_POPPED or WAKE_NO_POP_IN_WINDOW), Wom1RtkitHelloSeen 1.
+FAILURE CRITERIA (kit stop): trace not armed (no 'HOST_REQUEST asctrace cmd=1 ret=0'), the candidate check (receipt / commit /
+DriverVer / Wom1RtkitWarmCpuStatus marker) failing, a bugcheck / TDR / lost guest, a drill switch not removed.
+
+CHAIN END (in tdrh1-boot.sh, as KIT-H1RWT): receipts first, drill exe removed, switch removed, candidate removed and 3022
+restaged, then a COLD STANDING BOOT (stdboot3022.sh <N+1>) and the after-boot guard reading the standing image back. A GPU that
+failed a restart never carries into the next experiment. Guest unreachable: HV watchdog -> proxy -> recover.sh AT_PROXY (dump
+first).
+RECOVERY: as above; no second drill in this run. Package pins: the standing pair 9bddd9aa + 170a91b4 (kit sealed before the
+deep-WFI promotion).
+FOLLOW-UP (not in this kit): if H1WW confirms, the standing acceptance of 3029 later includes one warm-restart drill on the
+standing l1prod m1n1 (23e826a5, deep WFI) without the trace image. This kit runs on 9bddd9aa + trace image m1n1-asct-91cbc47e
+as a pair exception (architect ruling 2026-12-03): the question (does f55c1332b fix the warm restart) does not depend on deep WFI.
+
+BENCH ADDENDUM (H1WW boot, before the run, 2026-12-03):
+- Kit KIT-H1WW-f55c1332b: SHA256SUMS 6687320a (42/42 OK; verified by the architect and the bench), BEFORE-H1WW d72ccb5e. Package AGX-H1WW-f55c1332b-signed 30.0.3029.0, SHA256SUMS b6351cc8 (8/8 OK). Kit selftest SELFTEST_PASS required before the run (result in the EXP3072 ACTUAL). Launcher tools/host_request.py = the asctrace build e1e54b27; stdboot3022.sh d32ec06b.
+- Order (architect 2026-12-03): after L1CSE, K48R3M when sealed, else H1WW; K48R3M was not sealed at the planning time, so H1WW.
+- Run: CAND_DIR=<package> tdrh1-boot.sh 3072 3071 EXP3071-l1cse <this body>, on the EXP3071 guest after its rollback; the drill runs on the ASC trace image, and the kit ends with the cold standing boot EXP3073 (stdboot3022.sh, BEFORE from bef3073body.txt) and the after-boot guard.
+- Pre-proxy last-known gate: lastknown_fresh3 PASS vs EXP3071-l1cse (live session).
+- Host jobs: start protocol; hostsuites5 with HS_ROOT = this chain's pid, three consecutive NONE right before the kit; hostsuitewatch5 report-only. chainlint PASS before arming.
+- Watchers: diskgate2, diskwatch3 (evidence/tdrh1/run.log), defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3072.sh sha256 36be41dfd51fddb3 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 91cbc47eb256d33e14c76591cad66f19bc7bcc8241d157597431f73624c41883; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5b9e60715.
