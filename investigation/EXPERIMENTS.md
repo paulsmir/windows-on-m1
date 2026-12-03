@@ -95126,3 +95126,36 @@ BENCH ADDENDUM (K48WAR part WAR, before the run, 2026-12-03):
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Temperature note (architect): the TCMz cool-wait start reading exists only in l1guard runner boots; this bridge and kit do not produce it (the kit's COLD_GATE temp_c is a different instrument). Reported as not available, no substitute.
 - Launcher launch-kbd3079.sh sha256 f026f04f0813447c (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5110e5d9b.
+
+EXP3078 ACTUAL 2026-12-03T20:54:22Z (refs EXP3078 HARDWARE BEFORE; bridge standing boot on 23e826a5+170a91b4, std-l1prod.sh 92e3ba4d; chain3079.sh; evidence .local/experiments/EXP3078-std):
+- 19:40:00Z start; "BRIDGE_PRE LASTKNOWN_FRESH PASS"; DISKGATE2 PASS (ssd_free_mib=36349, need 34699).
+- "STD3078 rc=0"; STD_DONE 19:41:56Z, guest left up. "STANDING_BOOT_OK EXP3078 m1n1 23e826a5 mu 170a91b4 (PAIR line), 3022 bound OK".
+- WUTITLE (architect note on the EXP3077 install): "Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.463.588.0)" at 2026-12-03T18:17:10Z. The EXP3077 hypothesis (a Defender signature update through WU) is confirmed.
+- Defender pre-series step (owner decision 2026-12-03): "SIGUPD_BEFORE av=1.463.588.0", "SIGUPD_RC 0", "SIGUPD_AFTER av=1.463.588.0", "SIGUPD_DONE rc=0" at 19:42:05Z (nothing newer offered).
+- Quiet loop: try=1 busy=1 (deploy_events_120s=37, two minutes after boot); try=2 busy=0, mousocore=0 at 19:43:10Z.
+- Verdict: bridge done as intended.
+
+EXP3079 ACTUAL 2026-12-03T20:54:22Z (refs EXP3079 HARDWARE BEFORE; KIT-K48WAR-8729d2a8e 0e398f58, part WAR, package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0 bd0cc042; chain3079.sh; evidence .local/experiments/EXP3079-k48war):
+- Kit selftest SELFTEST_PASS rc=0 at 19:25:13Z; seal re-check after it bad 0. chainlint PASS (tool output, not a log file). Armed 19:25:35Z from /tmp (HS_ROOT=wrapper).
+- Defender: the guest's WU installed 1.463.590.0 by itself at 19:53:22Z (defwatch), eleven minutes after the manual step and before the kit launch. Every arm ran on 1.463.590.0 (DEFJUDGE 10/10 OK). Process note: the manual step belongs right before the three samples, not right after the bridge.
+- Samples at 20:09:16Z, 20:09:32Z and 20:09:48Z: HOSTSUITES7 NONE and guest_MoUsoCoreWorker=0 each time. "KIT_LAUNCH_ACTUAL (planned 201000)".
+- Steps: every step ended with gpu_resets=0 tdr4101=0 dBUGCHECK=0. TOOL_SUITE PASS=119 FAIL=0. "PERF_GATE gravitymark_hd_perf PASS worst=47.717 baseline=47.007 delta=+1.51%".
+- Gate SW: "K48_GATE_VERDICT PASS_SORTED" (no float word differs); "K48WAR gates passed [SW]".
+- Arms (n/median ms): oF1 3179/0.7316, SW 3175/0.7312, SM 3197/0.6432, SWR 3181/0.7301, oF2 3158/0.7312, oK1 3637/0.4102. Every arm guard: resets 0, tdr 0, bugcheck 0, wer 0.
+- Registered read, verbatim:
+  - "K48WAR_BASE oF1 0.7316 oF2 0.7312 drift 0.0004 r 0.0015"
+  - "K48WAR_REF_CONTROL oK1 0.4102 want 0.4107 dev 0.0005 r 0.0015 WITHIN (reported only: EXP3062 references are from the old pair)"
+  - "K48WAR_INSTRUMENT SM saving 0.0883 CI [0.0867, 0.0897] want 0.0860 +- r 0.0015 FAIL"
+  - "K48WAR_PAIR_SHIFT SM - off 0.0883 (want 0.0860); SW - off 0.0008 (raw savings, no verdict; not H-WAR evidence)"
+  - "K48WAR_VERDICT PAIR_SHIFT (no verdict)"
+- Per arm, jobsplit3 73be5c36 (agx_gm_perf window; fps | frame ms | compute_exact ms/frame | cov | render_span ms/frame | busy_compute | anchor s), with jobsplit2 compute ms/frame in brackets:
+  - oF1 54.773 | 18.257 | 11.194 | 1.000 | 6.284 | 0.613 | 10.70 [10.696]
+  - SW 54.899 | 18.215 | 11.195 | 1.000 | 6.265 | 0.615 | 10.87 [10.679]
+  - SM 55.266 | 18.094 | 11.113 | 1.000 | 6.249 | 0.614 | 10.88 [10.599]
+  - SWR 54.914 | 18.210 | 11.205 | 1.000 | 6.255 | 0.615 | 10.83 [10.698]
+  - oF2 54.881 | 18.221 | 11.201 | 1.000 | 6.250 | 0.615 | 11.10 [10.630]
+  - oK1 63.240 | 15.813 | 10.396 | 1.000 | 4.687 | 0.657 | 10.90 [9.876]
+  - Table file: evidence/jobsplit-v3v2.txt. Coverage 1.000 on every arm (all v3 readings valid). jobsplit2's traversal column reads 0.000 on this kit (no 7aa43c6c receipts in K48WAR logs).
+- End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=36560 inside=75972 OK; DW_BREACH_LINES 0; "HOSTSUITES_SAMPLES 275 nonnone=0" (the first chain on hostsuites7: no self-hit, v5 had 2 in EXP3076).
+- POST_KIT: PendingFileRename=4, RebootPending=0, lastWUinstall 19:53:22Z (the Defender update above). "CHAIN3079_END rc=0" at 20:53:06Z; guest left up.
+- Verdict: no verdict (PAIR_SHIFT). The registered instrument check (SM reproduces 0.0860 within r) fails on the new pair: 0.0883 is 0.0023 over, outside r 0.0015. The kit records the raw SW saving 0.0008 as no evidence. H-WAR / H-ORDER stay undecided by this boot.
