@@ -93836,3 +93836,8 @@ Standing items: Wi-Fi not up: no profile (owner action pending). Power: host-Mac
 Recovery: ordered end (stdend) leaves no guest; on hang: HV watchdog -> proxy -> recover.sh (dump first), recovery on standing 9bddd9aa. Verdict per the registered criteria: PASS / FAIL / INCONCLUSIVE (the runner line L1P_PROMOTION states only the in-boot criteria); promotion to standing is the architect's ruling after the ACTUAL, never automatic.
 Evidence .local/experiments/EXP3065-lev-l1prod/.
 - Launcher launch-kbd3065.sh sha256 6bcade477bd1a8b2 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD ddc16ed57.
+
+EXP3064 VERDICT 2026-12-03T06:48:11Z (refs EXP3064 ACTUAL; GPU line offline reading, accepted by the architect 2026-12-03):
+- C2 DROP. The displayed rate on/off is 0.61 and 0.50 against a 0.98 floor; the present-interval spread is 23 ms on vs 6.27 ms off.
+- CAP indicated; the 1 ms follow test was not shown. C2 stays off.
+- poff1 stays INVALID as judged (Defender update in-arm), and no rerun was made; this verdict rests on the GPU line's reading of the clean arms.
