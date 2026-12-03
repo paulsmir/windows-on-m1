@@ -93329,3 +93329,21 @@ EXP3061 B18OBS2 ACTUAL 2026-12-03T01:34:31Z (refs EXP3061 B18OBS CORRECTION, whi
 - Reading (implementer; the architect's ruling is pending): the all8 H-PARK string is a rule artefact. Nothing is parked, and with about 300 migrations per thread "main_cpu" holds only 16-18 %, so "shared main CPU" carries no meaning. Every thread got the same CPU time on the same E/P mix while t7 did half the work. The slowness is therefore per-thread efficiency at equal CPU time, not scheduling, parking, contention or E-vs-P. The slow P4 thread of EXP2999 did not reproduce on standing.
 - TDR 0, bugcheck 0, guest boot 2026-12-03T00:45:08Z, guest left up. All guest files were fetched with hash verification and then deleted; raw ETL/XML were not kept, by design.
 - Verdict: p4 CLEAN on standing; all8 slow thread confirmed, cause class open (not scheduling). Next: the architect's ruling on the b18v2 rule fix (H-PARK needs a main share of at least 50 %; new class H-EFF for equal run_s at unequal rate).
+
+EXP3061 B18OBS2 CORRECTION 2026-12-03T01:37:34Z (refs EXP3061 B18OBS2 ACTUAL; architect ruling 2026-12-03):
+- p4: STANDING_CLEAN stands.
+- all8: the printed "VERDICT H-PARK (parked=[] shared_main_cpus=[3, 5])" stays recorded verbatim. The architect ruled it a RULE DEFECT, not a finding: nothing was parked, and the main share was 16-18 % with about 300 migrations per thread.
+- Finding: all eight threads got equal run time (30.86-30.94 s) on the same E/P mix, and t7 did half the work. H-E, H-PARK and H-CONT are excluded for all8. The cause is open; "memory path" is only a labelled hypothesis.
+- POST-HOC tool fix (approved): b18v3.py ed9945e84789c807, fixtures b18v3fix.py 38732d6d6204606a; output in EXP3061-std/evidence/b18obs2/b18v3-posthoc.txt.
+  - H-EFF is checked first: busy-thread slice run_s max/min <= 1.02 and a rate < 0.95 x median.
+  - H-PARK "shared" needs a main share of at least 50 %. H-E gets the same 50 % condition; that part is the implementer's change, pending the architect's confirmation.
+  - The NONE fixture now idles tid103 half the slice.
+  - Rerun on the same CSVs: p4 STANDING_CLEAN; all8 "H-EFF (slow=['t7'] by rate; busy-thread slice run_s 30.86-30.94 s, max/min 1.003 <= 1.02; parked=[])".
+  - Fixtures: HCONT -> H-CONT; HPARK -> H-PARK (parked=[7] shared_main_cpus=[5]); NONE -> NONE; HEFF -> H-EFF (max/min 1.000).
+- Existing data (slowidx.py, rows < 0.95 x the row median): the slow index holds for every row of a run but changes from run to run, and the ratio is near-constant:
+  - 2990 all8 t6 0.517, 2990 p4 t0 0.550;
+  - 2995 all8 t2 0.511, 2995 p4 none;
+  - 2999 all8 t6 0.506, 2999 p4 t2 0.546;
+  - 3061 all8 t7 0.516, 3061 p4 none.
+  - So it is a property fixed at thread start. cpuload.ps1 logs nothing per thread at start (no TID, order or buffer address).
+- Next: an instrumented load design, queued after C2PE.
