@@ -9039,3 +9039,38 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   resealed before it runs.
 - Host: 63 obsolete ANS image/VM folders deleted on the owner's word (~41 GiB); old experiment logs gzip-verified.
   Builder SSH still closed after the router change: packages 3025, 3026, warm-wake C1, compiler switches, POS knob wait.
+
+## UPDATE 2026-12-03T04:43:47Z (architect): k48 gap localized to region 3; deep WFI KEEP; B18 = H-EFF
+
+- EXP3060 L1 pair on 3022: arm B (HV_DEEP_WFI) vs arm A: idle600 PSTR 6.85 W vs 7.42 W (-0.57), PHPC 2.48 vs 3.01,
+  TCMz 60.11 vs 65.24; PERF worst 47.725 vs 47.708; FULL 8752 vs 8763; FULL TCMz_max 96.6 vs 107.4; deep_pct cpu4-7
+  86.7-95.7 %; selfcheck 0 over 5120 IDLE rows; stop checks clean. Ruling: deep WFI KEEP. Lineage: all three images
+  rebuild byte-identical from clean m1n1 57541fa9 (investigation note M1N1_57541FA9_FLAGS_ONLY_PROOF.md).
+  Promotion candidate = production-only image m1n1-idle-l1prod.macho sha256
+  23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 (standing flags + HV_DEEP_WFI=1; not yet run on
+  hardware). Promotion boot after C2PE: gate line "DEEPWFI v1 armed ... selfcheck=0"; PASS = PSTR_mean within 0.15 W of
+  6.85 and >= 0.35 W below 7.42, PERF gate PASS, displayed-frames guard, soak 1800 s, no TDR/bugcheck/stall.
+- B18 (one CPU-load thread at half rate): thermal/passive limit and parking excluded (EXP2990/2995/2999 offline;
+  EXP3061 B18OBS ETW: all 8 threads run 30.86-30.94 s, 262-349 migrations each, none parked). Printed verdict H-PARK was
+  a RULE DEFECT; post-hoc b18v3 gives H-EFF (equal CPU time, half the work). Slow index fixed per run, random between
+  runs, ratio ~0.51 (8 threads) / ~0.55 (P4). Next: B18EFF (cpuload_eff.ps1 sha256
+  905a1ddb09bb13135ed641cfc80c2060b3fa0a2278c9ae601fa0451970aaf860): does the slowness follow the buffer, the hash
+  object or the thread.
+- EXP3062 + EXP3063 (K48CUT-r3, truncation cuts of ours vs Apple m208, median ms, delta ours - m208):
+  K0 0.0002 (0.0090/0.0088); K05 0.0001 (0.0865/0.0864); K1 0.1265 (0.4105/0.2840); K2 0.1368; K3 0.1512; K4 0.1608;
+  K5 0.1740; K6 0.1878; full 0.1900 (boot A) / 0.1907 (boot B).
+  Boot A in-boot summary INVALID by a kit defect (string tags), valid numbers from r3. Boot B registered K0 read
+  INVALID: m208 K6 control |cut-full| 0.0017 vs r 0.0015. RULE DEFECT: control r below the tolerated base drift (0.02)
+  and the measured one (0.0013). Registered verdicts stay as printed.
+  POST-HOC READING (architect): s0 = 0.0002/0.1265 = 0.002 against a 0.2 threshold; a 0.0017 ms control miss cannot
+  cross 0.0253 ms. IN_CODE_BEFORE_K1; regions 1-2 contribute zero; region 3 (after barrier 2 up to K1) holds 0.1264 ms
+  = two thirds of the k48 gap (ours 0.3240 ms, m208 0.1976 ms). OUTSIDE_BODY (preamble hoisting / GPR count) rejected
+  for k48. Waits: SS1 MERGE_CANCELS, wait count is not a lever on k48; SS1W1 INCONCLUSIVE.
+  Next causal target: instruction-level diff of region 3 and a cut series inside it (KIT-K48R3, control r =
+  max(0.0015, 2 x measured base drift)); then the same method on traversal (KIT-TRAVCUT, 0.3185 ms).
+- Packages built and seal-verified (SHA256SUMS): 3025 AGX-B23F-143efa024 4f006d8c...; 3026 AGX-FOLD3-2e26e8cb0
+  bff97ed7...; 3027 AGX-POSK-d0b73d0a1 60c8dca6...; 3028 AGX-SWX-af609fcb6 4d1bde96...; 3029 AGX-H1WW-f55c1332b
+  b6351cc8...; 3030 AGX-SPX-48429593f b697d3ac.... None has run on hardware. Builder SSH works again since 2 Dec.
+- Bench queue: C2PE, l1prod promotion boot, B18EFF, K48R3, TRAVCUT, SWX equality gate + MC1/I1, H1WW, B23F, FOLD3.
+- Standing gap: the guest has no saved Wi-Fi profile (owner action); "Wi-Fi in every launch" is unmet and named in
+  every BEFORE.
