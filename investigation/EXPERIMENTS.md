@@ -95015,3 +95015,114 @@ On this guest, before the kit (all read-only except the one approved Defender st
 Gates: STANDING.json names 23e826a5+170a91b4; lastknown_fresh3 PASS vs EXP3077-lev-l1proof before the boot; diskgate2. After the boot: APPL0002 started on 3022, PAIR line 23e826a5/170a91b4; else stop, recovery path.
 Standing items: Wi-Fi not up: no profile (owner action pending). Power: host-Mac port + hub charging input. Recovery: ordered end / recover.sh on the standing pair; previous standing m1n1 9bddd9aa kept for recovery. Evidence .local/experiments/EXP3078-std/.
 - Launcher launch-kbd3078.sh sha256 b879226ade31d065 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 61d5187e0.
+
+EXP3079 HARDWARE BEFORE 2026-12-03T20:11:53Z:
+KIT-K48WAR-8729d2a8e BEFORE (from KIT-K48R3M-8729d2a8e; architect ruling 2026-12-03 "Yes, build SW"; kit named K48WAR because
+the name K48SW belongs to the EXP3059 SERIAL kit). One boot: K48CUT_PART=WAR. Package AGX-K48MUT-8729d2a8e-signed (candidate
+30.0.3016.0 over STANDING 30.0.3022.0), rollback 30.0.3022.0. Offsets: standing ours blob 6eedf78927bc777c91b843dfc8a2e387301be5485f202d66b2c2e93ef8142a8b.
+Design note: side-session-notes K48-MT-COMPILER-DESIGN.md.
+
+
+HYPOTHESIS (H-WAR, labelled)
+An ALU write to the register source of a pending device_load interlocks the writer. In ours' segment M, 0x14c `iadd r11`
+overwrites the address of the slot-1 row load issued at 0x144 one instruction earlier, so rows +2/+3 issue up to one
+round late. SW removes only that overwrite: the three row addresses go to r12 / r20 / r24, the first register of each row
+load's own destination. SW recovers >= 0.6 x SM's 0.0860 (>= 0.052). Competing H-ORDER: back-to-back issue owns the saving,
+and SW <= 0.017.
+
+WHY THIS HYPOTHESIS:
+1. EXP3075 (same package, same machinery): SM 0.0860 [0.0846, 0.0873]; M1 (test-before-wait only) 0.0031; EXP2315 SS1
+   (slot merge only, whole program) k48 -0.005 ms. What is left of SM is (iii): the iadd/load interleave, and the ALU overwrite
+   of a pending load address that comes with it. SM removed both together. SW separates them.
+2. Static scan (scratchpad mt/warscan.py): Apple overwrites a pending load's address register with an ALU op at distance 1 in
+   12 of 2332 device_loads (0.5 %, 202 GM functions; m208: 0 of 74). Ours k48 does it in 27 of 69, the traversal in 11 of 54.
+   Apple lets a later LOAD's destination reuse the register (m183 0x152/0x15a), which is safe under H-WAR. Apple almost never
+   uses the ALU form.
+3. Asahi's scoreboard model has no write-after-read rule (agx_insert_waits.c:21-29 tracks only the registers a slot writes;
+   :51 "XXX: Do any instructions read their sources asynchronously?"). The pattern is invisible to the compiler, and SW's
+   timing is the test.
+
+SINGLE VARIABLE (arm SW against off): the three renames. They change six words; every other byte of the blob is
+identical to the off blob (fail-closed check in build_k48_sw.py):
+  0x13c iadd r11, r2.cache.sx, 1                -> iadd r12, r2.cache.sx, 1
+  0x144 device_load 1 xyzw r12_r15 addr r11     -> addr r12
+  0x14c iadd r11, 2, r2.cache.sx                -> iadd r20, 2, r2.cache.sx
+  0x154 device_load 0 xyzw r20_r23 addr r11     -> addr r20
+  0x15c iadd r2, 3, r2.sx                       -> iadd r24, 3, r2.sx
+  0x164 device_load 0 xyzw r24_r27 addr r2      -> addr r24
+  Unchanged:
+  - order: iadd/load still interleaved;
+  - slots: row 1 on slot 1, rows 2-3 on slot 0;
+  - waits: wait 0; wait 1 before the test at 0x170;
+  - the type test, T, the join and segment A. A's waits are not touched; M's wait 0 still drains the rows before A,
+    as in off.
+  State after M equals SM's:
+  - r11 is not written in M (dead: rewritten at 0x1ae / 0x3c0 before any read);
+  - r2 keeps the row base (next written at 0x176 / 0x18e before any read).
+  Each edit arm passes its own output gate as in K48R3M (EDIT_GATE_FAIL = that arm is not timed).
+
+ARMS (ruling): kgoF kgSW (item/float output gate) | oF1 SW SM SWR oF2 | oK1.
+  SM = the EXP3075 blob k48-ours-SM.agxr 09bc4fa1f577db2d70be607d6d8e2a11fb461426cfbe15a3d44ac99a4bee02e9, unchanged, the in-boot control.
+  Gate kgSM is not repeated: the same bytes passed kgSM in EXP3075 (the ruling's gate list is kgoF kgSW).
+  Run: K48CUT_PART=WAR CAND_DIR=<AGX-K48MUT-8729d2a8e-signed> bash k48-boot.sh <N> <prevN> <prevDir> <before-file>.
+
+READING RULE (registered)
+  saving_X = median(oF1 and oF2 pooled) - median(X), bootstrap CI; r = max(0.0015, 2 x |median(oF1) - median(oF2)|).
+  SW = SW and SWR pooled; |median(SW) - median(SWR)| <= r is required, else SW INCONCLUSIVE (drift).
+  Instrument: saving_SM must reproduce 0.0860 within r, else INSTRUMENT_FAIL (no SW verdict).
+  PAIR_SHIFT (architect 2026-12-03): if the SM check fails while the oF1/oF2 drift is <= 0.0015 (r at its floor), the label is
+  PAIR_SHIFT (the new pair moved SM; not H-WAR evidence). SW - off and SM - off are still reported raw, with no verdict.
+  INSTRUMENT_FAIL stays for an SM failure with drift above 0.0015.
+  SM blob: the selftest asserts sha256 09bc4fa1f577db2d70be607d6d8e2a11fb461426cfbe15a3d44ac99a4bee02e9 (= the EXP3075 blob,
+  byte-compared with KIT-K48R3M's copy) and fails closed otherwise. That is why kgSM is not repeated in-boot.
+  SW verdict:
+  - saving_SW >= 0.052: H-WAR CONFIRMED -> C-WAR;
+  - saving_SW <= 0.017: ORDER OWNS -> C-ORDER;
+  - between: BOTH.
+  Reported, no verdict: SM - SW (bootstrap CI) = what order (+ slot merge + test order) adds on top of the renames.
+  Armcheck (fail-closed):
+  - split replays = 0 -> arm INVALID, the kit stops at that arm;
+  - an arm whose replaced-blob FNV is not its own -> INVALID.
+  chainlint and the kit-name check as in K48R3M.
+
+PROFILE (the one deviation from K48R3M)
+  Pins the NEW standing pair: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40
+  + Mu MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b. Launch-contract reference: EXP3065 contract.bin
+  (the l1prod boot on this pair). The kit runs after EXP3076 and the proof boot of the standing switch; the boot fails closed if
+  STANDING.json does not name that pair.
+  DEVIATION: the oK1 control is compared with the EXP3062 references, which were measured on the old pair (m1n1 9bddd9aa).
+  The comparison is REPORTED ONLY, not a failure criterion, because the new m1n1 adds HV_DEEP_WFI and may move absolute
+  kernel times. The in-boot SM reproduction (above) is this kit's instrument check instead. oF1/oF2, SM, SW and SWR all
+  run in the same boot on the same pair, so the verdict does not depend on cross-pair references.
+
+EXPECTED: kgoF/kgSW PASS; SM saving 0.0860 +- r; SW >= 0.052 (H-WAR); |SW - SWR| <= r; no GPU_RESET, no WER, BUGCHECK 0.
+FAILURE CRITERIA:
+  - INSTRUMENT_FAIL (SM outside 0.0860 +- r);
+  - EDIT_GATE_FAIL on SW (the renames change output: then the state-after-M claim is wrong; stop, no timing);
+  - any reset / firmware fault / WER;
+  - an armcheck INVALID.
+RECOVERY: as K48R3M (rollback to the accepted package, hash-verified; GPU-visible recovery guest unchanged).
+
+BLOB (encoded 2026-12-03 16:56:39Z; .local/k48-cuts/tools/build_k48_sw.py on KIT-K48R3M blob/k48-ours.agxr 6eedf789; out
+.local/k48-cuts/sw/): SW k48-ours-SW.agxr 653b4965356421f127267758488d39cacdc9cb42c190002da1120bd14c468d24 code_size 00001598
+(= base). Every byte outside the six words is identical to the off blob (builder check). Changed words (off -> SW):
+  0x013c 0e2d841600000000 -> 0e31841600000000  iadd r12, r2.cache.sx, 1
+  0x0144 05616c4e01c8f200 -> 05618c4e01c8f200  device_load 1, xyzw r12_r15, addr r12
+  0x014c 0e2d024068000000 -> 0e51024068000000  iadd r20, 2, r2.cache.sx
+  0x0154 05a16c0e01c8f200 -> 05a18c0e02c8f200  device_load 0, xyzw r20_r23, addr r20
+  0x015c 0e09034064000000 -> 0e61034064000000  iadd r24, 3, r2.sx
+  0x0164 05c14c0e00c8f200 -> 05c10c0e03c8f200  device_load 0, xyzw r24_r27, addr r24
+m1n1 pin checked by shasum: m1n1-idle-l1prod-23e826a5.macho 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40.
+Loader fingerprint of SW (code_size fnv): 00001598 cc5a5bd7.
+
+BENCH ADDENDUM (K48WAR part WAR, before the run, 2026-12-03):
+- Kit KIT-K48WAR-8729d2a8e: SHA256SUMS 0e398f58 (112/112 OK; verified by the architect 19:13Z and the bench 19:13:36Z), BEFORE-K48WAR f64bc756, BASE.env pins m1n1 23e826a5 + Mu 170a91b4 (the standing pair, validated EXP3077). Package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0 (SHA256SUMS bd0cc042, 8/8 OK). Kit selftest: result in the EXP3079 ACTUAL (run by the bench before arming).
+- Order (architect 2026-12-03 19:13Z): K48WAR next as a new EXP id on a fresh boot on the new pair; L1CSE2 after it.
+- Run: bridge standing boot EXP3078-std (std-l1prod.sh 92e3ba4d, guest left up; the kit stages its candidate on the previous boot's guest), then K48CUT_PART=WAR CAND_DIR=<package> k48-boot.sh 3079 3078 EXP3078-std <this body>; the kit boots 23e826a5 + 170a91b4 itself. Arms: kgoF kgSW | oF1 SW SM SWR oF2 | oK1.
+- Before the kit, on the bridge guest: WUTITLE read (read-only; architect note on the EXP3077 18:17:10Z install); the Defender pre-series step (owner decision 2026-12-03, Pavel's "Да" relayed by the architect: one MpCmdRun -SignatureUpdate, 600 s cap, no retry, versions before/after recorded; no Defender setting, exclusion, schedule, real-time, WU or Store change); then the AppX / MoUsoCoreWorker quiet loop.
+- Host jobs: start protocol; hostsuites7 9dfa863c (architect-approved: own = HS_ROOT descendants or its process group) three consecutive NONE + guest MoUsoCoreWorker=0 right before the kit; hostsuitewatch7 f51face1 report-only. chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Gates and watchers: STANDING.json names 23e826a5+170a91b4; lastknown_fresh3 vs EXP3077-lev-l1proof (pre-bridge) and EXP3078-std (live); diskgate2 x2; STANDING_BOOT_OK (APPL0002 on 3022, PAIR 23e826a5/170a91b4); diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Temperature note (architect): the TCMz cool-wait start reading exists only in l1guard runner boots; this bridge and kit do not produce it (the kit's COLD_GATE temp_c is a different instrument). Reported as not available, no substitute.
+- Launcher launch-kbd3079.sh sha256 f026f04f0813447c (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5110e5d9b.
