@@ -48,6 +48,14 @@ raw wait against the same kernel compiled without L1, SPEC1 nested inside), "2"
 keeps any L1 result (measurement only); APPLE_AGX_SHARED_LOAD_CSE_TAGS limits L1
 to the named kernels (agx_win32_l1_begin tags each compute compile).
 
+C-WAR: APPLE_AGX_RA_ASYNC_SRC=1 keeps a register that an asynchronous instruction
+(one with a scoreboard slot) reads for the last time out of the allocator's
+default pick until the first read of that instruction's result, a barrier or
+the block end, choosing another free range inside the registers already in
+use (no footprint growth; else the unchanged first fit). APPLE_AGX_RA_ASYNC_SRC_TAGS
+limits it to the named kernels (the L1 tag). Default off pending hardware timing
+(K48-MT-COMPILER-DESIGN.md: H-WAR).
+
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
@@ -1649,6 +1657,14 @@ agx_win32_l1_begin(uint32_t tag)
    memset(agx_win32_l1_receipt, 0, sizeof(agx_win32_l1_receipt));
 }
 
+/* C-WAR: the kernel tag of the compile in progress (the L1 tag; agx_register_allocate.c) */
+uint32_t
+agx_win32_cs_tag(int *tagged)
+{
+   *tagged = agx_win32_l1_tagged;
+   return agx_win32_l1_tag;
+}
+
 /* 0: L1 not considered for the kernel compiled since agx_win32_l1_begin */
 int
 agx_win32_l1_end(uint32_t out[9])
@@ -2518,6 +2534,144 @@ RA_GROUPS = RA_GROUPS_ANCHOR + '''   /* O1 (native-asahi-latency-schedule.py): o
 '''
 
 
+# C-WAR (K48-MT-COMPILER-DESIGN.md, 2026-12-03): Asahi's late kill frees a
+# source right after its instruction and first fit hands the register to the
+# next value, so an address iadd overwrites the address of a device_load still
+# pending one instruction earlier (k48 0x14c; 263 distance-1 cases in the 82 GM
+# kernels against Apple's 12 in 2332 loads). Under the labelled hypothesis that
+# such a write interlocks, the allocator keeps a last-read source of an
+# asynchronous instruction out of the default pick until the first read of one
+# of that instruction's results (where agx_insert_waits must wait), a barrier,
+# or the block end. Only find_regs_simple's first fit changes, and only within
+# the registers already in use (no footprint growth); otherwise first fit as
+# before. Opt-in APPLE_AGX_RA_ASYNC_SRC=1 (+ _TAGS, the L1 tag list).
+RA_WAR_FIELD_ANCHOR = '''   struct phi_web_node *phi_web;
+'''
+RA_WAR_FIELD = RA_WAR_FIELD_ANCHOR + '''   /* C-WAR: last-read sources of pending asynchronous instructions */
+   BITSET_WORD *win32_war;
+'''
+RA_WAR_FIND_ANCHOR = '''   /* RC123: keep registers promised to pending phi webs free if possible,'''
+RA_WAR_FIND = '''   /* C-WAR: avoid last-read sources of pending asynchronous instructions,
+    * within the registers already used (no footprint growth) */
+   if (rctx->win32_war && cls == RA_GPR) {
+      const unsigned limit = MIN2(rctx->bound[cls], *rctx->count[cls]);
+      for (unsigned reg = 0; reg + count <= limit; reg += align) {
+         if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count) &&
+             !BITSET_TEST_COUNT(rctx->win32_war, reg, count) &&
+             !(rctx->win32_web_reserved && BITSET_TEST_COUNT(rctx->win32_web_reserved, reg, count))) {
+            *out = reg;
+            return true;
+         }
+      }
+   }
+''' + RA_WAR_FIND_ANCHOR
+RA_WAR_HELPERS_ANCHOR = '''static void
+kill_source(struct ra_ctx *rctx, const agx_instr *I, unsigned s)
+{'''
+RA_WAR_HELPERS = '''/* C-WAR (native-asahi-latency-schedule.py): opt-in, read once per process */
+uint32_t agx_win32_cs_tag(int *tagged);
+static bool
+agx_win32_ra_async_src(void)
+{
+   static int enabled = -1;
+   static unsigned count;
+   static uint32_t tags[16];
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_RA_ASYNC_SRC");
+      enabled = env && env[0] == '1' && !env[1];
+      const char *t = getenv("APPLE_AGX_RA_ASYNC_SRC_TAGS");
+      count = 0;
+      if (t && *t) {
+         const char *c = t;
+         while (*c && count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            tags[count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!count)
+            count = ~0u; /* set but unparsable: select nothing */
+      }
+   }
+   if (!enabled)
+      return false;
+   if (!count)
+      return true;
+   int tagged = 0;
+   const uint32_t tag = agx_win32_cs_tag(&tagged);
+   if (count == ~0u || !tagged)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      if (tags[i] == tag)
+         return true;
+   return false;
+}
+
+#define AGX_WIN32_WAR_MAX 16
+struct agx_win32_war_entry {
+   unsigned reg, count, dest[4], nr_dest;
+};
+
+''' + RA_WAR_HELPERS_ANCHOR
+RA_WAR_LOOP_ANCHOR = '''   agx_foreach_instr_in_block(block, I) {
+      rctx->instr = I;
+'''
+RA_WAR_LOOP = '''   /* C-WAR (native-asahi-latency-schedule.py): per-block quarantine */
+   BITSET_DECLARE(win32_war, AGX_NUM_REGS) = {0};
+   struct agx_win32_war_entry win32_war_e[AGX_WIN32_WAR_MAX];
+   unsigned win32_war_n = 0;
+   rctx->win32_war = agx_win32_ra_async_src() ? win32_war : NULL;
+
+''' + RA_WAR_LOOP_ANCHOR + '''      if (rctx->win32_war && win32_war_n) {
+         /* release at the first read of a result (the wait point) or a barrier */
+         const bool barrier = I->op == AGX_OPCODE_THREADGROUP_BARRIER || I->op == AGX_OPCODE_MEMORY_BARRIER;
+         unsigned keep = 0;
+         for (unsigned e = 0; e < win32_war_n; ++e) {
+            bool done = barrier;
+            agx_foreach_ssa_src(I, s) {
+               for (unsigned d = 0; d < win32_war_e[e].nr_dest; ++d)
+                  done |= I->src[s].value == win32_war_e[e].dest[d];
+            }
+            if (!done)
+               win32_war_e[keep++] = win32_war_e[e];
+         }
+         win32_war_n = keep;
+         BITSET_ZERO(win32_war);
+         for (unsigned e = 0; e < win32_war_n; ++e)
+            BITSET_SET_COUNT(win32_war, win32_war_e[e].reg, win32_war_e[e].count);
+      }
+'''
+RA_WAR_KILL_ANCHOR = '''      /* Free late-killed sources */
+      agx_foreach_ssa_src(I, s) {
+         if (I->src[s].kill) {
+            kill_source(rctx, I, s);
+         }
+      }
+'''
+RA_WAR_KILL = '''      /* C-WAR: quarantine the last-read register sources of an asynchronous
+       * instruction until one of its results is read */
+      if (rctx->win32_war && (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) && I->nr_dests) {
+         agx_foreach_ssa_src(I, s) {
+            if (!I->src[s].kill || I->src[s].memory || ra_class_for_index(I->src[s]) != RA_GPR ||
+                win32_war_n == AGX_WIN32_WAR_MAX)
+               continue;
+            struct agx_win32_war_entry *e = &win32_war_e[win32_war_n++];
+            e->reg = rctx->ssa_to_reg[I->src[s].value];
+            e->count = rctx->ncomps[I->src[s].value];
+            e->nr_dest = 0;
+            agx_foreach_ssa_dest(I, d) {
+               if (e->nr_dest < 4)
+                  e->dest[e->nr_dest++] = I->dest[d].value;
+            }
+            BITSET_SET_COUNT(win32_war, e->reg, e->count);
+         }
+      }
+''' + RA_WAR_KILL_ANCHOR
+
+
+
 def project_ra(text):
     if 'RC122' in text:
         raise RuntimeError('agx_register_allocate.c already projected')
@@ -2526,6 +2680,11 @@ def project_ra(text):
     text = once(text, RA_WEB_FIELD_ANCHOR, RA_WEB_FIELD)
     text = once(text, RA_WEB_BLOCK_ANCHOR, RA_WEB_BLOCK)
     text = once(text, RA_WEB_FIND_ANCHOR, RA_WEB_FIND)
+    text = once(text, RA_WAR_FIELD_ANCHOR, RA_WAR_FIELD)
+    text = once(text, RA_WAR_FIND_ANCHOR, RA_WAR_FIND)
+    text = once(text, RA_WAR_HELPERS_ANCHOR, RA_WAR_HELPERS)
+    text = once(text, RA_WAR_LOOP_ANCHOR, RA_WAR_LOOP)
+    text = once(text, RA_WAR_KILL_ANCHOR, RA_WAR_KILL)
     return text
 
 
