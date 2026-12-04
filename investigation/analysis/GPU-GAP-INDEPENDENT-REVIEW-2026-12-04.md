@@ -1037,3 +1037,25 @@ Addendum 2 (16:07Z), the three points the experiment needs (same source and cave
   11, 13 or 16 to 19. Limit of the method: I searched immediate constants; a word assembled by OR would be missed.
 - So dropping bits 0-4, 7 and 9-19 between two application dispatches is what Apple's serial compute path does
   everywhere, and bits 10 and 12 are Apple's own answer for kernels that touch textures.
+
+## 22. Task F3, first scouting of Apple's user driver (2026-12-04 16:08Z; same source and caveat as 21)
+
+CA = confirmed in assembly for the call structure; semantics I unless said.
+- Indirect dispatch, the two forms of 21's addendum: the form with Apple's own helper kernel is taken only when a
+  per-pipeline flag is set and several context conditions hold (not in a virtual substream, two pipeline counters
+  zero, and others); otherwise the plain form. So it is a per-kernel property decided at compile time, not
+  something every indirect dispatch pays. Which kernels get the flag: not read.
+- Direct dispatch: the enqueue path calls a "direct threadgroup size optimisation" that does arithmetic on the three
+  threadgroup dimensions against multiples of 32 threads and two thresholds (96 and 16). Apple's driver can launch
+  a kernel with a different hardware threadgroup size than the application declared. What exactly it computes is
+  not worked out. For GravityMark the main kernels already declare 64, 128 or 256 threads per group or 8x8 / 16x16,
+  all multiples of 32, so this is probably not a lever there (I); it matters for kernels with small groups.
+- Executing an indirect command buffer in a render pass: the function emits small state-load programs, vertex
+  program arguments and render state. It does not enqueue any compute kernel. So on Apple the draws of an indirect
+  command buffer run from commands already encoded in the hardware's form; nothing like our expansion kernel runs
+  at execute time. Whoever filled the buffer (the CPU, or the application's own compute kernel) did that work.
+- Whether GravityMark's Metal port draws its counted batches through an indirect command buffer is an application
+  fact. If it does, the "expansion" on Apple is part of the application's own culling kernel and costs no launch,
+  which is consistent with 13.4 (the expansion kernels are work Apple does not have).
+- NOT read: the encoder that writes an indirect render command (what one command occupies), the range / count
+  handling at execute time, and all of F2 and F4.
