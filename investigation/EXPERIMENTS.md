@@ -95426,3 +95426,5 @@ EXP3082 ACTUAL 2026-12-04T01:09:09Z (refs EXP3082 HARDWARE BEFORE; KIT-K48SO-872
   - oK1 63.183 | 10.403 | 1.000 | 4.698 | 10.20 [9.995]
 - End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=32004 OK; DW_BREACH_LINES 0; DEFJUDGE 10/10 OK (1.463.592.0 constant); "HOSTSUITES_SAMPLES 264 nonnone=0". "CHAIN3082_END rc=0" at 01:07:49Z; guest left up.
 - Verdict: INCONCLUSIVE (registered: SO and its repeat SOR differ by 0.0031 > r 0.0015). The instrument check passes on the new pair. Raw, no verdict: SO 0.6435 / SOR 0.6466 against SM 0.6447, all about 0.085-0.088 under the oF mean.
+
+ARCHITECT PLANNING NOTE 2026-12-04T01:09:57Z on EXP3082 (planning reading, labelled; the registered verdict INCONCLUSIVE stands, the ACTUAL is unchanged): SO 0.6435 and SOR 0.6466 bracket SM 0.6447, and all three are 0.085-0.088 under oF. So the slot merge is not resolvable, and the row-load order carries segment M. Next compiler step: C-ROW without S-LATE.
