@@ -2518,7 +2518,7 @@ Which of our buffer classes could be cached without breaking what the GPU sees:
 - Order: P4a first. If the copy-out pass is not the bulk of the upload cost, class 2 is not worth it and the
   case rests on class 1 alone, which is not a GravityMark item.
 
-## 54. Bench-hour items: extra round trips, frame 2's small calls, paging-fence waits (2026-12-04 20:37Z)
+## 54. Bench-hour items: extra round trips, frame 2's small calls, paging-fence waits (2026-12-04 20:36Z)
 
 ### 54.1 Where ours takes more memory round trips than Apple
 Method: for every device load of a loop body, which earlier loads its address depends on (register taint in
