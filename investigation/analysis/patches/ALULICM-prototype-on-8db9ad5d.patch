@@ -1,0 +1,62 @@
+diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
+index 7cb68929d..a028f91e9 100644
+--- a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
++++ b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
+@@ -2923,6 +2923,38 @@ agx_win32_remat_inputs(nir_shader *nir)
+    return progress;
+ }
+ 
++'''
++ALU_LICM = r'''/* ALULICM prototype (gap review 2026-12-04): GravityMark's planet shader recomputes the
++ * array-layer round / clamp / convert of a loop-invariant coordinate in every
++ * iteration of its 32 shadow-sampling loops. Stock nir_opt_licm, ALU only. */
++static bool
++agx_win32_alu_licm_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *env = getenv("APPLE_AGX_ALU_LICM");
++      on = env && env[0] == '1' && !env[1];
++   }
++   return on;
++}
++
++static bool
++agx_win32_alu_licm_filter(nir_instr *instr, nir_loop *loop, bool block_dominates_exit)
++{
++   (void)block_dominates_exit;
++   if (instr->type != nir_instr_type_alu)
++      return false;
++   /* innermost loops only, and only one level out: an enclosing loop is
++    * refused, so what is hoisted stays live across one small loop */
++   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
++      for (nir_cf_node *n = block->cf_node.parent; n && n != &loop->cf_node; n = n->parent) {
++         if (n->type == nir_cf_node_loop)
++            return false;
++      }
++   }
++   return true;
++}
++
+ '''
+ VEC_STORE = r'''/* VECLICM (native-asahi-latency-schedule.py): the innermost NIR loop of a block */
+ static nir_loop *
+@@ -3031,6 +3063,9 @@ REMAT_PASS_ANCHOR = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
+ REMAT_PASS = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
+    /* RC124 (native-asahi-latency-schedule.py): after the last CSE */
+    NIR_PASS(_, nir, agx_win32_remat_inputs);
++   /* ALULICM (prototype, APPLE_AGX_ALU_LICM=1, default off): hoist loop-invariant ALU */
++   if (agx_win32_alu_licm_enabled())
++      NIR_PASS(_, nir, nir_opt_licm, agx_win32_alu_licm_filter);
+    NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);'''
+ 
+ 
+@@ -3044,7 +3079,7 @@ def project_compile(text):
+     for anchor, new in DIAG_CUT_MARKS:
+         text = once(text, anchor, new)
+     text = once(text, 'static void\nagx_optimize_nir(',
+-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT +
++                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + ALU_LICM +
+                 'static void\nagx_optimize_nir(')
+     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
+     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',

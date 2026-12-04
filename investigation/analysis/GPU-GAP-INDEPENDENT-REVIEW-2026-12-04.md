@@ -1344,3 +1344,47 @@ CA = confirmed in assembly for call structure; the rest I or M as marked.
   end-of-tile program variants, the depth read-write workaround state. So "what a depth + colour load costs at
   Apple" is still open. By 23 it cannot be large for R5 (its constant part is negative); it could matter for the
   constant excesses of R3 (+0.3 ms) and R7.
+
+## 30. The ray-march body, instruction by instruction: six loop-invariant instructions per iteration (2026-12-04 16:48Z)
+
+One matched innermost loop body from each side (ours 38 instructions, Apple 34; the shadow-sampling loop: two
+sines, one array-texture sample, one wait). M unless marked.
+
+Differences, ours against Apple:
+- The array layer of the sample: ours runs round-to-even, clamp at zero, convert to integer, clamp at the layer
+  count (4 instructions) on a coordinate that does not change inside the loop, plus a register copy of the result;
+  Apple converts once per iteration with one instruction and no clamp.
+- The radius of the sample point: ours multiplies by 2.0 and by two further values that do not change in the loop,
+  one after the other (5 instructions for what Apple does in 3).
+- Apple compares the sample itself (one add and one select); ours uses the comparison sampler (one add). Ours is
+  shorter there by one.
+- Apple does the two fractional parts in 16-bit arithmetic; the count is the same.
+
+Counted over all innermost loops with reaching definitions (static analysis of the two listings):
+- ours: 6.1 loop-invariant instructions per body on average (32 round-to-even, 32 float-to-integer, 64 selects,
+  69 copies, 3 multiplies over 33 loops); body 45.7 -> 39.6 without them.
+- Apple: 2.1 per body (copies, a few reciprocals); body 55.0 -> 52.9 (this count includes Apple's one large
+  225-instruction loop; the twelve ray-march bodies average 40.8).
+- So without its loop-invariant instructions our ray-march body would be Apple's size. The 15 % per-iteration
+  excess of 27 IS this: the array-layer round and clamp recomputed in every iteration of 32 loops.
+- Where it comes from (I): the texture lowering emits the layer rounding and clamping next to each sample, inside
+  the loop; nothing in the pipeline moves loop-invariant arithmetic out (17.2: no loop-invariant hoisting in
+  Asahi's pipeline or ours). The line's earlier invariant study (T6) covered loads only and found them too few;
+  arithmetic was not in its scope.
+
+Prototype (default off, NOT a candidate; `patches/ALULICM-prototype-on-8db9ad5d.patch`, my worktree restored):
+stock `nir_opt_licm`, arithmetic only, innermost loops only, one level out.
+- Fixture, planet shader from the HD 100k capture, fragment stand-in shape (10647 instructions, 255 half-registers,
+  104 spills: NOT the production compile of 5860 / 231 / 0): innermost body 49.9 -> 46.9, total instructions
+  10647 -> 11547, spills 104 -> 113. A first unrestricted version (hoist out of every loop) blew up to 17846
+  instructions and 663 spills.
+- So in this shape the hoist takes 3 of the 6 instructions per iteration and pays with more code and spills
+  outside the loops. Whether it pays in the production shape (231 half-registers, no spill) cannot be said from
+  the stand-in: the fragment production shape exists only in the line's own harness.
+- A narrower form is the obvious next step: hoist only the layer-index chain of a sample whose coordinate is
+  loop-invariant, sharing one hoisted value between loops that use the same coordinate and texture.
+
+Prediction (I): if the ray-march loops dominate the pixel, removing 6 of 46 instructions per iteration is up to
+13 % of R5's 3D stage, about 0.25 ms per frame at most; realistically 0.1-0.2 ms. Offline proof needed first: the
+production-shape listing with the narrow hoist, innermost bodies at 40 or below, half-registers not above 231,
+threads not below 448.
