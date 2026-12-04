@@ -9279,3 +9279,37 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   confirmation of the mechanism (bench chat 13:25Z): one policy value AU NoAutoUpdate=1, original state AU key absent, restore
   script kept. Manual Defender signature step stays before each series. Not yet observed: a 2-3 h window with the policy
   holding back a definition download.
+
+
+## UPDATE 2026-12-04T16:19Z (architect): gap attribution by scene, RE of Apple's user driver, candidate list
+
+- Owner 2026-12-04: "the gap is still large, a big piece exists somewhere" and "use RE". Common-factor hypothesis reopened
+  and tested offline by the reviewer (branch claude/gpu-gap-review-345755, note sections 19-26).
+- Per-group regression over the scene (EXP3086 p1/p2 vs Apple split-hd, 1 s bins): NO single multiplier. Load-scaled excess:
+  C0 ~8 %, C4 ~9 %, R5 3D stage ~22 % (~0.35 ms at the mean). Constant excess: C2 +0.24, R3 +0.3, R7, C6. R1 is not a clean
+  control (slope 1.24, intercept -0.54). Supersedes "R5 excess = fixed pre-3D wait" and "R1 parity excludes hardware state".
+- Memory path: chase latency at parity (EXP2269), gathers at parity on the SLC-enabled stack (EXP2982, 2026-11-27). The
+  1.19/1.43/1.32 gather ratios belong to the 11-13 stack. Left: contention beside CPU load and P-cluster state ->
+  PROBE-CPULOAD (A L A L + A P A P under PARK-1), kit not built yet.
+- RE (Apple G13 user driver AGXMetal13_3, host macOS 27 system cache; version caveat vs 15.7.8; records under .local,
+  untracked): serial compute encoder emits barrier word 0x60000160 after every dispatch, 0x60001560 after a kernel that
+  touches a texture/image (inferred class); concurrent encoder emits none; 0x600fffff (ours/Asahi) occurs nowhere; bit 3
+  never set in compute barriers. EXP2036 tested 0x168 on the old stack, one run per arm. -> KIT-BAR (env-only on standing
+  3040: LEAN_CDM_BARRIER=1 + LEAN_CDM_BITS=0x1560, arms off|b1560 x5), exact 0x160/0x1560 split needs a package.
+  Apple executes indirect command buffers without a compute kernel; indirect dispatches may carry Apple's own TG-opt kernel.
+- VEC-LICM (reviewer, patch v2, commit 8db9ad5da on claude/gpu-gap-veclicm; integrated by the GPU line as gpu/vec-licm
+  41d76223d on 63c93bcff, candidate 30.0.3043.0 building): store-vector rebuilt per loop iteration; k48 801->777, k49
+  804->780, loop mov 45->17 / 41->13; 12 of 82 kernels change, all better, per-function keep rule, kill switch
+  APPLE_AGX_VEC_LICM=0. Prediction 0.03..0.18 ms/frame. Not measured.
+- Planet PS 428487dae22a5191 owns R5: 5860 instrs, 231 halfregs, 448 threads; Apple's candidate m245 3494 instrs with 31
+  stack spills. Sine count 64 vs 24 is duplication by inlining/unrolling (Metal source has the same 4+4 calls), not app
+  work; static ratio is not the work ratio. Candidates, offline first: RC123 for FS below 255 halfregs; O1 for FS with
+  target 208 halfregs (512 threads). PS-RA plan in the GPU line's notes.
+- Expansion kernels: native indirect closed for GravityMark (all counted draws MaxCommandCount 120000 with a count buffer);
+  R5 placement option parked.
+- PO1 standing: package 30.0.3042.0 (gpu/po1-standing 63c93bcff), KIT-PO1S sealed and verified; arming waits for
+  run_against_baseline on 63c93bcff.
+- Bench: EXP3090 KIT-STHR held once by the quiet gate (guest Store app-update worker; WU policy does not cover Store),
+  re-armed for 16:30Z. Store auto-download policy needs the owner's word.
+- Bench order: STHR -> PO1S -> PROBE-CPULOAD -> KIT-BAR (+ tagged shader-dump run) -> VEC-LICM / C4 (C4 arms read N =
+  Apple binary on our stack vs 1.857 ms).
