@@ -3239,6 +3239,32 @@ edge S -> T that some parked thread may be waiting on, which is one of:
  (3) S anywhere in a loop that contains B, T after that loop's last block (left the loop in an earlier trip).
 LESSON: I measured and reported a rule before trying to prove it; the proof attempt found the hole in a
 minute. The argument goes first.
+
+### 61.4 The edge rule written as value 3 (2026-12-04 23:18Z)
+Branch `claude/gpu-gap-discard`, commit 3277eefa58dda648eac309bb104ad65114cd860c on top of 7a7add23b; patch
+`patches/DISCARDMASKED-v4-on-63c93bcff.patch` (all four commits; replaces v3), sweep data
+`patches/DISCARDMASKED-v4-sweep.json`. `APPLE_AGX_DISCARD_MASKED=3` exactly, default off, under no define.
+Values 1 and 2 are unchanged.
+- Code: one function builds, per block, the union of the live-in sets of the targets of the three edge kinds
+  of 61.3. Fail closed: a jump back to a block that is no loop header, or an edge that enters a loop's layout
+  range from outside other than at the header, makes the function use value 1's table instead.
+- Tests: the source test pins the three conditions (and that there are no others), the two layout checks and
+  the fallback; compile test: value 3 changes hint-insensitive shape nowhere in 82 kernels, changes more than
+  60 kernels, differs from value 1 on the three named kernels. 13 tests OK with the projection suite.
+- Sweep (M), base fixture against a guarded fixture of this commit, 82 compute kernels: unset = base, 82 of 82;
+  values 1, 3, 2 = discard bits only in 82 of 82 each (stripped listing, instruction count, code bytes,
+  threads, half-registers, cache marks); marks 7648 / 21,727 / 24,088 = 21.2 / 60.2 / 66.8 per 100; every mark
+  of value 1 is one of value 3, every mark of value 3 one of value 2, 82 of 82. Per kernel as in the corrected
+  table of 61.3 (traversal 67.1, 97efffb3 63.4, b1db88bf 61.4, de951f8f 59.1, C4 70.2).
+- Planet fragment shader (lift shape): unset = base; value 3: 4431 marks = 75.7 per 100, binary aa950b05,
+  discard bits only (full check); nested with values 1 and 2.
+- Against the scratch build of 61.3: same binary in 80 of 82 kernels, 2 marks fewer in total. Cause (I): the
+  committed code treats a header without a jump back as a one-block loop, which adds its own successors'
+  live-in for that block - stricter, never looser.
+- Probe shaders at value 3: discard_if_c 9 marks (7e488185), discard_loop 8 (9c03c6b3), control 12 (a38f4b51);
+  the hazard reads of 61.2a carry no mark.
+NOT verified: a second reader of the three edge kinds; that parked threads resume only at block starts;
+MSVC; hardware.
 Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
 value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
 direction breaks).
