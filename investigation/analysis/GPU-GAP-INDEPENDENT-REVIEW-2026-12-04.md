@@ -2082,7 +2082,7 @@ I do not expect a visible gain. It is worth a hardware arm only together with a 
 opt-in on the current stack. Not done: full host suite, fragment shaders, CHANGES row, any hardware run. The
 hardware fact it rests on (a store needs no wait, more than 8 may be pending) is Apple's code, not our bench.
 
-## 48. Start stall, independent pass from the EXP3086 receipts (2026-12-04 20:15Z)
+## 48. Start stall, independent pass from the EXP3086 receipts (2026-12-04 20:14Z)
 
 Sources: user-mode receipt logs of the traced runs p1 and p2, frame times of the untraced FULL run f1, the pool
 source (`render-admission/src/pool_windows.c`), the upload path (`mesa/winsys/agx_d3d12_windows.cpp`). The old
@@ -2124,7 +2124,8 @@ and about 0.6 + 0.3 s of many small calls. No shader or pipeline compile of any 
 | after | 26 | 50 | 0.07 s | - |
 The first 1.5 GiB of a launch cost 0.18 ms per MiB, which is little more than zeroing. After that the price
 is 7 to 15 times higher. The stall's buffers are simply the ones created after the cheap 1.5 GiB are gone.
-A launch creates 2.8 GiB in 92 buffers and, by these logs, keeps them (no release receipts until exit).
+A launch creates 2.8 GiB in 92 buffers. Whether it releases any before the stall is NOT visible here: the user-mode
+log has no release receipt. The old pool study (slabs held 1516..1556 through a run) says it keeps them.
 
 Source of the two prices (R): a 2 MiB slab is first asked from Windows as one large page from its ready
 cache (fails when that cache is empty), otherwise as 32 separate 64 KiB aligned contiguous chunks, each a
