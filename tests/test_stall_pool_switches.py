@@ -54,6 +54,43 @@ class StallPoolSwitches(unittest.TestCase):
         self.assertLess(s.index('AdmissionPoolRetentionRead(Context, &pool->CacheSlabs'),
                         s.index('pool->Slabs.SpareLimit = pool->CacheSlabs;'))
 
+    def test_boot_reserve_is_off_by_default_and_fast_only(self):
+        """P2: fails if the reserve can run without its registry value, can reach the chunked slab attempt or the
+        large-page construction, calls Windows under the pool lock, ignores LowMemoryCondition or the stop flag, or
+        leaves the cache ageing from boot (it would be dropped on the next worker tick)."""
+        s = self.source
+        read = body(s, 'static VOID AdmissionPoolReserveRead(')
+        self.assertIn('*ReserveSlabs = 0ULL;', read)
+        self.assertLess(read.index('*ReserveSlabs = 0ULL;'), read.index('IoOpenDeviceRegistryKey'))
+        self.assertIn('if (*ReserveSlabs > ADMISSION_POOL_RESERVE_SLABS_MAX)', read)
+        self.assertIn('if (seconds > ADMISSION_POOL_RESERVE_DELAY_MAX_S)', read)
+        fn = body(s, 'static VOID AdmissionPoolBootReserve(')
+        self.assertIn('if (Pool->ReserveSlabs == 0ULL) return;', fn)
+        self.assertLess(fn.index('if (Pool->ReserveSlabs == 0ULL) return;'), fn.index('ExAcquireFastMutex'))
+        self.assertEqual(fn.count('AdmissionPoolAllocSlabAttempts(&cost, FALSE, 1u);'), 1)
+        self.assertNotIn('AdmissionPoolAllocSlab(&cost', fn)
+        # the Windows call sits between a release and the next acquire of the pool lock
+        call = fn.index('AdmissionPoolAllocSlabAttempts(&cost, FALSE, 1u);')
+        self.assertGreater(fn.rindex('ExReleaseFastMutex(&Pool->Lock);', 0, call),
+                           fn.rindex('ExAcquireFastMutex(&Pool->Lock);', 0, call))
+        self.assertIn('KeReadStateEvent(Pool->LowMemory) != 0', fn)
+        self.assertGreaterEqual(fn.count('InterlockedCompareExchange(&Pool->Stopping, 0, 0)'), 3)
+        self.assertIn('AdmissionPoolSlabAdopt(&Pool->Slabs, slab)', fn)
+        self.assertIn('AdmissionPoolFreeSlab(Pool, slab);', fn)
+        self.assertIn('Pool->LastReserveMs = AdmissionPoolNowMs();', fn)
+        self.assertIn('Pool->ReserveDone = TRUE;', fn)
+        # one attempt means the ready-large-page flag only
+        attempts = body(s, 'static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlabAttempts(')
+        self.assertIn('for (attempt = 0u; attempt < Attempts; ++attempt) {', attempts)
+        flags = body(s, 'static ULONG AdmissionPoolSlabAttemptFlags(')
+        self.assertIn('if (Attempt == 0u && !ConstructLargePages) flags |= MM_ALLOCATE_FAST_LARGE_PAGES;', flags)
+        # the production slab still makes both attempts
+        self.assertIn('return AdmissionPoolAllocSlabAttempts(Cost, ConstructLargePages, 2u);', s)
+        # called from the reclaim work item, inside its WorkPending window
+        work = body(s, 'static VOID AdmissionPoolReclaimWork(')
+        self.assertLess(work.index('AdmissionPoolBootReserve(pool);'),
+                        work.index('InterlockedDecrement(&pool->WorkPending);'))
+
     def test_pressure_rules_are_untouched(self):
         s = self.source
         # the early reclaim still zeroes the spare limit for its drop and restores it

@@ -118,6 +118,9 @@ __attribute__((unused)) static void ObReferenceObject(PKEVENT event) { assert(ev
 __attribute__((unused)) static void ObDereferenceObject(PKEVENT event) { assert(event && refs); --refs; }
 /* rc104: the floor itself: no Windows page is taken while LowMemory is set. */
 static int strict_floor;
+/* P2: the boot reserve has its own test (tests/test_stall_pool_switches.py);
+ * in this harness the reclaim work item runs without it. */
+static void AdmissionPoolBootReserve(ADMISSION_POOL_RUNTIME *Pool) { (void)Pool; }
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
