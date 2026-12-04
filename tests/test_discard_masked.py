@@ -9,7 +9,10 @@ block laid out later and of no loop header (dead for parked threads too). This t
 - with the switch unset or any value but exactly "1" a kernel is not the default compile;
 - with the switch on a kernel changes anything but hint bits: instruction count, code bytes, threads, half-registers
   or spills (the pass runs after register allocation and must only set bits).
-NOT covered here: that the marks are correct on hardware, and a compiler-level then/else case (the pass has no
+Value 3 is the edge rule (the targets of the three kinds of edge a parked thread can be waiting on); the test pins
+its three conditions, its fallback to value 1's table on a layout it does not assume, and bits-only on all kernels.
+NOT covered here: that every mark of value 1 is a mark of value 3 and every mark of value 3 one of value 2 (needs
+the reference disassembler; measured in the sweep recorded with the patch); that the marks are correct on hardware, and a compiler-level then/else case (the pass has no
 host harness of its own; the rule is checked on its source text and on whole kernels).
 """
 from pathlib import Path
@@ -46,7 +49,24 @@ class DiscardMaskedRule(unittest.TestCase):
         self.assertIn("if (env && env[0] == '2' && !env[1])", guard)
         self.assertIn('mode = 2;', guard)
         self.assertEqual(head.count('mode = 2;'), 1)
-        self.assertIn('if (windows_mode == 1)', head)
+        self.assertIn('if (windows_mode == 1 || windows_mode == 3)', head)
+        # value 3, the edge rule: exactly "3", no define; a refused layout falls back to value 1's table
+        self.assertIn("if (env && env[0] == '3' && !env[1])\n         mode = 3;", head)
+        self.assertLess(head.index('mode = 3;'), head.index('#ifdef APPLE_AGX_DIAG_DISCARD_NAIVE'))
+        self.assertIn('windows_parked && windows_mode == 3 &&\n      agx_win32_parked_edges(ctx, windows_parked, windows_words);', head)
+        self.assertIn('if (windows_parked && !windows_edges) {', head)
+        edges = head[head.index('agx_win32_parked_edges(agx_context *ctx'):head.index('void\nagx_opt_register_cache')]
+        # the three kinds of edge a parked thread can be waiting on, and nothing else
+        self.assertIn('if (from < at && to > at) {\n               waits = true; /* (1) */', edges)
+        self.assertIn('} else if (from < at && to <= from) {\n               waits = at <= last[t->index]; /* (2) */', edges)
+        self.assertIn('} else if (from >= at && to > from) {', edges)
+        self.assertIn('if (h->loop_header && pos[h->index] <= at &&\n                      at <= last[h->index] && from <= last[h->index] &&\n                      to > last[h->index]) {', edges)
+        self.assertEqual(edges.count('waits = '), 4)
+        self.assertIn('set[w] |= t->reg_live_in[w];', edges)
+        # layout the rule assumes: jumps back only to headers, loops entered only at the header
+        self.assertIn('if (!t->loop_header)\n            ok = false;', edges)
+        self.assertIn('if (pos[t->index] > pos[h->index] && pos[t->index] <= last[h->index])\n               ok = false;', edges)
+        self.assertIn('return ok;', edges)
         self.assertIn('lu && (!block->divergent || windows_mode == 2 ||', rule)
         # parked-thread registers: loop headers first, then every block laid out later (reverse walk, copy before or)
         self.assertLess(head.index('if (b->loop_header)'), head.index('agx_foreach_block_rev(ctx, b) {'))
@@ -100,6 +120,19 @@ class DiscardMaskedCompile(unittest.TestCase):
         self.assertGreater(changed, 60)
         for h in KERNELS:
             self.assertNotEqual(self.compile(h, '1')['fnv'], self.compile(h)['fnv'], h)
+
+    def test_edge_rule_changes_hint_bits_only(self):
+        changed = 0
+        for name in sorted(self.rv):
+            h = name[:16]
+            with self.subTest(capture=name):
+                off, on = self.compile(h), self.compile(h, '3')
+                self.assertEqual(on['shape'], off['shape'])
+                changed += on['fnv'] != off['fnv']
+        self.assertGreater(changed, 60)
+        for h in KERNELS:
+            self.assertNotEqual(self.compile(h, '3')['fnv'], self.compile(h)['fnv'], h)
+            self.assertNotEqual(self.compile(h, '3')['fnv'], self.compile(h, '1')['fnv'], h)
 
 
 if __name__ == '__main__':

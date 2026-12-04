@@ -3445,6 +3445,18 @@ def project_promote_constants(text):
 # use on the control flow graph gets discard, masked or not. That is the rate Apple's code shows (67 per 100 here
 # against 59 at Apple, 21 for value 1). It is NOT known to be safe with our allocator, which lets a value share a
 # register with one a parked thread still needs; it exists to settle that on hardware and must never be a default.
+# Value 3 (default off, no define): the EDGE rule. Same worst-case assumption as value 1 (a discard drops the register
+# for every thread of the group), but instead of "live into any later block or any loop header" it asks which blocks a
+# parked thread can actually be waiting for while block B runs. A thread parks by taking an edge S -> T and resumes at
+# T, so the refused registers are the live-in sets of the targets of three kinds of edge:
+#   (1) S laid out before B, T after B                     - skipped forward over B in this trip;
+#   (2) T a loop header at or before S, S before B, B not after that loop's last block
+#                                                          - continued, waits for the next trip;
+#   (3) S anywhere in a loop that contains B, T after that loop's last block
+#                                                          - left the loop in an earlier trip.
+# No kills along the way. A loop is taken as the layout range [header, last block that jumps back to it]; if any edge
+# enters such a range from outside other than at the header, the function falls back to value 1's table.
+# 60 marks per 100 over the 82 kernels (Apple 59), every mark of value 1 included, every mark inside value 2's.
 DISCARD_INCLUDE_ANCHOR = '#include "shader_enums.h"\n'
 DISCARD_INCLUDE = '#include "shader_enums.h"\n#include <stdlib.h>\n#include <string.h>\n'
 DISCARD_HEAD_ANCHOR = '''void
@@ -3454,7 +3466,8 @@ agx_opt_register_cache(agx_context *ctx)
    postra_liveness(ctx);
 '''
 DISCARD_HEAD = '''/* DISCARD-MASKED: APPLE_AGX_DISCARD_MASKED=1 exactly (the parked-thread rule);
- * =2 exactly, diagnostic builds only, the naive rule. Read once. 0 = off. */
+ * =2 exactly, diagnostic builds only, the naive rule; =3 exactly, the edge
+ * rule. Read once. 0 = off. */
 static unsigned
 agx_win32_discard_masked(void)
 {
@@ -3462,6 +3475,8 @@ agx_win32_discard_masked(void)
    if (mode < 0) {
       const char *env = getenv("APPLE_AGX_DISCARD_MASKED");
       mode = env && env[0] == '1' && !env[1] ? 1 : 0;
+      if (env && env[0] == '3' && !env[1])
+         mode = 3;
 #ifdef APPLE_AGX_DIAG_DISCARD_NAIVE
       if (env && env[0] == '2' && !env[1]) {
          mode = 2;
@@ -3484,6 +3499,87 @@ agx_win32_parked_live(const BITSET_WORD *set, unsigned reg, unsigned nr)
    return false;
 }
 
+/* DISCARD-MASKED value 3: per block, the live-in sets of the blocks a parked
+ * thread may be waiting for (see the three edge kinds in the projection
+ * script). false: the layout is not what the rule assumes or no memory; the
+ * caller then uses value 1's table. */
+static bool
+agx_win32_parked_edges(agx_context *ctx, BITSET_WORD *parked, unsigned words)
+{
+   const unsigned count = ctx->num_blocks ? ctx->num_blocks : 1;
+   unsigned *pos = calloc(count, 2 * sizeof(unsigned));
+   if (!pos)
+      return false;
+   unsigned *last = pos + count; /* by header: its loop's last block */
+   unsigned n = 0;
+   bool ok = true;
+
+   agx_foreach_block(ctx, b) {
+      assert(b->index < count);
+      pos[b->index] = n++;
+   }
+   agx_foreach_block(ctx, h)
+      last[h->index] = pos[h->index];
+   agx_foreach_block(ctx, s) {
+      agx_foreach_successor(s, t) {
+         if (pos[t->index] > pos[s->index])
+            continue;
+         if (!t->loop_header)
+            ok = false; /* a jump back to something that is no header */
+         else if (last[t->index] < pos[s->index])
+            last[t->index] = pos[s->index];
+      }
+   }
+   /* a loop must be entered at its header only */
+   agx_foreach_block(ctx, h) {
+      if (!h->loop_header)
+         continue;
+      agx_foreach_block(ctx, s) {
+         if (pos[s->index] >= pos[h->index] && pos[s->index] <= last[h->index])
+            continue;
+         agx_foreach_successor(s, t) {
+            if (pos[t->index] > pos[h->index] && pos[t->index] <= last[h->index])
+               ok = false;
+         }
+      }
+   }
+
+   agx_foreach_block(ctx, b) {
+      if (!ok)
+         break;
+      BITSET_WORD *set = &parked[b->index * words];
+      const unsigned at = pos[b->index];
+      agx_foreach_block(ctx, s) {
+         const unsigned from = pos[s->index];
+         agx_foreach_successor(s, t) {
+            const unsigned to = pos[t->index];
+            bool waits = false;
+            if (from < at && to > at) {
+               waits = true; /* (1) */
+            } else if (from < at && to <= from) {
+               waits = at <= last[t->index]; /* (2) */
+            } else if (from >= at && to > from) {
+               /* (3): a loop holding both b and s, left for t */
+               agx_foreach_block(ctx, h) {
+                  if (h->loop_header && pos[h->index] <= at &&
+                      at <= last[h->index] && from <= last[h->index] &&
+                      to > last[h->index]) {
+                     waits = true;
+                     break;
+                  }
+               }
+            }
+            if (waits) {
+               for (unsigned w = 0; w < words; ++w)
+                  set[w] |= t->reg_live_in[w];
+            }
+         }
+      }
+   }
+   free(pos);
+   return ok;
+}
+
 void
 agx_opt_register_cache(agx_context *ctx)
 {
@@ -3496,10 +3592,17 @@ agx_opt_register_cache(agx_context *ctx)
    const unsigned windows_words = BITSET_WORDS(AGX_NUM_REGS);
    const unsigned windows_mode = agx_win32_discard_masked();
    BITSET_WORD *windows_parked = NULL;
-   if (windows_mode == 1)
+   if (windows_mode == 1 || windows_mode == 3)
       windows_parked = calloc(ctx->num_blocks ? ctx->num_blocks : 1,
                               windows_words * sizeof(BITSET_WORD));
-   if (windows_parked) {
+   const bool windows_edges =
+      windows_parked && windows_mode == 3 &&
+      agx_win32_parked_edges(ctx, windows_parked, windows_words);
+   if (windows_parked && !windows_edges) {
+      if (windows_mode == 3)
+         memset(windows_parked, 0,
+                (ctx->num_blocks ? ctx->num_blocks : 1) * windows_words *
+                   sizeof(BITSET_WORD));
       BITSET_DECLARE(acc, AGX_NUM_REGS) = {0};
       agx_foreach_block(ctx, b) {
          if (b->loop_header)
