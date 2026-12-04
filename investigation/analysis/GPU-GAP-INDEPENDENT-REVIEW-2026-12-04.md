@@ -2806,3 +2806,38 @@ The fix, in the compiler's hint pass (owner: the post-allocation hint pass; no o
 The m183-ND arm (discard bits cleared in Apple's binary) needs none of this: by the same notes removing a
 discard only costs performance, so it is safe to run and it is the measurement that decides whether the
 compiler change is worth building.
+
+## 58. Hint marks counted; the two hint-edited blobs (2026-12-04 21:23Z)
+
+Count, same disassembler for both sides (the reference disassembler over the listing bytes), M:
+
+| pair | ours: discard per 100 instrs, whole / in loops (count) | Apple: whole / in loops (count) |
+|---|---|---|
+| traversal 7aa43c6c vs m183 | 0.0 / 0.0 (0 of 1118) | 67.7 / 75.1 (742 of 1096) |
+| 97efffb3 vs m207 | 0.0 / 0.0 (0 of 777) | 68.9 / 34.3 (535 of 777) |
+| b1db88bf vs m208 | 0.0 / 0.0 (0 of 780) | 69.2 / 35.9 (534 of 772) |
+| de951f8f vs m205 | 0.0 / 0.0 (0 of 1188) | 59.0 / 66.5 (700 of 1187) |
+| C4 bdb1944a vs m164 | 0.1 / 0.0 (2 of 3479) | 66.2 / 69.3 (1266 of 1913) |
+| planet PS vs m245 | 1.4 / 0.0 (81 of 5853) | 62.4 / 59.3 (2181 of 3494) |
+
+Inside masked control flow our code has no discard mark in any kernel; the few it has are in unmasked entry
+blocks. Apple's rate is high and uniform, compute and fragment alike. Cache marks are set at a similar rate on
+both sides (ours 60-100 per 100 instructions, Apple 78-105), lower on ours inside the two small iteration loops
+(20 against 47). The GPU line confirmed from the pinned source that the pass runs unmodified with the bail in
+masked blocks, and that no experiment ever varied these bits.
+
+Blobs for the hint kit, under `.local/gap-review-hints/` (untracked), from the line's transplant blob of m183
+(sha256 f8c9793d..., verified): 7392 code bytes, 1088 instructions, none undecodable, nothing after the code.
+- m183-ND, every discard cleared: 516 instructions, 742 bits (one per mark);
+  sha256 08e413b70e6fe2ec035ce069202b23acfcdca6ba9f44e7fbe5ee117a0021ce2b, code fingerprint f291fd33.
+- m183-NCD, cache marks cleared too: 751 instructions, 2309 bits;
+  sha256 0202384b60c1e9cd095c3e859f34596814c3799ecc99aae4024031fe09c1a842, code fingerprint 873ef49f.
+The tool knows no bit position itself: per instruction it searches for bit flips that the reference
+disassembler shows as "this operand lost that mark and nothing else changed" (same instruction form, same
+length, only operand type fields changed, unknown bits unchanged). Resulting map: a source operand's type field
+has low bits 01 plain / 10 cache / 11 discard; a destination's cache mark is bit 7.
+Gate, passed twice: the tool's own (listings with marks stripped identical, 1088 lines) and the reference
+disassembler's own listings - ND equals the original with the discard marks removed and nothing else; NCD the
+original with both kinds removed and nothing else.
+Caveat for NCD: the implicit destination of the mask-stack pop and of the special-register read carry a
+"cache" bit only by the disassembler's model; the kit's output gate is the hardware check.
