@@ -1146,3 +1146,54 @@ What must be captured on our side to compare instruction class by instruction cl
 3. The same receipt row for the pass's vertex shaders is already on disk; not needed.
 NOT DONE: no listing of our shader read; the pairing with m245 not confirmed by signature; nothing about pass
 set-up read from Apple's driver yet (F2 proper).
+
+## 25. The planet fragment shader class by class, ours against Apple's m245 (2026-12-04 16:15Z)
+
+CORRECTION to 24: "never captured" was wrong. Offline dumps of both R5 / R7 pixel shaders exist
+(`.local/night-20261110/t6-invariant-loads/dumps-base/<hash>-s4-r0.dump`); the planet shader's dump ends with the
+same statistics as the 3040 receipt (5860 instructions, 231 half-registers, 448 threads, 37 loops; code 40242 vs
+40244 bytes). Counts below are from the last listing in that dump (M) and from the oracle's m245 (M). The pairing
+is I: both are the one very large fragment shader of the frame, and both contain exactly 11 log2 (the pow calls).
+
+| class | ours 428487dae22a5191 | Apple m245 | difference |
+|---|---|---|---|
+| all instructions | 5860 | 3494 | +2366 |
+| multiply | 1189 | 800 (72 of them 16-bit) | +389 |
+| multiply-add | 980 | 583 | +397 |
+| add | 529 | 315 (60 of them 16-bit) | +214 |
+| float select | 440 | 273 | +167 |
+| integer select, integer add | 120, 223 | 31, 124 | +188 |
+| reciprocal, reciprocal square root | 198, 114 | 78, 70 | +164 |
+| sines (pairs of the two sine steps) | 64 | 24 | +40 sines, about +190 instructions with their floor / round / convert |
+| exp2, log2 | 22, 11 | 37, 11 | -15 |
+| texture samples | 79 | 52 | +27 |
+| device loads, waits | 187, 208 | 137, 123 | +50, +85 |
+| register moves and immediates | 538 | 220 | +318 |
+| xor (register swaps) | 75 | 16 | +59 |
+| control flow (if / else / pop / jumps / while) | 563 | 298 | +265 |
+| loops | 37 | 19 | +18 |
+| stack stores + loads | 0 | 62 | -62 |
+
+Where the 2366 extra instructions come from, by who can reach them:
+- The application's shader source (HLSL against Metal), about 800-1000 (I): 64 sines against 24, 79 texture samples
+  against 52, 198 reciprocals against 78, and the arithmetic around them. The 64 : 24 sine ratio is the same 8 : 3
+  the earlier oracle note found for the C4 kernel (32 against 12), so it is a property of how the two source
+  versions are written, not of one shader. No compiler change on our side removes a texture sample or a sine the
+  source asks for.
+- The compiler's back end, about 460 (M for the counts): 318 more moves and immediates and 59 more swaps. With
+  231 half-registers our allocator shuffles values; Apple, also out of registers, spills 31 values to the stack
+  and keeps the rest still. Another 85 waits (ours is close to one wait per load; Apple groups them).
+- Control flow, 265 and twice the loops: could be either side. Apple has more exp2 (37 against 22), which suggests
+  Apple's compiler unrolled or duplicated bodies that ours keeps as loops; whether our 37 loops are real loops or
+  the single-pass loops the DXIL translation emits is not checked.
+- Half precision: 139 of Apple's roughly 1700 float operations. Not the main difference.
+- The remaining arithmetic (about 500-700) cannot be assigned without comparing the two sources.
+
+33ec132642322fdf (R7): 26 32-bit values, 9 texture samples in the dump's listings, no loops, no branches; 24
+instructions on 3040. Nothing to gain there; R7's excess is the constant of 23, not a shader.
+
+What settles the application-against-compiler split: the oracle holds the Metal library's intermediate code for
+m245; counting sines, samples, pow and loops there against our DXIL-level counts (64 sines; the dump's own line
+says 203 texture-related operations before lowering) gives the source-level difference directly. NOT DONE.
+Limits: the dump is from 2026-11-10 and an older compiler, although its statistics equal today's receipt; our
+listing is the fixture's fragment shape; pairing not proven.
