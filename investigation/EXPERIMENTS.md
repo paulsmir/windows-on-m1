@@ -95902,3 +95902,41 @@ BENCH ADDENDUM (KIT-CROWP, before the run, 2026-12-04):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3085.sh sha256 88e8a9432a5a1036 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 08aed8d45.
+
+EXP3085 ACTUAL 2026-12-04T08:55:09Z (refs EXP3085 HARDWARE BEFORE; KIT-CROWP-a31c66ccc ac20087c, confirmation candidate AGX-CROWP-a31c66ccc-signed 30.0.3039.0 517985e9; chain3085.sh (genchain.py); evidence .local/experiments/EXP3085-crowp):
+- Kit selftest SELFTEST_PASS rc=0 at 07:39:02Z; seal re-check after it bad 0; chainlint PASS including check (8) (tool output). Armed 07:39:09Z from /tmp.
+- Defender step at 07:55:15Z: "SIGUPD_AFTER av=1.463.597.0" (a new release installed before the series; constant through all arms). Quiet loop try=1 busy=0. Samples at 08:19:20Z, 08:19:36Z and 08:19:51Z: HOSTSUITES7 NONE + MoUsoCoreWorker=0. "KIT_LAUNCH_ACTUAL (planned 082000)".
+- Kit start: problem 28 / DEVIATION removal (kit after kit; known). Steps clean (resets 0, tdr 0, bugcheck 0). "TOOL_SUITE PASS=119 FAIL=0". "PERF_GATE gravitymark_hd_perf PASS worst=47.880 baseline=47.007 delta=+1.86%"; DISPLAYED_VERDICT PASS (p1 97.1 %, 47.93 presents/s).
+- Armchecks, 180-receipt rule: "CROWP_CHECK PASS setting=off compiled=180 order_rows=0 thread_loss=0" (off1, off2, off3) and "CROWP_CHECK PASS setting=auto compiled=180 order_rows=180 thread_loss=0" (auto1, auto2). auto compiles: k49 0x324/0x1516, de951f8f 0x2044; k48 and traversal unchanged in instruction count and size. auto-receipts.json written (evidence/gate). Every arm guard resets 0, tdr 0, bugcheck 0, wer 0.
+- Registered read (l1-summary.txt), verbatim:
+  - "CROWP_GROUP k48 r 0.0015 auto1 0.6222 auto2 0.6223 off1 0.7293 off2 0.7294 off3 0.7299"
+  - "CROWP_D auto1 k48 dT -0.1073 CI [-0.1086, -0.1059] r 0.0015 IMPROVES"
+  - "CROWP_D auto2 k48 dT -0.1072 CI [-0.1084, -0.1060] r 0.0015 IMPROVES"
+  - "CROWP_GROUP k49 r 0.0015 auto1 0.2528 auto2 0.2526 off1 0.2610 off2 0.2608 off3 0.2610"
+  - "CROWP_D auto1 k49 dT -0.0081 CI [-0.0085, -0.0076] r 0.0015 IMPROVES"
+  - "CROWP_D auto2 k49 dT -0.0082 CI [-0.0087, -0.0079] r 0.0015 IMPROVES"
+  - "CROWP_GROUP traversal per-shape r 0.0090 auto1 0.3232/0.6205/1.6969/1.7790/1.8048 auto2 0.3226/0.6197/1.6952/1.7779/1.8034 off1 0.3263/0.6234/1.6979/1.7804/1.8060 off2 0.3254/0.6225/1.6974/1.7800/1.8056 off3 0.3263/0.6236/1.6995/1.7823/1.8081 (shapes 1j 2j 3j 4j 5j)"
+  - "CROWP_SHAPE auto1 traversal 1j -0.0028 2j -0.0025 3j -0.0016 4j -0.0019 5j -0.0020"
+  - "CROWP_D auto1 traversal dT -0.0108 CI [-0.0177, -0.0039] r 0.0090 NEUTRAL"
+  - "CROWP_SHAPE auto2 traversal 1j -0.0034 2j -0.0034 3j -0.0033 4j -0.0031 5j -0.0033"
+  - "CROWP_D auto2 traversal dT -0.0166 CI [-0.0248, -0.0083] r 0.0090 NEUTRAL"
+  - "CROWP_GROUP de951f8f scene r 0.0135 ref n 3003 auto1 -0.0873 lag +42 auto2 -0.0958 lag +37 off1 -0.0051 lag +0 off2 +0.0056 lag +10 off3 -0.0094 lag +0 (paired median vs the off reference trajectory)"
+  - "CROWP_D auto1 de951f8f dT -0.0873 CI [-0.1085, -0.0716] r 0.0135 INVALID (scene-aligned, n 3003)"
+  - "CROWP_D auto2 de951f8f dT -0.0958 CI [-0.1167, -0.0787] r 0.0135 INVALID (scene-aligned, n 3003)"
+  - "CROWP_FRAME r 0.0254 auto1 11.1723 auto2 11.1409 off1 11.3975 off2 11.3721 off3 11.3821"
+  - "CROWP_DF auto1 -0.2109 CI [-0.2424, -0.1825] r 0.0254 IMPROVES launch sum 10478.2 ms span 8627.7 ms (off mean sum 9001.5 span 8425.8; added +1476.7 ms compile)"
+  - "CROWP_DF auto2 -0.2423 CI [-0.2662, -0.2145] r 0.0254 IMPROVES launch sum 10997.4 ms span 8412.0 ms (off mean sum 9001.5 span 8425.8; added +1995.9 ms compile)"
+  - "CROWP_DF auto-pooled -0.2287 CI [-0.2480, -0.2053] r 0.0254 IMPROVES | auto1-auto2 0.0314 (need < 0.0507) | EXP3084 rowall -0.1400 (cross-boot, information): this run -0.0887"
+  - "CROWP_SCENE_OFFPAIR off1-off2 -0.0041 CI [-0.0224, +0.0143] lag -7 zero_in=True (information)"
+  - "CROWP_SCENE_OFFPAIR off1-off3 +0.0123 CI [-0.0059, +0.0305] lag +3 zero_in=True (information)"
+  - "CROWP_SCENE_OFFPAIR off2-off3 +0.0166 CI [-0.0010, +0.0343] lag +9 zero_in=True (information)"
+  - "CROWP_SCENE_DF auto1 -0.2290 CI [-0.2616, -0.1964] lag +39 r_off 0.0166 (information)"
+  - "CROWP_SCENE_DF auto2 -0.2377 CI [-0.2706, -0.2048] lag +38 r_off 0.0166 (information)"
+  - "CROWP_VERDICT C-ROW-PROMOTION auto dF -0.2287 CI [-0.2480, -0.2053] -> KEEP (gain 0.2287 >= 0.0507, CI below 0, auto arms agree (0.0314 < 0.0507), no group or frame WORSE)"
+- Per arm, jobsplit3 73be5c36 (fps | compute_exact ms/frame | cov | render_span | anchor s) (evidence/jobsplit-v3v2.txt has v2 too):
+  - off1 52.186 | 11.292 | 1.000 | 6.282 | 11.03; auto1 53.022 | 11.085 | 1.000 | 6.270 | 11.12; off2 52.353 | 11.301 | 1.000 | 6.261 | 10.69
+  - auto2 53.086 | 11.075 | 1.000 | 6.250 | 11.13; off3 52.407 | 11.290 | 1.000 | 6.266 | 10.94
+  - Bench arithmetic (not the kit verdict): off mean 11.294, spread 0.011, threshold 0.05; auto mean 11.080, gain 0.214; auto1 - auto2 0.010. Consistent with the kit's KEEP.
+- End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=39066 OK; DW_BREACH_LINES 0; DEFJUDGE 7/7 OK; "HOSTSUITES_SAMPLES 229 nonnone=0". "CHAIN3085_END rc=0" at 08:53:55Z; guest left up.
+- Read-only Defender probe after the run (w2-defsrc.ps1 ad0d8c09; evidence/defsrc-readonly.txt): "DEFSRC_PREF SignatureScheduleDay=8" (never) and SignatureUpdateInterval=0, so Defender's own scheduled update is already off; SignatureFallbackOrder=MicrosoftUpdateServer|MMPC, so every update (the manual pre-series step included, 07:55:07Z/07:55:15Z) appears as WindowsUpdateClient 43/44/19 KB2267602; tamper protection True; no Defender policy key; WU policy PauseQualityUpdatesStartTime 2026-11-10 (definitions are not held by it). The 23:04:29Z mid-series release (EXP3081 off1) was therefore installed by the WU automatic-update path, not by a Defender schedule. A Store app download (9WZDNCRD29V9 Office Hub) was logged at 08:22:40-48Z during the kit boot.
+- Verdict (registered): "CROWP_VERDICT C-ROW-PROMOTION auto dF -0.2287 CI [-0.2480, -0.2053] -> KEEP". The promotion of the standing build 3040 is the architect's next ruling.
