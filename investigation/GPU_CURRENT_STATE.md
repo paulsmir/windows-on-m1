@@ -9313,3 +9313,56 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   re-armed for 16:30Z. Store auto-download policy needs the owner's word.
 - Bench order: STHR -> PO1S -> PROBE-CPULOAD -> KIT-BAR (+ tagged shader-dump run) -> VEC-LICM / C4 (C4 arms read N =
   Apple binary on our stack vs 1.857 ms).
+
+
+## UPDATE 2026-12-04T22:41Z (architect): 3042 standing, bench results of the day, start stall reopened, hint-bit candidate
+
+- STANDING = AppleAgx 30.0.3042.0 (gpu/po1-standing 63c93bcff = 3040 + PO1; AGX-PO1S-63c93bcff-signed, SHA256SUMS
+  f05d15ea...) on m1n1 23e826a5 + Mu 170a91b4; recovery = 30.0.3040.0. EXP3093 KIT-PO1S PROMO_VERDICT PASS / PROMOTE_KEEP;
+  EXP3094 std proof boot PASS (PERF 56.597 / 56.61; EXP3093 FULL 8858 / 8893 vs 8907 / 8904 on 3040, inside the floors,
+  not a finding). BASE-3042-bench sheet cd37ed8f.... Host-suite basis: differential vs a31c66ccc (7 environment failures,
+  now in known_failures with triage, commit 45c0ce367).
+- EXP3090 KIT-STHR: DROP. Bounded expansion grid is slower (t256 +0.0727, t1024 +0.0280 ms/frame). Grid-follows-count
+  closed; expansion-kernel cost = launch + barrier + per-record work.
+- EXP3091 KIT-CPULOAD: both verdicts INVALID (p6 spread; parking did not take in one arm; Defender definition installed
+  mid-kit). Information only: 4/64 MB gather rows < 0.5 % beside CPU load. Rerun parked behind measured kits.
+- EXP3092 KIT-BAR: KIT_STOP on its own arm gate (kit defect: empty rows counted as mode 0). Lean word 0x60001560 went out
+  on 173.8 of ~235 barriers per present with no reset/TDR/receipt change. Rerun = KIT-BAR3 (EXP3096, base 3042).
+- Bench environment: Store/USO activity follows every guest BOOT for ~0-20 min (RestoreDevice, Oobe Expedite +15 min,
+  Store id 31 bursts +1-2 min); kits from KIT-BAR3 on carry a post-boot settle step (N=4, M=16, cap 30 min). Defender
+  definitions are installed by Defender itself through the WU agent every ~2.5-3 h regardless of NoAutoUpdate=1; the
+  manual step now uses -MMPC (real download at 20:40Z did not wake USO). Owner word 2026-12-04 "Разрешаю отключить Store
+  и определения Defender" (architect chat and bench chat); mechanisms (Store AutoDownload=2; Defender Signature Updates
+  FallbackOrder=FileShares) shown to him in the bench chat, scripts checked by me, NOT applied until he confirms there.
+- VEC-LICM: keep-rule order defect found by test_sched_row (default worse than SCHED_ROW=0 on de951f8f). My best-of-set
+  ruling was wrong (static cost cannot rank C-ROW) and is withdrawn. Final order: ladder -> VEC by its own rule -> C-ORDER /
+  C-ROW by C-ROW's own rule -> O1 -> RC122 (commit c27577ede on gpu/vec-licm); invariants default <= each kill switch pass
+  on all 82. Package 30.0.3044.0 (AGX-VLIC2-c27577ede-signed, SHA256SUMS 85dbcfe3...); 3043 retired unrun. On de951f8f
+  (= m205, C0 launch 117) VEC is kept and C-ROW rejected after RC122: own split tag in the kit, per-kernel decision.
+- LAYER-LICM v2 (reviewer, claude/gpu-gap-layerlicm 781adfcf0): array-layer chain head shared per coordinate / chain before
+  the loop, per-function keep rule; C4 inner body 48.3 -> 44.9 (207 / 512 kept), planet PS 45.7 -> 42.8 (231 / 448, lift
+  shape). ROUND-CONVERT (44662aae7) needs hardware fact c (convert honours rte). Both wait for the next compiler candidate
+  and the layer probe (facts a, b, c) in the diagnostic package.
+- Wait pass: W1 already removes store-only waits on the C0 loop kernels and measured neutral (EXP2124); on Apple a device
+  store never causes a wait. No new wait code; KIT-WAIT (off | W1 | off | SS1 | off) decides the family. STORE-NOWAIT patch
+  5ddb85d8d parked. LOAD-GROUP order withdrawn (= C-ORDER, DROP today, + SPEC1) - my error.
+- Per-iteration bodies after VEC equal Apple's (traversal 561 vs 602, k48 144 vs 140, k49 149 vs 142, de951f8f 850 vs 855).
+  Yet Apple's m183 on our stack measured 0.3185 ms faster (old base). CANDIDATE: register-cache DISCARD hint. Asahi's
+  agx_opt_register_cache bails in divergent blocks; our 82 compute kernels carry 123 discard marks in 35,767 instrs (0.34 per
+  100, unmasked blocks only), Apple's 201 carry 37,200 in 62,739 (59.3 per 100). No arm ever varied the hints.
+  HINT kit: off | m183 | m183-ND | m183-NCD | MT-CF1 | off on diagnostic 30.0.3045.0 (gpu/hint-replace c9dad8363, held until
+  the preprocess-diff gate passes; blobs under .local/gap-review-hints). DISCARD-MASKED patch (reviewer, 4e4a6e5bf on
+  63c93bcff, default off): safe rule reaches 21.2 per 100; naive rule 66.8 = Apple's rate, safe only if hardware applies a
+  discard to executing threads only - directed probe pending. KIT-DMASK on candidate 3046 after HINT.
+- START STALL reopened (reviewer, note sections 48-59): frames 2-3 = 3.72 s vs 0.234 s, ~185 points. Allocation-related
+  ~2.0 s (2.72 ms/MiB after the launch's first 1.5 GiB; scene set-up escape is the pool's slow path again), texture level
+  uploads 0.52 s (uncached read of write-combined memory, inferred), paging-fence waits at bind 0.31 s. Patches on
+  claude/gpu-gap-stall (not compiled with MSVC): P1 probe of 16 KiB group yield without the contiguity flag, P2 boot
+  reserve (registry, default 0), P3 retention as registry values, P4a upload step timing, deferred fence wait
+  (APPLE_AGX_D3D12_DEFER_BIND_WAIT, 1b47d7aac + 876c90a55). KIT-STALL (4 launches in one boot) and KIT-STALL-R after the
+  compiler kits. Background pre-grow and deferred backing closed for the stall (data in section 49).
+- Closed today without a lever: single global multiplier (per-group regression), memory path alone, native indirect for
+  GravityMark, R5 placement option, fender gating, render-register set-up, TG-opt, small calls in frame 2.
+- Bench order: KIT-BAR3 (EXP3096) -> KIT-VEC (3044) -> HINT (3045) -> KIT-DMASK (3046) -> KIT-WAIT -> KIT-STALL / -R.
+- For the owner's next macOS session: GravityMark's compute encoder dispatch type (mtlsplit hook column), a Metal call
+  trace of one frame, the 15.7.8 dyld shared cache (user driver), trip counts / GPU residency under GravityMark.
