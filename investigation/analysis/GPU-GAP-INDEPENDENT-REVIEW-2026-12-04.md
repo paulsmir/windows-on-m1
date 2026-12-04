@@ -1807,3 +1807,24 @@ Reading:
   Traversal: launches 89-93.
 
 Not done: the instruction-by-instruction diff of the bodies (next, by file reads); executed counts.
+
+### 41a. Memory round trips per body (2026-12-04 19:14Z)
+
+A "round trip" here = a group of device loads followed by the waits that collect them, counted statically over
+the body (a run of adjacent waits counts once). Ours vs Apple (M / CA):
+
+| body | device loads | waits | round trips | loads collected per wait |
+|---|---|---|---|---|
+| traversal | 21 vs 18 | 28 vs 16 | 12 vs 10 | ours 1 (two pairs); Apple 4 pairs and 2 triples |
+| 97efffb3 | 9 vs 8 | 15 vs 12 | 7 vs 8 | 1 on both |
+| b1db88bf | 11 vs 8 | 17 vs 12 | 8 vs 8 | 1 on both |
+| de951f8f outer | 56 vs 55 | 58 vs 34 | 31 vs 26 | ours 1 (one pair, one of 6); Apple 19 pairs |
+| de951f8f inner (147 / 157) | 9 vs 8 | 9 vs 5 | 6 vs 4 | - |
+
+What differs concretely: Apple issues two or three loads on the SAME wait slot and collects them with one wait;
+ours gives nearly every load its own wait. In the two iteration kernels this changes nothing (8 vs 8 round
+trips). In the traversal kernel and de951f8f ours has about 20 % more static round trips (12 vs 10, 31 vs 26,
+6 vs 4). Static only: which of them execute per iteration depends on the branches taken.
+
+This is the one per-iteration difference found in C0's heavy kernels, and it is in the area the latency
+schedule already works on. I do not claim a size for it.
