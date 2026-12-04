@@ -68,15 +68,19 @@ count, adds no register, spill, fill or scratch, at most 1/32 more instructions
 and no raw wait; receipt measure-d3d12-order-keep. Default off pending hardware timing
 (K48-MT-COMPILER-DESIGN.md section L).
 
-C-ROW: APPLE_AGX_SCHED_ROW=1 (exactly "1"; APPLE_AGX_SCHED_ROW_TAGS limits it
-to the named kernels, the L1 tag) adds a second-pass choice to the same extra
-compile (alone or with C-ORDER): on the second pass's order, the short pure
-ALU fill (at most AGX_WIN32_ROW_GAP instructions) between consecutive
-independent long-latency nodes moves above the first of them, so an
-independent load group is issued back to back with its address arithmetic
-above it (SM's segment-M form, EXP3079 / EXP3082) instead of iadd / load
-interleaved; the loads stay where RC96 placed them. Same keep rule and receipt as C-ORDER. Default off
-pending hardware timing (side note K48-ORDER-SLOT-DESIGN.md section 3).
+C-ROW (promoted after EXP3084 KIT-CROW: on for every compute function;
+APPLE_AGX_SCHED_ROW=0, exactly "0", is the production kill switch; no tag list)
+adds a second-pass choice to the same extra compile (alone or with C-ORDER): on
+the second pass's order, the short pure ALU fill (at most AGX_WIN32_ROW_GAP
+instructions) between consecutive independent long-latency nodes moves above
+the first of them, so an independent load group is issued back to back with
+its address arithmetic above it (SM's segment-M form, EXP3079 / EXP3082)
+instead of iadd / load interleaved; the loads stay where RC96 placed them.
+Same receipt as C-ORDER; C-ROW alone is kept only with no instruction growth
+(C-ORDER's 1/32 allowance does not apply). The ladder variants count, without
+applying it, the blocks the row pass would rewrite (AGX_WIN32_SCHED_ROW_PROBE);
+when the chosen variant has none, the C-ROW compile would be byte-identical and
+is skipped (receipt[0] = 2).
 
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
@@ -511,8 +515,16 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    }
    if (placed != nr_ins)
       return;
-   if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW)
+   if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW) {
       agx_win32_row_order(order, nr_ins, memctx);
+   } else if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW_PROBE) {
+      /* the same pass on a copy: whether the C-ROW compile of this variant can
+       * differ from it at all (agx_win32_compile_function skips it when no
+       * block can) */
+      agx_instr **probe = ralloc_array(memctx, agx_instr *, nr_ins);
+      memcpy(probe, order, nr_ins * sizeof(*order));
+      ctx->windows_row_candidates += agx_win32_row_order(probe, nr_ins, memctx) != 0;
+   }
 
    agx_instr **current = ralloc_array(memctx, agx_instr *, nr_ins);
    agx_win32_block_order(block, current);
@@ -760,6 +772,10 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
    unsigned windows_diag_offset;  /* code start in the binary */
    unsigned windows_diag_cut;     /* applied cut offset; ~0u: none */
    unsigned windows_diag_code;  /* packed code bytes */
+
+   /* C-ROW skip (AGX_WIN32_SCHED_ROW_PROBE): blocks of this compile in which
+    * the row pass would rewrite the order (counted, never applied) */
+   unsigned windows_row_candidates;
 } agx_context;
 
 #define AGX_WIN32_LATENCY_DISTANCE 0xffu
@@ -773,7 +789,9 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
 /* C-ORDER: issue independent loads before waits (agx_pressure_schedule.c) */
 #define AGX_WIN32_SCHED_ORDER      0x1000u
 /* C-ROW: issue an independent load group back to back (agx_pressure_schedule.c) */
-#define AGX_WIN32_SCHED_ROW        0x2000u'''
+#define AGX_WIN32_SCHED_ROW        0x2000u
+/* C-ROW skip: count the blocks the row pass would rewrite, change nothing */
+#define AGX_WIN32_SCHED_ROW_PROBE  0x4000u'''
 
 
 def project_compiler_h(text):
@@ -1154,12 +1172,18 @@ agx_win32_sched_order_selected(void)
    return agx_win32_tagged_switch_selected(&sw);
 }
 
-/* C-ROW: APPLE_AGX_SCHED_ROW=1 + _TAGS, the same rule */
+/* C-ROW, promoted (EXP3084 KIT-CROW KEEP): on for every compute function, kept by
+ * the runtime keep rule; APPLE_AGX_SCHED_ROW=0 (exactly "0", read once) is the
+ * production kill switch. No tag list. */
 static bool
 agx_win32_sched_row_selected(void)
 {
-   static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ROW", "APPLE_AGX_SCHED_ROW_TAGS", -1};
-   return agx_win32_tagged_switch_selected(&sw);
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_SCHED_ROW");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
 }
 
 /* 0: C-ORDER not considered for the kernel compiled since agx_win32_l1_begin */
@@ -1199,6 +1223,7 @@ RETURN = '''   if (windows_latency_blocks)
    agx_win32_fn_waits = 0;
    agx_foreach_instr_global(ctx, I)
       agx_win32_fn_waits += I->op == AGX_OPCODE_WAIT;
+   agx_win32_fn_row_candidates = ctx->windows_row_candidates;
    agx_win32_diag_cut_record(ctx, binary);
    ralloc_free(ctx);
    return offset;
@@ -1344,6 +1369,11 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
    unsigned chosen_target = base_target;
    struct agx_shader_info chosen = pinned;
    bool kept_variant = false;
+   /* C-ROW skip: the ladder variants count the blocks the row pass would
+    * rewrite (AGX_WIN32_SCHED_ROW_PROBE changes nothing else); ~0u = unknown */
+   const unsigned row_probe =
+      nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW_PROBE : 0u;
+   unsigned chosen_row_candidates = ~0u;
    for (unsigned i = 0; i < ARRAY_SIZE(ladder) && !kept_variant; ++i) {
       /* RC123: each step with phi-web reservation first; when that variant
        * is rejected (reservation can widen the footprint and cost
@@ -1352,7 +1382,7 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
          binary->size = start;
          *out = before;
          unsigned blocks = 0;
-         const unsigned target = ladder[i] | (w ? 0u : web);
+         const unsigned target = ladder[i] | (w ? 0u : web) | row_probe;
          const unsigned variant = agx_compile_function_nir(nir, impl, key, binary, out, target, &blocks);
          if (!blocks)
             break; /* the pinned compile itself */
@@ -1362,6 +1392,7 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
             chosen_target = target;
             chosen = *out;
             chosen_waits = agx_win32_fn_waits;
+            chosen_row_candidates = row_probe ? agx_win32_fn_row_candidates : ~0u;
             offset = variant;
             bytes = binary->size - start;
             void *kept = realloc(code, bytes ? bytes : 1);
@@ -1381,11 +1412,25 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
     * raw wait and no register (the architect's invariant: GPRs not up even
     * inside the occupancy step). The chosen variant's distance, else the first distance
     * bounded to the pinned demand. */
-   /* C-ROW (APPLE_AGX_SCHED_ROW=1 + _TAGS) rides the same extra compile, alone or with C-ORDER; one keep rule and
-    * one receipt for the variant */
+   /* C-ROW (default on, APPLE_AGX_SCHED_ROW=0 kills it) rides the same extra compile, alone or with C-ORDER; one
+    * keep rule and one receipt for the variant */
    const unsigned order_bits = (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected() ? AGX_WIN32_SCHED_ORDER : 0u) |
                                (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW : 0u);
-   if (order_bits) {
+   /* C-ROW alone on a ladder variant whose order no block's row pass would
+    * rewrite: the C-ROW compile is that variant byte for byte, so it is not
+    * compiled; the receipt is the one that compile would give (not kept,
+    * same waits / threads / instrs), marked skipped (receipt[0] = 2). */
+   const bool row_skip = order_bits == AGX_WIN32_SCHED_ROW && (chosen_target & AGX_WIN32_LATENCY_DISTANCE) &&
+                         chosen_row_candidates == 0;
+   if (row_skip) {
+      uint32_t *r = agx_win32_order_receipt;
+      r[0] = 2;
+      r[1] = 0;
+      r[2] = r[3] = chosen_waits;
+      r[4] = r[5] = chosen.stats.threads;
+      r[6] = r[7] = chosen.stats.instrs;
+   }
+   if (order_bits && !row_skip) {
       const unsigned order_target =
          ((chosen_target & AGX_WIN32_LATENCY_DISTANCE) ? chosen_target : (chosen_target | first | AGX_WIN32_LATENCY_TIGHT)) |
          order_bits;
@@ -1396,8 +1441,45 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
       const unsigned order_waits = agx_win32_fn_waits;
       const unsigned order_bytes = binary->size - start;
       const bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
-      const bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
-                        out->stats.gprs <= chosen.stats.gprs;
+      /* promoted C-ROW alone: no instruction growth at all (not the 1/32 of
+       * agx_win32_latency_keeps); C-ORDER keeps its opt-in rule */
+      bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
+                  out->stats.gprs <= chosen.stats.gprs &&
+                  (order_bits != AGX_WIN32_SCHED_ROW || out->stats.instrs <= chosen.stats.instrs);
+      /* promoted C-ROW alone: RC122 packs the kept variant below, so compare
+       * what each side becomes after it (2308298b: the plain variant packs
+       * 2329 -> 2327 instructions, the C-ROW one stays 2329). Kept only if
+       * the packed-or-not C-ROW result holds threads, adds no spill, fill or
+       * scratch and no instruction against the packed-or-not plain result. */
+      if (keep && order_bits == AGX_WIN32_SCHED_ROW && agx_win32_ra_pack_enabled()) {
+         const struct agx_shader_info row = *out;
+         void *row_code = malloc(order_bytes ? order_bytes : 1);
+         if (!row_code) {
+            keep = false;
+         } else {
+            memcpy(row_code, (uint8_t *)binary->data + start, order_bytes);
+            struct agx2_stats plain_final = chosen.stats, row_final = row.stats;
+            unsigned pb = 0;
+            binary->size = start;
+            *out = before;
+            agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &pb);
+            if (agx_win32_pack_keeps(out, &chosen))
+               plain_final = out->stats;
+            binary->size = start;
+            *out = before;
+            agx_compile_function_nir(nir, impl, key, binary, out, order_target | AGX_WIN32_RA_PACK, &pb);
+            if (agx_win32_pack_keeps(out, &row))
+               row_final = out->stats;
+            keep = row_final.threads >= plain_final.threads && row_final.spills <= plain_final.spills &&
+                   row_final.fills <= plain_final.fills && row_final.scratch <= plain_final.scratch &&
+                   row_final.instrs <= plain_final.instrs;
+            /* the C-ROW compile's bytes and statistics again (the keep branch copies them) */
+            binary->size = start;
+            memcpy(util_dynarray_grow_bytes(binary, 1, order_bytes), row_code, order_bytes);
+            *out = row;
+            free(row_code);
+         }
+      }
       uint32_t *r = agx_win32_order_receipt;
       r[0] = 1;
       r[1] = keep;
@@ -1979,6 +2061,8 @@ static thread_local int agx_win32_l1_tagged;
 static thread_local uint32_t agx_win32_l1_receipt[9];
 /* C-ORDER (see agx_win32_order_end): raw waits of the last function compile and the kernel's keep receipt */
 static thread_local unsigned agx_win32_fn_waits;
+/* C-ROW skip: blocks of the last function compile the row pass would rewrite (AGX_WIN32_SCHED_ROW_PROBE) */
+static thread_local unsigned agx_win32_fn_row_candidates;
 static thread_local uint32_t agx_win32_order_receipt[8];
 
 static bool

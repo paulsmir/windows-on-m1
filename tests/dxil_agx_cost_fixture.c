@@ -1945,6 +1945,9 @@ translated:
       if (agx_win32_order_end(order) && l1_tagged) /* only with --tag, like L1KEEP */
          printf("ORDERKEEP kept %u waits %u->%u threads %u->%u instrs %u->%u\n", order[1], order[2], order[3], order[4],
                 order[5], order[6], order[7]);
+      /* C-ROW skip: receipt[0] = 2 when the C-ROW compile was not run (byte-identical by construction) */
+      if (order[0] == 2 && l1_tagged)
+         printf("ROWSKIP 1\n");
    }
    if (print_part)
       printf("SPEC hoisted %u\n", agx_win32_spec_hoisted);

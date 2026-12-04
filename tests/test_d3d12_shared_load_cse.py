@@ -53,7 +53,13 @@ KERNELS = {'k48': ('a8260e4297efffb3', '1f,3'), 'traversal': ('97ae4b027aa43c6c'
 
 
 def clean_env(**extra):
+    """The fixture's environment without inherited APPLE_AGX_* switches. C-ROW is on by default since its promotion
+    (EXP3084); the feature tests that pin compiles against the pre-promotion standing get its kill switch
+    APPLE_AGX_SCHED_ROW=0 unless they name APPLE_AGX_SCHED_ROW themselves (None there = unset = the promoted default;
+    tests/test_sched_row.py tests the default)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
+    if 'APPLE_AGX_SCHED_ROW' not in extra:
+        env['APPLE_AGX_SCHED_ROW'] = '0'
     env.update({k: v for k, v in extra.items() if v is not None})
     return env
 

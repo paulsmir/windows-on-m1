@@ -1,17 +1,23 @@
 """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-C-ROW (APPLE_AGX_SCHED_ROW=1; side note K48-ORDER-SLOT-DESIGN.md section 3, EXP3082 K48SO: the row-load order carries
-k48 segment M): the pinned bottom-up scheduler interleaves an independent load group with its address arithmetic
-(iadd, load, iadd, load, ...), so each address computation sits between two issued loads and the allocator reuses the
-address register while the previous load still reads it. SM's hand form (EXP3079 / EXP3082) computes the addresses
-first and issues the loads back to back. The test fails if:
-- with the switch on, k48 (a8260e42/97efffb3) keeps the row gaps of its interleaved load groups (a load preceded,
-  since the previous load and without a wait, by an ALU instruction that writes one of its address registers; the
-  count must fall by at least 2), or traversal / k49 gain row gaps;
-- any of the 82 GravityMark compute compiles with the switch on loses threads, gains GPRs, spills / fills / scratch, gains
-  a raw wait or gains reorderable rounds (the C-ORDER keep rule applies to the C-ROW variant);
-- any value other than exactly "1" changes a compile, APPLE_AGX_SCHED_ROW_TAGS does not limit the switch to the named
-  kernels (untagged compile, unparsable list: the off binary), or the switch changes a C-ORDER compile when absent;
-- the ORDERKEEP receipt of a tagged C-ROW compile does not describe the kept result.
+C-ROW (side note K48-ORDER-SLOT-DESIGN.md section 3, EXP3082 K48SO: the row-load order carries k48 segment M; promoted
+after EXP3084 KIT-CROW: on for every compute function, APPLE_AGX_SCHED_ROW=0 = the production kill switch, no tag list):
+the pinned bottom-up scheduler interleaves an independent load group with its address arithmetic (iadd, load, iadd,
+load, ...), so each address computation sits between two issued loads and the allocator reuses the address register
+while the previous load still reads it. SM's hand form (EXP3079 / EXP3082) computes the addresses first and issues the
+loads back to back. The test fails if:
+- by default k48 (a8260e4297efffb3) keeps the row gaps of its interleaved load groups (a load preceded, since the
+  previous load and without a wait, by an ALU instruction that writes one of its address registers; the count must fall
+  by at least 2 against the kill switch), or traversal / k49 gain row gaps;
+- any of the 82 GravityMark compute compiles by default loses threads or gains GPRs, spills / fills / scratch,
+  instructions (after RC122 packing on both sides: 2308298b packs 2329 -> 2327 only without C-ROW), code bytes, a raw
+  wait or reorderable rounds against the kill-switch compile;
+- the default compile of the 82 differs from the full C-ROW compile (tests/data/crow_promoted_fnv.json: the 288b9838a
+  C-ROW compile of every kernel, without the skip, reduced to the kill-switch binary where it grew), i.e. the skip of a
+  C-ROW compile that cannot change anything is not byte-identical, or a skipped kernel's binary is not the kill-switch
+  binary, or fewer than 30 of the 82 extra compiles are skipped;
+- any value other than exactly "0" disables it, APPLE_AGX_SCHED_ROW_TAGS still limits it, or the kill switch changes a
+  C-ORDER compile;
+- the ORDERKEEP receipt of a kept C-ROW compile does not describe the kept result.
 """
 from pathlib import Path
 import json
@@ -23,6 +29,8 @@ import unittest
 from test_d3d12_latency_schedule import ROOT, load
 from test_d3d12_shared_load_cse import ROOT_VIEWS, CAPS, clean_env
 from test_sched_order import LINE, CF, NOWRITE, regs, rounds
+
+PROMOTED = ROOT / 'tests/data/crow_promoted_fnv.json'
 
 
 def row_gaps(main):
@@ -81,9 +89,7 @@ class SchedRow(unittest.TestCase):
         if key in self.cache:
             return self.cache[key]
         args = [str(CAPS / f'{h}-s5-r0.bin'), '--production', f'--root-views={self.rv[f"{h}-s5-r0.bin"]}',
-                '--soft-fault-loads', '--print-selected']
-        if tag:
-            args.append(f'--tag={tag}')
+                '--soft-fault-loads', '--print-selected', f'--tag={tag or h[8:]}']
         run = subprocess.run([str(self.binary), *args],
                              env=clean_env(APPLE_AGX_SCHED_ROW=row, APPLE_AGX_SCHED_ROW_TAGS=tags, APPLE_AGX_SCHED_ORDER=order),
                              capture_output=True, text=True, timeout=300)
@@ -93,58 +99,70 @@ class SchedRow(unittest.TestCase):
         cost = next(l for l in out.splitlines() if l.startswith('COST '))
         f = lambda k: re.search(rf'\b{k} (\S+)', cost).group(1)
         r = {'threads': int(f('threads')), 'gprs': int(f('gprs')), 'spills': int(f('spills')), 'fills': int(f('fills')),
-             'scratch': int(f('scratch')), 'fnv': f('binary-fnv'), 'rounds': rounds(main), 'gaps': row_gaps(main),
+             'scratch': int(f('scratch')), 'instrs': int(f('instrs')), 'code': int(f('code')), 'fnv': f('binary-fnv'),
+             'rounds': rounds(main), 'gaps': row_gaps(main), 'skip': 'ROWSKIP 1' in out.splitlines(),
              'receipt': next((l for l in out.splitlines() if l.startswith('ORDERKEEP ')), None)}
         self.cache[key] = r
         return r
 
-    def test_only_exactly_one_enables(self):
-        off = self.compile(self.K48)['fnv']
-        for value in ('0', '2', ' 1', '1 ', 'true'):
+    def test_only_exactly_zero_kills(self):
+        on, off = self.compile(self.K48)['fnv'], self.compile(self.K48, '0')['fnv']
+        self.assertNotEqual(on, off)
+        for value in ('1', '2', ' 0', '0 ', 'false', ''):
             with self.subTest(value=value):
-                self.assertEqual(self.compile(self.K48, value)['fnv'], off)
-        self.assertNotEqual(self.compile(self.K48, '1')['fnv'], off)
+                self.assertEqual(self.compile(self.K48, value)['fnv'], on)
 
     def test_k48_rows_issue_back_to_back(self):
-        a, b = self.compile(self.K48), self.compile(self.K48, '1')
+        a, b = self.compile(self.K48, '0'), self.compile(self.K48)
         self.assertLessEqual(b['gaps'], a['gaps'] - 2, (a['gaps'], b['gaps']))
         for name, h in (('traversal', self.TRAVERSAL), ('k49', self.K49)):
             with self.subTest(kernel=name):
-                self.assertLessEqual(self.compile(h, '1')['gaps'], self.compile(h)['gaps'], name)
+                self.assertLessEqual(self.compile(h)['gaps'], self.compile(h, '0')['gaps'], name)
+
+    def caps(self):
+        caps = sorted(CAPS.glob('*-s5-r0.bin')); self.assertEqual(len(caps), 82)
+        return [c.name[:16] for c in caps if c.name in self.rv]
 
     def test_all_gm_compute_compiles_keep_rule(self):
-        caps = sorted(CAPS.glob('*-s5-r0.bin')); self.assertEqual(len(caps), 82)
-        for c in caps:
-            h = c.name[:16]
-            if f'{h}-s5-r0.bin' not in self.rv:
-                continue
+        for h in self.caps():
             with self.subTest(capture=h):
-                a, b = self.compile(h), self.compile(h, '1')
+                a, b = self.compile(h, '0'), self.compile(h)
                 self.assertGreaterEqual(b['threads'], a['threads'], h)
-                for k in ('gprs', 'spills', 'fills', 'scratch'):
+                for k in ('gprs', 'spills', 'fills', 'scratch', 'instrs', 'code'):
                     self.assertLessEqual(b[k], a[k], (h, k))
                 self.assertLessEqual(b['rounds'][1], a['rounds'][1], (h, 'raw waits'))
                 self.assertLessEqual(b['rounds'][3], a['rounds'][3], (h, 'reorderable rounds'))
 
-    def test_tags_limit_the_switch_and_order_unchanged(self):
-        k48, k49 = self.K48, self.K49
-        off48, off49 = self.compile(k48)['fnv'], self.compile(k49)['fnv']
-        self.assertNotEqual(self.compile(k48, '1', tag='97efffb3', tags='97efffb3')['fnv'], off48)
-        self.assertEqual(self.compile(k49, '1', tag='b1db88bf', tags='97efffb3')['fnv'], off49)
-        self.assertEqual(self.compile(k48, '1', tags='97efffb3')['fnv'], off48)            # untagged compile
-        self.assertEqual(self.compile(k48, '1', tag='97efffb3', tags='zz')['fnv'], off48)  # unparsable list
-        # C-ROW absent: a C-ORDER compile is the 044a96b5d one (ORDERKEEP and binary as test_sched_order pins)
-        o = self.compile(self.TRAVERSAL, order='1')
+    @unittest.skipUnless(PROMOTED.exists(), 'promoted C-ROW pin missing')
+    def test_default_is_the_full_crow_compile_and_the_skip_is_byte_identical(self):
+        pin = json.loads(PROMOTED.read_text())
+        skipped = 0
+        for h in self.caps():
+            with self.subTest(capture=h):
+                b = self.compile(h)
+                self.assertEqual(b['fnv'], pin[f'{h}-s5-r0.bin'])
+                if b['skip']:
+                    skipped += 1
+                    self.assertEqual(b['fnv'], self.compile(h, '0')['fnv'])
+        self.assertGreaterEqual(skipped, 30)
+
+    def test_no_tag_list_and_order_unchanged_when_killed(self):
+        # the promoted default ignores APPLE_AGX_SCHED_ROW_TAGS (portable: no per-kernel list)
+        self.assertEqual(self.compile(self.K49, tags='97efffb3')['fnv'], self.compile(self.K49)['fnv'])
+        self.assertEqual(self.compile(self.K48, tags='zz')['fnv'], self.compile(self.K48)['fnv'])
+        # killed: a C-ORDER compile is the 044a96b5d one (ORDERKEEP and binary as test_sched_order pins)
+        o = self.compile(self.TRAVERSAL, row='0', order='1')
         self.assertEqual(o['rounds'][3], 2, o['rounds'])
 
     def test_receipt_describes_the_kept_result(self):
-        r = self.compile(self.K48, '1', tag='97efffb3', tags='97efffb3')['receipt']
+        r = self.compile(self.K48)['receipt']
         self.assertIsNotNone(r)
         m = re.match(r'ORDERKEEP kept (\d+) waits (\d+)->(\d+) threads (\d+)->(\d+) instrs (\d+)->(\d+)$', r)
         self.assertTrue(m, r)
         self.assertEqual(int(m.group(1)), 1, r)
         self.assertLessEqual(int(m.group(3)), int(m.group(2)), r)
         self.assertGreaterEqual(int(m.group(5)), int(m.group(4)), r)
+        self.assertLessEqual(int(m.group(7)), int(m.group(6)), r)
 
 
 if __name__ == '__main__':
