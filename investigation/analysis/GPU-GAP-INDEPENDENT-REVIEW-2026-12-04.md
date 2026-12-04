@@ -1765,3 +1765,45 @@ compressed attachments as Apple's do. Not compressed: a 2560x1440 sampled-only t
 Verdict for item (b): one full pass, no concrete differing field. Per the stop rule I end it here. What stays
 open is only the application-declared part of sec 38 (dropped stores), which needs the DiscardResource receipt.
 Not compared: the numeric value of our control word against Apple's flag bits (no receipt of it at hand).
+
+## 41. C0 heavy kernels paired with Apple's: per-iteration bodies are at parity (2026-12-04 19:13Z)
+
+Ours: host fixture on the PO1 standing source + VEC-LICM v2, defaults (M). Apple: the oracle listings (CA).
+"Body" = instructions between a loop's head and its back jump, static count.
+
+Pairing by signature (counts of opcode classes over the whole kernel):
+
+| ours | Apple | what matches |
+|---|---|---|
+| traversal 97ae4b027aa43c6c (1118) | m183 (1096); sibling m185 (1188) | atomics 6/6, device stores 6/6, group barriers 2/2, rsqrt 3/3, rcp 2/2, shuffle 2/2, find-first-set 2/2, device loads 54/53, multiply-adds 273/263, one loop |
+| a8260e4297efffb3 (777) | m207 / m203 (777 / 803) | one loop, device stores 10/9, atomics 3/3, multiply-adds outside the loop only |
+| 6cf11e8ab1db88bf (780) | m208 / m196 (772 / 796) | same family, body 142 |
+| de951f8f520e6881 (1188) | m205 (1187) | loop nest of the same shape (6 vs 5 loops), group atomics 6/6, stack use on both, device stores 10/9 |
+
+CORRECTION to my earlier pairing: m211 / m205 are NOT the traversal kernel; they are the de951f8f family. With
+that, "45 vs 14 threadgroup loads" is withdrawn: against the right counterpart it is 45 vs 43 inside the loop.
+
+Per-iteration bodies, ours vs Apple:
+
+| kernel | body | device loads | group loads | waits | moves + immediates | highest register |
+|---|---|---|---|---|---|---|
+| traversal | 561 vs 602 | 21 vs 18 | 45 vs 43 | 28 vs 16 | 52 vs 67 | r39 vs r50 |
+| 97efffb3 | 144 vs 140 | 9 vs 8 | 2 vs 1 | 15 vs 12 | 22 vs 15 | r63 vs r58 |
+| b1db88bf | 149 vs 142 | 11 vs 8 | 3 vs 0 | 17 vs 12 | 18 vs 15 | r55 vs r59 |
+| de951f8f outer body | 850 vs 855 | 56 vs 55 | 25 vs 14 | 58 vs 34 | 65 vs 71 | r63 vs r74 |
+
+Reading:
+- After VEC-LICM the three heavy C0 kernels and de951f8f execute the same number of instructions per iteration as
+  Apple's, within 5 %, and ours use no more registers (so no fewer threads in flight). The earlier "777 / 780 vs
+  140" compared a whole kernel with a loop body; that comparison is withdrawn.
+- So C0's proportional excess (about 8 %) is NOT explained by static instruction count of these kernels. What is
+  left to compare is not a count: the static number of wait instructions (ours 1.3 to 1.7 times Apple's), i.e.
+  where loads are issued relative to their use, the 128 launches themselves, and data-dependent trip counts.
+  A static wait count is not an executed count: several of ours sit on alternative branches.
+- One-time part of the traversal kernel: we store 79 words into group memory before the loop, Apple 27. Apple
+  reads part of that state as bytes (three 8-bit components per load); ours as 32-bit words. Outside the loop,
+  once per thread, so small.
+- de951f8f: one launch per frame, C0 launch 117 of 128, directly after 97efffb3 (115) and b1db88bf (116).
+  Traversal: launches 89-93.
+
+Not done: the instruction-by-instruction diff of the bodies (next, by file reads); executed counts.
