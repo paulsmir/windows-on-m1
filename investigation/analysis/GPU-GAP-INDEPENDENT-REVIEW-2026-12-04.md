@@ -2873,3 +2873,9 @@ Patch `patches/STALL-DFW-on-6b838fa06.patch`. Not compiled with MSVC. Default of
   (covered), reserved-texture mapping (waits itself). Not checked: private escapes that carry addresses,
   presentation, any kernel-side copy that reads through the GPU mapping.
 - Experiment: launch 4 of KIT-STALL (cold pool, flag on) against launch 3 (cold pool, flag off), as in 55.2.
+
+### 58a. Hint marks over the whole corpus (2026-12-04 21:27Z, M)
+All 82 captured compute kernels of ours (fixture at the keep-rule commit): 35,767 instructions, 123 discard
+marks = 0.34 per 100, in 28 kernels (unmasked entry blocks); cache marks 78.5 per 100.
+All 201 Apple kernels of the oracle: 62,739 instructions, 37,200 discard marks = 59.3 per 100; 12 kernels
+have none; cache marks 83.8 per 100.
