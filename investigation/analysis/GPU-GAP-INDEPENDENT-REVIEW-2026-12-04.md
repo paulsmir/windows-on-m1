@@ -2182,3 +2182,33 @@ RETENTION, because it tests the largest part with the smallest change and a shar
   DROP if allocation stays above 0.8 s (then the price is not the Windows call but something retained slabs
   also pay, and the whole "pool" reading of the stall is wrong).
 - What it does not answer: the first launch after boot (needs b or c), and memory pressure behaviour.
+
+### 48a. Two follow-ups: the scene set-up call, and macOS' memory path (2026-12-04 20:22Z)
+
+Scene set-up call, 0.41-0.45 s (R, kernel driver source): the call grows the per-process tile buffer window
+toward its target in blocks of 128 KiB. Each block leases two 64 KiB granules from the same pool and is
+mapped on its own. The old record for this frame is a growth from 32 to 1043 blocks, i.e. about 126 MiB; that
+count is not in today's logs. If it still holds, 0.41 s is about 3.2 ms per MiB - the same price as the
+buffer allocation of the stall. So this part is very likely (I) the pool's slow path a second time, and the
+allocation-related share of frame 2 is about 2.0 s, not 1.6 s. A retention run would show it: the scene
+call should fall together with the buffer allocation.
+
+macOS (R, IOGPU family code of the J313 kernel, symbols and one function read):
+- Resource memory is created by a "system memory with options" constructor that builds ordinary kernel
+  buffer memory descriptors (pieces of at most 1 GiB); it adds one option bit (thread safety) to options the
+  caller passes. No contiguity request appears in it.
+- The family has separate "wire" / "unwire" methods for system memory and group memory, a scheduler method
+  "free to wire system memory", wired-memory accounting, and "prepare memory" (quick and slow variants) on the
+  memory object and on the command descriptor.
+- Reading (I, from that structure, not traced end to end): memory is created unwired and is wired when a
+  command first uses it, in 16 KiB system pages that are GPU pages as they are. Creation of 612 MiB is then
+  bookkeeping; the cost moves to first use and is spread over the frames that touch the buffers.
+- Not read: the option bits the AGX driver passes (pageable / purgeable), where zero-fill happens, the
+  buffer-to-texture path.
+
+Consequence for us: the structural difference is the page size, as recorded before. What macOS' design adds
+is WHEN the cost is paid: at first use, per page touched. Our equivalent would be backing a buffer's pages at
+first use instead of at creation; the note of 2026-11-11 closed "deferred backing" on the ground that only
+262 MiB of 550 MiB are never referenced. That closes "never backed", not "backed later, outside the two
+scored frames". Whether later backing helps the score depends on whether the pages are first touched in
+frames 2-3 anyway; the texture uploads say many are.
