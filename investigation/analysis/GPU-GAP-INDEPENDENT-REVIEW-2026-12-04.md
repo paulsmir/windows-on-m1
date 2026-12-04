@@ -2011,3 +2011,41 @@ Patch shape that follows from this (to write after the keep-rule review):
 - device stores only; stack and image stores untouched; off = byte-identical.
 Also to run first in that gap: the cross-block opt-in on 97efffb3 / b1db88bf / 97ae4b027aa43c6c, counting
 store-only waits, to see whether the earlier neutral result ever applied to these kernels.
+
+## 46. Gap 20:00Z: keep-rule commit checked; the cross-block switch already removes the store waits; Apple's store cases (2026-12-04 20:02Z)
+
+Keep-rule commit c27577ede (GPU line, VEC before C-ROW), fixture built from my own worktree at that commit (M):
+- Four arms over the 82 kernels: default, VEC killed, C-ROW killed, both killed. Default is never worse than a
+  kill arm in instructions, threads, half-registers or spills: 0 of 82.
+- VEC changes 12 kernels, equal entry by entry to the line's pin. de951f8f: 1187 / 8112 / d1eb9a93 by default
+  and with C-ROW killed; 1212 with VEC killed. C-ROW changes 35 kernels.
+
+The existing cross-block wait opt-in on the C0 kernels (M, same fixture, counts by my linear scan):
+
+| kernel | stock: instrs / waits / store-only waits | cross-block opt-in | single-slot opt-in |
+|---|---|---|---|
+| 97efffb3 | 777 / 70 / 3 | 772 / 65 / 0 | 750 / 43 / 2 |
+| b1db88bf | 780 / 74 / 3 | 774 / 68 / 0 | 761 / 55 / 2 |
+| traversal 7aa43c6c | 1118 / 54 / 3 | 1111 / 47 / 1 | 1104 / 40 / 2 |
+| de951f8f | 1187 / 85 / 3 | IDENTICAL BINARY (falls back) | 1159 / 57 / 2 |
+
+So the cross-block opt-in DOES apply to the three loop kernels and removes their store-only waits; it does not
+apply to de951f8f (its fixed point does not converge and the whole kernel falls back). Consequence: the
+earlier hardware result of that opt-in (the line's ledger: correct, +0.08 %, noise, old stack, one run per
+arm) already covered "no wait after stores" in the three kernels where C0's time is. STORE-NOWAIT is a subset
+of it. That lowers what STORE-NOWAIT can be worth: I no longer expect it to own a visible part of C0.
+The opt-in also drops waits of result-less atomics (3 -> 1); Apple keeps those.
+
+Apple's store cases, linear scan over the 201 kernels (CA for the sites, "pending" is along listing order):
+- stores pending on one slot between two waits: up to 26 (m197). The 8 limit does not bind stores.
+- threadgroup barriers reached with a store pending and no wait before: 28 of 579 (first sites m038 +0x462,
+  m042 +0x1de). Apple does not wait stores before a barrier.
+- kernel end reached with a store pending: 133 of 297 stops. No wait before stop.
+- load from the same buffer as a still-pending store, no wait between, same slot: 47 sites (m139: store at
+  +0x2640, load at +0x269a, same uniform pair; m080 four times through the same register pair). Whether the
+  addresses coincide is not visible.
+- the store-only waits of sec 43 (5 by this scan): each directly follows a stack load, a group load or a
+  texture sample - they are waits for THOSE operations, which my scan did not track. So Apple has no wait that
+  exists for a device store.
+Rule on Apple: a device store never causes a wait - not at a block end, a barrier, a later load of the same
+buffer, the ninth store, or the end of the kernel.
