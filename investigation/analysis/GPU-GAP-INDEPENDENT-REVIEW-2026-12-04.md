@@ -1872,3 +1872,35 @@ What our side would log to close it without Apple: per C2 launch the grid actual
 indirect-arguments receipt, for the 28 indirect ones), to see how many launch one group or zero groups; and the
 launch-to-launch interval inside C2 from the existing timestamps. Not read: the driver kernel's own code; the
 identity of T and of the cap; the "16" mode.
+
+## 43. Traversal body, the concrete list; a wait after device stores that Apple does not take (2026-12-04 19:17Z)
+
+Traversal loop, ours (561) vs Apple m183 (602), by class (M / CA):
+multiply-adds 96 / 97, selects 67 / 73, multiplies 38 / 37, group loads 45 / 43, conditionals 38 / 37,
+adds 31 / 27 - the arithmetic is the same shader. Apple spends MORE on 52 bit-ands, 45 immediates and 12 reads
+of a special register (ours 6, 22, 0); ours spends more on moves (30 / 22) and else-branches (19 / 5).
+Nothing here is ours to win.
+
+Memory operations in the loop, in order:
+- Both walk the same chain of dependent loads from the node buffer: ours 9 round trips for that section,
+  Apple 8. Apple always uses ONE wait slot and puts 2-3 loads behind one wait; ours alternates two slots and
+  emits both waits. Equivalent in round trips, 12 more wait instructions on our side.
+- Device loads 21 / 18: the three extra ones are loads from a second buffer that Apple reaches through an
+  address held in registers with a constant offset.
+- Atomics: 6 / 6, each followed by its wait on both sides.
+- Device stores: 6 / 6. OURS WAITS AFTER THEM (two stores groups, 3 wait instructions in the body).
+  APPLE NEVER DOES: its stores are followed directly by the next operation on the same slot.
+
+Checked over the whole oracle (CA, 201 Apple kernels): 1005 device stores; waits that collect only a store: 3.
+Stores are otherwise collected only incidentally by a wait that also collects a load (130) or an atomic (45).
+Ours (M): each of the four C0 kernels of sec 41 has exactly 3 waits whose only pending operation is a store,
+and in the three loop kernels they sit inside the per-iteration body.
+
+So Apple's compiler treats a device store as not needing a wait before its slot is reused or the block ends;
+ours (the wait placement inherited from Asahi's compiler, our scripts add none) closes every store with a wait.
+What that costs is a HARDWARE FACT I do not have: if a wait on a slot with a pending store blocks until the
+store is acknowledged, we pay one store round trip per iteration that Apple does not; if it returns at once,
+it costs one instruction. Candidate name: STORE-NOWAIT - drop a wait whose only pending operations are stores.
+Correctness evidence is Apple's own code (1005 stores without one); the size needs a measurement.
+Smallest check: one synthetic kernel, a loop of N iterations with one device store each, compiled with and
+without the wait after the store, timed on hardware. Not written yet.
