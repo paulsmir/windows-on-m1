@@ -248,7 +248,7 @@ static void run(unsigned fail,unsigned many,unsigned scenario,unsigned sampler) 
   publish_count=0;expected_publish=scenario==1?1u:many?8u:3u;
   for(unsigned i=1;i<16;++i) {
     vas[i].addr=0x100000ULL*i;bos[i].va=&vas[i];bos[i].handle=i;
-    bos[i].view=(AGX_WIN32_GPUVA_BO){i,vas[i].addr,0x40000,1};
+    bos[i].view=(AGX_WIN32_GPUVA_BO){i,vas[i].addr,0x40000,1,0};
     bos[i].refs=i==1?0:1;
   }
   /* Source-shaped scissor suballocation, not a special acceptance value. */
