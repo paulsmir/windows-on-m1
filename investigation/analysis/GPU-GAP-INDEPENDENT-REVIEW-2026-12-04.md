@@ -1808,7 +1808,7 @@ Reading:
 
 Not done: the instruction-by-instruction diff of the bodies (next, by file reads); executed counts.
 
-### 41a. Memory round trips per body (2026-12-04 19:14Z)
+### 41a. Memory round trips per body (2026-12-04 19:13Z)
 
 A "round trip" here = a group of device loads followed by the waits that collect them, counted statically over
 the body (a run of adjacent waits counts once). Ours vs Apple (M / CA):
