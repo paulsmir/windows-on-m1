@@ -9210,3 +9210,16 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - C-ROW (post-pass: ALU fill moved above consecutive independent loads; k48 gets SM's M form): commit efe2c366980f7d8567429355d329a6760027cc33 on gpu/sched-row; no package, baseline rerun on a complete tree pending.
 - Confirmed offline defect: agx_opt_promote_constants.c sorts with libc qsort and a comparator with ties; MSVC and macOS tie order differ, so 3 kernels compile differently on hardware vs fixture. Ruling: production fix with a total order, own package and kit.
 - Next causal target: C-ROW kit with one combined arm ROW(k48,k49,de951f8f)+ORDER(traversal); traversal listing diff vs the Metal oracle by instruction class.
+
+
+## UPDATE 2026-12-04T06:19Z (architect): EXP3084 C-ROW KEEP; budget correction
+
+- EXP3084 KIT-CROW (package 30.0.3036.0, commit efe2c366980f7d8567429355d329a6760027cc33), registered: C-ROW all-on dF -0.1400 CI [-0.1704, -0.1171] -> KEEP; ordering set (C-ROW k48/k49/de951f8f + C-ORDER traversal) -0.1387 -> KEEP. Kernel arms: k48 KEEP dT -0.1069 (0.7299 -> 0.6230 ms), k49 KEEP -0.0080, de951f8f DROP (neutral). C-ORDER(traversal) increment: traversal -0.0257 CI [-0.0361, -0.0152], frame +0.0013.
+- jobsplit3 ms/frame: off 11.297 / 11.300 / 11.324, row k48 11.196, row all 11.165, ordering set 11.170. Health clean (0 TDR/bugcheck, PERF_GATE +1.31 %, DISPLAYED PASS).
+- The word INVALID on the CROW_DF lines is the reader's generic CI-width word (limit 0.02 ms, frame CI ~0.05); the registered frame KEEP rule does not use it. Reader cosmetics defect, not a validity failure.
+- Not promoted yet: 3036 has the switch default off and carries the split-replay diagnostic class. Standing stays 30.0.3022.0 until a promotion build (C-ROW default on via the runtime keep rule, diagnostics out, receipt nesting fix 288b9838a) passes a promotion kit.
+- Open: why k48 gained 0.107 > SM transplant saving 0.087 (asked of the GPU line).
+- Budget correction (2026-12-04, GPU line note BUDGET-CORRECTION-2026-12-04.md): compute gap +1.43 ms/frame = C0 +0.55 / C2 +0.49 / C4 +0.32 / C6 +0.07. The three transplants (k48 0.189, traversal 0.3185, k49 0.0858) are all C0. m164 = bdb1944a is C4's only dispatch; the earlier plan counted it twice (as C0 and as C4). Unmeasured ~0.84: C2 (fc968f7a x5 + ~25 small), C4 (transplant in prep), C6.
+- Constant-promotion determinism fix PO1: commit c1c059c62 (gpu/promote-order), package 30.0.3037.0 to be superseded by 3038 with a legacy-comparator switch for in-boot off arms. Tie dependence touched 64/82 kernels; 9 remain (two NIR sorts, separate change PO2).
+- Traversal R3 loop: extra break tests are source control flow (DXIL), not an AGX pass; MT-CF transplant mutation planned to decide whether a break-to-nest pass is worth building.
+- Next causal target: promotion build + kit for C-ROW; then PO1 kit, C4 transplant, MT-CF.
