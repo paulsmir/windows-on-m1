@@ -10,8 +10,9 @@ once at the end of the block before the loop; NIR is not changed. The test fails
 - with the kill switch any of the 82 GravityMark compute compiles differs from the compile of the tree without the
   feature (tests/data/vec_licm_fnv.json "off": binary hash per capture, recorded from a31c66ccc);
 - by default k48 / k49 keep more than 20 register moves in the loop body or do not lose at least 20 instructions;
-- by default any of the 82 has more instructions, fewer threads, more GPRs or more spills than with the kill switch,
-  or a compile that changed does not have strictly fewer instructions (the keep rule);
+- by default any of the 82 comes later than its kill-switch compile in the shipping order of the best-of-set rule
+  (more threads first, then fewer GPRs, spills, fills, scratch, instructions, code bytes; tests/test_sched_row.py checks every kill
+  switch with the full key);
 - the set of kernels the default changes, or any of their binaries, differs from the recorded one
   (tests/data/vec_licm_fnv.json "on": the kit checks guest receipts against the same values);
 - any value other than exactly "0" disables it.
@@ -91,6 +92,7 @@ class VecLicm(unittest.TestCase):
         f = lambda k: re.search(rf'\b{k} (\S+)', cost).group(1)
         main = r.stdout.split('SELECTED MAIN BEGIN\n')[1].split('SELECTED MAIN END')[0]
         out = dict(code=int(f('code')), instrs=int(f('instrs')), gprs=int(f('gprs')), threads=int(f('threads')), spills=int(f('spills')),
+                   fills=int(f('fills')), scratch=int(f('scratch')),
                    fnv=f('binary-fnv'), moves=loop_moves(main))
         self.cache[(h, licm)] = out
         return out
@@ -119,12 +121,9 @@ class VecLicm(unittest.TestCase):
             h = name[:16]
             with self.subTest(capture=name):
                 off, on = self.compile(h, '0'), self.compile(h)
-                self.assertGreaterEqual(on['threads'], off['threads'])
-                self.assertLessEqual(on['gprs'], off['gprs'])
-                self.assertLessEqual(on['spills'], off['spills'])
-                self.assertLessEqual(on['instrs'], off['instrs'])
+                key = lambda r: (-r['threads'], r['gprs'], r['spills'], r['fills'], r['scratch'], r['instrs'], r['code'])
+                self.assertLessEqual(key(on), key(off))
                 if on['fnv'] != off['fnv']:
-                    self.assertLess(on['instrs'], off['instrs'])
                     changed[h] = [on['instrs'], on['code'], on['threads'], on['gprs'], on['fnv']]
         self.assertEqual(changed, pin['on'])
         self.assertIn(C4, self.rv_hashes - set(changed), 'bdb1944a must stay the standing compile')

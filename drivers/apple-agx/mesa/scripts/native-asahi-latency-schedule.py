@@ -1449,6 +1449,68 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
       }
    }
 
+   /* VECLICM (default on, APPLE_AGX_VEC_LICM=0 kills it; compute functions
+    * with at least one candidate store only): the ladder's variant again
+    * with the stored vectors built before their loops. RC122 packs whatever is chosen below,
+    * so both sides are compared as they end up after it. Kept only with
+    * fewer instructions and no cost in threads, registers, spills, fills or
+    * scratch. Order (architect ruling 2026-12-04 on the order defect, where
+    * C-ROW decided first and de951f8f shipped 1188 instructions against
+    * 1187 with C-ROW killed): this decides the store form on the ladder's
+    * variant first, then C-ORDER / C-ROW apply to that result under their
+    * own keep rules, then O1, then RC122. Each switch is judged only by the
+    * rule it was validated with; the outcome is a function of the NIR and
+    * the switches alone. */
+   if (nir->info.stage == MESA_SHADER_COMPUTE && vec_candidates && agx_win32_vec_licm_enabled()) {
+      const unsigned vec_target = chosen_target | AGX_WIN32_VEC_STORE;
+      const bool pack = agx_win32_ra_pack_enabled();
+      struct agx2_stats plain_final = chosen.stats;
+      unsigned vb = 0;
+      if (pack) {
+         binary->size = start;
+         *out = before;
+         agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &vb);
+         if (agx_win32_pack_keeps(out, &chosen))
+            plain_final = out->stats;
+      }
+      binary->size = start;
+      *out = before;
+      const unsigned vec_offset = agx_compile_function_nir(nir, impl, key, binary, out, vec_target, &vb);
+      const struct agx_shader_info vec = *out;
+      /* C-ROW's skip and keep rule read this compile's row candidates and waits */
+      const unsigned vec_waits = agx_win32_fn_waits;
+      const unsigned vec_row_candidates = (vec_target & AGX_WIN32_SCHED_ROW_PROBE) ? agx_win32_fn_row_candidates : ~0u;
+      const unsigned vec_bytes = binary->size - start;
+      void *vec_code = malloc(vec_bytes ? vec_bytes : 1);
+      if (vec_code) {
+         memcpy(vec_code, (uint8_t *)binary->data + start, vec_bytes);
+         struct agx2_stats vec_final = vec.stats;
+         if (pack) {
+            binary->size = start;
+            *out = before;
+            agx_compile_function_nir(nir, impl, key, binary, out, vec_target | AGX_WIN32_RA_PACK, &vb);
+            if (agx_win32_pack_keeps(out, &vec))
+               vec_final = out->stats;
+         }
+         if (vec_final.instrs < plain_final.instrs && vec_final.threads >= plain_final.threads &&
+             vec_final.gprs <= plain_final.gprs && vec_final.spills <= plain_final.spills &&
+             vec_final.fills <= plain_final.fills && vec_final.scratch <= plain_final.scratch &&
+             vec.scratch_size <= chosen.scratch_size &&
+             vec.preamble_scratch_size <= chosen.preamble_scratch_size) {
+            free(code);
+            code = vec_code;
+            bytes = vec_bytes;
+            chosen_target = vec_target;
+            chosen = vec;
+            offset = vec_offset;
+            chosen_waits = vec_waits;
+            chosen_row_candidates = vec_row_candidates;
+         } else {
+            free(vec_code);
+         }
+      }
+   }
+
    /* C-ORDER (opt-in APPLE_AGX_SCHED_ORDER=1 + _TAGS, compute only): the
     * chosen variant again with the C-ORDER choice in the second pass (and
     * split memory chains); kept only when it changed the code, holds the
@@ -1578,61 +1640,6 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
             binary->size = start;
             *out = before;
             return agx_compile_function_nir(nir, impl, key, binary, out, 0, NULL);
-         }
-      }
-   }
-
-   /* VECLICM (default on, APPLE_AGX_VEC_LICM=0 kills it; compute functions
-    * with at least one candidate store only): the variant chosen so far
-    * (after the ladder, C-ORDER / C-ROW and O1) again with the stored
-    * vectors built before their loops. RC122 packs whatever is chosen below,
-    * so both sides are compared as they end up after it. Kept only with
-    * fewer instructions and no cost in threads, registers, spills, fills or
-    * scratch. Order of the three rules: C-ROW decides the schedule first,
-    * this decides the store form on that schedule, RC122 packs the result;
-    * each step reads only the previous step's result, so the outcome is a
-    * function of the NIR and the switches alone. */
-   if (nir->info.stage == MESA_SHADER_COMPUTE && vec_candidates && agx_win32_vec_licm_enabled()) {
-      const unsigned vec_target = chosen_target | AGX_WIN32_VEC_STORE;
-      const bool pack = agx_win32_ra_pack_enabled();
-      struct agx2_stats plain_final = chosen.stats;
-      unsigned vb = 0;
-      if (pack) {
-         binary->size = start;
-         *out = before;
-         agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &vb);
-         if (agx_win32_pack_keeps(out, &chosen))
-            plain_final = out->stats;
-      }
-      binary->size = start;
-      *out = before;
-      const unsigned vec_offset = agx_compile_function_nir(nir, impl, key, binary, out, vec_target, &vb);
-      const struct agx_shader_info vec = *out;
-      const unsigned vec_bytes = binary->size - start;
-      void *vec_code = malloc(vec_bytes ? vec_bytes : 1);
-      if (vec_code) {
-         memcpy(vec_code, (uint8_t *)binary->data + start, vec_bytes);
-         struct agx2_stats vec_final = vec.stats;
-         if (pack) {
-            binary->size = start;
-            *out = before;
-            agx_compile_function_nir(nir, impl, key, binary, out, vec_target | AGX_WIN32_RA_PACK, &vb);
-            if (agx_win32_pack_keeps(out, &vec))
-               vec_final = out->stats;
-         }
-         if (vec_final.instrs < plain_final.instrs && vec_final.threads >= plain_final.threads &&
-             vec_final.gprs <= plain_final.gprs && vec_final.spills <= plain_final.spills &&
-             vec_final.fills <= plain_final.fills && vec_final.scratch <= plain_final.scratch &&
-             vec.scratch_size <= chosen.scratch_size &&
-             vec.preamble_scratch_size <= chosen.preamble_scratch_size) {
-            free(code);
-            code = vec_code;
-            bytes = vec_bytes;
-            chosen_target = vec_target;
-            chosen = vec;
-            offset = vec_offset;
-         } else {
-            free(vec_code);
          }
       }
    }

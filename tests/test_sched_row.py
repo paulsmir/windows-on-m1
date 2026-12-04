@@ -8,10 +8,15 @@ loads back to back. The test fails if:
 - by default k48 (a8260e4297efffb3) keeps the row gaps of its interleaved load groups (a load preceded, since the
   previous load and without a wait, by an ALU instruction that writes one of its address registers; the count must fall
   by at least 2 against the kill switch), or traversal / k49 gain row gaps;
-- any of the 82 GravityMark compute compiles by default loses threads or gains GPRs, spills / fills / scratch,
-  instructions (after RC122 packing on both sides: 2308298b packs 2329 -> 2327 only without C-ROW), code bytes, a raw
-  wait or reorderable rounds against the kill-switch compile;
-- the default compile of the 82 differs from the full C-ROW compile (tests/data/crow_promoted_fnv.json: the 288b9838a
+- with VECLICM on or killed, any of the 82 GravityMark compute compiles loses threads or gains GPRs, spills / fills /
+  scratch, instructions (after RC122 packing on both sides: 2308298b packs 2329 -> 2327 only without C-ROW), code
+  bytes, a raw wait or reorderable rounds against its C-ROW kill-switch compile in the same VECLICM state (the C-ROW
+  keep rule; VECLICM decides before C-ROW, architect ruling 2026-12-04 on the order defect: with C-ROW deciding first,
+  de951f8f shipped 1188 instructions against 1187 with C-ROW killed);
+- by default any of the 82 comes later in the order (more threads first, then fewer GPRs, spills, fills, scratch,
+  instructions, code bytes) than its compile with APPLE_AGX_VEC_LICM=0 or with both kill switches (a kernel where
+  C-ROW helps the plain variant more than the VECLICM one fails here and is reported, not patched around);
+- with VECLICM killed, the compile of the 82 differs from the full C-ROW compile (tests/data/crow_promoted_fnv.json: the 288b9838a
   C-ROW compile of every kernel, without the skip, reduced to the kill-switch binary where it grew), i.e. the skip of a
   C-ROW compile that cannot change anything is not byte-identical, or a skipped kernel's binary is not the kill-switch
   binary, or fewer than 30 of the 82 extra compiles are skipped;
@@ -84,14 +89,15 @@ class SchedRow(unittest.TestCase):
         cls.rv = json.load(open(ROOT_VIEWS))['root_views']
         cls.cache = {}
 
-    def compile(self, h, row=None, tag=None, tags=None, order=None):
-        key = (h, row, tag, tags, order)
+    def compile(self, h, row=None, tag=None, tags=None, order=None, vec=None):
+        key = (h, row, tag, tags, order, vec)
         if key in self.cache:
             return self.cache[key]
         args = [str(CAPS / f'{h}-s5-r0.bin'), '--production', f'--root-views={self.rv[f"{h}-s5-r0.bin"]}',
                 '--soft-fault-loads', '--print-selected', f'--tag={tag or h[8:]}']
         run = subprocess.run([str(self.binary), *args],
-                             env=clean_env(APPLE_AGX_SCHED_ROW=row, APPLE_AGX_SCHED_ROW_TAGS=tags, APPLE_AGX_SCHED_ORDER=order),
+                             env=clean_env(APPLE_AGX_SCHED_ROW=row, APPLE_AGX_SCHED_ROW_TAGS=tags, APPLE_AGX_SCHED_ORDER=order,
+                                           APPLE_AGX_VEC_LICM=vec),
                              capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stderr[-3000:])
         out = run.stdout
@@ -126,12 +132,24 @@ class SchedRow(unittest.TestCase):
     def test_all_gm_compute_compiles_keep_rule(self):
         for h in self.caps():
             with self.subTest(capture=h):
-                a, b = self.compile(h, '0'), self.compile(h)
-                self.assertGreaterEqual(b['threads'], a['threads'], h)
-                for k in ('gprs', 'spills', 'fills', 'scratch', 'instrs', 'code'):
-                    self.assertLessEqual(b[k], a[k], (h, k))
-                self.assertLessEqual(b['rounds'][1], a['rounds'][1], (h, 'raw waits'))
-                self.assertLessEqual(b['rounds'][3], a['rounds'][3], (h, 'reorderable rounds'))
+                for vec in ('0', None):
+                    a, b = self.compile(h, '0', vec=vec), self.compile(h, vec=vec)
+                    self.assertGreaterEqual(b['threads'], a['threads'], (h, vec))
+                    for k in ('gprs', 'spills', 'fills', 'scratch', 'instrs', 'code'):
+                        self.assertLessEqual(b[k], a[k], (h, vec, k))
+                    self.assertLessEqual(b['rounds'][1], a['rounds'][1], (h, vec, 'raw waits'))
+                    self.assertLessEqual(b['rounds'][3], a['rounds'][3], (h, vec, 'reorderable rounds'))
+
+    @staticmethod
+    def order_key(r):
+        return (-r['threads'], r['gprs'], r['spills'], r['fills'], r['scratch'], r['instrs'], r['code'])
+
+    def test_default_not_later_than_any_kill_switch(self):
+        for h in self.caps():
+            d = self.compile(h)
+            for kill in (dict(row='0'), dict(vec='0'), dict(row='0', vec='0')):
+                with self.subTest(capture=h, kill=kill):
+                    self.assertLessEqual(self.order_key(d), self.order_key(self.compile(h, **kill)), (h, kill))
 
     @unittest.skipUnless(PROMOTED.exists(), 'promoted C-ROW pin missing')
     def test_default_is_the_full_crow_compile_and_the_skip_is_byte_identical(self):
@@ -139,11 +157,11 @@ class SchedRow(unittest.TestCase):
         skipped = 0
         for h in self.caps():
             with self.subTest(capture=h):
-                b = self.compile(h)
+                b = self.compile(h, vec='0')
                 self.assertEqual(b['fnv'], pin[f'{h}-s5-r0.bin'])
                 if b['skip']:
                     skipped += 1
-                    self.assertEqual(b['fnv'], self.compile(h, '0')['fnv'])
+                    self.assertEqual(b['fnv'], self.compile(h, '0', vec='0')['fnv'])
         self.assertGreaterEqual(skipped, 30)
 
     def test_no_tag_list_and_order_unchanged_when_killed(self):
@@ -155,7 +173,7 @@ class SchedRow(unittest.TestCase):
         self.assertEqual(o['rounds'][3], 2, o['rounds'])
 
     def test_receipt_describes_the_kept_result(self):
-        r = self.compile(self.K48)['receipt']
+        r = self.compile(self.K48, vec='0')['receipt']
         self.assertIsNotNone(r)
         m = re.match(r'ORDERKEEP kept (\d+) waits (\d+)->(\d+) threads (\d+)->(\d+) instrs (\d+)->(\d+)$', r)
         self.assertTrue(m, r)
