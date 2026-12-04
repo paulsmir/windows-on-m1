@@ -68,6 +68,16 @@ count, adds no register, spill, fill or scratch, at most 1/32 more instructions
 and no raw wait; receipt measure-d3d12-order-keep. Default off pending hardware timing
 (K48-MT-COMPILER-DESIGN.md section L).
 
+C-ROW: APPLE_AGX_SCHED_ROW=1 (exactly "1"; APPLE_AGX_SCHED_ROW_TAGS limits it
+to the named kernels, the L1 tag) adds a second-pass choice to the same extra
+compile (alone or with C-ORDER): on the second pass's order, the short pure
+ALU fill (at most AGX_WIN32_ROW_GAP instructions) between consecutive
+independent long-latency nodes moves above the first of them, so an
+independent load group is issued back to back with its address arithmetic
+above it (SM's segment-M form, EXP3079 / EXP3082) instead of iadd / load
+interleaved; the loads stay where RC96 placed them. Same keep rule and receipt as C-ORDER. Default off
+pending hardware timing (side note K48-ORDER-SLOT-DESIGN.md section 3).
+
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
@@ -361,6 +371,77 @@ struct agx_win32_budget {
    struct u_sparse_bitset scratch;
 };
 
+/* C-ROW (on the second pass's program order): a run of long-latency nodes
+ * L1 .. Lk in which consecutive nodes are separated by at most
+ * AGX_WIN32_ROW_GAP pure ALU instructions (schedule class NONE) that read no
+ * result of the run, and in which no node reads a result of an earlier one,
+ * is rewritten as those ALU instructions (in order) followed by L1 .. Lk back
+ * to back: the address arithmetic of an independent load group goes above
+ * its first load (SM's segment-M form, EXP3079 / EXP3082) instead of
+ * iadd / load interleaved. The long-latency nodes keep their order and stay
+ * where RC96 placed them relative to everything else; only the short ALU
+ * fill moves up, so every dependence of the block is kept. Register demand is
+ * checked with the rest of the order (agx_win32_block_demand). */
+#define AGX_WIN32_ROW_GAP 2u
+static bool
+agx_win32_row_movable(const agx_instr *I)
+{
+   return agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_NONE && I->op != AGX_OPCODE_SAMPLE_MASK &&
+          I->op != AGX_OPCODE_ZS_EMIT && !agx_win32_long_latency(I);
+}
+
+static bool
+agx_win32_reads_any(const agx_instr *I, agx_instr **loads, unsigned nl)
+{
+   agx_foreach_ssa_src(I, s) {
+      for (unsigned l = 0; l < nl; ++l) {
+         agx_foreach_ssa_dest(loads[l], d) {
+            if (loads[l]->dest[d].value == I->src[s].value)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static unsigned
+agx_win32_row_order(agx_instr **o, unsigned n, void *memctx)
+{
+   agx_instr **hoist = ralloc_array(memctx, agx_instr *, n);
+   agx_instr **loads = ralloc_array(memctx, agx_instr *, n);
+   unsigned rows = 0;
+   for (unsigned i = 0; i < n;) {
+      if (!agx_win32_long_latency(o[i])) {
+         i++;
+         continue;
+      }
+      unsigned nl = 0, nh = 0, end = i + 1, k = i + 1;
+      loads[nl++] = o[i];
+      for (;;) {
+         unsigned m = k;
+         while (m < n && m - k < AGX_WIN32_ROW_GAP && !agx_win32_long_latency(o[m]) && agx_win32_row_movable(o[m]) &&
+                !agx_win32_reads_any(o[m], loads, nl))
+            m++;
+         if (m >= n || !agx_win32_long_latency(o[m]) || agx_win32_reads_any(o[m], loads, nl))
+            break;
+         for (unsigned x = k; x < m; ++x)
+            hoist[nh++] = o[x];
+         loads[nl++] = o[m];
+         end = k = m + 1;
+      }
+      if (nl >= 2 && nh) {
+         unsigned w = i;
+         for (unsigned x = 0; x < nh; ++x)
+            o[w++] = hoist[x];
+         for (unsigned x = 0; x < nl; ++x)
+            o[w++] = loads[x];
+         rows++;
+      }
+      i = end;
+   }
+   return rows;
+}
+
 /* Schedule one block for latency; the order is kept only if the block's
  * allocator demand stays within the budget. Whether the result is kept at all is decided by
  * agx_compile.c after register allocation (agx_win32_compile_function). */
@@ -430,6 +511,8 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    }
    if (placed != nr_ins)
       return;
+   if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW)
+      agx_win32_row_order(order, nr_ins, memctx);
 
    agx_instr **current = ralloc_array(memctx, agx_instr *, nr_ins);
    agx_win32_block_order(block, current);
@@ -688,7 +771,9 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
 /* O1: bound a compute function to one more resident workgroup */
 #define AGX_WIN32_RA_GROUPS        0x800u
 /* C-ORDER: issue independent loads before waits (agx_pressure_schedule.c) */
-#define AGX_WIN32_SCHED_ORDER      0x1000u'''
+#define AGX_WIN32_SCHED_ORDER      0x1000u
+/* C-ROW: issue an independent load group back to back (agx_pressure_schedule.c) */
+#define AGX_WIN32_SCHED_ROW        0x2000u'''
 
 
 def project_compiler_h(text):
@@ -1016,46 +1101,65 @@ ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_O
  * Both are declared with the L1 receipt (agx_win32_l1_begin precedes this). */
 int agx_win32_order_end(uint32_t out[8]);
 
-/* Exactly "1" enables; APPLE_AGX_SCHED_ORDER_TAGS (8-hex list, the L1 kernel
- * tag) limits it to the named kernels; a set but unparsable list or an
- * untagged compile selects nothing. Read once per process. */
+/* Exactly "1" enables; <name>_TAGS (8-hex list, the L1 kernel tag) limits it
+ * to the named kernels; a set but unparsable list or an untagged compile
+ * selects nothing. Read once per process (per switch). */
+struct agx_win32_tagged_switch {
+   const char *name, *tags_name;
+   int enabled; /* -1: not read yet */
+   unsigned count;
+   uint32_t tags[16];
+};
+
 static bool
-agx_win32_sched_order_selected(void)
+agx_win32_tagged_switch_selected(struct agx_win32_tagged_switch *sw)
 {
-   static int enabled = -1;
-   static unsigned count;
-   static uint32_t tags[16];
-   if (enabled < 0) {
-      const char *env = getenv("APPLE_AGX_SCHED_ORDER");
-      enabled = env && env[0] == '1' && !env[1];
-      const char *t = getenv("APPLE_AGX_SCHED_ORDER_TAGS");
-      count = 0;
+   if (sw->enabled < 0) {
+      const char *env = getenv(sw->name);
+      sw->enabled = env && env[0] == '1' && !env[1];
+      const char *t = getenv(sw->tags_name);
+      sw->count = 0;
       if (t && *t) {
          const char *c = t;
-         while (*c && count < 16) {
+         while (*c && sw->count < 16) {
             char *end = NULL;
             const unsigned long v = strtoul(c, &end, 16);
             if (end == c)
                break;
-            tags[count++] = (uint32_t)v;
+            sw->tags[sw->count++] = (uint32_t)v;
             c = *end == ',' ? end + 1 : end;
          }
-         if (!count)
-            count = ~0u;
+         if (!sw->count)
+            sw->count = ~0u;
       }
    }
-   if (!enabled)
+   if (!sw->enabled)
       return false;
-   if (!count)
+   if (!sw->count)
       return true;
    int tagged = 0;
    const uint32_t tag = agx_win32_cs_tag(&tagged);
-   if (count == ~0u || !tagged)
+   if (sw->count == ~0u || !tagged)
       return false;
-   for (unsigned i = 0; i < count; ++i)
-      if (tags[i] == tag)
+   for (unsigned i = 0; i < sw->count; ++i)
+      if (sw->tags[i] == tag)
          return true;
    return false;
+}
+
+static bool
+agx_win32_sched_order_selected(void)
+{
+   static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ORDER", "APPLE_AGX_SCHED_ORDER_TAGS", -1};
+   return agx_win32_tagged_switch_selected(&sw);
+}
+
+/* C-ROW: APPLE_AGX_SCHED_ROW=1 + _TAGS, the same rule */
+static bool
+agx_win32_sched_row_selected(void)
+{
+   static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ROW", "APPLE_AGX_SCHED_ROW_TAGS", -1};
+   return agx_win32_tagged_switch_selected(&sw);
 }
 
 /* 0: C-ORDER not considered for the kernel compiled since agx_win32_l1_begin */
@@ -1277,10 +1381,14 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
     * raw wait and no register (the architect's invariant: GPRs not up even
     * inside the occupancy step). The chosen variant's distance, else the first distance
     * bounded to the pinned demand. */
-   if (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected()) {
+   /* C-ROW (APPLE_AGX_SCHED_ROW=1 + _TAGS) rides the same extra compile, alone or with C-ORDER; one keep rule and
+    * one receipt for the variant */
+   const unsigned order_bits = (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected() ? AGX_WIN32_SCHED_ORDER : 0u) |
+                               (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW : 0u);
+   if (order_bits) {
       const unsigned order_target =
          ((chosen_target & AGX_WIN32_LATENCY_DISTANCE) ? chosen_target : (chosen_target | first | AGX_WIN32_LATENCY_TIGHT)) |
-         AGX_WIN32_SCHED_ORDER;
+         order_bits;
       binary->size = start;
       *out = before;
       unsigned blocks = 0;
