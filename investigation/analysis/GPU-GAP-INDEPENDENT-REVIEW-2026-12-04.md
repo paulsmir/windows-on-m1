@@ -2183,7 +2183,7 @@ RETENTION, because it tests the largest part with the smallest change and a shar
   also pay, and the whole "pool" reading of the stall is wrong).
 - What it does not answer: the first launch after boot (needs b or c), and memory pressure behaviour.
 
-### 48a. Two follow-ups: the scene set-up call, and macOS' memory path (2026-12-04 20:22Z)
+### 48a. Two follow-ups: the scene set-up call, and macOS' memory path (2026-12-04 20:16Z)
 
 Scene set-up call, 0.41-0.45 s (R, kernel driver source): the call grows the per-process tile buffer window
 toward its target in blocks of 128 KiB. Each block leases two 64 KiB granules from the same pool and is
