@@ -1302,3 +1302,24 @@ What Apple's allocator does at full register pressure (M):
   pixel or once per outer iteration, and in exchange has almost no shuffling in the loops. Ours pays no spill and
   shuffles on every outer and middle iteration.
 - Not shown by this: whether spilling also lets Apple run more threads; Apple is at r127, so not obviously.
+
+## 28. Task F4, cheap read: what SGX+0xd06030 is (2026-12-04 16:44Z)
+
+Source: the J313's own macOS 15.7.8 kernel collection, already extracted and annotated on disk
+(`.local/reference/macos-kernelcache-j313-15.7.8/extracted/kcdis/agx.ann`): the right version for this machine.
+CA = confirmed in assembly.
+
+- The register is not a cache or page-walker control. It belongs to the block Apple's kext calls the "fender", and
+  the only two functions that touch it are the G13 fender class's "disable dynamic gating" and "enable dynamic
+  gating" (CA): disable reads the register and sets bit 2; enable clears bits 1 and 2. It is a dynamic clock- or
+  power-gating switch.
+- The Asahi kernel driver names the same address range (base + 0xd00000, 0x1c000 long on this chip) "Fender" and
+  hands it to the firmware as a mapping; it never writes 0xd06030 itself (R). Its only fender parameter is an
+  idle-off delay passed in the firmware init data (default 40 ms). No reference to the register in our drivers or
+  in the compact GPU state file.
+- Who calls the two functions, and so which state macOS leaves the register in while the GPU works, is NOT read:
+  the calls are virtual. Neighbouring functions of the same class deal with power transitions, a sleep timer, an
+  idle-off delay and a "performance state override".
+- Reading for the gap: a gating switch could cost wake-up latency after an idle gap, not throughput inside a job.
+  It does not fit a proportional excess (23). At most it belongs with the constant per-job costs. Reading the
+  register once on our side at the proxy and again under load is a cheap, read-only receipt; I have not asked for it.
