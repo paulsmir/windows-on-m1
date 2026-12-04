@@ -2353,3 +2353,21 @@ Two candidate owners, not separable from the user-mode log: (i) about 63 new sla
 5.5 ms each; (ii) 8100 page updates if each is its own call into the hypervisor - 0.41 s would be 50 us each.
 The retention run separates them: (i) vanishes with retained slabs, (ii) does not. The kernel driver's own
 counters (slab time, lease zeroing, mapped pages) before and after the frame would too, without any change.
+
+### 49a. Reconciled with the GPU line's history digest (2026-12-04, time = commit time)
+
+The line's list of the six closed variants matches the table of sec 49. Three points it adds:
+- The parking rule of the slab part: it reopens only on "a new primary-source fact about how Windows serves
+  chunk requests, not by another size or flag trial". Measured against that rule, my option (c) is partly a
+  flag trial. What is new in it is not a Windows fact but ours: the old arm without "required" was judged by an
+  acceptance test stricter than the hardware (64 KiB groups, in list order) - the hardware needs 16 KiB groups
+  in any order. The architect decides whether that passes the rule; I state it so it is not slipped past it.
+  Option (a)'s question (does Windows refill its ready large pages once we hold them) IS a fact about how
+  Windows serves the request, and is unmeasured.
+- Chunk size below 64 KiB with "required": the line found no such run; the state file cites one early
+  experiment (16 KiB chunks cost the same per chunk) as a study reading that was not re-read. Either way
+  "required" at 16 KiB is not what (c) proposes.
+- For the scene call (sec 51): the line's record has two hypervisor calls per 16 KiB page on the binding path
+  and a backlogged item to make it one call per run. That supports candidate (ii) there (8100 pages, two calls
+  each) as a real possibility next to the slab candidate. The paging-fence item (move the wait to first
+  submit) was never started; its bound on record is about +0.3 % of the score.
