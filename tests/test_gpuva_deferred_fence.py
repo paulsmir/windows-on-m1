@@ -134,6 +134,27 @@ class GpuvaDeferredFence(unittest.TestCase):
             z = subprocess.run([str(p / 'test')], capture_output=True, text=True)
             self.assertEqual(z.returncode, 0, z.stderr)
 
+    def test_switch_wiring_and_destroy_order(self):
+        """The switch is exactly APPLE_AGX_D3D12_DEFER_BIND_WAIT=1 and is read where the owner configures the space;
+        the buffer-destroy path settles a pending build BEFORE the allocation is destroyed (the address is freed
+        only after); the counter receipt exists only with the switch on."""
+        owner = (W / 'agx_d3d12_windows.cpp').read_text()
+        bo = (W / 'agx_win32_asahi_bo.c').read_text()
+        fn = owner[owner.index('static void configure_defer_bind_wait('):]
+        fn = fn[:fn.index('\n}\n')]
+        self.assertIn('GetEnvironmentVariableA("APPLE_AGX_D3D12_DEFER_BIND_WAIT", value, sizeof(value)) == 1 && '
+                      "value[0] == '1'", fn)
+        self.assertEqual(owner.count('"APPLE_AGX_D3D12_DEFER_BIND_WAIT"'), 1)
+        self.assertLess(owner.index('    configure_submission_window(owner);\n'),
+                        owner.index('    configure_defer_bind_wait(owner);\n'))
+        self.assertIn('if (owner->Backend.Gpuva.DeferBindWait)\n    receipt("measure-d3d12-defer-bind"', owner)
+        settle = bo.index('!AgxWin32GpuvaSettle(&b->Gpuva,&bo->Gpuva)) return 0;')
+        destroy = bo.index('if(AgxWin32NativeDeviceDestroyBo(&b->Buffers,&bo->Backing)!=AgxWin32NativeDeviceSuccess) {', settle)
+        unbind = bo.index('if(bo->Gpuva.Bound && !AgxWin32GpuvaUnbind(&b->Gpuva,&bo->Gpuva))', destroy)
+        self.assertLess(settle, destroy)
+        self.assertLess(destroy, unbind)
+        self.assertEqual(bo.count('AgxWin32GpuvaSettle('), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

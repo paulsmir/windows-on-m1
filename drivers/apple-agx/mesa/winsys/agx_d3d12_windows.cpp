@@ -600,6 +600,16 @@ static void configure_submission_window(AGX_D3D12_OWNER *owner) {
   owner->Backend.Gpuva.SubmissionWindow = limit;
   owner->Runtime.SubmissionWindow = limit;
 }
+/* DFW (deferred fence wait, default off): APPLE_AGX_D3D12_DEFER_BIND_WAIT=1,
+ * exactly, lets a new buffer's page-table build run without the creating
+ * thread waiting for it; the first submission naming the buffer waits
+ * (agx_win32_gpuva.h). Any other value or unset: Bind waits as before. */
+static void configure_defer_bind_wait(AGX_D3D12_OWNER *owner) {
+  char value[2] = {};
+  owner->Backend.Gpuva.DeferBindWait =
+      GetEnvironmentVariableA("APPLE_AGX_D3D12_DEFER_BIND_WAIT", value, sizeof(value)) == 1 && value[0] == '1'
+          ? 1u : 0u;
+}
 /* Q21: reclaim completed native batches before allocating the next one's
  * pools/encoder. A fresh residency operation can otherwise wait for a newer
  * job even though reusable completed storage is still held by old batches. */
@@ -1873,6 +1883,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     install_shader_stats(owner->Context);
 #ifdef APPLE_AGX_GPUVA_WINSYS
     configure_submission_window(owner);
+    configure_defer_bind_wait(owner);
     configure_batch_reclaim(owner);
     char validate[2]={},refuse[2]={};
     owner->Backend.ValidateRefs=GetEnvironmentVariableA("APPLE_AGX_UMD_VALIDATE_REFS",validate,2)==1 && validate[0]=='1';
@@ -6583,6 +6594,11 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
 #endif
   AgxD3d12OwnerRecordError(owner, hr);
   receipt("measure-d3d12-owner-submit", hr, copies, static_cast<UINT>(retired), static_cast<UINT>(faulted));
+  /* DFW, switch on only: binds that did not wait and waits made later for
+   * them (both cumulative), and the highest paging fence waited for. */
+  if (owner->Backend.Gpuva.DeferBindWait)
+    receipt("measure-d3d12-defer-bind", S_OK, owner->Backend.Gpuva.DeferredBinds, owner->Backend.Gpuva.DeferredWaits,
+            static_cast<UINT>(owner->Backend.Gpuva.PagingDone));
   return hr;
 }
 
