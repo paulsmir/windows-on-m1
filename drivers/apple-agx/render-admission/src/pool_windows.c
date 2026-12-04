@@ -291,6 +291,11 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   ULONGLONG BaseGranules, HeadroomRefusals;
   /* rc115: growth past BaseGranules allowed in neutral memory. */
   ULONGLONG NeutralHeadroomGranules;
+  /* P3 (start stall, retention): empty slabs kept for the next reservation
+   * and how long an unused cache is held before it goes back to Windows.
+   * REG_DWORD Wom1PoolCacheSlabs / Wom1PoolCacheHoldMs; absent values are
+   * ADMISSION_POOL_CACHE_SLABS / ADMISSION_POOL_RELEASE_DELAY_MS. */
+  ULONGLONG CacheSlabs, CacheHoldMs;
 } ADMISSION_POOL_RUNTIME;
 
 /* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
@@ -1256,8 +1261,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
         demand->Granules[demand->CandidateList[i]].Busy = 0u;
       AdmissionPoolReclaimLocked(pool);
       /* rc86: an idle cache goes back to Windows even in high memory. */
-      if (AdmissionPoolNowMs() - pool->LastReserveMs >=
-              ADMISSION_POOL_RELEASE_DELAY_MS &&
+      if (AdmissionPoolNowMs() - pool->LastReserveMs >= pool->CacheHoldMs &&
           AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) {
         ULONGLONG spare = pool->Slabs.SpareLimit;
         ++pool->CacheDrops;
@@ -1745,6 +1749,42 @@ static BOOLEAN AdmissionPoolReadDword(HANDLE Key, PCWSTR Name, ULONG *Value) {
   return TRUE;
 }
 
+/* P3 (start stall, retention): REG_DWORD Wom1PoolCacheSlabs is the number of
+ * empty 2 MiB slabs the pool keeps for the next reservation (1 ..
+ * ADMISSION_POOL_CACHE_SLABS_MAX) and REG_DWORD Wom1PoolCacheHoldMs how long
+ * a cache that nothing reserved from is held (up to
+ * ADMISSION_POOL_CACHE_HOLD_MS_MAX). Absent or not a REG_DWORD: today's
+ * constants. The early reclaim when HighMemoryCondition clears and every
+ * LowMemoryCondition rule are unchanged, so a held cache is still dropped
+ * under pressure. PASSIVE_LEVEL (adapter start). */
+#define ADMISSION_POOL_CACHE_SLABS_MAX 4096ULL
+#define ADMISSION_POOL_CACHE_HOLD_MS_MAX 600000ULL
+static VOID AdmissionPoolRetentionRead(ADMISSION_CONTEXT *Context,
+                                       ULONGLONG *CacheSlabs,
+                                       ULONGLONG *CacheHoldMs) {
+  HANDLE key = NULL;
+  ULONG value = 0u;
+  *CacheSlabs = ADMISSION_POOL_CACHE_SLABS;
+  *CacheHoldMs = ADMISSION_POOL_RELEASE_DELAY_MS;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return;
+  if (AdmissionPoolReadDword(key, L"Wom1PoolCacheSlabs", &value)) {
+    *CacheSlabs = (ULONGLONG)value;
+    if (*CacheSlabs < ADMISSION_POOL_SPARE_SLABS)
+      *CacheSlabs = ADMISSION_POOL_SPARE_SLABS;
+    if (*CacheSlabs > ADMISSION_POOL_CACHE_SLABS_MAX)
+      *CacheSlabs = ADMISSION_POOL_CACHE_SLABS_MAX;
+  }
+  if (AdmissionPoolReadDword(key, L"Wom1PoolCacheHoldMs", &value)) {
+    *CacheHoldMs = (ULONGLONG)value;
+    if (*CacheHoldMs > ADMISSION_POOL_CACHE_HOLD_MS_MAX)
+      *CacheHoldMs = ADMISSION_POOL_CACHE_HOLD_MS_MAX;
+  }
+  ZwClose(key);
+}
+
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
  * the same key, once, when it initializes). VidMm keeps what it read at boot,
@@ -2080,6 +2120,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->ConstructLargePages = AdmissionPoolConstructLargePagesEnabled(Context);
   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);
+  AdmissionPoolRetentionRead(Context, &pool->CacheSlabs, &pool->CacheHoldMs);
   if (pool->PrefillEnabled)
     pool->PrefillWork = IoAllocateWorkItem(Context->PhysicalDeviceObject);
   pool->Demand.ReleaseDelay = ADMISSION_POOL_RELEASE_DELAY_MS;
@@ -2090,7 +2131,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->HighMemory = AdmissionPoolOpenEvent(L"\\KernelObjects\\HighMemoryCondition");
   pool->LowMemory = AdmissionPoolOpenEvent(L"\\KernelObjects\\LowMemoryCondition");
   pool->Slabs.MayGrow = AdmissionPoolMayGrow;
-  pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;
+  pool->Slabs.SpareLimit = pool->CacheSlabs;
   /* M2-f5: VidMm never places more than the segment. */
   pool->Slabs.ReserveCap = count;
   /* rc80: TVB window blocks lease raw granules beyond that promise. */

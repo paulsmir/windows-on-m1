@@ -39,6 +39,7 @@ typedef struct {
     ADMISSION_CONTEXT *Context;
     int WorkQueued, WorkPending, Stopping;
     ULONGLONG ReserveCalls, ReserveUs, ReserveUsMax, CacheDrops, LastReserveMs;
+    ULONGLONG CacheHoldMs; /* P3: Wom1PoolCacheHoldMs */
     ULONGLONG LeaseZeroCount, LeaseZeroUs, LeaseZeroSkips;
     ULONGLONG LastLargeReserveMs; /* rc88 prefill trigger */
     ADMISSION_POOL_PRESSURE Pressure; /* rc104 floor wait */
@@ -154,6 +155,7 @@ static ADMISSION_POOL_RELEASE release(void *opaque, ULONGLONG index) {
 static void reset(void) {
     AdmissionPoolSlabDrain(&pool.Slabs);
     memset(&pool, 0, sizeof(pool));
+    pool.CacheHoldMs = ADMISSION_POOL_RELEASE_DELAY_MS; /* the default */
     memset(granules, 0, sizeof(granules));
     memset(backing, 0, sizeof(backing));
     memset(busy, 0, sizeof(busy));
@@ -575,6 +577,18 @@ static void test_high_memory_slab_cache(void) {
     worker_tick();
     assert(pool.Slabs.Stats.Slabs == 1); /* the promised slab is the spare */
     assert(pool.Slabs.Reserved == 32 && pool.CacheDrops == 2);
+    /* P3 (Wom1PoolCacheHoldMs): with a longer hold the idle cache survives
+     * the old delay and goes back to Windows at the new one. */
+    pool.CacheHoldMs = 5ULL * ADMISSION_POOL_RELEASE_DELAY_MS;
+    assert(AdmissionMemoryPoolReserve(&context, 96 * G));
+    AdmissionMemoryPoolUnreserve(&context, 96 * G);
+    assert(pool.Slabs.Stats.Slabs == 4);
+    now += ADMISSION_POOL_RELEASE_DELAY_MS;
+    worker_tick();
+    assert(pool.Slabs.Stats.Slabs == 4 && pool.CacheDrops == 2); /* still held */
+    now += 4ULL * ADMISSION_POOL_RELEASE_DELAY_MS;
+    worker_tick();
+    assert(pool.Slabs.Stats.Slabs == 1 && pool.CacheDrops == 3);
     /* The cache never holds more than its bound of empty slabs. */
     reset();
     pool.Slabs.SpareLimit = 2;
