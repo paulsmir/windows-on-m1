@@ -96575,3 +96575,12 @@ WU automatic-update policy NoAutoUpdate=1 applied 2026-12-04 14:45:08Z (owner). 
 Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 After PASS: CHANGES row status=validated (experiments EXP3089/EXP3093/EXP3094); BASE-3042-bench via mkbase3042.sh 0dcb4a66; later kits against BASE 3042 (KIT-BAR3 next).
 - Launcher launch-kbd3094.sh sha256 6b68933457e4e29f (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1820d8266.
+
+EXP3094 HARDWARE ACTUAL 2026-12-04T22:45Z (std proof boot of the 3042 standing package, PO1):
+- Pre: -MMPC step 21:45:05Z "SIGUPD_AFTER av=1.463.606.0" "SIGUPD_DONE rc=0" (no new release); samples 21:57:19/35/51Z HOSTSUITES7 NONE guest_MoUsoCoreWorker=0; "CHAIN3094_START run3094.sh 119e873264a515bf (planned 215800)".
+- Guard: "AGX_GUARD ACCEPT mode=standing phase=post source=live package-30.0.3042.0-matches-record" (launcher log). "L1P_GATE_OK disabled=0 selfcheck1=0"; L1P_STOPS_OK after p1, p2 and at the end.
+- p1 / p2 fps_frames 56.597 / 56.61 (EXP3087 on 3040: 56.703 / 56.837). "PERF_GATE gravitymark_hd_perf PASS worst=47.639 baseline=47.007 delta=+1.34%"; "DISPLAYED_ARM p1 presents 4116 flips 3995 flips_per_present 97.1 %", p2 97.1 %; "DISPLAYED_VERDICT PASS".
+- "TDRCOUNT tdr4101=0 bugcheck1001=0 boot=2026-12-04T21:58:48Z fulllog_bugcheck=0 clock_watchdog=0"; "L1G_GUARD PASS (registered: DISPLAYED_VERDICT PASS + PERF_GATE PASS; promotion ruling is the architect's)".
+- End: "STANDING_RESTORED from STANDING.json.pre-lev3094-20261204T215801Z.bak" (= the switched file; STANDING.json still d1304628, accepted 30.0.3042.0); "HOSTSUITES_SAMPLES 151 nonnone=0"; CHAIN3094_END rc=0.
+- BASE-3042-bench created 22:37:43Z by mkbase3042.sh 3bea43bd (proof check = the phase=post standing guard line in evidence/lc/run.log): 8 files, pinned.cer 97145866, sheet-hashes.txt cd37ed8f18855cf3e07f18b41786c25ad48c6d38331799e389e36da114ab42b5; signer = pinned.cer.
+- Verdict: confirmed (3042 standing validated).
