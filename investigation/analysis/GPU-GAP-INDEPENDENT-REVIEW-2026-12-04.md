@@ -3124,6 +3124,26 @@ guest compiles what was listed; the step must also confirm the driver's compiled
 NOT verified: the fixture's `--production` path equals the guest's compile of these bytes only if the
 standing switches match; the fingerprint check is what closes that.
 
+### 61.2b The planet fragment shader in the hint table (2026-12-04 23:10Z, M)
+Shape: the lift shape of the shared register table (cost fixture with the two-line fragment production lift
+applied uncommitted, `--production --soft-fault-loads --root-views=7,1 --fs-backend`), fixtures of 63c93bcff
+and of 7a7add23b (guarded build). Base fingerprint ed1e489d on both = the table's base row; 5853 decoded
+instructions (the receipt counts 5861), 40,254 code bytes, 448 threads, 231 half-registers.
+
+| planet PS 428487da | discard marks | per 100 | binary |
+|---|---|---|---|
+| switch unset | 79 | 1.3 | ed1e489d = base |
+| value 1, safe rule | 343 | 5.9 | 5f7c049d |
+| value 2, naive rule (guarded build) | 5074 | 86.7 | 6607bec5 |
+| Apple m245 | 2181 of 3494 | 62.4 | - |
+
+Values 1 and 2 change discard bits only here too: instruction count, code bytes, threads, half-registers, the
+5605 cache marks and the listing with marks stripped are identical to base. Reading: the fragment shader is
+where the safe rule does least (5.9 against 21.2 over the compute corpus) - one long kernel with nested loops,
+so almost every register is live into some later block or loop header. If the hint matters for this shader,
+value 1 cannot show it; only m183-ND-style evidence or the naive rule can.
+(Sec 58 counted 81 marks for this shader on another source commit; 79 here, same shape otherwise.)
+
 ### 61.3 The middle rule (design text only)
 Statement. At the moment an instruction I in block B executes, every thread of the group that is NOT executing
 B is parked, and it will resume at the target T of a control-flow edge S -> T that it took when S executed.
