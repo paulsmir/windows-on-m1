@@ -9243,3 +9243,13 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Later kits are built against BASE 3040. Queue: PO1 kit (package 30.0.3041.0 = ba0fc0e11, constant-promotion total order on top of C-ROW), C4 transplant, MT-CF1.
 - Owner decisions 2026-12-04: Windows Update automatic updates on the bench guest may be switched off and left off (bench applies only after his confirmation of the mechanism in the bench chat); an independent review session (gpu-gap-review, own branch) re-derives the frame budget and ranks causes.
 - Gap to macOS after C-ROW: GravityMark ~8905 vs 10113-10140 (about 12 %).
+
+
+## UPDATE 2026-12-04T12:35Z (architect): 30.0.3040.0 validated standing; independent budget
+
+- EXP3087 std proof boot on the switched record: PASS (launch guard ACCEPT live 3040 vs record 3040, PERF 56.703 / 56.837 fps vs 55.961 / 55.962 on 3022 in EXP3077, PERF_GATE +1.54 %, DISPLAYED PASS, 0 TDR/bugcheck). Standing = m1n1 23e826a5 + Mu 170a91b4 + GPU 30.0.3040.0 (C-ROW default on). CHANGES row C-PKG3040-STANDING validated (EXP3084;EXP3085;EXP3086;EXP3087). Recovery = the 3022 record. BASE-3040-bench exists for later kits.
+- Independent review (session gpu-gap-review, branch claude/gpu-gap-review-345755, note investigation/analysis/GPU-GAP-INDEPENDENT-REVIEW-2026-12-04.md there; the GPU line agrees on all points): score gap 8907 vs 10117 = 1210 points = steady state ~965 + start stall in the scored window ~185 + between jobs ~60. Steady state (window 14-84 s, 3040 vs macOS): frame 18.09 vs 16.59 ms, +1.50 = compute +0.82 + render +0.59 + other +0.08. Groups: C0 +0.33, C4 +0.25, C2 +0.17, C6 +0.07; R5 +0.33, R7 +0.14, R3 +0.10, R1 at parity.
+- This supersedes "+1.43 compute, 0.84 unmeasured" (measured on package 2975 traced arm at 20.08 ms/frame). C2 drops behind C4 and C0.
+- R1 at parity while other passes lag 5-44 % -> no common hardware-state cause (inferred). About 0.37 of render's 0.59 is the R5/R7 phase before the 3D stage, which Apple overlaps with the preceding compute (to be sized).
+- Start stall: scored (score = frame count of the 167.1 s window), 3.6-3.7 s on 3040, not grown by C-ROW; owner known since 2026-11-10 (16 KiB GPU pages on a 4 KiB guest, contiguous searches after ~1.5 GiB); no new cause, ~30 points reachable via batched mapping (B1, inferred). Not reopened.
+- Active: GPU line - PO1 kit (3041 on BASE 3040), C4 transplant, MT-CF1, C0 codegen. Reviewer - R5/R7 pre-3D phase and C-ROW on graphics stages (offline fixture first).
