@@ -11,7 +11,8 @@ hardware run. M = measured by me today from the named file; I = inferred; H = hy
 2. Steady-state frame gap +1.50 ms = compute +0.82 + render +0.59 + other +0.08 (M). The table closes on both sides.
 3. The existing claim "+1.43 ms compute = C0 0.55 / C2 0.49 / C4 0.32 / C6 0.07" is too high today: measured
    C0 +0.33 / C2 +0.17 / C4 +0.25 / C6 +0.07 = +0.82 on 30.0.3040.0. The "unmeasured 0.84" in C2/C4/C6 is 0.49.
-4. Render owns 40 % of the steady gap and nobody works on it: R5 +0.33 is as large as all of C0, R7 +0.14, R3 +0.10.
+4. Render owns 40 % of the steady gap and has no active work: R5 +0.33 is as large as all of C0, R7 +0.14, R3 +0.10.
+   The line found R5 on 2026-11-10 ("R5 3D, proportional 18.5 %, no lever") and has not returned to it.
 5. Not owners (M): GPU clock (97.0 % of the run at the top state), time between jobs (+0.08 ms), CPU load
    (GravityMark is GPU-bound), scene ramp (ratio is flat over the whole run).
 
@@ -89,6 +90,33 @@ C0 R1 C2 R3 C4 R5 C6 R7 (Apple encoders 0-9, 10, 11-13, 14, 15, 16-17, 18-19, 20
 - Present path: not measured here. GravityMark counts rendered frames, so displayed-frame loss (plan row B24) does
   not enter the score.
 
+### 3.4 The gap is job-specific, not common to the GPU (I, from 3.2)
+
+- R1 runs at parity (2.10 vs 2.09 ms) and it is the heaviest render pass. A cause common to all GPU work (clock,
+  memory path, firmware configuration, power-on registers) would slow R1 too. It does not.
+- Per-job excess ranges from 0 % (R1) through 5-7 % (R3, C0, C2) and 10-13 % (C6, C4) to 23 % (R5) and 44 % (R7).
+  The flat whole-frame ratio of 3.1 is a sum of unequal job-specific excesses, not one slowdown.
+- Consequence: the remaining owners are per-shader code and per-pass set-up, pass by pass.
+
+### 3.5 What the passes are (M, p1 command stream of one frame)
+
+- R1: two indirect draws, pipeline tag e17b536e. R3: one indirect draw, 5cf5ea58.
+- R5: four indirect draws after C4's single dispatch: 52669b33, bf31f405, e22a5191, 10f243e9 (max count 120000).
+- R7: six direct draws after C6: 42322fdf, fa88b38b, 59351205 x4.
+- R5 and R7 each spend 0.18-0.19 ms before their 3D stage (span minus 3D); for R7 that is the whole excess, for R5
+  about half (3D 1.61 vs Apple's whole encoder 1.46).
+
+### 3.6 The start stall by cause (M, p1, the two scored frames, 4.2 s)
+
+- 38 buffers, 612 MiB created inside the scored window: allocation 1.63 s (2.7 ms per MiB), GPU address bind
+  0.69 s (1.1 ms per MiB).
+- The rest sits in two Execute calls (replay 1.19 s and 0.68 s). The copy commands themselves are cheap (2760 texture
+  copies in 57 ms); the time is again memory work inside them: one scene escape 0.41 s, paging waits 0.25 s,
+  buffer creation 0.17 s, 334 level uploads 0.11 s.
+- So the stall is the cost of creating and mapping memory in the KMD pool and broker, the area the line studied on
+  2026-11-10/11 (slab path 5.6 ms per 2 MiB; six variants rejected or parked). The stall was 4.44 s + 0.64 s then
+  and is 2.90 s + 0.82 s now.
+
 ## 4. Check of the existing arithmetic
 
 - `ROW1-WORK-DEFICIT.md` (2026-11-26) lists compute +1.43, render +0.92, launch / detect +0.6 and cross-frame
@@ -106,7 +134,7 @@ C0 R1 C2 R3 C4 R5 C6 R7 (Apple encoders 0-9, 10, 11-13, 14, 15, 16-17, 18-19, 20
 | # | Cause | Evidence | Smallest experiment | Expected gain |
 |---|---|---|---|---|
 | 1 | Compute code generation, C0 (traversal x5, k48, k49) | M: +0.33 left. Transplants measured 0.593 code-owned; C-ROW returned about 0.22 | The line's own queue (MT-CF, traversal) | up to 0.33 ms, about 210 points |
-| 2 | Render pass R5 (+0.33) and R7 (+0.14) | M: 3.2. R5 3D 1.61 vs Apple's whole encoder 1.46; R7 3D 0.30 vs 0.33, so R7's excess is before the 3D stage (I) | Offline first: name R5's draws and fragment shaders, compare with the Metal oracle; then an Apple fragment-shader transplant on the replace path | up to 0.47 ms, about 300 points |
+| 2 | Render pass R5 (+0.33) and R7 (+0.14) | M: 3.2, 3.5. R5 3D 1.61 vs Apple's whole encoder 1.46; R7 3D 0.30 vs 0.33, so R7's excess is before the 3D stage | Offline first: match R5's four pipelines (3.5) to the Metal oracle and compare the fragment and vertex code; then an Apple shader transplant for the heaviest one (needs the replace path extended from compute to render shaders) | up to 0.47 ms, about 300 points |
 | 3 | Compute C4, one kernel (bdb1944a = m164) | M: +0.25 | The line's C4 transplant (in preparation) | up to 0.25 ms, about 160 points |
 | 4 | Start stall in the scored window | M: 3.72 s vs 0.23 s. In p1 the same two frames hold resource creation: allocation and bind of 64-256 MiB buffers, paging waits, 334 level uploads, 3126 texture copies | Offline: `agx_startup_breakdown.py` on the two scored frames; then one fix per bucket | up to 3.5 s, about 185 points |
 | 5 | Compute C2 (+0.17), C6 (+0.07) | M | After 1 and 3; SPLIT_TAGS on the top C2 kernels | up to 0.24 ms, about 150 points |
@@ -119,8 +147,9 @@ C0 R1 C2 R3 C4 R5 C6 R7 (Apple encoders 0-9, 10, 11-13, 14, 15, 16-17, 18-19, 20
 2. Its compute prize is overstated. +0.82 is left, not +1.20 (1.43 minus C-ROW). The "0.84 unmeasured" is 0.49.
 3. C4 before C2: C4 is one kernel and +0.25; C2 is many kernels and +0.17. The line's order (C4 transplant next) is
    right; its C2 estimate is not.
-4. The start stall is treated as a load-time item (plan rows B1, B22). It is inside the scored window and is worth
-   about as much as C-ROW was (+111 points). It should be a score item.
+4. The start stall was priced by the line on 2026-11-10 (247 frames) and parked on 2026-11-11 after the pool-ladder
+   reject; plan rows B1 and B22 file it as load time. It is inside the scored window and still worth about 185
+   points, more than C-ROW returned (+111). It should be an open score row with an owner.
 5. I withdraw my own first hypothesis (time between jobs, our eight submissions against Apple's one command
    buffer): measured +0.08 ms. Apple has 0.35 ms outside its encoders, we have 0.43.
 
@@ -133,3 +162,15 @@ C0 R1 C2 R3 C4 R5 C6 R7 (Apple encoders 0-9, 10, 11-13, 14, 15, 16-17, 18-19, 20
   level upload 0.52 s, scene escape 0.45 s; rough).
 - Whether macOS creates the same resources in its first frame or earlier.
 - The (e) residual and the 0.47 ms intercept of the regression; no job-level counterpart was found for it.
+
+## 8. Phase 3: what I did not fix, and why
+
+- No fix is implemented in this review. The three largest owners are each either already being worked or need
+  work that does not fit one offline pass:
+  - Compute code generation (C0, C4): fixable in our compiler, and the GPU line is doing it; a second
+    implementation on the same passes would duplicate it.
+  - R5 / R7: fixable in our layers (shader code and pass set-up), but the cause is not named yet; the next step is
+    the offline comparison of 3.5 against the Metal oracle, then one transplant experiment.
+  - Start stall: fixable in our layers (KMD pool, broker), but six pool variants were already measured and parked;
+    a seventh without a new cause would break the anti-loop rule. The new fact here is only its current size.
+- What changes for the plan: the order of work, not a patch. See the recommendations sent to the architect.
