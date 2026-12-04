@@ -1904,3 +1904,23 @@ it costs one instruction. Candidate name: STORE-NOWAIT - drop a wait whose only 
 Correctness evidence is Apple's own code (1005 stores without one); the size needs a measurement.
 Smallest check: one synthetic kernel, a loop of N iterations with one device store each, compiled with and
 without the wait after the store, timed on hardware. Not written yet.
+
+### 43a. Why the wait is there, and Apple's evidence that it is not needed (2026-12-04, before the 19:22Z stop)
+
+Where ours comes from (R, the projected compiler's wait pass): the default pass gives every asynchronous
+instruction a slot and DRAINS every slot with something pending at the end of each block. A device store has
+no destination register, so nothing later in the block ever forces a wait for it; it is closed only by that
+end-of-block drain. Two opt-in switches already exist in that pass (single slot; cross-block state without the
+drain) - whether they were measured is the GPU line's knowledge, not mine.
+
+Apple's code answers the two safety questions (CA, m183 loop):
+- Are a store's source registers read later, so that they must stay untouched? No: directly after a four-word
+  store Apple overwrites one of its source registers with an immediate, with no wait between; after another
+  store it overwrites both the stored value's register and the index register before the next wait.
+- Is the slot busy until the store completes? No: the next operation on the same slot follows without a wait.
+So a device store consumes its operands when issued and needs no wait of its own.
+
+STORE-NOWAIT, precise form: at the end-of-block drain, skip a slot whose pending operations are all device
+stores (keep the drain for loads, atomics, texture operations; keep the barrier rule and the 8-pending limit).
+Expected static effect on the four C0 kernels: 3 waits fewer each, in the per-iteration body of the three loop
+kernels. Size on hardware: unknown, needs the measurement of sec 43.
