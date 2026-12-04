@@ -192,3 +192,81 @@ C0 R1 C2 R3 C4 R5 C6 R7 (Apple encoders 0-9, 10, 11-13, 14, 15, 16-17, 18-19, 20
   for C-ROW (default compute only, byte-identical), one boot, arms off / on, read jobsplit3
   `render_span_ms_per_frame` (off-arm spread in EXP3085: 0.02 ms); KEEP at a gain of at least 0.05 ms with no
   render group worse.
+
+### 9.1 Honest size of that hypothesis (2026-12-04, from the tables of 3.2 and the Apple capture)
+
+- Render excess +0.59 ms = pre-3D phase of R5 (0.19) and R7 (0.18) + R5 3D (at most 0.15) + R3 (0.10) + R1 (0.01);
+  R7's 3D is not slower than Apple's whole encoder (0.30 vs 0.33).
+- The pre-3D phase is not shader time C-ROW could return. In Apple's capture the R5 and R7 encoders start before
+  the preceding compute ends (encoder 16: raw 3.96 ms, own 2.51 ms, so it starts 1.45 ms early; encoder 20: raw
+  1.11, own 0.39, 0.72 ms early) (M). Apple runs their vertex / tiling phase beside the compute; ours runs after
+  it. What our 0.18-0.19 ms is made of (tiling work, or the wait for the 3D start after the compute's
+  completion) is NOT established; the line's waiver test for R7 (EXP2294-2297) was neutral, which argues for the
+  wait rather than the tiling work (H).
+- So C-ROW on graphics stages can reach at most R5 3D + R3 = 0.25 ms, and only the row-load share of it. A return
+  near the 0.05 ms KEEP line is the realistic expectation. The fixture count is still the cheap falsifier.
+- The larger render item is the 0.37 ms pre-3D phase; it needs its own discriminator (firmware stamps of TA end
+  and 3D start for R5 and R7 against the compute end), which existing `measure-gpu-stages` rows may already hold.
+
+## 10. Start stall: second pass (architect's Task B, text only, 2026-12-04)
+
+### 10.1 The score does integrate the stall (M)
+
+- The score is the number of frames in the 167.1 s window: the last frame index of each times file equals the
+  printed score (`gm3086f1-times.txt` last index 8907, "Score: 8907"; `gm3086f2` 8904 / 8904; macOS F1 10117 /
+  10117). Frames 2 and 3 carry benchmark-clock stamps inside that window (frame 1 at 9.988 s, frame 3 ends 13.709 s
+  in f1), so the stall costs frames one for one. 3.49 s x 53.3 fps = about 185 points.
+
+### 10.2 The stall did not grow with C-ROW (M, frames 2 + 3 of the times files)
+
+| Run | Package | Frame 2 | Frame 3 | Sum |
+|---|---|---|---|---|
+| EXP3042 f1 | 30.0.3022.0 | 3.262 | 0.839 | 4.10 s |
+| EXP3042 f2 | 30.0.3022.0 | 3.052 | 0.799 | 3.85 s |
+| EXP3065 f1 | 30.0.3022.0 | 2.722 | 0.918 | 3.64 s |
+| EXP3086 f1 | 30.0.3040.0 | 2.897 | 0.824 | 3.72 s |
+| EXP3086 f2 | 30.0.3040.0 | 2.783 | 0.837 | 3.62 s |
+
+C-ROW's extra launch compile (+1.5-2.0 s summed over worker threads) is not in the scored frames.
+
+### 10.3 The four candidate causes, checked against sources
+
+| Candidate | Verdict | Proof |
+|---|---|---|
+| Per-page GPU mapping calls with a flush per page | REAL, small: the bind part, 1.1 ms per MiB = 18 us per 16 KiB page, 0.69 s of the scored stall | Plan row B1 (one broker call per 16 KiB leaf; batched form half built). State file 2026-11-11: bind does not fall with fewer physical runs |
+| Stage-2 faults in m1n1 on first touch | NOT SUPPORTED | `m1n1_windows/src/hv.c` hv_init: HCR has VM, IMO, FMO, TWI, TSC, TEA, AMO, TID3 only; no TLB, cache-op or DC ZVA trap. Whether guest RAM is mapped up front in stage 2 I did not read (hv_pt code); the line's kernel reading found the cost inside Windows, per chunk |
+| Our own zeroing on top of Windows' | REAL, small | State file 2026-11-10: zeroing about 0.2 ms per MiB against 2.7 ms per MiB allocation |
+| MDL probe-and-lock per chunk | NOT THE PATH | The pool uses MmAllocatePagesForMdlEx with required contiguous 64 KiB chunks, not probe-and-lock |
+
+- Owner already established by the line with primary sources (kernel listing 2026-11-10, pool probe EXP2333):
+  when no free 2 MiB page is left, a slab is 32 separate contiguous searches in Windows, 4.5-7.5 ms per 2 MiB.
+  Each launch gets about 750 fast slabs (1.5 GiB); everything after that, including the scored frames, is chunked.
+- What the parked variants changed, so none is repeated: cached instead of write-combined pages (not the cost,
+  a1/b = 1.00); reuse of the previous pages (no effect); deferred backing (262 MiB never referenced, under the
+  550 MiB line); allocate-ahead and prefill (stall the paging worker on the shared queue); 256 KiB rung (13.25 ms
+  per slab at launch scale, rejected EXP2336); prefer-contiguous without require (no usable granule).
+- One new idea tested on existing numbers and killed: a larger spare-slab limit (SpareLimit 64) could only help if
+  the pool returned slabs to Windows and took them again inside one launch. It does not: 1463 new slabs per
+  launch against a peak of 1547 held (state file 2026-11-11), so there is no churn to save (I).
+
+### 10.4 Verdict for the stall
+
+- No new cause. The allocation part (1.63 s of the scored 4.2 s, about 85 points) is the Windows contiguous search
+  for 16 KiB-aligned runs once the free 2 MiB pages are used up. It is a property of the 16 KiB GPU page on a
+  4 KiB guest and has no cheap lever left.
+- The single largest part with a known design is the bind part: B1 batched mapping. If it removes 80 % of the
+  0.69 s: about 0.55 s = about 30 points (I). Small; worth doing as load time for every application, not as a
+  score item.
+- macOS's 0.234 s frame: not established. Hypothesis: the same resources are created there on demand-zero memory
+  with 16 KiB native pages, so no contiguity search and no per-leaf broker call exist.
+- I therefore withdraw rank 4 of section 5 as a score lever: about 185 points are lost there, about 30 are
+  reachable by a known design.
+
+### 10.5 Two windows side by side
+
+- My window is benchmark seconds 14-84. The agx_gm_perf window is anchor + 10 s for 60 s, and the anchor is the
+  present after the stall (3.3 s after the benchmark start in p1), i.e. benchmark seconds 13.3-73.3. The two
+  overlap on 59 of 60 seconds. A same-package table for both windows needs one reader run in the next gap
+  (`gap_groups.py ... 13.3 73.3`); not done yet.
+- The line's +1.43 came from EXP2974 (package 2975 = 2883 + receipts, traced arm at 20.08 ms per frame) against
+  the same Apple capture. So the difference between +1.43 and +0.82 is mostly package and trace state, not window.
