@@ -1,5 +1,5 @@
 {
- "note": "PO1 standing source 63c93bcff + VECLICM v2 + LAYER-LICM. off: binary-fnv of the default compile (LAYER-LICM off; equal to the build without LAYER-LICM for 82 of 82). on: [instrs, code bytes, threads, half-registers, binary-fnv] of every kernel APPLE_AGX_LAYER_LICM=1 changes.",
+ "note": "PO1 standing source 63c93bcff + VECLICM v2 + LAYER-LICM v2. off: binary-fnv of the default compile (LAYER-LICM off; equal to the build without LAYER-LICM for 82 of 82). on: [instrs, code bytes, threads, half-registers, binary-fnv] of every compute kernel APPLE_AGX_LAYER_LICM=1 changes.",
  "off": {
   "008c2d25ff3ed609": "31e0423b",
   "08f519db905a276c": "c306a82d",

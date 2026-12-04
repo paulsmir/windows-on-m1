@@ -5,8 +5,12 @@ GravityMark's lighting kernel (806ee7b1bdb1944a, job C4) and planet shader sampl
 innermost shadow loops. The texture lowering emits the array layer's round-to-even, clamp at zero, convert, clamp at
 the layer count and 16-bit split beside every sample, on a layer coordinate that does not change inside the loop:
 about five loop-invariant instructions in every iteration of sixteen loops, where Apple's compile of the same loops has
-one to two. With the switch on the chain is emitted once at the end of the block before the innermost loop (the clamp
-is moved, not dropped; NIR is not changed). The test fails if:
+one to two. With the switch on the keep rule tries two forms in a fixed order (the clamp is moved, never dropped; NIR
+is not changed): the shared head - the round, max with zero and convert of one coordinate built once at the end of the
+block that defines the coordinate, the per-texture clamp staying at each sample - and, if that is not kept, every chain
+whole at the end of the block before its innermost loop. The lighting kernel keeps the second form (the first costs
+it the 512-thread step: 207 -> 215 half-registers); the planet shader keeps the first (measured with the fixture's
+fragment production lift, which is not part of this tree, so that shader is not pinned here). The test fails if:
 - with the switch unset, "0" or any value other than exactly "1", any of the 82 GravityMark compute compiles differs
   from the recorded compile of the tree (tests/data/layer_licm_fnv.json "off");
 - with the switch on the lighting kernel keeps more than 2 loop-invariant instructions per innermost loop body on
