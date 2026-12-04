@@ -18,10 +18,15 @@ guest's measure-d3d12-shader-stats row). The invariants:
     without the masks or together with flags that leave it;
   - `agx_shader_cost.py verify` takes masks, feature and row from the log
     and reports EQUAL or the differing fields.
+The GUEST rows are guest compiles of a package without VECLICM (k48 is a
+VECLICM candidate: 777 instructions with it, 801 in the pinned row), so the
+compiled tests run the fixture with APPLE_AGX_VEC_LICM=0, the same rule as
+test_d3d12_shared_load_cse.clean_env; tests/test_vec_licm.py tests the default.
 The captures are evidence outside the repository (CAPTURE below, 10476 and
 15416 bytes): the tests that need them skip with that reason when absent.
 """
 import io
+import os
 import re
 import subprocess
 import sys
@@ -118,6 +123,11 @@ class RobustnessFilter(unittest.TestCase):
 class Compiled(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # the pinned GUEST rows predate VECLICM (module docstring): its kill switch for every fixture run of this class
+        old = os.environ.get('APPLE_AGX_VEC_LICM')
+        os.environ['APPLE_AGX_VEC_LICM'] = '0'
+        cls.addClassCleanup(lambda: os.environ.pop('APPLE_AGX_VEC_LICM') if old is None
+                            else os.environ.__setitem__('APPLE_AGX_VEC_LICM', old))
         cls.tmp = tempfile.TemporaryDirectory(prefix='cost-production-')
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.binary = tool.build(Path(cls.tmp.name))
