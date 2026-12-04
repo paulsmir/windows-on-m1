@@ -3155,6 +3155,73 @@ agx_win32_store_vector(agx_builder *b, nir_intrinsic_instr *instr)
 }
 
 '''
+ROUND_CONVERT = r'''/* ROUND-CONVERT (native-asahi-latency-schedule.py; APPLE_AGX_ROUND_CONVERT=1,
+ * default off, read once; NOT a default candidate before the hardware probe):
+ * the texture lowering's array-layer sequence fround_even -> fmax(., 0) ->
+ * f2u32 rounds to even and then converts with truncation. Rounding is
+ * monotonic and keeps zero, so it equals fmax(x, 0) converted in
+ * round-to-nearest-even mode: one instruction fewer. It relies on the convert
+ * instruction honouring that mode for float -> integer, which Apple's own code
+ * never uses (all its float -> integer conversions truncate). */
+static bool
+agx_win32_round_convert_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_ROUND_CONVERT");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+/* The fround_even that feeds this f2u32, directly or through one fmax with a
+ * constant zero, when every value on the way has no other use; else NULL. */
+static nir_alu_instr *
+agx_win32_round_convert_source(nir_alu_instr *convert)
+{
+   nir_def *def = convert->src[0].src.ssa;
+   for (unsigned step = 0; step < 2; ++step) {
+      nir_instr *instr = nir_def_instr(def);
+      if (instr->type != nir_instr_type_alu || !list_is_singular(&def->uses) || def->num_components != 1)
+         return NULL;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_fround_even)
+         return alu;
+      if (step || (alu->op != nir_op_fmax && alu->op != nir_op_fmax_agx))
+         return NULL;
+      const unsigned zero = nir_src_is_const(alu->src[0].src) ? 0 : 1;
+      if (!nir_src_is_const(alu->src[zero].src) ||
+          nir_src_comp_as_float(alu->src[zero].src, alu->src[zero].swizzle[0]) != 0.0)
+         return NULL;
+      def = alu->src[!zero].src.ssa;
+   }
+   return NULL;
+}
+
+/* Whether this fround_even is such a source: its value reaches exactly one
+ * f2u32 that will convert in round-to-nearest-even mode. */
+static bool
+agx_win32_round_convert_drops(nir_alu_instr *round)
+{
+   nir_def *def = &round->def;
+   for (unsigned step = 0; step < 2; ++step) {
+      if (!list_is_singular(&def->uses))
+         return false;
+      nir_src *use = list_first_entry(&def->uses, nir_src, use_link);
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(user);
+      if (alu->op == nir_op_f2u32)
+         return agx_win32_round_convert_source(alu) == round;
+      def = &alu->def;
+   }
+   return false;
+}
+
+'''
 LAYER_SCAN = r'''/* LAYER-LICM v2 (native-asahi-latency-schedule.py). An array-layer chain
  * starts at an fround_even (the texture lowering's first step for an array
  * layer) and goes on, inside the same block, through fmax / fmin / f2u32 /
@@ -3345,6 +3412,23 @@ VEC_LOOP_END = '''   /* Pop off */
    ctx->after_block = ctx->break_block;
    ctx->windows_loop_depth--;
 '''
+ROUND_ANCHOR = '''      UNOP(fround_even, roundeven);
+'''
+ROUND_NEW = '''   case nir_op_fround_even:
+      /* ROUND-CONVERT: the conversion that follows rounds by itself */
+      if (agx_win32_round_convert_enabled() && agx_win32_round_convert_drops(instr))
+         return agx_mov_to(b, dst, s0);
+      return agx_roundeven_to(b, dst, s0);
+'''
+ROUND_F2U_ANCHOR = '''   case nir_op_f2u32:
+      return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_F_TO_U32), s0,
+                            AGX_ROUND_RTZ);
+'''
+ROUND_F2U_NEW = '''   case nir_op_f2u32:
+      return agx_convert_to(b, dst, agx_immediate(AGX_CONVERT_F_TO_U32), s0,
+                            agx_win32_round_convert_enabled() && agx_win32_round_convert_source(instr) ?
+                               AGX_ROUND_RTE : AGX_ROUND_RTZ);
+'''
 LAYER_BLOCK_ANCHOR = '''   nir_foreach_instr(instr, block) {
       agx_emit_instr(&_b, instr);
    }
@@ -3410,7 +3494,9 @@ def project_compile(text):
                 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
-                VEC_STORE + LAYER_SCAN + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
+                VEC_STORE + LAYER_SCAN + ROUND_CONVERT + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
+    text = once(text, ROUND_ANCHOR, ROUND_NEW)
+    text = once(text, ROUND_F2U_ANCHOR, ROUND_F2U_NEW)
     text = once(text, VEC_STORE_ANCHOR, VEC_STORE_CALL)
     text = once(text, VEC_LOOP_ANCHOR, VEC_LOOP)
     text = once(text, VEC_LOOP_END_ANCHOR, VEC_LOOP_END)

@@ -1,0 +1,12 @@
+{
+ "note": "63c93bcff + VECLICM v2 + LAYER-LICM v2 + ROUND-CONVERT. on: [instrs, code bytes, threads, half-registers, binary-fnv] of every compute kernel APPLE_AGX_ROUND_CONVERT=1 changes (LAYER-LICM off). The off compile is tests/data/layer_licm_fnv.json \"off\".",
+ "on": {
+  "806ee7b1bdb1944a": [
+   3426,
+   23834,
+   512,
+   207,
+   "00b4f887"
+  ]
+ }
+}
