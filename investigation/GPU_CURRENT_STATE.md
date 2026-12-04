@@ -9199,3 +9199,14 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - EXP3082 K48SO: registered verdict INCONCLUSIVE (|SO - SOR| 0.0031 > r 0.0015). Instrument PASS: SM saving 0.0869 CI [0.0851, 0.0886]. Arm medians ms: oF 0.7320 / 0.7313, SO 0.6435, SM 0.6447, SOR 0.6466.
   Planning reading (hypothesis, not a verdict): SO and its repeat bracket SM, so the slot merge is not resolvable and the row-load order carries segment M. Next compiler step: C-ROW without S-LATE.
 - Next causal target: KIT-CORDER on hardware (KEEP rule on jobsplit3), then C-ROW RED/GREEN + package.
+
+
+## UPDATE 2026-12-04T03:48Z (architect): EXP3083 C-ORDER / C-WAR DROP
+
+- EXP3083 KIT-CORDER (package 30.0.3035.0), registered: C-ORDER all-on dF -0.0386 CI [-0.0664, -0.0175] -> DROP (need 0.05); C-WAR all-on -0.0011 -> DROP. Both stay default-off diagnostic switches. Health clean (0 TDR/bugcheck, PERF_GATE +1.18 %).
+- Raw: traversal 5-shape sum MC1 -0.0206, ORDER -0.0242 CI [-0.0335, -0.0138], gain only in 3-5 job shapes; k48 -0.0051; k49 neutral; C-WAR traversal +0.0190 worse. jobsplit3 off 11.304 / 11.313 / 11.300, order all-on 11.274. Launch compile +1582 ms sum.
+- Planning reading (hypothesis): independent-load rounds 12 -> 2 returned 0.024 of the 0.3185 ms traversal gap, half the prediction; serial load rounds are not the main traversal owner. C-WAR line closed.
+- Kit instrument defect: de951f8f group r 0.0143 marks every arm ENVIRONMENT; to fix before the next kit.
+- C-ROW (post-pass: ALU fill moved above consecutive independent loads; k48 gets SM's M form): commit efe2c366980f7d8567429355d329a6760027cc33 on gpu/sched-row; no package, baseline rerun on a complete tree pending.
+- Confirmed offline defect: agx_opt_promote_constants.c sorts with libc qsort and a comparator with ties; MSVC and macOS tie order differ, so 3 kernels compile differently on hardware vs fixture. Ruling: production fix with a total order, own package and kit.
+- Next causal target: C-ROW kit with one combined arm ROW(k48,k49,de951f8f)+ORDER(traversal); traversal listing diff vs the Metal oracle by instruction class.
