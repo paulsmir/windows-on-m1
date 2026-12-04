@@ -96477,3 +96477,8 @@ EXP3092 HARDWARE ACTUAL 2026-12-04T20:05Z (KIT-BAR-a31c66ccc, standing 30.0.3040
 - Stop receipts: "STOP_RECEIPTS GPU_RESET none"; "STOP_WER WER_REPORTS 2 STOPS 0". Dump run not reached (no guest dump dir).
 - End: "END_READBACK PASS bound=30.0.3040.0 [CHECK_INSTALLED bound PASS] [PREV_STATE OK staged=1 version=30.0.3040.0 bound=30.0.3040.0 problem=0] guard=ACCEPT (nothing staged or removed; the standing 3040 stays bound)"; DEFJUDGE OK x4; "HOSTSUITES_SAMPLES 132 nonnone=0"; DISK_END OK; "CHAIN3092_END rc=9".
 - Verdict: inconclusive (kit stop on its barrier gate; no BAR verdict). Standing unchanged. GPU stayed healthy under the partial barrier.
+
+-MMPC DISCRIMINATOR 2026-12-04T19:59:19Z (gap after EXP3092; architect ruling; evidence EXP3092-bar/evidence/mmpc-discriminator/):
+- sigupdate-step-mmpc.sh aceeaa57 + w2-sigupdate-mmpc.ps1 10f65548: pre MoUsoCoreWorker=0; "SIGUPD_BEFORE av=1.463.604.0", "Signature update finished. No updates needed", "SIGUPD_DONE rc=0" (no new release existed: the step checked, nothing downloaded).
+- 20-min read-only watch (tasklist every ~55 s, WU events after): "WATCH_END 20:19:48Z mouso_hits=1 wuev_after=0"; the single sighting "20:04:06Z MOUSO=1" (gone at the next poll), no WindowsUpdateClient event after 19:59Z.
+- Reading: weak discriminator (nothing to download). The 14 h WU dump (guest-uso-store-records-2026-12-04.txt) also weakens the earlier SIGUPD-starts-the-loop hypothesis: the 15:44-16:49Z loop was one MoUsoCoreWorker session with id 31 activity before the 16:30:07Z step; Store id 31 bursts follow each boot within ~1-2 min and "Start Oobe Expedite Work" runs ~15 min after a boot.
