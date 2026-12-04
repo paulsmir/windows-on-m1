@@ -9223,3 +9223,13 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Constant-promotion determinism fix PO1: commit c1c059c62 (gpu/promote-order), package 30.0.3037.0 to be superseded by 3038 with a legacy-comparator switch for in-boot off arms. Tie dependence touched 64/82 kernels; 9 remain (two NIR sorts, separate change PO2).
 - Traversal R3 loop: extra break tests are source control flow (DXIL), not an AGX pass; MT-CF transplant mutation planned to decide whether a break-to-nest pass is worth building.
 - Next causal target: promotion build + kit for C-ROW; then PO1 kit, C4 transplant, MT-CF.
+
+
+## UPDATE 2026-12-04T08:56Z (architect): EXP3085 C-ROW default-on KEEP; promotion boot ordered
+
+- EXP3085 KIT-CROWP (confirmation package 30.0.3039.0, commit a31c66ccc on gpu/sched-row: C-ROW default on, runtime keep rule instrs <= pinned compared after pack, skip when no rewritable row, kill switch APPLE_AGX_SCHED_ROW=0), registered: auto dF -0.2287 CI [-0.2480, -0.2053] -> KEEP; auto1 -0.2109, auto2 -0.2423.
+- Groups: k48 -0.1073 / -0.1072, k49 -0.0081 / -0.0082, traversal neutral (-0.0108 / -0.0166), de951f8f scene-aligned -0.0873 / -0.0958 (printed word INVALID = CI-width cosmetics). jobsplit3 off 11.292 / 11.301 / 11.290, auto 11.085 / 11.075. Armchecks PASS on all 180 compute receipts, thread loss 0. Launch compile +1477 / +1996 ms summed, span about unchanged. PERF_GATE +1.86 %, 0 TDR/bugcheck.
+- Open: which kernels own the extra ~0.08 over EXP3084 rowall (-0.1400), and why de951f8f now gains; asked of the GPU line.
+- Promotion: architect GO for the promotion boot of the standing build 30.0.3040.0 (same commit, diagnostics out, SHA256SUMS 5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374). Gates: PROMOTE_CHECK vs EXP3085 auto receipts, PERF_GATE, FULL GravityMark, DISPLAYED, TOOL_SUITE, 0 faults. Standing stays 30.0.3022.0 until that boot passes.
+- Defender: owner word 2026-12-04 allows pausing automatic signature updates during a series. Bench read-only probe: Defender's own schedule is already off; mid-series definitions arrive through Windows Update, which is outside that word. No pause mechanism under the current word; the manual pre-series update stays.
+- Next causal target: 3040 promotion boot; then PO1 rebased on a31c66ccc, C4 transplant, MT-CF1.
