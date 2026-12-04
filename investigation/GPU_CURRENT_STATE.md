@@ -9253,3 +9253,29 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - R1 at parity while other passes lag 5-44 % -> no common hardware-state cause (inferred). About 0.37 of render's 0.59 is the R5/R7 phase before the 3D stage, which Apple overlaps with the preceding compute (to be sized).
 - Start stall: scored (score = frame count of the 167.1 s window), 3.6-3.7 s on 3040, not grown by C-ROW; owner known since 2026-11-10 (16 KiB GPU pages on a 4 KiB guest, contiguous searches after ~1.5 GiB); no new cause, ~30 points reachable via batched mapping (B1, inferred). Not reopened.
 - Active: GPU line - PO1 kit (3041 on BASE 3040), C4 transplant, MT-CF1, C0 codegen. Reviewer - R5/R7 pre-3D phase and C-ROW on graphics stages (offline fixture first).
+
+
+## UPDATE 2026-12-04T14:47Z (architect): EXP3089 PO1 KEEP, expansion-kernel finding, WU automatic updates off
+
+- EXP3088/3089 (KIT-PO1R, package 30.0.3041.0, gpu/promote-row ba0fc0e11): PO1 (deterministic constant-promotion order) =
+  KEEP by the non-inferiority rule fixed before the run. Pooled fix vs legacy dF +0.0023 ms/frame, CI [-0.0185, 0.0269];
+  compute_exact leg 11.082/11.069/11.083, fix 11.089/11.086. Armchecks PASS on all arms. Receipt changes in the fix arms: the
+  two predicted (53aff18d, 40b40e14) and one uncovered kernel f1d41404 (code 1014 -> 1016, instrs/threads/GPRs equal).
+  Ruling: acceptable; the GPU line owes the cause of the +2; the standing-build promotion reference is the EXP3089 fix-arm
+  receipt set (180). Correction to my own rule wording: "exactly 2 changes" covered only the offline capture.
+  PO1 changes no budget line. Standing stays 30.0.3040.0 until a diagnostics-free PO1 build passes a CROWS-style promotion.
+- Counted ExecuteIndirect expansion kernels (reviewer + GPU line, offline): 7 counted calls per frame (R1 x2, R3 x1, R5 x4),
+  each expanded by a compute kernel folded into the open compute batch (placement inferred: C0 tail, C2, C4). Old prelude
+  measurement 0.195 ms/frame, not re-measured on 3040. Grid = capacity + 1 = 16385 work-items per call, ~150 records used.
+  `APPLE_AGX_D3D12_STREAM_THREADS` bounds the grid; never measured. NEXT KIT = KIT-STHR (off1|t256|off2|t1024|off3, package =
+  standing 3040 if the env string is live there), prediction -0.02..-0.12 ms/frame, KEEP rule unchanged; below threshold =
+  DROP as a lever, grid-follows-count design ruled separately.
+- R5/R7 (reviewer): our R5 TA waits for the preceding compute batch because PF1 expand-ahead folds R5's expansion kernel
+  into C4 (refusal reason 13); Apple starts encoder 16 with compute 15 in 100 % of frames. Placement option (fold into an
+  earlier batch) is being sized; bound <= 0.14 ms/frame, inferred.
+- C4 transplant prediction lowered to <= 0.16 ms (0.25 minus the folded expansion share). Order after STHR: PO1 standing
+  promotion (separate launch), then the C4 gate/package/kit with the MT-CF1 arm.
+- Bench guest: Windows Update automatic updates switched off 14:45:08Z on the owner's word (architect chat) and his
+  confirmation of the mechanism (bench chat 13:25Z): one policy value AU NoAutoUpdate=1, original state AU key absent, restore
+  script kept. Manual Defender signature step stays before each series. Not yet observed: a 2-3 h window with the policy
+  holding back a definition download.
