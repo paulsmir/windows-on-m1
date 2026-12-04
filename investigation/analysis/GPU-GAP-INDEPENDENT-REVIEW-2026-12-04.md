@@ -1929,4 +1929,4 @@ kernels. Size on hardware: unknown, needs the measurement of sec 43.
 
 637 device stores; 309 waits whose only pending operation is a store, in 67 of the 82 kernels (2 to 4 in most,
 26 / 26 / 36 in three). Apple, 201 kernels: 1005 stores, 3 such waits. Waits that collect loads: ours 1080 for
-1264 loads (0.85 per load), Apple 1368 for 2260 loads (0.61 per load).
+1264 loads (0.85 per load), Apple 1369 for 2260 loads (0.61 per load).
