@@ -2466,7 +2466,7 @@ spoil both the probe and the control. The reserve gets its own boot, KIT-STALL-R
 - Validity: high-memory signal set throughout (else the early reclaim drops the cache and launch 2 is void:
   visible as a cache drop in the pool receipt between launches 1 and 2).
 
-## 53. CPU mappings of GPU buffers: our rule, Asahi's "writeback" class, what could be cached (design text, 2026-12-04 20:33Z)
+## 53. CPU mappings of GPU buffers: our rule, Asahi's "writeback" class, what could be cached (design text, 2026-12-04 20:32Z)
 
 Our rule as it stands (R, kernel and user driver source):
 - Every page of the pool is allocated from Windows as write-combined, the kernel's own view of it is
