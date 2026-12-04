@@ -96042,3 +96042,13 @@ EXP3086 ACTUAL 2026-12-04T11:13:33Z (refs EXP3086 HARDWARE BEFORE; KIT-CROWS-a31
 - End: PROMOTE_KEEP - 3040 stays bound on the guest (13/13 files match the package, device OK problem 0, guard ACCEPT on the live 3040 record check). DISK_END ssd=38054 OK; "HOSTSUITES_SAMPLES 188 nonnone=0"; "CHAIN3086_END rc=0" at 11:12:59Z; guest left up on 3040.
 - Bench check after the run (dry run on a copy, not the switch): standing-switch-pkg3040-v3.sh 2cba03b2 found the EXP3086 final line (PROMO_EVIDENCE on promo-verdict.txt, tool output) and wrote accepted 30.0.3040.0 / previous 30.0.3022.0 on the copy. Real STANDING.json unchanged (038ad26d).
 - Verdict (registered): PROMO_VERDICT PASS, all gates PASS, CS NOT_RUN. The STANDING.json switch to 3040 waits for the bench report and the architect's word (then standing-switch-pkg3040-v3.sh --live-guard, std proof boot, CHANGES row).
+
+STANDING PACKAGE SWITCH 3022 -> 3040 APPLIED 2026-12-04T11:14:48Z (refs EXP3084, EXP3085, EXP3086; architect word 11:14Z; owner rule: an improving experiment becomes standing when all gates PASS; standing-switch-pkg3040-v3.sh 2cba03b2, agx_pkg_guard.py 74f21bb4). Verbatim:
+- "11:14:45Z PKGSWITCH_START target=/Volumes/pwdev/public_windows/.local/experiments/STANDING.json mode=--live-guard current_accepted=30.0.3022.0 evidence=EXP3086"
+- "11:14:45Z BACKUP /Volumes/pwdev/public_windows/.local/experiments/STANDING.json.pre-pkg3040-20261204T111445Z.bak"
+- "PKGSWITCH_WRITTEN accepted_gpu_package=30.0.3040.0 previous=30.0.3022.0 valid_on_pairs=[23e826a5+170a91b4]"
+- "11:14:45Z BACKUP_LASTKNOWN /Volumes/pwdev/public_windows/.local/experiments/AGX-LAST-KNOWN.json.pre-pkg3040-20261204T111445Z.bak"
+- "11:14:48Z GUARD AGX_GUARD ACCEPT mode=standing phase=pre source=live package-30.0.3040.0-matches-record"
+- STANDING.json sha256 038ad26d -> 361d9b358fe041ac03c2ab94571f3ae31b7766107dbce8a50da23c8382ac2f63. accepted_gpu_package 30.0.3040.0 (AGX-CROWS-a31c66ccc-signed, SHA256SUMS 5e61c0b0), valid_on_pairs [23e826a5+170a91b4] (architect ruling: the validated pair only; recovery on 9bddd9aa uses the 3022 record), switches unchanged from 3022 (architect ruling: C-ROW is a UMD compile change). previous_accepted_gpu_package = 30.0.3022.0 (recovery package); 2883 moved to older_previous.
+- The guest binds 3040 since EXP3086 (PROMOTE_KEEP, 13/13 readback). The standing status needs the EXP3087 std proof boot; on its FAIL both .pre-pkg3040 backups are restored and 3022 is restaged.
+- Later kits are built against BASE 3040 (every current kit pins 3022).
