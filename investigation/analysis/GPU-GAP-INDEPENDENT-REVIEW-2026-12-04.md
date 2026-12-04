@@ -581,7 +581,7 @@ Design text.
 - Apple's pass configuration for encoders 16 and 17, and what encoder 17 is.
 - Fragment shaders e22a5191 (R5) and 42322fdf (R7): still not captured.
 
-## 16. Expansion-kernel cost model (Task B) and C0 per-kernel attribution (Task A), 2026-12-04 15:00-15:20Z
+## 16. Expansion-kernel cost model (Task B) and C0 per-kernel attribution (Task A), 2026-12-04, between 14:54:43Z and 15:01:41Z (date -u)
 
 ### 16.1 Expansion kernel: model and the prediction registered before KIT-STHR
 
@@ -596,7 +596,7 @@ Design text.
   ceiling of any saving. Whole-GPU throughput from C4 is about 1.5e6 thread-instructions per microsecond (M,
   3180e6 static thread-instructions in 2.105 ms), so neither the 16235 idle items nor ~150 records explain 20
   microseconds per call. L or g carries it; the source cannot say which.
-- Prediction sent to the architect at 15:00Z: saving central 0.02 ms per frame, range 0.005..0.06, hard bound 0.16;
+- Prediction sent to the architect inside that window, before the kit ran: saving central 0.02 ms per frame, range 0.005..0.06, hard bound 0.16;
   t256 = t1024 within noise; split C4 4/7, C0 2/7, C2 1/7; C6 and renders unchanged. The line's range is
   0.02..0.12. If the saving is below 0.02 the cost is the launch, and the lever is fewer launches (seven -> three).
 - NOT VERIFIED: records per call and the capacity in use (no receipt carries the feedback words).
