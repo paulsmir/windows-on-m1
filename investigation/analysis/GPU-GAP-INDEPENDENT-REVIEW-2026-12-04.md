@@ -2371,3 +2371,97 @@ The line's list of the six closed variants matches the table of sec 49. Three po
   and a backlogged item to make it one call per run. That supports candidate (ii) there (8100 pages, two calls
   each) as a real possibility next to the slab candidate. The paging-fence item (move the wait to first
   submit) was never started; its bound on record is about +0.3 % of the score.
+
+## 52. Start-stall patches P1-P4 and KIT-STALL (2026-12-04 20:31Z)
+
+Branch `claude/gpu-gap-stall`, on 63c93bcff, four commits, one file of patches:
+`patches/STALL-P1-P4a-on-63c93bcff.patch`. None changes behaviour at defaults. Not compiled with MSVC (none
+here): the code keeps to constructs the same files already use; the builder gate is the first compile.
+
+| patch | commit | switch | files |
+|---|---|---|---|
+| P1 probe v2 | d7c9999b7 | existing `Wom1PoolAllocProbe`=1 | render_pool_demand.h, render_pool_probe.h/.c, pool_windows.c, receipts.c (comment), agx_pool_alloc_probe.py, tests |
+| P3 retention | 996968480 | `Wom1PoolCacheSlabs`, `Wom1PoolCacheHoldMs` | pool_windows.c, pool_headroom_test.c, test |
+| P2 boot reserve | 0fced2703 | `Wom1PoolReserveSlabs`, `Wom1PoolReserveDelayS` | pool_windows.c, pool_headroom_test.c (stub), test |
+| P4a upload timing | 6b838fa06 | none (trace receipt) | agx_d3d12_windows.cpp, test |
+
+P1 - relaxed-contiguity probe.
+- What: the existing one-shot allocation probe gets two arms that ask Windows for no chunks (no contiguity flag;
+  "prefer contiguous" again) and, for EVERY arm, two new numbers per MDL: complete aligned groups of four frames
+  (16 KiB) and of sixteen (64 KiB) found in any order. Receipt version 2, 14 arms x 11 fields, 1296 bytes.
+  The decoder prints `POOL_PROBE_YIELD` lines with yield and ms per MiB.
+- Context: as the old probe - called from the slab constructor with the pool fast mutex held (APC level) at the
+  first slab that fell to the chunked path; the allocator and the free call are legal there (they allow
+  dispatch level). The new work is a heap sort of 512 numbers per MDL in the probe's own heap buffer: no
+  allocation, no recursion, nothing mapped. The probe now makes 112 allocations of 2 MiB under the lock, about
+  a second, once, only in a boot armed for it.
+- Failure paths: a refused or short MDL counts in Calls and the times only; the receipt is still written.
+- Pure logic and its test: `AdmissionPoolSortFrames` / `AdmissionPoolCountGroups`, host test RED (link error)
+  then GREEN: groups found in scattered order; a 2 MiB run listed backwards gives 128 / 32 where the in-order
+  test gives none; one missing frame loses exactly its 16 KiB and its 64 KiB group; bad input gives 0.
+- Feeds: option (c). Rule as fixed: 16 KiB yield >= 0.8 at <= 0.5 ms per MiB -> build; < 0.5 -> closed.
+
+P3 - retention as registry values.
+- What: empty slabs kept (default 64, 1..4096) and how long an unused cache is held (default 2000 ms, up to
+  600 s). Read once at pool start (passive level). The idle drop and the spare limit use the two values.
+- Unchanged: the early reclaim when the high-memory signal clears and every low-memory rule, so a held cache
+  still goes under pressure.
+- Test: source test (defaults are today's constants, clamps, the values are the ones used); the existing pool
+  harness gained a case - with a five times longer hold the idle cache survives the old delay and is dropped at
+  the new one. 13 pool tests OK.
+- Feeds: option (d), the model check: second launch inside the hold, frame 2 allocation at most 0.25 s, and
+  the scene call falls with it if it is slab-bound.
+
+P2 - boot reserve.
+- What: once per boot, `ReserveDelayS` (default 30) after pool start, take up to `ReserveSlabs` (default 0 =
+  off, at most 2048) slabs with the FIRST slab attempt only: ready large pages, about 25 us each, never the
+  chunked search, never large-page construction. They join the cache as empty spares.
+- Context: the pool's existing periodic work item (passive level, delayed work queue). Windows is called
+  without the pool lock, as the prefill does; the lock is taken only to decide once, to adopt and to account.
+  The item is inside the work-pending count, so pool stop drains it.
+- Failure paths: a refused page ends the reserve; so do the low-memory signal, pool stop and a full cache.
+  Nothing is an error. Adoption obeys the spare limit, so the reserve needs P3's cache size at least as large;
+  the cache ages from the end of the reserve, so P3's hold must cover the time until the launch.
+- Receipt: no new fields. In the existing pool receipt: slabs adopted (the prefill counter, otherwise 0 with
+  the prefill off), time (prefill time), and one more fast miss if a ready large page was refused.
+  The refill question is answered by the same receipt's fast / chunked slab counters over the next launch.
+- Test: source test (off by default, one attempt, Windows call outside the lock, low-memory and stop checks,
+  cache ageing reset); the production slab still makes both attempts.
+- Not verified: that the periodic work item runs in an idle boot before any pool activity. It is armed on
+  pool unlock; the desktop compositor's allocations should arm it. The kit reads the adopted count BEFORE
+  launch 1; zero there means the trigger did not fire and the arm is void.
+- Feeds: option (a). Prediction if Windows refills its ready pages: chunked slabs of launch 1 from about 690
+  to under 100, frame 2 allocation 1.4 -> at most 0.3 s.
+
+P4a - upload step timing (user driver).
+- What: `measure-d3d12-level-upload-time {size, KiB, us copy-out, us re-arrangement, us ring copy}` for levels
+  of at least 256 KiB, next to the existing row. Four counter reads per level. The drain of a full ring lies
+  between two timing points and is in none of the three.
+- Feeds: sec 50. Prediction: copy-out is at least 70 % of the 4.3 ms per 1 MiB level.
+
+P4b - the scene call's two owners: NO new code. A per-call split needs two more numbers in the per-process
+receipt (its tile-buffer tail is four full words), i.e. a layout change with a test shim and decoders I cannot
+see from here; I do not make that blind. The kit separates the owners with what exists: scene call time (user
+receipt), blocks grown (per-process receipt), pool slab counters and lease zeroing (pool receipt), mapped pages
+(private statistics), each read before and after a launch - and launch 2 runs with no slow-path slab at all.
+
+KIT-STALL - one boot, three GravityMark launches, traced build.
+Registry for the boot: `Wom1PoolAllocProbe`=1, `Wom1PoolCacheSlabs`=1600, `Wom1PoolCacheHoldMs`=300000.
+(`Wom1PoolReserveSlabs` stays 0 in this kit: a reserve taken at boot would change what launch 1 finds and
+spoil both the probe and the control. The reserve gets its own boot, KIT-STALL-R, same reads, with
+`Wom1PoolReserveSlabs`=650.)
+- Before launch 1: pool receipt (slabs held, adopted, fast misses, chunked), probe value absent.
+- Launch 1 = control and P1: cold pool. Reads: frame times (frames 2, 3); per frame-2 window from the trace:
+  buffer allocation and binding sums, paging waits, scene call, upload-time rows; after exit: pool receipt,
+  the probe receipt decoded (`POOL_PROBE_YIELD` for arms 12, 13, 9), per-process receipt.
+  Caveat to state in the BEFORE: the probe fires at the first chunked slab of launch 1 and holds the pool lock
+  for about a second; that second lands in launch 1's load phase (first chunked slab comes at about 1.5 GiB,
+  before the benchmark starts), not in frame 2 - check that the probe's trigger count is below the stall's.
+- Launch 2 = retention, started within 300 s of launch 1's exit. Same reads. Predictions: no chunked slab in
+  the launch; frame 2 allocation at most 0.25 s (KEEP at <= 0.4 s and frame 2 at least 1.0 s shorter than
+  launch 1; DROP above 0.8 s); scene call: falls below 0.1 s if slab-bound, stays near 0.4 s if it is the
+  page updates.
+- Wait until the hold has expired (pool receipt shows the cache dropped), then launch 3 = second control.
+  Frame 2 within the control band of launch 1.
+- Validity: high-memory signal set throughout (else the early reclaim drops the cache and launch 2 is void:
+  visible as a cache drop in the pool receipt between launches 1 and 2).

@@ -1,0 +1,1013 @@
+From d7c9999b79370316adf7d78c6e1580421bbfc116 Mon Sep 17 00:00:00 2001
+From: pavel <11007180+paulsmir@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:25:23 +0100
+Subject: [PATCH 1/4] P1 pool probe v2: unchunked arms and any-order 16 KiB /
+ 64 KiB group yield per MDL (receipt only, Wom1PoolAllocProbe=1)
+
+---
+ .../include/render_pool_demand.h              | 22 +++++--
+ .../include/render_pool_probe.h               | 14 ++++
+ .../render-admission/src/pool_windows.c       | 19 +++++-
+ .../apple-agx/render-admission/src/receipts.c |  2 +-
+ .../render-admission/src/render_pool_probe.c  | 66 +++++++++++++++++++
+ .../tests/render_pool_probe_test.c            | 46 +++++++++++++
+ tests/test_apple_agx_render_pool_probe.py     | 28 ++++++++
+ tools/agx_pool_alloc_probe.py                 | 28 +++++---
+ 8 files changed, 209 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/apple-agx/render-admission/include/render_pool_demand.h b/drivers/apple-agx/render-admission/include/render_pool_demand.h
+index 1b211bda0..fb54e0067 100644
+--- a/drivers/apple-agx/render-admission/include/render_pool_demand.h
++++ b/drivers/apple-agx/render-admission/include/render_pool_demand.h
+@@ -205,13 +205,17 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
+  *   3 A2 MmWriteCombined 64 KiB CHUNKS     9 D1 MmWriteCombined      0 PREFER
+  *   4 B3 MmCached        64 KiB CHUNKS    10 B6 MmCached        64 KiB CHUNKS
+  *   5 C1 MmWriteCombined 256 KiB CHUNKS   11 A3 MmWriteCombined 64 KiB CHUNKS
++ * Version 2 (P1, start stall, relaxed contiguity) appends two arms that ask
++ * for no chunks at all, and two fields for every arm:
++ *  12 E1 MmWriteCombined      0 MM_ALLOCATE_FULLY_REQUIRED (no contiguity flag)
++ *  13 D2 MmWriteCombined      0 PREFER (arm 9 again, at the end)
+  * Layout: all unsigned long long, in this order:
+- *   Version (1), Arms (12), PerArm (8), FieldsPerArm (9),
++ *   Version (2), Arms (14), PerArm (8), FieldsPerArm (11),
+  *   TriggerSlabAllocCalls, TriggerSlabFastMisses, TriggerSlabChunked (the
+  *     pool's SlabAllocCalls/SlabFastMisses/SlabChunked at the trigger, the
+  *     triggering slab included),
+  *   ProbeUs (wall time of the whole probe, microseconds),
+- *   Arm[12][9], per arm in this field order:
++ *   Arm[14][11], per arm in this field order:
+  *     0 Calls       MmAllocatePagesForMdlEx calls (PerArm).
+  *     1 Ok          calls that returned an MDL of exactly 2 MiB.
+  *     2 SumUs       total time of the calls, failed ones included (us).
+@@ -226,13 +230,19 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
+  *                   of every Ok MDL) that also were first frames of the
+  *                   previous arm's granules; 0 for arm 0.
+  *     8 FreeUs      total time of the arm's MmFreePagesFromMdl calls (us).
++ *     9 Quads16     over the Ok MDLs: complete 16 KiB-aligned groups of four
++ *                   frames found in the MDL in ANY order (the frame list is
++ *                   sorted first); 128 per MDL at most. What one GPU page
++ *                   needs.
++ *    10 Groups64    the same for 64 KiB-aligned groups of 16 frames; 32 per
++ *                   MDL at most. Field 5 is this test in list order.
+  * A NULL MDL counts only in Calls and the time fields; a short MDL is held
+  * with the others, freed with them (its free counts in FreeUs), and is not
+  * inspected. */
+-#define ADMISSION_POOL_ALLOC_PROBE_VERSION 1u
+-#define ADMISSION_POOL_ALLOC_PROBE_ARMS 12u
++#define ADMISSION_POOL_ALLOC_PROBE_VERSION 2u
++#define ADMISSION_POOL_ALLOC_PROBE_ARMS 14u
+ #define ADMISSION_POOL_ALLOC_PROBE_PER_ARM 8u
+-#define ADMISSION_POOL_ALLOC_PROBE_FIELDS 9u
++#define ADMISSION_POOL_ALLOC_PROBE_FIELDS 11u
+ #define ADMISSION_POOL_ALLOC_PROBE_CALLS 0u
+ #define ADMISSION_POOL_ALLOC_PROBE_OK 1u
+ #define ADMISSION_POOL_ALLOC_PROBE_SUM_US 2u
+@@ -242,6 +252,8 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
+ #define ADMISSION_POOL_ALLOC_PROBE_CONTIG_2M 6u
+ #define ADMISSION_POOL_ALLOC_PROBE_REUSED 7u
+ #define ADMISSION_POOL_ALLOC_PROBE_FREE_US 8u
++#define ADMISSION_POOL_ALLOC_PROBE_QUADS16 9u
++#define ADMISSION_POOL_ALLOC_PROBE_GROUPS64 10u
+ typedef struct _ADMISSION_POOL_ALLOC_PROBE_RECEIPT {
+   unsigned long long Version, Arms, PerArm, FieldsPerArm;
+   unsigned long long TriggerSlabAllocCalls, TriggerSlabFastMisses;
+diff --git a/drivers/apple-agx/render-admission/include/render_pool_probe.h b/drivers/apple-agx/render-admission/include/render_pool_probe.h
+index 6c0b742c4..4c9afa919 100644
+--- a/drivers/apple-agx/render-admission/include/render_pool_probe.h
++++ b/drivers/apple-agx/render-admission/include/render_pool_probe.h
+@@ -51,4 +51,18 @@ void AdmissionPoolAnalyzeFrames(const unsigned long long *Frames,
+                                 unsigned long long FrameCount,
+                                 ADMISSION_POOL_ATTEMPT *Attempt);
+ 
++/* P1 (start stall, relaxed contiguity): the GPU page needs four 4 KiB frames
++ * that are adjacent and 16 KiB aligned; the order in which Windows lists them
++ * does not matter. AdmissionPoolSortFrames sorts a frame array ascending in
++ * place (heap sort: no recursion, no allocation). AdmissionPoolCountGroups
++ * counts, in a SORTED array, the complete aligned groups of GroupFrames
++ * frames (a power of two): every k with all of [k * GroupFrames,
++ * (k + 1) * GroupFrames) present. A frame listed twice counts once.
++ * 0 for a null array or a GroupFrames that is not a power of two. */
++void AdmissionPoolSortFrames(unsigned long long *Frames,
++                             unsigned long long FrameCount);
++unsigned long long AdmissionPoolCountGroups(const unsigned long long *Sorted,
++                                            unsigned long long FrameCount,
++                                            unsigned long long GroupFrames);
++
+ #endif
+diff --git a/drivers/apple-agx/render-admission/src/pool_windows.c b/drivers/apple-agx/render-admission/src/pool_windows.c
+index bcd69e91b..1bf67a597 100644
+--- a/drivers/apple-agx/render-admission/src/pool_windows.c
++++ b/drivers/apple-agx/render-admission/src/pool_windows.c
+@@ -463,19 +463,25 @@ static const ADMISSION_POOL_PROBE_ARM
+    MM_ALLOCATE_PREFER_CONTIGUOUS | MM_ALLOCATE_FULLY_REQUIRED}, /* 9 D1 */
+   {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 10 B6 */
+   {MmWriteCombined, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},  /* 11 A3 */
++  /* P1 (version 2): no chunk request. E1 carries no contiguity flag at all. */
++  {MmWriteCombined, 0u, MM_ALLOCATE_FULLY_REQUIRED},         /* 12 E1 */
++  {MmWriteCombined, 0u,
++   MM_ALLOCATE_PREFER_CONTIGUOUS | MM_ALLOCATE_FULLY_REQUIRED}, /* 13 D2 */
+ };
+ /* Working memory, too large for the kernel stack (2 x 2 KiB of frames plus
+- * the 928-byte receipt). */
++ * the 1296-byte receipt and one sorted frame list). */
+ typedef struct _ADMISSION_POOL_PROBE_WORK {
+   ADMISSION_POOL_ALLOC_PROBE_RECEIPT Receipt;
+   PMDL Mdl[ADMISSION_POOL_ALLOC_PROBE_PER_ARM];
+   PFN_NUMBER Previous[ADMISSION_POOL_PROBE_GRANULES];
+   PFN_NUMBER Current[ADMISSION_POOL_PROBE_GRANULES];
++  /* P1: one MDL's frames, sorted, for the any-order group counts. */
++  unsigned long long Sorted[ADMISSION_POOL_SLAB_BYTES / PAGE_SIZE];
+ } ADMISSION_POOL_PROBE_WORK;
+ 
+ /* Called from AdmissionPoolNewSlab with the pool fast mutex held (APC_LEVEL;
+  * MmAllocatePagesForMdlEx and MmFreePagesFromMdl allow DISPATCH_LEVEL).
+- * Holding the pool lock for the whole probe (96 allocations of 2 MiB, about
++ * Holding the pool lock for the whole probe (112 allocations of 2 MiB, about
+  * one second under load) stalls every pool user once per boot; that is
+  * accepted for the Wom1PoolAllocProbe=1 diagnostic boot only. */
+ static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *Pool) {
+@@ -538,6 +544,15 @@ static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *Pool) {
+           if (frames[g * pages + p] != first + p) granule = FALSE;
+         if (granule) ++out[ADMISSION_POOL_ALLOC_PROBE_GRANULES_OK];
+       }
++      /* P1: the same MDL judged as a set. Pure arithmetic on a copy of the
++       * frame list (render_pool_probe.c); nothing is mapped or kept. */
++      for (p = 0ULL; p < slabPages; ++p)
++        work->Sorted[p] = (unsigned long long)frames[p];
++      AdmissionPoolSortFrames(work->Sorted, slabPages);
++      out[ADMISSION_POOL_ALLOC_PROBE_QUADS16] += AdmissionPoolCountGroups(
++          work->Sorted, slabPages, ADMISSION_POOL_UAT_PAGE / PAGE_SIZE);
++      out[ADMISSION_POOL_ALLOC_PROBE_GROUPS64] += AdmissionPoolCountGroups(
++          work->Sorted, slabPages, pages);
+     }
+     for (i = 0u; i < current; ++i)
+       for (j = 0u; j < previous; ++j)
+diff --git a/drivers/apple-agx/render-admission/src/receipts.c b/drivers/apple-agx/render-admission/src/receipts.c
+index 6d2fcd970..e691d2d33 100644
+--- a/drivers/apple-agx/render-admission/src/receipts.c
++++ b/drivers/apple-agx/render-admission/src/receipts.c
+@@ -2215,7 +2215,7 @@ typedef struct _ADMISSION_PAGING_RECEIPTS {
+   /* Only the serial worker writes this snapshot. Keep the 3912-byte buffer
+    * off the kernel stack; publishers touch LiveWait under Lock only. */
+   ADMISSION_G3_LIVE_WAIT_RECEIPT LiveWaitSnapshot;
+-  /* POOL-PROBE Wom1PoolAllocProbe (928 bytes): staged copy, and the
++  /* POOL-PROBE Wom1PoolAllocProbe (1296 bytes since version 2): staged copy, and the
+    * worker's snapshot kept off its stack like LiveWaitSnapshot. */
+   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbe;
+   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbeSnapshot;
+diff --git a/drivers/apple-agx/render-admission/src/render_pool_probe.c b/drivers/apple-agx/render-admission/src/render_pool_probe.c
+index 1599e5a81..606d8e906 100644
+--- a/drivers/apple-agx/render-admission/src/render_pool_probe.c
++++ b/drivers/apple-agx/render-admission/src/render_pool_probe.c
+@@ -39,3 +39,69 @@ void AdmissionPoolAnalyzeFrames(const unsigned long long *Frames,
+     }
+   }
+ }
++
++/* P1: heap sort, ascending, in place. */
++void AdmissionPoolSortFrames(unsigned long long *Frames,
++                             unsigned long long FrameCount) {
++  unsigned long long start, end;
++  if (Frames == (void *)0 || FrameCount < 2ULL) return;
++  for (start = FrameCount / 2ULL; start-- > 0ULL;) {
++    unsigned long long root = start;
++    for (;;) {
++      unsigned long long child = root * 2ULL + 1ULL, swap = root, value;
++      if (child >= FrameCount) break;
++      if (Frames[swap] < Frames[child]) swap = child;
++      if (child + 1ULL < FrameCount && Frames[swap] < Frames[child + 1ULL])
++        swap = child + 1ULL;
++      if (swap == root) break;
++      value = Frames[root];
++      Frames[root] = Frames[swap];
++      Frames[swap] = value;
++      root = swap;
++    }
++  }
++  for (end = FrameCount - 1ULL; end > 0ULL; --end) {
++    unsigned long long root = 0ULL, value = Frames[0];
++    Frames[0] = Frames[end];
++    Frames[end] = value;
++    for (;;) {
++      unsigned long long child = root * 2ULL + 1ULL, swap = root;
++      if (child >= end) break;
++      if (Frames[swap] < Frames[child]) swap = child;
++      if (child + 1ULL < end && Frames[swap] < Frames[child + 1ULL])
++        swap = child + 1ULL;
++      if (swap == root) break;
++      value = Frames[root];
++      Frames[root] = Frames[swap];
++      Frames[swap] = value;
++      root = swap;
++    }
++  }
++}
++
++unsigned long long AdmissionPoolCountGroups(const unsigned long long *Sorted,
++                                            unsigned long long FrameCount,
++                                            unsigned long long GroupFrames) {
++  unsigned long long index = 0ULL, groups = 0ULL;
++  if (Sorted == (void *)0 || GroupFrames == 0ULL ||
++      (GroupFrames & (GroupFrames - 1ULL)) != 0ULL)
++    return 0ULL;
++  while (index < FrameCount) {
++    const unsigned long long first = Sorted[index];
++    unsigned long long run = 1ULL, next = index + 1ULL;
++    /* An aligned frame followed by its GroupFrames - 1 successors; a frame
++     * listed twice is passed over. */
++    if ((first & (GroupFrames - 1ULL)) != 0ULL) {
++      ++index;
++      continue;
++    }
++    while (run < GroupFrames && next < FrameCount) {
++      if (Sorted[next] == first + run) ++run;
++      else if (Sorted[next] != first + run - 1ULL) break;
++      ++next;
++    }
++    if (run == GroupFrames) ++groups;
++    index = next;
++  }
++  return groups;
++}
+diff --git a/drivers/apple-agx/render-admission/tests/render_pool_probe_test.c b/drivers/apple-agx/render-admission/tests/render_pool_probe_test.c
+index 764fd1a3c..41028f08c 100644
+--- a/drivers/apple-agx/render-admission/tests/render_pool_probe_test.c
++++ b/drivers/apple-agx/render-admission/tests/render_pool_probe_test.c
+@@ -34,7 +34,53 @@ static void test_empty_keeps_request(void) {
+   assert(a.ObtainedBytes == 0ULL && a.Runs == 0u && a.Misaligned == 0u);
+ }
+ 
++/* P1: groups are found whatever the list order; a group needs all its
++ * frames and an aligned base. */
++static void test_groups_in_any_order(void) {
++  /* 0x100..0x103 scattered (one 16 KiB group), 0x205..0x208 adjacent but not
++   * aligned (no group), 0x300..0x302 aligned but short (no group). */
++  unsigned long long frames[] = {0x103ULL, 0x207ULL, 0x100ULL, 0x302ULL,
++                                 0x205ULL, 0x102ULL, 0x300ULL, 0x208ULL,
++                                 0x101ULL, 0x206ULL, 0x301ULL};
++  unsigned long long i;
++  AdmissionPoolSortFrames(frames, 11);
++  for (i = 1; i < 11; ++i) assert(frames[i - 1] < frames[i]);
++  assert(AdmissionPoolCountGroups(frames, 11, 4) == 1ULL);
++  assert(AdmissionPoolCountGroups(frames, 11, 16) == 0ULL);
++}
++
++static void test_groups_descending_slab(void) {
++  /* 512 frames of one aligned 2 MiB run listed backwards: the in-order test
++   * of the old probe finds nothing, the set test finds all of it. */
++  unsigned long long frames[512], i;
++  for (i = 0; i < 512; ++i) frames[i] = 0x80000ULL + 511ULL - i;
++  AdmissionPoolSortFrames(frames, 512);
++  assert(frames[0] == 0x80000ULL && frames[511] == 0x801ffULL);
++  assert(AdmissionPoolCountGroups(frames, 512, 4) == 128ULL);
++  assert(AdmissionPoolCountGroups(frames, 512, 16) == 32ULL);
++  /* one frame missing: its 16 KiB group and its 64 KiB group are lost */
++  frames[37] = 0x90000ULL;
++  AdmissionPoolSortFrames(frames, 512);
++  assert(AdmissionPoolCountGroups(frames, 512, 4) == 127ULL);
++  assert(AdmissionPoolCountGroups(frames, 512, 16) == 31ULL);
++}
++
++static void test_groups_reject_bad_input(void) {
++  unsigned long long frames[] = {0x100ULL, 0x100ULL, 0x101ULL, 0x102ULL, 0x103ULL};
++  AdmissionPoolSortFrames((void *)0, 5);
++  AdmissionPoolSortFrames(frames, 5);
++  assert(AdmissionPoolCountGroups(frames, 5, 4) == 1ULL); /* a duplicate counts once */
++  assert(AdmissionPoolCountGroups(frames + 1, 4, 4) == 1ULL);
++  assert(AdmissionPoolCountGroups(frames + 1, 4, 3) == 0ULL);
++  assert(AdmissionPoolCountGroups(frames + 1, 4, 0) == 0ULL);
++  assert(AdmissionPoolCountGroups((void *)0, 4, 4) == 0ULL);
++  assert(AdmissionPoolCountGroups(frames + 1, 3, 4) == 0ULL);
++}
++
+ int main(void) {
++  test_groups_in_any_order();
++  test_groups_descending_slab();
++  test_groups_reject_bad_input();
+   test_one_aligned_run();
+   test_runs_split_and_alignment();
+   test_empty_keeps_request();
+diff --git a/tests/test_apple_agx_render_pool_probe.py b/tests/test_apple_agx_render_pool_probe.py
+index bf3664b32..1f2d1af6e 100644
+--- a/tests/test_apple_agx_render_pool_probe.py
++++ b/tests/test_apple_agx_render_pool_probe.py
+@@ -23,6 +23,34 @@ class RenderPoolProbeTest(unittest.TestCase):
+             ], check=True)
+             subprocess.run([str(binary)], check=True, timeout=10)
+ 
++    def test_alloc_probe_v2_judges_every_mdl_as_a_set(self):
++        """P1 (start stall, relaxed contiguity): the allocation probe has two arms that ask Windows for no chunks and
++        counts, for every arm, the complete aligned 16 KiB and 64 KiB groups of an MDL in any order. This fails if
++        the receipt layout, the arms or the counting call are changed without the decoder."""
++        header = (RENDER / "include" / "render_pool_demand.h").read_text()
++        pool = (RENDER / "src" / "pool_windows.c").read_text()
++        tool = (ROOT / "tools" / "agx_pool_alloc_probe.py").read_text()
++        for line in ("#define ADMISSION_POOL_ALLOC_PROBE_VERSION 2u", "#define ADMISSION_POOL_ALLOC_PROBE_ARMS 14u",
++                     "#define ADMISSION_POOL_ALLOC_PROBE_FIELDS 11u", "#define ADMISSION_POOL_ALLOC_PROBE_QUADS16 9u",
++                     "#define ADMISSION_POOL_ALLOC_PROBE_GROUPS64 10u"):
++            self.assertIn(line, header)
++        self.assertIn("{MmWriteCombined, 0u, MM_ALLOCATE_FULLY_REQUIRED},         /* 12 E1 */", pool)
++        self.assertEqual(pool.count("AdmissionPoolCountGroups("), 2)
++        self.assertIn("work->Sorted, slabPages, ADMISSION_POOL_UAT_PAGE / PAGE_SIZE);", pool)
++        self.assertIn('"E1 wc no flag", "D2 wc prefer")', tool)
++        self.assertIn('"Contig2M", "Reused", "FreeUs", "Quads16", "Groups64")', tool)
++        # the decoder reads a version 2 blob and prints the yield of the unchunked arms
++        import struct
++        words = [2, 14, 8, 11, 100, 50, 1, 123456] + [0] * (14 * 11)
++        words[8 + 12 * 11 + 0] = 8; words[8 + 12 * 11 + 1] = 8; words[8 + 12 * 11 + 2] = 4096
++        words[8 + 12 * 11 + 9] = 512; words[8 + 12 * 11 + 10] = 64
++        with tempfile.TemporaryDirectory() as tmp:
++            blob = Path(tmp) / "probe.bin"
++            blob.write_bytes(struct.pack("<%dQ" % len(words), *words))
++            out = subprocess.run(["python3", str(ROOT / "tools" / "agx_pool_alloc_probe.py"), str(blob)],
++                                 check=True, capture_output=True, text=True).stdout
++        self.assertIn("POOL_PROBE_YIELD arm=12 E1_wc_no_flag ok=8 yield16=0.500 yield64=0.250 ms_per_mib=0.256", out)
++
+     def test_render_project_compiles_the_probe(self):
+         project = (RENDER / "AppleAgxRenderAdmission.vcxproj").read_text()
+         self.assertIn(r"src\render_pool_probe.c", project)
+diff --git a/tools/agx_pool_alloc_probe.py b/tools/agx_pool_alloc_probe.py
+index 96c458f9c..3e2a1825d 100644
+--- a/tools/agx_pool_alloc_probe.py
++++ b/tools/agx_pool_alloc_probe.py
+@@ -19,9 +19,10 @@ import sys
+ NAME = "Wom1PoolAllocProbe"
+ ARMS = ("B1 cached 64K", "B2 cached 64K", "A1 wc 64K", "A2 wc 64K",
+         "B3 cached 64K", "C1 wc 256K", "B4 cached 64K", "C2 wc 1M",
+-        "B5 cached 64K", "D1 wc prefer", "B6 cached 64K", "A3 wc 64K")
++        "B5 cached 64K", "D1 wc prefer", "B6 cached 64K", "A3 wc 64K",
++        "E1 wc no flag", "D2 wc prefer")
+ FIELDS = ("Calls", "Ok", "SumUs", "MinUs", "MaxUs", "GranulesOk",
+-          "Contig2M", "Reused", "FreeUs")
++          "Contig2M", "Reused", "FreeUs", "Quads16", "Groups64")
+ 
+ 
+ def load(path):
+@@ -37,10 +38,10 @@ def load(path):
+ 
+ def decode(blob):
+     if len(blob) != 8 * (8 + len(ARMS) * len(FIELDS)):
+-        raise SystemExit("unexpected size %d (v1 is 928 bytes)" % len(blob))
++        raise SystemExit("unexpected size %d (v2 is %d bytes)" % (len(blob), 8 * (8 + len(ARMS) * len(FIELDS))))
+     words = struct.unpack("<%dQ" % (len(blob) // 8), blob)
+     version, arms, per_arm, fields = words[:4]
+-    if (version, arms, per_arm, fields) != (1, len(ARMS), 8, len(FIELDS)):
++    if (version, arms, per_arm, fields) != (2, len(ARMS), 8, len(FIELDS)):
+         raise SystemExit("unexpected header %r" % (words[:4],))
+     head = dict(zip(("TriggerSlabAllocCalls", "TriggerSlabFastMisses",
+                      "TriggerSlabChunked", "ProbeUs"), words[4:8]))
+@@ -62,18 +63,29 @@ def main(argv):
+         raise SystemExit("usage: agx_pool_alloc_probe.py <Wom1PoolAllocProbe.bin | kmd-receipts-<tag>.txt>")
+     head, rows = decode(load(argv[1]))
+     print("POOL_PROBE " + " ".join("%s=%d" % kv for kv in head.items()))
+-    print("%-2s %-14s %5s %3s %9s %8s %8s %8s %6s %5s %6s %8s" % (
++    print("%-2s %-14s %5s %3s %9s %8s %8s %8s %6s %5s %6s %8s %7s %8s" % (
+         "#", "arm", "calls", "ok", "mean_us", "min_us", "max_us", "sum_us",
+-        "gran", "c2m", "reuse", "free_us"))
++        "gran", "c2m", "reuse", "free_us", "quads16", "groups64"))
+     for i, (name, r) in enumerate(zip(ARMS, rows)):
+-        print("%-2d %-14s %5d %3d %9.1f %8d %8d %8d %6d %5d %6d %8d" % (
++        print("%-2d %-14s %5d %3d %9.1f %8d %8d %8d %6d %5d %6d %8d %7d %8d" % (
+             i, name, r["Calls"], r["Ok"], mean(r), r["MinUs"], r["MaxUs"],
+-            r["SumUs"], r["GranulesOk"], r["Contig2M"], r["Reused"], r["FreeUs"]))
++            r["SumUs"], r["GranulesOk"], r["Contig2M"], r["Reused"], r["FreeUs"],
++            r["Quads16"], r["Groups64"]))
+     b = (mean(rows[0]) + mean(rows[1])) / 2.0
+     a1, a2, c1, c2, d1, a3 = (mean(rows[i]) for i in (2, 3, 5, 7, 9, 11))
+     print("POOL_PROBE_RATIOS b_us=%.1f a1/b=%s a2/a1=%s c1/a1=%s c2/a1=%s d1/a1=%s a3/a1=%s a2_reused=%d/256" % (
+         b, ratio(a1, b), ratio(a2, a1), ratio(c1, a1), ratio(c2, a1),
+         ratio(d1, a1), ratio(a3, a1), rows[3]["Reused"]))
++    # P1 (start stall, relaxed contiguity): yield of the arms that ask for no
++    # chunks, as a share of the pages obtained, and their price per MiB.
++    for i in (12, 13, 9):
++        r = rows[i]
++        mib = r["Ok"] * 2
++        print("POOL_PROBE_YIELD arm=%d %s ok=%d yield16=%s yield64=%s ms_per_mib=%s" % (
++            i, ARMS[i].replace(" ", "_"), r["Ok"],
++            "%.3f" % (r["Quads16"] / (r["Ok"] * 128.0)) if r["Ok"] else "n/a",
++            "%.3f" % (r["Groups64"] / (r["Ok"] * 32.0)) if r["Ok"] else "n/a",
++            "%.3f" % (r["SumUs"] / 1000.0 / mib) if mib else "n/a"))
+     return 0
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 996968480d5ae766614cc7e75053fb95b5815568 Mon Sep 17 00:00:00 2001
+From: pavel <11007180+paulsmir@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:27:10 +0100
+Subject: [PATCH 2/4] P3 pool retention: cache size and idle hold as registry
+ values (Wom1PoolCacheSlabs, Wom1PoolCacheHoldMs), defaults unchanged
+
+---
+ .../render-admission/src/pool_windows.c       | 47 ++++++++++++-
+ .../tests/pool_headroom_test.c                | 14 ++++
+ tests/test_stall_pool_switches.py             | 67 +++++++++++++++++++
+ 3 files changed, 125 insertions(+), 3 deletions(-)
+ create mode 100644 tests/test_stall_pool_switches.py
+
+diff --git a/drivers/apple-agx/render-admission/src/pool_windows.c b/drivers/apple-agx/render-admission/src/pool_windows.c
+index 1bf67a597..e44671f2e 100644
+--- a/drivers/apple-agx/render-admission/src/pool_windows.c
++++ b/drivers/apple-agx/render-admission/src/pool_windows.c
+@@ -291,6 +291,11 @@ typedef struct _ADMISSION_POOL_RUNTIME {
+   ULONGLONG BaseGranules, HeadroomRefusals;
+   /* rc115: growth past BaseGranules allowed in neutral memory. */
+   ULONGLONG NeutralHeadroomGranules;
++  /* P3 (start stall, retention): empty slabs kept for the next reservation
++   * and how long an unused cache is held before it goes back to Windows.
++   * REG_DWORD Wom1PoolCacheSlabs / Wom1PoolCacheHoldMs; absent values are
++   * ADMISSION_POOL_CACHE_SLABS / ADMISSION_POOL_RELEASE_DELAY_MS. */
++  ULONGLONG CacheSlabs, CacheHoldMs;
+ } ADMISSION_POOL_RUNTIME;
+ 
+ /* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
+@@ -1256,8 +1261,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
+         demand->Granules[demand->CandidateList[i]].Busy = 0u;
+       AdmissionPoolReclaimLocked(pool);
+       /* rc86: an idle cache goes back to Windows even in high memory. */
+-      if (AdmissionPoolNowMs() - pool->LastReserveMs >=
+-              ADMISSION_POOL_RELEASE_DELAY_MS &&
++      if (AdmissionPoolNowMs() - pool->LastReserveMs >= pool->CacheHoldMs &&
+           AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) {
+         ULONGLONG spare = pool->Slabs.SpareLimit;
+         ++pool->CacheDrops;
+@@ -1745,6 +1749,42 @@ static BOOLEAN AdmissionPoolReadDword(HANDLE Key, PCWSTR Name, ULONG *Value) {
+   return TRUE;
+ }
+ 
++/* P3 (start stall, retention): REG_DWORD Wom1PoolCacheSlabs is the number of
++ * empty 2 MiB slabs the pool keeps for the next reservation (1 ..
++ * ADMISSION_POOL_CACHE_SLABS_MAX) and REG_DWORD Wom1PoolCacheHoldMs how long
++ * a cache that nothing reserved from is held (up to
++ * ADMISSION_POOL_CACHE_HOLD_MS_MAX). Absent or not a REG_DWORD: today's
++ * constants. The early reclaim when HighMemoryCondition clears and every
++ * LowMemoryCondition rule are unchanged, so a held cache is still dropped
++ * under pressure. PASSIVE_LEVEL (adapter start). */
++#define ADMISSION_POOL_CACHE_SLABS_MAX 4096ULL
++#define ADMISSION_POOL_CACHE_HOLD_MS_MAX 600000ULL
++static VOID AdmissionPoolRetentionRead(ADMISSION_CONTEXT *Context,
++                                       ULONGLONG *CacheSlabs,
++                                       ULONGLONG *CacheHoldMs) {
++  HANDLE key = NULL;
++  ULONG value = 0u;
++  *CacheSlabs = ADMISSION_POOL_CACHE_SLABS;
++  *CacheHoldMs = ADMISSION_POOL_RELEASE_DELAY_MS;
++  if (Context->PhysicalDeviceObject == NULL ||
++      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
++          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
++    return;
++  if (AdmissionPoolReadDword(key, L"Wom1PoolCacheSlabs", &value)) {
++    *CacheSlabs = (ULONGLONG)value;
++    if (*CacheSlabs < ADMISSION_POOL_SPARE_SLABS)
++      *CacheSlabs = ADMISSION_POOL_SPARE_SLABS;
++    if (*CacheSlabs > ADMISSION_POOL_CACHE_SLABS_MAX)
++      *CacheSlabs = ADMISSION_POOL_CACHE_SLABS_MAX;
++  }
++  if (AdmissionPoolReadDword(key, L"Wom1PoolCacheHoldMs", &value)) {
++    *CacheHoldMs = (ULONGLONG)value;
++    if (*CacheHoldMs > ADMISSION_POOL_CACHE_HOLD_MS_MAX)
++      *CacheHoldMs = ADMISSION_POOL_CACHE_HOLD_MS_MAX;
++  }
++  ZwClose(key);
++}
++
+ /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
+  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
+  * the same key, once, when it initializes). VidMm keeps what it read at boot,
+@@ -2080,6 +2120,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
+   pool->ConstructLargePages = AdmissionPoolConstructLargePagesEnabled(Context);
+   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
+   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);
++  AdmissionPoolRetentionRead(Context, &pool->CacheSlabs, &pool->CacheHoldMs);
+   if (pool->PrefillEnabled)
+     pool->PrefillWork = IoAllocateWorkItem(Context->PhysicalDeviceObject);
+   pool->Demand.ReleaseDelay = ADMISSION_POOL_RELEASE_DELAY_MS;
+@@ -2090,7 +2131,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
+   pool->HighMemory = AdmissionPoolOpenEvent(L"\\KernelObjects\\HighMemoryCondition");
+   pool->LowMemory = AdmissionPoolOpenEvent(L"\\KernelObjects\\LowMemoryCondition");
+   pool->Slabs.MayGrow = AdmissionPoolMayGrow;
+-  pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;
++  pool->Slabs.SpareLimit = pool->CacheSlabs;
+   /* M2-f5: VidMm never places more than the segment. */
+   pool->Slabs.ReserveCap = count;
+   /* rc80: TVB window blocks lease raw granules beyond that promise. */
+diff --git a/drivers/apple-agx/render-admission/tests/pool_headroom_test.c b/drivers/apple-agx/render-admission/tests/pool_headroom_test.c
+index e7d246a69..66a7b4603 100644
+--- a/drivers/apple-agx/render-admission/tests/pool_headroom_test.c
++++ b/drivers/apple-agx/render-admission/tests/pool_headroom_test.c
+@@ -39,6 +39,7 @@ typedef struct {
+     ADMISSION_CONTEXT *Context;
+     int WorkQueued, WorkPending, Stopping;
+     ULONGLONG ReserveCalls, ReserveUs, ReserveUsMax, CacheDrops, LastReserveMs;
++    ULONGLONG CacheHoldMs; /* P3: Wom1PoolCacheHoldMs */
+     ULONGLONG LeaseZeroCount, LeaseZeroUs, LeaseZeroSkips;
+     ULONGLONG LastLargeReserveMs; /* rc88 prefill trigger */
+     ADMISSION_POOL_PRESSURE Pressure; /* rc104 floor wait */
+@@ -154,6 +155,7 @@ static ADMISSION_POOL_RELEASE release(void *opaque, ULONGLONG index) {
+ static void reset(void) {
+     AdmissionPoolSlabDrain(&pool.Slabs);
+     memset(&pool, 0, sizeof(pool));
++    pool.CacheHoldMs = ADMISSION_POOL_RELEASE_DELAY_MS; /* the default */
+     memset(granules, 0, sizeof(granules));
+     memset(backing, 0, sizeof(backing));
+     memset(busy, 0, sizeof(busy));
+@@ -575,6 +577,18 @@ static void test_high_memory_slab_cache(void) {
+     worker_tick();
+     assert(pool.Slabs.Stats.Slabs == 1); /* the promised slab is the spare */
+     assert(pool.Slabs.Reserved == 32 && pool.CacheDrops == 2);
++    /* P3 (Wom1PoolCacheHoldMs): with a longer hold the idle cache survives
++     * the old delay and goes back to Windows at the new one. */
++    pool.CacheHoldMs = 5ULL * ADMISSION_POOL_RELEASE_DELAY_MS;
++    assert(AdmissionMemoryPoolReserve(&context, 96 * G));
++    AdmissionMemoryPoolUnreserve(&context, 96 * G);
++    assert(pool.Slabs.Stats.Slabs == 4);
++    now += ADMISSION_POOL_RELEASE_DELAY_MS;
++    worker_tick();
++    assert(pool.Slabs.Stats.Slabs == 4 && pool.CacheDrops == 2); /* still held */
++    now += 4ULL * ADMISSION_POOL_RELEASE_DELAY_MS;
++    worker_tick();
++    assert(pool.Slabs.Stats.Slabs == 1 && pool.CacheDrops == 3);
+     /* The cache never holds more than its bound of empty slabs. */
+     reset();
+     pool.Slabs.SpareLimit = 2;
+diff --git a/tests/test_stall_pool_switches.py b/tests/test_stall_pool_switches.py
+new file mode 100644
+index 000000000..5c695fdbc
+--- /dev/null
++++ b/tests/test_stall_pool_switches.py
+@@ -0,0 +1,67 @@
++"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
++Start-stall pool switches of the kernel driver (gap review 2026-12-04, sections 48-49). All are registry values that
++change nothing when absent. This test reads the pool source and fails if:
++- P3 retention: the cache size or the hold time stop defaulting to today's constants (64 slabs, 2000 ms), the values
++  are used without their clamps, or the idle drop / the spare limit go back to the compile-time constants (then the
++  registry values would silently do nothing);
++- the low-memory rules are touched by the retention change (the early reclaim must still drop the whole cache).
++"""
++from pathlib import Path
++import re
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++POOL = ROOT / 'drivers/apple-agx/render-admission/src/pool_windows.c'
++
++
++def body(source, name):
++    start = source.index(name)
++    return source[start:source.index('\n}\n', start)]
++
++
++class StallPoolSwitches(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.source = POOL.read_text()
++
++    def test_retention_defaults_are_the_constants(self):
++        s = self.source
++        self.assertIn('#define ADMISSION_POOL_CACHE_SLABS 64ULL', s)
++        self.assertIn('#define ADMISSION_POOL_RELEASE_DELAY_MS 2000ULL', s)
++        read = body(s, 'static VOID AdmissionPoolRetentionRead(')
++        self.assertIn('*CacheSlabs = ADMISSION_POOL_CACHE_SLABS;', read)
++        self.assertIn('*CacheHoldMs = ADMISSION_POOL_RELEASE_DELAY_MS;', read)
++        # defaults are assigned before the key is opened, so a missing key keeps them
++        self.assertLess(read.index('*CacheHoldMs = ADMISSION_POOL_RELEASE_DELAY_MS;'), read.index('IoOpenDeviceRegistryKey'))
++        for name in ('L"Wom1PoolCacheSlabs"', 'L"Wom1PoolCacheHoldMs"'):
++            self.assertEqual(s.count(name), 1, name)
++
++    def test_retention_values_are_clamped(self):
++        read = body(self.source, 'static VOID AdmissionPoolRetentionRead(')
++        self.assertIn('if (*CacheSlabs < ADMISSION_POOL_SPARE_SLABS)', read)
++        self.assertIn('if (*CacheSlabs > ADMISSION_POOL_CACHE_SLABS_MAX)', read)
++        self.assertIn('if (*CacheHoldMs > ADMISSION_POOL_CACHE_HOLD_MS_MAX)', read)
++        self.assertIn('#define ADMISSION_POOL_CACHE_SLABS_MAX 4096ULL', self.source)
++        self.assertIn('#define ADMISSION_POOL_CACHE_HOLD_MS_MAX 600000ULL', self.source)
++
++    def test_retention_values_are_the_ones_used(self):
++        s = self.source
++        self.assertIn('pool->Slabs.SpareLimit = pool->CacheSlabs;', s)
++        self.assertNotIn('pool->Slabs.SpareLimit = ADMISSION_POOL_CACHE_SLABS;', s)
++        self.assertIn('if (AdmissionPoolNowMs() - pool->LastReserveMs >= pool->CacheHoldMs &&', s)
++        self.assertIn('AdmissionPoolRetentionRead(Context, &pool->CacheSlabs, &pool->CacheHoldMs);', s)
++        # read before the spare limit is set
++        self.assertLess(s.index('AdmissionPoolRetentionRead(Context, &pool->CacheSlabs'),
++                        s.index('pool->Slabs.SpareLimit = pool->CacheSlabs;'))
++
++    def test_pressure_rules_are_untouched(self):
++        s = self.source
++        # the early reclaim still zeroes the spare limit for its drop and restores it
++        self.assertRegex(s, r'ULONGLONG spare = Pool->Slabs\.SpareLimit;\s*\+\+Pool->CacheDrops;|'
++                            r'ULONGLONG spare = Pool->Slabs\.SpareLimit;')
++        self.assertIn('Pool->Slabs.SpareLimit = 0ULL;', s)
++        self.assertIn('Pool->Slabs.SpareLimit = spare;', s)
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0fced2703d4e971e558e406f72bc92bc3e8892df Mon Sep 17 00:00:00 2001
+From: pavel <11007180+paulsmir@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:29:00 +0100
+Subject: [PATCH 3/4] P2 pool boot reserve: Wom1PoolReserveSlabs
+ ready-large-page slabs taken once after Wom1PoolReserveDelayS (default off)
+
+---
+ .../render-admission/src/pool_windows.c       | 115 +++++++++++++++++-
+ .../tests/pool_headroom_test.c                |   3 +
+ tests/test_stall_pool_switches.py             |  37 ++++++
+ 3 files changed, 152 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/apple-agx/render-admission/src/pool_windows.c b/drivers/apple-agx/render-admission/src/pool_windows.c
+index e44671f2e..87514e49b 100644
+--- a/drivers/apple-agx/render-admission/src/pool_windows.c
++++ b/drivers/apple-agx/render-admission/src/pool_windows.c
+@@ -296,6 +296,12 @@ typedef struct _ADMISSION_POOL_RUNTIME {
+    * REG_DWORD Wom1PoolCacheSlabs / Wom1PoolCacheHoldMs; absent values are
+    * ADMISSION_POOL_CACHE_SLABS / ADMISSION_POOL_RELEASE_DELAY_MS. */
+   ULONGLONG CacheSlabs, CacheHoldMs;
++  /* P2 (start stall, boot reserve): REG_DWORD Wom1PoolReserveSlabs (default
++   * 0 = off) empty slabs are taken once, Wom1PoolReserveDelayS seconds after
++   * the pool started, from Windows' ready large pages only
++   * (AdmissionPoolBootReserve). StartMs: pool start. ReserveDone: under Lock. */
++  ULONGLONG ReserveSlabs, ReserveDelayMs, StartMs;
++  BOOLEAN ReserveDone;
+ } ADMISSION_POOL_RUNTIME;
+ 
+ /* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
+@@ -357,8 +363,8 @@ static ULONG AdmissionPoolSlabAttemptFlags(ULONG Attempt,
+ /* A 2 MiB slab of fresh zeroed pages: one contiguous 2 MiB chunk when
+  * Windows has one (EXP1259: one contiguous 1 GiB took 374 ms), else 32
+  * 64 KiB-aligned 64 KiB chunks (EXP1246). */
+-static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cost,
+-                                                   BOOLEAN ConstructLargePages) {
++static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlabAttempts(
++    ADMISSION_POOL_SLAB_COST *Cost, BOOLEAN ConstructLargePages, ULONG Attempts) {
+   const ULONGLONG pages = ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE;
+   PHYSICAL_ADDRESS low, high, skip;
+   ADMISSION_POOL_SLAB *slab;
+@@ -368,7 +374,7 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cos
+   if (slab == NULL) return NULL;
+   low.QuadPart = 0;
+   high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
+-  for (attempt = 0u; attempt < 2u; ++attempt) {
++  for (attempt = 0u; attempt < Attempts; ++attempt) {
+     ULONGLONG i, j;
+     PMDL mdl;
+     /* Initialized for MSVC /W4 C4701: Next is reached only after the
+@@ -422,6 +428,14 @@ Next:
+   return NULL;
+ }
+ 
++/* Both attempts: the production slab. P2's boot reserve asks for the first
++ * attempt only (AdmissionPoolAllocSlabAttempts(.., FALSE, 1u)): a ready
++ * large page or nothing. */
++static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cost,
++                                                   BOOLEAN ConstructLargePages) {
++  return AdmissionPoolAllocSlabAttempts(Cost, ConstructLargePages, 2u);
++}
++
+ /* Under the pool lock. */
+ static VOID AdmissionPoolAddSlabCost(ADMISSION_POOL_RUNTIME *Pool,
+                                      const ADMISSION_POOL_SLAB_COST *Cost) {
+@@ -1240,6 +1254,65 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
+   AdmissionMemoryPoolUnlock(Context);
+ }
+ 
++/* P2 (start stall, boot reserve; default off). Once per boot, from the
++ * reclaim work item (PASSIVE_LEVEL, DelayedWorkQueue), when the delay since
++ * pool start has passed: take up to ReserveSlabs slabs with the FIRST slab
++ * attempt only - Windows' ready large pages, about 25 us each, no contiguous
++ * search and no large-page construction - and adopt them as empty spares.
++ * Windows is called WITHOUT the pool lock (as the prefill does); the lock is
++ * taken only to decide, to adopt and to account. It stops at the first
++ * refused page, at LowMemoryCondition, when the pool stops, or when the
++ * cache is full: adoption obeys SpareLimit, so a reserve larger than
++ * Wom1PoolCacheSlabs keeps only that many, and the reserve is a cache like
++ * any other - the idle drop (Wom1PoolCacheHoldMs after the reserve) and the
++ * pressure reclaim return it. A refusal is not an error: it shows in the
++ * Wom1M2PoolDemand receipt as PrefillSlabs (slabs adopted), PrefillUs (time
++ * of the reserve) and SlabFastMisses (+1 when a ready large page was
++ * refused). The work item is counted in WorkPending by its caller, so Stop
++ * drains it before the runtime is freed. */
++static VOID AdmissionPoolBootReserve(ADMISSION_POOL_RUNTIME *Pool) {
++  LARGE_INTEGER begin = {0};
++  BOOLEAN due = FALSE;
++  ULONGLONG i;
++  if (Pool->ReserveSlabs == 0ULL) return;
++  ExAcquireFastMutex(&Pool->Lock);
++  if (!Pool->ReserveDone &&
++      InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0 &&
++      AdmissionPoolNowMs() - Pool->StartMs >= Pool->ReserveDelayMs) {
++    Pool->ReserveDone = TRUE;
++    due = TRUE;
++  }
++  ExReleaseFastMutex(&Pool->Lock);
++  if (!due) return;
++  begin = KeQueryPerformanceCounter(NULL);
++  for (i = 0ULL; i < Pool->ReserveSlabs; ++i) {
++    ADMISSION_POOL_SLAB_COST cost = {0};
++    ADMISSION_POOL_SLAB *slab;
++    BOOLEAN adopted = FALSE;
++    if (InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0 ||
++        (Pool->LowMemory != NULL && KeReadStateEvent(Pool->LowMemory) != 0))
++      break;
++    slab = AdmissionPoolAllocSlabAttempts(&cost, FALSE, 1u);
++    ExAcquireFastMutex(&Pool->Lock);
++    AdmissionPoolAddSlabCost(Pool, &cost);
++    if (slab != NULL) {
++      if (InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0 &&
++          AdmissionPoolSlabAdopt(&Pool->Slabs, slab))
++        adopted = TRUE;
++      else
++        AdmissionPoolFreeSlab(Pool, slab);
++    }
++    ExReleaseFastMutex(&Pool->Lock);
++    if (!adopted) break;
++  }
++  ExAcquireFastMutex(&Pool->Lock);
++  Pool->PrefillUs += AdmissionPoolElapsedUs(begin);
++  /* The cache ages from here, not from boot. */
++  Pool->LastReserveMs = AdmissionPoolNowMs();
++  Pool->StageExact = TRUE;
++  ExReleaseFastMutex(&Pool->Lock);
++}
++
+ static IO_WORKITEM_ROUTINE AdmissionPoolReclaimWork;
+ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
+                                      _In_opt_ PVOID Opaque) {
+@@ -1273,6 +1346,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
+       AdmissionMemoryPoolUnlock(pool->Context);
+     }
+   }
++  AdmissionPoolBootReserve(pool);
+   InterlockedDecrement(&pool->WorkPending);
+ }
+ 
+@@ -1785,6 +1859,39 @@ static VOID AdmissionPoolRetentionRead(ADMISSION_CONTEXT *Context,
+   ZwClose(key);
+ }
+ 
++/* P2 (start stall, boot reserve): REG_DWORD Wom1PoolReserveSlabs, 0 or
++ * absent = off, at most ADMISSION_POOL_RESERVE_SLABS_MAX; REG_DWORD
++ * Wom1PoolReserveDelayS, seconds after pool start, absent =
++ * ADMISSION_POOL_RESERVE_DELAY_DEFAULT_S, at most
++ * ADMISSION_POOL_RESERVE_DELAY_MAX_S. PASSIVE_LEVEL (adapter start). */
++#define ADMISSION_POOL_RESERVE_SLABS_MAX 2048ULL
++#define ADMISSION_POOL_RESERVE_DELAY_DEFAULT_S 30ULL
++#define ADMISSION_POOL_RESERVE_DELAY_MAX_S 600ULL
++static VOID AdmissionPoolReserveRead(ADMISSION_CONTEXT *Context,
++                                     ULONGLONG *ReserveSlabs,
++                                     ULONGLONG *ReserveDelayMs) {
++  HANDLE key = NULL;
++  ULONG value = 0u;
++  *ReserveSlabs = 0ULL;
++  *ReserveDelayMs = ADMISSION_POOL_RESERVE_DELAY_DEFAULT_S * 1000ULL;
++  if (Context->PhysicalDeviceObject == NULL ||
++      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
++          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
++    return;
++  if (AdmissionPoolReadDword(key, L"Wom1PoolReserveSlabs", &value)) {
++    *ReserveSlabs = (ULONGLONG)value;
++    if (*ReserveSlabs > ADMISSION_POOL_RESERVE_SLABS_MAX)
++      *ReserveSlabs = ADMISSION_POOL_RESERVE_SLABS_MAX;
++  }
++  if (AdmissionPoolReadDword(key, L"Wom1PoolReserveDelayS", &value)) {
++    ULONGLONG seconds = (ULONGLONG)value;
++    if (seconds > ADMISSION_POOL_RESERVE_DELAY_MAX_S)
++      seconds = ADMISSION_POOL_RESERVE_DELAY_MAX_S;
++    *ReserveDelayMs = seconds * 1000ULL;
++  }
++  ZwClose(key);
++}
++
+ /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
+  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
+  * the same key, once, when it initializes). VidMm keeps what it read at boot,
+@@ -2121,6 +2228,8 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
+   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
+   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);
+   AdmissionPoolRetentionRead(Context, &pool->CacheSlabs, &pool->CacheHoldMs);
++  AdmissionPoolReserveRead(Context, &pool->ReserveSlabs, &pool->ReserveDelayMs);
++  pool->StartMs = AdmissionPoolNowMs();
+   if (pool->PrefillEnabled)
+     pool->PrefillWork = IoAllocateWorkItem(Context->PhysicalDeviceObject);
+   pool->Demand.ReleaseDelay = ADMISSION_POOL_RELEASE_DELAY_MS;
+diff --git a/drivers/apple-agx/render-admission/tests/pool_headroom_test.c b/drivers/apple-agx/render-admission/tests/pool_headroom_test.c
+index 66a7b4603..e3070edf1 100644
+--- a/drivers/apple-agx/render-admission/tests/pool_headroom_test.c
++++ b/drivers/apple-agx/render-admission/tests/pool_headroom_test.c
+@@ -118,6 +118,9 @@ __attribute__((unused)) static void ObReferenceObject(PKEVENT event) { assert(ev
+ __attribute__((unused)) static void ObDereferenceObject(PKEVENT event) { assert(event && refs); --refs; }
+ /* rc104: the floor itself: no Windows page is taken while LowMemory is set. */
+ static int strict_floor;
++/* P2: the boot reserve has its own test (tests/test_stall_pool_switches.py);
++ * in this harness the reclaim work item runs without it. */
++static void AdmissionPoolBootReserve(ADMISSION_POOL_RUNTIME *Pool) { (void)Pool; }
+ #include "pool_policy.inc"
+ 
+ static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
+diff --git a/tests/test_stall_pool_switches.py b/tests/test_stall_pool_switches.py
+index 5c695fdbc..b8c0e9e2e 100644
+--- a/tests/test_stall_pool_switches.py
++++ b/tests/test_stall_pool_switches.py
+@@ -54,6 +54,43 @@ class StallPoolSwitches(unittest.TestCase):
+         self.assertLess(s.index('AdmissionPoolRetentionRead(Context, &pool->CacheSlabs'),
+                         s.index('pool->Slabs.SpareLimit = pool->CacheSlabs;'))
+ 
++    def test_boot_reserve_is_off_by_default_and_fast_only(self):
++        """P2: fails if the reserve can run without its registry value, can reach the chunked slab attempt or the
++        large-page construction, calls Windows under the pool lock, ignores LowMemoryCondition or the stop flag, or
++        leaves the cache ageing from boot (it would be dropped on the next worker tick)."""
++        s = self.source
++        read = body(s, 'static VOID AdmissionPoolReserveRead(')
++        self.assertIn('*ReserveSlabs = 0ULL;', read)
++        self.assertLess(read.index('*ReserveSlabs = 0ULL;'), read.index('IoOpenDeviceRegistryKey'))
++        self.assertIn('if (*ReserveSlabs > ADMISSION_POOL_RESERVE_SLABS_MAX)', read)
++        self.assertIn('if (seconds > ADMISSION_POOL_RESERVE_DELAY_MAX_S)', read)
++        fn = body(s, 'static VOID AdmissionPoolBootReserve(')
++        self.assertIn('if (Pool->ReserveSlabs == 0ULL) return;', fn)
++        self.assertLess(fn.index('if (Pool->ReserveSlabs == 0ULL) return;'), fn.index('ExAcquireFastMutex'))
++        self.assertEqual(fn.count('AdmissionPoolAllocSlabAttempts(&cost, FALSE, 1u);'), 1)
++        self.assertNotIn('AdmissionPoolAllocSlab(&cost', fn)
++        # the Windows call sits between a release and the next acquire of the pool lock
++        call = fn.index('AdmissionPoolAllocSlabAttempts(&cost, FALSE, 1u);')
++        self.assertGreater(fn.rindex('ExReleaseFastMutex(&Pool->Lock);', 0, call),
++                           fn.rindex('ExAcquireFastMutex(&Pool->Lock);', 0, call))
++        self.assertIn('KeReadStateEvent(Pool->LowMemory) != 0', fn)
++        self.assertGreaterEqual(fn.count('InterlockedCompareExchange(&Pool->Stopping, 0, 0)'), 3)
++        self.assertIn('AdmissionPoolSlabAdopt(&Pool->Slabs, slab)', fn)
++        self.assertIn('AdmissionPoolFreeSlab(Pool, slab);', fn)
++        self.assertIn('Pool->LastReserveMs = AdmissionPoolNowMs();', fn)
++        self.assertIn('Pool->ReserveDone = TRUE;', fn)
++        # one attempt means the ready-large-page flag only
++        attempts = body(s, 'static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlabAttempts(')
++        self.assertIn('for (attempt = 0u; attempt < Attempts; ++attempt) {', attempts)
++        flags = body(s, 'static ULONG AdmissionPoolSlabAttemptFlags(')
++        self.assertIn('if (Attempt == 0u && !ConstructLargePages) flags |= MM_ALLOCATE_FAST_LARGE_PAGES;', flags)
++        # the production slab still makes both attempts
++        self.assertIn('return AdmissionPoolAllocSlabAttempts(Cost, ConstructLargePages, 2u);', s)
++        # called from the reclaim work item, inside its WorkPending window
++        work = body(s, 'static VOID AdmissionPoolReclaimWork(')
++        self.assertLess(work.index('AdmissionPoolBootReserve(pool);'),
++                        work.index('InterlockedDecrement(&pool->WorkPending);'))
++
+     def test_pressure_rules_are_untouched(self):
+         s = self.source
+         # the early reclaim still zeroes the spare limit for its drop and restores it
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 6b838fa064e7b4581a4ae711df83d856baf885c5 Mon Sep 17 00:00:00 2001
+From: pavel <11007180+paulsmir@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:30:03 +0100
+Subject: [PATCH 4/4] P4a upload timing: measure-d3d12-level-upload-time, the
+ three CPU passes of a level upload (receipt only)
+
+---
+ .../mesa/winsys/agx_d3d12_windows.cpp         | 22 +++++++
+ tests/test_stall_upload_timing.py             | 63 +++++++++++++++++++
+ 2 files changed, 85 insertions(+)
+ create mode 100644 tests/test_stall_upload_timing.py
+
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
+index 34344f87e..375dd459c 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
+@@ -4429,6 +4429,18 @@ static bool level_stage_read_enabled() {
+   return value == 1;
+ }
+ 
++/* P4 (start stall, receipt only): the three CPU passes of one level upload,
++ * timed for levels of at least AGX_D3D12_LEVEL_TIME_MIN_BYTES:
++ * measure-d3d12-level-upload-time {width | height << 16, KiB,
++ *   us of the copy out of the mapped upload buffer (0 when
++ *   APPLE_AGX_D3D12_LEVEL_STAGE_READ=0: the tiling pass then reads the mapping),
++ *   us of the re-arrangement into the tiled layout,
++ *   us of the copy into the level ring}.
++ * Four counter reads per level; nothing else changes. */
++#define AGX_D3D12_LEVEL_TIME_MIN_BYTES 0x40000ull
++static LONGLONG qpc_now();
++static UINT qpc_us(LONGLONG ticks);
++
+ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
+                             struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox) {
+   struct pipe_context *pipe = owner->Context;
+@@ -4477,6 +4489,7 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
+   }
+   const void *linear = bmap;
+   const unsigned long long span = bbox.width > 0 ? static_cast<unsigned long long>(bbox.width) : 0ull;
++  const LONGLONG time_read = qpc_now();
+   if (span && level_stage_read_enabled()) {
+     if (owner->LevelLinearBytes < span) {
+       void *staged = HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(span));
+@@ -4491,7 +4504,9 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
+       linear = owner->LevelLinear;
+     }
+   }
++  const LONGLONG time_tile = qpc_now();
+   const int tiled = AgxWin32AsahiTileLevel(texture, copy->Level, owner->LevelScratch, bytes, linear, copy->Pitch);
++  const LONGLONG time_tiled = qpc_now();
+   pipe->buffer_unmap(pipe, btransfer);
+   if (!tiled) return S_FALSE;
+   if (place == 1) {
+@@ -4503,9 +4518,11 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
+     owner->LevelRingUsed = 0ull;
+     offset = 0ull;
+   }
++  const LONGLONG time_ring = qpc_now();
+   memcpy(static_cast<unsigned char *>(owner->LevelRing.Cpu) + static_cast<size_t>(offset), owner->LevelScratch,
+          static_cast<size_t>(bytes));
+   MemoryBarrier();
++  const LONGLONG time_done = qpc_now();
+   if (!AgxWin32AsahiCopyToLevel(pipe, texture, copy->Level, copy->Layer,
+                                 static_cast<struct pipe_resource *>(owner->LevelRing.Resource), offset, bytes))
+     return S_FALSE; /* nothing reads the span: it is reused as free */
+@@ -4515,6 +4532,11 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
+   receipt("measure-d3d12-level-upload", S_OK, static_cast<UINT>(tbox.width) | (static_cast<UINT>(tbox.height) << 16),
+           copy->Level | (copy->Layer << 16), static_cast<UINT>(bytes >> 10), static_cast<UINT>(offset >> 10),
+           owner->LevelRingDrains);
++  if (bytes >= AGX_D3D12_LEVEL_TIME_MIN_BYTES)
++    receipt("measure-d3d12-level-upload-time", S_OK,
++            static_cast<UINT>(tbox.width) | (static_cast<UINT>(tbox.height) << 16), static_cast<UINT>(bytes >> 10),
++            linear == bmap ? 0u : qpc_us(time_tile - time_read), qpc_us(time_tiled - time_tile),
++            qpc_us(time_done - time_ring));
+   return S_OK;
+ }
+ 
+diff --git a/tests/test_stall_upload_timing.py b/tests/test_stall_upload_timing.py
+new file mode 100644
+index 000000000..3fea74ce7
+--- /dev/null
++++ b/tests/test_stall_upload_timing.py
+@@ -0,0 +1,63 @@
++"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
++P4 (start stall, gap review 2026-12-04 section 50): the level upload makes three CPU passes over a texture level and
++the receipts could not say which one costs the 4.3 ms per MiB. measure-d3d12-level-upload-time times each pass. This
++test reads the upload function and fails if:
++- a timing point moves so that a pass is charged to its neighbour (order: copy out of the mapping, re-arrangement,
++  copy into the ring);
++- the receipt is emitted for small levels (volume) or replaces the existing measure-d3d12-level-upload row that
++  tools/agx_startup_breakdown.py counts;
++- the copy-out time is reported although the staging copy did not run (it must be 0 then).
++"""
++from pathlib import Path
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++OWNER = ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp'
++
++
++class StallUploadTiming(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        source = OWNER.read_text()
++        start = source.index('static HRESULT level_upload(')
++        cls.fn = source[start:source.index('\n}\n', start)]
++        cls.source = source
++
++    def test_timing_points_bracket_the_three_passes(self):
++        f = self.fn
++        order = ['const LONGLONG time_read = qpc_now();',
++                 'memcpy(owner->LevelLinear, bmap, static_cast<size_t>(span));',
++                 'const LONGLONG time_tile = qpc_now();',
++                 'const int tiled = AgxWin32AsahiTileLevel(',
++                 'const LONGLONG time_tiled = qpc_now();',
++                 'const LONGLONG time_ring = qpc_now();',
++                 'memcpy(static_cast<unsigned char *>(owner->LevelRing.Cpu)',
++                 'const LONGLONG time_done = qpc_now();',
++                 'AgxWin32AsahiCopyToLevel(']
++        positions = [f.index(x) for x in order]
++        self.assertEqual(positions, sorted(positions))
++        # the drain of a full ring (a GPU wait) lies between the tiling and the ring copy and is in neither time
++        self.assertLess(f.index('const LONGLONG time_tiled = qpc_now();'), f.index('AgxD3d12OwnerSubmitAndWait(owner)'))
++        self.assertLess(f.index('AgxD3d12OwnerSubmitAndWait(owner)'), f.index('const LONGLONG time_ring = qpc_now();'))
++
++    def test_receipt_is_additional_and_only_for_large_levels(self):
++        f = self.fn
++        self.assertEqual(f.count('receipt("measure-d3d12-level-upload", S_OK,'), 1)
++        self.assertEqual(f.count('receipt("measure-d3d12-level-upload-time", S_OK,'), 1)
++        self.assertLess(f.index('receipt("measure-d3d12-level-upload", S_OK,'),
++                        f.index('receipt("measure-d3d12-level-upload-time", S_OK,'))
++        self.assertIn('if (bytes >= AGX_D3D12_LEVEL_TIME_MIN_BYTES)\n    receipt("measure-d3d12-level-upload-time"', f)
++        self.assertIn('#define AGX_D3D12_LEVEL_TIME_MIN_BYTES 0x40000ull', self.source)
++        self.assertIn('linear == bmap ? 0u : qpc_us(time_tile - time_read), qpc_us(time_tiled - time_tile),', f)
++        self.assertIn('qpc_us(time_done - time_ring));', f)
++
++    def test_helpers_are_declared_before_use(self):
++        s = self.source
++        self.assertLess(s.index('static LONGLONG qpc_now();'), s.index('static HRESULT level_upload('))
++        self.assertLess(s.index('static UINT qpc_us(LONGLONG ticks);'), s.index('static HRESULT level_upload('))
++        self.assertIn('static LONGLONG qpc_now() {', s)
++        self.assertIn('static UINT qpc_us(LONGLONG ticks) {', s)
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.54.0 (Apple Git-157)
+
