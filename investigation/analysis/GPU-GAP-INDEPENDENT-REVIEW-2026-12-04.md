@@ -3265,6 +3265,49 @@ Values 1 and 2 are unchanged.
   the hazard reads of 61.2a carry no mark.
 NOT verified: a second reader of the three edge kinds; that parked threads resume only at block starts;
 MSVC; hardware.
+
+### 61.5 Value 3 after two reviews: patch v5 (2026-12-04 23:23Z)
+Reviews: the architect read the three edge kinds and asked for kind (3) in its general form and for checks
+that fail loudly; the GPU line read the backend's control flow (pinned source) and found no resume point that
+is not the target of an edge, no `continue` in the backend, and two items to confirm in code.
+Branch `claude/gpu-gap-discard`, commit 746a1067bbf5001ba68153389123c720fba625b5; patch
+`patches/DISCARDMASKED-v5-on-63c93bcff.patch` (replaces v4), sweep `patches/DISCARDMASKED-v5-sweep.json`.
+Changes against 61.4:
+- Kind (3) general: source and block in one loop, target outside that loop on EITHER side, wherever the source
+  lies. Marks it removes over the 82 kernels: 0 (M, scratch build with the old form of the clause next to the
+  new one) - as the line predicted, such an edge does not occur; the clause stays.
+- Edges = successor lists PLUS every jump an instruction names (break, break_if, jmp_exec any / none).
+  FOUND by making the check an assert: in 9 of the 82 kernels an instruction jumps back to a loop header that
+  has no successor entry for it (the jump back at the end of a body that always breaks; block 123 to header 7
+  in the first case). My first version refused those functions; taking the named jump as an edge of its own is
+  the conservative reading and needs no refusal. Effect: 78 marks fewer in 2 kernels (21,651 against the
+  scratch rule's 21,729); the new marks are a subset of the scratch rule's in 82 of 82.
+- Checks per function: a jump back goes to a loop header; two loops are nested or apart; a loop is entered at
+  its header only. A failure prints "measure-d3d12-discard-edge-refused 1", trips an assert, and without
+  asserts falls back to value 1's table. In the sweep: 0 refusals in 497 runs, with asserts active.
+  DEVIATION from "fail the compile": in a build without asserts the function falls back and prints; it does
+  not abort a shader compile inside a game. The marker makes it countable.
+- The two confirmations (R, reference source of the pinned compiler):
+  (a) the pass runs at agx_compile.c 3457, after agx_opt_empty_else (3447), agx_opt_break_if (3448) and
+      agx_opt_jmp_none (3449). break_if removes the if, the break and the pop and inserts one break_if in the
+      block after; empty_else removes the else instruction. Neither touches a successor list, so the edges are
+      those the builder made; the moved break is still named by its instruction and counted as an edge.
+  (b) fragment exports: lower_exports rewrites each export's source to its fixed register (its comment:
+      for correct last-use tracking later), so the post-allocation liveness keeps the register live up to the
+      export; the last read of an exported register is the export itself, which encodes nothing. No discard
+      can fall on an exported value. Read, not tested separately; the planet shader's bits-only result holds.
+- Threads that never resume (halt, fragment kill, sample mask): they wait on no edge and read nothing later;
+  the line reads kill as a write of the sample mask with the lane still executing the same control flow, so
+  it is an ordinary thread for this rule. Helper lanes of a 2x2 block: same control flow as real lanes,
+  covered by liveness like them. Not read by me in the hardware notes; the line's reading.
+- Tests 13 OK (source test now pins the edge list, the general clause, the three checks, marker and assert).
+- Sweep (M): unset = base 82 of 82; values 1 / 3 / 2 discard bits only 82 of 82 each (full check);
+  7648 / 21,651 / 24,088 marks = 21.2 / 60.0 / 66.8 per 100; nested 82 of 82. Five kernels unchanged from 61.4
+  (traversal 67.1, 97efffb3 63.4, b1db88bf 61.4, de951f8f 59.1, C4 70.2). Planet shader: 4431 marks, 75.7,
+  binary aa950b05, bits only, nested. Probes: 9 / 8 / 12 marks (7e488185, 9c03c6b3, a38f4b51); the hazard reads
+  (r2 at 72, 80, 90 and at 6e, 7c, 8c, 9a) carry no mark.
+NOT verified: MSVC; hardware; the check "break target = the enclosing loop's break block" is not coded (the
+break's target is taken as an edge whatever it is, which the rule does not need to be a particular block).
 Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
 value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
 direction breaks).
