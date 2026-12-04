@@ -2208,10 +2208,10 @@ macOS (R, IOGPU family code of the J313 kernel, symbols and one function read):
 
 Consequence for us: the structural difference is the page size, as recorded before. What macOS' design adds
 is WHEN the cost is paid: at first use, per page touched. Our equivalent would be backing a buffer's pages at
-first use instead of at creation; the note of 2026-11-11 closed "deferred backing" on the ground that only
-262 MiB of 550 MiB are never referenced. That closes "never backed", not "backed later, outside the two
-scored frames". Whether later backing helps the score depends on whether the pages are first touched in
-frames 2-3 anyway; the texture uploads say many are.
+first use instead of at creation. CORRECTION (20:22Z): I first wrote here that the note of 2026-11-11 closed
+"deferred backing" because "only 262 MiB of 550 MiB are never referenced". That misread it: 262 MiB is the
+never-referenced part of the WHOLE launch (2756 MiB reserved), and 550 MiB was the threshold of the rule.
+Whether later backing helps the two scored frames is answered with data in sec 49 (e): it does not.
 
 ## 49. Allocation part of the start stall as a production design (2026-12-04 20:20Z)
 
@@ -2290,6 +2290,18 @@ across a Windows allocation on behalf of another process' paging.
 - Helps a relaunch only; as a product default it is the declined "larger permanent cache".
 - As an experiment it is the cheapest check of the model itself and of the scene call (sec 48, 51):
   second launch inside the delay, frame 2 allocation at most 0.25 s.
+
+(e) Deferred wiring, as macOS does: create a buffer unbacked, back it when a command first names it.
+- The GPU cannot fault a page in, so "first use" means the whole buffer before the first submission that
+  names it - not page by page as on macOS.
+- Data (M, the old first-reference census launch, re-read from its log): 40 new buffers, 631 MiB, are born in
+  the stall gap of that launch. 572 MiB of them (91 %) are named by a GPU batch INSIDE the same gap, 28 MiB
+  within the next second, 31 MiB never. Largest: two 129 MiB buffers, first named 1.2 and 2.2 s after birth,
+  both still inside the gap.
+- So deferred wiring would move 28 MiB by one frame and save 31 MiB: about 0.1 s of frame 2 at today's price.
+  It does not help the stall. What my sec 48a point 3 implied is settled: the pages are needed in frames 2-3.
+- Its real value is elsewhere: memory never named over a whole launch (290 MiB in that census, 9 %) would
+  never be backed. That is a memory saving, not a score item. No experiment proposed for the stall.
 
 Outside the pool, for the owner's decision rather than an experiment: memory reserved by the boot chain before
 Windows starts (contiguous by construction, no search ever, reported as dedicated memory). It costs that much
