@@ -457,3 +457,126 @@ reads the argument buffer itself, no compute kernel. So a native path exists for
 - Start stall (section 10): stage-2 page-table code not read; B1's 0.55 s is inferred.
 - GPU clock: residency read for one run (f1) only.
 - Sections 13-14 and the correction in section 12 are not committed yet (no git while the bench measures).
+
+## 15. Gap after EXP3089 (2026-12-04, 14:47Z on): R5's writers, the placement option, option B, Task D
+
+Labels: M = measured from a log or by running a tool this session, R = read in source, I = inferred.
+Logs: EXP3086 p1 UMD log (package 3040), EXP2974 r6 traced UMD log, Apple split-hd capture.
+
+### 15.1 Command signatures and counted draws (M)
+
+- Two command signatures in the process: {1 argument, DISPATCH, stride 16} and {1 argument, DRAW_INDEXED, stride 20}
+  (`measure-d3d12-command-signature`).
+- Every counted draw of the run: indexed, MaxCommandCount 120000, count buffer PRESENT (32598 of 32598
+  `measure-d3d12-execute-indirect` kind 2 rows; the other 344588 rows are DispatchIndirect, max 1, no count).
+- Per frame, in record order: C0 = 128 dispatches + 46 indirect dispatches; R1 = 2 counted draws (e17b536e twice);
+  C2 = 38 + 28; R3 = 1 counted draw (5cf5ea58); C4 = 1 dispatch (bdb1944a); R5 = 4 counted draws (52669b33,
+  bf31f405, e22a5191, 10f243e9); C6 = 6 dispatches; R7 = 6 direct draws. Seven counted draws per frame.
+- Pass shapes from the submit notes (M, 64 of 64 frames in each table): R1 4096x4096, clears depth, no load;
+  R3 one draw, clears depth and four colour targets; R5 several draws, clears nothing, LOADS depth and colour 0;
+  R7 several draws, clears depth, stencil and colour 0.
+
+### 15.2 Folded kernels (M)
+
+- `measure-d3d12-counted-fold`, 3346 present rows after present 800: 2815 rows are {3 seals, 7 kernels, 3 NOT_WRITER
+  refusals, 0 other refusals}, the other 531 are exactly double (two frames per present). So every frame folds all
+  seven expansion kernels: 2 into C0 (for R1), 1 into C2 (for R3), 4 into C4 (for R5). All 32598 counted-path rows
+  report path 3 (GPU stream), fallback 0, fold outcome 1.
+- Their GPU time is not stamped separately (they are dispatches inside the compute job). The line's 0.195 ms
+  (R1 0.063, R3 0.040, R5 0.092) stays the only figure, from the prelude era. The "C4 exact vs counted-fold" check
+  does not fall out of any reader: NOT DONE.
+
+### 15.3 Who last writes R5's argument and count buffers: not C4 (M + R)
+
+- bdb1944a, C4's only application dispatch, compiled in the fixture from its capture: its only store is one
+  `bindless_image_store` to a 2D float image. It writes no buffer (M). So C4 cannot write an argument or count buffer.
+- The fold admits a draw when the open compute batch wrote its arguments or count, or writes a target of the bound
+  framebuffer (R, `agx_win32_fold_candidate`). R5's first draw is admitted with C4 open, so the clause that fires
+  is the TARGET one: C4's image is R5's colour 0, which R5 loads (15.1). This confirms 13.2's inference.
+- The three NOT_WRITER refusals per frame are R5's draws 2 to 4 (I, from the code: after draw 1 the recorded writer
+  of the target is R5 itself, so the target clause no longer holds, and the argument/count clauses never held).
+  They fold anyway through the sealed link (PF1c).
+- No "Flush writer due to: Indirect stream arguments/count" note exists in the steady tables (M): at R5's draws no
+  open batch is the writer of any argument or count buffer. Their last writer was submitted earlier: C0 or C2.
+  Which of the two the log cannot say (no resource identity in these rows): NOT MEASURED, and not needed for a
+  move to C2's tail.
+- Same reading for R1 and R3: admitted with C0 / C2 open; by which clause is not visible.
+
+### 15.4 Item 6(c): the EXP2974 range verdict for R5 is not what 13.5 hoped
+
+- The traced log holds `measure-d3d12-r6-admission` buckets only. Position 2 (R5): admitted 3, reasons 9 / 10 / 11 /
+  6 all 0, "other" 4664 of 4672; the no-prelude buckets are identical (M). R1 and R3 the same; R7 admitted 4664.
+- CORRECTION to 12 and 13.1: "reason 13" was never read from a receipt. The real verdict's "other" is 13 by the code
+  (the fold flag is checked first, and 15.2 shows the fold happens). I.
+- The no-prelude verdict is computed without the fold flag (R, `AgxD3d12JobRenderTaRefusal(j, 0)`), so its "other"
+  is not 13. Of the remaining codes 1 and 2 are excluded by R7 being admitted in the same executions, which leaves
+  12: a global UAV barrier after the compute batch with UAVs on both sides (I, by elimination). This is the app's
+  own barrier between C4 and R5 that the line found in EXP2298/2299.
+- So with the kernel moved away, R5 is still refused, by reason 12; and the range verdict behind it (10 or 0 after
+  OV6c) has never been observed, because 12 is tested before the ranges.
+
+### 15.5 The placement option (fold R5's expansion into C2): legal, three gates deep, <= 0.14 ms
+
+Design text.
+- What moves: R5's four expansion kernels leave C4's tail and become the last dispatches of C2 (after C2's own
+  kernel for R3). C4 then holds bdb1944a alone.
+- Why it is legal: the kernels read only R5's argument and count buffers and the index buffer state; none is
+  written by C4 (15.3). C4 does not read the stream.
+- Invariant (deterministic, a unit test pins it): a stream expanded ahead is used by its draw only if no batch
+  recorded a write to that draw's argument range, count range or index buffer between the expansion and the draw;
+  otherwise the draw expands again exactly as today. The expansion is placed after the last writer's batch, never
+  before.
+- What it needs in the driver, all UMD:
+  1. Lookahead in the replay. C2 is flushed when C4's dispatch is replayed, before R5's draws are seen. The owner
+     replays a recorded list, so it can scan ahead from a Dispatch to the next pass's counted draws and issue
+     their expansion first; it needs R5's index-buffer and signature state before R5's commands are replayed.
+     This is the large part. Its CPU cost per frame is NOT SIZED.
+  2. The fold mark must name the pair. Today both batches of a fold carry a mark and refuse OV5 against any
+     neighbour. R5 would be marked with C2, and must stay refusable against C2 only. Expected receipt change:
+     R5's real verdict leaves 13.
+  3. Reason 12 must become a range test. A global UAV barrier orders UAV accesses; if R5's vertex-stage ranges and
+     C4's write ranges are exact and disjoint, the TA cannot see C4's writes. C4's writes are one image (15.3).
+     Expected: 12 -> 0 or 10.
+  4. If 10 appears, it is OV6b's question again (a vertex-stage root UAV binding against a whole resource).
+  5. Then OV5 itself: the KMD waiver is off (KEEP-OFF after EXP2294-2297) and carries the EXP2214 reset history.
+- Prediction: R5's pre-3D phase 0.18 (KMD view) to 0.22 ms (firmware view) minus 0.04 ms start latency = at most
+  0.14 ms per frame (M bound, 0.8 % of the frame), minus the replay cost of step 1. No kernel time is removed; it
+  moves from C4 to C2. R1 and R3 are not helped: Apple does not overlap them either (0 % early starts, 11).
+- Offline proof it needs: (a) unit test of the invariant on a synthetic list C(writes args) R C(writes target) R,
+  RED = kernel in the second compute batch, GREEN = in the first; (b) the job-barrier tests for steps 2 and 3;
+  (c) one receipt-only traced run showing R5's verdict 0 before any waiver run.
+- My recommendation: do not start it now. Five steps for at most 0.14 ms, behind a lever (OV5) whose only measured
+  A/B was neutral. It ranks below C4 and C0 codegen.
+
+### 15.6 Option B (native indirect draw, no kernel): not available in GravityMark
+
+- All seven counted draws carry a count buffer and MaxCommandCount 120000 (15.1, M). A native indirect draw can
+  replace only a draw whose record count the driver knows when it records the draw. None qualifies.
+- So the kernels' time (0.195 ms, the line's old figure) cannot be removed this way. What remains open is whether
+  the kernels themselves can be cheaper; I have not read their cost model.
+- How the Metal port draws the same asteroids without a counted multi-draw is still unknown: needs the Metal call
+  trace (pending instrument).
+
+### 15.7 Task D: R5's pass configuration against Apple's encoder 16
+
+- The comparison cannot be made from the two captures. The Apple capture (mtlsplit) records kind, command buffer,
+  encoder index and GPU start / end only: no attachments, formats, load / store actions, draws or tile data.
+- Our side (M): 1280x720, 1 sample, 8 bytes per sample, 32x32 tiles; four counted indexed draws; clears nothing;
+  loads depth and colour 0; depth bound; TVB overflow count 0 in all 18883 rows (no partial render).
+- Apple side, the one structural fact the capture gives (M, 10042 frames): the R5 work is TWO encoders. Encoder 16
+  spans 3.93 ms (median, including its overlap with compute 15); encoder 17 is a separate pass of 0.071 ms that
+  starts 0.037 ms after 16 ends. On our side the same slot is one batch.
+- Largest candidate difference I can name, NOT PROVEN: our R5 starts its 3D stage by loading two full attachments
+  (depth and RGBA16F colour) per tile. Whether Apple's encoder 16 loads the same two is unknown.
+- How to test it: our side with one receipt, by emitting the existing render trace row (ZLS control, background
+  and end-of-tile programs; today only for multisampled passes) for R5 in a diagnostic run. Apple's side needs the
+  Metal call trace or a GPU frame capture: load / store actions and attachments of encoders 16 and 17.
+
+### 15.8 Additions to the NOT COVERED list (14)
+
+- GPU time of the seven folded kernels on 3040, per batch.
+- Which of C0 / C2 last writes each counted draw's argument and count buffers.
+- R5's range verdict (10 or 0) once reason 12 is set aside.
+- CPU cost of a replay lookahead.
+- Apple's pass configuration for encoders 16 and 17, and what encoder 17 is.
+- Fragment shaders e22a5191 (R5) and 42322fdf (R7): still not captured.
