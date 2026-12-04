@@ -1539,3 +1539,59 @@ Addendum to 33 (16:59Z): the count that decides form A (M, the planet shader's N
   candidate compile a pure function of a target bit, so the per-function keep rule stays as it is.
 - Expected in production shape (I): inner bodies 45.7 -> about 40 (the four chain instructions and the 16-bit copy
   leave every inner loop), half-registers at or below 231, threads 448 or better. To be measured.
+
+## 34. Why Apple needs one instruction for the array layer (2026-12-04 17:01Z, last shell command 17:00:33Z)
+
+(1) Apple's instruction (M, oracle listings m245 and m164):
+- Every array sample's layer is produced by `convert f_to_u16, <16-bit dest>, <float coordinate>, rtz`: a float to
+  unsigned 16-bit conversion that rounds TOWARD ZERO. 21 such conversions in the planet shader, 10 in the C4
+  kernel. No round, no clamp, before or after.
+- They come in threes per coordinate (for example three conversions of the same register at one site in the outer
+  body and two in inner loops), matching our three rounds per coordinate (33). So Apple has not hoisted anything:
+  it simply emits one instruction where we emit five.
+- The 16-bit result sits in the register next to the two coordinates of the `texture_sample`, which is how the
+  sample takes its layer.
+
+(2) Does Apple ever clamp: no. All 31 conversions are of run-time values (the cascade or layer index is computed
+in registers); none is followed by a comparison or select on the layer. There is no clamp anywhere in the two
+shaders.
+
+Where the difference comes from (R, I):
+- In Metal's shading language the array index of a sample call is an unsigned integer argument. The conversion
+  from float is the application's own cast in its shader source, which truncates: that is the `rtz`. Rounding to
+  nearest is not Metal's job at this site, and the driver adds no clamp, so an out-of-range index is either
+  clamped by the hardware or simply not defined on Metal. Which of the two: not known from the code.
+- In Direct3D the array index is the third component of the float coordinate; the API defines it as rounded to the
+  nearest integer and clamped to the last layer. That work falls to the driver unless the hardware does it.
+
+(3) Asahi (R, `agx_nir_lower_texture.c`): it emits round-to-even, then `fmax(x, 0)` before the conversion, then
+`umin` with the layer count, then keeps the low 16 bits. Its comments give the reasons: the `fmax` is there
+"to avoid undefined behaviour when constant folding", stated as load-bearing on x86 builds, i.e. a property of the
+compiler's own host arithmetic, not of the GPU; the `umin` is "for out-of-bounds handling", with no statement that
+the hardware fails to clamp; a flag exists to skip the clamp. The conversion itself is emitted with round toward
+zero; the back end's conversion instruction takes a rounding mode operand (our own listing has `rte` on another
+conversion).
+
+(4) Our D3D pass in front (R): it supplies the last-layer value from the preamble instead of a descriptor read;
+the chain shape (round, max with 0, convert, min, 16-bit split) is Asahi's.
+
+What follows for Direct3D, by how much is provable today:
+- Provable without any hardware fact: round-to-even followed by a truncating conversion is the same as ONE
+  conversion in round-to-nearest-even mode. Five instructions become four with no change of result.
+- Needs one hardware fact each:
+  a. if the float-to-unsigned conversion of a negative value gives 0 on the GPU, the `fmax` is redundant there
+     (it stays for the compiler's constant folder only): four become three;
+  b. if the texture unit clamps an out-of-range layer to the last one, the `umin` is redundant: three become two
+     (conversion + 16-bit copy), and with a direct 16-bit conversion, as Apple does, ONE.
+- So the floor is Apple's single instruction, reached only if both a and b hold; without them the floor is the
+  rounding-mode merge (4) or LAYER-LICM's hoist and sharing.
+
+The probe that settles a and b (for the GPU line; read-only for the driver, one shader):
+sample a small array texture whose layers hold distinct constants, with the layer coordinate set to -1.0, -0.4,
+0.5, 1.5, 2.5, 3.5, layers - 0.6, layers, layers + 10 and a large value, in two compiles: the standing lowering and
+one that emits only the conversion (round-to-nearest-even mode, no max, no min). Equal outputs on every input =
+both a and b hold. A difference only for negative inputs = b holds, a does not; only above the last layer = a
+holds, b does not. Record what the unclamped compile returns in each case (layer 0, last layer, border, or
+garbage): that is the hardware's behaviour.
+
+Unknown after this reading: the hardware's behaviour for an out-of-range layer and for a negative conversion.
