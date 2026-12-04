@@ -1520,3 +1520,22 @@ Design for the planet shader (not written):
 - Form B, Apple's way with the pressure: park the long-lived value on the stack before the loops and reload it in
   the outer body (27). That is the allocator work the line is doing as PS-RA; LAYER-LICM would then fit under it.
 - I would try A first: it removes the instructions without asking the allocator for anything.
+
+Addendum to 33 (16:59Z): the count that decides form A (M, the planet shader's NIR in the line's dump).
+- 49 layer rounds over 17 distinct coordinates: 16 coordinates are rounded three times each (twice inside inner
+  loops one level deeper, once at the coordinate's own level), 1 once.
+- Every one of those coordinates has exactly three uses, and all three are layer rounds. The float coordinate is
+  used for nothing else.
+- The three rounds of one coordinate are the same computation on the same operand. They are not merged today, so
+  none of them dominates the others (the one at the coordinate's level comes after the loops or in a sibling
+  branch).
+- Consequence for form A: one chain per coordinate, placed at the end of the block that defines the coordinate,
+  replaces three. The coordinate then dies at that point, so the register cost is negative: a 32-bit value is
+  replaced by the chain's 16-bit result. 49 chains become 17, and none stays in an inner loop.
+- It can still be done in the back end without touching NIR (design, not written): keep a table keyed by the
+  coordinate and the chain's other operands; the first chain met for a key is emitted at the end of the
+  coordinate's defining block and its results are remembered; every later chain with the same key emits only a
+  copy of the remembered result into its own name, which the back end's copy propagation removes. That keeps the
+  candidate compile a pure function of a target bit, so the per-function keep rule stays as it is.
+- Expected in production shape (I): inner bodies 45.7 -> about 40 (the four chain instructions and the 16-bit copy
+  leave every inner loop), half-registers at or below 231, threads 448 or better. To be measured.
