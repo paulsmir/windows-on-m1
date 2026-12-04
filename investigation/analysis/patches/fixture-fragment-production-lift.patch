@@ -1,0 +1,22 @@
+diff --git a/tests/dxil_agx_cost_fixture.c b/tests/dxil_agx_cost_fixture.c
+index 4367aca3f..be47cc0e1 100644
+--- a/tests/dxil_agx_cost_fixture.c
++++ b/tests/dxil_agx_cost_fixture.c
+@@ -1720,7 +1720,7 @@ main(int argc, char **argv)
+       return selftest_index_masks();
+    if (argc > 1 && !strcmp(argv[1], "--selftest-max-layer"))
+       return selftest_max_layer();
+-   if (production && (!root_views || !d3d_robust || in_bounds || soft_fault || fs_backend)) {
++   if (production && (!root_views || !d3d_robust || in_bounds || soft_fault)) {
+       fprintf(stderr, "--production: %s\n",
+               !root_views ? "--root-views=UAV,CBV is required (the shader's measure-d3d12-root-views masks, 0,0 for none)"
+                           : "--no-d3d-robust, --assume-in-bounds, --soft-fault and --fs-backend are not the production shape");
+@@ -1813,7 +1813,7 @@ main(int argc, char **argv)
+       nir = r.nir;
+    }
+ translated:
+-   if (production && nir->info.stage != MESA_SHADER_COMPUTE) {
++   if (production && nir->info.stage != MESA_SHADER_COMPUTE && !fs_backend) {
+       fprintf(stderr, "--production: compute shaders only (stage %s)\n", mesa_shader_stage_name(nir->info.stage));
+       return 2;
+    }

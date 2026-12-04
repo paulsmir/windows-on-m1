@@ -1482,3 +1482,41 @@ Prediction for hardware (I): C4's inner bodies 7 % shorter; if the shadow loops 
 being alone in its job apart from the folded expansion kernels.
 NOT DONE: hardware; the fragment production shape; the full host suite; a CHANGES.csv row; the existing pinned
 tests were not rerun against this branch (the switch is off by default, so they should be those of VECLICM v2).
+
+## 33. LAYER-LICM on the planet shader in production shape: rejected by its own keep rule (2026-12-04 16:58Z)
+
+Harness: the line's r20 builder does not apply to today's fixture source (its fourth source patch finds no anchor).
+Instead I lifted, locally and uncommitted, the two checks by which the fixture's own `--production` mode refuses a
+fragment shader (`patches/fixture-fragment-production-lift.patch`, two lines). With `--production --soft-fault-loads
+--root-views=7,1 --fs-backend` on my branch (63c93bcff + VECLICM v2 + LAYER-LICM) the planet shader compiles at
+5861 instructions, 231 half-registers, 448 threads, 0 spills, 37 loops, 40254 code bytes; the guest receipt on 3040
+is 5860 / 231 / 448 / 0 / 37 / 40244. One instruction and ten bytes apart, on a different source revision: close
+enough to measure a variant, not proven identical to the line's harness.
+
+Result (M), candidate compile against the plain one, both as RC122 leaves them:
+- candidates 192 (32 loops, 6 chain instructions each);
+- depth-weighted instructions in loops 6819 -> 6719; all instructions 5861 -> 5890;
+- half-registers 231 -> 239, threads 448 -> 384, spills and fills 0.
+The variant costs an occupancy step, so the keep rule rejects it and the shipped binary is unchanged (same hash
+with the switch on). The rule did its job; the lever is not delivered for the planet shader in this form.
+
+Answer to the C4 question (M, NIR of the kernel): of its 25 layer rounds, 14 sit two loops deep with a coordinate
+defined one loop out, 2 sit three deep with the coordinate two deep, 7 are at the depth of their coordinate, 1 is
+outside loops. So in C4 the coordinate is computed in the enclosing loop's body: one level of hoist is all there
+is. And Apple has NOT hoisted its conversion: in the matched body it sits inside the loop, as one instruction with
+no clamp. Apple's "1.0 per body" are other things (a reciprocal, a swap).
+
+Design for the planet shader (not written):
+- Why the per-loop form costs registers here: each hoisted chain result is a new value live across its loop while
+  the float coordinate it came from stays live too (other loops still need it). With 231 of 232 half-registers
+  there is no room.
+- Form A, share per coordinate: build the chain once, right after the coordinate's own definition, and let every
+  loop that samples with that coordinate and texture use the one result. If the coordinate is then used only as a
+  layer, it dies there and the pressure falls by one half-register instead of rising (the result is 16 bits where
+  the coordinate is 32). Needs the consumers to refer to one shared value, which the back end cannot do without
+  changing what NIR names; so this form belongs before the back end: in the texture lowering, emit the chain at
+  the coordinate's definition when that dominates the sample, keyed by coordinate and texture. To keep the
+  per-function keep rule it needs a second NIR per variant, or a rule at shader level.
+- Form B, Apple's way with the pressure: park the long-lived value on the stack before the loops and reload it in
+  the outer body (27). That is the allocator work the line is doing as PS-RA; LAYER-LICM would then fit under it.
+- I would try A first: it removes the instructions without asking the allocator for anything.
