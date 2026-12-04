@@ -1,0 +1,254 @@
+[
+ {
+  "hash": "2286332c1f20788f",
+  "off": [
+   760,
+   117,
+   832,
+   0,
+   5374
+  ],
+  "on": [
+   736,
+   117,
+   832,
+   0,
+   5232
+  ],
+  "fnv_on": "eae5dbea",
+  "fnv_off": "7ad275a2",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "289fbf2f9f0d0b9d",
+  "off": [
+   860,
+   127,
+   832,
+   0,
+   5842
+  ],
+  "on": [
+   836,
+   127,
+   832,
+   0,
+   5698
+  ],
+  "fnv_on": "d46230b3",
+  "fnv_off": "4edbd042",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "32d245d452716231",
+  "off": [
+   838,
+   119,
+   832,
+   0,
+   5924
+  ],
+  "on": [
+   814,
+   119,
+   832,
+   0,
+   5780
+  ],
+  "fnv_on": "78535839",
+  "fnv_off": "cefcb012",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "3467e84ef582ac2c",
+  "off": [
+   772,
+   119,
+   832,
+   0,
+   5440
+  ],
+  "on": [
+   748,
+   119,
+   832,
+   0,
+   5296
+  ],
+  "fnv_on": "88d6b37d",
+  "fnv_off": "af8275c9",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "6cf11e8ab1db88bf",
+  "off": [
+   804,
+   111,
+   896,
+   0,
+   5398
+  ],
+  "on": [
+   780,
+   111,
+   896,
+   0,
+   5254
+  ],
+  "fnv_on": "a2fee0ec",
+  "fnv_off": "d150910c",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "7626aaca65b3a258",
+  "off": [
+   1116,
+   111,
+   896,
+   0,
+   7344
+  ],
+  "on": [
+   1088,
+   111,
+   896,
+   0,
+   7176
+  ],
+  "fnv_on": "7b2c6c38",
+  "fnv_off": "720525c4",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "a8260e4297efffb3",
+  "off": [
+   801,
+   127,
+   832,
+   0,
+   5400
+  ],
+  "on": [
+   777,
+   127,
+   832,
+   0,
+   5256
+  ],
+  "fnv_on": "b6da3df7",
+  "fnv_off": "a423c49a",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "ba7ff599686eb3e1",
+  "off": [
+   829,
+   117,
+   832,
+   0,
+   5868
+  ],
+  "on": [
+   805,
+   117,
+   832,
+   0,
+   5724
+  ],
+  "fnv_on": "c04434ed",
+  "fnv_off": "600358f2",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "de951f8f520e6881",
+  "off": [
+   1212,
+   127,
+   832,
+   1,
+   8260
+  ],
+  "on": [
+   1188,
+   127,
+   832,
+   1,
+   8116
+  ],
+  "fnv_on": "bf5ed06a",
+  "fnv_off": "ce1a0c09",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "e415b41eb74fd86e",
+  "off": [
+   884,
+   111,
+   896,
+   0,
+   5964
+  ],
+  "on": [
+   860,
+   111,
+   896,
+   0,
+   5822
+  ],
+  "fnv_on": "2da5fcdb",
+  "fnv_off": "52b5e928",
+  "worse": false,
+  "guest_eq": false
+ },
+ {
+  "hash": "ee6509b6369f607b",
+  "off": [
+   1297,
+   103,
+   1024,
+   0,
+   8646
+  ],
+  "on": [
+   1269,
+   103,
+   1024,
+   0,
+   8482
+  ],
+  "fnv_on": "6ba04863",
+  "fnv_off": "2a759a2d",
+  "worse": false,
+  "guest_eq": true
+ },
+ {
+  "hash": "fc87b2869726b186",
+  "off": [
+   1149,
+   127,
+   832,
+   1,
+   8018
+  ],
+  "on": [
+   1124,
+   127,
+   832,
+   1,
+   7876
+  ],
+  "fnv_on": "5a6641c7",
+  "fnv_off": "7193d752",
+  "worse": false,
+  "guest_eq": true
+ }
+]

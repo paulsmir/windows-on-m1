@@ -931,3 +931,42 @@ Checks on existing logs first (shell, in the next gap, after the patch v2 sweep)
 2. Correlate the per-group (and split-arm per-kernel) slope with memory traffic per thread: device loads and
    stores per executed thread from the compiled code, weighted by grid; and with launch count.
 3. Read the macOS power captures and our GP1c tables for anything comparable under load.
+
+## 20. VECLICM v2: backend-only, under the keep rule, default on (2026-12-04, gap 15:55-16:00Z)
+
+Files in `investigation/analysis/patches/`: `VECLICM-v2-a31c66ccc.patch` (git format-patch of my branch
+`claude/gpu-gap-veclicm`, one commit on a31c66ccc: script, `tests/test_vec_licm.py`, `tests/data/vec_licm_fnv.json`),
+`VECLICM-v2-po1-63c93bcff.patch` (the same change as a diff on the PO1 standing source), `veclicm_v2_apply.py`
+(the anchor-checked editor that produced both), and the two receipt sets as JSON. v1 files stay for the record.
+
+- Form: NIR is not touched. A store inside a loop whose value is a 32-bit vecN of channels that are constants or
+  defined outside that loop and not read by anything else inside it is a candidate. Candidates are counted in every
+  compile. Only a compile with the new target bit builds the vector once at the end of the block before the loop.
+- Keep rule, in `agx_win32_compile_function`, after the ladder, C-ORDER / C-ROW and O1, before the RC122 pack:
+  compile the chosen variant with the bit; compare both sides as they end up after RC122; keep only with fewer
+  instructions and no cost in threads, GPRs, spills, fills or scratch.
+- Order of the three rules and why it is deterministic: C-ROW fixes the schedule, this fixes the store form on that
+  schedule, RC122 packs the result. Each step reads only the previous step's result and the process switches.
+- Switch: default on; `APPLE_AGX_VEC_LICM=0` exactly is the kill switch; no receipt, no diagnostic.
+
+Results (M):
+- a31c66ccc + v2, 82 captured compute kernels: kill switch byte-identical to a31c66ccc 82 of 82; default changes
+  12, all with fewer instructions at equal threads, GPRs and spills; 70 identical, among them bdb1944a, 7aa43c6c and
+  fc968f7a. 520e6881 now improves (1212 -> 1188); v1 made it worse.
+- 97efffb3 801 -> 777 (code 5400 -> 5256), b1db88bf 804 -> 780; threads 832 / 896 and GPRs 127 / 111 unchanged.
+- PO1 standing source 63c93bcff (gpu/po1-standing) and ba0fc0e11: the editor applies with every anchor found once.
+  Built and swept on 63c93bcff: the same 12 kernels change, all better. Their binaries differ from the a31c66ccc
+  set (PO1 itself changes 51 of the 82 compiles), so the kit must use the PO1 receipt set
+  (`VECLICM-v2-receipts-po1-63c93bcff.json`: instructions, code bytes, threads, GPRs, binary hash per kernel).
+- Test: 4 of 4 pass on both sources. On PO1 the "kill switch = tree without the feature" pin is taken from the
+  kill-switch compile itself; the independent proof of that equality is the a31c66ccc run.
+- Compile cost: three extra compiles for a function with a candidate store, none for the others. Summed over the
+  82 kernels on this host: 1.8 s (a31c66ccc), 2.0 s (v2, kill switch), 1.9 s (v2, default), process start
+  included: the addition is inside the measurement noise here. Not measured on the guest.
+- Existing tests that fail with the new default, for integration to update (5 tests, 18 subtest failures):
+  `test_sched_row` (`test_default_is_the_full_crow_compile_and_the_skip_is_byte_identical`,
+  `test_all_gm_compute_compiles_keep_rule`), `test_d3d12_shared_load_cse` (`test_off_is_byte_identical_...`,
+  `test_real_kernels_drop_rereads_without_cost`), `test_d3d12_latency_schedule`
+  (`Projection.test_context_fields_are_appended`). The first four pin default binaries; the last pins the context
+  struct's tail. I did not change them.
+- NOT DONE: hardware; the full host suite; a CHANGES.csv row (nothing is integrated).
