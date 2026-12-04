@@ -9186,3 +9186,16 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   C-WAR read jobsplit3 compute_exact_ms_per_frame: gain >= max(0.05, 2 x off spread).
 - Owner word 2026-12-03: manual Defender signature update before each series allowed
   (signature trigger only).
+
+
+## UPDATE 2026-12-04T01:10Z (architect): L1 DROP, C-ORDER packaged, K48SO raw
+
+- EXP3080: KIT DEFECT (L1CSE2 kit refused its own candidate; split-replay marker listed as forbidden). Fixed in the r2 reseal; kits now run every pre-boot gate on the real candidate (preboot-real + negative case).
+- EXP3081 L1CSE2 r2 (package 30.0.3033.0): KIT STOP at all-keep (armcheck corpus covered 82 of 181 compiled compute shaders). Valid arms, jobsplit3 ms/frame: off 11.316 / 11.303, k48 11.310, k49 11.312, de951f8f 11.314, traversal 11.393. Per launch k48 -0.0106 ms, k49 -0.0031 ms; multi-job traversal shapes slow down ~5 %.
+  Architect ruling: L1 (shared-load CSE) = DROP as standing candidate; stays a default-off diagnostic switch.
+- Corpus coverage: GravityMark compiles 181 compute shaders, fixture corpus holds 82, covered dispatch share 86 %. Four dispatched kernels are uncovered (two at 52544 dispatches). Fixture differs from the real UMD in 3 kernels: fixture defect, RED test ordered.
+- C-WAR: commit 0fea46818e3fb8748181d46a7242aaf907247a1d (gpu/ra-war), package 30.0.3034.0. KIT-CWAR retired unrun; measured as one arm of KIT-CORDER.
+- C-ORDER (scheduler selection preference + memory-chain split, ATOMIC CONTRACT): commit 044a96b5dfa77505294a0aa146ed541c99dfdbc3 (gpu/sched-order), package 30.0.3035.0, SHA256SUMS 76306b1fa61f5bd3f6293a40e8ef3fe48924d3e7ce96a79c345ac80c3c0a927d. Fixture independent-load rounds: traversal 12 -> 2, k49 14 -> 11, k48 1 -> 0. Predictions: traversal 0.045 ms/pos, k49 0.015, k48 0.003. Not measured on hardware yet; KIT-CORDER in assembly.
+- EXP3082 K48SO: registered verdict INCONCLUSIVE (|SO - SOR| 0.0031 > r 0.0015). Instrument PASS: SM saving 0.0869 CI [0.0851, 0.0886]. Arm medians ms: oF 0.7320 / 0.7313, SO 0.6435, SM 0.6447, SOR 0.6466.
+  Planning reading (hypothesis, not a verdict): SO and its repeat bracket SM, so the slot merge is not resolvable and the row-load order carries segment M. Next compiler step: C-ROW without S-LATE.
+- Next causal target: KIT-CORDER on hardware (KEEP rule on jobsplit3), then C-ROW RED/GREEN + package.
