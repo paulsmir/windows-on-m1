@@ -2215,7 +2215,7 @@ typedef struct _ADMISSION_PAGING_RECEIPTS {
   /* Only the serial worker writes this snapshot. Keep the 3912-byte buffer
    * off the kernel stack; publishers touch LiveWait under Lock only. */
   ADMISSION_G3_LIVE_WAIT_RECEIPT LiveWaitSnapshot;
-  /* POOL-PROBE Wom1PoolAllocProbe (928 bytes): staged copy, and the
+  /* POOL-PROBE Wom1PoolAllocProbe (1296 bytes since version 2): staged copy, and the
    * worker's snapshot kept off its stack like LiveWaitSnapshot. */
   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbe;
   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbeSnapshot;

@@ -51,4 +51,18 @@ void AdmissionPoolAnalyzeFrames(const unsigned long long *Frames,
                                 unsigned long long FrameCount,
                                 ADMISSION_POOL_ATTEMPT *Attempt);
 
+/* P1 (start stall, relaxed contiguity): the GPU page needs four 4 KiB frames
+ * that are adjacent and 16 KiB aligned; the order in which Windows lists them
+ * does not matter. AdmissionPoolSortFrames sorts a frame array ascending in
+ * place (heap sort: no recursion, no allocation). AdmissionPoolCountGroups
+ * counts, in a SORTED array, the complete aligned groups of GroupFrames
+ * frames (a power of two): every k with all of [k * GroupFrames,
+ * (k + 1) * GroupFrames) present. A frame listed twice counts once.
+ * 0 for a null array or a GroupFrames that is not a power of two. */
+void AdmissionPoolSortFrames(unsigned long long *Frames,
+                             unsigned long long FrameCount);
+unsigned long long AdmissionPoolCountGroups(const unsigned long long *Sorted,
+                                            unsigned long long FrameCount,
+                                            unsigned long long GroupFrames);
+
 #endif

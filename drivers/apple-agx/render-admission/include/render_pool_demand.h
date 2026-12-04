@@ -205,13 +205,17 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
  *   3 A2 MmWriteCombined 64 KiB CHUNKS     9 D1 MmWriteCombined      0 PREFER
  *   4 B3 MmCached        64 KiB CHUNKS    10 B6 MmCached        64 KiB CHUNKS
  *   5 C1 MmWriteCombined 256 KiB CHUNKS   11 A3 MmWriteCombined 64 KiB CHUNKS
+ * Version 2 (P1, start stall, relaxed contiguity) appends two arms that ask
+ * for no chunks at all, and two fields for every arm:
+ *  12 E1 MmWriteCombined      0 MM_ALLOCATE_FULLY_REQUIRED (no contiguity flag)
+ *  13 D2 MmWriteCombined      0 PREFER (arm 9 again, at the end)
  * Layout: all unsigned long long, in this order:
- *   Version (1), Arms (12), PerArm (8), FieldsPerArm (9),
+ *   Version (2), Arms (14), PerArm (8), FieldsPerArm (11),
  *   TriggerSlabAllocCalls, TriggerSlabFastMisses, TriggerSlabChunked (the
  *     pool's SlabAllocCalls/SlabFastMisses/SlabChunked at the trigger, the
  *     triggering slab included),
  *   ProbeUs (wall time of the whole probe, microseconds),
- *   Arm[12][9], per arm in this field order:
+ *   Arm[14][11], per arm in this field order:
  *     0 Calls       MmAllocatePagesForMdlEx calls (PerArm).
  *     1 Ok          calls that returned an MDL of exactly 2 MiB.
  *     2 SumUs       total time of the calls, failed ones included (us).
@@ -226,13 +230,19 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
  *                   of every Ok MDL) that also were first frames of the
  *                   previous arm's granules; 0 for arm 0.
  *     8 FreeUs      total time of the arm's MmFreePagesFromMdl calls (us).
+ *     9 Quads16     over the Ok MDLs: complete 16 KiB-aligned groups of four
+ *                   frames found in the MDL in ANY order (the frame list is
+ *                   sorted first); 128 per MDL at most. What one GPU page
+ *                   needs.
+ *    10 Groups64    the same for 64 KiB-aligned groups of 16 frames; 32 per
+ *                   MDL at most. Field 5 is this test in list order.
  * A NULL MDL counts only in Calls and the time fields; a short MDL is held
  * with the others, freed with them (its free counts in FreeUs), and is not
  * inspected. */
-#define ADMISSION_POOL_ALLOC_PROBE_VERSION 1u
-#define ADMISSION_POOL_ALLOC_PROBE_ARMS 12u
+#define ADMISSION_POOL_ALLOC_PROBE_VERSION 2u
+#define ADMISSION_POOL_ALLOC_PROBE_ARMS 14u
 #define ADMISSION_POOL_ALLOC_PROBE_PER_ARM 8u
-#define ADMISSION_POOL_ALLOC_PROBE_FIELDS 9u
+#define ADMISSION_POOL_ALLOC_PROBE_FIELDS 11u
 #define ADMISSION_POOL_ALLOC_PROBE_CALLS 0u
 #define ADMISSION_POOL_ALLOC_PROBE_OK 1u
 #define ADMISSION_POOL_ALLOC_PROBE_SUM_US 2u
@@ -242,6 +252,8 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
 #define ADMISSION_POOL_ALLOC_PROBE_CONTIG_2M 6u
 #define ADMISSION_POOL_ALLOC_PROBE_REUSED 7u
 #define ADMISSION_POOL_ALLOC_PROBE_FREE_US 8u
+#define ADMISSION_POOL_ALLOC_PROBE_QUADS16 9u
+#define ADMISSION_POOL_ALLOC_PROBE_GROUPS64 10u
 typedef struct _ADMISSION_POOL_ALLOC_PROBE_RECEIPT {
   unsigned long long Version, Arms, PerArm, FieldsPerArm;
   unsigned long long TriggerSlabAllocCalls, TriggerSlabFastMisses;

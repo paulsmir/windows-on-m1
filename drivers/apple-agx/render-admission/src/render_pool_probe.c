@@ -39,3 +39,69 @@ void AdmissionPoolAnalyzeFrames(const unsigned long long *Frames,
     }
   }
 }
+
+/* P1: heap sort, ascending, in place. */
+void AdmissionPoolSortFrames(unsigned long long *Frames,
+                             unsigned long long FrameCount) {
+  unsigned long long start, end;
+  if (Frames == (void *)0 || FrameCount < 2ULL) return;
+  for (start = FrameCount / 2ULL; start-- > 0ULL;) {
+    unsigned long long root = start;
+    for (;;) {
+      unsigned long long child = root * 2ULL + 1ULL, swap = root, value;
+      if (child >= FrameCount) break;
+      if (Frames[swap] < Frames[child]) swap = child;
+      if (child + 1ULL < FrameCount && Frames[swap] < Frames[child + 1ULL])
+        swap = child + 1ULL;
+      if (swap == root) break;
+      value = Frames[root];
+      Frames[root] = Frames[swap];
+      Frames[swap] = value;
+      root = swap;
+    }
+  }
+  for (end = FrameCount - 1ULL; end > 0ULL; --end) {
+    unsigned long long root = 0ULL, value = Frames[0];
+    Frames[0] = Frames[end];
+    Frames[end] = value;
+    for (;;) {
+      unsigned long long child = root * 2ULL + 1ULL, swap = root;
+      if (child >= end) break;
+      if (Frames[swap] < Frames[child]) swap = child;
+      if (child + 1ULL < end && Frames[swap] < Frames[child + 1ULL])
+        swap = child + 1ULL;
+      if (swap == root) break;
+      value = Frames[root];
+      Frames[root] = Frames[swap];
+      Frames[swap] = value;
+      root = swap;
+    }
+  }
+}
+
+unsigned long long AdmissionPoolCountGroups(const unsigned long long *Sorted,
+                                            unsigned long long FrameCount,
+                                            unsigned long long GroupFrames) {
+  unsigned long long index = 0ULL, groups = 0ULL;
+  if (Sorted == (void *)0 || GroupFrames == 0ULL ||
+      (GroupFrames & (GroupFrames - 1ULL)) != 0ULL)
+    return 0ULL;
+  while (index < FrameCount) {
+    const unsigned long long first = Sorted[index];
+    unsigned long long run = 1ULL, next = index + 1ULL;
+    /* An aligned frame followed by its GroupFrames - 1 successors; a frame
+     * listed twice is passed over. */
+    if ((first & (GroupFrames - 1ULL)) != 0ULL) {
+      ++index;
+      continue;
+    }
+    while (run < GroupFrames && next < FrameCount) {
+      if (Sorted[next] == first + run) ++run;
+      else if (Sorted[next] != first + run - 1ULL) break;
+      ++next;
+    }
+    if (run == GroupFrames) ++groups;
+    index = next;
+  }
+  return groups;
+}
