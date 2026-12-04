@@ -96320,3 +96320,70 @@ EXP3090 HARDWARE ACTUAL 2026-12-04T18:00Z (KIT-STHR-a31c66ccc, standing 30.0.304
 - Health: "PERF_GATE gravitymark_hd_perf PASS worst=47.600 baseline=47.007 delta=+1.26%"; "DISPLAYED_VERDICT PASS"; every arm resets=0 tdr4101=0 bugcheck_lines=0 device_removed_lines=0; DEFJUDGE OK x7 (1.463.602.0); "HOSTSUITES_SAMPLES 256 nonnone=0"; DISK_END OK; V857GATE OK.
 - End: "END_READBACK PASS bound=30.0.3040.0 [CHECK_INSTALLED bound PASS] [PREV_STATE OK staged=1 version=30.0.3040.0 bound=30.0.3040.0 problem=0] guard=ACCEPT (nothing staged or removed; the standing 3040 stays bound)"; "CHAIN3090_END rc=0". Guest up, 3040 bound.
 - Verdict: rejected (STREAM_THREADS DROP as a lever). Standing unchanged.
+
+EXP3091 HARDWARE BEFORE 2026-12-04T18:33:45Z:
+KIT-CPULOAD-a31c66ccc BEFORE (from KIT-STHR-a31c66ccc; architect ruling final 2026-12-04 ~16:05Z): PROBE-CPULOAD - the OPTWIN
+gather rows on the STANDING profile beside a CPU memory load (pair 1) and with the P cluster parked (pair 2). Measurement only:
+no package (the standing 30.0.3040.0 stays bound: SHA256SUMS 5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374,
+nothing staged or removed, the STHR no-stage boot), no m1n1 / Mu change, NO GravityMark in the boot.
+
+ATOMIC CONTRACT: none - two separate pairs in one boot, each read on its own:
+  pair 1 (load):    A1 | L1 | A2 | L2   L = the probe beside a CPU memory load
+  pair 2 (parking): A3 | P1 | A4 | P2   P = CPMINCORES1 0 (the Windows default: P cores may park, as macOS runs GravityMark with
+                    the P cluster asleep), saved at the pair start, set before each P arm and restored to the standing 100 and read
+                    back after it; covered by Pavel's standing PARK-1 permission (2026-11-18; EXP2983 used it the same way).
+HYPOTHESES (labelled, falsifiable):
+  H-L: GravityMark's own CPU-side memory traffic (P cores near 2988 MHz in our GM runs) slows the GPU memory path through the
+       shared 8 MiB SLC / DRAM; macOS parks those cores and does not pay it.
+  H-P: the P-cluster state itself (parked vs standing) changes the GPU memory path (the DRAM configuration follows the P
+       cluster), independent of CPU memory traffic.
+WHY THIS HYPOTHESIS:
+1. Frame regression (reviewer section 19): ours = 0.47 ms + 1.081 x macOS over 161 one-second bins, r 0.994; per group
+   (section 21): C0 x1.083, C4 x1.088, R5 3D x1.218 scale with load. A shared-resource contention would scale this way.
+2. Alone, the memory path is at parity (EXP2982 2026-11-27, same probe: G1u 1 / 4 / 64 MB GM 4.4847 / 12.1546 / 62.6630 ms vs
+   macOS 4.486 / 12.16 / 62.62, P6 99.2-100 %); EXP2269: dependent-load latency at parity. Every such probe ran with the CPU
+   idle; GravityMark never does.
+3. EXP2722: a pinned P-core spinner beside GravityMark cost 3..25 % (cause not separated); EXP2983: a load in the interactive
+   session runs the P cores at 2988 MHz (a SYSTEM task in session 0 runs on the E cluster only).
+PROBE: eoptwin6 sha256 a6847f5a02a162e5246c4cd597e078a498e3aafb727de774ba9d60d1bf871e9d (the EXP2392 / 2393 / 2982 probe), one
+  fresh process per arm, `only OPTWING1` (the G1 rows: G1/G1d/G1c and G1u/G1du/G1cu at 1/4/16/64 MB, N32 and GM shapes, 5 reps).
+  Rows read: primary G1u 4 MB and 64 MB GM shape; reported G1u 1 MB, G1du 64 MB, G1cu 64 MB; control G1u 16 MB.
+LOAD (L arms): the bench tool cpuload.ps1 (unchanged) as a task in the INTERACTIVE console session (schtasks /RU pavel /IT), NORMAL
+  priority (the tool sets it), affinity 0xF0 (CPU4-7 = the P cluster), 4 threads, 64 MiB buffer per thread (SHA256 over 64 MiB:
+  DRAM-streaming, beyond the 12 MiB P L2 and the 8 MiB SLC), started 20 s before the probe, ended after it; its per-10-s MB/s CSV
+  is fetched (the load is real only if every window holds >= 80 % of the first).
+VALIDITY (fail-closed per arm, the kit stops): the probe's own PASS line, "OPTWIN_RECORDS missing 0 oracle_bad 0", the primary rows
+  present with p6_pct >= 90; the guest probe hash a6847f5a. A1 must reproduce EXP2982 within 2 % on G1u 4 MB and 64 MB GM shape
+  (12.1546 / 62.6630 ms), else the kit stops (the stack changed: no reading).
+VALIDITY (per pair, the reading is INVALID): p6_pct of a primary row spread > 2 points across the pair's arms; pair 1: an L arm's
+  CPPC windows show the P cluster at p-state 1 in > 50 % (the load did not run on the P cores) or its load CSV fails; pair 2: a P
+  arm shows p-state 1 in < 90 % of its windows (the parking did not take) or has no CPPC state. P-cluster MHz, the P p-state 1
+  share and the dram_fast share are logged per arm (optwin_state.py = the bench optwin.py, from the HV CPPC lines).
+READINGS (architect, fixed before data), d = X / A - 1 on G1u 4 MB and 64 MB GM shape (X, A = the mean of the two arms' per_dispatch_ms):
+  - pair 1: L slower by >= 10 % on either primary row -> CONTENTION (H-L confirmed); both |d| < 3 % -> NONE; else INCONCLUSIVE.
+  - pair 2: |P - A| >= 5 % on either primary row -> P_STATE_MATTERS, the sign printed (H-P confirmed); both |d| < 3 % -> NONE;
+    else INCONCLUSIVE.
+  - the control row G1u 16 MB must move less than the primary rows for a CONTENTION / P_STATE_MATTERS word (else INCONCLUSIVE:
+    a global slowdown, not a memory-path one).
+  - both pairs NONE -> CPULOAD_CLOSED: the memory-path hypothesis is closed on today's stack; the load-scaled factor goes back to
+    code + firmware init (the SGX+0xd06030 read, RE F4) and the C4 N measurement becomes the main discriminator.
+STOPS / RECOVERY: the kit family's (temperature stop 94 C, guest unreachable, reset / TDR / bugcheck); a stop inside an L arm ends
+  the load task, inside a P arm restores the parking setting (up to 3 tries) and reads it back, before the kit exits (the stop
+  hook); the end read-back of the bound 3040 as the no-stage boot (END_READBACK). No GravityMark, no package change.
+BENCH TIME (I): launch + Wi-Fi ~4 min, validity / qgate / settle ~2 min (qgate up to 15), 8 probe arms x ~2 min + 30 s gaps +
+  2 load lead / tail ~1 min + parking set / restore ~1 min ~= 22 min, end read-back ~1 min: ~30 min.
+DISK: 8 probe stdout files + 2 load CSVs, a few MB; no UMD logs.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+Run: CAND_DIR=<experiments>/AGX-CROWS-a31c66ccc-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-cpuload;
+  final lines: evidence/gate/cpuload-summary.txt CPULOAD_VERDICT load / park (and CPULOAD_CLOSED when both NONE).
+
+BENCH ADDENDUM (KIT-CPULOAD, before the run, 2026-12-04):
+- Kit KIT-CPULOAD-a31c66ccc: SHA256SUMS d39f9d85 (60 entries, shasum -c bad 0; verified by the architect 16:50Z and the bench 16:50:49Z), BEFORE-CPULOAD b628313d, BASE.env 30.0.3040.0 / 23e826a5 / 170a91b4. CAND_DIR = the bound standing 3040 package AGX-CROWS-a31c66ccc-signed (SHA256SUMS 5e61c0b0). Nothing staged; no GravityMark.
+- Selftest: sealed kit dir is read-only; selftest run on a hash-verified writable copy (shasum -c bad 0 before and after): "SELFTEST_PASS" 16:51:14Z (architect accepted the copy-run procedure 2026-12-04). The launch runs from the sealed dir.
+- Run: same live guest as EXP3090 (3040 bound, END_READBACK PASS 17:54:19Z): CAND_DIR=<standing 3040 package> k48-boot.sh 3091 3090 EXP3090-sthr <this body>; evidence EXP3091-cpuload. PARK_PAIR not set (pair 2 runs). Temporary guest power setting CPMINCORES1 100 -> 0 -> 100 under the owner's standing PARK-1 word (2026-11-18); the END state must read 100/100.
+- Chain from chain-template-v3 (9ccf7e46): WUSTATE gate (NoAutoUpdate=1), quiet loop, hostsuites7 three NONE + MoUsoCoreWorker=0. Defender: see the signature line at SIGAT (either the -MMPC discriminator step run in the gap before, with SIGUPD_SKIP=1 here, or the step itself), recorded in the ACTUAL.
+- First-run gate on the pre-boot and the park save/set/restore steps; the bench stops on an environment defect without patching the sealed kit.
+- Gates and watchers: lastknown_fresh3 vs EXP3090-sthr (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, hostsuitewatch7. chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3091.sh sha256 a31a4a22223de3b4 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2c6d9f244.
