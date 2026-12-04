@@ -2213,7 +2213,7 @@ first use instead of at creation; the note of 2026-11-11 closed "deferred backin
 scored frames". Whether later backing helps the score depends on whether the pages are first touched in
 frames 2-3 anyway; the texture uploads say many are.
 
-## 49. Allocation part of the start stall as a production design (2026-12-04, written 20:2xZ, see commit time)
+## 49. Allocation part of the start stall as a production design (2026-12-04 20:20Z)
 
 Read first (state file and ledger digests of 2026-11-10 / 11): the six parked variants and one declined idea.
 | variant | what was run | verdict on record |
