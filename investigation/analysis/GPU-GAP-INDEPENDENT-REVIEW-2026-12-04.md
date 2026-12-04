@@ -1241,3 +1241,18 @@ counts. It needs EXECUTED counts on both sides for the planet shader, the way th
 3. Then: executed-instruction ratio near 1.0-1.1 means the 22 % is latency, occupancy and memory behaviour of our
    compile (driver-reachable in principle); a ratio near 1.2 means the work itself differs.
 NOT DONE: our DXIL was not read (no DXIL disassembler on this host; the dump is NIR); trip counts; executed counts.
+
+Addendum to 26 (16:19Z). The GPU line's C4 method (its note GPU-COLD-3 section 3b, listings under
+`.local/night-20261110/r17-shader-rows/` and the oracle): not a runtime count. It re-rolls our unrolled copies to
+one body per trip (dxc fully unrolled a constant 6-trip loop that Apple keeps as a loop) and multiplies body size by
+the constant trip count on both sides: 2053 against 1913 executed, 1.07 times, where the static ratio is 1.8.
+It warns that this works only for constant trip counts; the planet shader's ray-march loops are data-dependent, so
+there only per-iteration bodies can be compared.
+- Apple's side of that comparison, measured now (M, m245): 19 loops. Twelve are small inner bodies of 34 to 47
+  instructions with exactly one wait and one move each; five are 182 to 273 instructions; two enclose the rest
+  (821 and 1322 instructions).
+- Ours: not measured in the same way yet. The dump's listing is in the fixture's block form; the body sizes of our
+  37 loops need the address-form listing. The line's older datum for the same bodies: Apple 45 instructions and
+  1 wait against ours 67 and 3 waits at the time. If that still holds, the per-iteration ratio is about 1.5 in the
+  innermost loops, far above the 1.22 of the pass, which would make the inner bodies the place to look.
+  NOT VERIFIED on today's compile.
