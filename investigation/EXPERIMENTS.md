@@ -96158,3 +96158,24 @@ BENCH ADDENDUM (KIT-PO1R, before the run, 2026-12-04):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3089.sh sha256 97edfada52713452 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9bbcd5676.
+
+EXP3088 HARDWARE ACTUAL 2026-12-04T14:50Z:
+- Bridge standing boot on m1n1 23e826a5 + Mu 170a91b4: "STD3088 rc=0" at 13:42:08Z; "STANDING_BOOT_OK EXP3088 m1n1 23e826a5 mu 170a91b4 (PAIR line), 3040 bound OK" at 13:42:10Z. Guest left up for EXP3089.
+- Pre-series Defender step (owner decision 2026-12-03): "SIGUPD_BEFORE av=1.463.599.0", "SIGUPD_AFTER av=1.463.601.0", "SIGUPD_DONE rc=0" (13:46:07Z). Quiet loop try=1 busy=0 mousocore=0.
+- Verdict: confirmed (bridge done; the standing 3040 boot binds and runs).
+
+EXP3089 HARDWARE ACTUAL 2026-12-04T14:50Z (KIT-PO1R-ba0fc0e11, candidate 30.0.3041.0):
+- Start: samples HOSTSUITES7 NONE guest_MoUsoCoreWorker=0 at 14:09:20/36/52Z; "KIT_LAUNCH_ACTUAL (planned 141000)" at 14:10:00Z. Guard "AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3041.0-matches-record". TOOL_SUITE PASS=119 FAIL=0.
+- Verdict line, verbatim: "PO1_VERDICT PO1 fix dF +0.0023 CI [-0.0185, 0.0269] -> KEEP (not slower: pooled +0.0023 and each fix arm below 0.0515)".
+- "PO1_DF fix1 +0.0124 CI [-0.0187, 0.0421] r 0.0257 NEUTRAL", "PO1_DF fix2 -0.0050 CI [-0.0272, 0.0257] r 0.0257 NEUTRAL". Kernel PO1_D k48/k49/traversal/de951f8f: all NEUTRAL for fix1 and fix2 (l1-summary.txt).
+- Armchecks: leg1/leg2/leg3 "PO1_CHECK PASS setting=leg compiled=180 order_rows=180 thread_loss=0 | reported: equal_to_3040=180/180". fix1/fix2 "PO1_CHECK PASS setting=fix compiled=180 order_rows=180 thread_loss=0 | reported: compiled_leg=180 changed_set=3 covered_receipt_changes=['53aff18d', '40b40e14'] gprs_up=0 gprs_down=0; uncovered_changes=1 f1d41404 i136/c1014/t1024/g31->i136/c1016/t1024/g31". fix2 "PROMOTE_CHECK PASS receipts 180 reference 180 equal 180".
+- jobsplit3 compute_exact ms/frame (cov 1.000 every arm): p1 10.951, p2 10.939, leg1 11.082, fix1 11.089, leg2 11.069, fix2 11.086, leg3 11.083. Bench arithmetic of the KEEP rule (not a kit verdict): leg mean 11.0780, spread 0.014, threshold 0.050; fix1 +0.0110, fix2 +0.0080, pooled +0.0095: non-inferior.
+- Health: "PERF_GATE gravitymark_hd_perf PASS worst=47.866 baseline=47.007 delta=+1.83%"; "DISPLAYED_VERDICT PASS"; every arm resets=0 tdr4101=0 bugcheck_lines=0 device_removed_lines=0; "GPU_RESET none"; DEFJUDGE OK on all 7 arms (1.463.601.0); "HOSTSUITES_SAMPLES 226 nonnone=0"; DISK_END OK; V857GATE OK.
+- Rollback: candidate removed; "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3040.0-matches-record"; "BASE_RESTAGED 30.0.3040.0 (staged on Problem 28; binds at the next boot of the standing profile; candidate removed)". "CHAIN3089_END rc=0". Guest still up.
+- Verdict: KEEP (registered non-inferiority rule). Standing unchanged (a diagnostics-free standing build follows per the architect). Open: the fix arms report one uncovered receipt change (f1d41404, c1014->c1016) beside the 2 predicted; the kit armcheck passed it.
+
+WU AUTOMATIC UPDATES OFF 2026-12-04T14:45:08Z (owner decision, not an experiment):
+- Pavel in the bench chat 2026-12-04 13:25Z: "Подтвеждаю отключение обновления"; architect sequence agreed 2026-12-04.
+- Script w2-wuauto-off.ps1 443480ed (wuoff-step.sh 6ceec90b), run in the gap after EXP3089 on the live guest: "WUOFF_BEFORE key=ABSENT", "WUOFF_AFTER key=PRESENT NoAutoUpdate=1", "WUOFF_DONE". Value: HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU NoAutoUpdate=1. Nothing else changed. Restore: w2-wuauto-restore.ps1 67117ac6, only on Pavel's word.
+- Proof step under the policy: "SIGUPD_BEFORE av=1.463.601.0", "Signature update finished. No updates needed", "SIGUPD_DONE rc=0" (14:45:22Z). The manual path runs; a download under the policy is not yet observed (no newer release at that time).
+- From now on chains use chain-template-v2 (c3d41956, WUSTATE HOLD).
