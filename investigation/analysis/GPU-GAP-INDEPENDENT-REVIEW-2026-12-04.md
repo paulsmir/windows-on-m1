@@ -3089,6 +3089,41 @@ in. So: the full suite and one GravityMark HD run with the image check, both at 
 loops over per-thread data exist (a loop over materials in the binding-tier step, the clock-twin kernel); I
 have read only their header comments and do not claim they share registers.
 
+### 61.2a The listing gate, passed for two of the three shaders (2026-12-04 22:57Z, M)
+Input: the builder's dxc containers under `.local/gap-review-hints/probe/` (sha256 prefixes discard_if
+d5c8e291d84e280c, discard_if_c a3b4e48a6b227afb, discard_loop f94573aac2ab7a87; no compiler messages). Listings
+at values 0 / 1 / 2 from the guarded fixture are kept next to them (`*.v0.txt`, `*.v1.txt`, `*.v2.txt`). In
+the listings `^` is the discard mark, `$` the cache mark. Values 1 and 2 give the same instruction stream in
+all three (36, 36, 42 instructions); they differ in 10 or 11 operands.
+THE ROLES ARE EXCHANGED against 61.2: our compiler lays out the EVEN threads' part first in both if shaders.
+- discard_if_c is the HAZARD shader (binary fingerprint at value 2: 4d207205). Proof lines, value 2:
+  (a) `28: imadd r2, ^r2.sx, 5, ^r4.sx` - w is left in r2 by the loop before the branch;
+  (b) `5c: xor $r2, u8, $r1` writes r2 for the even threads inside the first part, and
+      `72: imadd $r2, ^r2.sx, u12.sx, ^r3.sx` reads it with the discard mark (value 1: `r2.sx`, no mark;
+      the same at 80 and 90);
+  (c) `ae: imadd r2, ^r2.sx, 3, 1` - the ODD threads, parked across 5c..a6, read w from r2 in the else part;
+      nothing on their path writes r2 between 28 and ae.
+  Expected: even i word 0 = the three-line hash; odd i word 0 = w*3+1; word 1 = i ^ K2 for all. A failure of
+  explanation (1) shows on the ODD threads' word 0.
+- discard_loop is a HAZARD shader (value 2: f12eb05b). Proof lines:
+  (a) x lives in r2: `8: imadd r2, r1.sx, 7, u7.sx` before the loop, `a2: xor r2, r4, r5` and
+      `b0: imadd r2, ^r2.sx, 5, r5.sx` inside;
+  (b) in the part laid out first (threads whose bit j is clear) `66: imul $r2, u8.sx, $r5.sx` writes r2 and
+      `6e: xor $r2, ^r2, $r4`, `7c`, `8c`, `9a` read it with the discard mark (value 1: no mark on r2 there);
+  (c) `b0`, the else part of the SAME trip, is where the threads whose bit j is set read x from r2.
+  So the parked value is read later in the same trip, not in the next one as 61.2 described; the hazard is
+  the same. Expected output as in 61.2 (the host runs the same loop).
+- discard_if is, as compiled, the CONTROL (value 2: 8dc2c4d1): the part that reads w (`5c`) is laid out first,
+  the hash part writes r2 afterwards; no parked thread holds anything in r2 or r3. Correct under every
+  explanation.
+For the probe exe: three steps with the same root signature (3 root constants at b0, one buffer at u0), two
+groups of 64 (i = 0..127), K0 = 3 for the two if shaders and 8 for the loop, K1 and K2 odd; every word compared
+with the host's value; the step prints the first wrong thread and its parity. Precompiled bytes, so that the
+guest compiles what was listed; the step must also confirm the driver's compiled fingerprint at value 2
+(4d207205, f12eb05b, 8dc2c4d1) - a different binary means the hazard is not proven for that run.
+NOT verified: the fixture's `--production` path equals the guest's compile of these bytes only if the
+standing switches match; the fingerprint check is what closes that.
+
 ### 61.3 The middle rule (design text only)
 Statement. At the moment an instruction I in block B executes, every thread of the group that is NOT executing
 B is parked, and it will resume at the target T of a control-flow edge S -> T that it took when S executed.
