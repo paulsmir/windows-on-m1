@@ -36,13 +36,20 @@ class DiscardMaskedRule(unittest.TestCase):
         self.assertIn('!agx_win32_parked_live(', rule)
         self.assertIn('&windows_parked[block->index * windows_words], reg,', rule)
         head = module.DISCARD_HEAD
-        self.assertIn('enabled = env && env[0] == \'1\' && !env[1];', head)
+        self.assertIn("mode = env && env[0] == '1' && !env[1] ? 1 : 0;", head)
+        # value 2, the naive rule, exists only inside the diagnostic build guard
+        guard = head[head.index('#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD'):]
+        guard = guard[:guard.index('#endif')]
+        self.assertIn("if (env && env[0] == '2' && !env[1])", guard)
+        self.assertIn('mode = 2;', guard)
+        self.assertEqual(head.count('mode = 2;'), 1)
+        self.assertIn('if (windows_mode == 1)', head)
+        self.assertIn('lu && (!block->divergent || windows_mode == 2 ||', rule)
         # parked-thread registers: loop headers first, then every block laid out later (reverse walk, copy before or)
         self.assertLess(head.index('if (b->loop_header)'), head.index('agx_foreach_block_rev(ctx, b) {'))
         walk = head[head.index('agx_foreach_block_rev(ctx, b) {'):]
         self.assertLess(walk.index('memcpy(&windows_parked[b->index * windows_words], acc, sizeof(acc));'),
                         walk.index('BITSET_OR(acc, acc, b->reg_live_in);'))
-        self.assertIn('if (agx_win32_discard_masked())', head)
         self.assertIn('free(windows_parked);', module.DISCARD_TAIL)
 
 

@@ -3439,6 +3439,11 @@ def project_promote_constants(text):
 # set. So: discard only if the register is in the live-in set of no block laid out after this one and of no loop
 # header. (No kills are applied along the way: a write in a later block does not run for a thread parked across it.)
 # Blocks without masking keep the upstream rule byte for byte; the cache hint is untouched.
+# Value 2, DIAGNOSTIC BUILDS ONLY (compiled in only with APPLE_AGX_D3D12_SHADER_REPLACE_BUILD, the diagnostic class
+# of the shader-replace packages; in every other build "2" is an unknown value = off): the NAIVE rule, every last
+# use on the control flow graph gets discard, masked or not. That is the rate Apple's code shows (67 per 100 here
+# against 59 at Apple, 21 for value 1). It is NOT known to be safe with our allocator, which lets a value share a
+# register with one a parked thread still needs; it exists to settle that on hardware and must never be a default.
 DISCARD_INCLUDE_ANCHOR = '#include "shader_enums.h"\n'
 DISCARD_INCLUDE = '#include "shader_enums.h"\n#include <stdlib.h>\n#include <string.h>\n'
 DISCARD_HEAD_ANCHOR = '''void
@@ -3447,16 +3452,21 @@ agx_opt_register_cache(agx_context *ctx)
    /* Analyze the shader globally */
    postra_liveness(ctx);
 '''
-DISCARD_HEAD = '''/* DISCARD-MASKED: APPLE_AGX_DISCARD_MASKED=1 exactly; read once. */
-static bool
+DISCARD_HEAD = '''/* DISCARD-MASKED: APPLE_AGX_DISCARD_MASKED=1 exactly (the parked-thread rule);
+ * =2 exactly, diagnostic builds only, the naive rule. Read once. 0 = off. */
+static unsigned
 agx_win32_discard_masked(void)
 {
-   static int enabled = -1;
-   if (enabled < 0) {
+   static int mode = -1;
+   if (mode < 0) {
       const char *env = getenv("APPLE_AGX_DISCARD_MASKED");
-      enabled = env && env[0] == '1' && !env[1];
+      mode = env && env[0] == '1' && !env[1] ? 1 : 0;
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+      if (env && env[0] == '2' && !env[1])
+         mode = 2;
+#endif
    }
-   return enabled != 0;
+   return (unsigned)mode;
 }
 
 static bool
@@ -3479,8 +3489,9 @@ agx_opt_register_cache(agx_context *ctx)
     * the live-in sets of every block laid out after it and of every loop
     * header. NULL: switch off or no memory, the upstream rule everywhere. */
    const unsigned windows_words = BITSET_WORDS(AGX_NUM_REGS);
+   const unsigned windows_mode = agx_win32_discard_masked();
    BITSET_WORD *windows_parked = NULL;
-   if (agx_win32_discard_masked())
+   if (windows_mode == 1)
       windows_parked = calloc(ctx->num_blocks ? ctx->num_blocks : 1,
                               windows_words * sizeof(BITSET_WORD));
    if (windows_parked) {
@@ -3499,7 +3510,7 @@ agx_opt_register_cache(agx_context *ctx)
 DISCARD_RULE_ANCHOR = '''            I->src[s].discard = lu && !block->divergent;
 '''
 DISCARD_RULE = '''            I->src[s].discard =
-               lu && (!block->divergent ||
+               lu && (!block->divergent || windows_mode == 2 ||
                       (windows_parked &&
                        !agx_win32_parked_live(
                           &windows_parked[block->index * windows_words], reg,
