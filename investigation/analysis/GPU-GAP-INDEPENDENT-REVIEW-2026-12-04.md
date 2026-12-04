@@ -970,3 +970,44 @@ Results (M):
   (`Projection.test_context_fields_are_appended`). The first four pin default binaries; the last pins the context
   struct's tail. I did not change them.
 - NOT DONE: hardware; the full host suite; a CHANGES.csv row (nothing is integrated).
+
+## 21. Task F1: what Apple's user driver writes after a compute dispatch (2026-12-04, gap 15:58-16:05Z)
+
+Source: Apple's G13 user driver as shipped on this host (macOS 27.0.1, build 26A434; the M1 driver bundle is part
+of every Apple-silicon system). Read from the host's system cache with the system's own `dyld_info -disassemble`;
+symbol names are present. Not the J313's macOS 15.7.8 build: anything here could differ there. The disassembly and
+the address-level record stay untracked under `.local/reference/agxmetal13_3-host-macos27/`. Behaviour below is
+described in my words. CA = confirmed in assembly, I = inferred. No J313 user-driver binary is on disk.
+
+- The dispatch path ends by looking at the encoder's dispatch type (CA). The field is the one the encoder's
+  `dispatchType` getter reports as concurrent when it equals 1; it is fixed when the encoder is created.
+  - Serial encoder (Metal's default): one barrier word after every dispatch, unconditionally. There is no
+    dependency tracking on this path.
+  - Concurrent encoder: nothing between dispatches. Ordering is then the application's own memory-barrier calls
+    (the entry points exist; that they reach the same barrier encoder is I).
+- The barrier word (CA): 0x60000160, or 0x60001560 when a per-context flag is set. The flag is accumulated per
+  dispatch from the kernel's resource-usage masks intersected with the context's bound-resource masks, and cleared
+  after each barrier. So bits 5, 6 and 8 always, bits 10 and 12 only when a kernel since the last barrier used a
+  certain class of bound resource. Which class: not read.
+- The word 0x600fffff that Asahi and we write (all twenty low bits) does not occur in the driver. Every one of the
+  124 places that builds such a word uses the 0x160 or 0x1560 pattern for barriers.
+- Against our earlier experiment: EXP2036's lean word was 0x60000168, Apple's 0x160 plus bit 3 (the USC cache
+  invalidate in Asahi's naming). Apple never sets bit 3 in a compute barrier.
+
+Consequences (I):
+- Section 18.2's question is answered for Apple's side: the barrier is neither an encoding requirement (a concurrent
+  encoder runs without it) nor dependency-tracked by the driver (a serial encoder always gets it). The dependency
+  knowledge is the application's, expressed by the encoder type and explicit barriers.
+- Whether GravityMark's Metal port uses a concurrent encoder is an application fact, not readable from the driver.
+  If it does, Apple's per-dispatch gain is that promise, and our equivalent is D3D12's own rule (no UAV barrier
+  between two dispatches means they may overlap): the 18.2 design, sized by the app's 172 of 174 barriers.
+  If it uses the serial default, the only difference left between Apple's stream and ours is the barrier's bits,
+  and the single untested variable is bit 3.
+- The lean-barrier switch and its bits override are still in the PO1 source (`agx_win32_cdm_barrier.h`: modes 1
+  and 2, `APPLE_AGX_D3D12_LEAN_CDM_BITS`; the omit mode is closed). So "Apple's exact word between application
+  dispatches" is a configuration-only experiment. Not requested by me; the kits currently clear these words.
+
+Not read yet: the two masks behind the wider word; the newer encoding variant of the same class (more words at the
+end of a command scope); the virtual-substream path; the coalescing resource tracker (present, only a debug caller
+found); F2 (framebuffer / store-action / render-pass restart functions located, not read); F3 (an indirect
+threadgroup-optimisation kernel is inserted by the driver for indirect dispatches: located, not read); F4.
