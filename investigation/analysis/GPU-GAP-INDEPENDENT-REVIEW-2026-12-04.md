@@ -1059,3 +1059,48 @@ CA = confirmed in assembly for the call structure; semantics I unless said.
   which is consistent with 13.4 (the expansion kernels are work Apple does not have).
 - NOT read: the encoder that writes an indirect render command (what one command occupies), the range / count
   handling at execute time, and all of F2 and F4.
+
+## 23. Task E item 1: per-group regression against Apple over the scene (M, 2026-12-04 16:09Z)
+
+Reader `gap_group_regression.py` (shared notes folder). Ours EXP3086 p1 and p2 (package 3040), Apple split-hd; window
+14-84 s of benchmark time in one-second bins; each bin's mean job time ours against Apple's for the same second.
+The bins line up only with a shift: Apple's time = ours - 1.0 s gives r = 0.976 for the frame sum (p2 0.972);
+without the shift the fits are meaningless (r 0.6). Bins are weighted equally, so the means are heavier-scene
+means and differ from 3.2.
+
+| group | Apple | ours | ratio | slope | intercept ms | r | p2 slope / intercept |
+|---|---|---|---|---|---|---|---|
+| C0 | 6.02 | 6.46 | 1.073 | 1.083 | -0.06 | 0.972 | 1.084 / -0.07 |
+| C2 | 2.80 | 3.02 | 1.078 | 0.991 | +0.24 | 0.991 | 0.993 / +0.24 |
+| C4 | 1.86 | 2.12 | 1.144 | 1.088 | +0.10 | 0.997 | 1.102 / +0.08 |
+| C6 | 0.64 | 0.70 | 1.098 | 0.56 | +0.34 | 0.78 | 0.60 / +0.32 |
+| R1 | 2.20 | 2.20 | 0.997 | 1.242 | -0.54 | 0.964 | 1.257 / -0.58 |
+| R3 | 2.19 | 2.26 | 1.029 | 0.884 | +0.32 | 0.970 | 0.898 / +0.28 |
+| R5 (span) | 1.71 | 2.09 | 1.225 | 1.234 | -0.02 | 0.979 | 1.263 / -0.06 |
+| R5 (3D only) | 1.71 | 1.90 | 1.113 | 1.218 | -0.18 | 0.980 | 1.247 / -0.22 |
+| R7 (span) | 0.34 | 0.48 | 1.395 | 0.07 | +0.46 | 0.16 | none |
+| compute | 11.32 | 12.31 | | 1.010 | +0.88 | 0.985 | 1.019 / +0.77 |
+| render | 6.45 | 7.02 | | 0.986 | +0.67 | 0.927 | 0.990 / +0.64 |
+
+Reading:
+- There is no single multiplier. Slopes run from 0.88 to 1.24 and the intercepts differ in sign.
+- Groups whose excess grows with the scene (slope above 1, intercept near zero): C0 (about 8 %), C4 (about 9 % plus
+  0.1 ms) and R5 (about 22 %, and it is the 3D stage that carries it).
+- Groups whose excess is a constant: C2 (+0.24 ms, slope 0.99), R3 (+0.3 ms, slope below 1), R7 (+0.46 against
+  0.34, uncorrelated with the scene), C6 (range too small to say more than "constant").
+- R1 is NOT at parity scene by scene: slope 1.24 with intercept -0.54. Ours is faster than Apple in light scenes and
+  slower in heavy ones, and the two cancel in the mean. So 3.4's "R1 runs at parity" holds only for the average.
+  CORRECTION to 3.4 and 19.2 accordingly: R1 cannot be used as a control that is free of any scene-proportional
+  factor.
+- Compute as a whole looks like a constant (+0.8..0.9 ms, slope 1.01) because C2, whose time swings most with the
+  scene (0.4 to 4.2 ms), has slope 0.99 and dominates the variance.
+- CORRECTION to 11 and 9.1: R5's excess is not "a fixed 0.18 ms before 3D plus a small 3D excess". Scene by scene
+  its 3D stage grows 22-25 % faster than Apple's whole encoder, starting 0.18-0.22 ms lower. R5's 3D stage is the
+  largest proportional item in the render half (about 0.35 ms at the mean).
+- Limits: a slope from binned data with r of 0.97-0.99 is biased low by a few per cent; one Apple capture; the
+  one-second shift is fitted, not explained.
+
+What this says about the common-factor hypothesis: against a universal one. The proportional excess sits in C0, C4
+and R5's 3D stage; C2 and R3, which also read memory heavily, show none. That pattern fits kernel- and pass-specific
+code (the two loop kernels and traversal in C0, the C4 lighting kernel, R5's fragment shaders) better than a
+memory-system or power factor.
