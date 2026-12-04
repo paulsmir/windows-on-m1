@@ -1388,3 +1388,40 @@ Prediction (I): if the ray-march loops dominate the pixel, removing 6 of 46 inst
 13 % of R5's 3D stage, about 0.25 ms per frame at most; realistically 0.1-0.2 ms. Offline proof needed first: the
 production-shape listing with the narrow hoist, innermost bodies at 40 or below, half-registers not above 231,
 threads not below 448.
+
+## 31. The shadow-sampling loop as a list of compiler differences, and the same loop in C4 (2026-12-04 16:49Z)
+
+The innermost loop of the planet shader and of the C4 lighting kernel is the same helper: a spiral of shadow
+samples (two sines, one array-texture sample, one wait per iteration). M for counts, R for the owning pass.
+
+| # | what Apple's code does | what ours does | instructions per iteration | owner on our side |
+|---|---|---|---|---|
+| 1 | converts the array layer to an integer, one instruction, no clamp | round to even, clamp at 0, convert, clamp at layer count - 1, then a 16-bit copy of the result; the coordinate does not change in the loop | 5 ours against 1; all 5 can leave the loop | emitted beside every sample by the texture lowering (Asahi's `agx_nir_lower_texture`, plus our D3D layer-clamp pass before it); missing piece: nothing hoists loop-invariant arithmetic |
+| 2 | copies one uniform into a register for the sample | the same | 1 against 1 | none |
+| 3 | sample radius: reciprocal square root, two multiplies | reciprocal square root, then four multiplies (by the loop value, by 2.0 and by two values fixed in the loop) | 5 against 3; 2 could go by multiplying the fixed factors once outside | NIR does not regroup float products; needs the fixed factors combined and hoisted, legal only where the source allows regrouping |
+| 4 | samples, then compares and counts (add + select) | comparison sampler, then add | 1 against 2: ours is shorter | none |
+| 5 | the two fractional parts in 16-bit arithmetic | in 32-bit | equal count | none |
+
+- Net for the matched body: ours 38, Apple 34; with rows 1 and 3 taken ours would be 31.
+- The clamp of row 1 is required by Direct3D for an out-of-range array index, so it cannot be dropped; it can be
+  computed once per loop entry instead of once per iteration.
+
+C4 kernel (ours: the line's listing of 806ee7b1bdb1944a, 3479 instructions; Apple m164):
+- The same structure: ours 16 sine loops of 45-51 instructions and 3 other inner loops; Apple 6 sine loops of
+  41-46 and 3 others. 16 : 6 is again 8 : 3.
+- Loop-invariant instructions per inner body: ours 4.9 on average (16 round-to-even, 16 float-to-integer, 32
+  selects, 29 copies over 19 loops), Apple 1.0. Mean inner body ours 48.0, without them 43.1; Apple 43.6.
+- So C4's per-iteration ratio is 48.0 / 43.6 = 1.10, and it is the SAME defect as in the planet shader: the layer
+  round and clamp inside the shadow loop. C4's measured excess is 9-13 % and proportional (23): the one finding
+  covers both proportional items, C4 and R5's 3D stage.
+- Waits and load grouping, the question about the 6 % the executed count leaves open (whole kernel): loads and
+  samples per wait 2.08 ours against 2.06 Apple, the same grouping. Instructions between the first pending load
+  and its wait: ours mean 8.8, median 6; Apple mean 5.0, median 1. Apple waits right after issuing; ours keeps
+  working before the wait, which is what the latency scheduler is for. Nothing here says Apple's order is
+  better. For the planet shader: 1.72 against 2.10 per wait, ours groups less.
+- The 1.06-1.07 executed ratio of the line and my 1.10 per-iteration ratio do not conflict: the line re-rolled
+  whole unrolled copies and counted bodies of the 6-trip loop, I count the innermost loop only.
+
+One fix, two groups (I): hoisting the layer chain out of the shadow loops is worth up to about 10 % of C4's kernel
+(about 0.2 ms) and up to 13 % of R5's 3D stage (about 0.25 ms), if those loops dominate their jobs. Upper bounds,
+not measurements.
