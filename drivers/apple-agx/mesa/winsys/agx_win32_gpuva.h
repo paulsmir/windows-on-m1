@@ -49,6 +49,10 @@ typedef struct {
   uint64_t Va;
   uint64_t Bytes;
   unsigned Bound;
+  /* DFW (deferred fence wait): the paging fence of this buffer's page-table
+   * build when Bind did not wait for it (0: none). It stays set; whether it
+   * is still pending is PagingFence > the space's PagingDone. */
+  uint64_t PagingFence;
 } AGX_WIN32_GPUVA_BO;
 
 /* Diagnostic snapshots contain values, never borrowed resource pointers. */
@@ -103,7 +107,17 @@ typedef struct {
   void (*RefReport)(void *, const AGX_WIN32_REF *, unsigned);
   int (*RefResident)(void *, uint64_t); /* UMD token has a residency + submit hold */
   unsigned RefRefuse, RefReported;
-
+  /* DFW (deferred fence wait; default off). Windows requires the paging
+   * fence of a Map only before the first submission that uses the mapping.
+   * DeferBindWait != 0: Bind stores the fence in the buffer instead of
+   * waiting; Submit waits the highest pending fence among its references;
+   * Unbind / UnbindAfter / Settle wait a buffer's own. Paging fences of one
+   * paging queue only grow, so PagingDone (the highest fence waited for)
+   * covers every fence up to it. DeferredBinds / DeferredWaits: binds that
+   * did not wait, and waits made later for them (receipt only). */
+  unsigned DeferBindWait;
+  uint64_t PagingDone;
+  unsigned DeferredBinds, DeferredWaits;
 } AGX_WIN32_GPUVA_SPACE;
 
 int AgxWin32GpuvaInit(AGX_WIN32_GPUVA_SPACE *, const AGX_WIN32_GPUVA_OPS *, void *);
@@ -111,6 +125,12 @@ int AgxWin32GpuvaBind(AGX_WIN32_GPUVA_SPACE *, AGX_WIN32_GPUVA_BO *,
                       uint64_t Allocation, uint64_t Bytes, int LowVa,
                       unsigned Protection);
 int AgxWin32GpuvaUnbind(AGX_WIN32_GPUVA_SPACE *, AGX_WIN32_GPUVA_BO *);
+/* DFW: wait for this buffer's page-table build if Bind deferred it and no
+ * later wait has covered it. 1: nothing pending any more. 0: the wait
+ * failed and the space is terminal. Call before destroying the buffer's
+ * allocation and before handing its GPU address to the kernel outside
+ * AgxWin32GpuvaSubmit; Submit, Unbind and UnbindAfter do it themselves. */
+int AgxWin32GpuvaSettle(AGX_WIN32_GPUVA_SPACE *, const AGX_WIN32_GPUVA_BO *);
 /* C53 B0 (D3D12-C53-tiled-buffers-plan.md): a reserved range of 64 KiB tiles
  * with no backing; tiles are then mapped at allocation offsets. A range and
  * its size are 64 KiB aligned; a map is AGX_WIN32_GPUVA_MAP_PAGE aligned. Free refuses while any

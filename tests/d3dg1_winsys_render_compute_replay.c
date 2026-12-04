@@ -279,7 +279,7 @@ static int written_has(unsigned token) {
 int main(void) {
   for (unsigned i = 1; i < 16; ++i) {
     vas[i].addr = 0x100000ULL * i; bos[i].va = &vas[i]; bos[i].handle = i;
-    bos[i].view = (AGX_WIN32_GPUVA_BO){i, vas[i].addr, 0x40000, 1};
+    bos[i].view = (AGX_WIN32_GPUVA_BO){i, vas[i].addr, 0x40000, 1, 0};
     bos[i].refs = i == 1 || i == 12 ? 0 : 1;
   }
   bos[12].view.Bytes = 0x10000;

@@ -118,8 +118,12 @@ int AgxWin32GpuvaBind(AGX_WIN32_GPUVA_SPACE *space, AGX_WIN32_GPUVA_BO *bo,
     if (!space->Ops.Free(space->Context, va, length)) space->Terminal = 1;
     return 0;
   }
+  /* DFW: with the switch on, a returned fence is remembered on the buffer
+   * and waited for by the first submission that names it (or by Settle /
+   * Unbind). A pending update without a fence stays an error either way. */
   if ((mapped == 2 && !fence) ||
-      (fence && !space->Ops.WaitPaging(space->Context, fence))) {
+      (fence && !space->DeferBindWait &&
+       !space->Ops.WaitPaging(space->Context, fence))) {
     /* A pending page-table update has uncertain ownership: do not free it. */
     space->Terminal = 1;
     return 0;
@@ -128,13 +132,42 @@ int AgxWin32GpuvaBind(AGX_WIN32_GPUVA_SPACE *space, AGX_WIN32_GPUVA_BO *bo,
   bo->Va = va;
   bo->Bytes = length;
   bo->Bound = 1;
+  bo->PagingFence = 0;
+  if (fence && space->DeferBindWait) {
+    bo->PagingFence = fence;
+    ++space->DeferredBinds;
+  } else if (fence > space->PagingDone) {
+    space->PagingDone = fence;
+  }
   return 1;
+}
+
+/* DFW: wait for paging fence `fence` unless an earlier wait covered it.
+ * 0: the wait failed; the page tables are then unknown and the space is
+ * terminal, as after a failed wait in Bind. */
+static int gpuva_wait_deferred(AGX_WIN32_GPUVA_SPACE *space, uint64_t fence) {
+  if (fence <= space->PagingDone) return 1;
+  ++space->DeferredWaits;
+  if (!space->Ops.WaitPaging(space->Context, fence)) {
+    space->Terminal = 1;
+    return 0;
+  }
+  space->PagingDone = fence;
+  return 1;
+}
+
+int AgxWin32GpuvaSettle(AGX_WIN32_GPUVA_SPACE *space,
+                        const AGX_WIN32_GPUVA_BO *bo) {
+  if (!space || !bo || space->Terminal) return 0;
+  if (!bo->Bound) return 1;
+  return gpuva_wait_deferred(space, bo->PagingFence);
 }
 
 int AgxWin32GpuvaUnbind(AGX_WIN32_GPUVA_SPACE *space,
                         AGX_WIN32_GPUVA_BO *bo) {
+  /* DFW: never free an address under a page-table build still pending. */
   if (!space || !bo || !bo->Bound || space->Terminal || space->Held ||
-      space->OlderCount ||
+      space->OlderCount || !gpuva_wait_deferred(space, bo->PagingFence) ||
       !space->Ops.Free(space->Context, bo->Va, bo->Bytes)) return 0;
   memset(bo, 0, sizeof(*bo));
   return 1;
@@ -150,7 +183,10 @@ int AgxWin32GpuvaUnbindAfter(AGX_WIN32_GPUVA_SPACE *space,
                              AGX_WIN32_GPUVA_BO *bo, uint64_t fence) {
   if (!space || !bo || !bo->Bound || space->Terminal) return 0;
   if (!fence) return AgxWin32GpuvaUnbind(space, bo);
+  /* DFW: the release fence is checked first (no wait while it is in flight),
+   * then the buffer's own page-table build is settled before the free. */
   if (AgxWin32GpuvaFenceHeld(space, fence) ||
+      !gpuva_wait_deferred(space, bo->PagingFence) ||
       !space->Ops.Free(space->Context, bo->Va, bo->Bytes)) return 0;
   memset(bo, 0, sizeof(*bo));
   return 1;
@@ -274,6 +310,19 @@ int AgxWin32GpuvaSubmit(AGX_WIN32_GPUVA_SPACE *space,
   }
   if (!validate_refs(space, references, count, 0)) {
     free(written_handles); free(handles); return gpuva_refuse(space, __LINE__);
+  }
+  /* DFW: the page-table builds of the buffers this submission names must
+   * have completed before it is submitted (the fence Bind did not wait
+   * for). One wait for the highest; nothing is held yet, so a failure
+   * (space terminal) refuses the submission with nothing to release. */
+  {
+    uint64_t deferred = 0;
+    for (unsigned i = 0; i < count; ++i)
+      if (references[i]->PagingFence > deferred)
+        deferred = references[i]->PagingFence;
+    if (!gpuva_wait_deferred(space, deferred)) {
+      free(written_handles); free(handles); return gpuva_refuse(space, __LINE__);
+    }
   }
   resident = space->Ops.MakeResident(space->Context, handles, count,
                                       &paging_fence);
