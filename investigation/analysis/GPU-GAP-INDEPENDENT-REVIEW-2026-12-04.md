@@ -1664,3 +1664,29 @@ Results in production shape (M; planet shader through the lift), switch off -> o
   planet shader 6 % shorter inner bodies, up to about 0.12 ms on R5's 3D stage.
 NOT DONE: hardware; a pinned test for the fragment shader (needs a faithful fragment production path in the
 tree); the full host suite; CHANGES.csv; the rounding-mode peephole (next).
+
+## 37. ROUND-CONVERT as its own switch, and a correction to 34 (2026-12-04 18:05Z)
+
+CORRECTION to 34: I called the merge of round-to-even with the truncating conversion "provable without any
+hardware fact". It is not. The arithmetic identity holds (rounding is monotonic and keeps zero, so
+`f2u(fmax(round(x), 0))` equals `fmax(x, 0)` converted in round-to-nearest-even mode), but it relies on the convert
+instruction honouring that mode for float to integer. In Apple's compiled code (M, all 202 compute functions of the
+oracle plus the planet shader) every float-to-integer conversion truncates (168 + 135 + 29 and 19 + 6 uses) and
+round-to-nearest appears only on integer-to-float. The reference disassembler says the same about the field:
+decoded from observed values only. So this is a THIRD hardware fact for the probe:
+  c. the conversion honours round-to-nearest-even for float to unsigned.
+Add to the probe of 34 a third compile: only the rounding changed (round removed, conversion in the new mode, max
+and min kept). Inputs 0.5, 1.5, 2.5, 3.5 and layers - 0.5 decide it.
+
+The switch (branch `claude/gpu-gap-layerlicm`, commit recorded in the message; `patches/ROUNDCONVERT-on-layerlicm-v2.patch`):
+- `APPLE_AGX_ROUND_CONVERT=1` exactly, default off, a process switch outside the keep rule (it can only remove an
+  instruction), back end only.
+- Applies when the rounded value's only use is the conversion, directly or through one maximum with a constant
+  zero whose only use is the conversion.
+- C4 kernel, production shape (M): 24 round-to-even instructions -> 0; 24 conversions in round-to-nearest-even
+  mode; instructions 3450 -> 3426; 207 / 512 / 0 unchanged. With LAYER-LICM also on: 3466 -> 3442, loop bodies as
+  LAYER-LICM's (44.9).
+- Sweep of the 82: one kernel changes (the C4 kernel: 3426 instructions, 23834 code bytes, hash 00b4f887).
+- Tests: `tests/test_round_convert.py`, with the two others 12 of 12.
+- It must not ship before fact c is established: if the hardware ignored the mode, layers with a fractional part
+  of one half or more would select the layer below.
