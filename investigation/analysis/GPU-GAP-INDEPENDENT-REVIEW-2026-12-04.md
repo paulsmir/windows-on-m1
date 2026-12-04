@@ -2465,3 +2465,55 @@ spoil both the probe and the control. The reserve gets its own boot, KIT-STALL-R
   Frame 2 within the control band of launch 1.
 - Validity: high-memory signal set throughout (else the early reclaim drops the cache and launch 2 is void:
   visible as a cache drop in the pool receipt between launches 1 and 2).
+
+## 53. CPU mappings of GPU buffers: our rule, Asahi's "writeback" class, what could be cached (design text, 2026-12-04 20:33Z)
+
+Our rule as it stands (R, kernel and user driver source):
+- Every page of the pool is allocated from Windows as write-combined, the kernel's own view of it is
+  write-combined, and the user-mode view of the pool window is mapped write-combined. A CPU-visible allocation
+  is reported to Windows with the default (write-combined) mapping, with the recorded reason "mostly CPU
+  write-only; never Cached for write-only" (an early experiment's comment).
+- Windows ties the cache type of a mapping to the cache type the pages were allocated with, so the choice is
+  made per slab at allocation time, not per view.
+- Where reads or scattered writes through such a view hurt, the code works AROUND the view instead of changing
+  it: batch pools and the encoder are recorded into an ordinary cached "shadow" and copied into the buffer just
+  before submission (recorded reason: single scalar stores into the write-combined view were about 65 times
+  slower than into cached memory for an emulated client); the level upload copies its source out first
+  (sec 50); the overlay path reads its source in one wide pass. Firmware-shared memory mapped this way could
+  not even take an atomic increment.
+- So the rule is "write-combined everywhere, plus a private cached copy wherever the CPU reads or writes in
+  small pieces". Each copy is one more pass over the data.
+
+Asahi's classes (R, local kernel and Mesa sources):
+- Kernel-owned objects: cached. User objects: write-combined by default, CACHED when created with the
+  "writeback" flag.
+- Who asks for writeback: the Vulkan driver for memory types the application may read back (host-cached),
+  for query pools and events (the GPU writes, the CPU reads), the shared scratch and debug-print buffers.
+  The OpenGL driver never asks; it reads textures back through its own detile-to-malloc path.
+- So on this hardware the GPU writing into, and reading from, memory the CPU maps cached is ordinary
+  practice, with no flush call around it in what I read. That the CPU's caches and the GPU see the same
+  memory without explicit flushing is therefore very likely (I; not a statement I found written down).
+
+Which of our buffer classes could be cached without breaking what the GPU sees:
+- The ordering rule to keep: data the CPU wrote must be in memory before the submission that reads it, and
+  data the GPU wrote must be what the CPU reads after the completion it waited for. With a write-combined view
+  the first needs a store barrier (we issue one); with a cached view on coherent hardware it needs nothing
+  more, and the second holds as it does for Asahi's query pools.
+- Candidates, in order of expected value:
+  1. buffers the CPU READS: readback heaps, query result buffers, any buffer a copy-to-buffer writes for the
+     application. Today every such read is uncached.
+  2. upload sources that our own driver reads (the level upload, staged uploads): cached would remove the
+     copy-out pass of sec 50.
+  3. buffers recorded through a shadow today: cached would remove the shadow copy; smallest gain, since the
+     shadow is already cheap.
+- Not candidates: GPU-only buffers (no CPU view), scan-out, and firmware-shared regions (a co-processor is on
+  the other side; nothing I read says it shares the CPU's caches).
+- What it costs in the kernel driver: a second slab kind allocated cached (the old probe measured the same
+  price for cached and write-combined slabs), a per-allocation class bit that selects the slab kind and the
+  view's protection, and the rule that a page is zeroed and used through the same cache type for its whole
+  life in a slab (the recorded hazard: lines dirtied through a cached view written back after the GPU wrote).
+- Unknowns to settle before any of it: that coherence statement on OUR stack (one test: GPU writes a
+  pattern into a cached-mapped buffer the CPU has just read, CPU reads again after completion); and whether
+  Windows accepts a cached CPU-visible allocation in the pool segment with our window mapping.
+- Order: P4a first. If the copy-out pass is not the bulk of the upload cost, class 2 is not worth it and the
+  case rests on class 1 alone, which is not a GravityMark item.
