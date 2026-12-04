@@ -3173,6 +3173,35 @@ Where I expect it to land, as a prediction to check: high in straight masked cod
 the block - which is the body of the traversal and of de951f8f. So the two heaviest kernels may gain least.
 Measurement, at a gap, before any code is kept: a scratch build of the rule as value 3 behind the same guard,
 the five kernels and the 82, three columns next to the table of sec 60.
+MEASURED at the gap of 23:09Z (M; scratch build of exactly the statement above as value 3, NOT committed, the
+branch is unchanged; guarded fixture, same sweep as sec 61.1). MY PREDICTION WAS WRONG: it gains most where I
+expected least.
+
+| kernel | value 1 safe | middle rule | value 2 naive | Apple |
+|---|---|---|---|---|
+| traversal 7aa43c6c | 11.3 | 67.1 | 77.5 | 67.7 |
+| 97efffb3 | 18.1 | 63.4 | 66.3 | 68.9 |
+| b1db88bf | 12.4 | 61.4 | 64.1 | 69.2 |
+| de951f8f | 8.6 | 56.4 | 62.9 | 59.0 |
+| C4 bdb1944a | 5.7 | 28.7 | 84.7 | 66.2 |
+| all 82 | 21.2 | 54.0 | 66.8 | 59.3 (Apple's 201) |
+(discard marks per 100 instructions; the planet fragment shader is not measured for the middle rule.)
+- Same instruction stream at all values, 82 of 82. Mark sets are nested in every kernel: value 1 inside the
+  middle rule inside value 2, 82 of 82.
+- On the probe shaders the middle rule refuses every hazard discard found in 61.2a (r2 at 72 / 80 / 90 of
+  discard_if_c; r2 at 6e / 7c / 8c / 9a of discard_loop). It is weak on these tiny shaders (2 of 13 and 6 of
+  15 marks) because of the conservative clause for loops laid out before the block.
+Reading. A rule that needs NO hardware fact reaches Apple's rate on the four C0 kernels (56-67 against 59-69)
+and 54 against 59 over the corpus. So the hardware question (1) versus (2) no longer decides whether the full
+rate is reachable; it only decides the last 13 points and C4. And the closeness to Apple's own numbers fits
+explanation (2) - Apple discards wherever no parked thread can read the register - better than "the hardware
+masks discards", under which Apple would have no reason to stay below the naive rate. That is an inference
+from rates, not a proof.
+What stands between this and a package: the rule exists only as a scratch edit; its soundness argument is
+mine and unreviewed; no hardware run. The directed probe stays useful as the check of the rule's ASSUMPTION
+from the other side: at the middle rule both hazard shaders must be correct under every explanation.
+Possible refinement, not measured: count a jump back only for loops that contain the block (C4 and small
+shaders would gain).
 Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
 value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
 direction breaks).
