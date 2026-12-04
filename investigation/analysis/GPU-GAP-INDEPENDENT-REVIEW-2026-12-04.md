@@ -1104,3 +1104,45 @@ What this says about the common-factor hypothesis: against a universal one. The 
 and R5's 3D stage; C2 and R3, which also read memory heavily, show none. That pattern fits kernel- and pass-specific
 code (the two loop kernels and traversal in C0, the C4 lighting kernel, R5's fragment shaders) better than a
 memory-system or power factor.
+
+## 24. R5's 3D stage: which shader carries it, and Apple's counterpart (2026-12-04 16:13Z)
+
+Fragment-stage compile statistics on 3040 (M, `measure-d3d12-shader-stats` of EXP3086 p1):
+
+| pass | shader | instructions | half-registers | threads in flight | loops | code bytes |
+|---|---|---|---|---|---|---|
+| R5 | 428487dae22a5191 | 5860 | 231 | 448 | 37 | 40244 |
+| R5 | 2ba868de52669b33 | 19 | 14 | 1024 | 0 | 214 |
+| R5 | b32725b310f243e9 | 6 | 14 | 1024 | 0 | 146 |
+| R5 | bdb05defbf31f405 | 4 | 15 | 1024 | 0 | 8 |
+| R3 | 9fa121805cf5ea58 | 228 | 87 | 1024 | 0 | 1596 |
+| R7 | 33ec132642322fdf | 24 | 16 | 1024 | 0 | 244 |
+| R7 | fa88b38b / 59351205 | 12 / 9 | 16 | 1024 | 0 | 50 / 32 |
+| R1 | e17b536e | 0 | 0 | 1024 | 0 | 0 |
+
+- CORRECTION to 10.5, 12 and 14: R5 is not "7-22 instruction shaders". Its fourth shader, the one I could not
+  compile for lack of a capture, is a 5860-instruction fragment shader with 37 loops that fills the register file
+  (231 half-registers) and therefore runs at 448 threads in flight instead of 1024. It is the pass. The other three
+  are trivial. The receipts held this all along; I had only looked for captures.
+- R7's missing shader 42322fdf is trivial (24 instructions): R7 has no shader question.
+
+Apple's counterpart (M for the counts; pairing I, taken from the earlier oracle note "planet PS likely m245"):
+- m245: 3494 instructions; registers up to r127 (the whole file) with 31 stack stores and 31 stack loads; 52 texture
+  samples; 137 device loads; 24 sines; 19 loops; about 1570 32-bit float operations and 139 16-bit ones.
+- So against Apple ours is 1.68 times the instructions and about twice the loops, and Apple also runs out of
+  registers but answers with stack spills. Half precision is used by Apple in under a tenth of its float work:
+  not the main difference.
+- A 22-25 % slower 3D stage (23) from a shader with 68 % more static instructions is plausible without any other
+  cause; it is the same kind of proportional, code-owned excess as C4. The pass set-up (two attachment loads) can
+  explain only a constant, and 23 shows R5's constant is negative. So for R5 the shader comes first, pass set-up
+  second.
+
+What must be captured on our side to compare instruction class by instruction class:
+1. The DXIL of 428487dae22a5191 under the HD 100k configuration (the capture set on disk is the 50k run: it holds
+   71405b87, the 50k variant of the same shader, not this one).
+2. With it, the fixture's selected listing of the 3040 compile: counts of texture samples, sines, loops with
+   their trip structure, device loads, and the register pressure point; and whether the 37 loops are real or the
+   single-pass loops the DXIL translation emits.
+3. The same receipt row for the pass's vertex shaders is already on disk; not needed.
+NOT DONE: no listing of our shader read; the pairing with m245 not confirmed by signature; nothing about pass
+set-up read from Apple's driver yet (F2 proper).
