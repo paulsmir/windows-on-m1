@@ -2081,3 +2081,103 @@ Standing of this candidate: a subset of the cross-block opt-in, whose one old me
 I do not expect a visible gain. It is worth a hardware arm only together with a fresh measurement of that
 opt-in on the current stack. Not done: full host suite, fragment shaders, CHANGES row, any hardware run. The
 hardware fact it rests on (a store needs no wait, more than 8 may be pending) is Apple's code, not our bench.
+
+## 48. Start stall, independent pass from the EXP3086 receipts (2026-12-04 20:15Z)
+
+Sources: user-mode receipt logs of the traced runs p1 and p2, frame times of the untraced FULL run f1, the pool
+source (`render-admission/src/pool_windows.c`), the upload path (`mesa/winsys/agx_d3d12_windows.cpp`). The old
+notes were read AFTER the timeline was built. M = from these logs, R = read in source, I = inferred.
+
+### Size
+FULL f1 (M): frame 2 takes 2.897 s, frame 3 0.824 s, together 3.72 s; macOS 0.234 s. At about 53 frames per
+second that is the 185 points. Traced runs are 0.3-0.5 s longer (p1 3.327 + 0.868, p2 3.071 + 0.905).
+
+### Timeline of the two frames (M, p1; p2 in brackets). Everything is on ONE thread, the application's render thread: every one of the 13,324 receipts in the window carries the same thread id.
+
+Frame 2 (3.327 s [3.071]):
+| part | seconds | what it is |
+|---|---|---|
+| physical allocation for 32 [30] new buffers, 571 [566] MiB | 1.555 [1.373] | kernel driver takes pages from Windows; 2.72 ms per MiB |
+| GPU address binding of the same buffers | 0.617 [0.619] | of it 0.306 [0.314] is waiting for the paging fence at creation (11 waits of 10-88 ms), 0.138 before the map call |
+| one scene set-up call for the 1280x720 scene | 0.412 [0.455] | a single driver escape |
+| texture level uploads, 334 levels, 25 [20] MiB | 0.108 | CPU path, see below |
+| everything else | 0.64 | about 7,700 small calls: 5,900 copy records 0.14, resource bookkeeping 0.14, five C++ exceptions 0.06, the rest below 0.03 each |
+
+Frame 3 (0.868 s [0.905]):
+| part | seconds |
+|---|---|
+| texture level uploads, 1178 levels, 95 [100] MiB | 0.410 |
+| 4 buffers, 33 MiB: allocation + binding | 0.115 |
+| second scene set-up (128x128) | 0.036 |
+| everything else | 0.31 |
+
+So the "1.3 s unexplained" beside allocation and binding is: scene set-up 0.41, texture uploads 0.11 + 0.41,
+and about 0.6 + 0.3 s of many small calls. No shader or pipeline compile of any size falls in the window
+(5 records, under 0.06 s together). Kernel versus user split inside each part is not in these logs.
+
+### Why allocation is slow exactly here (M, whole launch of p1)
+| launch time | buffers | MiB | allocation | ms per MiB |
+|---|---|---|---|---|
+| 0 - 4.4 s | 25 | 1486 | 0.27 s | 0.18 |
+| 4.4 - 8.6 s | 8 | 656 | 0.80 s | 1.22 |
+| stall frame 2 | 32 | 571 | 1.56 s | 2.72 |
+| after | 26 | 50 | 0.07 s | - |
+The first 1.5 GiB of a launch cost 0.18 ms per MiB, which is little more than zeroing. After that the price
+is 7 to 15 times higher. The stall's buffers are simply the ones created after the cheap 1.5 GiB are gone.
+A launch creates 2.8 GiB in 92 buffers and, by these logs, keeps them (no release receipts until exit).
+
+Source of the two prices (R): a 2 MiB slab is first asked from Windows as one large page from its ready
+cache (fails when that cache is empty), otherwise as 32 separate 64 KiB aligned contiguous chunks, each a
+separate contiguous-memory search inside Windows. The old probe put that at about 175 us per chunk, which is
+the 2.7 ms per MiB seen here. Zeroing is 0.2 ms per MiB and is not the owner.
+
+### What the hardware needs, and what we ask for (R / I)
+- The GPU page is 16 KiB. A GPU page must be four guest 4 KiB pages that are adjacent and 16 KiB aligned in
+  real memory. That is the whole hardware requirement (I from the page size; I did not find a 4 KiB mode).
+- We ask Windows for 64 KiB aligned 64 KiB chunks, 32 per slab, with "contiguous chunks required". The 64 KiB
+  is our granule, not the GPU's. With "required" the cost is per chunk, so 16 KiB chunks would cost four times
+  more, not less; the old 256 KiB rung cost twice as much at launch scale. The path "do not require, take
+  what is naturally aligned at 16 KiB" was probed once, 8 calls, and judged at 64 KiB acceptance only.
+- Slabs go back to Windows 2 s after the last reservation; at most 64 slabs (128 MiB) are kept. Both are
+  compile-time constants, there is no registry value for them.
+
+### macOS in its 0.234 s
+Not read in the driver in this pass. What is certain (platform fact): macOS on this machine runs 16 KiB
+pages, the GPU page size, so every free page is a GPU page and there is no contiguity search at all - the
+slow path we pay does not exist there. Inferred, not verified: buffer memory is zero-filled on first use
+rather than at creation, and a buffer-to-texture upload is a GPU copy with no CPU pass over the texels.
+What would settle the last two: the allocation path in the kernel driver (resource creation and its
+"prepare" at first use) and the blit encoder's buffer-to-texture path in the user driver.
+
+### Texture uploads (M / R)
+120 MiB of texture levels are uploaded in the two frames at 230 MiB per second: a 1024x1024 level takes
+4.3 ms. Per level the CPU copies the source out of the mapped upload buffer, re-arranges it into the GPU's
+tiled layout, copies the result into a ring buffer, and only then issues a GPU copy. Three passes over the
+data, 0.52 s of the stall, about 27 points. This path was already tuned once (the staging copy).
+
+### Which parts are ours to change, by size
+1. Allocation, 1.4-1.6 s (about 75-80 points). The price is Windows' per-chunk search once its large-page
+   cache is empty. Parked with data: conversion, reuse direction, deferred backing, allocate-ahead, prefill,
+   chunk ladder. Not in that list as far as I can read:
+   a. RETENTION: keep the slabs of the last launch for minutes instead of 2 s (bounded, dropped at Windows'
+      low-memory signal as today). The next launch then needs no Windows call for them.
+   b. a standing reserve taken at driver start, when large pages are plentiful, for the first launch.
+   c. memory that never belongs to Windows (kept by the hypervisor, contiguous by construction).
+2. Texture uploads, 0.52 s (about 27 points): fewer CPU passes, or a GPU-side re-arrangement.
+3. Scene set-up, 0.41-0.45 s (about 22 points): one call; its inside is not in these logs.
+4. Paging-fence waits at creation, 0.31 s (about 16 points): the Windows contract asks for the fence only
+   before the first submission that uses the buffer (old note S3; its status is not known to me).
+5. Small calls, about 0.9 s over both frames: no single owner in the receipts.
+
+### Cheapest single experiment
+RETENTION, because it tests the largest part with the smallest change and a sharp prediction.
+- Change: two registry values in the kernel driver for the two constants (slabs kept, release delay);
+  defaults unchanged. Treatment: keep up to 1600 slabs for 120 s.
+- Kit, one boot: launch 1 (control, cold pool), then launch 2 inside the delay (treatment), then launch 3
+  after the delay expired (control again). Same traced build for all three.
+- Prediction for launch 2: allocation inside frame 2 falls from about 1.4-1.6 s to at most 0.25 s (zeroing
+  only: 571 MiB x 0.2 ms), frame 2 falls by at least 1.1 s, no Windows slab call during the launch.
+- KEEP if allocation in frame 2 is at most 0.4 s and frame 2 is at least 1.0 s shorter than both controls.
+  DROP if allocation stays above 0.8 s (then the price is not the Windows call but something retained slabs
+  also pay, and the whole "pool" reading of the stall is wrong).
+- What it does not answer: the first launch after boot (needs b or c), and memory pressure behaviour.
