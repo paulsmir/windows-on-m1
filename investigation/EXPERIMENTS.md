@@ -95317,3 +95317,89 @@ EXP3081 ACTUAL 2026-12-03T23:35:45Z (refs EXP3081 HARDWARE BEFORE; KIT-L1CSE2-ae
 ARCHITECT NOTE 2026-12-03T23:38:00Z on EXP3081 (an architect ruling, not a kit verdict): L1 = DROP as a standing candidate. On the valid kernel arms, by the bench jobsplit3 arithmetic, no arm reaches +0.05 ms/frame (traversal -0.0835), and the allkeep launch span is +563 ms, over 0.5 s. L1 stays a default-off diagnostic switch; no rerun; allL2 not needed. KIT-CWAR is on hold until the GPU line answers whether its allon armcheck has the same offline-coverage gap (76 vs 35). Observation 1 (a kit rollback leaves 3022 staged, not bound until the next boot) is known kit behaviour; each BEFORE that follows a kit on the same guest gets one line. Observation 2 (Defender signatures every 2-3 h) went to Pavel; until he answers, the kits' arm rerun (off1b) is the handling.
 
 QUEUE NOTE 2026-12-03T23:53:19Z (architect): KIT-CWAR-0fea46818 (SHA256SUMS 29009bdc, candidate AGX-CWAR-0fea46818-signed 30.0.3034.0, 8114e51a) is retired unrun, superseded by a CWAR arm inside KIT-CORDER (package AGX-CORD-044a96b5d-signed 30.0.3035.0, SHA256SUMS 76306b1f, architect-verified 23:43Z). Never arm it. Reason on record: its sealed reader read the traversal arm INVALID (5 job shapes per frame against the single-modal-shape rule), found by the GPU line on the EXP3081 logs. KIT-CORDER kit seal pending.
+
+EXP3082 HARDWARE BEFORE 2026-12-04T00:26:44Z:
+KIT-K48SO-8729d2a8e BEFORE (from KIT-K48WAR-8729d2a8e; architect ruling 2026-12-03 ~21:10Z after EXP3079: "K48SO: kgoF kgSO |
+oF1 SO SM SOR oF2 | oK1"). One boot: K48CUT_PART=SO. Package AGX-K48MUT-8729d2a8e-signed (candidate 30.0.3016.0 over STANDING
+30.0.3022.0), rollback 30.0.3022.0. DIAGNOSTIC PACKAGE: it carries the full K48 replace hook + gate (agx_diag_absent.py
+k48-replace PRESENT 6/6, c84-ingress ABSENT; the boot requires exactly that), as in EXP3075 / EXP3079. Offsets: standing ours blob 6eedf78927bc777c91b843dfc8a2e387301be5485f202d66b2c2e93ef8142a8b.
+Design note: side-session-notes K48-MT-COMPILER-DESIGN.md sections L (C-ORDER) and L6 (arm SO). Runs after KIT-L1CSE2's boot.
+
+
+HYPOTHESIS (H-ORDER, labelled)
+In ours' k48 segment M the saving SM returns (0.0883, EXP3079) belongs to the issue order alone: the three row-address
+iadds first, then the four loads back to back, then the test and the waits. SO keeps that order (and SM's renames, the
+test before the wait and the A wait-0 reorder) but restores ours' two scoreboard slots: the row-1 load back on slot 1, and
+both waits (wait 0, wait 1) after the test. If order owns, SO returns >= 0.6 x SM. Competing H-ORDER+SLOT (ATOMIC CONTRACT
+labelled): the order pays only together with one slot / one wait, and SO <= 0.2 x SM.
+
+WHY THIS HYPOTHESIS:
+1. EXP3079 (same boot, new pair): SM - off 0.0883 [0.0867, 0.0897] while SW (SM's three renames alone) - off 0.0008. The
+   address-register overwrite (H-WAR) is not the owner; what SM adds on top of SW is order + slot merge + test order.
+2. Singly excluded already: test-before-wait (M1, EXP3075) 0.0031; slot merge alone with ours' interleaved order (SS1,
+   EXP2315) k48 -0.005 ms. So the remaining owners are the order alone, or the order together with one slot. SO is the one
+   arm that separates them: SM minus the slot merge.
+3. The decision changes the compiler design: ORDER_OWNS -> C-ORDER as written (selection preference, slots unchanged);
+   ORDER_SLOT_ATOMIC -> C-ORDER must also put the clustered loads on one scoreboard slot (ATOMIC CONTRACT order + slot).
+
+SINGLE VARIABLE (arm SO against arm SM, both in this boot): the slot merge. SO = SM with
+  - the row-1 load `device_load 0 .. r12_r13_r14_r15 .. r12` -> `device_load 1 ..` (slot 0 -> 1, as ours 0x144), and
+  - one `wait 1` added right after SM's post-test `wait 0`.
+  Everything else is SM's bytes (branch offsets after the added wait shift by 2 bytes); untouched instructions of ours are
+  intact in order (fail-closed check in build_k48_so.py). Against off, SO changes order + renames + test order + A reorder.
+  SO's A-segment `wait 1` (0x1de) and the moved A `wait 0` behave as in SM.
+
+ARMS (ruling): kgoF kgSO (item/float output gate) | oF1 SO SM SOR oF2 | oK1.
+  SM = k48-ours-SM.agxr 09bc4fa1f577db2d70be607d6d8e2a11fb461426cfbe15a3d44ac99a4bee02e9 (the EXP3075 / EXP3079 bytes, unchanged),
+  the in-boot instrument. kgSM is not repeated (same bytes passed kgSM in EXP3075).
+  Run: K48CUT_PART=SO CAND_DIR=<AGX-K48MUT-8729d2a8e-signed> bash k48-boot.sh <N> <prevN> <prevDir> <before-file>.
+
+READING RULE (registered)
+  saving_X = median(oF1 and oF2 pooled) - median(X), bootstrap CI; drift rule r = max(0.0015, 2 x |median(oF1) - median(oF2)|).
+  SO = SO and SOR pooled; |median(SO) - median(SOR)| <= r is required, else SO INCONCLUSIVE (drift).
+  Instrument: saving_SM must reproduce 0.0883 (EXP3079) within 0.0030 = max(0.0015, 2 x SM CI half-width 0.0015), else
+  INSTRUMENT_FAIL (no SO verdict; SM - off and SO - off reported raw).
+  SO verdict, share = saving_SO / saving_SM (this boot's SM):
+  - share >= 0.6: ORDER_OWNS -> C-ORDER alone (slots unchanged);
+  - share <= 0.2: ORDER_SLOT_ATOMIC -> C-ORDER plus one slot for the cluster (ATOMIC CONTRACT order + slot);
+  - between: BOTH -> C-ORDER, the cluster slot merge as its own second arm.
+  Reported, no verdict: SM - SO (bootstrap CI) = what the slot merge adds on top of the order.
+  Armcheck (fail-closed):
+  - split_replays = 0 -> arm INVALID, the kit stops at that arm;
+  - an arm whose replaced-blob FNV is not its own -> INVALID.
+  oK1 against the EXP3062 references: REPORTED ONLY (old pair), as in K48WAR.
+
+PROFILE: unchanged from K48WAR. Standing pair m1n1 m1n1-idle-l1prod.macho sha256
+  23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01 sha256
+  170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; launch-contract reference EXP3065 contract.bin. The boot fails
+  closed if STANDING.json does not name that pair.
+
+EXPECTED: kgoF/kgSO PASS; SM saving 0.0883 +- 0.0030; my expectation SO share >= 0.6 (ORDER_OWNS), because the slot merge alone
+  (SS1) returned 0.005 and the C-ORDER round analysis needs no slot change; |SO - SOR| <= r; no GPU_RESET, no WER, BUGCHECK 0.
+FAILURE CRITERIA:
+  - INSTRUMENT_FAIL (SM outside 0.0883 +- 0.0030);
+  - EDIT_GATE_FAIL on SO (the slot change alters output: stop, no timing);
+  - any reset / firmware fault / WER;
+  - an armcheck INVALID.
+RECOVERY: as K48WAR (rollback to the accepted package, hash-verified; GPU-visible recovery guest unchanged).
+
+BLOB (encoded 2026-12-03 ~21:00Z; .local/k48-cuts/tools/build_k48_so.py on blob/k48-ours.agxr 6eedf789 and blob/k48-ours-SM.agxr
+09bc4fa1; out .local/k48-cuts/so/): SO k48-ours-SO.agxr d6ac03b870a7aa54b2717009a109e0f29d4b0d5a3997ef6c204fee3cf03f0cd4 code_size
+00001598 (SM 00001596, base 00001598). Loader fingerprint of SO (code_size fnv): 00001598 75436a13.
+M + test, SO (SM differs only on the two marked lines):
+  iadd r10, 1, r4.sx, lsl 2 ; iadd r12, r2.sx, 1 ; iadd r20, 2, r2.sx ; iadd r24, 3, r2.sx
+  device_load 0, i32, x, r10, u4_u5, r10, unsigned
+  device_load 1, i32, xyzw, r12_r13_r14_r15, u6_u7, r12, unsigned, lsl 2      <- SM: device_load 0
+  device_load 0, i32, xyzw, r20_r21_r22_r23, u6_u7, r20, unsigned, lsl 2
+  device_load 0, i32, xyzw, r24_r25_r26_r27, u6_u7, r24, unsigned, lsl 2
+  if_icmp r0l, ueq, r8, 2, 1 ; wait 0 ; wait 1                                   <- SM: no wait 1
+
+BENCH ADDENDUM (K48SO part SO, before the run, 2026-12-04):
+- Kit KIT-K48SO-8729d2a8e: SHA256SUMS 0c1c92a0 (115/115 OK; verified by the architect 22:05Z and the bench 22:05:59Z), BEFORE-K48SO ed3321c9, BASE.env pins m1n1 23e826a5 + Mu 170a91b4 (standing, EXP3077). Candidate: the diagnostic package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0 (SHA256SUMS bd0cc042, 8/8 OK); the kit gate expects k48-replace 6/6 (--expect k48-replace). Kit selftest: result in the EXP3082 ACTUAL.
+- Order (architect 2026-12-03): K48SO right after EXP3081's rollback ACCEPT, on the same guest; then CWAR. Run: K48CUT_PART=SO CAND_DIR=<package> k48-boot.sh 3082 3081 EXP3081-l1cse2 <this body>; the kit boots 23e826a5 + 170a91b4 itself. Arms: kgoF kgSO | oF1 SO SM SOR oF2 | oK1. New-pair SM reference 0.0883 (EXP3079, architect).
+- Defender pre-series step (owner decision 2026-12-03, Pavel's "Да" relayed by the architect), last before the quiet loop and the samples: one MpCmdRun -SignatureUpdate, 600 s cap, no retry; versions recorded. Observed 2026-12-03: WU delivered new signatures at 18:17Z, 19:53Z and 23:04Z; a release inside an arm invalidates that arm (EXP3081 off1); the kit's defender guard handles it. No Defender setting, exclusion, schedule, real-time, WU or Store change.
+- Host jobs: start protocol; hostsuites7 9dfa863c three NONE + MoUsoCoreWorker=0 right before the kit; hostsuitewatch7 report-only. chainlint PASS (with check (8) CAND_DIAG) last before arming; armed from /tmp, HS_ROOT = the wrapper pid; the wrapper waits by epoch to 00:00:05Z (HHMMSS string waits do not cross midnight).
+- Gates and watchers: STANDING.json names 23e826a5+170a91b4; lastknown_fresh3 vs EXP3081-l1cse2 (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check. Start state: after a kit rollback 3022 is staged but not bound until the boot (EXP3075/3076/3081); the kit handles it.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3082.sh sha256 63a1b5c6c5ed68dc (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d64611e6f.
