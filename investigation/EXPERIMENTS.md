@@ -95428,3 +95428,122 @@ EXP3082 ACTUAL 2026-12-04T01:09:09Z (refs EXP3082 HARDWARE BEFORE; KIT-K48SO-872
 - Verdict: INCONCLUSIVE (registered: SO and its repeat SOR differ by 0.0031 > r 0.0015). The instrument check passes on the new pair. Raw, no verdict: SO 0.6435 / SOR 0.6466 against SM 0.6447, all about 0.085-0.088 under the oF mean.
 
 ARCHITECT PLANNING NOTE 2026-12-04T01:09:57Z on EXP3082 (planning reading, labelled; the registered verdict INCONCLUSIVE stands, the ACTUAL is unchanged): SO 0.6435 and SOR 0.6466 bracket SM 0.6447, and all three are 0.085-0.088 under oF. So the slot merge is not resolvable, and the row-load order carries segment M. Next compiler step: C-ROW without S-LATE.
+
+EXP3083 HARDWARE BEFORE 2026-12-04T02:56:48Z:
+KIT-CORDER-044a96b5d BEFORE (from KIT-CWAR-0fea46818; architect rulings 2026-12-03 ~22:20Z and 2026-12-04: KIT-CWAR (3034)
+RETIRED without a boot, its C-WAR all-on arm rides this kit). One boot, after KIT-K48SO (EXP3082). Candidate 30.0.3035.0 =
+AGX-CORD-044a96b5d-signed (gpu/sched-order 044a96b5dfa77505294a0aa146ed541c99dfdbc3 = 3034 source 0fea46818 + C-ORDER
+(APPLE_AGX_SCHED_ORDER, _TAGS) + APPLE_AGX_SPLIT_MEM_CHAINS_TAGS; every switch default off), the same build recipe as 3033 /
+3034 (split-replay receipt only: agx_diag_absent.py --expect split-replay). Pair: standing 23e826a5 + 170a91b4, contract
+reference EXP3065. Rollback 30.0.3022.0. I1, SPEC1, L1 and C-WAR TAGS are cleared and refused in every arm; MC1 only in the
+MC1 arm (with TAGS), C-WAR only in the C-WAR all-on arm. Design: side-session-notes K48-MT-COMPILER-DESIGN.md sections L-Q,
+K48-CORDER-LISTING.md, K48-ORDER-SLOT-DESIGN.md.
+
+ATOMIC CONTRACT (C-ORDER): memory-chain split (MC1 rule) + selection preference, one switch APPLE_AGX_SCHED_ORDER.
+  Invalid separately (fixture): the preference without the split leaves traversal at 9 reorderable rounds (the B1 tail's
+  store -> next device_load chain edges pin it); the split alone (MC1) takes 12 -> 5, C-ORDER 12 -> 2. Attribution: the MC1
+  arm measures the split alone; ORDER(traversal) - MC1(traversal) is the preference's increment (reported).
+  The other arms are separate variables in one boot (each its own arm against the pooled off arms): C-WAR all-on
+  (APPLE_AGX_RA_ASYNC_SRC=1) is independent of C-ORDER (different pass, own switch, own KEEP rule).
+
+HYPOTHESIS (H-ORDER-ROUNDS, labelled): each removed serial memory round (wait, then an independent device load) returns about
+  one exposed load latency per launch; C-ORDER removes 10 of traversal's 12, 3 of k49's 14, k48's 1 (fixture rounds).
+
+WHY THIS HYPOTHESIS:
+1. Static: ours 144 reorderable rounds in the 82 kernels (11.4 / 100 loads) vs Apple's 6.0; traversal 9 vs m183 2, k49 13
+   vs m207 3; the traversal B1 tail is 4 serial rounds where m183 issues the loads together.
+2. EXP3081 (labelled reading of the real logs): the L1 traversal arm costs +0.085..0.089 ms in the 3-, 4- and 5-job launches
+   and nothing in the 1-job launch, i.e. traversal time moves with the memory rounds inside the multi-job launches.
+3. EXP3079 / EXP3082: in k48 segment M the order of issue owns SM's 0.087 (SO, SM, SOR all 0.085-0.088 under off; slot
+   merge unresolved); C-ORDER is the compiler form of "issue independent loads before the wait" (for k48 it hoists the
+   later loads, not SM's row order: K48-CORDER-LISTING.md).
+
+OFF = STANDING: EXP3081 off (3033) = EXP3076 / EXP3077 off (3022), 181/181 compute receipts (instrs, code) identical; the
+  3035 off compile of the 82 covered kernels = the 3034 / 3033 off compile (cord-compiles.json off column = cwar-compiles.json
+  off column, 82/82). A KEEP is "standing + switch".
+COVERAGE: the fixture corpus (EXP1969 capture) covers 82 of the 180 tagged compute shaders GM compiles, 81 of 85 dispatched
+  tags, 652599 / 757703 dispatches (86 %). Uncovered dispatched: 65e8cdbe219c5f89 and bbfcb4662ad80d8f (52544 dispatches
+  each, the "hot uncovered"), b90a504f9ccc2af5 and a35d48019efee846 (8 each); the other 95 are compiled, never dispatched.
+  Covered dispatch share 86 %: the all-on arms' frame reading includes the uncovered kernels, the armchecks read them from
+  the hardware receipts only. Fixture vs hardware (off): 2308298b, 9aa3f9aa, e415b41e differ already with the switches off
+  (fixture input defect, item (d), RED test pending); the armchecks require only "changed" for those three.
+
+ARMS (one boot, after the equality gate; each a PERF arm with cold gate)
+  off1 | mc1trav | ordtrav | ordk49 | ordk48 | off2 | orderall | cwarall | off3
+  - mc1trav: APPLE_AGX_SPLIT_MEM_CHAINS=1 + APPLE_AGX_SPLIT_MEM_CHAINS_TAGS=7aa43c6c.
+  - ord<k>: APPLE_AGX_SCHED_ORDER=1 + APPLE_AGX_SCHED_ORDER_TAGS = the kernel's low-half hash, looked up from
+    cord-compiles.json by name (never typed): traversal 7aa43c6c, k49 b1db88bf, k48 97efffb3.
+  - orderall: APPLE_AGX_SCHED_ORDER=1, no TAGS (25 of the 82 covered kernels kept, 20 receipt-visible).
+  - cwarall: APPLE_AGX_RA_ASYNC_SRC=1, no TAGS (39 of 82 change, 19 receipt-visible) - the retired KIT-CWAR's all-on arm.
+  - SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c,520e6881 in every arm (groups as L1CSE2 / CWAR).
+  - L1+ORDER(traversal): NOT added. Fixture (corder3, 044a96b5d): traversal reorderable rounds off 12 | L1 12 | ORDER 2 |
+    L1+ORDER 2 (raw waits 54 | 54 | 46 | 46; L1 changes GPRs 79 -> 87 at 1024 threads, instrs 1118 -> 1109). L1 does not
+    raise traversal's rounds, so "L1 adds serial rounds and ORDER removes them" is REJECTED offline; the EXP3081 L1 cost
+    (+0.085..0.089 in the 3-5 job launches) is not a round count effect (open).
+ARMCHECK (fail-closed; cord_check.py armcheck; cord-compiles.json sha256 13a8152610dc17540d9bf8af68bffbaf0e7734fad917b25cc75ec21f3e5f4d66):
+  - every arm: the four tracked kernels' compute receipts = the setting's offline (instrs, code); split_replays = 0 -> INVALID.
+  - order-keep rows (measure-d3d12-order-keep): none in off / mc1trav / cwarall; exactly one, kept 1, for the tagged kernel
+    in an ord<k> arm; orderall: a row for every present covered kernel with kept = the offline bit (25 kept, 57 not);
+    rows of uncovered hashes counted and REPORTED (uncovered_rows=n uncovered_kept=n), not failed.
+  - orderall and cwarall against off1's receipts over ALL compiled compute shaders (receipt fields threads v[7], spills
+    v[9], fills v[10], scratch v[8], GPRs v[6]): thread-bucket loss or spills / fills / scratch above off = FAIL; every
+    covered kernel the setting changes receipt-visibly must show a changed receipt (= the offline one where its off receipt
+    equals the fixture's); changed-set size, GPR moves and the two hot uncovered kernels' receipts (off -> on) REPORTED.
+  - An armcheck FAIL makes the arm INVALID and stops the kit, EXCEPT cwarall: its FAIL makes the C-WAR arm INVALID and
+    excluded from the reading (C-WAR verdict INVALID) and the kit continues to off3 (registered: a thread loss is no hazard,
+    and off3 keeps the C-ORDER reading's off spread).
+
+READING RULE (registered; l1_summary.py cord)
+  - Kernel groups k48 / k49 / de951f8f: one segment shape per group (modal shape, share >= 0.95, >= 500 segments).
+  - traversal is read per launch shape: the 5 shapes per frame (1-5 jobs per launch), the same shapes in every arm, each
+    >= 500 segments, share of the 5 >= 0.95; dT = sum over shapes of (median(arm shape) - median(off pooled shape)), joint
+    bootstrap CI (every replicate resamples every shape; order-statistic draw, same law as resampling); r = max over off
+    pairs of |sum of per-shape median differences|, floor R_FLOOR x 5 = 0.0075 (one 0.0015 floor per launch position); CI
+    width limit 0.02 x sqrt(5). Per-shape differences are printed (CORD_SHAPE).
+    Real-log check (EXP3081): L1 traversal arm 1j -0.0007, 2j +0.0183, 3j +0.0849, 4j +0.0886, 5j +0.0881, dT +0.2792
+    WORSE; off2 vs off1b alone dT -0.0022 NEUTRAL; the k48 arm (traversal compile off) dT +0.0126 [0.0043, 0.0209] reads
+    NEUTRAL only because of the x 5 floor (+0.0015..0.0032 in every shape: an environment shift of ~0.4 %).
+  - Per group: IMPROVES dT <= -2 r and CI below 0; NEUTRAL |dT| < 2 r; WORSE dT >= 2 r and CI above 0; INCONCLUSIVE
+    otherwise; INVALID (CI too wide). The other groups of a kernel arm must read NEUTRAL, else ENVIRONMENT. Per kernel arm
+    KEEP when its own group IMPROVES and no ENVIRONMENT. MC1 KEEP is judged by mc1trav's traversal word alone.
+  - KEEP RULE (jobsplit3 compute_exact_ms_per_frame = the GPU job per frame, one agx_gm_perf window, 10-70 s):
+    C-ORDER: orderall gain -dF >= max(0.05, 2 x off spread) with CI below 0, AND no ORDER arm WORSE (frame or its own
+    group); otherwise DROP (C-ORDER stays a diagnostic switch). C-WAR: the same rule on cwarall alone; INVALID when its
+    armcheck excluded it. The C-WAR runtime keep is built only if cwarall reads a gain.
+  - LAUNCH COST: pso-eager sum / span per arm, reported. C-ORDER compiles each kept kernel twice (expect a small cost).
+
+PREDICTION (registered), per launch position unless stated:
+  - traversal ORDER 0.045 (0.03-0.09), MC1 alone 0.030, increment 0.015; gains in the 3-5 job shapes, none in the 1-job
+    shape (labelled, from EXP3081).
+  - k49 ORDER 0.015 (0.010-0.020) of its 0.0858.
+  - k48 ORDER 0.003 (-0.003..+0.007), replacing 0.007 (C-ORDER hoists the later loads and merges them into the slot-a
+    wait; it does not reproduce SM's row order, which EXP3082 says carries segment M -> C-ROW follow-up).
+  - orderall frame: borderline against the 0.05 KEEP threshold.
+  - cwarall: ~0 (H-WAR has no support, EXP3079) -> DROP; changed_set ~19-39 shaders + uncovered, thread_loss 0.
+
+EXPECTED: equality gate PASS (3035 with the switches off = 3022 behaviour); armchecks PASS; no GPU_RESET, no WER, BUGCHECK 0.
+FAILURE CRITERIA: equality gate fail; an armcheck INVALID other than cwarall's; any reset / firmware fault / WER.
+STOPS / RECOVERY: as CWAR / L1CSE2 (rollback to the accepted package, hash-verified; GPU-visible recovery guest unchanged).
+DISK: 11 GM UMD logs of ~0.25 GB plain (p1, p2 and nine arms) + suite / receipts: ~3.0 GB peak on the bench host before the
+  lossless gzip (~0.3 GB after); guest copies are deleted after a hash match (no growth on the guest C:).
+CAPTURE of the 4 uncovered dispatched kernels: NOT in this kit. Step 7 has no unmeasured warm-up arm, and the capture switch
+  (APPLE_AGX_D3D12_SHADER_DUMP_DIR, a D3D12 word) would change a measured window; it goes to its own run.
+
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE (fetched 2026-12-04, flat, SHA256SUMS sha256 76306b1fa61f5bd3f6293a40e8ef3fe48924d3e7ce96a79c345ac80c3c0a927d):
+  UmdArm64 fec33d01faa4faae8d25b35c9270a0426dd3a044e60cdfec0a7880f174cff564, sys
+  a30766412358023163200fc0d26bf4ff0e3f93acabf903363ffb8c59cf9a74b1, inf 2f7a607a4c55621429481d00f81cc741d655c9ce9e19106b99374098a60f906d
+  (DriverVer 12/03/2026,30.0.3035.0), kmd-build-receipt f39e931b626fddc9228b0084efce62fb021e044b7d3860f9f7d7e6aa00f996d3.
+
+BENCH ADDENDUM (KIT-CORDER, before the run, 2026-12-04):
+- Kit KIT-CORDER-044a96b5d: SHA256SUMS d2ebc563 (75/75 OK; verified by the architect 02:05Z and the bench 02:06:24Z), BEFORE-CORDER 05317bf8, BASE.env pins 3022 / m1n1 23e826a5 / Mu 170a91b4 (standing, EXP3077). Candidate AGX-CORD-044a96b5d-signed 30.0.3035.0 (SHA256SUMS 76306b1f, 9/9 OK); kit gate --expect split-replay (DIAG_CHECK PASS on the real candidate, architect). Kit selftest: result in the EXP3083 ACTUAL.
+- Order (architect 2026-12-04): KIT-CORDER after EXP3082, own EXP id; it supersedes KIT-CWAR-0fea46818 (retired unrun). Run: CAND_DIR=<candidate> k48-boot.sh 3083 3082 EXP3082-k48so <this body>, on the EXP3082 guest; the kit boots 23e826a5 + 170a91b4 itself. Arms off1 | mc1trav | ordtrav | ordk49 | ordk48 | off2 | orderall | cwarall | off3.
+- Architect rulings recorded in BEFORE-CORDER and accepted: traversal reading = sum over 5 job shapes with floor 0.0075; a cwarall armcheck FAIL excludes only that arm and the kit continues to off3; every other FAIL stops. KEEP rule: jobsplit3 73be5c36 compute_exact_ms_per_frame in the agx_gm_perf window, gain >= max(0.05, 2 x off spread), coverage < 0.99 = that arm's v3 reading INVALID; v3 and v2 printed per arm.
+- Kit after kit on the same guest: a rollback leaves 3022 staged but not bound until the boot (EXP3075/3076/3081/3082); the kit's BASE_PREV / DEVIATION path handles it.
+- Defender pre-series step (owner decision 2026-12-03, Pavel's "Да" relayed by the architect), last before the quiet loop and the samples; signatures arrive every 2-3 h (2026-12-03), an in-arm release invalidates that arm and the kit's rerun is the handling. No Defender setting, exclusion, schedule, real-time, WU or Store change.
+- Host jobs: start protocol; hostsuites7 9dfa863c three NONE + MoUsoCoreWorker=0 right before the kit; hostsuitewatch7 report-only. chainlint PASS (with check (8) CAND_DIAG) last before arming; chain generated by genchain.py from the reviewed chain3082 template; armed from /tmp with HS_ROOT = the wrapper pid.
+- Disk: /Volumes/pwdev free about 42 GiB after the 01:11Z lossless gzip (kit host peak about 3 GB, architect). Gates and watchers: STANDING.json names 23e826a5+170a91b4; lastknown_fresh3 vs EXP3082-k48so (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3083.sh sha256 b11c85dba39f3f2d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 393122e9d.
