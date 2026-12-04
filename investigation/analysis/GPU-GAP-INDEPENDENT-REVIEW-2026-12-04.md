@@ -2879,3 +2879,57 @@ All 82 captured compute kernels of ours (fixture at the keep-rule commit): 35,76
 marks = 0.34 per 100, in 28 kernels (unmasked entry blocks); cache marks 78.5 per 100.
 All 201 Apple kernels of the oracle: 62,739 instructions, 37,200 discard marks = 59.3 per 100; 12 kernels
 have none; cache marks 83.8 per 100.
+
+## 60. DISCARD-MASKED written; and what Apple marks that a safe rule refuses (2026-12-04 21:32Z)
+
+Branch `claude/gpu-gap-discard`, commit 4e4a6e5bfd178f1adb6e80a5f2e26cd5a7576df1, on 63c93bcff; patch
+`patches/DISCARDMASKED-on-63c93bcff.patch`. Switch `APPLE_AGX_DISCARD_MASKED=1` exactly, default off. The hint
+pass file joins the projected compiler files (script, Windows build list, projection test).
+
+CORRECTION to the rule of sec 57. "Liveness over the control flow graph plus layout edges" is NOT safe: a write
+in a later block removes the register from that liveness, but a thread parked ACROSS that block never executed
+the write and still holds the old value. The rule implemented is stricter: in a masked block a last use gets
+discard only if the register is in the live-in set of NO block laid out after this one and of NO loop header
+(no kills applied along the way). Unmasked blocks keep the upstream rule.
+
+Result over the 82 compute kernels (M, fixture):
+- switch unset, and the values 0 / 2 / 11 / on: byte-identical to the base commit, 82 of 82;
+- on: 77 kernels change; in all 82 the difference is discard bits only - instruction count, code bytes,
+  threads, half-registers, cache marks and the listings with marks stripped are identical;
+- discard marks: 123 -> 7648 of 36,065 instructions = 21.2 per 100.
+
+| kernel | safe rule, per 100 | naive last use, per 100 (scratch build, NOT in the patch) | Apple, per 100 |
+|---|---|---|---|
+| traversal 7aa43c6c | 11.3 | 77.5 | 67.7 |
+| 97efffb3 | 18.1 | 66.3 | 68.9 |
+| b1db88bf | 12.4 | 64.1 | 69.2 |
+| de951f8f | 8.6 | 62.9 | 59.0 |
+| C4 bdb1944a | 5.7 | 84.7 | 66.2 |
+| all 82 | 21.2 | 66.8 | 59.3 (Apple's 201) |
+(The planet fragment shader is not in this table: the fragment lift fixture was not rebuilt on this branch.)
+
+Reading. The safe rule reaches a third of Apple's rate over the corpus and a tenth to a quarter in the heavy
+kernels. The NAIVE rule - plain last use on each path, no thought for parked threads - lands on Apple's rate,
+kernel by kernel. So Apple marks what the safe rule refuses, and marks about as often as if masking did not
+matter. Three explanations, not separable offline:
+1. the hardware applies a discard only to the threads that execute the instruction (then the naive rule is
+   safe for any allocator);
+2. Apple's register allocator never lets a value share a register with a value a parked thread still needs
+   (then the naive rule is safe for Apple's allocation and UNSAFE for ours, whose allocator shares registers
+   across control-flow paths);
+3. a parked thread's registers are written back when the mask changes, so nothing of theirs is in the cache.
+What refuses most marks under the safe rule: a register that some later block reads before writing - with our
+allocator's reuse of low registers that is nearly every register in a long kernel.
+Consequences:
+- The compiler change as written is safe by construction but can deliver at most a fraction of the effect; the
+  kit arm that prices the WHOLE effect is m183-ND.
+- If m183-ND shows the hints matter, the question that decides the compiler work is (1) versus (2) / (3), and
+  that is a hardware question with a small test: one kernel, a value parked across an if-body in which the same
+  register is defined, used and discarded for the other threads; read the parked threads' value afterwards.
+  If it survives, the naive rule is safe and the full rate is reachable with a two-line change.
+- A middle rule (refuse only when a definition placed BEFORE the instruction can reach the later use) would
+  recover part of the difference without any hardware fact; not written.
+Tests: `tests/test_discard_masked.py` - the rule's text (guard, table built from loop headers and later
+blocks), off = default compile, on changes nothing but bits on all 82. NOT written: the compiler-level
+then/else case from the order (the pass has no host harness of its own); the rule is checked on its source
+and on whole kernels. With the projection suites: 19 tests OK, 1 skipped.
