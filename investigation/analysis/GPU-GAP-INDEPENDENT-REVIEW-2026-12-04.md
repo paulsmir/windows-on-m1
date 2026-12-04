@@ -1828,3 +1828,47 @@ trips). In the traversal kernel and de951f8f ours has about 20 % more static rou
 
 This is the one per-iteration difference found in C0's heavy kernels, and it is in the area the latency
 schedule already works on. I do not claim a size for it.
+
+## 42. C2's constant: Apple's threadgroup-size optimisation, what it computes, and why it does not act here (2026-12-04 19:16Z)
+
+Read in Apple's user driver (CA for structure; the meaning of two per-program numbers is I):
+
+- Direct dispatch. Before a launch the driver may ENLARGE the threadgroup (the local size) of a kernel. Loop:
+  stop when the group has a multiple of 32 threads and at least ceil(T / L) threads; otherwise grow one axis of
+  the local size (to the next step that makes the product a multiple of 32, or by the axis' lowest set bit),
+  only if the grid has at least that many groups along the axis, only up to a per-program cap, and only if the
+  fill ratio does not get worse. L is 96, or 16 in one mode. T and the cap are two numbers of the compiled
+  program (I: its thread budget and its largest allowed group). The grown local size replaces the application's
+  in the launch arguments; the kernel recovers the application's ids with precomputed divide constants.
+- Indirect dispatch. The grid is not known on the CPU, so the same decision is made by a small DRIVER kernel on
+  the GPU: per indirect dispatch it gets the application's argument-buffer address, the local size, the two
+  program numbers and L, and writes 24 bytes that the real launch then reads instead of the application's
+  buffer. Serial encoder: one driver-kernel launch plus barrier per indirect dispatch. Concurrent encoder: up to
+  96 indirect dispatches are batched behind one driver-kernel launch.
+- It is taken only if the program carries a flag (one byte of the compiled variant), no debug / capture mode is
+  on, and two other program words are zero. Otherwise the indirect launch reads the application's buffer directly.
+- If the local size product exceeds the pipeline's limit the dispatch is dropped.
+
+Does it act on GravityMark? Local sizes of our kernels, from the captured shaders (M, fixture):
+
+| job | launches | local sizes (launch counts) |
+|---|---|---|
+| C0 | 128 | 256x1x1: 65, 128x1x1: 16, 64x1x1: 10, 1x1x1: 8, 32x1x1: 3, 512x1x1: 3, 16x1x1: 1, 16x16x1: 1, 1024x1x1: 1, no capture: 20 |
+| C2 | 38 | 256x1x1: 18, 128x1x1: 6, 64x1x1: 4, 1x1x1: 5 (each a direct launch of ONE group), 1024x1x1: 1, no capture: 4 |
+| C4 | 1 | 8x8x1 (14400 groups) |
+| C6 | 6 | 8x8x1: 3, 16x16x1: 2, 256x1x1: 1 |
+
+Every local size but the single-thread ones is already a multiple of 32 and at least 64 threads, and the
+single-thread kernels run one group, where the grid forbids growth. So under the rule as read the optimisation
+changes NOTHING in this frame, provided T is at most 96 x 64 (I; T not identified). Most C2 kernels also use
+group memory, which (I) excludes them from re-shaping anyway.
+
+Answer: Apple does re-shape dispatch sizes, on the CPU for direct and on the GPU for indirect dispatch, and we
+have no such path - but for GravityMark's local sizes it is a no-op, so it does not explain C2's +0.24 ms.
+With 38 launches that constant is 6.3 us per launch; what remains is the per-launch cost itself (the barrier
+question) - the same suspect as for C0's 128 launches.
+
+What our side would log to close it without Apple: per C2 launch the grid actually dispatched (the existing
+indirect-arguments receipt, for the 28 indirect ones), to see how many launch one group or zero groups; and the
+launch-to-launch interval inside C2 from the existing timestamps. Not read: the driver kernel's own code; the
+identity of T and of the cap; the "16" mode.
