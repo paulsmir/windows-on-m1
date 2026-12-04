@@ -1930,3 +1930,84 @@ kernels. Size on hardware: unknown, needs the measurement of sec 43.
 637 device stores; 309 waits whose only pending operation is a store, in 67 of the 82 kernels (2 to 4 in most,
 26 / 26 / 36 in three). Apple, 201 kernels: 1005 stores, 3 such waits. Waits that collect loads: ours 1080 for
 1264 loads (0.85 per load), Apple 1369 for 2260 loads (0.61 per load).
+
+## 44. Apple's wait-slot rule, read from the listings (2026-12-04, during EXP3092, file reads only)
+
+Read completely: the loop of m207 (140 instructions) and the load section of m183's loop. NOT read: m205, m208
+(their counts are from the scripts of sec 41a only). Everything below is CA for the places named.
+
+What Apple's code does:
+1. Slot 0 is the default for every load, store and atomic. In m183's loop every operation is on slot 0.
+2. Loads issued back to back whose first consumer is the same instruction (or the same following block) share
+   the slot and get ONE wait (m183: pairs and triples of node loads; m207: none, its loads are a dependent chain).
+3. Slot 1 is used when an operation has to be collected while an EARLIER operation on slot 0 is still pending and
+   not yet needed. m207: a load is issued on slot 0; seven instructions later an atomic whose result is needed at
+   once goes to slot 1 and is waited immediately; the load stays pending and is waited ten instructions later.
+   Apple does not drain the pending load early to serve the atomic.
+4. Where the wait sits: if the first consumer is in the same block, directly after the last load of the group
+   (= directly before the consumer). If the first consumer is in a block entered by a conditional jump, the wait
+   is the last instruction before that jump. Seen 8 times in the two loops, no counter-example.
+5. Pending loads ARE carried across block edges: across a short if / pop pair (m207) and out of a conditional
+   block into the block after its pop (m183). There is no drain at every block end.
+6. Before the loop's back jump both loops have a wait on slot 0; in both an atomic is pending there, so
+   whether a pending LOAD would be carried over the back edge cannot be decided from these two.
+7. Eager waits: one case. m183 waits a triple of loads before the conditional jump into a block that at once
+   issues three more independent loads and waits again; all six could have shared one wait. So Apple's waits follow
+   block structure (rule 4), not a global minimum.
+8. Stores never get a wait (sec 43). Atomics always do, also those with no result.
+
+As an algorithm after register allocation, under our unchanged hazard rule (a wait before any read or overwrite
+of a pending register, before barriers, at 8 pending):
+- For each asynchronous operation with a destination compute its need point: the first instruction that our
+  hazard rule would stop at for its registers, or the end of its block.
+- Walk the block. An operation joins slot 0 if slot 0 is empty or every operation pending on it has the SAME
+  need point; otherwise it takes slot 1 under the same test; if neither fits, wait the slot whose need point is
+  nearer and reuse it.
+- Emit one wait per slot at its need point. Stores take slot 0 and never create a need point (STORE-NOWAIT).
+This is the GPU line's sketch with one sharpening: "same need point", not "before the same wait point" - Apple
+does not let an early consumer drain a later-needed load (the known downside of the all-on-slot-0 mode).
+Rules 4-5 (cross-block carrying) need the cross-block state that exists as an opt-in; the block-local form
+above does not need it.
+
+What it would produce (static):
+- Traversal loop, counted by hand on the listing of sec 43: wait instructions 28 -> 21 (seven adjacent
+  "wait a; wait b" pairs become one), -> 19 with STORE-NOWAIT (Apple 16). ROUND TRIPS STAY 12. Apple's 10 come
+  from which loads are issued together (one more dependent single load on our side and the two extra loads
+  from the second buffer), i.e. from load placement, not from slot assignment.
+- de951f8f outer / inner: not derivable by hand; the script count follows at the next GAP OPEN. Expectation
+  from the same reasoning: waits down, round trips unchanged (31 and 6).
+So the slot rule is clear enough to write, but on its own it removes wait INSTRUCTIONS that already sit next to
+each other; it does not remove a memory round trip. I expect its effect to be small. The round-trip difference
+(12 vs 10, 31 vs 26) is a scheduling question: issuing independent loads together before the first wait.
+
+Cannot be decided from listings: executed counts per iteration; what an adjacent second wait costs; whether a
+pending load survives the back edge on Apple; the hardware cost of a wait behind a pending store.
+
+## 45. STORE-NOWAIT safety cases from Apple's listings, state after file reads (2026-12-04, during EXP3092)
+
+Settled (CA, m207 whole loop, m183 loop tail):
+- More than 8 stores in a row: m207's loop issues TEN device stores back to back on slot 0 with no wait between
+  them. So the 8-pending limit does not bind device stores inside a block on Apple (or the hardware limit is
+  larger). Our 97efffb3 has the same ten stores; our overflow rule would put a wait before the ninth.
+- Back edge: both loops end with a wait on slot 0 directly before the back jump (after the loop condition).
+  In m207 the store branch and the atomic branch are alternatives, so on the store path that wait has only the
+  ten stores pending. Apple therefore never carries stores over the back edge in these loops: at most one
+  iteration's stores are pending. Confounded: the same wait also serves the atomic of the other branch, so
+  "Apple drains stores per iteration on purpose" is I, not CA.
+- Source registers and slot reuse after a store: sec 43a.
+- Kernel end: m207 ends with pops and stop, no wait; nothing was pending there, so not informative.
+
+NOT settled by reading (needs one script pass over the oracle at the next GAP OPEN):
+- a store followed by a load from the same buffer with no wait between (no site in the two loops: their stores
+  and loads use different buffers);
+- a store pending at a threadgroup barrier;
+- where Apple's 3 store-only waits are (my guess, I: loop-end waits like the one above).
+
+Patch shape that follows from this (to write after the keep-rule review):
+- value 1, conservative: at a block end do not drain a slot whose pending operations are all device stores;
+  carry the pending-store count across blocks; drain before a loop back edge, at barriers, and when the count
+  would pass 8. On the C0 loop kernels the back-edge drain coincides with a wait that is already there.
+- value 2, Apple form: as value 1 but stores do not count toward 8 (ten in a row as in m207).
+- device stores only; stack and image stores untouched; off = byte-identical.
+Also to run first in that gap: the cross-block opt-in on 97efffb3 / b1db88bf / 97ae4b027aa43c6c, counting
+store-only waits, to see whether the earlier neutral result ever applied to these kernels.
