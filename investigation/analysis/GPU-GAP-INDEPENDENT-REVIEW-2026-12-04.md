@@ -1924,3 +1924,9 @@ STORE-NOWAIT, precise form: at the end-of-block drain, skip a slot whose pending
 stores (keep the drain for loads, atomics, texture operations; keep the barrier rule and the 8-pending limit).
 Expected static effect on the four C0 kernels: 3 waits fewer each, in the per-iteration body of the three loop
 kernels. Size on hardware: unknown, needs the measurement of sec 43.
+
+### 43b. Scope over all 82 captured compute kernels (M, fixture, PO1 + VEC-LICM v2)
+
+637 device stores; 309 waits whose only pending operation is a store, in 67 of the 82 kernels (2 to 4 in most,
+26 / 26 / 36 in three). Apple, 201 kernels: 1005 stores, 3 such waits. Waits that collect loads: ours 1080 for
+1264 loads (0.85 per load), Apple 1368 for 2260 loads (0.61 per load).
