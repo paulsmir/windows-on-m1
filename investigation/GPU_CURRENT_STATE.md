@@ -9233,3 +9233,13 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Promotion: architect GO for the promotion boot of the standing build 30.0.3040.0 (same commit, diagnostics out, SHA256SUMS 5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374). Gates: PROMOTE_CHECK vs EXP3085 auto receipts, PERF_GATE, FULL GravityMark, DISPLAYED, TOOL_SUITE, 0 faults. Standing stays 30.0.3022.0 until that boot passes.
 - Defender: owner word 2026-12-04 allows pausing automatic signature updates during a series. Bench read-only probe: Defender's own schedule is already off; mid-series definitions arrive through Windows Update, which is outside that word. No pause mechanism under the current word; the manual pre-series update stays.
 - Next causal target: 3040 promotion boot; then PO1 rebased on a31c66ccc, C4 transplant, MT-CF1.
+
+
+## UPDATE 2026-12-04T11:16Z (architect): 30.0.3040.0 accepted (C-ROW default on); proof boot pending
+
+- EXP3086 KIT-CROWS (promotion boot of the standing build 30.0.3040.0, commit a31c66ccc, diagnostics absent): PROMO_VERDICT PASS, end PROMOTE_KEEP, bound 30.0.3040.0 13/13. PERF window fps 56.593 / 56.611 (3022 reference 55.96); FULL GravityMark 8907 / 8904 at 53.3 fps (3022: 8782-8807 at 52.6); PROMOTE_CHECK 180/180 on both PERF runs vs the EXP3085 auto receipts; kill switch APPLE_AGX_SCHED_ROW=0 reproduces the EXP3085 off receipts 180/180; 0 resets/TDR/bugcheck; CS NOT_RUN.
+- Standing switch applied 2026-12-04T11:14:48Z (standing-switch-pkg3040-v3.sh, live guard ACCEPT): STANDING.json sha256 361d9b358fe041ac03c2ab94571f3ae31b7766107dbce8a50da23c8382ac2f63, accepted 30.0.3040.0 on pair 23e826a5+170a91b4, previous/recovery 30.0.3022.0.
+- Not yet proven: the std proof boot EXP3087 on the new standing (launch 11:55Z) and the CHANGES row; do not call 3040 validated-standing before EXP3087 PASS.
+- Later kits are built against BASE 3040. Queue: PO1 kit (package 30.0.3041.0 = ba0fc0e11, constant-promotion total order on top of C-ROW), C4 transplant, MT-CF1.
+- Owner decisions 2026-12-04: Windows Update automatic updates on the bench guest may be switched off and left off (bench applies only after his confirmation of the mechanism in the bench chat); an independent review session (gpu-gap-review, own branch) re-derives the frame budget and ranks causes.
+- Gap to macOS after C-ROW: GravityMark ~8905 vs 10113-10140 (about 12 %).
