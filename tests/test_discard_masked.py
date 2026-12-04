@@ -55,19 +55,26 @@ class DiscardMaskedRule(unittest.TestCase):
         self.assertLess(head.index('mode = 3;'), head.index('#ifdef APPLE_AGX_DIAG_DISCARD_NAIVE'))
         self.assertIn('windows_parked && windows_mode == 3 &&\n      agx_win32_parked_edges(ctx, windows_parked, windows_words);', head)
         self.assertIn('if (windows_parked && !windows_edges) {', head)
-        edges = head[head.index('agx_win32_parked_edges(agx_context *ctx'):head.index('void\nagx_opt_register_cache')]
+        edges = head[head.index('agx_win32_named_jump(const agx_instr *I)'):head.index('void\nagx_opt_register_cache')]
+        # edges = successor lists plus every jump an instruction names
+        for op in ('BREAK', 'BREAK_IF_ICMP', 'BREAK_IF_FCMP', 'JMP_EXEC_ANY', 'JMP_EXEC_NONE'):
+            self.assertIn(f'I->op == AGX_OPCODE_{op}', edges)
+        self.assertIn('to[nr_edges++] = pos[t->index];', edges)
+        self.assertIn('to[nr_edges++] = pos[I->target->index];', edges)
         # the three kinds of edge a parked thread can be waiting on, and nothing else
-        self.assertIn('if (from < at && to > at) {\n               waits = true; /* (1) */', edges)
-        self.assertIn('} else if (from < at && to <= from) {\n               waits = at <= last[t->index]; /* (2) */', edges)
-        self.assertIn('} else if (from >= at && to > from) {', edges)
-        self.assertIn('if (h->loop_header && pos[h->index] <= at &&\n                      at <= last[h->index] && from <= last[h->index] &&\n                      to > last[h->index]) {', edges)
+        self.assertIn('if (from[e] < at && to[e] > at)\n            waits = true; /* (1) */', edges)
+        self.assertIn('else if (from[e] < at && to[e] <= from[e])\n            waits = at <= last[to[e]]; /* (2) */', edges)
+        # (3) in its general form: source and block in one loop, target outside it on EITHER side, wherever the source lies
+        self.assertIn('waits = by_pos[h]->loop_header && at <= last[h] &&\n                    h <= from[e] && from[e] <= last[h] &&\n                    (to[e] < h || to[e] > last[h]);', edges)
         self.assertEqual(edges.count('waits = '), 4)
-        self.assertIn('set[w] |= t->reg_live_in[w];', edges)
-        # layout the rule assumes: jumps back only to headers, loops entered only at the header
-        self.assertIn('if (!t->loop_header)\n            ok = false;', edges)
-        self.assertIn('if (pos[t->index] > pos[h->index] && pos[t->index] <= last[h->index])\n               ok = false;', edges)
+        self.assertIn('set[w] |= by_pos[to[e]]->reg_live_in[w];', edges)
+        # layout the rule assumes; a refused layout is loud (marker + assert) and falls back, never looser
+        self.assertIn('if (!by_pos[to[e]]->loop_header)\n         ok = false;', edges)
+        self.assertIn('if (by_pos[g]->loop_header && last[g] > last[h])\n            ok = false;', edges)
+        self.assertIn('if ((from[e] < h || from[e] > last[h]) && to[e] > h && to[e] <= last[h])\n            ok = false;', edges)
+        self.assertIn('fputs("measure-d3d12-discard-edge-refused 1", stderr);', edges)
+        self.assertIn('assert(ok && "DISCARD-MASKED 3: layout the edge rule does not assume");', edges)
         self.assertIn('return ok;', edges)
-        self.assertIn('lu && (!block->divergent || windows_mode == 2 ||', rule)
         # parked-thread registers: loop headers first, then every block laid out later (reverse walk, copy before or)
         self.assertLess(head.index('if (b->loop_header)'), head.index('agx_foreach_block_rev(ctx, b) {'))
         walk = head[head.index('agx_foreach_block_rev(ctx, b) {'):]

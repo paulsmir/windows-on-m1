@@ -3452,10 +3452,18 @@ def project_promote_constants(text):
 #   (1) S laid out before B, T after B                     - skipped forward over B in this trip;
 #   (2) T a loop header at or before S, S before B, B not after that loop's last block
 #                                                          - continued, waits for the next trip;
-#   (3) S anywhere in a loop that contains B, T after that loop's last block
-#                                                          - left the loop in an earlier trip.
-# No kills along the way. A loop is taken as the layout range [header, last block that jumps back to it]; if any edge
-# enters such a range from outside other than at the header, the function falls back to value 1's table.
+#   (3) S anywhere in a loop L that contains B, T not in L - left the loop in an earlier trip (T after L's last
+#       block: break or failed loop test; T before L's header: a jump to the header of an enclosing loop).
+# No kills along the way. A loop is taken as the layout range [header, last block that jumps back to it]. What the
+# argument assumes is checked per function: jumps back go to loop headers only, a loop is entered at its header only,
+# loop ranges are nested or disjoint. Every jump an instruction names (break, break_if, jmp_exec) is taken as an edge
+# of its own next to the successor lists: the builder leaves some without a successor entry (the jump back at the end
+# of a loop body that always breaks; 9 of the 82 GravityMark kernels have one), and counting it can only refuse more. The one physical flow that is no edge, then-part running into the else-part, needs none: the then
+# threads wait for the join, the else threads for the else block, both kind (1). The pass runs after agx_opt_empty_else,
+# agx_opt_break_if and agx_opt_jmp_none (agx_compile.c 3447-3457); those remove or insert instructions and leave the
+# successor lists as built. Fragment exports: lower_exports rewrites an export's source to its fixed register, so the
+# post-allocation liveness keeps that register live up to the export, and no encoded instruction reads it afterwards. A function that breaks one of these trips an assert, and without asserts
+# prints "measure-d3d12-discard-edge-refused" and uses value 1's table: never a looser rule.
 # 60 marks per 100 over the 82 kernels (Apple 59), every mark of value 1 included, every mark inside value 2's.
 DISCARD_INCLUDE_ANCHOR = '#include "shader_enums.h"\n'
 DISCARD_INCLUDE = '#include "shader_enums.h"\n#include <stdlib.h>\n#include <string.h>\n'
@@ -3504,79 +3512,116 @@ agx_win32_parked_live(const BITSET_WORD *set, unsigned reg, unsigned nr)
  * script). false: the layout is not what the rule assumes or no memory; the
  * caller then uses value 1's table. */
 static bool
+agx_win32_named_jump(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_BREAK || I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+          I->op == AGX_OPCODE_BREAK_IF_FCMP ||
+          I->op == AGX_OPCODE_JMP_EXEC_ANY ||
+          I->op == AGX_OPCODE_JMP_EXEC_NONE;
+}
+
+static bool
 agx_win32_parked_edges(agx_context *ctx, BITSET_WORD *parked, unsigned words)
 {
    const unsigned count = ctx->num_blocks ? ctx->num_blocks : 1;
-   unsigned *pos = calloc(count, 2 * sizeof(unsigned));
-   if (!pos)
+   /* edges: every successor, plus every jump an instruction names (the
+    * builder leaves some of those without a successor entry, e.g. the jump
+    * back at the end of a loop body that always breaks) */
+   unsigned nr_edges = 0, n = 0;
+   agx_foreach_block(ctx, s) {
+      agx_foreach_successor(s, t)
+         ++nr_edges;
+      agx_foreach_instr_in_block(s, I)
+         nr_edges += agx_win32_named_jump(I);
+   }
+   unsigned *pos = calloc(2 * count + 2 * (nr_edges ? nr_edges : 1), sizeof(unsigned));
+   const agx_block **by_pos = calloc(count, sizeof(*by_pos));
+   if (!pos || !by_pos) {
+      free(pos);
+      free(by_pos);
       return false;
-   unsigned *last = pos + count; /* by header: its loop's last block */
-   unsigned n = 0;
+   }
+   unsigned *last = pos + count; /* by header position: its loop's last block */
+   unsigned *from = last + count, *to = from + (nr_edges ? nr_edges : 1);
    bool ok = true;
 
    agx_foreach_block(ctx, b) {
       assert(b->index < count);
-      pos[b->index] = n++;
+      pos[b->index] = n;
+      by_pos[n++] = b;
    }
-   agx_foreach_block(ctx, h)
-      last[h->index] = pos[h->index];
+   nr_edges = 0;
    agx_foreach_block(ctx, s) {
       agx_foreach_successor(s, t) {
-         if (pos[t->index] > pos[s->index])
-            continue;
-         if (!t->loop_header)
-            ok = false; /* a jump back to something that is no header */
-         else if (last[t->index] < pos[s->index])
-            last[t->index] = pos[s->index];
+         from[nr_edges] = pos[s->index];
+         to[nr_edges++] = pos[t->index];
       }
-   }
-   /* a loop must be entered at its header only */
-   agx_foreach_block(ctx, h) {
-      if (!h->loop_header)
-         continue;
-      agx_foreach_block(ctx, s) {
-         if (pos[s->index] >= pos[h->index] && pos[s->index] <= last[h->index])
+      agx_foreach_instr_in_block(s, I) {
+         if (!agx_win32_named_jump(I))
             continue;
-         agx_foreach_successor(s, t) {
-            if (pos[t->index] > pos[h->index] && pos[t->index] <= last[h->index])
-               ok = false;
+         if (!I->target) {
+            ok = false;
+            continue;
          }
+         from[nr_edges] = pos[s->index];
+         to[nr_edges++] = pos[I->target->index];
       }
    }
 
-   agx_foreach_block(ctx, b) {
-      if (!ok)
-         break;
-      BITSET_WORD *set = &parked[b->index * words];
-      const unsigned at = pos[b->index];
-      agx_foreach_block(ctx, s) {
-         const unsigned from = pos[s->index];
-         agx_foreach_successor(s, t) {
-            const unsigned to = pos[t->index];
-            bool waits = false;
-            if (from < at && to > at) {
-               waits = true; /* (1) */
-            } else if (from < at && to <= from) {
-               waits = at <= last[t->index]; /* (2) */
-            } else if (from >= at && to > from) {
-               /* (3): a loop holding both b and s, left for t */
-               agx_foreach_block(ctx, h) {
-                  if (h->loop_header && pos[h->index] <= at &&
-                      at <= last[h->index] && from <= last[h->index] &&
-                      to > last[h->index]) {
-                     waits = true;
-                     break;
-                  }
-               }
-            }
-            if (waits) {
-               for (unsigned w = 0; w < words; ++w)
-                  set[w] |= t->reg_live_in[w];
-            }
+   /* loops as layout ranges [header, last block that jumps back to it] */
+   for (unsigned i = 0; i < n; ++i)
+      last[i] = i;
+   for (unsigned e = 0; e < nr_edges; ++e) {
+      if (to[e] > from[e])
+         continue;
+      if (!by_pos[to[e]]->loop_header)
+         ok = false; /* a jump back to something that is no header */
+      else if (last[to[e]] < from[e])
+         last[to[e]] = from[e];
+   }
+   for (unsigned h = 0; h < n; ++h) {
+      if (!by_pos[h]->loop_header)
+         continue;
+      /* two loops are nested or apart */
+      for (unsigned g = h + 1; g <= last[h]; ++g) {
+         if (by_pos[g]->loop_header && last[g] > last[h])
+            ok = false;
+      }
+      /* a loop is entered at its header only */
+      for (unsigned e = 0; e < nr_edges; ++e) {
+         if ((from[e] < h || from[e] > last[h]) && to[e] > h && to[e] <= last[h])
+            ok = false;
+      }
+   }
+
+   for (unsigned at = 0; ok && at < n; ++at) {
+      BITSET_WORD *set = &parked[by_pos[at]->index * words];
+      for (unsigned e = 0; e < nr_edges; ++e) {
+         bool waits = false;
+         if (from[e] < at && to[e] > at)
+            waits = true; /* (1) */
+         else if (from[e] < at && to[e] <= from[e])
+            waits = at <= last[to[e]]; /* (2) */
+         /* (3): a loop holding both the block and the edge's source, left
+          * for a target outside it on either side */
+         for (unsigned h = 0; !waits && h <= at; ++h) {
+            waits = by_pos[h]->loop_header && at <= last[h] &&
+                    h <= from[e] && from[e] <= last[h] &&
+                    (to[e] < h || to[e] > last[h]);
+         }
+         if (waits) {
+            for (unsigned w = 0; w < words; ++w)
+               set[w] |= by_pos[to[e]]->reg_live_in[w];
          }
       }
    }
    free(pos);
+   free(by_pos);
+   if (!ok) {
+      fputs("measure-d3d12-discard-edge-refused 1", stderr);
+      fputc(10, stderr);
+   }
+   assert(ok && "DISCARD-MASKED 3: layout the edge rule does not assume");
    return ok;
 }
 
