@@ -1641,9 +1641,37 @@ binary_fnv(const void *data, unsigned size)
    return h;
 }
 
+/* --qsort-selftest (tests/test_promote_constants_order.py): sorts {3, 1a, 1b, 1c, 2} by key only (a comparator with ties)
+ * through the qsort the compiler links and prints the order, so a test can see which tie order the fixture's qsort gives
+ * (tests/agx_test_qsort.c: AGX_TEST_QSORT=stable -> 1a 1b 1c, reverse -> 1c 1b 1a). */
+struct agx_qsort_item {
+   int key;
+   char tag;
+};
+
+static int
+agx_qsort_selftest_cmp(const void *a, const void *b)
+{
+   return ((const struct agx_qsort_item *)a)->key - ((const struct agx_qsort_item *)b)->key;
+}
+
+static int
+agx_qsort_selftest(void)
+{
+   struct agx_qsort_item v[] = {{3, 'd'}, {1, 'a'}, {1, 'b'}, {1, 'c'}, {2, 'e'}};
+   qsort(v, 5, sizeof(v[0]), agx_qsort_selftest_cmp);
+   printf("QSORT_SELFTEST");
+   for (unsigned i = 0; i < 5; ++i)
+      printf(" %d%c", v[i].key, v[i].tag);
+   printf("\n");
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
+   if (argc == 2 && !strcmp(argv[1], "--qsort-selftest"))
+      return agx_qsort_selftest();
    bool production = false, root_views = false;
    bool d3d_robust = true, print_nir = false, print_lowered = false, in_bounds = false;
    bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false, hex_main = false;

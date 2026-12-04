@@ -3367,12 +3367,74 @@ def project_waits(text):
     return once(text, WAITS_ANCHOR, WAITS)
 
 
+# PO1 (ruling A, 2026-12-04): constant promotion sorts its candidates with qsort and a comparator that has ties (equal
+# use-count x inverse-size priority). qsort is not stable and its tie order is the C runtime's, so the promoted set and the
+# uniform layout differed between the guest (MSVC UCRT) and the offline fixture (host libc): fixture vs hardware receipts
+# 2308298b 2329/16970, 9aa3f9aa 943/6882, e415b41e 884/5960, and 64 of the 82 GM compute kernels change binary with the tie
+# order (tests/test_promote_constants_order.py, tests/agx_test_qsort.c). A total order removes the dependence.
+PROMOTE_ORDER_ANCHOR = """static int
+priority_compare(const void *A_, const void *B_)
+{
+   const struct constant_info *const *A = A_;
+   const struct constant_info *const *B = B_;
+
+   /* This is backwards from qsort's documentation, because we want descending
+    * order and qsort returns ascending.
+    */
+   return constant_priority(*B) - constant_priority(*A);
+}
+"""
+PROMOTE_ORDER = """/* PO1: APPLE_AGX_LATENCY_SCHED=0 stays the pinned compiler (ties as upstream) */
+static bool
+agx_win32_promote_pinned(void)
+{
+   static int pinned = -1;
+   if (pinned < 0) {
+      const char *env = getenv("APPLE_AGX_LATENCY_SCHED");
+      pinned = env && env[0] == '0' && !env[1];
+   }
+   return pinned;
+}
+
+static int
+priority_compare(const void *A_, const void *B_)
+{
+   const struct constant_info *const *A = A_;
+   const struct constant_info *const *B = B_;
+
+   /* This is backwards from qsort's documentation, because we want descending
+    * order and qsort returns ascending.
+    */
+   int pa = constant_priority(*A), pb = constant_priority(*B);
+   if (pa != pb || agx_win32_promote_pinned())
+      return pb - pa;
+
+   /* PO1 (native-asahi-latency-schedule.py): a total order, so the promoted set
+    * and the uniform layout do not depend on the C runtime's qsort tie order
+    * (MSVC UCRT on Windows vs the host libc in the offline fixture). Equal
+    * priority: the wider constant first, then the smaller value. The value is
+    * the key of the constants table, so it is unique and no two entries tie.
+    */
+   if ((*A)->align_16 != (*B)->align_16)
+      return (int)(*B)->align_16 - (int)(*A)->align_16;
+   if ((*A)->value != (*B)->value)
+      return (*A)->value < (*B)->value ? -1 : 1;
+   return 0;
+}
+"""
+
+
+def project_promote_constants(text):
+    return once(text, PROMOTE_ORDER_ANCHOR, PROMOTE_ORDER)
+
+
 FILES = {
     'src/asahi/compiler/agx_compiler.h': project_compiler_h,
     'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
     'src/asahi/compiler/agx_compile.c': project_compile,
     'src/asahi/compiler/agx_register_allocate.c': project_ra,
     'src/asahi/compiler/agx_insert_waits.c': project_waits,
+    'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
 }
 
 

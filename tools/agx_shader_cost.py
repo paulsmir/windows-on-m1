@@ -231,7 +231,7 @@ def build(out_dir, pinned=False):
     compiler += production_objects(build_tree, mesa, out)
     subprocess.run(['clang', *common, str(TESTS / 'dxil_agx_cost_fixture.c'), *compiler, str(DXIL / 'agx_dxil_to_nir.c'),
                     str(DXIL / 'agx_dxil_program.c'), str(DXBC / 'dxbc_to_nir.c'), str(DXBC / 'dxbc_parse.c'),
-                    str(DXBC / 'dxbc_minmax.c'), str(out / 'checked.o'), '-o', str(binary), *libs, *dlibs, *dlibs,
+                    str(DXBC / 'dxbc_minmax.c'), str(out / 'checked.o'), str(TESTS / 'agx_test_qsort.c'), '-o', str(binary), *libs, *dlibs, *dlibs,
                     *link, CXX_RUNTIME, *BREW_LINK, '-lSPIRV-Tools-shared'], check=True, capture_output=True)
     return binary
 
