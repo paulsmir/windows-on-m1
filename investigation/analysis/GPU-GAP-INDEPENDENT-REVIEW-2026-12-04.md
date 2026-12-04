@@ -270,3 +270,77 @@ C-ROW's extra launch compile (+1.5-2.0 s summed over worker threads) is not in t
   (`gap_groups.py ... 13.3 73.3`); not done yet.
 - The line's +1.43 came from EXP2974 (package 2975 = 2883 + receipts, traced arm at 20.08 ms per frame) against
   the same Apple capture. So the difference between +1.43 and +0.82 is mostly package and trace state, not window.
+- Done 2026-12-04 12:36Z (package 30.0.3040.0, EXP3086 p1 / p2, same reader, measured):
+
+  | window (benchmark s) | ours ms | Apple ms | gap | compute | render | other |
+  |---|---|---|---|---|---|---|
+  | 14-84, p1 | 18.089 | 16.592 | +1.497 | +0.819 | +0.593 | +0.085 |
+  | 14-84, p2 | 18.085 | 16.592 | +1.493 | +0.823 | +0.586 | +0.083 |
+  | 13.3-73.3, p1 | 17.699 | 16.214 | +1.485 | +0.804 | +0.607 | +0.074 |
+  | 13.3-73.3, p2 | 17.698 | 16.214 | +1.484 | +0.809 | +0.605 | +0.070 |
+
+  Per group in 13.3-73.3 (p1): C0 +0.319, C2 +0.171, C4 +0.245, C6 +0.069, R1 +0.011, R3 +0.112, R5 +0.338,
+  R7 +0.146. The window does not change the budget: every group moves by at most 0.012 ms.
+
+## 11. The pre-3D phase of R5 and R7, and the overlap lever (2026-12-04, second gap)
+
+### 11.1 What the phase is (measured, EXP3086 p1, 14-84 s, 3853 frames)
+
+- KMD view (previous job's completion seen -> mapped TA end): R1 1.360, R3 1.075, R5 0.183, R7 0.180 ms. The rest of
+  each render span is its 3D time (R1 0.743, R3 0.959, R5 1.613, R7 0.295); nothing is left over.
+- Firmware view (previous compute's end stamp -> this render's TA end stamp, same timebase, single-frame presents,
+  n 2815): R5 median 0.219 (p10 0.212, p90 0.261), R7 median 0.312. A compute job's start after the previous
+  render's end takes 0.037-0.047 ms in the same view. So of R5's phase about 0.04 ms is the start latency and about
+  0.18 ms is the TA stage itself; R7 the same order.
+- The renders are in the KMD long before: R5 is submitted about 2.1 ms before C4 completes, R7 about 0.77 ms before
+  C6 completes. The phase is therefore not CPU or submission time: it is TA work that waits for the compute to end.
+- Not established: how the 0.18 ms splits into the TA queue wake-up and vertex/tiling work. The render rows of
+  measure-gpu-stages carry no fresh TA start stamp (words 0 and 2 repeat stale values); one receipt would settle it.
+
+### 11.2 What Apple does (measured from the same split capture, 4219 frames)
+
+- Encoder 16 (R5) starts 0.008 ms BEFORE compute 15 (C4) starts, in 100 % of frames, and ends 1.40 ms after C4 ends.
+  Encoder 20 (R7) starts with compute 18 (C6) in 99 % of frames and ends 0.39 ms after C6's end.
+- Encoders 10 (R1) and 14 (R3) never start early: 0.036 / 0.033 ms after the previous compute's end, 0 % early.
+- The capture splits every encoder into its own command buffer (mtlsplit.m), so this is not an effect of one command
+  buffer per frame: Apple's driver starts an independent render beside the preceding compute and holds a dependent one.
+
+### 11.3 The lever already exists in the GPU line: it is OV5 (I add no new design)
+
+- `render_job_window.h` TaIndependent / Wom1Ov5TaWaiver: a render whose vertex work the UMD proves independent of the
+  preceding compute is kicked with no TA wait on the compute stamp; its 3D waits on that stamp. Built, on hardware.
+- R7: eligible; stable; A/B/B/A EXP2294-2297 gave +0.02 % / -0.28 %: KEEP-OFF (GPU_CURRENT_STATE 2026-11-09).
+- R5: refused. First by the prelude rule and a vertex-buffer range conflict (OV6b), then in EXP2974 by reason 13
+  (PF1 fold); the line bounded the lever at 0.22 ms and did not run OV6D (GPU_CURRENT_STATE 2026-11-26).
+- My numbers agree with that bound and make it smaller: at most 0.18 - 0.04 = 0.14 ms for R5 and the same for R7
+  (0.28 ms if both fired in every frame, about 1.5 %); R7's half is already measured as zero.
+- So the overlap is not a better lever than C-ROW on graphics stages; both are small. What it would take for R5 is
+  known and belongs to the GPU line: an R5 admission that survives the PF1 fold (reason 13). No request from me.
+- See section 12 for the C-ROW side: rejected for R5 / R7.
+- One thing I cannot explain and do not pursue (anti-loop): Apple overlaps R5 in every frame, our UMD finds a
+  vertex-stage conflict for the same pass. Either GravityMark's Metal path binds different buffers, or our range
+  verdict is coarser than Metal's hazard tracking. The line's OV6b receipt is the instrument for that.
+
+## 12. C-ROW on graphics stages: REJECTED for R5 / R7 (2026-12-04, offline, no hardware)
+
+- Method: branch `claude/gpu-gap-crow-graphics` from a31c66ccc; a 22-line stage selector in
+  `native-asahi-latency-schedule.py` (`agx_win32_sched_row_stage`: compute as promoted, fragment / vertex only with
+  APPLE_AGX_SCHED_ROW_GFX=1); the existing fixture path `--fs-backend --soft-fault-loads --print-selected` on the 11
+  captured fragment shaders (EXP1969 capture), row gaps counted by `tests/test_sched_row.py row_gaps`.
+  Stand-in shape, not the production shape. Vertex shaders: the fixture has no vertex backend path; not compiled.
+- Result per pass (instructions / long-latency loads / row gaps off -> on):
+  - R5: 52669b33 22 / 0 / 0 -> 0; bf31f405 7 / 0 / 0 -> 0; 10f243e9 9 / 0 / 0 -> 0 (e22a5191 not in the capture).
+  - R7: fa88b38b 13 / 0 / 0 -> 0; 59351205 10 / 0 / 0 -> 0 (42322fdf not in the capture).
+  - R1: e17b536e 1 / 0 / 0 -> 0.
+  - R3: 5cf5ea58 346 / 33 / 21 -> 1, kept by the keep rule (threads 1024, instructions and registers unchanged).
+  - 71405b87 (10700 instructions, not a steady-frame pass): gaps 109, C-ROW compile not kept. 8b9d6946: the stand-in
+    path aborts in NIR divergence analysis (fixture gap, not examined).
+- With the selector unset every fragment binary equals the a31c66ccc one; the kill switch equals it too (11 of 11
+  that compile). The 82 compute kernels were not re-run: the compute branch of the selector is the old expression.
+- Verdict: R5's and R7's fragment shaders have no load at all, so the row pass has nothing to rewrite. By the rule
+  fixed in advance the hypothesis is rejected for R5 / R7 and I stop: no BEFORE, the selector is not committed.
+- What this says about R5: its 1.61 ms of 3D is not shader instruction time (7-22 instructions per pixel). The
+  excess of +0.15 ms against Apple must sit in what the 3D stage does around the shader (coverage / overdraw,
+  varyings, tile load and store); not examined.
+- Left over: R3's shader does lose 20 of 21 gaps. R3's whole excess is 0.10 ms of a 0.96 ms 3D stage, so a
+  realistic gain is below the 0.05 ms KEEP line. I do not request a run for it.
