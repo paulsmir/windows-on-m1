@@ -96064,3 +96064,18 @@ Defender: Defender's own schedule is off (EXP3085 probe); updates come by the WU
 Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 After PASS: CHANGES row status=validated (experiments EXP3084/3085/3086/3087); later kits are built against BASE 3040.
 - Launcher launch-kbd3087.sh sha256 29f2df9c1a6168ff (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d121accb4.
+
+EXP3087 ACTUAL 2026-12-04T12:34:17Z (refs EXP3087 HARDWARE BEFORE; std proof boot of the 3040 standing package switch; chain3087.sh, run3087.sh (l1guard2.sh 5fb9d04c, l1stops_prod 2b7d7923); evidence .local/experiments/EXP3087-lev-l1proof):
+- Chain: "STANDING_PAIR 23e826a5+170a91b4", "STANDING_ACCEPTED 30.0.3040.0"; LASTKNOWN_FRESH PASS vs EXP3086-crows (live); DISKGATE2 PASS. Defender step at 11:40:09Z: "SIGUPD_AFTER av=1.463.599.0" (no newer release). Samples at 11:54:18Z, 11:54:34Z and 11:54:50Z: HOSTSUITES7 NONE + MoUsoCoreWorker=0. CHAIN3087_START 11:55:00Z (planned 11:55:00Z).
+- Launch guard on the new standing record: "AGX_GUARD ACCEPT mode=standing phase=pre source=live package-30.0.3040.0-matches-record" and the same at phase=post (evidence/lc/start.out); PAIR m1n1 23e826a5 mu 170a91b4; APPL0002 Started.
+- Gate and stops: "L1P_GATE_OK disabled=0 selfcheck1=0"; L1P_STOPS_OK after p1, after p2 and at the end (deep advanced on cpu4..7).
+- Cool waits: p1 901 s (67.968 -> 60.046); p2 901 s (85.359 -> 58.187; EXP3077 had 92.125).
+- Points: gm3087p1 fps_frames=56.703, gm3087p2 fps_frames=56.837 (EXP3077 on 3022: 55.961 / 55.962).
+- Registered read, verbatim:
+  - "DISPLAYED_VERDICT PASS"
+  - "L1G_GUARD PASS (registered: DISPLAYED_VERDICT PASS + PERF_GATE PASS; promotion ruling is the architect's)"
+  - "PERF_GATE gravitymark_hd_perf PASS worst=47.733 baseline=47.007 delta=+1.54% tolerance=-2.0% source=Re-based 2"
+  - "TDRCOUNT tdr4101=0 bugcheck1001=0 boot=2026-12-04T11:55:54Z fulllog_bugcheck=0 clock_watchdog=0"
+- End: "STANDING_RESTORED from STANDING.json.pre-lev3087-20261204T115501Z.bak" (that backup is the switched file: STANDING.json 361d9b358fe041ac03c2ab94571f3ae31b7766107dbce8a50da23c8382ac2f63 after the run). "CHAIN3087_END rc=0" at 12:33:45Z; the launcher ended (guest down).
+- Verdict: PASS on all registered criteria (launch guard ACCEPT live 3040 vs record 3040, DISPLAYED_VERDICT PASS, PERF_GATE PASS, 0 TDR / bugcheck / watchdog, deep-WFI stops OK). The 3040 standing switch (STANDING PACKAGE SWITCH note above) is validated by this boot.
+- After PASS, architect order: BASE-3040-bench created by mkbase3040.sh 4bf2acd1 at 12:33:54Z ("MKBASE_DONE ... files=8"): package/ = the eight 3040 files (each equal to the 3040 SHA256SUMS entry), pinned.cer 97145866a1530003077eacd8457f1a7a644d662423278fd94e450f903c85cbda (same signer as the 3040 catalog: WDKTestCert, fingerprint 97:14:58:66...), sheet-hashes.txt a3976f4771b14b94c806237dc4b1b981c7cce5116bbfc5a1ad7eb1078e73ce0d (the BASE-3022-bench file order).
