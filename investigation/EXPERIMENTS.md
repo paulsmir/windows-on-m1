@@ -96190,3 +96190,10 @@ EXP3090 CHAIN HOLD 2026-12-04T15:54:49Z (kit not launched; nothing staged; BEFOR
 - Samples 15:54:17/33/49Z "HOSTSUITES7 NONE guest_MoUsoCoreWorker=1" -> "CHAIN3090_HOLD host jobs or guest WU worker seen in the three samples".
 - Cause (read-only probes w2-uso-why.ps1 / w2-wuev-titles.ps1): MoUsoCoreWorker started 15:44:47Z; WU client events 31 (err=0x80073cfe) for Microsoft Store app packages (WindowsFeedbackHub, WindowsAppRuntime.2, BingWeather, UI.Xaml.2.7) 15:46:46Z-15:53:46Z, one event 41 (UI.Xaml.2.8) 15:52:25Z; the same OfficeHub loop at 13:40Z and 14:12Z. Store app auto-update is not covered by the WU NoAutoUpdate policy.
 - Architect: the gate did its job; re-armed unchanged SIGAT 16:30:00Z / KSTART 16:55:00Z. Store AutoDownload=2 is outside the owner's WU word: asked Pavel. A second Store-loop HOLD = report and wait for his answer, no third blind re-arm.
+
+EXP3090 CHAIN HOLD #2 2026-12-04T16:40:24Z (re-arm SIGAT 16:30:00Z; kit not launched; nothing staged):
+- "WUSTATE WUSTATE_REG HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU NoAutoUpdate=1" 16:30:09Z; SIGUPD_DONE rc=0 16:30:07Z.
+- Quiet loop try=1..11 busy=1 mousocore=1 (MoUsoCoreWorker) -> "CHAIN3090_HOLD AppX busy" at 16:40:24Z.
+- WU client events from 16:31:38Z: Store app packages again (YourPhone, WindowsAppRuntime.2, WebpImageExtension, Todos, WindowsSoundRecorder, StorePurchaseApp, XboxGamingOverlay; event 31 err=0x80073cfe), UI.Xaml.2.8 downloaded repeatedly (event 41).
+- Hypothesis (unverified): the manual signature step (MpCmdRun -SignatureUpdate, source MicrosoftUpdateServer first) starts a WU/USO session that also picks up Store app updates: both Store loops began after a SIGUPD (15:30Z -> 15:44Z, 16:30Z -> 16:31Z).
+- Per the architect: no third blind re-arm; waiting for Pavel's answer on Store auto-update (AutoDownload=2).
