@@ -1620,3 +1620,47 @@ coordinates):
   inside the kernel costs more than the idle groups saved, and more at the smaller grid.
 - Consequence: the expansion kernels' cost is the launch with its barrier and the per-record work. The only lever
   left there is fewer launches (one per pass).
+
+## 36. LAYER-LICM v2 and the fixture lift's validation (2026-12-04, gap from 17:56Z)
+
+Fixture lift at a31c66ccc, the source of the guest receipts (M): planet shader 5861 instructions, 4680 ALU, 231
+half-registers, 448 threads, 40254 code bytes against the receipt 5860 / 4681 / 231 / 448 / 40244; the small R7
+shader 25 instructions and 262 bytes against 24 and 244. NOT exact: one instruction and 10-18 bytes apart on the
+receipts' own source. So the lift is close but is not the faithful fragment production shape; the line's r20
+harness links fragment-epilogue and sample-intrinsic pieces the fixture's production mode does not have. Usable for
+comparing two variants of one shader, not for predicting receipts.
+
+LAYER-LICM v2: branch `claude/gpu-gap-layerlicm`, commit 781adfcf0 on top of b97316db6 (63c93bcff + VECLICM v2).
+`patches/LAYERLICM-v2-on-po1-veclicm.diff` is the whole of LAYER-LICM (v1 + v2) against the VECLICM commit.
+- The chains of the whole function are found once from the NIR. Chains are grouped by coordinate and HEAD: the
+  leading members whose other operands are constants (round, max with zero, convert).
+- Why only the head is shared: the three chains of one coordinate clamp against three different per-texture
+  layer counts (M: for one coordinate the preamble slots are 86, 92, 96), so the clamp and the 16-bit split differ.
+- Two forms, tried in a fixed order under the same keep rule (depth-weighted in-loop count lower; no cost in
+  threads, half-registers, spills, fills, scratch), the first kept wins:
+  1. shared head: the leader's head is emitted once at the end of the block that defines the coordinate, the
+     followers' heads become copies that copy propagation removes, the tails stay at each sample;
+  2. per loop (v1): every chain whole at the end of the block before its innermost loop.
+- Switch and place in the order unchanged: default off, `APPLE_AGX_LAYER_LICM=1`; after VECLICM, before RC122.
+
+Results in production shape (M; planet shader through the lift), switch off -> on:
+
+| | C4 kernel 806ee7b1bdb1944a | planet shader 428487dae22a5191 |
+|---|---|---|
+| form kept | 2 (per loop); form 1 costs the step: 207 -> 215 half-registers, 512 -> 448 threads | 1 (shared head); form 2 costs the step: 231 -> 239, 448 -> 384 |
+| instructions | 3450 -> 3466 | 5861 -> 5765 |
+| half-registers / threads / spills | 207 / 512 / 0 unchanged | 231 / 448 / 0 unchanged |
+| mean innermost body | 48.3 -> 44.9 (Apple 43.6) | 45.7 -> 42.8 (Apple 40.8) |
+| loop-invariant per innermost body | 5.21 -> 1.84 | 6.1 -> 3.2 |
+| binary hash on | 7929371b (the same binary as v1) | 078b95b5 (lift shape, not a receipt value) |
+
+- Planet shader: what stays in the inner loops is each sample's own clamp and 16-bit copy (2 instructions) and the
+  uniform copy for the sample. The 49 heads became 17.
+- Sweep of the 82 compute kernels: switch off byte-identical 82 of 82; switch on changes one kernel, the C4 kernel,
+  with the v1 binary. Tests: 8 of 8.
+- Compile cost: up to eight extra compiles for a function with chains (four per form), none otherwise; host sums
+  2.0 / 1.9 / 2.1 s for the 82.
+- Predictions (I, upper bounds if the shadow loops dominate): C4 about 7 % of its inner-loop work, up to 0.15 ms;
+  planet shader 6 % shorter inner bodies, up to about 0.12 ms on R5's 3D stage.
+NOT DONE: hardware; a pinned test for the fragment shader (needs a faithful fragment production path in the
+tree); the full host suite; CHANGES.csv; the rounding-mode peephole (next).
