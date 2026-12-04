@@ -833,3 +833,101 @@ Why Apple gets the full 3.4 microseconds per dispatch and we cannot by this rule
 1. VECLICM under the keep rule: written, RED/GREEN done, needs integration and one split-arm run.
 2. Per-dispatch disjointness count (receipt-only), then the one-checkpoint barrier experiment.
 3. macOS CDM stream capture: the only path to the full per-dispatch gain.
+
+## 19. Task E: is there one common factor? First pass, text only (2026-12-04, shell closed for EXP3090)
+
+Nothing in this section was re-measured today; every figure is one already in this note or in a named file.
+M = measured earlier and cited, R = read, I = inferred. The checks that need the shell are listed in 19.5.
+
+### 19.1 What already speaks for and against a multiplier
+
+For:
+- Whole frame, FULL runs, 161 one-second bins (3.1, M): ours = 0.47 ms + 1.081 x macOS, r = 0.994. About 1.4 ms of
+  the gap grows with the scene's load and about 0.5 ms is constant. A sum of fixed per-frame costs (launches,
+  expansion kernels, the missing TA overlap) would be a constant with slope 1. Most of the gap is not that.
+- A global factor has been found here before and was large: the system-level cache was off in our boot path until
+  2026-11-07 (EXP2242/2243, +8.5 % GravityMark). So "one setting that slows everything" is a proven class on this
+  platform, not a speculation.
+
+Against:
+- The per-group excess is not uniform (3.2, M): R1 +0.6 %, R3 +5 %, C0 +6 %, C2 +7 %, C6 +11 %, C4 +13 %, R5 +23 %,
+  R7 +43 %. R5 and R7 are explained by a fixed 0.18-0.22 ms each before their 3D stage (9.1, 11); R7's 3D stage is
+  faster than Apple's whole encoder (0.30 vs 0.33).
+- Code changes alone moved the compute groups: C-ROW returned 0.225 ms (C0 -0.133, C2 -0.093, the line's C-1
+  table). A multiplier would not respond to load order.
+- A slope also follows from slower code: a kernel that executes 6 % more instructions per unit of work is 6 %
+  slower in every scene. Slope alone cannot separate "multiplier" from "proportional code deficit".
+
+So the frame-level regression is necessary but not sufficient evidence, and R1 alone is not sufficient against.
+
+### 19.2 Why R1 could be exempt from a real common factor (I)
+
+- R1 is the 4096 x 4096 depth-only pass: two counted draws, a one-instruction fragment shader, no colour target,
+  clears depth and loads nothing (15.1, 12). Its time is vertex work, tiling and depth rasterisation.
+- Every group with an excess runs shader code that reads memory: compute kernels over buffers, and R3 / R5 with
+  real fragment shaders and attachment loads.
+- So R1's parity excludes a factor that scales the whole GPU (clock, voltage, firmware throttle). It does not
+  exclude a factor on the path shader memory reads take: device loads, texture sampling, the caches behind them.
+
+### 19.3 Power, clock and memory state: what was compared and what never was (R, GPU_CURRENT_STATE and memory notes)
+
+Compared, with result:
+- GPU clock: top state 1278 MHz equals macOS; 97.0 % of the run at the top state on 3040 (3.3, M).
+- Firmware thermal ceiling: lowers the target only at its own 88-93 C; cold runs never get there (EXP2853 notes).
+- System-level cache: was off, enabled 2026-11-07. DRAM configuration: follows the P cluster since then.
+- GPU memory latency probe after the clock artefact was removed (EXP2266): same line 64 vs 65-92 ns, 256 KiB
+  130 vs 120 ns, 64 MiB 417 vs 452 ns: parity.
+- Excluded one by one: guest VMID, map TLBI, leaf memory attribute, UAT attribute, SLC quota per device,
+  job fields, lean barrier bits.
+
+Left open in those same notes, never closed as far as I have read:
+- The same probe at a 16 MiB footprint: 351 ns ours vs 181 ns macOS (EXP2266 "residual"). Twice as slow in the one
+  range between cache and DRAM.
+- "Same address in every lane": about 228 ns ours vs 65-92 ns macOS (EXP2262), referred to code generation.
+- The firmware's performance-controller parameters from init data (ramp, targets) against macOS: named as open on
+  2026-11-08, no comparison found.
+- The CPU side under the benchmark: macOS keeps the P cluster asleep at 600 MHz and works on the E cluster;
+  Windows keeps P cores at 2988 MHz (EXP2853). The thermal effect of that was measured. Its effect on what the
+  GPU shares with the CPU (the 8 MiB system cache, memory bandwidth, DRAM configuration mode) was not: every
+  latency probe ran alone, not beside GravityMark's own CPU load.
+- macOS power captures on disk (MACOS-20261112-clktwin, MACOS-20261113-optwin) are powermetrics samples of other
+  workloads; I found no GPU residency capture of macOS under GravityMark itself.
+
+### 19.4 C4 as the probe, and what existing transplants say
+
+- Apple's encoder 15 is the same single launch as our C4's one application dispatch (15.1; Apple own time 1.857 ms
+  in the 14-84 s window, M). So Apple's time for this kernel on macOS is already on disk, same scene window.
+- Ours: C4 exact 2.105 ms, which also holds R5's four expansion kernels (15.2); with the line's old figure 0.09 for
+  them the kernel itself is about 2.01 ms: +8.5 % (I).
+- The line's figure for the same kernel: 1.06x executed instructions. If time followed executed instructions,
+  code would own about 6 of the 8.5 %, leaving 2-3 % for anything global (I, two inferred figures stacked).
+- What the C4 transplant kit must log to read N directly:
+  1. C4's job exact time per frame with Apple's binary, in the 14-84 s benchmark window (and 13.3-73.3);
+  2. the same with our binary, same boot (the deficit D);
+  3. the job must hold the kernel alone: run those arms with the expansion fold off, or subtract a measured
+     kernel time (KIT-STHR will not give it; a fold-off control arm does);
+  4. grid and thread-group size of the launch from the dispatch row, to show equal work;
+  5. GPU state residency for the arm (top state share), so a clock difference cannot hide in N.
+  Then N = (Apple binary on our stack) / 1.857 - 1, read from one kernel with no code difference at all.
+- Existing transplants do not settle it. Per launch they hint at a positive N: k48 with Apple's code on our stack
+  is about 0.73 ms (0.915 before C-ROW minus D 0.189) against 0.65 ms in Apple's per-dispatch capture; traversal
+  about 1.6 against 1.4. But those Apple figures are whole-run means from a different capture mode, not the same
+  window. In aggregate they hint the other way: the three deficits sum to 0.593 ms where C0's whole gap to macOS
+  was 0.46-0.55 ms, which would make Apple's code on our stack faster than on macOS. The two readings contradict
+  each other, so neither is an estimate of N.
+
+### 19.5 The one measurement, and the checks before it
+
+The measurement: Apple's own C4 binary on our stack, job alone, against Apple's 1.857 ms for the same launch.
+- Global multiplier: N = 6-12 %, close to the other compute groups, and our own binary only a little slower than
+  Apple's on the same stack (D small).
+- Sum of small causes: N within about 2 % of zero, and the whole C4 excess is D plus the expansion kernels.
+- A middle result (N 3-5 %) means both, and sizes each.
+
+Checks on existing logs first (shell, in the next gap, after the patch v2 sweep):
+1. Per-group regression over one-second bins, ours against Apple by benchmark time, for all eight groups: slope
+   and intercept each. A multiplier predicts one common slope on every group that reads memory and intercepts
+   near zero; small causes predict slope 1 with a group-specific intercept. R1's slope is the control.
+2. Correlate the per-group (and split-arm per-kernel) slope with memory traffic per thread: device loads and
+   stores per executed thread from the compiled code, weighted by grid; and with launch count.
+3. Read the macOS power captures and our GP1c tables for anything comparable under load.
