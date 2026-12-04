@@ -463,19 +463,25 @@ static const ADMISSION_POOL_PROBE_ARM
    MM_ALLOCATE_PREFER_CONTIGUOUS | MM_ALLOCATE_FULLY_REQUIRED}, /* 9 D1 */
   {MmCached, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},         /* 10 B6 */
   {MmWriteCombined, 0x10000u, ADMISSION_POOL_PROBE_CHUNKS},  /* 11 A3 */
+  /* P1 (version 2): no chunk request. E1 carries no contiguity flag at all. */
+  {MmWriteCombined, 0u, MM_ALLOCATE_FULLY_REQUIRED},         /* 12 E1 */
+  {MmWriteCombined, 0u,
+   MM_ALLOCATE_PREFER_CONTIGUOUS | MM_ALLOCATE_FULLY_REQUIRED}, /* 13 D2 */
 };
 /* Working memory, too large for the kernel stack (2 x 2 KiB of frames plus
- * the 928-byte receipt). */
+ * the 1296-byte receipt and one sorted frame list). */
 typedef struct _ADMISSION_POOL_PROBE_WORK {
   ADMISSION_POOL_ALLOC_PROBE_RECEIPT Receipt;
   PMDL Mdl[ADMISSION_POOL_ALLOC_PROBE_PER_ARM];
   PFN_NUMBER Previous[ADMISSION_POOL_PROBE_GRANULES];
   PFN_NUMBER Current[ADMISSION_POOL_PROBE_GRANULES];
+  /* P1: one MDL's frames, sorted, for the any-order group counts. */
+  unsigned long long Sorted[ADMISSION_POOL_SLAB_BYTES / PAGE_SIZE];
 } ADMISSION_POOL_PROBE_WORK;
 
 /* Called from AdmissionPoolNewSlab with the pool fast mutex held (APC_LEVEL;
  * MmAllocatePagesForMdlEx and MmFreePagesFromMdl allow DISPATCH_LEVEL).
- * Holding the pool lock for the whole probe (96 allocations of 2 MiB, about
+ * Holding the pool lock for the whole probe (112 allocations of 2 MiB, about
  * one second under load) stalls every pool user once per boot; that is
  * accepted for the Wom1PoolAllocProbe=1 diagnostic boot only. */
 static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *Pool) {
@@ -538,6 +544,15 @@ static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *Pool) {
           if (frames[g * pages + p] != first + p) granule = FALSE;
         if (granule) ++out[ADMISSION_POOL_ALLOC_PROBE_GRANULES_OK];
       }
+      /* P1: the same MDL judged as a set. Pure arithmetic on a copy of the
+       * frame list (render_pool_probe.c); nothing is mapped or kept. */
+      for (p = 0ULL; p < slabPages; ++p)
+        work->Sorted[p] = (unsigned long long)frames[p];
+      AdmissionPoolSortFrames(work->Sorted, slabPages);
+      out[ADMISSION_POOL_ALLOC_PROBE_QUADS16] += AdmissionPoolCountGroups(
+          work->Sorted, slabPages, ADMISSION_POOL_UAT_PAGE / PAGE_SIZE);
+      out[ADMISSION_POOL_ALLOC_PROBE_GROUPS64] += AdmissionPoolCountGroups(
+          work->Sorted, slabPages, pages);
     }
     for (i = 0u; i < current; ++i)
       for (j = 0u; j < previous; ++j)
