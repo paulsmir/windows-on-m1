@@ -2517,3 +2517,85 @@ Which of our buffer classes could be cached without breaking what the GPU sees:
   Windows accepts a cached CPU-visible allocation in the pool segment with our window mapping.
 - Order: P4a first. If the copy-out pass is not the bulk of the upload cost, class 2 is not worth it and the
   case rests on class 1 alone, which is not a GravityMark item.
+
+## 54. Bench-hour items: extra round trips, frame 2's small calls, paging-fence waits (2026-12-04 20:37Z)
+
+### 54.1 Where ours takes more memory round trips than Apple
+Method: for every device load of a loop body, which earlier loads its address depends on (register taint in
+listing order, both branches merged; M ours, CA Apple), then the two bodies matched load by load.
+
+Traversal 97ae4b027aa43c6c against m183 (12 vs 10). Both walk the same chain of depth 4. The two extra trips:
+- A, a second scalar load behind a test. Ours reads one word of a record from the second buffer (index
+  x * 228 + 193), waits, tests it, and only if the test passes reads the word two places further (+ 195) and
+  waits again. Apple reads the record as ONE four-word load and tests the components. This is the
+  application's short-circuit "a && b" kept as two conditional scalar loads on our side and flattened into a
+  wider load on Apple's. Reachable: load the second word together with the first (same wait), or both as one
+  wider load. Legal when the load cannot fault harmfully (our production compile already runs with soft
+  faults) and nothing stores to that buffer between the two points (none does in this loop).
+- B, a third row issued late. Ours loads three rows of one node at index r + 5, r + 6, r + 7. Rows 5 and 6 are
+  issued together; the result of row 6 is consumed at once (so its wait comes immediately), and row 7 is issued
+  twelve instructions later into registers that overlap the index register, with its own wait. Apple issues
+  the three rows back to back behind one wait. The address of row 7 depends on nothing that the first two
+  return. Reachable, and it is a scheduling choice made before register allocation: issue every load whose
+  address is ready before the first wait of the group. Legal under the same no-intervening-store condition;
+  it needs three free destination groups at once (Apple's code uses r36-r50 there; ours tops out at r39 in
+  this kernel, so registers are available).
+  Per iteration B costs one full round trip on the path that reaches the leaf test; A costs one on the path
+  where the first mask test passes. Executed frequencies are not in the listings.
+
+de951f8f against m205 (outer 31 vs 26, inner 6 vs 4). The fifteen paired loads of the long middle section are
+identical on both sides. The differences:
+- the B pattern again: after one dependent load Apple issues five loads together; ours issues three, then
+  two more thirty instructions later with their own wait (their addresses depend only on the same earlier
+  load). One extra trip per inner iteration. Reachable, same transformation.
+- two single loads from the second buffer inside the inner loop (own wait each) that have no counterpart in
+  Apple's inner loop; Apple has a pair of loads through a register-held address BEFORE the loop instead. That
+  reads as loads whose address does not change in the inner loop, kept inside on our side and hoisted on
+  Apple's (I; I did not prove invariance of the two indexes). Reachable if invariant and nothing stores to
+  that buffer in the loop; this is the invariant-load work the GPU line already has a study of.
+- one pair that Apple issues together and ours issues as two singles eight instructions apart. Same as B.
+So in both kernels every extra round trip is either "independent loads not issued together" (scheduling,
+reachable) or "a conditional / in-loop scalar load that Apple's code has widened or hoisted" (reachable under
+a no-store, no-harmful-fault condition). None is a data-layout difference in the application's source.
+
+### 54.2 Frame 2's small calls (0.64 s in p1)
+The time is not in the many calls. Split by interval length between consecutive receipts (M):
+| intervals | count | seconds |
+|---|---|---|
+| under 0.1 ms | 7106 | 0.074 |
+| 0.1 - 1 ms | 154 | 0.064 |
+| 1 - 8 ms | 73 | 0.163 |
+| over 8 ms | 14 | 0.333 |
+The 5,900 copy records together are 0.09 s (15 us each): nothing to batch there. Half of the bucket is 14
+single gaps of 8 to 61 ms: two before resource-size queries (61 and 39 ms), one before the first texture copy
+(49 ms), three before a batch is closed (17-24 ms each), one pipeline creation (49 ms), the rest 8-13 ms.
+An interval ends at a driver receipt and starts at the previous one, so it contains whatever the application
+and the Direct3D runtime did in between; the user-mode log cannot split that. No per-resource cost of a size
+that batching would remove shows up.
+Exceptions: five in frame 2, 240 in the whole launch against 242 pipeline creations - one per pipeline. The
+record names a `_com_error` thrown inside the Direct3D 12 runtime library (stack frames tagged with its name)
+carrying 0x887E0002, immediately before our shader / pipeline receipts. From memory, not looked up, that code
+is the runtime's "driver version mismatch". Reading (I): for every pipeline the runtime tries its stored
+pipeline cache, rejects the entry for our driver's identity, throws internally and falls back to a fresh
+compile. The throw itself is small; the consequence is that no pipeline is ever served from the runtime's
+cache, in frame 2 (five compiles, about 0.09 s with their gaps) and through the whole load. Worth one look
+by the GPU line at what identity our driver reports to the runtime's cache.
+
+### 54.3 Paging-fence waits at creation (0.31 s, 11 waits)
+What waits for what (R, user driver): binding a new buffer does three things on the application's thread.
+1. Make the allocation resident and, if Windows returns a paging fence, wait for it (inside the "before map"
+   time, 0.14 s in frame 2). Recorded reason: mapping a not-yet-resident allocation made Windows write invalid
+   page-table entries that it never re-sent.
+2. Map the GPU virtual address. Windows queues the page-table build and returns a paging fence.
+3. Wait for that fence (the 11 waits, 0.31 s). The thread sleeps while Windows' paging worker runs our
+   page-table build for the buffer (about 1 ms per MiB).
+Must creation block on 3? No. The fence only has to be passed before the first submission that names the
+buffer (the Windows header rule quoted in the old S3 note); the wait can move there: remember the fence on the
+buffer, and before a submission wait for the highest fence among the buffers it names that is not yet
+completed. Step 1 stays where it is (its reason is about the order of residency and mapping).
+What it buys: the page-table build then runs on the paging worker while the application thread creates the
+next buffer. Since 91 % of the stall's buffers are used inside the same gap (sec 49 e), the work is not
+avoided, only overlapped: at best the 0.31 s, less where the worker and the next allocation meet on the pool
+lock (the recorded lock order has the paging worker taking the pool lock too).
+Failure path to design: a failed fence is seen at first use, not at creation, so the error must be raised
+there; destroying a buffer before its fence completed must wait for the fence first.
