@@ -1690,3 +1690,36 @@ The switch (branch `claude/gpu-gap-layerlicm`, commit recorded in the message; `
 - Tests: `tests/test_round_convert.py`, with the two others 12 of 12.
 - It must not ship before fact c is established: if the hardware ignored the mode, layers with a fractional part
   of one half or more would select the layer below.
+
+## 38. Render-command fields (item b): what the driver read gives and one check on our side (2026-12-04 19:06Z)
+
+Apple's driver (macOS 27 build, CA for structure):
+- The per-pass hardware values are 18 64-bit "render registers" kept in the framebuffer object and copied into
+  the command at submission; two sets exist and the depth-store bit of the pass selects between them. The function
+  that copies them only patches depth addresses for the case where a pass reads and writes depth through a bounce
+  buffer.
+- Store actions are finalised per pass from four attachment masks (stored, resolved, two more) with bit 8 = depth
+  and bit 9 = stencil: an attachment whose store action is still "unknown" at the end is resolved there, and a
+  depth or stencil resolve patches one register and sets one control bit. So on Apple what is stored at the end of a
+  pass is exactly what the application's store actions ask for.
+- The values themselves (the 18 registers) are built in the framebuffer constructor, 4208 lines, NOT read.
+- Nothing in what I read is a driver-side trick for an ordinary depth + colour load.
+
+Our side, one concrete difference this points to (R, our DDI):
+- `DiscardResource` is an empty function with no receipt, and our DDI table has no render-pass begin / end entry.
+  So we never drop a store: every attachment of every pass is written back at the end. Whether GravityMark's
+  Direct3D path calls DiscardResource at all is not known - there is no receipt for it.
+- Where a dropped store could matter in this frame (I): R5 loads depth and stores it again, and R7 then CLEARS
+  depth, so R5's depth store is dead work; R7's own depth and stencil stores are dead if nothing samples them
+  before the next frame's clear. A Metal port normally marks such attachments "don't care"; whether this one does
+  is an application fact.
+- Asahi has the mechanism (a resource invalidation that removes the store from the batch that would write it).
+- Size: unknown, and probably small. R5's constant part is negative (23), which speaks against a large fixed
+  store cost there; R7's 3D stage is already shorter than Apple's whole encoder.
+- Cheapest next step: a receipt-only count of DiscardResource calls per frame with the resource's format and size.
+  If it is zero the item is closed; if not, wiring it to the existing invalidation is a small change with a clear
+  correctness rule (contents undefined by the API).
+
+Item (b) is therefore NOT answered for the constants of R3 (+0.3 ms) and R7: the read found no driver-side
+difference, only this possible application-declared one. R7's constant is its pre-3D phase (9.1), which the
+barrier and overlap work addresses, not pass set-up.
