@@ -95946,3 +95946,73 @@ ARCHITECT NOTE 2026-12-04T08:56:32Z on EXP3085:
 - Defender: the bench's read-only probe shows Defender's own scheduled update already off (SignatureScheduleDay=8, interval 0). Updates arrive through the WU path (fallback MicrosoftUpdateServer), so there is no pause mechanism under the owner word of 2026-12-04, which excludes WU and Store. The manual pre-series step stays. The WU question goes to Pavel as his decision.
 - Observation: a Store app download (9WZDNCRD29V9 Office Hub, WindowsUpdateClient 44) happened at 08:22:40-48Z during the EXP3085 kit boot. Store auto-update is an open owner question.
 - The architect gave GO for the promotion boot of the standing build 30.0.3040.0 AGX-CROWS-a31c66ccc-signed (SHA256SUMS 5e61c0b0; the bench re-verified bad 0 and DIAG_CHECK PASS with every diagnostic class ABSENT at 2026-12-04T08:56:32Z). Its runner is not yet settled; see the next entry.
+
+EXP3086 HARDWARE BEFORE 2026-12-04T10:46:49Z:
+KIT-CROWS-a31c66ccc BEFORE (from KIT-CROWP-a31c66ccc; architect order 2026-12-04 after EXP3085 KEEP): PROMOTION BOOT of the standing
+build. One boot. Candidate 30.0.3040.0 = AGX-CROWS-a31c66ccc-signed (gpu/sched-row a31c66ccc5808520430bb3ad91fa5624039ccc33: C-ROW promoted, APPLE_AGX_SCHED_ROW=0 kill
+switch, NO diagnostic class; SHA256SUMS 5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374) staged over STANDING 30.0.3022.0 on the standing pair 23e826a5 + 170a91b4
+(contract reference EXP3065). No measurement arms, no split-replay readers. CS NOT_RUN (no Steam word).
+
+HYPOTHESIS (H-STANDING, labelled): the standing build compiles exactly what EXP3085 measured as auto (same commit; the
+diagnostic class of 30.0.3039.0 adds only the replace / split-replay hooks after the compile), passes every standing gate,
+and its kill switch returns the EXP3085 off compile.
+
+WHY THIS HYPOTHESIS:
+1. EXP3085 KIT-CROWP (30.0.3039.0, same commit a31c66ccc): KEEP, auto dF -0.2287 CI [-0.2480, -0.2053]; armchecks PASS
+   180/180, thread_loss 0; PERF_GATE +1.86 %; no GPU_RESET, WER or BUGCHECK.
+2. EXP3085 auto1 and auto2 compute receipts are identical (PROMOTE_CHECK PASS 180/180 against auto-receipts.json); off1,
+   off2, off3 identical to each other (180/180) and to EXP3084 off.
+3. agx_diag_absent.py (no --expect) passes on AGX-CROWS-a31c66ccc-signed and refuses the EXP3085 diagnostic build (= AGX-CROWP-a31c66ccc-signed) (selftest).
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect: every diagnostic class ABSENT (DIAG_CHECK PASS); the
+  candidate's SHA256SUMS must be 5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374; drift2_cand.py: receipt SourceCommit a31c66ccc5808520430bb3ad91fa5624039ccc33, DriverVer = 30.0.3040.0.
+GATES (promo-steps.sh, in this order; each a stop on failure):
+  SUITE       TOOL_SUITE 119 PASS / 0 FAIL.
+  PERF_GATE   GM HD PERF x2 (p1, p2): agx_perf_gate.py --gm PASS (tolerance -2.0 % against perf-baseline.json).
+  DISPLAYED   agx_displayed_frames.py --ref 47.58 on p1 / p2: DISPLAYED_VERDICT PASS.
+  PERF_FPS    fps_frames of p1 and p2 (agx_gm_perf.py, 10 + 60 s window) >= 55.96 x (1 - 2.0 %) = 54.841, the 3022 standing
+              proof (EXP3055 gS2 55.961, EXP3083 p2 55.965); TOLERANCE = the perf gate's 2.0 %.
+  PROMOTE     PROMOTE_CHECK PASS 180/180 on p1 AND p2: crowp_check.py promote ref/exp3085-auto-receipts.json (= EXP3085
+              evidence/gate/auto-receipts.json, sha256 e2ad20a04081a5eee42c5e3677bb549595fc7b18d464521ce758ce17bcfe8dfc) <run UMD log>.
+  FULL        GravityMark FULL x2 (f1, f2; 1280x720, 100k, temporal 0, no trace), each VALID and GM's own FPS >=
+              52.6 x (1 - 2.0 %) = 51.548. REFERENCE NOTE: 55.96 is a PERF-window fps_frames; a FULL run reports GravityMark's
+              whole-run FPS, which on 3022 is 52.6 / 52.7 / 52.6 (EXP3042 f1-f3, scores 8789 / 8807 / 8782). The FULL gate
+              therefore uses the 3022 FULL proof 52.6 with the same 2.0 % tolerance; the 55.96 comparison is PERF_FPS above.
+              Scores are reported against 8782 .. 8807.
+  KILLSWITCH  after every measured window: one PERF run with APPLE_AGX_SCHED_ROW=0; PROMOTE_CHECK PASS 180/180 against
+              ref/exp3085-off-receipts.json (crowp_check.py dump of EXP3085 off1, sha256 a7f2df0dcd2da71f7e7b8252e6823ef4f6e539a04033485ca3ec47d4bea4f978; equal to off2 / off3).
+  CLEAN       every step and every GravityMark run: GPU reset receipt, Display 4101 (TDR), BUGCHECK lines in full.log and
+              C:\CrashDumps unchanged from the boot baseline; GravityMark end state "wer 0", no error output, no device-
+              removed line; CLEAN_END PASS at the end.
+  CS          NOT_RUN.
+VERDICT (promo_verdict.py verdict): PROMO_VERDICT PASS only when PREBOOT BOUND SUITE PERF_GATE DISPLAYED PERF_FPS PROMOTE
+  FULL KILLSWITCH CLEAN are all PASS; a missing gate line is MISSING = FAIL.
+END MODE (architect 2026-12-04): PROMO_VERDICT PASS -> PROMOTE_KEEP: 30.0.3040.0 stays bound; the bound version and every installed
+  copy (DriverStore x8, System32 x3, SysWOW64, service binary) are read back against the package SHA256SUMS and the package
+  guard reads the guest against the candidate record; a readback FAIL makes the verdict FAIL. Any FAIL -> ROLLBACK as every
+  kit: candidate removed, 30.0.3022.0 restaged (binds at the next standing boot), guard ACCEPT on the base record.
+FINAL LINE: "PROMO_VERDICT PASS|FAIL gates=[...] end=..." in evidence/promo-verdict.txt (README); the bench's standing switch
+  greps it. The STANDING switch itself and the std proof boot are separate bench steps after a PASS.
+EXPECTED: every gate PASS; PROMOTE 180/180 on p1 / p2; KILLSWITCH 180/180; PERF fps_frames ~56.5; FULL FPS ~53-54.
+FAILURE CRITERIA: any gate FAIL or MISSING; any reset / TDR / BUGCHECK / WER.
+STOPS / RECOVERY: a gate failure stops the steps and the end mode rolls back to 3022 (hash-verified, GPU-visible recovery
+  guest unchanged); an unreachable guest leaves recovery to the bench (end=NONE).
+DISK: 5 GM UMD logs (p1, p2, ks; f1 / f2 untraced) ~0.8 GB on the host before the lossless gzip; guest copies deleted after a
+  hash match.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-CROWS-a31c66ccc-signed, SHA256SUMS sha256 5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374.
+
+BENCH ADDENDUM (KIT-CROWS promotion boot, before the run, 2026-12-04):
+- WHY: EXP3084 (C-ROW KEEP, rowall dF -0.1400; ORDERING-SET KEEP) and EXP3085 (C-ROW-PROMOTION KEEP, auto dF -0.2287 CI [-0.2480, -0.2053]). Single variable: the UMD compile with C-ROW on by default (standing build 30.0.3040.0, all diagnostic classes absent); kill switch APPLE_AGX_SCHED_ROW=0 = the documented production fallback.
+- Kit KIT-CROWS-a31c66ccc: SHA256SUMS 50dc6cf2 (55/55 OK; verified by the architect 09:54Z and the bench 09:55:06Z), BEFORE-CROWS 670207f2, BASE.env 3022 / m1n1 23e826a5 / Mu 170a91b4. Candidate AGX-CROWS-a31c66ccc-signed 30.0.3040.0 (SHA256SUMS 5e61c0b0, pinned at promo-boot.sh line 99; DIAG_CHECK PASS with every class ABSENT, the 3039 negative FAILs). ref/exp3085-auto-receipts.json e2ad20a0 = EXP3085 evidence/gate/auto-receipts.json (bench shasum of both). Kit selftest: result in the EXP3086 ACTUAL.
+- Run: CAND_DIR=<candidate> promo-boot.sh 3086 3085 EXP3085-crowp <this body>, on the EXP3085 guest (3022 staged). Gates as sealed (architect reference ruling): PREBOOT, BOUND, SUITE 119/0, PERF_GATE, DISPLAYED, PERF_FPS p1/p2 >= 54.841 (55.96 PERF-window reference -2.0 %), PROMOTE 180/180 on p1 and p2, FULL x2 VALID with GM FPS >= 51.548 (3022 FULL reference 52.6 -2.0 %; scores reported against 8782-8807), KILLSWITCH 180/180 vs the EXP3085 off receipts, CLEAN (0 resets/TDR/bugcheck/WER), CS NOT_RUN (no Steam word today).
+- End mode (architect option (i)): PROMO_VERDICT PASS -> PROMOTE_KEEP (3040 stays bound, 13/13 readback, guard ACCEPT); FAIL -> rollback to 3022. Final line in evidence/promo-verdict.txt.
+- After a PASS (not part of this boot): bench report -> architect word -> standing-switch-pkg3040-v3.sh --live-guard (refuses unless the final promo-verdict line starts "PROMO_VERDICT PASS " and contains " end=PROMOTE_KEEP bound=30.0.3040.0 "; ACCEPT on the live 3040, else both backups restored and 3022 restaged through an existing sealed path) -> std proof boot on the new standing -> CHANGES row status=validated. 3022 stays the recovery package (previous_accepted_gpu_package).
+- Kit after kit on the same guest: the EXP3085 rollback left 3022 staged but not bound until the boot; the kit's preboot path handles it.
+- Defender pre-series step (owner decision 2026-12-03), last before the quiet loop and the samples; no pause mechanism under the owner word of 2026-12-04 (Defender's own schedule is already off; updates arrive by the WU path, which is outside that word).
+- Host jobs: start protocol; hostsuites7 three NONE + MoUsoCoreWorker=0 right before the kit; hostsuitewatch7 report-only. chainlint PASS (with check (8)) last before arming; chain generated by genchain.py (--boot promo-boot.sh); armed from /tmp with HS_ROOT = the wrapper pid.
+- Disk: /Volumes/pwdev free about 39 GiB. Gates and watchers: STANDING.json names 23e826a5+170a91b4; lastknown_fresh3 vs EXP3085-crowp (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3086.sh sha256 118c8be0b4b00cef (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2c806c857.
