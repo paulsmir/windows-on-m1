@@ -3573,12 +3573,82 @@ LOCAL_SLOT = ('            if (slots[slot].nr_pending == 0 ||\n'
               '                agx_win32_wait_single_slot()) {\n')
 
 
+# STORE-NOWAIT (gap review 2026-12-04, investigation/analysis/GPU-GAP-INDEPENDENT-REVIEW-2026-12-04.md sec 43-47):
+# the stock pass drains every slot with a pending message at the end of each block. A device store has no destination
+# register, so that drain (and the 8-pending overflow) is the only wait it ever causes: 309 store-only waits in the 82
+# GravityMark compute kernels. Apple's compiler never waits for a device store (201 kernels, 1005 stores: none at a
+# block end, a barrier, the end of the kernel, before a load of the same buffer, or after the eighth store in a row;
+# up to 26 pending on one slot), and it overwrites a store's source registers directly after it.
+# Opt-in APPLE_AGX_STORE_NOWAIT=2 (exactly; default off; the stock pass only - the cross-block W1 pass has no drain):
+# a device store is not counted as pending, so it causes no wait of its own. The slot choice stays the stock one: a
+# slot holding stores stays taken until its next wait. Loads, atomics, texture and stack operations are untouched.
+# Value 1 is reserved for a form that keeps the 8-pending bound for stores; two block-local attempts made 8-9 kernels
+# worse and were withdrawn - a sound bound needs W1's cross-block dataflow. Any other value or unset: the stock pass.
+STORE_NOWAIT_HELPER_ANCHOR = '''/* SS1: opt-in single scoreboard slot (APPLE_AGX_WAIT_SINGLE_SLOT=1). */
+static bool
+agx_win32_wait_single_slot(void)
+'''
+STORE_NOWAIT_HELPER = '''/* STORE-NOWAIT: APPLE_AGX_STORE_NOWAIT=2 exactly; read once. */
+static bool
+agx_win32_store_nowait(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_STORE_NOWAIT");
+      enabled = env && env[0] == '2' && !env[1];
+   }
+   return enabled != 0;
+}
+
+''' + STORE_NOWAIT_HELPER_ANCHOR
+STORE_NOWAIT_EDITS = (
+    ('''   BITSET_DECLARE(writes, AGX_NUM_REGS);
+''', '''   BITSET_DECLARE(writes, AGX_NUM_REGS);
+
+   /* STORE-NOWAIT: device stores issued on this slot since its last wait in
+    * this block; not counted in nr_pending, they only keep the slot taken. */
+   uint8_t nr_stores;
+'''),
+    ('''         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+            if (slots[slot].nr_pending == 0 ||
+                agx_win32_wait_single_slot()) {''', '''         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+            if ((slots[slot].nr_pending == 0 && slots[slot].nr_stores == 0) ||
+                agx_win32_wait_single_slot()) {'''),
+    ('''         BITSET_ZERO(slots[slot].writes);
+         slots[slot].nr_pending = 0;
+      }
+
+      /* Record access */''', '''         BITSET_ZERO(slots[slot].writes);
+         slots[slot].nr_pending = 0;
+         slots[slot].nr_stores = 0;
+      }
+
+      /* Record access */'''),
+    ('''         slots[I->scoreboard].nr_pending++;
+      }
+   }
+
+   /* If there are outstanding messages, wait for them.''', '''         if (I->op == AGX_OPCODE_DEVICE_STORE && agx_win32_store_nowait())
+            slots[I->scoreboard].nr_stores++;
+         else
+            slots[I->scoreboard].nr_pending++;
+      }
+   }
+
+   /* If there are outstanding messages, wait for them.'''),
+)
+
+
 def project_waits(text):
     if '#include <stdlib.h>' not in text:
         text = text.replace('#include "agx_builder.h"', '#include <stdlib.h>\n#include <string.h>\n#include "agx_builder.h"', 1)
     text = once(text, LOCAL_SLOT_ANCHOR, LOCAL_SLOT)
     text = once(text, SINGLE_SLOT_ANCHOR, SINGLE_SLOT)
-    return once(text, WAITS_ANCHOR, WAITS)
+    text = once(text, WAITS_ANCHOR, WAITS)
+    text = once(text, STORE_NOWAIT_HELPER_ANCHOR, STORE_NOWAIT_HELPER)
+    for anchor, replacement in STORE_NOWAIT_EDITS:
+        text = once(text, anchor, replacement)
+    return text
 
 
 # PO1 (ruling A, 2026-12-04): constant promotion sorts its candidates with qsort and a comparator that has ties (equal
