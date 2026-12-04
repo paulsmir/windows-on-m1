@@ -2247,6 +2247,10 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    agx_win32_l1_replaced = 0;
    agx_win32_compile_spec(nir, key, out);
    agx_win32_l1_active = false;
+   /* the C-ORDER / C-ROW keep receipt belongs to the compile that is kept: save
+    * each part's, restore the kept one (every inner compile overwrites it) */
+   uint32_t order_l1[8];
+   memcpy(order_l1, agx_win32_order_receipt, sizeof(order_l1));
    const unsigned replaced = agx_win32_l1_replaced;
    const unsigned w1 = agx_win32_raw_waits(out);
    uint32_t *r = agx_win32_l1_receipt;
@@ -2268,12 +2272,15 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    struct agx_shader_part off;
    agx_win32_compile_spec(clone, key, &off);
    --agx_win32_l1_depth;
+   uint32_t order_off[8];
+   memcpy(order_off, agx_win32_order_receipt, sizeof(order_off));
    const unsigned w0 = agx_win32_raw_waits(&off);
    const bool keep = level == 2 || (out->info.stats.threads >= off.info.stats.threads && w1 != UINT32_MAX &&
                                     w0 != UINT32_MAX && w1 <= w0);
    r[3] = keep;
    r[4] = off.info.stats.threads;
    r[6] = w0;
+   memcpy(agx_win32_order_receipt, keep ? order_l1 : order_off, sizeof(order_l1));
    if (keep) {
       free(off.binary);
    } else {
@@ -2295,6 +2302,8 @@ agx_win32_compile_spec(nir_shader *nir, struct agx_shader_key *key, struct agx_s
    ++agx_win32_spec_depth;
    agx_win32_spec_active = false;
    agx_win32_compile_shader_nir_inner(nir, key, out);
+   uint32_t order_asis[8];   /* the keep receipt of the kept part (see agx_compile_shader_nir) */
+   memcpy(order_asis, agx_win32_order_receipt, sizeof(order_asis));
    agx_win32_spec_active = true;
    agx_win32_spec_moved = 0;
    agx_win32_compile_shader_nir_inner(clone, key, &spec);
@@ -2310,6 +2319,7 @@ agx_win32_compile_spec(nir_shader *nir, struct agx_shader_key *key, struct agx_s
       *out = spec;
    } else {
       free(spec.binary);
+      memcpy(agx_win32_order_receipt, order_asis, sizeof(order_asis));
    }
    ralloc_free(clone);
 }
