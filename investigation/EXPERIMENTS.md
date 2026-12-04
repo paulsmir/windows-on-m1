@@ -96482,3 +96482,76 @@ EXP3092 HARDWARE ACTUAL 2026-12-04T20:05Z (KIT-BAR-a31c66ccc, standing 30.0.3040
 - sigupdate-step-mmpc.sh aceeaa57 + w2-sigupdate-mmpc.ps1 10f65548: pre MoUsoCoreWorker=0; "SIGUPD_BEFORE av=1.463.604.0", "Signature update finished. No updates needed", "SIGUPD_DONE rc=0" (no new release existed: the step checked, nothing downloaded).
 - 20-min read-only watch (tasklist every ~55 s, WU events after): "WATCH_END 20:19:48Z mouso_hits=1 wuev_after=0"; the single sighting "20:04:06Z MOUSO=1" (gone at the next poll), no WindowsUpdateClient event after 19:59Z.
 - Reading: weak discriminator (nothing to download). The 14 h WU dump (guest-uso-store-records-2026-12-04.txt) also weakens the earlier SIGUPD-starts-the-loop hypothesis: the 15:44-16:49Z loop was one MoUsoCoreWorker session with id 31 activity before the 16:30:07Z step; Store id 31 bursts follow each boot within ~1-2 min and "Start Oobe Expedite Work" runs ~15 min after a boot.
+
+EXP3093 HARDWARE BEFORE 2026-12-04T20:56:53Z:
+KIT-PO1S-63c93bcff BEFORE (from KIT-CROWS-a31c66ccc; architect order 2026-12-04 after EXP3089 PO1_VERDICT KEEP): PROMOTION BOOT of
+the PO1 standing build. One boot. Candidate 30.0.3042.0 = AGX-PO1S-63c93bcff-signed (gpu/po1-standing
+63c93bcff21d88797402190bb8e26dbb14988d83 = ba0fc0e11, the EXP3089 fix-arm source, minus the APPLE_AGX_PROMOTE_LEGACY switch;
+NO diagnostic class; SHA256SUMS f05d15ea0b5610c81c9b2038e8a65aca8d81936ae42ea3821c6c722b0d40a59d) staged over STANDING 30.0.3040.0 on the standing pair 23e826a5 + 170a91b4
+(contract reference EXP3065). No measurement arms, no split-replay readers. CS NOT_RUN (no Steam word).
+
+HYPOTHESIS (H-STANDING, labelled): the standing build compiles exactly what EXP3089 measured in its fix arms (the PO1 total
+promotion order; the legacy switch only selected the leg arms' comparator and its removal changes no default compile; the
+split-replay class of 30.0.3041.0 adds only a receipt after the compile), passes every standing gate, and is not slower than
+the 3040 standing proof.
+
+WHY THIS HYPOTHESIS:
+1. EXP3089 KIT-PO1R (30.0.3041.0, ba0fc0e11): KEEP by non-inferiority, pooled fix dF +0.0023 CI [-0.0185, 0.0269] (bench);
+   armchecks PASS on every arm; fix arms changed exactly 3 receipts against 3040: 53aff18d and 40b40e14 as predicted and
+   f1d41404 (i136/c1014 -> i136/c1016, threads and GPRs equal; architect ruling: acceptable, reference = the fix-arm set).
+2. The EXP3089 fix-arm receipts (fix-receipts.json, dump of fix1) equal fix2 and the PERF-gate runs p1 / p2 180/180
+   (selftest: rcpt_check.py equal); the 3040 compile (EXP3089 leg1, EXP3086 p1) differs from it on exactly those 3 kernels.
+3. The source diff ba0fc0e11 -> 63c93bcff touches only the legacy switch (native-asahi-latency-schedule.py comparator guard),
+   its pin tests/data/promote_legacy_off_fnv.json and its test (selftest pin); test_promote_constants_order, test_sched_row
+   and test_d3d12_shared_load_cse pass on 63c93bcff.
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect: every diagnostic class ABSENT (DIAG_CHECK PASS); the
+  candidate's SHA256SUMS must be f05d15ea0b5610c81c9b2038e8a65aca8d81936ae42ea3821c6c722b0d40a59d; drift2_cand.py: receipt SourceCommit 63c93bcff21d88797402190bb8e26dbb14988d83,
+  DriverVer = 30.0.3042.0. The PO1R split-replay package is refused by both (selftest).
+GATES (promo-steps.sh, in this order; each a stop on failure):
+  SUITE       TOOL_SUITE 119 PASS / 0 FAIL.
+  PERF_GATE   GM HD PERF x2 (p1, p2): agx_perf_gate.py --gm PASS (tolerance -2.0 % against perf-baseline.json).
+  DISPLAYED   agx_displayed_frames.py --ref 47.58 on p1 / p2: DISPLAYED_VERDICT PASS.
+  PERF_FPS    fps_frames of p1 and p2 (agx_gm_perf.py, 10 + 60 s window) >= 56.60 x (1 - 2.0 %) = 55.468, the 3040 standing
+              proof (EXP3086 p1 56.593, p2 56.611); TOLERANCE = the perf gate's 2.0 %. (EXP3089 p1 / p2 on the PO1 compile:
+              56.638 / 56.652.)
+  PROMOTE     RCPT_CHECK PASS 180/180 on p1 AND p2: rcpt_check.py equal ref/exp3089-fix-receipts.json (= EXP3089
+              evidence/gate/fix-receipts.json, sha256 e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042, incl.
+              f1d41404 at i136/c1016; architect condition 2: the REFERENCE is the hardware fix-arm set, not the offline prediction).
+  FULL        GravityMark FULL x2 (f1, f2; 1280x720, 100k, temporal 0, no trace), each VALID and GM's own FPS >=
+              53.3 x (1 - 2.0 %) = 52.234, the 3040 FULL proof (EXP3086 f1 53.3, scores 8907 / 8904; reported).
+  NO KILL-SWITCH step: the PO1 standing build has no switch (the legacy word existed for the PO1 kit's leg arms only and is
+              removed in 63c93bcff); the selftest refuses APPLE_AGX_PROMOTE_LEGACY as an env word.
+  CLEAN       every step and every GravityMark run: GPU reset receipt, Display 4101 (TDR), BUGCHECK lines in full.log and
+              C:\CrashDumps unchanged from the boot baseline; GravityMark end state "wer 0", no error output, no device-
+              removed line; CLEAN_END PASS at the end.
+  CS NOT_RUN.
+VERDICT (promo_verdict.py verdict): PROMO_VERDICT PASS only when PREBOOT BOUND SUITE PERF_GATE DISPLAYED PERF_FPS PROMOTE
+  FULL CLEAN are all PASS; a missing gate line is MISSING = FAIL.
+END MODE: PROMO_VERDICT PASS -> PROMOTE_KEEP: 30.0.3042.0 stays bound; the bound version and every installed copy
+  (DriverStore x8, System32 x3, SysWOW64, service binary) are read back against the package SHA256SUMS and the package guard
+  reads the guest against the candidate record; a readback FAIL makes the verdict FAIL. Any FAIL -> ROLLBACK as every kit:
+  candidate removed, 30.0.3040.0 restaged (binds at the next standing boot), guard ACCEPT on the base record.
+FINAL LINE: "PROMO_VERDICT PASS|FAIL gates=[...] end=..." in evidence/promo-verdict.txt (README); the bench's standing switch
+  greps it. The STANDING switch itself (BASE 3040 -> 3042 for later kits) and the std proof boot are separate bench steps.
+EXPECTED: every gate PASS; PROMOTE 180/180 on p1 / p2; PERF fps_frames ~56.6; FULL FPS ~53.
+FAILURE CRITERIA: any gate FAIL or MISSING; any reset / TDR / BUGCHECK / WER.
+STOPS / RECOVERY: a gate failure stops the steps and the end mode rolls back to 3040 (hash-verified, GPU-visible recovery
+  guest unchanged); an unreachable guest leaves recovery to the bench (end=NONE).
+DISK: 4 GM UMD logs (p1, p2; f1 / f2 untraced) ~0.5 GB on the host before the lossless gzip; guest copies deleted after a hash
+  match.
+BENCH TIME (EXP3086 as the measure, without its kill-switch run): pre-boot + staging ~1.5 min, launch + Wi-Fi ~1.5 min, validity
+  / qgate / settle / suite ~2 min (qgate up to 15), perf gate ~7 min, FULL x2 ~12 min, end read-back ~1 min: ~25 min.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-PO1S-63c93bcff-signed, SHA256SUMS sha256 f05d15ea0b5610c81c9b2038e8a65aca8d81936ae42ea3821c6c722b0d40a59d.
+
+BENCH ADDENDUM (KIT-PO1S, before the run, 2026-12-04):
+- Kit KIT-PO1S-63c93bcff: SHA256SUMS a8dc7cc1 (55 entries, shasum -c bad 0; verified by the architect 16:00Z and the bench 20:00Z), BEFORE-PO1S cca49a5a. Candidate AGX-PO1S-63c93bcff-signed 30.0.3042.0 (SHA256SUMS f05d15ea, bad 0), pinned in promo-boot.sh. BASE 30.0.3040.0 / 23e826a5 / 170a91b4. ref/exp3089-fix-receipts.json e4ac8283 = the bench pin PO1-FIX-RECEIPTS.sha256 (fix-receipts.json).
+- Selftest on a hash-verified writable copy (sealed dir read-only): "SELFTEST_PASS" 20:01Z, shasum -c bad 0 before and after.
+- Architect word for the slot (2026-12-04): host suite on 63c93bcff 16:41:25-16:51:46Z "ran 2746 tests in 882 modules; 143 failing, 136 known, 7 NEW, 14 FIXED" / "BASELINE_NEW_FAILURES"; the same 7 modules fail identically on a31c66ccc (the standing 3040 source) in the same worktree and the diff a31c66ccc..63c93bcff touches none of them - accepted as "no failure caused by PO1", not as BASELINE_OK.
+- Run: same live guest as EXP3092 (3040 bound): CAND_DIR=<candidate> promo-boot.sh 3093 3092 EXP3092-bar <this body>; evidence EXP3093-po1s; end state PROMOTE_KEEP 3042 or ROLLBACK 3040. On PROMO_VERDICT PASS: standing-switch-pkg3042-v1.sh (8c999cf3, architect-accepted) --live-guard after the architect's word, then a std proof boot.
+- Chain from chain-template-v3 (9ccf7e46); signature line at SIGAT recorded in the ACTUAL (SIGUPD_SKIP=1 when definitions are fresh; -MMPC discriminator result 2026-12-04 19:59Z in the EXP3092 evidence).
+- Gates and watchers: lastknown_fresh3 vs EXP3092-bar (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, hostsuitewatch7. chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3093.sh sha256 f5e1a253a7e64f7e (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4894e024b.
