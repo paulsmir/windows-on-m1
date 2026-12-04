@@ -1323,3 +1323,24 @@ CA = confirmed in assembly.
 - Reading for the gap: a gating switch could cost wake-up latency after an idle gap, not throughput inside a job.
   It does not fit a proportional excess (23). At most it belongs with the constant per-job costs. Reading the
   register once on our side at the proxy and again under load is a cheap, read-only receipt; I have not asked for it.
+
+## 29. Task F2, scouting of Apple's render-pass set-up (2026-12-04 16:45Z; source and caveat as in 21)
+
+CA = confirmed in assembly for call structure; the rest I or M as marked.
+- "One Metal encoder becomes two firmware jobs (16 + 17)" is a misreading on our side, mine included: the capture
+  hook gives every APPLICATION encoder its own command buffer, so encoders 16 and 17 are two render encoders the
+  Metal port itself creates. It is an application-level difference from the D3D12 port's single pass, not a driver
+  split (R, the hook's source).
+- The driver can restart a render pass by itself (CA): on a memory barrier inside the pass, on a tile dispatch, when
+  a resolve texture is set, on its software end-of-tile path, and from the render-state emission and mesh-draw retry
+  paths. None of these is an ordinary load of depth and colour.
+- End of pass (CA): the function uses fast-clear blit programs and macroblock dimensions of the attachments, so
+  Apple's attachments carry the lossless-compressed layout with fast-clear metadata.
+- Checked on our side because of that (M, `measure-d3d12-texture` rows of EXP3086 p1): all six 1280x720 textures of
+  the run are GPU-tiled AND lossless-compressed with the compressed modifier; 27 of 56 textures are compressed. Two
+  4096x4096 textures are uncompressed, one 4096x4096 is compressed. So our main render targets are compressed like
+  Apple's: no gap there. Which pass uses the two uncompressed 4096x4096 textures is not read.
+- Not read: the function that fills the render command's load / store and depth fields, the background and
+  end-of-tile program variants, the depth read-write workaround state. So "what a depth + colour load costs at
+  Apple" is still open. By 23 it cannot be large for R5 (its constant part is negative); it could matter for the
+  constant excesses of R3 (+0.3 ms) and R7.
