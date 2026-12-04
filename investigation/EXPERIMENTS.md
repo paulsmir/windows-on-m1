@@ -96197,3 +96197,115 @@ EXP3090 CHAIN HOLD #2 2026-12-04T16:40:24Z (re-arm SIGAT 16:30:00Z; kit not laun
 - WU client events from 16:31:38Z: Store app packages again (YourPhone, WindowsAppRuntime.2, WebpImageExtension, Todos, WindowsSoundRecorder, StorePurchaseApp, XboxGamingOverlay; event 31 err=0x80073cfe), UI.Xaml.2.8 downloaded repeatedly (event 41).
 - Hypothesis (unverified): the manual signature step (MpCmdRun -SignatureUpdate, source MicrosoftUpdateServer first) starts a WU/USO session that also picks up Store app updates: both Store loops began after a SIGUPD (15:30Z -> 15:44Z, 16:30Z -> 16:31Z).
 - Per the architect: no third blind re-arm; waiting for Pavel's answer on Store auto-update (AutoDownload=2).
+
+EXP3090 HARDWARE BEFORE 2026-12-04T17:25:45Z:
+KIT-STHR-a31c66ccc BEFORE (from KIT-PO1R-ba0fc0e11; architect ruling 2026-12-04 after the reviewer's expansion-kernel finding): the
+bounded stream-expansion grid on the STANDING build. One boot, NO package change: the standing 30.0.3040.0 stays bound
+(BASE-3040-bench; source a31c66ccc5808520430bb3ad91fa5624039ccc33; package AGX-CROWS-a31c66ccc-signed SHA256SUMS sha256
+5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374, BASE sheet a3976f47). The only variable is the process
+environment word APPLE_AGX_D3D12_STREAM_THREADS, read by the UMD at every counted ExecuteIndirect draw; the string is present in
+the 3040 AppleAgxRenderAdmissionUmdArm64.dll, X64 and Umd32 (checked 2026-12-04; selftest SWITCH_STRING). Pair: standing
+23e826a5 + 170a91b4, launch-contract reference EXP3065.
+
+ATOMIC CONTRACT: one variable, the grid bound T of the counted-ExecuteIndirect expansion kernel
+(agx_win32_indirect_stream_emit.h: grid = T when 32 <= T < capacity + 1, else capacity + 1; the kernel strides over the
+records). No code, compile or package change; every compiler and stream / expansion D3D12 word except this one is cleared in
+every guest script, and the kit admits only =256 and =1024.
+
+HYPOTHESIS (H-STHR, labelled): the unbounded grid launches capacity + 1 = 16385 work-items per counted call for ~150
+records (99 % read the count and exit), 7 calls per frame; bounding it to 256 or 1024 lowers the compute exact time per
+frame without changing any output.
+
+WHY THIS HYPOTHESIS:
+1. Source (R, a31c66ccc): grid = capacity + 1 with capacity = min(MaxCount, the power of two >= 16384 and >= 4 x the
+   largest observed count) (agx_win32_stream_scratch.h rc89); GM's counted draws carry MaxCount 120000 (EXP3086 p1
+   counted-path rows), so capacity 16384 after the first report; rc79 comment: "~150 executed records per call ...
+   Hardware A/B pending" - the switch was never measured.
+2. FOLD PLACEMENT (R, EXP3086 p1, 3040, read 2026-12-04 by fold_place.py, shared with the reviewer): all 32598 counted-path
+   rows have fold outcome 1 (the expansion joined the open compute batch); per frame exactly 2 counted draws are recorded
+   before C0's UMD submit, 1 before C2's and 4 before C4's, none elsewhere (3853 / 3853 frames at 14-84 s, 3372 / 3372 at
+   13.3-73.3 s). So the 7 expansion kernels per frame run in the tails of C0 (2), C2 (1) and C4 (4).
+3. Reviewer's budget (R, GPU-GAP-INDEPENDENT-REVIEW-2026-12-04): compute +0.82 ms/frame over macOS on 3040; R5's TA waits on
+   C4's tail (refusal reason 13), so C4's tail is on the frame's critical path.
+
+CORRECTNESS GATE (pre-registered; the stream outputs are GPU-only and cannot be read back):
+- OFFLINE PROOF: tests/test_stream_threads.py (commit 9d06deb0e6eee37dd9fd0d63256ebcf70d493e10 on gpu/sthr-proof = a31c66ccc +
+  the test only; CHANGES row STHRPROOF): pins the kernel's guard, records, feedback, step and loop lines, the emitter's grid
+  line and the parser bounds; exhaustive emulation over capacity {16384, 32768, 60000}, T {0, 32, 33, 64, 256, 1000, 1024,
+  4096, 16384} and counts {0, 1, 2, 31, 149..151, 255, 256, 1023, 1024, 4095, 16383, 16384, 32767, 60000, no count buffer,
+  T - 1, T, T + 1}: every slot i in [0, records] (records, then the terminator) written exactly once, nothing else, feedback
+  written once; bounded == unbounded. RED -> GREEN shown: with the kernel loop mutated to `i < records` the pin test FAILS
+  and the emulated loop misses the terminator; restored, 6 tests OK.
+- HARDWARE, every arm, fail-closed (the kit stops on a FAIL): the compile receipts equal the 3040 reference on every compute
+  shader (rcpt_check.py equal, ref/exp3086-p1-receipts.json sha256 d514207c0a7e032f4ed7796c48519025794dcc47febf019e291565b7e24bcaa0,
+  180 / 180: the word changes no compile); counted-path rows > 0, all path 3 and fold outcome 1; the stream feedback words
+  are in no receipt, their effects are perf notes: "GPU stream capacity overflow" = 0 and the 48-entry perf-reason table not
+  overflowed (else UNREADABLE = FAIL), "GPU stream capacity change" reported (EXP3086 p1: 1); no split replay; the guest
+  script sets the word exactly as the arm; no GPU reset, TDR 4101, BUGCHECK, device-removed line or WER; Defender unchanged.
+- HARDWARE, reading: the fold placement reads C0 2 / C2 1 / C4 4 on >= 99 % of the frames of EVERY arm, and the counted-path
+  rows per present and the folded kernels per present (counted-fold rows) of every arm are within 1 % of off1's (same draws
+  expanded, same folds; architect 2026-12-04; a mismatch is DROP); standing gates: DISPLAYED PASS, PERF_GATE PASS (standing baseline), TOOL_SUITE 119 / 0.
+ARMS (one boot, after the perf gate; each a PERF arm with cold gate; no SPLIT_TAGS - no split-replay cost)
+  off1 | t256 | off2 | t1024 | off3; t = APPLE_AGX_D3D12_STREAM_THREADS=256 / =1024; off = the word cleared.
+READING RULE (registered; sthr_summary.py read)
+  - KEEP RULE: jobsplit3 compute_exact_ms_per_frame (v3, frozen 73be5c36, re-implemented on one pass of the log; on the real
+    EXP3086 p1 log both read 10.963): d = mean(t256, t1024) - mean(off1, off2, off3); KEEP when the gain -d >=
+    max(0.05, 2 x off spread) (spread = max - min of the off arms, floor 0.0015) AND the CI hi < 0 AND no group WORSE in
+    either t arm AND the placement holds in every arm. CI = paired block bootstrap over the 60 one-second blocks of the v3
+    window (the GM camera path is time-based, so block i shows the same scene seconds in every arm; one index draw applies
+    to all arms; 2000 draws). Groups = the reviewer's gap_groups method (ours side): C0 / C2 / C4 / C6 compute exact and R1
+    / R3 / R5 / R7 render spans per frame, window 14-84 s after the benchmark start; WORSE = arm - mean(off) >= max(0.01,
+    2 x that group's off spread). Otherwise DROP as a measured lever.
+  - BELOW THE LINE (architect ruling 2026-12-04): a sub-threshold result is DROP as a measured lever; the architect then
+    rules separately on the portability design (the grid follows the observed count) as a neutral production cleanup
+    under the non-inferiority rule. A sub-threshold gain is NOT to be reinterpreted afterwards as a KEEP of this kit.
+  - INFORMATION: t256 vs t1024 (compute exact and groups); STHR_GROUP_DF lines per compute group (C0 / C2 / C4 / C6, t-pooled
+    and per t arm) against the registered split; STHR_COUNTS per arm (counted-path and folded kernels per present, seals,
+    the stream notes capacity change / overflow / below MaxCount / scratch create).
+  - FEEDBACK WORDS (architect requirement (1), NOT available in this kit): the records per call and the capacity in use
+    (16384 vs 32768) are in no 3040 receipt (the feedback words are read only inside the UMD; execute-indirect rows carry
+    refusal, kind, MaxCount and the count-buffer flag; counted-path rows carry path, MaxCount, times, reason, fold). Logging
+    them needs a package change, which this one-variable kit cannot carry: proposed for the next diagnostic package. Here
+    capacity 16384 is INFERRED (rc79 "~150 records per call"; observed > 4096 would give 32768); if it is 32768 the idle
+    work per call doubles and both predictions scale up.
+  - FIXED READING (architect 2026-12-04, before data), S = the pooled compute-exact saving -d: S >= 0.05 -> per-group cost
+    matters: the grid follows the observed count (design note below); S < 0.02 -> the cost is launch + barrier: next lever =
+    one launch per pass for all counted draws (7 -> 3 per frame, up to ~0.07..0.09 ms), to be designed; 0.02 <= S < 0.05 ->
+    DROP by the rule, the architect rules.
+  - Kernel-group numbers come from non-split arms here (absolute); from split arms they are relative only (EXP3085: split
+    replay costs C0 +0.12 ms exact and ~1.2 ms of other per frame).
+PREDICTION A (GPU line, registered, inferred): compute exact -0.02 .. -0.12 ms/frame; split by the measured fold placement ~2/7 C0,
+  ~1/7 C2, ~4/7 C4; C6 and the render groups unchanged except R5 possibly earlier (TA waits on C4's tail); t256 ~ t1024.
+PREDICTION B (reviewer, competing, written 15:00Z before the run; note section 15 on claude/gpu-gap-review-345755
+  c57579c18): time per call = L (launch + full CDM barrier) + groups x g + records x r; idle items and ~150 records cost
+  ~0.1 us each by C4's throughput, so L or g carries the ~20 us per call; seven kernels today = 0.12..0.16 ms/frame (the
+  ceiling of any saving). Saving central 0.02 ms/frame, range 0.005..0.06, ~1 in 4 to reach KEEP; t256 = t1024 within
+  noise; split C4 4/7, C0 2/7, C2 1/7 with C4 the largest drop; a saving > 0.16 falsifies the model; counted-path / fold
+  counts identical in all arms.
+IF KEEP: the better T becomes the default in a standing build, promoted by a CROWS-style runner; the portable form
+  (grid = the next power of two of the observed count + 1, floor 64, at most capacity + 1) is a separate design note.
+EXPECTED: every gate PASS; FAILURE CRITERIA: any correctness or standing gate FAIL, reset / TDR / WER / bugcheck.
+PRE-BOOT / END: the previous boot's guest must carry exactly the standing 3040 (bound, or restaged on Problem 28 by the
+  previous kit's rollback; one AppleAgx package in the store; package guard ACCEPT on the base record), else the kit stops
+  and the bench bridges with a standing boot. Nothing is staged or removed; the launch guard reads the base record; at the
+  end the bound 3040 is read back (check_installed bound + guard ACCEPT: END_READBACK PASS).
+STOPS / RECOVERY: as the kit family (temperature stop at 94 C, reset / TDR / bugcheck / WER stops, recovery as every kit);
+  an END_READBACK FAIL changes nothing on the guest and is reported (rc 8) for the bench.
+BENCH TIME (EXP3089 as the measure, same step set without staging): pre-boot ~0.5 min, launch + Wi-Fi ~1.5 min, validity /
+  qgate / settle / suite ~2 min (qgate up to 15 min), perf gate ~7 min, five arms ~21 min, end read-back ~1 min: ~33 min.
+DISK: 7 GM UMD logs ~2.0 GB peak on the host before the lossless gzip.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: none staged; bound STANDING 30.0.3040.0 (= AGX-CROWS-a31c66ccc-signed), run with
+  CAND_DIR=<experiments>/AGX-CROWS-a31c66ccc-signed (its 8 files must equal the BASE sheet).
+
+BENCH ADDENDUM (KIT-STHR, before the run, 2026-12-04):
+- Kit KIT-STHR-a31c66ccc: SHA256SUMS b4295c88 (55 entries, shasum -c bad 0; verified by the architect and by the bench 15:05:37Z), BEFORE-STHR 1bcf647e, BASE.env BASE_DIR=BASE-3040-bench (sheet-hashes a3976f47), BASE_VERSION 30.0.3040.0, m1n1 23e826a5 + Mu 170a91b4. CAND_DIR = the standing 3040 package AGX-CROWS-a31c66ccc-signed (SHA256SUMS 5e61c0b0, bad 0). Nothing staged or removed.
+- Selftest: the sealed kit dir is read-only (dr-xr-xr-x) and the kit's selftest writes into it (__pycache__ via py_compile, .preamble-steps.tmp.sh), so it fails in place on the environment. The bench ran it on a hash-verified writable copy (scratchpad kitcopy-STHR-a31c66ccc, shasum -c bad 0 before and after); result in the EXP3090 ACTUAL. The runtime scripts (k48-boot.sh, k48-steps.sh, kitlib.sh) do not write into the kit dir (grep). The sealed kit itself is not modified.
+- Run: same live guest as EXP3089 (3040 restaged on Problem 28 by its rollback; binds at this kit's boot): CAND_DIR=<standing 3040 package> k48-boot.sh 3090 3089 EXP3089-po1r <this body>; evidence EXP3090-sthr. Single variable per arm: APPLE_AGX_D3D12_STREAM_THREADS (off1 | t256 | off2 | t1024 | off3). Verdict by the kit's rule; sub-threshold = DROP as a lever.
+- First chain from chain-template-v2 (c3d41956): WUSTATE gate HOLDs unless the guest shows AU NoAutoUpdate=1 (applied 2026-12-04 14:45:08Z, owner's own confirmation in the bench chat). Defender pre-series step (owner decision 2026-12-03) at SIGAT, then the quiet loop, then hostsuites7 three NONE + MoUsoCoreWorker=0 at KSAMP.
+- First-run gate: this is the first kit that stages nothing; the bench watches the pre-boot step rc and stops on an environment defect without patching the sealed kit.
+- Gates and watchers: lastknown_fresh3 vs EXP3089-po1r (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, hostsuitewatch7 (report-only). chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Third arm of chain3090 (2026-12-04, architect ruling after HOLD #1 15:54:49Z and HOLD #2 16:40:24Z, both on Microsoft Store app updates via the WU agent): chain regenerated from chain-template-v3 (9ccf7e46; genchain 1fea838e; chain3090.sh 960d2600, CHAINLINT PASS) and armed with SIGUPD_SKIP=1: the chain prints "SIGUPD_SKIPPED_BY_KNOB <why>" instead of a third signature step (definitions 1.463.602.0 since 15:30Z, re-checked by the 16:30:07Z step; a new step was suspected of restarting the Store loop). DEFJUDGE per arm and the WUSTATE gate unchanged. Armed only after MoUsoCoreWorker exited and a read-only quiet probe was clean.
+- Launcher launch-kbd3090.sh sha256 8c50180d7112688a (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c8763bbe2.
