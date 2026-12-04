@@ -1197,3 +1197,47 @@ m245; counting sines, samples, pow and loops there against our DXIL-level counts
 says 203 texture-related operations before lowering) gives the source-level difference directly. NOT DONE.
 Limits: the dump is from 2026-11-10 and an older compiler, although its statistics equal today's receipt; our
 listing is the fixture's fragment shape; pairing not proven.
+
+## 26. Source level against compiled code: the static counts are not the work (2026-12-04 16:17Z)
+
+The oracle's Metal library code (one function per file, M): the largest fragment function (`lib236`, 243 kB) is
+the planet shader; the kernel with one texture write, five texture reads and the same sine helper (`lib153`) is the
+C4 kernel. Calls as written in Apple's source-level code, against instructions in Apple's compiled code and ours:
+
+| planet shader | Metal source code (static) | Apple compiled (m245) | ours compiled |
+|---|---|---|---|
+| sine + cosine calls | 4 + 4, scalar, half precision | 24 evaluations | 64 evaluations |
+| texture samples | 30 | 52 | 79 |
+| pow | 8 scalar + 2 three-component | 11 log2, 37 exp2 | 11 log2, 22 exp2 |
+| reciprocal square roots | 30 | 70 | 114 (+ 44 square roots in NIR) |
+| divides | 62 | 78 reciprocals | 198 reciprocals |
+| branches / loops | 107 branches | 19 loops | 37 loops |
+
+C4 kernel, Metal source: 4 + 4 sine / cosine calls (the same scalar half-precision helper), 14 texture samples +
+5 reads, 4 scalar + 1 three-component pow, 15 reciprocal square roots. The earlier oracle note has 12 sine
+evaluations in Apple's compiled kernel and 32 in ours.
+
+Reading:
+- Apple's own compiled code holds 3 times (planet) and 1.5 times (C4) the sines its source has, and 1.7 times the
+  texture samples. Ours holds 8 times and 4 times the sines. So BOTH compilers duplicate source code (inlining a
+  helper at several call sites, unrolling loops); ours, or dxc before it, duplicates more.
+- The 8 : 3 ratio in two unrelated shaders is then explained without any source difference: one shared helper
+  with 8 calls, instantiated 8 / 3 times more often on our side in both. That is the signature of a different
+  unrolling or inlining decision on the same source structure, not of more sines being asked for (I; the two
+  static counts are M).
+- CORRECTION to 25: I attributed 800-1000 extra instructions to "the application's source asks for more". Not
+  supported. Duplicated code that both sides execute the same number of times costs code size, not time. Static
+  instruction counts (5860 against 3494) therefore do not give the work ratio, and my "a fifth to a third is
+  compiler-reachable" has no basis. The line's own figure for C4 says the same: executed instructions 1.06 times
+  Apple's with a static ratio near 1.8.
+- What the static tables still show reliably: back-end differences that execute every time they are reached
+  (moves and swaps at full register pressure, one wait per load), and the 448-thread occupancy step.
+
+So the ceiling a driver can recover in C4 (+0.25 ms) and R5's 3D stage (+0.35 ms) cannot be read from static
+counts. It needs EXECUTED counts on both sides for the planet shader, the way the line did for C4:
+1. Dynamic instruction count per pixel of our compile (an instrumented offline run or a counting interpreter over
+   the listing with the loop trip counts) against the same for Apple's listing.
+2. The loop trip counts on both sides (are our 37 loops the same loops unrolled differently).
+3. Then: executed-instruction ratio near 1.0-1.1 means the 22 % is latency, occupancy and memory behaviour of our
+   compile (driver-reachable in principle); a ratio near 1.2 means the work itself differs.
+NOT DONE: our DXIL was not read (no DXIL disassembler on this host; the dump is NIR); trip counts; executed counts.
