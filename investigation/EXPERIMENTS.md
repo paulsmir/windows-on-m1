@@ -95729,3 +95729,55 @@ BENCH ADDENDUM (KIT-CROW, before the run, 2026-12-04):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3084.sh sha256 2414f07e8b11e861 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 0446d9422.
+
+EXP3084 ACTUAL 2026-12-04T06:18:14Z (refs EXP3084 HARDWARE BEFORE; KIT-CROW-efe2c3669 03293578, candidate AGX-CROW-efe2c3669-signed 30.0.3036.0 a3a142ee; chain3084.sh (genchain.py); evidence .local/experiments/EXP3084-crow):
+- Kit selftest SELFTEST_PASS rc=0 at 04:48:36Z; seal re-check after it bad 0; chainlint PASS including check (8) (tool output). Armed 04:48:52Z from /tmp.
+- Defender step at 05:05:16Z: "SIGUPD_AFTER av=1.463.595.0" (a new release installed before the series). Quiet loop try=1 busy=0. Samples at 05:29:20Z, 05:29:36Z and 05:29:52Z: HOSTSUITES7 NONE + MoUsoCoreWorker=0. "KIT_LAUNCH_ACTUAL (planned 053000)".
+- Kit start: problem 28 / DEVIATION removal (kit after kit; known). Steps clean (resets 0, tdr 0, bugcheck 0). "TOOL_SUITE PASS=119 FAIL=0". "PERF_GATE gravitymark_hd_perf PASS worst=47.624 baseline=47.007 delta=+1.31%"; DISPLAYED_VERDICT PASS (p1 97.0 %).
+- Arms: all eight ROW_CHECK PASS; "L1_ARMS_USED off1=off1 rowk48=rowk48 rowk49=rowk49 rowde9=rowde9 off2=off2 rowall=rowall ordset=ordset off3=off3"; every arm guard resets 0, tdr 0, bugcheck 0, wer 0.
+- Compile receipts (instrs code): off k48 0x321/0x1518, k49 0x32a/0x153a, traversal 0x45e/0x1f5a, de951f8f 0x4bc/0x2046. rowk49: k49 0x324/0x1516. rowde9: de951f8f 0x4bc/0x2044. rowall: k49 + de951f8f changed as in their single arms. ordset: rowall + traversal 0x456/0x1f4c. rowk48: no receipt change (k48 0x321/0x1518 as off), while its k48 timing moved -0.1069. Observation: a pure row-load reorder keeps both the instruction count and the code size.
+- Registered read (l1-summary.txt), verbatim:
+  - "CROW_D rowk48 k48 dT -0.1069 CI [-0.1083, -0.1055] r 0.0015 IMPROVES"
+  - "CROW_D rowk49 k48 dT -0.0004 CI [-0.0018, 0.0011] r 0.0015 NEUTRAL"
+  - "CROW_D rowde9 k48 dT 0.0001 CI [-0.0014, 0.0014] r 0.0015 NEUTRAL"
+  - "CROW_D rowall k48 dT -0.1069 CI [-0.1085, -0.1057] r 0.0015 IMPROVES"
+  - "CROW_D ordset k48 dT -0.1075 CI [-0.1089, -0.1062] r 0.0015 IMPROVES"
+  - "CROW_D rowk48 k49 dT 0.0000 CI [-0.0005, 0.0005] r 0.0015 NEUTRAL"
+  - "CROW_D rowk49 k49 dT -0.0080 CI [-0.0085, -0.0076] r 0.0015 IMPROVES"
+  - "CROW_D rowde9 k49 dT -0.0005 CI [-0.0010, 0.0000] r 0.0015 NEUTRAL"
+  - "CROW_D rowall k49 dT -0.0079 CI [-0.0083, -0.0074] r 0.0015 IMPROVES"
+  - "CROW_D ordset k49 dT -0.0080 CI [-0.0085, -0.0076] r 0.0015 IMPROVES"
+  - "CROW_SHAPE rowk48 traversal 1j -0.0008 2j -0.0006 3j -0.0004 4j -0.0010 5j -0.0008"
+  - "CROW_D rowk48 traversal dT -0.0035 CI [-0.0094, 0.0041] r 0.0075 NEUTRAL"
+  - "CROW_SHAPE rowk49 traversal 1j +0.0002 2j -0.0001 3j -0.0004 4j -0.0010 5j -0.0007"
+  - "CROW_D rowk49 traversal dT -0.0019 CI [-0.0100, 0.0062] r 0.0075 NEUTRAL"
+  - "CROW_SHAPE rowde9 traversal 1j +0.0002 2j +0.0004 3j +0.0001 4j +0.0009 5j +0.0010"
+  - "CROW_D rowde9 traversal dT 0.0026 CI [-0.0061, 0.0096] r 0.0075 NEUTRAL"
+  - "CROW_SHAPE rowall traversal 1j -0.0001 2j -0.0002 3j +0.0005 4j +0.0001 5j +0.0001"
+  - "CROW_D rowall traversal dT 0.0004 CI [-0.0097, 0.0084] r 0.0075 NEUTRAL"
+  - "CROW_SHAPE ordset traversal 1j -0.0008 2j -0.0027 3j -0.0067 4j -0.0075 5j -0.0077"
+  - "CROW_D ordset traversal dT -0.0254 CI [-0.0341, -0.0178] r 0.0075 IMPROVES"
+  - "CROW_D rowk48 de951f8f dT -0.0085 CI [-0.0139, -0.0031] r 0.0165 NEUTRAL (scene-aligned, n 2985)"
+  - "CROW_D rowk49 de951f8f dT -0.0192 CI [-0.0238, -0.0149] r 0.0165 NEUTRAL (scene-aligned, n 2985)"
+  - "CROW_D rowde9 de951f8f dT -0.0131 CI [-0.0188, -0.0075] r 0.0165 NEUTRAL (scene-aligned, n 2985)"
+  - "CROW_D rowall de951f8f dT -0.0233 CI [-0.0300, -0.0182] r 0.0165 NEUTRAL (scene-aligned, n 2985)"
+  - "CROW_D ordset de951f8f dT -0.0084 CI [-0.0160, -0.0030] r 0.0165 NEUTRAL (scene-aligned, n 2985)"
+  - "CROW_KERNEL rowk48 k48 KEEP (IMPROVES, dT -0.1069)"
+  - "CROW_KERNEL rowk49 k49 KEEP (IMPROVES, dT -0.0080)"
+  - "CROW_KERNEL rowde9 de951f8f DROP (NEUTRAL, dT -0.0131)"
+  - "CROW_INCREMENT ordset - rowall traversal -0.0257 CI [-0.0361, -0.0152] (C-ORDER(traversal) increment, reported)"
+  - "CROW_FRAME r 0.0260 off1 11.4066 off2 11.3806 off3 11.3911 ordset 11.2512 rowall 11.2499 rowde9 11.3606 rowk48 11.2572 rowk49 11.3637"
+  - "CROW_DF rowk48 -0.1327 CI [-0.1599, -0.1058] r 0.0260 INVALID launch sum 9405.8 ms span 8240.8 ms (off mean sum 9152.6 span 8471.2; added +253.2 ms compile)"
+  - "CROW_DF rowk49 -0.0262 CI [-0.0547, -0.0027] r 0.0260 INVALID launch sum 9764.6 ms span 8217.6 ms (off mean sum 9152.6 span 8471.2; added +612.0 ms compile)"
+  - "CROW_DF rowde9 -0.0293 CI [-0.0542, -0.0042] r 0.0260 INVALID launch sum 8456.1 ms span 8189.6 ms (off mean sum 9152.6 span 8471.2; added -696.5 ms compile)"
+  - "CROW_DF rowall -0.1400 CI [-0.1704, -0.1171] r 0.0260 INVALID launch sum 9234.6 ms span 8224.5 ms (off mean sum 9152.6 span 8471.2; added +82.0 ms compile)"
+  - "CROW_DF ordset -0.1387 CI [-0.1753, -0.1182] r 0.0260 INVALID launch sum 9064.5 ms span 8257.8 ms (off mean sum 9152.6 span 8471.2; added -88.1 ms compile)"
+  - "CROW_INCREMENT ordset - rowall frame +0.0013 (reported)"
+  - "CROW_VERDICT C-ROW rowall dF -0.1400 CI [-0.1704, -0.1171] -> KEEP (gain 0.1400 >= 0.0521, CI below 0, no arm WORSE)"
+  - "CROW_VERDICT ORDERING-SET ordset dF -0.1387 CI [-0.1753, -0.1182] -> KEEP (gain 0.1387 >= 0.0521, CI below 0, no arm WORSE)"
+- Per arm, jobsplit3 73be5c36 (fps | compute_exact ms/frame | cov | render_span | anchor s) (evidence/jobsplit-v3v2.txt has v2 too):
+  - off1 52.311 | 11.297 | 1.000 | 6.257 | 11.30; rowk48 52.542 | 11.196 | 1.000 | 6.256 | 10.71; rowk49 52.267 | 11.284 | 1.000 | 6.272 | 10.77; rowde9 52.482 | 11.301 | 1.000 | 6.240 | 10.70
+  - off2 52.222 | 11.300 | 1.000 | 6.251 | 10.74; rowall 52.662 | 11.165 | 1.000 | 6.254 | 10.97; ordset 52.792 | 11.170 | 1.000 | 6.219 | 10.89; off3 52.309 | 11.324 | 1.000 | 6.255 | 11.04
+  - Bench arithmetic (not the kit verdict): off mean 11.307, spread 0.027, threshold max(0.05, 0.054) = 0.054. Gains: rowall 0.142, ordset 0.137, rowk48 0.111, rowk49 0.023, rowde9 0.006. Consistent with the kit's KEEP for C-ROW and ORDERING-SET.
+- End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=40884 OK; DW_BREACH_LINES 0; DEFJUDGE 10/10 OK (1.463.595.0 constant); "HOSTSUITES_SAMPLES 280 nonnone=0". "CHAIN3084_END rc=0" at 06:16:59Z; guest left up.
+- Verdict (registered): C-ROW KEEP (rowall dF -0.1400 CI [-0.1704, -0.1171]); ORDERING-SET KEEP (ordset dF -0.1387 CI [-0.1753, -0.1182]); kernels k48 KEEP (-0.1069), k49 KEEP (-0.0080), de951f8f DROP (NEUTRAL, scene-aligned reader). Promotion of the candidate to standing is the architect's ruling.
