@@ -342,5 +342,118 @@ C-ROW's extra launch compile (+1.5-2.0 s summed over worker threads) is not in t
 - What this says about R5: its 1.61 ms of 3D is not shader instruction time (7-22 instructions per pixel). The
   excess of +0.15 ms against Apple must sit in what the 3D stage does around the shader (coverage / overdraw,
   varyings, tile load and store); not examined.
+- CORRECTION 2026-12-04 (same day, after reading GPU_CURRENT_STATE 2026-11-10 R8): the verdict above overreaches
+  for R5. R5 has four draws and only three of their fragment shaders are in the capture; the fourth (tag e22a5191)
+  was not compiled. The line's R8 note attributes R5's 3D excess to "the planet PS" being heavier in DXIL than in
+  Metal. If e22a5191 is that shader, it may hold loads and row gaps. So: C-ROW is rejected for the three captured R5
+  shaders and for R7's two; for R5's fourth shader it is NOT TESTED. A capture of e22a5191 is needed first.
 - Left over: R3's shader does lose 20 of 21 gaps. R3's whole excess is 0.10 ms of a 0.96 ms 3D stage, so a
   realistic gain is below the 0.05 ms KEEP line. I do not request a run for it.
+
+## 13. Task C: why our UMD refuses R5's TA overlap while Apple overlaps it (2026-12-04, text only, no shell)
+
+Sources read: `drivers/apple-agx/d3d12/agx_d3d12_job_barriers.h` (lines 1-857: AgxD3d12JobRenderTaRefusal,
+AgxD3d12JobFoldRefusal, the OV8 verdicts), `drivers/apple-agx/mesa/winsys/agx_win32_expand_ahead.h` (PF1),
+`render_job_window.h` (TaIndependent), OV6 / OV6b / OV8 notes, GPU_CURRENT_STATE updates 2026-11-08 .. 11-10 and
+11-26. Not read: the EXP2974 and EXP2294-2297 ledger entries themselves and any log (no shell); lines 858-1364 of
+the barriers header; the fold's writer checks in the generated agx_batch.c.
+
+### 13.1 Verdict: the refusal is real, but it is a dependency our own design creates, not one GravityMark states
+
+- The refusal is reason 13 and it is checked first (`AgxD3d12JobRenderTaRefusal` returns
+  AGX_D3D12_JOB_REFUSAL_FOLDED before any range is looked at). It is not a range verdict at all, so it is not a
+  coarse-range artefact (whole heap, whole buffer, descriptor table).
+- What reason 13 means (expand_ahead.h, PF1, default on since EXP2335): R5's draws are counted ExecuteIndirect. On
+  AGX they need a compute kernel that expands the argument buffer into the vertex stream. PF1 puts that kernel into
+  the open application compute batch, as its last dispatches. For R5 that batch is C4. R5's TA reads the stream
+  that C4's tail writes, so R5's TA truly cannot start before C4 ends. The header says so: "No D3D12 range shows
+  that dependency, so neither may lead or overlap the other".
+- Before PF1 the same pass was refused with reason 9: the kernel was R5's own compute prelude, which queues behind
+  C4 on the compute queue, and the TA waits for it. Same dependency, different place.
+- So on our stack TA(R5) depends on C4 by construction. In D3D12 terms GravityMark orders only the 3D stage: the
+  line's EXP2298/2299 receipts show the app's own UAV barrier between C4 and R5, and its R3 report says the Metal
+  port has the same fragment-stage edges (the same ping-pong RGBA16F surfaces).
+
+### 13.2 How Metal can start encoder 16 with compute 15
+
+- Metal has no counted multi-draw. The Metal port issues plain indirect draws, which the hardware's vertex stream
+  takes natively; no compute kernel stands between the arguments and the TA. So Apple's TA needs only the argument
+  buffer, and Apple starts it with compute 15 in 100 % of frames: the arguments are therefore not written by
+  compute 15 (INFERRED from the timing; Metal holds R1 and R3, which do depend on their compute).
+- PF1 folds when the open compute batch "wrote the arguments/count, or writes the render target" of the draw. With
+  the inference above, the condition that fires for R5 is most probably the render-target one: C4 writes the
+  surface R5 then draws into. That is a 3D-stage edge. The fold turns it into a TA-stage edge. NOT VERIFIED: which
+  of the two conditions fires for R5 needs the fold's writer check on a log (see 13.5).
+- What the TA actually needs, then: the expanded vertex stream, i.e. the argument and count buffers as they are
+  after the compute batch that wrote them, which is an earlier batch than C4.
+
+### 13.3 Is there a small finer rule? No.
+
+A finer verdict cannot help: the kernel sits in C4 and the firmware releases a waiting stage only on a whole job's
+stamp. To let TA(R5) run beside C4 the expansion must be finished before C4 starts, or not exist. Three ways:
+
+| way | what changes | cost | net |
+|---|---|---|---|
+| A. expansion as its own compute job E submitted before C4 (IE1a with a new order), R5 kicked with the OV5 contract (TA waits on E, 3D on C4) | UMD submit order, one new job per frame | one more job: start latency 0.04 + detect 0.05 ms measured per job | <= 0.14 - 0.09 = 0.05 ms |
+| B. no kernel: a counted draw whose count is known issued as a native indirect draw | UMD draw path; needs MaxCommandCount and the count source of R5's signature | none per frame; returns the kernel time too | <= 0.14 + R5's kernel time (0.09 ms in the line's R8 split) |
+| C. fold R5's kernel into the batch that wrote its arguments (an earlier batch) by looking ahead in the command list | UMD replay becomes two-pass | large design change | <= 0.14 ms |
+
+- A is safe and small but nets about nothing. C is not small. B is the only one with a real return, and it is not
+  provably safe from what I have read: it is legal only if the draw count is fixed when the draw is recorded
+  (no count buffer, or MaxCommandCount = 1 with a count the driver can bound), and I have not seen R5's command
+  signature. So I give no design text and no invariant: there is no rule I can call provably safe today.
+- Invariant a test would pin if B is ever taken: "a render batch that holds no expansion kernel of its own and is
+  linked to no folded compute batch carries prelude bits 0, and its TA verdict is then decided by ranges only".
+
+### 13.4 A side result for the compute budget (INFERRED, not measured by me)
+
+- The expansion kernels are work Apple does not have. The line measured them as three render preludes, 0.195 ms per
+  frame (R1 0.063, R3 0.040, R5 0.092; R8 report 2026-11-10). Since PF1 they run at the tail of the preceding
+  compute batch, so they are now inside our C0 / C2 / C4 exact times.
+- If all three fold, about 0.2 ms of my compute excess of +0.82 ms is this kernel work, not slower kernels:
+  C4 +0.25 would hold R5's 0.09, C0 +0.33 would hold R1's 0.06, C2 +0.17 would hold R3's 0.04.
+- Check from an existing log: measure-d3d12-counted-fold (seals and folded kernels per present) on EXP3086 p1.
+
+### 13.5 What one gap would settle (reads of existing logs, no run)
+
+1. counted-fold rows of EXP3086 p1: kernels folded per frame and into which batch.
+2. R5's ExecuteIndirect: MaxCommandCount, count buffer present or not, which batch last wrote the argument range.
+3. EXP2974 ov2-refusal value 26 (the no-prelude verdict with sized vertex buffers): is the range verdict for R5
+   0 or 10 once the fold is set aside.
+
+Caveat on 13.2, RESOLVED by reading (2026-12-04, text only): the pinned Asahi source
+(`.local/reference/mesa/src/gallium/drivers/asahi/agx_state.c`, agx_draw_vbo, the `if (indirect)` branch) encodes a
+single indirect draw as `agx_grid_indirect(agx_indirect_buffer_ptr(...))` into `agx_vdm_draw`: the vertex stream
+reads the argument buffer itself, no compute kernel. So a native path exists for ONE indirect draw.
+
+### 13.6 Way B is much narrower than 13.3 says (read after the message to the architect)
+
+- `agx_win32_indirect_stream_emit.h` (comment at agx_win32_stream_threads, RC67 / EXP1989): GravityMark's counted
+  ExecuteIndirect has MaxCount 60000 and about 150 executed records per call, the count living in GPU memory.
+- A native indirect draw covers one record. A call with a GPU-side count of about 150 out of 60000 cannot become
+  native draws: the count is not known when the draw is recorded, and 60000 native draws per call is not an option.
+- So way B as written ("no kernel") does not apply to such a call. Which of R1 / R3 / R5 use this signature is not
+  read yet (item 13.5-2). Way B survives only for a pass whose signature has MaxCommandCount 1 and no count buffer.
+- What Metal does instead for the same scene (indirect command buffers, instancing, or a per-record loop on the
+  CPU) is NOT KNOWN to me; the Apple capture gives times only. Without that, "Apple has no expansion work" in 13.2
+  and 13.4 is an inference from encoder 16 starting with compute 15, not a read fact.
+
+## 14. NOT COVERED in this note (do not read any of these as checked)
+
+- Vertex shaders of any pass: never compiled through the backend (no fixture path).
+- R5's fourth fragment shader (e22a5191) and R7's 42322fdf: not in the capture, not compiled.
+- Fragment shader 8b9d6946: the fixture aborts; not examined. Its pass is not identified.
+- All fragment compiles are the stand-in shape, not the production shape; no guest receipt was compared.
+- The 82 compute kernels were not re-run with the trial selector (it was not committed).
+- The split of the 0.18 ms pre-3D phase into TA wake-up and vertex / tiling work: no TA start stamp.
+- Which PF1 condition folds R5 (arguments / count, or render target): inferred, not read from a log.
+- R5's command signature (MaxCommandCount, count buffer) and the writer of its argument buffer: not read.
+- The EXP2974, EXP2294-2297 and EXP2298/2299 ledger entries and receipts: I used the GPU_CURRENT_STATE summaries.
+- The 0.2 ms of expansion kernels inside C0 / C2 / C4 (13.4): the line's November numbers, not measured on 3040.
+- Task D (R5 render pass configuration against Apple's encoder 16: attachments, load / store, samples, tile size,
+  draws, partial renders, background / end-of-tile programs): not started; it needs the two captures and a shell.
+- Apple side: one capture from 2026-11-05 (macOS, split mode). I never checked it against a second Apple run, and
+  the split itself adds time to Apple's frame (the line's R8 note).
+- Start stall (section 10): stage-2 page-table code not read; B1's 0.55 s is inferred.
+- GPU clock: residency read for one run (f1) only.
+- Sections 13-14 and the correction in section 12 are not committed yet (no git while the bench measures).
