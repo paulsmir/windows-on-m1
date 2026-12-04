@@ -1595,3 +1595,28 @@ holds, b does not. Record what the unclamped compile returns in each case (layer
 garbage): that is the hardware's behaviour.
 
 Unknown after this reading: the hardware's behaviour for an out-of-range layer and for a negative conversion.
+
+Addendum (text only, after the 17:09Z stop; not yet committed when written): can the chain fold because the
+coordinate is an integer in disguise? No, for the planet shader (M, the line's NIR dump, read around one of the 17
+coordinates):
+- The coordinate is `ffma(A.w, t, B.w)`: the fourth component of one vector loaded from a buffer, times a
+  run-time float, plus the fourth component of a second loaded vector. The two vectors are consecutive rows of
+  per-cascade data (the first three components of the same pair produce the sample's x, y and depth the same way).
+  It is the last row of a matrix-style transform, not a converted integer.
+- The earlier count already listed "ffma" as the producer of all the coordinates shown. So integer-valued is NOT
+  provable, a bound is not provable either (the operands are data), and `fround_even(u2f(x))`-style folding does
+  not apply. Apple's shader has the same shape: it converts a float register by truncation.
+- C4's kernel uses the same helper; its coordinate's producer was not read separately (I).
+- So no provable reduction beyond the rounding-mode merge (5 -> 4). The layer chain's cost is removed by sharing
+  (LAYER-LICM v2) or by the hardware facts of the probe, not by algebra.
+
+## 35. EXP3090 KIT-STHR against my prediction of 16.1 (result relayed by the architect, 2026-12-04)
+
+- Result (architect's relay, not read from the logs by me): DROP. t256 +0.0727 and t1024 +0.0280 ms per frame
+  against off 10.9532 (pooled CI [0.0392, 0.0614]); C0 and C2 worse. A smaller grid is SLOWER.
+- My prediction: a saving of 0.02 ms (range 0.005 to 0.06), t256 equal to t1024. WRONG in sign and wrong on the
+  equality; the line's prediction (0.02 to 0.12 saved) was wrong in sign too.
+- What survives of the model: the idle groups cost nothing measurable (g about 0). What it missed: the stride loop
+  inside the kernel costs more than the idle groups saved, and more at the smaller grid.
+- Consequence: the expansion kernels' cost is the launch with its barrier and the per-record work. The only lever
+  left there is fewer launches (one per pass).
