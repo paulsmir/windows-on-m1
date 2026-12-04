@@ -95786,3 +95786,119 @@ ARCHITECT NOTE 2026-12-04T06:19:42Z on EXP3084 (architect ruling; the ACTUAL is 
 - Both registered KEEP verdicts stand (C-ROW rowall, ORDERING-SET).
 - The word "INVALID" on the CROW_DF lines comes from the sealed kit's generic word() helper in l1_summary.py. It returns INVALID when the CI is wider than 0.02 ms, a limit meant for per-kernel group medians; the frame CI is about 0.05 wide. The registered frame KEEP rule (gain >= max(0.05, 2 x off spread), CI below 0, no arm WORSE) does not use that word, and the bench's independent jobsplit3 arithmetic (rowall 0.142 vs threshold 0.054) agrees. It is a reader cosmetics defect, to be fixed in the next kit, not a validity failure.
 - Promotion: 3036 is NOT promoted (its switch is default off and it carries the split-replay diagnostic class). The standing candidate will be a new build: C-ROW on by default through the runtime keep rule, diagnostics out, receipt nesting fixed. It goes through a promotion kit against 3022: FULL GM set, PERF_GATE, DISPLAYED and TOOL_SUITE; CS only with a Steam word. Standing stays 3022 until then.
+
+EXP3085 HARDWARE BEFORE 2026-12-04T08:21:49Z:
+KIT-CROWP-a31c66ccc BEFORE (from KIT-CROW-efe2c3669; architect ruling 2026-12-04 after EXP3084: C-ROW promotion path, one
+confirmation kit before standing). One boot. Candidate 30.0.3039.0 = AGX-CROWP-a31c66ccc-signed (gpu/sched-row a31c66ccc5808520430bb3ad91fa5624039ccc33 = 288b9838a
+(C-ROW + receipt nesting fix) + C-ROW promotion: default on for every compute function, keep rule without growth after RC122,
+skip of compiles that cannot change, APPLE_AGX_SCHED_ROW=0 kill switch, no tag list), the 3036 build recipe (split-replay
+receipt only: agx_diag_absent.py --expect split-replay). Pair: standing 23e826a5 + 170a91b4, contract reference EXP3065.
+Rollback 30.0.3022.0. Every other compiler switch (C-ORDER, MC1, C-WAR, L1, I1, SPEC1, C-ROW =1 / TAGS) is cleared in every
+script and refused where named. The standing build (ii) is the same commit built without the diagnostic class
+(standing build = AGX-CROWS-a31c66ccc-signed, 30.0.3040.0); its promotion boot is not part of this kit (PROMOTION CHECK below).
+
+ATOMIC CONTRACT (C-ROW promotion): one commit changes the default of one measured feature (C-ROW, EXP3084 KEEP) and
+  hardens it: (1) selection: on for every compute function, exactly "0" kills it; (2) keep rule for C-ROW alone: the
+  packed-or-not C-ROW result (RC122 packs after the choice) holds threads and adds no spill, fill, scratch or instruction
+  against the packed-or-not plain result; (3) skip: when the chosen ladder variant has no block the row pass would rewrite,
+  the C-ROW compile is byte-identical and is not run (receipt[0] = 2). (2) and (3) only remove compiles or kept variants;
+  neither adds a code form EXP3084 did not measure. Not separable for this kit: the confirmation judges the default as a
+  whole (auto vs kill switch).
+
+HYPOTHESIS (H-PROMO, labelled): the promoted default (keep rule over all 82 covered and the 98 uncovered compute shaders, no
+  tags) returns at least the EXP3084 rowall gain on the frame, with no group and no frame arm WORSE and no receipt worse
+  than the kill-switch compile on any compiled compute shader.
+
+WHY THIS HYPOTHESIS:
+1. EXP3084 KIT-CROW: rowall (k48 / k49 / de951f8f tagged) dF -0.1400 CI [-0.1704, -0.1171] KEEP; rowk48 dT -0.1069, rowk49
+   -0.0080, rowde9 NEUTRAL; ordset - rowall frame +0.0013 (C-ORDER stays out).
+2. Fixture (a31c66ccc, 82 covered kernels): 36 kept (k48 / k49 / de951f8f among them), 32 C-ROW compiles skipped, no receipt
+   field (threads, GPRs, spills, fills, scratch, instructions, code) worse than the kill-switch compile on any kernel; the
+   kill-switch compile = the 288b9838a off compile = the 3036 off compile on all 82 (binary FNV).
+3. The four 288b9838a-kept kernels with growth after RC122 (806ee7b1bdb1944a +4, 2308298b53aff18d +2, 289fbf2f9f0d0b9d +7,
+   0c2c715a4575aeb8 +2 instructions) fall back to the plain compile under the promoted rule (36 = 40 - 4).
+
+OFF = KILL SWITCH = STANDING COMPILE: APPLE_AGX_SCHED_ROW=0 selects no C-ROW and no probe: the compile path of 3036 off. On
+  the hardware the off arms must equal the EXP3084 off receipts on every compiled compute shader (ref/exp3084-off-receipts.json:
+  180 compute shader-stats receipts of EXP3084 off1, equal in off2 / off3 and in EXP3081 / EXP3083 off1 - 180/180; the
+  ruling's "181" is not the count of compute receipts present; the kit pins the 180 actually present).
+COVERAGE: the fixture covers 82 of the 180 compiled compute shaders; the other 98 (incl. the hot uncovered 65e8cdbe219c5f89 /
+  bbfcb4662ad80d8f) are held to the all-receipt rule on the hardware (the cover the ruling asks for: threads, spills, fills,
+  scratch, instructions never above off1).
+TIE KERNELS (fixture off != hardware off: CRT qsort tie order, PO1, own kit): 2308298b53aff18d, 9aa3f9aaf71c9106, e415b41eb74fd86e; held only to the all-receipt rule.
+
+ARMS (one boot, after the perf gate; each a PERF arm with cold gate)
+  off1 | auto1 | off2 | auto2 | off3
+  - off: APPLE_AGX_SCHED_ROW=0 (the only admitted compiler word); auto: no word (the promoted default).
+  - SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c,520e6881 in every arm (looked up from crowp-compiles.json by name).
+ARMCHECK (fail-closed; crowp_check.py armcheck; crowp-compiles.json sha256 d3aa5cafd96552e9bde5cd0a3a6980bca822d55ef614b37bfc18d4682cf3b739; ref/exp3084-off-receipts.json sha256 003b44dbcdba819b045a3162c3591ce307bd88c18a1a9727180dca4bdc4c3b62):
+  - every arm: the four tracked kernels' compute receipts = the setting's offline (instrs, code); split_replays = 0 -> INVALID.
+  - off arms: every compute receipt = EXP3084 off and the same hash set (180/180); no order-keep row.
+  - auto arms: one order-keep row per compiled compute shader (180); every covered kernel outside TIE: unchanged offline ->
+    receipt = off1's; changed offline -> (instrs, code) = the fixture auto compile and its keep row = the fixture's numbers
+    (k48 1 70 70 832 832 801 801, k49 1 74 74 896 896 810 804, de951f8f 1 85 85 832 832 1216 1214); over ALL 180 compute receipts vs off1: threads below, or spills / fills /
+    scratch / instructions above off1 = FAIL; the same hash set as off1; changed-set size, GPR moves, the tie kernels and the
+    hot uncovered kernels REPORTED.
+  - Any FAIL makes the arm INVALID and stops the kit.
+
+READING RULE (registered; l1_summary.py crowp)
+  - groups as KIT-CROW: k48 / k49 modal shape (pooled-median dT, r floor 0.0015), traversal per launch shape (5 shapes,
+    R_FLOOR x 5, CI width 0.02 x sqrt(5)), de951f8f scene-aligned (KIT-CROW reader). IMPROVES / NEUTRAL / WORSE /
+    INCONCLUSIVE / INVALID per group as KIT-CROW.
+  - FRAME WORD (fixed, architect 2026-12-04): no CI width limit; WORSE = dF >= 2 r_F and CI lo > 0; IMPROVES = dF <= -2 r_F
+    and CI hi < 0; NEUTRAL = |dF| < 2 r_F. (KIT-CROW / KIT-CORDER applied the 0.02 group width limit to the frame: every
+    frame word read INVALID and the frame-WORSE leg could not fire; their synthetic selftests used frame sd 0.0005, so the
+    CI never reached the limit there. In EXP3083 and EXP3084 no frame dF was positive enough to be WORSE - EXP3083 max
+    +0.0054 vs 2 r_F 0.0148, EXP3084 max -0.0262 - so both verdicts stand.) The selftest now uses frame sd 0.35 ms.
+  - KEEP RULE (jobsplit3 compute_exact_ms_per_frame = the GPU job per frame, one agx_gm_perf window, 10-70 s): pooled auto
+    frames (auto1 + auto2) vs the off pool: gain -dF >= max(0.05, 2 x off spread) with CI below 0, AND auto1 and auto2 agree
+    within 2 r_F, AND no group WORSE in either auto arm (k48, k49, de951f8f, traversal), AND no auto arm frame-WORSE.
+    Otherwise DROP (C-ROW returns to opt-in diagnostic).
+  - INFORMATION (not the rule): EXP3084 rowall -0.1400 (cross-boot); the scene-aligned frame column with the two validated
+    fixes (CI half-width sqrt(h_block^2 + r_off^2); INVALID at |lag| >= 48 or a frame count off by > 3 %), incl. the off-off
+    pairs for the architect's adoption ruling.
+  - LAUNCH COST: pso-eager sum / span per arm, reported.
+  Real-log check (EXP3084 relabelled off1 / off2 / off3 / rowall as auto1 / ordset as auto2): CROWP_VERDICT KEEP, auto-pooled
+  -0.1393 CI [-0.1652, -0.1224], auto1-auto2 0.0013, groups k48 / k49 IMPROVES, traversal / de951f8f NEUTRAL or IMPROVES.
+
+PREDICTION (registered): auto dF -0.13 .. -0.16 (EXP3084 rowall -0.140; the 33 untagged kept kernels add <= 0.02); k48 dT
+  -0.10 .. -0.11; k49 -0.007 .. -0.009; traversal NEUTRAL (not kept: fixture); de951f8f NEUTRAL; launch cost: off arms
+  equal, auto arms a few % of the compute compile (one extra compile on the 50 of 82 not skipped).
+
+PROMOTION CHECK (designed here, run by the bench's promotion boot of the standing build, not by this kit): at the end of
+  step 7 the kit dumps auto1's 180 compute receipts (evidence/gate/auto-receipts.json, sha256 logged; auto2 checked equal by
+  PROMOTE_CHECK in the same line). The promotion boot of the standing build (= AGX-CROWS-a31c66ccc-signed) runs one GravityMark PERF window with no
+  compiler word and then `crowp_check.py promote <EXP auto-receipts.json> <its UMD log>`: PROMOTE_CHECK PASS = every compute
+  receipt (instrs, GPRs, threads, scratch, spills, fills, code) of the standing build equals the measured auto arm's, same
+  hash set; FAIL blocks the promotion. So "standing = what was measured" is checked on the hardware, not assumed (the
+  diagnostic class adds the replace / split-replay hooks only, after the compile).
+
+EXPECTED: perf gate PASS (the promoted default against the standing perf baseline); armchecks PASS; no GPU_RESET, no WER,
+  BUGCHECK 0.
+FAILURE CRITERIA: perf gate fail; any armcheck INVALID; any reset / firmware fault / WER.
+STOPS / RECOVERY: as KIT-CROW (rollback to the accepted package, hash-verified; GPU-visible recovery guest unchanged).
+DISK: 7 GM UMD logs (p1, p2, five arms) + suite / receipts: ~2.0 GB peak on the bench host before the lossless gzip; guest
+  copies are deleted after a hash match.
+
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: CROWP built 2026-12-04 06:56-07:07Z, fetched flat, SHA256SUMS sha256 517985e92b0032bb6e4401e4de0cf73c18bacb9cc811772fbdc75a8dc56dfc77:
+  UmdArm64 c0d4ba6b39bcae465d6fa40f6ed956fa2fe7af6b2c32dfc1db0792bb440e7b5e, sys
+  97d21ebe22c8f1e72bce0a6d074239a47d8cec8985ee53983234f5af77961d93, inf b4012f73a844c334a920ca4de6674d5439ef484e70dc0baf3a1057bd60ad5fe4
+  (DriverVer 12/04/2026,30.0.3039.0); builder CROWP_3039_PACKAGE_BUILD_PASS, CROWP_FINAL_PACKAGE_PASS, STACK_FRAMES PASS; diag class
+  split-replay PASS. Standing build CROWS 30.0.3040.0 (07:07-07:18Z, same source.zip 530009b29f7a0cc480973409e3db0450ed9fdd7b5e57c8702b72e246584efd80):
+  SHA256SUMS sha256 5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374, UmdArm64 e67b3e59929a0b9680bbb480d20af84a8e62d7189747a3b3e510c71ef113af72, sys
+  3dcf5158a1033b340972016eaa52c7bd43304edb2266c66e68e522e218fd9134; CROWS_FINAL_PACKAGE_PASS; every diagnostic feature ABSENT.
+
+BENCH ADDENDUM (KIT-CROWP, before the run, 2026-12-04):
+- Kit KIT-CROWP-a31c66ccc: SHA256SUMS ac20087c (77/77 OK; verified by the architect 07:29Z and the bench 07:29:52Z), BEFORE-CROWP 93f7b70d, BASE.env pins 3022 / m1n1 23e826a5 / Mu 170a91b4 (standing, EXP3077). Confirmation candidate AGX-CROWP-a31c66ccc-signed 30.0.3039.0 (SHA256SUMS 517985e9, bad 0); kit gate --expect split-replay (DIAG_CHECK PASS, architect). Kit selftest: result in the EXP3085 ACTUAL.
+- Order (architect 2026-12-04): C-ROW confirmation after EXP3084 (C-ROW KEEP, ORDERING-SET KEEP). Run: CAND_DIR=<candidate> k48-boot.sh 3085 3084 EXP3084-crow <this body>, on the EXP3084 guest; the kit boots 23e826a5 + 170a91b4 itself. Arms off1 | auto1 | off2 | auto2 | off3 (C-ROW default on with the runtime keep rule; off arms = kill switch APPLE_AGX_SCHED_ROW=0).
+- Rule fixed before the run (architect): KEEP = pooled auto gain on jobsplit3 >= max(0.05, 2 x off spread), CI below 0, auto1/auto2 agree within 2 r, no group and no frame WORSE, armchecks PASS over all 180 compute receipts (any thread loss / spill / instruction growth vs off1 = FAIL, kit stops). The EXP3084 rowall comparison and the scene column are information only.
+- Not part of this run: the standing build 30.0.3040.0 AGX-CROWS-a31c66ccc-signed (SHA256SUMS 5e61c0b0, architect-verified) is prepared for the next step, only on a KEEP here and the architect's explicit word; its promotion boot must print PROMOTE_CHECK PASS from crowp_check.py promote against this run's auto-receipts.json.
+- Kit after kit on the same guest: a rollback leaves 3022 staged but not bound until the boot; the kit's BASE_PREV / DEVIATION path handles it.
+- Defender pre-series step (owner decision 2026-12-03, Pavel's "Да" relayed by the architect), last before the quiet loop and the samples. No Defender setting, exclusion, schedule, real-time, WU or Store change.
+- Host jobs: start protocol; hostsuites7 9dfa863c three NONE + MoUsoCoreWorker=0 right before the kit; hostsuitewatch7 report-only. chainlint PASS (with check (8) CAND_DIAG) last before arming; chain generated by genchain.py; armed from /tmp with HS_ROOT = the wrapper pid.
+- Disk: /Volumes/pwdev free about 40.9 GiB. Gates and watchers: STANDING.json names 23e826a5+170a91b4; lastknown_fresh3 vs EXP3084-crow (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3085.sh sha256 88e8a9432a5a1036 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 08aed8d45.
