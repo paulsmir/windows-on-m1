@@ -96184,3 +96184,9 @@ EXP3089 ARCHITECT NOTE 2026-12-04T15:00Z:
 - Accepted: PO1 = KEEP (non-inferiority). f1d41404 (uncovered, extra-41 list; instrs/threads/GPRs equal, code +2) acceptable; the "exactly 2" wording covered only the offline capture.
 - Standing-build promotion reference = the EXP3089 fix-arm receipts (180), hash-pinned read-only in evidence/gate/PO1-FIX-RECEIPTS.sha256 (5e7f7786): fix-receipts.json e4ac8283, fix-receipts.txt 3e125a48, gm3089fix1-umd.log aedb397e, gm3089fix2-umd.log de78bad6. Never compress or prune these.
 - Open (WU policy): a definition download refused/absent under NoAutoUpdate=1 is not yet observed; note the first series where the WUSTATE gate shows the policy holding across a 2-3 h window.
+
+EXP3090 CHAIN HOLD 2026-12-04T15:54:49Z (kit not launched; nothing staged; BEFORE not yet written by the launcher):
+- KIT-STHR-a31c66ccc chain3090 (chain-template-v2): "WUSTATE WUSTATE_REG HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU NoAutoUpdate=1" at 15:30:24Z; Defender step "SIGUPD_BEFORE av=1.463.601.0" -> "SIGUPD_AFTER av=1.463.602.0" (first proof that the manual download works under NoAutoUpdate=1).
+- Samples 15:54:17/33/49Z "HOSTSUITES7 NONE guest_MoUsoCoreWorker=1" -> "CHAIN3090_HOLD host jobs or guest WU worker seen in the three samples".
+- Cause (read-only probes w2-uso-why.ps1 / w2-wuev-titles.ps1): MoUsoCoreWorker started 15:44:47Z; WU client events 31 (err=0x80073cfe) for Microsoft Store app packages (WindowsFeedbackHub, WindowsAppRuntime.2, BingWeather, UI.Xaml.2.7) 15:46:46Z-15:53:46Z, one event 41 (UI.Xaml.2.8) 15:52:25Z; the same OfficeHub loop at 13:40Z and 14:12Z. Store app auto-update is not covered by the WU NoAutoUpdate policy.
+- Architect: the gate did its job; re-armed unchanged SIGAT 16:30:00Z / KSTART 16:55:00Z. Store AutoDownload=2 is outside the owner's WU word: asked Pavel. A second Store-loop HOLD = report and wait for his answer, no third blind re-arm.
