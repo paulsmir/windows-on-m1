@@ -95605,3 +95605,10 @@ EXP3083 ACTUAL 2026-12-04T03:47:11Z (refs EXP3083 HARDWARE BEFORE; KIT-CORDER-04
   - Bench arithmetic, not a kit verdict: off mean 11.3057, spread 0.013; orderall gain 0.0317, cwarall -0.0023. Both are under 0.05, consistent with the kit's DROP readings.
 - End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=43259 OK; DW_BREACH_LINES 0; DEFJUDGE 11/11 OK (1.463.593.0 constant); "HOSTSUITES_SAMPLES 295 nonnone=0". "CHAIN3083_END rc=0" at 03:45:57Z; guest left up.
 - Verdict (registered): C-ORDER DROP (orderall dF -0.0386, need 0.0500); C-WAR DROP (cwarall dF -0.0011). Kernel arms DROP: the de951f8f group reads ENVIRONMENT in each single arm. Traversal improves in mc1trav / ordtrav / orderall (-0.0206 / -0.0242 / -0.0267, gains in the 3-5 job shapes) and gets WORSE under cwarall (+0.0190).
+
+ARCHITECT PLANNING NOTE 2026-12-04T03:48:20Z on EXP3083 (planning reading, labelled; the registered verdicts C-ORDER DROP and C-WAR DROP stand, both remain default-off diagnostic switches, ACTUAL unchanged):
+- The traversal ordering gain is real but small: ordtrav 5-shape sum -0.0242, only in the 3-5 job shapes, about half the BEFORE prediction. Serial load rounds are not the main traversal owner.
+- The C-WAR line is closed.
+- The de951f8f group instrument (r 0.0143, ENVIRONMENT in every arm) is a kit instrument defect, to be fixed before the next kit.
+- Next kits: C-ROW (package not built yet), then the constant-promotion determinism fix.
+- The Defender step that pulled 1.463.593.0 before the series is the intended behaviour; keep it.
