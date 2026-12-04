@@ -2933,3 +2933,191 @@ Tests: `tests/test_discard_masked.py` - the rule's text (guard, table built from
 blocks), off = default compile, on changes nothing but bits on all 82. NOT written: the compiler-level
 then/else case from the order (the pass has no host harness of its own); the rule is checked on its source
 and on whole kernels. With the projection suites: 19 tests OK, 1 skipped.
+
+## 61. Value 2, the directed hardware test, the middle rule (2026-12-04, code 21:36Z, text during EXP3094, file reads only)
+
+### 61.1 Value 2 = the naive rule, diagnostic builds only (written)
+Branch `claude/gpu-gap-discard`, commit 223868159675ff9f1df455e77d707eca67ef020e on top of 4e4a6e5bf; patch
+`patches/DISCARDMASKED-v2-on-63c93bcff.patch` (replaces the first patch; both commits in it).
+- `APPLE_AGX_DISCARD_MASKED=2` exactly: every last use on the control flow graph gets discard, masked or not.
+- The value exists only inside `#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD`, the define the build script sets
+  for the shader-replace diagnostic class and the standing recipe never sets (the line's absence check covers
+  that define). In any other build "2" is an unknown value = off.
+- CHANGE after the line's answer (text edits during EXP3094, NOT compiled, NOT tested, NOT committed): the
+  guard becomes a define of its own, `APPLE_AGX_DIAG_DISCARD_NAIVE`, set by the closure script from
+  `AppleAgxDiagDiscardNaive=true`, and value 2 prints one marker line, "measure-d3d12-discard-naive 1", once,
+  when it is selected. Reason given by the line: under the replace define every replace package would carry
+  the naive rule and the absence check could not tell the two classes apart. The line adds an absence-check
+  feature on that marker. Commit 223868159 and the v2 patch carry the OLD guard and are not to be used.
+- DONE at the gap of 22:36Z (M): commit 7a7add23bce528b3cbed2bef1bfc1f5214386be3 on `claude/gpu-gap-discard`;
+  patch `patches/DISCARDMASKED-v3-on-63c93bcff.patch` (all three commits; the v2 patch file is removed), sweep
+  data `patches/DISCARDMASKED-v3-sweep.json`. Tests 12 OK. Two fixtures of that commit, one built with the
+  define and one without, 82 kernels each:
+  - switch unset: byte-identical to the base commit in both builds, 82 of 82;
+  - value 2 in the build WITHOUT the define: byte-identical to off, no marker line, 82 of 82; the marker
+    string is not in that binary (0 occurrences) and is in the guarded one (1);
+  - value 1: same binary output in both builds, 82 of 82; discard bits only, 82 of 82; 7648 marks = 21.2 per 100;
+  - value 2 in the guarded build: 78 kernels change; discard bits only in 82 of 82 (instruction count, code
+    bytes, threads, half-registers, cache marks, listings with marks stripped all equal); 24,088 marks of
+    36,065 instructions = 66.8 per 100; the marker line printed in 82 of 82 runs and in no other run.
+- Still to write, with the diagnostic package (the line's request): value 2 reported through the receipt path
+  into the user-driver log per compiled shader, since a driver inside GravityMark has no visible stderr.
+- Host path for the probe shaders, proven on an existing builder-compiled compute shader (M): the fixture
+  reads the DXIL program part, which is what the driver's captures hold; a small extractor takes it out of the
+  compiler's container file; the guarded fixture then gives the value-1 and value-2 listings (root-view masks
+  as arguments). So the listing gate of 61.2 is one command per shader once the builder's bytes exist. They did
+  not exist during this gap; the gate is NOT passed.
+- Value 1 is unchanged: same table, same rule. The parked table is built only for value 1.
+- Tests: the source test now also pins that the value-2 line sits inside the guard and occurs once; the
+  projection suites with it: 12 tests OK.
+- NOT done: the 82 sweep of the COMMITTED value 2. It needs a fixture compiled with the define; the stop time
+  came first. The scratch build of the same one-line rule (sec 60) gave 78 kernels changed, 82 of 82 discard
+  bits only, 66.8 per 100. To repeat on the commit at the next gap, one fixture build and one sweep.
+
+### 61.2 The directed hardware test (design; the listing gate is NOT passed yet)
+What must be on the chip at one moment: threads of one group parked with a value w in register R that exists
+only for them, while the other threads of the group execute an instruction that reads R as a last use with the
+discard mark, R holding their own temporary.
+
+When our allocator produces that (I, from how it works): it never shares a register between two values that
+are live together ON THE GRAPH. A value needed after the join by everybody is live inside the if-body, so it
+is never shared there. The sharing case is a value that is dead on the graph inside the body but alive for
+the parked threads: defined before the `if`, read ONLY in the else part. In the then part it is dead on the
+graph, its register is free, and the then part's temporaries take it. The loop case is the same thing in time:
+a thread that executes `continue` holds its new loop value in the loop variable's register for the next trip,
+while for the threads that run the rest of the body the incoming loop value is dead (they overwrite it without
+reading it), so the rest of the body may reuse that register.
+
+Three things the compilers will do to a naive shader, and the counter for each:
+- flatten a small `if` into selects (both the HLSL compiler and ours) -> a buffer store inside EACH branch
+  (stores are not flattened) and `[branch]`;
+- sink the definition of w into the else part, its only user (our compiler moves pure computations to their
+  use) -> w is the result of a small loop whose trip count is a run-time constant; a loop result cannot be
+  sunk. Second variant: w is loaded from a writable buffer before the `if`;
+- fold everything -> every constant comes from root constants.
+
+```hlsl
+// DISCARD-IF. Group of 64, threads alternate. Root constants K0 = 3, K1, K2 arbitrary odd numbers.
+cbuffer C : register(b0) { uint K0, K1, K2; };
+RWStructuredBuffer<uint> O : register(u0);        // 2 words per thread
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    uint w = K1 + i;
+    for (uint j = 0; j < K0; j++)                 // w cannot be sunk below the branch
+        w = w * 5u + (i ^ j);
+    [branch] if ((i & 1u) != 0u) {                // odd threads run this; even threads are parked with w
+        uint t = (i ^ K2) * 0x9E3779B1u;          // temporaries: defined, used, last use in here
+        uint u = (t >> 7) + (t << 3);
+        uint v = (u ^ K1) * 0x85EBCA6Bu;
+        O[2u * i] = v ^ (u >> 11);
+    } else {
+        O[2u * i] = w * 3u + 1u;                  // the parked threads read w after the then part
+    }
+    O[2u * i + 1u] = i ^ K2;                      // every thread: proves the group ran to the end
+}
+```
+Expected, per thread: word 1 = i ^ K2 for all. Word 0, odd i: the three-line hash. Word 0, even i:
+w*3+1 with w from the loop. The host program computes the same C expressions and compares all 2 * N words.
+A failure of explanation (1) shows as wrong word 0 on EVEN threads only, odd threads correct.
+Control variant DISCARD-IF-C: the same shader with the roles exchanged (w read only in the THEN part, the
+temporaries in the else part). The then part is laid out first, so w's use is over before the temporaries
+exist: correct under every explanation. It separates "discard under masking is broken" from "the test is
+broken".
+
+```hlsl
+// DISCARD-LOOP. K0 = 8 trips; bit j of the thread index decides who continues in trip j.
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    uint x = i * 7u + K1, acc = 0u;
+    for (uint j = 0; j < K0; j++) {
+        [branch] if (((i >> j) & 1u) != 0u) {
+            x = x * 5u + j;                       // new x: needed in a later trip, by these threads only
+            O[16u * i + j] = x;
+            continue;                             // parked for the rest of the body
+        }
+        uint t = (acc ^ (j * K2)) * 0x9E3779B1u;  // rest of the body: x is not read here
+        t = (t >> 5) ^ (t << 9);
+        acc += t;
+        O[16u * i + j] = t;
+        x = acc ^ j;                              // the old x is overwritten without being read
+    }
+    O[16u * i + 8u] = x;  O[16u * i + 9u] = acc;
+}
+```
+Expected: the host runs the same loop per thread. Thread 0 never continues, thread 255 always does, the others
+mix; with 64 threads per group and two groups dispatched (i = 0..127) every trip has both kinds in one group.
+A failure shows as a wrong x chain in threads that continued in trip j and read x in trip j+1.
+
+THE GATE IS THE LISTING, and I cannot pass it on this machine: there is no HLSL compiler on the host, and the
+offline compile fixture takes the shader bytes the driver sees. Needed once from the builder: the three
+shaders compiled by the same tool the probe's precompiled DXIL steps use (the C44A family, embedded headers),
+the bytes dropped under `.local`. Precompiled bytes rather than a run-time compile, so that the fixture and the
+guest compile identical input. Then, per shader, at a gap:
+1. listings at value 1 and value 2. They must be the same instruction stream; the differing operands are
+   exactly the discards the safe rule refuses.
+2. PASS condition for the gate, three listing lines to be recorded as the proof: (a) the instruction before the
+   branch (or in the continue block) that writes R with w; (b) inside the then part (or the rest of the loop
+   body) an instruction that WRITES R and a later one that reads R with the discard mark at value 2 and without
+   it at value 1; (c) the instruction in the else part (or the next trip) that reads R, with no write of R
+   between (a) and (c) on the parked threads' path.
+3. if no register satisfies (a)-(c), change the shader and repeat: more temporaries in the body (pressure
+   toward the low registers), or w defined later. Levers known in advance: the count of temporaries, the
+   width of w (a 4-component w occupies four registers), the buffer-loaded variant of w.
+A weaker result is possible and must be said if it happens: the allocator may refuse to give the shape in a
+small shader. Then the fallback is a captured kernel of the corpus in which value 1 and value 2 differ at an
+operand satisfying (a)-(c) - found by the same listing comparison, no new shader - with the image / buffer
+check of that workload as the output check.
+
+Reading of the hardware result (fixed before data): all three shaders correct at value 2 -> explanation (1) or
+(3), the naive rule is safe for our allocator, the full rate is open. DISCARD-IF or DISCARD-LOOP wrong on the
+parked threads with the control correct -> explanation (2); then the middle rule below is the ceiling without
+an allocator change. Control wrong as well -> the test or value 2 itself is broken, no conclusion.
+A caveat that limits a PASS (I): the hazard needs w to sit in the register cache, not yet written back, when
+the discard executes. Nobody knows the cache's size or write-back policy. The shaders keep w's last write
+close to the branch for that reason, and the broad net stays necessary: a PASS of three shaders is evidence,
+not proof.
+
+The broad net at value 2 (R, the ledger and the probe source): the default suite step family that caught the
+first cross-block wait version in EXP2123 is C19A-D - cube-map sampling in a graphics pipeline, wrong colour
+channels in 388 of 4096 pixels - plus GravityMark itself (device removed after 30 s in that run). Those two
+are what found a masked-control-flow miscompile last time; the rest of the 119-step suite passed with the bug
+in. So: the full suite and one GravityMark HD run with the image check, both at value 2. Other steps with
+loops over per-thread data exist (a loop over materials in the binding-tier step, the clock-twin kernel); I
+have read only their header comments and do not claim they share registers.
+
+### 61.3 The middle rule (design text only)
+Statement. At the moment an instruction I in block B executes, every thread of the group that is NOT executing
+B is parked, and it will resume at the target T of a control-flow edge S -> T that it took when S executed.
+S was laid out before B (it already ran). T is either laid out after B (the thread skipped forward over B:
+else part, join, loop exit), or T is a loop header at or before S (a continue; the thread resumes when the
+running threads jump back). The parked thread reads R later only if R is in the live-in set of ITS T. So:
+
+    discard R at I, I in masked block B, is refused iff there is an edge S -> T with layout(S) < layout(B),
+    and ( layout(T) > layout(B)  or  T is a loop header with layout(T) <= layout(S) ), and R in live-in(T).
+
+Otherwise the last use gets discard. Unmasked blocks keep the upstream rule.
+Why it is sound without any hardware fact: it assumes the worst case of explanation (2) - a discard drops the
+parked threads' copy - and refuses exactly when some parked thread can still read R. It uses only the
+allocator's own graph liveness and layout positions; no kills are applied (the error of sec 57). The
+fall-through of the wait-pass lesson is covered: the threads of a then part that "run into" the else part are
+parked for the join, an edge that spans the else part.
+Why it marks more than value 1: value 1 refuses when R is live into ANY later block or ANY loop header.
+The middle rule drops two classes: (a) later blocks that no parked thread can be waiting for - all their
+incoming edges start at or after B, so whatever they read was written after I; (b) loop headers for which no
+jump back has been taken before B in layout - in a loop whose only back jump is the bottom one, the threads
+that reach the header next are the ones still running, and for them graph liveness already decides.
+Conservative on purpose: a back jump from before B counts even if B lies after that loop.
+Expected rate: NOT measured, and I will not put a number on it from reading. Bounds: at least value 1's
+(21.2 per 100 over the corpus, 5.7 to 18.1 on the five kernels), at most the naive rule's (66.8; 62.9 to 84.7).
+Where I expect it to land, as a prediction to check: high in straight masked code and if / else chains
+(class a is most of what value 1 refuses there), low inside loops that use `continue` or early exits before
+the block - which is the body of the traversal and of de951f8f. So the two heaviest kernels may gain least.
+Measurement, at a gap, before any code is kept: a scratch build of the rule as value 3 behind the same guard,
+the five kernels and the 82, three columns next to the table of sec 60.
+Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
+value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
+direction breaks).

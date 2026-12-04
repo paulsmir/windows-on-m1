@@ -1,5 +1,5 @@
 diff --git a/drivers/apple-agx/mesa/scripts/build-asahi-runtime-closure.py b/drivers/apple-agx/mesa/scripts/build-asahi-runtime-closure.py
-index 6947db8cf..c076871ab 100644
+index 6947db8cf..2f5ad2da1 100644
 --- a/drivers/apple-agx/mesa/scripts/build-asahi-runtime-closure.py
 +++ b/drivers/apple-agx/mesa/scripts/build-asahi-runtime-closure.py
 @@ -287,7 +287,7 @@ def prepare_latency_schedule(units, include):
@@ -11,11 +11,24 @@ index 6947db8cf..c076871ab 100644
          if names.get(name) != include / name:
              raise RuntimeError('RC96 latency schedule: ' + name + ' is not compiled beside the projected header')
      hashes = module.project_directory(include)
+@@ -539,6 +539,12 @@ def main():
+         if os.environ.get('AppleAgxDiagShaderReplace') == 'true':
+             c_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
+             cpp_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
++        # DISCARD-MASKED value 2 (the naive discard rule): diagnostic builds
++        # only, never set by the standing recipe (tools/agx_diag_absent.py,
++        # marker "measure-d3d12-discard-naive")
++        if os.environ.get('AppleAgxDiagDiscardNaive') == 'true':
++            c_flags.append('/DAPPLE_AGX_DIAG_DISCARD_NAIVE=1')
++            cpp_flags.append('/DAPPLE_AGX_DIAG_DISCARD_NAIVE=1')
+         toolchain = Path(r'C:\VS2022Community\VC\Tools\MSVC\14.44.35207')
+         sdk = Path(r'C:\Program Files (x86)\Windows Kits\10')
+         env = os.environ.copy()
 diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
-index d15096078..ff90c2740 100644
+index d15096078..23b89399e 100644
 --- a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
 +++ b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
-@@ -3428,6 +3428,115 @@ def project_promote_constants(text):
+@@ -3428,6 +3428,120 @@ def project_promote_constants(text):
      return once(text, PROMOTE_ORDER_ANCHOR, PROMOTE_ORDER)
  
  
@@ -30,8 +43,9 @@ index d15096078..ff90c2740 100644
 +# set. So: discard only if the register is in the live-in set of no block laid out after this one and of no loop
 +# header. (No kills are applied along the way: a write in a later block does not run for a thread parked across it.)
 +# Blocks without masking keep the upstream rule byte for byte; the cache hint is untouched.
-+# Value 2, DIAGNOSTIC BUILDS ONLY (compiled in only with APPLE_AGX_D3D12_SHADER_REPLACE_BUILD, the diagnostic class
-+# of the shader-replace packages; in every other build "2" is an unknown value = off): the NAIVE rule, every last
++# Value 2, DIAGNOSTIC BUILDS ONLY (compiled in only with APPLE_AGX_DIAG_DISCARD_NAIVE, set by the closure script
++# from AppleAgxDiagDiscardNaive=true; it prints the marker "measure-d3d12-discard-naive" that the absence check
++# looks for; in every other build "2" is an unknown value = off): the NAIVE rule, every last
 +# use on the control flow graph gets discard, masked or not. That is the rate Apple's code shows (67 per 100 here
 +# against 59 at Apple, 21 for value 1). It is NOT known to be safe with our allocator, which lets a value share a
 +# register with one a parked thread still needs; it exists to settle that on hardware and must never be a default.
@@ -52,9 +66,13 @@ index d15096078..ff90c2740 100644
 +   if (mode < 0) {
 +      const char *env = getenv("APPLE_AGX_DISCARD_MASKED");
 +      mode = env && env[0] == '1' && !env[1] ? 1 : 0;
-+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
-+      if (env && env[0] == '2' && !env[1])
++#ifdef APPLE_AGX_DIAG_DISCARD_NAIVE
++      if (env && env[0] == '2' && !env[1]) {
 +         mode = 2;
++         /* the marker of this diagnostic class; nothing else emits it */
++         fputs("measure-d3d12-discard-naive 1", stderr);
++         fputc(10, stderr);
++      }
 +#endif
 +   }
 +   return (unsigned)mode;
@@ -131,7 +149,7 @@ index d15096078..ff90c2740 100644
  FILES = {
      'src/asahi/compiler/agx_compiler.h': project_compiler_h,
      'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
-@@ -3435,6 +3544,7 @@ FILES = {
+@@ -3435,6 +3549,7 @@ FILES = {
      'src/asahi/compiler/agx_register_allocate.c': project_ra,
      'src/asahi/compiler/agx_insert_waits.c': project_waits,
      'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
@@ -160,10 +178,10 @@ index 4f076f2ec..bfd4358e9 100644
              self.assertIn('agx_win32_compile_function', (include / 'agx_compile.c').read_text())
 diff --git a/tests/test_discard_masked.py b/tests/test_discard_masked.py
 new file mode 100644
-index 000000000..30acc9b45
+index 000000000..99e9e70fd
 --- /dev/null
 +++ b/tests/test_discard_masked.py
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,106 @@
 +"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 +DISCARD-MASKED (gap review 2026-12-04; APPLE_AGX_DISCARD_MASKED=1 exactly, default OFF;
 +mesa/scripts/native-asahi-latency-schedule.py, projection of agx_opt_register_cache.c):
@@ -204,8 +222,11 @@ index 000000000..30acc9b45
 +        head = module.DISCARD_HEAD
 +        self.assertIn("mode = env && env[0] == '1' && !env[1] ? 1 : 0;", head)
 +        # value 2, the naive rule, exists only inside the diagnostic build guard
-+        guard = head[head.index('#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD'):]
++        guard = head[head.index('#ifdef APPLE_AGX_DIAG_DISCARD_NAIVE'):]
 +        guard = guard[:guard.index('#endif')]
++        self.assertNotIn('APPLE_AGX_D3D12_SHADER_REPLACE_BUILD', head)
++        self.assertIn('fputs("measure-d3d12-discard-naive 1", stderr);', guard)
++        self.assertEqual(head.count('measure-d3d12-discard-naive 1'), 1)
 +        self.assertIn("if (env && env[0] == '2' && !env[1])", guard)
 +        self.assertIn('mode = 2;', guard)
 +        self.assertEqual(head.count('mode = 2;'), 1)
