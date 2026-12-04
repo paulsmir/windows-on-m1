@@ -315,6 +315,40 @@ HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *C
                               const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],
                               const AGX_D3D12_SAMPLER Samplers[AGX_D3D12_SAMPLER_SLOTS], unsigned X, unsigned Y,
                               unsigned Z, const AGX_D3D12_INDIRECT *Indirect);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* K48 transplant (diagnostic builds only; agx_win32_shader_replace.h, agx_d3d12_k48_gate.h). Gate mode
+ * (APPLE_AGX_D3D12_K48_GATE=<nth>:<dir>): the dispatch index of the gate for the shader whose tag (low 32 bits
+ * of the token hash) APPLE_AGX_D3D12_SHADER_REPLACE names, 0 otherwise; Dir receives <dir>. Force: compiles on
+ * this thread take the replacement (the shadow pipeline). K48Gate runs ours and the shadow on the same inputs
+ * (see the gate header); K48GatePoll writes the gate file once its buffers are free. */
+unsigned AgxD3d12OwnerShaderReplaceGate(unsigned Tag, char *Dir, unsigned DirBytes);
+void AgxD3d12OwnerShaderReplaceForce(int On);
+/* Position mode (APPLE_AGX_D3D12_SHADER_REPLACE_POS=<p>/<period>, agx_win32_shader_replace.h): p + 1 for the shader
+ * the replace names, 0 otherwise; Period receives the period. The DDI binds the shadow pipeline at that position. */
+unsigned AgxD3d12OwnerShaderReplacePos(unsigned Tag, unsigned *Period);
+HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *Ours, const AGX_D3D12_COMPUTE *Shadow,
+                             const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS],
+                             const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],
+                             const AGX_D3D12_SAMPLER Samplers[AGX_D3D12_SAMPLER_SLOTS], unsigned X, unsigned Y,
+                             unsigned Z, const AGX_D3D12_INDIRECT *Indirect, const char *Dir, unsigned Tag,
+                             unsigned Nth);
+void AgxD3d12OwnerK48GatePoll(AGX_D3D12_OWNER *Owner);
+/* Traversal transplant diagnostics (agx_d3d12_trav_observe.h). LaunchDumpTag: the tag of
+ * APPLE_AGX_D3D12_LAUNCH_DUMP=<hex> (0 = off). LaunchDump writes measure-d3d12-launch {tag, pso, seq, x, y, z,
+ * readable, cb0..cb5, guard bytes of UAV 5 and 6} for one dispatch. SplitAfterTag: APPLE_AGX_D3D12_SPLIT_AFTER=<hex>
+ * ends the batch right after each dispatch of that tag. TravObserve (APPLE_AGX_D3D12_TRAV_OBSERVE=1): phase 0 before
+ * the dispatch's split, phase 1 after the split that follows it, copies the flags, record counter and leaf counter
+ * words into a readback ring; completed entries become measure-d3d12-trav-observe {seq, flags, records, leaves before,
+ * flags, records, leaves after}. */
+unsigned AgxD3d12OwnerLaunchDumpTag(void);
+unsigned AgxD3d12OwnerSplitAfterTag(void);
+unsigned AgxD3d12OwnerTravObserveEnabled(void);
+void AgxD3d12OwnerLaunchDump(AGX_D3D12_OWNER *Owner, unsigned Tag, unsigned Pso, unsigned Seq, unsigned X, unsigned Y,
+                             unsigned Z, const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS],
+                             const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS]);
+void AgxD3d12OwnerTravObserve(AGX_D3D12_OWNER *Owner, unsigned Phase, unsigned Seq,
+                              const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS]);
+#endif
 /* C6a (investigation/analysis/D3D12-C6-graphics.md): textures. Bytes of
  * one texel block of a DXGI format the owner can create (uncompressed,
  * 1x1 blocks), 0 otherwise. */
