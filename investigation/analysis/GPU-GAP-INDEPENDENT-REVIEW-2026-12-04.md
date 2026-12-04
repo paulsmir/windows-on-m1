@@ -2049,3 +2049,35 @@ Apple's store cases, linear scan over the 201 kernels (CA for the sites, "pendin
   exists for a device store.
 Rule on Apple: a device store never causes a wait - not at a block end, a barrier, a later load of the same
 buffer, the ninth store, or the end of the kernel.
+
+## 47. STORE-NOWAIT written: Apple's form only (2026-12-04 20:09Z)
+
+Branch `claude/gpu-gap-storenowait`, commit 5ddb85d8db0891b28384d9bcbabd9dccfbfa1b71, on the GPU line's c27577ede. Patch and sweep:
+`patches/STORENOWAIT-on-c27577ede.patch`, `patches/STORENOWAIT-sweep-c27577ede.json`.
+
+Switch: `APPLE_AGX_STORE_NOWAIT=2` exactly, default off, the stock wait pass only. A device store is not
+counted as pending, so it causes no wait of its own (no block-end drain, no overflow wait, no barrier wait for
+it). The slot choice stays the stock one - a slot holding stores stays taken until its next wait. Loads,
+atomics, texture, stack and image operations are untouched.
+
+Offline result over the 82 compute kernels (M, fixture):
+- unset, and the values 0 / 1 / 3 / 22 / on: byte-identical to c27577ede, 82 of 82;
+- on: 67 kernels change, none gains an instruction, a half-register or a spill or loses a thread; every
+  removed instruction is a wait: waits 1606 -> 1295, instructions 35767 -> 35456; waits whose only pending
+  operation is a store 309 -> 4 (linear scan; the 4 left belong to operations the scan does not track);
+- C0 loop kernels: 97efffb3 777 -> 774, b1db88bf 780 -> 777, traversal 1118 -> 1115, store waits 3 -> 0 each;
+  de951f8f 1187 -> 1184;
+- most stores pending on one slot between two waits, listing order: 23 (Apple's own maximum: 26).
+Test `tests/test_store_nowait.py` (3 tests: off is the default compile; the loop kernels lose exactly their
+three store waits and nothing else; the 82-kernel set against `tests/data/store_nowait_fnv.json`). Run together
+with the existing single-slot, cross-block, VEC and C-ROW suites: 19 tests, OK.
+
+Value 1 (a form that keeps the 8-pending bound for stores) is NOT in the patch. Two block-local attempts - a
+count carried across blocks with no wait credited, and a drain once per loop iteration - made 8 to 9 kernels
+worse and removed fewer waits (1606 -> about 1470). A sound bound needs cross-block dataflow, which is what the
+existing cross-block opt-in already is. So the bounded arm of an experiment is that opt-in, not a new value.
+
+Standing of this candidate: a subset of the cross-block opt-in, whose one old measurement was neutral (sec 46).
+I do not expect a visible gain. It is worth a hardware arm only together with a fresh measurement of that
+opt-in on the current stack. Not done: full host suite, fragment shaders, CHANGES row, any hardware run. The
+hardware fact it rests on (a store needs no wait, more than 8 may be pending) is Apple's code, not our bench.
