@@ -96396,3 +96396,75 @@ EXP3091 HARDWARE ACTUAL 2026-12-04T19:10Z (KIT-CPULOAD-a31c66ccc, standing 30.0.
 - WU under the policy: a Defender definition was installed by WU mid-kit despite NoAutoUpdate=1: WU event 41 "Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.463.604.0)" at 18:44:29Z; DEFWATCH 18:45:34Z sig=1.463.604.0 (was 1.463.602.0 at 18:35:22Z). It landed between a2 (ended 18:44:32Z) and l2 (load started 18:45:23Z); l2 is the arm with the low p6 (G1u_64M p6=91.6). Also a Store OfficeHub attempt at 18:34:38-53Z (event 31 0x80073cfe) during a1. This kit has no per-arm DEFJUDGE. So NoAutoUpdate=1 does not stop definition installs (answers the open WU-policy point).
 - Health: END_READBACK PASS bound=30.0.3040.0 guard=ACCEPT; "HOSTSUITES_SAMPLES 164 nonnone=0"; DISK_END OK; V857GATE OK; CHAIN3091_END rc=0. Guest up, 3040 bound.
 - Verdict: inconclusive (both kit verdicts INVALID). Standing unchanged.
+
+EXP3092 HARDWARE BEFORE 2026-12-04T19:38:41Z:
+KIT-BAR-a31c66ccc BEFORE (from KIT-STHR-a31c66ccc; architect ruling 2026-12-04 after the reviewer's RE of Apple's G13 user driver):
+Apple's compute barrier word between consecutive application dispatches, env only, on the STANDING build. One boot, NO package
+change: the standing 30.0.3040.0 stays bound (source a31c66ccc5808520430bb3ad91fa5624039ccc33, package SHA256SUMS
+5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374, the STHR no-stage boot). The barrier switch, its bits override,
+the job receipt and the shader-dump words are present in the 3040 Arm64 UMD (selftest SWITCH_STRINGS).
+
+ATOMIC CONTRACT: one variable, bits 0..19 of the CDM barrier word written between two consecutive APPLICATION dispatches of one CDM
+stream: 0x600fffff (Asahi / ours, off) -> 0x60001560 (b: APPLE_AGX_D3D12_LEAN_CDM_BARRIER=1 + APPLE_AGX_D3D12_LEAN_CDM_BITS=0x1560).
+Driver launches (precompiled libagx kernels incl. the indirect expansion stream, compute blits) keep 0x600fffff on both sides, and
+every stream end keeps it (agx_win32_cdm_barrier.h, R). APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1 (receipt only) is set in EVERY arm.
+HYPOTHESIS (H-BAR, labelled): the full flush word after every dispatch (bits 0-19, incl. the USC cache invalidate) costs GPU time
+on GravityMark's ~170 application dispatches per frame that Apple's word (bits 5, 6, 8, 10, 12) does not.
+WHY THIS HYPOTHESIS:
+1. RE (reviewer, Apple's AGXMetal13_3, notes F1 and 07a930324; R in assembly unless marked I): a serial compute encoder emits one
+   barrier after EVERY dispatch, 0x60000160 or 0x60001560 (the latter when the earlier kernel's slot mask touches the
+   texture-path mask, I: texture / image use); 0x600fffff occurs nowhere in Apple's driver; bit 3 is never set in a compute
+   barrier; nothing writes bits 0, 9, 11, 13, 16-19 (immediates searched).
+2. Ours (R): Asahi's agx_cdm_barrier sets bits 0..19 after every launch "to be safe" ("Until we know what bits mean what
+   exactly", libagx_dgc.h); EXP3086 p1 (3040): 232.1 full barriers per present (measure-d3d12-cdm-barriers, mode 0).
+3. EXP2036 (10-28, old stack, word 0x60000168, mode 1): "neutral", one run per arm with "within thermal noise" differences of
+   2-6 % - no paired off arms, no CI; it did not test Apple's word and could not resolve a 0.05 ms effect.
+COVERAGE (labelled): mode 1 makes lean every barrier between two consecutive application dispatches; per frame (EXP2862 A1): 173
+  application dispatches, 77 indirect, 63 driver launches -> at most ~169 app pairs, at least ~43 (each driver launch breaks up to
+  two); EXP2036 (old stack) 154 lean / 83 full per submit. MEASURED here: lean and full per present from the b arms' receipt
+  (BAR_BARGATE line), reported in the ACTUAL.
+CORRECTNESS (pre-registered): TOOL_SUITE e2459 119 / 0 UNDER THE b ENV (step suiteb, before the GM arms; the suite carries compute
+  image compares) - else stop; per arm: DISPLAYED / no reset, TDR 4101, BUGCHECK, device-removed line or WER; compile receipts =
+  the 3040 reference (ref/exp3086-p1-receipts.json sha256 d514207c0a7e032f4ed7796c48519025794dcc47febf019e291565b7e24bcaa0, 180 / 180:
+  the word changes no compile); the counted-path / fold invariants; the barrier receipt: b arms mode 1, lean word 0x60001560 and
+  lean > 0; off arms mode 0, lean 0. Any FAIL stops the kit.
+ARMS (one boot, after the standing perf gate; PERF arms with cold gate; no SPLIT_TAGS): off1 | b1 | off2 | b2 | off3.
+READING RULE (registered; bar_summary.py read = the STHR reader with b arms)
+  - KEEP RULE: jobsplit3 v3 compute_exact_ms_per_frame, d = mean(b1, b2) - mean(off1, off2, off3); KEEP when -d >= max(0.05, 2 x off
+    spread) AND the paired block-bootstrap CI hi < 0 AND no group WORSE (C0 / C2 / C4 / C6 exact, R1 / R3 / R5 / R7 spans; WORSE =
+    arm - mean(off) >= max(0.01, 2 x that group's off spread)) AND the fold placement 2/1/4 and counts hold in every arm.
+  - Readings (architect, fixed before data): KEEP -> the standing default through a package with the _IMG split (APPLE_AGX_D3D12_
+    LEAN_CDM_BITS after a buffer-only writer = 0x160, _BITS_IMG after a writer that touched a texture or image = 0x1560) and a
+    promotion; sub-threshold -> the cost is in bits 5/6/8/10/12 themselves or in the launch, and the next and LAST barrier arm is
+    0x160 on buffer-only pairs in the _IMG package; any reset / corruption -> stop, record, line closed until the reviewer reads
+    what Apple relies on.
+  - BELOW THE LINE: a sub-threshold gain is DROP as a measured lever, not reinterpreted afterwards as a KEEP of this kit.
+  - INFORMATION: b1 vs b2; BAR_GROUP_DF per compute group; lean / full per present; Kernel-group numbers are absolute here (no
+    split replay); from split arms they are relative only (EXP3085: split replay costs C0 +0.12 ms exact and ~1.2 ms other).
+PREDICTION (registered, inferred): if the cost is the drain of the full flush, mostly in C0 (128 dispatches, many tiny) and C2 (38):
+  compute exact -0.05 .. -0.30 ms/frame (the GPU-COLD-3 per-launch bound <= ~5 us x ~170 pairs is the ceiling, 0.85 ms); if the
+  cost is the launch itself, ~0.
+TAGGED LAST STEP (architect, diagnostic item 6): after the verdict line, ONE unmeasured GM PERF run tagged dump with
+  APPLE_AGX_D3D12_SHADER_DUMP_DIR=C:\Users\pavel\gmdump + SHADER_DUMP_ALL=1 + SHADER_DUMP_NIR=1 (env only; refused in every other
+  run); the dump dir is zipped on the guest, fetched hash-verified, the guest copies deleted; read by no verdict (DUMP_RUN=0 skips).
+EXPECTED: suite under b 119 / 0; every gate PASS; FAILURE CRITERIA: any correctness or standing gate FAIL, reset / TDR / WER /
+  bugcheck, image corruption.
+STOPS / RECOVERY: as the kit family; nothing is staged or removed; the bound 3040 is read back at the end (END_READBACK); the barrier
+  words exist only in the arm processes' environment (no device switch, nothing persists).
+BENCH TIME (I, EXP3089 / STHR as the measure): launch ~2 min, validity / qgate / settle / suite / suite-under-b ~3 min (qgate up to
+  15), perf gate ~7 min, five arms ~21 min, dump run ~4 min, end ~1 min: ~38 min.
+DISK: 8 GM UMD logs ~2.3 GB peak on the host before the lossless gzip; the dump zip ~10-50 MB.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+Run: CAND_DIR=<experiments>/AGX-CROWS-a31c66ccc-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-bar;
+  final line evidence/gate/bar-summary.txt "BAR_VERDICT LEAN_BARRIER_0x1560 dF ... -> KEEP|DROP (...)".
+
+BENCH ADDENDUM (KIT-BAR, before the run, 2026-12-04):
+- Kit KIT-BAR-a31c66ccc: SHA256SUMS e14d2560 (55 entries, shasum -c bad 0; verified by the architect 17:01Z and the bench 17:02:05Z), BEFORE-BAR 584a75ec, BASE.env 30.0.3040.0 / 23e826a5 / 170a91b4. CAND_DIR = the bound standing 3040 package AGX-CROWS-a31c66ccc-signed (SHA256SUMS 5e61c0b0). Nothing staged.
+- Selftest on a hash-verified writable copy (sealed dir read-only): "SELFTEST_PASS" 17:03:31Z, shasum -c bad 0 before and after.
+- Run: same live guest as EXP3091 (3040 bound): CAND_DIR=<standing 3040 package> k48-boot.sh 3092 3091 EXP3091-cpuload <this body>; evidence EXP3092-bar. This kit changes what the GPU is told between compute dispatches (b = LEAN_CDM_BARRIER=1 + LEAN_CDM_BITS=0x1560); the bench watches the first b arm live (first-run gate). On a GPU reset / TDR / timeout / device-removed / image mismatch the kit stops by its own rule; the bench reads the KMD receipts before any devnode removal; rollback = reboot of the standing profile (no package to remove).
+- Shader dump run at the end (tagged dump): guest C: free space checked before the launch; the dump dir is fetched and deleted per the kit.
+- Chain from chain-template-v3 (9ccf7e46): WUSTATE gate (NoAutoUpdate=1), quiet loop, hostsuites7 three NONE + MoUsoCoreWorker=0; signature step per the line at SIGAT (SIGUPD_SKIP=1 when definitions are unchanged since 15:30:14Z), recorded in the ACTUAL.
+- Gates and watchers: lastknown_fresh3 vs EXP3091-cpuload (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, hostsuitewatch7. chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3092.sh sha256 476272385381d30d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c531bb99f.
