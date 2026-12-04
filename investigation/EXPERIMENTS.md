@@ -96179,3 +96179,8 @@ WU AUTOMATIC UPDATES OFF 2026-12-04T14:45:08Z (owner decision, not an experiment
 - Script w2-wuauto-off.ps1 443480ed (wuoff-step.sh 6ceec90b), run in the gap after EXP3089 on the live guest: "WUOFF_BEFORE key=ABSENT", "WUOFF_AFTER key=PRESENT NoAutoUpdate=1", "WUOFF_DONE". Value: HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU NoAutoUpdate=1. Nothing else changed. Restore: w2-wuauto-restore.ps1 67117ac6, only on Pavel's word.
 - Proof step under the policy: "SIGUPD_BEFORE av=1.463.601.0", "Signature update finished. No updates needed", "SIGUPD_DONE rc=0" (14:45:22Z). The manual path runs; a download under the policy is not yet observed (no newer release at that time).
 - From now on chains use chain-template-v2 (c3d41956, WUSTATE HOLD).
+
+EXP3089 ARCHITECT NOTE 2026-12-04T15:00Z:
+- Accepted: PO1 = KEEP (non-inferiority). f1d41404 (uncovered, extra-41 list; instrs/threads/GPRs equal, code +2) acceptable; the "exactly 2" wording covered only the offline capture.
+- Standing-build promotion reference = the EXP3089 fix-arm receipts (180), hash-pinned read-only in evidence/gate/PO1-FIX-RECEIPTS.sha256 (5e7f7786): fix-receipts.json e4ac8283, fix-receipts.txt 3e125a48, gm3089fix1-umd.log aedb397e, gm3089fix2-umd.log de78bad6. Never compress or prune these.
+- Open (WU policy): a definition download refused/absent under NoAutoUpdate=1 is not yet observed; note the first series where the WUSTATE gate shows the policy holding across a 2-3 h window.
