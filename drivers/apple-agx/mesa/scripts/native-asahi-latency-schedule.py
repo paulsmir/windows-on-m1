@@ -3439,8 +3439,9 @@ def project_promote_constants(text):
 # set. So: discard only if the register is in the live-in set of no block laid out after this one and of no loop
 # header. (No kills are applied along the way: a write in a later block does not run for a thread parked across it.)
 # Blocks without masking keep the upstream rule byte for byte; the cache hint is untouched.
-# Value 2, DIAGNOSTIC BUILDS ONLY (compiled in only with APPLE_AGX_D3D12_SHADER_REPLACE_BUILD, the diagnostic class
-# of the shader-replace packages; in every other build "2" is an unknown value = off): the NAIVE rule, every last
+# Value 2, DIAGNOSTIC BUILDS ONLY (compiled in only with APPLE_AGX_DIAG_DISCARD_NAIVE, set by the closure script
+# from AppleAgxDiagDiscardNaive=true; it prints the marker "measure-d3d12-discard-naive" that the absence check
+# looks for; in every other build "2" is an unknown value = off): the NAIVE rule, every last
 # use on the control flow graph gets discard, masked or not. That is the rate Apple's code shows (67 per 100 here
 # against 59 at Apple, 21 for value 1). It is NOT known to be safe with our allocator, which lets a value share a
 # register with one a parked thread still needs; it exists to settle that on hardware and must never be a default.
@@ -3461,9 +3462,13 @@ agx_win32_discard_masked(void)
    if (mode < 0) {
       const char *env = getenv("APPLE_AGX_DISCARD_MASKED");
       mode = env && env[0] == '1' && !env[1] ? 1 : 0;
-#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
-      if (env && env[0] == '2' && !env[1])
+#ifdef APPLE_AGX_DIAG_DISCARD_NAIVE
+      if (env && env[0] == '2' && !env[1]) {
          mode = 2;
+         /* the marker of this diagnostic class; nothing else emits it */
+         fputs("measure-d3d12-discard-naive 1", stderr);
+         fputc(10, stderr);
+      }
 #endif
    }
    return (unsigned)mode;

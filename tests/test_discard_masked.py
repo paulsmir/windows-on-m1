@@ -38,8 +38,11 @@ class DiscardMaskedRule(unittest.TestCase):
         head = module.DISCARD_HEAD
         self.assertIn("mode = env && env[0] == '1' && !env[1] ? 1 : 0;", head)
         # value 2, the naive rule, exists only inside the diagnostic build guard
-        guard = head[head.index('#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD'):]
+        guard = head[head.index('#ifdef APPLE_AGX_DIAG_DISCARD_NAIVE'):]
         guard = guard[:guard.index('#endif')]
+        self.assertNotIn('APPLE_AGX_D3D12_SHADER_REPLACE_BUILD', head)
+        self.assertIn('fputs("measure-d3d12-discard-naive 1", stderr);', guard)
+        self.assertEqual(head.count('measure-d3d12-discard-naive 1'), 1)
         self.assertIn("if (env && env[0] == '2' && !env[1])", guard)
         self.assertIn('mode = 2;', guard)
         self.assertEqual(head.count('mode = 2;'), 1)

@@ -539,6 +539,12 @@ def main():
         if os.environ.get('AppleAgxDiagShaderReplace') == 'true':
             c_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
             cpp_flags.append('/DAPPLE_AGX_D3D12_SHADER_REPLACE_BUILD=1')
+        # DISCARD-MASKED value 2 (the naive discard rule): diagnostic builds
+        # only, never set by the standing recipe (tools/agx_diag_absent.py,
+        # marker "measure-d3d12-discard-naive")
+        if os.environ.get('AppleAgxDiagDiscardNaive') == 'true':
+            c_flags.append('/DAPPLE_AGX_DIAG_DISCARD_NAIVE=1')
+            cpp_flags.append('/DAPPLE_AGX_DIAG_DISCARD_NAIVE=1')
         toolchain = Path(r'C:\VS2022Community\VC\Tools\MSVC\14.44.35207')
         sdk = Path(r'C:\Program Files (x86)\Windows Kits\10')
         env = os.environ.copy()
