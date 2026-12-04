@@ -96016,3 +96016,29 @@ BENCH ADDENDUM (KIT-CROWS promotion boot, before the run, 2026-12-04):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3086.sh sha256 118c8be0b4b00cef (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2c806c857.
+
+EXP3086 ACTUAL 2026-12-04T11:13:33Z (refs EXP3086 HARDWARE BEFORE; KIT-CROWS-a31c66ccc 50dc6cf2, standing build AGX-CROWS-a31c66ccc-signed 30.0.3040.0 5e61c0b0; chain3086.sh (genchain.py --boot promo-boot.sh); evidence .local/experiments/EXP3086-crows):
+- Kit selftest SELFTEST_PASS rc=0 at 09:55:54Z; seal re-check after it bad 0; chainlint PASS including check (8) (tool output). Armed 09:56:39Z from /tmp.
+- Defender step: "SIGUPD_AFTER av=1.463.599.0" (10:24:46Z; a new release before the series, constant through the run, DEFJUDGE 5/5 OK). Quiet loop try=1 busy=0. Samples at 10:44:19Z, 10:44:35Z and 10:44:50Z: HOSTSUITES7 NONE + MoUsoCoreWorker=0. "KIT_LAUNCH_ACTUAL (planned 104500)".
+- Start: problem 28 / DEVIATION path (kit after kit; known). Steps validity / qgate / settle / suite / perfgate / full / killswitch clean (resets 0, tdr 0, bugcheck 0).
+- Gates, verbatim:
+  - "BOUND_READBACK PASS version=30.0.3040.0 (want 30.0.3040.0) files=13/13 device=[DEVICE OK problem 0]"
+  - "CLEAN_END PASS"
+  - "CLEAN_END resets=0->0 tdr4101=0->0 bugcheck_lines=0->0 crashdumps=2->2"
+  - "DISPLAYED_GUARD DISPLAYED_VERDICT PASS | DISPLAYED_ARM p1 presents 4145 flips 4021 flips_per_present 97.0 % -> PASS (min 95.0 %) | perf_window_presents_per_s 47.77 vs ref 47.58 (+0.4 %) -> PASS (min 95 %) DISPLAYED_ARM p2 presents 4202 flips 4080 flips_per_pre"
+  - "FULL_POINT f1 VALID gm_fps=53.3 score=8907 (3022 proof scores 8782..8807) PASS fps=53.300 ref=52.600 floor=51.548 delta=+1.33% tolerance=-2.0%"
+  - "FULL_POINT f2 VALID gm_fps=53.3 score=8904 (3022 proof scores 8782..8807) PASS fps=53.300 ref=52.600 floor=51.548 delta=+1.33% tolerance=-2.0%"
+  - "GUARD_KEEP AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3040.0-matches-record"
+  - "KILLSWITCH ks PROMOTE_CHECK PASS receipts 180 measured_auto 180 equal 180"
+  - "PERF_FPS p1 PASS fps=56.593 ref=55.960 floor=54.841 delta=+1.13% tolerance=-2.0%"
+  - "PERF_FPS p2 PASS fps=56.611 ref=55.960 floor=54.841 delta=+1.16% tolerance=-2.0%"
+  - "PERF_GATE_GM PERF_GATE gravitymark_hd_perf PASS worst=47.772 baseline=47.007 delta=+1.63% tolerance=-2.0% source=Re-based 2026-11-12 on the three normal-path two-plane control boots EXP2366 (DP-1 04850c6ba) / EXP2367 / EXP2368 (NP-1 4e231cb19), m1n1 s2v3, Disa"
+  - "PROMOTE_GATE p1 PROMOTE_CHECK PASS receipts 180 measured_auto 180 equal 180"
+  - "PROMOTE_GATE p2 PROMOTE_CHECK PASS receipts 180 measured_auto 180 equal 180"
+  - "TOOL_SUITE PASS=119 FAIL=0 boot_age_s=187 | "
+- WER: "WER_CHECK killswitch crashdumps=2 (boot 2)" - constant at the boot count through every step (pre-existing dumps); CLEAN_END PASS.
+- Final verdict line (evidence/promo-verdict.txt), verbatim:
+  - "PROMO_VERDICT PASS gates=[PREBOOT=PASS BOUND=PASS SUITE=PASS PERF_GATE=PASS DISPLAYED=PASS PERF_FPS=PASS PROMOTE=PASS FULL=PASS KILLSWITCH=PASS CLEAN=PASS CS=NOT_RUN] end=PROMOTE_KEEP bound=30.0.3040.0 files=13/13 sha256sums=5e61c0b0067772a5d5659f4a0fbdaa9229614a88b5f17abe2e40334831ba0374 guard=ACCEPT"
+- End: PROMOTE_KEEP - 3040 stays bound on the guest (13/13 files match the package, device OK problem 0, guard ACCEPT on the live 3040 record check). DISK_END ssd=38054 OK; "HOSTSUITES_SAMPLES 188 nonnone=0"; "CHAIN3086_END rc=0" at 11:12:59Z; guest left up on 3040.
+- Bench check after the run (dry run on a copy, not the switch): standing-switch-pkg3040-v3.sh 2cba03b2 found the EXP3086 final line (PROMO_EVIDENCE on promo-verdict.txt, tool output) and wrote accepted 30.0.3040.0 / previous 30.0.3022.0 on the copy. Real STANDING.json unchanged (038ad26d).
+- Verdict (registered): PROMO_VERDICT PASS, all gates PASS, CS NOT_RUN. The STANDING.json switch to 3040 waits for the bench report and the architect's word (then standing-switch-pkg3040-v3.sh --live-guard, std proof boot, CHANGES row).
