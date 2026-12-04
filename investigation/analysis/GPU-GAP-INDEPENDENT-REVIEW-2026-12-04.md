@@ -2599,3 +2599,210 @@ avoided, only overlapped: at best the 0.31 s, less where the worker and the next
 lock (the recorded lock order has the paging worker taking the pool lock too).
 Failure path to design: a failed fence is seen at first use, not at creation, so the error must be raised
 there; destroying a buffer before its fence completed must wait for the fence first.
+
+## 55. LOAD-GROUP on hold; deferred fence wait, design and insertion points (2026-12-04, during EXP3093, file reads only)
+
+### 55.1 LOAD-GROUP is not new: CORRECTION to the "reachable, write it" reading of 54.1
+Found while reading the scheduler script for insertion points. Both forms exist as switches, and one has
+hardware verdicts (state file, entries of 2026-12-02 and 2026-12-04):
+- Form B (issue independent loads before the wait) is C-ORDER, opt-in. Fixture on record: traversal
+  independent-load rounds 12 -> 2, waits 54 -> 46 - the same 12 I counted. Hardware: KIT-CORDER traversal
+  -0.0242 ms per frame, CI [-0.0335, -0.0138], frame rule not met -> DROP; KIT-CROW, C-ORDER on the traversal
+  as an increment: -0.0257 ms, frame +0.0013. Recorded reading: serial load rounds are not the main traversal
+  owner (0.024 of the 0.3185 ms transplant gap).
+- Form A (speculative load across a guard) is SPEC1, with the soft-fault proof on record, behind a keep rule.
+- Also on record: 15 staggered waits cost 0.020 ms on the other kernel; traversal wait exposure excluded; and
+  the decision to stop testing individual compiler forms.
+So 54.1's mapping is correct as a description, but it describes ground already covered, and its price is
+known: about 0.025 ms per frame for the traversal. The sentence in my task that a round trip "has real time
+behind it" does not survive those measurements. I wrote no code. Proposed instead, one fixture command at the
+next gap: static round trips of the traversal loop and of de951f8f (outer, inner) under default, C-ORDER,
+SPEC1 and both, against Apple's 10 / 26 / 4 - to see whether anything of A / B is NOT covered by the two.
+LESSON for me: before calling a compiler form "reachable", read the switch list at the top of the scheduler
+script; it is the index of what was already built and measured.
+
+### 55.2 Deferred fence wait (user driver), design
+Where it lives (R): the bind and submit logic is a small host-testable module with callbacks,
+`mesa/winsys/agx_win32_gpuva.c` / `.h`. Today:
+- `AgxWin32GpuvaBind`: reserve the address, call Map; if Map returns a paging fence, call WaitPaging at once;
+  failure there makes the space terminal ("a pending page-table update has uncertain ownership").
+- `AgxWin32GpuvaSubmit`: check the references, MakeResident for the set, wait ITS paging fence, validate,
+  submit.
+- `AgxWin32GpuvaUnbind` / `UnbindAfter`: free the address (only with nothing in flight, or after a fence).
+- `AgxWin32GpuvaMapRange` (reserved textures): maps and waits; untouched by this change.
+
+Change, all inside that module plus one flag from the device:
+- `AGX_WIN32_GPUVA_SPACE` gains `DeferBindWait` (the switch), `PagingDone` (highest paging fence this space
+  has waited for) and two counters (`DeferredBinds`, `DeferredWaits`). `AGX_WIN32_GPUVA_BO` gains
+  `PagingFence` (the fence of its page-table build; stays set, it is compared against `PagingDone`).
+  Paging fences of one paging queue only grow, so having waited for F covers every fence up to F.
+- Bind with the switch on and a fence returned: store the fence in the buffer, count it, do NOT wait.
+  With the switch off: exactly today's code.
+- Submit, before MakeResident: take the highest `PagingFence` among the referenced buffers; if it is above
+  `PagingDone`, WaitPaging for it; on success `PagingDone` = that fence; on failure the space becomes terminal
+  and the submission is refused through the existing refusal path - the error is raised at first use.
+  The references are const in this function, which is why the buffer's fence is compared, not cleared.
+- New `AgxWin32GpuvaSettle(space, bo)`: the same wait for one buffer. Unbind and UnbindAfter call it first, so
+  an address is never freed under a pending build. The buffer-destroy path of the winsys must call it before
+  the allocation is destroyed, and any path that hands a buffer's GPU address to the kernel outside Submit
+  (private escapes, presentation) must settle first. Those callers are to be listed with one search at the
+  next gap; until each is covered the switch must not be on by default.
+- Step 1 (MakeResident before Map, and its fence wait inside the Map callback) is untouched.
+- Switch: environment variable read once when the device creates the space, exactly "1"; default off.
+- Receipt: with the switch on, the existing paging-wait receipt is emitted for every wait, not only those of
+  10 ms or more; its site field already tells a wait at bind from a wait at submission. The reader sums per
+  frame. The two counters go into the same row.
+- Pure unit test, in the module's existing host harness with mock callbacks: off = today's call order; on:
+  bind does not call WaitPaging; the first submission naming the buffer waits exactly once for the highest
+  fence and a second submission does not wait again; a submission naming only earlier buffers waits only up
+  to theirs; a failed wait makes the space terminal and refuses the submission; unbind of a never-submitted
+  buffer waits first.
+
+Experiment: a fourth launch in KIT-STALL, not a boot of its own. It is a per-process variable, so it can sit
+next to a control in the same boot: launch 3 (cold pool, switch off) against launch 4 (cold pool, switch on),
+with launch 1 as the band. Retention stays the only variable of launch 2. Prediction for frame 2: waits at
+bind 0.31 s -> 0; waits at submission appear, at most 0.31 s in sum; frame 2 shorter by 0.1 to 0.31 s.
+KEEP at frame 2 at least 0.15 s shorter than launch 3 with no error; DROP below 0.05 s.
+Record note: an older ruling parked the bind part ("no package and no boot for the bind part now") and the
+item was never started; the architect's order of today supersedes it.
+
+State of the code at the end of the bench hour: the module change (header fields, Bind, Settle, Unbind,
+UnbindAfter, Submit) is written as text edits in my branch worktree `claude/gpu-gap-stall`, NOT compiled, NOT
+tested, NOT committed. Still to do at the next gap, in this order: the pure test in the module's host harness
+run RED against the old source and GREEN against the new; the flag from the environment where the space is
+created; the receipt threshold; the list of callers that must settle (buffer destroy, private escapes,
+presentation); commit.
+
+## 56. The traversal transplant: what differs between our binary and m183 that nobody has counted (2026-12-04, during EXP3093, file reads only)
+
+The fact to explain (the line's record): Apple's m183 binary run on OUR stack is 0.3185 ms per frame faster
+than our compile of the same shader, although ours has fewer instructions per iteration, no more registers,
+the same thread tier, and its rounds and waits are worth 0.02-0.03 ms. The line's cut series found the
+difference spread EVENLY over the three regions of the kernel (about 0.03 each at one launch position) and
+concluded: it "fits a per-kernel property or a per-instruction cost that is the same in every region".
+
+Read first: the line's two notes on the transplant mechanics and on the compiler forms, so that nothing below
+repeats a tested form. Tested and small or excluded on record: instruction count per region, thread tier,
+slot merge, test-before-wait, three register renames, address-register reuse while a load is pending
+(dropped as an all-on arm), independent-load rounds, shared-store count (0.022), in-loop load forms (< 0.05),
+region-1 wait exposure (0.014), barrier form.
+
+Remaining differences, ranked by how much time each could plausibly carry:
+
+1. REGISTER-CACHE HINTS, the "discard" bit on last uses. (R + CA; the effect is a hypothesis.)
+   - Every operand in the hardware encoding has two hint bits, "cache" and "discard". Apple's m183 sets
+     "discard" on almost every last use and "cache" on most results, all through the loop (CA, listing).
+   - The Asahi compiler sets both in a pass after register allocation. For "discard" that pass has an explicit
+     bail: it marks a last use ONLY in a block that is not divergent, with the comment that handling
+     divergent blocks "would require physical CFG awareness. Just bail for now, skipping this pass won't
+     affect correctness" (R, reference Mesa source; the pinned compiler's block structure carries the same
+     fields, the call itself is to be confirmed at the gap).
+   - The whole body of this kernel sits under one top-level `if` followed by masked control flow, so every
+     block of regions 1, 2 and 3 is divergent: our binary should carry NO discard hint anywhere that matters.
+     Our listings show the cache mark on operands and no discard mark in the 500 loop lines I read (the
+     listing printer's symbol for discard is to be confirmed with the other disassembler at the gap).
+   - Why it ranks first: it is the only difference found that is (a) per instruction, (b) present in every
+     region alike, (c) invisible to every count made so far, and (d) carried along unchanged by every
+     "our form inserted into Apple's code" mutation, which would explain why those returned a fifth or less.
+     The compiler's own comment says what the bit is for: letting the hardware drop dead values from its
+     register cache. Without it the cache fills with dead values; what that costs per instruction is unknown.
+   - Against it: C-ROW, compiled by our compiler without these hints, gained more on the other kernel than
+     the transplanted segment did. So the hints are not needed for THAT gain; they are a candidate for the
+     remainder.
+2. CONTROL-FLOW FORM. Apple: one nest of 15 tests, each `if ; jump-if-none` straight to the loop end, 5 else,
+   1 loop test. Ours: the same tests in groups, each group closed by else / pop pairs and a break test (19
+   else, 6 loop tests), and only the first two tests of a group have a jump-if-none. The line built the blob
+   for this (Apple's body plus our bookkeeping, +36 control-flow instructions per trip) and never ran it.
+3. GROUP-MEMORY TRAFFIC. Per plane test ours loads 12 + 16 bytes (two 32-bit vectors) with the address taken
+   from a uniform register; Apple loads 3 + 16 bytes (the first vector as bytes) at an immediate address.
+   Fifteen tests per trip: 420 against 285 bytes. Before the loop ours stores 79 words, Apple 27. Whether the
+   footprint (548 bytes declared on our side) changes how many groups run at once is not known to me; the
+   record has both binaries at the same thread tier. Partly bounded already (stores 0.022, load forms < 0.05).
+4. NARROW OPERATIONS. Apple keeps flags in 16-bit half registers and masks them with bit-ands; ours selects on
+   32-bit registers. A latency class per operand width is a hardware fact nobody here has.
+5. PREAMBLE / UNIFORMS. Apple's binary carries its own uniform-computing prologue (12 uniform stores); ours
+   reads group-memory addresses out of uniforms on every access. The other kernel's "outside the body"
+   reading was rejected on record; low.
+6. EXECUTED TRIP COUNT. Same algorithm, same buffers, a lane leaves a test the same way on both sides (the
+   line's note says so for the nest); I see no way the node count per lane differs. Not measurable from
+   listings; lowest.
+Not differences: local size (same shader), stack (none on either side), occupancy tier (both 1024).
+
+The hybrid that separates the top two, on the existing replace path, bit edits only (no instruction moves, no
+branch re-targeting):
+- m183-ND: Apple's m183 with every "discard" bit cleared. If discard is a pure hint this cannot change the
+  output (the output gate checks it, fail closed). Reading: m183-ND slower than m183 by a large part of
+  0.3185 -> the hints own it. Unchanged -> rank 1 is dead.
+- m183-NCD: also every "cache" bit cleared - the bound for the whole hint mechanism.
+- MT-CF1 (already built): the control-flow bookkeeping.
+Arms of one boot: off | m183 | m183-ND | m183-NCD | MT-CF1 | off. Prediction is a fork, stated before data:
+if the hints own the gap, ND recovers at least half of 0.3185 and MT-CF1 under 0.04; if control flow owns it,
+the reverse.
+Two checks before any of this is built, one command each at the next gap: count the cache and discard bits
+of OUR traversal binary with the same disassembler as Apple's (expected: discard about zero inside the
+kernel body); confirm that the pinned compiler runs the hint pass with the divergent-block bail.
+If rank 1 holds, the fix is in the layer that owns it - the compiler's hint pass: last-use marking with
+liveness over the PHYSICAL control flow (masked execution falls through from a block into the next one in
+layout), the same correction the cross-block wait pass needed. Whether a wrong discard is a correctness
+hazard or only a lost hint is not known; the m183-ND arm does not need to know, a compiler change does.
+
+## 57. What the discard hint does, and the compiler fix as design text (2026-12-04, during EXP3093, file reads only)
+
+What the hint is known to do (R, the reference disassembler project's architecture notes, section
+"Register Cache"; that text is reverse engineering and says so):
+- The GPU keeps recently used general registers in a register cache in front of the register file.
+- "cache" on a source or destination: the value will be used again; values without the hint are preferred
+  for eviction. It should only change performance.
+- "discard" on a source: after the operands are read the value is invalidated in the cache WITHOUT being
+  written back to the register file.
+- Its warning: discard makes later reads undefined, and "should probably not be used within conditional
+  execution, as inactive threads within the SIMD-group may contain data that has not been written back to
+  the register file that would probably also get discarded"; behaviour under partial or full masking was not
+  tested by its author.
+That warning is the origin of the Asahi pass's bail in divergent blocks.
+
+WHY it would cost per instruction (I, from the two statements above): a value that is dead but not
+discarded stays in the cache until it is evicted, and eviction writes it back to the register file. So every
+temporary our code computes inside masked control flow ends in a register-file write that Apple's code never
+makes, and until then it occupies a cache entry that a live value could have used. Nearly every instruction
+produces such a temporary. That is a cost per instruction, the same in every region, independent of loads,
+waits and instruction count - the shape the cut series found. Capacity of the cache and the price of one
+write-back are not in any source I have.
+
+What Apple's code shows about safety (CA): m183 uses discard all through its masked loop, inside the nest of
+tests. So discard under masking is used in production code; the question is only WHICH last uses are safe.
+
+The fix, in the compiler's hint pass (owner: the post-allocation hint pass; no other layer):
+- Today: a source gets discard when the register is dead after the instruction by liveness over the control
+  flow graph, and only in blocks without masking.
+- The hazard under masking, concretely: registers are assigned per control-flow path, so a register R can
+  hold value v for the threads inside an if-body while the threads that skipped the body still hold an older
+  value w in the same R that they need later (in the else part, after the join, or in the next loop trip).
+  On the control flow graph w is not live inside the if-body; physically those threads are parked there with
+  w in R. A discard of R at v's last use would drop w for them.
+- Safe rule: discard R at an instruction only if R is dead for EVERY thread of the group, active or parked.
+  A parked thread resumes at a later point in LAYOUT order (the else part, the pop, the code after the
+  region) or at a loop head through the back jump. So compute the post-allocation liveness a second time
+  over the PHYSICAL flow: every control-flow edge plus an edge from each block to the block laid out after
+  it. A register not live-out of the instruction in that liveness is dead for parked threads as well, because
+  any point where a parked thread can resume is reachable along those edges.
+- Scope: blocks without masking keep today's rule and stay byte-identical; masked blocks get discard by the
+  physical rule instead of none. The cache hint is untouched.
+- Why this is the right over-approximation: it is the same statement the cross-block wait pass had to adopt
+  after its first version miscompiled masked control flow ("the block laid out before this one also runs
+  into it"); a register's pending write there, a register's parked value here.
+- Not covered by the rule and to be checked on hardware before any default: what a discard does when the
+  instruction itself runs with some threads masked (the reference notes call it untested). Under the rule
+  the discarded register is dead for those threads too, so even "discard drops their copy" is harmless; the
+  open case would be a hardware that does something else entirely, which Apple's own masked discards speak
+  against.
+- Switch: default off; a per-function keep rule is not meaningful here (the instruction stream is unchanged,
+  only hint bits differ: same count, threads, registers) - it is judged by time on hardware only.
+- Tests: pure, on the pass: a then/else pair where the then part's temporary shares a register with a value
+  the else part reads - no discard in the then part (RED with a naive "last use on the graph" rule, GREEN
+  with the physical rule); a loop where a continuing thread's register is needed next trip - no discard;
+  a temporary dead on every later layout path - discard set; unmasked blocks unchanged. Then the 82 sweep:
+  off byte-identical, on = hint bits only (instruction and byte counts equal).
+The m183-ND arm (discard bits cleared in Apple's binary) needs none of this: by the same notes removing a
+discard only costs performance, so it is safe to run and it is the measurement that decides whether the
+compiler change is worth building.
