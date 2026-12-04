@@ -671,3 +671,97 @@ less arithmetic and far more shared-memory round trips and branches: memory patt
   The split arm reads it directly (97efffb3 and b1db88bf are already tracked tags).
 - Not known: which pass emits the copies; whether the allocator can coalesce them without raising pressure above
   the occupancy steps (k48 is at 832 threads, below 1024).
+
+## 17. The copy runs traced and a default-off fix (assignment 1), the small launches (assignment 2), 2026-12-04
+
+### 17.1 CORRECTIONS to section 16
+
+- 16.3 / 16.5 said the extra moves look like parallel copies at a merge or back-edge. WRONG. They are vector
+  assembly for stores (17.2). Not out-of-SSA copies, not live-range splits, not the RC122 pack.
+- 16.3's loop-body table used the EXP1969 captures with swapped root-view masks (828 / 827 instructions). With the
+  masks of the 3040 receipts (uav 1f, cbv 3) the fixture reproduces 3040 exactly: 801 / 804 / 1118 instructions,
+  code 5400 / 5398 / 8026. Loop bodies of the 3040 compile: 97efffb3 172 instructions, b1db88bf 177 (Apple 140-142).
+- 16.4 "Disagreement 3: the 89 small launches are in nobody's table" is WRONG: see 17.5.
+
+### 17.2 Origin table (M: static classification of the 3040 compile's loop bodies)
+
+| loop body | mov total | assembling a stored vec4 from loop-invariant scalars | from loop-variant scalars | uniform / immediate | other (wave sysvals etc.) |
+|---|---|---|---|---|---|
+| 97efffb3 (172 instrs, 10 stores) | 45 | 30 | 4 | 2 | 9 |
+| b1db88bf (177 instrs, 10 stores) | 41 | 27 | 3 | 2 | 9 |
+| 7aa43c6c (560 instrs, 6 stores) | 30 | 0 | 7 | 1 | 22 |
+
+- Mechanism (R, pinned Asahi `agx_compile.c`): `agx_emit_store` calls `agx_recollect_vector`: the stored value is
+  rebuilt from its scalar channels by a collect AT THE STORE. `agx_register_allocate.c` lowers a collect to parallel
+  copies unless the destination can take the sources' registers. Here the channels are defined before the loop and
+  are stored again every iteration, so they stay live and the collect must copy: four moves per store per iteration.
+  The allocator's collect affinity did its part (the channels already sit in contiguous aligned registers).
+- NIR (M): each iteration builds seven `vec4` of values defined before the loop (one is a transposed 3x4 matrix) and
+  two of loop-variant values.
+- Upstream Asahi at the same point (R): the same code, no loop-invariant hoisting in its pipeline (`nir_opt_licm`
+  exists in the pinned NIR and is not called by the Asahi compiler or driver). Upstream would emit the same moves.
+
+### 17.3 The smallest change, written and measured (default off)
+
+Patch against a31c66ccc: `investigation/analysis/patches/VECLICM-a31c66ccc.patch` (one file,
+`drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py`), test
+`investigation/analysis/patches/VECLICM-test_vec_licm.py` (goes to `tests/test_vec_licm.py`). Switch
+`APPLE_AGX_VEC_LICM=1`, compute only, anything else = off.
+- NIR half: stock `nir_opt_licm` with a filter, after the last sink / move: hoist a vecN only if every use is the
+  value of a `store_agx` and no channel is read by itself inside the loop.
+- Backend half: a store inside a loop whose value is a vecN defined outside that loop uses that vecN's own vector
+  instead of the recollect. (The NIR half alone changes nothing: verified, the moves stay.)
+- Safety: a vecN is pure, so hoisting cannot fault or change a result; the store reads the same four values.
+
+RED / GREEN on the fixture (M, 3040 compile):
+
+| kernel | instrs off -> on | loop body | loop mov | GPRs | threads | spills |
+|---|---|---|---|---|---|---|
+| 97efffb3 | 801 -> 777 | 172 -> 143 | 45 -> 17 | 127 = | 832 = | 0 = |
+| b1db88bf | 804 -> 780 | 177 -> 148 | 41 -> 13 | 111 = | 896 = | 0 = |
+
+- The loop bodies land on Apple's size (140-142). Risk to k48's 832-thread step: none on the fixture, GPRs unchanged.
+- Test: without the patch 3 failures (35 / 31 register moves in the loop against the limit 20), with it 4 of 4 pass.
+- Sweep of all 82 captured compute kernels (M): switch off is byte-identical to a31c66ccc for 82 of 82; the offline
+  compile equals the 3040 receipt for 79 of 82. Switch on changes 17: 12 better (ten record-writing kernels at -24
+  or -28 instructions, among them 65b3a258, 369f607b, 9f0d0b9d, 1f20788f; sum over all 17: -266), 4 WORSE:
+  bdb1944a (5 fewer instructions but GPRs 207 -> 223 and threads 512 -> 448), 520e6881 +10, 7aa43c6c +5,
+  fc968f7a +2.
+- So the switch must NOT become a plain default. Integration needs the per-function keep rule the tree already has
+  for RC122 packing and C-ROW (keep the candidate only with fewer instructions at no occupancy, spill or scratch
+  cost). The test pins this (bdb1944a loses an occupancy step, traversal gains instructions).
+- Prediction for hardware (I): k48 0.808 ms and k49 0.254 ms run a body 17 % shorter; 0.03..0.18 ms per frame on C0
+  (unchanged from 16.5; the low end if the loop is bound by its loads), plus whatever the ten other kernels return.
+  Readable directly on the split arm (97efffb3 and b1db88bf are tracked tags).
+- NOT DONE: no hardware run; the keep rule is not written; why traversal and 520e6881 grow is not traced; the patch
+  lives as a file here because this session may not write into the a31c66ccc worktree.
+
+### 17.4 The small launches: what the per-launch time is (M where marked)
+
+- The first 89 launches of C0 are not small: they include one 1563-group kernel and three kernels launched 9-10
+  times at 784-1568 groups of 256 threads (radix-sort passes). 31 microseconds is their mean, not a floor.
+- Our floor (M, EXP3085 auto1): a job holding one direct 16-group launch takes 26 microseconds in all; a job of 22
+  launches (one traversal launch and 21 small indirect ones) takes 393, so a small launch costs at most about 17
+  microseconds inside a job. The expansion kernels gave 17-23 microseconds per call (16.1, prelude era).
+- Apple (M by the GPU line's stored analysis of its per-dispatch capture, `.local/night-20261110/r8-work-deficit/
+  out-splitd-e7.txt`; the raw capture is no longer on disk): encoder 7 holds 57 dispatches, 39 of them below 20
+  microseconds at 11.7 microseconds each; encoder 11 holds 34, 23 of them small at 13.0 each. Those times are
+  with every dispatch in its own command buffer.
+- So a floor of the same order exists on BOTH sides: about 12-13 microseconds on Apple, at most about 17 on ours.
+  A difference of up to 4-5 microseconds per small launch times ~130 small launches would be 0.5 ms; that cannot
+  all be real, because the heavy kernels' measured deficits already cover C0's gap. The two budgets over-cover
+  each other and I cannot split them from existing data.
+- Where the floor sits on our side (R): `agx_launch_internal` writes `agx_cdm_barrier` after every launch; on G13G
+  the full word with every unknown bit set.
+
+### 17.5 This ground is already covered by the GPU line (found while reading for 17.4)
+
+- EXP2036 (2026-10-28): a lean barrier (only the batch-start bits) between application dispatches: neutral, images
+  correct.
+- GPU-COLD-3 / EXP2862 BEFORE: a per-dispatch constant of about 4 microseconds fitted on C2 (+0.18 ms over 44
+  dispatches); Apple gains 0.46 / 0.43 / 0.09 ms on C0 / C2 / C6 when consecutive dispatches share an encoder.
+- EXP2862 (2026-11-21, BAR1): omitting the barrier between application dispatches hung the GPU in the first frames
+  (ordering between dependent dispatches is what the barrier provides); the mode was removed.
+- So the per-launch floor is known, located and has two hardware verdicts. I have no new lever here: a barrier
+  that orders without draining would need the meaning of the unknown barrier bits, which only a macOS control
+  stream trace could give. It does not outrank the copies.

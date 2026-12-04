@@ -1,0 +1,128 @@
+diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
+index c0ffc2c77..6cbadc745 100644
+--- a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
++++ b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
+@@ -2829,8 +2829,109 @@ REMAT_PASS_ANCHOR = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
+ REMAT_PASS = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
+    /* RC124 (native-asahi-latency-schedule.py): after the last CSE */
+    NIR_PASS(_, nir, agx_win32_remat_inputs);
++   /* VECLICM (APPLE_AGX_VEC_LICM=1, default off): after the last sink/move */
++   if (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_vec_licm_enabled())
++      NIR_PASS(_, nir, nir_opt_licm, agx_win32_vec_licm_filter);
+    NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);'''
+ 
++# VECLICM (gap review 2026-12-04, default off): GravityMark's 97efffb3 and
++# b1db88bf store nine vec4 records per loop iteration; seven are built by a
++# vecN of scalars defined before the loop. The vecN sits in the loop, its
++# sources stay live across the back edge, so the allocator cannot give the
++# collect its sources' registers and lowers it to four moves per store per
++# iteration (agx_register_allocate.c, collect -> parallel copies). Hoisting
++# only the vecN (pure, no speculation hazard) to the preheader makes the
++# scalars die there; the collect then takes their registers. Stock
++# nir_opt_licm with a filter; nothing else is hoisted.
++# The backend half: Asahi's agx_emit_store rebuilds the stored vector from its
++# scalar channels at the store (agx_recollect_vector), so the hoisted vecN
++# alone changes nothing. With the switch on, a store inside a loop whose value
++# is a vecN defined outside that loop uses the vector the vecN itself
++# collected (agx_emit_alu, in the preheader).
++VEC_STORE = r'''static bool
++agx_win32_vec_licm_enabled(void)
++{
++   static int mode = -1;
++   if (mode < 0) {
++      const char *env = getenv("APPLE_AGX_VEC_LICM");
++      mode = env && env[0] == '1' && !env[1];
++   }
++   return mode == 1;
++}
++
++static nir_loop *
++agx_win32_block_loop(nir_block *block)
++{
++   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
++      if (n->type == nir_cf_node_loop)
++         return nir_cf_node_as_loop(n);
++   }
++   return NULL;
++}
++
++/* The stored value: Asahi's recollect, or the hoisted vecN's own vector. */
++static agx_index
++agx_win32_store_vector(agx_builder *b, nir_intrinsic_instr *instr)
++{
++   nir_instr *def = nir_def_instr(instr->src[0].ssa);
++   nir_loop *loop = agx_win32_block_loop(instr->instr.block);
++   if (loop && b->shader->stage == MESA_SHADER_COMPUTE &&
++       agx_win32_vec_licm_enabled() && def->type == nir_instr_type_alu &&
++       nir_op_is_vec(nir_instr_as_alu(def)->op)) {
++      bool inside = false;
++      for (nir_cf_node *n = def->block->cf_node.parent; n; n = n->parent)
++         inside |= n == &loop->cf_node;
++      if (!inside)
++         return agx_src_index(&instr->src[0]);
++   }
++   return agx_recollect_vector(b, instr->src[0]);
++}
++
++'''
++VEC_STORE_ANCHOR = '''   agx_device_store(b, agx_recollect_vector(b, instr->src[0]), addr, offset,'''
++VEC_STORE_CALL = '''   agx_device_store(b, agx_win32_store_vector(b, instr), addr, offset,'''
++VEC_LICM = r'''static bool
++agx_win32_vec_licm_filter(nir_instr *instr, nir_loop *loop,
++                          bool block_dominates_exit)
++{
++   (void)block_dominates_exit;
++   if (instr->type != nir_instr_type_alu ||
++       !nir_op_is_vec(nir_instr_as_alu(instr)->op))
++      return false;
++   /* a channel that the loop also reads by itself would stay live beside
++    * the hoisted vector: more registers and copies, not fewer */
++   nir_alu_instr *vec = nir_instr_as_alu(instr);
++   for (unsigned c = 0; c < nir_op_infos[vec->op].num_inputs; ++c) {
++      nir_def *channel = vec->src[c].src.ssa;
++      if (nir_def_instr(channel)->type == nir_instr_type_load_const)
++         continue;
++      nir_foreach_use_including_if(use, channel) {
++         if (nir_src_is_if(use))
++            return false;
++         nir_instr *user = nir_src_use_instr(use);
++         if (user == instr)
++            continue;
++         for (nir_cf_node *n = user->block->cf_node.parent; n; n = n->parent) {
++            if (n == &loop->cf_node)
++               return false;
++         }
++      }
++   }
++   /* only a vector that feeds device stores and nothing else */
++   nir_foreach_use_including_if(use, &nir_instr_as_alu(instr)->def) {
++      if (nir_src_is_if(use))
++         return false;
++      nir_instr *user = nir_src_use_instr(use);
++      if (user->type != nir_instr_type_intrinsic ||
++          nir_instr_as_intrinsic(user)->intrinsic != nir_intrinsic_store_agx ||
++          &nir_instr_as_intrinsic(user)->src[0] != use)
++         return false;
++   }
++   return true;
++}
++
++'''
++
+ 
+ def project_compile(text):
+     if 'agx_win32_compile_function' in text:
+@@ -2842,9 +2943,12 @@ def project_compile(text):
+     for anchor, new in DIAG_CUT_MARKS:
+         text = once(text, anchor, new)
+     text = once(text, 'static void\nagx_optimize_nir(',
+-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT +
++                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + VEC_LICM +
+                 'static void\nagx_optimize_nir(')
+     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
++    text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
++                VEC_STORE + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
++    text = once(text, VEC_STORE_ANCHOR, VEC_STORE_CALL)
+     text = once(text, SPEC_KEEP_ANCHOR, SPEC_KEEP)
+     text = once(text, '''   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+             &(const nir_load_store_vectorize_options){
