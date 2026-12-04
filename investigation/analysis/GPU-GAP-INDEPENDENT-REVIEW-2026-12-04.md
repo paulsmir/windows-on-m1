@@ -1743,3 +1743,25 @@ around work" is not a difference between the systems, and this is not a candidat
 
 Not verified: a caller in a kernel extension outside the AGX listing (none is expected to hold this object);
 the register's actual value under macOS (needs a read on the machine in macOS, not requested).
+
+## 40. Render registers, one pass over the constructor's register block: no differing field (2026-12-04 19:10Z)
+
+Read (CA, Apple user driver, the part of the framebuffer constructor that fills the 18 registers):
+- register 0: depth / stencil control flags. Two bits are set when the depth attachment has a compression
+  (metadata) buffer, two more when the stencil attachment has one, on top of the load / store bits.
+- register 1: (width - 1) and (height - 1) << 15.
+- registers 2-5: depth and stencil addresses, each twice (load and store).
+- registers 6-9: depth and stencil strides. Registers 10-13: the metadata addresses, twice each.
+  Registers 14-17: metadata strides.
+This is the same set Asahi's render command carries (depth / stencil base, stride, compression base and stride,
+control word, pixel count) and that our command builder writes.
+
+The one field that could have differed is compression, so I checked it on our side (M, texture receipts of the
+EXP3086 GravityMark run, layout-facts byte): the 1280x720 depth target, the 4096x4096 two-layer depth target and
+the 1280x720 colour targets are all created tiled AND losslessly compressed. Our passes therefore load and store
+compressed attachments as Apple's do. Not compressed: a 2560x1440 sampled-only texture and the block-compressed
+/ small textures, as expected.
+
+Verdict for item (b): one full pass, no concrete differing field. Per the stop rule I end it here. What stays
+open is only the application-declared part of sec 38 (dropped stores), which needs the DiscardResource receipt.
+Not compared: the numeric value of our control word against Apple's flag bits (no receipt of it at hand).
