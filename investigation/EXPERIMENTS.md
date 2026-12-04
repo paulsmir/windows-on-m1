@@ -95547,3 +95547,61 @@ BENCH ADDENDUM (KIT-CORDER, before the run, 2026-12-04):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3083.sh sha256 b11c85dba39f3f2d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 393122e9d.
+
+EXP3083 ACTUAL 2026-12-04T03:47:11Z (refs EXP3083 HARDWARE BEFORE; KIT-CORDER-044a96b5d d2ebc563, candidate AGX-CORD-044a96b5d-signed 30.0.3035.0 76306b1f; chain3083.sh (genchain.py); evidence .local/experiments/EXP3083-corder):
+- Kit selftest SELFTEST_PASS rc=0 at 02:12:36Z; seal re-check after it bad 0; chainlint PASS including check (8) (tool output). Armed 02:12:53Z from /tmp.
+- Defender step at 02:30:27Z: "SIGUPD_BEFORE av=1.463.592.0", "SIGUPD_AFTER av=1.463.593.0" (the first time the manual step installed a new release, before the series). Quiet loop try=1 busy=0. Samples at 02:54:17Z, 02:54:32Z and 02:54:48Z: HOSTSUITES7 NONE + MoUsoCoreWorker=0. "KIT_LAUNCH_ACTUAL (planned 025500)".
+- Kit start: problem 28 / DEVIATION removal (kit after kit on the same guest; known behaviour). Steps clean (resets 0, tdr 0, bugcheck 0). "TOOL_SUITE PASS=119 FAIL=0". "PERF_GATE gravitymark_hd_perf PASS worst=47.562 baseline=47.007 delta=+1.18%"; DISPLAYED_VERDICT PASS (p1 97.0 %).
+- Arms: all nine CORD_CHECK PASS (82 kernels seen, 180 compiled); every arm guard resets 0, tdr 0, bugcheck 0, wer 0. Compiles: ordtrav / mc1trav change traversal only; ordk49 k49 only; ordk48 k48 only; orderall k48 + k49 + traversal (+ de951f8f 0x2046 -> 0x204a); cwarall all four kernels.
+- Launch (sum / span ms): off1 9751.7/8485.7, mc1trav 8623.4/8336.3, ordtrav 9472.7/8302.3, ordk49 8558.1/8287.6, ordk48 10067.5/8309.7, off2 8776.3/8321.7, orderall 10536.0/8531.6, cwarall 8985.6/8293.4, off3 8335.3/8261.9.
+- Registered read (l1-summary.txt), verbatim:
+  - "CORD_D mc1trav k48 dT -0.0000 CI [-0.0014, 0.0013] r 0.0015 NEUTRAL"
+  - "CORD_D ordtrav k48 dT -0.0004 CI [-0.0014, 0.0013] r 0.0015 NEUTRAL"
+  - "CORD_D ordk49 k48 dT 0.0001 CI [-0.0010, 0.0014] r 0.0015 NEUTRAL"
+  - "CORD_D ordk48 k48 dT -0.0051 CI [-0.0063, -0.0035] r 0.0015 IMPROVES"
+  - "CORD_D orderall k48 dT -0.0054 CI [-0.0067, -0.0041] r 0.0015 IMPROVES"
+  - "CORD_D cwarall k48 dT -0.0038 CI [-0.0050, -0.0026] r 0.0015 IMPROVES"
+  - "CORD_D mc1trav k49 dT 0.0002 CI [-0.0003, 0.0007] r 0.0015 NEUTRAL"
+  - "CORD_D ordtrav k49 dT 0.0002 CI [-0.0002, 0.0007] r 0.0015 NEUTRAL"
+  - "CORD_D ordk49 k49 dT -0.0019 CI [-0.0023, -0.0014] r 0.0015 NEUTRAL"
+  - "CORD_D ordk48 k49 dT -0.0000 CI [-0.0005, 0.0005] r 0.0015 NEUTRAL"
+  - "CORD_D orderall k49 dT -0.0020 CI [-0.0025, -0.0016] r 0.0015 NEUTRAL"
+  - "CORD_D cwarall k49 dT 0.0020 CI [0.0013, 0.0025] r 0.0015 NEUTRAL"
+  - "CORD_SHAPE mc1trav traversal 1j +0.0004 2j -0.0023 3j -0.0057 4j -0.0062 5j -0.0067"
+  - "CORD_D mc1trav traversal dT -0.0206 CI [-0.0300, -0.0118] r 0.0075 IMPROVES"
+  - "CORD_SHAPE ordtrav traversal 1j -0.0002 2j -0.0027 3j -0.0062 4j -0.0073 5j -0.0078"
+  - "CORD_D ordtrav traversal dT -0.0242 CI [-0.0335, -0.0138] r 0.0075 IMPROVES"
+  - "CORD_SHAPE ordk49 traversal 1j -0.0004 2j -0.0006 3j -0.0004 4j -0.0003 5j -0.0005"
+  - "CORD_D ordk49 traversal dT -0.0022 CI [-0.0110, 0.0056] r 0.0075 NEUTRAL"
+  - "CORD_SHAPE ordk48 traversal 1j -0.0003 2j -0.0003 3j -0.0006 4j -0.0008 5j -0.0009"
+  - "CORD_D ordk48 traversal dT -0.0029 CI [-0.0116, 0.0048] r 0.0075 NEUTRAL"
+  - "CORD_SHAPE orderall traversal 1j -0.0005 2j -0.0029 3j -0.0072 4j -0.0079 5j -0.0081"
+  - "CORD_D orderall traversal dT -0.0267 CI [-0.0356, -0.0189] r 0.0075 IMPROVES"
+  - "CORD_SHAPE cwarall traversal 1j +0.0021 2j +0.0021 3j +0.0045 4j +0.0051 5j +0.0051"
+  - "CORD_D cwarall traversal dT 0.0190 CI [0.0127, 0.0256] r 0.0075 WORSE"
+  - "CORD_D mc1trav de951f8f dT 0.0187 CI [-0.0510, 0.0799] r 0.0143 INVALID ENVIRONMENT (this group's compile is off in this arm)"
+  - "CORD_D ordtrav de951f8f dT 0.0003 CI [-0.0644, 0.0659] r 0.0143 INVALID ENVIRONMENT (this group's compile is off in this arm)"
+  - "CORD_D ordk49 de951f8f dT 0.0050 CI [-0.0582, 0.0675] r 0.0143 INVALID ENVIRONMENT (this group's compile is off in this arm)"
+  - "CORD_D ordk48 de951f8f dT 0.0234 CI [-0.0397, 0.0750] r 0.0143 INVALID ENVIRONMENT (this group's compile is off in this arm)"
+  - "CORD_D orderall de951f8f dT -0.0158 CI [-0.0806, 0.0442] r 0.0143 INVALID"
+  - "CORD_D cwarall de951f8f dT 0.0198 CI [-0.0411, 0.0749] r 0.0143 INVALID"
+  - "CORD_KERNEL mc1trav traversal DROP (IMPROVES, dT -0.0206; ENVIRONMENT in de951f8f)"
+  - "CORD_KERNEL ordtrav traversal DROP (IMPROVES, dT -0.0242; ENVIRONMENT in de951f8f)"
+  - "CORD_KERNEL ordk49 k49 DROP (NEUTRAL, dT -0.0019; ENVIRONMENT in de951f8f)"
+  - "CORD_KERNEL ordk48 k48 DROP (IMPROVES, dT -0.0051; ENVIRONMENT in de951f8f)"
+  - "CORD_INCREMENT ordtrav - mc1trav traversal -0.0036 CI [-0.0147, 0.0092] (the preference's increment, reported)"
+  - "CORD_DF mc1trav -0.0047 CI [-0.0293, 0.0214] r 0.0074 INVALID launch sum 8623.4 ms span 8336.3 ms (off mean sum 8954.4 span 8356.4; added -331.0 ms compile)"
+  - "CORD_DF ordtrav -0.0004 CI [-0.0269, 0.0221] r 0.0074 INVALID launch sum 9472.7 ms span 8302.3 ms (off mean sum 8954.4 span 8356.4; added +518.3 ms compile)"
+  - "CORD_DF ordk49 -0.0102 CI [-0.0396, 0.0160] r 0.0074 INVALID launch sum 8558.1 ms span 8287.6 ms (off mean sum 8954.4 span 8356.4; added -396.3 ms compile)"
+  - "CORD_DF ordk48 +0.0054 CI [-0.0241, 0.0321] r 0.0074 INVALID launch sum 10067.5 ms span 8309.7 ms (off mean sum 8954.4 span 8356.4; added +1113.1 ms compile)"
+  - "CORD_DF orderall -0.0386 CI [-0.0664, -0.0175] r 0.0074 INVALID launch sum 10536.0 ms span 8531.6 ms (off mean sum 8954.4 span 8356.4; added +1581.6 ms compile)"
+  - "CORD_DF cwarall -0.0011 CI [-0.0280, 0.0203] r 0.0074 INVALID launch sum 8985.6 ms span 8293.4 ms (off mean sum 8954.4 span 8356.4; added +31.2 ms compile)"
+  - "CORD_VERDICT C-ORDER orderall dF -0.0386 CI [-0.0664, -0.0175] -> DROP (gain 0.0386 vs need 0.0500 (CI hi -0.0175)): C-ORDER stays a diagnostic switch"
+  - "CORD_VERDICT C-WAR cwarall dF -0.0011 CI [-0.0280, 0.0203] -> DROP (gain 0.0011 vs need 0.0500 (CI hi 0.0203)): C-WAR stays a diagnostic switch"
+- Per arm, jobsplit3 73be5c36 (fps | compute_exact ms/frame | cov | render_span | anchor s) with [v2] (evidence/jobsplit-v3v2.txt):
+  - off1 52.206 | 11.304 | 1.000 | 6.277 | 11.31 [10.696]; mc1trav 52.345 | 11.316 | 1.000 | 6.291 | 10.83 [10.769]; ordtrav 52.202 | 11.305 | 1.000 | 6.278 | 10.73 [10.798]
+  - ordk49 52.385 | 11.303 | 1.000 | 6.232 | 10.73 [10.788]; ordk48 52.311 | 11.313 | 1.000 | 6.265 | 10.94 [10.782]; off2 52.265 | 11.313 | 1.000 | 6.281 | 10.80 [10.801]
+  - orderall 52.488 | 11.274 | 1.000 | 6.260 | 11.06 [10.708]; cwarall 52.181 | 11.308 | 1.000 | 6.279 | 10.85 [10.797]; off3 52.300 | 11.300 | 1.000 | 6.273 | 10.72 [10.807]
+  - Bench arithmetic, not a kit verdict: off mean 11.3057, spread 0.013; orderall gain 0.0317, cwarall -0.0023. Both are under 0.05, consistent with the kit's DROP readings.
+- End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=43259 OK; DW_BREACH_LINES 0; DEFJUDGE 11/11 OK (1.463.593.0 constant); "HOSTSUITES_SAMPLES 295 nonnone=0". "CHAIN3083_END rc=0" at 03:45:57Z; guest left up.
+- Verdict (registered): C-ORDER DROP (orderall dF -0.0386, need 0.0500); C-WAR DROP (cwarall dF -0.0011). Kernel arms DROP: the de951f8f group reads ENVIRONMENT in each single arm. Traversal improves in mc1trav / ordtrav / orderall (-0.0206 / -0.0242 / -0.0267, gains in the 3-5 job shapes) and gets WORSE under cwarall (+0.0190).
