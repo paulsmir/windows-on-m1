@@ -326,6 +326,15 @@ static int dispose(struct windows_bo *bo) {
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if(bo->Virtual) virtual_release(bo);
 #endif
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  /* DFW: the allocation is destroyed below before its address is freed, so a
+   * page-table build that Bind did not wait for is settled here, before
+   * anything of the buffer is released. A no-op unless the deferral switch
+   * is on and no submission has named the buffer. A failed wait leaves the
+   * space terminal and the buffer registered, as a failed unmap does. */
+  if(bo->Gpuva.Bound && !b->Gpuva.Terminal &&
+     !AgxWin32GpuvaSettle(&b->Gpuva,&bo->Gpuva)) return 0;
+#endif
   if(bo->Backing.CpuAddress) {
     if(AgxWin32NativeBoUnmap(b->Buffers.Screen,&bo->Backing)!=AgxWin32NativeBoSuccess)
       return 0;
