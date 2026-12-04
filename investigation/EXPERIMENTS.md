@@ -95403,3 +95403,26 @@ BENCH ADDENDUM (K48SO part SO, before the run, 2026-12-04):
 - First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
 - Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3082.sh sha256 63a1b5c6c5ed68dc (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d64611e6f.
+
+EXP3082 ACTUAL 2026-12-04T01:09:09Z (refs EXP3082 HARDWARE BEFORE; KIT-K48SO-8729d2a8e 0c1c92a0, part SO, diagnostic package AGX-K48MUT-8729d2a8e-signed 30.0.3016.0 bd0cc042; chain3082.sh; evidence .local/experiments/EXP3082-k48so):
+- Kit selftest SELFTEST_PASS rc=0 at 23:47:23Z; seal re-check after it bad 0; chainlint PASS including check (8) (tool output). Armed 23:47:41Z from /tmp; the wrapper waited by epoch to 00:00:05Z (first chain across midnight).
+- "STANDING_PAIR 23e826a5+170a91b4"; LASTKNOWN_FRESH PASS (prev_guest=EXP3081-l1cse2, live); DISKGATE2 PASS (ssd_free_mib=34177, need 32534).
+- Defender step at 00:00:13Z: "SIGUPD_BEFORE av=1.463.592.0", "SIGUPD_AFTER av=1.463.592.0". Quiet loop try=1 busy=0. Samples at 00:24:17Z, 00:24:33Z and 00:24:49Z: HOSTSUITES7 NONE + MoUsoCoreWorker=0. "KIT_LAUNCH_ACTUAL (planned 002500)".
+- Kit start: "BASE_PREV CHECK_INSTALLED bound FAIL device[Error problem 28]" (kit after kit on the same guest; known behaviour).
+- Steps clean (resets 0, tdr 0, bugcheck 0). "TOOL_SUITE PASS=119 FAIL=0". "PERF_GATE gravitymark_hd_perf PASS worst=47.646 baseline=47.007 delta=+1.36%".
+- Gates: oF and SO both "K48_GATE_VERDICT PASS_SORTED" (no float word differs); "K48SO gates passed [SO]".
+- Arms (n/median ms): oF1 3202/0.7320, SO 3218/0.6435, SM 3218/0.6447, SOR 3216/0.6466, oF2 3196/0.7313, oK1 3682/0.4102. Every arm guard: resets 0, tdr 0, bugcheck 0, wer 0.
+- Registered read, verbatim:
+  - "K48SO_BASE oF1 0.7320 oF2 0.7313 drift 0.0007 r 0.0015"
+  - "K48SO_REF_CONTROL oK1 0.4102 want 0.4108 dev 0.0006 r 0.0015 WITHIN (reported only: EXP3062 references are from the old pair)"
+  - "K48SO_INSTRUMENT SM saving 0.0869 CI [0.0851, 0.0886] want 0.0883 +- 0.0030 PASS"
+  - "K48SO_VERDICT SO INCONCLUSIVE (|SO - SOR| 0.0031 > r 0.0015: drift)"
+- Per arm, jobsplit3 73be5c36 (fps | compute_exact ms/frame | cov | render_span | anchor s) with [v2] (armjobs.sh; evidence/jobsplit-v3v2.txt):
+  - oF1 54.737 | 11.199 | 1.000 | 6.280 | 10.06 [10.795]
+  - SO 55.227 | 11.096 | 1.000 | 6.260 | 10.41 [10.649]
+  - SM 55.103 | 11.116 | 1.000 | 6.277 | 10.27 [10.693]
+  - SOR 55.044 | 11.121 | 1.000 | 6.270 | 10.23 [10.699]
+  - oF2 54.834 | 11.199 | 1.000 | 6.270 | 10.26 [10.747]
+  - oK1 63.183 | 10.403 | 1.000 | 4.698 | 10.20 [9.995]
+- End: "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3022.0-matches-record"; DISK_END ssd=32004 OK; DW_BREACH_LINES 0; DEFJUDGE 10/10 OK (1.463.592.0 constant); "HOSTSUITES_SAMPLES 264 nonnone=0". "CHAIN3082_END rc=0" at 01:07:49Z; guest left up.
+- Verdict: INCONCLUSIVE (registered: SO and its repeat SOR differ by 0.0031 > r 0.0015). The instrument check passes on the new pair. Raw, no verdict: SO 0.6435 / SOR 0.6466 against SM 0.6447, all about 0.085-0.088 under the oF mean.
