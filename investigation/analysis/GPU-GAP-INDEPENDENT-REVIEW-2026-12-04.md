@@ -2841,3 +2841,35 @@ disassembler's own listings - ND equals the original with the discard marks remo
 original with both kinds removed and nothing else.
 Caveat for NCD: the implicit destination of the mask-stack pop and of the special-register read carry a
 "cache" bit only by the disassembler's model; the kit's output gate is the hardware check.
+
+## 59. Deferred fence wait written (2026-12-04 21:27Z)
+
+Branch `claude/gpu-gap-stall`, two commits on top of P4a: 1b47d7aac (core) and 876c90a55 (wiring).
+Patch `patches/STALL-DFW-on-6b838fa06.patch`. Not compiled with MSVC. Default off.
+
+- Core (`mesa/winsys/agx_win32_gpuva.c/.h`): as designed in 55.2. With the flag set Bind stores the fence on the
+  buffer and does not wait; Submit waits once, before MakeResident, for the highest fence among the buffers it
+  names that no earlier wait covered; `AgxWin32GpuvaSettle` does that for one buffer; Unbind and UnbindAfter
+  settle before freeing the address; a failed wait makes the space terminal and refuses.
+- Wiring: the flag is `APPLE_AGX_D3D12_DEFER_BIND_WAIT=1` exactly, read where the Direct3D 12 owner configures
+  the space (next to the submission-window setting). The buffer-destroy path of the winsys now settles BEFORE
+  the allocation is destroyed - found while wiring: that path destroys the allocation first and frees the
+  address afterwards, so the settle inside Unbind alone would have come too late. With the flag off the settle
+  is a no-op.
+- Receipt: `measure-d3d12-defer-bind {binds that did not wait, waits made later, highest fence waited}` per
+  owner submit, only with the flag on. DEVIATION from the order ("time waited at creation vs at submission"):
+  the module has no clock and the runtime's paging-wait receipt does not know the flag; with the flag on that
+  receipt's site label is no longer reliable (the bind's label is consumed by the next wait). The time is read
+  instead from what already exists: the bind part of the buffer-creation receipt (must fall) and frame 2.
+- Tests: `tests/test_gpuva_deferred_fence.py`. Bookkeeping test with mock callbacks: RED against the old module
+  (does not compile: no such flag), GREEN against the new - off = today's call order; on = no wait at bind, one
+  wait for the highest needed fence before MakeResident, no second wait, a submission naming only the first
+  buffer waits only to its fence, Settle waits exactly once, Unbind waits before the free, a failed wait is
+  terminal and never reaches submit. Wiring test on the sources. Two test harnesses that built the buffer struct
+  positionally got the new field. Module suites run with it: 24 tests OK (2 skipped), one unrelated harness
+  already fails on the base commit.
+- NOT verified, and the reason the flag must stay a test-launch switch for now: every other path that hands a
+  buffer's GPU address to the kernel outside Submit. Checked by reading: buffer destroy (covered), address free
+  (covered), reserved-texture mapping (waits itself). Not checked: private escapes that carry addresses,
+  presentation, any kernel-side copy that reads through the GPU mapping.
+- Experiment: launch 4 of KIT-STALL (cold pool, flag on) against launch 3 (cold pool, flag off), as in 55.2.
