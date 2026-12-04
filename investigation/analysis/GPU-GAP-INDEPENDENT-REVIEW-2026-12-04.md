@@ -2212,3 +2212,132 @@ first use instead of at creation; the note of 2026-11-11 closed "deferred backin
 262 MiB of 550 MiB are never referenced. That closes "never backed", not "backed later, outside the two
 scored frames". Whether later backing helps the score depends on whether the pages are first touched in
 frames 2-3 anyway; the texture uploads say many are.
+
+## 49. Allocation part of the start stall as a production design (2026-12-04, written 20:2xZ, see commit time)
+
+Read first (state file and ledger digests of 2026-11-10 / 11): the six parked variants and one declined idea.
+| variant | what was run | verdict on record |
+|---|---|---|
+| cache-attribute conversion | probe, cached vs write-combined arms | not the cost (ratio 1.00) |
+| reuse direction (Windows hands the same pages back) | same probe | not the cost |
+| deferred backing | census of never-referenced bytes: 262 of 550 MiB | closed |
+| allocate-ahead on a thread | = prefill, see next row | "not a free branch" |
+| prefill (background worker) | three hardware runs; last one: allocation 3.23 -> 2.08 s, bind paging 2.24 -> 3.54 s, stall 8.29 -> 8.15 s | work moved, did not shrink |
+| chunk ladder (256 KiB chunks) | one boot: 13.25 ms per slab against 5.6-6.4 | rejected |
+| larger permanent cache | never run; declined: helps a relaunch only, holds gigabytes idle | - |
+Kernel reading on record: with "contiguous chunks required" Windows runs one contiguous search PER CHUNK and one
+whole-TLB invalidation broadcast per chunk; without "required" it converts once per call.
+
+Cost model from sec 48 (M): 0.18 ms per MiB while Windows has ready 2 MiB pages (about 1.5 GiB per launch),
+then 1.2 to 2.7 ms per MiB. A launch needs 2.8 GiB. Frame 2 of the FULL run is 2.90 s; its allocation is about
+1.4 s, plus the scene call 0.41 s if that is slab-bound (sec 51).
+
+All four options are owned by the kernel driver's pool. Common invariants: a granule handed out is four
+adjacent, 16 KiB aligned guest pages below the hypervisor's physical limit, zeroed before it reaches user mode;
+growth stops and memory is returned at Windows' low-memory signal as today; no path may hold the pool lock
+across a Windows allocation on behalf of another process' paging.
+
+(a) Boot-time reserve: take N MiB of 2 MiB slabs shortly after start, hold them, return under pressure.
+- What Windows offers: the MDL allocator with the "ready large pages only" flag (what our fast path uses;
+  25 us per slab); the contiguous-memory allocators (one search per block; the record has one 1 GiB block
+  granted in 374 ms on some boots and refused on others); the low / high memory condition events we already
+  use. Other integrated-graphics drivers do not do this: either Windows' video memory manager allocates
+  ordinary 4 KiB pages for them, or the firmware reserves memory before Windows starts and the driver reports
+  it as dedicated memory. The second form is the recognised one for memory Windows never owns. (General
+  knowledge of the driver model, not re-read in the WDK today.)
+- The open fact that decides (a): a launch finds only about 1.5 GiB of ready large pages. If we take them at
+  boot, does Windows produce more by the time an application starts? If yes, a reserve of 1.3 GiB covers the
+  expensive part of the first launch. If no, a boot reserve only moves which 1.5 GiB are cheap, and the rest
+  would have to be built by the slow path while idle (about 3.6 s of processor time once, and 1.3 GiB held).
+- Failure / pressure: reserve is a cache, never a promise; dropped whole at the low-memory signal.
+- Smallest experiment: registry value "reserve slabs" (default 0). One boot with 650 slabs taken 30 s after
+  start with the ready-large-page flag only. Read at the first launch: slabs served fast / chunked.
+  Prediction if Windows refills: chunked slabs of the launch 690 -> under 100, frame 2 allocation 1.4 -> at
+  most 0.3 s, frame 2 about 2.9 -> 1.8 s or less. If it does not refill: all numbers unchanged, and (a) is
+  closed in this form.
+
+(b) Background pre-grow (a worker keeps free slabs ahead of demand).
+- This is the prefill. It ran on hardware three times, the last time with the paging worker on its own queue:
+  the allocation left the render thread and the paging worker became slower by about the same amount. The
+  recorded mechanism (hypothesis there) fits the kernel reading: 32 broadcast TLB invalidations per slab hit
+  every other thread while the load runs.
+- So the search cannot be hidden behind the application's load phase on this guest: it taxes the load itself.
+  Prediction for another plain run: frame 2 within 0.2 s of today. No experiment proposed.
+- It becomes new only (1) while no client is rendering (that is (a) built by the slow path), or (2) after the
+  per-slab price is made small by (c).
+
+(c) Relaxed contiguity: ask without "required", keep what is naturally aligned.
+- The old probe arm of this kind cost 440 us per 2 MiB (0.22 ms per MiB, zeroing included) and found NO usable
+  granule - but it tested 64 KiB granules in the ORDER of the page list. The hardware needs 16 KiB groups, and
+  the order of the list does not matter: the pool can sort the page numbers and take every complete aligned
+  group of four as a granule.
+- Yield: unknown, and I will not guess a number. For it: 64 KiB aligned free runs are plentiful at that point
+  (the slow path finds 32 per slab, 22,000 per launch). Against it: an unconstrained request is served from
+  Windows' free lists in their own order, which for recently freed pages is scattered.
+- Misaligned remainder: an MDL cannot be freed in part. Either the whole MDL is freed when the yield is under
+  a threshold (and the slab falls back to today's path), or the remainder stays allocated but unused and is
+  charged to the pool's budget. With yield y the price is 0.22 / y ms per usable MiB and (1 - y) of the memory
+  is waste.
+- Cost in the driver: the granule becomes 16 KiB (four times the bookkeeping and mapping entries; binding
+  cost per MiB may rise) or stays 64 KiB with set-based acceptance at a lower yield.
+- Smallest experiment (receipt only, no behaviour change, the old probe's slot): at the first slab that falls
+  to the chunked path, allocate 8 x 2 MiB (i) with no contiguity flag and (ii) with "prefer contiguous"; sort
+  the page numbers; report complete aligned groups at 16 KiB and at 64 KiB, and the time; free.
+  Rule: 16 KiB yield at least 0.8 at no more than 0.5 ms per MiB -> worth building; then frame 2 allocation
+  1.4 -> at most 0.4 s. Yield under 0.5 -> (c) is closed.
+
+(d) Retention constants as registry values.
+- Helps a relaunch only; as a product default it is the declined "larger permanent cache".
+- As an experiment it is the cheapest check of the model itself and of the scene call (sec 48, 51):
+  second launch inside the delay, frame 2 allocation at most 0.25 s.
+
+Outside the pool, for the owner's decision rather than an experiment: memory reserved by the boot chain before
+Windows starts (contiguous by construction, no search ever, reported as dedicated memory). It costs that much
+RAM for everything else, permanently; 1.3 GiB would cover exactly the part of a launch that is expensive today.
+
+Order I recommend: the (c) probe first - it is pure measurement and the only option that could remove the
+price at its source without holding memory. Then the (a) refill check. (d) only if a model check is wanted.
+macOS informs none of them further: it has no search to avoid (sec 48a).
+
+## 50. Texture uploads: where the passes come from, and what Asahi does
+
+Ours (R, `level_upload` in the user driver), per level:
+1. copy the level out of the application's mapped upload buffer into a heap buffer. That mapping is
+   write-combined, so this is an uncached read. The copy was added because re-arranging straight from the mapping
+   did scattered uncached reads.
+2. re-arrange the texels into the GPU's tiled layout, heap to heap.
+3. copy the tiled level into the level ring, a CPU-visible GPU buffer (write-combined, sequential).
+4. GPU copy from the ring into the texture.
+At 4.3 ms for a 1 MiB level, steps 2 and 3 cannot be the bulk (cached passes over 1 MiB take a fraction of a
+millisecond on this CPU). The uncached read of step 1 is the likely owner (I; not timed per step).
+
+Asahi (R, local Mesa and kernel sources):
+- OpenGL driver: the application writes into a malloc'ed staging area; at unmap ONE pass re-arranges it straight
+  into the texture's own CPU mapping. No ring, no GPU copy. If the texture is busy it uses a staging texture
+  and a GPU blit instead.
+- Vulkan driver: buffer-to-image copies are done on the GPU (a meta copy that reads the buffer through a linear
+  view), no CPU pass at all.
+- Kernel driver: buffers are mapped write-combined by default and CACHED when user space asks for a
+  "writeback" buffer; the Vulkan driver asks for that for host-cached memory types, query pools and scratch.
+  So cached CPU mappings of GPU buffers are in normal use on this hardware.
+
+Smallest change that removes a pass, in order of expected effect:
+- give buffers the CPU reads (upload sources read by us, readback heaps) a cached mapping, as Asahi does for
+  writeback buffers; step 1 then disappears. This touches the pool's cache-type rule (every page is allocated
+  write-combined today), so it is not small in the kernel driver.
+- or keep the mappings and move the re-arrangement to the GPU for uploads (the Vulkan driver's way): steps 1-3
+  disappear, one GPU job per batch of levels.
+- cheapest code change, smallest effect: re-arrange from the heap copy directly into the ring (drop step 3).
+Before any of them, one receipt-only timing of steps 1 / 2 / 3 for the 1 MiB levels decides which.
+Prediction: step 1 is at least 70 % of the 4.3 ms.
+
+## 51. Scene set-up call: what it does
+
+(R) One call grows the process' tile buffer window by a step of 128 KiB blocks. Per block: two pool leases (each
+takes and releases the pool lock; a lease can make the pool fetch a new slab from Windows; a slot that is not
+known clean is mapped and zeroed), then eight page-table updates, one per 16 KiB page. With the recorded growth
+of about 1011 blocks that is about 2000 leases and 8100 single-page updates in 0.41 s.
+Two candidate owners, not separable from the user-mode log: (i) about 63 new slabs on the slow path, 0.35 s at
+5.5 ms each; (ii) 8100 page updates if each is its own call into the hypervisor - 0.41 s would be 50 us each.
+The retention run separates them: (i) vanishes with retained slabs, (ii) does not. The kernel driver's own
+counters (slab time, lease zeroing, mapped pages) before and after the frame would too, without any change.
