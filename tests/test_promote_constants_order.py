@@ -7,12 +7,7 @@ the guest (MSVC UCRT) and the offline fixture (host libc): fixture vs hardware r
 only the tie order changes. The test fails if:
 - the projected priority_compare returns 0 for two distinct constants, is not antisymmetric, or is not transitive
   (exhaustive over small sets with equal priorities, sizes 1 / 2 / 4 and distinct values), or does not keep the
-  upstream ties under the kill switch APPLE_AGX_LATENCY_SCHED=0 (the pinned compiler) or under exactly
-  APPLE_AGX_PROMOTE_LEGACY=1 (the PO1 kit's off arms), or any other legacy value leaves the total order;
-- APPLE_AGX_PROMOTE_LEGACY=1 does not bring back the tie-order dependence of the fixture compiles (the off arms would not
-  compile what 3036 compiled), or a value other than exactly "1" changes a default compile; the 82 stand-in compiles with
-  APPLE_AGX_PROMOTE_LEGACY=1 must equal the pre-PO1 off pin (tests/data/promote_legacy_off_fnv.json, the c1c059c62^ pin of
-  tests/data/l1_gm_compute_off_fnv.json, which now pins the PO1 compile);
+  upstream ties under the kill switch APPLE_AGX_LATENCY_SCHED=0 (the pinned compiler);
 - the fixture's qsort is not the test shim (tests/agx_test_qsort.c), so the corpus check below would pass vacuously;
 - the compile of one of the four tracked kernels (k48, k49, traversal, de951f8f) depends on the qsort tie order, or more
   than PO1_REMAINING of the 82 do (the remaining ones are the NIR sorts nir_opt_reassociate cmp_rank and nir_opt_preamble
@@ -31,7 +26,6 @@ from test_d3d12_shared_load_cse import ROOT_VIEWS, CAPS, clean_env
 
 PO1_REMAINING = 9          # kernels whose binary still depends on the tie order through the two NIR sorts (2026-12-04)
 RECEIPTS = ROOT / 'tests/data/promote_order_receipts.json'
-LEGACY_PIN = ROOT / 'tests/data/promote_legacy_off_fnv.json'
 TRACKED = {'k48': 'a8260e4297efffb3', 'k49': '6cf11e8ab1db88bf', 'traversal': '97ae4b027aa43c6c',
            'de951f8f': 'de951f8f520e6881'}
 
@@ -91,7 +85,7 @@ class ComparatorIsTotal(unittest.TestCase):
         cls.module = load(SCRIPT, 'po1_latency_schedule')
         cls.upstream = (cls.mesa / 'src/asahi/compiler/agx_opt_promote_constants.c').read_text()
 
-    def totals(self, text, kill=None, legacy=None):
+    def totals(self, text, kill=None):
         with tempfile.TemporaryDirectory(prefix='po1-') as tmp:
             src = Path(tmp) / 'h.c'
             src.write_text(HARNESS % {'decls': comparator_source(text)})
@@ -99,7 +93,7 @@ class ComparatorIsTotal(unittest.TestCase):
             r = subprocess.run(['cc', '-std=c11', '-w', str(src), '-o', str(exe)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
             out = subprocess.run([str(exe)], capture_output=True, text=True, check=True,
-                                 env=clean_env(APPLE_AGX_LATENCY_SCHED=kill, APPLE_AGX_PROMOTE_LEGACY=legacy)).stdout
+                                 env=clean_env(APPLE_AGX_LATENCY_SCHED=kill)).stdout
         return dict(kv.split('=') for kv in out.split()[1:])
 
     def test_upstream_comparator_has_ties(self):
@@ -116,14 +110,6 @@ class ComparatorIsTotal(unittest.TestCase):
         projected = self.module.FILES['src/asahi/compiler/agx_opt_promote_constants.c'](self.upstream)
         self.assertEqual(self.totals(projected, kill='0'), self.totals(self.upstream))
         self.assertEqual(self.totals(projected, kill='16')['zero'], '0')
-
-    def test_legacy_switch_is_exactly_one(self):
-        # APPLE_AGX_PROMOTE_LEGACY=1: the upstream comparator (the PO1 kit's off arms); anything else: the total order
-        projected = self.module.FILES['src/asahi/compiler/agx_opt_promote_constants.c'](self.upstream)
-        self.assertEqual(self.totals(projected, legacy='1'), self.totals(self.upstream))
-        for value in ('0', '2', ' 1', '1 ', 'true', ''):
-            with self.subTest(value=value):
-                self.assertEqual(self.totals(projected, legacy=value)['zero'], '0')
 
     def test_priority_still_decides_first(self):
         projected = self.module.FILES['src/asahi/compiler/agx_opt_promote_constants.c'](self.upstream)
@@ -145,11 +131,10 @@ class TieOrderCorpus(unittest.TestCase):
         cls.rv = json.load(open(ROOT_VIEWS))['root_views']
         cls.caps = sorted(c.name[:16] for c in CAPS.glob('*-s5-r0.bin') if c.name in cls.rv)
 
-    def compile(self, h, mode=None, legacy=None):
+    def compile(self, h, mode=None):
         args = [str(CAPS / f'{h}-s5-r0.bin'), '--production', f'--root-views={self.rv[f"{h}-s5-r0.bin"]}',
                 '--soft-fault-loads', f'--tag={h[8:]}']
-        r = subprocess.run([str(self.binary), *args], env=clean_env(AGX_TEST_QSORT=mode, APPLE_AGX_PROMOTE_LEGACY=legacy),
-                           capture_output=True, text=True,
+        r = subprocess.run([str(self.binary), *args], env=clean_env(AGX_TEST_QSORT=mode), capture_output=True, text=True,
                            timeout=300)
         self.assertEqual(r.returncode, 0, r.stderr[-3000:])
         w = next(l for l in r.stdout.splitlines() if l.startswith('COST ')).split()
@@ -168,32 +153,6 @@ class TieOrderCorpus(unittest.TestCase):
             with self.subTest(kernel=name):
                 self.assertNotIn(h, moved)
         self.assertLessEqual(len(moved), PO1_REMAINING, [h[8:] for h in moved])
-
-    def test_legacy_switch_restores_the_tie_dependence(self):
-        # the off arms must compile what the 3036 package compiled: with APPLE_AGX_PROMOTE_LEGACY=1 the tie order moves
-        # binaries again (the upstream comparator), without it (or with any other value) it does not for the tracked
-        # kernels, and a non-"1" value is the default compile
-        probe = list(TRACKED.values()) + ['2308298b53aff18d', '9aa3f9aaf71c9106', 'e415b41eb74fd86e']
-        moved = lambda legacy: {h for h in probe
-                                if self.compile(h, 'stable', legacy)['binary-fnv'] != self.compile(h, 'reverse', legacy)['binary-fnv']}
-        legacy, default = moved('1'), moved(None)
-        self.assertTrue(default < legacy, (sorted(default), sorted(legacy)))
-        self.assertFalse(set(TRACKED.values()) & default)
-        for h in TRACKED.values():
-            with self.subTest(kernel=h[8:]):
-                self.assertEqual(self.compile(h, 'stable', '2')['binary-fnv'], self.compile(h, 'stable')['binary-fnv'])
-
-    @unittest.skipUnless(LEGACY_PIN.exists(), 'pre-PO1 off pin missing')
-    def test_legacy_switch_is_the_pre_po1_compile(self):
-        pin = json.loads(LEGACY_PIN.read_text())
-        self.assertEqual(sorted(pin), sorted(c.name for c in CAPS.glob('*-s5-r0.bin')))
-        for name, want in sorted(pin.items()):
-            with self.subTest(capture=name):
-                r = subprocess.run([str(self.binary), str(CAPS / name), '--soft-fault-loads'],
-                                   env=clean_env(APPLE_AGX_PROMOTE_LEGACY='1'), capture_output=True, text=True, timeout=300)
-                self.assertEqual(r.returncode, 0, r.stderr[-3000:])
-                cost = next(l for l in r.stdout.splitlines() if l.startswith('COST ')).split()
-                self.assertEqual(cost[cost.index('binary-fnv') + 1], want)
 
     @unittest.skipUnless(RECEIPTS.exists(), 'reference receipts come from the first fixed-package run')
     def test_fixture_equals_hardware_receipts(self):

@@ -3372,8 +3372,6 @@ def project_waits(text):
 # uniform layout differed between the guest (MSVC UCRT) and the offline fixture (host libc): fixture vs hardware receipts
 # 2308298b 2329/16970, 9aa3f9aa 943/6882, e415b41e 884/5960, and 64 of the 82 GM compute kernels change binary with the tie
 # order (tests/test_promote_constants_order.py, tests/agx_test_qsort.c). A total order removes the dependence.
-# APPLE_AGX_PROMOTE_LEGACY=1 (exactly "1") selects the upstream comparator for the PO1 kit's off arms (one-boot A/B against
-# the 3036 compile); a promotion build that keeps PO1 removes the switch (no diagnostics in standing).
 PROMOTE_ORDER_ANCHOR = """static int
 priority_compare(const void *A_, const void *B_)
 {
@@ -3386,18 +3384,14 @@ priority_compare(const void *A_, const void *B_)
    return constant_priority(*B) - constant_priority(*A);
 }
 """
-PROMOTE_ORDER = """/* PO1: the upstream comparator (equal priorities tie, the C runtime's qsort
- * orders them) when APPLE_AGX_LATENCY_SCHED=0 (the pinned compiler) or
- * APPLE_AGX_PROMOTE_LEGACY=1 (the PO1 kit's off arms: the 3036 compile).
- * Exactly "0" / exactly "1"; read once. */
+PROMOTE_ORDER = """/* PO1: APPLE_AGX_LATENCY_SCHED=0 stays the pinned compiler (ties as upstream) */
 static bool
 agx_win32_promote_pinned(void)
 {
    static int pinned = -1;
    if (pinned < 0) {
       const char *env = getenv("APPLE_AGX_LATENCY_SCHED");
-      const char *legacy = getenv("APPLE_AGX_PROMOTE_LEGACY");
-      pinned = (env && env[0] == '0' && !env[1]) || (legacy && legacy[0] == '1' && !legacy[1]);
+      pinned = env && env[0] == '0' && !env[1];
    }
    return pinned;
 }
