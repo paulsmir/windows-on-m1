@@ -984,7 +984,7 @@ described in my words. CA = confirmed in assembly, I = inferred. No J313 user-dr
   - Serial encoder (Metal's default): one barrier word after every dispatch, unconditionally. There is no
     dependency tracking on this path.
   - Concurrent encoder: nothing between dispatches. Ordering is then the application's own memory-barrier calls
-    (the entry points exist; that they reach the same barrier encoder is I).
+    (CA for the scope form: the memory-barrier entry calls the same barrier encoder).
 - The barrier word (CA): 0x60000160, or 0x60001560 when a per-context flag is set. The flag is accumulated per
   dispatch from the kernel's resource-usage masks intersected with the context's bound-resource masks, and cleared
   after each barrier. So bits 5, 6 and 8 always, bits 10 and 12 only when a kernel since the last barrier used a
@@ -1011,3 +1011,11 @@ Not read yet: the two masks behind the wider word; the newer encoding variant of
 end of a command scope); the virtual-substream path; the coalescing resource tracker (present, only a debug caller
 found); F2 (framebuffer / store-action / render-pass restart functions located, not read); F3 (an indirect
 threadgroup-optimisation kernel is inserted by the driver for indirect dispatches: located, not read); F4.
+
+Addendum (16:05Z, CA for the call structure, conditions not read):
+- An indirect dispatch has two forms in Apple's driver. The plain one encodes the indirect parameters and enqueues
+  the user kernel. The other first runs a small driver kernel of its own (a "threadgroup optimisation" kernel built
+  once per device), with barriers around it, and then the user kernel. So on Apple an indirect dispatch can be two
+  launches and up to three barrier words where ours is one launch and one barrier. GravityMark issues 74 indirect
+  dispatches per frame (16.2). When Apple takes the second form is not read yet; it matters for every per-launch
+  comparison in 17.4 and for F3.
