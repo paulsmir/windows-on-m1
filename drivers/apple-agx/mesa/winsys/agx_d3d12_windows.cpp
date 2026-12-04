@@ -4429,6 +4429,18 @@ static bool level_stage_read_enabled() {
   return value == 1;
 }
 
+/* P4 (start stall, receipt only): the three CPU passes of one level upload,
+ * timed for levels of at least AGX_D3D12_LEVEL_TIME_MIN_BYTES:
+ * measure-d3d12-level-upload-time {width | height << 16, KiB,
+ *   us of the copy out of the mapped upload buffer (0 when
+ *   APPLE_AGX_D3D12_LEVEL_STAGE_READ=0: the tiling pass then reads the mapping),
+ *   us of the re-arrangement into the tiled layout,
+ *   us of the copy into the level ring}.
+ * Four counter reads per level; nothing else changes. */
+#define AGX_D3D12_LEVEL_TIME_MIN_BYTES 0x40000ull
+static LONGLONG qpc_now();
+static UINT qpc_us(LONGLONG ticks);
+
 static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
                             struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox) {
   struct pipe_context *pipe = owner->Context;
@@ -4477,6 +4489,7 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
   }
   const void *linear = bmap;
   const unsigned long long span = bbox.width > 0 ? static_cast<unsigned long long>(bbox.width) : 0ull;
+  const LONGLONG time_read = qpc_now();
   if (span && level_stage_read_enabled()) {
     if (owner->LevelLinearBytes < span) {
       void *staged = HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(span));
@@ -4491,7 +4504,9 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
       linear = owner->LevelLinear;
     }
   }
+  const LONGLONG time_tile = qpc_now();
   const int tiled = AgxWin32AsahiTileLevel(texture, copy->Level, owner->LevelScratch, bytes, linear, copy->Pitch);
+  const LONGLONG time_tiled = qpc_now();
   pipe->buffer_unmap(pipe, btransfer);
   if (!tiled) return S_FALSE;
   if (place == 1) {
@@ -4503,9 +4518,11 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
     owner->LevelRingUsed = 0ull;
     offset = 0ull;
   }
+  const LONGLONG time_ring = qpc_now();
   memcpy(static_cast<unsigned char *>(owner->LevelRing.Cpu) + static_cast<size_t>(offset), owner->LevelScratch,
          static_cast<size_t>(bytes));
   MemoryBarrier();
+  const LONGLONG time_done = qpc_now();
   if (!AgxWin32AsahiCopyToLevel(pipe, texture, copy->Level, copy->Layer,
                                 static_cast<struct pipe_resource *>(owner->LevelRing.Resource), offset, bytes))
     return S_FALSE; /* nothing reads the span: it is reused as free */
@@ -4515,6 +4532,11 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
   receipt("measure-d3d12-level-upload", S_OK, static_cast<UINT>(tbox.width) | (static_cast<UINT>(tbox.height) << 16),
           copy->Level | (copy->Layer << 16), static_cast<UINT>(bytes >> 10), static_cast<UINT>(offset >> 10),
           owner->LevelRingDrains);
+  if (bytes >= AGX_D3D12_LEVEL_TIME_MIN_BYTES)
+    receipt("measure-d3d12-level-upload-time", S_OK,
+            static_cast<UINT>(tbox.width) | (static_cast<UINT>(tbox.height) << 16), static_cast<UINT>(bytes >> 10),
+            linear == bmap ? 0u : qpc_us(time_tile - time_read), qpc_us(time_tiled - time_tile),
+            qpc_us(time_done - time_ring));
   return S_OK;
 }
 
