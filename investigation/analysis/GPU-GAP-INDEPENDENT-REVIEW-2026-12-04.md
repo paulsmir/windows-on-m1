@@ -580,3 +580,94 @@ Design text.
 - CPU cost of a replay lookahead.
 - Apple's pass configuration for encoders 16 and 17, and what encoder 17 is.
 - Fragment shaders e22a5191 (R5) and 42322fdf (R7): still not captured.
+
+## 16. Expansion-kernel cost model (Task B) and C0 per-kernel attribution (Task A), 2026-12-04 15:00-15:20Z
+
+### 16.1 Expansion kernel: model and the prediction registered before KIT-STHR
+
+- Source (R): one CDM launch per counted draw, 32 threads per group, grid = threads ? threads : capacity + 1,
+  capacity = min(MaxCount, power of two >= 16384 and >= 4 x largest reported count). The policy (rc89) dates from
+  2026-10-28, before the line's prelude figures of 2026-11-10. An idle work-item runs about 12 instructions and no
+  store; a record work-item copies the USC template byte by byte and writes the VDM words; every launch ends with
+  the full CDM barrier.
+- Model (I): time per call = L + groups x g + records x r.
+- Calibration: the line's three prelude figures fit a + n x b with b = 0.017..0.023 ms per call and
+  a = 0.017..0.025 ms per prelude batch (I). The seven folded kernels then cost 0.12..0.16 ms per frame: the
+  ceiling of any saving. Whole-GPU throughput from C4 is about 1.5e6 thread-instructions per microsecond (M,
+  3180e6 static thread-instructions in 2.105 ms), so neither the 16235 idle items nor ~150 records explain 20
+  microseconds per call. L or g carries it; the source cannot say which.
+- Prediction sent to the architect at 15:00Z: saving central 0.02 ms per frame, range 0.005..0.06, hard bound 0.16;
+  t256 = t1024 within noise; split C4 4/7, C0 2/7, C2 1/7; C6 and renders unchanged. The line's range is
+  0.02..0.12. If the saving is below 0.02 the cost is the launch, and the lever is fewer launches (seven -> three).
+- NOT VERIFIED: records per call and the capacity in use (no receipt carries the feedback words).
+
+### 16.2 C0 is a chain of launches, not a throughput load (M)
+
+- Per frame C0 = 128 launches (46 of them indirect), 48 distinct kernels; C2 = 38 launches (28 indirect), 27 kernels;
+  C4 = 1; C6 = 6. CORRECTION to 15.1: "128 dispatches + 46 indirect" double-counted; the 128 include the 46.
+- Static direct work (groups x block x instructions): C0 250e6, C2 0.3e6, C4 3180e6, C6 283e6 thread-instructions,
+  against exact times 5.935 / 2.507 / 2.105 / 0.703 ms. C0 does a twelfth of C4's work in almost three times the
+  time; C2 does next to nothing in 2.5 ms. Neither is bound by instruction throughput.
+- Split-replay arm EXP3085 auto1 (same compile as 3040; C0 cut before each of 8 tracked launches; job exact, n 2929):
+  first 89 launches 2.769 ms (31 microseconds each); 7aa43c6c launches 1-4: 0.026 / 0.093 / 1.371 / 0.385;
+  its 5th launch plus 21 more 0.393; 97efffb3 alone 0.808; b1db88bf alone 0.254; 520e6881 plus 10 more 0.430.
+  The nine jobs sum to 6.53 ms, 0.47 above the line's merged C0 figure for this arm (6.056): the split adds a
+  per-job cost, so these are shares, not absolute times.
+- So about 2.8 ms of C0 sits in four launches (two of 7aa43c6c, 97efffb3, b1db88bf) and about 2.8 ms in 89 small ones.
+- Apple's C0 by encoder (M, own time): 0.518 / 0.848 / 0.000 / 1.322 / 2.761 / 0.146 ms, blits ~0. Which of our
+  launches belong to which encoder is not known (needs the Metal call trace).
+
+### 16.3 The heavy kernels against Apple's code (M for the counts, I for the pairing)
+
+Ours compiled in production shape from the EXP1969 captures (828 / 827 / 1413 instructions against 801 / 804 / 1118
+on the 3040 receipts: the captures are of an older run configuration, close but not identical).
+
+97efffb3 and b1db88bf pair with an Apple family of eight variants (m196, m201-m204, m206-m208): one loop, three
+atomics and ten stores in the loop on both sides. Loop body:
+
+| | instrs | ALU | device loads | stores | waits | if | pop | mov | select |
+|---|---|---|---|---|---|---|---|---|---|
+| ours 97efffb3 | 186 | 48 | 9 | 10 | 15 | 14 | 15 | 50 | 12 |
+| ours b1db88bf | 191 | 50 | 11 | 10 | 17 | 15 | 16 | 46 | 11 |
+| Apple (8 variants) | 140-142 | 51-53 | 8 | 9-10 | 11-12 | 10 | 10 | 15 | 10 |
+
+- Whole shader: ours 828 instructions, 70 loads, 71 waits; Apple 773-904, 50-77 loads, 34-48 waits. Registers: ours
+  111-127 half-registers, Apple r59-r67: the same pressure.
+- What remains in these two after C-ROW is therefore NOT arithmetic, NOT register pressure and only slightly memory
+  (+1..3 loads, +3..5 waits per iteration). It is register moves (+31..35 per iteration, three times Apple's) and
+  control flow (+4..5 if, +5..6 pop). The moves come in runs of consecutive register-to-register copies, the shape
+  of parallel copies at a merge or loop back-edge (I, from the listing; not traced to the pass that emits them).
+- Bound (I): if loop time followed instruction count, removing the whole excess would return at most
+  0.808 x (1 - 142/186) + 0.254 x (1 - 141/191) = 0.19 + 0.07 = 0.26 ms; the moves alone at most 0.18 ms.
+
+7aa43c6c: no confident pairing. The nearest Apple functions by signature (m211, m205) have a main loop of
+800-890 instructions with 480-560 ALU, 14 threadgroup loads, 19-34 waits, 37-41 if; ours has one loop of 706
+instructions with 239 ALU, 45 threadgroup loads, 53 waits, 65 if, 25 else. If these are the counterpart, ours does
+less arithmetic and far more shared-memory round trips and branches: memory pattern plus control flow. I.
+
+### 16.4 Comparison with the GPU line's C0 figures (read only after 16.2-16.3 were done)
+
+- Agreement: the same kernels carry C0 (traversal 7aa43c6c, k48 = 97efffb3, k49 = b1db88bf). The line measured
+  them by transplanting Apple's code: k48 0.189, traversal 0.3185, k49 0.0858 = 0.593 ms before C-ROW; C-ROW
+  returned 0.107 on k48 and about 0.02 on the others. Left: k48 ~0.08, k49 ~0.08, traversal ~0.30.
+- My bound for k48 + k49 (0.26) is above their measured remainder (~0.16): consistent, and it says loop time does
+  not follow instruction count one to one.
+- Disagreement 1: the line's open levers on these kernels are load order, CSE and overwrite distance (ORDER, L1,
+  WAR). The loop bodies say the remaining difference in k48 / k49 is copies and branches. No note of the line that
+  I searched (BUDGET-CORRECTION, CORDER-GAP, BEFORE-CWAR) names moves or copy coalescing.
+- Disagreement 2: traversal is their largest remainder (~0.30) and the one kernel where I could not pair Apple's
+  code; they could (the transplant ran). Its difference looks like shared-memory traffic, not ordering.
+- Disagreement 3: half of C0 (89 small launches, 31 microseconds each, 2.8 ms) is in nobody's table. Apple's
+  per-launch cost for the same part is unknown.
+
+### 16.5 Candidate lever and its proof (design text, not implemented)
+
+- Lever: fewer register copies in loop bodies: coalesce loop-carried values at the back-edge and merge points in
+  the backend's out-of-SSA / register allocation, for compute kernels.
+- Offline proof: fixture count of `mov` inside the loop body of 97efffb3 and b1db88bf, RED = 50 / 46, GREEN target
+  <= 20, with the instruction count of the body falling by the same amount and no new spill; binary identical for
+  kernels without loops.
+- Prediction: 0.03..0.18 ms per frame on C0 (k48 + k49 only), the low end if the loop is bound by its loads.
+  The split arm reads it directly (97efffb3 and b1db88bf are already tracked tags).
+- Not known: which pass emits the copies; whether the allocator can coalesce them without raising pressure above
+  the occupancy steps (k48 is at 832 threads, below 1024).
