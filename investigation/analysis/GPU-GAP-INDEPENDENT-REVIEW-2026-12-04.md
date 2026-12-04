@@ -1723,3 +1723,23 @@ Our side, one concrete difference this points to (R, our DDI):
 Item (b) is therefore NOT answered for the constants of R3 (+0.3 ms) and R7: the read found no driver-side
 difference, only this possible application-declared one. R7's constant is its pre-3D phase (9.1), which the
 barrier and overlap work addresses, not pass set-up.
+
+## 39. Fender dynamic gating (item c): the kernel driver never calls the switch (2026-12-04 19:08Z)
+
+Question: in which state does macOS leave the gating register (SGX + 0xd06030)?
+
+Read in the J313 kernel driver, 15.7.8 (CA):
+- Only two functions touch offset 0x6030 of the fender block: the "disable dynamic gating" one (sets bit 2) and
+  the "enable" one. No other code in the listing names that offset.
+- Each of the two is referenced by exactly one pointer in the whole kernel image: one slot of the fender
+  controller's virtual table (slots 10 and 11). There is no direct call to either.
+- Virtual calls in this image carry a per-slot 16-bit tag. The tags of these two slots (and of the four slots
+  after them, among them the performance-state override) occur at NO call site in the AGX listing. The method
+  is checked: nine of the ten other slots of the same table do have call sites with their tags.
+
+Result: the kernel driver on this machine never switches dynamic gating on or off at run time. The register
+keeps whatever the reset value, the boot chain or the GPU firmware gave it. So "macOS disables / enables gating
+around work" is not a difference between the systems, and this is not a candidate for the gap.
+
+Not verified: a caller in a kernel extension outside the AGX listing (none is expected to hold this object);
+the register's actual value under macOS (needs a read on the machine in macOS, not requested).
