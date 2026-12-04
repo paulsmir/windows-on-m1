@@ -33,6 +33,8 @@ FEATURES = {
     # KIT-ARW measurement plumbing (APPLE_AGX_ARRIVAL_WAKE_MEASURE, 4cbebfb7b): the in-boot re-read gate and the
     # Wom1ArrivalWake receipt export; the wake itself (Wom1JobArrivalWake, default on) is standing since EXP3123
     "arw-measure": ("Wom1ArrivalWakeLive".encode("utf-16-le"), "Wom1ArrivalWake".encode("utf-16-le")),
+    # position-selective replace (traversal cut series; agx_win32_shader_replace.h, same define)
+    "replace-pos": (b"APPLE_AGX_D3D12_SHADER_REPLACE_POS", b"measure-d3d12-replace-pos"),
 }
 SUFFIXES = {".dll", ".sys", ".exe"}
 

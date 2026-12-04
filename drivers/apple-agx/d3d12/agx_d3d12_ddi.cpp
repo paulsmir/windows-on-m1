@@ -36,6 +36,9 @@ extern "C" {
 #include "render_win32_transport.h"
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 #include "agx_d3d12_windows.h"
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+#include "agx_win32_shader_replace.h" /* position mode: agx_win32_replace_pos_take */
+#endif
 #include "agx_d3d12_tile_mapping.h"
 #include "agx_d3d12_heap_backing.h"
 #include "agx_d3d12_job_barriers.h"
@@ -1572,6 +1575,19 @@ struct AgxD3d12PipelineState {
     /* rc119 receipt-only: the same tag of the PS tokens, set by the first
      * graphics compile; the 7th measure-d3d12-draw value */
     UINT ps_tag;
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* K48 transplant output gate (agx_d3d12_k48_gate.h): the shadow pipeline (the replacement blob), the
+     * dispatch index of the gate (0 = none) and the dispatches seen (counted when the gate or the launch dump names
+     * this pipeline; the launch dump's seq is the same count, agx_d3d12_trav_observe.h) */
+    AGX_D3D12_COMPUTE shadow;
+    UINT gate_nth;
+    volatile LONG gate_seen;
+    /* position mode (APPLE_AGX_D3D12_SHADER_REPLACE_POS): p + 1 (0 = off), the period, the in-frame launch counter
+     * and the shadow dispatches so far */
+    UINT pos_plus1, pos_period;
+    agx_win32_replace_pos_state pos_state;
+    volatile LONG pos_shadow;
+#endif
     UINT cs[1]; /* the CS program, then the VS, the PS, the GS (C27), the HS and the DS (C37) */
 };
 static void PublishPsoIdentity(AgxD3d12PipelineState *pso, AgxD3d12Device *device) {
@@ -4482,8 +4498,16 @@ static VOID APIENTRY ResourceCopy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOUR
 static UINT APIENTRY GetPresentPrivateDriverDataSize(D3D12DDI_HDEVICE, const D3D12DDIARG_PRESENT_0001 *) {
     return 0;
 }
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* position mode: Present DDI calls so far (a launch's frame); the replay of a frame's command lists precedes its
+ * Present call, the order of the measure-d3d12-launch / measure-d3d12-present receipts agx_trav_gate.py reads */
+static volatile LONG g_replace_present_seq;
+#endif
 static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEUE queue_handle,
                              const D3D12DDIARG_PRESENT_0001 *arg, D3D12DDI_PRESENT_0003 *out) {
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    InterlockedIncrement(&g_replace_present_seq);
+#endif
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (out) memset(out, 0, sizeof(*out));
@@ -5459,6 +5483,27 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
     RootViews(root, &pso->root_views);
     pso->compiled = owner ? AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->compute)
                           : E_FAIL;
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* K48 gate mode: the same translation once more, compiled with the replacement (shadow) */
+    if (pso->compiled == S_OK && AgxD3d12OwnerShaderReplaceGate(pso->cs_tag, NULL, 0u)) {
+        AgxD3d12OwnerShaderReplaceForce(1);
+        const HRESULT shadow = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->shadow);
+        AgxD3d12OwnerShaderReplaceForce(0);
+        pso->gate_nth = SUCCEEDED(shadow) ? AgxD3d12OwnerShaderReplaceGate(pso->cs_tag, NULL, 0u) : 0u;
+    }
+    /* position mode: the same shadow compile; the dispatch binds it at one in-frame position */
+    UINT pos_period = 0;
+    const UINT pos_plus1 = pso->compiled == S_OK ? AgxD3d12OwnerShaderReplacePos(pso->cs_tag, &pos_period) : 0u;
+    if (pos_plus1 && !pso->shadow.State) {
+        AgxD3d12OwnerShaderReplaceForce(1);
+        const HRESULT shadow = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->shadow);
+        AgxD3d12OwnerShaderReplaceForce(0);
+        if (SUCCEEDED(shadow)) {
+            pso->pos_plus1 = pos_plus1;
+            pso->pos_period = pos_period;
+        }
+    }
+#endif
 #endif
     const HRESULT result = pso->compiled;
     ReleaseSRWLockExclusive(&pso->compile_lock);
@@ -5625,6 +5670,9 @@ static VOID APIENTRY DestroyPipelineState(D3D12DDI_HDEVICE handle, D3D12DDI_HPIP
     if (device && device->owner && pso && pso->compiled == S_OK) {
         AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->compute);
         AgxD3d12OwnerDestroyGraphics(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->graphics);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+        if (pso->shadow.State) AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->shadow);
+#endif
     }
     if (pso && pso->minmax) {
         for (UINT i = 0; device && device->owner && i < pso->minmax_count; ++i)
@@ -6908,19 +6956,62 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* traversal transplant diagnostics: launch seq (shared with the gate), the overflow observer's phase 0 before the
+     * split so its copies land in the previous job */
+    AgxD3d12PipelineState *gate_pso = const_cast<AgxD3d12PipelineState *>(dispatch.pso);
+    const UINT dump_tag = AgxD3d12OwnerLaunchDumpTag();
+    const bool dumped = gate_pso && !variant && dump_tag && gate_pso->cs_tag == dump_tag;
+    const UINT launch_seq = gate_pso && !variant && (dumped || gate_pso->gate_nth)
+                                ? static_cast<UINT>(InterlockedIncrement(&gate_pso->gate_seen)) : 0u;
+    const bool gated = launch_seq && gate_pso->gate_nth && launch_seq == gate_pso->gate_nth;
+    const bool observed = dumped && !gated && AgxD3d12OwnerTravObserveEnabled();
+    if (observed) AgxD3d12OwnerTravObserve(owner, 0u, launch_seq, bind.uavs, bind.cbvs);
+#endif
     const bool split = dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag);
     if (split) {
         AgxD3d12OwnerSplitBatch(owner);
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
-        /* K48 timing (diagnostic builds; ported from 8729d2a8e for the L1 r2 kit): the replay time of a split
-         * dispatch, after the split submitted the batch before it; the job holding it is the first one submitted
-         * after this and up to the next split */
+        /* K48 timing (diagnostic builds): the replay time of a split dispatch, after the split submitted the batch
+         * before it; the job holding it is the first one submitted after this and up to the next split */
         LARGE_INTEGER now = {};
         QueryPerformanceCounter(&now);
         const UINT v[3] = {dispatch.pso->cs_tag, static_cast<UINT>(now.QuadPart), static_cast<UINT>(now.QuadPart >> 32)};
         AdmissionUmdDiagnostic("measure-d3d12-split-replay", S_OK, v, 3);
 #endif
     }
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* after the split replay record, so the timing tool pairs launches and replays in order */
+    if (dumped)
+        AgxD3d12OwnerLaunchDump(owner, gate_pso->cs_tag, static_cast<UINT>(reinterpret_cast<uintptr_t>(gate_pso)),
+                                launch_seq, dispatch.groups[0], dispatch.groups[1], dispatch.groups[2], bind.uavs,
+                                bind.cbvs);
+    AgxD3d12OwnerK48GatePoll(owner);
+    if (gated) {
+        char gate_dir[MAX_PATH] = {};
+        AgxD3d12OwnerShaderReplaceGate(gate_pso->cs_tag, gate_dir, sizeof(gate_dir));
+        const HRESULT gate_hr = AgxD3d12OwnerK48Gate(owner, pipeline, &gate_pso->shadow, bind.uavs, bind.cbvs, bind.srvs,
+                                                     bind.samplers, dispatch.groups[0], dispatch.groups[1],
+                                                     dispatch.groups[2], indirect.Buffer ? &indirect : nullptr,
+                                                     gate_dir, gate_pso->cs_tag, launch_seq);
+        if (heap) HeapFree(GetProcessHeap(), 0, heap);
+        return gate_hr;
+    }
+    /* position mode: the shadow at the registered in-frame position; one receipt per shadow dispatch
+     * {tag, present seq, in-frame index, position, period, shadow dispatches so far} */
+    if (gate_pso && !variant && gate_pso->pos_plus1) {
+        const LONG frame = g_replace_present_seq;
+        UINT index = 0;
+        if (agx_win32_replace_pos_take(&gate_pso->pos_state, frame, gate_pso->pos_plus1 - 1u, gate_pso->pos_period,
+                                       &index)) {
+            pipeline = &gate_pso->shadow;
+            const UINT v[6] = {gate_pso->cs_tag, static_cast<UINT>(frame), index, gate_pso->pos_plus1 - 1u,
+                               gate_pso->pos_period, static_cast<UINT>(InterlockedIncrement(&gate_pso->pos_shadow))};
+            AdmissionUmdDiagnostic("measure-d3d12-replace-pos", S_OK, v, 6);
+        }
+    }
+#endif
+    /* E4 join: the Dispatch event only for the dispatch that runs below (the gate path above returned without one) */
     /* T8: the Dispatch event, after the split before it (its job starts here) */
     UINT64 etw_sequence = 0;
     if (dispatch.pso) {
@@ -6937,6 +7028,12 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     if (SUCCEEDED(hr) && indirect.Buffer) DiagIndirectArgs(owner, dispatch, args); /* K48G: after the dispatch */
     /* T8: every-dispatch arm: the dispatch's batch ends here, a job of its own */
     if (SplitAllDispatches()) AgxD3d12OwnerSplitBatch(owner);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* the traversal's job ends at its dispatch; the observer's phase 1 lands in the next job */
+    if (dispatch.pso && AgxD3d12OwnerSplitAfterTag() && dispatch.pso->cs_tag == AgxD3d12OwnerSplitAfterTag())
+        AgxD3d12OwnerSplitBatch(owner);
+    if (observed) AgxD3d12OwnerTravObserve(owner, 1u, launch_seq, bind.uavs, bind.cbvs);
+#endif
     if (heap) HeapFree(GetProcessHeap(), 0, heap);
     return hr;
 }

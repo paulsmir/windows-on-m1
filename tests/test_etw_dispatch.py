@@ -137,7 +137,10 @@ class SplitArmTests(unittest.TestCase):
         self.assertLess(recorded, split_after)  # E4: the split after it is the first submit naming it
         self.assertEqual(body.count("AdmissionUmdEtwDispatchRecorded("), 1)
         self.assertIn("etw_sequence = AdmissionUmdEtwDispatch(", body)
-        self.assertEqual(body.count("AgxD3d12OwnerSplitBatch(owner)"), 2)
+        # standing code: exactly the split before and the split after; the K48 transplant's diagnostic split-after
+        # (APPLE_AGX_D3D12_SHADER_REPLACE_BUILD only, never standing) is not part of the arm
+        standing = re.sub(r"#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD\n.*?#endif\n", "", body, flags=re.S)
+        self.assertEqual(standing.count("AgxD3d12OwnerSplitBatch(owner)"), 2)
 
     def test_event_arguments(self):
         body = self.replay()
