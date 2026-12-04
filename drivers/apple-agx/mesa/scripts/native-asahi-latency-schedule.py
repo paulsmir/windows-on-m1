@@ -3456,7 +3456,9 @@ def project_promote_constants(text):
 #       block: break or failed loop test; T before L's header: a jump to the header of an enclosing loop).
 # No kills along the way. A loop is taken as the layout range [header, last block that jumps back to it]. What the
 # argument assumes is checked per function: jumps back go to loop headers only, a loop is entered at its header only,
-# loop ranges are nested or disjoint. Every jump an instruction names (break, break_if, jmp_exec) is taken as an edge
+# loop ranges are nested or disjoint. Every jump an instruction names (all opcodes with a target immediate: break,
+# break_if, jmp_exec any / none / none_after, if, else, while; none_after also to the block behind its target; if / else /
+# while only when the field names another block - it is unset or self-pointing on most of them) is taken as an edge
 # of its own next to the successor lists: the builder leaves some without a successor entry (the jump back at the end
 # of a loop body that always breaks; 9 of the 82 GravityMark kernels have one), and counting it can only refuse more. The one physical flow that is no edge, then-part running into the else-part, needs none: the then
 # threads wait for the join, the else threads for the else block, both kind (1). The pass runs after agx_opt_empty_else,
@@ -3514,10 +3516,27 @@ agx_win32_parked_live(const BITSET_WORD *set, unsigned reg, unsigned nr)
 static bool
 agx_win32_named_jump(const agx_instr *I)
 {
+   /* every opcode with a target immediate (agx_opcodes.py) */
    return I->op == AGX_OPCODE_BREAK || I->op == AGX_OPCODE_BREAK_IF_ICMP ||
           I->op == AGX_OPCODE_BREAK_IF_FCMP ||
           I->op == AGX_OPCODE_JMP_EXEC_ANY ||
-          I->op == AGX_OPCODE_JMP_EXEC_NONE;
+          I->op == AGX_OPCODE_JMP_EXEC_NONE ||
+          I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER ||
+          I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP ||
+          I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP ||
+          I->op == AGX_OPCODE_WHILE_ICMP || I->op == AGX_OPCODE_WHILE_FCMP;
+}
+
+/* if / else / while carry a target field that instruction selection fills
+ * for the if only; on the others it is unset or names the instruction's own
+ * block. Their flow is in the successor lists; the field adds an edge only
+ * when it names another block. */
+static bool
+agx_win32_structured(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP ||
+          I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP ||
+          I->op == AGX_OPCODE_WHILE_ICMP || I->op == AGX_OPCODE_WHILE_FCMP;
 }
 
 static bool
@@ -3559,8 +3578,21 @@ agx_win32_parked_edges(agx_context *ctx, BITSET_WORD *parked, unsigned words)
       agx_foreach_instr_in_block(s, I) {
          if (!agx_win32_named_jump(I))
             continue;
+         if (agx_win32_structured(I) && (!I->target || I->target == s))
+            continue;
          if (!I->target) {
             ok = false;
+            continue;
+         }
+         /* jmp_exec_none_after lands BEHIND its target block (which may be
+          * its own block): the block laid out after it. It is taken only
+          * with no thread active, so no thread waits on it; counted all the
+          * same, at its real destination. */
+         if (I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER) {
+            if (pos[I->target->index] + 1 < n) {
+               from[nr_edges] = pos[s->index];
+               to[nr_edges++] = pos[I->target->index] + 1;
+            }
             continue;
          }
          from[nr_edges] = pos[s->index];

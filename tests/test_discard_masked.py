@@ -17,6 +17,7 @@ host harness of its own; the rule is checked on its source text and on whole ker
 """
 from pathlib import Path
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -57,8 +58,25 @@ class DiscardMaskedRule(unittest.TestCase):
         self.assertIn('if (windows_parked && !windows_edges) {', head)
         edges = head[head.index('agx_win32_named_jump(const agx_instr *I)'):head.index('void\nagx_opt_register_cache')]
         # edges = successor lists plus every jump an instruction names
-        for op in ('BREAK', 'BREAK_IF_ICMP', 'BREAK_IF_FCMP', 'JMP_EXEC_ANY', 'JMP_EXEC_NONE'):
-            self.assertIn(f'I->op == AGX_OPCODE_{op}', edges)
+        ops = ('BREAK', 'BREAK_IF_ICMP', 'BREAK_IF_FCMP', 'JMP_EXEC_ANY', 'JMP_EXEC_NONE', 'JMP_EXEC_NONE_AFTER',
+               'IF_ICMP', 'IF_FCMP', 'ELSE_ICMP', 'ELSE_FCMP', 'WHILE_ICMP', 'WHILE_FCMP')
+        for op in ops:
+            self.assertRegex(edges, rf'I->op == AGX_OPCODE_{op}\b')
+        # the list is every opcode of the pinned compiler that carries a target immediate
+        opcodes = (Path(os.environ.get('AGX_LOCAL_TREE', '/nonexistent')) /
+                   'reference/mesa/src/asahi/compiler/agx_opcodes.py')
+        if opcodes.exists():
+            text = opcodes.read_text()
+            uses = [l for l in text.splitlines() if 'TARGET' in l and 'immediate(' not in l]
+            # four declarations carry a target: jmp_exec_{any,none,none_after}; {if,else,while}_{i,f}cmp; break;
+            # break_if_{i,f}cmp = the twelve opcodes listed. A fifth declaration must be added to the jump list.
+            self.assertEqual(len(uses), 4, uses)
+            self.assertIn('[("any", 0xC000), ("none", 0xC020), ("none_after", 0xC020)]', text)
+            self.assertIn('[("if", 0), ("else", 1), ("while", 2)]', text)
+            self.assertIn('op("break", _, dests = 0, imms = [NEST, TARGET]', text)
+        self.assertIn('to[nr_edges++] = pos[I->target->index] + 1;', edges)
+        # if / else / while: the field is skipped only when unset or self-pointing; any other jump without a target refuses
+        self.assertIn('if (agx_win32_structured(I) && (!I->target || I->target == s))\n            continue;\n         if (!I->target) {\n            ok = false;', edges)
         self.assertIn('to[nr_edges++] = pos[t->index];', edges)
         self.assertIn('to[nr_edges++] = pos[I->target->index];', edges)
         # the three kinds of edge a parked thread can be waiting on, and nothing else
