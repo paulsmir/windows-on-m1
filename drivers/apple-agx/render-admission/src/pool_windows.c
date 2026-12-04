@@ -296,6 +296,12 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * REG_DWORD Wom1PoolCacheSlabs / Wom1PoolCacheHoldMs; absent values are
    * ADMISSION_POOL_CACHE_SLABS / ADMISSION_POOL_RELEASE_DELAY_MS. */
   ULONGLONG CacheSlabs, CacheHoldMs;
+  /* P2 (start stall, boot reserve): REG_DWORD Wom1PoolReserveSlabs (default
+   * 0 = off) empty slabs are taken once, Wom1PoolReserveDelayS seconds after
+   * the pool started, from Windows' ready large pages only
+   * (AdmissionPoolBootReserve). StartMs: pool start. ReserveDone: under Lock. */
+  ULONGLONG ReserveSlabs, ReserveDelayMs, StartMs;
+  BOOLEAN ReserveDone;
 } ADMISSION_POOL_RUNTIME;
 
 /* rc88: what one AdmissionPoolAllocSlab call cost, folded into the runtime
@@ -357,8 +363,8 @@ static ULONG AdmissionPoolSlabAttemptFlags(ULONG Attempt,
 /* A 2 MiB slab of fresh zeroed pages: one contiguous 2 MiB chunk when
  * Windows has one (EXP1259: one contiguous 1 GiB took 374 ms), else 32
  * 64 KiB-aligned 64 KiB chunks (EXP1246). */
-static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cost,
-                                                   BOOLEAN ConstructLargePages) {
+static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlabAttempts(
+    ADMISSION_POOL_SLAB_COST *Cost, BOOLEAN ConstructLargePages, ULONG Attempts) {
   const ULONGLONG pages = ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE;
   PHYSICAL_ADDRESS low, high, skip;
   ADMISSION_POOL_SLAB *slab;
@@ -368,7 +374,7 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cos
   if (slab == NULL) return NULL;
   low.QuadPart = 0;
   high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
-  for (attempt = 0u; attempt < 2u; ++attempt) {
+  for (attempt = 0u; attempt < Attempts; ++attempt) {
     ULONGLONG i, j;
     PMDL mdl;
     /* Initialized for MSVC /W4 C4701: Next is reached only after the
@@ -420,6 +426,14 @@ Next:
   }
   ExFreePoolWithTag(slab, ADMISSION_POOL_TAG);
   return NULL;
+}
+
+/* Both attempts: the production slab. P2's boot reserve asks for the first
+ * attempt only (AdmissionPoolAllocSlabAttempts(.., FALSE, 1u)): a ready
+ * large page or nothing. */
+static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cost,
+                                                   BOOLEAN ConstructLargePages) {
+  return AdmissionPoolAllocSlabAttempts(Cost, ConstructLargePages, 2u);
 }
 
 /* Under the pool lock. */
@@ -1240,6 +1254,65 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
   AdmissionMemoryPoolUnlock(Context);
 }
 
+/* P2 (start stall, boot reserve; default off). Once per boot, from the
+ * reclaim work item (PASSIVE_LEVEL, DelayedWorkQueue), when the delay since
+ * pool start has passed: take up to ReserveSlabs slabs with the FIRST slab
+ * attempt only - Windows' ready large pages, about 25 us each, no contiguous
+ * search and no large-page construction - and adopt them as empty spares.
+ * Windows is called WITHOUT the pool lock (as the prefill does); the lock is
+ * taken only to decide, to adopt and to account. It stops at the first
+ * refused page, at LowMemoryCondition, when the pool stops, or when the
+ * cache is full: adoption obeys SpareLimit, so a reserve larger than
+ * Wom1PoolCacheSlabs keeps only that many, and the reserve is a cache like
+ * any other - the idle drop (Wom1PoolCacheHoldMs after the reserve) and the
+ * pressure reclaim return it. A refusal is not an error: it shows in the
+ * Wom1M2PoolDemand receipt as PrefillSlabs (slabs adopted), PrefillUs (time
+ * of the reserve) and SlabFastMisses (+1 when a ready large page was
+ * refused). The work item is counted in WorkPending by its caller, so Stop
+ * drains it before the runtime is freed. */
+static VOID AdmissionPoolBootReserve(ADMISSION_POOL_RUNTIME *Pool) {
+  LARGE_INTEGER begin = {0};
+  BOOLEAN due = FALSE;
+  ULONGLONG i;
+  if (Pool->ReserveSlabs == 0ULL) return;
+  ExAcquireFastMutex(&Pool->Lock);
+  if (!Pool->ReserveDone &&
+      InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0 &&
+      AdmissionPoolNowMs() - Pool->StartMs >= Pool->ReserveDelayMs) {
+    Pool->ReserveDone = TRUE;
+    due = TRUE;
+  }
+  ExReleaseFastMutex(&Pool->Lock);
+  if (!due) return;
+  begin = KeQueryPerformanceCounter(NULL);
+  for (i = 0ULL; i < Pool->ReserveSlabs; ++i) {
+    ADMISSION_POOL_SLAB_COST cost = {0};
+    ADMISSION_POOL_SLAB *slab;
+    BOOLEAN adopted = FALSE;
+    if (InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0 ||
+        (Pool->LowMemory != NULL && KeReadStateEvent(Pool->LowMemory) != 0))
+      break;
+    slab = AdmissionPoolAllocSlabAttempts(&cost, FALSE, 1u);
+    ExAcquireFastMutex(&Pool->Lock);
+    AdmissionPoolAddSlabCost(Pool, &cost);
+    if (slab != NULL) {
+      if (InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0 &&
+          AdmissionPoolSlabAdopt(&Pool->Slabs, slab))
+        adopted = TRUE;
+      else
+        AdmissionPoolFreeSlab(Pool, slab);
+    }
+    ExReleaseFastMutex(&Pool->Lock);
+    if (!adopted) break;
+  }
+  ExAcquireFastMutex(&Pool->Lock);
+  Pool->PrefillUs += AdmissionPoolElapsedUs(begin);
+  /* The cache ages from here, not from boot. */
+  Pool->LastReserveMs = AdmissionPoolNowMs();
+  Pool->StageExact = TRUE;
+  ExReleaseFastMutex(&Pool->Lock);
+}
+
 static IO_WORKITEM_ROUTINE AdmissionPoolReclaimWork;
 static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
                                      _In_opt_ PVOID Opaque) {
@@ -1273,6 +1346,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
       AdmissionMemoryPoolUnlock(pool->Context);
     }
   }
+  AdmissionPoolBootReserve(pool);
   InterlockedDecrement(&pool->WorkPending);
 }
 
@@ -1785,6 +1859,39 @@ static VOID AdmissionPoolRetentionRead(ADMISSION_CONTEXT *Context,
   ZwClose(key);
 }
 
+/* P2 (start stall, boot reserve): REG_DWORD Wom1PoolReserveSlabs, 0 or
+ * absent = off, at most ADMISSION_POOL_RESERVE_SLABS_MAX; REG_DWORD
+ * Wom1PoolReserveDelayS, seconds after pool start, absent =
+ * ADMISSION_POOL_RESERVE_DELAY_DEFAULT_S, at most
+ * ADMISSION_POOL_RESERVE_DELAY_MAX_S. PASSIVE_LEVEL (adapter start). */
+#define ADMISSION_POOL_RESERVE_SLABS_MAX 2048ULL
+#define ADMISSION_POOL_RESERVE_DELAY_DEFAULT_S 30ULL
+#define ADMISSION_POOL_RESERVE_DELAY_MAX_S 600ULL
+static VOID AdmissionPoolReserveRead(ADMISSION_CONTEXT *Context,
+                                     ULONGLONG *ReserveSlabs,
+                                     ULONGLONG *ReserveDelayMs) {
+  HANDLE key = NULL;
+  ULONG value = 0u;
+  *ReserveSlabs = 0ULL;
+  *ReserveDelayMs = ADMISSION_POOL_RESERVE_DELAY_DEFAULT_S * 1000ULL;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return;
+  if (AdmissionPoolReadDword(key, L"Wom1PoolReserveSlabs", &value)) {
+    *ReserveSlabs = (ULONGLONG)value;
+    if (*ReserveSlabs > ADMISSION_POOL_RESERVE_SLABS_MAX)
+      *ReserveSlabs = ADMISSION_POOL_RESERVE_SLABS_MAX;
+  }
+  if (AdmissionPoolReadDword(key, L"Wom1PoolReserveDelayS", &value)) {
+    ULONGLONG seconds = (ULONGLONG)value;
+    if (seconds > ADMISSION_POOL_RESERVE_DELAY_MAX_S)
+      seconds = ADMISSION_POOL_RESERVE_DELAY_MAX_S;
+    *ReserveDelayMs = seconds * 1000ULL;
+  }
+  ZwClose(key);
+}
+
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
  * the same key, once, when it initializes). VidMm keeps what it read at boot,
@@ -2121,6 +2228,8 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);
   AdmissionPoolRetentionRead(Context, &pool->CacheSlabs, &pool->CacheHoldMs);
+  AdmissionPoolReserveRead(Context, &pool->ReserveSlabs, &pool->ReserveDelayMs);
+  pool->StartMs = AdmissionPoolNowMs();
   if (pool->PrefillEnabled)
     pool->PrefillWork = IoAllocateWorkItem(Context->PhysicalDeviceObject);
   pool->Demand.ReleaseDelay = ADMISSION_POOL_RELEASE_DELAY_MS;
