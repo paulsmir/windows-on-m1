@@ -3221,6 +3221,24 @@ layout; that is an assumption of the refinement and must be asserted in code.)
   13. So the refined rule refuses exactly the hazard reads and little else.
 With the refinement the rule is at Apple's rate over the corpus (60.6 against 59.3) and above it on C4 and
 the fragment shader, without any hardware fact.
+
+CORRECTION (23:15Z), found while writing the safety argument for the architect: the statement of 61.3 and
+both measured forms above MISS A CASE and are not safe as measured. "S was laid out before B" is false for a
+thread that left a loop in an EARLIER trip: it broke out, or failed the loop test, in a block laid out at or
+after B, and it waits for its target outside the loop while B runs again in the next trip. Added clause:
+for every loop that contains B, every edge from a block of that loop to a target laid out after the loop's
+last block counts, wherever its source lies. Remeasured with the clause (scratch,
+`patches/DISCARDMIDDLE-final-scratch-on-7a7add23b.diff`): traversal 67.1, 97efffb3 63.4, b1db88bf 61.4,
+de951f8f 59.1, C4 70.2, planet PS 75.7 (4431 of 5853), all 82: 60.2 (21,729 marks). Nested sets and same
+instruction stream still hold, 82 of 82; probes keep 9 / 8 / 12 marks and refuse the hazard reads.
+The complete rule: in a masked block B a last use of R gets discard unless R is live into the target T of an
+edge S -> T that some parked thread may be waiting on, which is one of:
+ (1) S before B and T after B in layout (skipped forward over B in this trip);
+ (2) T a loop header, S at or after T and before B, B not after that loop's last block (continued; waits for
+     the next trip);
+ (3) S anywhere in a loop that contains B, T after that loop's last block (left the loop in an earlier trip).
+LESSON: I measured and reported a rule before trying to prove it; the proof attempt found the hole in a
+minute. The argument goes first.
 Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
 value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
 direction breaks).

@@ -1,0 +1,76 @@
+diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
+index 23b89399e..4355ab127 100644
+--- a/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
++++ b/drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py
+@@ -3462,6 +3462,8 @@ agx_win32_discard_masked(void)
+    if (mode < 0) {
+       const char *env = getenv("APPLE_AGX_DISCARD_MASKED");
+       mode = env && env[0] == '1' && !env[1] ? 1 : 0;
++      if (env && (env[0] >= '3' && env[0] <= '5') && !env[1])
++         mode = env[0] - '0'; /* SCRATCH: middle rule; 4 = enclosing loops only */
+ #ifdef APPLE_AGX_DIAG_DISCARD_NAIVE
+       if (env && env[0] == '2' && !env[1]) {
+          mode = 2;
+@@ -3496,10 +3498,60 @@ agx_opt_register_cache(agx_context *ctx)
+    const unsigned windows_words = BITSET_WORDS(AGX_NUM_REGS);
+    const unsigned windows_mode = agx_win32_discard_masked();
+    BITSET_WORD *windows_parked = NULL;
+-   if (windows_mode == 1)
++   if (windows_mode == 1 || windows_mode >= 3)
+       windows_parked = calloc(ctx->num_blocks ? ctx->num_blocks : 1,
+                               windows_words * sizeof(BITSET_WORD));
+-   if (windows_parked) {
++   if (windows_parked && windows_mode >= 3) {
++      unsigned *pos = calloc(ctx->num_blocks ? ctx->num_blocks : 1, sizeof(unsigned));
++      unsigned n = 0;
++      agx_foreach_block(ctx, b)
++         pos[b->index] = n++;
++      /* last[h]: layout position of the last block that jumps back to header h */
++      unsigned *last = calloc(ctx->num_blocks ? ctx->num_blocks : 1, sizeof(unsigned));
++      agx_foreach_block(ctx, s) {
++         agx_foreach_successor(s, t) {
++            if (t->loop_header && pos[t->index] <= pos[s->index] && last[t->index] < pos[s->index])
++               last[t->index] = pos[s->index];
++         }
++      }
++      agx_foreach_block(ctx, b) {
++         BITSET_WORD *set = &windows_parked[b->index * windows_words];
++         agx_foreach_block(ctx, s) {
++            if (pos[s->index] >= pos[b->index]) {
++               /* 5: a thread that LEFT a loop containing b in an earlier trip,
++                * from a block laid out at or after b, waits for its target
++                * outside the loop while b runs again */
++               if (windows_mode == 5) {
++                  agx_foreach_successor(s, t) {
++                     if (pos[t->index] <= pos[s->index])
++                        continue;
++                     agx_foreach_block(ctx, h) {
++                        if (h->loop_header && pos[h->index] <= pos[b->index] &&
++                            pos[b->index] <= last[h->index] &&
++                            pos[s->index] <= last[h->index] &&
++                            pos[t->index] > last[h->index]) {
++                           for (unsigned w = 0; w < windows_words; ++w)
++                              set[w] |= t->reg_live_in[w];
++                           break;
++                        }
++                     }
++                  }
++               }
++               continue;
++            }
++            agx_foreach_successor(s, t) {
++               if (pos[t->index] > pos[b->index] ||
++                   (t->loop_header && pos[t->index] <= pos[s->index] &&
++                    (windows_mode == 3 || pos[b->index] <= last[t->index]))) {
++                  for (unsigned w = 0; w < windows_words; ++w)
++                     set[w] |= t->reg_live_in[w];
++               }
++            }
++         }
++      }
++      free(pos);
++      free(last);
++   } else if (windows_parked) {
+       BITSET_DECLARE(acc, AGX_NUM_REGS) = {0};
+       agx_foreach_block(ctx, b) {
+          if (b->loop_header)
