@@ -1744,7 +1744,7 @@ around work" is not a difference between the systems, and this is not a candidat
 Not verified: a caller in a kernel extension outside the AGX listing (none is expected to hold this object);
 the register's actual value under macOS (needs a read on the machine in macOS, not requested).
 
-## 40. Render registers, one pass over the constructor's register block: no differing field (2026-12-04 19:10Z)
+## 40. Render registers, one pass over the constructor's register block: no differing field (2026-12-04 19:09Z)
 
 Read (CA, Apple user driver, the part of the framebuffer constructor that fills the 18 registers):
 - register 0: depth / stencil control flags. Two bits are set when the depth attachment has a compression
