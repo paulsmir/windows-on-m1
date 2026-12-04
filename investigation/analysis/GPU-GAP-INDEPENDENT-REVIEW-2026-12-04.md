@@ -1256,3 +1256,49 @@ there only per-iteration bodies can be compared.
   1 wait against ours 67 and 3 waits at the time. If that still holds, the per-iteration ratio is about 1.5 in the
   innermost loops, far above the 1.22 of the pass, which would make the inner bodies the place to look.
   NOT VERIFIED on today's compile.
+
+## 27. Planet shader: pairing confirmed, per-iteration ratio, and what Apple spills (2026-12-04 16:42Z)
+
+Ours: the address-form listing `.local/night-20261110/t6-invariant-loads/sel/428487dae22a5191-s4-r0.txt` (5853
+instructions; today's receipt 5860). Apple: m245 from the oracle. All counts M.
+
+Pairing by signature: CONFIRMED. Both shaders have innermost loops whose body holds exactly two sine evaluations,
+one texture sample and one wait; both have two large outer loops; both have 11 log2.
+
+Loop structure:
+
+| | ours | Apple m245 |
+|---|---|---|
+| innermost ray-march loops | 32, bodies of 38-51 instructions (mean 46.8) | 12, bodies of 34-47 (mean 40.8) |
+| moves per innermost body | 2 (5 in four of them) | 1-2 |
+| waits per innermost body | 1 | 1 |
+| middle loops holding two inner loops | 2 (210 and 267 instructions) | 4 (182-273) |
+| outer loops | 2 (1922 and 2875 instructions, 16 inner loops each) | 2 (821 and 1322, 6 inner loops each) |
+| code outside all loops | 994 | 1126 |
+
+- 32 : 12 inner loops is the 8 : 3 of the sines (two per body). Our code holds the same inner loop more often
+  because a middle loop that Apple keeps as a loop is unrolled on our side. This confirms 26: duplication, not work.
+- Per-iteration ratio of the innermost body: 46.8 / 40.8 = 1.15. The line's older figure (67 against 45, three
+  waits) no longer holds; today's bodies have one wait like Apple's.
+- The pass runs 22-25 % slower scene by scene (23). An inner body 15 % longer explains most of it if the pixel's
+  time is dominated by ray-march steps (I). The rest would be the code around the inner loops, where ours has the
+  register shuffling described below, and the lower thread count.
+- What a runtime count would need: the per-pixel trip counts of the outer, middle and inner loops, the same on both
+  sides if the algorithm is the same. No instrument of ours gives them. An offline alternative: a counting
+  interpreter over our listing fed with one frame's inputs; not available either.
+
+What Apple's allocator does at full register pressure (M):
+- Apple uses the whole register file (up to r127) and has 31 stack stores and 31 stack loads. 27 of the stores are
+  outside all loops, 4 in the outer loop body. 16 of the loads are outside all loops, 15 in the outer loop body.
+  NONE is inside a middle or inner loop.
+- The stored values are mostly three-component vectors and half-precision pairs: values computed before the
+  loops, parked on the stack, and reloaded in the outer body where they are needed.
+- Register traffic inside loops, Apple against ours: swaps (xor) 15 against 75; register moves 45 against 227.
+  By depth, ours: 60 swaps and 143 moves in the outer bodies, 15 and 70 one level in, 14 moves in the innermost;
+  Apple: 3 and 29, 8 and 8, 4 and 8.
+- Guidance for an allocator variant: choose spill candidates among values that are live across a loop but not used
+  inside it, store them once before the loop and reload after or at the use in the outer body; never place a spill
+  or a shuffle inside the middle and inner loops. Apple pays 62 stack operations, almost all executed once per
+  pixel or once per outer iteration, and in exchange has almost no shuffling in the loops. Ours pays no spill and
+  shuffles on every outer and middle iteration.
+- Not shown by this: whether spilling also lets Apple run more threads; Apple is at r127, so not obviously.
