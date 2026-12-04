@@ -1019,3 +1019,21 @@ Addendum (16:05Z, CA for the call structure, conditions not read):
   launches and up to three barrier words where ours is one launch and one barrier. GravityMark issues 74 indirect
   dispatches per frame (16.2). When Apple takes the second form is not read yet; it matters for every per-launch
   comparison in 17.4 and for F3.
+
+Addendum 2 (16:07Z), the three points the experiment needs (same source and caveat as above):
+- (a) What selects the wider word. The per-dispatch flag is set when the kernel's 128-bit slot mask intersects a
+  second 128-bit mask. The same per-program mask is read only in texture paths elsewhere in the driver (texture
+  blits, tile-pipeline resource binding, render state), and 128 is Metal's texture-slot count: it is a TEXTURE
+  mask (I). Buffer-only kernels get 0x160. Whether the mask means textures read, written or either: not determined.
+  A rule for us that cannot be laxer than Apple's: 0x1560 after any kernel that reads or writes a texture or image,
+  0x160 after a buffer-only kernel.
+- (b) End of a compute pass (CA): at most one more ordinary barrier (same two words), then one fixed word
+  0xA0000000 and the stream terminator. No wider flush at the end of the encoder. For a concurrent encoder the
+  pass start also creates a resource tracker that the buffer and texture binding calls feed; what it decides is
+  not read.
+- (c) Where Apple sets more bits. A third word, 0x600001fe (bits 1 to 8, so including bit 3), is written only by
+  explicit strong barriers: the protected-content barrier, Metal 4 queue-stage barriers, and resource-alias
+  barriers. Blit and sparse-texture paths use words with bits 1, 8 and 14 or 15. Nothing found writes bits 0, 9,
+  11, 13 or 16 to 19. Limit of the method: I searched immediate constants; a word assembled by OR would be missed.
+- So dropping bits 0-4, 7 and 9-19 between two application dispatches is what Apple's serial compute path does
+  everywhere, and bits 10 and 12 are Apple's own answer for kernels that touch textures.
