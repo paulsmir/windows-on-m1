@@ -96468,3 +96468,12 @@ BENCH ADDENDUM (KIT-BAR, before the run, 2026-12-04):
 - Gates and watchers: lastknown_fresh3 vs EXP3091-cpuload (live); diskgate2; diskwatch3, defwatch2 + defjudge, v857watch, hostsuitewatch7. chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
 - Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 - Launcher launch-kbd3092.sh sha256 476272385381d30d (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c531bb99f.
+
+EXP3092 HARDWARE ACTUAL 2026-12-04T20:05Z (KIT-BAR-a31c66ccc, standing 30.0.3040.0, nothing staged):
+- Start: "SIGUPD_SKIPPED_BY_KNOB definitions 1.463.604.0 installed by WU 18:44:29Z (fresh)"; WUSTATE NoAutoUpdate=1 19:25:05Z; quiet try=1 busy=0; samples 19:37:16/32/48Z NONE + MoUsoCoreWorker=0; "KIT_LAUNCH_ACTUAL (planned 193800)". TOOL_SUITE PASS=119 FAIL=0.
+- Suite under b env: "TOOL_SUITE_B PASS=119 FAIL=0" with "BAR_BARGATE FAIL kind=b rows=119 modes=[0, 1] lean_words=0x60001560 lean=1 full=228 per_present lean 0.1 full 28.5 | modes [0, 1] (need [1])" (kit continued).
+- off1: GM_RESULT INVALID (Windows Update worker at end); WU events: Store OfficeHub event 31 0x80073cfe at 19:39:31-39Z, scan events 26 at 19:49:49Z; DEFJUDGE OK. Armguard clean, RCPT_CHECK PASS 180/180.
+- b1: armguard resets=0 tdr4101=0 bugcheck_lines=0 device_removed_lines=0; RCPT_CHECK PASS 180/180; "KIT_STOP BAR arm b1 INVALID: BAR_BARGATE FAIL kind=b rows=4888 modes=[0, 1] lean_words=0x60001560 lean=737262 full=257794 per_present lean 173.8 full 60.8 | modes [0, 1] (need [1])". The barrier word reached the lean CDM path only; full-path submissions (mode 0) remain under b.
+- Stop receipts: "STOP_RECEIPTS GPU_RESET none"; "STOP_WER WER_REPORTS 2 STOPS 0". Dump run not reached (no guest dump dir).
+- End: "END_READBACK PASS bound=30.0.3040.0 [CHECK_INSTALLED bound PASS] [PREV_STATE OK staged=1 version=30.0.3040.0 bound=30.0.3040.0 problem=0] guard=ACCEPT (nothing staged or removed; the standing 3040 stays bound)"; DEFJUDGE OK x4; "HOSTSUITES_SAMPLES 132 nonnone=0"; DISK_END OK; "CHAIN3092_END rc=9".
+- Verdict: inconclusive (kit stop on its barrier gate; no BAR verdict). Standing unchanged. GPU stayed healthy under the partial barrier.
