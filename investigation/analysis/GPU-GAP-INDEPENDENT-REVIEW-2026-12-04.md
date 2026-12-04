@@ -1425,3 +1425,60 @@ C4 kernel (ours: the line's listing of 806ee7b1bdb1944a, 3479 instructions; Appl
 One fix, two groups (I): hoisting the layer chain out of the shadow loops is worth up to about 10 % of C4's kernel
 (about 0.2 ms) and up to 13 % of R5's 3D stage (about 0.25 ms), if those loops dominate their jobs. Upper bounds,
 not measurements.
+
+## 32. LAYER-LICM written and measured on the C4 kernel (2026-12-04 16:55Z)
+
+Code: my branch `claude/gpu-gap-layerlicm`, two commits on the PO1 standing source 63c93bcff: VECLICM v2
+(62b97fa68) and LAYER-LICM on top (b97316db6). Files in `investigation/analysis/patches/`:
+`LAYERLICM-on-po1-veclicm.patch` (git format-patch of the second commit: script, `tests/test_layer_licm.py`,
+`tests/data/layer_licm_fnv.json`), `layerlicm_apply.py` (the anchor-checked editor), `LAYERLICM-receipts-po1.json`.
+
+Form (back end only, NIR untouched):
+- When an innermost loop is about to be emitted, its body is scanned for array-layer chains: an `fround_even` whose
+  operand is defined outside the loop, followed through fmax / fmin / f2u32 / umin / the 16-bit split / u2u32 while
+  every other operand is defined outside the loop, is a constant, or is a preamble load. Constants and preamble
+  loads inside the loop that feed the chain are taken with it. The scan runs in every compile and counts
+  candidates.
+- Only a compile with the new target bit emits the marked instructions at the end of the block before the loop.
+- The clamp is moved, not dropped. Nothing is shared between loops: each loop gets its chain before it, and the
+  value lives across that one loop only.
+- Factor regrouping (difference 3 of section 31) is NOT in this patch.
+
+Keep rule (in `agx_win32_compile_function`): after the latency ladder, C-ORDER / C-ROW, O1 and VECLICM, before the
+RC122 pack; both sides compared as RC122 leaves them; kept only with a LOWER depth-weighted count of instructions
+inside loops (an instruction counts once per loop that encloses it) and no cost in threads, half-registers,
+spills, fills or scratch. Order and determinism: C-ROW fixes the schedule, VECLICM the store form, LAYER-LICM the
+place of the layer chains, RC122 packs; each step reads only the previous step's result and the switches.
+Switch: default OFF; `APPLE_AGX_LAYER_LICM=1` exactly enables; anything else is the standing compile.
+
+Why depth-weighted and not "fewer instructions": the chain moves from the inner loop into the enclosing loop's
+body, which is still inside a loop, and the total rises by one instruction per loop. A plain in-loop count went UP
+(3237 -> 3253) while the inner bodies shrank; the weighted count falls (4433 -> 4387).
+
+C4 kernel 806ee7b1bdb1944a, production shape (M):
+
+| | off | on |
+|---|---|---|
+| instructions | 3450 | 3466 |
+| half-registers / threads / spills | 207 / 512 / 0 | 207 / 512 / 0 |
+| mean innermost loop body | 48.3 | 44.9 (Apple 43.6) |
+| loop-invariant instructions per innermost body | 5.21 | 1.84 (Apple 1.0) |
+| code bytes | 23978 | 24074 |
+
+- The remaining 1.84 per body are register copies (a uniform into a register for the sample, as Apple also has).
+- The 512-thread step holds: half-registers unchanged at 207.
+- Test `tests/test_layer_licm.py` with VECLICM's: 8 of 8 pass. RED is the off column (5.21 against the limit 2.0).
+- Sweep of the 82 captured compute kernels: switch off byte-identical to the build without LAYER-LICM 82 of 82;
+  switch on changes exactly one kernel, 806ee7b1bdb1944a (instrs 3466, code 24074, threads 512, half-registers
+  207, binary hash 7929371b). The other 81 either have no such chain in an innermost loop or were not kept.
+- Compile cost: four extra compiles for a function with candidates, none otherwise; summed over the 82 on the
+  host 2.0 s without the patch, 2.2 s off, 2.0 s on: inside the noise.
+- Planet shader: in the fixture's fragment stand-in shape (10649 instructions, 255 half-registers, 104 spills) the
+  switch changes nothing: at that pressure the variant is not kept. Not a verdict on the production shape (5860 /
+  231 / 0), which only the line's harness compiles.
+
+Prediction for hardware (I): C4's inner bodies 7 % shorter; if the shadow loops dominate the kernel, up to about
+0.15 ms per frame on C4 exact (2.1 ms), realistically 0.05-0.15. Readable directly as C4's job time, the kernel
+being alone in its job apart from the folded expansion kernels.
+NOT DONE: hardware; the fragment production shape; the full host suite; a CHANGES.csv row; the existing pinned
+tests were not rerun against this branch (the switch is off by default, so they should be those of VECLICM v2).
