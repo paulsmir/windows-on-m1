@@ -96087,3 +96087,74 @@ After the boot (chain3089, genbridge.py from the chain3079 template): APPL0002 s
 Gates: STANDING.json names 23e826a5+170a91b4 (accepted 30.0.3040.0); lastknown_fresh3 PASS vs EXP3087-lev-l1proof before the boot; diskgate2.
 Standing items: Wi-Fi not up (no profile; owner action pending). Power: host-Mac port + hub charging input. Recovery: ordered end / recover.sh on the standing pair; 3022 record + .pre-pkg3040 backups = package recovery. Evidence .local/experiments/EXP3088-std/.
 - Launcher launch-kbd3088.sh sha256 9b95e94100c8a654 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8952929ab.
+
+EXP3089 HARDWARE BEFORE 2026-12-04T14:11:51Z:
+KIT-PO1R-ba0fc0e11 BEFORE (from KIT-CROWP-a31c66ccc; architect order 2026-12-04 after EXP3086 PROMO_VERDICT PASS and the
+STANDING switch to 30.0.3040.0): PO1 one-boot A/B over BASE 3040. One boot. Candidate 30.0.3041.0 = AGX-PO1R-ba0fc0e11-signed
+(gpu/promote-row ba0fc0e116c092ff52fb7a7e81be1fc8fc0a530a = 3040 source a31c66ccc + PO1 c1c059c62 (total order for constant
+promotion) + 341c6c5f9 (APPLE_AGX_PROMOTE_LEGACY: exactly "1" restores the upstream comparator) + test re-pin; split-replay
+class; SHA256SUMS d4843ead6a6b8b52d27243bc5a7c2100854bdedb8fa366d34b988bbc8de78009), the 3038 build recipe. Pair: standing
+23e826a5 + 170a91b4, contract reference EXP3065. BASE and rollback = STANDING 30.0.3040.0 (BASE-3040-bench).
+
+ATOMIC CONTRACT (PO1): one source change (the promotion comparator's tie order) plus its exact-"1" legacy selector. The
+legacy word selects the upstream comparator, i.e. the 3040 compile, in the same boot and with the same C runtime qsort.
+
+HYPOTHESIS (H-PO1, labelled): the PO1 default compiles 2 of the 82 covered kernels differently from 3040 in receipts
+(2308298b53aff18d 2329 -> 2326 instructions, eb6ce86040b40e14 code 21468 -> 21466 bytes) and moves binaries only on others;
+it is not slower than the legacy (3040) compile on the frame, and loses no thread bucket on any dispatched kernel.
+
+WHY THIS HYPOTHESIS:
+1. Fixture (po1-compiles.json, ba0fc0e11, 82 covered kernels): default receipts equal the 3040 hardware receipts (EXP3086 p1)
+   on 80 of 82; the two differences are the ones above, both downward; the three former qsort-tie kernels (2308298b,
+   9aa3f9aa, e415b41e) land on fixed values (tie-independent); C-ROW kept set 36 and skipped set 32 unchanged under PO1.
+2. EXP3086 (3040, same a31c66ccc compile as EXP3085 auto): p1 / p2 / EXP3085 auto1 receipts equal 180/180; the legacy
+   word reproduces that compile (test_legacy_switch_is_the_pre_po1_compile; pre-PO1 pin promote_legacy_off_fnv.json).
+3. PO1 changes only the order of equal-priority promotions (uniform layout); no instruction-count driver; expected frame
+   effect ~0 (determinism fix).
+
+OFF = LEG = 3040: APPLE_AGX_PROMOTE_LEGACY=1 (the only admitted compiler word; every compiler word incl. APPLE_AGX_SCHED_ROW
+  and APPLE_AGX_LATENCY_SCHED cleared in every script and refused where named). FIX = no word (the PO1 default).
+ARMS (one boot, after the perf gate; each a PERF arm with cold gate)
+  leg1 | fix1 | leg2 | fix2 | leg3, SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c,520e6881 in every arm.
+ARMCHECK (fail-closed; po1_check.py; po1-compiles.json sha256 29dcae55b04ab12d713f80e0c7dbc9695c572790560004294e31edd681acbe27; ref/exp3086-p1-receipts.json sha256 d514207c0a7e032f4ed7796c48519025794dcc47febf019e291565b7e24bcaa0):
+  - every arm: the four tracked kernels' compute receipts = the setting's registered (instrs, code); one order-keep row
+    per compiled compute shader (C-ROW stays promoted); split_replays = 0 -> INVALID.
+  - leg arms: every compute receipt = EXP3086 p1 (the 3040 receipts), same hash set (180/180).
+  - fix arms: (instrs, code) of all 82 covered kernels = the fixture default compile (fixture == hardware on all 82); over
+    ALL compute receipts vs leg1: thread loss (thread-bucket loss) or a spill / fill / scratch rise = FAIL; the same hash
+    set; uncovered receipt moves, GPR moves and the covered receipt changes REPORTED.
+  - Any FAIL makes the arm INVALID and stops the kit.
+READING RULE (registered; l1_summary.py po1)
+  - KEEP RULE (non-inferiority, as ruled for PO1): jobsplit3 compute_exact_ms_per_frame (the GPU job per frame, one
+    agx_gm_perf window, 10-70 s): pooled fix (fix1 + fix2) vs the leg pool: dF < max(0.05, 2 r_F) (fix not slower by that
+    much), and each fix arm alone dF < max(0.05, 2 r_F); r_F = leg drift (floor 0.0015); armchecks PASS (no thread-bucket
+    loss). Otherwise DROP (PO1 stays off: the standing build keeps the upstream comparator).
+  - FRAME WORD: no CI width limit (frame_word); scene word for the de951f8f segment (frame rule, INVALID only at
+    |lag| >= 48) - the kit-library fixes after EXP3085.
+  - INFORMATION (not the rule): groups k48 / k49 (modal shape), traversal (5 shapes), de951f8f segment (scene reader);
+    the scene-aligned frame column; fix1 - fix2 agreement; launch compile sum / span per arm.
+  - If KEEP: the standing PO1 build drops APPLE_AGX_PROMOTE_LEGACY (no diagnostics in standing); its promotion boot checks
+    its receipts against this boot's fix1 dump (evidence/gate/fix-receipts.json).
+  Real-log check (EXP3085 relabelled off1 / auto1 / off2 / auto2 / off3 as leg1 / fix1 / leg2 / fix2 / leg3; and swapped):
+    see README (selftest prints both verdicts).
+PREDICTION (registered): fix dF -0.01 .. +0.01 (KEEP); armchecks PASS; covered receipt changes exactly 2308298b and
+  eb6ce860; uncovered changes: binary only (receipts equal) on most, a few instruction moves possible (reported).
+EXPECTED: perf gate PASS; armchecks PASS; no GPU_RESET, no WER, BUGCHECK 0.
+FAILURE CRITERIA: perf gate fail; any armcheck INVALID; any reset / firmware fault / WER.
+STOPS / RECOVERY: as KIT-CROWP (rollback to the standing 30.0.3040.0, hash-verified; GPU-visible recovery guest unchanged).
+DISK: 7 GM UMD logs (p1, p2, five arms) ~2.0 GB peak on the bench host before the lossless gzip; guest copies deleted after
+  a hash match.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-PO1R-ba0fc0e11-signed, SHA256SUMS sha256 d4843ead6a6b8b52d27243bc5a7c2100854bdedb8fa366d34b988bbc8de78009.
+
+BENCH ADDENDUM (KIT-PO1R, before the run, 2026-12-04):
+- Kit KIT-PO1R-ba0fc0e11: SHA256SUMS 68cb91fe (59/59 OK; verified by the architect 13:09Z and the bench 13:09:42Z), BEFORE-PO1R 3480c6c9, BASE.env BASE_DIR=BASE-3040-bench (sheet-hashes a3976f47), BASE_VERSION 30.0.3040.0, m1n1 23e826a5 + Mu 170a91b4. Candidate AGX-PO1R-ba0fc0e11-signed 30.0.3041.0 (SHA256SUMS d4843ead, bad 0, pinned at k48-boot.sh line 100); kit gate --expect split-replay (3041 DIAG_CHECK PASS, 3040 DIAG_CHECK FAIL). Kit selftest: result in the EXP3089 ACTUAL. First kit on BASE-3040-bench.
+- Run: bridge EXP3088-std (std-l1prod.sh, standing 3040, guest left up), then CAND_DIR=<candidate> k48-boot.sh 3089 3088 EXP3088-std <this body>; evidence EXP3089-po1r. Single variable: constant-promotion total order (PO1) on top of standing 3040; arms leg1 | fix1 | leg2 | fix2 | leg3 (leg = APPLE_AGX_PROMOTE_LEGACY=1).
+- Rule fixed before the run (architect): KEEP (non-inferiority) = pooled fix vs leg dF < max(0.05, 2 r_F) and each fix arm alone below it; armchecks PASS (leg = EXP3086 p1 receipts 180/180; fix = fixture 82/82, exactly 2 predicted receipt changes, no thread loss / spill rise over all receipts). A KEEP does not change standing by itself: a diagnostics-free standing build follows.
+- Defender pre-series step (owner decision 2026-12-03) after the bridge, before the quiet loop and the samples. WU automatic-update policy NOT applied (waits for Pavel's own confirmation in the bench chat); chain template v1.
+- Host jobs: start protocol; hostsuites7 9dfa863c three NONE + MoUsoCoreWorker=0 right before the kit; hostsuitewatch7 report-only. chainlint PASS (check (8)) last before arming; chain generated by genbridge.py 2612b288; armed from /tmp with HS_ROOT = the wrapper pid.
+- Gates and watchers: lastknown_fresh3 vs EXP3087-lev-l1proof (pre-bridge) and EXP3088-std (live); diskgate2 x2; diskwatch3, defwatch2 + defjudge, v857watch, post-kit pending check.
+- First-run gate: the bench watches the first step's rc; on an environment defect it stops and reports, and does not patch the sealed kit.
+- Power: host-Mac port + hub charging input, no cable change mid-run. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Launcher launch-kbd3089.sh sha256 97edfada52713452 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9bbcd5676.
