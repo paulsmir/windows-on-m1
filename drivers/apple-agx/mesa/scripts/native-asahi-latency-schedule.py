@@ -3428,6 +3428,104 @@ def project_promote_constants(text):
     return once(text, PROMOTE_ORDER_ANCHOR, PROMOTE_ORDER)
 
 
+# DISCARD-MASKED (gap review 2026-12-04, investigation/analysis/GPU-GAP-INDEPENDENT-REVIEW-2026-12-04.md sec 56-60):
+# agx_opt_register_cache marks a last-use source "discard" (the hardware drops the value from its register cache
+# without writing it back) only in blocks without masked execution: `lu && !block->divergent`. Every block inside an
+# if or a loop is divergent, so our kernels carry no discard mark where they spend their time (0.34 per 100
+# instructions over the 82 GravityMark compute kernels) against 59 per 100 in Apple's code, masked code included.
+# Opt-in APPLE_AGX_DISCARD_MASKED=1 (exactly; default off) marks a last use in a divergent block too, when the
+# register is dead for EVERY thread of the group, the parked ones included. A parked thread resumes at a block later
+# in layout order or, through a back jump, at a loop header, and what it still needs there is that block's live-in
+# set. So: discard only if the register is in the live-in set of no block laid out after this one and of no loop
+# header. (No kills are applied along the way: a write in a later block does not run for a thread parked across it.)
+# Blocks without masking keep the upstream rule byte for byte; the cache hint is untouched.
+DISCARD_INCLUDE_ANCHOR = '#include "shader_enums.h"\n'
+DISCARD_INCLUDE = '#include "shader_enums.h"\n#include <stdlib.h>\n#include <string.h>\n'
+DISCARD_HEAD_ANCHOR = '''void
+agx_opt_register_cache(agx_context *ctx)
+{
+   /* Analyze the shader globally */
+   postra_liveness(ctx);
+'''
+DISCARD_HEAD = '''/* DISCARD-MASKED: APPLE_AGX_DISCARD_MASKED=1 exactly; read once. */
+static bool
+agx_win32_discard_masked(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_DISCARD_MASKED");
+      enabled = env && env[0] == '1' && !env[1];
+   }
+   return enabled != 0;
+}
+
+static bool
+agx_win32_parked_live(const BITSET_WORD *set, unsigned reg, unsigned nr)
+{
+   for (unsigned i = 0; i < nr; ++i) {
+      if (BITSET_TEST(set, reg + i))
+         return true;
+   }
+   return false;
+}
+
+void
+agx_opt_register_cache(agx_context *ctx)
+{
+   /* Analyze the shader globally */
+   postra_liveness(ctx);
+
+   /* DISCARD-MASKED: per block, the registers a parked thread may still need:
+    * the live-in sets of every block laid out after it and of every loop
+    * header. NULL: switch off or no memory, the upstream rule everywhere. */
+   const unsigned windows_words = BITSET_WORDS(AGX_NUM_REGS);
+   BITSET_WORD *windows_parked = NULL;
+   if (agx_win32_discard_masked())
+      windows_parked = calloc(ctx->num_blocks ? ctx->num_blocks : 1,
+                              windows_words * sizeof(BITSET_WORD));
+   if (windows_parked) {
+      BITSET_DECLARE(acc, AGX_NUM_REGS) = {0};
+      agx_foreach_block(ctx, b) {
+         if (b->loop_header)
+            BITSET_OR(acc, acc, b->reg_live_in);
+      }
+      agx_foreach_block_rev(ctx, b) {
+         assert(b->index < ctx->num_blocks);
+         memcpy(&windows_parked[b->index * windows_words], acc, sizeof(acc));
+         BITSET_OR(acc, acc, b->reg_live_in);
+      }
+   }
+'''
+DISCARD_RULE_ANCHOR = '''            I->src[s].discard = lu && !block->divergent;
+'''
+DISCARD_RULE = '''            I->src[s].discard =
+               lu && (!block->divergent ||
+                      (windows_parked &&
+                       !agx_win32_parked_live(
+                          &windows_parked[block->index * windows_words], reg,
+                          nr)));
+'''
+DISCARD_TAIL_ANCHOR = '''         postra_liveness_ins(live, I);
+      }
+   }
+}
+'''
+DISCARD_TAIL = '''         postra_liveness_ins(live, I);
+      }
+   }
+
+   free(windows_parked);
+}
+'''
+
+
+def project_register_cache(text):
+    text = once(text, DISCARD_INCLUDE_ANCHOR, DISCARD_INCLUDE)
+    text = once(text, DISCARD_HEAD_ANCHOR, DISCARD_HEAD)
+    text = once(text, DISCARD_RULE_ANCHOR, DISCARD_RULE)
+    return once(text, DISCARD_TAIL_ANCHOR, DISCARD_TAIL)
+
+
 FILES = {
     'src/asahi/compiler/agx_compiler.h': project_compiler_h,
     'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
@@ -3435,6 +3533,7 @@ FILES = {
     'src/asahi/compiler/agx_register_allocate.c': project_ra,
     'src/asahi/compiler/agx_insert_waits.c': project_waits,
     'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
+    'src/asahi/compiler/agx_opt_register_cache.c': project_register_cache,
 }
 
 
