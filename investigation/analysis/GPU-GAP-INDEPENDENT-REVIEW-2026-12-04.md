@@ -3200,8 +3200,27 @@ from rates, not a proof.
 What stands between this and a package: the rule exists only as a scratch edit; its soundness argument is
 mine and unreviewed; no hardware run. The directed probe stays useful as the check of the rule's ASSUMPTION
 from the other side: at the middle rule both hazard shaders must be correct under every explanation.
-Possible refinement, not measured: count a jump back only for loops that contain the block (C4 and small
-shaders would gain).
+Possible refinement: count a jump back only for loops that contain the block.
+REFINEMENT MEASURED (23:14Z, M, scratch, not on the branch; diff `patches/DISCARDMIDDLE-refined-scratch-on-7a7add23b.diff`). A jump back S -> H
+counts for block B only while B is inside that loop: layout(B) <= the position of the LAST block that jumps
+back to H. After the loop's last block every thread that waited for H has resumed. (Loops are contiguous in
+layout; that is an assumption of the refinement and must be asserted in code.)
+
+| kernel | value 1 | middle | middle, enclosing loops only | value 2 naive | Apple |
+|---|---|---|---|---|---|
+| traversal 7aa43c6c | 11.3 | 67.1 | 67.1 | 77.5 | 67.7 |
+| 97efffb3 | 18.1 | 63.4 | 63.4 | 66.3 | 68.9 |
+| b1db88bf | 12.4 | 61.4 | 61.4 | 64.1 | 69.2 |
+| de951f8f | 8.6 | 56.4 | 59.1 | 62.9 | 59.0 |
+| C4 bdb1944a | 5.7 | 28.7 | 71.1 | 84.7 | 66.2 |
+| planet PS 428487da (5853 instrs) | 5.9 | 18.6 (1090) | 76.7 (4487) | 86.7 | 62.4 |
+| all 82 compute | 21.2 | 54.0 | 60.6 | 66.8 | 59.3 |
+- Nested sets in 82 of 82: value 1 in middle in refined in naive; same instruction stream everywhere.
+- Probes at the refined rule: discard_if_c keeps 9 of 13 marks and refuses r2 at 72 / 80 / 90 (the hazard) and
+  at 28; discard_loop keeps 8 of 15 and refuses r2 at 6e / 7c / 8c / 9a (the hazard); the control keeps 12 of
+  13. So the refined rule refuses exactly the hazard reads and little else.
+With the refinement the rule is at Apple's rate over the corpus (60.6 against 59.3) and above it on C4 and
+the fragment shader, without any hardware fact.
 Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
 value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
 direction breaks).
