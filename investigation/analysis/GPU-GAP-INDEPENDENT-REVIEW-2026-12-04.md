@@ -765,3 +765,71 @@ RED / GREEN on the fixture (M, 3040 compile):
 - So the per-launch floor is known, located and has two hardware verdicts. I have no new lever here: a barrier
   that orders without draining would need the meaning of the unknown barrier bits, which only a macOS control
   stream trace could give. It does not outrank the copies.
+
+## 18. Answers to the architect's two follow-ups (2026-12-04, shell closed from 15:27:00Z for EXP3090)
+
+### 18.1 Did my move counts include the xor swaps? No, and they are a different site (M)
+
+- 3040 compile of 97efffb3: 24 xor (eight three-xor swaps), all between code offsets 0x318 and 0x3a2. The loop is
+  0x1020-0x1450. So the swaps run once per thread, before the loop; none is inside it. b1db88bf: 9 xor at
+  0x35a-0x38a, loop 0xff4-0x1442, none inside. 7aa43c6c: no xor at all.
+- Apple's m196 and m208: 0 xor.
+- My loop counts are plain `mov` only: 45 / 41 per iteration, 79 / 74 in the whole shader. The VECLICM patch leaves
+  the 24 / 9 xor untouched (whole-shader mov 79 -> 55 in 97efffb3).
+- So there are two separate defects in k48: the line's join-phi swaps (once per thread, K48-REGION3) and the store
+  vector assembly (every loop iteration, 17.2). They do not overlap. Which is worth more depends on the loop's trip
+  count, which no receipt gives.
+- Not verified by me: the line's origin for the swaps (parallel-copy lowering after RA) and its nir_opt_loop note.
+
+### 18.2 Is the full barrier between application dispatches required by the encoding or by dependency?
+
+Source (R):
+- `agx_launch_internal` (pinned Asahi `agx_state.c`) writes `agx_cdm_launch` then `agx_cdm_barrier` for every
+  launch, unconditionally. Asahi does exactly the same between dispatches of one batch: no dependency analysis.
+- The reason given in `libagx_dgc.h` is cache coherency, not ordering and not encoding: blits need the PBE cache
+  flushed and the texture cache invalidated between dispatches, the meaning of the bits is unknown, so all are set
+  "to be safe".
+- Nothing in the stream format ties a barrier to a launch: it is a word of its own. Two hardware facts agree: a
+  different barrier word decodes and renders correctly (EXP2036 lean bits), and a stream without barriers between
+  dispatches was accepted and ran before it hung (EXP2862).
+
+What the hardware verdicts do and do not show:
+- EXP2862 removed the barrier between DEPENDENT dispatches (GravityMark records an application UAV barrier after 172
+  of 174 dispatches). Its hang therefore does not separate "the firmware needs a barrier" from "dependent kernels
+  ran out of order and addressed garbage". Not discriminated.
+- EXP2036 shows the lean bits still cost the same: whatever drains is in the bits both words share, or in any
+  barrier word at all.
+
+So the honest answer: by source the barrier is a coherency precaution; whether ordering needs it is what no
+experiment has isolated.
+
+Design text: dependency-aware barrier (not implemented)
+- Rule: the barrier after application launch N may be left out only if launch N+1 has a direct grid, neither is a
+  driver launch, and the exact byte ranges N writes are disjoint from everything N+1 reads or writes (the job-range
+  tracker's notion, applied per dispatch). Every other barrier stays full, as does the last one of the stream.
+- Invariant a test pins: "a barrier is omitted only between two launches whose recorded access sets are disjoint;
+  an unplaceable access on either side keeps it".
+- Offline step that must come first: count, per frame, the consecutive application-dispatch pairs that are
+  disjoint by exact ranges. The 3040 receipts cannot give it (dispatch rows carry no resource identity); it needs
+  the range tracker extended to per-dispatch sets as a receipt, or the ACCESS-set data if it kept ranges.
+- Expected size (I): GravityMark's compute is chains (a 12-pass radix sort, indirect chains) and the app itself
+  marks 172 of 174 dispatches as ordered. If one pair in five to ten is truly independent, the rule returns
+  17-35 pairs x 3.4-5 microseconds = 0.06..0.17 ms per frame over all compute jobs. It cannot reach 0.3-0.45 ms:
+  that figure needs every dispatch undrained.
+- One hardware checkpoint decides the open question: omit the barrier only for provably independent pairs. A hang
+  means the firmware needs a barrier regardless (encoding side): close the line. No hang gives the gain directly.
+
+Why Apple gets the full 3.4 microseconds per dispatch and we cannot by this rule
+- Apple runs the same dependent chains inside one encoder and still gains on every dispatch. So Apple orders
+  dependent dispatches without the cost we pay: a cheaper barrier word, or none plus hardware ordering. The lean
+  word tried in EXP2036 is not it.
+- Only Apple's own control stream can say which. The instrument exists in the tree's history: the m1n1 line's macOS
+  hypervisor GPU trace (trace_macos15_gpu.py, EXP2890-2892, not run to completion). One capture of a GravityMark
+  compute encoder's CDM stream, decoded for the words between launches, is the offline proof this lever needs.
+  With it, 0.3-0.45 ms on C0 is reachable in principle; without it the lever is the 0.06..0.17 ms rule above.
+
+### 18.3 Ranking after 17 and 18 (my view)
+
+1. VECLICM under the keep rule: written, RED/GREEN done, needs integration and one split-arm run.
+2. Per-dispatch disjointness count (receipt-only), then the one-checkpoint barrier experiment.
+3. macOS CDM stream capture: the only path to the full per-dispatch gain.
