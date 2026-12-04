@@ -3308,6 +3308,25 @@ Changes against 61.4:
   (r2 at 72, 80, 90 and at 6e, 7c, 8c, 9a) carry no mark.
 NOT verified: MSVC; hardware; the check "break target = the enclosing loop's break block" is not coded (the
 break's target is taken as an edge whatever it is, which the rule does not need to be a particular block).
+
+### 61.6 Jump list completed after the line's check: patch v6 (2026-12-04 23:27Z)
+The line compared my jump list with the opcode table of the pinned compiler: twelve opcodes carry a target,
+I had five. Commit 3e569738b7a6bc2c7fbf00f49915b07ab9d4da9b on `claude/gpu-gap-discard`; patch
+`patches/DISCARDMASKED-v6-on-63c93bcff.patch` (replaces v5), sweep `patches/DISCARDMASKED-v6-sweep.json`.
+- All twelve are in the list: break, break_if (2), jmp_exec any / none / none_after, if (2), else (2),
+  while (2). The test reads the pinned opcode table and fails if a fifth declaration with a target appears.
+- jmp_exec_none_after: counted at its real destination, the block laid out after its target (M: its target
+  is its OWN block in the kernels checked, so the destination is the next block).
+- if / else / while: FOUND by the assert (65 kernels refused at first): their target field is unset on most
+  and names the instruction's own block on others; only the if's is filled by instruction selection. The
+  field adds an edge only when it names another block; their flow is in the successor lists. A jump of the
+  other six kinds without a target still refuses the function.
+- Result (M): same binary as v5 at value 3 in 82 of 82 kernels - the seven added opcodes change no mark.
+  Everything else as 61.5: 21.2 / 60.0 / 66.8 per 100, discard bits only and nested sets 82 of 82, planet
+  shader 75.7 (aa950b05), probes 7e488185 / 9c03c6b3 / a38f4b51, 0 refusals in 497 runs, tests 13 OK.
+- The string "measure-d3d12-discard-edge-refused" is compiled into EVERY build that carries the patch (value
+  3 is under no define): a feature marker, present by design in a standing build; only
+  "measure-d3d12-discard-naive" is the diagnostic-class marker that must be absent there.
 Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
 value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
 direction breaks).
