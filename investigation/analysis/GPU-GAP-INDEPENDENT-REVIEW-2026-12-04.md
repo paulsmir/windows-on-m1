@@ -174,3 +174,21 @@ C0 R1 C2 R3 C4 R5 C6 R7 (Apple encoders 0-9, 10, 11-13, 14, 15, 16-17, 18-19, 20
   - Start stall: fixable in our layers (KMD pool, broker), but six pool variants were already measured and parked;
     a seventh without a new cause would break the anti-loop rule. The new fact here is only its current size.
 - What changes for the plan: the order of work, not a patch. See the recommendations sent to the architect.
+
+## 9. One candidate handed over (hypothesis, not implemented)
+
+- Fact (source, gpu/sched-row a31c66ccc, `drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py`): C-ROW
+  and its probe are selected only when `nir->info.stage == MESA_SHADER_COMPUTE` (two sites, lines 1375 and 1418).
+  Vertex and fragment shaders never get the row-load order that returned 0.21-0.23 ms on compute.
+- Fact: the capture corpus `EXP1969-no-wait/evidence/shader-capture` holds 10 vertex and 11 fragment shaders,
+  including R5's fragment shaders 52669b33, bf31f405, 10f243e9 and R3's 5cf5ea58, R1's e17b536e, R7's 59351205.
+- H: R5's shaders read per-instance rows from buffers in the interleaved address / load form, and C-ROW would
+  return part of R5's +0.15 ms 3D excess.
+- Why I did not build it: `tests/dxil_agx_cost_fixture.c` compiles only compute through the AGX backend (a graphics
+  stage prints NIR counts only), so the row-gap count of a render shader cannot be tested offline today. A change
+  without a RED / GREEN test does not go to hardware.
+- Smallest falsifier, in order: (1) extend the fixture to run the AGX backend on the captured s0 / s4 shaders and
+  count row gaps in the six pipelines above; zero gaps kills H with no hardware. (2) If gaps exist: stage selector
+  for C-ROW (default compute only, byte-identical), one boot, arms off / on, read jobsplit3
+  `render_span_ms_per_frame` (off-arm spread in EXP3085: 0.02 ms); KEEP at a gain of at least 0.05 ms with no
+  render group worse.
