@@ -138,10 +138,10 @@ def stage(path, sig, groups, lo, hi):
 
 
 def calls(path):
-    if not os.path.exists(path):
+    if not os.path.exists(path) and not os.path.exists(path + '.gz'):
         print('CALLS missing', path); return
     P = {}; C = collections.defaultdict(list); E = collections.defaultdict(list); head = []
-    for l in open(path, errors='replace'):
+    for l in opener(path):
         f = l.rstrip('\n').split(' ', 3)
         if l.startswith('#'): head.append(l.strip())
         elif f[0] == 'P' and len(f) == 4: P[(int(f[1]), int(f[2]))] = f[3]
