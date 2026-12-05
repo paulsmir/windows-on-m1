@@ -56,14 +56,14 @@ def t(ms):
     return int(round(ms * 10))
 
 
-def job(seq, kind, sub, cmp, start=0, end=None, ta_end=0, status=0, pid=7):
-    """Completion + stage rows; times in ms (QPC), end/ta_end in QPC ms."""
+def job(seq, kind, sub, cmp, start=0, end=None, ta_end=0, status=0, pid=7, ta_start=0):
+    """Completion + stage rows; times in ms (QPC), end/ta_start/ta_end in QPC ms."""
     rows = [row('measure-gpu-completion',
                 [seq, 0, 0x1000, 0, seq, kind, status, t(sub), 0, t(cmp), 0, HZ, 0], pid)]
     if end is not None:
         fw = lambda ms: t(ms) + OFFSET if ms else 0
         rows.append(row('measure-gpu-stages',
-                        [seq, 0, fw(start), 0, fw(end), 0, 0, 0, fw(ta_end), 0], pid))
+                        [seq, 0, fw(start), 0, fw(end), 0, fw(ta_start), 0, fw(ta_end), 0], pid))
     return rows
 
 
@@ -231,6 +231,19 @@ class PreludeSplit(unittest.TestCase):
         self.assertAlmostEqual(f['rc_prelude_kick_ms'], 2)
         self.assertAlmostEqual(f['rc_ta_ms'], 5)
         self.assertAlmostEqual(f['prelude_ms'], 5 + 1)
+
+    def test_ta_start_word_pair_is_kept(self):
+        """KIT-RSTAGE: measure-gpu-stages words 6-7 (TaStart) reach the job as raw firmware ticks; absent rows give 0."""
+        B = load()
+        lines = (job(1, B.COMPUTE, 0.0, 2.0, start=0.5, end=1.5) +
+                 job(2, B.RENDER, 1.0, 5.0, start=3.0, end=4.5, ta_start=1.7, ta_end=2.6) +
+                 [row('measure-gpu-completion', [3, 0, 0x1000, 0, 3, B.RENDER, 0, t(5.0), 0, t(6.0), 0, HZ, 0])])
+        _, hz, jobs, _ = B.parse(lines)
+        self.assertEqual(hz, HZ)
+        self.assertEqual([j['ta_start'] for j in jobs], [0, t(1.7) + OFFSET, 0])
+        r = jobs[1]
+        self.assertTrue(r['ta_start'] <= r['ta_end'] <= r['end'])      # the RSTAGE validity order
+        self.assertEqual((r['ta_end'] - r['ta_start']) * 1e3 / hz, 0.9)  # geometry stage, ms
 
     def test_logs_without_prelude_rows(self):
         b = load()

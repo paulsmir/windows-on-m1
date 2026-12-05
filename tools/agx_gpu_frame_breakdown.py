@@ -169,8 +169,10 @@ def parse(lines):
     pid = max(comp, key=lambda p: len(comp[p]))
     jobs = sorted(comp[pid].values(), key=lambda j: j['seq'])
     for j in jobs:
-        start, end, _, ta_end = stage.get(pid, {}).get(j['seq'], (0, 0, 0, 0))
-        j['start'], j['end'], j['ta_end'] = start, end, ta_end
+        # word pair 6-7 = TaStart: valid only with the device value Wom1TaStartTimestamps=1 (EXP2126); without it
+        # render rows repeat stale slot copies (EXP2124: 2 distinct values in 24k render jobs). Raw firmware ticks.
+        start, end, ta_start, ta_end = stage.get(pid, {}).get(j['seq'], (0, 0, 0, 0))
+        j['start'], j['end'], j['ta_start'], j['ta_end'] = start, end, ta_start, ta_end
         j['p_start'], j['p_end'] = prelude.get(pid, {}).get(j['seq'], (0, 0))
         j['tvb'] = tvb.get(pid, {}).get(j['seq'])
     last = None
