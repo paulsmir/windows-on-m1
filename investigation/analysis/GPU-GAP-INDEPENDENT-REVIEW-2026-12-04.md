@@ -5115,3 +5115,61 @@ What this settles for option A:
 
 NOT PROVEN: hardware behaviour on our firmware path; the 15.7.8 build; the patch-up program's role; which
 uniform values the driver passes (table address, factor, link header).
+
+## 86. Start stall: status of the work already done, checked against today's build (15:26Z)
+
+Asked again by the architect as a score item. This note already holds the analysis (sections 10, 48, 48a, 49,
+52, 54, 55, 59), which I re-read before writing; nothing below is new except the check on today's log. Score
+ledger only; no steady-state ms here.
+
+Size (M): ours loses 3.72 s in benchmark frames 2 and 3 (2.90 + 0.82, FULL run on 3040); macOS loses 0.23-0.32 s
+in one early frame, or nothing (EXP2831 F1 0.234, EXP3106 F1 0.317, EXP3106 T1 none). About 185 points.
+
+Today's build (M, EXP3104 p1, package 3050, traced PERF run): the stall frame is still there, 3.11 s (3.33 s on
+3040's traced run). Inside it: 2760 texture copies, 323 level uploads, 36 buffer creations, 22 residency calls,
+81 allocation queries - and 5 pipeline creations with their shader compiles.
+
+1. What is inside the two frames (M, section 48, traced run on 3040; one thread does all of it):
+
+   | part | frame 2, s | frame 3, s |
+   |---|---|---|
+   | physical allocation of 32 new buffers, 571 MiB (2.7 ms per MiB) | 1.56 | 0.12 with binding |
+   | GPU address binding (0.31 of it waiting for the paging fence at creation) | 0.62 | |
+   | one scene set-up call (grows the tile buffer; very likely the same pool path, 48a) | 0.41 | 0.04 |
+   | texture level uploads on the CPU (three passes over the texels) | 0.11 | 0.41 |
+   | about 7,700 small calls | 0.64 | 0.31 |
+
+   Compiles: the eager compute compile and almost all pipeline creation happen before the benchmark window
+   (242 pipeline receipts in the run, 5 inside the stall frame; on 3040 those were under 0.06 s together).
+   So "compile before the window opens" and the shader-cache session are worth at most 0.06 s, about 3 points.
+   They are not levers for this item.
+
+2. macOS at the same point (R / I, 48 and 48a): its system page is the GPU page (16 KiB), so there is no
+   contiguity search; resource memory is created unwired and wired at first use, so creating 600 MiB is
+   bookkeeping and the cost is spread over the frames that touch it. Not read: where it zero-fills, and its
+   buffer-to-texture path.
+
+3. Levers, ranked, each with what exists:
+
+   | lever | size, s | points | exists | proving receipt |
+   |---|---|---|---|---|
+   | keep the pool's slabs between launches (retention) | 1.1-1.6, plus 0.4 if the scene call follows | 60-100 | patch P3, two registry values, default unchanged | pool receipt: fast / chunked slab counts over the launch; allocation sum in frame 2 |
+   | reserve taken at boot for the first launch | same part, first launch | same | patch P2, default off | pool receipt: slabs adopted before launch 1 |
+   | relaxed-contiguity probe (can 16 KiB groups be had cheaply at all) | decides a redesign | - | patch P1, existing probe switch | probe receipt, yield and ms per MiB |
+   | texture uploads with fewer CPU passes | 0.52 | 27 | timing receipt only (P4a) | per-level copy-out / re-arrangement / ring times |
+   | paging-fence wait moved from creation to first use | 0.31 | 16 | written (deferred fence wait, section 59), default off | its own receipt: binds that did not wait, waits made later |
+   | small calls | 0.9 | 45 | no owner found | none |
+
+   All of these are on branch `claude/gpu-gap-stall` (five commits; NOT compiled with MSVC). KIT-STALL (one
+   boot, three launches: control, retention, control) and KIT-STALL-R (boot reserve) are specified in section
+   52 with predictions and keep rules. The GPU state of 2026-12-04 lists them at the end of the bench order;
+   whether they are still queued I do not know.
+
+What existing receipts cannot tell, and the smallest receipt that would:
+- Whether slabs are released before the stall: no release receipt in the user log; the pool receipt read
+  before and after a launch (already in KIT-STALL) answers it.
+- How the scene set-up call splits between pool work and page-table updates: two more numbers in the
+  per-process receipt; I did not add them blind (52, P4b). KIT-STALL's retention launch separates them
+  without new code: the call falls below 0.1 s if it is pool-bound.
+- Kernel against user time inside each part: not in any receipt; not needed to decide the levers above.
+- The first launch after boot against later launches: KIT-STALL-R.
