@@ -9474,3 +9474,28 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Host: system volume filled ~13:12Z, most likely swap; rule = one heavy host job at a time.
 - Bench queue: EXP3108 bridge + EXP3109 KIT-RSTAGE (9286ed22) -> KIT-TRAVMUT (3045; MT-CF1 / MT-EXIT / MT-PAD / MT-WAITL, thresholds
   in reviewer sec. 78) -> promo of 3051 -> KIT-LAYER on 3052 -> ONE-LAUNCH kit; macOS rerun when the owner is present.
+
+## UPDATE 2026-12-05T16:40Z (architect): corrections, start stall promoted, reviewer line out of quota
+
+- CORRECTION to the 10:05Z block ("hardware FNV = host model"): only the changed SET matched in EXP3104. Absolute hardware FNVs
+  equal the host fixture for 77 of 82 kernels; five differ in both settings (bdb1944a: hardware 25706 bytes vs host 23978).
+  Cause not located (GPU line). BEFOREs may claim only the host-predicted changed set.
+- Start stall (score ledger, separate from ms per frame): 3.72 s lost at the start of a run vs 0.32 s on macOS, ~180-200 points.
+  Memory work, not compiles (reviewer sec. 48-52, 59, 86): allocation of 32 buffers 1.56 s, address binding 0.62 s, scene set-up
+  0.41 s, CPU texture uploads 0.52 s. Levers on claude/gpu-gap-stall (replayed as claude/gpu-gap-stall-on-1cdb603c8 48752b73a):
+  P3 pool retention, P2 boot reserve, P1 contiguity probe, deferred fence wait, P4a receipt. Package 30.0.3053.0 built (builder
+  chain rc=0; per-step PASS lines, fetch, pesect vs 3051 and the rawar suite NOT yet checked). KIT-STALL = model test only
+  (retention helps a launch inside the hold; durable fix = boot reserve or the probe's answer); its rollback must delete the
+  device values it sets (Wom1PoolCacheSlabs, Wom1PoolCacheHoldMs, probe).
+- Option A (reviewer sec. 80, 82, 85, 87): Apple's range-execution vertex program (29 instructions) writes stream-link words into
+  its own pass's control stream; separator = vertex-stream barrier word + link; Asahi's validated barrier 0x20100960. Read on the
+  host's macOS 27 driver, not 15.7.8. One-arm hardware confirmation needs the owner's word (asked, open).
+- Bench tools: lastknown_fresh6 (6286a802...; end source FULLLOG_GSHUT), bridge template v4, gshut-v2 writes the ENDED stamp.
+- Sealed, not yet verified by the architect: KIT-TRAVMUT-c9dad8363 seal 3cf8e84b... (verify, then release after EXP3109).
+- Rulings pending execution: KIT-RBDEF (promo of 3051) with two kill-switch runs, launch gate mean vs mean 1.17 / +0.25 s;
+  KIT-LAYER unsplit on standing-class 3051 with Wom1TaStartTimestamps=1 for the boot (conditional on EXP3109); 3052 unused.
+- Bench now: EXP3108 bridge 16:15Z + EXP3109 KIT-RSTAGE 16:30Z (chain3109 661316be...). Then: TRAVMUT -> KIT-STALL -> RBDEF ->
+  KIT-LAYER -> ONE-LAUNCH (fd45e9696 + receipt d8353850f) -> KIT-STALL-R; Wi-Fi read-only discriminator after EXP3109.
+- Reviewer session (Fable) hit its model limit at ~16:35Z (resets 2026-12-08 13:00 Europe/Paris). Its note is committed up to
+  section 87 on claude/gpu-gap-review-345755; open items there: reading EXP3109 with rstage_ours.py, the macOS rerun reader,
+  the five-kernel FNV difference is the GPU line's.
