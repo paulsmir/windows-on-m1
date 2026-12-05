@@ -3,6 +3,11 @@
 Author: the independent review session (branch `claude/gpu-gap-review-345755`). Offline only: existing logs, no
 hardware run. M = measured by me today from the named file; I = inferred; H = hypothesis.
 
+Working rules of this note:
+1. After a context reset, re-read sections 3.x, 11-16 and the latest ledger section (72, 73) before writing any
+   statement about where the gap is, what was compared with macOS, or what has no owner. Section 71.5 was written
+   without doing so and had to be withdrawn.
+
 ## 1. Result in five lines
 
 1. Score gap 8907 vs 10117 = 1210 points (12.0 % of macOS). It has three parts: a start stall inside the scored
@@ -4179,3 +4184,74 @@ What this says.
 Consequences for the rulings on 71: the map kit is not needed to name C4's job (it would split only C0's
 2.65 ms head and C2's 2.36 ms); a macOS session is a refresh and an extension of an existing measurement, not a
 first one. The plan is `investigation/analysis/MACOS-SESSION-PLAN-2026-12-05.md`.
+
+## 73. Per group: gap, what is owned inside it, what is not (2026-12-05 10:21Z)
+
+Ordered by the architect. Gap column = section 72 (M, today's 3047-level compile against the 2026-11-05 macOS
+capture, window 14-84 s). The "owned" columns come from sections 11-16, 24-27, 63 and 69-71 of this note, which I
+re-read for this section, and from the record (R) where marked. Sizes inside a group are measured on our stack
+(transplants, switches); they are not macOS numbers and need not add up to the group's gap.
+
+| group | gap | owned inside it | size | state | unowned remainder |
+|---|---|---|---|---|---|
+| C0 | +0.18 | barrier word | done | standing (3047) | |
+| | | C-ROW per block, traversal | 0.030 | KEEP, not standing | |
+| | | traversal: Apple's code on our stack | 0.32-0.35 on the old base | mechanism open (hints pending) | see note 1 |
+| | | k48 / k49 remainders | about 0.08 each (R, 16.4) | mechanism named: register copies and branches in the loop (16.3), not built | |
+| | | two folded expansion kernels for R1 | 0.03-0.05 (I, 16.1) | work macOS does not have | |
+| | | 89 small launches, 2.65-2.8 ms | no Apple-side number | nobody's table | all of it |
+| C2 | +0.13 | one folded expansion kernel for R3 | 0.02 (I) | | |
+| | | 9726b186 per block | 0.000 | measured | |
+| | | 38 launches, 27 kernels | none | no work started | about 0.11 |
+| C4 | +0.25 | C-ROW per block | 0.034 | KEEP, not standing | |
+| | | four folded expansion kernels for R5 + one timestamp kernel | 0.07-0.10 (I, 63.1) | the group's constant part | |
+| | | array-layer round and clamp in the shadow loop (LAYER-LICM) | 0.05-0.15 predicted, not measured | spare arm, patch exists | |
+| | | | | | 0 to 0.1, depending on the two inferred sizes |
+| C6 | +0.06 | nothing | | no work started | 0.06 |
+| R1 | +0.01 | | | parity | 0 |
+| R3 | +0.10 | fragment shader loses 20 of 21 row gaps offline (12) | below 0.05 expected | not requested | about 0.1 |
+| R5 | +0.33 | before the pixel stage: 0.18-0.19, of which 0.04 start latency and 0.14 geometry work that waits for C4; Apple starts this pass beside C4 in 100 % of frames (11.2) | at most 0.14 | lever known (OV5 + moving the expansion kernels, 15.5), five steps, parked | |
+| | | pixel stage 1.61 against Apple's whole 1.46: the planet fragment shader, 5860 instructions against Apple's 3494, inner body 46.8 against 40.8 instructions, 448 threads (24, 27) | 0.15 above Apple's whole encoder; 22-25 % proportional | LAYER-LICM shared head 0.03-0.12 predicted; allocator traffic in the outer loops has an owner but no size (63.2) | at least 0.1 with no sized lever |
+| R7 | +0.14 | all of it is before the pixel stage (0.18; its pixel stage 0.29 is below Apple's whole 0.33). Shaders are trivial (24). OV5 fires for R7 and measured +0.02 % / -0.28 % in an A/B (R) | | the one lever tried was neutral | 0.14, mechanism unknown |
+| other | +0.08 | time between jobs | | not worth a run | |
+
+Note 1 (C0): the items listed exceed the group's gap (traversal alone 0.32 on the old base against 0.18 for all of
+C0 today). Not resolved offline; three readings in section 72. Until today's G is measured, C0's rows must not be
+added up.
+
+What is known about R5 and R7, in one place.
+
+- R5 is one heavy fragment shader (428487dae22a5191, "planet") plus three trivial ones; four counted indexed
+  draws; loads depth and colour 0; no partial render (15.1, 15.7, 24).
+- Its excess has two parts. (a) 0.14 ms of geometry work that cannot start until C4 ends on our stack, because
+  the draws' expansion kernels sit at C4's tail and the app's own barrier orders the two; macOS starts the pass
+  with C4. (b) A pixel stage whose shader has 68 % more static instructions and a 15 % longer inner body than
+  Apple's, with three times the register moves in the outer loops; Apple spills to the stack outside the loops
+  instead (27).
+- On macOS the R5 slot is two encoders: one long, one of 0.07 ms (15.7). What the second is, is unknown.
+- R7 is six direct draws with trivial shaders. Its excess is entirely before the pixel stage, and the overlap
+  waiver did not change the frame. So R7's 0.18 ms is not "waiting for C6" in a way the waiver removes. What it
+  is (geometry work itself, or the wake-up of the geometry stage) is not known: the render rows of our stage
+  receipt carry no fresh geometry-start stamp (11.1).
+- Closed for both without a lever (R, GPU state 2026-12-04): render-command fields, render registers, fender
+  gating, the R5 placement option as a near-term item.
+
+Comparability limits of the macOS reference.
+
+- One capture, 2026-11-05, a month old; macOS 15.7.8 then (the FULL reference of 2026-11-20 was the same
+  version). Score 10073 with the capture tool against 10117 plain: the tool costs 0.4 %.
+- Scene window: both sides are cut to benchmark seconds 14-84 by the same anchor rule (frame after the last gap
+  of 1 s or more in the first 60 s). The comparison has never been repeated on another window of the macOS file
+  except 14-44 and 44-84, which agreed (3.2).
+- Thermal: the capture logged no temperatures. The machine is fanless; the 2026-11-20 session showed the FULL
+  score holds for the first run from idle (R). Our arms are cold-gated. A warm macOS capture would overstate
+  Apple's times, i.e. understate the gap.
+- Method: every encoder was its own command buffer, which serialises submission; Apple's per-encoder time has
+  overlap charged to the earlier encoder. Geometry and pixel stage are not separated on the macOS side at all.
+- Accuracy: about 0.1 ms per group (3.2). Rows of 0.06-0.13 (C6, R3, C2) are at that limit.
+
+What a macOS session would add that nothing on disk gives, in order of value: geometry / pixel stage per render
+pass with real overlap (decides R7 and part (a) of R5); the call list of R5's and R7's encoders and of C0's six
+compute encoders (decides what the 89 small launches correspond to); a same-week refresh of the table. Plan:
+`MACOS-SESSION-PLAN-2026-12-05.md`. The matching receipt on our side (geometry-stage start per render job) does
+not exist in the standing build and is needed first, or the macOS stage numbers have no counterpart.
