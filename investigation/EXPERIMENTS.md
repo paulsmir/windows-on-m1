@@ -97141,3 +97141,139 @@ EXP3102-std + EXP3103 HARDWARE ACTUAL 2026-12-05T07:55Z (bridge + KIT-HINT-c9dad
 - Stop: "KIT_STOP HAZARD: aNCD gate FAIL ranks below m183's PASS_FLOAT_OPSCALE (a hint edit changed the output)"; "STOP_RECEIPTS GPU_RESET none"; "STOP_WER WER_REPORTS 2 STOPS 0". No measured arm (off1 aF aND aNCD mtcf1 off2) ran; no hint_fork verdict.
 - Rollback: "KMD_RECEIPTS_BEFORE_REMOVAL GPU_RESET none"; candidate removed; "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3047.0-matches-record"; "BASE_RESTAGED 30.0.3047.0 (staged on Problem 28; binds at the next boot of the standing profile; candidate removed)"; DEFJUDGE OK x5 (1.463.608.0); CHAIN3103_END rc=9. Guest up.
 - Verdict: inconclusive (kit stop on its hazard gate: the NCD hint edit changes the traversal output). Standing unchanged (3047).
+
+EXP3104 HARDWARE BEFORE 2026-12-05T09:04:41Z:
+KIT-ROWB-246bf8e28 BEFORE (from KIT-DMASK-3e569738b; architect rulings 2026-12-05: 3050 = THE one compiler-switch package for the next kits (ruling A: the split-replay twin of 3049),
+each kit arms exactly one switch, the FNV armcheck proves per arm that only the expected kernels' binaries changed; KIT-ROWB first:
+off | rb | off | rb | off, standard keep rule). One boot. Candidate 30.0.3050.0 = AGX-RWD-246bf8e28-signed (gpu/rowb-3049
+246bf8e284185aed5eb8f25b62ff6c7c238da63d = STANDING 3047 source a6d58b5c2 + 84962a9fe DISCARD-MASKED (default off, value 2 not compiled)
++ 687f373f5 the FNV receipt measure-d3d12-shader-binary + the reviewer's C-ROW per block 2884cabb3 cherry-picked; standing recipe, no
+diagnostic class BUILT IN (see PACKAGE CLASS); package SHA256SUMS 26d16736048cf14757e8c5ef3afa94d5161ffa7f5db81c67b6ecb4e78c49ea64). 3048 (687f373f5) was an intermediate build, fetched and hashed for the record
+only, never run. Staged over the STANDING 30.0.3047.0 (BASE-3047-bench, sheet sha256
+682d791d0b302ea6a01119d100272d127023dc06842fe2febac4a01fca21bb13; EXP3100 PROMOTE_KEEP, EXP3101 proof PASS), rolled back to it. Pair:
+standing 23e826a5 + 170a91b4, contract reference EXP3065. Every other compiler switch is cleared in every script and refused where named.
+
+PACKAGE CLASS (architect ruling A, 2026-12-05): 30.0.3050.0 = the SAME commit 246bf8e28 as 30.0.3049.0, built with the recipe flag
+  AppleAgxDiagShaderReplace=true (only difference): the split-replay diagnostic class, as 3044 / KIT-VEC. The standing build 3049
+  (SHA256SUMS 542e946c21036aaf9f11858dfa6d4a2ebd62ad4e7b4c1281e754d0ecbf494ee1) carries no measure-d3d12-split-replay receipt (the
+  receipt sits under #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD in agx_d3d12_ddi.cpp), so no group (traversal included) can be read
+  on it. The define is tested at exactly one site in the tree (that receipt); the Mesa closure receives it but no compiler or
+  projected code reads it, so the compiled kernels and the host FNV set (rowb-compiles.json) are those of 3049. Off arms run about
+  0.1 ms above the standing package (the split-replay class, KIT-VEC); the verdict is the within-package difference only. Diag
+  gate: agx_diag_absent.py --expect split-replay PASS on 3050, and 3049 FAILs that expect (selftest). 3050 is NOT standing-eligible:
+  a ROWB KEEP is promoted only through a separate promo kit on 3049 (non-inferiority, as KIT-LDEF).
+
+ATOMIC CONTRACT: one switch armed, APPLE_AGX_SCHED_ROW_BLOCK=1 (exactly "1"; default off): when the whole-function C-ROW row rewrite is
+  refused by its keep rule, the rewrite is tried one block at a time under the same keep clauses (latency keep, GPRs, instructions,
+  waits), so a function keeps the blocks whose rewrite costs nothing. Instruction count, code bytes, half-registers, threads, waits and
+  loads are unchanged; only the order of the instructions (device-load issue runs) changes. With the switch unset all 82 captured
+  compute kernels are byte-identical to a6d58b5c2 (fixture FNV; tests/test_sched_row_block.py) and the default is never worse than any
+  kill switch (tests/test_sched_row, 37 targeted tests OK on 246bf8e28).
+
+HYPOTHESIS (H-ROWB, labelled): grouping the device loads of the six kernels the whole-function rewrite refused into fewer issue runs
+  returns time in proportion to the removed breaks (the run rule), mostly in the traversal and C4.
+
+WHY THIS HYPOTHESIS:
+1. Reviewer section 64 (e56d89fd0 / b110d44bf): instruction count is refuted as a time predictor (EXP3099 VEC, EXP3023 M4a / M4b, the
+   m183 transplant has the wrong sign under it); the one static feature that fits the sign and the zeros of every counted result is the
+   number of device-load issue runs (C-ROW k48 69 -> 42 runs = the measured -0.1069 ms; m183 transplant 54 -> 22 runs, predicted -0.40,
+   measured -0.3185; EXP3023 M2 +30 breaks +0.0941 ms).
+2. Step 1 (reviewer 66.1, f79683fab): the EXP3083 C-ORDER compiles left every run count unchanged (k48 69/69, k49 71/71, traversal
+   54/54, de951f8f 88/88) and moved 0.7-1.3 %: the rule is NOT refuted, but this is weak evidence (a correct zero, no run change tested).
+3. Host compile of 246bf8e28 (rowb-compiles.json, this kit's fixture run, sha256
+   1e6204244d5ed754592728ee97eda3953aa1fd9ce8965ec408df70c208757e8c): exactly six kernels change, runs only:
+     ff3ed609 (008c2d25ff3ed609)  runs  6 ->  5   (loads 7, instrs 229, threads 1024)
+     9f0d0b9d (289fbf2f9f0d0b9d)  runs 75 -> 47   (loads 75, instrs 860, threads 832)
+     C4 bdb1944a (806ee7b1bdb1944a) runs 91 -> 55 (loads 92, instrs 3450, threads 512)
+     traversal 7aa43c6c (97ae4b027aa43c6c) runs 54 -> 35 (loads 54, instrs 1118, threads 1024)
+     b1f151e3 (d55b0477b1f151e3)  runs  7 ->  6   (loads 7, instrs 241, threads 1024)
+     9726b186 (fc87b2869726b186)  runs 46 -> 36   (loads 46, instrs 1149, threads 832)
+   every other field equal on both sides; k48 / k49 / de951f8f unchanged (their whole-function rewrite is already kept).
+
+EXECUTED-COUNT EVIDENCE (architect lesson after EXP3099): the run counts are static; the run rule's factor (0.375) is fitted on ONE
+  executed result (C-ROW k48) and checked on the EXP3023 M2 breaks and the transplant (cross-boot). No executed count of issue runs
+  exists. Caveat (reviewer 65.1): the cut series EXP3076 puts about a third of the m183 transplant gap in region 2, where runs differ by
+  one, so the run rule can own at most about two thirds of the traversal gap.
+PREDICTION (registered, architect): traversal -0.03 .. -0.14 ms per frame (the run rule's 0.375 x 19/54 = 13 % of the traversal's
+  ~1.5 ms per frame would be ~-0.20; capped at two thirds and discounted for region 2). C4: RULE-BASED only - 0.375 x 36/91 = 15 % of
+  C4's own time, but C4's breaks sit outside its hot loops (reviewer 64.4), so the rule over-predicts; C4 has no split-tag group in
+  this kit and is read through the frame only. The other four kernels: reported (compile change and frame), no registered range.
+  Nothing else moves (k48 / k49 / de951f8f groups NEUTRAL).
+SPARE ARMS: the C4 APPLE_AGX_SCHED_ORDER=1 + _TAGS=bdb1944a pair is NOT appended: the kit's estimate (below) is ~65-75 min with
+  the compile pair, so four more arms (~17 min) would exceed the ~70 min limit; it stays a short kit of its own on 3050.
+
+FNV ARMCHECK (architect ruling 2026-12-05; fnv_check.py; host expectations rowb-compiles.json = fixture compiles of the 82 captured
+  kernels on the 3049 source, default and APPLE_AGX_SCHED_ROW_BLOCK=1; FNV = FNV-1a 32 of the part's final binary, the fixture's
+  binary-fnv, pinned by tests/test_shader_binary_receipt.py):
+  - COMPILE PAIR first, untimed (GM FAST, chk-off then chk-rb, after the perf gate and before any timed arm). STOP conditions:
+    (b) over the host-covered kernels the set whose FNV differs rb vs off = the host changed set (the six above) exactly; if not and
+        the hardware off FNVs also differ from the host -> KIT_STOP FNV_HOST_MODEL_MISMATCH (distinct word; boot cost = the pair only);
+    (c) chk-rb = chk-off on every compute stats receipt (instrs, GPRs, threads, scratch, spills, fills, code: order only);
+    (d) at least one FNV differs rb vs off (the switch was applied at all).
+    REPORTED, not stopping: hardware-vs-host FNV equality of chk-off per covered kernel (the first such comparison ever); for the
+    uncovered receipts, changed / unchanged under rb.
+  - (a) every timed off arm's FNV set = chk-off's, every rb arm's = chk-rb's (fnv_check.py same; first divergence stops).
+  - stats: off arms = the 3042 reference on every compiled compute shader (ref/exp3089-fix-receipts.json sha256
+    e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042; the lean barrier of 3047 changes no compile) via vec_check.py
+    armcheck off (tracked-kernel values from vec-compiles.json sha256 69c394b81af91f70a2f8f5d79f9c5505cc348a8738bb22e3d579fd08c84f31fb,
+    off column); rb arms = off1 on every compute receipt (vec_check.py promote); split_replays = 0 -> INVALID; LAUNCH COST per arm.
+  - The order-keep receipt turns to kept 1 for the six kernels in rb arms (reported).
+
+ARMS (one boot, after the suite, the post-boot settle, the perf gate and the compile pair; each a PERF arm with cold gate)
+  off1 | rb1 | off2 | rb2 | off3; rb: APPLE_AGX_SCHED_ROW_BLOCK=1 (the only admitted compiler word); off: no word.
+  SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c,520e6881 in every arm (k48, k49, traversal, de951f8f).
+
+READING RULE (registered; l1_summary.py rowb = the KIT-DMASK / VECLICM reading with the rb arms, de951f8f an ordinary group)
+  - groups: k48 / k49 modal shape, traversal per launch shape (5 shapes), de951f8f scene-aligned; IMPROVES / NEUTRAL / WORSE /
+    INCONCLUSIVE / INVALID per group. per launch shape for the traversal.
+  - FRAME WORD: WORSE = dF >= 2 r_F and CI lo > 0; IMPROVES = dF <= -2 r_F and CI hi < 0; NEUTRAL = |dF| < 2 r_F. GPU job per frame
+    from jobsplit3 (compute exact).
+  - KEEP RULE (standard): pooled rb frames vs the off pool: gain -dF >= max(0.05, 2 x r_F) with CI below 0; rb1 and rb2 agree within
+    2 r_F; no group WORSE among k48, k49, traversal and de951f8f in either rb arm; no rb arm frame-WORSE.
+  - Below the line: a sub-threshold gain is DROP as a measured lever, not reinterpreted afterwards.
+  - VERDICT SCOPE (architect 2026-12-05): KEEP is decided on the compute_exact frame (the standing KEEP rule above); the traversal
+    group is the registered run-rule test (-0.03 .. -0.14 ms per frame); the frame minus the traversal-group remainder is REPORTED as
+    "C4 + four others, not separable", with no verdict on it (no split tags are added for those kernels). The C4 SCHED_ORDER pair
+    becomes its own short kit on 3050 only if this remainder moves.
+  - Real-input pin (selftest ROWB_READER_REAL): l1_summary.py rowb on the REAL EXP3099 logs (auto arms read as rb) reproduces the
+    recorded frame numbers: dF -0.0143, r 0.0378, DROP; CI [-0.0313, 0.0073] with this kit's bootstrap seed 3049.
+  - Readings (fixed now): KEEP -> C-ROW per block becomes the default in the next standing candidate (kill switch "0"); DROP -> it
+    stays default off and the run rule's transfer to these kernels is recorded as not shown (traversal reading kept as information).
+
+POST-BOOT SETTLE v2 (architect kit-library change 2026-12-04; clock-skew defect 2026-12-05; v1 is the step of KIT-BAR3,
+  = KIT-BAR3-63c93bcff): step bootsettle after the suite and before the perf gate polls guest/w2-bootquiet.ps1 every 60 s. The guest
+  boots with the clock of its last shutdown and jumps at time sync (EXP3095 bridge: LastBootUpTime 22:36:48Z, host launch 23:05:22Z,
+  28.5 min early; ~1 h 07 at the 13:40Z bridge), so v2 reads NO guest time stamp: boot = BOOT_HOST_EPOCH (host clock when the kit's
+  launch brought the guest up), every poll is stamped with host time, and activity = a CHANGE between polls of the guest counters
+  (max WU-client RecordId, max AppX-deployment RecordId, the hash of the UpdateOrchestrator / InstallService last-run set) or
+  MoUsoCoreWorker present. bootquiet.py PASS when MoUsoCoreWorker is absent AND the last change is >= SETTLE_N = 4 min old (host) AND
+  the host boot is >= SETTLE_M = 16 min old; SETTLE_CAP = 30 min -> KIT_STOP "INVALID environment: post-boot settle not reached
+  (...)". Pinned (selftest BOOTQ_REAL) on the bench's REAL 2026-12-04 records re-expressed as host-stamped polls: the EXP3092 boot
+  waits until 19:58:00Z, its off1 start (19:51Z) WAITs, the EXP3090 third arm PASSes, the MoUsoCoreWorker window ends INVALID at
+  the cap; tonight's EXP3095 case (guest 28.5 min early, burst after the host boot) gives no PASS before 23:25:00Z; a v1-format poll
+  (guest stamps) never PASSes. Other kit steps reading guest times (checked 2026-12-05): tdr() counts Display 4101 events after the
+  guest's own LastBootUpTime (guest vs guest clock, not exposed); age() boot_age_s is logged only and the gm_run start / end age pair
+  only detects a reboot (a forward sync jump cannot fake one); the WU-at-end rule reads MoUsoCoreWorker's cpu_s, its start= stamp is
+  logged only; the Defender judge compares version strings; the stop path's 240-min WER window is guest vs guest clock.
+
+CORRECTNESS: TOOL_SUITE e2459 119 / 0 on the candidate (default = the 3047 compile + the new code paths off) before any GM run; per arm:
+  no reset, TDR 4101, BUGCHECK, device-removed line or WER -> stop.
+EXPECTED: suite 119 / 0; FNV pair PASS with the six; every armcheck PASS. FAILURE CRITERIA: any correctness or standing gate FAIL,
+  reset / TDR / WER / bugcheck, image corruption, an armcheck FAIL, FNV_HOST_MODEL_MISMATCH.
+RECOVERY: as the kit family; DR2 rollback removes the candidate and restages the STANDING 3047 (binds at the next standing boot).
+BENCH TIME: launch ~2 min, validity / qgate / settle / suite ~5 min, post-boot settle 0-20 min (overlapped), perf gate ~7 min, compile
+  pair ~4 min, five arms ~21 min, rollback ~3 min: ~45-65 min. DISK: 9 GM UMD logs ~2.3 GB peak on the host before the lossless gzip.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065. Base BASE-3047-bench.
+Run: CAND_DIR=<experiments>/AGX-RWD-246bf8e28-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-rowb; final
+  lines run.log "ROWB_FNV_PAIR FNV_PAIR PASS ..." and evidence/gate/l1-summary.txt "ROWB_VERDICT ROW-BLOCK rb dF ... -> KEEP|DROP (...)";
+  boot.log BASE_RESTAGED.
+
+BENCH ADDENDUM (KIT-ROWB, before the run, 2026-12-05):
+- Kit KIT-ROWB-246bf8e28: SHA256SUMS 5fd16a72 (81 entries, shasum -c bad 0, no .pyc; verified by the architect 08:12:20Z and the bench 08:13:15Z), BEFORE-ROWB 6766c8f4, BASE.env BASE-3047-bench (sheet 682d791d) / 30.0.3047.0 / 23e826a5 / 170a91b4. Candidate AGX-RWD-246bf8e28-signed 30.0.3050.0 (split-replay diagnostic class; SHA256SUMS 26d16736, bad 0); rollback 3047. Not standing-eligible; a KEEP goes through a promo kit on 3049.
+- Selftest on a hash-verified writable copy (sealed dir read-only): result in the EXP3104 ACTUAL.
+- Run: same live guest as EXP3103 (3047 restaged on Problem 28, binds at this kit's boot): CAND_DIR=<candidate> k48-boot.sh 3104 3103 EXP3103-hint <this body>; evidence EXP3104-rowb. Untimed compile pair chk-off / chk-rb first (stops: FNV pair fail, FNV_HOST_MODEL_MISMATCH, stats differ), then off1 rb1 off2 rb2 off3; one switch APPLE_AGX_SCHED_ROW_BLOCK=1; settle v2.
+- Defender: manual -MMPC step by arm-mmpc.sh right before SIGAT; chain prints SIGUPD_SKIPPED_BY_KNOB with its result. DEFJUDGE per GM arm.
+- Chain from chain-template-v5 (lastknown_fresh5; live-guest window PASS 08:13:15Z); chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending). Store AutoDownload / Defender FallbackOrder: not applied (waiting for Pavel's confirmation).
+- Launcher launch-kbd3104.sh sha256 0e9cf06627a80bb4 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f4338b976.
