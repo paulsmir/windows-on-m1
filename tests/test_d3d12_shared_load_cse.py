@@ -56,10 +56,14 @@ def clean_env(**extra):
     """The fixture's environment without inherited APPLE_AGX_* switches. C-ROW is on by default since its promotion
     (EXP3084); the feature tests that pin compiles against the pre-promotion standing get its kill switch
     APPLE_AGX_SCHED_ROW=0 unless they name APPLE_AGX_SCHED_ROW themselves (None there = unset = the promoted default;
-    tests/test_sched_row.py tests the default)."""
+    tests/test_sched_row.py tests the default). C-ROW per block is on by default since its promotion (EXP3104): its kill
+    switch APPLE_AGX_SCHED_ROW_BLOCK=0 is set the same way unless a test names it (None = unset = the promoted default;
+    tests/test_sched_row_block.py tests the default), so every compile pinned before the promotion stays the 3047 one."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
     if 'APPLE_AGX_SCHED_ROW' not in extra:
         env['APPLE_AGX_SCHED_ROW'] = '0'
+    if 'APPLE_AGX_SCHED_ROW_BLOCK' not in extra:
+        env['APPLE_AGX_SCHED_ROW_BLOCK'] = '0'
     env.update({k: v for k, v in extra.items() if v is not None})
     return env
 

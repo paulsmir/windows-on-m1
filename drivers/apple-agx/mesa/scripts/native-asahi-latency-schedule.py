@@ -1205,16 +1205,17 @@ agx_win32_sched_row_selected(void)
    return on;
 }
 
-/* C-ROW per block (opt-in, APPLE_AGX_SCHED_ROW_BLOCK=1 exactly, read once): when the keep rule refuses the C-ROW
- * compile of a function, the row rewrite is tried one block at a time under the same clauses and the blocks that
- * break one are left as scheduled. Anything else: off, every binary as without the switch. */
+/* C-ROW per block (default on since EXP3104 KIT-ROWB KEEP; APPLE_AGX_SCHED_ROW_BLOCK=0 exactly kills it, read once):
+ * when the keep rule refuses the C-ROW compile of a function, the row rewrite is tried one block at a time under the
+ * same clauses and the blocks that break one are left as scheduled. "0": off, every binary as without the per-block
+ * search (the 3047 compile); anything else, unset included: on. */
 static bool
 agx_win32_sched_row_block_selected(void)
 {
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_SCHED_ROW_BLOCK");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }

@@ -1,18 +1,18 @@
 """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-C-ROW per block (gap review 2026-12-05; APPLE_AGX_SCHED_ROW_BLOCK=1 exactly, default OFF;
+C-ROW per block (gap review 2026-12-05; default ON since EXP3104 KIT-ROWB KEEP, APPLE_AGX_SCHED_ROW_BLOCK=0 exactly kills it;
 mesa/scripts/native-asahi-latency-schedule.py): the promoted C-ROW judges the whole function, so one block whose row
 rewrite costs a register or an instruction refuses the rewrite of every other block (traversal 97ae4b027aa43c6c:
 registers 79 -> 87; bdb1944a: 8 instructions). With the switch the refused rewrite is tried one block at a time under
 the same clauses and the blocks that break one stay as scheduled. This test fails if:
-- with the switch unset or any value but exactly "1" one of the 82 GravityMark compute compiles differs from the
-  default compile;
-- with the switch on a kernel loses threads, gains half-registers, spills, fills, scratch, instructions, code bytes
+- with the kill switch "0" one of the 82 GravityMark compute compiles differs from the 3047 compile, or with any other
+  value ("1", "2", "11", "on") from the default compile;
+- by default (on) a kernel loses threads, gains half-registers, spills, fills, scratch, instructions, code bytes
   or raw waits, changes its number of device loads, or has MORE load issue runs than without it;
-- the traversal kernel and bdb1944a do not lose issue runs with the switch on (the defect itself), or a kernel whose
+- the traversal kernel and bdb1944a do not lose issue runs by default (the defect itself), or a kernel whose
   whole-function C-ROW compile is already kept (k48, k49, de951f8f) changes at all;
 - by default a kernel has more issue runs than with the C-ROW kill switch;
 - the rule text loses a clause, the mask is not cleared before a whole-function compile, or the switch reader
-  accepts anything but "1".
+  turns the search off for anything but exactly "0".
 NOT covered here: that fewer issue runs are faster on hardware (run rule, section 64 of the gap review note); the
 guest compile against this fixture compile; MSVC.
 """
@@ -52,7 +52,7 @@ def issue_runs(stdout):
 class RowBlockRule(unittest.TestCase):
     def test_rule_text(self):
         text = SCRIPT.read_text()
-        self.assertIn('const char *env = getenv("APPLE_AGX_SCHED_ROW_BLOCK");\n      on = env && env[0] == \'1\' && !env[1];',
+        self.assertIn('const char *env = getenv("APPLE_AGX_SCHED_ROW_BLOCK");\n      on = !(env && env[0] == \'0\' && !env[1]);',
                       text)
         # the whole-function compile never reads a mask
         self.assertIn('      agx_win32_row_skip_next = NULL;\n      unsigned ordered = agx_compile_function_nir(', text)
@@ -119,22 +119,25 @@ class RowBlockCompile(unittest.TestCase):
         self.assertEqual(sorted(pin), self.kernels())
         for h in self.kernels():
             with self.subTest(kernel=h):
-                self.assertEqual(self.compile(h, '1')['fnv'], pin[h])
+                self.assertEqual(self.compile(h)['fnv'], pin[h])
 
     def test_trial_compiles_bounded(self):
         """Compile cost: the walk compiled once per candidate block (70 trials over the 82 kernels, 25 for 9f0d0b9d);
         the guarded bisection needs 32 (max 8, bdb1944a), and a run of refusals costs no more than the walk (0c2c715a:
         5 candidates, all refused, 5 trials). Off compiles none."""
-        on = {h: self.compile(h, '1')['trials'] for h in self.kernels()}
+        on = {h: self.compile(h)['trials'] for h in self.kernels()}
         self.assertLessEqual(sum(on.values()), 40, on)
         self.assertLessEqual(max(on.values()), 12, on)
         self.assertGreater(on[C4], 0)                 # the counter is wired (bdb1944a enters the search)
         self.assertLessEqual(on['0c2c715a4575aeb8'], 5)  # all five refused: not above the walk's five
-        self.assertEqual(sum(self.compile(h)['trials'] for h in self.kernels()), 0)
+        self.assertEqual(sum(self.compile(h, '0')['trials'] for h in self.kernels()), 0)
 
-    def test_off_is_the_default_compile(self):
+    def test_kill_switch_is_the_3047_compile_and_other_values_the_default(self):
+        off = json.loads((ROOT / 'tests/data/row_block_rb_fnv.json').read_text())['off_fnv']
         for h in self.kernels():
-            for value in ('0', '2', '11', 'on'):
+            with self.subTest(kernel=h):
+                self.assertEqual(self.compile(h, '0')['fnv'], off[h])
+            for value in ('1', '2', '11', 'on'):
                 with self.subTest(kernel=h, value=value):
                     self.assertEqual(self.compile(h, value)['fnv'], self.compile(h)['fnv'])
 
@@ -142,7 +145,7 @@ class RowBlockCompile(unittest.TestCase):
         changed = []
         for h in self.kernels():
             with self.subTest(kernel=h):
-                off, on = self.compile(h), self.compile(h, '1')
+                off, on = self.compile(h, '0'), self.compile(h)
                 self.assertGreaterEqual(on['threads'], off['threads'])
                 self.assertEqual(on['loads'], off['loads'])
                 for field, a, b in zip(('gprs', 'spills', 'fills', 'scratch', 'instrs', 'code', 'waits'), on['cost'],
@@ -157,9 +160,9 @@ class RowBlockCompile(unittest.TestCase):
         for h in KEPT_WHOLE:
             self.assertNotIn(h, changed)
         # the defect: traversal 54 runs for 54 loads, bdb1944a 91 for 92
-        self.assertLessEqual(self.compile(TRAVERSAL, '1')['runs'], 37)
-        self.assertEqual(self.compile(TRAVERSAL)['runs'], 54)
-        self.assertLessEqual(self.compile(C4, '1')['runs'], 60)
+        self.assertLessEqual(self.compile(TRAVERSAL)['runs'], 37)
+        self.assertEqual(self.compile(TRAVERSAL, '0')['runs'], 54)
+        self.assertLessEqual(self.compile(C4)['runs'], 60)
 
     def test_default_never_has_more_runs_than_the_kill_switch(self):
         for h in self.kernels():
