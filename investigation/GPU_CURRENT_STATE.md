@@ -9387,3 +9387,23 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   burst lasts up to ~20 min (Oobe expedite task at +15 min); the settle step waits it out before any measured arm.
 - Owner word 2026-12-04 on Store auto-download and WU-delivered Defender definitions: given, mechanisms shown in the
   bench chat, NOT applied until he confirms them there.
+
+
+## UPDATE 2026-12-05T04:20:13Z (architect): 3047 standing (Apple barrier word), VEC DROP, predictor change
+
+- EXP3100 KIT-LDEF = PROMOTE_KEEP. STANDING GPU package is 30.0.3047.0 (gpu/lean-default a6d58b5c2 = 3042 + lean compute
+  barrier word 0x60001560 as default, kill switch APPLE_AGX_D3D12_LEAN_CDM_BARRIER=0; package SHA256SUMS daefcba6...,
+  kit seal 08851836...). Recovery package = 30.0.3042.0. FULL 9041 / 8978 (3042: 8858 / 8893); PERF fps_frames
+  57.200 / 57.134 (3042: 56.435 / 56.360); kill switch run 56.607. Std proof boot = EXP3101 (pending at this write).
+- EXP3099 KIT-VEC = DROP: frame dF -0.0143 ms, CI [-0.0321, +0.0056]; compiles changed (k48 801 -> 777 instructions) but
+  time did not. VEC-LICM closed, 3044 retired. No re-test.
+- Predictor (reviewer note sections 64-65): instruction count is retired as a time predictor (EXP3099, EXP3023 M4a/M4b,
+  m183 transplant has the wrong sign under it). Working hypothesis: device-load issue runs (adjacent loads = one run).
+  Fits sign and zero/non-zero of every counted result; sizes over by 1.3-2.8x. Ours vs Apple runs: traversal 54 vs 22,
+  C4 91 vs 28, planet PS 162 vs 61. Not yet done: falsification against the EXP3083 C-ORDER compiles.
+- Remaining full barrier words (~61 per present): ceiling ~0.065 ms, PARKED (reviewer section 62). GravityMark's compute
+  passes are serial on Apple, decided from binaries.
+- Queue: EXP3101 proof boot -> KIT-HINT (3045 blobs; fork hints vs control flow, read against the run rule) ->
+  KIT-DMASK only if HINT's ND_back >= 0.05 ms (package 3048 = 3047 source + middle discard rule + binary-FNV receipt;
+  3046 retired unrun) -> spare arm C4 SCHED_ORDER (reviewer 64.4) -> C-ROW per block on the traversal (reviewer 65,
+  after falsification + refusal reason) -> KIT-WAIT -> KIT-STALL. KIT-LAYER demoted (run rule predicts 0).
