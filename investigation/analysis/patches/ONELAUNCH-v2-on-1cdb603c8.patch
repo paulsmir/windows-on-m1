@@ -1,0 +1,1356 @@
+From fd45e9696fe0986bcec5bea980473858d1d0bf6d Mon Sep 17 00:00:00 2001
+From: pavel <11007180+paulsmir@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:12:29 +0100
+Subject: [PATCH 1/2] ONE-LAUNCH: opt-in APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1,
+ the counted draws of a pass that share a launcher share one expansion
+ dispatch (default off)
+
+---
+ .../scripts/native-asahi-indirect-stream.py   |  10 +-
+ .../mesa/winsys/agx_win32_indirect_stream.cl  |  27 +-
+ .../mesa/winsys/agx_win32_indirect_stream.h   |  14 +
+ .../winsys/agx_win32_indirect_stream_emit.h   |  73 ++-
+ .../agx_win32_stream_shaders.c                | 568 ++++++++++++++++++
+ .../agx_win32_stream_shaders.h                |  18 +
+ .../indirect-stream-generated/manifest.json   |  10 +-
+ tests/test_d3d12_indirect_stream_glue.py      |   3 +-
+ .../test_d3d12_indirect_stream_projection.py  |   2 +-
+ tests/test_stream_one_launch.py               | 210 +++++++
+ 10 files changed, 919 insertions(+), 16 deletions(-)
+ create mode 100644 tests/test_stream_one_launch.py
+
+diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py b/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py
+index 11a4fff45..c7f574d41 100644
+--- a/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py
++++ b/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py
+@@ -256,7 +256,7 @@ def project_sources(out, project, overlays):
+     path='src/asahi/lib/libagx_shaders.h'
+     h=(out/path).read_text()
+     h=once(h,'    LIBAGX_NUM_PROGRAMS,',
+-           '    LIBAGX_WIN32_INDIRECT_STREAM,\n    LIBAGX_NUM_PROGRAMS,')
++           '    LIBAGX_WIN32_INDIRECT_STREAM,\n    LIBAGX_WIN32_INDIRECT_STREAM_MULTI,\n    LIBAGX_NUM_PROGRAMS,')
+     save(path,h+'\n'+extra)
+ 
+     path='src/gallium/drivers/asahi/agx_state.h'
+@@ -290,6 +290,11 @@ def project_sources(out, project, overlays):
+     * expansion batch's render, and its stream dispatches. */
+    struct agx_batch *windows_expand, *windows_expand_owner;
+    unsigned windows_expand_dispatches;
++   /* ONE-LAUNCH (agx_win32_indirect_stream.h): the open multi-draw table in this batch's pool, the render batch
++    * it was opened for, and the CDM position right after its launch. */
++   struct agx_win32_stream_multi *windows_stream_multi;
++   const struct agx_batch *windows_stream_multi_render;
++   const uint8_t *windows_stream_multi_end;
+    /* PF1 (same header): sealed as its render's expansion batch; the fold
+     * marks, kept until reuse; the cause labelling its next flush. */
+    bool windows_expand_fold;
+@@ -318,6 +323,9 @@ def project_sources(out, project, overlays):
+            '''   batch->windows_expand = NULL;
+    batch->windows_expand_owner = NULL;
+    batch->windows_expand_dispatches = 0;
++   batch->windows_stream_multi = NULL;
++   batch->windows_stream_multi_render = NULL;
++   batch->windows_stream_multi_end = NULL;
+    batch->windows_expand_fold = false;
+    batch->windows_fold_marks = 0;
+    batch->windows_fold_cause = 0;
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.cl b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.cl
+index c0272dbd6..fccd5a788 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.cl
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.cl
+@@ -81,10 +81,10 @@ agx_win32_stream_record(constant struct agx_win32_stream_params *p,
+    agx_vdm_draw(out, 0, draw, p->topology);
+ }
+ 
+-KERNEL(32)
+-libagx_win32_indirect_stream(constant struct agx_win32_stream_params *p)
++/* One draw's work-item `first` (the whole former kernel body). */
++static inline void
++agx_win32_stream_run(constant struct agx_win32_stream_params *p, uint32_t first)
+ {
+-   uint32_t first = cl_global_id.x;
+    if (p->threads && first >= p->threads)
+       return;
+    uint32_t count = p->count ?
+@@ -107,3 +107,24 @@ libagx_win32_indirect_stream(constant struct agx_win32_stream_params *p)
+    for (uint32_t i = first; i <= records; i += step)
+       agx_win32_stream_record(p, i, records);
+ }
++
++KERNEL(32)
++libagx_win32_indirect_stream(constant struct agx_win32_stream_params *p)
++{
++   agx_win32_stream_run(p, cl_global_id.x);
++}
++
++/* ONE-LAUNCH (agx_win32_indirect_stream.h): several draws, one dispatch. */
++KERNEL(32)
++libagx_win32_indirect_stream_multi(constant struct agx_win32_stream_multi *m)
++{
++   uint32_t g = cl_global_id.x;
++   uint32_t draws = m->draws < AGX_WIN32_STREAM_MULTI_MAX ? m->draws : AGX_WIN32_STREAM_MULTI_MAX;
++   for (uint32_t k = 0; k < draws; ++k) {
++      if (g < m->base[k + 1u]) {
++         agx_win32_stream_run((constant struct agx_win32_stream_params *)(uintptr_t)m->params[k],
++                              g - m->base[k]);
++         return;
++      }
++   }
++}
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.h b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.h
+index 30408e8e4..925c5638c 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream.h
+@@ -40,6 +40,20 @@ struct agx_win32_stream_params {
+    uint64_t feedback;
+ } PACKED;
+ 
++/* ONE-LAUNCH (APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1, default off): the counted draws of one pass that share a
++ * launcher share ONE dispatch. The launch reads its grid from `grid` (indirect global: groups of the kernel's
++ * 32 work-items), so the CPU can append draws to the table until the launcher is submitted. Work-item g serves
++ * draw k with base[k] <= g < base[k + 1] as that draw's work-item g - base[k]; items past base[draws] do
++ * nothing. Every draw keeps its own params block and outputs, so its stream is the one its own launch wrote. */
++#define AGX_WIN32_STREAM_MULTI_MAX 8u
++struct agx_win32_stream_multi {
++   uint32_t grid[3];
++   uint32_t draws;
++   uint32_t base[AGX_WIN32_STREAM_MULTI_MAX + 1u];
++   uint32_t reserved;
++   uint64_t params[AGX_WIN32_STREAM_MULTI_MAX];
++} PACKED;
++
+ /* rc89 feedback words, written by work-item 0 of each dispatch with
+  * atomics (several dispatches and batches share them): the largest GPU
+  * count clamped to MaxCount, the dispatches whose count exceeded their
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h
+index 765287685..cf5ec846b 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h
+@@ -91,6 +91,35 @@ agx_win32_stream_capacity_enabled(void)
+    return !value || value[0] != '0';
+ }
+ 
++/* ONE-LAUNCH (agx_win32_indirect_stream.h): APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default off. */
++static bool
++agx_win32_stream_one_launch(void)
++{
++   const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");
++   return value && value[0] == '1' && !value[1];
++}
++
++/* ONE-LAUNCH: this draw's work-items join the launcher's open table when the table's launch is still the last
++ * thing in the launcher's CDM stream (nothing was encoded after it, so running this draw's expansion at that
++ * launch is the order its own launch would have had), the table was opened for this render batch, and it has
++ * a free slot. The launch reads its grid from the table at execution, so only the table changes. */
++static bool
++agx_win32_stream_multi_append(struct agx_batch *launcher, const struct agx_batch *render,
++                              uint64_t args, unsigned items)
++{
++   struct agx_win32_stream_multi *m = launcher->windows_stream_multi;
++   if (!m || launcher->windows_stream_multi_render != render ||
++       launcher->windows_stream_multi_end != launcher->cdm.current ||
++       m->draws == 0 || m->draws >= AGX_WIN32_STREAM_MULTI_MAX ||
++       items == 0 || items > UINT32_MAX - 31u - m->base[m->draws])
++      return false;
++   m->params[m->draws] = args;
++   m->base[m->draws + 1u] = m->base[m->draws] + items;
++   ++m->draws;
++   m->grid[0] = (m->base[m->draws] + 31u) / 32u;
++   return true;
++}
++
+ /* Register the native query writer and retain its BO for both CDM and
+  * render submission. Resolve flushes that writer before copying results.
+  * PF1b: a launcher other than the render batch (a folded Wb) writes the
+@@ -496,20 +525,54 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
+    if (ctx->any_faults)
+       return NULL;
+    uint64_t args = agx_pool_upload_aligned(&launcher->pool, &params, sizeof(params), 8);
+-   if (!args || !AgxWin32AsahiBatchComputeEnter(launcher))
++   const unsigned items = params.threads ? params.threads : capacity + 1u;
++   const bool one_launch = agx_win32_stream_one_launch();
++   if (!args)
++      goto fail;
++   if (one_launch && agx_win32_stream_multi_append(launcher, batch, args, items)) {
++      AgxWin32PerfNote("GPU stream one launch: draw appended");
++      goto launched;
++   }
++   struct agx_ptr table = {0};
++   if (one_launch) {
++      table = agx_pool_alloc_aligned(&launcher->pool, sizeof(struct agx_win32_stream_multi), 8);
++      if (!table.cpu || !table.gpu)
++         goto fail;
++      struct agx_win32_stream_multi *m = table.cpu;
++      memset(m, 0, sizeof(*m));
++      m->grid[0] = (items + 31u) / 32u;
++      m->grid[1] = m->grid[2] = 1u;
++      m->draws = 1u;
++      m->base[1] = items;
++      m->params[0] = args;
++   }
++   if (!AgxWin32AsahiBatchComputeEnter(launcher))
+       goto fail;
+    /* IE1a: the prelude's barrier less AGX_PREGFX (no graphics shares E).
+     * Gallium's agx_launch_precomp ignores both; agx_launch_internal ends
+     * this internal launch with the full CDM barrier in either batch, and the
+     * KMD's compute -> render barrier orders R's VDM fetch after E ends. */
+-   libagx_win32_indirect_stream(launcher,
+-                                agx_1d(params.threads ? params.threads : capacity + 1u),
+-                                expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
+-                                args);
++   /* braces: the generated launch macros are whole statements */
++   if (one_launch) {
++      libagx_win32_indirect_stream_multi(launcher, agx_grid_indirect(table.gpu),
++                                         expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
++                                         table.gpu);
++   } else {
++      libagx_win32_indirect_stream(launcher, agx_1d(items),
++                                   expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
++                                   args);
++   }
+    if (!AgxWin32AsahiBatchComputeLeave(launcher))
+       goto fail;
+    if (ctx->any_faults)
+       return NULL;
++   if (one_launch) {
++      launcher->windows_stream_multi = table.cpu;
++      launcher->windows_stream_multi_render = batch;
++      launcher->windows_stream_multi_end = launcher->cdm.current;
++      AgxWin32PerfNote("GPU stream one launch: table opened");
++   }
++launched:
+    if (expand) {
+       ++expand->windows_expand_dispatches;
+       if (expand->windows_expand_fold) {
+diff --git a/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.c b/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.c
+index 4b64aa98c..080e2022e 100644
+--- a/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.c
++++ b/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.c
+@@ -552,11 +552,579 @@ static const uint32_t libagx_win32_indirect_stream_0_g13x[1080] = {
+     0x000002c0, 0x00c51011, 0x80003d60, 0x00880010,
+     0x00080008, 0x00080008, 0x00080008, 0x00080008,
+ };
++static const uint32_t libagx_win32_indirect_stream_multi_0_g13g[1123] = {
++    0x00001100, 0x00000080, 0x00001014, 0x00001160,
++    0x00000000, 0x00320014, 0x00080050, 0x00200046,
++    0x00010001, 0x00000000, 0x00000000, 0xffff0000,
++    0xffffffff, 0xffffff00, 0x00000000, 0xff00ffff,
++    0xffff00ff, 0x00000100, 0x00010000, 0x00ffffff,
++    0x00400000, 0x04000000, 0x00100000, 0x55555556,
++    0x10000000, 0x80000000, 0xfffffffc, 0x0040001d,
++    0x00800000, 0x2aaaaaab, 0x60000000, 0x0040003d,
++    0x08000000, 0x02000000, 0x00200000, 0x01000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x04100572,
++    0x00000062, 0x00000962, 0x29520000, 0x00184244,
++    0x00000262, 0x00020062, 0x00000652, 0x0e520000,
++    0x00000000, 0x16440d0e, 0x00000000, 0x0e682105,
++    0x0012c000, 0x28520038, 0x00248242, 0x00010262,
++    0x00020062, 0x00000652, 0x0e520000, 0x00000000,
++    0x0a46097e, 0xc0000080, 0xffffffb4, 0x00000e52,
++    0x09520000, 0x00000041, 0x0f90c020, 0x19050000,
++    0xc0100e40, 0x00380012, 0x6e42058e, 0x00000064,
++    0x0e4c1105, 0x0032c400, 0x21050038, 0xc00245b4,
++    0x01380012, 0x02880292, 0x10110000, 0x82420212,
++    0x24110024, 0x00410852, 0xc0200000, 0x00000f48,
++    0x05243105, 0x0032c800, 0x157e0038, 0x00e4ea4c,
++    0x024a0852, 0x29050000, 0xc4000574, 0x00380012,
++    0x00000a42, 0x29050000, 0xc000050c, 0x00380012,
++    0x00000e52, 0x31050000, 0xc4000574, 0x00380012,
++    0xa24c1592, 0x24a04c24, 0x05b43105, 0x0012c800,
++    0x1d120038, 0x4c24a24c, 0x085224a0, 0x00000242,
++    0x05744105, 0x0032c401, 0x297e0038, 0x00e52a50,
++    0x02540952, 0x01950000, 0x50108500, 0x0038000a,
++    0xa24c2852, 0x15620024, 0x00000001, 0x85100015,
++    0x000a5010, 0x0e520038, 0x00000000, 0x00011562,
++    0x00150000, 0x50108520, 0x0038000a, 0x00000e52,
++    0x0e520000, 0x00000000, 0x164e158e, 0x00000000,
++    0x02481112, 0x04804a00, 0x00001562, 0x19620000,
++    0x00000000, 0x00002162, 0x25620000, 0x00000000,
++    0x00002962, 0x2d620000, 0x00000000, 0x00003162,
++    0x35620000, 0x00000000, 0x00003962, 0x3d620000,
++    0x00000000, 0x00004162, 0x45620000, 0x00000000,
++    0x00000262, 0x0a42497e, 0x05620080, 0x00000000,
++    0x00000842, 0x2d520000, 0x002a424e, 0x0e10c020,
++    0x45fe0000, 0x00a62194, 0x05b49905, 0x0012c400,
++    0x51920038, 0x24000266, 0x539e12c1, 0x00268264,
++    0xb1050000, 0xc0000504, 0x00380032, 0x836c530e,
++    0x00000036, 0x0862597e, 0x09520080, 0x0024e264,
++    0x0d12c020, 0xb9050000, 0xc00005f4, 0x00380012,
++    0xe264639e, 0x00000026, 0x0534d105, 0x0032c400,
++    0x630e0038, 0x00370374, 0xd1050000, 0xc40005d4,
++    0x00380032, 0x6a745d7e, 0x085200e7, 0x0000026e,
++    0x00a0c020, 0xe1050000, 0xc8000574, 0x00380032,
++    0xaa78717e, 0x085200e7, 0x00000278, 0x0074c020,
++    0xe1050000, 0xc40005f4, 0x00380032, 0xaa78717e,
++    0x085200e7, 0x00000278, 0x0584e105, 0x0032c800,
++    0x717e0038, 0x00e7aa78, 0x02780852, 0xe1050000,
++    0xc4010514, 0x00380032, 0xaa7871fe, 0x029200e7,
++    0x00000278, 0x467e1011, 0x00800841, 0x00010262,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00630952, 0xc0200000, 0x0000029c, 0x0500e105,
++    0x0032c030, 0x798e0038, 0x00002eb8, 0x7d8e0000,
++    0x006bc800, 0x7d920000, 0xbc27e2bc, 0xfdaec7e0,
++    0x0127e000, 0x81920000, 0xbc1962bc, 0x1000d960,
++    0x12408192, 0xb0104000, 0x7d9e1440, 0x0067e640,
++    0x7d920400, 0x000042b8, 0x8192a7e1, 0x000032b8,
++    0x1000b011, 0x05940905, 0x0012c101, 0xfd920038,
++    0x7e008282, 0x04100400, 0x6eb8018e, 0x00001000,
++    0x0800098e, 0x00001168, 0x42808992, 0xc4408024,
++    0x81921550, 0x40196240, 0x1440d960, 0x400089ae,
++    0x11000124, 0x12408192, 0xb0104000, 0x019e1440,
++    0x01644640, 0x0b1e1500, 0x005b86b8, 0x098e1000,
++    0x106b8800, 0x89920000, 0xb82442b8, 0x1110c440,
++    0x62b89192, 0xd960b819, 0x91921000, 0x48001248,
++    0x1440b010, 0x400095ae, 0x11000228, 0xa688159e,
++    0x15000064, 0x7282fd92, 0x07e08a00, 0x81920440,
++    0x000062b8, 0x1010a401, 0xd282fd92, 0x07e04000,
++    0x81ae0440, 0x1f286000, 0x018e1100, 0x15640646,
++    0xfd920000, 0x4000c282, 0x044007e0, 0x3eb8018e,
++    0x00001000, 0x42b88192, 0xa4010000, 0xfd921010,
++    0x4000b282, 0x044007e0, 0xa282fd92, 0x07e04a00,
++    0x1b1e0440, 0x005ac6b8, 0x79921000, 0x000032b8,
++    0xfd92a7c1, 0xbc006282, 0x040007e0, 0x5282f992,
++    0x07e07c00, 0xfdae0400, 0x1f28e000, 0x7d8e0100,
++    0x0467e64e, 0xf9920000, 0x7e004282, 0x040007c0,
++    0x1eb87d8e, 0x00000000, 0x22b87d92, 0xa7e10000,
++    0x3282f992, 0x07c07e00, 0x7d920400, 0x000022b8,
++    0xf992ab81, 0x7e002282, 0x040007c0, 0x4000fdae,
++    0x01000124, 0xe6487d9e, 0x04000067, 0x1282f992,
++    0x07c07e00, 0xf9920400, 0xb8000242, 0x040007c0,
++    0xa67c791e, 0x0000006b, 0xa678711e, 0x00000067,
++    0x026e0952, 0x00150000, 0x50308504, 0x00380038,
++    0x00000e52, 0xd1050000, 0xc40005f4, 0x00380032,
++    0x6a745d7e, 0x095200e7, 0x0000026e, 0x85040015,
++    0x00385030, 0x0e520038, 0x00000000, 0x0574d105,
++    0x0032c800, 0x5d7e0038, 0x00e76a74, 0x026e0952,
++    0x00150000, 0x50308504, 0x0038003c, 0x00000e52,
++    0xd1050000, 0xc8000584, 0x00380032, 0x6a745d7e,
++    0x095200e7, 0x0000026e, 0x85040015, 0x003c5030,
++    0x0e520038, 0x00000000, 0x0514d105, 0x0032c401,
++    0x5d7e0038, 0x00e76a74, 0x026e0952, 0x00150000,
++    0x50308504, 0x0038003c, 0x00000e52, 0x02620000,
++    0x0e520001, 0x00000000, 0x00410952, 0xc0200000,
++    0x0000096e, 0x0514b905, 0x0012c001, 0x6b9e0038,
++    0x0026e264, 0xe1050000, 0xc4000514, 0x003800f2,
++    0x43786b0e, 0x00000037, 0x00007162, 0x08420000,
++    0x00000000, 0x0544e905, 0x0012c800, 0x2c520038,
++    0x0027a2b8, 0x068c8c05, 0x0010c033, 0x8c450038,
++    0xc0334684, 0x710e0010, 0x00001678, 0x01380000,
++    0xffd4c000, 0x0e52ffff, 0x00000000, 0x0594e105,
++    0x0012c400, 0x09520038, 0x00196278, 0x01f8c020,
++    0x79920000, 0x08000266, 0x7dfe10c1, 0x0080099a,
++    0xc3707b0e, 0x00000037, 0x05540105, 0x0012c501,
++    0x099a05fe, 0x00381080, 0x0374030e, 0x00001134,
++    0x050cf105, 0x0032c030, 0xf1450038, 0xc0404500,
++    0xe9050032, 0xc0010534, 0x00380012, 0x027a797e,
++    0x0138009a, 0x027c0852, 0x79fe0000, 0x00800a78,
++    0x099a7dfe, 0x6b0e0080, 0x0037c374, 0x46620000,
++    0x08420001, 0x00000000, 0x300046ae, 0x00000806,
++    0x8463c62e, 0x00000000, 0x00630d52, 0x79620000,
++    0x00000000, 0x00007d62, 0x08420000, 0x00000000,
++    0x0a7c71fe, 0x09fe0080, 0x10800a7e, 0x4a78717e,
++    0x0c5201e4, 0x00000278, 0x0a4071fe, 0x09fe0480,
++    0x14800a42, 0x46b80d2e, 0x11000824, 0xa00009ae,
++    0x10000827, 0x49b409fe, 0x71ae11e4, 0x18278000,
++    0x097e0000, 0x11e44a78, 0x05041145, 0x0032c130,
++    0x137c7b0e, 0x00000000, 0xc0000038, 0xffffffa6,
++    0x00000e52, 0x6b0e0000, 0x00008374, 0x46620000,
++    0xc0000000, 0xffffff66, 0x00000e52, 0x0a420000,
++    0x00000000, 0x0a7879fe, 0x7dfe0080, 0x0080099a,
++    0xc3746b0e, 0x00000037, 0x00014662, 0x00000842,
++    0x46ae0000, 0x08063000, 0xc62e0000, 0x00008463,
++    0x0d520000, 0x00000063, 0x00007962, 0x7d620000,
++    0x00000000, 0x00000842, 0x71fe0000, 0x00800a7c,
++    0x0a7e09fe, 0x717e1080, 0x01e44a78, 0x02780c52,
++    0x71fe0000, 0x04800a40, 0x0a4209fe, 0x0d2e1480,
++    0x082446b8, 0x09fe1100, 0x1383f27a, 0x400009ae,
++    0x11000824, 0x49bc09fe, 0x71ae11e4, 0x18278000,
++    0x097e0000, 0x11e44a78, 0x05041145, 0x0032c130,
++    0x137c7b0e, 0x00000000, 0xc0000038, 0xffffffa0,
++    0x00000e52, 0x6b0e0000, 0x00008374, 0x46620000,
++    0xc0000000, 0xffffff60, 0x00000e52, 0x0e520000,
++    0x00000000, 0x00000e52, 0xd1050000, 0xc8000594,
++    0x00380032, 0x4508d145, 0x0032c020, 0x00006962,
++    0x6d620000, 0x00000000, 0x08420138, 0x00000000,
++    0x0a7471fe, 0x75fe0080, 0x00800a76, 0xaa78717e,
++    0x0c5200e7, 0x00000278, 0x0554e105, 0x0012c800,
++    0x719e0038, 0x7866e664, 0x717e0006, 0x00e78862,
++    0x0518e145, 0x0012c420, 0x13746b0e, 0x00000000,
++    0xc0000038, 0xffffffbe, 0x00000e52, 0xe1050000,
++    0xc0020574, 0x00380072, 0x4538e145, 0x0072c020,
++    0x08520138, 0x00000266, 0x019441fe, 0x3dfe00a6,
++    0x00a5e194, 0x0a70457e, 0x3efe0080, 0x0383f0a0,
++    0x0000c2ae, 0x0000080a, 0xf06142fe, 0x39fe0383,
++    0x00a5c194, 0xf0004dae, 0x00000805, 0x6a5c39fe,
++    0x39fe00e6, 0x0099c25c, 0x10004dae, 0x00001006,
++    0x6a5c39fe, 0x4dfe00e6, 0x008008a0, 0x08a73efe,
++    0xddae0080, 0x18060000, 0x40fe0000, 0x0383f26e,
++    0x425c39fe, 0x5dae009a, 0x1805f000, 0x397e0000,
++    0x00e6ea5c, 0xa19435fe, 0x5dae00a5, 0x08060000,
++    0x35fe0000, 0x00e6ea5a, 0x089e417e, 0x5dae0080,
++    0x1005e000, 0x3dfe0000, 0x00e6e85a, 0x0a5e357e,
++    0x3d620080, 0x00000000, 0x00006d62, 0x69620000,
++    0x00000000, 0x0a665d7e, 0x4d620080, 0x00000000,
++    0x00000a42, 0xc0200000, 0x00000152, 0xf26644fe,
++    0x4d8e0383, 0x000a2800, 0x4d7e0000, 0x00a660a2,
++    0x0e664dbe, 0x4d120000, 0x20000062, 0x31fe0661,
++    0x00a58194, 0x61942dfe, 0x457e00a5, 0x00800a70,
++    0x825c39fe, 0xb9050099, 0xc0010574, 0x00380012,
++    0x026e5d92, 0x10110000, 0xea5c39fe, 0x2efe00e6,
++    0x0383f098, 0x8000b2ae, 0x00000809, 0xf05932fe,
++    0x39fe0383, 0x0099e25c, 0x70005dae, 0x00000805,
++    0xea5c39fe, 0x39fe00e6, 0x0099c25c, 0x90005dae,
++    0x00001005, 0xea5c39fe, 0x5dfe00e6, 0x00800898,
++    0x08af2efe, 0xe1ae0080, 0x18058000, 0x30fe0000,
++    0x0383f270, 0x425c39fe, 0x61ae009a, 0x18057000,
++    0x397e0000, 0x00e70a5c, 0x825a35fe, 0x35fe0099,
++    0x00c01a5a, 0xe25a35fe, 0x61ae0099, 0x08058000,
++    0x31fe0000, 0x00e70a5a, 0x089635fe, 0x61ae0080,
++    0x10056000, 0x2dfe0000, 0x00e70858, 0x0554d105,
++    0x0032c400, 0x45546105, 0x0012c001, 0xaa562dfe,
++    0x35fe0069, 0x0065aa96, 0xaa562d7e, 0x01380065,
++    0xea5831fe, 0x5dfe006a, 0x0066ea98, 0xea58317e,
++    0x3dfe006a, 0x006aea5e, 0xea9e5dfe, 0x3d7e0066,
++    0x006aea5e, 0xea6041fe, 0x5dfe006a, 0x0066eaa0,
++    0xea60417e, 0x00380066, 0x00000e52, 0x29fe0000,
++    0x00a54194, 0x219425fe, 0x21fe00a5, 0x00a50194,
++    0xc19419fe, 0x15fe00a4, 0x00a4a194, 0xf25c167e,
++    0x1afe0383, 0x0383f25a, 0xd0001aae, 0x00000804,
++    0x844d9aae, 0x00000000, 0x008d6112, 0x07410000,
++    0x004d6912, 0x07610000, 0x0564d905, 0x0012c800,
++    0x085471fe, 0x25fe0080, 0x00800852, 0x085029fe,
++    0x21fe0080, 0x0080084c, 0x084a75fe, 0x797e0080,
++    0x00800a7a, 0x0a507d7e, 0x017e0080, 0x10800a54,
++    0x0a52057e, 0x097e1080, 0x10800a78, 0x00009162,
++    0x10000000, 0x00009562, 0x10000000, 0x08420038,
++    0x00000000, 0x0a480dfe, 0x19fe1480, 0x14800a4a,
++    0xca460d7e, 0x0c5215e4, 0x04000246, 0xb00014ae,
++    0x00000804, 0x844a94ae, 0x00000000, 0x004a8d92,
++    0x10110000, 0x19fe1000, 0x14998282, 0x6a4c0dfe,
++    0x859215e4, 0x4200008d, 0x10500460, 0xf24214fe,
++    0x14ae0783, 0x0804a000, 0x89920000, 0x4400008d,
++    0x10400740, 0x844a94ae, 0x00000000, 0x60000dae,
++    0x10000827, 0x6a440dfe, 0x999215e4, 0x0000004a,
++    0x10001a21, 0xca460dfe, 0x19fe15e4, 0x1099e2be,
++    0x0a4c19fe, 0x19fe14da, 0x1499824c, 0x1a4c19fe,
++    0xfd9214c0, 0x7e00008d, 0x001004c0, 0x004d8192,
++    0x06604000, 0x19ae1040, 0x11240000, 0x0dfe1100,
++    0x15e4ca46, 0xf2be14fe, 0x14ae0383, 0x0804a000,
++    0x94ae0000, 0x0000844a, 0x99920000, 0x0000004a,
++    0x10001aa1, 0xca460dfe, 0x99ae15e4, 0x082be000,
++    0x14fe1000, 0x0783f24c, 0xa00014ae, 0x00000804,
++    0x844a94ae, 0x00000000, 0x004a9992, 0x18210000,
++    0x0dfe1010, 0x15e4ca46, 0x08bf14fe, 0x14fe0080,
++    0x0383f04a, 0xa00014ae, 0x00000804, 0x844a94ae,
++    0x00000000, 0x004a9992, 0x1a610000, 0x0dfe1000,
++    0x15e4ca46, 0xe00099ae, 0x10001827, 0xf24c14fe,
++    0x14ae0783, 0x0804a000, 0x94ae0000, 0x0000844a,
++    0x99920000, 0x0000004a, 0x10001b61, 0xca460dfe,
++    0x79fe15e4, 0x0099c27c, 0x2a7c79fe, 0x14fe00da,
++    0x0383f2bc, 0xa00014ae, 0x00000804, 0x844a94ae,
++    0x00000000, 0x004a9992, 0x18410000, 0x0dfe1010,
++    0x15e4ca46, 0xc00099ae, 0x1000082b, 0xf24c14fe,
++    0x14ae0783, 0x0804a000, 0x94ae0000, 0x0000844a,
++    0x99920000, 0x0000004a, 0x10101801, 0xca460dfe,
++    0x14fe15e4, 0x008008bd, 0xf04a14fe, 0x14ae0383,
++    0x0804a000, 0x94ae0000, 0x0000844a, 0x99920000,
++    0x0000004a, 0x10001a81, 0xca460dfe, 0x99ae15e4,
++    0x1827c000, 0x14fe1000, 0x0783f24c, 0xa00014ae,
++    0x00000804, 0x844a94ae, 0x00000000, 0x004a9992,
++    0x1be10000, 0x0dfe1000, 0x15e4ca46, 0xaa460d7e,
++    0x194514db, 0xc5200538, 0x130e0012, 0x14001348,
++    0x00380000, 0xfdc0c000, 0x0e52ffff, 0x00000000,
++    0x004d0952, 0x69620000, 0x00000000, 0x00006d62,
++    0x08420000, 0x00000000, 0x0a7415fe, 0x4dfe0080,
++    0x00800a76, 0x6a4a157e, 0x0c5200e6, 0x0000024a,
++    0x0578c145, 0x0012c020, 0x13746b0e, 0x00000000,
++    0xc0000038, 0xffffffd6, 0x00000e52, 0x530e0000,
++    0x00368020, 0x0a420000, 0x00000000, 0x801c530e,
++    0x00000036, 0x00000e52, 0x69620000, 0x00000000,
++    0x00006d62, 0x08420000, 0x00000000, 0x0a7415fe,
++    0x4dfe0080, 0x00800a76, 0x6a4a157e, 0x0c5200e6,
++    0x0000024a, 0x0a72797e, 0x7d7e0080, 0x00800a62,
++    0x0508f145, 0x0032c020, 0x13746b0e, 0x00000000,
++    0xc0000038, 0xffffffca, 0x00000e52, 0x09520000,
++    0x0000004d, 0x00006162, 0x65620000, 0x00000000,
++    0x00000842, 0x15fe0000, 0x00800a70, 0x0a7219fe,
++    0x157e0080, 0x00e4ca4a, 0x024a0c52, 0x158e0000,
++    0x0065e003, 0x15fe0000, 0x009b224a, 0xa000952e,
++    0x00000224, 0x05182945, 0x0012c420, 0x1370630e,
++    0x00000000, 0xc0000038, 0xffffffc0, 0x00000e52,
++    0x0e520000, 0x00000000, 0x0a7a157e, 0x197e0080,
++    0x00800a50, 0x0a54217e, 0x297e0080, 0x00800a78,
++    0x0a603d7e, 0x417e0080, 0x00800a6e, 0x00000e52,
++    0x0a420000, 0x00000000, 0x219405fe, 0x457e00a4,
++    0x00800842, 0x0534c105, 0x0032c800, 0x00006962,
++    0x6d620000, 0x00000000, 0x08420038, 0x00000000,
++    0x0a744dfe, 0x5dfe0080, 0x00800a76, 0xea664d7e,
++    0x0c5200e6, 0x00000266, 0xf04206fe, 0x4dfe0383,
++    0x00e729b0, 0x300006ae, 0x00000804, 0x844386ae,
++    0x00000000, 0x00435d92, 0x1ae10000, 0x6a6e5dfe,
++    0x717e00e6, 0x00800a6e, 0x0a70757e, 0xe1450080,
++    0xc0200508, 0x6b0e0032, 0x00001374, 0x00380000,
++    0xffa0c000, 0x0e52ffff, 0x00000000, 0x0a62057e,
++    0x0e520080, 0x00000000, 0x8664490e, 0x00000064,
++    0x0a6c457e, 0xc0000080, 0xfffff1f0, 0x00000e52,
++    0x0e520000, 0x00000000, 0x00000e52, 0x00880000,
++    0x00080008, 0x00080008, 0x00080008, 0x00080008,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x098001fe,
++    0x05fe0080, 0x00800982, 0x0d301105, 0x0012c000,
++    0x09120038, 0x082c4008, 0x10c52c41, 0x80003d40,
++    0x0b0e0030, 0x00010380, 0x10c50000, 0x80003d80,
++    0x030e00f0, 0x000383c0, 0x00c50000, 0x80003dc0,
++    0x10c500f0, 0x80013d00, 0x008800f0, 0x00080008,
++    0x00080008, 0x00080008, 0x00080008,
++};
++static const uint32_t libagx_win32_indirect_stream_multi_0_g13x[1123] = {
++    0x00001100, 0x00000080, 0x00001014, 0x00001160,
++    0x00000000, 0x00320014, 0x00080050, 0x00200046,
++    0x00010001, 0x00000000, 0x00000000, 0xffff0000,
++    0xffffffff, 0xffffff00, 0x00000000, 0xff00ffff,
++    0xffff00ff, 0x00000100, 0x00010000, 0x00ffffff,
++    0x00400000, 0x04000000, 0x00100000, 0x55555556,
++    0x10000000, 0x80000000, 0xfffffffc, 0x0040001d,
++    0x00800000, 0x2aaaaaab, 0x60000000, 0x0040003d,
++    0x08000000, 0x02000000, 0x00200000, 0x01000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x04100572,
++    0x00000062, 0x00000962, 0x29520000, 0x00184244,
++    0x00000262, 0x00020062, 0x00000652, 0x0e520000,
++    0x00000000, 0x16440d0e, 0x00000000, 0x0e682105,
++    0x0012c000, 0x28520038, 0x00248242, 0x00010262,
++    0x00020062, 0x00000652, 0x0e520000, 0x00000000,
++    0x0a46097e, 0xc0000080, 0xffffffb4, 0x00000e52,
++    0x09520000, 0x00000041, 0x0f90c020, 0x19050000,
++    0xc0100e40, 0x00380012, 0x6e42058e, 0x00000064,
++    0x0e4c1105, 0x0032c400, 0x21050038, 0xc00245b4,
++    0x01380012, 0x02880292, 0x10110000, 0x82420212,
++    0x24110024, 0x00410852, 0xc0200000, 0x00000f48,
++    0x05243105, 0x0032c800, 0x157e0038, 0x00e4ea4c,
++    0x024a0852, 0x29050000, 0xc4000574, 0x00380012,
++    0x00000a42, 0x29050000, 0xc000050c, 0x00380012,
++    0x00000e52, 0x31050000, 0xc4000574, 0x00380012,
++    0xa24c1592, 0x24a04c24, 0x05b43105, 0x0012c800,
++    0x1d120038, 0x4c24a24c, 0x085224a0, 0x00000242,
++    0x05744105, 0x0032c401, 0x297e0038, 0x00e52a50,
++    0x02540952, 0x01950000, 0x70108500, 0x0038000a,
++    0xa24c2852, 0x15620024, 0x00000001, 0x85100015,
++    0x000a7010, 0x0e520038, 0x00000000, 0x00011562,
++    0x00150000, 0x70108520, 0x0038000a, 0x00000e52,
++    0x0e520000, 0x00000000, 0x164e158e, 0x00000000,
++    0x02481112, 0x04804a00, 0x00001562, 0x19620000,
++    0x00000000, 0x00002162, 0x25620000, 0x00000000,
++    0x00002962, 0x2d620000, 0x00000000, 0x00003162,
++    0x35620000, 0x00000000, 0x00003962, 0x3d620000,
++    0x00000000, 0x00004162, 0x45620000, 0x00000000,
++    0x00000262, 0x0a42497e, 0x05620080, 0x00000000,
++    0x00000842, 0x2d520000, 0x002a424e, 0x0e10c020,
++    0x45fe0000, 0x00a62194, 0x05b49905, 0x0012c400,
++    0x51920038, 0x24000266, 0x539e12c1, 0x00268264,
++    0xb1050000, 0xc0000504, 0x00380032, 0x836c530e,
++    0x00000036, 0x0862597e, 0x09520080, 0x0024e264,
++    0x0d12c020, 0xb9050000, 0xc00005f4, 0x00380012,
++    0xe264639e, 0x00000026, 0x0534d105, 0x0032c400,
++    0x630e0038, 0x00370374, 0xd1050000, 0xc40005d4,
++    0x00380032, 0x6a745d7e, 0x085200e7, 0x0000026e,
++    0x00a0c020, 0xe1050000, 0xc8000574, 0x00380032,
++    0xaa78717e, 0x085200e7, 0x00000278, 0x0074c020,
++    0xe1050000, 0xc40005f4, 0x00380032, 0xaa78717e,
++    0x085200e7, 0x00000278, 0x0584e105, 0x0032c800,
++    0x717e0038, 0x00e7aa78, 0x02780852, 0xe1050000,
++    0xc4010514, 0x00380032, 0xaa7871fe, 0x029200e7,
++    0x00000278, 0x467e1011, 0x00800841, 0x00010262,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00000a42, 0x46620000, 0x0e520001, 0x00000000,
++    0x00630952, 0xc0200000, 0x0000029c, 0x0500e105,
++    0x0032c030, 0x798e0038, 0x00002eb8, 0x7d8e0000,
++    0x006bc800, 0x7d920000, 0xbc27e2bc, 0xfdaec7e0,
++    0x0127e000, 0x81920000, 0xbc1962bc, 0x1000d960,
++    0x12408192, 0xb0104000, 0x7d9e1440, 0x0067e640,
++    0x7d920400, 0x000042b8, 0x8192a7e1, 0x000032b8,
++    0x1000b011, 0x05940905, 0x0012c101, 0xfd920038,
++    0x7e008282, 0x04100400, 0x6eb8018e, 0x00001000,
++    0x0800098e, 0x00001168, 0x42808992, 0xc4408024,
++    0x81921550, 0x40196240, 0x1440d960, 0x400089ae,
++    0x11000124, 0x12408192, 0xb0104000, 0x019e1440,
++    0x01644640, 0x0b1e1500, 0x005b86b8, 0x098e1000,
++    0x106b8800, 0x89920000, 0xb82442b8, 0x1110c440,
++    0x62b89192, 0xd960b819, 0x91921000, 0x48001248,
++    0x1440b010, 0x400095ae, 0x11000228, 0xa688159e,
++    0x15000064, 0x7282fd92, 0x07e08a00, 0x81920440,
++    0x000062b8, 0x1010a401, 0xd282fd92, 0x07e04000,
++    0x81ae0440, 0x1f286000, 0x018e1100, 0x15640646,
++    0xfd920000, 0x4000c282, 0x044007e0, 0x3eb8018e,
++    0x00001000, 0x42b88192, 0xa4010000, 0xfd921010,
++    0x4000b282, 0x044007e0, 0xa282fd92, 0x07e04a00,
++    0x1b1e0440, 0x005ac6b8, 0x79921000, 0x000032b8,
++    0xfd92a7c1, 0xbc006282, 0x040007e0, 0x5282f992,
++    0x07e07c00, 0xfdae0400, 0x1f28e000, 0x7d8e0100,
++    0x0467e64e, 0xf9920000, 0x7e004282, 0x040007c0,
++    0x1eb87d8e, 0x00000000, 0x22b87d92, 0xa7e10000,
++    0x3282f992, 0x07c07e00, 0x7d920400, 0x000022b8,
++    0xf992ab81, 0x7e002282, 0x040007c0, 0x4000fdae,
++    0x01000124, 0xe6487d9e, 0x04000067, 0x1282f992,
++    0x07c07e00, 0xf9920400, 0xb8000242, 0x040007c0,
++    0xa67c791e, 0x0000006b, 0xa678711e, 0x00000067,
++    0x026e0952, 0x00150000, 0x70308504, 0x00380038,
++    0x00000e52, 0xd1050000, 0xc40005f4, 0x00380032,
++    0x6a745d7e, 0x095200e7, 0x0000026e, 0x85040015,
++    0x00387030, 0x0e520038, 0x00000000, 0x0574d105,
++    0x0032c800, 0x5d7e0038, 0x00e76a74, 0x026e0952,
++    0x00150000, 0x70308504, 0x0038003c, 0x00000e52,
++    0xd1050000, 0xc8000584, 0x00380032, 0x6a745d7e,
++    0x095200e7, 0x0000026e, 0x85040015, 0x003c7030,
++    0x0e520038, 0x00000000, 0x0514d105, 0x0032c401,
++    0x5d7e0038, 0x00e76a74, 0x026e0952, 0x00150000,
++    0x70308504, 0x0038003c, 0x00000e52, 0x02620000,
++    0x0e520001, 0x00000000, 0x00410952, 0xc0200000,
++    0x0000096e, 0x0514b905, 0x0012c001, 0x6b9e0038,
++    0x0026e264, 0xe1050000, 0xc4000514, 0x003800f2,
++    0x43786b0e, 0x00000037, 0x00007162, 0x08420000,
++    0x00000000, 0x0544e905, 0x0012c800, 0x2c520038,
++    0x0027a2b8, 0x068c8c05, 0x0010c033, 0x8c450038,
++    0xc0334684, 0x710e0010, 0x00001678, 0x01380000,
++    0xffd4c000, 0x0e52ffff, 0x00000000, 0x0594e105,
++    0x0012c400, 0x09520038, 0x00196278, 0x01f8c020,
++    0x79920000, 0x08000266, 0x7dfe10c1, 0x0080099a,
++    0xc3707b0e, 0x00000037, 0x05540105, 0x0012c501,
++    0x099a05fe, 0x00381080, 0x0374030e, 0x00001134,
++    0x050cf105, 0x0032c030, 0xf1450038, 0xc0404500,
++    0xe9050032, 0xc0010534, 0x00380012, 0x027a797e,
++    0x0138009a, 0x027c0852, 0x79fe0000, 0x00800a78,
++    0x099a7dfe, 0x6b0e0080, 0x0037c374, 0x46620000,
++    0x08420001, 0x00000000, 0x300046ae, 0x00000806,
++    0x8463c62e, 0x00000000, 0x00630d52, 0x79620000,
++    0x00000000, 0x00007d62, 0x08420000, 0x00000000,
++    0x0a7c71fe, 0x09fe0080, 0x10800a7e, 0x4a78717e,
++    0x0c5201e4, 0x00000278, 0x0a4071fe, 0x09fe0480,
++    0x14800a42, 0x46b80d2e, 0x11000824, 0xa00009ae,
++    0x10000827, 0x49b409fe, 0x71ae11e4, 0x18278000,
++    0x097e0000, 0x11e44a78, 0x05041145, 0x0032c130,
++    0x137c7b0e, 0x00000000, 0xc0000038, 0xffffffa6,
++    0x00000e52, 0x6b0e0000, 0x00008374, 0x46620000,
++    0xc0000000, 0xffffff66, 0x00000e52, 0x0a420000,
++    0x00000000, 0x0a7879fe, 0x7dfe0080, 0x0080099a,
++    0xc3746b0e, 0x00000037, 0x00014662, 0x00000842,
++    0x46ae0000, 0x08063000, 0xc62e0000, 0x00008463,
++    0x0d520000, 0x00000063, 0x00007962, 0x7d620000,
++    0x00000000, 0x00000842, 0x71fe0000, 0x00800a7c,
++    0x0a7e09fe, 0x717e1080, 0x01e44a78, 0x02780c52,
++    0x71fe0000, 0x04800a40, 0x0a4209fe, 0x0d2e1480,
++    0x082446b8, 0x09fe1100, 0x1383f27a, 0x400009ae,
++    0x11000824, 0x49bc09fe, 0x71ae11e4, 0x18278000,
++    0x097e0000, 0x11e44a78, 0x05041145, 0x0032c130,
++    0x137c7b0e, 0x00000000, 0xc0000038, 0xffffffa0,
++    0x00000e52, 0x6b0e0000, 0x00008374, 0x46620000,
++    0xc0000000, 0xffffff60, 0x00000e52, 0x0e520000,
++    0x00000000, 0x00000e52, 0xd1050000, 0xc8000594,
++    0x00380032, 0x4508d145, 0x0032c020, 0x00006962,
++    0x6d620000, 0x00000000, 0x08420138, 0x00000000,
++    0x0a7471fe, 0x75fe0080, 0x00800a76, 0xaa78717e,
++    0x0c5200e7, 0x00000278, 0x0554e105, 0x0012c800,
++    0x719e0038, 0x7866e664, 0x717e0006, 0x00e78862,
++    0x0518e145, 0x0012c420, 0x13746b0e, 0x00000000,
++    0xc0000038, 0xffffffbe, 0x00000e52, 0xe1050000,
++    0xc0020574, 0x00380072, 0x4538e145, 0x0072c020,
++    0x08520138, 0x00000266, 0x019441fe, 0x3dfe00a6,
++    0x00a5e194, 0x0a70457e, 0x3efe0080, 0x0383f0a0,
++    0x0000c2ae, 0x0000080a, 0xf06142fe, 0x39fe0383,
++    0x00a5c194, 0xf0004dae, 0x00000805, 0x6a5c39fe,
++    0x39fe00e6, 0x0099c25c, 0x10004dae, 0x00001006,
++    0x6a5c39fe, 0x4dfe00e6, 0x008008a0, 0x08a73efe,
++    0xddae0080, 0x18060000, 0x40fe0000, 0x0383f26e,
++    0x425c39fe, 0x5dae009a, 0x1805f000, 0x397e0000,
++    0x00e6ea5c, 0xa19435fe, 0x5dae00a5, 0x08060000,
++    0x35fe0000, 0x00e6ea5a, 0x089e417e, 0x5dae0080,
++    0x1005e000, 0x3dfe0000, 0x00e6e85a, 0x0a5e357e,
++    0x3d620080, 0x00000000, 0x00006d62, 0x69620000,
++    0x00000000, 0x0a665d7e, 0x4d620080, 0x00000000,
++    0x00000a42, 0xc0200000, 0x00000152, 0xf26644fe,
++    0x4d8e0383, 0x000a2800, 0x4d7e0000, 0x00a660a2,
++    0x0e664dbe, 0x4d120000, 0x20000062, 0x31fe0661,
++    0x00a58194, 0x61942dfe, 0x457e00a5, 0x00800a70,
++    0x825c39fe, 0xb9050099, 0xc0010574, 0x00380012,
++    0x026e5d92, 0x10110000, 0xea5c39fe, 0x2efe00e6,
++    0x0383f098, 0x8000b2ae, 0x00000809, 0xf05932fe,
++    0x39fe0383, 0x0099e25c, 0x70005dae, 0x00000805,
++    0xea5c39fe, 0x39fe00e6, 0x0099c25c, 0x90005dae,
++    0x00001005, 0xea5c39fe, 0x5dfe00e6, 0x00800898,
++    0x08af2efe, 0xe1ae0080, 0x18058000, 0x30fe0000,
++    0x0383f270, 0x425c39fe, 0x61ae009a, 0x18057000,
++    0x397e0000, 0x00e70a5c, 0x825a35fe, 0x35fe0099,
++    0x00c01a5a, 0xe25a35fe, 0x61ae0099, 0x08058000,
++    0x31fe0000, 0x00e70a5a, 0x089635fe, 0x61ae0080,
++    0x10056000, 0x2dfe0000, 0x00e70858, 0x0554d105,
++    0x0032c400, 0x45546105, 0x0012c001, 0xaa562dfe,
++    0x35fe0069, 0x0065aa96, 0xaa562d7e, 0x01380065,
++    0xea5831fe, 0x5dfe006a, 0x0066ea98, 0xea58317e,
++    0x3dfe006a, 0x006aea5e, 0xea9e5dfe, 0x3d7e0066,
++    0x006aea5e, 0xea6041fe, 0x5dfe006a, 0x0066eaa0,
++    0xea60417e, 0x00380066, 0x00000e52, 0x29fe0000,
++    0x00a54194, 0x219425fe, 0x21fe00a5, 0x00a50194,
++    0xc19419fe, 0x15fe00a4, 0x00a4a194, 0xf25c167e,
++    0x1afe0383, 0x0383f25a, 0xd0001aae, 0x00000804,
++    0x844d9aae, 0x00000000, 0x008d6112, 0x07410000,
++    0x004d6912, 0x07610000, 0x0564d905, 0x0012c800,
++    0x085471fe, 0x25fe0080, 0x00800852, 0x085029fe,
++    0x21fe0080, 0x0080084c, 0x084a75fe, 0x797e0080,
++    0x00800a7a, 0x0a507d7e, 0x017e0080, 0x10800a54,
++    0x0a52057e, 0x097e1080, 0x10800a78, 0x00009162,
++    0x10000000, 0x00009562, 0x10000000, 0x08420038,
++    0x00000000, 0x0a480dfe, 0x19fe1480, 0x14800a4a,
++    0xca460d7e, 0x0c5215e4, 0x04000246, 0xb00014ae,
++    0x00000804, 0x844a94ae, 0x00000000, 0x004a8d92,
++    0x10110000, 0x19fe1000, 0x14998282, 0x6a4c0dfe,
++    0x859215e4, 0x4200008d, 0x10500460, 0xf24214fe,
++    0x14ae0783, 0x0804a000, 0x89920000, 0x4400008d,
++    0x10400740, 0x844a94ae, 0x00000000, 0x60000dae,
++    0x10000827, 0x6a440dfe, 0x999215e4, 0x0000004a,
++    0x10001a21, 0xca460dfe, 0x19fe15e4, 0x1099e2be,
++    0x0a4c19fe, 0x19fe14da, 0x1499824c, 0x1a4c19fe,
++    0xfd9214c0, 0x7e00008d, 0x001004c0, 0x004d8192,
++    0x06604000, 0x19ae1040, 0x11240000, 0x0dfe1100,
++    0x15e4ca46, 0xf2be14fe, 0x14ae0383, 0x0804a000,
++    0x94ae0000, 0x0000844a, 0x99920000, 0x0000004a,
++    0x10001aa1, 0xca460dfe, 0x99ae15e4, 0x082be000,
++    0x14fe1000, 0x0783f24c, 0xa00014ae, 0x00000804,
++    0x844a94ae, 0x00000000, 0x004a9992, 0x18210000,
++    0x0dfe1010, 0x15e4ca46, 0x08bf14fe, 0x14fe0080,
++    0x0383f04a, 0xa00014ae, 0x00000804, 0x844a94ae,
++    0x00000000, 0x004a9992, 0x1a610000, 0x0dfe1000,
++    0x15e4ca46, 0xe00099ae, 0x10001827, 0xf24c14fe,
++    0x14ae0783, 0x0804a000, 0x94ae0000, 0x0000844a,
++    0x99920000, 0x0000004a, 0x10001b61, 0xca460dfe,
++    0x79fe15e4, 0x0099c27c, 0x2a7c79fe, 0x14fe00da,
++    0x0383f2bc, 0xa00014ae, 0x00000804, 0x844a94ae,
++    0x00000000, 0x004a9992, 0x18410000, 0x0dfe1010,
++    0x15e4ca46, 0xc00099ae, 0x1000082b, 0xf24c14fe,
++    0x14ae0783, 0x0804a000, 0x94ae0000, 0x0000844a,
++    0x99920000, 0x0000004a, 0x10101801, 0xca460dfe,
++    0x14fe15e4, 0x008008bd, 0xf04a14fe, 0x14ae0383,
++    0x0804a000, 0x94ae0000, 0x0000844a, 0x99920000,
++    0x0000004a, 0x10001a81, 0xca460dfe, 0x99ae15e4,
++    0x1827c000, 0x14fe1000, 0x0783f24c, 0xa00014ae,
++    0x00000804, 0x844a94ae, 0x00000000, 0x004a9992,
++    0x1be10000, 0x0dfe1000, 0x15e4ca46, 0xaa460d7e,
++    0x194514db, 0xc5200538, 0x130e0012, 0x14001348,
++    0x00380000, 0xfdc0c000, 0x0e52ffff, 0x00000000,
++    0x004d0952, 0x69620000, 0x00000000, 0x00006d62,
++    0x08420000, 0x00000000, 0x0a7415fe, 0x4dfe0080,
++    0x00800a76, 0x6a4a157e, 0x0c5200e6, 0x0000024a,
++    0x0578c145, 0x0012c020, 0x13746b0e, 0x00000000,
++    0xc0000038, 0xffffffd6, 0x00000e52, 0x530e0000,
++    0x00368020, 0x0a420000, 0x00000000, 0x801c530e,
++    0x00000036, 0x00000e52, 0x69620000, 0x00000000,
++    0x00006d62, 0x08420000, 0x00000000, 0x0a7415fe,
++    0x4dfe0080, 0x00800a76, 0x6a4a157e, 0x0c5200e6,
++    0x0000024a, 0x0a72797e, 0x7d7e0080, 0x00800a62,
++    0x0508f145, 0x0032c020, 0x13746b0e, 0x00000000,
++    0xc0000038, 0xffffffca, 0x00000e52, 0x09520000,
++    0x0000004d, 0x00006162, 0x65620000, 0x00000000,
++    0x00000842, 0x15fe0000, 0x00800a70, 0x0a7219fe,
++    0x157e0080, 0x00e4ca4a, 0x024a0c52, 0x158e0000,
++    0x0065e003, 0x15fe0000, 0x009b224a, 0xa000952e,
++    0x00000224, 0x05182945, 0x0012c420, 0x1370630e,
++    0x00000000, 0xc0000038, 0xffffffc0, 0x00000e52,
++    0x0e520000, 0x00000000, 0x0a7a157e, 0x197e0080,
++    0x00800a50, 0x0a54217e, 0x297e0080, 0x00800a78,
++    0x0a603d7e, 0x417e0080, 0x00800a6e, 0x00000e52,
++    0x0a420000, 0x00000000, 0x219405fe, 0x457e00a4,
++    0x00800842, 0x0534c105, 0x0032c800, 0x00006962,
++    0x6d620000, 0x00000000, 0x08420038, 0x00000000,
++    0x0a744dfe, 0x5dfe0080, 0x00800a76, 0xea664d7e,
++    0x0c5200e6, 0x00000266, 0xf04206fe, 0x4dfe0383,
++    0x00e729b0, 0x300006ae, 0x00000804, 0x844386ae,
++    0x00000000, 0x00435d92, 0x1ae10000, 0x6a6e5dfe,
++    0x717e00e6, 0x00800a6e, 0x0a70757e, 0xe1450080,
++    0xc0200508, 0x6b0e0032, 0x00001374, 0x00380000,
++    0xffa0c000, 0x0e52ffff, 0x00000000, 0x0a62057e,
++    0x0e520080, 0x00000000, 0x8664490e, 0x00000064,
++    0x0a6c457e, 0xc0000080, 0xfffff1f0, 0x00000e52,
++    0x0e520000, 0x00000000, 0x00000e52, 0x00880000,
++    0x00080008, 0x00080008, 0x00080008, 0x00080008,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x00000000,
++    0x00000000, 0x00000000, 0x00000000, 0x098001fe,
++    0x05fe0080, 0x00800982, 0x0d301105, 0x0012c000,
++    0x09120038, 0x082c4008, 0x10c52c41, 0x80003d40,
++    0x0b0e0030, 0x00010380, 0x10c50000, 0x80003d80,
++    0x030e00f0, 0x000383c0, 0x00c50000, 0x80003dc0,
++    0x10c500f0, 0x80013d00, 0x008800f0, 0x00080008,
++    0x00080008, 0x00080008, 0x00080008,
++};
+ const uint32_t *libagx_g13g[LIBAGX_NUM_PROGRAMS] = {
+     [LIBAGX_WIN32_INDIRECT_STREAM] = libagx_win32_indirect_stream_0_g13g,
++    [LIBAGX_WIN32_INDIRECT_STREAM_MULTI] = libagx_win32_indirect_stream_multi_0_g13g,
+ };
+ 
+ const uint32_t *libagx_g13x[LIBAGX_NUM_PROGRAMS] = {
+     [LIBAGX_WIN32_INDIRECT_STREAM] = libagx_win32_indirect_stream_0_g13x,
++    [LIBAGX_WIN32_INDIRECT_STREAM_MULTI] = libagx_win32_indirect_stream_multi_0_g13x,
+ };
+ 
+diff --git a/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.h b/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.h
+index 3a2820ee4..30e898da7 100644
+--- a/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.h
++++ b/drivers/apple-agx/mesa/winsys/indirect-stream-generated/agx_win32_stream_shaders.h
+@@ -17,8 +17,16 @@ struct libagx_win32_indirect_stream_args {
+ static_assert(offsetof(struct libagx_win32_indirect_stream_args, p) == 0, "");
+ static_assert(sizeof(struct libagx_win32_indirect_stream_args) == 8, "");
+ 
++struct libagx_win32_indirect_stream_multi_args {
++   uint64_t m;
++} PACKED;
++
++static_assert(offsetof(struct libagx_win32_indirect_stream_multi_args, m) == 0, "");
++static_assert(sizeof(struct libagx_win32_indirect_stream_multi_args) == 8, "");
++
+ enum libagx_program {
+     LIBAGX_WIN32_INDIRECT_STREAM = 0,
++    LIBAGX_WIN32_INDIRECT_STREAM_MULTI = 1,
+     LIBAGX_NUM_PROGRAMS,
+ };
+ 
+@@ -33,6 +41,16 @@ enum libagx_program {
+    MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_INDIRECT_STREAM, &_args, sizeof(_args)); \
+ } while(0);
+ 
++#define libagx_win32_indirect_stream_multi_struct(_context, _grid, _barrier, _data) do { \
++   struct libagx_win32_indirect_stream_multi_args _args = _data;\
++   MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_INDIRECT_STREAM_MULTI, &_args, sizeof(_args)); \
++} while(0);
++
++#define libagx_win32_indirect_stream_multi(_context, _grid, _barrier, m) do { \
++   struct libagx_win32_indirect_stream_multi_args _args = {m};\
++   MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_INDIRECT_STREAM_MULTI, &_args, sizeof(_args)); \
++} while(0);
++
+ 
+ extern const uint32_t *libagx_g13g[LIBAGX_NUM_PROGRAMS];
+ extern const uint32_t *libagx_g13x[LIBAGX_NUM_PROGRAMS];
+diff --git a/drivers/apple-agx/mesa/winsys/indirect-stream-generated/manifest.json b/drivers/apple-agx/mesa/winsys/indirect-stream-generated/manifest.json
+index bfe31923d..4994856f3 100644
+--- a/drivers/apple-agx/mesa/winsys/indirect-stream-generated/manifest.json
++++ b/drivers/apple-agx/mesa/winsys/indirect-stream-generated/manifest.json
+@@ -1,7 +1,7 @@
+ {
+   "inputs": {
+-    "agx_win32_indirect_stream.cl": "d8c1bf8aeb469f7574d3234335ab27061d7fbc468240ef34bcf40981dfac3ac3",
+-    "agx_win32_indirect_stream.h": "b55e46b79903443cd87ed5916c7d0020ab01f8021df11c79803c6b2bdbd4b266",
++    "agx_win32_indirect_stream.cl": "61bd7078d0de678620abc2fe48a19b014108e6197e242689f70de3a2d9dda5e4",
++    "agx_win32_indirect_stream.h": "5577e169083bb31d08daafb7c80427ca1ef903b903ee840c504eb2973d16f51f",
+     "mesa_clc": "66c18e352e0d143668007d710a2eaf774f22f0be60647b0302ea2b94717d7dea",
+     "asahi_clc": "9019c2368ae69fec007b69ae7dda3fc90fa966b9966e7308ac1cb15fafa800a3",
+     "libagx_dgc.h": "ab8db337b1c95bec23aebcbf92521a98f862a4fb7b23a0f2828e20ffd336eecc",
+@@ -10,10 +10,10 @@
+     "cmdbuf.xml": "6bc10b31f5519584e28af65be046d35cae09dfa1fc94222bd11897f2cb1ad21a"
+   },
+   "outputs": {
+-    "agx_win32_stream_shaders.h": "8176be6e894aa10ac82b0855d3afadf88f1919d7d5a62ca951bc8556ed481b83",
+-    "agx_win32_stream_shaders.c": "c30b32952c4e20842d507029a15b532a79c078e3ed28ad65912dd5fd5baaea7b"
++    "agx_win32_stream_shaders.h": "754863bfbc0ef64bd216e49f3eb3e6ea6fa83efc6d5a80d9ed452371596af73c",
++    "agx_win32_stream_shaders.c": "db25b912e058bb04c06da47bf68e97284d5ffe552f6c46b0c2c0aac1bfd50fa1"
+   },
+-  "spirv_sha256": "51ccee523aa1d79713bc492a2f78047a7ad320a99db5e20d678c6ef361febdbe",
++  "spirv_sha256": "c2824ae5e89ab1a44c0c340762198f8cc2b3ae8ccb45e2aff2d470306cdaf71c",
+   "targets": [
+     "g13g",
+     "g13x"
+diff --git a/tests/test_d3d12_indirect_stream_glue.py b/tests/test_d3d12_indirect_stream_glue.py
+index 338eec3c9..b12563d19 100644
+--- a/tests/test_d3d12_indirect_stream_glue.py
++++ b/tests/test_d3d12_indirect_stream_glue.py
+@@ -49,7 +49,7 @@ struct agx_context {
+ };
+ struct agx_batch {struct agx_context *ctx;struct agx_pool pool,windows_stream_pool,windows_stream_usc_pool;struct agx_encoder cdm,vdm;
+  /* IE1a (agx_win32_expand_ahead.h); test_active/test_submitted model the batch bitsets */
+- struct agx_batch *windows_expand,*windows_expand_owner;unsigned windows_expand_dispatches;bool test_active,test_submitted;
++ struct agx_batch *windows_expand,*windows_expand_owner;unsigned windows_expand_dispatches;struct agx_win32_stream_multi *windows_stream_multi;const struct agx_batch *windows_stream_multi_render;const uint8_t *windows_stream_multi_end;bool test_active,test_submitted;
+  /* PF1 (agx_win32_expand_ahead.h) */
+  bool windows_expand_fold;unsigned windows_fold_marks,windows_fold_cause;};
+ #define AGX_MAX_BATCHES 128
+@@ -136,6 +136,7 @@ static unsigned agx_win32_stream_capacity(const struct agx_context *c,unsigned m
+ static struct agx_ptr agx_win32_stream_scratch(struct agx_batch *b,unsigned kind,size_t size,struct agx_bo **bo){
+  return agx_pool_alloc_aligned_with_bo(kind?&b->windows_stream_usc_pool:&b->windows_stream_pool,size,kind?64:256,bo);}
+ #define libagx_win32_indirect_stream launch
++#define libagx_win32_indirect_stream_multi(b,g,barrier,t) assert(!"ONE-LAUNCH is not modelled in this harness")
+ /* IE1a: off unless APPLE_AGX_D3D12_EXPAND_AHEAD=1; the projected batch
+  * functions are modelled here (test_d3d12_indirect_stream_projection.py). */
+ #include "agx_win32_expand_ahead.h"
+diff --git a/tests/test_d3d12_indirect_stream_projection.py b/tests/test_d3d12_indirect_stream_projection.py
+index a91a97921..72255224e 100644
+--- a/tests/test_d3d12_indirect_stream_projection.py
++++ b/tests/test_d3d12_indirect_stream_projection.py
+@@ -171,7 +171,7 @@ for(unsigned stream=0;stream<2;++stream)for(unsigned batched=0;batched<2;++batch
+             self.assertIn('[LIBAGX_HELPER]',table)
+         # Ordinary compiler bundle remains byte-identical, except insertion of
+         # the additional kernel/entry. Repeat on a fresh input, never duplicate.
+-        self.assertEqual(merged.count('static const uint32_t libagx_win32_indirect_stream_'),2)
++        self.assertEqual(merged.count('static const uint32_t libagx_win32_indirect_stream_'),4)  # two kernels (ONE-LAUNCH adds _multi) x two chips
+         manifest=json.loads((directory/'manifest.json').read_text())
+         self.assertEqual(manifest['targets'],['g13g','g13x'])
+         mesa=local_tree('reference','mesa')
+diff --git a/tests/test_stream_one_launch.py b/tests/test_stream_one_launch.py
+new file mode 100644
+index 000000000..424e77f18
+--- /dev/null
++++ b/tests/test_stream_one_launch.py
+@@ -0,0 +1,210 @@
++"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
++ONE-LAUNCH (gap review 2026-12-05; APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default OFF;
++winsys/agx_win32_indirect_stream.{h,cl}, agx_win32_indirect_stream_emit.h): the counted draws of one pass each launch
++their own expansion kernel (GravityMark: 4 for R5, 2 for R1, 1 for R3), and every launch has a fixed cost. With the
++switch the draws that share a launcher share one dispatch: a table lists each draw's params block and its range of
++work-items, and the launch reads its grid from the table so later draws can be appended. This test fails if:
++- the multi-draw kernel's outputs for a set of draws (indexed and not, counted and not, with and without the bounded
++  grid, with and without per-record parameters, capacity below the GPU count) differ in ANY byte - records,
++  terminator, USC slots, untouched tails, guard bytes - from what the one-launch-per-draw kernel writes for the same
++  params, or its feedback words differ (the production kernel runs on the host under ASan / UBSan, every work-item of
++  the rounded-up grid, in reverse order);
++- a work-item past the last draw, or a table with zero draws, writes anything;
++- the existing kernel's compiled binary changes (the standing path must stay the hardware-validated code);
++- the switch reader accepts anything but "1"; a draw is appended when something was encoded after the table's launch,
++  for another render batch, or past the table's size; the table's grid is not the rounded-up group count; the batch
++  fields are not reset for a new batch.
++NOT covered here: the hardware (an indirect-grid launch of an internal kernel is new on this path); MSVC; that one
++launch is cheaper than four (KIT prediction: C4 exact -0.05..-0.075 ms per frame).
++"""
++import hashlib
++import json
++import re
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++from test_d3d10_shader_fields_init import ROOT, local_tree
++
++WINSYS = ROOT / 'drivers/apple-agx/mesa/winsys'
++EMIT = WINSYS / 'agx_win32_indirect_stream_emit.h'
++SCRIPT = ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py'
++GENERATED = WINSYS / 'indirect-stream-generated/agx_win32_stream_shaders.c'
++# sha256 of the one-launch-per-draw kernel's binary words as generated before this change (both G13 targets)
++STANDING = {'libagx_win32_indirect_stream_0_g13g': 'f114002c9e93', 'libagx_win32_indirect_stream_0_g13x': 'fff93a52e273'}
++
++PROGRAM = r'''
++#include <assert.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++typedef unsigned uint;
++#define global
++#define constant const
++static struct { unsigned x; } cl_global_id;
++#include "compiler/libcl/libcl.h"
++#undef KERNEL
++#define KERNEL(n) void
++#define atomic_add(p,v) __atomic_fetch_add((p),(v),__ATOMIC_RELAXED)
++#define atomic_max(p,v) __atomic_fetch_max((p),(v),__ATOMIC_RELAXED)
++#include "agx_win32_indirect_stream.cl"
++#undef NDEBUG
++#include <assert.h>
++
++enum { DRAWS = 5, GUARD = 64 };
++struct draw {
++   unsigned indexed, limit, counted, uniform, threads, capacity;
++   uint32_t value;
++   uint32_t *out, *args; uint8_t *usc, tmpl[80];
++   size_t out_bytes, usc_bytes;
++   uint32_t feedback[AGX_WIN32_STREAM_FEEDBACK_WORDS + 1];
++   struct agx_win32_stream_params p;
++   unsigned items;
++};
++static const unsigned stride = 36, usc_stride = 128, usc_len = 80, patch = 16;
++
++static void fill(struct draw *d, unsigned k) {
++   unsigned slot = agx_win32_stream_record_bytes(d->indexed);
++   d->out_bytes = (size_t)d->capacity * slot + AGX_VDM_STREAM_LINK_LENGTH + GUARD;
++   d->usc_bytes = (size_t)usc_stride * d->capacity + GUARD;
++   if (!d->out) { d->out = malloc(d->out_bytes); d->usc = malloc(d->usc_bytes); d->args = malloc(stride * d->limit + 64); }
++   memset(d->out, 0xc0 + k, d->out_bytes); memset(d->usc, 0xa0 + k, d->usc_bytes);
++   memset(d->tmpl, 0x12 + k, sizeof(d->tmpl));
++   memset(d->feedback, 0, sizeof(d->feedback)); d->feedback[AGX_WIN32_STREAM_FEEDBACK_WORDS] = 0x5a5a5a5au;
++   for (unsigned i = 0; i < d->limit; ++i) {
++      uint32_t *a = (void *)((uint8_t *)d->args + i * stride + 12);
++      a[0] = 3 + i + k; a[1] = 1 + (i + k) % 7; a[2] = 5 + i;
++      a[3] = d->indexed ? (uint32_t)(-17 + (int)i) : 23 + i; a[4] = 61 + i + 3 * k;
++   }
++   d->p = (struct agx_win32_stream_params){
++      .stream = (uintptr_t)d->out, .pipelines = (uintptr_t)d->usc, .continuation = 0x123456789cull + 0x100 * k,
++      .usc_template = (uintptr_t)d->tmpl, .arguments = (uintptr_t)d->args + 12,
++      .count = d->counted ? (uintptr_t)&d->value : 0, .index_buffer = 0x1234567800ull, .max_count = d->limit,
++      .argument_stride = stride, .usc_bytes = usc_len, .usc_stride = usc_stride,
++      .params_offset = d->uniform == UINT32_MAX ? UINT32_MAX : patch, .params_uniform = d->uniform,
++      .params_data = agx_win32_stream_params_data(usc_len), .pipeline_base = 0x10000 + 0x4000 * k, .index_range = 4096,
++      .index_size = d->indexed, .restart = 1, .topology = AGX_PRIMITIVE_TRIANGLE_STRIP,
++      .vs_state = {0x4000002eu, 0x1111u + k, 0xdeadbeefu, 0x0808u, 0x2u, 0},
++      .threads = d->threads, .capacity = d->capacity, .feedback = (uintptr_t)d->feedback,
++   };
++   d->items = d->threads ? d->threads : d->capacity + 1u;
++}
++
++int main(void) {
++   /* indexed, MaxCount, counted, per-record uniform, bounded grid, capacity, GPU count */
++   struct draw d[DRAWS] = {
++      {4, 600, 1, 12, 0, 160, 150},            /* the GravityMark shape: count far below MaxCount */
++      {0, 300, 1, UINT32_MAX, 0, 300, 7},      /* not indexed, no per-record parameters */
++      {2, 500, 1, 12, 64, 200, 333},           /* bounded grid, GPU count above capacity (clamped, reported) */
++      {4, 40, 0, 12, 0, 40, 0},                /* no count buffer: MaxCount records */
++      {4, 100, 1, 12, 32, 100, 0},             /* GPU count zero: terminator only */
++   };
++   uint8_t *ref_out[DRAWS], *ref_usc[DRAWS]; uint32_t ref_fb[DRAWS][AGX_WIN32_STREAM_FEEDBACK_WORDS + 1];
++   /* reference: one launch per draw, every work-item of that launch's grid (rounded up to groups of 32), reversed */
++   for (unsigned k = 0; k < DRAWS; ++k) {
++      fill(&d[k], k);
++      for (unsigned i = (d[k].items + 31u) / 32u * 32u; i-- > 0;) { cl_global_id.x = i; libagx_win32_indirect_stream(&d[k].p); }
++      ref_out[k] = malloc(d[k].out_bytes); memcpy(ref_out[k], d[k].out, d[k].out_bytes);
++      ref_usc[k] = malloc(d[k].usc_bytes); memcpy(ref_usc[k], d[k].usc, d[k].usc_bytes);
++      memcpy(ref_fb[k], d[k].feedback, sizeof(ref_fb[k]));
++   }
++   /* one launch for all: the table as the emitter builds it, draw by draw */
++   for (unsigned upto = 1; upto <= DRAWS; ++upto) {
++      struct agx_win32_stream_multi m; memset(&m, 0, sizeof(m)); m.grid[1] = m.grid[2] = 1;
++      for (unsigned k = 0; k < DRAWS; ++k) fill(&d[k], k);
++      for (unsigned k = 0; k < upto; ++k) {
++         m.params[m.draws] = (uintptr_t)&d[k].p; m.base[m.draws + 1] = m.base[m.draws] + d[k].items; ++m.draws;
++         m.grid[0] = (m.base[m.draws] + 31u) / 32u;
++      }
++      assert(m.grid[0] * 32u >= m.base[m.draws] && m.grid[0] * 32u - m.base[m.draws] < 32u);
++      /* every work-item the hardware would start, and some beyond, in reverse order */
++      for (unsigned i = m.grid[0] * 32u + 96u; i-- > 0;) { cl_global_id.x = i; libagx_win32_indirect_stream_multi(&m); }
++      for (unsigned k = 0; k < DRAWS; ++k) {
++         if (k < upto) {
++            assert(!memcmp(d[k].out, ref_out[k], d[k].out_bytes));      /* records, terminator, tail, guard */
++            assert(!memcmp(d[k].usc, ref_usc[k], d[k].usc_bytes));
++            assert(!memcmp(d[k].feedback, ref_fb[k], sizeof(ref_fb[k])));
++         } else {                                                       /* a draw not in the table is untouched */
++            for (size_t j = 0; j < d[k].out_bytes; ++j) assert(((uint8_t *)d[k].out)[j] == (uint8_t)(0xc0 + k));
++            for (size_t j = 0; j < d[k].usc_bytes; ++j) assert(d[k].usc[j] == (uint8_t)(0xa0 + k));
++            assert(d[k].feedback[AGX_WIN32_STREAM_FEEDBACK_DISPATCHES] == 0);
++         }
++      }
++   }
++   /* an empty table and a table that claims more draws than it can hold write nothing / stay inside the table */
++   { struct agx_win32_stream_multi m; memset(&m, 0, sizeof(m)); for (unsigned k = 0; k < DRAWS; ++k) fill(&d[k], k);
++     for (unsigned i = 0; i < 256; ++i) { cl_global_id.x = i; libagx_win32_indirect_stream_multi(&m); }
++     for (unsigned k = 0; k < DRAWS; ++k) assert(d[k].feedback[AGX_WIN32_STREAM_FEEDBACK_DISPATCHES] == 0 && ((uint8_t *)d[k].out)[0] == (uint8_t)(0xc0 + k));
++     m.draws = 1000; for (unsigned i = 0; i < 256; ++i) { cl_global_id.x = i; libagx_win32_indirect_stream_multi(&m); } }
++   assert(sizeof(struct agx_win32_stream_multi) == 16 + 4 * (AGX_WIN32_STREAM_MULTI_MAX + 1) + 4 + 8 * AGX_WIN32_STREAM_MULTI_MAX);
++   assert(__builtin_offsetof(struct agx_win32_stream_multi, grid) == 0);
++   puts("ONE_LAUNCH_OK");
++   return 0;
++}
++'''
++
++
++class OneLaunchText(unittest.TestCase):
++    def test_switch_and_append_rule(self):
++        t = EMIT.read_text()
++        self.assertIn('const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");\n'
++                      '   return value && value[0] == \'1\' && !value[1];', t)
++        rule = t[t.index('agx_win32_stream_multi_append(struct agx_batch *launcher'):]
++        rule = rule[:rule.index('\n}\n')]
++        for clause in ('!m ||', 'launcher->windows_stream_multi_render != render',
++                       'launcher->windows_stream_multi_end != launcher->cdm.current',
++                       'm->draws >= AGX_WIN32_STREAM_MULTI_MAX', 'items > UINT32_MAX - 31u - m->base[m->draws]'):
++            self.assertIn(clause, rule)
++        self.assertIn('m->grid[0] = (m->base[m->draws] + 31u) / 32u;', rule)
++        # the standing launch is still there and is what runs with the switch off
++        self.assertIn('      libagx_win32_indirect_stream(launcher, agx_1d(items),', t)  # inside the else branch
++        self.assertIn('      libagx_win32_indirect_stream_multi(launcher, agx_grid_indirect(table.gpu),', t)
++        self.assertIn('const unsigned items = params.threads ? params.threads : capacity + 1u;', t)
++        # the table is recorded only after its launch was encoded, with the stream position right after it
++        self.assertLess(t.index('libagx_win32_indirect_stream_multi(launcher'),
++                        t.index('launcher->windows_stream_multi_end = launcher->cdm.current;'))
++
++    def test_batch_fields_reset(self):
++        s = SCRIPT.read_text()
++        for line in ('   struct agx_win32_stream_multi *windows_stream_multi;', '   batch->windows_stream_multi = NULL;',
++                     '   batch->windows_stream_multi_render = NULL;', '   batch->windows_stream_multi_end = NULL;'):
++            self.assertIn(line, s)
++
++    def test_standing_kernel_binary_unchanged(self):
++        s = GENERATED.read_text()
++        got = {m[1]: hashlib.sha256(re.sub(r'\s+', '', m[2]).encode()).hexdigest()[:12]
++               for m in re.finditer(r'(?:static\s+)?const\s+\w+\s+(\w+)\[[^\]]*\]\s*=\s*\{(.*?)\};', s, re.S)}
++        for name, digest in STANDING.items():
++            self.assertEqual(got.get(name), digest, name)
++        self.assertIn('libagx_win32_indirect_stream_multi_0_g13g', got)
++        manifest = json.loads((GENERATED.parent / 'manifest.json').read_text())
++        self.assertEqual(manifest['outputs']['agx_win32_stream_shaders.c'], hashlib.sha256(GENERATED.read_bytes()).hexdigest())
++        for name in ('agx_win32_indirect_stream.cl', 'agx_win32_indirect_stream.h'):
++            self.assertEqual(manifest['inputs'][name], hashlib.sha256((WINSYS / name).read_bytes()).hexdigest(), name)
++
++
++class OneLaunchKernel(unittest.TestCase):
++    def test_one_launch_writes_the_same_bytes(self):
++        mesa = local_tree('reference', 'mesa')
++        build = local_tree('accelerated-desktop-ad03', 'mesa-build')
++        if mesa is None or build is None:
++            raise unittest.SkipTest('host Mesa trees not available')
++        with tempfile.TemporaryDirectory() as td:
++            p = Path(td)
++            (p / 'test.c').write_text(PROGRAM)
++            cmd = ['clang', '-std=c11', '-Werror', '-Wno-unused-function', '-Wno-c23-extensions',
++                   '-fsanitize=address,undefined', '-DNDEBUG', '-Dstatic_assert=_Static_assert', '-DHAVE___BUILTIN_CLZ',
++                   '-DHAVE_STRUCT_TIMESPEC', '-DHAVE_PTHREAD', '-I' + str(WINSYS), '-I' + str(mesa / 'src'),
++                   '-I' + str(mesa / 'include'), '-I' + str(build / 'src'), '-I' + str(mesa / 'src/asahi/libagx'),
++                   '-I' + str(build / 'src/asahi/genxml'), str(p / 'test.c'), '-o', str(p / 'test')]
++            r = subprocess.run(cmd, capture_output=True, text=True)
++            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
++            r = subprocess.run([str(p / 'test')], capture_output=True, text=True)
++            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
++            self.assertIn('ONE_LAUNCH_OK', r.stdout)
++
++
++if __name__ == '__main__':
++    unittest.main()
+-- 
+2.54.0 (Apple Git-157)
+
+
+From d8353850f5a37f438ed2272cf8f6f17534d18952 Mon Sep 17 00:00:00 2001
+From: pavel <11007180+paulsmir@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:51:51 +0100
+Subject: [PATCH 2/2] ONE-LAUNCH receipt: measure-d3d12-stream-one-launch
+ {tables opened, draws appended, stream draws, switch state} per present
+
+---
+ .../scripts/native-asahi-indirect-stream.py   |  2 ++
+ .../mesa/winsys/agx_d3d12_windows.cpp         | 11 ++++++++
+ .../mesa/winsys/agx_win32_asahi_scene.c       | 10 +++++++
+ .../mesa/winsys/agx_win32_asahi_scene.h       |  3 ++
+ .../mesa/winsys/agx_win32_expand_ahead.h      | 16 +++++++++++
+ .../winsys/agx_win32_indirect_stream_emit.h   | 11 ++------
+ tests/test_d3d12_indirect_stream_glue.py      |  2 +-
+ tests/test_stream_one_launch.py               | 28 ++++++++++++++++++-
+ 8 files changed, 73 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py b/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py
+index c7f574d41..fff867129 100644
+--- a/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py
++++ b/drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py
+@@ -273,6 +273,8 @@ def project_sources(out, project, overlays):
+    /* PF1 (agx_win32_expand_ahead.h): this counted draw's fold outcome, and
+     * the fold counters since the last present */
+    unsigned windows_indirect_fold, windows_fold_counts[20];
++   /* ONE-LAUNCH (agx_win32_expand_ahead.h): tables opened, draws appended, stream draws since the last present */
++   unsigned windows_one_launch_counts[3];
+    /* RC71: idle stream outputs of retired batches (agx_win32_stream_scratch.h) */
+    struct agx_bo *windows_stream_spare[2][16];
+    /* rc88: stream output bytes held by unretired batches, and their peak */
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
+index 5a7f2d01c..0bc9b340e 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
+@@ -3847,6 +3847,16 @@ static void owner_fold_receipt(AGX_D3D12_OWNER *owner) {
+   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+   AdmissionUmdDiagnostic("measure-d3d12-counted-fold", S_OK, values, 3u + AGX_WIN32_FOLD_COUNTERS);
+ }
++/* ONE-LAUNCH (APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1, default off): one measure-d3d12-stream-one-launch line per
++ * present, the counters since the previous one {tables opened, draws appended to an open table, counted draws
++ * on the GPU stream path, switch state}. Printed with the switch off as well (0, 0, draws, 0). */
++static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner) {
++  unsigned counts[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
++  if (!AgxWin32AsahiOneLaunchCounters(owner->Context, counts)) return;
++  UINT values[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
++  for (unsigned i = 0; i < AGX_WIN32_ONE_LAUNCH_WORDS; ++i) values[i] = counts[i];
++  AdmissionUmdDiagnostic("measure-d3d12-stream-one-launch", S_OK, values, AGX_WIN32_ONE_LAUNCH_WORDS);
++}
+ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
+   OwnerLock lock(owner);
+   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
+@@ -3872,6 +3882,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
+ #endif
+   InterlockedIncrement(&owner_presents);
+   owner_fold_receipt(owner);
++  owner_one_launch_receipt(owner);
+   HRESULT hr = AgxWin32AsahiContextFlushForPresent(owner->Context) ? S_OK : owner_failure(owner, E_FAIL);
+ #ifdef APPLE_AGX_GPUVA_WINSYS
+   if (SUCCEEDED(hr) && record->RenderBuffer.Transport.Token &&
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c
+index 3c7a92883..baeb7e50e 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c
+@@ -543,6 +543,16 @@ int AgxWin32AsahiFoldCounters(struct pipe_context *pctx, unsigned out[AGX_WIN32_
+   memset(ctx->windows_fold_counts,0,sizeof(ctx->windows_fold_counts));
+   return 1;
+ }
++typedef char agx_win32_one_launch_words_match[
++  AGX_WIN32_ONE_LAUNCH_WORDS==AGX_WIN32_ONE_LAUNCH_COUNTS+1u ? 1 : -1];
++int AgxWin32AsahiOneLaunchCounters(struct pipe_context *pctx, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]) {
++  struct agx_context *ctx=pctx ? agx_context(pctx) : NULL;
++  if(!ctx) return 0;
++  memcpy(out,ctx->windows_one_launch_counts,sizeof(ctx->windows_one_launch_counts));
++  memset(ctx->windows_one_launch_counts,0,sizeof(ctx->windows_one_launch_counts));
++  out[AGX_WIN32_ONE_LAUNCH_COUNTS]=agx_win32_stream_one_launch() ? 1u : 0u;
++  return 1;
++}
+ /* rc76: whether pipe->clear(Buffers) on the bound framebuffer clears every
+  * buffer fast (load-op clear): agx_clear (agx_pipe.c) clears fast exactly
+  * the buffers its batch -- agx_get_batch, taken here as agx_clear takes it
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h
+index 7ac46c7a1..86660a826 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h
+@@ -82,6 +82,9 @@ void AgxWin32AsahiIndirectMetrics(struct pipe_context *, unsigned out[4]);
+  * APPLE_AGX_D3D12_EXPAND_FOLD is off or there is no context. */
+ #define AGX_WIN32_FOLD_COUNTERS 20u
+ int AgxWin32AsahiFoldCounters(struct pipe_context *, unsigned out[AGX_WIN32_FOLD_COUNTERS]);
++/* ONE-LAUNCH: {tables opened, draws appended, stream draws, switch state} since the previous call; 0 = no context */
++#define AGX_WIN32_ONE_LAUNCH_WORDS 4u
++int AgxWin32AsahiOneLaunchCounters(struct pipe_context *, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]);
+ struct pipe_resource *AgxWin32AsahiImportLinearColor32(
+     struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
+     APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_expand_ahead.h b/drivers/apple-agx/mesa/winsys/agx_win32_expand_ahead.h
+index f7f3ebc06..4a183e212 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_expand_ahead.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_expand_ahead.h
+@@ -108,6 +108,22 @@ agx_win32_expand_ahead_enabled(void)
+    return mode == 1;
+ }
+ 
++/* ONE-LAUNCH (agx_win32_indirect_stream.h): APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default off.
++ * Its counters (ctx->windows_one_launch_counts, one measure-d3d12-stream-one-launch line per present,
++ * AgxWin32AsahiOneLaunchCounters): tables opened (= launches of the table kernel), draws added to an open
++ * table, and every counted draw that took the GPU stream path, switch on or off. With the switch on
++ * opened + added = draws; with it off the first two stay zero. */
++#define AGX_WIN32_ONE_LAUNCH_TABLES 0u
++#define AGX_WIN32_ONE_LAUNCH_APPENDED 1u
++#define AGX_WIN32_ONE_LAUNCH_DRAWS 2u
++#define AGX_WIN32_ONE_LAUNCH_COUNTS 3u
++static inline bool
++agx_win32_stream_one_launch(void)
++{
++   const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");
++   return value && value[0] == '1' && !value[1];
++}
++
+ /* PF1 opt-out: APPLE_AGX_D3D12_EXPAND_FOLD exactly "0". */
+ static inline bool
+ agx_win32_expand_fold_parse_off(const char *value)
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h
+index cf5ec846b..67a7bf2f5 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_indirect_stream_emit.h
+@@ -91,14 +91,6 @@ agx_win32_stream_capacity_enabled(void)
+    return !value || value[0] != '0';
+ }
+ 
+-/* ONE-LAUNCH (agx_win32_indirect_stream.h): APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default off. */
+-static bool
+-agx_win32_stream_one_launch(void)
+-{
+-   const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");
+-   return value && value[0] == '1' && !value[1];
+-}
+-
+ /* ONE-LAUNCH: this draw's work-items join the launcher's open table when the table's launch is still the last
+  * thing in the launcher's CDM stream (nothing was encoded after it, so running this draw's expansion at that
+  * launch is the order its own launch would have had), the table was opened for this render batch, and it has
+@@ -531,6 +523,7 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
+       goto fail;
+    if (one_launch && agx_win32_stream_multi_append(launcher, batch, args, items)) {
+       AgxWin32PerfNote("GPU stream one launch: draw appended");
++      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_APPENDED];
+       goto launched;
+    }
+    struct agx_ptr table = {0};
+@@ -571,8 +564,10 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
+       launcher->windows_stream_multi_render = batch;
+       launcher->windows_stream_multi_end = launcher->cdm.current;
+       AgxWin32PerfNote("GPU stream one launch: table opened");
++      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_TABLES];
+    }
+ launched:
++   ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_DRAWS];
+    if (expand) {
+       ++expand->windows_expand_dispatches;
+       if (expand->windows_expand_fold) {
+diff --git a/tests/test_d3d12_indirect_stream_glue.py b/tests/test_d3d12_indirect_stream_glue.py
+index b12563d19..c03d0f90e 100644
+--- a/tests/test_d3d12_indirect_stream_glue.py
++++ b/tests/test_d3d12_indirect_stream_glue.py
+@@ -45,7 +45,7 @@ struct agx_context {
+  struct agx_batch *batch;unsigned windows_indirect_path;
+  struct agx_bo *windows_stream_feedback;
+  /* PF1 (agx_win32_expand_ahead.h) */
+- unsigned windows_indirect_fold,windows_fold_counts[20];
++ unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];
+ };
+ struct agx_batch {struct agx_context *ctx;struct agx_pool pool,windows_stream_pool,windows_stream_usc_pool;struct agx_encoder cdm,vdm;
+  /* IE1a (agx_win32_expand_ahead.h); test_active/test_submitted model the batch bitsets */
+diff --git a/tests/test_stream_one_launch.py b/tests/test_stream_one_launch.py
+index 424e77f18..e80c9b374 100644
+--- a/tests/test_stream_one_launch.py
++++ b/tests/test_stream_one_launch.py
+@@ -29,6 +29,9 @@ from test_d3d10_shader_fields_init import ROOT, local_tree
+ 
+ WINSYS = ROOT / 'drivers/apple-agx/mesa/winsys'
+ EMIT = WINSYS / 'agx_win32_indirect_stream_emit.h'
++EXPAND = WINSYS / 'agx_win32_expand_ahead.h'
++SCENE = WINSYS / 'agx_win32_asahi_scene.c'
++OWNER = WINSYS / 'agx_d3d12_windows.cpp'
+ SCRIPT = ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py'
+ GENERATED = WINSYS / 'indirect-stream-generated/agx_win32_stream_shaders.c'
+ # sha256 of the one-launch-per-draw kernel's binary words as generated before this change (both G13 targets)
+@@ -150,7 +153,8 @@ class OneLaunchText(unittest.TestCase):
+     def test_switch_and_append_rule(self):
+         t = EMIT.read_text()
+         self.assertIn('const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");\n'
+-                      '   return value && value[0] == \'1\' && !value[1];', t)
++                      '   return value && value[0] == \'1\' && !value[1];', EXPAND.read_text())
++        self.assertNotIn('getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH")', t)  # one reader
+         rule = t[t.index('agx_win32_stream_multi_append(struct agx_batch *launcher'):]
+         rule = rule[:rule.index('\n}\n')]
+         for clause in ('!m ||', 'launcher->windows_stream_multi_render != render',
+@@ -185,6 +189,28 @@ class OneLaunchText(unittest.TestCase):
+             self.assertEqual(manifest['inputs'][name], hashlib.sha256((WINSYS / name).read_bytes()).hexdigest(), name)
+ 
+ 
++class OneLaunchReceipt(unittest.TestCase):
++    def test_counters_and_receipt(self):
++        t = EMIT.read_text()
++        # appended: counted where the draw joins a table; opened: only after the table's launch was encoded;
++        # draws: every stream-path draw, switch on or off (after the common label)
++        self.assertIn('      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_APPENDED];\n      goto launched;', t)
++        self.assertLess(t.index('libagx_win32_indirect_stream_multi(launcher'),
++                        t.index('++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_TABLES];'))
++        self.assertIn('launched:\n   ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_DRAWS];', t)
++        self.assertEqual(t.count('windows_one_launch_counts['), 3)
++        self.assertIn('   unsigned windows_one_launch_counts[3];', SCRIPT.read_text())
++        scene = SCENE.read_text()
++        fn = scene[scene.index('int AgxWin32AsahiOneLaunchCounters('):]
++        fn = fn[:fn.index('\n}\n')]
++        self.assertIn('memset(ctx->windows_one_launch_counts,0,sizeof(ctx->windows_one_launch_counts));', fn)
++        self.assertIn('out[AGX_WIN32_ONE_LAUNCH_COUNTS]=agx_win32_stream_one_launch() ? 1u : 0u;', fn)
++        self.assertNotIn('fold_enabled', fn)  # printed with the fold and the switch off as well
++        owner = OWNER.read_text()
++        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-stream-one-launch", S_OK, values, AGX_WIN32_ONE_LAUNCH_WORDS);', owner)
++        self.assertIn('  owner_fold_receipt(owner);\n  owner_one_launch_receipt(owner);', owner)
++
++
+ class OneLaunchKernel(unittest.TestCase):
+     def test_one_launch_writes_the_same_bytes(self):
+         mesa = local_tree('reference', 'mesa')
+-- 
+2.54.0 (Apple Git-157)
+

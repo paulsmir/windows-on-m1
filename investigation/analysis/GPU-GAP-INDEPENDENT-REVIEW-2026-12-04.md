@@ -4938,3 +4938,13 @@ chip) and a link to that segment; reading = the block's triangle appears. One fa
 
 NOT PROVEN: the vertex programs' behaviour; that "unk 24" against "unk 20" is a chip difference and not a
 requirement of this use; the bench machine's build; anything on hardware.
+
+Addendum to 81 (14:52Z): receipt added at the GPU line's request, commit
+d8353850f5a37f438ed2272cf8f6f17534d18952 on `claude/gpu-gap-one-launch`; both commits as
+`patches/ONELAUNCH-v2-on-1cdb603c8.patch` (sha256 396cbf9a00f051ac1298ea90618c57fb6104360b4290a6619ee5fbb8e938be89).
+`measure-d3d12-stream-one-launch {tables opened, draws appended, stream draws, switch state}`, one row per
+present beside the counted-fold row, printed with the switch off too. "Stream draws" counts every counted draw
+that took the GPU stream path, folded or not; with the switch on opened + appended = stream draws. Expected per
+frame in GravityMark: on 3 / 4 / 7 / 1, off 0 / 0 / 7 / 0. The switch reader moved to the header the receipt
+code shares; one reader. Tests: 5 in the new file, the stream family passes. The scene and owner files that
+print the receipt are Windows code and are NOT compiled on the host: their part rests on text pins until MSVC.
