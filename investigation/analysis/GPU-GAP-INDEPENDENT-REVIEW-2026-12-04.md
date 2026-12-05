@@ -4255,3 +4255,129 @@ pass with real overlap (decides R7 and part (a) of R5); the call list of R5's an
 compute encoders (decides what the 89 small launches correspond to); a same-week refresh of the table. Plan:
 `MACOS-SESSION-PLAN-2026-12-05.md`. The matching receipt on our side (geometry-stage start per render job) does
 not exist in the standing build and is needed first, or the macOS stage numbers have no counterpart.
+
+## 74. Render line: what R5 and R7 are, visible structural differences, planet transplant, R5 part (a) (2026-12-05 10:28Z)
+
+Ordered by the architect. Sources: sections 11-16, 24-27, 29, 38-40 (re-read), the two planet listings (ours
+`.local/night-20261110/.../428487dae22a5191-s4-r0.txt`, 5853 instructions, an older compile of today's 5860;
+Apple's m245 from the oracle), the replace hook's header at gpu/hint-replace. M / R / I / H as before; CA =
+confirmed in Apple's assembly earlier.
+
+### 74.1 What the two passes are (M unless marked)
+
+- R5 follows C4 (one dispatch, bdb1944a, which writes R5's colour target). Four counted indexed draws, each with
+  a count buffer and MaxCommandCount 120000: fragment shaders 52669b33 (19 instructions), bf31f405 (4),
+  e22a5191 = 428487dae22a5191, the planet shader (5860 instructions, 37 loops, 231 half-registers, 448 threads),
+  10f243e9 (6). 1280x720, one sample, 8 bytes per sample, 32x32 tiles. Clears nothing; loads depth and colour 0.
+  No partial render. The planet shader is the pass's pixel stage: 187 device loads in 162 runs against Apple's
+  137 in 61 sit here, in a fragment shader, where no run reduction has ever been measured.
+- R7 follows C6 (six dispatches). Six direct draws: 42322fdf (24 instructions), fa88b38b (12), 59351205 x4 (9).
+  Clears depth, stencil and colour 0. Its shaders are trivial.
+- Times today (72): R5 span 1.80 = 0.19 before the pixel stage + 1.61 pixel stage; R7 0.47 = 0.18 + 0.29.
+
+### 74.2 Structural differences already visible
+
+Measured or read:
+1. Apple's R5 slot is two application encoders (16 long, 17 of 0.07 ms starting 0.04 ms after 16 ends); the
+   Direct3D port issues one pass (M, 15.7; R, 29). What encoder 17 draws is unknown.
+2. Apple starts encoder 16 beside compute 15 in 100 % of frames and encoder 20 beside compute 18 in 99 %; R1 and
+   R3 never start early (M, 11.2). Ours starts every render after its compute.
+3. Planet shader, instruction kinds (M, both listings):
+
+   | | ours | Apple m245 |
+   |---|---|---|
+   | instructions | 5853 | 3494 |
+   | texture samples | 79 | 52 |
+   | waits | 208 | 123, plus 3 pixel waits |
+   | device loads | 187 | 137 |
+   | reciprocals | 199 | 78 |
+   | sine pairs | 64 | 24 |
+   | selects | 560 | 304 |
+   | register moves / swaps | 335 / 75 | 62 / 16 |
+   | stack stores / loads | 0 / 0 | 31 / 31 |
+   | varying reads | 22 interpolated + 8 flat | 1 projected + 41 flat |
+
+   The 8 : 3 of the sines is the unrolled middle loop of section 27. Reciprocals at 2.5 : 1 are more than that
+   duplication explains (H: perspective division done per use on our side; not traced).
+4. Apple's shader reads the tile buffer once, a 16-bit integer value from attachment slot 1, just before its
+   single output store to slot 0 as 16-bit float (M, m245 listing). So Apple's pass has a second attachment
+   that the shader reads in place. Ours has one colour target in R5 and no such read in the shader body. H: the
+   Metal port keeps a value in a second attachment that the Direct3D port samples as a texture or recomputes.
+5. Apple's shader writes its own texture state: 28 state slots filled in the preamble from a table reached
+   through a uniform, then sampled by slot (M, listing). How ours binds textures in this shader: NOT READ.
+6. Attachments are tiled and losslessly compressed on both sides; the 18 per-pass registers are the same set
+   (M / CA, 29 and 40). No difference found there.
+7. Stores: our driver never drops a store (R, 38: the discard entry is empty, there is no pass begin / end
+   entry). R5 stores depth that R7 then clears; R7's depth and stencil stores are dead if nothing reads them
+   (I). Apple writes exactly what the application's store actions ask for (CA). What the Metal port asks for is
+   unknown until the call-list tool runs on macOS; whether the Direct3D port calls the discard entry is unknown
+   (no receipt).
+8. Parameter buffer: 813 pages in every job, no overflow (M). Multisampling: none on our side, so no resolve.
+   Apple's tile size and sample count: unknown (the call-list tool reports the sample count and attachments).
+
+Hypotheses for R7's 0.18 ms before the pixel stage, none tested: (a) geometry-stage wake-up after the compute
+job, a fixed cost per render job; (b) the clear of three attachments is set up before the pixel stage on our
+side; (c) real vertex work for six draws. KIT-RSTAGE's wait and geometry columns separate (a) from (b, c).
+
+### 74.3 Planet shader transplant (Apple's m245 into our R5 draw)
+
+The hook (R, `agx_win32_shader_replace.h`): after our compile of the named shader, the code bytes of the
+compiled part are swapped for the blob; our bindings, push ranges and uniforms hw0.. stay; the blob's preamble
+fills what it needs beyond them. The swap sets the texture-state and sampler-state counts to zero. The lookup
+receives the stage. It has run for compute kernels only.
+
+What a fragment shader adds, item by item:
+
+| item | Apple's shader | binds without rewriting? |
+|---|---|---|
+| uniforms | preamble writes 26 uniforms, reads a table base and a level-of-detail value from uniforms | as for the traversal: the blob's uniform sources must be relocated to ours. Same kind of work as m183 |
+| textures | 28 state slots written by the preamble from a table, 52 samples by slot | no. Our driver would have to build a table in Apple's order and format at the address the preamble reads, and the swap must stop zeroing the state counts. New diagnostic driver code |
+| samplers | sampler operand per sample (a register) | not read; same table question |
+| varyings | 41 flat reads + 1 projected, coefficient indices fixed by Apple's linker | only by editing the index operands to our vertex shader's order (same instruction length). Needs Apple's vertex-side order, which nobody has paired |
+| outputs | one store to slot 0 (16-bit float), one READ of slot 1 (16-bit integer) | no. Our pass has no slot 1. The read would return garbage until that attachment exists or the read is understood and edited out |
+| pixel-stage extras | 3 pixel waits, coordinate reads | hardware conventions, expected to carry (I) |
+| epilog | Apple stores inside the shader | our linked epilog would store a second time; the pair must be reconciled |
+
+Verdict: NOT feasible with the existing hook. Three of the tables need new work and the slot-1 read is a pass
+difference, not a shader one. It is days of work with a correctness risk that the image gate catches late.
+
+Cheapest alternatives that isolate the shader's share of R5's pixel stage, in order:
+1. Existing evidence (M, section 23): over the scene R5's pixel stage follows Apple's with slope 1.22-1.25 and a
+   negative constant. A pass set-up cost would be a constant. So the excess already reads as proportional, i.e.
+   shader-owned; what is missing is a size per cause.
+2. LAYER-LICM arm (patch exists, commit 781adfcf0, one switch): one named compiler difference in this shader
+   and in C4. Registered: R5 pixel stage -0.03..-0.12, C4 -0.05..-0.15. First measurement that the pixel stage
+   responds to shader code at all.
+3. "Ours as a blob" for the fragment stage: extend the hook's lookup to the fragment shader and feed it OUR OWN
+   compile with a change made offline in the host fixture (spills hoisted out of the loops by an allocator
+   variant, the middle loop kept as a loop). No relocation at all: it is our code with our tables. Driver work:
+   the stage in the lookup and the layout check for a fragment part. Gate: the kit's image compare of a fixed
+   frame against the off arm, bit-exact expected for register-only changes. This turns the host fixture into a
+   source of R5 experiments without a package build per idea, which is what the traversal blobs did for C0.
+   Recommended as the enabler. Not written.
+
+### 74.4 R5 part (a): the five parked steps with today's numbers
+
+Size today: 0.19 ms before the pixel stage, of which about 0.04 is start latency (11.1); at most 0.14-0.15 ms
+could be hidden beside C4. KIT-RSTAGE replaces these two figures with measured wait and geometry.
+
+| step | change | what it shows alone |
+|---|---|---|
+| 1 | replay looks ahead and places R5's four expansion kernels at C2's tail instead of C4's | C4 exact falls by the kernels' time, C2 rises by it, frame unchanged; CPU cost of the lookahead |
+| 2 | the fold mark names the pair (R5 with C2), so R5 stays refusable against C2 only | R5's verdict leaves "folded" |
+| 3 | the application's global barrier between C4 and R5 becomes a range test | verdict becomes "none" or "range conflict" |
+| 4 | if a range conflict appears: the vertex-stage root binding counted as a whole resource | verdict "none" |
+| 5 | the geometry-stage waiver in the kernel driver on (it is off after a neutral A/B on R7) | the gain itself, at most 0.14-0.15 ms |
+
+Independently measurable first: step 1 with receipts only. Prediction: C4 exact -0.07..-0.10 ms, C2 +0.07..+0.10,
+frame within 0.02, the counted-fold receipt shows four kernels folded into C2, and R5's verdict code changes
+from "folded" to the barrier code. It tests the per-kernel cost (16.1, inferred until now) and exposes step 3's
+premise by receipt, with no behaviour change for the GPU.
+
+A separate, smaller lever on the same kernels that needs none of the five steps: one expansion launch per pass
+instead of four (63.1). At 0.017-0.025 ms per launch that is 0.05-0.075 ms off C4, and the same idea gives one
+launch back on C0 (R1 has two). Not written. The per-launch figure comes from November prelude timings; step 1
+above would re-measure it.
+
+NOT PROVEN in this section: every H above; texture binding of our planet shader; sampler handling in m245;
+Apple's vertex-side varying order; what attachment slot 1 is; the Metal port's load / store actions.
