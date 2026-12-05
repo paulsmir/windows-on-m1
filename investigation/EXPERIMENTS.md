@@ -96825,3 +96825,15 @@ BENCH ADDENDUM (KIT-VEC, before the run, 2026-12-05):
 - Chain from chain-template-v5 (lastknown_fresh5); chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
 - Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending). Store AutoDownload / Defender FallbackOrder: not applied (waiting for Pavel's confirmation).
 - Launcher launch-kbd3099.sh sha256 1d80521054bd9de8 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 08ffd44c1.
+
+EXP3099 HARDWARE ACTUAL 2026-12-05T02:55Z (KIT-VEC-c27577ede, candidate 30.0.3044.0 over standing 3042, rollback to 3042):
+- Pre: manual -MMPC step 01:40:03Z "SIGUPD_BEFORE av=1.463.608.0" -> "SIGUPD_AFTER av=1.463.608.0" (no new release); "NO_DOWNLOAD (discriminator not applicable)"; "LASTKNOWN_FRESH PASS rule=window record_utc=2026-12-05T01:08:08.7693310Z prev_guest=EXP3098-bar3"; WUSTATE NoAutoUpdate=1; quiet try=1; samples 01:54:16/32/48Z NONE + MoUsoCoreWorker=0; "KIT_LAUNCH_ACTUAL (planned 015500)". GPU-line note (architect): one bare `true` host call after STOP 01:39Z; samples NONE.
+- TOOL_SUITE 119/0. Settle v2 (host clock): "BOOTQ_SETTLE_RESULT ok=1 polls=17 waited_s=1015 N=4 M=16 cap=30".
+- start_avail per launch (MB): p1 3804, p2 4007, off1 4097, auto1 4081, off2 4145, auto2 4146, off3 4144; ReserveFailures 0 throughout.
+- Verdict, verbatim: "VEC_VERDICT VECLICM-V2 auto dF -0.0143 CI [-0.0321, 0.0056] -> DROP (gain 0.0143 < 0.0756; CI hi 0.0056 not below 0)".
+- "VEC_DF auto1 -0.0185 CI [-0.0431, 0.0091] r 0.0378 NEUTRAL", "VEC_DF auto2 -0.0114 CI [-0.0331, 0.0134] r 0.0378 NEUTRAL". Kernel level: "VEC_D auto2 de951f8f dT -0.0180 CI [-0.0223, -0.0145] r 0.0084 IMPROVES (scene-aligned, n 3041)"; k48/k49/traversal NEUTRAL. No PER_KERNEL_DECISION line.
+- Armchecks: off arms VEC_CHECK PASS setting=off compiled=180; auto arms "VEC_CHECK PASS setting=auto compiled=180 order_rows=180 thread_loss=0" (changed_set=12 gprs_up=0 gprs_down=0).
+- jobsplit3 compute_exact ms/frame (cov 1.000): p1 10.951, p2 10.935, off1 11.067, auto1 11.072, off2 11.097, auto2 11.071, off3 11.086.
+- Health: every arm resets=0 tdr4101=0 bugcheck_lines=0 device_removed_lines=0; "PERF_GATE gravitymark_hd_perf PASS worst=47.756 baseline=47.007 delta=+1.59%"; DISPLAYED_VERDICT PASS; DEFJUDGE OK x7 (1.463.608.0); "HOSTSUITES_SAMPLES 249 nonnone=0"; DISK_END OK.
+- Rollback: "KMD_RECEIPTS_BEFORE_REMOVAL GPU_RESET none"; candidate removed; "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3042.0-matches-record"; "BASE_RESTAGED 30.0.3042.0 (staged on Problem 28; binds at the next boot of the standing profile; candidate removed)"; CHAIN3099_END rc=0. Guest up.
+- Verdict: rejected (VEC-LICM DROP as a lever). Standing unchanged (3042).
