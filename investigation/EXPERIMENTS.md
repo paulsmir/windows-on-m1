@@ -96837,3 +96837,93 @@ EXP3099 HARDWARE ACTUAL 2026-12-05T02:55Z (KIT-VEC-c27577ede, candidate 30.0.304
 - Health: every arm resets=0 tdr4101=0 bugcheck_lines=0 device_removed_lines=0; "PERF_GATE gravitymark_hd_perf PASS worst=47.756 baseline=47.007 delta=+1.59%"; DISPLAYED_VERDICT PASS; DEFJUDGE OK x7 (1.463.608.0); "HOSTSUITES_SAMPLES 249 nonnone=0"; DISK_END OK.
 - Rollback: "KMD_RECEIPTS_BEFORE_REMOVAL GPU_RESET none"; candidate removed; "GUARD_END AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3042.0-matches-record"; "BASE_RESTAGED 30.0.3042.0 (staged on Problem 28; binds at the next boot of the standing profile; candidate removed)"; CHAIN3099_END rc=0. Guest up.
 - Verdict: rejected (VEC-LICM DROP as a lever). Standing unchanged (3042).
+
+EXP3100 HARDWARE BEFORE 2026-12-05T03:34:41Z:
+KIT-LDEF-a6d58b5c2 BEFORE (from KIT-PO1S-63c93bcff; architect order 2026-12-05 after EXP3098 KIT-BAR3 KEEP): PROMOTION BOOT of
+30.0.3047.0. One boot. Candidate 30.0.3047.0 = AGX-LDEF-a6d58b5c2-signed (gpu/lean-default
+a6d58b5c222539a1d0e3a8203aab969df2711066, parent 63c93bcff21d88797402190bb8e26dbb14988d83 = STANDING 30.0.3042.0; NO diagnostic
+class; SHA256SUMS daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2) staged over STANDING 30.0.3042.0 (BASE-3042-bench) on the standing pair 23e826a5 + 170a91b4
+(contract reference EXP3065). CS NOT_RUN (no Steam word).
+
+ATOMIC CONTRACT: one variable against 3042, the CDM barrier word written between two consecutive APPLICATION dispatches of one CDM
+stream: 0x600fffff -> 0x60001560 BY DEFAULT (no environment word). This is exactly what the EXP3098 b arms ran
+(APPLE_AGX_D3D12_LEAN_CDM_BARRIER=1 + APPLE_AGX_D3D12_LEAN_CDM_BITS=0x1560): driver launches (precompiled libagx kernels, compute
+blits) and every stream end keep 0x600fffff. Source diff 63c93bcff..a6d58b5c2: agx_win32_cdm_barrier.h (default mode, default bits
+0x1560 for _BITS and the new _BITS_IMG, kill switch) and its two tests; nothing else (selftest pin).
+  Kill switch: APPLE_AGX_D3D12_LEAN_CDM_BARRIER=0 restores Asahi's full word after every launch (the stream byte-identical to 3042;
+  host test test_kill_switch_is_byte_identical). "2" stays the diagnostic mode; "3" (BAR1 omit, EXP2862) stays closed and reads as
+  the default. _BITS (after a buffer-only writer) and _BITS_IMG (after a texture / image writer) both default to 0x1560, so the
+  split is inert in this package (Apple's 0x160 split is a later, separate arm).
+
+HYPOTHESIS (H-PROMOTE, labelled): the package with the measured mode as its default runs the same stream and the same compile as
+the EXP3098 b arms, passes every standing gate, and is not slower than the 3042 standing proof.
+
+WHY THIS HYPOTHESIS:
+1. EXP3098 KIT-BAR3 KEEP: compute_exact dF -0.1850 ms/frame (CI -0.1998..-0.1694), C0 -0.1465, C2 -0.0367, others within
+   +-0.008, 0 resets, suite 119 under the b env PASS; the b arms' receipt: every barrier row mode 1, word 0x60001560, 174.2 lean
+   and 60.9 full per present (lean_gate.py on the real b1 / b2 logs, selftest).
+2. The b arms' compile equals the 3042 reference: rcpt_check.py equal ref/exp3089-fix-receipts.json PASS 180/180 on EXP3098 b1 /
+   b2 / off1 (selftest): the barrier word changes no compile, so the PROMOTE reference stays the EXP3089 fix-arm set.
+3. Host tests on a6d58b5c2: test_default_is_the_measured_mode (unset, "1", "3", junk = the explicit b-env stream, word for word),
+   test_kill_switch_is_byte_identical, test_img_split_follows_the_writer, test_default_switches (exact parse pinned); full host
+   suite against the baseline (CHANGES row).
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS); the candidate's SHA256SUMS must be
+  daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2; drift2_cand.py: receipt SourceCommit a6d58b5c222539a1d0e3a8203aab969df2711066, DriverVer 30.0.3047.0. The PO1R
+  split-replay package is refused by both (selftest).
+GATES (promo-steps.sh, in this order; each a stop on failure):
+  SUITE       TOOL_SUITE 119 PASS / 0 FAIL (e2459; under the new default).
+  POST-BOOT SETTLE  v2 (host clock only; = KIT-VEC): bootquiet.py over guest/w2-bootquiet.ps1 counter polls every 60 s, stamped
+              with the host clock and BOOT_HOST_EPOCH (taken after pred_ready); PASS = MoUsoCoreWorker absent AND counters unchanged
+              >= 4 min AND host boot >= 16 min; 30-min cap -> KIT_STOP "INVALID environment", nothing measured. After the suite,
+              before the perf gate.
+  PERF_GATE   GM HD PERF x2 (p1, p2): agx_perf_gate.py --gm PASS (tolerance -2.0 % against perf-baseline.json).
+  DISPLAYED   agx_displayed_frames.py --ref 47.58 on p1 / p2: DISPLAYED_VERDICT PASS.
+  PERF_FPS    fps_frames of p1 and p2 >= 56.40 x (1 - 2.0 %) = 55.272, the 3042 standing proof (EXP3093 p1 56.435, p2 56.360);
+              TOLERANCE = the perf gate's 2.0 %. (Non-inferiority: the predicted gain, ~0.185 ms of a ~17.7 ms frame, ~+0.6 fps,
+              is reported, not required.)
+  PROMOTE     RCPT_CHECK PASS 180/180 on p1 AND p2 against ref/exp3089-fix-receipts.json (sha256
+              e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042; the REFERENCE is the hardware fix-arm set, unchanged
+              because the barrier changes no compile).
+  BARGATE     lean_gate.py default on p1 AND p2 (no environment word): every measure-d3d12-cdm-barriers row with a barrier is mode 1,
+              every lean word 0x60001560, lean >= 40 per present. Proves the DEFAULT is the measured stream.
+  FULL        GravityMark FULL x2 (f1, f2; 1280x720, 100k, temporal 0, no trace), each VALID and GM's own FPS >= 53.1 x (1 - 2.0 %) =
+              52.038, the 3042 FULL proof (EXP3093 f1 / f2 53.0 / 53.2, scores 8858 / 8893; reported).
+  KILLSWITCH  after every measured window: one PERF run with APPLE_AGX_D3D12_LEAN_CDM_BARRIER=0 (the only admitted env word; every
+              other APPLE_AGX_* word is refused and every barrier word is cleared in every script): lean_gate.py off (every row mode
+              0, lean 0) and RCPT_CHECK PASS 180/180; its own GM guard; its fps is reported, not judged.
+  CLEAN       every step and every GravityMark run: GPU reset receipt, Display 4101 (TDR), BUGCHECK lines in full.log and
+              C:\CrashDumps unchanged from the boot baseline; GravityMark end state "wer 0", no error output, no device-removed line;
+              CLEAN_END PASS at the end.
+  CS NOT_RUN.
+VERDICT (promo_verdict.py verdict): PROMO_VERDICT PASS only when PREBOOT BOUND SUITE PERF_GATE DISPLAYED PERF_FPS PROMOTE BARGATE
+  FULL KILLSWITCH CLEAN are all PASS; a missing gate line is MISSING = FAIL.
+END MODE: PROMO_VERDICT PASS -> PROMOTE_KEEP: 30.0.3047.0 stays bound; the bound version and every installed copy (DriverStore x8,
+  System32 x3, SysWOW64, service binary) are read back against the package SHA256SUMS and the package guard reads the guest against
+  the candidate record; a readback FAIL makes the verdict FAIL. Any FAIL -> ROLLBACK as every kit: candidate removed, 30.0.3042.0
+  restaged (binds at the next standing boot), guard ACCEPT on the base record.
+FINAL LINE: "PROMO_VERDICT PASS|FAIL gates=[...] end=..." in evidence/promo-verdict.txt (README); the bench's standing switch
+  greps it. The STANDING switch itself (BASE 3042 -> 3047 for later kits) and the std proof boot are separate bench steps.
+EXPECTED: every gate PASS; PROMOTE 180/180 on p1 / p2 and the kill-switch run; BARGATE ~174 lean / ~61 full per present; PERF
+  fps_frames ~56.4-57.0; FULL FPS ~53.
+FAILURE CRITERIA: any gate FAIL or MISSING; any reset / TDR / BUGCHECK / WER; image corruption.
+STOPS / RECOVERY: a gate failure stops the steps and the end mode rolls back to 3042 (hash-verified, GPU-visible recovery guest
+  unchanged); an unreachable guest leaves recovery to the bench (end=NONE).
+DISK: 5 GM UMD logs (p1, p2, ks traced; f1 / f2 untraced) ~0.7 GB on the host before the lossless gzip; guest copies deleted after
+  a hash match.
+BENCH TIME (EXP3093 as the measure): pre-boot + staging ~1.5 min, launch + Wi-Fi ~1.5 min, validity / qgate / settle / suite ~2 min
+  (qgate up to 15), post-boot settle 0-20 min (mostly overlapped), perf gate ~7 min, FULL x2 ~12 min, kill-switch run ~4 min, end
+  read-back ~1 min: ~30 min plus the settle wait.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-LDEF-a6d58b5c2-signed, SHA256SUMS sha256 daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2.
+Run: CAND_DIR=<experiments>/AGX-LDEF-a6d58b5c2-signed bash promo-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-ldef.
+
+BENCH ADDENDUM (KIT-LDEF, before the run, 2026-12-05):
+- Kit KIT-LDEF-a6d58b5c2: SHA256SUMS 08851836 (60 entries, shasum -c bad 0, no .pyc; verified by the architect 02:52Z and the bench 02:52:50Z), BEFORE-LDEF 26858db6, BASE.env BASE-3042-bench / 30.0.3042.0 / 23e826a5 / 170a91b4. Candidate AGX-LDEF-a6d58b5c2-signed 30.0.3047.0 (SHA256SUMS daefcba6, bad 0), pinned in promo-boot.sh.
+- Selftest on a hash-verified writable copy (sealed dir read-only): result line in the EXP3100 ACTUAL.
+- Run: same live guest as EXP3099 (3042 restaged on Problem 28, binds at this kit's own boot): CAND_DIR=<candidate> promo-boot.sh 3100 3099 EXP3099-vec <this body>; evidence EXP3100-ldef; end state PROMOTE_KEEP 3047 or ROLLBACK 3042. On PROMO_VERDICT PASS: standing-switch-pkg3047-v1.sh --live-guard after the architect's sha check, then mkbase3047.sh after the std proof boot.
+- Defender: manual -MMPC step by arm-mmpc.sh right before SIGAT; chain prints SIGUPD_SKIPPED_BY_KNOB with its result. DEFJUDGE per GM arm.
+- Chain from chain-template-v5 (lastknown_fresh5); chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending). Store AutoDownload / Defender FallbackOrder: not applied (waiting for Pavel's confirmation).
+- Launcher launch-kbd3100.sh sha256 30adc8da4d29e728 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d2637de74.
