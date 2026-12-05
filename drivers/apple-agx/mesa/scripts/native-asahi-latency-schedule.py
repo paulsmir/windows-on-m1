@@ -790,6 +790,30 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
    unsigned windows_row_seq;
    const uint32_t *windows_row_skip;
    uint32_t windows_row_done[8];
+   /* LAYER-LICM loop bookkeeping (ported from VECLICM v2 62b97fa68 without
+    * its store hoist): the agx blocks before the loops being emitted
+    * (innermost last) */
+   agx_block *windows_loop_pre[8];
+   unsigned windows_loop_depth;
+
+   /* LAYER-LICM: the array-layer chains of the function (found once per
+    * compile from the NIR, the same in every variant). group = the first
+    * chain in NIR order with the same coordinate and the same head (the
+    * leading members whose other operands are constants: round, max with
+    * zero, convert). With AGX_WIN32_LAYER_HOIST the leader's head is built
+    * once at the end of the block that defines the coordinate and the
+    * followers' heads become copies of it; the tails (the clamp against a
+    * per-texture layer count and the 16-bit split) stay where they are. A
+    * chain that is alone on its coordinate moves there whole. */
+   struct {
+      const void *coord, *member[8], *extra[4];
+      uint64_t sig[8];
+      uint8_t members, extras, group, head, followers, extra_of[4];
+      bool relocate;
+   } windows_layer_chain[64];
+   unsigned windows_layer_chains;
+   bool windows_layer_scanned;
+   unsigned windows_layer_candidates;
 } agx_context;
 
 /* C-ROW per block: visits that can be masked (8 words above) */
@@ -808,7 +832,12 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
 /* C-ROW: issue an independent load group back to back (agx_pressure_schedule.c) */
 #define AGX_WIN32_SCHED_ROW        0x2000u
 /* C-ROW skip: count the blocks the row pass would rewrite, change nothing */
-#define AGX_WIN32_SCHED_ROW_PROBE  0x4000u'''
+#define AGX_WIN32_SCHED_ROW_PROBE  0x4000u
+/* 0x8000u: VECLICM's store hoist on its own line (rejected, EXP3099), not ported */
+/* LAYER-LICM: emit loop-invariant array-layer chains before their loop */
+#define AGX_WIN32_LAYER_HOIST      0x10000u
+/* LAYER-LICM, second form: every chain whole before its innermost loop */
+#define AGX_WIN32_LAYER_LOOP       0x20000u'''
 
 
 def project_compiler_h(text):
@@ -1239,7 +1268,36 @@ agx_win32_row_trials_end(void)
 }
 
 '''
-FUNCTION = DIAG_CUT + ORDER_DECL + '''static unsigned
+# LAYER-LICM (gap review 2026-12-04; default OFF, APPLE_AGX_LAYER_LICM=1 exactly
+# enables it under the keep rule in agx_win32_compile_function). GravityMark's
+# lighting kernel and planet shader sample an array texture in their innermost
+# shadow loops; the texture lowering emits round-to-even, clamp at zero,
+# convert, clamp at the layer count and the 16-bit split beside every sample,
+# on a layer coordinate that does not change inside the loop (4.9 and 6.1
+# loop-invariant instructions per iteration; Apple's code has 1 to 2). With
+# AGX_WIN32_LAYER_HOIST the chain is emitted once at the end of the block
+# before the innermost loop. The clamp is moved, not dropped. NIR is not
+# changed, so a compile without the bit is the standing compile.
+LAYER_DECL = r'''/* LAYER-LICM: of the function compiled last, the ALU instructions of
+ * loop-invariant array-layer chains (counted in every compile) and the
+ * instructions inside loops after the whole back end */
+static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_layer_candidates;
+static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_loop_instrs;
+
+/* Default off; exactly "1" enables. Read once. */
+static bool
+agx_win32_layer_licm_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_LAYER_LICM");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+'''
+FUNCTION = DIAG_CUT + ORDER_DECL + LAYER_DECL + '''static unsigned
 agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_key *key,
                          struct util_dynarray *binary,
@@ -1269,6 +1327,27 @@ RETURN = '''   if (windows_latency_blocks)
    agx_win32_fn_row_candidates = ctx->windows_row_candidates;
    agx_win32_fn_row_seq = ctx->windows_row_seq;
    memcpy(agx_win32_fn_row_done, ctx->windows_row_done, sizeof(agx_win32_fn_row_done));
+   agx_win32_fn_layer_candidates = ctx->windows_layer_candidates;
+   /* LAYER-LICM keep rule: instructions inside loops, each counted once per
+    * loop that encloses it (a loop runs from its header block to the block
+    * that holds the back jump), so moving an instruction out of an inner
+    * loop into the enclosing loop's body lowers the count */
+   {
+      unsigned depth = 0, in_loops = 0;
+      agx_foreach_block(ctx, block) {
+         bool back = false;
+         unsigned n = 0;
+         depth += block->loop_header;
+         agx_foreach_instr_in_block(block, I) {
+            n++;
+            back |= I->op == AGX_OPCODE_JMP_EXEC_ANY;
+         }
+         in_loops += n * depth;
+         if (back && depth)
+            depth--;
+      }
+      agx_win32_fn_loop_instrs = in_loops;
+   }
    agx_win32_diag_cut_record(ctx, binary);
    ralloc_free(ctx);
    return offset;
@@ -1374,6 +1453,8 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
    unsigned offset = agx_compile_function_nir(nir, impl, key, binary, out, 0, NULL);
    struct agx_shader_info pinned = *out;
    unsigned chosen_waits = agx_win32_fn_waits; /* C-ORDER: raw waits of the kept compile */
+   /* LAYER-LICM: counted at emit time from the NIR, the same in every variant */
+   const unsigned layer_candidates = agx_win32_fn_layer_candidates;
    unsigned bytes = binary->size - start;
    void *code = malloc(bytes ? bytes : 1);
    if (!code)
@@ -1672,6 +1753,77 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
             binary->size = start;
             *out = before;
             return agx_compile_function_nir(nir, impl, key, binary, out, 0, NULL);
+         }
+      }
+   }
+
+   /* LAYER-LICM (default off, APPLE_AGX_LAYER_LICM=1; functions with at
+    * least one loop-invariant array-layer chain only): the variant chosen so
+    * far (after the ladder, C-ORDER / C-ROW and O1) again with the chains
+    * emitted before their loops. Both sides are compared as RC122 leaves
+    * them (for each of the two forms below, in a fixed order). Kept only
+    * with a lower depth-weighted count of instructions inside loops and no
+    * cost in threads, registers, spills, fills or scratch. Order: C-ROW fixes
+    * the schedule, this the place of the layer chains, RC122 packs the
+    * result; each step reads only the previous step's result. (Ported onto
+    * the C-ROW-per-block line without VECLICM v2, architect 2026-12-05.) */
+   /* two forms, the first that is kept wins: the shared head (one round /
+    * max / convert per coordinate at the coordinate's block), then every
+    * chain whole before its innermost loop */
+   for (unsigned form = 0, layer_kept = 0; form < 2 && !layer_kept && layer_candidates && agx_win32_layer_licm_enabled();
+        ++form) {
+      const unsigned layer_target = chosen_target | (form ? AGX_WIN32_LAYER_LOOP : AGX_WIN32_LAYER_HOIST);
+      const bool pack = agx_win32_ra_pack_enabled();
+      unsigned lb = 0;
+      binary->size = start;
+      *out = before;
+      agx_compile_function_nir(nir, impl, key, binary, out, chosen_target, &lb);
+      struct agx2_stats plain_final = out->stats;
+      unsigned plain_loop = agx_win32_fn_loop_instrs;
+      if (pack) {
+         binary->size = start;
+         *out = before;
+         agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &lb);
+         if (agx_win32_pack_keeps(out, &chosen)) {
+            plain_final = out->stats;
+            plain_loop = agx_win32_fn_loop_instrs;
+         }
+      }
+      binary->size = start;
+      *out = before;
+      const unsigned layer_offset = agx_compile_function_nir(nir, impl, key, binary, out, layer_target, &lb);
+      const struct agx_shader_info layer = *out;
+      const unsigned layer_waits = agx_win32_fn_waits;
+      unsigned layer_loop = agx_win32_fn_loop_instrs;
+      const unsigned layer_bytes = binary->size - start;
+      void *layer_code = malloc(layer_bytes ? layer_bytes : 1);
+      if (layer_code) {
+         memcpy(layer_code, (uint8_t *)binary->data + start, layer_bytes);
+         struct agx2_stats layer_final = layer.stats;
+         if (pack) {
+            binary->size = start;
+            *out = before;
+            agx_compile_function_nir(nir, impl, key, binary, out, layer_target | AGX_WIN32_RA_PACK, &lb);
+            if (agx_win32_pack_keeps(out, &layer)) {
+               layer_final = out->stats;
+               layer_loop = agx_win32_fn_loop_instrs;
+            }
+         }
+         if (layer_loop < plain_loop &&
+             layer_final.threads >= plain_final.threads && layer_final.gprs <= plain_final.gprs &&
+             layer_final.spills <= plain_final.spills && layer_final.fills <= plain_final.fills &&
+             layer_final.scratch <= plain_final.scratch && layer.scratch_size <= chosen.scratch_size &&
+             layer.preamble_scratch_size <= chosen.preamble_scratch_size) {
+            free(code);
+            code = layer_code;
+            bytes = layer_bytes;
+            chosen_target = layer_target;
+            chosen = layer;
+            chosen_waits = layer_waits;
+            offset = layer_offset;
+            layer_kept = 1;
+         } else {
+            free(layer_code);
          }
       }
    }
@@ -2971,6 +3123,260 @@ agx_win32_remat_inputs(nir_shader *nir)
 }
 
 '''
+LAYER_HELPERS = r'''/* LAYER-LICM (native-asahi-latency-schedule.py; the loop helpers of VECLICM v2 62b97fa68,
+ * ported without its store hoist): the innermost NIR loop of a block */
+static nir_loop *
+agx_win32_block_loop(nir_block *block)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+static bool
+agx_win32_block_in_loop(nir_block *block, nir_loop *loop)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+'''
+LAYER_SCAN = r'''/* LAYER-LICM v2 (native-asahi-latency-schedule.py). An array-layer chain
+ * starts at an fround_even (the texture lowering's first step for an array
+ * layer) and goes on, inside the same block, through fmax / fmin / f2u32 /
+ * umin / the 16-bit split / u2u32 while every other operand is a constant or
+ * a load_preamble (a value fixed for the shader). Two chains with the same
+ * coordinate and the same other operands compute the same values. */
+static bool
+agx_win32_layer_chain_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_fmax:
+   case nir_op_fmin:
+   case nir_op_fmax_agx:
+   case nir_op_fmin_agx:
+   case nir_op_f2u32:
+   case nir_op_umin:
+   case nir_op_unpack_32_2x16_split_x:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+agx_win32_layer_scan(agx_context *ctx, nir_function_impl *impl)
+{
+   ctx->windows_layer_scanned = true;
+   ctx->windows_layer_chains = 0;
+   if (ctx->is_preamble)
+      return;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(seed, block) {
+         if (seed->type != nir_instr_type_alu || nir_instr_as_alu(seed)->op != nir_op_fround_even ||
+             ctx->windows_layer_chains == ARRAY_SIZE(ctx->windows_layer_chain))
+            continue;
+         __typeof__(ctx->windows_layer_chain[0]) c = {0};
+         nir_alu_instr *first = nir_instr_as_alu(seed);
+         c.coord = first->src[0].src.ssa;
+         c.head = 1;
+         c.member[c.members] = seed;
+         c.sig[c.members++] = ((uint64_t)first->op << 48) | first->src[0].swizzle[0];
+         for (nir_instr *next = nir_instr_next(seed); next && c.members < ARRAY_SIZE(c.member);
+              next = nir_instr_next(next)) {
+            if (next->type != nir_instr_type_alu || !agx_win32_layer_chain_op(nir_instr_as_alu(next)->op))
+               continue;
+            nir_alu_instr *a = nir_instr_as_alu(next);
+            uint64_t sig = (uint64_t)a->op << 48;
+            const nir_instr *extra[2];
+            unsigned extras = 0;
+            bool chained = false, ok = true, fixed_only = true;
+            for (unsigned i = 0; ok && i < nir_op_infos[a->op].num_inputs; ++i) {
+               nir_instr *src = nir_def_instr(a->src[i].src.ssa);
+               bool member = false;
+               for (unsigned m = 0; m < c.members; ++m)
+                  member |= c.member[m] == src;
+               if (member) {
+                  chained = true;
+                  sig ^= (uint64_t)(i + 1) << 44;
+               } else if (src->type == nir_instr_type_load_const) {
+                  sig ^= nir_src_comp_as_uint(a->src[i].src, a->src[i].swizzle[0]) * 0x9e3779b97f4a7c15ull;
+                  if (extras < ARRAY_SIZE(extra))
+                     extra[extras++] = src;
+               } else if (src->type == nir_instr_type_intrinsic &&
+                          nir_instr_as_intrinsic(src)->intrinsic == nir_intrinsic_load_preamble) {
+                  sig ^= ((uint64_t)nir_intrinsic_base(nir_instr_as_intrinsic(src)) + 1) * 0xc2b2ae3d27d4eb4full +
+                         a->src[i].swizzle[0];
+                  fixed_only = false;
+                  if (extras < ARRAY_SIZE(extra))
+                     extra[extras++] = src;
+               } else {
+                  ok = false;
+               }
+            }
+            if (!ok || !chained)
+               continue;
+            for (unsigned i = 0; i < extras && c.extras < ARRAY_SIZE(c.extra); ++i) {
+               c.extra_of[c.extras] = c.members;
+               c.extra[c.extras++] = extra[i];
+            }
+            /* the head ends at the first member with a per-texture operand */
+            if (fixed_only && c.head == c.members)
+               c.head = c.members + 1;
+            c.member[c.members] = next;
+            c.sig[c.members++] = sig;
+         }
+         /* a lone fround_even is not a layer chain */
+         if (c.members < 2)
+            continue;
+         c.group = ctx->windows_layer_chains;
+         for (unsigned g = 0; g < ctx->windows_layer_chains; ++g) {
+            if (ctx->windows_layer_chain[g].group == g && ctx->windows_layer_chain[g].coord == c.coord &&
+                ctx->windows_layer_chain[g].head == c.head &&
+                !memcmp(ctx->windows_layer_chain[g].sig, c.sig, c.head * sizeof(c.sig[0]))) {
+               c.group = g;
+               break;
+            }
+         }
+         ctx->windows_layer_chain[ctx->windows_layer_chains++] = c;
+      }
+   }
+   /* the leader's head (or a lone chain, whole) is built at the end of the
+    * coordinate's block unless it already sits in that block; candidates =
+    * the chain instructions the variant replaces by copies or moves */
+   for (unsigned g = 0; g < ctx->windows_layer_chains; ++g) {
+      __typeof__(ctx->windows_layer_chain[0]) *lead = &ctx->windows_layer_chain[g];
+      if (lead->group != g)
+         continue;
+      for (unsigned f = g + 1; f < ctx->windows_layer_chains; ++f)
+         lead->followers += ctx->windows_layer_chain[f].group == g;
+      const nir_instr *seed = lead->member[0];
+      lead->relocate = seed->block != nir_def_instr((nir_def *)lead->coord)->block;
+      ctx->windows_layer_candidates += lead->followers * lead->head +
+                                       (lead->relocate ? (lead->followers ? lead->head : lead->members) : 0);
+   }
+}
+
+/* What to do with `instr` in a compile with AGX_WIN32_LAYER_HOIST: 0 emit in
+ * place; 1 emit at the end of the block that defines *coord (the head of a
+ * leader that has followers, or one of its constants); 2 a head member of a
+ * follower: emit a copy of the leader's member *leader; 3 a chain that is
+ * alone on its coordinate (or one of its constants / preamble loads): emit
+ * before the innermost loop when the coordinate is defined outside it. */
+static unsigned
+agx_win32_layer_role(const agx_context *ctx, const nir_instr *instr, const nir_instr **leader,
+                     const nir_def **coord)
+{
+   /* AGX_WIN32_LAYER_LOOP: no sharing; every chain and its operands whole */
+   const bool per_loop = ctx->windows_latency_target & AGX_WIN32_LAYER_LOOP;
+   for (unsigned c = 0; per_loop && c < ctx->windows_layer_chains; ++c) {
+      const __typeof__(ctx->windows_layer_chain[0]) *chain = &ctx->windows_layer_chain[c];
+      bool mine = false;
+      for (unsigned m = 0; m < chain->members; ++m)
+         mine |= chain->member[m] == instr;
+      for (unsigned e = 0; e < chain->extras; ++e)
+         mine |= chain->extra[e] == instr && instr->block == ((const nir_instr *)chain->member[0])->block;
+      if (mine) {
+         *coord = chain->coord;
+         return 3;
+      }
+   }
+   for (unsigned c = 0; !per_loop && c < ctx->windows_layer_chains; ++c) {
+      const __typeof__(ctx->windows_layer_chain[0]) *chain = &ctx->windows_layer_chain[c];
+      const __typeof__(ctx->windows_layer_chain[0]) *lead = &ctx->windows_layer_chain[chain->group];
+      /* how many leading members of a leader move: its head when it has
+       * followers, all of it when it is alone */
+      const unsigned moved = chain->group == c && chain->relocate ?
+                             (chain->followers ? chain->head : chain->members) : 0;
+      for (unsigned m = 0; m < chain->members; ++m) {
+         if (chain->member[m] != instr)
+            continue;
+         if (chain->group != c) {
+            if (m >= chain->head)
+               return 0;
+            *leader = lead->member[m];
+            return 2;
+         }
+         *coord = chain->coord;
+         return m < moved ? (chain->followers ? 1 : 3) : 0;
+      }
+      for (unsigned e = 0; e < chain->extras; ++e) {
+         if (chain->extra[e] == instr && chain->extra_of[e] < moved &&
+             instr->block == ((const nir_instr *)chain->member[0])->block) {
+            *coord = chain->coord;
+            return chain->followers ? 1 : 3;
+         }
+      }
+   }
+   return 0;
+}
+
+'''
+LOOP_PRE_ANCHOR = '''   agx_block *popped_break = ctx->break_block;
+'''
+LOOP_PRE = '''   agx_block *popped_break = ctx->break_block;
+   /* LAYER-LICM: the block before this loop */
+   if (ctx->windows_loop_depth < ARRAY_SIZE(ctx->windows_loop_pre))
+      ctx->windows_loop_pre[ctx->windows_loop_depth] = ctx->current_block;
+   ctx->windows_loop_depth++;
+'''
+LOOP_PRE_END_ANCHOR = '''   /* Pop off */
+   ctx->after_block = ctx->break_block;
+'''
+LOOP_PRE_END = '''   /* Pop off */
+   ctx->after_block = ctx->break_block;
+   ctx->windows_loop_depth--;
+'''
+LAYER_BLOCK_ANCHOR = '''   nir_foreach_instr(instr, block) {
+      agx_emit_instr(&_b, instr);
+   }
+'''
+LAYER_BLOCK = '''   if (!ctx->windows_layer_scanned)
+      agx_win32_layer_scan(ctx, nir_cf_node_get_function(&block->cf_node));
+   nir_foreach_instr(instr, block) {
+      /* LAYER-LICM v2: one chain per coordinate and set of operands */
+      if ((ctx->windows_latency_target & (AGX_WIN32_LAYER_HOIST | AGX_WIN32_LAYER_LOOP)) &&
+          ctx->windows_layer_chains) {
+         const nir_instr *leader = NULL;
+         const nir_def *coord = NULL;
+         const unsigned role = agx_win32_layer_role(ctx, instr, &leader, &coord);
+         if (role == 1) {
+            agx_builder early = agx_init_builder(
+               ctx, agx_after_block_logical(ctx->indexed_nir_blocks[nir_def_instr((nir_def *)coord)->block->index]));
+            agx_emit_instr(&early, instr);
+            continue;
+         }
+         if (role == 3) {
+            /* as late as possible: the value then lives across one loop only */
+            nir_loop *inner = agx_win32_block_loop(instr->block);
+            if (inner && ctx->windows_loop_depth && ctx->windows_loop_depth <= ARRAY_SIZE(ctx->windows_loop_pre) &&
+                !agx_win32_block_in_loop(nir_def_instr((nir_def *)coord)->block, inner)) {
+               agx_builder before = agx_init_builder(
+                  ctx, agx_after_block_logical(ctx->windows_loop_pre[ctx->windows_loop_depth - 1]));
+               agx_emit_instr(&before, instr);
+               continue;
+            }
+         }
+         if (role == 2) {
+            agx_mov_to(&_b, agx_def_index(&nir_instr_as_alu(instr)->def),
+                       agx_def_index((nir_def *)&nir_instr_as_alu((nir_instr *)leader)->def));
+            continue;
+         }
+      }
+      agx_emit_instr(&_b, instr);
+   }
+'''
+LAYER_LOOP_ANCHOR = '''   ctx->windows_loop_depth++;
+'''
+LAYER_LOOP = '''   ctx->windows_loop_depth++;
+'''
 REMAT_PASS_ANCHOR = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
    NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);'''
 REMAT_PASS = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
@@ -2992,6 +3398,12 @@ def project_compile(text):
                 SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT +
                 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
+    text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
+                LAYER_HELPERS + LAYER_SCAN + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
+    text = once(text, LOOP_PRE_ANCHOR, LOOP_PRE)
+    text = once(text, LOOP_PRE_END_ANCHOR, LOOP_PRE_END)
+    text = once(text, LAYER_BLOCK_ANCHOR, LAYER_BLOCK)
+    text = once(text, LAYER_LOOP_ANCHOR, LAYER_LOOP)
     text = once(text, SPEC_KEEP_ANCHOR, SPEC_KEEP)
     text = once(text, '''   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
