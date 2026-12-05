@@ -73,8 +73,8 @@ plus `-times <file>` (per-frame times) and `-image <file>`.
 | 1 | idle 300 s, temperatures and performance states logging from here to the end | 5 min | temps, states |
 | 2 | F1: plain run (control score, frame times) | 3.5 min | score, times |
 | 3 | S1: run under `mtlsplit` | 3.5 min | per-encoder CSV, score |
-| 4 | T1: run under `mtltime` with the stage split | 3.5 min | per-frame and per-stage CSV, score |
-| 5 | L1: run under the logging variant, call list for 3 frames near benchmark second 40, dispatch types for the whole run | 3.5 min | call list, score |
+| 4 | T1: run under `mtlstage` | 3.5 min | per-frame and per-stage CSV, score |
+| 5 | L1: run under `mtllog`: pass descriptions and call list for 3 command buffers, dispatch type and call count of every encoder for the whole run | 3.5 min | call list, score |
 | 6 | F2: plain run (drift check against F1) | 3.5 min | score, times |
 | 7 | optional, only if `xctrace` exists: 90 s Metal System Trace of one run, exported tables | 6 min | trace, XML tables |
 | 8 | idle 60 s between runs throughout; done marker | | |
@@ -90,7 +90,7 @@ runs around the instrumented ones.
   3.2 of the review note): encoders 0-9 = our job C0, 10 = R1, 11-13 = C2, 14 = R3, 15 = C4, 16-17 = R5,
   18-19 = C6, 20 = R7. Our unsplit frame is exactly these eight jobs in this order, so the table of section 72
   is rebuilt by `gap_groups.py` without change.
-- `mtltime` CSV with the stage split: per frame one `cb` row (the app's own single command buffer: start, end)
+- `mtlstage` CSV: per frame one `cb` row (the app's own single command buffer: start, end)
   and per render encoder four times. From them: geometry-stage length, pixel-stage length, the gap between
   them, and whether a render encoder's geometry stage starts before the previous compute encoder ends (overlap,
   seen only here because `mtlsplit` serialises submission). Our side has per render job: span, pixel-stage
@@ -111,7 +111,7 @@ runs around the instrumented ones.
 | Scene alignment | benchmark start = the frame after the last gap of 1 s or more in the first 60 s; compare only benchmark seconds 14-84; never compare runs by wall time |
 | Thermal state (fanless machine) | 300 s idle first; temperatures logged; `pmset -g therm` before each run; F1 against F2 must agree within 0.5 % or the session is read as drifting |
 | Power | on the charger, Low Power Mode off, recorded in preflight |
-| The tool changes the run | `mtlsplit` cost 0.4 % of score in 2026-11-05, `mtltime` 1.7 %; each instrumented score is compared with F1; `mtlsplit` serialises encoders, so it hides overlap - overlap is read only from T1 |
+| The tool changes the run | `mtlsplit` cost 0.4 % of score in 2026-11-05, the old timing tool 1.7 % (without stage samples; `mtlstage` with them is not measured); each instrumented score is compared with F1; `mtlsplit` serialises encoders, so it hides overlap - overlap is read only from T1 |
 | Apple's per-encoder time includes waiting | in S1 an encoder's own time is "end - max(start, latest earlier end)"; T1's stage samples say whether a pass waits or works |
 | Different OS build from the reference | 15.7.8 expected; recorded; a different build makes Q1 a new reference, not a refresh |
 | Different day from our arms | our side is re-read from a standing-package PERF run of the same week; frame time in window 14-84 s on both |
@@ -135,15 +135,19 @@ What our receipts already give per render job (M, EXP3104 p1, window 14-84 s, ms
 
 - The span is bounded by the kernel driver (previous completion to this job's mapped end) and so contains the
   kick. "Span - pixel stage" lumps kick, any preparatory compute step of the pass and the geometry stage.
-- The receipts that would separate those three (start and end of the preparatory step, end of the geometry
-  stage as its own interval) are absent in this build: zero coverage in every render job of p1.
+- The geometry-stage start stamp exists in the kernel driver behind a device value (`Wom1TaStartTimestamps`, read
+  in source; recorded as validated in EXP2126). It is off in the standing profile, so the stage receipt's start
+  words for render jobs are stale. With it on, each render job gives wait (geometry start minus the previous
+  compute's end), geometry stage and pixel stage on the firmware timebase.
+- A separate receipt for a render job's own preparatory compute step exists but has zero rows by design: the
+  expansion kernels now run at the tail of the preceding compute job and are inside its time.
 - Parameter-buffer pages are reported (813 in every job of the window): no overflow, no partial renders (0).
 - Not given by any receipt: time per draw or per pipeline inside a pass; whether the geometry stage of a pass
   ran while the previous compute job was still running.
 
-What one diagnostic arm would add (proposal, not a request): one PERF arm on a build with the render-stage
-receipts enabled, so that each render job reports kick, preparatory step, geometry stage and pixel stage
-separately. With that, R7's 0.18 and R5's 0.19 before the pixel stage are split into "waiting to start" and
+What one diagnostic arm adds (ordered by the architect as KIT-RSTAGE; the receipt and reader specification went
+to the GPU line on 2026-12-05): one PERF arm with that device value on and one off arm in the same boot, so that
+each render job reports wait, geometry stage and pixel stage separately. With that, R7's 0.18 and R5's 0.19 before the pixel stage are split into "waiting to start" and
 "geometry work", which is exactly the quantity Q2 measures on macOS. Without it the macOS numbers for Q2 have
 nothing on our side to be compared with.
 
