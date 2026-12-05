@@ -3916,3 +3916,69 @@ Consequences.
    per frame, below the 0.05 keep line on its own.
 
 NOT PROVEN: which kernels sit in each untagged job; the per-job numbers use my window, not the kit's.
+
+## 70. Run rule restated on disjoint readings; G = 0.3185 stands; class B in corrected units (2026-12-05 10:09Z)
+
+Ordered by the architect after the nested-shape finding (section 69). All M unless labelled.
+
+### 70.1 G = 0.3185 is not inflated
+
+EXP3048 and the EXP3076 cut series did not use the nested reader. They used `agx_k48_timing.py --per-launch` with
+SPLIT_AFTER on the traversal: every launch is its own job (kernel alone) and the reading is per position in the
+frame. From `EXP3048-trk49t/evidence/gate/run.log` (K48_LAUNCH_CLASS lines):
+
+| position | off median | m183 median | D |
+|---|---|---|---|
+| 0 | 0.0259 | 0.0198 | 0.0061 |
+| 1 | 0.0831 | 0.0667 | 0.0165 |
+| 2 | 1.0807 | 0.8755 | 0.2052 |
+| 3 | 0.2995 | 0.2088 | 0.0907 |
+| 4 | 0.0008 | 0.0008 | 0.0000 |
+
+The five positions are five different jobs; 0.3185 is their plain sum, each counted once. The off medians are
+the per-job values that the nested EXP3104 shapes give after differencing (0.026, 0.083, 1.076, 0.297). The
+cut series read position 2 or 3 against D_p (0.2052, 0.0907) with the same reader (EXP3076 BEFORE, "the EXP3048
+traversal knobs"). So G = 0.3185 ms per frame on the old base and the cut figures 0.0296 / 0.0612 / 0.0902 stand
+as recorded. The traversal alone is 1.49 ms per frame there; Apple's code is 21 % faster. Today's G is not
+re-measured (KIT-HINT's aF arm does that).
+
+Affected by the nested sum are only the kits read with `l1_summary.py` per shape (section 69, item 4).
+
+### 70.2 The run rule, restated
+
+Two hardware points now exist, both on disjoint single-job readings:
+
+| kernel | runs | time, ms | relative runs | relative time | ratio |
+|---|---|---|---|---|---|
+| k48, C-ROW (the fit) | 69 -> 42 | 0.7299 -> 0.6229 | -39 % | -14.7 % | 0.375 |
+| traversal, C-ROW per block | 54 -> 35 | 1.49 -> about 1.46 (-0.031) | -35 % | -2.1 % | 0.06 |
+
+The k48 fit itself is sound (k48's segment is one job, shape (1, 1)). But one constant does not carry: the
+traversal's ratio is six times lower. Statement that the data supports: fewer issue runs was faster in both
+kernels and in the untagged jobs (-0.037 together), never slower; the size is not predictable from the static
+run count. "Confirmed" holds for the direction only. The registered range was met at its lower edge by luck of
+a wide range, not by the constant.
+
+Where the runs sit (fixture listings, static): k48 lost 25 of 60 runs outside its loop and 2 of 9 inside; the
+traversal lost 12 of 33 outside and 7 of 21 inside its loop. A third of the loop's runs went and the kernel
+gained 2 %. H (labelled): in the traversal loop most threads are parked by the mask most of the time, so a
+load issue there is not what a thread waits on; the per-iteration cost is elsewhere. Not tested.
+
+### 70.3 What this does to the gap bound
+
+Section 65 said the run rule could own at most two thirds of 0.3185. Withdrawn. At the measured price (19 runs
+for 0.031 ms) going from 54 runs to Apple's 22 is worth about 0.05 ms: 16 % of G. Runs are a small owner of the
+traversal gap. About 0.27 of 0.3185 has no owner again, less whatever the hint arms assign.
+
+### 70.4 Class B in corrected units
+
+Class B takes the traversal from 35 to 22 runs. At the measured traversal price that is about 0.02 ms per frame
+(range 0.01..0.03), read on the 5j shape or on disjoint jobs. That is below the 0.05 keep line on its own; it
+could pass only bundled with something else. My recommendation stays: do not build it now.
+
+### 70.5 Compile cost of the per-block trial (my design)
+
+The bench measured +3.1 s CPU per launch: one compile per visited block whenever the whole-function rewrite is
+refused, most of them keeping nothing. I reported only the host figure (1.7 -> 2.3 s over 82 kernels) and did
+not project it to the guest; that was a gap in my hand-over. The GPU line's pre-check is the right fix. Any
+later patch of mine states compile count per kernel as a hand-over item.
