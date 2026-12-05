@@ -91,14 +91,6 @@ agx_win32_stream_capacity_enabled(void)
    return !value || value[0] != '0';
 }
 
-/* ONE-LAUNCH (agx_win32_indirect_stream.h): APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default off. */
-static bool
-agx_win32_stream_one_launch(void)
-{
-   const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");
-   return value && value[0] == '1' && !value[1];
-}
-
 /* ONE-LAUNCH: this draw's work-items join the launcher's open table when the table's launch is still the last
  * thing in the launcher's CDM stream (nothing was encoded after it, so running this draw's expansion at that
  * launch is the order its own launch would have had), the table was opened for this render batch, and it has
@@ -531,6 +523,7 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
       goto fail;
    if (one_launch && agx_win32_stream_multi_append(launcher, batch, args, items)) {
       AgxWin32PerfNote("GPU stream one launch: draw appended");
+      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_APPENDED];
       goto launched;
    }
    struct agx_ptr table = {0};
@@ -571,8 +564,10 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
       launcher->windows_stream_multi_render = batch;
       launcher->windows_stream_multi_end = launcher->cdm.current;
       AgxWin32PerfNote("GPU stream one launch: table opened");
+      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_TABLES];
    }
 launched:
+   ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_DRAWS];
    if (expand) {
       ++expand->windows_expand_dispatches;
       if (expand->windows_expand_fold) {

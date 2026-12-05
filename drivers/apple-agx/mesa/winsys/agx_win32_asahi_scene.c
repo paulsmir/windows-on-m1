@@ -543,6 +543,16 @@ int AgxWin32AsahiFoldCounters(struct pipe_context *pctx, unsigned out[AGX_WIN32_
   memset(ctx->windows_fold_counts,0,sizeof(ctx->windows_fold_counts));
   return 1;
 }
+typedef char agx_win32_one_launch_words_match[
+  AGX_WIN32_ONE_LAUNCH_WORDS==AGX_WIN32_ONE_LAUNCH_COUNTS+1u ? 1 : -1];
+int AgxWin32AsahiOneLaunchCounters(struct pipe_context *pctx, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]) {
+  struct agx_context *ctx=pctx ? agx_context(pctx) : NULL;
+  if(!ctx) return 0;
+  memcpy(out,ctx->windows_one_launch_counts,sizeof(ctx->windows_one_launch_counts));
+  memset(ctx->windows_one_launch_counts,0,sizeof(ctx->windows_one_launch_counts));
+  out[AGX_WIN32_ONE_LAUNCH_COUNTS]=agx_win32_stream_one_launch() ? 1u : 0u;
+  return 1;
+}
 /* rc76: whether pipe->clear(Buffers) on the bound framebuffer clears every
  * buffer fast (load-op clear): agx_clear (agx_pipe.c) clears fast exactly
  * the buffers its batch -- agx_get_batch, taken here as agx_clear takes it
