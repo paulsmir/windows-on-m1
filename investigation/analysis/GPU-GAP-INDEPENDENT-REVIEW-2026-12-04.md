@@ -4948,3 +4948,50 @@ that took the GPU stream path, folded or not; with the switch on opened + append
 frame in GravityMark: on 3 / 4 / 7 / 1, off 0 / 0 / 7 / 0. The switch reader moved to the header the receipt
 code shares; one reader. Tests: 5 in the new file, the stream family passes. The scene and owner files that
 print the receipt are Windows code and are NOT compiled on the host: their part rests on text pins until MSVC.
+
+## 83. From the M1's own resource capture: what each render pass executes and who writes it (14:53Z)
+
+Source: `MACOS-20261105-hazard/hazard-fhd.csv.gz`, recorded on the bench machine itself under macOS 15.7.8 on
+2026-11-05 (full-HD run, 300 frames after warm-up; every frame has the same 21 encoders). It logs, per encoder,
+the kind, the dispatch type, the pass attachments with load and store actions, the number of work items and
+every bound resource with its stage bits. All M. This closes several "not proven on the M1" items of 79 without
+a new session.
+
+Per frame on the M1:
+- All eleven compute encoders are serial.
+- Work items: C0's six encoders 1 / 11 / 0 / 55 / 57 / 10; R1 2; C2's two encoders 34 / 10; R3 1; C4 1;
+  R5's two passes 3 and 1; C6's two encoders 4 / 2; R7 6.
+- Pass set-up (clear, load, store, discard):
+  - R1: depth cleared, stored.
+  - R3: four colour targets and depth, all cleared and stored.
+  - R5 first pass: colour loaded and stored; depth loaded and NOT stored.
+  - R5 second pass: colour loaded and stored; depth loaded and stored.
+  - R7: colour, depth and stencil cleared and stored.
+  This equals the host canary of 79 except R7's draw count (6 here, as on our side; 9 on the host's GPU).
+
+What the render passes execute:
+- R1, R3 and both R5 passes bind the same two resources with the "indirect" stage bit: one object that only
+  render passes bind (the prepared command list) and one 1 MiB buffer.
+- That 1 MiB buffer is also bound, as a compute resource, by exactly two compute encoders: the LAST encoder of
+  C0 (index 9, ten dispatches) and the LAST encoder of C2 (index 13, ten dispatches). C4's encoder does not bind
+  it. No compute encoder binds the prepared command list.
+
+So on Apple's side (I, from the bindings; a binding does not say read or write, but no other encoder could
+write it):
+- The ranges R1 executes are written by the encoder right before it; the same for R3. Those two passes cannot
+  start early, and they do not (0 % in 11.2).
+- The ranges both R5 passes execute were last written by C2's last encoder, two jobs earlier. C4 has nothing to
+  do with them. That is why R5's geometry stage starts beside C4 in every frame: it has no dependency on C4 at
+  all. Only its pixel stage does (C4 writes the image it loads).
+- The prepared command list itself is static during the frame.
+
+This is the same fact section 15.3 found on our side from the other direction (R5's argument and count buffers
+were last written by C0 or C2, not C4). The dependency of R5's geometry on C4 exists only on our stack, created
+by where the expansion kernels are placed. Option B's premise is therefore confirmed from Apple's side, and the
+target batch for R5's kernels is C2's tail (with R3's), which is where the counts are final.
+
+A consequence for sizes (I): the ten dispatches at the end of C0 and of C2 are the culling step that produces
+the ranges. On our side the corresponding kernels are followed by our expansion kernels; on Apple's by nothing.
+
+NOT PROVEN: read against write for the 1 MiB buffer (bind only); the HD run (this file is the full-HD run; the
+application's structure does not depend on resolution, I).
