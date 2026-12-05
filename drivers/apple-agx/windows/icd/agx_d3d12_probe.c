@@ -8291,6 +8291,300 @@ static int step_rc57c(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UI
 static int step_rc57u(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 base) { return draw_triangle(d, q, f, base, 24); }
 static int step_rc57m(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 base) { return draw_triangle(d, q, f, base, 25); }
 static int step_rc59g(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 base) { return draw_triangle(d, q, f, base, 26); }
+/* OL3 / OL9 (gate for APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1): several COUNTED
+ * indexed ExecuteIndirect draws recorded back to back in ONE render pass (one
+ * list, one render target, nothing recorded between them), each with its own
+ * argument records, its own count and its own MaxCount. Under ONE-LAUNCH the
+ * driver appends such draws to one expansion dispatch table that holds 8
+ * draws (AGX_WIN32_STREAM_MULTI_MAX); OL9's ninth draw does not fit and must
+ * open its own launch. The invariant checked: every draw keeps its own params
+ * block and outputs when draws share a launch. RC57M records seven counted
+ * calls with IDENTICAL arguments and cannot see a draw that used another
+ * draw's parameters; here every draw paints different cells.
+ * Target 128x64, cleared black, split into 8x4 cells of 16x16 pixels; cell c
+ * has its own quad (vertices 4c..4c+3) and colour {7(c+1), 200, 8c}. Draw k
+ * owns consecutive cells: count_k live records, one per live cell, then one
+ * poison cell that the records past count_k (up to MaxCount_k) point at.
+ * Even cells use indices 0..5 with BaseVertexLocation 4c, odd cells
+ * StartIndexLocation 6 (indices 4..7) with BaseVertexLocation 4(c-1); a draw
+ * that used another draw's record or base lands on another cell.
+ * StartInstanceLocation = k (no shader reads it). PASS = for EACH draw every
+ * pixel of its live cells has the cell colour and its poison cell stays
+ * black; every cell no draw owns stays black. No queries, no UAV: the
+ * plain VS/PS keep the draws on the GPU indirect-stream path. Both PASS with
+ * the switch off (one launch per draw). */
+#define OL_MAX_DRAWS 9u
+#define OL_CELLS 32u
+#define OL_WIDTH 128u
+#define OL_HEIGHT 64u
+#define OL_INDEX_OFFSET 3072u
+#define OL_RECORD_OFFSET 4096u
+#define OL_RECORD_SLOT 128u
+#define OL_COUNT_OFFSET 6144u
+static void ol_cell_colour(UINT cell, unsigned char rgb[3]) {
+    rgb[0] = (unsigned char)(7u * (cell + 1u)); /* 7..224: no wrap, distinct per cell */
+    rgb[1] = (unsigned char)200;
+    rgb[2] = (unsigned char)(8u * cell);
+}
+static int ol_counted_pass(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base,
+                           const char *step, UINT draws, const UINT *counts) {
+    UINT max_count[OL_MAX_DRAWS], first_cell[OL_MAX_DRAWS], poison_cell[OL_MAX_DRAWS];
+    int owner[OL_CELLS]; /* -1 none, else draw index; live cells only */
+    int poisoned[OL_CELLS];
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC desc = {0};
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    D3D12_INPUT_ELEMENT_DESC elements[2] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    D3D12_ROOT_SIGNATURE_DESC root_desc = {0, NULL, 0, NULL, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso_desc = {0};
+    ID3DBlob *blob = NULL, *errors = NULL;
+    ID3D12RootSignature *root = NULL;
+    ID3D12PipelineState *pso = NULL;
+    ID3D12Resource *texture = NULL;
+    ID3D12DescriptorHeap *rtv_heap = NULL;
+    ID3D12CommandSignature *signature = NULL;
+    ID3D12Resource *upload = committed_buffer(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *readback = committed_buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = {0};
+    unsigned char *bytes = NULL;
+    char reason[160] = "";
+    int pixels_ok = 0;
+    UINT next_cell = 0;
+    for (UINT c = 0; c < OL_CELLS; ++c) {
+        owner[c] = -1;
+        poisoned[c] = -1;
+    }
+    for (UINT k = 0; k < draws; ++k) {
+        max_count[k] = counts[k] + 1u + k % 3u; /* distinct per neighbour, always past count */
+        first_cell[k] = next_cell;
+        for (UINT r = 0; r < counts[k]; ++r) owner[next_cell + r] = (int)k;
+        poison_cell[k] = next_cell + counts[k];
+        poisoned[poison_cell[k]] = (int)k;
+        next_cell += counts[k] + 1u;
+    }
+    HRESULT hr = upload && readback && draws <= OL_MAX_DRAWS && next_cell <= OL_CELLS ? S_OK : E_FAIL;
+    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(upload, 0, NULL, (void **)&bytes);
+    if (SUCCEEDED(hr)) {
+        const UINT indices[12] = {0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7};
+        memset(bytes, 0, 8192);
+        for (UINT c = 0; c < OL_CELLS; ++c) {
+            unsigned char rgb[3];
+            const float x0 = (float)((c % 8u) * 16u) / 64.0f - 1.0f, x1 = x0 + 0.25f;
+            const float y0 = 1.0f - (float)((c / 8u) * 16u) / 32.0f, y1 = y0 - 0.5f;
+            float v[4][6];
+            ol_cell_colour(c, rgb);
+            for (UINT i = 0; i < 4; ++i) {
+                v[i][0] = i < 2 ? x0 : x1;
+                v[i][1] = (i & 1u) ? y1 : y0;
+                v[i][2] = (float)rgb[0] / 255.0f;
+                v[i][3] = (float)rgb[1] / 255.0f;
+                v[i][4] = (float)rgb[2] / 255.0f;
+                v[i][5] = 1.0f;
+            }
+            memcpy(bytes + c * sizeof(v), v, sizeof(v));
+        }
+        memcpy(bytes + OL_INDEX_OFFSET, indices, sizeof(indices));
+        for (UINT k = 0; k < draws; ++k) {
+            for (UINT r = 0; r < max_count[k]; ++r) {
+                const UINT cell = r < counts[k] ? first_cell[k] + r : poison_cell[k];
+                const UINT odd = cell & 1u;
+                const INT base_vertex = (INT)(4u * (cell - odd));
+                const UINT record[5] = {6, 1, odd ? 6u : 0u, (UINT)base_vertex, k};
+                memcpy(bytes + OL_RECORD_OFFSET + k * OL_RECORD_SLOT + r * 20u, record, sizeof(record));
+            }
+            memcpy(bytes + OL_COUNT_OFFSET + 4u * k, &counts[k], sizeof(UINT));
+            printf("%s draw%u MaxCount=%u count=%u cells=%u..%u poison-cell=%u records@%u count@%u\n", step, k,
+                   max_count[k], counts[k], first_cell[k], first_cell[k] + counts[k] - 1u, poison_cell[k],
+                   OL_RECORD_OFFSET + k * OL_RECORD_SLOT, OL_COUNT_OFFSET + 4u * k);
+        }
+        ID3D12Resource_Unmap(upload, 0, NULL);
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = OL_WIDTH;
+        desc.Height = OL_HEIGHT;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        hr = ID3D12Device_CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                  NULL, &IID_ID3D12Resource, (void **)&texture);
+    }
+    if (SUCCEEDED(hr)) hr = ID3D12Device_CreateDescriptorHeap(device, &rtv_desc, &IID_ID3D12DescriptorHeap, (void **)&rtv_heap);
+    if (SUCCEEDED(hr)) {
+        ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtv_heap, &rtv);
+        ID3D12Device_CreateRenderTargetView(device, texture, NULL, rtv);
+        hr = D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    }
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+                                              &IID_ID3D12RootSignature, (void **)&root);
+    if (SUCCEEDED(hr)) {
+        pso_desc.pRootSignature = root;
+        pso_desc.VS.pShaderBytecode = g_agx_d3d12_probe_vs;
+        pso_desc.VS.BytecodeLength = sizeof(g_agx_d3d12_probe_vs);
+        pso_desc.PS.pShaderBytecode = g_agx_d3d12_probe_ps;
+        pso_desc.PS.BytecodeLength = sizeof(g_agx_d3d12_probe_ps);
+        pso_desc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+        pso_desc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
+        pso_desc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        pso_desc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+        pso_desc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+        pso_desc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        pso_desc.BlendState.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_NOOP;
+        pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pso_desc.SampleMask = 0xffffffffu;
+        pso_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pso_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pso_desc.RasterizerState.DepthClipEnable = TRUE;
+        pso_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pso_desc.DepthStencilState.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+        pso_desc.DepthStencilState.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+        pso_desc.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+        pso_desc.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pso_desc.DepthStencilState.BackFace = pso_desc.DepthStencilState.FrontFace;
+        pso_desc.InputLayout.pInputElementDescs = elements;
+        pso_desc.InputLayout.NumElements = 2;
+        pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pso_desc.NumRenderTargets = 1;
+        pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pso_desc.SampleDesc.Count = 1;
+        hr = ID3D12Device_CreateGraphicsPipelineState(device, &pso_desc, &IID_ID3D12PipelineState, (void **)&pso);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D12_INDIRECT_ARGUMENT_DESC arg = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED};
+        D3D12_COMMAND_SIGNATURE_DESC sd = {20u, 1, &arg, 0};
+        hr = ID3D12Device_CreateCommandSignature(device, &sd, NULL, &IID_ID3D12CommandSignature, (void **)&signature);
+    }
+    printf("%s texture/root/PSO/signature hr=0x%08lx draws=%u\n", step, (unsigned long)hr, draws);
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator,
+                                                 (void **)&allocator);
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, pso,
+                                            &IID_ID3D12GraphicsCommandList, (void **)&list);
+    if (SUCCEEDED(hr)) {
+        const FLOAT black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        D3D12_VIEWPORT viewport = {0.0f, 0.0f, (FLOAT)OL_WIDTH, (FLOAT)OL_HEIGHT, 0.0f, 1.0f};
+        D3D12_RECT scissor = {0, 0, (LONG)OL_WIDTH, (LONG)OL_HEIGHT};
+        D3D12_VERTEX_BUFFER_VIEW vbv = {0};
+        D3D12_INDEX_BUFFER_VIEW ibv = {0};
+        D3D12_TEXTURE_COPY_LOCATION tex_loc = {0}, buf_loc = {0};
+        vbv.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(upload);
+        vbv.SizeInBytes = OL_CELLS * 4u * 24u;
+        vbv.StrideInBytes = 24u;
+        ibv.BufferLocation = ID3D12Resource_GetGPUVirtualAddress(upload) + OL_INDEX_OFFSET;
+        ibv.SizeInBytes = 48u;
+        ibv.Format = DXGI_FORMAT_R32_UINT;
+        tex_loc.pResource = texture;
+        tex_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        buf_loc.pResource = readback;
+        buf_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        buf_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        buf_loc.PlacedFootprint.Footprint.Width = OL_WIDTH;
+        buf_loc.PlacedFootprint.Footprint.Height = OL_HEIGHT;
+        buf_loc.PlacedFootprint.Footprint.Depth = 1;
+        buf_loc.PlacedFootprint.Footprint.RowPitch = OL_WIDTH * 4u;
+        ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, black, 0, NULL);
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(list, root);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
+        ID3D12GraphicsCommandList_RSSetViewports(list, 1, &viewport);
+        ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &scissor);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12GraphicsCommandList_IASetVertexBuffers(list, 0, 1, &vbv);
+        ID3D12GraphicsCommandList_IASetIndexBuffer(list, &ibv);
+        /* The pass under test: counted draws back to back, nothing between. */
+        for (UINT k = 0; k < draws; ++k)
+            ID3D12GraphicsCommandList_ExecuteIndirect(list, signature, max_count[k], upload,
+                                                       OL_RECORD_OFFSET + k * OL_RECORD_SLOT, upload, OL_COUNT_OFFSET + 4u * k);
+        transition(list, texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyTextureRegion(list, &buf_loc, 0, 0, 0, &tex_loc, NULL);
+        hr = run_list(queue, fence, list, base + 1, step);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D12_RANGE all = {0, OL_WIDTH * OL_HEIGHT * 4u};
+        hr = ID3D12Resource_Map(readback, 0, &all, (void **)&bytes);
+        if (SUCCEEDED(hr) && bytes) {
+            UINT exact[OL_CELLS], bad_draws = 0, stray_cells = 0;
+            unsigned char seen[OL_CELLS][3];
+            for (UINT c = 0; c < OL_CELLS; ++c) {
+                unsigned char want[3] = {0, 0, 0};
+                const UINT x0 = (c % 8u) * 16u, y0 = (c / 8u) * 16u;
+                const unsigned char *probe = bytes + (y0 + 8u) * OL_WIDTH * 4u + (x0 + 8u) * 4u;
+                if (owner[c] >= 0) ol_cell_colour(c, want);
+                exact[c] = 0;
+                for (UINT y = y0; y < y0 + 16u; ++y)
+                    for (UINT x = x0; x < x0 + 16u; ++x) {
+                        const unsigned char *px = bytes + y * OL_WIDTH * 4u + x * 4u;
+                        if (px[0] == want[0] && px[1] == want[1] && px[2] == want[2] && px[3] == 255) ++exact[c];
+                    }
+                memcpy(seen[c], probe, 3);
+            }
+            for (UINT k = 0; k < draws; ++k) {
+                UINT live_ok = 0;
+                const int poison_ok = exact[poison_cell[k]] == 256u;
+                for (UINT r = 0; r < counts[k]; ++r) live_ok += exact[first_cell[k] + r] == 256u ? 1u : 0u;
+                printf("%s draw%u MaxCount=%u count=%u live-cells-exact=%u/%u poison-cell%u-black=%u centre=%u,%u,%u\n",
+                       step, k, max_count[k], counts[k], live_ok, counts[k], poison_cell[k], (unsigned)poison_ok,
+                       seen[first_cell[k]][0], seen[first_cell[k]][1], seen[first_cell[k]][2]);
+                if (live_ok != counts[k] || !poison_ok) {
+                    if (!bad_draws) {
+                        UINT cell = poison_cell[k];
+                        for (UINT r = 0; r < counts[k]; ++r)
+                            if (exact[first_cell[k] + r] != 256u) {
+                                cell = first_cell[k] + r;
+                                break;
+                            }
+                        if (live_ok == counts[k]) cell = poison_cell[k];
+                        snprintf(reason, sizeof(reason), "draw%u cell%u %s exact=%u/256 centre=%u,%u,%u", k,
+                                    cell, cell == poison_cell[k] ? "poison-drawn" : "live-wrong", exact[cell], seen[cell][0],
+                                    seen[cell][1], seen[cell][2]);
+                    }
+                    ++bad_draws;
+                }
+            }
+            for (UINT c = 0; c < OL_CELLS; ++c)
+                if (owner[c] < 0 && poisoned[c] < 0 && exact[c] != 256u) {
+                    if (!bad_draws && !stray_cells)
+                        snprintf(reason, sizeof(reason), "unowned cell%u drawn exact=%u/256 centre=%u,%u,%u", c,
+                                    exact[c], seen[c][0], seen[c][1], seen[c][2]);
+                    ++stray_cells;
+                }
+            printf("%s readback bad-draws=%u stray-cells=%u\n", step, bad_draws, stray_cells);
+            pixels_ok = !bad_draws && !stray_cells;
+            ID3D12Resource_Unmap(readback, 0, NULL);
+        }
+    }
+    if (FAILED(hr) && !reason[0]) snprintf(reason, sizeof(reason), "hr=0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && pixels_ok) printf("AGX_D3D12_%s: PASS\n", step);
+    else printf("AGX_D3D12_%s: FAIL %s\n", step, reason);
+    if (list) ID3D12GraphicsCommandList_Release(list);
+    if (allocator) ID3D12CommandAllocator_Release(allocator);
+    if (signature) ID3D12CommandSignature_Release(signature);
+    if (pso) ID3D12PipelineState_Release(pso);
+    if (root) ID3D12RootSignature_Release(root);
+    if (errors) ID3D10Blob_Release(errors);
+    if (blob) ID3D10Blob_Release(blob);
+    if (rtv_heap) ID3D12DescriptorHeap_Release(rtv_heap);
+    if (texture) ID3D12Resource_Release(texture);
+    if (readback) ID3D12Resource_Release(readback);
+    if (upload) ID3D12Resource_Release(upload);
+    return !(SUCCEEDED(hr) && pixels_ok);
+}
+/* OL3: three counted draws, count 1/2/3, MaxCount 2/4/6 (cells 0-8). */
+static int step_ol3(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 base) {
+    static const UINT counts[3] = {1, 2, 3};
+    return ol_counted_pass(d, q, f, base, "OL3", 3, counts);
+}
+/* OL9: nine counted draws (the table holds 8; the ninth opens its own launch),
+ * counts 1,2,1,3,1,2,1,2,1 with MaxCount count+1+k%3 (cells 0-22). */
+static int step_ol9(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 base) {
+    static const UINT counts[9] = {1, 2, 1, 3, 1, 2, 1, 2, 1};
+    return ol_counted_pass(d, q, f, base, "OL9", 9, counts);
+}
 /* Q3RC: API submission/output checkpoint. Firmware overlap is established only
  * by Wom1RcProgress, never by a PASS here or by application fence values. */
 static HRESULT q3_submit_pair(ID3D12CommandQueue *queue, ID3D12Fence *fence,
@@ -10157,6 +10451,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"Q3PC", q3_pc}, {"Q3CP", q3_cp},
     {"Q3CR", q3_cr}, {"Q3RC", q3_rc_pair}, {"Q3RCR", q3_rcr}, {"Q3RR", q3_rr},
     {"RC57C", step_rc57c}, {"RC57U", step_rc57u}, {"RC57M", step_rc57m}, {"RC59G", step_rc59g}, {"RC63G", rc63_gravitymark_stream}, {"RC89S", rc89_stream_capacity},
+    {"OL3", step_ol3}, {"OL9", step_ol9},
     {"RC44D", step_rc44d}, {"RC44I", step_rc44i},
     {"RC38Z", step_rc38z}, {"RC38N", step_rc38n}, {"RC38I", step_rc38i},
     {"RC43I16Z", step_rc43i16z},
@@ -10320,6 +10615,8 @@ int main(int argc, char **argv) {
                 (void)run_isolated(adapter, "C26", c26_replay_table);
                 (void)run_isolated(adapter, "ROOTC", root_identity_compute);
                 (void)run_isolated(adapter, "ROOTG", step_root_identity_graphics);
+                (void)run_isolated(adapter, "OL3", step_ol3);
+                (void)run_isolated(adapter, "OL9", step_ol9);
                 printf("AGX_D3D12_C21E: SKIP known UNCOMPLETED baseline; no new hypothesis\n");
             }
             IDXGIAdapter1_Release(adapter);
