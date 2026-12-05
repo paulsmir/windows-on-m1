@@ -1560,6 +1560,7 @@ static void release_compute_samplers(AGX_D3D12_OWNER *owner) {
   }
 }
 
+static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end);
 extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   if (!owner) return S_OK;
   /* OV2 cross-execution: nothing is kept past its owner (the address of a
@@ -1582,6 +1583,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
     owner->Context->flush(owner->Context, NULL, 0);
     if (!AgxWin32AsahiContextRetire(owner->Context, 5000u)) return HRESULT_FROM_WIN32(ERROR_BUSY);
     if (owner->PendingPresentations) (void)collect_presentations(owner);
+    owner_one_launch_receipt(owner, true); /* ONE-LAUNCH: the tail since the last present (suite steps never present) */
 #ifdef APPLE_AGX_GPUVA_WINSYS
     AdmissionUmdGpuCompletionDrain(&owner->Runtime, &owner->CompletionCursor);
 #endif
@@ -3838,13 +3840,17 @@ static void owner_fold_receipt(AGX_D3D12_OWNER *owner) {
 }
 /* ONE-LAUNCH (APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1, default off): one measure-d3d12-stream-one-launch line per
  * present, the counters since the previous one {tables opened, draws appended to an open table, counted draws
- * on the GPU stream path, switch state}. Printed with the switch off as well (0, 0, draws, 0). */
-static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner) {
+ * on the GPU stream path, switch state}. Printed with the switch off as well (0, 0, draws, 0). At owner destroy
+ * the tail since the last present is printed as measure-d3d12-stream-one-launch-end, same words, only when a
+ * counter is nonzero: a run that never presents (the probe suite's fresh devices) still reports its own counts. */
+static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end) {
   unsigned counts[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
   if (!AgxWin32AsahiOneLaunchCounters(owner->Context, counts)) return;
+  if (at_end && !counts[0] && !counts[1] && !counts[2]) return;
   UINT values[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
   for (unsigned i = 0; i < AGX_WIN32_ONE_LAUNCH_WORDS; ++i) values[i] = counts[i];
-  AdmissionUmdDiagnostic("measure-d3d12-stream-one-launch", S_OK, values, AGX_WIN32_ONE_LAUNCH_WORDS);
+  AdmissionUmdDiagnostic(at_end ? "measure-d3d12-stream-one-launch-end" : "measure-d3d12-stream-one-launch", S_OK, values,
+                         AGX_WIN32_ONE_LAUNCH_WORDS);
 }
 extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
   OwnerLock lock(owner);
@@ -3871,7 +3877,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
 #endif
   InterlockedIncrement(&owner_presents);
   owner_fold_receipt(owner);
-  owner_one_launch_receipt(owner);
+  owner_one_launch_receipt(owner, false);
   HRESULT hr = AgxWin32AsahiContextFlushForPresent(owner->Context) ? S_OK : owner_failure(owner, E_FAIL);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (SUCCEEDED(hr) && record->RenderBuffer.Transport.Token &&

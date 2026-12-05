@@ -56,7 +56,10 @@ static struct { unsigned x; } cl_global_id;
 #undef NDEBUG
 #include <assert.h>
 
-enum { DRAWS = 5, GUARD = 64 };
+/* CHECK: the harness's checks; assert() is compiled out by -DNDEBUG, which the build needs only because Mesa's pack
+ * bounds asserts reject the host pointers this harness uses as GPU addresses */
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "CHECK FAILED line %d: %s\n", __LINE__, #x); abort(); } } while (0)
+enum { DRAWS = 9, GUARD = 64 };   /* 9: one more than a table holds (AGX_WIN32_STREAM_MULTI_MAX) */
 struct draw {
    unsigned indexed, limit, counted, uniform, threads, capacity;
    uint32_t value;
@@ -103,6 +106,10 @@ int main(void) {
       {2, 500, 1, 12, 64, 200, 333},           /* bounded grid, GPU count above capacity (clamped, reported) */
       {4, 40, 0, 12, 0, 40, 0},                /* no count buffer: MaxCount records */
       {4, 100, 1, 12, 32, 100, 0},             /* GPU count zero: terminator only */
+      {4, 80, 1, 12, 0, 80, 79},               /* count one below MaxCount */
+      {0, 60, 1, UINT32_MAX, 0, 60, 60},       /* count = MaxCount, not indexed */
+      {2, 120, 1, 12, 32, 120, 17},            /* short count, bounded grid */
+      {4, 50, 1, 12, 0, 50, 3},                /* the ninth draw: a full table cannot take it */
    };
    uint8_t *ref_out[DRAWS], *ref_usc[DRAWS]; uint32_t ref_fb[DRAWS][AGX_WIN32_STREAM_FEEDBACK_WORDS + 1];
    /* reference: one launch per draw, every work-item of that launch's grid (rounded up to groups of 32), reversed */
@@ -114,35 +121,54 @@ int main(void) {
       memcpy(ref_fb[k], d[k].feedback, sizeof(ref_fb[k]));
    }
    /* one launch for all: the table as the emitter builds it, draw by draw */
-   for (unsigned upto = 1; upto <= DRAWS; ++upto) {
+   for (unsigned upto = 1; upto <= AGX_WIN32_STREAM_MULTI_MAX && upto <= DRAWS; ++upto) {
       struct agx_win32_stream_multi m; memset(&m, 0, sizeof(m)); m.grid[1] = m.grid[2] = 1;
       for (unsigned k = 0; k < DRAWS; ++k) fill(&d[k], k);
       for (unsigned k = 0; k < upto; ++k) {
          m.params[m.draws] = (uintptr_t)&d[k].p; m.base[m.draws + 1] = m.base[m.draws] + d[k].items; ++m.draws;
          m.grid[0] = (m.base[m.draws] + 31u) / 32u;
       }
-      assert(m.grid[0] * 32u >= m.base[m.draws] && m.grid[0] * 32u - m.base[m.draws] < 32u);
+      CHECK(m.grid[0] * 32u >= m.base[m.draws] && m.grid[0] * 32u - m.base[m.draws] < 32u);
       /* every work-item the hardware would start, and some beyond, in reverse order */
       for (unsigned i = m.grid[0] * 32u + 96u; i-- > 0;) { cl_global_id.x = i; libagx_win32_indirect_stream_multi(&m); }
       for (unsigned k = 0; k < DRAWS; ++k) {
          if (k < upto) {
-            assert(!memcmp(d[k].out, ref_out[k], d[k].out_bytes));      /* records, terminator, tail, guard */
-            assert(!memcmp(d[k].usc, ref_usc[k], d[k].usc_bytes));
-            assert(!memcmp(d[k].feedback, ref_fb[k], sizeof(ref_fb[k])));
+            CHECK(!memcmp(d[k].out, ref_out[k], d[k].out_bytes));      /* records, terminator, tail, guard */
+            CHECK(!memcmp(d[k].usc, ref_usc[k], d[k].usc_bytes));
+            CHECK(!memcmp(d[k].feedback, ref_fb[k], sizeof(ref_fb[k])));
          } else {                                                       /* a draw not in the table is untouched */
-            for (size_t j = 0; j < d[k].out_bytes; ++j) assert(((uint8_t *)d[k].out)[j] == (uint8_t)(0xc0 + k));
-            for (size_t j = 0; j < d[k].usc_bytes; ++j) assert(d[k].usc[j] == (uint8_t)(0xa0 + k));
-            assert(d[k].feedback[AGX_WIN32_STREAM_FEEDBACK_DISPATCHES] == 0);
+            for (size_t j = 0; j < d[k].out_bytes; ++j) CHECK(((uint8_t *)d[k].out)[j] == (uint8_t)(0xc0 + k));
+            for (size_t j = 0; j < d[k].usc_bytes; ++j) CHECK(d[k].usc[j] == (uint8_t)(0xa0 + k));
+            CHECK(d[k].feedback[AGX_WIN32_STREAM_FEEDBACK_DISPATCHES] == 0);
          }
       }
    }
    /* an empty table and a table that claims more draws than it can hold write nothing / stay inside the table */
    { struct agx_win32_stream_multi m; memset(&m, 0, sizeof(m)); for (unsigned k = 0; k < DRAWS; ++k) fill(&d[k], k);
      for (unsigned i = 0; i < 256; ++i) { cl_global_id.x = i; libagx_win32_indirect_stream_multi(&m); }
-     for (unsigned k = 0; k < DRAWS; ++k) assert(d[k].feedback[AGX_WIN32_STREAM_FEEDBACK_DISPATCHES] == 0 && ((uint8_t *)d[k].out)[0] == (uint8_t)(0xc0 + k));
+     for (unsigned k = 0; k < DRAWS; ++k) CHECK(d[k].feedback[AGX_WIN32_STREAM_FEEDBACK_DISPATCHES] == 0 && ((uint8_t *)d[k].out)[0] == (uint8_t)(0xc0 + k));
      m.draws = 1000; for (unsigned i = 0; i < 256; ++i) { cl_global_id.x = i; libagx_win32_indirect_stream_multi(&m); } }
-   assert(sizeof(struct agx_win32_stream_multi) == 16 + 4 * (AGX_WIN32_STREAM_MULTI_MAX + 1) + 4 + 8 * AGX_WIN32_STREAM_MULTI_MAX);
-   assert(__builtin_offsetof(struct agx_win32_stream_multi, grid) == 0);
+   /* nine counted draws in one pass: the emitter fills one table (eight draws, the append rule refuses the ninth at
+    * AGX_WIN32_STREAM_MULTI_MAX) and opens a second table for the ninth, its own launch; every draw = its own-launch bytes */
+   CHECK(DRAWS == AGX_WIN32_STREAM_MULTI_MAX + 1u);
+   { struct agx_win32_stream_multi t[2]; memset(t, 0, sizeof(t));
+     for (unsigned k = 0; k < DRAWS; ++k) fill(&d[k], k);
+     for (unsigned k = 0; k < DRAWS; ++k) {
+        struct agx_win32_stream_multi *m = &t[k < AGX_WIN32_STREAM_MULTI_MAX ? 0 : 1];
+        m->grid[1] = m->grid[2] = 1;
+        m->params[m->draws] = (uintptr_t)&d[k].p; m->base[m->draws + 1] = m->base[m->draws] + d[k].items; ++m->draws;
+        m->grid[0] = (m->base[m->draws] + 31u) / 32u;
+     }
+     CHECK(t[0].draws == AGX_WIN32_STREAM_MULTI_MAX && t[1].draws == 1u);
+     for (unsigned j = 0; j < 2; ++j)
+        for (unsigned i = t[j].grid[0] * 32u + 96u; i-- > 0;) { cl_global_id.x = i; libagx_win32_indirect_stream_multi(&t[j]); }
+     for (unsigned k = 0; k < DRAWS; ++k) {
+        CHECK(!memcmp(d[k].out, ref_out[k], d[k].out_bytes));
+        CHECK(!memcmp(d[k].usc, ref_usc[k], d[k].usc_bytes));
+        CHECK(!memcmp(d[k].feedback, ref_fb[k], sizeof(ref_fb[k])));
+     } }
+   CHECK(sizeof(struct agx_win32_stream_multi) == 16 + 4 * (AGX_WIN32_STREAM_MULTI_MAX + 1) + 4 + 8 * AGX_WIN32_STREAM_MULTI_MAX);
+   CHECK(__builtin_offsetof(struct agx_win32_stream_multi, grid) == 0);
    puts("ONE_LAUNCH_OK");
    return 0;
 }
@@ -207,8 +233,26 @@ class OneLaunchReceipt(unittest.TestCase):
         self.assertIn('out[AGX_WIN32_ONE_LAUNCH_COUNTS]=agx_win32_stream_one_launch() ? 1u : 0u;', fn)
         self.assertNotIn('fold_enabled', fn)  # printed with the fold and the switch off as well
         owner = OWNER.read_text()
-        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-stream-one-launch", S_OK, values, AGX_WIN32_ONE_LAUNCH_WORDS);', owner)
-        self.assertIn('  owner_fold_receipt(owner);\n  owner_one_launch_receipt(owner);', owner)
+        self.assertIn('AdmissionUmdDiagnostic(at_end ? "measure-d3d12-stream-one-launch-end" : "measure-d3d12-stream-one-launch", S_OK, values,', owner)
+        self.assertIn('  owner_fold_receipt(owner);\n  owner_one_launch_receipt(owner, false);', owner)
+
+    def test_end_receipt_at_owner_destroy(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        A run that never presents (the probe suite's fresh devices) printed no one-launch receipt, so no suite step could
+        show that the append path ran. At owner destroy the counters since the last present are printed as
+        measure-d3d12-stream-one-launch-end: after the final flush and retire (the counts are complete), before the owner
+        closes, and only when a counter is nonzero (a run without stream draws prints nothing extra)."""
+        owner = OWNER.read_text()
+        fn = owner[owner.index('extern "C" HRESULT AgxD3d12OwnerDestroy('):]
+        fn = fn[:fn.index('\n}\n')]
+        call = fn.index('owner_one_launch_receipt(owner, true);')
+        self.assertLess(fn.index('AgxWin32AsahiContextRetire(owner->Context, 5000u)'), call)
+        self.assertLess(call, fn.index('owner->Backend.Closing = 1;'))
+        rec = owner[owner.index('static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end) {'):]
+        rec = rec[:rec.index('\n}\n')]
+        self.assertIn('if (at_end && !counts[0] && !counts[1] && !counts[2]) return;', rec)
+        self.assertEqual(owner.count('owner_one_launch_receipt(owner, '), 2)
 
 
 class OneLaunchKernel(unittest.TestCase):
