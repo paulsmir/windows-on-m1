@@ -9499,3 +9499,22 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Reviewer session (Fable) hit its model limit at ~16:35Z (resets 2026-12-08 13:00 Europe/Paris). Its note is committed up to
   section 87 on claude/gpu-gap-review-345755; open items there: reading EXP3109 with rstage_ours.py, the macOS rerun reader,
   the five-kernel FNV difference is the GPU line's.
+
+## UPDATE 2026-12-05T17:25Z (architect): bench blocked (guest without network); four kits sealed and released
+
+- EXP3108 bridge (chain3109 attempt 2, 16:15Z): pre-gate PASS via fresh6 (end=FULLLOG_GSHUT), guest booted, launcher
+  "ssh-never-up": Windows alive under the HV (HV log advancing, 8 CPUs), no SSH / ping / ARP, v857 at the 50 floor. No reset;
+  guest left running; owner asked for the discriminator (screen, Device Manager, Realtek USB GbE devnode; known cures
+  2026-11-25 uninstall + rescan, 2026-11-27 hub power cycle with the charger out). Fallback at 18:00Z if no owner: gkill-v1.sh
+  (f670a13e...; unclean end of an idle guest, stamp, fresh proxy reboot), then chain3109 attempt 3; if again no network, stop.
+- Released to the bench, verified by the architect: KIT-RSTAGE 9286ed22... (3047, EXP3109), KIT-TRAVMUT 3cf8e84b... (3045),
+  KIT-STALL bc4b59bf... (30.0.3053.0 = AGX-STL-48752b73a-signed a5e0a97d...; device values Wom1PoolAllocProbe / CacheSlabs /
+  CacheHoldMs for one boot, restore proof), KIT-RBDEF 3eda5f25... (promo of 30.0.3051.0, two kill-switch runs, launch gate).
+  Order: RSTAGE -> TRAVMUT -> STALL -> RBDEF. KIT-LAYER (on 3051, unsplit) is written, not sealed: its TA part waits for EXP3109.
+- Stall line: gpu/cand-stall df4d33564 = 48752b73a + five test-fixture fixes (0 driver files); rawar NEW = KF7; MSVC clean.
+  UMD of 3053 is not byte-identical to 3051 (P4a / deferred fence wait code); compiler identity by FNV pins and a hardware armcheck.
+- Five kernels with hardware FNV != host: 6053b829, bdb1944a, 691b3ca8, 5e7db638, 93891b99 - main program equal in size and
+  instruction count, the hashed binary longer by 116..1728 bytes (preamble / read-only data; cause is a hypothesis).
+- Reviewer line is out of model quota until 2026-12-08 unless the owner moves it to another model (asked).
+- Owner answers open: model for the reviewer; option A one-arm confirmation; Defender FallbackOrder in the bench chat;
+  "at the machine" for the macOS capture rerun (folder 44799a5b, pathb15 a71e2511 unchanged).
