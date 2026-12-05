@@ -3,7 +3,8 @@
 The promotion lineage (gpu/promote-range) carries, beyond the accepted 30.0.2481.0: the GP1/GP1b/GP1c instrument
 (receipts only, on by default, Wom1GpuPerfReceipt = 0 stops them), TH1 / HWS3 / CAL1 firmware levers, the BAR1 counts,
 the ACCESS-SET / LAUNCH-KINDS / COPY-RUNS receipts and RESOLVE-RANGE. Exactly one of them changes behaviour by default:
-RESOLVE-RANGE (promoted after EXP2878 IMPROVES). Every other switch must be inert unless its exact value is set, and the
+RESOLVE-RANGE (promoted after EXP2878 IMPROVES) and, since 30.0.3047.0, the lean CDM barrier (EXP3098 KIT-BAR3 KEEP).
+Every other switch must be inert unless its exact value is set, and the
 BAR1 omit mode (EXP2862: GPU hang -> 0x116) must be unreachable. A reader loosened to "any value" or a default flipped
 by a merge would silently change the production package; this pins every reader's exact accepted value in one place.
 """
@@ -28,11 +29,15 @@ class DefaultSwitches(unittest.TestCase):
         self.assertIn('GetEnvironmentVariableA("APPLE_AGX_D3D12_JOB_BARRIERS", value, sizeof(value)) == 1 && value[0] == \'1\' &&', owner)
         self.assertIn("on = v && v[0] == '1' && !v[1];", cdm)  # APPLE_AGX_D3D12_CDM_JOB_RECEIPT
         self.assertIn('AgxD3d12CopyRuns *const runs = job_receipt ? &copy_runs : nullptr;', ddi)
-        # CDM barrier mode: unset / anything = Asahi's full barrier; "3" (BAR1 omit) is closed
+        # CDM barrier mode (promoted in 30.0.3047.0, EXP3098 KEEP): exactly "0" restores Asahi's full barrier,
+        # exactly "2" is the diagnostic mode, everything else is the measured default; "3" (BAR1 omit) is closed
         parse = cdm[cdm.index('agx_win32_lean_cdm_parse(const char *value)'):]
         parse = parse[:parse.index('\n}\n')]
-        self.assertIn("value[0] == '2' ? AGX_WIN32_LEAN_CDM_MEMORY : AGX_WIN32_LEAN_CDM_OFF;", parse)
+        self.assertIn("if (value && value[0] && !value[1]) {\n      if (value[0] == '0')\n"
+                      "         return AGX_WIN32_LEAN_CDM_OFF;\n      if (value[0] == '2')\n"
+                      "         return AGX_WIN32_LEAN_CDM_MEMORY;\n   }\n   return AGX_WIN32_LEAN_CDM_ALL;", parse)
         self.assertNotIn('AGX_WIN32_LEAN_CDM_OMIT', parse)
+        self.assertIn('#define AGX_WIN32_LEAN_CDM_DEFAULT_BITS 0x1560u', cdm)
 
     def test_kmd_switches(self):
         kmd = KMD.read_text()

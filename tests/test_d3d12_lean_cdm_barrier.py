@@ -3,10 +3,18 @@
 mesa/scripts/native-asahi-lean-cdm-barrier.py; APPLE_AGX_D3D12_LEAN_CDM_BARRIER).
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-- With the switch off, the CDM control stream must stay byte-identical to
-  Asahi's (agx_cdm_launch + agx_cdm_barrier after every launch).
-- With it on, only the barrier between two consecutive application dispatches
-  may be lean (0x60000168 on G13G: USC cache invalidate, Unk 5/6/8); a
+- With the kill switch (exactly "0"), the CDM control stream must stay
+  byte-identical to Asahi's (agx_cdm_launch + agx_cdm_barrier after every
+  launch).
+- By default (30.0.3047.0, EXP3098 KIT-BAR3 KEEP: unset, "1" or anything but
+  "0" / "2") the stream is exactly what the EXP3098 b arms ran: every barrier
+  between two consecutive application dispatches is Apple's 0x60001560, so a
+  default flipped back or a different lean word changes the production
+  package and fails here. _BITS (after a buffer-only writer) and _BITS_IMG
+  (after a texture-path writer) both default to 0x1560 and split as Apple's
+  0x160 / 0x1560 rule does when set.
+- Only the barrier between two consecutive application dispatches
+  may be lean; a
   precompiled kernel or compute blit on either side, an image writer before
   (mode 1), a texture reader or indirect grid after (mode 1) and the end of
   the stream all get Asahi's full word 0x600fffff.
@@ -26,7 +34,8 @@ from test_d3d12_owner_allocation_failure import function
 
 WINSYS = ROOT / 'drivers/apple-agx/mesa/winsys'
 SCRIPT = ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-lean-cdm-barrier.py'
-FULL, LEAN = 0x600fffff, 0x60000168
+FULL, LEAN = 0x600fffff, 0x60001560
+BATCH_START = 0x60000168  # rc101's first lean word, Asahi's batch-start barrier on G13G
 # mode 1 on the harness sequence A B C(program 7) D E F G P7 P2 BLIT OTHER H(indirect) I
 MODE1 = [LEAN, FULL, FULL, LEAN, LEAN, LEAN, FULL, FULL, FULL, FULL, FULL, LEAN, FULL]
 
@@ -232,7 +241,7 @@ class LeanCdmBarrier(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def stream(self, value, bits=None, jobs=False):
+    def stream(self, value, bits=None, jobs=False, bits_img=None):
         """The harness's barrier words, receipt and identity for one setting."""
         if not hasattr(self, '_exe'):
             mesa = local_tree('reference', 'mesa')
@@ -260,6 +269,8 @@ class LeanCdmBarrier(unittest.TestCase):
             env['APPLE_AGX_D3D12_LEAN_CDM_BARRIER'] = value
         if bits is not None:
             env['APPLE_AGX_D3D12_LEAN_CDM_BITS'] = bits
+        if bits_img is not None:
+            env['APPLE_AGX_D3D12_LEAN_CDM_BITS_IMG'] = bits_img
         r = subprocess.run([str(self._exe)], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lines = r.stdout.splitlines()
@@ -271,27 +282,41 @@ class LeanCdmBarrier(unittest.TestCase):
         self.last_kinds = tuple(map(int, lines[5].split()[1:]))
         return identical, receipt, words
 
-    def test_default_stream_is_byte_identical(self):
-        """Switch unset, 0 or not exactly 1/2/3: Asahi's stream, byte for byte,
-        and a full barrier after every launch, whatever the bits override."""
-        for value in (None, '0', '', '4', '12', '3 ', '1 ', 'on'):
-            for bits in (None, '0x168'):
-                with self.subTest(value=value, bits=bits):
-                    identical, receipt, words = self.stream(value, bits)
+    def test_kill_switch_is_byte_identical(self):
+        """Exactly "0": Asahi's stream, byte for byte, and a full barrier after
+        every launch, whatever the bits overrides."""
+        for bits in (None, '0x168', '0x160'):
+            for bits_img in (None, '0x160'):
+                with self.subTest(bits=bits, bits_img=bits_img):
+                    identical, receipt, words = self.stream('0', bits, bits_img=bits_img)
                     self.assertTrue(identical)
                     self.assertEqual(words, [FULL] * 13)
                     self.assertEqual(receipt, (0, 0, 0, 13))
                     self.assertEqual(self.last_pattern, 'LB' * 13)
                     self.assertEqual(self.last_jobs, (0,) * 13, 'no job receipt unless asked')
 
+    def test_default_is_the_measured_mode(self):
+        """Unset, "1" or anything but exactly "0" / "2": the EXP3098 b arms'
+        stream (mode 1, every application pair 0x60001560, driver launches and
+        the stream end full) - the same words as the explicit b environment."""
+        b_arms = self.stream('1', '0x1560')
+        self.assertEqual(b_arms[1:], (False, (1, LEAN, 5, 8), MODE1)[1:])
+        for value in (None, '', '1', '3', '4', '12', '3 ', '1 ', '0 ', 'on'):
+            with self.subTest(value=value):
+                self.assertEqual(self.stream(value), b_arms)
+                self.assertEqual(self.last_pattern, 'LB' * 13)
+                self.assertEqual(self.last_jobs, (0,) * 13, 'no job receipt unless asked')
+
     def test_mode3_is_closed(self):
         """BAR1 is closed (EXP2862: mode 3 hung the GPU, TDR -> 0x116): "3" in the
-        environment must read as the full barrier - the stream byte-identical
-        to the unset case, with or without a bits override - so no process
-        environment can reach the omitting mode again."""
-        closed = self.stream('3')
-        self.assertTrue(closed[0], 'mode 3 must give the unprojected stream')
-        self.assertEqual(closed, self.stream(None))
+        environment must read as the default - a barrier word at every
+        position, the stream identical to the unset case, with or without a
+        bits override - so no process environment can reach the omitting mode
+        again."""
+        closed = self.stream('3', jobs=True)
+        self.assertEqual(len(closed[2]), 13, 'a barrier after every launch')
+        self.assertEqual(self.last_jobs[2], 0, 'nothing omitted')
+        self.assertEqual(closed, self.stream(None, jobs=True))
         self.assertEqual(self.stream('3', '0x168'), self.stream(None, '0x168'))
 
     def test_job_receipt(self):
@@ -331,31 +356,51 @@ class LeanCdmBarrier(unittest.TestCase):
         self.assertEqual(receipt, (2, LEAN, 3, 10))
 
     def test_bits_override_bisects_the_lean_word(self):
-        """APPLE_AGX_D3D12_LEAN_CDM_BITS replaces bits 0..19 of the lean word
-        only: 0xfffff gives back Asahi's stream; invalid values keep the
-        default lean word."""
-        identical, receipt, words = self.stream('1', '0xfffff')
+        """APPLE_AGX_D3D12_LEAN_CDM_BITS / _BITS_IMG replace bits 0..19 of the
+        lean word only: both 0xfffff give back Asahi's stream; invalid values
+        keep the default lean word."""
+        identical, receipt, words = self.stream('1', '0xfffff', bits_img='0xfffff')
         self.assertTrue(identical)
         self.assertEqual(receipt, (1, FULL, 5, 8))
-        identical, receipt, words = self.stream('1', '0x16f')
+        identical, receipt, words = self.stream(None, '0xfffff', bits_img='0xfffff')
+        self.assertTrue(identical)
+        identical, receipt, words = self.stream('1', '0x16f', bits_img='0x16f')
         self.assertEqual(words, [0x6000016f if w == LEAN else w for w in MODE1])
         identical, receipt, words = self.stream('2', '367')
         self.assertEqual(words[0], 0x6000016f)
         for bits in ('0x100000', 'zz', '', '0x168 ', '-1'):
             with self.subTest(bits=bits):
-                identical, receipt, words = self.stream('1', bits)
+                identical, receipt, words = self.stream('1', bits, bits_img=bits)
                 self.assertEqual(words, MODE1)
 
+    def test_img_split_follows_the_writer(self):
+        """Apple's split (follow-up arm, not the default): _BITS after a
+        buffer-only writer (A, D, H of the harness), _BITS_IMG after a writer
+        that read a texture (E) or wrote an image (F)."""
+        buffer_pairs, image_pairs = (0, 3, 11), (4, 5)
+        identical, receipt, words = self.stream(None, '0x160')
+        self.assertEqual([words[i] for i in buffer_pairs], [0x60000160] * 3)
+        self.assertEqual([words[i] for i in image_pairs], [LEAN] * 2)
+        self.assertEqual([w for i, w in enumerate(words) if i not in buffer_pairs + image_pairs],
+                         [FULL] * 8)
+        self.assertEqual(receipt, (1, 0x60000160, 5, 8), 'the last lean word written (after I)')
+        identical, receipt, words = self.stream(None, bits_img='0x160')
+        self.assertEqual([words[i] for i in buffer_pairs], [LEAN] * 3)
+        self.assertEqual([words[i] for i in image_pairs], [0x60000160] * 2)
+
     def test_lean_word_is_the_batch_start_barrier(self):
-        """The lean word is the one Asahi already emits at the start of every
-        G13G compute batch (agx_batch_init_state), not a new encoding."""
+        """rc101's lean word was the one Asahi already emits at the start of
+        every G13G compute batch (agx_batch_init_state); the promoted word
+        drops its USC invalidate and adds bits 10 and 12 (Apple's)."""
         init = function(self.state, 'void\nagx_batch_init_state(')
         block = init[init.index('agx_push(out, CDM_BARRIER, cfg) {'):]
         block = block[:block.index('return;')]
         for field in ('cfg.usc_cache_inval = true;', 'cfg.unk_5 = true;', 'cfg.unk_6 = true;',
                       'cfg.unk_8 = true;'):
             self.assertIn(field, block)
-        self.assertEqual(LEAN, (3 << 29) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 8))
+        self.assertEqual(BATCH_START, (3 << 29) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 8))
+        # the promoted word is Apple's: bits 5, 6, 8, 10, 12 and no USC invalidate (bit 3)
+        self.assertEqual(LEAN, (3 << 29) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 12))
 
     def test_projection_placement(self):
         """Only agx_launch's final launch carries the class, which only
