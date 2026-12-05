@@ -3982,3 +3982,135 @@ The bench measured +3.1 s CPU per launch: one compile per visited block whenever
 refused, most of them keeping nothing. I reported only the host figure (1.7 -> 2.3 s over 82 kernels) and did
 not project it to the guest; that was a gap in my hand-over. The GPU line's pre-check is the right fix. Any
 later patch of mine states compile count per kernel as a hand-over item.
+
+## 71. G proven per job, the frame budget in disjoint units, and the gap as a ledger (2026-12-05 10:14Z)
+
+Ordered by the architect. All M from stored UMD logs unless labelled I (inference) or R (from the record, not
+re-read today). Method everywhere: compute jobs in sequence order, each labelled by the last split replay
+before its own UMD submit (submits paired with completions, VA match 1.000 in every log), cut into frame cycles
+at a fixed label; window = the jobsplit3 window (anchor + 10 s, 60 s). Times = firmware exact per job.
+
+### 71.1 G on disjoint jobs (EXP3048, traversal arms toff1b, toff2, ton1, ton2)
+
+With SPLIT_AFTER the cycle has 14 compute jobs: five traversal jobs, each followed by a small untagged job
+(0.008 ms), then five untagged jobs. 3095-3162 cycles per arm, every cycle has that pattern. One launch = one job.
+
+| job | off (2 arms) | m183 (2 arms) | D |
+|---|---|---|---|
+| traversal 1 | 0.0259 0.0261 | 0.0199 0.0197 | 0.0062 |
+| traversal 2 | 0.0874 0.0878 | 0.0714 0.0710 | 0.0164 |
+| traversal 3 | 1.2617 1.2595 | 1.0290 1.0306 | 0.2308 |
+| traversal 4 | 0.3404 0.3413 | 0.2411 0.2406 | 0.1000 |
+| traversal 5 | 0.0008 0.0008 | 0.0008 0.0008 | 0.0000 |
+| nine other jobs together | | | -0.0077 |
+
+G = 0.353 ms per frame in this window (medians), the whole 14-job cycle falls by 0.33 (11.26 / 11.30 ->
+10.94 / 10.96). The recorded 0.3185 is the same five jobs in the kit's window (first present + 10 s); the scene
+differs between the windows (job 3: 1.08 there, 1.26 here). G is real and disjoint: 0.32-0.35 ms per frame,
+20 % of the traversal's own 1.5-1.7 ms. Nothing else in the frame moved.
+
+### 71.2 Cut series on disjoint jobs (EXP3076 boot B, position 3 = traversal job 4)
+
+Same 14-job pattern in all eight arms. Job 4 medians: off 0.3399 / 0.3411, ours relocated 0.3422, m183 0.2403;
+cut 1 ours 0.0715 / Apple 0.0377; cut 2 ours 0.1306 / Apple 0.0619. Differences: 0.034 after region 1, 0.069
+after region 2, 0.100 for the whole kernel: 0.034 / 0.035 / 0.031 per region. The recorded 0.0296 / 0.0612 /
+0.0902 are the same in the kit's window. "Equal thirds" stands. The other traversal jobs are unchanged in every
+arm (the cut arms shorten one later untagged job by 0.15, as a truncated kernel must).
+
+### 71.3 Where the frame goes (EXP3104, means per frame cycle)
+
+Standing-type arms p1 / p2 (package 3050 without split tags; 3436 / 3433 cycles):
+
+| part | ms per frame | share |
+|---|---|---|
+| frame interval | 17.45 / 17.47 | |
+| compute, 4 jobs (firmware exact) | 10.77 / 10.77 | 62 % |
+| render, 4 jobs (span, includes kick) | 6.27 / 6.28 | 36 % |
+| neither | 0.42 / 0.43 | 2.4 % |
+
+The GPU works serially through eight jobs and is busy 97.6 % of the frame. There is no slack to remove outside
+the jobs; the frame is the sum of the jobs.
+
+The same frame in the split arms off1-off3 (12 compute jobs, 3203-3212 cycles; means, the three arms agree to
+0.004):
+
+| compute job | ms | kernels known to be in it |
+|---|---|---|
+| U4 (before the first traversal launch) | 2.650 | by order: frame start .. ff3ed609 .. (I) |
+| traversal 1-4 | 0.026 + 0.083 + 1.143 + 0.323 = 1.574 | one traversal launch each (M, 71.1) |
+| traversal 5 + tail | 0.315 | the fifth launch is 0.0008 alone (71.1); the rest is the tail up to k48, which holds 9f0d0b9d (I, by dispatch order; the segment has one submit) |
+| k48 | 0.670 | k48 alone |
+| k49 | 0.252 | k49 alone |
+| de951f8f own job | 0.371 | de951f8f and what follows to the next flush |
+| U1 | 2.364 | unknown |
+| U2 | 2.025 | unknown; holds what the per-block switch sped up |
+| U3 | 0.695 | unknown |
+| sum | 10.916 | |
+
+In p1 / p2 these are four jobs: 5.68 (= U4, traversal, tail, k48, k49, de951f8f), 2.36 (U1), 2.03 (U2), 0.70
+(U3). The split costs 0.14 ms of compute and 1.08 ms of "neither" for eight more jobs (interval 18.68-18.73):
+0.135 ms outside the GPU per extra job boundary.
+
+Medians are not usable for this table: job times follow the scene (k48 p10 0.065 / p90 1.02; U1 0.49 / 4.23).
+
+C4 and 9726b186 come after de951f8f in dispatch order and before the next frame's traversal, so they are in
+U1, U2 or U3 (or the de951f8f job); which one is NOT PROVEN. The submit receipts carry no dispatch list. Proof
+needs one arm on 3050 with bdb1944a (and 9726b186) added to APPLE_AGX_D3D12_SPLIT_TAGS - an environment word,
+no build - so each becomes its own job; or a launch dump (LAUNCH_DUMP=bdb1944a) whose time falls between two
+submits.
+
+### 71.4 EXP3104 per job, means over all cycles, and the price per run
+
+| job | off | rb | difference | off spread |
+|---|---|---|---|---|
+| U2 | 2.0250 | 1.9909 | -0.0342 | 0.0020 |
+| traversal 1-4 | 1.5743 | 1.5441 | -0.0303 | 0.0015 |
+| traversal 5 + tail (9f0d0b9d) | 0.3153 | 0.3149 | -0.0004 | 0.0005 |
+| U1 | 2.3635 | 2.3635 | 0.0000 | 0.0029 |
+| U3 | 0.6949 | 0.6974 | +0.0025 | 0.0042 |
+| U4, k48, k49, de951f8f | | | 0.0000 to +0.0002 | |
+| all twelve | 10.916 | 10.854 | -0.062 | |
+
+Static runs removed against the time gained, per kernel:
+
+| kernel | runs removed | gain, ms per frame | ms per run |
+|---|---|---|---|
+| k48 (C-ROW kit, R) | 27 | 0.107 | 0.0040 |
+| traversal | 19 | 0.030 | 0.0016 |
+| U2: C4 (36) and / or 9726b186 (10) | 36-46 | 0.034 | 0.0007-0.0009 |
+| 9f0d0b9d | 28 | 0.0004 | 0.0000 |
+
+The price differs per kernel by more than a factor of five and is zero for one. A static run count does not
+price anything. What is missing is how often each load site executes and for how many live threads; no receipt
+gives that today.
+
+### 71.5 The gap to macOS as a ledger
+
+Units (I): score taken as proportional to frame rate. 9041 against 10113, and 8978 against 10140, put the macOS
+frame at 15.6 / 15.5 ms against our 17.46: the gap is **1.85-2.0 ms per frame**. The earlier "1.2 ms" applied
+the 11 % to the compute part only; render is 36 % of the frame and has never been compared with macOS.
+
+| class | item | ms per frame | basis |
+|---|---|---|---|
+| measured, removable, not yet standing | C-ROW per block | 0.06-0.07 | EXP3104 KEEP (M) |
+| located, mechanism not owned | traversal: Apple's kernel code on our stack | 0.29-0.32 | G 0.32-0.35 old base less the 0.03 taken (M / I) |
+| located, mechanism not owned | k48 remainder after C-ROW | about 0.1 | transplant gap 0.19-0.21 less 0.107 (R) |
+| located, mechanism not owned | k49 | at most 0.16 | transplant gap parameter 0.157 (R); C-ROW's share not re-read |
+| parked, priced | class B 0.02; C4 further runs (55 -> 28) about 0.02 at U2's price; KIT-VEC DROP | 0.04 | 70.4, 71.4 |
+| pending verdict | hint bits (KIT-HINT3), a share of the traversal line above, not additional | | |
+| unexplained, not located | everything else | **1.2-1.5** | 1.85-2.0 less the lines above |
+
+The unexplained part is two thirds to three quarters of the gap. It has no location: 7.7 ms of compute (U1,
+U2, U3, U4) and 6.3 ms of render have no macOS reference at job or pass level. If the gap were spread evenly it
+would put 0.7 ms in render and 0.85 ms in those four compute jobs. The traversal (1.57 ms, 9 % of the frame) is
+the largest piece with a proven Apple-side number, not the largest piece of the frame. The planet fragment
+shader's run count (162 against 61) has no price at all: no fragment kernel has been measured with fewer runs.
+
+What would shrink the unknown, in order of information per bench hour (proposals, not requests):
+1. Split tags on bdb1944a and 9726b186 in one off arm of 3050: which job each owns and what it costs.
+2. A macOS-side per-pass GPU time for the same frame (compute encoders and render passes separately). Without
+   it no further "ours against Apple" statement can be made outside k48, k49 and the traversal.
+3. A transplant of Apple's C4 (m164) as was done for the traversal: C4 is the largest kernel by instructions.
+
+NOT PROVEN: kernels of U1-U4; that score is proportional to frame rate; the k48 / k49 remainders (from the
+record); today's G (old base 3022 / 3027; KIT-HINT's aF arm re-measures it).
