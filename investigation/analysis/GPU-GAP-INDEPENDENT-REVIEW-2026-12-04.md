@@ -4381,3 +4381,141 @@ above would re-measure it.
 
 NOT PROVEN in this section: every H above; texture binding of our planet shader; sampler handling in m245;
 Apple's vertex-side varying order; what attachment slot 1 is; the Metal port's load / store actions.
+
+## 75. Planet shader: what the static excess is, by class (2026-12-05, during EXP3105, file reads only)
+
+Ordered by the architect: classify our excess of texture samples (79 against 52), reciprocals (199 against 78) and
+sine pairs (64 against 24) as (a) duplicates of one operation on the same operands, (b) values recomputed per
+iteration, (c) different source. Written without the shell from sections 25-27 and 30-31 of this note, which I
+re-read; those sections already hold most of the answer. The part that needs a script over our NIR is listed at
+the end and is NOT DONE.
+
+### 75.1 The main class is none of the three: the same code instantiated more often
+
+Source-level counts from the Metal library's own code for this shader (M, section 26): 4 + 4 sine / cosine
+calls in one helper, 30 texture samples, 62 divides, 30 reciprocal square roots.
+
+| | source (Metal library) | Apple compiled | ours compiled | ours / Apple |
+|---|---|---|---|---|
+| sine evaluations | 8 | 24 | 64 | 8 : 3 |
+| texture samples | 30 | 52 | 79 | 1.52 |
+| reciprocals | 62 divides | 78 | 198-199 | 2.5 |
+| innermost loops | | 12 | 32 | 8 : 3 |
+
+- A "sine pair" in the listings is the two steps of ONE sine evaluation, not a sine and a cosine. So 64 is the
+  helper's 8 evaluations instantiated 8 times, and 24 is the same helper 3 times. Neither side shares work
+  between the sine and the cosine of one angle.
+- Both compilers duplicate the source (Apple 3 times, ours 8 times). The factor 8 : 3 appears in the innermost
+  loops (32 : 12) and again in the C4 kernel (16 : 6 loops, 32 : 12 sines), a different shader with the same
+  helper. That is one decision made differently on the same structure: a middle loop with a constant trip count
+  is fully unrolled before our backend sees it (by the HLSL compiler or the translation, 26 addendum) and kept
+  as a loop by Apple.
+- Unrolled copies run once each where the loop ran its trips. They cost code size, not executed work. The line's
+  re-rolled count for C4 says so directly: 1.8 times the static instructions, 1.06-1.07 times the executed ones.
+- So for sines and for the samples inside the shadow loops the answer is: not (a), not (b), not (c). No pass
+  "should have removed" them; they are executed the same number of times on both sides (I for the planet
+  shader: its ray-march trip counts depend on data and nobody has executed counts; M-by-method for C4).
+- Class (c), different source: no evidence for it. The static source counts above come from Apple's side only;
+  the HLSL side was never read (no DXIL disassembler on the host). The 8 : 3 regularity in two shaders argues
+  against a source difference (I).
+
+### 75.2 Class (b) exists, is already measured statically, and is the LAYER-LICM item
+
+- 6.1 loop-invariant instructions per innermost body on our side against 2.1 on Apple's (M, section 30):
+  per body one round-to-even, one float-to-integer conversion, two selects (the clamp of the array layer at 0
+  and at the layer count) and about two copies; plus fixed factors of the sample radius multiplied again in
+  every iteration.
+- Example 1: the array layer of the shadow sample. The coordinate does not change inside the loop; ours rounds,
+  clamps and converts it in every iteration (5 instructions), Apple converts once per iteration with one.
+- Example 2: the sample radius. Ours multiplies by the loop value, by 2.0 and by two values fixed in the loop,
+  one after the other; Apple has the fixed factors combined (5 against 3).
+- Example 3: the 16-bit copy of the clamped layer made for the sample instruction, once per iteration.
+- Pass that should remove it: loop-invariant code motion. Why it does not: neither Asahi's pipeline nor ours
+  runs one (R, section 17.2); the texture lowering and our Direct3D layer-clamp pass emit the chain beside each
+  sample, inside the loop. Example 2 needs float products regrouped, which NIR does not do and which is legal
+  only where the source permits it.
+- Size: without the invariant instructions our body is Apple's size (45.7 -> 39.6 against 40.8). Per iteration
+  that is the whole 15 % excess. LAYER-LICM v2 takes about half of it within the register limit (body 42.8).
+- These counts touch none of the three operations asked about: the invariant chain holds no sample, no sine and
+  no reciprocal.
+
+### 75.3 Class (a): one concrete candidate for the reciprocals, not counted yet
+
+- Reciprocals are the one operation whose excess is not explained by 75.1: ours has 3.2 times the source's
+  divides, Apple 1.26 times, and the ratio between us (2.5) is not 8 : 3 applied to the looped part only as far
+  as I can tell from static counts.
+- H1: a vector divided by a scalar reaches our backend as one divide per component after the DXIL translation's
+  scalarisation, and the divide is turned into "multiply by reciprocal" late, after the last common-subexpression
+  pass. Each component then carries its own reciprocal of the same divisor: three where one would do. The pass
+  that would remove it is common-subexpression elimination, and it cannot see the duplicates because they do
+  not exist yet when it runs. NOT VERIFIED: neither the order of the lowering and the last CSE in our pipeline
+  nor the listing was read for this.
+- H2: perspective division repeated per use of an interpolated value (22 interpolated reads on our side against
+  1 projected read on Apple's).
+- The same script answers the samples: are there two samples of one texture at one coordinate on one path.
+
+### 75.4 What the shell must add (at GAP OPEN; inputs are on disk)
+
+1. On our listing: for reciprocals, group by source register and reaching definition within a block and
+   count groups larger than one (class a); for samples the same with texture, sampler and coordinate.
+2. On our NIR before the backend (the offline dump of this shader holds it): count identical expressions on
+   identical operands per dominating path for divide, reciprocal, texture and sine; read where the divide
+   lowering sits relative to the last CSE.
+3. Per loop: which reciprocals and samples have loop-invariant operands (class b beyond 75.2).
+4. Report per operation: instances explained by the 8 : 3 instantiation, by (a), by (b), unexplained.
+
+### 75.5 C4 in one paragraph
+
+The same pattern, and the same conclusion (M / R, section 31): ours 16 sine loops against Apple's 6 (8 : 3), 32
+sine evaluations against 12, static instructions 1.8 times Apple's but executed 1.06-1.07 times; 4.9
+loop-invariant instructions per inner body against 1.0 (the same layer round and clamp), inner body 48.0 against
+43.6 and 43.1 without the invariants. So C4's proportional excess is class (b), the LAYER-LICM item, not
+duplicated source. C4's constant part is the folded expansion kernels of R5 (63.1).
+
+### 75.6 Answer to "is there a front-end or middle-end lever larger than LICM"
+
+Not shown by anything on disk. The large static differences are instantiation count, which does not execute
+more. The executed difference found so far is the loop-invariant chain (class b) and the register traffic in
+the outer loops (allocator, no size). The open candidate that could add to it is 75.3 H1 for reciprocals; its
+ceiling is small unless the duplicated reciprocals sit inside the ray-march bodies, which the script decides.
+
+## 76. Fragment-stage hook for our own offline-modified compile: plan only (2026-12-05, file reads only)
+
+Purpose: run a variant of OUR compile of a fragment shader on hardware without a package build per idea, as the
+compute blobs did for the traversal. Not built; the architect builds nothing until section 75's script says what
+to modify.
+
+What the existing hook does (R, `agx_win32_shader_replace.h`, diagnostic build only): after our compile of the
+shader named by hash, swap the code bytes of the compiled part for a blob; copy from the blob header the
+preamble and main offsets, register counts and push count; set read-only data size, scratch sizes and the
+texture- and sampler-state counts to zero.
+
+What a fragment part of our own compile needs beyond that:
+
+| item | why | carried how |
+|---|---|---|
+| stage in the lookup | the named hash must match a fragment shader of a draw, not a compute kernel | the lookup already receives the stage; the name gets a stage letter |
+| texture- and sampler-state counts | the swap zeroes them; a fragment shader that samples through state slots would lose its slots | blob header carries both counts; the swap copies them instead of zeroing. If our fragment compile is bindless they are zero anyway (NOT READ which it is) |
+| read-only data | our compile may keep constants beside the code; the swap drops them | the blob is the whole part as our compiler laid it out (code and constants), with its size in the header |
+| scratch (spill) size | a variant with hoisted spills needs stack space; the swap sets it to zero | header field, copied |
+| linked pieces | a fragment shader runs with a prolog and an epilog chosen by a key (output formats, sample mask) | unchanged: the variant comes from the same fixture path with the same key, so the main part keeps its interface. The fixture must be in production shape for fragment shaders (my two-line lift exists as a local patch, one instruction off the guest receipt: section 33) |
+| varyings and uniforms | fixed by our own linker and push ranges | unchanged, because it is our compile of the same input; the loader REFUSES a blob whose push count, varying layout word or register counts exceed what our compile of that hash produced |
+
+Fail-closed rules: wrong magic, version, stage, sizes or a failed refusal check keeps our compile and writes a
+receipt with the reason; a successful swap writes the code size and a hash of the code, as today.
+
+Gate before any timing arm, in the kit:
+1. Fixture identity: the blob's unmodified twin ("ours as built by the fixture") must reproduce the guest
+   compile's size and hash receipt for that shader. Until it does, nothing is timed. This closes the
+   one-instruction gap of section 33 first.
+2. Image compare: one fixed frame (GravityMark's image output at a fixed benchmark time) with the blob against
+   the off arm. Register-only and code-motion variants: bit-exact expected. Variants that reorder float
+   arithmetic: a registered tolerance, as the traversal gate does for its float words.
+3. The usual: no reset, no device removal, correctness suite rows for array textures.
+
+Reading: R5's pixel stage (the job's end minus its geometry end) per frame, off against blob, alternating arms,
+the frame rule for KEEP. The unmodified twin as an arm of its own shows what the hook itself costs (expected
+nothing).
+
+Cost estimate (I): header and swap changes are small; the fixture's production shape for fragment shaders and
+its identity with the guest compile is the real work.

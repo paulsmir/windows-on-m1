@@ -158,5 +158,45 @@ nothing on our side to be compared with.
 - The command-buffer number that corresponds to benchmark second 40 for the call list (the script logs three
   command buffers from number 3000; the dispatch type and call count of every encoder are logged for the whole run).
 - `rstage.command` end to end: only its syntax was checked on the host.
-- The reader that turns `T1-stage.csv` into the per-pass table is not written; it is written against the first
-  real file.
+- The reader (`investigation/analysis/patches/rstage_read.py`) was written during a bench stop and has not been
+  run yet, not even on the host test files. Its first run is on the host files at the next gap.
+
+## 9. Reading the session, and when it is INVALID
+
+One command reads the whole output folder: `python3 rstage_read.py <out folder>`. It prints, in this order:
+
+| lines | content |
+|---|---|
+| SCORES | the five scores F1, S1, T1, L1, F2 |
+| STAGE_HEADER, STAGE_TICKS | whether stage sampling was on; the fitted tick length (no unit is assumed) and the fit residual |
+| STAGE_SIGNATURES, STAGE_WINDOW | the encoder patterns found; frames and period in benchmark seconds 14-84 |
+| RENDER, one per render encoder (R1, R3, R5a, R5b, R7) | wait (geometry start minus the end of the encoder before it; negative = started while that one ran), geometry, gap, pixel, whole; share of frames that started early; mean overlap; pixel start minus the previous encoder's end. Means in ms per frame |
+| GROUP, one per C0 .. R7 | own time by the split capture's rule and the group's span; then their sum against the period |
+| DISPATCH_TYPE | per compute encoder, serial or concurrent |
+| CALLS_ENCODERS | per encoder index: kind, dispatch type, calls per frame over the whole run |
+| CALLS_FRAME | for one command buffer logged in full: per render encoder every attachment with size, format, sample count, load and store action, resolve target; per encoder the call kinds with counts and its first and last call |
+| CALLS_STABLE | whether the command buffers logged in full agree |
+| SESSION | VALID, or INVALID with every reason |
+
+What each open question reads from: R5's two application encoders are rows R5a and R5b plus their two pass
+descriptions; "what attachment slot 1 is" is the second colour attachment in R5a's or R5b's pass description
+(format, load and store action); the load / store question of section 7 of the review's render notes is the
+pass descriptions of R5 and R7; overlap with the preceding compute is the wait and early columns.
+
+The session is INVALID, for the stage table or as a whole, if any of these holds (the bench can judge from the
+session's own log and the SESSION line without the author):
+- the first line of `T1-stage.csv` says stage sampling off, or the file has no encoder rows: no stage numbers
+  exist; S1 and L1 can still be used if their own checks pass;
+- a run under a tool has no score or exits at once: library insertion was refused;
+- F1 and F2 differ by more than 0.5 %: the machine drifted during the session (thermal or background work);
+- S1 is more than 2 % below F1, or T1 or L1 more than 3 % below F1: the tool changed the run too much to read
+  absolute times (the split tool cost 0.4 % on 2026-11-05);
+- `pmset -g therm` before any run shows a CPU speed limit below 100, or the session log shows a thermal warning;
+- the machine was on battery or in Low Power Mode (first lines of the session's environment file);
+- fewer than 100 frames with the expected encoder pattern fall in benchmark seconds 14-84 (the pattern changed:
+  a different GravityMark build or arguments);
+- the fitted tick residual is above 50 microseconds at the median (the stage samples do not sit on the command
+  buffer's own start and end);
+- the OS build is not the one of the 2026-11-05 capture: not invalid, but then S1 is a new reference and must
+  not be mixed with the old table.
+An INVALID stage table does not void the call list, and the other way round; each is judged by its own lines.
