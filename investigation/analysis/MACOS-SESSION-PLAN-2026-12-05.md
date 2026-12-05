@@ -1,6 +1,6 @@
 # macOS session plan: place the GravityMark gap on a pass and on a stage (2026-12-05)
 
-Author: gpu-gap-review. Status: plan only. Nothing here was run. Labels: M measured, R from the record, I inference.
+Author: gpu-gap-review. Status: tools written and host-tested; the session itself has not been run. Labels: M measured, R from the record, I inference.
 
 ## 1. What is already known, and what the session must add
 
@@ -22,29 +22,44 @@ capture cannot give:
 Not in scope: Apple's GPU counters by Instruments (prepared separately in `.local/experiments/MACOS-next`, needs
 Xcode on the J313), the shared-cache copy (a file copy, can ride along, section 6).
 
-## 2. Tools: what exists, what must be prepared before the session
+## 2. Tools: written and host-tested (2026-12-05 10:25Z)
 
-Everything runs as the logged-in user, no sudo, no installs, started with `open <file>.command` from Finder or
-SSH (R: GUI apps started from a plain SSH shell die). Output goes to a folder under the user's `gmdiag`
-directory and is copied to `.local/experiments/` afterwards. The pattern is the one of EXP2831.
+Everything runs as the logged-in user, no sudo, no installs, started with `open rstage.command` from Finder or
+SSH (R: GUI apps started from a plain SSH shell die). The session folder is `.local/experiments/MACOS-next-pass`
+(untracked; its SHA256SUMS lists every file). It is copied to the user's `gmdiag` directory on the J313; output
+goes to a dated folder beside the script and is copied back to `.local/experiments/` afterwards.
 
-| Tool | State | Needs |
+| Tool | What it records (behaviour) | State |
 |---|---|---|
-| GravityMark 1.89 app | on the J313 (R, EXP2831) | run from its own `Contents/MacOS` directory |
-| `mtlsplit.m` (every encoder in its own command buffer; start and end of GPU execution per encoder) | exists, used on 2026-11-05 | clang (Command Line Tools) on the J313, or a dylib built on the host |
-| `mtltime.m` (one command buffer per frame as the app made it; start and end per command buffer, and per encoder from timestamp samples at stage boundaries) | exists | same |
-| `gpu_pstates.m`, `hid_temps.m` (performance-state residency and temperatures, no sudo) | exist, used in EXP2831 | same |
-| stage split for render encoders | NOT WRITTEN | `mtltime.m` today records "geometry start .. pixel end" as one interval. Q2 needs four samples per render encoder (geometry start, geometry end, pixel start, pixel end). A small change to the same file. |
-| dispatch type and call list | NOT WRITTEN | a logging variant of `mtlsplit.m`: the hook already receives the dispatch type; the call list needs one line per draw / dispatch / copy call for a bounded number of frames |
-| `xctrace` (Metal System Trace) | only if Xcode is on the J313: unknown | preflight `xcrun --find xctrace`; never install in the session |
+| `mtlsplit` | every encoder in its own command buffer; start and end of GPU execution per encoder | as used on 2026-11-05, rebuilt |
+| `mtlstage` (new) | the app's own command buffers untouched; per render encoder four GPU timestamps (geometry start, geometry end, pixel start, pixel end), per compute encoder two (start, end) and its dispatch type; per command buffer start and end | host test PASS |
+| `mtllog` (new) | per encoder: kind, dispatch type, number of calls; for a chosen window of command buffers also the pass description (each attachment's size, format, sample count, load and store action, resolve target present or not, tile size) and one line per draw, dispatch and copy call with its counts | host test PASS |
+| `gpu_pstates`, `hid_temps` | performance-state residency and temperatures | as used in EXP2831 |
+| `probe` | counter sets and supported sampling points of the device | host test PASS |
+| `rstage.command` | the whole session, ends by itself | syntax checked; not run end to end (needs GravityMark) |
 
-The two NOT WRITTEN items are host work before the session (build with clang on the host for arm64, minimum
-macOS 11; test against any Metal program on the host). I have not started them. Without them the session still
-answers Q1 and Q3; Q2 falls back to `xctrace` if Xcode is present, else stays open.
+Host tests (M, host Mac with an M4-class GPU, macOS 27; test program `mtltest`: 300 frames of compute, two render
+passes, a copy, compute):
+- `mtlstage`: 1200 encoder rows for 300 command buffers, no unresolved sample, no sample out of order; the
+  encoders' span is 0.97 of the command buffer's own span; a render encoder reads geometry 14 us, gap 0.1 us,
+  pixel 803 us; overlap is visible (the second pass's geometry stage runs before the first pass's pixel stage).
+- `mtllog`: the test frame reads back exactly as written (clear / store, then load / store and load / discard;
+  an instanced draw, an indirect draw, a whole-texture copy, a grouped and a per-thread dispatch; dispatch types
+  concurrent and serial).
+- `mtlsplit`: rows as in the 2026-11-05 capture.
 
-Assumption to verify in preflight (I): the Metal timestamp counter set supports stage-boundary sampling on the
-M1 (R: on an M4 it is the only set and samples at stage boundaries; the M1 was "expected the same or less").
-`mtlcounters` from `MACOS-next` prints it; the run records the answer first.
+Found while testing (M): a device hands out at most 32 timestamp sample buffers; the 33rd request fails. The
+timing tool of 2026-11-05 asked for 64, failed, and silently fell back to command-buffer times only: its file's
+first line says stage sampling off and it holds no encoder rows. So no stage-level number from macOS has ever
+existed. `mtlstage` uses 16 buffers.
+
+Not hooked by `mtllog` (their encoders are still counted): buffer-to-texture and texture-to-buffer copies, fills,
+synchronise calls, state-setting calls other than the pipeline. Pipelines are named only if the app labels them.
+
+Still to verify on the J313 itself, by the script's first lines: that stage-boundary sampling is offered by the
+M1 on its OS build (`probe`; the host says yes for its own GPU), that library insertion still works for
+GravityMark, and whether a compiler is present (the script builds there if so, else uses the shipped arm64
+libraries built on the host for macOS 11 or later).
 
 ## 3. Runs (one boot, about 45 minutes)
 
@@ -134,7 +149,10 @@ nothing on our side to be compared with.
 
 ## 8. Not verified
 
-- Whether Xcode or the Command Line Tools are on the J313 today.
-- Whether stage-boundary sampling works on the M1 for render encoders.
-- Whether library insertion still works for GravityMark on the current OS build (it did on 2026-11-05).
-- The two tool changes of section 2 are not written.
+- Stage-boundary sampling on the M1 under its OS build (first lines of the session output decide).
+- Library insertion for GravityMark on the current OS build (it worked on 2026-11-05).
+- The command-buffer number that corresponds to benchmark second 40 for the call list (the script logs three
+  command buffers from number 3000; the dispatch type and call count of every encoder are logged for the whole run).
+- `rstage.command` end to end: only its syntax was checked on the host.
+- The reader that turns `T1-stage.csv` into the per-pass table is not written; it is written against the first
+  real file.
