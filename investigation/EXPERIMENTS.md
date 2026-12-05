@@ -96968,3 +96968,168 @@ After the boot (chain3103, genbridge.py --mmpc --fresh5 from chain-bridge-templa
 Gates: STANDING.json names 23e826a5+170a91b4 (accepted 30.0.3047.0); lastknown_fresh3 PASS vs EXP3101-lev-l1proof before the boot; diskgate2.
 Standing items: Wi-Fi not up (no profile; owner action pending). Power: host-Mac port + hub charging input. Recovery: ordered end / recover.sh on the standing pair; 3042 record + .pre-pkg3047 backups = package recovery. Evidence .local/experiments/EXP3102-std/.
 - Launcher launch-kbd3102.sh sha256 fed78800aafce545 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c7f4b4de9.
+
+EXP3103 HARDWARE BEFORE 2026-12-05T07:06:46Z:
+KIT-HINT-c9dad8363 BEFORE (from KIT-VEC-c27577ede + from KIT-TRAVCUT2-d0b73d0a1 step 7; architect GO 2026-12-04 after the reviewer's section 56: the register-cache
+hint bits as a compiler-wide cause of the traversal gap). One boot. Candidate 30.0.3045.0 = AGX-HINT-c9dad8363-signed (gpu/hint-replace
+c9dad83634e1f59295302400a9b4be6d9f5f279d = STANDING 3042 source 63c93bcff + the K48 transplant hook, gates and POS knob ported from
+c7a019f2b..d0b73d0a1, all under APPLE_AGX_D3D12_SHADER_REPLACE_BUILD; diag classes k48-replace + replace-pos, every other ABSENT),
+staged over the STANDING 30.0.3047.0 (BASE-3047-bench, sheet sha256
+682d791d0b302ea6a01119d100272d127023dc06842fe2febac4a01fca21bb13; EXP3100 PROMOTE_KEEP, EXP3101 proof PASS), rolled back to it. Seal conditions of the package (architect): the ported host
+tests and the full suite pass on c9dad8363; agx_diag_absent k48-replace + replace-pos PRESENT, the rest ABSENT; a standing-recipe
+build of c9dad8363 (version 30.0.3042.0) is byte-identical in its UMDs / KMD / OpenGL to the 3042 package (or, if the build is not
+bit-reproducible, code-section identical, reported as such).
+
+  Candidate as fetched: AGX-HINT-c9dad8363-signed, SHA256SUMS sha256 ce414e99ea48bfe34e0da5533f2d2b3cee4aa9ff3ddf7e2c8c2208028c414362;
+  kmd-build-receipt RECEIPT_MATCH 8/8 (SourceCommit c9dad83634e1f59295302400a9b4be6d9f5f279d, PackageBuild 3045, x86 UMD X86B613),
+  STACK_FRAMES PASS x4, DriverVer 30.0.3045.0; agx_diag_absent.py of c9dad8363 --expect k48-replace --expect replace-pos: DIAG_CHECK
+  PASS (k48-replace and replace-pos PRESENT, every other class ABSENT; the standing 3047 FAILs this check: selftest).
+
+ATOMIC CONTRACT: none -- separate replace arms against shared off arms; every arm runs the same package and differs from the off arms
+  only in the APPLE_AGX_D3D12_SHADER_REPLACE line (97ae4b027aa43c6c:<blob>; the replace runs at every traversal launch, no POS word); the blobs differ from m183 only in
+  operand hint bits (m183-ND: every discard bit cleared; m183-NCD: discard and cache bits cleared), header byte for byte, code
+  length unchanged, the reviewer's bit map and diff report in .local/gap-review-hints (BLOBS below); MT-CF1 = the earlier control-flow mutation blob.
+
+HYPOTHESIS (H-HINT, labelled): the 0.3185 ms by which Apple's m183 beat our traversal compile on the replace path (old base) is owned
+  by the register-cache hint bits: m183 sets "discard" on almost every last use in the loop, while Asahi's agx_opt_register_cache
+  never sets discard in a divergent block (agx_opt_register_cache.c: "Handling divergent blocks would require physical CFG
+  awareness. Just bail for now") and the traversal body is entirely divergent (500 loop lines: cache marks, no discard marks).
+
+WHY THIS HYPOTHESIS:
+1. Static counts no longer explain the gap: ours has fewer instructions per iteration (561 vs 602), no more registers, the same
+   group loads; rounds / waits are priced at ~0.02-0.03 ms (C-ORDER, K48SW).
+2. The cut series concluded "a per-instruction cost that is the same in every region" - the shape of a per-operand hint, invisible
+   to every count and carried unchanged by every "our form into Apple's code" mutation.
+3. No arm has ever varied the hint bits (record grep 2026-12-04: no switch, no stripped blob, no RC item; the pass is unmodified in
+   our pinned compiler, 9aa1215f, called after RA at agx_compile.c:3457).
+
+BLOBS (sha256; loader receipt = (code size, FNV-1a over the code), as measure-d3d12-shader-replace prints it):
+  aF    trav-m183.agxr        f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831  00001ce0 a37fc72b
+  aND   trav-m183-ND.agxr     08e413b70e6fe2ec035ce069202b23acfcdca6ba9f44e7fbe5ee117a0021ce2b  00001ce0 f291fd33
+  aNCD  trav-m183-NCD.agxr    0202384b60c1e9cd095c3e859f34596814c3799ecc99aae4024031fe09c1a842  00001ce0 873ef49f
+  mtcf1 traversal-MTCF1.agxr  0d51a0e201b079fe9437e67ebc464839c1c1968bf93c2d041e30d9c5e1def14b  00001db8 129fab4a
+  ND / NCD = the reviewer's hintedit outputs (.local/gap-review-hints, report json sha256_in = m183, header identical, code length
+  unchanged; the tool accepts a flip only when the reference disassembler shows "that operand lost that flag and nothing else
+  changed" and the hint-stripped listings are identical line by line). ND clears 742 bits and sets none; NCD changes 2309 bits (1813
+  cleared, 496 set) inside operand-type fields, where the cache flag is part of the type encoding (selftest HINT_BLOBS).
+
+BARRIER (architect 2026-12-05 after EXP3100 PROMOTE_KEEP, STANDING = 30.0.3047.0): 3045 is built on the 3042 source, whose CDM barrier
+  default is OFF (agx_win32_cdm_barrier.h of c9dad8363: the full word 0x600fffff after every launch). Kept as built in EVERY arm (no
+  lean env word; the kit refuses every APPLE_AGX_D3D12_LEAN_CDM_* word): all arms share one barrier, and G stays comparable with the
+  EXP3048 gap (0.3185 ms, measured with the full word on the old base). No rebuild on a6d58b5c2 (that would change the barrier and the
+  base at once). The kit stages 3045 over the STANDING 3047 (BASE-3047-bench) and rolls back to it.
+
+GAP RE-MEASURED HERE: 0.3185 ms was measured on the old base (3022 / 3027). The kit's own m183-vs-off arm re-measures the gap on the 3042 compile (3045 = 3042 source) +
+  today's traversal compile (G = median(off) - median(m183), traversal group, per launch shape), and the fork is read against G.
+
+ARMS (one boot, after the post-boot settle and the perf gate; each a GM HD PERF arm with cold gate; replace at EVERY traversal launch:
+  no APPLE_AGX_D3D12_SHADER_REPLACE_POS word in any arm, setup receipt bit 64 clear)
+  GATE ARMS kgaF | kgaND | kgaNCD, then timing arms off1 | aF | aND | aNCD | mtcf1 | off2.
+  Every timing arm: APPLE_AGX_D3D12_SPLIT_TAGS=7aa43c6c, SPLIT_AFTER=7aa43c6c, LAUNCH_DUMP=7aa43c6c, TRAV_OBSERVE=1, GATE_PROFILE=trav
+  (= the TRAVCUT2 timing knobs; each traversal launch is its own job, positions per frame from the launch records); off arms name
+  an all-zero tag and an absent file (no blob loads, every knob is read: setup receipt 0x3c); knob parity: the rendered off and
+  blob scripts differ only in the SHADER_REPLACE line. No compiler word is admitted in any arm (VECLICM, C-ROW, C-ORDER, ... refused
+  and cleared to '' in every script: the arms run the 3042 standing compile).
+GATE ARMS (output, before any timing; agx_trav_gate.py r2 = the KIT-TRAVCUT2 version): APPLE_AGX_D3D12_K48_GATE at traversal launch
+  nth 603 = in-frame position 2 (--launch-pos 2) with each of m183, ND, NCD; the gate file holds A (views before), B (after OUR
+  pipeline), C (after the blob on A restored). Every gate arm's loader receipt must be its blob's fingerprint. Rule (fixed here):
+  m183 must reach PASS_FLOAT_OPSCALE or better against our pipeline (EXP3041 T2 at this position: PASS_FLOAT_OPSCALE, records 39716,
+  leaves 2114; selftest TRAV_GATE_REAL reruns it), else KIT_STOP INSTRUMENT_FAIL; ND and NCD must rank at least as high as m183 in
+  this boot (rank PASS_EXACT 3 > PASS_SORTED 2 > PASS_FLOAT_OPSCALE 1 > anything else 0), else KIT_STOP HAZARD (a hint edit that
+  worsens the output). Correction of the 2026-12-04 plan line "PASS_EXACT / PASS_SORTED else stop": m183 itself never reaches those
+  against our pipeline (its float records differ within the opscale bound), so that rule would stop on the control; the inputs of
+  one launch differ between boots (EXP3041 T2 vs EXP3070 oR at the same nth: 2 of 9 regions equal), so ND / NCD are ranked against
+  the m183 gate of the SAME boot, not against an old file. K48_GATE_ONLY=1 ends the step after the gate arms.
+ARMCHECK (fail-closed, every timing arm): setup receipt flags carry 0x38 (dump, split-after, observer) and NOT bit 64 (no POS knob);
+  a blob arm's successful loader receipts are exactly its blob's fingerprint, an off arm has no replace receipt; compile receipts:
+  off arms = the 3042 reference on every compute shader (vec_check.py armcheck off against ref/exp3089-fix-receipts.json sha256
+  e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042; the tracked-kernel values come from vec-compiles.json whose off
+  column is the 3042 compile), blob arms = off1's on every compute shader (vec_check.py promote: the replace swaps the code after our
+  compile, so the stats receipt stays ours - EXP3048 ton1 traversal 0x45e / 0x1f5a, selftest RECEIPTS_REAL); armguard after every
+  arm (reset receipt, Display 4101, BUGCHECK, GravityMark end state, error output, device-removed line); a Defender change makes a
+  timing arm INVALID and it is repeated once (<arm>b), a second change stops the kit.
+
+READING (hint_fork.py, fixed before the run): per in-frame position p (traversal launch class) and per contrast the difference of
+  medians with a 95 % bootstrap CI (2000 resamples, seed 45); the frame value is the sum over the classes, its CI from the per-draw
+  class sums (per launch shape, then the frame). Contrasts in ms per frame: G = off (off1 + off2) - aF; ND_back = aND - aF;
+  NCD_back = aNCD - aF; CF_back = mtcf1 - aF. INVALID (nothing read) on < 500 jobs in a class, an observed overflow, observer
+  coverage < 99 %, off drift > 0.02 ms in a class, or a class CI wider than 0.02 ms.
+FORK (fixed 2026-12-04, read against G; the words hint_fork.py prints):
+  NO_GAP                 the lower CI bound of G <= 0: no gap on this base, the fork is not read.
+  HINTS_OWN_IT           ND_back >= G / 2 AND CF_back < 0.04.
+  CONTROL_FLOW_OWNS_IT   CF_back >= G / 2 AND ND_back < 0.04.
+  BOTH                   ND_back >= G / 2 AND CF_back >= G / 2 (recorded; not a registered branch).
+  NEITHER                otherwise: both ruled out as owners; the remainder G - max(ND_back, CF_back) is recorded per shape as the next target.
+  NCD_back - ND_back = the cache bits' share: INFORMATION.
+  If hints own it, the fix is in the hint pass (last-use marking with liveness over the physical control flow, as W1 needed);
+  unknown: whether a wrong discard is a hazard or only a lost hint -> any such pass needs the suite and image checks first (W1 v1,
+  EXP2123). The bit-edit arms carry no such risk: clearing hints only removes them (our compiler already emits none there).
+  Real-input pin (selftest HINT_FORK_REAL): on the EXP3048 arms (off = toff1b / toff2, m183 = ton1, the other blob arms stood in by
+  ton2 / ton1) hint_fork.py gives G 0.3179 ms CI [0.3141, 0.3228] (the recorded EXP3048 D_frame 0.3185) and NEITHER with every
+  give-back ~0; synthetic cases cover every word and every INVALID rule (HINT_CASES).
+RUN RULE (architect 2026-12-05 after reviewer section 64, e56d89fd0 / b110d44bf: instruction count is refuted as a time predictor;
+  the static feature that fits every counted result is the number of device-load ISSUE RUNS = maximal runs of adjacent device-load
+  instructions; a break = a second or later run inside one group of loads collected by the same wait(s)). Static whole-kernel counts
+  per arm (device loads / issue runs; reviewer 64.1, fixture on the 3042 source and the oracle listing, one counting script):
+    off (ours, 7aa43c6c 3042 compile)   54 / 54   (22 breaks)
+    aF   m183                           53 / 22
+    aND  m183-ND                        53 / 22   (hint bits only: the instruction stream is m183's, selftest HINT_BLOBS)
+    aNCD m183-NCD                       53 / 22   (same)
+    mtcf1 MT-CF1                        53 / 22
+  The m183 / ND / NCD / MT-CF1 counts are this kit's own (scratchpad runcount/runs.py over the blob code with the reference
+  disassembler walk of .local/gap-review-hints/hintedit.py; device_load instructions, a run = adjacent device_loads); it reproduces
+  the reviewer's m183 53 / 22 exactly. (trav-ours.agxr, our relocated compile of an older base, counts 58 / 58; not an arm.)
+  Read against it: the run rule (dT / T = 0.375 x change of runs / runs, fitted on C-ROW k48) predicts G ~0.40 ms (32 runs of 54;
+  reviewer row 9, measured 0.3185 on the old base) and 0.00 for ND_back, NCD_back AND CF_back (no arm changes the runs: MT-CF1 keeps
+  m183's 53 / 22), i.e. the run rule predicts the fork word NEITHER; the only measured hint term
+  is EXP3023 M3 (cache AND discard marks removed from Apple's k48: +0.0207 of 0.5416 ms, 3.8 %). A large ND_back would contradict
+  the run rule; ND_back ~0 with G ~0.3-0.4 fits it. hint_fork.py prints G and the give-backs; this table is the run-rule column
+  (static, not executed).
+
+EXECUTED-COUNT EVIDENCE (architect lesson after EXP3099: VEC was predicted 0.03-0.18 ms from static instruction counts and gave 0.014):
+  G itself is executed evidence: it was measured on hardware (EXP3048 traversal D_frame 0.3185 ms, firmware job times per launch)
+  and is re-measured in this boot. Which owner takes it is NOT backed by executed counts: the hint hypothesis rests on static mark
+  counts in the listings (m183 sets discard on almost every last use in the loop, ours none; 500 loop lines with cache marks, no
+  discard marks) and on the cut series' "same per-instruction cost in every region" reading; no executed-count or per-operand
+  hardware measurement exists. The fork thresholds (G / 2, 0.04) are therefore relative to the measured G, and no absolute gain is
+  registered for ND / NCD / MT-CF1: the ownership expectation is static-only.
+
+POST-BOOT SETTLE v2 (architect kit-library change 2026-12-04; clock-skew defect 2026-12-05; v1 is the step of KIT-BAR3,
+  = KIT-BAR3-63c93bcff): step bootsettle after the suite and before the perf gate polls guest/w2-bootquiet.ps1 every 60 s. The guest
+  boots with the clock of its last shutdown and jumps at time sync (EXP3095 bridge: LastBootUpTime 22:36:48Z, host launch 23:05:22Z,
+  28.5 min early; ~1 h 07 at the 13:40Z bridge), so v2 reads NO guest time stamp: boot = BOOT_HOST_EPOCH (host clock when the kit's
+  launch brought the guest up), every poll is stamped with host time, and activity = a CHANGE between polls of the guest counters
+  (max WU-client RecordId, max AppX-deployment RecordId, the hash of the UpdateOrchestrator / InstallService last-run set) or
+  MoUsoCoreWorker present. bootquiet.py PASS when MoUsoCoreWorker is absent AND the last change is >= SETTLE_N = 4 min old (host) AND
+  the host boot is >= SETTLE_M = 16 min old; SETTLE_CAP = 30 min -> KIT_STOP "INVALID environment: post-boot settle not reached
+  (...)". Pinned (selftest BOOTQ_REAL) on the bench's REAL 2026-12-04 records re-expressed as host-stamped polls: the EXP3092 boot
+  waits until 19:58:00Z, its off1 start (19:51Z) WAITs, the EXP3090 third arm PASSes, the MoUsoCoreWorker window ends INVALID at
+  the cap; tonight's EXP3095 case (guest 28.5 min early, burst after the host boot) gives no PASS before 23:25:00Z; a v1-format poll
+  (guest stamps) never PASSes. Other kit steps reading guest times (checked 2026-12-05): tdr() counts Display 4101 events after the
+  guest's own LastBootUpTime (guest vs guest clock, not exposed); age() boot_age_s is logged only and the gm_run start / end age pair
+  only detects a reboot (a forward sync jump cannot fake one); the WU-at-end rule reads MoUsoCoreWorker's cpu_s, its start= stamp is
+  logged only; the Defender judge compares version strings; the stop path's 240-min WER window is guest vs guest clock.
+
+CORRECTNESS: TOOL_SUITE e2459 119 / 0 on the candidate (3042 compile + the replace build, no replace word) before any GM run; per arm:
+  no reset, TDR 4101, BUGCHECK, device-removed line or WER -> stop; the gate arms before any timing arm (HAZARD / INSTRUMENT_FAIL).
+EXPECTED: suite 119 / 0; m183 gate PASS_FLOAT_OPSCALE, ND / NCD the same word; every armcheck PASS; G ~0.2-0.33 ms. FAILURE CRITERIA:
+  any correctness or standing gate FAIL, reset / TDR / WER / bugcheck, image corruption, an armcheck or gate-rank FAIL.
+RECOVERY: as the kit family; DR2 rollback removes the candidate (a diagnostic build, never left installed) and restages the STANDING
+  3047 (binds at the next standing boot), guard ACCEPT on the base record.
+BENCH TIME: launch ~2 min, validity / qgate / settle / suite ~5 min, post-boot settle 0-20 min (overlapped), perf gate ~7 min, three
+  gate arms ~12 min, six timing arms ~25 min, rollback ~3 min: ~55-75 min. DISK: 11 GM UMD logs (~0.27 GB each, traced) plus three
+  37 MB gate files, ~3.1 GB peak on the host before the lossless gzip; guest copies deleted after a hash match.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065. Base BASE-3047-bench.
+Run: CAND_DIR=<experiments>/AGX-HINT-c9dad8363-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-hint; final
+  lines evidence/gate/hint-fork.txt "HINT_FORK <word> G ... ND_back ... CF_back ..." and run.log "HINT_GATES ..."; boot.log
+  BASE_RESTAGED.
+
+BENCH ADDENDUM (KIT-HINT, before the run, 2026-12-05):
+- Kit KIT-HINT-c9dad8363: SHA256SUMS d3557bfe (80 entries, shasum -c bad 0, no .pyc; verified by the architect and by the bench 06:15:51Z), BEFORE-HINT cd81453f, BASE.env BASE-3047-bench (sheet 682d791d) / 30.0.3047.0 / 23e826a5 / 170a91b4. Candidate AGX-HINT-c9dad8363-signed 30.0.3045.0 (SHA256SUMS ce414e99, bad 0); rollback target 3047. Kit diag check: PASS on the candidate (k48-replace + replace-pos), FAIL on 3047 (architect).
+- Selftest on a hash-verified writable copy (sealed dir read-only): result in the EXP3103 ACTUAL.
+- Run: bridge EXP3102-std (std-l1prod.sh, standing 3047, guest left up) then CAND_DIR=<candidate> k48-boot.sh 3103 3102 EXP3102-std <this body>; evidence EXP3103-hint. One boot; arms off1 aF aND aNCD mtcf1 off2; gate arms kgaF/kgaND/kgaNCD under the rank rule; settle v2 (host clock). Reader verdict hint_fork.py (registered): HINTS_OWN_IT / CONTROL_FLOW_OWNS_IT / BOTH / NEITHER; ND_back >= 0.05 ms decides whether KIT-DMASK runs.
+- Chain: genbridge.py 35c0867a with --mmpc --fresh5 (chain-bridge-template-v3: -MMPC Defender step after the bridge; lastknown_fresh5 pre/post; a missing agxpkg-post.json after the bridge = HOLD). Header line 4 hand-fixed to "fresh5".
+- Gates and watchers: diskgate2 x2; diskwatch3, defwatch2 + defjudge, v857watch, hostsuitewatch7. chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending). Store AutoDownload / Defender FallbackOrder: not applied (waiting for Pavel's confirmation).
+- Launcher launch-kbd3103.sh sha256 11d3b6e78ae114ff (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 64e322656.
