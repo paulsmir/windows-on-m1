@@ -1374,6 +1374,13 @@ agx_win32_l1_end(uint32_t out[9])
    return 0;
 }
 
+/* C-ROW per block: trial compiles of the last kernel (weak default: the pinned compiler has none, so no ROWTRIALS line) */
+__attribute__((weak)) unsigned
+agx_win32_row_trials_end(void)
+{
+   return 0;
+}
+
 /* C-ORDER keep receipt (weak default: the pinned compiler has none, so a pinned fixture prints no ORDERKEEP line) */
 __attribute__((weak)) int
 agx_win32_order_end(uint32_t out[8])
@@ -1976,6 +1983,9 @@ translated:
       /* C-ROW skip: receipt[0] = 2 when the C-ROW compile was not run (byte-identical by construction) */
       if (order[0] == 2 && l1_tagged)
          printf("ROWSKIP 1\n");
+      const unsigned row_trials = agx_win32_row_trials_end();
+      if (row_trials && l1_tagged) /* C-ROW per block: the compile-cost bound */
+         printf("ROWTRIALS %u\n", row_trials);
    }
    if (print_part)
       printf("SPEC hoisted %u\n", agx_win32_spec_hoisted);

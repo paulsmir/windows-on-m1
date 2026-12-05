@@ -1135,6 +1135,8 @@ ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_O
  * instrs C-ORDER}; reset by agx_win32_l1_begin, read by agx_win32_order_end.
  * Both are declared with the L1 receipt (agx_win32_l1_begin precedes this). */
 int agx_win32_order_end(uint32_t out[8]);
+/* C-ROW per block: trial compiles of the kernel(s) compiled since the last call; reset by the call */
+unsigned agx_win32_row_trials_end(void);
 
 /* Exactly "1" enables; <name>_TAGS (8-hex list, the L1 kernel tag) limits it
  * to the named kernels; a set but unparsable list or an untagged compile
@@ -1225,6 +1227,14 @@ agx_win32_order_end(uint32_t out[8])
    const int considered = agx_win32_order_receipt[0] != 0;
    memset(agx_win32_order_receipt, 0, sizeof(agx_win32_order_receipt));
    return considered;
+}
+
+unsigned
+agx_win32_row_trials_end(void)
+{
+   const unsigned n = agx_win32_row_trials;
+   agx_win32_row_trials = 0;
+   return n;
 }
 
 '''
@@ -1490,28 +1500,81 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
        * visit order is the block order of the function. */
       if (!keep && blocks && changed && order_bits == AGX_WIN32_SCHED_ROW && agx_win32_sched_row_block_selected() &&
           agx_win32_fn_row_seq <= AGX_WIN32_ROW_VISITS) {
-         uint32_t cand[8];
-         unsigned taken = 0;
+         /* Search order (compile-cost fix, architect 2026-12-05): the greedy
+          * walk compiled once per candidate block, and most candidates are
+          * taken (82 GM kernels: 57 of 70). Same rule, fewer compiles: with
+          * the taken set T and the remaining candidates R in visit order,
+          * each round finds the shortest prefix of R whose compile breaks a
+          * clause, takes the blocks before its last block and leaves that
+          * block as scheduled; a round whose whole R holds takes all of R.
+          * First probe of a round: R's first block alone in the first round
+          * (T + R is the refused whole-function compile) and after a round
+          * that refused its first block (a run of refusals then costs one
+          * compile per block, as the walk: 0c2c715a 5 of 5 refused);
+          * otherwise all of R. Then binary search between the longest prefix
+          * known to hold and the shortest known to break. The same blocks as
+          * the walk whenever a breaking prefix stays broken when it grows (82
+          * GM kernels: identical binaries); every kept result is a real
+          * compile that held every clause. Deterministic. */
+         uint32_t cand[8], took[8] = {0};
+         unsigned rem[AGX_WIN32_ROW_VISITS], nrem = 0, taken = 0, i = 0, tb = 0, t_off = 0;
+         bool first_round = true, single_first = true, last_is_final = false;
          memcpy(cand, agx_win32_fn_row_done, sizeof(cand));
-         memcpy(agx_win32_row_mask, cand, sizeof(cand));
-         agx_win32_row_skip_next = agx_win32_row_mask;
          for (unsigned v = 0; v < AGX_WIN32_ROW_VISITS; ++v) {
-            if (!((cand[v / 32] >> (v % 32)) & 1u))
-               continue;
-            unsigned tb = 0;
-            agx_win32_row_mask[v / 32] &= ~(1u << (v % 32));
+            if ((cand[v / 32] >> (v % 32)) & 1u)
+               rem[nrem++] = v;
+         }
+         agx_win32_row_skip_next = agx_win32_row_mask;
+         while (i < nrem) {
+            const unsigned len = nrem - i;
+            unsigned lo = 0, hi = len;
+            bool hi_breaks = first_round; /* hi is a prefix length known to break a clause */
+            /* 0: R's first block alone; 1: all of R; 2: binary search */
+            unsigned phase = single_first ? 0u : 1u;
+            if (first_round && len == 1u)
+               phase = 2u; /* the refused whole-function compile was exactly this block */
+            while (lo != hi && !(hi_breaks && hi - lo <= 1u)) {
+               const unsigned m = phase == 0u ? 1u : phase == 1u ? hi : (lo + hi) / 2u;
+               for (unsigned w = 0; w < 8; ++w)
+                  agx_win32_row_mask[w] = cand[w] & ~took[w];
+               for (unsigned x = 0; x < m; ++x)
+                  agx_win32_row_mask[rem[i + x] / 32] &= ~(1u << (rem[i + x] % 32));
+               binary->size = start;
+               *out = before;
+               t_off = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &tb);
+               agx_win32_row_trials++;
+               const bool holds = agx_win32_latency_keeps(out, &chosen) && agx_win32_fn_waits <= chosen_waits &&
+                                  out->stats.gprs <= chosen.stats.gprs && out->stats.instrs <= chosen.stats.instrs;
+               /* the compiled mask is the final one when it rewrites all of R and holds */
+               last_is_final = holds && m == len;
+               if (holds)
+                  lo = m;
+               else {
+                  hi = m;
+                  hi_breaks = true;
+               }
+               phase = (phase == 0u && holds && !first_round) ? 1u : 2u;
+            }
+            first_round = false;
+            /* lo == hi: all of R holds; else rem[i + hi - 1] breaks a clause */
+            const unsigned take = lo == hi ? hi : hi - 1u;
+            single_first = lo != hi && hi == 1u;
+            for (unsigned x = 0; x < take; ++x)
+               took[rem[i + x] / 32] |= 1u << (rem[i + x] % 32);
+            taken += take;
+            i += hi;
+         }
+         for (unsigned w = 0; w < 8; ++w)
+            agx_win32_row_mask[w] = cand[w] & ~took[w];
+         if (last_is_final) {
+            /* the last trial compiled exactly this mask: its bytes and statistics are the result */
+            ordered = t_off;
+            blocks = tb;
+         } else {
             binary->size = start;
             *out = before;
-            agx_compile_function_nir(nir, impl, key, binary, out, order_target, &tb);
-            if (agx_win32_latency_keeps(out, &chosen) && agx_win32_fn_waits <= chosen_waits &&
-                out->stats.gprs <= chosen.stats.gprs && out->stats.instrs <= chosen.stats.instrs)
-               taken++;
-            else
-               agx_win32_row_mask[v / 32] |= 1u << (v % 32);
+            ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
          }
-         binary->size = start;
-         *out = before;
-         ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
          order_waits = agx_win32_fn_waits;
          order_bytes = binary->size - start;
          changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
@@ -2144,6 +2207,8 @@ static thread_local unsigned agx_win32_fn_row_seq;
 static thread_local uint32_t agx_win32_fn_row_done[8];
 static thread_local const uint32_t *agx_win32_row_skip_next;
 static thread_local uint32_t agx_win32_row_mask[8];
+/* C-ROW per block: trial compiles since the last agx_win32_row_trials_end (the compile-cost bound) */
+static thread_local unsigned agx_win32_row_trials;
 static thread_local uint32_t agx_win32_order_receipt[8];
 
 static bool

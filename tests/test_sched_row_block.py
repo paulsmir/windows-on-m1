@@ -103,13 +103,34 @@ class RowBlockCompile(unittest.TestCase):
             cost = next(l for l in r.stdout.splitlines() if l.startswith('COST '))
             f = lambda k: re.search(rf'\b{k} (\S+)', cost).group(1)
             loads, runs, waits = issue_runs(r.stdout)
+            trials = re.search(r'^ROWTRIALS (\d+)$', r.stdout, re.M)
             self.cache[key] = dict(threads=int(f('threads')), loads=loads, runs=runs, fnv=f('binary-fnv'),
+                                   trials=int(trials.group(1)) if trials else 0,
                                    cost=tuple(int(f(k)) for k in ('gprs', 'spills', 'fills', 'scratch', 'instrs', 'code'))
                                    + (waits,))
         return self.cache[key]
 
     def kernels(self):
         return sorted(name[:16] for name in self.rv)
+
+    def test_on_keeps_what_the_246bf8e28_walk_kept(self):
+        """The search-order fix (fewer trial compiles) keeps exactly the blocks the greedy walk of 246bf8e28 kept."""
+        pin = json.loads((ROOT / 'tests/data/row_block_rb_fnv.json').read_text())['rb_fnv']
+        self.assertEqual(sorted(pin), self.kernels())
+        for h in self.kernels():
+            with self.subTest(kernel=h):
+                self.assertEqual(self.compile(h, '1')['fnv'], pin[h])
+
+    def test_trial_compiles_bounded(self):
+        """Compile cost: the walk compiled once per candidate block (70 trials over the 82 kernels, 25 for 9f0d0b9d);
+        the guarded bisection needs 32 (max 8, bdb1944a), and a run of refusals costs no more than the walk (0c2c715a:
+        5 candidates, all refused, 5 trials). Off compiles none."""
+        on = {h: self.compile(h, '1')['trials'] for h in self.kernels()}
+        self.assertLessEqual(sum(on.values()), 40, on)
+        self.assertLessEqual(max(on.values()), 12, on)
+        self.assertGreater(on[C4], 0)                 # the counter is wired (bdb1944a enters the search)
+        self.assertLessEqual(on['0c2c715a4575aeb8'], 5)  # all five refused: not above the walk's five
+        self.assertEqual(sum(self.compile(h)['trials'] for h in self.kernels()), 0)
 
     def test_off_is_the_default_compile(self):
         for h in self.kernels():
