@@ -4872,3 +4872,69 @@ NOT DONE / NOT PROVEN:
 - The fold receipts still count draws, not launches (seven per frame either way); the only run-time trace of
   the switch is two note texts ("table opened", "draw appended"). A launch counter receipt is not added.
 - MSVC; the full host suite; a CHANGES row.
+
+## 82. Option A, offline part 1: what Apple writes around an indirect command buffer range (14:15Z)
+
+Build read: the G13 user driver as shipped on the HOST (macOS 27.0.1). The bench machine's 15.7.8 build is not
+on disk; everything below could differ there. CA = confirmed in assembly; I = inferred.
+
+### 82.1 The two programs are vertex programs compiled by the system's shader compiler
+
+- The "range execution" and "VDM patch-up" pieces are each built once per device as a VERTEX program variant
+  (CA: the builder constructs a vertex program variant, a vertex state configuration and a render pipeline and
+  sets the variant as the pipeline's vertex program). They are requested from the shader compiler by a
+  program key with a fixed stream token (two different tokens) in the driver-shader compilation mode.
+- So their code is not in the user driver: the compiler service generates it from the token. Reading the
+  programs themselves needs the compiler's binary or a compiled copy captured on a machine. NOT DONE.
+- The compute encoder's version of the feature uses two compute shaders obtained the same way.
+
+### 82.2 The words the driver itself writes at the end of an execute (CA, one function read in full)
+
+The function that closes an execute ("patch the vertex control stream and reset") writes only two kinds of
+word, into two separate stream segments of the pass plus one earlier location it was handed:
+
+- a stream link (jump, no return bit) to an address: block type 4 with the target's high 8 and low 32 bits;
+- a barrier word immediately before a link at the end of a segment. Two values: 0x21000160 at the end of the
+  second segment and 0x21000960 at the end of the first. In Asahi's field names for the vertex-stream barrier
+  both set "unk 5", "unk 6", "unk 8" and "unk 24"; the second also "unk 11". Neither sets the
+  shader-cache-invalidate bit (bit 3) nor the "returns" bit.
+
+Sequence: the location it was handed is patched with a link into a pending segment (or straight to the
+continuation); the second segment gets barrier + link onward; the first segment gets barrier + link to the
+address the caller passes as the place to resume; a word count the caller keeps is bumped per barrier; a stored
+count is written into a header word of the prepared commands; the pending state is cleared.
+
+So the answer to "what separates writer and reader" on this build is: a vertex-stream BARRIER word followed by
+a LINK into another stream segment. No call / return pair, no shader-cache invalidate, nothing outside the
+stream. The link targets are computed on the CPU at encode time; what the vertex programs write at run time is
+then inside the linked segments (I: not read, see 82.1).
+
+### 82.3 The same separator exists in Asahi
+
+- Asahi's helper for a vertex-stream barrier on the M1's chip sets "unk 5", "unk 6", "unk 8", "unk 11" and
+  "unk 20" (R, libagx_dgc.h): word 0x20100960. Apple's first-segment word is 0x21000960: the same low bits, with
+  "unk 24" where Asahi has "unk 20". Asahi sets "unk 24" only for the larger chips.
+- Asahi emits that barrier in exactly one situation in the OpenGL driver (R, agx_state.c, after a draw): when a
+  geometry-stage program has written memory (transform feedback) "for consistency", i.e. so that later work in
+  the same stream sees those writes. That is the use Apple makes of it here.
+- New relative to Asahi: the memory written is control-stream words that the stream reader itself consumes
+  after the barrier and link. Asahi never does that.
+
+### 82.4 Against the architect's three questions
+
+1. Which words are written and where: by the driver, links and barrier words at segment ends (82.2). By the
+   two vertex programs: not read (compiler-generated).
+2. What separates writer and reader: a barrier word, then a link into a different stream segment.
+3. Anything in the render command structure that our firmware path does not set: nothing in this function
+   touches the render command; it only edits stream memory and counts barrier words. The count it bumps and
+   the "stored count written into the prepared commands" header are driver bookkeeping (I). Whether the
+   submission carries that barrier count to the firmware is NOT READ; if it does, it is a field to compare
+   with our render command.
+
+What the single-arm confirmation would be, if ordered: draw 1's vertex shader writes a draw block and a link
+back into a second stream segment; the main stream has barrier 0x20100960 (Asahi's validated word for this
+chip) and a link to that segment; reading = the block's triangle appears. One fallback arm with Apple's
+0x21000960. Not requested by me; the decision and the recovery path are the owner's.
+
+NOT PROVEN: the vertex programs' behaviour; that "unk 24" against "unk 20" is a chip difference and not a
+requirement of this use; the bench machine's build; anything on hardware.
