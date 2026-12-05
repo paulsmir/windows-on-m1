@@ -4676,3 +4676,63 @@ thresholds scale with it.
 
 NOT PROVEN: that the disassembler's execution model matches hardware for the added instructions (the output gate
 on hardware is the check, as for MT-CF1); MT-WAITL was not run through the line's second independent checker.
+
+## 79. EXP3106 produced no capture; cause, fix, and what the host canary already shows (2026-12-05 13:59Z)
+
+EXP3106 (macOS under the hypervisor) ran and scored (F1 10121, S1 10130, T1 10124, L1 10128, F2 10116) but wrote
+no capture file. Cause (M, on the host): the installed GravityMark is signed with the hardened runtime and
+ignores an inserted library; with the split tool inserted it wrote no file, while an ad-hoc re-signed copy of
+the same app wrote 36197 rows in 15 s. The captures of 2026-11-05 used such a copy in the user's diagnostics
+folder (R, the scripts of that day and the hazard README). My script used the installed app, and my host test
+used my own test program, which could not show this. My miss.
+
+Fix (`rstage.command` v2, folder hash list renewed): every run uses an ad-hoc signed copy (the existing one if
+present, else a copy made in the session folder and signed there; the installed app and the system are not
+touched); a canary of 15 s per tool must produce data rows before the idle or the script stops; idle and pauses
+shortened, about 25 minutes. The script's own canary passed on the host with the real application.
+
+The reader was hardened on that real output: an encoder with no work writes no sample and its slots keep old
+values, so the tick fit now uses each command buffer's latest sample and drops samples outside their own
+command buffer; such encoders count as zero.
+
+What the host canary already gives. The application is the same build (1.89) as on the bench machine; the GPU
+is not (the host's is a later model), so call structure and pass set-up carry over (I: the application does not
+choose its calls by GPU; not verified on the M1), times do not.
+
+Application facts of one frame (M, 2694 frames with one pattern, 21 encoders):
+- Every compute encoder is serial.
+- The render passes draw by executing indirect command buffers with a GPU-side range: 2 executions in R1, 1 in
+  R3, 3 in the first R5 pass, 1 in the second. No counted multi-draw exists on this side at all. This is the
+  answer to section 15.6's open question: where the Direct3D port issues seven counted indexed draws, which our
+  driver expands with seven compute kernels placed at the tail of the preceding compute job, the Metal port
+  hands the hardware a prepared command list. Apple's side has no expansion work, and nothing ties the
+  geometry stage of R5 to the end of C4.
+- R1: one 4096x4096 depth target, cleared, stored. R3: four colour targets (16-bit float, 16-bit normalised,
+  10-bit, 8-bit) and depth, all cleared and stored.
+- R5 is two passes on the same colour and depth targets. The first loads both and does NOT store depth; the
+  second loads both and stores both. So between them the depth the second pass loads is the one from before the
+  first pass: the first pass's depth writes are thrown away by the application.
+- R7: an 8-bit colour target with a combined depth and stencil target, all cleared and stored; nine direct
+  indexed draws (ours: six).
+- C4 is one dispatch of 160x90 groups of 8x8 threads. C6 is six dispatches.
+- Blits: five small buffer copies per frame (16 to 2496 bytes).
+
+Stage structure on the host's GPU (M; times are that machine's and are not comparable):
+- R5's first pass starts its geometry stage while C4 runs in 100 % of frames (overlap 0.39 ms there), its pixel
+  stage starts when C4 ends. R7 the same against C6 (100 %). R1, R3 and R5's second pass never start early.
+- R7's geometry stage is 0.007 ms and its pixel stage 0.057 ms on that GPU; all of its "time before the pixel
+  stage" is waiting beside the compute, hidden from the frame.
+
+What this changes on our side (I):
+- R7's 0.18 ms before the pixel stage (72, 74) is then not vertex work to be made faster; on Apple's stack the
+  same phase is hidden beside C6. The waiver A/B on R7 was neutral on ours, which now needs explaining: either
+  the waiver did not actually start the geometry stage early, or our geometry stage for R7 is not small.
+  KIT-RSTAGE's wait and geometry columns for R7 answer exactly this.
+- R5 part (a) has a different root than "the expansion kernels are in the wrong batch": the kernels exist only
+  because counted draws are expanded in compute. A native path for a prepared command list would remove the
+  kernels (0.07-0.10 ms in C4, more in C0 and C2) and the dependency at once. Whether the hardware interface our
+  driver uses can express that is NOT KNOWN to me; it is the question to put to the Asahi sources next.
+- The discarded depth store of the first R5 pass is a load / store difference our single pass cannot have.
+
+The full reader output of the host canary is kept untracked under `.local/gap-review-macos-host/`.
+NOT PROVEN: any of the above on the M1; the session on the bench machine is still needed for times.

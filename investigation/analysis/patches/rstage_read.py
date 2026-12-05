@@ -27,8 +27,8 @@ STORE = {0: 'dont_care', 1: 'store', 2: 'resolve', 3: 'store+resolve', 4: 'unkno
 FMT = {10: 'R8Unorm', 23: 'R16Uint', 24: 'R16Sint', 25: 'R16Float', 55: 'R32Float', 63: 'RG16Uint', 64: 'RG16Sint',
        65: 'RG16Float', 70: 'RGBA8Unorm', 80: 'BGRA8Unorm', 81: 'BGRA8Unorm_sRGB', 90: 'RGB10A2Unorm', 92: 'RG11B10Float',
        110: 'RGBA16Unorm', 112: 'RGBA16Snorm', 113: 'RGBA16Uint', 114: 'RGBA16Sint', 115: 'RGBA16Float',
-       125: 'RGBA32Float', 250: 'Depth16Unorm', 252: 'Depth32Float', 253: 'Stencil8', 255: 'Depth32Float_Stencil8',
-       260: 'X32_Stencil8'}   # names from memory of the platform header: the number is printed too; check any that matters
+       125: 'RGBA32Float', 250: 'Depth16Unorm', 252: 'Depth32Float', 253: 'Stencil8', 255: 'Depth24Unorm_Stencil8',
+       260: 'Depth32Float_Stencil8', 261: 'X32_Stencil8'}   # names from memory of the platform header: the number is printed too; check any that matters
 
 
 def arg(name, default):
