@@ -4995,3 +4995,11 @@ the ranges. On our side the corresponding kernels are followed by our expansion 
 
 NOT PROVEN: read against write for the 1 MiB buffer (bind only); the HD run (this file is the full-HD run; the
 application's structure does not depend on resolution, I).
+
+Reader for KIT-RSTAGE (14:54Z): `patches/rstage_ours.py <tools dir> <umd log>` prints, per render job
+(R1 R3 R5 R7) over benchmark seconds 14-84, wait (geometry start minus the previous compute's end; negative =
+started while it ran), geometry, pixel, span, the share of frames that started early, and - if the pixel-start
+stamp is fresh - gap and pixel alone. Each row says FRESH, STALE or MIXED for the geometry-start stamp, so an arm
+without the device value cannot be read as numbers. Tested: on EXP3104 p1 (value off) all four rows say STALE and
+pixel / span equal section 72's (0.743 / 2.101, 0.956 / 2.026, 1.615 / 1.795, 0.297 / 0.470); on a synthetic log
+with known stamps it returns the inputs exactly. The rows map one to one onto the macOS reader's RENDER rows.
