@@ -9366,3 +9366,24 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Bench order: KIT-BAR3 (EXP3096) -> KIT-VEC (3044) -> HINT (3045) -> KIT-DMASK (3046) -> KIT-WAIT -> KIT-STALL / -R.
 - For the owner's next macOS session: GravityMark's compute encoder dispatch type (mtlsplit hook column), a Metal call
   trace of one frame, the 15.7.8 dyld shared cache (user driver), trip counts / GPU residency under GravityMark.
+
+
+## UPDATE 2026-12-05T01:10:11Z (architect): Apple barrier word KEEP, queue, environment mechanism
+
+- EXP3098 KIT-BAR3 (standing 3042, kit seal 38aa0c60...): verdict KEEP. Lean compute barrier word 0x60001560
+  (behaviour read from Apple's G13 user driver) on the lean positions: compute_exact dF -0.1850 ms/frame,
+  CI [-0.1998, -0.1694]; groups C0 -0.1465, C2 -0.0367, all others within +-0.008; 0 resets/TDR; suite 119 rows
+  PASS under the lean word. Per present 174.2 lean, 60.9 still full word. Off arms on 3042: 10.9634/10.9580/10.9539
+  (3040: 10.966/10.944/10.949) -> PO1 neutral in compute. Bench ledger 3802b8bee.
+- Ordered: promotion package 30.0.3047.0 = 3042 + the measured mode as default (kill switch kept), then a PROMOTE kit
+  (FULL x2 + PERF + proof boot). Standing stays 3042 until that kit passes. Not yet measured: Apple's exact split
+  (0x60000160 on non-image pairs); the remaining ~61 full-word positions (source/RE question open).
+- Bench order after EXP3098: KIT-VEC (3044, seal e4089f82..., VEC-LICM final order c27577ede) -> HINT kit (3045) ->
+  KIT-DMASK (3046, middle discard rule value 3: discard forbidden when the register is live-in to the target of an
+  edge that leaves or re-enters the region; fail-closed fallback to the safe rule) -> KIT-WAIT -> KIT-STALL.
+- Environment mechanism (proven on the bench 2026-12-04): the guest boots with the clock of its last shutdown and
+  jumps at time sync; LastBootUpTime is re-derived after the jump. Gates therefore use the host clock and counter
+  deltas (settle step v2, BOOT_HOST_EPOCH) and lastknown_fresh5 (host mtime + content equality). Post-boot Store/USO
+  burst lasts up to ~20 min (Oobe expedite task at +15 min); the settle step waits it out before any measured arm.
+- Owner word 2026-12-04 on Store auto-download and WU-delivered Defender definitions: given, mechanisms shown in the
+  bench chat, NOT applied until he confirms them there.
