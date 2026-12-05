@@ -273,6 +273,8 @@ def project_sources(out, project, overlays):
    /* PF1 (agx_win32_expand_ahead.h): this counted draw's fold outcome, and
     * the fold counters since the last present */
    unsigned windows_indirect_fold, windows_fold_counts[20];
+   /* ONE-LAUNCH (agx_win32_expand_ahead.h): tables opened, draws appended, stream draws since the last present */
+   unsigned windows_one_launch_counts[3];
    /* RC71: idle stream outputs of retired batches (agx_win32_stream_scratch.h) */
    struct agx_bo *windows_stream_spare[2][16];
    /* rc88: stream output bytes held by unretired batches, and their peak */

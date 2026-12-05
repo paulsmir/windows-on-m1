@@ -3836,6 +3836,16 @@ static void owner_fold_receipt(AGX_D3D12_OWNER *owner) {
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   AdmissionUmdDiagnostic("measure-d3d12-counted-fold", S_OK, values, 3u + AGX_WIN32_FOLD_COUNTERS);
 }
+/* ONE-LAUNCH (APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1, default off): one measure-d3d12-stream-one-launch line per
+ * present, the counters since the previous one {tables opened, draws appended to an open table, counted draws
+ * on the GPU stream path, switch state}. Printed with the switch off as well (0, 0, draws, 0). */
+static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner) {
+  unsigned counts[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
+  if (!AgxWin32AsahiOneLaunchCounters(owner->Context, counts)) return;
+  UINT values[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
+  for (unsigned i = 0; i < AGX_WIN32_ONE_LAUNCH_WORDS; ++i) values[i] = counts[i];
+  AdmissionUmdDiagnostic("measure-d3d12-stream-one-launch", S_OK, values, AGX_WIN32_ONE_LAUNCH_WORDS);
+}
 extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
   OwnerLock lock(owner);
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
@@ -3861,6 +3871,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
 #endif
   InterlockedIncrement(&owner_presents);
   owner_fold_receipt(owner);
+  owner_one_launch_receipt(owner);
   HRESULT hr = AgxWin32AsahiContextFlushForPresent(owner->Context) ? S_OK : owner_failure(owner, E_FAIL);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (SUCCEEDED(hr) && record->RenderBuffer.Transport.Token &&

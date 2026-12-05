@@ -29,6 +29,9 @@ from test_d3d10_shader_fields_init import ROOT, local_tree
 
 WINSYS = ROOT / 'drivers/apple-agx/mesa/winsys'
 EMIT = WINSYS / 'agx_win32_indirect_stream_emit.h'
+EXPAND = WINSYS / 'agx_win32_expand_ahead.h'
+SCENE = WINSYS / 'agx_win32_asahi_scene.c'
+OWNER = WINSYS / 'agx_d3d12_windows.cpp'
 SCRIPT = ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-indirect-stream.py'
 GENERATED = WINSYS / 'indirect-stream-generated/agx_win32_stream_shaders.c'
 # sha256 of the one-launch-per-draw kernel's binary words as generated before this change (both G13 targets)
@@ -150,7 +153,8 @@ class OneLaunchText(unittest.TestCase):
     def test_switch_and_append_rule(self):
         t = EMIT.read_text()
         self.assertIn('const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");\n'
-                      '   return value && value[0] == \'1\' && !value[1];', t)
+                      '   return value && value[0] == \'1\' && !value[1];', EXPAND.read_text())
+        self.assertNotIn('getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH")', t)  # one reader
         rule = t[t.index('agx_win32_stream_multi_append(struct agx_batch *launcher'):]
         rule = rule[:rule.index('\n}\n')]
         for clause in ('!m ||', 'launcher->windows_stream_multi_render != render',
@@ -183,6 +187,28 @@ class OneLaunchText(unittest.TestCase):
         self.assertEqual(manifest['outputs']['agx_win32_stream_shaders.c'], hashlib.sha256(GENERATED.read_bytes()).hexdigest())
         for name in ('agx_win32_indirect_stream.cl', 'agx_win32_indirect_stream.h'):
             self.assertEqual(manifest['inputs'][name], hashlib.sha256((WINSYS / name).read_bytes()).hexdigest(), name)
+
+
+class OneLaunchReceipt(unittest.TestCase):
+    def test_counters_and_receipt(self):
+        t = EMIT.read_text()
+        # appended: counted where the draw joins a table; opened: only after the table's launch was encoded;
+        # draws: every stream-path draw, switch on or off (after the common label)
+        self.assertIn('      ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_APPENDED];\n      goto launched;', t)
+        self.assertLess(t.index('libagx_win32_indirect_stream_multi(launcher'),
+                        t.index('++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_TABLES];'))
+        self.assertIn('launched:\n   ++ctx->windows_one_launch_counts[AGX_WIN32_ONE_LAUNCH_DRAWS];', t)
+        self.assertEqual(t.count('windows_one_launch_counts['), 3)
+        self.assertIn('   unsigned windows_one_launch_counts[3];', SCRIPT.read_text())
+        scene = SCENE.read_text()
+        fn = scene[scene.index('int AgxWin32AsahiOneLaunchCounters('):]
+        fn = fn[:fn.index('\n}\n')]
+        self.assertIn('memset(ctx->windows_one_launch_counts,0,sizeof(ctx->windows_one_launch_counts));', fn)
+        self.assertIn('out[AGX_WIN32_ONE_LAUNCH_COUNTS]=agx_win32_stream_one_launch() ? 1u : 0u;', fn)
+        self.assertNotIn('fold_enabled', fn)  # printed with the fold and the switch off as well
+        owner = OWNER.read_text()
+        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-stream-one-launch", S_OK, values, AGX_WIN32_ONE_LAUNCH_WORDS);', owner)
+        self.assertIn('  owner_fold_receipt(owner);\n  owner_one_launch_receipt(owner);', owner)
 
 
 class OneLaunchKernel(unittest.TestCase):
