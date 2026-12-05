@@ -96714,3 +96714,114 @@ EXP3098 HARDWARE ACTUAL 2026-12-05T01:15Z (KIT-BAR3-63c93bcff, standing 30.0.304
 - Dump: "BAR_DUMP fetched DUMP_FILES 241 DUMP_ZIP 29B0DA4A68636A85B4AF56239853B0FE379916A0E82E587403FC76331D62605C  sha=29b0da4a68636a85; guest copies deleted".
 - End: "END_READBACK PASS bound=30.0.3042.0 [CHECK_INSTALLED bound PASS] [PREV_STATE OK staged=1 version=30.0.3042.0 bound=30.0.3042.0 problem=0] guard=ACCEPT (nothing staged or removed; the standing 3042 stays bound)"; CHAIN3098_END rc=0. Guest up.
 - Verdict: confirmed KEEP for the lean barrier word 0x1560 (env-only on 3042). Standing unchanged (a build with the barrier on by default is the GPU line's next step).
+
+EXP3099 HARDWARE BEFORE 2026-12-05T01:56:45Z:
+KIT-VEC-c27577ede BEFORE (from KIT-CROWP-a31c66ccc; architect rulings 2026-12-04: VECLICM v2 alone as the next candidate, order
+(a) - VECLICM decided before C-ROW, each switch by its own keep rule; de951f8f as its own tag; the post-boot settle step in every kit).
+One boot. Candidate 30.0.3044.0 = AGX-VLIC2-c27577ede-signed (gpu/vec-licm c27577edeb5c7e72aec556169a18b69c8ba4482b = STANDING 3042
+source 63c93bcff + VECLICM v2 + the order fix; package SHA256SUMS 85dbcfe356dcfea6dcdaee5025a15c33d409b2bfcd68c7d2be49162463350e4e;
+the 3043 build recipe, split-replay receipt only: agx_diag_absent.py --expect split-replay). 30.0.3043.0 (41d76223d, C-ROW decided
+first) is retired unrun and refused by the boot. Staged over the STANDING 30.0.3042.0 (BASE-3042-bench, made at the STANDING switch
+after KIT-PO1S; the kit runs only after that switch), rolled back to it at the end. Pair: standing 23e826a5 + 170a91b4, contract
+reference EXP3065. Every other compiler switch is cleared in every script and refused where named.
+
+ATOMIC CONTRACT: one commit adds one feature to the standing compiler, default on with a kill switch: VECLICM v2 builds a stored
+  vector once at the end of the block before its innermost loop (instead of a collect at every store), kept per function only with
+  fewer instructions and no thread / GPR / spill / fill / scratch cost after RC122, decided on the ladder's variant BEFORE C-ROW;
+  C-ROW then applies to that result under its own keep rule. NIR is not changed; APPLE_AGX_VEC_LICM=0 (exactly "0") is the 3042
+  compile byte for byte on all 82 covered kernels (fixture) and on the hardware (the off arms' armcheck).
+
+HYPOTHESIS (H-VEC, labelled): the 3044 default returns a frame gain over the kill switch, mostly in C0 (k48 / k49: four register
+  moves per stored vec4 per loop iteration removed), with no group (k48, k49, traversal) and no frame arm WORSE.
+
+WHY THIS HYPOTHESIS:
+1. Fixture (15f906fa8 = the c27577ede compiler, 82 covered kernels; vec-compiles.json): VECLICM changes exactly 12 kernels (=
+   tests/data/vec_licm_fnv.json "on", reviewer's independent sweep identical, 0 violations of "default never worse than any kill
+   switch"): k48 801 -> 777 instructions (5400 -> 5256 bytes), k49 804 -> 780, de951f8f 1212 -> 1187; threads, GPRs, spills,
+   fills, scratch never worse; loop-body register moves of k48 / k49 fall from >= 30 to <= 20 (test_vec_licm).
+2. Apple's compile of the same loops (metal oracle): 140-142 instructions per iteration against our 172 / 177 before VECLICM; the
+   per-iteration bodies after VECLICM are at or below Apple's (reviewer C0 body read: 97efffb3 144 vs 140, b1db88bf 149 vs 142).
+3. C-ROW stays kept on k48 / k49 on the VECLICM code (fixture ORDERKEEP: k48 kept 1, 70 -> 70 waits, 777 -> 777; k49 kept 1,
+   786 -> 780), so the EXP3084 row gain (k48 dT -0.1069) is not given up there.
+
+OFF = KILL SWITCH = STANDING COMPILE: APPLE_AGX_VEC_LICM=0 selects no VECLICM: the 3042 compile (C-ROW on). On the hardware the off
+  arms must equal the 3042 reference on every compiled compute shader (ref/exp3089-fix-receipts.json, sha256
+  e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042: the EXP3089 fix-arm receipts = the KIT-PO1S PROMOTE reference,
+  180 compute receipts). The fixture off compile equals that reference on all 82 covered kernels: no tie kernels.
+COVERAGE: the fixture covers 82 of the 180 compiled compute shaders; the other 98 are held to the all-receipt rule on the hardware.
+
+de951f8f (= m205, C0 launch 117 of 128, once per frame, right after k48 and k49; NOT the traversal kernel 97ae4b027aa43c6c): the one
+  kernel where the two switches compete. With VECLICM the C-ROW variant packs worse after RC122 and C-ROW's own rule rejects it
+  (ORDERKEEP kept 0, 1191 -> 1190 unpacked; row gaps 38 against 8 with VECLICM killed), so the arms compare C-ROW's rows (off)
+  against VECLICM's 25 instructions (auto) on it. EXP3085: the de951f8f segment's gain then was not de951f8f's (its compile was
+  byte-equal across those arms), so losing its rows may cost nothing measurable - a hardware fact this kit reads.
+
+ARMS (one boot, after the post-boot settle and the perf gate; each a PERF arm with cold gate)
+  off1 | auto1 | off2 | auto2 | off3
+  - off: APPLE_AGX_VEC_LICM=0 (the only admitted compiler word); auto: no word (the 3044 default).
+  - SPLIT_TAGS=97efffb3,b1db88bf,7aa43c6c,520e6881 in every arm (k48, k49, traversal, de951f8f; looked up from vec-compiles.json).
+ARMCHECK (fail-closed; vec_check.py armcheck; vec-compiles.json sha256 69c394b81af91f70a2f8f5d79f9c5505cc348a8738bb22e3d579fd08c84f31fb)
+  - every arm: the four tracked kernels' compute receipts = the setting's offline (instrs, code); split_replays = 0 -> INVALID.
+  - off arms: every compute receipt = the 3042 reference and the same hash set (180/180).
+  - auto arms: every covered kernel: unchanged offline -> receipt = off1's; changed offline (the 12-kernel VECLICM set) -> (instrs,
+    code) = the fixture auto compile; over ALL 180 compute receipts vs off1: threads below, or GPRs / spills / fills / scratch /
+    instructions above off1 = FAIL; the same hash set as off1; the changed-set size, GPR moves and the hot uncovered kernels
+    (65e8cdbe219c5f89, bbfcb4662ad80d8f) REPORTED. Order-keep rows (C-ROW on in both settings) are REPORTED against the fixture
+    keep numbers, not ruled (architect: the rule reads shader-stats).
+  - per arm: the launch compile span (measure-d3d12-pso-eager: n, sum, span) - LAUNCH COST, reported next to the frame reading.
+  - Any FAIL makes the arm INVALID and stops the kit.
+
+READING RULE (registered; l1_summary.py vec)
+  - groups as KIT-CROWP: k48 / k49 modal shape (pooled-median dT, r floor 0.0015), traversal per launch shape (5 shapes), de951f8f
+    scene-aligned. IMPROVES / NEUTRAL / WORSE / INCONCLUSIVE / INVALID per group.
+  - FRAME WORD (as KIT-CROWP): no CI width limit; WORSE = dF >= 2 r_F and CI lo > 0; IMPROVES = dF <= -2 r_F and CI hi < 0;
+    NEUTRAL = |dF| < 2 r_F. GPU job per frame from jobsplit3.
+  - KEEP RULE: pooled auto frames (auto1 + auto2) vs the off pool: gain -dF >= max(0.05, 2 x r_F) with CI below 0; auto1 and auto2
+    agree within 2 r_F; no group WORSE among k48, k49 and traversal in either auto arm; no auto arm frame-WORSE.
+  - de951f8f is read as its own group and is outside the DROP rule: de951f8f WORSE inside a KEEP -> "PER_KERNEL_DECISION
+    de951f8f" (a later per-kernel choice between C-ROW's rows and VECLICM's form on that kernel), NOT a DROP of VECLICM.
+  - Below the line: a sub-threshold gain is DROP as a measured lever, not reinterpreted afterwards.
+  - Readings (fixed now): KEEP -> 3044's compiler is the next standing candidate (promotion by the usual runner with the auto
+    receipts dumped here as its reference); DROP -> VECLICM stays default off in the next candidate (kill switch inverted) and the
+    LAYER-LICM / rte-convert candidate is built on 3042.
+PREDICTION (registered) (inferred): compute exact / frame -0.05 .. -0.25 ms, mostly k48 / k49 (each ~24 instructions fewer per
+  iteration, loop-bound); traversal NEUTRAL (unchanged compile); de951f8f NEUTRAL or slightly WORSE (rows lost).
+
+POST-BOOT SETTLE v2 (architect kit-library change 2026-12-04; clock-skew defect 2026-12-05; v1 is the step of KIT-BAR3,
+  = KIT-BAR3-63c93bcff): step bootsettle after the suite and before the perf gate polls guest/w2-bootquiet.ps1 every 60 s. The guest
+  boots with the clock of its last shutdown and jumps at time sync (EXP3095 bridge: LastBootUpTime 22:36:48Z, host launch 23:05:22Z,
+  28.5 min early; ~1 h 07 at the 13:40Z bridge), so v2 reads NO guest time stamp: boot = BOOT_HOST_EPOCH (host clock when the kit's
+  launch brought the guest up), every poll is stamped with host time, and activity = a CHANGE between polls of the guest counters
+  (max WU-client RecordId, max AppX-deployment RecordId, the hash of the UpdateOrchestrator / InstallService last-run set) or
+  MoUsoCoreWorker present. bootquiet.py PASS when MoUsoCoreWorker is absent AND the last change is >= SETTLE_N = 4 min old (host) AND
+  the host boot is >= SETTLE_M = 16 min old; SETTLE_CAP = 30 min -> KIT_STOP "INVALID environment: post-boot settle not reached
+  (...)". Pinned (selftest BOOTQ_REAL) on the bench's REAL 2026-12-04 records re-expressed as host-stamped polls: the EXP3092 boot
+  waits until 19:58:00Z, its off1 start (19:51Z) WAITs, the EXP3090 third arm PASSes, the MoUsoCoreWorker window ends INVALID at
+  the cap; tonight's EXP3095 case (guest 28.5 min early, burst after the host boot) gives no PASS before 23:25:00Z; a v1-format poll
+  (guest stamps) never PASSes. Other kit steps reading guest times (checked 2026-12-05): tdr() counts Display 4101 events after the
+  guest's own LastBootUpTime (guest vs guest clock, not exposed); age() boot_age_s is logged only and the gm_run start / end age pair
+  only detects a reboot (a forward sync jump cannot fake one); the WU-at-end rule reads MoUsoCoreWorker's cpu_s, its start= stamp is
+  logged only; the Defender judge compares version strings; the stop path's 240-min WER window is guest vs guest clock.
+
+CORRECTNESS: TOOL_SUITE e2459 119 / 0 on the candidate (default = VECLICM on) before any GM run; per arm: DISPLAYED / no reset, TDR
+  4101, BUGCHECK, device-removed line or WER -> stop.
+EXPECTED: suite 119 / 0; every armcheck PASS; FAILURE CRITERIA: any correctness or standing gate FAIL, reset / TDR / WER / bugcheck,
+  image corruption, an armcheck FAIL.
+RECOVERY: as the kit family; DR2 rollback removes the candidate and restages the STANDING 3042 (binds at the next standing boot).
+BENCH TIME: launch ~2 min, validity / qgate / settle / suite ~5 min, post-boot settle 0-20 min (overlapped), perf gate ~7 min, five
+  arms ~21 min, rollback ~3 min: ~40-55 min. DISK: 7 GM UMD logs ~2.0 GB peak on the host before the lossless gzip.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+Run: CAND_DIR=<experiments>/AGX-VLIC2-c27577ede-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-vec; final
+  lines evidence/gate/l1-summary.txt "VEC_VERDICT VECLICM-V2 auto dF ... -> KEEP|DROP (...)" and (if so) "PER_KERNEL_DECISION
+  de951f8f"; boot.log BASE_RESTAGED.
+
+BENCH ADDENDUM (KIT-VEC, before the run, 2026-12-05):
+- Kit KIT-VEC-c27577ede: SHA256SUMS e4089f82 (81 entries, shasum -c bad 0, no .pyc listed; verified by the architect 23:54Z and the bench 23:54:52Z), BEFORE-VEC e174f5ba, BASE.env 30.0.3042.0 / 23e826a5 / 170a91b4 (BASE-3042-bench sheet cd37ed8f). Candidate AGX-VLIC2-c27577ede-signed 30.0.3044.0 (SHA256SUMS 85dbcfe3, bad 0), staged over standing 3042, rollback to 3042. Kit gate: agx_diag_absent PASS with --expect split-replay (diagnostic build, as designed).
+- Selftest on a hash-verified writable copy (sealed dir read-only); the first attempt 23:55Z was cut by the bench's own 400 s cap (rc=142, no kit failure); rerun result in the EXP3099 ACTUAL.
+- Run: same live guest as EXP3098 (3042 bound, END_READBACK PASS 01:08:09Z): CAND_DIR=<candidate> k48-boot.sh 3099 3098 EXP3098-bar3 <this body>; evidence EXP3099-vec. Arms off1 | auto1 | off2 | auto2 | off3 (off = APPLE_AGX_VEC_LICM=0, auto = no word). Settle v2 anchors on BOOT_HOST_EPOCH (host clock). A "PER_KERNEL_DECISION de951f8f" line inside a KEEP is expected behaviour.
+- Defender: manual -MMPC signature step (sigupdate-step-mmpc.sh aceeaa57) run by the arm script right before SIGAT (definitions 1.463.608.0 since 23:07Z; a release is expected ~01:30-02:00Z); the chain then prints SIGUPD_SKIPPED_BY_KNOB with that result (template v5's own step is the WU variant). DEFJUDGE per arm.
+- Memory: p1 of EXP3098 fell 16 MB under the 3700 MB start gate; start_avail per launch is reported in the ACTUAL.
+- Chain from chain-template-v5 (lastknown_fresh5); chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending). Store AutoDownload / Defender FallbackOrder: not applied (waiting for Pavel's confirmation).
+- Launcher launch-kbd3099.sh sha256 1d80521054bd9de8 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 08ffd44c1.
