@@ -3498,3 +3498,87 @@ NOT DONE / NOT PROVEN: hardware; the planet shader's numbers come from the fixtu
 off the guest receipt (36); no pinned test for the fragment path; the pairing "kernel time follows inner-loop
 instructions" is an assumption (the line's executed-count ratio for C4 was 1.06-1.07); the 0.017-0.025 ms per folded
 kernel is 16.1's model, which was wrong in sign on KIT-STHR's grid question (35) though not on the per-launch cost.
+
+## 64. Does time follow instruction count? Past results against two static predictors (2026-12-05 02:57Z)
+
+Asked by the architect after EXP3099 (VEC-LICM DROP). Sources: `l1-summary.txt` of EXP3084 and EXP3099, the ledger
+entries of EXP3083 / EXP3085 / EXP3089, GPU_CURRENT_STATE for EXP2324 (cut ladder), EXP3023 (k48 mutations on Apple's
+binary), EXP3048 (transplants); static counts made today with the fixture on the 3042 source (`APPLE_AGX_SCHED_ROW=0`
+for "before C-ROW", `APPLE_AGX_VEC_LICM` for VEC) and on the oracle listings, one counting script for both sides.
+
+Answer: (b) with a partial (a). No static predictor fits the SIZES. Instruction count is refuted as a predictor for
+the C0 kernels. One static feature fits the sign and the zero / non-zero of every counted result and the sizes
+within a factor of three: the number of device-load ISSUE RUNS.
+
+Definition. Issue run = a maximal run of adjacent device-load instructions. Break = a second or later run inside
+one group of loads collected by the same wait(s), i.e. another instruction sits between two independent loads.
+
+### 64.1 Static counts (M), whole kernel: device loads / issue runs
+
+| kernel | ours before C-ROW | ours 3042 | Apple twin |
+|---|---|---|---|
+| k48 97efffb3 | 69 / 69 | 69 / 42 | m207 73 / 39 |
+| k49 b1db88bf | 71 / 71 | 71 / 55 | m208 74 / 39 |
+| traversal 7aa43c6c | 54 / 54 | 54 / 54 (C-ROW leaves the listing identical) | m183 53 / 22 |
+| de951f8f | 88 / 88 | 88 / 58 | m205 87 / 43 |
+| C4 bdb1944a | 92 / 91 | 92 / 91 (identical) | m164 62 / 28 |
+| planet fragment shader | - | 187 / 162 (C-ROW is compute only) | m245 137 / 61 |
+
+Apple's compiler issues the loads of a group back to back: breaks 0, 0, 0, 1, 1, 1 in the six listings. Ours at
+3042: 4, 5, 22, 8, 55, 78. VEC-LICM and PO1 change neither loads nor runs in the four C0 kernels (M).
+
+### 64.2 Results against the two predictors (ms per launch unless marked)
+
+"Run rule" = dT / T = 0.375 x (change of runs / runs), the factor fitted on row 1 only.
+
+| # | result | instructions | runs | measured | instruction rule | run rule |
+|---|---|---|---|---|---|---|
+| 1 | C-ROW k48 (EXP3084) | 0 | -27 of 69 | -0.1069 (0.7299 -> 0.6229) | 0 | fitted |
+| 2 | C-ROW k49 | -6 | -16 of 71 | -0.0079 (0.2610 -> 0.2531) | ~0 | -0.022 |
+| 3 | C-ROW traversal | 0 | 0 | +0.0004 | 0 | 0 |
+| 4 | C-ROW de951f8f | 0 | -30 of 88 | -0.013 same boot (neutral); -0.087 / -0.096 promotion boot (INVALID) | 0 | -12.8 % of its time |
+| 5 | VEC k48 (EXP3099) | body 172 -> 144 | 0 | -0.0010 | up to -0.025 (loop + pre-loop = 0.155 of 0.794, EXP2324) | 0 |
+| 6 | VEC k49 | body 177 -> 149 | 0 | -0.0015 | same order as row 5 | 0 |
+| 7 | VEC de951f8f | body 874 -> 850 (-2.7 %) | 0 | -0.0128 / -0.0180 | -2.7 % | 0 |
+| 8 | PO1 (EXP3089), frame | 0 in the four | 0 | +0.0023 | 0 | 0 |
+| 9 | m183 for our traversal (EXP3048), frame | body 602 vs 561: Apple LONGER | -32 of 54 | -0.3185 of about 1.81 | Apple slower | -0.40 |
+| 10 | EXP3023 M2: an add before each load in Apple's k48, 30 sites | +30 | +30 breaks | +0.0941 | - | 0.0031 per break; row 1 gives 0.0040 |
+| 11 | EXP3023 M4a / M4b: extra instructions in / before the loop | more | 0 | NONE | slower | 0 |
+| 12 | EXP3023 M1: wait split | 0 | 0 | NONE | 0 | 0 |
+| 13 | EXP3023 M3: cache and discard marks removed | 0 | 0 | +0.0207 of 0.5416 | 0 | 0 |
+
+- Instruction rule: wrong in rows 1, 5, 6, 9, 11 (zero where 15 % was measured; 25 times too large in row 5;
+  wrong sign in row 9). Right only in row 7.
+- Run rule: right sign and right zeros in rows 1-6 and 8-12. Sizes: row 2 over by 2.8 times, row 9 over by 1.26,
+  row 4 between its two readings. Rows 1 and 10 price one break in k48 independently at 0.0040 and 0.0031 ms.
+- Residuals the run rule leaves: row 7 (-0.015, unexplained); row 13 (the hint term, 3.8 % of k48, a separate and
+  smaller effect); Apple's binary against ours AFTER C-ROW: k48 0.6229 vs 0.5416 = 0.081 where 3 runs predict
+  0.017; k49 0.2531 vs 0.1759 = 0.077 where 16 runs predict 0.028 (cross-boot). About 0.11 ms on k48 + k49 is
+  explained by neither count.
+- My own miss: rows 11 and 12 were on record since 2026-11-27 and already said that added instructions cost
+  nothing in k48. VEC-LICM's null was predictable from them; 17.3 and 20 did not weigh them.
+
+### 64.3 Predictions
+
+- LAYER-LICM on C4: loads 92, runs 91 with the switch off and on (M, fixture). Run rule: 0.00. The range registered
+  in 63.3 (C4 -0.05..-0.15, R5 3D -0.03..-0.12) rests on the instruction rule alone and is WITHDRAWN as my
+  expectation. What still speaks for it is one point each way: row 7, and the cross-system ratio (our inner body
+  48.3 vs 43.6 = 1.108 against a slope of 1.09-1.10). C4's hot loop holds no device load (one texture sample and
+  one wait per iteration on both sides), so the run rule has nothing to measure inside it, and no past result
+  tests an instruction-only change in a direct full-grid kernel. A LAYER arm is therefore a test of that regime,
+  more likely near zero than in the old range. Not worth a kit of its own; a spare arm at most.
+- DISCARD value 3: instruction stream unchanged, so both rules say 0. The only measurement of the hint term is row
+  13: removing cache AND discard marks from Apple's k48 cost 0.0207 ms (3.8 %). Ours already carries cache marks
+  and value 3 sets fewer discard marks than Apple. So k48 at most -0.02; pro rata over the four heavy C0 kernels
+  at most about -0.11 (I); expected well below that, likely under the 0.05 keep line. The existing m183 blobs with
+  the marks cleared are the cheaper way to size it before a compile-wide kit.
+- What the run rule ranks first instead: the breaks C-ROW does not remove. Above Apple's count: traversal 32
+  (measured gap 0.3185; C-ORDER's rounds returned 0.024 of it), C4 63, planet fragment shader 101, k49 16,
+  de951f8f 15, k48 3. Why C-ROW leaves traversal and C4 identical (keep rule refusing, or the form not matching)
+  is not traced; that is an offline question. C-ROW on the planet shader was "not tested" in section 12; the
+  fixture lift now compiles it and shows 78 breaks.
+
+NOT VERIFIED: every count is static, not executed (C4's and the planet shader's breaks sit in outer bodies, their
+hot loops have none, so no size follows); thread populations of the indirect C0 kernels are in no receipt; rows
+9, 10 and the after-C-ROW comparison are cross-boot; the C-ORDER arms were not counted; "before C-ROW" is the 3042
+source with the switch off (k48 801 instructions as the receipts, k49 810 vs 804), not the 3022 package.
