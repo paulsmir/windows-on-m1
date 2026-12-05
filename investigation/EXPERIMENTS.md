@@ -96598,3 +96598,107 @@ EXP3095-std / chain3096 + chain3097 HOLDS 2026-12-04 (bridge done, KIT-BAR3 not 
 - chain3096 HOLD 23:07:32Z: "LASTKNOWN_FRESH FAIL record_utc=2026-12-04T22:37:07.4208353Z prev_guest=EXP3095-std launch_start=23:05:02Z(lc) end=LIVE@23:07:32Z run_uefi_pid=47849". Mechanism (inferred from two cases, architect): the guest comes up with the clock of its last shutdown (no persistent RTC under the hypervisor) and jumps when time sync lands; skew = downtime (28.5 min after EXP3094's 22:36:43Z end; ~1 h 07 at the 13:40Z EXP3088 bridge, whose System-log boot record reads 12:33:47Z). The record was written by this bridge's launcher at 23:05Z host time with the stale guest clock.
 - lastknown_fresh4 (same-boot rule via LastBootUpTime) passed its selftest at 23:09:57Z but chain3097 HOLD 23:12:18Z: "LASTKNOWN_FRESH FAIL rule=no-same-boot(record boot 2026-12-04T22:36:48 guest 2026-12-04T23:05:31) ..." - Windows re-derives LastBootUpTime after the clock jump. v4 REJECTED (file kept as lastknown_fresh4-REJECTED.py).
 - lastknown_fresh5 (architect rule: live session + record file host mtime >= launch start + record fields utc/boot/appl0002/staged equal to <dir>/evidence/agxpkg-post.json; no guest time) 5021499a, selftest 4 real cases PASS; chain-template-v5 3637f856; chain3098 939a7fcb armed for SIGAT 00:05Z (all chain HHMMSS waits after 00:00Z, epoch wrapper to 00:01Z).
+
+EXP3098 HARDWARE BEFORE 2026-12-05T00:18:52Z:
+KIT-BAR3-63c93bcff BEFORE (from KIT-BAR-a31c66ccc; architect order 2026-12-04 after EXP3092; KIT-BAR ruling 2026-12-04 after the
+reviewer's RE of Apple's G13 user driver): Apple's compute barrier word between consecutive application dispatches, env only, on
+the STANDING build. One boot, NO package change: the standing 30.0.3042.0 stays bound (source
+63c93bcff21d88797402190bb8e26dbb14988d83, package AGX-PO1S-63c93bcff-signed SHA256SUMS
+f05d15ea0b5610c81c9b2038e8a65aca8d81936ae42ea3821c6c722b0d40a59d, bench base dir BASE-3042-bench made at the STANDING switch after
+KIT-PO1S; the kit runs only after that PROMOTE; the STHR no-stage boot). The barrier switch, its bits override, the job receipt and
+the shader-dump words are present in the 3042 Arm64 UMD (selftest SWITCH_STRINGS).
+WHY KIT-BAR3 (EXP3092 KIT-BAR, KIT_STOP in arm b1, no verdict, GPU healthy): "KIT_STOP BAR arm b1 INVALID: BAR_BARGATE FAIL kind=b
+  rows=4888 modes=[0, 1] lean_words=0x60001560 lean=737262 full=257794 per_present lean 173.8 full 60.8 | modes [0, 1] (need [1])".
+  Receipt rows of b1 (all pid 5420, the GM process): 12 rows with mode 0 are all-zero (word 0, lean 0, full 0) - submits that wrote
+  no CDM barrier at all (the first rows of the process); every row with a barrier is mode 1, word 0x60001560. The lean path worked
+  as designed: 173.8 lean + 60.8 full = 234.6 per present against 232.1 full per present in the off case (EXP3086 p1); the 60.8 are
+  driver launches and stream ends, full by design. The defect was the gate: it read a mode from rows that describe no barrier.
+  FIX (bar_summary.py bargate): only rows with lean + full > 0 carry a mode (the empty rows are counted and printed); b: those rows
+  mode 1, word 0x60001560 and lean >= 40 per present (LEAN_MIN_PER_PRESENT; the registered floor of ~43 application pairs per
+  frame, COVERAGE); bsuite (the suite under b, step suiteb): the same without the per-present floor; off: those rows mode 0, lean 0.
+  The REAL EXP3092 b1 and suite-under-b rows are selftest fixtures (b1 PASS as b, FAIL as off; one live mode-0 row FAIL; a lean
+  floor breach FAIL). Lesson (kit library): a first-of-its-kind arm gate needs a real fixture or a WARN-only first arm.
+  The suite under b exercised the lean word ONCE in 119 tests (lean=1, full=228): correctness of the word is
+  NOT covered by the suite; it is covered by DISPLAYED + the per-arm image / device-removed / reset checks in the GM arms.
+
+ATOMIC CONTRACT: one variable, bits 0..19 of the CDM barrier word written between two consecutive APPLICATION dispatches of one CDM
+stream: 0x600fffff (Asahi / ours, off) -> 0x60001560 (b: APPLE_AGX_D3D12_LEAN_CDM_BARRIER=1 + APPLE_AGX_D3D12_LEAN_CDM_BITS=0x1560).
+Driver launches (precompiled libagx kernels incl. the indirect expansion stream, compute blits) keep 0x600fffff on both sides, and
+every stream end keeps it (agx_win32_cdm_barrier.h, R). APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1 (receipt only) is set in EVERY arm.
+HYPOTHESIS (H-BAR, labelled): the full flush word after every dispatch (bits 0-19, incl. the USC cache invalidate) costs GPU time
+on GravityMark's ~170 application dispatches per frame that Apple's word (bits 5, 6, 8, 10, 12) does not.
+WHY THIS HYPOTHESIS:
+1. RE (reviewer, Apple's AGXMetal13_3, notes F1 and 07a930324; R in assembly unless marked I): a serial compute encoder emits one
+   barrier after EVERY dispatch, 0x60000160 or 0x60001560 (the latter when the earlier kernel's slot mask touches the
+   texture-path mask, I: texture / image use); 0x600fffff occurs nowhere in Apple's driver; bit 3 is never set in a compute
+   barrier; nothing writes bits 0, 9, 11, 13, 16-19 (immediates searched).
+2. Ours (R): Asahi's agx_cdm_barrier sets bits 0..19 after every launch "to be safe" ("Until we know what bits mean what
+   exactly", libagx_dgc.h); EXP3086 p1 (3040): 232.1 full barriers per present (measure-d3d12-cdm-barriers, mode 0).
+3. EXP2036 (10-28, old stack, word 0x60000168, mode 1): "neutral", one run per arm with "within thermal noise" differences of
+   2-6 % - no paired off arms, no CI; it did not test Apple's word and could not resolve a 0.05 ms effect.
+COVERAGE (labelled): mode 1 makes lean every barrier between two consecutive application dispatches; per frame (EXP2862 A1): 173
+  application dispatches, 77 indirect, 63 driver launches -> at most ~169 app pairs, at least ~43 (each driver launch breaks up to
+  two); EXP2036 (old stack) 154 lean / 83 full per submit. MEASURED here: lean and full per present from the b arms' receipt
+  (BAR_BARGATE line), reported in the ACTUAL.
+CORRECTNESS (pre-registered): TOOL_SUITE e2459 119 / 0 UNDER THE b ENV (step suiteb, before the GM arms; the suite carries compute
+  image compares) - else stop; per arm: DISPLAYED / no reset, TDR 4101, BUGCHECK, device-removed line or WER; compile receipts =
+  the 3042 reference (ref/exp3089-fix-receipts.json sha256 e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042 = the EXP3089
+  fix-arm receipts, the KIT-PO1S PROMOTE reference; 180 / 180: the word changes no compile); the counted-path / fold invariants; the barrier receipt on the rows with lean + full > 0: b arms mode 1, lean
+  word 0x60001560 and lean >= 40 per present; off arms mode 0, lean 0. Any FAIL stops the kit.
+ARMS (one boot, after the standing perf gate; PERF arms with cold gate; no SPLIT_TAGS): off1 | b1 | off2 | b2 | off3.
+READING RULE (registered; bar_summary.py read = the STHR reader with b arms)
+  - KEEP RULE: jobsplit3 v3 compute_exact_ms_per_frame, d = mean(b1, b2) - mean(off1, off2, off3); KEEP when -d >= max(0.05, 2 x off
+    spread) AND the paired block-bootstrap CI hi < 0 AND no group WORSE (C0 / C2 / C4 / C6 exact, R1 / R3 / R5 / R7 spans; WORSE =
+    arm - mean(off) >= max(0.01, 2 x that group's off spread)) AND the fold placement 2/1/4 and counts hold in every arm.
+  - Readings (architect, fixed before data): KEEP -> the standing default through a package with the _IMG split (APPLE_AGX_D3D12_
+    LEAN_CDM_BITS after a buffer-only writer = 0x160, _BITS_IMG after a writer that touched a texture or image = 0x1560) and a
+    promotion; sub-threshold -> the cost is in bits 5/6/8/10/12 themselves or in the launch, and the next and LAST barrier arm is
+    0x160 on buffer-only pairs in the _IMG package; any reset / corruption -> stop, record, line closed until the reviewer reads
+    what Apple relies on.
+  - BELOW THE LINE: a sub-threshold gain is DROP as a measured lever, not reinterpreted afterwards as a KEEP of this kit.
+  - INFORMATION: b1 vs b2; BAR_GROUP_DF per compute group; lean / full per present; Kernel-group numbers are absolute here (no
+    split replay); from split arms they are relative only (EXP3085: split replay costs C0 +0.12 ms exact and ~1.2 ms other).
+PREDICTION (registered, inferred): if the cost is the drain of the full flush, mostly in C0 (128 dispatches, many tiny) and C2 (38):
+  compute exact -0.05 .. -0.30 ms/frame (the GPU-COLD-3 per-launch bound <= ~5 us x ~170 pairs is the ceiling, 0.85 ms); if the
+  cost is the launch itself, ~0.
+TAGGED LAST STEP (architect, diagnostic item 6): after the verdict line, ONE unmeasured GM PERF run tagged dump with
+  APPLE_AGX_D3D12_SHADER_DUMP_DIR=C:\Users\pavel\gmdump + SHADER_DUMP_ALL=1 + SHADER_DUMP_NIR=1 (env only; refused in every other
+  run); the dump dir is zipped on the guest, fetched hash-verified, the guest copies deleted; read by no verdict (DUMP_RUN=0 skips).
+POST-BOOT SETTLE (architect kit-library change 2026-12-04; KIT-BAR3 = KIT-BAR2 + this step; KIT-BAR2 superseded unrun (= KIT-BAR2-63c93bcff)):
+  Store / USO / AppX activity is event-triggered ~0-20 min after every guest BOOT (bench records 2026-12-04, fixture
+  guest-uso-store-records-2026-12-04.txt: "Start Oobe Expedite Work" 15:05 / 15:07 after the EXP3089 / EXP3092 boots, Store
+  OfficeHub download attempts (WU id 31) and scans (id 26) right after the kit boots); EXP3092 off1 (boot 19:38:38Z, WU id 26
+  19:49:49Z, Oobe 19:53:45Z, arm 19:51-19:54Z) fell into it. Step bootsettle, after suiteb and before the perf gate (the first
+  judged GravityMark run), polls guest/w2-bootquiet.ps1 (WU client events, AppX deployment events without the AppXSvc lifecycle
+  ids, UpdateOrchestrator / InstallService task last runs - the guest's Task Scheduler history is disabled - all counted only
+  after the boot; MoUsoCoreWorker presence) every SETTLE_POLL = 60 s; bootquiet.py: PASS when MoUsoCoreWorker is absent AND the
+  last such event is >= SETTLE_N = 4 min old AND the boot is >= SETTLE_M = 16 min old; SETTLE_CAP = 30 min after the first poll
+  (or without a readable poll, host clock) -> KIT_STOP "INVALID environment: post-boot settle not reached (...)", nothing
+  measured. validity, qgate, settle, suite and suite-under-b run inside the window. Pinned on the REAL records (selftest
+  BOOTQ_REAL): the EXP3092 boot waits until 19:58:00Z (first PASS, 4.2 min after Oobe 19:53:45Z; off1's real start 19:51Z
+  WAITs); the EXP3090 boot's third arm (off2, 17:44:39Z) PASSes; the MoUsoCoreWorker window 15:44:47-16:49:18Z ends INVALID at
+  the cap. Caveat (labelled): the EXP3090 boot's own Oobe run time is not recorded (LastRunTime is overwritten); if it ran at
+  boot + ~15:05 (17:40:44Z) the third arm would have waited ~5 s longer. Polls: evidence/gate/bootq.txt; lines BOOTQ_SETTLE and
+  BOOTQ_SETTLE_RESULT in boot.log. Bench time: + 0-20 min, mostly overlapped by the suites.
+EXPECTED: suite under b 119 / 0; every gate PASS; FAILURE CRITERIA: any correctness or standing gate FAIL, reset / TDR / WER /
+  bugcheck, image corruption.
+STOPS / RECOVERY: as the kit family; nothing is staged or removed; the bound 3042 is read back at the end (END_READBACK); the barrier
+  words exist only in the arm processes' environment (no device switch, nothing persists).
+BENCH TIME (I, EXP3089 / STHR as the measure): launch ~2 min, validity / qgate / settle / suite / suite-under-b ~3 min (qgate up to
+  15), perf gate ~7 min, five arms ~21 min, dump run ~4 min, end ~1 min: ~38 min.
+DISK: 8 GM UMD logs ~2.3 GB peak on the host before the lossless gzip; the dump zip ~10-50 MB.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+Run: CAND_DIR=<experiments>/AGX-PO1S-63c93bcff-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-bar3;
+  final line evidence/gate/bar-summary.txt "BAR_VERDICT LEAN_BARRIER_0x1560 dF ... -> KEEP|DROP (...)".
+
+BENCH ADDENDUM (KIT-BAR3, before the run, 2026-12-04):
+- Kit KIT-BAR3-63c93bcff: SHA256SUMS 38aa0c60 (69 entries, shasum -c bad 0; verified by the architect 20:29Z and the bench 20:29:34Z), BEFORE-BAR3 b110c6de, BASE.env BASE_DIR=BASE-3042-bench (sheet-hashes cd37ed8f, created 22:37:43Z after EXP3094 PASS), BASE_VERSION 30.0.3042.0, m1n1 23e826a5 + Mu 170a91b4. CAND_DIR = the standing 3042 package AGX-PO1S-63c93bcff-signed (SHA256SUMS f05d15ea). Nothing staged. KIT-BAR2 0dfd7c69 superseded unrun.
+- Selftest on a hash-verified writable copy (sealed dir read-only): "SELFTEST_PASS" 20:31:14Z; afterwards 7 sealed tools/__pycache__/*.pyc differ in the copy (regenerated by the selftest; every .py/.sh unchanged) - packaging note to the GPU line; the sealed dir is read-only so the launch cannot rewrite them.
+- Run (fourth chain: chain3096 HOLD 23:07:32Z and chain3097 HOLD 23:12:18Z on the last-known gate; v4 rejected): same live guest as the EXP3095-std bridge (host-clock boot 23:05:22Z run_uefi start; guest LastBootUpTime reads 22:36:48Z = skewed), then CAND_DIR=<standing 3042 package> k48-boot.sh 3098 3095 EXP3095-std <this body>; evidence EXP3098-bar3. Kit step 5b post-boot settle (N=4, M=16, cap 30 min, poll 60 s): an "INVALID environment" stop at the cap is reported as environment, not as a kit failure. First b arm watched live (first-run gate); on GPU reset / TDR / timeout / device-removed the KMD receipts are read before any devnode removal; rollback = reboot of the standing profile.
+- Shader dump run at the end: guest C: free space checked before arming; the dump dir is fetched and deleted per the kit.
+- Chain: genchain.py from chain-template-v5 (= v3 with lastknown_fresh5.py: host-mtime + content rule for a live session, no guest time). SIGUPD_SKIP=1: definitions 1.463.608.0 from the 23:07:32Z -MMPC step after the bridge. WU NoAutoUpdate=1 applied 14:45:08Z. Store AutoDownload and Defender FallbackOrder: owner word ~20:41Z, mechanisms shown to him ~21:22Z, NOT applied for this run unless he confirms before arming (then applied in the gap before the bridge and recorded here).
+- Gates and watchers: lastknown_fresh3 vs EXP3094-lev-l1proof (pre-bridge) and EXP3095-std (live); diskgate2 x2; diskwatch3, defwatch2 + defjudge, v857watch, hostsuitewatch7. chainlint PASS last before arming; armed from /tmp with HS_ROOT = the wrapper pid.
+- Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
+- Guest clock skew (mechanism inferred from two cases, architect): the guest comes up with the clock of its last shutdown (no persistent RTC under the hypervisor) and jumps when time sync lands; skew = downtime (28.5 min after EXP3094's 22:36:43Z end; ~1 h 07 at the 13:40Z bridge). Tonight the kit's BOOTQ boot reference (guest timestamps) is unreliable; the real boot is the host-clock bridge launch 23:05:02Z (run_uefi start 23:05:22Z). The kit starts > 30 min after that, past the post-boot burst, so the settle step cannot pass early on the skewed stamp.
+- Launcher launch-kbd3098.sh sha256 c0221b0d1b6e5d75 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 61d50f478.
