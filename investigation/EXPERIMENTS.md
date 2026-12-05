@@ -96960,3 +96960,11 @@ EXP3101 HARDWARE ACTUAL 2026-12-05T05:40Z (std proof boot of the 3047 standing p
 - End: "STANDING_RESTORED from STANDING.json.pre-lev3101-20261205T045501Z.bak" (= the switched file; STANDING.json still 180d370e, accepted 30.0.3047.0); CHAIN3101_END rc=0.
 - BASE-3047-bench created 05:33:53Z by mkbase3047.sh 45a34ea5: 8 files, pinned.cer 97145866, sheet-hashes.txt 682d791d0b302ea6a01119d100272d127023dc06842fe2febac4a01fca21bb13; signer = pinned.cer.
 - Verdict: confirmed (3047 standing validated).
+
+EXP3102 HARDWARE BEFORE 2026-12-05T06:50:03Z:
+Bridge standing boot EXP3102-std (no measurement): STANDING pair m1n1 23e826a5 + Mu IRQ01 170a91b4 with the standing GPU package 30.0.3047.0 (validated EXP3101); guest LEFT UP for the KIT-HINT kit boot EXP3103, which stages its candidate on the previous boot's guest.
+WHY: EXP3101 (3047 std proof boot, l1guard2) ended with its launcher (guest down); the kit stages on a running standing guest (architect 2026-12-04: "stages on a running standing guest, ends that boot itself"). Boot script std-l1prod.sh 92e3ba4d (unchanged; boots whatever is bound: 3047 since EXP3100 PROMOTE_KEEP).
+After the boot (chain3103, genbridge.py --mmpc --fresh5 from chain-bridge-template-v3): APPL0002 status OK with drv=30.0.3047.0 and the PAIR line 23e826a5/170a91b4, else stop and recovery path; WUTITLE read (read-only); Defender pre-series step with -MMPC (owner decision 2026-12-03; bridge template v2); AppX/MoUsoCoreWorker quiet loop.
+Gates: STANDING.json names 23e826a5+170a91b4 (accepted 30.0.3047.0); lastknown_fresh3 PASS vs EXP3101-lev-l1proof before the boot; diskgate2.
+Standing items: Wi-Fi not up (no profile; owner action pending). Power: host-Mac port + hub charging input. Recovery: ordered end / recover.sh on the standing pair; 3042 record + .pre-pkg3047 backups = package recovery. Evidence .local/experiments/EXP3102-std/.
+- Launcher launch-kbd3102.sh sha256 fed78800aafce545 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c7f4b4de9.
