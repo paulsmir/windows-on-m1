@@ -4736,3 +4736,87 @@ What this changes on our side (I):
 
 The full reader output of the host canary is kept untracked under `.local/gap-review-macos-host/`.
 NOT PROVEN: any of the above on the M1; the session on the bench machine is still needed for times.
+
+## 80. How a GPU-driven draw list reaches the geometry stage: Apple's driver, Asahi, and our options (14:04Z)
+
+Ordered by the architect. Sources: Apple's G13 user driver as shipped on the host (macOS 27; the same caveat as
+section 21: not the bench machine's 15.7.8 build; disassembly untracked under
+`.local/reference/agxmetal13_3-host-macos27`), the pinned Mesa tree under `.local/reference/mesa`. CA = confirmed
+in assembly (call structure, symbol names), R = read in source, I = inferred.
+
+### 80.1 Apple: the draw list is consumed inside the render job's own geometry stage
+
+- The render encoder's "execute commands with an indirect range" entry binds the range buffer as a resource of
+  the pass and calls one common function (CA). That function contains NO compute dispatch and no call into the
+  compute path. What it does call (CA): the vertex-program emitter twice, the primitive-type encoder twice, a
+  "state-load program" emitter four times, and the ordinary render-state emit.
+- The class that owns this path has four named pieces (CA, names): a "range execution" program variant, a "VDM
+  patch-up" program variant, "patch the vertex control stream and reset", and the state-load program emitter.
+  "Variant" is the driver's word for a vertex or fragment program, as opposed to the compute side of the same
+  feature, which has a "range execution SHADER" and a "patch execution SHADER" of its own.
+- Reading (I): for a render pass the driver puts two internal draws into the pass's own control stream. Their
+  vertex programs run in the geometry stage, read the range from the application's buffer, and patch the part of
+  the control stream that follows so that it links into the prepared commands of the indirect command buffer
+  (the function builds stream-link headers, CA: the link block type constant is OR-ed into four words). The
+  prepared commands themselves live in GPU memory as stream fragments written when the application encoded them.
+- So Apple neither hands the hardware an application-written stream as it is, nor runs a hidden compute kernel
+  in a compute job. It runs a small PROGRAM IN THE GEOMETRY STAGE that edits the stream ahead of the reader.
+- This explains the stage data without anything else: R5's first pass needs only the range buffer and the
+  prepared commands. Neither is written by C4 (one image-writing dispatch), so its geometry stage starts beside
+  C4 in every frame and only its pixel stage waits for C4's image. A pass whose range IS written by the compute
+  just before it must wait, which fits R1 and R3 never starting early (I).
+- NOT READ: the two programs' code, the exact words they patch, what the "reset" restores, how the reader is
+  kept from running past the patch point before it is written (a barrier word in the stream is the obvious
+  candidate; the stream's barrier has a cache-invalidate bit), and the blit-encoder helpers named "copy / reset
+  indirect command buffer with the geometry stage", which show the same technique used for copies.
+
+### 80.2 Asahi / Mesa: a compute kernel every time; the stream has call and return but no counted form
+
+- Stream format (R, `src/asahi/genxml/cmdbuf.xml`): the vertex control stream has a link block with a "with
+  return" bit (a call), a barrier block with a "returns" bit (the return), and a draw block that can take its
+  arguments from an "indirect buffer" address: one draw whose counts are read from memory. There is no block
+  that repeats, counts from memory or branches on memory. The file's own comment says conditional branching
+  and calls "may be supported" by analogy with another vendor's format: not established.
+- Helpers (R, `src/asahi/libagx/libagx_dgc.h`): jump, call and return writers for both streams, meant for
+  kernels that write stream fragments on the GPU.
+- OpenGL driver (R, `src/gallium/drivers/asahi/agx_state.c`): a single indirect draw is native (the draw block
+  reads the argument buffer). Anything with a draw count from memory, or needing primitive-restart unrolling,
+  goes through a compute kernel that writes a stream fragment into a heap, and the main stream calls it.
+- Vulkan driver (R, `src/asahi/vulkan/hk_cmd_draw.c`, the indirect-count entry): a compute kernel over the
+  maximum draw count copies the records into a private buffer and neutralises those past the count; then the
+  CPU emits one native indirect draw per record up to the MAXIMUM count. With GravityMark's maximum of 120000
+  per call that is 120000 draw blocks per call; not usable here.
+- So Asahi has no path without a compute kernel for a GPU-side count, and nothing in Mesa uses a geometry-stage
+  program to edit the stream. Our expansion kernels are Asahi's design, tuned (capacity sizing, folding).
+
+### 80.3 Options for ExecuteIndirect with a count buffer, ranked
+
+Sizes on our side: R5's wait before its pixel stage up to 0.14-0.15 ms; the seven kernels 0.12-0.16 ms per
+frame by the model of 16.1 (four of them in C4: 0.07-0.10).
+
+| option | removes | interface risk |
+|---|---|---|
+| A. Apple's way: an internal draw at the head of the pass whose vertex program reads the count and the records and writes the draw blocks into stream space the main stream then calls | all seven kernels and R5's dependency on C4: up to 0.25-0.30 ms | high. Unknown: whether the stream reader sees words written by a geometry-stage program earlier in the same stream, what must separate writer and reader, whether a vertex program may write memory in that position on our firmware interface. Nothing in Asahi does it |
+| B. keep the kernels, place them in the batch that last wrote the count (74.4 step 1), then the waiver steps | R5's dependency (up to 0.14); no kernel time | low: all on interfaces we use; five steps |
+| C. one expansion launch per pass instead of one per draw | 0.05-0.075 in C4, one launch in C0 | low |
+| D. Asahi's Vulkan form (neutralise + native draws up to the maximum) | nothing: still a kernel, and 120000 draw blocks per call | not usable |
+
+B and C can be combined and are independent of A. A is the only one that reaches Apple's structure.
+
+Smallest hardware discriminator for A (a firmware-interface experiment, so it needs explicit permission and its
+own BEFORE): one pass with two draws in a test program. Draw 1's vertex shader writes a fixed pattern into a
+buffer that the stream calls right after it; the pattern is either a valid one-triangle draw block followed by
+a return, or a bare return. Draw 2 follows. Readings: the triangle appears or not; the pass completes or
+faults. Three arms: no separator between writer and call, a stream barrier between them, the barrier with its
+cache-invalidate bit. If no arm shows the written block executed, A is closed on our interface. Before any of
+that, offline: read the two Apple programs and the patch function (80.1 NOT READ list); that may name the
+separator and make the experiment a confirmation instead of a search.
+
+### 80.4 For the bench session's call list
+
+Which compute encoder writes what R5's first pass executes cannot be read from my call-list tool: it logs
+calls, not resource identities. The resource-tracking capture of 2026-11-05 (`MACOS-20261105-hazard`) logs
+buffers and their uses per encoder and may answer it from disk: not read yet.
+
+NOT PROVEN: everything marked I; that the bench machine's driver build behaves as the host's; that our
+firmware interface allows A.
