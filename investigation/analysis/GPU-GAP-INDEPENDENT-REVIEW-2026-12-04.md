@@ -3330,3 +3330,109 @@ I had five. Commit 3e569738b7a6bc2c7fbf00f49915b07ab9d4da9b on `claude/gpu-gap-d
 Tests when it is written: source test of the edge condition; the 82 sweep (discard bits only; marks of
 value 1 a subset of value 3, value 3 a subset of value 2 - a set inclusion that any error in the rule's
 direction breaks).
+
+## 62. The remaining full barrier words after KIT-BAR3, class by class (2026-12-05, gap from 01:08Z)
+
+Asked by the architect after EXP3098 (lean word 0x60001560 between application dispatches = KEEP; 174.2 lean and
+60.9 full words per present). Sources: our barrier header and its projection at 63c93bcff
+(`mesa/winsys/agx_win32_cdm_barrier.h`, `mesa/scripts/native-asahi-lean-cdm-barrier.py`); the b1 arm's user-driver
+log of EXP3098 (`measure-d3d12-cdm-barriers`, `-cdm-jobs`, `-cdm-kinds`); Apple's G13 user driver of this host
+(same source and caveat as section 21: macOS 27.0.1, not the J313's 15.7.8); the GravityMark 1.89 macOS app
+installed on this host (selector strings of its engine library only). Address-level records stay untracked in
+`.local/reference/agxmetal13_3-host-macos27/FINDINGS-F1.md`. M = measured, R = read, CA = confirmed in assembly,
+I = inferred.
+
+### 62.1 Where our full words are (M, b1 arm; 4808 of 4822 submits carry exactly this frame)
+
+Per submit: 153 lean, 53 full (the kit's 174.2 / 60.9 are per present; about 1.15 submits per present).
+206 launches in four compute jobs: 173 application dispatches and 33 driver launches.
+
+| job | launches | app | driver launches (precompiled program number x count) |
+|---|---|---|---|
+| C0 | 149 | 128 | 0x13 x15, 0x14 x4, 0x3e x2 |
+| C2 | 44 | 38 | 0x40 x1, 0x13 x3, 0x14 x1, 0x3e x1 |
+| C4 | 6 | 1 | 0x40 x1, 0x3e x4 |
+| C6 | 7 | 6 | 0x40 x1 |
+
+Program numbers (I, not read from the 3042 build's generated enum): 0x13 / 0x14 = the two buffer-copy kernels
+(they have these numbers in an older generated header of the same pinned Mesa); 0x3e = our indirect-stream
+expansion kernel (seven per frame, split 2 / 1 / 4 like the counted draws of R1 / R3 / R5); 0x40 = one of our two
+timestamp-query kernels (our four kernels follow Mesa's 62).
+
+So the 53 full words per frame are:
+
+| class | position | per frame |
+|---|---|---|
+| A | after a buffer-copy kernel (upload-ring copies kept in the compute job) | 23 |
+| B | after a counted-draw expansion kernel | 7 |
+| C | after a timestamp kernel at the head of C2, C4, C6 | 3 |
+| D | after an application dispatch that is followed by a driver launch or ends the stream | 20 |
+
+D = 173 dispatches - 153 lean pairs. At most 4 of the 20 are stream ends; by the fold's rule only C6 ends on an
+application dispatch (I), so about 19 sit directly before a copy, expansion or timestamp kernel.
+
+### 62.2 What Apple's driver writes at the corresponding positions
+
+- Class D, dispatch before the end of a pass (CA, section 21 addendum 2b): the ordinary word (0x60000160, or
+  0x60001560 after a kernel that used textures), then one fixed word 0xA0000000, then the terminator. No wider word.
+  0xA0000000 is control-stream block type 5; Asahi's list ends at type 4 and neither Asahi nor we write it.
+  What it does: not known.
+- Class D, dispatch before a driver kernel, and the driver kernel's own barrier (CA for the call structure): the only
+  driver kernel Apple inserts into an application compute pass is its indirect-dispatch helper; the helper's inserter
+  calls the ordinary barrier encoder twice and its caller once more. That encoder can write only the two ordinary
+  words. So around its own helper kernel Apple writes 0x160 / 0x1560, never more.
+- Class A, buffer-to-buffer copy (CA): Metal's blit copy is a compute kernel in Apple's driver too. The copy is
+  split into up to three launches (head, aligned body, tail). Barriers:
+  - current path: a mode byte of the blit context selects. Mode 1: an overlap tracker compares the copy's source
+    and destination address ranges with the earlier copies of the pass; only if it reports a dependency is one
+    ordinary barrier written BEFORE the copy; nothing after it. Any other mode: no check, one ordinary barrier
+    AFTER the copy's launches. Which mode a blit encoder gets: not read.
+  - older path: the same tracker; on a dependency the fixed word 0x60000160 before the copy.
+  - No word between the up-to-three launches of one copy.
+  So Apple orders copies by address-range overlap and never writes more than 0x1560 for them.
+- Class B, counted indirect draws: Apple has no expansion kernel here. Its indirect-command-buffer execution
+  calls no compute launch (CA, section 22). Position does not exist on Apple: nothing.
+- Class C, timestamps: the encoder's counter-sampling method is a short stub that jumps elsewhere; where it lands
+  and whether a kernel or barrier is written: NOT READ.
+- Nowhere: 0x600fffff (section 21). The widest compute barrier word in the driver stays 0x600001fe, written only by
+  the three explicit strong barriers of 21 addendum 2c, none of which is on these paths.
+
+### 62.3 Serial or concurrent for GravityMark: decided from binaries (R + CA)
+
+- App side (R): the engine library of GravityMark 1.89 on this host holds the selector `computeCommandEncoder` and
+  no selector containing "DispatchType" and no `computeCommandEncoderWithDescriptor:`. The main executable has
+  none either. It also holds `memoryBarrierWithResources:count:`, `dispatchThreadgroups...` (direct and indirect),
+  `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:`, `copyFromBuffer:...toBuffer:...` and
+  `sampleCountersInBuffer:atSampleIndex:withBarrier:`.
+- Driver side (CA): the plain creation method stores 0 in the dispatch-type field of the encoder configuration; the
+  method with a dispatch type stores 1 only when asked for the concurrent type.
+- So GravityMark's compute passes are SERIAL on Apple: one ordinary barrier word after every dispatch, exactly the
+  count we now write lean. Section 21's open branch ("if it uses a concurrent encoder ...") is closed: Apple gets
+  no saving from omitted barriers in this benchmark. A macOS session is not needed for this question; a Metal
+  capture would only confirm it.
+- Limits: a selector built from pieces at run time would not show in strings (no sign of it); the app's selector
+  list says what it can call, not what it calls per frame (whether its per-frame uploads are blit copies or direct
+  writes into shared buffers, and whether its counted draws use the indirect command buffer, need the trace).
+
+### 62.4 What follows for us, and what is not proven
+
+- Every class of position where we still write 0x600fffff has an Apple counterpart of at most 0x1560, or no
+  counterpart at all. The texture rule of 21 addendum 2a (0x1560 after a kernel that touches textures, else 0x160)
+  is the only widening Apple applies.
+- Size (I): EXP3098 saved 0.185 ms per frame for 174.2 words per present, 1.06 microseconds per word. If the
+  remaining 60.9 cost the same each, the ceiling is about 0.065 ms per frame; at the kit's 0.05 KEEP threshold.
+  The per-word cost after a tiny copy kernel may differ from the cost after an application kernel: not measured.
+- NOT PROVEN:
+  1. that the ordinary word is enough at the END of a stream when the next job is a render that reads what the
+     compute wrote. Apple writes 0xA0000000 there and we do not know its meaning; EXP3098's suite covered only
+     dispatch-to-dispatch words. This is the risky class (4 per frame) and the smallest.
+  2. that the ordinary word is enough before the expansion kernel's output is fetched by the render's vertex
+     stream (class B has no Apple counterpart, so no Apple evidence either way).
+  3. the program numbers of 62.1 (inference from counts and an older header).
+  4. the J313's macOS 15.7.8 driver may differ from this host's build.
+  5. class C on Apple.
+- If the architect wants an experiment, the split by risk is: (i) classes A, C and the D words before a driver
+  kernel inside a stream (about 45 per frame, Apple evidence CA for A and D); (ii) class B; (iii) stream ends, with
+  or without the 0xA0000000 word, last and alone. The existing switch cannot express this: mode 1 keys on
+  "both launches are application dispatches". A per-class mask would be new code in the barrier header, same
+  in-place rewrite mechanism. Not written.
