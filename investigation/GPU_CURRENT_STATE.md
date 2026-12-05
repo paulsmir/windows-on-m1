@@ -9424,3 +9424,23 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   KIT-DMASK only if HINT's ND_back >= 0.05 ms -> KIT-WAIT -> KIT-STALL. Class B (index re-read, cross-block shared-load
   CSE) waits for the ROWB verdict. Later: BITS=0x60000160 split arm, one expansion launch per pass (C4 constant).
 - Owner word on Store / Defender definitions: mechanisms shown in the bench chat, not confirmed there, not applied.
+
+## UPDATE 2026-12-05T10:05Z (architect): C-ROW per block KEEP (EXP3104); run rule confirmed on hardware once
+
+- EXP3103 KIT-HINT (3045): stopped by its hazard gate before any measured arm; no hint verdict. Cause = gate defect: one word
+  (0.48 ulp at a zero crossing, bound 80) failed on the sign clause. Gate tool fixed (94357b84a: a sign difference fails only
+  when the magnitude also exceeds the existing bound; fixtures from the real EXP3103 records + an adversarial flip). KIT-HINT2
+  (NCD arm removed) rejected unrun; KIT-HINT3 = original arm set + corrected gate, seal e87f35a3..., released to the bench.
+- EXP3104 KIT-ROWB (30.0.3050.0 = 246bf8e28 in the split-replay diagnostic class; 3049 = its standing-class twin): KEEP.
+  rb dF -0.0685 ms, CI [-0.0894, -0.0467]; traversal dT -0.0986 / -0.0958 (registered prediction -0.03..-0.14); de951f8f
+  -0.036; k48 / k49 neutral. Hardware FNV changed set = host set (six kernels), hardware FNV = host model (first check).
+  Ledger 124a95c1a.
+- Predictor status: device-load issue runs confirmed once on hardware (traversal 54 -> 35 runs). Class B on the traversal
+  (index re-read, cross-block shared-load CSE; 35 -> 22) unlocked for the reviewer.
+- Open before promotion: (A) traversal + de951f8f = -0.133 but the frame moved -0.0685: remainder ~+0.065 ms; either the
+  five other changed kernels got slower (counterexample to the rule) or split-group times are not additive; de951f8f
+  improved with an unchanged binary. (C) launch compile +2.9 / +3.4 s. Standing candidate scope (global or tag-limited
+  ROW_BLOCK) is decided after A and C.
+- Standing-class packages emit no split-replay receipt: kits that read split groups need the diagnostic-class build.
+- Queue: KIT-HINT3 -> standing candidate with ROW_BLOCK default (promo kit as LDEF) -> KIT-DMASK only if ND_back >= 0.05
+  -> class B kit -> KIT-WAIT -> KIT-STALL.
