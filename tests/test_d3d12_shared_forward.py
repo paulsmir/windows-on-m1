@@ -91,7 +91,8 @@ class SharedForward(unittest.TestCase):
         off, on = stats('0'), stats('1')
         # unset = the 3017 guest receipt (EXP3048: 1118 instructions, 79 halfregs, 1024 threads)
         self.assertEqual(off, (70, 79, 1118, 79, 1024))
-        self.assertEqual(on, (59, 79, 1107, 79, 1024), 'lane-0 re-reads of 0xc/0x14/0x18/0x1c must be forwarded')
+        # 1106 since C-ROW per block is the default (EXP3104 KIT-ROWB; this test runs the default compile): was 1107
+        self.assertEqual(on, (59, 79, 1106, 79, 1024), 'lane-0 re-reads of 0xc/0x14/0x18/0x1c must be forwarded')
 
 
 if __name__ == '__main__':
