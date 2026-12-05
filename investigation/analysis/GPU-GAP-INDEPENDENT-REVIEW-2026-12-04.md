@@ -3690,3 +3690,78 @@ NOT PROVEN: the register-clause hypothesis (first thing to read from the fixture
 refused variant, and which block holds the peak); the class counts are by hand from one listing, not by script;
 Apple's loop part not re-read; item 1; whether the per-block form costs compile time beyond one extra compile;
 any hardware.
+
+## 66. Items 1 and 2 answered from the fixture; C-ROW per block written (2026-12-05 04:26Z)
+
+### 66.1 Item 1: the C-ORDER compiles of EXP3083 did NOT cut runs - no refutation (M)
+
+Fixture built from 044a96b5d, each kernel with and without `APPLE_AGX_SCHED_ORDER=1` + its tag:
+
+| kernel | instructions | waits | device loads / issue runs | measured in EXP3083 |
+|---|---|---|---|---|
+| k48 | 801 -> 787 | 70 -> 68 | 69 / 69 -> 69 / 69 | -0.0051 |
+| k49 | 810 -> 803 | 74 -> 70 | 71 / 71 -> 71 / 71 | -0.0019 |
+| traversal | 1118 -> 1110 | 54 -> 46 | 54 / 54 -> 54 / 54 | -0.0242 |
+| de951f8f | 1212 -> 1212 | 85 -> 84 | 88 / 88 -> 88 / 88 | invalid in that kit |
+
+C-ORDER merged waits and removed a few instructions; every load stayed its own run. The run rule predicts zero
+for all four and the measured changes are 0.7 %, 0.7 % and 1.3 % of the kernels' times. The rule is not refuted
+by this kit. Side reading: eight waits fewer in the traversal are worth 0.024 ms, so waits are a small term.
+
+### 66.2 Item 2: the refusal reasons, read from the keep rule's inputs (M, a6d58b5c2 with a temporary print)
+
+- Traversal: the C-ROW compile differs, waits 54 / 54, instructions 1120 / 1120, threads 1024 / 1024,
+  half-registers 87 against 79. The register clause alone refuses it. Hypothesis of 65.4 confirmed.
+- C4 (bdb1944a): half-registers 207 / 207, threads 512 / 512, instructions 3458 against 3450. The no-growth
+  clause alone refuses it.
+
+### 66.3 C-ROW per block
+
+Branch `claude/gpu-gap-crow-block`, one commit 2884cabb3b12b5e287cb7a06d8724ea9c26729de on a6d58b5c2; patch
+`patches/CROWBLOCK-v1-on-a6d58b5c2.patch` (sha256 61b305f45a5a21b4f8695b5ca56e92e7e0603b2fff29829be3e782729d7ca1e6),
+sweep `patches/CROWBLOCK-v1-sweep-a6d58b5c2.json` (sha256 aabddc9828d8e954b1224f99faff05de3deccaa5245025f0d137632c174c88be).
+One script (`native-asahi-latency-schedule.py`), new `tests/test_sched_row_block.py`, one pin moved in
+`tests/test_d3d12_latency_schedule.py` (three fields appended to the compiler context).
+
+- Switch: `APPLE_AGX_SCHED_ROW_BLOCK=1` exactly, default off, read once. Acts only when the whole-function C-ROW
+  compile of a compute function was refused.
+- Rule: start with no block rewritten; add the rewritten blocks one at a time in block order; a block stays only
+  if the compile with it holds every clause of the existing keep rule (threads, spills, fills, scratch, waits,
+  half-registers, instructions). The result then goes through the unchanged rule, the RC122 comparison included.
+  At most 256 row-pass visits per function can be masked; a function with more is left to the old rule.
+- Cost: one extra compile per rewritten block, only for refused functions. Host, all 82 kernels: 1.7 s -> 2.3 s
+  in total, C4 alone 0.56 s. Not measured on the guest.
+- No receipt of its own: the existing order-keep receipt shows "kept 1" for a per-block result.
+
+Sweep over the 82 captured compute kernels (M):
+- switch unset = unpatched a6d58b5c2 byte for byte, 82 of 82; value "2" = unset, 82 of 82.
+- switch on changes 6 kernels, none worse in any field (instructions, code, half-registers, threads, spills,
+  fills, scratch, waits, loads all equal; runs lower):
+
+| kernel | runs off -> on | instructions | half-registers | threads |
+|---|---|---|---|---|
+| traversal 7aa43c6c | 54 -> 35 | 1118 | 79 | 1024 |
+| C4 bdb1944a | 91 -> 55 | 3450 | 207 | 512 |
+| 9f0d0b9d | 75 -> 47 | 860 | 127 | 832 |
+| 9726b186 | 46 -> 36 | 1149 | 127 | 832 |
+| ff3ed609 | 6 -> 5 | 229 | 39 | 1024 |
+| b1f151e3 | 7 -> 6 | 241 | 39 | 1024 |
+
+- k48, k49 and de951f8f do not change: their whole-function C-ROW compile is already kept, so the per-block path
+  is never entered. The other 73 are unchanged as well.
+- Issue runs summed over the 82 (1264 device loads): kill switch 1250, default 973, switch on 878.
+
+Tests: the new test fails on the unpatched script (2 failures: rule text; the traversal keeps 54 runs) and passes
+with the patch (4 of 4). `test_d3d12_latency_schedule`, `test_sched_row`, `test_sched_order`: 23 of 23 pass.
+It pins: off and any value but "1" = default for all 82; on = nothing worse and runs never higher for all 82;
+traversal <= 37 runs and C4 <= 60; the three whole-kept kernels unchanged; default runs <= kill-switch runs.
+
+Prediction for the BEFORE (registered in 65.4, unchanged): traversal -0.03..-0.14 ms per frame; the run rule's own
+arithmetic for 19 of 54 runs is -0.24 and is an upper bound I do not believe, because the cut series puts a third
+of the transplant gap in region 2, where the runs differ by one. C4 now changes in the same arm (91 -> 55): by
+64.4 its registered range is 0.00..-0.17, breaks outside the hot loops. The arm therefore reads two kernels; they
+are separable by job (C0 against C4). 9f0d0b9d and 9726b186 are C0 / C2 kernels I have not placed in the frame.
+
+NOT DONE / NOT PROVEN: MSVC compile (three thread-local objects and a memcpy added in existing files); the full
+host suite; a CHANGES.csv row; the guest compile against the fixture compile; compile time on the guest; which
+jobs launch 9f0d0b9d and 9726b186; any hardware. Class B is not started, as ruled.
