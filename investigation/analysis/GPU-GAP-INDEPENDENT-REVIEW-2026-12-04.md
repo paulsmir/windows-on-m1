@@ -5072,3 +5072,46 @@ traversal) 2.70; traversal 1.60; 94-114 0.32; k48 0.68; k49 0.26; 117-127 0.38; 
 - The same projection on ours (EXP3086 f1) reads 4211 after 7 s and 5784 after 10 s, because of the two
   frames of 2.90 s and 0.82 s. So the start stall is what such a display shows most strongly early in a run;
   its size is unchanged: 3.72 s lost on ours against 0.32 s (F1) or nothing (T1) on macOS.
+
+## 85. Option A, offline part 2: the range-execution vertex program itself (15:25Z)
+
+Where it is: the driver bundle ships its built-in programs precompiled, one archive per chip. The archive for
+the M1's chip on the host (macOS 27.0.1; sha256 437bd0d4a195f7d2d4baab01ba80ef6aea12da402df1edea21d4b80151bed919,
+copied untracked to `.local/reference/ds-g13g-host-macos27/`) holds 60 compiled programs in the same container
+format as the application kernels of the oracle. Among them, by name: a graphics "execute indirect range"
+program, a graphics "execute indirect state-load patch-up" program, a compute range-execution and a compute
+patch program, and a blit program for indirect command buffers. Disassembled with the reference disassembler.
+M for what the listing shows; I for what it means. Still the host's build, not 15.7.8.
+
+The range-execution program (vertex stage, 29 instructions, 6 memory loads, 2 memory stores, no texture, no
+output varying):
+1. From its vertex index it addresses one 32-byte record of a table given by uniform.
+2. It loads a pointer from the record and, through it, one word. If that word is zero it does nothing.
+3. Otherwise it loads a second word through the same pointer, a 64-bit base address from the record, and two
+   more 64-bit destination addresses from the record; and one 64-bit value from a fixed offset behind the base.
+4. It computes "value + word x factor" as a 40-bit address, splits it into the high 8 and low 32 bits, and
+   subtracts a uniform from the high part: the two-word layout of a stream link (82.2) with the block-type
+   bits supplied by the uniform (I).
+5. It waits for its loads, then STORES one word to the first destination and the two-word link to the second.
+
+So the program does exactly what option A needs and nothing more: per record, read a range from application
+memory, compute where the prepared commands of that range start, and write a stream link to that place into
+stream memory, together with one word (the range's count, I) for the code that closes the range. It runs one
+vertex per record; the "draw" that carries it produces no geometry.
+
+The patch-up program is larger (638 instructions, 23 loads, mostly bit-field inserts and selects, 17 uniform
+writes in its preamble): it assembles state words. NOT READ beyond its instruction mix. The compute
+counterparts (73 instructions for the range kernel) do the same job for compute dispatch lists.
+
+What this settles for option A:
+- A geometry-stage program that writes stream-link words into the control stream of its own pass exists as
+  shipped, compiled code for this chip. The mechanism is not an inference any more (for the host's build).
+- The separator is the barrier word plus link of 82.2; the writer is this 29-instruction program.
+- For our counted draws the equivalent would be a vertex program that reads the count and the argument
+  records and writes draw blocks, not just one link, because our records are argument structs and not
+  prepared stream fragments. That is more stores per record than Apple's program makes, but the same kind of
+  write. Whether a vertex program may write that much, and what the barrier costs in the geometry stage, is
+  not known.
+
+NOT PROVEN: hardware behaviour on our firmware path; the 15.7.8 build; the patch-up program's role; which
+uniform values the driver passes (table address, factor, link header).
