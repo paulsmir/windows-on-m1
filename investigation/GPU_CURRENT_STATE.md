@@ -9444,3 +9444,33 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Standing-class packages emit no split-replay receipt: kits that read split groups need the diagnostic-class build.
 - Queue: KIT-HINT3 -> standing candidate with ROW_BLOCK default (promo kit as LDEF) -> KIT-DMASK only if ND_back >= 0.05
   -> class B kit -> KIT-WAIT -> KIT-STALL.
+
+## UPDATE 2026-12-05T15:10Z (architect): honest ledger of the gap, render line opened, macOS route, queue
+
+- Reader defect (fixed f5a568826 on gpu/kit-tools): l1_summary traversal lines summed nested shapes (~3.2x). Corrected EXP3104
+  traversal gain -0.0306 / -0.0297 per cycle; frame KEEP (dF -0.0685) unchanged. G = 0.3185 (EXP3048) and hint_fork use the
+  per-launch reader and are not affected. CORRECTION entries appended for EXP3083/3084/3085/3089/3099/3104 (ledger aceb6686).
+- Run counts are retired as a price (per run: k48 0.0040, traversal 0.0016, C4 region 0.0007-0.0009, 9f0d0b9d 0). Class B cancelled.
+- EXP3105 KIT-HINT3: NEITHER. G 0.3196, ND_back 0.0092 (KIT-DMASK cancelled, DISCARD switch reverted on the candidate), CF_back
+  0.1225, cache bits 0.0309, remainder 0.1971. off2 overlapped owner Wi-Fi activity; off1-only re-read identical.
+- Steady gap vs macOS (reviewer sec. 72, EXP3104 p1/p2 vs the 2026-11-05 per-encoder capture): +1.28 ms per frame = compute +0.62
+  (C0 +0.18, C2 +0.13, C4 +0.25, C6 +0.06) + render +0.58 (R1 +0.01, R3 +0.10, R5 +0.33, R7 +0.14) + outside +0.08.
+- Structure (2026-11-05 resource capture on the J313 + host canary of GravityMark 1.89): the Metal port draws by executing indirect
+  command buffers; Apple has no expansion kernels; R5's ranges are last bound by C2's last encoder, so R5's geometry starts beside
+  C4. Ours: seven expansion kernels, four in C4's tail. Options: A stream written from a vertex program (Apple's way, firmware-
+  interface experiment, owner word asked, not given yet), B kernels at C2's tail + waiver (after KIT-RSTAGE), C one launch per pass
+  (reviewer fd45e9696 + receipt d8353850f, switch default off, own package and kit later).
+- Planet fragment shader: excess static counts are unrolled copies, not executed work; the per-iteration excess is loop-invariant
+  code (LAYER-LICM, ported onto the candidate line, switch default off).
+- Candidate: gpu/cand-rowblock 1cdb603c8 = bisection compile fix (8cee956cd) + ROW_BLOCK default on + LAYER switch off - DISCARD.
+  Packages 30.0.3051.0 standing class (SHA256SUMS 223e24ec...) and 30.0.3052.0 split-replay class (90e23165...), verified, not run.
+- macOS reference route: macOS no longer boots natively; it is launched from the proxy under the HV (path B). EXP3106: plain scores
+  10121 / 10116 valid (route reference 10175.5), captures empty (hardened-runtime GravityMark ignores library insertion). Fixed
+  folder MACOS-next-pass 44799a5b (ad-hoc re-signed copy + canary), launcher pathb15 a71e2511; rerun waits for the owner at the
+  machine (EXP3107 void). Needed now only for stage times on the M1.
+- Store AutoDownload=2 applied 12:00:10Z. Defender FallbackOrder: owner word predates the mechanism shown; one question open.
+- Wi-Fi on the guest: owner join failed before association, driver scan shows 0 BSS, profiles 0 (AppleBcmWlan 0.1.71.2); read-only
+  discriminator after EXP3109.
+- Host: system volume filled ~13:12Z, most likely swap; rule = one heavy host job at a time.
+- Bench queue: EXP3108 bridge + EXP3109 KIT-RSTAGE (9286ed22) -> KIT-TRAVMUT (3045; MT-CF1 / MT-EXIT / MT-PAD / MT-WAITL, thresholds
+  in reviewer sec. 78) -> promo of 3051 -> KIT-LAYER on 3052 -> ONE-LAUNCH kit; macOS rerun when the owner is present.
