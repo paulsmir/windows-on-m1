@@ -9407,3 +9407,20 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
   KIT-DMASK only if HINT's ND_back >= 0.05 ms (package 3048 = 3047 source + middle discard rule + binary-FNV receipt;
   3046 retired unrun) -> spare arm C4 SCHED_ORDER (reviewer 64.4) -> C-ROW per block on the traversal (reviewer 65,
   after falsification + refusal reason) -> KIT-WAIT -> KIT-STALL. KIT-LAYER demoted (run rule predicts 0).
+
+## UPDATE 2026-12-05T05:35Z (architect): 3047 proof boot passed; queue after EXP3101
+
+- EXP3101 (std proof boot of 30.0.3047.0 on 23e826a5 + 170a91b4): confirmed. fps_frames 57.372 / 57.308 (EXP3094 on
+  3042: 56.597 / 56.61); PERF_GATE PASS worst 47.904 (+1.91 %); DISPLAYED 97.0 / 97.1 %; tdr 0, bugcheck 0. Ledger
+  ACTUAL 8cce0509a. CHANGES row C-PKG3047-STANDING d95315d3c (validated; EXP3098, EXP3100, EXP3101).
+- Standing base for new kits: BASE-3047-bench, sheet-hashes.txt sha256
+  682d791d0b302ea6a01119d100272d127023dc06842fe2febac4a01fca21bb13. Recovery stays 30.0.3042.0.
+- Package plan corrected: 3048 (687f373f5, binary-FNV receipt) is an intermediate build and does not run on hardware.
+  3049 = 687f373f5 + reviewer 2884cabb3 is the one compiler-switch package (ROW_BLOCK, C4 SCHED_ORDER, DISCARD=3); each
+  kit arms one switch; first hardware FNV values come from KIT-ROWB's untimed chk-off/chk-rb pair.
+- Run-rule falsification step 1 (EXP3083 C-ORDER compiles): runs unchanged in all four kernels, time change ~0. Not
+  refuted, weak evidence. On the traversal the run rule can own at most 2/3 of 0.3185 ms (EXP3076 cut series).
+- Queue: KIT-HINT (3045) -> KIT-ROWB (3049; off|rb|off|rb|off; registered traversal prediction -0.03..-0.14 ms) ->
+  KIT-DMASK only if HINT's ND_back >= 0.05 ms -> KIT-WAIT -> KIT-STALL. Class B (index re-read, cross-block shared-load
+  CSE) waits for the ROWB verdict. Later: BITS=0x60000160 split arm, one expansion launch per pass (C4 constant).
+- Owner word on Store / Defender definitions: mechanisms shown in the bench chat, not confirmed there, not applied.
