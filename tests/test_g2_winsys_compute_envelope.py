@@ -109,7 +109,7 @@ static struct agx_bo *make_bo(size_t size) {
   bo->size = (size + 0xffffu) & ~(size_t)0xffffu; bo->_map = calloc(1, bo->size);
   va->addr = next_va; next_va += bo->size + 0x10000u; bo->va = va; bo->refs = 1;
   bo->handle = 100u + nbos;
-  bo->view = (AGX_WIN32_GPUVA_BO){ 0x5000u + nbos, va->addr, bo->size, 1u };
+  bo->view = (AGX_WIN32_GPUVA_BO){ 0x5000u + nbos, va->addr, bo->size, 1u, 0u };  /* PagingFence 0: no deferred fence (DFW off) */
   bos[nbos++] = bo; return bo;
 }
 static unsigned creates, refuse_create_at = 99;

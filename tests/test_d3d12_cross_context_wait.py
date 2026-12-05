@@ -158,6 +158,8 @@ struct AGX_D3D12_OWNER {
  LONGLONG DispatchTicks[4];unsigned TimedDispatches;
  void *Kernel,*RuntimeDevice;
  struct {unsigned RenderSyncObject; long long RenderCompletedFence;} Runtime;
+ // DFW counters read by the submit path's measure-d3d12-defer-bind receipt (agx_win32_gpuva.h; zero = switch off)
+ struct {struct {unsigned DeferBindWait; uint64_t PagingDone; unsigned DeferredBinds,DeferredWaits;} Gpuva;} Backend;
 };
 struct OwnerLock { explicit OwnerLock(AGX_D3D12_OWNER*){} };
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *, HRESULT) {} // receipt sink

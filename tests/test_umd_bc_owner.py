@@ -25,6 +25,8 @@ class BcOwner(unittest.TestCase):
             'static bool level_stage_read_enabled(', 'static HRESULT level_upload(',
             'static HRESULT staged_upload(', 'static HRESULT staged_download(',
             'extern "C" HRESULT AgxD3d12OwnerCopyTexture('))
+        # the P4a timing threshold is defined beside level_upload, outside the extracted blocks
+        funcs=next(l for l in owner.splitlines() if l.startswith('#define AGX_D3D12_LEVEL_TIME_MIN_BYTES '))+'\n'+funcs
         header=(ROOT/'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h').read_text()
         end=header.index('} AGX_D3D12_TEXTURE_COPY;')+len('} AGX_D3D12_TEXTURE_COPY;')
         record=header[header.rfind('typedef struct {',0,end):end]

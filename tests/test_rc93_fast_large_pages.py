@@ -91,9 +91,14 @@ class FastLargePages(unittest.TestCase):
         flag set left in it would silently keep large-page construction.
         """
         source = POOL.read_text()
+        # P2 (boot reserve) split the attempt loop out of AdmissionPoolAllocSlab into
+        # AdmissionPoolAllocSlabAttempts(Cost, ConstructLargePages, Attempts); AllocSlab keeps
+        # both attempts and delegates, so the flag rule is checked where the loop now lives.
         alloc = function(source, 'AdmissionPoolAllocSlab')
-        self.assertIn('AdmissionPoolSlabAttemptFlags(attempt', alloc)
-        self.assertNotIn('MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS', alloc)
+        self.assertIn('return AdmissionPoolAllocSlabAttempts(Cost, ConstructLargePages, 2u);', alloc)
+        attempts = function(source, 'AdmissionPoolAllocSlabAttempts')
+        self.assertIn('AdmissionPoolSlabAttemptFlags(attempt', attempts)
+        self.assertNotIn('MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS', alloc + attempts)
         self.assertIn('pool->ConstructLargePages', function(source, 'AdmissionPoolNewSlab'))
         self.assertIn('pool->ConstructLargePages', function(source, 'AdmissionPoolPrefillWork'))
         start = function(source, 'AdmissionPoolDemandStart')

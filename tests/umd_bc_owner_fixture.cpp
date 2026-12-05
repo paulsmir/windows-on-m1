@@ -27,6 +27,10 @@ struct OwnerLock {explicit OwnerLock(AGX_D3D12_OWNER *) {}};
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *,HRESULT) {}
 static void receipt(const char *,HRESULT,UINT,UINT,UINT) {}
 static void receipt(const char *,HRESULT,UINT,UINT,UINT,UINT,UINT) {}
+typedef long long LONGLONG;
+/* P4a level-upload timing (agx_d3d12_windows.cpp qpc_now / qpc_us): a monotonic stand-in counter */
+static LONGLONG qpc_now() { static LONGLONG t; return t += 24; }
+static UINT qpc_us(LONGLONG ticks) { return static_cast<UINT>(ticks / 24); }
 using LONG=long;
 static unsigned GetEnvironmentVariableA(const char *name,char *out,unsigned size) {
  const char *v=getenv(name);if(!v)return 0;const unsigned n=static_cast<unsigned>(strlen(v));

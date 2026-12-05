@@ -42,7 +42,9 @@ FUNCTIONS = ('static unsigned block_bytes(',
 
 
 def owner_functions(text):
-    return '\n'.join(block(text, n) for n in FUNCTIONS if n in text)
+    # the P4a timing threshold is defined beside level_upload, outside the extracted blocks
+    define = next(l for l in text.splitlines() if l.startswith('#define AGX_D3D12_LEVEL_TIME_MIN_BYTES '))
+    return define + '\n' + '\n'.join(block(text, n) for n in FUNCTIONS if n in text)
 
 
 class LevelUploadOwner(unittest.TestCase):
