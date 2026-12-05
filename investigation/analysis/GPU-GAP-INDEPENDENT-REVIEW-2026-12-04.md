@@ -3765,3 +3765,36 @@ are separable by job (C0 against C4). 9f0d0b9d and 9726b186 are C0 / C2 kernels 
 NOT DONE / NOT PROVEN: MSVC compile (three thread-local objects and a memcpy added in existing files); the full
 host suite; a CHANGES.csv row; the guest compile against the fixture compile; compile time on the guest; which
 jobs launch 9f0d0b9d and 9726b186; any hardware. Class B is not started, as ruled.
+
+## 67. C-ROW per block on the 3048 commit: reference replay and FNV prediction set (2026-12-05 05:37Z)
+
+The GPU line's 3049 merge was not on any local branch at 05:35Z, so there was nothing to compare yet. I made the
+reference it can be compared with: 2884cabb3 cherry-picked on 687f373f5 (3048), no conflict
+(`claude/gpu-gap-crow-block-3048`, 455e9ddefc688cc16926b1a3f814955ab8308c9a). Blob ids of the three files:
+
+- `drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py` f80848993d1ae3807a955c1cfd864e83344eabcf
+- `tests/test_sched_row_block.py` 70d57abfd9e93e1d28f34a3f7b7dd481fe9a1d8c
+- `tests/test_d3d12_latency_schedule.py` 024319330cc7ca6e8fc27eb63b325efda354e561
+
+A 3049 merge with the same three blob ids is my patch exactly; no recount is needed in that case.
+
+Host fixture sweep of the replay, 82 kernels (M, `patches/CROWBLOCK-v1-sweep-687f373f5.json`):
+
+- switch unset = unpatched 687f373f5 for 82 of 82 (binary FNV); value "2" = unset for 82 of 82;
+- switch on changes the same 6 kernels, none worse: traversal 54 -> 35, C4 91 -> 55, 9f0d0b9d 75 -> 47,
+  9726b186 46 -> 36, ff3ed609 6 -> 5, b1f151e3 7 -> 6; runs total kill 1250, default 973, on 878;
+- every field of every kernel (instructions, code, threads, registers, spills, fills, scratch, loads, waits, runs,
+  FNV) in the three modes equals the sweep on a6d58b5c2: 3048's own changes do not move any compute compile.
+
+Tests on the replay: `test_sched_row_block`, `test_d3d12_latency_schedule`, `test_shader_binary_receipt`,
+`test_discard_masked`: 21 of 21 pass.
+
+FNV prediction set for the chk-off / chk-rb pair: `patches/CROWBLOCK-v1-fnv-on-687f373f5.tsv` (kernel, code
+bytes, FNV off, FNV on, runs off, runs on, changed). Expected on hardware: 76 kernels with the same FNV in both
+arms, 6 with a different one (traversal 91b74ac6 -> 05be9b72, C4 4627118d -> 824dd1ea).
+
+NOT PROVEN: that the guest compile equals this fixture compile (the fixture uses `--soft-fault-loads` and the
+captured root views). The chk-off arm is the check: if its receipts do not match the fnv_off column on the
+unchanged kernels, the fnv_on column is not a valid expectation and only "6 differ, 76 equal" stands. The
+fixture's "code" column is the COST field; I did not check it equals the receipt's bytes field. MSVC, the full
+host suite and the CHANGES row are still the line's.
