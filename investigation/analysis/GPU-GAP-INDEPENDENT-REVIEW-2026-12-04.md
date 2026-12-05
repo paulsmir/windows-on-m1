@@ -5003,3 +5003,13 @@ stamp is fresh - gap and pixel alone. Each row says FRESH, STALE or MIXED for th
 without the device value cannot be read as numbers. Tested: on EXP3104 p1 (value off) all four rows say STALE and
 pixel / span equal section 72's (0.743 / 2.101, 0.956 / 2.026, 1.615 / 1.795, 0.297 / 0.470); on a synthetic log
 with known stamps it returns the inputs exactly. The rows map one to one onto the macOS reader's RENDER rows.
+
+Addendum to 82.4 item 3 (14:55Z, same host build, CA): the count that the patch function bumps is a
+field of the render context that every barrier emitter of a pass uses - the application's memory-barrier
+entries, the queue-stage barrier entries, the protected-content barrier and the end of the pass. So it is the
+pass's general count of barrier words in its vertex stream, not something specific to indirect command buffers.
+The patch function is called from exactly those places: the end of a pass and the memory-barrier entries, i.e.
+a pending indirect range is closed off whenever a barrier or the pass end comes. Where the count is consumed
+(whether it is copied into the submission) was not found with one search of the disassembly: still NOT READ.
+The indirect-command objects also have a per-command barrier flag in the application interface (set / clear /
+query), which fits the same mechanism: a barrier word between prepared commands.
