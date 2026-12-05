@@ -81,10 +81,10 @@ agx_win32_stream_record(constant struct agx_win32_stream_params *p,
    agx_vdm_draw(out, 0, draw, p->topology);
 }
 
-KERNEL(32)
-libagx_win32_indirect_stream(constant struct agx_win32_stream_params *p)
+/* One draw's work-item `first` (the whole former kernel body). */
+static inline void
+agx_win32_stream_run(constant struct agx_win32_stream_params *p, uint32_t first)
 {
-   uint32_t first = cl_global_id.x;
    if (p->threads && first >= p->threads)
       return;
    uint32_t count = p->count ?
@@ -106,4 +106,25 @@ libagx_win32_indirect_stream(constant struct agx_win32_stream_params *p)
    uint32_t step = p->threads ? p->threads : records + 1u;
    for (uint32_t i = first; i <= records; i += step)
       agx_win32_stream_record(p, i, records);
+}
+
+KERNEL(32)
+libagx_win32_indirect_stream(constant struct agx_win32_stream_params *p)
+{
+   agx_win32_stream_run(p, cl_global_id.x);
+}
+
+/* ONE-LAUNCH (agx_win32_indirect_stream.h): several draws, one dispatch. */
+KERNEL(32)
+libagx_win32_indirect_stream_multi(constant struct agx_win32_stream_multi *m)
+{
+   uint32_t g = cl_global_id.x;
+   uint32_t draws = m->draws < AGX_WIN32_STREAM_MULTI_MAX ? m->draws : AGX_WIN32_STREAM_MULTI_MAX;
+   for (uint32_t k = 0; k < draws; ++k) {
+      if (g < m->base[k + 1u]) {
+         agx_win32_stream_run((constant struct agx_win32_stream_params *)(uintptr_t)m->params[k],
+                              g - m->base[k]);
+         return;
+      }
+   }
 }

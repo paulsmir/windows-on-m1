@@ -91,6 +91,35 @@ agx_win32_stream_capacity_enabled(void)
    return !value || value[0] != '0';
 }
 
+/* ONE-LAUNCH (agx_win32_indirect_stream.h): APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default off. */
+static bool
+agx_win32_stream_one_launch(void)
+{
+   const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");
+   return value && value[0] == '1' && !value[1];
+}
+
+/* ONE-LAUNCH: this draw's work-items join the launcher's open table when the table's launch is still the last
+ * thing in the launcher's CDM stream (nothing was encoded after it, so running this draw's expansion at that
+ * launch is the order its own launch would have had), the table was opened for this render batch, and it has
+ * a free slot. The launch reads its grid from the table at execution, so only the table changes. */
+static bool
+agx_win32_stream_multi_append(struct agx_batch *launcher, const struct agx_batch *render,
+                              uint64_t args, unsigned items)
+{
+   struct agx_win32_stream_multi *m = launcher->windows_stream_multi;
+   if (!m || launcher->windows_stream_multi_render != render ||
+       launcher->windows_stream_multi_end != launcher->cdm.current ||
+       m->draws == 0 || m->draws >= AGX_WIN32_STREAM_MULTI_MAX ||
+       items == 0 || items > UINT32_MAX - 31u - m->base[m->draws])
+      return false;
+   m->params[m->draws] = args;
+   m->base[m->draws + 1u] = m->base[m->draws] + items;
+   ++m->draws;
+   m->grid[0] = (m->base[m->draws] + 31u) / 32u;
+   return true;
+}
+
 /* Register the native query writer and retain its BO for both CDM and
  * render submission. Resolve flushes that writer before copying results.
  * PF1b: a launcher other than the render batch (a folded Wb) writes the
@@ -496,20 +525,54 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
    if (ctx->any_faults)
       return NULL;
    uint64_t args = agx_pool_upload_aligned(&launcher->pool, &params, sizeof(params), 8);
-   if (!args || !AgxWin32AsahiBatchComputeEnter(launcher))
+   const unsigned items = params.threads ? params.threads : capacity + 1u;
+   const bool one_launch = agx_win32_stream_one_launch();
+   if (!args)
+      goto fail;
+   if (one_launch && agx_win32_stream_multi_append(launcher, batch, args, items)) {
+      AgxWin32PerfNote("GPU stream one launch: draw appended");
+      goto launched;
+   }
+   struct agx_ptr table = {0};
+   if (one_launch) {
+      table = agx_pool_alloc_aligned(&launcher->pool, sizeof(struct agx_win32_stream_multi), 8);
+      if (!table.cpu || !table.gpu)
+         goto fail;
+      struct agx_win32_stream_multi *m = table.cpu;
+      memset(m, 0, sizeof(*m));
+      m->grid[0] = (items + 31u) / 32u;
+      m->grid[1] = m->grid[2] = 1u;
+      m->draws = 1u;
+      m->base[1] = items;
+      m->params[0] = args;
+   }
+   if (!AgxWin32AsahiBatchComputeEnter(launcher))
       goto fail;
    /* IE1a: the prelude's barrier less AGX_PREGFX (no graphics shares E).
     * Gallium's agx_launch_precomp ignores both; agx_launch_internal ends
     * this internal launch with the full CDM barrier in either batch, and the
     * KMD's compute -> render barrier orders R's VDM fetch after E ends. */
-   libagx_win32_indirect_stream(launcher,
-                                agx_1d(params.threads ? params.threads : capacity + 1u),
-                                expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
-                                args);
+   /* braces: the generated launch macros are whole statements */
+   if (one_launch) {
+      libagx_win32_indirect_stream_multi(launcher, agx_grid_indirect(table.gpu),
+                                         expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
+                                         table.gpu);
+   } else {
+      libagx_win32_indirect_stream(launcher, agx_1d(items),
+                                   expand ? AGX_BARRIER_ALL : AGX_BARRIER_ALL | AGX_PREGFX,
+                                   args);
+   }
    if (!AgxWin32AsahiBatchComputeLeave(launcher))
       goto fail;
    if (ctx->any_faults)
       return NULL;
+   if (one_launch) {
+      launcher->windows_stream_multi = table.cpu;
+      launcher->windows_stream_multi_render = batch;
+      launcher->windows_stream_multi_end = launcher->cdm.current;
+      AgxWin32PerfNote("GPU stream one launch: table opened");
+   }
+launched:
    if (expand) {
       ++expand->windows_expand_dispatches;
       if (expand->windows_expand_fold) {

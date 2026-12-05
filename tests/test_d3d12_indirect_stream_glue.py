@@ -49,7 +49,7 @@ struct agx_context {
 };
 struct agx_batch {struct agx_context *ctx;struct agx_pool pool,windows_stream_pool,windows_stream_usc_pool;struct agx_encoder cdm,vdm;
  /* IE1a (agx_win32_expand_ahead.h); test_active/test_submitted model the batch bitsets */
- struct agx_batch *windows_expand,*windows_expand_owner;unsigned windows_expand_dispatches;bool test_active,test_submitted;
+ struct agx_batch *windows_expand,*windows_expand_owner;unsigned windows_expand_dispatches;struct agx_win32_stream_multi *windows_stream_multi;const struct agx_batch *windows_stream_multi_render;const uint8_t *windows_stream_multi_end;bool test_active,test_submitted;
  /* PF1 (agx_win32_expand_ahead.h) */
  bool windows_expand_fold;unsigned windows_fold_marks,windows_fold_cause;};
 #define AGX_MAX_BATCHES 128
@@ -136,6 +136,7 @@ static unsigned agx_win32_stream_capacity(const struct agx_context *c,unsigned m
 static struct agx_ptr agx_win32_stream_scratch(struct agx_batch *b,unsigned kind,size_t size,struct agx_bo **bo){
  return agx_pool_alloc_aligned_with_bo(kind?&b->windows_stream_usc_pool:&b->windows_stream_pool,size,kind?64:256,bo);}
 #define libagx_win32_indirect_stream launch
+#define libagx_win32_indirect_stream_multi(b,g,barrier,t) assert(!"ONE-LAUNCH is not modelled in this harness")
 /* IE1a: off unless APPLE_AGX_D3D12_EXPAND_AHEAD=1; the projected batch
  * functions are modelled here (test_d3d12_indirect_stream_projection.py). */
 #include "agx_win32_expand_ahead.h"
