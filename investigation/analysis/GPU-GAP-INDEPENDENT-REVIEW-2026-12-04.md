@@ -5173,3 +5173,30 @@ What existing receipts cannot tell, and the smallest receipt that would:
   without new code: the call falls below 0.1 s if it is pool-bound.
 - Kernel against user time inside each part: not in any receipt; not needed to decide the levers above.
 - The first launch after boot against later launches: KIT-STALL-R.
+
+## 87. Option A, offline part 3: the patch-up vertex program, in outline (15:27Z)
+
+Same archive and build as 85 (host, macOS 27.0.1). Outline from the listing (M); its purpose is I.
+
+- 638 instructions. A preamble reads nine fields of a parameter block and writes 17 uniforms. The main part
+  has 14 memory loads through structure pointers, three loops (two walk the set bits of a mask, one counts to
+  a small fixed number) and FIVE memory stores: one word early, a read-modify-write of one 64-bit field, two
+  single words into fixed slots of one record after long bit-field assembly, and one last word.
+- Most of the code is bit-field extraction, insertion and selects: it assembles packed state words.
+- Reading (I): it rewrites the state-load words inside the prepared commands so that they pick up state the
+  encoder supplies at execute time - the application interface lets a prepared command inherit its pipeline
+  and its buffers from the encoder, and the driver builds a binding-remap object next to this program (CA,
+  82.1). It does not walk the range and does not write links; that is the range-execution program's job (85).
+
+For option A on our side this program is NOT needed: our counted draws do not inherit state at execute time,
+every record uses the pass's one pipeline and the draw block is written whole. What we would need is one
+program of the range-execution kind, extended to write a draw block per record.
+
+So the complete picture of Apple's mechanism on this build:
+1. range execution (vertex program, 29 instructions): per range, compute the first prepared command's address
+   and write a stream link to it, plus the count for the closing code;
+2. patch-up (vertex program, 638 instructions): fix the inherited state words of the prepared commands;
+3. the driver, at the next barrier or pass end: barrier word + link at each segment end (82.2).
+
+NOT PROVEN: the purpose in the second bullet beyond its instruction mix and the neighbouring driver objects;
+the 15.7.8 build; our hardware.
