@@ -7,6 +7,9 @@ tools/agx_k48_timing.py --per-launch) must apply the rule the architect approved
   (record, id) tuples, leaves as sorted 16-byte records, float transform words by the PASS_FLOAT bound, an overflow
   flag newly set = INCONCLUSIVE, no appended item = INCONCLUSIVE;
 - the compared launch must be the one the rule names (position in frame from the launch dump), else INCONCLUSIVE;
+- a sign difference of a float word is OUTSIDE only when |b - c| also exceeds the operand-scale bound (EXP3103 aNCD: a
+  rotation entry at a zero crossing, +4.56e-08 / -1.12e-08, 0.48 ulp of its scale, was a false hazard); above the bound
+  a sign flip still FAILs; the EXP3103 aF / aND gate files keep their verdict;
 - per-launch timing takes the kernel's own job (the first submit after its replay) and invalidates a class with an
   observed overflow or < 99 % observer coverage.
 """
@@ -224,6 +227,17 @@ class TravGate(unittest.TestCase):
         self.assertEqual(v, "PASS_FLOAT_OPSCALE", out)
         self.assertIn("key-groups>1 1", out)
 
+    # architect 2026-12-05 after EXP3103: a sign difference counts only above the operand-scale bound
+    def test_sign_flip_within_bound_passes(self):
+        v, out = self.float_case([(0, 6, 1e-8)], [(0, 6, -1e-8)])     # 2e-8 = 0.17 ulp(scale <= 4): bound 16
+        self.assertEqual(v, "PASS_FLOAT_OPSCALE", out)
+        self.assertNotIn("sign", out)
+
+    def test_sign_flip_above_bound_still_fails(self):
+        v, out = self.float_case([(0, 6, 1e-3)], [(0, 6, -1e-3)])     # 2e-3 = thousands of ulp(scale)
+        self.assertEqual(v, "FAIL", out)
+        self.assertIn("w6 sign", out)
+
     def test_integer_word_differs_fails(self):
         def bad(c):
             struct.pack_into("<I", c[2], 16 * CB[3] + 4 * 1, 0xdead)
@@ -354,6 +368,41 @@ class LaunchPositions(unittest.TestCase):
         self.assertEqual((t.positions.period, t.positions.mode, t.positions.excluded), (5, 10, 0))
         self.assertEqual([x["pos"] for x in launches[:10]], [0, 1, 2, 3, 4] * 2)
         self.assertEqual(t.positions.share, 1.0)
+
+
+# EXP3103 (KIT-HINT) gate at traversal launch nth 603, position 2: the one aNCD record that failed the old sign clause,
+# key (id 5, words 0x150322 0x1725 0x50001 0), B = ours, C = m183-NCD (extracted from evidence/gate/k48gate-aNCD.bin)
+EXP3103_NCD_B = bytes.fromhex("22031500251700000100050000000000b76bb3bcec45d7bf54fb4333306f35c5a13bc2bfafe1a13c"
+                              "3da939bf05db70c339a5393f7ab71abcd63fc2bf84ad6946")
+EXP3103_NCD_C = bytes.fromhex("22031500251700000100050000000000b76bb3bcec45d7bfb11240b22f6f35c5a13bc2bfa7e1a13c"
+                              "3da939bf05db70c339a5393f84b71abcd53fc2bf85ad6946")
+EXP3103 = next((b / "experiments/EXP3103-hint/evidence/gate" for b in (ROOT / ".local", ROOT.parents[1] / ".local")
+                if (b / "experiments/EXP3103-hint/evidence/gate").is_dir()), ROOT / ".local/experiments/EXP3103-hint/evidence/gate")
+
+
+class SignAtZeroCrossing(unittest.TestCase):
+    def test_real_exp3103_ncd_record_is_within_the_bound(self):
+        wb, wc = struct.unpack("<16f", EXP3103_NCD_B), struct.unpack("<16f", EXP3103_NCD_C)
+        self.assertGreater(wb[6], 0)
+        self.assertLess(wc[6], 0)                       # the word whose sign differs: w6, row 0 col 2
+        self.assertEqual(struct.unpack("<4I", EXP3103_NCD_B[:16])[2] >> 16, 5)   # composition depth 5: bound 80 ulp
+        out = io.StringIO()
+        ok, note = t.float_records([(EXP3103_NCD_B, 5)], [(EXP3103_NCD_C, 5)], out)
+        self.assertTrue(ok, out.getvalue())
+        self.assertNotIn("OUTSIDE", out.getvalue())
+
+    @unittest.skipUnless(EXP3103.is_dir(), "EXP3103 gate evidence not on this host")
+    def test_real_exp3103_gate_files(self):
+        """aF and aND keep PASS_FLOAT_OPSCALE (their rank is unchanged); aNCD, FAIL (w6 sign) under the old clause, is
+        PASS_FLOAT_OPSCALE with the same record and leaf counts."""
+        want = {"aF": "PASS_FLOAT_OPSCALE (records 39752 leaves 2102)", "aND": "PASS_FLOAT_OPSCALE (records 39690 leaves 2124)",
+                "aNCD": "PASS_FLOAT_OPSCALE (records 39793 leaves 2104)"}
+        for arm, word in want.items():
+            with self.subTest(arm=arm):
+                out = io.StringIO()
+                t.verdict(str(EXP3103 / f"k48gate-{arm}.bin"), dump=str(EXP3103 / f"gm-gm3103kg{arm}/gm3103kg{arm}-umd.log"),
+                          launch_pos=2, out=out)
+                self.assertIn(f"TRAV_GATE_VERDICT {word}", out.getvalue())
 
 
 class IsolatedRun(unittest.TestCase):

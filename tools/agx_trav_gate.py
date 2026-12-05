@@ -27,10 +27,12 @@ Rule (architect, approved 2026-11-27; fixed before the run):
                    when every captured byte is equal). Records differing only in float words (vec4 1..3 = words
                    4..15, the float3x4 transform rows), the integer words (vec4 0) and the id word equal, keys paired
                    exactly (a key group > 1 by minimum-cost assignment): PASS_FLOAT_OPSCALE when every differing word
-                   has the same sign and class and |b - c| <= C * depth * ulp(operand scale), C_ROT 16 / C_TRN 80 (float_records; revised
+                   has the same class and |b - c| <= C * depth * ulp(operand scale), C_ROT 16 / C_TRN 80 (float_records; revised
                    2026-11-28 after EXP3034 T1/T2, TRK49-T1-T2-GATE-ANALYSIS.md: the relative 1e-4 bound failed on
-                   cancellation results that are within 1 ulp of their operands). Leaves are integers: any difference
-                   FAIL.
+                   cancellation results that are within 1 ulp of their operands). A sign difference is OUTSIDE only
+                   when |b - c| also exceeds that bound (architect 2026-12-05 after EXP3103: a +4.56e-08 / -1.12e-08
+                   rotation entry, 0.48 ulp of its operand scale at a zero crossing, was ranked as a hazard); within
+                   the bound it is judged like any other word. Leaves are integers: any difference FAIL.
   6 nothing appended (both counters unchanged): INCONCLUSIVE.
   Slot map check: OUR run (A -> B) may change u14 only at cb5+8, u16 only at cb5 and cb5+31, and the append windows only
   inside the appended ranges; otherwise the slot map does not hold for this launch: INCONCLUSIVE (slot map).
@@ -321,7 +323,7 @@ def float_records(b, c, out):
     """Rule 5 float bound, operand scale (TRK49-T1-T2-GATE-ANALYSIS.md section 5, registered before the next run).
     Records keyed by (id word, integer words 0..3) must pair (exact key; a group > 1 by minimum-cost assignment, counted).
     The 12 float words are a float3x4 (rows r = words 4+4r..7+4r: cols 0..2 rotation, col 3 translation). Each differing
-    word: same sign and class, and |b - c| <= C * d * ulp(scale) (C_ROT 16 for cols 0..2, C_TRN 80 for col 3) with d = max(1, word2 >> 16) (composition depth) and
+    word: same class, and |b - c| <= C * d * ulp(scale) (a sign difference counts only above that bound) (C_ROT 16 for cols 0..2, C_TRN 80 for col 3) with d = max(1, word2 >> 16) (composition depth) and
     scale = max(1, max |rotation entries of that row in b and c|) for cols 0..2, S_t = max |translation| over all records
     of b and c for col 3. The relative-1e-4 count of the PASS_FLOAT bound is printed for information only."""
     def group(rows):
@@ -353,20 +355,21 @@ def float_records(b, c, out):
                     bad[f"w{w} class"] += 1
                     continue
                 a, d = g._f(x), g._f(y)
-                if cx == "num" and (a < 0) != (d < 0):
-                    bad[f"w{w} sign"] += 1
-                    continue
                 row, col = divmod(j, 4)
                 if col < 3:
                     scale = max([1.0] + [abs(fv(f[4 * row + q])) for f in (fb, fc) for q in range(3)])
                 else:
                     scale = s_t
                 e = abs(a - d) / _f32ulp(scale)
+                bound = (C_ROT if col < 3 else C_TRN) * depth
+                if cx == "num" and (a < 0) != (d < 0) and e > bound:
+                    bad[f"w{w} sign"] += 1
+                    continue
                 scaled.append(e)
                 ulps[w].append(g._ulp(x, y))
                 if abs(a - d) / max(abs(a), abs(d), g.FLOAT_ABS_FLOOR) > g.FLOAT_REL:
                     rel_info[f"w{w}"] += 1
-                if e > (C_ROT if col < 3 else C_TRN) * depth:
+                if e > bound:
                     bad[f"w{w} opscale"] += 1
     scaled.sort()
     q = lambda p: scaled[min(len(scaled) - 1, int(p * len(scaled)))] if scaled else 0
