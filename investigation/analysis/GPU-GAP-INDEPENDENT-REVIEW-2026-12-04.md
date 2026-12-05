@@ -4623,3 +4623,56 @@ the head is at parity. That reading is a guess until the call list arrives.
 
 Consequence for the ledger of 73: C0's rows must not be summed; "at most 0.18" stays the group's gap, and the
 transplant figures are sizes on our stack, not shares of the macOS gap.
+
+## 78. Sizing blobs for the traversal-mutation kit, and what each outcome means (registered 12:09Z, before data)
+
+Ordered by the architect. Blobs are under `.local/gap-review-mt/` (untracked: they contain Apple's code), with
+their builders, manifests, diffs and SHA256SUMS. Base of all: the m183 transplant blob (sha256 f8c9793d...).
+Built with the GPU line's rewriter and the reference disassembler, as MT-CF1 was.
+
+| blob | what is added per loop trip | register count | sha256 | loader receipt (code size, hash) |
+|---|---|---|---|---|
+| MT-EXIT | MT-CF1's four neutral exit tests only (4 exit tests + 4 jumps to the next instruction), no else pair | 102 | cc6268486602ca659058620accbc958333d50ceb73b293e5af8b509bcccfc731 | 00001d10 4b214f7f |
+| MT-PAD | 36 inert adds on a register Apple's code does not use, at MT-CF1's 14 places in MT-CF1's counts (2, or 4 after tests 5, 10, 13, 14) | 104 | 6e3c21e496d4f9bd8703ec210bddc33adaf62ca27682907fc78f89a794bd49d1 | 00001e00 abd6ac1b |
+| MT-WAITL (not ordered; see below) | 11 waits, one right after every in-loop device load that Apple does not already wait for at once | 102 | 518419b7df83f424ef3be681e97d028b6d214428f29d42c9463ac7b7ddd6e26e | 00001cf6 650b1c13 |
+
+Acceptance, all three (builder's own check, PASS): stub and preamble identical to the base; Apple's 1060
+instructions unchanged byte for byte apart from re-targeted branches; every branch lands on the image of its
+target; only the declared instructions are added. MT-EXIT and MT-PAD in addition: the reference disassembler's
+listing with the added lines removed equals the listing of Apple's code (1060 lines), and the added groups leave
+every register (but the one MT-PAD writes) and the execution mask unchanged on 2000 random 32-lane states of the
+disassembler's execution model.
+
+Differences from MT-CF1 that are not the variable (stated so they are not discovered later):
+- MT-PAD's adds are 8 bytes each, MT-CF1's instructions 6: code grows 288 bytes per trip against 216.
+- MT-PAD raises the register count from 102 to 104 half-registers, as MT1 and MT2 did (same 1024-thread tier).
+- MT-PAD's 36 adds form one dependency chain through their register.
+
+Why MT-WAITL: the existing MTW1 cannot size what was asked. Its four waits sit in the entry code before the
+loop (M: sites 0x4a, 0x52, 0x13c, 0x51c; the loop is 0xc3a..0x1bd2), so they run once per thread, not once per
+trip. The per-trip difference is 12 waits (ours 28, Apple 16). MT-WAITL applies MTW1's own rule inside the loop
+and adds 11. Seven of the 11 fall between two adjacent loads, so the blob also turns Apple's 14 in-loop issue
+runs into 21, which is our number: it prices our wait form and our run form together. Whether it rides in the
+kit is the architect's decision; MTW1 stays as ordered.
+
+Reading: every arm as "back from aF", summed over the five launch positions, as in KIT-HINT3. Reference in the
+same kit: CF1_back (0.1225 in EXP3105, confidence interval about 0.006 either way).
+
+| outcome | meaning | consequence |
+|---|---|---|
+| PAD_back >= 0.08 | any instruction costs in this loop; the kind does not matter | masked-loop reading supported: the loop is limited by instructions issued per trip. Then our 41 FEWER instructions per trip should already be a gain, and the gap is elsewhere (waits). A break-to-nest pass is priced by its instruction count only |
+| PAD_back <= 0.02 | arithmetic is free there; control-flow kind carries MT-CF1's cost | go to the EXIT rows |
+| PAD_back between 0.02 and 0.08 | mixed | no decision from PAD; EXIT and WAITL are read on their own |
+| EXIT_back >= 0.06 (half of CF1 from 8 of its 36 instructions) | exit tests are the expensive kind | break-to-nest pass sized at EXIT_back x 5 / 4 (we have 5 more exit tests than Apple, the blob adds 4) |
+| EXIT_back <= 0.04 (uniform share would be 0.027) | exit tests are not special; the else pairs carry it, about (CF1 - EXIT) / 28 each | our 14 extra else at that price, less Apple's 16 extra jumps at the price EXIT gives for a jump: the pass is small |
+| EXIT_back between 0.04 and 0.06 | not separated | sized as 0.04-0.07 |
+| WAITL_back >= 0.05 | in-loop waits and the runs they break own a sized part | per wait WAITL_back / 11; our excess is 12. The lever is the scheduler's wait placement in loops, to be compared with per block's measured 0.031 |
+| WAITL_back <= 0.02 | waits are not an owner in this loop | drop waits for the traversal |
+| MTW1_back | information only | expected below 0.01 (four waits outside the loop) |
+
+Validity as in KIT-HINT3 (gates with the corrected sign rule, at least 500 jobs per class, off arms agreeing).
+If CF1_back in the new kit is not within 0.02 of 0.1225, the kit is read against its own CF1_back and the
+thresholds scale with it.
+
+NOT PROVEN: that the disassembler's execution model matches hardware for the added instructions (the output gate
+on hardware is the check, as for MT-CF1); MT-WAITL was not run through the line's second independent checker.
