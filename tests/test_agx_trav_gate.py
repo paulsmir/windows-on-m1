@@ -311,9 +311,11 @@ class PerLaunchTiming(unittest.TestCase):
 class LaunchPositions(unittest.TestCase):
     def test_gm_cycle_two_per_present_and_odd_present(self):
         """EXP3022 off1: 5 launches per present (period 5), 522 presents with 10 (two cycles), 35 with none; a present
-        with a count that is not a multiple of the period is excluded rather than mislabelled."""
+        with a count that is not a multiple of the period is excluded rather than mislabelled. r2: the multiples of the
+        period must cover >= 95 % of the presents (20 of 21 here, the real arm 4134 of 4169); with one odd present in five
+        no count qualifies, the period is 0 and every launch is excluded (fail closed, nothing mislabelled)."""
         lines, qpc, seq = [], 0, 0
-        for f, n in enumerate([5, 10, 5, 7, 5]):
+        for f, n in enumerate([5, 10, 5, 7, 5] + [5] * 16):
             qpc += 10
             lines.append(f"measure-d3d12-present hr=0x0 pid=1 tid=1 session=1 qpc={qpc} 0")
             for _ in range(n):
@@ -327,6 +329,31 @@ class LaunchPositions(unittest.TestCase):
         self.assertEqual([x["pos"] for x in launches[5:15]], [0, 1, 2, 3, 4] * 2)
         self.assertEqual({x["pos"] for x in launches[20:27]}, {None})
         self.assertEqual(t.positions.excluded, 7)
+        sixth_present = [i for i, l in enumerate(lines) if l.startswith("measure-d3d12-present")][5]
+        launches, pres = t.parse_launches(lines[:sixth_present], TAG)   # the first five presents only: 5 10 5 7 5
+        self.assertEqual(len(launches), 32)
+        t.positions(launches, pres)
+        self.assertEqual((t.positions.period, t.positions.excluded), (0, len(launches)))
+        self.assertEqual({x["pos"] for x in launches}, {None})
+
+    def test_r2_period_is_the_cycle_not_the_mode(self):
+        """r2 (KIT-TRAVCUT2, EXP3070 pos-2 rule defect): cut arms carry 10 launches in 65 % of the presents and 5 in
+        35 % (two GM frames per present). The mode (10) mapped only the first cycle of a two-cycle present; the period
+        is the smallest count whose multiples cover >= 95 % of the presents (5), so every cycle gets positions 0..4."""
+        lines, qpc, seq = [], 0, 0
+        for n in [10] * 13 + [5] * 7:
+            qpc += 10
+            lines.append(f"measure-d3d12-present hr=0x0 pid=1 tid=1 session=1 qpc={qpc} 0")
+            for _ in range(n):
+                seq += 1
+                qpc += 1
+                w = [TAG, 1, seq, 16, 1, 1, 1] + CB + [0, 0]
+                lines.append(f"measure-d3d12-launch hr=0x0 pid=1 tid=1 session=1 qpc={qpc} " + " ".join(f"{x:08x}" for x in w))
+        launches, pres = t.parse_launches(lines, TAG)
+        t.positions(launches, pres)
+        self.assertEqual((t.positions.period, t.positions.mode, t.positions.excluded), (5, 10, 0))
+        self.assertEqual([x["pos"] for x in launches[:10]], [0, 1, 2, 3, 4] * 2)
+        self.assertEqual(t.positions.share, 1.0)
 
 
 class IsolatedRun(unittest.TestCase):

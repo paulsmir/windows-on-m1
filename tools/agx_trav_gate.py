@@ -100,7 +100,7 @@ def parse_launches(lines, tag):
 def positions(launches, presents):
     """position of each launch in its pipeline's per-frame cycle. GM (EXP3022 off1, 4169 presents): 3612 presents carry
     5 traversal launches (one direct 16x1x1, four indirect), 522 carry 10 (two cycles between two present records), 35
-    none. The period P is the most common nonzero launch count per present; position = index since the last present
+    none. The period P is the arm's cycle (r2 rule below); position = index since the last present
     modulo P; a present whose count is not a multiple of P gives its launches position None (excluded and counted)."""
     import bisect
     ps = sorted(presents)
@@ -109,8 +109,20 @@ def positions(launches, presents):
         x["frame"] = bisect.bisect_right(ps, x["qpc"])
         groups[(x["pso"], x["frame"])].append(x)
     counts = collections.Counter(len(v) for v in groups.values())
-    period = counts.most_common(1)[0][0] if counts else 0
+    # r2 (KIT-TRAVCUT2, after the EXP3070 pos-2 rule defect): the period is the arm's own cycle, derived from the data:
+    # the smallest observed nonzero count c such that >= 95 % of the presents carry a multiple of c launches. EXP3070:
+    # full arms 5:92 % 10:8 % (mode 5), cut arms 10:65 % 5:35 % (mode 10, one cycle per GM frame, two frames per present);
+    # the mode alone gave period 10 on the cut arms and mapped only the first cycle of a two-cycle present to P.
+    n = sum(counts.values())
+    period, share = 0, 0.0
+    for c in sorted(counts):
+        sh = sum(v for k, v in counts.items() if k % c == 0) / n
+        if sh >= 0.95:
+            period, share = c, sh
+            break
     positions.period = period
+    positions.share = share
+    positions.mode = counts.most_common(1)[0][0] if counts else 0
     positions.excluded = 0
     for v in groups.values():
         ok = period and len(v) % period == 0
