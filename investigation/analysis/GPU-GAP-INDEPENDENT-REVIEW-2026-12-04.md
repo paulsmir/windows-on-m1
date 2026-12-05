@@ -3499,7 +3499,7 @@ off the guest receipt (36); no pinned test for the fragment path; the pairing "k
 instructions" is an assumption (the line's executed-count ratio for C4 was 1.06-1.07); the 0.017-0.025 ms per folded
 kernel is 16.1's model, which was wrong in sign on KIT-STHR's grid question (35) though not on the per-launch cost.
 
-## 64. Does time follow instruction count? Past results against two static predictors (2026-12-05 02:57Z)
+## 64. Does time follow instruction count? Past results against two static predictors (2026-12-05 02:56Z)
 
 Asked by the architect after EXP3099 (VEC-LICM DROP). Sources: `l1-summary.txt` of EXP3084 and EXP3099, the ledger
 entries of EXP3083 / EXP3085 / EXP3089, GPU_CURRENT_STATE for EXP2324 (cut ladder), EXP3023 (k48 mutations on Apple's
