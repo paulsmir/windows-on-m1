@@ -173,6 +173,14 @@ def calls(path):
             kinds = collections.Counter(c.split()[0] for c in C.get((s, i), []))
             ex = [c for c in C.get((s, i), []) if not c.startswith(('render_pipeline', 'compute_pipeline'))]
             print(f'  enc {i:2d} CALLS {dict(kinds)}' + (f' | first: {ex[0]}' if ex else '') + (f' | last: {ex[-1]}' if len(ex) > 1 else ''))
+            # every dispatch and draw in order, run-length encoded (identifies kernels by grid and threads per group)
+            seq = []
+            for c in ex:
+                c = re.sub(r' offset \d+', '', c)
+                if seq and seq[-1][0] == c: seq[-1][1] += 1
+                else: seq.append([c, 1])
+            if len(ex) > 2:
+                print(f'  enc {i:2d} ORDER ' + ' ; '.join((f'{n} x ' if n > 1 else '') + c for c, n in seq))
     if len(full) > 1:
         idx = sorted({i for _, i in list(P) + list(C)})
         same = all([c.split()[0] for c in C.get((full[0], i), [])] == [c.split()[0] for c in C.get((s, i), [])] and
