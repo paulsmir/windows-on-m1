@@ -47,6 +47,7 @@ def mem(out):
 class GateHost(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)  # each run leaves a ~74 MB k48gate.bin otherwise
         self.exe = build(WINSYS, self.d)
 
     def verdict(self, d):
@@ -192,6 +193,7 @@ class TravGateHost(unittest.TestCase):
 
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)  # each run leaves a ~74 MB k48gate.bin otherwise
         self.exe = build(WINSYS, self.d)
 
     def gate(self, mode, pos=4, cb=None):
@@ -251,6 +253,7 @@ class K49GateHost(unittest.TestCase):
 
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)  # each run leaves a ~74 MB k48gate.bin otherwise
         self.exe = build(WINSYS, self.d)
 
     def test_k49_profile_same_verdict(self):
