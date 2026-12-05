@@ -74,9 +74,10 @@ class Projection(unittest.TestCase):
     def test_context_fields_are_appended(self):
         header = self.module.project_compiler_h((self.mesa / 'src/asahi/compiler/agx_compiler.h').read_text())
         body = header[header.index('typedef struct {\n   nir_shader *nir;'):header.index('} agx_context;')]
-        # the N6 diagnostic fields (APPLE_AGX_DIAG_CUT) follow the schedule fields, the C-ROW skip counter ends the
-        # struct; nothing precedes Mesa's own
-        self.assertTrue(body.rstrip().endswith('unsigned windows_row_candidates;'))
+        # the N6 diagnostic fields (APPLE_AGX_DIAG_CUT) follow the schedule fields, then the C-ROW skip counter; the
+        # per-block C-ROW visit fields end the struct; nothing precedes Mesa's own
+        self.assertTrue(body.rstrip().endswith('uint32_t windows_row_done[8];'))
+        self.assertLess(body.index('unsigned windows_row_candidates;'), body.index('unsigned windows_row_seq;'))
         self.assertLess(body.index('unsigned windows_latency_blocks;'), body.index('windows_diag_barrier'))
         self.assertLess(body.index('unsigned windows_diag_code;'), body.index('unsigned windows_row_candidates;'))
 

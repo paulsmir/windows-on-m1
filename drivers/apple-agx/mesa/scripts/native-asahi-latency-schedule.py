@@ -516,7 +516,13 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    if (placed != nr_ins)
       return;
    if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW) {
-      agx_win32_row_order(order, nr_ins, memctx);
+      /* per block: a masked visit keeps the second pass's order; without a
+       * mask every visit is rewritten as before */
+      const unsigned visit = ctx->windows_row_seq++;
+      const bool masked = visit < AGX_WIN32_ROW_VISITS && ctx->windows_row_skip &&
+                          ((ctx->windows_row_skip[visit / 32] >> (visit % 32)) & 1u);
+      if (!masked && agx_win32_row_order(order, nr_ins, memctx) && visit < AGX_WIN32_ROW_VISITS)
+         ctx->windows_row_done[visit / 32] |= 1u << (visit % 32);
    } else if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW_PROBE) {
       /* the same pass on a copy: whether the C-ROW compile of this variant can
        * differ from it at all (agx_win32_compile_function skips it when no
@@ -776,7 +782,18 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
    /* C-ROW skip (AGX_WIN32_SCHED_ROW_PROBE): blocks of this compile in which
     * the row pass would rewrite the order (counted, never applied) */
    unsigned windows_row_candidates;
+
+   /* C-ROW per block (APPLE_AGX_SCHED_ROW_BLOCK=1): the row pass's visits of
+    * this compile, numbered in visit order. windows_row_done: the visit
+    * rewrote its block. A visit whose bit is set in windows_row_skip (NULL:
+    * none) leaves its block as scheduled. AGX_WIN32_ROW_VISITS bits each. */
+   unsigned windows_row_seq;
+   const uint32_t *windows_row_skip;
+   uint32_t windows_row_done[8];
 } agx_context;
+
+/* C-ROW per block: visits that can be masked (8 words above) */
+#define AGX_WIN32_ROW_VISITS 256u
 
 #define AGX_WIN32_LATENCY_DISTANCE 0xffu
 #define AGX_WIN32_LATENCY_TIGHT    0x100u
@@ -1186,6 +1203,20 @@ agx_win32_sched_row_selected(void)
    return on;
 }
 
+/* C-ROW per block (opt-in, APPLE_AGX_SCHED_ROW_BLOCK=1 exactly, read once): when the keep rule refuses the C-ROW
+ * compile of a function, the row rewrite is tried one block at a time under the same clauses and the blocks that
+ * break one are left as scheduled. Anything else: off, every binary as without the switch. */
+static bool
+agx_win32_sched_row_block_selected(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_SCHED_ROW_BLOCK");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
 /* 0: C-ORDER not considered for the kernel compiled since agx_win32_l1_begin */
 int
 agx_win32_order_end(uint32_t out[8])
@@ -1209,6 +1240,7 @@ CTX_ANCHOR = '''   ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
 '''
 CTX = '''   ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
    ctx->windows_latency_target = windows_latency_target;
+   ctx->windows_row_skip = agx_win32_row_skip_next;
    ctx->windows_diag_start = binary->size;
    ctx->windows_diag_cut = ~0u;
    ctx->windows_diag_pending = ~0u;
@@ -1224,6 +1256,8 @@ RETURN = '''   if (windows_latency_blocks)
    agx_foreach_instr_global(ctx, I)
       agx_win32_fn_waits += I->op == AGX_OPCODE_WAIT;
    agx_win32_fn_row_candidates = ctx->windows_row_candidates;
+   agx_win32_fn_row_seq = ctx->windows_row_seq;
+   memcpy(agx_win32_fn_row_done, ctx->windows_row_done, sizeof(agx_win32_fn_row_done));
    agx_win32_diag_cut_record(ctx, binary);
    ralloc_free(ctx);
    return offset;
@@ -1437,15 +1471,56 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
       binary->size = start;
       *out = before;
       unsigned blocks = 0;
-      const unsigned ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
-      const unsigned order_waits = agx_win32_fn_waits;
-      const unsigned order_bytes = binary->size - start;
-      const bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
+      agx_win32_row_skip_next = NULL;
+      unsigned ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
+      unsigned order_waits = agx_win32_fn_waits;
+      unsigned order_bytes = binary->size - start;
+      bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
       /* promoted C-ROW alone: no instruction growth at all (not the 1/32 of
        * agx_win32_latency_keeps); C-ORDER keeps its opt-in rule */
       bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
                   out->stats.gprs <= chosen.stats.gprs &&
                   (order_bits != AGX_WIN32_SCHED_ROW || out->stats.instrs <= chosen.stats.instrs);
+      /* C-ROW per block (APPLE_AGX_SCHED_ROW_BLOCK=1): the whole-function
+       * rewrite was refused. Start from no rewritten block and add the
+       * rewritten blocks one at a time in visit order; a block stays only if
+       * the compile with it holds every clause above (threads, spills, fills,
+       * scratch, waits, registers, instructions). The result is then judged
+       * by the same rule as the whole-function compile. Deterministic: the
+       * visit order is the block order of the function. */
+      if (!keep && blocks && changed && order_bits == AGX_WIN32_SCHED_ROW && agx_win32_sched_row_block_selected() &&
+          agx_win32_fn_row_seq <= AGX_WIN32_ROW_VISITS) {
+         uint32_t cand[8];
+         unsigned taken = 0;
+         memcpy(cand, agx_win32_fn_row_done, sizeof(cand));
+         memcpy(agx_win32_row_mask, cand, sizeof(cand));
+         agx_win32_row_skip_next = agx_win32_row_mask;
+         for (unsigned v = 0; v < AGX_WIN32_ROW_VISITS; ++v) {
+            if (!((cand[v / 32] >> (v % 32)) & 1u))
+               continue;
+            unsigned tb = 0;
+            agx_win32_row_mask[v / 32] &= ~(1u << (v % 32));
+            binary->size = start;
+            *out = before;
+            agx_compile_function_nir(nir, impl, key, binary, out, order_target, &tb);
+            if (agx_win32_latency_keeps(out, &chosen) && agx_win32_fn_waits <= chosen_waits &&
+                out->stats.gprs <= chosen.stats.gprs && out->stats.instrs <= chosen.stats.instrs)
+               taken++;
+            else
+               agx_win32_row_mask[v / 32] |= 1u << (v % 32);
+         }
+         binary->size = start;
+         *out = before;
+         ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
+         order_waits = agx_win32_fn_waits;
+         order_bytes = binary->size - start;
+         changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
+         keep = taken && blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
+                out->stats.gprs <= chosen.stats.gprs && out->stats.instrs <= chosen.stats.instrs;
+         /* not kept: later compiles of this function carry no C-ROW bit; kept: they carry it and read this mask */
+         if (!keep)
+            agx_win32_row_skip_next = NULL;
+      }
       /* promoted C-ROW alone: RC122 packs the kept variant below, so compare
        * what each side becomes after it (2308298b: the plain variant packs
        * 2329 -> 2327 instructions, the C-ROW one stays 2329). Kept only if
@@ -2063,6 +2138,12 @@ static thread_local uint32_t agx_win32_l1_receipt[9];
 static thread_local unsigned agx_win32_fn_waits;
 /* C-ROW skip: blocks of the last function compile the row pass would rewrite (AGX_WIN32_SCHED_ROW_PROBE) */
 static thread_local unsigned agx_win32_fn_row_candidates;
+/* C-ROW per block: the row pass's visits of the last function compile (count, rewritten ones), the mask the next
+ * function compile reads (NULL: none) and its storage */
+static thread_local unsigned agx_win32_fn_row_seq;
+static thread_local uint32_t agx_win32_fn_row_done[8];
+static thread_local const uint32_t *agx_win32_row_skip_next;
+static thread_local uint32_t agx_win32_row_mask[8];
 static thread_local uint32_t agx_win32_order_receipt[8];
 
 static bool
