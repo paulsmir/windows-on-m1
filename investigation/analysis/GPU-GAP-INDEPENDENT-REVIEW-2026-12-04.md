@@ -4820,3 +4820,55 @@ buffers and their uses per encoder and may answer it from disk: not read yet.
 
 NOT PROVEN: everything marked I; that the bench machine's driver build behaves as the host's; that our
 firmware interface allows A.
+
+## 81. ONE-LAUNCH written: the counted draws of a pass share one expansion dispatch (14:12Z)
+
+Ordered by the architect (option C of 80.3). Branch `claude/gpu-gap-one-launch`, commit
+fd45e9696fe0986bcec5bea980473858d1d0bf6d on the candidate line's tip 1cdb603c8; patch
+`patches/ONELAUNCH-v1-on-1cdb603c8.patch` (sha256 7f0bfee1ae7eb4e39923b71e41c46d1a5f4ac8030363e22c2bc8de6b6447c2ad).
+Switch `APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1` exactly; default off. Not compiled with MSVC. No hardware.
+
+What it does.
+- Today every counted draw launches its own expansion kernel into the pass's launcher (the folded compute
+  batch, an expansion batch, or the render's own compute stream): four launches for R5, two for R1, one for R3.
+- With the switch the first counted draw opens a small table in the launcher's pool and launches ONE dispatch
+  of a second kernel entry that reads the table. The launch takes its grid from the table (the hardware's
+  indirect-grid launch form, the one application indirect dispatches already use), so a later draw is added by
+  writing its parameter block address and its range of work-items into the table; no further launch.
+- A draw is added only if the table's launch is still the last thing in the launcher's compute stream, the
+  table was opened for the same render batch, and one of its eight slots is free. Otherwise the draw opens a new
+  table with its own launch. So the expansion of an added draw runs where its own launch would have run.
+- Each draw keeps its own parameter block and its own output buffers. A work-item finds its draw by range and
+  then runs the unchanged per-draw code with its own index inside that draw.
+
+Invariants and tests (`tests/test_stream_one_launch.py`, 4 tests; the 41 tests of the stream family pass,
+including the host compile of the projected driver sources with the generated launch macros):
+- Byte identity: for five draws of different shapes (indexed and not, with and without a count buffer, bounded
+  grid, per-record parameters, GPU count above capacity, GPU count zero) the table kernel writes exactly the
+  bytes the per-draw kernel writes - records, terminator, shader-parameter slots, tails and guard bytes - and
+  the same feedback words; checked after every prefix of the table (1 to 5 draws), running every work-item of
+  the rounded-up grid and 96 beyond, in reverse order, under the address and undefined-behaviour sanitisers.
+  A draw not in the table is untouched; an empty table writes nothing.
+- The existing kernel's compiled code is unchanged for both chip targets (hash pinned): with the switch off the
+  hardware runs the validated binary. The generator reproduced the checked-in binary before my change.
+- Text pins for the switch reader, the three clauses of the add rule, the grid rounding and the batch-field
+  reset. Two mutations of the table kernel (wrong local index; off-by-one range) fail the byte-identity test.
+
+Compile cost, as promised: none at run time. The kernel is precompiled at build; the build carries one more
+precompiled entry (1123 words per chip target against 1080 for the existing one). No shader is compiled per
+launch or per draw.
+
+Registered prediction (unchanged): C4 exact -0.05..-0.075 ms per frame (three launches fewer at 0.017-0.025 ms
+each by the model of 16.1); C0 one launch fewer (-0.017..-0.025); C2 unchanged (one draw); renders unchanged;
+frame about -0.07..-0.10. Below the 0.05 line only if the per-launch model is high by half. Stream bytes equal,
+so the image must be equal.
+
+NOT DONE / NOT PROVEN:
+- The emitter path with the switch ON is compiled on the host but not executed there: the two existing emitter
+  harnesses model only the per-draw launch. Its logic rests on the text pins and on reading.
+- An indirect-grid launch of an INTERNAL kernel is new: internal launches have used fixed grids so far. The
+  hardware form itself is in daily use for application dispatches. First hardware gate: the correctness suite
+  and GravityMark's image compare with the switch on, before any timing.
+- The fold receipts still count draws, not launches (seven per frame either way); the only run-time trace of
+  the switch is two note texts ("table opened", "draw appended"). A launch counter receipt is not added.
+- MSVC; the full host suite; a CHANGES row.
