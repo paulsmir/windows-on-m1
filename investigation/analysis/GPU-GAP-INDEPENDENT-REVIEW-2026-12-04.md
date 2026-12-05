@@ -4114,3 +4114,68 @@ What would shrink the unknown, in order of information per bench hour (proposals
 
 NOT PROVEN: kernels of U1-U4; that score is proportional to frame rate; the k48 / k49 remainders (from the
 record); today's G (old base 3022 / 3027; KIT-HINT's aF arm re-measures it).
+
+## 72. CORRECTION to 71.5, and today's gap per group against the macOS capture (2026-12-05 10:19Z)
+
+71.5 is wrong in three statements. I wrote it after a context reset without re-reading sections 1-5 of this note.
+71.1-71.4 stand.
+
+- WRONG: "render has never been compared with macOS" and "U1-U4 and render have no macOS reference". A macOS
+  per-encoder capture exists (`MACOS-20261105-metal-timing/split-hd.csv.gz`, every encoder its own command
+  buffer) and section 3.2 compared all eight groups with it on 30.0.3040.0.
+- WRONG: "the gap is 1.85-2.0 ms per frame". The score counts frames of a fixed 167.1 s window and includes the
+  start stall (about 185 points, section 3.1). The steady gap was 1.50 ms on 3040.
+- WRONG: "1.2-1.5 ms not located". The gap is located per group. What has no owner is the mechanism inside
+  some groups.
+- Also resolved by section 3.5: the four unsplit compute jobs are the groups. 5.68 = C0, 2.36 = C2 (U1 in 71),
+  2.03 = C4 (U2), 0.70 = C6 (U3). C4 is one dispatch, bdb1944a. So the per-block gain of 0.034 in U2 is C4's
+  (36 runs, 0.0009 ms per run), and 9726b186 sits in C2 and gained 0.000 for 10 runs.
+
+Today's comparison (M): `gap_groups.py` (section 2) on EXP3104 p1 / p2 - package 3050 without split tags, the
+3047 compile with the per-block switch off - against the same macOS capture, benchmark window 14-84 s.
+
+| group | ours p1 / p2 | macOS | delta | on 3040 (section 3.2) |
+|---|---|---|---|---|
+| C0 | 5.78 / 5.78 | 5.60 | +0.18 | +0.33 |
+| C2 | 2.47 / 2.46 | 2.33 | +0.13 | +0.17 |
+| C4 | 2.11 / 2.11 | 1.86 | +0.25 | +0.25 |
+| C6 | 0.70 / 0.70 | 0.64 | +0.06 | +0.07 |
+| compute | 11.06 / 11.04 | 10.43 | +0.62 | +0.82 |
+| R1 | 2.10 / 2.10 | 2.09 | +0.01 | +0.01 |
+| R3 | 2.03 / 2.03 | 1.93 | +0.10 | +0.10 |
+| R5 | 1.80 / 1.79 (3D 1.61) | 1.46 | +0.33 | +0.33 |
+| R7 | 0.47 / 0.48 (3D 0.29 / 0.30) | 0.33 | +0.14 | +0.14 |
+| render | 6.39 / 6.40 | 5.82 | +0.58 | +0.59 |
+| other | 0.42 / 0.43 | 0.35 | +0.08 | +0.08 |
+| frame | 17.87 / 17.87 | 16.59 | +1.28 (ratio 1.077) | +1.50 |
+
+The ledger, steady state, ms per frame:
+
+| class | item | ms |
+|---|---|---|
+| measured, removable, not yet standing | C-ROW per block: C4 0.034, C0 0.030 | 0.06 |
+| compute, located, mechanism not owned | C4 after per block | 0.22 |
+| compute, located, mechanism not owned | C0 after per block | 0.15 |
+| compute, located, no work started | C2 | 0.13 |
+| compute, located, no work started | C6 | 0.06 |
+| render, located, no active lever | R5 (3D stage alone is 0.15 above Apple's whole encoder) | 0.33 |
+| render, located, no active lever | R7 (its 3D stage is below Apple's whole encoder; all of it is before the 3D stage) | 0.14 |
+| render, located, no active lever | R3 | 0.10 |
+| outside the jobs | | 0.08 |
+| total | | 1.28 |
+| separate, not steady state | start stall in the scored window | about 185 points |
+
+What this says.
+
+1. After the per-block switch the gap is 1.22 ms: compute 0.56, render 0.58. Render is now the larger half and
+   nothing on the bench queue touches it. R5 and R7 together (0.47) are larger than any compute group.
+2. An inconsistency I cannot resolve offline: the traversal transplant gap G is 0.32-0.35 ms (old base, 71.1) but
+   the whole of C0 is only 0.18 above macOS today. Either G has shrunk since the old base (PO1, the barrier
+   word), or the rest of C0 is faster than Apple's by 0.15, or the two windows differ. KIT-HINT3's aF arm
+   re-measures G on today's compile; until then the traversal line of the ledger is "at most C0's 0.18".
+3. Limits of the reference: one macOS capture of 2026-11-05 (score 10073 with the capture against 10117
+   without); Apple's time per encoder has overlap charged to the earlier encoder; good to about 0.1 ms.
+
+Consequences for the rulings on 71: the map kit is not needed to name C4's job (it would split only C0's
+2.65 ms head and C2's 2.36 ms); a macOS session is a refresh and an extension of an existing measurement, not a
+first one. The plan is `investigation/analysis/MACOS-SESSION-PLAN-2026-12-05.md`.
