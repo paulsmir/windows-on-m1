@@ -3852,3 +3852,67 @@ the sign test removed: same verdict path as aF and aND). The stored file can be 
 NOT PROVEN: one launch per arm is a functional check of the paths that launch took, as for every other blob.
 I did not read the pinned compiler or the kext for the meaning of the cache bit; the statement rests on the
 hardware outputs only. Whether the NCD arm returns to KIT-HINT2 is the architect's decision.
+
+## 69. EXP3104: the split groups are not additive - the traversal gain is 0.031 ms, not 0.097 (2026-12-05 10:07Z)
+
+Question (architect): traversal -0.097 plus de951f8f -0.036 is -0.133, the frame moved -0.0685. Counterexample to
+the run rule (other changed kernels slower) or non-additive groups? Answer: non-additive groups. Nothing got
+slower. All M, from the five timed arms' UMD logs in `.local/experiments/EXP3104-rowb/evidence/gate`.
+
+Cause, read in the kit's reader (`l1_summary.py`, function `segments`): a segment runs from a tag's split replay
+to the next replay of a DIFFERENT tag, and its time is the sum of the compute jobs in between.
+
+- The five traversal launches of a frame are consecutive, so launch 1's segment holds all five traversal jobs,
+  launch 2's the last four, ... launch 5's the last one. These are the "shapes" 5j..1j. They are nested, not
+  five separate things. Summing the five shape differences counts the last job five times and the first once.
+- The de951f8f segment has shape (9, 5): de951f8f's own job plus the four untagged compute jobs that follow it
+  before the first traversal launch. Those four hold the other changed kernels (C4 and the rest).
+
+Frame layout (12 compute jobs per frame in every arm, 2431-2466 frames per arm): k48, k49, de951f8f, four
+untagged, five traversal. Each job labelled by the last split replay before its own submit (disjoint), job
+times = firmware exact, medians, rb mean minus off mean:
+
+| job | off (three arms) | rb (two arms) | difference | off spread |
+|---|---|---|---|---|
+| k48 | 0.7664 0.7657 0.7659 | 0.7657 0.7661 | -0.0001 | 0.0007 |
+| k49 | 0.2543 0.2547 0.2546 | 0.2546 0.2542 | -0.0001 | 0.0003 |
+| de951f8f own job | 0.4079 0.4084 0.4085 | 0.4082 0.4083 | 0.0000 | 0.0006 |
+| untagged 1 | 2.3513 2.3522 2.3330 | 2.3457 2.3574 | +0.0061 | 0.0192 |
+| untagged 2 | 2.0801 2.0935 2.0657 | 2.0461 2.0594 | -0.0270 | 0.0278 |
+| untagged 3 | 0.6933 0.6955 0.6919 | 0.6952 0.6965 | +0.0023 | 0.0036 |
+| untagged 4 | 2.6285 2.6345 2.6292 | 2.6319 2.6316 | +0.0010 | 0.0060 |
+| traversal 1 | 0.0257 x3 | 0.0256 0.0256 | -0.0002 | 0.0000 |
+| traversal 2 | 0.0910 0.0913 0.0910 | 0.0896 0.0897 | -0.0015 | 0.0003 |
+| traversal 3 | 1.3143 1.3140 1.3106 | 1.2902 1.2919 | -0.0220 | 0.0037 |
+| traversal 4 | 0.3535 0.3543 0.3538 | 0.3437 0.3441 | -0.0100 | 0.0008 |
+| traversal 5 | 0.3461 0.3465 0.3467 | 0.3461 0.3459 | -0.0004 | 0.0005 |
+
+Disjoint sums per frame: traversal (five jobs) -0.0337; de951f8f segment (five jobs) -0.0376, all of it in the
+untagged jobs; k48 and k49 0.000; twelve jobs -0.052 by medians, -0.059 by means. The kit's frame number is
+-0.0685. The books close: -0.034 - 0.038 = -0.071.
+
+Cross-check against the kit's own lines: its 5j shape (= all five traversal jobs) moved -0.0306 / -0.0297; its
+shape differences are the suffix sums of my per-job differences (job 5 alone 0.000; jobs 4-5 -0.009; jobs 3-5
+-0.029; ...). My window is the jobsplit3 window (anchor + 10 s), the kit's is first present + 10 s, so levels
+differ (the scene moves) and differences agree to 0.003.
+
+Consequences.
+
+1. Run rule, registered test: the traversal moved **-0.031 ms per frame** (-0.0306 / -0.0297 on the kit's 5j
+   line, -0.034 on mine). The registered range was -0.03..-0.14. That is the lower edge, one arm 0.0003
+   outside it. Sign and location are right (the gain is in the two jobs with the deep launches); the size is
+   1.6 % of the traversal's 2.1 ms for 35 % fewer runs. The coefficient fitted on k48 (0.375) predicted 13 %.
+   It over-predicts the traversal about eight times. The rule is a direction, not a price.
+2. No counterexample: no job is slower beyond its off spread. Untagged 1 (+0.006) is inside a spread of 0.019.
+3. The other changed kernels gained about -0.037 together, mostly in one job (untagged 2, -0.027, but its off
+   spread is 0.028; the kit's scene-aligned reading of the whole segment is -0.036 with CI [-0.045, -0.030]).
+   I did not determine which untagged job holds C4.
+4. Every earlier "traversal per launch shape" dT that was a sum over the five shapes carries the same weighting
+   (job k of the frame counted k times): the C-ROW kit, EXP3083 C-ORDER, EXP3099 KIT-VEC, KIT-DMASK. Their
+   traversal numbers are not ms per frame; the 5j shape alone is. Verdicts taken on the frame are unaffected.
+   The 0.3185 transplant gap came from a different reader (one job per launch with SPLIT_AFTER); I did not
+   re-check it here.
+5. Class B: at the measured price (19 runs for 0.031 ms) the 13 runs class B removes are worth about 0.02 ms
+   per frame, below the 0.05 keep line on its own.
+
+NOT PROVEN: which kernels sit in each untagged job; the per-job numbers use my window, not the kit's.
