@@ -67,19 +67,28 @@ def stage(path, sig, groups, lo, hi):
     print('STAGE_ROWS command buffers', len(cb), 'with encoder rows', len(enc), 'encoder rows', sum(map(len, enc.values())))
     if 'stage_boundary=1' not in head:
         print('STAGE_INVALID stage sampling was off: no per-stage numbers in this file'); return None
-    xs, ys = [], []
+    # Tick -> seconds, robust against stale samples: an encoder with no work writes no sample and its slots keep OLD ticks.
+    # Stale ticks are always older, so the latest tick of a command buffer is a real sample: fit latest tick against the
+    # buffer's end second by the medians of the lower and upper halves (in time order), then drop every sample that does
+    # not fall inside its own command buffer's [start - 2 ms, end + 2 ms].
+    pts = sorted((cb[s][1], max(t for _, kk, _, tt in es for t in (tt if kk == 'render' else tt[:2])))
+                 for s, es in enc.items() if s in cb and any(any(tt) for _, _, _, tt in es))
+    if len(pts) < 40:
+        print('STAGE_INVALID too few resolved samples'); return None
+    h = len(pts) // 2; lo_p, hi_p = pts[:h], pts[h:]
+    my0, mx0 = st.median(y for y, _ in lo_p), st.median(x for _, x in lo_p)
+    my1, mx1 = st.median(y for y, _ in hi_p), st.median(x for _, x in hi_p)
+    k = (my1 - my0) / (mx1 - mx0); off = st.median(y - k * x for y, x in pts)
+    sec = lambda t: k * t + off
+    stale = 0
     for s, es in enc.items():
         if s not in cb: continue
-        ts = [t for _, k, _, tt in es for t in (tt if k == 'render' else tt[:2]) if t]
-        if len(ts) >= 2 and cb[s][1] > cb[s][0]:
-            xs += [min(ts), max(ts)]; ys += [cb[s][0], cb[s][1]]
-    if len(xs) < 20:
-        print('STAGE_INVALID too few resolved samples'); return None
-    mx, my = st.mean(xs), st.mean(ys)
-    k = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
-    res = sorted(abs(k * (x - mx) + my - y) for x, y in zip(xs, ys))
-    print(f'STAGE_TICKS seconds per tick {k:.6e} (1e-9 = nanoseconds) fit residual median {res[len(res) // 2] * 1e6:.1f} us p99 {res[int(len(res) * .99)] * 1e6:.1f} us')
-    sec = lambda t: k * (t - mx) + my
+        a0, b0 = cb[s][0] - 0.002, cb[s][1] + 0.002
+        for e in es:
+            for j, t in enumerate(e[3]):
+                if t and not (a0 <= sec(t) <= b0): e[3][j] = 0; stale += 1
+    res = sorted(abs(sec(x) - y) for y, x in pts)
+    print(f'STAGE_TICKS seconds per tick {k:.6e} (1e-9 = nanoseconds) latest-sample-to-buffer-end residual median {res[len(res) // 2] * 1e6:.1f} us p99 {res[int(len(res) * .99)] * 1e6:.1f} us; stale samples dropped {stale}')
     seqs = sorted(cb)
     kinds = {s: ''.join('r' if kk == 'render' else 'c' for _, kk, _, _ in sorted(enc.get(s, []))) for s in seqs}
     print('STAGE_SIGNATURES', collections.Counter(kinds.values()).most_common(3), 'wanted', sig)
@@ -97,7 +106,7 @@ def stage(path, sig, groups, lo, hi):
     bad = sum(1 for s in win for _, kk, _, tt in enc[s] if any(t == 0 for t in (tt if kk == 'render' else tt[:2])))
     print(f'STAGE_WINDOW benchmark seconds {lo:g}-{hi:g}: frames {len(win)} period {period:.3f} ms ({1000 / period:.2f} per second) encoder rows with an unresolved sample {bad}')
     acc = collections.defaultdict(lambda: collections.defaultdict(list)); gacc = collections.defaultdict(lambda: collections.defaultdict(list))
-    dt = collections.defaultdict(collections.Counter)
+    dt = collections.defaultdict(collections.Counter); never = collections.Counter()
     for s in win:
         es = sorted(enc[s]); iv = []
         for i, kk, d, tt in es:
@@ -114,11 +123,15 @@ def stage(path, sig, groups, lo, hi):
         for a, b in iv:
             if a is None or b is None: own.append(None); continue
             own.append(max(0.0, b - (a if latest is None else max(a, latest))) * 1e3); latest = b if latest is None else max(latest, b)
+        for i, o in enumerate(own):
+            if o is None: never[i] += 1
         for g, ix in groups.items():
-            if any(i >= len(own) or own[i] is None for i in ix): continue
-            gacc[g]['own'].append(sum(own[i] for i in ix)); gacc[g]['span'].append((max(iv[i][1] for i in ix) - min(iv[i][0] for i in ix)) * 1e3)
-        if iv and all(a is not None and b is not None for a, b in iv):
-            gacc['frame']['busy'].append((max(b for _, b in iv) - min(a for a, _ in iv)) * 1e3)
+            ok = [i for i in ix if i < len(own) and own[i] is not None]     # an encoder with no work has no sample: it counts as zero
+            if not ok: continue
+            gacc[g]['own'].append(sum(own[i] for i in ok)); gacc[g]['span'].append((max(iv[i][1] for i in ok) - min(iv[i][0] for i in ok)) * 1e3)
+        okv = [(a, b) for a, b in iv if a is not None and b is not None]
+        if okv:
+            gacc['frame']['busy'].append((max(b for _, b in okv) - min(a for a, _ in okv)) * 1e3)
     name = {i: g + (chr(97 + ix.index(i)) if len(ix) > 1 else '') for g, ix in groups.items() for i in ix}
     print('RENDER pass enc n | wait geometry gap pixel whole | early% overlap pix_wait   (ms per frame, means)')
     for i in sorted(acc):
@@ -133,6 +146,7 @@ def stage(path, sig, groups, lo, hi):
     if gacc['frame']['busy']:
         b = st.mean(gacc['frame']['busy'])
         print(f'GROUP sum-own {tot:.3f} first-start-to-last-end {b:.3f} period {period:.3f} outside {period - b:+.3f}')
+    print('STAGE_UNSAMPLED encoder index: frames without a usable sample (an encoder with no work writes none; counted as zero):', dict(sorted(never.items())))
     print('DISPATCH_TYPE per compute encoder index (0 serial, 1 concurrent):', {i: dict(c) for i, c in sorted(dt.items())})
     return period
 
