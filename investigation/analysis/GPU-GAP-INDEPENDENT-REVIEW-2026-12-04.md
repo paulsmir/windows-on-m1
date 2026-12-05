@@ -3609,3 +3609,84 @@ excess against Apple) and "nothing else moves". Below 0.02 the run rule does not
 is the hot loop's own; above 0.05 the no-growth clause of C-ROW's keep rule is the next thing to change.
 NOT VERIFIED: that package 3042 honours both variables (they were diagnostic switches at 3035; not checked in the
 3042 binary); the guest compile against this fixture compile; any hardware.
+
+## 65. Traversal: why 54 loads are 54 runs and Apple's 53 are 22 (2026-12-05, during EXP3100, file reads only)
+
+Asked by the architect. Read: our 3042 traversal listing as compiled for section 64 (1118 instructions, all of it)
+and Apple's m183 listing up to the end of its second region (the loop part of m183 was NOT re-read today; its
+counts are the script's, section 64.1). No shell: one command of mine ran at 03:22:03Z, after the 03:17:00Z stop
+(a clock read and a text search of one scratch file); nothing after it.
+
+### 65.1 Item 1 (C-ORDER compiles of EXP3083 against the run rule): NOT DONE, needs the shell
+
+The compiles of EXP3083 are of source 044a96b5d; on the 3042 source the traversal's C-ORDER variant is not kept,
+so the fixture I have prints the standard listing. What the records say: C-ORDER merged wait rounds (traversal
+12 -> 2, k49 14 -> 11, k48 1 -> 0) for -0.024 / -0.002 / -0.005; it left the index adds between the loads, which is
+the reason C-ROW was written afterwards. So it probably did not cut runs, but that is not counted. At GAP OPEN:
+build the fixture at 044a96b5d, count runs in the four tagged compiles. If runs fell materially there, the run
+rule is refuted and I will say so.
+
+A second test of the rule that needs no build is already on record and goes AGAINST it in part: the cut series
+(EXP3070 / EXP3076) found the transplant's gain spread evenly over the kernel's three regions (EXP3076 at one launch
+position: first cut 0.0296, second cut 0.0612, full 0.0902; read as cumulative that is 0.030 / 0.032 / 0.029). Region 2 holds 3 of our device-load runs against Apple's 3 loads in 2 runs. One run
+cannot carry a third of the gap. So in the traversal the run rule can own at most regions 1 and 3, about two
+thirds of 0.3185; region 2's third is something else (its visible difference is group-memory traffic: scalar
+indexed stores against Apple's vector stores, and the stores were priced at 0.022 by EXP3055).
+
+### 65.2 Item 2: what Apple does (CA, m183 regions 1 and 2)
+
+Apple's runs there: 1, 3, 4, 7, 3, 4, 4, 3 loads (region 1), 2 and 1 (region 2). Four things make them:
+
+1. Index adds sit ABOVE the first load of the group, and usually above the conditional jump that guards the
+   block: the adds run for every thread, the loads only inside the guarded block. No load is speculated across a
+   branch in these regions.
+2. For a computed 64-bit base Apple uses the load form "register pair + immediate index" (offsets 8, 9, 10, 11
+   from one pair): no add at all. Ours always passes the index in a register, so every constant offset is an add.
+3. A value needed for several addresses stays in a register (the instance index extracted once from the header
+   word). Ours re-reads it from group memory and multiplies again in front of the load, twelve times.
+4. All independent loads of a block go out in one run even when their consumers are far apart; results are parked
+   in registers (Apple reaches r41 in region 1, ours r31) and the group stores come after the run.
+Not seen: wider loads replacing several, loads issued on both sides of a branch.
+
+### 65.3 Item 2: our 54 single-load runs by the reason each does not join its neighbour (R, by hand)
+
+Of the 53 places where one run ends and the next begins:
+
+| class | count | where |
+|---|---|---|
+| A. address ready, one or two pure adds between two loads of one wait group (C-ROW's own form) | 20 | region 1: 12; loop: 8 |
+| B. address ready, same block, but the load is placed after a wait, after group stores, or behind a group-memory re-read + multiply of the instance index | 12 | region 1: 9; region 2: 1; loop: 2 |
+| C. true dependency: the address comes from the previous load's result | 5 | 1 in region 1, 4 in the loop's node chain |
+| D. block boundary: the load is guarded by a test, or follows a join | 16 | - |
+
+Removing A and B leaves 22 runs, exactly Apple's count, without speculating any load. So Apple's grouping is what
+is reachable inside blocks; classes C and D are not differences between the two compilers.
+
+### 65.4 Item 3: the smallest change
+
+Class A is the largest non-dependency class, and it is the form C-ROW already rewrites. C-ROW exists, is on for
+this kernel, and its result is refused: the receipt gives "kept 0, waits 54 -> 54, instructions 1120 -> 1120".
+So the refusing clause is not instructions, waits or threads. HYPOTHESIS (I, not checked - the receipt does not
+print registers): it is the register clause. The kernel's register peak (r39) is inside the loop at a pair of
+class-A loads; lifting their two adds above the first load needs one more register exactly there; the keep rule
+judges the whole function, so one block at the peak vetoes the rewrite in the nineteen other places.
+
+Change: apply the row rewrite per block under the same keep rule - leave out the blocks whose rewrite raises the
+function's register count, keep the rest. Nothing new in the scheduler; the keep rule's clauses stay as they are.
+- Predicted runs: 54 -> 35..37 (class A's 20, less the one or two pairs at the peak); loads, waits and threads
+  unchanged, registers not above today's by construction.
+- Time, RULE-BASED: 0.375 x 18/54 of about 1.81 ms = -0.23 ms per frame. That is the rule's arithmetic and is too
+  high: by 65.1 at most two thirds of the 0.3185 gap sits where runs differ, class A is 20 of the 32 runs, and the
+  line measured our in-loop load forms on Apple's binary at under 0.05. My registered range: -0.03..-0.14.
+- Difference from SPEC1: SPEC1 moves a guarded LOAD above its branch (class D); this moves no load across a
+  branch. Difference from C-ORDER: C-ORDER chooses which loads go before a wait (rounds, class B in part) and
+  splits memory chains; this leaves every load and wait where it is and moves only adds. It is the SAME lever as
+  C-ROW, not a new one - and it is not closed, because C-ROW's form has never run on the traversal (EXP3084's
+  traversal rows are zero since the compile was not kept).
+- Class B (12) is the second step, not this one: its largest part is the instance index re-read from group
+  memory in front of the load, which belongs to the existing shared-load CSE across blocks, not to scheduling.
+
+NOT PROVEN: the register-clause hypothesis (first thing to read from the fixture at GAP OPEN: registers of the
+refused variant, and which block holds the peak); the class counts are by hand from one listing, not by script;
+Apple's loop part not re-read; item 1; whether the per-block form costs compile time beyond one extra compile;
+any hardware.
