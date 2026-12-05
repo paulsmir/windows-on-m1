@@ -96951,3 +96951,12 @@ WU automatic-update policy NoAutoUpdate=1 (owner, 2026-12-04). Store AutoDownloa
 Power: host-Mac port + hub charging input. Standing items: Wi-Fi not connected (no saved profile; owner action pending).
 After PASS: CHANGES row status=validated (experiments EXP3098/EXP3100/EXP3101); BASE-3047-bench via mkbase3047.sh 45a34ea5; later kits against BASE 3047.
 - Launcher launch-kbd3101.sh sha256 02f52e7bda843cd9 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8e9a6f8c6.
+
+EXP3101 HARDWARE ACTUAL 2026-12-05T05:40Z (std proof boot of the 3047 standing package, lean barrier default):
+- Pre: -MMPC step 04:42:06Z "SIGUPD_AFTER av=1.463.608.0" "SIGUPD_DONE rc=0" (no new release); samples 04:54:21/37/53Z HOSTSUITES7 NONE guest_MoUsoCoreWorker=0; "CHAIN3101_START run3101.sh 040be0f2c7eaf42a (planned 045500)".
+- Guard: "AGX_GUARD ACCEPT mode=standing phase=post source=live package-30.0.3047.0-matches-record" (launcher log). L1P_GATE_OK; L1P_STOPS_OK.
+- p1 / p2 fps_frames 57.372 / 57.308 (EXP3094 on 3042: 56.597 / 56.61). "PERF_GATE gravitymark_hd_perf PASS worst=47.904 baseline=47.007 delta=+1.91%"; "DISPLAYED_VERDICT PASS".
+- "TDRCOUNT tdr4101=0 bugcheck1001=0 boot=2026-12-05T04:55:53Z fulllog_bugcheck=0 clock_watchdog=0"; "L1G_GUARD PASS (registered: DISPLAYED_VERDICT PASS + PERF_GATE PASS; promotion ruling is the architect's)".
+- End: "STANDING_RESTORED from STANDING.json.pre-lev3101-20261205T045501Z.bak" (= the switched file; STANDING.json still 180d370e, accepted 30.0.3047.0); CHAIN3101_END rc=0.
+- BASE-3047-bench created 05:33:53Z by mkbase3047.sh 45a34ea5: 8 files, pinned.cer 97145866, sheet-hashes.txt 682d791d0b302ea6a01119d100272d127023dc06842fe2febac4a01fca21bb13; signer = pinned.cer.
+- Verdict: confirmed (3047 standing validated).
