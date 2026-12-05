@@ -66,22 +66,7 @@ def load_group(path, tag, nxt, t_lo_s=10.0, t_hi_s=70.0):
     reps = t.split_replays(raw, {tag, nxt} | set(GROUP_TAGS))
     t0 = presents[0] if presents else 0
     lo, hi = t0 + int(t_lo_s * hz), t0 + int(t_hi_s * hz)
-    befores = [s[1] for s in submits]
-    segs = []
-    for k, (q, tt) in enumerate(reps):
-        if tt != tag:
-            continue
-        q2 = next((qq for qq, t2 in reps[k + 1:] if t2 != tag), None)
-        if q2 is None:
-            continue
-        a = bisect.bisect_left(befores, q)
-        idx = [i for i in range(a, len(submits)) if submits[i][1] <= q2 and submits[i][2] <= q2]
-        comp = [i for i in idx if jobs[i]["kind"] == B.COMPUTE]
-        if not comp or any(jobs[i].get("exact") is None for i in comp):
-            continue
-        last = max(jobs[i]["cmp"] for i in idx)
-        if lo <= last <= hi:
-            segs.append(((len(idx), len(comp)), sum(jobs[i]["exact"] for i in comp)))
+    segs = segments_from(reps, submits, jobs, lo, hi, {tag, nxt} | set(GROUP_TAGS), B.COMPUTE)[tag]
     if not segs:
         return [], 0, 0.0, 0
     mode = collections.Counter(n for n, _ in segs).most_common(1)[0][0]
@@ -325,7 +310,8 @@ def summary_r2(spec, launch=None, out=sys.stdout):
 ARMS_CORD = ("mc1trav", "ordtrav", "ordk49", "ordk48", "orderall", "cwarall")
 ARM_GROUP = {"mc1trav": "traversal", "ordtrav": "traversal", "ordk49": "k49", "ordk48": "k48"}
 ORDER_ARMS = ("ordtrav", "ordk49", "ordk48", "orderall")
-PER_SHAPE = {"traversal": 5}     # groups read per launch shape: number of shapes per frame (EXP3081: 1-5 jobs per launch)
+PER_SHAPE = {"traversal": 1}     # traversal: one full-span segment per cycle (five launches); segments_from starts a
+                                 # segment only at the first replay of a same-tag run (the nested 1j..4j suffix spans are gone)
 # KIT-CROW (architect 2026-12-04, after EXP3083): de951f8f is read scene-aligned. Its segment follows the GravityMark scene
 # (EXP3083: the same 5.9 -> 11.0 ms trajectory in all nine arms, 20-bin medians equal to +-0.05 ms), so the pooled median
 # sits on a steep part of a scene mixture and its bootstrap CI was ~0.13 ms (r 0.0143: every kernel arm ENVIRONMENT).
@@ -337,6 +323,33 @@ SCENE = ("de951f8f",)
 SCENE_LAG = 60
 SCENE_BLOCK = 50
 SCENE_MIN = 2000
+
+
+def segments_from(reps, submits, jobs, lo, hi, tags, compute_kind):
+    """Pure segmentation: {tag: [((submits, compute jobs), exact ms)]}. A segment starts at the FIRST replay of a run of
+    consecutive same-tag replays and ends at the next replay of another tag; it holds the submits that start after the
+    start replay and return before the end replay. Only the first replay of a run starts a segment: a later replay of
+    the same run would start a nested suffix span of the same launches (EXP3104 traversal: five launches per cycle gave
+    five nested shapes 1j..5j, and the old sum over shapes counted launch k k+1 times, ~3.2x the full span; finding and
+    architect ruling 2026-12-05). Runs of one replay (k48, k49, de951f8f) are unchanged."""
+    import bisect
+    befores = [s[1] for s in submits]
+    out = {g: [] for g in tags}
+    for k, (q, tt) in enumerate(reps):
+        if k > 0 and reps[k - 1][1] == tt:
+            continue
+        q2 = next((qq for qq, t2 in reps[k + 1:] if t2 != tt), None)
+        if q2 is None:
+            continue
+        a = bisect.bisect_left(befores, q)
+        idx = [i for i in range(a, len(submits)) if submits[i][1] <= q2 and submits[i][2] <= q2]
+        comp = [i for i in idx if jobs[i]["kind"] == compute_kind]
+        if not comp or any(jobs[i].get("exact") is None for i in comp):
+            continue
+        last = max(jobs[i]["cmp"] for i in idx)
+        if lo <= last <= hi:
+            out[tt].append(((len(idx), len(comp)), sum(jobs[i]["exact"] for i in comp)))
+    return out
 
 
 def segments(path, tag):
@@ -366,20 +379,7 @@ def segments(path, tag):
     reps = t.split_replays(raw, set(GROUP_TAGS))
     t0 = presents[0] if presents else 0
     lo, hi = t0 + int(10.0 * hz), t0 + int(70.0 * hz)
-    befores = [s[1] for s in submits]
-    out = {g: [] for g in GROUP_TAGS}
-    for k, (q, tt) in enumerate(reps):
-        q2 = next((qq for qq, t2 in reps[k + 1:] if t2 != tt), None)
-        if q2 is None:
-            continue
-        a = bisect.bisect_left(befores, q)
-        idx = [i for i in range(a, len(submits)) if submits[i][1] <= q2 and submits[i][2] <= q2]
-        comp = [i for i in idx if jobs[i]["kind"] == B.COMPUTE]
-        if not comp or any(jobs[i].get("exact") is None for i in comp):
-            continue
-        last = max(jobs[i]["cmp"] for i in idx)
-        if lo <= last <= hi:
-            out[tt].append(((len(idx), len(comp)), sum(jobs[i]["exact"] for i in comp)))
+    out = segments_from(reps, submits, jobs, lo, hi, GROUP_TAGS, B.COMPUTE)
     for g in GROUP_TAGS:                       # segments only (a few thousand tuples per group): every log parsed once
         segments.cache[(path, g, tuple(GROUP_TAGS))] = out[g]
     return out[tag]
