@@ -3436,3 +3436,65 @@ application dispatch (I), so about 19 sit directly before a copy, expansion or t
   or without the 0xA0000000 word, last and alone. The existing switch cannot express this: mode 1 keys on
   "both launches are application dispatches". A per-class mask would be new code in the barrier header, same
   in-place rewrite mechanism. Not written.
+
+## 63. C4 and R5's 3D stage: one candidate each for the load-scaled excess (2026-12-05 01:17Z)
+
+Asked by the architect. Nothing new was built: both candidates are already written and measured offline (sections
+31-36); this section sizes them against the regression of section 23 and adds two facts read today. No hardware.
+
+Excess to explain (M, section 23): C4 slope 1.09-1.10 plus +0.08..0.10 ms constant (ours 2.12 against 1.86 ms);
+R5's 3D stage slope 1.22-1.25 with a negative constant (about 0.35 ms proportional at the mean).
+
+### 63.1 C4
+
+- Candidate: LAYER-LICM v2, per-loop form (branch `claude/gpu-gap-layerlicm`, commit 781adfcf0;
+  `patches/LAYERLICM-v2-on-po1-veclicm.diff`; switch `APPLE_AGX_LAYER_LICM=1`, default off, under the keep rule).
+- Source backing (M): the shadow-sampling loop is where both sides spend the kernel; our inner body is 48.3
+  instructions against Apple's 43.6 (ratio 1.108, the measured slope is 1.09-1.10). The difference is the array-layer
+  round and clamp recomputed in every iteration (Direct3D needs the clamp; Apple converts with one instruction and
+  no clamp). The switch moves it before the loop: 48.3 -> 44.9, half-registers 207 and threads 512 unchanged,
+  one kernel of the 82 changes.
+- Predicted size (I): the body gets 7.0 % shorter. If kernel time follows executed inner-loop instructions: about
+  0.13 ms of C4's 1.9 ms loop-proportional time; registered range 0.05-0.15 ms on C4 exact. Residual after it:
+  44.9 / 43.6 = 3 %, of which 2 instructions per body are the factor regrouping of section 31 row 3 (not written).
+- Excluded today (M, Apple's listing of the C4 kernel): register pressure is NOT the cause. Apple's kernel uses
+  registers up to r106 (at least 214 half-registers) with no stack operation; ours uses 207. We are not at a lower
+  thread count because of a worse allocation here.
+- The constant +0.08..0.10 ms has its own explanation (I, from 62.1 and 16.1): C4's job holds five driver launches
+  that Apple's encoder does not have, the four folded expansion kernels of R5's counted draws and one timestamp
+  kernel. At 16.1's 0.017-0.025 ms per folded kernel the four cost 0.07-0.10 ms. So C4's constant is R5's
+  expansion work booked on C4, not the lighting kernel. Its lever is section 35's (one expansion launch per pass
+  instead of four); not written.
+
+### 63.2 R5's 3D stage
+
+- Candidate: LAYER-LICM v2, shared-head form, on the planet fragment shader (same commit and switch; the keep rule
+  picks this form for the shader because the per-loop form costs a thread step).
+- Source backing (M): the planet shader's innermost loops are the same shadow helper; ours 45.7 per body against
+  Apple's 40.8 (ratio 1.12). The shared head brings it to 42.8 with 231 half-registers and 448 threads unchanged
+  (49 round-and-convert heads become 17; each sample's clamp and 16-bit copy stay in the loop).
+- Predicted size (I): bodies 6.3 % shorter; up to 0.12 ms of the 1.9 ms stage, registered range 0.03-0.12 ms. That is
+  at most a third of the 0.35 ms.
+- What is left and whether binaries can name it:
+  - 42.8 against 40.8 per body: the clamp and copy. Removable only with the hardware facts of the probe in 34 / 37
+    (does the texture unit clamp the layer, does the conversion honour its rounding mode). With all three the body
+    reaches Apple's; up to a further 0.09 ms (I).
+  - Register traffic outside the innermost loops: ours 60 swaps and 143 moves in the two outer bodies, Apple 3 and
+    29 (section 27); Apple pays 62 stack operations instead, none inside a middle or inner loop. This is allocator
+    work (the line's PS-RA). Its SIZE cannot be named from binaries: it depends on how often the outer and middle
+    bodies run per pixel, and no instrument on either side gives trip counts.
+  - Thread count: Apple's shader fills the register file to r127; ours stops at 231 half-registers. Not our
+    handicap by this count (I: Apple's thread table is not known to me).
+  So for the two thirds that LAYER-LICM does not reach I can name the owner (allocator traffic in the outer
+  bodies) but not a size, from binaries alone.
+
+### 63.3 One arm, both groups
+
+Both candidates are one switch, so one arm reads both: `APPLE_AGX_LAYER_LICM=1` against off on a build that
+carries commit 781adfcf0 (not integrated; the line would have to take the patch). Prediction registered here:
+C4 exact -0.05..-0.15 ms, R5 3D -0.03..-0.12 ms, nothing else moves. The moved code is unchanged arithmetic, so
+the correctness gate is the suite's array-texture steps plus GravityMark's image check.
+NOT DONE / NOT PROVEN: hardware; the planet shader's numbers come from the fixture lift, which is one instruction
+off the guest receipt (36); no pinned test for the fragment path; the pairing "kernel time follows inner-loop
+instructions" is an assumption (the line's executed-count ratio for C4 was 1.06-1.07); the 0.017-0.025 ms per folded
+kernel is 16.1's model, which was wrong in sign on KIT-STHR's grid question (35) though not on the per-launch cost.
