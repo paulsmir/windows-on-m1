@@ -4519,3 +4519,107 @@ nothing).
 
 Cost estimate (I): header and swap changes are small; the fixture's production shape for fragment shaders and
 its identity with the guest compile is the real work.
+
+## 77. Planet shader duplicates counted; KIT-HINT3 read; G against C0 (2026-12-05 12:06Z)
+
+### 77.1 Duplicate count on our NIR (closes 75.3 and 75.4; M)
+
+Input: the NIR of 428487dae22a5191 before the backend, from the offline dump of 2026-11-10 (5755 instructions,
+37 loops; its statistics equal today's receipt). Counted by operation and operand text.
+
+| operation | instances | repeating an operand already used | inside loops | note |
+|---|---|---|---|---|
+| reciprocal | 203 | 0 | 188 | 166 are used once; 29 take an operand defined outside their loop |
+| sine | 64 | 0 | 64 | |
+| texture sample | 79 | 0 | 56 | |
+| reciprocal square root | 70 | 10 | 54 | two values, each recomputed in six unrolled copies |
+| all pure operations | 4534 | 101 (2.2 %) | | round-to-even 28, negate 23, multiply 15, compare 9, reciprocal square root 9 |
+
+- Class (a) for the three operations asked about: ZERO. Hypothesis H1 of 75.3 (one reciprocal per component of a
+  scalarised vector divide) is refuted: no two reciprocals share an operand, and no divide is left in the NIR.
+- The 101 duplicates that do exist are 2 % of the shader and sit at loop depth 1 (84 of them): once per unrolled
+  copy of the outer body, not in the ray-march bodies. Examples: the negation of one component repeated in 12
+  copies; three products of the same two values in six copies each; the layer rounding of 75.2. Common
+  subexpression elimination cannot merge them because the copies do not dominate one another; a hoisting pass
+  could. Their executed cost is small (once per outer trip).
+- Class (b) beyond 75.2: 29 reciprocals inside loops with an operand from outside. Not sized; at most one
+  instruction each per iteration of the loop they sit in.
+- So the answer to the architect's question stands as in 75.6, now with the count: the static excess is
+  instantiation; no front-end or middle-end lever larger than loop-invariant motion is visible.
+
+### 77.2 What MT-CF1 is, and what its 0.12 ms means
+
+Read from the blob's manifest and diff (`.local/traversal-transplant`), and the GPU line's design note:
+
+- MT-CF1 is Apple's traversal code with 36 inert control-flow instructions ADDED per loop trip: after each of the
+  14 plane tests two "else" instructions that cancel each other, and after four of them a loop-exit test and a
+  jump. Nothing else changes: same tests, loads, waits, registers (1024 threads).
+- It was built to imitate our loop shape (a break after each group of tests instead of Apple's single nest).
+- Per trip, ours against Apple's code (M, today's listings): control-flow instructions 126 against 117. By
+  kind: else 19 / 5, loop-exit tests 6 / 1, conditional jumps 20 / 36, if 38 / 37, pop 40 / 37.
+- So the blob adds 28 "else" where our real excess is 14, adds 4 exit tests where ours is 5, and adds 4 jumps
+  where we have 16 FEWER than Apple. It over-states our form.
+
+Meaning for the compiler (I):
+- Proven by the arm: control-flow instructions executed in this loop are not free. 36 per trip cost 0.1225 ms
+  per frame, 0.0034 ms each.
+- NOT proven: that our real form costs 0.12. At the blob's price our 19 extra else / exit instructions are worth
+  0.065 ms; if Apple's 16 extra jumps cost the same, the net is about 0.01. The buildable prize of a
+  "break-to-nest" pass is therefore 0.01-0.07 ms, not 0.12.
+- It is buildable (the design note names the transform: a new NIR pass, the inverse of Mesa's loop-terminator
+  flattening; stock loop-terminator merging does not fire here, measured by the line). It is not an artefact of
+  the blob in kind, only in size.
+- Cheapest discriminator for the size, no build: two more blobs by the same tool in one kit - one with only the
+  four exit tests and no else pairs, one with 36 inert arithmetic instructions at the same places. The first
+  prices the instruction kinds separately; the second says whether any instruction in this loop costs 0.0034 ms
+  or only control flow does (on k48 inert arithmetic cost nothing, EXP3023).
+
+### 77.3 The 0.20 ms without an owner: candidates and the cheapest discriminator for each
+
+G 0.3196 = discard marks 0.009 + cache marks 0.031 + control-flow blob 0.1225 (an upper figure, see above) +
+remainder 0.197. Per loop trip our code against Apple's (M): instructions 561 / 602, waits 28 / 16, device loads
+21 / 18 in 21 / 14 runs before the per-block switch, shared-memory loads 45 / 43, atomics 6 / 6, stores 6 / 7,
+register moves 30 / 22.
+
+| candidate | static difference per trip | priced so far | cheapest discriminator |
+|---|---|---|---|
+| waits | 12 more (28 against 16) | 0.02-0.03 by earlier kits, on other shapes | the wait-mutation blob that already exists beside MT-CF1 (MTW1), one arm |
+| load issue runs | 7 more in the loop, 32 more in the kernel | 0.031 measured for 19 of them (per block); about 0.05 for all | per block is the measurement; the rest is class B, parked |
+| control-flow form | see 77.2 | 0.01-0.07 | the two blobs of 77.2 |
+| masked execution (my hypothesis: with few live threads the per-trip cost is control flow and waits, not arithmetic) | not a static count | none | the arithmetic-padding blob of 77.2: no cost = supports it |
+| device loads | 3 more | none | a blob with three inert loads grouped into existing runs |
+| register moves | 8 more | none; cost nothing on k48 | covered by the arithmetic-padding blob |
+| something not visible in listings (code placement, launch state) | | | "ours relocated" already ran equal to ours (EXP3076 oR): placement is excluded |
+
+The remainder is 0.20 only if the blob effects add; they were measured one at a time on Apple's code. Honest
+statement: waits and control flow are the two per-trip differences large enough to matter; neither is priced on
+this kernel in our own form. The MT-CF1 result makes "per-trip control instructions in a masked loop" the
+leading family, and the uniform cost per region of the cut series fits a per-trip cost of that kind.
+
+### 77.4 G = 0.32 against C0 = +0.18 above macOS: the numbers do not close
+
+All in ms per frame, benchmark window 14-84 s where a window applies.
+
+- Today's G (EXP3105, 3042 source, full barrier in every arm, one traversal launch per job): 0.3196. The
+  barrier word is in both arms, so it is not in G.
+- C0 on 3047 (lean barrier): ours 5.78, macOS 5.60, +0.18. On 3040 (full barrier) it was +0.33; the lean
+  barrier took 0.15 off C0 (EXP3098). So on G's own basis C0 was +0.33.
+- Apple's code on our stack would take C0 down by 0.32 (traversal) + about 0.08 (k48) + about 0.08 (k49, both
+  from the record, after C-ROW) = 0.48.
+- 5.78 - 0.48 = 5.30, which is 0.30 BELOW macOS's 5.60. With per block's 0.03 already in, 0.27.
+- Our C0 by part (EXP3104 split arms scaled to this window, less the split's own 0.14): head before the
+  traversal 2.70, traversal 1.60, tail 0.32, k48 0.68, k49 0.26, de951f8f job 0.38.
+- Windows: G is 0.32 in the kit's window and 0.35 in the jobsplit window; not a factor of two. The macOS split
+  tool costs 0.07 ms on the whole frame (score 10073 against 10117), so it cannot inflate C0 by 0.3.
+
+So of the three explanations offered, the barrier and the windows are excluded by numbers, and what remains is:
+the rest of C0 (head, tail, de951f8f: 3.4 ms on our side) runs about 0.3 ms faster on our stack than the same
+work on macOS, OR Apple's three kernels do not gain on macOS what they gain on our stack. The data on disk
+cannot separate these two. The macOS session decides it: its call list names which of Apple's six C0 encoders
+hold the five traversal dispatches, k48 and k49 (by dispatch grid), and its stage file times each encoder.
+Apple's six C0 encoders today read 0.52 / 0.85 / 0.00 / 1.32 / 2.76 / 0.15 (M, 16.2); if 1.32 is the traversal
+encoder, macOS's own traversal is only 0.17-0.28 below ours, not 0.32, and 2.76 against our head's 2.70 says
+the head is at parity. That reading is a guess until the call list arrives.
+
+Consequence for the ledger of 73: C0's rows must not be summed; "at most 0.18" stays the group's gap, and the
+transplant figures are sizes on our stack, not shares of the macOS gap.
