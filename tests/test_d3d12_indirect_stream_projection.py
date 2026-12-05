@@ -171,7 +171,7 @@ for(unsigned stream=0;stream<2;++stream)for(unsigned batched=0;batched<2;++batch
             self.assertIn('[LIBAGX_HELPER]',table)
         # Ordinary compiler bundle remains byte-identical, except insertion of
         # the additional kernel/entry. Repeat on a fresh input, never duplicate.
-        self.assertEqual(merged.count('static const uint32_t libagx_win32_indirect_stream_'),2)
+        self.assertEqual(merged.count('static const uint32_t libagx_win32_indirect_stream_'),4)  # two kernels (ONE-LAUNCH adds _multi) x two chips
         manifest=json.loads((directory/'manifest.json').read_text())
         self.assertEqual(manifest['targets'],['g13g','g13x'])
         mesa=local_tree('reference','mesa')
