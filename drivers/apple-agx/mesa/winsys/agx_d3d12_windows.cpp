@@ -545,8 +545,19 @@ struct ShaderStatsDraw {
  * EXP2000 (APPLE_AGX_UMD_REFUSALS_ONLY=1) had none. Asahi computes the
  * statistics on every compile (agx_state.c agx_compile_nir); the callback
  * only formats them. */
+/* 3048 FNV receipt (native-asahi-batch-lifecycle.py project_shader_binary): {hash hi, hash lo, stage (| 0x100 without a D3D
+ * shader tag), binary bytes, FNV-1a 32 of the part's final binary} beside measure-d3d12-shader-stats, same tag; standing, no
+ * switch. The FNV is the cost fixture's binary-fnv (tests/test_shader_binary_receipt.py pins the formula). */
+extern "C" void (*AgxWin32ShaderBinaryHook)(unsigned stage, unsigned size, unsigned fnv);
+static void shader_binary_receipt(unsigned stage, unsigned size, unsigned fnv) {
+  const ShaderStatsTag *tag = stage <= static_cast<unsigned>(MESA_SHADER_COMPUTE) ? t_stats_tag[stage] : NULL;
+  const UINT v[5] = {tag ? static_cast<UINT>(tag->Hash >> 32) : 0u, tag ? static_cast<UINT>(tag->Hash) : 0u,
+                     static_cast<UINT>(stage) | (tag ? 0u : 0x100u), static_cast<UINT>(size), static_cast<UINT>(fnv)};
+  AdmissionUmdDiagnostic("measure-d3d12-shader-binary", S_OK, v, 5);
+}
 static void install_shader_stats(struct pipe_context *pipe) {
   if (!pipe || !pipe->set_debug_callback || !AdmissionUmdMeasureEnabled()) return;
+  AgxWin32ShaderBinaryHook = shader_binary_receipt;
   struct util_debug_callback callback = {};
   callback.debug_message = shader_stats_message;
   pipe->set_debug_callback(pipe, &callback);

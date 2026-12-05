@@ -1006,6 +1006,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_d3d_robustness(out,save)
     project_crawl_bindful(out,save)
     project_soft_faults(out,save)
+    project_shader_binary(out,save)
     project_wait_timing(out,save)
 
 
@@ -1331,6 +1332,39 @@ agx_has_soft_fault(struct agx_device *dev)
 
    agx_compile_shader_nir(nir, &key, &compiled->b);
 ''')+state[b:]
+    save(sp,state)
+
+
+def project_shader_binary(out,save):
+    """3048 FNV receipt (measure-d3d12-shader-binary): every compiled part reports FNV-1a 32 over its final binary, the
+    bytes tests/dxil_agx_cost_fixture.c binary_fnv hashes (part.binary, part.info.binary_size: preamble, rodata and main
+    after agx_opt_register_cache and agx_pack_binary, hint bits included). The D3D12 owner sets the hook
+    (agx_d3d12_windows.cpp, beside the shader-stats callback); other users of the closure leave it NULL. Standing code,
+    no switch: the receipt is the only proof on the hardware that a hint-bit switch was applied.
+    """
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    a,b=function(state,'agx_compile_nir')
+    head=state.rindex('\n\n',0,a)+1
+    glue='''/* 3048 FNV receipt: set by the D3D12 owner (agx_d3d12_windows.cpp) */
+void (*AgxWin32ShaderBinaryHook)(unsigned stage, unsigned size, unsigned fnv);
+
+static unsigned
+agx_win32_binary_fnv(const void *data, unsigned size)
+{
+   unsigned h = 2166136261u;
+   for (unsigned i = 0; i < size; ++i)
+      h = (h ^ ((const unsigned char *)data)[i]) * 16777619u;
+   return h;
+}
+
+'''
+    body=replace(state[a:b],'''   agx_compile_shader_nir(nir, &key, &compiled->b);
+''','''   agx_compile_shader_nir(nir, &key, &compiled->b);
+   if (AgxWin32ShaderBinaryHook)
+      AgxWin32ShaderBinaryHook(compiled->b.info.stage, compiled->b.info.binary_size,
+                               agx_win32_binary_fnv(compiled->b.binary, compiled->b.info.binary_size));
+''')
+    state=state[:head]+glue+state[head:a]+body+state[b:]
     save(sp,state)
 
 
