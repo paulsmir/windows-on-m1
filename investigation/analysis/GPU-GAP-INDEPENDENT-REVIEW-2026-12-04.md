@@ -5013,3 +5013,62 @@ a pending indirect range is closed off whenever a barrier or the pass end comes.
 (whether it is copied into the submission) was not found with one search of the disassembly: still NOT READ.
 The indirect-command objects also have a per-command barrier flag in the application interface (set / clear /
 query), which fits the same mechanism: a barrier word between prepared commands.
+
+## 84. C0's encoders mapped to our kernels; G against C0 again; the on-screen score (15:23Z)
+
+### 84.1 Our dispatch sequence and Apple's are the same sequence (M)
+
+Sources: the M1 capture with dispatch records (`MACOS-20261105-hazard/split2-hd.csv.gz`: per encoder, per
+dispatch the kernel object, direct or indirect, grid and threads per group) and one frame of our dispatch
+receipts (EXP3104 p1). Aligned by the grid of each dispatch (indirect ones as "indirect"):
+
+- Ours 173 dispatches per frame, Apple 185. The two sequences are identical except for 12 dispatches that only
+  Apple has: one direct and five indirect dispatches of 64-thread groups at the start of the LAST encoder of C0
+  and again of the LAST encoder of C2. Those are the two encoders that bind the range buffer the render passes
+  execute (83). So the Metal port prepares its draw ranges with six extra application dispatches twice per
+  frame, where the Direct3D port leaves the count to the driver's expansion.
+- Apple's encoder boundaries in our dispatch numbering (0-based): C0 = encoder 0: dispatch 0; encoder 1: 1-11;
+  encoder 5: 12-66; encoder 7: 67-123; encoder 9: 124-127 plus the six extra. C2 = encoder 11: 128-161;
+  encoder 13: 162-165 plus six. C4 = encoder 15: 166 (bdb1944a). C6 = encoders 18, 19: 167-172.
+- Our tracked kernels: the five traversal launches (89-93), 9f0d0b9d (113), k48 (115), k49 (116) and de951f8f
+  (117) are ALL in Apple's encoder 7. 9726b186 (156) is in encoder 11. So my guess in 77.4 that Apple's
+  1.3 ms encoder was the traversal was wrong: the traversal sits in the 2.7 ms encoder with 52 other
+  dispatches. Apple's own traversal time cannot be read from any capture on disk.
+
+### 84.2 What that does to "G 0.32 against C0 +0.18"
+
+Apple's own time per C0 encoder in this capture (benchmark seconds 14-84, 4260 frames): 0.516 / 0.842 / 0 /
+1.266 / 2.708 / 0.142, sum 5.48. The other capture (`split-hd`, used in 72) gives 5.60 for C0. The two macOS
+captures of the same day differ by 0.12 ms in C0 alone: the reference is not better than that.
+
+Ours, same window (EXP3104 split arms scaled, split overhead removed): dispatches 0-88 (the job before the
+traversal) 2.70; traversal 1.60; 94-114 0.32; k48 0.68; k49 0.26; 117-127 0.38; sum 5.80 (5.78 unsplit).
+
+- Against this capture C0 is +0.30, not +0.18. With the transplant sizes (0.32 + 0.08 + 0.08 = 0.48, all inside
+  encoder 7's range) the rest of C0 would have to be 0.18 ahead of Apple, not 0.30.
+- Range by range, as far as boundaries allow: our dispatches 89-127 take 3.24 ms; Apple's encoders 7 and 9
+  together (dispatches 67-127 plus six of its own) take 2.85. So in that range we are at least 0.39 behind, and
+  more by whatever our dispatches 67-88 cost. Then our dispatches 0-66 must be ahead of Apple's encoders 0, 1
+  and 5 (2.62) by the same amount: ours is 2.70 minus the cost of 67-88.
+- So the picture is consistent in direction: the part of C0 with the traversal, k48 and k49 is behind by about
+  what the transplants say, and the first 67 dispatches (mostly a group of six small kernels repeated nine
+  times) run faster on our stack than on macOS. The size of that lead (0.1-0.3) is not measured: no boundary of
+  ours coincides with Apple's except the ends of C0.
+- What would measure it (proposal, no build): one arm that cuts our C0 at Apple's encoder boundaries, i.e.
+  before dispatches 1, 12, 67 and 124 of the frame. The existing split is by kernel tag; the tags at 12 and 67
+  occur many times per frame, so this needs a split by dispatch position, or tags only at 1 (351c2c36, twice per
+  frame) and 124 / 162 (b0680339, exactly the two last-encoder starts). The second form needs no new code and
+  already separates "encoder 9 and 13" on our side.
+
+### 84.3 The score, and what the owner saw on screen
+
+- The final score is the number of frames finished in the fixed 167.1 s window (M: macOS EXP3106 F1 has 10122
+  time lines for score 10121; EXP2831 F1 10118 for 10117; ours EXP3086 f1 8908 for 8907; the reported frame
+  rate is the score divided by 167.1). The model of section 3.1 holds.
+- A running projection "frames so far / time so far x 167.1" reads, on macOS EXP3106 F1: 9720 after 5 s, 9978
+  after 7 s, 10101 after 10 s. So "about 9500 with 160 s left" fits a display of that kind a few seconds in (I:
+  I have not read how the application computes the displayed number). It is low at the start because of one
+  0.32 s frame early in that run; the T1 run of the same session has no such frame and reads 10373 after 7 s.
+- The same projection on ours (EXP3086 f1) reads 4211 after 7 s and 5784 after 10 s, because of the two
+  frames of 2.90 s and 0.82 s. So the start stall is what such a display shows most strongly early in a run;
+  its size is unchanged: 3.72 s lost on ours against 0.32 s (F1) or nothing (T1) on macOS.
