@@ -3798,3 +3798,57 @@ captured root views). The chk-off arm is the check: if its receipts do not match
 unchanged kernels, the fnv_on column is not a valid expectation and only "6 differ, 76 equal" stands. The
 fixture's "code" column is the COST field; I did not check it equals the receipt's bytes field. MSVC, the full
 host suite and the CHANGES row are still the line's.
+
+## 68. EXP3103 aNCD gate FAIL: one near-zero rotation entry, not a changed read (2026-12-05 07:50Z)
+
+Question (architect): the NCD blob failed the hardware output gate; which values differ, and does clearing "cache"
+change what an operand reads. Source: `.local/experiments/EXP3103-hint/evidence/gate/k48gate-{aF,aND,aNCD}.bin`,
+decoded offline with `tools/agx_trav_gate.py` of gpu/hint-replace (its own pairing, launch position 2, the run's
+UMD log), with the float comparison replaced by a printing one. All M.
+
+What failed. The verdict line is `FAIL (records differ (w6 sign))`, `OUTSIDE w6 signx1`: exactly one float word
+of one record, out of 39793 records. Everything else in the aNCD arm passes the same rules as aF and aND:
+record and leaf counters equal between our compile and the blob (41245 / 2104), leaf records equal, every id and
+integer word equal, and the operand-scale distribution is the same as in the two passing arms (p50 0.25, p99
+1.00, max 2.00 ulp of scale in all three).
+
+The record: id 5, integer words 0x150322 0x1725 0x50001 0x0, composition depth 5, word 6 (rotation row 0,
+column 2).
+
+| | row 0 (rotation x3, translation) |
+|---|---|
+| our compile | -0.0219019484, -1.68182135, +4.56305571e-08, -2902.94922 |
+| NCD blob | -0.0219019484, -1.68182135, -1.11801208e-08, -2902.94897 |
+
+The two values differ by 5.68e-08 = 0.48 ulp of the row scale (1.68). The registered bound for a rotation entry
+at depth 5 is 16 x 5 = 80 ulp. The entry is a cancellation residue at zero; the two compiles round it to
+opposite sides. The gate's sign test runs before the magnitude test and has no zero neighbourhood, so it fails
+a difference that is 160 times inside the bound.
+
+Why only the NCD arm. The same record key exists in all three gate files; it is a rotating instance and the
+gated launch is a different frame in each arm (142 / 143 / 143, record counts 39752 / 39690 / 39793):
+
+| arm | word 6, our compile | word 6, blob |
+|---|---|---|
+| aF | 0.193822622 | 0.193822607 |
+| aND | 0.116891794 | 0.116891749 |
+| aNCD | 4.56305571e-08 | -1.11801208e-08 |
+
+In aF and aND no rotation word of any record lies within 1e-6 of zero on either side, so the sign test could
+not fire there. In aNCD exactly one does, and it is this one. The other five differing words of the same record
+differ in the last digits, as they do in aF and aND.
+
+Answer. The gate data does not show that clearing "cache" changes what an operand reads. A source read from a
+different place would give gross differences or different integer words and counters; there are none in 39793
+records and 2104 leaves. The FAIL is a false positive of the sign rule, produced by the scene (an entry passing
+through zero in the gated frame), and it would hit the m183 blob itself on the same frame: the difference is of
+the same size as the fused / unfused rounding differences the gate already accepts.
+
+Proposed gate correction (the tool is the GPU line's; text only): a sign difference is OUTSIDE only if
+|b - c| exceeds the same C x depth x ulp(scale) bound; otherwise it is counted under the bound like any other
+word. With that rule the stored k48gate-aNCD.bin reads PASS_FLOAT_OPSCALE (checked by running the decoder with
+the sign test removed: same verdict path as aF and aND). The stored file can be re-read; no bench time.
+
+NOT PROVEN: one launch per arm is a functional check of the paths that launch took, as for every other blob.
+I did not read the pinned compiler or the kext for the meaning of the cache bit; the statement rests on the
+hardware outputs only. Whether the NCD arm returns to KIT-HINT2 is the architect's decision.
