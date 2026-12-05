@@ -3582,3 +3582,30 @@ NOT VERIFIED: every count is static, not executed (C4's and the planet shader's 
 hot loops have none, so no size follows); thread populations of the indirect C0 kernels are in no receipt; rows
 9, 10 and the after-C-ROW comparison are cross-boot; the C-ORDER arms were not counted; "before C-ROW" is the 3042
 source with the switch off (k48 801 instructions as the receipts, k49 810 vs 804), not the 3022 package.
+
+### 64.4 Why C-ROW leaves C4 and the traversal unchanged, and an arm that needs no build (2026-12-05 02:57Z)
+
+Traced with the fixture's keep receipt on the 3042 source (M):
+
+- C4 (bdb1944a): the C-ROW compile exists and is REFUSED for instruction growth: 3450 -> 3458 (+8, 0.23 %), waits
+  and threads unchanged. C-ROW alone allows no growth; rows 5, 6 and 11 of 64.2 say that growth of this size
+  costs nothing while the breaks it removes do.
+- Traversal (7aa43c6c): C-ROW alone changes nothing countable (waits 54, instructions 1120, not kept). With C-ORDER
+  the variant has waits 54 -> 46 and 1112 instructions and is still not kept; which clause refuses it (registers,
+  by the rule's text) is not traced.
+- The row pass moves only a fill of at most two instructions (its gap constant), so longer fills between
+  independent loads stay.
+
+C4 with the existing diagnostic switches `APPLE_AGX_SCHED_ORDER=1 APPLE_AGX_SCHED_ORDER_TAGS=bdb1944a` (C-ORDER
+plus C-ROW, kept under C-ORDER's 1/32 allowance): 3447 instructions, 207 half-registers and 512 threads unchanged,
+waits 103 -> 96, issue runs 91 -> 47 (Apple 28), breaks 55 -> 13. The tag list limits it to this kernel (another
+tag gives the standard listing, hash-checked). The three innermost shadow loops are unchanged (46 instructions,
+one wait each). C4 was in no arm of EXP3083: its C-ORDER arms were tagged to k48, k49, traversal and de951f8f.
+
+So one arm on the STANDING 3042 package, no build, reads the run rule on a direct full-grid kernel: those two
+variables on against off, C4 exact. Prediction: the run rule's arithmetic gives -18 %, which cannot be right
+because the breaks sit outside the hot loops; I register 0.00..-0.17 ms (the upper end is C4's whole proportional
+excess against Apple) and "nothing else moves". Below 0.02 the run rule does not carry over to C4 and C4's excess
+is the hot loop's own; above 0.05 the no-growth clause of C-ROW's keep rule is the next thing to change.
+NOT VERIFIED: that package 3042 honours both variables (they were diagnostic switches at 3035; not checked in the
+3042 binary); the guest compile against this fixture compile; any hardware.
