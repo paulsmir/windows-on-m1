@@ -10,6 +10,9 @@ identical copies back into a loop. The test fails if:
 - with the switch unset, "0", "3" or "on", any of the 82 GravityMark compute compiles differs from the candidate
   default (tests/data/row_block_rb_fnv.json rb_fnv) or the capture fragment shaders differ from their recorded default
   (tests/data/layer_licm_fnv.json fs_off);
+- the equivalence proof fails: with the fixture's pair mode (AGX_REROLL_PAIRS: runs folded two units at a time, which
+  nir_opt_loop_unroll expands again) the lighting kernel's final binary must be byte-identical to the unfolded one, so
+  matching, affine constants, carried values and the after-run rewrite are checked end to end on real units;
 - with "2" anything but the lighting kernel changes, or with "1" anything but the lighting kernel and the two planet
   shader captures changes, or a changed compile differs from the recorded one (tests/data/reroll_fnv.json:
   instructions, code bytes, threads, half-registers, spills, binary hash, folded runs/units), or the lighting kernel
@@ -43,12 +46,12 @@ class Reroll(unittest.TestCase):
         cls.pin = json.loads(PIN.read_text())
         cls.cache = {}
 
-    def run_fixture(self, args, value):
-        key = (tuple(args), value)
+    def run_fixture(self, args, value, pairs=False):
+        key = (tuple(args), value, pairs)
         if key not in self.cache:
             r = subprocess.run([str(self.binary), *args],
                                env=clean_env(APPLE_AGX_SCHED_ROW=None, APPLE_AGX_SCHED_ROW_BLOCK=None,
-                                             APPLE_AGX_REROLL=value),
+                                             APPLE_AGX_REROLL=value, AGX_REROLL_PAIRS='1' if pairs else None),
                                capture_output=True, text=True, timeout=600)
             self.assertEqual(r.returncode, 0, r.stderr[-600:])
             cost = next(l for l in r.stdout.splitlines() if l.startswith('COST '))
@@ -78,10 +81,19 @@ class Reroll(unittest.TestCase):
         # compute-only value: the synthetic shaders are compute shaders
         self.assertEqual(self.synthetic('4,0', '2')['runs'], [1, 4])
 
-    def compute(self, name, value):
+    def compute(self, name, value, pairs=False):
         rv = json.loads(ROOT_VIEWS.read_text())['root_views']
         return self.run_fixture([str(CAPS / name), '--production', '--soft-fault-loads', f'--root-views={rv[name]}',
-                                 f'--tag={name[8:16]}'], value)
+                                 f'--tag={name[8:16]}'], value, pairs)
+
+    def test_pair_fold_is_byte_identical(self):
+        if not (ROOT_VIEWS.exists() and CAPS.exists()):
+            self.skipTest('GravityMark captures or root views missing')
+        off = self.compute(f'{C4}-s5-r0.bin', None)
+        pairs = self.compute(f'{C4}-s5-r0.bin', '2', pairs=True)
+        self.assertGreaterEqual(pairs['runs'][0], 2, 'pair mode must fold real units')
+        self.assertEqual(pairs['fnv'], off['fnv'])
+        self.assertEqual(pairs['instrs'], off['instrs'])
 
     def planet(self, value):
         return self.run_fixture([str(PLANET_CAPS / f'{PLANET}-s4-r0.bin'), '--fs-backend', '--fs-production-lift',

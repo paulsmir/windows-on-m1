@@ -91,6 +91,13 @@ agx_win32_reroll_enabled(mesa_shader_stage stage)
 #define AGX_WIN32_REROLL_TRACE(...) ((void)0)
 #endif
 
+/* Host fixture only (equivalence proof): when this is true, runs are folded
+ * two units at a time with no size floor; nir_opt_loop_unroll then expands
+ * each 2-trip loop again, and the final binary must equal the unfolded one. */
+#ifndef AGX_WIN32_REROLL_PAIRS
+#define AGX_WIN32_REROLL_PAIRS() 0
+#endif
+
 enum agx_win32_reroll_ev {
    AGX_REROLL_EV_INSTR,
    AGX_REROLL_EV_BLOCK,
@@ -751,7 +758,10 @@ agx_win32_reroll_try(struct agx_win32_reroll_state *st, nir_function_impl *impl,
       node = block ? nir_cf_node_next(block) : NULL;
    }
    AGX_WIN32_REROLL_TRACE("reroll: candidate with %u sibling ifs\n", found);
-   if (found < 3)
+   const bool pairs = AGX_WIN32_REROLL_PAIRS();
+   if (pairs && found > 2)
+      found = 2;
+   if (found < (pairs ? 2u : 3u))
       return 0;
    nir_block *pre0 = nir_cf_node_as_block(nir_cf_node_prev(&nif0->cf_node));
    /* the tail length every unit but the first has */
@@ -762,7 +772,7 @@ agx_win32_reroll_try(struct agx_win32_reroll_state *st, nir_function_impl *impl,
                              agx_win32_reroll_block_count(pre0, true), tail);
       return 0;
    }
-   for (unsigned k = found; k >= 3; --k) {
+   for (unsigned k = found; k >= (pairs ? 2u : 3u); --k) {
       st->units = k;
       for (unsigned u = 0; u < k; ++u) {
          nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&ifs[u]->cf_node));
@@ -777,7 +787,7 @@ agx_win32_reroll_try(struct agx_win32_reroll_state *st, nir_function_impl *impl,
          unsigned instrs = 0;
          for (unsigned i = 0; i < st->seq[0].n; ++i)
             instrs += st->seq[0].e[i].ev == AGX_REROLL_EV_INSTR;
-         if (instrs * (k - 1u) < AGX_WIN32_REROLL_MIN_SAVED) {
+         if (!pairs && instrs * (k - 1u) < AGX_WIN32_REROLL_MIN_SAVED) {
             AGX_WIN32_REROLL_TRACE("reroll: k=%u saves %u < %u\n", k, instrs * (k - 1u), AGX_WIN32_REROLL_MIN_SAVED);
             goto next_k;
          }

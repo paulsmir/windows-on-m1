@@ -72,6 +72,7 @@
 #include "agx_win32_d3d_robustness.h"
 #define AGX_WIN32_REROLL_TRACE(...) (getenv("AGX_REROLL_TRACE") ? fprintf(stderr, __VA_ARGS__) : 0)
 #define AGX_WIN32_REROLL_TRACE_INSTR(a, b) (getenv("AGX_REROLL_TRACE") ? (nir_print_instr(a, stderr), fputs("\n  vs  ", stderr), nir_print_instr(b, stderr), fputs("\n", stderr)) : (void)0)
+#define AGX_WIN32_REROLL_PAIRS() (getenv("AGX_REROLL_PAIRS") != NULL)
 #include "agx_win32_reroll.h"
 #include "agx_win32_d3d_texture_crawl.h"
 #include "agx_win32_soft_fault.h"
