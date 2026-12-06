@@ -98436,3 +98436,81 @@ EXP3120 HARDWARE ACTUAL 2026-12-06T08:10Z (KIT-R7RC2-a6d58b5c2, standing 30.0.30
 - End: "R7RC_RESTORE PASS Wom1JobDiagnostics=ABSENT (before the kit: ABSENT)"; "GATE_BOOT_3120_DONE rc=9 R7RC_KIT FAIL gates=[steps_rc=9 steps=NOT_DONE read=INVALID] end=ROLLBACK staged=30.0.3047.0"; guard ACCEPT. Health: no reset / TDR / bugcheck. Guest reachable, left running.
 - Host load: settle window sent until 07:41:50Z (boot 07:28:50Z). HOSTSUITES_SAMPLES 155 nonnone=0; armhost f1 / f2 foreign=0 (max load 1.78 / 2.44). postchain: "LEFTCHECK_HOST n=0", "LEFTCHECK_GUEST n=0".
 - Verdict: FAIL (reader INVALID: positions not identified; no T / P reading). Next: KIT-LAYER (EXP3121) per the architect.
+
+EXP3121 HARDWARE BEFORE 2026-12-06T08:24:44Z:
+KIT-LAYER-1cdb603c8 BEFORE (from KIT-ROWB-246bf8e28; architect rulings 2026-12-05: KIT-LAYER on the standing-class 3051, unsplit
+arms, Wom1TaStartTimestamps=1 for the whole boot; TA part decided on EXP3112, see TA PART): one boot, LAYER-LICM measured as a switch. Candidate 30.0.3051.0 = AGX-CNS-1cdb603c8-signed (gpu/cand-rowblock
+1cdb603c83d1c87650910910ce4dd53802bd7357; standing class, NO diagnostic class; SHA256SUMS
+223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e) staged over STANDING 30.0.3047.0 (BASE-3047-bench) with
+BASE_SWITCHES + Wom1TaStartTimestamps=1, on the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). Rolled back to 3047
+at the end with the original TA value proven. CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable, APPLE_AGX_LAYER_LICM=1 (the layer arms) against no word (the off arms) inside one package and one
+boot; every other switch at the 3051 default (C-ROW per block on); the TA value constant over all arms.
+  Host prediction (tests/data/layer_licm_fnv.json at 1cdb603c8, reviewer cross-check): LAYER on changes exactly one compute kernel,
+  806ee7b1bdb1944a (3466 instrs, 24074 bytes code, with ROW_BLOCK on), and exactly one fragment shader, the planet shader (fixture
+  71405b8756e2cea9 = guest 428487dae22a5191; lifted shape -96 instructions). Absolute FNVs are not asserted (EXP3104: 5 of 82 hardware compute binaries differ from the fixture in content at identical total size, instruction count
+  and main-code size, bdb1944a among them; the lifted planet compile is 4
+  instructions off the guest): the arm checks compare changed SETS, with the off arm's own FNVs as the expectation.
+
+HYPOTHESIS (H-LAYER, labelled): hoisting the per-layer loop invariants of bdb1944a (C4) and of the planet pixel shader (R5) shortens
+C4 and the R5 pixel stage and the frame by at least the KEEP threshold.
+
+WHY THIS HYPOTHESIS:
+1. Host: LAYER on removes loop-invariant work from bdb1944a (3450 -> 3466 instrs with fewer in the loop body) and from the planet
+   shader (lifted -96 instructions), every other kernel byte-identical (test_layer_licm, rawar suite NEW = KF7 on 1cdb603c8).
+2. C4 is one job holding bdb1944a alone (architect), so the unsplit cycle reads C4 directly; today's C4 is ~2.11 ms per frame
+   (layer_read.py stages on EXP3100 p1 / p2: 2.1147 / 2.1007 ms).
+3. The frame rule reproduces EXP3104's registered KEEP from its logs (layer_read.py on off1-3 / rb1-2: dF -0.0685 CI
+   [-0.0939, -0.0466]), so the reader is the standing one.
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS); SHA256SUMS
+  223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e; drift2_cand.py: SourceCommit 1cdb603c8, DriverVer 30.0.3051.0;
+  APPLE_AGX_LAYER_LICM, APPLE_AGX_SCHED_ROW_BLOCK and measure-d3d12-shader-binary present in the Arm64 UMD. The original
+  Wom1TaStartTimestamps is recorded before removal (ABSENT expected); the candidate is staged with BASE_SWITCHES +
+  Wom1TaStartTimestamps=1 (read back on the staged devnode and again in validity).
+STEPS: validity -> qgate -> settle -> suite (TOOL_SUITE 119 PASS / 0 FAIL, else stop: no timed arm) -> POST-BOOT SETTLE -> perf gate (GM HD PERF x2,
+  agx_perf_gate.py + DISPLAYED, the candidate's default) -> LAYER:
+  - untimed compile pair chk-off / chk-ly (GM FAST): layer_fnv.py pair PASS (compute changed = {806ee7b1bdb1944a}, fragment changed =
+    {428487dae22a5191}, every other tagged stage unchanged) and chk-off = the 3047 reference (rcpt_check.py equal 180/180); else stop.
+  - arms off1 | ly1 | off2 | ly2 | off3 (GM HD PERF, cold gate, Defender read before / after, one repeat on a Defender change); every
+    arm: TA receipt alive (rstage_read.py tacheck: >= 95 % valid and distinct TaStart; else stop), off arms = chk-off's FNV set and
+    180/180 receipts, layer arms = chk-ly's FNV set (layer_fnv.py same); else stop.
+  - layer_read.py read -> evidence/gate/layer-read.txt.
+READINGS (registered):
+  FRAME (the KEEP rule, = the ROWB reading): per present interval of the PERF window the sum of the compute jobs' firmware exact
+    times; r_F = the largest off-off median difference (floor 0.0015). KEEP when the pooled layer frames give gain -dF >= max(0.05,
+    2 r_F) with the bootstrap CI below 0, ly1 and ly2 agree within 2 r_F and no layer arm is frame-WORSE; else DROP; INVALID with an
+    arm below 500 frames.
+  C4 JOB: the firmware exact time of compute job C4 of each whole C R C R C R C R cycle (phase: the heaviest compute job = C0), pooled
+    layer minus pooled off, registered range -0.15..-0.05 ms (reported IN / OUT, not part of KEEP).
+  R5 PIXEL STAGE: render job R5's pixel stage on TA-valid rows (End - Start when Start is fresh, else End - TaEnd), pooled layer minus
+    pooled off, registered range -0.12..-0.03 ms (reported IN / OUT, not part of KEEP). With a stale Start (EXP3112: start_fresh 0)
+    End - TaEnd is an upper bound that includes the TaEnd -> pixel-start gap; the same bound on both sides of the contrast.
+  R5 GEOMETRY STAGE: TaEnd - TaStart of R5 on TA-valid rows, pooled layer minus pooled off, registered "unchanged" -0.02..+0.02 ms
+    (LAYER-LICM changes no vertex work; OUT says an R5 delta is not the planet pixel shader alone). Not part of KEEP.
+TA PART (architect order 2026-12-06 after EXP3112; kept): EXP3112 (KIT-RSTAGE, the same value on the standing 3047) proved the stamp
+  alive (RSTAGE_TA 11923 / 11923 and 12722 / 12722 valid and distinct) and split R5 into start latency 0.070, geometry 0.156 and pixel
+  1.769 ms per frame (p1 + p2 pooled). STAMP COST, stated: present-interval median +0.2128 ms against EXP3101 (another boot, not a
+  paired contrast, above the ~0.14 ms between-boot spread: not resolved); over benchmark seconds 14-84 the frame is +0.10 ms
+  (17.945 / 17.948 against 17.834 / 17.856, gap_groups) with the render jobs within +0.01 ms of EXP3101 (R5 span 1.798 / 1.793
+  against 1.784 / 1.789): the stamp does not move the stage it measures. The value is on in EVERY arm of this boot, so the cost is
+  common to both sides of every layer-vs-off contrast and the KEEP rule is unchanged; the boot's absolute frame level is not compared
+  with the standing reference. If tacheck fails on any arm the steps stop (no reading without the stamp).
+END MODE / ROLLBACK (always): candidate removed, STANDING 30.0.3047.0 restaged with BASE_SWITCHES (+ the original TA value if it was
+  present); Wom1TaStartTimestamps read back and proven equal to its value before the kit (LAYER_TA_RESTORE PASS); a failed proof
+  fails the boot. Guard ACCEPT on the base record.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; image corruption; FNV pair / arm check FAIL; TA receipt not alive.
+STOPS / RECOVERY: as every kit; an unreachable guest leaves recovery to the bench (the TA value stays on the candidate devnode).
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-CNS-1cdb603c8-signed, SHA256SUMS sha256 223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e.
+  Cosmetic build defect: the package build log's run-step echo reads CNS_3049; DriverVer, receipt and SHA256SUMS are 3051.
+Run: CAND_DIR=<experiments>/AGX-CNS-1cdb603c8-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-layer.
+
+BENCH ADDENDUM (EXP3121):
+- Kit KIT-LAYER-1cdb603c8 SHA256SUMS d577e63aca30fcc1048eb59bc3c803a54cfa7fbe77c8af8692244e6a911803f5 (75 entries; bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy inside the EXP3118 boot settle at 06:15:27Z (result in the start report; rerun after the chain end if the kit ends inside the window). Candidate AGX-CNS-1cdb603c8-signed (30.0.3051.0), SHA256SUMS 223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e. Run: CAND_DIR=<experiments>/AGX-CNS-1cdb603c8-signed k48-boot.sh 3121 3120 EXP3120-r7rc (chain3121, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3120-r7rc guest after its rollback (3047 staged, binds at the next boot). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch (re-read after EXP3120 ends; a different rollback state = new chain). Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (two 14,291,968-byte copies, each <= 20 s) as for EXP3118.
+- The kit sets a TA device value on the candidate devnode for this boot; LAYER_TA_RESTORE must prove it restored (a failed restore fails the boot); if the guest is unreachable at the end, the value is removed and proven ABSENT as part of the bench recovery before any other kit. Suite 119/0 is a stop before any timed arm.
+- Leftovers: postchain.sh / leftcheck.sh (host ps by EXP / kit path + guest sampler processes) at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3121.sh sha256 ddd6564108e4b110 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 454cfb21c.
