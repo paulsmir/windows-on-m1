@@ -97717,3 +97717,149 @@ EXP3112 NOTE 2026-12-06T00:56Z (read-only Wi-Fi discriminator on the live EXP311
 - w2-wlanscan.ps1 sha256 d65d68bc46219832bf43a8b929f61610490ae09ec289b0987f5ba78423783000, run 00:54:19Z; output EXP3112-rstage/evidence/wlanscan.txt sha256 6c115e9c0bfae3cc96ff8cd40f699c522492eb6cf0bbd21e5fde2902f85d3273 (checked: only counts, bands, radio types, driver name/version, integers).
 - Lines: "WLS_IF State=disconnected", "WLS_IF Radio status=Hardware On", driver "WLS_DRV Version=0.1.71.2", "WLS_DRV Number of supported bands=2" (2.4 GHz 2412-2472 MHz, 5 GHz 5180-5825 MHz), radio types 802.11b/g/a/n/ac, "WLS_NETS ssid_entries=0 bss_entries=0", channel histogram empty. The only receipt match is in the Bluetooth service ("AppleBcmBt PassiveScanAllowed=0"); the Wi-Fi driver exposes no scan / escan / BSS / country receipt name.
 - Verdict by the architect's rule (fixed 00:54Z): bss_entries = 0 with the radio on and bands listed = the driver's scan path returns nothing (driver side), not a join failure. Limit: the probe captured the hardware radio state only (the software radio state line has no label in netsh output); no escan-internal count exists to read.
+
+EXP3113 HARDWARE BEFORE 2026-12-06T01:55:04Z:
+KIT-TRAVMUT-c9dad8363 BEFORE (= KIT-HINT3-c9dad8363 with a different arm set, nothing else changed; architect 2026-12-05 after
+KIT-HINT3 "HINT_FORK NEITHER G 0.3196 ND_back 0.0092 CF_back 0.1225 NCD_back 0.0401 remainder 0.1971": size the two per-trip
+differences that can still own the 0.20 ms remainder of G - waits (ours 28 per trip, Apple 16) and control flow - and test whether
+any instruction costs in that loop). One boot. Same package, same reader per launch position, same corrected gate tool as KIT-HINT3:
+hint bits as a compiler-wide cause of the traversal gap). One boot. Candidate 30.0.3045.0 = AGX-HINT-c9dad8363-signed (gpu/hint-replace
+c9dad83634e1f59295302400a9b4be6d9f5f279d = STANDING 3042 source 63c93bcff + the K48 transplant hook, gates and POS knob ported from
+c7a019f2b..d0b73d0a1, all under APPLE_AGX_D3D12_SHADER_REPLACE_BUILD; diag classes k48-replace + replace-pos, every other ABSENT),
+staged over the STANDING 30.0.3047.0 (BASE-3047-bench, sheet sha256
+682d791d0b302ea6a01119d100272d127023dc06842fe2febac4a01fca21bb13; EXP3100 PROMOTE_KEEP, EXP3101 proof PASS), rolled back to it. Seal conditions of the package (architect): the ported host
+tests and the full suite pass on c9dad8363; agx_diag_absent k48-replace + replace-pos PRESENT, the rest ABSENT; a standing-recipe
+build of c9dad8363 (version 30.0.3042.0) is byte-identical in its UMDs / KMD / OpenGL to the 3042 package (or, if the build is not
+bit-reproducible, code-section identical, reported as such).
+
+  Candidate as fetched: AGX-HINT-c9dad8363-signed, SHA256SUMS sha256 ce414e99ea48bfe34e0da5533f2d2b3cee4aa9ff3ddf7e2c8c2208028c414362;
+  kmd-build-receipt RECEIPT_MATCH 8/8 (SourceCommit c9dad83634e1f59295302400a9b4be6d9f5f279d, PackageBuild 3045, x86 UMD X86B613),
+  STACK_FRAMES PASS x4, DriverVer 30.0.3045.0; agx_diag_absent.py of c9dad8363 --expect k48-replace --expect replace-pos: DIAG_CHECK
+  PASS (k48-replace and replace-pos PRESENT, every other class ABSENT; the standing 3047 FAILs this check: selftest).
+
+
+TRAVMUT CHANGE (the only difference from KIT-HINT3): the arm set. Gate arms kgaF | kgmtexit | kgmtpad | kgmtwaitl (one gate arm per
+  NEW blob, plus m183 as the instrument reference), then timing arms off1 | aF | mtcf1 | mtexit | mtpad | mtwaitl | off2. aND / aNCD
+  (EXP3105 measured them: ND_back 0.0092, NCD_back 0.0401) and MTW1 are not arms: MTW1's four waits sit in the entry code before the
+  loop (sites 0x4a, 0x52, 0x13c, 0x51c; loop 0xc3a..0x1bd2) and cannot size the per-trip difference (architect: MT-WAITL replaces
+  MTW1; expected < 0.01). MT-CF1 stays (the reference of the sec. 78 thresholds and of their scaling rule): the 75 min limit is not
+  exceeded by the estimate (BENCH TIME), so MT-CF1 is NOT dropped. The reader is travmut_read.py = hint_fork.py with the contrasts
+  and outcome table below (selftest TRAVMUT_CASES / TRAVMUT_READ_REAL); arm mechanics, knobs, armcheck, armguard, gate rule and
+  their HINT_* log tags are KIT-HINT3's.
+
+BLOBS (the reviewer's, .local/gap-review-mt with SHA256SUMS; builders build_mt_exit_pad.py / build_mt_waitl.py from the m183
+  transplant base f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831; sha256 and loader fingerprints from this kit's own
+  commands, selftest TRAVMUT_BLOBS):
+    aF      trav-m183.agxr          f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831  00001ce0 a37fc72b  nr_gprs 102
+    mtcf1   traversal-MTCF1.agxr    0d51a0e201b079fe9437e67ebc464839c1c1968bf93c2d041e30d9c5e1def14b  00001db8 129fab4a
+    mtexit  traversal-MTEXIT.agxr   cc6268486602ca659058620accbc958333d50ceb73b293e5af8b509bcccfc731  00001d10 4b214f7f  nr_gprs 102
+    mtpad   traversal-MTPAD.agxr    6e3c21e496d4f9bd8703ec210bddc33adaf62ca27682907fc78f89a794bd49d1  00001e00 abd6ac1b  nr_gprs 104
+    mtwaitl traversal-MTWAITL.agxr  518419b7df83f424ef3be681e97d028b6d214428f29d42c9463ac7b7ddd6e26e  00001cf6 650b1c13  nr_gprs 102
+  Checks before sealing (architect: a blob failing them is dropped, not repaired): stub + preamble of every mutation = m183's; the
+  header code size = the file and = the loader receipt's code size; FNV-1a over the code = the receipt's hash (all five, recomputed);
+  the line's second independent checker check_mutation2.py (own decoder, nothing from the rewriter) on m183's main vs each mutation's
+  main with the reviewer's manifest: MT-EXIT CHECK PASS orig_instrs 1060 new_instrs 1068 inserted 8 undeclared_diffs 0; MT-PAD 1096,
+  inserted 36, undeclared_diffs 0; MT-WAITL 1071, inserted 11, undeclared_diffs 0 (all three PASS: none dropped).
+
+ATOMIC CONTRACT: none -- separate replace arms against shared off arms; every arm runs the same package and differs from the off arms
+  only in APPLE_AGX_D3D12_SHADER_REPLACE (knob parity, KIT-HINT3).
+
+WHY THIS HYPOTHESIS:
+1. EXP3105: G 0.3196 on this base; CF_back 0.1225 (MT-CF1's control-flow form costs 38 % of G), ND_back 0.0092, NCD_back 0.0401,
+   remainder G - max 0.1971 owned by neither hints nor the MT-CF1 form as a whole.
+2. Per trip the two codes still differ in waits (ours 28, Apple 16) and in control-flow kind (MT-CF1 = 4 exit tests + 4 jumps + 14 x
+   2 else pairs); MT-CF1 cannot say which kind costs, or whether any added instruction costs (gap review sec. 78).
+3. The blobs isolate one kind each on Apple's otherwise unchanged 1060 instructions (checks above); the same-boot aF and off arms
+   give G and every give-back on one reader (per launch position, EXP3048 / EXP3105 method).
+
+ARMS (one boot, after the post-boot settle and the perf gate; each a GM HD PERF arm with cold gate; replace at EVERY traversal launch:
+  no APPLE_AGX_D3D12_SHADER_REPLACE_POS word in any arm, setup receipt bit 64 clear)
+  GATE ARMS kgaF | kgmtexit | kgmtpad | kgmtwaitl, then timing arms off1 | aF | mtcf1 | mtexit | mtpad | mtwaitl | off2.
+  Timing knobs, off-arm form, knob parity and the refusal of every compiler word: as KIT-HINT3 (the arms run the 3042 standing compile).
+GATE ARMS (output, before any timing; agx_trav_gate.py of 94357b84a, the sign rule at the operand-scale bound): APPLE_AGX_D3D12_K48_GATE
+  at traversal launch nth 603 = in-frame position 2 (--launch-pos 2) with each of m183, MT-EXIT, MT-PAD, MT-WAITL. Every gate arm's
+  loader receipt must be its blob's fingerprint. m183 must reach PASS_FLOAT_OPSCALE or better against our pipeline, else KIT_STOP
+  INSTRUMENT_FAIL; each mutation must rank at least as high as m183 in this boot (rank PASS_EXACT 3 > PASS_SORTED 2 >
+  PASS_FLOAT_OPSCALE 1 > anything else 0), else KIT_STOP HAZARD (a mutation that changes the output). MT-CF1 is timed only, as in
+  KIT-HINT3. K48_GATE_ONLY=1 ends the step after the gate arms.
+ARMCHECK (fail-closed, every timing arm, as KIT-HINT3): setup receipt 0x38 and not bit 64; a blob arm's successful loader receipts are
+  exactly its blob's fingerprint, an off arm has none; compile receipts: off arms = the 3042 reference (ref/exp3089-fix-receipts.json
+  sha256 e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042), blob arms = off1's on every compute shader; armguard after
+  every arm; a Defender change repeats a timing arm once.
+
+READING (travmut_read.py, fixed before the run): per in-frame position p and per contrast the difference of medians with a 95 %
+  bootstrap CI (2000 resamples, seed 45); the frame value is the sum over the classes. Contrasts in ms per frame: G = off (off1 +
+  off2) - aF; CF1_back = mtcf1 - aF; EXIT_back = mtexit - aF; PAD_back = mtpad - aF; WAITL_back = mtwaitl - aF. INVALID (nothing
+  read) on < 500 jobs in a class, an observed overflow, observer coverage < 99 %, off drift > 0.02 ms in a class, or a class CI wider
+  than 0.02 ms. travmut_read.py prints TRAVMUT_READ <PAD word> <EXIT word> <WAITL word> | the values | the scale | the sizes.
+  Real-input pin (selftest TRAVMUT_READ_REAL): on the EXP3105 arms (off1 / off2, aF, mtcf1; aF standing in for the three new blobs)
+  it gives G 0.3196 ms CI [0.3158, 0.3238], CF1_back 0.1225 CI [0.1163, 0.1294], the stand-ins 0.0000.
+
+OUTCOMES (gap review sec. 78, registered 12:09Z before data, commit b07ec231404df44df53570eca7505d12891959cb; copied verbatim):
+Reading: every arm as "back from aF", summed over the five launch positions, as in KIT-HINT3. Reference in the
+same kit: CF1_back (0.1225 in EXP3105, confidence interval about 0.006 either way).
+
+| outcome | meaning | consequence |
+|---|---|---|
+| PAD_back >= 0.08 | any instruction costs in this loop; the kind does not matter | masked-loop reading supported: the loop is limited by instructions issued per trip. Then our 41 FEWER instructions per trip should already be a gain, and the gap is elsewhere (waits). A break-to-nest pass is priced by its instruction count only |
+| PAD_back <= 0.02 | arithmetic is free there; control-flow kind carries MT-CF1's cost | go to the EXIT rows |
+| PAD_back between 0.02 and 0.08 | mixed | no decision from PAD; EXIT and WAITL are read on their own |
+| EXIT_back >= 0.06 (half of CF1 from 8 of its 36 instructions) | exit tests are the expensive kind | break-to-nest pass sized at EXIT_back x 5 / 4 (we have 5 more exit tests than Apple, the blob adds 4) |
+| EXIT_back <= 0.04 (uniform share would be 0.027) | exit tests are not special; the else pairs carry it, about (CF1 - EXIT) / 28 each | our 14 extra else at that price, less Apple's 16 extra jumps at the price EXIT gives for a jump: the pass is small |
+| EXIT_back between 0.04 and 0.06 | not separated | sized as 0.04-0.07 |
+| WAITL_back >= 0.05 | in-loop waits and the runs they break own a sized part | per wait WAITL_back / 11; our excess is 12. The lever is the scheduler's wait placement in loops, to be compared with per block's measured 0.031 |
+| WAITL_back <= 0.02 | waits are not an owner in this loop | drop waits for the traversal |
+| MTW1_back | information only | expected below 0.01 (four waits outside the loop) |
+
+Validity as in KIT-HINT3 (gates with the corrected sign rule, at least 500 jobs per class, off arms agreeing).
+If CF1_back in the new kit is not within 0.02 of 0.1225, the kit is read against its own CF1_back and the
+thresholds scale with it.
+
+NOT PROVEN: that the disassembler's execution model matches hardware for the added instructions (the output gate
+on hardware is the check, as for MT-CF1); MT-WAITL was not run through the line's second independent checker.
+  (This kit ran check_mutation2.py on all three: PASS, see BLOBS; the hardware output gate stays the check of the execution model.)
+  Words the reader prints for the rows above: PAD_COSTS / PAD_FREE / PAD_MIXED; EXIT_EXPENSIVE / EXIT_NOT_SPECIAL /
+  EXIT_NOT_SEPARATED; WAITS_OWN / WAITS_NOT_OWNER / WAITS_MIXED (between 0.02 and 0.05: not a sec. 78 row, no decision). The scaling
+  rule is applied as the factor CF1_back / 0.1225 on every threshold when CF1_back is not within 0.02 of 0.1225. MT-WAITL prices our
+  wait form AND our run form together: seven of its 11 waits fall between two adjacent loads, so Apple's 14 in-loop issue runs
+  become 21 (our number); a WAITS_OWN does not separate the two.
+
+POST-BOOT SETTLE v2 (architect kit-library change 2026-12-04; clock-skew defect 2026-12-05; v1 is the step of KIT-BAR3,
+  = KIT-BAR3-63c93bcff): step bootsettle after the suite and before the perf gate polls guest/w2-bootquiet.ps1 every 60 s. The guest
+  boots with the clock of its last shutdown and jumps at time sync (EXP3095 bridge: LastBootUpTime 22:36:48Z, host launch 23:05:22Z,
+  28.5 min early; ~1 h 07 at the 13:40Z bridge), so v2 reads NO guest time stamp: boot = BOOT_HOST_EPOCH (host clock when the kit's
+  launch brought the guest up), every poll is stamped with host time, and activity = a CHANGE between polls of the guest counters
+  (max WU-client RecordId, max AppX-deployment RecordId, the hash of the UpdateOrchestrator / InstallService last-run set) or
+  MoUsoCoreWorker present. bootquiet.py PASS when MoUsoCoreWorker is absent AND the last change is >= SETTLE_N = 4 min old (host) AND
+  the host boot is >= SETTLE_M = 16 min old; SETTLE_CAP = 30 min -> KIT_STOP "INVALID environment: post-boot settle not reached
+  (...)". Pinned (selftest BOOTQ_REAL) on the bench's REAL 2026-12-04 records re-expressed as host-stamped polls: the EXP3092 boot
+  waits until 19:58:00Z, its off1 start (19:51Z) WAITs, the EXP3090 third arm PASSes, the MoUsoCoreWorker window ends INVALID at
+  the cap; tonight's EXP3095 case (guest 28.5 min early, burst after the host boot) gives no PASS before 23:25:00Z; a v1-format poll
+  (guest stamps) never PASSes. Other kit steps reading guest times (checked 2026-12-05): tdr() counts Display 4101 events after the
+  guest's own LastBootUpTime (guest vs guest clock, not exposed); age() boot_age_s is logged only and the gm_run start / end age pair
+  only detects a reboot (a forward sync jump cannot fake one); the WU-at-end rule reads MoUsoCoreWorker's cpu_s, its start= stamp is
+  logged only; the Defender judge compares version strings; the stop path's 240-min WER window is guest vs guest clock.
+
+CORRECTNESS: TOOL_SUITE e2459 119 / 0 on the candidate before any GM run; per arm: no reset, TDR 4101, BUGCHECK, device-removed line or
+  WER -> stop; the gate arms before any timing arm (HAZARD / INSTRUMENT_FAIL).
+EXPECTED: suite 119 / 0; m183 gate PASS_FLOAT_OPSCALE and every mutation the same word; every armcheck PASS; G ~0.32 ms; CF1_back
+  ~0.12. No outcome word is expected in advance (sec. 78). FAILURE CRITERIA: any correctness or standing gate FAIL, reset / TDR / WER
+  / bugcheck, image corruption, an armcheck or gate-rank FAIL.
+RECOVERY: as the kit family; DR2 rollback removes the candidate (a diagnostic build, never left installed) and restages the STANDING
+  3047 (binds at the next standing boot), guard ACCEPT on the base record.
+BENCH TIME (EXP3105 as the measure: gate arms ~3.8 min each, timing arms ~3.9 min each, KSTART 10:53Z -> end 11:59Z for 3 + 6): launch
+  ~2 min, validity / qgate / settle / suite ~5 min, post-boot settle 0-20 min (18 min in EXP3105), perf gate ~7 min, four gate arms
+  ~15 min, seven timing arms ~27 min, rollback ~3 min: ~74 min with EXP3105's settle (within the 75 min limit; a full 30-min settle
+  cap would reach ~86 min). DISK: 13 GM UMD logs (~0.27 GB each, traced) plus four 37 MB gate files, ~3.7 GB peak on the host before
+  the lossless gzip; guest copies deleted after a hash match.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065. Base BASE-3047-bench.
+Run: CAND_DIR=<experiments>/AGX-HINT-c9dad8363-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-travmut; final
+  lines evidence/gate/travmut-read.txt "TRAVMUT_READ <PAD> <EXIT> <WAITL> | ..." and run.log "HINT_GATES ..."; boot.log BASE_RESTAGED.
+
+BENCH ADDENDUM (EXP3113):
+- Kit KIT-TRAVMUT-c9dad8363 SHA256SUMS 3cf8e84bd2270d4a2841117953846dcb9581378a4d632476546e3373e65e1889 (bench re-verify bad 0); selftest on a hash-verified writable copy (result in the start report). Candidate AGX-HINT-c9dad8363-signed (30.0.3045.0), SHA256SUMS ce414e99ea48bfe34e0da5533f2d2b3cee4aa9ff3ddf7e2c8c2208028c414362. Run: CAND_DIR=<experiments>/AGX-HINT-c9dad8363-signed k48-boot.sh 3113 3112 EXP3112-rstage (chain3113, genchain v6, no bridge).
+- Guest: the EXP3112-rstage guest (boot 00:23Z), left after the EXP3112 rollback: 3047 staged, binds at the next boot; APPL0002 read 00:55Z "Error/CM_PROB_FAILED_INSTALL" with no driver bound (the rollback state); Ethernet Up. Post-kit read of EXP3112: PendingFileRename 4 after the Defender pre-series step; the quiet-guest gate decides as usual.
+- Pre-kit net gate v2 (architect 2026-12-06): netgate.ps1 at chain start and right before the kit launch must print exactly the rollback state "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]"; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told; no reset without the owner.
+- Wi-Fi: not connected (EXP3112 read-only discriminator: radio hardware on, 2 bands, 0 BSS = the driver scan path returns nothing). Standing item, not judged.
+- Launcher launch-kbd3113.sh sha256 3939ba856656eb7f (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fdf19b11c.
