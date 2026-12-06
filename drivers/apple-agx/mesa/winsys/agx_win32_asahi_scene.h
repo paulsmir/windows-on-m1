@@ -82,6 +82,9 @@ void AgxWin32AsahiIndirectMetrics(struct pipe_context *, unsigned out[4]);
  * APPLE_AGX_D3D12_EXPAND_FOLD is off or there is no context. */
 #define AGX_WIN32_FOLD_COUNTERS 20u
 int AgxWin32AsahiFoldCounters(struct pipe_context *, unsigned out[AGX_WIN32_FOLD_COUNTERS]);
+/* ONE-LAUNCH: {tables opened, draws appended, stream draws, switch state} since the previous call; 0 = no context */
+#define AGX_WIN32_ONE_LAUNCH_WORDS 4u
+int AgxWin32AsahiOneLaunchCounters(struct pipe_context *, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]);
 struct pipe_resource *AgxWin32AsahiImportLinearColor32(
     struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
     APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,

@@ -1,7 +1,7 @@
 {
   "inputs": {
-    "agx_win32_indirect_stream.cl": "d8c1bf8aeb469f7574d3234335ab27061d7fbc468240ef34bcf40981dfac3ac3",
-    "agx_win32_indirect_stream.h": "b55e46b79903443cd87ed5916c7d0020ab01f8021df11c79803c6b2bdbd4b266",
+    "agx_win32_indirect_stream.cl": "61bd7078d0de678620abc2fe48a19b014108e6197e242689f70de3a2d9dda5e4",
+    "agx_win32_indirect_stream.h": "5577e169083bb31d08daafb7c80427ca1ef903b903ee840c504eb2973d16f51f",
     "mesa_clc": "66c18e352e0d143668007d710a2eaf774f22f0be60647b0302ea2b94717d7dea",
     "asahi_clc": "9019c2368ae69fec007b69ae7dda3fc90fa966b9966e7308ac1cb15fafa800a3",
     "libagx_dgc.h": "ab8db337b1c95bec23aebcbf92521a98f862a4fb7b23a0f2828e20ffd336eecc",
@@ -10,10 +10,10 @@
     "cmdbuf.xml": "6bc10b31f5519584e28af65be046d35cae09dfa1fc94222bd11897f2cb1ad21a"
   },
   "outputs": {
-    "agx_win32_stream_shaders.h": "8176be6e894aa10ac82b0855d3afadf88f1919d7d5a62ca951bc8556ed481b83",
-    "agx_win32_stream_shaders.c": "c30b32952c4e20842d507029a15b532a79c078e3ed28ad65912dd5fd5baaea7b"
+    "agx_win32_stream_shaders.h": "754863bfbc0ef64bd216e49f3eb3e6ea6fa83efc6d5a80d9ed452371596af73c",
+    "agx_win32_stream_shaders.c": "db25b912e058bb04c06da47bf68e97284d5ffe552f6c46b0c2c0aac1bfd50fa1"
   },
-  "spirv_sha256": "51ccee523aa1d79713bc492a2f78047a7ad320a99db5e20d678c6ef361febdbe",
+  "spirv_sha256": "c2824ae5e89ab1a44c0c340762198f8cc2b3ae8ccb45e2aff2d470306cdaf71c",
   "targets": [
     "g13g",
     "g13x"
