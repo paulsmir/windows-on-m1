@@ -583,6 +583,10 @@ static int AdmissionBackendImageBindPresentCompute(ADMISSION_BACKEND_IMAGE *imag
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *adapter) {
   (void)adapter;++dispatches;
 }
+/* Arrival wake (render_job_ahead.h): the platform hook is a no-op here. */
+static void AdmissionPlatformRuntimeArrival(ADMISSION_CONTEXT *adapter, unsigned long fence) {
+  (void)adapter; (void)fence;
+}
 static int AppleAgxGpuvaG3GraphContainsRangeAccess(
     APPLE_AGX_GPUVA_G3_GRAPH *graph, ULONGLONG va, unsigned bytes,
     int write) {

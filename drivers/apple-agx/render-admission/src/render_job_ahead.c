@@ -82,3 +82,48 @@ unsigned int AdmissionJobAheadChainRefusal(
   if (s->Chained >= ADMISSION_JOB_AHEAD_CHAIN_LIMIT) return 41u;
   return 0u;
 }
+
+unsigned int AdmissionJobAheadArrivalWake(
+    const ADMISSION_JOB_AHEAD_ARRIVAL *a) {
+  if (a == 0 || !a->Enabled) return 0u;
+  /* An idle worker is woken by the dispatch (WorkScheduled 0 -> 1). */
+  if (!a->WorkerPolling || a->RunningFence == 0u) return 0u;
+  /* A bound successor needs no wake: the chain kicks it at completion. */
+  if (a->SuccessorBound) return 0u;
+  /* Only a head the prebind could take now (render_job_ahead.c 23-25). */
+  if (a->HeadFence == 0u || a->HeadFence == a->RunningFence) return 0u;
+  if (a->HeadState != ADMISSION_JOB_AHEAD_PENDING_QUEUED) return 0u;
+  if (a->QueuedFence == 0u || a->QueuedFence != a->HeadFence) return 0u;
+  /* Once per pending successor. */
+  if (a->WokenFence == a->HeadFence) return 0u;
+  return 1u;
+}
+
+unsigned int AdmissionJobAheadArrivalRereadDue(
+    const ADMISSION_JOB_AHEAD_REREAD *r) {
+  if (r == 0 || !r->Live) return 0u;
+  /* Only at a worker-idle boundary: no job polled, nothing bound, no wake. */
+  if (r->WorkerBusy || r->SuccessorBound || r->WakePending) return 0u;
+  if (r->LastReadUs == 0ull) return 1u;
+  if (r->NowUs < r->LastReadUs) return 0u;
+  return r->NowUs - r->LastReadUs >= ADMISSION_JOB_AHEAD_REREAD_INTERVAL_US
+      ? 1u : 0u;
+}
+
+unsigned int AdmissionJobAheadArrivalApply(unsigned int current,
+    unsigned int status, unsigned int value) {
+  if (status == ADMISSION_JOB_AHEAD_READ_ABSENT) return 1u;
+  if (status == ADMISSION_JOB_AHEAD_READ_PRESENT) return value != 0u ? 1u : 0u;
+  return current ? 1u : 0u;
+}
+
+void AdmissionJobAheadArrivalSwitchSet(ADMISSION_JOB_AHEAD_ARRIVAL_SWITCH *s,
+    unsigned int enabled) {
+  if (s == 0) return;
+  enabled = enabled ? 1u : 0u;
+  if (s->Enabled != enabled) {
+    s->WakePending = 0u;
+    s->WokenFence = 0u;
+  }
+  s->Enabled = enabled;
+}
