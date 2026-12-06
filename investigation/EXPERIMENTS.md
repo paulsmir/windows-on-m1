@@ -100135,3 +100135,138 @@ EXP3133 HARDWARE ACTUAL 2026-12-06T21:08:18Z (KIT-COMBO2-f28aa4b33, package AGX-
 - Postchain: "NEXT_NETGATE NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]"; "GUEST_C_FREE_MB 12468 OK"; DISKGATE2 PASS inside_free_mib=36349, DISK_FLAG none; LASTKNOWN_FRESH PASS; LEFTCHECK host 0 / guest 0 / orphan wifi-watch 0; ARMHOST 12/12 VALID foreign=0; XCLOAD 0 samples in all 12 GM runs.
 - Host: v7 274 samples, 29 foreign 20:06:36Z-20:13:42Z (line 1 KIT-STALL3 seal inside the settle window). v11 report-only 37 non-NONE; inside timed windows: 20:39:09Z (a1, all) "XCODE cpu=30.4 xpcproxy_sim com.apple.pairedsyncd" with TOP5 Finder 54.3; 20:54:46Z (a6, all) xpcproxy_sim cpu=50.4 with Finder 62.9; 20:34:52Z inside chkall (untimed) xpcproxy_sim 10.2 with spotlightknowledged 94.1; 20:40:09Z between a1 and a2 (iOS 98.8, Finder 54.9). Both timed hits fall in all-on arms (reported, not judged).
 - Verdict: DROP by the registered rule (C2 WORSE; mean and all four d_i would have met KEEP). Guest left running, 3061 staged for the next boot.
+
+EXP3134 HARDWARE BEFORE 2026-12-06T21:50:31Z:
+KIT-BERC-049230ce4 BEFORE (from KIT-COMBO-f28aa4b33; shader/AB session; architect orders 2026-12-06): option B form B-E, the
+RECEIPT-ONLY arm. One boot, no waiver, no KEEP / DROP: receipts that decide the waiver arm and R1 / R3.
+OWNER'S WORD (2026-12-06, relayed by the architect, verbatim): "Оба разрешаю" - the hardware runs of options A and B.
+Candidate 30.0.3063.0 = AGX-BE1-049230ce4-signed (gpu/opt-b-arw 049230ce4b34b173b199a93f46e3c61d026657f4 = gpu/opt-b 67e45fc34 merged
+with gpu/arrival-promote-std ed5bf33f5; merge base a6d58b5c2, identity diffs byte for byte; gpu/opt-b = 2433147af (OV5 term in the
+tracker enable) + 6ed44d9fc (B-E gate on the OPEN compute batch) + 7e8543c7d (TABLE-FEED, observation only) + cdc600684 (B-E hoist) +
+67e45fc34 (owner pin); every switch default off; standing class, NO diagnostic class; SHA256SUMS
+5de7390f567ad69664c2c4acfdbb8495b10602456725c07cbc6b67a62ad3514d; builder RUN rc=0 16:04:17, CHAIN rc=0 16:10:07, ALL_END) staged over
+STANDING 30.0.3061.0 (BASE-3061-bench, sheet 18130d1a...; standing since EXP3130) with BASE_SWITCHES + Wom1TaStartTimestamps=1, on
+the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). Rolled back to 30.0.3061.0 with the TA value proven. CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable, APPLE_AGX_D3D12_EXPAND_BEFORE (off '' / on 1), a GravityMark process environment word. Constant in
+  every arm: the receipt env APPLE_AGX_D3D12_JOB_BARRIERS=1 (the kit's trace path supplies the measure condition), the observation-only
+  feed APPLE_AGX_D3D12_TABLE_FEED=1 (except the control's k0), Wom1TaStartTimestamps=1 (whole boot), Wom1Ov5TaWaiver ABSENT.
+WHY THIS HYPOTHESIS:
+  1. R5 is always in the firmware before C4 ends (EXP3120: 1088 cycles, every C4 -> R5 successor 0x4000 KICKED, kicked p50 0.587 ms
+     before C4's completion is noted); its geometry waits only on the TA_ON_COMPUTE lead Barrier, which the UMD keeps because PF1
+     folds R5's expansion into C4's tail (verdict 13).
+  2. R5's expansion reads only argument / count / index data that C4 does not write (gap review 15.3); B-E puts it in its own batch
+     E ahead of C4, so the fold mark - and verdict 13 - can go without changing a D3D12-visible result.
+  3. The receipts (not the frame) decide the next step: whether the per-draw gate admits R5's draws on GravityMark's real ranges,
+     which refusals remain at R1 / R3 / R5 / R7, and what E costs.
+WINDOWS CONTRACT: the app orders C4 -> R5 with a global UAV barrier; it orders what it covers: C4 writes R5's colour target (pixel
+  stage). E -> Wb (execution against submission order) is permitted only with no observable difference: E reads nothing Wb writes,
+  E's outputs are fresh and unread by Wb. The gate covers argument / count / index ranges; constant buffers, the params / USC-template
+  copy, instance / visibility buffers, query addresses, feedback words and draw-entry UAV / heap state are driver-owned, fresh, or
+  proven below; anything not proven keeps today's fold.
+AGX / ASAHI CONTRACT:
+  - Kick: depth two, TA_ON_COMPUTE; R5's TA leads with a Barrier on C4's last stamp (unchanged here: no waiver).
+  - UMD verdict order (agx_d3d12_job_barriers.h, AgxD3d12JobRenderTaRefusal): 13 fold, 1 unknown, 2 not after compute, 9 CDM prelude,
+    6 non-draw work, 11 overflow, 12 global UAV barrier, 10 vertex-stage overlap, 0 independent. A hoisted pair carries no fold mark
+    (MARK_SEAL is not a fold mark), so R5's verdict is predicted 12 (the reason-12 change is not in this kit).
+  - Tracker: Cross.Compute (descriptor-table accesses of the open compute batch) is fed only with the OV2 cross feature or the new
+    feed (TABLE-FEED, agx_d3d12_windows.cpp AgxD3d12OwnerJobTableSink); without it every table-reaching C4 makes the gate UNPROVEN.
+  - Statistics queries (READ 2026-12-06): Asahi agx_query.c:529-537 records a query writer by writer_generation + agx_batch_add_bo,
+    never in ctx->writer; flushes by generation (:182-215). Our tree: emit.h:99-109 (launcher E and render R both through
+    agx_get_query_address), batch-lifecycle projection :1138-1143 / :1259 (resolve readers, by generation), query_group.h:191-192
+    (agx_batch_writes_range only on the resolve destination). GREP 15:57:14Z: agx_add_query_to_batch 3 calls + 1 forward
+    declaration (batch-lifecycle.py:1046), no definition: no projection redefines it. So rc105 (ctx->writer) never orders E behind Wb
+    or R through the query BO. No contract difference between Asahi and our tree. The "Submit order: writer flushed first"
+    perf-reason count is printed on vs off (a receipt, not a stop).
+  - Arrival wake ON in every arm (standing 3061): package identity (merge parent ed5bf33f5; the promoted agx_diag_absent refuses a
+    KMD exporting the wake receipt), Wom1JobArrivalWake / Wom1ArrivalWakeLive ABSENT on read-back (stop), no '^Wom1ArrivalWake '
+    receipt after the runs (stop).
+TRANSLATION (UMD only, all behind APPLE_AGX_D3D12_EXPAND_BEFORE=1): at a counted draw the owner evaluates the gate under the tracker
+  lock and scopes HOIST to that draw_vbo; when the fold candidate Wb holds only R's render target (wrote neither arguments nor count),
+  the kernels go to R's own expansion batch E and Wb is sealed without kernels (MARK_SEAL); flush order E, Wb, R; a render reset
+  aborts E and only unlinks Wb; every refusal keeps today's PF1 fold. Receipts: counted-path outcome 2, measure-d3d12-expand-before
+  {hoist, wb writes input, unproven}, measure-d3d12-r6-admission per position, measure-d3d12-counted-fold.
+PRE-BOOT GATE: tools/agx_diag_absent.py (the promoted copy) with NO --expect (DIAG_CHECK PASS); SHA256SUMS pin; drift2_cand.py:
+  SourceCommit 049230ce4, DriverVer 30.0.3063.0; APPLE_AGX_D3D12_EXPAND_BEFORE, APPLE_AGX_D3D12_TABLE_FEED, APPLE_AGX_D3D12_JOB_BARRIERS,
+  measure-d3d12-expand-before, measure-d3d12-r6-admission, measure-d3d12-counted-fold, measure-d3d12-shader-binary present in the
+  Arm64 UMD. SHARED BENCH TOOLS (architect rule 2026-12-06 after KIT-STALL2): run-tool-long.sh, arm-task.ps1, gm-run.ps1, toolrun.ps1,
+  arm-toolrun.ps1, gm-run-notrace.ps1, quiet-gate.sh, kmd-receipts.sh in kitlib's S2 pinned by sha256 (b2814be6 / 80d24522 / 0fc10fec /
+  1d534b13 / feaa80fa / eeb32e49 / fadf35cb / 621c5828); a missing or changed tool stops before staging (selftest: a changed copy and a
+  missing copy stop; every $S2/ reference in the kit's shell code must carry a pin). GUEST C: FREE: (Get-PSDrive C).Free >= 5120 MB before any copy or removal (stop), logged again before the rollback.
+SUITES (each a STOP, before any GravityMark run): the e2459 probe suite (agx_d3d12_probe_e2459_arm64.exe sha256
+  eb8e3291f5e4fc8bf79d51a031c0e04e02ce86b98059e4a649974922aa5a7587; agx_d3d12_probe.c byte-identical at 049230ce4) plain 119 PASS /
+  0 FAIL and all-on (JOB_BARRIERS=1, TABLE_FEED=1, EXPAND_BEFORE=1 in ONE process environment, toolrun.ps1 comma lists) 119 / 0, the
+  all-on log carrying r6 / expand-before receipt rows and its compile equal to plain (FNV).
+STEPS: validity -> qgate -> settle -> suites -> POST-BOOT SETTLE -> perf gate (package default) -> BERC:
+  - untimed compile pair chk-off / chk-on (GM FAST, receipt env + feed): FNV sets EQUAL (B-E moves batches, never shaders), else stop.
+  - READER PRECHECK (STOP before k0, the R7RC2 failure shape): be_read.py precheck on the all-on suite log and chk-off / chk-on with
+    the verdict's own parse: r6 rows v2; an expand-before row (suite all-on, chk-on); positions 0-3 = R1 / R3 / R5 / R7 from the
+    counts - a position's count is the SUM of its real buckets (the row's "renders" word is the execution-wide total, identical at
+    all 8 positions on the real EXP2974 log), positions 0-3 within 10 % of each other, positions 4-7 below 1 % of position 0. Any
+    parse failure or implausible row set -> BERC_READER_PRECHECK FAIL with the rows, before any timed arm.
+  - CONTROL PAIR k0 (feed off) / k1 (feed on), EXPAND_BEFORE off, GM HD PERF, read FIRST.
+  - B-E arms r1 off, r2 on, r3 on, r4 off (feed on in all; ABBA, mean positions 2.5 / 2.5).
+  - every arm: bugcheck / reset / TDR / device removed / GravityMark error / end state; TA receipt alive; BE_ARMCHECK of its setting
+    (on: an expand-before row; off / k0 / k1: no hoist, no counted-path outcome 2); FNV = its chk set; Defender repeat rule.
+CONTROL (registered numbers; judged before any B-E reading; FAIL -> outcome CONTROL_FAIL, the B-E arms are not read):
+  1. FNV of k0 = k1 (reroll_fnv.py same PASS).
+  2. Counted-fold rows: per-present means of seals, kernels, deferred and refusals each within 1.0 %; kernels per seal within 0.5 %;
+     the same counted-path outcome set. CORRECTED before any seal (2026-12-06 17:10Z): the first wording (per-present modal vector,
+     <= 0.5 % off the mode) fails on real data (42 % of presents differ from the mode in one real log, EXP2974); same-setting arms
+     differ by at most 0.33 % (EXP3125 off1 / off2 / cs1 / cs2), kernels per seal 2.3334 in all four; be_read.py control on EXP3125
+     off1 vs off2: max_rel 0.0011.
+  3. measure-d3d12-r6-admission: positions 0-3, real and no-prelude bucket shares (per-position bucket sums) within 0.5 pp.
+  4. 0 hoists in both.
+  5. |median present interval k1 - k0| <= 0.10 ms (largest same-setting difference measured today 0.069 ms, EXP3125 cs1 - cs2).
+READINGS (unjudged except the R1 / R3 rule): per arm expand-before outcomes, counted-path outcomes, r6 per position, frame median,
+  counted-fold counters; R1 / R3 RULE (architect-accepted): a position is opened for follow-up only when one refusal code holds >= 95 %
+  of its renders in the off arms AND that code has a contract-level removal; otherwise closed. Timing in this kit is the frame median
+  only (present intervals, independent of the job pattern). Per-job readings (E's cost, C4 exact, C4 end -> R5 TaStart / TaEnd)
+  need readers that label E by its batch, not by position; they are NOT in this kit (the 8-job pattern readers would misread a
+  hoisted frame) and come with the waiver arm.
+IMAGE GATE: no fixed-frame GM image comparison exists on this bench; correctness rests on the suite plain and all-on (stops), FNV
+  equality of the compile pair and of every arm, the flush-order host tests with planted failures (test_expand_before_links), the
+  B-E gate's fixture cases (test_job_expand_before), TABLE-FEED's observation-only tests (test_table_feed), DISPLAYED_VERDICT. A GM
+  frame-compare tool is a PRECONDITION of the waiver arm, not of this kit.
+WHAT IS STILL UNKNOWN: whether the gate admits any R5 draw on GravityMark's real ranges (whole-BO writer tests may fall back to the
+  fold when the arguments share a heap BO with C4's writes); E's real cost; how the arrival wake changed R5 / R7 start on this base;
+  a visual difference in GravityMark not covered by the probes would go undetected by this kit.
+DRY RUN: real logs EXP2974 gm2974r6 (v1 r6 rows, counted-path / fold rows) and EXP3125 off1 / off2 / cs1 / cs2 (counted-fold,
+  counted-path, TA rows, present intervals). The PASS cases and the REAL dry run read the FULL-length EXP3125 logs; the PLANTED cases
+  (r6 shift, hoist, armcheck plants, precheck v1) and the realswap / realshift dry runs read a TRIMMED real log (the first 80 MB of
+  EXP3125 off1 cut at a line end; the selftest proves it keeps every compile key and a valid TA window) - selftest run time, nothing
+  dropped; SYNTHETIC: every v2 r6 row, every measure-d3d12-expand-before row, every counted-path
+  outcome 2 (no hardware log has any of them yet; the precheck exists so the first real ones are met before a timed arm).
+INHERITED STOPS (each, and why it holds here; every switch is a UMD environment word, the one device value is Wom1TaStartTimestamps=1):
+  - boot identity (m1n1 / Mu / contract / proxy / STANDING.json / BASE sheet / cert / candidate SHA256SUMS + DriverVer, devnode
+    Problem 28, guard ACCEPT, EXP ACTUAL absent, clean index): independent of the switch.
+  - diag gate without --expect + the B-E words in the UMD: standing class at build.
+  - validity (CPPC / ECAM, candidate bound, BASE_SWITCHES, TA 0x1, production-default switches absent incl. Wom1Ov5TaWaiver,
+    Wom1Ov2*, Wom1JobDiagnostics, Wom1JobArrivalWake, Wom1ArrivalWakeLive; parking; APPL0008; probe hashes; IRQ start gate 769):
+    standing-profile facts; an env word cannot change them.
+  - GP1 / GP1c / levers absent: proven under the same device value (EXP3112, EXP3122).
+  - quiet gate, post-boot settle v2: environment, before any arm.
+  - perf gate + DISPLAYED_VERDICT: the package default (every switch off) equals the promoted base's compile and batching.
+  - bash 3.2: no case inside a command substitution; the selftest's real dry run executes every timed-section command line under
+    /bin/bash with real paths.
+  - seal hygiene: fixtures copied with cat into fresh mktemp dirs (never cp from the kit tree; KIT-COMBO's first seal).
+AFTER THIS KIT: hoists > 0 and no stop -> the waiver arm (Wom1Ov5TaWaiver=1 by device value with a restore proof + the reason-12
+  range-test switch; KEEP on C4 end -> R5 TaEnd, frame / busy not WORSE; the GM frame-compare tool first). 100 % query or whole-BO
+  refusal -> per-slot query ranges / range-level writer tests first, then this kit again. R1 / R3 per the rule.
+END MODE / ROLLBACK (always): candidate removed, STANDING 30.0.3061.0 restaged with BASE_SWITCHES (+ the original TA value if it was
+  present); Wom1TaStartTimestamps proven equal to its value before the kit (REROLL_TA_RESTORE PASS); a failed proof fails the boot.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a suite below 119 / 0; an armcheck FAIL; BERC_READER_PRECHECK FAIL.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-BE1-049230ce4-signed, SHA256SUMS sha256 5de7390f567ad69664c2c4acfdbb8495b10602456725c07cbc6b67a62ad3514d.
+Run: CAND_DIR=<experiments>/AGX-BE1-049230ce4-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-berc.
+
+BENCH ADDENDUM (EXP3134):
+- Kit KIT-BERC-049230ce4 SHA256SUMS 7599ba2ee7ba806137368b5170aa7c1a8cc8aa34c0673c3a37e25aed0200f91f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-BE1-049230ce4-signed, SHA256SUMS 5de7390f567ad69664c2c4acfdbb8495b10602456725c07cbc6b67a62ad3514d. Run: CAND_DIR=<experiments>/AGX-BE1-049230ce4-signed k48-boot.sh 3134 3133 EXP3133-combo (chain3134, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3133-combo guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Start state: the EXP3133-combo guest after its rollback: 3061 staged on Problem 28, not bound; STANDING 30.0.3061.0 (EXP3130S); the kit rolls back to 3061. No extra env words on the run line (the kit sets its own arm words).
+- Judgement order (kit): BERC_READER_PRECHECK (stop before k0 if the reader cannot parse the real receipt rows), BE_CONTROL (feed off vs on at EXPAND_BEFORE=0), then BE_OUTCOME READ or BE_OUTCOME CONTROL_FAIL; receipts and a frame median, no KEEP/DROP of the lever.
+- Armguards: a reset, TDR or device removal in an EXPAND_BEFORE=1 arm is a finding about the lever: the kit stops as designed, the arm is reported, no repeat.
+- Host watchers: hostsuitewatch7 (arm check) + hostsuitewatch11 report-only; per GM run XCLOAD and ARMV11 in postchain. Pre-arm: prestart.sh (SSD margin < 1024 MiB or diskgate2 not PASS = HOLD; copy test). kittraplint: 3 T3 hits (kitlib.sh 179 affinity airssh under alarm 400, 183 cpu-sampler, 233 fp2-sample -Seconds 120), self-bounded guest scripts.
+- Launcher launch-kbd3134.sh sha256 6953fe876122f497 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f5ee6aef0.
