@@ -86,6 +86,8 @@ void AgxD3d12OwnerJobCopyRange(const void *DstHeap, unsigned long long DstLo, un
  * AgxD3d12JobCrossPlace); HeapBytes gives the receipt the byte size of a
  * tracker heap identity. */
 BOOL AgxD3d12OwnerJobTablePlacement(void);
+BOOL AgxD3d12OwnerJobTableFeed(void);
+BOOL AgxD3d12OwnerJobTableSink(void);
 void AgxD3d12OwnerJobDrawTableRange(const void *Heap, unsigned long long Lo, unsigned long long Hi, unsigned Flags);
 void AgxD3d12OwnerJobDispatchTableRange(const void *Heap, unsigned long long Lo, unsigned long long Hi,
                                         unsigned Flags);
