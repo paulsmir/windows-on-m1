@@ -341,6 +341,10 @@ struct agx_win32_reroll_state {
       nir_def *back; /* unit 0's value that unit i + 1 reads */
    } *carry;
    unsigned n_carry;
+   /* per-position scratch, AGX_WIN32_REROLL_MAX_UNITS entries each, on the
+    * heap: the UMD's stack-frame gate allows 16 KiB per function */
+   struct agx_win32_reroll_src *cls;
+   struct agx_win32_reroll_collect *col;
 };
 
 #define AGX_REROLL_KEY(unit, idx) ((void *)(uintptr_t)((((uintptr_t)(unit) + 1u) << 20) | ((uintptr_t)(idx) + 1u)))
@@ -394,7 +398,7 @@ agx_win32_reroll_mask(unsigned bit_size)
 static bool
 agx_win32_reroll_position(struct agx_win32_reroll_state *st, nir_src **srcs)
 {
-   struct agx_win32_reroll_src c[AGX_WIN32_REROLL_MAX_UNITS];
+   struct agx_win32_reroll_src *c = st->cls;
    for (unsigned u = 0; u < st->units; ++u) {
       agx_win32_reroll_classify(st, u, srcs[u], &c[u]);
       if (c[u].cls == AGX_REROLL_BAD)
@@ -573,7 +577,7 @@ agx_win32_reroll_sources(struct agx_win32_reroll_state *st)
          }
          continue;
       }
-      struct agx_win32_reroll_collect col[AGX_WIN32_REROLL_MAX_UNITS];
+      struct agx_win32_reroll_collect *col = st->col;
       for (unsigned u = 0; u < st->units; ++u) {
          col[u].n = 0;
          col[u].overflow = false;
@@ -870,6 +874,8 @@ agx_win32_reroll_unrolled(nir_shader *nir, unsigned *runs_out, unsigned *units_o
          memset(&st, 0, sizeof(st));
          st.mem = ralloc_context(NULL);
          st.where = _mesa_pointer_hash_table_create(st.mem);
+         st.cls = ralloc_array(st.mem, struct agx_win32_reroll_src, AGX_WIN32_REROLL_MAX_UNITS);
+         st.col = ralloc_array(st.mem, struct agx_win32_reroll_collect, AGX_WIN32_REROLL_MAX_UNITS);
          const unsigned r = agx_win32_reroll_list(&st, impl, &impl->body, &units);
          runs += r;
          nir_progress(r > 0, impl, nir_metadata_none);

@@ -151,5 +151,18 @@ class Reroll(unittest.TestCase):
                          self.pin['planet_on'])
 
 
+class RerollStack(unittest.TestCase):
+    """Build 30.0.3056.0 (RRL) failed its Arm64 STACK_FRAMES gate (largest 42672 > 16384 bytes): per-unit scratch arrays of the
+    pass lived on the stack. No local array of structs sized AGX_WIN32_REROLL_MAX_UNITS and no local array of 256 or more elements
+    may come back in agx_win32_reroll.h."""
+    def test_no_large_stack_arrays(self):
+        src = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_win32_reroll.h').read_text()
+        bad = [l for l in src.splitlines()
+               if (re.match(r'^\s+struct\s+\w+\s+\**\s*\w+\[AGX_WIN32_REROLL_MAX_UNITS\]\s*[;=]', l)
+                   and 'struct agx_win32_reroll_seq seq[' not in l)  # 16-byte entries (pointer + two counts): 1 KiB
+               or re.match(r'^\s+[\w\s\*]+\b\w+\[(\d{3,})\]\s*[;=,]', l) and int(re.search(r'\[(\d{3,})\]', l).group(1)) >= 256]
+        self.assertEqual(bad, [])
+
+
 if __name__ == '__main__':
     unittest.main()
