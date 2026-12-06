@@ -98523,3 +98523,160 @@ EXP3121 HARDWARE ACTUAL 2026-12-06T09:25Z (KIT-LAYER-1cdb603c8, candidate AGX-CN
 - End: "LAYER_TA_RESTORE PASS Wom1TaStartTimestamps=ABSENT (before the kit: ABSENT)"; "BASE_RESTAGED 30.0.3047.0"; guard ACCEPT; "GATE_BOOT_3121_DONE rc=0". Health: every STEP_END resets 0 / TDR 0 / bugcheck 0. Guest left running.
 - Host load: settle window sent until 08:37:38Z (settlewin2, boot 08:24:38Z). HOSTSUITES_SAMPLES 224 nonnone=7, all 08:26:59-08:33:45Z (the bench's REROLL selftest inside the window). armhost: all nine arms foreign=0, max load 1.35-2.40. postchain: "LEFTCHECK_HOST n=0", "LEFTCHECK_GUEST n=0".
 - Verdict: DONE, registered read DROP (pooled frame gain -0.0753 ms with CI below 0, but the two ly arms differ by 0.0228 >= 2 r). Next: KIT-REROLL (EXP3122).
+
+EXP3122 HARDWARE BEFORE 2026-12-06T09:36:38Z:
+KIT-REROLL-718c232d8 BEFORE (from KIT-LAYER-1cdb603c8; shader/AB session, lever 1): one boot, REROLL measured as a two-scope switch.
+Candidate 30.0.3056.0 = AGX-RRL-718c232d8-signed (gpu/shader-ab 718c232d80495fe66bafa5e89a30752770562d7a = gpu/cand-rowblock 1cdb603c8, the
+3051 source, plus REROLL: drivers/apple-agx/mesa/winsys/agx_win32_reroll.h and one call in native-asahi-batch-lifecycle.py, default
+off; standing class, NO diagnostic class; SHA256SUMS d0765669c82a8583fff5813ac465dd8231ba252ecbfad761a63a6640652d3533) staged over STANDING 30.0.3047.0 (BASE-3047-bench) with
+BASE_SWITCHES + Wom1TaStartTimestamps=1, on the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). Rolled back to 3047 at
+the end with the original TA value proven. CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable, the REROLL scope: APPLE_AGX_REROLL=2 (cs arms: compute shaders only) and APPLE_AGX_REROLL=1 (rr arms:
+every stage) against no word (off arms), inside one package and one boot; every other switch at the 3051 default (C-ROW per block on,
+LAYER-LICM off); the TA value constant over all arms.
+  Host prediction (tests/test_reroll.py + tests/data/reroll_fnv.json at 718c232d8; fixture sweep over the EXP2139 capture = the guest
+  key set, 30 VS / 31 FS / 180 CS): cs changes exactly one compute kernel, 806ee7b1bdb1944a (3450 -> 2332 instrs, code 23978 -> 16172
+  bytes, 207 half-registers / 512 threads unchanged), and no other stage; rr changes 806ee7b1bdb1944a identically and exactly one
+  fragment shader, the planet shader 428487dae22a5191 (lifted shape 5861 -> 3951 instrs, code 40254 -> 27144, half-registers 231 ->
+  247, threads 448 -> 384), no vertex shader. Absolute FNVs are not asserted (EXP3104: 5 of 82 hardware compute binaries differ from
+  the fixture at identical size, bdb1944a among them; the lifted planet compile is one instruction off the guest): the arm checks
+  compare changed SETS, with the off arm's own FNVs as the expectation.
+  Equivalence: bit-exact by construction (same operations in the same order; the copies are matched instruction for instruction).
+  Proof run offline: folding the lighting kernel's units two at a time, which Mesa's loop unroller expands again, gives the byte-
+  identical binary (test_pair_fold_is_byte_identical; a planted +1 in the affine constants fails it); the planet shader under the
+  same mode has identical operation multisets in all 565 basic blocks (10 blocks with two independent instructions swapped).
+
+EXECUTED WORK AFTER THE FOLD (host listings; inner shadow loops unchanged): per outer trip C4 2154 -> 1233 + 5 x 194 = 2203
+  (+49, +2.3 %), planet outer loop 1 1922 -> 1010 + 5 x 194 = 1980 (+58, +3.0 %), planet outer loop 2 1132 -> 561 + 5 x 124 = 1181
+  (+49, +4.3 %): about +10 instructions per folded copy (counter, compare / branch, per-trip constant-buffer loads that were preamble
+  uniforms before). The fold ADDS executed work; a gain needs the footprint effect to exceed it. C4 JOB worse than 0 => H-ICACHE is
+  not supported for C4.
+EXACTNESS (architect condition b, proven offline before the seal):
+  C4 806ee7b1bdb1944a: pair mode (runs folded two units at a time, re-expanded by nir_opt_loop_unroll) gives the byte-identical
+    binary (tests/test_reroll.py test_pair_fold_is_byte_identical; a planted +1 in the affine constants fails it).
+  Planet 428487dae22a5191: pair mode gives the same 565 basic blocks with identical instructions up to register names; 10 blocks
+    differ only in order (blocks 398, 406, 422, 430, 446, 454, 470, 478, 494, 502; moved kinds fmul + rsqrt, and fmul + rsqrt + csel
+    in 406 / 430 / 454 / 478 / 502). swapcheck.py: every moved instruction and every instruction it crosses is pure ALU (no store,
+    wait, sample, load, discard, derivative, barrier, control flow) and shares no register with it in either listing ->
+    SWAPCHECK PASS; a planted dependent swap -> SWAPCHECK FAIL. Equal operations on equal inputs in a different order of independent
+    instructions: the results are identical.
+
+ARM ORDER (architect 2026-12-06 after EXP3115, whose launch gate was order-confounded: all on-arms before both kill-switch arms,
+  span falling with boot age by about the size of the "effect"): off1 | cs1 | rr1 | rr2 | cs2 | off2. Run positions 1-6; the mean
+  position is 3.5 for off, cs and rr alike, so a linear drift with boot age cancels in every difference of means (KEEP, groups,
+  stages and the compile gate). Boot age at each arm is logged (L1_ARM / TOOL_SUITE boot_age_s lines).
+COMPILE-TIME GATE v2 (launch_gate2.py, written here because the sibling line's "launch gate v2" was not ready at the seal; compute
+  measure-d3d12-pso-eager receipts): per scope s, INVALID when the mean run position of the s arms differs from that of the off arms
+  (order-confounded), when the within-setting spread of span exceeds 250 ms or of the compile sum exceeds 17 % of its mean, or when
+  compile counts differ; otherwise FAIL when the paired difference of means exceeds the limits (mean span(s) - mean span(off) >
+  +250 ms or mean sum(s) > 1.17 x mean sum(off)), else PASS. FAIL makes that scope DROP whatever its timing; INVALID is reported and
+  is not a DROP. Absolute sums and spans of every arm are printed. Fixtures in the selftest (balanced pass, balanced fail, the
+  EXP3115 order-confounded shape -> INVALID, spread -> INVALID, counts -> INVALID). Fragment compiles are not in these receipts
+  (the planet's compile time is reported by LOAD TIME, not gated). Warm-up: the three untimed compile runs chk-off / chk-cs /
+  chk-rr (GM FAST) run before the first gated arm, so a first-launch file-cache effect falls on them, not on a gated arm. Rules =
+  the architect's launch gate v2 as relayed by the sibling line 2026-12-06 (balanced order, limit on the paired difference, INVALID
+  on within-setting spread above the limit, order-confounded fixture -> INVALID).
+
+BASE (architect 2026-12-06 after EXP3115): the package is built on the 3051 candidate source (1cdb603c8, C-ROW per block default
+  on), which EXP3115 KIT-RBDEF did NOT promote (launch gate: span 9611.2 vs 8435.8 ms, +1175.4 > 250; sum ratio 1.152). Standing
+  stays 3047. REROLL's contrast is on / off on that same unpromoted base, so the measurement is valid as a contrast; REROLL's own
+  launch gate (each scope vs off, same limits 1.17 / +250 ms) is what is judged, and the absolute compile sums and spans of every
+  arm are reported (launch_gate.py prints both).
+SUITE TWICE: TOOL_SUITE 119 / 0 with the candidate default (REROLL off) and again with APPLE_AGX_REROLL=1 (KIT-ONEL pattern); either
+  count off 119 / 0 stops the kit before any timed arm.
+LOAD TIME (reported, unregistered; architect 2026-12-06): load_read.py per arm and per scope minus off: GravityMark's own
+  "Ready in" stamp and the step durations of out.txt, and a compile-time PROXY for the planet pixel shader: the UMD has no per-shader
+  timer for fragment shaders (measure-d3d12-pso-eager times compute only), so the proxy is the QPC distance from the planet's
+  measure-d3d12-root-views receipt to its measure-d3d12-shader-stats receipt on the same thread (EXP3112 p1: 167 ms). Ready time
+  varies between runs by seconds (EXP3112 p1 15.4 s, p2 11.5 s): only a scope-wide shift well beyond that is a finding.
+
+HYPOTHESIS (H-ICACHE, labelled): DXC unrolled the eight-cascade shadow loop of the lighting kernel (C4) and the planet pixel shader
+(R5) because it indexes texture2DArray[8]; the unrolled outer-loop code (C4 22.4 KB, planet 19.9 / 13.0 KB) exceeds the M1 GPU core's
+instruction cache (~12 KB, third-party measurement), while Apple's compile keeps the loop (10.7 / 8.9 / 5.4 KB). Folding the copies
+back shortens C4 and the R5 pixel stage at unchanged executed work.
+
+WHY THIS HYPOTHESIS:
+1. Per executed path our planet shader is at near parity with Apple's m245 (inner shadow bodies differ only by the layer chain, code
+   outside loops 994 vs 998, outer bodies +5-7 %), yet R5's 3D stage runs 1.18-1.22 x Apple (survey + gap review sec. 23): about half
+   of R5's excess is not instruction count.
+2. Apple's two outer loops fit 12 KB and ours do not, in both shaders that carry the cascade loop (C4 22.4 vs 10.7 KB), and C4 too
+   runs above its executed-instruction ratio (1.09 load-scaled vs 1.06-1.07, gap review sec. 31).
+3. REROLL changes footprint and not executed work: cs leaves C4's registers and threads unchanged (a clean footprint test); rr adds
+   the planet shader at 448 -> 384 threads (Apple's compile is also at ~384), so rr measures footprint against occupancy.
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS); SHA256SUMS d0765669c82a8583fff5813ac465dd8231ba252ecbfad761a63a6640652d3533; drift2_cand.py:
+  SourceCommit 718c232d8, DriverVer 30.0.3056.0; APPLE_AGX_REROLL, APPLE_AGX_LAYER_LICM, APPLE_AGX_SCHED_ROW_BLOCK and
+  measure-d3d12-shader-binary present in the Arm64 UMD. The original Wom1TaStartTimestamps is recorded before removal (ABSENT
+  expected); the candidate is staged with BASE_SWITCHES + Wom1TaStartTimestamps=1 (read back on the staged devnode and again in
+  validity).
+STEPS: validity -> qgate -> settle -> suite (TOOL_SUITE 119 PASS / 0 FAIL, else stop: no timed arm) -> POST-BOOT SETTLE -> perf gate
+  (GM HD PERF x2, agx_perf_gate.py + DISPLAYED, the candidate's default = REROLL off) -> REROLL:
+  - untimed compile triple chk-off / chk-cs / chk-rr (GM FAST): reroll_fnv.py pair cs PASS (compute changed = {806ee7b1bdb1944a},
+    every other tagged stage unchanged), pair rr PASS (compute changed = {806ee7b1bdb1944a}, fragment changed = {428487dae22a5191},
+    vertex unchanged), chk-off = the 3047 reference (rcpt_check.py equal 180/180); else stop.
+  - arms off1 | cs1 | rr1 | rr2 | cs2 | off2 (ARM ORDER) (GM HD PERF, cold gate, Defender read before / after, one repeat on a Defender
+    change); every arm: TA receipt alive (rstage_read.py tacheck: >= 95 % valid and distinct TaStart; else stop), off arms = chk-off's
+    FNV set and 180/180 receipts, cs / rr arms = chk-cs's / chk-rr's FNV set (reroll_fnv.py same); else stop.
+  - reroll_read.py read -> evidence/gate/reroll-read.txt.
+READINGS (registered, per scope s = cs and s = rr, each against the pooled off arms):
+  BUSY (the KEEP quantity): per whole C R C R C R C R cycle of the PERF window, C0 + C2 + C4 + C6 firmware exact + R1 + R3 + R5 + R7
+    End - TaStart (TA-valid rows), ms. It holds both REROLL targets and is a sum of firmware job times like KIT-LAYER's compute-exact
+    frame. r_B = the largest off-off median difference (floor 0.0015). KEEP(s) when the pooled s cycles give gain -dB >= max(0.05,
+    2 r_B) with the bootstrap 95 % CI below 0, s1 and s2 agree within 2 r_B, no s arm is busy-WORSE or present-interval-WORSE
+    (l1_summary.frame_word), and no job group is WORSE; else DROP; INVALID with an arm below 500 whole TA-valid cycles.
+  FRAME (reported; WORSE guard): the present interval of the PERF window, ms, r_F as r_B. Not the KEEP quantity: on EXP3104 its off-off
+    spread was 0.0525 ms (its registered compute-exact KEEP -0.0685 would read DROP there).
+  GROUPS (part of KEEP through "no group WORSE"): C0 / C2 / C4 / C6 exact, R1 / R3 / R5 / R7 End - TaStart; a group is WORSE when its
+    pooled median difference is >= max(0.02, 2 r_g) with the CI above 0. For rr an R5 WORSE = the occupancy loss dominates.
+  C4 JOB: firmware exact time of C4 (bdb1944a alone), registered -0.06..0.00 ms for both scopes (reported IN / OUT, not part of KEEP).
+  R5 PIXEL STAGE: End - Start when Start is fresh, else End - TaEnd (an upper bound, the same on both sides), registered -0.02..+0.02
+    for cs (unchanged) and -0.14..+0.08 for rr (footprint vs 448 -> 384 threads; both signs possible).
+  R5 GEOMETRY STAGE: TaEnd - TaStart, registered -0.02..+0.02 for both (REROLL changes no vertex shader).
+  SECONDARY (unregistered): compute-exact sum (KIT-LAYER's quantity).
+READING RULES FIXED IN ADVANCE: cs KEEP -> REROLL=2 goes to a standing-class promotion candidate (C4 only); rr KEEP and cs KEEP -> =1;
+  rr DROP with R5 WORSE and cs KEEP -> =2 only, planet occupancy is the next item (keep 448 threads under the fold); both DROP with C4
+  JOB IN its range -> the footprint effect exists but is below threshold (recorded, no promotion); both DROP with C4 JOB at 0 ->
+  H-ICACHE rejected for C4.
+TA PART (as KIT-LAYER): Wom1TaStartTimestamps=1 in every arm; EXP3112 proved the stamp alive and split R5 (start 0.070, geometry
+  0.156, pixel 1.769 ms per frame); STAMP COST (+0.10 ms frame over seconds 14-84, render jobs within +0.01) is common to every arm,
+  so the contrasts are unaffected; the boot's absolute level is not compared with the standing reference.
+INHERITED STOPS (architect 2026-12-06: each inherited check, and why it holds under this kit's switches and arm order; REROLL is a
+  UMD environment word only, the one device value is Wom1TaStartTimestamps=1 for the whole boot, as on EXP3112):
+  - boot (k48-boot.sh): m1n1 / Mu / contract / proxy / STANDING.json / BASE sheet / cert / candidate SHA256SUMS and DriverVer pins,
+    devnode Problem 28 before staging, guard ACCEPT, EXP ACTUAL absent, clean index: identity and environment; no switch or arm
+    order involved.
+  - diag gate without --expect + switch words in the Arm64 UMD: 3056 is standing class (DIAG_CHECK PASS on the fetched package).
+  - validity: CPPC / ECAM lines, candidate bound, BASE_SWITCHES read back, Wom1TaStartTimestamps read back 0x1 (this kit's own),
+    production-default switches absent (the list does not contain Wom1TaStartTimestamps), parking, APPL0008, probe hashes, IRQ
+    start gate 769: standing-profile facts; REROLL changes none of them.
+  - GP1 alive, GP1c receipts OK, levers absent: proven under the SAME device value on EXP3112 (GP1C_OK hist_samples 903, LEVERS
+    th1 / hws3 / cal1 absent); REROLL adds no device value (the R7RC failure mode does not apply).
+  - quiet gate, post-boot settle: environment; before any arm.
+  - suite: exe hash; 119 / 0 with the default (REROLL off) and again with APPLE_AGX_REROLL=1 - a designed stop of this kit.
+  - perf gate + displayed guard: run with the candidate default (REROLL off = the 3051 compile) and the TA stamp; EXP3115 (3051, no
+    stamp) PASS +2.34 %, EXP3112 (3047 with the stamp) PASS +1.63 % against the -2 % tolerance: the stamp cost fits.
+  - compile triple: chk-off = the 3047 reference 180 / 180 (REROLL off is the 3051 compile; C-ROW per block reorders only, as
+    KIT-LAYER established); FNV pair cs / rr = the host prediction sets.
+  - every timed arm: bugcheck / reset / TDR / device removed / GravityMark error / end state (any arm, any setting); TA receipt
+    alive (the value is constant over the boot); off arms = the 3047 reference receipts; FNV set = its chk set; Defender repeat;
+    knob parity (one word per scope arm): none depends on the arm order.
+  - readers: reroll_read.py INVALID with < 500 TA-valid whole cycles or an unread group; launch_gate2.py INVALID when order-
+    confounded, spread or counts - the arm order (ARM ORDER) is balanced by design, so only real spread or a count change can
+    make it INVALID, never the order.
+END MODE / ROLLBACK (always): candidate removed, STANDING 30.0.3047.0 restaged with BASE_SWITCHES (+ the original TA value if it was
+  present); Wom1TaStartTimestamps read back and proven equal to its value before the kit (REROLL_TA_RESTORE PASS); a failed proof
+  fails the boot. Guard ACCEPT on the base record.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; image corruption; FNV pair / arm check FAIL; TA receipt not alive.
+STOPS / RECOVERY: as every kit; an unreachable guest leaves recovery to the bench (the TA value stays on the candidate devnode).
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-RRL-718c232d8-signed, SHA256SUMS sha256 d0765669c82a8583fff5813ac465dd8231ba252ecbfad761a63a6640652d3533.
+Run: CAND_DIR=<experiments>/AGX-RRL-718c232d8-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-reroll.
+
+BENCH ADDENDUM (EXP3122):
+- Kit KIT-REROLL-718c232d8 SHA256SUMS 6c44ba5b4f5b9cdc5b01e339342ec7d916ef9fbd4a2703e6e64be8c972c92c12 (79 entries; bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy inside the EXP3121 boot settle (result in the start report; rerun after the chain end if the kit ends inside the window). Candidate AGX-RRL-718c232d8-signed (30.0.3056.0), SHA256SUMS d0765669c82a8583fff5813ac465dd8231ba252ecbfad761a63a6640652d3533 (bad 0). Run: CAND_DIR=<experiments>/AGX-RRL-718c232d8-signed k48-boot.sh 3122 3121 EXP3121-layer (chain3122, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3121-layer guest after its rollback (3047 staged, binds at the next boot). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch (re-read after EXP3121 ends; a different rollback state = new chain). Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (two 14,291,968-byte copies, each <= 20 s).
+- The kit sets a TA device value on the candidate devnode for this boot; its restore proof must pass (a failed restore fails the boot); if the guest is unreachable at the end, the value is removed and proven ABSENT before any other kit. Suite 119/0 is a stop twice (plain and with APPLE_AGX_REROLL=1) before any timed arm.
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3122.sh sha256 432baa3c9cba084a (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 232d27b52.
