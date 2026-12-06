@@ -97588,3 +97588,114 @@ EXP3112 BENCH NOTE (pre-BEFORE) 2026-12-05T23:52Z (the kit appends the EXP3112 H
 - The EXP3110 launcher's post guard ran by hand at 23:50:02Z-23:50:06Z (lkpost3110.sh sha256 857d2a0c146e7df1f291f6f6e04f51b89d84310f77481e3829553d350afaf173, w2-agxpkg.ps1 0677cb93; architect yes 2026-12-05 ~23:25Z). Why: EXP3110 stopped at "LAUNCH_WIFI_3110_FAIL ssh-never-up" (18:32:57Z) before the launcher's agx_guard post live step, so EXP3110-std/evidence/agxpkg-post.json was never written and lastknown_fresh6 vs EXP3110-std failed (no-host-match, record still from EXP3105 11:59Z). SSH returned 23:17:30Z after the owner's action at the laptop (action not known).
 - Output: "AGX_GUARD ACCEPT mode=standing phase=post source=live package-30.0.3047.0-matches-record", LKPOST_GUARD_RC 0; agxpkg-post.json sha256 c9ecb8266a911ce59a863e2fcdf902180f65e6c478111ba111fe596944b04f01; AGX-LAST-KNOWN.json sha256 c038bf7209cb530c3f21983c20b4ae644bac6e9be983a2a4df2a5207d6c0d3bc (old record saved as EXP3110-std/evidence/AGX-LAST-KNOWN.before-lkpost.json); "LASTKNOWN_FRESH PASS rule=window record_utc=2026-12-05T23:50:06.5011488Z prev_guest=EXP3110-std". Guest read-only; nothing changed on the guest.
 - Chain: chain3112.sh 506528f4d52aa41628070ec8ba288b57ceb1a9f94f150ca3c9807b3ae82e1bed (genchain v6 + pre-kit net gate netgate.ps1 520f0db55c2810b8a1ecf50f8f300d8e204b7e6616a0f09d417655db47578830 at chain start and at kit launch), arm3112.sh 500558ac3fff25fdd5346c23ba973d2db79263d7db47ddf4f3c72ec206b241c8, body bef3112body.txt 4fd27f070e1bf58f243558dd912f9ed27ed0739d36d330b804202f0aed57867b. Kit selftest on a verified copy SELFTEST_PASS 23:21:50Z (bad 0 before/after). Times (architect): arm 00:01Z, SIGAT 00:05:00, KSAMP 00:18:00, KSTART 00:20:00; GPU line STOP 00:02Z.
+
+EXP3112 HARDWARE BEFORE 2026-12-06T00:23:34Z:
+KIT-RSTAGE-a6d58b5c2 BEFORE (from KIT-LDEF-a6d58b5c2; architect order 2026-12-05 after the gap review sec. 72, rulings 1-5): ONE
+DIAGNOSTIC BOOT of the STANDING 30.0.3047.0 = AGX-LDEF-a6d58b5c2-signed (gpu/lean-default a6d58b5c222539a1d0e3a8203aab969df2711066;
+NO diagnostic class; SHA256SUMS daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2), restaged over itself
+(BASE-3047-bench) with one device value, on the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). No build. CS NOT_RUN.
+NO KEEP/DROP: the output is a registered table.
+
+THE ONE VARIABLE: the device value Wom1TaStartTimestamps=1 on ACPI\APPL0002\0 (Device Parameters; KMD switch read when the runtime
+starts; receipt only: the geometry-stage timestamp operations write their start / end pointers). Validated in EXP2126 ("TA start
+stamps revived"; suite 119/0, score within noise). Without it the TaStart word of render rows repeats stale slot copies (EXP2124:
+2 distinct values in 24k render jobs; the real EXP3100 p1 log of the standing 3047: 2 values in 12767 rows, selftest). Because the
+value is read at runtime start it is set at staging, as EXP2126 did ("set on the staged devnode before the ordered restart"); the
+kit library has no hardware-validated devnode restart, so every arm of this boot carries it (ruling 2, option 2: no off arm in this
+boot; the off level is the standing 3047's own traced arms of its proof boot EXP3101, see INSTRUMENT COST).
+  Experiment-local state (ruling 3): before the removal the kit reads the running standing devnode's value (TA_SWITCH_PREV;
+  ABSENT expected) and records it; the candidate stage writes BASE_SWITCHES + Wom1TaStartTimestamps=1 and reads both back
+  (SWITCHES_cand; a missing Wom1TaStartTimestamps=1 line fails the boot); validity reads 0x1 back in the guest (else KIT_STOP);
+  the first receipts must prove the stamp alive (RSTAGE_TA, below). END MODE always rolls back: the switched devnode is removed (its
+  Device Parameters go with it), 3047 is restaged with BASE_SWITCHES (+ the original value if one was present) and the value is
+  read back: ABSENT before -> absent now, a value -> that value (RSTAGE_RESTORE PASS); anything else is RSTAGE_RESTORE FAIL and the
+  boot FAILS (not a warning).
+
+HYPOTHESIS (H-RSTAGE, labelled): with Wom1TaStartTimestamps=1 the standing build's render rows carry a fresh TaStart, so each render
+job of the frame splits into start latency, kick -> geometry start, geometry stage and pixel stage, matching the macOS per-encoder
+stage samples (gap review sec. 72); the stamps cost no measurable frame time.
+
+WHY THIS HYPOTHESIS:
+1. Gap review sec. 72 (384045b72): steady gap +1.28 ms per frame, render +0.58 (R5 +0.33, R7 +0.14, R3 +0.10, R1 +0.01); today's
+   receipts give only span and pixel stage (R5 1.80 / 1.61, R7 0.47 / 0.29). R7's whole excess (0.18 ms) is before the pixel stage
+   and the waiver A/B was neutral, so "waits for the compute" vs "geometry work" is undecided; only a geometry-start stamp separates
+   them.
+2. EXP2126: the same switch revived TaStart on hardware (compute -> TA idle median 0.695 ms, TA median 0.174 ms), harmless to the
+   suite and the score.
+3. Reviewer's source read at the 3047-equivalent source (backend_platform_windows.c AdmissionPlatformSwitchEnabled; receipt
+   measure-gpu-stages {seq, Start, End, TaStart, TaEnd}, umd_gpuva_windows.c): no build flag and no new instrumentation needed.
+   measure-gpu-prelude stays empty by design (the expansion kernels are folded into the preceding compute batch): R5's preparatory
+   step is inside C4's exact time and is not separable by any receipt today.
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS: a standing build, every diagnostic class absent);
+  the candidate's SHA256SUMS must be daefcba6... (the bound standing 3047); a split-replay class package (PO1R) is refused (selftest).
+STEPS (rstage-steps.sh; any stop = KIT_STOP, then END MODE):
+  validity (production switches = BASE_SWITCHES, Wom1TaStartTimestamps read back 0x1, the absent-list, parking, profile, IRQ start
+  gate) -> qgate (15 min) -> settle -> TOOL_SUITE 119 PASS / 0 FAIL -> POST-BOOT SETTLE v2 (host clock) -> perf gate: GM HD PERF
+  x2 traced (p1, p2), unsplit, the standing compile, no APPLE_AGX_* word: PERF_GATE (agx_perf_gate.py) PASS, DISPLAYED guard PASS,
+  RCPT_CHECK PASS 180/180 on p1 AND p2 against ref/exp3089-fix-receipts.json (sha256
+  e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042), BARGATE (lean_gate.py default: mode 1, word 0x60001560) on
+  p1 AND p2; PERF fps_frames reported, not judged -> rstage: RSTAGE_TA on p1 AND p2, then the table -> CLEAN end (resets, TDR 4101,
+  BUGCHECK, C:\CrashDumps unchanged).
+RSTAGE_TA (stop rule, rstage_read.py tacheck): in the PERF window (first present + 10 s .. + 70 s) >= 95 % of the render rows valid
+  (0 < TaStart <= TaEnd <= End, End - TaStart < 1 s) AND >= 95 % distinct TaStart values; else KIT_STOP "the geometry-stage start
+  stamp is not alive". Also printed: the share of rows whose Start lies between TaEnd and End (Start fresh).
+REGISTERED OUTPUT (rstage_read.py read; evidence/gate/rstage-table.txt; rs = p1 + p2 pooled):
+  Frames: jobs submitted between two presents cut into 8-job cycles C R C R C R C R; C0 = the heaviest compute job (majority phase
+  >= 95 % of cycles; the present cut starts two jobs after C0 in the EXP3100 logs); intervals that are not a whole number of cycles
+  are counted as other_shape (EXP3100 p1: 3125 cycles, 56 other, share 0.982); frame shape share and C0 phase share >= 0.95 and every
+  render position >= 95 % valid, else RSTAGE_TABLE INVALID (the steps stop).
+  Table R1 / R3 / R5 / R7 x {start_lat, kick_to_ta, geometry, ta_to_pixel, pixel, span, overlap}, ms per frame, means over the
+  valid cycles, firmware timebase:
+    start_lat   = TaStart(Rk) - End(Ck-1)            (start latency; negative = geometry started while the compute ran)
+    kick_to_ta  = TaStart(Rk) mapped to QPC - kick(Rk), kick = max(submit, previous job's mapped end)   (kick -> TaStart)
+    geometry    = TaEnd - TaStart                    (geometry stage)
+    ta_to_pixel = Start - TaEnd                      (only when Start is fresh: TaEnd <= Start <= End)
+    pixel       = End - Start (Start fresh) else End - TaEnd; pixel_kind says which (own / ta_end / mixed), per job. With a stale
+                  Start (the standing build's render rows in EXP3100: start_fresh 0) the column is End - TaEnd, an UPPER BOUND
+                  that includes any TaEnd -> pixel-start gap, and ta_to_pixel is empty.
+    span        = the KMD-bounded span (agx_gpu_frame_breakdown timeline)
+    overlap     = |[TaStart, TaEnd] n [Start(Ck-1), End(Ck-1)]|
+  RSTAGE_OVERLAP for R5 vs C4 and R7 vs C6: mean geometry start minus compute end, the share of cycles with a negative value, and the
+  geometry time inside the compute span (the reviewer's "R5 waits for C4" claim).
+INSTRUMENT COST (the instrument cost = frame delta rs vs off, ruling 4; architect 2026-12-05: no dedicated off boot): RSTAGE_COST =
+  median present interval of p1 + p2 minus that of the standing 3047's own traced PERF arms of its proof boot EXP3101 p1 / p2
+  (fps_frames 57.372 / 57.308, PERF gate worst 47.904; same package, same unsplit arm shape, no TA value; logs pinned by sha256
+  51db78abfd9c0ff87367ffbe5f6e03a122f5d67cf4c7c21d788b78cb75e2febf / c06fc62916bcaf6edf1a647ca126a0b3a70cd9247d018629984b6bbcb8ef90b0;
+  a mismatch stops the kit), plus this boot's PERF fps_frames against 57.372 / 57.308. LIMIT: a BETWEEN-BOOT comparison, not a
+  paired contrast: it carries the boot-to-boot level spread (median present interval, rstage_read.py: EXP3101 p1 / p2 18.814 /
+  18.795 ms, EXP3100 p1 / p2 18.787 / 18.929 ms: up to ~0.14 ms between arms of standing boots), so it bounds a large instrument
+  cost but cannot resolve one below that spread. Reported with
+  RSTAGE_FRAME_MS per arm. The arms stay UNSPLIT (no SPLIT_TAGS): the table needs the frame as the application submits it.
+  The reviewer reads the UMD logs himself as well (his benchmark window 14-84 s); the kit's tools/agx_gpu_frame_breakdown.py keeps
+  word pair 6-7 as ta_start (fixture test_ta_start_word_pair_is_kept).
+END MODE: ALWAYS ROLLBACK to STANDING 30.0.3047.0 with BASE_SWITCHES (+ the original TA value), RSTAGE_RESTORE proof, guard ACCEPT
+  on the base record; 3047 binds at the next boot of the standing profile. RSTAGE_VERDICT DONE when the steps ended 0 with
+  RSTAGE_STEPS_DONE, the table was read, RSTAGE_TA PASS on p1 and p2 and the restore proof passed; anything else FAIL.
+FINAL LINE: "RSTAGE_VERDICT DONE|FAIL gates=[steps_rc= steps= table= ta=] end=ROLLBACK ... ta_switch=..." in
+  evidence/rstage-verdict.txt (README).
+EXPECTED: every gate PASS; RSTAGE_TA PASS with ~100 % valid and distinct; R5 / R7 spans ~1.8 / ~0.48 ms (gap review 3.2), pixel
+  ~1.6 / ~0.3; RSTAGE_COST within the between-boot level spread against EXP3101 p1 / p2; RSTAGE_RESTORE
+  PASS (ABSENT).
+FAILURE CRITERIA: any gate FAIL or MISSING; RSTAGE_TA FAIL (the stamp not alive: hypothesis rejected for this build); a failed
+  restore; any reset / TDR / BUGCHECK / WER; image corruption.
+STOPS / RECOVERY: a gate failure stops the steps and the end mode rolls back to 3047 without the value (hash-verified; GPU-visible
+  recovery guest unchanged); an unreachable guest leaves recovery to the bench (end=NONE: the value stays on the switched devnode
+  until the recovery removes it).
+DISK: 2 traced GM UMD logs ~0.5 GB on the host before the lossless gzip; guest copies deleted after a hash match.
+BENCH TIME (EXP3100 as the measure): pre-boot + staging ~1.5 min, launch + Wi-Fi ~1.5 min, validity / qgate / settle / suite ~2 min
+  (qgate up to 15), post-boot settle 0-20 min (mostly overlapped), perf gate ~7 min, rstage read ~2 min, end read-back + rollback
+  ~2 min: ~17 min plus the settle wait.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-LDEF-a6d58b5c2-signed (the standing 3047), SHA256SUMS sha256 daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2.
+Run: CAND_DIR=<experiments>/AGX-LDEF-a6d58b5c2-signed bash rstage-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-rstage.
+
+BENCH ADDENDUM (EXP3112; supersedes the unrun EXP3111 plan, architect 2026-12-05 23:18Z):
+- Guest: the EXP3110-std standing guest, NOT rebooted since its boot 2026-12-05 18:25:26Z (LastBootUpTime read 23:18:01Z; run_uefi pid unchanged, HV log advancing). The EXP3110 bridge stopped with no network (LAUNCH_WIFI_3110_FAIL ssh-never-up 18:32:57Z); the network returned after the owner's action at the laptop (action not known to the bench); SSH up 23:17:30Z, "Realtek USB GbE Family Controller" Up, PnP OK. Standing 3047 unchanged (APPL0002 OK, drv 30.0.3047.0). Guest clock = host clock at 23:18:01Z.
+- Kit KIT-RSTAGE-a6d58b5c2 SHA256SUMS 9286ed2245c11a40b0866f357142de90cb1196cb8933af98700266bafa2720b1 (architect re-check 23:18:19Z bad 0); selftest on a hash-verified writable copy (result in the BEFORE header). Candidate = AGX-LDEF-a6d58b5c2-signed (30.0.3047.0), SHA256SUMS daefcba6. Run: CAND_DIR=<experiments>/AGX-LDEF-a6d58b5c2-signed rstage-boot.sh 3112 3110 EXP3110-std (chain3112, genchain v6, no bridge).
+- Pre-kit net gate (architect 2026-12-05): netgate.ps1 (read-only) at chain start and again right before the kit launch: SSH answers AND Ethernet (Realtek USB GbE) Up AND APPL0002 OK with drv 30.0.3047.0; any miss = HOLD, no kit, guest left running. Network loss mid-kit = STOP: the kit never runs recovery; guest left running, architect told; no bench reset without the owner.
+- Single variable: device value Wom1TaStartTimestamps=1 staged for this one boot on the standing devnode (recorded ABSENT before), proven ABSENT after rollback (RSTAGE_RESTORE PASS; a failed restore fails the boot).
+- Recovery line: if the guest is unreachable at the end and the kit prints "end=NONE ... Wom1TaStartTimestamps=1 stays on the switched devnode", the value is removed and proven ABSENT as part of the bench recovery before any other kit.
+- After the kit (live guest, not during the kit): the read-only Wi-Fi discriminator (driver escan BSS count receipt, netsh networks count, scanned channel list / country; counts and channel numbers only; no joins).
+- Launcher launch-kbd3112.sh sha256 5831cddc9042d247 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f35d62f66.
