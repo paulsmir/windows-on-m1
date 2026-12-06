@@ -1256,14 +1256,33 @@ agx_win32_layer_licm_enabled(void)
 }
 
 '''
-FUNCTION = DIAG_CUT + ORDER_DECL + LAYER_DECL + '''static unsigned
+# Compile reuse, test build only (AGX_WIN32_COMPILE_TEST, never defined by the
+# driver build): every backend compile of one function is counted with its
+# target word; a target compiled twice for the same function is a duplicate.
+# The CALL site prints and resets the counts per function.
+COMPILE_TEST = r'''#ifdef AGX_WIN32_COMPILE_TEST
+static unsigned agx_win32_compile_count, agx_win32_compile_dups, agx_win32_compile_reuses;
+static unsigned agx_win32_compile_targets[64];
+static int agx_win32_compile_quiet;
+#endif
+'''
+FUNCTION = DIAG_CUT + ORDER_DECL + LAYER_DECL + COMPILE_TEST + '''static unsigned
 agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_key *key,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out,
                          unsigned windows_latency_target,
                          unsigned *windows_latency_blocks)
-{'''
+{
+#ifdef AGX_WIN32_COMPILE_TEST
+   if (!agx_win32_compile_quiet) {
+      for (unsigned i = 0; i < MIN2(agx_win32_compile_count, 64u); ++i)
+         agx_win32_compile_dups += agx_win32_compile_targets[i] == windows_latency_target;
+      if (agx_win32_compile_count < 64u)
+         agx_win32_compile_targets[agx_win32_compile_count] = windows_latency_target;
+      ++agx_win32_compile_count;
+   }
+#endif'''
 CTX_ANCHOR = '''   ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
 '''
 CTX = '''   ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
@@ -1714,7 +1733,12 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
 CALL_ANCHOR = '''      unsigned offset =
          agx_compile_function_nir(nir, impl, key, &binary, &out->info);'''
 CALL = '''      unsigned offset =
-         agx_win32_compile_function(nir, impl, key, &binary, &out->info);'''
+         agx_win32_compile_function(nir, impl, key, &binary, &out->info);
+#ifdef AGX_WIN32_COMPILE_TEST
+      fprintf(stderr, "AGX_WIN32_COMPILES %u dups %u reuses %u\\n", agx_win32_compile_count,
+              agx_win32_compile_dups, agx_win32_compile_reuses);
+      agx_win32_compile_count = agx_win32_compile_dups = agx_win32_compile_reuses = 0;
+#endif'''
 
 
 # K2: the pinned vectorizer already handles shared aliasing and barriers, and
