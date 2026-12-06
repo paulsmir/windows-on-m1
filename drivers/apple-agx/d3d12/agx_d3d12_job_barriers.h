@@ -1529,29 +1529,39 @@ static inline unsigned AgxD3d12JobArgsOverlap(const AGX_D3D12_JOB_BARRIERS *j) {
   return AGX_D3D12_JOB_ARGS_DISJOINT;
 }
 /* B-E (option B, mesa/winsys/agx_win32_expand_before_gate.h; APPLE_AGX_D3D12_EXPAND_BEFORE=1): may the GPU stream expansion of
- * the counted draw now being replayed run in its own compute batch before the last compute batch (Wb), which PF1 would fold it
- * into? Per draw, before its draw_vbo: the draw's own expansion inputs in RangeDraw (indirect arguments, count, index buffer)
- * against everything the last compute batch may write (RangeLastCompute entries with the write bit). The expansion's other
- * inputs and outputs are driver-owned (params / USC-template copy in E's pool, stream and USC scratch, feedback words) and appear
- * in no application range; the query BO is decided by the Gallium layer (active statistics queries refuse there).
- * Returns the gate's refusal (AGX_WIN32_EB_*): 0 hoist, 1 the last compute batch may write an input of the expansion, 4 a set is
- * unplaceable or the barriers are unknown (fail-closed). Codes 2 / 3 belong to the driver-owned sets and cannot occur here. */
+ * the counted draw now being replayed run in its own compute batch before the OPEN compute batch (Wb), which PF1 would fold it
+ * into? Per draw, before its draw_vbo (Wb is still open then: RangeCompute and its descriptor-table accesses Cross.Compute; the
+ * submitted RangeLastCompute is older work that is already ordered before E either way). The draw's own expansion inputs in
+ * RangeDraw (indirect arguments, count, index buffer) against everything Wb may write. The expansion's other inputs and outputs
+ * are driver-owned (params / USC-template copy in E's pool, stream and USC scratch, feedback words) and appear in no application
+ * range; the query BO is decided by the Gallium layer (active statistics queries refuse there).
+ * Returns the gate's refusal (AGX_WIN32_EB_*): 0 hoist, 1 Wb may write an input of the expansion, 4 unproven (fail-closed):
+ * barriers unknown, a set overflowed or holds an unplaced access, driver work in Wb (ComputeForeign), a descriptor table Wb
+ * reached without placement (TableCompute / the active dispatch's TableDispatch), no open compute work, or no argument range.
+ * Codes 2 / 3 belong to the driver-owned sets and cannot occur here. */
 #define AGX_D3D12_JOB_EB_HOIST 0u
 #define AGX_D3D12_JOB_EB_WB_WRITES_INPUT 1u
 #define AGX_D3D12_JOB_EB_UNPROVEN 4u
+static inline unsigned AgxD3d12JobExpandBeforeHit(const AGX_D3D12_JOB_RANGE *x, const AGX_D3D12_JOB_RANGE_SET *c) {
+  unsigned b;
+  for (b = 0; b < c->Count; ++b) {
+    const AGX_D3D12_JOB_RANGE *y = &c->R[b];
+    if (y->Heap == x->Heap && x->Lo < y->Hi && y->Lo < x->Hi && (y->Uav & 1u)) return 1u;
+  }
+  return 0u;
+}
 static inline unsigned AgxD3d12JobExpandBeforeRefusal(const AGX_D3D12_JOB_BARRIERS *j) {
-  const AGX_D3D12_JOB_RANGE_SET *c = &j->RangeLastCompute, *d = &j->RangeDraw;
+  const AGX_D3D12_JOB_RANGE_SET *c = &j->RangeCompute, *t = &j->Cross.Compute, *d = &j->RangeDraw;
   const unsigned inputs = AGX_D3D12_JOB_SRC_IND_ARGS | AGX_D3D12_JOB_SRC_IND_CNT | AGX_D3D12_JOB_SRC_IB;
-  unsigned a, b, any = 0u;
-  if (j->Unknown || c->Overflow || d->Overflow) return AGX_D3D12_JOB_EB_UNPROVEN;
+  unsigned a, any = 0u;
+  if (j->Unknown || c->Overflow || t->Overflow || d->Overflow || j->ComputeForeign || j->Cross.TableCompute ||
+      j->Cross.TableDispatch || !j->DispatchesSince)
+    return AGX_D3D12_JOB_EB_UNPROVEN;
   for (a = 0; a < d->Count; ++a) {
     const AGX_D3D12_JOB_RANGE *x = &d->R[a];
     if (!(x->Uav & inputs)) continue;
     any = 1u;
-    for (b = 0; b < c->Count; ++b) {
-      const AGX_D3D12_JOB_RANGE *y = &c->R[b];
-      if (y->Heap == x->Heap && x->Lo < y->Hi && y->Lo < x->Hi && (y->Uav & 1u)) return AGX_D3D12_JOB_EB_WB_WRITES_INPUT;
-    }
+    if (AgxD3d12JobExpandBeforeHit(x, c) || AgxD3d12JobExpandBeforeHit(x, t)) return AGX_D3D12_JOB_EB_WB_WRITES_INPUT;
   }
   /* a counted draw always records its argument range; none recorded = not placed */
   return any ? AGX_D3D12_JOB_EB_HOIST : AGX_D3D12_JOB_EB_UNPROVEN;
