@@ -14,10 +14,12 @@ job with no bound successor, set the worker's poll event once for that head (Adm
      is the running job, the worker is idle (the 0 -> 1 path is unchanged), or the switch is off);
   M  a poll-schedule model of the worker: with the wake every successor that arrives at least bind time before its
      predecessor's end is bound while the predecessor runs; without it a 0.70 ms predecessor loses most of them (the
-     EXP3112 shape); the firmware depth stays one (no kick before completion in the model); at most one wake per pending
+     EXP3112 shape); the model has no kick: the depth-two kick decision is outside the wake (standing runs it ON via
+     Depth2General; see test_render_job_arrival_kick_separation); at most one wake per pending
      successor, and a policy without the once-latch is caught (planted false check);
   W  the KMD wiring: the decision is called at the arrival site, the poll sleep consumes an arrival flag after
-     KeClearEvent (no lost wake), the switch is read as default on, and Wom1JobDepth2Kick stays default off.
+     KeClearEvent (no lost wake), the switch is read as default on, and the explicit Wom1JobDepth2Kick switch read is
+     unchanged (Depth2General still forces the kick on in standing; correction 2026-12-06).
 """
 from pathlib import Path
 import os
@@ -76,7 +78,7 @@ static int table(void) {
  * poll at D). STEP: the standing path is the IRQ wait (Wom1IrqCompletion armed): AdmissionJobPollPlan spins on a short job
  * whose learned slack (the largest of the last 8 lateness samples) leaves no sleep, and a spin becomes a bounded wait of
  * ADMISSION_IRQ_SPIN_WAIT_US = 500; without a large slack it sleeps at most the rc90 cap, 250. The successor is kicked only
- * after the predecessor's completion (depth one). policy: 0 no arrival wake (today), 1 the decision, 2 planted false: wake
+ * after the predecessor's completion in this model (the model has no kick path; the real kick needs a prebind first). policy: 0 no arrival wake (today), 1 the decision, 2 planted false: wake
  * on every arrival call, no latch. */
 #define BIND 170ull
 typedef struct { unsigned wakes, kicks_before_end, bound_before_end; } outcome;
@@ -126,7 +128,7 @@ static int model(void) {
     CHECK(o1.bound_before_end == 1u);                            /* arrival + bind < 700: always bound with the wake */
     CHECK(o0.wakes == 0u && o1.wakes == 1u && o3.wakes == 1u);   /* at most one wake per pending successor */
     CHECK(op.wakes > 1u);                                        /* planted false check: the no-latch policy is caught */
-    CHECK(o0.kicks_before_end == 0u && o1.kicks_before_end == 0u);   /* depth one: no kick before completion */
+    CHECK(o0.kicks_before_end == 0u && o1.kicks_before_end == 0u);   /* the model has no kick path */
   }
   CHECK(fixed == n);
   /* the standing IRQ-wait path without the wake: bound in time only when the 500 us wait ends early enough
