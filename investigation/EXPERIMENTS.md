@@ -98913,3 +98913,72 @@ EXP3123 HARDWARE ACTUAL 2026-12-06T12:05Z (KIT-ARW-4cbebfb7b, candidate AGX-ARW2
 - End: "ARW_RESTORE PASS Wom1ArrivalWakeLive=ABSENT (before the kit: ABSENT)", "ARW_RESTORE PASS Wom1JobArrivalWake=ABSENT (before the kit: ABSENT)", "ARW_RESTORE PASS Wom1TaStartTimestamps=ABSENT (before the kit: ABSENT)", "ARW_RESTORE PASS Wom1JobDiagnostics=ABSENT (before the kit: ABSENT)"; rollback to 3047; "GATE_BOOT_3123_DONE rc=0". Guest left running.
 - Host load: settle window sent until 10:56:17Z (boot 10:43:17Z). HOSTSUITES_SAMPLES 312 nonnone=39, all 10:41:01-10:54:56Z (the late-STOP calls and the bench's REROLL2 prep inside the window). armhost: all 15 runs foreign=0 (max load 3.07-6.82; the higher values p1 / warm / a1 carry no foreign sample). postchain: "LEFTCHECK_HOST n=0", "LEFTCHECK_GUEST n=0".
 - Verdict: DONE, registered outcome KEEP for 3058 (Wom1JobArrivalWake mechanism; promote path is the architect's ruling). Next: KIT-ARWD (EXP3124), then KIT-REROLL2.
+
+EXP3124 HARDWARE BEFORE 2026-12-06T12:12:05Z:
+KIT-ARWD-4cbebfb7b BEFORE (from KIT-R7RC2-a6d58b5c2; architect orders 2026-12-06: KIT-ARW split, this kit carries M1 only; registered
+before any run). ONE diagnostic boot of candidate 30.0.3058.0 = AGX-ARW2-4cbebfb7b-signed (gpu/r7-arrival-wake
+4cbebfb7b0b3785066d32f5f4753990b4b56201c; standing class, NO diagnostic class; SHA256SUMS sha256
+8c9d6ced7c903db82c96f528e223835f49e2f9dac81bd9b0f4f78f4e794173ac) staged over STANDING 30.0.3047.0 with BASE_SWITCHES +
+Wom1JobDiagnostics=1 + Wom1ArrivalWakeLive=1. Runs right after KIT-ARW's rollback. Rolled back to 3047 at the end with the three kit
+names proven restored. No timed arm. CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable, Wom1JobArrivalWake absent (on) against Wom1JobArrivalWake=0 (ks), flipped in-boot by the KMD's re-read
+(Wom1ArrivalWakeLive=1). Constant: the package, Wom1JobDiagnostics=1 (the job-timing ring Wom1JobTiming971 the reading needs; read once at
+runtime start), Wom1ArrivalWakeLive=1, every other switch at the package default.
+
+HYPOTHESIS (H-ARW mechanism, labelled): with the wake on, the worker takes R7 while C6 runs and kicks it well before C6's completion is
+noted; with the kill switch, R7 is taken only when the worker's wait on C6 ends (EXP3120: kicked p50 -12 us before C6 Complete).
+
+WHY THIS HYPOTHESIS:
+1. EXP3120 (KIT-R7RC2; offline re-read, UNREGISTERED timing reading): R7 kicked p10 / p50 / p90 -45 / -12 / -8 us before the worker
+   notes C6's Complete (f2 -199 / -13 / -7); pickup (Worker - Submit) 525 / 642 / 709 us; R5 kicked -1930 / -587 / -14 us.
+2. Source (R, 4cbebfb7b): the arrival hook wakes a polling worker once for an unbound head that is the scheduler's next fence; the
+   kick path is unchanged and needs a prebind first (test_render_job_arrival_kick_separation).
+3. KIT-ARW (timed, same package) measures M2 / M3 and the frame; M1 is the KMD-side cause that separates "the kick did not move" from
+   "the kick moved and the firmware still starts R7 late".
+
+M1 (registered in KIT-ARW's BEFORE, read here; arw_read.py m1, identification as r7rc_reread.py: compute = FirmwareStamps & 0x4,
+consecutive fences, process per run, C0 = the longest compute within 7 jobs, window C R C R C R C R):
+  lead7 = BackendAfter(R7) - Complete(C6) (ring QPC phases, 24 MHz). on run: p50 < -200 us -> IN. ks run: p50 in [-60, 0] us -> IN.
+  INVALID with fewer than 300 cycles, dropped > 20 %, or a malformed share > 10 %. Also printed: lead5 (C4 -> R5).
+  The M1 words (on, ks) go to KIT-ARW's outcome table. An INVALID run, a failed armcheck or no run means M1 = NOT_MEASURED.
+
+STEPS: validity (BASE_SWITCHES; Wom1JobDiagnostics and Wom1ArrivalWakeLive read back 0x1; Wom1JobArrivalWake absent; the
+  production-defaults list absent) -> qgate -> settle (GP1 check; GP1c NOT_APPLICABLE, report-only: the GP1c receipts are exported
+  only in the !JobDiagnostics block) -> suite 119 / 0 (else stop) -> POST-BOOT SETTLE v2 -> the ring exported (Wom1JobTiming971
+  present, else stop) -> ARWD:
+  - fon: the switch deleted and read back absent, wait ARWD_FLIP_S = 5 s (re-read at most once a second, at a worker-idle boundary),
+    the ring sampler (jt-sampler.ps1, PID in JTP), GM FULL untimed, the sampler waited, armcheck on Wom1ArrivalWake (on: wakes rise,
+    consumed / wakes >= 0.9, wakes per frame <= 9 against JT_S x 50 frames, a loose bound for an untraced FULL run), arw_read.py m1 on.
+  - fks: Wom1JobArrivalWake=0 written and read back 0x0, wait, sampler, GM FULL, armcheck (ks: wakes flat; the receipt is exported
+    only while on), arw_read.py m1 ks.
+  - the switch deleted at the end (the restore proof decides).
+  Order fon then fks: M1 reads the sign and size of R7's kick lead (16x margin), not a time, so order drift cannot reach -200 us.
+END MODE / ROLLBACK (always): the switched devnode removed; STANDING 3047 restaged with BASE_RESTORE (BASE_SWITCHES + the original values
+  if present); Wom1JobDiagnostics, Wom1ArrivalWakeLive and Wom1JobArrivalWake each read back and proven equal to their values before the
+  kit (ARWD_RESTORE PASS); a failed proof fails the boot. Guard ACCEPT on the base record.
+INHERITED STOPS (from KIT-R7RC2, run clean as EXP3120), each with why it holds under this kit's device values:
+  - Boot hash / pin / SHA256SUMS / diag-absent (no --expect) / drift2_cand / ledger gates: host-side.
+  - Staging read-back: BASE_SWITCHES + the two kit values grep -x checked; a staged Wom1JobArrivalWake=0 stops.
+  - Validity: switch read-backs and the production-defaults list (Wom1TaStartTimestamps absent here: this kit does not need TA stamps),
+    IRQ start gate, parking / profile / probe hashes. None depends on the arrival values.
+  - Settle GP1 check holds. GP1c is NOT_APPLICABLE under Wom1JobDiagnostics=1, report-only, as in KIT-R7RC2 (fixture pinned there).
+  - Suite 119 / 0 with the lever on: correctness before any GM run.
+  - Ring exported: the reading's instrument, as in KIT-R7RC2.
+  - Per-run GM guard (resets, TDR, BUGCHECK, device removed, GM error / end state), clean end.
+  - New: the switch read-back per run, the Wom1ArrivalWake armcheck, the ARWD_RESTORE proofs.
+BACKGROUND PROCESSES: the ring sampler is the only kit-started background job. It starts with its PID in JTP, is waited by exact PID
+  after the run, and the one EXIT trap kills exactly JTP if it is still set on any end path (stop, error, normal end). The selftest has
+  a dry stop-path case.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed restore.
+PROFILE / PACKAGE / Run: the standing profile as KIT-R7RC2. Run: CAND_DIR=<experiments>/AGX-ARW2-4cbebfb7b-signed bash r7rc-boot.sh <N>
+  <prevN> <prevDir> <before-file>; evidence EXP<N>-arwd; the line "ARWD_KIT DONE|FAIL gates=[... m1=on/ks]" in evidence/r7rc-verdict.txt;
+  per run evidence/gate/arwd-m1-fon.txt / arwd-m1-fks.txt.
+
+BENCH ADDENDUM (EXP3124):
+- Kit KIT-ARWD-4cbebfb7b SHA256SUMS 9fb92d0a914adcd5541993b5249aca47d90d321a9960569802b04b722437456a (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-ARW2-4cbebfb7b-signed, SHA256SUMS 8c9d6ced7c903db82c96f528e223835f49e2f9dac81bd9b0f4f78f4e794173ac. Run: CAND_DIR=<experiments>/AGX-ARW2-4cbebfb7b-signed r7rc-boot.sh 3124 3123 EXP3123-arw (chain3124, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3123-arw guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Device values for this boot: Wom1JobDiagnostics=1 and Wom1ArrivalWakeLive=1 on the candidate devnode; the two untimed GM FULL runs on-D / ks-D are flipped by Wom1JobArrivalWake (read back, armcheck). ARWD_RESTORE must prove every name restored (a failed restore fails the boot); if the guest is unreachable at the end, the values are removed and proven ABSENT as part of the bench recovery before any other kit. GP1c is report-only under Wom1JobDiagnostics=1 (as in R7RC2); Wom1GpuPerf present stays the instrument stop.
+- The ring sampler is stopped by exact PID in the kit's EXIT trap (host side only); the bench runs the guest-side leftcheck at the chain end (EXP3114 lesson). Both jt-sampler files and the kmd-receipts post dumps are kept with a sha256 list (as EXP3120).
+- Launcher launch-kbd3124.sh sha256 aa28ebb3d5bccc13 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e8e071e33.
