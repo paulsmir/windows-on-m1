@@ -99498,3 +99498,98 @@ EXP3128 HARDWARE ACTUAL 2026-12-06T16:35Z (KIT-PRM-ed5bf33f5 SLOT 3 = candidate 
 - Bench finding at the chain end: the periodic guest-key ssh came from seven orphaned wifi-watch.sh watchers of past guest sessions (EXP3064, EXP3066, EXP3076, EXP3086, EXP3093, EXP3100, EXP3105; up to 3 days 10 h old), each running "echo up" over ssh to the guest every 30 s; the leftover check excluded wifi-watch by name and missed them. Stopped by exact PID at 16:26-16:27Z (42 processes, KILL: their TERM trap waits behind tail -F), only the EXP3128 watcher remains; evidence/orphan-wifiwatch.txt. leftcheck.sh v2 now flags any top-level wifi-watch whose EXP dir is not the live run_uefi's. This guest-side polling was present in every chain since about 2026-12-03, equally in all PRM slots so far.
 - postchain: "LEFTCHECK_HOST n=0", "LEFTCHECK_GUEST n=0", "GUEST_C_FREE_MB 14111 OK", "DISKGATE2 PASS inside_free_mib=38984 ssd_free_mib=9400"; "DISK_FLAG none". armhost stays on v7 for this series.
 - Verdict: slot 3 PASS. Next: slot 4 (EXP3129, 3047).
+
+EXP3129 HARDWARE BEFORE 2026-12-06T16:36:43Z:
+KIT-PRM-ed5bf33f5 BEFORE (2026-12-06; scripts from KIT-LDEF-a6d58b5c2 (promotion boot);
+BASE.env from KIT-ARW-4cbebfb7b; architect order 2026-12-06 after EXP3123 KIT-ARW KEEP): PROMOTION of the arrival wake, FOUR boots ABBA. Candidate 30.0.3061.0 =
+AGX-PRM-ed5bf33f5-signed (gpu/arrival-promote-std ed5bf33f5680b0b49b13bb29d240072d450a1269, base a6d58b5c222539a1d0e3a8203aab969df2711066
+= STANDING 30.0.3047.0 source; standing class, NO diagnostic class; SHA256SUMS sha256
+66aef449e4fc63f323f41308282b119fdaf0b4d46c55c2c68e944592222adabd, 9 entries) against STANDING 30.0.3047.0 (BASE-3047-bench, its
+package = AGX-LDEF-a6d58b5c2-signed, SHA256SUMS daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2) on the standing pair. CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable against 3047, the KMD's arrival wake (default on, REG_DWORD Wom1JobArrivalWake=0 kills it), with the KIT-ARW
+measurement plumbing compiled out. Source diff a6d58b5c2..ed5bf33f5 (git diff --stat, 2026-12-06T12:17Z): 12 files, +861/-1:
+render_admission.h +5, render_job_ahead.h +56, backend_platform_windows.c +231, gpuva_g3_windows.c +3, render_job_ahead.c +45,
+tests/g4_submit_virtual_replay.c +4, tests/test_agx_diag_absent.py +14/-1, tests/test_arrival_measure_class.py +74,
+tests/test_render_job_arrival_kick_separation.py +100, tests/test_render_job_arrival_reread.py +108,
+tests/test_render_job_arrival_wake.py +219, tools/agx_diag_absent.py +3. No UMD, mesa or shader file (selftest pin re-runs the stat).
+LINK TO THE MEASURED KMD (EXP3123 ran 3058 = 4cbebfb7b on 1cdb603c8; render-admission is untouched between a6d58b5c2 and 1cdb603c8):
+  $ diff <(git diff 1cdb603c8 efd9a6159 -- drivers tools | grep '^[+-]' | grep -v '^+++\|^---') \
+         <(git diff a6d58b5c2 ed5bf33f5 -- drivers tools | grep '^[+-]' | grep -v '^+++\|^---') && echo KMD_DELTA_IDENTICAL
+  KMD_DELTA_IDENTICAL
+  (efd9a6159 = the same measurement gate on 1cdb603c8; so 3061's KMD = EXP3123's measured KMD minus the export and the re-read.)
+BINARY IDENTITY OF THE UMD SIDE (pesect.py host copy pesect_host.py, two path separators changed; 3047 vs 3061):
+  AppleAgxRenderAdmissionUmd32.dll / UmdArm64 / UmdX64 / AppleAgxOpenGL32.dll: .text SAME, .data / .reloc / .tls / .pdata SAME; only
+  .rdata (debug directory) and .rsrc (version) differ. AppleAgxRenderAdmission.sys: code differs (the wake). The x86 UMD is rebuilt by
+  the unchanged 3047 recipe as X86B632 (Umd32 ce588ab4d40fcb9577b1b849b03b2ff321dceba1c64e8a3dc8abdf71bd8130d0; 3047's X86B617 Umd32
+  b7f3b64a46ea46fd715271046e4540c251699127ad5bdb0be248c68751a6806f), identical UMD source (accepted by the architect: no hand-swapped
+  binary).
+
+HYPOTHESIS (H-PROMOTE, labelled): the diagnostic-free 3061 is safe and not worse than 3047: every standing gate passes in both candidate
+boots and its frame is not slower than 3047's. The effect itself was proven in-boot and paired by EXP3123 (ARW_FRAME mean d -0.2995 ms,
+d_i -0.3885 / -0.2947 / -0.2043 / -0.3105, M2 on 0.0503 / ks 0.2779 IN / IN, perf gate +2.97 %, suite 119 / 0); this kit does NOT
+re-prove it across boots.
+WHY THIS HYPOTHESIS:
+1. EXP3123 KIT-ARW KEEP (above), on the same KMD apart from the compiled-out plumbing (KMD_DELTA_IDENTICAL).
+2. 3061 package checks: agx_diag_absent DIAG_CHECK PASS (arw-measure 0/2; positive control 3058 DIAG_PRESENT 2/2), DriverVer
+   30.0.3061.0, STACK_FRAMES PASS x4, assert_paths 0; full rawar suite 13:08:00Z GATE NEW==KF7 OK (CHANGES ARWPROMOTE).
+3. The ks carry-over seen in KIT-ARW is receipt export lag plus the re-read gap (accepted; EXP3123 LASTFENCE NOTE); neither exists in
+   3061 (export and re-read compiled out).
+
+RULE REVISED BY THE ARCHITECT BEFORE SEALING (2026-12-06). The first registered frame rule (run-level d_i, KEEP mean <= -0.08 ms AND
+all four d_i < 0) was withdrawn; reason: Monte Carlo with the cross-boot SD measured from 11 recorded boots (sb 0.116 ms, sr 0.030 ms,
+perf-gate GM HD runs EXP3100..EXP3122) gave false KEEP 16.1 % at 4 boots (7.6 % at 6, 3.6 % at 8): two runs of one boot share its
+boot effect. The kit now asks the non-inferiority question; the frame threshold +0.10 ms was tightened to +0.05 ms (architect's
+allowance) because at sb 0.15 the +0.10 clause gave P(PROMOTE | true +0.36 ms) 4.3 %.
+
+BOOT ORDER (registered; the kit refuses any other): boot 1 = 3047 (base, BASE_SWITCHES only), boot 2 = 3061, boot 3 = 3061, boot 4 = 3047.
+  Pairs: P1 = (boot 1, boot 2), P2 = (boot 4, boot 3). Each boot: two GM HD PERF runs (r1, r2) after the gates below.
+JUDGED QUANTITY: d_p = mean(cand r1, r2) - mean(3047 r1, r2) in ms per frame (1000 / fps_frames), per pair; D = mean(d_P1, d_P2).
+PROMOTION RULE (registered 2026-12-06):
+  PROMOTE when ALL hold: perf gate non-inferior 2 % (agx_perf_gate.py --gm PASS) in BOTH candidate boots; suite 119 / 0 in EVERY boot;
+    DISPLAYED PASS in every boot; armguards clean in every boot; validity in every candidate boot (Wom1JobArrivalWake and
+    Wom1ArrivalWakeLive ABSENT on read-back; no '^Wom1ArrivalWake ' receipt line in the post-run KMD receipts; agx_diag_absent PASS on
+    the staged package); C: free >= 5120 MB at every boot start; AND D <= +0.05 ms.
+  REJECT on any correctness / validity stop, a perf gate FAIL, or D > +0.05 ms. No extension clause.
+  ERROR RATES of the frame clause (Gaussian; Monte Carlo confirmation printed by the selftest): SD(D) = sqrt(2 sb^2 + sr^2) / sqrt(2);
+    sb 0.10: P(PROMOTE | +0.36) 0.12 %, P(REJECT | -0.30) 0.03 %; sb 0.116: 0.43 % / 0.15 %; sb 0.15: 2.0 % / 1.0 %.
+  REPORTED, NOT JUDGED: d_P1, d_P2 and the four run-level d (pair x run index); per-boot GM scores and fps_frames; the 3047 boots' own
+    spread (|mean boot 1 - mean boot 4|, an sb estimate for the record); the statement "cross-boot SD is about 0.10-0.12 ms from the
+    record, so the effect size from this kit is weaker evidence than EXP3123".
+PRE-BOOT GATE (each boot): SHA256SUMS pin of the boot's package (candidate 66aef449... / base daefcba6...); agx_diag_absent with NO
+  --expect on the staged package; drift2_cand (SourceCommit ed5bf33f5... / a6d58b5c2..., DriverVer 30.0.3061.0 / 30.0.3047.0); the boot
+  number -> package table; Wom1JobArrivalWake and Wom1ArrivalWakeLive values read before staging (ABSENT expected; recorded).
+START STOPS (each boot): guest C: free >= 5120 MB (the bench prunes below 5 GiB first; a lower read stops the kit before staging,
+  EXP3124 lesson: base-restage failed at 3971 MB); battery >= 40 %; TH1 temperature; chain-end leftover check of the previous kit.
+STEPS (each boot): validity (BASE_SWITCHES; production-defaults list absent; IRQ start gate) -> qgate -> settle (GP1 / GP1c) -> suite
+  119 / 0 -> post-boot settle v2 -> PERF_GATE GM HD PERF x2 (r1, r2; agx_perf_gate.py --gm) -> DISPLAYED (agx_displayed_frames.py on
+  r1 / r2) -> post-run KMD receipts (validity: no Wom1ArrivalWake line on candidate boots) -> CLEAN.
+END MODE (each boot): candidate boots: candidate removed, 3047 restaged with BASE_SWITCHES, guard ACCEPT on the base record; base
+  boots: nothing staged. After boot 4: prm_read.py verdict over the four evidence dirs -> evidence/prm-verdict.txt
+  "PRM_VERDICT PROMOTE|REJECT D=... d=[..] gates=[...]". The STANDING switch (3047 -> 3061) is a separate bench step after PROMOTE.
+INHERITED STOPS (accepted by the architect as listed): boot hash / pin / diag-absent / drift2 / ledger (host-side identity of what
+  boots); staging read-back (the kit swaps packages each boot); validity BASE_SWITCHES / production defaults (standing values only);
+  quiet gate / settle v2 (environment); GP1 / GP1c (perf sampler sanity); suite 119 / 0 (correctness under each package); armguard
+  (reset / TDR / BUGCHECK / device removed / GM end state: the wake changes prebind timing); Defender change (INVALID, repeat once);
+  TH1 temperature and battery >= 40 % (thermal / power confounders); chain-end leftover check (one kit per bench). New: C: free >= 5120 MB.
+BACKGROUND PROCESSES: samplers started with recorded PIDs, stopped by exact PID in one EXIT trap on every end path; selftest dry stop
+  case asserts no kit process remains.
+SELFTEST (registered): bash 3.2 rule (no case inside a command substitution, no array-reading builtins, no case-changing expansions,
+  no associative arrays, no append-both / pipe-both); stubs use cat > file, never cp, and every dry run reads READ-ONLY fixture
+  copies; a REAL dry run through every timed-section command line under /bin/bash (prm_read.py on real EXP3100 / EXP3123 perf-gate
+  files as stand-in boots); the boot-order table refuses any other order; the receipt-line validity check catches a planted
+  'Wom1ArrivalWake ' line; the C: free stop fires on a 3971 MB fixture; the Monte Carlo of the frame clause at sb 0.10 / 0.116 / 0.15;
+  foreign names; import closure.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed read-back or restore; perf gate FAIL; D > +0.05 ms.
+PROFILE / PACKAGE / Run: filled at the seal (standing pair as KIT-LDEF: m1n1-idle-l1prod.macho 23e826a5... + Mu MUCPCWIFISMCIRQ01
+  170a91b4...).
+WHAT IS STILL UNKNOWN: same-package cross-boot SD (the 3047 boots' spread here is its first direct estimate); whether the wake's gain
+  is the same on every boot (EXP3123 was one boot).
+
+BENCH ADDENDUM (EXP3129):
+- Kit KIT-PRM-ed5bf33f5 SHA256SUMS cb10bf10c48a68127968796c25641f92336ec81e9ddd4afd4f2e885dd8cdb11c (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy SELFTEST_PASS 14:24:27Z (EXP3126 prep; kit unchanged since). Candidate AGX-PRM-ed5bf33f5-signed, SHA256SUMS 66aef449e4fc63f323f41308282b119fdaf0b4d46c55c2c68e944592222adabd. Run: CAND_DIR=<experiments>/AGX-PRM-ed5bf33f5-signed promo-boot.sh 3129 3128 EXP3128-prm (chain3129, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3128-prm guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- ABBA series: this boot is SLOT 4 = base 3047 (nothing staged; PREV_SLOTS='1 2 3'; slots 1-3 PRM_BOOT PASS: EXP3126 3047, EXP3127 3061, EXP3128 3061). After this boot: python3 prm_read.py verdict EXP3126-prm/evidence EXP3127-prm/evidence EXP3128-prm/evidence EXP3129-prm/evidence -> EXP3129-prm/evidence/prm-verdict.txt, sent verbatim; no STANDING switch without the architect's confirmation.
+- Load validity read (architect, registered before slot 3): per timed GM run the clangtrace xcodebuild sample count (xcload.py); slot 3 p1 13 / p2 13 samples; if slot 4's runs show none while slot 3's show some (or the reverse), pair 2 is INVALID-BY-LOAD and is repeated once. clangtrace runs beside the chain. Orphan wifi-watch watchers of past guest sessions were stopped at 16:26Z (EXP3128 NOTE); this boot runs with only its own watcher.
+- Launcher launch-kbd3129.sh sha256 0e7116774bd86fd6 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8dc957bc9.
