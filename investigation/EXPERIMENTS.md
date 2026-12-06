@@ -98690,3 +98690,217 @@ EXP3122 HARDWARE ACTUAL 2026-12-06T10:25Z (KIT-REROLL-718c232d8, candidate AGX-R
 - Verdict: FAIL by kit defect (no REROLL reading; the candidate's gates up to off1 passed). Queue: KIT-ARW not released (folder renamed KIT-ARW-4cbebfb7b-REJECTED-20261206T094610Z by its line); bench holds on the standing guest, no idle boots.
 
 EXP3123 NOTE 2026-12-06T10:46Z (host activity as reported by the architect, not measured by the bench): the GPU STOP (10:36Z) reached the shader / options-A/B line late (queued message). Its own account: 10:36Z-~10:43Z light host shell calls - bash -n checks, text greps, a small render test in a temp dir, and ssh / scp from the builder (about 131 MB written to the pwdev volume at ~10:38Z); no compile, suite or selftest; stopped ~10:43Z. Overlaps the pre-kit phase and the kit launch (10:41:04Z), no timed arm. The arm-time check at 10:37:32Z saw no foreign host suite. Per-arm host samples follow in the ACTUAL (armhost.py).
+
+EXP3123 HARDWARE BEFORE 2026-12-06T10:42:55Z:
+KIT-ARW-4cbebfb7b BEFORE (from KIT-ONEL-9b50d73be; architect orders 2026-12-06, option B; registered before any run): ONE boot, arrival wake measured as a
+switch in-boot. Candidate 30.0.3058.0 = AGX-ARW2-4cbebfb7b-signed (gpu/r7-arrival-wake 4cbebfb7b0b3785066d32f5f4753990b4b56201c =
+1cdb603c8 + the arrival-wake lever e88a5f8b1 + the in-boot re-read and kick-separation guard 4cbebfb7b; X86B629; standing class, NO
+diagnostic class; SHA256SUMS sha256 8c9d6ced7c903db82c96f528e223835f49e2f9dac81bd9b0f4f78f4e794173ac, 9 entries; sys
+068f7149b96e80a525f57e09af44cffe9532c86c264a260ed45522977e83ff89; builder: ARW2_FINAL_PACKAGE_PASS, STACK_FRAMES PASS x4 (largest
+14744 / 16384), "Package versions coherent: 30.0.3058.0"; host: DIAG_CHECK PASS, drift2_cand 30.0.3058.0 rc 0) staged over STANDING
+30.0.3047.0 (BASE-3047-bench) with BASE_SWITCHES + Wom1ArrivalWakeLive=1 + Wom1TaStartTimestamps=1 for the whole boot; the kill switch
+Wom1JobArrivalWake flips between arms. Rolled back to 3047 at the end with every touched device value proven restored. CS NOT_RUN.
+RELEASE: on the architect's verification of the seal (2026-12-06: the R7RC2 gate is lifted; EXP3120's instrument could not answer
+T / P, so the lever itself is the smallest falsifiable experiment).
+
+ATOMIC CONTRACT: one variable, Wom1JobArrivalWake absent (on: the lever's default) against Wom1JobArrivalWake=0 (ks) inside one package and
+one boot. Constant over all arms: the package, Wom1ArrivalWakeLive=1 (lets the KMD re-read the switch at a worker-idle boundary, at most
+once a second), Wom1TaStartTimestamps=1 (fresh TaStart for the start-latency checks), every other switch at the package default.
+
+HYPOTHESIS (H-ARW, labelled): waking the polling worker when a G4 head is queued binds R7 while C6 runs, so R7 starts ~0.05 ms after C6
+instead of ~0.32 ms and the frame interval falls by at least the KEEP threshold.
+
+WHY THIS HYPOTHESIS:
+1. EXP3112 (M): R7 geometry start - C6 end mean 0.32 ms; it tracks C6's completion-seen with slope 1.01 at +0.185 ms; R5 / R3 start
+   +0.015 / +0.011 after theirs (prebound); R7 prebound in 4.4 % of frames, later arrival -> later start.
+2. Source (R, a6d58b5c2): AdmissionPlatformRuntimeSubmit wakes only an idle worker; on the IRQ-wait path a short job's spin is a 500 us
+   bounded wait; the prebind needs ~0.17 ms; test_render_job_arrival_wake's model: 4/20 bound in time today, 40/40 with the wake.
+3. EXP3120 (KIT-R7RC2; registered verdict INVALID, offline re-read CONTROL_FAIL: the prebind flag and refusal codes are inert under the
+   depth-two kick). UNREGISTERED timing reading, ring phases, 1088 cycles: R7 is kicked p10/p50/p90 -45 / -12 / -8 us before the worker
+   notes C6's Complete (f2 -199 / -13 / -7); its pickup (Worker - Submit) is 525 / 642 / 709 us; R5 is kicked -1930 / -587 / -14 us
+   before C4's Complete is noted. R7 is in the queue long before C6 ends but is taken only when the worker's wait on C6 ends: the T
+   picture. It favours T; it is not a verdict, and this kit is the test.
+
+KIT LENGTH (to the architect BEFORE the seal): 12 GravityMark runs in one boot (2 perf gate + 2 warm-up + 8 timed), against KIT-ONEL's 9
+  (EXP3118). The per-run cost (cold gate wait + run + reads) and the boot's quiet / thermal limits are read from EXP3118's run.log in
+  the next window. If eight do not fit, propose six (on, ks, ks, on, ks, on: on mean position 3.67 vs ks 3.33 - the best six-arm
+  balance with adjacent pairs (1-2, 3-4, 5-6) alternating on-first / ks-first / ks-first) and wait for the architect's answer.
+
+MECHANISM PREDICTION (registered before the run; the phase reading of the diagnostics pair, see DIAGNOSTICS PAIR):
+  M1 on-arm: R7 "kicked minus C6 Complete noted" (BackendAfter(R7) - Complete(C6), ring phases, identification as r7rc_reread.py:
+     compute = FirmwareStamps & 0x4, consecutive fences, process per run) p50 earlier than -200 us. ks-arm: p50 within -60 .. 0 us
+     (EXP3120: -12 / -13).
+     Why -200 us: R5's shape is the target. R5 is taken while C4 runs and kicked p50 -587 us early, limited by how long its compute
+     runs after it arrives. For R7 the same budget is C6's remaining time after R7 arrives. EXP3120 medians: R7 arrives 2252 us after
+     C6's kick, and C6's Complete is noted 3021 us after its kick, so about 770 us remain. With the wake R7 is taken within one wake
+     latency (worst observed timer lateness 0.44 ms; the event path is far shorter) plus the ~110 us build: predicted p50 about
+     -500 .. -650 us. -200 us is a third of that, so a partial wake, or a wake that fires only in some frames, still crosses it.
+     Today's -12 us is 16x away, so noise cannot cross it: the f1 / f2 p50s differ by 1 us.
+  M2 on-arm: R7 start latency median (TaStart(R7) - End(C6), TA stamps, timed arms) <= 0.10 ms; ks-arm: unchanged from EXP3112
+     (0.32 ms mean; registered band >= 0.20 ms median).
+  M3 on-arm: R5 and R3 kick lead and start latency not worse than ks by more than 0.01 ms (the wake must not disturb the pairs that
+     already work).
+OUTCOMES (registered):
+  - Mechanism FAILED (M1 or M2 not met on the on-arms while the armcheck shows the wake firing) and no frame gain: DROP; T is REJECTED
+    as the owner of R7's late start.
+  - Mechanism FAILED but a frame KEEP: INVALID (an unexplained gain); no promotion; the architect decides.
+  - Mechanism CONFIRMED (M1 and M2 met, M3 holds) and frame gain below the KEEP threshold: UNRESOLVED-BY-NOISE (not DROP), handled as
+    fixed for REROLL (shared note shader-ab-reroll-noise-followup.md), mapped to this kit. It applies when ALL hold:
+    - 2 x the ks-ks spread > 0.22 ms, the top of the predicted effect range: R7's start moves from 0.32 ms (EXP3112 mean) to <= 0.10
+      ms, at most 0.22 ms of the frame. So the threshold sits above everything the hypothesis predicts;
+    - the frame CI (on - ks) includes 0;
+    - no gap_groups group is WORSE (r_F rule) and no present-interval WORSE;
+    - M1 and M2 are IN their registered ranges.
+    The verdict text says "UNRESOLVED-BY-NOISE" in words, with the spread, the threshold and M1 / M2 beside it. T is CONFIRMED either
+    way; the frame question passes to the promotion kit.
+    If the threshold is NOT above 0.22 ms and the gain is below it: DROP for the frame, T CONFIRMED (the mechanism works and the frame
+    does not care).
+  - Mechanism CONFIRMED and KEEP: promote path (promotion kit, no TA value, non-inferiority 2 %).
+
+DIAGNOSTICS PAIR (choice and argument):
+  - The TA stamps alone (Wom1TaStartTimestamps=1, on every arm) carry M2: R7's GPU start against C6's GPU end. That is the outcome
+    that matters for the frame.
+  - They cannot carry M1. M1 is the KMD-side cause: when the worker kicks R7 relative to the moment it notes C6's completion. Without
+    M1, an M2 failure cannot separate "the wake did not move the kick" from "the kick moved but the firmware still starts R7 late". The
+    two lead to different next steps (KMD vs firmware), so the reading must say which.
+  - Wom1JobDiagnostics is read once, at runtime start (KIT-R7RC2 needed a restage and a boot for it). So the pair cannot follow the
+    timed arms in this boot.
+  - CHOICE (architect 2026-12-06): SPLIT. KIT-ARW = this boot (timed arms, M2 / M3, frame). KIT-ARWD = a separate short kit run
+    right after KIT-ARW's rollback: M1 only.
+  - Why the split and not a second boot inside KIT-ARW:
+    - The kit library's validated flow is one boot -> steps -> rollback. A second restage and boot inside one kit is a new, untested
+      path between two timed reads.
+    - A failure in it would sit inside the kit that carries the frame verdict.
+    - KIT-ARWD is KIT-R7RC2 (sealed, run once on the bench as EXP3120 with every step OK) with three changes:
+      - candidate 3058 instead of 3047;
+      - Wom1ArrivalWakeLive=1 staged beside Wom1JobDiagnostics=1;
+      - the two untimed GM FULL runs become on-D | ks-D, with Wom1JobArrivalWake flipped between them by the in-boot re-read (wait
+        >= 3 s; armcheck on the Wom1ArrivalWake receipt, exported only while on);
+      - reader arw_read.py m1 in place of r7rc_read.py.
+      Almost no new code, and a validated diagnostics boot.
+  - KIT-ARWD's inherited stops are KIT-R7RC2's, listed in its own BEFORE:
+    - GP1c_NOT_APPLICABLE report-only: under Wom1JobDiagnostics=1 the GP1c receipts are exported only in the !JobDiagnostics block;
+    - the GP1 instrument check holds;
+    - suite 119/0 before the GM runs;
+    - per-run armguard;
+    - restore proofs for Wom1JobDiagnostics, Wom1ArrivalWakeLive and Wom1JobArrivalWake.
+    Order on-D then ks-D: M1 reads only the sign and size of R7's kick lead (16x margin), not a time, so order drift cannot reach the
+    -200 us threshold.
+  - KIT-ARW never sets Wom1JobDiagnostics. Timed arms never run with diagnostics: per-job ring writes and exports change the work
+    being measured, and GP1c is absent under diagnostics.
+  - If KIT-ARWD fails or cannot run (a stop, a guest loss, an INVALID M1), KIT-ARW's timed verdict stands with M1 = NOT_MEASURED. A
+    mechanism-failed result then counts on M2 alone (arw_read.py outcome, NOT_MEASURED rows).
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect; SHA256SUMS pin; drift2_cand.py (SourceCommit, DriverVer 30.0.3058.0);
+  the original values of Wom1ArrivalWakeLive, Wom1JobArrivalWake, Wom1TaStartTimestamps, Wom1JobDiagnostics recorded before removal
+  (ABSENT expected).
+STEPS: validity (BASE_SWITCHES + the three kit values read back; Wom1JobDepth2Kick at the standing value: depth-two kick ON as in
+  standing via Depth2General, NOT depth one - correction 2026-12-06) -> qgate -> settle
+  -> suite (TOOL_SUITE 119 PASS / 0 FAIL, else stop: no timed arm) -> POST-BOOT SETTLE v2 -> perf gate (GM HD PERF x2, the candidate's
+  default = switch on) -> ARW:
+  - 2 untimed warm-up GM FAST runs (switch on);
+  - arms (architect 2026-12-06, registered before any run): EIGHT in one boot, a1..a8 = on, ks, ks, on, ks, on, on, ks (mean
+    position 4.5 for both settings), GM HD PERF, cold gate, Defender read before / after. Length check below (KIT LENGTH). Before each arm the kit writes the arm's switch
+    (on: delete Wom1JobArrivalWake; ks: Wom1JobArrivalWake=0), waits >= 3 s (the KMD re-reads at an idle boundary at most once a second)
+    and reads Wom1ArrivalWake {wakes, consumed} before and after the arm.
+  - ARMCHECK (each arm, else the arm is INVALID): on arms: wakes rise (> 0 per present on average) and consumed / wakes >= 0.9; ks arms:
+    wakes flat (delta 0); TA receipt alive (rstage_read.py tacheck); compiled shaders = the perf gate's FNV set (the switch changes no
+    compile); Wom1JobDepth2Kick still at the standing value. Expected effect (H, reported, not gated): C6 -> R7 becomes a depth-two
+    KICKED pair like C2 -> R3 / C4 -> R5 (same kind: compute -> plain render, TA_ON_COMPUTE).
+  - arw_read.py read -> evidence/gate/arw-read.txt.
+READINGS (registered):
+  FRAME (KEEP quantity): median present interval over the PERF window (first present + 10 s .. + 70 s), the same reader as KIT-RSTAGE's
+    stamp-cost reading.
+    PAIRED RULE (this kit; architect 2026-12-06, replaces the max-min spread here):
+    - Form the four adjacent pairs (a1, a2), (a3, a4), (a5, a6), (a7, a8). d_i = frame median of the on arm minus that of the ks arm
+      in pair i.
+    - FINAL (architect 2026-12-06, option (b)): KEEP when mean(d) <= -0.08 ms AND all four d_i < 0 AND M2 IN (R7 start latency median
+      <= 0.10 ms on, >= 0.20 ms ks) AND no group WORSE.
+    - Printed but NOT judged: the frame bootstrap 95 % CI of mean(d) (it resamples frames within each arm, so it does not see
+      arm-to-arm noise; shown on the six real same-setting arms), and the t-interval from the four d_i.
+    - DROP when mean(d) > -0.02 ms, or when two or more d_i >= 0, with M2 OUT. The other rows of the outcome table stand: M2 IN with the
+      frame below the bar = UNRESOLVED-BY-NOISE / DROP-FRAME as written.
+    - Monte Carlo for (b), no true effect, arm-noise SD 0.015 / 0.05 / 0.094 ms: false KEEP 0.00 % / 0.86 % / 4.56 %. Power at a true -0.15 / -0.22 ms:
+      sd 0.015: 100.0 % / 100.0 %; sd 0.05: 92.3 % / 99.7 %; sd 0.094: 56.2 % / 81.7 %. (MC: 200000 draws, d_i = effect + N(0, sd) - N(0, sd), rule mean <= -0.08 and all four d_i < 0.)
+    - Otherwise: UNRESOLVED-BY-NOISE, handled as written under OUTCOMES. In this kit the NOISE word means "neither KEEP nor DROP by
+      the paired rule"; the 0.22 ms threshold clause applied to the old rule.
+    - Groups use the same paired form. For each of present interval and R1 / R3 / R5 start latency, d_i is computed per pair. WORSE =
+      mean(d) >= +0.01 ms (start latency) or >= +0.05 ms (present interval), all four d_i > 0, and the CI above 0.
+    - Reported beside it, unjudged: the old rule's numbers (pooled on - ks, 2r from the ks-ks max-min spread, its CI).
+    WHY ADJACENT PAIRING IS VALID HERE:
+    - The thing to remove is boot-age drift: thermal and memory state that move slowly over the boot.
+    - In EXP3112 the two ks-like arms 4 positions apart differed by 0.119 ms (18.9485 / 19.0673). That is the drift across the boot,
+      the quantity max-min carries into r.
+    - Adjacent arms are about 6 min apart instead of about 25 min. With drift monotone or slow over the boot, a pair difference
+      carries about a quarter of it. Its sign alternates over the order (on-first in pairs 1, 4; ks-first in pairs 2, 3), so drift
+      cancels in the mean over the four pairs.
+    - The number check is the false-KEEP check below on real same-setting logs, plus the EXP3118 arm medians (read at the seal from
+      one-read.txt; numbers filled then).
+    FALSE-KEEP CHECK (selftest case, registered): the paired rule applied to a same-setting sequence must NOT read KEEP.
+    - One boot has at most three same-setting arms (EXP3118 off1, off2, off3), and a relabelling that repeats two real arms is not a
+      test. Example: EXP3112 a1..a8 = p1, p2, p2, p1, p2, p1, p1, p2 puts p1 on every on-arm, so the 0.119 ms difference between the two
+      runs shows up in all four pairs.
+    - So the check uses time-ordered pseudo-arms: each of EXP3118's off1, off2, off3 PERF windows cut into consecutive thirds (20 s
+      each), giving 9 pseudo-arms in boot order. The first 8 are labelled by position on, ks, ks, on, ks, on, on, ks.
+    - This keeps the real drift order: adjacent pseudo-arms are 20 s apart inside an arm and about 12 min apart across arms. The
+      setting is the same throughout, so any KEEP is false. It must read DROP or NOISE; a KEEP fails the selftest and blocks the seal.
+    - A second case uses the same cut on EXP3112 p1 / p2: 6 pseudo-arms, so only pairs 1-3, with KEEP judged on three pairs as on
+      four. It must not KEEP either.
+    - Reported unjudged: the EXP3112 two-arm relabelling above, to show why it is not used.
+    Groups (arw_read.py frame, built on the sealed KIT-RSTAGE reader rstage_read.rows_of): the present interval itself and the start
+    latency of R1 / R3 / R5. WORSE = on - ks median >= 2 x its ks-ks spread (floor 0.0015) with the CI above 0. R7's start latency is
+    M2, not a group.
+    Spread fact (EXP3112, one boot, p1 vs p2 read as ks1 / ks2): present-interval medians 18.9485 / 19.0673 ms, so 2 x spread = 0.237 ms
+    > 0.22. If the ks-ks spread repeats, the frame word is likely NOISE, and the mechanism (M1 / M2) is the evidence. That is why the
+    UNRESOLVED-BY-NOISE row exists. The frame is measured UNDER the TA stamp (common cost ~+0.10 ms, EXP3112); the clean-level proof
+    is the later promotion kit's (no TA value, non-inferiority 2 %).
+  RECEIPT CHECKS (not KEEP; a failure makes the result INVALID, not DROP): wakes per frame <= 9 on on arms; consumed / wakes >= 0.9;
+    Wom1JobPoll busy-fraction rise on - ks <= +0.01; R7 start latency median (TaStart(R7) - End(C6)) <= 0.10 ms on on arms; R1 / R3 / R5
+    start latency on not above ks by more than 0.01 ms.
+  UNREGISTERED: the KMD-view proxy (render span minus 3D time) for R7 / R5, reported on the same data to calibrate it for kits without
+    the stamp.
+END MODE / ROLLBACK (always): candidate removed, STANDING 30.0.3047.0 restaged with BASE_SWITCHES (+ the original values if present);
+  Wom1ArrivalWakeLive, Wom1JobArrivalWake, Wom1TaStartTimestamps and Wom1JobDiagnostics (never set by this kit; proven unchanged) read back and proven equal
+  to their values before the kit
+  (ARW_RESTORE PASS); a failed proof fails the boot. Guard ACCEPT on the base record.
+INHERITED STOPS (from KIT-ONEL / KIT-LAYER), each with why it holds under this kit's device values:
+  - Boot hash / pin / SHA256SUMS / diag-absent (no --expect) / drift2_cand / ledger gates: host-side, independent of device values.
+  - Staging read-back: every staged value (BASE_SWITCHES + Wom1ArrivalWakeLive=1 + Wom1TaStartTimestamps=1) is grep -x checked in
+    switches-cand.txt. A Wom1JobArrivalWake=0 on the staged candidate stops (the lever must start on).
+  - Validity:
+    - BASE_SWITCHES read back;
+    - the two kit values read back 0x1 and Wom1JobArrivalWake absent;
+    - the production-defaults list absent (it includes Wom1JobDiagnostics, which this kit never sets);
+    - the IRQ start gate (769);
+    - parking / profile / probe hashes.
+    None depends on the arrival values: those only change when the worker is woken.
+  - Quiet gate, post-boot settle v2: guest-environment gates, unaffected.
+  - Settle GP1 / GP1c instrument check: holds. Wom1JobDiagnostics is not set, so the GP1c receipts are exported (the !JobDiagnostics
+    block). Wom1TaStartTimestamps adds the TA stamp words only (KIT-RSTAGE ran GP1c OK with it).
+  - Lever receipts absent (TH1 / HWS3 / CAL1): holds, since 3058 carries no firmware lever.
+  - Suite 119 / 0: a correctness gate, run with the lever on (the candidate's default). A failure stops before any timed arm.
+  - Perf gate + DISPLAYED guard: run with the lever on (the production form). A FAIL stops.
+  - Per-arm armguard (resets, TDR, BUGCHECK, device removed, GM error / end state) and the TH1 temperature stop: unchanged, per arm,
+    both settings.
+  - Defender change: arm INVALID, repeated once, then stop. The ARW armcheck INVALID shares that single repeat.
+  - FNV check: the switch changes no compile, so every arm must show the perf gate's FNV set.
+  - New in this kit: the switch read-back before each arm, the Wom1ArrivalWake armcheck, the TA check per arm, and the ARW_RESTORE
+    proofs at rollback.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; image corruption; an armcheck INVALID on both runs of an arm; a failed restore.
+STOPS / RECOVERY: as every kit; an unreachable guest leaves recovery to the bench (the three values stay on the candidate devnode until the
+  recovery removes them and proves them ABSENT).
+  Background processes: KIT-ARW adds none. The jt-sampler belongs to KIT-ARWD, and the exit-trap rule applies there. The only
+  background jobs are gm_run's inherited CPU sampler / fingerprint / spinner, each started with its PID held in a local and waited by
+  exact PID before gm_run returns, on every path. No stop can fire between their start and the wait.
+PROFILE / PACKAGE / Run: the standing profile (standing m1n1 + Mu, BASE-3047-bench) as KIT-ONEL. Package AGX-ARW2-4cbebfb7b-signed, SHA256SUMS
+  8c9d6ced7c903db82c96f528e223835f49e2f9dac81bd9b0f4f78f4e794173ac. Run: CAND_DIR=<experiments>/AGX-ARW2-4cbebfb7b-signed bash k48-boot.sh
+  <N> <prevN> <prevDir> <before-file>; evidence EXP<N>-arw; reading evidence/gate/arw-read.txt (ARW_FRAME, ARW_M2, ARW_M3, ARW_OUTCOME).
+  Then KIT-ARWD (M1) right after the rollback.
+
+BENCH ADDENDUM (EXP3123):
+- Kit KIT-ARW-4cbebfb7b SHA256SUMS 9b3f16b30bae34d868f54733562b79660155bb1a306c7684184c2e379505732f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-ARW2-4cbebfb7b-signed, SHA256SUMS 8c9d6ced7c903db82c96f528e223835f49e2f9dac81bd9b0f4f78f4e794173ac. Run: CAND_DIR=<experiments>/AGX-ARW2-4cbebfb7b-signed k48-boot.sh 3123 3122 EXP3122-reroll (chain3123, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3122-reroll guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Device values for this boot: Wom1ArrivalWakeLive=1 and Wom1TaStartTimestamps=1 on the candidate devnode; between arms the kit flips only Wom1JobArrivalWake (reg add 0 / reg delete, read back). ARW_RESTORE must prove all four names restored (Wom1JobDiagnostics unchanged); a failed restore fails the boot. If the guest is unreachable at the end, the values are removed and proven ABSENT as part of the bench recovery before any other kit.
+- Kit gate values read for the bench (architect 10:29Z): COLD_C 58, COLD_WAIT_S 900, GM_GATE_MB 3500; ~12 GM runs in one boot (late-sequence review sent 10:2xZ: no bench-side stop for a 12-run kit).
+- Launcher launch-kbd3123.sh sha256 67ca60c8775609f3 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1adce79eb.
