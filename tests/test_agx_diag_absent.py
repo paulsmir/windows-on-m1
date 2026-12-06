@@ -33,7 +33,7 @@ class DiagAbsent(unittest.TestCase):
     def test_standing_clean(self):
         rc, o = run(pkg(a_sys=b"\0" * 64 + "Wom1GpuPerfReceipt".encode("utf-16-le"), b_dll=b"measure-d3d12-dispatch"))
         self.assertEqual(rc, 0, o)
-        for f in ("c84-ingress", "k48-replace", "wic-dump", "c4-switch", "b19-conformance"):
+        for f in ("c84-ingress", "k48-replace", "wic-dump", "c4-switch", "b19-conformance", "arw-measure"):
             self.assertIn(f"DIAG_ABSENT {f}", o)
 
     def test_utf16_kmd_switch_fails_the_standing_check(self):
@@ -48,6 +48,18 @@ class DiagAbsent(unittest.TestCase):
         rc, o = run(pkg(u_dll=b"..APPLE_AGX_D3D12_CONFORMANCE..measure-d3d12-conformance.."))
         self.assertEqual(rc, 1)
         self.assertIn("DIAG_PRESENT b19-conformance markers 2/2", o)
+
+    def test_arrival_measure_markers(self):
+        """The standing wake switch alone passes; the KIT-ARW re-read gate or receipt name in the KMD fails."""
+        rc, o = run(pkg(a_sys=b"\0" + "Wom1JobArrivalWake".encode("utf-16-le") + b"\0\0"))
+        self.assertEqual(rc, 0, o)
+        self.assertIn("DIAG_ABSENT arw-measure", o)
+        for name in ("Wom1ArrivalWakeLive", "Wom1ArrivalWake"):
+            rc, o = run(pkg(a_sys=b"\0" + name.encode("utf-16-le") + b"\0\0"))
+            self.assertEqual(rc, 1, name)
+        both = "Wom1ArrivalWakeLive".encode("utf-16-le") + b"\0\0" + "Wom1ArrivalWake".encode("utf-16-le")
+        rc, o = run(pkg(a_sys=both), "--expect", "arw-measure")
+        self.assertEqual(rc, 0, o)
 
     def test_experiment_expect(self):
         k48 = b" ".join(d.FEATURES["k48-replace"])

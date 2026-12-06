@@ -30,6 +30,9 @@ FEATURES = {
     "c4-switch": ("Wom1TaCoreMask".encode("utf-16-le"),),
     # B19 per-process conformance selection (2852372db / 6df4531ac); C2/C3/C5/C6 are defaults since EXP3021
     "b19-conformance": (b"APPLE_AGX_D3D12_CONFORMANCE", b"measure-d3d12-conformance"),
+    # KIT-ARW measurement plumbing (APPLE_AGX_ARRIVAL_WAKE_MEASURE, 4cbebfb7b): the in-boot re-read gate and the
+    # Wom1ArrivalWake receipt export; the wake itself (Wom1JobArrivalWake, default on) is standing since EXP3123
+    "arw-measure": ("Wom1ArrivalWakeLive".encode("utf-16-le"), "Wom1ArrivalWake".encode("utf-16-le")),
 }
 SUFFIXES = {".dll", ".sys", ".exe"}
 
