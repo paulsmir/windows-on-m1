@@ -601,6 +601,16 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
 #else
 #define ADMISSION_JOB_AHEAD_BUILD 0
 #endif
+/* KIT-ARW measurement plumbing (the in-boot re-read of Wom1JobArrivalWake
+ * under Wom1ArrivalWakeLive=1 and the Wom1ArrivalWake receipt export, ~1 ms
+ * registry write at most every 2 s on the job worker): experiment recipe
+ * only (APPLE_AGX_ARRIVAL_WAKE_MEASURE), never the standing class. The wake
+ * itself (default on, REG_DWORD Wom1JobArrivalWake=0 off) is standing. */
+#if ADMISSION_JOB_AHEAD_BUILD && defined(APPLE_AGX_ARRIVAL_WAKE_MEASURE)
+#define ADMISSION_ARRIVAL_MEASURE_BUILD 1
+#else
+#define ADMISSION_ARRIVAL_MEASURE_BUILD 0
+#endif
 
 C_ASSERT(sizeof(ADMISSION_GPU_RTKIT_SNAPSHOT) == 80);
 C_ASSERT(FIELD_OFFSET(ADMISSION_GPU_POST_RESUME_RECEIPT, Rtkit) == 184);
@@ -2056,7 +2066,7 @@ static ULONGLONG AdmissionJobPollBeginWindows(
 /* rc100: sleep about Us microseconds at PASSIVE_LEVEL on the
  * high-resolution timer (KeDelayExecutionThread, tick-rounded, without
  * one); the wait is bounded so a lost expiry cannot hold the worker. */
-#if ADMISSION_JOB_AHEAD_BUILD
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
 static VOID AdmissionArrivalWakeExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime);
 #endif
 static NTSTATUS AdmissionJobPollSleepWindows(
@@ -6559,13 +6569,13 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendRetire(
   return retired ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
 }
 
-#if ADMISSION_JOB_AHEAD_BUILD
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
 static VOID AdmissionArrivalWakeRereadWindows(ADMISSION_PLATFORM_RUNTIME *Runtime);
 #endif
 static VOID AdmissionPlatformWorkerFinished(
     ADMISSION_PLATFORM_RUNTIME *Runtime) {
   KIRQL oldIrql;
-#if ADMISSION_JOB_AHEAD_BUILD
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
   /* KIT-ARW: a worker-idle boundary (the job's poll ended). */
   AdmissionArrivalWakeRereadWindows(Runtime);
 #endif
@@ -8744,8 +8754,10 @@ AdoptedKicked:
       (!runtime->GpuPerfOff && runtime->GpuPerf.Samples != 0u))
     AdmissionJobTimingExportWindows(runtime);
 #endif
-#if ADMISSION_JOB_AHEAD_BUILD
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
   AdmissionArrivalWakeExportWindows(runtime);
+#endif
+#if ADMISSION_JOB_AHEAD_BUILD
   /* rc90 step 3: N's completion is reported; take N+1 without the
    * WorkerFinished -> DPC -> dispatch -> job-thread round trip. Otherwise
    * an entry bound ahead goes back to the ordinary path first. */
@@ -8935,7 +8947,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeSubmit(
   return TRUE;
 }
 
-#if ADMISSION_JOB_AHEAD_BUILD
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
 static ULONG AdmissionPlatformSwitchRead(ADMISSION_CONTEXT *Context,
                                          PCWSTR ValueName, ULONG *Value);
 /* KIT-ARW: re-read Wom1JobArrivalWake at a worker-idle boundary, at most once
@@ -8989,7 +9001,7 @@ static VOID AdmissionArrivalWakeRereadWindows(ADMISSION_PLATFORM_RUNTIME *Runtim
  * head at its next poll wake. Set its poll event once for an unbound head
  * that the prebind could take now; the worker's next iteration binds it.
  * The kick of that head stays at the running job's completion. */
-#if ADMISSION_JOB_AHEAD_BUILD
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
 /* Arrival wake receipt Wom1ArrivalWake {version 1, bytes, wakes, consumed,
  * last fence}: its own export, at most every 2 s, never flushed (an export
  * costs ~1 ms, EXP1117), PASSIVE level only. */
@@ -9271,7 +9283,7 @@ static ULONG AdmissionDepth2DrillConsumeWindows(ADMISSION_CONTEXT *Context) {
 
 /* EXP2014: a default-on feature reads its device value the other way round:
  * only an explicit REG_DWORD 0 turns it off. */
-#if ADMISSION_JOB_AHEAD_BUILD
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
 /* KIT-ARW: REG_DWORD read with three outcomes (failed / absent / present). */
 static ULONG AdmissionPlatformSwitchRead(ADMISSION_CONTEXT *Context,
                                          PCWSTR ValueName, ULONG *Value) {
@@ -10048,8 +10060,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->ArrivalReceipt.Version = 1u;
   runtime->ArrivalReceipt.Bytes = (ULONG)sizeof(runtime->ArrivalReceipt);
   /* KIT-ARW gate (absent = read once, as standing behaviour). */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
   runtime->ArrivalLive = runtime->JobAhead &&
       AdmissionPlatformSwitchEnabled(Context, L"Wom1ArrivalWakeLive") ? TRUE : FALSE;
+#else
+  runtime->ArrivalLive = FALSE;
+#endif
   runtime->ArrivalReadUs = 0ULL;
 #endif
   /* L1b: report whether interrupt-driven completion is armed, inert (no
