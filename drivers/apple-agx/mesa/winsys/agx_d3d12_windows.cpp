@@ -717,10 +717,14 @@ static BOOL owner_job_receipt_enabled(void) {
   }();
   return enabled;
 }
-/* OV1 receipt or OV2 pairing: barriers are logged and fed */
+/* OV1 receipt, OV2 pairing or the OV5 TA waiver: barriers are logged and fed. Without the OV5 term a device that
+ * published RENDER_TA_INDEPENDENT alone (Wom1Ov5TaWaiver = 1) never ran the tracker, so owner_render_ta refused
+ * every render and the waiver was dead. */
+extern "C" volatile unsigned AgxWin32Ov5Feature;
 extern "C" BOOL AgxD3d12OwnerJobBarriersEnabled(void) {
   InitOnceExecuteOnce(&owner_job_barriers_once, owner_job_barriers_init, NULL, NULL);
-  return owner_job_receipt_enabled() || AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature ? TRUE : FALSE;
+  return owner_job_receipt_enabled() || AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature || AgxWin32Ov5Feature ? TRUE
+                                                                                                            : FALSE;
 }
 /* ACCESS-SET receipt: {dispatches, no-barrier, emit global, emit unknown, emit hit, skip, skip held, barrier events}
  * since the last submit, only with APPLE_AGX_D3D12_ACCESS_SET=1 and the job tracker on */
