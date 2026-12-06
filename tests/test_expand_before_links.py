@@ -145,5 +145,67 @@ class ExpandBeforeLinks(unittest.TestCase):
             self.assertNotEqual(r.stdout, good, name)
 
 
+OWNER = ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp'
+SCENE = WINSYS / 'agx_win32_asahi_scene.c'
+EMIT = WINSYS / 'agx_win32_indirect_stream_emit.h'
+
+
+def check_owner_wiring(owner, scene, emit):
+    """B-E owner wiring: the gate under the tracker lock, only with the switch and the tracker, scoped to the counted
+    draw_vbo (set before, cleared after), counted for the receipt; the winsys hoists only target-only candidates"""
+    bad = []
+    try:
+        verdict = owner[owner.index('static int owner_expand_before_verdict(void) {'):]
+        verdict = verdict[:verdict.index('\n}\n')]
+    except ValueError:
+        return ['verdict missing']
+    if 'GetEnvironmentVariableA("APPLE_AGX_D3D12_EXPAND_BEFORE", value, sizeof(value)) == 1 && value[0] == \'1\'' not in owner:
+        bad.append('switch word')
+    if 'if (!owner_expand_before_env() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;' not in verdict:
+        bad.append('switch / tracker guard')
+    lock = verdict.find('AcquireSRWLockExclusive(&owner_job_barriers_lock);')
+    gate = verdict.find('AgxD3d12JobExpandBeforeRefusal(&owner_job_barriers)')
+    unlock = verdict.find('ReleaseSRWLockExclusive(&owner_job_barriers_lock);')
+    if not (0 <= lock < gate < unlock):
+        bad.append('gate outside the tracker lock')
+    if 'return eb == AGX_D3D12_JOB_EB_HOIST ? 1 : 0;' not in verdict:
+        bad.append('only HOIST hoists')
+    s = owner.find('AgxWin32AsahiSetExpandBefore(pipe, in->Buffer ? owner_expand_before_verdict() : 0);')
+    d = owner.find('pipe->draw_vbo(pipe, &info, 0, in->Buffer ? &indirect : NULL, &range, 1);')
+    c = owner.find('AgxWin32AsahiSetExpandBefore(pipe, 0);')
+    if not (0 <= s < d < c):
+        bad.append('not scoped to the counted draw_vbo')
+    if 'AdmissionUmdDiagnostic("measure-d3d12-expand-before", S_OK, owner_expand_before_counts, 3u);' not in owner:
+        bad.append('receipt row')
+    if 'ctx->windows_expand_before=hoist ? 1u : 0u;' not in scene:
+        bad.append('scene setter')
+    cond = emit[emit.index('   const bool before = fold && agx_win32_expand_before_enabled()'):]
+    cond = cond[:cond.index(';') + 1]
+    if '!agx_win32_fold_writer(ctx, fold, in->buffer)' not in cond or \
+            'agx_win32_fold_writer(ctx, fold, in->indirect_draw_count)' not in cond or 'ctx->windows_expand_before' not in cond:
+        bad.append('hoist not limited to target-only candidates with HOIST')
+    return bad
+
+
+class OwnerWiring(unittest.TestCase):
+    def test_owner_wiring(self):
+        o, s, e = OWNER.read_text(), SCENE.read_text(), EMIT.read_text()
+        self.assertEqual(check_owner_wiring(o, s, e), [])
+        planted = {
+            'unlocked gate': o.replace('  AcquireSRWLockExclusive(&owner_job_barriers_lock);\n  const unsigned eb =',
+                                       '  const unsigned eb =', 1),
+            'never cleared': o.replace('  AgxWin32AsahiSetExpandBefore(pipe, 0);\n', ''),
+            'any outcome hoists': o.replace('return eb == AGX_D3D12_JOB_EB_HOIST ? 1 : 0;', 'return 1;'),
+            'no switch guard': o.replace('if (!owner_expand_before_env() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;',
+                                         'if (!AgxD3d12OwnerJobBarriersEnabled()) return 0;'),
+        }
+        for name, text in planted.items():
+            self.assertNotEqual(text, o, name)
+            self.assertNotEqual(check_owner_wiring(text, s, e), [], name)
+        args_writer = e.replace('!agx_win32_fold_writer(ctx, fold, in->buffer) &&\n', '', 1)
+        self.assertNotEqual(args_writer, e)
+        self.assertNotEqual(check_owner_wiring(o, s, args_writer), [], 'args writer hoisted')
+
+
 if __name__ == '__main__':
     unittest.main()
