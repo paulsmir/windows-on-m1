@@ -5524,6 +5524,9 @@ static BOOLEAN AdmissionG4PendingQueue(ADMISSION_CONTEXT *adapter,
     AdmissionContextRetireFence(context, args->SubmissionFenceId);
   }
   KeReleaseSpinLock(&adapter->SchedulerLock, old_irql);
+  /* Arrival wake: a worker polling a running job binds this head now. */
+  if (queued)
+    AdmissionPlatformRuntimeArrival(adapter, args->SubmissionFenceId);
   if (queued && private_scene) {
     private_scene->ResumeFence=0u;private_scene->Submitting=0u;
   }
