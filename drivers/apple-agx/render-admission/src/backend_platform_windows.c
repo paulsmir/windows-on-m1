@@ -253,6 +253,17 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ULONG Depth2FallbackDrillBuiltCount;
   PEX_TIMER JobPollTimer;
   KEVENT JobPollTimerEvent;
+  /* Arrival wake (Wom1JobArrivalWake, default on; REG_DWORD 0 turns it off;
+   * render_job_ahead.h): the fence the worker polls (0 = none) and whether
+   * its successor is bound, written by the worker; the head already woken
+   * for and the pending wake, written by the arrival path; the receipt. */
+  BOOLEAN ArrivalWake;
+  volatile LONG ArrivalPollFence;
+  volatile LONG ArrivalPollBound;
+  volatile LONG ArrivalWakePending;
+  ULONG ArrivalWokenFence;
+  struct { ULONG Version, Bytes, Wakes, Consumed, LastFence; } ArrivalReceipt;
+  ULONGLONG ArrivalExportQpc;
 #endif
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)
   volatile LONG B1Active;
@@ -2041,6 +2052,9 @@ static ULONGLONG AdmissionJobPollBeginWindows(
 /* rc100: sleep about Us microseconds at PASSIVE_LEVEL on the
  * high-resolution timer (KeDelayExecutionThread, tick-rounded, without
  * one); the wait is bounded so a lost expiry cannot hold the worker. */
+#if ADMISSION_JOB_AHEAD_BUILD
+static VOID AdmissionArrivalWakeExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime);
+#endif
 static NTSTATUS AdmissionJobPollSleepWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG us,
     LARGE_INTEGER frequency) {
@@ -2051,6 +2065,11 @@ static NTSTATUS AdmissionJobPollSleepWindows(
   if (runtime->JobPollTimer != NULL) {
     LARGE_INTEGER timeout;
     KeClearEvent(&runtime->JobPollTimerEvent);
+    /* Arrival wake: a head queued before the clear is not lost; poll now. */
+    if (InterlockedExchange(&runtime->ArrivalWakePending, 0) != 0) {
+      ++runtime->ArrivalReceipt.Consumed;
+      return STATUS_SUCCESS;
+    }
     (void)ExSetTimer(runtime->JobPollTimer, interval.QuadPart, 0LL, NULL);
     timeout.QuadPart = interval.QuadPart - 20000LL;
     status = KeWaitForSingleObject(&runtime->JobPollTimerEvent, Executive,
@@ -2102,6 +2121,9 @@ static NTSTATUS AdmissionJobPollWaitWindows(
     runtime->IrqRx.WaitEarly++;
   else
     runtime->IrqRx.WaitTimeout++;
+  /* Arrival wake: the event ended (or will end) this wait; consume it. */
+  if (InterlockedExchange(&runtime->ArrivalWakePending, 0) != 0)
+    ++runtime->ArrivalReceipt.Consumed;
   after = KeQueryPerformanceCounter(NULL);
   if (frequency.QuadPart > 0)
     AdmissionJobPollNoteSleep(&runtime->JobPoll, us,
@@ -7032,6 +7054,8 @@ static VOID AdmissionJobAheadPrebindWindows(ADMISSION_CONTEXT *adapter,
   AdmissionJobAheadStateWindows(runtime, fence, &ahead);
   bound = AdmissionG4PendingPrebindHead(adapter, &ahead, &refusal);
   *Done = bound;
+  /* Arrival wake: the polled job's successor is bound; no wake needed. */
+  if (bound) InterlockedExchange(&runtime->ArrivalPollBound, 1);
   if (refusal == 28u || refusal == 29u) *Done = TRUE;
   /* rc95 receipt mode: the depth-2 decision at the earliest point. */
   if (bound && runtime->JobDiagnostics && runtime->JobDepth2 && !runtime->Depth2Noted)
@@ -8230,6 +8254,11 @@ AdoptedKicked:
 #endif
 
   pollStart = KeQueryPerformanceCounter(&pollFrequency);
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake: this worker now polls description.Fence. */
+  InterlockedExchange(&runtime->ArrivalPollBound, prebindDone ? 1 : 0);
+  InterlockedExchange(&runtime->ArrivalPollFence, (LONG)description.Fence);
+#endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   pollKey = AdmissionJobPollBeginWindows(runtime, &description,
                                          &pollPredictedUs);
@@ -8604,6 +8633,11 @@ AdoptedKicked:
       break;
     }
   }
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake: the poll of description.Fence ended. */
+  InterlockedExchange(&runtime->ArrivalPollFence, 0);
+  InterlockedExchange(&runtime->ArrivalPollBound, 0);
+#endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* rc100: learn the job's duration, count the poll (Wom1JobPoll).
    * rc102: a job that ended; its duration is learned only at depth 1
@@ -8700,6 +8734,7 @@ AdoptedKicked:
     AdmissionJobTimingExportWindows(runtime);
 #endif
 #if ADMISSION_JOB_AHEAD_BUILD
+  AdmissionArrivalWakeExportWindows(runtime);
   /* rc90 step 3: N's completion is reported; take N+1 without the
    * WorkerFinished -> DPC -> dispatch -> job-thread round trip. Otherwise
    * an entry bound ahead goes back to the ordinary path first. */
@@ -8887,6 +8922,80 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeSubmit(
                     DelayedWorkQueue, Context);
   }
   return TRUE;
+}
+
+/* Arrival wake (render_job_ahead.h). The dispatch wakes only an idle worker
+ * (WorkScheduled 0 -> 1); a worker polling a running job learns of a new
+ * head at its next poll wake. Set its poll event once for an unbound head
+ * that the prebind could take now; the worker's next iteration binds it.
+ * The kick of that head stays at the running job's completion. */
+#if ADMISSION_JOB_AHEAD_BUILD
+/* Arrival wake receipt Wom1ArrivalWake {version 1, bytes, wakes, consumed,
+ * last fence}: its own export, at most every 2 s, never flushed (an export
+ * costs ~1 ms, EXP1117), PASSIVE level only. */
+static VOID AdmissionArrivalWakeExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  LARGE_INTEGER frequency;
+  ULONGLONG now;
+  if (runtime == NULL || !runtime->ArrivalWake || runtime->Adapter == NULL ||
+      runtime->Adapter->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (runtime->ArrivalExportQpc != 0ULL &&
+      now - runtime->ArrivalExportQpc < 2ULL * (ULONGLONG)frequency.QuadPart) return;
+  runtime->ArrivalExportQpc = now;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  RtlInitUnicodeString(&name, L"Wom1ArrivalWake");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->ArrivalReceipt,
+                      sizeof(runtime->ArrivalReceipt));
+  ZwClose(key);
+}
+#endif
+
+_Use_decl_annotations_ VOID AdmissionPlatformRuntimeArrival(
+    ADMISSION_CONTEXT *Context, ULONG Fence) {
+#if ADMISSION_JOB_AHEAD_BUILD
+  ADMISSION_PLATFORM_RUNTIME *runtime =
+      Context != NULL
+          ? (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime
+          : NULL;
+  ADMISSION_JOB_AHEAD_ARRIVAL arrival;
+  const ADMISSION_G4_PENDING *head;
+  KIRQL oldIrql;
+  unsigned int wake;
+  if (runtime == NULL || !runtime->ArrivalWake || runtime->JobPollTimer == NULL)
+    return;
+  RtlZeroMemory(&arrival, sizeof(arrival));
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  head = Context->G4PendingCount != 0u ?
+      &Context->G4Pending[Context->G4PendingHead] : NULL;
+  arrival.Enabled = 1u;
+  arrival.RunningFence =
+      (unsigned int)InterlockedCompareExchange(&runtime->ArrivalPollFence, 0, 0);
+  arrival.WorkerPolling = arrival.RunningFence != 0u ? 1u : 0u;
+  arrival.SuccessorBound =
+      InterlockedCompareExchange(&runtime->ArrivalPollBound, 0, 0) != 0 ? 1u : 0u;
+  arrival.HeadFence = head != NULL ? head->Fence : 0u;
+  arrival.HeadState = head != NULL ? (unsigned int)head->State : 0u;
+  arrival.QueuedFence = AppleAgxSchedulerQueuedFence(&Context->Scheduler, 0u, 0u);
+  arrival.WokenFence = runtime->ArrivalWokenFence;
+  wake = AdmissionJobAheadArrivalWake(&arrival);
+  if (wake) {
+    runtime->ArrivalWokenFence = arrival.HeadFence;
+    ++runtime->ArrivalReceipt.Wakes;
+    runtime->ArrivalReceipt.LastFence = Fence;
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  if (wake) {
+    InterlockedExchange(&runtime->ArrivalWakePending, 1);
+    KeSetEvent(&runtime->JobPollTimerEvent, IO_NO_INCREMENT, FALSE);
+  }
+#else
+  UNREFERENCED_PARAMETER(Context);
+  UNREFERENCED_PARAMETER(Fence);
+#endif
 }
 
 static NTSTATUS AdmissionPlatformDestroy(
@@ -9837,6 +9946,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->Initdata.RenderSharedMemory.ManagerEvictContext = runtime;
 #endif
   RtlZeroMemory(&runtime->RcCurrent, sizeof(runtime->RcCurrent));
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake (render_job_ahead.h): on with build-ahead; only REG_DWORD 0
+   * turns it off (the kill switch). */
+  runtime->ArrivalWake = runtime->JobAhead &&
+      !AdmissionPlatformSwitchDisabled(Context, L"Wom1JobArrivalWake") ? TRUE : FALSE;
+  runtime->ArrivalReceipt.Version = 1u;
+  runtime->ArrivalReceipt.Bytes = (ULONG)sizeof(runtime->ArrivalReceipt);
+#endif
   /* L1b: report whether interrupt-driven completion is armed, inert (no
    * ACPI mailbox line) or disabled, once per start (after the switch block, outside the depth-2 host models), independent of
    * Wom1JobDiagnostics (render_mailbox_isr.h AdmissionIrqCompletionState).

@@ -73,4 +73,31 @@ unsigned int AdmissionJobAheadPrebindRefusal(
 unsigned int AdmissionJobAheadChainRefusal(
     const ADMISSION_JOB_AHEAD_STATE *State);
 
+/* Arrival wake (device value Wom1JobArrivalWake, default on with build-ahead;
+ * REG_DWORD 0 turns it off). A G4 submission queued while the worker polls a
+ * running job does not wake the worker (AdmissionPlatformRuntimeSubmit wakes
+ * only an idle one), so the prebind of the new head waits for the next poll
+ * wake. EXP3112: render R7 arrives 0.03-0.11 ms after compute C6 starts, C6
+ * runs 0.70 ms, poll wakes are up to 250 us apart plus ~220 us timer
+ * lateness and a bind takes ~0.17 ms, so R7 was prebound in 4.4 % of frames
+ * and started 0.32 ms after C6 instead of ~0.05. The arrival path sets the
+ * worker's poll event once for such a head. The firmware still runs one job
+ * at a time: the wake only moves the prebind earlier; the kick stays at the
+ * running job's completion (the chain). The KMD fills this under
+ * SchedulerLock at the arrival. */
+typedef struct _ADMISSION_JOB_AHEAD_ARRIVAL {
+  unsigned int Enabled;          /* Wom1JobArrivalWake and Wom1JobBuildAhead */
+  unsigned int WorkerPolling;    /* the worker polls the running job RunningFence */
+  unsigned int RunningFence;
+  unsigned int SuccessorBound;   /* that job's successor is already bound */
+  unsigned int HeadFence;        /* the pending head after the arrival */
+  unsigned int HeadState;        /* ADMISSION_JOB_AHEAD_PENDING_* */
+  unsigned int QueuedFence;      /* scheduler: next fence to activate */
+  unsigned int WokenFence;       /* the head already woken for, 0 = none */
+} ADMISSION_JOB_AHEAD_ARRIVAL;
+
+/* 1: set the worker's poll event (once for HeadFence); 0: no wake. */
+unsigned int AdmissionJobAheadArrivalWake(
+    const ADMISSION_JOB_AHEAD_ARRIVAL *Arrival);
+
 #endif /* APPLE_AGX_RENDER_JOB_AHEAD_H */

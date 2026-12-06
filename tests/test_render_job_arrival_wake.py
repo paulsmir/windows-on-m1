@@ -71,14 +71,17 @@ static int table(void) {
 
 /* ---- M: poll-schedule model (microseconds) ----
  * One predecessor job of duration D starts at 0; its successor arrives at A (the KMD's submit). At each wake the worker tries
- * the prebind (BIND us, synchronous in the wake), then sleeps at most CAP us while nothing is bound (rc90 sleepCapUs) and to
- * the predicted end once bound; every sleep ends LATE us after its request unless the event wakes it first. The successor is
- * kicked only after the predecessor's completion (depth one). policy: 0 no arrival wake (today), 1 the decision, 2 planted
- * false: wake on every arrival call, no latch. */
-#define CAP 250ull
+ * the prebind (BIND us, synchronous in the wake), then waits STEP us while nothing is bound and to the predicted end once
+ * bound; every wait ends LATE us after its request unless the event wakes it first (the completion doorbell ends the job's
+ * poll at D). STEP: the standing path is the IRQ wait (Wom1IrqCompletion armed): AdmissionJobPollPlan spins on a short job
+ * whose learned slack (the largest of the last 8 lateness samples) leaves no sleep, and a spin becomes a bounded wait of
+ * ADMISSION_IRQ_SPIN_WAIT_US = 500; without a large slack it sleeps at most the rc90 cap, 250. The successor is kicked only
+ * after the predecessor's completion (depth one). policy: 0 no arrival wake (today), 1 the decision, 2 planted false: wake
+ * on every arrival call, no latch. */
 #define BIND 170ull
 typedef struct { unsigned wakes, kicks_before_end, bound_before_end; } outcome;
-static outcome run(unsigned long long D, unsigned long long A, unsigned long long LATE, int policy, unsigned dups) {
+static outcome run(unsigned long long D, unsigned long long A, unsigned long long LATE, int policy, unsigned dups,
+                   unsigned long long STEP) {
   outcome o = {0u, 0u, 0u};
   unsigned long long t = 0ull, bound_at = 0ull;
   int arrived = 0, bound = 0;
@@ -87,7 +90,7 @@ static outcome run(unsigned long long D, unsigned long long A, unsigned long lon
     unsigned long long wake;
     if (arrived && !bound) { bound = 1; t += BIND; bound_at = t; }
     if (t >= D) break;
-    wake = t + (bound ? (D - t) : CAP) + LATE;
+    wake = t + (bound ? (D - t) : STEP) + LATE;
     if (!arrived && A >= t && A < wake) {
       int event = 0;
       arrived = 1;
@@ -111,25 +114,29 @@ static int model(void) {
   /* EXP3112 shape: C6 0.70 ms, R7 arrives 0.03-0.11 ms after C6 starts; timer lateness 0..440 us (mean 220). */
   static const unsigned long long arrive[] = {30ull, 50ull, 70ull, 110ull};
   static const unsigned long long late[] = {0ull, 110ull, 220ull, 330ull, 440ull};
-  unsigned i, j, today = 0u, fixed = 0u, n = 0u;
-  for (i = 0u; i < 4u; ++i) for (j = 0u; j < 5u; ++j) {
-    outcome o0 = run(700ull, arrive[i], late[j], 0, 0u);
-    outcome o1 = run(700ull, arrive[i], late[j], 1, 0u);
-    outcome o3 = run(700ull, arrive[i], late[j], 1, 3u);
-    outcome op = run(700ull, arrive[i], late[j], 2, 3u);
-    ++n; today += o0.bound_before_end; fixed += o1.bound_before_end;
+  static const unsigned long long step[] = {500ull, 250ull};
+  unsigned i, j, k, today = 0u, fixed = 0u, n = 0u;
+  for (k = 0u; k < 2u; ++k) for (i = 0u; i < 4u; ++i) for (j = 0u; j < 5u; ++j) {
+    outcome o0 = run(700ull, arrive[i], late[j], 0, 0u, step[k]);
+    outcome o1 = run(700ull, arrive[i], late[j], 1, 0u, step[k]);
+    outcome o3 = run(700ull, arrive[i], late[j], 1, 3u, step[k]);
+    outcome op = run(700ull, arrive[i], late[j], 2, 3u, step[k]);
+    ++n; fixed += o1.bound_before_end;
+    if (k == 0u) today += o0.bound_before_end;
     CHECK(o1.bound_before_end == 1u);                            /* arrival + bind < 700: always bound with the wake */
     CHECK(o0.wakes == 0u && o1.wakes == 1u && o3.wakes == 1u);   /* at most one wake per pending successor */
     CHECK(op.wakes > 1u);                                        /* planted false check: the no-latch policy is caught */
     CHECK(o0.kicks_before_end == 0u && o1.kicks_before_end == 0u);   /* depth one: no kick before completion */
   }
   CHECK(fixed == n);
-  CHECK(today * 2u < n);                                         /* without the wake most 0.70 ms predecessors lose it */
-  for (i = 0u; i < 4u; ++i) for (j = 0u; j < 5u; ++j) {          /* a 2.2 ms predecessor (C4) is bound either way */
-    CHECK(run(2200ull, arrive[i], late[j], 0, 0u).bound_before_end == 1u);
-    CHECK(run(2200ull, arrive[i], late[j], 1, 0u).bound_before_end == 1u);
+  /* the standing IRQ-wait path without the wake: bound in time only when the 500 us wait ends early enough
+   * (LATE = 0 here; EXP3112: 4.4 % of frames) */
+  CHECK(today * 4u <= n / 2u);
+  for (k = 0u; k < 2u; ++k) for (i = 0u; i < 4u; ++i) for (j = 0u; j < 5u; ++j) {   /* a 2.2 ms predecessor (C4) */
+    CHECK(run(2200ull, arrive[i], late[j], 0, 0u, step[k]).bound_before_end == 1u);
+    CHECK(run(2200ull, arrive[i], late[j], 1, 0u, step[k]).bound_before_end == 1u);
   }
-  printf("MODEL_OK today %u/%u fixed %u/%u\n", today, n, fixed, n);
+  printf("MODEL_OK today(IRQ wait) %u/%u fixed %u/%u\n", today, n / 2u, fixed, n);
   return 0;
 }
 
@@ -201,6 +208,9 @@ class ArrivalWakeWiring(unittest.TestCase):
         clear = body.index("KeClearEvent(&runtime->JobPollTimerEvent);")
         flag = body.index("InterlockedExchange(&runtime->ArrivalWakePending, 0)")
         self.assertLess(clear, flag)
+        j = self.worker.index("static NTSTATUS AdmissionJobPollWaitWindows(")
+        wait = self.worker[j:j + 3000]
+        self.assertIn("InterlockedExchange(&runtime->ArrivalWakePending, 0)", wait)
 
 
 if __name__ == "__main__":

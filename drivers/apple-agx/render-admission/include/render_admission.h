@@ -2567,6 +2567,11 @@ BOOLEAN AdmissionPlatformRuntimeAwaitWorkEx(
     _Out_opt_ BOOLEAN *Admitted);
 BOOLEAN AdmissionPlatformRuntimeSubmit(
     _Inout_ ADMISSION_CONTEXT *Context);
+/* Arrival wake (Wom1JobArrivalWake, render_job_ahead.h): a G4 submission
+ * (Fence) was queued; wakes a polling worker once for an unbound head.
+ * IRQL <= DISPATCH_LEVEL; the caller holds no scheduler lock. */
+VOID AdmissionPlatformRuntimeArrival(_Inout_ ADMISSION_CONTEXT *Context,
+    _In_ ULONG Fence);
 /* Phase 5a: the runtime can take work later (started, not stopping,
  * resetting or failed); a busy slot or worker is not a refusal. WorkerBusy
  * reports a scheduled worker or a submitted backend job. */

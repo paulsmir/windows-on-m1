@@ -82,3 +82,19 @@ unsigned int AdmissionJobAheadChainRefusal(
   if (s->Chained >= ADMISSION_JOB_AHEAD_CHAIN_LIMIT) return 41u;
   return 0u;
 }
+
+unsigned int AdmissionJobAheadArrivalWake(
+    const ADMISSION_JOB_AHEAD_ARRIVAL *a) {
+  if (a == 0 || !a->Enabled) return 0u;
+  /* An idle worker is woken by the dispatch (WorkScheduled 0 -> 1). */
+  if (!a->WorkerPolling || a->RunningFence == 0u) return 0u;
+  /* A bound successor needs no wake: the chain kicks it at completion. */
+  if (a->SuccessorBound) return 0u;
+  /* Only a head the prebind could take now (render_job_ahead.c 23-25). */
+  if (a->HeadFence == 0u || a->HeadFence == a->RunningFence) return 0u;
+  if (a->HeadState != ADMISSION_JOB_AHEAD_PENDING_QUEUED) return 0u;
+  if (a->QueuedFence == 0u || a->QueuedFence != a->HeadFence) return 0u;
+  /* Once per pending successor. */
+  if (a->WokenFence == a->HeadFence) return 0u;
+  return 1u;
+}
