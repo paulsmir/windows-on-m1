@@ -1899,8 +1899,16 @@ translated:
    if (nir->info.stage != MESA_SHADER_COMPUTE && !fragment) {
       /* other stages: the D3D lowering's in-bounds path only (no backend
        * compile: their I/O lowering is Gallium's) */
-      if (d3d_robust)
+      if (d3d_robust) {
+         /* REROLL: the UMD runs it on every stage; report what it folds */
+         unsigned runs = 0, units = 0;
+         NIR_PASS(_, nir, agx_win32_reroll_unrolled, &runs, &units);
+         if (runs) {
+            nir_validate_shader(nir, "after agx_win32_reroll_unrolled");
+            printf("REROLL runs %u units %u\n", runs, units);
+         }
          NIR_PASS(_, nir, agx_win32_lower_d3d_buffer_access);
+      }
       /* rc119: inspect graphics stages too (discard, depth/sample-mask
        * writes, side effects that cost AGX hidden-surface removal). */
       if (print_nir || print_lowered)
