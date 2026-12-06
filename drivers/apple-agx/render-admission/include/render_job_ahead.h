@@ -100,4 +100,33 @@ typedef struct _ADMISSION_JOB_AHEAD_ARRIVAL {
 unsigned int AdmissionJobAheadArrivalWake(
     const ADMISSION_JOB_AHEAD_ARRIVAL *Arrival);
 
+/* In-boot re-read of Wom1JobArrivalWake (measurement plumbing for KIT-ARW).
+ * Only with the gate value Wom1ArrivalWakeLive=1, read once at start; without
+ * it the switch is read once (standing behaviour). The worker re-reads the
+ * switch at a worker-idle boundary, at most once a second. */
+#define ADMISSION_JOB_AHEAD_REREAD_INTERVAL_US 1000000ull
+typedef struct _ADMISSION_JOB_AHEAD_REREAD {
+  unsigned int Live;            /* Wom1ArrivalWakeLive=1 */
+  unsigned int WorkerBusy;      /* the worker polls a job */
+  unsigned int SuccessorBound;  /* a pending head is prebound */
+  unsigned int WakePending;     /* an arrival wake is not consumed yet */
+  unsigned long long NowUs, LastReadUs;   /* LastReadUs 0 = never read */
+} ADMISSION_JOB_AHEAD_REREAD;
+unsigned int AdmissionJobAheadArrivalRereadDue(
+    const ADMISSION_JOB_AHEAD_REREAD *Reread);
+/* The switch after a read: a failed read keeps Current; an absent value is
+ * the default (on); a present value is on unless it is 0. */
+#define ADMISSION_JOB_AHEAD_READ_FAILED 0u
+#define ADMISSION_JOB_AHEAD_READ_ABSENT 1u
+#define ADMISSION_JOB_AHEAD_READ_PRESENT 2u
+unsigned int AdmissionJobAheadArrivalApply(unsigned int Current,
+    unsigned int ReadStatus, unsigned int Value);
+/* The switch state a flip acts on: a flip in either direction drops a
+ * pending wake and the once-latch, so no wake crosses a flip. */
+typedef struct _ADMISSION_JOB_AHEAD_ARRIVAL_SWITCH {
+  unsigned int Enabled, WakePending, WokenFence;
+} ADMISSION_JOB_AHEAD_ARRIVAL_SWITCH;
+void AdmissionJobAheadArrivalSwitchSet(ADMISSION_JOB_AHEAD_ARRIVAL_SWITCH *Switch,
+    unsigned int Enabled);
+
 #endif /* APPLE_AGX_RENDER_JOB_AHEAD_H */

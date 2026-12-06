@@ -97,7 +97,7 @@ class ArrivalReread(unittest.TestCase):
         i = w.index("static VOID AdmissionPlatformWorkerFinished(")
         body = w[i:i + 2500]
         self.assertIn("AdmissionArrivalWakeRereadWindows(Runtime)", body)
-        j = w.index("static VOID AdmissionArrivalWakeRereadWindows(")
+        j = w.index("static VOID AdmissionArrivalWakeRereadWindows(ADMISSION_PLATFORM_RUNTIME *Runtime) {")
         rr = w[j:j + 3000]
         self.assertIn("AdmissionJobAheadArrivalRereadDue(&due)", rr)
         self.assertIn("AdmissionJobAheadArrivalApply(", rr)
