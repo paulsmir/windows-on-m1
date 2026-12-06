@@ -1,0 +1,7 @@
+{
+  "note": "REROLL (agx_win32_reroll.h) compiles by the cost fixture on gpu/shader-ab (candidate line 1cdb603c8 defaults: C-ROW per block on, LAYER-LICM off). Rows: [instrs, code bytes, threads, half-registers, spills, binary-fnv, folded runs, folded units]. compute: the 82 GravityMark compute captures (EXP1969), production shape, changed by APPLE_AGX_REROLL=2 and =1 alike. fs_std: the capture fragment shaders through --fs-backend (stand-in shape), changed by =1 only. planet_off / planet_on: 428487dae22a5191 (EXP2139 capture) through --fs-backend --fs-production-lift --production --soft-fault-loads --root-views=7,1 (one instruction off the guest receipt 5860, as in gap review sec. 36); planet_off = [instrs, half-registers, threads, binary-fnv].",
+  "compute": {"806ee7b1bdb1944a": [2332, 16172, 512, 207, 0, "e4e10514", 1, 5]},
+  "fs_std": {"71405b8756e2cea9": [7163, 50952, 384, 255, 71, "339e451c", 2, 10]},
+  "planet_off": [5861, 231, 448, "ed1e489d"],
+  "planet_on": [3951, 27144, 384, 247, 0, "039d8ee9", 2, 10]
+}

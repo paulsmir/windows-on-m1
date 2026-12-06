@@ -70,6 +70,9 @@
 #include "asahi/isa/disasm.h"
 
 #include "agx_win32_d3d_robustness.h"
+#define AGX_WIN32_REROLL_TRACE(...) (getenv("AGX_REROLL_TRACE") ? fprintf(stderr, __VA_ARGS__) : 0)
+#define AGX_WIN32_REROLL_TRACE_INSTR(a, b) (getenv("AGX_REROLL_TRACE") ? (nir_print_instr(a, stderr), fputs("\n  vs  ", stderr), nir_print_instr(b, stderr), fputs("\n", stderr)) : (void)0)
+#include "agx_win32_reroll.h"
 #include "agx_win32_d3d_texture_crawl.h"
 #include "agx_win32_soft_fault.h"
 #include "asahi/lib/agx_abi.h"
@@ -1637,6 +1640,68 @@ synthetic_break_loops(unsigned count)
    return b.shader;
 }
 
+/* REROLL (agx_win32_reroll.h, tests/test_reroll.py): `count` unrolled copies of
+ * [load at row c_k, if (value > 0) { data-dependent loop; a 128-op chain }, merge
+ * phi s_k = then ? t : s_{k-1}] as DXC leaves a resource-indexed loop. mode 0:
+ * c_k = 29 + 4k (affine: one run of `count`); 1: c_k = 29 + k * k (no three are
+ * affine: pairs only); 2: as 0 plus a use of s_1 after the copies (units 0-1 and
+ * 2.. fold apart); 3: as 0 inside an outer loop that each copy may break
+ * (nothing folds). */
+static nir_shader *
+synthetic_unrolled(unsigned count, unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "reroll-unrolled");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+   nir_variable *sv = nir_local_variable_create(b.impl, glsl_float_type(), "s");
+   nir_variable *tv = nir_local_variable_create(b.impl, glsl_float_type(), "t");
+   nir_variable *keep = nir_local_variable_create(b.impl, glsl_float_type(), "keep");
+   nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   /* s_-1 is loaded, so the first copy is not specialised on a constant */
+   nir_store_var(&b, sv, nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .access = ACCESS_NON_WRITEABLE,
+                                       .align_mul = 4, .align_offset = 0), 1);
+   nir_store_var(&b, keep, nir_imm_float(&b, 0.0f), 1);
+   if (mode == 3)
+      nir_push_loop(&b);
+   for (unsigned k = 0; k < count; ++k) {
+      const int row = mode == 1 ? 29 + (int)(k * k) : 29 + 4 * (int)k;
+      nir_def *off = nir_ishl_imm(&b, nir_iadd_imm(&b, x, row), 2);
+      nir_def *v = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off, .access = ACCESS_NON_WRITEABLE,
+                                 .align_mul = 4, .align_offset = 0);
+      nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 0.0f), v));
+      {
+         nir_store_var(&b, tv, nir_imm_float(&b, 0.0f), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *t = nir_fadd(&b, nir_load_var(&b, tv), nir_fmul(&b, v, nir_load_var(&b, sv)));
+            nir_store_var(&b, tv, t, 1);
+            nir_break_if(&b, nir_flt(&b, v, t));
+         }
+         nir_pop_loop(&b, NULL);
+         nir_def *t = nir_load_var(&b, tv);
+         for (unsigned c = 0; c < 128; ++c)
+            t = nir_ffma(&b, t, v, nir_imm_float(&b, 0.25f + (float)c));
+         if (mode == 3)
+            nir_break_if(&b, nir_flt(&b, nir_imm_float(&b, 100.0f), t));
+         nir_store_var(&b, sv, t, 1);
+      }
+      nir_pop_if(&b, NULL);
+      if (mode == 2 && k == 1)
+         nir_store_var(&b, keep, nir_load_var(&b, sv), 1);
+   }
+   if (mode == 3) {
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+   nir_def *out = nir_fadd(&b, nir_load_var(&b, sv), nir_load_var(&b, keep));
+   nir_store_ssbo(&b, out, nir_imm_int(&b, 1), nir_amul_imm(&b, x, 4), .write_mask = 1,
+                  .access = ACCESS_NON_READABLE, .align_mul = 4, .align_offset = 0);
+   dxbc_nir_finalize(b.shader);
+   return b.shader;
+}
+
 /* RC96: FNV-1a of the shader binary, so equal compiles can be compared
  * byte for byte (APPLE_AGX_LATENCY_SCHED=0 against the pinned compiler) */
 static unsigned
@@ -1679,7 +1744,7 @@ main(int argc, char **argv)
 {
    if (argc == 2 && !strcmp(argv[1], "--qsort-selftest"))
       return agx_qsort_selftest();
-   bool production = false, root_views = false;
+   bool production = false, root_views = false, fs_lift = false;
    bool d3d_robust = true, print_nir = false, print_lowered = false, in_bounds = false;
    bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false, hex_main = false;
    bool print_part = false;
@@ -1710,6 +1775,7 @@ main(int argc, char **argv)
       if (!strncmp(argv[a], "--emit-part=", 12))
          emit_part = argv[a] + 12; /* ours-as-AGXR: the compiled part's binary bytes */
       fs_backend |= !strcmp(argv[a], "--fs-backend"); /* rc123: FS through the backend */
+      fs_lift |= !strcmp(argv[a], "--fs-production-lift"); /* gap review sec. 33: FS in the production passes (close, not exact) */
       print_lowered |= !strcmp(argv[a], "--print-lowered"); /* after the D3D lowering */
       crawl_bindful |= !strcmp(argv[a], "--crawl-bindful"); /* T5b step A */
       srv_static_first |= !strcmp(argv[a], "--srv-static-first"); /* T5b step B2 */
@@ -1727,7 +1793,7 @@ main(int argc, char **argv)
       return selftest_index_masks();
    if (argc > 1 && !strcmp(argv[1], "--selftest-max-layer"))
       return selftest_max_layer();
-   if (production && (!root_views || !d3d_robust || in_bounds || soft_fault || fs_backend)) {
+   if (production && (!root_views || !d3d_robust || in_bounds || soft_fault || (fs_backend && !fs_lift))) {
       fprintf(stderr, "--production: %s\n",
               !root_views ? "--root-views=UAV,CBV is required (the shader's measure-d3d12-root-views masks, 0,0 for none)"
                           : "--no-d3d-robust, --assume-in-bounds, --soft-fault and --fs-backend are not the production shape");
@@ -1764,6 +1830,9 @@ main(int argc, char **argv)
       nir = synthetic_loop_samples(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-break-loops=%u", &reads) == 1 && reads && reads <= 16) {
       nir = synthetic_break_loops(reads);
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-unrolled=%u", &reads) == 1 && reads >= 2 && reads <= 16) {
+      const char *mode = strchr(argv[1], ',');
+      nir = synthetic_unrolled(reads, mode ? (unsigned)atoi(mode + 1) : 0u);
    } else {
       FILE *f = argc > 1 ? fopen(argv[1], "rb") : NULL;
       if (!f)
@@ -1820,7 +1889,8 @@ main(int argc, char **argv)
       nir = r.nir;
    }
 translated:
-   if (production && nir->info.stage != MESA_SHADER_COMPUTE) {
+   if (production && nir->info.stage != MESA_SHADER_COMPUTE &&
+       !(fs_lift && fs_backend && nir->info.stage == MESA_SHADER_FRAGMENT)) {
       fprintf(stderr, "--production: compute shaders only (stage %s)\n", mesa_shader_stage_name(nir->info.stage));
       return 2;
    }
@@ -1850,6 +1920,17 @@ translated:
    dxbc_nir_mark_root_views(nir, root_cbvs, root_uavs);
    const unsigned marked = count_marked(nir);
    /* agx_shader_initialize (native projection, D3D context) */
+   /* REROLL (APPLE_AGX_REROLL=1): before the buffer lowering, as in the UMD */
+   unsigned reroll_runs = 0, reroll_units = 0;
+   if (d3d_robust) {
+      NIR_PASS(_, nir, agx_win32_reroll_unrolled, &reroll_runs, &reroll_units);
+      if (reroll_runs) {
+         nir_validate_shader(nir, "after agx_win32_reroll_unrolled");
+#ifndef NDEBUG
+         nir_validate_ssa_dominance(nir, "after agx_win32_reroll_unrolled");
+#endif
+      }
+   }
    if (d3d_robust)
       NIR_PASS(_, nir, agx_win32_lower_d3d_buffer_access);
    if (in_bounds) {
@@ -2048,7 +2129,9 @@ translated:
           s->gprs, s->threads, s->scratch, s->spills, s->fills, s->loops, s->code_size, s->preamble_inst,
           classes.alu, classes.mem, classes.tex, classes.shared, classes.barriers, classes.atomics, marked,
           speculated, tex_speculated, binary_fnv(part.binary, part.info.binary_size),
-          production ? "production" : "stand-in");
+          production ? (fs_lift && fragment ? "production-fs-lift" : "production") : "stand-in");
+   if (reroll_runs)
+      printf("REROLL runs %u units %u\n", reroll_runs, reroll_units);
    /* T5b: samples by form (register / bindless) in innermost loops, other
     * loops, outside loops; step A's moved count */
    if (print_samples || crawl_bindful || srv_static_first)

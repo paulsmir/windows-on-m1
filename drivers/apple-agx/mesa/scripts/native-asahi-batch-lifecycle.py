@@ -1449,7 +1449,7 @@ def project_d3d_robustness(out,save):
     sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
     state=replace(state,'#include "agx_state.h"\n',
         '#include "agx_state.h"\n#include "agx_win32_d3d_robustness.h"\n'
-        '#include "agx_win32_d3d_texture_crawl.h"\n')
+        '#include "agx_win32_d3d_texture_crawl.h"\n#include "agx_win32_reroll.h"\n')
     a,b=function(state,'should_lower_robustness')
     state=state[:b]+'''
 
@@ -1475,7 +1475,12 @@ agx_win32_should_lower_robustness_d3d(const nir_intrinsic_instr *intr,
         '''                      nir_shader *nir, bool support_lod_bias, bool robust,
                       bool d3d_robust)''')
     state=replace(state,'''   NIR_PASS(_, nir, nir_lower_robust_access, should_lower_robustness, &robust);''',
-        '''   if (d3d_robust)
+        '''   /* REROLL (winsys/agx_win32_reroll.h, APPLE_AGX_REROLL=1|2, default
+    * off): DXC-unrolled copies folded back into a loop, before the buffer
+    * lowering (the cost fixture runs it at the same place) */
+   if (d3d_robust)
+      NIR_PASS(_, nir, agx_win32_reroll_unrolled, NULL, NULL);
+   if (d3d_robust)
       NIR_PASS(_, nir, agx_win32_lower_d3d_buffer_access);
    NIR_PASS(_, nir, nir_lower_robust_access,
             d3d_robust ? agx_win32_should_lower_robustness_d3d : should_lower_robustness,
