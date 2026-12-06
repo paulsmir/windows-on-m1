@@ -97876,3 +97876,105 @@ EXP3113 HARDWARE ACTUAL 2026-12-06T03:15Z (KIT-TRAVMUT-c9dad8363, candidate AGX-
 - Health: every STEP_END resets 0 / TDR 0 / bugcheck 0; per-arm armguards resets=0 tdr4101=0 bugcheck_lines=0 device_removed_lines=0; V857GATE OK; DW_BREACH_LINES 0; DEFJUDGE OK on all arms (ref 1.463.626.0).
 - End: candidate removed; "BASE_RESTAGED 30.0.3047.0 (staged on Problem 28; binds at the next boot of the standing profile; candidate removed)"; "AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3047.0-matches-record"; "GATE_BOOT_3113_DONE rc=0". Post-kit RebootPending=0 RebootRequired=0 PackagesPending=0 (PendingFileRename=4; WU install 01:38:24Z = the Defender pre-series step). Guest left running.
 - Verdict: DONE (diagnostic; registered read PAD_COSTS EXIT_NOT_SPECIAL WAITS_OWN). Next per the architect: KIT-R7RC or KIT-STALL.
+
+EXP3114 HARDWARE BEFORE 2026-12-06T03:22:45Z:
+KIT-STALL-48752b73a BEFORE (from KIT-RSTAGE-a6d58b5c2; architect order 2026-12-05 "the start stall moves up"; reviewer gap review
+sec. 48-52, 59, 86, KIT-STALL design sec. 52 re-pinned for today's build): EXPERIMENT BOOT of 30.0.3053.0, one boot, three
+GravityMark launches. Candidate 30.0.3053.0 = AGX-STL-48752b73a-signed (claude/gpu-gap-stall-on-1cdb603c8 tip
+48752b73a8d0af3cb67eaa24caa57731c01c639a = the 3051 source 1cdb603c8 + six stall commits; host tests and rawar suite on gpu/cand-stall
+df4d33564 = + five fixture fixes, NEW = KF7; standing class, NO diagnostic class; SHA256SUMS
+a5e0a97d0cc2415a44f6e749c5fa8faf91c4af7ccd1b7d2cad11a29fd0df9505) staged over STANDING 30.0.3047.0 (BASE-3047-bench) on the standing
+pair 23e826a5 + 170a91b4 (contract reference EXP3065), with the device values Wom1PoolAllocProbe=1, Wom1PoolCacheSlabs=1600,
+Wom1PoolCacheHoldMs=300000 (Wom1PoolReserveSlabs absent = 0). Rolled back to 3047 at the end, always. CS NOT_RUN.
+
+ATOMIC CONTRACT: a within-package model test of pool retention (P3). The one experimental variable is the launch's place relative to
+the retained cache: launch 2 starts inside the hold of launch 1; launches 1 and 3 start with the cache dropped. Every switch of the
+package is at its default; the three device values are constant over the boot. Nothing in this kit is compared with another
+package's timings (architect ruling 2026-12-05).
+  UMD not byte-identical to 3051 (P4a / DFW code present, default paths), compiler output identical by FNV: host rawar FNV pins
+  (test_sched_row_block / test_layer_licm 82/82 on df4d33564) and on hardware the compute FNV set of launches 2 and 3 must equal
+  launch 1's (fnv_check.py same: stop rule).
+  Default-path changes of 3053 at default values: none (P1 probe only with Wom1PoolAllocProbe=1; P3 values at default = today's
+  constants 64 / 2000 ms; P2 off at 0; P4a adds a receipt for levels >= 256 KiB and four counter reads per level; DFW off).
+
+HYPOTHESIS (H-RETAIN, the reviewer's model, labelled): the frame-2 allocation of a GravityMark launch is Windows' per-chunk search
+for 2 MiB slabs once its large-page cache is empty; a launch that finds the previous launch's slabs retained in the pool takes no
+chunked slab, its frame-2 allocation falls to <= 0.25 s and its frame 2 is >= 1.0 s shorter.
+
+WHY THIS HYPOTHESIS:
+1. Today's traced starts (EXP3100 p1 / p2, EXP3104 off1; stall_read.py on the real logs, selftest): frame 2 = 3.253 / 3.006 / 3.037 s,
+   frame 3 0.854 / 0.907 / 0.904 s, of frame 2 allocation 1.075 / 0.978 / 0.973 s and binding 1.016 / 0.947 / 1.036 s, the scene
+   set-up call 0.393 / 0.418 / 0.483 s; macOS frame 2 + 3 = 0.23 s (gap review sec. 48).
+2. The pool receipt of the cold EXP3100 p1 launch: 0 -> 956 chunked slabs (956 large-page fast misses) and 708 contiguous; after
+   every launch the pool drops back to one spare slab within 2 s (spare limit 64, cache drops counted): the next launch pays again.
+3. P3 makes the cache size and hold device values (default = the constants); release paths unchanged (idle drop after the hold,
+   early reclaim when Windows' high-memory signal clears, no new slab with the low-memory signal set).
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS); SHA256SUMS
+  a5e0a97d0cc2415a44f6e749c5fa8faf91c4af7ccd1b7d2cad11a29fd0df9505; drift2_cand.py: receipt SourceCommit
+  48752b73a8d0af3cb67eaa24caa57731c01c639a, DriverVer 30.0.3053.0. The original values of the four pool values are recorded on the
+  running standing devnode (ABSENT expected) before removal; the candidate is staged with BASE_SWITCHES + the three values, each read
+  back on the staged devnode; validity reads them back again in the measurement boot (and Wom1PoolReserveSlabs absent / 0).
+STEPS (stall-steps.sh): validity -> qgate -> settle -> suite (TOOL_SUITE 119 PASS / 0 FAIL under 3053) -> POST-BOOT SETTLE v2 ->
+  STALL:
+  - before launch 1: wait until the pool receipt shows the cache dropped (empty slabs <= 1; the suite's slabs are retained up to the
+    300 s hold; cap 480 s, else KIT_STOP); the probe value must still be absent (else the P1 arm is reported void); cold gate.
+  - the guest HIGH-MEMORY POLLER runs from launch 1's start to launch 2's end: Windows' HighMemoryResourceNotification
+    (CreateMemoryResourceNotification(1) + QueryMemoryResourceNotification) every 5 s, one HIGHMEM row each, with available MB.
+  - launch 1 = control (cold pool), GravityMark HD FAST traced (the stall frames are at the start; FAST keeps launch 2 inside the hold).
+  - launch 2 = retention, started at once after launch 1's end (no cold gate); STALL_GAP12 logged.
+  - FNV armcheck launch 2 = launch 1 (stop rule).
+  - wait until the cache dropped (cache_drops above launch 2's end and empty <= 1; cap 480 s, else KIT_STOP); cold gate; launch 3 =
+    second control; FNV armcheck launch 3 = launch 1 (stop rule).
+  - pool receipt Wom1M2PoolDemand before and after every launch; probe receipt Wom1PoolAllocProbe after launch 1
+    (tools/agx_pool_alloc_probe.py: POOL_PROBE / POOL_PROBE_YIELD lines; its trigger counts reported against the stall's).
+  - stall_read.py verdict -> evidence/gate/stall-verdict.txt.
+  -> clean end (GPU resets, Display 4101 (TDR), BUGCHECK lines, C:\CrashDumps unchanged from the boot baseline).
+READINGS (stall_read.py, registered): per launch, from the app's present receipts: load gap = the largest present gap among the first
+  400 presents (GravityMark's load -> benchmark transition); FRAME 2 = the largest gap among the ten presents after it (an upper bound
+  of the stall frame: a launch whose stall shrank is never read shorter than it is); frame 3 = the largest of the ten gaps after
+  frame 2. Inside frame 2 (tools/agx_startup_breakdown.py analyse): allocation (bucket bo-allocate), binding (bo-bind-paging),
+  paging-fence waits, the scene set-up call (the longest measure-scene-escape interval), uploads and the P4a level-upload rows (three
+  passes, ms). Pool deltas per launch (new / chunked / contiguous slabs).
+VALIDITY (any failure = STALL_VERDICT INVALID): every HIGHMEM row from launch 1's start to launch 2's end set (>= 1 row); launch 2
+  started <= 300 s after launch 1 ended; no cache drop between launches 1 and 2 (cache_drops equal, empty slabs > 1 at launch 2's
+  start); spare limit 1600 in every receipt; before launch 3 the cache dropped.
+PREDICTIONS (reported): launch 2 takes no chunked slab; launch 2's frame-2 allocation <= 0.25 s; frame 2 of launch 2 >= 1.0 s shorter
+  than both controls (>= 53 points on that launch, up to ~100 if the scene call falls below 0.1 s with it); launch 3's frame 2 back
+  near launch 1's.
+KEEP RULE: KEEP if launch 2's frame-2 allocation <= 0.40 s AND frame 2 of launch 2 <= min(frame 2 of launches 1 and 3) - 1.0 s;
+  DROP if launch 2's allocation > 0.80 s; otherwise NEITHER. KEEP confirms the model; it proposes no default (a default needs a hold
+  of minutes and a cache of gigabytes: a policy decision, not this measurement; the first launch after boot is P2's, KIT-STALL-R).
+PROBE CAVEAT: the P1 probe fires at launch 1's first chunked slab and holds the pool lock for about a second (112 allocations of
+  2 MiB); that lands in launch 1's load phase (the first chunked slab comes at about 1.5 GiB, before the benchmark starts), not in
+  frame 2: its trigger counts (TriggerSlabAllocCalls / FastMisses / Chunked) are reported against the launch's chunked total.
+MEMORY COST: 1600 slabs = 3.2 GiB held by the driver between launches 1 and 2 for up to 300 s after the last reservation; released by
+  the periodic worker after the hold, at once when Windows' high-memory signal clears, and no new slab with the low-memory signal set.
+  If the high-memory signal is not set with that much held, launch 2 is void by the validity rule.
+VERDICT LINE (stall-end.sh): STALL_KIT_VERDICT DONE gates=[steps_rc=0 steps=DONE stall=<KEEP|DROP|NEITHER|INVALID>] when the steps
+  ended cleanly with a STALL_VERDICT line and the restore proof passed; anything else FAIL.
+END MODE / ROLLBACK (always): the candidate devnode removed (its Device Parameters go with it); STANDING 30.0.3047.0 restaged with
+  BASE_SWITCHES (+ every original pool value that was present); every one of the four pool values read back and proven equal to its
+  value before the kit (STALL_RESTORE PASS); a failed proof is a FAIL. Guard ACCEPT on the base record.
+FINAL LINE: "STALL_KIT_VERDICT DONE|FAIL gates=[...] end=..." in evidence/stall-kit-verdict.txt (README).
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; image corruption; FNV armcheck FAIL; STALL_RESTORE FAIL.
+STOPS / RECOVERY: a stop ends the steps; the end mode rolls back to 3047 (hash-verified, GPU-visible recovery guest unchanged); an
+  unreachable guest leaves recovery to the bench (end=NONE: the three values stay on the candidate devnode until recovery removes it).
+DISK: 3 traced FAST UMD logs (~0.3 GB) before the lossless gzip; guest copies deleted after a hash match.
+BENCH TIME: pre-boot + staging ~2 min, launch + Wi-Fi ~2 min, validity / qgate / settle / suite ~2 min (qgate up to 15), post-boot
+  settle 0-20 min, cache drop wait <= 8 min, launches 3 x ~2 min, cache drop wait <= 8 min + cold gates, end read-back ~2 min:
+  ~30-45 min.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-STL-48752b73a-signed, SHA256SUMS sha256 a5e0a97d0cc2415a44f6e749c5fa8faf91c4af7ccd1b7d2cad11a29fd0df9505.
+  Cosmetic build defect: the package build log's run-step echo reads STL_3049 (template text); DriverVer, receipt and SHA256SUMS are 3053.
+Run: CAND_DIR=<experiments>/AGX-STL-48752b73a-signed bash stall-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-stall.
+
+BENCH ADDENDUM (EXP3114):
+- Kit KIT-STALL-48752b73a SHA256SUMS bc4b59bfc9e17ada7e01eb16af41b73e24032c60edffc3cea8a76d647fa703c7 (bench re-verify bad 0); selftest on a hash-verified writable copy (result in the start report). Candidate AGX-STL-48752b73a-signed, SHA256SUMS a5e0a97d0cc2415a44f6e749c5fa8faf91c4af7ccd1b7d2cad11a29fd0df9505 (bad 0). Run: CAND_DIR=<experiments>/AGX-STL-48752b73a-signed stall-boot.sh 3114 3113 EXP3113-travmut (chain3114, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3113-travmut guest, left after the EXP3113 rollback (3047 staged on Problem 28, binds at the next boot); net gate state read "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]". Post-kit read of EXP3113: PendingFileRename 4 after the Defender pre-series step; the quiet-guest gate decides as usual.
+- Pre-kit net gate (netgate.ps1 520f0db5 via netgate_insert.py): exactly that line at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told; no reset without the owner.
+- Device values of this kit (Wom1PoolAllocProbe, Wom1PoolCacheSlabs, Wom1PoolCacheHoldMs) are experiment-local: if the guest is unreachable at the end, they are removed and proven ABSENT as part of the bench recovery before any other kit.
+- Host load: no host jobs of any line between STOP TIME and the chain end (EXP3113 slip); per-arm host samples are tabulated after the run (armhost.py).
+- Wi-Fi: not connected (driver scan returns 0 BSS, EXP3112 NOTE). Standing item, not judged.
+- Launcher launch-kbd3114.sh sha256 2edde8e463d697e7 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 3bfa4a8ad.
