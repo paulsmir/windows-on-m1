@@ -521,6 +521,12 @@ void AgxWin32AsahiSetIndirectIndexBuffer(struct pipe_context *pctx,
   ctx->windows_indirect_index_resource=resource;
   ctx->windows_indirect_index_offset=resource ? offset : 0;
 }
+/* B-E (agx_win32_expand_ahead.h): the D3D12 owner's per-draw gate said HOIST for the next counted draw; set right
+ * before draw_vbo and cleared after it, like the index-buffer word above */
+void AgxWin32AsahiSetExpandBefore(struct pipe_context *pctx, int hoist) {
+  struct agx_context *ctx=agx_context(pctx);
+  ctx->windows_expand_before=hoist ? 1u : 0u;
+}
 void AgxWin32AsahiIndirectMetrics(struct pipe_context *pctx, unsigned out[4]) {
 #ifdef APPLE_AGX_GPUVA_WINSYS
   struct agx_context *ctx=agx_context(pctx);

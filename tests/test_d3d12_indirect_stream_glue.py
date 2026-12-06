@@ -49,13 +49,13 @@ struct agx_context {
  struct agx_batch *batch;unsigned windows_indirect_path;
  struct agx_bo *windows_stream_feedback;
  /* PF1 (agx_win32_expand_ahead.h) */
- unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];
+ unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];unsigned windows_expand_before;
 };
 struct agx_batch {struct agx_context *ctx;struct agx_pool pool,windows_stream_pool,windows_stream_usc_pool;struct agx_encoder cdm,vdm;
  /* IE1a (agx_win32_expand_ahead.h); test_active/test_submitted model the batch bitsets */
  struct agx_batch *windows_expand,*windows_expand_owner;unsigned windows_expand_dispatches;struct agx_win32_stream_multi *windows_stream_multi;const struct agx_batch *windows_stream_multi_render;const uint8_t *windows_stream_multi_end;bool test_active,test_submitted;
  /* PF1 (agx_win32_expand_ahead.h) */
- bool windows_expand_fold;unsigned windows_fold_marks,windows_fold_cause;};
+ bool windows_expand_fold;unsigned windows_fold_marks,windows_fold_cause;struct agx_batch *windows_expand_seal;};
 #define AGX_MAX_BATCHES 128
 static bool agx_batch_is_active(struct agx_batch *b){return b->test_active;}
 static bool agx_batch_is_submitted(struct agx_batch *b){return b->test_submitted;}

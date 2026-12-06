@@ -145,6 +145,26 @@ agx_win32_expand_fold_enabled(void)
    return mode == 1;
 }
 
+/* B-E (APPLE_AGX_D3D12_EXPAND_BEFORE exactly "1"; default off, read once):
+ * a counted draw whose fold candidate Wb holds only its render target (not
+ * its arguments or count), and whose D3D12 owner gate said HOIST
+ * (ctx->windows_expand_before), launches its kernels into its own expansion
+ * batch E (IE1a's agx_win32_expand_open) instead of Wb's tail. Wb is sealed
+ * on render->windows_expand_seal without kernels and without fold marks, so
+ * R's hazard flushes on Wb stay deferred (agx_win32_fold_defers) and the
+ * flush order is E, then Wb, then R (agx_win32_expand_flush_first). E reads
+ * only inputs Wb does not write (the owner's gate) and writes fresh stream
+ * outputs Wb never reads. The statistics are registered on E as on a folded
+ * Wb (agx_win32_stream_query_address, launcher E). */
+static inline bool
+agx_win32_expand_before_enabled(void)
+{
+   static int mode = -1;
+   if (mode < 0)
+      mode = agx_win32_expand_ahead_parse(getenv("APPLE_AGX_D3D12_EXPAND_BEFORE")) ? 1 : 0;
+   return mode == 1;
+}
+
 /* The prelude stays whenever the expansion writes query results: the
  * statistics addresses register the query writer on the dispatching batch
  * (agx_win32_stream_query_address). Predication never reaches the stream
@@ -209,6 +229,11 @@ agx_win32_expand_ahead_allowed(const struct agx_context *ctx)
 /* marks, kept until the batch is reused */
 #define AGX_WIN32_FOLD_MARK_RENDER 1u
 #define AGX_WIN32_FOLD_MARK_COMPUTE 2u
+/* B-E: Wb sealed without kernels. Not a fold mark for the D3D12 owner
+ * (agx_win32_fold_kind ignores it: the pair's verdict comes from ranges),
+ * but Wb is application work at its flush (never reset) and its rc105 scan
+ * skips its render (agx_win32_fold_follows), as for a folded Wb. */
+#define AGX_WIN32_FOLD_MARK_SEAL 0x80u
 /* AgxWin32BatchKindHook flag: (AGX_D3D12_JOB_FOLDED = 2) << 8 */
 #define AGX_WIN32_FOLD_KIND_FLAG 0x200u
 typedef char agx_win32_fold_counts_fit[
@@ -228,7 +253,7 @@ agx_win32_fold_count(struct agx_context *ctx, unsigned slot)
 static inline unsigned
 agx_win32_fold_kind(const struct agx_batch *batch)
 {
-   return batch->windows_fold_marks ? AGX_WIN32_FOLD_KIND_FLAG : 0u;
+   return batch->windows_fold_marks & ~AGX_WIN32_FOLD_MARK_SEAL ? AGX_WIN32_FOLD_KIND_FLAG : 0u;
 }
 
 /* FOLD-SEAL (receipt only, GMCPU/OV6C follow-up): why a render's sealed
@@ -255,8 +280,9 @@ static inline struct agx_batch *
 agx_win32_fold_owner(struct agx_batch *wb)
 {
    struct agx_batch *render = wb->windows_expand_fold ? wb->windows_expand_owner : NULL;
-   if (!render || render->windows_expand != wb || !agx_batch_is_active(render) ||
-       agx_batch_is_submitted(render))
+   /* B-E: a seal without kernels names its render through windows_expand_seal */
+   if (!render || (render->windows_expand != wb && render->windows_expand_seal != wb) ||
+       !agx_batch_is_active(render) || agx_batch_is_submitted(render))
       return NULL;
    return render;
 }
@@ -307,6 +333,24 @@ agx_win32_fold_drop(struct agx_context *ctx, struct agx_batch *wb)
    wb->windows_fold_cause = 0;
    if (render && render->windows_expand == wb)
       render->windows_expand = NULL;
+   if (render && render->windows_expand_seal == wb)
+      render->windows_expand_seal = NULL;
+}
+
+/* B-E: R's sealed compute batch (no kernels), or NULL. Valid only while Wb
+ * is active, unsubmitted, still sealed and names R back. */
+static inline struct agx_batch *
+agx_win32_expand_seal_linked(struct agx_batch *render)
+{
+   struct agx_batch *wb = render->windows_expand_seal;
+   if (!wb)
+      return NULL;
+   if (!wb->windows_expand_fold || wb->windows_expand_owner != render ||
+       !agx_batch_is_active(wb) || agx_batch_is_submitted(wb)) {
+      render->windows_expand_seal = NULL;
+      return NULL;
+   }
+   return wb;
 }
 
 /* rc105 (native-asahi-submit-order.py): `writer`, an open writer of a BO
@@ -316,7 +360,7 @@ agx_win32_fold_drop(struct agx_context *ctx, struct agx_batch *wb)
 static inline bool
 agx_win32_fold_follows(const struct agx_batch *batch, const struct agx_batch *writer)
 {
-   return (batch->windows_fold_marks & AGX_WIN32_FOLD_MARK_COMPUTE) &&
+   return (batch->windows_fold_marks & (AGX_WIN32_FOLD_MARK_COMPUTE | AGX_WIN32_FOLD_MARK_SEAL)) &&
           batch->windows_expand_owner == writer;
 }
 
@@ -341,8 +385,9 @@ agx_win32_expand_linked(struct agx_batch *render)
 static inline bool
 agx_win32_expand_flush_first(struct agx_context *ctx, struct agx_batch *batch)
 {
-   /* PF1: a folded compute batch is application work: never reset here */
-   if (batch->windows_fold_marks & AGX_WIN32_FOLD_MARK_COMPUTE) {
+   /* PF1: a folded compute batch is application work: never reset here
+    * (B-E: nor a sealed one without kernels) */
+   if (batch->windows_fold_marks & (AGX_WIN32_FOLD_MARK_COMPUTE | AGX_WIN32_FOLD_MARK_SEAL)) {
       agx_win32_fold_drop(ctx, batch);
    } else if (batch->windows_expand_owner && !batch->windows_expand_dispatches) {
       if (batch->windows_expand_owner->windows_expand == batch)
@@ -351,19 +396,35 @@ agx_win32_expand_flush_first(struct agx_context *ctx, struct agx_batch *batch)
       agx_batch_reset(ctx, batch);
       return true;
    }
+   /* B-E: E (windows_expand) first, then the sealed Wb (windows_expand_seal),
+    * then R. Both links are taken before either flush: flushing E must not
+    * drop R's view of the seal. */
+   struct agx_batch *seal = agx_win32_expand_seal_linked(batch);
    struct agx_batch *expand = agx_win32_expand_linked(batch);
-   if (!expand)
+   if (!expand && !seal)
       return false;
    batch->windows_expand = NULL;
-   if (expand->windows_expand_fold)
-      expand->windows_fold_cause = AGX_WIN32_FOLD_CAUSE_RENDER;
-   else
-      AgxWin32PerfNote("Expand ahead: expansion submitted first");
-   agx_flush_batch(ctx, expand);
-   /* Every failed or refused E submission faults the context, which aborts
-    * R in agx_flush_batch; an E left open would follow R. */
-   if (!ctx->any_faults && agx_batch_is_active(expand))
-      AgxWin32AsahiMarkContextFault(ctx, (5u << 16) | __LINE__);
+   batch->windows_expand_seal = NULL;
+   if (expand) {
+      if (expand->windows_expand_fold)
+         expand->windows_fold_cause = AGX_WIN32_FOLD_CAUSE_RENDER;
+      else
+         AgxWin32PerfNote("Expand ahead: expansion submitted first");
+      agx_flush_batch(ctx, expand);
+      /* Every failed or refused E submission faults the context, which aborts
+       * R in agx_flush_batch; an E left open would follow R. */
+      if (!ctx->any_faults && agx_batch_is_active(expand))
+         AgxWin32AsahiMarkContextFault(ctx, (5u << 16) | __LINE__);
+   }
+   /* B-E: the seal may have been flushed meanwhile (E's own rc105 scan, a
+    * hazard): agx_win32_fold_drop then labelled and unlinked it. */
+   if (seal && !ctx->any_faults && seal->windows_expand_fold && seal->windows_expand_owner == batch &&
+       agx_batch_is_active(seal) && !agx_batch_is_submitted(seal)) {
+      seal->windows_fold_cause = AGX_WIN32_FOLD_CAUSE_RENDER;
+      agx_flush_batch(ctx, seal);
+      if (!ctx->any_faults && agx_batch_is_active(seal))
+         AgxWin32AsahiMarkContextFault(ctx, (5u << 16) | __LINE__);
+   }
    return false;
 }
 
@@ -382,6 +443,16 @@ agx_win32_expand_cleanup(struct agx_context *ctx, struct agx_batch *batch)
       owner->windows_expand = NULL;
    batch->windows_expand_owner = NULL;
    batch->windows_expand_fold = false;
+   /* B-E: a render cleaned up with a seal (no kernels on it): Wb is
+    * application work, only unlinked; it took none of R's stream outputs */
+   struct agx_batch *seal = agx_win32_expand_seal_linked(batch);
+   batch->windows_expand_seal = NULL;
+   if (seal) {
+      agx_win32_fold_count(ctx, AGX_WIN32_FOLD_CAUSED + AGX_WIN32_FOLD_CAUSE_RESET);
+      seal->windows_expand_fold = false;
+      seal->windows_fold_cause = 0;
+      seal->windows_expand_owner = NULL;
+   }
    struct agx_batch *expand = agx_win32_expand_linked(batch);
    batch->windows_expand = NULL;
    if (expand && expand->windows_expand_fold) {

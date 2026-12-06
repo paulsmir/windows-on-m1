@@ -40,6 +40,8 @@ static long long qpc_now(){return 0;}
 static void AgxWin32AsahiPublishPages(struct agx_device *){}
 static void AgxWin32AsahiBatchTraceDraw(agx_context *,agx_batch *,unsigned){}
 static void AgxWin32AsahiSetIndirectIndexBuffer(pipe_context *,void *r,unsigned offset){assert(!r&&!offset);}
+static int owner_expand_before_verdict(void){return 0;}
+static void AgxWin32AsahiSetExpandBefore(pipe_context *,int hoist){assert(!hoist);}
 static bool AgxWin32AsahiBatchDrawAllowed(agx_context *c,const pipe_draw_info *,unsigned,const pipe_draw_indirect_info *,const pipe_draw_start_count_bias *,unsigned){return !c->any_faults;}
 static bool AgxWin32AsahiBatchDrawRefused(agx_context *,const pipe_draw_info *,const pipe_draw_indirect_info *,const pipe_draw_start_count_bias *,unsigned){return false;}
 static bool AgxWin32AsahiBatchPrepareDraw(agx_batch *,const pipe_draw_info *,const pipe_draw_indirect_info *,const pipe_draw_start_count_bias *){return true;}

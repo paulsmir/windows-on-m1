@@ -50,6 +50,8 @@ struct AgxD3d12DrawHeapBindings {AGX_D3D12_OWNER *owner;HRESULT Result;};
 static int bind_draw_heaps(void*){return 1;}
 static LONGLONG qpc_now(){return 0;}
 static void AgxWin32AsahiSetDrawBindings(pipe_context*,int (*)(void*),void*){}
+static int owner_expand_before_verdict(void){return 0;}
+static void AgxWin32AsahiSetExpandBefore(pipe_context*,int){}
 ''' + setter + r'''
 static unsigned calls,expected_offset;static pipe_resource ib;
 static void draw_cb(pipe_context *p,const pipe_draw_info *info,unsigned,const pipe_draw_indirect_info *indirect,const pipe_draw_start_count_bias*,unsigned){
