@@ -1103,6 +1103,29 @@ extern "C" void AgxD3d12OwnerJobCopyRange(const void *dst_heap, unsigned long lo
 extern "C" BOOL AgxD3d12OwnerJobTablePlacement(void) {
   return AgxWin32Ov2CrossFeature && AgxD3d12OwnerJobBarriersEnabled() ? TRUE : FALSE;
 }
+/* TABLE-FEED (observation only; architect 2026-12-06, the B-E receipt arm): APPLE_AGX_D3D12_TABLE_FEED=1 with the
+ * receipt environment feeds the heap walk's descriptor-table accesses into the tracker (TableDrawSet /
+ * TableDispatchSet -> Cross.Render / Cross.Compute) without the cross-lead feature, so the B-E gate can prove a
+ * table-reaching compute batch. The walk's sink only records (SetStageHeapWalk: every use is "if (table) Job*Range
+ * (table, ...)"), Cross.* reaches a submission only through the OV2 cross shadow verdict (feature-gated) and the
+ * B-E gate (APPLE_AGX_D3D12_EXPAND_BEFORE), and the N4c-v4 vertex-buffer layout rule stays on the cross-lead
+ * feature (AgxD3d12OwnerJobTablePlacement). Off (the default), nothing changes. */
+static BOOL owner_table_feed_env(void) {
+  static const BOOL enabled = [] {
+    char value[2] = {};
+    return GetEnvironmentVariableA("APPLE_AGX_D3D12_TABLE_FEED", value, sizeof(value)) == 1 && value[0] == '1'
+               ? TRUE
+               : FALSE;
+  }();
+  return enabled;
+}
+extern "C" BOOL AgxD3d12OwnerJobTableFeed(void) {
+  return owner_table_feed_env() && owner_job_receipt_enabled() ? TRUE : FALSE;
+}
+/* the heap walk's table sink: cross-lead placement or the observation-only feed */
+extern "C" BOOL AgxD3d12OwnerJobTableSink(void) {
+  return AgxD3d12OwnerJobTablePlacement() || AgxD3d12OwnerJobTableFeed() ? TRUE : FALSE;
+}
 extern "C" void AgxD3d12OwnerJobDrawTableRange(const void *heap, unsigned long long lo, unsigned long long hi,
                                                unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
