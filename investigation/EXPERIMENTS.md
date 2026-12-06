@@ -99610,3 +99610,67 @@ EXP3129 HARDWARE ACTUAL 2026-12-06T17:12Z (KIT-PRM-ed5bf33f5 SLOT 4 = base STAND
 - Verdict: slot 4 PASS; SERIES PRM_VERDICT PROMOTE (3061 vs 3047, D = -0.3130 ms). STANDING not switched: awaiting the architect's confirmation.
 
 BOOKKEEPING NOTE 2026-12-06T17:12Z (lossless packing of closed-experiment UMD logs): owner's word via the architect at about 16:00Z, answering whether old *-umd.log of closed experiments may be compressed: "можно или даже удалить старые если не нужны". Architect's method: compress, do not delete. Tool umdpack.sh (sha256 e206775e...): per file <f>.sha256 with the original's sha256, zstd -19 to <f>.zst, decompress to a pipe and compare; the original is removed only on a match (a mismatch keeps it and stops). Done only in a settle window or a gap: EXP3105-hint3 folder complete, 11 files, 2,820,270,029 -> 120,990,748 bytes (log EXP3105-hint3/evidence/umdpack.log; no mismatch). Then stopped by the architect's decision (the space returns to the sparsebundle image, not to the host SSD; diskgate2 is the real gate: "DISKGATE2 PASS inside_free_mib=40194 ssd_free_mib=9885"). Readers that need one of these logs decompress it to a scratch path (zstd -dc <f>.zst > scratch; compare with <f>.sha256).
+
+EXP3130 HARDWARE BEFORE 2026-12-06T17:44:51Z:
+KIT-STD3061-ed5bf33f5 BEFORE (2026-12-06; scripts from KIT-PRM-ed5bf33f5 (its candidate slot); architect order 2026-12-06 after the
+KIT-PRM PROMOTE): STANDING PROOF BOOT of 30.0.3061.0. One boot. Candidate 30.0.3061.0 = AGX-PRM-ed5bf33f5-signed (gpu/arrival-promote-std
+ed5bf33f5680b0b49b13bb29d240072d450a1269 = STANDING 3047 source a6d58b5c2 + the arrival wake, KIT-ARW measurement plumbing compiled out;
+standing class, NO diagnostic class; SHA256SUMS 66aef449e4fc63f323f41308282b119fdaf0b4d46c55c2c68e944592222adabd), STAGED FROM the bench's
+BASE-3061-bench (sheet 18130d1ac6b1cf5b64d0001a4944c545ad70a8ef3e821be420dbd989e8c9f943, .inf
+b1b9df8ce7e49188340bf35dd908e3ae8a7e0b966a36af448f542e8303e6a991; its files = the candidate package's, checked at the boot) over
+STANDING 30.0.3047.0 (BASE-3047-bench, sheet 682d791d0b302ea6a01119d100272d127023dc06842fe2febac4a01fca21bb13 = the restage target) on
+the standing pair. CS NOT_RUN.
+
+ATOMIC CONTRACT: the package itself (3047 -> 3061), exactly the binary KIT-PRM promoted; nothing else changes (standing pair, base
+switches, production defaults; no process word admitted).
+HYPOTHESIS (H-STD): 3061 runs as the standing package: every standing gate passes on one boot with it bound and staged as the standing
+build; FULL runs report a score in the range of the recorded FULL references.
+WHY THIS HYPOTHESIS:
+1. KIT-PRM EXP3126-3129: "PRM_VERDICT PROMOTE D=-0.3130 d=[-0.3246, -0.3014] limit=+0.05" (ledger ACTUAL
+   849d489c8ba49ea57d07b294a9aa0b4f7c6a50d1); every boot PRM_BOOT PASS (3061 boots: perf gate +3.08 %, 58.37 / 58.42 fps, suite 119/0).
+2. KMD_DELTA_IDENTICAL: 3061's KMD = EXP3123's measured KMD minus the export and the re-read; agx_diag_absent PASS (arw-measure 0/2).
+3. The candidate's UMD / ICD .text equals 3047's (pesect); the compile reference RCPT_CHECK 180/180 held on all four PRM boots.
+
+PRE-BOOT GATE: the standing m1n1 / Mu / contract pins; base package hashes (3047); candidate SHA256SUMS 66aef449 and its files;
+  agx_diag_absent.py with NO --expect (every class ABSENT, arw-measure line present); drift2_cand (SourceCommit ed5bf33f5, DriverVer
+  30.0.3061.0); BASE-3061-bench sheet / .inf pins, its files = the candidate's, its pinned.cer = the signer.
+START STOPS: guest C: free >= 5120 MB (fail-closed on unreadable; EXP3124 lesson); Wom1JobArrivalWake and Wom1ArrivalWakeLive ABSENT
+  before staging; no orphan wifi-watch / poller from earlier kits: covered by the bench's chain-end leftcheck v2 (not duplicated here).
+STEPS (promo-steps.sh, each a stop on failure): validity (BASE_SWITCHES; production defaults incl. both wake values ABSENT; profile; IRQ
+  start gate 769) -> quiet gate -> settle (GP1 / GP1c) -> suite 119 / 0 -> post-boot settle v2 -> PERF gate x2 (agx_perf_gate.py PASS)
+  + DISPLAYED + RCPT_CHECK 180/180 (3047 compile reference) + ARW_RECEIPT_ABSENT (no 'Wom1ArrivalWake ' receipt line after p1 / p2) ->
+  FULL x2 REPORTED, NOT JUDGED: GravityMark FULL kind = kitlib gm_run full (gm-run-notrace.ps1 -Api d3d12
+  -Asteroids 100000 -Width 1280 -Height 720 -Fullscreen 0 -Temporal 0 -Validate, untraced; the same settings as the recorded FULL
+  references 9041 / 8978); each run
+  must be VALID with a clean GM guard and print its Score line (a run without a Score line stops the kit = FAIL); score and GM FPS
+  printed -> clean end (resets, TDR, BUGCHECK, C:\CrashDumps unchanged).
+END MODE (promo-end.sh std_end): PASS -> KEEP: 3061 stays staged and bound (no rollback); read-back of every installed copy against the
+  candidate sheet (check_installed.py bound, version 30.0.3061.0) and the package guard on the candidate record; a read-back or guard
+  failure makes it FAIL. Any FAIL -> restage 3047 from BASE-3047-bench (candidate removed, 3047 staged, guard ACCEPT on the base record):
+  end=RESTAGED_3047. A failed restage is fail-closed: end=RESTAGE_FAILED, non-zero exit, the bench's recovery owns the guest. A guest
+  unreachable at the end: FAIL end=NONE.
+FINAL LINE: "STD3061 PASS|FAIL gates=[...] scores=[f1=.. f2=..] end=KEEP bound=30.0.3061.0 readback=PASS guard=ACCEPT | end=RESTAGED_3047
+  ... | end=RESTAGE_FAILED" in EXP<N>-std/evidence/std-verdict.txt. The STANDING.json switch is the architect's step after a PASS.
+INHERITED STOPS (from KIT-PRM, each with why it holds): boot hash / pin / diag-absent / drift2 / ledger (host-side identity of what boots);
+  staging read-back (the kit swaps the package); validity BASE_SWITCHES / production defaults (standing values only); quiet gate /
+  settle v2 (environment); GP1 / GP1c (perf sampler sanity); suite 119 / 0 (correctness); armguard / gmguard (reset / TDR / BUGCHECK /
+  device removed / GM end state); Defender change (INVALID, repeat once); TH1 temperature (thermal confounder); C: free >= 5120 MB;
+  chain-end leftcheck v2 (the bench's; one kit per bench).
+BACKGROUND PROCESSES: none started by this kit beyond the library's samplers, stopped by exact PID in the EXIT trap.
+SELFTEST (registered): bash 3.2 audit; END=KEEP case; FAIL -> RESTAGED_3047 case; restage-fails -> RESTAGE_FAILED case; a FULL run
+  missing its Score line -> FAIL (END-mode case and a dry run that stops at FULL f1); REAL /bin/bash dry run through every timed-section
+  command line (validity .. FULL .. clean end); stubs write with cat, never cp; READ-ONLY fixture copies; real pre-guest gates (3061
+  PASS, 3058 refused); foreign names; import closure.
+FAILURE CRITERIA: any KIT_STOP or gate MISSING; reset / TDR / BUGCHECK / WER; a FULL run without a Score line; a failed read-back.
+PROFILE / PACKAGE: standing pair m1n1-idle-l1prod.macho 23e826a5... + Mu MUCPCWIFISMCIRQ01 170a91b4...; AGX-PRM-ed5bf33f5-signed staged
+  from BASE-3061-bench.
+Run: CAND_DIR=<experiments>/AGX-PRM-ed5bf33f5-signed bash promo-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-std.
+
+BENCH ADDENDUM (EXP3130):
+- Kit KIT-STD3061-ed5bf33f5 SHA256SUMS 3514aa72cb73185d8da0a852436fc57b2e7d98896c4624a8b837eedccb8296b0 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-PRM-ed5bf33f5-signed, SHA256SUMS 66aef449e4fc63f323f41308282b119fdaf0b4d46c55c2c68e944592222adabd. Run: CAND_DIR=<experiments>/AGX-PRM-ed5bf33f5-signed promo-boot.sh 3130 3129 EXP3129-prm (chain3130, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3129-prm guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3047.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Standing proof boot of 30.0.3061.0 (architect ruling (a), 2026-12-06 after PRM_VERDICT PROMOTE EXP3126-EXP3129, D = -0.3130 ms): the kit removes 3047, stages 3061 from BASE-3061-bench (sheet 18130d1ac6b1cf5b64d0001a4944c545ad70a8ef3e821be420dbd989e8c9f943), runs the PRM gates plus two FULL GravityMark runs with Score lines and the '^Wom1ArrivalWake ' receipt-absent check; END = KEEP on PASS (3061 stays bound), RESTAGED_3047 from BASE-3047-bench (682d791d) on FAIL; RESTAGE_FAILED (non-zero exit) = stop and tell the architect before touching the guest. Verdict file EXP3130-std/evidence/std-verdict.txt.
+- STANDING.json is switched to 3061 only after the PASS line and the architect's confirmation, as a separate bench step with its own ledger entry (recovery artifact: BASE-3047-bench + the 3047 restage path).
+- Start state: the EXP3129 guest with 3047 bound, net gate "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3047.0]". clangtrace beside the chain; XCLOAD counts reported; hostsuitewatch9 report-only next to v7; armhost on v7.
+- Launcher launch-kbd3130.sh sha256 61dc728b26c652b4 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f6bb9736d.
