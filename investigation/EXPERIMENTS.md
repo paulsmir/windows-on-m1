@@ -98220,3 +98220,71 @@ EXP3117 HARDWARE ACTUAL 2026-12-06T06:05Z (KIT-ONEL-9b50d73be, candidate AGX-OLN
 - Pre-boot: the kit's usual previous-guest step ("DEVIATION base not bound but 1 AppleAgx package(s) staged: removing them", as in EXP3113-EXP3116) removed the staged 3047 package; then the candidate copy to the guest stopped at its 180 s alarm: "GATE_BOOT_3117_FAIL copy-cand-AppleAgxRenderAdmissionUmdX64.dll" (06:00:51Z; file 14,291,968 bytes). No guest boot, no device value, no suite, no measurement; the kit never runs recovery.
 - After: guest reachable at 06:01:04Z (same EXP3116 boot, run_uefi alive), net state unchanged; the guest is now package-free (no AppleAgx package staged). A 14,291,968-byte test copy to the guest took 2 s at 06:01:37Z (test file deleted): the stall was transient. Leftover check: no kit process on the host (only the bench's own settle-window waiter, stopped), "LEFTCHECK_GUEST n=0". HOSTSUITES_SAMPLES 26 nonnone=0. The chain's defjudge printed a traceback (no gate/run.log: the boot never reached the steps).
 - Verdict: VOID (pre-boot copy failure; no data). Rerun prepared as EXP3118 (same kit and candidate, package-free guest handled by the kit's own path), for the architect's START.
+
+EXP3118 HARDWARE BEFORE 2026-12-06T06:12:09Z:
+KIT-ONEL-9b50d73be BEFORE (from KIT-LAYER-1cdb603c8; architect rulings 2026-12-05: ONE-LAUNCH kit with the registered order -
+correctness suite with the switch on BEFORE any timed arm, then off | one | off | one | off): one boot, ONE-LAUNCH measured as a switch.
+Candidate 30.0.3055.0 = AGX-OLNB-9b50d73be-signed (gpu/one-launch 9b50d73bed419c5ec2acea9bcf533e8222bc6c40 = the 3051 source
+1cdb603c8 + ONE-LAUNCH fd45e9696 (default off) + receipt d8353850f + end receipt aca9c2a88 + probe OL3 / OL9 9b50d73be; standing class,
+NO diagnostic class; SHA256SUMS 1300b7c4d5fe306c8e226d1f40ae4f70069f3af8c6c536832d57b4a779cfac0f) staged over STANDING 30.0.3047.0
+(BASE-3047-bench) with BASE_SWITCHES, on the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). Rolled back to 3047 at the
+end. CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable, APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 (the one arms) against no word (the off arms) inside one package and
+one boot. The switch changes how counted draws on the GPU stream path launch their expansion (the counted draws of a pass that share a
+launcher share one expansion dispatch, a table of at most 8 draws), never what compiles: every arm's shader FNVs must equal chk-off's.
+
+HYPOTHESIS (H-ONE, labelled): sharing one expansion dispatch per launcher saves the per-draw dispatch cost in the compute jobs that run
+the stream expansion, shortening C4 by 0.05-0.075 ms and C0 by 0.017-0.025 ms per frame (reviewer's prediction), and the frame by at
+least the KEEP threshold.
+
+WHY THIS HYPOTHESIS:
+1. Kernel host test (test_stream_one_launch, checks live since aca9c2a88): tables of 1-8 draws and a full table + the 9th in its own
+   table produce byte-for-byte the own-launch outputs; only the launch count changes.
+2. The reviewer's GM receipt shape: 3 tables / 4 appended / 7 counted draws per frame (modal), i.e. 4 of 7 expansion dispatches saved.
+3. The frame rule and the C4 / C0 stage reader read today's logs (one_read.py on EXP3104 reproduces its KEEP dF -0.0685; C4 ~2.14 ms,
+   C0 ~5.5 ms per frame on EXP3100).
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS); SHA256SUMS
+  1300b7c4d5fe306c8e226d1f40ae4f70069f3af8c6c536832d57b4a779cfac0f; drift2_cand.py: SourceCommit 9b50d73be, DriverVer 30.0.3055.0;
+  APPLE_AGX_D3D12_STREAM_ONE_LAUNCH, measure-d3d12-stream-one-launch-end and measure-d3d12-shader-binary present in the Arm64 UMD.
+STEPS: validity -> qgate -> settle -> SUITES -> POST-BOOT SETTLE -> perf gate (GM HD PERF x2, the candidate's default) -> ONEL.
+  SUITES (the pre-timing correctness gate, registered): the probe suite of gpu/one-launch (agx_d3d12_probe_ol39b_arm64.exe sha256
+    d516e2100d9d7a90695968ef63d15932f28286bffa871de77cca6d1e648902bb = the e2459 default list + OL3 / OL9, 121 PASS lines) twice:
+    switch off = 121 / 0 and olaunch_check.py suite off PASS (OL3 / OL9 end rows with draws 3 / 9, no table, no append, state 0);
+    switch on = 121 / 0 and olaunch_check.py suite on PASS: the OL3 end row (1, 2, 3, 1) and the OL9 end row (2, 7, 9, 1) - the append
+    path ran (three counted ExecuteIndirect draws in one pass, two appended; nine draws, eight in the first table, the ninth in its own
+    launch) and OL3 / OL9 checked every draw's pixels exactly, poison and unowned cells black. Not 121 / 0 or a receipt FAIL -> stop:
+    no timed arm.
+  ONEL: untimed GM FAST pair chk-off / chk-one: olaunch_check.py chk off (every present row 0 tables, 0 appended, state 0) and chk on
+    (every row state 1, tables + appended = draws, appends present), the compiled shaders identical (layer_fnv.py same chk-one vs
+    chk-off) and chk-off = the 3047 reference (rcpt_check.py equal 180/180); else stop. Then off1 | one1 | off2 | one2 | off3 (GM HD PERF,
+    cold gate, Defender read before / after, one repeat on a Defender change); every arm: its receipt rows match its setting
+    (olaunch_check.py chk), its FNV set = chk-off's, off arms 180/180; else stop. Then one_read.py read -> evidence/gate/one-read.txt.
+  GravityMark's end image (-image) is saved and reported only: it is not deterministic (same build, same boot: 46-65 % of pixels
+    differ; EXP2038 / EXP2064), so it is not a gate.
+READINGS (registered):
+  FRAME (the KEEP rule, = the ROWB / LAYER reading): per present interval of the PERF window the sum of the compute jobs' firmware exact
+    times; r_F = the largest off-off median difference (floor 0.0015). KEEP when the pooled one frames give gain -dF >= max(0.05,
+    2 r_F) with the bootstrap CI below 0, one1 and one2 agree within 2 r_F and no one arm is frame-WORSE; else DROP; INVALID with an
+    arm below 500 frames.
+  C4 JOB / C0 JOB: the firmware exact time of compute job C4 / C0 of each whole C R C R C R C R cycle (phase: the heaviest compute job =
+    C0), median pooled one minus median pooled off; registered C4 -0.075..-0.05 ms, C0 -0.025..-0.017 ms (IN / OUT, not part of KEEP).
+END MODE / ROLLBACK (always): candidate removed, STANDING 30.0.3047.0 restaged with BASE_SWITCHES. Guard ACCEPT on the base record.
+FAILURE CRITERIA: any KIT_STOP; suite under either setting not 121 / 0 or its receipts FAIL; reset / TDR / BUGCHECK / WER; image
+  corruption; a receipt / FNV / compile armcheck FAIL.
+STOPS / RECOVERY: as every kit; an unreachable guest leaves recovery to the bench.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-OLNB-9b50d73be-signed, SHA256SUMS sha256 1300b7c4d5fe306c8e226d1f40ae4f70069f3af8c6c536832d57b4a779cfac0f.
+  Cosmetic build defect: the package build log's run-step echo reads OLNB_3049; DriverVer, receipt and SHA256SUMS are 3055.
+Run: CAND_DIR=<experiments>/AGX-OLNB-9b50d73be-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-onel.
+
+BENCH ADDENDUM (EXP3118; rerun of EXP3117):
+- Kit KIT-ONEL-9b50d73be SHA256SUMS 8e500fdc9e5cdd9306c60af0df8c1c747a59bf39486422e22cda586b5c91188e (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy inside the EXP3116 boot settle (result in the start report). Candidate AGX-OLNB-9b50d73be-signed, SHA256SUMS 1300b7c4d5fe306c8e226d1f40ae4f70069f3af8c6c536832d57b4a779cfac0f (bad 0). Run: CAND_DIR=<experiments>/AGX-OLNB-9b50d73be-signed k48-boot.sh 3118 3116 EXP3116-r7rc (chain3118, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3116-r7rc guest after its rollback (3047 staged, binds at the next boot). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch (re-read after EXP3116 ends; a different rollback state = new chain); anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told.
+- On a stop: the UMD log tail of OL3 / OL9 is collected (architect order).
+- Leftovers: leftcheck.sh (host ps by EXP / kit path + guest sampler processes) at the chain end before any next start; kitlib's cpu-sampler has no exit trap (architect 2026-12-06).
+- Times per the 2026-12-06 standard; settle window line from settlewin2.sh; per-arm host table (armhost.py) after the run. Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Rerun of EXP3117: that boot failed before staging ("GATE_BOOT_3117_FAIL copy-cand-AppleAgxRenderAdmissionUmdX64.dll", 06:00:51Z; airscp alarm 180 s) after the kit's usual removal of the staged 3047 package; no guest boot, no device value, no measurement. The guest is now package-free (the kit's own path "base not bound and nothing staged ... staging the candidate directly"). A 14,291,968-byte test copy to the guest took 2 s at 06:01:37Z (transient copy stall; test file deleted).
+- Launcher launch-kbd3118.sh sha256 a424c09128b3bc92 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9f9788619.
