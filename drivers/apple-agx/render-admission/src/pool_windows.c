@@ -1,5 +1,6 @@
 #include "render_admission.h"
 #include "apple_agx_g3_tvb.h"
+#include "render_pool_relaxed.h"
 
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 /* M2-f2: segment 3 is a CPU-visible memory segment populated from Windows
@@ -274,6 +275,15 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * first AdmissionPoolNewSlab slab from the 64 KiB rung. */
   BOOLEAN AllocProbe, AllocProbeDone;
   ULONGLONG SlabFastMisses, SlabContiguousUs, SlabChunkedUs;
+  /* Relaxed-contiguity slabs (REG_DWORD Wom1PoolRelaxed, read once at start;
+   * AdmissionPoolRelaxedSlab): the switch, slabs built that way and the time
+   * of their allocation calls, attempts that fell back, the frames held
+   * outside granules by live relaxed slabs now / at most, and relaxed slabs
+   * freed. Receipt Wom1PoolRelaxedReceipt, staged by the periodic worker. */
+  BOOLEAN Relaxed;
+  ULONGLONG SlabRelaxed, SlabRelaxedUs, RelaxedFallbacks;
+  ULONGLONG RelaxedWasteNow, RelaxedWastePeak, RelaxedFreed;
+  ULONGLONG StagedRelaxed, StagedRelaxedFallbacks, StagedRelaxedFreed;
   /* rc104: the floor wait (AdmissionMemoryPoolReserve; budget from
    * Wom1PoolPressureWaitMs), live allocations holding a segment-3 promise,
    * and receipt staging: the pressure counters last staged, the slabs last
@@ -299,6 +309,9 @@ typedef struct _ADMISSION_POOL_SLAB_COST {
   ULONGLONG Calls, Us, UsMax, CheckUs, FailUs;
   ULONGLONG Contiguous, Chunked;
   ULONGLONG FastMisses, ContiguousUs, ChunkedUs;
+  /* the relaxed attempt: slabs built, their call time, frames outside
+   * granules, attempts that fell back to the chunked one */
+  ULONGLONG Relaxed, RelaxedUs, RelaxedWaste, RelaxedFallbacks;
 } ADMISSION_POOL_SLAB_COST;
 
 static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER Start) {
@@ -349,27 +362,142 @@ static ULONG AdmissionPoolSlabAttemptFlags(ULONG Attempt,
   return flags;
 }
 
+/* Relaxed-contiguity slab (render_pool_relaxed.h; P1 = EXP3114 launch 1, arm
+ * E1): one MmAllocatePagesForMdlEx call for the slab plus 1/8 slack WITHOUT
+ * MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS; the grouper takes 32 disjoint
+ * 16-page windows of the page list that are each one 64 KiB-aligned block.
+ * The slab keeps the whole list (Handle): the pages outside the windows are
+ * waste until the slab is freed whole (AdmissionPoolRelaxedWasteOf), charged
+ * to the growth floor (AdmissionPoolMayGrow). Any other result frees the
+ * whole list and the caller takes the chunked attempt. Never
+ * MM_DONT_ZERO_ALLOCATION (the pages reach user mode). Device value
+ * Wom1PoolRelaxed, read once at pool start (AdmissionPoolRelaxedSwitch). */
+#define ADMISSION_POOL_RELAXED_ATTEMPT 2u
+#ifndef ADMISSION_POOL_RELAXED_DEFAULT
+#define ADMISSION_POOL_RELAXED_DEFAULT 0u /* standing-class rule: on only after a kit KEEP */
+#endif
+C_ASSERT(ADMISSION_POOL_SLAB_SLOTS == ADMISSION_POOL_RELAXED_SLAB_RUNS);
+C_ASSERT(ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE == ADMISSION_POOL_RELAXED_GROUP_FRAMES);
+C_ASSERT(ADMISSION_POOL_RELAXED_REQUEST_FRAMES < 0x10000u); /* MdlPage is 16-bit */
+
+/* The attempts of AdmissionPoolAllocSlab in order: Order[0 .. return). */
+static ULONG AdmissionPoolSlabAttemptOrder(BOOLEAN Relaxed, ULONG *Order) {
+  static const ULONG relaxed[3] = {0u, ADMISSION_POOL_RELAXED_ATTEMPT, 1u};
+  static const ULONG plain[2] = {0u, 1u};
+  ULONG i;
+  if (Relaxed) {
+    for (i = 0u; i < 3u; ++i) Order[i] = relaxed[i];
+    return 3u;
+  }
+  for (i = 0u; i < 2u; ++i) Order[i] = plain[i];
+  return 2u;
+}
+
+/* Pages of a slab's list outside its 32 granules (0 for the contiguous and
+ * chunked shapes, whose list is exactly the slab). */
+static ULONGLONG AdmissionPoolRelaxedWasteOf(const ADMISSION_POOL_SLAB *Slab) {
+  const ULONGLONG slabPages = ADMISSION_POOL_SLAB_BYTES / PAGE_SIZE;
+  ULONGLONG pages;
+  if (Slab == NULL || Slab->Handle == NULL) return 0ULL;
+  pages = MmGetMdlByteCount((PMDL)Slab->Handle) / PAGE_SIZE;
+  return pages > slabPages ? pages - slabPages : 0ULL;
+}
+
+/* The relaxed attempt into `slab`; TRUE when Pa, MdlPage and Handle are set. */
+static BOOLEAN AdmissionPoolRelaxedSlab(ADMISSION_POOL_SLAB *slab,
+                                        ADMISSION_POOL_SLAB_COST *Cost) {
+  const ULONGLONG want = (ULONGLONG)ADMISSION_POOL_RELAXED_REQUEST_FRAMES;
+  PHYSICAL_ADDRESS low, high, skip;
+  unsigned long long runs[ADMISSION_POOL_RELAXED_SLAB_RUNS];
+  unsigned long long *scratch = NULL;
+  unsigned long long waste = 0ULL;
+  ADMISSION_POOL_RELAXED_STATUS status = AdmissionPoolRelaxedInvalid;
+  LARGE_INTEGER start = {0};
+  ULONGLONG us = 0ULL, i;
+  PMDL mdl;
+  low.QuadPart = 0;
+  high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
+  skip.QuadPart = 0;
+  start = KeQueryPerformanceCounter(NULL);
+  mdl = MmAllocatePagesForMdlEx(low, high, skip, (SIZE_T)(want * PAGE_SIZE),
+                                MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+  us = AdmissionPoolElapsedUs(start);
+  ++Cost->Calls;
+  Cost->Us += us;
+  if (us > Cost->UsMax) Cost->UsMax = us;
+  if (mdl == NULL) {
+    Cost->FailUs += us;
+    ++Cost->RelaxedFallbacks;
+    return FALSE;
+  }
+  start = KeQueryPerformanceCounter(NULL);
+  /* The grouper sorts: give it a COPY (the MDL's own list is never reordered). */
+  if (MmGetMdlByteCount(mdl) == want * PAGE_SIZE)
+    scratch = (unsigned long long *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        (SIZE_T)(want * sizeof(*scratch)), ADMISSION_POOL_TAG);
+  if (scratch != NULL) {
+    const PFN_NUMBER *frames = MmGetMdlPfnArray(mdl);
+    for (i = 0ULL; i < want; ++i) scratch[i] = (unsigned long long)frames[i];
+    status = AdmissionPoolRelaxedGroup(scratch, want, ADMISSION_POOL_RELAXED_SLAB_RUNS,
+                                       runs, &waste);
+    ExFreePoolWithTag(scratch, ADMISSION_POOL_TAG);
+  }
+  if (status == AdmissionPoolRelaxedOk) {
+    for (i = 0ULL; i < ADMISSION_POOL_SLAB_SLOTS; ++i) {
+      ULONGLONG pa = (ULONGLONG)runs[i] << PAGE_SHIFT;
+      if ((pa & (ADMISSION_POOL_DEMAND_GRANULE - 1ULL)) ||
+          pa > ADMISSION_HVC_PHYSICAL_LIMIT - ADMISSION_POOL_DEMAND_GRANULE) {
+        status = AdmissionPoolRelaxedInvalid;
+        break;
+      }
+    }
+  }
+  Cost->CheckUs += AdmissionPoolElapsedUs(start);
+  if (status != AdmissionPoolRelaxedOk) {
+    Cost->FailUs += us;
+    ++Cost->RelaxedFallbacks;
+    MmFreePagesFromMdl(mdl);
+    ExFreePool(mdl);
+    return FALSE;
+  }
+  for (i = 0ULL; i < ADMISSION_POOL_SLAB_SLOTS; ++i)
+    slab->Pa[i] = (ULONGLONG)runs[i] << PAGE_SHIFT;
+  slab->Handle = mdl;
+  ++Cost->Relaxed;
+  Cost->RelaxedUs += us;
+  Cost->RelaxedWaste += waste;
+  return TRUE;
+}
+
 /* A 2 MiB slab of fresh zeroed pages: one contiguous 2 MiB chunk when
  * Windows has one (EXP1259: one contiguous 1 GiB took 374 ms), else 32
- * 64 KiB-aligned 64 KiB chunks (EXP1246). */
+ * 64 KiB-aligned 64 KiB chunks (EXP1246). With Relaxed (Wom1PoolRelaxed) the
+ * relaxed attempt (AdmissionPoolRelaxedSlab) sits between the two. */
 static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *Cost,
-                                                   BOOLEAN ConstructLargePages) {
+                                                   BOOLEAN ConstructLargePages,
+                                                   BOOLEAN Relaxed) {
   const ULONGLONG pages = ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE;
   PHYSICAL_ADDRESS low, high, skip;
   ADMISSION_POOL_SLAB *slab;
   const PFN_NUMBER *frames;
-  ULONG attempt;
+  ULONG order[3], attempts, k;
   slab = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*slab), ADMISSION_POOL_TAG);
   if (slab == NULL) return NULL;
   low.QuadPart = 0;
   high.QuadPart = (LONGLONG)(ADMISSION_HVC_PHYSICAL_LIMIT - 1ULL);
-  for (attempt = 0u; attempt < 2u; ++attempt) {
+  attempts = AdmissionPoolSlabAttemptOrder(Relaxed, order);
+  for (k = 0u; k < attempts; ++k) {
+    ULONG attempt = order[k];
     ULONGLONG i, j;
     PMDL mdl;
     /* Initialized for MSVC /W4 C4701: Next is reached only after the
      * check started, but by goto. */
     LARGE_INTEGER start = {0};
     ULONGLONG us = 0ULL;
+    if (attempt == ADMISSION_POOL_RELAXED_ATTEMPT) {
+      if (AdmissionPoolRelaxedSlab(slab, Cost)) return slab;
+      continue;
+    }
     skip.QuadPart = (LONGLONG)(attempt == 0u ? ADMISSION_POOL_SLAB_BYTES
                                              : ADMISSION_POOL_DEMAND_GRANULE);
     start = KeQueryPerformanceCounter(NULL);
@@ -430,6 +558,12 @@ static VOID AdmissionPoolAddSlabCost(ADMISSION_POOL_RUNTIME *Pool,
   Pool->SlabFastMisses += Cost->FastMisses;
   Pool->SlabContiguousUs += Cost->ContiguousUs;
   Pool->SlabChunkedUs += Cost->ChunkedUs;
+  Pool->SlabRelaxed += Cost->Relaxed;
+  Pool->SlabRelaxedUs += Cost->RelaxedUs;
+  Pool->RelaxedFallbacks += Cost->RelaxedFallbacks;
+  Pool->RelaxedWasteNow += Cost->RelaxedWaste;
+  if (Pool->RelaxedWasteNow > Pool->RelaxedWastePeak)
+    Pool->RelaxedWastePeak = Pool->RelaxedWasteNow;
 }
 
 /* POOL-PROBE diagnostic (receipt Wom1PoolAllocProbe; layout, arm order and
@@ -566,7 +700,8 @@ static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *Pool) {
 static ADMISSION_POOL_SLAB *AdmissionPoolNewSlab(void *Opaque) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
   ADMISSION_POOL_SLAB_COST cost = {0};
-  ADMISSION_POOL_SLAB *slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);
+  ADMISSION_POOL_SLAB *slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages,
+                                                     pool->Relaxed);
   AdmissionPoolAddSlabCost(pool, &cost);
   /* POOL-PROBE: once per boot, still under the pool lock, when this slab
    * came from the 64 KiB rung. Switch off: one boolean test. The unlocked
@@ -582,6 +717,7 @@ static VOID AdmissionPoolFreeSlab(void *Opaque, ADMISSION_POOL_SLAB *Slab) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
   LARGE_INTEGER start = KeQueryPerformanceCounter(NULL);
   PMDL mdl = (PMDL)Slab->Handle;
+  ULONGLONG waste = AdmissionPoolRelaxedWasteOf(Slab);
   ULONGLONG us;
   MmFreePagesFromMdl(mdl);
   ExFreePool(mdl);
@@ -589,6 +725,12 @@ static VOID AdmissionPoolFreeSlab(void *Opaque, ADMISSION_POOL_SLAB *Slab) {
   us = AdmissionPoolElapsedUs(start);
   pool->SlabFreeUs += us;
   if (us > pool->SlabFreeUsMax) pool->SlabFreeUsMax = us;
+  /* A relaxed slab returns its waste with it. */
+  if (waste != 0ULL) {
+    pool->RelaxedWasteNow = waste > pool->RelaxedWasteNow ? 0ULL :
+                                                            pool->RelaxedWasteNow - waste;
+    ++pool->RelaxedFreed;
+  }
 }
 
 /* Granules [First, First + Count) take slab slots and are mapped (adjacent
@@ -681,7 +823,9 @@ static int AdmissionPoolMayGrow(void *Opaque) {
   decision->LowMemory = pool->LowMemory == NULL ? 2u :
       (KeReadStateEvent(pool->LowMemory) != 0 ? 1u : 0u);
   decision->TimeMs = AdmissionPoolNowMs();
-  decision->HeldGranules = pool->Slabs.Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS;
+  /* Relaxed slabs also hold their waste pages: charged in whole granules. */
+  decision->HeldGranules = pool->Slabs.Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS +
+      pool->RelaxedWasteNow / (ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE);
   decision->RequiredGranules = (pool->Slabs.Reserved < pool->Slabs.ReserveCap ?
       pool->Slabs.Reserved : pool->Slabs.ReserveCap) + pool->Slabs.PrivateCount;
   decision->Reason = decision->LowMemory == 0u ? ADMISSION_POOL_REFUSAL_NONE :
@@ -745,12 +889,31 @@ _Use_decl_annotations_ ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(
 
 static VOID AdmissionPoolPrefillQueueLocked(ADMISSION_POOL_RUNTIME *Pool);
 
+/* Receipt Wom1PoolRelaxedReceipt (ADMISSION_POOL_RELAXED_RECEIPT): written
+ * only on a Wom1PoolRelaxed boot, by the periodic worker's exact staging pass
+ * (never on the creation path: a registry write costs ~1 ms, EXP1117), and
+ * only at PASSIVE_LEVEL. Off-boots never write it (absent). */
+static VOID AdmissionPoolRelaxedReceipt(ADMISSION_CONTEXT *Context,
+                                        const ADMISSION_POOL_RELAXED_RECEIPT *Receipt) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  if (Context->PhysicalDeviceObject == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key)))
+    return;
+  RtlInitUnicodeString(&name, L"Wom1PoolRelaxedReceipt");
+  (void)ZwSetValueKey(key, &name, 0, REG_BINARY, (PVOID)Receipt, (ULONG)sizeof(*Receipt));
+  ZwClose(key);
+}
+
 /* Stages Wom1M2PoolDemand when the committed size moved by a receipt step
  * or a failure count changed. */
 _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
   const ADMISSION_POOL_DEMAND_STATS *stats = &pool->Demand.Stats;
   ADMISSION_POOL_DEMAND_RECEIPT receipt = {0};
+  ADMISSION_POOL_RELAXED_RECEIPT relaxed = {0};
+  BOOLEAN stageRelaxed = FALSE;
   ULONGLONG failures = stats->CommitFailures + stats->ReleaseFailures +
                        stats->Unaligned + stats->RefUnderflows +
                        pool->Slabs.Stats.ReserveFailures;
@@ -772,6 +935,27 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
                   pool->NativeStagingBytes != pool->StagedNativeBytes ||
                   failures != pool->StagedFailures ||
                   pressure != pool->StagedPressure || exact;
+  /* Relaxed receipt: the periodic worker's pass only (StageExact), on change. */
+  if (pool->StageExact && pool->Relaxed &&
+      (pool->SlabRelaxed != pool->StagedRelaxed ||
+       pool->RelaxedFallbacks != pool->StagedRelaxedFallbacks ||
+       pool->RelaxedFreed != pool->StagedRelaxedFreed)) {
+    relaxed.Version = ADMISSION_POOL_RELAXED_RECEIPT_VERSION;
+    relaxed.Bytes = (unsigned int)sizeof(relaxed);
+    relaxed.Enabled = 1u;
+    relaxed.Slabs = pool->SlabRelaxed;
+    relaxed.Fallbacks = pool->RelaxedFallbacks;
+    relaxed.WasteNow = pool->RelaxedWasteNow;
+    relaxed.WastePeak = pool->RelaxedWastePeak;
+    relaxed.AllocUs = pool->SlabRelaxedUs;
+    relaxed.Freed = pool->RelaxedFreed;
+    relaxed.HeldSlabs = pool->Slabs.Stats.Slabs;
+    relaxed.ChunkedSlabs = pool->SlabChunked;
+    pool->StagedRelaxed = pool->SlabRelaxed;
+    pool->StagedRelaxedFallbacks = pool->RelaxedFallbacks;
+    pool->StagedRelaxedFreed = pool->RelaxedFreed;
+    stageRelaxed = TRUE;
+  }
   pool->StageExact = FALSE;
   if (stage) {
     receipt.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION;
@@ -869,6 +1053,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
   AdmissionPoolPrefillQueueLocked(pool);
   ExReleaseFastMutex(&pool->Lock);
   if (stage) AdmissionRecordM2PoolDemand(Context, &receipt);
+  if (stageRelaxed) AdmissionPoolRelaxedReceipt(Context, &relaxed);
 }
 
 _Use_decl_annotations_ VOID AdmissionMemoryPoolNoteRecord(
@@ -1113,40 +1298,69 @@ VOID AdmissionMemoryPoolUnchargeNative(ADMISSION_CONTEXT *Context,
 }
 #endif
 
-/* rc80: a lease granule is slot `Slot` of its slab, bytes [Slot * 64 KiB,
- * +64 KiB) of the slab's page MDL in both slab shapes (AdmissionPoolNewSlab:
- * Pa[i] is frame i * 16). Map exactly those pages write-combined, as they
- * were allocated, and clear them. */
-static BOOLEAN AdmissionPoolZeroLease(const ADMISSION_POOL_PRIVATE *Lease) {
-  PMDL source, part;
-  PUCHAR base;
+/* Clears Count pages of Source from page Page through one documented partial
+ * MDL (IoAllocateMdl + IoBuildPartialMdl), after checking that every one of
+ * its frames lies in the block that starts at frame First. */
+static BOOLEAN AdmissionPoolZeroPages(PMDL Source, ULONG Page, ULONG Count,
+                                      ULONGLONG First) {
+  const ULONGLONG pages = ADMISSION_POOL_DEMAND_GRANULE / PAGE_SIZE;
+  PUCHAR base = (PUCHAR)MmGetMdlVirtualAddress(Source) + (SIZE_T)Page * (SIZE_T)PAGE_SIZE;
+  const PFN_NUMBER *pf;
+  PMDL part;
   PVOID cpu;
-  if (Lease == NULL || Lease->Slab == NULL || Lease->Slab->Handle == NULL ||
-      Lease->Slot >= ADMISSION_POOL_SLAB_SLOTS) return FALSE;
-  source = (PMDL)Lease->Slab->Handle;
-  base = (PUCHAR)MmGetMdlVirtualAddress(source) +
-         (SIZE_T)Lease->Slot * (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE;
-  part = IoAllocateMdl(base, (ULONG)ADMISSION_POOL_DEMAND_GRANULE, FALSE,
-                       FALSE, NULL);
+  ULONG i;
+  part = IoAllocateMdl(base, Count * (ULONG)PAGE_SIZE, FALSE, FALSE, NULL);
   if (part == NULL) return FALSE;
-  IoBuildPartialMdl(source, part, base, (ULONG)ADMISSION_POOL_DEMAND_GRANULE);
-  if (((ULONGLONG)MmGetMdlPfnArray(part)[0] << PAGE_SHIFT) !=
-      Lease->Slab->Pa[Lease->Slot]) {
-    IoFreeMdl(part);
-    return FALSE;
-  }
+  IoBuildPartialMdl(Source, part, base, Count * (ULONG)PAGE_SIZE);
+  pf = MmGetMdlPfnArray(part);
+  for (i = 0u; i < Count; ++i)
+    if ((ULONGLONG)pf[i] < First || (ULONGLONG)pf[i] - First >= pages) {
+      IoFreeMdl(part);
+      return FALSE;
+    }
   cpu = MmMapLockedPagesSpecifyCache(part, KernelMode, MmWriteCombined, NULL,
       FALSE, NormalPagePriority | MdlMappingNoExecute);
   if (cpu == NULL) {
     IoFreeMdl(part);
     return FALSE;
   }
-  RtlZeroMemory(cpu, (SIZE_T)ADMISSION_POOL_DEMAND_GRANULE);
+  RtlZeroMemory(cpu, (SIZE_T)Count * (SIZE_T)PAGE_SIZE);
   KeMemoryBarrier();
   MmUnmapLockedPages(cpu, part);
   IoFreeMdl(part);
   return TRUE;
 }
+
+/* rc80: a lease granule is slot `Slot` of its slab: the 16 pages of the
+ * 64 KiB block at Pa[Slot]. In the contiguous and chunked shapes they are MDL
+ * pages Slot * 16 .. + 15 (one run); in a relaxed slab they lie wherever
+ * Windows listed them. Find them (AdmissionPoolRelaxedBlockPositions, the
+ * PFN array read only), then map each run of adjacent pages write-combined,
+ * as they were allocated, and clear it. Any missing or doubled frame refuses
+ * the clear (the lease is not handed out). */
+static BOOLEAN AdmissionPoolZeroLease(const ADMISSION_POOL_PRIVATE *Lease) {
+  unsigned int positions[ADMISSION_POOL_RELAXED_GROUP_FRAMES];
+  ULONGLONG first;
+  ULONG k, n;
+  PMDL source;
+  if (Lease == NULL || Lease->Slab == NULL || Lease->Slab->Handle == NULL ||
+      Lease->Slot >= ADMISSION_POOL_SLAB_SLOTS) return FALSE;
+  source = (PMDL)Lease->Slab->Handle;
+  first = Lease->Slab->Pa[Lease->Slot] >> PAGE_SHIFT;
+  if (!AdmissionPoolRelaxedBlockPositions(
+          (const unsigned long long *)MmGetMdlPfnArray(source),
+          MmGetMdlByteCount(source) / PAGE_SIZE, first, positions))
+    return FALSE;
+  for (k = 0u; k < ADMISSION_POOL_RELAXED_GROUP_FRAMES; k += n) {
+    n = 1u;
+    while (k + n < ADMISSION_POOL_RELAXED_GROUP_FRAMES &&
+           positions[k + n] == positions[k] + n)
+      ++n;
+    if (!AdmissionPoolZeroPages(source, positions[k], n, first)) return FALSE;
+  }
+  return TRUE;
+}
+
 
 /* Counters are approximate: lease zeroing runs outside the pool lock. */
 static BOOLEAN AdmissionPoolZeroLeaseTimed(ADMISSION_POOL_RUNTIME *Pool,
@@ -1338,7 +1552,7 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
     ExReleaseFastMutex(&pool->Lock);
     if (!wanted) break;
     start = KeQueryPerformanceCounter(NULL);
-    slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);
+    slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages, pool->Relaxed);
     ExAcquireFastMutex(&pool->Lock);
     AdmissionPoolAddSlabCost(pool, &cost);
     pool->PrefillUs += AdmissionPoolElapsedUs(start);
@@ -1730,6 +1944,23 @@ static BOOLEAN AdmissionPoolReadDword(HANDLE Key, PCWSTR Name, ULONG *Value) {
   return TRUE;
 }
 
+/* Relaxed-contiguity slabs: REG_DWORD Wom1PoolRelaxed nonzero on, 0 off;
+ * absent or not a REG_DWORD = ADMISSION_POOL_RELAXED_DEFAULT. Once at pool
+ * start, PASSIVE_LEVEL. */
+static BOOLEAN AdmissionPoolRelaxedSwitch(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG value = 0u;
+  BOOLEAN on = (BOOLEAN)(ADMISSION_POOL_RELAXED_DEFAULT != 0u);
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return on;
+  if (AdmissionPoolReadDword(key, L"Wom1PoolRelaxed", &value))
+    on = (BOOLEAN)(value != 0u);
+  ZwClose(key);
+  return on;
+}
+
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
  * the same key, once, when it initializes). VidMm keeps what it read at boot,
@@ -2063,6 +2294,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   /* rc88: without its work item the pool runs as before, unprefilled. */
   pool->PrefillEnabled = AdmissionPoolPrefillEnabled(Context);
   pool->ConstructLargePages = AdmissionPoolConstructLargePagesEnabled(Context);
+  pool->Relaxed = AdmissionPoolRelaxedSwitch(Context);
   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);
   if (pool->PrefillEnabled)

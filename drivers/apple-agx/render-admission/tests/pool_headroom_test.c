@@ -25,6 +25,7 @@ typedef int BOOLEAN;
 #define UNREFERENCED_PARAMETER(x) ((void)(x))
 #define G ADMISSION_POOL_DEMAND_GRANULE
 #define N 128
+#define PAGE_SIZE 4096ULL /* AdmissionPoolMayGrow: relaxed waste in whole granules */
 
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 typedef unsigned int ULONG;
@@ -46,6 +47,7 @@ typedef struct {
     BOOLEAN StageExact; /* rc104: the worker asks for an exact receipt */
     ULONGLONG BaseGranules, HeadroomRefusals; /* rc109 headroom floor */
     ULONGLONG NeutralHeadroomGranules; /* rc115 */
+    ULONGLONG RelaxedWasteNow; /* relaxed slabs' waste pages (Wom1PoolRelaxed) */
 } ADMISSION_POOL_RUNTIME;
 struct _ADMISSION_CONTEXT { ADMISSION_POOL_RUNTIME *PoolDemand; int PoolLeaks; };
 static ADMISSION_POOL_RUNTIME pool;
@@ -792,7 +794,24 @@ static void test_extension_needs_high_memory(void) {
     }
 }
 
+/* Relaxed-contiguity slabs hold waste pages outside their granules: the
+ * growth floor must count them (in whole granules), so the same held slabs
+ * that pass without waste are refused at the headroom floor with it. */
+static void relaxed_waste_headroom(void) {
+    reset();
+    pool.BaseGranules = 64; pool.NeutralHeadroomGranules = 0;
+    high = 0; low = 0;
+    pool.Slabs.Stats.Slabs = 1;          /* 32 held granules: 32 + 32 <= 64 */
+    assert(AdmissionPoolMayGrow(&pool));
+    pool.RelaxedWasteNow = 16 * (G / PAGE_SIZE);   /* 16 granules of waste: 48 + 32 > 64 */
+    assert(!AdmissionPoolMayGrow(&pool));
+    assert(pool.ReserveAttempt.Reason == ADMISSION_POOL_REFUSAL_HEADROOM);
+    assert(pool.ReserveAttempt.HeldGranules == 48);
+    pool.RelaxedWasteNow = 0; pool.Slabs.Stats.Slabs = 0;
+}
+
 int main(void) {
+    relaxed_waste_headroom();
     test_extension_needs_high_memory();
     test_tvb_lease_zero_skip();
     test_high_memory_slab_cache();
