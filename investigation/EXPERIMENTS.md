@@ -99701,3 +99701,140 @@ EXP3130S HARDWARE ACTUAL 2026-12-06T18:28:46Z (standing package switch, record s
 - Verdict: CONFIRMED (switch applied, live guard ACCEPT). Scores caveat as in the BEFORE.
 
 EXP3130 NOTE 2026-12-06T18:29:45Z (host load, reported, not judged; architect request): hostsuitewatch9 (report-only) 174/174 non-NONE is a v9 XCODE-class false positive: every sample names the resident CoreSimulator processes launchd_sim / SimMetalHost of a booted simulator started 04:18:44Z (0.0 % CPU). Transient xpcproxy_sim spawns at 10 samples; at 18:13:16Z, inside gm3130f1, TOP5 shows "TOP5 xpcproxy_sim:28.6". ARMHOST (v7) foreign=0 and XCLOAD 0 for all four arms. Architect approved v10 (resident launchd_sim / SimMetalHost dropped, xpcproxy_sim counted at pcpu >= 5), report-only.
+
+EXP3131 HARDWARE BEFORE 2026-12-06T18:43:41Z:
+KIT-COMBO-f28aa4b33 BEFORE (re-pin from KIT-COMBO-a5cd544f5, never sealed on 3059, onto the promoted arrival-wake base; from KIT-REROLL2-718c232d8; shader/AB session; architect order 2026-12-06): one boot, the small compiler
+and stream levers measured TOGETHER as one setting against all of them off.
+OWNER'S ORDER (2026-12-06, via the architect): small levers of 30-40 points each are kept if together they give ~100 points.
+Candidate 30.0.3062.0 = AGX-CMB-f28aa4b33-signed (gpu/combo2 f28aa4b337a0e1fd7a2553b56c86a10b6ecafb1b = gpu/combo a5cd544f5 (gpu/shader-ab
+718c232d8 (the 3051 source 1cdb603c8: C-ROW per block on, LAYER-LICM; plus REROLL) merged with gpu/one-launch 9b50d73be (ONE-LAUNCH +
+receipts + probe OL3 / OL9)) merged with gpu/arrival-promote-std ed5bf33f5 (the promoted arrival wake, 30.0.3061.0 source: wake
+default-on, read at boot only, receipt export and Live re-read compiled out; on a6d58b5c2, the 3047 source); merge identity byte for
+byte, the wake touches no UMD / mesa / icd file; every lever at its own default and kill switch; standing class, NO diagnostic class;
+SHA256SUMS a652c26af9dfd3182429f6ab86c10911b2cc1e73518d011251359aa398484a66) staged over STANDING 30.0.3061.0 (the promoted 3061, BASE-3061-bench) with BASE_SWITCHES + Wom1TaStartTimestamps=1, on
+the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). Rolled back to 30.0.3061.0 at the end with the original TA value proven.
+CS NOT_RUN. (Architect decision (b) 2026-12-06: COMBO sits on the promoted base so a KEEP is promotable without a second run.)
+
+ATOMIC CONTRACT: one variable, the lever SET, by process environment inside one package and one boot:
+  all  = APPLE_AGX_LAYER_LICM=1 APPLE_AGX_REROLL=1 APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1, ROW_BLOCK at its default (on);
+  base = APPLE_AGX_SCHED_ROW_BLOCK=0, every other lever word cleared to '' (= the promoted package: arrival wake ON in every arm).
+  REROLL is in "all" only while COMBO_REROLL=1 (default 1; decided from EXP3122's reading before the run, see REROLL INCLUSION).
+  The TA value is constant over all arms. The kit measures the SUM; the parts may overlap (ONE-LAUNCH, LAYER and REROLL all touch C4).
+MEASURED PARTS (each real in sign, each under its own threshold alone): ROW_BLOCK -0.0685 ms (EXP3104 KEEP, compute exact), ONE-LAUNCH
+  frame -0.042 / C4 -0.060 (EXP3118), LAYER -0.075 pooled (EXP3121), REROLL EXP3122 = FAIL on a kit defect (no reading; KIT-REROLL2).
+  Predicted sum -0.15..-0.20 ms per frame if they add.
+HYPOTHESIS: the four levers act on different costs (ROW_BLOCK: scheduling of the compute kernels; LAYER-LICM: loop-invariant code in
+  the layered shadow loops; REROLL: code footprint of C4 and the planet shader; ONE-LAUNCH: one expansion dispatch per pass instead of
+  one per counted draw) and their gains add at least partly, so the combined frame gain reaches the paired rule's -0.08 ms.
+WHY THIS HYPOTHESIS:
+  1. Each lever's sign was negative in its own kit (EXP3104 -0.0685 compute exact KEEP; EXP3118 frame -0.042, C4 -0.060 IN range;
+     EXP3121 pooled -0.0753 with CI below 0 but DROP on replication), each below the noise threshold alone.
+  2. They change disjoint mechanisms (scheduler order, LICM, NIR reroll, winsys expansion dispatch) - none removes the work another
+     removes; overlap is expected only inside C4.
+  3. The paired 8-arm rule (KIT-ARW's final form) resolves -0.08 ms with four replicated pairs, which the single levers did not reach.
+  4. The parts were measured on 3047 without the arrival wake; EXP3123 (KEEP, mean -0.2995 ms) moved R7 start latency 0.278 -> 0.050
+     ms. The parts' sizes on the promoted base are measured here, not assumed; levers that act on submit / scheduling timing
+     (ROW_BLOCK, ONE-LAUNCH) may add less on it.
+REROLL INCLUSION: REROLL is included when EXP3122 / KIT-REROLL2 does not read WORSE; COMBO_REROLL is set at launch from that reading
+  and recorded in the launch BEFORE; the package carries REROLL either way (switch default off).
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> (the promoted ed5bf33f5 copy, sha256 3216a78e...: it also refuses a KMD that exports
+  Wom1ArrivalWake / Wom1ArrivalWakeLive) with NO --expect (DIAG_CHECK PASS); SHA256SUMS pin; drift2_cand.py: SourceCommit
+  f28aa4b33, DriverVer 30.0.3062.0; APPLE_AGX_REROLL, APPLE_AGX_LAYER_LICM, APPLE_AGX_SCHED_ROW_BLOCK, APPLE_AGX_D3D12_STREAM_ONE_LAUNCH,
+  measure-d3d12-stream-one-launch and measure-d3d12-shader-binary present in the Arm64 UMD. The original Wom1TaStartTimestamps is
+  recorded before removal; the candidate is staged with BASE_SWITCHES + Wom1TaStartTimestamps=1 (read back on the staged devnode and
+  again in validity).
+SUITES (the pre-timing correctness gate, each a STOP): the probe suite of gpu/one-launch (agx_d3d12_probe_ol39b_arm64.exe sha256
+  d516e2100d9d7a90695968ef63d15932f28286bffa871de77cca6d1e648902bb; agx_d3d12_probe.c is byte-identical in 9b50d73be and a5cd544f5)
+  twice before any GravityMark run: plain (package defaults) TOOL_SUITE 121 PASS / 0 FAIL with OLAUNCH_SUITE off PASS; all-on (the
+  three "all" words in one process environment, toolrun.ps1 comma lists - FIRST USE in a kit: proven by OLAUNCH_SUITE on PASS (OL3
+  row (1, 2, 3, 1), OL9 row (2, 7, 9, 1)) and by the all-on compile receipts differing from the plain run's) TOOL_SUITE 121 / 0.
+ARRIVAL WAKE ON (architect decision (b) 2026-12-06; no receipt exists in 3061 / 3062, so the wake is proven by source identity):
+  (1) the merge-identity pin (selftest) and the diag gate above (package side); (2) Wom1JobArrivalWake and Wom1ArrivalWakeLive ABSENT
+  on read-back in validity (absent = wake on, read at boot only; a STOP); (3) no exact '^Wom1ArrivalWake ' receipt line in the KMD
+  receipts after the runs (a STOP: a different KMD); real fixtures EXP3123 k48post (exports it: stop) / EXP3122 k48post (pass).
+  Report-only, never judged: the R7 start latency is visible in the R7 group readings (TA stamps on in every arm; <= 0.10 ms
+  expected on the wake base).
+BASE (architect relay 2026-12-06 after KIT-PRM PROMOTE D -0.3130 ms, EXP3126-3129): STANDING 30.0.3061.0, BASE-3061-bench (sheet
+  sha256 18130d1ac6b1cf5b64d0001a4944c545ad70a8ef3e821be420dbd989e8c9f943 = the package files, .inf b1b9df8c..., verified 17:14Z);
+  start state: 3061 bound and standing after line 1's one-boot KIT-STD3061. COMPILE REFERENCE: the wake changes no UMD / mesa /
+  icd file (diff a6d58b5c2..ed5bf33f5 empty there; the 3062 UMD Arm64 code sections are identical to 3059's), so the 3061 compile
+  is the 3047 compile and ref/exp3089-fix-receipts.json (180/180) stays the base arms' reference.
+LAUNCH: COMBO_REROLL=0 (EXP3125 KIT-REROLL2 DROP for both REROLL settings, C4 +0.057 ms): all = APPLE_AGX_LAYER_LICM=1
+  APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1.
+GUEST C: FREE (architect 2026-12-06 after EXP3124: the rollback restage was refused by gstage's 4 GiB disk gate at 3971 MB): before any
+  copy or removal the boot reads (Get-PSDrive C).Free and STOPS below 5120 MB (BOOT_CFREE); before the rollback restage the value is
+  logged (CFREE_PRE_ROLLBACK).
+STEPS: validity -> qgate -> settle -> suites -> POST-BOOT SETTLE -> perf gate (GM HD PERF x2, the package default) -> COMBO:
+  - untimed compile pair chk-base / chk-all (GM FAST): chk-base compile = the 3047 reference (rcpt_check.py equal 180/180; ROW_BLOCK
+    =0 is the 3047 schedule, C-ROW per block reorders only); OLAUNCH_CHK off on chk-base and on on chk-all; chk-all FNV set differs
+    from chk-base's ("keys differ": the compiler words reached the process); else stop.
+  - eight timed arms a1 all, a2 base, a3 base, a4 all, a5 base, a6 all, a7 all, a8 base (GM HD PERF, cold gate, Defender read before
+    / after, one repeat on a Defender change); every arm: TA receipt alive (rstage_read.py tacheck), OLAUNCH_CHK of its setting, FNV set
+    = its chk set (reroll_fnv.py same), base arms 180/180 receipts; else stop.
+  - combo_read.py frame -> evidence/gate/combo-read.txt; launch_gate2.py --scope all; load_read.py (COMBO_LOAD lines).
+READINGS (registered before the run; KIT-ARW's paired form):
+  FRAME: per arm the present intervals of the PERF window (benchmark seconds 10-70), ms; over the four adjacent pairs (a1,a2) (a3,a4)
+    (a5,a6) (a7,a8): d_i = median(all) - median(base). KEEP when mean(d) <= -0.08 ms and all four d_i < 0 and no group WORSE; DROP when
+    mean(d) > -0.02 or two or more d_i >= 0 (or a group WORSE where the rule would read KEEP); otherwise UNRESOLVED-BY-NOISE. The frame
+    bootstrap CI and the t-interval of the d_i are printed, never judged. INVALID: wrong arm order, or an arm with < 500 intervals or
+    < 500 whole TA-valid cycles.
+  GROUPS (part of the rule): C0 / C2 / C4 / C6 firmware exact, R1 / R3 / R5 / R7 End - TaStart, per whole cycle; paired as the frame;
+    WORSE when mean d >= 0.01 ms, all four d_i > 0 and the pair-bootstrap CI above 0 (present interval: mean d >= 0.05).
+  UNJUDGED, printed: BUSY (the cycle busy sum of KIT-REROLL, paired d_i), GravityMark score per arm, compile-time gate (launch_gate2.py
+    all vs base: mean run positions 4.5 / 4.5, balanced by construction), load-time report (COMBO_LOAD: ready time, step durations,
+    planet compile proxy, all minus base) - the owner watches loading, so a combined loading slowdown is visible here.
+COMPILE-TIME GATE (launch_gate2.py, as KIT-REROLL): FAIL makes the combo DROP whatever its timing; INVALID is reported, never a DROP.
+IMAGE GATE (architect 2026-12-06, option a): no fixed-frame GM image comparison exists on this bench; correctness rests on
+  - the probe suite under all-on as a STOP: 121 / 0 = the e2459 default list (119, every step checks its pixels) + OL3 / OL9 with
+    the ONE-LAUNCH end rows (1, 2, 3, 1) / (2, 7, 9, 1), and the plain suite 121 / 0;
+  - the existing DISPLAYED_VERDICT gate (perf gate);
+  - the FNV armchecks per arm (each arm's binaries = its chk set) and the compile pair;
+  - the REROLL exactness proof (C4 pair fold byte-identical; planet SWAPCHECK PASS, KIT-REROLL2 BEFORE);
+  - ONE-LAUNCH's byte-identity tests on the merged tree (test_stream_one_launch, test_d3d12_indirect_stream_projection incl.
+    test_generated_bundle_matches_sources_and_both_chip_tables, test_d3d12_indirect_stream_glue: 24 OK at a5cd544f5).
+WHAT IS STILL UNKNOWN: a visual difference in GravityMark that the probes do not cover would not be detected by this kit.
+FOLLOW-UP (not part of this kit): a real GM frame-compare tool (new guest script + first-run gate).
+FALSE-KEEP (selftest, registered): six real same-setting whole arms in run order (EXP3118 off1-3, EXP3121 off1-3, as KIT-ARW) read by
+  the same rule must not read KEEP (COMBO_FALSEKEEP PASS).
+AFTER A KEEP: a promotion kit of the same package with the kept switches default-on against standing 30.0.3061.0 (non-inferiority 2 %, proof
+  boot), the sibling's promo family with the corrected launch gate.
+TA PART (as KIT-REROLL): Wom1TaStartTimestamps=1 in every arm; the stamp cost is common to every arm.
+INHERITED STOPS (each inherited check, and why it holds under this kit's switches and arm order; every lever is a UMD environment word,
+  the one device value is Wom1TaStartTimestamps=1 for the whole boot):
+  - boot (k48-boot.sh): m1n1 / Mu / contract / proxy / STANDING.json / BASE sheet / cert / candidate SHA256SUMS and DriverVer pins,
+    devnode Problem 28 before staging, guard ACCEPT, EXP ACTUAL absent, clean index: identity and environment.
+  - diag gate without --expect + the lever words in the Arm64 UMD: 3059 is standing class.
+  - validity: CPPC / ECAM, candidate bound, BASE_SWITCHES, Wom1TaStartTimestamps 0x1, production-default switches absent, parking,
+    APPL0008, probe hashes, IRQ start gate: standing-profile facts; no lever changes them.
+  - GP1 / GP1c / levers absent: proven under the same device value (EXP3112, EXP3122).
+  - quiet gate, post-boot settle: environment; before any arm.
+  - suites: exe hash; 121 / 0 plain and all-on; OLAUNCH_SUITE off / on; the all-on compile differs from plain: designed stops.
+  - perf gate + displayed guard: run with the package default (ROW_BLOCK on, every other lever off = the 3051 compile plus ONE-LAUNCH
+    off); EXP3122 (3056, same default compile, the stamp) PASS +1.88 %.
+  - compile pair: chk-base = the 3047 reference; OLAUNCH_CHK off / on; chk-all differs from chk-base.
+  - every timed arm: bugcheck / reset / TDR / device removed / GravityMark error / end state; TA receipt alive; OLAUNCH_CHK of its
+    setting; FNV set = its chk set; base arms = the 3047 reference receipts; Defender repeat; knob parity (base = exactly the ROW_BLOCK
+    kill word, all = only admitted words): none depends on the arm order.
+  - readers: combo_read.py INVALID on the order or < 500 intervals / cycles; launch_gate2.py INVALID on spread or counts (the order is
+    balanced by design).
+  - bash 3.2 (EXP3122): no case inside a command substitution in the kit; the selftest's REAL dry run executes every command line of
+    the timed section under /bin/bash 3.2 with real paths (joined real logs: EXP3122 TA / compile rows + EXP3118 ONE-LAUNCH rows).
+END MODE / ROLLBACK (always): candidate removed, STANDING 30.0.3061.0 restaged with BASE_SWITCHES (+ the original TA value if it was
+  present); Wom1TaStartTimestamps read back and proven equal to its value before the kit (REROLL_TA_RESTORE PASS); a failed proof
+  fails the boot. Guard ACCEPT on the base record.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; image corruption; a suite below 121 / 0; an armcheck FAIL; TA receipt
+  not alive.
+STOPS / RECOVERY: as every kit; an unreachable guest leaves recovery to the bench (the TA value stays on the candidate devnode).
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01
+  sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-CMB-f28aa4b33-signed, SHA256SUMS sha256 a652c26af9dfd3182429f6ab86c10911b2cc1e73518d011251359aa398484a66.
+Run: CAND_DIR=<experiments>/AGX-CMB-f28aa4b33-signed [COMBO_REROLL=0|1] bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-combo.
+
+BENCH ADDENDUM (EXP3131):
+- Kit KIT-COMBO-f28aa4b33 SHA256SUMS 7e9b627b532c7e3d030579e34c74d46ace7fcd0a004702e3d38da41bf25a8723 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-CMB-f28aa4b33-signed, SHA256SUMS a652c26af9dfd3182429f6ab86c10911b2cc1e73518d011251359aa398484a66. Run: CAND_DIR=<experiments>/AGX-CMB-f28aa4b33-signed COMBO_REROLL=0 k48-boot.sh 3131 3130 EXP3130-std (chain3131, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3130-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3061.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- COMBO_REROLL=0 is mandatory (architect release 2026-12-06; EXP3125 KIT-REROLL2 DROP). The kit's default is 1 (k48-steps.sh line 212), so the chain's run line sets it explicitly; the kit's own "L1_KNOB_PARITY OK (... COMBO_REROLL=0)" line is read back and reported at the chain end (KNOB field).
+- Start state: 30.0.3061.0 bound and STANDING (EXP3130 KEEP, switch EXP3130S); the kit rolls back to 3061 (BASE-3061-bench sheet 18130d1a). Host watchers: hostsuitewatch7 (arm check) + hostsuitewatch10 report-only (resident simulator processes dropped, xpcproxy_sim at pcpu >= 5; preflight hs10-preflight.txt).
+- Launcher launch-kbd3131.sh sha256 04c11e6adb63dca1 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 56098f9c4.
