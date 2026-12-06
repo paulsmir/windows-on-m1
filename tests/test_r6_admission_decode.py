@@ -94,7 +94,7 @@ class SealWiring(unittest.TestCase):
                      '#define AGX_WIN32_FOLD_MARK_RENDER 1u', '#define AGX_WIN32_FOLD_MARK_COMPUTE 2u'):
             self.assertIn(line, h)
         # agx_win32_fold_kind is unchanged: any mark -> the kind flag only
-        self.assertIn('return batch->windows_fold_marks ? AGX_WIN32_FOLD_KIND_FLAG : 0u;', h)
+        self.assertIn('return batch->windows_fold_marks & ~AGX_WIN32_FOLD_MARK_SEAL ? AGX_WIN32_FOLD_KIND_FLAG : 0u;', h)  # B-E: MARK_SEAL is not a fold mark
         emit = (self.ROOT / 'agx_win32_indirect_stream_emit.h').read_text()
         at = emit.index('/* FOLD-SEAL receipt')
         self.assertLess(at, emit.index('   if (agx_win32_fold_owner(wb) == render)\n      return;', at))

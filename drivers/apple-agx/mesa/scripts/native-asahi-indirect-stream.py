@@ -273,6 +273,9 @@ def project_sources(out, project, overlays):
    /* PF1 (agx_win32_expand_ahead.h): this counted draw's fold outcome, and
     * the fold counters since the last present */
    unsigned windows_indirect_fold, windows_fold_counts[20];
+   /* B-E: the D3D12 owner's per-draw gate said HOIST for this counted draw
+    * (AgxWin32AsahiSetExpandBefore, cleared after the draw) */
+   unsigned windows_expand_before;
    /* RC71: idle stream outputs of retired batches (agx_win32_stream_scratch.h) */
    struct agx_bo *windows_stream_spare[2][16];
    /* rc88: stream output bytes held by unretired batches, and their peak */
@@ -293,7 +296,11 @@ def project_sources(out, project, overlays):
    /* PF1 (same header): sealed as its render's expansion batch; the fold
     * marks, kept until reuse; the cause labelling its next flush. */
    bool windows_expand_fold;
-   unsigned windows_fold_marks, windows_fold_cause;''')
+   unsigned windows_fold_marks, windows_fold_cause;
+   /* B-E (same header, APPLE_AGX_D3D12_EXPAND_BEFORE=1): a render's sealed
+    * compute batch Wb while its kernels go to its own expansion batch E
+    * (windows_expand) ahead of Wb: no kernels and no fold marks on Wb. */
+   struct agx_batch *windows_expand_seal;''')
     h=once(h,'''void agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
                             const char *reason);''','''void agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
                             const char *reason);
@@ -321,6 +328,7 @@ def project_sources(out, project, overlays):
    batch->windows_expand_fold = false;
    batch->windows_fold_marks = 0;
    batch->windows_fold_cause = 0;
+   batch->windows_expand_seal = NULL;
    batch->incoherent_writes = false;
 ''')
     # IE1a: unlink; a render reset with an open expansion batch aborts it.

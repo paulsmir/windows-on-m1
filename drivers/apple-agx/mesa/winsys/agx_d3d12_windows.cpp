@@ -1137,6 +1137,30 @@ extern "C" BOOL AgxD3d12OwnerJobTableFeed(void) {
 extern "C" BOOL AgxD3d12OwnerJobTableSink(void) {
   return AgxD3d12OwnerJobTablePlacement() || AgxD3d12OwnerJobTableFeed() ? TRUE : FALSE;
 }
+/* B-E (agx_win32_expand_ahead.h; APPLE_AGX_D3D12_EXPAND_BEFORE=1, default off, read once): at a counted draw, the
+ * per-draw gate AgxD3d12JobExpandBeforeRefusal on the open compute batch (RangeCompute + Cross.Compute) against the
+ * draw's argument / count / index ranges (RangeDraw). HOIST lets the winsys launch the draw's expansion kernels in
+ * their own batch ahead of the open compute batch; every other outcome keeps today's fold. Outcomes are counted for
+ * measure-d3d12-expand-before {hoist, wb writes an input, unproven}. Off, or without the tracker: 0, nothing counted. */
+static BOOL owner_expand_before_env(void) {
+  static const BOOL enabled = [] {
+    char value[2] = {};
+    return GetEnvironmentVariableA("APPLE_AGX_D3D12_EXPAND_BEFORE", value, sizeof(value)) == 1 && value[0] == '1'
+               ? TRUE
+               : FALSE;
+  }();
+  return enabled;
+}
+static UINT owner_expand_before_counts[3];
+static int owner_expand_before_verdict(void) {
+  if (!owner_expand_before_env() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;
+  AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  const unsigned eb = AgxD3d12JobExpandBeforeRefusal(&owner_job_barriers);
+  const unsigned slot = eb == AGX_D3D12_JOB_EB_HOIST ? 0u : eb == AGX_D3D12_JOB_EB_WB_WRITES_INPUT ? 1u : 2u;
+  if (owner_expand_before_counts[slot] != 0xffffffffu) ++owner_expand_before_counts[slot];
+  ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+  return eb == AGX_D3D12_JOB_EB_HOIST ? 1 : 0;
+}
 extern "C" void AgxD3d12OwnerJobDrawTableRange(const void *heap, unsigned long long lo, unsigned long long hi,
                                                unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
@@ -1199,6 +1223,9 @@ static void owner_admission_receipt_locked(void) {
     AgxD3d12JobAdmitValues(&owner_admission, p, values);
     AdmissionUmdDiagnostic("measure-d3d12-r6-admission", S_OK, values, AGX_D3D12_JOB_ADMIT_VALUES);
   }
+  /* B-E: cumulative per-draw gate outcomes, same cadence (receipt only) */
+  if (owner_expand_before_env())
+    AdmissionUmdDiagnostic("measure-d3d12-expand-before", S_OK, owner_expand_before_counts, 3u);
 }
 extern "C" void AgxD3d12OwnerJobExecution(unsigned known) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
@@ -6262,11 +6289,14 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
    * Other counted draws read only the count before entering a render batch. */
   AgxWin32AsahiSetIndirectIndexBuffer(pipe, in->Buffer && draw->IndexSize ? info.index.resource : NULL,
                                      static_cast<unsigned>(draw->IndexOffset));
+  /* B-E: the per-draw gate on the open compute batch's ranges, scoped to this draw_vbo */
+  AgxWin32AsahiSetExpandBefore(pipe, in->Buffer ? owner_expand_before_verdict() : 0);
   AgxWin32AsahiSetDrawBindings(pipe, bind_draw_heaps, &heap_bindings);
   if (!in->Buffer || indirect.draw_count) {
     if (SUCCEEDED(hr)) pipe->draw_vbo(pipe, &info, 0, in->Buffer ? &indirect : NULL, &range, 1);
   }
   const LONGLONG drawn = qpc_now();
+  AgxWin32AsahiSetExpandBefore(pipe, 0);
   AgxWin32AsahiSetIndirectIndexBuffer(pipe, NULL, 0);
   AgxWin32AsahiSetDrawBindings(pipe, NULL, NULL);
   if (SUCCEEDED(hr)) hr = heap_bindings.Result;
