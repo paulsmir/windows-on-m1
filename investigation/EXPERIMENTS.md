@@ -97989,3 +97989,100 @@ EXP3114 HARDWARE ACTUAL 2026-12-06T03:58Z (KIT-STALL-48752b73a, candidate AGX-ST
 - Verdict: FAIL (kit design: launch-2 memory gate vs the registered hold; no stall data). Health clean. Next per the architect (RBDEF package ready).
 
 EXP3115 NOTE 2026-12-06T03:59Z (arm attempt 1 HOLD; no kit ran, guest unchanged): the first arm (C 03:53Z) held at its own check: "ARM3115_HOLD foreign host suite alive: not launching" (03:56:31Z). The foreign process was the bench's own leftover from EXP3114: pid 47989, a KIT-STALL-48752b73a stall-steps.sh subshell (parent 1, started 03:43:05Z at the stall step) with an ssh -EncodedCommand guest loop (the HIGHMEM sampler; evidence/gate/highmem.txt kept growing) that the kit's KIT_STOP path did not stop, so it outlived the chain end 03:49:52Z. Read-only guest polling only. Stopped by exact PID (48000, 48001, 47989, TERM) at ~03:57Z; hostsuites7 empty at 03:57:03Z. Evidence EXP3114-stall/evidence/orphan-47989.txt and orphan-47989-ssh-args.txt. Kit bug passed to the GPU line (KIT-STALL2). Architect ruling: HOLD correct; re-armed with C 03:58Z, same chain3115 / arm3115 / body hashes. New bench standard: leftover-process check (ps by EXP / kit path) at every chain end, reported with the DONE.
+
+EXP3115 HARDWARE BEFORE 2026-12-06T04:06:36Z:
+KIT-RBDEF-1cdb603c8 BEFORE (from KIT-LDEF-a6d58b5c2; architect order 2026-12-05 after EXP3104 KIT-ROWB KEEP): PROMOTION BOOT of
+30.0.3051.0. One boot. Candidate 30.0.3051.0 = AGX-CNS-1cdb603c8-signed (gpu/cand-rowblock
+1cdb603c83d1c87650910910ce4dd53802bd7357, descends from a6d58b5c222539a1d0e3a8203aab969df2711066 = STANDING 30.0.3047.0; NO
+diagnostic class; SHA256SUMS 223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e) staged over STANDING 30.0.3047.0
+(BASE-3047-bench) on the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). CS NOT_RUN (no Steam word).
+
+ATOMIC CONTRACT: one measured variable against 3047, C-ROW per block (a refused row rewrite tried one block at a time under the
+same keep clauses) ON BY DEFAULT (no environment word). The compile is the one the EXP3104 rb arms ran: the bisection of 8cee956cd
+finds the same blocks as the greedy walk of 246bf8e28 (82/82 host FNVs equal, tests/data/row_block_rb_fnv.json), with fewer trial
+compiles (host fixture 32 trials, compile sum +14.3 % against the kill switch; the greedy walk +27 % on EXP3104). Driver diff
+a6d58b5c2..1cdb603c8 (selftest pin): native-asahi-latency-schedule.py (C-ROW per block, bisection, default on; LAYER-LICM ported
+DEFAULT OFF, APPLE_AGX_LAYER_LICM unset in every script; DISCARD-MASKED reverted), native-asahi-batch-lifecycle.py +
+agx_d3d12_windows.cpp (the FNV receipt measure-d3d12-shader-binary of 687f373f5, standing, no switch). The 3047 lean barrier
+default is unchanged.
+  Kill switch: APPLE_AGX_SCHED_ROW_BLOCK=0 EXACTLY restores the 3047 compile (host: kill switch = 3047 82/82); any other value is
+  the default. The kill-switch run is the only window with an env word.
+  Cosmetic build defect (no effect on the binaries): the package build log's run-step echo reads CNS_3049 (the builder input set
+  was cloned from 3049 before make_inputs.py learned the digit lookarounds); the DriverVer, receipt and SHA256SUMS are 3051.
+
+HYPOTHESIS (H-PROMOTE, labelled): the package with C-ROW per block as its default runs the EXP3104 rb compile, passes every
+standing gate, is not slower than the 3047 proof, and its launch-time compile cost stays inside the registered launch gate.
+
+WHY THIS HYPOTHESIS:
+1. EXP3104 KIT-ROWB KEEP: frame dF -0.0685 ms (CI -0.0894..-0.0467); the rb arms' receipts equal the 3047 reference on all 180
+   (rcpt_check.py equal on EXP3104 rb1 / rb2 / off1, selftest): C-ROW per block reorders only, so the PROMOTE reference stays the
+   EXP3089 fix-arm set; FNV pair on EXP3104 chkoff / chkrb = the host set of six kernels (selftest, real logs).
+2. Host on 1cdb603c8: test_sched_row_block (default = 246bf8e28 rb 82/82, kill switch = 3047 82/82, other values = default, trial
+   bound), test_layer_licm (LAYER off = default 82/82, fragment invariant), rawar suite NEW = KF7 (CHANGES ROWBDEFAULT / TESTPINS).
+3. EXP3104's greedy rb arms cost +27 % compile sum / +381 ms span (launch_gate.py FAIL 1.248 on the real logs, selftest); the
+   bisection cuts the trial compiles from 70 to 32 (host), the registered gate below decides it on hardware.
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS); the candidate's SHA256SUMS must be
+  223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e; drift2_cand.py: receipt SourceCommit
+  1cdb603c83d1c87650910910ce4dd53802bd7357, DriverVer 30.0.3051.0. The CND split-replay build of the same commit (3052, KIT-LAYER's
+  package) is refused by both (selftest).
+GATES (promo-steps.sh, in this order; each a stop on failure):
+  SUITE       TOOL_SUITE 119 PASS / 0 FAIL (e2459; under the new default).
+  POST-BOOT SETTLE  v2 (host clock only; = KIT-LDEF): PASS = MoUsoCoreWorker absent AND counters unchanged >= 4 min AND host boot
+              >= 16 min; 30-min cap -> KIT_STOP "INVALID environment", nothing measured. After the suite, before the perf gate.
+  PERF_GATE   GM HD PERF x2 (p1, p2): agx_perf_gate.py --gm PASS (tolerance -2.0 % against perf-baseline.json).
+  DISPLAYED   agx_displayed_frames.py --ref 47.58 on p1 / p2: DISPLAYED_VERDICT PASS.
+  PERF_FPS    fps_frames of p1 and p2 >= 57.34 x (1 - 2.0 %) = 56.193, the 3047 standing proof (EXP3101 p1 57.372, p2 57.308);
+              TOLERANCE = the perf gate's 2.0 %. (Non-inferiority: the measured gain, ~0.07 ms of a ~17.4 ms frame, ~+0.2 fps, is
+              reported, not required.)
+  PROMOTE     RCPT_CHECK PASS 180/180 on p1 AND p2 against ref/exp3089-fix-receipts.json (sha256
+              e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042; the REFERENCE is unchanged because C-ROW per block
+              reorders only).
+  BARGATE     lean_gate.py default on p1 AND p2: the 3047 lean barrier default unchanged (mode 1, word 0x60001560).
+  FULL        GravityMark FULL x2 (f1, f2; 1280x720, 100k, temporal 0, no trace), each VALID and GM's own FPS >= 53.9 x (1 - 2.0 %) =
+              52.822, the 3047 FULL of its promotion boot (EXP3100 f1 / f2 54.1 / 53.7, scores 9041 / 8978; reported).
+  KILLSWITCH  after every measured window: TWO PERF runs ks1 / ks2 with APPLE_AGX_SCHED_ROW_BLOCK=0 (the only admitted env word,
+              written after the ROW_BLOCK clear; every other APPLE_AGX_* word is refused, every compiler word cleared in every
+              script): each lean_gate.py default and RCPT_CHECK PASS 180/180; own GM guard; fps reported, not judged. Then:
+  FNV_GATE    fnv_check.py pair rowb-compiles.json (sha256 1e6204244d5ed754592728ee97eda3953aa1fd9ce8965ec408df70c208757e8c)
+              <ks1> <p1>: FNV_PAIR PASS = the set of covered kernels whose binary differs default vs kill switch equals the
+              host set of six (7aa43c6c 9726b186 9f0d0b9d b1f151e3 bdb1944a ff3ed609), every hash one FNV per log; fnv_check.py
+              same <p1> <p2> and same <ks1> <ks2>: FNV_SAME PASS.
+  LAUNCH_GATE launch_gate.py <p1> <p2> --ks <ks1> <ks2> (registered by the architect after EXP3104; two kill-switch runs, mean
+              against mean, ruling 2026-12-05): from the compute pso-eager receipts, mean(p1, p2) compile sum <= 1.17 x mean(ks1, ks2)
+              (+17 %), mean span difference <= 250 ms, every run the same compile count (> 0); every run's n / sum / span printed.
+              Host prediction +14.3 % sum.
+  CLEAN       every step and every GravityMark run: GPU reset receipt, Display 4101 (TDR), BUGCHECK lines in full.log and
+              C:\CrashDumps unchanged from the boot baseline; GravityMark end state "wer 0", no error output, no device-removed line;
+              CLEAN_END PASS at the end.
+  CS NOT_RUN.
+VERDICT (promo_verdict.py verdict): PROMO_VERDICT PASS only when PREBOOT BOUND SUITE PERF_GATE DISPLAYED PERF_FPS PROMOTE BARGATE
+  FULL FNV LAUNCH KILLSWITCH CLEAN are all PASS; a missing gate line is MISSING = FAIL.
+END MODE: PROMO_VERDICT PASS -> PROMOTE_KEEP: 30.0.3051.0 stays bound; the bound version and every installed copy (DriverStore x8,
+  System32 x3, SysWOW64, service binary) are read back against the package SHA256SUMS and the package guard reads the guest against
+  the candidate record; a readback FAIL makes the verdict FAIL. Any FAIL -> ROLLBACK as every kit: candidate removed, 30.0.3047.0
+  restaged (binds at the next standing boot), guard ACCEPT on the base record.
+FINAL LINE: "PROMO_VERDICT PASS|FAIL gates=[...] end=..." in evidence/promo-verdict.txt (README); the bench's standing switch
+  greps it. The STANDING switch itself (BASE 3047 -> 3051 for later kits) and the std proof boot are separate bench steps.
+EXPECTED: every gate PASS; PROMOTE 180/180 on p1 / p2 and the kill-switch run; FNV pair = the six; LAUNCH sum ratio ~1.10-1.15;
+  PERF fps_frames ~57.2-57.6; FULL FPS ~54.
+FAILURE CRITERIA: any gate FAIL or MISSING; any reset / TDR / BUGCHECK / WER; image corruption.
+RISK NOTED: the compile sum of single runs spreads ~6.5 % (EXP3104 off1 / off2 / off3 11425.8 / 11248.1 / 10682.3 ms); hence two
+  kill-switch runs and mean against mean (architect ruling; limit stays 1.17, no relaxed limit). A LAUNCH FAIL with FNV PASS is
+  reported as such with every run's sum (not re-run inside this boot).
+STOPS / RECOVERY: a gate failure stops the steps and the end mode rolls back to 3047 (hash-verified, GPU-visible recovery guest
+  unchanged); an unreachable guest leaves recovery to the bench (end=NONE).
+DISK: 6 GM UMD logs (p1, p2, ks1, ks2 traced; f1 / f2 untraced) ~0.7 GB on the host before the lossless gzip; guest copies deleted after
+  a hash match.
+BENCH TIME (EXP3100 as the measure): ~30 min plus the settle wait.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-CNS-1cdb603c8-signed, SHA256SUMS sha256 223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e.
+Run: CAND_DIR=<experiments>/AGX-CNS-1cdb603c8-signed bash promo-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-rbdef.
+
+BENCH ADDENDUM (EXP3115):
+- Kit KIT-RBDEF-1cdb603c8 SHA256SUMS 3eda5f255d53667f08a94c8f4d7e311e5eacc6df902a9e56e653b4effaa5ba79 (bench re-verify bad 0); selftest on a hash-verified writable copy inside the EXP3114 boot settle (architect B4; result in the start report). Candidate AGX-CNS-1cdb603c8-signed (30.0.3051.0), SHA256SUMS 223e24ec14b561261eea0ee14a659c807b5e709ff7581cf76af0a2d44138de7e. Run: CAND_DIR=<experiments>/AGX-CNS-1cdb603c8-signed promo-boot.sh 3115 3114 EXP3114-stall (chain3115, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3114-stall guest after its rollback (3047 staged, binds at the next boot). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch (re-read after EXP3114 ends; a different rollback state = new chain); anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told.
+- Times per the 2026-12-06 standard (KSAMP = SIGAT + 2 min, KSTART = KSAMP + 1 min). Settle window line sent after the kit boot; per-arm host table (armhost.py) after the run.
+- Wi-Fi: not connected (driver scan returns 0 BSS, EXP3112 NOTE). Standing item, not judged.
+- Launcher launch-kbd3115.sh sha256 0ab610a04f150fcb (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 57e951e2f.
