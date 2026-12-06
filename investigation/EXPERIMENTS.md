@@ -98297,3 +98297,133 @@ EXP3118 HARDWARE ACTUAL 2026-12-06T07:10Z (KIT-ONEL-9b50d73be rerun of the void 
 - Health: every STEP_END resets 0 / TDR 0 / bugcheck 0; end "GATE_BOOT_3118_DONE rc=0", rollback to 3047 (staged, binds at the next boot). Post-kit RebootPending=0 PackagesPending=0 (PendingFileRename=4).
 - Host load: settle window sent until 06:25:30Z (settlewin2, boot 06:12:30Z). HOSTSUITES_SAMPLES 219 nonnone=29, all 06:14:11-06:22:16Z (the bench's LAYER / R7RC2 selftests and the GPU lines inside the window). armhost: all nine arms foreign=0, max load 1.42-2.46. postchain: "LEFTCHECK_HOST n=0", "LEFTCHECK_GUEST n=0".
 - Verdict: DONE, registered read DROP (ONE-LAUNCH gain below its threshold). Next: KIT-R7RC2 per the architect.
+
+EXP3120 HARDWARE BEFORE 2026-12-06T07:28:53Z:
+KIT-R7RC2-a6d58b5c2 BEFORE (from KIT-RSTAGE-a6d58b5c2; architect orders 2026-12-06 after EXP3112, choice (b)): ONE DIAGNOSTIC BOOT of
+the STANDING 30.0.3047.0 = AGX-LDEF-a6d58b5c2-signed (gpu/lean-default a6d58b5c222539a1d0e3a8203aab969df2711066; NO diagnostic
+class; SHA256SUMS daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2), restaged over itself (BASE-3047-bench) with
+one device value, on the standing pair 23e826a5 + 170a91b4 (contract reference EXP3065). No build. CS NOT_RUN. NO TIMED ARM,
+NO KEEP/DROP: the output is a categorical reading (T / P / MIXED).
+
+THE ONE VARIABLE: the device value Wom1JobDiagnostics=1 on ACPI\APPL0002\0 (Device Parameters; read by the KMD when the runtime
+starts, backend_platform_windows.c:9659 at a6d58b5c2): it fills and exports the KMD job-timing ring Wom1JobTiming971
+(render_job_timing.h v5, 64 slots, exported at most every 2 s, never flushed). Per job slot: Flags 0x200 AHEAD_PREBOUND (the job
+was bound while its predecessor ran), AheadRefusals bits 8-15 (the LAST prebind refusal for this job's successor while this job
+ran, render_job_ahead.c AdmissionJobAheadPrebindRefusal; 0 = allowed or not tried) and bits 16-23 (the chain refusal at its
+completion). The standing class carries the code (build-ahead needs APPLE_AGX_GPUVA_G3_QUALIFICATION; the same boots export
+Wom1JobPoll). Set at staging (as KIT-RSTAGE did for its value); every run of the boot carries it.
+  Experiment-local state: before the removal the kit reads the running standing devnode's value (DG_SWITCH_PREV; ABSENT
+  expected); the candidate stage writes BASE_SWITCHES + Wom1JobDiagnostics=1 and reads both back; validity reads 0x1 back in the
+  guest (else KIT_STOP). END MODE always rolls back: the switched devnode is removed, 3047 is restaged with BASE_SWITCHES (+ the
+  original value if one was present) and the value is read back: ABSENT before -> absent now (R7RC_RESTORE PASS); anything else
+  is R7RC_RESTORE FAIL and the boot FAILS. Standing packages never keep the value.
+
+CORRECTION (recorded before the run): the first proposed read, device value Wom1RcReceipt=1 (Wom1RcDecisions), is withdrawn. Its
+records (render_rc_progress.h v4) are coalesced by (reason, detail, process, kinds) into interval counts with only the first and
+last fences kept, and the skipped-kick path (reason 70 with the kick off, detail = the last prebind refusal) passes no job kinds.
+It gives a histogram of last prebind refusals over ALL polls of ALL jobs, dominated by detail 23 by construction (every poll
+before any successor arrives records it): no pair identity, no cycle count, no C4->R5 control. The per-job ring above carries
+the pair identity (fence order and position), so it replaces that read.
+
+HYPOTHESIS (H-R7RC, two candidates, labelled): render R7 is not prebound while compute C6 runs because either
+  T  no prebind attempt finishes between R7's arrival at the KMD and C6's completion (the worker is not woken by the arrival;
+     it learns of the head at its next poll wake: on the IRQ-wait path a 500 us bounded wait, or the completion doorbell), or
+  P  the prebind attempts while C6 runs are refused (AdmissionJobAheadPrebindRefusal 4 13 14 20 21 22 24 25 26 27), the code
+     naming the condition.
+
+WHY THIS HYPOTHESIS:
+1. EXP3112 (KIT-RSTAGE, 2026-12-06, benchmark seconds 14-84, M): R7's geometry start lags C6's end by 0.32 ms (R5 behind C4 0.07,
+   R3 behind C2 0.06); it follows the KMD's completion-seen of C6 with slope 1.01 (correlation 0.77 / 0.85) at a near-constant
+   +0.185 ms, while R5 / R3 start +0.015 / +0.011 after theirs: R7 is bound and kicked at C6's completion, the others are
+   prebound. R7 is prebound in time in only 4.4 % of frames, and the later it reaches the KMD the later it starts (thirds:
+   0.287 vs 0.376 ms).
+2. Every render reaches the KMD 0.03-0.11 ms after its compute's firmware start (VidSch hands the running job + one successor):
+   R7 has ~0.65 ms of C6 left, R5 / R3 / R1 have 2.2 / 2.9 / 6.2 ms. C6 alone has a long completion-seen lag (0.147 ms against
+   0.045-0.05 for C0 / C2 / C4; EXP3101 0.103 vs 0.044).
+3. Source (R, a6d58b5c2): AdmissionPlatformRuntimeSubmit wakes the worker only when it is idle (WorkScheduled 0 -> 1); the poll
+   plan on the standing IRQ-wait path turns a short job's spin into a 500 us bounded wait (ADMISSION_IRQ_SPIN_WAIT_US). The
+   firmware depth-two kick is OFF in the standing build (Wom1JobDepth2Kick default off), so the depth-two refusals never apply.
+
+PRE-BOOT GATE: tools/agx_diag_absent.py <cand> with NO --expect (DIAG_CHECK PASS: a standing build, every diagnostic class absent);
+  the candidate's SHA256SUMS must be daefcba6... (the bound standing 3047); a split-replay class package (PO1R) is refused (selftest).
+STEPS (r7rc-steps.sh; any stop = KIT_STOP, then END MODE):
+  validity (production switches = BASE_SWITCHES, Wom1JobDiagnostics read back 0x1, Wom1TaStartTimestamps / Wom1RcReceipt /
+  Wom1JobDepth2Kick and the rest of the absent-list absent, parking, profile, IRQ start gate) -> qgate (15 min) -> settle ->
+  TOOL_SUITE 119 PASS / 0 FAIL (else stop) -> POST-BOOT SETTLE v2 (host clock) -> r7rc:
+  - the ring is exported: Wom1JobTiming971 present in the KMD receipts after the suite, else KIT_STOP;
+  - two untimed GravityMark HD FULL runs f1, f2 (the standing compile, untraced runner, no APPLE_AGX_* word), each with the guest
+    ring sampler guest/jt-sampler.ps1 (read-only, one registry read every ~2 s for 420 s): ~170 s of benchmark per run, ~80
+    snapshots of ~7 frames each, so ~1100 cycles expected against the 600 minimum (2 x ~3 min of GravityMark);
+  - r7rc_read.py over both sampler logs -> evidence/gate/r7rc-read.txt; a reading other than T / P / MIXED stops the steps;
+  -> CLEAN end (resets, TDR 4101, BUGCHECK, C:\CrashDumps unchanged).
+READING (r7rc_read.py, rule fixed before data):
+  Snapshots deduplicated by (fence, process) over all reads (a cycle seen in two or three snapshots counts once: dedup fixture);
+  malformed sampler lines are counted and skipped, INVALID above 10 %. Frames: the slots of the process with the most slots in
+  fence order; anchor C0 = a compute whose kick -> complete is the longest compute within 7 jobs on either side; the cycle is C0
+  and the next 7 jobs, which must be R C R C R C R with rising fences and C0 longer than C2 / C4 / C6, else the window is dropped
+  and counted; INVALID when the dropped share exceeds 20 %. Positions C4 = 4, R5 = 5, C6 = 6, R7 = 7.
+  Classes per (C, R) pair: FAST (R carries AHEAD_PREBOUND); T (not FAST, C's last prebind refusal 0 or 23); P (not FAST, C's code
+  4 13 14 20 21 22 24 25 26 27, named); OTHER (any other code, named).
+  INVALID: no snapshot / receipt absent, stale (no new slot after the first snapshot), dropped > 20 %, malformed > 10 %, or fewer
+  than 600 deduplicated (C6, R7) cycles.
+  CONTROL_FAIL: the (C4, R5) FAST share < 0.80 (EXP3112: R5 on the prebound path in 91.5 % of frames): the reader is wrong, STOP.
+  T / P: that class holds >= 80 % of the not-FAST (C6, R7) cycles (P names the dominant code). MIXED: neither; the split is
+  reported, no forced verdict.
+  The (C6, R7) FAST share is reported; outside 1-15 % (EXP3112: 4.4 %) the verdict line adds "diagnostics shifted the race" and
+  the architect judges. The histogram of C6's chain refusal (bits 16-23) is reported, not part of the verdict.
+  Also reported per pair: n, FAST / T / P / OTHER counts and the code histogram.
+EXPECTED (H-R7RC T): T >= 80 % of the not-FAST cycles, C6's last prebind refusal 23 (nothing pending at the last attempt) or 0;
+  FAST share near 4.4 %; control FAST ~0.9. If P: the named code is the next source read.
+FAILURE CRITERIA: any gate FAIL or MISSING; the ring not exported; a reading INVALID or CONTROL_FAIL (stops the steps); a failed
+  restore; any reset / TDR / BUGCHECK / WER; image corruption.
+COST OF THE INSTRUMENT: Wom1JobDiagnostics adds a registry export (~1 ms) at most every 2 s and per-job receipt work; it can shift
+  the race slightly (hence the FAST-share band). No timed arm reads any frame time in this boot.
+END MODE: ALWAYS ROLLBACK to STANDING 30.0.3047.0 with BASE_SWITCHES (+ the original value), R7RC_RESTORE proof, guard ACCEPT on
+  the base record; 3047 binds at the next boot of the standing profile. R7RC_KIT DONE when the steps ended 0 with R7RC_STEPS_DONE,
+  the reading is T, P or MIXED and the restore proof passed; anything else R7RC_KIT FAIL.
+FINAL LINE: "R7RC_KIT DONE|FAIL gates=[steps_rc= steps= read=T|P|MIXED|INVALID|CONTROL_FAIL|NONE] end=ROLLBACK ... dg_switch=..."
+  in evidence/r7rc-verdict.txt (README); the reading itself in evidence/gate/r7rc-read.txt (R7RC_* lines, also in run.log).
+STOPS / RECOVERY: a gate failure stops the steps and the end mode rolls back to 3047 without the value (hash-verified; GPU-visible
+  recovery guest unchanged); an unreachable guest leaves recovery to the bench (end=NONE: the value stays on the switched devnode
+  until the recovery removes it and proves it ABSENT).
+DISK: two sampler logs of ~210 reads x ~42 KB hex (21024-byte v5 value) = ~18 MB; no UMD trace (FULL runs are untraced).
+BENCH TIME: pre-boot + staging ~1.5 min, launch + Wi-Fi ~1.5 min, validity / qgate / settle / suite ~2 min (qgate up to 15),
+  post-boot settle 0-20 min, two FULL runs ~2 x 5 min, read ~1 min, end read-back + rollback ~2 min: ~19 min plus the settle wait.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu
+  MUCPCWIFISMCIRQ01 sha256 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065.
+PACKAGE: AGX-LDEF-a6d58b5c2-signed (the standing 3047), SHA256SUMS sha256 daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2.
+Run: CAND_DIR=<experiments>/AGX-LDEF-a6d58b5c2-signed bash r7rc-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-r7rc.
+
+R7RC2 (architect 2026-12-06 after EXP3116 = FAIL, no instrument; ledger ACTUAL f437423528739ad634483ac648113c5b1849e17e):
+  CORRECTION: KIT-R7RC stopped at the settle step on "GP1C_CHECK GP1C_FAIL Wom1GpuPerfHist too short: 0 bytes". By the KMD source
+  (backend_platform_windows.c AdmissionJobTimingExportWindows at a6d58b5c2) Wom1GpuPerfHist and Wom1FastDieLive are exported ONLY in the
+  "!runtime->JobDiagnostics" GP1 block; with Wom1JobDiagnostics=1 the diagnostics branch exports Wom1JobTiming971 and Wom1GpuPerf but
+  never GP1c. In R7RC2 the GP1c read is recorded as GP1C_NOT_APPLICABLE and does not stop; the instrument check is Wom1GpuPerf present
+  (EXP3116: 1936 bytes, as in every standing boot). Dry case from the real EXP3116 receipts (kmd-receipts-gp1-b.txt: no GP1c values,
+  Wom1GpuPerf present) passes the settle step.
+INHERITED STOPS, each with why it holds under this kit's device value Wom1JobDiagnostics=1 (M = seen in EXP3116, R = read, H = expected):
+  boot: hash gates, STANDING.json pins, base / candidate package hashes, diag-absent (no --expect), drift2_cand, ledger / index checks -
+    host-side, independent of any device value (M, EXP3116 passed them).
+  boot: removal gates, need28, stage receipt, switch read-back incl. Wom1JobDiagnostics=1, guard staged - staging, value written by the
+    kit itself (M).
+  boot: end of the previous boot, launch, contract checks, guards pre/post - before the KMD reads the value (M).
+  validity: CPPC / ECAM lines, bound package, BASE_SWITCHES read-back, Wom1JobDiagnostics 0x1, the absent-list (TA value, Wom1RcReceipt,
+    Wom1JobDepth2Kick, ...), parking, SMC profile, probe hashes, WER / reset / TDR baselines, IRQ start gate 769 - none reads a
+    diagnostics-gated receipt (M: EXP3116 passed validity with the value set).
+  qgate - guest activity only (M).
+  settle: Steam exit, Wom1GpuPerf present (exported by the diagnostics branch, M), lever receipts absent (decoded from the same
+    Wom1GpuPerf structure, R; stops if not decodable), GP1c NOT a stop (above).
+  suite 119/0 - correctness of the driver; diagnostics adds receipt work only (H; a 0/119 change would be a real defect and stops).
+  bootsettle - guest counters with host stamps (R).
+  r7rc: ring exported (Wom1JobTiming971 is the diagnostics export itself, R), sampler, reading T / P / MIXED - the kit's own design.
+  gmguard per run (resets, TDR, BUGCHECK, device removed, error output, end state) - independent of the value (R).
+  clean end - independent (R).
+  gm_run's thermal stop (th1_temp_check) reads GPUCOL from Wom1GpuPerf, exported under diagnostics (R); drift3 / GP1c columns in
+    gm_run are report-only.
+
+BENCH ADDENDUM (EXP3120):
+- Kit KIT-R7RC2-a6d58b5c2 SHA256SUMS 83fdfc77280068ef41ef5bb2c3222fcb03eda5bd59603eade7cef95ee5dcc068 (62 entries; bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy inside the EXP3118 boot settle (result in the start report; rerun after the chain end if the kit ends inside the window). Candidate = the standing AGX-LDEF-a6d58b5c2-signed (30.0.3047.0), SHA256SUMS daefcba600a92083e5883fa04ba50801de98a70103437945b319c7d3912fcab2. Run: CAND_DIR=<experiments>/AGX-LDEF-a6d58b5c2-signed r7rc-boot.sh 3120 3118 EXP3118-onel (chain3120, genchain v6 + netgate_insert.py, no bridge). Replaces the retired KIT-R7RC-a6d58b5c2 (EXP3116: GP1c receipts 0 bytes under Wom1JobDiagnostics=1).
+- Guest: the EXP3118-onel guest after its rollback (3047 staged, binds at the next boot). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch (re-read after EXP3118 ends; a different rollback state = new chain). Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (two 14,291,968-byte copies, each <= 20 s).
+- Device value Wom1JobDiagnostics=1 for one boot; R7RC_RESTORE must prove it ABSENT (a failed restore is a FAIL); if the guest is unreachable at the end, the value is removed and proven ABSENT before any other kit.
+- Leftovers: jt-sampler / cpu-sampler have no exit trap; postchain.sh / leftcheck.sh at the chain end before any next start. Untimed kit. Times per the 2026-12-06 standard. Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3120.sh sha256 18156ac6adbaca69 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD bb21d237e.
