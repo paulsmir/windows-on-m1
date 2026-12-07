@@ -101177,3 +101177,121 @@ EXP3140 HARDWARE ACTUAL 2026-12-07T05:54:44Z (KIT-BERC2-049230ce4, package AGX-B
 - Load: XCLOAD 0 in p1, p2, chkoff, chkon; v11 hits: p2 05:19:56Z (xpcproxy_sim 14.5 %), chkoff 05:24:59Z / 05:26:00Z (35.5 %), chkon 05:29:01Z (30.3 %); v7 26 foreign 04:56:41Z-05:04:48Z (line 2's KIT-PR5 seal in the settle window).
 - Postchain: "NEXT_NETGATE NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]"; "GUEST_C_FREE_MB 10749 OK"; DISKGATE2 PASS inside_free_mib=32326 ssd_free_mib=4959 bands=38249/38400 (151 left); "SSD_MARGIN_MIB=1634 OK"; "HOSTMEM swap_free_mb=823 sysdata_free_mib=9039 OK"; LEFTCHECK 0, stopfiles=0; LASTKNOWN_FRESH PASS.
 - Verdict: KIT STOP (designed, before k0): no r6-admission block on the GravityMark chk pair; expand-before rows present on chk-on. No lever data.
+
+EXP3141 HARDWARE BEFORE 2026-12-07T06:14:43Z:
+KIT-PR5-2df72d9f3 BEFORE (2026-12-07; scripts from KIT-PRM-ed5bf33f5 (promo-boot / promo-steps / promo-end, prm_read.py); launch gate
+launch_gate2.py byte-identical to the sealed copy in KIT-COMBO3-f28aa4b33; ONE-LAUNCH armcheck from KIT-COMBO3-f28aa4b33 olaunch_check.py plus
+mode none; architect order 2026-12-07 after EXP3137 KIT-COMBO3 KEEP): PROMOTION of LAYER-LICM + ONE-LAUNCH, FOUR boots ABBA.
+Candidate 30.0.3065.0 = AGX-P65-2df72d9f3-signed (gpu/promo-3065 2df72d9f31324ef43e60217c39b2540d0deea435; SHA256SUMS sha256
+8384983af0999e5cde1d2e555792858ffdb22e512589ca2cf2845784c9df4d0c, 9 entries; DriverVer 30.0.3065.0; STACK_FRAMES PASS x4; assert_paths 0
+x4; full rawar suite GATE NEW==KF7 OK 2026-12-07T03:36:27Z) against STANDING 30.0.3061.0 (BASE-3061-bench, sheet 18130d1a..., source
+ed5bf33f5680b0b49b13bb29d240072d450a1269) on the standing pair (m1n1 23e826a5 + Mu 170a91b4). CS NOT_RUN.
+
+ATOMIC CONTRACT: one promotion step against 3061: two words default on, each with its exact kill switch (APPLE_AGX_LAYER_LICM=0,
+APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=0). ROW_BLOCK, REROLL, the FNV receipt and compile reuse are NOT in 3065. Source diff
+ed5bf33f5..2df72d9f3: 20 files, +1811/-24 (LICM: native-asahi-latency-schedule.py +417; ONE-LAUNCH: indirect-stream .cl/.h/emit.h, the
+generated stream shaders + manifest, asahi_scene.c/.h, expand_ahead.h, agx_d3d12_windows.cpp +17 receipt, native-asahi-indirect-stream.py;
+tests). No KMD file. The ONE-LAUNCH files are byte-identical to the measured 3062 source f28aa4b33 except the default flip (selftest
+re-runs both checks).
+COMPILE IDENTITY (host cost fixture, binary-fnv, 82 GM corpus kernels + planet e22a5191 + 10 fragment captures = 93): 3065 defaults ==
+3062 with the COMBO3 "all" words 93/93; 3065 with both kill switches == 3061 93/93; LICM changes exactly C4 806ee7b1bdb1944a, the planet
+shader and fragment 71405b8756e2cea9 (CHANGES CHG-20261207-2df72d9f-PROMO-3065).
+
+HYPOTHESIS (H-PROMOTE, labelled): 3065 is safe and not worse than 3061: every standing gate passes in both candidate boots, the
+cross-boot launch gate holds and its frame is not slower. The effect was shown in-boot and paired by EXP3137 (COMBO_FRAME KEEP, paired
+d_i -0.1500 / -0.0520 / -0.1745 / -0.0247, mean -0.1003 ms; C4 -0.0916 CI [-0.1131, -0.0747]; LAUNCH_GATE PASS ratio 1.139, +228 ms);
+this kit does NOT re-prove it across boots.
+WHY THIS HYPOTHESIS:
+1. EXP3137 KIT-COMBO3 KEEP on 3062 with exactly these two words on and ROW_BLOCK off; 3065's compiles equal that arm's 93/93 and its
+   ONE-LAUNCH code is 3062's.
+2. The kill switches are exact: 3065 with both =0 compiles the 3061 binary 93/93.
+3. COMBO3's compile-pair stop saw exactly the two LICM keys change (e22a5191/s4, bdb1944a/s5).
+
+BOOT ORDER (registered; the kit refuses any other): boot 1 = 3061 (base), boot 2 = 3065, boot 3 = 3065, boot 4 = 3061. Pairs P1 = (1, 2),
+P2 = (4, 3). Two GM HD PERF runs per boot (r1, r2) after the gates.
+JUDGED QUANTITY: d_p = mean(cand r1, r2) - mean(base r1, r2) in ms per frame (1000 / fps_frames), per pair; D = mean(d_P1, d_P2).
+LAUNCH GATE (cross-boot; launch_gate2.gate unchanged, in prm_read.py; architect ruling 2026-12-07): the p1 run of each boot only (the
+cold first launch), two arms per package, position = slot, setting off (3061 boots) / pr5 (3065 boots); mean positions 2.5 / 2.5 by the
+ABBA order. FAIL when mean span(3065) - mean span(3061) > +250 ms or the compile-sum ratio > 1.17. INVALID (not FAIL) when the two p1
+spans of one package differ by more than 250 ms or their sums by more than 17 %, when the compile counts differ or an arm is missing.
+The base of the gate is the two 3061 boots of THIS series (no recorded reference). p2 numbers are reported, not gated.
+BASIS (read 2026-12-07T04:17Z from the KIT-PRM series EXP3126 (3047) / 3127 (3061) / 3128 (3061) / 3129 (3047), identical compiles,
+n = 192 in every run): span_ms p1 / p2 = 9773.0 / 8777.4, 9743.7 / 8543.3, 9829.6 / 8860.8, 9635.7 / 8566.2. p2 is about 1 s faster than
+p1 in every boot, so mixing them is invalid by construction (8-run gate: INVALID, spreads 1206.9 / 1286.4 ms). The p1 pairs differ by
+137 ms (base) and 86 ms (cand); the identical-compile delta span is +82 ms = the noise floor. p2 alone does not work (cand 318 ms).
+EXPECTATION (not a rule): LICM's in-boot launch cost was +228 ms in EXP3137; with a floor of about 80 ms this gate can read FAIL on noise.
+If it reads a span-only FAIL with +250 < delta span <= +330 ms and everything else would PROMOTE, the outcome line carries LAUNCH_MARGINAL
+next to REJECT; the registered verdict stays REJECT and the follow-up is the LICM half of the compile-reuse change (which cuts that cost)
+before a new promotion run.
+
+PROMOTION RULE: PROMOTE when ALL hold: perf gate non-inferior 2 % (agx_perf_gate.py --gm PASS) in BOTH candidate boots; suite 119 / 0 in
+EVERY boot; DISPLAYED PASS in every boot; armguards clean in every boot; validity in every boot (BASE_SWITCHES; Wom1JobArrivalWake /
+Wom1ArrivalWakeLive ABSENT; APPLE_AGX_LAYER_LICM / APPLE_AGX_D3D12_STREAM_ONE_LAUNCH ABSENT in the guest Machine / User environment,
+read back; the staged package's DriverVer / SourceCommit); arm proof in every boot from receipts (RCPT_LICM: base = every compute receipt
+equal to the 3061 compile reference and the planet / C4 rows the witness base rows; cand = the same except C4 = 3466 / 24074 / 512 / 207
+and the planet row = the witness cand row; ONE-LAUNCH: cand every present row state 1 with appended > 0, base no ONE-LAUNCH receipt);
+LAUNCH_GATE PASS; C: free >= 5120 MB at every boot start; AND D <= +0.05 ms.
+REJECT on any correctness / validity stop, a perf gate FAIL, a LAUNCH_GATE FAIL, or D > +0.05 ms. INVALID when only the launch gate is
+INVALID (the architect decides a re-run). No extension clause.
+ERROR RATES of the frame clause: as KIT-PRM (SD(D) = sqrt(2 sb^2 + sr^2) / sqrt(2)); the selftest prints the Monte Carlo at sb 0.10 /
+0.116 / 0.15 for P(PROMOTE | +0.36) and P(REJECT | -0.10).
+REPORTED, NOT JUDGED: d_P1, d_P2 and the four run-level d; per-boot GM fps_frames and launch numbers; the base boots' spread; TWO FULL
+GravityMark runs in boot 3 (the last candidate boot) after its PERF runs (gm_run full, the FULL reference settings; each must be VALID with
+a Score line, else the kit stops; score and the frame 0-3 gaps of the times file printed; references 9167 / 9143, EXP3130).
+
+PRE-BOOT GATE (each boot): SHA256SUMS pin of the candidate package (8384983a...; hash-pinned in every slot); TOOLPIN (bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521 and every $S2/ tool against it); agx_diag_absent with NO --expect;
+drift2_cand (SourceCommit 2df72d9f3, DriverVer 30.0.3065.0); the boot -> role table; base package hashes (BASE-3061-bench sheet).
+START STOPS (each boot): guest C: free >= 5120 MB; both wake switches ABSENT; both promoted words ABSENT in the guest environment; TH1;
+chain-end leftover check v2 (the bench's).
+STEPS (each boot): validity -> qgate -> settle (GP1 / GP1c) -> suite 119 / 0 -> post-boot settle v2 -> PERF_GATE GM HD PERF x2 (r1, r2) ->
+DISPLAYED -> per run: RCPT_LICM, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT -> [boot 3 only: FULL x2] -> CLEAN.
+END MODE: cand boots: candidate removed, 3061 restaged from BASE-3061-bench, guard ACCEPT; base boots: nothing staged. After boot 4:
+prm_read.py verdict -> evidence/pr5-verdict.txt "PR5_VERDICT PROMOTE|REJECT|INVALID D=.. d=[..] launch=[..]". The STANDING switch
+3061 -> 3065 is a separate bench step after PROMOTE and the architect's word.
+
+TOOL PINS: S2 = /Volumes/pwdev/public_windows/.local/bench-tools/S2 (permanent, untracked, never edited in place). Its sums file is
+bench-tools/SHA256SUMS (verified 2026-12-07T02:54:57Z from command output: sha256 6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521,
+85 lines, shasum -c 85 OK). TOOLPIN (kitlib.sh) = arm-task.ps1 quiet-gate.sh gm-run.ps1 gm-run-notrace.ps1 kmd-receipts.sh run-tool-long.sh
+agx_d3d12_probe_e2459_arm64.exe; the selftest refuses a $S2/ name outside TOOLPIN and any mention of the old scratchpad S2.
+REAL-LOG TABLE (every stop -> the real log a reader precheck already passed on, promo_real.sh / promo_cases.sh):
+  PERF_GATE, DISPLAYED                 EXP3130-std p1 / p2 (3061)                                  PASS
+  RCPT_LICM base                       EXP3130 p1 / p2; EXP3137 base arm (3062, ROW_BLOCK=0)        PASS; cand on them FAIL
+  RCPT_LICM cand                       EXP3137 all arm (3062, LICM=1 ONE_LAUNCH=1 ROW_BLOCK=0)        PASS; base on it FAIL
+  witness rows (ref/pr5-witness.json)  rcpt_check.py witness on the EXP3137 base / all arms           reproduced byte for byte; sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659
+  OLAUNCH chk on / none                EXP3137 all arm on PASS, EXP3130 none PASS; crossed FAIL; missing log FAIL
+  LAUNCH_POINT                         EXP3130 p1 (ROW_LAUNCH n > 0); p1-only cross-boot gate on EXP3126-3129 PASS
+  ARW_RECEIPT_ABSENT                   EXP3130 post-p1 / post-p2 0; EXP3123 a1 post 1; missing -1
+  suite / perf / displayed lines       EXP3130 run.log (promo_cases END MODE)
+  four-boot verdict reader             EXP3130 + EXP3127 perf-gate.txt stand-ins (promo_cases)
+  boot table / C: free / temperature   the REAL promo-boot.sh / kitlib.sh functions
+THREE-TRAP SWEEP (my reading of this line's three repeat failures), each a selftest check: (1) no stale assertion of a removed stop
+(every word promo-end.sh requires is printed by promo-steps.sh; the removed RCPT_CHECK word is required nowhere); (2) fixture copies by cat
+into a fresh mktemp dir, never cp (no cp in any selftest writer; the dry-run kmd stub uses cat; the receipts copy stays 0444); (3) no
+unpinned or foreign tool (TOOLPIN closure; foreign-name scan).
+INHERITED STOPS (from KIT-PRM, each with why it holds): boot hash / pin / diag-absent / drift2 / ledger (host-side identity of what
+boots); staging read-back (the kit swaps packages each boot); validity BASE_SWITCHES / production defaults (standing values only); quiet
+gate / settle v2 (environment); GP1 / GP1c (perf sampler sanity); suite 119 / 0 (correctness under each package); armguard (reset / TDR /
+BUGCHECK / device removed / GM end state); Defender change (INVALID, repeat once); TH1 temperature and battery >= 40 % (thermal / power);
+chain-end leftover check; C: free >= 5120 MB. New: environment words, RCPT_LICM, OLAUNCH, LAUNCH_POINT, FULL Score line in boot 3, TOOLPIN.
+BACKGROUND PROCESSES: samplers started with recorded PIDs, stopped by exact PID in one EXIT trap on every end path.
+SELFTEST (registered; selftest/run-selftest.sh header lists every check): bash 3.2 audit; pins; TOOLPIN closure; three-trap sweep; boot
+table on the REAL script; pkg_bound version; temperature stop; preambles (slots 2 and 1); rendered words; settle v2 on real records;
+promo_real.sh; promo_cases.sh (27 cases incl. launch FAIL +260 ms with LAUNCH_MARGINAL, +340 ms without, launch INVALID base p1 spread
+300 ms, p2 spread ignored, slot 3 FULL missing / INVALID); dry
+runs main / base / slot3 / swap / oloff / olbase / envset / arwline / tdr; Monte Carlo; real pre-boot gates (3065 PASS slots 2 and 1, the
+3058 build refused); foreign names; import closure; AGX-LAST-KNOWN untouched.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed read-back or restore; perf gate FAIL; LAUNCH_GATE FAIL; D > +0.05 ms;
+a FULL run in boot 3 not VALID or without a Score line.
+WHAT IS STILL UNKNOWN: the p1 cross-boot spread beyond the one recorded pair (137 / 86 ms); same-package cross-boot SD of the frame (the base boots' spread
+here); whether the +228 ms in-boot launch delta of EXP3137 holds across boots.
+PROFILE / PACKAGE / Run: standing pair m1n1-idle-l1prod.macho 23e826a5... + Mu MUCPCWIFISMCIRQ01 170a91b4...; AGX-P65-2df72d9f3-signed.
+Run: CAND_DIR=<experiments>/AGX-P65-2df72d9f3-signed PREV_SLOTS='<done>' bash promo-boot.sh <N> <prevN> <prevDir> <before> <slot>.
+
+BENCH ADDENDUM (EXP3141):
+- Kit KIT-PR5-2df72d9f3 SHA256SUMS bf9b5b2b3ccbed6b0c8e175701cf9014dcfabe50b31185a4aeef9c66e01b5740 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-P65-2df72d9f3-signed, SHA256SUMS 8384983af0999e5cde1d2e555792858ffdb22e512589ca2cf2845784c9df4d0c. Run: CAND_DIR=<experiments>/AGX-P65-2df72d9f3-signed PREV_SLOTS='' promo-boot.sh 3141 3140 EXP3140-berc <body> 1 (chain3141, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3140-berc guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Slot 1 of 4 (base 30.0.3061.0, nothing staged); registered order 1 base / 2 cand 3065 / 3 cand 3065 / 4 base; one chain and one ledger id per boot; verdict by prm_read after slot 4 (PROMOTE needs every boot PASS, perf gate PASS in both cand boots, launch gate PASS (p1 runs, cross-boot), D <= +0.05 ms; LAUNCH_MARGINAL next to REJECT up to +330 ms; INVALID -> architect). No STANDING switch without the architect's confirmation.
+- Start state: the EXP3140-berc guest after its rollback: 3061 staged on Problem 28, not bound; STANDING 30.0.3061.0. Chain template v7 (epoch-second waits); prestart self-heal, host memory, lld, SSD margin, copy test before the arm.
+- Launcher launch-kbd3141.sh sha256 94303dc2f0df136f (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2454e9691.
