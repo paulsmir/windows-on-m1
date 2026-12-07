@@ -85,6 +85,14 @@ class LevelGpuWiring(unittest.TestCase):
         for n in ('U8', 'U16', 'U32', 'U64', 'U128'):
             self.assertIn(f'LIBAGX_WIN32_TILE_LEVEL_{n}', t)
 
+    def test_receipt_names_are_defined_before_use(self):
+        # 72b2978b9 defined level_gpu_enabled and AGX_D3D12_LEVEL_PATH_* after owner_level_path_receipt used them: the
+        # whole translation unit failed to compile (the host fixtures extract functions and missed it)
+        use = self.owner.index('static void owner_level_path_receipt(')
+        for name in ('static bool level_gpu_enabled() {', '#define AGX_D3D12_LEVEL_PATH_GPU ',
+                     '#define AGX_D3D12_LEVEL_PATH_GPU_KIB ', '#define AGX_D3D12_LEVEL_PATH_REFUSED '):
+            self.assertLess(self.owner.index(name), use, name)
+
     def test_per_frame_path_receipt(self):
         self.assertIn('"measure-d3d12-level-path"', self.owner)
         f = function(self.owner, 'static void owner_level_path_receipt(')
