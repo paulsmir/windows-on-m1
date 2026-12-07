@@ -121,6 +121,8 @@
     <ClCompile Include="src\render_pool_probe.c" />
     <ClCompile Include="src\render_pool_demand.c" />
     <ClCompile Include="src\render_pool_slab.c" />
+    <ClCompile Include="src\pool_start_hold.c" />
+    <ClCompile Include="src\pool_start_hold_windows.c" />
     <ClCompile Include="src\pool_windows.c" />
     <ClCompile Include="src\native_staging_windows.c" />
     <ClCompile Include="src\memory_windows.c" />

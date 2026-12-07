@@ -1898,6 +1898,11 @@ void AdmissionRecordG3PrivateFailure(_In_opt_ ADMISSION_CONTEXT *Context);
 /* EXP1114 receipt-only: per-process private storage snapshot. */
 void AdmissionRecordG3PrivatePressure(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const ULONG *Values, _In_ ULONG Bytes);
+/* Start-bound hold (pool_start_hold.h): Wom1PoolStartHold v1 receipt, and the owner's exit. */
+void AdmissionRecordPoolStartHold(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Values, _In_ ULONG Bytes);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionMemoryPoolProcessExit(_In_ ADMISSION_CONTEXT *Context, _In_ ULONG OsProcessId);
 void AdmissionRecordG3PrivateProcesses(_In_opt_ ADMISSION_CONTEXT *Context,
                                        _In_reads_bytes_(Bytes) const ULONG *Values,
                                        _In_ ULONG Bytes);

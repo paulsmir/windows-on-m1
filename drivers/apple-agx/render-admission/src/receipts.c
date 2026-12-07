@@ -2639,6 +2639,19 @@ _Use_decl_annotations_ void AdmissionRecordG3PrivatePressure(
   ZwClose(key);
 }
 
+/* Start-bound hold: Wom1PoolStartHold v1 (pool_start_hold.h), staged by the pool's periodic worker only. */
+_Use_decl_annotations_ void AdmissionRecordPoolStartHold(
+    ADMISSION_CONTEXT *Context, const VOID *Values, ULONG Bytes) {
+  HANDLE key = NULL;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      Values == NULL || Bytes == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  WriteBinary(key, L"Wom1PoolStartHold", Values, Bytes);
+  ZwClose(key);
+}
+
 _Use_decl_annotations_ void AdmissionRecordG3Reservation(
     ADMISSION_CONTEXT *Context, const ULONG *Values) {
   HANDLE key = NULL;

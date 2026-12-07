@@ -1,5 +1,9 @@
 #include "render_admission.h"
 #include "apple_agx_g3_tvb.h"
+#include "pool_start_hold.h"
+
+/* pool_start_hold_windows.c (ntifs.h): the start-bound hold owner backstop. */
+_IRQL_requires_max_(APC_LEVEL) int AdmissionPoolHoldOwnerAlive(unsigned int Pid);
 
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 /* M2-f2: segment 3 is a CPU-visible memory segment populated from Windows
@@ -263,6 +267,11 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * (an app loading), not DWM's steady small ones. */
   ULONGLONG LastLargeReserveMs;
   ULONGLONG PrefillUs, PrefillDiscards, PrefillFailures, SlabFailUs;
+  /* Start-bound hold (Wom1PoolStartHold=1 with the prefill; pool_start_hold.h): one loading process's large creations set the
+   * cache target and the rc86 idle drop waits until the hold ends (15 s, memory pressure, the owner's exit or disappearance,
+   * pool stop). Under Lock. StageHold: the receipt changed and the periodic worker writes it. */
+  ADMISSION_POOL_START_HOLD Hold;
+  BOOLEAN StageHold;
   /* rc93: Wom1PoolConstructLargePages=1 lets the 2 MiB attempt construct
    * large pages (the pre-rc93 call); default FALSE (AdmissionPoolSlabAttemptFlags).
    * SlabFastMisses: 2 MiB attempts refused because Windows' large-page cache
@@ -858,7 +867,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     pool->StagedNativeBytes = pool->NativeStagingBytes;
   }
   /* Idle granules and cached empty slabs wait for the periodic reclaim. */
-  if ((pool->Demand.Candidates != 0u ||
+  if ((pool->Demand.Candidates != 0u || pool->Hold.Active ||
        AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) &&
       InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
@@ -963,10 +972,34 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
   pool->ReserveUs += us;
   if (us > pool->ReserveUsMax) pool->ReserveUsMax = us;
   pool->LastReserveMs = AdmissionPoolNowMs();
-  if (reserved && Bytes >= ADMISSION_POOL_PREFILL_MIN_BYTES)
+  if (reserved && Bytes >= ADMISSION_POOL_PREFILL_MIN_BYTES) {
+    unsigned int started = pool->Hold.R.Holds;
     pool->LastLargeReserveMs = pool->LastReserveMs;
+    /* Start-bound hold: DxgkDdiCreateAllocation runs in the creating process (PASSIVE), so the current process is the owner. */
+    if (AdmissionPoolHoldNoteReserve(&pool->Hold, &pool->Slabs, HandleToULong(PsGetCurrentProcessId()), Bytes,
+            pool->LastReserveMs) || pool->Hold.R.Holds != started)
+      pool->StageHold = TRUE;
+  }
   AdmissionMemoryPoolUnlock(Context);
   return reserved;
+}
+
+/* Start-bound hold: the owner's DxgkDdiDestroyProcess ends its hold inside the call and cuts the held empties at once
+ * (pool_start_hold.c; Wom1PoolStartHold ExitToDropUsMax). PASSIVE_LEVEL, no G3 lock needed (lock order G3 -> pool). */
+_Use_decl_annotations_ VOID AdmissionMemoryPoolProcessExit(ADMISSION_CONTEXT *Context, ULONG OsProcessId) {
+  ADMISSION_POOL_RUNTIME *pool;
+  LARGE_INTEGER frequency;
+  LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart;
+  if (AdmissionMemoryPoolLock(Context) == NULL) return;
+  pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  if (pool->Hold.Active && pool->Hold.Pid == OsProcessId) {
+    LONGLONG now = KeQueryPerformanceCounter(&frequency).QuadPart;
+    ULONGLONG us = frequency.QuadPart > 0 ?
+        (ULONGLONG)(now - start) * 1000000ULL / (ULONGLONG)frequency.QuadPart : 0ULL;
+    (void)AdmissionPoolHoldProcessExit(&pool->Hold, &pool->Slabs, OsProcessId, AdmissionPoolNowMs(), us);
+    pool->StageHold = TRUE;
+  }
+  AdmissionMemoryPoolUnlock(Context);
 }
 
 /* rc104: the refusals that wait for the memory manager (rc109: also the
@@ -1224,6 +1257,8 @@ static IO_WORKITEM_ROUTINE AdmissionPoolReclaimWork;
 static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
                                      _In_opt_ PVOID Opaque) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
+  ADMISSION_POOL_START_HOLD_RECEIPT holdCopy = {0};   /* start-bound hold receipt, written after the unlock */
+  BOOLEAN holdStage = FALSE;
   UNREFERENCED_PARAMETER(Device);
   if (pool == NULL) return;
   /* From here the DPC may queue the item again. */
@@ -1239,9 +1274,18 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
        * acknowledgement remain mandatory before any slot returns. */
       for (ULONGLONG i = 0ULL; i < demand->Candidates; ++i)
         demand->Granules[demand->CandidateList[i]].Busy = 0u;
+      /* Start-bound hold: ends at 15 s, on memory pressure, or when its owner is gone (backstop; the exit callback is first). */
+      if (pool->Hold.Active) {
+        unsigned int ends = pool->Hold.R.LastEndReason, before = pool->Hold.R.Holds - pool->Hold.R.ActiveNow;
+        (void)AdmissionPoolHoldTick(&pool->Hold, &pool->Slabs, AdmissionPoolNowMs(),
+            AdmissionPoolShouldReclaim(pool) ? 1 : 0, AdmissionPoolHoldOwnerAlive(pool->Hold.Pid));
+        if (pool->Hold.R.Holds - pool->Hold.R.ActiveNow != before || pool->Hold.R.LastEndReason != ends)
+          pool->StageHold = TRUE;
+      }
       AdmissionPoolReclaimLocked(pool);
-      /* rc86: an idle cache goes back to Windows even in high memory. */
-      if (AdmissionPoolNowMs() - pool->LastReserveMs >=
+      /* rc86: an idle cache goes back to Windows even in high memory (not during a start-bound hold). */
+      if (AdmissionPoolHoldIdleDropAllowed(&pool->Hold) &&
+          AdmissionPoolNowMs() - pool->LastReserveMs >=
               ADMISSION_POOL_RELEASE_DELAY_MS &&
           AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) {
         ULONGLONG spare = pool->Slabs.SpareLimit;
@@ -1251,7 +1295,9 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
         pool->Slabs.SpareLimit = spare;
       }
       pool->StageExact = TRUE;
+      if (pool->StageHold) { holdCopy = pool->Hold.R; holdStage = TRUE; pool->StageHold = FALSE; }
       AdmissionMemoryPoolUnlock(pool->Context);
+      if (holdStage) AdmissionRecordPoolStartHold(pool->Context, &holdCopy, sizeof(holdCopy));
     }
   }
   InterlockedDecrement(&pool->WorkPending);
@@ -1309,10 +1355,12 @@ static BOOLEAN AdmissionPoolPrefillWanted(ADMISSION_POOL_RUNTIME *Pool) {
       (KeReadStateEvent(Pool->HighMemory) != 0 ? 1u : 0u);
   ULONG low = Pool->LowMemory == NULL ? 2u :
       (KeReadStateEvent(Pool->LowMemory) != 0 ? 1u : 0u);
+  ULONGLONG now = AdmissionPoolNowMs();
+  /* Start-bound hold: while a hold is active the 2 s creation window counts as just opened (its target is SpareLimit). */
   return AdmissionPoolPrefillAllowed(Pool->PrefillEnabled,
       InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0 ? TRUE : FALSE,
       high, low,
-      AdmissionPoolNowMs(), Pool->LastLargeReserveMs,
+      now, Pool->Hold.Active ? now : Pool->LastLargeReserveMs,
       AdmissionPoolSlabPrefillWants(&Pool->Slabs));
 }
 
@@ -1399,6 +1447,7 @@ static VOID AdmissionPoolDemandStop(ADMISSION_CONTEXT *Context) {
    * counts it in WorkPending, before it releases the pool lock: after this
    * barrier no new item can appear and the drain below covers the rest. */
   ExAcquireFastMutex(&pool->Lock);
+  AdmissionPoolHoldStop(&pool->Hold, &pool->Slabs, AdmissionPoolNowMs());   /* start-bound hold: end=stop */
   ExReleaseFastMutex(&pool->Lock);
   KeCancelTimer(&pool->Timer);
   KeFlushQueuedDpcs();
@@ -1617,6 +1666,32 @@ static BOOLEAN AdmissionPoolPrefillEnabled(ADMISSION_CONTEXT *Context) {
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
     return FALSE;
   RtlInitUnicodeString(&name, L"Wom1PoolPrefill");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 1u)
+    enabled = TRUE;
+  ZwClose(key);
+  return enabled;
+}
+
+/* Start-bound hold (pool_start_hold.h): opt-in, only REG_DWORD Wom1PoolStartHold=1 (with the rc88 prefill on). */
+static BOOLEAN AdmissionPoolStartHoldEnabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN enabled = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1PoolStartHold");
   if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
                                  value, sizeof(data.Buffer), &bytes)) &&
       value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
@@ -2062,6 +2137,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   }
   /* rc88: without its work item the pool runs as before, unprefilled. */
   pool->PrefillEnabled = AdmissionPoolPrefillEnabled(Context);
+  AdmissionPoolHoldInit(&pool->Hold, pool->PrefillEnabled && AdmissionPoolStartHoldEnabled(Context) ? 1 : 0);
   pool->ConstructLargePages = AdmissionPoolConstructLargePagesEnabled(Context);
   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);

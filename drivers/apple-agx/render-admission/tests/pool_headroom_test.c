@@ -6,6 +6,7 @@ extern "C" {
 #endif
 #include "render_pool_demand.h"
 #include "render_pool_slab.h"
+#include "pool_start_hold.h"
 #ifdef __cplusplus
 }
 #endif
@@ -46,6 +47,8 @@ typedef struct {
     BOOLEAN StageExact; /* rc104: the worker asks for an exact receipt */
     ULONGLONG BaseGranules, HeadroomRefusals; /* rc109 headroom floor */
     ULONGLONG NeutralHeadroomGranules; /* rc115 */
+    ADMISSION_POOL_START_HOLD Hold; /* start-bound hold (pool_start_hold.h) */
+    BOOLEAN StageHold;
 } ADMISSION_POOL_RUNTIME;
 struct _ADMISSION_CONTEXT { ADMISSION_POOL_RUNTIME *PoolDemand; int PoolLeaks; };
 static ADMISSION_POOL_RUNTIME pool;
@@ -117,6 +120,14 @@ __attribute__((unused)) static void ObReferenceObject(PKEVENT event) { assert(ev
 __attribute__((unused)) static void ObDereferenceObject(PKEVENT event) { assert(event && refs); --refs; }
 /* rc104: the floor itself: no Windows page is taken while LowMemory is set. */
 static int strict_floor;
+/* Start-bound hold stubs: the policy functions note large creations of the current process, tick the hold in the worker and
+ * stage its receipt. The hold stays disabled here (AdmissionPoolHoldInit not called: Enabled 0), so the rc86 / rc104 behaviour
+ * under test is unchanged; tests/test_pool_start_hold.py covers the hold itself. */
+static void *PsGetCurrentProcessId(void) { return (void *)(unsigned long long)4242u; }
+static unsigned int HandleToULong(void *h) { return (unsigned int)(unsigned long long)h; }
+static int AdmissionPoolHoldOwnerAlive(unsigned int pid) { (void)pid; return 1; }
+static unsigned hold_receipts;
+static void AdmissionRecordPoolStartHold(ADMISSION_CONTEXT *ctx, const void *v, ULONG bytes) { (void)ctx; (void)v; (void)bytes; ++hold_receipts; }
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {

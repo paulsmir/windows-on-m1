@@ -3296,6 +3296,17 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
     return STATUS_INVALID_PARAMETER;
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL) return STATUS_INVALID_DEVICE_STATE;
+  /* Start-bound hold (pool_start_hold.h): the owner's teardown ends its hold at once. The OS process id was recorded at
+   * DxgkDdiCreateProcess in the owner's context; the pool is called after the G3 lock is released (lock order G3 -> pool).
+   * A DEVICE_BUSY return below is retried by Windows; the hold is already ended then, which is harmless. */
+  {
+    ULONG exitPid = 0u;
+    ExAcquireFastMutex(&state->Lock);
+    process = AdmissionGpuvaG3FindProcess(state, KmdProcessHandle);
+    if (process != NULL) exitPid = process->OsProcessId;
+    ExReleaseFastMutex(&state->Lock);
+    if (exitPid != 0u) AdmissionMemoryPoolProcessExit(adapter, exitPid);
+  }
 #ifdef APPLE_AGX_NATIVE_STAGING
   /* Close admission before dropping the GPU lock. An escape may still be
    * preparing a mapping and must finish cleanup before this object can die. */

@@ -92,7 +92,7 @@ class PoolHeadroomTest(unittest.TestCase):
             flags = ['-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                      '-I', str(tmp), '-I', str(RENDER / 'include')]
             objects = []
-            for name in ('render_pool_demand', 'render_pool_slab'):
+            for name in ('render_pool_demand', 'render_pool_slab', 'pool_start_hold'):
                 obj = tmp / (name + '.o')
                 subprocess.run([os.environ.get('CC', 'clang'), '-std=c11',
                                 *flags, '-c', str(RENDER / 'src' / (name + '.c')),
