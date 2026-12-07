@@ -1903,6 +1903,11 @@ void AdmissionRecordPoolStartHold(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Values, _In_ ULONG Bytes);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolProcessExit(_In_ ADMISSION_CONTEXT *Context, _In_ ULONG OsProcessId);
+/* 3064 receipt-only: scene ACQUIRE phases and UpdatePageTable build split. */
+void AdmissionRecordG3PrivatePhase(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Values, _In_ ULONG Bytes);
+void AdmissionRecordG3BindPhase(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Values, _In_ ULONG Bytes);
 void AdmissionRecordG3PrivateProcesses(_In_opt_ ADMISSION_CONTEXT *Context,
                                        _In_reads_bytes_(Bytes) const ULONG *Values,
                                        _In_ ULONG Bytes);

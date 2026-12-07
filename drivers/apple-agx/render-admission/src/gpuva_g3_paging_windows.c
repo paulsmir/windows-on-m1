@@ -888,6 +888,11 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   ULONGLONG step = (ULONGLONG)scale * 0x1000ULL;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
   const bool gpu_private = AdmissionG3LeafGpuPrivate(update) ? true : false;
+  /* 3064 receipt-only: leaf split into the state's BindPhase (caller holds Lock). */
+  ADMISSION_G3_BIND_PHASE_STATE *bp = &process->State->BindPhase;
+  LONGLONG bt0 = KeQueryPerformanceCounter(NULL).QuadPart, bt1 = 0;
+  BOOLEAN pool_call = FALSE;
+  ULONGLONG valid_entries = 0ULL;
 #ifdef APPLE_AGX_NATIVE_STAGING
   /* pSystemMem is a separate runtime input: the private token alone cannot
    * prove that VidMm mapped the authenticated native bytes. */
@@ -936,12 +941,15 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     if (!shadow->LogicalPtes) { status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
     RtlZeroMemory(shadow->LogicalPtes, 8192u * sizeof(*candidate));
   }
+  bt1 = KeQueryPerformanceCounter(NULL).QuadPart; bp->Tick[8] += bt1 - bt0; bt0 = bt1;
   /* Validate the entire input before acquiring references or publishing. */
   for (i = 0u; i < update->NumPageTableEntries; ++i) {
     const DXGK_PTE *pte = &update->pPageTableEntries[
         AppleAgxGpuvaG3PteInputIndex(i, update->Flags.Repeat)];
     ULONGLONG ipa, offset, allocation_offset;
     if (!pte->Valid) continue;
+    ++valid_entries;
+    if (pte->Segment == ADMISSION_MEMORY_POOL_SEGMENT) pool_call = TRUE;
     if (pte->Zero || pte->CacheCoherent || pte->NoExecute || pte->LargePage ||
         pte->PhysicalAdapterIndex || pte->PageTablePageSize ||
         pte->SystemReserved0 || pte->Reserved ||
@@ -980,6 +988,14 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   if (native_binding)
     AdmissionG3NativeStagingRebase(native_binding, candidate, first, count);
 #endif
+  bt1 = KeQueryPerformanceCounter(NULL).QuadPart; bp->Tick[5] += bt1 - bt0; bt0 = bt1;
+  bp->UptValidEntries += valid_entries;
+  bp->UptInvalidEntries += (ULONGLONG)update->NumPageTableEntries - valid_entries;
+  if (pool_call) {
+    ++bp->PoolCalls; bp->Entries += update->NumPageTableEntries; bp->Groups += groups;
+  }
+  if (update->Flags.Repeat) ++bp->RepeatCalls;
+  if (update->NumPageTableEntries > bp->MaxEntries) bp->MaxEntries = update->NumPageTableEntries;
   if (process->Graph.MappingGeneration > MAXULONGLONG - (2ULL * groups + 1ULL)) {
     status = STATUS_INTEGER_OVERFLOW;
     goto Done;
@@ -1145,11 +1161,14 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         process->State->UnpublishedGroups[segment] != MAXULONGLONG)
       ++process->State->UnpublishedGroups[segment];
   }
+  bt1 = KeQueryPerformanceCounter(NULL).QuadPart; bp->Tick[6] += bt1 - bt0; bt0 = bt1;
+  if (pool_call) bp->Published += published;
   /* Publication and TLB acknowledgement precede release of the old lifetime. */
   AdmissionG3NativeInvalidatePtes(process, shadow->ResidentPtes,
       first_group * 4u, groups * 4u);
   AdmissionG3NativeInvalidatePtes(process, candidate,
       first_group * 4u, groups * 4u);
+  bt1 = KeQueryPerformanceCounter(NULL).QuadPart; bp->Tick[7] += bt1 - bt0;
   if (shadow->ResidentPtes) {
     for (i = first; i < first + count; ++i)
       if (shadow->ResidentPtes[i].Flags &&
@@ -1923,6 +1942,34 @@ static ULONG AdmissionG3LiveUpdateReason(ADMISSION_G3_PROCESS *Process,
   return AdmissionLiveWaitEligible;
 }
 
+/* 3064 receipt-only: ticks -> microseconds copy of the bind split. Tick[0],
+ * Tick[4] and AgeTick[] are added outside the lock: a torn view between
+ * counters is accepted for a diagnostic. ticks * 1e6 stays below 2^64 for
+ * about 8.9 h at 24 MHz. */
+static VOID AdmissionG3BindPhaseSnapshot(const ADMISSION_G3_BIND_PHASE_STATE *s,
+    ULONGLONG hz, ADMISSION_G3_BIND_PHASE_RECEIPT *r) {
+  UINT k;
+  RtlZeroMemory(r, sizeof(*r));
+  r->Version = 1u; r->Bytes = sizeof(*r);
+  r->Calls = s->Calls; r->PoolCalls = s->PoolCalls; r->MaxEntries = s->MaxEntries;
+  r->RepeatCalls = s->RepeatCalls; r->ParentCalls = s->ParentCalls;
+  r->Entries = s->Entries; r->Groups = s->Groups; r->Published = s->Published;
+  r->UptWaits = s->UptWaits;
+  r->UptValidEntries = s->UptValidEntries; r->UptInvalidEntries = s->UptInvalidEntries;
+  for (k = 0u; k < 2u; ++k) {
+    r->AgeCalls[k] = s->AgeCalls[k]; r->AgeEntries[k] = s->AgeEntries[k];
+    r->AgeValid[k] = s->AgeValid[k];
+  }
+  if (hz == 0ULL) return;
+  for (k = 0u; k < 8u; ++k) r->Us[k] = (ULONGLONG)s->Tick[k] * 1000000ULL / hz;
+  r->PrepUs = (ULONGLONG)s->Tick[8] * 1000000ULL / hz;
+  r->UptWaitUs = s->UptWaitTicks * 1000000ULL / hz;
+  for (k = 0u; k < 2u; ++k) {
+    r->AgeUs[k] = (ULONGLONG)s->AgeTick[k] * 1000000ULL / hz;
+    r->AgeWaitUs[k] = (ULONGLONG)s->AgeWaitTick[k] * 1000000ULL / hz;
+  }
+}
+
 NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
                                             DXGKARG_BUILDPAGINGBUFFER *args) {
   ADMISSION_G3_STATE *state;
@@ -1946,6 +1993,13 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
   const UINT job_wait_limit_ms = 3000u; /* > TdrDelay (2 s) */
   LARGE_INTEGER delay;
   NTSTATUS status;
+  /* 3064 receipt-only (UpdatePageTable build split). */
+  LARGE_INTEGER bind_freq;
+  BOOLEAN bind_write = FALSE;
+  ADMISSION_G3_BIND_PHASE_RECEIPT bind_out = {0};
+  LONGLONG bind_t0 = 0, bind_post = 0;
+  UINT bind_age = 0u;
+  bind_freq.QuadPart = 0;
   if (adapter == NULL || args == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
@@ -2156,6 +2210,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
   }
   failure.TableIpa = table_ipa;
   original_table_ipa = table_ipa;
+  bind_t0 = KeQueryPerformanceCounter(NULL).QuadPart;
   /* R155: VidMm may build a GPU_PHYSICAL update for a process whose native
    * job is in flight. This paging buffer executes on node 0 only after that
    * job's fence (joined completion ends the job and releases the lease before
@@ -2222,6 +2277,22 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
         !process->Graph.JobInFlight ? AdmissionLiveWaitIdle :
         live_update ? AdmissionLiveWaitAdmitted : AdmissionLiveWaitTimeout;
     AdmissionRecordG3LiveWait(adapter, &firstWait);
+  }
+  /* 3064 receipt-only, state->Lock held (the loop breaks with it held). */
+  if (wait_ms) {
+    ++state->BindPhase.UptWaits;
+    state->BindPhase.UptWaitTicks +=
+        (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - wait_start;
+  }
+  if (process != NULL) {
+    LONGLONG age_now = KeQueryPerformanceCounter(&bind_freq).QuadPart;
+    if (process->FirstUptQpc == 0) process->FirstUptQpc = age_now;
+    bind_age = age_now - process->FirstUptQpc >= 20LL * bind_freq.QuadPart ? 1u : 0u;
+    ++state->BindPhase.AgeCalls[bind_age];
+    state->BindPhase.AgeEntries[bind_age] += update->NumPageTableEntries;
+    if (wait_ms)
+      state->BindPhase.AgeWaitTick[bind_age] += (LONG64)
+          ((ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - wait_start);
   }
   AdmissionG3NotePagingWait(adapter, 1u, wait_ms,
       (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - wait_start,
@@ -2301,20 +2372,33 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
           STATUS_INVALID_ADDRESS);
     } else {
       if (update->PageTableLevel == 0u) {
+        LONGLONG bl = KeQueryPerformanceCounter(NULL).QuadPart;
+        ULONGLONG valid_before = state->BindPhase.UptValidEntries;
         status = AdmissionG3UpdateLeaf(process, table_ipa, update, adapter,
                                        &failure);
+        state->BindPhase.Tick[1] += KeQueryPerformanceCounter(NULL).QuadPart - bl;
+        state->BindPhase.AgeValid[bind_age] +=
+            state->BindPhase.UptValidEntries - valid_before;
         AdmissionG3RecordLeaf(process, table_ipa, update, status);
       } else {
+        LONGLONG bp0 = KeQueryPerformanceCounter(NULL).QuadPart;
         status = AdmissionG3UpdateParent(process, table_ipa, update, adapter,
                                          &failure);
+        state->BindPhase.Tick[2] += KeQueryPerformanceCounter(NULL).QuadPart - bp0;
+        ++state->BindPhase.ParentCalls;
       }
     }
-    if (NT_SUCCESS(status) &&
-        !NT_SUCCESS(AdmissionGpuvaG3MirrorTable(
-            process, original_table_ipa, table_words)))
-      status = AdmissionG3RejectPaging(&failure,
-          AdmissionG3PagingFailureTableMirror, MAXULONG, NULL, 0ULL,
-          STATUS_DEVICE_HARDWARE_ERROR);
+    {
+      LONGLONG bm = KeQueryPerformanceCounter(NULL).QuadPart;
+      NTSTATUS mirrored = NT_SUCCESS(status) ?
+          AdmissionGpuvaG3MirrorTable(process, original_table_ipa, table_words) :
+          STATUS_SUCCESS;
+      state->BindPhase.Tick[3] += KeQueryPerformanceCounter(NULL).QuadPart - bm;
+      if (!NT_SUCCESS(mirrored))
+        status = AdmissionG3RejectPaging(&failure,
+            AdmissionG3PagingFailureTableMirror, MAXULONG, NULL, 0ULL,
+            STATUS_DEVICE_HARDWARE_ERROR);
+    }
     /* UpdatePageTable names both the owning process and the target table.
      * WDDM level2 is our native root (level0). Select its acknowledged shadow
      * here: CPU staging can precede the context's SetRootPageTable callback.
@@ -2360,7 +2444,20 @@ PagingDone:
   /* Staged under the state lock: the receipt copies the slots itself. */
   if (state->SystemShapesGeneration != shapes_before)
     AdmissionRecordGpuvaG3SystemShapes(adapter, state->SystemShapes);
+  /* 3064 receipt-only: count, and snapshot every 256 calls or 1 s. */
+  ++state->BindPhase.Calls;
+  {
+    LONGLONG now = KeQueryPerformanceCounter(&bind_freq).QuadPart;
+    if ((state->BindPhase.Calls & 255u) == 0u ||
+        now - state->BindPhase.LastWriteQpc >= bind_freq.QuadPart) {
+      state->BindPhase.LastWriteQpc = now;
+      AdmissionG3BindPhaseSnapshot(&state->BindPhase,
+          (ULONGLONG)bind_freq.QuadPart, &bind_out);
+      bind_write = TRUE;
+    }
+  }
   ExReleaseFastMutex(&state->Lock);
+  bind_post = KeQueryPerformanceCounter(NULL).QuadPart;
   if (unpublished_changed)
     AdmissionRecordGpuvaG3UnpublishedGroups(adapter, unpublished_after);
   if (leaf64k_changed)
@@ -2370,6 +2467,14 @@ PagingDone:
   AdmissionRecordG3PagingWait(adapter);
   AdmissionRecordGpuvaG3PagingFailure(adapter, &failure);
   AdmissionRecordGpuvaG3BrokerFailures(adapter, &state->Client);
+  InterlockedAdd64(&state->BindPhase.Tick[4],
+                   KeQueryPerformanceCounter(NULL).QuadPart - bind_post);
+  if (bind_write) AdmissionRecordG3BindPhase(adapter, &bind_out, sizeof(bind_out));
+  {
+    LONGLONG spent = KeQueryPerformanceCounter(NULL).QuadPart - bind_t0;
+    InterlockedAdd64(&state->BindPhase.Tick[0], spent);
+    InterlockedAdd64(&state->BindPhase.AgeTick[bind_age], spent);
+  }
   if (!NT_SUCCESS(status) && failure.Branch != 0u &&
       failure.GraphLastStatus != 0u)
     return STATUS_GRAPHICS_ALLOCATION_BUSY;

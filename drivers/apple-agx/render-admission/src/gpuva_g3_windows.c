@@ -2836,6 +2836,13 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   ULONGLONG growDeadline;
   ULONG receipt[ADMISSION_G3_PROCESS_RECEIPT_WORDS], pressure[12];
   ULONG pressureBefore;
+  /* 3064 receipt-only phase timers (QPC ticks). */
+  ULONGLONG ph_t0=0, ph_a=0, ph_us[ADMISSION_G3_PHASE_COUNT]={0};
+  ULONG ph_tableRetries=0u, ph_heapEvict=0u, ph_prepEvict=0u;
+  BOOLEAN ph_hit=FALSE, ph_write=FALSE;
+  ADMISSION_G3_PRIVATE_PHASE_RECEIPT ph_out={0};
+#define PH_START() (ph_a=(ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart)
+#define PH_STOP(k) (ph_us[(k)]+=(ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart-ph_a)
 #define PRIVATE_CAPTURE(b,t,o) do { \
   if (AdmissionG3CapturePrivateFailure(adapter,state,p,args,&q,required,b, \
       status,tablePredicate,mapOffset,t,&prepare,o)) captured=TRUE; \
@@ -2850,6 +2857,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   for (i=0;i<9;++i)
     if (q.Ranges[i].Va || q.Ranges[i].Bytes || q.Ranges[i].Reserved) return status;
   state=(ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  ph_t0=(ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
   if (!state) return STATUS_INVALID_DEVICE_STATE;
   /* R157: ACQUIRE/PREPARE map private tables, which is not allowed while this
    * process has a native job in flight. Wait (lock released, bounded above
@@ -2857,6 +2865,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   /* EXP1138: with two submissions in flight these 1 ms timer sleeps cost
    * DWM ~1 s per 15.9 s (1236 waits); wake on the job's end instead, with
    * the same 1 ms backstop and a 3 s wall-clock bound. */
+  PH_START();
   deadline=KeQueryInterruptTime()+3000ULL*10000ULL;
   /* rc80: a cached scene returns at once unless a TVB growth step is due;
    * then wait (at most 50 ms) for the idle point growth needs. */
@@ -2878,6 +2887,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     delay.QuadPart=-10000LL;
     (void)KeWaitForSingleObject(&state->JobEvent,Executive,KernelMode,FALSE,&delay);
   }
+  PH_STOP(0);
   pressureBefore=state->PrivatePressure[1];
   if (!p || p->Poisoned || p->Graph.Uncertain) {PRIVATE_CAPTURE(1u,~0u,NULL);goto Done;}
   /* Compare handles against attached objects before dereferencing them. */
@@ -2940,7 +2950,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
    * ensure_blocks before the scene). A cached hit that waited and still
    * found the process busy holds the step off instead of waiting again. */
   if (!p->Graph.JobInFlight) {
-    AdmissionG3TvbGrow(p,&view,AppleAgxG4TvbBlocksForSize(q.Width,q.Height));
+    PH_START();AdmissionG3TvbGrow(p,&view,AppleAgxG4TvbBlocksForSize(q.Width,q.Height));PH_STOP(1);
     if (p->Poisoned || p->Graph.Uncertain)
       {status=STATUS_DEVICE_HARDWARE_ERROR;PRIVATE_CAPTURE(14u,2u,NULL);goto Done;}
   } else if (growWaited)
@@ -2952,6 +2962,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     if (!AdmissionG3PrivateReuseScene(p,scene,&view))
       {status=STATUS_DEVICE_HARDWARE_ERROR;goto Done;}
     ++state->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HIT];
+    ph_hit=TRUE;
     q.ManagerId=p->Graph.ProcessId;q.ManagerGeneration=p->PrivateManager.Generation;
     q.SceneId=q.SceneGeneration=scene->Storage.Generation;
     RtlCopyMemory(q.Ranges,scene->Storage.Ranges,sizeof(q.Ranges));
@@ -2978,43 +2989,54 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
         (ULONGLONG)(q.Width|(q.Height<<16));
     state->PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS_SHAPE+1]=
         (ULONGLONG)(q.UtileWidth|(q.UtileHeight<<8)|(cached<<16));
-    if (!AdmissionG3PrivateTrimCache(p,&view)) {status=STATUS_DEVICE_HARDWARE_ERROR;goto Done;}
+    PH_START();if (!AdmissionG3PrivateTrimCache(p,&view)) {PH_STOP(2);status=STATUS_DEVICE_HARDWARE_ERROR;goto Done;}PH_STOP(2);
   }
+  PH_START();
   status=AdmissionG3PrivateTables(p,&view,&tablePredicate,&observed);
   while (status==STATUS_INSUFFICIENT_RESOURCES && tablePredicate<=2u &&
       AdmissionG3PrivateEvictPressure(p,&view,0x10000u,&observed)) {
+    ++ph_tableRetries;
     tablePredicate=0u;
     status=AdmissionG3PrivateTables(p,&view,&tablePredicate,&observed);
   }
+  PH_STOP(3);
   if (!NT_SUCCESS(status)) {PRIVATE_CAPTURE(9u,~0u,&observed);goto Done;}
-  scene=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*scene),ADMISSION_POOL_TAG);
+  PH_START();scene=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*scene),ADMISSION_POOL_TAG);PH_STOP(4);
   if (!scene) {status=STATUS_INSUFFICIENT_RESOURCES;PRIVATE_CAPTURE(10u,~0u,NULL);goto Done;}
   RtlZeroMemory(scene,sizeof(*scene));scene->Context=context;scene->Geometry=render;
   fresh=p->PrivateManager.Generation==0;
   if (!fresh && AppleAgxG4MinTvbBlocks(render.WidthPx,render.HeightPx)<=
       APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS) {
     UINT need=AppleAgxG4MinTvbBlocks(render.WidthPx,render.HeightPx);
+    PH_START();
     status=AdmissionG3GrowPrivateHeap(p,&view,need,&mapOffset);
     while (status==STATUS_INSUFFICIENT_RESOURCES) {
-      UINT bytes=(need-p->PrivateManager.Blocks)*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK;
+      UINT bytes;
+      ++ph_heapEvict;
+      bytes=(need-p->PrivateManager.Blocks)*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK;
       AppleAgxG3PrivatePoolStats(&state->PrivatePool,p->Graph.ProcessId,&observed);
       if (!AdmissionG3PrivateEvictPressure(p,&view,bytes,&observed)) break;
       status=AdmissionG3GrowPrivateHeap(p,&view,need,&mapOffset);
     }
+    PH_STOP(5);
     if (!NT_SUCCESS(status)) {
       PRIVATE_CAPTURE(14u,2u,NULL);ExFreePoolWithTag(scene,ADMISSION_POOL_TAG);goto Done;
     }
   }
+  PH_START();
   status=AdmissionG3PreparePrivateStorageObserved(p,&render,&p->PrivateManager,&scene->Storage,&prepare);
   while (status==STATUS_INSUFFICIENT_RESOURCES && prepare.Predicate==3u &&
       prepare.FailedRange<9u && AdmissionG3PrivateEvictPressure(p,&view,
           fresh && prepare.FailedRange==2u ?
               AppleAgxG4MinTvbBlocks(render.WidthPx,render.HeightPx)*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK :
               required[prepare.FailedRange],&prepare.Stats)) {
+    ++ph_prepEvict;
     RtlZeroMemory(&prepare,sizeof(prepare));
     status=AdmissionG3PreparePrivateStorageObserved(p,&render,&p->PrivateManager,&scene->Storage,&prepare);
   }
+  PH_STOP(6);
   if (!NT_SUCCESS(status)) {PRIVATE_CAPTURE(11u,~0u,NULL);ExFreePoolWithTag(scene,ADMISSION_POOL_TAG);goto Done;}
+  PH_START();
   scene->Next=p->PrivateScenes;p->PrivateScenes=scene;
   if (fresh)
     for (i=0;i<3;++i)
@@ -3027,6 +3049,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
         status=STATUS_INSUFFICIENT_RESOURCES;PRIVATE_CAPTURE(13u,i+3u,NULL);break;
       }
     if (i==6u) {
+      PH_STOP(7);
       q.ManagerId=p->Graph.ProcessId;q.ManagerGeneration=p->PrivateManager.Generation;
       q.SceneId=q.SceneGeneration=scene->Storage.Generation;
       RtlCopyMemory(q.Ranges,scene->Storage.Ranges,sizeof(q.Ranges));
@@ -3034,6 +3057,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
       RtlCopyMemory(args->pPrivateDriverData,&q,sizeof(q));status=STATUS_SUCCESS;goto Done;
     }
   }
+  PH_STOP(7);
   status=STATUS_INSUFFICIENT_RESOURCES;
   if (!AdmissionG3PrivateReleaseScene(p,scene,&view)) {ADMISSION_G3_POISON(p,1u);goto Done;}
   if (fresh) {
@@ -3051,12 +3075,48 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   }
 Done:
   if (p && p->Graph.Uncertain) ADMISSION_G3_POISON(p,1u);
+  if (ph_t0 && q.Operation==APPLE_AGX_G3_PRIVATE_ACQUIRE) {
+    LARGE_INTEGER ph_f;
+    ULONGLONG ph_now=(ULONGLONG)KeQueryPerformanceCounter(&ph_f).QuadPart, ph_hz=(ULONGLONG)ph_f.QuadPart;
+    ph_us[8]=ph_now-ph_t0;
+    if (ph_hz && ph_us[8]*1000ULL>=ph_hz*10ULL) {
+      ADMISSION_G3_PRIVATE_PHASE_RECEIPT *r=&state->PrivatePhase;
+      ADMISSION_G3_PRIVATE_PHASE_RECORD x={0};
+      UINT k, a=0u, b=0u;
+      for (k=0u;k<ADMISSION_G3_PHASE_COUNT;++k) {
+        ULONGLONG u=ph_us[k]*1000000ULL/ph_hz;
+        x.Us[k]=u>0xffffffffULL ? 0xffffffffUL : (ULONG)u;
+      }
+      x.QpcEntry=ph_t0;x.QpcExit=ph_now;x.Seq=++r->SlowCount;
+      x.Pid=HandleToULong(PsGetCurrentProcessId());
+      x.Shape=q.Width|(q.Height<<16);x.Result=(ULONG)status;x.Hit=ph_hit ? 1u : 0u;x.WaitIters=wait_ms;
+      x.TableRetries=ph_tableRetries;x.HeapEvictions=ph_heapEvict;x.PrepareEvictions=ph_prepEvict;
+      x.GrowWaited=growWaited ? 1u : 0u;
+      r->Version=1u;r->Bytes=sizeof(*r);
+      if (x.Us[8]>r->Slowest.Us[8]) {r->Slowest=x;ph_write=TRUE;}
+      if (x.Seq<=4u) {
+        ULONG ua, ub;
+        for (k=1u;k<8u;++k) if (x.Us[k]>x.Us[a]) a=k;
+        b=a==0u ? 1u : 0u;
+        for (k=0u;k<8u;++k) if (k!=a && x.Us[k]>x.Us[b]) b=k;
+        ua=x.Us[a]/64u;ub=x.Us[b]/64u;if (ua>4095u) ua=4095u;if (ub>4095u) ub=4095u;
+        r->First[x.Seq-1u].Seq=x.Seq;r->First[x.Seq-1u].Shape=x.Shape;r->First[x.Seq-1u].TotalUs=x.Us[8];
+        r->First[x.Seq-1u].Top2=((((ULONG)a<<12)|ua)<<16)|(((ULONG)b<<12)|ub);
+        ph_write=TRUE;
+      }
+      r->SumUs[0]+=x.Us[8];r->SumUs[1]+=x.Us[0];r->SumUs[2]+=x.Us[1];r->SumUs[3]+=x.Us[3];r->SumUs[4]+=x.Us[6];
+      if (ph_write) ph_out=*r;
+    }
+  }
   snapshot=AdmissionG3SnapshotProcesses(state,receipt);
   RtlCopyMemory(pressure,state->PrivatePressure,sizeof(pressure));
   ExReleaseFastMutex(&state->Lock);
+  if (ph_write) AdmissionRecordG3PrivatePhase(adapter,&ph_out,sizeof(ph_out));
   if (pressure[1]!=pressureBefore) AdmissionRecordG3PrivatePressure(adapter,pressure,sizeof(pressure));
   if (captured) AdmissionRecordG3PrivateFailure(adapter);
   if (snapshot) AdmissionRecordG3PrivateProcesses(adapter,receipt,sizeof(receipt));
+#undef PH_START
+#undef PH_STOP
 #undef PRIVATE_CAPTURE
   return status;
 }

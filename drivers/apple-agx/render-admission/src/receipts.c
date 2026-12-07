@@ -2652,6 +2652,32 @@ _Use_decl_annotations_ void AdmissionRecordPoolStartHold(
   ZwClose(key);
 }
 
+/* 3064 receipt-only: Wom1G3PrivatePhase v1 (scene ACQUIRE phase split). */
+_Use_decl_annotations_ void AdmissionRecordG3PrivatePhase(
+    ADMISSION_CONTEXT *Context, const VOID *Values, ULONG Bytes) {
+  HANDLE key = NULL;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      Values == NULL || Bytes == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  WriteBinary(key, L"Wom1G3PrivatePhase", Values, Bytes);
+  ZwClose(key);
+}
+
+/* 3064 receipt-only: Wom1G3BindPhase v1 (UpdatePageTable build split). */
+_Use_decl_annotations_ void AdmissionRecordG3BindPhase(
+    ADMISSION_CONTEXT *Context, const VOID *Values, ULONG Bytes) {
+  HANDLE key = NULL;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      Values == NULL || Bytes == 0u || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  WriteBinary(key, L"Wom1G3BindPhase", Values, Bytes);
+  ZwClose(key);
+}
+
 _Use_decl_annotations_ void AdmissionRecordG3Reservation(
     ADMISSION_CONTEXT *Context, const ULONG *Values) {
   HANDLE key = NULL;
