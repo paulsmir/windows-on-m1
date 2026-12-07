@@ -1,7 +1,7 @@
 """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-LAYER-LICM (gap review 2026-12-04; default OFF, APPLE_AGX_LAYER_LICM=1 exactly enables it under the per-function keep
-rule of agx_win32_compile_function; mesa/scripts/native-asahi-latency-schedule.py; ported from 781adfcf0 onto the
-C-ROW-per-block line without VECLICM v2, architect 2026-12-05; compiles here run that line's default, C-ROW per block on):
+LAYER-LICM (gap review 2026-12-04; default ON since EXP3137 KIT-COMBO3 KEEP, APPLE_AGX_LAYER_LICM=0 exactly disables it;
+under the per-function keep rule of agx_win32_compile_function; mesa/scripts/native-asahi-latency-schedule.py; v2
+without VECLICM, promotion line gpu/promo-3065 = 3061 ed5bf33f5 + ONE-LAUNCH + LAYER-LICM, no C-ROW per block):
 GravityMark's lighting kernel (806ee7b1bdb1944a, job C4) and planet shader sample an array texture inside their
 innermost shadow loops. The texture lowering emits the array layer's round-to-even, clamp at zero, convert, clamp at
 the layer count and 16-bit split beside every sample, on a layer coordinate that does not change inside the loop:
@@ -12,8 +12,9 @@ block that defines the coordinate, the per-texture clamp staying at each sample 
 whole at the end of the block before its innermost loop. The lighting kernel keeps the second form (the first costs
 it the 512-thread step: 207 -> 215 half-registers); the planet shader keeps the first (measured with the fixture's
 fragment production lift, which is not part of this tree, so that shader is not pinned here). The test fails if:
-- with the switch unset, "0" or any value other than exactly "1", any of the 82 GravityMark compute compiles differs
-  from the recorded compile of the tree (tests/data/layer_licm_fnv.json "off");
+- with the switch exactly "0", any of the 82 GravityMark compute compiles differs from the recorded compile
+  (tests/data/layer_licm_fnv.json "off" = the 3061 standing compile, tests/data/crow_promoted_fnv.json); unset or any
+  other value is the switch on;
 - with the switch on the lighting kernel keeps more than 2 loop-invariant instructions per innermost loop body on
   average, or its mean innermost body does not shrink by at least 3 instructions, or it loses threads (512), gains
   half-registers (207) or spills;
@@ -148,21 +149,21 @@ class LayerLicm(unittest.TestCase):
         self.cache[(h, layer)] = out
         return out
 
-    def test_off_pin_is_the_candidate_default(self):
-        """Ported onto the C-ROW-per-block line (default on): LAYER-LICM off is byte-identical to that default, the
-        compile EXP3104 measured (tests/data/row_block_rb_fnv.json rb_fnv), for all 82."""
-        rb = json.loads((ROOT / 'tests/data/row_block_rb_fnv.json').read_text())['rb_fnv']
-        self.assertEqual(self.pin['off'], rb)
+    def test_off_pin_is_the_standing_compile(self):
+        """On the promotion line, LAYER-LICM off (=0) is byte-identical to the 3061 standing compile
+        (tests/data/crow_promoted_fnv.json), for all 82."""
+        standing = json.loads((ROOT / 'tests/data/crow_promoted_fnv.json').read_text())
+        self.assertEqual(self.pin['off'], {k[:16]: v for k, v in standing.items()})
 
     def test_off_is_the_recorded_compile(self):
         for name in sorted(self.rv):
             with self.subTest(capture=name):
-                self.assertEqual(self.compile(name[:16])['fnv'], self.pin['off'][name[:16]])
-        for value in ('0', '2', 'on', '11'):
-            self.assertEqual(self.compile(C4, value)['fnv'], self.pin['off'][C4], f'APPLE_AGX_LAYER_LICM={value}')
+                self.assertEqual(self.compile(name[:16], '0')['fnv'], self.pin['off'][name[:16]])
+        for value in (None, '1', '2', 'on', '11'):
+            self.assertEqual(self.compile(C4, value)['fnv'], self.pin['on'][C4][4], f'APPLE_AGX_LAYER_LICM={value}')
 
     def test_lighting_kernel_loses_its_loop_invariant_layer_chain(self):
-        off, on = self.compile(C4), self.compile(C4, '1')
+        off, on = self.compile(C4, '0'), self.compile(C4)
         self.assertGreaterEqual(off['inv'], 4.0, 'RED: the standing compile recomputes the layer chain every iteration')
         self.assertLessEqual(on['inv'], 2.0)
         self.assertLessEqual(on['body'], off['body'] - 3.0)
@@ -175,7 +176,7 @@ class LayerLicm(unittest.TestCase):
         for name in sorted(self.rv):
             h = name[:16]
             with self.subTest(capture=name):
-                off, on = self.compile(h), self.compile(h, '1')
+                off, on = self.compile(h, '0'), self.compile(h)
                 self.assertGreaterEqual(on['threads'], off['threads'])
                 self.assertLessEqual(on['gprs'], off['gprs'])
                 self.assertLessEqual(on['spills'], off['spills'])
@@ -199,17 +200,17 @@ class LayerLicm(unittest.TestCase):
         return self.cache[key]
 
     def test_fragment_shaders_off_is_the_default_and_on_costs_nothing(self):
-        """The port's invariant on the fragment shaders of the capture set (10 of 11; see fs_note): switch unset, "0" or
-        "2" = the recorded default binary; "1" never loses threads or gains half-registers or spills, and changes exactly
-        the recorded set."""
+        """The invariant on the fragment shaders of the capture set (10 of 11; see fs_note): "0" = the recorded standing
+        binary; the default (unset, "1" or "2") never loses threads or gains half-registers or spills, and changes
+        exactly the recorded set."""
         changed = {}
         for h, fnv in sorted(self.pin['fs_off'].items()):
             with self.subTest(fragment=h):
-                off = self.compile_fs(h)
+                off = self.compile_fs(h, '0')
                 self.assertEqual(off['fnv'], fnv)
-                for value in ('0', '2'):
-                    self.assertEqual(self.compile_fs(h, value)['fnv'], fnv, f'APPLE_AGX_LAYER_LICM={value}')
-                on = self.compile_fs(h, '1')
+                on = self.compile_fs(h)
+                for value in ('1', '2'):
+                    self.assertEqual(self.compile_fs(h, value)['fnv'], on['fnv'], f'APPLE_AGX_LAYER_LICM={value}')
                 self.assertGreaterEqual(on['threads'], off['threads'])
                 self.assertLessEqual(on['gprs'], off['gprs'])
                 self.assertLessEqual(on['spills'], off['spills'])

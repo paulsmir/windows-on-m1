@@ -21,6 +21,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 The capture is evidence outside the repository (EXP1969); tests that need it
 skip with that reason when absent.
 """
+import os
 import re
 import subprocess
 import sys
@@ -89,7 +90,9 @@ class Compiled(unittest.TestCase):
             raise unittest.SkipTest('host Mesa / dxil-spirv trees not available')
 
     def run_fixture(self, *args):
-        r = subprocess.run([str(self.binary), *map(str, args)], capture_output=True, text=True, timeout=600)
+        # LIGHTING_GUEST is a 3061-era guest receipt (LAYER-LICM off); LAYER-LICM is default on since EXP3137
+        env = dict(os.environ, APPLE_AGX_LAYER_LICM='0')
+        r = subprocess.run([str(self.binary), *map(str, args)], capture_output=True, text=True, timeout=600, env=env)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return r.stdout
 

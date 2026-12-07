@@ -3838,7 +3838,7 @@ static void owner_fold_receipt(AGX_D3D12_OWNER *owner) {
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   AdmissionUmdDiagnostic("measure-d3d12-counted-fold", S_OK, values, 3u + AGX_WIN32_FOLD_COUNTERS);
 }
-/* ONE-LAUNCH (APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1, default off): one measure-d3d12-stream-one-launch line per
+/* ONE-LAUNCH (default on, APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=0 off): one measure-d3d12-stream-one-launch line per
  * present, the counters since the previous one {tables opened, draws appended to an open table, counted draws
  * on the GPU stream path, switch state}. Printed with the switch off as well (0, 0, draws, 0). At owner destroy
  * the tail since the last present is printed as measure-d3d12-stream-one-launch-end, same words, only when a

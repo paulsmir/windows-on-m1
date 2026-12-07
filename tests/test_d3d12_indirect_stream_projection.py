@@ -3,6 +3,10 @@ GPU stream projection must select one native draw, preserve the real USC ABI,
 link its compiled kernel, and keep GPU outputs unmapped and unpublished.
 Compile the complete affected native translation units with real Mesa types.
 """
+import os
+# ONE-LAUNCH is default on since EXP3137; these harnesses do not model it (agx_win32_indirect_stream_emit.h
+# asserts so) and test the per-draw path. tests/test_stream_one_launch.py covers ONE-LAUNCH.
+os.environ['APPLE_AGX_D3D12_STREAM_ONE_LAUNCH'] = '0'
 from pathlib import Path
 import subprocess
 import tempfile

@@ -1227,8 +1227,8 @@ agx_win32_order_end(uint32_t out[8])
 }
 
 '''
-# LAYER-LICM (gap review 2026-12-04; default OFF, APPLE_AGX_LAYER_LICM=1 exactly
-# enables it under the keep rule in agx_win32_compile_function). GravityMark's
+# LAYER-LICM (gap review 2026-12-04; default ON since EXP3137 KIT-COMBO3 KEEP,
+# APPLE_AGX_LAYER_LICM=0 exactly disables it; under the keep rule in agx_win32_compile_function). GravityMark's
 # lighting kernel and planet shader sample an array texture in their innermost
 # shadow loops; the texture lowering emits round-to-even, clamp at zero,
 # convert, clamp at the layer count and the 16-bit split beside every sample,
@@ -1243,14 +1243,14 @@ LAYER_DECL = r'''/* LAYER-LICM: of the function compiled last, the ALU instructi
 static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_layer_candidates;
 static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_loop_instrs;
 
-/* Default off; exactly "1" enables. Read once. */
+/* Default on since EXP3137 (KIT-COMBO3 KEEP); exactly "0" disables. Read once. */
 static bool
 agx_win32_layer_licm_enabled(void)
 {
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_LAYER_LICM");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }

@@ -1,5 +1,5 @@
 """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-ONE-LAUNCH (gap review 2026-12-05; APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default OFF;
+ONE-LAUNCH (gap review 2026-12-05; default ON since EXP3137 KIT-COMBO3 KEEP, APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=0 exactly turns it off;
 winsys/agx_win32_indirect_stream.{h,cl}, agx_win32_indirect_stream_emit.h): the counted draws of one pass each launch
 their own expansion kernel (GravityMark: 4 for R5, 2 for R1, 1 for R3), and every launch has a fixed cost. With the
 switch the draws that share a launcher share one dispatch: a table lists each draw's params block and its range of
@@ -179,7 +179,7 @@ class OneLaunchText(unittest.TestCase):
     def test_switch_and_append_rule(self):
         t = EMIT.read_text()
         self.assertIn('const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");\n'
-                      '   return value && value[0] == \'1\' && !value[1];', EXPAND.read_text())
+                      '   return !(value && value[0] == \'0\' && !value[1]);', EXPAND.read_text())
         self.assertNotIn('getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH")', t)  # one reader
         rule = t[t.index('agx_win32_stream_multi_append(struct agx_batch *launcher'):]
         rule = rule[:rule.index('\n}\n')]

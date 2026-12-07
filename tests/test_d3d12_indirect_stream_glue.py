@@ -10,6 +10,10 @@ feedback BO is ensured before graphics entry unless
 APPLE_AGX_D3D12_STREAM_CAPACITY=0. Execute production
 admission/emission and the real kernel; mock only batch/allocator boundaries.
 """
+import os
+# ONE-LAUNCH is default on since EXP3137; these harnesses do not model it (agx_win32_indirect_stream_emit.h
+# asserts so) and test the per-draw path. tests/test_stream_one_launch.py covers ONE-LAUNCH.
+os.environ['APPLE_AGX_D3D12_STREAM_ONE_LAUNCH'] = '0'
 from pathlib import Path
 import subprocess
 import tempfile

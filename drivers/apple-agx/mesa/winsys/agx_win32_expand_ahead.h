@@ -108,7 +108,8 @@ agx_win32_expand_ahead_enabled(void)
    return mode == 1;
 }
 
-/* ONE-LAUNCH (agx_win32_indirect_stream.h): APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=1 exactly, default off.
+/* ONE-LAUNCH (agx_win32_indirect_stream.h): default on since EXP3137 (KIT-COMBO3 KEEP);
+ * APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=0 exactly turns it off.
  * Its counters (ctx->windows_one_launch_counts, one measure-d3d12-stream-one-launch line per present,
  * AgxWin32AsahiOneLaunchCounters): tables opened (= launches of the table kernel), draws added to an open
  * table, and every counted draw that took the GPU stream path, switch on or off. With the switch on
@@ -121,7 +122,7 @@ static inline bool
 agx_win32_stream_one_launch(void)
 {
    const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");
-   return value && value[0] == '1' && !value[1];
+   return !(value && value[0] == '0' && !value[1]);
 }
 
 /* PF1 opt-out: APPLE_AGX_D3D12_EXPAND_FOLD exactly "0". */
