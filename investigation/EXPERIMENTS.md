@@ -100426,3 +100426,17 @@ EXP3136R HARDWARE BEFORE 2026-12-07T01:00:36Z (RECOVERY after EXP3136 "GATE_BOOT
   6. end net gate line; postchain (C:, diskgate2, SSD margin, leftcheck, last-known fresh).
 - Expected: RECOVERED 3136R, end state "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]", 3061 staged. Failure: any RECOVER_STOP / GATE_BOOT_3136R_FAIL line = stop, report, no improvisation; launch not ready = send the HV/full.log tail.
 - Evidence: .local/experiments/EXP3136R-rec. Both lines under STOP. EXP3136's partial logs are kept.
+
+EXP3136R HARDWARE BEFORE 2026-12-07T01:01:47Z:
+
+EXP3136R HARDWARE BEFORE 2026-12-07T01:00:36Z (RECOVERY after EXP3136 "GATE_BOOT_3136_FAIL launch"; architect ruling (b)):
+- Start state (read 00:5xZ): EXP3136 staged 30.0.3062.0 on the guest (Version 30.0.3062.0, Inf oem6.inf, Problem 28; switches incl. Wom1TaStartTimestamps=1), shut the guest down for its boot ("PROXY_ANSWER_S 16.6 PROXY_OK"), then failed because the launcher's callee launch-kbd-hr.sh had been removed by the nightly /tmp purge (~23:13Z). Now: guest SSH times out, both proxy/vUART USB endpoints present (J313 at the m1n1 proxy). STANDING is 30.0.3061.0.
+- Fixes before the run: launch-kbd-hr.sh restored from the backup dir (sha256 4e1023b0...); chainlint check (10) follows absolute script paths transitively (planted removal of launch-kbd-hr.sh -> ABSPATH missing, restore -> PASS); transitive dependency list of the launch/recovery path in deps3136r.txt (70 entries, all host-side files present; the only "missing" rows are guest-side C:\Users\pavel paths).
+- Steps (recover3136r.sh 4aa7a75d1ded9e71b484bffffeef63038799f917ee5201bb748a28b7e1961a03; the sealed KIT-COMBO3 (83f47b38) k48-boot.sh functions blog..record (lines 32-75) and cfree (line 138) extracted verbatim and sourced, kitlib.sh / bootpred.sh / BASE.env sourced; dry run with guest commands echoed: full path to RECOVERED):
+  3. standing launch with the kit's own call (launch-wifi-hr.sh start, standing m1n1 23e826a5 + Mu 170a91b4, guard experiment on EXP3136's candidate record); read-back: APPL0002 bound to 30.0.3062.0, Wom1TaStartTimestamps, Display 4101 count; stop if not 3062.
+  4. removal with the kit's remove_pkg (KIT-COMBO3 guest/w2-agxremove.ps1; gates DEVNODE_REMAINS False, STAGED_LEFT 0, certs False, TRACE_ENV False, UMD_LEFT 0, UMD_PENDING_REAL_NAME 0).
+  5. need28 + stage base (BASE-3061-bench sheet 18130d1a, STAGE_SWITCHES = the four standing switches; TA_SWITCH_PREV of EXP3136 was ABSENT) with the receipt check (Problem 28, Version 30.0.3061.0, InfHash B1B9DF8C...) and switch read-back; TA read-back ABSENT; guard experiment on EXP3136's base record.
+  6. end net gate line; postchain (C:, diskgate2, SSD margin, leftcheck, last-known fresh).
+- Expected: RECOVERED 3136R, end state "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]", 3061 staged. Failure: any RECOVER_STOP / GATE_BOOT_3136R_FAIL line = stop, report, no improvisation; launch not ready = send the HV/full.log tail.
+- Evidence: .local/experiments/EXP3136R-rec. Both lines under STOP. EXP3136's partial logs are kept.
+- Launcher launch-kbd3136R.sh sha256 ee4ee2943f4cf36e (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5ab810a1d.
