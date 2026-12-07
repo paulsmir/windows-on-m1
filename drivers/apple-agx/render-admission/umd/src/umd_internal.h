@@ -427,6 +427,8 @@ void AdmissionUmdGpuvaUploadRingRetire(ADMISSION_UMD_DEVICE *device,
 /* RC65: whether Cpu is the native staging map of the slot (no escapes). */
 int AdmissionUmdGpuvaNativeStagingSlot(ADMISSION_UMD_DEVICE *device,
     uint64_t token, const void *cpu);
+/* LVL-GPU: whether the slot is the RC25 canonical CPU map (Mapped, SystemDirect, pool-proven); the GPU level copy's source rule. */
+int AdmissionUmdGpuvaCanonicalMapped(ADMISSION_UMD_DEVICE *device, uint64_t token);
 int AdmissionUmdGpuvaPrepareDirectMap(ADMISSION_UMD_DEVICE *device,
                                       uint64_t token);
 int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,

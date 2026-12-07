@@ -162,6 +162,9 @@ struct AGX_D3D12_OWNER {
   unsigned long long LevelLinearBytes;
   bool LevelRingFailed;
   UINT LevelUploads, LevelRingDrains;
+  /* LVL-GPU: per-present counters of measure-d3d12-level-path (owner_level_path_receipt); LevelUploadsSeen = LevelUploads at
+   * the previous receipt, so cpu-ring levels = new LevelUploads - new GPU levels */
+  UINT LevelPath[4], LevelUploadsSeen;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   /* RC65: the native-staged upload ring BO, its slice metadata, the
    * persistent CPU-visible buffers whose dirty runs may go through it, and
@@ -3868,6 +3871,21 @@ static void owner_lease_reclaim_receipt() {
   AdmissionUmdDiagnostic("measure-d3d12-lease-reclaim", S_OK, values, 5u);
 }
 #endif
+/* LVL-GPU: one measure-d3d12-level-path line per present when a level was uploaded since the previous one: {gpu levels,
+ * cpu-ring levels (new LevelUploads - gpu levels), gpu KiB, gpu refusals, switch state}; counters reset after the line.
+ * With the switch off: gpu 0, refusals 0, state 0, so off-runs prove the old path from the same receipt. Staging blits keep
+ * their own measure-d3d12-staged-upload receipt (staged_upload is unchanged). */
+static void owner_level_path_receipt(AGX_D3D12_OWNER *owner) {
+  const UINT uploads = owner->LevelUploads - owner->LevelUploadsSeen;
+  const UINT *p = owner->LevelPath;
+  if (!uploads && !p[AGX_D3D12_LEVEL_PATH_REFUSED]) return;
+  const UINT gpu = p[AGX_D3D12_LEVEL_PATH_GPU];
+  const UINT values[5] = {gpu, uploads >= gpu ? uploads - gpu : 0u, p[AGX_D3D12_LEVEL_PATH_GPU_KIB],
+                          p[AGX_D3D12_LEVEL_PATH_REFUSED], level_gpu_enabled() ? 1u : 0u};
+  AdmissionUmdDiagnostic("measure-d3d12-level-path", S_OK, values, 5u);
+  owner->LevelUploadsSeen = owner->LevelUploads;
+  memset(owner->LevelPath, 0, sizeof(owner->LevelPath));
+}
 extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
   OwnerLock lock(owner);
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
@@ -3897,6 +3915,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
 #ifdef APPLE_AGX_GPUVA_WINSYS
   owner_lease_reclaim_receipt();
 #endif
+  owner_level_path_receipt(owner);
   HRESULT hr = AgxWin32AsahiContextFlushForPresent(owner->Context) ? S_OK : owner_failure(owner, E_FAIL);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (SUCCEEDED(hr) && record->RenderBuffer.Transport.Token &&
@@ -4465,6 +4484,26 @@ static bool level_stage_read_enabled() {
   return value == 1;
 }
 
+/* LVL-GPU (shader-ab-LVL-GPU-wiring-design.md, architect approval 2026-12-07): APPLE_AGX_D3D12_LEVEL_GPU exactly "1" lets a
+ * whole level that level_upload admits be tiled by one generated compute dispatch (agx_win32_level_tile.cl) straight from the
+ * application's UPLOAD-heap buffer, when that buffer is the RC25 canonical CPU map (AdmissionUmdGpuvaCanonicalMapped); any
+ * refusal falls through to the rc103 / rc113 CPU path unchanged. Default off. Read once. */
+static bool level_gpu_enabled() {
+  static volatile LONG state; /* 0 unread, 1 on, 2 off */
+  LONG value = state;
+  if (!value) {
+    char flag[2] = {};
+    const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_LEVEL_GPU", flag, sizeof(flag));
+    value = length == 1 && flag[0] == '1' ? 1 : 2;
+    InterlockedExchange(&state, value);
+  }
+  return value == 1;
+}
+#define AGX_D3D12_LEVEL_PATH_GPU 0u     /* levels tiled by the GPU dispatch */
+#define AGX_D3D12_LEVEL_PATH_GPU_KIB 1u /* their level KiB */
+#define AGX_D3D12_LEVEL_PATH_REFUSED 2u /* switch on, GPU path refused (CPU path followed) */
+/* staging blits (level_upload declined) keep their own measure-d3d12-staged-upload receipt */
+
 static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
                             struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox) {
   struct pipe_context *pipe = owner->Context;
@@ -4475,6 +4514,27 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
   const unsigned long long bytes = AgxWin32AsahiLevelUploadBytes(texture, copy->Level, copy->Layer,
                                                                  static_cast<unsigned>(tbox.width),
                                                                  static_cast<unsigned>(tbox.height));
+  /* LVL-GPU begin: the GPU tiling dispatch from the canonical-mapped upload buffer, before any ring / scratch / map work */
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (bytes && level_gpu_enabled()) {
+    AGX_WIN32_RELOC_ALLOCATION identity = {};
+    if (AgxWin32AsahiResourceIdentity(buffer, &identity) && identity.Token &&
+        AdmissionUmdGpuvaCanonicalMapped(&owner->Runtime, identity.Token) &&
+        AgxWin32AsahiTileToLevel(pipe, texture, copy->Level, copy->Layer, buffer,
+                                 static_cast<unsigned long long>(bbox.x), copy->Pitch)) {
+      ++owner->PendingCopies;
+      ++owner->LevelUploads;
+      ++owner->LevelPath[AGX_D3D12_LEVEL_PATH_GPU];
+      owner->LevelPath[AGX_D3D12_LEVEL_PATH_GPU_KIB] += static_cast<UINT>(bytes >> 10);
+      /* the rc103 receipt; ring offset ~0u marks the GPU path */
+      receipt("measure-d3d12-level-upload", S_OK, static_cast<UINT>(tbox.width) | (static_cast<UINT>(tbox.height) << 16),
+              copy->Level | (copy->Layer << 16), static_cast<UINT>(bytes >> 10), ~0u, owner->LevelRingDrains);
+      return S_OK;
+    }
+    ++owner->LevelPath[AGX_D3D12_LEVEL_PATH_REFUSED];
+  }
+#endif
+  /* LVL-GPU end */
   unsigned long long offset = 0ull;
   const int place = bytes ? AgxD3d12LevelRingPlace(AGX_D3D12_LEVEL_RING_BYTES, owner->LevelRingUsed, bytes, &offset) : -1;
   if (place < 0) return S_FALSE;

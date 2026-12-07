@@ -392,7 +392,7 @@ class QueryIaRecords(unittest.TestCase):
             p = Path(td)
             out = project(p / 'native')
             source = (build / 'src/asahi/lib/libagx_shaders.c').read_text()
-            for name in ('indirect-stream', 'query-timestamp', 'query-ia'):
+            for name in ('indirect-stream', 'query-timestamp', 'query-ia', 'level-tile'):   # LVL-GPU: every Windows kernel
                 spec = importlib.util.spec_from_file_location(
                     name.replace('-', '_'), SCRIPTS / ('native-asahi-' + name + '.py'))
                 m = importlib.util.module_from_spec(spec)
