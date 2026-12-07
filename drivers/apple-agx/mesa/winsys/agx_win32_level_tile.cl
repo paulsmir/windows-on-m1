@@ -58,10 +58,8 @@ agx_win32_level_source(uint32_t e, uint32_t width_el, uint32_t height_el,
     * 2 * lg_th are y */
    const uint32_t xmask = 0x55555555u & ((1u << (2u * lg_tw)) - 1u);
    const uint32_t ymask = (0x55555555u & ((1u << (2u * lg_th)) - 1u)) << 1;
-   /* RED: a plain linear copy (no tiling) */
-   (void)tile; (void)w; (void)xmask; (void)ymask;
-   const uint32_t x = e % width_el;
-   const uint32_t y = e / width_el;
+   const uint32_t x = ((tile % tpr) << lg_tw) | agx_win32_level_compact(w & xmask);
+   const uint32_t y = ((tile / tpr) << lg_th) | agx_win32_level_compact((w & ymask) >> 1);
    if (x >= width_el || y >= height_el)
       return false;
    *src_el = (uint64_t)y * pitch_el + x;
