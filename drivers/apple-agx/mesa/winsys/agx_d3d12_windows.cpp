@@ -3839,6 +3839,24 @@ static void owner_fold_receipt(AGX_D3D12_OWNER *owner) {
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   AdmissionUmdDiagnostic("measure-d3d12-counted-fold", S_OK, values, 3u + AGX_WIN32_FOLD_COUNTERS);
 }
+/* LVL-GPU (shader-ab-LVL-GPU-wiring-design.md, architect approval 2026-12-07): APPLE_AGX_D3D12_LEVEL_GPU exactly "1" lets a
+ * whole level that level_upload admits be tiled by one generated compute dispatch (agx_win32_level_tile.cl) straight from the
+ * application's UPLOAD-heap buffer, when that buffer is the RC25 canonical CPU map (AdmissionUmdGpuvaCanonicalMapped); any
+ * refusal falls through to the rc103 / rc113 CPU path unchanged. Default off. Read once. */
+static bool level_gpu_enabled() {
+  static volatile LONG state; /* 0 unread, 1 on, 2 off */
+  LONG value = state;
+  if (!value) {
+    char flag[2] = {};
+    const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_LEVEL_GPU", flag, sizeof(flag));
+    value = length == 1 && flag[0] == '1' ? 1 : 2;
+    InterlockedExchange(&state, value);
+  }
+  return value == 1;
+}
+#define AGX_D3D12_LEVEL_PATH_GPU 0u     /* levels tiled by the GPU dispatch */
+#define AGX_D3D12_LEVEL_PATH_GPU_KIB 1u /* their level KiB */
+#define AGX_D3D12_LEVEL_PATH_REFUSED 2u /* switch on, GPU path refused (CPU path followed) */
 /* LVL-GPU: one measure-d3d12-level-path line per present when a level was uploaded since the previous one: {gpu levels,
  * cpu-ring levels (new LevelUploads - gpu levels), gpu KiB, gpu refusals, switch state}; counters reset after the line.
  * With the switch off: gpu 0, refusals 0, state 0, so off-runs prove the old path from the same receipt. Staging blits keep
@@ -4448,24 +4466,6 @@ static bool level_stage_read_enabled() {
   return value == 1;
 }
 
-/* LVL-GPU (shader-ab-LVL-GPU-wiring-design.md, architect approval 2026-12-07): APPLE_AGX_D3D12_LEVEL_GPU exactly "1" lets a
- * whole level that level_upload admits be tiled by one generated compute dispatch (agx_win32_level_tile.cl) straight from the
- * application's UPLOAD-heap buffer, when that buffer is the RC25 canonical CPU map (AdmissionUmdGpuvaCanonicalMapped); any
- * refusal falls through to the rc103 / rc113 CPU path unchanged. Default off. Read once. */
-static bool level_gpu_enabled() {
-  static volatile LONG state; /* 0 unread, 1 on, 2 off */
-  LONG value = state;
-  if (!value) {
-    char flag[2] = {};
-    const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_LEVEL_GPU", flag, sizeof(flag));
-    value = length == 1 && flag[0] == '1' ? 1 : 2;
-    InterlockedExchange(&state, value);
-  }
-  return value == 1;
-}
-#define AGX_D3D12_LEVEL_PATH_GPU 0u     /* levels tiled by the GPU dispatch */
-#define AGX_D3D12_LEVEL_PATH_GPU_KIB 1u /* their level KiB */
-#define AGX_D3D12_LEVEL_PATH_REFUSED 2u /* switch on, GPU path refused (CPU path followed) */
 /* staging blits (level_upload declined) keep their own measure-d3d12-staged-upload receipt */
 
 static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
