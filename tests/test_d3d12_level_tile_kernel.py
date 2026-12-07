@@ -62,7 +62,7 @@ class LevelTileKernel(unittest.TestCase):
     def test_planted_tiles_per_row_fails(self):
         r = self.fixture('level_tile_plant', '-DAGX_WIN32_LEVEL_PLANT=1')
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn('LEVEL_TILE_MISMATCH fmt dxt1', r.stdout.lower())
+        self.assertIn('level_tile_mismatch fmt dxt1', r.stdout.lower())
         self.assertRegex(r.stdout, r'LEVEL_TILE_FAIL cases 40 levels \d+ bytes \d+ mismatches [1-9]')
 
     def test_generated_shaders_come_from_this_kernel(self):
