@@ -660,6 +660,11 @@ def main():
             query_ia_module = importlib.util.module_from_spec(query_ia_spec)
             query_ia_spec.loader.exec_module(query_ia_module)
             projected_c.write_text(query_ia_module.project_library_c(projected_c.read_text(), args.project))
+            level_tile_script = args.project / 'drivers/apple-agx/mesa/scripts/native-asahi-level-tile.py'
+            level_tile_spec = importlib.util.spec_from_file_location('native_level_tile', level_tile_script)
+            level_tile_module = importlib.util.module_from_spec(level_tile_spec)
+            level_tile_spec.loader.exec_module(level_tile_module)
+            projected_c.write_text(level_tile_module.project_library_c(projected_c.read_text(), args.project))
         runtime.append(projected_c)
         runtime += [MESA / 'src/gallium/auxiliary' / name for name in AUX_UNITS]
         # Actual executable link, run native-lifecycle-20260913g, names these

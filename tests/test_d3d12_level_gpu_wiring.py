@@ -88,10 +88,17 @@ class LevelGpuWiring(unittest.TestCase):
     def test_per_frame_path_receipt(self):
         self.assertIn('"measure-d3d12-level-path"', self.owner)
         f = function(self.owner, 'static void owner_level_path_receipt(')
-        self.assertIn('LevelPath', f)
+        # cpu-ring levels are derived (new LevelUploads - gpu levels): the default path stays byte-identical to 3061
+        self.assertIn('owner->LevelUploads - owner->LevelUploadsSeen', f)
+        self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-level-path", S_OK, values, 5u);', f)
         r = function(self.owner, 'static HRESULT level_upload(')
         self.assertIn('++owner->LevelPath[AGX_D3D12_LEVEL_PATH_GPU]', r)
-        self.assertIn('++owner->LevelPath[AGX_D3D12_LEVEL_PATH_CPU]', r)
+        self.assertIn('++owner->LevelPath[AGX_D3D12_LEVEL_PATH_REFUSED]', r)
+        # staged_upload is unchanged (fixtures extract it with a stub owner); staging blits keep their own receipt
+        s = function(self.owner, 'static HRESULT staged_upload(')
+        self.assertNotIn('LevelPath', s)
+        p = function(self.owner, 'extern "C" HRESULT AgxD3d12OwnerPreparePresent(')
+        self.assertIn('owner_level_path_receipt(owner);', p)
 
 
 if __name__ == '__main__':
