@@ -9582,3 +9582,12 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - STANDING remains 30.0.3061.0 until that run.
 - LVL-GPU head gpu/lvl-gpu 2ac798bab (compile fix over 72b2978b9); rawar suite NEW = KF7 + 2 (both tests lack the new TileToLevel entry; test fixes pending, second suite pending).
 - Queue: KIT-CHK3064 -> KIT-STD3065 -> KIT-PREFILL -> KIT-NOJMP -> KIT-BERC3.
+
+## UPDATE 2026-12-07T10:20Z — OWNER PAUSE
+
+- Pavel paused the work (usage limit). Bench idle, nothing armed; both GPU lines stopped.
+- STANDING stays 30.0.3061.0 (staged, binds at next boot; last net gate is the post-rollback line).
+- EXP3145 KIT-CHK3064: "CHK3064 PASS … frame2=[frame2_s=2.692 ] end=ROLLBACK_3061"; phase receipts unread: .local/experiments/EXP3145-chk/evidence/gate/chk-private-phase.txt and chk-bind-phase.txt (line 1 reads them on resume).
+- Resume queue: EXP3146 KIT-STD3065-2df72d9f3 (seal 8d2a7469…, released; package copy in .local/queued-packages/EXP3146-std3065/, re-check hashes + chainlint; fix the net gate line if the guest was rebooted) -> KIT-PREFILL -> KIT-NOJMP -> KIT-BERC3.
+- Lines on resume: line 2 full rawar suite for gpu/lvl-gpu 96f5aa8ff, then compile-reuse LICM (gpu/reuse-3065, approved plan); line 1 gpu/start-hold 783b78019 waits for KIT-PREFILL (MSVC compile unproven).
+- Owed to Pavel: a week table of FULL scores from the ledger.
