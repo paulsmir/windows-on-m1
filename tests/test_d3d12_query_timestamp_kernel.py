@@ -146,6 +146,17 @@ int main(void)
 
 
 class QueryTimestampKernel(unittest.TestCase):
+    drop_level_tile_library = False  # RED proof only: header lists the level tiling programs, tables do not
+
+    def test_planted_missing_level_tile_tables_fail(self):
+        self.drop_level_tile_library = True
+        try:
+            with self.assertRaises(AssertionError) as caught:
+                self.test_projected_dispatch_links_both_tables_and_preserves_existing_programs()
+        finally:
+            self.drop_level_tile_library = False
+        self.assertIn('libagx_g13g[i] && libagx_g13x[i]', str(caught.exception))
+
     def test_actual_kernel_unsigned_reduction_bounds_and_destination(self):
         self.assertTrue(KERNEL.is_file(), 'GPU timestamp reduction kernel is missing')
         mesa = local_tree('reference', 'mesa')
@@ -219,6 +230,9 @@ class QueryTimestampKernel(unittest.TestCase):
             source = module('query-timestamp').project_library_c(source, ROOT)
             # The projected header enumerates every Windows program (RC67).
             source = module('query-ia').project_library_c(source, ROOT)
+            # LVL-GPU: the level tiling programs, after query-ia as in build-asahi-runtime-closure.py
+            if not self.drop_level_tile_library:
+                source = module('level-tile').project_library_c(source, ROOT)
             library = out / 'src/asahi/lib/libagx_shaders.c'
             library.write_text(source)
             (p / 'test.c').write_text(r'''
@@ -251,6 +265,17 @@ int main(void)
    }
    assert(libagx_g13g[LIBAGX_WIN32_QUERY_TIMESTAMP] != libagx_g13g[LIBAGX_WIN32_INDIRECT_STREAM]);
    assert(libagx_g13x[LIBAGX_WIN32_QUERY_TIMESTAMP] != libagx_g13x[LIBAGX_HELPER]);
+   /* LVL-GPU: five distinct level tiling binaries per chip, none of them the timestamp program (a chip pair may share
+    * one array: the generator deduplicates identical G13G / G13X binaries, as the timestamp bundle does) */
+   const enum libagx_program tile[] = {LIBAGX_WIN32_TILE_LEVEL_U8, LIBAGX_WIN32_TILE_LEVEL_U16, LIBAGX_WIN32_TILE_LEVEL_U32,
+                                       LIBAGX_WIN32_TILE_LEVEL_U64, LIBAGX_WIN32_TILE_LEVEL_U128};
+   for (unsigned i = 0; i < 5; ++i) {
+      assert(libagx_g13g[tile[i]] && libagx_g13x[tile[i]]);
+      assert(libagx_g13g[tile[i]] != libagx_g13g[LIBAGX_WIN32_QUERY_TIMESTAMP]);
+      assert(libagx_g13x[tile[i]] != libagx_g13x[LIBAGX_WIN32_QUERY_TIMESTAMP]);
+      for (unsigned j = 0; j < i; ++j)
+         assert(libagx_g13g[tile[i]] != libagx_g13g[tile[j]] && libagx_g13x[tile[i]] != libagx_g13x[tile[j]]);
+   }
    return 0;
 }
 ''')
