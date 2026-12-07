@@ -1898,6 +1898,11 @@ void AdmissionRecordG3PrivateFailure(_In_opt_ ADMISSION_CONTEXT *Context);
 /* EXP1114 receipt-only: per-process private storage snapshot. */
 void AdmissionRecordG3PrivatePressure(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const ULONG *Values, _In_ ULONG Bytes);
+/* 3064 receipt-only: scene ACQUIRE phases and UpdatePageTable build split. */
+void AdmissionRecordG3PrivatePhase(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Values, _In_ ULONG Bytes);
+void AdmissionRecordG3BindPhase(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Values, _In_ ULONG Bytes);
 void AdmissionRecordG3PrivateProcesses(_In_opt_ ADMISSION_CONTEXT *Context,
                                        _In_reads_bytes_(Bytes) const ULONG *Values,
                                        _In_ ULONG Bytes);

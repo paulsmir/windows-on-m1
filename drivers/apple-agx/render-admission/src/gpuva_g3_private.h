@@ -69,6 +69,52 @@ typedef struct _ADMISSION_G3_BEGIN_SPLITS {
 #define ADMISSION_G3_RETAINED_FIRST_SLOT 2u
 #define ADMISSION_G3_RETAINED_SLOT_COUNT 4u
 
+/* 3064 receipt-only: scene ACQUIRE phase split (Wom1G3PrivatePhase v1). */
+#define ADMISSION_G3_PHASE_COUNT 9u /* wait tvb_grow trim tables scene_obj heap_grow prepare map total */
+typedef struct _ADMISSION_G3_PRIVATE_PHASE_RECORD {
+  ULONGLONG QpcEntry, QpcExit;
+  ULONG Seq, Pid, Shape, Result;
+  ULONG Hit;
+  ULONG Us[ADMISSION_G3_PHASE_COUNT];
+  ULONG WaitIters, TableRetries, HeapEvictions, PrepareEvictions, GrowWaited;
+  ULONG Pad;
+} ADMISSION_G3_PRIVATE_PHASE_RECORD;
+C_ASSERT(sizeof(ADMISSION_G3_PRIVATE_PHASE_RECORD) == 96);
+typedef struct _ADMISSION_G3_PRIVATE_PHASE_FIRST {
+  ULONG Seq, Shape, TotalUs, Top2;
+} ADMISSION_G3_PRIVATE_PHASE_FIRST;
+typedef struct _ADMISSION_G3_PRIVATE_PHASE_RECEIPT {
+  ULONG Version, Bytes, SlowCount, Reserved;
+  ADMISSION_G3_PRIVATE_PHASE_RECORD Slowest;
+  ADMISSION_G3_PRIVATE_PHASE_FIRST First[4];
+  ULONGLONG SumUs[5]; /* total wait tvb_grow tables prepare */
+} ADMISSION_G3_PRIVATE_PHASE_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_G3_PRIVATE_PHASE_RECEIPT) == 216);
+/* 3064 receipt-only: UpdatePageTable build split (Wom1G3BindPhase v1).
+ * Tick[] accumulate QPC ticks under the state Lock (Tick[0], Tick[4] and
+ * AgeTick[] by InterlockedAdd64 after the unlock); the writer converts to
+ * microseconds. Age bucket 0 = within 20 s of the process's first
+ * UpdatePageTable call, 1 = after. */
+#define ADMISSION_G3_BIND_TICKS 9u /* call_total leaf parent mirror post_receipts validate publish invalidate prep */
+typedef struct _ADMISSION_G3_BIND_PHASE_STATE {
+  volatile LONG64 Tick[ADMISSION_G3_BIND_TICKS];
+  ULONG Calls, PoolCalls, MaxEntries, RepeatCalls, ParentCalls, Pad;
+  ULONGLONG Entries, Groups, Published, UptWaits, UptWaitTicks,
+      UptValidEntries, UptInvalidEntries;
+  ULONGLONG AgeCalls[2], AgeEntries[2], AgeValid[2];
+  volatile LONG64 AgeTick[2], AgeWaitTick[2];
+  LONGLONG LastWriteQpc;
+} ADMISSION_G3_BIND_PHASE_STATE;
+typedef struct _ADMISSION_G3_BIND_PHASE_RECEIPT {
+  ULONG Version, Bytes, Calls, PoolCalls;
+  ULONG MaxEntries, Reserved, RepeatCalls, ParentCalls;
+  ULONGLONG Entries, Groups, Published, PrepUs;
+  ULONGLONG Us[8]; /* call_total leaf parent mirror post_receipts validate publish invalidate */
+  ULONGLONG UptWaits, UptWaitUs, UptValidEntries, UptInvalidEntries;
+  ULONGLONG AgeCalls[2], AgeEntries[2], AgeValid[2], AgeUs[2], AgeWaitUs[2];
+} ADMISSION_G3_BIND_PHASE_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_G3_BIND_PHASE_RECEIPT) == 240);
+
 typedef struct _ADMISSION_G3_STATE {
   ADMISSION_CONTEXT *Adapter;
   FAST_MUTEX Lock;
@@ -126,6 +172,9 @@ typedef struct _ADMISSION_G3_STATE {
   /* EXP1087 receipt-only, under Lock: ADMISSION_G3_PRIVATE_STAT_* counters. */
   ULONGLONG PrivateStats[16];
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
+  /* 3064 receipt-only, under Lock. */
+  ADMISSION_G3_PRIVATE_PHASE_RECEIPT PrivatePhase;
+  ADMISSION_G3_BIND_PHASE_STATE BindPhase;
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;
   /* G2 HW2 receipt-only: private VA reservations made and refused, present
@@ -298,6 +347,8 @@ typedef struct _ADMISSION_G3_PROCESS {
   /* EXP1114 receipt-only: largest AppleAgxG4MinTvbBlocks this process asked
    * private storage for, and that render's Width | Height << 16. */
   ULONG MaxTvbBlocks, MaxShape;
+  /* 3064 receipt-only: QPC of this process's first UpdatePageTable build. */
+  LONGLONG FirstUptQpc;
   APPLE_AGX_G3_PRIVATE_EXTENT PrivateTables[2];
   /* G2 HW2b: the KMD present arena (apple_agx_present_job.h), an extent of
    * the private range (inside the USC window); 0 Generation until made. */
