@@ -6873,6 +6873,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 query_ia_module = importlib.util.module_from_spec(query_ia_spec)
                 query_ia_spec.loader.exec_module(query_ia_module)
                 query_ia_module.project_sources(out, args.project, overlays)
+                level_tile_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-level-tile.py'
+                level_tile_spec = importlib.util.spec_from_file_location('native_level_tile', level_tile_script)
+                level_tile_module = importlib.util.module_from_spec(level_tile_spec)
+                level_tile_spec.loader.exec_module(level_tile_module)
+                level_tile_module.project_sources(out, args.project, overlays)
                 query_group_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-query-group.py'
                 query_group_spec = importlib.util.spec_from_file_location('native_query_group', query_group_script)
                 query_group_module = importlib.util.module_from_spec(query_group_spec)
