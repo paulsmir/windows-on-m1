@@ -9609,3 +9609,7 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - STANDING = AppleAgx 30.0.3067.0 (AGX-S67-c7cac03a6-signed, SHA256SUMS 71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b), gpu/reuse-3065 c7cac03a6. 3061 is the previous standing. macOS reference 10096-10117.
 - gpu/prefill-idle 6bd6b1cba: rawar suite PASS (2770 tests, NEW == KF7), CHANGES row edb101429. Next: cherry-pick onto c7cac03a6, suite, build 30.0.3068.0 (one variable vs STANDING).
 - Queue: 3068 prefill-idle kit; NOJMP package; KIT-BERC3 and LVL-3066 were built on base 3061 and need a base decision.
+
+## CORRECTION 2026-12-08T19:07:57Z (architect) to the UPDATE above, NOJMP direction
+
+- EXP3151 measured Apple's m183 shader with its jmp_exec_none skips made inert: it got SLOWER (d16 0.0903 over the 16 sites). The BUILD lever is therefore to ADD dead-block skips to our traversal (ours has them only on the first two plane tests per group; agx_opt_jmp_none needs C >= 38), not to remove skips. Line 2 branch gpu/deadblock-skip off c7cac03a6, switch APPLE_AGX_DEADBLOCK_SKIP (default = lowered if/else threshold, =0 = today's code). Gain basis is d16 0.0903, not d36 0.7475.
