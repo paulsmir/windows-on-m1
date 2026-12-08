@@ -258,6 +258,10 @@ typedef struct _ADMISSION_POOL_RUNTIME {
   PIO_WORKITEM PrefillWork;
   volatile LONG PrefillQueued;
   BOOLEAN PrefillEnabled;
+  /* PREFILL-IDLE: REG_DWORD Wom1PoolPrefillIdleOnly=1 (with
+   * Wom1PoolPrefill=1) lets the prefill run only while the paging path is
+   * quiet (AdmissionPoolPrefillPagingIdle). */
+  BOOLEAN PrefillIdleOnly;
   /* Time of the last successful reservation of at least
    * ADMISSION_POOL_PREFILL_MIN_BYTES: the prefill follows large creations
    * (an app loading), not DWM's steady small ones. */
@@ -328,6 +332,8 @@ static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER Start) {
  * smallest creation that starts it. */
 #define ADMISSION_POOL_PREFILL_BATCH 64u
 #define ADMISSION_POOL_PREFILL_MIN_BYTES 0x1000000ULL /* 16 MiB */
+/* PREFILL-IDLE: re-check period while the paging path is busy. */
+#define ADMISSION_POOL_PREFILL_POLL_100NS (20ULL * 10000ULL) /* 20 ms */
 C_ASSERT(ADMISSION_POOL_MAX_RUN <= 1024ULL);
 
 /* rc93: MmAllocatePagesForMdlEx flags of slab attempt `Attempt` (0: one
@@ -1296,15 +1302,49 @@ static VOID AdmissionPoolReclaimDpc(_In_ PKDPC Dpc, _In_opt_ PVOID Opaque,
 static BOOLEAN AdmissionPoolPrefillAllowed(BOOLEAN Enabled, BOOLEAN Stopping,
                                            ULONG HighMemory, ULONG LowMemory,
                                            ULONGLONG NowMs, ULONGLONG LastReserveMs,
-                                           ULONGLONG Wanted) {
+                                           ULONGLONG Wanted, ULONG PagingIdle) {
   return Enabled && !Stopping && HighMemory == 1u && LowMemory == 0u &&
          LastReserveMs != 0ULL && NowMs >= LastReserveMs &&
          NowMs - LastReserveMs < ADMISSION_POOL_RELEASE_DELAY_MS &&
-         Wanted != 0ULL ? TRUE : FALSE;
+         Wanted != 0ULL && PagingIdle == 1u ? TRUE : FALSE;
 }
 
-/* Under the pool lock. */
-static BOOLEAN AdmissionPoolPrefillWanted(ADMISSION_POOL_RUNTIME *Pool) {
+/* PREFILL-IDLE (EXP3147-3150): with the prefill on, the same UpdatePageTable
+ * work built 12-17 % slower, DispatchToWorker grew 5 -> 67-230 ms and
+ * MakeResident 3-6x per MiB; the prefill ran 17-23 s of
+ * MmAllocatePagesForMdlEx per launch inside the app's bind bursts. With
+ * IdleOnly the prefill runs only when no paging packet is queued or
+ * executing (Busy == 0) and the last BuildPagingBuffer entry/exit is at least
+ * ADMISSION_POOL_PREFILL_QUIET_100NS old. 1 = idle (or IdleOnly off), 0 = busy.
+ * Times are KeQueryInterruptTime (100 ns); LastBuild 0 = never built. */
+#define ADMISSION_POOL_PREFILL_QUIET_100NS (200ULL * 10000ULL) /* 200 ms */
+static ULONG AdmissionPoolPrefillPagingIdle(BOOLEAN IdleOnly, ULONG Busy,
+                                            ULONGLONG Now, ULONGLONG LastBuild) {
+  if (!IdleOnly) return 1u;
+  if (Busy != 0u) return 0u;
+  if (LastBuild == 0ULL) return 1u;
+  return Now >= LastBuild && Now - LastBuild >= ADMISSION_POOL_PREFILL_QUIET_100NS
+      ? 1u : 0u;
+}
+
+/* PREFILL-IDLE: unlocked reads of the paging state are a heuristic; a race
+ * costs at most one slab built at the edge of a burst. */
+static ULONG AdmissionPoolPagingIdleNow(ADMISSION_POOL_RUNTIME *Pool) {
+  ADMISSION_CONTEXT *context = Pool->Context;
+  ULONG busy;
+  if (!Pool->PrefillIdleOnly) return 1u;
+  if (context == NULL) return 0u;
+  busy = (ReadULongNoFence((volatile ULONG *)&context->PagingNodeCount) != 0u ||
+          InterlockedCompareExchange(&context->PagingPending, 0, 0) != 0 ||
+          InterlockedCompareExchange(&context->PagingWorkersActive, 0, 0) != 0) ? 1u : 0u;
+  return AdmissionPoolPrefillPagingIdle(TRUE, busy, KeQueryInterruptTime(),
+      (ULONGLONG)InterlockedCompareExchange64(&context->PagingLastBuildTime, 0, 0));
+}
+
+/* Under the pool lock. IgnorePaging: the paging condition is left out (the
+ * adoption of a slab already built, and the busy-wait test in the worker). */
+static BOOLEAN AdmissionPoolPrefillWanted(ADMISSION_POOL_RUNTIME *Pool,
+                                          BOOLEAN IgnorePaging) {
   ULONG high = Pool->HighMemory == NULL ? 2u :
       (KeReadStateEvent(Pool->HighMemory) != 0 ? 1u : 0u);
   ULONG low = Pool->LowMemory == NULL ? 2u :
@@ -1313,7 +1353,8 @@ static BOOLEAN AdmissionPoolPrefillWanted(ADMISSION_POOL_RUNTIME *Pool) {
       InterlockedCompareExchange(&Pool->Stopping, 0, 0) != 0 ? TRUE : FALSE,
       high, low,
       AdmissionPoolNowMs(), Pool->LastLargeReserveMs,
-      AdmissionPoolSlabPrefillWants(&Pool->Slabs));
+      AdmissionPoolSlabPrefillWants(&Pool->Slabs),
+      IgnorePaging ? 1u : AdmissionPoolPagingIdleNow(Pool));
 }
 
 static IO_WORKITEM_ROUTINE AdmissionPoolPrefillWork;
@@ -1325,7 +1366,7 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
   if (pool == NULL) return;
   /* From here a pool unlock may queue the item again. */
   InterlockedExchange(&pool->PrefillQueued, 0);
-  for (i = 0u; i < ADMISSION_POOL_PREFILL_BATCH; ++i) {
+  for (i = 0u; i < ADMISSION_POOL_PREFILL_BATCH;) {
     ADMISSION_POOL_SLAB_COST cost = {0};
     ADMISSION_POOL_SLAB *slab;
     BOOLEAN wanted, adopted = FALSE;
@@ -1333,10 +1374,23 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
     /* Stop drains WorkPending before it frees the runtime or clears
      * Context->PoolDemand, so the raw lock stays valid here. Release it
      * without AdmissionMemoryPoolUnlock: no receipt and no re-queue. */
+    BOOLEAN waitPaging;
     ExAcquireFastMutex(&pool->Lock);
-    wanted = AdmissionPoolPrefillWanted(pool);
+    wanted = AdmissionPoolPrefillWanted(pool, FALSE);
+    /* PREFILL-IDLE: wanted except for a busy paging path: wait for quiet
+     * here (the creation window, Stopping and the cache bound still end
+     * it), since no pool unlock may come to queue the item again. */
+    waitPaging = !wanted && pool->PrefillIdleOnly &&
+        AdmissionPoolPrefillWanted(pool, TRUE);
     ExReleaseFastMutex(&pool->Lock);
+    if (waitPaging) {
+      LARGE_INTEGER delay;
+      delay.QuadPart = -(LONGLONG)ADMISSION_POOL_PREFILL_POLL_100NS;
+      (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+      continue; /* the wait builds no slab and does not count */
+    }
     if (!wanted) break;
+    ++i;
     start = KeQueryPerformanceCounter(NULL);
     slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);
     ExAcquireFastMutex(&pool->Lock);
@@ -1344,7 +1398,7 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
     pool->PrefillUs += AdmissionPoolElapsedUs(start);
     if (slab != NULL) {
       /* The cache may have filled or the condition cleared meanwhile. */
-      if (AdmissionPoolPrefillWanted(pool) &&
+      if (AdmissionPoolPrefillWanted(pool, TRUE) &&
           AdmissionPoolSlabAdopt(&pool->Slabs, slab))
         adopted = TRUE;
       else {
@@ -1363,7 +1417,7 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
 /* Under the pool lock (AdmissionMemoryPoolUnlock). IoQueueWorkItem is
  * callable at APC_LEVEL; Stop's WorkPending drain covers this item. */
 static VOID AdmissionPoolPrefillQueueLocked(ADMISSION_POOL_RUNTIME *Pool) {
-  if (Pool->PrefillWork == NULL || !AdmissionPoolPrefillWanted(Pool) ||
+  if (Pool->PrefillWork == NULL || !AdmissionPoolPrefillWanted(Pool, TRUE) ||
       InterlockedCompareExchange(&Pool->PrefillQueued, 1, 0) != 0)
     return;
   InterlockedIncrement(&Pool->WorkPending);
@@ -1617,6 +1671,33 @@ static BOOLEAN AdmissionPoolPrefillEnabled(ADMISSION_CONTEXT *Context) {
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
     return FALSE;
   RtlInitUnicodeString(&name, L"Wom1PoolPrefill");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 1u)
+    enabled = TRUE;
+  ZwClose(key);
+  return enabled;
+}
+
+/* PREFILL-IDLE: only REG_DWORD Wom1PoolPrefillIdleOnly=1 turns it on;
+ * absent or other values keep the rc88 prefill unchanged. */
+static BOOLEAN AdmissionPoolPrefillIdleOnlyEnabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN enabled = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1PoolPrefillIdleOnly");
   if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
                                  value, sizeof(data.Buffer), &bytes)) &&
       value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
@@ -2062,6 +2143,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   }
   /* rc88: without its work item the pool runs as before, unprefilled. */
   pool->PrefillEnabled = AdmissionPoolPrefillEnabled(Context);
+  pool->PrefillIdleOnly = pool->PrefillEnabled && AdmissionPoolPrefillIdleOnlyEnabled(Context);
   pool->ConstructLargePages = AdmissionPoolConstructLargePagesEnabled(Context);
   pool->AllocProbe = AdmissionPoolAllocProbeEnabled(Context);
   pool->Pressure.BudgetMs = AdmissionPoolPressureBudgetMs(Context);

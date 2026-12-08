@@ -81,18 +81,19 @@ typedef int BOOLEAN;
 int main(void) {
   /* The cache's own condition: on, running, High set, Low clear, a recent
    * creation and a short cache. */
-  assert(AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5000, 4000, 3));
-  assert(!AdmissionPoolPrefillAllowed(0, 0, 1, 0, 5000, 4000, 3)); /* switch off */
-  assert(!AdmissionPoolPrefillAllowed(1, 1, 1, 0, 5000, 4000, 3)); /* stopping */
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 0, 0, 5000, 4000, 3)); /* High clear */
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 2, 0, 5000, 4000, 3)); /* High unknown */
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 1, 5000, 4000, 3)); /* Low set */
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 2, 5000, 4000, 3)); /* Low unknown */
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5000, 0, 3));    /* never reserved */
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 6000, 4000, 3)); /* idle 2 s */
-  assert(AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5999, 4000, 3));
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 3000, 4000, 3)); /* clock order */
-  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5000, 4000, 0)); /* cache full */
+  assert(AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5000, 4000, 3, 1));
+  assert(!AdmissionPoolPrefillAllowed(0, 0, 1, 0, 5000, 4000, 3, 1)); /* switch off */
+  assert(!AdmissionPoolPrefillAllowed(1, 1, 1, 0, 5000, 4000, 3, 1)); /* stopping */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 0, 0, 5000, 4000, 3, 1)); /* High clear */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 2, 0, 5000, 4000, 3, 1)); /* High unknown */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 1, 5000, 4000, 3, 1)); /* Low set */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 2, 5000, 4000, 3, 1)); /* Low unknown */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5000, 0, 3, 1));    /* never reserved */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 6000, 4000, 3, 1)); /* idle 2 s */
+  assert(AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5999, 4000, 3, 1));
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 3000, 4000, 3, 1)); /* clock order */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5000, 4000, 0, 1)); /* cache full */
+  assert(!AdmissionPoolPrefillAllowed(1, 0, 1, 0, 5000, 4000, 3, 0)); /* paging busy (PREFILL-IDLE) */
   return 0;
 }
 '''
@@ -163,7 +164,8 @@ class PoolPrefill(unittest.TestCase):
         """
         source = POOL.read_text()
         work = function(source, 'AdmissionPoolPrefillWork')
-        released = work.index('ExReleaseFastMutex(&pool->Lock);\n    if (!wanted) break;')
+        released = work.index('ExReleaseFastMutex(&pool->Lock);\n    if (waitPaging) {')
+        self.assertLess(released, work.index('if (!wanted) break;'))
         alloc = work.index('slab = AdmissionPoolAllocSlab(&cost, pool->ConstructLargePages);')
         reacquired = work.index('ExAcquireFastMutex(&pool->Lock);', alloc)
         self.assertLess(released, alloc)
