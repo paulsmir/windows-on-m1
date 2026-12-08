@@ -1418,9 +1418,13 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
     if (waitPaging) {
       LARGE_INTEGER delay, waitStart;
       ULONGLONG waitUs;
+      /* EXP3154: one waiter. Queued holds unlocks off while it sleeps;
+       * an item already queued takes the wait over. */
+      if (InterlockedCompareExchange(&pool->PrefillQueued, 1, 0) != 0) break;
       delay.QuadPart = -(LONGLONG)ADMISSION_POOL_PREFILL_POLL_100NS;
       waitStart = KeQueryPerformanceCounter(NULL);
       (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+      InterlockedExchange(&pool->PrefillQueued, 0); /* recheck follows */
       waitUs = AdmissionPoolElapsedUs(waitStart);
       waited = TRUE;
       runUs += waitUs;

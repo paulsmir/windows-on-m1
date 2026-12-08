@@ -60,6 +60,7 @@ static void ExAcquireFastMutex(int *l) { assert(!locked); (void)l; locked = 1; }
 static void ExReleaseFastMutex(int *l) { assert(locked); (void)l; locked = 0; }
 static int InterlockedExchange(volatile int *p, int v) { int o = *p; *p = v; return o; }
 static int InterlockedDecrement(volatile int *p) { return --*p; }
+static int InterlockedCompareExchange(volatile int *p, int v, int e) { int o = *p; if (o == e) *p = v; return o; }
 static LARGE_INTEGER KeQueryPerformanceCounter(void *f) { LARGE_INTEGER t; (void)f; t.QuadPart = (LONGLONG)now_us; return t; }
 static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER s) { return now_us - (ULONGLONG)s.QuadPart; }
 static int delays;
