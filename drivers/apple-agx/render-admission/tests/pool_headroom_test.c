@@ -117,6 +117,14 @@ __attribute__((unused)) static void ObReferenceObject(PKEVENT event) { assert(ev
 __attribute__((unused)) static void ObDereferenceObject(PKEVENT event) { assert(event && refs); --refs; }
 /* rc104: the floor itself: no Windows page is taken while LowMemory is set. */
 static int strict_floor;
+/* PREFILL-IDLE: the periodic worker stages Wom1PoolPrefillIdle under the
+ * pool lock, never forced (only pool start forces the first copy). */
+static unsigned prefill_idle_stages;
+static void AdmissionPoolStagePrefillIdleLocked(ADMISSION_POOL_RUNTIME *Pool,
+                                                BOOLEAN Force) {
+    assert(locked == 1 && Pool == &pool && !Force);
+    ++prefill_idle_stages;
+}
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
@@ -187,12 +195,15 @@ static void reset(void) {
 
 /* Execute one periodic wake; there is no fake paging completion. */
 static void worker_tick(void) {
+    unsigned stages = prefill_idle_stages;
     now += 500;
     pool.WorkQueued = pool.WorkPending = 1;
     pool.StageExact = FALSE;
     AdmissionPoolReclaimWork(NULL, &pool);
     assert(!locked && !pool.WorkQueued && !pool.WorkPending);
     assert(pool.StageExact == !pool.Stopping); /* rc104: idle receipts are exact */
+    /* PREFILL-IDLE: each live tick offers the receipt once; none when stopping. */
+    assert(prefill_idle_stages == stages + (pool.Stopping ? 0u : 1u));
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?

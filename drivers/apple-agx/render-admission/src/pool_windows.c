@@ -262,6 +262,11 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * Wom1PoolPrefill=1) lets the prefill run only while the paging path is
    * quiet (AdmissionPoolPrefillPagingIdle). */
   BOOLEAN PrefillIdleOnly;
+  /* Receipt Wom1PoolPrefillIdle v1 counters (under Lock): the prefill
+   * item's paging-gate waits, their time, the longest wait run and the
+   * slabs adopted right after a run; StagedIdle* = the last staged values. */
+  ULONGLONG IdleWaits, IdleWaitUs, IdleWaitUsMax, IdleBuiltAfterWait;
+  ULONGLONG StagedIdleWaits, StagedIdleBuilt;
   /* Time of the last successful reservation of at least
    * ADMISSION_POOL_PREFILL_MIN_BYTES: the prefill follows large creations
    * (an app loading), not DWM's steady small ones. */
@@ -1226,6 +1231,29 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
   AdmissionMemoryPoolUnlock(Context);
 }
 
+/* Receipt Wom1PoolPrefillIdle v1: staged once at pool start (Force, all
+ * counters 0, before any other thread sees the pool) and by the periodic
+ * worker under Lock when a counter changed (WaitUs and MaxWaitUs move only
+ * with Waits). Staging does no I/O; the paging-receipt work item writes. */
+static VOID AdmissionPoolStagePrefillIdleLocked(ADMISSION_POOL_RUNTIME *Pool,
+                                                BOOLEAN Force) {
+  ADMISSION_POOL_PREFILL_IDLE_RECEIPT receipt;
+  if (!Force && Pool->IdleWaits == Pool->StagedIdleWaits &&
+      Pool->IdleBuiltAfterWait == Pool->StagedIdleBuilt)
+    return;
+  RtlZeroMemory(&receipt, sizeof(receipt));
+  receipt.Version = ADMISSION_POOL_PREFILL_IDLE_RECEIPT_VERSION;
+  receipt.IdleOnly = Pool->PrefillIdleOnly ? 1ULL : 0ULL;
+  receipt.PrefillEnabled = Pool->PrefillEnabled ? 1ULL : 0ULL;
+  receipt.Waits = Pool->IdleWaits;
+  receipt.WaitUs = Pool->IdleWaitUs;
+  receipt.MaxWaitUs = Pool->IdleWaitUsMax;
+  receipt.SlabsBuiltAfterWait = Pool->IdleBuiltAfterWait;
+  Pool->StagedIdleWaits = Pool->IdleWaits;
+  Pool->StagedIdleBuilt = Pool->IdleBuiltAfterWait;
+  AdmissionRecordM2PoolPrefillIdle(Pool->Context, &receipt);
+}
+
 static IO_WORKITEM_ROUTINE AdmissionPoolReclaimWork;
 static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
                                      _In_opt_ PVOID Opaque) {
@@ -1257,6 +1285,7 @@ static VOID AdmissionPoolReclaimWork(_In_ PDEVICE_OBJECT Device,
         pool->Slabs.SpareLimit = spare;
       }
       pool->StageExact = TRUE;
+      AdmissionPoolStagePrefillIdleLocked(pool, FALSE);
       AdmissionMemoryPoolUnlock(pool->Context);
     }
   }
@@ -1362,6 +1391,9 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
                                      _In_opt_ PVOID Opaque) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Opaque;
   ULONG i;
+  /* Wom1PoolPrefillIdle: the current run of consecutive gate waits. */
+  BOOLEAN waited = FALSE;
+  ULONGLONG runUs = 0ULL;
   UNREFERENCED_PARAMETER(Device);
   if (pool == NULL) return;
   /* From here a pool unlock may queue the item again. */
@@ -1384,9 +1416,19 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
         AdmissionPoolPrefillWanted(pool, TRUE);
     ExReleaseFastMutex(&pool->Lock);
     if (waitPaging) {
-      LARGE_INTEGER delay;
+      LARGE_INTEGER delay, waitStart;
+      ULONGLONG waitUs;
       delay.QuadPart = -(LONGLONG)ADMISSION_POOL_PREFILL_POLL_100NS;
+      waitStart = KeQueryPerformanceCounter(NULL);
       (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+      waitUs = AdmissionPoolElapsedUs(waitStart);
+      waited = TRUE;
+      runUs += waitUs;
+      ExAcquireFastMutex(&pool->Lock);
+      ++pool->IdleWaits;
+      pool->IdleWaitUs += waitUs;
+      if (runUs > pool->IdleWaitUsMax) pool->IdleWaitUsMax = runUs;
+      ExReleaseFastMutex(&pool->Lock);
       continue; /* the wait builds no slab and does not count */
     }
     if (!wanted) break;
@@ -1399,9 +1441,10 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
     if (slab != NULL) {
       /* The cache may have filled or the condition cleared meanwhile. */
       if (AdmissionPoolPrefillWanted(pool, TRUE) &&
-          AdmissionPoolSlabAdopt(&pool->Slabs, slab))
+          AdmissionPoolSlabAdopt(&pool->Slabs, slab)) {
         adopted = TRUE;
-      else {
+        if (waited) ++pool->IdleBuiltAfterWait;
+      } else {
         ++pool->PrefillDiscards;
         AdmissionPoolFreeSlab(pool, slab);
       }
@@ -1409,6 +1452,8 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
       ++pool->PrefillFailures;
     }
     ExReleaseFastMutex(&pool->Lock);
+    waited = FALSE; /* a build ends the wait run */
+    runUs = 0ULL;
     if (!adopted) break;
   }
   InterlockedDecrement(&pool->WorkPending);
@@ -2177,6 +2222,8 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
   Context->PoolIpa = Window->SkipBytes;
   Context->PoolBytes = bytes;
   Context->PoolDemand = pool;
+  /* Every boot carries the receipt, so an off boot reads IdleOnly=0. */
+  AdmissionPoolStagePrefillIdleLocked(pool, TRUE);
   Window->Status = ADMISSION_POOL_WINDOW_DEMAND;
   Window->RequestedBytes = bytes;
   Window->ObtainedBytes = 0ULL;

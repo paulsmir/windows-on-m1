@@ -2193,7 +2193,8 @@ enum {
   AdmissionPagingReceiptBrokerFailures = 256u,
   AdmissionPagingReceiptNativePteRefusal = 2048u,
   AdmissionPagingReceiptLiveWait = 4096u,
-  AdmissionPagingReceiptAllocProbe = 8192u
+  AdmissionPagingReceiptAllocProbe = 8192u,
+  AdmissionPagingReceiptPrefillIdle = 16384u
 };
 typedef struct _ADMISSION_PAGING_RECEIPTS {
   KSPIN_LOCK Lock;
@@ -2219,6 +2220,8 @@ typedef struct _ADMISSION_PAGING_RECEIPTS {
    * worker's snapshot kept off its stack like LiveWaitSnapshot. */
   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbe;
   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbeSnapshot;
+  /* PREFILL-IDLE Wom1PoolPrefillIdle (56 bytes): staged copy. */
+  ADMISSION_POOL_PREFILL_IDLE_RECEIPT PrefillIdle;
 } ADMISSION_PAGING_RECEIPTS;
 
 static IO_WORKITEM_ROUTINE AdmissionPagingReceiptWorker;
@@ -2248,6 +2251,9 @@ static void AdmissionPagingReceiptStage(ADMISSION_CONTEXT *Context,
       RtlCopyMemory(&receipts->PoolDemand, Data, sizeof(receipts->PoolDemand));
     else if (Kind == AdmissionPagingReceiptAllocProbe)
       RtlCopyMemory(&receipts->AllocProbe, Data, sizeof(receipts->AllocProbe));
+    else if (Kind == AdmissionPagingReceiptPrefillIdle)
+      RtlCopyMemory(&receipts->PrefillIdle, Data,
+                    sizeof(receipts->PrefillIdle));
     else if (Kind == AdmissionPagingReceiptBrokerFailures)
       RtlCopyMemory(&receipts->Broker, Data, sizeof(receipts->Broker));
     else if (Kind == AdmissionPagingReceiptOmittedLeaves)
@@ -2307,6 +2313,7 @@ static VOID AdmissionPagingReceiptWorker(_In_ PDEVICE_OBJECT Device,
     ULONGLONG unpublished[32], leaf64k[32], groups[8];
     ADMISSION_G3_SYSTEM_SHAPE shapes[ADMISSION_G3_SYSTEM_SHAPE_COUNT];
     ADMISSION_POOL_DEMAND_RECEIPT pool;
+    ADMISSION_POOL_PREFILL_IDLE_RECEIPT prefillIdle;
     ADMISSION_G3_BROKER_FAILURES broker;
     ADMISSION_OMITTED_LEAVES omitted;
     ADMISSION_NATIVE_PTE_REFUSAL native;
@@ -2329,6 +2336,7 @@ static VOID AdmissionPagingReceiptWorker(_In_ PDEVICE_OBJECT Device,
     RtlCopyMemory(groups, receipts->SystemGroups, sizeof(groups));
     RtlCopyMemory(shapes, receipts->SystemShapes, sizeof(shapes));
     RtlCopyMemory(&pool, &receipts->PoolDemand, sizeof(pool));
+    RtlCopyMemory(&prefillIdle, &receipts->PrefillIdle, sizeof(prefillIdle));
     RtlCopyMemory(&broker, &receipts->Broker, sizeof(broker));
     RtlCopyMemory(&omitted, &receipts->Omitted, sizeof(omitted));
     RtlCopyMemory(&native, &receipts->NativePteRefusal, sizeof(native));
@@ -2387,6 +2395,9 @@ static VOID AdmissionPagingReceiptWorker(_In_ PDEVICE_OBJECT Device,
       AdmissionPagingReceiptWrite(context, L"Wom1PoolAllocProbe",
           &receipts->AllocProbeSnapshot, sizeof(receipts->AllocProbeSnapshot),
           TRUE);
+    if (dirty & AdmissionPagingReceiptPrefillIdle)
+      AdmissionPagingReceiptWrite(context, L"Wom1PoolPrefillIdle",
+                                  &prefillIdle, sizeof(prefillIdle), FALSE);
     if ((dirty & AdmissionPagingReceiptWait) &&
         InterlockedExchange(&context->G3PagingWaitDirty, 0) != 0) {
       RtlCopyMemory(&wait, &context->G3PagingWait, sizeof(wait));
@@ -2841,6 +2852,16 @@ _Use_decl_annotations_ void AdmissionRecordM2PoolAllocProbe(
     ADMISSION_CONTEXT *Context, const ADMISSION_POOL_ALLOC_PROBE_RECEIPT *Receipt) {
   if (Context == NULL || Receipt == NULL) return;
   AdmissionPagingReceiptStage(Context, AdmissionPagingReceiptAllocProbe,
+                              Receipt);
+}
+
+/* PREFILL-IDLE: called at pool start (PASSIVE) and from the periodic pool
+ * worker under the pool fast mutex (APC_LEVEL); staging takes only the
+ * receipts spin lock and queues the work item, which does the write. */
+_Use_decl_annotations_ void AdmissionRecordM2PoolPrefillIdle(
+    ADMISSION_CONTEXT *Context, const ADMISSION_POOL_PREFILL_IDLE_RECEIPT *Receipt) {
+  if (Context == NULL || Receipt == NULL) return;
+  AdmissionPagingReceiptStage(Context, AdmissionPagingReceiptPrefillIdle,
                               Receipt);
 }
 
