@@ -101815,3 +101815,84 @@ EXP3145 HARDWARE ACTUAL 2026-12-07T10:20Z (KIT-CHK3064-75d32707a, one checkpoint
 - Postchain: ARMHOST p1 / p2 / chk VALID foreign=0; LEFTCHECK host 0, guest 0, stop files 0; GUEST_C_FREE_MB 9508; DISKGATE2 PASS; SSD_MARGIN_MIB=1637 OK; HOSTMEM OK; LASTKNOWN_FRESH PASS; HOSTSUITES foreign=0; ARMV11 gm3145p2 one report-only XCODE hit (xpcproxy_sim 53.5 at 10:13:54Z), run VALID.
 - Display, USB input, SSH, storage, all CPUs alive through the run (suite, PERF and DISPLAYED passed; guest answered every post-chain read).
 - Verdict: confirmed (CHK3064 PASS, rolled back to 3061 as registered). Next: owner pause (~09:55Z, usage limit); queue on resume: EXP3146 KIT-STD3065-2df72d9f3 (chain3146.sh 3049e06f, copies in .local/queued-packages/EXP3146-std3065) -> KIT-PREFILL -> KIT-NOJMP -> KIT-BERC3. Bench left on the post-rollback guest (3061 staged), watchers stopped.
+
+EXP3146 HARDWARE BEFORE 2026-12-08T12:34:31Z:
+KIT-STD3065-2df72d9f3 BEFORE (2026-12-07; scripts from KIT-STD3061-ed5bf33f5 (promo-boot / promo-end END MODE: KEEP or restage); the
+per-boot steps, kitlib.sh, rcpt_check.py, olaunch_check.py, BASE.env and both reference files byte-identical to the sealed copies in
+the KIT-PR5 kit (from KIT-PR5-2df72d9f3, SHA256SUMS sha256 bf9b5b2b3ccbed6b0c8e175701cf9014dcfabe50b31185a4aeef9c66e01b5740); architect
+ruling 2026-12-07 after KIT-PR5 EXP3141-3144 PR5_VERDICT INVALID (launch spread only), ACTUAL 9d014e294, ruling NOTE 90ccc9917):
+STANDING PROOF BOOT of 30.0.3065.0, ONE boot. 3065 is ELIGIBLE, not STANDING; this boot decides.
+Candidate 30.0.3065.0 = AGX-P65-2df72d9f3-signed (gpu/promo-3065 2df72d9f31324ef43e60217c39b2540d0deea435; SHA256SUMS sha256
+8384983af0999e5cde1d2e555792858ffdb22e512589ca2cf2845784c9df4d0c, 9 entries; DriverVer 30.0.3065.0) staged over STANDING 30.0.3061.0
+(BASE-3061-bench, sheet 18130d1a..., source ed5bf33f5680b0b49b13bb29d240072d450a1269) on the standing pair (m1n1 23e826a5 + Mu
+170a91b4). CS NOT_RUN.
+
+ATOMIC CONTRACT: none -- one package swap (3061 -> 3065), the package KIT-PR5 measured; no new word, no new code.
+
+HYPOTHESIS (H-STD3065, labelled): 3065 passes every standing gate in a standing boot and its cold first launch (p1) is not a launch
+regression under the architect's median rule.
+WHY THIS HYPOTHESIS:
+1. KIT-PR5 EXP3141-3144: all four boots PASS, perf gate PASS in both 3065 boots, D = -0.1437 ms d=[-0.1650, -0.1223] (frame faster).
+2. The PR5 verdict was INVALID only on the 3065 p1 span spread (10081.5 vs 10679.0 ms, 597.5 > 250); one more 3065 p1 resolves the
+   median of three.
+3. FULL in the last 3065 boot 9256 / 9255 (EXP3143), above the STD3061 references 9167 / 9143 (EXP3130).
+
+LAUNCH RULE (architect ruling 2026-12-07; std_launch.py on this boot's run.log, the p1 line only, p2 reported):
+  span: median(10081.5, 10679.0, this boot's p1 span) - 10322.0 <= +250 ms (10081.5 / 10679.0 = the KIT-PR5 3065 p1 spans EXP3142 /
+        EXP3143; 10322.0 = the mean of the KIT-PR5 3061 p1 spans EXP3141 10389.1 / EXP3144 10254.8);
+  sum:  this boot's p1 sum / 10474.2 <= 1.17 (10474.2 = the mean of the 3061 p1 sums 10752.2 / 10196.2).
+  Exactly one p1 LAUNCH_POINT line, n > 0; anything else is FAIL. Boundary values are inclusive (d +250.0 PASS, +250.1 FAIL).
+  A run that passes every other gate and fails only this rule is "STD3065 FAIL LAUNCH_FAIL ..." (the LAUNCH FAIL goes to line 2).
+
+END RULE: PASS (every gate below + the launch rule) -> KEEP: 3065 stays bound; read back against the candidate sheet (version
+30.0.3065.0) + package guard ACCEPT on the candidate record; a read-back / guard failure turns FAIL. Any FAIL -> restage 3061 from
+BASE-3061-bench (candidate removed, guard ACCEPT on the base record, binds at the next boot): end=RESTAGED_3061; a failed restage ->
+end=RESTAGE_FAILED (fail-closed; the bench recovery owns the guest). Guest unreachable at the end -> FAIL end=NONE.
+The STANDING.json switch 3061 -> 3065 after a PASS is the architect's step, not this kit's.
+
+PRE-BOOT GATE: SHA256SUMS pin (8384983a...); TOOLPIN (bench-tools/SHA256SUMS 6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521
+and every $S2/ tool against it); agx_diag_absent with NO --expect; drift2_cand (SourceCommit 2df72d9f3, DriverVer 30.0.3065.0); base
+package hashes (BASE-3061-bench sheet); the ledger ACTUAL guard; the launcher index clean.
+START STOPS: guest C: free >= 5120 MB; both wake switches ABSENT; APPLE_AGX_LAYER_LICM / APPLE_AGX_D3D12_STREAM_ONE_LAUNCH ABSENT in the
+guest environment; TH1; chain-end leftover check v2 (the bench's).
+STEPS (the PR5 cand role with FULL, PR5_ROLE=cand PR5_SLOT=3): validity -> qgate -> settle -> suite 119 / 0 -> post-boot settle v2 ->
+PERF_GATE GM HD PERF x2 (p1, p2) -> DISPLAYED -> per run: RCPT_LICM role=cand (the 3061 compile except C4 = 3466 / 24074 / 512 / 207 and
+the planet witness row; witness sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659), OLAUNCH chk on, LAUNCH_POINT,
+ARW_RECEIPT_ABSENT -> FULL x2 (VALID + Score line each, else stop) -> CLEAN.
+REPORTED, NOT JUDGED: the two FULL scores (references 9256 / 9255 EXP3143, 9167 / 9143 EXP3130) and frame 0-3 gaps; p2 launch numbers;
+GM fps_frames of p1 / p2.
+
+TOOL PINS: S2 = /Volumes/pwdev/public_windows/.local/bench-tools/S2 (TOOLPIN in kitlib.sh, unchanged from the PR5 kit).
+REAL-LOG TABLE (every stop -> the real log it was checked on; promo_real.sh unchanged from the PR5 kit, promo_cases.sh new):
+  PERF_GATE, DISPLAYED                 EXP3130-std p1 / p2 (3061)                                  PASS
+  RCPT_LICM cand / base, witness       EXP3137 all / base arms; EXP3130 p1 / p2                    as KIT-PR5 (PASS / crossed FAIL)
+  OLAUNCH chk on / none                EXP3137 all arm on PASS; EXP3130 none PASS; crossed FAIL
+  LAUNCH_POINT                         EXP3130 p1 ROW_LAUNCH n > 0
+  ARW_RECEIPT_ABSENT                   EXP3130 post-p1 / post-p2 0; EXP3123 a1 post 1; missing -1
+  END MODE gates + scores              EXP3143-pr5 run.log (3065, every gate line real): PASS gates, scores f1=9256 f2=9255
+  launch rule                          EXP3141 PASS d +67.1; EXP3142 PASS d -240.5; EXP3143 FAIL d +357.0; EXP3144 PASS d -67.2
+  base log in a cand END MODE          EXP3141-pr5 run.log (3061, no FULL): FAIL
+THREE-TRAP SWEEP: (1) every word promo-end.sh requires is printed by promo-steps.sh (the steps file is the sealed PR5 copy); (2) fixture
+copies by cat / sed into mktemp, never cp, read-only copies; (3) TOOLPIN closure + foreign-name scan.
+INHERITED STOPS (from KIT-STD3061 / KIT-PR5, each still holds): boot hash / pin / diag-absent / drift2 / ledger (identity of what boots);
+staging read-back; validity BASE_SWITCHES / production defaults; quiet gate / settle v2; GP1 / GP1c; suite 119 / 0; armguard (reset /
+TDR / BUGCHECK / device removed / GM end state); Defender change; TH1 temperature and battery >= 40 %; chain-end leftover check; C: free
+>= 5120 MB; environment words; RCPT_LICM; OLAUNCH; LAUNCH_POINT; FULL Score line; TOOLPIN. Removed: the PR5 boot table (one boot).
+BACKGROUND PROCESSES: samplers started with recorded PIDs, stopped by exact PID in one EXIT trap on every end path.
+SELFTEST (selftest/run-selftest.sh; <= 4 min): bash 3.2 audit; pins; steps / kitlib / rcpt / olaunch / refs identical to the sealed
+PR5 copies; four-argument usage on the REAL promo-boot.sh; pkg_bound version; temperature stop; preamble; rendered words; settle v2;
+promo_real.sh; promo_cases.sh (16 cases); std_launch.py on the four real PR5 logs; dry runs; real pre-boot gates (3065 PASS, the 3058
+build refused); three-trap sweep; foreign names; import closure; AGX-LAST-KNOWN untouched.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed read-back or restage; perf gate FAIL; launch rule FAIL; a FULL run
+not VALID or without a Score line; keep read-back / guard failure.
+RECOVERY: a FAIL restages 3061 in the kit; RESTAGE_FAILED or an unreachable guest -> the bench recovery to STANDING 3061
+(BASE-3061-bench) with 3047 (BASE-3047-bench) as the older recovery.
+WHAT IS STILL UNKNOWN: where a third 3065 p1 span falls (it decides the median); the cross-boot p1 spread of 3065 beyond two boots.
+PROFILE / PACKAGE / Run: standing pair m1n1-idle-l1prod.macho 23e826a5... + Mu MUCPCWIFISMCIRQ01 170a91b4...; AGX-P65-2df72d9f3-signed.
+Run: CAND_DIR=<experiments>/AGX-P65-2df72d9f3-signed bash promo-boot.sh <N> <prevN> <prevDir> <before-file>. Evidence EXP<N>-std.
+
+BENCH ADDENDUM (EXP3146):
+- Kit KIT-STD3065-2df72d9f3 SHA256SUMS 8d2a74690a1ef620ee426a14daac832e506779552715b9375133164ac62ea61d (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-P65-2df72d9f3-signed, SHA256SUMS 8384983af0999e5cde1d2e555792858ffdb22e512589ca2cf2845784c9df4d0c. Run: CAND_DIR=<experiments>/AGX-P65-2df72d9f3-signed promo-boot.sh 3146 3145 EXP3145-chk (chain3146, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3145-chk guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3146.sh sha256 c7b35ae8f2986bb9 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b13dd1c7a.
