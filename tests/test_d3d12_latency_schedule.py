@@ -91,11 +91,11 @@ class Projection(unittest.TestCase):
                 shutil.copy2(self.mesa / relative, include / Path(relative).name)
             units = [include / 'agx_compile.c', include / 'agx_pressure_schedule.c',
                      include / 'agx_register_allocate.c', include / 'agx_insert_waits.c',
-                     include / 'agx_opt_promote_constants.c']
+                     include / 'agx_opt_promote_constants.c', include / 'agx_opt_jmp_none.c']
             provenance = closure.prepare_latency_schedule(units, include)
             self.assertEqual(set(provenance['files']), {'agx_compiler.h', 'agx_compile.c', 'agx_pressure_schedule.c',
                                                         'agx_register_allocate.c', 'agx_insert_waits.c',
-                                                        'agx_opt_promote_constants.c'})
+                                                        'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c'})
             for entry in provenance['files'].values():
                 self.assertNotEqual(entry['before_sha256'], entry['after_sha256'])
             self.assertIn('agx_win32_compile_function', (include / 'agx_compile.c').read_text())
@@ -178,7 +178,11 @@ class Compiled(unittest.TestCase):
     def test_latency_never_costs_occupancy_spills_or_scratch(self):
         for source in self.sources:
             with self.subTest(source=source):
-                pinned, latency = self.cost(self.pinned, source), self.cost(self.projected, source)
+                # the scheduler's budget: DEADBLOCK's inserted jumps (EXP3151, default on) are not scheduler growth;
+                # tests/test_deadblock_skip.py bounds them (jumps only, same registers / threads / spills)
+                pinned = self.cost(self.pinned, source)
+                latency = self.tool.cost(self.projected, source[0], *source[1:], env={'APPLE_AGX_DEADBLOCK_SKIP': '0'})
+                self.assertTrue(latency, source)
                 self.assertGreaterEqual(latency['threads'], pinned['threads'])
                 for key in ('spills', 'fills', 'scratch'):
                     self.assertLessEqual(latency[key], pinned[key], key)

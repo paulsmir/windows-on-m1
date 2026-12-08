@@ -57,12 +57,15 @@ def clean_env(**extra):
     (EXP3084); the feature tests that pin compiles against the pre-promotion standing get its kill switch
     APPLE_AGX_SCHED_ROW=0 unless they name APPLE_AGX_SCHED_ROW themselves (None there = unset = the promoted default;
     tests/test_sched_row.py tests the default). Likewise LAYER-LICM, default on since EXP3137: its kill switch
-    APPLE_AGX_LAYER_LICM=0 unless named (tests/test_layer_licm.py tests the default)."""
+    APPLE_AGX_LAYER_LICM=0 unless named (tests/test_layer_licm.py tests the default). Likewise DEADBLOCK (EXP3151):
+    APPLE_AGX_DEADBLOCK_SKIP=0 unless named (tests/test_deadblock_skip.py tests the default)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
     if 'APPLE_AGX_SCHED_ROW' not in extra:
         env['APPLE_AGX_SCHED_ROW'] = '0'
     if 'APPLE_AGX_LAYER_LICM' not in extra:
         env['APPLE_AGX_LAYER_LICM'] = '0'
+    if 'APPLE_AGX_DEADBLOCK_SKIP' not in extra:
+        env['APPLE_AGX_DEADBLOCK_SKIP'] = '0'
     env.update({k: v for k, v in extra.items() if v is not None})
     return env
 

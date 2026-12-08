@@ -22,11 +22,13 @@ The captures are evidence outside the repository (CAPTURE below, 10476 and
 15416 bytes): the tests that need them skip with that reason when absent.
 """
 import io
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,6 +125,13 @@ class Compiled(unittest.TestCase):
         cls.binary = tool.build(Path(cls.tmp.name))
         if not cls.binary:
             raise unittest.SkipTest('host Mesa / dxil-spirv trees not available')
+
+    def setUp(self):
+        # GUEST rows are pre-DEADBLOCK guest receipts (EXP2319): DEADBLOCK (EXP3151) is default on and adds
+        # jmp_exec_none only, so these compiles name its kill switch (tests/test_deadblock_skip.py tests the default)
+        patcher = mock.patch.dict(os.environ, {'APPLE_AGX_DEADBLOCK_SKIP': '0'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def captures(self):
         missing = [h for h in GUEST if not (CAPTURE / f'{h}-s5-r0.bin').exists()]

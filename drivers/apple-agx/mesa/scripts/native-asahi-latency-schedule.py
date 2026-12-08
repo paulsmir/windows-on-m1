@@ -86,6 +86,19 @@ K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
 within the existing dependency graph and retains every post-RA keep guard.
+
+DEADBLOCK (EXP3151, DEADBLOCK_COSTS BUILD): agx_opt_jmp_none.c inserts a
+jmp_exec_none after an if / else only when the skipped code costs at least
+COST_JMP (19, tuned to Dolphin ubershaders) x 2. A block whose lanes are all
+inactive is still issued when no jump skips it, and re-targeting the 16 mask
+skips Apple's m183 traversal has and ours lacks made m183 0.0903 ms per frame
+slower (d16). By default an if / else site takes a jump once the skipped cost
+reaches AGX_WIN32_DEADBLOCK_COST_JMP (2) x 2 = 4: Apple's listing skips blocks
+of five or more instructions and leaves blocks of three. The break sites (x 10)
+keep the upstream price. The jump is the upstream pass's own skip, taken only
+when no lane is active, so only the issue count changes.
+APPLE_AGX_DEADBLOCK_SKIP=0 or APPLE_AGX_LATENCY_SCHED=0 restores the pinned
+pass. Read once per process.
 """
 
 ANCHOR_NODE = '''   /* Instruction this node represents */
@@ -4064,6 +4077,57 @@ def project_promote_constants(text):
     return once(text, PROMOTE_ORDER_ANCHOR, PROMOTE_ORDER)
 
 
+# DEADBLOCK (EXP3151, see the module text): the if / else price of agx_opt_jmp_none.
+JMP_NONE_PRICE_ANCHOR = """#define COST_JMP (19)
+"""
+JMP_NONE_PRICE = """#define COST_JMP (19)
+
+/* DEADBLOCK (native-asahi-latency-schedule.py, EXP3151): the price of an if /
+ * else site. A block whose lanes are all inactive is still issued when no jump
+ * skips it; Apple's m183 skips if / else blocks of five or more instructions and
+ * leaves blocks of three: 2 x inverse probability 2 = 4.
+ */
+#define AGX_WIN32_DEADBLOCK_COST_JMP (2)
+
+/* APPLE_AGX_DEADBLOCK_SKIP=0 (exactly) or APPLE_AGX_LATENCY_SCHED=0 (the pinned
+ * compiler) restore the upstream price. Read once per process.
+ */
+static bool
+agx_win32_deadblock_skip(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *skip = getenv("APPLE_AGX_DEADBLOCK_SKIP");
+      const char *sched = getenv("APPLE_AGX_LATENCY_SCHED");
+      enabled = !(skip && skip[0] == '0' && !skip[1]) &&
+                !(sched && sched[0] == '0' && !sched[1]);
+   }
+   return enabled != 0;
+}
+"""
+JMP_NONE_SITE_ANCHOR = """   if (cost_instructions < COST_JMP * inverse_probability)
+      return;
+"""
+JMP_NONE_SITE = """   /* DEADBLOCK: if / else sites at AGX_WIN32_DEADBLOCK_COST_JMP; the break sites
+    * keep the upstream price.
+    */
+   uint32_t cost_jmp = COST_JMP;
+   if (from_I->op != AGX_OPCODE_BREAK_IF_ICMP &&
+       from_I->op != AGX_OPCODE_BREAK_IF_FCMP && agx_win32_deadblock_skip())
+      cost_jmp = AGX_WIN32_DEADBLOCK_COST_JMP;
+
+   if (cost_instructions < cost_jmp * inverse_probability)
+      return;
+"""
+
+
+def project_jmp_none(text):
+    if '#include <stdlib.h>' not in text:
+        text = text.replace('#include "agx_builder.h"', '#include <stdlib.h>\n#include "agx_builder.h"', 1)
+    text = once(text, JMP_NONE_PRICE_ANCHOR, JMP_NONE_PRICE)
+    return once(text, JMP_NONE_SITE_ANCHOR, JMP_NONE_SITE)
+
+
 FILES = {
     'src/asahi/compiler/agx_compiler.h': project_compiler_h,
     'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
@@ -4071,6 +4135,7 @@ FILES = {
     'src/asahi/compiler/agx_register_allocate.c': project_ra,
     'src/asahi/compiler/agx_insert_waits.c': project_waits,
     'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
+    'src/asahi/compiler/agx_opt_jmp_none.c': project_jmp_none,
 }
 
 
