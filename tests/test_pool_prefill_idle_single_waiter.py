@@ -24,6 +24,7 @@ HARNESS = r'''
 typedef unsigned long long ULONGLONG;
 typedef long long LONGLONG;
 typedef unsigned int ULONG;
+typedef int LONG;
 typedef unsigned char BOOLEAN;
 typedef void *PVOID, *PDEVICE_OBJECT;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
@@ -44,6 +45,8 @@ typedef struct {
   int Lock; volatile int PrefillQueued, WorkPending; void *PrefillWork;
   BOOLEAN PrefillEnabled, PrefillIdleOnly, ConstructLargePages;
   ULONGLONG IdleWaits, IdleWaitUs, IdleWaitUsMax, IdleBuiltAfterWait;
+  ULONGLONG IdleWaitsPacketBusy, IdleWaitsQuietWindow, IdleSleepersMax;
+  ULONG IdleGateReason; volatile int IdleSleepers;
   ULONGLONG PrefillUs, PrefillDiscards, PrefillFailures;
   SLABS Slabs;
 } ADMISSION_POOL_RUNTIME;
@@ -60,7 +63,8 @@ static LARGE_INTEGER KeQueryPerformanceCounter(void *f) { LARGE_INTEGER t; (void
 static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER s) { return now_us - (ULONGLONG)s.QuadPart; }
 /* Wanted except for paging until BUSY_US, then not wanted at all. */
 static BOOLEAN AdmissionPoolPrefillWanted(ADMISSION_POOL_RUNTIME *p, BOOLEAN ignore_paging) {
-  (void)p; assert(locked);
+  assert(locked);
+  if (!ignore_paging) p->IdleGateReason = 1u; /* a packet queued or executing */
   return ignore_paging && now_us < BUSY_US;
 }
 static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *c, BOOLEAN large) { (void)c; (void)large; assert(0); return NULL; }
@@ -116,6 +120,9 @@ int main(void) {
   assert(pool.IdleWaits <= BUSY_US / 20000u + 1u);
   /* Summed wait time is wall time, not a multiple of it (EXP3154: 39731 s in 1614 s). */
   assert(pool.IdleWaitUs <= now_us);
+  /* Receipt v2: the field the kit checks reads 1, and every wait has its reason. */
+  assert(pool.IdleSleepersMax == 1u && pool.IdleSleepers == 0);
+  assert(pool.IdleWaitsPacketBusy == pool.IdleWaits && pool.IdleWaitsQuietWindow == 0u);
   return 0;
 }
 '''
@@ -143,8 +150,71 @@ int main(void) {
 }
 '''
 
+REASON = r'''
+#include <assert.h>
+#include <stddef.h>
+typedef unsigned long long ULONGLONG;
+typedef long long LONGLONG;
+typedef unsigned int ULONG;
+typedef int LONG;
+typedef unsigned char BOOLEAN;
+#define TRUE 1
+#define FALSE 0
+typedef struct { volatile ULONG PagingNodeCount; volatile LONG PagingPending, PagingWorkersActive;
+                 volatile LONGLONG PagingLastBuildTime; } ADMISSION_CONTEXT;
+typedef struct { BOOLEAN PrefillIdleOnly; ULONG IdleGateReason; ADMISSION_CONTEXT *Context; } ADMISSION_POOL_RUNTIME;
+static ULONGLONG now;
+static ULONGLONG KeQueryInterruptTime(void) { return now; }
+static ULONG ReadULongNoFence(volatile ULONG *p) { return *p; }
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG e) { LONG o = *p; if (o == e) *p = v; return o; }
+static LONGLONG InterlockedCompareExchange64(volatile LONGLONG *p, LONGLONG v, LONGLONG e) { LONGLONG o = *p; if (o == e) *p = v; return o; }
+@@QUIET@@
+@@IDLE@@
+@@NOW@@
+int main(void) {
+  ADMISSION_CONTEXT c = {0}; ADMISSION_POOL_RUNTIME p = {0};
+  p.Context = &c; p.IdleGateReason = 9u;
+  /* IdleOnly off: open, reason cleared. */
+  assert(AdmissionPoolPagingIdleNow(&p) == 1u && p.IdleGateReason == 0u);
+  p.PrefillIdleOnly = 1; now = 100000000ULL;
+  assert(AdmissionPoolPagingIdleNow(&p) == 1u && p.IdleGateReason == 0u); /* never built */
+  c.PagingPending = 1; p.IdleGateReason = 9u;
+  assert(AdmissionPoolPagingIdleNow(&p) == 0u && p.IdleGateReason == 1u);
+  c.PagingPending = 0; c.PagingWorkersActive = 1;
+  assert(AdmissionPoolPagingIdleNow(&p) == 0u && p.IdleGateReason == 1u);
+  c.PagingWorkersActive = 0; c.PagingNodeCount = 2;
+  assert(AdmissionPoolPagingIdleNow(&p) == 0u && p.IdleGateReason == 1u);
+  /* No packet, last build 100 ms ago: the quiet window. */
+  c.PagingNodeCount = 0; c.PagingLastBuildTime = (LONGLONG)(now - 1000000ULL);
+  assert(AdmissionPoolPagingIdleNow(&p) == 0u && p.IdleGateReason == 2u);
+  /* A packet and a recent build: the packet wins. */
+  c.PagingPending = 1;
+  assert(AdmissionPoolPagingIdleNow(&p) == 0u && p.IdleGateReason == 1u);
+  /* 200 ms after the build, nothing queued: open, reason cleared. */
+  c.PagingPending = 0; now += 1000000ULL;
+  assert(AdmissionPoolPagingIdleNow(&p) == 1u && p.IdleGateReason == 0u);
+  return 0;
+}
+'''
+
+
+def define(source, name):
+    return next(line for line in source.splitlines() if line.startswith('#define ' + name + ' '))
+
 
 class PrefillIdleSingleWaiter(unittest.TestCase):
+    def test_gate_reason_is_packet_or_quiet_window(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        Receipt v2 splits Waits into WaitsPacketBusy and WaitsQuietWindow from the reason the real
+        AdmissionPoolPagingIdleNow leaves; swapped codes, a reason left stale from an earlier call, or a
+        quiet-window wait filed as packet-busy would point the next series at the wrong gate input.
+        """
+        source = POOL.read_text()
+        build_and_run(self, REASON.replace('@@QUIET@@', define(source, 'ADMISSION_POOL_PREFILL_QUIET_100NS'))
+                      .replace('@@IDLE@@', function(source, 'AdmissionPoolPrefillPagingIdle'))
+                      .replace('@@NOW@@', function(source, 'AdmissionPoolPagingIdleNow')))
+
     def test_one_prefill_item_waits_while_paging_is_busy(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 

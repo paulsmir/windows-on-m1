@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Decode the KMD receipt Wom1PoolPrefillIdle (PREFILL-IDLE, v1).
+"""Decode the KMD receipt Wom1PoolPrefillIdle (PREFILL-IDLE, v2).
 
 Layout: ADMISSION_POOL_PREFILL_IDLE_RECEIPT in
-drivers/apple-agx/render-admission/include/render_pool_demand.h, 7 u64
-(56 bytes): Version, IdleOnly, PrefillEnabled, Waits, WaitUs, MaxWaitUs,
-SlabsBuiltAfterWait.  The counters are cumulative since boot; --pre prints
+drivers/apple-agx/render-admission/include/render_pool_demand.h, 10 u64
+(80 bytes): Version, IdleOnly, PrefillEnabled, Waits, WaitUs, MaxWaitUs,
+SlabsBuiltAfterWait (v1 at the v1 offsets), then WaitsPacketBusy,
+WaitsQuietWindow (their sum is Waits) and MaxSleepers (must be <= 1).  The counters are cumulative since boot; --pre prints
 the deltas against an earlier dump of the same boot.
 
 Input: a raw .bin of the value, or a kmd-receipts-<tag>.txt dump (lines
@@ -17,7 +18,9 @@ import sys
 
 NAME = "Wom1PoolPrefillIdle"
 FIELDS = ("version", "idle_only", "prefill", "waits", "wait_us",
-          "max_wait_us", "slabs_built_after_wait")
+          "max_wait_us", "slabs_built_after_wait", "waits_packet_busy",
+          "waits_quiet_window", "max_sleepers")
+VERSION = 2
 SIZE = 8 * len(FIELDS)
 
 
@@ -41,9 +44,9 @@ def load(path):
 
 def decode(blob):
     if len(blob) != SIZE:
-        raise DecodeError("unexpected size %d (v1 is %d bytes)" % (len(blob), SIZE))
+        raise DecodeError("unexpected size %d (v2 is %d bytes)" % (len(blob), SIZE))
     row = dict(zip(FIELDS, struct.unpack("<%dQ" % len(FIELDS), blob)))
-    if row["version"] != 1:
+    if row["version"] != VERSION:
         raise DecodeError("unexpected version %d" % row["version"])
     return row
 
@@ -63,7 +66,8 @@ def main(argv):
     if pre is not None:
         print("PREFILL_IDLE_DELTA " + " ".join(
             "%s=%d" % (k, row[k] - pre[k])
-            for k in ("waits", "wait_us", "slabs_built_after_wait")))
+            for k in ("waits", "wait_us", "slabs_built_after_wait",
+                      "waits_packet_busy", "waits_quiet_window")))
     return 0
 
 

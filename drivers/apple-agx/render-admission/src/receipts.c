@@ -2220,7 +2220,7 @@ typedef struct _ADMISSION_PAGING_RECEIPTS {
    * worker's snapshot kept off its stack like LiveWaitSnapshot. */
   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbe;
   ADMISSION_POOL_ALLOC_PROBE_RECEIPT AllocProbeSnapshot;
-  /* PREFILL-IDLE Wom1PoolPrefillIdle (56 bytes): staged copy. */
+  /* PREFILL-IDLE Wom1PoolPrefillIdle (v2, 80 bytes): staged copy. */
   ADMISSION_POOL_PREFILL_IDLE_RECEIPT PrefillIdle;
 } ADMISSION_PAGING_RECEIPTS;
 

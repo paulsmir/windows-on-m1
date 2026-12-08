@@ -29,6 +29,7 @@ HARNESS = r'''
 typedef unsigned long long ULONGLONG;
 typedef long long LONGLONG;
 typedef unsigned int ULONG;
+typedef int LONG;
 typedef unsigned char BOOLEAN;
 typedef void *PVOID, *PDEVICE_OBJECT;
 typedef struct { LONGLONG QuadPart; } LARGE_INTEGER;
@@ -51,6 +52,8 @@ typedef struct {
   BOOLEAN PrefillEnabled, PrefillIdleOnly, ConstructLargePages;
   ULONGLONG IdleWaits, IdleWaitUs, IdleWaitUsMax, IdleBuiltAfterWait;
   ULONGLONG StagedIdleWaits, StagedIdleBuilt;
+  ULONGLONG IdleWaitsPacketBusy, IdleWaitsQuietWindow, IdleSleepersMax;
+  ULONG IdleGateReason; volatile int IdleSleepers;
   ULONGLONG PrefillUs, PrefillDiscards, PrefillFailures;
   SLABS Slabs; ADMISSION_CONTEXT *Context;
 } ADMISSION_POOL_RUNTIME;
@@ -60,6 +63,7 @@ static void ExAcquireFastMutex(int *l) { assert(!locked); (void)l; locked = 1; }
 static void ExReleaseFastMutex(int *l) { assert(locked); (void)l; locked = 0; }
 static int InterlockedExchange(volatile int *p, int v) { int o = *p; *p = v; return o; }
 static int InterlockedDecrement(volatile int *p) { return --*p; }
+static int InterlockedIncrement(volatile int *p) { return ++*p; }
 static int InterlockedCompareExchange(volatile int *p, int v, int e) { int o = *p; if (o == e) *p = v; return o; }
 static LARGE_INTEGER KeQueryPerformanceCounter(void *f) { LARGE_INTEGER t; (void)f; t.QuadPart = (LONGLONG)now_us; return t; }
 static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER s) { return now_us - (ULONGLONG)s.QuadPart; }
@@ -70,12 +74,18 @@ static int KeDelayExecutionThread(int mode, BOOLEAN alertable, LARGE_INTEGER *d)
   ++delays; now_us += 20000u + (ULONGLONG)delays; /* 20 ms plus a visible per-wait offset */
   return 0;
 }
-/* Scripted paging state, one letter per loop top: B = only paging blocks,
- * Y = wanted, N = not wanted (cache full or window over). */
+/* Scripted paging state, one letter per loop top: B = only paging blocks (a
+ * packet queued or executing), Q = only paging blocks (200 ms quiet window),
+ * Y = wanted, N = not wanted (cache full or window over). Like
+ * AdmissionPoolPagingIdleNow, Wanted(FALSE) leaves the gate reason. */
 static const char *script; static int pos; static char state;
 static BOOLEAN AdmissionPoolPrefillWanted(ADMISSION_POOL_RUNTIME *p, BOOLEAN ignore_paging) {
-  (void)p; assert(locked);
-  if (!ignore_paging) { state = script[pos] ? script[pos++] : 'N'; return state == 'Y'; }
+  assert(locked);
+  if (!ignore_paging) {
+    state = script[pos] ? script[pos++] : 'N';
+    p->IdleGateReason = state == 'B' ? 1u : state == 'Q' ? 2u : 0u;
+    return state == 'Y';
+  }
   return state != 'N';
 }
 static ADMISSION_POOL_SLAB slab_storage; static int built;
@@ -102,8 +112,10 @@ int main(void) {
   pool.Context = &ctx; pool.PrefillEnabled = 1;
   /* Off boot: the start copy says IdleOnly=0 and every counter 0. */
   AdmissionPoolStagePrefillIdleLocked(&pool, TRUE);
-  assert(stages == 1 && staged.Version == 1u && staged.IdleOnly == 0u && staged.PrefillEnabled == 1u);
+  assert(stages == 1 && staged.Version == 2u && staged.IdleOnly == 0u && staged.PrefillEnabled == 1u);
   assert(staged.Waits == 0u && staged.WaitUs == 0u && staged.MaxWaitUs == 0u && staged.SlabsBuiltAfterWait == 0u);
+  assert(staged.Version == 2u && staged.WaitsPacketBusy == 0u && staged.WaitsQuietWindow == 0u &&
+         staged.MaxSleepers == 0u);
   /* Unchanged counters: the periodic worker stages nothing. */
   AdmissionPoolStagePrefillIdleLocked(&pool, FALSE);
   assert(stages == 1);
@@ -112,25 +124,30 @@ int main(void) {
   assert(built == 1 && delays == 0 && pool.IdleWaits == 0u);
   pool.PrefillIdleOnly = 1;
   /* Two waits, a build (after a wait), a build without wait, then three waits and a build. */
-  run("BBYYBBBYN");
+  run("BQYYQBBYN");
   assert(delays == 5 && built == 4);
   assert(pool.IdleWaits == 5u);
   assert(pool.IdleWaitUs == 5u * 20000u + (1u + 2u + 3u + 4u + 5u));
   assert(pool.IdleWaitUsMax == 3u * 20000u + (3u + 4u + 5u)); /* the longer run, not the sum */
   assert(pool.IdleBuiltAfterWait == 2u);
+  /* Each wait counts once, by the reason that closed the gate at its loop top. */
+  assert(pool.IdleWaitsPacketBusy == 3u && pool.IdleWaitsQuietWindow == 2u);
+  assert(pool.IdleSleepersMax == 1u && pool.IdleSleepers == 0);
   AdmissionPoolStagePrefillIdleLocked(&pool, FALSE);
   assert(stages == 2 && staged.IdleOnly == 1u && staged.Waits == 5u &&
-         staged.SlabsBuiltAfterWait == 2u);
+         staged.SlabsBuiltAfterWait == 2u && staged.WaitsPacketBusy == 3u &&
+         staged.WaitsQuietWindow == 2u && staged.MaxSleepers == 1u);
   /* Waits that end with the item (cache full) count, but build nothing. */
   run("BN");
   assert(pool.IdleWaits == 6u && pool.IdleBuiltAfterWait == 2u && built == 4);
+  assert(pool.IdleWaitsPacketBusy + pool.IdleWaitsQuietWindow == pool.IdleWaits);
   /* A run never continues into the next item: a fresh item starts at zero. */
   assert(pool.IdleWaitUsMax == 3u * 20000u + (3u + 4u + 5u));
   /* Only Waits changed: still staged. */
   AdmissionPoolStagePrefillIdleLocked(&pool, FALSE);
   assert(stages == 3 && staged.IdleOnly == 1u && staged.Waits == 6u &&
          staged.WaitUs == pool.IdleWaitUs && staged.MaxWaitUs == pool.IdleWaitUsMax &&
-         staged.SlabsBuiltAfterWait == 2u);
+         staged.SlabsBuiltAfterWait == 2u && staged.WaitsPacketBusy == 4u);
   AdmissionPoolStagePrefillIdleLocked(&pool, FALSE);
   assert(stages == 3);
   return 0;
@@ -158,16 +175,16 @@ class PrefillIdleReceipt(unittest.TestCase):
     def test_layout_is_the_bench_contract(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
-        The bench note gpu-line-prefill-idle-receipt-v1.md fixes 56 bytes and these offsets; a reordered
-        or widened field would decode silently wrong on the bench.
+        The bench note gpu-line-prefill-idle-receipt-v2.md fixes 80 bytes and these offsets (v1's seven
+        fields where v1 had them); a reordered or widened field would decode silently wrong on the bench.
         """
         build_and_run(self, r'''
 #include <assert.h>
 #include <stddef.h>
 #include "render_pool_demand.h"
 int main(void) {
-  assert(sizeof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT) == 56u);
-  assert(ADMISSION_POOL_PREFILL_IDLE_RECEIPT_VERSION == 1u);
+  assert(sizeof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT) == 80u);
+  assert(ADMISSION_POOL_PREFILL_IDLE_RECEIPT_VERSION == 2u);
   assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, Version) == 0u);
   assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, IdleOnly) == 8u);
   assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, PrefillEnabled) == 16u);
@@ -175,6 +192,9 @@ int main(void) {
   assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, WaitUs) == 32u);
   assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, MaxWaitUs) == 40u);
   assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, SlabsBuiltAfterWait) == 48u);
+  assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, WaitsPacketBusy) == 56u);
+  assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, WaitsQuietWindow) == 64u);
+  assert(offsetof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT, MaxSleepers) == 72u);
   return 0;
 }
 ''')
@@ -222,24 +242,27 @@ class PrefillIdleDecoder(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            post = struct.pack('<7Q', 1, 1, 1, 40, 820000, 260000, 31)
-            pre = struct.pack('<7Q', 1, 1, 1, 15, 300000, 90000, 12)
+            post = struct.pack('<10Q', 2, 1, 1, 40, 820000, 260000, 31, 28, 12, 1)
+            pre = struct.pack('<10Q', 2, 1, 1, 15, 300000, 90000, 12, 10, 5, 1)
             (tmp / 'post.txt').write_text('Wom1M2PoolDemand 00\nWom1PoolPrefillIdle %s\n' % post.hex())
             (tmp / 'pre.bin').write_bytes(pre)
             out = self.run_decoder(tmp / 'post.txt', '--pre', tmp / 'pre.bin')
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertEqual(out.stdout.splitlines(), [
-                'PREFILL_IDLE version=1 idle_only=1 prefill=1 waits=40 wait_us=820000 '
-                'max_wait_us=260000 slabs_built_after_wait=31',
-                'PREFILL_IDLE_DELTA waits=25 wait_us=520000 slabs_built_after_wait=19'])
-            (tmp / 'off.bin').write_bytes(struct.pack('<7Q', 1, 0, 1, 0, 0, 0, 0))
+                'PREFILL_IDLE version=2 idle_only=1 prefill=1 waits=40 wait_us=820000 '
+                'max_wait_us=260000 slabs_built_after_wait=31 waits_packet_busy=28 '
+                'waits_quiet_window=12 max_sleepers=1',
+                'PREFILL_IDLE_DELTA waits=25 wait_us=520000 slabs_built_after_wait=19 '
+                'waits_packet_busy=18 waits_quiet_window=7'])
+            (tmp / 'off.bin').write_bytes(struct.pack('<10Q', 2, 0, 1, 0, 0, 0, 0, 0, 0, 0))
             out = self.run_decoder(tmp / 'off.bin')
             self.assertEqual(out.returncode, 0)
             self.assertIn('idle_only=0 prefill=1 waits=0', out.stdout)
             (tmp / 'none.txt').write_text('Wom1M2PoolDemand 00\n')
-            (tmp / 'short.bin').write_bytes(post[:48])
-            (tmp / 'v2.bin').write_bytes(struct.pack('<7Q', 2, 1, 1, 0, 0, 0, 0))
-            for bad in ('none.txt', 'short.bin', 'v2.bin'):
+            (tmp / 'short.bin').write_bytes(post[:72])
+            (tmp / 'v1.bin').write_bytes(struct.pack('<7Q', 1, 1, 1, 0, 0, 0, 0))
+            (tmp / 'v1long.bin').write_bytes(struct.pack('<10Q', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0))
+            for bad in ('none.txt', 'short.bin', 'v1.bin', 'v1long.bin'):
                 out = self.run_decoder(tmp / bad)
                 self.assertEqual(out.returncode, 2, bad)
                 self.assertTrue(out.stdout.startswith('PREFILL_IDLE_ERROR'), bad)

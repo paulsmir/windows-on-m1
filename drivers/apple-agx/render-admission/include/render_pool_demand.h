@@ -250,21 +250,26 @@ typedef struct _ADMISSION_POOL_ALLOC_PROBE_RECEIPT {
                         [ADMISSION_POOL_ALLOC_PROBE_FIELDS];
 } ADMISSION_POOL_ALLOC_PROBE_RECEIPT;
 
-/* PREFILL-IDLE receipt Wom1PoolPrefillIdle (v1, 56 bytes): proves on a boot
+/* PREFILL-IDLE receipt Wom1PoolPrefillIdle (v2, 80 bytes): proves on a boot
  * that the switch was read (IdleOnly = Wom1PoolPrefillIdleOnly=1 with
  * Wom1PoolPrefill=1) and that the paging-idle gate deferred fills. Staged at
  * pool start (all counters 0) and by the periodic pool worker when a counter
  * changed; counters are cumulative since boot. Waits: 20 ms waits of the
  * prefill item that only the paging gate caused; WaitUs: their total time;
  * MaxWaitUs: the longest run of consecutive waits before one slab build or
- * the item's end; SlabsBuiltAfterWait: slabs adopted right after a run. */
-#define ADMISSION_POOL_PREFILL_IDLE_RECEIPT_VERSION 1u
+ * the item's end; SlabsBuiltAfterWait: slabs adopted right after a run.
+ * v2 (EXP3154) appends, v1 offsets unchanged: why the gate was closed at each
+ * wait, WaitsPacketBusy (a paging packet queued or executing) and
+ * WaitsQuietWindow (none, but the last BuildPagingBuffer < 200 ms ago), whose
+ * sum is Waits; MaxSleepers: most prefill items asleep at once (must be 1). */
+#define ADMISSION_POOL_PREFILL_IDLE_RECEIPT_VERSION 2u
 typedef struct _ADMISSION_POOL_PREFILL_IDLE_RECEIPT {
   unsigned long long Version, IdleOnly, PrefillEnabled;
   unsigned long long Waits, WaitUs, MaxWaitUs, SlabsBuiltAfterWait;
+  unsigned long long WaitsPacketBusy, WaitsQuietWindow, MaxSleepers;
 } ADMISSION_POOL_PREFILL_IDLE_RECEIPT;
 typedef char AdmissionPoolPrefillIdleReceiptBytes
-    [sizeof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT) == 56u ? 1 : -1];
+    [sizeof(ADMISSION_POOL_PREFILL_IDLE_RECEIPT) == 80u ? 1 : -1];
 
 /* M2-f4a: the declared size of the demand-backed segment 3 for a machine.
  * Backing follows use, so the size only bounds what VidMm may place there.

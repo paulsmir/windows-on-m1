@@ -267,6 +267,12 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * slabs adopted right after a run; StagedIdle* = the last staged values. */
   ULONGLONG IdleWaits, IdleWaitUs, IdleWaitUsMax, IdleBuiltAfterWait;
   ULONGLONG StagedIdleWaits, StagedIdleBuilt;
+  /* v2: per-wait gate reason counts and the most items asleep at once.
+   * IdleGateReason: why the last AdmissionPoolPagingIdleNow said busy
+   * (0 not busy, 1 packet queued/executing, 2 quiet window), under Lock. */
+  ULONGLONG IdleWaitsPacketBusy, IdleWaitsQuietWindow, IdleSleepersMax;
+  ULONG IdleGateReason;
+  volatile LONG IdleSleepers;
   /* Time of the last successful reservation of at least
    * ADMISSION_POOL_PREFILL_MIN_BYTES: the prefill follows large creations
    * (an app loading), not DWM's steady small ones. */
@@ -1231,7 +1237,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolReclaim(ADMISSION_CONTEXT *Contex
   AdmissionMemoryPoolUnlock(Context);
 }
 
-/* Receipt Wom1PoolPrefillIdle v1: staged once at pool start (Force, all
+/* Receipt Wom1PoolPrefillIdle v2: staged once at pool start (Force, all
  * counters 0, before any other thread sees the pool) and by the periodic
  * worker under Lock when a counter changed (WaitUs and MaxWaitUs move only
  * with Waits). Staging does no I/O; the paging-receipt work item writes. */
@@ -1249,6 +1255,9 @@ static VOID AdmissionPoolStagePrefillIdleLocked(ADMISSION_POOL_RUNTIME *Pool,
   receipt.WaitUs = Pool->IdleWaitUs;
   receipt.MaxWaitUs = Pool->IdleWaitUsMax;
   receipt.SlabsBuiltAfterWait = Pool->IdleBuiltAfterWait;
+  receipt.WaitsPacketBusy = Pool->IdleWaitsPacketBusy;
+  receipt.WaitsQuietWindow = Pool->IdleWaitsQuietWindow;
+  receipt.MaxSleepers = Pool->IdleSleepersMax;
   Pool->StagedIdleWaits = Pool->IdleWaits;
   Pool->StagedIdleBuilt = Pool->IdleBuiltAfterWait;
   AdmissionRecordM2PoolPrefillIdle(Pool->Context, &receipt);
@@ -1360,14 +1369,17 @@ static ULONG AdmissionPoolPrefillPagingIdle(BOOLEAN IdleOnly, ULONG Busy,
  * costs at most one slab built at the edge of a burst. */
 static ULONG AdmissionPoolPagingIdleNow(ADMISSION_POOL_RUNTIME *Pool) {
   ADMISSION_CONTEXT *context = Pool->Context;
-  ULONG busy;
+  ULONG busy, idle;
+  Pool->IdleGateReason = 0u;
   if (!Pool->PrefillIdleOnly) return 1u;
   if (context == NULL) return 0u;
   busy = (ReadULongNoFence((volatile ULONG *)&context->PagingNodeCount) != 0u ||
           InterlockedCompareExchange(&context->PagingPending, 0, 0) != 0 ||
           InterlockedCompareExchange(&context->PagingWorkersActive, 0, 0) != 0) ? 1u : 0u;
-  return AdmissionPoolPrefillPagingIdle(TRUE, busy, KeQueryInterruptTime(),
+  idle = AdmissionPoolPrefillPagingIdle(TRUE, busy, KeQueryInterruptTime(),
       (ULONGLONG)InterlockedCompareExchange64(&context->PagingLastBuildTime, 0, 0));
+  if (idle == 0u) Pool->IdleGateReason = busy != 0u ? 1u : 2u;
+  return idle;
 }
 
 /* Under the pool lock. IgnorePaging: the paging condition is left out (the
@@ -1407,23 +1419,28 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
      * Context->PoolDemand, so the raw lock stays valid here. Release it
      * without AdmissionMemoryPoolUnlock: no receipt and no re-queue. */
     BOOLEAN waitPaging;
+    ULONG reason;
     ExAcquireFastMutex(&pool->Lock);
     wanted = AdmissionPoolPrefillWanted(pool, FALSE);
     /* PREFILL-IDLE: wanted except for a busy paging path: wait for quiet
      * here (the creation window, Stopping and the cache bound still end
      * it), since no pool unlock may come to queue the item again. */
+    reason = pool->IdleGateReason; /* from the Wanted(FALSE) call above */
     waitPaging = !wanted && pool->PrefillIdleOnly &&
         AdmissionPoolPrefillWanted(pool, TRUE);
     ExReleaseFastMutex(&pool->Lock);
     if (waitPaging) {
       LARGE_INTEGER delay, waitStart;
       ULONGLONG waitUs;
+      LONG sleepers;
       /* EXP3154: one waiter. Queued holds unlocks off while it sleeps;
        * an item already queued takes the wait over. */
       if (InterlockedCompareExchange(&pool->PrefillQueued, 1, 0) != 0) break;
       delay.QuadPart = -(LONGLONG)ADMISSION_POOL_PREFILL_POLL_100NS;
+      sleepers = InterlockedIncrement(&pool->IdleSleepers);
       waitStart = KeQueryPerformanceCounter(NULL);
       (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+      InterlockedDecrement(&pool->IdleSleepers);
       InterlockedExchange(&pool->PrefillQueued, 0); /* recheck follows */
       waitUs = AdmissionPoolElapsedUs(waitStart);
       waited = TRUE;
@@ -1432,6 +1449,10 @@ static VOID AdmissionPoolPrefillWork(_In_ PDEVICE_OBJECT Device,
       ++pool->IdleWaits;
       pool->IdleWaitUs += waitUs;
       if (runUs > pool->IdleWaitUsMax) pool->IdleWaitUsMax = runUs;
+      if (reason == 1u) ++pool->IdleWaitsPacketBusy;
+      else if (reason == 2u) ++pool->IdleWaitsQuietWindow;
+      if ((ULONGLONG)sleepers > pool->IdleSleepersMax)
+        pool->IdleSleepersMax = (ULONGLONG)sleepers;
       ExReleaseFastMutex(&pool->Lock);
       continue; /* the wait builds no slab and does not count */
     }
