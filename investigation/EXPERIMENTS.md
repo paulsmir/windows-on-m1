@@ -102615,3 +102615,229 @@ EXP3149 HARDWARE ACTUAL 2026-12-08T15:43Z (KIT-PREFILL-ed5bf33f5 slot 3, Wom1Poo
 - Postchain (evidence/postchain.txt): LEFTCHECK host 0, guest 0, stop files 0; next net gate post-rollback; SSD_MARGIN_MIB=1641 OK; HOSTMEM swap_free_mb=574 OK. State file .local/bench-state/EXP3149.txt.
 - Display, USB input, SSH, storage, all CPUs alive (suite and both launches; guest answered the end reads).
 - Verdict: slot 3 PASS (series continues; STALL2_VERDICT after slot 4). Next: EXP3150 slot 4 off (chain3150.sh ae52b0f9).
+
+EXP3150 HARDWARE BEFORE 2026-12-08T15:56:30Z:
+KIT-PREFILL-ed5bf33f5 BEFORE (2026-12-07, GPU line; derived from the scratchpad KIT-STALL4 tree, which is
+the unsealed source, derived from KIT-STALL4-12260aca3; the sealed copy is never touched). Script names and verdict words keep STALL2.
+
+WHAT CHANGES AGAINST KIT-STALL4 (the whole diff; everything else byte-identical):
+ P1 variable: Wom1PoolRelaxed -> Wom1PoolPrefill everywhere in scripts / tools / selftest (not in the inherited BEFORE history).
+    Off-boots stage Wom1PoolPrefill=0 exactly as STALL4 staged Wom1PoolRelaxed=0; the driver treats 0 as absent (only REG_DWORD 1 turns
+    the prefill on: AdmissionPoolPrefillEnabled, pool_windows.c@ed5bf33f5, rc91 comment). Restore proof unchanged in shape: the value is
+    ABSENT after rollback (STALL2_RESTORE PASS).
+ P2 candidate = AGX-PRM-ed5bf33f5-signed (30.0.3061.0, the STANDING build): GP1_COMMIT=ed5bf33f5680b0b49b13bb29d240072d450a1269,
+    CAND_SUMS_SHA = 66aef449e4fc63f323f41308282b119fdaf0b4d46c55c2c68e944592222adabd (that dir's SHA256SUMS, shasum output 2026-12-07T04:42Z), CVER check 30.0.3061.0, the record text.
+    Staging: the cand path (remove the bound 3061, stage the candidate 3061 with the slot's switches, guard experiment on the cand
+    record) works with equal versions by construction (gstage checks Version = $CVER and InfHash from the cand sheet; both are 3061's).
+    WINDOW CHECK before the seal (grep): any "candidate version != base version" test in check_installed.py / pkg-bound-check /
+    promo-end.sh / drift2_cand.py; KIT-NOJMP needed BASE_VERSION=30.0.3047.0 in one subshell for pkg-bound-check -- if the same check
+    exists here, the one-line fix is the same subshell override, named in the seal notes.
+ P3 armcheck (stall_read.py armcheck): on-boots: the prefill ran = Wom1M2PoolDemand PrefillSlabs > 0 at the post-launch-1 read
+    (receipt.PrefillSlabs = Slabs.Stats.AdoptedSlabs, receipt.PrefillUs, receipt.PrefillDiscards = discards + failures:
+    pool_windows.c@ed5bf33f5 :829-831); off-boots: PrefillSlabs == 0. WINDOW CHECK: the field names decode_wom1_gpu_fault.decode_pool
+    exposes (grep prefill); if the decoder lacks them, the kit adds a 20-line offset read in stall_read.py (the receipt layout is in
+    receipts.c / the M2PoolDemand writer), with a selftest on EXP3138's real kmd-receipts (PrefillSlabs 0 there).
+    The relaxed receipt read / wait (relaxed_read, RECEIPT_WAIT_S) is removed: no new receipt exists in 3061.
+ P4 readings per boot, launch 1 (the boot-record line gains three fields): frame2_s, frame3_s, alloc_s (stall_read launch, unchanged);
+    held / empty slabs at the l1pre read (pool(): slabs, empty -- unchanged reader); PrefillSlabs / PrefillUs delta l1pre -> l1post;
+    Wom1G3PagingProfile DispatchToWorker {count, sum, max} at l1pre and l1post (value[3+96+1+3 ..+5], layout receipts.c:3396-3441:
+    after version, qpc, freq, 32 x 3 build triplets, UpdatePageTableEntries, QueueToDispatch[3], then DispatchToWorker[3]) -> the
+    launch's mean dispatch delay (sum delta / count delta) and the max AT l1post (cumulative since boot: a max cannot be differenced;
+    both boot kinds share the same pre-history through the suite, so the max is compared pairwise and labelled cumulative); the app's
+    paging-wait sum in launch 1 (UMD measure-gpuva-paging-wait, >= 10 ms grain).
+ P5 verdict (stall_read.py stall2): the registered rule below replaces STALL4's; the floor clause and pairing are unchanged.
+
+ATOMIC CONTRACT: one variable, the device value Wom1PoolPrefill (read at pool start), one package (STANDING 3061 itself), four boots off,
+  on, on, off (pending pair 3 under the floor clause). Constant: package, profile, every other switch at its standing value (cache 64,
+  release delay 2 s, Wom1PoolRelaxed absent -- it does not exist in 3061).
+HYPOTHESIS (H-PRE, labelled): with the existing rc88 prefill on, the empty-slab cache fills during the load from a DelayedWorkQueue item
+  (pool_windows.c :1278-1375), so part of frame 2's ~154 chunked slabs (1.0 s) is already held; since rc114 the paging worker runs on
+  CriticalWorkQueue (paging_windows.c:527-533), so rc91's 1-1.5 s paging-worker delay does not return. Ceiling without code: 64 cached
+  slabs x ~6.7 ms = ~0.43 s, IF the cache survives the 4.2 s load gap (it drops after 2 s without a reservation, unless reservations keep
+  arriving during the gap -- unknown, this kit measures it).
+WHY THIS HYPOTHESIS: 1. frame 2 allocation 1.025 / 0.982 s (EXP3138 slot 1 l1 / l2), the chunked rate; 2. rc88 measured the prefill
+  moving slab construction off the creating thread (EXP2019a comment); 3. rc114 removed the shared-queue cause of rc91's regression.
+REGISTERED RULE (architect 2026-12-07, before any run):
+  KEEP when ALL: frame 2 shorter than its paired off-boot by >= 0.25 s in BOTH pairs; alloc_s lower than the paired off-boot in BOTH
+    pairs; DispatchToWorker max (cumulative, at l1post) not above the paired off-boot's by more than 20 ms; available memory at launch
+    start >= 3500 MB in every boot; suite 119 / 0, DISPLAYED, no reset / TDR in every boot.
+  DROP when frame 2 is not shorter by 0.10 s in either pair, or DispatchToWorker max regresses by more than 100 ms in either pair.
+  Otherwise PARTIAL (the architect decides).
+  FLOOR CLAUSE: the kit's own off-boots (1, 4) more than 0.25 s apart in launch-1 frame 2 -> STALL2_VERDICT UNRESOLVED-PENDING-PAIR-3,
+    boots 5 on / 6 off, pairs P1 (1,2) P2 (4,3) P3 (6,5), same rules.
+  KEEP means: the existing prefill, switched on, already moves part of the allocation out of frame 2; then D1-D6 of
+    DESIGN-allocation-off-window.txt are coded on top with this kit as the measured base.
+ARMCHECK (each boot; else INVALID): on: PrefillSlabs delta l1pre -> l1post > 0 (the prefill ran during launch 1); off: PrefillSlabs == 0
+  at every read; available memory >= 3500 MB; poller liveness (unchanged).
+STOPS AGAINST REAL LOGS: every stop and wait of the boot library, staging, launch, validity, suite, settle, cold-pool check, poller,
+  launches, pool reads, stall_read launch, hm_end, idle wait, boot record, umdclean, clean end, END MODE / rollback / restore ->
+  EXP3138-stall2 (slot 1 off) and EXP3139-stall2 (slot 2 on) boot.log / run.log (the bench reported both end to end:
+  "CACHE_IDLE relaxedidle OK ... first read accepted", "STALL_LAUNCH l1 frame2_s=3.186 ... alloc_s=1.025", rollback / STALL2_RESTORE PASS).
+  UNPROVEN UNTIL THE FIRST ON-BOOT (named): the Wom1PoolPrefill staging and read-back with the 3061 candidate (equal versions), and
+  the prefill armcheck (PrefillSlabs > 0). Real-input dry run: the off path on EXP3138's evidence (kmd-receipts by tag, real l1 UMD log)
+  must pass the off armcheck (PrefillSlabs 0) and write the boot record with the new fields.
+TOOLS: S2=/Volumes/pwdev/public_windows/.local/bench-tools/S2 (set root SHA256SUMS 6ab43dda..., 85 lines), each called tool pinned by its
+  own sha256 (toolpins.txt, unchanged list). SEAL_WRITABLE=1 first. Selftest target < 4 min (STALL4's was ~270 s: trim the dry runs that
+  only exercised the relaxed receipt wait).
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed restore; an armcheck INVALID twice in one slot.
+WHAT IS STILL UNKNOWN: whether the cache survives the load gap; DispatchToWorker with prefill on after rc114 (this kit measures both);
+  whether reused cached slabs are re-zeroed (design D6, not this kit's question).
+BASE: STANDING 30.0.3061.0 = BASE-3061-bench, sheet 18130d1ac6b1cf5b64d0001a4944c545ad70a8ef3e821be420dbd989e8c9f943, source
+  ed5bf33f5680b0b49b13bb29d240072d450a1269 (candidate and base are the same build). CS NOT_RUN.
+PRE-BOOT GATE / COLD-POOL CHECK / INHERITED STOPS / BACKGROUND PROCESSES / SELFTEST: as in the KIT-STALL4 text below, with the
+  variable renamed (Wom1PoolPrefill), the candidate pins of P2, and the real-input dry run on EXP3138 instead of EXP3135.
+
+(The KIT-STALL4 text follows, inherited and unchanged: its ARMCHECK / READINGS / KEEP rules are SUPERSEDED by the sections above.)
+(inherited text, from KIT-STALL4-12260aca3) BEFORE (2026-12-06; = KIT-STALL3-12260aca3 with the post-launch wait fixed and every wait bounded; the sealed
+KIT-STALL3 stays frozen; script names and verdict words keep STALL2).
+KIT-STALL4 CHANGE (architect order after EXP3135, slot 1 off: the three STALL3 fixes worked on hardware, then "KIT_STOP cache did not drop
+within 480s before relaxedidle (empty=1 drops=13 floor=13)"; series void):
+  (1) the idle wait is on the STATE: the cache is idle when empty <= 1, accepted at the first read (wait_idle). The old rule waited for
+      drops > the l2post count; EXP3135's cache had already dropped by l2post ("POOL l2post ... empty=1 drops=13", identical in relaxedidle-1
+      .. 17), so no further drop could come. Why the state is sufficient: the idle drop is performed by the pool's periodic worker, the same
+      pass that stages Wom1PoolRelaxedReceipt (relaxed boots), so an empty cache after launch 2 means the worker has run since the launch's
+      slabs were freed. What the receipt read needs: on boots, the staged receipt; it is now waited for directly (relaxed_read, bounded by
+      RECEIPT_WAIT_S 120 s; a missing receipt at the bound goes to the armcheck: on-boot without a receipt = INVALID). Off boots read the
+      receipt once (the armcheck needs it absent or 0 slabs) and wait for nothing.
+  (2) every wait bounded and printing its state at each poll: idle wait DROP_WAIT_S 180 s / DROP_POLL_S 10 s (was 480 / 30), receipt wait
+      120 s, cold gate 900 s (now logs COLD_WAIT each poll), post-boot settle cap 30 min (prints each poll), poller leftover check 6 x 5 s,
+      GravityMark done-wait 110 x 5 s and memory gate 120 s (kitlib, unchanged, bounded).
+  (3) selftest REAL3135_DRYRUN: an off-mode dry run whose every receipt read is served from EXP3135's own evidence (by tag) and whose launch
+      log is EXP3135's real l1 UMD log; it must pass the relaxedidle wait at the first read on "empty=1 drops=13", read the receipt once,
+      pass the off armcheck, write the record and the clean end.
+STOPS AGAINST REAL LOGS (architect rule 2026-12-06; every stop and wait of stall2-steps.sh / stall2-boot.sh / promo-end.sh):
+  - boot hash / pin / diag / drift2 / ledger gates, boot table, C: free, tool pins, staging + read-back, launch, contract -> EXP3135-stall2
+    boot.log (TOOLPINS_OK 22:14:22Z; slot 1 staged 3060 with Wom1PoolRelaxed=0) and EXP3132-stall2 boot.log.
+  - validity, IRQ gate, qgate, settle (GP1 / GP1c / levers), suite 119 / 0, post-boot settle v2 -> EXP3135 and EXP3132 run.log (both reached
+    stall2).
+  - cold-pool wait + COLD_POOL check, poller start, liveness l1 / l2, launches l1 / l2 + gmguard, pool reads l1pre..l2post, stall_read launch,
+    hm_end pass -> EXP3135 run.log ("POLLER_LIVENESS l1 rows 0 -> 34", "l2 rows 34 -> 69", "HIGHMEM_POLLER stopped path=pass ... guest_left=0
+    end=[HIGHMEM_END stop] rows=69", "COLD_POOL PASS", l1 "frame2_s=3.443 ... alloc_s=1.253", l2 "frame2_s=2.911 ... alloc_s=0.903").
+  - relaxedidle wait (state), relaxed read (off: single read), relaxed decode, armcheck off, boot record, umdclean, pend stall2, CLEAN_END
+    -> no hardware log yet (EXP3135 stopped at the old wait); covered by REAL3135_DRYRUN on EXP3135's real receipts and launch log.
+  - END MODE / rollback + STALL2_RESTORE -> EXP3132 and EXP3135 boot.log (the bench reported "rollback and STALL2_RESTORE PASS").
+  UNPROVEN UNTIL THE FIRST ON-BOOT (named, not hidden): the relaxed receipt wait on an on boot (relaxed_read polls), the decode of a real
+  Wom1PoolRelaxedReceipt (selftest decodes only a synthetic 80-byte receipt), the on armcheck (slabs > 0, fallback share <= 0.20, waste peak
+  <= 0.125), LEASE_ZERO on a relaxed slab, and the on-boot record line. A failure in any of them stops that boot (INVALID / KIT_STOP), it
+  cannot produce a verdict.
+(The KIT-STALL3 text follows, = KIT-STALL3-12260aca3 BEFORE) (2026-12-06; = KIT-STALL2-12260aca3 with two kit-defect fixes and one selftest check, nothing else
+changed; the sealed KIT-STALL2 stays frozen and is never used again; script names and verdict words keep STALL2).
+KIT-STALL3 CHANGE (architect order after EXP3132 "KIT_STOP guest poller not alive across launch 1" after a VALID launch 1; series void):
+  (1) kitlib Gt strips CR with an unbuffered perl filter (crstrip, $| = 1) instead of tr -d '\r', which block-buffered into the
+      poller file (bench repro: 0 bytes after 3 s, 190 bytes / 5 rows only at exit), so the liveness rows could never grow;
+  (2) hm_rows = kitlib rows(): exactly one integer (grep -c prints 0 and exits 1 on no match, so "|| echo 0" printed "0 / 0");
+      no "grep -c ... || echo" form is left in the kit (selftest search);
+  (4) guest-side poller stop (architect, third EXP3132 defect: the guest powershell of the poller survived the kit): the guest
+      loop ends on a stop file (C:\Users\Public\agxkit-hmstop-<N>.txt) and on a deadline (HM_SAMPLES x 7 s), printing HIGHMEM_PID
+      <pid> start=<start time> first and HIGHMEM_END stop|deadline|samples last; hm_end writes the stop file on every exit path
+      (pass, and the EXIT trap for KIT_STOP / FAIL), checks by pid + powershell name + recorded start time (guest clock against
+      guest clock, 6 x 5 s) that the poller is gone, then stops the host half by exact PID; a leftover is a KIT_STOP (pass path)
+      or logged as KIT_STOP + evidence/hm-leftover.txt (trap path). Selftest dry runs: the stub poller ends on the stop file (on)
+      and on its deadline (hmdl), and a planted poller without the stop logic (nostop) must stop the kit.
+  (5) tool pins (architect rule 2026-12-06 for every seal): toolpins.txt pins by sha256 the shared bench tools the kit calls from
+      kitlib's S2 dir (direct: run-tool-long.sh, arm-task.ps1, gm-run.ps1; transitive through the suite runner: toolrun.ps1,
+      arm-toolrun.ps1); stall2-boot.sh runs toolpins.sh in its start stops, before any staging; a missing or changed tool fails
+      the boot. Selftest: the real S2 matches, a changed copy and a missing copy stop, the check sits before staging.
+      Also pinned (architect: every S2 tool the kit calls), hashes taken from command output at the seal: gm-run-notrace.ps1,
+      quiet-gate.sh, kmd-receipts.sh (toolpins.txt); the selftest refuses any $S2/<tool> reference without a pin (the suite exe
+      keeps its own SUITE_SHA pin in stall2-steps.sh).
+  (3) selftest LIVE_PIPE: a REAL local pipe (a writer emitting one CR-terminated row per second through the kit's own Gt into a file)
+      must show rows growing within 3 s; the planted old tr form must fail the same check; the dry-run poller stub writes through
+      crstrip. Other long-lived Gt readers (fingerprint, cpu sampler) are read only after their writer is waited for: unaffected.
+(The KIT-STALL2 text follows, unchanged, = KIT-STALL2-12260aca3 BEFORE) (2026-12-06; boot library from KIT-PRM-ed5bf33f5, stall steps
+from KIT-STALL-48752b73a; architect orders: relaxed-contiguity allocator, paired balanced BOOTS). Candidate 30.0.3060.0 = AGX-RLX-12260aca3-signed (gpu/pool-relaxed
+12260aca36b5b9bc0f71f1ce7cb3867257064cb5 = 3061 source ed5bf33f5 + the relaxed-contiguity slab constructor behind Wom1PoolRelaxed,
+default 0; standing class; NO diagnostic class; SHA256SUMS 0d16b8996c237dcb602678c1c5ecb2cc4abe46913e76f0b2efb027251bf6ded2, 9 entries, DriverVer 30.0.3060.0) staged over STANDING 30.0.3061.0
+(BASE-3061-bench, sheet 18130d1ac6b1cf5b64d0001a4944c545ad70a8ef3e821be420dbd989e8c9f943; valid once STANDING is 3061 after the
+KIT-STD3061 proof). FOUR boots of the same package, order off, on, on, off (two pairs; slots 5 on and 6 off only after
+UNRESOLVED-PENDING-PAIR-3): off = REG_DWORD Wom1PoolRelaxed=0 staged with the candidate (the 2 MiB-contiguous then 32 x 64 KiB chunked
+attempts); on = Wom1PoolRelaxed=1 (2 MiB contiguous, relaxed, then chunked). Each boot rolled back to 3061 with Wom1PoolRelaxed proven
+restored (STALL2_RESTORE PASS). CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable, the device value Wom1PoolRelaxed (read once at pool start, so it can change only across boots), inside one
+package. Constant: the package, the standing profile, every other switch at the package default (cache 64 slabs, release delay 2 s,
+prefill as default, Wom1PoolAllocProbe absent).
+
+HYPOTHESIS (H-RLX, labelled): the first application after boot pays ~2 ms per MiB for slabs from the 32 x 64 KiB chunked attempt
+(EXP2028: 1402 slab calls, 29.2 s at the first app; EXP3112 loading phase: pool allocation 1.0-1.4 s of the 4.5-4.9 s "Creating Scene"
+bar). Building slabs from unconstrained allocations (0.030 ms per MiB, P1 yield 0.973) removes most of that time: frame 2's allocation
+and the load-phase pool time fall, with no change to steady-state frames.
+
+WHY THIS HYPOTHESIS:
+1. P1 (EXP3114 launch 1, arm E1, no contiguity flag): yield16 0.991, yield64 0.973, 0.030 ms/MiB, against chunked ~2.0 ms/MiB.
+2. EXP3112 loading-phase split (shared note loading-phase-budget-2026-12-06): pool alloc 1.0-1.4 s in the scene-creation window.
+3. Source (R, pool_windows.c at ed5bf33f5 = 1cdb603c8 for the pool): AdmissionPoolAllocSlab tries one 2 MiB fast-large-page chunk, then 32 x 64 KiB chunks
+   (MM_ALLOCATE_REQUIRE_CONTIGUOUS_CHUNKS); after the large-page cache empties every slab is chunked (EXP2028: 86 chunked).
+
+PRE-BOOT GATE (each boot): SHA256SUMS pin; agx_diag_absent.py with NO --expect; drift2_cand (SourceCommit, DriverVer); the value of
+Wom1PoolRelaxed before the kit recorded (ABSENT expected); the boot's setting from the registered order (a boot number -> setting
+table in the kit, refused if the order on disk is not off, on, on, off).
+
+COLD-POOL CHECK (each boot, before its first launch; registered, wording corrected before sealing 2026-12-06: held slabs include
+live allocations, 72 at a standing boot's start in EXP3127, so the check reads the CACHE): empty slabs <= 1 and spare limit = the default
+cache 64 (held slabs reported); before that: no slab adopted outside the demand path (no prefill / reserve since boot beyond the boot's own), cache drops of this boot only from
+the idle drop, boot age inside the same gate as the other boots (post-boot settle v2 PASS, then launch 1 within 120 s). A boot failing it
+is INVALID (repeated once in the same slot of the order; a second failure stops the kit).
+
+STEPS (each boot): validity (BASE_SWITCHES; Wom1PoolRelaxed read back = the boot's setting; production-defaults list absent; IRQ
+start gate 769) -> qgate -> settle (GP1 / GP1c) -> suite 119 / 0 (else stop) -> post-boot settle v2 -> cold-pool check -> STALL:
+  launch 1 (GM HD FAST traced, the judged launch: stall_read.py launch -> frame 2 and its allocation, frame 3, load gap) -> launch 2
+  (the same, warm pool; reported, not judged) -> the pool back to idle (the periodic worker stages Wom1PoolRelaxedReceipt) -> the
+  relaxed receipt decoded (agx_pool_relaxed_decode.py: slabs, fallbacks, fallback share, waste now / peak, alloc us, freed) -> the
+  armcheck (stall_read.py armcheck) -> the boot record gate/boot-record.txt ("STALL2_BOOT <slot> <off|on> frame2_s= alloc_s=
+  avail_mb= tdr= | POOL_RELAXED ...") -> clean end. After slot 4 (or 6): stall_read.py stall2 <evidence dirs> -> STALL2_VERDICT.
+ARMCHECK (each boot; else INVALID): on boots: Wom1PoolRelaxedReceipt Slabs > 0 (the relaxed path ran), Fallbacks / (Slabs + Fallbacks)
+  <= 0.2, waste peak <= 1/8 of the held slab frames; off boots: the receipt absent or Slabs == 0. Available memory at launch start
+  >= 3500 MB (validity). The guest poller (stall sampler) alive: its file grew within the last 10 s at every read (poller liveness on
+  the guest file), else INVALID.
+READINGS (registered by the architect 2026-12-06, before any run; launch 1 of each boot; pairs (boot 1 off, boot 2 on) and (boot 3 on,
+  boot 4 off)):
+  KEEP when ALL hold:
+    - frame-2 pool allocation time <= 0.40 s in BOTH on-boots;
+    - frame 2 shorter than its paired off-boot by >= 0.50 s in BOTH pairs. The old ">= 1.0 s" is replaced: allocation is 1.05 s of
+      frame 2 in the control, so 0.50 s is half of what the lever can remove;
+    - the relaxed receipt shows fallback slabs <= 12 % over the whole launch (the registered "yield mean >= 0.90" was
+      REMOVED BY THE ARCHITECT BEFORE SEALING, 2026-12-06: under variant A per-slab yield is constant by construction, 32 of 36 blocks, so the clause
+      is redundant; the non-fallback share and the waste granules per slab are printed, not judged);
+    - an on-boot whose relaxed receipt shows 0 slabs (the lever did not act, e.g. every attempt fell back) is INVALID, never DROP;
+    - no reset / TDR;
+    - available memory at launch start >= 3500 MB in every boot (validity).
+  DROP when the allocation is > 0.80 s in either on-boot, or frame 2 is not shorter by 0.25 s in either pair.
+  Otherwise PARTIAL: allocation, frame 2, yield and fallback share are reported; the architect decides.
+  FLOOR CLAUSE (architect ruling 2026-12-06: the recorded EXP2332-2335 controls are not comparable, so the kit stays four boots): if the
+  kit's OWN two off-boots (boot 1, boot 4) differ by more than 0.25 s in launch-1 frame 2, stall_read.py prints
+  "STALL2_VERDICT UNRESOLVED-PENDING-PAIR-3" instead of a verdict and the bench runs one more pair (boot 5 on, boot 6 off); the six
+  boots are then judged with pairs P1 (1,2), P2 (4,3), P3 (6,5) under the same rules (stall_read.py stall2_judge; fixtures on each
+  side of 0.25 s: 0.249 judged, 0.251 pending).
+  Reported, not judged: GravityMark ready time (loading), frame 3, VA binding time, total launch allocation ms, waste pages, free time off
+  the hot path; POOL counters per boot; launch 2; the per-lease clear cost LEASE_ZERO on vs off (Wom1M2PoolDemand v15 LeaseZeroUs /
+  LeaseZeroCount, and LeaseZeroSkips): a relaxed slab's TVB lease is cleared run by run through up to 16 partial MDLs (sorted grouping;
+  architect 2026-12-06 variant A) instead of one.
+END MODE / ROLLBACK (every boot): candidate removed, STANDING 3061 restaged with BASE_SWITCHES (+ the original value if present);
+  Wom1PoolRelaxed read back and proven equal to its value before the kit (STALL2_RESTORE PASS); a failed proof fails the boot.
+INHERITED STOPS (from KIT-ARW / KIT-STALL), each with why it holds: boot hash / pin / diag / drift2 / ledger gates (host-side); staging
+  read-back (the kit writes the value); validity (none depends on the pool constructor); quiet gate / settle v2 (environment); GP1 / GP1c
+  (no diagnostics value); suite 119 / 0 (correctness, run under each boot's setting); per-run armguard (resets, TDR, BUGCHECK, device
+  removed, GM end state); Defender change (INVALID, repeated once); TH1 temperature stop.
+BACKGROUND PROCESSES: the stall sampler and the guest poller reader are started with their PIDs recorded and stopped by exact PID in the
+  one EXIT trap on every end path; the selftest has a dry stop-path case asserting no kit process remains.
+SELFTEST (registered): host bash 3.2 rule (no case inside a command substitution, no array-reading builtins, no case-changing
+  expansions, no associative arrays, no append-both / pipe-both); stubs use cat > file, never cp, for every fixture they append to, and
+  every dry run reads READ-ONLY fixture copies; a REAL dry run through EVERY command line of the timed section (cold-pool check,
+  armcheck, poller liveness, stall_read.py on real EXP3114 launch logs, the paired reader, the outcome) under /bin/bash; the boot order
+  table refuses any other order; the restore proof; foreign names; import closure.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed restore; an armcheck INVALID twice in one slot.
+PROFILE / PACKAGE / Run: filled at the seal.
+WHAT IS STILL UNKNOWN: (variant A, architect 2026-12-06) blocks are found by SORTING a copy of the page list; the yield 0.973 is
+  measured (EXP3114 arm 12 E1, groups64 249/256); in raw page-list order no ascending block sat at a slot position (GranulesOk 0/256),
+  which is why a relaxed slab's TVB lease is cleared run by run through documented partial MDLs (AdmissionPoolRelaxedBlockPositions +
+  IoBuildPartialMdl per run; LEASE_ZERO report line). Over a whole launch the fallback share is the receipt's (agx_pool_relaxed_decode.py
+  fallback_share = fallbacks / (slabs + fallbacks)). Also unknown: the slack's cost; whether MAP_AT of out-of-order blocks changes the hypervisor's validation time; the free cost at the idle drop (P1:
+  1.2 ms per 2 MiB). The receipt is staged by the pool's periodic worker only (never on the creation path), so it is read after the
+  launch, when the pool is idle.
+
+BENCH ADDENDUM (EXP3150):
+- Kit KIT-PREFILL-ed5bf33f5 SHA256SUMS 0d0fefbb46ff26be5364a255ccb850c64c4813d9dffaf7b2a9aab4d789ab645c (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-PRM-ed5bf33f5-signed, SHA256SUMS 66aef449e4fc63f323f41308282b119fdaf0b4d46c55c2c68e944592222adabd. Run: CAND_DIR=<experiments>/AGX-PRM-ed5bf33f5-signed PREV_SLOTS='1 2 3' stall2-boot.sh 3150 3149 EXP3149-stall2 <body> 4 (chain3150, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3149-stall2 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3150.sh sha256 2da4e87d58f9d47c (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9a76c0d11.
