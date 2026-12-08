@@ -9591,3 +9591,13 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Resume queue: EXP3146 KIT-STD3065-2df72d9f3 (seal 8d2a7469…, released; package copy in .local/queued-packages/EXP3146-std3065/, re-check hashes + chainlint; fix the net gate line if the guest was rebooted) -> KIT-PREFILL -> KIT-NOJMP -> KIT-BERC3.
 - Lines on resume: line 2 full rawar suite for gpu/lvl-gpu 96f5aa8ff, then compile-reuse LICM (gpu/reuse-3065, approved plan); line 1 gpu/start-hold 783b78019 waits for KIT-PREFILL (MSVC compile unproven).
 - Owed to Pavel: a week table of FULL scores from the ledger.
+
+## UPDATE 2026-12-08T16:26Z — 3065 not promoted, PREFILL PARTIAL, lean process
+
+- EXP3146 KIT-STD3065: "STD3065 FAIL LAUNCH_FAIL … launch=[FAIL p1=192/11049.5/10912.3 median=10679.0 d=+357.0 limit=+250 sum_ratio=1.05493 …] scores=[f1=9243 f2=9238 ]". STANDING stays 30.0.3061.0. Cand p1 spans 10081.5 / 10679.0 / 10912.3.
+- Remedy: gpu/reuse-3065 c7cac03a6 (compile reuse for LICM, heap cache; FNV identity under 4 switch sets; corpus compile 1157.4 -> 975.3 ms, C4 297.4 -> 212.1 ms). Package 30.0.3067.0 building; rawar on c7cac03a6 pending.
+- EXP3145 KIT-CHK3064: scene ACQUIRE escape = TvbGrow (0.4729 of 0.475 s); bind builds: leaf.publish 54 %, parent 20 %. Package 3064 RETIRED (registry I/O on the paging DDI path in its bind receipt).
+- EXP3147–3150 KIT-PREFILL (off,on,on,off): "STALL2_VERDICT PARTIAL"; frame2 3.235 / 3.096 / 2.936 / 3.230; alloc 1.075 / 0.321 / 0.111 / 1.041; bind 0.977 / 1.542 / 1.457 / 1.042; scene_escape 0.395 / 0.467 / 0.518 / 0.400. Prefill removes alloc time but bind grows ~0.5 s; TvbGrow unchanged. ACTIVE QUESTION (line 1, offline): why bind_s grows with prefill on. Start-hold (gpu/start-hold) parked.
+- LVL-GPU: gpu/lvl-gpu 96f5aa8ff NEW==KF7; package 30.0.3066.0 AGX-L66-96f5aa8ff-signed (SHA256SUMS 54c63c6d…), base 3061; parameter sheet in line 2 notes.
+- Process (owner approved 2026-12-08): bench state files .local/bench-state/EXP<N>.txt + one-line messages; .local/bench-tools-next/preflight.sh <N>; one active dev line; KIT-ONE (one parameterized kit, design accepted, .local/bench-tools-next/KIT-ONE-design.txt); ETW provider and macOS frame breakdown queued.
+- Bench queue: KIT-NOJMP -> KIT-BERC3 -> 3067 vs 3061 (first KIT-ONE use) -> LVL-3066.
