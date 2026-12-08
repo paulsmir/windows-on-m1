@@ -102856,3 +102856,167 @@ EXP3150 HARDWARE ACTUAL 2026-12-08T16:26Z (KIT-PREFILL-ed5bf33f5 slot 4, Wom1Poo
 - Postchain (evidence/postchain.txt): LEFTCHECK host 0, guest 0, stop files 0; next net gate post-rollback; SSD margin OK; HOSTMEM OK. State file .local/bench-state/EXP3150.txt.
 - Display, USB input, SSH, storage, all CPUs alive (suite and both launches; guest answered the end reads).
 - Verdict: slot 4 PASS; KIT-PREFILL series STALL2_VERDICT PARTIAL (architect decides). STANDING stays 30.0.3061.0, guest on 3061 (staged, binds at the next boot).
+
+EXP3151 HARDWARE BEFORE 2026-12-08T16:55:14Z:
+KIT-NOJMP-c9dad8363 BEFORE (2026-12-06; from KIT-TRAVMUT-c9dad8363 = KIT-HINT3-c9dad8363 with a different arm set, reader and base; architect
+rulings 2026-12-06, registered before any run). One boot. Candidate 30.0.3045.0 = AGX-HINT-c9dad8363-signed (gpu/hint-replace
+c9dad83634e1f59295302400a9b4be6d9f5f279d = 3042 source + the K48 transplant hook, gates and POS knob, all under
+APPLE_AGX_D3D12_SHADER_REPLACE_BUILD; SHA256SUMS ce414e99ea48bfe34e0da5533f2d2b3cee4aa9ff3ddf7e2c8c2208028c414362). It has NO arrival wake
+and is a DIAGNOSTIC-CLASS package (agx_diag_absent --expect k48-replace --expect replace-pos), never promotable, never left installed.
+Staged over STANDING 30.0.3061.0 (BASE-3061-bench, sheet sha256 18130d1ac6b1cf5b64d0001a4944c545ad70a8ef3e821be420dbd989e8c9f943), rolled
+back to it. In-boot contrasts only, so the numbers stay comparable with EXP3113 (same package, same reader method). No port of the hook
+onto ed5bf33f5 for this probe (architect ruling (b)).
+
+THE QUESTION: does the traversal loop pay for blocks whose lanes are all inactive when no jump skips them? If yes, our compiler's missing
+skip-jumps own part of the traversal remainder and a skip-jump pass is a lever.
+
+HYPOTHESIS (H-NOJMP, labelled): the AGX issues a block under an empty execution mask when no jump skips it, at about the price of an
+executed instruction (D: ~0.0031 ms per instruction per frame). Apple's m183 skips such blocks with jmp_exec_none; re-targeting those jumps
+to the next instruction (the blocks are then walked through) makes m183 slower by their issue cost. Competing owner: WAITS_OWN (EXP3113
+WAITL_back 0.0932); the unowned rest of the remainder is about 0.09-0.10 ms.
+
+WHY THIS HYPOTHESIS:
+1. EXP3113 KIT-TRAVMUT (M): "TRAVMUT_FRAME G 0.3189 ms CI [0.3147, 0.3229]"; PAD_back 0.1125 for MT-PAD's 36 inserted instructions ->
+   PAD_COSTS ("any instruction costs in this loop"). D: 0.1125 / 36 = 0.0031 ms per instruction (EXIT_back 0.0236 / 8 = 0.0030 agrees; the
+   reader's own unit is "per else pair 0.0036").
+2. The sec. 78 PAD_COSTS row says our 41 FEWER static instructions per trip should already be a gain; we are still 0.32 ms slower.
+   Instructions ISSUED per trip is the count that matters, and empty-mask blocks raise it without extra static code (H).
+3. Remainder G - CF1_back = 0.1942 ms (M); WAITS_OWN takes about half (per wait 0.0085 x 12 = 0.1017); the rest has no owner.
+
+ATOMIC CONTRACT: none -- separate replace arms against shared off arms; every arm runs the same package and differs from the off arms only in
+  APPLE_AGX_D3D12_SHADER_REPLACE (knob parity, KIT-HINT3).
+
+BLOBS (built by the GPU line, .local/nojmp/blobs, untracked; builder build_nojmp.py in the GPU line's scratchpad):
+  Disassembly (applegpu + agx_rewrite, m183 main a225eb5c, 1060 instructions): the loop 0xc3a..0x1bd2 holds 36 jmp_exec_none (all mask skips:
+  each follows an if_/else_ and is taken iff the exec mask is empty; 15 after the plane tests, 21 in the body) and 1 jmp_exec_any (the
+  back-edge, untouched).
+  INERT FORM: JNEXT -- each listed jmp_exec_none is re-targeted to the next instruction (same 6 bytes, same opcode, offset field = its own
+  length); instruction count, layout, header, stub, preamble and every other byte stay m183's. Deleting the jumps instead would make the
+  blob ~0.05 ms faster (16 x 0.0031) and hide the cost.
+  nojmp16 (JUDGED): the mask skips our traversal main lacks. Mapping on our listing (trav-ours.agxr 81f205ae, traversal 7aa43c6c, same tool):
+    n16 = 16 = 15 strong + 1 from an ambiguous pair (Apple guards block A twice, ours once: 0x13dc IN, 0x13e8 NOT, architect ruling).
+    Sites (m183 main offsets): 0xd8a 0xde8 0xe46 0xfc4 0x1024 0x1084 0x1146 0x11a8 0x120a 0x13dc 0x146e 0x14a2 0x14f0 0x18ec 0x1a88 0x1ada.
+    Identity of our listing: identity by receipts, binary FNV not recorded by the guest (architect ruling) -- the seven compile-receipt
+    fields of EXP3113 off1 / ref/exp3089-fix-receipts.json (instrs 1118, alu 715, gprs 79, threads 1024, spills / fills / scratch 0, code
+    8026, preamble 30) equal 81f205ae's COST line; cross-check 2026-12-06 21:54Z: today's combo2 fixture compile of 7aa43c6c has the same
+    jump sites, kinds and targets as 81f205ae (ROW_BLOCK 0: 0 opcode differences, uniform numbering only). nojmp36 and the consistency
+    rule guard a mislabelled set.
+  nojmp36 (REPORTED upper bound): all 36 in-loop mask skips re-targeted.
+    aF      trav-m183.agxr          f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831  00001ce0 a37fc72b
+    nojmp16 traversal-NOJMP16.agxr  7704b273823a4d7a10a569c5c7b6125e41136ff457705c3aa29a60e36c606d63  00001ce0 636bf1c8
+    nojmp36 traversal-NOJMP36.agxr  2ee737580e4ebc0bb70d11ce0d3144056fe4eaf7330ed8554301beeea1c1aac3  00001ce0 31523884
+    mtpad   traversal-MTPAD.agxr    6e3c21e496d4f9bd8703ec210bddc33adaf62ca27682907fc78f89a794bd49d1  00001e00 abd6ac1b  (EXP3113, reviewer)
+  Checks (selftest NOJMP_BLOBS): header code size = file = loader fingerprint; FNV-1a recomputed; stub + preamble = m183's; the line's
+  second independent checker check_mutation2.py PASS on m183 main vs each: NOJMP16 retargeted 16, NOJMP36 retargeted 36, inserted 0,
+  deleted 0, undeclared_diffs 0 (retargets declared to instruction i+1 through an identity replace of i+1, compared byte-exact).
+
+ARMS (one boot, after the post-boot settle and the perf gate; replace at EVERY traversal launch: no APPLE_AGX_D3D12_SHADER_REPLACE_POS word,
+  setup receipt bit 64 clear)
+  GATE ARMS kgaF | kgnojmp16 | kgnojmp36 (agx_trav_gate.py of 94357b84a, the sign rule at the operand-scale bound; APPLE_AGX_D3D12_K48_GATE
+  at traversal launch nth 603 = in-frame position 2): m183 must reach PASS_FLOAT_OPSCALE or better, else KIT_STOP INSTRUMENT_FAIL; each
+  NOJMP blob must rank at least as high as m183 in this boot (PASS_EXACT 3 > PASS_SORTED 2 > PASS_FLOAT_OPSCALE 1 > else 0), else KIT_STOP
+  HAZARD (a re-targeted jump that was not a pure mask skip changes the output). K48_GATE_ONLY=1 ends the step after the gate arms.
+  TIMING ARMS off1 | aF | nojmp16 | mtpad | nojmp36 | off2 (MT-PAD timed only: the instrument reference).
+ARMCHECK (fail-closed, every timing arm, as KIT-HINT3): setup receipt 0x38 and not bit 64; a blob arm's successful loader receipts are
+  exactly its blob's fingerprint, an off arm has none; compile receipts: off arms = the 3042 reference (ref/exp3089-fix-receipts.json
+  sha256 e4ac828323caf3b01bbea7e1d8bac932d3af48e48f2158024b7d6f60a6a94042), blob arms = off1's; armguard after every arm; a Defender change
+  repeats a timing arm once.
+
+READING (nojmp_read.py = travmut_read.py with the contrasts below; per in-frame position the difference of medians, 95 % bootstrap CI,
+  2000 resamples, seed 45; frame value = sum over classes): G = off - aF (reported); d16 = nojmp16 - aF (JUDGED); d36 = nojmp36 - aF
+  (reported, consistency); PAD_back = mtpad - aF (instrument). INVALID (nothing read): < 500 jobs in a class, an observed overflow,
+  coverage < 99 %, off drift > 0.02 ms in a class, a class CI wider than 0.02 ms, a class not in every arm.
+  Scaling: if PAD_back is not within 0.02 of 0.1125, every d16 threshold scales by s = PAD_back / 0.1125.
+  RULE (architect, registered before any run; lo = the frame CI lower bound):
+    d16 >= 0.08 s AND lower bound > 0.05 s -> DEADBLOCK_COSTS: BUILD the skip-jump lever;
+    d16 <= 0.03 s                          -> DEADBLOCK_FREE: DROP;
+    otherwise: d16 >= 0.05 s AND lower bound > 0.03 s -> BUILD, else DROP. No pooling, no further arm.
+  CONSISTENCY (registered): d36 >= d16 - 0.02 (more removed skips cannot cost less); else NOJMP_INCONSISTENT and nothing is built from this
+  run, whatever d16 says. Also printed, not judged: d16 / 16 and d36 / 36 next to the 0.0031 per-instruction price.
+  Real-input pin (selftest NOJMP_READ_REAL): on the EXP3113 arms (off1 / off2, aF, mtpad; aF standing in for both NOJMP blobs) it gives
+  G 0.3189, PAD_back 0.1125, d16 = d36 = 0, DEADBLOCK_FREE DROP, scale 1.000.
+
+INHERITED STOPS (KIT-TRAVMUT / KIT-HINT3 / KIT-PRM / KIT-STALL3), each walked under this kit's values:
+  - boot hash gates (m1n1 23e826a5, Mu 170a91b4, run_uefi, launch_contract, LCV2 proxy, STANDING.json pair, base package = sheet 18130d1a,
+    pinned.cer, candidate SHA256SUMS ce414e99, DriverVer via drift2_cand): host-side, unchanged by the base switch (the 3061 base dir carries
+    its own sheet);
+  - diag gate with --expect k48-replace --expect replace-pos: holds (3045 is the diagnostic build; the standing 3061 fails it, selftest);
+  - START STOPS (new here, from KIT-PRM / KIT-STALL3): guest C: free >= 5120 MB and the S2 tool pins, both before any staging;
+  - staging read-back of BASE_SWITCHES (the candidate gets the base switches only; no wake value: 3045 has no wake code and 3061's wake is
+    default-on with the kill switch ABSENT, read after the rollback, WAKE_SWITCH_AFTER_ROLLBACK);
+  - validity (production switches, the absent-list, parking, profile, IRQ start gate 769): none depends on the arm set;
+  - quiet gate, settle, post-boot settle v2 (environment), suite e2459 119 / 0 (correctness under the candidate), perf gate 2 % on p1 / p2,
+    DISPLAYED, lever receipts absent: unchanged;
+  - gate arms before timing (HAZARD / INSTRUMENT_FAIL), armcheck, armguard (resets, TDR 4101, BUGCHECK, device removed, GM end state),
+    Defender repeat, COLD_GATE, TH1 temperature stop: unchanged; the leftover check of chain ends (bench) unchanged.
+STOPS AGAINST REAL LOGS (architect rule 2026-12-06 after EXP3134: every stop names the real log that has satisfied it; a stop with none
+  does not ship). Each line: stop -> the real log line that passed it (greps 2026-12-06 22:17-22:19Z, quoted).
+  - boot hash gates, candidate SHA256SUMS ce414e99, drift2_cand, diag --expect k48-replace --expect replace-pos -> EXP3113-travmut boot.log
+    "HASHES_OK m1n1 23e826a5... mu 170a91..." and evidence/gate/cand-diag.txt "DIAG_CHECK PASS" (same candidate, same tool).
+  - BASE sheet 18130d1a + base package hashes -> EXP3132-stall2 boot.log (base BASE-3061-bench, same pin; boot reached staging).
+  - START STOP guest C: free >= 5120 MB -> EXP3126-prm boot.log "CFREE_MB 14365 (needs >= 5120)".
+  - START STOP tool pins (toolpins.sh) -> EXP3135-stall2 boot.log "22:14:22Z TOOLPINS_OK 8 tools pinned and unchanged in <S2>" (KIT-STALL3
+    slot 1) and the bench's selftest of the sealed KIT-STALL3 copy.
+  - previous guest in the rollback state (3061 staged, devnode Problem 28: the state every kit leaves): "BASE_PREV ... bound FAIL device[Error
+    problem 28]" -> "DEVIATION base not bound but 1 AppleAgx package(s) staged: removing them" -> "REMOVAL_prev REMOVE1 rc=0 DEVNODE_REMAINS
+    False ... STAGED_LEFT 0" -> "DEVNODE_stage absent" -> "DEVNODE_stage_RESCAN 28" -> STAGE_cand -> "GUARD_STAGED AGX_GUARD ACCEPT
+    mode=experiment ..." -> EXP3132-stall2 boot.log (this exact path removing a staged 3061) and EXP3113-travmut boot.log (STAGE_cand of the
+    same 3045). The bound-base branch (remove_pkg base) is a path, not a stop; the next guest is in the rollback state.
+  - launch / contract / guards / Wi-Fi gap rule -> EXP3113-travmut boot.log "LAUNCH_WIFI_3113_READY", "CONTRACT_CHECKS PASS", "PROFILE_GAP
+    wifi (wfup did not finish; GPU steps continue)" (the non-fatal Wi-Fi rule exercised).
+  - validity (switch read-back, the absent-list, parking, profile, probe hashes, IRQ start gate 769), qgate, settle (GP1 / GP1c, lever
+    receipts absent), suite e2459 119 / 0, post-boot settle v2, perf gate + DISPLAYED -> EXP3113-travmut run.log ("TOOL_SUITE PASS=119
+    FAIL=0", "BOOTQ_SETTLE PASS", "PERF_GATE gravitymark_hd_perf PASS worst=47.826", "DISPLAYED_VERDICT PASS"; ACTUAL 2026-12-06T03:15Z).
+  - blob staging hashes local / guest, knob parity, absent off file -> EXP3113-travmut run.log "HINT_BLOBS staged (hashes verified local and
+    guest)", "HINT_KNOB_PARITY OK (off / blob differ only in SHADER_REPLACE; no POS word)" (new blob files, same mechanism; their hashes are
+    checked by the selftest against .local/nojmp/blobs).
+  - gate arms: loader fingerprint of the gate arm's blob, m183 >= PASS_FLOAT_OPSCALE, mutation rank >= m183 -> EXP3113-travmut run.log
+    "aF=PASS_FLOAT_OPSCALE mtexit=PASS_FLOAT_OPSCALE mtpad=PASS_FLOAT_OPSCALE mtwaitl=PASS_FLOAT_OPSCALE" (mutated blobs passing the same
+    rank rule; the NOJMP blobs' own gates have no real log yet: that is the experiment, and a HAZARD stop there is the designed outcome).
+  - timing armcheck (setup 0x38 not bit 64; loader receipt = the blob's fingerprint; off arms = the 3042 reference 180/180; blob arms =
+    off1's) and armguard -> EXP3113-travmut run.log: 7 HINT_ARMCHECK lines (e.g. "HINT_ARMCHECK off1 blob=off setup=0000003c receipts=[]")
+    and HINT_ARMGUARD lines (e.g. "HINT_ARMGUARD off1 resets=0 (boot 0) tdr4101=0 (boot 0) bugcheck_lines=0 done=[TIMEOUT CLOSED ...").
+  - reader validity (>= 500 jobs per class, no overflow, coverage >= 99 %, off drift <= 0.02, class CI <= 0.02) -> EXP3113 travmut-read.txt
+    (no TRAVMUT INVALID) and the selftest's NOJMP_READ_REAL on the same logs.
+  - Defender repeat (in-kit defarm), COLD_GATE, TH1 temperature stop -> EXP3113-travmut run.log "HINT_DEFENDER kgaF end sig=<signature
+    version> engine=<engine version> unchanged", "HINT_ARM off1 blob=off launches=22435 defender_end=[sig=... ]" (version strings left out:
+    four-part versions trip the kit's IP-literal check), "COLD_GATE gm3113off1 OK
+    temp_c=50 <= 58 waited_s=1 reads=1" (DEFJUDGE is the bench chain's judge, not a kit stop).
+  - rollback: remove the candidate, restage 3061, guard ACCEPT end -> EXP3132-stall2 boot.log "REMOVAL_cand-end REMOVE1 rc=0
+    DEVNODE_REMAINS False ...", "BASE_RESTAGED 30.0.3061.0 ... (Problem 28; binds at the next boot; candidate removed", "GUARD_END
+    AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3061.0-matches-record".
+  Every stop of this kit has a real log behind it; the NOJMP blobs' own gate verdicts are the experiment's output (HAZARD by design).
+TOOL PINS (architect rule 2026-12-06): toolpins.txt pins every S2 tool the kit calls (run-tool-long.sh, arm-task.ps1, gm-run.ps1,
+  gm-run-notrace.ps1, quiet-gate.sh, kmd-receipts.sh; transitive toolrun.ps1, arm-toolrun.ps1); k48-boot.sh runs toolpins.sh before staging;
+  selftest: real S2 OK, changed / missing copy stop, every $S2/<tool> reference pinned.
+THREE-TRAP SWEEP (KIT-STALL3 lessons): (1) the CR strip of Gt is an unbuffered perl filter (crstrip), real-pipe check LIVE_PIPE with the old
+  tr form planted (must fail); this kit has no live reader of a Gt file (fingerprint and cpu sampler are read after their writer is waited
+  for); (2) no "grep -c ... || echo" form; rows() returns one integer; (3) no long-lived guest poller: the selftest refuses any background
+  Gt other than the waited-for fingerprint / cpu sampler (a new one would need the KIT-STALL3 stop-file path).
+
+POST-BOOT SETTLE v2: as KIT-TRAVMUT (BOOT_HOST_EPOCH host stamps; SETTLE_N 4 / M 16 / CAP 30 min; never a guest time; cap -> KIT_STOP
+  "INVALID environment: post-boot settle not reached").
+CORRECTNESS: TOOL_SUITE e2459 119 / 0 before any GM run; per arm: no reset, TDR 4101, BUGCHECK, device-removed line or WER -> stop; the gate
+  arms before any timing arm.
+EXPECTED: suite 119 / 0; m183 gate PASS_FLOAT_OPSCALE and both NOJMP blobs the same rank or better; every armcheck PASS; G ~0.32 ms;
+  PAD_back ~0.11. No outcome word expected in advance. FAILURE CRITERIA: any correctness or standing gate FAIL, reset / TDR / WER /
+  bugcheck, image corruption, an armcheck or gate-rank FAIL, a start stop.
+RECOVERY: DR2 rollback removes the candidate (diagnostic build, never left installed) and restages STANDING 3061 (binds at the next standing
+  boot), guard ACCEPT on the base record; emergency: BASE-3047-bench + restage3047.sh (the standing recovery record).
+TRACED RUNS: 11 traced GravityMark runs (perf gate p1 p2, three gate arms, six timing arms), +1 per Defender repeat.
+BENCH TIME (EXP3113 measure: gate arms ~3.8 min, timing arms ~3.9 min): launch 2, validity / qgate / settle / suite 5, post-boot settle
+  0-20, perf gate 7, three gate arms ~12, six timing arms ~24, rollback 3: ~53-73 min (inside 75 min with a settle <= ~18 min).
+DISK: 11 GM UMD logs (~0.27 GB each, traced) + three 37 MB gate files, ~3.1 GB peak on the host before the lossless gzip; guest copies
+  deleted after a hash match.
+PROFILE: m1n1 m1n1-idle-l1prod.macho sha256 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40 + Mu MUCPCWIFISMCIRQ01 sha256
+  170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b, launch-contract reference EXP3065. Base BASE-3061-bench.
+Run: CAND_DIR=<experiments>/AGX-HINT-c9dad8363-signed bash k48-boot.sh <N> <prevN> <prevDir> <before>; evidence EXP<N>-nojmp; final lines
+  evidence/gate/nojmp-read.txt "NOJMP_READ <word> <BUILD|DROP|NOTHING_BUILT> | ..." and run.log "HINT_GATES ..."; boot.log BASE_RESTAGED.
+NOT PROVEN: that the hardware issues an empty-mask block at all when no jump skips it (the hypothesis); that a re-targeted jmp_exec_none costs
+  the same as the original (same opcode and length; the taken path differs only when the mask is empty).
+
+BENCH ADDENDUM (EXP3151):
+- Kit KIT-NOJMP-c9dad8363 SHA256SUMS cc990fb9f6e14e094d9359f5174bcaafb45bd02f3d886c738e55e4aa399d5c3d (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-HINT-c9dad8363-signed, SHA256SUMS ce414e99ea48bfe34e0da5533f2d2b3cee4aa9ff3ddf7e2c8c2208028c414362. Run: CAND_DIR=<experiments>/AGX-HINT-c9dad8363-signed k48-boot.sh 3151 3150 EXP3150-stall2 (chain3151, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3150-stall2 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3151.sh sha256 543fb6b63129ec24 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f7f1c0a76.
