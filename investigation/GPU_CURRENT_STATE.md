@@ -9601,3 +9601,11 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - LVL-GPU: gpu/lvl-gpu 96f5aa8ff NEW==KF7; package 30.0.3066.0 AGX-L66-96f5aa8ff-signed (SHA256SUMS 54c63c6d…), base 3061; parameter sheet in line 2 notes.
 - Process (owner approved 2026-12-08): bench state files .local/bench-state/EXP<N>.txt + one-line messages; .local/bench-tools-next/preflight.sh <N>; one active dev line; KIT-ONE (one parameterized kit, design accepted, .local/bench-tools-next/KIT-ONE-design.txt); ETW provider and macOS frame breakdown queued.
 - Bench queue: KIT-NOJMP -> KIT-BERC3 -> 3067 vs 3061 (first KIT-ONE use) -> LVL-3066.
+
+## UPDATE 2026-12-08T19:06:46Z (architect): STANDING = 30.0.3067.0; NOJMP BUILD
+
+- EXP3151 KIT-NOJMP: `NOJMP_READ DEADBLOCK_COSTS BUILD | d16 0.0903 CI [0.0864, 0.0943] | d36 0.7475 | G 0.3182 | PAD_back 0.1110`; perf gate PASS +1.68%. Ruling by the registered rule: BUILD. Line 2 codes the dead-block skip removal off c7cac03a6 (switch APPLE_AGX_DEADBLOCK_SKIP, default = removal).
+- EXP3152 KIT-STD3067-c7cac03a6 (seal 522802fb...): `STD3067 PASS`, `STD_LAUNCH PASS p1=192/11540.3/9986.3 span_limit=10572.0 d=-335.7 sum_ratio=1.10178 limit=1.17`, FULL 9263 / 9246, perf gate PASS +2.96%, end KEEP, readback PASS.
+- STANDING = AppleAgx 30.0.3067.0 (AGX-S67-c7cac03a6-signed, SHA256SUMS 71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b), gpu/reuse-3065 c7cac03a6. 3061 is the previous standing. macOS reference 10096-10117.
+- gpu/prefill-idle 6bd6b1cba: rawar suite PASS (2770 tests, NEW == KF7), CHANGES row edb101429. Next: cherry-pick onto c7cac03a6, suite, build 30.0.3068.0 (one variable vs STANDING).
+- Queue: 3068 prefill-idle kit; NOJMP package; KIT-BERC3 and LVL-3066 were built on base 3061 and need a base decision.
