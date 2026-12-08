@@ -102841,3 +102841,18 @@ BENCH ADDENDUM (EXP3150):
 - Guest: the EXP3149-stall2 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3150.sh sha256 2da4e87d58f9d47c (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9a76c0d11.
+
+EXP3150 HARDWARE ACTUAL 2026-12-08T16:26Z (KIT-PREFILL-ed5bf33f5 slot 4, Wom1PoolPrefill off, on the EXP3149-stall2 post-rollback guest; architect C 15:47:38Z, PREFLIGHT_OK 3150; armed 15:47:50Z, SIGUPD skipped by policy; kit launch 15:54:48Z; boot 15:56:26Z; settle window until 16:09:26Z; chain end "16:25:14Z CHAIN3150_END rc=0"):
+- Boot verdict (gate/boot-verdict.txt): STALL2_BOOT_END 4 off PASS gates=[STALL_STEPS_DONE:ok TOOL_SUITE:ok COLD_POOL:ok ARMCHECK:ok CLEAN_END:ok RECORD:ok] end=ROLLBACK staged=30.0.3061.0 [30.0.3061.0:?] bound_at_next_boot guard=ACCEPT restore=PASS
+- Boot record (gate/boot-record.txt): STALL2_BOOT 4 off frame2_s=3.230 alloc_s=1.041 avail_mb=3770 tdr=0 | POOL_PREFILL version=15 prefill_slabs_pre=0 prefill_slabs_post=0 prefill_delta=0 prefill_us_delta=0 discards_delta=0 held_pre=94 empty_pre=0 dtw_n=1165 dtw_sum_ms=5.413 dtw_mean_ms=0.005 dtw_max_ms_cum=4.552 paging_wait_ms=2045.0
+- STALL_LAUNCH l1 (judged): frame2_s=3.230 alloc_s=1.041 bind_s=1.042 scene_escape_s=0.400. STALL_LAUNCH l2 (reported): frame2_s=2.889 alloc_s=0.893 bind_s=0.967 scene_escape_s=0.429.
+- Reported, not judged: "PREFILL_EXTRA empty_slabs_l1post=1 lease_zero_skips_delta=2024 prefill_slabs_delta=0 (reported, not judged)" (evidence/prefill-extra.txt).
+- SERIES VERDICT (stall_read.py stall2 over EXP3147 / 3148 / 3149 / 3150, evidence/stall2-verdict.txt):
+  STALL2_PAIRS P1 f2 off-on=+0.139s alloc off-on=+0.754s dtw_max on-off=+98.9ms P2 f2 off-on=+0.294s alloc off-on=+0.930s dtw_max on-off=+19.2ms | off-boot floor |f2(b1)-f2(b4)|=0.005s (limit 0.25)
+  STALL2_ON prefill_delta=1200 dtw_mean=0.197ms paging_wait=2053.7ms prefill_delta=1860 dtw_mean=0.057ms paging_wait=2415.5ms (reported)
+  STALL2_VALIDITY PASS
+  STALL2_VERDICT PARTIAL
+  Reading: P1 frame 2 off-on +0.139 s (below the 0.25 s KEEP bar, above the 0.10 s DROP bar), P2 +0.294 s; alloc lower in both pairs; DispatchToWorker max on-off +98.9 / +19.2 ms (below the 100 ms DROP bar). Off-boot floor 0.005 s < 0.25 s, so no pair 3. PARTIAL = the architect decides.
+- Postchain (evidence/postchain.txt): LEFTCHECK host 0, guest 0, stop files 0; next net gate post-rollback; SSD margin OK; HOSTMEM OK. State file .local/bench-state/EXP3150.txt.
+- Display, USB input, SSH, storage, all CPUs alive (suite and both launches; guest answered the end reads).
+- Verdict: slot 4 PASS; KIT-PREFILL series STALL2_VERDICT PARTIAL (architect decides). STANDING stays 30.0.3061.0, guest on 3061 (staged, binds at the next boot).
