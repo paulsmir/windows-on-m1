@@ -103093,3 +103093,67 @@ EXP3152 HARDWARE ACTUAL 2026-12-08T19:10Z (KIT-STD3067-c7cac03a6, candidate AGX-
 - End: "KEEP_READBACK CHECK_INSTALLED bound PASS"; "GUARD_KEEP AGX_GUARD ACCEPT mode=experiment phase=pre source=live package-30.0.3067.0-matches-record". Postchain: LEFTCHECK host 0, guest 0, stop files 0; next net gate bound 3067 (appl0002 OK, drv 30.0.3067.0); GUEST_C_FREE_MB 6940; SSD_MARGIN_MIB=1647; HOSTMEM swap_free_mb=646. State file .local/bench-state/EXP3152.txt.
 - Display, USB input, SSH, storage, all CPUs alive (suite, perf, both FULL runs, end reads answered).
 - Verdict: confirmed, STD3067 PASS, end=KEEP: 30.0.3067.0 stays installed and bound. STANDING remains 30.0.3061.0 until the architect confirms the switch in words.
+
+EXP3153 HARDWARE BEFORE 2026-12-08T20:31:08Z:
+KIT-ONE-v1 BEFORE for the PREFILL-IDLE series (bench draft 2026-12-08, from the architect's rulings of 2026-12-08 and line 1's receipt
+layout gpu-line-prefill-idle-receipt-v1.md; registered before any run). Args: args/exp3068-prefill-idle.args (sha256 in every boot line
+KIT_ONE_ARGS). Candidate 30.0.3068.0 = AGX-S68-91476ec4b-signed (gpu/prefill-idle-67 91476ec4bf6f435b1f5a2b9f1ea7b87e0e8f71dd = STANDING
+3067 c7cac03a6 + 76e994e0c "prefill only while the paging path is idle (Wom1PoolPrefillIdleOnly, default off)" + 91476ec4b "receipt
+Wom1PoolPrefillIdle v1"; standing class, NO diagnostic class; SHA256SUMS sha256 8a6824463168fa033eed83a6c16a4db53d766c54e7e9d9d577e66a717f946af6) staged over STANDING 30.0.3067.0
+(BASE-3067-bench, sheet e99223729990a5d8020b3321b07cc67d6b8b8137e6805cf5295bb9df4d7e4c4d). FOUR boots off, on, on, off (slots 5 on /
+6 off only after UNRESOLVED-PENDING-PAIR-3). off = Wom1PoolPrefill=0 staged, Wom1PoolPrefillIdleOnly proven ABSENT at validity;
+on = Wom1PoolPrefill=1 + Wom1PoolPrefillIdleOnly=1. Every boot rolled back to 3067 with both values proven ABSENT. CS NOT_RUN.
+
+ATOMIC CONTRACT: one variable, the prefill mode of the pool (read once at pool start, so it changes only across boots): off = no
+  prefill; on = the rc88 prefill gated to the idle paging path. Wom1PoolPrefill and Wom1PoolPrefillIdleOnly are ONE setting: IdleOnly
+  has no effect without Wom1PoolPrefill=1 (receipt IdleOnly = 1 only when both were read, layout file), and the ungated prefill
+  (Wom1PoolPrefill=1 alone) is not an arm of this series. Constant: package, profile, every other switch at the 3067 default.
+HYPOTHESIS (H-IDLE, labelled): the ungated prefill (KIT-PREFILL, EXP3147-3150) moved allocation out of frame 2 but competed with the
+  paging path; gating the prefill to the idle paging path keeps the allocation gain and removes the bind and DispatchToWorker cost.
+WHY THIS HYPOTHESIS:
+  1. EXP3147-3150 (KIT-PREFILL, stall2-verdict.txt): "STALL2_PAIRS P1 f2 off-on=+0.139s alloc off-on=+0.754s dtw_max on-off=+98.9ms
+     P2 f2 off-on=+0.294s alloc off-on=+0.930s dtw_max on-off=+19.2ms": allocation fell by 0.75-0.93 s in both pairs, frame 2 by much less.
+  2. The same series replayed with KIT-ONE stall2b (replay-one-20261208.out, report only): "STALL2B_BIND P1 bind on-off=+0.565s P2 bind
+     on-off=+0.415s (limit +0.15)": the binding grew by about what the allocation lost.
+  3. Line 1 (layout file and relay): the prefill starts only after a reserved creation >= 16 MiB and holds at most 64 slabs, so the
+     pool is not full before launch 1; the gated item waits in 20 ms steps while the paging gate blocks it (receipt Waits / WaitUs).
+WINDOWS CONTRACT: the device values are REG_DWORD under the APPL0002 Device Parameters key, staged with the package and read once at
+  pool start (StartDevice); the receipt is REG_BINARY Wom1PoolPrefillIdle in the same key, written by the paging-receipt work item and
+  the periodic pool worker (no I/O on any DDI path). The paging DDIs and their callbacks are unchanged by this package.
+AGX/ASAHI CONTRACT: none changes: the prefill builds the same pool slabs from the same allocator as the demand path; no firmware, UAT,
+  queue or submission behaviour is touched.
+TRANSLATION: Wom1PoolPrefill=1 + Wom1PoolPrefillIdleOnly=1 -> pool->PrefillIdleOnly; the prefill item runs only while the paging path is
+  idle, waiting 20 ms per step otherwise; the receipt counts the waits, the wait time, the longest wait run and the slabs built right
+  after a wait (cumulative since boot; the kit takes l1post - l1pre).
+WHAT IS STILL UNKNOWN: whether idle windows occur early enough in the load for the gated prefill to fill before frame 2 (this series
+  measures it: prefill_delta and the idle receipt across launch 1); whether the bind cost of the ungated prefill came from competition
+  on the paging path (the hypothesis) or from the prefilled slabs themselves (then bind stays high with the gate).
+PRE-BOOT GATE (each boot): args.py check (keys, pins, tested combination); SHA256SUMS pin; agx_diag_absent.py with NO --expect;
+  drift2_cand (SourceCommit 91476ec4b, DriverVer 30.0.3068.0); both device values ABSENT before the kit; base sheet e9922372;
+  the boot table (slot order 1 2 3 4 (5 6)); C: free >= 5120 MB; tool pins.
+ARMCHECK (ARMCHECK=prefill_idle, architect ruling 2026-12-08; each boot; else the boot stops):
+  on:  receipt idle_only=1 AND prefill=1 AND delta waits > 0 AND delta slabs_built_after_wait > 0 (l1post - l1pre) AND the sealed
+       prefill armcheck (prefill_delta > 0 across launch 1);
+  off: receipt idle_only=0 AND prefill=0 AND waits=0 AND prefill_slabs_post == 0.
+  A missing receipt or a wrong size / version stops the decoder (exit 2) and the boot.
+REGISTERED RULE (stall2b, architect 2026-12-08, fixed before the run): stall2 PLUS the bind term, nothing dropped.
+  KEEP when ALL, in BOTH pairs: frame 2 off-on >= 0.25 s; alloc off-on > 0; DispatchToWorker max on-off <= 20 ms; bind on-off <= +0.15 s;
+    plus validity (available memory >= 3500 MB, no reset / TDR, the order).
+  DROP when frame 2 off-on < 0.10 s in either pair or DispatchToWorker max on-off > 100 ms in either pair.
+  Otherwise PARTIAL, the verdict line names every failed KEEP term.
+  FLOOR CLAUSE (as stall2): the kit's own off-boots more than 0.25 s apart in launch-1 frame 2 -> STALL2B_VERDICT UNRESOLVED-PENDING-PAIR-3,
+    boots 5 on / 6 off, pairs P1 (1,2) P2 (4,3) P3 (6,5).
+  Reported, not judged: PREFILL_EXTRA (empty slabs at l1post, lease-zero skips, prefill slabs delta), the idle receipt per boot, launch 2.
+INHERITED STOPS: every stop of KIT-PREFILL's boot / steps / end (kept byte for byte except the args-driven pins; KIT-ONE replay
+  REPLAY_ONE_OK 32 on EXP3147-3150), plus the KIT-ONE ones: an args value not assigned in a slot must read ABSENT at validity; the
+  restore proof covers every VAR_NAMES value.
+BACKGROUND PROCESSES: as KIT-PREFILL (guest poller with stop file and deadline, host watchers by exact PID).
+SELFTEST: KIT-ONE selftest (SELFTEST_PASS 19:42:49Z-19:45:52Z on the unsealed source; re-run at the seal with the decoder copy and
+  IDLE_CASES) plus the per-experiment args-check.sh on this file (full mode: base = current STANDING).
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed restore; an armcheck failure; a decoder exit 2.
+
+BENCH ADDENDUM (EXP3153):
+- Kit KIT-ONE-v1 SHA256SUMS 18835be604acaa25620f36f1d04cf54384e5a6be232f9bcb0af3454dd63e6f1a (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S68-91476ec4b-signed, SHA256SUMS 8a6824463168fa033eed83a6c16a4db53d766c54e7e9d9d577e66a717f946af6. Run: CAND_DIR=<experiments>/AGX-S68-91476ec4b-signed ARGS=/Volumes/pwdev/public_windows/.local/queued-packages/EXP3153-kitone/EXP3153.args PREV_SLOTS='' stall2-boot.sh 3153 3152 EXP3152-std <body> 1 (chain3153, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3152-std guest after its KEEP end (STANDING 3067 bound; the kit removes it for the candidate). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3067.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3153.sh sha256 c5655ddc9cfc87dd (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b7e5b577d.
