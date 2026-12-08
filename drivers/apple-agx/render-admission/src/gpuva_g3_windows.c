@@ -2639,21 +2639,33 @@ static UINT AdmissionG3TvbEnsureLeaf(ADMISSION_G3_PROCESS *p,
  * 16 KiB pages writable. All or nothing for the block; a failed unmap of a
  * partial block leaves its granules held and the process poisoned. */
 static UINT AdmissionG3TvbMapBlock(ADMISSION_G3_PROCESS *p,
-    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT block) {
+    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT block, ADMISSION_G3_TVB_COST *cost) {
   ADMISSION_POOL_PRIVATE *leases;
   ULONGLONG ipa[APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK]={0};
   UINT leaf=0u, pte=0u, g, i, reason;
+#if ADMISSION_G3_PHASE_V2
+  LONGLONG tc0=0, tc1=0;   /* v2 receipt: lease vs broker time of this block */
+#endif
+  UNREFERENCED_PARAMETER(cost);
   if (!AppleAgxG3TvbBlockSlot(block,&leaf,&pte) || !p->TvbLeases)
     return APPLE_AGX_G3_TVB_FAIL_MAP;
   reason=AdmissionG3TvbEnsureLeaf(p,view,leaf);
   if (reason) return reason;
   leases=&p->TvbLeases[(block-APPLE_AGX_G3_TVB_FLOOR_BLOCKS)*
                        APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK];
+#if ADMISSION_G3_PHASE_V2
+  tc0=KeQueryPerformanceCounter(NULL).QuadPart;
+#endif
   for (g=0u;g<APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK;++g)
     if (!AdmissionMemoryPoolTvbTake(p->State->Adapter,&leases[g],&ipa[g])) {
       while (g) (void)AdmissionMemoryPoolTvbGive(p->State->Adapter,&leases[--g]);
       return APPLE_AGX_G3_TVB_FAIL_LEASE;
     }
+#if ADMISSION_G3_PHASE_V2
+  tc1=KeQueryPerformanceCounter(NULL).QuadPart;
+  if (cost) cost->LeaseTicks+=(ULONGLONG)(tc1-tc0);
+  tc0=tc1;
+#endif
   for (i=0u;i<APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;++i)
     if (!AppleAgxGpuvaG3GraphUpdateLeafBacking(&p->Graph,p->TvbLeafIpa[leaf],
             pte+i,ipa[i/4u]+(ULONGLONG)(i%4u)*0x4000ULL,TRUE,
@@ -2669,6 +2681,9 @@ static UINT AdmissionG3TvbMapBlock(ADMISSION_G3_PROCESS *p,
     }
   p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_MAPPED_PAGES]+=
       APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+#if ADMISSION_G3_PHASE_V2
+  if (cost) { cost->BrokerTicks+=(ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart-tc0); ++cost->Blocks; }
+#endif
   return APPLE_AGX_G3_TVB_FAIL_NONE;
 }
 
@@ -2676,7 +2691,7 @@ static UINT AdmissionG3TvbMapBlock(ADMISSION_G3_PROCESS *p,
  * every block mapped before a refusal stays; the render is admitted with the
  * blocks backed (>= its capped minimum, which the caller still enforces). */
 static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
-    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT size_blocks) {
+    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT size_blocks, ADMISSION_G3_TVB_COST *cost) {
   APPLE_AGX_G3_PRIVATE_MANAGER *m=&p->PrivateManager;
   ULONGLONG now=AdmissionG3TvbNowMs();
   UINT target, step=0u, before, reason=APPLE_AGX_G3_TVB_FAIL_NONE, offset=0u;
@@ -2701,7 +2716,7 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
       if (!p->TvbLeases) reason=APPLE_AGX_G3_TVB_FAIL_LIST;
     }
     while (!reason && m->Blocks<step) {
-      reason=AdmissionG3TvbMapBlock(p,view,m->Blocks);
+      reason=AdmissionG3TvbMapBlock(p,view,m->Blocks,cost);
       if (!reason) { ++m->Blocks; ++p->Tvb.LeaseBlocks; }
     }
     if (!reason && m->Blocks<target) {
@@ -2841,6 +2856,10 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   ULONG ph_tableRetries=0u, ph_heapEvict=0u, ph_prepEvict=0u;
   BOOLEAN ph_hit=FALSE, ph_write=FALSE;
   ADMISSION_G3_PRIVATE_PHASE_RECEIPT ph_out={0};
+  ADMISSION_G3_TVB_COST ph_tvb={0};   /* v2: this ACQUIRE's TvbGrow internals (stays zero unless ADMISSION_G3_PHASE_V2) */
+#if ADMISSION_G3_PHASE_V2
+  ADMISSION_G3_PRIVATE_PHASE_TAIL ph_tail={0};
+#endif
 #define PH_START() (ph_a=(ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart)
 #define PH_STOP(k) (ph_us[(k)]+=(ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart-ph_a)
 #define PRIVATE_CAPTURE(b,t,o) do { \
@@ -2950,7 +2969,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
    * ensure_blocks before the scene). A cached hit that waited and still
    * found the process busy holds the step off instead of waiting again. */
   if (!p->Graph.JobInFlight) {
-    PH_START();AdmissionG3TvbGrow(p,&view,AppleAgxG4TvbBlocksForSize(q.Width,q.Height));PH_STOP(1);
+    PH_START();AdmissionG3TvbGrow(p,&view,AppleAgxG4TvbBlocksForSize(q.Width,q.Height),&ph_tvb);PH_STOP(1);
     if (p->Poisoned || p->Graph.Uncertain)
       {status=STATUS_DEVICE_HARDWARE_ERROR;PRIVATE_CAPTURE(14u,2u,NULL);goto Done;}
   } else if (growWaited)
@@ -3087,13 +3106,31 @@ Done:
         ULONGLONG u=ph_us[k]*1000000ULL/ph_hz;
         x.Us[k]=u>0xffffffffULL ? 0xffffffffUL : (ULONG)u;
       }
+#if ADMISSION_G3_PHASE_V2
+      { /* v2: one process per receipt -- a new process restarts it */
+        ULONG pidNow=HandleToULong(PsGetCurrentProcessId());
+        if (state->PrivatePhaseTail.CurrentPid!=pidNow) {
+          ULONG resets=state->PrivatePhaseTail.Resets+1u;
+          RtlZeroMemory(r,sizeof(*r));
+          RtlZeroMemory(&state->PrivatePhaseTail,sizeof(state->PrivatePhaseTail));
+          state->PrivatePhaseTail.CurrentPid=pidNow;state->PrivatePhaseTail.Resets=resets;
+        }
+      }
+#endif
       x.QpcEntry=ph_t0;x.QpcExit=ph_now;x.Seq=++r->SlowCount;
       x.Pid=HandleToULong(PsGetCurrentProcessId());
       x.Shape=q.Width|(q.Height<<16);x.Result=(ULONG)status;x.Hit=ph_hit ? 1u : 0u;x.WaitIters=wait_ms;
       x.TableRetries=ph_tableRetries;x.HeapEvictions=ph_heapEvict;x.PrepareEvictions=ph_prepEvict;
       x.GrowWaited=growWaited ? 1u : 0u;
       r->Version=1u;r->Bytes=sizeof(*r);
-      if (x.Us[8]>r->Slowest.Us[8]) {r->Slowest=x;ph_write=TRUE;}
+      if (x.Us[8]>r->Slowest.Us[8]) {
+        r->Slowest=x;ph_write=TRUE;
+#if ADMISSION_G3_PHASE_V2
+        state->PrivatePhaseTail.TvbBlocks=ph_tvb.Blocks;
+        state->PrivatePhaseTail.TvbLeaseUs=ph_tvb.LeaseTicks*1000000ULL/ph_hz;
+        state->PrivatePhaseTail.TvbBrokerUs=ph_tvb.BrokerTicks*1000000ULL/ph_hz;
+#endif
+      }
       if (x.Seq<=4u) {
         ULONG ua, ub;
         for (k=1u;k<8u;++k) if (x.Us[k]>x.Us[a]) a=k;
@@ -3105,13 +3142,28 @@ Done:
         ph_write=TRUE;
       }
       r->SumUs[0]+=x.Us[8];r->SumUs[1]+=x.Us[0];r->SumUs[2]+=x.Us[1];r->SumUs[3]+=x.Us[3];r->SumUs[4]+=x.Us[6];
-      if (ph_write) ph_out=*r;
+      if (ph_write) {
+        ph_out=*r;
+#if ADMISSION_G3_PHASE_V2
+        ph_tail=state->PrivatePhaseTail;
+#endif
+      }
     }
   }
   snapshot=AdmissionG3SnapshotProcesses(state,receipt);
   RtlCopyMemory(pressure,state->PrivatePressure,sizeof(pressure));
   ExReleaseFastMutex(&state->Lock);
+#if ADMISSION_G3_PHASE_V2
+  if (ph_write) {
+    UCHAR ph_buf[sizeof(ph_out)+sizeof(ph_tail)];
+    ph_out.Version=2u;ph_out.Bytes=(ULONG)sizeof(ph_buf);
+    RtlCopyMemory(ph_buf,&ph_out,sizeof(ph_out));
+    RtlCopyMemory(ph_buf+sizeof(ph_out),&ph_tail,sizeof(ph_tail));
+    AdmissionRecordG3PrivatePhase(adapter,ph_buf,sizeof(ph_buf));
+  }
+#else
   if (ph_write) AdmissionRecordG3PrivatePhase(adapter,&ph_out,sizeof(ph_out));
+#endif
   if (pressure[1]!=pressureBefore) AdmissionRecordG3PrivatePressure(adapter,pressure,sizeof(pressure));
   if (captured) AdmissionRecordG3PrivateFailure(adapter);
   if (snapshot) AdmissionRecordG3PrivateProcesses(adapter,receipt,sizeof(receipt));

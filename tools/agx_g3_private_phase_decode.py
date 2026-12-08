@@ -15,6 +15,8 @@ import sys
 
 PHASES = ("wait", "tvb_grow", "trim", "tables", "scene_obj", "heap_grow", "prepare", "map_extents")
 SIZE = 216
+SIZE_V2 = 256   # v2 (ADMISSION_G3_PHASE_V2 builds): one process per receipt + a 40-byte TvbGrow tail
+TAIL = struct.Struct("<2I4Q")
 REC = struct.Struct("<QQ5I9I5II")
 FIRST = struct.Struct("<4I")
 
@@ -27,11 +29,11 @@ def from_receipts(text):
 
 
 def decode(b):
-    if len(b) != SIZE:
-        raise ValueError(f"Wom1G3PrivatePhase size {len(b)} != {SIZE}")
+    if len(b) not in (SIZE, SIZE_V2):
+        raise ValueError(f"Wom1G3PrivatePhase size {len(b)} not {SIZE} / {SIZE_V2}")
     version, nbytes, slow, _ = struct.unpack_from("<4I", b, 0)
-    if version != 1 or nbytes != SIZE:
-        raise ValueError(f"Wom1G3PrivatePhase version {version} bytes {nbytes} (want 1 / {SIZE})")
+    if (version, nbytes) not in ((1, SIZE), (2, SIZE_V2)) or nbytes != len(b):
+        raise ValueError(f"Wom1G3PrivatePhase version {version} bytes {nbytes} (want 1 / {SIZE} or 2 / {SIZE_V2})")
     r = REC.unpack_from(b, 16)
     rec = {"qpc_entry": r[0], "qpc_exit": r[1], "seq": r[2], "pid": r[3], "w": r[4] & 0xFFFF, "h": r[4] >> 16, "result": r[5],
            "hit": r[6], "us": dict(zip(PHASES + ("total",), r[7:16])),
@@ -44,7 +46,11 @@ def decode(b):
             first.append({"seq": s, "w": shape & 0xFFFF, "h": shape >> 16, "total_us": tot,
                           "top": [(PHASES[hi >> 12], (hi & 0xFFF) * 64), (PHASES[lo >> 12], (lo & 0xFFF) * 64)]})
     sums = dict(zip(("total", "wait", "tvb_grow", "tables", "prepare"), struct.unpack_from("<5Q", b, 176)))
-    return {"slow_count": slow, "slowest": rec, "first": first, "sums": sums}
+    tail = None
+    if version == 2:
+        t = TAIL.unpack_from(b, SIZE)
+        tail = {"current_pid": t[0], "resets": t[1], "tvb_blocks": t[2], "tvb_lease_us": t[3], "tvb_broker_us": t[4]}
+    return {"version": version, "slow_count": slow, "slowest": rec, "first": first, "sums": sums, "tail": tail}
 
 
 def sum_rule(rec):
@@ -91,6 +97,12 @@ def main(argv):
         print(f"PRIVATE_PHASE_FIRST seq={f['seq']} {f['w']}x{f['h']} total_us={f['total_us']} top=[{f['top'][0][0]}~{f['top'][0][1]} "
               f"{f['top'][1][0]}~{f['top'][1][1]}]")
     print("PRIVATE_PHASE_SUMS " + " ".join(f"{k}={v}" for k, v in d["sums"].items()))
+    if d["tail"] is not None:
+        t = d["tail"]
+        rest = r["us"]["tvb_grow"] - t["tvb_lease_us"] - t["tvb_broker_us"]
+        print(f"PRIVATE_PHASE_V2 pid={t['current_pid']} process_resets={t['resets']} tvb_blocks={t['tvb_blocks']} "
+              f"tvb_lease_us={t['tvb_lease_us']} tvb_broker_us={t['tvb_broker_us']} tvb_other_us={rest}"
+              + (f" lease_us_per_block={t['tvb_lease_us'] / t['tvb_blocks']:.1f}" if t["tvb_blocks"] else ""))
     print(f"PHASE_SUM {'PASS' if ok else 'FAIL'} attributed={att} unattributed={un} total={r['us']['total']} (rule: <= 5 %)")
     if len(argv) >= 3 and argv[1] == "--umd-row":
         m, pid, qpc, us = match_umd(r, argv[2])

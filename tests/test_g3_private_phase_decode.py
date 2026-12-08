@@ -56,6 +56,21 @@ class T(unittest.TestCase):
         self.assertFalse(D.match_umd(r, row.replace("pid=7892", "pid=1"), HZ)[0])
         self.assertFalse(D.match_umd(r, row.replace("qpc=28340072000", "qpc=28341000000"), HZ)[0])
 
+    def test_v2_tail_per_process(self):
+        """v2: the 216-byte v1 layout + a 40-byte tail (one process per receipt, TvbGrow internals of the slowest ACQUIRE)."""
+        v1 = build(SPLIT, 383835, version=2, size=256)
+        b = v1 + struct.pack("<2I4Q", 7892, 3, 1024, 420000, 50000, 0)
+        self.assertEqual(len(b), 256)
+        d = D.decode(b)
+        self.assertEqual(d["version"], 2)
+        self.assertEqual(d["tail"], {"current_pid": 7892, "resets": 3, "tvb_blocks": 1024, "tvb_lease_us": 420000,
+                                     "tvb_broker_us": 50000})
+        self.assertEqual(d["slowest"]["us"]["tvb_grow"], 301000)
+        with self.assertRaises(ValueError):
+            D.decode(v1 + b"\0" * 32)                   # v2 header with a short tail
+        with self.assertRaises(ValueError):
+            D.decode(build(SPLIT, 383835) + b"\0" * 40)  # v1 header with 256 bytes
+
     def test_refusals(self):
         with self.assertRaises(ValueError):
             D.decode(build(SPLIT, 383835)[:-8])

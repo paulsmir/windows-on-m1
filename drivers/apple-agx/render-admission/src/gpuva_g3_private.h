@@ -90,6 +90,20 @@ typedef struct _ADMISSION_G3_PRIVATE_PHASE_RECEIPT {
   ULONGLONG SumUs[5]; /* total wait tvb_grow tables prepare */
 } ADMISSION_G3_PRIVATE_PHASE_RECEIPT;
 C_ASSERT(sizeof(ADMISSION_G3_PRIVATE_PHASE_RECEIPT) == 216);
+/* Wom1G3PrivatePhase v2 (measurement class, compiled out of standing: build with ADMISSION_G3_PHASE_V2=1): the receipt describes
+ * ONE process -- a slow ACQUIRE from a new OS process restarts Slowest / First / sums -- and appends the TvbGrow internals of the
+ * slowest ACQUIRE (blocks mapped, slab-lease time, broker time). v2 = the 216-byte v1 layout + this 40-byte tail, Version 2. */
+#ifndef ADMISSION_G3_PHASE_V2
+#define ADMISSION_G3_PHASE_V2 0
+#endif
+typedef struct _ADMISSION_G3_TVB_COST {
+  ULONGLONG Blocks, LeaseTicks, BrokerTicks;  /* QPC ticks, filled only when ADMISSION_G3_PHASE_V2 */
+} ADMISSION_G3_TVB_COST;
+typedef struct _ADMISSION_G3_PRIVATE_PHASE_TAIL {
+  ULONG CurrentPid, Resets;                   /* the process the receipt describes; process switches */
+  ULONGLONG TvbBlocks, TvbLeaseUs, TvbBrokerUs, Reserved;   /* of the slowest ACQUIRE's TvbGrow */
+} ADMISSION_G3_PRIVATE_PHASE_TAIL;
+C_ASSERT(sizeof(ADMISSION_G3_PRIVATE_PHASE_TAIL) == 40);
 /* 3064 receipt-only: UpdatePageTable build split (Wom1G3BindPhase v1).
  * Tick[] accumulate QPC ticks under the state Lock (Tick[0], Tick[4] and
  * AgeTick[] by InterlockedAdd64 after the unlock); the writer converts to
@@ -174,6 +188,9 @@ typedef struct _ADMISSION_G3_STATE {
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* 3064 receipt-only, under Lock. */
   ADMISSION_G3_PRIVATE_PHASE_RECEIPT PrivatePhase;
+#if ADMISSION_G3_PHASE_V2
+  ADMISSION_G3_PRIVATE_PHASE_TAIL PrivatePhaseTail;
+#endif
   ADMISSION_G3_BIND_PHASE_STATE BindPhase;
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;
