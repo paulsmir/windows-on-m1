@@ -1436,6 +1436,8 @@ static void
 agx_win32_pack_cache_save(struct agx_win32_pack_cache *c, unsigned target, unsigned offset,
                           const struct util_dynarray *binary, unsigned start, const struct agx_shader_info *info)
 {
+   if (!c)
+      return; /* no cache (allocation failed) */
    free(c->code);
    c->bytes = binary->size - start;
    c->code = malloc(c->bytes ? c->bytes : 1);
@@ -1451,6 +1453,8 @@ agx_win32_pack_cache_save(struct agx_win32_pack_cache *c, unsigned target, unsig
 static struct agx_win32_pack_cache *
 agx_win32_pack_cache_find(struct agx_win32_pack_cache *cache, unsigned target)
 {
+   if (!cache)
+      return NULL;
    for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i) {
       if (cache[i].code && cache[i].target == target)
          return &cache[i];
@@ -1462,6 +1466,8 @@ agx_win32_pack_cache_find(struct agx_win32_pack_cache *cache, unsigned target)
 static struct agx_win32_pack_cache *
 agx_win32_pack_cache_slot(struct agx_win32_pack_cache *cache, unsigned target)
 {
+   if (!cache)
+      return NULL;
    struct agx_win32_pack_cache *hit = agx_win32_pack_cache_find(cache, target);
    if (hit)
       return hit;
@@ -1531,24 +1537,30 @@ agx_win32_chosen_verify(nir_shader *nir, nir_function_impl *impl, struct agx_sha
 static unsigned
 agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
                                 struct util_dynarray *binary, struct agx_shader_info *out,
-                                struct agx_win32_pack_cache cache[AGX_WIN32_PACK_CACHE_SLOTS]);
+                                struct agx_win32_pack_cache *cache);
 
 static unsigned
 agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
                            struct util_dynarray *binary, struct agx_shader_info *out)
 {
-   struct agx_win32_pack_cache cache[AGX_WIN32_PACK_CACHE_SLOTS];
-   memset(cache, 0, sizeof(cache));
+   /* on the heap: each slot holds a whole agx_shader_info, and six of them on
+    * the stack pushed this frame past the 16 KiB STACK_FRAMES gate on ARM64
+    * (32896 B, 3067 build 2026-12-08); NULL = no cache, every target compiles
+    * fresh (the same bytes, only slower) */
+   struct agx_win32_pack_cache *cache = calloc(AGX_WIN32_PACK_CACHE_SLOTS, sizeof(*cache));
    const unsigned offset = agx_win32_compile_function_body(nir, impl, key, binary, out, cache);
-   for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i)
-      free(cache[i].code);
+   if (cache) {
+      for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i)
+         free(cache[i].code);
+      free(cache);
+   }
    return offset;
 }
 
 static unsigned
 agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
                                 struct util_dynarray *binary, struct agx_shader_info *out,
-                                struct agx_win32_pack_cache cache[AGX_WIN32_PACK_CACHE_SLOTS])
+                                struct agx_win32_pack_cache *cache)
 {
    const unsigned first = agx_win32_latency_first_target();
    if (!first || impl->function->is_preamble)

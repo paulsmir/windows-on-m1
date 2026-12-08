@@ -94,6 +94,18 @@ class CompileReuse(unittest.TestCase):
 
     C4 = '806ee7b1bdb1944a-s5-r0.bin'
 
+    def test_cache_is_not_on_the_stack(self):
+        """The 3067 build (2026-12-08) failed STACK_FRAMES on ARM64 (32896 B > 16384): six cache slots of whole
+        agx_shader_info lived in agx_win32_compile_function's frame. The cache must come from the heap, and no function
+        may hold it (or any array of it) as a local."""
+        text = (ROOT / 'drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py').read_text()
+        self.assertNotRegex(text, r'struct agx_win32_pack_cache\s+\w+\s*\[')
+        self.assertIn('calloc(AGX_WIN32_PACK_CACHE_SLOTS, sizeof(*cache))', text)
+        for helper in ('agx_win32_pack_cache_find(', 'agx_win32_pack_cache_slot('):
+            body = text[text.index(helper + 'struct agx_win32_pack_cache *cache'):]
+            self.assertIn('if (!cache)', body[:body.index('\n}\n')])
+
+
     def c4(self):
         jobs = [args for args in self.jobs if Path(args[0]).name == self.C4]
         self.assertEqual(len(jobs), 1, 'C4 capture missing from the corpus views')
