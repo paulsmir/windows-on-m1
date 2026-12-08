@@ -1118,6 +1118,9 @@ typedef struct _ADMISSION_CONTEXT {
   KSPIN_LOCK PagingLock;
   PIO_WORKITEM PagingWorkItem;
   KEVENT PagingIdle;
+  /* PREFILL-IDLE: KeQueryInterruptTime at the last BuildPagingBuffer entry
+   * and exit (AdmissionDdiBuildPagingBuffer); read by the pool prefill. */
+  volatile LONG64 PagingLastBuildTime;
   /* R161: records encoded by BuildPagingBuffer but not yet handed to
    * SubmitCommand; their memory effects are still pending. */
   volatile LONG PagingRecordsUnsubmitted;

@@ -241,8 +241,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiBuildPagingBuffer(
   {
     /* EXP1052 receipt-only: in-memory per-operation build time. */
     LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart;
+    /* PREFILL-IDLE: stamp entry and exit (no I/O, no lock), so a build in
+     * flight or one within the quiet time keeps the prefill off. */
+    if (context != NULL)
+      InterlockedExchange64(&context->PagingLastBuildTime, (LONG64)KeQueryInterruptTime());
     AdmissionPagingCensusRecord(context, Args);
     status = AdmissionBuildPagingBuffer(Adapter, Args);
+    if (context != NULL)
+      InterlockedExchange64(&context->PagingLastBuildTime, (LONG64)KeQueryInterruptTime());
     if (context != NULL && operation < ADMISSION_PAGING_PROFILE_OPS) {
       AdmissionPagingProfileAdd(context->PagingProfile.Build[operation],
           KeQueryPerformanceCounter(NULL).QuadPart - start);
