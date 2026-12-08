@@ -43,11 +43,11 @@ class SharedForward(unittest.TestCase):
         if not cls.binary:
             raise unittest.SkipTest('host Mesa / dxil-spirv trees not available')
 
-    def run_fixture(self, setting, args):
+    def run_fixture(self, setting, args, deadblock=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
-        # pins pre-DEADBLOCK compiles: DEADBLOCK (EXP3151) is default on and adds jmp_exec_none only; its kill switch
-        # here, tests/test_deadblock_skip.py tests the default
-        env['APPLE_AGX_DEADBLOCK_SKIP'] = '0'
+        # DEADBLOCK (EXP3151, default on): None = the shipped default, '0' = its kill switch (the pre-DEADBLOCK pins)
+        if deadblock is not None:
+            env['APPLE_AGX_DEADBLOCK_SKIP'] = deadblock
         if setting is not None:
             env['APPLE_AGX_SHARED_FORWARD'] = setting
         run = subprocess.run([str(self.binary), *args], env=env, capture_output=True, text=True, timeout=300)
@@ -83,18 +83,26 @@ class SharedForward(unittest.TestCase):
 
     @unittest.skipUnless(CAPTURE.exists(), 'GravityMark traversal capture not on this host')
     def test_real_traversal_forwards_lane0_rereads_without_occupancy_change(self):
-        def stats(setting):
+        def stats(setting, deadblock):
             out = self.run_fixture(setting, [str(CAPTURE), '--production', '--root-views=7f,3', '--soft-fault-loads',
-                                             '--print-selected'])
+                                             '--print-selected'], deadblock)
             main = out.split('SELECTED MAIN BEGIN\n')[1].split('SELECTED MAIN END')[0]
             ops = re.findall(r'^[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]+[ \t]+(\S+)', main, re.M)
             cost = next(l for l in out.splitlines() if l.startswith('COST '))
             field = lambda k: int(re.search(rf'\b{k} (\d+)', cost).group(1))
-            return ops.count('lload'), ops.count('lstore'), field('instrs'), field('gprs'), field('threads')
-        off, on = stats('0'), stats('1')
-        # unset = the 3017 guest receipt (EXP3048: 1118 instructions, 79 halfregs, 1024 threads)
-        self.assertEqual(off, (70, 79, 1118, 79, 1024))
-        self.assertEqual(on, (59, 79, 1107, 79, 1024), 'lane-0 re-reads of 0xc/0x14/0x18/0x1c must be forwarded')
+            return (ops.count('lload'), ops.count('lstore'), field('instrs') - ops.count('jmp_none'), field('gprs'),
+                    field('threads')), ops.count('jmp_none')
+        (off, off_j), (on, on_j) = stats('0', '0'), stats('1', '0')
+        # pre-DEADBLOCK (DEADBLOCK_SKIP=0) = the 3017 guest receipt (EXP3048: 1118 instructions with its 29 skip jumps,
+        # 79 halfregs, 1024 threads); instructions are counted here without the jumps: 1118 - 29 = 1089
+        self.assertEqual((off_j, on_j), (29, 29))
+        self.assertEqual(off, (70, 79, 1089, 79, 1024))
+        self.assertEqual(on, (59, 79, 1078, 79, 1024), 'lane-0 re-reads of 0xc/0x14/0x18/0x1c must be forwarded')
+        # the shipped form (DEADBLOCK on): the same forwarding, registers and occupancy; DEADBLOCK only adds skip
+        # jumps (the instructions without them are unchanged)
+        (doff, _), (don, _) = stats('0', None), stats('1', None)
+        self.assertEqual(doff, off)
+        self.assertEqual(don, on, 'DEADBLOCK must not change I1 forwarding, registers or occupancy')
 
 
 if __name__ == '__main__':

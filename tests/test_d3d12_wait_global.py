@@ -40,11 +40,12 @@ class WaitGlobal(unittest.TestCase):
         if not cls.binary:
             raise unittest.SkipTest('host Mesa / dxil-spirv trees not available')
 
-    def compile(self, kernel, setting):
-        env = {k: v for k, v in os.environ.items() if k != 'APPLE_AGX_WAIT_GLOBAL'}
-        # pins pre-DEADBLOCK compiles: DEADBLOCK (EXP3151) is default on and adds jmp_exec_none only; its kill switch
-        # here, tests/test_deadblock_skip.py tests the default
-        env['APPLE_AGX_DEADBLOCK_SKIP'] = '0'
+    def compile(self, kernel, setting, deadblock='0'):
+        env = {k: v for k, v in os.environ.items() if k not in ('APPLE_AGX_WAIT_GLOBAL', 'APPLE_AGX_DEADBLOCK_SKIP')}
+        # DEADBLOCK (EXP3151, default on) prices jmp_exec_none after agx_insert_waits, so waits count toward a block's
+        # skip cost: the pre-DEADBLOCK form is compiled with its kill switch ('0'), the shipped form with None (unset)
+        if deadblock is not None:
+            env['APPLE_AGX_DEADBLOCK_SKIP'] = deadblock
         if setting is not None:
             env['APPLE_AGX_WAIT_GLOBAL'] = setting
         run = subprocess.run([str(self.binary), str(CAPTURE / f'{kernel}-s5-r0.bin'), '--print-selected'],
@@ -67,6 +68,22 @@ class WaitGlobal(unittest.TestCase):
             self.assertLess(new.count('wait'), old.count('wait'), kernel)
             # only waits are removed: every other instruction is kept
             self.assertEqual([o for o in new if o != 'wait'], [o for o in old if o != 'wait'], kernel)
+
+    def test_global_state_removes_block_end_drains_in_the_shipped_form(self):
+        """The same invariant with DEADBLOCK on (the package default): W1 removes waits and keeps every other
+        instruction. Only skip jumps may differ, and only by one inserted with the drains and not without them: the
+        drains are part of a block's skip cost (agx_opt_jmp_none runs after agx_insert_waits), so a block whose cost
+        reaches 4 only with them loses its jump under W1. Every such jump must sit right after an if / else."""
+        for kernel in KERNELS:
+            _, old = self.compile(kernel, None, deadblock=None)
+            _, new = self.compile(kernel, '1', deadblock=None)
+            self.assertLess(new.count('wait'), old.count('wait'), kernel)
+            keep = lambda ops: [o for o in ops if o not in ('wait', 'jmp_none')]
+            self.assertEqual(keep(new), keep(old), kernel)
+            self.assertLessEqual(new.count('jmp_none'), old.count('jmp_none'), kernel)
+            for ops in (old, new):
+                self.assertTrue(all(k and ops[k - 1] in ('if', 'else', 'while') for k, o in enumerate(ops)
+                                    if o == 'jmp_none'), kernel)
 
 
 if __name__ == '__main__':

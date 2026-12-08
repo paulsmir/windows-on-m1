@@ -34,11 +34,11 @@ class SplitMemChains(unittest.TestCase):
         if not cls.binary:
             raise unittest.SkipTest('host Mesa / dxil-spirv trees not available')
 
-    def run_fixture(self, setting, args):
+    def run_fixture(self, setting, args, deadblock=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
-        # pins pre-DEADBLOCK compiles: DEADBLOCK (EXP3151) is default on and adds jmp_exec_none only; its kill switch
-        # here, tests/test_deadblock_skip.py tests the default
-        env['APPLE_AGX_DEADBLOCK_SKIP'] = '0'
+        # DEADBLOCK (EXP3151, default on): None = the shipped default, '0' = its kill switch (the pre-DEADBLOCK pins)
+        if deadblock is not None:
+            env['APPLE_AGX_DEADBLOCK_SKIP'] = deadblock
         if setting is not None:
             env['APPLE_AGX_SPLIT_MEM_CHAINS'] = setting
         run = subprocess.run([str(self.binary), *args, '--print-selected'], env=env, capture_output=True, text=True,
@@ -88,22 +88,26 @@ class SplitMemChains(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(self.mem_ops(value, 0), off)
 
-    def real(self, setting, h, rv):
+    def real(self, setting, h, rv, deadblock='0'):
         out = self.run_fixture(setting, [str(CAPS / f'{h}-s5-r0.bin'), '--production', f'--root-views={rv}',
-                                         '--soft-fault-loads'])
+                                         '--soft-fault-loads'], deadblock)
         main = out.split('SELECTED MAIN BEGIN\n')[1].split('SELECTED MAIN END')[0]
         ops = re.findall(r'^[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]+[ \t]+(\S+)', main, re.M)
         cost = next(l for l in out.splitlines() if l.startswith('COST '))
         g = lambda k: int(re.search(rf'\b{k} (\d+)', cost).group(1))
-        return len(ops), ops.count('wait'), g('gprs'), g('threads')
+        return len(ops) - ops.count('jmp_none'), ops.count('wait'), g('gprs'), g('threads')
 
     @unittest.skipUnless((CAPS / '97ae4b027aa43c6c-s5-r0.bin').exists(), 'GravityMark captures not on this host')
     def test_real_traversal_gains_and_k48_k49_do_not_change(self):
-        self.assertEqual(self.real('0', '97ae4b027aa43c6c', '7f,3'), (1118, 54, 79, 1024))
-        self.assertEqual(self.real('1', '97ae4b027aa43c6c', '7f,3'), (1114, 50, 79, 1024))
-        for h in ('a8260e4297efffb3', '6cf11e8ab1db88bf'):
-            with self.subTest(kernel=h):
-                self.assertEqual(self.real('1', h, '1f,3'), self.real('0', h, '1f,3'))
+        # pre-DEADBLOCK (DEADBLOCK_SKIP=0): 1118 / 1114 instructions with their 29 skip jumps; counted here without
+        # the jumps (1089 / 1085), so the same pins hold in the shipped form, where DEADBLOCK only adds jumps
+        for deadblock in ('0', None):
+            with self.subTest(deadblock=deadblock):
+                self.assertEqual(self.real('0', '97ae4b027aa43c6c', '7f,3', deadblock), (1089, 54, 79, 1024))
+                self.assertEqual(self.real('1', '97ae4b027aa43c6c', '7f,3', deadblock), (1085, 50, 79, 1024))
+                for h in ('a8260e4297efffb3', '6cf11e8ab1db88bf'):
+                    with self.subTest(kernel=h):
+                        self.assertEqual(self.real('1', h, '1f,3', deadblock), self.real('0', h, '1f,3', deadblock))
 
 
 if __name__ == '__main__':
