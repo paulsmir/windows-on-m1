@@ -42,6 +42,9 @@ class WaitGlobal(unittest.TestCase):
 
     def compile(self, kernel, setting):
         env = {k: v for k, v in os.environ.items() if k != 'APPLE_AGX_WAIT_GLOBAL'}
+        # pins pre-DEADBLOCK compiles: DEADBLOCK (EXP3151) is default on and adds jmp_exec_none only; its kill switch
+        # here, tests/test_deadblock_skip.py tests the default
+        env['APPLE_AGX_DEADBLOCK_SKIP'] = '0'
         if setting is not None:
             env['APPLE_AGX_WAIT_GLOBAL'] = setting
         run = subprocess.run([str(self.binary), str(CAPTURE / f'{kernel}-s5-r0.bin'), '--print-selected'],

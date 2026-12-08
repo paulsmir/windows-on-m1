@@ -36,6 +36,9 @@ class SplitMemChains(unittest.TestCase):
 
     def run_fixture(self, setting, args):
         env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
+        # pins pre-DEADBLOCK compiles: DEADBLOCK (EXP3151) is default on and adds jmp_exec_none only; its kill switch
+        # here, tests/test_deadblock_skip.py tests the default
+        env['APPLE_AGX_DEADBLOCK_SKIP'] = '0'
         if setting is not None:
             env['APPLE_AGX_SPLIT_MEM_CHAINS'] = setting
         run = subprocess.run([str(self.binary), *args, '--print-selected'], env=env, capture_output=True, text=True,
