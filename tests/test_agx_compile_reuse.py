@@ -13,6 +13,13 @@ by the driver build):
   compiles it again and aborts with AGX_WIN32_REUSE_MISMATCH otherwise);
 - the check fails when it should: AGX_WIN32_REUSE_PLANT=1 flips one cached
   byte, and every run that reuses must abort with the mismatch.
+- LAYER-LICM (default on since 3065) re-compiled the chosen variant, its
+  packed form and, through RC122, the kept layer's packed form (C4
+  806ee7b1bdb1944a: 13 compiles, 5 repeating a target on 2df72d9f3 + the
+  C-ROW reuse). Its plain side now comes from the chosen compile and its
+  packed compiles from the cache; the test build checks each against a fresh
+  compile, and AGX_WIN32_REUSE_PLANT=loop (a kept loop count off by one) must
+  abort.
 """
 import json
 import os
@@ -84,6 +91,33 @@ class CompileReuse(unittest.TestCase):
                     self.assertEqual(dups, 0, f'{compiles} compiles, {dups} repeat a target')
                     reuses += used
         self.assertGreater(reuses, 0, 'no kernel took the reuse path')
+
+    C4 = '806ee7b1bdb1944a-s5-r0.bin'
+
+    def c4(self):
+        jobs = [args for args in self.jobs if Path(args[0]).name == self.C4]
+        self.assertEqual(len(jobs), 1, 'C4 capture missing from the corpus views')
+        return jobs[0]
+
+    def counts(self, r):
+        return [tuple(map(int, m)) for m in COUNTS.findall(r.stderr)]
+
+    def test_licm_kernel_reuses_instead_of_recompiling(self):
+        on = self.run_fixture(self.c4())
+        self.assertEqual(on.returncode, 0, on.stderr[-2000:])
+        off = self.run_fixture(self.c4(), APPLE_AGX_LAYER_LICM='0')
+        self.assertEqual(off.returncode, 0, off.stderr[-2000:])
+        on_counts, off_counts = self.counts(on), self.counts(off)
+        self.assertTrue(on_counts and off_counts)
+        self.assertEqual(sum(c[1] for c in on_counts), 0, on_counts)
+        # the LICM path reuses (plain side, its packed form, RC122) beyond what C-ROW alone reuses
+        self.assertGreaterEqual(sum(c[2] for c in on_counts), sum(c[2] for c in off_counts) + 3,
+                                (on_counts, off_counts))
+
+    def test_planted_loop_mismatch_aborts(self):
+        planted = self.run_fixture(self.c4(), AGX_WIN32_REUSE_PLANT='loop')
+        self.assertNotEqual(planted.returncode, 0)
+        self.assertIn('AGX_WIN32_REUSE_MISMATCH chosen', planted.stderr)
 
     def test_planted_mismatch_aborts(self):
         reusing = 0

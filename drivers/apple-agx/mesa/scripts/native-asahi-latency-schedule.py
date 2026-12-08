@@ -1420,9 +1420,14 @@ agx_win32_pack_keeps(const struct agx_shader_info *packed, const struct agx_shad
  * Each packed result is kept here by its full target word and given back
  * when RC122 asks for the same target (same nir, key, *out on entry and start
  * offset within one agx_win32_compile_function call, so the same compile);
- * any other target compiles fresh. */
+ * any other target compiles fresh. LAYER-LICM's packed plain and layer
+ * compiles go through the same cache (at most C-ROW plain / row, O1, and two
+ * layer forms: 5 targets per function; a full cache overwrites its last slot,
+ * which can only cost a fresh compile, never a stale result). */
+#define AGX_WIN32_PACK_CACHE_SLOTS 6u
 struct agx_win32_pack_cache {
    unsigned target, offset, bytes;
+   unsigned loop; /* agx_win32_fn_loop_instrs after this compile (LAYER-LICM reads it) */
    void *code; /* NULL: empty */
    struct agx_shader_info info;
 };
@@ -1440,6 +1445,31 @@ agx_win32_pack_cache_save(struct agx_win32_pack_cache *c, unsigned target, unsig
    c->target = target;
    c->offset = offset;
    c->info = *info;
+   c->loop = agx_win32_fn_loop_instrs; /* every save directly follows its compile */
+}
+
+static struct agx_win32_pack_cache *
+agx_win32_pack_cache_find(struct agx_win32_pack_cache *cache, unsigned target)
+{
+   for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i) {
+      if (cache[i].code && cache[i].target == target)
+         return &cache[i];
+   }
+   return NULL;
+}
+
+/* the slot already holding this target, else the first empty one, else the last */
+static struct agx_win32_pack_cache *
+agx_win32_pack_cache_slot(struct agx_win32_pack_cache *cache, unsigned target)
+{
+   struct agx_win32_pack_cache *hit = agx_win32_pack_cache_find(cache, target);
+   if (hit)
+      return hit;
+   for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i) {
+      if (!cache[i].code)
+         return &cache[i];
+   }
+   return &cache[AGX_WIN32_PACK_CACHE_SLOTS - 1u];
 }
 
 #ifdef AGX_WIN32_COMPILE_TEST
@@ -1466,34 +1496,59 @@ agx_win32_pack_cache_verify(struct agx_win32_pack_cache *c, nir_shader *nir, nir
        out->preamble_scratch_size != i->preamble_scratch_size || out->nr_gprs != i->nr_gprs ||
        out->nr_preamble_gprs != i->nr_preamble_gprs || out->binary_size != i->binary_size ||
        out->main_size != i->main_size || out->main_offset != i->main_offset ||
-       out->preamble_offset != i->preamble_offset || out->has_preamble != i->has_preamble) {
+       out->preamble_offset != i->preamble_offset || out->has_preamble != i->has_preamble ||
+       agx_win32_fn_loop_instrs != c->loop) {
       fprintf(stderr, "AGX_WIN32_REUSE_MISMATCH target %#x\\n", c->target);
       abort();
    }
+}
+
+/* Test build: LAYER-LICM's plain side taken from `chosen` must equal a fresh
+ * compile of chosen_target (statistics and loop count); AGX_WIN32_REUSE_PLANT=loop
+ * moves the kept count by one first, so the check itself is proven to fail. */
+static void
+agx_win32_chosen_verify(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
+                        struct util_dynarray *binary, struct agx_shader_info *out,
+                        const struct agx_shader_info *before, unsigned start, unsigned target,
+                        const struct agx_shader_info *chosen, unsigned loop)
+{
+   const char *plant = getenv("AGX_WIN32_REUSE_PLANT");
+   if (plant && !strcmp(plant, "loop"))
+      ++loop;
+   binary->size = start;
+   *out = *before;
+   ++agx_win32_compile_quiet;
+   agx_compile_function_nir(nir, impl, key, binary, out, target, NULL);
+   --agx_win32_compile_quiet;
+   if (memcmp(&out->stats, &chosen->stats, sizeof(chosen->stats)) || agx_win32_fn_loop_instrs != loop) {
+      fprintf(stderr, "AGX_WIN32_REUSE_MISMATCH chosen %#x\\n", target);
+      abort();
+   }
+   ++agx_win32_compile_reuses;
 }
 #endif
 
 static unsigned
 agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
                                 struct util_dynarray *binary, struct agx_shader_info *out,
-                                struct agx_win32_pack_cache cache[2]);
+                                struct agx_win32_pack_cache cache[AGX_WIN32_PACK_CACHE_SLOTS]);
 
 static unsigned
 agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
                            struct util_dynarray *binary, struct agx_shader_info *out)
 {
-   struct agx_win32_pack_cache cache[2];
+   struct agx_win32_pack_cache cache[AGX_WIN32_PACK_CACHE_SLOTS];
    memset(cache, 0, sizeof(cache));
    const unsigned offset = agx_win32_compile_function_body(nir, impl, key, binary, out, cache);
-   free(cache[0].code);
-   free(cache[1].code);
+   for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i)
+      free(cache[i].code);
    return offset;
 }
 
 static unsigned
 agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
                                 struct util_dynarray *binary, struct agx_shader_info *out,
-                                struct agx_win32_pack_cache cache[2])
+                                struct agx_win32_pack_cache cache[AGX_WIN32_PACK_CACHE_SLOTS])
 {
    const unsigned first = agx_win32_latency_first_target();
    if (!first || impl->function->is_preamble)
@@ -1504,6 +1559,8 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
    unsigned offset = agx_compile_function_nir(nir, impl, key, binary, out, 0, NULL);
    struct agx_shader_info pinned = *out;
    unsigned chosen_waits = agx_win32_fn_waits; /* C-ORDER: raw waits of the kept compile */
+   /* compile reuse: the kept compile's loop count, so LAYER-LICM's plain side needs no recompile */
+   unsigned chosen_loop = agx_win32_fn_loop_instrs;
    /* LAYER-LICM: counted at emit time from the NIR, the same in every variant */
    const unsigned layer_candidates = agx_win32_fn_layer_candidates;
    unsigned bytes = binary->size - start;
@@ -1535,6 +1592,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             offset = webbed;
             base_target = web;
             chosen_waits = agx_win32_fn_waits;
+            chosen_loop = agx_win32_fn_loop_instrs;
          }
       }
    }
@@ -1569,6 +1627,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             chosen_target = target;
             chosen = *out;
             chosen_waits = agx_win32_fn_waits;
+            chosen_loop = agx_win32_fn_loop_instrs;
             chosen_row_candidates = row_probe ? agx_win32_fn_row_candidates : ~0u;
             offset = variant;
             bytes = binary->size - start;
@@ -1616,6 +1675,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
       unsigned blocks = 0;
       const unsigned ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
       const unsigned order_waits = agx_win32_fn_waits;
+      const unsigned order_loop = agx_win32_fn_loop_instrs; /* before the pack comparison overwrites it */
       const unsigned order_bytes = binary->size - start;
       const bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
       /* promoted C-ROW alone: no instruction growth at all (not the 1/32 of
@@ -1641,14 +1701,16 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             *out = before;
             const unsigned plain_packed =
                agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &pb);
-            agx_win32_pack_cache_save(&cache[0], chosen_target | AGX_WIN32_RA_PACK, plain_packed, binary, start, out);
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, chosen_target | AGX_WIN32_RA_PACK),
+                                      chosen_target | AGX_WIN32_RA_PACK, plain_packed, binary, start, out);
             if (agx_win32_pack_keeps(out, &chosen))
                plain_final = out->stats;
             binary->size = start;
             *out = before;
             const unsigned row_packed =
                agx_compile_function_nir(nir, impl, key, binary, out, order_target | AGX_WIN32_RA_PACK, &pb);
-            agx_win32_pack_cache_save(&cache[1], order_target | AGX_WIN32_RA_PACK, row_packed, binary, start, out);
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, order_target | AGX_WIN32_RA_PACK),
+                                      order_target | AGX_WIN32_RA_PACK, row_packed, binary, start, out);
             if (agx_win32_pack_keeps(out, &row))
                row_final = out->stats;
             keep = row_final.threads >= plain_final.threads && row_final.spills <= plain_final.spills &&
@@ -1679,6 +1741,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             chosen_target = order_target;
             chosen = *out;
             chosen_waits = order_waits;
+            chosen_loop = order_loop;
             offset = ordered;
          } else {
             r[1] = 0;
@@ -1701,6 +1764,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
           (groups_mode == 2 || out->stats.instrs <= chosen.stats.instrs + chosen.stats.instrs / 16)) {
          chosen_target |= AGX_WIN32_RA_GROUPS;
          chosen = *out;
+         chosen_loop = agx_win32_fn_loop_instrs;
          offset = grouped;
          bytes = binary->size - start;
          void *kept = realloc(code, bytes ? bytes : 1);
@@ -1736,18 +1800,38 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
       const unsigned layer_target = chosen_target | (form ? AGX_WIN32_LAYER_LOOP : AGX_WIN32_LAYER_HOIST);
       const bool pack = agx_win32_ra_pack_enabled();
       unsigned lb = 0;
-      binary->size = start;
-      *out = before;
-      agx_compile_function_nir(nir, impl, key, binary, out, chosen_target, &lb);
-      struct agx2_stats plain_final = out->stats;
-      unsigned plain_loop = agx_win32_fn_loop_instrs;
+      /* compile reuse: the plain side is the chosen compile itself (same
+       * target, nir, key, before and start), and its packed form comes from
+       * the cache when C-ROW or the previous form already compiled it */
+#ifdef AGX_WIN32_COMPILE_TEST
+      agx_win32_chosen_verify(nir, impl, key, binary, out, &before, start, chosen_target, &chosen, chosen_loop);
+#endif
+      struct agx2_stats plain_final = chosen.stats;
+      unsigned plain_loop = chosen_loop;
       if (pack) {
-         binary->size = start;
-         *out = before;
-         agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &lb);
-         if (agx_win32_pack_keeps(out, &chosen)) {
-            plain_final = out->stats;
-            plain_loop = agx_win32_fn_loop_instrs;
+         const unsigned plain_pack = chosen_target | AGX_WIN32_RA_PACK;
+         struct agx_win32_pack_cache *hit = agx_win32_pack_cache_find(cache, plain_pack);
+         const struct agx_shader_info *packed_info;
+         unsigned packed_loop;
+         if (hit) {
+#ifdef AGX_WIN32_COMPILE_TEST
+            ++agx_win32_compile_reuses;
+            agx_win32_pack_cache_verify(hit, nir, impl, key, binary, out, &before, start);
+#endif
+            packed_info = &hit->info;
+            packed_loop = hit->loop;
+         } else {
+            binary->size = start;
+            *out = before;
+            const unsigned plain_packed = agx_compile_function_nir(nir, impl, key, binary, out, plain_pack, &lb);
+            packed_info = out;
+            packed_loop = agx_win32_fn_loop_instrs;
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, plain_pack), plain_pack, plain_packed, binary,
+                                      start, out);
+         }
+         if (agx_win32_pack_keeps(packed_info, &chosen)) {
+            plain_final = packed_info->stats;
+            plain_loop = packed_loop;
          }
       }
       binary->size = start;
@@ -1756,6 +1840,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
       const struct agx_shader_info layer = *out;
       const unsigned layer_waits = agx_win32_fn_waits;
       unsigned layer_loop = agx_win32_fn_loop_instrs;
+      const unsigned layer_loop_raw = layer_loop; /* the unpacked layer compile's own count */
       const unsigned layer_bytes = binary->size - start;
       void *layer_code = malloc(layer_bytes ? layer_bytes : 1);
       if (layer_code) {
@@ -1764,7 +1849,10 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
          if (pack) {
             binary->size = start;
             *out = before;
-            agx_compile_function_nir(nir, impl, key, binary, out, layer_target | AGX_WIN32_RA_PACK, &lb);
+            const unsigned layer_packed =
+               agx_compile_function_nir(nir, impl, key, binary, out, layer_target | AGX_WIN32_RA_PACK, &lb);
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, layer_target | AGX_WIN32_RA_PACK),
+                                      layer_target | AGX_WIN32_RA_PACK, layer_packed, binary, start, out);
             if (agx_win32_pack_keeps(out, &layer)) {
                layer_final = out->stats;
                layer_loop = agx_win32_fn_loop_instrs;
@@ -1781,6 +1869,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             chosen_target = layer_target;
             chosen = layer;
             chosen_waits = layer_waits;
+            chosen_loop = layer_loop_raw;
             offset = layer_offset;
             layer_kept = 1;
          } else {
@@ -1792,11 +1881,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
    /* RC122: the same variant with packed narrow allocations */
    if (agx_win32_ra_pack_enabled()) {
       const unsigned pack_target = chosen_target | AGX_WIN32_RA_PACK;
-      struct agx_win32_pack_cache *hit = NULL;
-      for (unsigned i = 0; i < 2; ++i) {
-         if (cache[i].code && cache[i].target == pack_target)
-            hit = &cache[i];
-      }
+      struct agx_win32_pack_cache *hit = agx_win32_pack_cache_find(cache, pack_target);
       if (hit) {
          /* the packed compile of this target is already done: its verdict
           * and, when kept, its bytes and statistics */
