@@ -103029,3 +103029,58 @@ EXP3151 HARDWARE ACTUAL 2026-12-08T18:05Z (KIT-NOJMP-c9dad8363, candidate AGX-HI
 - End: "17:59:23Z BASE_RESTAGED 30.0.3061.0 (staged on Problem 28; binds at the next boot of the standing profile; candidate removed)". Postchain: LEFTCHECK host 0, guest 0, stop files 0; next net gate post-rollback; GUEST_C_FREE_MB 7840; SSD_MARGIN_MIB=1646; HOSTMEM swap_free_mb=598. State file .local/bench-state/EXP3151.txt.
 - Display, USB input, SSH, storage, all CPUs alive (suite, all launches, end reads answered).
 - Verdict: confirmed, NOJMP_READ DEADBLOCK_COSTS BUILD (removing the dead-block skips is worth building; the architect rules on the next step). STANDING stays 30.0.3061.0; guest on 3061 (staged, binds at the next boot).
+
+EXP3152 HARDWARE BEFORE 2026-12-08T18:26:08Z:
+KIT-STD3067-c7cac03a6 BEFORE (2026-12-08; scripts from KIT-STD3065-2df72d9f3; per-boot steps from KIT-PR5-2df72d9f3, sealed copy
+(that kit's SHA256SUMS sha256 bf9b5b2b3ccbed6b0c8e175701cf9014dcfabe50b31185a4aeef9c66e01b5740) with ONE line changed, the cand
+version case 30.0.3065.0 -> 30.0.3067.0; architect order 2026-12-08 after EXP3146 STD3065 FAIL LAUNCH_FAIL): STANDING PROOF BOOT of
+30.0.3067.0, ONE boot.
+Candidate 30.0.3067.0 = AGX-S67-c7cac03a6-signed (c7cac03a655212b7e3c0ffd17337e013c2a01d2f; SHA256SUMS sha256
+71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b, 9 entries, shasum -c bad=0; DriverVer 30.0.3067.0; agx_diag_absent PASS)
+staged over STANDING 30.0.3061.0 (BASE-3061-bench, sheet 18130d1a..., source ed5bf33f5680b0b49b13bb29d240072d450a1269) on the standing
+pair (m1n1 23e826a5 + Mu 170a91b4). CS NOT_RUN.
+
+ATOMIC CONTRACT: none -- one package swap (3061 -> 3067). 3067 over 3065 changes exactly native-asahi-latency-schedule.py (compile reuse:
+the pack cache on the heap), tests/test_agx_compile_reuse.py and tools/agx_shader_cost.py; no KMD file, ONE-LAUNCH untouched.
+
+HYPOTHESIS (H-STD3067, labelled): 3067 passes every standing gate in a standing boot and its cold first launch (p1) is no launch
+regression against 3061 under the fixed rule below.
+WHY THIS HYPOTHESIS:
+1. EXP3146 (3065, same steps): every gate PASS, FULL 9243 / 9238; it failed ONLY the launch rule (p1 span 10912.3).
+2. 3067 adds compile reuse on the LICM path, the source of 3065's launch cost (line 2's analysis after EXP3146).
+3. Receipts and gates are as 3065 (RCPT_LICM cand, OLAUNCH on): compile reuse changes no shader binary.
+
+LAUNCH RULE (architect 2026-12-08; std_launch.py on this boot's run.log, the p1 line only, p2 reported; no priors):
+  span: this boot's p1 span <= 10572.0 ms (10322.0 = the mean of the KIT-PR5 3061 p1 spans EXP3141 10389.1 / EXP3144 10254.8, + 250);
+  sum:  this boot's p1 sum / 10474.2 <= 1.17 (10474.2 = the mean of the 3061 p1 sums 10752.2 / 10196.2).
+  Exactly one p1 LAUNCH_POINT line, n > 0; anything else is FAIL. Boundaries inclusive (10572.0 PASS, 10572.1 FAIL).
+  A run that passes every other gate and fails only this rule is "STD3067 FAIL LAUNCH_FAIL ...".
+
+END RULE: PASS -> KEEP: 3067 stays bound; read back against the candidate sheet (version 30.0.3067.0) + guard ACCEPT on the candidate
+record; a read-back / guard failure turns FAIL. Any FAIL -> restage 3061 from BASE-3061-bench: end=RESTAGED_3061; a failed restage ->
+end=RESTAGE_FAILED (fail-closed). Guest unreachable at the end -> FAIL end=NONE. STANDING.json changes only on the architect's word.
+
+PRE-BOOT GATE / START STOPS / STEPS / TOOL PINS / INHERITED STOPS / BACKGROUND PROCESSES: as KIT-STD3065 (BEFORE-STD3065 text), with the
+candidate pins above (SHA256SUMS pin, TOOLPIN bench-tools/SHA256SUMS 6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521,
+agx_diag_absent with NO --expect, drift2_cand c7cac03a6 / 30.0.3067.0, base sheet, ledger ACTUAL guard, clean launcher index;
+C: free >= 5120 MB, both wake switches and both promoted words ABSENT; PR5 cand steps with FULL x2: RCPT_LICM role=cand with witness sha256
+8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659, OLAUNCH chk on, LAUNCH_POINT, ARW_RECEIPT_ABSENT).
+REPORTED, NOT JUDGED: FULL f1 / f2 scores (references 9243 / 9238 EXP3146, 9167 / 9143 EXP3130), p2 launch numbers, GM fps_frames.
+REAL-LOG TABLE: END MODE gates + scores on EXP3146-std run.log (every gate line real); launch rule: EXP3146 FAIL (10912.3), EXP3142 PASS
+(10081.5), EXP3141 PASS (10389.1), EXP3143 FAIL (10679.0); base log EXP3141-pr5 in a cand END MODE FAIL; the rest as KIT-STD3065.
+THREE-TRAP SWEEP: as KIT-STD3065 (steps print every word promo-end.sh requires; cat / sed fixture copies; TOOLPIN + foreign names).
+SELFTEST (selftest/run-selftest.sh): as KIT-STD3065 plus the 3067 source pins (3 files over 3065, no KMD), the one-line steps difference
+against the sealed PR5 copy, std_launch.py constants and no priors, promo_cases.sh 17 cases.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed read-back or restage; perf gate FAIL; launch rule FAIL; a FULL run
+not VALID or without a Score line; keep read-back / guard failure.
+RECOVERY: a FAIL restages 3061 in the kit; RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3061 (BASE-3061-bench),
+3047 (BASE-3047-bench) as the older recovery.
+WHAT IS STILL UNKNOWN: whether compile reuse brings the 3065-path p1 span under 10572.0 in a cold standing boot (one measurement).
+PROFILE / PACKAGE / Run: standing pair m1n1-idle-l1prod.macho 23e826a5... + Mu MUCPCWIFISMCIRQ01 170a91b4...; AGX-S67-c7cac03a6-signed.
+Run: CAND_DIR=<experiments>/AGX-S67-c7cac03a6-signed bash promo-boot.sh <N> <prevN> <prevDir> <before-file>. Evidence EXP<N>-std.
+
+BENCH ADDENDUM (EXP3152):
+- Kit KIT-STD3067-c7cac03a6 SHA256SUMS 522802fb3b3cf4305c87207889b958d64cb8ceb2c5a58df6c2adeed5d3a1a983 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S67-c7cac03a6-signed, SHA256SUMS 71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b. Run: CAND_DIR=<experiments>/AGX-S67-c7cac03a6-signed promo-boot.sh 3152 3151 EXP3151-nojmp (chain3152, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3151-nojmp guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3152.sh sha256 a4e754d190dc09da (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4685c3dd3.
