@@ -103311,3 +103311,58 @@ EXP3155 HARDWARE ACTUAL 2026-12-08T22:55Z (KIT-DBS-2e79fba18, candidate AGX-D69-
 - Postchain: LEFTCHECK host 0, guest 0, stop files 0; next net gate post-rollback; GUEST_C_FREE_MB 8337; SSD_MARGIN_MIB=1650; HOSTMEM swap_free_mb=727. State file .local/bench-state/EXP3155.txt.
 - Display, USB input, SSH, storage, all CPUs alive (suite, perf gate, both chk runs, end reads answered).
 - Verdict: inconclusive. KIT_STOP at the compile pair (rc=9); no timed arm ran, so there is no frame-D reading. The STANDING package stays 30.0.3067.0.
+
+EXP3156 HARDWARE BEFORE 2026-12-08T23:05:57Z:
+KIT-DBS-2e79fba18 BEFORE (from KIT-LAYER-1cdb603c8; bench draft 2026-12-08 from line 2's parameter sheet shader-ab-KIT-DEADBLOCK-3069-params.md
+and the architect's rulings F1-F4 and launch table of 2026-12-08; registered before any run). Candidate 30.0.3069.0 = AGX-D69-2e79fba18-signed
+(gpu/deadblock-skip 2e79fba18eb657c3df91a25cfff3a8b6a50a6d78 = 372a7cbeb DEADBLOCK + two tests-only commits over STANDING 3067 c7cac03a6;
+driver content equal to 372a7cbeb; standing class, NO diagnostic class: agx_diag_absent.py with NO --expect; SHA256SUMS sha256
+ad94d1689391a73b57a79f06ac3875eae8321dccb7a723162182a47455145c3b) staged over STANDING 30.0.3067.0 (BASE-3067-bench, sheet
+e99223729990a5d8020b3321b07cc67d6b8b8137e6805cf5295bb9df4d7e4c4d) with BASE_SWITCHES only (no TA stamps). One boot; ROLLBACK to 3067 at the end.
+
+ATOMIC CONTRACT: one variable, the process word APPLE_AGX_DEADBLOCK_SKIP in the GravityMark environment (read once per process): OFF =
+  APPLE_AGX_DEADBLOCK_SKIP=0 (upstream agx_opt_jmp_none, the 3067 compile byte for byte), ON = the word absent (the 3069 default).
+  APPLE_AGX_LATENCY_SCHED is ABSENT in every arm (its =0 also turns DEADBLOCK off; cleared to '' in every guest script and refused).
+  Constant: package, profile, every other switch at the 3069 default (= the 3067 default).
+HYPOTHESIS (H-DBS, labelled): taking jmp_exec_none over a dead if / else block costs 2 x 2 = 4 instead of skipping 19 x 2 = 38, so the
+  inserted jumps lower the compute frame time (frame-D) by 0.03-0.09 ms per frame (line 2's estimate).
+WHY THIS HYPOTHESIS:
+  1. EXP3151 (KIT-NOJMP, evidence/gate/nojmp-read.txt): NOJMP_READ DEADBLOCK_COSTS BUILD, d16 0.0903 ms CI [0.0864, 0.0943] with
+     d36 0.7475 (consistent), the measured price of the dead-block skips on the traversal.
+  2. Line 2's offline compile (sheet section 3): 72 of 82 GravityMark compute kernels change, insertion-only (607 jumps; traversal
+     97ae4b027aa43c6c 1118 -> 1138 instructions, code 8026 -> 8146); every other kernel statistic equal.
+  3. The cost side is bounded: about 20 x 0.0031 ms of added jump issue on the traversal plus small amounts in 71 kernels (sheet section 5).
+WINDOWS CONTRACT: none changes: the word is a user-mode process environment value read by the UMD compiler path; the KMD, its DDIs, the
+  registry and the package layout are identical between arms (one installed package, one boot).
+AGX/ASAHI CONTRACT: the shader binaries change by inserted jmp_exec_none instructions only (gprs, threads, scratch, spills, fills and
+  preamble equal); firmware, UAT, queues and submission are untouched.
+TRANSLATION: APPLE_AGX_DEADBLOCK_SKIP=0 -> upstream agx_opt_jmp_none; absent -> DEADBLOCK: if / else sites take jmp_exec_none once the
+  skipped code costs more than the jump.
+WHAT IS STILL UNKNOWN: whether the 0.03-0.09 ms estimate holds on hardware (this boot measures it); whether the gain sits in the
+  traversal job C2 or spreads over the other 71 kernels (C2 reported against -0.09..-0.02 ms).
+PRE-BOOT GATE: SHA256SUMS pin ad94d168; agx_diag_absent.py with NO --expect; drift2_cand (SourceCommit 2e79fba18, DriverVer
+  30.0.3069.0); base sheet e9922372; Wom1TaStartTimestamps ABSENT before the kit; C: free >= 5120 MB; tool pins.
+COMPILE PAIR (untimed, before any timed arm; dbs_compile.py on the shader-stats receipts, the 3067 logs carry no FNV receipt;
+  architect ruling 2026-12-08 after EXP3155, the rule is the property, not a list): chk-off vs chk-on: (a) every member of the 72-hash
+  set changed; (b) EVERY changed key in ANY stage insertion-only (gprs / threads / scratch / spills / fills equal, code +6 bytes per
+  added instruction); (c) the witnesses below; (d) changed counts per stage reported, not judged (EXP3155 real pair: compute 151,
+  vertex 10, fragment 1, insertion-only 162 / 162); chk-off = the 3067 reference (EXP3152 p1, 180 / 180). A FAIL stops the kit.
+  EXP3155 (the first kit, renamed -REJECTED) stopped a correct compile on the old exact-set term.
+ARMS: seven timed PERF launches off1 db1 off2 db2 off3 db3 off4 (4 OFF / 3 ON, equal mean positions 4.00 / 4.00: linear drift cancels).
+  Every arm: compile witness (traversal 1118 / 8026 OFF, 1138 / 8146 ON; k48 801 / 815) and compile = the 3067 reference (OFF) or
+  chk-on (ON); a contradiction is a STOP (it is the proof the word was read; no env read-back, ruling F2). db1 is read before off2.
+FRAME RULE (dbs_read.py = layer_read's FRAME reading; split taken from the launch table):
+  KEEP when gain -dF >= max(0.03, 2 r_F) with the pooled bootstrap CI below 0, the ON arms agree within 2 r_F, and no ON arm is
+  frame-WORSE; else DROP. INVALID when an arm has < 500 frames or the arms do not match the table. r_F = the largest OFF-OFF median
+  difference (floor 0.0015). Reported, not judged (ruling F3): C2 against -0.09..-0.02 ms (IN / OUT), C0 / C4 / C6.
+STEPS: validity -> qgate -> settle -> suite (TOOL_SUITE 119 PASS / 0 FAIL, else stop) -> post-boot settle v2 -> perf gate -> compile
+  pair -> seven arms -> dbs_read.py -> ROLLBACK to 3067 (Wom1TaStartTimestamps proven ABSENT at the end).
+INHERITED STOPS: every stop of KIT-LAYER's boot / steps except the TA part and the FNV checks (replaced as above).
+SELFTEST: selftest/run-selftest.sh (dbs_real.sh on real EXP3152 / EXP3121 logs, dry runs with the sheet's plants) before the seal.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a compile pair or witness failure; a failed rollback.
+
+BENCH ADDENDUM (EXP3156):
+- Kit KIT-DBS-2e79fba18 SHA256SUMS c544cbb17f58e1d7245e3ca475dcee7d8a8578da3081c38680ce64c44d1dd181 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-D69-2e79fba18-signed, SHA256SUMS ad94d1689391a73b57a79f06ac3875eae8321dccb7a723162182a47455145c3b. Run: CAND_DIR=<experiments>/AGX-D69-2e79fba18-signed k48-boot.sh 3156 3155 EXP3155-dbs (chain3156, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3155-dbs guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3156.sh sha256 dbe311cf40f57f50 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 824b9954d.
