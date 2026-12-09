@@ -5,16 +5,19 @@
 # Prints AGX_ETW_STARTED, or AGX_ETW_REFUSED <reason> and exits 1.
 # -Keywords: the UMD session's keywords: 0x1 JobTiming (FrameMark), 0x3 adds
 # the T8 Dispatch events (about 1 MB/s: its circular file grows to 256 MB).
-# The KMD session always records JobTiming (0x1).
+# The KMD session always records JobTiming (0x1). With 0x3 (the split arm,
+# one job per dispatch, ~200 JobDone per frame, ~2.6 MB/s) its file grows to
+# 512 MB so a 130 s run does not wrap; 64 MB holds ~8 jobs/frame runs.
 param([string]$Dir = 'C:\agx-etw', [ValidateSet('0x1', '0x3')][string]$Keywords = '0x1')
 $ErrorActionPreference = 'Stop'
 $UmdMaxMb = if ($Keywords -eq '0x3') { 256 } else { 16 }
+$KmdMaxMb = if ($Keywords -eq '0x3') { 512 } else { 64 }
 $Sessions = @(
-  @{ Name = 'agxkmd'; Guid = '{16ed8006-3c68-5e2f-b2d9-d87295371a1b}'; MaxMb = 64; Keyword = '0x1' },
+  @{ Name = 'agxkmd'; Guid = '{16ed8006-3c68-5e2f-b2d9-d87295371a1b}'; MaxMb = $KmdMaxMb; Keyword = '0x1' },
   @{ Name = 'agxumd'; Guid = '{860e899e-fc8e-53c7-d0d9-18e10d6d87be}'; MaxMb = $UmdMaxMb; Keyword = $Keywords }
 )
 $Level = '5'
-$MinFreeBytes = 4GB + (64 + $UmdMaxMb) * 1MB  # the 4 GiB disk policy gate plus both ETLs
+$MinFreeBytes = 4GB + ($KmdMaxMb + $UmdMaxMb) * 1MB  # the 4 GiB disk policy gate plus both ETLs
 
 function Refuse([string]$Reason) {
   Write-Output "AGX_ETW_REFUSED $Reason"

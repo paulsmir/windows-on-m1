@@ -167,6 +167,24 @@ class GroupTableTests(unittest.TestCase):
         self.assertEqual(rows[0]["groups"], "391x1x1")
         self.assertAlmostEqual(float(rows[0]["own_ms"]), 1.0, places=3)
 
+    def test_a_wrapped_etl_is_refused(self):
+        _, lines = model(SPLIT)
+        _, unsplit = model(UNSPLIT)
+        frame3 = next(k for k, l in enumerate(lines) if "Present=4 " in l)
+        cases = {
+            "umd start lost": [l for k, l in enumerate(lines) if k >= frame3 or " JobDone " in l or k == 0],
+            "kmd start lost": [l for k, l in enumerate(lines) if k >= frame3 or " JobDone " not in l],
+            "present gap": [l for l in lines if "Present=7 " not in l],
+            "dispatch start lost": [l for l in lines if " Sequence=1 " not in l],
+        }
+        for name, cut in cases.items():
+            with self.assertRaises(etw.DumpError, msg=name):
+                etw.group_table(etw.read_dump(cut), None, None, WINDOW)
+        cut = [l for k, l in enumerate(unsplit) if k >= frame3 or " JobDone " not in l]
+        with self.assertRaises(etw.DumpError):
+            etw.unsplit_runs(etw.read_dump(cut), WINDOW)
+        etw.group_table(etw.read_dump(lines), None, None, WINDOW)  # the whole run passes
+
     def test_group_counts_must_tile_the_runs(self):
         for bad in ("C0=1,C2=4", "C0=3,C2=1", "C0=3,C2=2,C4=1", "C0=4,C2=1"):
             with self.assertRaises(etw.DumpError, msg=bad):

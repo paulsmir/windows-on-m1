@@ -13,7 +13,10 @@
 # Then, on the builder: agx_etl_dump.exe dump.txt agxkmd.etl agxumd.etl
 # and here: tools/agx_etw_frame_budget.py dump.txt [--compare UMD.log].
 #
-# Environment: AGX_GUEST_SSH (ssh destination, required); AGX_GUEST_ETW_DIR
+# Environment: AGX_GUEST_SSH (ssh destination, required; scp paths use it);
+# AGX_GUEST_SSH_CMD / AGX_GUEST_SCP_CMD: a wrapper that replaces "ssh <dest>"
+# (it is given only the remote command, e.g. the bench's airssh) / "scp -q"
+# (given the scp arguments, e.g. airscp); default plain ssh / scp. AGX_GUEST_ETW_DIR
 # (guest ETL directory, default C:/agx-etw); AGX_ETW_DRY_RUN=1 prints the
 # guest commands without running them. Run start/stop from this host's
 # elevated guest SSH login, never from the GravityMark task (logman fails
@@ -33,6 +36,22 @@ target() {
   printf '%s' "$AGX_GUEST_SSH"
 }
 
+gssh() { # remote command
+  if [ -n "${AGX_GUEST_SSH_CMD:-}" ]; then
+    "$AGX_GUEST_SSH_CMD" "$1"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=15 "$(target)" "$1"
+  fi
+}
+
+gscp() { # scp arguments
+  if [ -n "${AGX_GUEST_SCP_CMD:-}" ]; then
+    "$AGX_GUEST_SCP_CMD" "$@"
+  else
+    scp -q "$@"
+  fi
+}
+
 guest_ps() { # script [args...]
   local script=$1; shift
   local cmd="powershell -NoProfile -ExecutionPolicy Bypass -File $bin_dir/$script -Dir $guest_dir $*"
@@ -40,7 +59,8 @@ guest_ps() { # script [args...]
     echo "DRY ssh $(target) $cmd"
     return 0
   fi
-  ssh -o BatchMode=yes -o ConnectTimeout=15 "$(target)" "$cmd"
+  [ -n "${AGX_GUEST_SSH:-}" ] || die "AGX_GUEST_SSH unset"
+  gssh "$cmd"
 }
 
 need_dest() {
@@ -57,8 +77,8 @@ case "$step" in
       echo "DRY scp $scripts/agx-etw-*.ps1 $t:$bin_dir/"
       exit 0
     fi
-    ssh -o BatchMode=yes -o ConnectTimeout=15 "$t" "powershell -NoProfile -Command New-Item -ItemType Directory -Force -Path $bin_dir | Out-Null"
-    scp -q "$scripts/agx-etw-start.ps1" "$scripts/agx-etw-stop.ps1" "$scripts/agx-etw-clean.ps1" "$t:$bin_dir/"
+    gssh "powershell -NoProfile -Command New-Item -ItemType Directory -Force -Path $bin_dir | Out-Null"
+    gscp "$scripts/agx-etw-start.ps1" "$scripts/agx-etw-stop.ps1" "$scripts/agx-etw-clean.ps1" "$t:$bin_dir/"
     echo "AGX_ETW_INSTALLED $bin_dir"
     ;;
   start)
@@ -90,7 +110,7 @@ case "$step" in
         echo "DRY scp $t:$guest_dir/$name $dest/$name"
         continue
       fi
-      scp -q "$t:$guest_dir/$name" "$dest/$name"
+      gscp "$t:$guest_dir/$name" "$dest/$name"
       got=$(shasum -a 256 "$dest/$name" | cut -d' ' -f1)
       [ "$got" = "$want" ] || die "fetch: $name sha256 $got != $want"
       echo "AGX_ETW_FETCHED $name $size sha256=$got"

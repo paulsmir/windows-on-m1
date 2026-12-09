@@ -100,6 +100,36 @@ class CollectTests(unittest.TestCase):
         self.assertIn("-KmdSha256 " + sha(self.fake / "guest" / "agxkmd.etl"), log)
         self.assertIn("-UmdSha256 " + sha(self.fake / "guest" / "agxumd.etl"), log)
 
+    def test_bench_wrappers_replace_ssh_and_scp(self):
+        # the bench's airssh takes only the remote command (it adds the host); airscp takes scp arguments
+        base = pathlib.Path(self.tmp.name) / "wrap"
+        base.mkdir()
+        air_ssh, air_scp = base / "airssh", base / "airscp"
+        air_ssh.write_text('#!/usr/bin/env bash\n[ $# -eq 1 ] || exit 9\necho "$1" >> "$FAKE/air.log"\n'
+                           + FAKE_SSH.split("\n", 1)[1].replace('cmd="${@: -1}"\necho "$cmd" >> "$FAKE/ssh.log"\n',
+                                                                'cmd="$1"\n'))
+        air_scp.write_text(FAKE_SCP.replace('scp.log', 'airscp.log'))
+        for path in (air_ssh, air_scp):
+            path.chmod(path.stat().st_mode | stat.S_IEXEC)
+        env = dict(AGX_GUEST_SSH_CMD=str(air_ssh), AGX_GUEST_SCP_CMD=str(air_scp))
+        self.assertEqual(self.run_tool("install", **env).returncode, 0)
+        self.guest("start", "AGX_ETW_STARTED sessions=agxkmd,agxumd dir=C:\\agx-etw\n")
+        self.assertEqual(self.run_tool("start", AGX_ETW_KEYWORDS="0x3", **env).returncode, 0)
+        self.guest("stop", self.stop_text())
+        self.assertEqual(self.run_tool("stop", self.dest, **env).returncode, 0)
+        fetched = self.run_tool("fetch", self.dest, **env)
+        self.assertEqual(fetched.returncode, 0, fetched.stdout)
+        self.guest("clean", "AGX_ETW_CLEANED dir=C:\\agx-etw\n")
+        self.assertEqual(self.run_tool("clean", self.dest, **env).returncode, 0)
+        air = (self.fake / "air.log").read_text()
+        self.assertIn("agx-etw-start.ps1 -Dir C:/agx-etw -Keywords 0x3", air)
+        self.assertIn("-KmdSha256 " + sha(self.fake / "guest" / "agxkmd.etl"), air)
+        scp_log = (self.fake / "airscp.log").read_text()
+        self.assertEqual(scp_log.count("guest:C:/agx-etw/bin/"), 1)  # install
+        self.assertEqual(scp_log.count("guest:C:/agx-etw/agx"), 2)  # the two fetches
+        self.assertFalse((self.fake / "ssh.log").exists())
+        self.assertFalse((self.fake / "scp.log").exists())
+
     def test_refused_start_fails(self):
         self.guest("start", "AGX_ETW_REFUSED wpr_recording\n", rc=1)
         out = self.run_tool("start")
@@ -146,7 +176,9 @@ class GuestScriptTests(unittest.TestCase):
         start = (PS / "agx-etw-start.ps1").read_text()
         self.assertIn("Name = 'agxkmd'; Guid = '{%s}'" % schema.KMD_PROVIDER_GUID, start)
         self.assertIn("Name = 'agxumd'; Guid = '{%s}'" % schema.UMD_PROVIDER_GUID, start)
-        self.assertIn("MaxMb = 64; Keyword = '0x%x'" % schema.KEYWORD_JOB_TIMING, start)
+        self.assertIn("MaxMb = $KmdMaxMb; Keyword = '0x%x'" % schema.KEYWORD_JOB_TIMING, start)
+        # run C (split arm, 0x3): ~200 JobDone per frame must not wrap the circular KMD file in 130 s
+        self.assertIn("$KmdMaxMb = if ($Keywords -eq '0x3') { 512 } else { 64 }", start)
         self.assertIn("MaxMb = $UmdMaxMb; Keyword = $Keywords", start)
         self.assertIn("[ValidateSet('0x1', '0x3')][string]$Keywords = '0x1'", start)
         self.assertEqual(int("0x3", 16), schema.KEYWORD_JOB_TIMING | schema.KEYWORD_DISPATCH)
@@ -161,7 +193,8 @@ class GuestScriptTests(unittest.TestCase):
         for gate in ("'recording is in progress'", "logman.exe query $s.Name -ets",
                      "$free -lt $MinFreeBytes", "stale_etl_"):
             self.assertLess(start.index(gate), first, gate)
-        self.assertIn("$MinFreeBytes = 4GB + (64 + $UmdMaxMb) * 1MB", start)
+        self.assertIn("$MinFreeBytes = 4GB + ($KmdMaxMb + $UmdMaxMb) * 1MB", start)
+        self.assertLess(start.index("$KmdMaxMb = "), start.index("$MinFreeBytes = "))
         # a failed second session stops the first
         self.assertRegex(start, r"foreach \(\$name in \$started\) \{ & logman\.exe stop \$name -ets")
 

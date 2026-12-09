@@ -445,6 +445,25 @@ def _target(events):
     return pid, sorted(presents[pid]), hz
 
 
+def _check_complete(events, pid, marks):
+    """A circular ETL that wrapped loses the run's start, and the window would then
+    be anchored at the wrong first present. The UMD counters start at 1 when the
+    provider is enabled in the process: present FrameMarks must be 1..n with no gap,
+    Dispatch sequences must start at 1, and the first frame's jobs must be there."""
+    seen = sorted(f['Present'] for _, name, p, f in events
+                  if name == schema.FRAME_MARK_EVENT and p == pid and f['Kind'] == schema.FRAME_KIND_PRESENT)
+    if seen[0] != 1 or seen != list(range(1, len(seen) + 1)):
+        raise DumpError('present FrameMarks are not 1..%d (first %d): the UMD ETL wrapped or lost events'
+                        % (len(seen), seen[0]))
+    seqs = [f['Sequence'] for _, name, p, f in events if name == schema.DISPATCH_EVENT and p == pid]
+    if seqs and min(seqs) != 1:
+        raise DumpError('Dispatch sequences start at %d, not 1: the UMD ETL wrapped' % min(seqs))
+    subs = [f['Qpc[%d]' % PHASE['Submit']] for _, name, _, f in events
+            if name == schema.JOB_DONE_EVENT and f['ProcessId'] == pid]
+    if len(marks) > 1 and min(subs) > marks[1]:
+        raise DumpError('no JobDone before the second present: the KMD ETL wrapped')
+
+
 def _window_frames(marks, hz, window, skip):
     """Indices of frames [marks[i], marks[i+1]) inside the window (s after the first present)."""
     if window is None:
@@ -517,6 +536,7 @@ def unsplit_runs(events, window=(14, 84), skip=0.3):
     """Calibration source: per compute run, the mean firmware compute ms per frame of an
     unsplit run (no Dispatch events needed; runs are cut at render jobs)."""
     pid, marks, hz = _target(events)
+    _check_complete(events, pid, marks)
     frames = _window_frames(marks, hz, window, skip)
     jobs = _umd_jobs(events, pid)
     items = [(f['Qpc[%d]' % PHASE['Submit']], 'c' if f['JobInfo'] & schema.JOB_INFO_COMPUTE else 'r', f)
@@ -545,6 +565,7 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
     run (the split run ms counts compute jobs no dispatch owns, as the encoder total
     does on Apple)."""
     pid, marks, hz = _target(events)
+    _check_complete(events, pid, marks)
     frames = _window_frames(marks, hz, window, skip)
     ds = sorted((f for _, name, p, f in events if name == schema.DISPATCH_EVENT and p == pid),
                 key=lambda f: (f['Qpc'], f['Sequence']))
