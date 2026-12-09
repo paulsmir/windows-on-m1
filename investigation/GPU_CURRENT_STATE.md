@@ -9613,3 +9613,13 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 ## CORRECTION 2026-12-08T19:07:57Z (architect) to the UPDATE above, NOJMP direction
 
 - EXP3151 measured Apple's m183 shader with its jmp_exec_none skips made inert: it got SLOWER (d16 0.0903 over the 16 sites). The BUILD lever is therefore to ADD dead-block skips to our traversal (ours has them only on the first two plane tests per group; agx_opt_jmp_none needs C >= 38), not to remove skips. Line 2 branch gpu/deadblock-skip off c7cac03a6, switch APPLE_AGX_DEADBLOCK_SKIP (default = lowered if/else threshold, =0 = today's code). Gain basis is d16 0.0903, not d36 0.7475.
+
+## UPDATE 2026-12-09T00:10:50Z (architect): 3068 retired, 3069 DROP, 3070 queued
+
+- STANDING unchanged: 30.0.3067.0 (EXP3152, FULL 9263/9246).
+- 3068 prefill-idle (AGX-S68-91476ec4b-signed): RETIRED after EXP3153/EXP3154 pair 1 (on-arm frame2 4.496 vs 3.287 s, dtw_max 1475.7 ms). Cause: AdmissionPoolPrefillWork cleared PrefillQueued before sleeping, so each pool unlock queued another sleeper (~25 in parallel). Fix 3631f2b1b + receipt v2 b02becdcb.
+- 3070 (AGX-S70-b02becdcb-signed, SHA256SUMS 9e7c520f9a6e64bcb91fbd39915dd295ae0f9df183a5199d1bc744b09da74284): queued for EXP3157 on KIT-ONE-v1.1 (seal d2a341bbd3759e589cce1492543c8cc66d1093826a29a444ab684a081533fbbc), verdict rule stall2b, early stop after pair 1.
+- EXP3155 (KIT-DBS first seal): KIT_STOP rc=9, the kit demanded an exact 72-hash changed set; real set is 162 keys, all insertion-only. Kit re-sealed with a property rule (c544cbb17f58e1d7245e3ca475dcee7d8a8578da3081c38680ce64c44d1dd181).
+- EXP3156 (3069 dead-block skips, AGX-D69-2e79fba18-signed): DROP. Frame-D on-pooled +0.0054 ms, CI [-0.0189, 0.0303]; predicted gain 0.03 to 0.09 ms not seen. 3069 retired. The NOJMP BUILD verdict of EXP3151 did not transfer to our traversal shader; the dead-block lever is closed.
+- Frame budget on 3067 (EXP3152 timing): compute 11.06 ms (C0 5.7, C2 2.7, C4 2.0, C6 0.6), R1+R3 3.90, R5 1.73, small renders 0.42, detection 0.46. Gap to macOS ~1.5 ms. Next causal target: per-dispatch compute cost against Metal, needs the ETW trace provider (design accepted, code not started).
+- Settle: BOOTQ passes 18.6 to 19.5 min after boot regardless of the minimum (guest update/AppX activity at ~7/11/14 min). Owner allowed a ~2 min minimum; disabling the four guest scheduled tasks waits for his yes.
