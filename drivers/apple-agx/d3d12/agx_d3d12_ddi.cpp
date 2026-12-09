@@ -61,6 +61,9 @@ int AgxWin32DeviceInfoValid(const AGX_WIN32_DEVICE_INFO *Info);
 extern "C" VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status, const UINT *Values, UINT Count);
 /* T4: E2 FrameMark (umd.c); Kind 1 = execution, 2 = present. */
 extern "C" VOID AdmissionUmdEtwFrameMark(UINT Kind);
+/* T8: E3 Dispatch (umd.c), keyword 0x2. */
+extern "C" VOID AdmissionUmdEtwDispatch(UINT ShaderHash, const UINT Groups[3], const UINT Threads[3], UINT Indirect,
+                                        UINT64 IndirectOffset, UINT Split);
 extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
 #include "../mesa/winsys/agx_win32_wait.h"
 #include "../mesa/winsys/agx_win32_shader_stats.h"
@@ -5556,30 +5559,45 @@ static bool EagerPsoEnabled() {
  * tags, the 6th value of measure-d3d12-dispatch) ends the batch before each
  * dispatch of those shaders, so each piece of a compute job becomes its own
  * KMD job with its own firmware time (agx_gpu_frame_breakdown.py --jobs).
- * Unset: no effect. Adds one job launch per split. */
-static bool SplitBeforeTag(UINT tag) {
-    static volatile LONG state; /* 0 unread, 1 read */
-    static UINT tags[8];
-    static UINT count;
-    if (!state) {
+ * Unset: no effect. Adds one job launch per split.
+ * T8 (the per-dispatch arm, line 2's macOS D1 counterpart):
+ * APPLE_AGX_D3D12_SPLIT_TAGS=all splits before AND after every dispatch,
+ * so each dispatch is a compute job of its own (a following draw cannot take
+ * it as a render prelude); JobDone then times every dispatch. A process
+ * switch, read once; off unless the value is exactly "all". */
+static volatile LONG g_split_state; /* 0 unread, 1 read */
+static UINT g_split_tags[8];
+static UINT g_split_count;
+static bool g_split_all;
+static void ReadSplitTags() {
+    if (!g_split_state) {
         char text[128] = {};
         const DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_SPLIT_TAGS", text, sizeof(text));
         UINT c = 0;
-        if (n && n < sizeof(text)) {
+        g_split_all = n == 3 && strcmp(text, "all") == 0;
+        if (!g_split_all && n && n < sizeof(text)) {
             const char *s = text;
             while (*s && c < 8) {
                 char *end = nullptr;
                 const unsigned long v = strtoul(s, &end, 16);
                 if (end == s) break;
-                tags[c++] = static_cast<UINT>(v);
+                g_split_tags[c++] = static_cast<UINT>(v);
                 s = *end == ',' ? end + 1 : end;
             }
         }
-        count = c;
-        InterlockedExchange(&state, 1);
+        g_split_count = c;
+        InterlockedExchange(&g_split_state, 1);
     }
-    for (UINT i = 0; i < count; ++i)
-        if (tags[i] == tag) return true;
+}
+static bool SplitAllDispatches() {
+    ReadSplitTags();
+    return g_split_all;
+}
+static bool SplitBeforeTag(UINT tag) {
+    ReadSplitTags();
+    if (g_split_all) return true;
+    for (UINT i = 0; i < g_split_count; ++i)
+        if (g_split_tags[i] == tag) return true;
     return false;
 }
 static void EagerCompilePipeline(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
@@ -6888,7 +6906,8 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
-    if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) {
+    const bool split = dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag);
+    if (split) {
         AgxD3d12OwnerSplitBatch(owner);
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
         /* K48 timing (diagnostic builds; ported from 8729d2a8e for the L1 r2 kit): the replay time of a split
@@ -6900,10 +6919,20 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
         AdmissionUmdDiagnostic("measure-d3d12-split-replay", S_OK, v, 3);
 #endif
     }
+    /* T8: the Dispatch event, after the split before it (its job starts here) */
+    if (dispatch.pso) {
+        const UINT direct[3] = {indirect.Buffer ? 0u : dispatch.groups[0], indirect.Buffer ? 0u : dispatch.groups[1],
+                                indirect.Buffer ? 0u : dispatch.groups[2]};
+        AdmissionUmdEtwDispatch(dispatch.pso->cs_tag, direct, pipeline->Block, indirect.Buffer ? 1u : 0u,
+                                indirect.Buffer ? indirect.Offset : 0ull,
+                                SplitAllDispatches() ? 1u : split ? 2u : 0u);
+    }
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],
                                              indirect.Buffer ? &indirect : nullptr);
     if (SUCCEEDED(hr) && indirect.Buffer) DiagIndirectArgs(owner, dispatch, args); /* K48G: after the dispatch */
+    /* T8: every-dispatch arm: the dispatch's batch ends here, a job of its own */
+    if (SplitAllDispatches()) AgxD3d12OwnerSplitBatch(owner);
     if (heap) HeapFree(GetProcessHeap(), 0, heap);
     return hr;
 }

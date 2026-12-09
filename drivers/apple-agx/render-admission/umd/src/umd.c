@@ -33,7 +33,11 @@ TRACELOGGING_DEFINE_PROVIDER(AdmissionUmdEtwProvider, "AppleAgx.Umd",
 #define ADMISSION_UMD_ETW_KEYWORD_JOB_TIMING 0x1ull
 #define ADMISSION_UMD_FRAME_EXECUTE 1u
 #define ADMISSION_UMD_FRAME_PRESENT 2u
+/* T8: Dispatch events have their own keyword: about 185 per GravityMark
+ * frame, enabled only by the per-dispatch run (keywords 0x3). */
+#define ADMISSION_UMD_ETW_KEYWORD_DISPATCH 0x2ull
 static volatile LONG64 AdmissionUmdEtwExecutions, AdmissionUmdEtwPresents;
+static volatile LONG64 AdmissionUmdEtwDispatches;
 static BOOL AdmissionUmdEtwRegistered;
 
 VOID AdmissionUmdEtwFrameMark(UINT Kind) {
@@ -57,6 +61,42 @@ VOID AdmissionUmdEtwFrameMark(UINT Kind) {
       TraceLoggingUInt32(Kind, "Kind"),
       TraceLoggingUInt64((UINT64)execution, "Execution"),
       TraceLoggingUInt64((UINT64)present, "Present"),
+      TraceLoggingUInt64((UINT64)qpc.QuadPart, "Qpc"));
+}
+
+/* T8 E3 Dispatch: one per compute dispatch, written at replay (the order the
+ * owner records it into the batch, i.e. the submit order), after the split
+ * arm's split before it. Columns of line 2's macOS D1 split (shader-ab-
+ * MACOS-DSPLIT): shader hash (cs_tag, the agx_win32_shader_hash of the
+ * DXBC), groups (0 for an indirect grid: the GPU writes it), threadgroup
+ * size, indirect flag and args offset, whether this dispatch is its own job
+ * (Split: 1 = every dispatch, 2 = a SPLIT_TAGS match, 0 = none), a
+ * process-wide sequence and the QPC. Disabled: one enable check. */
+VOID AdmissionUmdEtwDispatch(UINT ShaderHash, const UINT Groups[3],
+                             const UINT Threads[3], UINT Indirect,
+                             UINT64 IndirectOffset, UINT Split) {
+  LONG64 sequence;
+  LARGE_INTEGER qpc;
+  if (!TraceLoggingProviderEnabled(AdmissionUmdEtwProvider,
+          (UCHAR)ADMISSION_UMD_ETW_LEVEL, ADMISSION_UMD_ETW_KEYWORD_DISPATCH) ||
+      Groups == NULL || Threads == NULL)
+    return;
+  sequence = InterlockedIncrement64(&AdmissionUmdEtwDispatches);
+  QueryPerformanceCounter(&qpc);
+  TraceLoggingWrite(AdmissionUmdEtwProvider, "Dispatch",
+      TraceLoggingLevel(ADMISSION_UMD_ETW_LEVEL),
+      TraceLoggingKeyword(ADMISSION_UMD_ETW_KEYWORD_DISPATCH),
+      TraceLoggingUInt64((UINT64)sequence, "Sequence"),
+      TraceLoggingUInt32(ShaderHash, "ShaderHash"),
+      TraceLoggingUInt32(Groups[0], "GroupsX"),
+      TraceLoggingUInt32(Groups[1], "GroupsY"),
+      TraceLoggingUInt32(Groups[2], "GroupsZ"),
+      TraceLoggingUInt32(Threads[0], "ThreadsX"),
+      TraceLoggingUInt32(Threads[1], "ThreadsY"),
+      TraceLoggingUInt32(Threads[2], "ThreadsZ"),
+      TraceLoggingUInt32(Indirect, "Indirect"),
+      TraceLoggingUInt64(IndirectOffset, "IndirectOffset"),
+      TraceLoggingUInt32(Split, "Split"),
       TraceLoggingUInt64((UINT64)qpc.QuadPart, "Qpc"));
 }
 

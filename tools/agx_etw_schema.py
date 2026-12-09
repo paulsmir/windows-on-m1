@@ -78,6 +78,29 @@ FRAME_MARK = (
     ("Qpc", "u64"),
 )
 
+# E3 Dispatch (UMD, keyword KEYWORD_DISPATCH): one per compute dispatch at
+# replay (submit order). Groups are 0 for an indirect grid. Split: 1 = the
+# every-dispatch arm (APPLE_AGX_D3D12_SPLIT_TAGS=all: the dispatch is a
+# compute job of its own), 2 = a SPLIT_TAGS match (split before it), 0 = none.
+KEYWORD_DISPATCH = 0x2
+DISPATCH_EVENT = "Dispatch"
+DISPATCH = (
+    ("Sequence", "u64"),
+    ("ShaderHash", "u32"),
+    ("GroupsX", "u32"),
+    ("GroupsY", "u32"),
+    ("GroupsZ", "u32"),
+    ("ThreadsX", "u32"),
+    ("ThreadsY", "u32"),
+    ("ThreadsZ", "u32"),
+    ("Indirect", "u32"),
+    ("IndirectOffset", "u64"),
+    ("Split", "u32"),
+    ("Qpc", "u64"),
+)
+SPLIT_ALL = 1
+SPLIT_TAG = 2
+
 
 def flat_columns(fields):
     """Column names of one decoded event: arrays as Name[i]."""
