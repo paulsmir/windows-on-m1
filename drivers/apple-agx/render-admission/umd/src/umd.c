@@ -16,6 +16,49 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 
 #include "direct_flip_contract.h"
 #include "umd_internal.h"
+#include <TraceLoggingProvider.h>
+
+/* T4 (gpu-line-etw-provider-plan.md): the UMD's TraceLogging provider
+ * "AppleAgx.Umd", GUID = the ETW name hash of the name
+ * (tools/agx_etw_schema.py UMD_PROVIDER_GUID). Registered at
+ * DLL_PROCESS_ATTACH and unregistered at DLL_PROCESS_DETACH (Learn,
+ * TraceLogging native quick start: registration "typically done in main()
+ * or DLLMain()"; a DLL that unloads registered is likely to crash).
+ * E2 FrameMark: one per ExecuteCommandLists and one per Present, with the
+ * process-wide execution and present counters (every device of the process
+ * shares them) and the QPC. Disabled: one enable check, nothing counted. */
+TRACELOGGING_DEFINE_PROVIDER(AdmissionUmdEtwProvider, "AppleAgx.Umd",
+    (0x860e899e, 0xfc8e, 0x53c7, 0xd0, 0xd9, 0x18, 0xe1, 0x0d, 0x6d, 0x87, 0xbe));
+#define ADMISSION_UMD_ETW_LEVEL 5u
+#define ADMISSION_UMD_ETW_KEYWORD_JOB_TIMING 0x1ull
+#define ADMISSION_UMD_FRAME_EXECUTE 1u
+#define ADMISSION_UMD_FRAME_PRESENT 2u
+static volatile LONG64 AdmissionUmdEtwExecutions, AdmissionUmdEtwPresents;
+static BOOL AdmissionUmdEtwRegistered;
+
+VOID AdmissionUmdEtwFrameMark(UINT Kind) {
+  LONG64 execution, present;
+  LARGE_INTEGER qpc;
+  if (!TraceLoggingProviderEnabled(AdmissionUmdEtwProvider,
+          (UCHAR)ADMISSION_UMD_ETW_LEVEL, ADMISSION_UMD_ETW_KEYWORD_JOB_TIMING) ||
+      (Kind != ADMISSION_UMD_FRAME_EXECUTE && Kind != ADMISSION_UMD_FRAME_PRESENT))
+    return;
+  if (Kind == ADMISSION_UMD_FRAME_EXECUTE) {
+    execution = InterlockedIncrement64(&AdmissionUmdEtwExecutions);
+    present = InterlockedCompareExchange64(&AdmissionUmdEtwPresents, 0, 0);
+  } else {
+    present = InterlockedIncrement64(&AdmissionUmdEtwPresents);
+    execution = InterlockedCompareExchange64(&AdmissionUmdEtwExecutions, 0, 0);
+  }
+  QueryPerformanceCounter(&qpc);
+  TraceLoggingWrite(AdmissionUmdEtwProvider, "FrameMark",
+      TraceLoggingLevel(ADMISSION_UMD_ETW_LEVEL),
+      TraceLoggingKeyword(ADMISSION_UMD_ETW_KEYWORD_JOB_TIMING),
+      TraceLoggingUInt32(Kind, "Kind"),
+      TraceLoggingUInt64((UINT64)execution, "Execution"),
+      TraceLoggingUInt64((UINT64)present, "Present"),
+      TraceLoggingUInt64((UINT64)qpc.QuadPart, "Qpc"));
+}
 
 #if defined(APPLE_AGX_UMD_NATIVE_FRONTEND)
 HRESULT APIENTRY MesaD3d10OpenAdapter10_2(
@@ -668,6 +711,11 @@ static LONG CALLBACK AdmissionUmdFaultReceipt(EXCEPTION_POINTERS *Info) {
 BOOL WINAPI DllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved) {
   UNREFERENCED_PARAMETER(Instance);
   UNREFERENCED_PARAMETER(Reserved);
+  /* T4: a failed registration leaves writes as no-ops (header). */
+  if (Reason == DLL_PROCESS_ATTACH && !AdmissionUmdEtwRegistered) {
+    (void)TraceLoggingRegister(AdmissionUmdEtwProvider);
+    AdmissionUmdEtwRegistered = TRUE;
+  }
   if (Reason == DLL_PROCESS_ATTACH && AdmissionUmdNullCallHandler == NULL)
     AdmissionUmdNullCallHandler =
         AddVectoredExceptionHandler(0u, AdmissionUmdFaultReceipt);
@@ -692,6 +740,10 @@ BOOL WINAPI DllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved) {
       AdmissionUmdAbortInstalled = FALSE;
     }
     AdmissionUmdDiagnosticFlush();
+    if (AdmissionUmdEtwRegistered) {
+      TraceLoggingUnregister(AdmissionUmdEtwProvider);
+      AdmissionUmdEtwRegistered = FALSE;
+    }
   }
   return TRUE;
 }

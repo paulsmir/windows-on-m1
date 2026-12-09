@@ -59,6 +59,8 @@ int AgxWin32DeviceInfoValid(const AGX_WIN32_DEVICE_INFO *Info);
 
 /* the UMD trace logger (umd_runtime_device.c; C linkage through umd_internal.h) */
 extern "C" VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status, const UINT *Values, UINT Count);
+/* T4: E2 FrameMark (umd.c); Kind 1 = execution, 2 = present. */
+extern "C" VOID AdmissionUmdEtwFrameMark(UINT Kind);
 extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
 #include "../mesa/winsys/agx_win32_wait.h"
 #include "../mesa/winsys/agx_win32_shader_stats.h"
@@ -4511,6 +4513,7 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
                             source ? source->width | (source->height << 16) : 0u,
                             source ? static_cast<UINT>(source->bytes >> 16) : 0u};
     AdmissionUmdDiagnostic("measure-d3d12-present", reason ? hr : S_OK, receipt, 9);
+    if (!reason) AdmissionUmdEtwFrameMark(2u);
     if (reason && list) ListError(list, hr);
 }
 /* C10 (D3D12-C10-uav-clears.md): UAV clears record the CPU descriptor
@@ -7677,6 +7680,7 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
     const HRESULT replay_status = ReplayAndSubmit(queue, count, lists);
     AgxD3d12OwnerMeasureHeapStaging(owner, FALSE);
     AgxD3d12OwnerUnlock(owner);
+    AdmissionUmdEtwFrameMark(1u);
     if (wait_profile) AdmissionUmdWaitExecuteEnd(replay_status);
 #else
     ReplayAndSubmit(queue, count, lists);

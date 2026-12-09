@@ -59,7 +59,11 @@ JOB_DONE = (
     ("QpcFrequency", "u64"),
 )
 
-# E2 FrameMark (UMD): one per ExecuteCommandLists and one per Present.
+# E2 FrameMark (UMD): one per ExecuteCommandLists and one per Present, with
+# the process-wide counters after this mark. No fence: the UMD learns a
+# job's KMD fence only from the later completion escape, so frames are cut
+# by QPC as agx_gpu_frame_breakdown.py does (the event header carries the
+# process id).
 FRAME_MARK_EVENT = "FrameMark"
 FRAME_KIND_EXECUTE = 1
 FRAME_KIND_PRESENT = 2
@@ -67,7 +71,6 @@ FRAME_MARK = (
     ("Kind", "u32"),
     ("Execution", "u64"),
     ("Present", "u64"),
-    ("LastFence", "u64"),
     ("Qpc", "u64"),
 )
 
