@@ -1,6 +1,8 @@
 #ifndef APPLE_AGX_RENDER_ETW_H
 #define APPLE_AGX_RENDER_ETW_H
 
+#include "render_job_timing.h"
+
 /* T1 (gpu-line-etw-provider-plan.md): the KMD's TraceLogging provider.
  *
  * Name "AppleAgx.Kmd"; its GUID is the ETW name hash of the name (the
@@ -31,5 +33,35 @@ void AdmissionEtwRegister(void);
 void AdmissionEtwUnregister(void);
 /* 1 while a session enables level ADMISSION_ETW_LEVEL, keyword JobTiming. */
 int AdmissionEtwJobTimingEnabled(void);
+
+/* T3 E1 JobDone: a copy of the job's timing slot (taken under
+ * JobTimingLock, written after it is released), its T2 interrupt stamps,
+ * the completion status (AppleAgxBackendCompletion*) and the QPC frequency.
+ * Field order: tools/agx_etw_schema.py JOB_DONE. PASSIVE only, no lock held:
+ * the payload lives on the job worker's stack (nonpaged kernel stack). */
+typedef struct _ADMISSION_ETW_JOB {
+  ADMISSION_JOB_TIMING_SLOT Slot;
+  unsigned long long IsrQpc, DpcQpc, QpcFrequency;
+  unsigned int Completion, Reserved;
+} ADMISSION_ETW_JOB;
+void AdmissionEtwJobDone(const ADMISSION_ETW_JOB *Job);
+
+/* T3: completed fences waiting for their JobDone (worker-side ring under
+ * JobTimingLock). Full: the oldest entry is dropped and counted, never
+ * written late on the kick path. */
+#define ADMISSION_ETW_PENDING 16u
+typedef struct _ADMISSION_ETW_PENDING_JOB {
+  unsigned int Fence, Completion;
+} ADMISSION_ETW_PENDING_JOB;
+typedef struct _ADMISSION_ETW_QUEUE {
+  ADMISSION_ETW_PENDING_JOB Job[ADMISSION_ETW_PENDING];
+  unsigned int Head, Count, Dropped, Written;
+} ADMISSION_ETW_QUEUE;
+/* Push: 0 when the queue was full (the oldest went to Dropped). */
+int AdmissionEtwQueuePush(ADMISSION_ETW_QUEUE *Queue, unsigned int Fence,
+    unsigned int Completion);
+/* Pop the oldest: 0 when empty. */
+int AdmissionEtwQueuePop(ADMISSION_ETW_QUEUE *Queue,
+    ADMISSION_ETW_PENDING_JOB *Out);
 
 #endif

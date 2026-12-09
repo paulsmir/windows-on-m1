@@ -300,6 +300,7 @@ static void AdmissionContextRetireFence(ADMISSION_RENDER_CONTEXT *c, unsigned f)
 static void AdmissionJobTimingMarkWindows(void *r, unsigned f, unsigned p) { (void)r; (void)f; (void)p; }
 static void AdmissionJobTimingCpuWindows(void *r, unsigned f, int c) { (void)r; (void)f; (void)c; }
 static void AdmissionJobIrqStampWindows(void *r, unsigned f) { (void)r; (void)f; }
+static void AdmissionEtwJobQueueWindows(void *r, unsigned f, unsigned c) { (void)r; (void)f; (void)c; }
 static void AdmissionGpuCompletionCaptureWindows(ADMISSION_PLATFORM_RUNTIME *r, unsigned f,
     APPLE_AGX_BACKEND_COMPLETION_STATUS s) { (void)r; (void)f; (void)s; }
 static void AdmissionJobTimingFirmwareWindows(void *r, unsigned f) { (void)r; (void)f; }

@@ -5,6 +5,7 @@ and timing helpers: diagnostics off must leave only functional prebind/kick work
 submit/complete identity must still feed predictive polling and UMD completions.
 """
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -82,6 +83,8 @@ int main(void) {
                  'AdmissionJobTimingCpuWindows', 'AdmissionJobTimingNoteWindows',
                  'AdmissionJobAheadNoteRefusalWindows']
         funcs = '\n'.join(function(text, ('VOID ' if n in (names[0], names[7]) else 'static VOID ') + n + '(') for n in names)
+        # T3: the stamp gate the helpers share, taken from the source
+        funcs = re.search(r'#define ADMISSION_JOB_STAMPS_ON\(r\)[^\n]*', text).group(0) + '\n' + funcs
         source = r'''
 #include <assert.h>
 #include <stddef.h>

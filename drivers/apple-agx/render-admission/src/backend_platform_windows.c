@@ -165,6 +165,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_JOB_TIMING_STATE JobTimingSnapshot;
   /* T2: the worker's own (written and read only by the job worker). */
   ADMISSION_JOB_IRQ_STAMPS JobIrqStamps;
+  /* T3: completed fences awaiting their JobDone event (JobTimingLock). */
+  ADMISSION_ETW_QUEUE EtwQueue;
   ULONG JobTimingWorkers;
   /* rc81 receipt: efficiency class + 1 of each processor index (0 =
    * unknown), from the processor-core topology read at start. */
@@ -1008,6 +1010,11 @@ VOID AdmissionJobTimingStartWindows(ADMISSION_CONTEXT *adapter,
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
 }
 
+/* T3: the timing slot's stamps are taken for Wom1JobDiagnostics and while a
+ * trace session enables AppleAgx.Kmd JobTiming (JobStamps, refreshed at
+ * each job start); every other JobDiagnostics receipt keeps its switch. */
+#define ADMISSION_JOB_STAMPS_ON(r) ((r)->JobDiagnostics || (r)->JobStamps)
+
 static VOID AdmissionJobTimingMarkWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG fence,
     ADMISSION_JOB_PHASE phase) {
@@ -1015,7 +1022,7 @@ static VOID AdmissionJobTimingMarkWindows(
   ULONGLONG qpc;
   if (runtime == NULL || fence == 0u) return;
   /* Complete and Submit identity feed UMD records and predictive polling. */
-  if (!runtime->JobDiagnostics && phase != AdmissionJobPhaseComplete) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime) && phase != AdmissionJobPhaseComplete) return;
   qpc = AdmissionJobQpc();
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   (void)AdmissionJobTimingMark(&runtime->JobTiming, fence, phase, qpc);
@@ -1052,13 +1059,70 @@ static VOID AdmissionJobIrqStampWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
 }
 #endif
 
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* T3: a reported completion waits for its JobDone. Disabled path: JobStamps
+ * is FALSE without diagnostics and without a session; otherwise one enable
+ * check. */
+static VOID AdmissionEtwJobQueueWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
+                                        ULONG fence, ULONG completion) {
+  KIRQL oldIrql;
+  if (runtime == NULL || fence == 0u || !runtime->JobStamps ||
+      !AdmissionEtwJobTimingEnabled())
+    return;
+  KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
+  (void)AdmissionEtwQueuePush(&runtime->EtwQueue, fence, completion);
+  KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
+}
+
+/* T3: write the queued JobDone events (job worker, PASSIVE, no lock held):
+ * called right after a doorbell, while the GPU runs the kicked job, and
+ * before the worker idles, so no event sits between a completion and the
+ * next kick (plan answer 2). Each slot is copied under JobTimingLock and
+ * written after it is released. */
+static VOID AdmissionEtwJobFlushWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  ADMISSION_ETW_JOB job;
+  ADMISSION_ETW_PENDING_JOB next;
+  const ADMISSION_JOB_TIMING_SLOT *slot;
+  const ADMISSION_JOB_IRQ_STAMP *irq;
+  KIRQL oldIrql;
+  BOOLEAN found;
+  if (runtime == NULL)
+    return;
+  while (runtime->EtwQueue.Count != 0u) {
+    found = FALSE;
+    KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
+    if (!AdmissionEtwQueuePop(&runtime->EtwQueue, &next)) {
+      KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
+      break;
+    }
+    slot = AdmissionJobTimingFind(&runtime->JobTiming, next.Fence);
+    if (slot != NULL) {
+      RtlCopyMemory(&job.Slot, slot, sizeof(job.Slot));
+      irq = AdmissionJobIrqStampFind(&runtime->JobIrqStamps, next.Fence);
+      job.IsrQpc = irq != NULL ? irq->IsrQpc : 0ULL;
+      job.DpcQpc = irq != NULL ? irq->DpcQpc : 0ULL;
+      job.QpcFrequency = runtime->JobTiming.QpcFrequency;
+      job.Completion = next.Completion;
+      job.Reserved = 0u;
+      ++runtime->EtwQueue.Written;
+      found = TRUE;
+    } else {
+      ++runtime->EtwQueue.Dropped;
+    }
+    KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
+    if (found)
+      AdmissionEtwJobDone(&job);
+  }
+}
+#endif
+
 /* rc83 receipt v3: a sub-interval stamp (first wins). */
 static VOID AdmissionJobTimingSubAtWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG fence, ADMISSION_JOB_SUB sub,
     ULONGLONG qpc) {
   KIRQL oldIrql;
   if (runtime == NULL || fence == 0u || qpc == 0u) return;
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   (void)AdmissionJobTimingSub(&runtime->JobTiming, fence, sub, qpc);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
@@ -1066,7 +1130,7 @@ static VOID AdmissionJobTimingSubAtWindows(
 
 static VOID AdmissionJobTimingSubWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG fence, ADMISSION_JOB_SUB sub) {
-  if (runtime == NULL || !runtime->JobDiagnostics) return;
+  if (runtime == NULL || !ADMISSION_JOB_STAMPS_ON(runtime)) return;
   AdmissionJobTimingSubAtWindows(runtime, fence, sub, AdmissionJobQpc());
 }
 
@@ -1084,7 +1148,7 @@ static void AdmissionRenderBuildMarkWindows(void *Context, APPLE_AGX_U32 Point) 
 static VOID AdmissionJobTimingDelayWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG fence) {
   KIRQL oldIrql;
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   (void)AdmissionJobTimingDelay(&runtime->JobTiming, fence);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
@@ -1094,7 +1158,7 @@ static VOID AdmissionJobTimingTargetWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG fence,
     ULONGLONG bytes) {
   KIRQL oldIrql;
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   (void)AdmissionJobTimingTarget(&runtime->JobTiming, fence, bytes);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
@@ -1109,7 +1173,7 @@ static VOID AdmissionJobTimingCpuWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
   KIRQL oldIrql;
   ULONG index, efficiency, value;
   if (runtime == NULL || fence == 0u) return;
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   index = KeGetCurrentProcessorNumberEx(NULL);
   efficiency = index < ADMISSION_JOB_CPU_CLASSES && runtime->JobCpuClass[index] != 0u
       ? (ULONG)runtime->JobCpuClass[index] - 1u : 0xffu;
@@ -1127,7 +1191,7 @@ VOID AdmissionJobTimingNoteWindows(
   if (adapter == NULL || fence == 0u) return;
   runtime = (ADMISSION_PLATFORM_RUNTIME *)adapter->PlatformRuntime;
   if (runtime == NULL) return;
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   (void)AdmissionJobTimingFlag(&runtime->JobTiming, fence, flags);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
@@ -1139,7 +1203,7 @@ static VOID AdmissionJobAheadNoteRefusalWindows(
     ULONG refusal) {
   KIRQL oldIrql;
   if (runtime == NULL || fence == 0u) return;
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   (void)AdmissionJobTimingAheadRefusal(&runtime->JobTiming, fence, shift,
                                        refusal);
@@ -1235,7 +1299,7 @@ static VOID AdmissionJobTimingPstateWindows(
   ADMISSION_JOB_TIMING_SLOT *slot;
   KIRQL oldIrql;
   ULONGLONG word;
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   word = AdmissionJobTimingPstateWord(runtime);
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   slot = (ADMISSION_JOB_TIMING_SLOT *)AdmissionJobTimingFind(
@@ -1543,7 +1607,7 @@ static VOID AdmissionJobTimingFirmwareWindows(
   ULONG stamps = 0u;
   BOOLEAN ta;
   AdmissionGpuTimestampCaptureWindows(runtime, fence);
-  if (!runtime->JobDiagnostics) return;
+  if (!ADMISSION_JOB_STAMPS_ON(runtime)) return;
   ta = AdmissionRenderTimestampPair(job, 2u, &taStart, &taEnd);
   /* K2 (ring v5): the same stamps the completion ring keeps per process,
    * for every job with a slot, so a foreign process's job (DWM) splits
@@ -6308,6 +6372,9 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
     /* SubmitPath v2 (receipt-only): dxgkrnl knows this fence completed and
      * may submit the next packet; its context still counts it. */
     InterlockedExchange(&adapter->SubmitReportedFence, (LONG)Fence);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+    AdmissionEtwJobQueueWindows(runtime, Fence, (ULONG)Status);
+#endif
     AdmissionGdiReceiptCompleteWindows(adapter, Fence,
         (ULONG)Status, TRUE);
   }
@@ -7816,6 +7883,7 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   AdmissionRcSampleWindows(runtime, result == AppleAgxBackendRuntimeResultOk ?
       ADMISSION_RC_SUBMITTED : ADMISSION_RC_FAILED, 0u, (ULONG)result);
   AdmissionJobTimingMarkWindows(runtime, next, AdmissionJobPhaseBackendAfter);
+  AdmissionEtwJobFlushWindows(runtime);
   if (result != AppleAgxBackendRuntimeResultOk) {
     ULONG flags = 0u;
     (void)AppleAgxRenderFlightCancel(&runtime->Initdata.RenderSharedMemory,next);
@@ -8230,6 +8298,7 @@ AdoptedJob:
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   AdmissionJobTimingMarkWindows(runtime, description.Fence,
       AdmissionJobPhaseBackendAfter);
+  AdmissionEtwJobFlushWindows(runtime);
 #endif
   if (result != AppleAgxBackendRuntimeResultOk)
     AdmissionBackendSubmitResultWindows(
@@ -8829,6 +8898,9 @@ AdoptedKicked:
     }
     AdmissionG4PendingAheadUnbind(adapter);
   }
+#endif
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  AdmissionEtwJobFlushWindows(runtime);
 #endif
   AdmissionPlatformWorkerFinished(runtime);
 }

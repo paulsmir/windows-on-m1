@@ -1,0 +1,83 @@
+"""Single source of the AppleAgx trace events (gpu-line-etw-provider-plan.md).
+
+The KMD's TraceLoggingWrite calls, the decoder and the tests import these
+tables; tests/test_etw_jobdone.py parses the C call and compares it with
+JOB_DONE field by field (name, type, element count, order).
+
+Types: u32 / u64 scalars, ("u64", n) fixed arrays of n elements. Times are
+QPC ticks of the guest (QpcFrequency per event) unless the name says Fw
+(firmware ticks, the counter's frequency with a constant offset: EXP1112).
+"""
+
+KMD_PROVIDER_NAME = "AppleAgx.Kmd"
+KMD_PROVIDER_GUID = "16ed8006-3c68-5e2f-b2d9-d87295371a1b"
+UMD_PROVIDER_NAME = "AppleAgx.Umd"
+UMD_PROVIDER_GUID = "860e899e-fc8e-53c7-d0d9-18e10d6d87be"
+LEVEL = 5
+KEYWORD_JOB_TIMING = 0x1
+
+# ADMISSION_JOB_PHASE order (render_job_timing.h)
+PHASES = ("Submit", "Worker", "BeginBefore", "BeginAfter", "BackendBefore",
+          "KickTa", "Kick3d", "BackendAfter", "FirstProgress", "Complete",
+          "JobEnd", "Notify")
+# ADMISSION_JOB_SUB order
+SUBS = ("Staged", "Copied", "Relocated", "Managed", "Prelude", "Flushed",
+        "Saved", "Released", "SuccessorBound", "TaDone", "TaStamp",
+        "PreludeDone", "PreludeStamp")
+
+# E1 JobDone: one per completed fence of every process, written by the job
+# worker at PASSIVE after the next kick (or before it idles). Every field of
+# the Wom1JobTiming971 v5 slot, then the T2 interrupt stamps, the
+# completion status and the QPC frequency.
+JOB_DONE_EVENT = "JobDone"
+JOB_DONE = (
+    ("Fence", "u32"),
+    ("ProcessId", "u32"),
+    ("DmaBytes", "u32"),
+    ("DelayCount", "u32"),
+    ("ContextToken", "u64"),
+    ("TargetBytes", "u64"),
+    ("Qpc", ("u64", len(PHASES))),
+    ("FwTaStart", "u64"),
+    ("FwTaEnd", "u64"),
+    ("FwPstate3dStart", "u64"),
+    ("FwPstate3dEnd", "u64"),
+    ("FirmwareValid", "u32"),
+    ("CpuBuild", "u32"),
+    ("CpuComplete", "u32"),
+    ("Flags", "u32"),
+    ("AheadRefusals", "u32"),
+    ("Sub", ("u64", len(SUBS))),
+    ("FwStamp3dStart", "u64"),
+    ("FwStamp3dEnd", "u64"),
+    ("FwBlockStart", "u64"),
+    ("FwBlockEnd", "u64"),
+    ("FirmwareStamps", "u32"),
+    ("IsrQpc", "u64"),
+    ("DpcQpc", "u64"),
+    ("Completion", "u32"),
+    ("QpcFrequency", "u64"),
+)
+
+# E2 FrameMark (UMD): one per ExecuteCommandLists and one per Present.
+FRAME_MARK_EVENT = "FrameMark"
+FRAME_KIND_EXECUTE = 1
+FRAME_KIND_PRESENT = 2
+FRAME_MARK = (
+    ("Kind", "u32"),
+    ("Execution", "u64"),
+    ("Present", "u64"),
+    ("LastFence", "u64"),
+    ("Qpc", "u64"),
+)
+
+
+def flat_columns(fields):
+    """Column names of one decoded event: arrays as Name[i]."""
+    columns = []
+    for name, kind in fields:
+        if isinstance(kind, tuple):
+            columns.extend(f"{name}[{i}]" for i in range(kind[1]))
+        else:
+            columns.append(name)
+    return columns

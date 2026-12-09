@@ -106,7 +106,10 @@ def closure(table, roots):
         if name in seen:
             continue
         seen.add(name)
-        for ident in set(re.findall(r"\b([A-Za-z_]\w*)\b", table.get(name, ""))):
+        # calls only: a routine passed by pointer (IoQueueWorkItem, a work
+        # thread) runs later at PASSIVE; DPC and SynchronizeExecution
+        # routines passed by pointer are roots of their own above.
+        for ident in set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", table.get(name, ""))):
             if ident in table and ident not in seen:
                 pending.append(ident)
     return seen

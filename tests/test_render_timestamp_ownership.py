@@ -6,6 +6,7 @@ only OS clock/lock calls replaced; no model of timestamp selection.
 """
 from pathlib import Path
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -54,7 +55,7 @@ typedef struct {
     ULONG JobTimingLock, ComputeTsFence, ComputeTsRequested;
     ULONGLONG ComputeTsCommandVa, ComputeTsWords[4];
     /* fields the sliced KMD functions read since EXP2205/T1 */
-    BOOLEAN JobDiagnostics, PresentTsEnabled;
+    BOOLEAN JobDiagnostics, JobStamps, PresentTsEnabled;
     ULONG SavedStatsFence; unsigned char *SavedStatsData; /* K1: unset here */
     struct {
       ULONG Version, Bytes, Count, Head;
@@ -244,7 +245,9 @@ class RenderTimestampOwnership(unittest.TestCase):
         helpers = ''
         if 'static BOOLEAN AdmissionRenderTimestampPair(' in windows:
             helpers = function(windows, 'static BOOLEAN AdmissionRenderTimestampPair(')
-        capture = '\n'.join(function(windows, name) for name in (
+        # T3: the stamp gate of the timing helpers, from the source
+        capture = '\n' + re.search(r'#define ADMISSION_JOB_STAMPS_ON\(r\)[^\n]*', windows).group(0) + '\n'
+        capture += '\n'.join(function(windows, name) for name in (
             'static VOID AdmissionJobTimingPstateWindows(',
             'static BOOLEAN AdmissionGpuTimestampEndNanoseconds(',
             'static VOID AdmissionGpuTimestampCaptureWindows(',

@@ -113,6 +113,7 @@
   <ItemGroup>
     <ClCompile Include="src\driver.c" />
     <ClCompile Include="src\etw_windows.c" />
+    <ClCompile Include="src\render_etw_queue.c" />
     <ClCompile Include="src\lifecycle.c" />
     <ClCompile Include="src\callbacks.c" />
     <ClCompile Include="src\display.c" />
