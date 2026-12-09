@@ -1,4 +1,5 @@
 #include "render_admission.h"
+#include "render_etw.h"
 #include "render_wow64.h"
 #include "apple_agx_start_policy.h"
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
@@ -1820,6 +1821,7 @@ VOID AdmissionDdiUnload(VOID) {
 #ifdef APPLE_AGX_NATIVE_STAGING
   AdmissionNativeStagingUninitialize();
 #endif
+  AdmissionEtwUnregister();
 }
 
 /* F1-k: the registered DxgkDdiStartDevice. AdmissionDdiStartDevice is

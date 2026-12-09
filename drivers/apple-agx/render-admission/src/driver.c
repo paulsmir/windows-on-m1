@@ -1,4 +1,5 @@
 #include "render_admission.h"
+#include "render_etw.h"
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 #include "render_ddi_status_wrappers.h"
 #endif
@@ -125,10 +126,14 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   /* Mapping is optional when Windows refuses process notification setup. */
   (void)AdmissionNativeStagingInitialize();
 #endif
+  /* T1: before DxgkInitialize, so every later DDI may write; a failed
+   * initialization unloads without DxgkDdiUnload, so it unregisters here. */
+  AdmissionEtwRegister();
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (!NT_SUCCESS(status)) AdmissionNativeStagingUninitialize();
 #endif
+  if (!NT_SUCCESS(status)) AdmissionEtwUnregister();
   AdmissionRecordService(RegistryPath, L"Wom1CleanDxgkInitializeStatus", (ULONG)status);
   return status;
 }
