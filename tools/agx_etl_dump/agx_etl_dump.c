@@ -14,9 +14,12 @@
  * TraceLogging events decode with DecodingSourceTlg: the event name is at
  * TaskNameOffset (tdh.h), also at EventNameOffset on Windows 10 1709+.
  *
+ * T6 records one ETL per provider (one logman session each: the proven
+ * "-p {GUID}" form; Learn leaves the -pf line format unstated), so several
+ * ETLs are opened and ProcessTrace merges them in time order.
  * Build (builder, x64 Developer prompt):
  *   cl /nologo /W4 /WX /O2 agx_etl_dump.c tdh.lib advapi32.lib
- * Usage: agx_etl_dump.exe trace.etl dump.txt
+ * Usage: agx_etl_dump.exe dump.txt kmd.etl [umd.etl ...]
  * Exit: 0 ok, 1 usage/open failure, 3 an undecodable AppleAgx event. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -104,34 +107,44 @@ static VOID WINAPI OnEvent(PEVENT_RECORD record) {
   free(info);
 }
 
+#define AGX_ETL_MAX 8
+
 int wmain(int argc, wchar_t **argv) {
-  EVENT_TRACE_LOGFILEW log;
-  TRACEHANDLE handle;
-  ULONG status;
-  if (argc != 3) {
-    fwprintf(stderr, L"usage: agx_etl_dump trace.etl dump.txt\n");
+  EVENT_TRACE_LOGFILEW log[AGX_ETL_MAX];
+  TRACEHANDLE handle[AGX_ETL_MAX];
+  ULONG status, count, i, lost = 0;
+  if (argc < 3 || argc - 2 > AGX_ETL_MAX) {
+    fwprintf(stderr, L"usage: agx_etl_dump dump.txt kmd.etl [umd.etl ...]\n");
     return 1;
   }
-  if (_wfopen_s(&Out, argv[2], L"w") != 0 || Out == NULL) {
-    fwprintf(stderr, L"agx_etl_dump: cannot write %ls\n", argv[2]);
+  count = (ULONG)(argc - 2);
+  if (_wfopen_s(&Out, argv[1], L"w") != 0 || Out == NULL) {
+    fwprintf(stderr, L"agx_etl_dump: cannot write %ls\n", argv[1]);
     return 1;
   }
   fprintf(Out, "AGX_ETL_DUMP 1\n");
-  ZeroMemory(&log, sizeof(log));
-  log.LogFileName = argv[1];
-  log.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD;
-  log.EventRecordCallback = OnEvent;
-  handle = OpenTraceW(&log);
-  if (handle == INVALID_PROCESSTRACE_HANDLE) {
-    fwprintf(stderr, L"agx_etl_dump: OpenTraceW %lu\n", GetLastError());
-    fclose(Out);
-    return 1;
+  for (i = 0; i < count; ++i) {
+    ZeroMemory(&log[i], sizeof(log[i]));
+    log[i].LogFileName = argv[2 + i];
+    log[i].ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD;
+    log[i].EventRecordCallback = OnEvent;
+    handle[i] = OpenTraceW(&log[i]);
+    if (handle[i] == INVALID_PROCESSTRACE_HANDLE) {
+      fwprintf(stderr, L"agx_etl_dump: OpenTraceW %ls %lu\n", argv[2 + i], GetLastError());
+      while (i--)
+        CloseTrace(handle[i]);
+      fclose(Out);
+      return 1;
+    }
   }
-  status = ProcessTrace(&handle, 1, NULL, NULL);
-  CloseTrace(handle);
+  status = ProcessTrace(handle, count, NULL, NULL);
+  for (i = 0; i < count; ++i) {
+    lost += log[i].EventsLost;
+    CloseTrace(handle[i]);
+  }
   fclose(Out);
   fwprintf(stderr, L"agx_etl_dump: events=%llu failures=%llu status=%lu lost=%lu\n",
-           Events, Failures, status, log.EventsLost);
+           Events, Failures, status, lost);
   if (status != ERROR_SUCCESS)
     return 1;
   return Failures ? 3 : 0;
