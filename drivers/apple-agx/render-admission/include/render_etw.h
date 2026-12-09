@@ -36,13 +36,14 @@ int AdmissionEtwJobTimingEnabled(void);
 
 /* T3 E1 JobDone: a copy of the job's timing slot (taken under
  * JobTimingLock, written after it is released), its T2 interrupt stamps,
- * the completion status (AppleAgxBackendCompletion*) and the QPC frequency.
+ * the completion status (AppleAgxBackendCompletion*), the job info (T5) and
+ * the QPC frequency.
  * Field order: tools/agx_etw_schema.py JOB_DONE. PASSIVE only, no lock held:
  * the payload lives on the job worker's stack (nonpaged kernel stack). */
 typedef struct _ADMISSION_ETW_JOB {
   ADMISSION_JOB_TIMING_SLOT Slot;
   unsigned long long IsrQpc, DpcQpc, QpcFrequency;
-  unsigned int Completion, Reserved;
+  unsigned int Completion, JobInfo; /* JobInfo: ADMISSION_JOB_INFO_* */
 } ADMISSION_ETW_JOB;
 void AdmissionEtwJobDone(const ADMISSION_ETW_JOB *Job);
 

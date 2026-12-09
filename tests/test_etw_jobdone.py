@@ -44,6 +44,7 @@ MEMBER = {
     "FwBlockEnd": "s->FirmwareStampBlockEnd",
     "FirmwareStamps": "s->FirmwareStamps", "IsrQpc": "Job->IsrQpc",
     "DpcQpc": "Job->DpcQpc", "Completion": "Job->Completion",
+    "JobInfo": "Job->JobInfo",
     "QpcFrequency": "Job->QpcFrequency",
 }
 
@@ -156,6 +157,7 @@ int main(void) {
   printf("X IsrQpc %llu\n", job.IsrQpc);
   printf("X DpcQpc %llu\n", job.DpcQpc);
   printf("X Completion %u\n", job.Completion);
+  printf("X JobInfo %u\n", job.JobInfo);
   printf("X QpcFrequency %llu\n", job.QpcFrequency);
   return 0;
 }
@@ -183,6 +185,7 @@ typedef struct {
 static int depth, locks, enabled, enable_checks, events;
 static unsigned seen_fence[64], seen_completion[64];
 static unsigned long long seen_isr[64], seen_kick[64];
+static unsigned seen_info[64];
 static void KeAcquireSpinLock(KSPIN_LOCK *l, KIRQL *o) { (void)l; *o = 0; assert(depth == 0); ++depth; ++locks; }
 static void KeReleaseSpinLock(KSPIN_LOCK *l, KIRQL o) { (void)l; (void)o; assert(depth == 1); --depth; }
 #define RtlCopyMemory memcpy
@@ -194,6 +197,7 @@ void AdmissionEtwJobDone(const ADMISSION_ETW_JOB *job) {
   seen_completion[events] = job->Completion;
   seen_isr[events] = job->IsrQpc;
   seen_kick[events] = job->Slot.Qpc[AdmissionJobPhaseBackendAfter];
+  seen_info[events] = job->JobInfo;
   ++events;
 }
 BODY
@@ -203,7 +207,8 @@ static void job(unsigned fence, unsigned pid) {
   assert(AdmissionJobTimingMark(&r.JobTiming, fence, AdmissionJobPhaseBackendAfter, 100u * fence + 10u));
   assert(AdmissionJobTimingMark(&r.JobTiming, fence, AdmissionJobPhaseComplete, 100u * fence + 90u));
   assert(AdmissionJobIrqStampComplete(&r.JobIrqStamps, fence, 100u * fence + 10u,
-                                      100u * fence + 90u, 100u * fence + 80u, 100u * fence + 85u));
+                                      100u * fence + 90u, 100u * fence + 80u, 100u * fence + 85u,
+                                      pid == 4u ? 0u : ADMISSION_JOB_INFO_UMD_BATCH));
 }
 int main(void) {
   unsigned i;
@@ -230,6 +235,7 @@ int main(void) {
   assert(seen_fence[0] == 10u && seen_fence[1] == 11u && seen_fence[2] == 12u);
   assert(seen_completion[2] == 1u && seen_completion[0] == 0u);
   assert(seen_isr[1] == 1180u && seen_kick[1] == 1110u);
+  assert(seen_info[0] == ADMISSION_JOB_INFO_UMD_BATCH && seen_info[1] == 0u);
   AdmissionEtwJobFlushWindows(&r);
   assert(events == 3);
   /* a fence whose slot the ring reused: counted, not written */

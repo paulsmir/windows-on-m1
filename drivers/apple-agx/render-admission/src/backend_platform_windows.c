@@ -1042,9 +1042,15 @@ static VOID AdmissionJobIrqStampWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
   KIRQL oldIrql;
   ULONGLONG isr, dpc, kick = 0ULL, complete = 0ULL;
   const ADMISSION_JOB_TIMING_SLOT *slot;
+  const APPLE_AGX_BACKEND_JOB_IMAGE *job = &runtime->Backend.PendingJob;
+  ULONG info;
   if (runtime == NULL || fence == 0u || !runtime->JobStamps ||
       AdmissionJobIrqStampFind(&runtime->JobIrqStamps, fence) != NULL)
     return;
+  /* T5: PendingJob is the completing job here (an adopted depth-2
+   * successor became it above), as for AdmissionJobTimingFirmwareWindows. */
+  info = (job->Kind == AppleAgxBackendJobCompute ? ADMISSION_JOB_INFO_COMPUTE : 0u) |
+         (job->CommandVa != 0ULL ? ADMISSION_JOB_INFO_UMD_BATCH : 0u);
   isr = (ULONGLONG)InterlockedExchange64(&runtime->IrqLastIsrQpc, 0);
   dpc = (ULONGLONG)InterlockedExchange64(&runtime->IrqLastDpcQpc, 0);
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
@@ -1055,7 +1061,7 @@ static VOID AdmissionJobIrqStampWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
   }
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
   (void)AdmissionJobIrqStampComplete(&runtime->JobIrqStamps, fence, kick,
-                                     complete, isr, dpc);
+                                     complete, isr, dpc, info);
 }
 #endif
 
@@ -1103,7 +1109,7 @@ static VOID AdmissionEtwJobFlushWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
       job.DpcQpc = irq != NULL ? irq->DpcQpc : 0ULL;
       job.QpcFrequency = runtime->JobTiming.QpcFrequency;
       job.Completion = next.Completion;
-      job.Reserved = 0u;
+      job.JobInfo = irq != NULL ? irq->Info : 0u;
       ++runtime->EtwQueue.Written;
       found = TRUE;
     } else {

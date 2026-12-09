@@ -210,9 +210,14 @@ int AdmissionJobTimingSub(ADMISSION_JOB_TIMING_STATE *State,
  * fence. A stamp is kept only inside [Kick, Complete] of the job, with
  * Isr <= Dpc; otherwise both are 0 (the completion was polled, or the
  * interrupt belonged to another job): never a stale value. First record of
- * a fence wins (a retried completion finds its stamps taken). */
+ * a fence wins (a retried completion finds its stamps taken).
+ * T5: Info records what the job image says at its completion and the slot
+ * does not: ADMISSION_JOB_INFO_* (the trace decoder rebuilds the UMD's
+ * completion records from it: kind, and whether a UMD batch). */
+#define ADMISSION_JOB_INFO_COMPUTE 0x1u
+#define ADMISSION_JOB_INFO_UMD_BATCH 0x2u
 typedef struct _ADMISSION_JOB_IRQ_STAMP {
-  unsigned int Fence, Reserved;
+  unsigned int Fence, Info;
   unsigned long long IsrQpc, DpcQpc;
 } ADMISSION_JOB_IRQ_STAMP;
 typedef struct _ADMISSION_JOB_IRQ_STAMPS {
@@ -222,7 +227,7 @@ typedef struct _ADMISSION_JOB_IRQ_STAMPS {
 int AdmissionJobIrqStampComplete(ADMISSION_JOB_IRQ_STAMPS *Stamps,
     unsigned int Fence, unsigned long long KickQpc,
     unsigned long long CompleteQpc, unsigned long long IsrQpc,
-    unsigned long long DpcQpc);
+    unsigned long long DpcQpc, unsigned int Info);
 const ADMISSION_JOB_IRQ_STAMP *AdmissionJobIrqStampFind(
     const ADMISSION_JOB_IRQ_STAMPS *Stamps, unsigned int Fence);
 

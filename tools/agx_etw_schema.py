@@ -15,6 +15,9 @@ UMD_PROVIDER_NAME = "AppleAgx.Umd"
 UMD_PROVIDER_GUID = "860e899e-fc8e-53c7-d0d9-18e10d6d87be"
 LEVEL = 5
 KEYWORD_JOB_TIMING = 0x1
+# JobDone JobInfo bits (render_job_timing.h ADMISSION_JOB_INFO_*)
+JOB_INFO_COMPUTE = 0x1
+JOB_INFO_UMD_BATCH = 0x2
 
 # ADMISSION_JOB_PHASE order (render_job_timing.h)
 PHASES = ("Submit", "Worker", "BeginBefore", "BeginAfter", "BackendBefore",
@@ -56,6 +59,7 @@ JOB_DONE = (
     ("IsrQpc", "u64"),
     ("DpcQpc", "u64"),
     ("Completion", "u32"),
+    ("JobInfo", "u32"),
     ("QpcFrequency", "u64"),
 )
 

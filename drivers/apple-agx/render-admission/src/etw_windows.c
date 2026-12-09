@@ -65,5 +65,6 @@ void AdmissionEtwJobDone(const ADMISSION_ETW_JOB *Job) {
       TraceLoggingUInt64(Job->IsrQpc, "IsrQpc"),
       TraceLoggingUInt64(Job->DpcQpc, "DpcQpc"),
       TraceLoggingUInt32(Job->Completion, "Completion"),
+      TraceLoggingUInt32(Job->JobInfo, "JobInfo"),
       TraceLoggingUInt64(Job->QpcFrequency, "QpcFrequency"));
 }

@@ -41,13 +41,14 @@ const ADMISSION_JOB_TIMING_SLOT *AdmissionJobTimingFind(
 
 int AdmissionJobIrqStampComplete(ADMISSION_JOB_IRQ_STAMPS *stamps,
     unsigned int fence, unsigned long long kick, unsigned long long complete,
-    unsigned long long isr, unsigned long long dpc) {
+    unsigned long long isr, unsigned long long dpc, unsigned int info) {
   ADMISSION_JOB_IRQ_STAMP *slot;
   if (!stamps || !fence) return 0;
   slot = &stamps->Slot[fence % ADMISSION_JOB_TIMING_CAPACITY];
   if (slot->Fence == fence) return 0;
   timing_zero(slot, sizeof(*slot));
   slot->Fence = fence;
+  slot->Info = info;
   if (!kick || !complete || kick > complete || isr < kick || isr > complete)
     return 1;
   slot->IsrQpc = isr;
