@@ -67,7 +67,9 @@ tools/agx_dispatch_join.py) keys the split-arm run like the Apple table:
   groups by dispatch count; the counts must tile exactly.
 - A dispatch's position is its index in its group.
 - Own ms is the per-dispatch mean over the frames of the window (--window,
-  default 14 84 s after the first present, the EXP3161 window). Only frames
+  default 14 84 s, the EXP3161 window, after --anchor: gap = agx_gm_perf.py's
+  present after the last >= 1 s gap in the first 60 s, the default; first =
+  the first present). Only frames
   with the most common (runs, shader, kind, grid) signature count, and only
   if every dispatch is timed: a frame with an unsplit, untimed or two-job
   dispatch is dropped whole.
@@ -464,11 +466,26 @@ def _check_complete(events, pid, marks):
         raise DumpError('no JobDone before the second present: the KMD ETL wrapped')
 
 
-def _window_frames(marks, hz, window, skip):
-    """Indices of frames [marks[i], marks[i+1]) inside the window (s after the first present)."""
+def _anchor(marks, hz):
+    """agx_gm_perf.py's anchor: the present after the last gap of at least 1 s within
+    the first 60 s (the loading screen and shader-compile stalls end there; the
+    benchmark camera is time-based from that point)."""
+    anchor = marks[0]
+    for a, b in zip(marks, marks[1:]):
+        if a - marks[0] > 60 * hz:
+            break
+        if b - a >= hz:
+            anchor = b
+    return anchor
+
+
+def _window_frames(marks, hz, window, skip, anchor='gap'):
+    """Indices of frames [marks[i], marks[i+1]) inside the window (s after the anchor:
+    'gap' = agx_gm_perf.py's, 'first' = the first present)."""
     if window is None:
         return list(range(int(len(marks) * skip), len(marks) - 1))
-    lo, hi = marks[0] + window[0] * hz, marks[0] + window[1] * hz
+    t0 = _anchor(marks, hz) if anchor == 'gap' else marks[0]
+    lo, hi = t0 + window[0] * hz, t0 + window[1] * hz
     return [i for i in range(len(marks) - 1) if lo <= marks[i] and marks[i + 1] <= hi]
 
 
@@ -532,12 +549,12 @@ def _assign_groups(run_counts, groups):
     return out
 
 
-def unsplit_runs(events, window=(14, 84), skip=0.3):
+def unsplit_runs(events, window=(14, 84), skip=0.3, anchor='gap'):
     """Calibration source: per compute run, the mean firmware compute ms per frame of an
     unsplit run (no Dispatch events needed; runs are cut at render jobs)."""
     pid, marks, hz = _target(events)
     _check_complete(events, pid, marks)
-    frames = _window_frames(marks, hz, window, skip)
+    frames = _window_frames(marks, hz, window, skip, anchor)
     jobs = _umd_jobs(events, pid)
     items = [(f['Qpc[%d]' % PHASE['Submit']], 'c' if f['JobInfo'] & schema.JOB_INFO_COMPUTE else 'r', f)
              for f in jobs]
@@ -553,12 +570,13 @@ def unsplit_runs(events, window=(14, 84), skip=0.3):
         raise DumpError('no timed frames in the calibration window')
     nruns = max(sums, key=lambda n: (len(sums[n]), n))
     keep = sums[nruns]
-    return dict(pid=pid, frames_in_window=len(frames), frames=len(keep), untimed_frames=untimed,
+    return dict(pid=pid, frames_in_window=len(frames), frames=len(keep), untimed_frames=untimed, anchor=anchor,
+                anchor_s=((_anchor(marks, hz) if anchor == 'gap' else marks[0]) - marks[0]) / hz,
                 other_run_counts={n: len(v) for n, v in sums.items() if n != nruns},
                 run_ms=[statistics.mean(f[r] for f in keep) for r in range(nruns)])
 
 
-def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3):
+def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3, anchor='gap'):
     """The per-dispatch table in line 2's EXP3161 Table B key: (group, position in
     group, shader, kind, grid, threads), means over the modal frames of the window,
     and the proportional calibration own x (unsplit run ms / split run ms) per compute
@@ -566,7 +584,7 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
     does on Apple)."""
     pid, marks, hz = _target(events)
     _check_complete(events, pid, marks)
-    frames = _window_frames(marks, hz, window, skip)
+    frames = _window_frames(marks, hz, window, skip, anchor)
     ds = sorted((f for _, name, p, f in events if name == schema.DISPATCH_EVENT and p == pid),
                 key=lambda f: (f['Qpc'], f['Sequence']))
     if not ds:
@@ -621,7 +639,8 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
              for r in range(nruns)]
     split_ms = [extra[r] + sum(own[k] for k, x in enumerate(base) if x[0] == r) for r in range(nruns)]
     counts = [sum(1 for x in base if x[0] == r) for r in range(nruns)]
-    summary = dict(pid=pid, frames_in_window=len(frames), frames=n, skipped_frames=skipped,
+    summary = dict(pid=pid, frames_in_window=len(frames), frames=n, skipped_frames=skipped, anchor=anchor,
+                   anchor_s=((_anchor(marks, hz) if anchor == 'gap' else marks[0]) - marks[0]) / hz,
                    other_signatures=sum(len(v) for s, v in per_sig.items() if s != sig),
                    window_s=list(window) if window else None, runs=nruns, run_dispatches=counts,
                    run_split_ms=split_ms, run_extra_ms=extra)
@@ -672,7 +691,9 @@ def main():
     parser.add_argument('--calibrate', help='the unsplit run (dump) of the same boot for --group-table')
     parser.add_argument('--groups', help='group names and dispatch counts, e.g. C0=134,C2=44,C4=1,C6=6')
     parser.add_argument('--window', nargs=2, type=float, metavar=('LO', 'HI'), default=[14.0, 84.0],
-                        help='--group-table window, s after the first present (default 14 84)')
+                        help='--group-table window, s after the anchor (default 14 84)')
+    parser.add_argument('--anchor', choices=('gap', 'first'), default='gap',
+                        help="--group-table window anchor: agx_gm_perf.py's (default) or the first present")
     args = parser.parse_args()
     try:
         with open(args.dump, errors='ignore') as handle:
@@ -685,9 +706,9 @@ def main():
             calibration = None
             if args.calibrate:
                 with open(args.calibrate, errors='ignore') as handle:
-                    calibration = unsplit_runs(read_dump(handle), tuple(args.window))
+                    calibration = unsplit_runs(read_dump(handle), tuple(args.window), anchor=args.anchor)
             groups = parse_groups(args.groups) if args.groups else None
-            rows, summary = group_table(events, calibration, groups, tuple(args.window))
+            rows, summary = group_table(events, calibration, groups, tuple(args.window), anchor=args.anchor)
         except DumpError as error:
             print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
             return 2

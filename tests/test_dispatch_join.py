@@ -51,7 +51,7 @@ C2,12,0,aaaa000000000001,d,391x1x1,256x1x1,0.70,0,0,0,0.66,0,0,0.6,0,0
 """
 
 
-def model(plan, frames=40, slow_first=False, edit=None, split_flag=lambda n: 1):
+def model(plan, frames=40, slow_first=False, edit=None, split_flag=lambda n: 1, gap_after=None):
     lines = ["AGX_ETL_DUMP 1\n"]
     t, fence, seq = 10 * HZ, 900, 0
     for n in range(frames + 1):
@@ -85,7 +85,7 @@ def model(plan, frames=40, slow_first=False, edit=None, split_flag=lambda n: 1):
             lines.append("EVENT {%s} JobDone pid=7 %s\n" % (
                 schema.KMD_PROVIDER_GUID, " ".join("%s=%d" % kv for kv in f.items())))
             cursor += int(ms * MS) + MS // 2
-        t += 30 * MS
+        t += 30 * MS + (2 * HZ if n == gap_after else 0)  # a loading / shader-compile stall
     return etw.read_dump(lines), lines
 
 
@@ -166,6 +166,21 @@ class GroupTableTests(unittest.TestCase):
         self.assertEqual(summary["frames"], kept_frames() - 1)
         self.assertEqual(rows[0]["groups"], "391x1x1")
         self.assertAlmostEqual(float(rows[0]["own_ms"]), 1.0, places=3)
+
+    def test_window_anchors_after_the_last_long_gap_like_agx_gm_perf(self):
+        slow = lambda n: [s[:-1] + (s[-1] * 3,) for s in SPLIT] if n < 3 else SPLIT  # loading frames (3x)
+        split, _ = model(slow, gap_after=2)
+        unsplit, _ = model(UNSPLIT, gap_after=2)
+        cal = etw.unsplit_runs(unsplit, (0.0, 0.6))
+        rows, summary = etw.group_table(split, cal, etw.parse_groups(GROUPS), (0.0, 0.6))
+        marks = [10 * HZ + i * 30 * MS + (2 * HZ if i > 2 else 0) for i in range(41)]
+        self.assertEqual(etw._anchor(marks, HZ), marks[3])
+        self.assertAlmostEqual(summary["anchor_s"], 2.09, places=3)
+        self.assertEqual(summary["frames"], 20)  # frames 3..22 end within anchor + 0.6 s
+        self.assertAlmostEqual(float(rows[0]["own_ms"]), 1.0, places=3)  # no loading frame inside
+        rows, summary = etw.group_table(split, None, None, (0.0, 0.6), anchor="first")
+        self.assertEqual(summary["frames"], 2)  # the first present: frames 0 and 1 only (then the gap)
+        self.assertAlmostEqual(float(rows[0]["own_ms"]), 3.0, places=3)
 
     def test_a_wrapped_etl_is_refused(self):
         _, lines = model(SPLIT)
