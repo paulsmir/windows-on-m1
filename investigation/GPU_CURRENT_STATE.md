@@ -9623,3 +9623,10 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - EXP3156 (3069 dead-block skips, AGX-D69-2e79fba18-signed): DROP. Frame-D on-pooled +0.0054 ms, CI [-0.0189, 0.0303]; predicted gain 0.03 to 0.09 ms not seen. 3069 retired. The NOJMP BUILD verdict of EXP3151 did not transfer to our traversal shader; the dead-block lever is closed.
 - Frame budget on 3067 (EXP3152 timing): compute 11.06 ms (C0 5.7, C2 2.7, C4 2.0, C6 0.6), R1+R3 3.90, R5 1.73, small renders 0.42, detection 0.46. Gap to macOS ~1.5 ms. Next causal target: per-dispatch compute cost against Metal, needs the ETW trace provider (design accepted, code not started).
 - Settle: BOOTQ passes 18.6 to 19.5 min after boot regardless of the minimum (guest update/AppX activity at ~7/11/14 min). Owner allowed a ~2 min minimum; disabling the four guest scheduled tasks waits for his yes.
+
+## UPDATE 2026-12-09T02:58:05Z (architect): 3070 series PARTIAL, parked
+
+- EXP3157-3160 (3070, KIT-ONE-v1.1, sealed stall2b): PARTIAL. Frame 2 by slot: off 3.243 / on 2.870 / on 3.066 / off 3.225 s. P1 +0.373 s, P2 +0.159 s (KEEP needs >= 0.25 in both pairs). All other terms hold: max_sleepers=1, dtw_max <= 2.1 ms, bind not worse. The 3068 defect is fixed.
+- Ruling: 3070 parked, not promoted, not retired; no third pair (launch-time lever, no GravityMark effect). STANDING stays 30.0.3067.0.
+- Tool defect found and fixed on the way: lastknown_fresh6 misread a launch time across 00:00Z (EXP3157 arm 1 held before any kit step); lastknown_fresh7 with three fixtures, chain template v8.
+- Active line: ETW trace provider (line 1, T1-T6). Line 2: one offline pass on why the EXP3151 gain did not transfer, then a list of missing macOS per-dispatch data. No hardware queued.
