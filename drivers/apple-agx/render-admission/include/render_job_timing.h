@@ -202,6 +202,30 @@ int AdmissionJobTimingAheadRefusal(ADMISSION_JOB_TIMING_STATE *State,
 int AdmissionJobTimingSub(ADMISSION_JOB_TIMING_STATE *State,
     unsigned int Fence, ADMISSION_JOB_SUB Sub, unsigned long long Qpc);
 
+/* T2 (gpu-line-etw-provider-plan.md): the mailbox interrupt's stamps of a
+ * job, kept beside the timing ring and NOT in its slots, so the
+ * Wom1JobTiming971 receipt keeps its v5 layout. The ISR and the DPC store
+ * only a runtime-wide QPC (plain stores, no lock at DIRQL); the worker takes
+ * and clears both at the job's completion and records them here, indexed by
+ * fence. A stamp is kept only inside [Kick, Complete] of the job, with
+ * Isr <= Dpc; otherwise both are 0 (the completion was polled, or the
+ * interrupt belonged to another job): never a stale value. First record of
+ * a fence wins (a retried completion finds its stamps taken). */
+typedef struct _ADMISSION_JOB_IRQ_STAMP {
+  unsigned int Fence, Reserved;
+  unsigned long long IsrQpc, DpcQpc;
+} ADMISSION_JOB_IRQ_STAMP;
+typedef struct _ADMISSION_JOB_IRQ_STAMPS {
+  ADMISSION_JOB_IRQ_STAMP Slot[ADMISSION_JOB_TIMING_CAPACITY];
+} ADMISSION_JOB_IRQ_STAMPS;
+/* Returns 1 when the fence was recorded (with or without valid stamps). */
+int AdmissionJobIrqStampComplete(ADMISSION_JOB_IRQ_STAMPS *Stamps,
+    unsigned int Fence, unsigned long long KickQpc,
+    unsigned long long CompleteQpc, unsigned long long IsrQpc,
+    unsigned long long DpcQpc);
+const ADMISSION_JOB_IRQ_STAMP *AdmissionJobIrqStampFind(
+    const ADMISSION_JOB_IRQ_STAMPS *Stamps, unsigned int Fence);
+
 /* rc83: EXP2010-EXP2012 exported Wom1JobTiming971 after the benchmark had
  * ended, so its 64 slots held DWM's idle-desktop jobs (EXP2012: 54 dwm, 1
  * explorer, 0 GravityMark; the ring spanned 1.75 s). The export also

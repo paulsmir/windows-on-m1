@@ -39,6 +39,30 @@ const ADMISSION_JOB_TIMING_SLOT *AdmissionJobTimingFind(
   return 0;
 }
 
+int AdmissionJobIrqStampComplete(ADMISSION_JOB_IRQ_STAMPS *stamps,
+    unsigned int fence, unsigned long long kick, unsigned long long complete,
+    unsigned long long isr, unsigned long long dpc) {
+  ADMISSION_JOB_IRQ_STAMP *slot;
+  if (!stamps || !fence) return 0;
+  slot = &stamps->Slot[fence % ADMISSION_JOB_TIMING_CAPACITY];
+  if (slot->Fence == fence) return 0;
+  timing_zero(slot, sizeof(*slot));
+  slot->Fence = fence;
+  if (!kick || !complete || kick > complete || isr < kick || isr > complete)
+    return 1;
+  slot->IsrQpc = isr;
+  if (dpc >= isr && dpc <= complete) slot->DpcQpc = dpc;
+  return 1;
+}
+
+const ADMISSION_JOB_IRQ_STAMP *AdmissionJobIrqStampFind(
+    const ADMISSION_JOB_IRQ_STAMPS *stamps, unsigned int fence) {
+  const ADMISSION_JOB_IRQ_STAMP *slot;
+  if (!stamps || !fence) return 0;
+  slot = &stamps->Slot[fence % ADMISSION_JOB_TIMING_CAPACITY];
+  return slot->Fence == fence ? slot : 0;
+}
+
 int AdmissionJobTimingMark(ADMISSION_JOB_TIMING_STATE *state,
     unsigned int fence, ADMISSION_JOB_PHASE phase, unsigned long long qpc) {
   ADMISSION_JOB_TIMING_SLOT *slot =

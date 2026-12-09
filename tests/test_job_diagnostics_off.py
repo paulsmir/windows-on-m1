@@ -92,11 +92,15 @@ typedef unsigned char BOOLEAN;
 #define ADMISSION_JOB_CPU_CLASSES 256
 struct context {unsigned unused;};
 typedef struct context ADMISSION_RENDER_CONTEXT;
-typedef struct {unsigned JobDiagnostics; unsigned JobTimingLock;
+typedef struct {unsigned JobDiagnostics, JobStamps; unsigned JobTimingLock;
  ADMISSION_JOB_TIMING_STATE JobTiming; unsigned char JobCpuClass[256];} ADMISSION_PLATFORM_RUNTIME;
 typedef struct {void *PlatformRuntime;} ADMISSION_CONTEXT;
 static unsigned clocks,locks,cpus;
 static ULONGLONG AdmissionJobQpc(void) {return ++clocks;}
+/* T2: no trace session, so JobStamps follows JobDiagnostics alone */
+static int AdmissionEtwJobTimingEnabled(void) {return 0;}
+#define TRUE 1
+#define FALSE 0
 static void KeAcquireSpinLock(unsigned *p,KIRQL *i) {(void)p;*i=0;++locks;}
 static void KeReleaseSpinLock(unsigned *p,KIRQL i) {(void)p;(void)i;}
 static ULONG KeGetCurrentProcessorNumberEx(void *p) {(void)p;++cpus;return 0;}

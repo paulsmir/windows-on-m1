@@ -1,5 +1,6 @@
 #include "render_admission.h"
 #include "render_job_timing.h"
+#include "render_etw.h"
 #include "render_job_ahead.h"
 #include "render_job_window.h"
 #include "render_rc_progress.h"
@@ -162,6 +163,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   KSPIN_LOCK JobTimingLock;
   ADMISSION_JOB_TIMING_STATE JobTiming;
   ADMISSION_JOB_TIMING_STATE JobTimingSnapshot;
+  /* T2: the worker's own (written and read only by the job worker). */
+  ADMISSION_JOB_IRQ_STAMPS JobIrqStamps;
   ULONG JobTimingWorkers;
   /* rc81 receipt: efficiency class + 1 of each processor index (0 =
    * unknown), from the processor-core topology read at start. */
@@ -214,6 +217,10 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * sleeping. Inert without the ACPI line (MailboxIrqArmed stays 0). */
   BOOLEAN IrqCompletion;
   volatile LONG IrqWakePending;
+  /* T2: the last mailbox ISR / DPC QPC, stored only while JobStamps (plain
+   * aligned 64-bit stores at DIRQL/DISPATCH, no lock); the job worker takes
+   * and clears both at each completion (AdmissionJobIrqStampWindows). */
+  volatile LONG64 IrqLastIsrQpc, IrqLastDpcQpc;
   /* Default-on plan: the ISR and DPC reach this runtime (and through it the
    * ASC mapping) only through Adapter->MailboxIsrRuntime, see there.
    * IrqOverflowLatch: the ISR dropped a message at a full ring; the worker
@@ -550,6 +557,10 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_JOB_WINDOW_KICK_FAILURE Depth2KickFailure;
   /* Diagnostic switches never follow functional depth/window switches. */
   BOOLEAN JobDiagnostics;
+  /* T2: the job's timing stamps are taken (Wom1JobDiagnostics, or a trace
+   * session enabling AppleAgx.Kmd JobTiming); refreshed at each job start,
+   * read by the mailbox ISR/DPC. */
+  BOOLEAN JobStamps;
   /* T1 (Wom1PresentTimestamps = 1, diagnostic): KMD present compute jobs
    * record their firmware start/end (the GPU timestamp clock of the UMD's
    * measure-gpu-stages) in a ring exported as Wom1PresentTs. */
@@ -989,6 +1000,8 @@ VOID AdmissionJobTimingStartWindows(ADMISSION_CONTEXT *adapter,
     return;
   runtime = (ADMISSION_PLATFORM_RUNTIME *)adapter->PlatformRuntime;
   if (runtime == NULL) return;
+  runtime->JobStamps =
+      runtime->JobDiagnostics || AdmissionEtwJobTimingEnabled() ? TRUE : FALSE;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   (void)AdmissionJobTimingBegin(&runtime->JobTiming, fence, pid,
       (ULONGLONG)(ULONG_PTR)context, dmaBytes, qpc);
@@ -1011,6 +1024,33 @@ static VOID AdmissionJobTimingMarkWindows(
   if (phase == AdmissionJobPhaseWorker) AdmissionPreemptTracePickup(runtime, fence);
 #endif
 }
+
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* T2: at the job's completion (job worker, PASSIVE), take and clear the
+ * mailbox ISR/DPC stamps and record them for Fence against its kick and
+ * completion stamps. A retried completion finds its fence recorded and
+ * leaves the next job's interrupt stamps in place. */
+static VOID AdmissionJobIrqStampWindows(ADMISSION_PLATFORM_RUNTIME *runtime,
+                                        ULONG fence) {
+  KIRQL oldIrql;
+  ULONGLONG isr, dpc, kick = 0ULL, complete = 0ULL;
+  const ADMISSION_JOB_TIMING_SLOT *slot;
+  if (runtime == NULL || fence == 0u || !runtime->JobStamps ||
+      AdmissionJobIrqStampFind(&runtime->JobIrqStamps, fence) != NULL)
+    return;
+  isr = (ULONGLONG)InterlockedExchange64(&runtime->IrqLastIsrQpc, 0);
+  dpc = (ULONGLONG)InterlockedExchange64(&runtime->IrqLastDpcQpc, 0);
+  KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
+  slot = AdmissionJobTimingFind(&runtime->JobTiming, fence);
+  if (slot != NULL) {
+    kick = slot->Qpc[AdmissionJobPhaseBackendAfter];
+    complete = slot->Qpc[AdmissionJobPhaseComplete];
+  }
+  KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
+  (void)AdmissionJobIrqStampComplete(&runtime->JobIrqStamps, fence, kick,
+                                     complete, isr, dpc);
+}
+#endif
 
 /* rc83 receipt v3: a sub-interval stamp (first wins). */
 static VOID AdmissionJobTimingSubAtWindows(
@@ -3189,6 +3229,9 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformMailboxInterrupt(
     return FALSE;
   }
   runtime->IrqRx.IsrMessages += moved;
+  /* T2: a plain store; KeQueryPerformanceCounter is callable at DIRQL. */
+  if (moved != 0u && runtime->JobStamps)
+    runtime->IrqLastIsrQpc = (LONG64)AdmissionJobQpc();
   if (moved != 0u && runtime->IrqCompletion && Context->InterfaceValid &&
       Context->Interface.DxgkCbQueueDpc != NULL) {
     runtime->IrqRx.DpcQueued++;
@@ -3209,6 +3252,8 @@ _Use_decl_annotations_ VOID AdmissionPlatformMailboxDpc(ADMISSION_CONTEXT *Conte
       InterlockedCompareExchange(&runtime->MailboxIrqArmed, 0, 0) == 0)
     return;
   runtime->IrqRx.DpcWakes++;
+  if (runtime->JobStamps)
+    runtime->IrqLastDpcQpc = (LONG64)AdmissionJobQpc();
   InterlockedExchange(&runtime->IrqWakePending, 1);
   KeSetEvent(&runtime->JobPollTimerEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -6021,6 +6066,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendComplete(
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   AdmissionJobTimingMarkWindows(runtime, Fence, AdmissionJobPhaseComplete);
+  AdmissionJobIrqStampWindows(runtime, Fence);
   AdmissionJobTimingCpuWindows(runtime, Fence, TRUE);
 #endif
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)

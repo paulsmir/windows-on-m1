@@ -69,6 +69,7 @@ MODEL = r'''
 /* WDK-width types; no host unsigned-long substitution for ULONG/LONG. */
 typedef unsigned int ULONG;
 typedef int LONG;
+typedef long long LONG64;
 typedef unsigned long long ULONGLONG, ULONG64;
 typedef unsigned char UCHAR, BOOLEAN;
 typedef void *PVOID, *HANDLE;
@@ -87,6 +88,8 @@ typedef struct {
   volatile LONG IrqRingHead, IrqRingTail;
   ADMISSION_IRQ_RX_RECEIPT IrqRx;
   BOOLEAN IrqCompletion;
+  BOOLEAN JobStamps; /* T2: off here, the interrupt stamps are tested apart */
+  volatile LONG64 IrqLastIsrQpc, IrqLastDpcQpc;
 } ADMISSION_PLATFORM_RUNTIME;
 typedef struct {
   volatile LONG InterruptReady, InterruptIngressEnabled;
@@ -104,6 +107,7 @@ static LONG InterlockedCompareExchange(volatile LONG *t, LONG x, LONG c) {
 }
 static LONG InterlockedExchange(volatile LONG *t, LONG v) { LONG old = *t; *t = v; return old; }
 static LONG InterlockedIncrement(volatile LONG *t) { return ++*t; }
+static ULONGLONG AdmissionJobQpc(void) { return 1u; }
 static LONG InterlockedOr(volatile LONG *t, LONG v) { LONG old = *t; *t |= v; return old; }
 
 /* The model ASC: an outbox FIFO behind an MMIO window that may be unmapped. */
