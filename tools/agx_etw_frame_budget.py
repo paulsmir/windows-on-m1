@@ -8,7 +8,7 @@ Usage: agx_etw_frame_budget.py DUMP.txt [--skip 0.3] [--csv frames.csv]
        agx_etw_frame_budget.py SPLIT.txt --group-table ours.csv --calibrate UNSPLIT.txt \
            --groups C0=134,C2=44,C4=1,C6=6 [--window 14 84]
 
-DUMP.txt is the text dump of the ETL written by tools/agx_etl_dump (a TDH
+DUMP.txt (or DUMP.txt.gz) is the text dump of the ETL written by tools/agx_etl_dump (a TDH
 reader on the builder; Learn names WPA, not tracerpt, as the TraceLogging
 viewer). Format v1: the first line "AGX_ETL_DUMP 1", then one line per
 event of the two AppleAgx providers:
@@ -84,6 +84,7 @@ schema's, or an event whose field names differ from tools/agx_etw_schema.py.
 import argparse
 import bisect
 import csv
+import gzip
 import json
 import statistics
 import sys
@@ -100,6 +101,13 @@ PHASE = {name: i for i, name in enumerate(schema.PHASES)}
 
 class DumpError(Exception):
     pass
+
+
+def open_dump(path):
+    """A dump file, plain or gzip (python -m gzip on the builder: run C's dump is ~1 GB as text)."""
+    if path.endswith('.gz'):
+        return gzip.open(path, 'rt', errors='ignore')
+    return open(path, errors='ignore')
 
 
 def read_dump(lines):
@@ -696,7 +704,7 @@ def main():
                         help="--group-table window anchor: agx_gm_perf.py's (default) or the first present")
     args = parser.parse_args()
     try:
-        with open(args.dump, errors='ignore') as handle:
+        with open_dump(args.dump) as handle:
             events = read_dump(handle)
     except DumpError as error:
         print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
@@ -705,7 +713,7 @@ def main():
         try:
             calibration = None
             if args.calibrate:
-                with open(args.calibrate, errors='ignore') as handle:
+                with open_dump(args.calibrate) as handle:
                     calibration = unsplit_runs(read_dump(handle), tuple(args.window), anchor=args.anchor)
             groups = parse_groups(args.groups) if args.groups else None
             rows, summary = group_table(events, calibration, groups, tuple(args.window), anchor=args.anchor)

@@ -299,6 +299,16 @@ class JoinTests(unittest.TestCase):
             out = subprocess.run(base + ["--calibrate", str(unsplit_txt), "--groups", GROUPS],
                                  capture_output=True, text=True)
             self.assertEqual(out.returncode, 0, out.stderr)
+            plain = (tmp / "ours.csv").read_text()
+            import gzip
+            for p in (split_txt, unsplit_txt):  # the builder gzips the dumps (python -m gzip)
+                with gzip.open(str(p) + ".gz", "wt") as z:
+                    z.write(p.read_text())
+            gz = tool + [str(split_txt) + ".gz", "--group-table", str(tmp / "ours.csv"), "--window", "0.1", "1.0",
+                         "--calibrate", str(unsplit_txt) + ".gz", "--groups", GROUPS]
+            out = subprocess.run(gz, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual((tmp / "ours.csv").read_text(), plain)
             self.assertEqual((tmp / "ours.csv").read_text().splitlines()[0],
                              ",".join(etw.GROUP_TABLE_COLUMNS))
             joiner = [sys.executable, str(ROOT / "tools" / "agx_dispatch_join.py"),
