@@ -3,6 +3,7 @@
 
 Usage: agx_etw_frame_budget.py DUMP.txt [--skip 0.3] [--csv frames.csv]
        agx_etw_frame_budget.py DUMP.txt --compare UMD.log [--skip 0.3]
+       agx_etw_frame_budget.py DUMP.txt --compare-971 Wom1JobTiming971Hot.bin
 
 DUMP.txt is the text dump of the ETL written by tools/agx_etl_dump (a TDH
 reader on the builder; Learn names WPA, not tracerpt, as the TraceLogging
@@ -38,6 +39,13 @@ slot: any difference is a clock or mapping error), the presents must pair
 up within 1 ms (FrameMark and the present row come from one Present call),
 and every per-window sum of ACCEPT_COLUMNS must agree within 1 % (or
 0.01 ms). Exit 1 on a mismatch.
+--compare-971 checks K1's receipt rule: every slot of a v5 Wom1JobTiming971
+(Hot) snapshot of the same boot whose job had reached Notify must have a
+JobDone with the same fence and equal values in every field the event copies
+from the slot, except Flags and AheadRefusals (the depth-2 batch flag and the
+chain refusal are written into a slot after its Notify, so a snapshot may
+predate them; they are reported, not judged). Needs at least 32 such slots.
+Exit 1 on a mismatch.
 Exit 2: no "AGX_ETL_DUMP 1" header, a provider GUID that is not the
 schema's, or an event whose field names differ from tools/agx_etw_schema.py.
 """
@@ -232,6 +240,66 @@ def compare(events, umd_lines, skip=0.3):
     return not report['problems'], report
 
 
+SLOT_LATE = ('Flags', 'AheadRefusals')
+MIN_971_SLOTS = 32
+
+
+def _slot_fields(fields):
+    """JobDone field names of one v5 slot tuple (KMD_SLOT_V5 order)."""
+    out = dict(Fence=fields[0], ProcessId=fields[1], DmaBytes=fields[2], DelayCount=fields[3],
+               ContextToken=fields[4], TargetBytes=fields[5], FwTaStart=fields[18],
+               FwTaEnd=fields[19], FwPstate3dStart=fields[20], FwPstate3dEnd=fields[21],
+               FirmwareValid=fields[22], CpuBuild=fields[24], CpuComplete=fields[25],
+               Flags=fields[26], AheadRefusals=fields[27], FwStamp3dStart=fields[41],
+               FwStamp3dEnd=fields[42], FwBlockStart=fields[43], FwBlockEnd=fields[44],
+               FirmwareStamps=fields[45])
+    for i in range(len(schema.PHASES)):
+        out['Qpc[%d]' % i] = fields[6 + i]
+    for i in range(len(schema.SUBS)):
+        out['Sub[%d]' % i] = fields[28 + i]
+    return out
+
+
+def compare_971(events, data):
+    """K1 receipt rule: (ok, report)."""
+    version, size, _, _, hz, _ = breakdown.KMD_HEADER.unpack_from(data, 0)
+    layout = breakdown.KMD_SLOT_V5
+    if version != 5 or size != breakdown.KMD_HEADER.size + breakdown.KMD_SLOTS * layout.size \
+            or len(data) < size:
+        raise DumpError('not a v5 Wom1JobTiming971 snapshot')
+    done = {f['Fence']: f for _, name, _, f in events if name == schema.JOB_DONE_EVENT}
+    notify = 6 + PHASE['Notify']  # Qpc[Notify] in the slot tuple
+    report = dict(slots=0, matched=0, missing=[], differ={}, late_differ={}, problems=[])
+    for i in range(breakdown.KMD_SLOTS):
+        fields = layout.unpack_from(data, breakdown.KMD_HEADER.size + i * layout.size)
+        if not fields[0] or not fields[notify]:
+            continue
+        report['slots'] += 1
+        slot = _slot_fields(fields)
+        event = done.get(slot['Fence'])
+        if event is None:
+            report['missing'].append(slot['Fence'])
+            continue
+        if event['QpcFrequency'] != hz:
+            report['problems'].append('fence %d QpcFrequency %d != %d' % (
+                slot['Fence'], event['QpcFrequency'], hz))
+        bad = [k for k, v in slot.items() if k not in SLOT_LATE and event[k] != v]
+        late = [k for k in SLOT_LATE if event[k] != slot[k]]
+        if bad:
+            report['differ'][slot['Fence']] = bad
+        else:
+            report['matched'] += 1
+        if late:
+            report['late_differ'][slot['Fence']] = late
+    if report['slots'] < MIN_971_SLOTS:
+        report['problems'].append('only %d finished slots' % report['slots'])
+    if report['missing']:
+        report['problems'].append('%d slots without a JobDone' % len(report['missing']))
+    if report['differ']:
+        report['problems'].append('%d slots differ' % len(report['differ']))
+    return not report['problems'], report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -239,6 +307,7 @@ def main():
     parser.add_argument('--skip', type=float, default=0.3)
     parser.add_argument('--csv')
     parser.add_argument('--compare', help='a UMD measurement log of the same run (K1)')
+    parser.add_argument('--compare-971', help='a v5 Wom1JobTiming971(Hot) snapshot of the same boot (K1)')
     args = parser.parse_args()
     try:
         with open(args.dump, errors='ignore') as handle:
@@ -246,6 +315,16 @@ def main():
     except DumpError as error:
         print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
         return 2
+    if args.compare_971:
+        with open(args.compare_971, 'rb') as handle:
+            try:
+                ok, report = compare_971(events, handle.read())
+            except DumpError as error:
+                print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
+                return 2
+        print(json.dumps(report, indent=1, default=str))
+        print('ETW_971_MATCH' if ok else 'ETW_971_MISMATCH')
+        return 0 if ok else 1
     if args.compare:
         with open(args.compare, errors='ignore') as handle:
             ok, report = compare(events, handle.readlines(), args.skip)

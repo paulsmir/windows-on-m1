@@ -285,6 +285,86 @@ class EtwFrameBudgetTests(unittest.TestCase):
             self.assertIn("ETW_MISMATCH", mismatched.stdout)
 
 
+def snapshot_971(jobs, edit=None):
+    """A v5 Wom1JobTiming971 snapshot of the last 64 jobs (KMD_SLOT_V5)."""
+    import agx_gpu_frame_breakdown as bd
+    slots = []
+    for j in jobs[-bd.KMD_SLOTS:]:
+        f = jobdone(j)
+        f["Flags"], f["AheadRefusals"] = 0x4, 0
+        if edit:
+            edit(f)
+        qpc = [f["Qpc[%d]" % i] for i in range(len(schema.PHASES))]
+        sub = [f["Sub[%d]" % i] for i in range(len(schema.SUBS))]
+        slots.append(bd.KMD_SLOT_V5.pack(
+            f["Fence"], f["ProcessId"], f["DmaBytes"], f["DelayCount"], f["ContextToken"],
+            f["TargetBytes"], *qpc, f["FwTaStart"], f["FwTaEnd"], f["FwPstate3dStart"],
+            f["FwPstate3dEnd"], f["FirmwareValid"], 0, f["CpuBuild"], f["CpuComplete"],
+            f["Flags"], f["AheadRefusals"], *sub, f["FwStamp3dStart"], f["FwStamp3dEnd"],
+            f["FwBlockStart"], f["FwBlockEnd"], f["FirmwareStamps"], 0))
+    header = bd.KMD_HEADER.pack(5, bd.KMD_HEADER.size + bd.KMD_SLOTS * bd.KMD_SLOT_V5.size,
+                                len(jobs), 0, HZ, 0)
+    return header + b"".join(slots)
+
+
+class Compare971Tests(unittest.TestCase):
+    def setUp(self):
+        self.jobs, self.presents = model()
+        self.events = etw.read_dump(dump(self.jobs, self.presents))
+
+    def test_receipt_rows_equal_the_events(self):
+        ok, report = etw.compare_971(self.events, snapshot_971(self.jobs))
+        self.assertTrue(ok, report)
+        self.assertEqual(report["matched"], 64)
+
+    def test_a_differing_field_fails(self):
+        def edit(f):
+            if f["Fence"] == self.jobs[-3]["fence"]:
+                f["FwBlockEnd"] += 1
+        ok, report = etw.compare_971(self.events, snapshot_971(self.jobs, edit))
+        self.assertFalse(ok)
+        self.assertEqual(list(report["differ"].values()), [["FwBlockEnd"]])
+
+    def test_a_missing_event_fails(self):
+        victim = self.jobs[-5]["fence"]
+        events = [e for e in self.events if e[3].get("Fence") != victim]
+        ok, report = etw.compare_971(events, snapshot_971(self.jobs))
+        self.assertFalse(ok)
+        self.assertEqual(report["missing"], [victim])
+
+    def test_late_fields_are_reported_not_judged(self):
+        def edit(f):
+            f["AheadRefusals"] = 7 << 16
+        ok, report = etw.compare_971(self.events, snapshot_971(self.jobs, edit))
+        self.assertTrue(ok, report)
+        self.assertEqual(len(report["late_differ"]), 64)
+
+    def test_unfinished_slots_are_skipped_and_too_few_fail(self):
+        def edit(f):
+            f["Qpc[%d]" % PHASE["Notify"]] = 0
+            f["FwBlockEnd"] = 12345  # differs, but the job had not reached Notify
+        ok, report = etw.compare_971(self.events, snapshot_971(self.jobs, edit))
+        self.assertFalse(ok)
+        self.assertEqual(report["slots"], 0)
+        self.assertTrue(any("finished slots" in p for p in report["problems"]))
+
+    def test_cli(self):
+        tool = ROOT / "tools" / "agx_etw_frame_budget.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp) / "dump.txt"
+            d.write_text("".join(dump(self.jobs, self.presents)))
+            b = pathlib.Path(tmp) / "971.bin"
+            b.write_bytes(snapshot_971(self.jobs))
+            out = subprocess.run([sys.executable, str(tool), str(d), "--compare-971", str(b)],
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn("ETW_971_MATCH", out.stdout)
+            b.write_bytes(b"\0" * 64)
+            out = subprocess.run([sys.executable, str(tool), str(d), "--compare-971", str(b)],
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 2)
+
+
 class EtlDumpContractTests(unittest.TestCase):
     """The builder-side TDH reader writes what read_dump expects."""
 
