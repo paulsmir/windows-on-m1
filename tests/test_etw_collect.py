@@ -129,7 +129,11 @@ class CollectTests(unittest.TestCase):
         out = self.run_tool("start", AGX_ETW_DRY_RUN="1")
         self.assertEqual(out.returncode, 0)
         self.assertIn("DRY ssh guest powershell -NoProfile -ExecutionPolicy Bypass -File "
-                      "C:/agx-etw/bin/agx-etw-start.ps1 -Dir C:/agx-etw", out.stdout)
+                      "C:/agx-etw/bin/agx-etw-start.ps1 -Dir C:/agx-etw -Keywords 0x1", out.stdout)
+        out = self.run_tool("start", AGX_ETW_DRY_RUN="1", AGX_ETW_KEYWORDS="0x3")
+        self.assertIn("-Keywords 0x3", out.stdout)
+        out = self.run_tool("start", AGX_ETW_DRY_RUN="1", AGX_ETW_KEYWORDS="0xff")
+        self.assertNotEqual(out.returncode, 0)
         self.assertFalse((self.fake / "ssh.log").exists())
         env = dict(self.env)
         del env["AGX_GUEST_SSH"]
@@ -142,9 +146,13 @@ class GuestScriptTests(unittest.TestCase):
         start = (PS / "agx-etw-start.ps1").read_text()
         self.assertIn("Name = 'agxkmd'; Guid = '{%s}'" % schema.KMD_PROVIDER_GUID, start)
         self.assertIn("Name = 'agxumd'; Guid = '{%s}'" % schema.UMD_PROVIDER_GUID, start)
-        self.assertIn("$Keyword = '0x%x'" % schema.KEYWORD_JOB_TIMING, start)
+        self.assertIn("MaxMb = 64; Keyword = '0x%x'" % schema.KEYWORD_JOB_TIMING, start)
+        self.assertIn("MaxMb = $UmdMaxMb; Keyword = $Keywords", start)
+        self.assertIn("[ValidateSet('0x1', '0x3')][string]$Keywords = '0x1'", start)
+        self.assertEqual(int("0x3", 16), schema.KEYWORD_JOB_TIMING | schema.KEYWORD_DISPATCH)
+        self.assertIn("$UmdMaxMb = if ($Keywords -eq '0x3') { 256 } else { 16 }", start)
         self.assertIn("$Level = '%d'" % schema.LEVEL, start)
-        self.assertIn("create trace $s.Name -ets -p $s.Guid $Keyword $Level -o $etl "
+        self.assertIn("create trace $s.Name -ets -p $s.Guid $s.Keyword $Level -o $etl "
                       "-mode Circular -max $s.MaxMb -bs 256", start)
 
     def test_start_gates_come_before_any_session(self):
@@ -153,7 +161,7 @@ class GuestScriptTests(unittest.TestCase):
         for gate in ("'recording is in progress'", "logman.exe query $s.Name -ets",
                      "$free -lt $MinFreeBytes", "stale_etl_"):
             self.assertLess(start.index(gate), first, gate)
-        self.assertIn("$MinFreeBytes = 4GB + 128MB", start)
+        self.assertIn("$MinFreeBytes = 4GB + (64 + $UmdMaxMb) * 1MB", start)
         # a failed second session stops the first
         self.assertRegex(start, r"foreach \(\$name in \$started\) \{ & logman\.exe stop \$name -ets")
 

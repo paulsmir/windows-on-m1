@@ -3,15 +3,18 @@
 # fails there: memory guest-etw-disk). One logman session per provider, the
 # proven "-p {GUID} flags level" form; -ets sessions do not survive a reboot.
 # Prints AGX_ETW_STARTED, or AGX_ETW_REFUSED <reason> and exits 1.
-param([string]$Dir = 'C:\agx-etw')
+# -Keywords: the UMD session's keywords: 0x1 JobTiming (FrameMark), 0x3 adds
+# the T8 Dispatch events (about 1 MB/s: its circular file grows to 256 MB).
+# The KMD session always records JobTiming (0x1).
+param([string]$Dir = 'C:\agx-etw', [ValidateSet('0x1', '0x3')][string]$Keywords = '0x1')
 $ErrorActionPreference = 'Stop'
+$UmdMaxMb = if ($Keywords -eq '0x3') { 256 } else { 16 }
 $Sessions = @(
-  @{ Name = 'agxkmd'; Guid = '{16ed8006-3c68-5e2f-b2d9-d87295371a1b}'; MaxMb = 64 },
-  @{ Name = 'agxumd'; Guid = '{860e899e-fc8e-53c7-d0d9-18e10d6d87be}'; MaxMb = 16 }
+  @{ Name = 'agxkmd'; Guid = '{16ed8006-3c68-5e2f-b2d9-d87295371a1b}'; MaxMb = 64; Keyword = '0x1' },
+  @{ Name = 'agxumd'; Guid = '{860e899e-fc8e-53c7-d0d9-18e10d6d87be}'; MaxMb = $UmdMaxMb; Keyword = $Keywords }
 )
-$Keyword = '0x1'
 $Level = '5'
-$MinFreeBytes = 4GB + 128MB  # the 4 GiB disk policy gate plus both ETLs
+$MinFreeBytes = 4GB + (64 + $UmdMaxMb) * 1MB  # the 4 GiB disk policy gate plus both ETLs
 
 function Refuse([string]$Reason) {
   Write-Output "AGX_ETW_REFUSED $Reason"
@@ -34,11 +37,11 @@ foreach ($s in $Sessions) {
 $started = @()
 foreach ($s in $Sessions) {
   $etl = Join-Path $Dir ($s.Name + '.etl')
-  & logman.exe create trace $s.Name -ets -p $s.Guid $Keyword $Level -o $etl -mode Circular -max $s.MaxMb -bs 256 | Out-Null
+  & logman.exe create trace $s.Name -ets -p $s.Guid $s.Keyword $Level -o $etl -mode Circular -max $s.MaxMb -bs 256 | Out-Null
   if ($LASTEXITCODE -ne 0) {
     foreach ($name in $started) { & logman.exe stop $name -ets | Out-Null }
     Refuse "logman_$($s.Name)_$LASTEXITCODE"
   }
   $started += $s.Name
 }
-Write-Output ("AGX_ETW_STARTED sessions=" + ($started -join ',') + " dir=$Dir")
+Write-Output ("AGX_ETW_STARTED sessions=" + ($started -join ',') + " keywords=$Keywords dir=$Dir")

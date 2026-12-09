@@ -4,6 +4,7 @@
 Usage: agx_etw_frame_budget.py DUMP.txt [--skip 0.3] [--csv frames.csv]
        agx_etw_frame_budget.py DUMP.txt --compare UMD.log [--skip 0.3]
        agx_etw_frame_budget.py DUMP.txt --compare-971 Wom1JobTiming971Hot.bin
+       agx_etw_frame_budget.py DUMP.txt --dispatches dispatches.csv [--skip 0.3]
 
 DUMP.txt is the text dump of the ETL written by tools/agx_etl_dump (a TDH
 reader on the builder; Learn names WPA, not tracerpt, as the TraceLogging
@@ -46,6 +47,17 @@ from the slot, except Flags and AheadRefusals (the depth-2 batch flag and the
 chain refusal are written into a slot after its Notify, so a snapshot may
 predate them; they are reported, not judged). Needs at least 32 such slots.
 Exit 1 on a mismatch.
+--dispatches (T8, the per-dispatch table for line 2's macOS D1 split): one
+row per Dispatch event of the target process (shader hash, groups, threads,
+indirect, split) with frame and position by QPC between its presents. A
+dispatch of the every-dispatch arm (Split 1) is timed by the one compute UMD
+batch JobDone whose submit QPC lies between it and the next dispatch:
+firmware block end - start (the exact compute time); none or several such
+jobs, a failed job or no block stamp leave it untimed (counted by reason,
+never guessed). The JSON gives per-position medians over the frames of the
+most common shader sequence, per-shader sums per frame, and the median
+per-frame sum of timed dispatches (calibration against the unsplit run's
+c_work_exact_ms).
 Exit 2: no "AGX_ETL_DUMP 1" header, a provider GUID that is not the
 schema's, or an event whose field names differ from tools/agx_etw_schema.py.
 """
@@ -76,7 +88,8 @@ def read_dump(lines):
     if next(lines, '').strip() != 'AGX_ETL_DUMP 1':
         raise DumpError('not an AGX_ETL_DUMP 1 file')
     known = {schema.KMD_PROVIDER_GUID: {schema.JOB_DONE_EVENT: schema.JOB_DONE},
-             schema.UMD_PROVIDER_GUID: {schema.FRAME_MARK_EVENT: schema.FRAME_MARK}}
+             schema.UMD_PROVIDER_GUID: {schema.FRAME_MARK_EVENT: schema.FRAME_MARK,
+                                        schema.DISPATCH_EVENT: schema.DISPATCH}}
     events = []
     for line in lines:
         parts = line.split()
@@ -300,6 +313,96 @@ def compare_971(events, data):
     return not report['problems'], report
 
 
+def dispatch_table(events, skip=0.3):
+    """T8: (rows, summary) of the per-dispatch table."""
+    presents = {}
+    for _, name, pid, f in events:
+        if name == schema.FRAME_MARK_EVENT and f['Kind'] == schema.FRAME_KIND_PRESENT:
+            presents.setdefault(pid, []).append(f['Qpc'])
+    dispatches = {}
+    for _, name, pid, f in events:
+        if name == schema.DISPATCH_EVENT:
+            dispatches.setdefault(pid, []).append(f)
+    if not dispatches:
+        raise DumpError('no Dispatch events (keyword 0x2 not enabled?)')
+    pid = max(dispatches, key=lambda p: len(dispatches[p]))
+    ds = sorted(dispatches[pid], key=lambda f: (f['Qpc'], f['Sequence']))
+    jobs = sorted((f for _, name, _, f in events if name == schema.JOB_DONE_EVENT and
+                   f['ProcessId'] == pid and f['JobInfo'] & schema.JOB_INFO_UMD_BATCH and
+                   f['JobInfo'] & schema.JOB_INFO_COMPUTE),
+                  key=lambda f: f['Qpc[%d]' % PHASE['Submit']])
+    submits = [f['Qpc[%d]' % PHASE['Submit']] for f in jobs]
+    marks = sorted(presents.get(pid, []))
+    first = marks[int(len(marks) * skip)] if marks else 0
+    reasons, rows = {}, []
+    for i, d in enumerate(ds):
+        row = dict(frame=bisect.bisect_right(marks, d['Qpc']) - 1, sequence=d['Sequence'],
+                   shader_hash='%08x' % d['ShaderHash'],
+                   groups='%dx%dx%d' % (d['GroupsX'], d['GroupsY'], d['GroupsZ']),
+                   threads='%dx%dx%d' % (d['ThreadsX'], d['ThreadsY'], d['ThreadsZ']),
+                   indirect=d['Indirect'], split=d['Split'], fence=None, gpu_ms=None, qpc=d['Qpc'])
+        reason = None
+        if d['Split'] != schema.SPLIT_ALL:
+            reason = 'not_split'
+        else:
+            end = ds[i + 1]['Qpc'] if i + 1 < len(ds) else None
+            lo = bisect.bisect_left(submits, d['Qpc'])
+            hi = bisect.bisect_left(submits, end) if end is not None else len(submits)
+            if hi - lo != 1:
+                reason = 'no_job' if hi == lo else 'several_jobs'
+            else:
+                job = jobs[lo]
+                row['fence'] = job['Fence']
+                if job['Completion'] != 0:
+                    reason = 'failed'
+                elif not job['FirmwareStamps'] & FW_STAMP_BLOCK or job['FwBlockEnd'] < job['FwBlockStart']:
+                    reason = 'no_block_stamp'
+                else:
+                    row['gpu_ms'] = (job['FwBlockEnd'] - job['FwBlockStart']) * 1e3 / job['QpcFrequency']
+        if reason:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        rows.append(row)
+    framed = {}
+    for row in rows:
+        if row['frame'] >= 0 and row['qpc'] >= first and row['frame'] < len(marks) - 1:
+            framed.setdefault(row['frame'], []).append(row)
+    for js in framed.values():
+        for k, row in enumerate(js):
+            row['position'] = k
+    signatures = {}
+    for js in framed.values():
+        sig = tuple(r['shader_hash'] for r in js)
+        signatures[sig] = signatures.get(sig, 0) + 1
+    summary = dict(pid=pid, dispatches=len(rows),
+                   timed=sum(1 for r in rows if r['gpu_ms'] is not None),
+                   untimed=reasons, frames=len(framed))
+    if signatures:
+        sig = max(signatures, key=lambda s: (signatures[s], s))
+        keep = [js for js in framed.values() if tuple(r['shader_hash'] for r in js) == sig]
+        summary['signature_frames'] = len(keep)
+        summary['dispatches_per_frame'] = len(sig)
+        positions = []
+        for k, h in enumerate(sig):
+            times = [js[k]['gpu_ms'] for js in keep if js[k]['gpu_ms'] is not None]
+            positions.append(dict(position=k, shader_hash=h, groups=keep[0][k]['groups'],
+                                  threads=keep[0][k]['threads'], indirect=keep[0][k]['indirect'],
+                                  timed_frames=len(times),
+                                  gpu_ms=statistics.median(times) if times else None))
+        summary['positions'] = positions
+        per_shader = {}
+        for js in keep:
+            sums = {}
+            for r in js:
+                if r['gpu_ms'] is not None:
+                    sums[r['shader_hash']] = sums.get(r['shader_hash'], 0.0) + r['gpu_ms']
+            for h, v in sums.items():
+                per_shader.setdefault(h, []).append(v)
+        summary['per_shader_ms'] = {h: statistics.median(v) for h, v in sorted(per_shader.items())}
+        frame_sums = [sum(r['gpu_ms'] for r in js if r['gpu_ms'] is not None) for js in keep]
+        summary['frame_timed_sum_ms'] = statistics.median(frame_sums) if frame_sums else None
+    return rows, summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -308,6 +411,7 @@ def main():
     parser.add_argument('--csv')
     parser.add_argument('--compare', help='a UMD measurement log of the same run (K1)')
     parser.add_argument('--compare-971', help='a v5 Wom1JobTiming971(Hot) snapshot of the same boot (K1)')
+    parser.add_argument('--dispatches', help='T8: write the per-dispatch CSV here (keyword 0x2 run)')
     args = parser.parse_args()
     try:
         with open(args.dump, errors='ignore') as handle:
@@ -315,6 +419,20 @@ def main():
     except DumpError as error:
         print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
         return 2
+    if args.dispatches:
+        try:
+            rows, summary = dispatch_table(events, args.skip)
+        except DumpError as error:
+            print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
+            return 2
+        with open(args.dispatches, 'w', newline='') as out:
+            writer = csv.DictWriter(out, fieldnames=['frame', 'position', 'sequence', 'shader_hash',
+                                                     'groups', 'threads', 'indirect', 'split',
+                                                     'fence', 'gpu_ms', 'qpc'], extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(rows)
+        print(json.dumps(summary, indent=1))
+        return 0
     if args.compare_971:
         with open(args.compare_971, 'rb') as handle:
             try:

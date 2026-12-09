@@ -4,7 +4,8 @@
 # Usage: agx_etw_collect.sh install | start | stop DEST | fetch DEST | clean DEST
 #   install  copy scripts/agx-etw/*.ps1 to the guest's script directory
 #   start    start both sessions (refused while wpr records, while a session
-#            exists, with a stale ETL, or with C: under 4 GiB + 128 MiB)
+#            exists, with a stale ETL, or with C: under 4 GiB + both ETLs);
+#            AGX_ETW_KEYWORDS=0x3 adds the T8 Dispatch events (K1 run C)
 #   stop     stop them; DEST/STOP.txt keeps the guest's file list and hashes
 #   fetch    copy each listed ETL to DEST and verify its SHA-256 (DEST/FETCHED)
 #   clean    delete the guest ETLs, only after a verified fetch and only when
@@ -61,7 +62,9 @@ case "$step" in
     echo "AGX_ETW_INSTALLED $bin_dir"
     ;;
   start)
-    out=$(guest_ps agx-etw-start.ps1) || { echo "$out"; die "start"; }
+    kw=${AGX_ETW_KEYWORDS:-0x1}
+    case "$kw" in 0x1|0x3) ;; *) die "AGX_ETW_KEYWORDS must be 0x1 or 0x3" ;; esac
+    out=$(guest_ps agx-etw-start.ps1 -Keywords "$kw") || { echo "$out"; die "start"; }
     echo "$out"
     [ "${AGX_ETW_DRY_RUN:-0}" = 1 ] && exit 0
     grep -q '^AGX_ETW_STARTED ' <<<"$out" || die "start: no AGX_ETW_STARTED"
