@@ -5,6 +5,8 @@ Usage: agx_etw_frame_budget.py DUMP.txt [--skip 0.3] [--csv frames.csv]
        agx_etw_frame_budget.py DUMP.txt --compare UMD.log [--skip 0.3]
        agx_etw_frame_budget.py DUMP.txt --compare-971 Wom1JobTiming971Hot.bin
        agx_etw_frame_budget.py DUMP.txt --dispatches dispatches.csv [--skip 0.3]
+       agx_etw_frame_budget.py SPLIT.txt --group-table ours.csv --calibrate UNSPLIT.txt \
+           --groups C0=134,C2=44,C4=1,C6=6 [--window 14 84]
 
 DUMP.txt is the text dump of the ETL written by tools/agx_etl_dump (a TDH
 reader on the builder; Learn names WPA, not tracerpt, as the TraceLogging
@@ -58,6 +60,22 @@ never guessed). The JSON gives per-position medians over the frames of the
 most common shader sequence, per-shader sums per frame, and the median
 per-frame sum of timed dispatches (calibration against the unsplit run's
 c_work_exact_ms).
+--group-table OUT.csv (the join to line 2's EXP3161 Table B; see
+tools/agx_dispatch_join.py) keys the split-arm run like the Apple table:
+- Compute runs are the segments between render jobs that hold compute work.
+  --groups C0=134,C2=44,C4=1,C6=6 merges consecutive runs into the named
+  groups by dispatch count; the counts must tile exactly.
+- A dispatch's position is its index in its group.
+- Own ms is the per-dispatch mean over the frames of the window (--window,
+  default 14 84 s after the first present, the EXP3161 window). Only frames
+  with the most common (runs, shader, kind, grid) signature count, and only
+  if every dispatch is timed: a frame with an unsplit, untimed or two-job
+  dispatch is dropped whole.
+- cal_prop_ms is EXP3161's proportional calibration with our compute run as
+  the unit: own x (unsplit-run run ms / split-run run ms). --calibrate names
+  the unsplit run of the same boot. Its runs are cut at render jobs too, and
+  it needs no Dispatch events. The split-run total also counts compute jobs
+  no dispatch owns, as the Apple encoder total does.
 Exit 2: no "AGX_ETL_DUMP 1" header, a provider GUID that is not the
 schema's, or an event whose field names differ from tools/agx_etw_schema.py.
 """
@@ -403,6 +421,222 @@ def dispatch_table(events, skip=0.3):
     return rows, summary
 
 
+def _block_ms(job):
+    """Firmware compute time of one ok job with a block stamp, else None."""
+    if job['Completion'] != 0 or not job['FirmwareStamps'] & FW_STAMP_BLOCK \
+            or job['FwBlockEnd'] < job['FwBlockStart']:
+        return None
+    return (job['FwBlockEnd'] - job['FwBlockStart']) * 1e3 / job['QpcFrequency']
+
+
+def _target(events):
+    """(pid, sorted present QPCs, frequency) of the process with the most presents."""
+    presents = {}
+    for _, name, pid, f in events:
+        if name == schema.FRAME_MARK_EVENT and f['Kind'] == schema.FRAME_KIND_PRESENT:
+            presents.setdefault(pid, []).append(f['Qpc'])
+    if not presents:
+        raise DumpError('no present FrameMark events')
+    pid = max(presents, key=lambda p: len(presents[p]))
+    hz = next((f['QpcFrequency'] for _, name, p, f in events
+               if name == schema.JOB_DONE_EVENT and f['ProcessId'] == pid), 0)
+    if not hz:
+        raise DumpError('no JobDone events of the target process')
+    return pid, sorted(presents[pid]), hz
+
+
+def _window_frames(marks, hz, window, skip):
+    """Indices of frames [marks[i], marks[i+1]) inside the window (s after the first present)."""
+    if window is None:
+        return list(range(int(len(marks) * skip), len(marks) - 1))
+    lo, hi = marks[0] + window[0] * hz, marks[0] + window[1] * hz
+    return [i for i in range(len(marks) - 1) if lo <= marks[i] and marks[i + 1] <= hi]
+
+
+def _frame_runs(timeline):
+    """Split one frame's timeline [(qpc, kind, item)] (kind 'r' render job, 'c' compute
+    job, 'd' dispatch) into compute runs: the segments between render jobs that hold
+    at least one compute job."""
+    runs, cur = [], []
+    for item in timeline:
+        if item[1] == 'r':
+            if any(k == 'c' for _, k, _ in cur):
+                runs.append(cur)
+            cur = []
+        else:
+            cur.append(item)
+    if any(k == 'c' for _, k, _ in cur):
+        runs.append(cur)
+    return runs
+
+
+def _umd_jobs(events, pid):
+    return sorted((f for _, name, _, f in events if name == schema.JOB_DONE_EVENT and
+                   f['ProcessId'] == pid and f['JobInfo'] & schema.JOB_INFO_UMD_BATCH),
+                  key=lambda f: (f['Qpc[%d]' % PHASE['Submit']], f['Fence']))
+
+
+def _timelines(marks, frames, items):
+    """Per frame index: the items whose QPC lies in [marks[i], marks[i+1])."""
+    keys = [q for q, _, _ in items]
+    return {i: items[bisect.bisect_left(keys, marks[i]):bisect.bisect_left(keys, marks[i + 1])]
+            for i in frames}
+
+
+def parse_groups(text):
+    """'C0=134,C2=44' -> [('C0', 134), ('C2', 44)]."""
+    out = []
+    for part in text.split(','):
+        name, _, count = part.partition('=')
+        if not name or not count.isdigit() or not int(count):
+            raise DumpError('bad --groups entry %r (want NAME=COUNT)' % part)
+        out.append((name, int(count)))
+    return out
+
+
+def _assign_groups(run_counts, groups):
+    """Merge consecutive dispatch-holding runs into the named groups by dispatch count.
+    Returns {run: group name} or raises DumpError when the counts do not tile."""
+    out, it = {}, iter([(r, n) for r, n in enumerate(run_counts) if n])
+    for name, want in groups:
+        got = 0
+        while got < want:
+            item = next(it, None)
+            if item is None:
+                raise DumpError('runs end before group %s is full (%d of %d)' % (name, got, want))
+            out[item[0]] = name
+            got += item[1]
+        if got != want:
+            raise DumpError('group %s: runs give %d dispatches, not %d' % (name, got, want))
+    if next(it, None) is not None:
+        raise DumpError('dispatch runs left after the last group')
+    return out
+
+
+def unsplit_runs(events, window=(14, 84), skip=0.3):
+    """Calibration source: per compute run, the mean firmware compute ms per frame of an
+    unsplit run (no Dispatch events needed; runs are cut at render jobs)."""
+    pid, marks, hz = _target(events)
+    frames = _window_frames(marks, hz, window, skip)
+    jobs = _umd_jobs(events, pid)
+    items = [(f['Qpc[%d]' % PHASE['Submit']], 'c' if f['JobInfo'] & schema.JOB_INFO_COMPUTE else 'r', f)
+             for f in jobs]
+    sums, untimed = {}, 0
+    for i, tl in _timelines(marks, frames, items).items():
+        runs = _frame_runs(tl)
+        ms = [[_block_ms(f) for _, k, f in run if k == 'c'] for run in runs]
+        if any(v is None for run in ms for v in run):
+            untimed += 1
+            continue
+        sums.setdefault(len(runs), []).append([sum(run) for run in ms])
+    if not sums:
+        raise DumpError('no timed frames in the calibration window')
+    nruns = max(sums, key=lambda n: (len(sums[n]), n))
+    keep = sums[nruns]
+    return dict(pid=pid, frames_in_window=len(frames), frames=len(keep), untimed_frames=untimed,
+                other_run_counts={n: len(v) for n, v in sums.items() if n != nruns},
+                run_ms=[statistics.mean(f[r] for f in keep) for r in range(nruns)])
+
+
+def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3):
+    """The per-dispatch table in line 2's EXP3161 Table B key: (group, position in
+    group, shader, kind, grid, threads), means over the modal frames of the window,
+    and the proportional calibration own x (unsplit run ms / split run ms) per compute
+    run (the split run ms counts compute jobs no dispatch owns, as the encoder total
+    does on Apple)."""
+    pid, marks, hz = _target(events)
+    frames = _window_frames(marks, hz, window, skip)
+    ds = sorted((f for _, name, p, f in events if name == schema.DISPATCH_EVENT and p == pid),
+                key=lambda f: (f['Qpc'], f['Sequence']))
+    if not ds:
+        raise DumpError('no Dispatch events (keyword 0x2 not enabled?)')
+    items = [(f['Qpc[%d]' % PHASE['Submit']], 'c' if f['JobInfo'] & schema.JOB_INFO_COMPUTE else 'r', f)
+             for f in _umd_jobs(events, pid)] + [(f['Qpc'], 'd', f) for f in ds]
+    items.sort(key=lambda x: (x[0], x[1] != 'd'))  # a dispatch event precedes its own job
+    per_sig, skipped = {}, dict(not_split=0, untimed=0)
+    for i, tl in _timelines(marks, frames, items).items():
+        runs = _frame_runs(tl)
+        rec, ok, why = [], True, 'untimed'
+        for r, run in enumerate(runs):
+            extra = 0.0
+            for k, (q, kind, f) in enumerate(run):
+                if kind == 'd':
+                    nxt = next((x for x in run[k + 1:] if x[1] == 'd'), None)
+                    mine = [x[2] for x in run[k + 1:] if x[1] == 'c' and (nxt is None or x[0] < nxt[0])]
+                    if f['Split'] != schema.SPLIT_ALL:
+                        ok, why = False, 'not_split'
+                        break
+                    ms = _block_ms(mine[0]) if len(mine) == 1 else None
+                    if ms is None:
+                        ok = False
+                        break
+                    rec.append((r, f, ms))
+            if not ok:
+                break
+            first = next((k for k, x in enumerate(run) if x[1] == 'd'), len(run))
+            for _, kind, f in run[:first]:
+                ms = _block_ms(f)
+                if ms is None:
+                    ok = False
+                    break
+                extra += ms
+            rec.append((r, None, extra))
+        if not ok:
+            skipped[why] += 1
+            continue
+        sig = (len(runs),) + tuple((r, f['ShaderHash'], f['Indirect'], f['GroupsX'], f['GroupsY'], f['GroupsZ'])
+                                   for r, f, _ in rec if f is not None)
+        per_sig.setdefault(sig, []).append(rec)
+    if not per_sig:
+        raise DumpError('no fully timed split frames in the window')
+    sig = max(per_sig, key=lambda s: (len(per_sig[s]), s))
+    keep = per_sig[sig]
+    nruns = sig[0]
+    base = [x for x in keep[0] if x[1] is not None]
+    n = len(keep)
+    own = [statistics.mean(fr[k][2] for fr in ([x for x in rec if x[1] is not None] for rec in keep))
+           for k in range(len(base))]
+    extra = [statistics.mean(sum(x[2] for x in rec if x[1] is None and x[0] == r) for rec in keep)
+             for r in range(nruns)]
+    split_ms = [extra[r] + sum(own[k] for k, x in enumerate(base) if x[0] == r) for r in range(nruns)]
+    counts = [sum(1 for x in base if x[0] == r) for r in range(nruns)]
+    summary = dict(pid=pid, frames_in_window=len(frames), frames=n, skipped_frames=skipped,
+                   other_signatures=sum(len(v) for s, v in per_sig.items() if s != sig),
+                   window_s=list(window) if window else None, runs=nruns, run_dispatches=counts,
+                   run_split_ms=split_ms, run_extra_ms=extra)
+    scale = [None] * nruns
+    if calibration is not None:
+        if len(calibration['run_ms']) != nruns:
+            raise DumpError('calibration run has %d compute runs, the split run %d' % (
+                len(calibration['run_ms']), nruns))
+        scale = [calibration['run_ms'][r] / split_ms[r] if split_ms[r] else None for r in range(nruns)]
+        summary.update(calibration=calibration, run_scale=scale)
+    names = _assign_groups(counts, groups) if groups else {}
+    rows, gpos = [], {}
+    for k, (r, f, _) in enumerate(base):
+        g = names.get(r, '')
+        gpos[g] = gpos.get(g, -1) + 1
+        rows.append(dict(group=g, group_position=gpos[g] if g else '', run=r,
+                         shader_hash='%016x' % f['ShaderHash'], kind='i' if f['Indirect'] else 'd',
+                         groups='%dx%dx%d' % (f['GroupsX'], f['GroupsY'], f['GroupsZ']),
+                         threads='%dx%dx%d' % (f['ThreadsX'], f['ThreadsY'], f['ThreadsZ']),
+                         frames=n, own_ms='%.5f' % own[k],
+                         cal_prop_ms='%.5f' % (own[k] * scale[r]) if scale[r] is not None else '',
+                         run_scale='%.5f' % scale[r] if scale[r] is not None else ''))
+    if groups:
+        summary['groups'] = {name: dict(
+            dispatches=sum(1 for x in rows if x['group'] == name),
+            own_ms=sum(float(x['own_ms']) for x in rows if x['group'] == name),
+            cal_prop_ms=sum(float(x['cal_prop_ms']) for x in rows if x['group'] == name and x['cal_prop_ms']),
+            unsplit_ms=sum(calibration['run_ms'][r] for r, v in names.items() if v == name)
+            if calibration else None) for name, _ in groups}
+    return rows, summary
+
+
+GROUP_TABLE_COLUMNS = ['group', 'group_position', 'run', 'shader_hash', 'kind', 'groups', 'threads',
+                       'frames', 'own_ms', 'cal_prop_ms', 'run_scale']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -412,6 +646,12 @@ def main():
     parser.add_argument('--compare', help='a UMD measurement log of the same run (K1)')
     parser.add_argument('--compare-971', help='a v5 Wom1JobTiming971(Hot) snapshot of the same boot (K1)')
     parser.add_argument('--dispatches', help='T8: write the per-dispatch CSV here (keyword 0x2 run)')
+    parser.add_argument('--group-table', help='write the EXP3161-keyed per-dispatch table here '
+                        '(split-arm run, keyword 0x3)')
+    parser.add_argument('--calibrate', help='the unsplit run (dump) of the same boot for --group-table')
+    parser.add_argument('--groups', help='group names and dispatch counts, e.g. C0=134,C2=44,C4=1,C6=6')
+    parser.add_argument('--window', nargs=2, type=float, metavar=('LO', 'HI'), default=[14.0, 84.0],
+                        help='--group-table window, s after the first present (default 14 84)')
     args = parser.parse_args()
     try:
         with open(args.dump, errors='ignore') as handle:
@@ -419,6 +659,23 @@ def main():
     except DumpError as error:
         print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
         return 2
+    if args.group_table:
+        try:
+            calibration = None
+            if args.calibrate:
+                with open(args.calibrate, errors='ignore') as handle:
+                    calibration = unsplit_runs(read_dump(handle), tuple(args.window))
+            groups = parse_groups(args.groups) if args.groups else None
+            rows, summary = group_table(events, calibration, groups, tuple(args.window))
+        except DumpError as error:
+            print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
+            return 2
+        with open(args.group_table, 'w', newline='') as out:
+            writer = csv.DictWriter(out, fieldnames=GROUP_TABLE_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        print(json.dumps(summary, indent=1))
+        return 0
     if args.dispatches:
         try:
             rows, summary = dispatch_table(events, args.skip)
