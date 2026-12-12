@@ -104045,3 +104045,10 @@ EXP3163 NOTE 2026-12-12T21:52Z (addendum to the ACTUAL above; evidence .local/ex
 - Connect: not attempted (no profile; the bench never handles the key). "ConnectRuns=0", "WlanConnectTasks=0", "State : disconnected" at host 21:50:54Z + 25 s.
 - Verdict of the change: country gate open (CountryState APPLIED with exact read-back). The cause verdict of the ACTUAL stays CONFIRMED for the refusal mechanism; whether the join then succeeds on the present network (5 GHz channel 100, 160 MHz on the host Mac's reading) is NOT yet shown.
 - Next: the owner connects once from the network flyout and types the key himself; then read ConnectRuns, WlanConnectOk, WlanJoinChannel and the WLAN-AutoConfig event.
+
+EXP3163 NOTE 2026-12-12T21:55Z (second addendum; evidence .local/experiments/EXP3163-std/evidence/wifi-diag/connect-2.txt, read at host 21:54:05Z):
+- The owner connected once from the network flyout (he typed the key; the bench handled no key). WLAN-AutoConfig: "2026-12-12T21:51:27Z id=8001 Connection Mode: Connection to a secure network without a profile ; PHY Type: 802.11ac ; Authentication: WPA2-Personal ; Encryption: AES-CCMP".
+- Driver receipts: "CountryState=1", "ConnectRefused=0", "ConnectRuns=1", "WlanConnectTasks=1", "WlanConnectOk=1", "WlanConnectFail=0", "WlanAssociated=1", "WlanJoinChannel=100", "WlanJoinBand=2", "ScbAuthorized=1", "ScbAuthSent=1", "StallEpisodes=0", "WlanLinkState=2", "TxStatusNonZero=0".
+- Data path: "wifi_ipv4_dhcp=1"; gateway ping sourced from the Wi-Fi address "Packets: Sent = 5, Received = 5, Lost = 0 (0% loss)," "Minimum = 4ms, Maximum = 5ms, Average = 4ms". A profile is now saved ("profiles=1", counted with the corrected pattern).
+- Verdict: CONFIRMED. The single change CountryCode 0 -> FR turned four refused connects (2026-12-03..12-12) into a successful WPA2 join on the first attempt; the join on 5 GHz channel 100 (DFS) works, so that reserve hypothesis is rejected. No throughput, soak or cable-free test was run.
+- Standing item for the next BEFORE: Wi-Fi is up again with a saved profile; the launcher's Wi-Fi bring-up should find it at the next boot (not yet shown).
