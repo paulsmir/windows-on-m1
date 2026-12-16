@@ -264,6 +264,25 @@ class JoinTests(unittest.TestCase):
         self.assertAlmostEqual(a[1]["ours"], 0.75, places=3)
         self.assertAlmostEqual(float(joined[4]["delta_ms"]), 0.75 - 0.66, places=3)
 
+    def test_evidence_listed_apple_exclusion(self):
+        """EXP3180: Apple C0 enc 9 / C2 enc 13 disp 4-9 have no Windows Dispatch event.
+        Listed exclusions drop exactly those Apple rows (an absent key is an error);
+        without them the group sizes differ and the join fails."""
+        extra = APPLE_CSV + "C2,13,4,eeee000000000005,d,1x1x1,64x1x1,0.01,0,0,0,0.009,0,0,0.0,0,0\n"
+        ok, problems, _, _ = join.join(self.apple(extra), self.ours())
+        self.assertFalse(ok)
+        self.assertIn("C2: 3 apple dispatches, 2 ours", problems)
+        kept, dropped = join.exclude(self.apple(extra), join.parse_exclude("C2:13:4"))
+        self.assertEqual([(r["group"], r["enc"], r["disp"]) for r in dropped], [("C2", "13", "4")])
+        ok, problems, joined, _ = join.join(kept, self.ours())
+        self.assertTrue(ok, problems)
+        self.assertEqual(len(joined), 5)
+        self.assertEqual(join.parse_exclude("C0:9:4-6"), {("C0", "9", "4"), ("C0", "9", "5"), ("C0", "9", "6")})
+        with self.assertRaises(join.InputError):
+            join.exclude(self.apple(extra), join.parse_exclude("C2:13:5"))
+        with self.assertRaises(join.InputError):
+            join.parse_exclude("C2-13-4")
+
     def test_threads_kind_and_grid_mismatches_fail(self):
         for old, new in (("C0,0,1,bbbb000000000002,i,0x0x0,128x1x1", "C0,0,1,bbbb000000000002,i,0x0x0,64x1x1"),
                          ("C0,1,0,c5d818256fe4ae75,d,4x1x1", "C0,1,0,c5d818256fe4ae75,i,0x0x0"),

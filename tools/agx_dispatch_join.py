@@ -139,6 +139,31 @@ def aggregate(joined):
     return sorted(agg.values(), key=lambda e: (e['group'], -e['apple'], e['apple_id']))
 
 
+def parse_exclude(text):
+    """'C0:9:4-9,C2:13:4-9' -> {(group, enc, disp)}: Apple dispatches with no Windows
+    Dispatch event, listed from evidence (never derived from the data being joined)."""
+    out = set()
+    for part in text.split(','):
+        try:
+            group, enc, span = part.split(':')
+            lo, _, hi = span.partition('-')
+            for d in range(int(lo), int(hi or lo) + 1):
+                out.add((group, str(int(enc)), str(d)))
+        except ValueError:
+            raise InputError('bad --apple-exclude entry %r (want GROUP:ENC:DISP[-DISP])' % part)
+    return out
+
+
+def exclude(apple, keys):
+    """(kept rows, excluded rows); every listed key must exist in the Apple table."""
+    have = {(r['group'], r['enc'], r['disp']) for r in apple}
+    missing = sorted(keys - have)
+    if missing:
+        raise InputError('--apple-exclude names absent Apple dispatches: %s' % missing[:6])
+    out = [r for r in apple if (r['group'], r['enc'], r['disp']) in keys]
+    return [r for r in apple if (r['group'], r['enc'], r['disp']) not in keys], out
+
+
 def grid_text(grids):
     return '; '.join('%s x%d' % (g, n) if n > 1 else g for g, n in sorted(grids.items(), key=lambda x: -x[1]))
 
@@ -149,10 +174,15 @@ def main():
     parser.add_argument('ours')
     parser.add_argument('--map', help='apple_id,our_hash lines to check the position join against')
     parser.add_argument('--out', help='write the joined per-dispatch CSV here')
+    parser.add_argument('--apple-exclude', help='GROUP:ENC:DISP[-DISP],... Apple dispatches with no Windows '
+                        'Dispatch event (evidence-listed); the verdict becomes PROVISIONAL and their cost is printed')
     args = parser.parse_args()
+    dropped = []
     try:
         apple = read_csv(args.apple, APPLE_NEED)
         ours = read_csv(args.ours, OURS_NEED)
+        if args.apple_exclude:
+            apple, dropped = exclude(apple, parse_exclude(args.apple_exclude))
         pairs = None
         if args.map:
             with open(args.map, newline='') as handle:
@@ -177,7 +207,15 @@ def main():
         ap = sum(e['apple'] for e in agg if e['group'] == g)
         op = sum(e['ours'] for e in agg if e['group'] == g)
         print('GROUP %s apple %.3f ours %.3f delta %+.3f ms' % (g, ap, op, op - ap))
-    print('DISPATCH_JOIN_OK' if ok else 'DISPATCH_JOIN_FAIL ' + '; '.join(problems))
+    for r in dropped:
+        print('EXCLUDED %s enc %s disp %s %s %s / %s apple cal prop %s ms' % (
+            r['group'], r['enc'], r['disp'], r['kind'], r['groups'], r['threads'], r['cal_prop_ms']))
+    for g in sorted({r['group'] for r in dropped}):
+        print('EXCLUDED_TOTAL %s %d dispatches apple cal prop %.4f ms' % (
+            g, sum(1 for r in dropped if r['group'] == g),
+            sum(float(r['cal_prop_ms']) for r in dropped if r['group'] == g)))
+    verdict = 'DISPATCH_JOIN_OK' if ok else 'DISPATCH_JOIN_FAIL ' + '; '.join(problems)
+    print(('PROVISIONAL ' if dropped and ok else '') + verdict)
     return 0 if ok else 1
 
 
