@@ -55,10 +55,21 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(groups["boot_working_profile"]["files"], [])
         self.assertIn("autonomous runtime", groups["boot_working_profile"]["blocker"])
 
-    def test_no_experiment_switch_is_shipped(self):
-        text = "".join(p.read_text(errors="replace") for p in (ROOT / "tools" / "installer").rglob("*")
-                       if p.is_file() and p.suffix in (".ps1", ".cmd", ".xml"))
-        self.assertIsNone(re.search(r"Wom1[A-Za-z0-9]+", text))
+    def test_only_the_standing_gpu_switches_are_shipped(self):
+        standing = inst.load_manifest()["groups"]["driver_appleagx"]["standing_switches"]
+        self.assertEqual(standing, {"Wom1CrossProcessPairs": 1, "Wom1SubmitRequeue": 1,
+                                    "Wom1MpoTwoPlanes": 1, "Wom1StartPolicy": 1})
+        for p in (ROOT / "tools" / "installer").rglob("*"):
+            if not p.is_file() or p.suffix not in (".ps1", ".cmd", ".xml"):
+                continue
+            code = p.read_text(errors="replace").split("#>", 1)[-1]
+            found = set(re.findall(r"Wom1[A-Za-z0-9]+", code))
+            if p.name == "working-profile.ps1":
+                self.assertEqual(found, set(standing), p.name)
+                for name, value in standing.items():
+                    self.assertIn(f"{name} = {value}", code)
+            else:
+                self.assertEqual(found, set(), p.name)
 
     def test_repo_payload_pins_match_tree(self):
         manifest = inst.load_manifest()
@@ -87,24 +98,49 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(inst.InstallerError, "40-hex"):
                 inst.load_manifest(path)
 
-    def test_manifest_matches_the_bench_standard(self):
-        bench_path = inst.default_artifact_root() / ".local" / "experiments" / "BENCH-M1N1.json"
-        if not bench_path.is_file():
-            self.skipTest("BENCH-M1N1.json not on this host")
-        bench = json.loads(bench_path.read_text())
+    def test_manifest_matches_the_standing_set(self):
+        st_path = inst.default_artifact_root() / ".local" / "experiments" / "STANDING.json"
+        if not st_path.is_file():
+            self.skipTest("STANDING.json not on this host")
+        st = json.loads(st_path.read_text())
         groups = inst.load_manifest()["groups"]
         pins = {i["sha256"] for g in groups.values() for i in g["files"]}
-        self.assertIn(bench["accepted"]["sha256"], pins)                 # m1n1 reference
-        self.assertIn(bench["standard_mu"]["sha256"], pins)              # Mu reference
-        self.assertIn(bench["storage_driver"]["current"]["sys_sha256"], pins)
-        for key in ("sys", "inf", "cat"):
-            self.assertIn(bench["keyboard_guest_package"][key], pins)
-        commit = bench["package_line"]["commit"]
-        self.assertIn(commit[:12], groups["driver_appleagx"]["provenance"])
-        self.assertTrue(all(i["ref"] == commit for g in groups.values() for i in g["files"] if i["root"] == "git"))
-        self.assertEqual(groups["driver_appleans"]["device_parameters"], {"BounceEnable": 1})
-        self.assertIn("BounceEnable=1", bench["storage_driver"]["current"]["parameters"])
-        self.assertNotIn("wifi", " ".join(groups).lower())
+        self.assertIn(st["standing_pair"]["m1n1"]["sha256"], pins)
+        self.assertIn(st["standing_pair"]["mu"]["sha256"], pins)
+        gpu = st["accepted_gpu_package"]
+        self.assertEqual(groups["driver_appleagx"]["version"], gpu["version"])
+        for name, digest in gpu["files"].items():
+            self.assertIn(digest, pins, name)
+        self.assertEqual(groups["driver_appleagx"]["standing_switches"], gpu["switches"])
+        self.assertIn(st["drivers"]["AppleBcmWlan"]["sys_sha256"], pins)
+        self.assertEqual(groups["driver_applebcmwlan"]["version"], st["drivers"]["AppleBcmWlan"]["version"])
+        bound = st["standard_2026_11_20"]["bound"]
+        for comp in ("AppleAns", "AppleInput", "AppleKbdBacklight", "AppleBcmBt"):
+            self.assertIn(bound[comp]["sys"], pins, comp)
+        smc = st["standing_guest_packages"]["AppleSmc"]
+        self.assertIn(smc["sys_sha256"], pins)
+        self.assertEqual(groups["driver_applesmc"]["version"], smc["version"])
+        bt = st["drivers"]["AppleBcmBt"]
+        params = groups["driver_applebcmbt"]["standing_parameters"]
+        self.assertEqual((params["RadioPolicy"], params["PersistentForVersion"], params["ClearAtShutdown"]),
+                         (bt["RadioPolicy"], bt["PersistentForVersion"], bt["ClearAtShutdown"]))
+
+    def test_pins_come_from_each_package_sha256sums(self):
+        manifest = inst.load_manifest()
+        root = inst.default_artifact_root()
+        with_sums = [n for n, g in manifest["groups"].items() if g.get("sha256sums")]
+        self.assertEqual(set(with_sums), {"driver_appleagx", "driver_applebcmwlan", "driver_applebcmbt",
+                                          "driver_applesmc", "driver_appleinput", "driver_applekbdbacklight"})
+        self.assertEqual(manifest["groups"]["driver_appleagx"]["sha256sums"]["sha256"],
+                         "71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b")
+        if not (root / manifest["groups"]["driver_appleagx"]["sha256sums"]["path"]).is_file():
+            self.skipTest("packages not on this host")
+        for name in with_sums:
+            inst.check_sha256sums(name, manifest["groups"][name], root)
+        bad = json.loads(json.dumps(manifest["groups"]["driver_applesmc"]))
+        bad["files"][1]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(inst.InstallerError, "differs from"):
+            inst.check_sha256sums("driver_applesmc", bad, root)
 
     def test_working_profile_group_documents_its_interface(self):
         group = inst.load_manifest()["groups"]["boot_working_profile"]
@@ -115,13 +151,12 @@ class ManifestTests(unittest.TestCase):
         groups = inst.load_manifest()["groups"]
         on = {n for n, g in groups.items() if g["validation"]["default"] == "on"}
         self.assertEqual(on, set(inst.BUNDLE_GROUPS))
-        for name in ("driver_applebcmwlan", "driver_applebcmbt", "driver_appleisp"):
-            self.assertEqual(groups[name]["validation"], {**groups[name]["validation"], "state": "not_validated", "default": "off"})
+        self.assertEqual(groups["driver_appleisp"]["validation"]["default"], "off")
 
     def test_unvalidated_group_cannot_be_default_on(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = json.loads(inst.MANIFEST_PATH.read_text())
-            data["groups"]["driver_applebcmwlan"]["validation"]["default"] = "on"
+            data["groups"]["driver_appleaudio"]["validation"].update(state="not_validated", default="on")
             path = Path(tmp) / "m.json"
             path.write_text(json.dumps(data))
             with self.assertRaisesRegex(inst.InstallerError, "only a validated"):
@@ -160,14 +195,14 @@ class ManifestTests(unittest.TestCase):
                     d["groups"][group]["registry"]["version"] = ver
             return mutate
         self._refused(version("driver_appleaudio", "0.1.9.0"))
-        self._refused(version("driver_applesmc_0108", "0.1.0.5"))
-        self._refused(version("driver_applesmc_0108", "0.1.0.6"))
-        self._refused(version("driver_applesmc_0108", "0.1.0.7"))
+        self._refused(version("driver_applesmc", "0.1.0.5"))
+        self._refused(version("driver_applesmc", "0.1.0.6"))
+        self._refused(version("driver_applesmc", "0.1.0.7"))
         self._refused(version("driver_applebcmbt", "0.0.11.0"))
         self._refused(version("driver_applebcmbt", "0.0.6.0"))
 
         def path_tag(tag):
-            return lambda d: d["groups"]["driver_applekbdbacklight_next"]["files"][0].__setitem__(
+            return lambda d: d["groups"]["driver_applekbdbacklight"]["files"][0].__setitem__(
                 "path", f".local/handoff/{tag}/AppleKbdBacklight.inf")
         for tag in ("PREF-d34245a9", "B3-09949850", "MUAUD002", "MUAUD001"):
             self._refused(path_tag(tag))
@@ -191,31 +226,21 @@ class ManifestTests(unittest.TestCase):
             d["groups"]["reference_assisted_working_profile"]["files"][0]["sha256"] = "6447a295" + "0" * 56
         self._refused(macho)
 
-    def test_current_optional_set(self):
+    def test_current_set(self):
         g = inst.load_manifest()["groups"]
-        expect = {"driver_applebcmwlan": "0.1.70.0", "driver_applebcmbt": "0.0.20.0",
-                  "driver_applesmc_0104": "0.1.0.4", "driver_applesmc_0108": "0.1.0.8",
-                  "driver_appleisp": "none", "driver_applekbdbacklight_next": "11.32.13.372",
-                  "driver_appleinput_next": "11.32.20.182"}
-        for name, version in expect.items():
+        expect_on = {"driver_appleagx": "30.0.3067.0", "driver_applebcmwlan": "0.1.71.2", "driver_applebcmbt": "0.0.20.0",
+                     "driver_appleans": "0.4.8.9", "driver_applesmc": "0.1.0.23", "driver_appleinput": "11.32.20.182",
+                     "driver_applekbdbacklight": "11.32.13.372"}
+        for name, version in expect_on.items():
             self.assertEqual(g[name]["version"], version, name)
-            self.assertEqual((g[name]["validation"]["state"], g[name]["validation"]["default"]),
-                             ("not_validated", "off"), name)
+            self.assertEqual((g[name]["validation"]["state"], g[name]["validation"]["default"]), ("validated", "on"), name)
         self.assertEqual(g["driver_appleisp"]["status"], "missing")
-        self.assertNotIn("driver_applesmc_0107", g)
-        self.assertEqual(g["driver_applebcmwlan"]["validation"]["experiments"], ["EXP2767", "EXP2771"])
-        self.assertEqual(g["driver_applebcmbt"]["validation"]["experiments"], ["EXP2738", "EXP2750"])
-        audio = g["driver_appleaudio"]
-        self.assertEqual((audio["version"], audio["validation"]["state"], audio["validation"]["default"]),
-                         ("0.1.12.15", "validated", "off"))
-        self.assertEqual(audio["registry"]["version"], "0.1.12.15")
+        self.assertEqual(g["driver_appleaudio"]["validation"]["default"], "off")
         m1n1 = g["firmware_m1n1_integration_off"]["validation"]
         self.assertEqual((m1n1["state"], m1n1["default"], m1n1["experiments"]), ("validated", "off", ["EXP2612"]))
-        self.assertIn("regression only, inert", m1n1["note"])
         mu = g["firmware_mu_muint001"]["validation"]
-        self.assertEqual((mu["state"], mu["default"], mu["experiments"]), ("not_validated", "off", ["EXP2613"]))
-        self.assertEqual(mu["note"], "EXP2613 inconclusive: hang at ordered restart, repeat needed")
-        for name in ("firmware_m1n1_integration_off", "firmware_mu_muint001"):
+        self.assertEqual((mu["state"], mu["default"]), ("not_validated", "off"))
+        for name in ("firmware_m1n1_integration_off", "firmware_mu_muint001", "reference_assisted_working_profile"):
             self.assertNotIn(name, inst.BUNDLE_GROUPS)
 
     def test_registry_schemas_normalize(self):
@@ -319,6 +344,15 @@ class WinPeScriptTests(unittest.TestCase):
         text = self.deploy.decode()
         self.assertIn('find /i "FAT32" >nul && set "WFS=1"', text)
 
+    def test_deploy_carries_wireless_data_before_the_format(self):
+        text = self.deploy.decode()
+        carry = text.index('xcopy "%S%\\j313-wireless" "X:\\j313-wireless')
+        fmt = text.index("format %S% /FS:FAT32")
+        back = text.index('xcopy "X:\\j313-wireless" "%W%\\ProgramData\\J313\\wireless')
+        self.assertLess(carry, fmt)
+        self.assertLess(fmt, back)
+        self.assertIn('icacls "%W%\\ProgramData\\J313\\wireless\\secret" /inheritance:r', text)
+
     def test_deploy_formats_only_marked_volumes(self):
         text = self.deploy.decode()
         self.assertIn('find "INSTALL_ID=%INSTALL_ID%"', text)
@@ -348,14 +382,27 @@ class WinPeScriptTests(unittest.TestCase):
                 self.assertNotRegex(line, r"AppleAgx|AppleKbdBacklight")
         self.assertIn("refusing to leave it under the install-vehicle profile", text)
 
-    def test_working_profile_script_order(self):
+    def test_working_profile_uses_the_start_policy_not_the_one_shot_arm(self):
         text = (ROOT / "tools" / "installer" / "firstboot" / "working-profile.ps1").read_text()
-        body = text.split("#>", 1)[1]
-        order = [body.index(k) for k in ("APPL0002", "payload hash mismatch", "AppleKbdBacklight.inf",
-                                         "E9BE15BD2A184BFABA0C8035B3C620C58037A241",
-                                         "AppleAgxRenderAdmission.inf", "-Name G3Armed")]
+        head, body = text.split("#>", 1)
+        self.assertNotIn("G3Armed", body)
+        self.assertNotIn("DisableDDisplay", body)
+        self.assertIn("lifecycle.c:364 at c7cac03a6", head)
+        self.assertIn("Wom1StartPolicy = 1", body)
+        order = [body.index(k) for k in ("APPL0002", "payload hash mismatch", "AppleSmc.inf", "AppleKbdBacklight.inf",
+                                         "AppleBcmWlan.inf", "CountryCode", "AppleBcmBt.inf", "\nWipe-Secrets\n",
+                                         "E9BE15BD2A184BFABA0C8035B3C620C58037A241", "AppleAgxRenderAdmission.inf",
+                                         "Wom1StartPolicy = 1")]
         self.assertEqual(order, sorted(order))
-        self.assertIn("is not present: boot the working-profile image first", body)
+
+    def test_working_profile_sets_country_and_per_machine_data(self):
+        body = (ROOT / "tools" / "installer" / "firstboot" / "working-profile.ps1").read_text().split("#>", 1)[1]
+        for needle in ("MacAddress = (Read-Secret 'wlan-mac.bin' 6 6)", "CalBlob = (Read-Secret 'wlan-cal.bin'",
+                       "BdAddr = (Read-Secret 'bt-addr.bin' 6 6)", "CalBfBlob", "DEVPKEY_Device_Driver",
+                       "-Name CountryCode -PropertyType String", "CountryCode readback failed",
+                       "StartMode = 1; PersistentForVersion = '0.0.20.0'; RadioPolicy = 4; ClearAtShutdown = 1"):
+            self.assertIn(needle, body)
+        self.assertNotRegex(body, r"Write-(Host|Output)[^\n]*(Mac|Cal|BdAddr)")
 
     def test_firstboot_does_not_arm_gpu(self):
         text = (ROOT / "tools" / "installer" / "firstboot" / "firstboot.ps1").read_text()
@@ -388,7 +435,12 @@ class BundleToolTests(unittest.TestCase):
 
 FAKES = {
     "sysctl": 'echo "$FAKE_MODEL"',
-    "ioreg": 'printf \'    "target-type" = <"%s">\\n\' "$FAKE_TARGET"',
+    "ioreg": r'''
+case "$*" in
+  *IODeviceTree*) node=; prev=; for a in "$@"; do [ "$prev" = -n ] && node=$a; prev=$a; done
+                  cat "$FAKE/adt-$node.plist" 2>/dev/null || exit 1 ;;
+  *) printf '    "target-type" = <"%s">\n' "$FAKE_TARGET" ;;
+esac''',
     "diskutil": r'''
 echo "diskutil $*" >>"$FAKE/calls"
 if [ "$1" = info ] && [ "$2" = -plist ]; then cat "$FAKE/info-$3.plist" 2>/dev/null || exit 1; exit 0; fi
@@ -452,6 +504,33 @@ def j313_layout(free_gib=120, with_windows=False, esp=True):
     return rec + 5 * GIB + 2 * 1024 * 1024, parts
 
 
+SECRET_WMAC = bytes.fromhex("02aabbccddee")
+SECRET_BMAC = bytes.fromhex("02aabbccddef")
+SECRET_WCAL = b"WCAL" * 300
+SECRET_BCAL = b"BCAL" * 40
+SECRET_BCALBF = b"BCBF" * 40
+
+
+def make_firmware_tree(root):
+    """macOS /usr/share/firmware layout for J313 (shikoku/4378) plus a foreign board."""
+    wifi = root / "wifi" / "C-4378__s-C1"
+    wifi.mkdir(parents=True)
+    (wifi / "honshu.trx").write_bytes(b"TRX")
+    os.symlink("honshu.trx", wifi / "shikoku.trx")
+    for n in ("shikoku-X3.clmb", "shikoku-X3.txcb", "shikoku.clmb", "shikoku.txcb", "kyushu-X3.clmb",
+              "P-shikoku-X3_M-HRPN_V-u__m-7.5.txt", "P-shikoku-X3_M-HRPN_V-u__m-7.11.txt",
+              "P-shikoku-X3_M-HRPN_V-m__m-7.11.txt", "P-shikoku-X2_M-HRPN_V-u__m-7.11.txt",
+              "P-kyushu-X3_M-HRPN_V-u__m-7.11.txt"):
+        (wifi / n).write_bytes(n.encode())
+    bt = root / "bluetooth"
+    bt.mkdir()
+    for n in ("BCM4378C1_19.1.0.0_PCIE_macOS_Shikoku_OS_USI_20230101.bin",
+              "BCM4378C1_19.1.0.0_PCIE_macOS_Shikoku_OS_USI_20230101.ptb",
+              "BCM4378C1_19.1.0.0_PCIE_macOS_Shikoku_OS_MUR_20230101.bin",
+              "BCM4378C1_19.1.0.0_PCIE_macOS_Kyushu_OS_USI_20230101.bin"):
+        (bt / n).write_bytes(n.encode())
+
+
 class Shell:
     """A fake macOS for one shell run: PATH shims, fake disks, fake Microsoft site, a bundle."""
 
@@ -498,9 +577,18 @@ class Shell:
         shutil.copy(INSTALLER / "winpe" / "autounattend.xml", self.bundle / "autounattend.xml")
         (self.bundle / "boot" / "install-vehicle" / "boot.bin").write_bytes(b"boot image")
         self.write_sums()
+        self.adt = {"chosen": {"mac-address-wifi0": SECRET_WMAC, "mac-address-bluetooth0": SECRET_BMAC},
+                    "wlan": {"module-instance": b"shikoku\x00", "wifi-antenna-sku-info": b"\x00" * 8 + b"X3\x00\x00\x00\x00\x00\x00",
+                             "wifi-calibration-msf": SECRET_WCAL},
+                    "bluetooth": {"bluetooth-taurus-calibration": SECRET_BCAL,
+                                  "bluetooth-taurus-calibration-bf": SECRET_BCALBF}}
+        for node, props in self.adt.items():
+            (self.fake / f"adt-{node}.plist").write_bytes(plistlib.dumps([props]))
+        self.fw = self.fake / "fw"
+        make_firmware_tree(self.fw)
         self.env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", FAKE=str(self.fake),
                         FAKE_MODEL=model, FAKE_TARGET=target, FAKE_DOWNLOADS=str(self.downloads),
-                        HOME=str(self.home), TMPDIR=str(self.tmp))
+                        HOME=str(self.home), TMPDIR=str(self.tmp), J313_FW_ROOT=str(self.fw))
 
     def write_sums(self):
         lines = []
@@ -509,6 +597,9 @@ class Shell:
         (self.bundle / "SHA256SUMS").write_text("".join(lines))
 
     def run(self, *args, script=None):
+        if "--language" in args and "--country" not in args and "--no-country" not in args:
+            args = (*args, "--country", "FR")
+        args = tuple(a for a in args if a != "--no-country")
         proc = subprocess.run(["sh", str(script or self.bundle / "j313-install.sh"), *args],
                               capture_output=True, text=True, env=self.env, start_new_session=True, timeout=120)
         return proc.returncode, proc.stdout + proc.stderr
@@ -668,6 +759,84 @@ class ShellInstallerTests(unittest.TestCase):
                 self.assertEqual(self.snapshot(s), before, "a dry run changed files")
                 self.assertNotRegex(s.calls(), r"(?m)^(curl|open) ")
 
+    def _no_secret_in(self, text):
+        for secret in (SECRET_WMAC, SECRET_BMAC):
+            for form in (secret.hex(), secret.hex().upper(), ":".join(f"{b:02x}" for b in secret),
+                         "-".join(f"{b:02X}" for b in secret), secret.decode("latin-1")):
+                self.assertNotIn(form, text)
+        for blob in (SECRET_WCAL, SECRET_BCAL, SECRET_BCALBF):
+            self.assertNotIn(blob[:16].decode(), text)
+
+    def test_wireless_selects_this_machines_files_and_never_prints_secrets(self):
+        s = self.sh()
+        rc, out = s.run("wireless", "--country", "fr")
+        self.assertEqual(rc, 0, out)
+        for needle in ("board shikoku, antenna SKU X3", "C-4378__s-C1\\shikoku.trx",
+                       "C-4378__s-C1\\P-shikoku-X3_M-HRPN_V-u__m-7.11.txt",
+                       "C-4378__s-C1\\shikoku-X3.clmb", "C-4378__s-C1\\shikoku-X3.txcb",
+                       "BCM4378C1_19.1.0.0_PCIE_macOS_Shikoku_OS_USI_20230101.bin",
+                       "BCM4378C1_19.1.0.0_PCIE_macOS_Shikoku_OS_USI_20230101.ptb", "country FR",
+                       "wlan-mac.bin: 6 bytes (content not shown)", "bt-cal-bf.bin: 160 bytes (content not shown)"):
+            self.assertIn(needle, out)
+        self.assertNotIn("kyushu", out)
+        self.assertNotIn("_MUR_", out)
+        self._no_secret_in(out)
+        self.assertEqual(s.writes(), "")
+
+    def test_wireless_refuses_without_country_and_on_escaping_links(self):
+        rc, out = self.sh().run("wireless", "--no-country")
+        self.assertEqual(rc, 2)
+        self.assertIn("EXP3163", out)
+        s = Shell(tempfile.mkdtemp(dir=self._tmp.name))
+        chip = s.fw / "wifi" / "C-4378__s-C1"
+        (chip / "shikoku-X3.clmb").unlink()
+        os.symlink("../../outside.clmb", chip / "shikoku-X3.clmb")
+        rc, out = s.run("wireless", "--country", "FR")
+        self.assertEqual(rc, 2)
+        self.assertIn("leaves its directory", out)
+
+    def test_wireless_data_rides_in_the_asahi_package_on_this_disk_only(self):
+        import zipfile
+        s = self.sh()
+        rc, out = s.run("--execute", "asahi-package", "--install-id", "ABCDEF123456", "--country", "FR")
+        self.assertEqual(rc, 0, out)
+        self._no_secret_in(out)
+        base = s.home / "j313-windows" / "asahi"
+        pkg = base / "os" / "j313-windows-ABCDEF123456.zip"
+        self.assertEqual(stat.S_IMODE(pkg.stat().st_mode), 0o600)
+        with zipfile.ZipFile(pkg) as z:
+            names = set(z.namelist())
+            self.assertIn("winesp/j313-wireless/wireless.cfg", names)
+            self.assertEqual(z.read("winesp/j313-wireless/secret/wlan-mac.bin"), SECRET_WMAC)
+            self.assertIn(b"COUNTRY=FR", z.read("winesp/j313-wireless/wireless.cfg"))
+            self.assertFalse([n for n in names if n.startswith("esp/") and "j313-wireless" in n])
+
+    def test_iso_is_a_manual_step_by_default(self):
+        s = self.sh()
+        rc, out = s.run("windows-iso", "--language", "ru")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("MANUAL STEP: download 'Windows 11 (multi-edition ISO for Arm64)' in Russian", out)
+        self.assertNotIn("GetProductDownloadLinksBySku", out)
+        self.assertEqual(s.calls().count("curl"), 0)
+
+    def test_iso_hash_from_the_user_needs_no_network(self):
+        s = self.sh()
+        iso = s.tmp / "Win11_26H2_Russian_Arm64.iso"
+        iso.write_bytes(b"manual iso")
+        good = hashlib.sha256(b"manual iso").hexdigest()
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                        "--iso", str(iso), "--iso-sha256", good)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"verified {iso}", out)
+        self.assertEqual(s.calls().count("curl"), 0)
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                        "--iso", str(iso), "--iso-sha256", "0" * 64)
+        self.assertEqual(rc, 2)
+        self.assertIn("refusing to use it", out)
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+                        "--iso", str(iso), "--iso-sha256", "xyz")
+        self.assertEqual(rc, 2)
+
     def test_media_refuses_internal_disk(self):
         s = self.sh(usb={"disk0": {"Internal": True, "Removable": False, "Ejectable": False, "Size": 500 * GIB}})
         rc, out = s.run("media", "--usb", "disk0", "--install-id", "ABCDEF123456", "--iso", "/x.iso")
@@ -704,7 +873,7 @@ class ShellInstallerTests(unittest.TestCase):
 
     def test_api_download_is_verified_against_microsofts_hash(self):
         s = self.sh()
-        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--method", "api", "--accept-microsoft-terms",
                         "--downloads", str(s.downloads))
         self.assertEqual(rc, 0, out)
         self.assertIn("Microsoft SKU 27190", out)
@@ -716,14 +885,14 @@ class ShellInstallerTests(unittest.TestCase):
 
     def test_hash_mismatch_refuses(self):
         s = self.sh(page_hash="C" * 64)
-        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--method", "api", "--accept-microsoft-terms",
                         "--downloads", str(s.downloads))
         self.assertEqual(rc, 2)
         self.assertIn("refusing to use it", out)
 
     def test_sentinel_reject_falls_back_to_browser(self):
         s = self.sh(links={"Errors": [{"Key": "ErrorSettings.SentinelReject", "Value": "715-123130"}]})
-        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--accept-microsoft-terms",
+        rc, out = s.run("--execute", "windows-iso", "--language", "ru", "--method", "api", "--accept-microsoft-terms",
                         "--downloads", str(s.downloads), "--timeout-min", "1")
         self.assertEqual(rc, 0, out)
         self.assertIn("falling back to the official page", out)

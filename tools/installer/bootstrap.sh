@@ -31,7 +31,7 @@ BUNDLE=
 PASS=
 
 usage() {
-    echo "usage: sh $0 --language <name|code> --usb diskN [--edition NAME] [--bundle DIR] [--accept-microsoft-terms] [--method api|browser] [--execute]" >&2
+    echo "usage: sh $0 --language <name|code> --usb diskN --country XX [--edition NAME] [--bundle DIR] [--accept-microsoft-terms] [--method api|browser] [--execute]" >&2
     exit 2
 }
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
@@ -40,7 +40,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --execute) EXECUTE=1; shift ;;
         --bundle) [ "$#" -ge 2 ] || usage; BUNDLE=$2; shift 2 ;;
-        --language|--usb|--edition|--method|--windows-gib)
+        --language|--usb|--edition|--method|--windows-gib|--country|--iso|--iso-sha256)
             [ "$#" -ge 2 ] || usage; PASS="$PASS $1 $(quote "$2")"; shift 2 ;;
         --accept-microsoft-terms) PASS="$PASS $1"; shift ;;
         -h|--help) sed -n '2,21p' "$0"; exit 0 ;;

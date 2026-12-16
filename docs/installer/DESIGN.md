@@ -601,3 +601,86 @@ and `json` modules read.
 - Any working-profile boot (H7).
 
 These need the run sheet on a spare J313 (`RUNSHEET-FIRST-INSTALL.md`).
+
+## 12. Refresh on 2026-12-16 (M7): standing set, start policy, wireless data, manual ISO
+
+**Pins.** The default-on groups are the standing set from `.local/experiments/STANDING.json`
+(recorded 2026-12-08). Each hash is taken from the package's own `SHA256SUMS`, whose path and
+SHA-256 the group records under `sha256sums`. The bundle tool refuses when that file changed
+or a pin differs from it.
+
+| Group | Package | SHA256SUMS (path, sha256) | Validated |
+|---|---|---|---|
+| driver_appleagx | 30.0.3067.0, c7cac03a6 | `.local/experiments/AGX-S67-c7cac03a6-signed/SHA256SUMS` 71c4c50d… | EXP3152 (valid on pair 23e826a5+170a91b4) |
+| driver_applebcmwlan | 0.1.71.2, 0f51aefd2 | `.local/experiments/BCMWLAN-W5712-0f51aefd2-signed/SHA256SUMS` ad2ffaee… | EXP2977/2980/2981 |
+| driver_applebcmbt | 0.0.20.0 signed, 9ccab2936 | `.local/experiments/BTBCM-B140-9ccab2936-signed/SHA256SUMS` eaf58d4f… | EXP2729 |
+| driver_applesmc | 0.1.0.23, b8664076 | power worktree `drv-power-pkg-PWR-SMC-0.1.0.23/SHA256SUMS` a8e2b7fb… | EXP2998–3000 |
+| driver_appleinput | AI-068bbbfa 11.32.20.182 | `.local/handoff/kbd-backlight/box4-night/AI-068bbbfa-release/SHA256SUMS` a4dff106… | EXP2799/2801 |
+| driver_applekbdbacklight | BL-dee0c2e0 11.32.13.372 | `…/BL-dee0c2e0-signed/SHA256SUMS` df13e14a… | EXP2783 |
+| driver_appleans | 0.4.8.9 ANSBUILD029-AA | none on disk; the pins equal STANDING `standard_2026_11_20.AppleAns.sys` and the build zip members | EXP2482/2488 |
+
+The reference pair is now the standing assisted pair: m1n1 23e826a5 and Mu 170a91b4.
+
+**GPU start contract.** `working-profile.ps1` no longer writes the one-shot `G3Armed`. It
+writes the standing switches of the accepted package to the GPU's `Device Parameters`:
+`Wom1StartPolicy=1`, `Wom1CrossProcessPairs=1`, `Wom1SubmitRequeue=1` and
+`Wom1MpoTwoPlanes=1` (STANDING `accepted_gpu_package.switches`). The KMD reads it as follows,
+source c7cac03a6:
+- `render-admission/src/lifecycle.c:364` reads `Wom1StartPolicy` from the device key
+  (`IoOpenDeviceRegistryKey(..., PLUGPLAY_REGKEY_DEVICE, ...)`, lines 348-352) at every start
+  attempt;
+- lines 742-752: policy 1 starts without an arm once `Wom1StartPending` is durable, and
+  policy 0 keeps the one-shot arm.
+
+`DisableDDisplay` is left at the Windows default; the EXP3152 stage receipt records 0.
+
+**Wi-Fi/BT data of the target (phase `wireless`, macOS, plain sh).**
+- Firmware: from the target's own `/usr/share/firmware`, for its board only (module-instance
+  `shikoku`, chip 4378), using the grammar of the Wi-Fi line's `macos_firmware_extract.py`.
+  - Symlinks are followed only inside their directory.
+  - The selection is recorded in a SHA-256 manifest.
+  - Choice: `shikoku.trx`, the newest `P-shikoku-<antenna>_…_V-u__m-*.txt`,
+    `shikoku-<antenna>.clmb` and `.txcb`, and BT `…_Shikoku_…_USI_…{bin,ptb}`.
+  - The vendor letters u/USI are those the standing package was validated with (NVRAM-u,
+    EXP2981). They can be overridden for another module (`J313_WLAN_VENDOR`,
+    `J313_BT_VENDOR`).
+- Per-machine data, read from the target's device tree with `ioreg -a -p IODeviceTree`:
+  - Wi-Fi MAC: `/chosen mac-address-wifi0`;
+  - Wi-Fi calibration: `/arm-io/wlan wifi-calibration-msf`;
+  - BT address: `/chosen mac-address-bluetooth0`;
+  - BT Taurus calibration: `/arm-io/bluetooth bluetooth-taurus-calibration{,-bf}`.
+  These are kept in 0600 files and never printed (only lengths). A test checks the output for
+  every textual form of the addresses and for calibration slices.
+- Carrier: the WINESP placeholder on the target's own internal disk. On the install path the
+  data goes into the `winesp/j313-wireless/` tree of the Asahi package zip (mode 0600 in
+  `~/j313-windows/asahi`). On the guided path it goes to `/Volumes/WINESP/j313-wireless`.
+  - `deploy.cmd` copies it to the WinPE RAM disk before formatting WINESP.
+  - After the image is applied it goes to `C:\ProgramData\J313\wireless`, and the
+    `secret\` folder is restricted to SYSTEM and Administrators.
+  - Nothing goes on the USB stick.
+- `working-profile.ps1`, under the working image:
+  - copies the firmware to `C:\ProgramData\AppleBcm\firmware`;
+  - writes Wi-Fi Parameters: FirmwareFile, NvramFile, ClmFile, TxcapFile, MacAddress (6 bytes),
+    CalBlob, and DmaWindow 0x100000/0x3ff00000 (`wlan_mac_stage.py:49` default);
+  - writes BT Parameters: BdAddr, CalBlob, CalBfBlob, Board, FirmwarePath, PtbPath, DmaWindow,
+    and the standing persistent start (StartMode 1, PersistentForVersion 0.0.20.0,
+    RadioPolicy 4, ClearAtShutdown 1);
+  - installs both drivers and wipes the secret files.
+- **CountryCode** is a required install input (`--country XX`). After the Wi-Fi install,
+  `working-profile.ps1` writes it as REG_SZ to the device's driver key, which the driver reads
+  through `PLUGPLAY_REGKEY_DRIVER` (`BcmBus.c` CountryCode, 0f51aefd2). It reads the value
+  back, then restarts the device. A devnode reinstall resets it to "0" = Not set, after which
+  the driver refuses every connect (EXP3163).
+
+**Windows ISO: a manual step.** The default is now `--method browser`: the installer prints the
+official page for the chosen language and takes the downloaded file with `--iso`. The ISO is
+accepted only if its SHA-256 equals Microsoft's published value. That value is read from the
+page, or given with `--iso-sha256`, copied by the user from the page's "Verify your download"
+section, so the check needs no network. The scripted API path (`--method api`) is kept but is
+no longer the default, and the scripted request has still never been executed (H10).
+
+**New open points.**
+- H15: the NVRAM/BT vendor letter on another module.
+- H16: `ioreg` exposing the calibration properties on the J313's own macOS. The ADT names
+  come from the machine row; on macOS they have not been checked.
+- H17: CountryCode surviving the restart-device.

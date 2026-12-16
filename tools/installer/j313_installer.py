@@ -210,10 +210,30 @@ def check_registry_group(name: str, group: dict) -> dict:
     return record
 
 
+def check_sha256sums(name: str, group: dict, artifact_root: Path) -> None:
+    """A group pinned from its package's own SHA256SUMS: that file must still hash as recorded,
+    and every pinned file must carry exactly the hash the SHA256SUMS lists for its name."""
+    spec = group["sha256sums"]
+    path = artifact_root / spec["path"]
+    if not path.is_file() or sha256_file(path) != spec["sha256"]:
+        raise InstallerError(f"group {name}: {spec['path']} is missing or no longer hashes as recorded")
+    listed = {}
+    for line in path.read_text().splitlines():
+        if line.strip():
+            digest, fname = line.split(None, 1)
+            listed[fname.strip().lstrip("*")] = digest.lower()
+    for item in group["files"]:
+        fname = Path(item["path"]).name
+        if Path(item["path"]).parent == Path(spec["path"]).parent and listed.get(fname) != item["sha256"]:
+            raise InstallerError(f"group {name}: {fname} pin differs from {spec['path']}")
+
+
 def verify_groups(manifest: dict, artifact_root: Path, groups: list[str]) -> list[FileCheck]:
     checks = []
     for name in groups:
         group = manifest["groups"][name]
+        if group.get("sha256sums"):
+            check_sha256sums(name, group, artifact_root)
         base = None
         if group.get("registry"):
             record = check_registry_group(name, group)
@@ -332,13 +352,16 @@ def cmd_plan(args, manifest, ex: Executor) -> int:
 
 # Default-on groups; load_manifest guarantees that each is validated (test: test_bundle_groups_are_the_default_on_set)
 BUNDLE_GROUPS = ["boot_install_vehicle", "driver_appleans", "driver_appleagx", "driver_appleinput",
-                 "driver_applekbdbacklight"]
+                 "driver_applekbdbacklight", "driver_applebcmwlan", "driver_applebcmbt", "driver_applesmc"]
 BUNDLE_LAYOUT = {
     "boot_install_vehicle": "boot/install-vehicle",
     "driver_appleans": "drivers/AppleAns",
     "driver_appleagx": "drivers/AppleAgx",
     "driver_appleinput": "drivers/AppleInput",
     "driver_applekbdbacklight": "drivers/AppleKbdBacklight",
+    "driver_applebcmwlan": "drivers/AppleBcmWlan",
+    "driver_applebcmbt": "drivers/AppleBcmBt",
+    "driver_applesmc": "drivers/AppleSmc",
     "boot_working_profile": "boot/working-profile",
 }
 PAYLOAD_SCRIPTS = [

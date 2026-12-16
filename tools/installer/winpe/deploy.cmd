@@ -42,6 +42,12 @@ set "WFS=" & (fsutil fsinfo volumeinfo %W% | find /i "exFAT" >nul && set "WFS=1"
 if not defined WFS (echo %W% is not the exFAT/FAT32 placeholder>>"%LOG%" & goto :fail)
 fsutil fsinfo volumeinfo %S% | find /i "FAT32" >nul || (echo %S% is not the FAT32 placeholder>>"%LOG%" & goto :fail)
 
+rem --- keep this machine's Wi-Fi/BT data (firmware from its own macOS, MAC/calibration) before the format
+set "WX="
+if exist "%S%\j313-wireless\wireless.cfg" (
+  xcopy "%S%\j313-wireless" "X:\j313-wireless\" /E /I /Y >nul 2>&1 || goto :fail
+  set "WX=1"
+)
 rem --- format the two placeholders ---------------------------------------------
 format %W% /FS:NTFS /V:Windows /Q /Y >>"%LOG%" 2>&1 || goto :fail
 format %S% /FS:FAT32 /V:WINESP /Q /Y >>"%LOG%" 2>&1 || goto :fail
@@ -61,6 +67,12 @@ rem --- first-boot payload: drivers are installed online by SetupComplete (valid
 xcopy "%J%\drivers" "%W%\ProgramData\J313\drivers\" /E /I /Y >>"%LOG%" 2>&1 || goto :fail
 xcopy "%J%\firstboot" "%W%\ProgramData\J313\firstboot\" /E /I /Y >>"%LOG%" 2>&1 || goto :fail
 copy /y "%J%\payload-manifest.json" "%W%\ProgramData\J313\payload-manifest.json" >>"%LOG%" 2>&1 || goto :fail
+if defined WX (
+  xcopy "X:\j313-wireless" "%W%\ProgramData\J313\wireless\" /E /I /Y >nul 2>&1 || goto :fail
+  icacls "%W%\ProgramData\J313\wireless\secret" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" >nul 2>&1 || goto :fail
+  rmdir /S /Q "X:\j313-wireless"
+  echo wireless data carried, secret ACL SYSTEM+Administrators>>"%LOG%"
+)
 if not exist "%W%\Windows\Setup\Scripts" mkdir "%W%\Windows\Setup\Scripts"
 copy /y "%J%\firstboot\SetupComplete.cmd" "%W%\Windows\Setup\Scripts\SetupComplete.cmd" >>"%LOG%" 2>&1 || goto :fail
 

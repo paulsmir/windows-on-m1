@@ -252,9 +252,123 @@ partition() {
         printf 'J313 Windows target\r\nINSTALL_ID=%s\r\n' "$INSTALL_ID" |
             write_file "/Volumes/$label/J313-TARGET.txt" "deploy.cmd formats a volume only when this marker matches"
     done
+    carry_wireless "/Volumes/$ESP_LABEL/j313-wireless"
     printf '{"install_id":"%s","disk":"%s","asahi_esp":"%s","windows_bytes":%s}\n' \
         "$INSTALL_ID" "$DISK" "$ASAHI_ESP" "$windows" | write_file "$STATE_DIR/receipt.json" "install receipt"
     say "  INSTALL_ID=$INSTALL_ID (media needs it: --install-id $INSTALL_ID)"
+}
+
+# ------------------------------------------------------------------ Wi-Fi / Bluetooth data of THIS machine
+#
+# The Wi-Fi/BT firmware is Apple's and is never redistributed: it is taken from this Mac's own macOS
+# (/usr/share/firmware, layout and name grammar as in the Wi-Fi line's macos_firmware_extract.py) for
+# its board only.  The device-unique data -- Wi-Fi MAC (/chosen mac-address-wifi0), Wi-Fi calibration
+# (/arm-io/wlan wifi-calibration-msf), BT address (/chosen mac-address-bluetooth0) and the BT Taurus
+# calibration (/arm-io/bluetooth bluetooth-taurus-calibration{,-bf}) -- is read from this Mac's device
+# tree with ioreg, kept in 0600 files on this machine only (the Windows ESP placeholder on its own
+# disk), and never printed: only lengths are shown.  working-profile.ps1 writes it to the driver
+# Parameters and wipes the files.  CountryCode is an install input (--country), because a devnode
+# reinstall resets it to "0" = Not set and the Wi-Fi driver then refuses every connect (EXP3163).
+
+FW_ROOT=${J313_FW_ROOT:-/usr/share/firmware}
+WLAN_CHIP=4378                 # J313 row of config/wireless-machines.json (chip_id 0x4378, board shikoku)
+WLAN_BOARD_EXPECTED=shikoku
+WLAN_VENDOR=${J313_WLAN_VENDOR:-u}     # NVRAM vendor the standing package was validated with (NVRAM-u, EXP2981)
+BT_VENDOR=${J313_BT_VENDOR:-USI}
+COUNTRY=
+WIRELESS_DIR=
+
+adt_prop() {   # adt_prop <node> <property> <outfile>: raw bytes of one device-tree property (never printed)
+    ioreg -a -p IODeviceTree -r -n "$1" -d 1 2>/dev/null >"$WORK/adt-$1.plist" || return 1
+    plutil -extract "0.$2" raw -o - "$WORK/adt-$1.plist" 2>/dev/null | base64 -D >"$3" 2>/dev/null || return 1
+    [ -s "$3" ]
+}
+
+copy_inside() {   # copy_inside <dir> <name> <dest>: dereference a symlink chain that stays inside <dir>
+    cur="$1/$2"; hops=0
+    while [ -L "$cur" ]; do
+        t=$(readlink "$cur")
+        case "$t" in */*) refuse "firmware symlink leaves its directory: $2 -> $t" ;; esac
+        hops=$((hops + 1)); [ "$hops" -le 8 ] || refuse "firmware symlink loop at $2"
+        cur="$1/$t"
+    done
+    [ -f "$cur" ] || refuse "firmware entry is not a regular file: $2"
+    cp "$cur" "$3"
+}
+
+wireless() {
+    say "Phase X: Wi-Fi/BT firmware and per-machine data from this Mac's own macOS (nothing leaves this machine)"
+    require_j313
+    printf '%s' "$COUNTRY" | grep -Eq '^[A-Z]{2}$' ||
+        refuse "--country XX (ISO 3166, e.g. FR) is required: without it the Wi-Fi driver refuses every connect (EXP3163)"
+    out="$WORK/wireless"; fwd="$out/firmware"; sec="$out/secret"
+    mkdir -p "$fwd/wifi" "$fwd/bluetooth" "$sec"; chmod 700 "$sec"
+    board=; ant=
+    if adt_prop wlan module-instance "$WORK/board.bin"; then board=$(tr -d '\000' <"$WORK/board.bin"); fi
+    if adt_prop wlan wifi-antenna-sku-info "$WORK/ant.bin"; then ant=$(tail -c +9 "$WORK/ant.bin" | head -c 8 | tr -d '\000'); fi
+    [ "$board" = "$WLAN_BOARD_EXPECTED" ] || refuse "device-tree module-instance is '${board:-none}', expected $WLAN_BOARD_EXPECTED (J313)"
+    printf '%s' "$ant" | grep -Eq '^[A-Z0-9]{1,4}$' || refuse "no antenna SKU in /arm-io/wlan wifi-antenna-sku-info"
+    say "  board $board, antenna SKU $ant, chip $WLAN_CHIP, firmware root $FW_ROOT"
+    nw=0; nvsel=; nvver=
+    for dir in "$FW_ROOT"/wifi/C-${WLAN_CHIP}__s-*; do
+        [ -d "$dir" ] || continue
+        cd_=$(basename "$dir"); mkdir -p "$fwd/wifi/$cd_"
+        for e in "$dir"/*; do
+            n=$(basename "$e")
+            case "$n" in
+                P-"$board"[-_]*.txt|"$board".trx|"$board".clmb|"$board".txcb|"$board"-*.trx|"$board"-*.clmb|"$board"-*.txcb)
+                    copy_inside "$dir" "$n" "$fwd/wifi/$cd_/$n"; nw=$((nw + 1)) ;;
+                *) continue ;;
+            esac
+            case "$n" in
+                P-"$board"-"$ant"_M-*_V-"$WLAN_VENDOR"__m-*.txt)
+                    v=${n##*__m-}; v=${v%.txt}
+                    if [ -z "$nvver" ] || [ "$(printf '%s\n%s\n' "$nvver" "$v" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "$v" ]; then
+                        nvver=$v; nvsel="$cd_\\$n"
+                    fi ;;
+            esac
+        done
+        [ -f "$fwd/wifi/$cd_/$board.trx" ] && trx="$cd_\\$board.trx"
+        [ -f "$fwd/wifi/$cd_/$board-$ant.clmb" ] && clm="$cd_\\$board-$ant.clmb"
+        [ -f "$fwd/wifi/$cd_/$board-$ant.txcb" ] && txc="$cd_\\$board-$ant.txcb"
+    done
+    [ "$nw" -gt 0 ] && [ -n "${trx:-}" ] || refuse "no Wi-Fi firmware for $board/$WLAN_CHIP under $FW_ROOT/wifi"
+    [ -n "$nvsel" ] && [ -n "${clm:-}" ] && [ -n "${txc:-}" ] ||
+        refuse "no NVRAM/CLM/TX-cap for antenna $ant vendor $WLAN_VENDOR (set J313_WLAN_VENDOR if this module is not USI)"
+    btfw=; btptb=
+    Board=$(printf '%s' "$board" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')
+    for e in "$FW_ROOT"/bluetooth/BCM${WLAN_CHIP}*_PCIE_*"$Board"*_"$BT_VENDOR"*; do
+        [ -e "$e" ] || continue
+        n=$(basename "$e"); copy_inside "$FW_ROOT/bluetooth" "$n" "$fwd/bluetooth/$n"
+        case "$n" in *.bin) btfw=$n ;; *.ptb) btptb=$n ;; esac
+    done
+    [ -n "$btfw" ] && [ -n "$btptb" ] || refuse "no Bluetooth .bin/.ptb for $Board/$BT_VENDOR under $FW_ROOT/bluetooth"
+    (cd "$fwd" && find . -type f | sort | while read -r f; do printf '%s  %s\n' "$(sha256 "$f")" "${f#./}"; done) >"$out/firmware-manifest.txt"
+    say "  firmware: $(wc -l <"$out/firmware-manifest.txt" | tr -d ' ') files for $board (Wi-Fi $nw, Bluetooth 2), manifest with SHA-256"
+    umask_old=$(umask); umask 077
+    adt_prop chosen mac-address-wifi0 "$sec/wlan-mac.bin" || refuse "no /chosen mac-address-wifi0"
+    adt_prop wlan wifi-calibration-msf "$sec/wlan-cal.bin" || refuse "no /arm-io/wlan wifi-calibration-msf"
+    adt_prop chosen mac-address-bluetooth0 "$sec/bt-addr.bin" || refuse "no /chosen mac-address-bluetooth0"
+    adt_prop bluetooth bluetooth-taurus-calibration "$sec/bt-cal.bin" || refuse "no bluetooth-taurus-calibration"
+    adt_prop bluetooth bluetooth-taurus-calibration-bf "$sec/bt-cal-bf.bin" || refuse "no bluetooth-taurus-calibration-bf"
+    umask "$umask_old"
+    [ "$(wc -c <"$sec/wlan-mac.bin" | tr -d ' ')" = 6 ] && [ "$(wc -c <"$sec/bt-addr.bin" | tr -d ' ')" = 6 ] ||
+        refuse "a MAC/BD address is not 6 bytes"
+    for f in "$sec"/*; do say "  per-machine $(basename "$f"): $(wc -c <"$f" | tr -d ' ') bytes (content not shown)"; done
+    printf 'BOARD=%s\r\nANTENNA=%s\r\nWLAN_FIRMWARE=%s\r\nWLAN_NVRAM=%s\r\nWLAN_CLM=%s\r\nWLAN_TXCAP=%s\r\nBT_FIRMWARE=%s\r\nBT_PTB=%s\r\nCOUNTRY=%s\r\n' \
+        "$board" "$ant" "$trx" "$nvsel" "$clm" "$txc" "$btfw" "$btptb" "$COUNTRY" >"$out/wireless.cfg"
+    say "  selection: $trx, $nvsel, $clm, $txc, $btfw, $btptb; country $COUNTRY"
+    WIRELESS_DIR=$out
+}
+
+carry_wireless() {   # carry_wireless <dest dir on this machine's own disk>
+    [ -n "$WIRELESS_DIR" ] || return 0
+    if [ "$EXECUTE" = 1 ]; then
+        mkdir -p "$1" && cp -R "$WIRELESS_DIR/." "$1/" && chmod 700 "$1/secret"
+        say "  [execute] per-machine wireless data -> $1 (on this Mac's internal disk only)"
+    else
+        say "  [dry-run] copy the firmware selection + per-machine data -> $1 (this Mac's internal disk only)"
+    fi
 }
 
 # ------------------------------------------------------------------ Windows ISO from Microsoft
@@ -262,7 +376,8 @@ partition() {
 LANG_LABEL=
 ISO=
 DOWNLOADS="$HOME/Downloads"
-METHOD=api
+METHOD=browser          # manual by default (2026-12-16): you download the ISO from Microsoft's page yourself
+ISO_SHA256=             # optional: the SHA-256 you copied from Microsoft's page (no page fetch then)
 ACCEPT_TERMS=0
 TIMEOUT_MIN=120
 
@@ -419,8 +534,18 @@ windows_iso() {
         say "  H10 FAIL: the installer would fall back to the browser path"
         return 1
     fi
+    if [ "$METHOD" = browser ]; then
+        say "  MANUAL STEP: download 'Windows 11 (multi-edition ISO for Arm64)' in $LANG_LABEL from"
+        say "    $page_local"
+        say "  then pass it with --iso <file> (and, to check without a network, --iso-sha256 <the hash Microsoft"
+        say "  publishes for '$LANG_LABEL 64-bit' on the same page, section 'Verify your download')."
+    fi
     if [ "$EXECUTE" != 1 ]; then
-        say "  [dry-run] curl $MS_PAGE_EN    # Microsoft's published SHA-256 for $LANG_LABEL 64-bit"
+        if [ -n "$ISO_SHA256" ]; then
+            say "  [dry-run] expected SHA-256 given on the command line (from Microsoft's page)"
+        else
+            say "  [dry-run] curl $MS_PAGE_EN    # Microsoft's published SHA-256 for $LANG_LABEL 64-bit"
+        fi
         if [ -n "$ISO" ]; then :
         elif [ "$METHOD" = api ]; then
             say "  [dry-run] read edition id (multi-edition ISO for Arm64), endpoint and download script from the page"
@@ -436,9 +561,14 @@ windows_iso() {
         ISO=${ISO:-"<verified ISO>"}
         return 0
     fi
-    fetch "$MS_PAGE_EN" >"$WORK/hash.html" || refuse "cannot read Microsoft's page"
-    expected=$(published_hash "$WORK/hash.html" "$LANG_LABEL")
-    [ -n "$expected" ] || refuse "Microsoft's page publishes no hash for '$LANG_LABEL 64-bit'"
+    if [ -n "$ISO_SHA256" ]; then
+        printf '%s' "$ISO_SHA256" | grep -Eq '^[0-9A-Fa-f]{64}$' || refuse "--iso-sha256 must be 64 hex digits"
+        expected=$(printf '%s' "$ISO_SHA256" | upper)
+    else
+        fetch "$MS_PAGE_EN" >"$WORK/hash.html" || refuse "cannot read Microsoft's page (or pass --iso-sha256 from it)"
+        expected=$(published_hash "$WORK/hash.html" "$LANG_LABEL")
+        [ -n "$expected" ] || refuse "Microsoft's page publishes no hash for '$LANG_LABEL 64-bit'"
+    fi
     say "  Microsoft-published SHA-256 ($LANG_LABEL 64-bit): $expected"
     if [ -z "$ISO" ] && [ "$METHOD" = api ]; then
         if api_link; then
@@ -554,6 +684,7 @@ asahi_package() {
     stage="$WORK/pkg"
     mkdir -p "$stage/esp/m1n1" "$stage/winesp" "$stage/windows"
     cp "$image" "$stage/esp/m1n1/boot.bin"
+    if [ -n "$WIRELESS_DIR" ]; then mkdir -p "$stage/winesp/j313-wireless" && cp -R "$WIRELESS_DIR/." "$stage/winesp/j313-wireless/"; fi
     for d in winesp windows; do
         printf 'J313 Windows target\r\nINSTALL_ID=%s\r\n' "$INSTALL_ID" >"$stage/$d/J313-TARGET.txt"
     done
@@ -583,6 +714,7 @@ JSON
         mkdir -p "$ASAHI_DIR/os"
         cp "$WORK/installer_data.json" "$ASAHI_DIR/installer_data.json"
         cp "$WORK/j313-windows-$INSTALL_ID.zip" "$ASAHI_DIR/os/"
+        chmod 600 "$ASAHI_DIR/os/j313-windows-$INSTALL_ID.zip"   # carries this Mac's per-machine wireless data
         say "  [execute] wrote $ASAHI_DIR/installer_data.json and os/j313-windows-$INSTALL_ID.zip"
     else
         say "  [dry-run] write $ASAHI_DIR/installer_data.json and os/j313-windows-$INSTALL_ID.zip (boot.bin $(sha256 "$image" | cut -c1-16)...)"
@@ -636,6 +768,7 @@ install_all() {
     say "  INSTALL_ID=$INSTALL_ID"
     windows_iso
     media
+    wireless
     asahi_package
     asahi_run
 }
@@ -701,14 +834,16 @@ while [ "$#" -gt 0 ]; do
         --method) METHOD=${2:-}; shift 2 ;;
         --links-only) LINKS_ONLY=1; shift ;;
         --iso) ISO=${2:-}; shift 2 ;;
+        --iso-sha256) ISO_SHA256=${2:-}; shift 2 ;;
         --downloads) DOWNLOADS=${2:-}; shift 2 ;;
         --timeout-min) TIMEOUT_MIN=${2:-}; shift 2 ;;
         --usb) USB=${2:-}; shift 2 ;;
         --edition) EDITION=${2:-}; shift 2 ;;
         --edition-index) EDITION_INDEX=${2:-}; shift 2 ;;
         --wim) WIM_ARG=${2:-}; shift 2 ;;
+        --country) COUNTRY=$(printf '%s' "${2:-}" | tr '[:lower:]' '[:upper:]'); shift 2 ;;
         --profile) case "${2:-}" in install-vehicle|working-profile) PROFILE=$2 ;; *) refuse "--profile is install-vehicle or working-profile" ;; esac; shift 2 ;;
-        plan|preflight|stage-esp|restore-esp|partition|windows-iso|media|guided|uninstall|editions|install|asahi-package) PHASE=$1; shift ;;
+        plan|preflight|stage-esp|restore-esp|partition|windows-iso|media|guided|uninstall|editions|install|asahi-package|wireless) PHASE=$1; shift ;;
         -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
         *) refuse "unknown argument: $1" ;;
     esac
@@ -733,6 +868,7 @@ case "${PHASE:-plan}" in
         verify_bundle
         preflight
         stage_esp "$ASAHI_ESP"
+        wireless
         partition "$WINDOWS_GIB"
         windows_iso
         media
@@ -741,12 +877,13 @@ case "${PHASE:-plan}" in
         say "WinPE deploys unattended and powers off; remove the stick, power on, create your account in OOBE."
         ;;
     uninstall) uninstall ;;
+    wireless) wireless ;;
     install)
         GUIDED=1
         [ -n "$LANG_LABEL" ] || refuse "--language is required"
         [ -n "$USB" ] || refuse "--usb diskN is required"
         install_all
         ;;
-    asahi-package) verify_bundle; [ -n "$INSTALL_ID" ] || INSTALL_ID=000000000000; asahi_package ;;
+    asahi-package) verify_bundle; [ -n "$INSTALL_ID" ] || INSTALL_ID=000000000000; [ -z "$COUNTRY" ] || wireless; asahi_package ;;
     editions) [ -f "$WIM_ARG" ] || refuse "--wim <path to sources/install.wim or install.esd> is required"; wim_editions "$WIM_ARG" ;;
 esac
