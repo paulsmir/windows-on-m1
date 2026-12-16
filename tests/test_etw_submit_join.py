@@ -18,6 +18,7 @@ the dispatch spacing, a KMD head the UMD session missed and a UMD tail the
 KMD session missed. AGX_K1_DUMPC=<dumpC.txt.gz> also replays the real KMD
 stream of EXP3179 run C with planted drops and repeats (opt-in: ~1 min).
 """
+import collections
 import contextlib
 import io
 import os
@@ -266,8 +267,7 @@ class RealDumpReplayTests(unittest.TestCase):
     def setUpClass(cls):
         with etw.open_dump(os.environ['AGX_K1_DUMPC']) as handle:
             events = etw.read_dump(handle)
-        pid = max((p for _, n, p, _ in events if n == schema.DISPATCH_EVENT),
-                  key=[p for _, n, p, _ in events if n == schema.DISPATCH_EVENT].count)
+        pid = collections.Counter(p for _, n, p, _ in events if n == schema.DISPATCH_EVENT).most_common(1)[0][0]
         js = sorted((e for e in events if e[1] == schema.JOB_DONE_EVENT and e[3]['ProcessId'] == pid and
                      e[3]['JobInfo'] & schema.JOB_INFO_UMD_BATCH), key=lambda e: e[3]['Fence'])
         token = js[0][3]['ContextToken']

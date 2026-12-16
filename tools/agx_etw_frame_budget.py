@@ -500,8 +500,11 @@ def _align(batch, js, S):
             continue
         # renders first (cheap): the KMD renders from krender[m] on are exactly the UMD
         # renders of the overlap shifted by offset; then every pair, kind and causality
+        if any(krender[m + t] != urender[t] + offset
+               for t in range(min(16, len(urender), len(krender) - m))):
+            continue
         want = urender[:bisect.bisect_left(urender, hi)]
-        if krender[m:m + len(want)] != [r + offset for r in want] or len(krender) - m != len(want):
+        if len(krender) - m != len(want) or krender[m:] != [r + offset for r in want]:
             continue
         ok = all(ukind[i] == kkind[i + offset] and batch[i]['Qpc'] <= sub[i + offset] for i in range(lo, hi))
         if ok:
