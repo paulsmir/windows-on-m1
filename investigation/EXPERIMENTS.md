@@ -105606,3 +105606,58 @@ EXP3189 HARDWARE ACTUAL 2026-12-16T21:15Z (P1 3079 candidate boot, KIT-P1-3079-5
 - Lease receipts (report-only, w0 = leases RELEASED before an ACQUIRE): GM p1 272 rows, w0 430, w1 0, w2 0, w3 0, switch 1; GM p2 114 rows, w0 223, w1 0; Portal 2 1 row, w0 4, w1 0 (qpc 58218394129, at the first present).
 - END: P1_3079 FAIL P2_FAIL (launch PASS, pool PASS, scores 9251 / 9261); TRACE_ARCHIVE OK full 937358800 bytes sha256 1785ee5773dec563d765d9c62076014f14815240b583f8fbc3cd21e677d39337, pending ok; BASE_RESTAGED 30.0.3074.0 (bound at the next boot), guard ACCEPT; GATE_BOOT_3189_DONE rc=1; CHAIN3189_END rc=1 21:15:05Z; diskwatch 0 breaches.
 - Verdict: FAIL (P2_FAIL device_removed); no KEEP; STANDING stays 3074. The launch cost of 3077 is gone in 3079 (span 9171.6), but Portal 2 at 2560x1600 still loses its device about 9 s after its first present, without the 8876017c quota refusal that P1 targets (a different removal cause; line 1 to analyse from p2-umd.log).
+
+EXP3190 NOTE 2026-12-16T21:23Z (K4 kit build; architect queue: K4 after the 3079 run; ID 3190 = next free): KIT-K4-6da521d94 from KIT-K3-4467a4bea per line 1 K4-SPEC-2026-12-16.md (5e37f3df): package 3080 AGX-S80-6da521d94-signed (SUMS ecc41087 8/8, receipt da74393d, drift2_cand 30.0.3080.0, DIAG PASS with k48-replace + replace-pos; 6da521d94 = 4467a4bea + 1 commit L2a); arms a / c (CF) / a2 / c2 (the CF tags are c / c2 because leg v2 admits only ^[A-Z][0-9]?$); APPLE_AGX_JMP_NONE_COST=4 rendered only in CF scripts; knob parity A no JMP word / CF exactly 4 / no WAIT word; k4_arm.py (CF stats 0000046d / 00001fb4, 00000439 / 00001dbc), k4_read.py (K3 rules, L -> CF); optional CFL arm not run. Tests: k4-dry-all 16/16, k4-read-cases 12/12, k4-real-prechecks 15/15, ctl / ETW / leg real PASS, gp1c 10/10, trace 11. Sealed 6e826fc59b7ff424fd2a7f7d2c63f0fee9271250d1ed78517b87018d6c66a7c5.
+
+EXP3190 HARDWARE BEFORE 2026-12-16T21:23Z (K4, KIT-K4-6da521d94 6e826fc5; chain3190 5e659fe1dbe806b7570e364d2d2b87fd3872511f01a4de6392c8d9ec78c49116, bef3190body abf92560ad110872feb67e158c895c96acc483a53591207bcb24bf05223196dc, arm3190 ab2e0e9cec98ed621e282e5231c533d56289f9d5fddbf6cc0b979020638fcd7f; from the post-rollback EXP3189-std guest, trace gate postroll; SIGUPD skipped: real update 20:19:10Z, under 6 h; times in the arm NOTE):
+KIT-K4-6da521d94 BEFORE (2026-12-16; architect queue: K4 after 3079's STD/P1 run; line 1 spec .local/handoff/architect/K4-SPEC-2026-12-16.md sha256
+5e37f3df...; K3's rules, precedence and drift clarifications with L -> CF): L2a jmp_exec_none cost 4 vs ours, ONE diagnostic boot, arms A / CF / A2 / CF2,
+nothing promoted, END = rollback to STANDING 3074.
+- Package: AGX-S80-6da521d94-signed 30.0.3080.0 (gpu/k4-cf 6da521d94b8d7f1b88f4a4771eb2976864cdeef1 = K3's package source 4467a4bea (3078) + L2a only,
+  one commit; diagnostic replace build AppleAgxDiagShaderReplace=true, never standing); SHA256SUMS ecc41087af1a836144966ede33194e23b7d3d09a0d3ff75e16b7fdb9c59bbec4
+  (8/8), kmd-build-receipt.json da74393d (drift2_cand 30.0.3080.0); agx_diag_absent --expect k48-replace --expect replace-pos DIAG_CHECK PASS. The
+  APPLE_AGX_JMP_NONE_COST string is in the Arm64, X64 and 32-bit UMDs (line 1). Staged over STANDING 30.0.3074.0 (BASE-3074-bench, sheet bf151ac7)
+  with the STANDING device values only.
+- Single variable: one compiler environment word in the GravityMark process, APPLE_AGX_JMP_NONE_COST=4 (exact decimal; absent or malformed = upstream 19),
+  written only in the CF arms' scripts; no WAIT word in any arm. The optional CFL arm (CF + both WAIT words, report-only) is not run.
+- HYPOTHESIS (labelled): upstream agx_opt_jmp_none skips a predicated region only when its estimated cost is at least 38, so most of GravityMark's
+  traversal ifs (9-33 instructions, with loads) run predicated even when no lane takes them; with cost 4, #1's loop (7aa43c6c) jumps 35 regions instead
+  of 20 (Apple m183: 36) and #2's (fc968f7a) 26 instead of 18, lowering #1's own time per frame.
+- WHY THIS HYPOTHESIS: (1) the CF form is the largest priced item: EXP3113 (TRAVMUT) priced our flag form on m183 at CF1_back 0.1247 ms, ~0.16 ms of
+  #1's 0.418 ms code share scaled by K2 (EXP3187); (2) jumps are the part of the CF form a knob can move: m183 skips 26 of 42 regions with
+  jmp_exec_none, ours 15 of 57; cost 4 closes the jump count gap without changing anything else (offline: only jmp_exec_none instructions are added);
+  (3) the K method resolves about 0.07 ms on T1 (EXP3188: drift_T1 0.013).
+- WINDOWS CONTRACT: unchanged from EXP3188: D3D12 ExecuteIndirect / Dispatch, TraceLogging AppleAgx.Kmd / Umd keywords 0x3, logman sessions from the
+  elevated SSH login; the compiler word is read by the UMD in the GM process. AGX/ASAHI CONTRACT: the switch adds jmp_exec_none instructions only (68 of
+  82 GM compute kernels change binary; a not-taken jump costs issue, so some kernels may lose); firmware, UAT, queues, KMD unchanged; same split in
+  every arm.
+- TRANSLATION: arms a (A), c (CF), a2 (A2), c2 (CF2), each as EXP3188 A (GM PERF -Timeout 140, SPLIT_TAGS=all, ETW 0x3, SHADER_REPLACE off form,
+  collector, builder leg v2 -Run A|C|A2|C2 -Exp EXP<N>; the leg run pattern ^[A-Z][0-9]?$ does not admit CF) -> --join-check JOIN_OK -> --dispatches ->
+  --group-table --groups C0=128,C2=38,C4=1,C6=6 --window 14 84. Knob parity before the arms (real gm_render): A has no JMP_NONE_COST word, CF exactly
+  one = '4', neither names a WAIT word, every other env line identical.
+- ARMCHECK (fail-closed, k4_arm.py, GM pid = the pid with the most measure-d3d12-present rows): first measure-d3d12-shader-replace-setup row hr
+  0x80070057 with 00000000 x4; no measure-d3d12-shader-replace row; every measure-d3d12-shader-stats row of 97ae4b02 7aa43c6c and e5ffd902 fc968f7a
+  (at least one each), value 5 / value 13: A / A2 0000045e / 00001f5a and 00000430 / 00001d86 (= EXP3187 / EXP3188 A rows); CF / CF2 0000046d /
+  00001fb4 and 00000439 / 00001dbc (offline production compiles). Anything else -> INSTRUMENT_FAIL.
+- Registered readout (k4_read.py, K3's rules with L -> CF): T1 = sum own_ms of 7aa43c6c; T2 = fc968f7a in C2; S = total own_ms; F = GM PERF fps_frames;
+  X_A = mean(A, A2), X_CF = mean(CF, CF2); drift_X = max(|A - A2|, |CF - CF2|) (drift_F reported only). First match (HARM > LEVER > NEUTRAL > MIXED):
+  HARM if S_CF > S_A + 2 drift_S or F_CF < 0.99 F_A; LEVER if T1_A - T1_CF >= max(2 drift_T1, 0.03 ms) and S_CF <= S_A + drift_S and F_CF >= 0.995
+  F_A; NEUTRAL if |T1_A - T1_CF| <= drift_T1; else MIXED. Report-only: T2 and every kernel above drift. Prediction: T1 -0.03..-0.10 ms; S down or
+  flat; F not lower.
+- INSTRUMENT_FAIL (stop the readout, keep the evidence): armcheck in any arm, JOIN not OK, knob parity, group table missing / not exit 0, no dump.
+  Hard stops (KIT_STOP, rollback to STANDING): device removed, GPU fault / reset, TDR, bugcheck (gmguard) in any arm, pins, C: free below 5120 MB
+  before each arm, an agx ETW session before the first arm, wpr recording, every K1 / KIT-ONE boot gate.
+- WHAT IS STILL UNKNOWN: whether the extra jumps lower #1 on hardware as predicted (the jump half of CF1's ~0.16 ms; the 6 while-breaks and the flag
+  form stay); whether kernels that gain a not-taken jump lose more than #1 gains (S, F); the CFL combination is left to a later perf-gate pair.
+- STUB-ONLY PRE-CHECKS AND THEIR REAL RUNS (architect rule 2026-12-16): selftest/k4-real-prechecks.sh runs each once against the real component before
+  the arm: builder dumper hash, guest wpr / k48 dir / absent-off / ETS / C: free, knob parity with the REAL gm_render, k4_arm.py on the REAL EXP3187 A
+  log (PASS as a, FAIL as cf) and B log (FAIL setup), the pinned frame-budget tool on the REAL EXP3187 dumpA (join, dispatches, group table without
+  calibrate) and k4_read.py on that table, umdclean / gmguard real lines. Already real: ETW collector (k1-etw-real), builder leg v2 (k1-leg-real),
+  control path (k1-ctl-check), k4_arm / k4_read (always real in the dry run). Hardware-only: the GM runs under the jump-cost word.
+- Recovery: k1-end rollback to STANDING 3074 (guard ACCEPT; the diagnostic package removed; Wom1JobDiagnostics proven ABSENT); guest hang: kill the
+  experiment's run_uefi by exact PID and recover per the bench rules. Evidence: .local/experiments/EXP<N>-k1/evidence/gate/.
+
+BENCH ADDENDUM (EXP3190):
+- Kit KIT-K4-6da521d94 SHA256SUMS 6e826fc59b7ff424fd2a7f7d2c63f0fee9271250d1ed78517b87018d6c66a7c5 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S80-6da521d94-signed/package, SHA256SUMS ecc41087af1a836144966ede33194e23b7d3d09a0d3ff75e16b7fdb9c59bbec4. Run: CAND_DIR=<experiments>/AGX-S80-6da521d94-signed/package k1-boot.sh 3190 3189 EXP3189-std (chain3190, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3189-std guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
