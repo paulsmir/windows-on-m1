@@ -104895,3 +104895,53 @@ BENCH ADDENDUM (EXP3185):
 - Kit KIT-K2-4467a4bea SHA256SUMS 6b243785b71e37cf1505010c00f81759cd885b4ec0163c2a01a684eefe7b7ee4 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S78-4467a4bea-signed/package, SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7. Run: CAND_DIR=<experiments>/AGX-S78-4467a4bea-signed/package k1-boot.sh 3185 3175 EXP3175-std (chain3185, genchain v6 + netgate_insert.py, no bridge).
 - Guest: the EXP3175-std guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
+
+EXP3185 HARDWARE BEFORE 2026-12-16T15:32:07Z:
+KIT-K2-4467a4bea BEFORE (2026-12-16; architect queue: K2 first after EXP3175 as EXP3185, option (a); spec K2-SPEC-2026-12-16.md sha256
+3bd102dd...; line 1 confirmations 2026-12-16): ONE diagnostic boot, arms G / A / B / A2, nothing promoted, END = rollback to STANDING 3074.
+- Package: AGX-S78-4467a4bea-signed 30.0.3078.0 (gpu/k2-transplant 4467a4bea867c1492ab262dde2771c00c6f756b7 = gpu/trace-provider d55a0b665
+  (3076 E4 tracing, join, calibration rotation, Apple exclusion) + transplant port c9dad8363; built with AppleAgxDiagShaderReplace=true);
+  SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7 (8/8), kmd-build-receipt.json f8a83a7b; agx_diag_absent --expect
+  k48-replace --expect replace-pos DIAG_CHECK PASS (both present, every other class absent). Staged over STANDING 30.0.3074.0 (BASE-3074-bench,
+  sheet bf151ac7) with the STANDING device values only.
+- Single variable inside the boot: the per-process APPLE_AGX_D3D12_SHADER_REPLACE word (A / A2 off form 0000000000000000:<k48>\absent-off.agxr,
+  B 97ae4b027aa43c6c:<k48>\trav-m183.agxr); A and B scripts differ only in that line (knob parity, checked before the arms).
+- HYPOTHESIS (labelled): K128 #1's +0.62 ms/frame (ours 7aa43c6c vs Apple 004bf156 = m183, EXP3180 against EXP3161) splits into a code share
+  and a non-code (stack) share; arm B (Apple's m183 binary transplanted onto our stack) against arm A (our compile) measures both directly.
+- WHY THIS HYPOTHESIS: (1) EXP3113 measured G = 0.319 ms/frame (m183 on our stack vs our compile) with the old QPC-window timing on the
+  3042-era stack; (2) EXP3180 times every dispatch exactly (E4 JOIN_OK 475,195 / 475,195) and its per-dispatch table shows #1 at +0.620 ms
+  against Apple, about 0.30 ms unexplained by G; (3) K128 statistics excluded occupancy, spills, launch overhead and indirect-argument
+  flushes; what remains is code vs stack, and arm B is the direct discriminator.
+- WINDOWS CONTRACT: unchanged from EXP3180 (3076): D3D12 ExecuteIndirect (MaxCount 1) and Dispatch; TraceLogging AppleAgx.Kmd / AppleAgx.Umd,
+  keywords 0x3 on A, B, A2; logman sessions from the elevated SSH login; the replace knob is per-process.
+- AGX/ASAHI CONTRACT: B swaps only the compiled USC code of compute pipeline 7aa43c6c (FNV 97ae4b027aa43c6c) for Apple's m183 code
+  (EXP3113 transplant hook agx_win32_shader_replace.h, port c9dad8363); bindings, uniforms, threadgroup memory and grid stay ours; split is
+  the same in A and B (one job per dispatch, firmware block stamps).
+- TRANSLATION: arm G (gate, GM PERF, no ETW, no split): SHADER_REPLACE on + K48_GATE=603:<k48> + GATE_PROFILE=trav + LAUNCH_DUMP=7aa43c6c;
+  k48gate.bin -> agx_trav_gate.py (KIT-TRAVMUT copy a3cc434d, sign rule 94357b84a) --dump <G umd.log> --launch-pos 2 -> TRAV_GATE_VERDICT
+  PASS_FLOAT_OPSCALE (PASS_SORTED / PASS_EXACT also pass); G's loader receipt = m183's 00001ce0 a37fc72b. Arms A, B, A2 as EXP3180 run C
+  (GM PERF -Timeout 140, SPLIT_TAGS=all, ETW 0x3, collector stop / fetch / clean, builder leg v2 -Run A|B|A2 -Exp EXP<N>) -> --join-check
+  JOIN_OK -> --dispatches -> --group-table --groups C0=128,C2=38,C4=1,C6=6 --window 14 84 (no --calibrate).
+- Registered readout (k2_read.py): T(arm) = sum of own_ms over the group-table rows with shader_hash 000000007aa43c6c (by hash; EXP3180: 5
+  rows, sum 2.0249); T_A = mean(T(A), T(A2)); drift = |T(A) - T(A2)|; Apple 004bf156 d1_own_ms 1.4195 ms (CI 1.3143-1.5216). CODE if
+  T_B <= 1.5216 + drift; STACK if T_A - T_B <= drift; otherwise SPLIT with code = T_A - T_B and stack = T_B - 1.4195. Report-only: every
+  other shader's own sum B vs A within drift (sanity).
+- INSTRUMENT_FAIL (stop the readout, keep the boot's other evidence): gate not PASS_FLOAT_OPSCALE or higher, or G's loader receipt not m183's;
+  JOIN not OK in A, B or A2; knob parity broken; B's successful replace receipts not exactly 00001ce0 a37fc72b, or any replace receipt in A /
+  A2; a setup receipt without the knobs (0x38) or with a POS knob (64); a group table missing or not exit 0; no dump for an arm.
+- Hard stops (KIT_STOP, rollback to STANDING): device removed, GPU fault / reset, TDR or a bugcheck in any arm (gmguard); blob hash local or
+  guest; the off arms' absent file present; C: free below 5120 MB before each timed arm; an agx ETW session before the first arm; wpr
+  recording; tool / leg / dumper pins; every KIT-ONE / K1 boot gate (hashes, guard, validity with Wom1JobDiagnostics ABSENT, GP1c, suite).
+- WHAT IS STILL UNKNOWN: (1) whether the transplant runs on the 3076-era stack as on 3042 / 3045 (the gate arm is the proof); (2) the
+  interaction of split=all with the gate's own submissions (unowned compute jobs, arm G only, no ETW there); (3) Apple's d1_own_ms comes
+  from macOS under its own split mode (DSPLIT exploratory, 2,630 frames), the best Apple number available; (4) #2 (m185) is not covered.
+- Offline evidence: k2-dry-all 19/19 (every INSTRUMENT_FAIL input and every hard stop, one per mode), k2-read-cases 9/9 on the real EXP3180
+  table; real paths (collector on the guest, builder leg v2 -Run A2) checked before the arm.
+- Recovery: k1-end rollback to STANDING 3074 (guard ACCEPT; the diagnostic package removed; Wom1JobDiagnostics restored ABSENT); guest hang:
+  kill the experiment's run_uefi by exact PID and recover per the bench rules. Evidence: .local/experiments/EXP<N>-k1/evidence/gate/.
+
+BENCH ADDENDUM (EXP3185):
+- Kit KIT-K2-4467a4bea SHA256SUMS 6b243785b71e37cf1505010c00f81759cd885b4ec0163c2a01a684eefe7b7ee4 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S78-4467a4bea-signed/package, SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7. Run: CAND_DIR=<experiments>/AGX-S78-4467a4bea-signed/package k1-boot.sh 3185 3175 EXP3175-std (chain3185, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3175-std guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
+- Launcher launch-kbd3185.sh sha256 5e1749444aa28770 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6d031cabb.
