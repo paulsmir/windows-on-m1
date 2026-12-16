@@ -330,6 +330,24 @@ VOID AdmissionUmdScreenCpuAccessEvent(ADMISSION_UMD_DEVICE *Device,
 }
 #endif
 
+/* T8 E4 Submit (umd.c): one event per pfnSubmitCommandCb call, keyword
+ * Dispatch. Begin returns the QPC before the call, 0 when the keyword is
+ * off (then no event). Touch: 1 for the empty touch packet; otherwise the
+ * kind (render / compute envelope) comes from the private data. Device is
+ * the ADMISSION_UMD_DEVICE (void: host replays stub these two by name). */
+#ifdef __cplusplus
+extern "C" {
+#endif
+unsigned long long AdmissionUmdEtwSubmitBegin(void);
+void AdmissionUmdEtwSubmit(unsigned long long Begin,
+                           const void *Device,
+                           unsigned int Sequence, unsigned int Touch,
+                           long Status, unsigned int CommandBytes,
+                           const void *PrivateData, unsigned int PrivateBytes);
+#ifdef __cplusplus
+}
+#endif
+
 #ifdef APPLE_AGX_GPUVA_WINSYS
 #ifdef __cplusplus
 extern "C"

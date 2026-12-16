@@ -63,12 +63,12 @@ BODY
 int main(void) {
   const UINT groups[3] = {160u, 90u, 1u}, threads[3] = {8u, 8u, 1u};
   enabled_keywords = 0x1;  /* JobTiming only (K1 runs A/B) */
-  AdmissionUmdEtwDispatch(0xabcdu, groups, threads, 0u, 0ull, 0u);
+  assert(AdmissionUmdEtwDispatch(0xabcdu, groups, threads, 0u, 0ull, 0u) == 0u);
   assert(events == 0 && AdmissionUmdEtwDispatches == 0);
   enabled_keywords = 0x3;
-  AdmissionUmdEtwDispatch(0xabcdu, groups, threads, 0u, 0ull, 1u);
-  AdmissionUmdEtwDispatch(0x1234u, groups, threads, 1u, 48ull, 1u);
-  AdmissionUmdEtwDispatch(0x1234u, NULL, threads, 1u, 48ull, 1u);
+  assert(AdmissionUmdEtwDispatch(0xabcdu, groups, threads, 0u, 0ull, 1u) == 1u);
+  assert(AdmissionUmdEtwDispatch(0x1234u, groups, threads, 1u, 48ull, 1u) == 2u);
+  assert(AdmissionUmdEtwDispatch(0x1234u, NULL, threads, 1u, 48ull, 1u) == 0u);
   assert(events == 2);
   printf("DISPATCH_OK\n");
   return 0;
@@ -78,7 +78,7 @@ int main(void) {
 
 class DispatchEventTests(unittest.TestCase):
     def test_fields_are_the_schema(self):
-        body = function(UMD, "VOID AdmissionUmdEtwDispatch(")
+        body = function(UMD, "UINT64 AdmissionUmdEtwDispatch(")
         fields = re.findall(r'TraceLogging(UInt32|UInt64)\([^"]*"(\w+)"\)', body)
         self.assertEqual([(n, "u32" if m == "UInt32" else "u64") for m, n in fields],
                          list(schema.DISPATCH))
@@ -87,7 +87,7 @@ class DispatchEventTests(unittest.TestCase):
         self.assertIn("TraceLoggingKeyword(ADMISSION_UMD_ETW_KEYWORD_DISPATCH)", body)
 
     def test_event_on_the_real_code(self):
-        body = function(UMD, "VOID AdmissionUmdEtwDispatch(")
+        body = function(UMD, "UINT64 AdmissionUmdEtwDispatch(")
         defines = "\n".join(re.findall(r"#define ADMISSION_UMD_\w+ [^\n]+", UMD))
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "h.c"
@@ -130,9 +130,13 @@ class SplitArmTests(unittest.TestCase):
         event = body.index("AdmissionUmdEtwDispatch(")
         dispatch = body.index("const HRESULT hr = AgxD3d12OwnerDispatch(")
         split_after = body.index("if (SplitAllDispatches()) AgxD3d12OwnerSplitBatch(owner);")
+        recorded = body.index("AdmissionUmdEtwDispatchRecorded(etw_sequence);")
         self.assertLess(split_before, event)
         self.assertLess(event, dispatch)
-        self.assertLess(dispatch, split_after)
+        self.assertLess(dispatch, recorded)  # E4: a flush inside the dispatch call names the one before
+        self.assertLess(recorded, split_after)  # E4: the split after it is the first submit naming it
+        self.assertEqual(body.count("AdmissionUmdEtwDispatchRecorded("), 1)
+        self.assertIn("etw_sequence = AdmissionUmdEtwDispatch(", body)
         self.assertEqual(body.count("AgxD3d12OwnerSplitBatch(owner)"), 2)
 
     def test_event_arguments(self):
@@ -140,7 +144,7 @@ class SplitArmTests(unittest.TestCase):
         self.assertRegex(body, r"const UINT direct\[3\] = \{indirect\.Buffer \? 0u : dispatch\.groups\[0\], "
                                r"indirect\.Buffer \? 0u : dispatch\.groups\[1\],\s*"
                                r"indirect\.Buffer \? 0u : dispatch\.groups\[2\]\};")
-        self.assertRegex(body, r"AdmissionUmdEtwDispatch\(dispatch\.pso->cs_tag, direct, pipeline->Block, "
+        self.assertRegex(body, r"etw_sequence = AdmissionUmdEtwDispatch\(dispatch\.pso->cs_tag, direct, pipeline->Block, "
                                r"indirect\.Buffer \? 1u : 0u,\s*indirect\.Buffer \? indirect\.Offset : 0ull,\s*"
                                r"SplitAllDispatches\(\) \? 1u : split \? 2u : 0u\);")
         self.assertEqual(schema.SPLIT_ALL, 1)

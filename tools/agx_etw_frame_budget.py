@@ -5,6 +5,7 @@ Usage: agx_etw_frame_budget.py DUMP.txt [--skip 0.3] [--csv frames.csv]
        agx_etw_frame_budget.py DUMP.txt --compare UMD.log [--skip 0.3]
        agx_etw_frame_budget.py DUMP.txt --compare-971 Wom1JobTiming971Hot.bin
        agx_etw_frame_budget.py DUMP.txt --dispatches dispatches.csv [--skip 0.3]
+       agx_etw_frame_budget.py DUMP.txt --join-check
        agx_etw_frame_budget.py SPLIT.txt --group-table ours.csv --calibrate UNSPLIT.txt \
            --groups C0=134,C2=44,C4=1,C6=6 [--window 14 84]
 
@@ -117,7 +118,8 @@ def read_dump(lines):
         raise DumpError('not an AGX_ETL_DUMP 1 file')
     known = {schema.KMD_PROVIDER_GUID: {schema.JOB_DONE_EVENT: schema.JOB_DONE},
              schema.UMD_PROVIDER_GUID: {schema.FRAME_MARK_EVENT: schema.FRAME_MARK,
-                                        schema.DISPATCH_EVENT: schema.DISPATCH}}
+                                        schema.DISPATCH_EVENT: schema.DISPATCH,
+                                        schema.SUBMIT_EVENT: schema.SUBMIT}}
     events = []
     for line in lines:
         parts = line.split()
@@ -341,6 +343,186 @@ def compare_971(events, data):
     return not report['problems'], report
 
 
+class JoinFailClosed(Exception):
+    """The E4 Submit join cannot prove a 1:1 dispatch -> job mapping: main prints
+    JOIN_FAIL_CLOSED <reason> and exits 3 (not a DumpError: no caller may absorb it)."""
+
+
+JOIN_HRESULT_FAILED = 0x80000000
+JOIN_MIN_RENDER_PAIRS = 8   # the kind pattern must be able to tell offsets apart
+JOIN_MAX_OFFSETS = 4096     # candidate offsets tried (renders of the KMD stream)
+JOIN_MAX_IN_FLIGHT = 64     # unpaired ends: KMD head jobs stamped after the first UMD call,
+                            # UMD tail submits called before the KMD's last completion
+
+
+def _fail(reason, **detail):
+    text = reason + ''.join(' %s=%s' % kv for kv in sorted(detail.items()))
+    raise JoinFailClosed(text)
+
+
+def submit_join(events, pid):
+    """E4 (EXP3179 R5): the exact dispatch -> KMD job join of a keyword-0x3 run.
+
+    The UMD writes one Submit event per pfnSubmitCommandCb call (RenderCBSequence,
+    kernel context, kind, status, the last Dispatch Sequence recorded into a batch,
+    the QPC before the call). VidSch hands the jobs of one context to the KMD in that order,
+    so the context's successful batch submits and its UMD-batch JobDone events (in
+    fence order) are one sequence seen twice. The join finds the single offset
+    between them and proves it over the whole overlap; anything else fails closed:
+    - a Sequence gap or repeat in a context's Submit stream (a lost UMD event);
+    - a repeated JobDone fence, or fences not increasing in Submit order;
+    - no offset, or more than one, under which every pair has the same kind
+      (compute envelope <-> JobInfo COMPUTE) and the UMD call precedes the KMD
+      Submit stamp; fewer than JOIN_MIN_RENDER_PAIRS render pairs (not decisive);
+    - a UMD batch submit before the last paired one without a JobDone (a lost or
+      merged job), or KMD jobs after the first pair without a UMD submit;
+    - dispatches whose jobs lie in more than one context;
+    - a split dispatch whose own job (the first batch submit with Recorded == its
+      Sequence) is missing, earlier than its event, or not a compute envelope.
+    A lost or extra KMD job shows only at the next render pair, so only pairs
+    between the first and last matched render pair are joined (the rest count as
+    unbracketed; a dispatch past the KMD trace counts as after_trace).
+    Returns (by_dispatch {Sequence: JobDone}, umd_qpc {fence: UMD Qpc}, report)."""
+    S = PHASE['Submit']
+    submits, dispatches = {}, []
+    for _, name, p, f in events:
+        if p != pid:
+            continue
+        if name == schema.SUBMIT_EVENT:
+            submits.setdefault(f['Context'], []).append(f)
+        elif name == schema.DISPATCH_EVENT:
+            dispatches.append(f)
+    if not submits:
+        _fail('no_submit_events')
+    jobs = {}
+    for _, name, _, f in events:
+        if name == schema.JOB_DONE_EVENT and f['ProcessId'] == pid and f['JobInfo'] & schema.JOB_INFO_UMD_BATCH:
+            jobs.setdefault(f['ContextToken'], []).append(f)
+    report = dict(contexts={}, kmd_contexts=len(jobs))
+    aligned = {}
+    for ctx, subs in sorted(submits.items()):
+        subs.sort(key=lambda f: (f['Qpc'], f['Sequence']))
+        for a, b in zip(subs, subs[1:]):
+            if b['Sequence'] != (a['Sequence'] + 1) & 0xffffffff:
+                _fail('umd_sequence_gap', context=ctx, after=a['Sequence'], next=b['Sequence'])
+        batch = [f for f in subs if f['Kind'] != schema.SUBMIT_KIND_TOUCH and
+                 not f['Status'] & JOIN_HRESULT_FAILED]
+        if not batch:
+            continue
+        hits = []
+        for token, js in jobs.items():
+            hit = _align(batch, js, S)
+            if hit is not None:
+                hits.append((token, hit))
+        if len(hits) != 1:
+            _fail('context_alignment', context=ctx, aligned_kmd_contexts=len(hits), batch_submits=len(batch))
+        token, (offset, pairs, renders, tail, bracket) = hits[0]
+        aligned[ctx] = (batch, jobs[token], offset, bracket)
+        report['contexts'][ctx] = dict(kmd_context=token, batch_submits=len(batch), pairs=pairs,
+                                       render_pairs=renders, kmd_head=offset, umd_tail=tail,
+                                       bracketed=bracket[1] - bracket[0] + 1,
+                                       touches=sum(1 for f in subs if f['Kind'] == schema.SUBMIT_KIND_TOUCH),
+                                       failed=sum(1 for f in subs if f['Status'] & JOIN_HRESULT_FAILED))
+    umd_qpc = {}
+    for batch, js, offset, (first, last) in aligned.values():
+        for i in range(first, last + 1):
+            umd_qpc[js[i + offset]['Fence']] = batch[i]['Qpc']
+    by_dispatch, ctx_of = {}, set()
+    split = [d for d in dispatches if d['Split'] == schema.SPLIT_ALL]
+    owners = []
+    for ctx, (batch, js, offset, _) in aligned.items():
+        owners.extend((f['Recorded'], f['Qpc'], ctx, i) for i, f in enumerate(batch))
+    owners.sort(key=lambda x: (x[0], x[1]))
+    keys = [(o[0], o[1]) for o in owners]
+    past_end = unbracketed = 0
+    for d in sorted(split, key=lambda f: f['Sequence']):
+        k = bisect.bisect_left(keys, (d['Sequence'], -1))
+        if k == len(owners) or owners[k][0] != d['Sequence']:
+            # its own job is the first submit naming it; none at the end: trace stopped
+            if k == len(owners):
+                past_end += 1
+                continue
+            _fail('dispatch_without_own_submit', sequence=d['Sequence'])
+        _, qpc, ctx, i = owners[k]
+        batch, js, offset, (first, last) = aligned[ctx]
+        if batch[i]['Kind'] != schema.SUBMIT_KIND_COMPUTE:
+            _fail('dispatch_submit_not_compute', sequence=d['Sequence'])
+        if qpc < d['Qpc']:
+            _fail('dispatch_submit_before_event', sequence=d['Sequence'])
+        ctx_of.add(ctx)
+        if i + offset >= len(js):
+            past_end += 1
+            continue
+        if not first <= i <= last:
+            # a lost or extra KMD job shows only at the next render pair: trust
+            # only pairs between two matched render pairs
+            unbracketed += 1
+            continue
+        by_dispatch[d['Sequence']] = js[i + offset]
+    if len(ctx_of) > 1:
+        _fail('dispatches_span_contexts', contexts=len(ctx_of))
+    report.update(split_dispatches=len(split), joined=len(by_dispatch), after_trace=past_end,
+                  unbracketed=unbracketed)
+    return by_dispatch, umd_qpc, report
+
+
+def _align(batch, js, S):
+    """(offset, pairs, render pairs, unpaired UMD tail, (first, last) render pair
+    index) of the single offset under which batch[i] <-> js[i + offset] holds over
+    the whole overlap, or None."""
+    fences = [f['Fence'] for f in js]
+    if len(set(fences)) != len(fences):
+        _fail('kmd_duplicate_fence', context=js[0]['ContextToken'])
+    js.sort(key=lambda f: f['Fence'])
+    sub = [f['Qpc[%d]' % S] for f in js]
+    if any(b < a for a, b in zip(sub, sub[1:])):
+        _fail('kmd_submit_order', context=js[0]['ContextToken'])
+    ukind = [f['Kind'] == schema.SUBMIT_KIND_COMPUTE for f in batch]
+    kkind = [bool(f['JobInfo'] & schema.JOB_INFO_COMPUTE) for f in js]
+    urender = [i for i, c in enumerate(ukind) if not c]
+    krender = [j for j, c in enumerate(kkind) if not c]
+    if not urender:
+        return None
+    found = []
+    for m in range(min(len(krender), JOIN_MAX_OFFSETS)):
+        offset = krender[m] - urender[0]
+        # agx-etw-start.ps1 starts the KMD session first and agx-etw-stop.ps1 stops it
+        # first: unpaired KMD jobs may only lead (submitted before the UMD session),
+        # unpaired UMD submits may only trail (completed after the KMD session)
+        if offset < 0 or len(js) - offset > len(batch):
+            continue
+        # a leading KMD job the UMD session missed was called before its first submit:
+        # only the jobs then in flight may carry a later Submit stamp
+        if offset - min(offset, bisect.bisect_right(sub, batch[0]['Qpc'])) > JOIN_MAX_IN_FLIGHT:
+            continue  # (sub is sorted: checked above)
+        lo, hi = 0, len(js) - offset
+        if hi <= 0:
+            continue
+        # renders first (cheap): the KMD renders from krender[m] on are exactly the UMD
+        # renders of the overlap shifted by offset; then every pair, kind and causality
+        want = urender[:bisect.bisect_left(urender, hi)]
+        if krender[m:m + len(want)] != [r + offset for r in want] or len(krender) - m != len(want):
+            continue
+        ok = all(ukind[i] == kkind[i + offset] and batch[i]['Qpc'] <= sub[i + offset] for i in range(lo, hi))
+        if ok:
+            renders = [i for i in range(lo, hi) if not ukind[i]]
+            found.append((offset, hi - lo, len(renders), len(batch) - hi, (renders[0], renders[-1])))
+    if len(found) > 1:
+        _fail('ambiguous_offset', context=js[0]['ContextToken'], offsets=len(found))
+    if not found:
+        return None
+    offset, pairs, renders, tail, _ = found[0]
+    if renders < JOIN_MIN_RENDER_PAIRS:
+        _fail('alignment_not_decisive', render_pairs=renders)
+    # a trailing UMD submit called before the KMD's last completion should have one:
+    # only the jobs still in flight then may lack it (16-entry window, Q20)
+    last = max(f['Qpc[%d]' % PHASE['Complete']] for f in js)
+    early = sum(1 for f in batch[pairs:] if f['Qpc'] < last)
+    if early > JOIN_MAX_IN_FLIGHT:
+        _fail('umd_submits_without_jobdone', count=early)
+    return found[0]
+
+
 def dispatch_table(events, skip=0.3):
     """T8: (rows, summary) of the per-dispatch table."""
     presents = {}
@@ -360,6 +542,11 @@ def dispatch_table(events, skip=0.3):
                    f['JobInfo'] & schema.JOB_INFO_COMPUTE),
                   key=lambda f: f['Qpc[%d]' % PHASE['Submit']])
     submits = [f['Qpc[%d]' % PHASE['Submit']] for f in jobs]
+    # E4 dumps (schema 2): the exact Submit join, or JOIN_FAIL_CLOSED; schema 1
+    # dumps keep the QPC-window join (EXP3179 R5: wrong once Submit lags)
+    joined = None
+    if any(name == schema.SUBMIT_EVENT and p == pid for _, name, p, _ in events):
+        joined, _, join_report = submit_join(events, pid)
     marks = sorted(presents.get(pid, []))
     first = marks[int(len(marks) * skip)] if marks else 0
     reasons, rows = {}, []
@@ -372,6 +559,18 @@ def dispatch_table(events, skip=0.3):
         reason = None
         if d['Split'] != schema.SPLIT_ALL:
             reason = 'not_split'
+        elif joined is not None:
+            job = joined.get(d['Sequence'])
+            if job is None:
+                reason = 'after_trace'
+            else:
+                row['fence'] = job['Fence']
+                if job['Completion'] != 0:
+                    reason = 'failed'
+                elif not job['FirmwareStamps'] & FW_STAMP_BLOCK or job['FwBlockEnd'] < job['FwBlockStart']:
+                    reason = 'no_block_stamp'
+                else:
+                    row['gpu_ms'] = (job['FwBlockEnd'] - job['FwBlockStart']) * 1e3 / job['QpcFrequency']
         else:
             end = ds[i + 1]['Qpc'] if i + 1 < len(ds) else None
             lo = bisect.bisect_left(submits, d['Qpc'])
@@ -403,7 +602,10 @@ def dispatch_table(events, skip=0.3):
         signatures[sig] = signatures.get(sig, 0) + 1
     summary = dict(pid=pid, dispatches=len(rows),
                    timed=sum(1 for r in rows if r['gpu_ms'] is not None),
-                   untimed=reasons, frames=len(framed))
+                   untimed=reasons, frames=len(framed),
+                   join='submit' if joined is not None else 'qpc_window')
+    if joined is not None:
+        summary['join_report'] = join_report
     if signatures:
         sig = max(signatures, key=lambda s: (signatures[s], s))
         keep = [js for js in framed.values() if tuple(r['shader_hash'] for r in js) == sig]
@@ -597,8 +799,24 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
                 key=lambda f: (f['Qpc'], f['Sequence']))
     if not ds:
         raise DumpError('no Dispatch events (keyword 0x2 not enabled?)')
-    items = [(f['Qpc[%d]' % PHASE['Submit']], 'c' if f['JobInfo'] & schema.JOB_INFO_COMPUTE else 'r', f)
-             for f in _umd_jobs(events, pid)] + [(f['Qpc'], 'd', f) for f in ds]
+    joined = None
+    if any(name == schema.SUBMIT_EVENT and p == pid for _, name, p, _ in events):
+        # E4: jobs at their UMD call QPC (the order the replay made them) and each
+        # dispatch's own job by the Submit join; a window job outside it fails closed
+        joined, umd_qpc, _ = submit_join(events, pid)
+        lo, hi = marks[min(frames)], marks[max(frames) + 1]
+        jobs, items = _umd_jobs(events, pid), []
+        for f in jobs:
+            q = umd_qpc.get(f['Fence'])
+            if q is None:
+                if lo <= f['Qpc[%d]' % PHASE['Submit']] < hi:
+                    _fail('window_job_not_joined', fence=f['Fence'])
+                continue
+            items.append((q, 'c' if f['JobInfo'] & schema.JOB_INFO_COMPUTE else 'r', f))
+        items += [(f['Qpc'], 'd', f) for f in ds]
+    else:
+        items = [(f['Qpc[%d]' % PHASE['Submit']], 'c' if f['JobInfo'] & schema.JOB_INFO_COMPUTE else 'r', f)
+                 for f in _umd_jobs(events, pid)] + [(f['Qpc'], 'd', f) for f in ds]
     items.sort(key=lambda x: (x[0], x[1] != 'd'))  # a dispatch event precedes its own job
     per_sig, skipped = {}, dict(not_split=0, untimed=0)
     for i, tl in _timelines(marks, frames, items).items():
@@ -609,7 +827,11 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
             for k, (q, kind, f) in enumerate(run):
                 if kind == 'd':
                     nxt = next((x for x in run[k + 1:] if x[1] == 'd'), None)
-                    mine = [x[2] for x in run[k + 1:] if x[1] == 'c' and (nxt is None or x[0] < nxt[0])]
+                    if joined is not None:
+                        own = joined.get(f['Sequence'])
+                        mine = [own] if own is not None else []
+                    else:
+                        mine = [x[2] for x in run[k + 1:] if x[1] == 'c' and (nxt is None or x[0] < nxt[0])]
                     if f['Split'] != schema.SPLIT_ALL:
                         ok, why = False, 'not_split'
                         break
@@ -620,8 +842,14 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
                     rec.append((r, f, ms))
             if not ok:
                 break
-            first = next((k for k, x in enumerate(run) if x[1] == 'd'), len(run))
-            for _, kind, f in run[:first]:
+            if joined is not None:  # every compute job of the run that no dispatch owns
+                owned = {joined[x[2]['Sequence']]['Fence'] for x in run
+                         if x[1] == 'd' and x[2]['Sequence'] in joined}
+                unowned = [x for x in run if x[1] == 'c' and x[2]['Fence'] not in owned]
+            else:
+                first = next((k for k, x in enumerate(run) if x[1] == 'd'), len(run))
+                unowned = run[:first]
+            for _, kind, f in unowned:
                 ms = _block_ms(f)
                 if ms is None:
                     ok = False
@@ -702,6 +930,8 @@ def main():
                         help='--group-table window, s after the anchor (default 14 84)')
     parser.add_argument('--anchor', choices=('gap', 'first'), default='gap',
                         help="--group-table window anchor: agx_gm_perf.py's (default) or the first present")
+    parser.add_argument('--join-check', action='store_true',
+                        help='E4: prove the Submit join of the target process (JOIN_OK / JOIN_FAIL_CLOSED)')
     args = parser.parse_args()
     try:
         with open_dump(args.dump) as handle:
@@ -709,6 +939,20 @@ def main():
     except DumpError as error:
         print('agx_etw_frame_budget: %s' % error, file=sys.stderr)
         return 2
+    try:
+        return _main(args, events)
+    except JoinFailClosed as error:
+        print('JOIN_FAIL_CLOSED %s' % error)
+        return 3
+
+
+def _main(args, events):
+    if args.join_check:
+        pid = _target(events)[0]
+        joined, _, report = submit_join(events, pid)
+        print(json.dumps(report, indent=1))
+        print('JOIN_OK pid=%d joined=%d' % (pid, len(joined)))
+        return 0
     if args.group_table:
         try:
             calibration = None

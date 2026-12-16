@@ -62,8 +62,10 @@ extern "C" VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status, const UINT *
 /* T4: E2 FrameMark (umd.c); Kind 1 = execution, 2 = present. */
 extern "C" VOID AdmissionUmdEtwFrameMark(UINT Kind);
 /* T8: E3 Dispatch (umd.c), keyword 0x2. */
-extern "C" VOID AdmissionUmdEtwDispatch(UINT ShaderHash, const UINT Groups[3], const UINT Threads[3], UINT Indirect,
-                                        UINT64 IndirectOffset, UINT Split);
+extern "C" UINT64 AdmissionUmdEtwDispatch(UINT ShaderHash, const UINT Groups[3], const UINT Threads[3], UINT Indirect,
+                                          UINT64 IndirectOffset, UINT Split);
+/* T8 E4 (umd.c): the Dispatch Sequence is now recorded in its batch */
+extern "C" VOID AdmissionUmdEtwDispatchRecorded(UINT64 Sequence);
 extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
 #include "../mesa/winsys/agx_win32_wait.h"
 #include "../mesa/winsys/agx_win32_shader_stats.h"
@@ -6920,16 +6922,18 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
 #endif
     }
     /* T8: the Dispatch event, after the split before it (its job starts here) */
+    UINT64 etw_sequence = 0;
     if (dispatch.pso) {
         const UINT direct[3] = {indirect.Buffer ? 0u : dispatch.groups[0], indirect.Buffer ? 0u : dispatch.groups[1],
                                 indirect.Buffer ? 0u : dispatch.groups[2]};
-        AdmissionUmdEtwDispatch(dispatch.pso->cs_tag, direct, pipeline->Block, indirect.Buffer ? 1u : 0u,
+        etw_sequence = AdmissionUmdEtwDispatch(dispatch.pso->cs_tag, direct, pipeline->Block, indirect.Buffer ? 1u : 0u,
                                 indirect.Buffer ? indirect.Offset : 0ull,
                                 SplitAllDispatches() ? 1u : split ? 2u : 0u);
     }
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],
                                              indirect.Buffer ? &indirect : nullptr);
+    AdmissionUmdEtwDispatchRecorded(etw_sequence); /* T8 E4: before the split after it */
     if (SUCCEEDED(hr) && indirect.Buffer) DiagIndirectArgs(owner, dispatch, args); /* K48G: after the dispatch */
     /* T8: every-dispatch arm: the dispatch's batch ends here, a job of its own */
     if (SplitAllDispatches()) AgxD3d12OwnerSplitBatch(owner);

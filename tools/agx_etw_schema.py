@@ -101,6 +101,32 @@ DISPATCH = (
 SPLIT_ALL = 1
 SPLIT_TAG = 2
 
+# Schema version 2 (2026-12-16, EXP3179 R5): adds E4 Submit; version 1 dumps
+# (no Submit events) still parse, they only lack the per-dispatch join.
+SCHEMA_VERSION = 2
+
+# E4 Submit (UMD, keyword KEYWORD_DISPATCH): one per pfnSubmitCommandCb call
+# (batches and touches, failed calls too). Sequence: the device's
+# RenderCBSequence (contiguous per Context: a gap is a lost event). Context:
+# the UMD's kernel context handle. Kind: SUBMIT_KIND_*. Status: the call's
+# HRESULT. Recorded: the last Dispatch Sequence the replay recorded into a
+# batch before the call (a split dispatch's own job is the first submit that
+# names it). Qpc: before the call (the KMD's JobDone Submit stamp is later).
+SUBMIT_EVENT = "Submit"
+SUBMIT_KIND_RENDER = 0
+SUBMIT_KIND_COMPUTE = 1
+SUBMIT_KIND_TOUCH = 2
+SUBMIT = (
+    ("Sequence", "u32"),
+    ("Context", "u64"),
+    ("Kind", "u32"),
+    ("Status", "u32"),
+    ("CommandBytes", "u32"),
+    ("PrivateBytes", "u32"),
+    ("Recorded", "u64"),
+    ("Qpc", "u64"),
+)
+
 
 def flat_columns(fields):
     """Column names of one decoded event: arrays as Name[i]."""

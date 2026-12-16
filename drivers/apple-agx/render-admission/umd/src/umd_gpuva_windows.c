@@ -1148,10 +1148,13 @@ static int touch_device(ADMISSION_UMD_DEVICE *device,uint64_t va) {
   request.BroadcastContextCount=1;request.BroadcastContext[0]=device->KernelContext;
   request.pPrivateDriverData=&touch;request.PrivateDriverDataSize=sizeof(touch);
   request.RenderCBSequence=(UINT)InterlockedIncrement(&device->RenderCbSequence);
+  const unsigned long long etw_submit=AdmissionUmdEtwSubmitBegin();
   unsigned wait_pfnSubmitCommandCb_1=AdmissionUmdWaitBegin(AgxWaitSubmit);
   HRESULT hr=device->KernelCallbacks->pfnSubmitCommandCb(
       device->RuntimeDevice.handle,&request);
   AdmissionUmdWaitEnd(wait_pfnSubmitCommandCb_1);
+  AdmissionUmdEtwSubmit(etw_submit,device,request.RenderCBSequence,1u,hr,
+      request.CommandLength,&touch,request.PrivateDriverDataSize);
   uint64_t next=device->NextRenderFence+1;
   int ok=SUCCEEDED(hr) && signal_render(device,next) &&
       wait_object(device,device->RenderSyncObject,next);
@@ -2769,10 +2772,14 @@ static int submit(void *context, const uint64_t *written,
   LARGE_INTEGER submit_before = {}, submit_after = {};
   if (submit_measured) (void)QueryPerformanceCounter(&submit_before);
 #endif
+  const unsigned long long etw_submit = AdmissionUmdEtwSubmitBegin();
   unsigned wait_pfnSubmitCommandCb_2=AdmissionUmdWaitBegin(AgxWaitSubmit);
   HRESULT submit_result = device->KernelCallbacks->pfnSubmitCommandCb(
       device->RuntimeDevice.handle, &request);
   AdmissionUmdWaitEnd(wait_pfnSubmitCommandCb_2);
+  /* T8 E4: every batch submit, the split arm's before-flushes included */
+  AdmissionUmdEtwSubmit(etw_submit, device, request.RenderCBSequence, 0u,
+      submit_result, bytes, private_data, private_bytes);
 #if defined(ADMISSION_UMD_SUBMIT_RECEIPT_ON)
   if (submit_measured) {
     (void)QueryPerformanceCounter(&submit_after);

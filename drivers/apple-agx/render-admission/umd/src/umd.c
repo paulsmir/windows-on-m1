@@ -16,6 +16,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 
 #include "direct_flip_contract.h"
 #include "umd_internal.h"
+#include "apple_agx_g4_submit.h" /* T8 E4: AppleAgxG4IsCompute */
 #include <TraceLoggingProvider.h>
 
 /* T4 (gpu-line-etw-provider-plan.md): the UMD's TraceLogging provider
@@ -72,15 +73,15 @@ VOID AdmissionUmdEtwFrameMark(UINT Kind) {
  * size, indirect flag and args offset, whether this dispatch is its own job
  * (Split: 1 = every dispatch, 2 = a SPLIT_TAGS match, 0 = none), a
  * process-wide sequence and the QPC. Disabled: one enable check. */
-VOID AdmissionUmdEtwDispatch(UINT ShaderHash, const UINT Groups[3],
-                             const UINT Threads[3], UINT Indirect,
-                             UINT64 IndirectOffset, UINT Split) {
+UINT64 AdmissionUmdEtwDispatch(UINT ShaderHash, const UINT Groups[3],
+                               const UINT Threads[3], UINT Indirect,
+                               UINT64 IndirectOffset, UINT Split) {
   LONG64 sequence;
   LARGE_INTEGER qpc;
   if (!TraceLoggingProviderEnabled(AdmissionUmdEtwProvider,
           (UCHAR)ADMISSION_UMD_ETW_LEVEL, ADMISSION_UMD_ETW_KEYWORD_DISPATCH) ||
       Groups == NULL || Threads == NULL)
-    return;
+    return 0;
   sequence = InterlockedIncrement64(&AdmissionUmdEtwDispatches);
   QueryPerformanceCounter(&qpc);
   TraceLoggingWrite(AdmissionUmdEtwProvider, "Dispatch",
@@ -98,6 +99,65 @@ VOID AdmissionUmdEtwDispatch(UINT ShaderHash, const UINT Groups[3],
       TraceLoggingUInt64(IndirectOffset, "IndirectOffset"),
       TraceLoggingUInt32(Split, "Split"),
       TraceLoggingUInt64((UINT64)qpc.QuadPart, "Qpc"));
+  return (UINT64)sequence;
+}
+
+/* T8 E4: the replay recorded Dispatch Sequence (the return value of
+ * AdmissionUmdEtwDispatch, 0 = keyword off: ignored) into its batch. A Submit
+ * event carries the last recorded one, so a flush inside the dispatch call
+ * (an upload boundary) still names the dispatch before it, and the
+ * dispatch's own job is the first submit that names it. */
+static volatile LONG64 AdmissionUmdEtwRecorded;
+VOID AdmissionUmdEtwDispatchRecorded(UINT64 Sequence) {
+  if (Sequence != 0) InterlockedExchange64(&AdmissionUmdEtwRecorded, (LONG64)Sequence);
+}
+
+/* T8 E4 Submit (EXP3179 R5): the KMD stamps a job's Submit when VidSch hands
+ * it over, ~0.26 ms after the UMD's call and in pairs, so a QPC window cannot
+ * tell which job holds a dispatch. One event per pfnSubmitCommandCb call
+ * (batches and touches, failed calls too): the device's RenderCBSequence
+ * (contiguous per device: a gap is a lost event), the kernel context, the
+ * kind (render / compute envelope / touch), the call's status, the command
+ * and private bytes, the last Dispatch Sequence recorded into a batch
+ * (AdmissionUmdEtwDispatchRecorded) and the QPC before the call. The decoder
+ * aligns the successful batch submits of a context 1:1 with that context's
+ * UMD-batch JobDone events in fence order. Disabled: one enable check. */
+#define ADMISSION_UMD_SUBMIT_KIND_RENDER 0u
+#define ADMISSION_UMD_SUBMIT_KIND_COMPUTE 1u
+#define ADMISSION_UMD_SUBMIT_KIND_TOUCH 2u
+unsigned long long AdmissionUmdEtwSubmitBegin(void) {
+  LARGE_INTEGER qpc;
+  if (!TraceLoggingProviderEnabled(AdmissionUmdEtwProvider,
+          (UCHAR)ADMISSION_UMD_ETW_LEVEL, ADMISSION_UMD_ETW_KEYWORD_DISPATCH))
+    return 0;
+  QueryPerformanceCounter(&qpc);
+  return qpc.QuadPart > 0 ? (unsigned long long)qpc.QuadPart : 1ull;
+}
+
+void AdmissionUmdEtwSubmit(unsigned long long Begin,
+                           const void *Device,
+                           unsigned int Sequence, unsigned int Touch,
+                           long Status, unsigned int CommandBytes,
+                           const void *PrivateData, unsigned int PrivateBytes) {
+  const ADMISSION_UMD_DEVICE *device = (const ADMISSION_UMD_DEVICE *)Device;
+  LONG64 last;
+  UINT kind;
+  if (Begin == 0 || device == NULL) return;
+  kind = Touch ? ADMISSION_UMD_SUBMIT_KIND_TOUCH :
+         AppleAgxG4IsCompute(PrivateData, PrivateBytes) ?
+             ADMISSION_UMD_SUBMIT_KIND_COMPUTE : ADMISSION_UMD_SUBMIT_KIND_RENDER;
+  last = InterlockedCompareExchange64(&AdmissionUmdEtwRecorded, 0, 0);
+  TraceLoggingWrite(AdmissionUmdEtwProvider, "Submit",
+      TraceLoggingLevel(ADMISSION_UMD_ETW_LEVEL),
+      TraceLoggingKeyword(ADMISSION_UMD_ETW_KEYWORD_DISPATCH),
+      TraceLoggingUInt32(Sequence, "Sequence"),
+      TraceLoggingUInt64((UINT64)(ULONG_PTR)device->KernelContext, "Context"),
+      TraceLoggingUInt32(kind, "Kind"),
+      TraceLoggingUInt32((UINT)Status, "Status"),
+      TraceLoggingUInt32(CommandBytes, "CommandBytes"),
+      TraceLoggingUInt32(PrivateBytes, "PrivateBytes"),
+      TraceLoggingUInt64((UINT64)last, "Recorded"),
+      TraceLoggingUInt64((UINT64)Begin, "Qpc"));
 }
 
 #if defined(APPLE_AGX_UMD_NATIVE_FRONTEND)
