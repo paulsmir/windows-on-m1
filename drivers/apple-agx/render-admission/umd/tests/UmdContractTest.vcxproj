@@ -45,6 +45,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="umd_contract_windows.c" />
+    <ClCompile Include="..\src\umd_etw_off.c" />
     <ClCompile Include="..\src\umd_draw_composer.c"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
     <ClCompile Include="..\src\umd_asahi_batch_adapter.c"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
     <ClCompile Include="..\..\src\apple_agx_dynamic_job.c" />

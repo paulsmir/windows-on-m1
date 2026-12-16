@@ -38,6 +38,7 @@ $cpp = @('render-admission\umd\src\umd_runtime_device.c', 'render-admission\umd\
   'render-admission\umd\src\umd_asahi_owner.c', 'render-admission\umd\src\umd_gpuva_windows.c',
   'windows\icd\agx_kmt_gpuva_bridge.c', 'windows\icd\agx_wgl_icd.cpp')
 $c = @('render-admission\umd\src\umd_resource_lifetime.c', 'render-admission\umd\src\direct_flip_contract.c',
+  'render-admission\umd\src\umd_etw_off.c',
   'render-admission\src\render_win32_transport.c', 'render-admission\src\render_allocation.c',
   'shared\src\apple_agx_win32_abi.c', 'mesa\winsys\agx_win32_transport.c',
   'mesa\winsys\agx_win32_screen.c', 'mesa\winsys\agx_win32_native_bo.c',

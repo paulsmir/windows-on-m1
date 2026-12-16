@@ -158,6 +158,22 @@ class SubmitWiringTests(unittest.TestCase):
             self.assertTrue(args.startswith("AdmissionUmdEtwSubmit(etw_submit,device,request.RenderCBSequence,%s,%s,"
                                             % (touch, status)), args)
 
+    def test_every_link_target_defines_the_event(self):
+        """Package 3076 try 1: the x86 ICD links umd_gpuva_windows.c without umd.c
+        (lld-link: undefined symbol _AdmissionUmdEtwSubmitBegin). Every build file that
+        compiles the submit path compiles exactly one of umd.c / umd_etw_off.c."""
+        files = [p for p in (ROOT / "drivers").rglob("*") if p.suffix in (".ps1", ".vcxproj") and
+                 "umd_gpuva_windows.c" in p.read_text(errors="ignore")]
+        self.assertGreaterEqual(len(files), 6)
+        for path in files:
+            text = path.read_text(errors="ignore")
+            real = bool(re.search(r"src\\umd\.c\b", text))
+            off = "umd_etw_off.c" in text
+            self.assertTrue(real != off, "%s: umd.c=%s umd_etw_off.c=%s" % (path.relative_to(ROOT), real, off))
+        off = (SRC / "umd_etw_off.c").read_text()
+        self.assertIn("unsigned long long AdmissionUmdEtwSubmitBegin(void) { return 0; }", off)
+        self.assertNotIn("TraceLogging", off)
+
     def test_batch_event_names_the_submitted_private_data(self):
         body = function(GPUVA, "static int submit(void *context,")
         event = body.index("AdmissionUmdEtwSubmit(etw_submit")
