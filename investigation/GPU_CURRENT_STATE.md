@@ -9630,3 +9630,11 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - Ruling: 3070 parked, not promoted, not retired; no third pair (launch-time lever, no GravityMark effect). STANDING stays 30.0.3067.0.
 - Tool defect found and fixed on the way: lastknown_fresh6 misread a launch time across 00:00Z (EXP3157 arm 1 held before any kit step); lastknown_fresh7 with three fixtures, chain template v8.
 - Active line: ETW trace provider (line 1, T1-T6). Line 2: one offline pass on why the EXP3151 gain did not transfer, then a list of missing macOS per-dispatch data. No hardware queued.
+
+## UPDATE 2026-12-16T11:20Z (architect): STANDING = 30.0.3074.0; Wi-Fi 0.1.72.0 standing
+
+- EXP3174 KIT-STD3074-45213c0be: STD3074 PASS end=KEEP; perf gate +3.39 % (48.601 vs 47.007), FULL 9254 / 9252, launch span 9768.1 ratio 0.989, Portal 2 windowed smoke PASS. Package AGX-S74-45213c0be-signed = 3067 + UMD C++ rethrow guard bd49a6113 (Portal 2 crash at Umd32+0x6b6bd). 3067 is the previous standing.
+- AppleBcmWlan 0.1.72.0 (CountryCode AUTO, EXP3164) recorded standing in .local/experiments/STANDING.json.
+- EXP3179 K1: DATA_INCOMPLETE (per-dispatch join); fix = UMD E4 Submit ordinal join, package 30.0.3076.0, rerun as EXP3180.
+- Portal 2 at 2560x1600: per-process scene quota (record Pid 1912, owner 246+1 > 246, 11 unpolled scenes); fix P1 lease reclaim = package 30.0.3075.0, run EXP3175.
+- 10K gap budget and lever table: gpu-perf-parity worktree .local/handoff/architect/GPU-10K-NIGHT-2026-12-16.md (−1.30 ms/frame needed at today's start stall).
