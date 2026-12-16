@@ -105340,3 +105340,55 @@ BENCH ADDENDUM (EXP3188):
 - Kit KIT-K3-4467a4bea SHA256SUMS 178eab79c3f61612fcd7f615d1724724c296322e05a9f1c6dc34a9ca1f559fd7 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S78-4467a4bea-signed/package, SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7. Run: CAND_DIR=<experiments>/AGX-S78-4467a4bea-signed/package k1-boot.sh 3188 3186 EXP3186-std (chain3188, genchain v6 + netgate_insert.py, no bridge).
 - Guest: the EXP3186-std guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
+
+EXP3188 HARDWARE BEFORE 2026-12-16T18:34:15Z:
+KIT-K3-4467a4bea BEFORE (2026-12-16; architect: K3 after EXP3186, before the 3072 series; line 1 spec .local/handoff/architect/K3-SPEC-2026-12-16.md
+with Clarifications): L1 wait form vs ours, ONE diagnostic boot, arms A / L / A2 / L2, nothing promoted, END = rollback to STANDING 3074.
+- Package: the K2 package reused, AGX-S78-4467a4bea-signed 30.0.3078.0 (gpu/k2-transplant 4467a4bea867c1492ab262dde2771c00c6f756b7; diagnostic
+  replace build, no blob loaded in K3); SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7; agx_diag_absent --expect
+  k48-replace --expect replace-pos DIAG_CHECK PASS. Staged over STANDING 30.0.3074.0 (BASE-3074-bench, sheet bf151ac7) with the STANDING device
+  values only. Both switches are present in AppleAgxRenderAdmissionUmdArm64.dll and UmdX64.dll (line 1, strings).
+- Single variable: the two compiler environment words in the GravityMark process, APPLE_AGX_WAIT_SINGLE_SLOT=1 and APPLE_AGX_WAIT_GLOBAL=1
+  (each exactly '1'; anything else is off), written only in the L arms' scripts; the A arms' scripts do not name them (absent = shipped state).
+- HYPOTHESIS (labelled): our traversal loops wait 28 times per trip on #1 (7aa43c6c) and 25 on #2 (fc968f7a), m183 16; the two switches together
+  remove 9 waits per trip on #1 and 7 on #2 (offline, production-equal listings), lowering #1 own time by 0.05-0.10 ms per frame and #2 by
+  0.04-0.06.
+- WHY THIS HYPOTHESIS: (1) the gap is code: EXP3187 (K2, corrected) measured a code share of 0.418 ms for #1 on our own stack; (2) waits cost:
+  EXP3113 WAITS_OWN, our wait form added to m183 costs 0.0085 ms per wait (3045 stack); (3) this wait form has a measured price: EXP2315 SS1 alone
+  took -0.048 ms on #1; the combination has never run.
+- WINDOWS CONTRACT: unchanged from EXP3187: D3D12 ExecuteIndirect / Dispatch, TraceLogging AppleAgx.Kmd / Umd keywords 0x3, logman sessions
+  from the elevated SSH login; the compiler words are read by the UMD in the GM process (per-process).
+- AGX/ASAHI CONTRACT: the switches change only the compiled code of GM's compute kernels (wait placement: one scoreboard slot, no block-end
+  drain); 76 of 82 GM compute kernels change binary; firmware, UAT, queues and the KMD are unchanged; split is the same in every arm.
+- TRANSLATION: arms A, L, A2, L2 each as EXP3187 A (GM PERF -Timeout 140, SPLIT_TAGS=all, ETW 0x3, SHADER_REPLACE off form, collector stop /
+  fetch / clean, builder leg v2 -Run A|L|A2|L2 -Exp EXP<N>) -> --join-check JOIN_OK -> --dispatches -> --group-table --groups
+  C0=128,C2=38,C4=1,C6=6 --window 14 84. Knob parity before the arms (real gm_render): A has neither WAIT word, L has both = 1, every other
+  env line identical.
+- ARMCHECK (fail-closed, k3_arm.py, GM pid = the pid with the most measure-d3d12-present rows): first measure-d3d12-shader-replace-setup row
+  hr 0x80070057 with 00000000 x4; no measure-d3d12-shader-replace row; every measure-d3d12-shader-stats row of 97ae4b02 7aa43c6c and e5ffd902
+  fc968f7a (at least one each) carries value 5 / value 13: A / A2 0000045e / 00001f5a and 00000430 / 00001d86 (= EXP3187 A guest rows); L / L2
+  0000044d / 00001f38 and 00000423 / 00001d6c (offline production compiles). Anything else -> INSTRUMENT_FAIL.
+- Registered readout (k3_read.py): T1 = sum own_ms of 7aa43c6c (5 launches); T2 = own_ms of fc968f7a in C2; S = total own_ms C0..C6; F = GM
+  PERF fps_frames. X_A = mean(A, A2), X_L = mean(L, L2); drift_X = max(|A - A2|, |L - L2|) per quantity (drift_F reported only). Verdict,
+  first match (HARM > LEVER > NEUTRAL > MIXED): HARM if S_L > S_A + 2 drift_S or F_L < 0.99 F_A; LEVER if T1_A - T1_L >= max(2 drift_T1,
+  0.03 ms) and S_L <= S_A + drift_S and F_L >= 0.995 F_A; NEUTRAL if |T1_A - T1_L| <= drift_T1; else MIXED (report only, no default flip).
+  Report-only: T2 and every kernel above drift in either direction. Prediction: T1 -0.05..-0.10 ms, T2 -0.04..-0.06, S down, F not lower.
+- INSTRUMENT_FAIL (stop the readout, keep the evidence): armcheck in any arm, JOIN not OK, knob parity, group table missing / not exit 0, no
+  dump. Hard stops (KIT_STOP, rollback to STANDING): device removed, GPU fault / reset, TDR, bugcheck (gmguard) in any arm, pins, C: free
+  below 5120 MB before each arm, an agx ETW session before the first arm, wpr recording, every K1 / KIT-ONE boot gate.
+- WHAT IS STILL UNKNOWN: whether the wait removal changes #1 / #2 own time on the 3078 stack as predicted; whether S and F follow (76 of 82
+  kernels change binary); the L4 discriminator (combined mutation blob) and the CF form are not covered (later boots).
+- STUB-ONLY PRE-CHECKS AND THEIR REAL RUNS (architect rule 2026-12-16): selftest/k3-real-prechecks.sh runs each once against the real
+  component before the arm: builder dumper hash, guest wpr / k48 dir / absent-off / ETS / C: free, knob parity with the REAL gm_render,
+  k3_arm.py on the REAL EXP3187 A log (PASS in mode a, FAIL in mode l) and B log (FAIL setup), the pinned frame-budget tool on the REAL
+  EXP3187 dumpA (join, dispatches, group table without calibrate) and k3_read.py on that table, umdclean / gmguard real lines in EXP3187.
+  Already real: ETW collector (k1-etw-real), builder leg v2 (k1-leg-real -Run A2), control path (k1-ctl-check), k3_read / k3_arm (always real
+  in the dry run). Hardware-only: the GM runs under the WAIT words.
+- Recovery: k1-end rollback to STANDING 3074 (guard ACCEPT; the diagnostic package removed; Wom1JobDiagnostics proven ABSENT); guest hang: kill
+  the experiment's run_uefi by exact PID and recover per the bench rules. Evidence: .local/experiments/EXP<N>-k1/evidence/gate/.
+
+BENCH ADDENDUM (EXP3188):
+- Kit KIT-K3-4467a4bea SHA256SUMS 178eab79c3f61612fcd7f615d1724724c296322e05a9f1c6dc34a9ca1f559fd7 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S78-4467a4bea-signed/package, SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7. Run: CAND_DIR=<experiments>/AGX-S78-4467a4bea-signed/package k1-boot.sh 3188 3186 EXP3186-std (chain3188, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3186-std guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
+- Launcher launch-kbd3188.sh sha256 d7348d2056a3f288 (launch-kbd.sh 26ea26b598a9d2b9); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4ad5fdeb2.
