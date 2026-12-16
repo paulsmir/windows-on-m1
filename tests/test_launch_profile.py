@@ -83,7 +83,7 @@ class LaunchProfileTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     api.parse_profile(**kwargs)
 
-        for flags in (0xC, 0x14, 0x18, 0x1C, 0x200, 0x10000, 0xD001, 0xF001, 0xFFFFFFFF):
+        for flags in (0xC, 0x14, 0x18, 0x1C, 0x400, 0x10000, 0xD001, 0xF001, 0xFFFFFFFF):
             with self.subTest(flags=flags):
                 with self.assertRaises(ValueError):
                     api.profile_from_manifest_flags(flags)
@@ -100,8 +100,11 @@ class LaunchProfileTests(unittest.TestCase):
         self.assertEqual(profile.pcpu_pstate, 12)
         self.assertEqual(profile.display.value, "physical")
         self.assertEqual(profile.debug.value, "off")
-        self.assertEqual(profile.manifest_flags, 0xC1E1)
-        self.assertEqual(api.profile_from_manifest_flags(0xC1E1), profile)
+        # + Wi-Fi/BT bit 0x200, default on for the standalone profile (architect ruling 2026-12-16)
+        self.assertTrue(profile.wifi_pcie)
+        self.assertEqual(profile.manifest_flags, 0xC3E1)
+        self.assertEqual(api.profile_from_manifest_flags(0xC3E1), profile)
+        self.assertFalse(api.profile_from_manifest_flags(0xC1E1).wifi_pcie)
         # The historical profiles keep their flag values.
         self.assertEqual(api.parse_profile().manifest_flags, 0x1)
         self.assertFalse(api.profile_from_manifest_flags(0x1).ans_direct)

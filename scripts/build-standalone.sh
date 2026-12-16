@@ -18,9 +18,9 @@ AGX_AML_VERIFIED=0
 WORKING=0
 MU_FD=
 MU_FD_SHA256=
-# Bench m1n1 make flags (BENCH-M1N1.json accepted.make_flags, m1n1 6a9c2435), plus
-# IOMFB_UTC_UPTIME=1: no chainload host writes the D209 UTC anchor in a standalone boot.
-WORKING_M1N1_FLAGS='AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1 AGX_SCANOUT_TWO_LAYERS=1 CPPC_CAPACITY_SCALE=1 IOMFB_UTC_UPTIME=1'
+# Standalone image make flags (architect ruling 2026-12-16): exactly the standing l1prod set (image 23e826a5) plus
+# STANDALONE_PROFILE=1 = launch_profile.STANDALONE_M1N1_BUILD_FLAGS (pack_boot.py checks, test pins the equality).
+WORKING_M1N1_FLAGS='AGX_LOCAL_RESERVE_V2=1 IOMFB_FULL_OWNER=1 AGX_BROKER_LOCK_SPLIT=1 AGX_SCANOUT_TWO_LAYERS=1 CPPC_CAPACITY_SCALE=1 WIFI_PCIE_LINK=1 APCIE_BAR_FAULT_FIXUP=1 IRQ_STAT=1 IRQ_PACE=1 APCIE_ECAM_FN_SET=1 HV_SOC_PERFSTATE=1 HV_DEEP_WFI=1 STANDALONE_PROFILE=1'
 M1N1_PROFILE_FLAGS=
 PACK_PROFILE_ARGS=
 VALIDATED_DARWIN_CLANG='Homebrew clang version 22.1.8'
@@ -104,7 +104,7 @@ if [ "$WORKING" = 1 ]; then
     PROFILE=debug
     if [ "$DEBUG" = off ]; then ARTIFACT_PROFILE=working; else ARTIFACT_PROFILE="working-$DEBUG"; fi
     M1N1_PROFILE_FLAGS=$WORKING_M1N1_FLAGS
-    PACK_PROFILE_ARGS="--working-profile --firmware-sha256 $MU_FD_SHA256"
+    PACK_PROFILE_ARGS="--working-profile --firmware-sha256 $MU_FD_SHA256 --m1n1-build-flags '$WORKING_M1N1_FLAGS'"
     AGX_CAPABILITY_ARG='--capability working-profile --capability ans-direct --capability agx-g2 --capability cppc --capability expanded-ram'
     SKIP_MU=1
     CONTAINER_MODE_FORCED=never
