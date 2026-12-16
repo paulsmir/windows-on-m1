@@ -4064,6 +4064,45 @@ def project_promote_constants(text):
     return once(text, PROMOTE_ORDER_ANCHOR, PROMOTE_ORDER)
 
 
+# L2a (K3-TRAV-CODE-LEVER-PLAN-2026-12-16, architect 2026-12-16): agx_opt_jmp_none inserts a jmp_exec_none after an
+# if / else / break only when the predicated cost it skips is at least COST_JMP (19) x inverse probability (2 for
+# if/else, 10 for a nest-1 break). GravityMark's traversal keeps 33/21/9-instruction ifs with loads unjumped (15 of 57
+# regions jumped in 7aa43c6c's loop; Apple's m183 skips 26 of 42). APPLE_AGX_JMP_NONE_COST=<n> (decimal 0..1000) replaces
+# the 19; absent or any other value keeps the upstream constant, so the default compile is byte-identical. Read once.
+JMP_NONE_ANCHOR = '#define COST_JMP (19)\n'
+JMP_NONE = r'''#define AGX_WIN32_COST_JMP_UPSTREAM (19)
+
+/* L2a (native-asahi-latency-schedule.py): opt-in jmp_exec_none cost, APPLE_AGX_JMP_NONE_COST=<0..1000>. */
+static uint32_t
+agx_win32_cost_jmp(void)
+{
+   static int cost = -1;
+   if (cost < 0) {
+      const char *env = getenv("APPLE_AGX_JMP_NONE_COST");
+      int value = AGX_WIN32_COST_JMP_UPSTREAM;
+      if (env && env[0]) {
+         int parsed = 0;
+         const char *p = env;
+         for (; *p >= '0' && *p <= '9' && parsed <= 1000; ++p)
+            parsed = parsed * 10 + (*p - '0');
+         if (!*p && p - env <= 4 && parsed <= 1000)
+            value = parsed;
+      }
+      cost = value;
+   }
+   return (uint32_t)cost;
+}
+
+#define COST_JMP (agx_win32_cost_jmp())
+'''
+
+
+def project_jmp_none(text):
+    if '#include <stdlib.h>' not in text:
+        text = once(text, '#include "agx_builder.h"', '#include <stdlib.h>\n#include "agx_builder.h"')
+    return once(text, JMP_NONE_ANCHOR, JMP_NONE)
+
+
 FILES = {
     'src/asahi/compiler/agx_compiler.h': project_compiler_h,
     'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
@@ -4071,6 +4110,7 @@ FILES = {
     'src/asahi/compiler/agx_register_allocate.c': project_ra,
     'src/asahi/compiler/agx_insert_waits.c': project_waits,
     'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
+    'src/asahi/compiler/agx_opt_jmp_none.c': project_jmp_none,
 }
 
 
