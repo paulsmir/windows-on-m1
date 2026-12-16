@@ -130,6 +130,25 @@ class CollectTests(unittest.TestCase):
         self.assertFalse((self.fake / "ssh.log").exists())
         self.assertFalse((self.fake / "scp.log").exists())
 
+    def test_remote_commands_have_no_cmd_metacharacters_outside_quotes(self):
+        # EXP3176: the guest's OpenSSH shell is cmd.exe; an unquoted | in the install line made cmd run
+        # "Out-Null" as a program. Every remote command of every step: no | & < > ^ outside double quotes.
+        self.assertEqual(self.run_tool("install").returncode, 0)
+        self.guest("start", "AGX_ETW_STARTED sessions=agxkmd,agxumd dir=C:\\agx-etw\n")
+        self.assertEqual(self.run_tool("start", AGX_ETW_KEYWORDS="0x3").returncode, 0)
+        self.guest("stop", self.stop_text())
+        self.assertEqual(self.run_tool("stop", self.dest).returncode, 0)
+        self.assertEqual(self.run_tool("fetch", self.dest).returncode, 0)
+        self.guest("clean", "AGX_ETW_CLEANED dir=C:\\agx-etw\n")
+        self.assertEqual(self.run_tool("clean", self.dest).returncode, 0)
+        commands = [c for c in (self.fake / "ssh.log").read_text().splitlines() if c]
+        self.assertEqual(len(commands), 4)  # install, start, stop, clean
+        self.assertIn("New-Item -ItemType Directory -Force -Path 'C:/agx-etw/bin'", commands[0])
+        for c in commands:
+            outside = re.sub(r'"[^"]*"', "", c)
+            self.assertEqual(c.count('"') % 2, 0, c)
+            self.assertFalse(set(outside) & set("|&<>^"), c)
+
     def test_refused_start_fails(self):
         self.guest("start", "AGX_ETW_REFUSED wpr_recording\n", rc=1)
         out = self.run_tool("start")

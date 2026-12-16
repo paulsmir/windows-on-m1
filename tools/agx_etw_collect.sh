@@ -77,7 +77,9 @@ case "$step" in
       echo "DRY scp $scripts/agx-etw-*.ps1 $t:$bin_dir/"
       exit 0
     fi
-    gssh "powershell -NoProfile -Command New-Item -ItemType Directory -Force -Path $bin_dir | Out-Null"
+    # The guest's OpenSSH shell is cmd.exe: a bare | would be cmd's pipe (EXP3176: "'Out-Null' is not
+    # recognized"). No cmd metacharacter outside double quotes in any remote command.
+    gssh "powershell -NoProfile -Command \"\$null = New-Item -ItemType Directory -Force -Path '$bin_dir'\""
     gscp "$scripts/agx-etw-start.ps1" "$scripts/agx-etw-stop.ps1" "$scripts/agx-etw-clean.ps1" "$t:$bin_dir/"
     echo "AGX_ETW_INSTALLED $bin_dir"
     ;;
