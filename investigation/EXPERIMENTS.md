@@ -105086,3 +105086,98 @@ EXP3187 HARDWARE ACTUAL 2026-12-16T17:15Z (K2 rerun, KIT-K2-4467a4bea 408784dc, 
 - REPORT-ONLY readout of the same tables (k2_read.py without the instrument flag; not the registered result): SPLIT T_A=2.0100 (A=1.9980 A2=2.0221) T_B=1.5924 drift=0.0241 rows=5, code = T_A - T_B = 0.4176, stack = T_B - 1.4195 = 0.1729, other shaders within drift 59/61. Per-row own_ms A / B / A2: C0 89 d 0.02941 / 0.02245 / 0.02984; 90 i 0.10573 / 0.08639 / 0.10736; 91 i 1.46605 / 1.20001 / 1.48413; 92 i 0.39572 / 0.28251 / 0.39970; 93 i 0.00106 / 0.00108 / 0.00108.
 - END: TRACE_ARCHIVE OK full 8789399 bytes sha256 14481c94ef8a79d9ebb5f21d5176b6811ef5c124f5bd9f00c976a50ea95fcc26, pending ok; K1_RESTORE PASS; K1_BOOT_END PASS end=ROLLBACK staged 3074 (bound at the next boot) guard=ACCEPT; GATE_BOOT_3187_DONE rc=0; CHAIN3187_END rc=0 17:15:00Z; diskwatch 0 breaches.
 - Verdict: INCONCLUSIVE as registered (INSTRUMENT_FAIL on the setup-receipt rule). Open for line 1 / the architect: the meaning of the setup receipt words at 4467a4bea (off form 0 with E_INVALIDARG, on 1, gate f) and whether the off form reads the same knobs as the on form; if the rule was wrong for this build, the report-only SPLIT stands as data for a ruling.
+
+EXP3186 NOTE 2026-12-16T17:17Z (architect 2026-12-16 after EXP3175: line 1 judged the LAUNCH_FAIL as noise (one contended compile burst at 3.83-4.42 s, median per-row compile ratio vs EXP3174 1.00, P1 ran only its non-blocking sweep); rerun KIT-P1-3077 unchanged on a fresh boot, sealed rule unchanged, no rule change after the fact; if it fails the launch rule again in the same compile window, line 1 checks owner-lock contention before any third run). Kit KIT-P1-3077-d43e43093 resealed 11ed94a610b20de1ecac7a93e237c25011d110bda2b70a1c55a5ebf36d75af28 (only change: guest/trace-archive.ps1 MoveFileEx [NullString]::Value; run-selftest SELFTEST_PASS); nextkit3 TRACEARCH_FIX_OK.
+
+EXP3186 HARDWARE BEFORE 2026-12-16T17:17Z (P1 3077 rerun of EXP3175, KIT-P1-3077-d43e43093 11ed94a6; chain3186 e95cdbff0d85acd4b39f735c9b72902df297f1395af0b4f53f69fb4edb8f12cd, bef3186body 21ec2c0249fa20422051886a50780dfd332c6486d54b006fe43d7007c56b0207, arm3186 9e810c6eb5c3c24fa1c772e57a783d50f0ea7e8e4bb0382f13b4be2cac5a33d3; from the post-rollback EXP3187-k1 guest, trace gate postroll; SIGUPD skipped: real update 13:59:18Z, under 6 h; times in the arm NOTE):
+KIT-P1-3077-d43e43093 BEFORE (2026-12-16; scripts from KIT-STD3074-45213c0be (seal 5d572c3a), from KIT-STD3067-c7cac03a6;
+per-boot steps from KIT-PR5-2df72d9f3, sealed copy (that kit's SHA256SUMS sha256 bf9b5b2b3ccbed6b0c8e175701cf9014dcfabe50b31185a4aeef9c66e01b5740) with ONE line
+changed, the version case base 30.0.3074.0 / cand 30.0.3077.0; architect GO 2026-12-16 for EXP3175, KEEP-on-pass): candidate boot of
+30.0.3077.0, ONE boot. Candidate 30.0.3077.0 = AGX-S77-d43e43093-signed (d43e430938ec8792ea50aadecc71eca97930dcff = STANDING 3074 + P1 lease
+reclaim 75fc31cc3 / d43e43093; SHA256SUMS sha256 bbedd635d61936339b562264bff6a24ae67424f505d48073ce5fb32069bbf65c, 8 entries, shasum -c
+bad=0, kmd-build-receipt.json 7a40a7fc beside it; DriverVer 30.0.3077.0; agx_diag_absent PASS) staged over STANDING 30.0.3074.0
+(BASE-3074-bench, sheet bf151ac7..., source 45213c0bed2a03896c36f78a1bc6cb2f7d294e77) on the standing pair (m1n1 23e826a5 + Mu 170a91b4).
+CS NOT_RUN. Lever content from line 1: BEFORE-3077-P1-LEASERECLAIM-2026-12-16.md (sha256 62f39585cccc...).
+
+ATOMIC CONTRACT: none -- one package swap (3074 -> 3077). 3077 over 3074 changes exactly P1 lease reclaim: mesa winsys
+agx_d3d12_windows.cpp, agx_win32_gpuva_batch.c, agx_win32_lease_reclaim.h and 5 tests (8 files +468/-8); no KMD file; ONE-LAUNCH and
+LAYER-LICM files identical to 3074. The switch APPLE_AGX_D3D12_LEASE_RECLAIM is read once per process by agx_win32_lease_reclaim_enabled();
+exactly '0' restores 3074's single ACQUIRE, anything else (incl. unset) is on. On: before a private-scene ACQUIRE a non-blocking sweep
+retires completed older submissions (BatchPoll / GpuvaRetire, oldest first, stops at the first running one); the unchanged ACQUIRE; only on
+a refusal at most one 1000 ms wait per older submission, sweep, retry; otherwise the original failure unchanged. Receipt
+measure-d3d12-lease-reclaim per present when a word is non-zero {retired, refusals, waits, retries, switch}.
+
+HYPOTHESIS (H-P1, labelled): with the UMD reclaiming completed private-scene leases before each ACQUIRE, Portal 2 at native 2560x1600 no
+longer exhausts its per-process scene quota, so the KMD no longer refuses the private-scene ACQUIRE that ended in DXGI_ERROR_DEVICE_REMOVED
+and a silent exit; GravityMark is unchanged (perf gate, launch rule, FULL, pool counters).
+WHY THIS HYPOTHESIS:
+1. The user-visible bug: on the Steam path at 2560x1600 Portal 2 on 3067 exits silently after about 9,000 presents; its trace shows
+   reject-private-escape hr=0x8876017c for a 2560x1600 scene ACQUIRE, then _com_error 0x887A0005 throws from d3d9on12 / D3D12Core and the
+   exit; windowed 1280x720 runs (~50,054 presents) (line 1: PORTAL2-DIAG-2026-12-16.md; EXP1901H the same ending).
+2. The cause: the refusing branch is the per-process scene quota (PORTAL2-ACQUIRE-2560-2026-12-16.md, branch 11): 246 units against 11 live
+   scenes that had completed but not been polled; at 2560x1600 (246 - 66) / 11 = 16 live scenes fit.
+3. The fix offline: tests/test_lease_reclaim.py quota model (today's code refuses at scene 12 with 11 held; P1 0 refusals, waits on a slow
+   GPU then succeeds; bounded under persistent refusal; 8 planted defects caught); targeted tests on d43e43093: 17 OK.
+WINDOWS CONTRACT: Portal 2 (x86 D3D9) -> d3d9on12 -> x86 D3D12Core -> AppleAgxRenderAdmissionUmd32.dll; retiring a completed submission
+early is what a later poll does anyway (fences read through the existing completion path); waiting at most 1 s per older submission on a
+refusal is inside D3D12's model of a driver waiting for its own work. AGX/ASAHI CONTRACT: private-scene leases belong to the KMD's
+per-process quota (246 units of 64 KiB) in the global 1024-unit pool; a lease returns when its batch retires; no firmware or KMD change.
+TRANSLATION: ACQUIRE refused (STATUS_INSUFFICIENT_RESOURCES, 0x8876017c in the UMD) -> retire what has completed, wait for the oldest, retry.
+
+LAUNCH RULE (unchanged from KIT-STD3067 / STD3074; std_launch.py on this boot's run.log, the p1 line only, p2 reported; no priors):
+  span: this boot's p1 span <= 10572.0 ms (10322.0 = the mean of the KIT-PR5 3061 p1 spans EXP3141 10389.1 / EXP3144 10254.8, + 250);
+  sum:  this boot's p1 sum / 10474.2 <= 1.17 (10474.2 = the mean of the 3061 p1 sums 10752.2 / 10196.2).
+  Exactly one p1 LAUNCH_POINT line, n > 0; anything else is FAIL. A run that fails only this rule is P1_3077 FAIL LAUNCH_FAIL.
+POOL_EQUAL (architect 2026-12-16, pool_reason.py on the census receipts of every GM run): PASS = rf / floor / waits / failed / fastfail and
+  every refusal reason unchanged in every GM run. INCONCLUSIVE (rollback to 3074, no KEEP, rerun later; P1_3077 INCONCLUSIVE POOL_LOW_MEMORY)
+  only when every new refusal is reason LOW_MEMORY (RefusalCounts[0], Windows LowMemoryCondition), failed = fastfail = 0 and the first GM
+  run (p1) changed too (the first-run pattern seen in EXP3179 a and EXP3169 l1). FAIL (POOL_FAIL) when failed or fastfail grew, any refusal
+  has a non-LOW_MEMORY reason (NO_SIGNAL / BACKING / ARITHMETIC / HEADROOM: the quota area P1 touches), floor refusals not all LOW_MEMORY,
+  or a change in a run after a clean p1. The refusal reasons are recorded in the verdict line and the ACTUAL.
+PORTAL 2 (JUDGED, after every GM run and the GM gates PASS, before KEEP, the candidate bound): Steam / portal2 not alive; a fresh steam.exe
+  -applaunch 620 -fullscreen -w 2560 -h 1600 -novid from the user session with APPLE_AGX_UMD_TRACE_FILE=C:\ProgramData\P2-UMD\umd.log and
+  APPLE_AGX_UMD_REFUSALS_ONLY=1 in that process environment only (inherited by portal2.exe); 180 s of play; p2_judge.py on the fetched log:
+  native = measure-d3d12-present hr=0x00000000 of a Portal 2 pid with word0 00000000 and word7 06400a00 (2560x1600);
+  device removed = a Portal 2 row with hr=0x887a0005, or reject-cxx-throw word1 6d6f635f word4 887a0005, or System Display 4101;
+  new private-acquire claim = reject-private-escape 8876017c of Portal 2, or Wom1G3PrivateAcquireFailure changed (kmd p2-pre / p2-post);
+  APPCRASH = Application Error 1000 naming AppleAgxRenderAdmissionUmd32.dll or portal2.exe since the launch.
+  PASS = alive at the 180 s read, native proven, none of the three failures. FAIL = device removed, a new claim or an APPCRASH.
+  NA (not judgeable: not started, launch refused, resolution not proven native, umd log missing, an exit before 180 s with none of the
+  failures) -> P1_3077 INCONCLUSIVE + rollback, not FAIL.
+END RULE: GM gates + POOL_EQUAL PASS + launch rule PASS + Portal 2 PASS -> KEEP: 3077 stays bound; read back against the candidate sheet
+(version 30.0.3077.0) + guard ACCEPT on the candidate record; a read-back / guard failure turns FAIL; then the candidate UMD trace archived
+(trace_archive, delete-at-next-boot) and the machine-wide APPLE_AGX_UMD_TRACE_FILE cleared. Any FAIL or INCONCLUSIVE -> trace_archive,
+restage 3074 from BASE-3074-bench: end=RESTAGED_3074; a failed restage -> end=RESTAGE_FAILED (fail-closed). Guest unreachable at the end ->
+FAIL end=NONE. STANDING.json changes only on the architect's word.
+
+PRE-BOOT GATE / START STOPS / STEPS / TOOL PINS / INHERITED STOPS / BACKGROUND PROCESSES: as KIT-STD3074 (BEFORE-STD3067 text), with the
+candidate pins above (SHA256SUMS pin, TOOLPIN bench-tools/SHA256SUMS 6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521,
+agx_diag_absent with NO --expect, drift2_cand d43e43093 / 30.0.3077.0, base sheet, ledger ACTUAL guard, clean launcher index;
+C: free >= 5120 MB, both wake switches and both promoted words ABSENT; PR5 cand steps with FULL x2: RCPT_LICM role=cand with witness sha256
+8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659, OLAUNCH chk on, LAUNCH_POINT, ARW_RECEIPT_ABSENT); chain-start trace gate.
+REPORTED, NOT JUDGED: FULL f1 / f2 scores (references 9254 / 9252 EXP3174), p2 launch numbers, GM fps_frames; the Portal 2 lease-reclaim
+receipts (rows, retired w0, refusals w1, waits w2, retries w3, switch word; expected w1 = 0 or w1 > 0 without a later 8876017c escape) and
+the observed present sizes.
+REAL-LOG TABLE: END MODE gates + scores on EXP3146-std run.log (every gate line real) with its real census receipts (POOL_EQUAL PASS);
+launch rule: EXP3146 FAIL (10912.3), EXP3142 PASS (10081.5), EXP3141 PASS (10389.1), EXP3143 FAIL (10679.0); base log EXP3141-pr5 in a cand
+END MODE FAIL; pool_reason.py on the real EXP3169 / EXP3179 (INCONCLUSIVE) and EXP3174 / EXP3180 (PASS) logs.
+THREE-TRAP SWEEP: as KIT-STD3067 (steps print every word promo-end.sh requires; cat / sed fixture copies; TOOLPIN + foreign names).
+SELFTEST (selftest/run-selftest.sh): as KIT-STD3074 with the 3077 source pins (8 files over 3074, mesa winsys + tests only), the one-line
+steps difference against the sealed PR5 copy, std_launch.py constants and no priors, promo_cases.sh (22: + Portal 2 FAIL / NA, pool
+INCONCLUSIVE / FAIL), p2_cases.sh (18, the real p2_judged + p2_judge.py with planted log rows), pool_cases.sh (15), trace cases.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed read-back or restage; perf gate FAIL; launch rule FAIL; a FULL run
+not VALID or without a Score line; POOL_FAIL; Portal 2 device removed, a new private-acquire claim or an APPCRASH; keep read-back / guard
+failure. INCONCLUSIVE (no KEEP, rollback, rerun later): a LOW_MEMORY-only first-run pool change; a Portal 2 step that cannot be judged.
+RECOVERY: a FAIL / INCONCLUSIVE restages 3074 in the kit; RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3074
+(BASE-3074-bench), 3067 (BASE-3067-bench) as the older recovery.
+WHAT IS STILL UNKNOWN: (1) whether all of Portal 2's refusals at 2560x1600 are quota (branch 11) or some come from global-pool
+fragmentation (DWM's 2560x1600 scenes, 27 units each), which P1 alone may not clear; (2) how often and how long the refusal path waits (the
+receipt shows it); (3) whether a mode change or focus loss (d3d9 reset) re-creates the manager in a way P1 does not help; (4) whether the
+guest's marginal memory dips at GravityMark's peak again in p1 (POOL_EQUAL INCONCLUSIVE).
+PROFILE / PACKAGE / Run: standing pair m1n1-idle-l1prod.macho 23e826a5... + Mu MUCPCWIFISMCIRQ01 170a91b4...; AGX-S77-d43e43093-signed.
+Run: CAND_DIR=<experiments>/AGX-S77-d43e43093-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>. Evidence EXP<N>-std.
+
+BENCH ADDENDUM (EXP3186):
+- Kit KIT-P1-3077-d43e43093 SHA256SUMS 11ed94a610b20de1ecac7a93e237c25011d110bda2b70a1c55a5ebf36d75af28 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S77-d43e43093-signed/package, SHA256SUMS bbedd635d61936339b562264bff6a24ae67424f505d48073ce5fb32069bbf65c. Run: CAND_DIR=<experiments>/AGX-S77-d43e43093-signed/package promo-boot.sh 3186 3187 EXP3187-k1 (chain3186, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3187-k1 guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
