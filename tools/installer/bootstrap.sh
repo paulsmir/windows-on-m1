@@ -31,7 +31,7 @@ BUNDLE=
 PASS=
 
 usage() {
-    echo "usage: sh $0 --language <name|code> --usb diskN --country XX [--edition NAME] [--bundle DIR] [--accept-microsoft-terms] [--method api|browser] [--execute]" >&2
+    echo "usage: sh $0 --language <name|code> --usb diskN [--country XX|AUTO] [--edition NAME] [--bundle DIR] [--accept-microsoft-terms] [--method api|browser] [--execute]" >&2
     exit 2
 }
 quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }

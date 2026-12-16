@@ -112,8 +112,13 @@ class ManifestTests(unittest.TestCase):
         for name, digest in gpu["files"].items():
             self.assertIn(digest, pins, name)
         self.assertEqual(groups["driver_appleagx"]["standing_switches"], gpu["switches"])
-        self.assertIn(st["drivers"]["AppleBcmWlan"]["sys_sha256"], pins)
-        self.assertEqual(groups["driver_applebcmwlan"]["version"], st["drivers"]["AppleBcmWlan"]["version"])
+        # AppleBcmWlan is the one pin newer than STANDING.json (2026-12-08, 0.1.71.2): 0.1.72.0 was
+        # pinned on the architect's order after its own hardware verdict (EXP3164).
+        wlan = groups["driver_applebcmwlan"]
+        if wlan["version"] == st["drivers"]["AppleBcmWlan"]["version"]:
+            self.assertIn(st["drivers"]["AppleBcmWlan"]["sys_sha256"], pins)
+        else:
+            self.assertEqual((wlan["version"], wlan["validation"]["experiments"]), ("0.1.72.0", ["EXP3164"]))
         bound = st["standard_2026_11_20"]["bound"]
         for comp in ("AppleAns", "AppleInput", "AppleKbdBacklight", "AppleBcmBt"):
             self.assertIn(bound[comp]["sys"], pins, comp)
@@ -228,7 +233,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_current_set(self):
         g = inst.load_manifest()["groups"]
-        expect_on = {"driver_appleagx": "30.0.3067.0", "driver_applebcmwlan": "0.1.71.2", "driver_applebcmbt": "0.0.20.0",
+        expect_on = {"driver_appleagx": "30.0.3067.0", "driver_applebcmwlan": "0.1.72.0", "driver_applebcmbt": "0.0.20.0",
                      "driver_appleans": "0.4.8.9", "driver_applesmc": "0.1.0.23", "driver_appleinput": "11.32.20.182",
                      "driver_applekbdbacklight": "11.32.13.372"}
         for name, version in expect_on.items():
@@ -783,10 +788,35 @@ class ShellInstallerTests(unittest.TestCase):
         self._no_secret_in(out)
         self.assertEqual(s.writes(), "")
 
-    def test_wireless_refuses_without_country_and_on_escaping_links(self):
-        rc, out = self.sh().run("wireless", "--no-country")
-        self.assertEqual(rc, 2)
-        self.assertIn("EXP3163", out)
+    def test_wlan_pin_is_the_automatic_country_package(self):
+        g = inst.load_manifest()["groups"]["driver_applebcmwlan"]
+        self.assertEqual(g["sha256sums"]["sha256"],
+                         "3a4412d466eca5880964f94b039a116688fa6b144fa9b0ce09e33a4d36e8c90e")
+        sys_pin = [f["sha256"] for f in g["files"] if f["path"].endswith(".sys")]
+        self.assertEqual(sys_pin, ["d40295ac11be593a467506e7cea615057ba6803e6e69aff471c984556e0adaae"])
+
+    def test_country_defaults_to_auto_and_explicit_code_is_kept(self):
+        s = self.sh()
+        rc, out = s.run("wireless", "--no-country")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("country AUTO", out)
+        rc, out = s.run("wireless", "--country", "auto")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("country AUTO", out)
+        for bad in ("FRA", "F1", "OFF"):
+            rc, out = s.run("wireless", "--country", bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn("ISO 3166 two-letter code", out)
+        s = Shell(tempfile.mkdtemp(dir=self._tmp.name))
+        rc, out = s.run("--execute", "asahi-package", "--install-id", "ABCDEF123456", "--country", "AUTO")
+        self.assertEqual(rc, 0, out)
+        import zipfile
+        with zipfile.ZipFile(s.home / "j313-windows" / "asahi" / "os" / "j313-windows-ABCDEF123456.zip") as z:
+            self.assertIn(b"COUNTRY=AUTO\r\n", z.read("winesp/j313-wireless/wireless.cfg"))
+        body = (ROOT / "tools" / "installer" / "firstboot" / "working-profile.ps1").read_text()
+        self.assertIn("-cnotmatch '^([A-Z]{2}|AUTO)$'", body)
+
+    def test_wireless_refuses_escaping_links(self):
         s = Shell(tempfile.mkdtemp(dir=self._tmp.name))
         chip = s.fw / "wifi" / "C-4378__s-C1"
         (chip / "shikoku-X3.clmb").unlink()

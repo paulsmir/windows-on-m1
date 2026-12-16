@@ -267,8 +267,10 @@ partition() {
 # calibration (/arm-io/bluetooth bluetooth-taurus-calibration{,-bf}) -- is read from this Mac's device
 # tree with ioreg, kept in 0600 files on this machine only (the Windows ESP placeholder on its own
 # disk), and never printed: only lengths are shown.  working-profile.ps1 writes it to the driver
-# Parameters and wipes the files.  CountryCode is an install input (--country), because a devnode
-# reinstall resets it to "0" = Not set and the Wi-Fi driver then refuses every connect (EXP3163).
+# Parameters and wipes the files.  CountryCode is optional (--country): AppleBcmWlan 0.1.72.0
+# derives the country from nearby access points (802.11d, INF default AUTO; EXP3164).  Without
+# --country the installer writes AUTO; an explicit two-letter code is written as given and wins
+# over the derived one (EXP3164).
 
 FW_ROOT=${J313_FW_ROOT:-/usr/share/firmware}
 WLAN_CHIP=4378                 # J313 row of config/wireless-machines.json (chip_id 0x4378, board shikoku)
@@ -299,8 +301,9 @@ copy_inside() {   # copy_inside <dir> <name> <dest>: dereference a symlink chain
 wireless() {
     say "Phase X: Wi-Fi/BT firmware and per-machine data from this Mac's own macOS (nothing leaves this machine)"
     require_j313
-    printf '%s' "$COUNTRY" | grep -Eq '^[A-Z]{2}$' ||
-        refuse "--country XX (ISO 3166, e.g. FR) is required: without it the Wi-Fi driver refuses every connect (EXP3163)"
+    [ -n "$COUNTRY" ] || COUNTRY=AUTO
+    printf '%s' "$COUNTRY" | grep -Eq '^([A-Z]{2}|AUTO)$' ||
+        refuse "--country must be AUTO (the default: from nearby networks, EXP3164) or an ISO 3166 two-letter code such as FR"
     out="$WORK/wireless"; fwd="$out/firmware"; sec="$out/secret"
     mkdir -p "$fwd/wifi" "$fwd/bluetooth" "$sec"; chmod 700 "$sec"
     board=; ant=

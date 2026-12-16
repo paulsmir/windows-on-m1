@@ -371,39 +371,37 @@
     },
     "driver_applebcmwlan": {
       "component": "AppleBcmWlan",
-      "version": "0.1.71.2",
+      "version": "0.1.72.0",
       "status": "available",
-      "purpose": "Wi-Fi BCM4378 fn0 (WiFiCx). Installed by working-profile.ps1 with the firmware, calibration and MAC staged on the target and CountryCode set.",
-      "provenance": "AppleBcmWlan 0.1.71.2, source 0f51aefd2 (wifi/radio-0171), .local/experiments/BCMWLAN-W5712-0f51aefd2-signed (standing set .local/experiments/STANDING.json (recorded 2026-12-08T20:09Z) drivers.AppleBcmWlan); signer 35F48BAE",
-      "hardware_validation": "EXP2977, EXP2980, EXP2981 (standing bring-up check PASS)",
+      "purpose": "Wi-Fi BCM4378 fn0 (WiFiCx). Installed by working-profile.ps1 with the firmware, calibration and MAC staged on the target; CountryCode AUTO (802.11d) unless the user gives a two-letter code.",
+      "provenance": "AppleBcmWlan 0.1.72.0 (DriverVer 12/16/2026,0.1.72.0), source 0418d399f (wifi/country-0172) = 0.1.71.2 0f51aefd2 + 26001b5f3 automatic regulatory country, default AUTO; .local/experiments/BCMWLAN-W5720-0418d399f-signed (GATES.txt, SOURCE-AND-SIGNING.txt); signer 35F48BAE. Newer than STANDING.json (2026-12-08, 0.1.71.2): pinned on the architect's order after EXP3164 PASS; rollback = 0.1.71.2 BCMWLAN-W5712-0f51aefd2-signed with CountryCode=FR",
+      "hardware_validation": "EXP3164 PASS: CountryCode AUTO derived FR from the joined AP's Country IE, radio off/on re-derived, explicit FR wins, back to AUTO",
       "validation": {
         "state": "validated",
         "experiments": [
-          "EXP2977",
-          "EXP2980",
-          "EXP2981"
+          "EXP3164"
         ],
         "default": "on"
       },
       "sha256sums": {
-        "path": ".local/experiments/BCMWLAN-W5712-0f51aefd2-signed/SHA256SUMS",
-        "sha256": "ad2ffaeeb0ff041fa760a7ee8cc59ac5d0a7779ca65a801fbec80e8d0cd85f63"
+        "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/SHA256SUMS",
+        "sha256": "3a4412d466eca5880964f94b039a116688fa6b144fa9b0ce09e33a4d36e8c90e"
       },
       "files": [
         {
           "root": "artifacts",
-          "path": ".local/experiments/BCMWLAN-W5712-0f51aefd2-signed/AppleBcmWlan.inf",
-          "sha256": "f70d7398f5b24c168e9f0ec9b54e6fb65e3ce242ebe979b565101ff9ea28bdf1"
+          "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/AppleBcmWlan.inf",
+          "sha256": "f624551b5b281599f23fa4acac55307b6996c8737cdff6690cef6212aee6a386"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/BCMWLAN-W5712-0f51aefd2-signed/AppleBcmWlan.sys",
-          "sha256": "f3cd855bb55d925562942408189871a047b5dcbf03b9eb787cf3c0f99db8d5ce"
+          "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/AppleBcmWlan.sys",
+          "sha256": "d40295ac11be593a467506e7cea615057ba6803e6e69aff471c984556e0adaae"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/BCMWLAN-W5712-0f51aefd2-signed/applebcmwlan.cat",
-          "sha256": "b3b2c6636b1bedc701538b9464a0502e21ba3e9d2930a1494f8970ebfd19c2dc"
+          "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/applebcmwlan.cat",
+          "sha256": "93666951a2f00cce9e831a9cb3188a5676c0f78b6747d7d4452bdf7c4da6b5f1"
         }
       ]
     },

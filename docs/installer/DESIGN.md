@@ -684,3 +684,20 @@ no longer the default, and the scripted request has still never been executed (H
 - H16: `ioreg` exposing the calibration properties on the J313's own macOS. The ADT names
   come from the machine row; on macOS they have not been checked.
 - H17: CountryCode surviving the restart-device.
+
+## 13. Wi-Fi 0.1.72.0 and automatic country (2026-12-16, after EXP3164)
+
+This supersedes the Wi-Fi row and the CountryCode item of section 12.
+
+- **Pin.** `driver_applebcmwlan` is AppleBcmWlan 0.1.72.0 (source 0418d399f, branch
+  wifi/country-0172). Hashes come from `.local/experiments/BCMWLAN-W5720-0418d399f-signed/SHA256SUMS`
+  (3a4412d4…); the signed sys is d40295ac…. It was validated by EXP3164 PASS. This is the one pin
+  newer than `STANDING.json` (2026-12-08, 0.1.71.2): it was pinned on the architect's order after
+  its own hardware verdict. Rollback: 0.1.71.2 with `CountryCode=FR`.
+- **Country.** `--country` is optional, and the default is `AUTO`. The driver derives the
+  regulatory country from nearby access points (802.11d, INF default `AUTO`; `BcmCountryStep` at
+  0418d399f). An explicit two-letter code is still accepted, written as given, and wins over the
+  derived one (EXP3164). `working-profile.ps1` accepts only `AUTO` or `^[A-Z]{2}$`, writes the value
+  as REG_SZ to the driver key, reads it back and restarts the device. `OFF` (passive scan only) is
+  not offered by the installer.
+- H17 now covers both values: AUTO and an explicit code surviving the restart-device.

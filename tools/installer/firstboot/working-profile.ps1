@@ -14,8 +14,8 @@
          machine's ADT in macOS); written to the registry, then the secret files are wiped;
        - DmaWindowBase/Length 0x100000/0x3ff00000 (wlan_mac_stage.py DMA_WINDOW default);
        - install, then CountryCode (REG_SZ, the driver key = PLUGPLAY_REGKEY_DRIVER, BcmBus.c
-         CountryCode) from wireless.cfg: a devnode (re)install resets it to "0" = Not set and the
-         driver then refuses every connect (EXP3163); read back, then restart the device;
+         BcmCountryStep at 0418d399f) from wireless.cfg: AUTO (default; 802.11d, EXP3164) or the
+         user's two-letter code, which wins over the derived one; read back, then restart the device;
     4. Bluetooth AppleBcmBt 0.0.20.0 (PCI 14E4:5F69): Parameters BdAddr, CalBlob, CalBfBlob, Board,
        FirmwarePath, PtbPath, DmaWindowBase/Length, and the standing persistent start (StartMode 1,
        PersistentForVersion 0.0.20.0, RadioPolicy 4, ClearAtShutdown 1; STANDING drivers.AppleBcmBt);
@@ -81,7 +81,7 @@ foreach ($line in Get-Content "$root\wireless\wireless.cfg") { if ($line -match 
 foreach ($k in 'WLAN_FIRMWARE', 'WLAN_NVRAM', 'WLAN_CLM', 'WLAN_TXCAP', 'BT_FIRMWARE', 'BT_PTB', 'BOARD', 'COUNTRY') {
     if (-not $cfg[$k]) { throw "wireless.cfg lacks $k" }
 }
-if ($cfg['COUNTRY'] -notmatch '^[A-Z]{2}$') { throw "wireless.cfg COUNTRY must be an ISO 3166 two-letter code" }
+if ($cfg['COUNTRY'] -cnotmatch '^([A-Z]{2}|AUTO)$') { throw "wireless.cfg COUNTRY must be AUTO or an ISO 3166 two-letter code" }
 
 # 2. SMC + backlight
 Install-Inf "$root\drivers\AppleSmc\AppleSmc.inf"
