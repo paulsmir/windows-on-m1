@@ -201,7 +201,10 @@ class GuestScriptTests(unittest.TestCase):
         self.assertIn("MaxMb = $UmdMaxMb; Keyword = $Keywords", start)
         self.assertIn("[ValidateSet('0x1', '0x3')][string]$Keywords = '0x1'", start)
         self.assertEqual(int("0x3", 16), schema.KEYWORD_JOB_TIMING | schema.KEYWORD_DISPATCH)
-        self.assertIn("$UmdMaxMb = if ($Keywords -eq '0x3') { 256 } else { 16 }", start)
+        # run C with E4 Submit events (schema 2): EXP3179's 151 MB UMD file for Dispatch + FrameMark
+        # roughly doubles with one Submit per job, so 256 MB would wrap and lose the run's start
+        self.assertIn("$UmdMaxMb = if ($Keywords -eq '0x3') { 512 } else { 16 }", start)
+        self.assertEqual(schema.SCHEMA_VERSION, 2)
         self.assertIn("$Level = '%d'" % schema.LEVEL, start)
         self.assertIn("create trace $s.Name -ets -p $s.Guid $s.Keyword $Level -o $etl "
                       "-mode Circular -max $s.MaxMb -bs 256", start)

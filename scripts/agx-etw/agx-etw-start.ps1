@@ -4,13 +4,14 @@
 # proven "-p {GUID} flags level" form; -ets sessions do not survive a reboot.
 # Prints AGX_ETW_STARTED, or AGX_ETW_REFUSED <reason> and exits 1.
 # -Keywords: the UMD session's keywords: 0x1 JobTiming (FrameMark), 0x3 adds
-# the T8 Dispatch events (about 1 MB/s: its circular file grows to 256 MB).
+# the T8 Dispatch and E4 Submit events (EXP3179 run C: 151 MB for 480 k Dispatch
+# + FrameMark events in 130 s; the Submit events about double it, so 512 MB).
 # The KMD session always records JobTiming (0x1). With 0x3 (the split arm,
 # one job per dispatch, ~200 JobDone per frame, ~2.6 MB/s) its file grows to
 # 512 MB so a 130 s run does not wrap; 64 MB holds ~8 jobs/frame runs.
 param([string]$Dir = 'C:\agx-etw', [ValidateSet('0x1', '0x3')][string]$Keywords = '0x1')
 $ErrorActionPreference = 'Stop'
-$UmdMaxMb = if ($Keywords -eq '0x3') { 256 } else { 16 }
+$UmdMaxMb = if ($Keywords -eq '0x3') { 512 } else { 16 }
 $KmdMaxMb = if ($Keywords -eq '0x3') { 512 } else { 64 }
 $Sessions = @(
   @{ Name = 'agxkmd'; Guid = '{16ed8006-3c68-5e2f-b2d9-d87295371a1b}'; MaxMb = $KmdMaxMb; Keyword = '0x1' },
