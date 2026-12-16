@@ -1,0 +1,29 @@
+#!/bin/bash
+# tracetools-cases.sh (2026-12-16, architect trace rule 3 + the gshut watcher rule): bench-tool cases, adversarial, real code.
+#  tracejudge.py: standing clean PASS; standing var set HOLD; standing big file HOLD; postroll own-trace var PASS; postroll base-restage
+#  var (EXP<N>b-Trace) HOLD; postroll big HOLD; unreadable line HOLD; unknown mode HOLD.
+#  gshut-v3.sh watcher block (extracted): a real watcher tree (parent, child loop, tail) stopped by exact PIDs, nothing left, a foreign
+#  process survives; no watch.pid -> GSHUT_WATCH_NONE.
+# Prints TRACETOOLS_CASES PASS n/n or FAIL.
+set -u; S=$(cd "$(dirname "$0")" && pwd); n=0; p=0
+tj(){ local want=$1 line=$2 mode=$3 o; n=$((n+1)); o=$(python3 -I "$S/tracejudge.py" "$line" "$mode" 2>&1 | tail -1); case "$o" in "$want"*) p=$((p+1));; *) echo "FAIL tracejudge [$mode] want $want got $o";; esac; }
+OKL='appl0002=[OK/CM_PROB_NONE] drv=[30.0.3067.0]'; PRL='appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]'
+tj TRACEGATE_PASS "TRACEGATE env=[] $OKL big=[] files=0" standing
+tj TRACEGATE_HOLD "TRACEGATE env=[C:\\ProgramData\\EXP3162b-Trace\\umd.log] $OKL big=[] files=1" standing
+tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[EXP3160b-Trace:10500] files=1" standing
+tj TRACEGATE_PASS "TRACEGATE env=[C:\\ProgramData\\EXP3176-Trace\\umd.log] $PRL big=[] files=1" postroll
+tj TRACEGATE_HOLD "TRACEGATE env=[C:\\ProgramData\\EXP3176b-Trace\\umd.log] $PRL big=[] files=1" postroll
+tj TRACEGATE_HOLD "TRACEGATE env=[] $PRL big=[EXP3176-Trace:1200] files=1" postroll
+tj TRACEGATE_HOLD "garbage" standing
+tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[] files=0" other
+# gshut-v3 watcher block
+T=$(mktemp -d /tmp/gs3c.XXXXXX); D=$T/EXPX; mkdir -p "$D/evidence"; printf '#!/bin/bash\n( while :; do sleep 1; done ) & tail -f /dev/null & while :; do sleep 1; done\n' > "$T/wifi-watch.sh"
+bash "$T/wifi-watch.sh" "$D" & echo $! > "$D/evidence/watch.pid"; sleep 1; sleep 300 & F=$!
+awk '/^# v3: the boot/{f=1} f{print}' "$S/gshut-v3.sh" > "$T/blk.sh"
+o=$( say(){ echo "$*"; }; . "$T/blk.sh" ); n=$((n+1))
+left=$(ps -axo pid=,args= | awk -v d="$D" 'index($0,"wifi-watch.sh " d)' | wc -l | tr -d ' ')
+case "$o" in "GSHUT_WATCH_STOPPED n="*) [ "$left" = 0 ] && kill -0 $F 2>/dev/null && p=$((p+1)) || echo "FAIL gshut left=$left foreign_alive=$(kill -0 $F 2>/dev/null && echo y)";; *) echo "FAIL gshut [$o]";; esac
+kill $F 2>/dev/null; wait $F 2>/dev/null
+D2=$T/EXPY; mkdir -p "$D2/evidence"; o=$( D=$D2; say(){ echo "$*"; }; . "$T/blk.sh" ); n=$((n+1)); case "$o" in "GSHUT_WATCH_NONE"*) p=$((p+1));; *) echo "FAIL gshut none [$o]";; esac
+rm -rf "${T:?}"
+[ "$p" = "$n" ] && { echo "TRACETOOLS_CASES PASS $p/$n"; exit 0; }; echo "TRACETOOLS_CASES FAIL $p/$n"; exit 1
