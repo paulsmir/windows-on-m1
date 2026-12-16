@@ -27,6 +27,12 @@ tj TRACEGATE_HOLD "TRACEGATE env=[C:\\ProgramData\\EXP3174-Trace\\umd.log] $PRL 
 tj "TRACEGATE_PASS mode=postroll env=[] files=1 pending_delete=" "TRACEGATE env=[] $PRL big=[EXP3174-Trace:1200] files=1 pend=[EXP3174-Trace] cfree=9000" postroll
 tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[EXP3174-Trace:6379] files=1 pend=[] cfree=22770" standing
 tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[] files=0" other
+# nextkit3 trace-archive fix check (architect 2026-12-16 after EXP3175): a kit whose guest/trace-archive.ps1 has the old $null MoveFileEx is
+# refused, the fixed one passes (the block extracted from nextkit3.sh, real code)
+TA=$(mktemp -d /tmp/tafix.XXXXXX); mkdir -p "$TA/KIT-X/guest"; awk '/^for ta in/{f=1} f{print} f&&/TRACEARCH_FIX_OK/{exit}' "$S/nextkit3.sh" > "$TA/blk.sh"
+printf '[K.M]::MoveFileEx($f,[NullString]::Value,4)\n' > "$TA/KIT-X/guest/trace-archive.ps1"; o=$(K=$TA/KIT-X KIT=KIT-X bash "$TA/blk.sh" 2>&1 | tail -1); n=$((n+1)); case "$o" in "TRACEARCH_FIX_OK KIT-X") p=$((p+1));; *) echo "FAIL tafix fixed [$o]";; esac
+printf '[K.M]::MoveFileEx($f,$null,4)\n' > "$TA/KIT-X/guest/trace-archive.ps1"; o=$(K=$TA/KIT-X KIT=KIT-X bash "$TA/blk.sh" 2>&1 | tail -1); n=$((n+1)); case "$o" in "NEXTKIT_REFUSED "*) p=$((p+1));; *) echo "FAIL tafix old [$o]";; esac
+rm -rf "${TA:?}"
 # gshut-v3 watcher block
 T=$(mktemp -d /tmp/gs3c.XXXXXX); D=$T/EXPX; mkdir -p "$D/evidence"; printf '#!/bin/bash\n( while :; do sleep 1; done ) & tail -f /dev/null & while :; do sleep 1; done\n' > "$T/wifi-watch.sh"
 bash "$T/wifi-watch.sh" "$D" & echo $! > "$D/evidence/watch.pid"; sleep 1; sleep 300 & F=$!

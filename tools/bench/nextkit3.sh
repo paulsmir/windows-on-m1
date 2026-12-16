@@ -11,6 +11,10 @@ S=$(cd "$(dirname "$0")" && pwd); E7=/Volumes/pwdev/public_windows/.local/experi
 K=$E7/$KIT; P=$E7/$PKG; cd $S || exit 1
 KS=$(shasum -a 256 $K/SHA256SUMS | cut -c1-64); PS=$(shasum -a 256 $P/SHA256SUMS | cut -c1-64)
 echo "SEAL kit $KS bad=$(cd $K && shasum -a 256 -c SHA256SUMS 2>/dev/null | grep -v -c ': OK$') pyc=$(find $K -name '*.pyc' | wc -l | tr -d ' ') pkg $PS bad=$(cd $P && shasum -a 256 -c SHA256SUMS 2>/dev/null | grep -v -c ': OK$')"
+# architect 2026-12-16 (after EXP3175): every kit copy of guest/trace-archive.ps1 carries the MoveFileEx NULL-target fix ([NullString]::Value;
+# PowerShell turns $null into "" -> error 3, EXP3174 / EXP3175); a kit without the fix, or with the old $null call, is refused.
+for ta in $(find "$K" -name 'trace-archive.ps1' -path '*/guest/*'); do grep -q -F 'MoveFileEx($f,[NullString]::Value,4)' "$ta" && ! grep -q -F 'MoveFileEx($f,$null' "$ta" \
+  || { echo "NEXTKIT_REFUSED $ta lacks the MoveFileEx [NullString]::Value fix"; exit 2; }; done; echo "TRACEARCH_FIX_OK $KIT"
 python3 genchain.py --n $N --prev-n $PN --prev-dir $PD --kit $KIT --kit-sum $KS --pkg $PKG --pkg-sum $PS --boot $BOOT --template ${TEMPLATE:-chain-template-v7.sh} --desc "$LABEL; post-rollback guest, pre-kit net gate" || exit 2
 python3 netgate_insert.py chain$N.sh $N "$NG" || exit 2; python3 -I trace_insert.py chain$N.sh $N "${TRACE_MODE:?TRACE_MODE standing|postroll}" || exit 2; python3 hsw_insert2.py chain$N.sh $N ${HSW_V:-11} || exit 2; if [ -n "${KIT_ENV:-}" ]; then python3 -I - chain$N.sh "$BOOT" "$KIT_ENV" <<'PY2' || exit 2
 import sys; p, boot, env = sys.argv[1:4]; t = open(p).read(); o = f'CAND_DIR=$P bash $K/{boot} '
