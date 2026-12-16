@@ -1,7 +1,7 @@
 #!/bin/bash
 # tracetools-cases.sh (2026-12-16, architect trace rule 3 + the gshut watcher rule): bench-tool cases, adversarial, real code.
 #  tracejudge.py: standing clean PASS; standing var set HOLD; standing big file HOLD; postroll own-trace var PASS; postroll base-restage
-#  var (EXP<N>b-Trace) HOLD; postroll big HOLD; unreadable line HOLD; unknown mode HOLD.
+#  var (EXP<N>b-Trace) HOLD; postroll big HOLD; unreadable line HOLD; unknown mode HOLD; pending_delete cases (below).
 #  gshut-v3.sh watcher block (extracted): a real watcher tree (parent, child loop, tail) stopped by exact PIDs, nothing left, a foreign
 #  process survives; no watch.pid -> GSHUT_WATCH_NONE.
 # Prints TRACETOOLS_CASES PASS n/n or FAIL.
@@ -15,6 +15,17 @@ tj TRACEGATE_PASS "TRACEGATE env=[C:\\ProgramData\\EXP3176-Trace\\umd.log] $PRL 
 tj TRACEGATE_HOLD "TRACEGATE env=[C:\\ProgramData\\EXP3176b-Trace\\umd.log] $PRL big=[] files=1" postroll
 tj TRACEGATE_HOLD "TRACEGATE env=[] $PRL big=[EXP3176-Trace:1200] files=1" postroll
 tj TRACEGATE_HOLD "garbage" standing
+# pending_delete refinement (architect 2026-12-16): scheduled+var set HOLD; scheduled+C: low HOLD; scheduled PASS; not scheduled HOLD;
+# a second big file not scheduled HOLD; postroll scheduled with own-trace var still HOLD (the variable must be empty).
+P='pend=[EXP3174-Trace,EXP3179-Trace]'
+tj TRACEGATE_HOLD "TRACEGATE env=[C:\\ProgramData\\EXP3180-Trace\\umd.log] $OKL big=[EXP3174-Trace:6379] files=1 $P cfree=22770" standing
+tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[EXP3174-Trace:6379] files=1 $P cfree=5000" standing
+tj "TRACEGATE_PASS mode=standing env=[] files=1 pending_delete=[EXP3174-Trace:6379] cfree=22770" "TRACEGATE env=[] $OKL big=[EXP3174-Trace:6379] files=1 $P cfree=22770" standing
+tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[EXP3174-Trace:6379] files=1 pend=[EXP3179-Trace] cfree=22770" standing
+tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[EXP3174-Trace:6379,EXP3175-Trace:1500] files=2 $P cfree=22770" standing
+tj TRACEGATE_HOLD "TRACEGATE env=[C:\\ProgramData\\EXP3174-Trace\\umd.log] $PRL big=[EXP3174-Trace:6379] files=1 $P cfree=22770" postroll
+tj "TRACEGATE_PASS mode=postroll env=[] files=1 pending_delete=" "TRACEGATE env=[] $PRL big=[EXP3174-Trace:1200] files=1 pend=[EXP3174-Trace] cfree=9000" postroll
+tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[EXP3174-Trace:6379] files=1 pend=[] cfree=22770" standing
 tj TRACEGATE_HOLD "TRACEGATE env=[] $OKL big=[] files=0" other
 # gshut-v3 watcher block
 T=$(mktemp -d /tmp/gs3c.XXXXXX); D=$T/EXPX; mkdir -p "$D/evidence"; printf '#!/bin/bash\n( while :; do sleep 1; done ) & tail -f /dev/null & while :; do sleep 1; done\n' > "$T/wifi-watch.sh"
