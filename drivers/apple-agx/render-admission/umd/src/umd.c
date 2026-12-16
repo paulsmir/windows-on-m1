@@ -15,6 +15,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #pragma warning(pop)
 
 #include "direct_flip_contract.h"
+#include "umd_cxx_throw_info.h"
 #include "umd_internal.h"
 
 #if defined(APPLE_AGX_UMD_NATIVE_FRONTEND)
@@ -456,9 +457,11 @@ static void AdmissionUmdCxxSiteFlush(void) {
 
 /* Up to 47 characters of a FailureInfo string (narrow, or wide narrowed to
  * its low byte) as one row {tid, which, 12 words}: 1 pszFile, 2 pszFunction,
- * 3 pszCode, 4 pszMessage. Caller is inside __try. */
-static void AdmissionUmdCxxString(UINT Tid, UINT Which, const void *Text,
-                                  BOOL Wide) {
+ * 3 pszCode, 4 pszMessage. Caller is inside __try; never inlined, so a
+ * fault on a bad string is raised in a callee, which clang-cl's __try covers. */
+static __declspec(noinline) void AdmissionUmdCxxString(UINT Tid, UINT Which,
+                                                       const void *Text,
+                                                       BOOL Wide) {
   UINT values[14] = {0};
   values[0] = Tid;
   values[1] = Which;
@@ -477,6 +480,54 @@ static BOOLEAN AdmissionUmdThrowMachinery(const UINT *Name) {
          lower == 0x74726375u /* ucrt */ || lower == 0x6c64746eu /* ntdl */;
 }
 
+/* Every load from the thrown object and the throw information happens here,
+ * in a function that is never inlined and is only called inside the
+ * caller's __try. clang-cl (the x86 and x64 UMD builds) without async
+ * exceptions only covers faults raised by callees of a __try body, not a
+ * faulting load in the same function (PORTAL2-DIAG-2026-12-16). A rethrow
+ * (throw information NULL), a short record, or on 64-bit a missing image
+ * base records no type name and no object words. */
+static __declspec(noinline) void AdmissionUmdCxxThrowWalk(
+    const EXCEPTION_RECORD *Record, UINT *Thrown, UINT *More,
+    const void **Strings) {
+  uintptr_t info, base;
+  const char *name;
+  const BYTE *object;
+#if defined(_WIN64)
+  const int imageRelative = 1;
+  const uint32_t nameOffset = ADMISSION_UMD_CXX_NAME_OFFSET_64;
+#else
+  const int imageRelative = 0;
+  const uint32_t nameOffset = ADMISSION_UMD_CXX_NAME_OFFSET_32;
+#endif
+  if (!AdmissionUmdCxxThrowWalkable(
+          Record->ExceptionCode, Record->NumberParameters,
+          Record->ExceptionInformation[0], Record->ExceptionInformation[2],
+          Record->ExceptionInformation[3], imageRelative, &info, &base))
+    return;
+  name = AdmissionUmdCxxThrowTypeName(info, base, nameOffset);
+  for (UINT i = 0u; name != NULL && i < 8u && name[i] != 0; ++i)
+    Thrown[1u + i / 4u] |= (UINT)(BYTE)name[i] << (8u * (i % 4u));
+  object = (const BYTE *)Record->ExceptionInformation[1];
+  for (UINT i = 0u; object != NULL && i < 8u; ++i)
+    Thrown[3u + i] = ((const UINT *)object)[i];
+  for (UINT i = 0u; object != NULL && i < 16u; ++i)
+    More[i] = ((const UINT *)object)[8u + i];
+#if defined(_WIN64)
+  /* wil::ResultException FailureInfo (64-bit): pszMessage at object +48,
+   * pszCode +64, pszFunction +72, pszFile +80 (EXP2359 decode: threadId
+   * at word 14 matched every row). */
+  if (object != NULL && Thrown[1] == 0x75736552u /* "Resu" */) {
+    Strings[0] = *(const void *const *)(object + 80);
+    Strings[1] = *(const void *const *)(object + 72);
+    Strings[2] = *(const void *const *)(object + 64);
+    Strings[3] = *(const void *const *)(object + 48);
+  }
+#else
+  UNREFERENCED_PARAMETER(Strings);
+#endif
+}
+
 static void AdmissionUmdCxxThrowReceipt(EXCEPTION_POINTERS *Info) {
   const EXCEPTION_RECORD *record = Info->ExceptionRecord;
   const ULONG_PTR *stack;
@@ -490,37 +541,7 @@ static void AdmissionUmdCxxThrowReceipt(EXCEPTION_POINTERS *Info) {
   BOOL keep;
   thrown[0] = frames[0] = GetCurrentThreadId();
   __try {
-    const BYTE *object = (const BYTE *)record->ExceptionInformation[1];
-    const BYTE *info = (const BYTE *)record->ExceptionInformation[2];
-#if defined(_WIN64)
-    const BYTE *base = record->NumberParameters >= 4
-        ? (const BYTE *)record->ExceptionInformation[3] : NULL;
-    const BYTE *types = base + *(const int *)(info + 12);
-    const BYTE *type = base + *(const int *)(types + 4);
-    const char *name = (const char *)(base + *(const int *)(type + 4) + 16);
-#else
-    const BYTE *types = *(const BYTE *const *)(info + 12);
-    const BYTE *type = *(const BYTE *const *)(types + 4);
-    const char *name = *(const char *const *)(type + 4) + 8;
-#endif
-    if (name[0] == '.' && name[1] == '?' && name[2] == 'A') name += 4;
-    for (UINT i = 0u; i < 8u && name[i] != 0; ++i)
-      thrown[1u + i / 4u] |= (UINT)(BYTE)name[i] << (8u * (i % 4u));
-    for (UINT i = 0u; object != NULL && i < 8u; ++i)
-      thrown[3u + i] = ((const UINT *)object)[i];
-    for (UINT i = 0u; object != NULL && i < 16u; ++i)
-      more[i] = ((const UINT *)object)[8u + i];
-#if defined(_WIN64)
-    /* wil::ResultException FailureInfo (64-bit): pszMessage at object +48,
-     * pszCode +64, pszFunction +72, pszFile +80 (EXP2359 decode: threadId
-     * at word 14 matched every row). */
-    if (object != NULL && thrown[1] == 0x75736552u /* "Resu" */) {
-      strings[0] = *(const void *const *)(object + 80);
-      strings[1] = *(const void *const *)(object + 72);
-      strings[2] = *(const void *const *)(object + 64);
-      strings[3] = *(const void *const *)(object + 48);
-    }
-#endif
+    AdmissionUmdCxxThrowWalk(record, thrown, more, strings);
   } __except (EXCEPTION_EXECUTE_HANDLER) {
   }
 #if defined(_M_ARM64)
