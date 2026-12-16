@@ -104952,3 +104952,65 @@ EXP3185 HARDWARE ACTUAL 2026-12-16T15:55Z (K2, KIT-K2-4467a4bea 6b243785, chain3
 - K2 block: KIT_STOP 15:52:32Z at the knob-parity pre-check, before any arm (no GM run, no ETW session, no gate): knob parity: A / B scripts differ beyond SHADER_REPLACE with an EMPTY env difference. Cause (kit defect, mine): besides the env-line comparison the check required the whole A / B scripts to differ in exactly 2 lines, but the real gm_render writes the tag (chk-off / chk-on) into the comment and run lines (3 differing hunks); the k2-dry stub render had no tag line, so the selftest did not catch it. Reproduced offline with the real gm_render (diff: comment line, SHADER_REPLACE line, run line).
 - END: K1_BOOT_END FAIL (steps / diag / clean end missing after the stop); TRACE_ARCHIVE OK full 3657817 bytes sha256 4238b41b877932029fec679c69cf35e8488b8de63a1fea83ba622e9bda3d0d1f, TRACEARCH_PENDING ok; rollback staged 30.0.3074.0 (bound at the next boot), guard ACCEPT; K1_RESTORE PASS Wom1JobDiagnostics ABSENT; GATE_BOOT_3185_DONE rc=9; CHAIN3185_END rc=9 15:53:40Z; diskwatch 0 breaches.
 - Verdict: INCONCLUSIVE (instrument defect before the first arm; no K2 data). Fix: parity on the env lines only (identical except exactly one SHADER_REPLACE line in each script, values different); k2-dry.sh now uses the REAL gm_render from kitlib.sh (parity mode appends one word to B). Rerun under a new ID on the architect's word.
+
+EXP3187 NOTE 2026-12-16T16:12Z (K2 rerun prep; architect: EXP3187 next, then EXP3186, then EXP3181-3184; stub-only pre-checks listed and run against the real components): knob parity fixed (env lines only) and k2-dry.sh uses the real gm_render (k2-dry-all 19/19). New selftest/k2-real-prechecks.sh runs every stub-only pre-check once against the real component (R1-R11, table in the BEFORE): PASS 16/16. Its R8 (the pinned agx_trav_gate.py on the real EXP3113 k48gate-aF.bin + kgaF UMD log) first FAILED with ModuleNotFoundError agx_k48_gate: the gate tool imports a sibling module the kit did not carry; agx_k48_gate.py pinned from KIT-TRAVMUT-c9dad8363 (564978b8), then TRAV_GATE_VERDICT PASS_FLOAT_OPSCALE (records 39786, leaves 2095) as EXP3113. EXP3185 would have stopped at the same point after the parity fix. Kit resealed 408784dcb96c5bbbeba0360f335944929424e8eede842de292d7f587ced5f16f. Also: KIT-P1-3077 full selftest SELFTEST_PASS on the patched trace-archive (for EXP3186).
+
+EXP3187 HARDWARE BEFORE 2026-12-16T16:12Z (K2 rerun of EXP3185, KIT-K2-4467a4bea 408784dc; chain3187 b62d2d99c93cf08ff0f3bc5eaff91a161cedb51a282115a86193a35c2e559846, bef3187body 731ff969ca7ac046d2aeec85bc879263c8b35f155a0942b886bee3a1151c4875, arm3187 e91e1ab5091b34d88d8082521ca392442b15bb07c43ce7aeb9277978bfe4fbe0; from the post-rollback EXP3185-k1 guest, trace gate postroll; SIGUPD skipped: real update 13:59:18Z, under 6 h; times in the arm NOTE):
+KIT-K2-4467a4bea BEFORE (2026-12-16; architect queue: K2 first after EXP3175 as EXP3185, option (a); spec K2-SPEC-2026-12-16.md sha256
+3bd102dd...; line 1 confirmations 2026-12-16): EXP3187 (rerun of EXP3185, INCONCLUSIVE at the knob-parity pre-check, kit defect fixed): ONE diagnostic boot, arms G / A / B / A2, nothing promoted, END = rollback to STANDING 3074.
+- Package: AGX-S78-4467a4bea-signed 30.0.3078.0 (gpu/k2-transplant 4467a4bea867c1492ab262dde2771c00c6f756b7 = gpu/trace-provider d55a0b665
+  (3076 E4 tracing, join, calibration rotation, Apple exclusion) + transplant port c9dad8363; built with AppleAgxDiagShaderReplace=true);
+  SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7 (8/8), kmd-build-receipt.json f8a83a7b; agx_diag_absent --expect
+  k48-replace --expect replace-pos DIAG_CHECK PASS (both present, every other class absent). Staged over STANDING 30.0.3074.0 (BASE-3074-bench,
+  sheet bf151ac7) with the STANDING device values only.
+- Single variable inside the boot: the per-process APPLE_AGX_D3D12_SHADER_REPLACE word (A / A2 off form 0000000000000000:<k48>\absent-off.agxr,
+  B 97ae4b027aa43c6c:<k48>\trav-m183.agxr); A and B scripts differ only in that line (knob parity, checked before the arms).
+- HYPOTHESIS (labelled): K128 #1's +0.62 ms/frame (ours 7aa43c6c vs Apple 004bf156 = m183, EXP3180 against EXP3161) splits into a code share
+  and a non-code (stack) share; arm B (Apple's m183 binary transplanted onto our stack) against arm A (our compile) measures both directly.
+- WHY THIS HYPOTHESIS: (1) EXP3113 measured G = 0.319 ms/frame (m183 on our stack vs our compile) with the old QPC-window timing on the
+  3042-era stack; (2) EXP3180 times every dispatch exactly (E4 JOIN_OK 475,195 / 475,195) and its per-dispatch table shows #1 at +0.620 ms
+  against Apple, about 0.30 ms unexplained by G; (3) K128 statistics excluded occupancy, spills, launch overhead and indirect-argument
+  flushes; what remains is code vs stack, and arm B is the direct discriminator.
+- WINDOWS CONTRACT: unchanged from EXP3180 (3076): D3D12 ExecuteIndirect (MaxCount 1) and Dispatch; TraceLogging AppleAgx.Kmd / AppleAgx.Umd,
+  keywords 0x3 on A, B, A2; logman sessions from the elevated SSH login; the replace knob is per-process.
+- AGX/ASAHI CONTRACT: B swaps only the compiled USC code of compute pipeline 7aa43c6c (FNV 97ae4b027aa43c6c) for Apple's m183 code
+  (EXP3113 transplant hook agx_win32_shader_replace.h, port c9dad8363); bindings, uniforms, threadgroup memory and grid stay ours; split is
+  the same in A and B (one job per dispatch, firmware block stamps).
+- TRANSLATION: arm G (gate, GM PERF, no ETW, no split): SHADER_REPLACE on + K48_GATE=603:<k48> + GATE_PROFILE=trav + LAUNCH_DUMP=7aa43c6c;
+  k48gate.bin -> agx_trav_gate.py (KIT-TRAVMUT copy a3cc434d, sign rule 94357b84a) --dump <G umd.log> --launch-pos 2 -> TRAV_GATE_VERDICT
+  PASS_FLOAT_OPSCALE (PASS_SORTED / PASS_EXACT also pass); G's loader receipt = m183's 00001ce0 a37fc72b. Arms A, B, A2 as EXP3180 run C
+  (GM PERF -Timeout 140, SPLIT_TAGS=all, ETW 0x3, collector stop / fetch / clean, builder leg v2 -Run A|B|A2 -Exp EXP<N>) -> --join-check
+  JOIN_OK -> --dispatches -> --group-table --groups C0=128,C2=38,C4=1,C6=6 --window 14 84 (no --calibrate).
+- Registered readout (k2_read.py): T(arm) = sum of own_ms over the group-table rows with shader_hash 000000007aa43c6c (by hash; EXP3180: 5
+  rows, sum 2.0249); T_A = mean(T(A), T(A2)); drift = |T(A) - T(A2)|; Apple 004bf156 d1_own_ms 1.4195 ms (CI 1.3143-1.5216). CODE if
+  T_B <= 1.5216 + drift; STACK if T_A - T_B <= drift; otherwise SPLIT with code = T_A - T_B and stack = T_B - 1.4195. Report-only: every
+  other shader's own sum B vs A within drift (sanity).
+- INSTRUMENT_FAIL (stop the readout, keep the boot's other evidence): gate not PASS_FLOAT_OPSCALE or higher, or G's loader receipt not m183's;
+  JOIN not OK in A, B or A2; knob parity broken; B's successful replace receipts not exactly 00001ce0 a37fc72b, or any replace receipt in A /
+  A2; a setup receipt without the knobs (0x38) or with a POS knob (64); a group table missing or not exit 0; no dump for an arm.
+- Hard stops (KIT_STOP, rollback to STANDING): device removed, GPU fault / reset, TDR or a bugcheck in any arm (gmguard); blob hash local or
+  guest; the off arms' absent file present; C: free below 5120 MB before each timed arm; an agx ETW session before the first arm; wpr
+  recording; tool / leg / dumper pins; every KIT-ONE / K1 boot gate (hashes, guard, validity with Wom1JobDiagnostics ABSENT, GP1c, suite).
+- WHAT IS STILL UNKNOWN: (1) whether the transplant runs on the 3076-era stack as on 3042 / 3045 (the gate arm is the proof); (2) the
+  interaction of split=all with the gate's own submissions (unowned compute jobs, arm G only, no ETW there); (3) Apple's d1_own_ms comes
+  from macOS under its own split mode (DSPLIT exploratory, 2,630 frames), the best Apple number available; (4) #2 (m185) is not covered.
+- Offline evidence: k2-dry-all 19/19 (every INSTRUMENT_FAIL input and every hard stop, one per mode), k2-read-cases 9/9 on the real EXP3180
+  table; real paths (collector on the guest, builder leg v2 -Run A2) checked before the arm.
+- STUB-ONLY PRE-CHECKS AND THEIR REAL RUNS (architect 2026-12-16 after EXP3185: the dry run reaches these only through stubs; each was run once
+  against the real component, selftest/k2-real-prechecks.sh K2_REAL_PRECHECKS PASS 16/16 before the arm): R1 builder dumper hash (real
+  bsh); R2 wpr -status (real guest); R3 k48 dir create / clear (real guest); R4 blob copy + guest Get-FileHash f8c9793d (real CP + G); R5
+  Test-Path absent-off False (real guest); R6 logman -ets agx sessions 0 (real guest); R7 cfree_mb (real guest); R8 the pinned
+  agx_trav_gate.py on the REAL EXP3113 k48gate-aF.bin + kgaF UMD log -> PASS_FLOAT_OPSCALE (this caught a missing sibling module
+  agx_k48_gate.py, now pinned from KIT-TRAVMUT 564978b8); R9 k2arm on REAL EXP3113 UMD logs (aF on -> 00001ce0 a37fc72b, off1 -> 0 replace
+  lines with setup 0x38, kgaF loader fingerprint); R10 the pinned frame-budget tool on the REAL EXP3180 dumpC (--join-check JOIN_OK,
+  --dispatches join=submit, --group-table without --calibrate -> 5 rows of 7aa43c6c, k2_read on that table); R11 umdclean / gmguard ran as
+  the real kitlib functions in EXP3180. Already real before: knob parity (the real gm_render in k2-dry since EXP3185), ETW collector
+  (k1-etw-real), builder leg v2 -Run A2 (k1-leg-real), control path (k1-ctl-check), k2_read.py (always real). Hardware-only (no offline
+  equivalent): the GM runs with the replace knobs and the live gate on 3078.
+- Recovery: k1-end rollback to STANDING 3074 (guard ACCEPT; the diagnostic package removed; Wom1JobDiagnostics restored ABSENT); guest hang:
+  kill the experiment's run_uefi by exact PID and recover per the bench rules. Evidence: .local/experiments/EXP<N>-k1/evidence/gate/.
+
+BENCH ADDENDUM (EXP3187):
+- Kit KIT-K2-4467a4bea SHA256SUMS 408784dcb96c5bbbeba0360f335944929424e8eede842de292d7f587ced5f16f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S78-4467a4bea-signed/package, SHA256SUMS 2ffff5aeed398156854ef91a05684cb2d272f24a2fab113a056f2907724af7c7. Run: CAND_DIR=<experiments>/AGX-S78-4467a4bea-signed/package k1-boot.sh 3187 3185 EXP3185-k1 (chain3187, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3185-k1 guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
