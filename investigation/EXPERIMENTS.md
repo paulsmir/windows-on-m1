@@ -104265,3 +104265,64 @@ EXP3174 NOTE 2026-12-16T09:51Z (bench tooling before the 3074 run; architect tra
 - Watcher rule: gshut-v3.sh = gshut-v2 + stops the boot wifi-watch.sh tree from evidence/watch.pid by exact PIDs (list taken before the kills; only wifi-watch / tail / sleep of that dir).
 - Bridge start: std-bridge.sh refuses a cwd under KIT-* and runs std-l1prod.sh 92e3ba4d from HOME (EXP3177 KIT_CWD).
 - Tests: KIT-ONE-v1.2 full selftest SELFTEST_PASS incl. selftest/trace_cases.sh TRACE_CASES_OK 11 (3 code mutations caught), resealed 314ba10d83d9a971fdd163e3f7151b177e6654154dd05611b86529a90411b4d7; KIT-K1-v0 same code, trace_cases 11/11, k1 gp1c 10/10, k1-dry ok, ctl-check PASS, resealed e903821a15b7f8bec565ecbace2afa5908ff722a820c69e2559966f9db1f6459; bench tools tracetools-cases.sh TRACETOOLS_CASES PASS 10/10 (tracejudge 8 cases, gshut-v3 watcher stop with a foreign process surviving, no watch.pid).
+
+EXP3174 NOTE 2026-12-16T10:18Z (one-time guest trace cleanup before the STD3074 boot; architect C with the host-copy refinement; evidence .local/experiments/EXP3174-trace-sweep/{MANIFEST.tsv,list.txt,hostidx.tsv,<name>/}):
+- Machine-wide APPLE_AGX_UMD_TRACE_FILE cleared at 10:05:11Z (old value C:\ProgramData\EXP3179b-Trace md.log, set by the EXP3179 rollback restage of the K1 kit before the trace rules).
+- trace-sweep.sh over C:\ProgramData\EXP*-Trace md.log: 136 files (16429 MB; 3 over 1 GiB: EXP3030 / EXP3037 / EXP3042). Host-copy match by sha256 against COMPRESSED_LOGS_MANIFEST.tsv and every same-size host *-umd.log (3584 index entries): 0 matches (these are DWM traces, never fetched). Every file: guest sha256 of the length at open, size, mtime, first / last 16 MiB slices (gzip, raw sha round trip); 135 closed files deleted; EXP2955p-Trace first refused by the name pattern and redone after the pattern allowed a letter suffix (slices kept, deleted).
+- EXP3179-Trace (7183562 bytes, open by DWM from the K1 candidate boot): slices kept; delete-at-next-boot returned error 3, so the file stays (under 1 GiB; to be deleted after the next boot).
+- After: trace gate TRACEGATE_PASS mode=postroll env=[] files=1; guest C: free 29202 MB. Host evidence 253 MB.
+
+EXP3174 HARDWARE BEFORE 2026-12-16T10:18Z (STD3074 standing proof boot, KIT-STD3074-45213c0be 5d572c3a3cb5028eaaca3c714fd26ec95f1708818eabdaef0e7b8e617f70014f; chain3174 99d832b26c76579f637ec47fa2bf0233c5ee5762221c27927c6893c8e48cf735 from the post-rollback EXP3179-k1 guest; times in the arm NOTE):
+(that kit's SHA256SUMS sha256 bf9b5b2b3ccbed6b0c8e175701cf9014dcfabe50b31185a4aeef9c66e01b5740) with ONE line changed, the version case
+base 30.0.3067.0 / cand 30.0.3074.0; architect order 2026-12-16): STANDING PROOF BOOT of 30.0.3074.0, ONE boot.
+Candidate 30.0.3074.0 = AGX-S74-45213c0be-signed (45213c0bed2a03896c36f78a1bc6cb2f7d294e77; SHA256SUMS sha256
+0cdc9a636b4e888f53ac1508c665906bbc51d7c894a3ba41e309c7bd4e709512, 8 entries, shasum -c bad=0, kmd-build-receipt.json f5a519e3 beside it;
+DriverVer 30.0.3074.0; agx_diag_absent PASS) staged over STANDING 30.0.3067.0 (BASE-3067-bench, sheet e9922372...,
+source c7cac03a655212b7e3c0ffd17337e013c2a01d2f) on the standing pair (m1n1 23e826a5 + Mu 170a91b4). CS NOT_RUN.
+ATOMIC CONTRACT: none -- one package swap (3067 -> 3074). 3074 over 3067 changes exactly the UMD rethrow guard
+(render-admission/umd/include/umd_cxx_throw_info.h, render-admission/umd/src/umd.c), tests/test_umd_cxx_throw_info.py and CHANGES.csv;
+no KMD file; ONE-LAUNCH and LAYER-LICM files identical to 3067.
+HYPOTHESIS (H-STD3074, labelled): 3074 passes every standing gate in a standing boot and its cold first launch (p1) meets the same
+launch rule 3067 met (EXP3152: span 9986.3, ratio 1.10178); the UMD rethrow guard is class C (no change on the measured paths).
+WHY THIS HYPOTHESIS:
+1. 3074 = STANDING 3067 + a guard on the UMD C++ rethrow path only (Portal 2 APPCRASH in AppleAgxRenderAdmissionUmd32.dll, owner report).
+2. EXP3152 (3067, same steps): every gate PASS, FULL 9263 / 9246, launch PASS with margin.
+3. No KMD file and no compiler file changes; receipts and gates are as 3067 (RCPT_LICM cand, OLAUNCH on, ARW absent).
+LAUNCH RULE (unchanged from KIT-STD3067, architect 2026-12-16; std_launch.py on this boot's run.log, the p1 line only, p2 reported; no
+priors):
+  span: this boot's p1 span <= 10572.0 ms (10322.0 = the mean of the KIT-PR5 3061 p1 spans EXP3141 10389.1 / EXP3144 10254.8, + 250);
+  sum:  this boot's p1 sum / 10474.2 <= 1.17 (10474.2 = the mean of the 3061 p1 sums 10752.2 / 10196.2).
+  Exactly one p1 LAUNCH_POINT line, n > 0; anything else is FAIL. Boundaries inclusive. A run that passes every other gate and fails
+  only this rule is 'STD3074 FAIL LAUNCH_FAIL ...'.
+END RULE: PASS -> KEEP: 3074 stays bound; read back against the candidate sheet (version 30.0.3074.0) + guard ACCEPT on the candidate
+record; a read-back / guard failure turns FAIL. On KEEP: the Portal 2 windowed smoke (REPORTED, NOT JUDGED below), then the candidate
+UMD trace archived (trace_archive, delete-at-next-boot) and the machine-wide APPLE_AGX_UMD_TRACE_FILE cleared (the standing profile has
+no UMD trace; trace_clear=FAIL is noted, not a rollback). Any FAIL -> trace_archive, restage 3067 from BASE-3067-bench (the base
+restage never sets the trace variable): end=RESTAGED_3067; a failed restage -> end=RESTAGE_FAILED (fail-closed). Guest unreachable at
+the end -> FAIL end=NONE. STANDING.json changes only on the architect's word.
+PRE-BOOT GATE / START STOPS / STEPS / TOOL PINS / INHERITED STOPS / BACKGROUND PROCESSES: as KIT-STD3067 (BEFORE-STD3067 text), with the
+candidate pins above (SHA256SUMS pin, TOOLPIN bench-tools/SHA256SUMS 6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521,
+agx_diag_absent with NO --expect, drift2_cand 45213c0be / 30.0.3074.0, base sheet, ledger ACTUAL guard, clean launcher index;
+C: free >= 5120 MB, both wake switches and both promoted words ABSENT; PR5 cand steps with FULL x2: RCPT_LICM role=cand with witness sha256
+8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659, OLAUNCH chk on, LAUNCH_POINT, ARW_RECEIPT_ABSENT).
+REPORTED, NOT JUDGED: FULL f1 / f2 scores (references 9263 / 9246 EXP3152), p2 launch numbers, GM fps_frames; the Portal 2 windowed
+smoke after KEEP (Steam -applaunch 620 -windowed -w 1280 -h 720, 3 min; P2_SMOKE PASS|FAIL with APPCRASH counts naming
+AppleAgxRenderAdmissionUmd32.dll / portal2.exe and Wom1G3PrivateAcquireFailure before / after; owner approved Steam for Portal 2 today).
+REAL-LOG TABLE: END MODE gates + scores on EXP3146-std run.log (every gate line real); launch rule: EXP3146 FAIL (10912.3), EXP3142 PASS
+(10081.5), EXP3141 PASS (10389.1), EXP3143 FAIL (10679.0); base log EXP3141-pr5 in a cand END MODE FAIL; the rest as KIT-STD3067.
+THREE-TRAP SWEEP: as KIT-STD3067 (steps print every word promo-end.sh requires; cat / sed fixture copies; TOOLPIN + foreign names).
+SELFTEST (selftest/run-selftest.sh): as KIT-STD3067 with the 3074 source pins (4 files over 3067, UMD only), the one-line steps
+difference against the sealed PR5 copy, kitlib = PR5 + the appended trace / Portal 2 blocks, std_launch.py constants and no priors,
+promo_cases.sh, trace and Portal 2 cases.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed read-back or restage; perf gate FAIL; launch rule FAIL; a FULL run
+not VALID or without a Score line; keep read-back / guard failure.
+RECOVERY: a FAIL restages 3067 in the kit; RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3067 (BASE-3067-bench),
+3061 (BASE-3061-bench) as the older recovery.
+WHAT IS STILL UNKNOWN: whether the rethrow guard changes anything on the GravityMark / launch paths (expected none, one measurement) and
+whether Portal 2 now starts without the UMD APPCRASH in the windowed mode.
+PROFILE / PACKAGE / Run: standing pair m1n1-idle-l1prod.macho 23e826a5... + Mu MUCPCWIFISMCIRQ01 170a91b4...; AGX-S74-45213c0be-signed.
+Run: CAND_DIR=<experiments>/AGX-S74-45213c0be-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>. Evidence EXP<N>-std.
+BENCH ADDENDUM (EXP3174):
+- Kit KIT-STD3074-45213c0be SHA256SUMS 5d572c3a3cb5028eaaca3c714fd26ec95f1708818eabdaef0e7b8e617f70014f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S74-45213c0be-signed/package, SHA256SUMS 0cdc9a636b4e888f53ac1508c665906bbc51d7c894a3ba41e309c7bd4e709512. Run: CAND_DIR=<experiments>/AGX-S74-45213c0be-signed/package promo-boot.sh 3174 3179 EXP3179-k1 (chain3174, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3179-k1 guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
