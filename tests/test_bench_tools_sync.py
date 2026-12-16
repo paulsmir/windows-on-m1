@@ -27,6 +27,8 @@ class BenchToolsSync(unittest.TestCase):
                 continue
             t = p.read_text(errors="replace")
             self.assertNotRegex(t, r"\b192\.168\.\d+\.\d+\b", p.name)
+            # the guest SSH login is the account name (EXP3174 sync left <name>@<GUEST_ADDR> in trace_insert.py)
+            self.assertNotRegex(t, r"(?<![<A-Za-z0-9_])[A-Za-z0-9_.-]+@<GUEST_ADDR>", p.name)
 
 
 if __name__ == "__main__":

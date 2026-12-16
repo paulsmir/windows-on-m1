@@ -5,7 +5,7 @@ The bench runs its tools from an untracked folder (.local/scratchpad-tools-backu
 tracked copy of each tool listed in MANAGED is the run copy passed through the repository redaction
 (scripts/redact_bench_identifiers.py --filter: host serial and home path) and the bench network map
 (.local/bench-net.conf, untracked: the guest and builder addresses become <GUEST_ADDR> / <BUILDER_ADDR>; the account
-name inside guest Windows paths becomes <GUEST_USER>),
+name inside guest Windows paths and in the guest SSH login becomes <GUEST_USER>),
 so no machine identifier is committed and a drift between the two cannot pass silently.
 
   sync_bench_tools.py --write [--run-dir DIR]   regenerate the tracked copies from the run copies
@@ -54,6 +54,8 @@ def redact(text, pairs):
     # C:/Users/<name> and C:\\Users\\<name> become <GUEST_USER> in the tracked mirror only
     user = Path.home().name
     out = re.sub(r"(?i)(C:[/\\]+Users[/\\]+)" + re.escape(user) + r"(?![A-Za-z0-9_-])", lambda m: m.group(1) + "<GUEST_USER>", out)
+    # the SSH login on the guest is the same account: <name>@<GUEST_ADDR> becomes <GUEST_USER>@<GUEST_ADDR>
+    out = re.sub(r"(?<![A-Za-z0-9_.-])" + re.escape(user) + r"@(?=<GUEST_ADDR>)", "<GUEST_USER>@", out)
     return out
 
 

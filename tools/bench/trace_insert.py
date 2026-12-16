@@ -12,6 +12,6 @@ if 'tracegate.ps1' in t: sys.exit('TRACEINSERT_REFUSED chain already has a trace
 a = 'MB < 5120 (run guest-prune-staging.sh; stage floor 4 GiB, EXP3124)"; exit 3; }\n'
 if t.count(a) != 1: sys.exit(f'TRACEINSERT_REFUSED anchor count {t.count(a)}')
 g = ('[ "$(shasum -a 256 $S/tracegate.ps1 | cut -c1-64)" = fdedb559a8de4d75c3fcd770e7f8714ab9b1a1b85601550286bc78e84ba09f40 ] && [ "$(shasum -a 256 $S/tracejudge.py | cut -c1-64)" = 7f4384f251cdbfd0d39e8c909d2a31bf94b99802e605e3c587b5816fed8b40bf ] || { say "CHAIN' + n + '_HOLD trace gate tool hash"; exit 1; }\n'
-     'perl -e \'alarm 60; exec @ARGV\' $T/airscp $S/tracegate.ps1 pavel@<GUEST_ADDR>:C:/Users/<GUEST_USER>/tracegate.ps1 </dev/null >/dev/null 2>&1; TGL=$(G \'powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\<GUEST_USER>\\tracegate.ps1\' | grep -a \'^TRACEGATE \' | tail -1)\n'
+     'perl -e \'alarm 60; exec @ARGV\' $T/airscp $S/tracegate.ps1 <GUEST_USER>@<GUEST_ADDR>:C:/Users/<GUEST_USER>/tracegate.ps1 </dev/null >/dev/null 2>&1; TGL=$(G \'powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\<GUEST_USER>\\tracegate.ps1\' | grep -a \'^TRACEGATE \' | tail -1)\n'
      'TGJ=$(python3 -I $S/tracejudge.py "$TGL" ' + mode + '); say "$TGL | $TGJ"; echo "$TGJ" | grep -q \'^TRACEGATE_PASS\' || { say "CHAIN' + n + '_HOLD trace gate (rule 3): $TGJ"; exit 3; }\n')
 open(p, 'w').write(t.replace(a, a + g)); print(f'TRACEINSERT_OK {p} mode={mode}')
