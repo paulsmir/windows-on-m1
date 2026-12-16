@@ -100,7 +100,8 @@ agx_win32_lease_acquire(const AGX_WIN32_LEASE_RECLAIM_OPS *ops, int enabled, uns
 }
 
 /* Receipt words {retired before an ACQUIRE, refusals, waits, retries}: add (may be
- * NULL) and, when out is not NULL, read and reset (agx_win32_gpuva_batch.c). */
+ * NULL) and, when out is not NULL, read and reset (agx_win32_gpuva_batch.c). Returns the
+ * switch state, so an MSVC /sdl caller need not include this header's getenv. */
 #ifdef __cplusplus
 extern "C" {
 #endif

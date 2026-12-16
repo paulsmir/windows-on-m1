@@ -888,7 +888,7 @@ int AgxWin32AsahiLeaseReclaimWords(const unsigned add[4], unsigned out[4]) {
     if(add) words[i]+=add[i];
     if(out) { out[i]=words[i]; words[i]=0; }
   }
-  return 1;
+  return agx_win32_lease_reclaim_enabled();
 }
 static unsigned lease_older_count(void *c) {
   return ((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva.OlderCount;
