@@ -29,6 +29,12 @@ MANAGED = (
     "trace_insert.py",      # trace-file rule 3: inserts the gate into a generated chain
     "nextkit3.sh",          # nextkit2 + the trace gate
     "tracetools-cases.sh",  # cases for tracejudge.py and the gshut-v3 watcher stop
+    "lld-ensure.sh",        # pinned chainload linker recreated right before a launch (2026-12-17, EXP3191)
+    "lld-cases.sh",         # cases for lld-ensure.sh, template v9, the launchers and chainlint rule 11
+    "chain-template-v9.sh", # v8 + the lld-ensure HOLD line before the kit run line
+    "genchain.py",          # chain generator (v9 allowed)
+    "chainlint.py",         # chain static checks (rule 11: lld-ensure)
+    "launch-kbd-hr.sh",     # kit launcher (lld-ensure before the BEFORE entry and before chainload.py)
 )
 
 
