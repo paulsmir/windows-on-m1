@@ -6605,6 +6605,26 @@ static void OwnerIndirect(const AgxD3d12Indirect &in, AGX_D3D12_BUFFER *args, AG
         out->CountOffset = in.count_offset;
     }
 }
+/* ExecuteIndirect with a count buffer and a dispatch signature (Learn, ID3D12GraphicsCommandList::ExecuteIndirect):
+ * the commands executed are the minimum of MaxCommandCount and the 32-bit count at CountBufferOffset. Gallium's
+ * pipe_grid_info has no count (the draw path passes indirect_draw_count), so the count is read here as the CPU
+ * expand path reads it: AgxD3d12OwnerReadBuffer maps synchronized, after the GPU writers recorded before it.
+ * *none: zero commands (nothing launches, no Dispatch event). Afterwards the record carries no count buffer and
+ * MaxCount = min(MaxCount, count); AgxD3d12OwnerDispatch launches exactly that many grids. Before this,
+ * AgxD3d12OwnerDispatch refused the whole call (E_INVALIDARG) when a count buffer was present. */
+static HRESULT ApplyDispatchCount(AGX_D3D12_OWNER *owner, AGX_D3D12_INDIRECT *indirect, bool *none) {
+    *none = false;
+    if (!indirect->Buffer || !indirect->CountBuffer) return S_OK;
+    if (indirect->CountOffset & 3u) return E_INVALIDARG; /* CountBufferOffset: a UINT, 4-byte aligned */
+    UINT limit = 0;
+    const HRESULT hr = AgxD3d12OwnerReadBuffer(owner, indirect->CountBuffer, indirect->CountOffset, sizeof(limit), &limit);
+    if (FAILED(hr)) return hr;
+    if (limit < indirect->MaxCount) indirect->MaxCount = limit;
+    indirect->CountBuffer = nullptr;
+    indirect->CountOffset = 0;
+    *none = indirect->MaxCount == 0u;
+    return S_OK;
+}
 /* C47: the textures one stage's heap ranges can reach (from the lowest range
  * start to the heap's end) join its batch; a heap reaching more is refused */
 static constexpr UINT kHeapTextures = 4096;
@@ -6885,6 +6905,12 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
+    bool no_commands = false;
+    const HRESULT count_hr = ApplyDispatchCount(owner, &indirect, &no_commands);
+    if (FAILED(count_hr) || no_commands) {
+        if (heap) HeapFree(GetProcessHeap(), 0, heap);
+        return count_hr;
+    }
     if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) {
         AgxD3d12OwnerSplitBatch(owner);
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
