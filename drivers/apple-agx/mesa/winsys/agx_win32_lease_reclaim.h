@@ -1,25 +1,26 @@
 /* SPDX-License-Identifier: MIT
  * P1 lease reclaim (PORTAL2-SCENE-QUOTA-DESIGN-2026-12-16, architect 2026-12-16).
- *
- * A render batch ACQUIREs its private scene at submit; the lease returns only
- * when the UMD polls the batch as retired (AgxWin32AsahiBatchPoll ->
+ * A render batch ACQUIREs its private scene at submit; the lease returned only
+ * when the UMD polled the batch as retired (AgxWin32AsahiBatchPoll ->
  * release_lease). With the D3D12 submission window (16, Q20), a flush that
  * submits many open batches back to back holds every earlier lease, although
  * the GPU has finished them, until the next BatchBegin sweep or until the
  * window is full. At 2560x1600 the KMD's 246-unit per-process quota then
  * refuses the 12th ACQUIRE of Portal 2's frame (Wom1G3PrivateAcquireFailure:
  * branch 11, 11 scenes, 0 release-requested, no job in flight).
- *
  * The contract restored here is Asahi's (buffer.rs: a scene's memory goes back
- * when its job completes): before an ACQUIRE, retire the older submissions the
- * GPU has already completed (non-blocking, oldest first, stop at the first one
- * still running: the GPU completes in order); on a refusal, wait for the
- * oldest older submission (bounded by the retire timeout) and retry. The
- * number of waits is bounded by the older submissions present at the first
- * refusal. When no older submission is left, or a wait does not retire, the
- * function fails exactly as a single ACQUIRE would (the caller keeps its
- * error path).
- *
+ * when its job completes): before an ACQUIRE, release the scene leases of the
+ * older submissions the GPU has already completed (non-blocking, oldest first,
+ * stop at the first one still running: the GPU completes in order); on a
+ * refusal, wait for the oldest older submission that still holds a lease
+ * (bounded by the release timeout), release it and retry. The number of waits
+ * is bounded by the older submissions present at the first refusal. When no
+ * lease is left to release, or a wait does not complete, the function fails
+ * exactly as a single ACQUIRE would (the caller keeps its error path).
+ * 3079 (architect 2026-12-16, EXP3175 / EXP3186 launch rule): only the LEASE
+ * returns early. The submission is not retired here: its residency set stays
+ * in the space and is evicted at the old points (the BatchBegin sweep,
+ * retire_held, BatchPoll), so this path adds no Evict and no paging work.
  * APPLE_AGX_D3D12_LEASE_RECLAIM: default on; exactly "0" = one ACQUIRE as before.
  * Pure: no Windows or Mesa types, so the host test runs it against a quota model.
  */
@@ -32,6 +33,11 @@
 #define AGX_WIN32_LEASE_RECLAIM_WAIT_MS 1000u
 #define AGX_WIN32_LEASE_RECLAIM_WORDS 4u /* {pre_released, refusals, waited, retries} */
 
+/* release() results */
+#define AGX_WIN32_LEASE_FAILED 0   /* not complete (timeout 0), the wait failed, or the escape failed */
+#define AGX_WIN32_LEASE_NONE 1     /* nothing to release: no lease held, or not this context's batch */
+#define AGX_WIN32_LEASE_RELEASED 2 /* the lease was returned now */
+
 typedef struct {
   void *ctx;
   /* Older (submitted, not retired) submissions of this backend, oldest first. */
@@ -39,8 +45,9 @@ typedef struct {
   uint64_t (*fence)(void *ctx, unsigned index);
   /* Non-blocking: the GPU has completed this fence. */
   int (*complete)(void *ctx, uint64_t fence);
-  /* Retire this submission and release its lease; timeout 0 = only if complete. */
-  int (*retire)(void *ctx, uint64_t fence, unsigned timeout_ms);
+  /* Return the scene lease of older submission `index` (never retires or evicts
+   * it); timeout 0 = only if its fence is complete, else wait up to timeout_ms. */
+  int (*release)(void *ctx, unsigned index, unsigned timeout_ms);
   /* The ACQUIRE escape; nonzero = granted. */
   int (*acquire)(void *ctx);
 } AGX_WIN32_LEASE_RECLAIM_OPS;
@@ -53,17 +60,22 @@ typedef struct {
   void *ranges;
 } AGX_WIN32_LEASE_RECLAIM_BINDING;
 
-/* Retire completed older submissions, oldest first; stop at the first one the
- * GPU has not completed. Returns how many were retired. */
+/* Release the leases of completed older submissions, oldest first; stop at the
+ * first one the GPU has not completed. Entries whose lease is already back are
+ * passed over. Returns how many leases were released. */
 static inline unsigned
 agx_win32_lease_sweep(const AGX_WIN32_LEASE_RECLAIM_OPS *ops)
 {
-   unsigned released = 0, guard = ops->count(ops->ctx);
-   while (guard-- && ops->count(ops->ctx)) {
-      const uint64_t f = ops->fence(ops->ctx, 0);
-      if (!ops->complete(ops->ctx, f) || !ops->retire(ops->ctx, f, 0))
+   unsigned released = 0, i, n = ops->count(ops->ctx);
+   for (i = 0; i < n; ++i) {
+      int r;
+      if (!ops->complete(ops->ctx, ops->fence(ops->ctx, i)))
          break;
-      ++released;
+      r = ops->release(ops->ctx, i, 0);
+      if (r == AGX_WIN32_LEASE_FAILED)
+         break;
+      if (r == AGX_WIN32_LEASE_RELEASED)
+         ++released;
    }
    return released;
 }
@@ -72,7 +84,7 @@ agx_win32_lease_sweep(const AGX_WIN32_LEASE_RECLAIM_OPS *ops)
 static inline int
 agx_win32_lease_acquire(const AGX_WIN32_LEASE_RECLAIM_OPS *ops, int enabled, unsigned stats[AGX_WIN32_LEASE_RECLAIM_WORDS])
 {
-   unsigned waits;
+   unsigned i, n;
    if (!enabled)
       return ops->acquire(ops->ctx);
    {
@@ -82,11 +94,14 @@ agx_win32_lease_acquire(const AGX_WIN32_LEASE_RECLAIM_OPS *ops, int enabled, uns
    if (ops->acquire(ops->ctx))
       return 1;
    if (stats) ++stats[1];
-   for (waits = ops->count(ops->ctx); waits; --waits) {
-      if (!ops->count(ops->ctx))
+   /* At most one wait per older submission present at the refusal. */
+   n = ops->count(ops->ctx);
+   for (i = 0; i < n && i < ops->count(ops->ctx); ++i) {
+      const int r = ops->release(ops->ctx, i, AGX_WIN32_LEASE_RECLAIM_WAIT_MS);
+      if (r == AGX_WIN32_LEASE_FAILED)
          break;
-      if (!ops->retire(ops->ctx, ops->fence(ops->ctx, 0), AGX_WIN32_LEASE_RECLAIM_WAIT_MS))
-         break;
+      if (r == AGX_WIN32_LEASE_NONE)
+         continue;
       if (stats) ++stats[2];
       {
          const unsigned more = agx_win32_lease_sweep(ops);
@@ -99,7 +114,7 @@ agx_win32_lease_acquire(const AGX_WIN32_LEASE_RECLAIM_OPS *ops, int enabled, uns
    return 0;
 }
 
-/* Receipt words {retired before an ACQUIRE, refusals, waits, retries}: add (may be
+/* Receipt words {leases released before an ACQUIRE, refusals, waits, retries}: add (may be
  * NULL) and, when out is not NULL, read and reset (agx_win32_gpuva_batch.c). Returns the
  * switch state, so an MSVC /sdl caller need not include this header's getenv. */
 #ifdef __cplusplus
