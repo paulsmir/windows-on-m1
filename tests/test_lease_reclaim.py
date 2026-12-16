@@ -249,6 +249,13 @@ class LeaseReclaimWiringTests(unittest.TestCase):
         prepare = function(BATCH, "static int prepare_process_buffers(")
         self.assertIn("if(!b->Gpuva.Ops.PrivateEscape(b->Gpuva.Context,&request)) return 0;", prepare)
 
+    def test_msvc_owner_does_not_include_the_getenv_header(self):
+        # 3075 build 2026-12-16: MSVC /sdl /WX rejected the header's getenv (C4996) in the D3D12 owner
+        self.assertNotIn('#include "agx_win32_lease_reclaim.h"', OWNER)
+        self.assertIn('extern "C" int AgxWin32AsahiLeaseReclaimWords(const unsigned add[4], unsigned out[4]);', OWNER)
+        self.assertIn("return agx_win32_lease_reclaim_enabled();",
+                      function(BATCH, "int AgxWin32AsahiLeaseReclaimWords("))
+
     def test_receipt_per_present(self):
         self.assertIn('AdmissionUmdDiagnostic("measure-d3d12-lease-reclaim", S_OK, values, 5u);', OWNER)
         present = function(OWNER, 'extern "C" HRESULT AgxD3d12OwnerPreparePresent(')

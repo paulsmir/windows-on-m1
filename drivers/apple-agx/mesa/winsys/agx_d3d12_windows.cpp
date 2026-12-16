@@ -25,7 +25,6 @@ extern "C" {
 #include "agx_win32_sampler_border.h"
 #include "agx_win32_asahi_layout.h"
 #include "agx_win32_asahi_level_upload.h"
-#include "agx_win32_lease_reclaim.h"
 #include "agx_d3d12_level_ring.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -3857,11 +3856,15 @@ static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end) {
 /* P1 lease reclaim: one measure-d3d12-lease-reclaim line per present when a word
  * changed: {older leases retired before an ACQUIRE, ACQUIRE refusals, waits for
  * the oldest, retries, switch state}; the words reset when read. */
+/* agx_win32_gpuva_batch.c (Mesa side): reads and resets the words; returns the switch
+ * state. Declared here, not via agx_win32_lease_reclaim.h: that header reads the switch
+ * with getenv, which this /sdl /WX translation unit rejects (C4996). */
+extern "C" int AgxWin32AsahiLeaseReclaimWords(const unsigned add[4], unsigned out[4]);
 static void owner_lease_reclaim_receipt() {
   unsigned w[4] = {};
-  (void)AgxWin32AsahiLeaseReclaimWords(nullptr, w);
+  const int enabled = AgxWin32AsahiLeaseReclaimWords(nullptr, w);
   if (!w[0] && !w[1] && !w[2] && !w[3]) return;
-  const UINT values[5] = {w[0], w[1], w[2], w[3], agx_win32_lease_reclaim_enabled() ? 1u : 0u};
+  const UINT values[5] = {w[0], w[1], w[2], w[3], enabled ? 1u : 0u};
   AdmissionUmdDiagnostic("measure-d3d12-lease-reclaim", S_OK, values, 5u);
 }
 #endif
