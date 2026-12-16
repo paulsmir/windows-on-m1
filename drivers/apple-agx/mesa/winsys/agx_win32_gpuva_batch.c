@@ -8,6 +8,7 @@
 #include <string.h>
 #include "util/os_time.h"
 #include "util/format/u_format.h"
+#include "agx_win32_lease_reclaim.h"
 
 #ifndef APPLE_AGX_GPUVA_WINSYS
 #error This batch path is only for APPLE_AGX_GPUVA_WINSYS
@@ -876,6 +877,53 @@ static int prepare_process_buffers(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g,
       g->Lease.SceneId && g->Lease.SceneGeneration;
 }
 
+/* P1 lease reclaim (agx_win32_lease_reclaim.h, PORTAL2-SCENE-QUOTA-DESIGN): before
+ * this batch's ACQUIRE, retire the older submissions the GPU completed so their
+ * scene leases return first; a refusal waits for the oldest and retries, bounded.
+ * prepare_process_buffers itself is unchanged; exactly "0" in
+ * APPLE_AGX_D3D12_LEASE_RECLAIM calls it once, as before. */
+int AgxWin32AsahiLeaseReclaimWords(const unsigned add[4], unsigned out[4]) {
+  static unsigned words[4];
+  for(unsigned i=0;i<4u;++i) {
+    if(add) words[i]+=add[i];
+    if(out) { out[i]=words[i]; words[i]=0; }
+  }
+  return 1;
+}
+static unsigned lease_older_count(void *c) {
+  return ((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva.OlderCount;
+}
+static uint64_t lease_older_fence(void *c,unsigned i) {
+  return ((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva.Older[i].Fence;
+}
+static int lease_complete(void *c,uint64_t fence) {
+  return AgxWin32GpuvaComplete(&((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva,fence);
+}
+static int lease_retire(void *c,uint64_t fence,unsigned timeout) {
+  AGX_WIN32_LEASE_RECLAIM_BINDING *x=(AGX_WIN32_LEASE_RECLAIM_BINDING *)c;
+  struct agx_batch *old=submitted_at((struct agx_batch *)x->batch,fence);
+  /* As retire_held: a set of another context's batch (WGL) retires through the
+   * space by its fence; that batch releases its own lease when it is polled. */
+  return old ? AgxWin32AsahiBatchPoll(old,timeout) :
+      AgxWin32GpuvaRetire(&((AGX_WIN32_ASAHI_BACKEND *)x->backend)->Gpuva,fence);
+}
+static int lease_acquire(void *c) {
+  AGX_WIN32_LEASE_RECLAIM_BINDING *x=(AGX_WIN32_LEASE_RECLAIM_BINDING *)c;
+  return prepare_process_buffers((AGX_WIN32_ASAHI_BACKEND *)x->backend,(AGX_G4_BATCH *)x->capsule,
+      (const APPLE_AGX_G4_NATIVE_RENDER *)x->render,(APPLE_AGX_G4_PROCESS_RANGE *)x->ranges);
+}
+static int lease_reclaim_prepare(struct agx_batch *batch,AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g,
+    const APPLE_AGX_G4_NATIVE_RENDER *render,
+    APPLE_AGX_G4_PROCESS_RANGE ranges[APPLE_AGX_G4_PROCESS_RANGE_COUNT]) {
+  AGX_WIN32_LEASE_RECLAIM_BINDING x={batch,b,g,render,ranges};
+  const AGX_WIN32_LEASE_RECLAIM_OPS ops={&x,lease_older_count,lease_older_fence,
+      lease_complete,lease_retire,lease_acquire};
+  unsigned words[4]={0};
+  const int ok=agx_win32_lease_acquire(&ops,agx_win32_lease_reclaim_enabled(),words);
+  (void)AgxWin32AsahiLeaseReclaimWords(words,NULL);
+  return ok;
+}
+
 
 /* EXP1029: the native batch encodes the colour format in its own PBE/EOT
  * state and the KMD treats attachments as format-agnostic pointer ranges.
@@ -1037,7 +1085,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   /* The first G13 scene constructor uses one cluster. Asahi selects this
    * firmware path with the UAPI NO_VERTEX_CLUSTERING bit. */
   native_render.Flags|=1u<<2;
-  if(!prepare_process_buffers(b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
+  if(!lease_reclaim_prepare(batch,b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
 #ifdef _MSC_VER
   /* rc110 receipt (MSVC only, like the render trace: the host models extract
    * this function's body without the file-scope helper) */
