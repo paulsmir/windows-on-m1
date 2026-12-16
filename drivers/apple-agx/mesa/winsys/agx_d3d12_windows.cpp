@@ -25,6 +25,7 @@ extern "C" {
 #include "agx_win32_sampler_border.h"
 #include "agx_win32_asahi_layout.h"
 #include "agx_win32_asahi_level_upload.h"
+#include "agx_win32_lease_reclaim.h"
 #include "agx_d3d12_level_ring.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -3852,6 +3853,18 @@ static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end) {
   AdmissionUmdDiagnostic(at_end ? "measure-d3d12-stream-one-launch-end" : "measure-d3d12-stream-one-launch", S_OK, values,
                          AGX_WIN32_ONE_LAUNCH_WORDS);
 }
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* P1 lease reclaim: one measure-d3d12-lease-reclaim line per present when a word
+ * changed: {older leases retired before an ACQUIRE, ACQUIRE refusals, waits for
+ * the oldest, retries, switch state}; the words reset when read. */
+static void owner_lease_reclaim_receipt() {
+  unsigned w[4] = {};
+  (void)AgxWin32AsahiLeaseReclaimWords(nullptr, w);
+  if (!w[0] && !w[1] && !w[2] && !w[3]) return;
+  const UINT values[5] = {w[0], w[1], w[2], w[3], agx_win32_lease_reclaim_enabled() ? 1u : 0u};
+  AdmissionUmdDiagnostic("measure-d3d12-lease-reclaim", S_OK, values, 5u);
+}
+#endif
 extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
   OwnerLock lock(owner);
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
@@ -3878,6 +3891,9 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   InterlockedIncrement(&owner_presents);
   owner_fold_receipt(owner);
   owner_one_launch_receipt(owner, false);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  owner_lease_reclaim_receipt();
+#endif
   HRESULT hr = AgxWin32AsahiContextFlushForPresent(owner->Context) ? S_OK : owner_failure(owner, E_FAIL);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (SUCCEEDED(hr) && record->RenderBuffer.Transport.Token &&
