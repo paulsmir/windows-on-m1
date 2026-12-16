@@ -349,6 +349,7 @@ class JoinFailClosed(Exception):
 
 
 JOIN_HRESULT_FAILED = 0x80000000
+CAL_RATIO = 2.0             # an unsplit run within 0.5x..2x of its split run (calibration rotation)
 JOIN_MIN_RENDER_PAIRS = 8   # the kind pattern must be able to tell offsets apart
 JOIN_MAX_OFFSETS = 4096     # candidate offsets tried (renders of the KMD stream)
 JOIN_MAX_IN_FLIGHT = 64     # unpaired ends: KMD head jobs stamped after the first UMD call,
@@ -884,12 +885,23 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
                    window_s=list(window) if window else None, runs=nruns, run_dispatches=counts,
                    run_split_ms=split_ms, run_extra_ms=extra)
     scale = [None] * nruns
+    cal_ms = None
     if calibration is not None:
         if len(calibration['run_ms']) != nruns:
             raise DumpError('calibration run has %d compute runs, the split run %d' % (
                 len(calibration['run_ms']), nruns))
-        scale = [calibration['run_ms'][r] / split_ms[r] if split_ms[r] else None for r in range(nruns)]
-        summary.update(calibration=calibration, run_scale=scale)
+        # The frame is a cycle of runs and the unsplit run (no E4 Submit events) cuts it
+        # by the KMD Submit stamp, which lags the UMD present: EXP3180 run B started
+        # its frames one run later than run C. Take the one cyclic rotation under which
+        # every unsplit run is within CAL_RATIO of its split run; none or several: refuse.
+        rots = [r for r in range(nruns) if all(
+            split_ms[k] and 1 / CAL_RATIO <= calibration['run_ms'][(k + r) % nruns] / split_ms[k] <= CAL_RATIO
+            for k in range(nruns))]
+        if len(rots) != 1:
+            raise DumpError('calibration runs match the split runs under %d rotations (want 1)' % len(rots))
+        cal_ms = [calibration['run_ms'][(k + rots[0]) % nruns] for k in range(nruns)]
+        scale = [cal_ms[r] / split_ms[r] for r in range(nruns)]
+        summary.update(calibration=calibration, calibration_rotation=rots[0], run_scale=scale)
     names = _assign_groups(counts, groups) if groups else {}
     rows, gpos = [], {}
     for k, (r, f, _) in enumerate(base):
@@ -907,7 +919,7 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
             dispatches=sum(1 for x in rows if x['group'] == name),
             own_ms=sum(float(x['own_ms']) for x in rows if x['group'] == name),
             cal_prop_ms=sum(float(x['cal_prop_ms']) for x in rows if x['group'] == name and x['cal_prop_ms']),
-            unsplit_ms=sum(calibration['run_ms'][r] for r, v in names.items() if v == name)
+            unsplit_ms=sum(cal_ms[r] for r, v in names.items() if v == name)
             if calibration else None) for name, _ in groups}
     return rows, summary
 

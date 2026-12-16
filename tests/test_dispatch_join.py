@@ -219,6 +219,22 @@ class GroupTableTests(unittest.TestCase):
         self.assertEqual(cal["other_run_counts"], {2: 1})
         self.assertEqual([round(v, 4) for v in cal["run_ms"]], [1.2, 0.25, 1.5])
 
+    def test_a_rotated_calibration_is_matched_by_its_one_rotation(self):
+        """EXP3180: run B (unsplit, no Submit events) cut its frames one run later than
+        run C, so run_ms came rotated and C6's scale was 8.8x. The one rotation under
+        which every run is within 2x is taken; none or several are refused."""
+        (_, base), cal = self.table()
+        split, _ = model(SPLIT, slow_first=True)
+        for r in (1, 2):
+            rot = dict(cal, run_ms=cal["run_ms"][-r:] + cal["run_ms"][:-r])
+            rows, summary = etw.group_table(split, rot, etw.parse_groups(GROUPS), WINDOW)
+            self.assertEqual(summary["calibration_rotation"], r)
+            self.assertEqual([round(v, 6) for v in summary["run_scale"]], [round(v, 6) for v in base["run_scale"]])
+            self.assertAlmostEqual(summary["groups"]["C2"]["unsplit_ms"], 1.5, places=3)
+        flat = dict(cal, run_ms=[1.0, 1.0, 1.0])  # 0.25 ms run vs 1.0: no rotation fits
+        with self.assertRaisesRegex(etw.DumpError, "under 0 rotations"):
+            etw.group_table(split, flat, etw.parse_groups(GROUPS), WINDOW)
+
     def test_calibration_with_other_runs_is_refused(self):
         split, _ = model(SPLIT)
         unsplit, _ = model([("c", 1.2), ("r", 0.1), ("c", 0.25)])
