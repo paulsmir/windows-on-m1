@@ -59,15 +59,19 @@ HKR, Ndi,            Service,     0, "AppleBcmWlan"
 HKR, Ndi\Interfaces, UpperRange,  0, "ndis5"
 HKR, Ndi\Interfaces, LowerRange,  0, "wlan,ethernet"
 HKR,,                NumberOfNetworkInterfaces, 0x00010001, 1
-; W3 (variant 2, manual; user decision 2026-11-16): the adapter's own advanced property
-; CountryCode (Device Manager > Advanced).  "0" = Not set = passive-only (default).  The
-; values are the 219 ISO alpha-2 codes of the loaded CLM's country table (shikoku-X3.clmb
-; sha256 00a1d0cf..., all at rev 0; the aggregates X0/X2/X3 are not offered).  The driver
-; applies {ISO, 0, ISO} and opens active scan / TX only on an exact read-back.
+; W3 + 0.1.72.0 (owner order 2026-12-16, WIFI-AUTO-COUNTRY): the adapter's own advanced
+; property CountryCode (Device Manager > Advanced).  "AUTO" (default) = the country is derived
+; automatically (802.11d: the Country elements of nearby access points, or of the one being
+; joined); passive scan only until a country is applied and read back.  "OFF" = passive scan
+; only.  An older "0" value is read as AUTO.  The ISO values are the 219 alpha-2 codes of the
+; loaded CLM's country table (shikoku-X3.clmb sha256 00a1d0cf..., all at rev 0; the aggregates
+; X0/X2/X3 are not offered) and fix the country.  The driver applies {ISO, 0, ISO} and opens
+; active scan / TX only on an exact read-back.
 HKR, Ndi\params\CountryCode,      ParamDesc, 0, "%CountryCode.Desc%"
 HKR, Ndi\params\CountryCode,      Type,      0, "enum"
-HKR, Ndi\params\CountryCode,      Default,   0, "0"
-HKR, Ndi\params\CountryCode\enum, "0",       0, "%CountryCode.NotSet%"
+HKR, Ndi\params\CountryCode,      Default,   0, "AUTO"
+HKR, Ndi\params\CountryCode\enum, "AUTO",    0, "%CountryCode.Auto%"
+HKR, Ndi\params\CountryCode\enum, "OFF",     0, "%CountryCode.Off%"
 HKR, Ndi\params\CountryCode\enum, "AD",      0, "AD"
 HKR, Ndi\params\CountryCode\enum, "AE",      0, "AE"
 HKR, Ndi\params\CountryCode\enum, "AF",      0, "AF"
@@ -311,4 +315,5 @@ DiskName="AppleBcmWlan Installation Disk"
 AppleBcmWlan.DeviceDesc="Apple Broadcom Wi-Fi (WiFiCx, W1)"
 AppleBcmWlan.ServiceDesc="Apple Broadcom Wi-Fi WiFiCx miniport"
 CountryCode.Desc="Country or region (regulatory)"
-CountryCode.NotSet="Not set (passive scan only)"
+CountryCode.Auto="Automatic (from nearby networks)"
+CountryCode.Off="Off (passive scan only)"

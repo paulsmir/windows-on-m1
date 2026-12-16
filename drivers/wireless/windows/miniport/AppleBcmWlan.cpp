@@ -673,6 +673,8 @@ static VOID WlanScanHook(_In_opt_ PVOID HookCtx, _In_reads_bytes_(Len) const UCH
         InterlockedIncrement(&w->BssNoFrame);
         return;
     }
+    /* 0.1.72.0 (WIFI-AUTO-COUNTRY): one 802.11d vote per BSSID from its Country element */
+    BcmBusCountryVote(BcmBusGetContext(device), bss.bssid, Data + bss.ie_off, bss.ie_len);
     e = (PWLAN_BSS)ExAllocatePool2(POOL_FLAG_NON_PAGED, FIELD_OFFSET(WLAN_BSS, Frame) + WLAN_FRAME_MAX, 'sbWB');
     if (!e) {
         InterlockedIncrement(&w->BssDropped);
@@ -1926,6 +1928,10 @@ static VOID WlanDoConnect(_In_ WDFDEVICE Device, _In_ PWLAN_WORK Work)
         if (bcm_beacon_fixed(b->Frame, b->FrameLen, (int)w->BeaconHeader, &capInfo, &bies, &bieLen) >= 0 &&
             (rsn = bcm_ie_find(bies, bieLen, 0x30)) != NULL)
             mfp = bcm_rsn_mfp(rsn, 2u + (size_t)rsn[1]);
+        /* 0.1.72.0 (WIFI-AUTO-COUNTRY rule 4): nothing applied yet - the Country element of the
+         * BSS Windows asks to join, applied and read back before the gate is checked */
+        if (c->Supported && bies && !BcmBusCountryApplied(bus))
+            (VOID)BcmBusCountryAtConnect(Device, bus, bies, (ULONG)bieLen);
         if (!c->Supported) {
             ihv = 0x10;                                        /* algorithms not claimed */
         } else if (!BcmBusCountryApplied(bus)) {
@@ -2238,8 +2244,10 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
             ULONG op = bcm_radio_action(work->Arg, was ? 1u : 0u), now;
             if (op == BCM_RADIO_UP) {
                 st = WlanRadioUp(device);
-                if (NT_SUCCESS(st))
+                if (NT_SUCCESS(st)) {
                     WlanScanSinceUpReset(w);           /* 0.1.71.2 receipts only */
+                    BcmBusCountryRadioUp(device, bus); /* 0.1.72.0: an automatic code is derived again */
+                }
             } else if (op == BCM_RADIO_DOWN) {
                 UCHAR v[4] = {0, 0, 0, 0};
                 LONG fw = 0;
@@ -2310,6 +2318,8 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 InterlockedExchange(&bus->ScanAbortReq, 0);  /* before the transaction is visible */
                 InterlockedExchange((volatile LONG *)&w->ScanTransaction, (LONG)(self ? 0u : work->Hdr.TransactionId));
                 bus->ScanHookCtx = device;
+                if (!self)
+                    BcmBusCountryScanStart(bus);           /* 0.1.72.0: votes are per scan */
                 bus->ScanHook = self ? NULL : WlanScanHook;
                 /* 0.1.32.0 variant TxHoldScan, read at each associated scan (0 = as before) */
                 w->VarTxHoldScan = assoc0 ? WlanReadVar(device, L"TxHoldScan", 1) : 0;
@@ -2364,6 +2374,9 @@ VOID WlanEvtWork(_In_ WDFWORKITEM WorkItem)
                 if (!self)
                     WlanFlushBss(device, TRUE);
                 bus->ScanOneCs = 0;
+                if (!self)                                 /* 0.1.72.0: consensus + policy */
+                    BcmBusCountryScanEnd(device, bus,
+                                         assoc0 || InterlockedCompareExchange(&w->ConnState, 0, 0) != WLAN_CONN_IDLE);
             }
             InterlockedExchange(&w->ScanFinalLast, (LONG)final);
             BcmBusPhaseComplete(bus);                  /* 0.1.30.0 M1: SCAN_COMPLETE follows */

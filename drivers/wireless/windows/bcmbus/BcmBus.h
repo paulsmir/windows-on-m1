@@ -22,6 +22,7 @@
 #include "bcm_flow.h"
 #include "bcm_pktid.h"
 #include "bcm_reg.h"
+#include "bcm_cc.h"
 #include "bcm_join.h"
 
 /* W4 4b data path pool sizes (also used inside BCM_BUS) */
@@ -386,6 +387,12 @@ typedef struct BCM_BUS {
     /* W3: BCM_CC_* after BcmPreinit; written once at D0 before any scan or TX path runs */
     volatile LONG CountryState;
     char CountryIso[2];
+    /* 0.1.72.0 (WIFI-AUTO-COUNTRY): the automatic policy and this scan's votes, under CcLock
+     * (votes arrive at DISPATCH from the escan DPC); counters for receipts */
+    KSPIN_LOCK CcLock;
+    bcm_cc_auto CcAuto;
+    bcm_cc_votes CcVotes;
+    volatile LONG CcAutoApplies, CcAutoRejects, CcAutoResets;
     volatile LONG TxCountryRefused;
     volatile LONG ScanActiveRuns, ScanActiveRefused;
     /* W5: association (bus side).  EAPOL drain under FlowLock; key bytes never stored here */
@@ -664,6 +671,14 @@ NTSTATUS BcmBusAssocIes(_In_ PBCM_BUS Ctx, _Out_writes_bytes_(ReqCap) UCHAR *Req
                         _Out_writes_bytes_(RespCap) UCHAR *Resp, _In_ ULONG RespCap, _Out_ ULONG *RespLen,
                         _Out_ ULONG *Step, _Out_ LONG *Fw);
 /* W3 gate: TRUE only when the configured country was SET and read back exactly. */
+/* 0.1.72.0 automatic country (BcmBus.c, WIFI-AUTO-COUNTRY.md) */
+VOID BcmBusCountryVote(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_reads_bytes_(IesLen) const UCHAR *Ies,
+                       _In_ ULONG IesLen);
+VOID BcmBusCountryScanStart(_In_ PBCM_BUS Ctx);
+VOID BcmBusCountryScanEnd(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ BOOLEAN Associated);
+BOOLEAN BcmBusCountryAtConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_bytes_opt_(IesLen) const UCHAR *Ies,
+                               _In_ ULONG IesLen);
+VOID BcmBusCountryRadioUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx);
 BOOLEAN BcmBusCountryApplied(_In_ PBCM_BUS Ctx);
 NTSTATUS BcmIoctl(_In_ PBCM_BUS Ctx, _In_ ULONG Cmd, _In_reads_bytes_(Len) const UCHAR *Buf,
                   _In_ ULONG Len, _Out_writes_bytes_opt_(OutCap) UCHAR *Out, _In_ ULONG OutCap,

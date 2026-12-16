@@ -3440,27 +3440,59 @@ static VOID BcmChanCensus(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ ULONG A
     ExFreePoolWithTag(w, BCM_TAG);
 }
 
-/* W3 country step (STAGE_COUNTRY, after the CLM upload).  The property CountryCode lives in
- * the device's driver (software) key, where NDIS advanced keywords are stored.  Receipts:
- * CountryConfig (BCM_CC_NOT_SET / APPLIED = a code is configured / BAD_CONFIG),
- * CountryConfigured, CountrySet*, CountryGet*, CountryReadback{Abbrev,Ccode,Rev},
- * CountryState (the verdict that is the gate) and CountryApplied (the code, only when
- * applied).  Country codes are not private. */
+/* W3 / 0.1.72.0: SET `country` {ISO, 0, ISO}, GET it back, the verdict, then the census of
+ * what the firmware holds now.  Returns the BCM_CC_* verdict; *SetOk = the firmware took the
+ * SET (a refused SET leaves the firmware as it was).  PASSIVE, serialised with every ioctl. */
+static ULONG BcmCountrySetVerify(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(2) const char *iso,
+                                 _Out_ int *SetOk)
+{
+    UCHAR io[32], out[12], pay[12];
+    LONG fw = 0;
+    ULONG rl = 0, state;
+    NTSTATUS st;
+    SIZE_T n;
+    int getOk = 0;
+    bcm_country c;
+    RtlZeroMemory(&c, sizeof(c));
+    n = bcm_iovar_build(io, sizeof(io), "country", pay, bcm_country_build(pay, sizeof(pay), iso));
+    st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
+    BcmStepReceipt(Device, L"CountrySetWait", L"CountrySetFw", st, fw);
+    *SetOk = (st == STATUS_SUCCESS && fw == 0);
+    RtlZeroMemory(pay, sizeof(pay));
+    RtlZeroMemory(out, sizeof(out));
+    n = bcm_iovar_build(io, sizeof(io), "country", pay, sizeof(pay));
+    st = BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, sizeof(out), &fw, &rl);
+    BcmStepReceipt(Device, L"CountryGetWait", L"CountryGetFw", st, fw);
+    getOk = (st == STATUS_SUCCESS && fw == 0 && rl >= sizeof(out) && bcm_country_parse(out, sizeof(out), &c) == 0);
+    if (getOk) {
+        BcmWriteReceiptText(Device, L"CountryReadbackAbbrev", (const UCHAR *)c.abbrev, 4);
+        BcmWriteReceiptText(Device, L"CountryReadbackCcode", (const UCHAR *)c.ccode, 4);
+        BcmWriteReceipt(Device, L"CountryReadbackRev", (ULONG)c.rev);
+    }
+    state = bcm_country_verdict(iso, *SetOk, getOk, &c);
+    BcmChanCensus(Device, Ctx, 1);   /* what the firmware holds now, applied or not */
+    return state;
+}
+
+/* W3 country step (STAGE_COUNTRY, after the CLM upload, at every power-up).  The property
+ * CountryCode lives in the device's driver (software) key, where NDIS advanced keywords are
+ * stored.  0.1.72.0 (WIFI-AUTO-COUNTRY): bcm_cc_mode_parse - two letters = the user's code,
+ * applied here as before; "AUTO" (INF default), the old "0" and "" = automatic (802.11d,
+ * derived later by BcmBusCountryScanEnd / BcmBusCountryAtConnect); "OFF" = passive only;
+ * anything else = bad config (passive only).  The policy state is re-initialised at every
+ * power-up, so an automatic code is forgotten (the machine may have moved).  Receipts:
+ * CountryConfig (BCM_CC_*), CountryMode, CountryConfigured, CountrySet*, CountryGet*,
+ * CountryReadback*, CountryState (the gate), CountryApplied, CountrySource. */
 static VOID BcmCountryStep(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
 {
     WDFKEY key = NULL;
     UNICODE_STRING name;
     WCHAR val[8];
-    ULONG len = 0, type = 0, cfg = BCM_CC_NOT_SET, state;
+    ULONG len = 0, type = 0, cfg, state, mode = BCM_CCM_AUTO;
     char iso[2] = {0, 0};
-    UCHAR io[32], out[12], pay[12];
-    LONG fw = 0;
-    ULONG rl = 0;
-    NTSTATUS st, qs = STATUS_OBJECT_NAME_NOT_FOUND;
-    SIZE_T n;
-    int setOk = 0, getOk = 0;
-    bcm_country c;
-    RtlZeroMemory(&c, sizeof(c));
+    NTSTATUS qs = STATUS_OBJECT_NAME_NOT_FOUND;
+    int setOk = 0;
+    KIRQL irql;
     RtlZeroMemory(val, sizeof(val));
     InterlockedExchange(&Ctx->CountryState, (LONG)BCM_CC_NOT_SET);
     Ctx->CountryIso[0] = Ctx->CountryIso[1] = 0;
@@ -3471,42 +3503,176 @@ static VOID BcmCountryStep(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         WdfRegistryClose(key);
     }
     if (NT_SUCCESS(qs) && type == REG_SZ)
-        cfg = bcm_country_config_parse((const uint16_t *)val, len / sizeof(WCHAR), iso);
+        mode = bcm_cc_mode_parse((const uint16_t *)val, len / sizeof(WCHAR), iso);
     else if (NT_SUCCESS(qs) || qs == STATUS_BUFFER_OVERFLOW)
-        cfg = BCM_CC_BAD_CONFIG;   /* wrong type or too long: never "Not set" by accident */
+        mode = BCM_CCM_BAD;   /* wrong type or too long: never "automatic" by accident */
+    cfg = mode == BCM_CCM_USER ? BCM_CC_APPLIED : mode == BCM_CCM_BAD ? BCM_CC_BAD_CONFIG : BCM_CC_NOT_SET;
     BcmWriteReceipt(Device, L"CountryConfig", cfg);
+    BcmWriteReceipt(Device, L"CountryMode", mode);
     if (cfg == BCM_CC_APPLIED)
         BcmWriteReceiptText(Device, L"CountryConfigured", (const UCHAR *)iso, 2);
+    KeAcquireSpinLock(&Ctx->CcLock, &irql);
+    bcm_cc_auto_init(&Ctx->CcAuto, mode, iso);
+    bcm_cc_votes_reset(&Ctx->CcVotes);
+    KeReleaseSpinLock(&Ctx->CcLock, irql);
     BcmChanCensus(Device, Ctx, 0);
-    if (cfg == BCM_CC_APPLIED) {
-        n = bcm_iovar_build(io, sizeof(io), "country", pay, bcm_country_build(pay, sizeof(pay), iso));
-        st = BcmIoctl(Ctx, BCM_C_SET_VAR, io, (ULONG)n, NULL, 0, &fw, &rl);
-        BcmStepReceipt(Device, L"CountrySetWait", L"CountrySetFw", st, fw);
-        setOk = (st == STATUS_SUCCESS && fw == 0);
-        RtlZeroMemory(pay, sizeof(pay));
-        RtlZeroMemory(out, sizeof(out));
-        n = bcm_iovar_build(io, sizeof(io), "country", pay, sizeof(pay));
-        st = BcmIoctl(Ctx, BCM_C_GET_VAR, io, (ULONG)n, out, sizeof(out), &fw, &rl);
-        BcmStepReceipt(Device, L"CountryGetWait", L"CountryGetFw", st, fw);
-        getOk = (st == STATUS_SUCCESS && fw == 0 && rl >= sizeof(out) && bcm_country_parse(out, sizeof(out), &c) == 0);
-        if (getOk) {
-            BcmWriteReceiptText(Device, L"CountryReadbackAbbrev", (const UCHAR *)c.abbrev, 4);
-            BcmWriteReceiptText(Device, L"CountryReadbackCcode", (const UCHAR *)c.ccode, 4);
-            BcmWriteReceipt(Device, L"CountryReadbackRev", (ULONG)c.rev);
-        }
-        state = bcm_country_verdict(iso, setOk, getOk, &c);
-        BcmChanCensus(Device, Ctx, 1);   /* what the firmware holds now, applied or not */
-    } else {
+    if (cfg == BCM_CC_APPLIED)
+        state = BcmCountrySetVerify(Device, Ctx, iso, &setOk);
+    else
         state = cfg;
-    }
     if (state == BCM_CC_APPLIED) {
         Ctx->CountryIso[0] = iso[0];
         Ctx->CountryIso[1] = iso[1];
         BcmWriteReceiptText(Device, L"CountryApplied", (const UCHAR *)iso, 2);
     }
+    BcmWriteReceipt(Device, L"CountrySource", state == BCM_CC_APPLIED ? BCM_CCS_USER : BCM_CCS_NONE);
     KeMemoryBarrier();
     InterlockedExchange(&Ctx->CountryState, (LONG)state);
     BcmWriteReceipt(Device, L"CountryState", state);
+}
+
+/* 0.1.72.0, PASSIVE (worker): apply an automatically derived code (WIFI-AUTO-COUNTRY rules 3-6).
+ * Applied and read back: the gate opens (or follows the new code).  A refused SET leaves the
+ * firmware - and the gate - as they were; a SET that took but did not read back closes the gate,
+ * since the firmware then holds a code we did not confirm.  Either failure is never retried in
+ * this power cycle (bcm_cc_applied keeps it in the rejected list). */
+static VOID BcmBusCountryApply(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_(2) const char *Iso,
+                               _In_ ULONG Source)
+{
+    int setOk = 0, ok;
+    ULONG state;
+    KIRQL irql;
+    state = BcmCountrySetVerify(Device, Ctx, Iso, &setOk);
+    ok = state == BCM_CC_APPLIED;
+    KeAcquireSpinLock(&Ctx->CcLock, &irql);
+    bcm_cc_applied(&Ctx->CcAuto, Iso, Source, ok);
+    KeReleaseSpinLock(&Ctx->CcLock, irql);
+    if (ok) {
+        Ctx->CountryIso[0] = Iso[0];
+        Ctx->CountryIso[1] = Iso[1];
+        KeMemoryBarrier();
+        InterlockedExchange(&Ctx->CountryState, (LONG)BCM_CC_APPLIED);
+        InterlockedIncrement(&Ctx->CcAutoApplies);
+        BcmWriteReceiptText(Device, L"CountryApplied", (const UCHAR *)Iso, 2);
+        BcmWriteReceiptText(Device, L"CountryDerived", (const UCHAR *)Iso, 2);
+        BcmWriteReceipt(Device, L"CountrySource", Source);
+    } else if (setOk) {
+        Ctx->CountryIso[0] = Ctx->CountryIso[1] = 0;
+        InterlockedExchange(&Ctx->CountryState, (LONG)state);
+        InterlockedIncrement(&Ctx->CcAutoRejects);
+        BcmWriteReceiptText(Device, L"CountryRejected", (const UCHAR *)Iso, 2);
+        BcmWriteReceipt(Device, L"CountrySource", BCM_CCS_NONE);
+    } else {
+        InterlockedIncrement(&Ctx->CcAutoRejects);
+        BcmWriteReceiptText(Device, L"CountryRejected", (const UCHAR *)Iso, 2);
+    }
+    BcmWriteReceipt(Device, L"CountryAutoApplies", (ULONG)Ctx->CcAutoApplies);
+    BcmWriteReceipt(Device, L"CountryAutoRejects", (ULONG)Ctx->CcAutoRejects);
+    BcmWriteReceipt(Device, L"CountryState", (ULONG)InterlockedCompareExchange(&Ctx->CountryState, 0, 0));
+}
+
+/* 0.1.72.0, DISPATCH (escan result DPC): one vote per BSSID from its Country element.  The
+ * BSSID stays in non-paged memory for this scan only and never reaches a receipt. */
+VOID BcmBusCountryVote(_In_ PBCM_BUS Ctx, _In_reads_(6) const UCHAR *Bssid, _In_reads_bytes_(IesLen) const UCHAR *Ies,
+                       _In_ ULONG IesLen)
+{
+    char cc[2] = {0, 0};
+    int r = bcm_cc_ie_country(Ies, IesLen, cc);
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->CcLock, &irql);
+    if (Ctx->CcAuto.mode == BCM_CCM_AUTO)
+        (VOID)bcm_cc_votes_add(&Ctx->CcVotes, Bssid, r, cc);
+    KeReleaseSpinLock(&Ctx->CcLock, irql);
+}
+
+/* 0.1.72.0: votes are per scan */
+VOID BcmBusCountryScanStart(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->CcLock, &irql);
+    bcm_cc_votes_reset(&Ctx->CcVotes);
+    KeReleaseSpinLock(&Ctx->CcLock, irql);
+}
+
+/* 0.1.72.0, PASSIVE (worker, after the escan and the flush): consensus of this scan's votes
+ * and the policy decision; receipts are codes and counts only. */
+VOID BcmBusCountryScanEnd(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_ BOOLEAN Associated)
+{
+    char cc[2] = {0, 0}, out[2] = {0, 0};
+    UCHAR rec[BCM_CC_VOTE_CC_MAX * 4];
+    ULONG cons, act, i, ncc, nbss, malformed, world, none, streak, mode;
+    uint32_t top = 0, others = 0;
+    KIRQL irql;
+    RtlZeroMemory(rec, sizeof(rec));
+    KeAcquireSpinLock(&Ctx->CcLock, &irql);
+    mode = Ctx->CcAuto.mode;
+    cons = bcm_cc_consensus(&Ctx->CcVotes, cc, &top, &others);
+    ncc = Ctx->CcVotes.ncc;
+    for (i = 0; i < ncc; i++) {
+        rec[4 * i] = (UCHAR)Ctx->CcVotes.cc[i][0];
+        rec[4 * i + 1] = (UCHAR)Ctx->CcVotes.cc[i][1];
+        rec[4 * i + 2] = (UCHAR)(Ctx->CcVotes.count[i] & 0xffu);
+        rec[4 * i + 3] = (UCHAR)((Ctx->CcVotes.count[i] >> 8) & 0xffu);
+    }
+    nbss = Ctx->CcVotes.nbss;
+    malformed = Ctx->CcVotes.malformed;
+    world = Ctx->CcVotes.world;
+    none = Ctx->CcVotes.none;
+    act = bcm_cc_after_scan(&Ctx->CcAuto, cons, cc, Associated ? 1 : 0, out);
+    streak = Ctx->CcAuto.streak;
+    KeReleaseSpinLock(&Ctx->CcLock, irql);
+    if (mode != BCM_CCM_AUTO)
+        return;
+    BcmWriteReceipt(Device, L"CountryConsensus", cons);
+    BcmWriteReceipt(Device, L"CountryVoteBss", nbss);
+    BcmWriteReceipt(Device, L"CountryVoteMalformed", malformed);
+    BcmWriteReceipt(Device, L"CountryVoteWorld", world);
+    BcmWriteReceipt(Device, L"CountryVoteNone", none);
+    BcmWriteReceipt(Device, L"CountryStreak", streak);
+    if (ncc)   /* {cc[2], le16 count} per code */
+        BcmWriteReceiptBinary(Device, L"CountryVotes", rec, ncc * 4u);
+    if (act == BCM_CCA_APPLY)
+        BcmBusCountryApply(Device, Ctx, out, BCM_CCS_D11);
+}
+
+/* 0.1.72.0, PASSIVE (worker, before a join while the gate is closed): the Country element of
+ * the BSS Windows asks to join (cfg80211 sme.c: the connected AP's country hint).  TRUE when a
+ * code was applied now. */
+BOOLEAN BcmBusCountryAtConnect(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx, _In_reads_bytes_opt_(IesLen) const UCHAR *Ies,
+                               _In_ ULONG IesLen)
+{
+    char cc[2] = {0, 0}, out[2] = {0, 0};
+    int r = bcm_cc_ie_country(Ies, IesLen, cc);
+    ULONG act;
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->CcLock, &irql);
+    act = bcm_cc_at_connect(&Ctx->CcAuto, r, cc, out);
+    KeReleaseSpinLock(&Ctx->CcLock, irql);
+    BcmWriteReceipt(Device, L"CountryConnectIe", (ULONG)r);
+    if (act != BCM_CCA_APPLY)
+        return FALSE;
+    BcmBusCountryApply(Device, Ctx, out, BCM_CCS_CONNECT);
+    return BcmBusCountryApplied(Ctx);
+}
+
+/* 0.1.72.0, PASSIVE (worker, after SET_RADIO_STATE on): an automatic code is forgotten and the
+ * gate closes until it is derived again; a user code stays. */
+VOID BcmBusCountryRadioUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
+{
+    int had;
+    KIRQL irql;
+    KeAcquireSpinLock(&Ctx->CcLock, &irql);
+    had = bcm_cc_auto_reset(&Ctx->CcAuto);
+    bcm_cc_votes_reset(&Ctx->CcVotes);
+    KeReleaseSpinLock(&Ctx->CcLock, irql);
+    if (!had)
+        return;
+    Ctx->CountryIso[0] = Ctx->CountryIso[1] = 0;
+    InterlockedExchange(&Ctx->CountryState, (LONG)BCM_CC_NOT_SET);
+    InterlockedIncrement(&Ctx->CcAutoResets);
+    BcmWriteReceipt(Device, L"CountryAutoResets", (ULONG)Ctx->CcAutoResets);
+    BcmWriteReceipt(Device, L"CountrySource", BCM_CCS_NONE);
+    BcmWriteReceipt(Device, L"CountryState", BCM_CC_NOT_SET);
 }
 
 static VOID BcmPreinit(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
@@ -4976,6 +5142,8 @@ VOID BcmBusInitDevice(_In_ PBCM_BUS Ctx)
     KeInitializeSpinLock(&Ctx->FlowLock);
     KeInitializeSpinLock(&Ctx->KTraceLock);
     KeInitializeSpinLock(&Ctx->PhaseLock);    /* 0.1.30.0 */
+    KeInitializeSpinLock(&Ctx->CcLock);       /* 0.1.72.0 */
+    bcm_cc_auto_init(&Ctx->CcAuto, BCM_CCM_OFF, NULL);   /* until the step reads the property */
     bcm_hs_init(&Ctx->Hs);
     bcm_ktrace_init(&Ctx->KTrace);
     bcm_stall_init(&Ctx->Stall);

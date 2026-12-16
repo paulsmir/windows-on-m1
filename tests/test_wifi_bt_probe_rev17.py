@@ -41,15 +41,23 @@ class Rev17(unittest.TestCase):
         self.assertLess(z, r)
 
     def test_no_country_set(self):
-        # W3: the only country SET is in BcmCountryStep, reachable only from the miniport
-        # (StageMaskFixed) with STAGE_COUNTRY; the probe never sets a country
-        step = body("static VOID BcmCountryStep(")
-        rest = SRC.replace(step, "")
+        # W3: the only country SET is in BcmCountrySetVerify.  0.1.72.0: its callers are
+        # BcmCountryStep (reachable only from the miniport: StageMaskFixed + STAGE_COUNTRY) and
+        # BcmBusCountryApply, which only the automatic policy reaches - and that policy starts OFF
+        # (BcmBusInitDevice) and becomes AUTO only in BcmCountryStep.  The probe never sets a country.
+        sv = body("static ULONG BcmCountrySetVerify(")
+        rest = SRC.replace(sv, "")
         self.assertNotRegex(rest, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = BcmIoctl\(Ctx, BCM_C_SET_VAR')
-        self.assertRegex(step, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = BcmIoctl\(Ctx, BCM_C_SET_VAR')
+        self.assertRegex(sv, r'bcm_iovar_build\([^;]*"country"[^;]*\);\s*st = BcmIoctl\(Ctx, BCM_C_SET_VAR')
+        callers = re.findall(r"BcmCountrySetVerify\(Device, Ctx,", SRC)
+        self.assertEqual(len(callers), 2)
+        self.assertIn("BcmCountrySetVerify(Device, Ctx, iso, &setOk);", body("static VOID BcmCountryStep("))
+        self.assertIn("BcmCountrySetVerify(Device, Ctx, Iso, &setOk);", body("static VOID BcmBusCountryApply("))
+        self.assertIn("bcm_cc_auto_init(&Ctx->CcAuto, BCM_CCM_OFF, NULL);", body("VOID BcmBusInitDevice("))
         self.assertEqual(SRC.count("BcmCountryStep(Device, Ctx)"), 1)
         self.assertIn("if ((Ctx->StageMask & STAGE_COUNTRY) && Ctx->StageMaskFixed)   /* miniport only */\n        BcmCountryStep(Device, Ctx);", SRC)
-
+        probe = (Path(__file__).resolve().parents[1] / "drivers/wireless/windows/probe/AppleBcmProbe.c").read_text()
+        self.assertNotRegex(probe, r"BcmBusCountry(ScanEnd|AtConnect|Vote|ScanStart|RadioUp)\(")
 
 if __name__ == "__main__":
     unittest.main()

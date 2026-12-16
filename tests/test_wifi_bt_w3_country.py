@@ -22,34 +22,41 @@ def body(src, sig):
 class W3Country(unittest.TestCase):
     def test_inf_property(self):
         enum = re.findall(r'(?m)^HKR, Ndi\\params\\CountryCode\\enum, "([^"]*)"', INF)
-        self.assertEqual(enum[0], "0")                       # Not set first
-        codes = enum[1:]
+        # 0.1.72.0 (WIFI-AUTO-COUNTRY): Automatic first (default), Off (passive only), then ISO
+        self.assertEqual(enum[:2], ["AUTO", "OFF"])
+        codes = enum[2:]
         self.assertIn("FR", codes)                           # the user's value
         self.assertTrue(all(re.fullmatch(r"[A-Z]{2}", c) for c in codes), codes)
         self.assertEqual(codes, sorted(set(codes)))          # unique, CLM table order
         self.assertEqual(len(codes), 219)                    # shikoku-X3.clmb ISO entries
         for agg in ("X0", "X2", "X3"):
             self.assertNotIn(agg, codes)
-        self.assertRegex(INF, r'(?m)^HKR, Ndi\\params\\CountryCode,\s+Default,\s+0, "0"$')
+        self.assertRegex(INF, r'(?m)^HKR, Ndi\\params\\CountryCode,\s+Default,\s+0, "AUTO"$')
         self.assertRegex(INF, r'(?m)^HKR, Ndi\\params\\CountryCode,\s+Type,\s+0, "enum"$')
-        # no installed value: absent = Not set; only the user (Device Manager) writes it
+        # no installed value: absent = Automatic; only the user (Device Manager) writes it
         self.assertNotRegex(INF, r"(?m)^HKR,\s*,\s*CountryCode")
 
     def test_step_order_and_gate_write(self):
         step = body(BUS, "static VOID BcmCountryStep(")
         order = ["InterlockedExchange(&Ctx->CountryState, (LONG)BCM_CC_NOT_SET);",
                  "WdfDeviceOpenRegistryKey(Device, PLUGPLAY_REGKEY_DRIVER",
-                 "bcm_country_config_parse(", "BcmChanCensus(Device, Ctx, 0);",
-                 "BCM_C_SET_VAR", "BCM_C_GET_VAR", "bcm_country_verdict(iso, setOk, getOk, &c);",
-                 "BcmChanCensus(Device, Ctx, 1);",
+                 "bcm_cc_mode_parse(", "bcm_cc_auto_init(&Ctx->CcAuto, mode, iso);",
+                 "BcmChanCensus(Device, Ctx, 0);",
+                 "state = BcmCountrySetVerify(Device, Ctx, iso, &setOk);",
                  "InterlockedExchange(&Ctx->CountryState, (LONG)state);"]
         pos = [step.index(t) for t in order]
         self.assertEqual(pos, sorted(pos))
         # wrong type / too long is BAD_CONFIG, never Not set
         self.assertIn("qs == STATUS_BUFFER_OVERFLOW", step)
-        # the gate state is written only here (and read through BcmBusCountryApplied)
+        # 0.1.72.0: the gate state is written by the step, the runtime apply and the radio-up
+        # reset (all in the bus; read through BcmBusCountryApplied)
         writes = re.findall(r"InterlockedExchange\(&Ctx->CountryState", BUS)
-        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(writes), 5)
+        sv = body(BUS, "static ULONG BcmCountrySetVerify(")
+        sv_order = ["BCM_C_SET_VAR", "BCM_C_GET_VAR", "bcm_country_verdict(iso, *SetOk, getOk, &c);",
+                    "BcmChanCensus(Device, Ctx, 1);"]
+        sp = [sv.index(t) for t in sv_order]
+        self.assertEqual(sp, sorted(sp))
         self.assertNotIn("CountryState", MP)
         # after the CLM upload, miniport only
         pre = body(BUS, "static VOID BcmPreinit(")
@@ -95,7 +102,8 @@ class W3Country(unittest.TestCase):
             self.assertNotIn(forbidden, MP)
 
     def test_receipts_no_identifiers(self):
-        for src in (body(BUS, "static VOID BcmCountryStep("), body(BUS, "static VOID BcmChanCensus(")):
+        for src in (body(BUS, "static VOID BcmCountryStep("), body(BUS, "static VOID BcmChanCensus("),
+                    body(BUS, "static ULONG BcmCountrySetVerify(")):
             for line in src.splitlines():
                 if "BcmWriteReceipt" in line:
                     self.assertNotRegex(line, r"Mac|ssid|bssid|Bssid", line)
