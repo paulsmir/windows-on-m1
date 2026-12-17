@@ -11,8 +11,8 @@
 # Refuses to run while a bench launcher is active or with < 10 GiB free on the system data volume.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
-SRC=/Users/pavel/pwdev-offload/MUCPCWIFISMCIRQ01          # standing tree (APFS clone source)
-O=/Users/pavel/pwdev-offload/MURTC0                        # new work folder
+SRC=$HOME/pwdev-offload/MUCPCWIFISMCIRQ01          # standing tree (APFS clone source)
+O=$HOME/pwdev-offload/MURTC0                        # new work folder
 R=/Volumes/pwdev/public_windows/.claude/worktrees/gpu-perf-parity-aaa98a   # verify_j313_agx_irq_aml.py
 BASE_WANT=170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b
 if pgrep -f 'run_uefi|stagerun|launch-[a-z0-9]*\.sh|run_guest\.py' >/dev/null; then echo "REFUSED: a bench launcher is active"; exit 3; fi
