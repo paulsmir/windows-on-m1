@@ -72,6 +72,273 @@ agx_create_compute_state(struct pipe_context *pctx,
     return state
 
 
+VARIANT_CACHE_KEY = r'''
+/* Windows: a process-lifetime, in-memory variant store
+ * (winsys/agx_win32_variant_cache.h) stands in for Mesa's disk cache, which
+ * this build does not have (no ENABLE_SHADER_CACHE; agx_disk_cache_init is
+ * removed, screen->disk_cache is NULL). No file, no cross-process sharing.
+ *
+ * Key completeness. agx_compile_variant(dev, pctx, so, key) reads:
+ *  - so->serialized_nir: covered by so->nir_blake3, which
+ *    agx_create_shader_state computes from exactly those bytes after every
+ *    pass (Asahi's key; the Windows passes in agx_shader_initialize, D3D
+ *    robustness, crawl hoisting, also run before serialization);
+ *  - so->type: the stage word below (Asahi folds it in implicitly through
+ *    the NIR; it is explicit here);
+ *  - key->vs for VERTEX/TESS_EVAL, key->fs for FRAGMENT, nothing else
+ *    (Asahi's agx_disk_cache_compute_key; asahi_fs_shader_key has no holes,
+ *    asserted in agx_state.h);
+ *  - the device: dev->debug (AGX_DBG_SMALLTILE in agx_compile_variant,
+ *    and Asahi keys its cache on screen->dev.debug as driver_flags),
+ *    agx_gather_device_key(dev) (agx_compile_nir's key.dev) and the
+ *    Windows-added agx_win32_soft_faults(dev) (agx_compile_nir speculates
+ *    loads, native-asahi-batch-lifecycle.py project_soft_faults). Asahi's
+ *    disk cache covers these with its per-device cache identity; this store
+ *    is per process, possibly across screens, so they are in the key;
+ *  - pctx->debug only receives statistics (agx2_stats_util_debug), and
+ *    so->variants only names the variant number in perf_debug;
+ *  - process-constant compiler state (the latency scheduler's environment
+ *    switches, read once) cannot change within the store's lifetime, which
+ *    is the process. With compiler debug flags (AGX_MESA_DEBUG) nothing is
+ *    stored or found, as Asahi's agx_disk_cache_init disables its cache;
+ *    dev->debug is keyed instead of gating (the Windows screen sets
+ *    AGX_DBG_NOMSAA by default).
+ * GEOMETRY is not stored: read_shader gives the pre-GS program the GS stage
+ * while agx_compile_variant compiles it as COMPUTE (compiled->stage drives
+ * descriptor access), so a restored GS would not equal a compiled one.
+ * Lookups compare the full key bytes. */
+#define AGX_WIN32_VARIANT_KEY_MAX                                            \
+   (4 + BLAKE3_KEY_LEN + sizeof(union asahi_shader_key) + 8 + 4 + 4 + 4)
+
+static size_t
+agx_win32_variant_key(struct agx_device *dev,
+                      const struct agx_uncompiled_shader *uncompiled,
+                      const union asahi_shader_key *shader_key, uint8_t *data)
+{
+   size_t key_size, n = 0;
+   if (uncompiled->type == MESA_SHADER_VERTEX ||
+       uncompiled->type == MESA_SHADER_TESS_EVAL)
+      key_size = sizeof(shader_key->vs);
+   else if (uncompiled->type == MESA_SHADER_FRAGMENT)
+      key_size = sizeof(shader_key->fs);
+   else if (uncompiled->type == MESA_SHADER_GEOMETRY)
+      return 0;
+   else
+      key_size = 0;
+   if (agx_get_compiler_debug())
+      return 0;
+
+   const struct agx_device_key device = agx_gather_device_key(dev);
+   const uint32_t stage = (uint32_t)uncompiled->type;
+   const uint64_t debug = dev->debug;
+   const uint32_t coherency = (uint32_t)device.needs_g13x_coherency;
+   const uint32_t soft_fault = device.soft_fault ? 1u : 0u;
+   const uint32_t windows_soft_faults = agx_win32_soft_faults(dev) ? 1u : 0u;
+
+   memcpy(data + n, &stage, sizeof(stage)), n += sizeof(stage);
+   memcpy(data + n, uncompiled->nir_blake3, BLAKE3_KEY_LEN), n += BLAKE3_KEY_LEN;
+   if (key_size)
+      memcpy(data + n, shader_key, key_size), n += key_size;
+   memcpy(data + n, &debug, sizeof(debug)), n += sizeof(debug);
+   memcpy(data + n, &coherency, sizeof(coherency)), n += sizeof(coherency);
+   memcpy(data + n, &soft_fault, sizeof(soft_fault)), n += sizeof(soft_fault);
+   memcpy(data + n, &windows_soft_faults, sizeof(windows_soft_faults)),
+      n += sizeof(windows_soft_faults);
+   assert(n <= AGX_WIN32_VARIANT_KEY_MAX);
+   return n;
+}
+
+static void
+agx_win32_free_read_shader(struct agx_device *dev,
+                           struct agx_compiled_shader *binary)
+{
+   if (!binary)
+      return;
+   agx_win32_free_read_shader(dev, binary->gs_count);
+   agx_win32_free_read_shader(dev, binary->pre_gs);
+   agx_win32_free_read_shader(dev, binary->gs_copy);
+   free(binary->b.binary);
+   if (binary->bo)
+      agx_bo_unreference(dev, binary->bo);
+   FREE(binary);
+}
+'''
+
+VARIANT_CACHE_READ = r'''
+   struct agx_compiled_shader *binary = CALLOC_STRUCT(agx_compiled_shader);
+   if (!binary)
+      return NULL;
+   binary->stage = uncompiled->type;
+   binary->so = uncompiled;
+
+   blob_copy_bytes(blob, &binary->b.info, sizeof(binary->b.info));
+   size_t size = binary->b.info.binary_size;
+   if (blob->overrun || size > (size_t)(blob->end - blob->current))
+      goto fail;
+
+   if (uncompiled->type == MESA_SHADER_VERTEX ||
+       uncompiled->type == MESA_SHADER_TESS_EVAL ||
+       uncompiled->type == MESA_SHADER_FRAGMENT) {
+
+      binary->b.binary = malloc(size ? size : 1);
+      if (!binary->b.binary)
+         goto fail;
+      blob_copy_bytes(blob, binary->b.binary, size);
+
+      if (size) {
+         binary->bo = agx_bo_create(&screen->dev, size, 0,
+                                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+         void *mapped = binary->bo ? agx_bo_map(binary->bo) : NULL;
+         if (!mapped)
+            goto fail;
+         memcpy(mapped, binary->b.binary, size);
+      }
+   } else if (size) {
+      binary->bo = agx_bo_create(&screen->dev, size, 0,
+                                 AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+      void *mapped = binary->bo ? agx_bo_map(binary->bo) : NULL;
+      if (!mapped)
+         goto fail;
+      blob_copy_bytes(blob, mapped, size);
+   }
+
+   blob_copy_bytes(blob, &binary->uvs, sizeof(binary->uvs));
+   blob_copy_bytes(blob, &binary->attrib_components_read,
+                   sizeof(binary->attrib_components_read));
+   blob_copy_bytes(blob, &binary->epilog_key, sizeof(binary->epilog_key));
+   binary->push_range_count = blob_read_uint32(blob);
+   if (binary->push_range_count > ARRAY_SIZE(binary->push))
+      goto fail;
+   blob_copy_bytes(blob, binary->push,
+                   sizeof(binary->push[0]) * binary->push_range_count);
+
+   if (is_root && uncompiled->type == MESA_SHADER_GEOMETRY) {
+      blob_copy_bytes(blob, &binary->gs, sizeof(binary->gs));
+      binary->pre_gs = read_shader(screen, blob, uncompiled, false);
+      if (!binary->pre_gs)
+         goto fail;
+
+      if (blob_read_uint8(blob)) {
+         binary->gs_copy = read_shader(screen, blob, uncompiled, false);
+         if (!binary->gs_copy)
+            goto fail;
+      }
+
+      if (blob_read_uint8(blob)) {
+         binary->gs_count = read_shader(screen, blob, uncompiled, false);
+         if (!binary->gs_count)
+            goto fail;
+      }
+   }
+
+   if (blob->overrun)
+      goto fail;
+   return binary;
+
+fail:
+   agx_win32_free_read_shader(&screen->dev, binary);
+   return NULL;
+'''
+
+VARIANT_CACHE_STORE = r'''
+   if (!screen || !binary)
+      return;
+
+   uint8_t data[AGX_WIN32_VARIANT_KEY_MAX];
+   size_t size = agx_win32_variant_key(&screen->dev, uncompiled, key, data);
+   if (!size)
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+
+   write_shader(&blob, binary, uncompiled->type == MESA_SHADER_GEOMETRY);
+
+   if (!blob.out_of_memory)
+      agx_win32_variant_cache_put(data, size, blob.data, blob.size);
+   blob_finish(&blob);
+'''
+
+VARIANT_CACHE_RETRIEVE = r'''
+   uint8_t data[AGX_WIN32_VARIANT_KEY_MAX];
+   size_t size = agx_win32_variant_key(&screen->dev, uncompiled, key, data);
+   if (!size)
+      return NULL;
+
+   size_t blob_size = 0;
+   void *buffer = agx_win32_variant_cache_get(data, size, uncompiled->nir_blake3,
+                                              &blob_size);
+   if (!buffer)
+      return NULL;
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, buffer, blob_size);
+
+   struct agx_compiled_shader *binary =
+      read_shader(screen, &blob, uncompiled, true);
+   if (binary && blob.current != blob.end) {
+      agx_win32_free_read_shader(&screen->dev, binary);
+      binary = NULL;
+   }
+
+   free(buffer);
+   return binary;
+'''
+
+
+def project_variant_cache(state, disk_cache, disk_cache_h):
+    """Route agx_get_shader_variant's retrieve/store to a process-lifetime,
+    in-memory store (winsys/agx_win32_variant_cache.h).
+
+    EXP3199: every new shader object compiled every variant from NIR (no disk
+    cache in this build), explorer 27-45 compiles per virtual-desktop switch.
+    The stored value is Asahi's write_shader blob, read back by Asahi's
+    read_shader (with allocation failures checked); the key is Asahi's
+    agx_disk_cache_compute_key material plus the stage and the device inputs
+    of agx_compile_variant, compared on its full bytes (VARIANT_CACHE_KEY).
+    agx_disk_cache_init stays removed: there is no filesystem cache.
+    """
+    def replace_once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError('Ambiguous variant cache anchor: ' + old[:72])
+        return source.replace(old, new, 1)
+
+    def replace_body(source, signature, body):
+        if source.count(signature) != 1:
+            raise ValueError('Ambiguous variant cache function: ' + signature[:72])
+        start = source.index('{', source.index(signature)) + 1
+        depth, end = 1, start
+        while depth:
+            depth += {'{': 1, '}': -1}.get(source[end], 0)
+            end += 1
+        return source[:start] + body + source[end - 1:]
+
+    state = replace_once(state,
+        '      agx_disk_cache_store(screen->disk_cache, so, key, compiled);',
+        '      agx_disk_cache_store(screen, so, key, compiled);')
+    disk_cache_h = replace_once(disk_cache_h,
+        'void agx_disk_cache_store(struct disk_cache *cache,',
+        'void agx_disk_cache_store(struct agx_screen *screen,')
+    disk_cache = replace_once(disk_cache, '#include "agx_state.h"\n',
+        '#include "agx_state.h"\n#include "agx_win32_variant_cache.h"\n')
+    disk_cache = replace_once(disk_cache, '''static void
+write_shader(''', VARIANT_CACHE_KEY.lstrip('\n') + '''
+static void
+write_shader(''')
+    disk_cache = replace_body(disk_cache, '''static struct agx_compiled_shader *
+read_shader(struct agx_screen *screen, struct blob_reader *blob,
+            const struct agx_uncompiled_shader *uncompiled, bool is_root)''',
+        VARIANT_CACHE_READ)
+    disk_cache = replace_once(disk_cache, '''void
+agx_disk_cache_store(struct disk_cache *cache,''', '''void
+agx_disk_cache_store(struct agx_screen *screen,''')
+    disk_cache = replace_body(disk_cache, '''void
+agx_disk_cache_store(struct agx_screen *screen,''', VARIANT_CACHE_STORE)
+    disk_cache = replace_body(disk_cache, '''struct agx_compiled_shader *
+agx_disk_cache_retrieve(struct agx_screen *screen,''', VARIANT_CACHE_RETRIEVE)
+    return state, disk_cache, disk_cache_h
+
+
 def project_shader_failure(state, shader, device):
     """Project checked executable allocation through shader/device creation.
 
@@ -6654,6 +6921,19 @@ agx_win32_pack_image_view(void *texture, void *pbe, const struct pipe_image_view
                 target = out/path
                 target.write_text(content)
                 overlays.setdefault(path, {})['after_shader_failure'] = (
+                    hashlib.sha256(target.read_bytes()).hexdigest())
+            # EXP3199: process-lifetime in-memory variant store behind
+            # agx_disk_cache_store/retrieve (winsys/agx_win32_variant_cache.h)
+            cache_paths = (
+                'src/gallium/drivers/asahi/agx_state.c',
+                'src/gallium/drivers/asahi/agx_disk_cache.c',
+                'src/gallium/drivers/asahi/agx_disk_cache.h')
+            projected = project_variant_cache(*((out/path).read_text()
+                                                for path in cache_paths))
+            for path, content in zip(cache_paths, projected):
+                target = out/path
+                target.write_text(content)
+                overlays.setdefault(path, {})['after_variant_cache'] = (
                     hashlib.sha256(target.read_bytes()).hexdigest())
             for kind, path in enumerate((
                     'src/gallium/drivers/asahi/agx_batch.c',
