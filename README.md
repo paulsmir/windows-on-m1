@@ -4,8 +4,6 @@ Native Windows 11 ARM64 on the 2020 M1 MacBook Air (`j313`, Apple T8103): no vir
 Windows runs from the internal SSD with all eight CPU cores, the built-in keyboard and trackpad,
 USB, and an **Apple GPU driver written for Windows from scratch**.
 
-![GravityMark Direct3D 12, 1920x1080, 100,000 asteroids: score 5,396 on Windows 11 on an M1 MacBook Air](documentation/images/gravitymark-d3d12-fhd-5396.jpg)
-
 > **Experimental.** This project exposes the internal SSD to experimental firmware and a custom
 > NVMe bridge, and the GPU driver is development-grade. A wrong `diskpart` command can destroy
 > macOS, Recovery, or the Asahi boot environment. Keep a complete backup and read the whole
@@ -18,11 +16,17 @@ USB, and an **Apple GPU driver written for Windows from scratch**.
 | Boot | Windows 11 ARM64 boots from the internal Apple SSD through Project Mu firmware and a small m1n1-based hypervisor |
 | CPU | all 8 cores (4 Firestorm performance + 4 Icestorm efficiency), with Windows efficiency classes |
 | Storage | **native Apple SSD driver (AppleAns)**: 3.4 GB/s read, 2.4 GB/s write, 94k random 4K IOPS; the hypervisor NVMe bridge remains as emergency recovery |
-| Input | USB, built-in keyboard and Precision Touchpad (own SPI-HID driver) |
+| Keyboard and trackpad | USB, built-in keyboard and Precision Touchpad through the own SPI-HID driver **AppleInput** (standing build AI-068bbbfa), Fn+F5/F6 included |
+| Keyboard backlight | own driver, standing build **BL-dee0c2e0**: the level persists, Fn keys work in both directions |
+| Power and battery | own SMC driver **AppleSmc 0.1.0.23** (standing): battery shown in Windows, sensors, core parking setting; sleep is S0 Low Power Idle only (S1–S3 off); lid close and sleep are not validated yet |
 | Display | internal panel through Apple's display coprocessor (DCP) |
 | **GPU** | own WDDM driver, standing package **30.0.3086.0**: **Direct3D 12 at feature level 12_1**, Direct3D 11, OpenGL 2.1 (also for x86 apps under emulation), desktop composition (DWM) on the GPU |
-| Wi-Fi | own WiFiCx driver for the Broadcom BCM4378, **AppleBcmWlan 0.1.72.0**, with automatic regulatory country (802.11d / the access point's country element), validated in EXP3164; Bluetooth through its own driver on the same chip |
-| Benchmarks | GravityMark D3D12 gate run: **9,287 / 9,264** with driver 30.0.3086.0 vs about **10,100** under macOS Metal on the same machine; 3DMark Night Raid completes; Counter-Strike 1.6 (OpenGL, x86) about 47 FPS in its timedemo |
+| Wi-Fi | own WiFiCx driver for the Broadcom BCM4378, **AppleBcmWlan 0.1.72.0**, with automatic regulatory country (802.11d / the access point's country element), validated in EXP3164; WPA3 and roaming are not in the standing product |
+| Bluetooth | own driver on the same chip, **AppleBcmBt 0.0.20.0** (standing): radio, Bluetooth LE mouse pairing, reconnect after a restart; Bluetooth audio is not validated |
+| Audio | **in progress** (branch only): wired headphone playback, jack detection and the microphone work on a separate firmware image; the built-in speakers still produce **distorted** sound |
+| USB-C / Thunderbolt | diagnostics only; an external display works only from m1n1, not yet from Windows (branch only) |
+| Webcam | **in progress** (branch only): the ISP firmware boots and the sensor is detected, no image yet |
+| Benchmarks | GravityMark D3D12 1280x720: **9,287 / 9,264** with driver 30.0.3086.0 vs about **10,100** under macOS Metal on the same machine (**about 92 %**); 3DMark Night Raid completes; Counter-Strike 1.6 (OpenGL, x86) about 47 FPS in its timedemo |
 | Standalone | basic system boots standalone; the GPU, Wi-Fi and native-SSD profile is ported to a standalone m1n1 image but **not yet run on hardware** ([details](docs/STANDALONE_BOOT.md)) |
 
 ### Standing GPU driver 30.0.3086.0 (December 2026)
@@ -46,19 +50,31 @@ Known issues:
 - The remaining gap to macOS is mostly shader code quality; two compiler levers are prepared on
   branch `gpu/cf-lever`, not yet tested on hardware.
 
-### GPU performance (November 2026 measurement)
+### GPU performance (December 2026)
+
+GravityMark, Direct3D 12, 1280x720, 100,000 asteroids, temporal anti-aliasing off, compared with
+macOS + Metal **on the same MacBook Air**:
+
+| Measurement | Windows (this driver) | macOS + Metal | Ratio |
+|---|---|---|---|
+| December 2026, driver 30.0.3086.0 (EXP3201) | **9,287 / 9,264** | about 10,100 (EXP2831/EXP3005/EXP3106/EXP3161: 10,096–10,140) | **about 92 %** |
+| November 2026 (EXP2961, 2026-11-26) | 8,843 | about 10,100 | — |
+
+#### History: early November 2026
 
 GravityMark 1.89, Direct3D 12, 100,000 asteroids, temporal anti-aliasing off, windowed, compared
-with macOS 15 + Metal **on the same MacBook Air**:
+with macOS 15 + Metal on the same MacBook Air (early-November driver):
 
 | Resolution | Windows (this driver) | macOS + Metal | Ratio |
 |---|---|---|---|
 | 1920x1080 | **5,396** (32.3 FPS) | 7,814 (46.8 FPS) | 69 % |
 | 1280x720 | **6,769** (40.5 FPS) | 9,946 (59.5 FPS, near the 60 Hz cap) | 68 % |
 
-![GravityMark 1920x1080 score by day, approaching the macOS reference](documentation/images/gravitymark-fhd-progress.svg)
+![GravityMark Direct3D 12, 1920x1080, 100,000 asteroids: score 5,396 on Windows 11 on an M1 MacBook Air (early November 2026)](documentation/images/gravitymark-d3d12-fhd-5396.jpg)
 
-One month earlier the same driver needed about 30 seconds to redraw the desktop. Recent gains came
+![GravityMark 1920x1080 score by day, approaching the macOS reference (early November 2026)](documentation/images/gravitymark-fhd-progress.svg)
+
+One month before that the same driver needed about 30 seconds to redraw the desktop. The gains came
 from measuring the whole frame and removing waits between GPU jobs: giving compute work its own
 firmware queue, keeping GPU address spaces resident, and compiler fixes.
 
@@ -84,7 +100,7 @@ drivers, and the same Windows installation still boots through the bridge for re
 | Random 4K | **94k IOPS** |
 
 <details>
-<summary>1280x720 result</summary>
+<summary>Early-November 1280x720 result</summary>
 
 ![GravityMark Direct3D 12, 1280x720, 100,000 asteroids: score 6,769](documentation/images/gravitymark-d3d12-hd-6769.jpg)
 
@@ -116,23 +132,22 @@ ledgers on the development branches.
 
 ## Next steps
 
-**Main goal: the same GPU performance as macOS on the same machine.** Per-dispatch measurements on
-macOS (same MacBook Air) show that almost the whole gap is compute: every large compute kernel of
-GravityMark runs about 2x faster under Metal although the machine code is the same. A pointer-chase
-test on both systems narrows it down to GPU memory access: bandwidth is equal, but under Windows
-each load that moves to another 16 KiB page costs ~600 ns instead of ~65 ns, i.e. the GPU keeps
-almost none of its address translations. The current suspect is TLB invalidations of the Windows
-guest reaching the GPU (both run as VMID 0 under the hypervisor); the fix being tested gives the
-guest its own VMID.
+**Main goal: the same GPU performance as macOS on the same machine** (now about 92 %).
+Per-dispatch timing (EXP3180) shows that the remaining gap is mostly in two compute shaders (the
+C0 and C2 groups, each about 1.5x Apple's time, together 59 % of the compute gap). A binary
+transplant test (EXP3187) puts about 70 % of the top kernel's gap in the code our shader compiler
+generates and about 30 % in the rest of the stack. Two compiler levers measured on that kernel
+(−0.07 ms and −0.06 ms) are on branch `gpu/cf-lever`, not yet tested in a full performance pair.
+A shader variant cache for the late taskbar redraw after desktop switches is on branch
+`gpu/variant-cache`, not yet tested.
 
 Then the rest of the laptop:
 
-- **External display.**
-- **Sound.**
-- **Keyboard backlight**: works on the bench in every standard boot, Windows Dynamic Lighting
-  slider included (`docs/drivers/kbd-backlight/DESIGN.md`); Fn keys, sleep and the recovery
-  profile are still open.
-- **Built-in camera.**
+- **External display** from Windows (USB-C / Thunderbolt; works from m1n1 only so far).
+- **Sound:** fix the distorted built-in speakers and bring the audio firmware image to the standing
+  profile.
+- **Built-in camera:** first image.
+- **Sleep and lid:** validate lid close and sleep (S0 Low Power Idle).
 - **GPU without the second Mac:** run the standalone image (M3 replay, then the first cold boot;
   see [Standalone boot](docs/STANDALONE_BOOT.md)).
 - More applications and games, then installable packages.
@@ -169,13 +184,28 @@ Then the rest of the laptop:
 
 ## Repository layout
 
-- `m1n1_windows/` — pinned hypervisor fork submodule (the standing image's lineage). New m1n1 work is
-  on branches of [paulsmir/m1n1_windows](https://github.com/paulsmir/m1n1_windows):
-  `standalone/standing-port` (standalone profile, M1/M2), `standalone/working-profile` (its
-  predecessor) and `hv/vgic-psci-robust` (vGIC/PSCI hardening).
+- `m1n1_windows/` — pinned hypervisor fork submodule at **57541fa9**, the source of the standing
+  m1n1 image (23e826a5, EXP3065/EXP3066). Self-boot work is on branches of
+  [paulsmir/m1n1_windows](https://github.com/paulsmir/m1n1_windows): `standalone/standing-port`
+  (standalone profile, M1/M2), `standalone/working-profile` (its predecessor) and
+  `hv/vgic-psci-robust` (vGIC/PSCI hardening); see [Standalone boot](docs/STANDALONE_BOOT.md).
 - `mu/` — pinned Apple Silicon Project Mu fork submodule.
-- `drivers/` — Windows drivers: built-in input, the native SSD driver, Wi-Fi/Bluetooth and the Apple
-  GPU driver (standing package 30.0.3086.0 is on `main`; experimental lines stay on `gpu/*` branches).
+- `drivers/` — Windows drivers. On `main` (standing versions):
+  - Apple GPU (AppleAgx 30.0.3086.0);
+  - Wi-Fi (AppleBcmWlan 0.1.72.0) and Bluetooth (AppleBcmBt 0.0.20.0);
+  - native SSD (AppleAns 0.4.8.9);
+  - keyboard and trackpad (AppleInput AI-068bbbfa) and keyboard backlight (BL-dee0c2e0);
+  - power, battery and sensors (AppleSmc 0.1.0.23).
+
+  Work in progress stays on branches:
+  - `claude/driver-audio-63dee2`, `audio/receipts-exp2770` — audio (headphones work, speakers
+    distorted; needs a firmware image that is not standing);
+  - `claude/driver-usb-0460ed` — USB-C port observer;
+  - `claude/driver-webcam-8e1efe` — webcam (ISP boots, no image yet);
+  - `claude/driver-tb-extdisplay-3a73cc`, `tbx/kmd-second-target` — Thunderbolt and external display;
+  - `gpu/cf-lever`, `gpu/variant-cache` — GPU compiler levers and shader variant cache;
+  - `driver-power/head-8e2e0ba2d`, `claude/driver-bluetooth-6b4bd6`, `ans/align16-guard` — newer
+    power, Bluetooth (0.0.21–0.0.23) and SSD changes without a hardware result.
 - `scripts/` — build, ESP-install, standalone, and assisted-mode entry points.
 - `tools/` — layout, packaging, and analysis tools.
 - `config/j313-guest-layout.json` — canonical guest physical-memory contract.
