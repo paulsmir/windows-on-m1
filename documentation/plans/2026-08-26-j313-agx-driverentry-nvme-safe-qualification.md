@@ -40,7 +40,7 @@ PowerShell/PnPUtil, Windows Event Log and public assisted launcher.
 - Record: `investigation/EXPERIMENTS.md`
 
 **Interfaces:**
-- Consumes: live stable Windows over SSH at `pavel@192.168.1.37`.
+- Consumes: live stable Windows over SSH at `<guest>`.
 - Produces: exact zero-state proof for APPL0002, AppleAgx package and pinned signers.
 
 - [x] Remove only old `oem17.inf` using ordinary deletion and the permitted

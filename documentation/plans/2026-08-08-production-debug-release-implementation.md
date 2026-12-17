@@ -304,7 +304,7 @@ Run on the development host:
 ```sh
 scp -i "$HOME/.ssh/air" \
   .local/validated-artifacts/boot-physical-production.bin \
-  pavel@192.168.1.35:~/boot-physical-production.bin
+  <guest>:~/boot-physical-production.bin
 ```
 
 - [ ] **Step 2: Validate and install locally on the Air**

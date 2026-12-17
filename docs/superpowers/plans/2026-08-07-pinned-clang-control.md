@@ -123,8 +123,8 @@ Expected: parser output starts with `flags=0x11`; all four SHA-256 values are re
 Run from the development Mac:
 
 ```bash
-scp -i $HOME/.ssh/air .local/clang22-control/boot.bin pavel@192.168.1.35:~/boot-clang22-control.bin
-ssh -i $HOME/.ssh/air pavel@192.168.1.35 'shasum -a 256 ~/boot-clang22-control.bin'
+scp -i $HOME/.ssh/air .local/clang22-control/boot.bin <guest>:~/boot-clang22-control.bin
+ssh -i $HOME/.ssh/air <guest> 'shasum -a 256 ~/boot-clang22-control.bin'
 ```
 
 Expected: the remote SHA-256 exactly matches Task 1.

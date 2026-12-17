@@ -87,7 +87,7 @@ architect checkout retained its pre-existing dirty state. The dry-run branch is
 preserved and the temporary worktree is removed.
 
 `AD04-CLANG-DISCRIMINATOR` is prepared in `agent/devstral-mechanical`, but has
-not been dispatched: FRYZZING SSH `192.168.1.24:22` returned `No route to host`
+not been dispatched: FRYZZING SSH `<builder>:22` returned `No route to host`
 and no local `127.0.0.1:11434` Ollama tunnel was listening. Do not substitute a
 different model/tier or run the task manually; revalidate this control plane,
 then dispatch the unchanged Tier C contract.

@@ -33,7 +33,7 @@ This is the bounded session entry point. Detailed history is append-only in
 
 ## Live machine
 
-- Host: `DESKTOP-LS9L95M`, SSH `pavel@192.168.1.37`.
+- Host: `DESKTOP-LS9L95M`, SSH `<guest>`.
 - Boot mode: assisted G2, display `both`, eight logical processors.
 - m1n1 artifact SHA-256:
   `c7232200573956155c48ddf441723df21e5d8bfee069bf33b36b6b6065d36846`.

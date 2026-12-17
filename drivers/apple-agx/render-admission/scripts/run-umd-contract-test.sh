@@ -13,7 +13,7 @@
 # Exit status: 0 PASS, 1 FAIL, 64 usage, 75 builder busy, other: transport error.
 set -euo pipefail
 
-builder="pauls@192.168.1.24"
+builder="${AGX_BUILDER_SSH:?set AGX_BUILDER_SSH=user@host}"
 key="${UMD_CONTRACT_BUILDER_KEY:-$HOME/.ssh/windows_builder}"
 ssh_opts=(-o ConnectTimeout=8 -o BatchMode=yes -o LogLevel=ERROR -i "$key")
 

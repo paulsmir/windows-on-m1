@@ -27,11 +27,11 @@ no fresh Events41/1001/129. This is historical verified state, not a current pol
 No hardware launch or installation occurred during subsequent AD04 work.
 No next installable hardware candidate is prepared.
 
-Air SSH: `pavel@192.168.1.37`, identity `$HOME/.ssh/air`;
+Air SSH: `<guest>`, identity `$HOME/.ssh/air`;
 use `-o BatchMode=yes -o ConnectTimeout=8` and
 `-o UserKnownHostsFile=.local/experiments/EXP641-standard-present/air_known_hosts`.
 Default known_hosts has a conflicting old host identity; do not disable checking.
-Builder: `pauls@192.168.1.24` (FRYZZING),
+Builder: `<builder>` (FRYZZING),
 identity `$HOME/.ssh/windows_builder`, same bounded SSH options.
 
 ## Hardware proven — do not repeat

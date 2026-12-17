@@ -30,7 +30,7 @@ Read it, `AGENTS.md`, `investigation/GPU_CURRENT_STATE.md` and the newest
    root setter has a graphics twin.
 5. Tests: `cd tests && python3 -m unittest test_d3d12_abi_gate test_d3d12_native_owner`
    (add tests only for real bugs / deterministic invariants).
-6. Builder compile gate (`B=pauls@192.168.1.24`, `K=~/.ssh/windows_builder`,
+6. Builder compile gate (`B=<builder>`, `K=~/.ssh/windows_builder`,
    quote `"${B}:..."` in zsh): copy the DDI and winsys files into
    `syncheck-d3d12/`, run `syncheck-d3d12.ps1` -> three `rc=0`.
 7. Probe step (`drivers/apple-agx/windows/icd/agx_d3d12_probe.c`, fresh

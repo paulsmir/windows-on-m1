@@ -14,7 +14,7 @@ G() { perl -e 'alarm 60; exec @ARGV' $T/airssh -o ConnectTimeout=8 "$@" 2>/dev/n
 H='C:/Program Files (x86)/Steam/steamapps/common/Half-Life/cstrike'
 [ "$(G "powershell -NoProfile -Command \"Test-Path '$H/agxbench.dem'\"")" = True ] || { echo CS_BENCH_FAIL demo-missing; exit 0; }
 $T/airscp $B/cs-bench.ps1 $B/$MS "$AGX_GUEST_SSH:$AGX_GUEST_HOME"/ >/dev/null 2>&1 || { echo CS_BENCH_FAIL copy; exit 0; }
-$T/airscp $B/agxbench_play.cfg "pavel@192.168.1.37:$H/agxbench_play.cfg" >/dev/null 2>&1 || { echo CS_BENCH_FAIL copy-cfg; exit 0; }
+$T/airscp $B/agxbench_play.cfg "${AGX_GUEST_SSH:?set AGX_GUEST_SSH=user@host}:$H/agxbench_play.cfg" >/dev/null 2>&1 || { echo CS_BENCH_FAIL copy-cfg; exit 0; }
 $T/airscp $S/arm-task.ps1 "$AGX_GUEST_SSH:$AGX_GUEST_HOME"/arm-task.ps1 >/dev/null 2>&1 || { echo CS_BENCH_FAIL copy-arm; exit 0; }
 G "powershell -NoProfile -Command \"Remove-Item C:\\Users\\pavel\\cs-bench.log -EA 0\"" >/dev/null
 G "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\Users\\pavel\\arm-task.ps1 -Name AgxCsBench -Script C:\\Users\\pavel\\$MS" >/dev/null

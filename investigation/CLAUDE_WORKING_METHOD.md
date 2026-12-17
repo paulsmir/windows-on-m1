@@ -24,7 +24,7 @@ newest EXPERIMENTS.md entries, then what Codex did since (git log, CHANGES.csv).
 5. Tests: tests/test_d3d12_abi_gate.py + tests/test_d3d12_native_owner.py
    (run from tests/: `python3 -m unittest test_d3d12_abi_gate test_d3d12_native_owner`).
    Add a test only for a real bug or deterministic invariant.
-6. Compile gate on the builder (B=pauls@192.168.1.24, K=~/.ssh/windows_builder;
+6. Compile gate on the builder (B=<builder>, K=~/.ssh/windows_builder;
    in zsh quote "${B}:path"):
    scp d3d12/agx_d3d12_ddi.cpp -> syncheck-d3d12/d3d12/, winsys agx_d3d12_windows.{cpp,h}
    -> syncheck-d3d12/mesa/winsys/, then

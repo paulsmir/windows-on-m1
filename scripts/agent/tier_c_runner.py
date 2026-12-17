@@ -35,7 +35,7 @@ def command_for(command_id, repo):
         "LOCAL_MUTATE_FORBIDDEN": [python, "-c", "from pathlib import Path; Path('forbidden.txt').write_text('worker\\n')"],
         "FRYZZING_VERIFY_CLANG": [
             "ssh", "-i", os.path.expanduser("~/.ssh/windows_builder"), "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=8", "pauls@192.168.1.24",
+            "-o", "ConnectTimeout=8", os.environ.get("AGX_BUILDER_SSH", "AGX_BUILDER_SSH-unset"),
             f'cmd /c "{BUILDER}\\AD04-asahi-windows-compiler\\llvm20\\bin\\clang-cl.exe --version"',
         ],
     }

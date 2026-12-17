@@ -367,7 +367,7 @@ devstral-small-2:24b-instruct-2512-q4_K_M
 Inference machine:
 
 FRYZZING
-192.168.1.24
+<builder>
 
 SSH user:
 

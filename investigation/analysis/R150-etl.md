@@ -2,7 +2,7 @@
 
 2026-09-28. No Air contact, proxy access, hardware run, package operation,
 production edit, persistent-builder-tree edit, or commit. Decoder execution was
-limited to `pauls@192.168.1.24:C:\agx\r150-etl` using saved evidence.
+limited to `<builder>:C:\agx\r150-etl` using saved evidence.
 
 **The saved EXP864 ETL is the GPU-hidden recovery boot, so it cannot establish
 EXP864's original DMA, preemption, fence, or firmware timeline.** This corrects

@@ -2276,8 +2276,8 @@ c2eb9203ab6c75725e3d9754e9b4c8b6dd89116eb6e012c6231dbb82bc3f0744;
 - Full1463hostsuite1617/219.389s EXACT117old67fail50error18skip/noaddedremoved/13postpinsMATCH;
  NOTwhole-suiteGREEN. Originalprojector189c08a0/source-rootbuilders e4433190 qualifiedGPU1471.
  No broadtestrepeatabsentnewchange/failure. tests/test_change_ledger2PASSafterrows; append40charcommits.
-- RootTandem airssh/airscp `$HOME/public_windows/.local/tandem`, guestpavel@192.168.1.37.
- Builderpauls@192.168.1.24/key~/.ssh/windows_builder. Bareairaliasunconfigured.
+- RootTandem airssh/airscp `$HOME/public_windows/.local/tandem`, guest<guest>.
+ Builder<builder>/key~/.ssh/windows_builder. Bareairaliasunconfigured.
  BeforephysicalaskcheckguestSSH ANDproxy/vUARTUSB/ownedlauncher; neveraskalreadyRunningproxy.
  Normalvisible recovery ownsorderedreboots/disable/exactpackagecleanup; no manualprereboot/fakePID/
  broadforeignkill/ordinaryGPU-hiddenboot. Pinnedhost10f requiresownexactlauncheror guardedNO_HOST_OWNER.
@@ -2366,7 +2366,7 @@ c2eb9203ab6c75725e3d9754e9b4c8b6dd89116eb6e012c6231dbb82bc3f0744;
 
 ## Continuation constraints and paths
 
-- Builder192.168.1.24 pauls/key~/.ssh/windows_builder. EXP1450 proved old22:55
+- Builder<builder> pauls/key~/.ssh/windows_builder. EXP1450 proved old22:55
   broad readonly PowerShell41676 orphaned after SSH timeout, consuming104GB.
   Exact command hash/source/time matched; native taskkill ONLY41676 succeeded,
   post freephysical23.6GB/freevirtual21.2GB. User intervention no longer needed.

@@ -2,7 +2,7 @@
   "kernel_sha256": "03d421e1c00558795220a10f0ff8e790a6d3dea868a31520dfb0bb34a3193b20",
   "debugger": "10.0.26100.6584 AMD64",
   "symbols": "package865 private PDB, no forced loading",
-  "operations": "Read-only saved kernel dump on Windows builder 192.168.1.24; no Air access",
+  "operations": "Read-only saved kernel dump on Windows builder <builder>; no Air access",
   "outputs": [
     {
       "source": "$HOME/public_windows/.local/experiments/R151-dump/correlate.txt",
