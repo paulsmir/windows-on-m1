@@ -2915,8 +2915,10 @@ VOID AdmissionRememberDriverObject(_In_ PDRIVER_OBJECT DriverObject);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AdmissionStopDeviceInternal(_Inout_ ADMISSION_CONTEXT *Context,
                                      _Inout_ ADMISSION_STOP_EVENT *Event);
+/* 3085: DriverEntry keeps the service key path for the stop-ring mirror. */
+VOID AdmissionRememberServicePath(_In_ PUNICODE_STRING RegistryPath);
 _IRQL_requires_(PASSIVE_LEVEL)
-VOID AdmissionRecordStopReceipt(_In_ PDEVICE_OBJECT DeviceObject,
+VOID AdmissionRecordStopReceipt(_In_opt_ PDEVICE_OBJECT DeviceObject,
                                 _In_ const ADMISSION_STOP_EVENT *Event);
 /* PD-1c (KMD-D2): body of DxgkDdiStopDeviceAndReleasePostDisplayOwnership. */
 _IRQL_requires_(PASSIVE_LEVEL)

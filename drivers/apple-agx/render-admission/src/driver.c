@@ -126,6 +126,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   (void)AdmissionNativeStagingInitialize();
 #endif
   AdmissionRememberDriverObject(DriverObject);
+  AdmissionRememberServicePath(RegistryPath);
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (!NT_SUCCESS(status)) AdmissionNativeStagingUninitialize();
