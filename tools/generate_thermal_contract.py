@@ -81,6 +81,11 @@ def validate(c):
             bad = set(ov) - ZONE_OVERRIDES
             if bad:
                 raise ValueError(f"profile {name} zone {zn}: not overridable {sorted(bad)}")
+            if "passive" in ov:
+                if ov["passive"] is not False:
+                    raise ValueError(f"profile {name} zone {zn}: passive may only be false (no passive trip)")
+                if set(ov) - {"passive", "why"}:
+                    raise ValueError(f"profile {name} zone {zn}: passive false carries no passive constants")
     for z in c["zones"]:
         if not re.fullmatch(r"[A-Z0-9_]{4}", z["name"]):
             raise ValueError(f"zone name {z['name']}")
@@ -94,7 +99,7 @@ def validate(c):
         for ez in [effective_zone(c, z, pn) for pn in profiles] or [z]:
             check_zone_numbers(ez)
         for ez in [effective_zone(c, z, pn) for pn in profiles] or [z]:
-            if ez.get("psl") not in groups:
+            if is_passive(ez) and ez.get("psl") not in groups:
                 raise ValueError(f"zone {z['name']}: psl must name a processor group")
         crt = z.get("crt_c")
         if crt is not None:
@@ -115,7 +120,13 @@ def validate(c):
 # tenths of a second ... Must be greater than zero"; the minimum throttle limit is "a percentage";
 # _TC1/_TC2 have no documented range (Microsoft thermal design guide), so non-negative integers.
 # A profile may also move a zone's _PSL to another per-machine processor group (psl).
-ZONE_OVERRIDES = {"psv_c", "tc1", "tc2", "tsp_ds", "mtl_pct", "psl", "why"}
+# "passive": false removes the zone's passive trip (_PSV/_TC1/_TC2/_TSP/_PSL); the zone keeps _DEP/_DSM so
+# Windows still reads its temperature (architect go 2026-11-27, profile t1p).
+ZONE_OVERRIDES = {"psv_c", "tc1", "tc2", "tsp_ds", "mtl_pct", "psl", "why", "passive"}
+
+
+def is_passive(z):
+    return z.get("passive", True) is not False
 
 
 def zone_processors(c, z):
@@ -145,11 +156,21 @@ def check_zone_numbers(z):
 
 
 def zone_numbers(c, z, profile):
+    """(_PSV dK or 0 when the zone has no passive trip, _CRT dK or 0)."""
     p = c["profiles"][profile]
     z = effective_zone(c, z, profile)
     psv = p.get("psv_override_c", z["psv_c"])
     crt = z.get("crt_c")
-    return dk(psv), (dk(crt) if crt is not None else 0)
+    return (dk(psv) if is_passive(z) else 0), (dk(crt) if crt is not None else 0)
+
+
+def failsafe_dk(c, z, profile):
+    """Sensor fail-safe = the zone's _PSV + 2 K. A zone without a passive trip keeps its machine row's value
+    (_PSV of the row + 2 K): the reading then drives no trip, and the sensor block stays byte-identical."""
+    p = c["profiles"][profile]
+    ez = effective_zone(c, z, profile)
+    psv = p.get("psv_override_c", ez["psv_c"]) if is_passive(ez) else z["psv_c"]
+    return dk(psv) + FAILSAFE_ABOVE_PSV_DK
 
 
 def render(c, profile):
@@ -167,7 +188,7 @@ def render(c, profile):
     for s in c["sensors"]:
         z = zone_of.get(s["name"])
         psv_dk, crt_dk = zone_numbers(c, z, profile) if z else (0, 0)
-        failsafe = psv_dk + FAILSAFE_ABOVE_PSV_DK
+        failsafe = failsafe_dk(c, z, profile) if z else FAILSAFE_ABOVE_PSV_DK
         out += [
             f"// sensor {s['name']} ({s['role']}): {s['why']}",
             f"Device ({s['name']})",
@@ -218,17 +239,19 @@ def render(c, profile):
             "        }",
             "        Return (Buffer (One) { 0x00 })",
             "    }",
-            f"    Name (_PSV, {psv_dk})",
         ]
+        if is_passive(z):
+            out.append(f"    Name (_PSV, {psv_dk})")
         if crt_dk:
             out.append(f"    Name (_CRT, {crt_dk})")
-        out += [
-            f"    Name (_TC1, {z['tc1']})",
-            f"    Name (_TC2, {z['tc2']})",
-            f"    Name (_TSP, {z['tsp_ds']})",
-            f"    Name (_PSL, Package () {{ {psl} }})",
-            "}",
-        ]
+        if is_passive(z):
+            out += [
+                f"    Name (_TC1, {z['tc1']})",
+                f"    Name (_TC2, {z['tc2']})",
+                f"    Name (_TSP, {z['tsp_ds']})",
+                f"    Name (_PSL, Package () {{ {psl} }})",
+            ]
+        out.append("}")
     return "\n".join(out) + "\n"
 
 

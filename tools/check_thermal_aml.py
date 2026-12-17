@@ -18,6 +18,7 @@ types come from the Microsoft pages (quotes in docs/drivers/power/PWR11_THERMAL_
   _PSL                    Package of references to processor devices (_HID ACPI0007), exactly the
                           per-machine processor group the zone's (profile) row names
   _CRT                    absent unless the profile row sets crt_c; _HOT absent
+  passive false (profile) _PSV _TC1 _TC2 _TSP _PSL all absent on that zone (t1p)
   _TMP _TZP _TZD          presence reported only (absence of _TMP stays UNVERIFIED, not a gate)
 Exit 0 = every check passed; 1 = a check failed; 2 = tool or input error.
 """
@@ -136,16 +137,21 @@ def check(c, profile, amls):
         t, v = r[(n, "_DEP")]
         want(t == "Package" and re.search(rf"Object Reference.*Name {z['sensor']} Device", v) is not None,
              (n, "_DEP"), f"{t} (Package of references with {z['sensor']})")
-        want(integer((n, "_PSV")) == psv_dk, (n, "_PSV"), f"{r[(n, '_PSV')][0]} (Integer {psv_dk})")
-        want(integer((n, "_TC1")) == z["tc1"], (n, "_TC1"), f"{r[(n, '_TC1')][0]} (Integer {z['tc1']})")
-        want(integer((n, "_TC2")) == z["tc2"], (n, "_TC2"), f"{r[(n, '_TC2')][0]} (Integer {z['tc2']})")
-        tsp = integer((n, "_TSP"))
-        want(tsp == z["tsp_ds"] and tsp > 0, (n, "_TSP"), f"{r[(n, '_TSP')][0]} (Integer {z['tsp_ds']} > 0)")
-        t, v = r[(n, "_PSL")]
-        refs = re.findall(r"Object Reference.*Name (\w+) Device", v)
-        expect = [p.split(".")[-1] for p in gen.zone_processors(c, z)]
-        want(t == "Package" and refs == expect, (n, "_PSL"),
-             f"{t} {refs} (Package of processor references = group {z['psl']} {expect})")
+        if not gen.is_passive(z):
+            # profile without a passive trip for this zone (t1p): every passive object must be absent
+            for o in ("_PSV", "_TC1", "_TC2", "_TSP", "_PSL"):
+                want(r[(n, o)][0] == "NotFound", (n, o), f"{r[(n, o)][0]} (absent: no passive trip in this profile)")
+        else:
+            want(integer((n, "_PSV")) == psv_dk, (n, "_PSV"), f"{r[(n, '_PSV')][0]} (Integer {psv_dk})")
+            want(integer((n, "_TC1")) == z["tc1"], (n, "_TC1"), f"{r[(n, '_TC1')][0]} (Integer {z['tc1']})")
+            want(integer((n, "_TC2")) == z["tc2"], (n, "_TC2"), f"{r[(n, '_TC2')][0]} (Integer {z['tc2']})")
+            tsp = integer((n, "_TSP"))
+            want(tsp == z["tsp_ds"] and tsp > 0, (n, "_TSP"), f"{r[(n, '_TSP')][0]} (Integer {z['tsp_ds']} > 0)")
+            t, v = r[(n, "_PSL")]
+            refs = re.findall(r"Object Reference.*Name (\w+) Device", v)
+            expect = [p.split(".")[-1] for p in gen.zone_processors(c, z)]
+            want(t == "Package" and refs == expect, (n, "_PSL"),
+                 f"{t} {refs} (Package of processor references = group {z['psl']} {expect})")
         if crt_dk:
             want(integer((n, "_CRT")) == crt_dk, (n, "_CRT"), f"{r[(n, '_CRT')][0]} (Integer {crt_dk})")
         else:

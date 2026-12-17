@@ -12,6 +12,9 @@
  *
  * Build: clang -O2 -Wall -Wextra -o cpuload_mac cpuload_mac.c
  * Run:   ./cpuload_mac <threads> <seconds> > out.csv
+ * B17 (same hash code as the Windows b17bench): build with the shared portable SHA-256 and pass "i":
+ *        clang -O2 -Wall -Wextra -DWITH_SHA256_I -I../b17_cpubench -o cpuload_mac cpuload_mac.c ../b17_cpubench/sha256_i.c
+ *        ./cpuload_mac <threads> <seconds> i > out.csv
  */
 #include <CommonCrypto/CommonDigest.h>
 #include <pthread.h>
@@ -23,6 +26,9 @@
 #include <sys/qos.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef WITH_SHA256_I
+#include "sha256_i.h"
+#endif
 
 #define MAX_THREADS 64
 #define BUF_BYTES (8u * 1024u * 1024u)
@@ -30,6 +36,7 @@
 
 static atomic_ullong bytes_done[MAX_THREADS];
 static atomic_int stop_flag;
+static int use_i; /* 1: shared sha256_i instead of CC_SHA256 */
 
 struct worker {
     int idx;
@@ -50,7 +57,17 @@ static void *work(void *arg)
         buf[i] = (unsigned char)(x >> 16);
     }
     while (!atomic_load_explicit(&stop_flag, memory_order_relaxed)) {
-        CC_SHA256(buf, BUF_BYTES, md);
+#ifdef WITH_SHA256_I
+        if (use_i) {
+            sha256_i_ctx c;
+            size_t off;
+            sha256_i_init(&c);
+            for (off = 0; off < BUF_BYTES; off += 65536) /* 128 x 64 KiB updates, as b17bench */
+                sha256_i_update(&c, buf + off, 65536);
+            sha256_i_final(&c, md);
+        } else
+#endif
+            CC_SHA256(buf, BUF_BYTES, md);
         atomic_fetch_add_explicit(&bytes_done[w->idx], BUF_BYTES, memory_order_relaxed);
     }
     free(buf);
@@ -81,9 +98,18 @@ int main(int argc, char **argv)
     unsigned long long prev[MAX_THREADS] = {0};
     int n, seconds, i, rows = 0;
     double t0, last, total = 0.0;
-    if (argc != 3 || (n = atoi(argv[1])) < 1 || n > MAX_THREADS || (seconds = atoi(argv[2])) < 1) {
-        fprintf(stderr, "usage: cpuload_mac <threads 1..%d> <seconds>\n", MAX_THREADS);
+    if (argc < 3 || argc > 4 || (n = atoi(argv[1])) < 1 || n > MAX_THREADS || (seconds = atoi(argv[2])) < 1) {
+        fprintf(stderr, "usage: cpuload_mac <threads 1..%d> <seconds> [i]\n", MAX_THREADS);
         return 1;
+    }
+    if (argc == 4) {
+#ifdef WITH_SHA256_I
+        use_i = (strcmp(argv[3], "i") == 0);
+#endif
+        if (!use_i) {
+            fprintf(stderr, "option \"%s\" needs a build with -DWITH_SHA256_I\n", argv[3]);
+            return 1;
+        }
     }
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
     printf("utc,window_s");
@@ -125,7 +151,7 @@ int main(int argc, char **argv)
     atomic_store(&stop_flag, 1);
     for (i = 0; i < n; i++)
         pthread_join(th[i], NULL);
-    fprintf(stderr, "CPULOAD_DONE threads=%d seconds=%d rows=%d mean_total_mb_s=%.1f bufmib=8 impl=CC_SHA256\n",
-            n, seconds, rows, total / (last - t0));
+    fprintf(stderr, "CPULOAD_DONE threads=%d seconds=%d rows=%d mean_total_mb_s=%.1f bufmib=8 impl=%s\n",
+            n, seconds, rows, total / (last - t0), use_i ? "sha256_i" : "CC_SHA256");
     return 0;
 }

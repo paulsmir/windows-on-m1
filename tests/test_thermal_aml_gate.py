@@ -69,7 +69,8 @@ class ThermalAmlGate(unittest.TestCase):
                               ("J313AppleSmcThermalT2.asl.inc", "t2"),
                               ("J313AppleSmcThermalT1B.asl.inc", "t1b"),
                               ("J313AppleSmcThermalT1C.asl.inc", "t1c"),
-                              ("J313AppleSmcThermalT1E.asl.inc", "t1e")):
+                              ("J313AppleSmcThermalT1E.asl.inc", "t1e"),
+                              ("J313AppleSmcThermalT1P.asl.inc", "t1p")):
             self.assertEqual(self.run_gate(self.build((ACPI / name).read_text()), profile), 0, name)
 
     def test_exp2947_device_return_fails(self):
@@ -84,6 +85,11 @@ class ThermalAmlGate(unittest.TestCase):
         # T1E AML (TZCE _PSL = E cluster) checked against the T1 row (P cluster) must fail, and back
         self.assertEqual(self.run_gate(self.build((ACPI / "J313AppleSmcThermalT1E.asl.inc").read_text()), "t1"), 1)
         self.assertEqual(self.run_gate(self.build((ACPI / "J313AppleSmcThermalT1.asl.inc").read_text()), "t1e"), 1)
+
+    def test_t1p_passive_objects_must_be_absent(self):
+        # T1 AML (TZCP with _PSV) checked against t1p must fail, and T1P AML against t1 must fail
+        self.assertEqual(self.run_gate(self.build((ACPI / "J313AppleSmcThermalT1.asl.inc").read_text()), "t1p"), 1)
+        self.assertEqual(self.run_gate(self.build((ACPI / "J313AppleSmcThermalT1P.asl.inc").read_text()), "t1"), 1)
 
     def test_wrong_profile_numbers_fail(self):
         # T0 AML checked against the T1 profile: every _PSV differs

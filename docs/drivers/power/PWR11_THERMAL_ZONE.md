@@ -1890,3 +1890,395 @@ The only behaviour change is the 10 ms busy wait before a retry, once per timeou
 
 ### PORTABILITY
 The CONTROL field layout comes from m1n1's generic ASC register map, not J313. GSIV 962 is a J313 value and belongs in the Mu generator's per-SoC data, not in the driver.
+
+### 5. 0.1.0.23 (built, architect decision 2026-11-27)
+- 0.1.0.23 = 0.1.0.22 + the reply deadline taken when the write lands. Before, the deadline was computed before the send.
+- RED/GREEN tests:
+  - preemption between the control read and the write timed out before the fix and is answered after it;
+  - preemption after the write is still answered through the late drain;
+  - an absent reply gets ≥ 500 ms after the write.
+- New receipts:
+  - send time (interrupt time; same base as SinceBootMs, UTC via BootTimeUnix);
+  - retry offset;
+  - READ key;
+  - caller tag, set by the glue under the lock (key path, thermal, battery, events, start).
+- 0.1.0.22 was never run and is superseded.
+- Decoder: GATE_0123 implements the architect's classes:
+  - SMC window `ElapsedUs − WriteUs` below 500 ms is a FAIL;
+  - TAKEN_* with the retry OK is allowed;
+  - QUEUED_AT_RETRY with a window of at least 500 ms is allowed and reported as SMC_STALL;
+  - everything else is a FAIL;
+  - allowed timeouts are capped at 1 per 10 000 commands.
+
+## Interrupt-driven SMC client: design (architect order 2026-11-27; no build, queued behind the zone decision)
+
+### Sources
+- m1n1 8e3f2749: `src/hv_smc_irq.h/.c`, Makefile lines 308-312, `src/hv.c` lines 31/271, `tests/hv_smc_irq_test.c`.
+- Driver at b8664076: `windows/src/driver.c` (interrupt create), `platform.c` (ISR, DPC, `IrqRecv`), `events.c`, `smc_client.c`.
+- PWR2 B3 and PWR5 (962 is reserved as a wake source).
+- Asahi `apple-mailbox.c` (the four ASC interrupts; recv-not-empty drives the receive path).
+- Microsoft Learn: WdfInterruptCreate, WdfInterruptQueueDpcForIsr, KeSetEvent (priority increment), KeWaitForSingleObject.
+
+### What exists today
+- **m1n1.**
+  - `HV_SMC_IRQ_ROUTE=1` is a compile-time opt-in; the default is off.
+  - With it, m1n1 reads `/arm-io/smc` "interrupts" index 3 (recv-not-empty, ASC order send-empty, send-not-empty, recv-empty, recv-not-empty). It requires the reviewed value AIC 403 and registers a level route to guest vINTID 962. Any other value refuses the route.
+  - The line stays masked until the guest enables 962 in its vGIC distributor. It is masked on inject and unmasked on the guest's EOI.
+  - m1n1 never reads or writes the mailbox. Status today is "routed and reserved".
+  - Whether the standing image was built with the flag is not verified here; that is the first item of the checkpoint below.
+- **Mu.** APPL0008 `_CRS` has the mailbox MMIO and the SRAM, but no Interrupt descriptor, so InterruptPresent stays 0.
+- **Driver.**
+  - On the first CmResourceTypeInterrupt, PrepareHardware creates a WDFINTERRUPT.
+  - The ISR reads I2A into a ring (`IrqRecv`) and queues a DPC. The DPC queues the events work item.
+  - `smc_client` reads the ring through `p.recv` instead of the I2A FIFO.
+  - `command()` still spins on `pump_one` + `KeStallExecutionProcessor(20)`. Only the source of messages changes, not the wait.
+
+### Layer split (target)
+| layer | owns | change |
+|---|---|---|
+| m1n1 | AIC 403 → vINTID 962 level route, mask/unmask at inject/EOI | build the standing image with `HV_SMC_IRQ_ROUTE=1` (no code change) |
+| Mu | advertising the interrupt | APPL0008 `_CRS`: `Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) {962}`. Value from the generator's per-SoC table. Level, because m1n1 routes it level and unmasks at EOI. Wake capability stays out until PWR2 B3. |
+| driver | ISR/DPC, waiting, arbitration | below |
+
+### ISR/DPC contract
+- **ISR** (DIRQL, under the interrupt spin lock, as today):
+  - drain I2A into the ring until EMPTY (bounded by the ring size);
+  - count drops;
+  - never write A2I;
+  - return TRUE only if something was read;
+  - queue the DPC.
+  - Reading I2A acknowledges the level source; the EOI then unmasks the line in m1n1.
+- **DPC** (DISPATCH):
+  - `KeSetEvent(&ReplyEvent, IO_NO_INCREMENT + 1, FALSE)`, so the waiter wakes with a one-step priority boost;
+  - queue the events work item only if the ring holds a notification;
+  - no SMC command from the DPC.
+- **Waiter** (`command()`, PASSIVE, under the transaction lock):
+  - write A2I, take the deadline as in 0.1.0.23, then loop:
+    - pump the ring;
+    - if no matching reply, `KeWaitForSingleObject(&ReplyEvent, Executive, KernelMode, FALSE, &remaining)`.
+  - On wake the decision is still "is the reply in the ring?", never "did the event fire in time?". A late-woken thread therefore still takes a served reply, the same contract as the polled late drain.
+  - No spin and no `KeStallExecutionProcessor`.
+- **Event type.** Synchronization (auto-reset), cleared before the write, so a stale signal cannot satisfy a new command.
+- **Not done: completing requests from the DPC.**
+  - It would make the key and zone IOCTLs asynchronous: send in dispatch, complete in DPC.
+  - It would move id matching and the retry policy to DISPATCH.
+  - It gains little once the waiter no longer spins and gets a boost.
+
+### Zone reads behind a logger client
+- Today every caller serializes on one `WDFWAITLOCK` for the whole transaction. A zone `_TMP` read queues behind a 500 ms key-path command or a starved thread holding the lock. The SMC itself takes one command at a time.
+- Target: two-class arbitration in the driver.
+  - A small dispatcher owns the mailbox.
+  - Requests enter one of two FIFO queues: thermal (zone sensors and battery critical reads) and bulk (logger key path, battery class queries).
+  - When the mailbox is free, thermal is served first.
+  - A bulk request is never preempted mid-command; one command is outstanding, as the protocol requires.
+  - The lock is held only to pick the next request and for the command itself, which is now a blocking wait, not a spin. A waiting thermal caller's priority does not depend on the logger thread.
+- Bound: a thermal read waits at most one in-flight bulk command plus its own, ≤ 2 × (window + retry) in the worst case, instead of an unbounded queue.
+- The logger's 25/s token bucket stays in front of the bulk queue.
+
+### Fallback when the interrupt is absent (older Mu, or m1n1 without the flag)
+- No Interrupt resource means `p.recv = NULL`, and the client polls exactly as 0.1.0.23: deadline after the write, late drain. The arbitration above still applies.
+- A resource present but the line never firing (route refused by m1n1, ADT mismatch) is detected at start:
+  - the live `#KEY` probe is answered in polled mode while the ISR count stays 0;
+  - the driver then logs `IrqDead=1` in telemetry and runs polled for that start.
+  - Never a hang: every wait has the deadline and a ring re-check.
+
+### Smallest falsifiable checkpoint (when scheduled)
+1. A standing m1n1 built with `HV_SMC_IRQ_ROUTE=1`: its log line shows "routed 403→962".
+2. A Mu image with the APPL0008 Interrupt.
+3. A driver with the event wait.
+4. Expect:
+   - IsrCalls ≈ RxMessages;
+   - IsrSpurious ≈ 0;
+   - RingDropped 0;
+   - no CPU spin (the polling thread's CPU time drops);
+   - zone read latency p99 under the 8-thread load below the 0.1.0.23 polled baseline;
+   - GATE_0123 PASS.
+5. Recovery: the 0.1.0.23 polled package on the old Mu; both are already in use.
+
+### PORTABILITY
+- The ASC mailbox interrupt order (index 3 = recv-not-empty) is generic to Apple ASC mailboxes.
+- AIC 403 and GSIV 962 are J313 values. They live in m1n1's reviewed table and in the Mu generator's per-SoC data. The driver takes whatever Interrupt resource it is given.
+
+## EXP2995 zone controller: the FULL3 step, steady state, cost/benefit (offline, architect questions 2026-11-27)
+
+Source: `.local/experiments/EXP2995-lev-cpub/evidence/lev/typeperf.csv`.
+- 1 s samples, local time = UTC+1 (`utcoffset.txt` 60; PDH header -60).
+- Columns: TZCP High Precision Temperature (tenths of K) and TZCP % Passive Limit.
+- TZCP in TZ1003 (J313AppleSmcThermal.asl.inc): `_PSV` 3832 (110.05 °C), `_TC1` 1, `_TC2` 1, `_TSP` 10 (1 s), `_DSM` minimum throttle 50.
+- Microsoft (design guide, "Thermal throttling algorithm"): `DP[%] = _TC1 × (Tn − Tn−1) + _TC2 × (Tn − Tt)`, `Pn = max(Pn−1 − DP, MTL)`. It is evaluated from `_PSV` on, every `_TSP`, until the limit is back at 100 %.
+
+### 1. The 18-point FULL3 step is the control law, not a sampling artefact
+Model: the passive limit logged at second n uses the temperature logged at n−1, i.e. one sample of lag between the counter's temperature and the limit computation. Temperatures are taken in whole kelvin.
+
+| UTC | T logged (K) | evaluated T (n−1) | slope term TC1·ΔT | error term TC2·(T−Tt) | predicted limit | logged limit |
+|---|---|---|---|---|---|---|
+| 06:10:10 | 385.7 | 377.9 | — | below the trip | 100 | 100 |
+| 06:10:11 | 388.3 | 385.7 | +7.8 | +2.5 | 100 − 10.3 = 89.7 | 90 |
+| 06:10:12 | 378.2 | 388.3 | +2.6 | +5.1 | 89.7 − 7.7 = 82.0 | 82 |
+| 06:10:13 | 378.0 | 378.2 | −10.1 | −5.0 | 82 + 15.1 = 97.1 | 97 |
+| 06:10:14 | … | 378.0 | −0.2 | −5.2 | 100 (clamp) | 100 |
+
+- Every engaged sample in the run (610): mean |error| 1.5 points; 469 of 610 within 2 points. Without the lag (lag 0) the mean is 2.1, so the lag is real.
+- The larger residuals (max 12.6) are where the 1 s logger and the zone's own 1 s poll fall out of phase. The FULL3 event itself fits within 0.3 points.
+- So the law gave 10.3 + 7.7 = 18 points in two evaluations. The 15-point / 2 s bound is tighter than the law whenever (ΔT + T − Tt) summed over two consecutive evaluations exceeds 15 K. At 06:10:11/12 it was 10.3 + 7.7.
+- Units: the guide says temperatures are in tenths of a kelvin. The measured behaviour is whole kelvin: a 7.7 K drive gave 7.7 points; tenths would have given 77. The guide's own worked example also uses whole kelvin ("325 K").
+- The guide gives no recommended `_TC1`/`_TC2`/`_TSP` values, no tuning procedure and no stability statement. Only the qualitative effect of each constant is given. Everything below is our own analysis.
+
+**Controller terms.** The law is a velocity-form PI controller on the zone temperature:
+- `_TC1` is the proportional gain on temperature change (% per K);
+- `_TC2` is the integral gain per sample (% per K per `_TSP`);
+- one sample of lag;
+- clamped at [MTL, 100].
+
+**Plant gain (hypothesis: closed-loop regression, confounded by the controller itself).** dT(n) on dP(n−1) over consecutive engaged samples:
+- all8: 0.27 K/%;
+- P-only: 0.25 K/%;
+- GM FULL3: 0.28 K/%.
+
+With a ≈ TC2·G ≈ 0.25 per sample, the discrete loop `x(n) = x(n−1) − a·x(n−2)` is stable for a < 1 and non-oscillatory for a ≤ 0.25. TC1·G ≈ 0.25 < 1. The data agree:
+- CPU blocks: one return to 100 followed by re-engagement within 3 s per block (all8: 263 engaged samples; P-only: 251).
+- GM FULL3: 9 such re-entries in 58 engaged samples. That is not loop instability. TZCP `_PSL` holds only the P cores, while the FULL3 heat comes from the GPU in sub-second bursts (10 K within 1 s) that a 1 s, CPU-only actuator cannot follow.
+
+**Proposal for future runs (no build).**
+- Keep `_TC1` 1, `_TC2` 1, `_TSP` 10 for TZCP. They are integers, so 1 is the smallest non-zero gain, and the CPU loop already sits at the damped boundary.
+- Replace the fixed-slope predicate 6 with predicates in the controller's own terms:
+  - **(a) law conformance:** |PL(n) − clamp(PL(n−1) − TC1·(T(n−1) − T(n−2)) − TC2·(T(n−1) − Tt), MTL, 100)| ≤ 3 points, for at least 95 % of engaged samples (the residual budget covers logger/poll phase);
+  - **(b) per-step bound:** derived per run as TC1·max|ΔT| + TC2·max(T − Tt) over the evaluated samples, instead of a constant;
+  - **(c) stability under steady CPU load:**
+    - re-entries ≤ 1 per 100 engaged samples;
+    - mean evaluated T over the last 300 s within ±0.5 K of `_PSV` while the limit is below 100;
+    - a = TC2·Ĝ ≤ 0.5, with Ĝ from the regression above.
+- GM peaks are not a TZCP controller property. Bounding GPU heat needs a zone whose `_PSL` includes the GPU (AGX), or the firmware GPU limit (`gpu-sochot-temp` 111 / `gpu-fast-die0` 94, from the outcome (d) follow-up). Not a constant change.
+
+### 2. Steady state: the zone holds 110, not 113
+Per block (typeperf; engaged = TZCP limit < 100):
+
+| block | TCMz mean | p95 | max | s engaged | T while engaged (mean) | last 300 s: T mean / limit mean |
+|---|---|---|---|---|---|---|
+| GM FULL2 | 102.1 | 110.2 | 112.9 | 17 | 107.9 | — |
+| GM FULL3 | 106.0 | 114.1 | 118.2 | 58 | 109.4 | — |
+| CPU all8 | 105.8 | 111.5 | 112.5 | 263 | **110.0** | 109.8 / 93.0 |
+| CPU P-only | 104.8 | 111.0 | 113.1 | 251 | **110.1** | 109.9 / 94.9 |
+
+- The integral term removes any steady-state offset: under sustained CPU load the mean sits at `_PSV` (110.0/110.1).
+- 112.9 is the peak of a ±1.5 K ripple (p95 111.5), not an offset. In GM the zone does not hold, for the actuator reason above.
+- all8 logged 449 samples in 607 s: typeperf was starved too.
+
+**Cost/benefit line for the owner:**
+- **8-thread CPU load:** zones on cost 1.5 % throughput. In return the peak drops by 4.4 K (117.3 → 112.9 °C), Tp4z time above 110 drops by about half (85 → 48 s), and the mean is regulated to 110.0 °C.
+- **P-only load:** 1.5 % with no measurable peak benefit against EXP2981 (max 113.1 vs 113.2; time above 110: 173 vs 154 s). This compares two boots, so it is a weak comparison.
+- **GPU (GravityMark):** no cost (score 1.003×) and no control. The third FULL still peaks at 118.2 °C, because TZCP does not throttle the GPU.
+
+### 3. Decision rule
+Unchanged: the macOS twin rule as written in `tools/macos_cpuload/run-twin.sh`.
+
+### 4. Predicate 6 replaced for runs after EXP2995 (architect ruling 2026-11-27): evaluator
+`tools/smc_receipt_decode.py --zone-gate TYPEPERF.csv --zone TZCP --psv 3832 --tc1 1 --tc2 1 --mtl 50 --utc-offset-min 60 --block NAME cpu|gm HH:MM:SS HH:MM:SS ...` (block times in UTC). It prints ZONE_BLOCK, ZONE_NOTE and ZONE_GATE lines per block and exits 1 if any block FAILs.
+- **(a) Law conformance:** within 3 points on ≥ 95 % of the judged engaged samples. Two measurement tolerances were added after replaying EXP2995. Without them, (a) as first written fails every engaged block, the CPU blocks included: all8 at 77.3 % with lag 1 only.
+  - **Phase:** the zone's 1 s poll and the 1 s logger drift against each other. A sample conforms when the law applied to either adjacent logged pair (lag 1 or lag 0) predicts it.
+  - **Observability:** a sample is judged only when T moved ≤ 3 K between logger rows. Otherwise the zone may have read a value the logger never saw. With fewer than 20 judged samples, (a) is reported, not gated.
+- **(b) Per-run step bound:** max |ΔPL| ≤ TC1·max|ΔT| + TC2·max e (+3 points).
+- **(c) Stability, CPU blocks only:**
+  - re-entries ≤ 1 per 100 engaged samples;
+  - last-300 s engaged mean within ±0.5 K of `_PSV`;
+  - TC2·G ≤ 0.5.
+- **GM blocks:** re-entries are reported with the statement that TZCP cannot control GPU-origin heat.
+
+Replay of EXP2995 (fixture `tests/fixtures/exp2995_tzcp_typeperf.csv`, test `tests/test_zone_gate.py`). This does not relabel EXP2995's recorded predicate 6 FAIL.
+
+| block | engaged | judged | conform | max step / bound | re-entries | G (K/%) | last-300 mean | new criterion |
+|---|---|---|---|---|---|---|---|---|
+| GM FULL1 | 0 | — | — | — | 0 | — | — | PASS (never engaged) |
+| GM FULL2 | 28 | 1 | (not observable) | 8 / 13.3 | 1 (reported) | — | — | PASS |
+| GM FULL3 | 80 | 9 | (not observable) | 16 / 20.0 | 9 (reported) | 0.28 | — | PASS |
+| CPU all8 | 194 | 188 | 100 % | 5 / 5.8 | 1 | 0.277 | 109.94 °C | PASS |
+| CPU P-only | 259 | 247 | 100 % | 6 / 6.3 | 1 | 0.246 | 110.06 °C | PASS |
+
+### 5. Negative controls and the frozen tolerances (architect ruling 2026-11-27)
+The phase and observability tolerances are accepted on two conditions: negative controls must FAIL, and CPU blocks with less than 80 % of engaged samples judgeable are INCONCLUSIVE (instrument). The tolerances are frozen from here; the next zone run is their independent check.
+- **Controls** (`tests/test_zone_gate.py`, class NegativeControls, five seeds each). Closed-loop synthetic CPU block: first-order plant, 0.7 K noise (the EXP2995 CPU ripple), logger phase slips with probability 0.25.
+
+  | Control | Per-sample rules (a)/(b)/(c) | With the model check |
+  |---|---|---|
+  | (i) no proportional term | **passed** | FAIL |
+  | (ii) lag 3 | FAIL | FAIL |
+  | (iii) limit frozen while T rises 5 K over the trip (closed loop, plus an explicit ramp) | FAIL | FAIL |
+  | (iv) correct law with gains 2/2 | FAIL | FAIL |
+  | correct law (positive control) | PASS | PASS |
+
+- **Why (i) slipped through:** with |ΔT| ≤ 3 K judged, the per-sample error from a missing TC1·ΔT term is ≤ 3 points. The 3-point tolerance could never see it. The cause is the 3-point rule combined with the observability cap, not the phase tolerance.
+- **Tightening (part of (a)): model check.**
+  - On the judged samples (four consecutive rows), the mean residual of the declared law, using the best phase, must be ≤ 0.8 × that of the best wrong model.
+  - Wrong models: no proportional term (0, TC2), no integral term (TC1, 0), gains ×2, and the law at lag 3/2.
+  - A wrong model is compared only if its predictions differ from the declared law's by ≥ 0.5 points on average. Otherwise the block cannot identify it, and that is reported as a ZONE_NOTE, not a FAIL.
+  - EXP2995 CPU blocks:
+    - all8: declared 0.36 vs best wrong 0.82 (no integral);
+    - P-only: declared 0.30 vs 0.66.
+    - All separations are ≥ 0.71.
+- **INCONCLUSIVE:** a CPU block with judged/engaged < 80 % prints `ZONE_GATE <block> INCONCLUSIVE (instrument)`, and the tool exits 2 when no block FAILs. ZONE_BLOCK prints `judged_share`, `conform` (share of judged samples), `lag1_only_all` and the model residuals.
+- **EXP2995 replay unchanged:** all8 and P-only PASS (judged 96.9 % / 95.4 %). GM blocks PASS with (a) not observable.
+
+## EXP3005 macOS twin: result, coverage ruling, B17/B18 (architect rulings 2026-11-27, plan commit f36d2b70 on gpu/memory-latency)
+
+Sources: EXP3005 `evidence/pathb5/twin-SUMMARY.txt` and `run.log`; ACTUAL 2830cb0f9. Deployed kit: `run-twin.sh` cdc28356 and `cpuload_mac.c` 0d25842b, which match the tree at 63915edd. The raw twin folder (`twin-20261127T104855Z/`) has not reached the host.
+
+### What the script printed (record, unedited)
+```
+p4: samples=599 pfreq_median_first60=2988MHz pfreq_median_last300=2988MHz non_nominal_samples=0 first_non_nominal=none
+VERDICT p4: MACOS_THROTTLES or INCOMPLETE (see first_non_nominal and pfreq-p4.txt) => copy the onset as the TZCP trip
+all8: samples=601 pfreq_median_first60=2988MHz pfreq_median_last300=2831MHz non_nominal_samples=0 first_non_nominal=none
+```
+
+The script printed INCOMPLETE only because of its stand-in check `samples >= SECONDS_BLOCK`. That check assumed exactly 1.000 s per sample. powermetrics ran from 5 s before LOAD_START to 5 s after LOAD_END, about 610 s, so 599 samples works out to about 1.018 s per sample.
+
+### Architect ruling (p4)
+- The verdict follows the frozen rule text and coverage, checked from the raw `powermetrics-p4.txt`.
+- Coverage holds when all three are true:
+  - the first sample is at or before LOAD_START;
+  - the last sample is at or after LOAD_END;
+  - no gap between samples is longer than 3 s.
+- Coverage holds → NO_THROTTLE, and the frozen consequence applies:
+  - TZCP: no passive trip for sustained CPU load, critical trip only;
+  - TZCE 108 and TZBT unchanged;
+  - _CRT 130 stays a proposal that needs the owner.
+- Coverage fails → INCOMPLETE, no decision.
+- **Status now: NO_THROTTLE pending coverage.** No image is built on it.
+- Check: `tools/macos_cpuload/twin_check.py <twin-folder>`.
+  - It applies the coverage ruling and keeps the script's frozen median and Nominal definitions.
+  - Exit codes: 0 NO_THROTTLE, 2 INCOMPLETE, 3 THROTTLES.
+  - Tests: `tests/test_twin_check.py`, including the EXP3005 shape of 599 samples at 1.018 s.
+- For future runs only, `run-twin.sh` now records LOAD_START and LOAD_END epochs and judges coverage the same way.
+
+### all8 (not gated)
+- No zone is derived from all8.
+- H1 (power budget on the weak bench cable; the battery went 100 → 80 % on "AC attached; not charging") vs H2 (a die-temperature loop below the pressure notifier) is decided from the raw cpu_power trace. `twin_check.py` prints the onset second and CPU power before and after it.
+- If H1: bench artefact. The architect asks the owner about a rerun on the hub charging input.
+
+### B17: Windows about 11 % below macOS per P thread (plan row, corrected)
+- macOS: 8695.8 / 4 = 2174 MB/s per thread. To be re-checked from the raw `load-p4.csv`.
+- Windows full-rate threads: 1925–1957 MB/s in EXP2981/2990/2995/2999 p4.
+- The discriminating tool is `tools/b17_cpubench/` (next section).
+
+### B18: one thread at half rate (own plan row)
+- Seen in EXP2990 and EXP2999 p4 (one thread at 0.545×) and in every full-speed all8 run (0.50–0.52×).
+- No visible process accounts for the lost time.
+- "DPC/ISR or HV steal on one vCPU" is a **hypothesis**. The B17 tool's per-thread GetThreadTimes and processor histogram test it.
+
+### B17/B18 tool: `tools/b17_cpubench` (e638ef7e; kit `.local/handoff/night-20261126/b17bench-1`)
+- Blocks on P (process affinity 0xF0, 4 threads, 60 s each):
+  - F: a dependent add/xor chain, 2 single-cycle ops per step. The MSVC ARM64 listing shows 32 dependent add/eor per loop.
+  - C8 and C64: BCrypt SHA256.
+  - I8 and I64: the portable ARMv8 `sha256_i`. The listing shows 16 sha256h, 16 sha256h2, 12 su0, 12 su1.
+  - Every hash message is 128 x 64 KiB updates plus a finish. The 8 MiB blocks stream a per-thread buffer; the 64 KiB blocks reuse one cache-resident chunk. So the call pattern is identical and only the memory footprint differs.
+- E (0x0F): C8 and I8, reported only.
+- Per thread: the mask actually obtained, user and kernel time, QueryThreadCycleTime, a GetCurrentProcessorNumber histogram, and a 3 s pre-block clock (fpre) for the drift check.
+- Rule (`b17_verdict.py`, preregistered), applied in order: MODEL → DRIFT → R1 CLOCK_STEAL (F < 0.95 x 2988) → R2 MEMORY_PATH (C64 ≥ 1.07 x C8) → R3 LIBRARY (I64 ≥ 1.07 x C64) → R4 LIBRARY_OR_CORE_PENDING_IMAC. B18 classes are printed per half-rate thread.
+- **Amendment before any data:** the draft R3 compared I64 with the macOS rate Rm. On the host Mac (M4 Pro), `sha256_i` measures about 16 % below CommonCrypto (2645 vs 3155 MB/s; an ordering variant made no difference). So that comparison could not attribute the gap to the library. R3 is now Windows-internal. Rm only enters the printed gap, which is why the missing raw `load-p4.csv` does not block the run. The library-vs-corecrypto split needs `cpuload_mac -DWITH_SHA256_I … i` in the next macOS session.
+- Per-SoC constants: the `SOC` table in `b17_verdict.py` (t8103: P 2988 nominal, 3204 single). The M4 Pro row is added after a measurement.
+
+### Results (EXP3008 Windows, EXP3010 macOS, raw twin folder fetched in EXP3010)
+- **B17 → LIBRARY.**
+  - EXP3008 b17bench gave R4 LIBRARY_OR_CORE_PENDING_IMAC: F 2916 MHz, C8 1928.4, C64 1937.8, I64 1918.7 MB/s; no half-rate thread.
+  - EXP3010 b17mac (my rerun of `b17mac_verdict.py`): F 2975 MHz, CC64 2188.8, I64 1951.3; r_same_code = 0.997; CommonCrypto vs BCrypt per clock 1.107.
+  - The same code runs at the same speed per clock on both OSes. Memory is flat on Windows (C64/C8 = 1.005), and the clock is 2.4 % below 2988.
+  - The per-thread gap is the hash library: SymCrypt vs corecrypto, about 10 % per clock. **B17 closes as a measurement artefact.** There is no platform defect behind the 11 %.
+- **Rm from the raw `load-p4.csv`:** 2173.9–2174.0 MB/s on every thread (60 rows), as assumed.
+  - macOS shows no half-rate thread in p4 or all8; all eight all8 threads run at 1759–1761 MB/s.
+  - The B18 half thread is therefore Windows-side. It did not appear in EXP3008.
+- **Twin coverage (p4):** `twin_check.py` on the raw folder gives coverage PASS: first sample 4 s before LOAD_START, last 4 s after LOAD_END, max gap 2 s, 599 samples. The P frequency held 2988/2988 with 0/599 non-Nominal samples.
+  - **VERDICT p4: MACOS_NO_THROTTLE.** Per the ruling, the frozen consequence applies: TZCP gets no passive trip for sustained CPU load, critical trip only.
+- **Twin folder incomplete after p4 (fact; cause is a hypothesis):** `run.log` ends at `LOAD_START all8`, and SUMMARY.txt, pfreq-*, top-after and SHA256SUMS are absent. `powermetrics-all8.txt` holds 580 samples against the 601 the printed summary counted. A likely cause is that the macOS writes of the last minutes were not on disk when the session was stopped, 6 s after "twin done". p4 is complete.
+- **all8, H1 vs H2:** evidence favours H2 (a temperature loop); this remains a hypothesis because macOS exposes no die temperature here. Per 60 s window after LOAD_START:
+
+  | window (s) | P freq median (MHz) | CPU power mean (W) |
+  |---|---|---|
+  | 0–60 | 2988 | 7.31 |
+  | 180–240 | 2988 | 8.08 |
+  | 240–300 | 2952 | 7.94 |
+  | 540–600 | 2791 | 6.95 |
+
+  - At constant frequency, power rises 7.3 → 8.1 W over 4 min, consistent with leakage rising with temperature.
+  - The frequency then keeps sliding while power falls below its earlier level. A fixed power ceiling (H1) would hold power flat at the cap.
+  - No zone is derived from all8; it is ungated.
+
+### Correction (appended 2026-11-27): the "macOS +12 % / +16 %" twin comparison
+- The EXP3005 ACTUAL and the plan row B17 compared run totals: macOS 8695.8 vs Windows 7652.9–7766.3 MB/s (P-only), and 14065.0 vs 11922–12101.8 (8 threads). Read as "macOS +12 % / +16 %", those numbers mixed three things:
+  1. **The hash library.** cpuload.ps1 hashes through .NET → BCrypt/SymCrypt; cpuload_mac uses CommonCrypto/corecrypto. With the same code (sha256_i) the per-clock ratio is 0.997 (EXP3008 vs EXP3010). The library alone accounts for about 10 % per clock (CC/BCrypt 1.107).
+  2. **The B18 half-rate thread.** It lowered several Windows totals: about 6.9 % of an 8-thread total, and 1/8 of a P-only total in EXP2990/EXP2999.
+  3. **Scheduling class.** The Windows runs used process priority class Normal (cpuload.ps1 and b17bench), with affinity 0xF0 for P-only. The macOS runs used QoS user-initiated with no affinity. Placement only moves the 8-thread number, because macOS spreads threads over P and E. The P-only comparison is like for like, and the same-code result shows that the class costs nothing per clock.
+- **Corrected statement:** with the same code, Windows and macOS run at the same speed per clock on the P cores. The earlier 12 % / 16 % is not a platform gap. The original numbers above are left unedited.
+
+## Zones after EXP3005/EXP3010 (architect rulings 2026-11-27)
+
+### Truncated twin raw: what rests on it
+- The fetched `twin-20261127T104855Z/` holds **580 of 601** all8 powermetrics samples. `run.log` ends at `LOAD_START all8`, and `load-all8.csv` has 57 of 60 rows. SUMMARY.txt, pfreq-*, top-after and SHA256SUMS are absent.
+- The p4 block is complete: 599 samples, coverage PASS, and `load-p4.csv` has 60 rows.
+- **Rests on the truncated file** (all8 only):
+  - the all8 last-300 median of 2837 MHz (the full-file SUMMARY printed 2831);
+  - the onset at +298 s;
+  - the per-minute power/frequency table and the H2 reading;
+  - the all8 per-thread rates (1759–1761 MB/s);
+  - the all8 coverage FAIL (no LOAD_END).
+- **Does not rest on it:**
+  - the p4 verdict MACOS_NO_THROTTLE;
+  - Rm 2174;
+  - the B17 result (b17mac files, complete).
+- The full-file all8 figures from SUMMARY.txt (601 samples, last-300 2831 MHz, 14065.0 MB/s) exist only in the bench's EXP3005 copy of SUMMARY.txt.
+- The bench now runs `sync` before every macOS stop, and `run-twin.sh` syncs after TWIN_DONE.
+
+### TZ1P01 (built, offline; queued behind the GPU items)
+- TZ1P01 is IRQ01 + T1P. One variable against TZ1003: TZCP has no passive objects.
+- Kit: `.local/handoff/night-20261126/drv-power-mu-thermal-t1p/`.
+  - Image `J313_EFI-mucpcwifismctz1p01.fd` 13f051e3fbb5cb5ffe282f29d75ad34cd354067e0b3410f6461a38bb55126f3d.
+  - BEFORE `bef-tz1p01.txt`.
+  - Guard `thermal-guard.ps1`.
+- Gates G1–G4 PASS (`repro.out`):
+  - the base rebuilds 170a91b4 bit for bit;
+  - only `DSDTAnsDirectKbd.aml` differs from TZ1003;
+  - the t1p DSDT fails the t1 profile with 5 failures, as it must.
+- Source 410a1b3c (generator, gate, tests); guard and parity tools 0d68205d.
+- T1R passive (TZ1003) is **not promoted**: "not Apple behaviour for this load". Its images stay as reference.
+
+### Critical-only image definition: TZCR01 (prepared; built only on the owner's word)
+- **Name:** MUCPCWIFISMCTZCR01, base IRQ01 170a91b4.
+- **Profile "c1"** in `config/j313-thermal.json`:
+  - all three zones `passive: false` (temperature reporting only);
+  - TZCP `crt_c` with its own `crt_why`.
+  - Against standing, the one behavioural change is a TZCP `_CRT` on TCMz. The zones and sensors are the reporting surface.
+- **Clearance conflict:** the generator requires `_CRT` ≥ observed maximum + 10 K. TCMz's observed maximum is 120.3 (EXP2937), so 130 is refused by 0.3 K and **131 is the rule-compliant value**. If the owner says 130, the clearance rule changes by an explicit ruling, not silently.
+- **Code needed when ordered:**
+  - `crt_c`/`crt_why` become profile-overridable;
+  - the `_CRT > _PSV` check applies only to passive zones;
+  - the gate already checks `_CRT` as Integer and absence when unset.
+- **What Windows does at `_CRT`** (Microsoft design guide, ACPI object table):
+  - "The temperature at which the operating system initiates critical shutdown", with "no user-mode notification".
+  - Without `_CRT`, the firmware fail-safe trips and "the power is likely pulled from under the operating system".
+  - The design guide also requires "at least one thermal zone that implements a critical shutdown temperature". Standing IRQ01 does not meet this today.
+  - **Not documented:** whether the shutdown is orderly, immediate or a bugcheck, and which event is logged. It is measured only by the optional fire test.
+  - AppleSmc's sensor already debounces readings at `_CRT`: `apple,sensor-crt-dk` with `apple,sensor-crt-debounce` 3.
+- **Test plan:**
+  1. Offline: profiles `c1-inert` (`_CRT` 149, unreachable) and `c1` (131). Gate: TZCP `_CRT` Integer, no passive objects on any zone. Negative: the c1 DSDT against t1p fails.
+  2. Hardware A, the inert guard (TZCR01-inert, `_CRT` 149):
+     - acpi.sys accepts zones with `_CRT` and no `_PSV` (unverified offline);
+     - the zones enumerate with no Code 10, typeperf temperatures read, and there is no shutdown through GM FULL ×3 and the CPU blocks;
+     - read `MSAcpi_ThermalZoneTemperature.CriticalTripPoint` if the class exists (the doc page was not found, so this is informative only).
+     - Recovery: IRQ01.
+  3. Hardware B, the real image (TZCR01, `_CRT` 131): the same acceptance, with no shutdown expected (maximum seen 120.3). The critical path itself is not exercised.
+  4. Optional, owner present: a fire test with a debug profile, `_CRT` a few K above idle, to observe the shutdown type and the event log. Recovery: power button, then boot IRQ01. Risk: one unclean stop.
+
+### All-core parity: macOS onset temperature → all-core passive law (tools ready; no bench until queued)
+- **Logger:** `tools/macos_smclog/smclog.c`.
+  - It reads the AppleSMC user client through IOKit (selector 2, 80-byte SMCKeyData; commands 9 key info, 5 read).
+  - Keys TCMz, Te3z, TB0T at 1 Hz, written as smc-log.csv-style rows.
+  - **No sudo:** tested as uid 502 on the host Mac (M4 Pro; Darwin 27). TCMz and TB0T read; Te3z is absent on the M4 Pro, as expected for an M1 key.
+  - Not yet run on the bench's macOS 15.7.8. If reads fail there, the owner's one-line fallback is `sudo ./smclog smc-all8.csv 620 TCMz Te3z TB0T`.
+  - `run-twin.sh` now builds smclog and runs it, as the invoking user, beside each block (`smc-p4.csv`, `smc-all8.csv`).
+- **Rule:** `tools/macos_smclog/allcore_law.py`, preregistered in its docstring.
+  - Onset = start of the slide: first sample below 99 % of the first-60 P median, after which every later 30-sample median stays below.
+  - T_on(key) = median over the 10 s before onset.
+  - The key must clear the P-only maximum by ≥ 1 K: Windows P-only maxima TCMz 113.2 and Te3z 102.0 (EXP2981/2990/2995/2999), and the macOS p4 block of the same session.
+  - Of the qualifying keys, choose the larger margin.
+  - Law: `_PSV` = T_on, `_TC1` 0, `_TSP` 1 s, `_TC2` = max(1, round(g)), where g = (P slide % over 120 s / 120) / mean(T − T_on). The machine row's MTL stays as a floor.
+  - Outcomes: NO_SLIDE and NO_TEMPERATURE_SEPARATION stop the rule (exit 3).
+  - Windows all-core maxima for orientation: TCMz 112.9–117.3, Te3z 102.8–107.5. Te3z separates the loads better, as an eACC-side sensor that P-only load leaves cool.
+- **Per-SoC:** the `SOC` table in `allcore_law.py` (t8103). The M4 Pro row comes from `smclog --list T` and its own twin.
