@@ -3,7 +3,10 @@
 
 /* Versioned, immutable diagnostic only. No handles are dereferenced by readers.
  * Version 2 keeps the 232-byte layout; Reserved now carries the first PoisonSite
- * ((file << 16) | line). Version 1 left it zero and provides no poison location. */
+ * ((file << 16) | line). Version 1 left it zero and provides no poison location.
+ * Version 3 (P2a, 248 bytes): OwnerLimitUnits is the process's limit L (246 or
+ * raised); SceneUnits S of this request, ReserveUnits R, and the pool's
+ * decision for the refused allocation (APPLE_AGX_G3_POOL_DECISION_*). */
 typedef struct {
   unsigned Version, Bytes, Branch, Status;
   unsigned Pid, Operation, TablePredicate, MapPredicate;
@@ -16,6 +19,7 @@ typedef struct {
   unsigned RequiredBytes[9];
   unsigned long long ProcessId, ProcessHandle, ContextHandle, DeviceHandle,
       ManagerGeneration, PrivateVa, RootIpa, LeaseToken;
+  unsigned SceneUnits, ReserveUnits, ReserveDecision, WantedLimitUnits;
 } APPLE_AGX_G3_PRIVATE_FAILURE;
 
 #endif

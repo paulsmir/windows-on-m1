@@ -25,6 +25,28 @@
 #define APPLE_AGX_G3_PROCESS_UNITS 246u
 #define APPLE_AGX_G3_PRIVATE_VA_BYTES 0x02000000ULL
 #define APPLE_AGX_G3_PRIVATE_VA_UNITS 512u
+/* P2a (EXP3194: Portal 2 2560x1600 4x MSAA, 11 render passes in flight of
+ * 16 units each + a 66-unit manager = 242; the 12th ACQUIRE of a frame was
+ * refused by the constant 246 while the pool had 170 units free). Asahi
+ * buffer.rs allocates scene objects per job with no per-process quota; the
+ * D3D12 owner keeps up to 16 submissions in flight (Q20). A process's limit
+ * is raised (never lowered, never below 246, never above its private VA,
+ * 512 units) to manager + APPLE_AGX_G3_SCENE_WINDOW x its largest scene.
+ * Units above 246 are granted only while APPLE_AGX_G3_PROCESS_RESERVE_UNITS
+ * stay free in the pool after the grant (a new process's manager + one
+ * scene), checked in the same pass, under the caller's serialization, as
+ * the grant itself. A process at or below 246 is unchanged. */
+#define APPLE_AGX_G3_SCENE_WINDOW 16u
+#define APPLE_AGX_G3_PROCESS_RESERVE_UNITS 82u
+#define APPLE_AGX_G3_PROCESS_UNITS_MAX APPLE_AGX_G3_PRIVATE_VA_UNITS
+#define APPLE_AGX_G3_PRIVATE_LIMITS 64u
+/* AppleAgxG3PrivateQuotaDecision results (receipt only; a refusal leaves the
+ * pool byte-identical, so nothing is stored in it). */
+#define APPLE_AGX_G3_POOL_DECISION_BASE 1u    /* within 246 */
+#define APPLE_AGX_G3_POOL_DECISION_GREW 2u    /* above 246, reserve kept */
+#define APPLE_AGX_G3_POOL_DECISION_LIMIT 3u   /* refused: process limit */
+#define APPLE_AGX_G3_POOL_DECISION_RESERVE 4u /* refused: pool reserve */
+#define APPLE_AGX_G3_POOL_DECISION_SPACE 5u   /* refused: no contiguous run / VA */
 /* The top 4 MiB of each process's private VA are the 32-block TVB heap
  * window (Asahi buffer.rs), backed on demand at fixed VA; general
  * allocations stay below it. */
@@ -37,8 +59,14 @@ typedef struct {
   unsigned First, Count, VaFirst;
 } APPLE_AGX_G3_PRIVATE_BLOCK;
 typedef struct {
+  unsigned long long Owner;
+  unsigned Limit, Reserved;
+} APPLE_AGX_G3_PRIVATE_LIMIT;
+typedef struct {
   APPLE_AGX_G3_PRIVATE_BLOCK Blocks[APPLE_AGX_G3_PRIVATE_UNITS];
   unsigned long long NextGeneration;
+  /* P2a: raised per-process limits; an owner absent here has 246. */
+  APPLE_AGX_G3_PRIVATE_LIMIT Limits[APPLE_AGX_G3_PRIVATE_LIMITS];
 } APPLE_AGX_G3_PRIVATE_POOL;
 typedef struct {
   unsigned long long Generation;
@@ -68,16 +96,80 @@ static inline void AppleAgxG3PrivatePoolStats(
   }
 }
 
+/* P2a: the owner's limit (246 unless raised). Caller's serialization. */
+static inline unsigned AppleAgxG3PrivateOwnerLimit(
+    const APPLE_AGX_G3_PRIVATE_POOL *p, unsigned long long owner) {
+  if (p && owner)
+    for (unsigned i=0;i<APPLE_AGX_G3_PRIVATE_LIMITS;++i)
+      if (p->Limits[i].Owner==owner) return p->Limits[i].Limit;
+  return APPLE_AGX_G3_PROCESS_UNITS;
+}
+
+/* P2a: raise only. Clamped to [246, 512]; a full table keeps 246. Returns
+ * the owner's limit after the call. */
+static inline unsigned AppleAgxG3PrivateRaiseOwnerLimit(
+    APPLE_AGX_G3_PRIVATE_POOL *p, unsigned long long owner, unsigned want) {
+  unsigned free_slot=APPLE_AGX_G3_PRIVATE_LIMITS;
+  if (!p || !owner) return APPLE_AGX_G3_PROCESS_UNITS;
+  if (want>APPLE_AGX_G3_PROCESS_UNITS_MAX) want=APPLE_AGX_G3_PROCESS_UNITS_MAX;
+  for (unsigned i=0;i<APPLE_AGX_G3_PRIVATE_LIMITS;++i) {
+    if (p->Limits[i].Owner==owner) {
+      if (want>p->Limits[i].Limit) p->Limits[i].Limit=want;
+      return p->Limits[i].Limit;
+    }
+    if (!p->Limits[i].Owner && free_slot==APPLE_AGX_G3_PRIVATE_LIMITS) free_slot=i;
+  }
+  if (want<=APPLE_AGX_G3_PROCESS_UNITS || free_slot==APPLE_AGX_G3_PRIVATE_LIMITS)
+    return APPLE_AGX_G3_PROCESS_UNITS;
+  p->Limits[free_slot].Owner=owner;
+  p->Limits[free_slot].Limit=want;
+  return want;
+}
+
+/* P2a: the process is gone (its extents already freed). */
+static inline void AppleAgxG3PrivateForgetOwner(APPLE_AGX_G3_PRIVATE_POOL *p,
+    unsigned long long owner) {
+  if (p && owner)
+    for (unsigned i=0;i<APPLE_AGX_G3_PRIVATE_LIMITS;++i)
+      if (p->Limits[i].Owner==owner) {
+        p->Limits[i].Owner=0; p->Limits[i].Limit=0;
+      }
+}
+
+/* P2a: the quota rule alone, from the owner's and the pool's unit counts. */
+static inline unsigned AppleAgxG3PrivateQuotaDecision(unsigned used,
+    unsigned global, unsigned count, unsigned limit) {
+  if (used>limit || count>limit-used) return APPLE_AGX_G3_POOL_DECISION_LIMIT;
+  if (used+count>APPLE_AGX_G3_PROCESS_UNITS &&
+      (global>APPLE_AGX_G3_PRIVATE_UNITS ||
+       count+APPLE_AGX_G3_PROCESS_RESERVE_UNITS>APPLE_AGX_G3_PRIVATE_UNITS-global))
+    return APPLE_AGX_G3_POOL_DECISION_RESERVE;
+  return used+count>APPLE_AGX_G3_PROCESS_UNITS ? APPLE_AGX_G3_POOL_DECISION_GREW :
+                                                  APPLE_AGX_G3_POOL_DECISION_BASE;
+}
+
+/* P2a, receipt only: how the quota rule would answer `count` more units for
+ * owner now (no contiguity or VA check; the pool is not changed). */
+static inline unsigned AppleAgxG3PrivateDecide(const APPLE_AGX_G3_PRIVATE_POOL *p,
+    unsigned long long owner, unsigned count) {
+  APPLE_AGX_G3_PRIVATE_POOL_STATS s;
+  if (!p || !owner) return 0u;
+  AppleAgxG3PrivatePoolStats(p,owner,&s);
+  return AppleAgxG3PrivateQuotaDecision(s.OwnerUnits,s.GlobalUnits,count,
+      AppleAgxG3PrivateOwnerLimit(p,owner));
+}
+
 /* va_unit ~0u: first fit below the heap window; otherwise exactly there. */
 static inline int AppleAgxG3PrivateAllocateVa(APPLE_AGX_G3_PRIVATE_POOL *p,
     unsigned long long owner, unsigned bytes, unsigned va_unit,
     APPLE_AGX_G3_PRIVATE_EXTENT *out) {
-  unsigned count, used=0, run=0, first=0, va_run=0, va_first=0;
+  unsigned count, used=0, global=0, decision, run=0, first=0, va_run=0, va_first=0;
   unsigned char va_used[APPLE_AGX_G3_PRIVATE_VA_UNITS]={0};
   if (!p || !out || !owner || !bytes || bytes > (8u<<20) ||
       p->NextGeneration == ~0ULL) return 0;
   count=(bytes+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
-  for (unsigned i=0; i<APPLE_AGX_G3_PRIVATE_UNITS; ++i)
+  for (unsigned i=0; i<APPLE_AGX_G3_PRIVATE_UNITS; ++i) {
+    if (p->Blocks[i].Owner) ++global;
     if (p->Blocks[i].Owner==owner) {
       const APPLE_AGX_G3_PRIVATE_BLOCK *b=&p->Blocks[i];
       unsigned delta, va_index;
@@ -91,8 +183,14 @@ static inline int AppleAgxG3PrivateAllocateVa(APPLE_AGX_G3_PRIVATE_POOL *p,
       va_used[va_index]=1;
       ++used;
     }
-  if(used>APPLE_AGX_G3_PROCESS_UNITS) return 0;
-  if (count > APPLE_AGX_G3_PROCESS_UNITS-used) return 0;
+  }
+  /* P2a: the owner's limit, and the pool reserve for units above 246, from
+   * the counts of this same pass, under the caller's serialization, before
+   * the grant below (no window for another process to grow in between). */
+  decision=AppleAgxG3PrivateQuotaDecision(used,global,count,
+      AppleAgxG3PrivateOwnerLimit(p,owner));
+  if (decision!=APPLE_AGX_G3_POOL_DECISION_BASE &&
+      decision!=APPLE_AGX_G3_POOL_DECISION_GREW) return 0;
   for (unsigned i=0; i<APPLE_AGX_G3_PRIVATE_UNITS; ++i) {
     if (p->Blocks[i].Owner) run=0;
     else if (++run==count) { first=i+1-count; break; }
