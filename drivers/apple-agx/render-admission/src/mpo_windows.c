@@ -559,9 +559,12 @@ static VOID AdmissionMpoCheckAnswer(ADMISSION_CONTEXT *Context,
   InterlockedExchange(&Context->Mpo.LastCheck3Planes,
                       (LONG)Args->PlaneCount);
   /* Check3 is PASSIVE_LEVEL (Microsoft Learn); persist on an answer change
-   * and on power-of-two call counts, not on every call. */
+   * and on power-of-two call counts, not on every call. MPO-REG-1: through
+   * the publish work item (at most one a second, one in flight), never a
+   * registry write on DWM's Check3 thread; DWM's next present publishes a
+   * change that fell inside the window. */
   if (changed || (calls & (calls - 1)) == 0)
-    AdmissionRecordMpo(Context);
+    AdmissionQueueMpoPublish(Context);
 }
 
 _Use_decl_annotations_ NTSTATUS AdmissionDdiCheckMultiPlaneOverlaySupport3(

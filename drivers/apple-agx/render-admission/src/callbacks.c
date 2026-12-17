@@ -189,8 +189,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPresent(
     AdmissionFlushPresentTransfer(adapter);
   if (adapter != NULL)
     AdmissionFlushGdiReceipt(adapter);
+  /* MPO-REG-1: DxgkDdiPresent runs on DWM's present thread for every flip;
+   * the periodic MPO receipt is written by the publish work item, never
+   * here (it wrote 10 KB of registry here once a second). */
   if (adapter != NULL)
-    AdmissionRecordMpoPeriodic(adapter);
+    AdmissionQueueMpoPublish(adapter);
   if (device != NULL && Present != NULL && Present->Flags.Value == 1u) {
     status = AdmissionPresentBlt(device, Context, Present);
     if (!NT_SUCCESS(status))
