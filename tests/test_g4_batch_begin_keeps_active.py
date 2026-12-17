@@ -334,7 +334,8 @@ int main(void) {
     def test_finish_retires_the_completed_holder_before_its_lease(self):
         source = SRC.read_text()
         finish = body(source, "AgxWin32AsahiBatchFinish")
-        self.assertLess(finish.index("retire_held(batch,b)"), finish.index("prepare_process_buffers("))
+        # P1: the lease is acquired through lease_reclaim_prepare (which calls prepare_process_buffers)
+        self.assertLess(finish.index("retire_held(batch,b)"), finish.index("lease_reclaim_prepare("))
 
     def test_space_bounds_the_depth(self):
         space = SPACE.read_text()

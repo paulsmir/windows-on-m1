@@ -1163,6 +1163,125 @@ agx_begin_query''')
 #endif
 }'''
     query = query[:a] + part + query[b:]
+    # GPU-COLD-3 §9 (T): a ResolveQueryData range of timestamp queries with ONE launch
+    # (agx_win32_query_timestamp.cl libagx_win32_query_timestamp_range); same sources, seeds,
+    # flushes, BO references and destination writes as n single resolves above.
+    query += '''
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* n (2..AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX) timestamp queries into n consecutive U64 at offset of prsrc.
+ * 1 = recorded, 0 = not taken (any query not a GPU timestamp or over its source cap, or no compute batch):
+ * the caller then resolves each query as before. A pool failure marks the context fault like the
+ * single path. */
+int
+AgxWin32AsahiQueryResolveTimestampRange(struct pipe_context *pipe, struct pipe_query **queries,
+                                        unsigned n, struct pipe_resource *prsrc, unsigned offset)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   if (n < 2 || n > AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX || !prsrc)
+      return 0;
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      if (!q || q->type != PIPE_QUERY_TIMESTAMP || q->windows_timestamp_count > AGX_MAX_BATCHES)
+         return 0;
+   }
+   for (unsigned i = 0; i < n; ++i)
+      flush_query_writers(ctx, (struct agx_query *)queries[i], "timestamp range");
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (!batch)
+      return 0;
+   agx_batch_init_state(batch);
+   agx_dirty_all(ctx);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   struct agx_win32_query_timestamp_range_desc desc[AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX];
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      uint64_t addresses[AGX_MAX_BATCHES];
+      for (unsigned s = 0; s < q->windows_timestamp_count; ++s) {
+         struct agx_bo *bo = q->windows_timestamp_bos[s];
+         agx_batch_add_bo(batch, bo);
+         addresses[s] = bo->va->addr;
+      }
+      uint64_t sources = 0;
+      if (q->windows_timestamp_count) {
+         sources = agx_pool_upload_aligned(&batch->pool, addresses,
+             q->windows_timestamp_count * sizeof(uint64_t), 8);
+         if (!sources) {
+            AgxWin32AsahiMarkContextFault(ctx, 41u);
+            return 0;
+         }
+      }
+      desc[i].addresses_gpu = sources;
+      desc[i].seed = q->windows_timestamp_seed;
+      desc[i].destination_gpu = agx_map_gpu(rsrc) + offset + 8ull * i;
+      desc[i].count = q->windows_timestamp_count;
+      desc[i].pad = 0;
+   }
+   const uint64_t descriptors = agx_pool_upload_aligned(&batch->pool, desc, n * sizeof(desc[0]), 8);
+   if (!descriptors) {
+      AgxWin32AsahiMarkContextFault(ctx, 43u);
+      return 0;
+   }
+   agx_batch_writes_range(batch, rsrc, offset, 8u * n);
+   libagx_win32_query_timestamp_range(batch, agx_1d(n), AGX_BARRIER_ALL, descriptors, n);
+   return 1;
+}
+
+/* GPU-COLD-3 §9 (T), pipeline statistics: n (2..AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX) single-value statistics
+ * queries (PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, the owner's 11 per D3D12 statistics query) copied as U64 into n
+ * consecutive U64 at offset with ONE launch. The range kernel with one source and seed 0 writes max(0, *source) =
+ * *source: exactly libagx_copy_query_gl's U64 copy (bool_size 0) of query->ptr.gpu. Same writer flush and query
+ * reference as the single path (agx_get_query_result_resource_gpu). 1 = recorded, 0 = not taken. */
+int
+AgxWin32AsahiQueryResolveCopyRange(struct pipe_context *pipe, struct pipe_query **queries,
+                                   unsigned n, struct pipe_resource *prsrc, unsigned offset)
+{
+   struct agx_context *ctx = agx_context(pipe);
+   if (n < 2 || n > AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX || !prsrc)
+      return 0;
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      if (!q || q->type != PIPE_QUERY_PIPELINE_STATISTICS_SINGLE)
+         return 0;
+   }
+   for (unsigned i = 0; i < n; ++i)
+      flush_query_writers(ctx, (struct agx_query *)queries[i], "statistics range");
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (!batch)
+      return 0;
+   agx_batch_init_state(batch);
+   agx_dirty_all(ctx);
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   uint64_t sources[AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX];
+   for (unsigned i = 0; i < n; ++i) {
+      struct agx_query *q = (struct agx_query *)queries[i];
+      /* Resolve readers must prevent CPU reset/free just like query writers. */
+      agx_add_query_to_batch(batch, q);
+      sources[i] = q->ptr.gpu;
+   }
+   const uint64_t source_array = agx_pool_upload_aligned(&batch->pool, sources, n * sizeof(sources[0]), 8);
+   if (!source_array) {
+      AgxWin32AsahiMarkContextFault(ctx, 43u);
+      return 0;
+   }
+   struct agx_win32_query_timestamp_range_desc desc[AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX];
+   for (unsigned i = 0; i < n; ++i) {
+      desc[i].addresses_gpu = source_array + 8ull * i;
+      desc[i].seed = 0;
+      desc[i].destination_gpu = agx_map_gpu(rsrc) + offset + 8ull * i;
+      desc[i].count = 1;
+      desc[i].pad = 0;
+   }
+   const uint64_t descriptors = agx_pool_upload_aligned(&batch->pool, desc, n * sizeof(desc[0]), 8);
+   if (!descriptors) {
+      AgxWin32AsahiMarkContextFault(ctx, 43u);
+      return 0;
+   }
+   agx_batch_writes_range(batch, rsrc, offset, 8u * n);
+   libagx_win32_query_timestamp_range(batch, agx_1d(n), AGX_BARRIER_ALL, descriptors, n);
+   return 1;
+}
+#endif
+'''
     save(qp, query)
 
 

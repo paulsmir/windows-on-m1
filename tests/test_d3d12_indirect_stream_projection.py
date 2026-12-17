@@ -3,6 +3,10 @@ GPU stream projection must select one native draw, preserve the real USC ABI,
 link its compiled kernel, and keep GPU outputs unmapped and unpublished.
 Compile the complete affected native translation units with real Mesa types.
 """
+import os
+# ONE-LAUNCH is default on since EXP3137; these harnesses do not model it (agx_win32_indirect_stream_emit.h
+# asserts so) and test the per-draw path. tests/test_stream_one_launch.py covers ONE-LAUNCH.
+os.environ['APPLE_AGX_D3D12_STREAM_ONE_LAUNCH'] = '0'
 from pathlib import Path
 import subprocess
 import tempfile
@@ -171,7 +175,7 @@ for(unsigned stream=0;stream<2;++stream)for(unsigned batched=0;batched<2;++batch
             self.assertIn('[LIBAGX_HELPER]',table)
         # Ordinary compiler bundle remains byte-identical, except insertion of
         # the additional kernel/entry. Repeat on a fresh input, never duplicate.
-        self.assertEqual(merged.count('static const uint32_t libagx_win32_indirect_stream_'),2)
+        self.assertEqual(merged.count('static const uint32_t libagx_win32_indirect_stream_'),4)  # two kernels (ONE-LAUNCH adds _multi) x two chips
         manifest=json.loads((directory/'manifest.json').read_text())
         self.assertEqual(manifest['targets'],['g13g','g13x'])
         mesa=local_tree('reference','mesa')

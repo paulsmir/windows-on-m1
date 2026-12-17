@@ -8,6 +8,7 @@
 #include <string.h>
 #include "util/os_time.h"
 #include "util/format/u_format.h"
+#include "agx_win32_lease_reclaim.h"
 
 #ifndef APPLE_AGX_GPUVA_WINSYS
 #error This batch path is only for APPLE_AGX_GPUVA_WINSYS
@@ -876,6 +877,82 @@ static int prepare_process_buffers(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g,
       g->Lease.SceneId && g->Lease.SceneGeneration;
 }
 
+/* P1 lease reclaim (agx_win32_lease_reclaim.h, PORTAL2-SCENE-QUOTA-DESIGN): before
+ * this batch's ACQUIRE, return the scene leases of the older submissions the GPU
+ * completed (3079: lease only, they retire and evict at the old points); a
+ * refusal waits for the oldest that still holds one and retries, bounded.
+ * prepare_process_buffers itself is unchanged; exactly "0" in
+ * APPLE_AGX_D3D12_LEASE_RECLAIM calls it once, as before. */
+int AgxWin32AsahiLeaseReclaimWords(const unsigned add[4], unsigned out[4]) {
+  static unsigned words[4];
+  for(unsigned i=0;i<4u;++i) {
+    if(add) words[i]+=add[i];
+    if(out) { out[i]=words[i]; words[i]=0; }
+  }
+  return agx_win32_lease_reclaim_enabled();
+}
+static unsigned lease_older_count(void *c) {
+  return ((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva.OlderCount;
+}
+static uint64_t lease_older_fence(void *c,unsigned i) {
+  return ((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva.Older[i].Fence;
+}
+static int lease_complete(void *c,uint64_t fence) {
+  return AgxWin32GpuvaComplete(&((AGX_WIN32_ASAHI_BACKEND *)((AGX_WIN32_LEASE_RECLAIM_BINDING *)c)->backend)->Gpuva,fence);
+}
+static int release_lease(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g) {
+  APPLE_AGX_G3_PRIVATE_REQUEST request={0};
+  if(!g->Lease.SceneId) return 1;
+  request.Magic=APPLE_AGX_G3_PRIVATE_MAGIC;request.Version=APPLE_AGX_G3_PRIVATE_VERSION;
+  request.Bytes=sizeof(request);request.Operation=APPLE_AGX_G3_PRIVATE_RELEASE;
+  request.ManagerId=g->Lease.ManagerId;request.ManagerGeneration=g->Lease.ManagerGeneration;
+  request.SceneId=g->Lease.SceneId;request.SceneGeneration=g->Lease.SceneGeneration;
+  if(!b->Gpuva.Ops.PrivateEscape ||
+     !b->Gpuva.Ops.PrivateEscape(b->Gpuva.Context,&request)) return 0;
+  memset(&g->Lease,0,sizeof(g->Lease));
+  return 1;
+}
+static int lease_release(void *c,unsigned index,unsigned timeout) {
+  /* 3079: return only the scene lease of older submission `index`. The batch is
+   * not marked Retired and its residency set stays in the space (no Evict here);
+   * it retires at the old points (BatchBegin sweep, retire_held, BatchPoll), whose
+   * release_lease then finds no lease. A set of another WGL context's batch is
+   * left alone: that batch releases its own lease when it is polled. */
+  AGX_WIN32_LEASE_RECLAIM_BINDING *x=(AGX_WIN32_LEASE_RECLAIM_BINDING *)c;
+  AGX_WIN32_ASAHI_BACKEND *b=(AGX_WIN32_ASAHI_BACKEND *)x->backend;
+  if(index>=b->Gpuva.OlderCount) return AGX_WIN32_LEASE_NONE;
+  const uint64_t fence=b->Gpuva.Older[index].Fence;
+  struct agx_batch *old=submitted_at((struct agx_batch *)x->batch,fence);
+  AGX_G4_BATCH *og=old ? capsule(old) : NULL;
+  if(!og || !og->Lease.SceneId) return AGX_WIN32_LEASE_NONE;
+  if(!timeout) {
+    if(!AgxWin32GpuvaComplete(&b->Gpuva,fence)) return AGX_WIN32_LEASE_FAILED;
+  } else {
+    unsigned wait_token=AgxWin32WaitBegin(AgxWaitBatchPoll);
+    const int done=!b->Gpuva.Terminal && b->Gpuva.Ops.WaitRender &&
+        b->Gpuva.Ops.WaitRender(b->Gpuva.Context,fence);
+    AgxWin32WaitEnd(wait_token);
+    if(!done) return AGX_WIN32_LEASE_FAILED;
+  }
+  return release_lease(b,og) ? AGX_WIN32_LEASE_RELEASED : AGX_WIN32_LEASE_FAILED;
+}
+static int lease_acquire(void *c) {
+  AGX_WIN32_LEASE_RECLAIM_BINDING *x=(AGX_WIN32_LEASE_RECLAIM_BINDING *)c;
+  return prepare_process_buffers((AGX_WIN32_ASAHI_BACKEND *)x->backend,(AGX_G4_BATCH *)x->capsule,
+      (const APPLE_AGX_G4_NATIVE_RENDER *)x->render,(APPLE_AGX_G4_PROCESS_RANGE *)x->ranges);
+}
+static int lease_reclaim_prepare(struct agx_batch *batch,AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g,
+    const APPLE_AGX_G4_NATIVE_RENDER *render,
+    APPLE_AGX_G4_PROCESS_RANGE ranges[APPLE_AGX_G4_PROCESS_RANGE_COUNT]) {
+  AGX_WIN32_LEASE_RECLAIM_BINDING x={batch,b,g,render,ranges};
+  const AGX_WIN32_LEASE_RECLAIM_OPS ops={&x,lease_older_count,lease_older_fence,
+      lease_complete,lease_release,lease_acquire};
+  unsigned words[4]={0};
+  const int ok=agx_win32_lease_acquire(&ops,agx_win32_lease_reclaim_enabled(),words);
+  (void)AgxWin32AsahiLeaseReclaimWords(words,NULL);
+  return ok;
+}
+
 
 /* EXP1029: the native batch encodes the colour format in its own PBE/EOT
  * state and the KMD treats attachments as format-agnostic pointer ranges.
@@ -1037,7 +1114,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   /* The first G13 scene constructor uses one cluster. Asahi selects this
    * firmware path with the UAPI NO_VERTEX_CLUSTERING bit. */
   native_render.Flags|=1u<<2;
-  if(!prepare_process_buffers(b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
+  if(!lease_reclaim_prepare(batch,b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
 #ifdef _MSC_VER
   /* rc110 receipt (MSVC only, like the render trace: the host models extract
    * this function's body without the file-scope helper) */
@@ -1190,7 +1267,8 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   /* OV5 receipt: 0x100 = the render has a CDM prelude (it queues on compute);
    * PF1: AGX_WIN32_FOLD_KIND_FLAG = it reads a stream a compute batch wrote */
   if(AgxWin32BatchKindHook)
-    (void)AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch));
+    (void)AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |
+                                agx_win32_fold_seal_kind(batch));
   note_batch_deps(batch,1u);
 #endif
   capture_native_refs(batch);
@@ -1365,18 +1443,6 @@ fail:
  * job. Return it as soon as the submission retires: with several open
  * batches flushed back to back, holding every lease until cleanup exhausted
  * the process range (D3DERR_OUTOFVIDEOMEMORY in apps). */
-static int release_lease(AGX_WIN32_ASAHI_BACKEND *b,AGX_G4_BATCH *g) {
-  APPLE_AGX_G3_PRIVATE_REQUEST request={0};
-  if(!g->Lease.SceneId) return 1;
-  request.Magic=APPLE_AGX_G3_PRIVATE_MAGIC;request.Version=APPLE_AGX_G3_PRIVATE_VERSION;
-  request.Bytes=sizeof(request);request.Operation=APPLE_AGX_G3_PRIVATE_RELEASE;
-  request.ManagerId=g->Lease.ManagerId;request.ManagerGeneration=g->Lease.ManagerGeneration;
-  request.SceneId=g->Lease.SceneId;request.SceneGeneration=g->Lease.SceneGeneration;
-  if(!b->Gpuva.Ops.PrivateEscape ||
-     !b->Gpuva.Ops.PrivateEscape(b->Gpuva.Context,&request)) return 0;
-  memset(&g->Lease,0,sizeof(g->Lease));
-  return 1;
-}
 /* EXP1202 receipt-only: time per phase of the native draw body (phase 0
  * starts the clock once the batch is taken; 1-5 add the time since the
  * previous mark). Game thread only; read and reset by the ICD receipt. */

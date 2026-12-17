@@ -1,5 +1,6 @@
 #include "render_admission.h"
 #include "render_wow64.h"
+#include "apple_agx_start_policy.h"
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 #include "apple_agx_gpuva_g3_caps.h"
 #include "hv_guest_ipa_pa_abi.h"
@@ -113,6 +114,456 @@ static BOOLEAN AdmissionConsumeGpuvaArm(ADMISSION_CONTEXT *context,
 }
 #endif
 
+/* F1-k production start policy (apple_agx_start_policy.h; design
+ * investigation/analysis/COMPLETENESS-F1-standalone-gpu-boot.md 4.C). The
+ * decision is the pure AppleAgxStartPolicyEvaluate; this layer reads the
+ * device-key values, persists exactly UpdateMask with the arm code's
+ * set/delete + ZwFlushKey pattern, records one receipt per event and owns
+ * the T-second healthy-start timer. Policy 0 (Wom1StartPolicy absent) reads
+ * only Wom1StartPolicy at the start attempt and touches nothing afterwards.
+ * F1K-STAMP: nothing is written at shutdown (the registry is closed before
+ * the device S5 pass, EXP2405); a policy-1 start attempt derives the clean
+ * exit of the previous run from Windows' ShutdownTime instead. */
+typedef struct _ADMISSION_START_POLICY_VALUE_NAME {
+  ULONG Bit;
+  PCWSTR Name;
+} ADMISSION_START_POLICY_VALUE_NAME;
+
+static const ADMISSION_START_POLICY_VALUE_NAME AdmissionStartPolicyValues[] = {
+    {APPLE_AGX_START_POLICY_VALUE_PENDING, L"Wom1StartPending"},
+    {APPLE_AGX_START_POLICY_VALUE_RUNNING, L"Wom1StartRunning"},
+    {APPLE_AGX_START_POLICY_VALUE_LATCHED, L"Wom1StartLatched"},
+    {APPLE_AGX_START_POLICY_VALUE_LATCH_RESET, L"Wom1StartLatchReset"},
+    {APPLE_AGX_START_POLICY_VALUE_UNCLEAN_COUNT, L"Wom1StartUncleanCount"},
+    {APPLE_AGX_START_POLICY_VALUE_LATCH_COUNT, L"Wom1StartLatchCount"},
+};
+
+/* F1K-STAMP. Windows' last graceful shutdown time: REG_BINARY, 8 bytes,
+ * written and flushed by the kernel on every orderly shutdown/restart
+ * (ExShutdownSystem phase 0) before the registry closes. Undocumented,
+ * verified in ntoskrnl 10.0.26100.9711 only; any other type or size reads
+ * as unreadable, i.e. not orderly (today's behaviour). */
+#define ADMISSION_SHUTDOWN_TIME_KEY \
+  L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Windows"
+#define ADMISSION_SHUTDOWN_TIME_VALUE L"ShutdownTime"
+/* Device key: REG_QWORD copy of ShutdownTime taken at the last allowed
+ * policy-1 start (absent: none, or ShutdownTime was unreadable then). */
+#define ADMISSION_START_SHUTDOWN_STAMP L"Wom1StartShutdownStamp"
+/* Device key: REG_QWORD AppleAgxStartPolicyStampReceipt of the last
+ * policy-1 start attempt. */
+#define ADMISSION_START_POLICY_STAMP_RECEIPT L"Wom1StartPolicyStamp"
+
+static KDEFERRED_ROUTINE AdmissionStartPolicyDpc;
+static IO_WORKITEM_ROUTINE AdmissionStartPolicyWorker;
+
+/* Present = the query returned data (any failure other than "not found"
+ * counts as present and malformed, so markers fail closed). */
+static void AdmissionStartPolicyQuery(HANDLE Key, PCWSTR Name, ULONG *Present,
+                                      ULONG *DwordValid, ULONG *Value) {
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  NTSTATUS status;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  *Present = 0u;
+  *DwordValid = 0u;
+  *Value = 0u;
+  RtlInitUnicodeString(&name, Name);
+  status = ZwQueryValueKey(Key, &name, KeyValuePartialInformation, value,
+                           sizeof(data.Buffer), &bytes);
+  if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+    return;
+  *Present = 1u;
+  if (NT_SUCCESS(status) && value->Type == REG_DWORD &&
+      value->DataLength == sizeof(ULONG)) {
+    *DwordValid = 1u;
+    *Value = *(const ULONG *)value->Data;
+  }
+}
+
+/* An 8-byte value of exactly Type: STATUS_SUCCESS with *Value, the query
+ * status when it failed (a larger value fails with STATUS_BUFFER_OVERFLOW),
+ * STATUS_OBJECT_TYPE_MISMATCH for any other type or size. */
+static NTSTATUS AdmissionStartPolicyQueryQword(HANDLE Key, PCWSTR Name,
+                                               ULONG Type, ULONGLONG *Value) {
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  NTSTATUS status;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONGLONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  *Value = 0ULL;
+  RtlInitUnicodeString(&name, Name);
+  status = ZwQueryValueKey(Key, &name, KeyValuePartialInformation, value,
+                           sizeof(data.Buffer), &bytes);
+  if (!NT_SUCCESS(status))
+    return status;
+  if (value->Type != Type || value->DataLength != sizeof(ULONGLONG))
+    return STATUS_OBJECT_TYPE_MISMATCH;
+  /* Data sits at offset 12: copy instead of an unaligned 8-byte load. */
+  RtlCopyMemory(Value, value->Data, sizeof(ULONGLONG));
+  return STATUS_SUCCESS;
+}
+
+/* PASSIVE_LEVEL (the caller checked). Opens and closes its own handle. */
+static NTSTATUS AdmissionStartPolicyShutdownTime(ULONGLONG *Value) {
+  UNICODE_STRING path;
+  OBJECT_ATTRIBUTES attributes;
+  HANDLE key = NULL;
+  NTSTATUS status;
+  *Value = 0ULL;
+  RtlInitUnicodeString(&path, ADMISSION_SHUTDOWN_TIME_KEY);
+  InitializeObjectAttributes(&attributes, &path,
+                             OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL,
+                             NULL);
+  status = ZwOpenKey(&key, KEY_QUERY_VALUE, &attributes);
+  if (!NT_SUCCESS(status))
+    return status;
+  status = AdmissionStartPolicyQueryQword(key, ADMISSION_SHUTDOWN_TIME_VALUE,
+                                          REG_BINARY, Value);
+  ZwClose(key);
+  return status;
+}
+
+static ULONG AdmissionStartPolicyNextField(
+    const APPLE_AGX_START_POLICY_STATE *Next, ULONG Bit) {
+  switch (Bit) {
+  case APPLE_AGX_START_POLICY_VALUE_PENDING: return Next->Pending;
+  case APPLE_AGX_START_POLICY_VALUE_RUNNING: return Next->Running;
+  case APPLE_AGX_START_POLICY_VALUE_LATCHED: return Next->Latched;
+  case APPLE_AGX_START_POLICY_VALUE_LATCH_RESET: return Next->LatchReset;
+  case APPLE_AGX_START_POLICY_VALUE_UNCLEAN_COUNT: return Next->UncleanCount;
+  default: return Next->LatchCount;
+  }
+}
+
+/* Markers: REG_DWORD (1, or 2 for a pending start faulted at T) or deleted;
+ * counters: REG_DWORD. One flush after
+ * all values, before the caller acts on the decision.
+ * StampAction (APPLE_AGX_START_POLICY_STAMP_*): the shutdown stamp is set
+ * (REG_QWORD Stamp) or deleted FIRST, before any marker, so that a lazy
+ * hive flush between the writes cannot leave a new Pending durable next to
+ * the previous run's stamp (a crash of this run would then read as
+ * orderly at the next start). */
+static NTSTATUS AdmissionStartPolicyPersist(
+    HANDLE Key, const APPLE_AGX_START_POLICY_RESULT *Result,
+    ULONG StampAction, ULONGLONG Stamp) {
+  UNICODE_STRING name;
+  NTSTATUS status = STATUS_SUCCESS;
+  NTSTATUS one;
+  ULONG index;
+  ULONG data;
+  if (Result->UpdateMask == 0u &&
+      StampAction == APPLE_AGX_START_POLICY_STAMP_KEEP)
+    return STATUS_SUCCESS;
+  if (StampAction != APPLE_AGX_START_POLICY_STAMP_KEEP) {
+    RtlInitUnicodeString(&name, ADMISSION_START_SHUTDOWN_STAMP);
+    if (StampAction == APPLE_AGX_START_POLICY_STAMP_SET) {
+      status = ZwSetValueKey(Key, &name, 0, REG_QWORD, &Stamp, sizeof(Stamp));
+    } else {
+      status = ZwDeleteValueKey(Key, &name);
+      if (status == STATUS_OBJECT_NAME_NOT_FOUND)
+        status = STATUS_SUCCESS;
+    }
+  }
+  for (index = 0u; index < RTL_NUMBER_OF(AdmissionStartPolicyValues);
+       ++index) {
+    const ULONG bit = AdmissionStartPolicyValues[index].Bit;
+    if ((Result->UpdateMask & bit) == 0u)
+      continue;
+    RtlInitUnicodeString(&name, AdmissionStartPolicyValues[index].Name);
+    data = AdmissionStartPolicyNextField(&Result->Next, bit);
+    if ((bit & APPLE_AGX_START_POLICY_VALUE_MARKERS) != 0u && data == 0u) {
+      one = ZwDeleteValueKey(Key, &name);
+      if (one == STATUS_OBJECT_NAME_NOT_FOUND)
+        one = STATUS_SUCCESS;
+    } else {
+      one = ZwSetValueKey(Key, &name, 0, REG_DWORD, &data, sizeof(data));
+    }
+    if (NT_SUCCESS(status) && !NT_SUCCESS(one))
+      status = one;
+  }
+  one = ZwFlushKey(Key);
+  return NT_SUCCESS(status) ? one : status;
+}
+
+static PCWSTR AdmissionStartPolicyReceiptName(ULONG Event) {
+  switch (Event) {
+  case AppleAgxStartPolicyEventAttempt: return L"Wom1StartPolicyAttempt";
+  case AppleAgxStartPolicyEventSucceeded:
+  case AppleAgxStartPolicyEventFailed: return L"Wom1StartPolicyReturn";
+  case AppleAgxStartPolicyEventCleanStop: return L"Wom1StartPolicyStop";
+  default: return L"Wom1StartPolicyTimer";
+  }
+}
+
+/* Timer, DPC, event and work item exist only once a policy-1 start was
+ * allowed; without the work item the start is refused before any write. */
+static NTSTATUS AdmissionStartPolicyPrepare(ADMISSION_CONTEXT *Context) {
+  ADMISSION_START_POLICY_RUNTIME *runtime = &Context->StartPolicy;
+  if (runtime->Initialized == 0u) {
+    KeInitializeTimer(&runtime->Timer);
+    KeInitializeDpc(&runtime->Dpc, AdmissionStartPolicyDpc, Context);
+    KeInitializeEvent(&runtime->Idle, NotificationEvent, TRUE);
+    InterlockedExchange(&runtime->TimerState, 0);
+    runtime->Initialized = 1u;
+  }
+  if (runtime->WorkItem == NULL)
+    runtime->WorkItem = IoAllocateWorkItem(Context->PhysicalDeviceObject);
+  return runtime->WorkItem != NULL ? STATUS_SUCCESS
+                                   : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+/* One event: read, decide, persist + flush, receipt (+ flush). Returns the
+ * registry status; Result->Decision is Refuse whenever an allowed start
+ * could not be made durable. */
+static NTSTATUS AdmissionStartPolicyEvent(ADMISSION_CONTEXT *Context,
+                                          ULONG Event, ULONG Healthy,
+                                          APPLE_AGX_START_POLICY_RESULT *Result) {
+  HANDLE key = NULL;
+  APPLE_AGX_START_POLICY_STATE state;
+  ULONG present, dword, value;
+  NTSTATUS status;
+  /* F1K-STAMP derivation, policy-1 start attempts only. */
+  ULONG stamp_derived = 0u;
+  NTSTATUS time_status = STATUS_SUCCESS;
+  ULONGLONG shutdown_time = 0ULL;
+  ULONGLONG stamp = 0ULL;
+  ULONG time_readable = 0u;
+  ULONG stamp_present = 0u;
+  ULONG stamp_action = APPLE_AGX_START_POLICY_STAMP_KEEP;
+  ULONG stamp_done = APPLE_AGX_START_POLICY_STAMP_KEEP;
+  RtlZeroMemory(&state, sizeof(state));
+  RtlZeroMemory(Result, sizeof(*Result));
+  if (Event != AppleAgxStartPolicyEventAttempt &&
+      Context->StartPolicy.Policy != APPLE_AGX_START_POLICY_CRASH_LATCH)
+    return STATUS_SUCCESS;
+  status = KeGetCurrentIrql() == PASSIVE_LEVEL &&
+                   Context->PhysicalDeviceObject != NULL
+               ? IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+                     PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE | KEY_SET_VALUE,
+                     &key)
+               : STATUS_INVALID_DEVICE_STATE;
+  if (!NT_SUCCESS(status)) {
+    /* Unreadable at the start attempt: today's arm path, which fails
+     * closed on the same key with its own phase-1 receipt. */
+    if (Event == AppleAgxStartPolicyEventAttempt) {
+      Context->StartPolicy.Policy = APPLE_AGX_START_POLICY_ONE_SHOT_ARM;
+      (void)AppleAgxStartPolicyEvaluate(&state, Event, Healthy, Result);
+    }
+    return status;
+  }
+  if (Event == AppleAgxStartPolicyEventAttempt) {
+    AdmissionStartPolicyQuery(key, L"Wom1StartPolicy", &present, &dword,
+                              &value);
+    state.Policy = AppleAgxStartPolicyParsePolicy(present, dword, value);
+    Context->StartPolicy.Policy = state.Policy;
+  } else {
+    state.Policy = Context->StartPolicy.Policy;
+  }
+  if (state.Policy == APPLE_AGX_START_POLICY_CRASH_LATCH) {
+    AdmissionStartPolicyQuery(key, L"Wom1StartPending", &present, &dword,
+                              &value);
+    state.Pending = AppleAgxStartPolicyParsePending(present, dword, value);
+    AdmissionStartPolicyQuery(key, L"Wom1StartRunning", &present, &dword,
+                              &value);
+    state.Running = AppleAgxStartPolicyParseMarker(present, dword, value);
+    AdmissionStartPolicyQuery(key, L"Wom1StartLatched", &present, &dword,
+                              &value);
+    state.Latched = AppleAgxStartPolicyParseMarker(present, dword, value);
+    AdmissionStartPolicyQuery(key, L"Wom1StartLatchReset", &present, &dword,
+                              &value);
+    state.LatchReset = AppleAgxStartPolicyParseExplicit(present, dword, value);
+    AdmissionStartPolicyQuery(key, L"Wom1StartUncleanCount", &present, &dword,
+                              &value);
+    state.UncleanCount = AppleAgxStartPolicyParseCounter(present, dword, value);
+    AdmissionStartPolicyQuery(key, L"Wom1StartLatchCount", &present, &dword,
+                              &value);
+    state.LatchCount = AppleAgxStartPolicyParseCounter(present, dword, value);
+    if (Event == AppleAgxStartPolicyEventAttempt) {
+      /* OrderlyExit = ShutdownTime readable, stamp present, and different:
+       * Windows recorded a graceful shutdown/restart after the last allowed
+       * start. Anything unreadable is not orderly (fail closed). */
+      stamp_derived = 1u;
+      time_status = AdmissionStartPolicyShutdownTime(&shutdown_time);
+      time_readable = NT_SUCCESS(time_status) ? 1u : 0u;
+      stamp_present =
+          NT_SUCCESS(AdmissionStartPolicyQueryQword(
+              key, ADMISSION_START_SHUTDOWN_STAMP, REG_QWORD, &stamp))
+              ? 1u
+              : 0u;
+      state.OrderlyExit = AppleAgxStartPolicyOrderlyExit(
+          time_readable, shutdown_time, stamp_present, stamp);
+    }
+  }
+  (void)AppleAgxStartPolicyEvaluate(&state, Event, Healthy, Result);
+  if (stamp_derived != 0u)
+    stamp_action =
+        AppleAgxStartPolicyStampAction(Result->Decision, time_readable);
+  status = Result->Decision == AppleAgxStartPolicyDecisionAllow
+               ? AdmissionStartPolicyPrepare(Context)
+               : STATUS_SUCCESS;
+  if (NT_SUCCESS(status)) {
+    stamp_done = stamp_action;
+    status = AdmissionStartPolicyPersist(key, Result, stamp_action,
+                                         shutdown_time);
+    if (!NT_SUCCESS(status) &&
+        Result->Decision == AppleAgxStartPolicyDecisionAllow) {
+      /* Best effort: do not leave a marker of a start that is refused. */
+      APPLE_AGX_START_POLICY_RESULT undo;
+      if (AppleAgxStartPolicyEvaluate(&Result->Next,
+                                      AppleAgxStartPolicyEventFailed, 0u,
+                                      &undo))
+        (void)AdmissionStartPolicyPersist(
+            key, &undo, APPLE_AGX_START_POLICY_STAMP_KEEP, 0ULL);
+    }
+  }
+  if (!NT_SUCCESS(status) &&
+      Result->Decision == AppleAgxStartPolicyDecisionAllow)
+    Result->Decision = AppleAgxStartPolicyDecisionRefuse;
+  {
+    UNICODE_STRING name;
+    ULONG receipt = AppleAgxStartPolicyReceipt(&state, Result);
+    ULONG io = (ULONG)status;
+    RtlInitUnicodeString(&name, AdmissionStartPolicyReceiptName(Event));
+    (void)ZwSetValueKey(key, &name, 0, REG_DWORD, &receipt, sizeof(receipt));
+    RtlInitUnicodeString(&name, L"Wom1StartPolicyIoStatus");
+    (void)ZwSetValueKey(key, &name, 0, REG_DWORD, &io, sizeof(io));
+    if (stamp_derived != 0u) {
+      ULONGLONG stamp_receipt = AppleAgxStartPolicyStampReceipt(
+          (ULONG)time_status, stamp_present,
+          time_readable != 0u && stamp_present != 0u &&
+                  shutdown_time == stamp
+              ? 1u
+              : 0u,
+          state.OrderlyExit, stamp_done);
+      RtlInitUnicodeString(&name, ADMISSION_START_POLICY_STAMP_RECEIPT);
+      (void)ZwSetValueKey(key, &name, 0, REG_QWORD, &stamp_receipt,
+                          sizeof(stamp_receipt));
+    }
+  }
+  if (state.Policy != APPLE_AGX_START_POLICY_ONE_SHOT_ARM)
+    (void)ZwFlushKey(key);
+  if (Event == AppleAgxStartPolicyEventAttempt &&
+      Result->Decision == AppleAgxStartPolicyDecisionAllow)
+    Context->StartPolicy.PendingOwned = 1u;
+  ZwClose(key);
+  return status;
+}
+
+static VOID AdmissionStartPolicyDpc(_In_ PKDPC Dpc,
+                                    _In_opt_ PVOID DeferredContext,
+                                    _In_opt_ PVOID Argument1,
+                                    _In_opt_ PVOID Argument2) {
+  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)DeferredContext;
+  UNREFERENCED_PARAMETER(Dpc);
+  UNREFERENCED_PARAMETER(Argument1);
+  UNREFERENCED_PARAMETER(Argument2);
+  if (context == NULL)
+    return;
+  if (InterlockedCompareExchange(&context->StartPolicy.TimerState, 2, 1) == 1)
+    IoQueueWorkItem(context->StartPolicy.WorkItem, AdmissionStartPolicyWorker,
+                    DelayedWorkQueue, context);
+}
+
+/* PASSIVE_LEVEL, T seconds after a successful start: clear the pending
+ * marker while the scheduler is not faulted; otherwise keep it pending as
+ * value 2 (the next boot latches with reason FaultedPending). */
+static VOID AdmissionStartPolicyWorker(_In_ PDEVICE_OBJECT DeviceObject,
+                                       _In_opt_ PVOID Parameter) {
+  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)Parameter;
+  APPLE_AGX_START_POLICY_RESULT result;
+  UNREFERENCED_PARAMETER(DeviceObject);
+  if (context == NULL)
+    return;
+  (void)AdmissionStartPolicyEvent(
+      context, AppleAgxStartPolicyEventTimer,
+      InterlockedCompareExchange(&context->SchedulerFaulted, 0, 0) == 0 ? 1u
+                                                                        : 0u,
+      &result);
+  InterlockedExchange(&context->StartPolicy.TimerState, 0);
+  KeSetEvent(&context->StartPolicy.Idle, IO_NO_INCREMENT, FALSE);
+}
+
+/* Cancel the timer and drain its DPC and work item (StopDevice before the
+ * runtime goes away, RemoveDevice before the context is freed). */
+static void AdmissionStartPolicyQuiesce(ADMISSION_CONTEXT *Context) {
+  if (Context == NULL || Context->StartPolicy.Initialized == 0u)
+    return;
+  if (InterlockedCompareExchange(&Context->StartPolicy.TimerState, 0, 1) ==
+      1) {
+    if (!KeCancelTimer(&Context->StartPolicy.Timer))
+      KeFlushQueuedDpcs();
+    KeSetEvent(&Context->StartPolicy.Idle, IO_NO_INCREMENT, FALSE);
+  }
+  (void)KeWaitForSingleObject(&Context->StartPolicy.Idle, Executive,
+                              KernelMode, FALSE, NULL);
+}
+
+/* After StartDevice returned, for a start this policy allowed: an error
+ * clears both markers; a success arms the healthy-start timer. */
+static void AdmissionStartPolicyReturned(ADMISSION_CONTEXT *Context,
+                                         NTSTATUS Status) {
+  APPLE_AGX_START_POLICY_RESULT result;
+  LARGE_INTEGER due;
+  if (Context == NULL || Context->StartPolicy.PendingOwned == 0u)
+    return;
+  Context->StartPolicy.PendingOwned = 0u;
+  (void)AdmissionStartPolicyEvent(
+      Context,
+      NT_SUCCESS(Status) ? AppleAgxStartPolicyEventSucceeded
+                         : AppleAgxStartPolicyEventFailed,
+      1u, &result);
+  if (result.ArmTimer == 0u || Context->StartPolicy.WorkItem == NULL)
+    return;
+  KeClearEvent(&Context->StartPolicy.Idle);
+  InterlockedExchange(&Context->StartPolicy.TimerState, 1);
+  due.QuadPart =
+      -(LONGLONG)APPLE_AGX_START_POLICY_TIMER_SECONDS * 10000000LL;
+  (void)KeSetTimer(&Context->StartPolicy.Timer, due,
+                   &Context->StartPolicy.Dpc);
+}
+
+static void AdmissionStartPolicyStopped(ADMISSION_CONTEXT *Context) {
+  APPLE_AGX_START_POLICY_RESULT result;
+  (void)AdmissionStartPolicyEvent(Context, AppleAgxStartPolicyEventCleanStop,
+                                  1u, &result);
+}
+
+static void AdmissionStartPolicyRelease(ADMISSION_CONTEXT *Context) {
+  AdmissionStartPolicyQuiesce(Context);
+  if (Context->StartPolicy.WorkItem != NULL) {
+    IoFreeWorkItem(Context->StartPolicy.WorkItem);
+    Context->StartPolicy.WorkItem = NULL;
+  }
+}
+
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* Called where G3Armed is consumed, after the resource-shape check and
+ * before any GPU or broker access. Policy 0: AppleAgxStartPolicyDecisionArm,
+ * and the caller consumes the one-shot arm exactly as before. Policy 1:
+ * Allow only after Wom1StartPending/Wom1StartRunning were flushed; the arm
+ * consumption is then reported to m1n1 as the arm path does. */
+static ULONG AdmissionStartPolicyAttempt(ADMISSION_CONTEXT *Context) {
+  APPLE_AGX_START_POLICY_RESULT result;
+  Context->StartPolicy.PendingOwned = 0u;
+  (void)AdmissionStartPolicyEvent(Context, AppleAgxStartPolicyEventAttempt,
+                                  1u, &result);
+  /* A refused report leaves PendingOwned set: the return clears it. */
+  if (result.Decision == AppleAgxStartPolicyDecisionAllow &&
+      !AdmissionReportGpuvaArmConsumed(Context))
+    return AppleAgxStartPolicyDecisionRefuse;
+  return result.Decision;
+}
+#endif
+
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 /* _CRS publishes the dynamic local range only when Mu read a valid R64
  * receipt. Check that resource shape before consuming the one-shot arm or
@@ -208,6 +659,9 @@ _Use_decl_annotations_ BOOLEAN AdmissionGpuvaG3DeclarationReady(
 }
 #endif
 
+/* RQ-1: the adapter context RemoveDevice has not freed (see below). */
+static ADMISSION_CONTEXT *volatile AdmissionLiveContext;
+
 _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
     PDEVICE_OBJECT PhysicalDeviceObject, PVOID *MiniportDeviceContext) {
   ADMISSION_CONTEXT *context;
@@ -229,6 +683,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
       APPLE_AGX_WDDM_READY_DEVICE_CONTEXT;
   context->PhysicalDeviceObject = PhysicalDeviceObject;
   *MiniportDeviceContext = context;
+  /* RQ-1: the Unload backstop finds a context RemoveDevice did not free. */
+  (void)InterlockedExchangePointer((PVOID volatile *)&AdmissionLiveContext,
+                                   context);
   AdmissionRecordDevice(PhysicalDeviceObject, AdmissionReceiptAddSucceeded,
                         STATUS_SUCCESS);
   return STATUS_SUCCESS;
@@ -241,6 +698,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
   NTSTATUS status;
   APPLE_AGX_POST_DISPLAY_ROUTE post_display_route;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  ULONG start_policy;
+#endif
 
   AdmissionRecordDevice(context == NULL ? NULL : context->PhysicalDeviceObject,
                         AdmissionReceiptStartEntered, STATUS_PENDING);
@@ -286,7 +746,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
                               STATUS_DEVICE_NOT_READY);
     return STATUS_DEVICE_NOT_READY;
   }
-  if (!AdmissionConsumeGpuvaArm(context, L"G3Armed", TRUE)) {
+  /* F1-k: policy 0 (Wom1StartPolicy absent) is the one-shot arm below,
+   * unchanged; policy 1 starts without an arm once Wom1StartPending is
+   * durable; every other decision fails closed before GPU access. */
+  start_policy = AdmissionStartPolicyAttempt(context);
+  if (start_policy == AppleAgxStartPolicyDecisionArm &&
+      !AdmissionConsumeGpuvaArm(context, L"G3Armed", TRUE)) {
+    AdmissionRecordStartStage(context, AdmissionStartEntered,
+                              STATUS_NOT_SUPPORTED);
+    return STATUS_NOT_SUPPORTED;
+  }
+  if (start_policy != AppleAgxStartPolicyDecisionArm &&
+      start_policy != AppleAgxStartPolicyDecisionAllow) {
     AdmissionRecordStartStage(context, AdmissionStartEntered,
                               STATUS_NOT_SUPPORTED);
     return STATUS_NOT_SUPPORTED;
@@ -456,7 +927,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
       context->PostDisplayInformation.Width,
       context->PostDisplayInformation.Height,
       context->PostDisplayInformation.Pitch,
-      (ULONGLONG)context->PostDisplayInformation.PhysicAddress.QuadPart);
+      (APPLE_AGX_SCANOUT_U32)context->PostDisplayInformation.ColorFormat,
+      (ULONGLONG)context->PostDisplayInformation.PhysicAddress.QuadPart,
+      AdmissionPanelLimits());
   AdmissionRecordPostDisplay(
       context, status, post_display_route,
       post_display_route == AppleAgxPostDisplayGeometryRejected
@@ -491,6 +964,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
   status = AdmissionScanoutStart(context);
   AdmissionRecordStartStage(context, AdmissionStartScanout, status);
   if (!NT_SUCCESS(status)) {
+    /* PD-1c: failed-start teardown; the scanout stop below (or PnP's retry)
+     * releases to the guest surface (PD-1 m1n1), leaving GOP mode usable. */
+    {
+      ADMISSION_STOP_EVENT stopEvent;
+      RtlZeroMemory(&stopEvent, sizeof(stopEvent));
+      stopEvent.Caller = ADMISSION_STOP_CALLER_START_FAILED;
+      stopEvent.Status = (ULONG)status;
+      stopEvent.FillResult = ADMISSION_STOP_FILL_NA;
+      stopEvent.SurfaceSource = ADMISSION_STOP_SOURCE_NONE;
+      stopEvent.OwnershipBefore = context->PostDisplayInformation.Width != 0u;
+      AdmissionRecordStopReceipt(context->PhysicalDeviceObject, &stopEvent);
+    }
     /* An uncertain REGISTER/RELEASE result retains every lower memory owner.
      * PnP teardown may retry AdmissionScanoutStop, but must not unmap a pool
      * that m1n1/DCP could still own. */
@@ -562,7 +1047,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
   return STATUS_SUCCESS;
 }
 
-_Use_decl_annotations_ NTSTATUS AdmissionDdiStopDevice(PVOID MiniportDeviceContext) {
+/* RQ-1: StopDevice keeps its refusals (they leave the adapter serving live
+ * devices, with every timer running); each one is named in Wom1StopReceipt.
+ * RemoveDevice, the unload boundary, quiesces first. */
+#define STOP_REFUSE(Id, Status) do { *Refused = (Id); return (Status); } while (0)
+static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext,
+                                        ULONG *Refused) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
   if (context != NULL) {
     InterlockedIncrement(&context->MpoGate.StopDeviceCount);
@@ -573,46 +1063,48 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStopDevice(PVOID MiniportDeviceConte
     return STATUS_INVALID_PARAMETER;
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)
   if (context->GpuvaB1State != NULL)
-    return STATUS_DEVICE_BUSY;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_B1, STATUS_DEVICE_BUSY);
 #endif
+  /* F1-k: no healthy-start timer may outlive the runtime it judges. */
+  AdmissionStartPolicyQuiesce(context);
   AdmissionFlushSourceAddressReceipt(context);
   AdmissionFlushPresentTransfer(context);
   AdmissionFlushGdiReceipt(context);
   AdmissionRecordDevice(context->PhysicalDeviceObject, AdmissionReceiptStop,
                         STATUS_SUCCESS);
   if (context->ObjectAdapter.DeviceCount != 0u)
-    return STATUS_DEVICE_BUSY;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_DEVICE_COUNT, STATUS_DEVICE_BUSY);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   status = AdmissionGpuvaG3Stop(context);
-  if (!NT_SUCCESS(status)) return status;
+  if (!NT_SUCCESS(status)) STOP_REFUSE(ADMISSION_STOP_REFUSED_G3, status);
 #endif
   status = AdmissionScanoutStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_SCANOUT, status);
   status = AdmissionPagingStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_PAGING, status);
   status = AdmissionPlatformRuntimeStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_PLATFORM, status);
   status = AdmissionSchedulerStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_SCHEDULER, status);
   status = AdmissionBackendImageStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_BACKEND, status);
   status = AdmissionMemoryRuntimeStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_MEMORY, status);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* VidMm no longer uses segment 3 once the memory runtime stopped. */
   AdmissionMemoryPoolStop(context);
 #endif
   status = AdmissionInterruptStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_INTERRUPT, status);
   if (!AdmissionObjectsStopAdapter(&context->ObjectAdapter))
-    return STATUS_DEVICE_BUSY;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_OBJECTS, STATUS_DEVICE_BUSY);
   context->Started = FALSE;
   context->DisplayActive = FALSE;
   context->SourceVisible = FALSE;
@@ -627,49 +1119,160 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStopDevice(PVOID MiniportDeviceConte
                 sizeof(context->PostDisplayInformation));
   RtlZeroMemory(&context->Interface, sizeof(context->Interface));
   context->InterfaceValid = FALSE;
+  /* F1-k: the runtime stopped cleanly: clear pending/running markers. */
+  AdmissionStartPolicyStopped(context);
   return STATUS_SUCCESS;
 }
 
-_Use_decl_annotations_ NTSTATUS AdmissionDdiRemoveDevice(PVOID MiniportDeviceContext) {
+/* PD-1c (KMD-D2): the one stop path. StopDevice (Caller 2) and the post-display
+ * release (Caller 26, after its black fill) run the same teardown, whose scanout
+ * stop sends the broker RELEASE (PD-1 m1n1 presents the guest surface and
+ * removes slot 1). Every call leaves one Wom1StopReceipt ring entry. */
+#undef STOP_REFUSE
+
+_Use_decl_annotations_ NTSTATUS AdmissionStopDeviceInternal(
+    ADMISSION_CONTEXT *Context, ADMISSION_STOP_EVENT *Event) {
+  NTSTATUS status;
+  PDEVICE_OBJECT pdo = Context->PhysicalDeviceObject;
+  Event->OwnershipBefore = Context->PostDisplayInformation.Width != 0u;
+  ULONG refused = 0u;
+  status = AdmissionStopDeviceBody(Context, &refused);
+  Event->Detail = refused;
+  Event->Status = (ULONG)status;
+  Event->BrokerReleaseResult = (ULONG)status;
+  AdmissionRecordStopReceipt(pdo, Event);
+  return status;
+}
+
+_Use_decl_annotations_ NTSTATUS AdmissionDdiStopDevice(PVOID MiniportDeviceContext) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  ADMISSION_STOP_EVENT event;
   if (context == NULL)
     return STATUS_INVALID_PARAMETER;
+  RtlZeroMemory(&event, sizeof(event));
+  event.Caller = ADMISSION_STOP_CALLER_STOP;
+  event.FillResult = ADMISSION_STOP_FILL_NA;
+  event.SurfaceSource = context->PostDisplayInformation.Width != 0u
+                            ? ADMISSION_STOP_SOURCE_POST : ADMISSION_STOP_SOURCE_NONE;
+  return AdmissionStopDeviceInternal(context, &event);
+}
+
+/* RQ-1 (EXP3181: 0xD1, AdmissionPoolReclaimDpc ran in the unloaded image).
+ * Contract: DxgkDdiStopDevice/DxgkDdiRemoveDevice return STATUS_SUCCESS or an
+ * NTSTATUS error (Learn nc-dispmprt-dxgkddi_stop_device, _remove_device); the
+ * pages require neither to succeed and say nothing about callbacks or
+ * unload. Observed (EXP3181 MEMORY.DMP): dxgkrnl called StopDevice while
+ * explorer.exe still had a device and context (DeviceCount 1), RemoveDevice
+ * refused in AdmissionGpuvaG3Stop (ProcessCount 1), and the image was
+ * unloaded anyway. So RemoveDevice (and Unload, as a backstop) first stops
+ * everything that can run without a DDI call: timers, DPCs, work items on
+ * the PDO (which do not pin this image) and the platform job thread. Any
+ * later refusal leaks memory only. A wait that times out pins the driver
+ * object for good, so the image is never unloaded under a late callback. */
+static PDRIVER_OBJECT AdmissionDriverObject;
+static volatile LONG AdmissionImagePinned;
+
+_Use_decl_annotations_ VOID AdmissionRememberDriverObject(
+    PDRIVER_OBJECT DriverObject) {
+  AdmissionDriverObject = DriverObject;
+}
+
+static ULONG AdmissionRemoveQuiesce(ADMISSION_CONTEXT *Context) {
+  ULONG failed = 0u;
+  AdmissionStartPolicyQuiesce(Context);
+  AdmissionScanoutQuiesce(Context);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-  if (!NT_SUCCESS(AdmissionGpuvaG3Stop(context))) return STATUS_DEVICE_BUSY;
+  if (!AdmissionMemoryPoolQuiesce(Context))
+    failed |= ADMISSION_STOP_QUIESCE_POOL;
+#endif
+  if (!AdmissionPagingQuiesce(Context))
+    failed |= ADMISSION_STOP_QUIESCE_PAGING;
+  if (!AdmissionPlatformRuntimeQuiesce(Context))
+    failed |= ADMISSION_STOP_QUIESCE_PLATFORM;
+  if (InterlockedCompareExchange(&Context->SchedulerInitialized, 0, 0) != 0 &&
+      !NT_SUCCESS(AdmissionRenderCorrelationStopWindows(Context)))
+    failed |= ADMISSION_STOP_QUIESCE_CORRELATION;
+  if (failed != 0u && AdmissionDriverObject != NULL &&
+      InterlockedExchange(&AdmissionImagePinned, 1) == 0)
+    ObReferenceObject(AdmissionDriverObject);
+  return ADMISSION_STOP_DETAIL_QUIESCED | failed |
+      (InterlockedCompareExchange(&AdmissionImagePinned, 0, 0) != 0 ?
+           ADMISSION_STOP_DETAIL_PINNED : 0u);
+}
+
+static VOID AdmissionRecordRemoveOutcome(ADMISSION_CONTEXT *Context,
+                                         NTSTATUS Status, ULONG Detail) {
+  ADMISSION_STOP_EVENT event;
+  RtlZeroMemory(&event, sizeof(event));
+  event.Caller = ADMISSION_STOP_CALLER_REMOVE;
+  event.FillResult = ADMISSION_STOP_FILL_NA;
+  event.SurfaceSource = ADMISSION_STOP_SOURCE_NONE;
+  event.Status = (ULONG)Status;
+  event.Detail = Detail;
+  AdmissionRecordStopReceipt(Context->PhysicalDeviceObject, &event);
+}
+
+#define REMOVE_REFUSE(Id) do { \
+    AdmissionRecordRemoveOutcome(context, STATUS_DEVICE_BUSY, detail | (Id)); \
+    return STATUS_DEVICE_BUSY; } while (0)
+
+_Use_decl_annotations_ NTSTATUS AdmissionDdiRemoveDevice(PVOID MiniportDeviceContext) {
+  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  ULONG detail;
+  if (context == NULL)
+    return STATUS_INVALID_PARAMETER;
+  {
+    ADMISSION_STOP_EVENT removeEvent;
+    RtlZeroMemory(&removeEvent, sizeof(removeEvent));
+    removeEvent.Caller = ADMISSION_STOP_CALLER_REMOVE;
+    removeEvent.FillResult = ADMISSION_STOP_FILL_NA;
+    removeEvent.SurfaceSource = ADMISSION_STOP_SOURCE_NONE;
+    AdmissionRecordStopReceipt(context->PhysicalDeviceObject, &removeEvent);
+  }
+  /* RQ-1: nothing below may return before this. */
+  detail = AdmissionRemoveQuiesce(context);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (!NT_SUCCESS(AdmissionGpuvaG3Stop(context)))
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_G3);
 #endif
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)
   if (context->GpuvaB1State != NULL)
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_B1);
 #endif
   AdmissionFlushSourceAddressReceipt(context);
   AdmissionFlushPresentTransfer(context);
   AdmissionFlushGdiReceipt(context);
   if (context->ScanoutRuntime != NULL &&
       !NT_SUCCESS(AdmissionScanoutStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_SCANOUT);
   if (context->PagingWorkItem != NULL &&
       !NT_SUCCESS(AdmissionPagingStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_PAGING);
   if (context->PlatformRuntime != NULL &&
       !NT_SUCCESS(AdmissionPlatformRuntimeStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_PLATFORM);
   if (InterlockedCompareExchange(&context->SchedulerInitialized, 0, 0) != 0 &&
       !NT_SUCCESS(AdmissionSchedulerStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_SCHEDULER);
   if (context->BackendImage.Ready == APPLE_AGX_TRUE &&
       !NT_SUCCESS(AdmissionBackendImageStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_BACKEND);
   if (context->MemoryRuntime != NULL &&
       !NT_SUCCESS(AdmissionMemoryRuntimeStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_MEMORY);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   AdmissionMemoryPoolStop(context);
 #endif
+  AdmissionStartPolicyRelease(context);
   AdmissionRecordDevice(context->PhysicalDeviceObject, AdmissionReceiptRemove,
                         STATUS_SUCCESS);
+  AdmissionRecordRemoveOutcome(context, STATUS_SUCCESS, detail);
+  (void)InterlockedCompareExchangePointer(
+      (PVOID volatile *)&AdmissionLiveContext, NULL, context);
   ExFreePoolWithTag(context, ADMISSION_POOL_TAG);
   return STATUS_SUCCESS;
 }
+#undef REMOVE_REFUSE
 
 /* EXP1225: whether the installed package registered a WOW64 user-mode
  * driver (the INF's HKR UserModeDriverNameWow, in the driver key). Runs at
@@ -710,7 +1313,7 @@ static int AdmissionReadWow64Umd(PDEVICE_OBJECT PhysicalDeviceObject) {
 _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     HANDLE Adapter, const DXGKARG_QUERYADAPTERINFO *QueryAdapterInfo) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)Adapter;
-  NTSTATUS status = STATUS_NOT_SUPPORTED;
+  NTSTATUS status = STATUS_NOT_IMPLEMENTED;
   LONG drvCapsZeroed = 0;
   if (context == NULL || QueryAdapterInfo == NULL)
     return STATUS_INVALID_PARAMETER;
@@ -787,7 +1390,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     APPLE_AGX_WDDM_FEATURE_CONTRACT_RESULT featureResult;
     if (QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*caps)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       caps = (DXGK_DRIVERCAPS *)QueryAdapterInfo->pOutputData;
       RtlZeroMemory(caps, sizeof(*caps));
@@ -895,7 +1498,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
         QueryAdapterInfo->InputDataSize < sizeof(*input) ||
         QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*caps)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       input = (const DXGK_QUERYGPUMMUCAPSIN *)QueryAdapterInfo->pInputData;
       caps = (DXGK_GPUMMUCAPS *)QueryAdapterInfo->pOutputData;
@@ -937,7 +1540,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
         QueryAdapterInfo->InputDataSize < sizeof(*input) ||
         QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*level)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       input = (const DXGK_QUERYPAGETABLELEVELDESCIN *)
           QueryAdapterInfo->pInputData;
@@ -968,7 +1571,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     DXGK_WDDMDEVICECAPS *caps;
     if (QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*caps)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       caps = (DXGK_WDDMDEVICECAPS *)QueryAdapterInfo->pOutputData;
       RtlZeroMemory(caps, sizeof(*caps));
@@ -980,6 +1583,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
 
   case DXGKQAITYPE_QUERYSEGMENT4:
     status = AdmissionDdiQuerySegment4(context, QueryAdapterInfo);
+    AdmissionRecordQuerySegment4(context->PhysicalDeviceObject,
+                                 context->Win32BootGeneration,
+                                 QueryAdapterInfo, status);
     break;
 
 #if ADMISSION_GPUVA_G1B_PAGE_PROFILE != 0
@@ -1096,7 +1702,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
       break;
     }
     if (model.MmuCount != 0u && output->MmuDescriptors == NULL) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
       break;
     }
 #endif
@@ -1121,7 +1727,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     DXGK_PHYSICAL_MEMORY_CAPS *physicalMemoryCaps;
     if (QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*physicalMemoryCaps)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       physicalMemoryCaps =
           (DXGK_PHYSICAL_MEMORY_CAPS *)QueryAdapterInfo->pOutputData;
@@ -1136,7 +1742,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     DXGK_IOMMU_CAPS *iommuCaps;
     if (QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*iommuCaps)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       iommuCaps = (DXGK_IOMMU_CAPS *)QueryAdapterInfo->pOutputData;
       RtlZeroMemory(iommuCaps, sizeof(*iommuCaps));
@@ -1150,7 +1756,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     DXGK_64_BIT_ONLY_CAPS *only64Caps;
     if (QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*only64Caps)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       only64Caps = (DXGK_64_BIT_ONLY_CAPS *)QueryAdapterInfo->pOutputData;
       RtlZeroMemory(only64Caps, sizeof(*only64Caps));
@@ -1166,7 +1772,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     DXGK_DISPLAY_DRIVERCAPS_EXTENSION *displayCaps;
     if (QueryAdapterInfo->pOutputData == NULL ||
         QueryAdapterInfo->OutputDataSize < sizeof(*displayCaps)) {
-      status = STATUS_BUFFER_TOO_SMALL;
+      status = STATUS_INVALID_PARAMETER;
     } else {
       displayCaps = (DXGK_DISPLAY_DRIVERCAPS_EXTENSION *)
           QueryAdapterInfo->pOutputData;
@@ -1176,8 +1782,49 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
     break;
   }
 
+  /* B1 (BUGCHECK-QAI design B): truthful perf-data caps. AGX has no fan
+   * (MaxFanRPM 0), no PCIe link (MaxPCIEBandwidth 0) and no memory-bandwidth
+   * counter (MaxMemoryBandwidth 0). TemperatureMax/Warning stay 0 until an
+   * ADT thermal source is identified (named limitation, design table). */
+  case DXGKQAITYPE_ADAPTERPERFDATA_CAPS: {
+    DXGK_ADAPTER_PERFDATACAPS *perfCaps;
+    if (QueryAdapterInfo->pOutputData == NULL ||
+        QueryAdapterInfo->OutputDataSize < sizeof(*perfCaps)) {
+      status = STATUS_INVALID_PARAMETER;
+    } else {
+      perfCaps = (DXGK_ADAPTER_PERFDATACAPS *)QueryAdapterInfo->pOutputData;
+      RtlZeroMemory(perfCaps, sizeof(*perfCaps));
+      status = STATUS_SUCCESS;
+    }
+    break;
+  }
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM3_2)
+  /* B1: the KMD implements no dirty-bit tracking (no CreateMemoryBasis /
+   * QueryDirtyBitData DDIs), so Supported = Performant = 0 is the truth.
+   * The type exists from DXGKDDI_INTERFACE_VERSION_WDDM3_2 (d3dkmddi.h). */
+  case DXGKQAITYPE_DIRTYBITTRACKINGCAPS: {
+    DXGK_DIRTY_BIT_TRACKING_CAPS *dirtyCaps;
+    if (QueryAdapterInfo->pOutputData == NULL ||
+        QueryAdapterInfo->OutputDataSize < sizeof(*dirtyCaps)) {
+      status = STATUS_INVALID_PARAMETER;
+    } else {
+      dirtyCaps = (DXGK_DIRTY_BIT_TRACKING_CAPS *)QueryAdapterInfo->pOutputData;
+      dirtyCaps->Value = 0u;
+      status = STATUS_SUCCESS;
+    }
+    break;
+  }
+#endif
+
+  /* B0 (dxgkrnl 10.0.26100.9974, DXGADAPTER::DdiQueryAdapterInfo+0x1b8):
+   * dxgkrnl accepts only STATUS_SUCCESS, STATUS_NOT_IMPLEMENTED,
+   * STATUS_INVALID_PARAMETER and STATUS_NO_MEMORY from this DDI; any other
+   * status logs "Driver returned an invalid NTSTATUS code" per call. An
+   * unimplemented type answers STATUS_NOT_IMPLEMENTED and a short output
+   * buffer STATUS_INVALID_PARAMETER (documented parameter error). */
   default:
-    status = STATUS_NOT_SUPPORTED;
+    status = STATUS_NOT_IMPLEMENTED;
     break;
   }
   AdmissionRecordQuery(context->PhysicalDeviceObject, QueryAdapterInfo->Type,
@@ -1236,6 +1883,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDispatchIoRequest(
 _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPowerState(
     PVOID MiniportDeviceContext, ULONG DeviceUid,
     DEVICE_POWER_STATE DevicePowerState, POWER_ACTION ActionType) {
+  /* F1K-STAMP: no start-policy write here. dxgkrnl calls this for the S5
+   * pass after CmShutdownSystem closed the registry: every registry call
+   * returns STATUS_TOO_LATE and nothing persists (EXP2405). The next start
+   * derives the clean exit from Windows' ShutdownTime instead. */
   UNREFERENCED_PARAMETER(MiniportDeviceContext);
   UNREFERENCED_PARAMETER(DeviceUid);
   UNREFERENCED_PARAMETER(DevicePowerState);
@@ -1248,7 +1899,39 @@ VOID AdmissionDdiResetDevice(PVOID MiniportDeviceContext) {
 }
 
 VOID AdmissionDdiUnload(VOID) {
+  /* RQ-1 backstop: RemoveDevice refused (its context is leaked, not freed)
+   * or never ran. The device handle is gone: no DXGK callback, no registry
+   * receipt through a PDO that may already be deleted. */
+  ADMISSION_CONTEXT *live = (ADMISSION_CONTEXT *)InterlockedExchangePointer(
+      (PVOID volatile *)&AdmissionLiveContext, NULL);
+  if (live != NULL) {
+    ADMISSION_STOP_EVENT event;
+    live->InterfaceValid = FALSE;
+    RtlZeroMemory(&event, sizeof(event));
+    event.Caller = ADMISSION_STOP_CALLER_UNLOAD;
+    event.FillResult = ADMISSION_STOP_FILL_NA;
+    event.SurfaceSource = ADMISSION_STOP_SOURCE_NONE;
+    event.Detail = AdmissionRemoveQuiesce(live);
+    /* 3085: no PDO here; the service-key mirror alone keeps this entry. */
+    AdmissionRecordStopReceipt(NULL, &event);
+  }
 #ifdef APPLE_AGX_NATIVE_STAGING
   AdmissionNativeStagingUninitialize();
 #endif
+}
+
+/* F1-k: the registered DxgkDdiStartDevice. AdmissionDdiStartDevice is
+ * unchanged apart from its policy gate; this adds the return handling of a
+ * start the policy allowed (error: clear the markers; success: arm the
+ * healthy-start timer). Policy 0 starts never set PendingOwned. */
+_Use_decl_annotations_ NTSTATUS AdmissionDdiStartDeviceGated(
+    PVOID MiniportDeviceContext, PDXGK_START_INFO DxgkStartInfo,
+    PDXGKRNL_INTERFACE DxgkInterface, PULONG NumberOfVideoPresentSources,
+    PULONG NumberOfChildren) {
+  NTSTATUS status = AdmissionDdiStartDevice(MiniportDeviceContext,
+      DxgkStartInfo, DxgkInterface, NumberOfVideoPresentSources,
+      NumberOfChildren);
+  AdmissionStartPolicyReturned((ADMISSION_CONTEXT *)MiniportDeviceContext,
+                               status);
+  return status;
 }

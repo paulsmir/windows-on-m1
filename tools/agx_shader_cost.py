@@ -202,11 +202,13 @@ def production_objects(build_tree, mesa, out):
     return objects
 
 
-def build(out_dir, pinned=False):
+def build(out_dir, pinned=False, defines=()):
     """Build tests/dxil_agx_cost_fixture.c against the host Mesa and
     dxil-spirv trees (the test_dxil_to_nir layout); None without them.
     RC96: with the Windows compiler projection (projected_compiler) unless
-    pinned (the host build's unmodified libasahi_compiler.a)."""
+    pinned (the host build's unmodified libasahi_compiler.a). defines:
+    extra -D names for the projected compiler only (test builds, e.g.
+    AGX_WIN32_COMPILE_TEST)."""
     sys.path.insert(0, str(TESTS))
     from test_dxbc_to_nir import local_tree, host_flags, DXBC, HOST_LIBS, CXX_RUNTIME, BREW_LINK
     from test_dxil_to_nir import MESA_LIBS, DXIL
@@ -227,11 +229,11 @@ def build(out_dir, pinned=False):
     dlibs = [str(p) for p in sorted(archives.glob('*.a'))]
     link = ['-L/opt/homebrew/opt/zstd/lib', '-lzstd', '-lz', '-lpthread', *HOST_LIBS]
     binary = out / 'dxil_agx_cost_fixture'
-    compiler = [] if pinned else projected_compiler(build_tree, mesa, out, common)
+    compiler = [] if pinned else projected_compiler(build_tree, mesa, out, common + ['-D' + d for d in defines])
     compiler += production_objects(build_tree, mesa, out)
     subprocess.run(['clang', *common, str(TESTS / 'dxil_agx_cost_fixture.c'), *compiler, str(DXIL / 'agx_dxil_to_nir.c'),
                     str(DXIL / 'agx_dxil_program.c'), str(DXBC / 'dxbc_to_nir.c'), str(DXBC / 'dxbc_parse.c'),
-                    str(DXBC / 'dxbc_minmax.c'), str(out / 'checked.o'), '-o', str(binary), *libs, *dlibs, *dlibs,
+                    str(DXBC / 'dxbc_minmax.c'), str(out / 'checked.o'), str(TESTS / 'agx_test_qsort.c'), '-o', str(binary), *libs, *dlibs, *dlibs,
                     *link, CXX_RUNTIME, *BREW_LINK, '-lSPIRV-Tools-shared'], check=True, capture_output=True)
     return binary
 

@@ -24,8 +24,18 @@ static_assert(offsetof(struct libagx_win32_query_timestamp_args, seed) == 16, ""
 static_assert(offsetof(struct libagx_win32_query_timestamp_args, destination_gpu) == 24, "");
 static_assert(sizeof(struct libagx_win32_query_timestamp_args) == 32, "");
 
+struct libagx_win32_query_timestamp_range_args {
+   uint64_t descriptors_gpu;
+   uint32_t count;
+} PACKED;
+
+static_assert(offsetof(struct libagx_win32_query_timestamp_range_args, descriptors_gpu) == 0, "");
+static_assert(offsetof(struct libagx_win32_query_timestamp_range_args, count) == 8, "");
+static_assert(sizeof(struct libagx_win32_query_timestamp_range_args) == 12, "");
+
 enum libagx_program {
     LIBAGX_WIN32_QUERY_TIMESTAMP = 0,
+    LIBAGX_WIN32_QUERY_TIMESTAMP_RANGE = 1,
     LIBAGX_NUM_PROGRAMS,
 };
 
@@ -38,6 +48,16 @@ enum libagx_program {
 #define libagx_win32_query_timestamp(_context, _grid, _barrier, addresses_array_gpu, count, seed, destination_gpu) do { \
    struct libagx_win32_query_timestamp_args _args = {addresses_array_gpu, count, {0}, seed, destination_gpu};\
    MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_QUERY_TIMESTAMP, &_args, sizeof(_args)); \
+} while(0);
+
+#define libagx_win32_query_timestamp_range_struct(_context, _grid, _barrier, _data) do { \
+   struct libagx_win32_query_timestamp_range_args _args = _data;\
+   MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_QUERY_TIMESTAMP_RANGE, &_args, sizeof(_args)); \
+} while(0);
+
+#define libagx_win32_query_timestamp_range(_context, _grid, _barrier, descriptors_gpu, count) do { \
+   struct libagx_win32_query_timestamp_range_args _args = {descriptors_gpu, count};\
+   MESA_DISPATCH_PRECOMP(_context, _grid, _barrier, LIBAGX_WIN32_QUERY_TIMESTAMP_RANGE, &_args, sizeof(_args)); \
 } while(0);
 
 

@@ -256,7 +256,7 @@ def project_sources(out, project, overlays):
     path='src/asahi/lib/libagx_shaders.h'
     h=(out/path).read_text()
     h=once(h,'    LIBAGX_NUM_PROGRAMS,',
-           '    LIBAGX_WIN32_INDIRECT_STREAM,\n    LIBAGX_NUM_PROGRAMS,')
+           '    LIBAGX_WIN32_INDIRECT_STREAM,\n    LIBAGX_WIN32_INDIRECT_STREAM_MULTI,\n    LIBAGX_NUM_PROGRAMS,')
     save(path,h+'\n'+extra)
 
     path='src/gallium/drivers/asahi/agx_state.h'
@@ -273,6 +273,8 @@ def project_sources(out, project, overlays):
    /* PF1 (agx_win32_expand_ahead.h): this counted draw's fold outcome, and
     * the fold counters since the last present */
    unsigned windows_indirect_fold, windows_fold_counts[20];
+   /* ONE-LAUNCH (agx_win32_expand_ahead.h): tables opened, draws appended, stream draws since the last present */
+   unsigned windows_one_launch_counts[3];
    /* RC71: idle stream outputs of retired batches (agx_win32_stream_scratch.h) */
    struct agx_bo *windows_stream_spare[2][16];
    /* rc88: stream output bytes held by unretired batches, and their peak */
@@ -290,6 +292,11 @@ def project_sources(out, project, overlays):
     * expansion batch's render, and its stream dispatches. */
    struct agx_batch *windows_expand, *windows_expand_owner;
    unsigned windows_expand_dispatches;
+   /* ONE-LAUNCH (agx_win32_indirect_stream.h): the open multi-draw table in this batch's pool, the render batch
+    * it was opened for, and the CDM position right after its launch. */
+   struct agx_win32_stream_multi *windows_stream_multi;
+   const struct agx_batch *windows_stream_multi_render;
+   const uint8_t *windows_stream_multi_end;
    /* PF1 (same header): sealed as its render's expansion batch; the fold
     * marks, kept until reuse; the cause labelling its next flush. */
    bool windows_expand_fold;
@@ -318,6 +325,9 @@ def project_sources(out, project, overlays):
            '''   batch->windows_expand = NULL;
    batch->windows_expand_owner = NULL;
    batch->windows_expand_dispatches = 0;
+   batch->windows_stream_multi = NULL;
+   batch->windows_stream_multi_render = NULL;
+   batch->windows_stream_multi_end = NULL;
    batch->windows_expand_fold = false;
    batch->windows_fold_marks = 0;
    batch->windows_fold_cause = 0;

@@ -39,7 +39,36 @@ PROGRAM = r'''
 #include "compiler/libcl/libcl.h"
 #undef KERNEL
 #define KERNEL(n) void
+static unsigned host_global_id; /* the range kernel's invocation index on the host */
+static unsigned get_global_id(unsigned dim) { (void)dim; return host_global_id; }
 #include "agx_win32_query_timestamp.cl"
+
+/* GPU-COLD-3 §9 (T): the range kernel, run as every invocation of agx_1d(32 x groups), writes exactly what the
+ * single-query kernel writes for each descriptor, and nothing past count. */
+static void range_matches_single(unsigned n, unsigned seed_base)
+{
+   static uint64_t values[64][8], addresses[64][8], single[64], range[66];
+   struct agx_win32_query_timestamp_range_desc desc[64];
+   for (unsigned q = 0; q < n; ++q) {
+      const unsigned sources = (q * 7u + seed_base) % 9u; /* 0..8 sources, some queries with none */
+      for (unsigned s = 0; s < sources; ++s) {
+         values[q][s] = (0x9e3779b97f4a7c15ull * (q + 1u) * (s + 3u)) ^ seed_base;
+         addresses[q][s] = (uintptr_t)&values[q][s];
+      }
+      desc[q].addresses_gpu = (uintptr_t)addresses[q];
+      desc[q].seed = 0x1000ull * q + seed_base;
+      desc[q].destination_gpu = (uintptr_t)&range[q + 1u];
+      desc[q].count = sources;
+      desc[q].pad = 0;
+      libagx_win32_query_timestamp((uintptr_t)addresses[q], sources, desc[q].seed, (uintptr_t)&single[q]);
+   }
+   range[0] = range[n + 1u] = 0x5a5a5a5a5a5a5a5aull;
+   for (host_global_id = 0; host_global_id < 64u + 32u; ++host_global_id)
+      libagx_win32_query_timestamp_range((uintptr_t)desc, n);
+   for (unsigned q = 0; q < n; ++q)
+      assert(range[q + 1u] == single[q]);
+   assert(range[0] == 0x5a5a5a5a5a5a5a5aull && range[n + 1u] == 0x5a5a5a5a5a5a5a5aull);
+}
 
 static void run(const uint64_t *values, unsigned count, uint64_t seed,
                 uint64_t expected)
@@ -85,12 +114,49 @@ int main(void)
    libagx_win32_query_timestamp(0, 129, 0, (uintptr_t)&destination);
    libagx_win32_query_timestamp(0, UINT32_MAX, 0, (uintptr_t)&destination);
    assert(destination == 0x1122334455667788ull);
+   for (unsigned n = 1; n <= AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX; ++n)
+      range_matches_single(n, n * 13u);
+   /* over the range cap or a descriptor over the source cap: nothing written */
+   {
+      uint64_t out = 7;
+      struct agx_win32_query_timestamp_range_desc d = {0, 0, (uintptr_t)&out, AGX_WIN32_QUERY_TIMESTAMP_MAX_SOURCES + 1u, 0};
+      host_global_id = 0;
+      libagx_win32_query_timestamp_range((uintptr_t)&d, 1);
+      assert(out == 7);
+      d.count = 0;
+      libagx_win32_query_timestamp_range((uintptr_t)&d, AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX + 1u);
+      assert(out == 7);
+      libagx_win32_query_timestamp_range((uintptr_t)&d, 1);
+      assert(out == 0); /* count 0, seed 0 */
+   }
+   /* the statistics copy: one source, seed 0 -> exactly the source value (libagx_copy_query_gl's U64 copy) */
+   {
+      static const uint64_t values[] = {0, 1, 0x8000000000000000ull, UINT64_MAX, 0x0123456789abcdefull};
+      for (unsigned i = 0; i < 5; ++i) {
+         uint64_t address = (uintptr_t)&values[i], out = 0x77;
+         struct agx_win32_query_timestamp_range_desc d = {(uintptr_t)&address, 0, (uintptr_t)&out, 1, 0};
+         host_global_id = 0;
+         libagx_win32_query_timestamp_range((uintptr_t)&d, 1);
+         assert(out == values[i]);
+      }
+   }
    return 0;
 }
 '''
 
 
 class QueryTimestampKernel(unittest.TestCase):
+    drop_level_tile_library = False  # RED proof only: header lists the level tiling programs, tables do not
+
+    def test_planted_missing_level_tile_tables_fail(self):
+        self.drop_level_tile_library = True
+        try:
+            with self.assertRaises(AssertionError) as caught:
+                self.test_projected_dispatch_links_both_tables_and_preserves_existing_programs()
+        finally:
+            self.drop_level_tile_library = False
+        self.assertIn('libagx_g13g[i] && libagx_g13x[i]', str(caught.exception))
+
     def test_actual_kernel_unsigned_reduction_bounds_and_destination(self):
         self.assertTrue(KERNEL.is_file(), 'GPU timestamp reduction kernel is missing')
         mesa = local_tree('reference', 'mesa')
@@ -164,6 +230,9 @@ class QueryTimestampKernel(unittest.TestCase):
             source = module('query-timestamp').project_library_c(source, ROOT)
             # The projected header enumerates every Windows program (RC67).
             source = module('query-ia').project_library_c(source, ROOT)
+            # LVL-GPU: the level tiling programs, after query-ia as in build-asahi-runtime-closure.py
+            if not self.drop_level_tile_library:
+                source = module('level-tile').project_library_c(source, ROOT)
             library = out / 'src/asahi/lib/libagx_shaders.c'
             library.write_text(source)
             (p / 'test.c').write_text(r'''
@@ -196,6 +265,17 @@ int main(void)
    }
    assert(libagx_g13g[LIBAGX_WIN32_QUERY_TIMESTAMP] != libagx_g13g[LIBAGX_WIN32_INDIRECT_STREAM]);
    assert(libagx_g13x[LIBAGX_WIN32_QUERY_TIMESTAMP] != libagx_g13x[LIBAGX_HELPER]);
+   /* LVL-GPU: five distinct level tiling binaries per chip, none of them the timestamp program (a chip pair may share
+    * one array: the generator deduplicates identical G13G / G13X binaries, as the timestamp bundle does) */
+   const enum libagx_program tile[] = {LIBAGX_WIN32_TILE_LEVEL_U8, LIBAGX_WIN32_TILE_LEVEL_U16, LIBAGX_WIN32_TILE_LEVEL_U32,
+                                       LIBAGX_WIN32_TILE_LEVEL_U64, LIBAGX_WIN32_TILE_LEVEL_U128};
+   for (unsigned i = 0; i < 5; ++i) {
+      assert(libagx_g13g[tile[i]] && libagx_g13x[tile[i]]);
+      assert(libagx_g13g[tile[i]] != libagx_g13g[LIBAGX_WIN32_QUERY_TIMESTAMP]);
+      assert(libagx_g13x[tile[i]] != libagx_g13x[LIBAGX_WIN32_QUERY_TIMESTAMP]);
+      for (unsigned j = 0; j < i; ++j)
+         assert(libagx_g13g[tile[i]] != libagx_g13g[tile[j]] && libagx_g13x[tile[i]] != libagx_g13x[tile[j]]);
+   }
    return 0;
 }
 ''')

@@ -51,8 +51,13 @@ def project_sources(out, project, overlays):
     text = (out / path).read_text()
     if 'LIBAGX_WIN32_QUERY_TIMESTAMP' in text:
         raise RuntimeError('Query timestamp header was already projected')
+    # every generated program (the single-query reduction and, GPU-COLD-3 §9, the range resolve), in generator order
+    header = (generated(project) / 'agx_win32_query_timestamp_shaders.h').read_text()
+    names = re.findall(r'^\s+(LIBAGX_WIN32_QUERY_TIMESTAMP\w*) = \d+,$', header, flags=re.M)
+    if names[:1] != ['LIBAGX_WIN32_QUERY_TIMESTAMP']:
+        raise RuntimeError('Query timestamp bundle lost its single-query program')
     text = once(text, '    LIBAGX_NUM_PROGRAMS,',
-                '    LIBAGX_WIN32_QUERY_TIMESTAMP,\n    LIBAGX_NUM_PROGRAMS,')
+                ''.join('    %s,\n' % name for name in names) + '    LIBAGX_NUM_PROGRAMS,')
     text += '\n' + extra
     (out / path).write_text(text)
     overlays.setdefault(path, {})['after_query_timestamp'] = (

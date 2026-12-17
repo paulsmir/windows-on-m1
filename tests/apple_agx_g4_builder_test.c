@@ -640,6 +640,54 @@ int main(void) {
           APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
       assert((get64(objects[19].Data + 0x568u) & 0xffffffffULL) == 0u);
     }
+    /* B19 defaults (EXP3021 KEEP): C2 tpc_size, C3 unk_f0, C5 unk_290, C6 aux_fb take Asahi's values on every render.
+     * The freshly materialised template still holds the captured values (tpc 0x4000, unk_f0 0x20, unk_290 = the G14
+     * 0x4040404, aux_fb 16x16); after the patch the four fields hold Asahi's, at 1280x720 and at 4096x4096. */
+    {
+      APPLE_AGX_EXP208_RELOCATION_OBJECT fresh[APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT] = {{0}};
+      APPLE_AGX_RENDER_TEMPLATE_ROOTS froots;
+      unsigned char *farena = malloc(AppleAgxRenderTemplateBytes());
+      APPLE_AGX_G4_NATIVE_RENDER big = render;
+      unsigned int bytes[APPLE_AGX_G4_PROCESS_RANGE_COUNT];
+      assert(farena);
+      assert(AppleAgxRenderTemplateMaterialize(farena, AppleAgxRenderTemplateBytes(), &froots));
+      assert(AppleAgxRenderTemplateBuildRelocationObjectsRebased(farena, AppleAgxRenderTemplateBytes(), 0x800000000ULL,
+          0x1503800000ULL, 0x1503800000ULL, AppleAgxRenderTemplateBytes(), fresh,
+          APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, &froots));
+      assert(get64(fresh[19].Data + 0x46cu) == 0x4000ULL);
+      assert(get64(fresh[19].Data + 0x130u) == 0x20ULL);
+      assert(get64(fresh[18].Data + 0x658u) == 0x4040404ULL);
+      assert((get64(fresh[18].Data + 0xb8u) & 0xffffffffULL) == 16u && (get64(fresh[18].Data + 0xbcu) & 0xffffffffULL) == 16u);
+      assert((get64(fresh[18].Data + 0x6e0u) & 0xffffffffULL) == 16u && (get64(fresh[18].Data + 0x6e4u) & 0xffffffffULL) == 16u);
+      free(farena);
+      assert(AppleAgxG4PatchRenderScalars(&render, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert(get64(objects[19].Data + 0x46cu) == 0x3000ULL);                 /* C2: 1280x720, one cluster */
+      assert(get64(objects[19].Data + 0x130u) == 0x1cULL);                   /* C3 */
+      assert(get64(objects[18].Data + 0x658u) == 0ULL);                      /* C5: G13 */
+      assert((get64(objects[18].Data + 0xb8u) & 0xffffffffULL) == 1280u && (get64(objects[18].Data + 0xbcu) & 0xffffffffULL) == 720u);
+      assert((get64(objects[18].Data + 0x6e0u) & 0xffffffffULL) == 1280u && (get64(objects[18].Data + 0x6e4u) & 0xffffffffULL) == 720u);
+      big.WidthPx = 4096u; big.HeightPx = 4096u;
+      assert(AppleAgxG4TpcBytes(&big) == 0x20000ULL);
+      assert(AppleAgxG4TpcBytes(&render) == 0x3000ULL);
+      assert(AppleAgxG4ProcessRequiredBytes(&big, bytes) && bytes[6] >= 0x20000u);   /* within the UMD's TPC range */
+      assert(AppleAgxG4ProcessRequiredBytes(&render, bytes) && bytes[6] >= 0x3000u);
+      assert(AppleAgxG4PatchRenderScalars(&big, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert(get64(objects[19].Data + 0x46cu) == 0x20000ULL);
+      assert((get64(objects[18].Data + 0xb8u) & 0xffffffffULL) == 4096u && (get64(objects[18].Data + 0x6e4u) & 0xffffffffULL) == 4096u);
+      assert(AppleAgxG4PatchRenderScalars(&render, objects, APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT));
+      assert(get64(objects[19].Data + 0x46cu) == 0x3000ULL);
+      /* C5 table per generation: G13 0, G14 0x4040404, later generations unknown (the builder refuses those) */
+      {
+        int known = 0;
+        assert(AppleAgxG4Unk290(13u, &known) == 0ULL && known);
+        assert(AppleAgxG4Unk290(14u, &known) == 0x4040404ULL && known);
+        assert(AppleAgxG4Unk290(15u, &known) == 0ULL && !known);
+        assert(AppleAgxG4Unk290(16u, &known) == 0ULL && !known);
+      }
+      /* the experiment's flag bits 24..27 are gone: the KMD accepts the UAPI bits only */
+      assert(APPLE_AGX_G4_RENDER_FLAGS_ALLOWED == ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 18)));
+      assert((APPLE_AGX_G4_RENDER_FLAGS_ALLOWED & (0xfu << 24)) == 0u);
+    }
     /* D3D-G4: multisampling (Asahi queue/render.rs). utile_config carries
      * log2(samples) in the 3D and TA jobs, tib_blocks covers sample_size
      * x pixels per utile x samples in 2 KiB blocks, and the 3D job's sample

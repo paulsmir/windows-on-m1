@@ -68,6 +68,18 @@
 #include "apple_agx_rtkit_session.h"
 #include "apple_agx_fixed_panel.h"
 #include "apple_agx_post_display_route.h"
+
+/* PD-1c (KMD-D2): the one KMD panel-geometry source the post-display route and
+ * release check against. LIMITATION: it is initialised from the J313 constants;
+ * the panel geometry is still J313-literal in scanout_windows.c (fixed-panel
+ * commit, scanout checks), gdi_windows.c and display.c (mode list). Follow-up:
+ * panel geometry from firmware data (ADT/ACPI), one source for scanout, GDI and
+ * the mode list (PORTABILITY, M2..M5). */
+static inline const APPLE_AGX_PANEL_LIMITS *AdmissionPanelLimits(void) {
+  static const APPLE_AGX_PANEL_LIMITS limits = {
+      APPLE_AGX_SCANOUT_J313_WIDTH, APPLE_AGX_SCANOUT_J313_HEIGHT};
+  return &limits;
+}
 #include "j313_agx_abi_admission.generated.h"
 #include "mpo_contract.h"
 #include "mpo_layers.h"
@@ -142,7 +154,7 @@ typedef struct _ADMISSION_DISPLAY_MODES_RECEIPT {
 
 /* S2 receipt (Wom1MpoReceipt, device key): the two-plane MPO path.  Written
  * with Wom1DisplayModesReceipt and touched only while the Wom1MpoTwoPlanes
- * switch is effective (switch = 1 AND broker CAPABILITIES bit 9 AND the
+ * switch is effective (switch absent or nonzero AND broker CAPABILITIES bit 9 AND the
  * REG_NEGOTIATED read-back); all zero otherwise.  Counters are interlocked
  * at any IRQL. */
 #define ADMISSION_MPO_RECEIPT_VERSION 9u /* v9: tail ... Ids, HOLD-2 (H2*), CUR-1 v2, HOLD-3 (H3*), HOLD-3b, HOLD-3c, RQ-1 */
@@ -907,6 +919,24 @@ typedef struct _ADMISSION_G4_PENDING {
   ADMISSION_PRESENT_COMPUTE PresentJob;
 } ADMISSION_G4_PENDING;
 
+/* F1-k start policy runtime (lifecycle.c, apple_agx_start_policy.h).
+ * Policy: Wom1StartPolicy as parsed at the last start attempt. PendingOwned:
+ * that attempt persisted Wom1StartPending (cleared when StartDevice
+ * returns). The T-second healthy-start KTIMER queues WorkItem from Dpc;
+ * TimerState 0 idle, 1 armed, 2 work queued; Idle is signalled whenever no
+ * timer, DPC or work item is outstanding. Initialized/WorkItem exist only
+ * after a policy-1 start was allowed. */
+typedef struct _ADMISSION_START_POLICY_RUNTIME {
+  ULONG Policy;
+  ULONG PendingOwned;
+  ULONG Initialized;
+  volatile LONG TimerState;
+  KTIMER Timer;
+  KDPC Dpc;
+  KEVENT Idle;
+  PIO_WORKITEM WorkItem;
+} ADMISSION_START_POLICY_RUNTIME;
+
 typedef struct _ADMISSION_CONTEXT {
   ADMISSION_OBJECT_ADAPTER ObjectAdapter;
   ADMISSION_MEMORY_CONTRACT Memory;
@@ -923,6 +953,11 @@ typedef struct _ADMISSION_CONTEXT {
   /* M2-f3: segment 3 backed on demand (pool_windows.c); NULL for the fixed
    * pool or no pool. */
   PVOID PoolDemand;
+  /* KMD-D1 (A5-F1b): previous-instance record receipt of this start and the
+   * once-only confirmation at the first non-system CreateDevice. */
+  volatile LONG PoolRestartConfirmed;
+  ULONG PoolRestartState; /* 0 absent, 1 valid, 2 corrupt, 3 write failed */
+  ULONGLONG PoolRestartShare, PoolRestartPrevious, PoolRestartBase;
   /* RC13: boot-only opt-in; GPU-only General may spill to system backing. */
   BOOLEAN SysmemSpill;
   /* RC23: requested policy only; eligible creates refuse until bridge exists. */
@@ -1326,6 +1361,7 @@ typedef struct _ADMISSION_CONTEXT {
   /* CUR-1c: cached copy of the visible block (read once from the pool). */
   UCHAR MpoScratchStage[ADMISSION_MPO_SCRATCH_BYTES];
   ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
+  ADMISSION_START_POLICY_RUNTIME StartPolicy;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -1735,6 +1771,11 @@ void AdmissionRecordQuery(_In_opt_ PDEVICE_OBJECT DeviceObject,
                           _In_ ULONG OutputDataSize, _In_ NTSTATUS Status,
                           _In_reads_bytes_opt_(OutputDataSize)
                               const VOID *OutputData);
+/* A5-D1: receipt-only ring of QUERYSEGMENT4 answers per device instance. */
+void AdmissionRecordQuerySegment4(_In_opt_ PDEVICE_OBJECT DeviceObject,
+                                  ULONG Instance,
+                                  _In_ const DXGKARG_QUERYADAPTERINFO *Query,
+                                  NTSTATUS Status);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 void AdmissionRecordGpuvaG3Query(_In_opt_ PDEVICE_OBJECT DeviceObject,
                                  _In_ const DXGKARG_QUERYADAPTERINFO *Query,
@@ -1920,6 +1961,14 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStart(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStop(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* RQ-1 (EXP3181): no reclaim timer, DPC or work item runs after this
+ * returns; state and pages stay (AdmissionMemoryPoolStop frees them).
+ * FALSE: a work item still ran after the bounded wait. */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN AdmissionMemoryPoolQuiesce(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* KMD-D1: the first non-system CreateDevice of this instance (PASSIVE_LEVEL):
+ * confirms the started pool size in the previous-instance record. */
+VOID AdmissionMemoryPoolRestartConfirm(_Inout_ ADMISSION_CONTEXT *Context);
 /* M2-f7: the largest General-class BO (segment 3's size while the pool is
  * mapped, else the legacy 16 MiB); reported to the UMD and enforced by
  * CreateAllocation. */
@@ -2472,6 +2521,8 @@ NTSTATUS AdmissionMemoryRuntimeExecutePaging(
     _In_ const ADMISSION_PAGING_RECORD *Record);
 NTSTATUS AdmissionPagingStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionPagingStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: refuse new paging work and wait (bounded) for the worker. */
+BOOLEAN AdmissionPagingQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 VOID AdmissionPagingDpc(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionSchedulerStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionSchedulerStop(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2495,6 +2546,9 @@ NTSTATUS AdmissionPlatformRuntimeStart(
     _Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionPlatformRuntimeStop(
     _Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: refuse new jobs, wait (bounded) for the worker, stop the job thread
+ * and the job poll timer. The firmware, mailbox and mappings stay. */
+BOOLEAN AdmissionPlatformRuntimeQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 /* Read while SchedulerLock protects work-item reservation transitions. */
 BOOLEAN AdmissionPlatformRenderWorkerScheduled(_In_ ADMISSION_CONTEXT *Context);
 VOID AdmissionSchedulerWorkerFinished(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2523,6 +2577,11 @@ BOOLEAN AdmissionPlatformRuntimeAwaitWorkEx(
     _Out_opt_ BOOLEAN *Admitted);
 BOOLEAN AdmissionPlatformRuntimeSubmit(
     _Inout_ ADMISSION_CONTEXT *Context);
+/* Arrival wake (Wom1JobArrivalWake, render_job_ahead.h): a G4 submission
+ * (Fence) was queued; wakes a polling worker once for an unbound head.
+ * IRQL <= DISPATCH_LEVEL; the caller holds no scheduler lock. */
+VOID AdmissionPlatformRuntimeArrival(_Inout_ ADMISSION_CONTEXT *Context,
+    _In_ ULONG Fence);
 /* Phase 5a: the runtime can take work later (started, not stopping,
  * resetting or failed); a busy slot or worker is not a refusal. WorkerBusy
  * reports a scheduled worker or a submitted backend job. */
@@ -2622,6 +2681,10 @@ NTSTATUS AdmissionDynamicRenderBuild(
     _Out_ ULONGLONG *AllocationBytes);
 NTSTATUS AdmissionScanoutStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionScanoutStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: the vsync tick timer, its DPC, the MPO commit DPC with the HOLD-3
+ * deadline timer and the MPO publish DPC/work item are stopped; scan-out
+ * ownership and mappings stay. Idempotent; PASSIVE_LEVEL. */
+VOID AdmissionScanoutQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 /* D3D-FS1: TRUE for A8R8G8B8, and for A8B8G8R8 when the hypervisor scans
  * out RGBA8888 (APPLE_AGX_SCANOUT_CAP_RGBA8888). */
 /* rc110 receipt: the qualified broker's ABI version and capabilities. */
@@ -2675,12 +2738,18 @@ VOID AdmissionScanoutClearMpoFlip(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionScanoutMpoPlaneOff(_Inout_ ADMISSION_CONTEXT *Context,
                                      _In_ ULONGLONG PresentId);
 /* S2 (all inert unless AdmissionScanoutMpoEffective). */
-/* TRUE iff the Wom1MpoTwoPlanes switch was set at StartDevice, the broker
+/* TRUE iff the Wom1MpoTwoPlanes switch was not 0 at StartDevice (absent =
+ * on, C2/C5 opt-out), the broker
  * advertised CAPABILITIES bit 9 and REG_NEGOTIATED read back 0x200. */
 BOOLEAN AdmissionScanoutMpoEffective(_In_opt_ ADMISSION_CONTEXT *Context);
 /* STRETCH-1: effective AND the broker advertised CAP_SCALED_SOURCE (bit 8):
  * a layer record's source size may differ from its destination's. */
 BOOLEAN AdmissionScanoutMpoScaledSource(_In_opt_ ADMISSION_CONTEXT *Context);
+/* C2 (MPO contract version 9): the committed source mode's panel placement
+ * (PresentWidth/Height and PresentDestOrigin/Size of the committed panel
+ * state) as an MPO mode map.  FALSE before a commit.  Any IRQL. */
+BOOLEAN AdmissionScanoutMpoModeMap(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _Out_ ADMISSION_MPO_MODE_MAP *Map);
 /* Pool view for plane placement: segment base, pool bytes. */
 BOOLEAN AdmissionScanoutMpoPool(_In_ ADMISSION_CONTEXT *Context,
                                 _Out_ ULONGLONG *SegmentBase,
@@ -2795,7 +2864,67 @@ VOID AdmissionRecordVisibleScanout(
 
 DXGKDDI_ADD_DEVICE AdmissionDdiAddDevice;
 DXGKDDI_START_DEVICE AdmissionDdiStartDevice;
+/* F1-k: the registered StartDevice: AdmissionDdiStartDevice plus the start
+ * policy's return handling (lifecycle.c). */
+DXGKDDI_START_DEVICE AdmissionDdiStartDeviceGated;
 DXGKDDI_STOP_DEVICE AdmissionDdiStopDevice;
+/* PD-1c (KMD-D2): one stop path for StopDevice (Caller 2), the post-display
+ * release (26) and failed-start teardown (0xF); RemoveDevice records Caller 3. */
+#define ADMISSION_STOP_CALLER_STOP 2u
+#define ADMISSION_STOP_CALLER_RELEASE 26u
+#define ADMISSION_STOP_CALLER_REMOVE 3u
+#define ADMISSION_STOP_CALLER_START_FAILED 0xFu
+#define ADMISSION_STOP_FILL_DONE 0u
+#define ADMISSION_STOP_FILL_RAM_SKIP 1u
+#define ADMISSION_STOP_FILL_MAP_FAIL 2u
+#define ADMISSION_STOP_FILL_NA 3u
+#define ADMISSION_STOP_SOURCE_POST 0u
+#define ADMISSION_STOP_SOURCE_NONE 3u
+typedef struct _ADMISSION_STOP_EVENT {
+  ULONG Caller, TargetIdIn, MappedTargetId, Status;
+  APPLE_AGX_RELEASE_INFO Info;
+  ULONG SurfaceSource, FrameBufferState, FillResult, FillUs;
+  ULONG OwnershipBefore, BrokerReleaseResult;
+  /* RQ-1 (EXP3181, Wom1StopReceipt v2): ADMISSION_STOP_REFUSED_* of a
+   * refused stop/remove in bits 0-7; ADMISSION_STOP_DETAIL_QUIESCED and
+   * _PINNED; quiesce failures (ADMISSION_STOP_QUIESCE_*) in bits 16-23. */
+  ULONG Detail, DetailReserved;
+} ADMISSION_STOP_EVENT;
+#define ADMISSION_STOP_CALLER_UNLOAD 0x10u
+#define ADMISSION_STOP_REFUSED_DEVICE_COUNT 1u
+#define ADMISSION_STOP_REFUSED_G3 2u
+#define ADMISSION_STOP_REFUSED_SCANOUT 3u
+#define ADMISSION_STOP_REFUSED_PAGING 4u
+#define ADMISSION_STOP_REFUSED_PLATFORM 5u
+#define ADMISSION_STOP_REFUSED_SCHEDULER 6u
+#define ADMISSION_STOP_REFUSED_BACKEND 7u
+#define ADMISSION_STOP_REFUSED_MEMORY 8u
+#define ADMISSION_STOP_REFUSED_INTERRUPT 9u
+#define ADMISSION_STOP_REFUSED_OBJECTS 10u
+#define ADMISSION_STOP_REFUSED_B1 11u
+#define ADMISSION_STOP_DETAIL_QUIESCED 0x100u
+#define ADMISSION_STOP_DETAIL_PINNED 0x200u
+#define ADMISSION_STOP_QUIESCE_POOL 0x10000u
+#define ADMISSION_STOP_QUIESCE_PAGING 0x20000u
+#define ADMISSION_STOP_QUIESCE_PLATFORM 0x40000u
+#define ADMISSION_STOP_QUIESCE_CORRELATION 0x80000u
+/* RQ-1: DriverEntry hands over the driver object; a quiesce that could not
+ * prove every callback finished pins it for good (the image then never
+ * unloads). */
+VOID AdmissionRememberDriverObject(_In_ PDRIVER_OBJECT DriverObject);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionStopDeviceInternal(_Inout_ ADMISSION_CONTEXT *Context,
+                                     _Inout_ ADMISSION_STOP_EVENT *Event);
+/* 3085: DriverEntry keeps the service key path for the stop-ring mirror. */
+VOID AdmissionRememberServicePath(_In_ PUNICODE_STRING RegistryPath);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionRecordStopReceipt(_In_opt_ PDEVICE_OBJECT DeviceObject,
+                                _In_ const ADMISSION_STOP_EVENT *Event);
+/* PD-1c (KMD-D2): body of DxgkDdiStopDeviceAndReleasePostDisplayOwnership. */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionScanoutReleasePostDisplay(
+    _Inout_ ADMISSION_CONTEXT *Context, _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo);
 DXGKDDI_REMOVE_DEVICE AdmissionDdiRemoveDevice;
 DXGKDDI_DISPATCH_IO_REQUEST AdmissionDdiDispatchIoRequest;
 DXGKDDI_INTERRUPT_ROUTINE AdmissionDdiInterruptRoutine;

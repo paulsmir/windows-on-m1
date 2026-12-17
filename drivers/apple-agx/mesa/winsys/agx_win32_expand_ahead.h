@@ -108,6 +108,23 @@ agx_win32_expand_ahead_enabled(void)
    return mode == 1;
 }
 
+/* ONE-LAUNCH (agx_win32_indirect_stream.h): default on since EXP3137 (KIT-COMBO3 KEEP);
+ * APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=0 exactly turns it off.
+ * Its counters (ctx->windows_one_launch_counts, one measure-d3d12-stream-one-launch line per present,
+ * AgxWin32AsahiOneLaunchCounters): tables opened (= launches of the table kernel), draws added to an open
+ * table, and every counted draw that took the GPU stream path, switch on or off. With the switch on
+ * opened + added = draws; with it off the first two stay zero. */
+#define AGX_WIN32_ONE_LAUNCH_TABLES 0u
+#define AGX_WIN32_ONE_LAUNCH_APPENDED 1u
+#define AGX_WIN32_ONE_LAUNCH_DRAWS 2u
+#define AGX_WIN32_ONE_LAUNCH_COUNTS 3u
+static inline bool
+agx_win32_stream_one_launch(void)
+{
+   const char *value = getenv("APPLE_AGX_D3D12_STREAM_ONE_LAUNCH");
+   return !(value && value[0] == '0' && !value[1]);
+}
+
 /* PF1 opt-out: APPLE_AGX_D3D12_EXPAND_FOLD exactly "0". */
 static inline bool
 agx_win32_expand_fold_parse_off(const char *value)
@@ -212,6 +229,25 @@ static inline unsigned
 agx_win32_fold_kind(const struct agx_batch *batch)
 {
    return batch->windows_fold_marks ? AGX_WIN32_FOLD_KIND_FLAG : 0u;
+}
+
+/* FOLD-SEAL (receipt only, GMCPU/OV6C follow-up): why a render's sealed
+ * expansion batch Wb holds its folded draws, OR-ed over them in the render's
+ * windows_fold_marks: Wb is the recorded writer of the arguments BO, of the
+ * count BO, or of a bound target (agx_win32_fold_writer / _target, per BO).
+ * The render-batch kind carries them << AGX_WIN32_FOLD_SEAL_KIND_SHIFT
+ * (0x400 args, 0x800 count, 0x1000 target) for the D3D12 receipt. No
+ * decision reads these bits: agx_win32_fold_kind and the MARK_* tests are
+ * unchanged by them (they are set only next to MARK_RENDER). */
+#define AGX_WIN32_FOLD_SEAL_ARGS 0x10u
+#define AGX_WIN32_FOLD_SEAL_COUNT 0x20u
+#define AGX_WIN32_FOLD_SEAL_TARGET 0x40u
+#define AGX_WIN32_FOLD_SEAL_MASK 0x70u
+#define AGX_WIN32_FOLD_SEAL_KIND_SHIFT 6u
+static inline unsigned
+agx_win32_fold_seal_kind(const struct agx_batch *batch)
+{
+   return (batch->windows_fold_marks & AGX_WIN32_FOLD_SEAL_MASK) << AGX_WIN32_FOLD_SEAL_KIND_SHIFT;
 }
 
 /* Wb's render while Wb is sealed for it, else NULL. */

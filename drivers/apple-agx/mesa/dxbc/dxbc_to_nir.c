@@ -4182,6 +4182,38 @@ fail:
    return false;
 }
 
+static bool dxbc_nir_intrinsic_reads_memory(const nir_intrinsic_instr *intr)
+{
+   const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+      return nir_deref_mode_may_be(nir_src_as_deref(intr->src[0]), nir_var_mem_ssbo | nir_var_mem_global |
+                                   nir_var_image);
+   default:
+      return strstr(name, "image") || strstr(name, "ssbo") || strstr(name, "global") || strstr(name, "atomic");
+   }
+}
+
+unsigned dxbc_nir_memory_access(const struct nir_shader *nir)
+{
+   unsigned access = DXBC_NIR_MEMORY_NONE;
+   if (!nir) return DXBC_NIR_MEMORY_WRITE;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_writes_external_memory(intr)) return DXBC_NIR_MEMORY_WRITE;
+            if (dxbc_nir_intrinsic_reads_memory(intr)) access = DXBC_NIR_MEMORY_READ;
+         }
+      }
+   }
+   return access;
+}
+
 /* C23: retain only the new 1D/non-1D distinction; existing other UAV
  * dimensions keep their prior owner policy. Gather before native consumes NIR. */
 bool dxbc_nir_uav_dimensions(const struct nir_shader *nir,

@@ -10,6 +10,10 @@ feedback BO is ensured before graphics entry unless
 APPLE_AGX_D3D12_STREAM_CAPACITY=0. Execute production
 admission/emission and the real kernel; mock only batch/allocator boundaries.
 """
+import os
+# ONE-LAUNCH is default on since EXP3137; these harnesses do not model it (agx_win32_indirect_stream_emit.h
+# asserts so) and test the per-draw path. tests/test_stream_one_launch.py covers ONE-LAUNCH.
+os.environ['APPLE_AGX_D3D12_STREAM_ONE_LAUNCH'] = '0'
 from pathlib import Path
 import subprocess
 import tempfile
@@ -45,11 +49,11 @@ struct agx_context {
  struct agx_batch *batch;unsigned windows_indirect_path;
  struct agx_bo *windows_stream_feedback;
  /* PF1 (agx_win32_expand_ahead.h) */
- unsigned windows_indirect_fold,windows_fold_counts[20];
+ unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];
 };
 struct agx_batch {struct agx_context *ctx;struct agx_pool pool,windows_stream_pool,windows_stream_usc_pool;struct agx_encoder cdm,vdm;
  /* IE1a (agx_win32_expand_ahead.h); test_active/test_submitted model the batch bitsets */
- struct agx_batch *windows_expand,*windows_expand_owner;unsigned windows_expand_dispatches;bool test_active,test_submitted;
+ struct agx_batch *windows_expand,*windows_expand_owner;unsigned windows_expand_dispatches;struct agx_win32_stream_multi *windows_stream_multi;const struct agx_batch *windows_stream_multi_render;const uint8_t *windows_stream_multi_end;bool test_active,test_submitted;
  /* PF1 (agx_win32_expand_ahead.h) */
  bool windows_expand_fold;unsigned windows_fold_marks,windows_fold_cause;};
 #define AGX_MAX_BATCHES 128
@@ -136,6 +140,7 @@ static unsigned agx_win32_stream_capacity(const struct agx_context *c,unsigned m
 static struct agx_ptr agx_win32_stream_scratch(struct agx_batch *b,unsigned kind,size_t size,struct agx_bo **bo){
  return agx_pool_alloc_aligned_with_bo(kind?&b->windows_stream_usc_pool:&b->windows_stream_pool,size,kind?64:256,bo);}
 #define libagx_win32_indirect_stream launch
+#define libagx_win32_indirect_stream_multi(b,g,barrier,t) assert(!"ONE-LAUNCH is not modelled in this harness")
 /* IE1a: off unless APPLE_AGX_D3D12_EXPAND_AHEAD=1; the projected batch
  * functions are modelled here (test_d3d12_indirect_stream_projection.py). */
 #include "agx_win32_expand_ahead.h"
@@ -968,7 +973,7 @@ class ExpandFoldDependency(unittest.TestCase):
             self.assertEqual(r.returncode,0,r.stdout+r.stderr)
         batch=(WINSYS/'agx_win32_gpuva_batch.c').read_text()
         self.assertIn('AgxWin32RenderTaHook(agx_win32_fold_kind(batch) >> 8) ?',batch)
-        self.assertIn('AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch));',batch)
+        self.assertIn('AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |\n                                agx_win32_fold_seal_kind(batch));',batch)
         self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch)) &&',batch)
         header=(WINSYS/'agx_win32_expand_ahead.h').read_text()
         self.assertIn('#define AGX_WIN32_FOLD_KIND_FLAG 0x200u',header)

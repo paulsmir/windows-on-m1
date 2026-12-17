@@ -19,7 +19,8 @@ class PoolStopLifetime(unittest.TestCase):
     def test_retains_owner_until_all_lifetimes_retire(self):
         source = (RENDER / 'src/pool_windows.c').read_text()
         funcs = '\n'.join(function(source, name) for name in (
-            'AdmissionPoolDemandFree', 'AdmissionPoolDemandStop'))
+            'AdmissionPoolDemandFree', 'AdmissionPoolQuiesceRuntime',
+            'AdmissionPoolDemandStop'))
         with tempfile.TemporaryDirectory(prefix='pool-stop-') as tmp:
             tmp = Path(tmp)
             (tmp / 'stop.inc').write_text(funcs)

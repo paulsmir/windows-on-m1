@@ -543,6 +543,16 @@ int AgxWin32AsahiFoldCounters(struct pipe_context *pctx, unsigned out[AGX_WIN32_
   memset(ctx->windows_fold_counts,0,sizeof(ctx->windows_fold_counts));
   return 1;
 }
+typedef char agx_win32_one_launch_words_match[
+  AGX_WIN32_ONE_LAUNCH_WORDS==AGX_WIN32_ONE_LAUNCH_COUNTS+1u ? 1 : -1];
+int AgxWin32AsahiOneLaunchCounters(struct pipe_context *pctx, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]) {
+  struct agx_context *ctx=pctx ? agx_context(pctx) : NULL;
+  if(!ctx) return 0;
+  memcpy(out,ctx->windows_one_launch_counts,sizeof(ctx->windows_one_launch_counts));
+  memset(ctx->windows_one_launch_counts,0,sizeof(ctx->windows_one_launch_counts));
+  out[AGX_WIN32_ONE_LAUNCH_COUNTS]=agx_win32_stream_one_launch() ? 1u : 0u;
+  return 1;
+}
 /* rc76: whether pipe->clear(Buffers) on the bound framebuffer clears every
  * buffer fast (load-op clear): agx_clear (agx_pipe.c) clears fast exactly
  * the buffers its batch -- agx_get_batch, taken here as agx_clear takes it
@@ -710,6 +720,39 @@ void AgxWin32AsahiContextCdmBarriers(struct pipe_context *ctx, APPLE_AGX_U32 out
   n->windows_cdm_barriers[0]=n->windows_cdm_barriers[1]=0;
 #else
   (void)ctx;
+#endif
+}
+/* BAR1 receipt-only (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): CDM streams (compute
+ * jobs) finished since the last call, then per job (at most 6, oldest first)
+ * launches << 16 | application dispatches, omitted barriers; resets. 0 jobs
+ * when the receipt is off (agx_win32_cdm_barrier.h). */
+unsigned AgxWin32AsahiContextCdmJobs(struct pipe_context *ctx, APPLE_AGX_U32 out[13]) {
+  memset(out,0,13*sizeof(*out));
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(!ctx) return 0;
+  struct agx_context *n=agx_context(ctx);
+  memcpy(out,n->windows_cdm_jobs,13*sizeof(*out));
+  memset(n->windows_cdm_jobs,0,sizeof(n->windows_cdm_jobs));
+  return out[0];
+#else
+  (void)ctx;
+  return 0;
+#endif
+}
+/* LAUNCH-KINDS receipt-only (APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1): per compute job (at most 4) its launches /
+ * application dispatches, blits / further programs / other, and its first 4 precompiled programs with counts
+ * (agx_win32_cdm_barrier.h AGX_WIN32_CDM_KIND_*); resets. 0 jobs when the receipt is off. */
+unsigned AgxWin32AsahiContextCdmKinds(struct pipe_context *ctx, APPLE_AGX_U32 out[25]) {
+  memset(out,0,25*sizeof(*out));
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(!ctx) return 0;
+  struct agx_context *n=agx_context(ctx);
+  memcpy(out,n->windows_cdm_kinds,25*sizeof(*out));
+  memset(n->windows_cdm_kinds,0,sizeof(n->windows_cdm_kinds));
+  return out[0];
+#else
+  (void)ctx;
+  return 0;
 #endif
 }
 void AgxWin32AsahiContextRetireDiagnostic(struct pipe_context *ctx,

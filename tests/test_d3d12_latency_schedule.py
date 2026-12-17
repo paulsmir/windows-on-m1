@@ -74,9 +74,13 @@ class Projection(unittest.TestCase):
     def test_context_fields_are_appended(self):
         header = self.module.project_compiler_h((self.mesa / 'src/asahi/compiler/agx_compiler.h').read_text())
         body = header[header.index('typedef struct {\n   nir_shader *nir;'):header.index('} agx_context;')]
-        # the N6 diagnostic fields (APPLE_AGX_DIAG_CUT) follow the schedule fields; nothing precedes Mesa's own
-        self.assertTrue(body.rstrip().endswith('unsigned windows_diag_code;  /* packed code bytes */'))
+        # the N6 diagnostic fields (APPLE_AGX_DIAG_CUT) follow the schedule fields, then the C-ROW skip counter and
+        # the LAYER-LICM fields (loop bookkeeping, chains), whose candidate counter ends the struct; nothing precedes
+        # Mesa's own
+        self.assertTrue(body.rstrip().endswith('unsigned windows_layer_candidates;'))
+        self.assertLess(body.index('unsigned windows_row_candidates;'), body.index('agx_block *windows_loop_pre[8];'))
         self.assertLess(body.index('unsigned windows_latency_blocks;'), body.index('windows_diag_barrier'))
+        self.assertLess(body.index('unsigned windows_diag_code;'), body.index('unsigned windows_row_candidates;'))
 
     def test_closure_projects_the_units_beside_the_header(self):
         closure = load(CLOSURE, 'closure_latency')
@@ -86,10 +90,12 @@ class Projection(unittest.TestCase):
             for relative in self.module.FILES:
                 shutil.copy2(self.mesa / relative, include / Path(relative).name)
             units = [include / 'agx_compile.c', include / 'agx_pressure_schedule.c',
-                     include / 'agx_register_allocate.c', include / 'agx_insert_waits.c']
+                     include / 'agx_register_allocate.c', include / 'agx_insert_waits.c',
+                     include / 'agx_opt_promote_constants.c']
             provenance = closure.prepare_latency_schedule(units, include)
             self.assertEqual(set(provenance['files']), {'agx_compiler.h', 'agx_compile.c', 'agx_pressure_schedule.c',
-                                                        'agx_register_allocate.c', 'agx_insert_waits.c'})
+                                                        'agx_register_allocate.c', 'agx_insert_waits.c',
+                                                        'agx_opt_promote_constants.c'})
             for entry in provenance['files'].values():
                 self.assertNotEqual(entry['before_sha256'], entry['after_sha256'])
             self.assertIn('agx_win32_compile_function', (include / 'agx_compile.c').read_text())

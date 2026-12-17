@@ -153,6 +153,125 @@ static void WriteQword(HANDLE Key, PCWSTR Name, ULONGLONG Value) {
   (void)ZwSetValueKey(Key,&name,0,REG_QWORD,&Value,sizeof(Value));
 }
 
+/* A5-D1 (receipt only): one record per DXGKQAITYPE_QUERYSEGMENT4 call, kept in
+ * a ring of the last ADMISSION_A5_QS4_RING calls across device instances in
+ * the device key (Wom1A5QuerySegment4).  Instance = the AddDevice stamp
+ * (ADMISSION_CONTEXT.Win32BootGeneration), so a disable/enable cycle shows as
+ * a new instance.  PASSIVE_LEVEL only; no behaviour change. */
+#define ADMISSION_A5_QS4_RING 8u
+#define ADMISSION_A5_QS4_SEGMENTS 3u
+typedef struct _ADMISSION_A5_QS4_SEGMENT {
+  ULONG SizeLo, SizeHi, CommitLimitLo, CommitLimitHi;
+  ULONG BaseLo, BaseHi, CpuTranslatedLo, CpuTranslatedHi, Flags;
+} ADMISSION_A5_QS4_SEGMENT;
+typedef struct _ADMISSION_A5_QS4_ENTRY {
+  ULONG CallIndex, Instance, Status, NbSegment;
+  ULONG PagingBufferSegmentId, PagingBufferSize, PagingBufferPrivateDataSize;
+  ULONG SegmentDescriptorStride;
+  ADMISSION_A5_QS4_SEGMENT Segment[ADMISSION_A5_QS4_SEGMENTS];
+} ADMISSION_A5_QS4_ENTRY;
+typedef struct _ADMISSION_A5_QS4_RECEIPT {
+  ULONG Version, EntryBytes, Count, Next;
+  ADMISSION_A5_QS4_ENTRY Entry[ADMISSION_A5_QS4_RING];
+} ADMISSION_A5_QS4_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_A5_QS4_SEGMENT) == 36u);
+C_ASSERT(sizeof(ADMISSION_A5_QS4_ENTRY) == 32u + 3u * 36u);
+
+static volatile LONG a5Qs4CallCount;
+
+_Use_decl_annotations_ void AdmissionRecordQuerySegment4(
+    PDEVICE_OBJECT DeviceObject, ULONG Instance,
+    const DXGKARG_QUERYADAPTERINFO *Query, NTSTATUS Status) {
+  ADMISSION_A5_QS4_RECEIPT *receipt;
+  ADMISSION_A5_QS4_ENTRY *entry;
+  KEY_VALUE_PARTIAL_INFORMATION *info;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  ULONG infoBytes;
+  ULONG index;
+  ULONG segment;
+  HANDLE key = NULL;
+  if (DeviceObject == NULL || Query == NULL ||
+      Query->Type != DXGKQAITYPE_QUERYSEGMENT4 ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  infoBytes = (ULONG)(FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) +
+                      sizeof(*receipt));
+  info = (KEY_VALUE_PARTIAL_INFORMATION *)ExAllocatePool2(
+      POOL_FLAG_PAGED, infoBytes, ADMISSION_POOL_TAG);
+  receipt = (ADMISSION_A5_QS4_RECEIPT *)ExAllocatePool2(
+      POOL_FLAG_PAGED, sizeof(*receipt), ADMISSION_POOL_TAG);
+  if (info == NULL || receipt == NULL)
+    goto out;
+  RtlZeroMemory(receipt, sizeof(*receipt));
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(DeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE | KEY_SET_VALUE, &key)))
+    goto out;
+  RtlInitUnicodeString(&name, L"Wom1A5QuerySegment4");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 info, infoBytes, &bytes)) &&
+      info->Type == REG_BINARY && info->DataLength == sizeof(*receipt)) {
+    RtlCopyMemory(receipt, info->Data, sizeof(*receipt));
+    if (receipt->Version != 1u ||
+        receipt->EntryBytes != sizeof(ADMISSION_A5_QS4_ENTRY) ||
+        receipt->Next >= ADMISSION_A5_QS4_RING)
+      RtlZeroMemory(receipt, sizeof(*receipt));
+  }
+  receipt->Version = 1u;
+  receipt->EntryBytes = (ULONG)sizeof(ADMISSION_A5_QS4_ENTRY);
+  index = receipt->Next;
+  entry = &receipt->Entry[index];
+  RtlZeroMemory(entry, sizeof(*entry));
+  entry->CallIndex = (ULONG)InterlockedIncrement(&a5Qs4CallCount);
+  entry->Instance = Instance;
+  entry->Status = (ULONG)Status;
+  if (Query->pOutputData != NULL &&
+      Query->OutputDataSize >= sizeof(DXGK_QUERYSEGMENTOUT4)) {
+    const DXGK_QUERYSEGMENTOUT4 *output =
+        (const DXGK_QUERYSEGMENTOUT4 *)Query->pOutputData;
+    entry->NbSegment = output->NbSegment;
+    entry->PagingBufferSegmentId = output->PagingBufferSegmentId;
+    entry->PagingBufferSize = output->PagingBufferSize;
+    entry->PagingBufferPrivateDataSize = output->PagingBufferPrivateDataSize;
+    entry->SegmentDescriptorStride = (ULONG)output->SegmentDescriptorStride;
+    if (NT_SUCCESS(Status) && output->pSegmentDescriptor != NULL &&
+        output->SegmentDescriptorStride >= sizeof(DXGK_SEGMENTDESCRIPTOR4)) {
+      for (segment = 0u; segment < output->NbSegment &&
+                         segment < ADMISSION_A5_QS4_SEGMENTS; ++segment) {
+        const DXGK_SEGMENTDESCRIPTOR4 *d = (const DXGK_SEGMENTDESCRIPTOR4 *)(
+            (const UCHAR *)output->pSegmentDescriptor +
+            (SIZE_T)segment * output->SegmentDescriptorStride);
+        ADMISSION_A5_QS4_SEGMENT *r = &entry->Segment[segment];
+        ULONGLONG size = (ULONGLONG)d->Size;
+        ULONGLONG commit = (ULONGLONG)d->CommitLimit;
+        ULONGLONG base = (ULONGLONG)d->BaseAddress.QuadPart;
+        ULONGLONG cpu = (ULONGLONG)d->CpuTranslatedAddress.QuadPart;
+        r->SizeLo = (ULONG)size;
+        r->SizeHi = (ULONG)(size >> 32);
+        r->CommitLimitLo = (ULONG)commit;
+        r->CommitLimitHi = (ULONG)(commit >> 32);
+        r->BaseLo = (ULONG)base;
+        r->BaseHi = (ULONG)(base >> 32);
+        r->CpuTranslatedLo = (ULONG)cpu;
+        r->CpuTranslatedHi = (ULONG)(cpu >> 32);
+        r->Flags = d->Flags.Value;
+      }
+    }
+  }
+  receipt->Next = (index + 1u) % ADMISSION_A5_QS4_RING;
+  if (receipt->Count < ADMISSION_A5_QS4_RING)
+    receipt->Count++;
+  WriteBinary(key, L"Wom1A5QuerySegment4", receipt, sizeof(*receipt));
+  (void)ZwFlushKey(key);
+out:
+  if (key != NULL)
+    ZwClose(key);
+  if (receipt != NULL)
+    ExFreePoolWithTag(receipt, ADMISSION_POOL_TAG);
+  if (info != NULL)
+    ExFreePoolWithTag(info, ADMISSION_POOL_TAG);
+}
+
 #if ADMISSION_GPUVA_G1B_PAGE_PROFILE != 0
 static volatile LONG g1bAllocationInputCount;
 static volatile LONG g1bDdiFailureCount;
@@ -3427,3 +3546,101 @@ static void AdmissionWriteDdiStatuses(ADMISSION_CONTEXT *Context) {
 }
 
 #endif
+
+/* PD-1c (KMD-D2): Wom1StopReceipt, a ring of the last 4 stop-path calls
+ * (Caller 2 StopDevice / 26 release / 3 Remove / 0xF failed start), flushed on
+ * each call. PASSIVE_LEVEL. RQ-1: v2, Event.Detail names a refused check
+ * and the quiesce outcome. */
+#define ADMISSION_STOP_RING 4u
+typedef struct _ADMISSION_STOP_RING_ENTRY {
+  ULONG Sequence, Reserved;
+  LONGLONG Qpc;
+  ADMISSION_STOP_EVENT Event;
+} ADMISSION_STOP_RING_ENTRY;
+typedef struct _ADMISSION_STOP_RECEIPT {
+  ULONG Version, Bytes, Count, Next;
+  ADMISSION_STOP_RING_ENTRY Entry[ADMISSION_STOP_RING];
+} ADMISSION_STOP_RECEIPT;
+C_ASSERT(sizeof(APPLE_AGX_RELEASE_INFO) == 32);
+C_ASSERT(sizeof(ADMISSION_STOP_EVENT) == 80);
+C_ASSERT(sizeof(ADMISSION_STOP_RING_ENTRY) == 96);
+C_ASSERT(sizeof(ADMISSION_STOP_RECEIPT) == 16 + 4 * 96);
+
+/* RQ-1 readout (3085): the devnode's Device Parameters are deleted with the
+ * devnode (w2-agxremove: DEVNODE_REMAINS False), and with them the stop
+ * ring. The ring is mirrored into the service key, which survives. */
+static WCHAR AdmissionServicePathBuffer[256];
+static UNICODE_STRING AdmissionServicePath;
+
+_Use_decl_annotations_ VOID AdmissionRememberServicePath(
+    PUNICODE_STRING RegistryPath) {
+  if (RegistryPath == NULL || RegistryPath->Buffer == NULL ||
+      RegistryPath->Length == 0u ||
+      RegistryPath->Length >= sizeof(AdmissionServicePathBuffer))
+    return;
+  RtlCopyMemory(AdmissionServicePathBuffer, RegistryPath->Buffer,
+                RegistryPath->Length);
+  AdmissionServicePath.Buffer = AdmissionServicePathBuffer;
+  AdmissionServicePath.Length = RegistryPath->Length;
+  AdmissionServicePath.MaximumLength = (USHORT)sizeof(AdmissionServicePathBuffer);
+}
+
+static HANDLE AdmissionOpenServiceKey(ACCESS_MASK Access) {
+  OBJECT_ATTRIBUTES attributes;
+  HANDLE key = NULL;
+  if (AdmissionServicePath.Buffer == NULL) return NULL;
+  InitializeObjectAttributes(&attributes, &AdmissionServicePath,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+  return NT_SUCCESS(ZwOpenKey(&key, Access, &attributes)) ? key : NULL;
+}
+
+_Use_decl_annotations_ VOID AdmissionRecordStopReceipt(
+    PDEVICE_OBJECT DeviceObject, const ADMISSION_STOP_EVENT *Event) {
+  HANDLE key = NULL, service = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u, slot;
+  ADMISSION_STOP_RECEIPT receipt;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ADMISSION_STOP_RECEIPT)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Event == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  if (DeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(DeviceObject, PLUGPLAY_REGKEY_DEVICE,
+                                          KEY_QUERY_VALUE | KEY_SET_VALUE, &key)))
+    key = NULL;
+  service = AdmissionOpenServiceKey(KEY_QUERY_VALUE | KEY_SET_VALUE);
+  if (key == NULL && service == NULL) return;
+  RtlInitUnicodeString(&name, L"Wom1StopReceipt");
+  RtlZeroMemory(&receipt, sizeof(receipt));
+  /* The device ring is authoritative; without the device key, the mirror. */
+  if (NT_SUCCESS(ZwQueryValueKey(key != NULL ? key : service, &name,
+                                 KeyValuePartialInformation, value,
+                                 sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_BINARY && value->DataLength == sizeof(receipt))
+    RtlCopyMemory(&receipt, value->Data, sizeof(receipt));
+  if (receipt.Version != 2u || receipt.Bytes != sizeof(receipt) ||
+      receipt.Next >= ADMISSION_STOP_RING) {
+    RtlZeroMemory(&receipt, sizeof(receipt));
+    receipt.Version = 2u; /* RQ-1: v2 adds Event.Detail */
+    receipt.Bytes = (ULONG)sizeof(receipt);
+  }
+  slot = receipt.Next;
+  ++receipt.Count;
+  receipt.Entry[slot].Sequence = receipt.Count;
+  receipt.Entry[slot].Reserved = 0u;
+  receipt.Entry[slot].Qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+  receipt.Entry[slot].Event = *Event;
+  receipt.Next = (slot + 1u) % ADMISSION_STOP_RING;
+  if (key != NULL) {
+    (void)ZwSetValueKey(key, &name, 0, REG_BINARY, &receipt, (ULONG)sizeof(receipt));
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+  }
+  if (service != NULL) {
+    (void)ZwSetValueKey(service, &name, 0, REG_BINARY, &receipt, (ULONG)sizeof(receipt));
+    (void)ZwFlushKey(service);
+    ZwClose(service);
+  }
+}

@@ -29,7 +29,7 @@ struct AGX_D3D12_BUFFER {void *Resource;unsigned long long GpuVa,Bytes;void *Cpu
 /* LEVEL_RING_HEADER */
 struct AGX_D3D12_OWNER {pipe_context *Context;unsigned PendingCopies;pipe_screen *Screen;pipe_resource *UploadStaging,*DownloadStaging;
  AGX_D3D12_BUFFER LevelRing;unsigned long long LevelRingUsed;void *LevelScratch;unsigned long long LevelScratchBytes;void *LevelLinear;unsigned long long LevelLinearBytes;
- bool LevelRingFailed;UINT LevelUploads,LevelRingDrains;};
+ bool LevelRingFailed;UINT LevelUploads,LevelRingDrains;UINT LevelPath[4],LevelUploadsSeen;struct {int unused;} Runtime;};
 struct OwnerLock {explicit OwnerLock(AGX_D3D12_OWNER *) {}};
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *,HRESULT) {}
 static void receipt(const char *,HRESULT,UINT,UINT,UINT) {}
@@ -131,6 +131,27 @@ static void AgxD3d12OwnerDestroyBuffer(AGX_D3D12_OWNER *,AGX_D3D12_BUFFER *b) {
  pipe_resource *r=static_cast<pipe_resource *>(b->Resource);AgxWin32AsahiResourceRelease(&r);memset(b,0,sizeof(*b));
 }
 static HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER *) {++drains;run_gpu();return S_OK;}
+
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* LVL-GPU: the source's residency (0 canonical map, 1 no identity token = unmapped, 2 PrivateStaging = not the canonical
+ * map) and the Asahi GPU tiling dispatch. The model dispatch writes the final level from the source rows at the owner's
+ * offset / pitch, refusing a range past the buffer (as AgxWin32AsahiTileToLevel does), so a wrong pitch or offset from the
+ * owner shows as wrong level bytes or as a refusal. */
+struct AGX_WIN32_RELOC_ALLOCATION {unsigned long long Token;};
+static int residency,gpu_tiles;
+static unsigned upload_targets_removed; /* the CPU ring is not an RC65 upload target (rc103) */
+static void remove_upload_target(AGX_D3D12_OWNER *,pipe_resource *r) {assert(!rings.empty() && r==rings.back());++upload_targets_removed;}
+static int AgxWin32AsahiResourceIdentity(pipe_resource *,AGX_WIN32_RELOC_ALLOCATION *id) {id->Token=residency==1?0:0x51;return 1;}
+template <class R> static int AdmissionUmdGpuvaCanonicalMapped(R *,unsigned long long token) {assert(token==0x51);return residency==0;}
+static int AgxWin32AsahiTileToLevel(pipe_context *,pipe_resource *t,unsigned level,unsigned layer,pipe_resource *src,
+                                    unsigned long long off,unsigned pitch) {
+ Store *s=reinterpret_cast<Store *>(src),*d=reinterpret_cast<Store *>(t);
+ const unsigned rows=blocks_y(t,level);const size_t row=(size_t)blocks_x(t,level)*util_format_get_blocksize(t->format);
+ if(pitch<row || off+(size_t)(rows-1)*pitch+row>s->data.size()) return 0;
+ for(unsigned y=0;y<rows;y++) memcpy(d->data.data()+level_offset(t,level,layer)+(size_t)y*row,s->data.data()+off+(size_t)y*pitch,row);
+ ++gpu_tiles;return 1;
+}
+#endif
 /* ACTUAL_OWNER_COPY */
 static Store *texture(unsigned size,unsigned levels,unsigned layers,unsigned flags) {
  Store *s=new Store;s->r.target=layers>1?PIPE_TEXTURE_2D_ARRAY:PIPE_TEXTURE_2D;s->r.format=PIPE_FORMAT_BPTC_RGBA_UNORM;
@@ -152,7 +173,38 @@ static HRESULT upload(AGX_D3D12_OWNER *owner,Store *t,unsigned level,unsigned la
  return AgxD3d12OwnerCopyTexture(owner,&c);
 }
 int main(int argc,char **argv) {
- assert(argc==2);const bool on=!strcmp(argv[1],"on");
+ assert(argc==2);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+ if(!strncmp(argv[1],"gpu-",4)) {
+  /* gpu-canonical / gpu-unmapped / gpu-private; the switch comes from the environment; argv decides the expectation */
+  const bool canonical=!strcmp(argv[1],"gpu-canonical");residency=canonical?0:!strcmp(argv[1],"gpu-unmapped")?1:2;
+  const char *sw=getenv("APPLE_AGX_D3D12_LEVEL_GPU");const bool on=!(sw && !strcmp(sw,"0"));
+  pipe_screen screen={};screen.resource_create=create;
+  pipe_context pipe={};pipe.texture_map=map;pipe.buffer_map=map;pipe.texture_unmap=unmap;pipe.buffer_unmap=unmap;pipe.blit=blit;
+  AGX_D3D12_OWNER owner={};owner.Context=&pipe;owner.Screen=&screen;
+  Store *a=texture(256,9,1,PIPE_RESOURCE_FLAG_UNMAPPABLE);auto ae=a->data;
+  Store *b=texture(64,7,3,PIPE_RESOURCE_FLAG_UNMAPPABLE);auto be=b->data;
+  for(unsigned level=0;level<9;level++)assert(upload(&owner,a,level,0,ae)==S_OK);
+  for(unsigned layer=0;layer<3;layer++)for(unsigned level=0;level<7;level++)assert(upload(&owner,b,level,layer,be)==S_OK);
+  run_gpu();
+  assert(a->data==ae && b->data==be);
+  const unsigned levels=9+21;
+  assert(blits==0 && owner.LevelUploads==levels);
+  if(on && canonical) {
+   assert(gpu_tiles==(int)levels && copies_recorded==0 && tiles==0 && ring_creates==0 && maps==0);
+   assert(owner.LevelPath[AGX_D3D12_LEVEL_PATH_GPU]==levels && owner.LevelPath[AGX_D3D12_LEVEL_PATH_REFUSED]==0);
+  } else {
+   assert(gpu_tiles==0 && copies_recorded==levels && tiles==levels && owner.LevelPath[AGX_D3D12_LEVEL_PATH_GPU]==0);
+   assert(ring_creates==1 && upload_targets_removed==1);
+   assert(owner.LevelPath[AGX_D3D12_LEVEL_PATH_REFUSED]==(on?levels:0u));
+  }
+  if(owner.LevelRing.Resource)AgxD3d12OwnerDestroyBuffer(&owner,&owner.LevelRing);
+  free(owner.LevelScratch);free(owner.LevelLinear);
+  printf("level gpu %s switch %s: PASS gpu %d cpu %u\n",argv[1],on?"1":"off",gpu_tiles,copies_recorded);
+  return 0;
+ }
+#endif
+ const bool on=!strcmp(argv[1],"on");
  pipe_screen screen={};screen.resource_create=create;
  pipe_context pipe={};pipe.texture_map=map;pipe.buffer_map=map;pipe.texture_unmap=unmap;pipe.buffer_unmap=unmap;pipe.blit=blit;
  AGX_D3D12_OWNER owner={};owner.Context=&pipe;owner.Screen=&screen;

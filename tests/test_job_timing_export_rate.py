@@ -33,7 +33,7 @@ HARNESS = r'''
 #include <cstdio>
 #include <cstring>
 typedef unsigned long ULONG; typedef unsigned long long ULONGLONG; typedef long NTSTATUS;
-typedef unsigned char KIRQL; typedef void *HANDLE; typedef void VOID; typedef void *PDEVICE_OBJECT;
+typedef unsigned char KIRQL; typedef unsigned char BOOLEAN; typedef void *HANDLE; typedef void VOID; typedef void *PDEVICE_OBJECT;
 typedef struct { unsigned short Length, MaximumLength; const wchar_t *Buffer; } UNICODE_STRING;
 #define PASSIVE_LEVEL 0
 #define NT_SUCCESS(s) ((s) >= 0)
@@ -47,6 +47,9 @@ typedef struct { PDEVICE_OBJECT PhysicalDeviceObject; ULONG MailboxInterruptVect
 typedef struct { long long QuadPart; } LARGE_INTEGER;
 typedef struct { ULONG Version, Bytes; } ADMISSION_JOB_WINDOW_XPROC_RECEIPT, ADMISSION_IRQ_RX_RECEIPT, PRESENT_TS;
 typedef struct { ULONG Samples; } APPLE_AGX_FW_RX_RECEIPT;
+typedef struct { void *CpuAddress; ULONGLONG Length; } APPLE_AGX_MEMORY_OBJECT;   /* GP1c */
+enum { AppleAgxRegionBMemoryHwdataA = 0, AppleAgxInitdataMemoryRegionC = 0 };
+typedef struct { struct { APPLE_AGX_MEMORY_OBJECT Objects[1]; } RegionBMemory; APPLE_AGX_MEMORY_OBJECT DataObjects[1]; } INITDATA;
 typedef struct {
   int JobDiagnostics, RcReceiptEnabled, RcExportPending, JobDepth2Kick;
   /* receipts added after rc83; all off here (their own suites cover them) */
@@ -54,6 +57,8 @@ typedef struct {
   ULONGLONG XprocExportQpc, IrqRxExportQpc; ADMISSION_JOB_WINDOW_XPROC_RECEIPT XprocReceipt; PRESENT_TS PresentTs; APPLE_AGX_FW_RX_RECEIPT FwRx;
   struct { unsigned Mode; } Depth2Drill;
   struct { unsigned Samples; } GpuPerf, GpuPerfSnapshot;
+  int GpuPerfOff; ULONGLONG GpuPerfExportQpc; /* GP1 */
+  struct { unsigned Samples; } GpuPerfHist, GpuPerfHistSnapshot; struct { unsigned Count; } FastDieLive, FastDieLiveSnapshot; INITDATA Initdata; /* GP1c */
   struct { unsigned Version; } JobPoll, JobPollSnapshot;
   unsigned Depth2Receipt, Depth2ReceiptSnapshot;
   ADMISSION_CONTEXT *Adapter; int JobTimingLock; ULONG JobTimingWorkers;
@@ -79,6 +84,8 @@ static void AdmissionRcExportWindows(ADMISSION_PLATFORM_RUNTIME *r, HANDLE) {
 }
 static void AdmissionIrqRxSnapshotWindows(ADMISSION_PLATFORM_RUNTIME *, ADMISSION_IRQ_RX_RECEIPT *rx) { memset(rx, 0, sizeof(*rx)); }
 static void AdmissionFwRxSampleWindows(ADMISSION_PLATFORM_RUNTIME *, ULONGLONG) {}
+static int lives;   /* GP1c: one read-only live record per export, never per call */
+template <class T> static int AdmissionFastDieLiveRecord(T *l, void *, ULONGLONG, void *, ULONGLONG, ULONGLONG) { ++lives; ++l->Count; return 1; }
 @@FUNC@@
 int main() {
   ADMISSION_CONTEXT adapter = {(PDEVICE_OBJECT)1};
@@ -91,7 +98,19 @@ int main() {
   r.RcReceiptEnabled = 1;
   AdmissionJobTimingExportWindows(&r);
   assert(opens == 1 && rcExports == 1 && !sets && !copies); /* no timing side effects */
-  r.RcReceiptEnabled = 0; r.JobDiagnostics = 1;
+  r.RcReceiptEnabled = 0;
+  /* GP1: diagnostics off, Wom1GpuPerf sampled -> exactly one value per two seconds, nothing else. */
+  sets = opens = clocks = locks = rcExports = lives = 0; r.GpuPerf.Samples = 5;
+  for (int i = 0; i < 15385; ++i) { AdmissionJobTimingExportWindows(&r); qpc += 15600ULL; }
+  printf("gp1 opens %d sets %d locks %d\n", opens, sets, locks);
+  printf("gp1c lives %d\n", lives);
+  assert(opens >= 5 && opens <= 6 && sets == 3 * opens && locks == opens && lives == opens && r.GpuPerfSnapshot.Samples == 5); /* GpuPerf + Hist + Live */
+  /* Wom1GpuPerfReceipt = 0 stops it entirely */
+  sets = opens = clocks = locks = lives = 0; r.GpuPerfOff = 1; qpc += 48000000ULL;
+  for (int i = 0; i < 1000; ++i) AdmissionJobTimingExportWindows(&r);
+  assert(!sets && !opens && !clocks && !locks && !lives);
+  r.GpuPerfOff = 0; r.GpuPerf.Samples = 0; r.GpuPerfSnapshot.Samples = 0;
+  r.JobDiagnostics = 1;
   sets = opens = clocks = locks = rcExports = 0; r.JobTimingExportQpc = 0;
   /* 10 s of jobs 650 us apart. */
   for (int i = 0; i < 15385; ++i) { AdmissionJobTimingExportWindows(&r); qpc += 15600ULL; }

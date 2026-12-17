@@ -36,13 +36,38 @@ FUNCTIONS = ('static unsigned block_bytes(',
              'static unsigned texture_layer_extent(const struct pipe_resource *resource,unsigned level) {',
              'static enum pipe_format bc_staging_format(', 'static void gpu_copy_blocks(',
              'static bool staged_upload_discard(', 'static bool level_upload_enabled(',
-             'static bool level_stage_read_enabled(',
+             'static bool level_stage_read_enabled(', 'static bool level_gpu_enabled() {',
              'static HRESULT level_upload(', 'static HRESULT staged_upload(', 'static HRESULT staged_download(',
              'extern "C" HRESULT AgxD3d12OwnerCopyTexture(')
 
 
 def owner_functions(text):
-    return '\n'.join(block(text, n) for n in FUNCTIONS if n in text)
+    defines = ''.join(line + '\n' for line in text.splitlines() if line.startswith('#define AGX_D3D12_LEVEL_PATH_'))
+    return defines + '\n'.join(block(text, n) for n in FUNCTIONS if n in text)
+
+
+def build_fixture(tmp, name, flags=(), owner_edit=None):
+    """Compile d3d12_level_upload_fixture.cpp over the actual owner functions; returns (exe, None) or (None, stderr)."""
+    mesa = local_tree('reference', 'mesa')
+    build = local_tree('accelerated-desktop-ad03', 'mesa-build')
+    header = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h').read_text()
+    end = header.index('} AGX_D3D12_TEXTURE_COPY;') + len('} AGX_D3D12_TEXTURE_COPY;')
+    record = header[header.rfind('typedef struct {', 0, end):end]
+    owner = owner_functions(OWNER.read_text())
+    if owner_edit:
+        owner = owner_edit(owner)
+    fixture = (ROOT / 'tests/d3d12_level_upload_fixture.cpp').read_text()
+    fixture = fixture.replace('/* ACTUAL_COPY_RECORD */', record).replace(
+        '/* ACTUAL_OWNER_COPY */', owner).replace('/* LEVEL_RING_HEADER */', RING.read_text())
+    src, exe = Path(tmp) / (name + '.cpp'), Path(tmp) / name
+    src.write_text(fixture)
+    libs = [build / p for p in ('src/util/libmesa_util.a', 'src/util/libmesa_util_simd.a',
+                                'src/c11/impl/libmesa_util_c11.a', 'src/util/blake3/libblake3.a')]
+    r = subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined', *flags,
+                        *host_flags(build), '-I' + str(mesa / 'src/gallium/include'), str(src), '-o', str(exe),
+                        *map(str, libs), '-L/opt/homebrew/opt/zstd/lib', '-lzstd', '-lz', '-lpthread'],
+                       capture_output=True, text=True)
+    return (None, r.stderr[-6000:]) if r.returncode else (exe, None)
 
 
 class LevelUploadOwner(unittest.TestCase):
@@ -53,24 +78,9 @@ class LevelUploadOwner(unittest.TestCase):
         if not mesa or not build:
             raise unittest.SkipTest('pinned Mesa reference and host build not present')
         cls.tmp = tempfile.TemporaryDirectory(prefix='level-upload-')
-        header = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h').read_text()
-        end = header.index('} AGX_D3D12_TEXTURE_COPY;') + len('} AGX_D3D12_TEXTURE_COPY;')
-        record = header[header.rfind('typedef struct {', 0, end):end]
-        fixture = (ROOT / 'tests/d3d12_level_upload_fixture.cpp').read_text()
-        fixture = fixture.replace('/* ACTUAL_COPY_RECORD */', record).replace(
-            '/* ACTUAL_OWNER_COPY */', owner_functions(OWNER.read_text())).replace(
-            '/* LEVEL_RING_HEADER */', RING.read_text())
-        src, exe = Path(cls.tmp.name) / 'level.cpp', Path(cls.tmp.name) / 'level'
-        src.write_text(fixture)
-        libs = [build / p for p in ('src/util/libmesa_util.a', 'src/util/libmesa_util_simd.a',
-                                    'src/c11/impl/libmesa_util_c11.a', 'src/util/blake3/libblake3.a')]
-        r = subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wno-unused-function', '-fsanitize=address,undefined',
-                            *host_flags(build), '-I' + str(mesa / 'src/gallium/include'), str(src), '-o', str(exe),
-                            *map(str, libs), '-L/opt/homebrew/opt/zstd/lib', '-lzstd', '-lz', '-lpthread'],
-                           capture_output=True, text=True)
-        if r.returncode:
-            raise AssertionError(r.stderr[-6000:])
-        cls.exe = exe
+        cls.exe, err = build_fixture(cls.tmp.name, 'level')
+        if err:
+            raise AssertionError(err)
 
     @classmethod
     def tearDownClass(cls):
@@ -94,6 +104,54 @@ class LevelUploadOwner(unittest.TestCase):
 
     def test_kill_switch_restores_the_blit(self):
         self.run_mode('off', '0')
+
+
+class LevelGpuOwner(unittest.TestCase):
+    """LVL-GPU (72b2978b9): the actual level_upload with its GPUVA block over stubbed residency and dispatch. A canonical
+    source with the switch exactly 1 takes the GPU path for every whole level (no ring, no map, no CPU tiling); an unmapped
+    or PrivateStaging source, or the switch off, takes the rc103 CPU ring path with identical level bytes; a planted wrong
+    pitch on the owner side fails."""
+    @classmethod
+    def setUpClass(cls):
+        if not local_tree('reference', 'mesa') or not local_tree('accelerated-desktop-ad03', 'mesa-build'):
+            raise unittest.SkipTest('pinned Mesa reference and host build not present')
+        cls.tmp = tempfile.TemporaryDirectory(prefix='level-gpu-')
+        cls.exe, err = build_fixture(cls.tmp.name, 'level-gpu', ('-DAPPLE_AGX_GPUVA_WINSYS',))
+        if err:
+            raise AssertionError(err)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_gpu(self, exe, mode, switch):
+        env = {k: v for k, v in os.environ.items() if k not in ('APPLE_AGX_D3D12_LEVEL_UPLOAD', 'APPLE_AGX_D3D12_LEVEL_GPU')}
+        if switch is not None:
+            env['APPLE_AGX_D3D12_LEVEL_GPU'] = switch
+        return subprocess.run([str(exe), mode], capture_output=True, text=True, env=env, timeout=120)
+
+    def test_paths_by_residency_and_switch(self):
+        for mode in ('gpu-canonical', 'gpu-unmapped', 'gpu-private'):
+            for switch in ('1', None, '0', '11', ''):
+                with self.subTest(mode=mode, switch=switch):
+                    r = self.run_gpu(self.exe, mode, switch)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-4000:])
+                    self.assertIn('PASS', r.stdout)
+                    # 3084: default on; exactly "0" turns it off.
+                    expect_gpu = mode == 'gpu-canonical' and switch != '0'
+                    self.assertIn('PASS gpu 30 cpu 0' if expect_gpu else 'PASS gpu 0 cpu 30', r.stdout)
+
+    def test_planted_wrong_pitch_fails(self):
+        head = 'AgxWin32AsahiTileToLevel(pipe, texture, copy->Level, copy->Layer, buffer,'
+        def plant(owner):
+            i = owner.index(head)
+            j = owner.index('copy->Pitch)', i)
+            return owner[:j] + 'copy->Pitch + 16u)' + owner[j + len('copy->Pitch)'):]
+        exe, err = build_fixture(self.tmp.name, 'level-gpu-planted', ('-DAPPLE_AGX_GPUVA_WINSYS',), plant)
+        self.assertIsNone(err, err)
+        r = self.run_gpu(exe, 'gpu-canonical', '1')
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertNotIn('PASS', r.stdout)
 
 
 class LevelRing(unittest.TestCase):

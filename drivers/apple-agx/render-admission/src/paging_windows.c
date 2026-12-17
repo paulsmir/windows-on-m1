@@ -634,6 +634,31 @@ _Use_decl_annotations_ NTSTATUS AdmissionPagingStop(
   return STATUS_SUCCESS;
 }
 
+/* RQ-1 (EXP3181): RemoveDevice's first step. Refuse new paging work, hand
+ * queued records to the worker and wait (2 s) for it to go idle; the work
+ * item and its state stay for AdmissionPagingStop. The paging receipt
+ * worker stops too (it frees itself only when idle). FALSE: still busy. */
+_Use_decl_annotations_ BOOLEAN AdmissionPagingQuiesce(ADMISSION_CONTEXT *Context) {
+  LARGE_INTEGER timeout;
+  BOOLEAN idle = TRUE;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return FALSE;
+  if (Context->PagingWorkItem != NULL) {
+    InterlockedExchange(&Context->PagingStopping, 1);
+    AdmissionDispatchQueuedWork(Context);
+    timeout.QuadPart = -20000000LL;
+    idle = KeWaitForSingleObject(&Context->PagingIdle, Executive, KernelMode,
+                                 FALSE, &timeout) == STATUS_SUCCESS &&
+        InterlockedCompareExchange(&Context->PagingWorkersActive, 0, 0) == 0 &&
+        InterlockedCompareExchange(&Context->PagingDpcsActive, 0, 0) == 0;
+  }
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  AdmissionPagingReceiptsStop(Context);
+  if (Context->PagingReceipts != NULL) idle = FALSE;
+#endif
+  return idle;
+}
+
 _Use_decl_annotations_ VOID AdmissionPagingDpc(
     ADMISSION_CONTEXT *Context) {
   ULONG completedFence;

@@ -83,6 +83,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateDevice(
   }
 #endif
   Args->hDevice = device;
+  /* KMD-D1: a user-mode (non-system) device exists only after dxgkrnl finished
+   * starting this adapter, i.e. after VidMm budgeted it: confirm once. */
+  if ((flags & ADMISSION_DEVICE_SYSTEM) == 0u)
+    AdmissionMemoryPoolRestartConfirm(adapter);
   return STATUS_SUCCESS;
 }
 
@@ -185,8 +189,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPresent(
     AdmissionFlushPresentTransfer(adapter);
   if (adapter != NULL)
     AdmissionFlushGdiReceipt(adapter);
+  /* MPO-REG-1: DxgkDdiPresent runs on DWM's present thread for every flip;
+   * the periodic MPO receipt is written by the publish work item, never
+   * here (it wrote 10 KB of registry here once a second). */
   if (adapter != NULL)
-    AdmissionRecordMpoPeriodic(adapter);
+    AdmissionQueueMpoPublish(adapter);
   if (device != NULL && Present != NULL && Present->Flags.Value == 1u) {
     status = AdmissionPresentBlt(device, Context, Present);
     if (!NT_SUCCESS(status))
@@ -463,6 +470,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateContext(
   flags = Args->Flags.Value;
   if ((flags & ~ADMISSION_CONTEXT_VALID_FLAGS) != 0u)
     return STATUS_NOT_SUPPORTED;
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* B23 (D1a): a user context without VirtualAddressing would get a
+   * patch-list context outside its process graph. Refused (fail closed);
+   * the input receipt above records the flags. */
+  if (!AdmissionObjectsG3ContextAllowed(flags))
+    return STATUS_NOT_SUPPORTED;
+#endif
   systemOrGdi = ((flags & ADMISSION_CONTEXT_SYSTEM) != 0u ||
                  Args->Flags.GdiContext || Args->Flags.TestContext)
                     ? APPLE_AGX_TRUE

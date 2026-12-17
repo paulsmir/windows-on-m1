@@ -66,5 +66,9 @@ int AdmissionObjectsCreateContext(ADMISSION_OBJECT_DEVICE *Device,
                                   unsigned int Flags,
                                   ADMISSION_OBJECT_CONTEXT *Context);
 int AdmissionObjectsDestroyContext(ADMISSION_OBJECT_CONTEXT *Context);
+/* B23 (D1a): under G3 every user context runs in its process graph, so it
+ * must use VirtualAddressing. Only the system (paging) and GDI contexts
+ * that dxgkrnl itself creates may come without it. Returns 1 if admitted. */
+int AdmissionObjectsG3ContextAllowed(unsigned int Flags);
 
 #endif /* APPLE_AGX_RENDER_OBJECTS_H */

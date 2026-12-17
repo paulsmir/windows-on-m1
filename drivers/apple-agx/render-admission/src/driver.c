@@ -22,7 +22,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   RtlZeroMemory(&initialization, sizeof(initialization));
   initialization.Version = ADMISSION_G1B_INTERFACE_VERSION;
   initialization.DxgkDdiAddDevice = AdmissionDdiAddDevice;
-  initialization.DxgkDdiStartDevice = AdmissionDdiStartDevice;
+  initialization.DxgkDdiStartDevice = AdmissionDdiStartDeviceGated;
   initialization.DxgkDdiStopDevice = AdmissionDdiStopDevice;
   initialization.DxgkDdiRemoveDevice = AdmissionDdiRemoveDevice;
   initialization.DxgkDdiDispatchIoRequest = AdmissionDdiDispatchIoRequest;
@@ -125,6 +125,8 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   /* Mapping is optional when Windows refuses process notification setup. */
   (void)AdmissionNativeStagingInitialize();
 #endif
+  AdmissionRememberDriverObject(DriverObject);
+  AdmissionRememberServicePath(RegistryPath);
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (!NT_SUCCESS(status)) AdmissionNativeStagingUninitialize();

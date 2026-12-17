@@ -39,6 +39,7 @@ extern "C" {
 #include "agx_d3d12_tile_mapping.h"
 #include "agx_d3d12_heap_backing.h"
 #include "agx_d3d12_job_barriers.h"
+#include "agx_d3d12_copy_runs.h"
 static_assert(AGX_D3D12_HEAP_FLAG_BUFFERS == static_cast<unsigned>(D3D12DDI_HEAP_FLAG_BUFFERS), "rc87 heap flag");
 static_assert(AGX_D3D12_HEAP_FLAG_TEXTURES == (static_cast<unsigned>(D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES) |
                                                static_cast<unsigned>(D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES)),
@@ -6762,10 +6763,14 @@ static void JobIndirectRanges(JobRangeSink sink, const AgxD3d12Indirect &indirec
     }
     JobHeapRange(sink, indirect.count, indirect.count_offset, 4u, flags | AGX_D3D12_JOB_SRC_IND_CNT);
 }
-static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage) {
-    for (UINT u = 0; u < kUavSlots; ++u) {
-        JobDescriptorRange(sink, b.uav_descriptor[u], 1u | stage | AGX_D3D12_JOB_SRC_VIEW);
-        JobHeapRange(sink, b.uav_heap[u], b.uav_offset[u], 0, 1u | stage | AGX_D3D12_JOB_SRC_ROOT);
+/* OV6c: uav is how the stage's compiled shader reaches UAV-class memory:
+ * 2 (default) its UAV bindings may be written, 1 they are only read, 0 the
+ * shader accesses none of them and they are left out. */
+static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage, unsigned uav = 2u) {
+    const unsigned uav_write = uav >= 2u ? 1u : 0u;
+    for (UINT u = 0; uav && u < kUavSlots; ++u) {
+        JobDescriptorRange(sink, b.uav_descriptor[u], uav_write | stage | AGX_D3D12_JOB_SRC_VIEW);
+        JobHeapRange(sink, b.uav_heap[u], b.uav_offset[u], 0, uav_write | stage | AGX_D3D12_JOB_SRC_ROOT);
     }
     for (UINT t = 0; t < kSrvSlots; ++t) {
         JobDescriptorRange(sink, b.srv_descriptor[t], stage | AGX_D3D12_JOB_SRC_VIEW);
@@ -6880,7 +6885,18 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AGX_D3D12_BUFFER args = {}, count = {};
     AGX_D3D12_INDIRECT indirect;
     OwnerIndirect(dispatch.indirect, &args, &count, &indirect);
-    if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) AgxD3d12OwnerSplitBatch(owner);
+    if (dispatch.pso && SplitBeforeTag(dispatch.pso->cs_tag)) {
+        AgxD3d12OwnerSplitBatch(owner);
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+        /* K48 timing (diagnostic builds; ported from 8729d2a8e for the L1 r2 kit): the replay time of a split
+         * dispatch, after the split submitted the batch before it; the job holding it is the first one submitted
+         * after this and up to the next split */
+        LARGE_INTEGER now = {};
+        QueryPerformanceCounter(&now);
+        const UINT v[3] = {dispatch.pso->cs_tag, static_cast<UINT>(now.QuadPart), static_cast<UINT>(now.QuadPart >> 32)};
+        AdmissionUmdDiagnostic("measure-d3d12-split-replay", S_OK, v, 3);
+#endif
+    }
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],
                                              indirect.Buffer ? &indirect : nullptr);
@@ -7026,7 +7042,15 @@ static void JobDrawRanges(const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &op
         JobHeapRange(sink, d.so[t].heap, d.so[t].offset, d.so[t].size, 1u | vertex | AGX_D3D12_JOB_SRC_SO);
         JobHeapRange(sink, d.so[t].filled, d.so[t].filled_offset, 0, 1u | vertex | AGX_D3D12_JOB_SRC_SO);
     }
-    JobStageRanges(sink, d.vs_bind, vertex);
+    /* OV6c (EXP2280: R6's vertex-stage root UAV *binding* counted as a write
+     * vs the compute's write): a VS whose compiled program stores nowhere only
+     * reads its UAVs; one that reaches no UAV-class memory accesses none.
+     * Unknown (not compiled, no pipeline) stays a write. */
+    unsigned vs_uav = 2u;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (d.pso && d.pso->graphics.Vs && d.pso->graphics.VsMemoryAccess < 2u) vs_uav = d.pso->graphics.VsMemoryAccess;
+#endif
+    JobStageRanges(sink, d.vs_bind, vertex, vs_uav);
     JobStageRanges(sink, d.ps_bind, 0u);
     /* VS/PS heap tables: placed by the heap walk or reported unplaced (ReplayDraw) */
 }
@@ -7338,6 +7362,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
     AgxD3d12Device *device = nullptr;
     AgxD3d12DrawScratch *draw_scratch = nullptr; /* EXP1838: one per execution */
     AgxD3d12ClearAbsorbStats absorb = {}; /* rc76 */
+    /* COPY-RUNS receipt (GPU-COLD-3 §11b): only with the job tracker on - APPLE_AGX_D3D12_JOB_BARRIERS=1 with UMD
+     * measurement (owner_job_receipt_enabled); application barriers are recorded only then, and runs end at them */
+    static thread_local AgxD3d12CopyRuns copy_runs; /* per replaying thread, off the stack; reset by every take */
+    AgxD3d12CopyRuns *const runs = job_receipt ? &copy_runs : nullptr;
     AgxD3d12OwnerRefCommand(static_cast<AGX_D3D12_OWNER *>(queue->device->owner),0,0);
     if (job_receipt) {
         /* OV2: a new execution; it pairs only when every list's barriers
@@ -7372,6 +7400,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 const AgxD3d12JobBarrierRecord &r = list->job_barriers[job_barrier];
                 AgxD3d12OwnerJobBarrier(r.type, r.flags, r.before, r.after, r.id);
                 AgxD3d12OwnerJobBarrierRange(r.type, r.id, r.heap, r.lo, r.hi);
+                AgxD3d12CopyRunsBreak(runs); /* an application barrier ends a copy run */
                 ReplayResolveBarrier(static_cast<AGX_D3D12_OWNER *>(list->device->owner), r);
                 AgxD3d12OwnerJobSplit(static_cast<AGX_D3D12_OWNER *>(list->device->owner)); /* OV4 */
             }
@@ -7408,6 +7437,14 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                                      command.kind != kCommandDsBind &&
                                      !(command.kind == kCommandQuery && command.query.op != kQueryResolve);
             if (job_command) AgxD3d12OwnerJobCommand(command.kind);
+            if (runs) {
+                if (command.kind == kCommandCopy)
+                    AgxD3d12CopyRunsCopy(runs, command.copy.dst, command.copy.dst_offset, command.copy.src,
+                                         command.copy.src_offset, command.copy.bytes);
+                else if (command.kind != kCommandGsBind && command.kind != kCommandHsBind &&
+                         command.kind != kCommandDsBind)
+                    AgxD3d12CopyRunsBreak(runs); /* every other command does GPU work */
+            }
             if (c >= deferred_first && c < deferred_end) {
                 /* rc76: replayed by the draw at deferred_draw (AgxD3d12OwnerDrawWithClears) */
             } else if (command.kind == kCommandCopy) {
@@ -7558,6 +7595,14 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                             static_cast<UINT>((submitted.QuadPart - replayed.QuadPart) * 1000000 / hz),
                             AdmissionUmdWaitSerial()};
     AdmissionUmdDiagnostic("measure-d3d12-execute", hr, receipt, 5);
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    /* COPY-RUNS: {copies, runs, longest run, runs >= 2, copies in them, aligned, tail, conflict splits, KiB} */
+    if (runs) {
+        UINT copy_receipt[AGX_D3D12_COPY_RUN_VALUES];
+        AgxD3d12CopyRunsTake(runs, copy_receipt);
+        if (copy_receipt[0]) AdmissionUmdDiagnostic("measure-d3d12-copy-runs", S_OK, copy_receipt, AGX_D3D12_COPY_RUN_VALUES);
+    }
+#endif
     {
         /* rc105 receipt-only: the barrier kinds of the executed lists */
         UINT barriers[AGX_D3D12_BARRIER_COUNTERS] = {};

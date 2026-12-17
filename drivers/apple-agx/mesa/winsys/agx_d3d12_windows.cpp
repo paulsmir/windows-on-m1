@@ -12,6 +12,8 @@ extern "C" {
 #include "render_win32_transport.h"
 }
 #include "agx_win32_asahi_scene.h"
+#include "agx_win32_resolve_range.h" /* GPU-COLD-3 §9 (T) */
+#include "agx_win32_query_timestamp.h"
 #include "agx_d3d12_windows.h"
 #include "../../d3d12/agx_d3d12_shared_open.h"
 #include "../../d3d12/agx_d3d12_queue_sync.h"
@@ -160,6 +162,9 @@ struct AGX_D3D12_OWNER {
   unsigned long long LevelLinearBytes;
   bool LevelRingFailed;
   UINT LevelUploads, LevelRingDrains;
+  /* LVL-GPU: per-present counters of measure-d3d12-level-path (owner_level_path_receipt); LevelUploadsSeen = LevelUploads at
+   * the previous receipt, so cpu-ring levels = new LevelUploads - new GPU levels */
+  UINT LevelPath[4], LevelUploadsSeen;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   /* RC65: the native-staged upload ring BO, its slice metadata, the
    * persistent CPU-visible buffers whose dirty runs may go through it, and
@@ -466,6 +471,10 @@ static thread_local const ShaderStatsTag *t_stats_tag[MESA_SHADER_COMPUTE + 1];
  * mesa/scripts/native-asahi-latency-schedule.py) */
 extern "C" void agx_win32_diag_cut_begin(uint32_t tag);
 extern "C" int agx_win32_diag_cut_end(uint32_t out[4]);
+/* L1 r2 (SHARED-LOAD-CSE-L1-R2.md): the kernel's tag for APPLE_AGX_SHARED_LOAD_CSE_TAGS and the keep receipt */
+extern "C" void agx_win32_l1_begin(uint32_t tag);
+extern "C" int agx_win32_l1_end(uint32_t out[9]);
+extern "C" int agx_win32_order_end(uint32_t out[8]);
 static ShaderStatsTag shader_stats_tag(const UINT *tokens) {
   ShaderStatsTag tag = {};
   if (tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u) {
@@ -682,7 +691,15 @@ extern "C" void (*AgxWin32BatchDepsExactHook)(const uint32_t *values, unsigned c
 static SRWLOCK owner_job_barriers_lock = SRWLOCK_INIT;
 static AGX_D3D12_JOB_BARRIERS owner_job_barriers;
 static INIT_ONCE owner_job_barriers_once = INIT_ONCE_STATIC_INIT;
+/* ACCESS-SET (GPU-COLD-3 §4, receipt only): exactly APPLE_AGX_D3D12_ACCESS_SET=1 turns the policy simulation on
+ * (it runs only where the job tracker runs: APPLE_AGX_D3D12_JOB_BARRIERS=1 or the OV2 features) */
+static BOOL owner_access_set_enabled(void) {
+  char value[3] = {};
+  return GetEnvironmentVariableA("APPLE_AGX_D3D12_ACCESS_SET", value, sizeof(value)) == 1 && value[0] == '1' ? TRUE
+                                                                                                              : FALSE;
+}
 static BOOL CALLBACK owner_job_barriers_init(PINIT_ONCE, PVOID, PVOID *) {
+  owner_job_barriers.Access.Enabled = owner_access_set_enabled() ? 1u : 0u;
   AgxD3d12JobBarriersInit(&owner_job_barriers);
   return TRUE;
 }
@@ -707,6 +724,18 @@ static BOOL owner_job_receipt_enabled(void) {
 extern "C" BOOL AgxD3d12OwnerJobBarriersEnabled(void) {
   InitOnceExecuteOnce(&owner_job_barriers_once, owner_job_barriers_init, NULL, NULL);
   return owner_job_receipt_enabled() || AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature ? TRUE : FALSE;
+}
+/* ACCESS-SET receipt: {dispatches, no-barrier, emit global, emit unknown, emit hit, skip, skip held, barrier events}
+ * since the last submit, only with APPLE_AGX_D3D12_ACCESS_SET=1 and the job tracker on */
+static void owner_access_set_receipt(void) {
+  UINT access_set[AGX_D3D12_ACCESS_VALUES];
+  unsigned access_on;
+  if (!AgxD3d12OwnerJobBarriersEnabled()) return;
+  AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  access_on = owner_job_barriers.Access.Enabled;
+  if (access_on) AgxD3d12AccessSetValues(&owner_job_barriers.Access, access_set);
+  ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+  if (access_on) AdmissionUmdDiagnostic("measure-d3d12-access-set", S_OK, access_set, AGX_D3D12_ACCESS_VALUES);
 }
 extern "C" void AgxD3d12OwnerJobDrawUav(void) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
@@ -749,6 +778,10 @@ static UINT owner_ov8_sequence[3];
  * nibble = render set Overflow bits | compute set Overflow bits << 2
  * (AGX_D3D12_JOB_RANGE_FULL 1, _NULL 2), 0 = both sets placeable. */
 static UINT owner_ov5_overflow_sequence;
+/* R6-ADMIT receipt (agx_d3d12_job_barriers.h AGX_D3D12_JOB_ADMISSION): per
+ * position of a render-after-compute batch, the OV5 verdict buckets with and
+ * without the prelude flag, under any job tracker (no OV2 feature needed) */
+static AGX_D3D12_JOB_ADMISSION owner_admission;
 extern "C" volatile unsigned AgxWin32Ov5Feature;
 /* OV4 (opt-in APPLE_AGX_D3D12_OV4=1, only with the OV2 feature) */
 static BOOL owner_ov4(void) {
@@ -1120,9 +1153,22 @@ extern "C" void AgxD3d12OwnerJobSplit(AGX_D3D12_OWNER *owner) {
   (void)split;
 #endif
 }
+/* R6-ADMIT: cumulative rows, one per position, every 64th execution that
+ * held a render-after-compute batch (the last block of a log is the total) */
+static void owner_admission_receipt_locked(void) {
+  if (!AgxD3d12JobAdmitExecution(&owner_admission) || (owner_admission.Executions & 63u) ||
+      !AdmissionUmdMeasureEnabled())
+    return;
+  for (unsigned p = 0; p < AGX_D3D12_JOB_ADMIT_POSITIONS; ++p) {
+    UINT values[AGX_D3D12_JOB_ADMIT_VALUES];
+    AgxD3d12JobAdmitValues(&owner_admission, p, values);
+    AdmissionUmdDiagnostic("measure-d3d12-r6-admission", S_OK, values, AGX_D3D12_JOB_ADMIT_VALUES);
+  }
+}
 extern "C" void AgxD3d12OwnerJobExecution(unsigned known) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   owner_ov2_receipt_locked();
+  owner_admission_receipt_locked();
   AgxD3d12JobBarrierExecution(&owner_job_barriers, known);
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
@@ -1300,10 +1346,18 @@ static unsigned owner_batch_kind(unsigned kind) {
    * (PF1, AGX_D3D12_JOB_FOLDED << 8) for a batch that took part in a fold */
   const unsigned prelude = (kind >> 8) & 1u;
   const unsigned folded = (kind >> 8) & AGX_D3D12_JOB_FOLDED;
+  /* FOLD-SEAL receipt bits (agx_win32_expand_ahead.h AGX_WIN32_FOLD_SEAL_*
+   * << AGX_WIN32_FOLD_SEAL_KIND_SHIFT): args BO, count BO, bound target */
+  const unsigned seal = (kind >> 10) & 7u;
   kind &= 0xffu;
   if (!AgxD3d12OwnerJobBarriersEnabled()) return 0u;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   owner_cross_exact_next = 0u; /* N4c-v4: set again below for an execution-first compute */
+  /* R6-ADMIT (receipt only): every render-after-compute batch, OV2 feature or not */
+  if (kind == 1u && owner_job_barriers.PreviousKind == 2u)
+    AgxD3d12JobAdmitNote(&owner_admission, AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude | folded),
+                         AgxD3d12JobRenderTaRefusal(&owner_job_barriers, folded), seal,
+                         AgxD3d12JobArgsOverlap(&owner_job_barriers));
   if (kind == 1u && AgxWin32Ov2Feature && owner_job_barriers.PreviousKind == 2u) {
     const unsigned ta = AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude | folded);
     if (owner_ov5_renders < 8u) {
@@ -1509,6 +1563,7 @@ static void release_compute_samplers(AGX_D3D12_OWNER *owner) {
   }
 }
 
+static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end);
 extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   if (!owner) return S_OK;
   /* OV2 cross-execution: nothing is kept past its owner (the address of a
@@ -1531,6 +1586,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
     owner->Context->flush(owner->Context, NULL, 0);
     if (!AgxWin32AsahiContextRetire(owner->Context, 5000u)) return HRESULT_FROM_WIN32(ERROR_BUSY);
     if (owner->PendingPresentations) (void)collect_presentations(owner);
+    owner_one_launch_receipt(owner, true); /* ONE-LAUNCH: the tail since the last present (suite steps never present) */
 #ifdef APPLE_AGX_GPUVA_WINSYS
     AdmissionUmdGpuCompletionDrain(&owner->Runtime, &owner->CompletionCursor);
 #endif
@@ -2548,12 +2604,29 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
      * half of this hash; the compiler reports where it cut it. Without the
      * variable nothing is compiled differently and no line is written. */
     agx_win32_diag_cut_begin(static_cast<uint32_t>(tag.Hash));
+    agx_win32_l1_begin(static_cast<uint32_t>(tag.Hash));
     compute->State = pipe->create_compute_state(pipe, &state);
     t5b_receipt(tokens, MESA_SHADER_COMPUTE, &compute->Bindings);
     uint32_t cut[4] = {};
     if (agx_win32_diag_cut_end(cut)) {
       const UINT v[6] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), cut[0], cut[1], cut[2], cut[3]};
       AdmissionUmdDiagnostic("measure-d3d12-diag-cut", S_OK, v, 6);
+    }
+    /* L1 r2: {hash hi, hash lo, level, replaced, kept, threads off, threads L1, raw waits off, raw waits L1, nest}
+     * (nest 1 = L1 outer of SPEC1); written only for a kernel L1 was considered for */
+    uint32_t l1[9] = {};
+    if (agx_win32_l1_end(l1)) {
+      const UINT v[10] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), l1[1], l1[2], l1[3],
+                          l1[4], l1[5], l1[6], l1[7], l1[8]};
+      AdmissionUmdDiagnostic("measure-d3d12-l1-keep", S_OK, v, 10);
+    }
+    /* C-ORDER: {hash hi, hash lo, kept, raw waits off, raw waits C-ORDER, threads off, threads C-ORDER, instrs off,
+     * instrs C-ORDER}; written only for a kernel C-ORDER was considered for */
+    uint32_t order[8] = {};
+    if (agx_win32_order_end(order)) {
+      const UINT v[9] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), order[1], order[2], order[3],
+                         order[4], order[5], order[6], order[7]};
+      AdmissionUmdDiagnostic("measure-d3d12-order-keep", S_OK, v, 9);
     }
   }
   const HRESULT hr = compute->State && block[0] && block[1] && block[2] ? S_OK : E_OUTOFMEMORY;
@@ -3609,6 +3682,23 @@ extern "C" void AgxD3d12OwnerResolveAfterDraw(AGX_D3D12_OWNER *owner) {
 
 #endif
 
+/* GPU-COLD-3 §9 (T), promoted after EXP2878 (IMPROVES, RRQ identity on hardware): a timestamp or pipeline-
+ * statistics heap's range is resolved with one launch per run of present query slots (<= 64) and one clear per run of
+ * missing ones (agx_win32_resolve_range.h). DEFAULT ON. Exactly APPLE_AGX_D3D12_RESOLVE_RANGE=0 restores the per-query
+ * path (one launch per query slot; statistics: 11 per query) for bisecting; any other value or none keeps the range
+ * resolve. Read once per process. */
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* ranges above this keep the per-query path (bounded stack: 128 x 28 bytes) */
+static constexpr unsigned kResolveRangeQueries = 128u;
+static bool owner_resolve_range_enabled(void) {
+  static const bool enabled = [] {
+    char value[3] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_RESOLVE_RANGE", value, sizeof(value)) == 1 && value[0] == '0');
+  }();
+  return enabled;
+}
+#endif
+
 extern "C" HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *owner, AGX_D3D12_QUERY_HEAP *heap, unsigned type,
                                                unsigned start, unsigned count, const AGX_D3D12_BUFFER *dst,
                                                unsigned long long offset) {
@@ -3672,6 +3762,45 @@ extern "C" HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *owner, AGX_D3D12
   if (job_heap && owner->ResolveDrained == drained) owner_job_place(job_heap, offset, offset + bytes);
 #endif
   static const UINT64 zero = 0;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  /* GPU-COLD-3 §9 (T): a timestamp heap (one value per query) or a pipeline-statistics heap (11 single-value
+   * queries per D3D12 query, result slot j = query i x 11 + value v at offset + 8 j) resolved by runs of slots */
+  const bool range_timestamps = heap->Type == 1 && values == 1u;
+  const bool range_statistics = heap->Type == 2 && heap->Slots == values;
+  const unsigned slots = count * values;
+  if (owner_resolve_range_enabled() && (range_timestamps || range_statistics) && slots >= 2u &&
+      slots <= kResolveRangeQueries) {
+    const void *present[kResolveRangeQueries];
+    struct pipe_query *queries[kResolveRangeQueries];
+    AGX_WIN32_RESOLVE_RUN runs[kResolveRangeQueries];
+    for (unsigned j = 0; j < slots; ++j) {
+      queries[j] = range_timestamps ? heap->Query[(start + j) * heap->Slots]
+                                    : heap->Query[start * heap->Slots + j];
+      present[j] = queries[j];
+    }
+    const unsigned planned = AgxWin32ResolvePlan(present, slots, AGX_WIN32_QUERY_TIMESTAMP_RANGE_MAX, runs,
+                                                 kResolveRangeQueries);
+    for (unsigned r = 0; r < planned; ++r) {
+      const AGX_WIN32_RESOLVE_RUN &run = runs[r];
+      const unsigned at = static_cast<unsigned>(offset + static_cast<unsigned long long>(run.First) * 8u);
+      if (run.Kind == AGX_WIN32_RESOLVE_ZERO) {
+        pipe->clear_buffer(pipe, resource, at, 8u * run.Count, &zero, 8);
+      } else if (run.Kind != AGX_WIN32_RESOLVE_RANGE ||
+                 !(range_timestamps
+                       ? AgxWin32AsahiQueryResolveTimestampRange(pipe, &queries[run.First], run.Count, resource, at)
+                       : AgxWin32AsahiQueryResolveCopyRange(pipe, &queries[run.First], run.Count, resource, at))) {
+        for (unsigned i = 0; i < run.Count; ++i)
+          pipe->get_query_result_resource(pipe, queries[run.First + i], PIPE_QUERY_WAIT, PIPE_QUERY_TYPE_U64, 0,
+                                          resource, at + 8u * i);
+      }
+      if (AgxWin32AsahiContextFaulted(pipe)) return owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);
+    }
+    if (planned) {
+      ++owner->PendingDispatches;
+      return S_OK;
+    }
+  }
+#endif
   for (unsigned i = 0; i < count; ++i) {
     for (unsigned v = 0; v < values; ++v) {
       const unsigned s = heap->Type == 2 ? v : (type == 1u ? 1u : 0u);
@@ -3712,6 +3841,70 @@ static void owner_fold_receipt(AGX_D3D12_OWNER *owner) {
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   AdmissionUmdDiagnostic("measure-d3d12-counted-fold", S_OK, values, 3u + AGX_WIN32_FOLD_COUNTERS);
 }
+/* ONE-LAUNCH (default on, APPLE_AGX_D3D12_STREAM_ONE_LAUNCH=0 off): one measure-d3d12-stream-one-launch line per
+ * present, the counters since the previous one {tables opened, draws appended to an open table, counted draws
+ * on the GPU stream path, switch state}. Printed with the switch off as well (0, 0, draws, 0). At owner destroy
+ * the tail since the last present is printed as measure-d3d12-stream-one-launch-end, same words, only when a
+ * counter is nonzero: a run that never presents (the probe suite's fresh devices) still reports its own counts. */
+static void owner_one_launch_receipt(AGX_D3D12_OWNER *owner, bool at_end) {
+  unsigned counts[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
+  if (!AgxWin32AsahiOneLaunchCounters(owner->Context, counts)) return;
+  if (at_end && !counts[0] && !counts[1] && !counts[2]) return;
+  UINT values[AGX_WIN32_ONE_LAUNCH_WORDS] = {};
+  for (unsigned i = 0; i < AGX_WIN32_ONE_LAUNCH_WORDS; ++i) values[i] = counts[i];
+  AdmissionUmdDiagnostic(at_end ? "measure-d3d12-stream-one-launch-end" : "measure-d3d12-stream-one-launch", S_OK, values,
+                         AGX_WIN32_ONE_LAUNCH_WORDS);
+}
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* P1 lease reclaim: one measure-d3d12-lease-reclaim line per present when a word
+ * changed: {older leases retired before an ACQUIRE, ACQUIRE refusals, waits for
+ * the oldest, retries, switch state}; the words reset when read. */
+/* agx_win32_gpuva_batch.c (Mesa side): reads and resets the words; returns the switch
+ * state. Declared here, not via agx_win32_lease_reclaim.h: that header reads the switch
+ * with getenv, which this /sdl /WX translation unit rejects (C4996). */
+extern "C" int AgxWin32AsahiLeaseReclaimWords(const unsigned add[4], unsigned out[4]);
+static void owner_lease_reclaim_receipt() {
+  unsigned w[4] = {};
+  const int enabled = AgxWin32AsahiLeaseReclaimWords(nullptr, w);
+  if (!w[0] && !w[1] && !w[2] && !w[3]) return;
+  const UINT values[5] = {w[0], w[1], w[2], w[3], enabled ? 1u : 0u};
+  AdmissionUmdDiagnostic("measure-d3d12-lease-reclaim", S_OK, values, 5u);
+}
+#endif
+/* LVL-GPU (shader-ab-LVL-GPU-wiring-design.md, architect approval 2026-12-07): APPLE_AGX_D3D12_LEVEL_GPU exactly "1" lets a
+ * whole level that level_upload admits be tiled by one generated compute dispatch (agx_win32_level_tile.cl) straight from the
+ * application's UPLOAD-heap buffer, when that buffer is the RC25 canonical CPU map (AdmissionUmdGpuvaCanonicalMapped); any
+ * refusal falls through to the rc103 / rc113 CPU path unchanged. Read once. 3084 (architect 2026-12-17, 3072 warm series
+ * STALL2P KEEP): default ON; exactly "0" is the kill switch (rc103 / rc113 CPU path byte for byte). */
+static bool level_gpu_enabled() {
+  static volatile LONG state; /* 0 unread, 1 on, 2 off */
+  LONG value = state;
+  if (!value) {
+    char flag[2] = {};
+    const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_LEVEL_GPU", flag, sizeof(flag));
+    value = length == 1 && flag[0] == '0' ? 2 : 1;
+    InterlockedExchange(&state, value);
+  }
+  return value == 1;
+}
+#define AGX_D3D12_LEVEL_PATH_GPU 0u     /* levels tiled by the GPU dispatch */
+#define AGX_D3D12_LEVEL_PATH_GPU_KIB 1u /* their level KiB */
+#define AGX_D3D12_LEVEL_PATH_REFUSED 2u /* switch on, GPU path refused (CPU path followed) */
+/* LVL-GPU: one measure-d3d12-level-path line per present when a level was uploaded since the previous one: {gpu levels,
+ * cpu-ring levels (new LevelUploads - gpu levels), gpu KiB, gpu refusals, switch state}; counters reset after the line.
+ * With the switch off: gpu 0, refusals 0, state 0, so off-runs prove the old path from the same receipt. Staging blits keep
+ * their own measure-d3d12-staged-upload receipt (staged_upload is unchanged). */
+static void owner_level_path_receipt(AGX_D3D12_OWNER *owner) {
+  const UINT uploads = owner->LevelUploads - owner->LevelUploadsSeen;
+  const UINT *p = owner->LevelPath;
+  if (!uploads && !p[AGX_D3D12_LEVEL_PATH_REFUSED]) return;
+  const UINT gpu = p[AGX_D3D12_LEVEL_PATH_GPU];
+  const UINT values[5] = {gpu, uploads >= gpu ? uploads - gpu : 0u, p[AGX_D3D12_LEVEL_PATH_GPU_KIB],
+                          p[AGX_D3D12_LEVEL_PATH_REFUSED], level_gpu_enabled() ? 1u : 0u};
+  AdmissionUmdDiagnostic("measure-d3d12-level-path", S_OK, values, 5u);
+  owner->LevelUploadsSeen = owner->LevelUploads;
+  memset(owner->LevelPath, 0, sizeof(owner->LevelPath));
+}
 extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
   OwnerLock lock(owner);
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
@@ -3737,6 +3930,11 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
 #endif
   InterlockedIncrement(&owner_presents);
   owner_fold_receipt(owner);
+  owner_one_launch_receipt(owner, false);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  owner_lease_reclaim_receipt();
+#endif
+  owner_level_path_receipt(owner);
   HRESULT hr = AgxWin32AsahiContextFlushForPresent(owner->Context) ? S_OK : owner_failure(owner, E_FAIL);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (SUCCEEDED(hr) && record->RenderBuffer.Transport.Token &&
@@ -4305,6 +4503,8 @@ static bool level_stage_read_enabled() {
   return value == 1;
 }
 
+/* staging blits (level_upload declined) keep their own measure-d3d12-staged-upload receipt */
+
 static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
                             struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox) {
   struct pipe_context *pipe = owner->Context;
@@ -4315,6 +4515,27 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
   const unsigned long long bytes = AgxWin32AsahiLevelUploadBytes(texture, copy->Level, copy->Layer,
                                                                  static_cast<unsigned>(tbox.width),
                                                                  static_cast<unsigned>(tbox.height));
+  /* LVL-GPU begin: the GPU tiling dispatch from the canonical-mapped upload buffer, before any ring / scratch / map work */
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (bytes && level_gpu_enabled()) {
+    AGX_WIN32_RELOC_ALLOCATION identity = {};
+    if (AgxWin32AsahiResourceIdentity(buffer, &identity) && identity.Token &&
+        AdmissionUmdGpuvaCanonicalMapped(&owner->Runtime, identity.Token) &&
+        AgxWin32AsahiTileToLevel(pipe, texture, copy->Level, copy->Layer, buffer,
+                                 static_cast<unsigned long long>(bbox.x), copy->Pitch)) {
+      ++owner->PendingCopies;
+      ++owner->LevelUploads;
+      ++owner->LevelPath[AGX_D3D12_LEVEL_PATH_GPU];
+      owner->LevelPath[AGX_D3D12_LEVEL_PATH_GPU_KIB] += static_cast<UINT>(bytes >> 10);
+      /* the rc103 receipt; ring offset ~0u marks the GPU path */
+      receipt("measure-d3d12-level-upload", S_OK, static_cast<UINT>(tbox.width) | (static_cast<UINT>(tbox.height) << 16),
+              copy->Level | (copy->Layer << 16), static_cast<UINT>(bytes >> 10), ~0u, owner->LevelRingDrains);
+      return S_OK;
+    }
+    ++owner->LevelPath[AGX_D3D12_LEVEL_PATH_REFUSED];
+  }
+#endif
+  /* LVL-GPU end */
   unsigned long long offset = 0ull;
   const int place = bytes ? AgxD3d12LevelRingPlace(AGX_D3D12_LEVEL_RING_BYTES, owner->LevelRingUsed, bytes, &offset) : -1;
   if (place < 0) return S_FALSE;
@@ -4667,7 +4888,7 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
                            uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], uint32_t passthrough_registers = 0,
                            uint32_t passthrough_positions = 0, const struct dxbc_nir_xfb *xfb = NULL,
                            unsigned tir_samples = 0, struct nir_shader **tir_clone = NULL,
-                           const struct nir_shader *tir_wrap_ps = NULL) {
+                           const struct nir_shader *tir_wrap_ps = NULL, unsigned *memory_access = NULL) {
   struct dxbc_nir_error error = {};
   /* C37: a hull shader also takes its output signature's pass-through
    * registers (the D3D11 frontend's create_tessellation_shader); C39: the
@@ -4682,6 +4903,8 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
     dump_shader_input(tokens, stage, 1u);
     return NULL;
   }
+  /* OV6c (job-tracker ranges only): none / read / write of UAV-class memory */
+  if (memory_access) *memory_access = dxbc_nir_memory_access(nir);
   /* EXP1878G: name the slot-gathering refusal (2 SRV, 3 UAV dimensions) */
   const bool srv_ok = dxbc_nir_srv_dimensions(nir, dimensions);
   const bool uav_ok = srv_ok && dxbc_nir_uav_dimensions(nir, uav_dimensions);
@@ -4847,7 +5070,9 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
             (desc->Gs ? 1u : 0u) | (desc->Hs ? 2u : 0u) | (so ? 4u : 0u) | (desc->ConservativeRaster ? 8u : 0u), 0u);
   struct nir_shader *vs_io = NULL, *ds_io = NULL, *fs_io = NULL;
   graphics->Vs = create_shader(pipe, desc->Vs, MESA_SHADER_VERTEX, &graphics->VsBindings, graphics->VsSrvDimensions,
-                               graphics->VsUavDimensions, 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL);
+                               graphics->VsUavDimensions, 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL,
+                               NULL, &graphics->VsMemoryAccess);
+  if (!graphics->Vs) graphics->VsMemoryAccess = DXBC_NIR_MEMORY_WRITE;
   graphics->Hs = desc->Hs ? create_shader(pipe, desc->Hs, MESA_SHADER_TESS_CTRL, &graphics->HsBindings, graphics->HsSrvDimensions,
                                           graphics->HsUavDimensions, desc->HsPassthroughRegisters, desc->HsPassthroughPositions) : NULL;
   graphics->Ds = desc->Ds ? create_shader(pipe, desc->Ds, MESA_SHADER_TESS_EVAL, &graphics->DsBindings, graphics->DsSrvDimensions,
@@ -6396,6 +6621,16 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
   UINT cdm_barriers[4];
   AgxWin32AsahiContextCdmBarriers(owner->Context, cdm_barriers);
   AdmissionUmdDiagnostic("measure-d3d12-cdm-barriers", S_OK, cdm_barriers, 4u);
+  owner_access_set_receipt(); /* ACCESS-SET receipt (GPU-COLD-3 §4), only with APPLE_AGX_D3D12_ACCESS_SET=1 */
+  /* BAR1: per compute job {launches << 16 | app dispatches, omitted
+   * barriers}, only with APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1 */
+  UINT cdm_jobs[13];
+  if (const unsigned jobs = AgxWin32AsahiContextCdmJobs(owner->Context, cdm_jobs))
+    AdmissionUmdDiagnostic("measure-d3d12-cdm-jobs", S_OK, cdm_jobs, 1u + 2u * (jobs < 6u ? jobs : 6u));
+  /* LAUNCH-KINDS: per compute job its driver launches by kind (same switch) */
+  UINT cdm_kinds[25];
+  if (const unsigned kjobs = AgxWin32AsahiContextCdmKinds(owner->Context, cdm_kinds))
+    AdmissionUmdDiagnostic("measure-d3d12-cdm-kinds", S_OK, cdm_kinds, 1u + 6u * (kjobs < 4u ? kjobs : 4u));
   memset(owner->DispatchTicks, 0, sizeof(owner->DispatchTicks));
   owner->TimedDispatches = 0;
   const UINT fences[] = {static_cast<UINT>(fence - owner->ReportedFence), static_cast<UINT>(fence)};

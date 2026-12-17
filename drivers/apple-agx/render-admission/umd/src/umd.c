@@ -15,6 +15,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #pragma warning(pop)
 
 #include "direct_flip_contract.h"
+#include "umd_cxx_throw_info.h"
 #include "umd_internal.h"
 
 #if defined(APPLE_AGX_UMD_NATIVE_FRONTEND)
@@ -121,6 +122,9 @@ static ADMISSION_UMD_RESOURCE *AdmissionUmdResourceFromDxgi(
 
 /* BP-1: umd_primary_backbuffer.h names A8R8G8B8 storage without d3dukmdt.h. */
 C_ASSERT(ADMISSION_UMD_STORAGE_A8R8G8B8 == (UINT)D3DDDIFMT_A8R8G8B8);
+/* PL-1c: superseded primaries are chained through their first field
+ * (umd_primary_retention.h ADMISSION_UMD_RETENTION_LINK). */
+C_ASSERT(FIELD_OFFSET(ADMISSION_UMD_RETIREMENT, Next) == 0);
 
 /* The storage AdmissionUmdDescribePrimary gives each shared DXGI format. */
 static BOOLEAN AdmissionUmdSharedFormatStorage(UINT DxgiFormat,
@@ -314,17 +318,7 @@ static HRESULT AdmissionUmdSubmitClear(
  * into a module, as module-name prefix and offset, flush, and continue the
  * search (the process fails exactly as before). */
 static PVOID AdmissionUmdNullCallHandler;
-/* EXP2360 receipt-only (architect 2026-11-12): which UMD device, runtime
- * device and kernel context a DWM row belongs to (the kernel D3DKMT device
- * handle is the runtime's and not visible here). {device pointer low/high,
- * hRTDevice low, KernelContext low}. */
-static void AdmissionUmdDeviceIds(const ADMISSION_UMD_DEVICE *Device,
-                                  UINT *Ids) {
-  Ids[0] = (UINT)(ULONG_PTR)Device;
-  Ids[1] = (UINT)(((ULONG_PTR)Device >> 16) >> 16);
-  Ids[2] = Device != NULL ? (UINT)(ULONG_PTR)Device->RuntimeDevice.handle : 0u;
-  Ids[3] = Device != NULL ? (UINT)(ULONG_PTR)Device->KernelContext : 0u;
-}
+/* AdmissionUmdDeviceIds: umd_internal.h (PL-1b). */
 
 
 static void AdmissionUmdModuleOffset(ULONG_PTR Address, UINT *Name,
@@ -463,9 +457,11 @@ static void AdmissionUmdCxxSiteFlush(void) {
 
 /* Up to 47 characters of a FailureInfo string (narrow, or wide narrowed to
  * its low byte) as one row {tid, which, 12 words}: 1 pszFile, 2 pszFunction,
- * 3 pszCode, 4 pszMessage. Caller is inside __try. */
-static void AdmissionUmdCxxString(UINT Tid, UINT Which, const void *Text,
-                                  BOOL Wide) {
+ * 3 pszCode, 4 pszMessage. Caller is inside __try; never inlined, so a
+ * fault on a bad string is raised in a callee, which clang-cl's __try covers. */
+static __declspec(noinline) void AdmissionUmdCxxString(UINT Tid, UINT Which,
+                                                       const void *Text,
+                                                       BOOL Wide) {
   UINT values[14] = {0};
   values[0] = Tid;
   values[1] = Which;
@@ -484,6 +480,54 @@ static BOOLEAN AdmissionUmdThrowMachinery(const UINT *Name) {
          lower == 0x74726375u /* ucrt */ || lower == 0x6c64746eu /* ntdl */;
 }
 
+/* Every load from the thrown object and the throw information happens here,
+ * in a function that is never inlined and is only called inside the
+ * caller's __try. clang-cl (the x86 and x64 UMD builds) without async
+ * exceptions only covers faults raised by callees of a __try body, not a
+ * faulting load in the same function (PORTAL2-DIAG-2026-12-16). A rethrow
+ * (throw information NULL), a short record, or on 64-bit a missing image
+ * base records no type name and no object words. */
+static __declspec(noinline) void AdmissionUmdCxxThrowWalk(
+    const EXCEPTION_RECORD *Record, UINT *Thrown, UINT *More,
+    const void **Strings) {
+  uintptr_t info, base;
+  const char *name;
+  const BYTE *object;
+#if defined(_WIN64)
+  const int imageRelative = 1;
+  const uint32_t nameOffset = ADMISSION_UMD_CXX_NAME_OFFSET_64;
+#else
+  const int imageRelative = 0;
+  const uint32_t nameOffset = ADMISSION_UMD_CXX_NAME_OFFSET_32;
+#endif
+  if (!AdmissionUmdCxxThrowWalkable(
+          Record->ExceptionCode, Record->NumberParameters,
+          Record->ExceptionInformation[0], Record->ExceptionInformation[2],
+          Record->ExceptionInformation[3], imageRelative, &info, &base))
+    return;
+  name = AdmissionUmdCxxThrowTypeName(info, base, nameOffset);
+  for (UINT i = 0u; name != NULL && i < 8u && name[i] != 0; ++i)
+    Thrown[1u + i / 4u] |= (UINT)(BYTE)name[i] << (8u * (i % 4u));
+  object = (const BYTE *)Record->ExceptionInformation[1];
+  for (UINT i = 0u; object != NULL && i < 8u; ++i)
+    Thrown[3u + i] = ((const UINT *)object)[i];
+  for (UINT i = 0u; object != NULL && i < 16u; ++i)
+    More[i] = ((const UINT *)object)[8u + i];
+#if defined(_WIN64)
+  /* wil::ResultException FailureInfo (64-bit): pszMessage at object +48,
+   * pszCode +64, pszFunction +72, pszFile +80 (EXP2359 decode: threadId
+   * at word 14 matched every row). */
+  if (object != NULL && Thrown[1] == 0x75736552u /* "Resu" */) {
+    Strings[0] = *(const void *const *)(object + 80);
+    Strings[1] = *(const void *const *)(object + 72);
+    Strings[2] = *(const void *const *)(object + 64);
+    Strings[3] = *(const void *const *)(object + 48);
+  }
+#else
+  UNREFERENCED_PARAMETER(Strings);
+#endif
+}
+
 static void AdmissionUmdCxxThrowReceipt(EXCEPTION_POINTERS *Info) {
   const EXCEPTION_RECORD *record = Info->ExceptionRecord;
   const ULONG_PTR *stack;
@@ -497,37 +541,7 @@ static void AdmissionUmdCxxThrowReceipt(EXCEPTION_POINTERS *Info) {
   BOOL keep;
   thrown[0] = frames[0] = GetCurrentThreadId();
   __try {
-    const BYTE *object = (const BYTE *)record->ExceptionInformation[1];
-    const BYTE *info = (const BYTE *)record->ExceptionInformation[2];
-#if defined(_WIN64)
-    const BYTE *base = record->NumberParameters >= 4
-        ? (const BYTE *)record->ExceptionInformation[3] : NULL;
-    const BYTE *types = base + *(const int *)(info + 12);
-    const BYTE *type = base + *(const int *)(types + 4);
-    const char *name = (const char *)(base + *(const int *)(type + 4) + 16);
-#else
-    const BYTE *types = *(const BYTE *const *)(info + 12);
-    const BYTE *type = *(const BYTE *const *)(types + 4);
-    const char *name = *(const char *const *)(type + 4) + 8;
-#endif
-    if (name[0] == '.' && name[1] == '?' && name[2] == 'A') name += 4;
-    for (UINT i = 0u; i < 8u && name[i] != 0; ++i)
-      thrown[1u + i / 4u] |= (UINT)(BYTE)name[i] << (8u * (i % 4u));
-    for (UINT i = 0u; object != NULL && i < 8u; ++i)
-      thrown[3u + i] = ((const UINT *)object)[i];
-    for (UINT i = 0u; object != NULL && i < 16u; ++i)
-      more[i] = ((const UINT *)object)[8u + i];
-#if defined(_WIN64)
-    /* wil::ResultException FailureInfo (64-bit): pszMessage at object +48,
-     * pszCode +64, pszFunction +72, pszFile +80 (EXP2359 decode: threadId
-     * at word 14 matched every row). */
-    if (object != NULL && thrown[1] == 0x75736552u /* "Resu" */) {
-      strings[0] = *(const void *const *)(object + 80);
-      strings[1] = *(const void *const *)(object + 72);
-      strings[2] = *(const void *const *)(object + 64);
-      strings[3] = *(const void *const *)(object + 48);
-    }
-#endif
+    AdmissionUmdCxxThrowWalk(record, thrown, more, strings);
   } __except (EXCEPTION_EXECUTE_HANDLER) {
   }
 #if defined(_M_ARM64)
@@ -1185,8 +1199,8 @@ HRESULT AdmissionUmdReleaseRuntimeResource(
   if (AdmissionUmdRetentionDestroy(&device->PrimaryRetention, retirement,
                                    (unsigned int)retirement->KernelAllocation,
                                    retirement->DeviceAssociated)) {
-    UINT values[3] = {(UINT)retirement->KernelAllocation, 1u, 0u};
-    AdmissionUmdDiagnostic("measure-primary-retention", S_OK, values, 3u);
+    AdmissionUmdRetentionReceipt(device, (UINT)retirement->KernelAllocation,
+                                 1u, S_OK);
     return S_OK;
   }
   result = AdmissionUmdRetirementDeallocate(&device->Retirement, retirement);
@@ -1233,8 +1247,8 @@ VOID APIENTRY AdmissionUmdDestroyResource(
   if (AdmissionUmdRetentionDestroy(&device->PrimaryRetention, retirement,
                                    (unsigned int)retirement->KernelAllocation,
                                    retirement->DeviceAssociated)) {
-    UINT values[3] = {(UINT)retirement->KernelAllocation, 1u, 0u};
-    AdmissionUmdDiagnostic("measure-primary-retention", S_OK, values, 3u);
+    AdmissionUmdRetentionReceipt(device, (UINT)retirement->KernelAllocation,
+                                 1u, S_OK);
     return;
   }
   if (AdmissionUmdRetirementNeedsRuntimeResource(retirement)) {
@@ -1489,30 +1503,34 @@ HRESULT APIENTRY AdmissionUmdSetDisplayMode(
      * HRESULT, PrivateDriverFormatAttribute out}. "measure-": DWM's session
      * trace is refusals-only. */
     HRESULT result;
+    /* PL-1b receipt-only: the hDevice actually passed to the callback. */
+    HANDLE kernelDevice = device->RuntimeDevice.handle;
     AdmissionUmdCxxSiteFlush();
-    result = device->KernelCallbacks->pfnSetDisplayModeCb(
-        device->RuntimeDevice.handle, &setMode);
-    UINT values[7] = {(UINT)setMode.hPrimaryAllocation, (UINT)result,
+    result = device->KernelCallbacks->pfnSetDisplayModeCb(kernelDevice,
+                                                          &setMode);
+    /* {allocation, HRESULT, PrivateDriverFormatAttribute out,
+     * AdmissionUmdDeviceIds[4] (EXP2360), callback hDevice low/high}. */
+    UINT values[9] = {(UINT)setMode.hPrimaryAllocation, (UINT)result,
         setMode.PrivateDriverFormatAttribute};
     AdmissionUmdDeviceIds(device, &values[3]); /* EXP2360 */
-    AdmissionUmdDiagnostic("measure-dxgi-set-display-mode", result, values, 7u);
+    values[7] = (UINT)(ULONG_PTR)kernelDevice;
+    values[8] = (UINT)((((ULONG_PTR)kernelDevice) >> 16) >> 16);
+    AdmissionUmdDiagnostic("measure-dxgi-set-display-mode", result, values,
+                           ARRAYSIZE(values));
     {
-      /* PL-1: after the callback returned; a retained primary that is no
-       * longer the displayed one is released now (HandleList). */
-      ADMISSION_UMD_RETIREMENT *released = (ADMISSION_UMD_RETIREMENT *)
-          AdmissionUmdRetentionSetDisplayMode(
-              &device->PrimaryRetention,
-              (unsigned int)setMode.hPrimaryAllocation, SUCCEEDED(result));
-      if (released != NULL) {
-        HRESULT freed = AdmissionUmdRetirementDeallocate(&device->Retirement,
-                                                        released);
-        UINT r[3] = {(UINT)released->KernelAllocation, 2u, (UINT)freed};
-        AdmissionUmdDiagnostic("measure-primary-retention", freed, r, 3u);
-        if (FAILED(freed))
-          AdmissionUmdRetirementQueue(&device->Retirement, released);
-        else
-          AdmissionUmdRetirementFree(released);
-      }
+      /* PL-1b/PL-1c: after the callback returned, a retained primary of
+       * another allocation is superseded (kept, no deallocation: EXP2402
+       * released it here, EXP2403 released the oldest superseded one past a
+       * bound, and every live release was followed by a hide of the source).
+       * Nothing is released before device destroy (path 4). */
+      void *retainedBefore = device->PrimaryRetention.Retained;
+      UINT retainedAllocation =
+          (UINT)device->PrimaryRetention.RetainedAllocation;
+      (void)AdmissionUmdRetentionSetDisplayMode(
+          &device->PrimaryRetention,
+          (unsigned int)setMode.hPrimaryAllocation, SUCCEEDED(result));
+      if (retainedBefore != NULL && device->PrimaryRetention.Retained == NULL)
+        AdmissionUmdRetentionReceipt(device, retainedAllocation, 3u, S_OK);
     }
     return result;
   }

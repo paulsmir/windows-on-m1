@@ -1660,6 +1660,20 @@ int AdmissionUmdGpuvaNativeStagingSlot(ADMISSION_UMD_DEVICE *device, uint64_t to
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   return native;
 }
+/* LVL-GPU: whether the slot is the RC25 canonical CPU map (umd_win32_screen.c MapBuffer: residency restored, every page proven
+ * in the pool, the lock held while the pointer lives). Only such a source may be read by a GPU copy recorded at replay; each
+ * submission then re-proves native residency of the BOs it references. Anything else (unmapped, private staging, borrowed,
+ * native staging, no canonical VA) keeps the CPU path. */
+int AdmissionUmdGpuvaCanonicalMapped(ADMISSION_UMD_DEVICE *device, uint64_t token) {
+  if (!device || !token) return 0;
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  const ADMISSION_UMD_SCREEN_BUFFER *slot = find_slot(device, token);
+  const int canonical = device->DirectCpuPool && slot && slot->Active && slot->Mapped && slot->SystemDirect &&
+      !slot->PrivateStaging && !slot->Borrowed && !slot->NativeStagingAddress && slot->CanonicalGpuVa &&
+      !device->DrawTerminal && !device->ScreenClosing;
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  return canonical;
+}
 
 /* RC64: attributes every copy escape of one slot transfer to its size. */
 struct copy_escape_scope {

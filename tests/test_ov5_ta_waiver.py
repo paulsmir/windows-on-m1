@@ -558,7 +558,7 @@ class KmdWiring(unittest.TestCase):
         self.assertIn('2ULL * (ULONGLONG)frequency.QuadPart', alone)
         self.assertIn('ov5w.Placed = runtime->Provider.QueueProvider.TaLeadWaivedPlaced;', alone)
         self.assertNotIn('ZwFlushKey', export)
-        self.assertIn('!runtime->Ov5Waiver && !runtime->Ov5DrillEnabled) ||', export)
+        self.assertIn('!runtime->Ov5Waiver && !runtime->Ov5DrillEnabled &&\n       (runtime->GpuPerfOff || runtime->GpuPerf.Samples == 0u)) ||', export)
 
     def test_deferral_precedes_the_pending_head_claim(self):
         """EXP2292: returning after AdmissionG4PendingKickLocked lost the head and hung the next job."""

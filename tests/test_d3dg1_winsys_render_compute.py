@@ -29,16 +29,16 @@ class D3dG1WinsysRenderCompute(unittest.TestCase):
                  "gpuva_color_format_supported", "gpuva_color_formats_supported", "gpuva_color_class", "compute_only",
                  "render_compute", "AgxWin32AsahiBatchComputeEnter",
                  "AgxWin32AsahiBatchComputeLeave", "AgxWin32AsahiBatchComputeFinalize",
-                 "add_bo", "add_written", "append_native", "append_attachments", "prepare_process_buffers",
+                 "add_bo", "add_written", "append_native", "append_attachments", "prepare_process_buffers", "AgxWin32AsahiLeaseReclaimWords", "lease_older_count", "lease_older_fence", "lease_complete", "release_lease", "lease_release", "lease_acquire", "lease_reclaim_prepare",
                  "pool_extent", "publish_shadows", "strip_timestamps",
                  "ticks_to_ns", "write_timestamps", "AgxWin32AsahiBatchFinish",
-                 "release_lease", "AgxWin32AsahiBatchPoll", "AgxWin32AsahiBatchTimestamps",
+                 "AgxWin32AsahiBatchPoll", "AgxWin32AsahiBatchTimestamps",
                  "AgxWin32AsahiBatchAbort",
                  "AgxWin32AsahiBatchRelease")
         with tempfile.TemporaryDirectory(prefix="d3dg1-winsys-") as directory:
             tmp = Path(directory)
             (tmp / "d3dg1_winsys_functions.inc").write_text(
-                "void (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);\n"
+                "#include \"agx_win32_lease_reclaim.h\"\nvoid (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);\n"
                 "#define AGX_WIN32_ASAHI_FAIL(b, f) ((b)->Failed = 1)\n" +
                 "\n".join(body(source, name) for name in names))
             binary = tmp / "replay"

@@ -34,6 +34,54 @@ agx_compiler.h: agx_context gains the target and the reordered-block count
 APPLE_AGX_LATENCY_SCHED=0 restores the pinned compiler; =N (1..64) makes N
 the first target (default 16). Read once per process.
 
+I1: APPLE_AGX_SHARED_FORWARD=1 forwards a lane-0 section's workgroup-memory
+store to a later load of the same bytes when no barrier and no other
+invocation's write can intervene (agx_win32_shared_forward). Default off
+pending hardware timing.
+
+L1: APPLE_AGX_SHARED_LOAD_CSE=1 lets a compute load_shared take the value of
+an earlier load_shared of the same bytes when the earlier dominates it and no
+barrier and no workgroup-memory write that may overlap can intervene
+(agx_win32_shared_load_cse). Default off pending hardware timing. r2: "1" adds a
+keep rule (the L1 result is used only if it holds the thread count and adds no
+raw wait against the same kernel compiled without L1, SPEC1 nested inside), "2"
+keeps any L1 result (measurement only); APPLE_AGX_SHARED_LOAD_CSE_TAGS limits L1
+to the named kernels (agx_win32_l1_begin tags each compute compile).
+
+C-WAR: APPLE_AGX_RA_ASYNC_SRC=1 keeps a register that an asynchronous instruction
+(one with a scoreboard slot) reads for the last time out of the allocator's
+default pick until the first read of that instruction's result, a barrier or
+the block end, choosing another free range inside the registers already in
+use (no footprint growth; else the unchanged first fit). APPLE_AGX_RA_ASYNC_SRC_TAGS
+limits it to the named kernels (the L1 tag). Default off pending hardware timing
+(K48-MT-COMPILER-DESIGN.md: H-WAR).
+
+C-ORDER: APPLE_AGX_SCHED_ORDER=1 (exactly "1"; APPLE_AGX_SCHED_ORDER_TAGS limits
+it to the named kernels, the L1 tag) compiles a compute function once more
+with a second-pass choice that removes serial memory rounds: when the pinned
+choice is a long-latency node and a consumer of another, not yet placed
+long-latency node of the block is ready, the consumer is placed first
+(bottom-up), so independent loads are issued before the wait instead of after
+it; that variant also splits the memory chains (MC1), so a device load can
+pass a threadgroup store. Kept only if it changed the code, holds the thread
+count, adds no register, spill, fill or scratch, at most 1/32 more instructions
+and no raw wait; receipt measure-d3d12-order-keep. Default off pending hardware timing
+(K48-MT-COMPILER-DESIGN.md section L).
+
+C-ROW (promoted after EXP3084 KIT-CROW: on for every compute function;
+APPLE_AGX_SCHED_ROW=0, exactly "0", is the production kill switch; no tag list)
+adds a second-pass choice to the same extra compile (alone or with C-ORDER): on
+the second pass's order, the short pure ALU fill (at most AGX_WIN32_ROW_GAP
+instructions) between consecutive independent long-latency nodes moves above
+the first of them, so an independent load group is issued back to back with
+its address arithmetic above it (SM's segment-M form, EXP3079 / EXP3082)
+instead of iadd / load interleaved; the loads stay where RC96 placed them.
+Same receipt as C-ORDER; C-ROW alone is kept only with no instruction growth
+(C-ORDER's 1/32 allowance does not apply). The ladder variants count, without
+applying it, the blocks the row pass would rewrite (AGX_WIN32_SCHED_ROW_PROBE);
+when the chosen variant has none, the C-ROW compile would be byte-identical and
+is skipped (receipt[0] = 2).
+
 K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
@@ -208,11 +256,88 @@ agx_win32_block_order(agx_block *block, agx_instr **order)
 /* Bottom-up choice: the pinned heuristic, except that a long-latency node
  * that became ready fewer than `target` placements ago is passed over while
  * another ready node keeps the live size (allocator widths) within budget. */
+/* Live size above I if I is placed now (bottom-up): its destinations die,
+ * its sources become live. */
+static signed
+agx_win32_size_above(struct sched_ctx *s, const agx_instr *I, const uint8_t *width, signed live_size)
+{
+   signed size = live_size;
+   agx_foreach_ssa_dest(I, d) {
+      if (u_sparse_bitset_test(&s->live, I->dest[d].value))
+         size -= width[I->dest[d].value];
+   }
+   agx_foreach_ssa_src(I, src) {
+      bool dupe = false;
+      for (unsigned i = 0; i < src; ++i)
+         dupe |= agx_is_equiv(I->src[i], I->src[src]);
+      if (!dupe && !u_sparse_bitset_test(&s->live, I->src[src].value))
+         size += width[I->src[src].value];
+   }
+   return size;
+}
+
+/* C-ORDER: a ready node that reads the result of a long-latency node of this
+ * block not placed yet (bottom-up: that load sits above it in program order,
+ * so agx_insert_waits puts a wait right before this node). */
+static bool
+agx_win32_reads_pending(const agx_instr *I, struct u_sparse_bitset *pending)
+{
+   agx_foreach_ssa_src(I, src) {
+      if (u_sparse_bitset_test(pending, I->src[src].value))
+         return true;
+   }
+   return false;
+}
+
+/* C-ORDER (bottom-up): when the pinned choice is a long-latency node L2 and a
+ * consumer C of another, still unplaced long-latency node L1 is ready, place C
+ * first, so that L2 lands above C in program order: L2 is issued before the
+ * wait C needs instead of after it (one serial memory round less). Among such
+ * consumers the smallest live size wins; the budget is RC96's. Every choice
+ * is a DAG head, so the order stays a topological order of the graph. */
+static struct sched_node *
+agx_win32_choose_order(struct sched_ctx *s, struct sched_node *fallback, const uint8_t *width,
+                       signed live_size, signed budget, struct u_sparse_bitset *pending, unsigned consumers_left)
+{
+   struct sched_node *best = NULL, *delay = NULL;
+   signed best_size = INT32_MAX, delay_size = INT32_MAX;
+   list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
+      agx_instr *I = n->instr;
+      if (I->op == AGX_OPCODE_SAMPLE_MASK || I->op == AGX_OPCODE_ZS_EMIT || agx_win32_long_latency(I))
+         continue;
+      const signed size = agx_win32_size_above(s, I, width, live_size);
+      if (size > budget)
+         continue;
+      if (agx_win32_reads_pending(I, pending)) {
+         if (size < best_size) {
+            best = n;
+            best_size = size;
+         }
+      } else if (size < delay_size) {
+         delay = n;
+         delay_size = size;
+      }
+   }
+   if (best)
+      return best;
+   /* v2: a consumer of another pending load is not ready yet (bottom-up its
+    * own successors are still unplaced): delay L2 with any other ready
+    * non-long-latency node within budget while such consumers remain, so L2
+    * still ends above them in program order */
+   return consumers_left && delay ? delay : fallback;
+}
+
 static struct sched_node *
 agx_win32_choose_latency(struct sched_ctx *s, unsigned placed, unsigned target, const uint8_t *width,
-                         signed live_size, signed budget)
+                         signed live_size, signed budget, struct u_sparse_bitset *pending,
+                         unsigned consumers_left)
 {
    struct sched_node *fallback = choose_instr(s);
+   if (pending && agx_win32_long_latency(fallback->instr)) {
+      struct sched_node *c = agx_win32_choose_order(s, fallback, width, live_size, budget, pending, consumers_left);
+      if (c != fallback)
+         return c;
+   }
    if (!agx_win32_long_latency(fallback->instr) || placed - fallback->windows_ready_at >= target)
       return fallback;
 
@@ -224,20 +349,7 @@ agx_win32_choose_latency(struct sched_ctx *s, unsigned placed, unsigned target, 
          continue;
       if (agx_win32_long_latency(I) && placed - n->windows_ready_at < target)
          continue;
-      /* live size above this instruction: its destinations die, its
-       * sources become live */
-      signed size = live_size;
-      agx_foreach_ssa_dest(I, d) {
-         if (u_sparse_bitset_test(&s->live, I->dest[d].value))
-            size -= width[I->dest[d].value];
-      }
-      agx_foreach_ssa_src(I, src) {
-         bool dupe = false;
-         for (unsigned i = 0; i < src; ++i)
-            dupe |= agx_is_equiv(I->src[i], I->src[src]);
-         if (!dupe && !u_sparse_bitset_test(&s->live, I->src[src].value))
-            size += width[I->src[src].value];
-      }
+      const signed size = agx_win32_size_above(s, I, width, live_size);
       if (size > budget)
          continue;
       if (size < best_size) {
@@ -263,6 +375,77 @@ struct agx_win32_budget {
    struct u_sparse_bitset scratch;
 };
 
+/* C-ROW (on the second pass's program order): a run of long-latency nodes
+ * L1 .. Lk in which consecutive nodes are separated by at most
+ * AGX_WIN32_ROW_GAP pure ALU instructions (schedule class NONE) that read no
+ * result of the run, and in which no node reads a result of an earlier one,
+ * is rewritten as those ALU instructions (in order) followed by L1 .. Lk back
+ * to back: the address arithmetic of an independent load group goes above
+ * its first load (SM's segment-M form, EXP3079 / EXP3082) instead of
+ * iadd / load interleaved. The long-latency nodes keep their order and stay
+ * where RC96 placed them relative to everything else; only the short ALU
+ * fill moves up, so every dependence of the block is kept. Register demand is
+ * checked with the rest of the order (agx_win32_block_demand). */
+#define AGX_WIN32_ROW_GAP 2u
+static bool
+agx_win32_row_movable(const agx_instr *I)
+{
+   return agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_NONE && I->op != AGX_OPCODE_SAMPLE_MASK &&
+          I->op != AGX_OPCODE_ZS_EMIT && !agx_win32_long_latency(I);
+}
+
+static bool
+agx_win32_reads_any(const agx_instr *I, agx_instr **loads, unsigned nl)
+{
+   agx_foreach_ssa_src(I, s) {
+      for (unsigned l = 0; l < nl; ++l) {
+         agx_foreach_ssa_dest(loads[l], d) {
+            if (loads[l]->dest[d].value == I->src[s].value)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static unsigned
+agx_win32_row_order(agx_instr **o, unsigned n, void *memctx)
+{
+   agx_instr **hoist = ralloc_array(memctx, agx_instr *, n);
+   agx_instr **loads = ralloc_array(memctx, agx_instr *, n);
+   unsigned rows = 0;
+   for (unsigned i = 0; i < n;) {
+      if (!agx_win32_long_latency(o[i])) {
+         i++;
+         continue;
+      }
+      unsigned nl = 0, nh = 0, end = i + 1, k = i + 1;
+      loads[nl++] = o[i];
+      for (;;) {
+         unsigned m = k;
+         while (m < n && m - k < AGX_WIN32_ROW_GAP && !agx_win32_long_latency(o[m]) && agx_win32_row_movable(o[m]) &&
+                !agx_win32_reads_any(o[m], loads, nl))
+            m++;
+         if (m >= n || !agx_win32_long_latency(o[m]) || agx_win32_reads_any(o[m], loads, nl))
+            break;
+         for (unsigned x = k; x < m; ++x)
+            hoist[nh++] = o[x];
+         loads[nl++] = o[m];
+         end = k = m + 1;
+      }
+      if (nl >= 2 && nh) {
+         unsigned w = i;
+         for (unsigned x = 0; x < nh; ++x)
+            o[w++] = hoist[x];
+         for (unsigned x = 0; x < nl; ++x)
+            o[w++] = loads[x];
+         rows++;
+      }
+      i = end;
+   }
+   return rows;
+}
+
 /* Schedule one block for latency; the order is kept only if the block's
  * allocator demand stays within the budget. Whether the result is kept at all is decided by
  * agx_compile.c after register allocation (agx_win32_compile_function). */
@@ -286,6 +469,27 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    agx_instr **order = ralloc_array(memctx, agx_instr *, nr_ins);
    signed live_size = agx_win32_live_size(&sctx.live, b->width);
    unsigned placed = 0;
+
+   /* C-ORDER: the results of this block's long-latency nodes not placed yet */
+   struct u_sparse_bitset pending_set, *pending = NULL;
+   unsigned consumers_left = 0; /* unplaced non-long-latency readers of a pending result */
+   if (ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER) {
+      u_sparse_bitset_init(&pending_set, ctx->alloc, memctx);
+      pending = &pending_set;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         if (agx_win32_long_latency(I)) {
+            agx_foreach_ssa_dest(I, d)
+               u_sparse_bitset_set(pending, I->dest[d].value);
+         }
+      }
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         consumers_left += !agx_win32_long_latency(I) && agx_win32_reads_pending(I, pending);
+      }
+   }
    while (!list_is_empty(&sctx.dag->heads)) {
       list_for_each_entry(struct sched_node, n, &sctx.dag->heads, dag.link) {
          if (!n->windows_ready) {
@@ -294,8 +498,15 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
          }
       }
       struct sched_node *node =
-         agx_win32_choose_latency(&sctx, placed, target, b->width, live_size, (signed)b->max_raw);
+         agx_win32_choose_latency(&sctx, placed, target, b->width, live_size, (signed)b->max_raw, pending,
+                                  consumers_left);
       dag_prune_head(sctx.dag, &node->dag);
+      if (pending && !agx_win32_long_latency(node->instr) && agx_win32_reads_pending(node->instr, pending))
+         consumers_left--;
+      if (pending) {
+         agx_foreach_ssa_dest(node->instr, d)
+            u_sparse_bitset_clear(pending, node->instr->dest[d].value);
+      }
       agx_liveness_ins_update(&sctx.live, node->instr);
       live_size = agx_win32_live_size(&sctx.live, b->width);
       if (placed == nr_ins)
@@ -304,6 +515,16 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    }
    if (placed != nr_ins)
       return;
+   if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW) {
+      agx_win32_row_order(order, nr_ins, memctx);
+   } else if (ctx->windows_latency_target & AGX_WIN32_SCHED_ROW_PROBE) {
+      /* the same pass on a copy: whether the C-ROW compile of this variant can
+       * differ from it at all (agx_win32_compile_function skips it when no
+       * block can) */
+      agx_instr **probe = ralloc_array(memctx, agx_instr *, nr_ins);
+      memcpy(probe, order, nr_ins * sizeof(*order));
+      ctx->windows_row_candidates += agx_win32_row_order(probe, nr_ins, memctx) != 0;
+   }
 
    agx_instr **current = ralloc_array(memctx, agx_instr *, nr_ins);
    agx_win32_block_order(block, current);
@@ -365,12 +586,162 @@ def once(text, old, new):
     return text.replace(old, new, 1)
 
 
+# MC1 (investigation/analysis/SPLIT-MEMORY-CHAINS.md): create_dag keeps ONE
+# chain for every load and store of any address space, so a device_load can
+# never move above an earlier local_store (threadgroup memory) although the two
+# cannot alias. GravityMark's traversal stores each loaded value to threadgroup
+# memory before issuing the next independent device load, so its lane-0 section
+# pays one exposed latency per load where Apple's compiler pays one per batch.
+# APPLE_AGX_SPLIT_MEM_CHAINS=1 keeps one chain per address space (device /
+# threadgroup-local / stack); barriers and every unclassified memory op still
+# join all chains. Default off pending a hardware D test. Read once per process.
+# APPLE_AGX_SPLIT_MEM_CHAINS_TAGS limits it to the named kernels (C-ORDER
+# attribution arm "MC1 alone"; unset = every kernel, as before).
+SPLIT_CHAINS_ANCHOR = """static struct dag *
+create_dag(agx_context *ctx, agx_block *block, void *memctx)
+{"""
+SPLIT_CHAINS = r"""/* MC1 (native-asahi-latency-schedule.py, APPLE_AGX_SPLIT_MEM_CHAINS=1) */
+#define AGX_WIN32_MEM_SPACES 3
+enum { AGX_WIN32_MEM_DEVICE = 0, AGX_WIN32_MEM_LOCAL = 1, AGX_WIN32_MEM_STACK = 2 };
+
+/* C-ORDER attribution arm: APPLE_AGX_SPLIT_MEM_CHAINS_TAGS (8-hex list, the L1
+ * kernel tag) limits MC1 to the named kernels, so a hardware kit can run "MC1
+ * alone" with the same TAGS as the C-ORDER arms; unset = every kernel (as
+ * before); set but unparsable, or an untagged compile under a list = none. */
+uint32_t agx_win32_cs_tag(int *tagged);
+
+static bool
+agx_win32_split_mem_chains(void)
+{
+   static int enabled = -1;
+   static unsigned count;
+   static uint32_t tags[16];
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_SPLIT_MEM_CHAINS");
+      enabled = env && env[0] == '1' && !env[1];
+      const char *t = getenv("APPLE_AGX_SPLIT_MEM_CHAINS_TAGS");
+      count = 0;
+      if (t && *t) {
+         const char *c = t;
+         while (*c && count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            tags[count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!count)
+            count = ~0u;
+      }
+   }
+   if (!enabled)
+      return false;
+   if (!count)
+      return true;
+   int tagged = 0;
+   const uint32_t tag = agx_win32_cs_tag(&tagged);
+   if (count == ~0u || !tagged)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      if (tags[i] == tag)
+         return true;
+   return false;
+}
+
+/* The address space of a load / store / atomic; -1 = unknown (joins every
+ * chain). Device memory (buffers and images, through the UAT), threadgroup
+ * memory (local_*) and the stack (stack_*, scratch) are disjoint storage. */
+static int
+agx_win32_mem_space(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_BLOCK_IMAGE_STORE:
+      return AGX_WIN32_MEM_DEVICE;
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_LOCAL_ATOMIC:
+      return AGX_WIN32_MEM_LOCAL;
+   case AGX_OPCODE_STACK_LOAD:
+   case AGX_OPCODE_STACK_STORE:
+   case AGX_OPCODE_STACK_ADJUST:
+      return AGX_WIN32_MEM_STACK;
+   default:
+      return -1;
+   }
+}
+
+"""
+SPLIT_DECL_ANCHOR = """   /* Last memory store, to serialize loads and stores against */
+   struct sched_node *memory_store = NULL;
+"""
+SPLIT_DECL = SPLIT_DECL_ANCHOR + """   /* MC1: one chain per address space when enabled */
+   /* C-ORDER: a C-ORDER variant always splits (its traversal rounds are
+    * device loads behind threadgroup stores of the previous load) */
+   const bool split = agx_win32_split_mem_chains() || (ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER);
+   struct sched_node *space_load[AGX_WIN32_MEM_SPACES] = {NULL};
+   struct sched_node *space_store[AGX_WIN32_MEM_SPACES] = {NULL};
+"""
+SPLIT_LOGIC_ANCHOR = """      if (dep == AGX_SCHEDULE_CLASS_STORE)
+         add_dep(node, memory_load);
+      else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+         serialize(node, &memory_load);
+
+      if (dep == AGX_SCHEDULE_CLASS_LOAD || dep == AGX_SCHEDULE_CLASS_STORE ||
+          dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+         serialize(node, &memory_store);
+"""
+SPLIT_LOGIC = """      if (!split) {
+         if (dep == AGX_SCHEDULE_CLASS_STORE)
+            add_dep(node, memory_load);
+         else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+            serialize(node, &memory_load);
+
+         if (dep == AGX_SCHEDULE_CLASS_LOAD || dep == AGX_SCHEDULE_CLASS_STORE ||
+             dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+            serialize(node, &memory_store);
+      } else if (dep == AGX_SCHEDULE_CLASS_LOAD || dep == AGX_SCHEDULE_CLASS_STORE ||
+                 dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier) {
+         /* MC1: the same rules per chain; a barrier or an unclassified memory
+          * op joins (and so orders against) every chain */
+         const int sp = barrier ? -1 : agx_win32_mem_space(I->op);
+         const unsigned lo = sp < 0 ? 0 : (unsigned)sp;
+         const unsigned hi = sp < 0 ? AGX_WIN32_MEM_SPACES : (unsigned)sp + 1;
+         for (unsigned s = lo; s < hi; ++s) {
+            if (dep == AGX_SCHEDULE_CLASS_STORE)
+               add_dep(node, space_load[s]);
+            else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+               serialize(node, &space_load[s]);
+            serialize(node, &space_store[s]);
+         }
+      }
+"""
+SPLIT_DISCARD_ANCHOR = """      if (discards)
+         add_dep(node, memory_store);
+"""
+SPLIT_DISCARD = """      if (discards) {
+         add_dep(node, memory_store);
+         for (unsigned s = 0; split && s < AGX_WIN32_MEM_SPACES; ++s)
+            add_dep(node, space_store[s]);
+      }
+"""
+
+
 def project_schedule(text):
     """agx_pressure_schedule.c source -> RC96 projection (the anchors must
     occur exactly once; projecting twice is an error)."""
     if 'agx_win32_latency_schedule' in text:
         raise RuntimeError('agx_pressure_schedule.c already projected')
     text = once(text, ANCHOR_NODE, NODE)
+    text = once(text, SPLIT_CHAINS_ANCHOR, SPLIT_CHAINS + SPLIT_CHAINS_ANCHOR)
+    text = once(text, SPLIT_DECL_ANCHOR, SPLIT_DECL)
+    text = once(text, SPLIT_LOGIC_ANCHOR, SPLIT_LOGIC)
+    text = once(text, SPLIT_DISCARD_ANCHOR, SPLIT_DISCARD)
     text = once(text, ANCHOR_CHOOSE, LATENCY + ANCHOR_CHOOSE)
     text = once(text, ANCHOR_MAIN, ANCHOR_MAIN.replace(
         '      pressure_schedule_block(ctx, block, &sctx);\n   }\n', MAIN_AFTER))
@@ -401,6 +772,35 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
    unsigned windows_diag_offset;  /* code start in the binary */
    unsigned windows_diag_cut;     /* applied cut offset; ~0u: none */
    unsigned windows_diag_code;  /* packed code bytes */
+
+   /* C-ROW skip (AGX_WIN32_SCHED_ROW_PROBE): blocks of this compile in which
+    * the row pass would rewrite the order (counted, never applied) */
+   unsigned windows_row_candidates;
+
+   /* LAYER-LICM loop bookkeeping (ported from VECLICM v2 62b97fa68 without
+    * its store hoist): the agx blocks before the loops being emitted
+    * (innermost last) */
+   agx_block *windows_loop_pre[8];
+   unsigned windows_loop_depth;
+
+   /* LAYER-LICM: the array-layer chains of the function (found once per
+    * compile from the NIR, the same in every variant). group = the first
+    * chain in NIR order with the same coordinate and the same head (the
+    * leading members whose other operands are constants: round, max with
+    * zero, convert). With AGX_WIN32_LAYER_HOIST the leader's head is built
+    * once at the end of the block that defines the coordinate and the
+    * followers' heads become copies of it; the tails (the clamp against a
+    * per-texture layer count and the 16-bit split) stay where they are. A
+    * chain that is alone on its coordinate moves there whole. */
+   struct {
+      const void *coord, *member[8], *extra[4];
+      uint64_t sig[8];
+      uint8_t members, extras, group, head, followers, extra_of[4];
+      bool relocate;
+   } windows_layer_chain[64];
+   unsigned windows_layer_chains;
+   bool windows_layer_scanned;
+   unsigned windows_layer_candidates;
 } agx_context;
 
 #define AGX_WIN32_LATENCY_DISTANCE 0xffu
@@ -410,7 +810,18 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
 /* RC123: reserve pending phi-web registers (agx_register_allocate.c) */
 #define AGX_WIN32_RA_WEB           0x400u
 /* O1: bound a compute function to one more resident workgroup */
-#define AGX_WIN32_RA_GROUPS        0x800u'''
+#define AGX_WIN32_RA_GROUPS        0x800u
+/* C-ORDER: issue independent loads before waits (agx_pressure_schedule.c) */
+#define AGX_WIN32_SCHED_ORDER      0x1000u
+/* C-ROW: issue an independent load group back to back (agx_pressure_schedule.c) */
+#define AGX_WIN32_SCHED_ROW        0x2000u
+/* C-ROW skip: count the blocks the row pass would rewrite, change nothing */
+#define AGX_WIN32_SCHED_ROW_PROBE  0x4000u
+/* 0x8000u: VECLICM's store hoist on its own line (rejected, EXP3099), not ported */
+/* LAYER-LICM: emit loop-invariant array-layer chains before their loop */
+#define AGX_WIN32_LAYER_HOIST      0x10000u
+/* LAYER-LICM, second form: every chain whole before its innermost loop */
+#define AGX_WIN32_LAYER_LOOP       0x20000u'''
 
 
 def project_compiler_h(text):
@@ -730,14 +1141,148 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {'''
-FUNCTION = DIAG_CUT + '''static unsigned
+ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_ORDER=1): the raw
+ * wait count of the function compiled last (every wait instruction after
+ * agx_insert_waits), and the kernel's keep receipt {considered, kept, raw
+ * waits off, raw waits C-ORDER, threads off, threads C-ORDER, instrs off,
+ * instrs C-ORDER}; reset by agx_win32_l1_begin, read by agx_win32_order_end.
+ * Both are declared with the L1 receipt (agx_win32_l1_begin precedes this). */
+int agx_win32_order_end(uint32_t out[8]);
+
+/* Exactly "1" enables; <name>_TAGS (8-hex list, the L1 kernel tag) limits it
+ * to the named kernels; a set but unparsable list or an untagged compile
+ * selects nothing. Read once per process (per switch). */
+struct agx_win32_tagged_switch {
+   const char *name, *tags_name;
+   int enabled; /* -1: not read yet */
+   unsigned count;
+   uint32_t tags[16];
+};
+
+static bool
+agx_win32_tagged_switch_selected(struct agx_win32_tagged_switch *sw)
+{
+   if (sw->enabled < 0) {
+      const char *env = getenv(sw->name);
+      sw->enabled = env && env[0] == '1' && !env[1];
+      const char *t = getenv(sw->tags_name);
+      sw->count = 0;
+      if (t && *t) {
+         const char *c = t;
+         while (*c && sw->count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            sw->tags[sw->count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!sw->count)
+            sw->count = ~0u;
+      }
+   }
+   if (!sw->enabled)
+      return false;
+   if (!sw->count)
+      return true;
+   int tagged = 0;
+   const uint32_t tag = agx_win32_cs_tag(&tagged);
+   if (sw->count == ~0u || !tagged)
+      return false;
+   for (unsigned i = 0; i < sw->count; ++i)
+      if (sw->tags[i] == tag)
+         return true;
+   return false;
+}
+
+static bool
+agx_win32_sched_order_selected(void)
+{
+   static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ORDER", "APPLE_AGX_SCHED_ORDER_TAGS", -1};
+   return agx_win32_tagged_switch_selected(&sw);
+}
+
+/* C-ROW, promoted (EXP3084 KIT-CROW KEEP): on for every compute function, kept by
+ * the runtime keep rule; APPLE_AGX_SCHED_ROW=0 (exactly "0", read once) is the
+ * production kill switch. No tag list. */
+static bool
+agx_win32_sched_row_selected(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_SCHED_ROW");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
+}
+
+/* 0: C-ORDER not considered for the kernel compiled since agx_win32_l1_begin */
+int
+agx_win32_order_end(uint32_t out[8])
+{
+   memcpy(out, agx_win32_order_receipt, sizeof(agx_win32_order_receipt));
+   const int considered = agx_win32_order_receipt[0] != 0;
+   memset(agx_win32_order_receipt, 0, sizeof(agx_win32_order_receipt));
+   return considered;
+}
+
+'''
+# LAYER-LICM (gap review 2026-12-04; default ON since EXP3137 KIT-COMBO3 KEEP,
+# APPLE_AGX_LAYER_LICM=0 exactly disables it; under the keep rule in agx_win32_compile_function). GravityMark's
+# lighting kernel and planet shader sample an array texture in their innermost
+# shadow loops; the texture lowering emits round-to-even, clamp at zero,
+# convert, clamp at the layer count and the 16-bit split beside every sample,
+# on a layer coordinate that does not change inside the loop (4.9 and 6.1
+# loop-invariant instructions per iteration; Apple's code has 1 to 2). With
+# AGX_WIN32_LAYER_HOIST the chain is emitted once at the end of the block
+# before the innermost loop. The clamp is moved, not dropped. NIR is not
+# changed, so a compile without the bit is the standing compile.
+LAYER_DECL = r'''/* LAYER-LICM: of the function compiled last, the ALU instructions of
+ * loop-invariant array-layer chains (counted in every compile) and the
+ * instructions inside loops after the whole back end */
+static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_layer_candidates;
+static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_loop_instrs;
+
+/* Default on since EXP3137 (KIT-COMBO3 KEEP); exactly "0" disables. Read once. */
+static bool
+agx_win32_layer_licm_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_LAYER_LICM");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
+}
+
+'''
+# Compile reuse, test build only (AGX_WIN32_COMPILE_TEST, never defined by the
+# driver build): every backend compile of one function is counted with its
+# target word; a target compiled twice for the same function is a duplicate.
+# The CALL site prints and resets the counts per function.
+COMPILE_TEST = r'''#ifdef AGX_WIN32_COMPILE_TEST
+static unsigned agx_win32_compile_count, agx_win32_compile_dups, agx_win32_compile_reuses;
+static unsigned agx_win32_compile_targets[64];
+static int agx_win32_compile_quiet;
+#endif
+'''
+FUNCTION = DIAG_CUT + ORDER_DECL + LAYER_DECL + COMPILE_TEST + '''static unsigned
 agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_key *key,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out,
                          unsigned windows_latency_target,
                          unsigned *windows_latency_blocks)
-{'''
+{
+#ifdef AGX_WIN32_COMPILE_TEST
+   if (!agx_win32_compile_quiet) {
+      for (unsigned i = 0; i < MIN2(agx_win32_compile_count, 64u); ++i)
+         agx_win32_compile_dups += agx_win32_compile_targets[i] == windows_latency_target;
+      if (agx_win32_compile_count < 64u)
+         agx_win32_compile_targets[agx_win32_compile_count] = windows_latency_target;
+      ++agx_win32_compile_count;
+   }
+#endif'''
 CTX_ANCHOR = '''   ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
 '''
 CTX = '''   ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
@@ -752,6 +1297,32 @@ RETURN_ANCHOR = '''   ralloc_free(ctx);
 '''
 RETURN = '''   if (windows_latency_blocks)
       *windows_latency_blocks = ctx->windows_latency_blocks;
+   /* C-ORDER keep rule: raw waits of this compile */
+   agx_win32_fn_waits = 0;
+   agx_foreach_instr_global(ctx, I)
+      agx_win32_fn_waits += I->op == AGX_OPCODE_WAIT;
+   agx_win32_fn_row_candidates = ctx->windows_row_candidates;
+   agx_win32_fn_layer_candidates = ctx->windows_layer_candidates;
+   /* LAYER-LICM keep rule: instructions inside loops, each counted once per
+    * loop that encloses it (a loop runs from its header block to the block
+    * that holds the back jump), so moving an instruction out of an inner
+    * loop into the enclosing loop's body lowers the count */
+   {
+      unsigned depth = 0, in_loops = 0;
+      agx_foreach_block(ctx, block) {
+         bool back = false;
+         unsigned n = 0;
+         depth += block->loop_header;
+         agx_foreach_instr_in_block(block, I) {
+            n++;
+            back |= I->op == AGX_OPCODE_JMP_EXEC_ANY;
+         }
+         in_loops += n * depth;
+         if (back && depth)
+            depth--;
+      }
+      agx_win32_fn_loop_instrs = in_loops;
+   }
    agx_win32_diag_cut_record(ctx, binary);
    ralloc_free(ctx);
    return offset;
@@ -844,9 +1415,152 @@ agx_win32_pack_keeps(const struct agx_shader_info *packed, const struct agx_shad
           v->instrs < c->instrs;
 }
 
+/* Compile reuse: the C-ROW pack comparison compiles the plain and the C-ROW
+ * variant packed; RC122 below compiles the chosen one of them packed again.
+ * Each packed result is kept here by its full target word and given back
+ * when RC122 asks for the same target (same nir, key, *out on entry and start
+ * offset within one agx_win32_compile_function call, so the same compile);
+ * any other target compiles fresh. LAYER-LICM's packed plain and layer
+ * compiles go through the same cache (at most C-ROW plain / row, O1, and two
+ * layer forms: 5 targets per function; a full cache overwrites its last slot,
+ * which can only cost a fresh compile, never a stale result). */
+#define AGX_WIN32_PACK_CACHE_SLOTS 6u
+struct agx_win32_pack_cache {
+   unsigned target, offset, bytes;
+   unsigned loop; /* agx_win32_fn_loop_instrs after this compile (LAYER-LICM reads it) */
+   void *code; /* NULL: empty */
+   struct agx_shader_info info;
+};
+
+static void
+agx_win32_pack_cache_save(struct agx_win32_pack_cache *c, unsigned target, unsigned offset,
+                          const struct util_dynarray *binary, unsigned start, const struct agx_shader_info *info)
+{
+   if (!c)
+      return; /* no cache (allocation failed) */
+   free(c->code);
+   c->bytes = binary->size - start;
+   c->code = malloc(c->bytes ? c->bytes : 1);
+   if (!c->code)
+      return;
+   memcpy(c->code, (const uint8_t *)binary->data + start, c->bytes);
+   c->target = target;
+   c->offset = offset;
+   c->info = *info;
+   c->loop = agx_win32_fn_loop_instrs; /* every save directly follows its compile */
+}
+
+static struct agx_win32_pack_cache *
+agx_win32_pack_cache_find(struct agx_win32_pack_cache *cache, unsigned target)
+{
+   if (!cache)
+      return NULL;
+   for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i) {
+      if (cache[i].code && cache[i].target == target)
+         return &cache[i];
+   }
+   return NULL;
+}
+
+/* the slot already holding this target, else the first empty one, else the last */
+static struct agx_win32_pack_cache *
+agx_win32_pack_cache_slot(struct agx_win32_pack_cache *cache, unsigned target)
+{
+   if (!cache)
+      return NULL;
+   struct agx_win32_pack_cache *hit = agx_win32_pack_cache_find(cache, target);
+   if (hit)
+      return hit;
+   for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i) {
+      if (!cache[i].code)
+         return &cache[i];
+   }
+   return &cache[AGX_WIN32_PACK_CACHE_SLOTS - 1u];
+}
+
+#ifdef AGX_WIN32_COMPILE_TEST
+/* Test build: the fresh compile of the cached target must equal the cache
+ * (offset, bytes, statistics and the layout fields); AGX_WIN32_REUSE_PLANT=1
+ * flips one cached byte first, so the check itself is proven to fail. */
+static void
+agx_win32_pack_cache_verify(struct agx_win32_pack_cache *c, nir_shader *nir, nir_function_impl *impl,
+                            struct agx_shader_key *key, struct util_dynarray *binary, struct agx_shader_info *out,
+                            const struct agx_shader_info *before, unsigned start)
+{
+   const char *plant = getenv("AGX_WIN32_REUSE_PLANT");
+   if (plant && plant[0] == '1' && c->bytes)
+      ((uint8_t *)c->code)[c->bytes / 2] ^= 0x01;
+   binary->size = start;
+   *out = *before;
+   ++agx_win32_compile_quiet;
+   const unsigned offset = agx_compile_function_nir(nir, impl, key, binary, out, c->target, NULL);
+   --agx_win32_compile_quiet;
+   const unsigned bytes = binary->size - start;
+   const struct agx_shader_info *i = &c->info;
+   if (offset != c->offset || bytes != c->bytes || memcmp((const uint8_t *)binary->data + start, c->code, bytes) ||
+       memcmp(&out->stats, &i->stats, sizeof(i->stats)) || out->scratch_size != i->scratch_size ||
+       out->preamble_scratch_size != i->preamble_scratch_size || out->nr_gprs != i->nr_gprs ||
+       out->nr_preamble_gprs != i->nr_preamble_gprs || out->binary_size != i->binary_size ||
+       out->main_size != i->main_size || out->main_offset != i->main_offset ||
+       out->preamble_offset != i->preamble_offset || out->has_preamble != i->has_preamble ||
+       agx_win32_fn_loop_instrs != c->loop) {
+      fprintf(stderr, "AGX_WIN32_REUSE_MISMATCH target %#x\\n", c->target);
+      abort();
+   }
+}
+
+/* Test build: LAYER-LICM's plain side taken from `chosen` must equal a fresh
+ * compile of chosen_target (statistics and loop count); AGX_WIN32_REUSE_PLANT=loop
+ * moves the kept count by one first, so the check itself is proven to fail. */
+static void
+agx_win32_chosen_verify(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
+                        struct util_dynarray *binary, struct agx_shader_info *out,
+                        const struct agx_shader_info *before, unsigned start, unsigned target,
+                        const struct agx_shader_info *chosen, unsigned loop)
+{
+   const char *plant = getenv("AGX_WIN32_REUSE_PLANT");
+   if (plant && !strcmp(plant, "loop"))
+      ++loop;
+   binary->size = start;
+   *out = *before;
+   ++agx_win32_compile_quiet;
+   agx_compile_function_nir(nir, impl, key, binary, out, target, NULL);
+   --agx_win32_compile_quiet;
+   if (memcmp(&out->stats, &chosen->stats, sizeof(chosen->stats)) || agx_win32_fn_loop_instrs != loop) {
+      fprintf(stderr, "AGX_WIN32_REUSE_MISMATCH chosen %#x\\n", target);
+      abort();
+   }
+   ++agx_win32_compile_reuses;
+}
+#endif
+
+static unsigned
+agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
+                                struct util_dynarray *binary, struct agx_shader_info *out,
+                                struct agx_win32_pack_cache *cache);
+
 static unsigned
 agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
                            struct util_dynarray *binary, struct agx_shader_info *out)
+{
+   /* on the heap: each slot holds a whole agx_shader_info, and six of them on
+    * the stack pushed this frame past the 16 KiB STACK_FRAMES gate on ARM64
+    * (32896 B, 3067 build 2026-12-08); NULL = no cache, every target compiles
+    * fresh (the same bytes, only slower) */
+   struct agx_win32_pack_cache *cache = calloc(AGX_WIN32_PACK_CACHE_SLOTS, sizeof(*cache));
+   const unsigned offset = agx_win32_compile_function_body(nir, impl, key, binary, out, cache);
+   if (cache) {
+      for (unsigned i = 0; i < AGX_WIN32_PACK_CACHE_SLOTS; ++i)
+         free(cache[i].code);
+      free(cache);
+   }
+   return offset;
+}
+
+static unsigned
+agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct agx_shader_key *key,
+                                struct util_dynarray *binary, struct agx_shader_info *out,
+                                struct agx_win32_pack_cache *cache)
 {
    const unsigned first = agx_win32_latency_first_target();
    if (!first || impl->function->is_preamble)
@@ -856,6 +1570,11 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
    const unsigned start = binary->size;
    unsigned offset = agx_compile_function_nir(nir, impl, key, binary, out, 0, NULL);
    struct agx_shader_info pinned = *out;
+   unsigned chosen_waits = agx_win32_fn_waits; /* C-ORDER: raw waits of the kept compile */
+   /* compile reuse: the kept compile's loop count, so LAYER-LICM's plain side needs no recompile */
+   unsigned chosen_loop = agx_win32_fn_loop_instrs;
+   /* LAYER-LICM: counted at emit time from the NIR, the same in every variant */
+   const unsigned layer_candidates = agx_win32_fn_layer_candidates;
    unsigned bytes = binary->size - start;
    void *code = malloc(bytes ? bytes : 1);
    if (!code)
@@ -884,6 +1603,8 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
             pinned = *out;
             offset = webbed;
             base_target = web;
+            chosen_waits = agx_win32_fn_waits;
+            chosen_loop = agx_win32_fn_loop_instrs;
          }
       }
    }
@@ -895,6 +1616,11 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
    unsigned chosen_target = base_target;
    struct agx_shader_info chosen = pinned;
    bool kept_variant = false;
+   /* C-ROW skip: the ladder variants count the blocks the row pass would
+    * rewrite (AGX_WIN32_SCHED_ROW_PROBE changes nothing else); ~0u = unknown */
+   const unsigned row_probe =
+      nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW_PROBE : 0u;
+   unsigned chosen_row_candidates = ~0u;
    for (unsigned i = 0; i < ARRAY_SIZE(ladder) && !kept_variant; ++i) {
       /* RC123: each step with phi-web reservation first; when that variant
        * is rejected (reservation can widen the footprint and cost
@@ -903,7 +1629,7 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
          binary->size = start;
          *out = before;
          unsigned blocks = 0;
-         const unsigned target = ladder[i] | (w ? 0u : web);
+         const unsigned target = ladder[i] | (w ? 0u : web) | row_probe;
          const unsigned variant = agx_compile_function_nir(nir, impl, key, binary, out, target, &blocks);
          if (!blocks)
             break; /* the pinned compile itself */
@@ -912,6 +1638,9 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
             kept_variant = true;
             chosen_target = target;
             chosen = *out;
+            chosen_waits = agx_win32_fn_waits;
+            chosen_loop = agx_win32_fn_loop_instrs;
+            chosen_row_candidates = row_probe ? agx_win32_fn_row_candidates : ~0u;
             offset = variant;
             bytes = binary->size - start;
             void *kept = realloc(code, bytes ? bytes : 1);
@@ -919,6 +1648,115 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
                break;
             code = kept;
             memcpy(code, (uint8_t *)binary->data + start, bytes);
+         }
+      }
+   }
+
+   /* C-ORDER (opt-in APPLE_AGX_SCHED_ORDER=1 + _TAGS, compute only): the
+    * chosen variant again with the C-ORDER choice in the second pass (and
+    * split memory chains); kept only when it changed the code, holds the
+    * thread count, adds no spill, fill or scratch, at most 1/32 more
+    * instructions (agx_win32_latency_keeps against the chosen result), no
+    * raw wait and no register (the architect's invariant: GPRs not up even
+    * inside the occupancy step). The chosen variant's distance, else the first distance
+    * bounded to the pinned demand. */
+   /* C-ROW (default on, APPLE_AGX_SCHED_ROW=0 kills it) rides the same extra compile, alone or with C-ORDER; one
+    * keep rule and one receipt for the variant */
+   const unsigned order_bits = (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected() ? AGX_WIN32_SCHED_ORDER : 0u) |
+                               (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW : 0u);
+   /* C-ROW alone on a ladder variant whose order no block's row pass would
+    * rewrite: the C-ROW compile is that variant byte for byte, so it is not
+    * compiled; the receipt is the one that compile would give (not kept,
+    * same waits / threads / instrs), marked skipped (receipt[0] = 2). */
+   const bool row_skip = order_bits == AGX_WIN32_SCHED_ROW && (chosen_target & AGX_WIN32_LATENCY_DISTANCE) &&
+                         chosen_row_candidates == 0;
+   if (row_skip) {
+      uint32_t *r = agx_win32_order_receipt;
+      r[0] = 2;
+      r[1] = 0;
+      r[2] = r[3] = chosen_waits;
+      r[4] = r[5] = chosen.stats.threads;
+      r[6] = r[7] = chosen.stats.instrs;
+   }
+   if (order_bits && !row_skip) {
+      const unsigned order_target =
+         ((chosen_target & AGX_WIN32_LATENCY_DISTANCE) ? chosen_target : (chosen_target | first | AGX_WIN32_LATENCY_TIGHT)) |
+         order_bits;
+      binary->size = start;
+      *out = before;
+      unsigned blocks = 0;
+      const unsigned ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
+      const unsigned order_waits = agx_win32_fn_waits;
+      const unsigned order_loop = agx_win32_fn_loop_instrs; /* before the pack comparison overwrites it */
+      const unsigned order_bytes = binary->size - start;
+      const bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
+      /* promoted C-ROW alone: no instruction growth at all (not the 1/32 of
+       * agx_win32_latency_keeps); C-ORDER keeps its opt-in rule */
+      bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
+                  out->stats.gprs <= chosen.stats.gprs &&
+                  (order_bits != AGX_WIN32_SCHED_ROW || out->stats.instrs <= chosen.stats.instrs);
+      /* promoted C-ROW alone: RC122 packs the kept variant below, so compare
+       * what each side becomes after it (2308298b: the plain variant packs
+       * 2329 -> 2327 instructions, the C-ROW one stays 2329). Kept only if
+       * the packed-or-not C-ROW result holds threads, adds no spill, fill or
+       * scratch and no instruction against the packed-or-not plain result. */
+      if (keep && order_bits == AGX_WIN32_SCHED_ROW && agx_win32_ra_pack_enabled()) {
+         const struct agx_shader_info row = *out;
+         void *row_code = malloc(order_bytes ? order_bytes : 1);
+         if (!row_code) {
+            keep = false;
+         } else {
+            memcpy(row_code, (uint8_t *)binary->data + start, order_bytes);
+            struct agx2_stats plain_final = chosen.stats, row_final = row.stats;
+            unsigned pb = 0;
+            binary->size = start;
+            *out = before;
+            const unsigned plain_packed =
+               agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &pb);
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, chosen_target | AGX_WIN32_RA_PACK),
+                                      chosen_target | AGX_WIN32_RA_PACK, plain_packed, binary, start, out);
+            if (agx_win32_pack_keeps(out, &chosen))
+               plain_final = out->stats;
+            binary->size = start;
+            *out = before;
+            const unsigned row_packed =
+               agx_compile_function_nir(nir, impl, key, binary, out, order_target | AGX_WIN32_RA_PACK, &pb);
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, order_target | AGX_WIN32_RA_PACK),
+                                      order_target | AGX_WIN32_RA_PACK, row_packed, binary, start, out);
+            if (agx_win32_pack_keeps(out, &row))
+               row_final = out->stats;
+            keep = row_final.threads >= plain_final.threads && row_final.spills <= plain_final.spills &&
+                   row_final.fills <= plain_final.fills && row_final.scratch <= plain_final.scratch &&
+                   row_final.instrs <= plain_final.instrs;
+            /* the C-ROW compile's bytes and statistics again (the keep branch copies them) */
+            binary->size = start;
+            memcpy(util_dynarray_grow_bytes(binary, 1, order_bytes), row_code, order_bytes);
+            *out = row;
+            free(row_code);
+         }
+      }
+      uint32_t *r = agx_win32_order_receipt;
+      r[0] = 1;
+      r[1] = keep;
+      r[2] = chosen_waits;
+      r[3] = order_waits;
+      r[4] = chosen.stats.threads;
+      r[5] = out->stats.threads;
+      r[6] = chosen.stats.instrs;
+      r[7] = out->stats.instrs;
+      if (keep) {
+         void *kept = realloc(code, order_bytes ? order_bytes : 1);
+         if (kept) {
+            code = kept;
+            bytes = order_bytes;
+            memcpy(code, (uint8_t *)binary->data + start, bytes);
+            chosen_target = order_target;
+            chosen = *out;
+            chosen_waits = order_waits;
+            chosen_loop = order_loop;
+            offset = ordered;
+         } else {
+            r[1] = 0;
          }
       }
    }
@@ -938,6 +1776,7 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
           (groups_mode == 2 || out->stats.instrs <= chosen.stats.instrs + chosen.stats.instrs / 16)) {
          chosen_target |= AGX_WIN32_RA_GROUPS;
          chosen = *out;
+         chosen_loop = agx_win32_fn_loop_instrs;
          offset = grouped;
          bytes = binary->size - start;
          void *kept = realloc(code, bytes ? bytes : 1);
@@ -955,16 +1794,130 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
       }
    }
 
-   /* RC122: the same variant with packed narrow allocations */
-   if (agx_win32_ra_pack_enabled()) {
+   /* LAYER-LICM (default off, APPLE_AGX_LAYER_LICM=1; functions with at
+    * least one loop-invariant array-layer chain only): the variant chosen so
+    * far (after the ladder, C-ORDER / C-ROW and O1) again with the chains
+    * emitted before their loops. Both sides are compared as RC122 leaves
+    * them (for each of the two forms below, in a fixed order). Kept only
+    * with a lower depth-weighted count of instructions inside loops and no
+    * cost in threads, registers, spills, fills or scratch. Order: C-ROW fixes
+    * the schedule, this the place of the layer chains, RC122 packs the
+    * result; each step reads only the previous step's result. (Ported onto
+    * the C-ROW-per-block line without VECLICM v2, architect 2026-12-05.) */
+   /* two forms, the first that is kept wins: the shared head (one round /
+    * max / convert per coordinate at the coordinate's block), then every
+    * chain whole before its innermost loop */
+   for (unsigned form = 0, layer_kept = 0; form < 2 && !layer_kept && layer_candidates && agx_win32_layer_licm_enabled();
+        ++form) {
+      const unsigned layer_target = chosen_target | (form ? AGX_WIN32_LAYER_LOOP : AGX_WIN32_LAYER_HOIST);
+      const bool pack = agx_win32_ra_pack_enabled();
+      unsigned lb = 0;
+      /* compile reuse: the plain side is the chosen compile itself (same
+       * target, nir, key, before and start), and its packed form comes from
+       * the cache when C-ROW or the previous form already compiled it */
+#ifdef AGX_WIN32_COMPILE_TEST
+      agx_win32_chosen_verify(nir, impl, key, binary, out, &before, start, chosen_target, &chosen, chosen_loop);
+#endif
+      struct agx2_stats plain_final = chosen.stats;
+      unsigned plain_loop = chosen_loop;
+      if (pack) {
+         const unsigned plain_pack = chosen_target | AGX_WIN32_RA_PACK;
+         struct agx_win32_pack_cache *hit = agx_win32_pack_cache_find(cache, plain_pack);
+         const struct agx_shader_info *packed_info;
+         unsigned packed_loop;
+         if (hit) {
+#ifdef AGX_WIN32_COMPILE_TEST
+            ++agx_win32_compile_reuses;
+            agx_win32_pack_cache_verify(hit, nir, impl, key, binary, out, &before, start);
+#endif
+            packed_info = &hit->info;
+            packed_loop = hit->loop;
+         } else {
+            binary->size = start;
+            *out = before;
+            const unsigned plain_packed = agx_compile_function_nir(nir, impl, key, binary, out, plain_pack, &lb);
+            packed_info = out;
+            packed_loop = agx_win32_fn_loop_instrs;
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, plain_pack), plain_pack, plain_packed, binary,
+                                      start, out);
+         }
+         if (agx_win32_pack_keeps(packed_info, &chosen)) {
+            plain_final = packed_info->stats;
+            plain_loop = packed_loop;
+         }
+      }
       binary->size = start;
       *out = before;
-      unsigned blocks = 0;
-      const unsigned packed = agx_compile_function_nir(nir, impl, key, binary, out,
-                                                       chosen_target | AGX_WIN32_RA_PACK, &blocks);
-      if (agx_win32_pack_keeps(out, &chosen)) {
-         free(code);
-         return packed;
+      const unsigned layer_offset = agx_compile_function_nir(nir, impl, key, binary, out, layer_target, &lb);
+      const struct agx_shader_info layer = *out;
+      const unsigned layer_waits = agx_win32_fn_waits;
+      unsigned layer_loop = agx_win32_fn_loop_instrs;
+      const unsigned layer_loop_raw = layer_loop; /* the unpacked layer compile's own count */
+      const unsigned layer_bytes = binary->size - start;
+      void *layer_code = malloc(layer_bytes ? layer_bytes : 1);
+      if (layer_code) {
+         memcpy(layer_code, (uint8_t *)binary->data + start, layer_bytes);
+         struct agx2_stats layer_final = layer.stats;
+         if (pack) {
+            binary->size = start;
+            *out = before;
+            const unsigned layer_packed =
+               agx_compile_function_nir(nir, impl, key, binary, out, layer_target | AGX_WIN32_RA_PACK, &lb);
+            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, layer_target | AGX_WIN32_RA_PACK),
+                                      layer_target | AGX_WIN32_RA_PACK, layer_packed, binary, start, out);
+            if (agx_win32_pack_keeps(out, &layer)) {
+               layer_final = out->stats;
+               layer_loop = agx_win32_fn_loop_instrs;
+            }
+         }
+         if (layer_loop < plain_loop &&
+             layer_final.threads >= plain_final.threads && layer_final.gprs <= plain_final.gprs &&
+             layer_final.spills <= plain_final.spills && layer_final.fills <= plain_final.fills &&
+             layer_final.scratch <= plain_final.scratch && layer.scratch_size <= chosen.scratch_size &&
+             layer.preamble_scratch_size <= chosen.preamble_scratch_size) {
+            free(code);
+            code = layer_code;
+            bytes = layer_bytes;
+            chosen_target = layer_target;
+            chosen = layer;
+            chosen_waits = layer_waits;
+            chosen_loop = layer_loop_raw;
+            offset = layer_offset;
+            layer_kept = 1;
+         } else {
+            free(layer_code);
+         }
+      }
+   }
+
+   /* RC122: the same variant with packed narrow allocations */
+   if (agx_win32_ra_pack_enabled()) {
+      const unsigned pack_target = chosen_target | AGX_WIN32_RA_PACK;
+      struct agx_win32_pack_cache *hit = agx_win32_pack_cache_find(cache, pack_target);
+      if (hit) {
+         /* the packed compile of this target is already done: its verdict
+          * and, when kept, its bytes and statistics */
+#ifdef AGX_WIN32_COMPILE_TEST
+         ++agx_win32_compile_reuses;
+         agx_win32_pack_cache_verify(hit, nir, impl, key, binary, out, &before, start);
+#endif
+         if (agx_win32_pack_keeps(&hit->info, &chosen)) {
+            binary->size = start;
+            memcpy(util_dynarray_grow_bytes(binary, 1, hit->bytes), hit->code, hit->bytes);
+            agx_win32_diag_cut_select((const uint8_t *)binary->data + start, hit->bytes);
+            *out = hit->info;
+            free(code);
+            return hit->offset;
+         }
+      } else {
+         binary->size = start;
+         *out = before;
+         unsigned blocks = 0;
+         const unsigned packed = agx_compile_function_nir(nir, impl, key, binary, out, pack_target, &blocks);
+         if (agx_win32_pack_keeps(out, &chosen)) {
+            free(code);
+            return packed;
+         }
       }
    }
 
@@ -979,7 +1932,12 @@ agx_win32_compile_function(nir_shader *nir, nir_function_impl *impl, struct agx_
 CALL_ANCHOR = '''      unsigned offset =
          agx_compile_function_nir(nir, impl, key, &binary, &out->info);'''
 CALL = '''      unsigned offset =
-         agx_win32_compile_function(nir, impl, key, &binary, &out->info);'''
+         agx_win32_compile_function(nir, impl, key, &binary, &out->info);
+#ifdef AGX_WIN32_COMPILE_TEST
+      fprintf(stderr, "AGX_WIN32_COMPILES %u dups %u reuses %u\\n", agx_win32_compile_count,
+              agx_win32_compile_dups, agx_win32_compile_reuses);
+      agx_win32_compile_count = agx_win32_compile_dups = agx_win32_compile_reuses = 0;
+#endif'''
 
 
 # K2: the pinned vectorizer already handles shared aliasing and barriers, and
@@ -1039,6 +1997,979 @@ agx_win32_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
       return false;
    return agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
                                num_components, hole_size, low, high, data);
+}
+
+'''
+
+
+# I1 (investigation/analysis/SHARED-STORE-LOAD-FORWARD.md): compute shaders that
+# publish workgroup data from one invocation (GravityMark's traversal 7aa43c6c:
+# `if (lid.x == 0) { ... }` before its first barrier) re-read the slots that
+# invocation just stored: 19 load_shared of the traversal read a value stored
+# earlier in the same lane-0 section (offline: 70 -> 59 local loads). Nothing in NIR forwards them once
+# shared memory is explicit (offsets, not derefs). APPLE_AGX_SHARED_FORWARD=1
+# replaces such a load with the stored value under the legality rule below;
+# default off pending a hardware D test (I-class). Read once per process.
+SHARED_FORWARD = r'''/* I1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_FORWARD=1):
+ * workgroup-memory store-to-load forwarding in compute shaders. A load_shared
+ * L takes the value of a store_shared S only when
+ *  1 S dominates L; both addresses are constant; L reads whole components of
+ *    S's value (same bit size, inside S's write mask); neither is volatile;
+ *  2 no instruction that can run after S and before L in this invocation is
+ *    a barrier of any kind or a workgroup-memory write that may overlap L's
+ *    bytes (an unknown address overlaps everything);
+ *  3 every loop containing L also contains S;
+ *  4 no other invocation can write L's bytes meanwhile: S is in the then-branch
+ *    of an if admitting exactly one invocation (local_invocation_index == 0,
+ *    or local_invocation_id.x == 0 with a fixed workgroup of y = z = 1), and
+ *    every write that may overlap L's bytes in the same barrier segment is in
+ *    such a branch too. Segments are split by workgroup execution barriers
+ *    with acquire-release semantics on shared memory; the shader is refused
+ *    unless every execution barrier is such a barrier in the function's
+ *    top-level control flow (all invocations cross the same barriers in the
+ *    same order), and refused on calls or deref access to workgroup memory.
+ * Then invocation 0 is the only writer of those bytes in the segment and S is
+ * its latest write on every path to L, so L can only read S's value. */
+static bool
+agx_win32_shared_forward_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_SHARED_FORWARD");
+      enabled = env && env[0] == '1' && !env[1];
+   }
+   return enabled != 0;
+}
+
+#define AGX_WIN32_SF_MAX_SEGMENTS 250
+
+/* 0: not a write; 1: writes [*lo, *hi); 2: may write any byte */
+static unsigned
+agx_win32_sf_write_range(nir_intrinsic_instr *intr, int64_t *lo, int64_t *hi)
+{
+   if (intr->intrinsic == nir_intrinsic_store_shared) {
+      if (!nir_src_is_const(intr->src[1]))
+         return 2;
+      unsigned bytes = nir_src_bit_size(intr->src[0]) / 8;
+      *lo = (int64_t)nir_intrinsic_base(intr) + (int64_t)nir_src_as_uint(intr->src[1]);
+      *hi = *lo + (int64_t)bytes * intr->num_components;
+      return 1;
+   }
+   const char *name = nir_intrinsic_infos[intr->intrinsic].name;
+   if (strstr(name, "shared") && strncmp(name, "load_shared", 11) != 0)
+      return 2; /* shared atomics and any other workgroup-memory write */
+   return 0;
+}
+
+static bool
+agx_win32_sf_is_barrier(nir_instr *instr)
+{
+   return instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier;
+}
+
+static bool
+agx_win32_sf_segment_barrier(nir_intrinsic_instr *intr)
+{
+   return nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP &&
+          (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared) &&
+          (nir_intrinsic_memory_semantics(intr) & NIR_MEMORY_ACQ_REL) == NIR_MEMORY_ACQ_REL &&
+          nir_intrinsic_memory_scope(intr) >= SCOPE_WORKGROUP;
+}
+
+static bool
+agx_win32_sf_lane0_cond(const nir_shader *s, nir_def *cond)
+{
+   nir_scalar c = nir_scalar_chase_movs(nir_get_scalar(cond, 0));
+   if (nir_def_instr(c.def)->type != nir_instr_type_alu || nir_scalar_alu_op(c) != nir_op_ieq)
+      return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar z = nir_scalar_chase_movs(nir_scalar_chase_alu_src(c, i));
+      nir_scalar v = nir_scalar_chase_movs(nir_scalar_chase_alu_src(c, 1 - i));
+      if (!nir_scalar_is_const(z) || nir_scalar_as_uint(z) != 0 ||
+          nir_def_instr(v.def)->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_op op = nir_scalar_intrinsic_op(v);
+      if (op == nir_intrinsic_load_local_invocation_index)
+         return true;
+      if (op == nir_intrinsic_load_local_invocation_id && v.comp == 0 &&
+          !s->info.workgroup_size_variable &&
+          s->info.workgroup_size[1] == 1 && s->info.workgroup_size[2] == 1)
+         return true;
+   }
+   return false;
+}
+
+/* inside the then-branch of an if that admits exactly one invocation */
+static bool
+agx_win32_sf_lane0(const nir_shader *s, nir_block *block)
+{
+   for (nir_cf_node *node = &block->cf_node; node->parent; node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node->parent);
+      bool then_branch = false;
+      foreach_list_typed(nir_cf_node, n, node, &nif->then_list) {
+         if (n == node) {
+            then_branch = true;
+            break;
+         }
+      }
+      if (then_branch && agx_win32_sf_lane0_cond(s, nif->condition.ssa))
+         return true;
+   }
+   return false;
+}
+
+static bool
+agx_win32_sf_inside(nir_block *block, nir_cf_node *outer)
+{
+   for (nir_cf_node *node = &block->cf_node; node; node = node->parent) {
+      if (node == outer)
+         return true;
+   }
+   return false;
+}
+
+/* rule 3: every loop containing L also contains S */
+static bool
+agx_win32_sf_loops_ok(nir_block *s_block, nir_block *l_block)
+{
+   for (nir_cf_node *node = l_block->cf_node.parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop && !agx_win32_sf_inside(s_block, node))
+         return false;
+   }
+   return true;
+}
+
+/* pass_flags = barrier segment of every instruction; false refuses the shader */
+static bool
+agx_win32_sf_segments(nir_function_impl *impl)
+{
+   unsigned seg = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            instr->pass_flags = seg;
+            if (agx_win32_sf_is_barrier(instr)) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP) {
+                  if (!agx_win32_sf_segment_barrier(intr) || ++seg >= AGX_WIN32_SF_MAX_SEGMENTS)
+                     return false;
+               }
+            }
+         }
+         continue;
+      }
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_foreach_instr(instr, block) {
+            instr->pass_flags = seg;
+            if (agx_win32_sf_is_barrier(instr) &&
+                nir_intrinsic_execution_scope(nir_instr_as_intrinsic(instr)) >= SCOPE_WORKGROUP)
+               return false; /* an execution barrier in nested control flow */
+         }
+      }
+   }
+   return true;
+}
+
+/* rule 2 for one instruction */
+static bool
+agx_win32_sf_kills(nir_instr *instr, int64_t lo, int64_t hi)
+{
+   if (agx_win32_sf_is_barrier(instr))
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   int64_t wlo = 0, whi = 0;
+   unsigned w = agx_win32_sf_write_range(nir_instr_as_intrinsic(instr), &wlo, &whi);
+   return w == 2 || (w == 1 && wlo < hi && lo < whi);
+}
+
+static bool
+agx_win32_sf_region_clean(nir_function_impl *impl, nir_instr *s, nir_instr *l,
+                          int64_t lo, int64_t hi)
+{
+   if (s->block == l->block) {
+      for (nir_instr *i = nir_instr_next(s); i != l; i = nir_instr_next(i)) {
+         if (agx_win32_sf_kills(i, lo, hi))
+            return false;
+      }
+      return true;
+   }
+   for (nir_instr *i = nir_instr_next(s); i; i = nir_instr_next(i)) {
+      if (agx_win32_sf_kills(i, lo, hi))
+         return false;
+   }
+   nir_foreach_instr(i, l->block) {
+      if (i == l)
+         break;
+      if (agx_win32_sf_kills(i, lo, hi))
+         return false;
+   }
+   /* every other block on a path from S to L: a block from which L's block
+    * is reachable without passing S's block (backward from L, stopping at S).
+    * S dominates L, so each such block is also reachable from S. */
+   BITSET_WORD *seen = calloc(BITSET_WORDS(impl->num_blocks), sizeof(BITSET_WORD));
+   nir_block **stack = malloc(sizeof(nir_block *) * (impl->num_blocks + 1));
+   if (!seen || !stack) {
+      free(seen);
+      free(stack);
+      return false;
+   }
+   unsigned top = 0;
+   bool clean = true;
+   BITSET_SET(seen, s->block->index);
+   BITSET_SET(seen, l->block->index);
+   nir_foreach_pred(p, l->block) {
+      if (!BITSET_TEST(seen, p->index)) {
+         BITSET_SET(seen, p->index);
+         stack[top++] = p;
+      }
+   }
+   while (top && clean) {
+      nir_block *b = stack[--top];
+      nir_foreach_instr(i, b) {
+         if (agx_win32_sf_kills(i, lo, hi)) {
+            clean = false;
+            break;
+         }
+      }
+      nir_foreach_pred(p, b) {
+         if (!BITSET_TEST(seen, p->index)) {
+            BITSET_SET(seen, p->index);
+            stack[top++] = p;
+         }
+      }
+   }
+   free(seen);
+   free(stack);
+   return clean;
+}
+
+struct agx_win32_sf_writer {
+   nir_intrinsic_instr *intr;
+   int64_t lo, hi;
+   bool any;
+};
+
+/* rule 4: every write that may overlap [lo, hi) in the segment runs only in invocation 0 */
+static bool
+agx_win32_sf_lane0_only(const nir_shader *s, const struct agx_win32_sf_writer *w, unsigned n,
+                        unsigned seg, int64_t lo, int64_t hi)
+{
+   for (unsigned k = 0; k < n; ++k) {
+      if (w[k].intr->instr.pass_flags != seg || (!w[k].any && (w[k].hi <= lo || hi <= w[k].lo)))
+         continue;
+      if (!agx_win32_sf_lane0(s, w[k].intr->instr.block))
+         return false;
+   }
+   return true;
+}
+
+static bool
+agx_win32_sf_impl(nir_shader *s, nir_function_impl *impl)
+{
+   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index | nir_metadata_instr_index);
+   if (!agx_win32_sf_segments(impl))
+      return false;
+   unsigned nw = 0, cap = 0, nl = 0, lcap = 0;
+   struct agx_win32_sf_writer *w = NULL;
+   nir_intrinsic_instr **loads = NULL;
+   bool refuse = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            refuse = true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_infos[intr->intrinsic].num_srcs > 0 && intr->src[0].ssa &&
+             (intr->intrinsic == nir_intrinsic_load_deref || intr->intrinsic == nir_intrinsic_store_deref ||
+              intr->intrinsic == nir_intrinsic_copy_deref || intr->intrinsic == nir_intrinsic_deref_atomic ||
+              intr->intrinsic == nir_intrinsic_deref_atomic_swap)) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || nir_deref_mode_may_be(d, nir_var_mem_shared))
+               refuse = true;
+            if (intr->intrinsic == nir_intrinsic_copy_deref) {
+               nir_deref_instr *e = nir_src_as_deref(intr->src[1]);
+               if (!e || nir_deref_mode_may_be(e, nir_var_mem_shared))
+                  refuse = true;
+            }
+            continue;
+         }
+         int64_t lo = 0, hi = 0;
+         unsigned kind = agx_win32_sf_write_range(intr, &lo, &hi);
+         if (kind) {
+            if (nw == cap) {
+               cap = cap ? cap * 2 : 32;
+               struct agx_win32_sf_writer *grown = realloc(w, cap * sizeof(*w));
+               if (!grown) {
+                  free(w);
+                  free(loads);
+                  return false;
+               }
+               w = grown;
+            }
+            w[nw++] = (struct agx_win32_sf_writer){intr, lo, hi, kind == 2};
+         } else if (intr->intrinsic == nir_intrinsic_load_shared && nir_src_is_const(intr->src[0]) &&
+                    !(nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_ATOMIC))) {
+            if (nl == lcap) {
+               lcap = lcap ? lcap * 2 : 32;
+               nir_intrinsic_instr **grown = realloc(loads, lcap * sizeof(*loads));
+               if (!grown) {
+                  free(w);
+                  free(loads);
+                  return false;
+               }
+               loads = grown;
+            }
+            loads[nl++] = intr;
+         }
+      }
+   }
+   bool progress = false;
+   for (unsigned k = 0; k < nl && !refuse; ++k) {
+      nir_intrinsic_instr *l = loads[k];
+      unsigned size = l->def.bit_size / 8;
+      int64_t lo = (int64_t)nir_intrinsic_base(l) + (int64_t)nir_src_as_uint(l->src[0]);
+      int64_t hi = lo + (int64_t)size * l->def.num_components;
+      for (unsigned j = 0; j < nw; ++j) {
+         nir_intrinsic_instr *st = w[j].intr;
+         if (w[j].any || st->intrinsic != nir_intrinsic_store_shared || w[j].lo > lo || hi > w[j].hi ||
+             nir_src_bit_size(st->src[0]) != l->def.bit_size || (lo - w[j].lo) % size ||
+             (nir_intrinsic_access(st) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+            continue;
+         unsigned first = (unsigned)((lo - w[j].lo) / size);
+         unsigned mask = BITFIELD_RANGE(first, l->def.num_components);
+         if ((nir_intrinsic_write_mask(st) & mask) != mask)
+            continue;
+         nir_instr *si = &st->instr, *li = &l->instr;
+         if (si->block == li->block ? si->index >= li->index : !nir_block_dominates(si->block, li->block))
+            continue;
+         if (si->pass_flags != li->pass_flags || !agx_win32_sf_lane0(s, si->block) ||
+             !agx_win32_sf_loops_ok(si->block, li->block) ||
+             !agx_win32_sf_lane0_only(s, w, nw, li->pass_flags, lo, hi) ||
+             !agx_win32_sf_region_clean(impl, si, li, lo, hi))
+            continue;
+         nir_builder b = nir_builder_at(nir_before_instr(li));
+         nir_def *v = nir_channels(&b, st->src[0].ssa, mask);
+         nir_def_rewrite_uses(&l->def, v);
+         nir_instr_remove(li);
+         progress = true;
+         break;
+      }
+   }
+   free(w);
+   free(loads);
+   if (refuse)
+      return false;
+   return progress;
+}
+
+static bool
+agx_win32_shared_forward(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_shared_forward_enabled())
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool p = agx_win32_sf_impl(nir, impl);
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+'''
+
+
+# L1 (side note SHARED-LOAD-CSE-L1.md): GravityMark's k48, traversal and k49
+# re-read uniform workgroup slots after their publishing barrier at every use
+# (uniform threadgroup re-reads 7 / 6 / 8 vs Apple's 0 / 2 / 1). nir_opt_cse
+# never merges load_shared (CAN_ELIMINATE, not CAN_REORDER) and I1 only
+# forwards a store inside its own barrier segment. APPLE_AGX_SHARED_LOAD_CSE=1
+# replaces such a re-read with the earlier load's value under I1's region rule;
+# default off pending a hardware D test (I-class). Read once per process.
+SHARED_LOAD_CSE = r'''/* L1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_LOAD_CSE=1):
+ * workgroup-memory load CSE in compute shaders. A load_shared L2 takes the
+ * value of an earlier load_shared L1 only when
+ *  1 both read the same bytes: equal base and either equal constant offsets or
+ *    the same SSA offset; equal bit size; L2's components are a prefix of
+ *    L1's; neither is volatile or atomic;
+ *  2 L1 dominates L2;
+ *  3 no instruction that can run after L1 and before L2 in this invocation
+ *    (agx_win32_sf_region_clean, plus the whole body of every loop that
+ *    contains L2 but not L1: through its back edge any of it can run between
+ *    them, also the part of L2's own block after L2) is a barrier of any kind or a
+ *    workgroup-memory write that may overlap L2's bytes (an unknown address,
+ *    or an L2 with a non-constant offset, overlaps everything);
+ *  4 the shader has no call and no deref access to workgroup memory.
+ * Without a barrier between L1 and L2 no other invocation's write is ordered
+ * before L2, so L2 may observe the same value as L1; every barrier kills. */
+/* L1 r2 (SHARED-LOAD-CSE-L1-R2.md): APPLE_AGX_SHARED_LOAD_CSE = exactly "1" (keep
+ * rule: the L1 result is kept only when it replaced a load, holds the thread
+ * count and does not add a raw wait against the same kernel compiled without
+ * L1 under the same other switches) or exactly "2" (measurement only: any L1
+ * result is kept); anything else is off. APPLE_AGX_SHARED_LOAD_CSE_TAGS =
+ * hex[,hex...] (up to 16 low-half shader hashes, the cs_tag of
+ * measure-d3d12-dispatch) limits L1 to those kernels; a compile without a tag
+ * (agx_win32_l1_begin not called) then gets no L1 (fail closed). Read once per
+ * process. */
+static int
+agx_win32_shared_load_cse_level(void)
+{
+   static int level = -1;
+   if (level < 0) {
+      const char *env = getenv("APPLE_AGX_SHARED_LOAD_CSE");
+      level = env && (env[0] == '1' || env[0] == '2') && !env[1] ? env[0] - '0' : 0;
+   }
+   return level;
+}
+
+static thread_local bool agx_win32_l1_active;   /* set only by the keep-rule wrapper */
+static thread_local unsigned agx_win32_l1_replaced;
+static thread_local uint32_t agx_win32_l1_tag;
+static thread_local int agx_win32_l1_tagged;
+/* {considered, level, replaced, kept, threads off, threads L1, raw waits off, raw waits L1, nest}; nest 1 = L1 outer of
+ * SPEC1 (both compiles under this process's SPEC1 state) */
+static thread_local uint32_t agx_win32_l1_receipt[9];
+/* C-ORDER (see agx_win32_order_end): raw waits of the last function compile and the kernel's keep receipt */
+static thread_local unsigned agx_win32_fn_waits;
+/* C-ROW skip: blocks of the last function compile the row pass would rewrite (AGX_WIN32_SCHED_ROW_PROBE) */
+static thread_local unsigned agx_win32_fn_row_candidates;
+static thread_local uint32_t agx_win32_order_receipt[8];
+
+static bool
+agx_win32_l1_tag_selected(void)
+{
+   static int parsed = 0;
+   static unsigned count;
+   static uint32_t tags[16];
+   if (!parsed) {
+      const char *env = getenv("APPLE_AGX_SHARED_LOAD_CSE_TAGS");
+      count = 0;
+      if (env && *env) {
+         const char *c = env;
+         while (*c && count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            tags[count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!count)
+            count = ~0u; /* set but unparsable: select nothing */
+      }
+      parsed = 1;
+   }
+   if (!count)
+      return true;
+   if (count == ~0u || !agx_win32_l1_tagged)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      if (tags[i] == agx_win32_l1_tag)
+         return true;
+   return false;
+}
+
+void agx_win32_l1_begin(uint32_t tag);
+int agx_win32_l1_end(uint32_t out[9]);
+
+void
+agx_win32_l1_begin(uint32_t tag)
+{
+   agx_win32_l1_tag = tag;
+   agx_win32_l1_tagged = 1;
+   memset(agx_win32_l1_receipt, 0, sizeof(agx_win32_l1_receipt));
+   memset(agx_win32_order_receipt, 0, sizeof(agx_win32_order_receipt));
+}
+
+/* C-WAR: the kernel tag of the compile in progress (the L1 tag; agx_register_allocate.c) */
+uint32_t
+agx_win32_cs_tag(int *tagged)
+{
+   *tagged = agx_win32_l1_tagged;
+   return agx_win32_l1_tag;
+}
+
+/* 0: L1 not considered for the kernel compiled since agx_win32_l1_begin */
+int
+agx_win32_l1_end(uint32_t out[9])
+{
+   agx_win32_l1_tagged = 0;
+   memcpy(out, agx_win32_l1_receipt, sizeof(agx_win32_l1_receipt));
+   return agx_win32_l1_receipt[0] != 0;
+}
+
+/* rule 1; [*lo, *hi) = L2's bytes, the whole range when its offset is not constant */
+static bool
+agx_win32_lc_same_bytes(nir_intrinsic_instr *a, nir_intrinsic_instr *b, int64_t *lo, int64_t *hi)
+{
+   if (a->def.bit_size != b->def.bit_size || b->def.num_components > a->def.num_components ||
+       nir_intrinsic_base(a) != nir_intrinsic_base(b) ||
+       ((nir_intrinsic_access(a) | nir_intrinsic_access(b)) & (ACCESS_VOLATILE | ACCESS_ATOMIC)))
+      return false;
+   if (nir_src_is_const(a->src[0]) && nir_src_is_const(b->src[0])) {
+      if (nir_src_as_uint(a->src[0]) != nir_src_as_uint(b->src[0]))
+         return false;
+      *lo = (int64_t)nir_intrinsic_base(b) + (int64_t)nir_src_as_uint(b->src[0]);
+      *hi = *lo + (int64_t)(b->def.bit_size / 8) * b->def.num_components;
+      return true;
+   }
+   if (a->src[0].ssa != b->src[0].ssa)
+      return false;
+   *lo = INT64_MIN / 2;
+   *hi = INT64_MAX / 2;
+   return true;
+}
+
+/* rule 3, back edges: every loop that contains L2 but not L1 runs whole between them */
+static bool
+agx_win32_lc_loops_clean(nir_instr *i1, nir_instr *i2, int64_t lo, int64_t hi)
+{
+   for (nir_cf_node *node = i2->block->cf_node.parent; node; node = node->parent) {
+      if (node->type != nir_cf_node_loop || agx_win32_sf_inside(i1->block, node))
+         continue;
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_foreach_instr(i, block) {
+            if (agx_win32_sf_kills(i, lo, hi))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+agx_win32_lc_impl(nir_function_impl *impl)
+{
+   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_block_index | nir_metadata_instr_index);
+   unsigned nl = 0, cap = 0;
+   nir_intrinsic_instr **loads = NULL;
+   bool refuse = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            refuse = true;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (nir_intrinsic_infos[intr->intrinsic].num_srcs > 0 && intr->src[0].ssa &&
+             (intr->intrinsic == nir_intrinsic_load_deref || intr->intrinsic == nir_intrinsic_store_deref ||
+              intr->intrinsic == nir_intrinsic_copy_deref || intr->intrinsic == nir_intrinsic_deref_atomic ||
+              intr->intrinsic == nir_intrinsic_deref_atomic_swap)) {
+            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+            if (!d || nir_deref_mode_may_be(d, nir_var_mem_shared))
+               refuse = true;
+            if (intr->intrinsic == nir_intrinsic_copy_deref) {
+               nir_deref_instr *e = nir_src_as_deref(intr->src[1]);
+               if (!e || nir_deref_mode_may_be(e, nir_var_mem_shared))
+                  refuse = true;
+            }
+            continue;
+         }
+         if (intr->intrinsic != nir_intrinsic_load_shared)
+            continue;
+         if (nl == cap) {
+            cap = cap ? cap * 2 : 32;
+            nir_intrinsic_instr **grown = realloc(loads, cap * sizeof(*loads));
+            if (!grown) {
+               free(loads);
+               return false;
+            }
+            loads = grown;
+         }
+         loads[nl++] = intr;
+      }
+   }
+   /* loads[] is in program order; a candidate L1 is any earlier load still present */
+   bool progress = false;
+   for (unsigned k = 1; k < nl && !refuse; ++k) {
+      nir_intrinsic_instr *l2 = loads[k];
+      for (unsigned j = 0; j < k; ++j) {
+         nir_intrinsic_instr *l1 = loads[j];
+         int64_t lo = 0, hi = 0;
+         if (!l1 || !agx_win32_lc_same_bytes(l1, l2, &lo, &hi))
+            continue;
+         nir_instr *i1 = &l1->instr, *i2 = &l2->instr;
+         if (i1->block == i2->block ? i1->index >= i2->index : !nir_block_dominates(i1->block, i2->block))
+            continue;
+         if (!agx_win32_lc_loops_clean(i1, i2, lo, hi) || !agx_win32_sf_region_clean(impl, i1, i2, lo, hi))
+            continue;
+         nir_builder b = nir_builder_at(nir_before_instr(i2));
+         nir_def *v = nir_channels(&b, &l1->def, BITFIELD_MASK(l2->def.num_components));
+         nir_def_rewrite_uses(&l2->def, v);
+         nir_instr_remove(i2);
+         loads[k] = NULL;
+         progress = true;
+         ++agx_win32_l1_replaced;
+         break;
+      }
+   }
+   free(loads);
+   return !refuse && progress;
+}
+
+static bool
+agx_win32_shared_load_cse(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_l1_active)
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool p = agx_win32_lc_impl(impl);
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+'''
+
+
+# SPEC1 (investigation/analysis/SPECULATE-GUARDED-LOADS.md): GravityMark's k49
+# (6cf11e8ab1db88bf) evaluates short-circuit conditions on fields of one
+# record: load field 193 -> test -> if -> load field 195 inside the arm. Apple's
+# m207 loads the record once before the branch. Under soft faults (the
+# feature that set ACCESS_CAN_SPECULATE) the arm's load may run on the untaken
+# path, but nir_opt_peephole_select only flattens small arms and nothing else
+# hoists it. APPLE_AGX_SPEC_GUARDED=1 moves such loads, with their pure ALU
+# address chain, into the block before the if. Default off pending a hardware D
+# test. Read once per process.
+SPEC_KEEP = r'''/* SPEC1 keep rule (RC96 kind): with APPLE_AGX_SPEC_GUARDED=1 a compute shader is
+ * compiled twice, as is and with the hoisting pass, and the hoisted result is
+ * kept only if the pass moved a load, the thread count holds and the main
+ * part's raw wait count (every wait instruction) does not rise; otherwise the
+ * unchanged result is used. Raw waits, not batch-waits: EXP3059 (K48SW SERIAL)
+ * measured a wait on an already-issued batch at about a full latency, so the
+ * batch-wait metric (which counted only waits with a load issued since the
+ * previous group) was the wrong one. */
+static thread_local int agx_win32_spec_depth;
+
+static unsigned
+agx_win32_raw_waits(const struct agx_shader_part *p)
+{
+   static FILE *sink;
+   if (!sink) {
+#ifdef _WIN32
+      sink = fopen("NUL", "w");
+#else
+      sink = fopen("/dev/null", "w");
+#endif
+   }
+   if (!sink || !p->binary)
+      return UINT32_MAX;
+   uint8_t *code = (uint8_t *)p->binary + p->info.main_offset;
+   unsigned i = 0, waits = 0;
+   while (i + 1 < p->info.main_size) {
+      if (code[i] == 0x08 && code[i + 1] == 0x00)
+         break;
+      signed len = agx2_disassemble_instr((BITSET_WORD *)(code + i), sink, i, false);
+      if (len == 0)
+         return UINT32_MAX;
+      const unsigned l = (unsigned)abs(len);
+      if ((code[i] & 0x7f) == 0x38 && l == 2) /* wait */
+         ++waits;
+      i += l;
+   }
+   return waits;
+}
+
+static void agx_win32_compile_shader_nir_inner(nir_shader *nir, struct agx_shader_key *key,
+                                               struct agx_shader_part *out);
+static void agx_win32_compile_spec(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
+
+/* L1 r2 keep rule (SHARED-LOAD-CSE-L1-R2.md; nesting: L1 outer, SPEC1 inner, so
+ * both L1 compiles run under the same SPEC1 state and each is SPEC1's own kept
+ * result). The L1 compile runs first; when L1 replaced no load its NIR is the
+ * unchanged one and that compile is the off compile (one compile). Otherwise
+ * the clone is compiled without L1 and the L1 result is kept only if it holds
+ * the thread count and does not add a raw wait (level 1), or always (level 2,
+ * measurement only). */
+static thread_local int agx_win32_l1_depth;
+
+void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                       struct agx_shader_part *out)
+{
+   const int level = agx_win32_shared_load_cse_level();
+   if (agx_win32_l1_depth || nir->info.stage != MESA_SHADER_COMPUTE || !level || !agx_win32_l1_tag_selected()) {
+      agx_win32_compile_spec(nir, key, out);
+      return;
+   }
+   nir_shader *clone = nir_shader_clone(NULL, nir);
+   ++agx_win32_l1_depth;
+   agx_win32_l1_active = true;
+   agx_win32_l1_replaced = 0;
+   agx_win32_compile_spec(nir, key, out);
+   agx_win32_l1_active = false;
+   /* the C-ORDER / C-ROW keep receipt belongs to the compile that is kept: save
+    * each part's, restore the kept one (every inner compile overwrites it) */
+   uint32_t order_l1[8];
+   memcpy(order_l1, agx_win32_order_receipt, sizeof(order_l1));
+   const unsigned replaced = agx_win32_l1_replaced;
+   const unsigned w1 = agx_win32_raw_waits(out);
+   uint32_t *r = agx_win32_l1_receipt;
+   r[0] = 1;
+   r[1] = (uint32_t)level;
+   r[2] = replaced;
+   r[5] = out->info.stats.threads;
+   r[7] = w1;
+   r[8] = 1;
+   if (!replaced) {
+      /* nothing replaced: the result is the off compile */
+      r[3] = 0;
+      r[4] = r[5];
+      r[6] = r[7];
+      --agx_win32_l1_depth;
+      ralloc_free(clone);
+      return;
+   }
+   struct agx_shader_part off;
+   agx_win32_compile_spec(clone, key, &off);
+   --agx_win32_l1_depth;
+   uint32_t order_off[8];
+   memcpy(order_off, agx_win32_order_receipt, sizeof(order_off));
+   const unsigned w0 = agx_win32_raw_waits(&off);
+   const bool keep = level == 2 || (out->info.stats.threads >= off.info.stats.threads && w1 != UINT32_MAX &&
+                                    w0 != UINT32_MAX && w1 <= w0);
+   r[3] = keep;
+   r[4] = off.info.stats.threads;
+   r[6] = w0;
+   memcpy(agx_win32_order_receipt, keep ? order_l1 : order_off, sizeof(order_l1));
+   if (keep) {
+      free(off.binary);
+   } else {
+      free(out->binary);
+      *out = off;
+   }
+   ralloc_free(clone);
+}
+
+static void
+agx_win32_compile_spec(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
+{
+   if (agx_win32_spec_depth || nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_spec_guarded_enabled()) {
+      agx_win32_compile_shader_nir_inner(nir, key, out);
+      return;
+   }
+   nir_shader *clone = nir_shader_clone(NULL, nir);
+   struct agx_shader_part spec;
+   ++agx_win32_spec_depth;
+   agx_win32_spec_active = false;
+   agx_win32_compile_shader_nir_inner(nir, key, out);
+   uint32_t order_asis[8];   /* the keep receipt of the kept part (see agx_compile_shader_nir) */
+   memcpy(order_asis, agx_win32_order_receipt, sizeof(order_asis));
+   agx_win32_spec_active = true;
+   agx_win32_spec_moved = 0;
+   agx_win32_compile_shader_nir_inner(clone, key, &spec);
+   agx_win32_spec_active = false;
+   --agx_win32_spec_depth;
+   const unsigned bw0 = agx_win32_raw_waits(out), bw1 = agx_win32_raw_waits(&spec);
+   const bool keep = agx_win32_spec_moved > 0 &&
+                     (agx_win32_spec_guarded_level() == 2 ||
+                      (spec.info.stats.threads >= out->info.stats.threads && bw1 != UINT32_MAX && bw1 <= bw0));
+   agx_win32_spec_hoisted = keep ? agx_win32_spec_moved : 0;
+   if (keep) {
+      free(out->binary);
+      *out = spec;
+   } else {
+      free(spec.binary);
+      memcpy(agx_win32_order_receipt, order_asis, sizeof(order_asis));
+   }
+   ralloc_free(clone);
+}
+
+static void
+agx_win32_compile_shader_nir_inner(nir_shader *nir, struct agx_shader_key *key,
+                                   struct agx_shader_part *out)
+{
+'''
+SPEC_KEEP_ANCHOR = '''void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                       struct agx_shader_part *out)
+{'''
+SPEC_GUARDED = r'''/* SPEC1 (native-asahi-latency-schedule.py, APPLE_AGX_SPEC_GUARDED=1): hoist
+ * guarded buffer loads above their if. In the first block of an if's then- or
+ * else-arm, a load L moves to the end of the block before the if when
+ *  1 L is a buffer load (load_global, load_global_constant, load_ssbo) with
+ *    ACCESS_CAN_SPECULATE and without VOLATILE / COHERENT / ATOMIC. The UMD sets
+ *    CAN_SPECULATE only when the KMD reports soft faults (RegionC fault_control
+ *    0xb read back; EXP2013: an unmapped compute read returns 0, no fault), so
+ *    running L on the untaken path cannot fault, and its value is then unused;
+ *  2 every source of L is defined outside the arm, or by ALU / load_const
+ *    instructions earlier in the same block whose sources satisfy the same
+ *    rule (at most AGX_WIN32_SPEC_CHAIN of them, moved with L in order);
+ *  3 nothing before L in that block is a store, atomic, barrier, call or any
+ *    other intrinsic with a side effect (it would otherwise order L);
+ *  4 at most AGX_WIN32_SPEC_PER_ARM loads leave one arm per round, so the added
+ *    work and live ranges stay bounded.
+ * The block before the if ends at the if, so L only crosses the branch and the
+ * computation of its condition. That computation is a read of registers, and
+ * this invocation writes no memory there. Repeated rounds let a load climb
+ * nested ifs. A loop is never left: an if inside a loop has its preceding
+ * block in the same loop. */
+#include "c11/threads.h"
+
+#define AGX_WIN32_SPEC_PER_ARM 2
+#define AGX_WIN32_SPEC_CHAIN 8
+#define AGX_WIN32_SPEC_ROUNDS 4
+
+/* loads moved onto paths that did not run them in the kept result (read by
+ * the offline fixture; nothing in the driver reads it) */
+unsigned agx_win32_spec_hoisted;
+/* set only by the keep-rule wrapper around agx_compile_shader_nir */
+static thread_local bool agx_win32_spec_active;
+static thread_local unsigned agx_win32_spec_moved;
+
+/* 0 off; 1 on with the keep rule; 2 measurement only (keep any hoisted result,
+ * even at a lower thread count): exactly "1" or "2" */
+static int
+agx_win32_spec_guarded_level(void)
+{
+   static int level = -1;
+   if (level < 0) {
+      const char *env = getenv("APPLE_AGX_SPEC_GUARDED");
+      level = env && (env[0] == '1' || env[0] == '2') && !env[1] ? env[0] - '0' : 0;
+   }
+   return level;
+}
+
+static bool
+agx_win32_spec_guarded_enabled(void)
+{
+   return agx_win32_spec_guarded_level() != 0;
+}
+
+static bool
+agx_win32_spec_candidate(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_global && intr->intrinsic != nir_intrinsic_load_global_constant &&
+       intr->intrinsic != nir_intrinsic_load_ssbo)
+      return false;
+   const enum gl_access_qualifier a = nir_intrinsic_access(intr);
+   return (a & ACCESS_CAN_SPECULATE) && !(a & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC));
+}
+
+static bool
+agx_win32_spec_side_effect(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call || instr->type == nir_instr_type_jump)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   return !(nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE);
+}
+
+struct agx_win32_spec_chain {
+   nir_instr *ins[AGX_WIN32_SPEC_CHAIN];
+   unsigned n;
+};
+
+/* rule 2: add the in-block definitions L needs (depth first, definitions
+ * before uses); false if one is not movable or the chain is too long */
+static bool
+agx_win32_spec_collect(nir_block *block, nir_def *def, struct agx_win32_spec_chain *c)
+{
+   nir_instr *d = nir_def_instr(def);
+   if (d->block != block)
+      return true;
+   for (unsigned k = 0; k < c->n; ++k) {
+      if (c->ins[k] == d)
+         return true;
+   }
+   if (d->type != nir_instr_type_alu && d->type != nir_instr_type_load_const)
+      return false;
+   if (d->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(d);
+      for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
+         if (!agx_win32_spec_collect(block, alu->src[s].src.ssa, c))
+            return false;
+      }
+   }
+   if (c->n == AGX_WIN32_SPEC_CHAIN)
+      return false;
+   c->ins[c->n++] = d;
+   return true;
+}
+
+static bool
+agx_win32_spec_arm(nir_block *pred, nir_block *head)
+{
+   unsigned moved = 0;
+   bool progress = false;
+   nir_foreach_instr_safe(instr, head) {
+      if (moved == AGX_WIN32_SPEC_PER_ARM)
+         break;
+      if (agx_win32_spec_candidate(instr)) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         struct agx_win32_spec_chain c = {.n = 0};
+         bool ok = true;
+         for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs && ok; ++s)
+            ok = agx_win32_spec_collect(head, intr->src[s].ssa, &c);
+         if (!ok)
+            continue;
+         for (unsigned k = 0; k < c.n; ++k)
+            nir_instr_move(nir_after_block(pred), c.ins[k]);
+         nir_instr_move(nir_after_block(pred), instr);
+         ++moved;
+         ++agx_win32_spec_moved;
+         progress = true;
+         continue;
+      }
+      if (agx_win32_spec_side_effect(instr))
+         break; /* rule 3 */
+   }
+   return progress;
+}
+
+static bool
+agx_win32_spec_cf_list(struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         nir_block *pred = nir_cf_node_as_block(nir_cf_node_prev(node));
+         progress |= agx_win32_spec_arm(pred, nir_if_first_then_block(nif));
+         progress |= agx_win32_spec_arm(pred, nir_if_first_else_block(nif));
+         progress |= agx_win32_spec_cf_list(&nif->then_list);
+         progress |= agx_win32_spec_cf_list(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop:
+         progress |= agx_win32_spec_cf_list(&nir_cf_node_as_loop(node)->body);
+         break;
+      default:
+         break;
+      }
+   }
+   return progress;
+}
+
+static bool
+agx_win32_spec_guarded(nir_shader *nir)
+{
+   if (!agx_win32_spec_active)
+      return false;
+   bool any = false;
+   for (unsigned round = 0; round < AGX_WIN32_SPEC_ROUNDS; ++round) {
+      bool progress = false;
+      nir_foreach_function_impl(impl, nir)
+         progress |= nir_progress(agx_win32_spec_cf_list(&impl->body), impl, nir_metadata_control_flow);
+      if (!progress)
+         break;
+      any = true;
+   }
+   return any;
 }
 
 '''
@@ -1269,6 +3200,260 @@ agx_win32_remat_inputs(nir_shader *nir)
 }
 
 '''
+LAYER_HELPERS = r'''/* LAYER-LICM (native-asahi-latency-schedule.py; the loop helpers of VECLICM v2 62b97fa68,
+ * ported without its store hoist): the innermost NIR loop of a block */
+static nir_loop *
+agx_win32_block_loop(nir_block *block)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+static bool
+agx_win32_block_in_loop(nir_block *block, nir_loop *loop)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+'''
+LAYER_SCAN = r'''/* LAYER-LICM v2 (native-asahi-latency-schedule.py). An array-layer chain
+ * starts at an fround_even (the texture lowering's first step for an array
+ * layer) and goes on, inside the same block, through fmax / fmin / f2u32 /
+ * umin / the 16-bit split / u2u32 while every other operand is a constant or
+ * a load_preamble (a value fixed for the shader). Two chains with the same
+ * coordinate and the same other operands compute the same values. */
+static bool
+agx_win32_layer_chain_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_fmax:
+   case nir_op_fmin:
+   case nir_op_fmax_agx:
+   case nir_op_fmin_agx:
+   case nir_op_f2u32:
+   case nir_op_umin:
+   case nir_op_unpack_32_2x16_split_x:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+agx_win32_layer_scan(agx_context *ctx, nir_function_impl *impl)
+{
+   ctx->windows_layer_scanned = true;
+   ctx->windows_layer_chains = 0;
+   if (ctx->is_preamble)
+      return;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(seed, block) {
+         if (seed->type != nir_instr_type_alu || nir_instr_as_alu(seed)->op != nir_op_fround_even ||
+             ctx->windows_layer_chains == ARRAY_SIZE(ctx->windows_layer_chain))
+            continue;
+         __typeof__(ctx->windows_layer_chain[0]) c = {0};
+         nir_alu_instr *first = nir_instr_as_alu(seed);
+         c.coord = first->src[0].src.ssa;
+         c.head = 1;
+         c.member[c.members] = seed;
+         c.sig[c.members++] = ((uint64_t)first->op << 48) | first->src[0].swizzle[0];
+         for (nir_instr *next = nir_instr_next(seed); next && c.members < ARRAY_SIZE(c.member);
+              next = nir_instr_next(next)) {
+            if (next->type != nir_instr_type_alu || !agx_win32_layer_chain_op(nir_instr_as_alu(next)->op))
+               continue;
+            nir_alu_instr *a = nir_instr_as_alu(next);
+            uint64_t sig = (uint64_t)a->op << 48;
+            const nir_instr *extra[2];
+            unsigned extras = 0;
+            bool chained = false, ok = true, fixed_only = true;
+            for (unsigned i = 0; ok && i < nir_op_infos[a->op].num_inputs; ++i) {
+               nir_instr *src = nir_def_instr(a->src[i].src.ssa);
+               bool member = false;
+               for (unsigned m = 0; m < c.members; ++m)
+                  member |= c.member[m] == src;
+               if (member) {
+                  chained = true;
+                  sig ^= (uint64_t)(i + 1) << 44;
+               } else if (src->type == nir_instr_type_load_const) {
+                  sig ^= nir_src_comp_as_uint(a->src[i].src, a->src[i].swizzle[0]) * 0x9e3779b97f4a7c15ull;
+                  if (extras < ARRAY_SIZE(extra))
+                     extra[extras++] = src;
+               } else if (src->type == nir_instr_type_intrinsic &&
+                          nir_instr_as_intrinsic(src)->intrinsic == nir_intrinsic_load_preamble) {
+                  sig ^= ((uint64_t)nir_intrinsic_base(nir_instr_as_intrinsic(src)) + 1) * 0xc2b2ae3d27d4eb4full +
+                         a->src[i].swizzle[0];
+                  fixed_only = false;
+                  if (extras < ARRAY_SIZE(extra))
+                     extra[extras++] = src;
+               } else {
+                  ok = false;
+               }
+            }
+            if (!ok || !chained)
+               continue;
+            for (unsigned i = 0; i < extras && c.extras < ARRAY_SIZE(c.extra); ++i) {
+               c.extra_of[c.extras] = c.members;
+               c.extra[c.extras++] = extra[i];
+            }
+            /* the head ends at the first member with a per-texture operand */
+            if (fixed_only && c.head == c.members)
+               c.head = c.members + 1;
+            c.member[c.members] = next;
+            c.sig[c.members++] = sig;
+         }
+         /* a lone fround_even is not a layer chain */
+         if (c.members < 2)
+            continue;
+         c.group = ctx->windows_layer_chains;
+         for (unsigned g = 0; g < ctx->windows_layer_chains; ++g) {
+            if (ctx->windows_layer_chain[g].group == g && ctx->windows_layer_chain[g].coord == c.coord &&
+                ctx->windows_layer_chain[g].head == c.head &&
+                !memcmp(ctx->windows_layer_chain[g].sig, c.sig, c.head * sizeof(c.sig[0]))) {
+               c.group = g;
+               break;
+            }
+         }
+         ctx->windows_layer_chain[ctx->windows_layer_chains++] = c;
+      }
+   }
+   /* the leader's head (or a lone chain, whole) is built at the end of the
+    * coordinate's block unless it already sits in that block; candidates =
+    * the chain instructions the variant replaces by copies or moves */
+   for (unsigned g = 0; g < ctx->windows_layer_chains; ++g) {
+      __typeof__(ctx->windows_layer_chain[0]) *lead = &ctx->windows_layer_chain[g];
+      if (lead->group != g)
+         continue;
+      for (unsigned f = g + 1; f < ctx->windows_layer_chains; ++f)
+         lead->followers += ctx->windows_layer_chain[f].group == g;
+      const nir_instr *seed = lead->member[0];
+      lead->relocate = seed->block != nir_def_instr((nir_def *)lead->coord)->block;
+      ctx->windows_layer_candidates += lead->followers * lead->head +
+                                       (lead->relocate ? (lead->followers ? lead->head : lead->members) : 0);
+   }
+}
+
+/* What to do with `instr` in a compile with AGX_WIN32_LAYER_HOIST: 0 emit in
+ * place; 1 emit at the end of the block that defines *coord (the head of a
+ * leader that has followers, or one of its constants); 2 a head member of a
+ * follower: emit a copy of the leader's member *leader; 3 a chain that is
+ * alone on its coordinate (or one of its constants / preamble loads): emit
+ * before the innermost loop when the coordinate is defined outside it. */
+static unsigned
+agx_win32_layer_role(const agx_context *ctx, const nir_instr *instr, const nir_instr **leader,
+                     const nir_def **coord)
+{
+   /* AGX_WIN32_LAYER_LOOP: no sharing; every chain and its operands whole */
+   const bool per_loop = ctx->windows_latency_target & AGX_WIN32_LAYER_LOOP;
+   for (unsigned c = 0; per_loop && c < ctx->windows_layer_chains; ++c) {
+      const __typeof__(ctx->windows_layer_chain[0]) *chain = &ctx->windows_layer_chain[c];
+      bool mine = false;
+      for (unsigned m = 0; m < chain->members; ++m)
+         mine |= chain->member[m] == instr;
+      for (unsigned e = 0; e < chain->extras; ++e)
+         mine |= chain->extra[e] == instr && instr->block == ((const nir_instr *)chain->member[0])->block;
+      if (mine) {
+         *coord = chain->coord;
+         return 3;
+      }
+   }
+   for (unsigned c = 0; !per_loop && c < ctx->windows_layer_chains; ++c) {
+      const __typeof__(ctx->windows_layer_chain[0]) *chain = &ctx->windows_layer_chain[c];
+      const __typeof__(ctx->windows_layer_chain[0]) *lead = &ctx->windows_layer_chain[chain->group];
+      /* how many leading members of a leader move: its head when it has
+       * followers, all of it when it is alone */
+      const unsigned moved = chain->group == c && chain->relocate ?
+                             (chain->followers ? chain->head : chain->members) : 0;
+      for (unsigned m = 0; m < chain->members; ++m) {
+         if (chain->member[m] != instr)
+            continue;
+         if (chain->group != c) {
+            if (m >= chain->head)
+               return 0;
+            *leader = lead->member[m];
+            return 2;
+         }
+         *coord = chain->coord;
+         return m < moved ? (chain->followers ? 1 : 3) : 0;
+      }
+      for (unsigned e = 0; e < chain->extras; ++e) {
+         if (chain->extra[e] == instr && chain->extra_of[e] < moved &&
+             instr->block == ((const nir_instr *)chain->member[0])->block) {
+            *coord = chain->coord;
+            return chain->followers ? 1 : 3;
+         }
+      }
+   }
+   return 0;
+}
+
+'''
+LOOP_PRE_ANCHOR = '''   agx_block *popped_break = ctx->break_block;
+'''
+LOOP_PRE = '''   agx_block *popped_break = ctx->break_block;
+   /* LAYER-LICM: the block before this loop */
+   if (ctx->windows_loop_depth < ARRAY_SIZE(ctx->windows_loop_pre))
+      ctx->windows_loop_pre[ctx->windows_loop_depth] = ctx->current_block;
+   ctx->windows_loop_depth++;
+'''
+LOOP_PRE_END_ANCHOR = '''   /* Pop off */
+   ctx->after_block = ctx->break_block;
+'''
+LOOP_PRE_END = '''   /* Pop off */
+   ctx->after_block = ctx->break_block;
+   ctx->windows_loop_depth--;
+'''
+LAYER_BLOCK_ANCHOR = '''   nir_foreach_instr(instr, block) {
+      agx_emit_instr(&_b, instr);
+   }
+'''
+LAYER_BLOCK = '''   if (!ctx->windows_layer_scanned)
+      agx_win32_layer_scan(ctx, nir_cf_node_get_function(&block->cf_node));
+   nir_foreach_instr(instr, block) {
+      /* LAYER-LICM v2: one chain per coordinate and set of operands */
+      if ((ctx->windows_latency_target & (AGX_WIN32_LAYER_HOIST | AGX_WIN32_LAYER_LOOP)) &&
+          ctx->windows_layer_chains) {
+         const nir_instr *leader = NULL;
+         const nir_def *coord = NULL;
+         const unsigned role = agx_win32_layer_role(ctx, instr, &leader, &coord);
+         if (role == 1) {
+            agx_builder early = agx_init_builder(
+               ctx, agx_after_block_logical(ctx->indexed_nir_blocks[nir_def_instr((nir_def *)coord)->block->index]));
+            agx_emit_instr(&early, instr);
+            continue;
+         }
+         if (role == 3) {
+            /* as late as possible: the value then lives across one loop only */
+            nir_loop *inner = agx_win32_block_loop(instr->block);
+            if (inner && ctx->windows_loop_depth && ctx->windows_loop_depth <= ARRAY_SIZE(ctx->windows_loop_pre) &&
+                !agx_win32_block_in_loop(nir_def_instr((nir_def *)coord)->block, inner)) {
+               agx_builder before = agx_init_builder(
+                  ctx, agx_after_block_logical(ctx->windows_loop_pre[ctx->windows_loop_depth - 1]));
+               agx_emit_instr(&before, instr);
+               continue;
+            }
+         }
+         if (role == 2) {
+            agx_mov_to(&_b, agx_def_index(&nir_instr_as_alu(instr)->def),
+                       agx_def_index((nir_def *)&nir_instr_as_alu((nir_instr *)leader)->def));
+            continue;
+         }
+      }
+      agx_emit_instr(&_b, instr);
+   }
+'''
+LAYER_LOOP_ANCHOR = '''   ctx->windows_loop_depth++;
+'''
+LAYER_LOOP = '''   ctx->windows_loop_depth++;
+'''
 REMAT_PASS_ANCHOR = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
    NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);'''
 REMAT_PASS = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
@@ -1287,8 +3472,27 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + REMAT + 'static void\nagx_optimize_nir(')
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT +
+                'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
+    text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
+                LAYER_HELPERS + LAYER_SCAN + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
+    text = once(text, LOOP_PRE_ANCHOR, LOOP_PRE)
+    text = once(text, LOOP_PRE_END_ANCHOR, LOOP_PRE_END)
+    text = once(text, LAYER_BLOCK_ANCHOR, LAYER_BLOCK)
+    text = once(text, LAYER_LOOP_ANCHOR, LAYER_LOOP)
+    text = once(text, SPEC_KEEP_ANCHOR, SPEC_KEEP)
+    text = once(text, '''   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+            &(const nir_load_store_vectorize_options){
+               .modes = nir_var_mem_global | nir_var_mem_constant |''',
+                '''   /* I1 (native-asahi-latency-schedule.py): before the vectorizer */
+   NIR_PASS(_, nir, agx_win32_shared_forward);
+   /* L1 after I1 (a forwarded load is no longer a CSE candidate) */
+   NIR_PASS(_, nir, agx_win32_shared_load_cse);
+   NIR_PASS(_, nir, agx_win32_spec_guarded);
+   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+            &(const nir_load_store_vectorize_options){
+               .modes = nir_var_mem_global | nir_var_mem_constant |''')
     text = once(text, '''               .modes = nir_var_mem_global | nir_var_mem_constant |
                         nir_var_shader_temp,
                .callback = agx_mem_vectorize_cb,''',
@@ -1430,6 +3634,144 @@ RA_GROUPS = RA_GROUPS_ANCHOR + '''   /* O1 (native-asahi-latency-schedule.py): o
 '''
 
 
+# C-WAR (K48-MT-COMPILER-DESIGN.md, 2026-12-03): Asahi's late kill frees a
+# source right after its instruction and first fit hands the register to the
+# next value, so an address iadd overwrites the address of a device_load still
+# pending one instruction earlier (k48 0x14c; 263 distance-1 cases in the 82 GM
+# kernels against Apple's 12 in 2332 loads). Under the labelled hypothesis that
+# such a write interlocks, the allocator keeps a last-read source of an
+# asynchronous instruction out of the default pick until the first read of one
+# of that instruction's results (where agx_insert_waits must wait), a barrier,
+# or the block end. Only find_regs_simple's first fit changes, and only within
+# the registers already in use (no footprint growth); otherwise first fit as
+# before. Opt-in APPLE_AGX_RA_ASYNC_SRC=1 (+ _TAGS, the L1 tag list).
+RA_WAR_FIELD_ANCHOR = '''   struct phi_web_node *phi_web;
+'''
+RA_WAR_FIELD = RA_WAR_FIELD_ANCHOR + '''   /* C-WAR: last-read sources of pending asynchronous instructions */
+   BITSET_WORD *win32_war;
+'''
+RA_WAR_FIND_ANCHOR = '''   /* RC123: keep registers promised to pending phi webs free if possible,'''
+RA_WAR_FIND = '''   /* C-WAR: avoid last-read sources of pending asynchronous instructions,
+    * within the registers already used (no footprint growth) */
+   if (rctx->win32_war && cls == RA_GPR) {
+      const unsigned limit = MIN2(rctx->bound[cls], *rctx->count[cls]);
+      for (unsigned reg = 0; reg + count <= limit; reg += align) {
+         if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count) &&
+             !BITSET_TEST_COUNT(rctx->win32_war, reg, count) &&
+             !(rctx->win32_web_reserved && BITSET_TEST_COUNT(rctx->win32_web_reserved, reg, count))) {
+            *out = reg;
+            return true;
+         }
+      }
+   }
+''' + RA_WAR_FIND_ANCHOR
+RA_WAR_HELPERS_ANCHOR = '''static void
+kill_source(struct ra_ctx *rctx, const agx_instr *I, unsigned s)
+{'''
+RA_WAR_HELPERS = '''/* C-WAR (native-asahi-latency-schedule.py): opt-in, read once per process */
+uint32_t agx_win32_cs_tag(int *tagged);
+static bool
+agx_win32_ra_async_src(void)
+{
+   static int enabled = -1;
+   static unsigned count;
+   static uint32_t tags[16];
+   if (enabled < 0) {
+      const char *env = getenv("APPLE_AGX_RA_ASYNC_SRC");
+      enabled = env && env[0] == '1' && !env[1];
+      const char *t = getenv("APPLE_AGX_RA_ASYNC_SRC_TAGS");
+      count = 0;
+      if (t && *t) {
+         const char *c = t;
+         while (*c && count < 16) {
+            char *end = NULL;
+            const unsigned long v = strtoul(c, &end, 16);
+            if (end == c)
+               break;
+            tags[count++] = (uint32_t)v;
+            c = *end == ',' ? end + 1 : end;
+         }
+         if (!count)
+            count = ~0u; /* set but unparsable: select nothing */
+      }
+   }
+   if (!enabled)
+      return false;
+   if (!count)
+      return true;
+   int tagged = 0;
+   const uint32_t tag = agx_win32_cs_tag(&tagged);
+   if (count == ~0u || !tagged)
+      return false;
+   for (unsigned i = 0; i < count; ++i)
+      if (tags[i] == tag)
+         return true;
+   return false;
+}
+
+#define AGX_WIN32_WAR_MAX 16
+struct agx_win32_war_entry {
+   unsigned reg, count, dest[4], nr_dest;
+};
+
+''' + RA_WAR_HELPERS_ANCHOR
+RA_WAR_LOOP_ANCHOR = '''   agx_foreach_instr_in_block(block, I) {
+      rctx->instr = I;
+'''
+RA_WAR_LOOP = '''   /* C-WAR (native-asahi-latency-schedule.py): per-block quarantine */
+   BITSET_DECLARE(win32_war, AGX_NUM_REGS) = {0};
+   struct agx_win32_war_entry win32_war_e[AGX_WIN32_WAR_MAX];
+   unsigned win32_war_n = 0;
+   rctx->win32_war = agx_win32_ra_async_src() ? win32_war : NULL;
+
+''' + RA_WAR_LOOP_ANCHOR + '''      if (rctx->win32_war && win32_war_n) {
+         /* release at the first read of a result (the wait point) or a barrier */
+         const bool barrier = I->op == AGX_OPCODE_THREADGROUP_BARRIER || I->op == AGX_OPCODE_MEMORY_BARRIER;
+         unsigned keep = 0;
+         for (unsigned e = 0; e < win32_war_n; ++e) {
+            bool done = barrier;
+            agx_foreach_ssa_src(I, s) {
+               for (unsigned d = 0; d < win32_war_e[e].nr_dest; ++d)
+                  done |= I->src[s].value == win32_war_e[e].dest[d];
+            }
+            if (!done)
+               win32_war_e[keep++] = win32_war_e[e];
+         }
+         win32_war_n = keep;
+         BITSET_ZERO(win32_war);
+         for (unsigned e = 0; e < win32_war_n; ++e)
+            BITSET_SET_COUNT(win32_war, win32_war_e[e].reg, win32_war_e[e].count);
+      }
+'''
+RA_WAR_KILL_ANCHOR = '''      /* Free late-killed sources */
+      agx_foreach_ssa_src(I, s) {
+         if (I->src[s].kill) {
+            kill_source(rctx, I, s);
+         }
+      }
+'''
+RA_WAR_KILL = '''      /* C-WAR: quarantine the last-read register sources of an asynchronous
+       * instruction until one of its results is read */
+      if (rctx->win32_war && (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) && I->nr_dests) {
+         agx_foreach_ssa_src(I, s) {
+            if (!I->src[s].kill || I->src[s].memory || ra_class_for_index(I->src[s]) != RA_GPR ||
+                win32_war_n == AGX_WIN32_WAR_MAX)
+               continue;
+            struct agx_win32_war_entry *e = &win32_war_e[win32_war_n++];
+            e->reg = rctx->ssa_to_reg[I->src[s].value];
+            e->count = rctx->ncomps[I->src[s].value];
+            e->nr_dest = 0;
+            agx_foreach_ssa_dest(I, d) {
+               if (e->nr_dest < 4)
+                  e->dest[e->nr_dest++] = I->dest[d].value;
+            }
+            BITSET_SET_COUNT(win32_war, e->reg, e->count);
+         }
+      }
+''' + RA_WAR_KILL_ANCHOR
+
+
+
 def project_ra(text):
     if 'RC122' in text:
         raise RuntimeError('agx_register_allocate.c already projected')
@@ -1438,6 +3780,11 @@ def project_ra(text):
     text = once(text, RA_WEB_FIELD_ANCHOR, RA_WEB_FIELD)
     text = once(text, RA_WEB_BLOCK_ANCHOR, RA_WEB_BLOCK)
     text = once(text, RA_WEB_FIND_ANCHOR, RA_WEB_FIND)
+    text = once(text, RA_WAR_FIELD_ANCHOR, RA_WAR_FIELD)
+    text = once(text, RA_WAR_FIND_ANCHOR, RA_WAR_FIND)
+    text = once(text, RA_WAR_HELPERS_ANCHOR, RA_WAR_HELPERS)
+    text = once(text, RA_WAR_LOOP_ANCHOR, RA_WAR_LOOP)
+    text = once(text, RA_WAR_KILL_ANCHOR, RA_WAR_KILL)
     return text
 
 
@@ -1656,12 +4003,74 @@ def project_waits(text):
     return once(text, WAITS_ANCHOR, WAITS)
 
 
+# PO1 (ruling A, 2026-12-04): constant promotion sorts its candidates with qsort and a comparator that has ties (equal
+# use-count x inverse-size priority). qsort is not stable and its tie order is the C runtime's, so the promoted set and the
+# uniform layout differed between the guest (MSVC UCRT) and the offline fixture (host libc): fixture vs hardware receipts
+# 2308298b 2329/16970, 9aa3f9aa 943/6882, e415b41e 884/5960, and 64 of the 82 GM compute kernels change binary with the tie
+# order (tests/test_promote_constants_order.py, tests/agx_test_qsort.c). A total order removes the dependence.
+PROMOTE_ORDER_ANCHOR = """static int
+priority_compare(const void *A_, const void *B_)
+{
+   const struct constant_info *const *A = A_;
+   const struct constant_info *const *B = B_;
+
+   /* This is backwards from qsort's documentation, because we want descending
+    * order and qsort returns ascending.
+    */
+   return constant_priority(*B) - constant_priority(*A);
+}
+"""
+PROMOTE_ORDER = """/* PO1: APPLE_AGX_LATENCY_SCHED=0 stays the pinned compiler (ties as upstream) */
+static bool
+agx_win32_promote_pinned(void)
+{
+   static int pinned = -1;
+   if (pinned < 0) {
+      const char *env = getenv("APPLE_AGX_LATENCY_SCHED");
+      pinned = env && env[0] == '0' && !env[1];
+   }
+   return pinned;
+}
+
+static int
+priority_compare(const void *A_, const void *B_)
+{
+   const struct constant_info *const *A = A_;
+   const struct constant_info *const *B = B_;
+
+   /* This is backwards from qsort's documentation, because we want descending
+    * order and qsort returns ascending.
+    */
+   int pa = constant_priority(*A), pb = constant_priority(*B);
+   if (pa != pb || agx_win32_promote_pinned())
+      return pb - pa;
+
+   /* PO1 (native-asahi-latency-schedule.py): a total order, so the promoted set
+    * and the uniform layout do not depend on the C runtime's qsort tie order
+    * (MSVC UCRT on Windows vs the host libc in the offline fixture). Equal
+    * priority: the wider constant first, then the smaller value. The value is
+    * the key of the constants table, so it is unique and no two entries tie.
+    */
+   if ((*A)->align_16 != (*B)->align_16)
+      return (int)(*B)->align_16 - (int)(*A)->align_16;
+   if ((*A)->value != (*B)->value)
+      return (*A)->value < (*B)->value ? -1 : 1;
+   return 0;
+}
+"""
+
+
+def project_promote_constants(text):
+    return once(text, PROMOTE_ORDER_ANCHOR, PROMOTE_ORDER)
+
+
 FILES = {
     'src/asahi/compiler/agx_compiler.h': project_compiler_h,
     'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
     'src/asahi/compiler/agx_compile.c': project_compile,
     'src/asahi/compiler/agx_register_allocate.c': project_ra,
     'src/asahi/compiler/agx_insert_waits.c': project_waits,
+    'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
 }
 
 

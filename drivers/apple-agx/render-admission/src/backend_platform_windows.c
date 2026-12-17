@@ -5,6 +5,7 @@
 #include "render_rc_progress.h"
 #include "render_depth2_drill.h"
 #include "render_gpu_perf.h"
+#include "render_gpu_perf_hist.h"
 #include "render_gpu_recovery_snapshot.h"
 #include "render_preempt_trace.h"
 #include "render_ov2.h"
@@ -21,9 +22,11 @@
 #include "apple_agx_gpuva_b1_completion.h"
 #endif
 #include "apple_agx_hwdata_profile.h"
+#include "apple_agx_power_model.h"
 #include "apple_agx_firmware_start_receipt.h"
 #include "apple_agx_core_topology.h"
 #include "apple_agx_fw_rx_receipt.h"
+#include "apple_agx_ta_core_mask.h"
 
 #define ADMISSION_PLATFORM_TAG 'pRGA'
 /* rc81: processor indexes with a known efficiency class (J313: 8). */
@@ -174,6 +177,13 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * each job completion (JobTimingLock). */
   ADMISSION_GPU_PERF_STATE GpuPerf;
   ADMISSION_GPU_PERF_STATE GpuPerfSnapshot;
+  /* GP1c (instrument only): temp x target and power x target histograms at
+   * every job completion (JobTimingLock), and the live fast-die words of
+   * HwDataA and Globals read at the 2-s export; render_gpu_perf_hist.h. */
+  ADMISSION_GPU_PERF_HIST GpuPerfHist;
+  ADMISSION_GPU_PERF_HIST GpuPerfHistSnapshot;
+  ADMISSION_FAST_DIE_LIVE FastDieLive;
+  ADMISSION_FAST_DIE_LIVE FastDieLiveSnapshot;
   /* GPU timestamps of completed jobs, by fence (JobTimingLock). */
   ADMISSION_GPU_TIMESTAMP_RING GpuTimestamps;
   ADMISSION_GPU_COMPLETION_RING GpuCompletions;
@@ -211,6 +221,8 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * diagnostics-off export of Wom1IrqRx and Wom1JobPoll. */
   volatile LONG IrqOverflowLatch;
   ULONGLONG IrqRxExportQpc;
+  /* GP1: QPC of the last Wom1GpuPerf export without Wom1JobDiagnostics. */
+  ULONGLONG GpuPerfExportQpc;
   /* Wom1FwRx (receipt-only, with Wom1JobDiagnostics): the firmware->host
    * channels the KMD does not drain (stats, ktrace, fwlog), sampled
    * read-only at each export (apple_agx_fw_rx_receipt.h). */
@@ -241,6 +253,21 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ULONG Depth2FallbackDrillBuiltCount;
   PEX_TIMER JobPollTimer;
   KEVENT JobPollTimerEvent;
+  /* Arrival wake (Wom1JobArrivalWake, default on; REG_DWORD 0 turns it off;
+   * render_job_ahead.h): the fence the worker polls (0 = none) and whether
+   * its successor is bound, written by the worker; the head already woken
+   * for and the pending wake, written by the arrival path; the receipt. */
+  BOOLEAN ArrivalWake;
+  volatile LONG ArrivalPollFence;
+  volatile LONG ArrivalPollBound;
+  volatile LONG ArrivalWakePending;
+  ULONG ArrivalWokenFence;
+  struct { ULONG Version, Bytes, Wakes, Consumed, LastFence; } ArrivalReceipt;
+  ULONGLONG ArrivalExportQpc;
+  /* KIT-ARW (measurement plumbing): Wom1ArrivalWakeLive=1, read once at start,
+   * lets the worker re-read Wom1JobArrivalWake at an idle boundary (1 s). */
+  BOOLEAN ArrivalLive;
+  ULONGLONG ArrivalReadUs;
 #endif
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)
   volatile LONG B1Active;
@@ -441,6 +468,35 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
    * when the value is absent. */
   ULONG PerfTgtUtilization;
   ULONG PerfTgtReceipt;
+  /* TH1 (GPU-THERM-1, default absent): REG_DWORD Wom1FastDieReleaseCc, 7500..9380 (0.01 C), written to BOTH firmware
+   * copies of the fast-die0 release temperature (HwDataA 0x8b4 and Globals/RegionC 0x8a6c, AgxFastDieReleaseApply)
+   * after the profile copy and before the firmware starts. FastDieReleaseReceipt: ADMISSION_GPU_PERF_TH1_APPLIED /
+   * _IGNORED, or 0 when the value is absent; it rides in every Wom1GpuPerf sample. */
+  ULONG FastDieReleaseCc;
+  ULONG FastDieReleaseReceipt;
+  /* HWS3 (INITDATA-DIFF-13.5, default absent): REG_DWORD Wom1Hws3Off = 1 turns HwDataShared3 off in BOTH firmware
+   * copies (HwDataA 0x407c, Globals/RegionC 0x90f0; AgxHws3OffApply) after the profile copy and before the firmware
+   * starts - macOS 13.5's and Asahi's form on t8103. Hws3Receipt: ADMISSION_GPU_PERF_HWS3_APPLIED / _IGNORED, or 0
+   * when absent; it rides in every Wom1GpuPerf sample. */
+  ULONG Hws3Off;
+  ULONG Hws3Receipt;
+  /* CAL1 (CAL1-SOURCE, default absent): REG_DWORD Wom1PowerModel = 1 writes the GPU power model as macOS builds it
+   * (apple_agx_power_model.h: max_power, k, rel_max_powers, hws1 from the boot snapshot's perf-states; leak from the
+   * GPU eFuse when handed over, else today's 1000 / 45; power_zones[0] filter order; voltages_sram columns) to HwDataA,
+   * HwDataB and Globals/RegionC, all or nothing, after the profile copy and before the firmware starts.
+   * PowerModelReceipt: ADMISSION_GPU_PERF_CAL1_* or 0 when absent; it rides in every Wom1GpuPerf sample. */
+  ULONG PowerModel;
+  ULONG PowerModelReceipt;
+  /* C4 / B8, the default since EXP3016-3019 (NO_EFFECT, KEEP on parity): every TA work item's core_mask carries the
+   * present-core mask (the raw CORE_MASK registers, Asahi core_masks_packed; apple_agx_ta_core_mask.h) instead of the
+   * template's all-ones. TaCoreMaskPacked is derived at the first power-on from the ID registers; TaCoreMaskReceipt:
+   * ADMISSION_GPU_PERF_TACM_APPLIED (at least one TA job carried it) / _IGNORED (topology or layout refused;
+   * TaCoreMaskRefusal says which); it rides in every Wom1GpuPerf sample. A refusal (fail-safe) leaves the template
+   * words and the job: on a G14 / G14X part the G13 topology check refuses, so the template's all-ones stays. */
+  ULONG TaCoreMaskReceipt;
+  ULONG TaCoreMaskRefusal;
+  BOOLEAN TaCoreMaskReady;
+  APPLE_AGX_U32 TaCoreMaskPacked[APPLE_AGX_G13_V13_5_TA_CORE_MASK_WORDS];
   ADMISSION_JOB_WINDOW_OV2_RECEIPT Ov2Receipt;
   /* QPC of the last Wom1Ov2Receipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov2ExportQpc;
@@ -544,6 +600,16 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
 #define ADMISSION_JOB_AHEAD_BUILD 1
 #else
 #define ADMISSION_JOB_AHEAD_BUILD 0
+#endif
+/* KIT-ARW measurement plumbing (the in-boot re-read of Wom1JobArrivalWake
+ * under Wom1ArrivalWakeLive=1 and the Wom1ArrivalWake receipt export, ~1 ms
+ * registry write at most every 2 s on the job worker): experiment recipe
+ * only (APPLE_AGX_ARRIVAL_WAKE_MEASURE), never the standing class. The wake
+ * itself (default on, REG_DWORD Wom1JobArrivalWake=0 off) is standing. */
+#if ADMISSION_JOB_AHEAD_BUILD && defined(APPLE_AGX_ARRIVAL_WAKE_MEASURE)
+#define ADMISSION_ARRIVAL_MEASURE_BUILD 1
+#else
+#define ADMISSION_ARRIVAL_MEASURE_BUILD 0
 #endif
 
 C_ASSERT(sizeof(ADMISSION_GPU_RTKIT_SNAPSHOT) == 80);
@@ -1148,16 +1214,24 @@ static VOID AdmissionGpuPerfSampleWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
   const APPLE_AGX_MEMORY_OBJECT *hwdata;
   ADMISSION_GPU_PERF_SAMPLE sample;
   KIRQL oldIrql;
+  /* GP1 (EXP2816 DRIFT1, 2026-11-20): sampled with or without
+   * Wom1JobDiagnostics - EXP2103's 7 % came from un-throttled exports, not
+   * from this sample (a few loads of HwDataA per completed job). Off only
+   * with Wom1GpuPerfReceipt = 0. */
   if (runtime->GpuPerfOff) return;
-  if (!runtime->JobDiagnostics) return;
   hwdata =
       &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryHwdataA];
   if (!AdmissionGpuPerfRead(hwdata->CpuAddress, hwdata->Length,
                             AdmissionJobQpc(), &sample))
     return;
   sample.Reserved |= runtime->PerfTgtReceipt;
+  sample.Reserved |= runtime->FastDieReleaseReceipt;
+  sample.Reserved |= runtime->Hws3Receipt;
+  sample.Reserved |= runtime->PowerModelReceipt;
+  sample.Reserved |= runtime->TaCoreMaskReceipt;
   KeAcquireSpinLock(&runtime->JobTimingLock, &oldIrql);
   AdmissionGpuPerfRecord(&runtime->GpuPerf, &sample);
+  AdmissionGpuPerfHistRecord(&runtime->GpuPerfHist, &sample);
   KeReleaseSpinLock(&runtime->JobTimingLock, oldIrql);
 }
 
@@ -1624,7 +1698,8 @@ static VOID AdmissionJobTimingExportWindows(
        !runtime->CrossProcessPairs &&
        !runtime->PresentTsEnabled && !runtime->Ov2Enabled &&
        !runtime->Ov2CrossLead &&
-       !runtime->Ov5Waiver && !runtime->Ov5DrillEnabled) ||
+       !runtime->Ov5Waiver && !runtime->Ov5DrillEnabled &&
+       (runtime->GpuPerfOff || runtime->GpuPerf.Samples == 0u)) ||
       runtime->Adapter->PhysicalDeviceObject == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL) return;
   /* EXP1117-EXP1119: every 16th job this export (registry set and flush,
@@ -1739,6 +1814,52 @@ static VOID AdmissionJobTimingExportWindows(
           (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
               &runtime->JobPollSnapshot, sizeof(runtime->JobPollSnapshot));
         }
+        ZwClose(key);
+        key = NULL;
+      }
+    }
+  }
+  /* GP1 (EXP2816 DRIFT1): the firmware's GPU performance state, frequency,
+   * temperature and power (Wom1GpuPerf) at most every two seconds without
+   * Wom1JobDiagnostics, on its own throttle (the 2 s rule of EXP2106). */
+  if (!runtime->JobDiagnostics && !runtime->GpuPerfOff &&
+      runtime->GpuPerf.Samples != 0u) {
+    /* Samples is read without the lock only as a "has anything been
+     * sampled" hint; the snapshot itself is copied under JobTimingLock. No
+     * lock is taken unless an export is due (one per two seconds). */
+    LARGE_INTEGER frequency;
+    const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+    if (runtime->GpuPerfExportQpc == 0ULL ||
+        now - runtime->GpuPerfExportQpc >= 2ULL * (ULONGLONG)frequency.QuadPart) {
+      KIRQL perfIrql;
+      const APPLE_AGX_MEMORY_OBJECT *liveA =
+          &runtime->Initdata.RegionBMemory.Objects[AppleAgxRegionBMemoryHwdataA];
+      const APPLE_AGX_MEMORY_OBJECT *liveG =
+          &runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->GpuPerfExportQpc = now;
+      /* GP1c: the live fast-die words, read-only, once per export (worker-owned ring). */
+      (void)AdmissionFastDieLiveRecord(&runtime->FastDieLive, liveA->CpuAddress, liveA->Length,
+          liveG->CpuAddress, liveG->Length, now);
+      KeAcquireSpinLock(&runtime->JobTimingLock, &perfIrql);
+      RtlCopyMemory(&runtime->GpuPerfSnapshot, &runtime->GpuPerf,
+          sizeof(runtime->GpuPerfSnapshot));
+      RtlCopyMemory(&runtime->GpuPerfHistSnapshot, &runtime->GpuPerfHist,
+          sizeof(runtime->GpuPerfHistSnapshot));
+      KeReleaseSpinLock(&runtime->JobTimingLock, perfIrql);
+      RtlCopyMemory(&runtime->FastDieLiveSnapshot, &runtime->FastDieLive,
+          sizeof(runtime->FastDieLiveSnapshot));
+      status = IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key);
+      if (NT_SUCCESS(status)) {
+        RtlInitUnicodeString(&name, L"Wom1GpuPerf");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->GpuPerfSnapshot, sizeof(runtime->GpuPerfSnapshot));
+        RtlInitUnicodeString(&name, L"Wom1GpuPerfHist");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->GpuPerfHistSnapshot, sizeof(runtime->GpuPerfHistSnapshot));
+        RtlInitUnicodeString(&name, L"Wom1FastDieLive");
+        (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
+            &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
         ZwClose(key);
         key = NULL;
       }
@@ -1945,6 +2066,9 @@ static ULONGLONG AdmissionJobPollBeginWindows(
 /* rc100: sleep about Us microseconds at PASSIVE_LEVEL on the
  * high-resolution timer (KeDelayExecutionThread, tick-rounded, without
  * one); the wait is bounded so a lost expiry cannot hold the worker. */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+static VOID AdmissionArrivalWakeExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime);
+#endif
 static NTSTATUS AdmissionJobPollSleepWindows(
     ADMISSION_PLATFORM_RUNTIME *runtime, ULONG us,
     LARGE_INTEGER frequency) {
@@ -1955,6 +2079,11 @@ static NTSTATUS AdmissionJobPollSleepWindows(
   if (runtime->JobPollTimer != NULL) {
     LARGE_INTEGER timeout;
     KeClearEvent(&runtime->JobPollTimerEvent);
+    /* Arrival wake: a head queued before the clear is not lost; poll now. */
+    if (InterlockedExchange(&runtime->ArrivalWakePending, 0) != 0) {
+      ++runtime->ArrivalReceipt.Consumed;
+      return STATUS_SUCCESS;
+    }
     (void)ExSetTimer(runtime->JobPollTimer, interval.QuadPart, 0LL, NULL);
     timeout.QuadPart = interval.QuadPart - 20000LL;
     status = KeWaitForSingleObject(&runtime->JobPollTimerEvent, Executive,
@@ -2006,6 +2135,9 @@ static NTSTATUS AdmissionJobPollWaitWindows(
     runtime->IrqRx.WaitEarly++;
   else
     runtime->IrqRx.WaitTimeout++;
+  /* Arrival wake: the event ended (or will end) this wait; consume it. */
+  if (InterlockedExchange(&runtime->ArrivalWakePending, 0) != 0)
+    ++runtime->ArrivalReceipt.Consumed;
   after = KeQueryPerformanceCounter(NULL);
   if (frequency.QuadPart > 0)
     AdmissionJobPollNoteSleep(&runtime->JobPoll, us,
@@ -3440,6 +3572,18 @@ static unsigned char AdmissionFirmwarePowerOn(
       runtime->Adapter->GpuCoreMask = mask;
     }
   }
+  /* C4 / B8 (default): the packed masks from the same ID registers (read above,
+   * or at an earlier power-on). */
+  if (runtime->Adapter != NULL &&
+      !runtime->TaCoreMaskReady && runtime->TaCoreMaskRefusal == 0u) {
+    const ULONG *id = runtime->Adapter->GpuIdRegisters;
+    runtime->TaCoreMaskRefusal = AppleAgxTaCoreMaskPacked(id[0], id[1], id[2],
+        id[3], id[4], runtime->TaCoreMaskPacked);
+    if (runtime->TaCoreMaskRefusal == APPLE_AGX_TA_CORE_MASK_OK)
+      runtime->TaCoreMaskReady = TRUE;
+    else
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
   runtime->Powered = TRUE;
   return 1u;
 }
@@ -3630,6 +3774,32 @@ static unsigned char AdmissionRetainedPublishGraph(
     if(runtime->PerfTgtUtilization)
       runtime->PerfTgtReceipt=AgxHwdataPerfTargetApply(hwdata_a->CpuAddress,hwdata_a->Length,
           runtime->PerfTgtUtilization)?ADMISSION_GPU_PERF_TGT_APPLIED:ADMISSION_GPU_PERF_TGT_IGNORED;
+    /* TH1: one value, both copies (HwDataA + Globals/RegionC) or neither; the RegionC CPU content is complete here. */
+    if(runtime->FastDieReleaseCc) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->FastDieReleaseReceipt=AgxFastDieReleaseApply(hwdata_a->CpuAddress,hwdata_a->Length,
+          region_c->CpuAddress,region_c->Length,runtime->FastDieReleaseCc)?
+          ADMISSION_GPU_PERF_TH1_APPLIED:ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+    /* HWS3: macOS's off form, both copies (HwDataA + Globals/RegionC) or neither. */
+    if(runtime->Hws3Off) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      runtime->Hws3Receipt=AgxHws3OffApply(hwdata_a->CpuAddress,hwdata_a->Length,region_c->CpuAddress,
+          region_c->Length)?ADMISSION_GPU_PERF_HWS3_APPLIED:ADMISSION_GPU_PERF_HWS3_IGNORED;
+    }
+    /* CAL1: the whole power model in HwDataA + HwDataB + Globals/RegionC, or nothing. The GPU eFuse word is not yet
+     * handed over by m1n1 (CAL1-SOURCE: launch-contract field pending), so the leak coefficients keep 1000 / 45 and
+     * the receipt carries no LEAK_FUSE bit. */
+    if(runtime->PowerModel) {
+      APPLE_AGX_MEMORY_OBJECT *region_c=&runtime->Initdata.DataObjects[AppleAgxInitdataMemoryRegionC];
+      AGX_POWER_MODEL model;
+      runtime->PowerModelReceipt=ADMISSION_GPU_PERF_CAL1_IGNORED;
+      if(AgxPowerModelBuild(&runtime->Snapshot,0,0ULL,0ULL,8u,&model) &&
+         AgxPowerModelApply(hwdata_a->CpuAddress,hwdata_a->Length,hwdata_b->CpuAddress,hwdata_b->Length,
+             region_c->CpuAddress,region_c->Length,&model))
+        runtime->PowerModelReceipt=ADMISSION_GPU_PERF_CAL1_APPLIED|
+            (model.LeakSource==AGX_POWER_LEAK_FUSE?ADMISSION_GPU_PERF_CAL1_LEAK_FUSE:0u);
+    }
   }
   result=AppleAgxContext0BrokerMap(&runtime->Context0Lease,&runtime->Initdata,&io,
       runtime->RetainedEpoch,runtime->RetainedRoot,AdmissionContext0Ipa,runtime);
@@ -4180,7 +4350,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportDoorbell(
   ULONGLONG message;
   ULONGLONG deadline;
   /* The pipe doorbells of the bound group-1 channels (Asahi gpu.rs run_job:
-   * pipe type | priority << 2 -> vertex 4, fragment 5, compute 6) and the
+   * pipe type | priority << 2 -> priority 2: vertex 8, fragment 9, compute 10) and the
    * device-control doorbell. */
   if (runtime == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
       runtime->Rtkit.Running == APPLE_AGX_RTKIT_FALSE ||
@@ -4948,6 +5118,29 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBuildTaComputeBarrier(
   return APPLE_AGX_BACKEND_TRUE;
 }
 
+/* C4 / B8: the present-core mask in this job's TA work item (template object 19),
+ * after the arena's per-job retarget and before StageJob. The template words
+ * are restored by every Prepare / snapshot restore, so this runs per job. A
+ * refusal (layout guard, short object) keeps the template words and the job.
+ * Default since EXP3016-3019 (no switch). */
+static VOID AdmissionTaCoreMaskApplyWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  APPLE_AGX_EXP208_RELOCATION_OBJECT *ta;
+  APPLE_AGX_U32 result;
+  if (runtime == NULL || !runtime->TaCoreMaskReady || runtime->Adapter == NULL)
+    return;
+  ta = &runtime->Adapter->BackendImage.Objects[APPLE_AGX_EXP208_TA_WORK_OBJECT];
+  result = AppleAgxTaCoreMaskApply(ta->Data, ta->Size, runtime->TaCoreMaskPacked);
+  if (result == APPLE_AGX_TA_CORE_MASK_OK) {
+    if (runtime->TaCoreMaskReceipt == 0u)
+      runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_APPLIED;
+  } else {
+    /* sticky: one refused layout disables the lever for this start */
+    runtime->TaCoreMaskReady = FALSE;
+    runtime->TaCoreMaskRefusal = result;
+    runtime->TaCoreMaskReceipt = ADMISSION_GPU_PERF_TACM_IGNORED;
+  }
+}
+
 static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
     void *Context, const unsigned char *SubmissionBytes,
     APPLE_AGX_BACKEND_U32 SubmissionByteCount,
@@ -5024,6 +5217,7 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
           Submission->Submission.Fence,
           runtime->Adapter->G3RetainedSlots ? ADMISSION_GPUVA_G3_JOB_VM_SLOT : 0u))
     goto BuildFailure;
+  AdmissionTaCoreMaskApplyWindows(runtime);
   if (!AdmissionBackendImageStageJob(
           &runtime->Adapter->BackendImage,
           Submission->Submission.Fence, TaEvent, D3Event,
@@ -6375,9 +6569,16 @@ static APPLE_AGX_BACKEND_BOOL AdmissionBackendRetire(
   return retired ? APPLE_AGX_BACKEND_TRUE : APPLE_AGX_BACKEND_FALSE;
 }
 
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+static VOID AdmissionArrivalWakeRereadWindows(ADMISSION_PLATFORM_RUNTIME *Runtime);
+#endif
 static VOID AdmissionPlatformWorkerFinished(
     ADMISSION_PLATFORM_RUNTIME *Runtime) {
   KIRQL oldIrql;
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+  /* KIT-ARW: a worker-idle boundary (the job's poll ended). */
+  AdmissionArrivalWakeRereadWindows(Runtime);
+#endif
   KeAcquireSpinLock(&Runtime->Adapter->SchedulerLock, &oldIrql);
   InterlockedExchange(&Runtime->WorkScheduled, 0);
   KeReleaseSpinLock(&Runtime->Adapter->SchedulerLock, oldIrql);
@@ -6874,6 +7075,8 @@ static VOID AdmissionJobAheadPrebindWindows(ADMISSION_CONTEXT *adapter,
   AdmissionJobAheadStateWindows(runtime, fence, &ahead);
   bound = AdmissionG4PendingPrebindHead(adapter, &ahead, &refusal);
   *Done = bound;
+  /* Arrival wake: the polled job's successor is bound; no wake needed. */
+  if (bound) InterlockedExchange(&runtime->ArrivalPollBound, 1);
   if (refusal == 28u || refusal == 29u) *Done = TRUE;
   /* rc95 receipt mode: the depth-2 decision at the earliest point. */
   if (bound && runtime->JobDiagnostics && runtime->JobDepth2 && !runtime->Depth2Noted)
@@ -8072,6 +8275,11 @@ AdoptedKicked:
 #endif
 
   pollStart = KeQueryPerformanceCounter(&pollFrequency);
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake: this worker now polls description.Fence. */
+  InterlockedExchange(&runtime->ArrivalPollBound, prebindDone ? 1 : 0);
+  InterlockedExchange(&runtime->ArrivalPollFence, (LONG)description.Fence);
+#endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   pollKey = AdmissionJobPollBeginWindows(runtime, &description,
                                          &pollPredictedUs);
@@ -8446,6 +8654,11 @@ AdoptedKicked:
       break;
     }
   }
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake: the poll of description.Fence ended. */
+  InterlockedExchange(&runtime->ArrivalPollFence, 0);
+  InterlockedExchange(&runtime->ArrivalPollBound, 0);
+#endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* rc100: learn the job's duration, count the poll (Wom1JobPoll).
    * rc102: a job that ended; its duration is learned only at depth 1
@@ -8535,8 +8748,14 @@ AdoptedKicked:
       runtime->Ov5DrillEnabled ||
       runtime->Ov5Waiver ||
       /* default-on plan: Wom1IrqRx / Wom1JobPoll whenever the line is listed */
-      adapter->MailboxInterruptVector != 0u)
+      adapter->MailboxInterruptVector != 0u ||
+      /* GP1 (EXP2827): Wom1GpuPerf without diagnostics - its own 2 s
+       * throttle is inside; no call before the first sample or when off */
+      (!runtime->GpuPerfOff && runtime->GpuPerf.Samples != 0u))
     AdmissionJobTimingExportWindows(runtime);
+#endif
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+  AdmissionArrivalWakeExportWindows(runtime);
 #endif
 #if ADMISSION_JOB_AHEAD_BUILD
   /* rc90 step 3: N's completion is reported; take N+1 without the
@@ -8726,6 +8945,129 @@ _Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeSubmit(
                     DelayedWorkQueue, Context);
   }
   return TRUE;
+}
+
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+static ULONG AdmissionPlatformSwitchRead(ADMISSION_CONTEXT *Context,
+                                         PCWSTR ValueName, ULONG *Value);
+/* KIT-ARW: re-read Wom1JobArrivalWake at a worker-idle boundary, at most once
+ * a second, only with Wom1ArrivalWakeLive=1 (render_job_ahead.h). A failed
+ * read keeps the last value; a flip drops a pending wake and the once-latch. */
+static VOID AdmissionArrivalWakeRereadWindows(ADMISSION_PLATFORM_RUNTIME *Runtime) {
+  ADMISSION_JOB_AHEAD_REREAD due;
+  ADMISSION_JOB_AHEAD_ARRIVAL_SWITCH sw;
+  ADMISSION_CONTEXT *adapter;
+  LARGE_INTEGER frequency;
+  ULONGLONG qpc;
+  ULONG value = 0u, readStatus;
+  KIRQL oldIrql;
+  if (Runtime == NULL || !Runtime->ArrivalLive || Runtime->Adapter == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  adapter = Runtime->Adapter;
+  qpc = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (frequency.QuadPart <= 0) return;
+  RtlZeroMemory(&due, sizeof(due));
+  due.Live = 1u;
+  due.WorkerBusy = InterlockedCompareExchange(&Runtime->ArrivalPollFence, 0, 0) != 0 ? 1u : 0u;
+  /* No job is polled: a flag left from a finished poll is stale. */
+  if (!due.WorkerBusy) InterlockedExchange(&Runtime->ArrivalWakePending, 0);
+  due.WakePending = InterlockedCompareExchange(&Runtime->ArrivalWakePending, 0, 0) != 0 ? 1u : 0u;
+  KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
+  due.SuccessorBound = adapter->G4PendingCount != 0u &&
+      adapter->G4Pending[adapter->G4PendingHead].State == AdmissionG4PendingPrebound
+      ? 1u : 0u;
+  KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
+  due.NowUs = qpc * 1000000ULL / (ULONGLONG)frequency.QuadPart;
+  if (due.NowUs == 0ULL) due.NowUs = 1ULL;
+  due.LastReadUs = Runtime->ArrivalReadUs;
+  if (!AdmissionJobAheadArrivalRereadDue(&due)) return;
+  Runtime->ArrivalReadUs = due.NowUs;
+  readStatus = AdmissionPlatformSwitchRead(adapter, L"Wom1JobArrivalWake", &value);
+  KeAcquireSpinLock(&adapter->SchedulerLock, &oldIrql);
+  sw.Enabled = Runtime->ArrivalWake ? 1u : 0u;
+  sw.WakePending = InterlockedCompareExchange(&Runtime->ArrivalWakePending, 0, 0) != 0 ? 1u : 0u;
+  sw.WokenFence = Runtime->ArrivalWokenFence;
+  AdmissionJobAheadArrivalSwitchSet(&sw,
+      AdmissionJobAheadArrivalApply(sw.Enabled, readStatus, value));
+  Runtime->ArrivalWake = sw.Enabled ? TRUE : FALSE;
+  Runtime->ArrivalWokenFence = sw.WokenFence;
+  InterlockedExchange(&Runtime->ArrivalWakePending, sw.WakePending ? 1 : 0);
+  KeReleaseSpinLock(&adapter->SchedulerLock, oldIrql);
+}
+#endif
+
+/* Arrival wake (render_job_ahead.h). The dispatch wakes only an idle worker
+ * (WorkScheduled 0 -> 1); a worker polling a running job learns of a new
+ * head at its next poll wake. Set its poll event once for an unbound head
+ * that the prebind could take now; the worker's next iteration binds it.
+ * The kick of that head stays at the running job's completion. */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+/* Arrival wake receipt Wom1ArrivalWake {version 1, bytes, wakes, consumed,
+ * last fence}: its own export, at most every 2 s, never flushed (an export
+ * costs ~1 ms, EXP1117), PASSIVE level only. */
+static VOID AdmissionArrivalWakeExportWindows(ADMISSION_PLATFORM_RUNTIME *runtime) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  LARGE_INTEGER frequency;
+  ULONGLONG now;
+  if (runtime == NULL || !runtime->ArrivalWake || runtime->Adapter == NULL ||
+      runtime->Adapter->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (runtime->ArrivalExportQpc != 0ULL &&
+      now - runtime->ArrivalExportQpc < 2ULL * (ULONGLONG)frequency.QuadPart) return;
+  runtime->ArrivalExportQpc = now;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(runtime->Adapter->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  RtlInitUnicodeString(&name, L"Wom1ArrivalWake");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->ArrivalReceipt,
+                      sizeof(runtime->ArrivalReceipt));
+  ZwClose(key);
+}
+#endif
+
+_Use_decl_annotations_ VOID AdmissionPlatformRuntimeArrival(
+    ADMISSION_CONTEXT *Context, ULONG Fence) {
+#if ADMISSION_JOB_AHEAD_BUILD
+  ADMISSION_PLATFORM_RUNTIME *runtime =
+      Context != NULL
+          ? (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime
+          : NULL;
+  ADMISSION_JOB_AHEAD_ARRIVAL arrival;
+  const ADMISSION_G4_PENDING *head;
+  KIRQL oldIrql;
+  unsigned int wake;
+  if (runtime == NULL || !runtime->ArrivalWake || runtime->JobPollTimer == NULL)
+    return;
+  RtlZeroMemory(&arrival, sizeof(arrival));
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  head = Context->G4PendingCount != 0u ?
+      &Context->G4Pending[Context->G4PendingHead] : NULL;
+  arrival.Enabled = 1u;
+  arrival.RunningFence =
+      (unsigned int)InterlockedCompareExchange(&runtime->ArrivalPollFence, 0, 0);
+  arrival.WorkerPolling = arrival.RunningFence != 0u ? 1u : 0u;
+  arrival.SuccessorBound =
+      InterlockedCompareExchange(&runtime->ArrivalPollBound, 0, 0) != 0 ? 1u : 0u;
+  arrival.HeadFence = head != NULL ? head->Fence : 0u;
+  arrival.HeadState = head != NULL ? (unsigned int)head->State : 0u;
+  arrival.QueuedFence = AppleAgxSchedulerQueuedFence(&Context->Scheduler, 0u, 0u);
+  arrival.WokenFence = runtime->ArrivalWokenFence;
+  wake = AdmissionJobAheadArrivalWake(&arrival);
+  if (wake) {
+    runtime->ArrivalWokenFence = arrival.HeadFence;
+    ++runtime->ArrivalReceipt.Wakes;
+    runtime->ArrivalReceipt.LastFence = Fence;
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  if (wake) {
+    InterlockedExchange(&runtime->ArrivalWakePending, 1);
+    KeSetEvent(&runtime->JobPollTimerEvent, IO_NO_INCREMENT, FALSE);
+  }
+#else
+  UNREFERENCED_PARAMETER(Context);
+  UNREFERENCED_PARAMETER(Fence);
+#endif
 }
 
 static NTSTATUS AdmissionPlatformDestroy(
@@ -8941,6 +9283,40 @@ static ULONG AdmissionDepth2DrillConsumeWindows(ADMISSION_CONTEXT *Context) {
 
 /* EXP2014: a default-on feature reads its device value the other way round:
  * only an explicit REG_DWORD 0 turns it off. */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+/* KIT-ARW: REG_DWORD read with three outcomes (failed / absent / present). */
+static ULONG AdmissionPlatformSwitchRead(ADMISSION_CONTEXT *Context,
+                                         PCWSTR ValueName, ULONG *Value) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u, result = ADMISSION_JOB_AHEAD_READ_FAILED;
+  NTSTATUS status;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION info =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Value != NULL) *Value = 0u;
+  if (Context == NULL || Value == NULL || Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return ADMISSION_JOB_AHEAD_READ_FAILED;
+  RtlInitUnicodeString(&name, ValueName);
+  status = ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                           info, sizeof(data.Buffer), &bytes);
+  if (status == STATUS_OBJECT_NAME_NOT_FOUND) {
+    result = ADMISSION_JOB_AHEAD_READ_ABSENT;
+  } else if (NT_SUCCESS(status) && info->Type == REG_DWORD &&
+             info->DataLength == sizeof(ULONG)) {
+    *Value = *(const ULONG *)info->Data;
+    result = ADMISSION_JOB_AHEAD_READ_PRESENT;
+  }
+  ZwClose(key);
+  return result;
+}
+#endif
+
 static BOOLEAN AdmissionPlatformSwitchDisabled(ADMISSION_CONTEXT *Context,
                                               PCWSTR ValueName) {
   HANDLE key = NULL;
@@ -9088,6 +9464,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         (ULONGLONG)frequency.QuadPart);
     AdmissionGpuPerfInitialize(&runtime->GpuPerf,
         (ULONGLONG)frequency.QuadPart);
+    AdmissionGpuPerfHistInitialize(&runtime->GpuPerfHist,
+        (ULONGLONG)frequency.QuadPart);
+    AdmissionFastDieLiveInitialize(&runtime->FastDieLive);
     AdmissionJobTopologyWindows(runtime, NULL, 0u, NULL);
   }
 #endif
@@ -9225,6 +9604,45 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
         runtime->PerfTgtReceipt = ADMISSION_GPU_PERF_TGT_IGNORED;
     }
   }
+  /* TH1: as PT1 - read before the firmware provider is started; out of range is reported, never applied. */
+  {
+    ULONG cc = 0u;
+    runtime->FastDieReleaseCc = 0u;
+    runtime->FastDieReleaseReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1FastDieReleaseCc", &cc)) {
+      if (AgxFastDieReleaseValid(cc))
+        runtime->FastDieReleaseCc = cc;
+      else
+        runtime->FastDieReleaseReceipt = ADMISSION_GPU_PERF_TH1_IGNORED;
+    }
+  }
+  /* HWS3: as TH1 - read before the firmware provider is started; any value but 1 is reported, never applied. */
+  {
+    ULONG off = 0u;
+    runtime->Hws3Off = 0u;
+    runtime->Hws3Receipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1Hws3Off", &off)) {
+      if (off == 1u)
+        runtime->Hws3Off = 1u;
+      else
+        runtime->Hws3Receipt = ADMISSION_GPU_PERF_HWS3_IGNORED;
+    }
+  }
+  /* CAL1: as TH1 - read before the firmware provider is started; any value but 1 is reported, never applied. */
+  {
+    ULONG on = 0u;
+    runtime->PowerModel = 0u;
+    runtime->PowerModelReceipt = 0u;
+    if (AdmissionPlatformDwordValue(Context, L"Wom1PowerModel", &on)) {
+      if (on == 1u)
+        runtime->PowerModel = 1u;
+      else
+        runtime->PowerModelReceipt = ADMISSION_GPU_PERF_CAL1_IGNORED;
+    }
+  }
+  /* C4 / B8 (default, no switch): the mask itself comes from the first power-on. */
+  runtime->TaCoreMaskReceipt = 0u;
+  runtime->TaCoreMaskRefusal = 0u;
 #endif
 #if defined(ADMISSION_OV2_ON)
   /* OV2 (default off): REG_DWORD Wom1Ov2NoHazardLead = 1, only on Q2c. The
@@ -9634,6 +10052,40 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->Initdata.RenderSharedMemory.ManagerEvictContext = runtime;
 #endif
   RtlZeroMemory(&runtime->RcCurrent, sizeof(runtime->RcCurrent));
+#if ADMISSION_JOB_AHEAD_BUILD
+  /* Arrival wake (render_job_ahead.h): on with build-ahead; only REG_DWORD 0
+   * turns it off (the kill switch). */
+  runtime->ArrivalWake = runtime->JobAhead &&
+      !AdmissionPlatformSwitchDisabled(Context, L"Wom1JobArrivalWake") ? TRUE : FALSE;
+  runtime->ArrivalReceipt.Version = 1u;
+  runtime->ArrivalReceipt.Bytes = (ULONG)sizeof(runtime->ArrivalReceipt);
+  /* KIT-ARW gate (absent = read once, as standing behaviour). */
+#if ADMISSION_ARRIVAL_MEASURE_BUILD
+  runtime->ArrivalLive = runtime->JobAhead &&
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1ArrivalWakeLive") ? TRUE : FALSE;
+#else
+  runtime->ArrivalLive = FALSE;
+#endif
+  runtime->ArrivalReadUs = 0ULL;
+#endif
+  /* L1b: report whether interrupt-driven completion is armed, inert (no
+   * ACPI mailbox line) or disabled, once per start (after the switch block, outside the depth-2 host models), independent of
+   * Wom1JobDiagnostics (render_mailbox_isr.h AdmissionIrqCompletionState).
+   * Receipt only: nothing reads it back. */
+  if (Context->PhysicalDeviceObject != NULL) {
+    HANDLE stateKey = NULL;
+    if (NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+            PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &stateKey))) {
+      UNICODE_STRING stateName;
+      ULONG stateValue = (ULONG)AdmissionIrqCompletionState(
+          Context->MailboxInterruptVector != 0u ? 1 : 0,
+          runtime->IrqCompletion ? 1 : 0);
+      RtlInitUnicodeString(&stateName, L"Wom1IrqCompletionState");
+      (void)ZwSetValueKey(stateKey, &stateName, 0u, REG_DWORD, &stateValue,
+                          (ULONG)sizeof(stateValue));
+      ZwClose(stateKey);
+    }
+  }
   RtlZeroMemory(&runtime->RcReceipt, sizeof(runtime->RcReceipt));
   AdmissionRcInitialize(&runtime->RcReceipt);
   RtlZeroMemory(&runtime->RcDecisions, sizeof(runtime->RcDecisions));
@@ -9846,6 +10298,52 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStop(
   Context->PlatformRuntime = NULL;
   ExFreePoolWithTag(runtime, ADMISSION_PLATFORM_TAG);
   return STATUS_SUCCESS;
+}
+
+/* RQ-1 (EXP3181): RemoveDevice's first step. The head of
+ * AdmissionPlatformDestroy without its refusals: Stopping refuses new jobs,
+ * the worker gets 2 s to go idle, then the job thread is told to stop and
+ * waited for (2 s) and the job poll timer is deleted (waiting for a running
+ * callback). Firmware, mailbox and mappings stay for Destroy, which skips
+ * what is gone. FALSE: a worker or the thread was still running. */
+_Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeQuiesce(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  LARGE_INTEGER timeout;
+  KIRQL oldIrql;
+  BOOLEAN idle;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return FALSE;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime;
+  if (runtime == NULL)
+    return TRUE;
+  InterlockedExchange(&runtime->Stopping, 1);
+  timeout.QuadPart = -20000000LL;
+  if (runtime->WorkItem != NULL)
+    (void)KeWaitForSingleObject(&runtime->WorkIdle, Executive, KernelMode,
+                                FALSE, &timeout);
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  idle = InterlockedCompareExchange(&runtime->WorkScheduled, 0, 0) == 0 &&
+         InterlockedCompareExchange(&runtime->WorkersActive, 0, 0) == 0;
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  if (!idle)
+    return FALSE;
+  if (runtime->JobThreadObject != NULL) {
+    InterlockedExchange(&runtime->JobThreadStop, 1);
+    KeSetEvent(&runtime->JobThreadWake, IO_NO_INCREMENT, FALSE);
+    if (KeWaitForSingleObject(runtime->JobThreadObject, Executive, KernelMode,
+                              FALSE, &timeout) != STATUS_SUCCESS)
+      return FALSE;
+    ObDereferenceObject(runtime->JobThreadObject);
+    runtime->JobThreadObject = NULL;
+  }
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (runtime->JobPollTimer != NULL) {
+    (void)ExDeleteTimer(runtime->JobPollTimer, TRUE, TRUE, NULL);
+    runtime->JobPollTimer = NULL;
+  }
+#endif
+  return TRUE;
 }
 
 /* TDR stage 2b: the KMD half of the warm firmware restart

@@ -109,6 +109,71 @@ AgxWin32AsahiCopyToLevel(struct pipe_context *pctx,
                      dst_addr, src_addr);
    return 1;
 }
+
+/* LVL-GPU (agx_win32_asahi_level_upload.h): the whole level tiled by one
+ * generated dispatch from the linear source rows (agx_win32_level_tile.cl:
+ * one invocation per destination element, zero outside the image). */
+int
+AgxWin32AsahiTileToLevel(struct pipe_context *pctx,
+                         struct pipe_resource *texture, unsigned level,
+                         unsigned layer, struct pipe_resource *src,
+                         uint64_t src_offset, unsigned src_pitch_B)
+{
+   if (!pctx || !texture || !src || src->target != PIPE_BUFFER)
+      return 0;
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_resource *dst = agx_resource(texture);
+   struct agx_resource *from = agx_resource(src);
+   if (ctx->any_faults || !from->bo || !from->bo->va || !dst->bo ||
+       !dst->bo->va || level >= dst->layout.levels)
+      return 0;
+   const unsigned width_px = u_minify(dst->layout.width_px, level);
+   const unsigned height_px = u_minify(dst->layout.height_px, level);
+   const uint64_t bytes =
+      AgxWin32AsahiLevelUploadBytes(texture, level, layer, width_px, height_px);
+   const unsigned blocksize_B = bytes ? ail_get_blocksize_B(&dst->layout) : 0;
+   if (!bytes || !blocksize_B || bytes % blocksize_B ||
+       bytes / blocksize_B > UINT32_MAX || !src_pitch_B ||
+       src_pitch_B % blocksize_B || src_offset % blocksize_B)
+      return 0;
+   const unsigned w_el = util_format_get_nblocksx(texture->format, width_px);
+   const unsigned h_el = util_format_get_nblocksy(texture->format, height_px);
+   const uint64_t row_B = (uint64_t)w_el * blocksize_B;
+   if (!w_el || !h_el || src_pitch_B < row_B || src_offset > src->width0 ||
+       (uint64_t)src_pitch_B * (h_el - 1) + row_B > src->width0 - src_offset)
+      return 0;
+   const struct ail_tile tile = dst->layout.tilesize_el[level];
+   if (!tile.width_el || !tile.height_el ||
+       !util_is_power_of_two_nonzero(tile.width_el) ||
+       !util_is_power_of_two_nonzero(tile.height_el))
+      return 0;
+   const uint32_t lg_tw = util_logbase2(tile.width_el);
+   const uint32_t lg_th = util_logbase2(tile.height_el);
+   const uint32_t tpr = DIV_ROUND_UP(dst->layout.stride_el[level], tile.width_el);
+   const uint32_t elements = (uint32_t)(bytes / blocksize_B);
+   const uint32_t pitch_el = src_pitch_B / blocksize_B;
+   const uint64_t dst_addr = dst->bo->va->addr +
+      ail_get_layer_level_B(&dst->layout, layer, level);
+   const uint64_t src_addr = from->bo->va->addr + src_offset;
+   if ((dst_addr % blocksize_B) || (src_addr % blocksize_B))
+      return 0;
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (!batch)
+      return 0;
+   agx_batch_init_state(batch);
+   agx_batch_reads(batch, from);
+   agx_batch_writes(batch, dst, level);
+   const struct agx_grid grid = agx_1d(elements);
+   switch (blocksize_B) {
+   case 1: libagx_win32_tile_level_u8(batch, grid, AGX_BARRIER_ALL, dst_addr, src_addr, elements, w_el, h_el, lg_tw, lg_th, tpr, pitch_el); break;
+   case 2: libagx_win32_tile_level_u16(batch, grid, AGX_BARRIER_ALL, dst_addr, src_addr, elements, w_el, h_el, lg_tw, lg_th, tpr, pitch_el); break;
+   case 4: libagx_win32_tile_level_u32(batch, grid, AGX_BARRIER_ALL, dst_addr, src_addr, elements, w_el, h_el, lg_tw, lg_th, tpr, pitch_el); break;
+   case 8: libagx_win32_tile_level_u64(batch, grid, AGX_BARRIER_ALL, dst_addr, src_addr, elements, w_el, h_el, lg_tw, lg_th, tpr, pitch_el); break;
+   case 16: libagx_win32_tile_level_u128(batch, grid, AGX_BARRIER_ALL, dst_addr, src_addr, elements, w_el, h_el, lg_tw, lg_th, tpr, pitch_el); break;
+   default: return 0; /* not reached: blocksize is checked by AgxWin32AsahiLevelUploadBytes */
+   }
+   return 1;
+}
 '''
 
 
