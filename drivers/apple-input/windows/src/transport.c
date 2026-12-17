@@ -354,6 +354,11 @@ static NTSTATUS AiTransportProcessPacket(PAI_DEVICE_CONTEXT Context)
             }
         } else if (wire.flags == AI_PACKET_READ && wire.device == 1u) {
             AiCounterIncrement(&Context->Diagnostics.KeyboardReportCount);
+#if AI_ENABLE_TRACKPAD_CAPTURE
+            /* Raw report before validation and the Fn filter (KB3 fallback). */
+            AiTrackpadCaptureRecord(Context, 1u, message.payload,
+                                    message.payload_length);
+#endif
             if (!ai_hid_input_report_valid(
                     &Context->KeyboardInputContract, message.payload,
                     message.payload_length, NULL)) {
@@ -366,8 +371,12 @@ static NTSTATUS AiTransportProcessPacket(PAI_DEVICE_CONTEXT Context)
             AiCounterIncrement(
                 &Context->Diagnostics.KeyboardReportAcceptedCount);
             if (!Context->TransportOnly && Context->PublishKeyboard) {
+                UCHAR filtered[AI_HOTKEY_MAX_REPORT];
+                const UCHAR *report = AiBacklightFilterKeyboard(
+                    Context, message.payload, message.payload_length,
+                    filtered);
                 status = AiVhfFrontendSubmitKeyboard(
-                    Context, message.payload, message.payload_length);
+                    Context, report, message.payload_length);
                 Context->Diagnostics.KeyboardVhfLastStatus = status;
                 if (NT_SUCCESS(status))
                     AiCounterIncrement(

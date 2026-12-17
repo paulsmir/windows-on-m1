@@ -1,0 +1,65 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=HIDClass
+ClassGuid={745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
+Provider=%ProviderName%
+DriverVer=11/12/2026,0.1.0.0
+CatalogFile=AppleKbdBacklight.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ProviderName%=AppleKbdBacklightModels,NTarm64.10.0...22000
+
+[AppleKbdBacklightModels.NTarm64.10.0...22000]
+%AppleKbdBacklight.DeviceDesc%=AppleKbdBacklight_Install,ACPI\APPL0005
+
+[AppleKbdBacklight_Install.NT]
+CopyFiles=AppleKbdBacklight_CopyFiles
+
+[AppleKbdBacklight_CopyFiles]
+AppleKbdBacklight.sys
+
+[AppleKbdBacklight_Install.NT.HW]
+AddReg=AppleKbdBacklight_Hardware
+
+[AppleKbdBacklight_Hardware]
+HKR,,LowerFilters,0x00010000,"Vhf"
+; Output enabled on every boot (after KB-W). Overwrites an older read-only 0.
+HKR,,OutputEnable,0x00010001,1
+
+[AppleKbdBacklight_Install.NT.Services]
+AddService=AppleKbdBacklight,0x00000002,AppleKbdBacklight_Service
+
+[AppleKbdBacklight_Service]
+DisplayName=%AppleKbdBacklight.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleKbdBacklight.sys
+AddReg=AppleKbdBacklight_ServiceParameters
+
+; Driver-owned state that must survive a driver update or devnode removal:
+; UserLevel (the user's choice) and the FinalExit* receipt.
+[AppleKbdBacklight_ServiceParameters]
+HKR,Parameters,,0x00000010
+
+[AppleKbdBacklight_Install.NT.Wdf]
+KmdfService=AppleKbdBacklight,AppleKbdBacklight_Wdf
+
+[AppleKbdBacklight_Wdf]
+KmdfLibraryVersion=1.33
+
+[SourceDisksFiles]
+AppleKbdBacklight.sys=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[Strings]
+ProviderName="Windows on M1 Project"
+DiskName="Apple Keyboard Backlight Driver"
+AppleKbdBacklight.DeviceDesc="Apple Keyboard Backlight"
+AppleKbdBacklight.ServiceDesc="Apple Keyboard Backlight (FPWM)"

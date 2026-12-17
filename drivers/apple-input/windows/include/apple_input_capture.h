@@ -9,6 +9,9 @@
 #define AI_TRACKPAD_CAPTURE_MAX_REPORT_SIZE 512u
 #define AI_TRACKPAD_CAPTURE_TRIGGER_ANY 0u
 #define AI_TRACKPAD_CAPTURE_TRIGGER_RELEASE 1u
+/* Raw device-1 (keyboard) reports as received, before the Fn filter; the
+ * blob digest is then the keyboard descriptor digest. */
+#define AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD 2u
 #define AI_TRACKPAD_DESCRIPTOR_CAPTURE_VERSION 1u
 #define AI_TRACKPAD_DESCRIPTOR_CAPTURE_MAX_SIZE 512u
 
@@ -26,6 +29,11 @@ DEFINE_GUID(GUID_DEVINTERFACE_APPLE_INPUT_TRACKPAD_CAPTURE,
              FILE_READ_DATA | FILE_WRITE_DATA)
 #define IOCTL_AI_TRACKPAD_CAPTURE_READ_DESCRIPTOR \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x813u, METHOD_BUFFERED, \
+             FILE_READ_DATA | FILE_WRITE_DATA)
+/* Same response layout as the trackpad descriptor read; the digest field
+ * then carries the keyboard descriptor digest (KB3 descriptor dump). */
+#define IOCTL_AI_KEYBOARD_CAPTURE_READ_DESCRIPTOR \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x814u, METHOD_BUFFERED, \
              FILE_READ_DATA | FILE_WRITE_DATA)
 
 typedef struct _AI_TRACKPAD_CAPTURE_ARM_REQUEST {

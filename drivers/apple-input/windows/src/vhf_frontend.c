@@ -5,7 +5,7 @@ NTSTATUS AiVhfFrontendStart(PAI_DEVICE_CONTEXT Context)
     NTSTATUS keyboard_status = STATUS_SUCCESS;
     NTSTATUS trackpad_status;
 
-    PAGED_CODE();
+    /* PASSIVE_LEVEL (worker, D0Exit, ReleaseHardware); non-paged. */
     if (!Context || !Context->FrontendLock)
         return STATUS_INVALID_PARAMETER;
     if (Context->TransportOnly ||
@@ -87,7 +87,7 @@ NTSTATUS AiVhfFrontendSubmitTrackpad(PAI_DEVICE_CONTEXT Context,
 
 VOID AiVhfFrontendStopTrackpad(PAI_DEVICE_CONTEXT Context)
 {
-    PAGED_CODE();
+    /* PASSIVE_LEVEL (worker, D0Exit, ReleaseHardware); non-paged. */
     if (!Context || !Context->FrontendLock)
         return;
     WdfWaitLockAcquire(Context->FrontendLock, NULL);
@@ -104,7 +104,7 @@ VOID AiVhfFrontendStop(PAI_DEVICE_CONTEXT Context)
     UCHAR neutral[AI_PTP_INPUT_REPORT_SIZE];
     size_t neutral_length = 0;
 
-    PAGED_CODE();
+    /* PASSIVE_LEVEL (worker, D0Exit, ReleaseHardware); non-paged. */
     if (!Context || !Context->FrontendLock)
         return;
     WdfWaitLockAcquire(Context->FrontendLock, NULL);

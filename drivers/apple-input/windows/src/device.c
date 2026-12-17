@@ -54,6 +54,37 @@ static BOOLEAN AiReadPublishParameter(WDFDRIVER Driver, PCWSTR Name)
     return value == 0 ? FALSE : TRUE;
 }
 
+/* TRUE only when the value exists and is 0 (absent means default on). */
+static BOOLEAN AiReadParameterIsZero(WDFDRIVER Driver, PCWSTR Name)
+{
+    UNICODE_STRING value_name;
+    WDFKEY parameters_key;
+    ULONG value = 1;
+    NTSTATUS status;
+
+    status = WdfDriverOpenParametersRegistryKey(
+        Driver, KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &parameters_key);
+    if (!NT_SUCCESS(status))
+        return FALSE;
+    RtlInitUnicodeString(&value_name, Name);
+    status = WdfRegistryQueryULong(parameters_key, &value_name, &value);
+    WdfRegistryClose(parameters_key);
+    return NT_SUCCESS(status) && value == 0;
+}
+
+/* The keyboard-backlight link lives between these two (PASSIVE; all device
+ * children still alive in both). */
+static NTSTATUS AppleInputEvtDeviceSelfManagedIoInit(WDFDEVICE Device)
+{
+    return AiBacklightLinkStart(AiGetDeviceContext(Device),
+        WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)));
+}
+
+static VOID AppleInputEvtDeviceSelfManagedIoCleanup(WDFDEVICE Device)
+{
+    AiBacklightLinkStop(AiGetDeviceContext(Device));
+}
+
 NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS callbacks;
@@ -74,6 +105,8 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         AppleInputEvtDeviceD0EntryPostInterruptsEnabled;
     callbacks.EvtDeviceD0ExitPreInterruptsDisabled =
         AppleInputEvtDeviceD0ExitPreInterruptsDisabled;
+    callbacks.EvtDeviceSelfManagedIoInit = AppleInputEvtDeviceSelfManagedIoInit;
+    callbacks.EvtDeviceSelfManagedIoCleanup = AppleInputEvtDeviceSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &callbacks);
 
 #if AI_ENABLE_TRACKPAD_CAPTURE
@@ -118,6 +151,14 @@ NTSTATUS AppleInputCreateDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         Driver, L"PublishKeyboard");
     context->PublishTrackpad = AiReadPublishParameter(
         Driver, L"PublishTrackpad");
+    /* Backlight hotkeys/activity are on unless explicitly disabled. */
+    context->BacklightHotkeys = !AiReadParameterIsZero(Driver, L"BacklightHotkeys");
+    /* Independent of the hotkeys: the backlight's idle-off needs keyboard
+     * activity even when Fn+F5/F6 are disabled. */
+    context->BacklightActivity = !AiReadParameterIsZero(Driver, L"BacklightActivity");
+    status = AiBacklightLinkCreate(context);
+    if (!NT_SUCCESS(status))
+        return status;
 
     WDF_TIMER_CONFIG_INIT(&timer_config, AiTrackpadInitTimer);
     timer_config.AutomaticSerialization = FALSE;

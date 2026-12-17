@@ -40,9 +40,11 @@ ServiceBinary=%13%\AppleInput.sys
 AddReg=AppleInput_ServiceParameters
 
 [AppleInput_ServiceParameters]
-HKR,Parameters,TransportOnly,0x00010001,1
-HKR,Parameters,PublishKeyboard,0x00010001,0
-HKR,Parameters,PublishTrackpad,0x00010001,0
+; 0x00010003 = DWORD | NOCLOBBER: a fresh install gets the safe defaults, a
+; package update keeps the operator's publication values (EXP-144 trap).
+HKR,Parameters,TransportOnly,0x00010003,1
+HKR,Parameters,PublishKeyboard,0x00010003,0
+HKR,Parameters,PublishTrackpad,0x00010003,0
 
 [AppleInput_Install.NT.Wdf]
 KmdfService=AppleInput,AppleInput_Wdf

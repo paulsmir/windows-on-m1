@@ -8,6 +8,7 @@
 #include "apple_input_ioctl.h"
 #include "apple_precision_touchpad_descriptor.h"
 #include "apple_spihid.h"
+#include "apple_kbd_hotkeys.h"
 #ifndef AI_ENABLE_TRACKPAD_CAPTURE
 #define AI_ENABLE_TRACKPAD_CAPTURE 0
 #endif
@@ -15,6 +16,7 @@
 #include "apple_input_capture.h"
 #endif
 
+#define AI_BACKLIGHT_LINK_CHARS 256
 enum AI_VHF_STATE {
     AiVhfAbsent,
     AiVhfDescriptorsReady,
@@ -79,6 +81,22 @@ typedef struct _AI_DEVICE_CONTEXT {
     BOOLEAN PublishKeyboard;
     BOOLEAN PublishTrackpad;
     BOOLEAN TrackpadPublicationFailed;
+    /* Keyboard backlight link (backlight_link.c) */
+    BOOLEAN BacklightHotkeys;       /* Fn+F5/F6 filter + step IOCTLs */
+    BOOLEAN BacklightActivity;      /* keyboard-activity IOCTL (idle policy) */
+    BOOLEAN HotkeyMapComputed;
+    int HotkeyMapStatus;
+    struct ai_hotkey_map HotkeyMap;
+    struct ai_hotkey_state HotkeyState;
+    WDFWAITLOCK BacklightLock;
+    WDFWORKITEM BacklightOpenWork;
+    WDFIOTARGET BacklightTarget;
+    PVOID BacklightNotification;
+    BOOLEAN BacklightLinkStopped;   /* under BacklightLock; set before teardown */
+    UNICODE_STRING BacklightLinkName;
+    WCHAR BacklightLinkBuffer[AI_BACKLIGHT_LINK_CHARS];
+    LONGLONG BacklightLastActivity;
+    volatile LONG BacklightSendFailures;
 } AI_DEVICE_CONTEXT, *PAI_DEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AI_DEVICE_CONTEXT, AiGetDeviceContext)
@@ -154,3 +172,9 @@ VOID AiTrackpadCaptureRecord(PAI_DEVICE_CONTEXT Context, UCHAR Device,
 BOOLEAN AiTrackpadCaptureIoctl(PAI_DEVICE_CONTEXT Context,
                                WDFREQUEST Request, ULONG IoControlCode);
 #endif
+NTSTATUS AiBacklightLinkCreate(PAI_DEVICE_CONTEXT Context);
+NTSTATUS AiBacklightLinkStart(PAI_DEVICE_CONTEXT Context, PDRIVER_OBJECT Driver);
+VOID AiBacklightLinkStop(PAI_DEVICE_CONTEXT Context);
+const UCHAR *AiBacklightFilterKeyboard(PAI_DEVICE_CONTEXT Context,
+                                       const UCHAR *Report, SIZE_T Length,
+                                       UCHAR *Filtered);

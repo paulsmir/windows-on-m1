@@ -33,12 +33,15 @@ VOID AiTrackpadCaptureRecord(PAI_DEVICE_CONTEXT Context, UCHAR Device,
 {
     PAI_TRACKPAD_CAPTURE_RECORD record;
 
-    if (!Context || !Context->CaptureLock || !Report || Device != 2u ||
+    if (!Context || !Context->CaptureLock || !Report ||
+        (Device != 1u && Device != 2u) ||
         Length == 0 || Length > AI_TRACKPAD_CAPTURE_MAX_REPORT_SIZE)
         return;
     if (!NT_SUCCESS(WdfWaitLockAcquire(Context->CaptureLock, NULL)))
         return;
-    if (!Context->TrackpadCapture.Armed) {
+    if (!Context->TrackpadCapture.Armed ||
+        Device != (Context->TrackpadCapture.Trigger ==
+                   AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD ? 1u : 2u)) {
         WdfWaitLockRelease(Context->CaptureLock);
         return;
     }
@@ -75,6 +78,7 @@ static NTSTATUS AiTrackpadCaptureArm(PAI_DEVICE_CONTEXT Context,
                                      WDFREQUEST Request)
 {
     PAI_TRACKPAD_CAPTURE_ARM_REQUEST input = NULL;
+    BOOLEAN keyboard;
     NTSTATUS status;
 
     status = WdfRequestRetrieveInputBuffer(
@@ -86,10 +90,12 @@ static NTSTATUS AiTrackpadCaptureArm(PAI_DEVICE_CONTEXT Context,
         input->ReportLimit > AI_TRACKPAD_CAPTURE_MAX_REPORTS ||
         input->ReportSizeLimit == 0 ||
         input->ReportSizeLimit > AI_TRACKPAD_CAPTURE_MAX_REPORT_SIZE ||
-        input->Trigger > AI_TRACKPAD_CAPTURE_TRIGGER_RELEASE)
+        input->Trigger > AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD)
         return STATUS_INVALID_PARAMETER;
+    keyboard = input->Trigger == AI_TRACKPAD_CAPTURE_TRIGGER_KEYBOARD;
     if (Context->Discovery.phase != AI_DISCOVERY_READY ||
-        !Context->Descriptors.trackpad.valid)
+        !(keyboard ? Context->Descriptors.keyboard.valid
+                   : Context->Descriptors.trackpad.valid))
         return STATUS_DEVICE_NOT_READY;
     status = WdfWaitLockAcquire(Context->CaptureLock, NULL);
     if (!NT_SUCCESS(status))
@@ -99,7 +105,8 @@ static NTSTATUS AiTrackpadCaptureArm(PAI_DEVICE_CONTEXT Context,
     Context->TrackpadCapture.ReportSizeLimit = input->ReportSizeLimit;
     Context->TrackpadCapture.Trigger = input->Trigger;
     RtlCopyMemory(Context->TrackpadCapture.TrackpadDescriptorSha256,
-                  Context->Diagnostics.TrackpadDescriptorSha256,
+                  keyboard ? Context->Diagnostics.KeyboardDescriptorSha256
+                           : Context->Diagnostics.TrackpadDescriptorSha256,
                   AI_SHA256_DIGEST_SIZE);
     Context->TrackpadCapture.Armed = TRUE;
     WdfWaitLockRelease(Context->CaptureLock);
@@ -128,7 +135,8 @@ static NTSTATUS AiTrackpadCaptureRead(PAI_DEVICE_CONTEXT Context,
 
 static NTSTATUS AiTrackpadCaptureReadDescriptor(PAI_DEVICE_CONTEXT Context,
                                                 WDFREQUEST Request,
-                                                SIZE_T *Information)
+                                                SIZE_T *Information,
+                                                BOOLEAN Keyboard)
 {
     PAI_TRACKPAD_DESCRIPTOR_CAPTURE output = NULL;
     const struct ai_descriptor_slot *descriptor;
@@ -141,7 +149,8 @@ static NTSTATUS AiTrackpadCaptureReadDescriptor(PAI_DEVICE_CONTEXT Context,
     status = WdfWaitLockAcquire(Context->TransportLock, NULL);
     if (!NT_SUCCESS(status))
         return status;
-    descriptor = &Context->Descriptors.trackpad;
+    descriptor = Keyboard ? &Context->Descriptors.keyboard
+                          : &Context->Descriptors.trackpad;
     if (Context->Discovery.phase != AI_DISCOVERY_READY ||
         !descriptor->valid || descriptor->length == 0u ||
         descriptor->length > AI_TRACKPAD_DESCRIPTOR_CAPTURE_MAX_SIZE) {
@@ -153,7 +162,8 @@ static NTSTATUS AiTrackpadCaptureReadDescriptor(PAI_DEVICE_CONTEXT Context,
     output->Size = sizeof(*output);
     output->Length = descriptor->length;
     RtlCopyMemory(output->TrackpadDescriptorSha256,
-                  Context->Diagnostics.TrackpadDescriptorSha256,
+                  Keyboard ? Context->Diagnostics.KeyboardDescriptorSha256
+                           : Context->Diagnostics.TrackpadDescriptorSha256,
                   AI_SHA256_DIGEST_SIZE);
     RtlCopyMemory(output->Bytes, descriptor->bytes, descriptor->length);
     WdfWaitLockRelease(Context->TransportLock);
@@ -177,7 +187,11 @@ BOOLEAN AiTrackpadCaptureIoctl(PAI_DEVICE_CONTEXT Context,
     } else if (IoControlCode ==
                IOCTL_AI_TRACKPAD_CAPTURE_READ_DESCRIPTOR) {
         status = AiTrackpadCaptureReadDescriptor(Context, Request,
-                                                 &information);
+                                                 &information, FALSE);
+    } else if (IoControlCode ==
+               IOCTL_AI_KEYBOARD_CAPTURE_READ_DESCRIPTOR) {
+        status = AiTrackpadCaptureReadDescriptor(Context, Request,
+                                                 &information, TRUE);
     } else {
         return FALSE;
     }
