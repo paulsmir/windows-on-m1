@@ -685,6 +685,10 @@ static NTSTATUS AdmissionG3PreparePrivateStorageObserved(ADMISSION_G3_PROCESS *p
   if (!NT_SUCCESS(status)) return status;
   if (view.CpuAddress == NULL || view.Bytes != (ULONGLONG)APPLE_AGX_G3_PRIVATE_UNITS * APPLE_AGX_G3_PRIVATE_UNIT ||
       (view.GuestIpaAddress & 0xffffULL)) return STATUS_INVALID_ADDRESS;
+  /* P2a: raise (never lower) this process's limit to what this render asks
+   * for its in-flight window; the pool enforces it and the reserve. */
+  (void)AppleAgxG3PrivateRaiseOwnerLimit(&process->State->PrivatePool,
+      process->Graph.ProcessId, AppleAgxG3PrivateSceneLimitUnits(render, NULL));
   if (!AppleAgxG3PrivatePrepareObserved(&process->State->PrivatePool,
       process->Graph.ProcessId, view.CpuAddress, process->PrivateVa, render,
       manager, scene, diagnostic)) return STATUS_INSUFFICIENT_RESOURCES;
@@ -1170,6 +1174,8 @@ static BOOLEAN AdmissionG3PrivateDestroyStorage(ADMISSION_G3_PROCESS *p) {
     ADMISSION_G3_PRIVATE_SCENE *scene=p->PrivateScenes;
     p->PrivateScenes=scene->Next;ExFreePoolWithTag(scene,ADMISSION_POOL_TAG);
   }
+  /* P2a: no extent of this owner remains; its raised limit goes too. */
+  AppleAgxG3PrivateForgetOwner(&p->State->PrivatePool,p->Graph.ProcessId);
   /* rc80: the same proof covers the TVB window granules. A granule that
    * could not be zeroed stays held, and so does the lease array. */
   if (AdmissionG3TvbReturnLeases(p) && p->TvbLeases) {
@@ -2483,7 +2489,7 @@ static BOOLEAN AdmissionG3CapturePrivateFailure(ADMISSION_CONTEXT *adapter,
     return FALSE;
   r=&adapter->G3PrivateFailure;
   RtlZeroMemory(r,sizeof(*r));
-  r->Version=2u;r->Bytes=sizeof(*r);r->Branch=branch;r->Status=(UINT)status;
+  r->Version=3u;r->Bytes=sizeof(*r);r->Branch=branch;r->Status=(UINT)status;
   r->Pid=HandleToULong(PsGetCurrentProcessId());r->Operation=q->Operation;
   r->ProcessHandle=(ULONGLONG)(ULONG_PTR)args->hKmdProcessHandle;
   r->ContextHandle=(ULONGLONG)(ULONG_PTR)args->hContext;
@@ -2495,7 +2501,24 @@ static BOOLEAN AdmissionG3CapturePrivateFailure(ADMISSION_CONTEXT *adapter,
   r->MapPredicate=(branch==12u || branch==13u) ? 1u : 0u;
   r->FailedRange=range;
   r->PoolUnits=APPLE_AGX_G3_PRIVATE_UNITS;
-  r->OwnerLimitUnits=APPLE_AGX_G3_PROCESS_UNITS;
+  /* P2a: L, S, R and the pool's decision for the refused allocation. */
+  r->OwnerLimitUnits=AppleAgxG3PrivateOwnerLimit(&state->PrivatePool,
+      p ? p->Graph.ProcessId : 0);
+  r->ReserveUnits=APPLE_AGX_G3_PROCESS_RESERVE_UNITS;
+  {
+    unsigned scene=0;
+    for (UINT i=3u;i<9u;++i)
+      scene+=(required[i]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
+    r->SceneUnits=scene;
+    /* The rule's answer for this whole scene from the pool as it is now
+     * (the failed prepare has rolled back). */
+    r->ReserveDecision=AppleAgxG3PrivateDecide(&state->PrivatePool,
+        p ? p->Graph.ProcessId : 0, scene);
+    r->WantedLimitUnits=(required[0]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT+
+        (required[1]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT+
+        APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/
+            APPLE_AGX_G3_PRIVATE_UNIT+APPLE_AGX_G3_SCENE_WINDOW*scene;
+  }
   AppleAgxG3PrivatePoolStats(&state->PrivatePool,p ? p->Graph.ProcessId : 0,&stats);
   if (observed) stats=*observed;
   if (prepare && prepare->Predicate) {

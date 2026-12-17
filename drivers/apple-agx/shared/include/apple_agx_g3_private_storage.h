@@ -55,6 +55,25 @@ static inline void AppleAgxG3PrivatePrepareFailure(
   AppleAgxG3PrivatePoolStats(pool,owner,&diagnostic->Stats);
 }
 
+/* P2a: the limit this render asks of its process: manager (page list, block
+ * list, the 32-block heap window) + APPLE_AGX_G3_SCENE_WINDOW x this scene's
+ * ranges. The scene ranges follow the tile count, so they follow the sample
+ * count through the utile. 0 when the render has no valid shape. */
+static inline unsigned AppleAgxG3PrivateSceneLimitUnits(
+    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned *scene_units) {
+  unsigned required[9], scene=0, manager;
+  if (scene_units) *scene_units=0;
+  if (!render || !AppleAgxG4ProcessRequiredBytes(render,required)) return 0;
+  for (unsigned i=3;i<9;++i)
+    scene+=(required[i]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
+  manager=(required[0]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT+
+      (required[1]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT+
+      APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/
+          APPLE_AGX_G3_PRIVATE_UNIT;
+  if (scene_units) *scene_units=scene;
+  return manager+APPLE_AGX_G3_SCENE_WINDOW*scene;
+}
+
 static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *pool,
     unsigned long long owner, unsigned char *cpu, unsigned long long va,
     const APPLE_AGX_G4_NATIVE_RENDER *render,
