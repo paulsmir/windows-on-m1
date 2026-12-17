@@ -137,7 +137,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(set(with_sums), {"driver_appleagx", "driver_applebcmwlan", "driver_applebcmbt",
                                           "driver_applesmc", "driver_appleinput", "driver_applekbdbacklight"})
         self.assertEqual(manifest["groups"]["driver_appleagx"]["sha256sums"]["sha256"],
-                         "71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b")
+                         "8c8cb396f04b80e7f92c847e1fb5a03a35d38e7d8e2b559dee6c3b093f429c87")
         if not (root / manifest["groups"]["driver_appleagx"]["sha256sums"]["path"]).is_file():
             self.skipTest("packages not on this host")
         for name in with_sums:
@@ -233,7 +233,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_current_set(self):
         g = inst.load_manifest()["groups"]
-        expect_on = {"driver_appleagx": "30.0.3067.0", "driver_applebcmwlan": "0.1.72.0", "driver_applebcmbt": "0.0.20.0",
+        expect_on = {"driver_appleagx": "30.0.3086.0", "driver_applebcmwlan": "0.1.72.0", "driver_applebcmbt": "0.0.20.0",
                      "driver_appleans": "0.4.8.9", "driver_applesmc": "0.1.0.23", "driver_appleinput": "11.32.20.182",
                      "driver_applekbdbacklight": "11.32.13.372"}
         for name, version in expect_on.items():

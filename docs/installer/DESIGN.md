@@ -611,7 +611,7 @@ or a pin differs from it.
 
 | Group | Package | SHA256SUMS (path, sha256) | Validated |
 |---|---|---|---|
-| driver_appleagx | 30.0.3067.0, c7cac03a6 | `.local/experiments/AGX-S67-c7cac03a6-signed/SHA256SUMS` 71c4c50d… | EXP3152 (valid on pair 23e826a5+170a91b4) |
+| driver_appleagx | 30.0.3086.0, 15d17d564 (was 30.0.3067.0, c7cac03a6, EXP3152; see section 14) | `.local/experiments/AGX-S86-15d17d564-signed/package/SHA256SUMS` 8c8cb396… | EXP3201 (valid on pair 23e826a5+170a91b4) |
 | driver_applebcmwlan | 0.1.71.2, 0f51aefd2 | `.local/experiments/BCMWLAN-W5712-0f51aefd2-signed/SHA256SUMS` ad2ffaee… | EXP2977/2980/2981 |
 | driver_applebcmbt | 0.0.20.0 signed, 9ccab2936 | `.local/experiments/BTBCM-B140-9ccab2936-signed/SHA256SUMS` eaf58d4f… | EXP2729 |
 | driver_applesmc | 0.1.0.23, b8664076 | power worktree `drv-power-pkg-PWR-SMC-0.1.0.23/SHA256SUMS` a8e2b7fb… | EXP2998–3000 |
@@ -702,11 +702,12 @@ This supersedes the Wi-Fi row and the CountryCode item of section 12.
   not offered by the installer.
 - H17 now covers both values: AUTO and an explicit code surviving the restart-device.
 
-## 14. Follow-up: GPU pin (2026-12-17)
+## 14. GPU pin moved to 30.0.3086.0 (2026-12-17, done)
 
-The `driver_appleagx` pin above is still 30.0.3067.0. The standing GPU package is now
-30.0.3086.0 (`.local/experiments/STANDING.json`, standing proof EXP3201), so
-`tests/test_installer_macos.py` (`test_manifest_matches_the_standing_set`) fails on a host that
-has the new STANDING.json. **To do:** move the `driver_appleagx` pin to 30.0.3086.0 with hashes
-taken from that package's own `SHA256SUMS`, as for every other group. The Wi-Fi pin (0.1.72.0)
-already matches the standing set.
+The `driver_appleagx` pin now follows the standing GPU package 30.0.3086.0
+(`AGX-S86-15d17d564-signed`, STANDING `accepted_gpu_package`, standing proof EXP3201 STD_3086
+PASS). Every file hash is taken from that package's own `package/SHA256SUMS` (sha256
+`8c8cb396f04b80e7f92c847e1fb5a03a35d38e7d8e2b559dee6c3b093f429c87`), as for every other group;
+the catalog signer is the pinned E9BE15BD. The start contract switches are unchanged.
+`tests/test_installer_macos.py` passes against the current STANDING.json. The Wi-Fi pin
+(0.1.72.0) already matched the standing set.

@@ -297,15 +297,15 @@
     },
     "driver_appleagx": {
       "component": "AppleAgx",
-      "version": "30.0.3067.0",
+      "version": "30.0.3086.0",
       "status": "available",
       "purpose": "WDDM GPU driver for ACPI\\APPL0002. Installed only by working-profile.ps1 under a working-profile image; starts by the F1-k start contract (Device Parameters Wom1StartPolicy=1), no one-shot G3Armed.",
-      "provenance": "AppleAgx 30.0.3067.0, source c7cac03a6, .local/experiments/AGX-S67-c7cac03a6-signed (standing set .local/experiments/STANDING.json (recorded 2026-12-08T20:09Z) accepted_gpu_package); signer E9BE15BD (pinned.cer of the 2481 package line, same WDKTestCert)",
-      "hardware_validation": "EXP3152 STD3067 PASS end=KEEP on the standing pair m1n1 23e826a5 + Mu 170a91b4 (valid_on_pairs)",
+      "provenance": "AppleAgx 30.0.3086.0, source 15d17d564, .local/experiments/AGX-S86-15d17d564-signed/package (standing set .local/experiments/STANDING.json (recorded 2026-12-17T11:30Z) accepted_gpu_package); signer E9BE15BD (pinned.cer of the 2481 package line, same WDKTestCert; catalog signer checked)",
+      "hardware_validation": "EXP3201 STD_3086 PASS end=KEEP on the standing pair m1n1 23e826a5 + Mu 170a91b4 (valid_on_pairs)",
       "validation": {
         "state": "validated",
         "experiments": [
-          "EXP3152"
+          "EXP3201"
         ],
         "default": "on",
         "note": "valid only on the standing pair 23e826a5+170a91b4"
@@ -318,49 +318,49 @@
       },
       "signer_sha1": "E9BE15BD2A184BFABA0C8035B3C620C58037A241",
       "sha256sums": {
-        "path": ".local/experiments/AGX-S67-c7cac03a6-signed/SHA256SUMS",
-        "sha256": "71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b"
+        "path": ".local/experiments/AGX-S86-15d17d564-signed/package/SHA256SUMS",
+        "sha256": "8c8cb396f04b80e7f92c847e1fb5a03a35d38e7d8e2b559dee6c3b093f429c87"
       },
       "files": [
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmission.inf",
-          "sha256": "1c7ff6b2d81c91e7b3de1e014ab312fd59d25315161ff813c71c27d9ec3399e0"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/AppleAgxRenderAdmission.inf",
+          "sha256": "5e0a6d9a116b0f6182c9b3f9c7180e947ccfad5d6d45a63e43b2c87268aa99ff"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmission.sys",
-          "sha256": "42168d5907ff97ed7fe1324dca21140f3bb03c2db763abda8a8ee280aa4f14f6"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/AppleAgxRenderAdmission.sys",
+          "sha256": "6d43aea0dc9bb87ca633367f6278240aedc09b72575fb85df85e4c5785a47a6e"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmd.dll",
-          "sha256": "f218b1d7e3be12645038acd5acd5e7091f76bfc983b3315b72db6c622732bee1"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/AppleAgxRenderAdmissionUmd.dll",
+          "sha256": "49866e36a3c620f3f1ae48577b635693747b98aa45d72e07c6936642fa5f160c"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmd32.dll",
-          "sha256": "ab5cf78de973de69d9c44a3fd9f85d267cbf544c66cdec9f004b363ddb6bdba9"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/AppleAgxRenderAdmissionUmd32.dll",
+          "sha256": "175e72107d1a43f97482f63a6319f5bc774fbb2cdce42c9ad7f06fae62187a2f"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmdArm64.dll",
-          "sha256": "9be0ed3506b376117fc43e1904835c5580c573cf925bb39555d55af63de9c7cc"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/AppleAgxRenderAdmissionUmdArm64.dll",
+          "sha256": "27e1a0d863405dc3a42f5297b4aab3528a9e02cf99b1536fb4d1cce04d595c81"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmdX64.dll",
-          "sha256": "3d9b06fadb6389fd9825939c5c2f439289c87f7987efa57267972329719a2f38"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/AppleAgxRenderAdmissionUmdX64.dll",
+          "sha256": "e769098a4a5810d8ed76bc298b1f75218e4588144cc06313f6d5db07d93904c2"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxOpenGL32.dll",
-          "sha256": "59a7c0dc1d27862175ffd64a3cbdab396d76a03bdcf7cf55d0ec59b5ac52e08c"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/AppleAgxOpenGL32.dll",
+          "sha256": "f7f711d068b6526474d1339e43eeb7aa0f541ffa586f0a33c0a8d852745df213"
         },
         {
           "root": "artifacts",
-          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/appleagxrenderadmission.cat",
-          "sha256": "9332c387f6d4d2a75a9c95a9032fb1898ae76c5e05c4790cc4c767efbe089da5"
+          "path": ".local/experiments/AGX-S86-15d17d564-signed/package/appleagxrenderadmission.cat",
+          "sha256": "c9426064b92adec43191aa7f5b89d3f87dfc4f1b5b23345fa7a44d9032fb607a"
         },
         {
           "root": "artifacts",

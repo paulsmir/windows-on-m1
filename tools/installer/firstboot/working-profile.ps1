@@ -19,7 +19,7 @@
     4. Bluetooth AppleBcmBt 0.0.20.0 (PCI 14E4:5F69): Parameters BdAddr, CalBlob, CalBfBlob, Board,
        FirmwarePath, PtbPath, DmaWindowBase/Length, and the standing persistent start (StartMode 1,
        PersistentForVersion 0.0.20.0, RadioPolicy 4, ClearAtShutdown 1; STANDING drivers.AppleBcmBt);
-    5. AppleAgx 30.0.3067.0: verify the signer, stage the package, and write the standing start contract
+    5. AppleAgx 30.0.3086.0: verify the signer, stage the package, and write the standing start contract
        to Device Parameters: Wom1StartPolicy=1 (lifecycle.c:364 at c7cac03a6 reads it from the device
        key at every start attempt; policy 1 starts without the one-shot G3Armed once Wom1StartPending
        is durable, lifecycle.c:742-752) plus the standing switches of the accepted package
