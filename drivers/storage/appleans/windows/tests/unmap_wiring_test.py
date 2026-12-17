@@ -56,20 +56,8 @@ assert lock < over < drain < unlock, 'overdue completions are reaped under Inter
 print('PASS missed_interrupt_wiring')
 # Reject receipt: every refusal of an unknown SRB function, foreign SRB_IO_CONTROL or unknown CDB
 # opcode is recorded before the request is completed.
-for needle in ('ans_reject_note(&a->Rejects,ANS_REJECT_IO_CONTROL,', 'ans_reject_note(&a->Rejects,ANS_REJECT_CDB,((ULONG)plan.sense.asc<<8)|x->Cdb[0])', 'plan.sense.asc==0x24',
+for needle in ('ans_reject_note(&a->Rejects,ANS_REJECT_IO_CONTROL,', 'ans_reject_note(&a->Rejects,ANS_REJECT_CDB,x->Cdb[0])',
                'ans_reject_note(&a->Rejects,ANS_REJECT_SRB_FUNCTION,srb->Function)',
                'ans_reject_ioctl_reply(srb->DataBuffer,srb->DataTransferLength,&a->Rejects)'):
     assert needle in NATIVE, needle
 print('PASS reject_receipt_wiring')
-# Flush elision: decided at dispatch, never for the shutdown flush; write-class commands and
-# flushes are accounted at submit and at completion; a reset forgets the clean state.
-disp = NATIVE[NATIVE.index('VOID AppleAnsDispatch(PAPPLE_ANS_ADAPTER a)\n{'):NATIVE.index('BOOLEAN AppleAnsNativeStart(')]
-el = disp.index('ans_flush_can_elide(&a->Flush)')
-assert 'srb->Function!=SRB_FUNCTION_SHUTDOWN' in disp[el-200:el] and '!slot->Shutdown' in disp[el-200:el]
-assert el < disp.index('AppleAnsDirectSubmit(a,token.tag,&slot->Request)')
-for needle in ('ans_flush_write_submitted(&a->Flush)', 'slot->FlushTicket=ans_flush_submitted(&a->Flush)'):
-    assert needle in disp, needle
-for needle in ('ans_flush_write_completed(&a->Flush)', 'ans_flush_completed(&a->Flush, slot->FlushTicket,',
-               'ans_flush_reset(&a->Flush)'):
-    assert needle in DIRECT, needle
-print('PASS flush_elision_wiring')

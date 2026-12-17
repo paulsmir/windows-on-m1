@@ -143,7 +143,58 @@ Same header and signature, total size exactly 324 bytes (28 + 296). Read-only. C
 miniport refuses as not implemented since the adapter was found: SRB functions other than the ones
 it serves (kind 1, code = SRB function), SRB_IO_CONTROL requests that are none of its own queries
 (kind 2, code = the request's ControlCode, 0xffffffff if the buffer is too short) and CDBs answered
-ILLEGAL REQUEST with INVALID COMMAND OPERATION CODE (20h) or INVALID FIELD IN CDB (24h) (kind 3,
-code = additional sense code << 8 | opcode; up to 0.4.9 only 20h was counted and code was the opcode). Payload offsets
+ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE (kind 3, code = opcode). Payload offsets
 (little-endian): 0 version = 1, 4 payload size = 296, 8/16/24 totals for kinds 1/2/3, 32 rejects
 that found no free slot, 40 sixteen entries of {kind 4, code 4, count 8} in first-seen order.
+
+## Bounce receipt (control code 0x001b600c)
+
+Same header and signature, total size exactly 244 bytes (28 + 216). Read-only. Payload offsets
+(little-endian): 0 version = 5, 4 payload size = 216, 8 usable bounce buffers, 12 bytes per
+buffer, 16 required first-address alignment, 20 bitmap of buffers in use now, 24 most in use at
+once, 28 buffers attempted (16); then 64-bit counters: 32 bounced reads, 40 bounced writes,
+48 requests that waited inside the driver because every buffer was in use, 56 misaligned
+requests sent directly because no buffer was free and none was in use (stays 0 while a pool
+exists), 64 sent directly because their data could not be mapped,
+72 sent directly because the mapped address was not the request's first scatter/gather page,
+80 copies timed, 88 total copy time and 96 longest copy in performance-counter ticks, 104 ticks
+per second; then the pool record written once after passive initialisation: 112 first failing
+step (0 none, 1 allocation, 2 a page without a physical address, 3 not a controller-visible
+range, 4 not page-aligned or not contiguous), 116 the buffer attempt it happened on, 120 (64-bit)
+its address (allocator status for step 1, page index for step 2, guest address for steps 3
+and 4), 128 buffers that could not be built, 132 bouncing enabled (0 or 1), 136 requests waiting now, 140 most requests waiting at
+once, 144 (64-bit) requests that waited only to keep their place behind a waiting one; then two
+32-byte records, at 152 the first and at 184 the latest request counted at 48: 64-bit LBA, 32-bit
+transfer bytes, first data address within its page, SrbFlags, QueueTag | QueueAction << 8 | CDB
+opcode << 16, buffers claimed at that moment (bitmap), commands outstanding at that moment. The
+pool outcome is
+logged once as diagnostic 0xAB (enabled<<23 | usable<<16 | first failing step<<12 | buffers not
+built).
+
+Bouncing is a switch: `Services\AppleAns\Parameters\Device`, REG_DWORD `BounceEnable` = 1, read
+once in passive initialisation. Absent, unreadable or any other value: the pool is still built
+and reported, no request is bounced, and READ/WRITE take the same path as in 0.4.8.3.
+
+A request counted at 56, 64 or 72 went to the controller with a first data address inside a page:
+that is the transfer that can make the controller stop completing commands (EXP2437-2441). It is
+what every such request did before the bounce existed, not a new failure; the counters say how
+often the protection did not apply.
+
+Every buffer in use (0.4.8.8, EXP2479): the request is kept in the driver and started when a
+completion releases a buffer; requests that arrive meanwhile wait behind it in arrival order.
+It is never answered BUSY and never sent misaligned for that reason. 0.4.8.7 answered BUSY, and
+on hardware every such answer became a failed request above the driver (failed unbuffered reads,
+disk event 51 for paging requests). The BUSY answers that remain are those of 0.4.8.3 (no free
+tag, an untagged request while commands are outstanding); they no longer change the request's
+transfer length.
+
+Only data, FLUSH and SHUTDOWN requests wait. PNP, WMI and reset requests, and every request
+while the adapter is faulted or stopped, are answered at once as in 0.4.8.3. Waiting requests
+are completed by every reset and stop, also one that fails to prove the controller stopped.
+
+Versions 1 (140 bytes, 0.4.8.4/0.4.8.5), 2 (0.4.8.6, never installed), 3 (164 bytes, 0.4.8.7) and
+4 (180 bytes, 0.4.8.8, never installed) are not answered: 0.4.8.5 put the buffers in the uncached extension and did not boot (EXP2447).
+
+The direct record's reads/writes/resets/flushes fields are NOT used for bounce counters (build
+0.4.8.4 did; that build was never installed). Reject-receipt kind 4 counts page-misaligned
+READ/WRITE requests seen in StartIo, including resubmissions after BUSY.

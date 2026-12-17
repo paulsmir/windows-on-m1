@@ -9,7 +9,7 @@
 #include "../common/ans_direct.h"
 #include "../common/ans_trim.h"
 #include "../common/ans_reject.h"
-#include "../common/ans_flush.h"
+#include "../common/ans_bounce.h"
 #include "telemetry.h"
 #include "dump.h"
 #ifndef APPLE_ANS_NATIVE_READ_ONLY
@@ -31,6 +31,12 @@
 /* Direct mode: six 16 KiB queue arrays (admin/IO SQ, CQ, TCB), then the metadata pages,
  * plus alignment slack (StorPortGetUncachedExtension guarantees only page alignment). */
 #define APPLE_ANS_DIRECT_BYTES (6u * ANSD_QUEUE_ALIGN + APPLE_ANS_METADATA_PAGES * ANS_PRP_PAGE_SIZE + ANSD_QUEUE_ALIGN)
+/* EXP2447: nothing optional is ever added to this buffer. FindAdapter fails without it, and it
+ * is the boot disk. The bounce buffers are separate memory obtained after the adapter started
+ * (AppleAnsDirectBouncePool). */
+/* The reject receipt's ANS_REJECT_MISALIGNED entries now count READ/WRITE requests whose first
+ * data address is not page-aligned, as seen in StartIo: a request that is resubmitted after BUSY
+ * is counted again; the code's low nibble is still the address's low four bits. */
 enum APPLE_ANS_STAGE {
     AppleAnsStageEntry=1, AppleAnsStageFindAdapter=2, AppleAnsStageResourcesRejected=3,
     AppleAnsStageResourcesAccepted=4, AppleAnsStageTransportUnavailable=5,
@@ -41,7 +47,19 @@ enum APPLE_ANS_STAGE {
     AppleAnsStageAdminReady=20, AppleAnsStageQualificationStop=21
 };
 typedef struct _APPLE_ANS_SRB {
-    UCHAR Cdb[16], CdbLength, Valid, PrpFailure;
+    UCHAR Cdb[16], CdbLength, Valid, PrpFailure, Misaligned, MisalignedLow;
+    /* Bounce (common/ans_bounce.h): BuildIo always builds the PRPs from the SG list; for a
+     * misaligned request it also sets NeedBounce and the mapped address of the SRB's data, or
+     * BounceUnmapped / BounceMismatch when that is not possible (the request then goes
+     * directly); StartIo claims a buffer (BounceIndex = index + 1) and AppleAnsComplete copies
+     * a read back and releases it. */
+    UCHAR NeedBounce, BounceUnmapped, BounceMismatch, BounceIndex, BounceWaited;
+    PVOID BounceVa;
+    PSCSI_REQUEST_BLOCK WaitNext; /* next request of the adapter's waiting list (ans_bounce.h) */
+    /* The request BuildIo prepared this extension for. StartIo and completion act on the
+     * extension only for that request: one that reached StartIo without BuildIo would find its
+     * previous user's state here, including the address a bounced read is copied to. */
+    PSCSI_REQUEST_BLOCK Owner;
     ULONG Length, DiagValue, DiagCount;
     struct ans_logical_prps Prps;
 } APPLE_ANS_SRB, *PAPPLE_ANS_SRB;
@@ -52,7 +70,6 @@ typedef struct _APPLE_ANS_SLOT {
     struct ans_order_token Token;
     struct ans_scsi_plan Plan;
     struct ans_broker_request Request;
-    struct ans_flush_ticket FlushTicket; /* valid for a submitted NVMe Flush */
 } APPLE_ANS_SLOT;
 typedef struct _APPLE_ANS_ADAPTER {
     ULONG Signature, Version;
@@ -93,8 +110,20 @@ typedef struct _APPLE_ANS_ADAPTER {
     struct ans_trim Trim;
     /* Requests refused as not implemented (SRB functions, SRB_IO_CONTROL codes, CDB opcodes). */
     struct ans_rejects Rejects;
-    /* Exact flush elision (common/ans_flush.h); direct transport only. */
-    struct ans_flush_state Flush;
+    /* Optional bounce pool, built once in passive initialisation (AppleAnsDirectBouncePool):
+     * Bounce.count page-aligned buffers of ANS_BOUNCE_BYTES, each contiguous for the
+     * controller at BouncePa. Bounce.count is written once, after the buffers; 0 means no
+     * request is bounced. Claims and counters under InterruptLock. Kept at the end of the
+     * extension so that no earlier field moves. */
+    struct ans_bounce_pool Bounce;
+    PUCHAR BounceBuffer[ANS_BOUNCE_COUNT];
+    ULONGLONG BouncePa[ANS_BOUNCE_COUNT];
+    BOOLEAN BouncePoolBuilt;
+    /* Requests waiting for a bounce buffer, and every request that arrived after the first of
+     * them, in arrival order (ans_bounce.h). Under the interrupt lock. Empty unless bouncing is
+     * enabled and every buffer is in use. */
+    PSCSI_REQUEST_BLOCK WaitHead, WaitTail;
+    BOOLEAN WaitDraining;
 } APPLE_ANS_ADAPTER, *PAPPLE_ANS_ADAPTER;
 BOOLEAN AppleAnsNativeResources(PAPPLE_ANS_ADAPTER a, PPORT_CONFIGURATION_INFORMATION config);
 BOOLEAN AppleAnsNativeInitialize(PAPPLE_ANS_ADAPTER a);
@@ -111,6 +140,11 @@ BOOLEAN AppleAnsDirectReset(PAPPLE_ANS_ADAPTER a);
 BOOLEAN AppleAnsDirectStop(PAPPLE_ANS_ADAPTER a);
 int AppleAnsDirectSubmit(PAPPLE_ANS_ADAPTER a, unsigned tag, const struct ans_broker_request *r);
 VOID AppleAnsDirectPeer(PAPPLE_ANS_ADAPTER a, struct ans_telemetry *peer);
+VOID AppleAnsDirectBouncePool(PAPPLE_ANS_ADAPTER a);
+/* Starts waiting requests while buffers are free; call after completions, under the lock. */
+VOID AppleAnsWaitDrain(PAPPLE_ANS_ADAPTER a);
+/* Completes every waiting request with this status (reset, stop). */
+VOID AppleAnsWaitRetire(PAPPLE_ANS_ADAPTER a, UCHAR status);
 VOID AppleAnsDispatch(PAPPLE_ANS_ADAPTER a);
 /* Receipt-only diagnostics: StorPortLogError UniqueId = code<<24 | (value & 0xffffff), at most
  * APPLE_ANS_DIAG_MAX per adapter start. Codes: 0xA1 DMA translation reject (value = IPA>>12),
@@ -120,7 +154,9 @@ VOID AppleAnsDispatch(PAPPLE_ANS_ADAPTER a);
  * receipt (value = ans_dump_context_receipt_value), 0xA8 Identify ONCS without Dataset
  * Management: UNMAP stays unadvertised (value = ONCS), 0xA9 UNMAP policy at start
  * (value = effective mode<<16 | ONCS), 0xAA completions reaped by the timer because their
- * interrupt did not arrive within a timer period (value = running count). */
+ * interrupt did not arrive within a timer period (value = running count), 0xAB bounce pool
+ * after passive initialisation (value = bouncing enabled<<23 | usable buffers<<16 |
+ * first failing step<<12 | buffers that could not be built). */
 #define APPLE_ANS_DIAG_MAX 96
 VOID AppleAnsDiag(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, ULONG code, ULONG value);
 VOID AppleAnsFinish(PAPPLE_ANS_ADAPTER a, PSCSI_REQUEST_BLOCK srb, USHORT nvme_status, ULONG length);

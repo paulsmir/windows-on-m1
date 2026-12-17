@@ -31,5 +31,6 @@ trap 'rm -rf "$build"' EXIT HUP INT TERM
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -pedantic -g \
     -fsanitize=address,undefined -fno-omit-frame-pointer \
-    "$here/../ans_flush.c" "$here/test_flush.c" -o "$build/test_flush"
-"$build/test_flush"
+    "$here/../ans_bounce.c" "$here/../ans_scsi.c" "$here/../ans_prp.c" "$here/../../windows/request.c" \
+    "$here/test_bounce.c" -o "$build/test_bounce"
+"$build/test_bounce"

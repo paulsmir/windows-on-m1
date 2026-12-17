@@ -231,6 +231,7 @@ BOOLEAN AppleAnsBuildIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
     PAPPLE_ANS_SRB x = Srb->SrbExtension;
     if (!x) return TRUE; /* StartIo returns failure. */
     RtlZeroMemory(x,sizeof(*x));
+    x->Owner = Srb;
     if (Srb->Function != SRB_FUNCTION_EXECUTE_SCSI) return TRUE;
     if (!Srb->CdbLength || Srb->CdbLength > sizeof(x->Cdb)) return TRUE;
     x->CdbLength = Srb->CdbLength;x->Length = Srb->DataTransferLength;
@@ -254,6 +255,29 @@ BOOLEAN AppleAnsBuildIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Srb)
                 x->DiagValue=((ULONG)prp_error<<20)|(ULONG)((spans[0].address>>12)&0xfffff);
                 x->DiagCount=sg->NumberOfElements;
                 x->PrpFailure=TRUE;return TRUE;
+            }
+            /* The PRPs above are the request's direct path and are always built. With bouncing
+             * enabled and a pool (both written once in passive initialisation), a first address
+             * inside a page additionally gets the SRB's data mapped here, at DISPATCH_LEVEL
+             * without locks, so that StartIo can send it through a bounce buffer (ans_bounce.h).
+             * If the data cannot be mapped, or the mapping is not this request's own data, the
+             * request keeps its direct path and StartIo counts why. The dump instance
+             * (page-sized dump buffers, IRQL above DISPATCH, no pool) is always direct. */
+            PAPPLE_ANS_ADAPTER a = DeviceExtension;
+            if (a->Direct && !a->DumpMode && ans_bounce_needed((ULONGLONG)sg->List[0].PhysicalAddress.QuadPart)) {
+                x->Misaligned=TRUE;x->MisalignedLow=(UCHAR)(sg->List[0].PhysicalAddress.QuadPart & 0xf);
+                if (a->Bounce.enabled && a->Bounce.count && ans_bounce_size_ok(x->Length)) {
+                    PVOID va=NULL;
+                    if (StorPortGetSystemAddress(DeviceExtension,Srb,&va)==STOR_STATUS_SUCCESS && va) {
+                        /* Self-check: the mapping must be THIS request's data, not the start of a
+                         * larger MDL it was split from (the documentation does not say which).
+                         * The first mapped byte and the first SG byte must be the same memory. */
+                        if ((ULONGLONG)MmGetPhysicalAddress(va).QuadPart ==
+                            (ULONGLONG)sg->List[0].PhysicalAddress.QuadPart) {
+                            x->NeedBounce=TRUE;x->BounceVa=va;
+                        } else x->BounceMismatch=TRUE;
+                    } else x->BounceUnmapped=TRUE;
+                }
             }
         }
     }

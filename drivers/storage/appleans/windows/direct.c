@@ -114,6 +114,93 @@ failed:
     return FALSE;
 }
 
+/* Bounce pool (common/ans_bounce.h). PASSIVE_LEVEL, once, after HwInitialize succeeded: the
+ * adapter is already running and nothing here can stop it. Each buffer is its own allocation
+ * of ordinary cached, physically contiguous memory (the controller's DMA is cache-coherent,
+ * ANS0 _CCA = 1): StorPortAllocateContiguousMemorySpecifyCacheNode, IRQL <= DISPATCH_LEVEL,
+ * asked for below the end of the controller-visible guest RAM. A buffer is kept only if every
+ * page has a physical address, the pages are contiguous and page-aligned, and the whole range
+ * is one controller-visible window; otherwise the failure is recorded and the next one tried.
+ * Rejected buffers are held until the loop ends, so the allocator cannot hand the same pages
+ * back; then they are freed. Whatever number results is the pool, 0 included.
+ * StorPortGetPhysicalAddress: for memory from this allocator the returned length is documented
+ * as "should be ignored", so only the address is used.
+ * Bouncing itself is a configuration switch: Parameters\Device, REG_DWORD BounceEnable, read
+ * here (StorPortRegistryRead: PASSIVE_LEVEL) so that FindAdapter is not involved. Absent,
+ * unreadable or zero means off: the pool is still built and reported, no request is bounced.
+ * The buffers are not returned when the adapter stops (no passive stop callback is used here);
+ * they live as long as the device extension. */
+static BOOLEAN bounce_enabled(PAPPLE_ANS_ADAPTER a)
+{
+    ULONG value = 0, length = sizeof(ULONG);
+    PUCHAR buffer = StorPortAllocateRegistryBuffer(a, &length);
+    if (!buffer) return FALSE;
+    if (length >= sizeof(ULONG)) {
+        ULONG bytes = sizeof(ULONG);
+        RtlZeroMemory(buffer, sizeof(ULONG));
+        if (StorPortRegistryRead(a, (PUCHAR)"BounceEnable", 1, MINIPORT_REG_DWORD, buffer, &bytes) &&
+            bytes == sizeof(ULONG)) RtlCopyMemory(&value, buffer, sizeof(ULONG));
+    }
+    StorPortFreeRegistryBuffer(a, buffer);
+    return value == 1 ? TRUE : FALSE;
+}
+VOID AppleAnsDirectBouncePool(PAPPLE_ANS_ADAPTER a)
+{
+    PHYSICAL_ADDRESS lowest, highest, boundary;
+    PVOID rejected[ANS_BOUNCE_COUNT];
+    ULONG count = 0, held = 0;
+    if (!a->Direct || a->DumpMode || a->BouncePoolBuilt) return;
+    a->BouncePoolBuilt = TRUE;
+    lowest.QuadPart = 0; boundary.QuadPart = 0; highest.QuadPart = (LONGLONG)(ANSD_RAM_END - 1);
+    for (ULONG i = 0; i < ANS_BOUNCE_COUNT; i++) {
+        PVOID va = NULL;
+        ULONG step = ANS_BOUNCE_STEP_NONE;
+        ULONGLONG address = 0, first = 0, pa = 0;
+        ULONG status = StorPortAllocateContiguousMemorySpecifyCacheNode(a, ANS_BOUNCE_BYTES, lowest, highest,
+            boundary, MmCached, MM_ANY_NODE_OK, &va);
+        if (status != STOR_STATUS_SUCCESS || !va) {
+            ans_bounce_build_failed(&a->Bounce, ANS_BOUNCE_STEP_ALLOCATE, i, status);
+            continue;
+        }
+        for (ULONG p = 0; p < ANS_BOUNCE_PAGES && step == ANS_BOUNCE_STEP_NONE; p++) {
+            ULONG ignored = 0;
+            STOR_PHYSICAL_ADDRESS ipa = StorPortGetPhysicalAddress(a, NULL,
+                (PUCHAR)va + (ULONG_PTR)p * ANS_PRP_PAGE_SIZE, &ignored);
+            if (!ipa.QuadPart) { step = ANS_BOUNCE_STEP_PHYSICAL; address = p; }
+            else if (!p) first = (ULONGLONG)ipa.QuadPart;
+            else if ((ULONGLONG)ipa.QuadPart != first + (ULONGLONG)p * ANS_PRP_PAGE_SIZE) {
+                step = ANS_BOUNCE_STEP_LAYOUT; address = (ULONGLONG)ipa.QuadPart;
+            }
+        }
+        if (step == ANS_BOUNCE_STEP_NONE && (((ULONG_PTR)va | first) & (ANS_PRP_PAGE_SIZE - 1))) {
+            step = ANS_BOUNCE_STEP_LAYOUT; address = first;
+        }
+        if (step == ANS_BOUNCE_STEP_NONE &&
+            (!ansd_translate(first, ANS_BOUNCE_BYTES, &pa) || (pa & (ANS_PRP_PAGE_SIZE - 1)))) {
+            step = ANS_BOUNCE_STEP_TRANSLATE; address = first;
+        }
+        if (step != ANS_BOUNCE_STEP_NONE) {
+            ans_bounce_build_failed(&a->Bounce, step, i, address);
+            rejected[held++] = va;
+            continue;
+        }
+        RtlZeroMemory(va, ANS_BOUNCE_BYTES);
+        a->BounceBuffer[count] = va;
+        a->BouncePa[count] = pa;
+        count++;
+    }
+    while (held) (void)StorPortFreeContiguousMemorySpecifyCache(a, rejected[--held], ANS_BOUNCE_BYTES, MmCached);
+    BOOLEAN enabled = bounce_enabled(a);
+    /* Publication: BuildIo and StartIo use a buffer only below this count, and only when enabled. */
+    MemoryBarrier();
+    a->Bounce.count = count;
+    MemoryBarrier();
+    a->Bounce.enabled = enabled ? 1u : 0u;
+    MemoryBarrier();
+    AppleAnsDiag(a, NULL, 0xAB, (enabled ? 0x800000u : 0u) | (count << 16) |
+                 ((a->Bounce.fail_step & 0xf) << 12) | (a->Bounce.failures & 0xfff));
+}
+
 static VOID put(ans_u8 *p, ans_u64 value, unsigned size)
 {
     for (unsigned i = 0; i < size; i++) p[i] = (ans_u8)(value >> (8*i));
@@ -290,8 +377,6 @@ static VOID complete_tag(PAPPLE_ANS_ADAPTER a, const struct ansd_cqe *e)
     ans_stats_complete(&a->Stats, 1, slot->Request.sqe[0], slot->Length, (status >> 1) == 0);
     if (status >> 1) AppleAnsDiag(a, slot->Srb, 0xA4, ((ULONG)(status >> 1) << 8) | slot->Request.sqe[0]);
     if (slot->Request.sqe[0] == ANS_NVME_DSM) ans_trim_done(&a->Trim, (ULONG)(status >> 1));
-    if (slot->Request.sqe[0] == 1 || slot->Request.sqe[0] == ANS_NVME_DSM) ans_flush_write_completed(&a->Flush);
-    else if (slot->Request.sqe[0] == 0) ans_flush_completed(&a->Flush, slot->FlushTicket, (status >> 1) == 0);
     if (slot->Shutdown) {
         a->ShutdownTag = tag; a->ShutdownFlushOk = (status >> 1) == 0;
         (void)StorPortIssueDpc(a, &a->ShutdownDpc, NULL, NULL);
@@ -329,6 +414,7 @@ BOOLEAN AppleAnsDirectInterrupt(PAPPLE_ANS_ADAPTER a)
     if (!claimed) ans_stats_add(&a->Stats, ANS_TELEM_SPURIOUS_IRQS, 1);
     a->Stats.tcb_inval_failures = a->Ansd.stats.tcb_stat_nonzero;
     AppleAnsDispatch(a);
+    AppleAnsWaitDrain(a);
     return claimed;
 }
 
@@ -360,13 +446,13 @@ VOID AppleAnsDirectTimer(PVOID DeviceExtension)
 static VOID direct_retire(PAPPLE_ANS_ADAPTER a, UCHAR status)
 {
     (void)ans_order_reset(&a->Order, 1);
-    ans_flush_reset(&a->Flush); /* retired commands may or may not have reached the cache */
     ans_stats_stopped(&a->Stats, 0);
     for (unsigned tag = 0; tag < ANS_QUEUE_DEPTH; tag++) {
         PSCSI_REQUEST_BLOCK srb = a->Slots[tag].Srb;
         a->Slots[tag] = (APPLE_ANS_SLOT){0};
         if (srb) AppleAnsComplete(a, srb, status, 0);
     }
+    AppleAnsWaitRetire(a, status);
     a->Claimed = FALSE;
     a->ShuttingDown = FALSE; a->ShutdownTag = ANS_QUEUE_DEPTH;
 }
@@ -420,6 +506,20 @@ VOID AppleAnsDirectPeer(PAPPLE_ANS_ADAPTER a, struct ans_telemetry *peer)
     peer->tcb_inval_failures = a->Ansd.stats.tcb_stat_nonzero;
     peer->cqes = a->Ansd.stats.cqes;
     peer->invalid_cqe = a->Ansd.stats.invalid_cqes;
+    /* Evidence fields for a stalled adapter, all read here (no I/O-path bookkeeping added):
+     * current_outstanding = bitmap of I/O tags the engine still waits for, max_outstanding = the
+     * same for the admin queue, starts = I/O CQ head | phase << 32, timeouts = live CSTS | CC << 32,
+     * bytes_read / bytes_written = last unanswered mailbox message and its endpoint. */
+    peer->valid_fields |= ANS_TELEM_CURRENT_OUTSTANDING | ANS_TELEM_MAX_OUTSTANDING | ANS_TELEM_STARTS |
+        ANS_TELEM_TIMEOUTS | ANS_TELEM_BYTES_READ | ANS_TELEM_BYTES_WRITTEN;
+    peer->current_outstanding = a->Ansd.q[1].outstanding;
+    peer->max_outstanding = a->Ansd.q[0].outstanding;
+    peer->starts = (ans_u64)a->Ansd.q[1].head | ((ans_u64)a->Ansd.q[1].phase << 32);
+    peer->timeouts = (a->Ctrl && !a->DumpMode) ?
+        ((ans_u64)StorPortReadRegisterUlong(a, (PULONG)(a->Ctrl + ANSD_CSTS)) |
+         ((ans_u64)StorPortReadRegisterUlong(a, (PULONG)(a->Ctrl + ANSD_CC)) << 32)) : 0;
+    peer->bytes_read = a->Ansd.stats.last_unknown_msg;
+    peer->bytes_written = a->Ansd.stats.last_unknown_ep;
     peer->last_stage = a->Ansd.stage;
     peer->last_error = (ans_u32)((a->Ansd.crashed ? 2u : 0u) | (a->Ansd.faulted ? 1u : 0u));
 }
