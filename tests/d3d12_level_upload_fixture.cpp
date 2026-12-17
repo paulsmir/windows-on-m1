@@ -178,7 +178,7 @@ int main(int argc,char **argv) {
  if(!strncmp(argv[1],"gpu-",4)) {
   /* gpu-canonical / gpu-unmapped / gpu-private; the switch comes from the environment; argv decides the expectation */
   const bool canonical=!strcmp(argv[1],"gpu-canonical");residency=canonical?0:!strcmp(argv[1],"gpu-unmapped")?1:2;
-  const char *sw=getenv("APPLE_AGX_D3D12_LEVEL_GPU");const bool on=sw && !strcmp(sw,"1");
+  const char *sw=getenv("APPLE_AGX_D3D12_LEVEL_GPU");const bool on=!(sw && !strcmp(sw,"0"));
   pipe_screen screen={};screen.resource_create=create;
   pipe_context pipe={};pipe.texture_map=map;pipe.buffer_map=map;pipe.texture_unmap=unmap;pipe.buffer_unmap=unmap;pipe.blit=blit;
   AGX_D3D12_OWNER owner={};owner.Context=&pipe;owner.Screen=&screen;

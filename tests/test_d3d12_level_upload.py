@@ -137,7 +137,8 @@ class LevelGpuOwner(unittest.TestCase):
                     r = self.run_gpu(self.exe, mode, switch)
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-4000:])
                     self.assertIn('PASS', r.stdout)
-                    expect_gpu = mode == 'gpu-canonical' and switch == '1'
+                    # 3084: default on; exactly "0" turns it off.
+                    expect_gpu = mode == 'gpu-canonical' and switch != '0'
                     self.assertIn('PASS gpu 30 cpu 0' if expect_gpu else 'PASS gpu 0 cpu 30', r.stdout)
 
     def test_planted_wrong_pitch_fails(self):

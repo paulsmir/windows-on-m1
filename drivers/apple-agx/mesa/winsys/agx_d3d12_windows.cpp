@@ -3874,14 +3874,15 @@ static void owner_lease_reclaim_receipt() {
 /* LVL-GPU (shader-ab-LVL-GPU-wiring-design.md, architect approval 2026-12-07): APPLE_AGX_D3D12_LEVEL_GPU exactly "1" lets a
  * whole level that level_upload admits be tiled by one generated compute dispatch (agx_win32_level_tile.cl) straight from the
  * application's UPLOAD-heap buffer, when that buffer is the RC25 canonical CPU map (AdmissionUmdGpuvaCanonicalMapped); any
- * refusal falls through to the rc103 / rc113 CPU path unchanged. Default off. Read once. */
+ * refusal falls through to the rc103 / rc113 CPU path unchanged. Read once. 3084 (architect 2026-12-17, 3072 warm series
+ * STALL2P KEEP): default ON; exactly "0" is the kill switch (rc103 / rc113 CPU path byte for byte). */
 static bool level_gpu_enabled() {
   static volatile LONG state; /* 0 unread, 1 on, 2 off */
   LONG value = state;
   if (!value) {
     char flag[2] = {};
     const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_LEVEL_GPU", flag, sizeof(flag));
-    value = length == 1 && flag[0] == '1' ? 1 : 2;
+    value = length == 1 && flag[0] == '0' ? 2 : 1;
     InterlockedExchange(&state, value);
   }
   return value == 1;

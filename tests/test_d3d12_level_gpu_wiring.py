@@ -2,8 +2,8 @@
 umd_gpuva_windows.c), architect approval 2026-12-07 (shader-ab-LVL-GPU-wiring-design.md, conditions (0)-(2)).
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-- The switch: APPLE_AGX_D3D12_LEVEL_GPU, read once, exactly "1" = on; default (unset / anything else) is the rc103 / rc113 CPU path
-  byte for byte: level_upload with the marked GPU block removed is ed5bf33f5's level_upload, character for character.
+- The switch: APPLE_AGX_D3D12_LEVEL_GPU, read once; 3084: default on, exactly "0" = off (kill switch), which is the rc103 / rc113
+  CPU path byte for byte: level_upload with the marked GPU block removed is ed5bf33f5's level_upload, character for character.
 - Order: the GPU attempt sits after level_upload's own admission and before any ring, scratch or buffer_map work, so a level that
   takes the GPU path allocates nothing on the CPU path and a refused one falls through unchanged.
 - Residency (condition 2): the GPU path is tried only for a source whose UMD slot is the RC25 canonical map (Mapped, SystemDirect,
@@ -36,11 +36,11 @@ class LevelGpuWiring(unittest.TestCase):
     def setUp(self):
         self.owner = OWNER.read_text()
 
-    def test_switch_is_exact_one_read_once(self):
+    def test_switch_default_on_exact_zero_off_read_once(self):
         f = function(self.owner, 'static bool level_gpu_enabled()')
         self.assertIn('static volatile LONG state;', f)
         self.assertIn('GetEnvironmentVariableA("APPLE_AGX_D3D12_LEVEL_GPU"', f)
-        self.assertIn("length == 1 && flag[0] == '1'", f)
+        self.assertIn("length == 1 && flag[0] == '0' ? 2 : 1", f)
 
     def test_default_path_is_the_3061_function_byte_for_byte(self):
         now = function(self.owner, 'static HRESULT level_upload(')
