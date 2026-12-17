@@ -1,0 +1,75 @@
+;
+; AppleBcmBt.inf - Bluetooth transport bus driver for the Broadcom BCM4377-family
+; Bluetooth PCIe function of Apple machines (docs/drivers/wifi-bt/BT1_DESIGN.md).
+; Class=System like the Windows serialhcibus sample: this driver is the bus FDO; its
+; child (compatible ID MS_BTHX_BTHMINI) is bound by the in-box bth.inf.
+;
+; Hardware IDs carry the class code (CC_0280, network-other, as Linux matches) so they
+; rank above a plain VEN&DEV match.  One line per bcmbt_chips row.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=11/18/2026,0.0.20.0
+CatalogFile=AppleBcmBt.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleBcmBt.sys = 1,,
+
+[Manufacturer]
+%ProviderName%=AppleBcmBtModels,NTarm64.10.0...22000
+
+[AppleBcmBtModels.NTarm64.10.0...22000]
+%AppleBcmBt.DeviceDesc%=AppleBcmBt_Install,PCI\VEN_14E4&DEV_5F69&CC_0280
+%AppleBcmBt.DeviceDesc%=AppleBcmBt_Install,PCI\VEN_14E4&DEV_5F71&CC_0280
+%AppleBcmBt.DeviceDesc%=AppleBcmBt_Install,PCI\VEN_14E4&DEV_5F72&CC_0280
+
+[AppleBcmBt_Install.NT]
+CopyFiles=AppleBcmBt_CopyFiles
+
+[AppleBcmBt_CopyFiles]
+AppleBcmBt.sys
+
+[AppleBcmBt_Install.NT.Services]
+AddService=AppleBcmBt,0x00000002,AppleBcmBt_Service
+
+[AppleBcmBt_Service]
+DisplayName=%AppleBcmBt.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleBcmBt.sys
+AddReg=AppleBcmBt_Parameters
+
+; Stage 1 (B1, receipts only) is the installed default; the bench raises it.
+[AppleBcmBt_Parameters]
+HKR,Parameters,Stage,0x00010003,1
+HKR,Parameters,PollMs,0x00010003,2
+HKR,Parameters,FlrMode,0x00010003,1
+; radio off by default: 1 = default-deny allow-list (only local commands reach the chip,
+; see bcmbt_policy.c); 2 = discovery, 3 = pairing tiers; 0 = open; 2/3/0 only after the
+; user's yes to transmit; any other value = 1
+HKR,Parameters,RadioPolicy,0x00010003,1
+; LE passive scan stays refused until the user's B6a yes is staged (1)
+HKR,Parameters,PassiveScanAllowed,0x00010003,0
+
+[AppleBcmBt_Install.NT.Wdf]
+KmdfService=AppleBcmBt,AppleBcmBt_WdfSection
+
+[AppleBcmBt_WdfSection]
+KmdfLibraryVersion=1.33
+
+[Strings]
+ProviderName="public_windows"
+DiskName="AppleBcmBt Installation Disk"
+AppleBcmBt.DeviceDesc="Apple Broadcom Bluetooth (PCIe transport)"
+AppleBcmBt.ServiceDesc="Apple Broadcom Bluetooth PCIe transport"

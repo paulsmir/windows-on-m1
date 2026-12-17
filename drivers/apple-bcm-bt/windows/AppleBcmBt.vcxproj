@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{3C9E5B2A-7D41-4A8F-B6E2-5F69B7004378}</ProjectGuid>
+    <RootNamespace>AppleBcmBt</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <TargetVersion>Windows10</TargetVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>AppleBcmBt</TargetName>
+    <OutDir>$(ProjectDir)out\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)out\obj\$(Platform)\$(Configuration)\</IntDir>
+    <RunCodeAnalysis>true</RunCodeAnalysis>
+    <SignMode>Off</SignMode>
+    <EnableInf2cat>true</EnableInf2cat>
+    <Inf2CatWindowsVersionList>10_GE_ARM64</Inf2CatWindowsVersionList>
+    <Inf2CatUseLocalTime>true</Inf2CatUseLocalTime>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\common;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <!-- INF DriverVer 0.0.20.0; no VERSIONINFO resource, so it cannot mismatch (Code 31 rule) -->
+    <Inf><TimeStamp>0.0.20.0</TimeStamp></Inf>
+    <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <FilesToPackage Include="$(TargetPath)" />
+    <ClCompile Include="AppleBcmBt.c" />
+    <ClCompile Include="..\common\bcmbt_ring.c" />
+    <ClCompile Include="..\common\bcmbt_hci.c" />
+    <ClCompile Include="..\common\bcmbt_boot.c" />
+    <ClCompile Include="..\common\bcmbt_policy.c" />
+    <ClCompile Include="..\common\bcmbt_cmdlog.c" />
+    <ClCompile Include="..\common\bcmbt_caps.c" />
+    <ClCompile Include="..\common\bcmbt_conn.c" />
+    <ClCompile Include="..\common\bcmbt_lescan.c" />
+    <ClCompile Include="..\common\bcmbt_start.c" />
+    <ClInclude Include="..\common\bcmbt_wire.h" />
+    <ClInclude Include="..\common\bcmbt_ring.h" />
+    <ClInclude Include="..\common\bcmbt_hci.h" />
+    <ClInclude Include="..\common\bcmbt_boot.h" />
+    <ClInclude Include="..\common\bcmbt_policy.h" />
+    <ClInclude Include="..\common\bcmbt_cmdlog.h" />
+    <ClInclude Include="..\common\bcmbt_caps.h" />
+    <ClInclude Include="..\common\bcmbt_conn.h" />
+    <Inf Include="AppleBcmBt.inf" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
