@@ -106571,3 +106571,95 @@ BENCH ADDENDUM (EXP3182):
 - Slot 2 (on) after slot 1 = EXP3196 (off PASS). Chain on chain-template-v9. Guest: the EXP3196 guest after its rollback (3079 staged, Problem 28). SIGUPD runs (last real update 2026-12-16T20:19:10Z, over 6 h). Owner-idle check before KSTART. Every removal's outcome recorded (0xD1 risk until 3083).
 
 EXP3182 NOTE 2026-12-17T02:44Z (guest Windows Update state, read-only, architect order before arming): HKLM Policies WindowsUpdate PauseQualityUpdatesStartTime / PauseFeatureUpdatesStartTime = 2026-11-10 (the 35-day pause of ENV-CHANGE 2026-11-10T22:42Z), UpdatePolicy Settings PausedQualityStatus 2 / PausedFeatureStatus 2 = expired (2026-12-15); AU NoAutoUpdate=1 (automatic updates still off). WindowsUpdateClient event 19 in the last 12 h: only KB2267602 Security Intelligence (Defender definitions) 1.467.28.0 at 2026-12-16T18:45:41Z, 1.467.31.0 at 21:57:42Z, 1.467.32.0 at 2026-12-17T01:36:01Z; no OS / quality update installed. The 01:36Z install (lastWUinstall of EXP3196 POST_KIT) is that definitions update, which the pause never covered; EXP3196's boot (02:01Z) is after it, so all four slots run on the same definitions-updated guest (no pre/post split). Renewal of the pause (the same two values set to 2026-12-17) was attempted and refused by my permission system; not applied; left to the owner. EXP3182 armed 02:43:17Z as planned.
+
+EXP3182 HARDWARE BEFORE 2026-12-17T02:58:59Z:
+KIT-ONE-v1.2w1 BEFORE for the LVL-GPU WARM-LAUNCH series on 3072, slot 1 rerun EXP3196 then EXP3182-3184 (bench, 2026-12-17; EXP3181 INVALID (KIT-ONE base-check defect, guest bugcheck) -> kit v1.2w1; architect queue 2026-12-16 option (a), after EXP3193; lever content from line 1's
+BEFORE-3072-LVLGPU-2026-12-16.md sha256 a4eb4eb4166c..., registered before any run). Args: EXP3181.args (sha256 in every boot line
+KIT_ONE_ARGS) = selftest/fixture/proc-3072.args with the base moved to STANDING 3079 (STANDING.json switched 2026-12-17T00:30Z, evidence EXP3193). Candidate 30.0.3072.0 = AGX-S72-68ee4b38c-signed
+(staged flat as AGX-S72-68ee4b38c-bench, byte-identical to the build package/ and the queued copy; gpu/lvl-gpu-67 68ee4b38c4cff17da0fceb0f239619517818ee09 = LVL-GPU 42bd8e36a..96f5aa8ff cherry-picked onto c7cac03a6, STANDING 3067's
+source; standing class, NO diagnostic class; SHA256SUMS sha256 5b6f2ff67a997947e65da83925b3d58e5dc2a3805d36d4b2f07c537ea60dd7e7, shasum -c 8/8)
+staged over STANDING 30.0.3079.0 (BASE-3079-bench, sheet 835c6f5e6fe6b7190c94217b24c04186f9b9cb6d9cb53241a0c5e44f5a24e12e, commit 56e48caa3).
+FOUR boots off, on, on, off (slots 5 on / 6 off only after UNRESOLVED-PENDING-PAIR-3). VAR_KIND=process: off = APPLE_AGX_D3D12_LEVEL_GPU=
+(cleared) and on = APPLE_AGX_D3D12_LEVEL_GPU=1, set as the last assignment in every rendered GM script of the slot; never machine- or
+user-wide. Every boot rolled back to STANDING 3079 with the word proven not persisted. CS NOT_RUN.
+
+BASE NOTE: 3072 is built on 3067, so it lacks 3074's Umd32 rethrow guard and 3079's P1 lease reclaim / early scene-lease release (bd49a6113, x86 only; GravityMark is ARM64 D3D12 and does not
+  run it). The lever A/B is LEVEL_GPU=1 vs '' inside one package, so the base cancels out of the A/B (architect 2026-12-16: the 3067 base
+  does not matter for the lever reading). Against STANDING it is a second difference; this series reads only the lever.
+
+ATOMIC CONTRACT: one variable, APPLE_AGX_D3D12_LEVEL_GPU, read once per process by level_gpu_enabled() (agx_d3d12_windows.cpp); only the
+  exact value '1' enables it. Off ('') is byte-for-byte 3067's level_upload (rc103 / rc113 CPU ring path; level-path receipt gpu 0,
+  refusals 0, state 0). On: for every whole level level_upload already admits, one GPU dispatch (AgxWin32AsahiTileToLevel, the generated
+  level-tile kernel, G13G / G13X) is tried when the source buffer is the RC25 canonical CPU map (AdmissionUmdGpuvaCanonicalMapped); a
+  refusal counts and falls back to the unchanged CPU path with the same bytes. Receipt: one measure-d3d12-level-path line per present
+  with a level upload {gpu levels, cpu-ring levels, gpu KiB, refusals, switch state}. Nothing else changes (staging blits, partial-level
+  copies, buffer copies, draws, dispatches, KMD, firmware).
+HYPOTHESIS (labelled: HYPOTHESIS): with APPLE_AGX_D3D12_LEVEL_GPU=1, GravityMark's whole-level texture uploads in frames 2-3 are tiled by
+  one GPU compute dispatch per level instead of the CPU path (WC read -> scratch memset -> ail_tile -> ring copy), removing about 0.58 s
+  of CPU time from the start stall, with byte-identical texture contents and no steady-state frame-time change.
+WHY THIS HYPOTHESIS:
+  1. The start stall holds about 0.8 s of CPU level tiling: frames 2-3 carry 0.25 s + 0.55 s of level-upload CPU work at 4.3-5.8 ms per
+     MiB inside S13 about 3.5 s (line 1: GPU-10K-NIGHT-2026-12-16.md lever L5(a); EXP3143 / EXP3145 / EXP3147-3160 receipts).
+  2. The GPU path produces the same bytes: tests/test_d3d12_level_tile_kernel.py runs the kernel against the pinned Mesa ail_make_miptree
+     + memset + ail_tile for every GravityMark format, size, level and layer plus odd shapes: LEVEL_TILE_PASS, 40 cases, 364 levels,
+     0 mismatches; a planted single-bit tile error fails; 68ee4b38c rawar suite 2799 tests, NEW == KF7.
+  3. The CPU work is avoidable by contract: D3D12 CopyTextureRegion is a GPU operation and the UPLOAD heap is read once by the GPU
+     (Microsoft Learn: ID3D12GraphicsCommandList::CopyTextureRegion, Uploading resources); Honeykrisp copies buffer -> image as one
+     compute dispatch per region (hk_cmd_meta.c hk_meta_copy_buffer_to_image2).
+WINDOWS CONTRACT: CopyTextureRegion is a GPU copy; footprints follow D3D12_TEXTURE_DATA_PITCH_ALIGNMENT (256) and PLACEMENT_ALIGNMENT
+  (512); OPTIONS13.UnrestrictedBufferTextureCopyPitchSupported is not claimed and GravityMark's pitches are multiples of 256 (EXP3130 p1).
+  The app keeps upload-heap bytes valid until a fence shows the copy ran; on the standing profile ExecuteCommandLists submits and waits
+  (AgxD3d12OwnerSubmitAndWait; GPU_WAIT=1 not set), so the GPU read completes before ExecuteCommandLists returns.
+AGX/ASAHI CONTRACT: BC formats are opaque 8- or 16-byte elements; the ail tiled address is computed in software (tile 32x32 blocks for
+  16 B, 64x32 for 8 B, tiles_per_row = ceil(stride_el / tw), Morton order inside a tile, layers at ail_get_layer_level_B), matching
+  ail_tile; lossless compression stays excluded; batch rules as rc103 (compute batch, explicit reads / writes, AGX_BARRIER_ALL).
+TRANSLATION: CopyTextureRegion(DEFAULT texture level <- UPLOAD buffer @ offset, RowPitch), whole level -> libagx_win32_tile_level(dst =
+  level base, src = upload VA + offset, src pitch, width_el, height_el, log2 tw, log2 th, tiles_per_row, level elements), one kernel per
+  block size (1 / 2 / 4 / 8 / 16 B), one invocation per destination element. Off: the existing CPU ring path.
+WHAT IS STILL UNKNOWN: (1) the real time removed (only this A/B shows it: frame 2/3 and S13 on vs off); (2) the GPU cost of about 95 MiB
+  of 16-byte gathers / scatters in frame 3; (3) the GPU read of the app's write-combined UPLOAD allocation (coherency, VA), checked only
+  by GravityMark's validity gate and the receipts; (4) coverage: how many GM levels pass the canonical-map condition (refusals = all ->
+  lever not exercised); (5) whether frames 2-3 then become bound by something else (copy-texture records, TVB growth).
+PRE-BOOT GATE (each boot): args.py check (keys, pins, tested combination process / boots:off,on,on,off / stall2b / rollback / none);
+  SHA256SUMS pin; agx_diag_absent.py with NO --expect; drift2_cand (SourceCommit 68ee4b38c, DriverVer 30.0.3072.0); base sheet bf151ac7;
+  PREBOOT_PROCWORD: APPLE_AGX_D3D12_LEVEL_GPU not set machine- or user-wide; the boot table (slot order 1 2 3 4 (5 6)); C: free >= 5120 MB;
+  tool pins; chain-start trace gate (rule 3, postroll mode, pending_delete refinement).
+ARMCHECK (ARMCHECK=procword, KIT-ONE v1.2w, each boot; else the boot stops): the slot's word is the last assignment of
+  APPLE_AGX_D3D12_LEVEL_GPU on every rendered GM script (>= 2 scripts): on = APPLE_AGX_D3D12_LEVEL_GPU=1, off = APPLE_AGX_D3D12_LEVEL_GPU=
+  (cleared); the word never persists machine- or user-wide (checked before the boot and after the rollback).
+REGISTERED RULE (stall2b, architect 2026-12-08, sealed in KIT-ONE stall_read.py, unchanged):
+  KEEP when ALL, in BOTH pairs: frame 2 off-on >= 0.25 s; alloc off-on > 0; DispatchToWorker max on-off <= 20 ms; bind on-off <= +0.15 s;
+    plus validity (available memory >= 3500 MB, no reset / TDR, the order).
+  DROP when frame 2 off-on < 0.10 s in either pair or DispatchToWorker max on-off > 100 ms in either pair.
+  Otherwise PARTIAL, the verdict line names every failed KEEP term.
+  FLOOR CLAUSE: the kit's own off-boots more than 0.25 s apart in launch-1 frame 2 -> STALL2B_VERDICT UNRESOLVED-PENDING-PAIR-3,
+    boots 5 on / 6 off, pairs P1 (1,2) P2 (4,3) P3 (6,5).
+  EARLY STOP: after boot 2, stall_read.py stall2b-early on boots 1 and 2: the sealed DROP terms already met in pair 1 end the series with
+    STALL2B_VERDICT DROP (early, pair 1: ...); else boots 3 and 4 run.
+  Lever reading (line 1, report-only next to the sealed rule): on-run gpu levels > 0 for GM covering its large BC1 / BC4 / BC7 levels
+    with refusals far below gpu levels; frame 2 + frame 3 lower by about 0.4-0.6 s and S13 by a similar amount; PERF window unchanged. A
+    frame 2/3 drop below about 0.2 s with full coverage means the CPU passes were not the bound.
+INHERITED STOPS: every stop of KIT-ONE v1.2w1 (pre-boot base check against the args BASE_VER; KIT-ONE v1.2 + the warm-up stops: w0 not started or its gmguard failing, w0idle timeout; KIT-PREFILL boot / steps / end byte for byte except the args-driven pins), plus: an args value
+  not assigned in a slot must read ABSENT / not persisted; the restore proof covers APPLE_AGX_D3D12_LEVEL_GPU.
+BACKGROUND PROCESSES: as KIT-ONE v1.2w (guest poller with stop file and deadline, host watchers by exact PID).
+SELFTEST: KIT-ONE-v1.2w1 seal-kit SELFTEST_PASS 2026-12-17 on the writable and the sealed copy (SHA256SUMS f7719f1d42a9f960067226f718269851637a1bf9f52576de5a28390577c94105): v1.2 suite + WARMUP_CASES + BASECHECK_CASES (real EXP3181 record); v1.2w mutation (warm-up removed) caught;
+  plus the per-experiment args-check.sh on EXP3181.args.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; a failed restore; an armcheck failure. Lever-specific (line 1):
+  FAIL (correctness; stop the series, roll back to 3079): in an on-run GravityMark's validity gate or image check fails, device removed,
+    TDR, GPU fault or KMD bugcheck; a measure-d3d12-level-upload with ring offset ~0u while the switch state reads 0, or any GPU-path level
+    in an off-run; texture-dependent output differing from the off-run where the kit compares it.
+  INCONCLUSIVE (lever not exercised, not a DROP): in the on-run measure-d3d12-level-path shows switch state 1 but gpu levels = 0, or
+    refusals >= cpu-ring levels for GM's process (the canonical-map condition is not met; next step is design, not a rerun).
+Recovery: each boot rolls back to STANDING 3079 via the kit's guard with the word cleared; guest hang: kill the experiment's run_uefi
+  by exact PID and recover per the bench rules. Evidence: .local/experiments/EXP3196-stall2, EXP3182..3184-stall2/evidence/.
+
+WARM-LAUNCH SERIES (architect wording, required): This series measures LVL-GPU on warm launches: every slot runs one untimed GravityMark launch after the post-boot settle and before the judged launch. Level uploads happen on every launch, so the lever is exercised in the judged launch. The frame-2/3 and start-stall values are NOT comparable with the earlier cold-launch stall2 series (EXP3150-3160, EXP3169), whose judged launch was the boot's first.
+WARM-UP STEP (KIT-ONE-v1.2w step 4c, line 1 WARMUP-SPEC-3072-SERIES-2026-12-16.md): poolread + census w0pre; GM_EXTRA_ENV= gm_run gm<N>w0 fast (same profile, arguments, timeout, trace and slot process word as l1 / l2); WARMUP_RUN w0; gmguard w0 and NOT_STARTED are KIT_STOPs (environment), its GM validity is logged, never judged; poolread + census w0post; WARMUP_MEM (avail, memstate, waitMs) logged only; wait_idle w0idle (KIT_STOP after DROP_WAIT_S 180 s); sleep 60; pend warmup; then step 5 unchanged (cold-pool check, coldgate, l1 judged with its own pre-census as the memory-equality reference, l2 reported). About 7 min more per boot.
+REMOVAL RISK (architect 2026-12-17): removing a bound package bugchecked the guest once (EXP3181, 0xD1 execute at IRQL 2); every rollback / removal of a bound package carries that risk until line 1's fix lands; each removal's outcome is recorded.
+
+BENCH ADDENDUM (EXP3182):
+- Kit KIT-ONE-v1.2w1 SHA256SUMS f7719f1d42a9f960067226f718269851637a1bf9f52576de5a28390577c94105 (bench re-verify bad 0, no .pyc); selftest: seal-kit SELFTEST_PASS on the writable and the sealed copy (v1.2 suite + WARMUP_CASES + BASECHECK_CASES); not rerun between ARM and CHAIN END. Candidate AGX-S72-68ee4b38c-bench, SHA256SUMS 5b6f2ff67a997947e65da83925b3d58e5dc2a3805d36d4b2f07c537ea60dd7e7. Run: CAND_DIR=<experiments>/AGX-S72-68ee4b38c-bench ARGS=/private/tmp/claude-502/-Volumes-pwdev-public-windows/8fb8f1f9-56dc-46ab-b494-4d6264dd5576/scratchpad/EXP3181.args PREV_SLOTS='1' stall2-boot.sh 3182 3196 EXP3196-stall2 <body> 2 (chain3182, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3196-stall2 guest after its rollback. Pre-kit net gate: exactly 'NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]' at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: AppleBcmWlan 0.1.72.0 standing (EXP3164), not judged.
+- Slot 2 (on) after slot 1 = EXP3196 (off PASS). Chain on chain-template-v9. Guest: the EXP3196 guest after its rollback (3079 staged, Problem 28). SIGUPD runs (last real update 2026-12-16T20:19:10Z, over 6 h). Owner-idle check before KSTART. Every removal's outcome recorded (0xD1 risk until 3083).
+- Launcher launch-kbd3182.sh sha256 a4e52820e2c7666d (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d0edcce2b.
