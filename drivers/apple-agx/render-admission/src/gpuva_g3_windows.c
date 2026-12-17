@@ -2506,18 +2506,19 @@ static BOOLEAN AdmissionG3CapturePrivateFailure(ADMISSION_CONTEXT *adapter,
       p ? p->Graph.ProcessId : 0);
   r->ReserveUnits=APPLE_AGX_G3_PROCESS_RESERVE_UNITS;
   {
-    unsigned scene=0;
+    /* sceneUnits: `scene` is this function's scene-list cursor (C4456). */
+    unsigned sceneUnits=0;
     for (UINT i=3u;i<9u;++i)
-      scene+=(required[i]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
-    r->SceneUnits=scene;
+      sceneUnits+=(required[i]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
+    r->SceneUnits=sceneUnits;
     /* The rule's answer for this whole scene from the pool as it is now
      * (the failed prepare has rolled back). */
     r->ReserveDecision=AppleAgxG3PrivateDecide(&state->PrivatePool,
-        p ? p->Graph.ProcessId : 0, scene);
+        p ? p->Graph.ProcessId : 0, sceneUnits);
     r->WantedLimitUnits=(required[0]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT+
         (required[1]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT+
         APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/
-            APPLE_AGX_G3_PRIVATE_UNIT+APPLE_AGX_G3_SCENE_WINDOW*scene;
+            APPLE_AGX_G3_PRIVATE_UNIT+APPLE_AGX_G3_SCENE_WINDOW*sceneUnits;
   }
   AppleAgxG3PrivatePoolStats(&state->PrivatePool,p ? p->Graph.ProcessId : 0,&stats);
   if (observed) stats=*observed;
