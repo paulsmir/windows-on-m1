@@ -167,7 +167,8 @@ class StartPolicyWiring(unittest.TestCase):
         # PD-1c: the StopDevice teardown body is shared with the post-display
         # release (AdmissionStopDeviceInternal -> AdmissionStopDeviceBody).
         stop = function(self.source, 'AdmissionStopDeviceBody')
-        self.assertIn('AdmissionStopDeviceBody(Context)',
+        # RQ-1: the body also reports the refused check (Wom1StopReceipt v2).
+        self.assertIn('AdmissionStopDeviceBody(Context, &refused)',
                       function(self.source, 'AdmissionStopDeviceInternal'))
         self.assertLess(stop.index('AdmissionStartPolicyQuiesce(context);'),
                         stop.index('AdmissionScanoutStop(context)'))

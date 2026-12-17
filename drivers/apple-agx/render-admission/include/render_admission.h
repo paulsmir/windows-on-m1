@@ -1961,6 +1961,11 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStart(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStop(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* RQ-1 (EXP3181): no reclaim timer, DPC or work item runs after this
+ * returns; state and pages stay (AdmissionMemoryPoolStop frees them).
+ * FALSE: a work item still ran after the bounded wait. */
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN AdmissionMemoryPoolQuiesce(_Inout_opt_ ADMISSION_CONTEXT *Context);
 /* KMD-D1: the first non-system CreateDevice of this instance (PASSIVE_LEVEL):
  * confirms the started pool size in the previous-instance record. */
 VOID AdmissionMemoryPoolRestartConfirm(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2516,6 +2521,8 @@ NTSTATUS AdmissionMemoryRuntimeExecutePaging(
     _In_ const ADMISSION_PAGING_RECORD *Record);
 NTSTATUS AdmissionPagingStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionPagingStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: refuse new paging work and wait (bounded) for the worker. */
+BOOLEAN AdmissionPagingQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 VOID AdmissionPagingDpc(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionSchedulerStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionSchedulerStop(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2539,6 +2546,9 @@ NTSTATUS AdmissionPlatformRuntimeStart(
     _Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionPlatformRuntimeStop(
     _Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: refuse new jobs, wait (bounded) for the worker, stop the job thread
+ * and the job poll timer. The firmware, mailbox and mappings stay. */
+BOOLEAN AdmissionPlatformRuntimeQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 /* Read while SchedulerLock protects work-item reservation transitions. */
 BOOLEAN AdmissionPlatformRenderWorkerScheduled(_In_ ADMISSION_CONTEXT *Context);
 VOID AdmissionSchedulerWorkerFinished(_Inout_ ADMISSION_CONTEXT *Context);
@@ -2671,6 +2681,10 @@ NTSTATUS AdmissionDynamicRenderBuild(
     _Out_ ULONGLONG *AllocationBytes);
 NTSTATUS AdmissionScanoutStart(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionScanoutStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* RQ-1: the vsync tick timer, its DPC, the MPO commit DPC with the HOLD-3
+ * deadline timer and the MPO publish DPC/work item are stopped; scan-out
+ * ownership and mappings stay. Idempotent; PASSIVE_LEVEL. */
+VOID AdmissionScanoutQuiesce(_Inout_ ADMISSION_CONTEXT *Context);
 /* D3D-FS1: TRUE for A8R8G8B8, and for A8B8G8R8 when the hypervisor scans
  * out RGBA8888 (APPLE_AGX_SCANOUT_CAP_RGBA8888). */
 /* rc110 receipt: the qualified broker's ABI version and capabilities. */
@@ -2871,7 +2885,33 @@ typedef struct _ADMISSION_STOP_EVENT {
   APPLE_AGX_RELEASE_INFO Info;
   ULONG SurfaceSource, FrameBufferState, FillResult, FillUs;
   ULONG OwnershipBefore, BrokerReleaseResult;
+  /* RQ-1 (EXP3181, Wom1StopReceipt v2): ADMISSION_STOP_REFUSED_* of a
+   * refused stop/remove in bits 0-7; ADMISSION_STOP_DETAIL_QUIESCED and
+   * _PINNED; quiesce failures (ADMISSION_STOP_QUIESCE_*) in bits 16-23. */
+  ULONG Detail, DetailReserved;
 } ADMISSION_STOP_EVENT;
+#define ADMISSION_STOP_CALLER_UNLOAD 0x10u
+#define ADMISSION_STOP_REFUSED_DEVICE_COUNT 1u
+#define ADMISSION_STOP_REFUSED_G3 2u
+#define ADMISSION_STOP_REFUSED_SCANOUT 3u
+#define ADMISSION_STOP_REFUSED_PAGING 4u
+#define ADMISSION_STOP_REFUSED_PLATFORM 5u
+#define ADMISSION_STOP_REFUSED_SCHEDULER 6u
+#define ADMISSION_STOP_REFUSED_BACKEND 7u
+#define ADMISSION_STOP_REFUSED_MEMORY 8u
+#define ADMISSION_STOP_REFUSED_INTERRUPT 9u
+#define ADMISSION_STOP_REFUSED_OBJECTS 10u
+#define ADMISSION_STOP_REFUSED_B1 11u
+#define ADMISSION_STOP_DETAIL_QUIESCED 0x100u
+#define ADMISSION_STOP_DETAIL_PINNED 0x200u
+#define ADMISSION_STOP_QUIESCE_POOL 0x10000u
+#define ADMISSION_STOP_QUIESCE_PAGING 0x20000u
+#define ADMISSION_STOP_QUIESCE_PLATFORM 0x40000u
+#define ADMISSION_STOP_QUIESCE_CORRELATION 0x80000u
+/* RQ-1: DriverEntry hands over the driver object; a quiesce that could not
+ * prove every callback finished pins it for good (the image then never
+ * unloads). */
+VOID AdmissionRememberDriverObject(_In_ PDRIVER_OBJECT DriverObject);
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS AdmissionStopDeviceInternal(_Inout_ ADMISSION_CONTEXT *Context,
                                      _Inout_ ADMISSION_STOP_EVENT *Event);

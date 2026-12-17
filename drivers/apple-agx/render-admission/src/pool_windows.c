@@ -1383,17 +1383,12 @@ static VOID AdmissionPoolDemandFree(ADMISSION_POOL_RUNTIME *Pool) {
   ExFreePoolWithTag(Pool, ADMISSION_POOL_TAG);
 }
 
-/* Window pages leave before their pages return to Windows. Outstanding private
- * leases or a refused UNMAP_ALL retain the entire runtime, not just the pages:
- * slab ownership and callbacks still belong to this object (PoolLeaks). */
-static VOID AdmissionPoolDemandStop(ADMISSION_CONTEXT *Context) {
-  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
-  ULONGLONG i;
-  BOOLEAN unmapped;
+/* No reclaim runs past this point: no new arm or queue, the armed timer
+ * cancelled, running DPCs drained, queued work items finished (bounded,
+ * 10 s). Idempotent. RQ-1 (EXP3181): also the first step of RemoveDevice,
+ * whatever its later refusals. Returns FALSE when a work item still runs. */
+static BOOLEAN AdmissionPoolQuiesceRuntime(ADMISSION_POOL_RUNTIME *pool) {
   ULONG waited;
-  if (pool == NULL) return;
-  /* No reclaim runs past this point: no new arm or queue, the armed timer
-   * cancelled, running DPCs drained, queued work items finished. */
   InterlockedExchange(&pool->Stopping, 1);
   /* rc88: an unlock that saw Stopping clear queues its prefill item, and
    * counts it in WorkPending, before it releases the pool lock: after this
@@ -1408,6 +1403,25 @@ static VOID AdmissionPoolDemandStop(ADMISSION_CONTEXT *Context) {
     delay.QuadPart = -10000LL; /* 1 ms */
     (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
   }
+  return InterlockedCompareExchange(&pool->WorkPending, 0, 0) == 0;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolQuiesce(ADMISSION_CONTEXT *Context) {
+  ADMISSION_POOL_RUNTIME *pool;
+  if (Context == NULL) return TRUE;
+  pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  return pool == NULL ? TRUE : AdmissionPoolQuiesceRuntime(pool);
+}
+
+/* Window pages leave before their pages return to Windows. Outstanding private
+ * leases or a refused UNMAP_ALL retain the entire runtime, not just the pages:
+ * slab ownership and callbacks still belong to this object (PoolLeaks). */
+static VOID AdmissionPoolDemandStop(ADMISSION_CONTEXT *Context) {
+  ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  ULONGLONG i;
+  BOOLEAN unmapped;
+  if (pool == NULL) return;
+  (void)AdmissionPoolQuiesceRuntime(pool);
   if (InterlockedCompareExchange(&pool->WorkPending, 0, 0) != 0 ||
       pool->Slabs.PrivateCount != 0ULL) {
     /* A worker or private lease still owns the runtime. Private grants/copies

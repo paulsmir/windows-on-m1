@@ -10300,6 +10300,52 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStop(
   return STATUS_SUCCESS;
 }
 
+/* RQ-1 (EXP3181): RemoveDevice's first step. The head of
+ * AdmissionPlatformDestroy without its refusals: Stopping refuses new jobs,
+ * the worker gets 2 s to go idle, then the job thread is told to stop and
+ * waited for (2 s) and the job poll timer is deleted (waiting for a running
+ * callback). Firmware, mailbox and mappings stay for Destroy, which skips
+ * what is gone. FALSE: a worker or the thread was still running. */
+_Use_decl_annotations_ BOOLEAN AdmissionPlatformRuntimeQuiesce(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_PLATFORM_RUNTIME *runtime;
+  LARGE_INTEGER timeout;
+  KIRQL oldIrql;
+  BOOLEAN idle;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return FALSE;
+  runtime = (ADMISSION_PLATFORM_RUNTIME *)Context->PlatformRuntime;
+  if (runtime == NULL)
+    return TRUE;
+  InterlockedExchange(&runtime->Stopping, 1);
+  timeout.QuadPart = -20000000LL;
+  if (runtime->WorkItem != NULL)
+    (void)KeWaitForSingleObject(&runtime->WorkIdle, Executive, KernelMode,
+                                FALSE, &timeout);
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  idle = InterlockedCompareExchange(&runtime->WorkScheduled, 0, 0) == 0 &&
+         InterlockedCompareExchange(&runtime->WorkersActive, 0, 0) == 0;
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  if (!idle)
+    return FALSE;
+  if (runtime->JobThreadObject != NULL) {
+    InterlockedExchange(&runtime->JobThreadStop, 1);
+    KeSetEvent(&runtime->JobThreadWake, IO_NO_INCREMENT, FALSE);
+    if (KeWaitForSingleObject(runtime->JobThreadObject, Executive, KernelMode,
+                              FALSE, &timeout) != STATUS_SUCCESS)
+      return FALSE;
+    ObDereferenceObject(runtime->JobThreadObject);
+    runtime->JobThreadObject = NULL;
+  }
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (runtime->JobPollTimer != NULL) {
+    (void)ExDeleteTimer(runtime->JobPollTimer, TRUE, TRUE, NULL);
+    runtime->JobPollTimer = NULL;
+  }
+#endif
+  return TRUE;
+}
+
 /* TDR stage 2b: the KMD half of the warm firmware restart
  * (investigation/analysis/TDR-FIRMWARE-RESTART-RECOVERY.md 8.3, with the
  * section 9 corrections and the section 10 notes). Untested on hardware

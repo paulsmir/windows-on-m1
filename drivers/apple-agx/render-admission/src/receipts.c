@@ -3549,7 +3549,8 @@ static void AdmissionWriteDdiStatuses(ADMISSION_CONTEXT *Context) {
 
 /* PD-1c (KMD-D2): Wom1StopReceipt, a ring of the last 4 stop-path calls
  * (Caller 2 StopDevice / 26 release / 3 Remove / 0xF failed start), flushed on
- * each call. PASSIVE_LEVEL. */
+ * each call. PASSIVE_LEVEL. RQ-1: v2, Event.Detail names a refused check
+ * and the quiesce outcome. */
 #define ADMISSION_STOP_RING 4u
 typedef struct _ADMISSION_STOP_RING_ENTRY {
   ULONG Sequence, Reserved;
@@ -3561,9 +3562,9 @@ typedef struct _ADMISSION_STOP_RECEIPT {
   ADMISSION_STOP_RING_ENTRY Entry[ADMISSION_STOP_RING];
 } ADMISSION_STOP_RECEIPT;
 C_ASSERT(sizeof(APPLE_AGX_RELEASE_INFO) == 32);
-C_ASSERT(sizeof(ADMISSION_STOP_EVENT) == 72);
-C_ASSERT(sizeof(ADMISSION_STOP_RING_ENTRY) == 88);
-C_ASSERT(sizeof(ADMISSION_STOP_RECEIPT) == 16 + 4 * 88);
+C_ASSERT(sizeof(ADMISSION_STOP_EVENT) == 80);
+C_ASSERT(sizeof(ADMISSION_STOP_RING_ENTRY) == 96);
+C_ASSERT(sizeof(ADMISSION_STOP_RECEIPT) == 16 + 4 * 96);
 
 _Use_decl_annotations_ VOID AdmissionRecordStopReceipt(
     PDEVICE_OBJECT DeviceObject, const ADMISSION_STOP_EVENT *Event) {
@@ -3586,10 +3587,10 @@ _Use_decl_annotations_ VOID AdmissionRecordStopReceipt(
                                  sizeof(data.Buffer), &bytes)) &&
       value->Type == REG_BINARY && value->DataLength == sizeof(receipt))
     RtlCopyMemory(&receipt, value->Data, sizeof(receipt));
-  if (receipt.Version != 1u || receipt.Bytes != sizeof(receipt) ||
+  if (receipt.Version != 2u || receipt.Bytes != sizeof(receipt) ||
       receipt.Next >= ADMISSION_STOP_RING) {
     RtlZeroMemory(&receipt, sizeof(receipt));
-    receipt.Version = 1u;
+    receipt.Version = 2u; /* RQ-1: v2 adds Event.Detail */
     receipt.Bytes = (ULONG)sizeof(receipt);
   }
   slot = receipt.Next;

@@ -125,6 +125,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   /* Mapping is optional when Windows refuses process notification setup. */
   (void)AdmissionNativeStagingInitialize();
 #endif
+  AdmissionRememberDriverObject(DriverObject);
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (!NT_SUCCESS(status)) AdmissionNativeStagingUninitialize();

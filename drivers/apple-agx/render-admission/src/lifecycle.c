@@ -659,6 +659,9 @@ _Use_decl_annotations_ BOOLEAN AdmissionGpuvaG3DeclarationReady(
 }
 #endif
 
+/* RQ-1: the adapter context RemoveDevice has not freed (see below). */
+static ADMISSION_CONTEXT *volatile AdmissionLiveContext;
+
 _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
     PDEVICE_OBJECT PhysicalDeviceObject, PVOID *MiniportDeviceContext) {
   ADMISSION_CONTEXT *context;
@@ -680,6 +683,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiAddDevice(
       APPLE_AGX_WDDM_READY_DEVICE_CONTEXT;
   context->PhysicalDeviceObject = PhysicalDeviceObject;
   *MiniportDeviceContext = context;
+  /* RQ-1: the Unload backstop finds a context RemoveDevice did not free. */
+  (void)InterlockedExchangePointer((PVOID volatile *)&AdmissionLiveContext,
+                                   context);
   AdmissionRecordDevice(PhysicalDeviceObject, AdmissionReceiptAddSucceeded,
                         STATUS_SUCCESS);
   return STATUS_SUCCESS;
@@ -1041,7 +1047,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStartDevice(
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext) {
+/* RQ-1: StopDevice keeps its refusals (they leave the adapter serving live
+ * devices, with every timer running); each one is named in Wom1StopReceipt.
+ * RemoveDevice, the unload boundary, quiesces first. */
+#define STOP_REFUSE(Id, Status) do { *Refused = (Id); return (Status); } while (0)
+static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext,
+                                        ULONG *Refused) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
   if (context != NULL) {
     InterlockedIncrement(&context->MpoGate.StopDeviceCount);
@@ -1052,7 +1063,7 @@ static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext) {
     return STATUS_INVALID_PARAMETER;
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)
   if (context->GpuvaB1State != NULL)
-    return STATUS_DEVICE_BUSY;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_B1, STATUS_DEVICE_BUSY);
 #endif
   /* F1-k: no healthy-start timer may outlive the runtime it judges. */
   AdmissionStartPolicyQuiesce(context);
@@ -1062,38 +1073,38 @@ static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext) {
   AdmissionRecordDevice(context->PhysicalDeviceObject, AdmissionReceiptStop,
                         STATUS_SUCCESS);
   if (context->ObjectAdapter.DeviceCount != 0u)
-    return STATUS_DEVICE_BUSY;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_DEVICE_COUNT, STATUS_DEVICE_BUSY);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   status = AdmissionGpuvaG3Stop(context);
-  if (!NT_SUCCESS(status)) return status;
+  if (!NT_SUCCESS(status)) STOP_REFUSE(ADMISSION_STOP_REFUSED_G3, status);
 #endif
   status = AdmissionScanoutStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_SCANOUT, status);
   status = AdmissionPagingStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_PAGING, status);
   status = AdmissionPlatformRuntimeStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_PLATFORM, status);
   status = AdmissionSchedulerStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_SCHEDULER, status);
   status = AdmissionBackendImageStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_BACKEND, status);
   status = AdmissionMemoryRuntimeStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_MEMORY, status);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* VidMm no longer uses segment 3 once the memory runtime stopped. */
   AdmissionMemoryPoolStop(context);
 #endif
   status = AdmissionInterruptStop(context);
   if (!NT_SUCCESS(status))
-    return status;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_INTERRUPT, status);
   if (!AdmissionObjectsStopAdapter(&context->ObjectAdapter))
-    return STATUS_DEVICE_BUSY;
+    STOP_REFUSE(ADMISSION_STOP_REFUSED_OBJECTS, STATUS_DEVICE_BUSY);
   context->Started = FALSE;
   context->DisplayActive = FALSE;
   context->SourceVisible = FALSE;
@@ -1117,12 +1128,16 @@ static NTSTATUS AdmissionStopDeviceBody(PVOID MiniportDeviceContext) {
  * release (Caller 26, after its black fill) run the same teardown, whose scanout
  * stop sends the broker RELEASE (PD-1 m1n1 presents the guest surface and
  * removes slot 1). Every call leaves one Wom1StopReceipt ring entry. */
+#undef STOP_REFUSE
+
 _Use_decl_annotations_ NTSTATUS AdmissionStopDeviceInternal(
     ADMISSION_CONTEXT *Context, ADMISSION_STOP_EVENT *Event) {
   NTSTATUS status;
   PDEVICE_OBJECT pdo = Context->PhysicalDeviceObject;
   Event->OwnershipBefore = Context->PostDisplayInformation.Width != 0u;
-  status = AdmissionStopDeviceBody(Context);
+  ULONG refused = 0u;
+  status = AdmissionStopDeviceBody(Context, &refused);
+  Event->Detail = refused;
   Event->Status = (ULONG)status;
   Event->BrokerReleaseResult = (ULONG)status;
   AdmissionRecordStopReceipt(pdo, Event);
@@ -1142,8 +1157,68 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiStopDevice(PVOID MiniportDeviceConte
   return AdmissionStopDeviceInternal(context, &event);
 }
 
+/* RQ-1 (EXP3181: 0xD1, AdmissionPoolReclaimDpc ran in the unloaded image).
+ * Contract: DxgkDdiStopDevice/DxgkDdiRemoveDevice return STATUS_SUCCESS or an
+ * NTSTATUS error (Learn nc-dispmprt-dxgkddi_stop_device, _remove_device); the
+ * pages require neither to succeed and say nothing about callbacks or
+ * unload. Observed (EXP3181 MEMORY.DMP): dxgkrnl called StopDevice while
+ * explorer.exe still had a device and context (DeviceCount 1), RemoveDevice
+ * refused in AdmissionGpuvaG3Stop (ProcessCount 1), and the image was
+ * unloaded anyway. So RemoveDevice (and Unload, as a backstop) first stops
+ * everything that can run without a DDI call: timers, DPCs, work items on
+ * the PDO (which do not pin this image) and the platform job thread. Any
+ * later refusal leaks memory only. A wait that times out pins the driver
+ * object for good, so the image is never unloaded under a late callback. */
+static PDRIVER_OBJECT AdmissionDriverObject;
+static volatile LONG AdmissionImagePinned;
+
+_Use_decl_annotations_ VOID AdmissionRememberDriverObject(
+    PDRIVER_OBJECT DriverObject) {
+  AdmissionDriverObject = DriverObject;
+}
+
+static ULONG AdmissionRemoveQuiesce(ADMISSION_CONTEXT *Context) {
+  ULONG failed = 0u;
+  AdmissionStartPolicyQuiesce(Context);
+  AdmissionScanoutQuiesce(Context);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (!AdmissionMemoryPoolQuiesce(Context))
+    failed |= ADMISSION_STOP_QUIESCE_POOL;
+#endif
+  if (!AdmissionPagingQuiesce(Context))
+    failed |= ADMISSION_STOP_QUIESCE_PAGING;
+  if (!AdmissionPlatformRuntimeQuiesce(Context))
+    failed |= ADMISSION_STOP_QUIESCE_PLATFORM;
+  if (InterlockedCompareExchange(&Context->SchedulerInitialized, 0, 0) != 0 &&
+      !NT_SUCCESS(AdmissionRenderCorrelationStopWindows(Context)))
+    failed |= ADMISSION_STOP_QUIESCE_CORRELATION;
+  if (failed != 0u && AdmissionDriverObject != NULL &&
+      InterlockedExchange(&AdmissionImagePinned, 1) == 0)
+    ObReferenceObject(AdmissionDriverObject);
+  return ADMISSION_STOP_DETAIL_QUIESCED | failed |
+      (InterlockedCompareExchange(&AdmissionImagePinned, 0, 0) != 0 ?
+           ADMISSION_STOP_DETAIL_PINNED : 0u);
+}
+
+static VOID AdmissionRecordRemoveOutcome(ADMISSION_CONTEXT *Context,
+                                         NTSTATUS Status, ULONG Detail) {
+  ADMISSION_STOP_EVENT event;
+  RtlZeroMemory(&event, sizeof(event));
+  event.Caller = ADMISSION_STOP_CALLER_REMOVE;
+  event.FillResult = ADMISSION_STOP_FILL_NA;
+  event.SurfaceSource = ADMISSION_STOP_SOURCE_NONE;
+  event.Status = (ULONG)Status;
+  event.Detail = Detail;
+  AdmissionRecordStopReceipt(Context->PhysicalDeviceObject, &event);
+}
+
+#define REMOVE_REFUSE(Id) do { \
+    AdmissionRecordRemoveOutcome(context, STATUS_DEVICE_BUSY, detail | (Id)); \
+    return STATUS_DEVICE_BUSY; } while (0)
+
 _Use_decl_annotations_ NTSTATUS AdmissionDdiRemoveDevice(PVOID MiniportDeviceContext) {
   ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  ULONG detail;
   if (context == NULL)
     return STATUS_INVALID_PARAMETER;
   {
@@ -1154,43 +1229,50 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRemoveDevice(PVOID MiniportDeviceCon
     removeEvent.SurfaceSource = ADMISSION_STOP_SOURCE_NONE;
     AdmissionRecordStopReceipt(context->PhysicalDeviceObject, &removeEvent);
   }
+  /* RQ-1: nothing below may return before this. */
+  detail = AdmissionRemoveQuiesce(context);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-  if (!NT_SUCCESS(AdmissionGpuvaG3Stop(context))) return STATUS_DEVICE_BUSY;
+  if (!NT_SUCCESS(AdmissionGpuvaG3Stop(context)))
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_G3);
 #endif
 #if defined(APPLE_AGX_GPUVA_B1_QUALIFICATION)
   if (context->GpuvaB1State != NULL)
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_B1);
 #endif
   AdmissionFlushSourceAddressReceipt(context);
   AdmissionFlushPresentTransfer(context);
   AdmissionFlushGdiReceipt(context);
   if (context->ScanoutRuntime != NULL &&
       !NT_SUCCESS(AdmissionScanoutStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_SCANOUT);
   if (context->PagingWorkItem != NULL &&
       !NT_SUCCESS(AdmissionPagingStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_PAGING);
   if (context->PlatformRuntime != NULL &&
       !NT_SUCCESS(AdmissionPlatformRuntimeStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_PLATFORM);
   if (InterlockedCompareExchange(&context->SchedulerInitialized, 0, 0) != 0 &&
       !NT_SUCCESS(AdmissionSchedulerStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_SCHEDULER);
   if (context->BackendImage.Ready == APPLE_AGX_TRUE &&
       !NT_SUCCESS(AdmissionBackendImageStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_BACKEND);
   if (context->MemoryRuntime != NULL &&
       !NT_SUCCESS(AdmissionMemoryRuntimeStop(context)))
-    return STATUS_DEVICE_BUSY;
+    REMOVE_REFUSE(ADMISSION_STOP_REFUSED_MEMORY);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   AdmissionMemoryPoolStop(context);
 #endif
   AdmissionStartPolicyRelease(context);
   AdmissionRecordDevice(context->PhysicalDeviceObject, AdmissionReceiptRemove,
                         STATUS_SUCCESS);
+  AdmissionRecordRemoveOutcome(context, STATUS_SUCCESS, detail);
+  (void)InterlockedCompareExchangePointer(
+      (PVOID volatile *)&AdmissionLiveContext, NULL, context);
   ExFreePoolWithTag(context, ADMISSION_POOL_TAG);
   return STATUS_SUCCESS;
 }
+#undef REMOVE_REFUSE
 
 /* EXP1225: whether the installed package registered a WOW64 user-mode
  * driver (the INF's HKR UserModeDriverNameWow, in the driver key). Runs at
@@ -1817,6 +1899,15 @@ VOID AdmissionDdiResetDevice(PVOID MiniportDeviceContext) {
 }
 
 VOID AdmissionDdiUnload(VOID) {
+  /* RQ-1 backstop: RemoveDevice refused (its context is leaked, not freed)
+   * or never ran. The device handle is gone: no DXGK callback, no registry
+   * receipt through a PDO that may already be deleted. */
+  ADMISSION_CONTEXT *live = (ADMISSION_CONTEXT *)InterlockedExchangePointer(
+      (PVOID volatile *)&AdmissionLiveContext, NULL);
+  if (live != NULL) {
+    live->InterfaceValid = FALSE;
+    (void)AdmissionRemoveQuiesce(live);
+  }
 #ifdef APPLE_AGX_NATIVE_STAGING
   AdmissionNativeStagingUninitialize();
 #endif

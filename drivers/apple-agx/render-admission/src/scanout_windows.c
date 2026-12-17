@@ -791,6 +791,39 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
   return STATUS_SUCCESS;
 }
 
+/* RQ-1 (EXP3181): RemoveDevice runs this before any refusal. The same
+ * steps as the head of AdmissionScanoutStop, without its BUSY returns:
+ * Stopping is published under TimerLock, so no tick or interrupt DPC can
+ * rearm the timer; a queued tick is removed and running ones are drained.
+ * The DIRQL notify-off needs the DXGK interface; without it the ISR is
+ * already disconnected. */
+_Use_decl_annotations_ VOID AdmissionScanoutQuiesce(ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  runtime = (ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
+  if (runtime != NULL) {
+    KIRQL oldIrql;
+    BOOLEAN done = FALSE;
+    KeAcquireSpinLock(&runtime->TimerLock, &oldIrql);
+    InterlockedExchange(&runtime->Stopping, 1);
+    InterlockedExchange(&runtime->VsyncNotifyEnabled, 0);
+    if (Context->InterfaceValid &&
+        Context->Interface.DxgkCbSynchronizeExecution != NULL)
+      (void)Context->Interface.DxgkCbSynchronizeExecution(
+          Context->Interface.DeviceHandle, AdmissionScanoutVsyncControl,
+          runtime, 0u, &done);
+    (void)KeCancelTimer(&runtime->VsyncTimer);
+    runtime->TimerArmed = FALSE;
+    (void)KeRemoveQueueDpc(&runtime->VsyncDpc);
+    KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
+    KeFlushQueuedDpcs();
+    InterlockedExchange(&runtime->RetryArmed, 0);
+  }
+  AdmissionMpoPublishStop(Context);
+  AdmissionMpoCommitDpcStop(Context);
+}
+
 _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
     ADMISSION_CONTEXT *Context) {
   ADMISSION_SCANOUT_RUNTIME *runtime;
