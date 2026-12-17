@@ -9638,3 +9638,9 @@ UPDATE 2026-12-02T20:45Z (architect): EXP3058 KIT-MTW1 (Apple's traversal with 4
 - EXP3179 K1: DATA_INCOMPLETE (per-dispatch join); fix = UMD E4 Submit ordinal join, package 30.0.3076.0, rerun as EXP3180.
 - Portal 2 at 2560x1600: per-process scene quota (record Pid 1912, owner 246+1 > 246, 11 unpolled scenes); fix P1 lease reclaim = package 30.0.3075.0, run EXP3175.
 - 10K gap budget and lever table: gpu-perf-parity worktree .local/handoff/architect/GPU-10K-NIGHT-2026-12-16.md (−1.30 ms/frame needed at today's start stall).
+
+## UPDATE 2026-12-17T00:30Z (architect): STANDING = 30.0.3079.0; K-method levers; Portal 2 CPU-pool line
+
+- EXP3193 KIT-P1R: P1_3079 PASS end=KEEP (launch p1 span 9700.2 / limit 10572.0, perf gate +3.14 %, FULL 9239/9219, POOL_EQUAL PASS). 3079 = 3074 + early scene-lease release, Evict kept at the old retire points (3077 retired: two LAUNCH_FAIL, early Evict churn in the compile window, EXP3175/EXP3186). Previous standing 3074.
+- Portal 2 native 2560x1600: quota class fixed (no 8876017c); a separate device-removed remains: reject-cpu-pool-map AppleAgxG3WalkLeafAbsent on a fresh 512 KiB CPU-visible BO when the native staging arenas are full (58/60 MiB live). Independent of P1 (EXP3190 leg on 3080: SAME_FAILURE). Arena probe gpu/arena-probe 703a49757 runs as a NOTE under EXP3193.
+- 10K: EXP3180 per-dispatch table (C0 +0.87, C2 +0.79, C4 +0.27 ms vs Apple); K2 EXP3187 (corrected) SPLIT on #1 7aa43c6c: code 0.418 / stack 0.173 ms. K3 EXP3188 L1 (waits): T1 −0.073; K4 EXP3190 L2a (JMP_NONE_COST=4): T1 −0.056; #2 fc968f7a does not respond to either; C sum flat within drift (warm-arm shift). Next: combined L1+L2a package 3081 (default-off switches) for an off,on,on,off perf pair; then the next code lever (break-to-nest / instruction selection, L4 discriminator).
