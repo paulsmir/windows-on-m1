@@ -1,0 +1,67 @@
+;
+; AppleBcmProbe.inf - milestone M2 (docs/drivers/wifi-bt/DESIGN.md).
+; Read-only chip-ID probe for the Wi-Fi function of Apple Broadcom chips listed in
+; drivers/wireless/common/bcm_chips.c (one INF line per table row).  Not a network
+; driver: Class=System on purpose, no NDIS keys, no firmware.  Replaced by the
+; WiFiCx driver (Class=Net) at milestone M4.
+;
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+DriverVer=11/16/2026,0.0.25.0
+CatalogFile=AppleBcmProbe.cat
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+AppleBcmProbe.sys = 1,,
+
+[Manufacturer]
+%ProviderName%=AppleBcmProbeModels,NTarm64.10.0...22000
+
+; Wi-Fi and (rev 4, BT-1) Bluetooth functions of the chip table rows 0x4378, 0x4387,
+; 0x4388.  The Bluetooth function gets receipts and its line interrupt only, no BAR
+; access.  tests/test_wifi_bt_firmware.py checks this list.
+[AppleBcmProbeModels.NTarm64.10.0...22000]
+%AppleBcmProbe.DeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_4425
+%AppleBcmProbe.DeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_4433
+%AppleBcmProbe.DeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_4434
+%AppleBcmProbe.BtDeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_5F69
+%AppleBcmProbe.BtDeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_5F71
+%AppleBcmProbe.BtDeviceDesc%=AppleBcmProbe_Install,PCI\VEN_14E4&DEV_5F72
+
+[AppleBcmProbe_Install.NT]
+CopyFiles=AppleBcmProbe_CopyFiles
+
+[AppleBcmProbe_CopyFiles]
+AppleBcmProbe.sys
+
+[AppleBcmProbe_Install.NT.Services]
+AddService=AppleBcmProbe,0x00000002,AppleBcmProbe_Service
+
+[AppleBcmProbe_Service]
+DisplayName=%AppleBcmProbe.ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\AppleBcmProbe.sys
+
+[AppleBcmProbe_Install.NT.Wdf]
+KmdfService=AppleBcmProbe,AppleBcmProbe_WdfSection
+
+[AppleBcmProbe_WdfSection]
+KmdfLibraryVersion=1.33
+
+[Strings]
+ProviderName="public_windows"
+DiskName="AppleBcmProbe Installation Disk"
+AppleBcmProbe.DeviceDesc="Apple Broadcom Wi-Fi (identification probe)"
+AppleBcmProbe.BtDeviceDesc="Apple Broadcom Bluetooth (identification probe)"
+AppleBcmProbe.ServiceDesc="Apple Broadcom Wi-Fi identification probe"

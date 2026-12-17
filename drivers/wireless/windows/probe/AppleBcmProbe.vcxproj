@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{8B3F2C61-4E0A-4F7B-9C55-2D7A1E6B4378}</ProjectGuid>
+    <RootNamespace>AppleBcmProbe</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <TargetVersion>Windows10</TargetVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>AppleBcmProbe</TargetName>
+    <OutDir>$(ProjectDir)out\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)out\obj\$(Platform)\$(Configuration)\</IntDir>
+    <RunCodeAnalysis>true</RunCodeAnalysis>
+    <SignMode>Off</SignMode>
+    <EnableInf2cat>true</EnableInf2cat>
+    <Inf2CatWindowsVersionList>10_GE_ARM64</Inf2CatWindowsVersionList>
+    <Inf2CatUseLocalTime>true</Inf2CatUseLocalTime>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><AdditionalIncludeDirectories>..\..\common;..\bcmbus;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <!-- INF DriverVer is 0.0.25.0 (probe rev 25); the driver has no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.0.25.0</TimeStamp></Inf>
+    <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <FilesToPackage Include="$(TargetPath)" />
+    <ClCompile Include="AppleBcmProbe.c" />
+    <ClCompile Include="..\bcmbus\BcmBus.c" />
+    <ClCompile Include="..\..\common\bcm_chips.c" />
+    <ClCompile Include="..\..\common\bcm_bp.c" />
+    <ClCompile Include="..\..\common\bcm_fw.c" />
+    <ClCompile Include="..\..\common\bcm_msgbuf.c" />
+    <ClCompile Include="..\..\common\bcm_iovar.c" />
+    <ClCompile Include="..\..\common\bcm_escan.c" />
+    <ClCompile Include="..\..\common\bcm_reg.c" />
+    <ClCompile Include="..\..\common\bcm_cc.c" />
+    <ClCompile Include="..\..\common\bcm_join.c" />
+    <ClCompile Include="..\..\common\bcm_flow.c" />
+    <ClCompile Include="..\..\common\bcm_pktid.c" />
+    <ClCompile Include="..\..\common\bcm_frame.c" />
+    <ClInclude Include="..\..\common\bcm_msgbuf.h" />
+    <ClInclude Include="..\..\common\bcm_fw.h" />
+    <ClInclude Include="..\..\common\bcm_types.h" />
+    <ClInclude Include="..\..\common\bcm_bp.h" />
+    <ClInclude Include="..\..\common\bcm_chip.h" />
+    <Inf Include="AppleBcmProbe.inf" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{5C1E7A92-3B4D-4E8F-A6C1-0F9B2D4E4378}</ProjectGuid>
+    <RootNamespace>AppleBcmWlan</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <TargetFrameworkVersion>v4.8</TargetFrameworkVersion>
+    <!-- Must precede Microsoft.Cpp.Default.props: WDK WindowsDriver.KernelMode.CX.Default.props
+         (imported there) turns WiFiCx 1.2 / NetAdapterCx 2.5 into include paths,
+         WifiCxStub.lib / NetAdapterCxStub.lib and the version defines -->
+    <NetAdapterDriver>true</NetAdapterDriver> <!-- the NetAdapter group (line 28 of CX.Default.props) precedes the WiFi group that would set it -->
+    <WifiDriver>true</WifiDriver>
+    <WIFI_VERSION_MAJOR>1</WIFI_VERSION_MAJOR>
+    <WIFI_VERSION_MINOR>2</WIFI_VERSION_MINOR>
+    <NETADAPTER_VERSION_MAJOR>2</NETADAPTER_VERSION_MAJOR>
+    <NETADAPTER_VERSION_MINOR>5</NETADAPTER_VERSION_MINOR>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'" Label="Configuration">
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>KMDF</DriverType>
+    <KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR>
+    <KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR>
+    <DriverTargetPlatform>Universal</DriverTargetPlatform>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <TargetVersion>Windows10</TargetVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>AppleBcmWlan</TargetName>
+    <OutDir>$(ProjectDir)out\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)out\obj\$(Platform)\$(Configuration)\</IntDir>
+    <RunCodeAnalysis>true</RunCodeAnalysis>
+    <SignMode>Off</SignMode>
+    <EnableInf2cat>true</EnableInf2cat>
+    <Inf2CatWindowsVersionList>10_GE_ARM64</Inf2CatWindowsVersionList>
+    <Inf2CatUseLocalTime>true</Inf2CatUseLocalTime>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile><LanguageStandard_C>stdc11</LanguageStandard_C><LanguageStandard>stdcpp17</LanguageStandard><AdditionalIncludeDirectories>..\..\common;..\bcmbus;$(DDK_INC_PATH)wlan\2.0;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>_ARM64_;ARM64;_WIN64;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+    <!-- INF DriverVer is 0.1.72.0 (0.1.71.2 + automatic regulatory country, default AUTO; WLAN_VERSION 72, ProbeVersion 0x10048); no VERSIONINFO, so it cannot mismatch -->
+    <Inf><TimeStamp>0.1.72.0</TimeStamp></Inf>
+    <Link><AdditionalDependencies>$(DDK_LIB_PATH)ksecdd.lib;$(DDK_LIB_PATH)wlan\2.0\WificxTLVGenParse.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <FilesToPackage Include="$(TargetPath)" />
+    <ClCompile Include="AppleBcmWlan.cpp" />
+    <ClCompile Include="..\bcmbus\BcmBus.c" />
+    <ClCompile Include="..\..\common\bcm_chips.c" />
+    <ClCompile Include="..\..\common\bcm_bp.c" />
+    <ClCompile Include="..\..\common\bcm_fw.c" />
+    <ClCompile Include="..\..\common\bcm_msgbuf.c" />
+    <ClCompile Include="..\..\common\bcm_iovar.c" />
+    <ClCompile Include="..\..\common\bcm_escan.c" />
+    <ClCompile Include="..\..\common\bcm_reg.c" />
+    <ClCompile Include="..\..\common\bcm_cc.c" />
+    <ClCompile Include="..\..\common\bcm_join.c" />
+    <ClCompile Include="..\..\common\bcm_flow.c" />
+    <ClCompile Include="..\..\common\bcm_pktid.c" />
+    <ClCompile Include="..\..\common\bcm_frame.c" />
+    <Inf Include="AppleBcmWlan.inf" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

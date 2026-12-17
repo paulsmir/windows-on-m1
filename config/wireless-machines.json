@@ -1,0 +1,241 @@
+{
+  "schema": "apple-wireless-machines/1",
+  "description": "Per-machine wireless data. Driver logic reads chip constants from drivers/wireless/common/bcm_chips.c and machine data from here (or, at runtime, from the generated ACPI). A new machine adds one row. Only rows with validated=true have been checked against primary sources for that machine; no row is hardware-validated yet.",
+  "machines": {
+    "j313": {
+      "validated": true,
+      "hardware_validated": false,
+      "soc": "t8103",
+      "board": "shikoku",
+      "chip_id": "0x4378",
+      "pcie": {
+        "controller": "/arm-io/apcie",
+        "ecam_base": "0x690000000",
+        "rc_base": "0x680000000",
+        "port": 0,
+        "port_base": "0x681000000",
+        "bus": 1,
+        "wlan_function": 0,
+        "bt_function": 1,
+        "port_irq_aic": 695,
+        "msi_aic_first": 704,
+        "msi_aic_count": 32,
+        "pwren": {
+          "kind": "smc_gpio",
+          "index": 13,
+          "smc_key": "gP0d",
+          "on_value": "0x800001",
+          "adt_function": "/amfm function-reg_on",
+          "adt_function_value": {
+            "provider": "/arm-io/smc/iop-smc-nub/smc-pmu",
+            "op": "pKW4",
+            "key": "0x67503064",
+            "base": "0x800000"
+          },
+          "sources": [
+            "live ADT EXP2398 (/amfm function-reg_on)",
+            "m1n1 proxyclient experiments/pcie_enable_devices.py writes gP0d=0x800001",
+            "m1n1 src/dcp.c SMC GPIO convention base|1",
+            "Asahi t8103-jxxx.dtsi pwren-gpios smc_gpio 13 (gpio-macsmc key gP0d)"
+          ]
+        },
+        "perst": {
+          "kind": "ap_gpio",
+          "pin": 152,
+          "active_low": true,
+          "adt_function": "/arm-io/apcie/pci-bridge0 function-perst",
+          "gpio_node": "/arm-io/gpio",
+          "sources": [
+            "live ADT EXP2398: function-perst -> /arm-io/gpio GPIO 0x98 0",
+            "Asahi t8103.dtsi port00 reset-gpios pinctrl_ap 152 ACTIVE_LOW",
+            "Asahi pinctrl-apple-gpio.c REG_GPIO(x)=4*x, DATA bit0, MODE bits3:1 (1=out)"
+          ]
+        },
+        "windows": [
+          {
+            "kind": "mem64_pref",
+            "pci": "0x6a0000000",
+            "cpu": "0x6a0000000",
+            "size": "0x20000000"
+          },
+          {
+            "kind": "mem32",
+            "pci": "0xc0000000",
+            "cpu": "0x6c0000000",
+            "size": "0x40000000"
+          }
+        ],
+        "clkreq": {
+          "kind": "ap_gpio",
+          "pin": 150,
+          "adt_function": "/arm-io/apcie/pci-bridge0 function-clkreq",
+          "adt_arg": 2,
+          "sources": [
+            "live ADT EXP2398: function-clkreq -> /arm-io/gpio GPIO 0x96 2",
+            "Asahi t8103.dtsi pcie_pins APPLE_PINMUX(150,1),(151,1),(32,1)"
+          ]
+        },
+        "link_up_timeout_ms": 500,
+        "sequence_sources": [
+          "Asahi pcie-apple.c:604 APPCLK, :607 assert PERST#, :612 pwren, :614 refclk, :623 msleep(100) Tpvperl, :628-629 PERST_OFF + pin release, :634 msleep(100), :734 PORT_LTSSMCTL_START, :36 link_up_timeout 500 ms",
+          "m1n1 src/pcie.c:565 APPCLK, :592 port PERST register release, :596 PORT_STATUS RUN poll, :610 LINKSTS busy poll; no PERST# pin, no LTSSM start"
+        ],
+        "rid2sid_entries": 64,
+        "msi_address": "0xfffff000",
+        "max_payload_size_code": 0,
+        "rid2sid_sources": [
+          "Asahi pcie-apple.c t8103 max_rid2sid 64, PORT_RID2SID 0x828 + 4*i = VALID(31) | sid<<16 | rid",
+          "live ADT /arm-io/apcie msi-address 0xfffff000; /arm-io/apcie/pci-bridge0 pci-max-payload-size 0 (128 bytes)"
+        ]
+      },
+      "dart": {
+        "node": "/arm-io/dart-apcie0",
+        "base": "0x681008000",
+        "irq_aic": 696,
+        "sid": 1,
+        "ias_bits": 32,
+        "page_size": "0x4000",
+        "vm_base": "0x100000",
+        "vm_size": "0xbfe00000",
+        "oas_bits": 36,
+        "max_sid_count": 16,
+        "ttbr_count": 4,
+        "ttbr_span_bits": 36,
+        "dart_sources": [
+          "live ADT .local/wbt000/adt.bin /arm-io/dart-apcie0: page-size 0x4000, vm-base 0x100000, vm-size 0xbfe00000, interrupts 696, compatible dart,t8020",
+          "Asahi apple-dart.c apple_dart_hw_t8103: oas 36, max_sid_count 16; t8103.dtsi iommu-map <0x100 &pcie0_dart_0 1 1>, iommu-map-mask 0xff00",
+          "m1n1 src/dart.c dart_t8020: ttbr_count 4, 16 KiB L1/L2, L2 = 2048 PTEs (32 MiB), iova>>36 selects the TTBR"
+        ]
+      },
+      "adt": {
+        "wlan": "/arm-io/wlan",
+        "bluetooth": "/arm-io/bluetooth",
+        "antenna_sku": {
+          "property": "wifi-antenna-sku-info",
+          "offset": 8,
+          "length": 8
+        },
+        "wlan_calibration": "wifi-calibration-msf",
+        "bt_calibration": [
+          "bluetooth-taurus-calibration",
+          "bluetooth-taurus-calibration-bf"
+        ],
+        "mac_wlan": "/chosen mac-address-wifi0",
+        "mac_bt": {
+          "property": "/chosen mac-address-bluetooth0",
+          "byte_reversed": true
+        }
+      },
+      "sources": [
+        "Asahi linux@6ba0637d arch/arm64/boot/dts/apple/t8103.dtsi (pcie0, pcie0_dart_0), t8103-jxxx.dtsi (port00 wifi0/bluetooth0, pwren-gpios), t8103-j313.dts (board type)",
+        "m1n1_windows src/kboot.c dt_set_wifi/dt_set_bluetooth/dt_set_mac_addresses",
+        "drivers/iommu/apple-dart.c (T8020 ias 32)"
+      ],
+      "power": {
+        "wireless_domains": [
+          "apcie_gp",
+          "apcie",
+          "pcie_ref",
+          "imx"
+        ],
+        "shared_with_storage": [
+          "apcie",
+          "imx"
+        ],
+        "storage_domains": [
+          "ans2",
+          "apcie_st"
+        ],
+        "storage_node": "/arm-io/ans",
+        "guest_lifetime_on": [
+          "imx",
+          "pcie_ref",
+          "apcie",
+          "apcie_gp",
+          "apcie_st",
+          "ans2"
+        ],
+        "controller_shared_blocks": [
+          "rc",
+          "phy",
+          "phy_ip",
+          "axi",
+          "fuses",
+          "common tunables"
+        ],
+        "wireless_reset_scope": [
+          "port PERST (PORT_PERST + perst pin)",
+          "pwren rail",
+          "PCIe function-level reset of the wireless functions"
+        ],
+        "sources": [
+          "live ADT EXP2398 /arm-io/pmgr devices: APCIE(77)<-IMX, APCIE_GP(97)<-APCIE, PCIE_REF(29) no parent, APCIE_ST(103)<-ANS2,APCIE; /arm-io/apcie gates [77,97,29], /arm-io/ans gates [103]",
+          "Asahi t8103-pmgr.dtsi (differs: apcie <- imx, pcie_ref; ADT wins)",
+          "m1n1 src/pcie.c: pcie_init enables all /arm-io/apcie gates; disable_index(path,1) (=APCIE_GP) only on T602X, not executed on apcie,t8103; pcie_shutdown makes no PMGR call"
+        ],
+        "parents": {
+          "apcie": [
+            "imx"
+          ],
+          "apcie_gp": [
+            "apcie"
+          ],
+          "pcie_ref": [],
+          "apcie_st": [
+            "ans2",
+            "apcie"
+          ],
+          "ans2": [],
+          "imx": []
+        },
+        "storage_leaves": [
+          "ans2",
+          "apcie_st"
+        ],
+        "wireless_leaves": [
+          "apcie_gp",
+          "pcie_ref"
+        ],
+        "pmgr_ids": {
+          "APCIE": 77,
+          "APCIE_GP": 97,
+          "PCIE_REF": 29,
+          "APCIE_ST": 103,
+          "ANS2": 98,
+          "IMX": 32
+        }
+      },
+      "guest_pci_segment": {
+        "segment": 1,
+        "ecam_ipa": "0xbfe00000",
+        "bus_start": 0,
+        "bus_end": 1,
+        "mem32_window": {
+          "base": "0xc0000000",
+          "size": "0x1000000",
+          "translation": "0x0"
+        },
+        "emulator_segment0": {
+          "ecam_ipa": "0x690000000",
+          "bus_start": 0,
+          "bus_end": 0
+        },
+        "notes": "Segment 1 = real APCIE behind m1n1 hv_apcie_ecam.c at a new guest IPA; the BAR window's guest IPA equals the bus address of the APCIE 32-bit non-prefetchable window (ADT ranges 0x02000000: bus 0xc0000000 -> CPU 0x6c0000000), stage 2 maps it to the CPU window, so ACPI declares _TRA = 0. G1b (EXP2431): BARs 64 KiB + 8 MiB (wlan), 32 KiB + 4 MiB (bt), all non-prefetchable.",
+        "sources": [
+          "EXP2429 full.log (UEFI boots from the emulated NVMe at segment 0)",
+          "EXP2431 g1b-bars.json",
+          "guest layout config/j313-guest-layout.json (low memory 0x100000-0x40000000)"
+        ],
+        "intx": {
+          "gsiv": 695,
+          "pins": [
+            "INTA",
+            "INTB"
+          ],
+          "root_port_adr": "0x00000000",
+          "notes": "port 0 AIC 695 (level, PORT_INTSTAT[3:0]) routed by m1n1 to vSPI 695; fn0 INTA, fn1 INTB (EXP2426) share it"
+        }
+      }
+    }
+  }
+}
