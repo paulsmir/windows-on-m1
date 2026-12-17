@@ -668,6 +668,19 @@ static void owner_gpu_only_map(unsigned token, unsigned flags) {
   const UINT values[] = {token, 0u, flags};
   AdmissionUmdDiagnostic("measure-gpu-only-map", E_INVALIDARG, values, 3u);
 }
+/* EXP3199 receipt: "measure-variant-cache" {lookups, hits, misses, stores,
+ * evictions, entries, bytes, miss_blake3_lo, miss_blake3_hi, presents}
+ * every 64 lookups of the process-lifetime shader variant store
+ * (agx_win32_variant_cache.h), as the D3D10 owner reports it. */
+extern "C" void (*AgxWin32VariantCacheHook)(const uint32_t *values, unsigned count);
+static void owner_variant_cache(const uint32_t *values, unsigned count) {
+  static volatile LONG lines;
+  UINT words[10] = {0};
+  if (!values || count != 9u || InterlockedIncrement(&lines) > 4096) return;
+  for (UINT i = 0; i < 9u; ++i) words[i] = values[i];
+  words[9] = static_cast<UINT>(owner_presents);
+  AdmissionUmdDiagnostic("measure-variant-cache", S_OK, words, ARRAYSIZE(words));
+}
 /* rc110 receipt-only: measure-render-tile-layout {sample bytes, samples,
  * utile width, utile height, render width, render height}, once per distinct
  * render layout of the process (agx_win32_gpuva_batch.c note_tile_layout):
@@ -1878,6 +1891,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     AgxWin32BackendFailHook = owner_backend_fail;
     AgxWin32FirstFaultHook = owner_first_fault;
     AgxWin32PerfHook = AdmissionUmdMeasureEnabled() ? owner_perf_note : NULL;
+    AgxWin32VariantCacheHook = AdmissionUmdMeasureEnabled() ? owner_variant_cache : NULL;
     (void)InitOnceExecuteOnce(&owner_wait_once, owner_wait_init, NULL, NULL);
     AgxWin32BoTimeHook = owner_bo_time;
     AgxWin32GpuOnlyMapHook = owner_gpu_only_map;

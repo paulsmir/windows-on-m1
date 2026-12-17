@@ -150,6 +150,21 @@ static void AgxD3d10PerfNote(const char *message) {
   ReleaseSRWLockExclusive(&AgxD3d10PerfLock);
 }
 
+/* EXP3199 receipt: the process-lifetime shader variant store
+ * (agx_win32_variant_cache.h) every 64 lookups: "measure-variant-cache"
+ * {lookups, hits, misses, stores, evictions, entries, bytes,
+ *  miss_blake3_lo, miss_blake3_hi, presents}; miss_blake3 is the first 8
+ * bytes of the last missed shader's nir_blake3 as little-endian words. */
+extern "C" void (*AgxWin32VariantCacheHook)(const uint32_t *values,unsigned count);
+static void AgxD3d10VariantCacheReceipt(const uint32_t *values,unsigned count) {
+  static volatile LONG lines;
+  UINT words[10]={0};
+  if(!values || count!=9u || InterlockedIncrement(&lines)>4096) return;
+  for(UINT i=0;i<9u;++i) words[i]=values[i];
+  words[9]=(UINT)AgxD3d10Presents;
+  AdmissionUmdDiagnostic("measure-variant-cache",S_OK,words,ARRAYSIZE(words));
+}
+
 /* EXP1080 diagnostic: inclusive QPC time per d3d10umd DDI (LOG_ENTRYPOINT)
  * and top-level time per window. Every ~2 s one "measure-ddi-window" line
  * {wall_us, toplevel_us, presents} and up to 12 "measure-ddi-time" lines
@@ -607,6 +622,7 @@ HRESULT AgxD3d10WindowsCreateDevice(AGX_D3D10_WINDOWS_ADAPTER *Adapter,
   AgxWin32ScratchTraceHook=AgxD3d10ScratchTrace;
   AgxWin32FirstFaultHook=AgxD3d10FirstFault;
   AgxWin32PerfHook=AgxD3d10PerfNote;
+  AgxWin32VariantCacheHook=AgxD3d10VariantCacheReceipt;
   owner->Stage=AgxD3d10DeviceReady;
   *Device = owner;
   AdmissionUmdDiagnostic("g4-create-device-exit",S_OK,NULL,0u);
