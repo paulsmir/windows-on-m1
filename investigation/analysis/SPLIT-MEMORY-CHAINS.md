@@ -84,3 +84,5 @@ Legality:
   replace header v2 is needed.
 - Decision: wait for MTW1 (EXP queued), which measures the same entry exposure in reverse. EXCLUDED means MC1's gain is under
   0.03 ms per frame and needs no kit.
+- Result 2026-12-02: EXP3058 MTW1 EXCLUDED (D_frame 0.0136 ms, bounds [0.0094, 0.0176]); MC1 is worth about 0.014 ms per
+  frame. It stays as a small correct improvement for the switches package; no ours-as-AGXR kit for MC1 alone.

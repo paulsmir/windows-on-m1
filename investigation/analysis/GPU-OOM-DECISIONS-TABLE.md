@@ -1,0 +1,19 @@
+# Out-of-memory chain: the seven open decisions on one page (offline, 2026-11-19)
+
+Source: `GPU-OOM-CHAIN-DESIGN.md` section 4 (D1..D7), section 2 (Windows contract, Microsoft Learn read
+2026-11-19), section 3 (AGX/Asahi contract). "Not on record" = not checked in this repository; no claim made.
+Already decided 2026-11-19: B1 step 1 (a) fixed (page-in takes released slots before Windows memory), (b)
+accepted as hysteresis (at most one spare slab after aged reclaim).
+
+| # | decision | options | Microsoft documentation says | Asahi / Mesa does | recommendation |
+|---|---|---|---|---|---|
+| D1 | unresolved non-zero GPU VA at record time | (i) keep refusing; (ii) bind a driver-owned zero page | GpuMmu model: access to an invalid GPU VA range "results in an access violation and termination of the context and/or device" | not on record (no zero-page binding found in what was read) | (i) keep refusing. (ii) hides application bugs and diverges from reference drivers. Add the U9 receipt (VA + root parameter index) first, so the next occurrence names the resource |
+| D2 | HRESULT for draw refusal reason 6 | E_NOTIMPL (today) or E_INVALIDARG (as dispatch) | not specific; E_NOTIMPL means "not implemented", which this is not | n/a (Linux errno path) | E_INVALIDARG: truthful, matches dispatch, and stops polluting the "unimplemented DDI" trace scan. One line + owner host test |
+| D3 | where the pages are locked | at CreateAllocation (today) or at residency request (B1) | iGPU norm: aperture segment of pageable memory locked by VidMm only while resident; residency budgets apply under pressure; MakeResident is fallible (E_OUTOFMEMORY + NumBytesToTrim) | pages pinned for the object's mapped lifetime, no shrinker; Linux counts them as ordinary memory and reclaims elsewhere | B1 as the direction, decided on U1: run the new idle-footprint receipt (8ba2f016f) on GravityMark first. If idle bytes are small, B1 saves little and stays parked |
+| D4 | VidMm-initiated page-in of an allocation the UMD evicted (B1) | keep every VidMm-evicted allocation promised (safe), or prove it cannot happen (U3) | driver residency: GPU access to a non-resident allocation "will result in the device removed"; no DDI lets a KMD veto a page-in (header grep, inference) | n/a (no eviction) | safe option: only UMD-evicted allocations lose the promise. Revisit only if the U3 counter shows zero such page-ins across a run with eager trims |
+| D5 | the LowMemoryCondition floor under B1 | stays at CreateAllocation, or moves to the promise escape | CreateAllocation may return STATUS_NO_MEMORY; LowMemoryCondition asks to give back unused memory, not to stop allocating | no separate floor | move it to the promise escape (the point where pages are actually taken); CreateAllocation keeps a size check only. R4's bounded "ask Windows" applies there, with the EXP1911 guard kept |
+| D6 | the budget applications see (QueryVideoMemoryInfo from segment 3) vs what the pool can lock | leave it, or reconcile it | budget from IDXGIAdapter3::QueryVideoMemoryInfo; UMA has one pool; no KMD DDI found to move a segment's budget | n/a | leave it until U2 is measured (one DXGI sample at GravityMark start and under refusal). No mechanism exists to change it at run time |
+| D7 | code reported when A2 refuses a whole batch before acceptance | E_OUTOFMEMORY or DXGI_ERROR_DRIVER_INTERNAL_ERROR | D3D12 residency: over budget, "creation APIs will return failure"; nothing documents ExecuteCommandLists failing with E_OUTOFMEMORY | n/a | follow R3 (DRIVER_INTERNAL_ERROR) unless U4 shows the runtime keeps the device after E_OUTOFMEMORY. U4 is one probe step, no memory pressure needed |
+
+Measurement order that unblocks the most decisions: U1 (idle receipt, D3) -> U4 (probe step, D7 and the R3
+question) -> U2 (DXGI sample, D6) -> U3 (KMD counter, D4). D1/D2 need no measurement.
