@@ -701,3 +701,12 @@ This supersedes the Wi-Fi row and the CountryCode item of section 12.
   as REG_SZ to the driver key, reads it back and restarts the device. `OFF` (passive scan only) is
   not offered by the installer.
 - H17 now covers both values: AUTO and an explicit code surviving the restart-device.
+
+## 14. Follow-up: GPU pin (2026-12-17)
+
+The `driver_appleagx` pin above is still 30.0.3067.0. The standing GPU package is now
+30.0.3086.0 (`.local/experiments/STANDING.json`, standing proof EXP3201), so
+`tests/test_installer_macos.py` (`test_manifest_matches_the_standing_set`) fails on a host that
+has the new STANDING.json. **To do:** move the `driver_appleagx` pin to 30.0.3086.0 with hashes
+taken from that package's own `SHA256SUMS`, as for every other group. The Wi-Fi pin (0.1.72.0)
+already matches the standing set.

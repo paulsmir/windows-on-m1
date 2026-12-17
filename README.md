@@ -11,7 +11,7 @@ USB, and an **Apple GPU driver written for Windows from scratch**.
 > macOS, Recovery, or the Asahi boot environment. Keep a complete backup and read the whole
 > installation guide first. Only the 2020 M1 MacBook Air (`j313`) is supported.
 
-## Where it stands (November 2026)
+## Where it stands (December 2026)
 
 | Area | State |
 |---|---|
@@ -20,11 +20,33 @@ USB, and an **Apple GPU driver written for Windows from scratch**.
 | Storage | **native Apple SSD driver (AppleAns)**: 3.4 GB/s read, 2.4 GB/s write, 94k random 4K IOPS; the hypervisor NVMe bridge remains as emergency recovery |
 | Input | USB, built-in keyboard and Precision Touchpad (own SPI-HID driver) |
 | Display | internal panel through Apple's display coprocessor (DCP) |
-| **GPU** | own WDDM driver: **Direct3D 12 at feature level 12_1**, Direct3D 11, OpenGL 2.1 (also for x86 apps under emulation), desktop composition (DWM) on the GPU |
-| Benchmarks | GravityMark D3D12 runs at **~68 % of macOS Metal** on the same machine; 3DMark Night Raid completes; Counter-Strike 1.6 (OpenGL, x86) about 47 FPS in its timedemo |
-| Standalone | basic system boots standalone; the GPU driver still needs the assisted (second-Mac) setup |
+| **GPU** | own WDDM driver, standing package **30.0.3086.0**: **Direct3D 12 at feature level 12_1**, Direct3D 11, OpenGL 2.1 (also for x86 apps under emulation), desktop composition (DWM) on the GPU |
+| Wi-Fi | own WiFiCx driver for the Broadcom BCM4378, **AppleBcmWlan 0.1.72.0**, with automatic regulatory country (802.11d / the access point's country element), validated in EXP3164; Bluetooth through its own driver on the same chip |
+| Benchmarks | GravityMark D3D12 gate run: **9,287 / 9,264** with driver 30.0.3086.0 vs about **10,100** under macOS Metal on the same machine; 3DMark Night Raid completes; Counter-Strike 1.6 (OpenGL, x86) about 47 FPS in its timedemo |
+| Standalone | basic system boots standalone; the GPU, Wi-Fi and native-SSD profile is ported to a standalone m1n1 image but **not yet run on hardware** ([details](docs/STANDALONE_BOOT.md)) |
 
-### GPU performance
+### Standing GPU driver 30.0.3086.0 (December 2026)
+
+Validated on the J313 in experiment EXP3201: test suite 119/0, GravityMark gate run 9,287 / 9,264
+(macOS + Metal on the same machine: about 10,100), performance gate **+3.18 %**. The 3083–3086 updates
+fixed:
+
+- a Portal 2 crash in the 32-bit user-mode driver;
+- scene-quota refusals, including MSAA 4x (per-process private scene limit);
+- a bugcheck when the driver is removed while an application still holds the GPU;
+- registry writes on DWM's present thread (overlay receipts now come from a worker);
+- slow application launch (launch is now faster).
+
+Known issues:
+
+- Portal 2 started with `-fullscreen` (exclusive fullscreen) still loses the device (CPU-pool
+  leaf-absent path); started normally it ran with no device removal (42,453 presents in EXP3201).
+- The taskbar redraws late after switching virtual desktops. A fix is in progress (shader variant
+  cache, branch `gpu/variant-cache`), not yet tested on hardware.
+- The remaining gap to macOS is mostly shader code quality; two compiler levers are prepared on
+  branch `gpu/cf-lever`, not yet tested on hardware.
+
+### GPU performance (November 2026 measurement)
 
 GravityMark 1.89, Direct3D 12, 100,000 asteroids, temporal anti-aliasing off, windowed, compared
 with macOS 15 + Metal **on the same MacBook Air**:
@@ -105,12 +127,12 @@ guest its own VMID.
 
 Then the rest of the laptop:
 
-- **Wi-Fi.**
 - **External display.**
 - **Sound.**
 - **Keyboard backlight** (the keyboard itself works).
 - **Built-in camera.**
-- **GPU without the second Mac:** bring the GPU driver to the standalone boot path.
+- **GPU without the second Mac:** run the standalone image (M3 replay, then the first cold boot;
+  see [Standalone boot](docs/STANDALONE_BOOT.md)).
 - More applications and games, then installable packages.
 
 ## Two operating modes
@@ -125,6 +147,8 @@ Then the rest of the laptop:
 ## Documentation
 
 - [Standalone installation](documentation/INSTALL.md)
+- [Standalone boot with the GPU-era profile (experimental)](docs/STANDALONE_BOOT.md)
+- [macOS installer design (offline, not yet run on hardware)](docs/installer/DESIGN.md)
 - [Build and packaging](documentation/BUILD.md)
 - [Standalone and assisted operation](documentation/RUN.md)
 - [Launch profiles](documentation/CONFIGURATION.md)
@@ -143,10 +167,13 @@ Then the rest of the laptop:
 
 ## Repository layout
 
-- `m1n1_windows/` — pinned hypervisor fork submodule.
+- `m1n1_windows/` — pinned hypervisor fork submodule (the standing image's lineage). New m1n1 work is
+  on branches of [paulsmir/m1n1_windows](https://github.com/paulsmir/m1n1_windows):
+  `standalone/standing-port` (standalone profile, M1/M2), `standalone/working-profile` (its
+  predecessor) and `hv/vgic-psci-robust` (vGIC/PSCI hardening).
 - `mu/` — pinned Apple Silicon Project Mu fork submodule.
-- `drivers/` — Windows drivers: built-in input and the Apple GPU driver (the newest GPU work is on
-  the [`integration/ad04-windows-compiler`](https://github.com/paulsmir/windows-on-m1/tree/integration/ad04-windows-compiler) branch).
+- `drivers/` — Windows drivers: built-in input, the native SSD driver, Wi-Fi/Bluetooth and the Apple
+  GPU driver (standing package 30.0.3086.0 is on `main`; experimental lines stay on `gpu/*` branches).
 - `scripts/` — build, ESP-install, standalone, and assisted-mode entry points.
 - `tools/` — layout, packaging, and analysis tools.
 - `config/j313-guest-layout.json` — canonical guest physical-memory contract.
