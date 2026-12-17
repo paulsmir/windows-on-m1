@@ -35,6 +35,7 @@ MANAGED = (
     "genchain.py",          # chain generator (v9 allowed)
     "chainlint.py",         # chain static checks (rule 11: lld-ensure)
     "launch-kbd-hr.sh",     # kit launcher (lld-ensure before the BEFORE entry and before chainload.py)
+    "hsw_insert2.py",       # report-only host watcher insert (5 kill sites with the v9 lld-ensure line)
 )
 
 
