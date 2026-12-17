@@ -15,6 +15,11 @@ echo "SEAL kit $KS bad=$(cd $K && shasum -a 256 -c SHA256SUMS 2>/dev/null | grep
 # PowerShell turns $null into "" -> error 3, EXP3174 / EXP3175); a kit without the fix, or with the old $null call, is refused.
 for ta in $(find "$K" -name 'trace-archive.ps1' -path '*/guest/*'); do grep -q -F 'MoveFileEx($f,[NullString]::Value,4)' "$ta" && ! grep -q -F 'MoveFileEx($f,$null' "$ta" \
   || { echo "NEXTKIT_REFUSED $ta lacks the MoveFileEx [NullString]::Value fix"; exit 2; }; done; echo "TRACEARCH_FIX_OK $KIT"
+# architect 2026-12-17 (after EXP3181: KIT-ONE's BASE_PREV check_installed call had no --version, defaulted to BASE.env's 3061 and the
+# DEVIATION path removed the bound STANDING 3079 -> guest bugcheck): a kit with any non-comment check_installed.py call without --version
+# is refused.
+for cf in $(grep -l 'check_installed.py' "$K"/*.sh 2>/dev/null); do grep 'check_installed.py.*--mode' "$cf" | grep -v '^[[:space:]]*#' | grep -v -q -- '--version' \
+  && { echo "NEXTKIT_REFUSED $cf has a check_installed.py call without --version (EXP3181)"; exit 2; }; done; echo "BASECHECK_VERSION_OK $KIT"
 python3 genchain.py --n $N --prev-n $PN --prev-dir $PD --kit $KIT --kit-sum $KS --pkg $PKG --pkg-sum $PS --boot $BOOT --template ${TEMPLATE:-chain-template-v7.sh} --desc "$LABEL; post-rollback guest, pre-kit net gate" || exit 2
 python3 netgate_insert.py chain$N.sh $N "$NG" || exit 2; python3 -I trace_insert.py chain$N.sh $N "${TRACE_MODE:?TRACE_MODE standing|postroll}" || exit 2; python3 hsw_insert2.py chain$N.sh $N ${HSW_V:-11} || exit 2; if [ -n "${KIT_ENV:-}" ]; then python3 -I - chain$N.sh "$BOOT" "$KIT_ENV" <<'PY2' || exit 2
 import sys; p, boot, env = sys.argv[1:4]; t = open(p).read(); o = f'CAND_DIR=$P bash $K/{boot} '
