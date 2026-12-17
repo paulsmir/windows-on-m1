@@ -3566,9 +3566,37 @@ C_ASSERT(sizeof(ADMISSION_STOP_EVENT) == 80);
 C_ASSERT(sizeof(ADMISSION_STOP_RING_ENTRY) == 96);
 C_ASSERT(sizeof(ADMISSION_STOP_RECEIPT) == 16 + 4 * 96);
 
+/* RQ-1 readout (3085): the devnode's Device Parameters are deleted with the
+ * devnode (w2-agxremove: DEVNODE_REMAINS False), and with them the stop
+ * ring. The ring is mirrored into the service key, which survives. */
+static WCHAR AdmissionServicePathBuffer[256];
+static UNICODE_STRING AdmissionServicePath;
+
+_Use_decl_annotations_ VOID AdmissionRememberServicePath(
+    PUNICODE_STRING RegistryPath) {
+  if (RegistryPath == NULL || RegistryPath->Buffer == NULL ||
+      RegistryPath->Length == 0u ||
+      RegistryPath->Length >= sizeof(AdmissionServicePathBuffer))
+    return;
+  RtlCopyMemory(AdmissionServicePathBuffer, RegistryPath->Buffer,
+                RegistryPath->Length);
+  AdmissionServicePath.Buffer = AdmissionServicePathBuffer;
+  AdmissionServicePath.Length = RegistryPath->Length;
+  AdmissionServicePath.MaximumLength = (USHORT)sizeof(AdmissionServicePathBuffer);
+}
+
+static HANDLE AdmissionOpenServiceKey(ACCESS_MASK Access) {
+  OBJECT_ATTRIBUTES attributes;
+  HANDLE key = NULL;
+  if (AdmissionServicePath.Buffer == NULL) return NULL;
+  InitializeObjectAttributes(&attributes, &AdmissionServicePath,
+                             OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+  return NT_SUCCESS(ZwOpenKey(&key, Access, &attributes)) ? key : NULL;
+}
+
 _Use_decl_annotations_ VOID AdmissionRecordStopReceipt(
     PDEVICE_OBJECT DeviceObject, const ADMISSION_STOP_EVENT *Event) {
-  HANDLE key = NULL;
+  HANDLE key = NULL, service = NULL;
   UNICODE_STRING name;
   ULONG bytes = 0u, slot;
   ADMISSION_STOP_RECEIPT receipt;
@@ -3577,13 +3605,18 @@ _Use_decl_annotations_ VOID AdmissionRecordStopReceipt(
     UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ADMISSION_STOP_RECEIPT)];
   } data;
   PKEY_VALUE_PARTIAL_INFORMATION value = (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
-  if (DeviceObject == NULL || Event == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+  if (Event == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  if (DeviceObject == NULL ||
       !NT_SUCCESS(IoOpenDeviceRegistryKey(DeviceObject, PLUGPLAY_REGKEY_DEVICE,
                                           KEY_QUERY_VALUE | KEY_SET_VALUE, &key)))
-    return;
+    key = NULL;
+  service = AdmissionOpenServiceKey(KEY_QUERY_VALUE | KEY_SET_VALUE);
+  if (key == NULL && service == NULL) return;
   RtlInitUnicodeString(&name, L"Wom1StopReceipt");
   RtlZeroMemory(&receipt, sizeof(receipt));
-  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation, value,
+  /* The device ring is authoritative; without the device key, the mirror. */
+  if (NT_SUCCESS(ZwQueryValueKey(key != NULL ? key : service, &name,
+                                 KeyValuePartialInformation, value,
                                  sizeof(data.Buffer), &bytes)) &&
       value->Type == REG_BINARY && value->DataLength == sizeof(receipt))
     RtlCopyMemory(&receipt, value->Data, sizeof(receipt));
@@ -3600,7 +3633,14 @@ _Use_decl_annotations_ VOID AdmissionRecordStopReceipt(
   receipt.Entry[slot].Qpc = KeQueryPerformanceCounter(NULL).QuadPart;
   receipt.Entry[slot].Event = *Event;
   receipt.Next = (slot + 1u) % ADMISSION_STOP_RING;
-  (void)ZwSetValueKey(key, &name, 0, REG_BINARY, &receipt, (ULONG)sizeof(receipt));
-  (void)ZwFlushKey(key);
-  ZwClose(key);
+  if (key != NULL) {
+    (void)ZwSetValueKey(key, &name, 0, REG_BINARY, &receipt, (ULONG)sizeof(receipt));
+    (void)ZwFlushKey(key);
+    ZwClose(key);
+  }
+  if (service != NULL) {
+    (void)ZwSetValueKey(service, &name, 0, REG_BINARY, &receipt, (ULONG)sizeof(receipt));
+    (void)ZwFlushKey(service);
+    ZwClose(service);
+  }
 }

@@ -1905,8 +1905,15 @@ VOID AdmissionDdiUnload(VOID) {
   ADMISSION_CONTEXT *live = (ADMISSION_CONTEXT *)InterlockedExchangePointer(
       (PVOID volatile *)&AdmissionLiveContext, NULL);
   if (live != NULL) {
+    ADMISSION_STOP_EVENT event;
     live->InterfaceValid = FALSE;
-    (void)AdmissionRemoveQuiesce(live);
+    RtlZeroMemory(&event, sizeof(event));
+    event.Caller = ADMISSION_STOP_CALLER_UNLOAD;
+    event.FillResult = ADMISSION_STOP_FILL_NA;
+    event.SurfaceSource = ADMISSION_STOP_SOURCE_NONE;
+    event.Detail = AdmissionRemoveQuiesce(live);
+    /* 3085: no PDO here; the service-key mirror alone keeps this entry. */
+    AdmissionRecordStopReceipt(NULL, &event);
   }
 #ifdef APPLE_AGX_NATIVE_STAGING
   AdmissionNativeStagingUninitialize();
