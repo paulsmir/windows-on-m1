@@ -2193,7 +2193,8 @@ enum {
   AdmissionPagingReceiptBrokerFailures = 256u,
   AdmissionPagingReceiptNativePteRefusal = 2048u,
   AdmissionPagingReceiptLiveWait = 4096u,
-  AdmissionPagingReceiptAllocProbe = 8192u
+  AdmissionPagingReceiptAllocProbe = 8192u,
+  AdmissionPagingReceiptNativeRing = 16384u
 };
 typedef struct _ADMISSION_PAGING_RECEIPTS {
   KSPIN_LOCK Lock;
@@ -2211,6 +2212,7 @@ typedef struct _ADMISSION_PAGING_RECEIPTS {
   ADMISSION_G3_BROKER_FAILURES Broker;
   ADMISSION_OMITTED_LEAVES Omitted;
   ADMISSION_NATIVE_PTE_REFUSAL NativePteRefusal;
+  ADMISSION_NATIVE_RING_STATE NativeRing;
   ADMISSION_G3_LIVE_WAIT_RECEIPT LiveWait;
   /* Only the serial worker writes this snapshot. Keep the 3912-byte buffer
    * off the kernel stack; publishers touch LiveWait under Lock only. */
@@ -2255,6 +2257,8 @@ static void AdmissionPagingReceiptStage(ADMISSION_CONTEXT *Context,
     else if (Kind == AdmissionPagingReceiptNativePteRefusal)
       RtlCopyMemory(&receipts->NativePteRefusal, Data,
                     sizeof(receipts->NativePteRefusal));
+    else if (Kind == AdmissionPagingReceiptNativeRing)
+      RtlCopyMemory(&receipts->NativeRing, Data, sizeof(receipts->NativeRing));
     else if (Kind == AdmissionPagingReceiptLiveWait) {
       const ADMISSION_G3_LIVE_WAIT_ENTRY *entry = (const ADMISSION_G3_LIVE_WAIT_ENTRY *)Data;
       ADMISSION_G3_LIVE_WAIT_RECEIPT *r = &receipts->LiveWait;
@@ -2310,6 +2314,7 @@ static VOID AdmissionPagingReceiptWorker(_In_ PDEVICE_OBJECT Device,
     ADMISSION_G3_BROKER_FAILURES broker;
     ADMISSION_OMITTED_LEAVES omitted;
     ADMISSION_NATIVE_PTE_REFUSAL native;
+    ADMISSION_NATIVE_RING_STATE ring;
     ADMISSION_G3_PAGING_WAIT_RECEIPT wait;
     ULONG dirty;
     KIRQL oldIrql;
@@ -2332,6 +2337,7 @@ static VOID AdmissionPagingReceiptWorker(_In_ PDEVICE_OBJECT Device,
     RtlCopyMemory(&broker, &receipts->Broker, sizeof(broker));
     RtlCopyMemory(&omitted, &receipts->Omitted, sizeof(omitted));
     RtlCopyMemory(&native, &receipts->NativePteRefusal, sizeof(native));
+    RtlCopyMemory(&ring, &receipts->NativeRing, sizeof(ring));
     if (dirty == 0u) {
       /* Cleared under the lock that Stage sets Dirty under: no lost wakeup. */
       InterlockedExchange(&receipts->Queued, 0);
@@ -2352,6 +2358,10 @@ static VOID AdmissionPagingReceiptWorker(_In_ PDEVICE_OBJECT Device,
       /* Flushed: a later device removal or bugcheck must keep the page. */
       AdmissionPagingReceiptWrite(context, L"Wom1G3NativePteRefusal",
                                   &native, sizeof(native), TRUE);
+    if (dirty & AdmissionPagingReceiptNativeRing)
+      /* D2: not flushed; the reader runs after the app, in a live guest. */
+      AdmissionPagingReceiptWrite(context, L"Wom1NativeRingState",
+                                  &ring, sizeof(ring), FALSE);
     if (dirty & AdmissionPagingReceiptFlush)
       AdmissionPagingReceiptWrite(context, L"Wom1G3FlushInput", &flush,
                                   sizeof(flush), FALSE);
@@ -2857,6 +2867,16 @@ void AdmissionRecordG4OmittedLeaves(ADMISSION_CONTEXT *Context,
   if (!Context || !Receipt) return;
   AdmissionPagingReceiptStage(Context, AdmissionPagingReceiptOmittedLeaves, Receipt);
 }
+/* D2: Wom1NativeRingState. Called by the native-ring owner outside its
+ * mutex, at PASSIVE_LEVEL: staging only. */
+VOID AdmissionNativeRingStateStage(ADMISSION_CONTEXT *Context,
+    const ADMISSION_NATIVE_RING_STATE *State) {
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      State == NULL || State->Version != ADMISSION_NATIVE_RING_STATE_VERSION)
+    return;
+  AdmissionPagingReceiptStage(Context, AdmissionPagingReceiptNativeRing, State);
+}
+
 _Use_decl_annotations_ void AdmissionRecordG3NativePteRefusal(
     ADMISSION_CONTEXT *Context, const ADMISSION_NATIVE_PTE_REFUSAL *Receipt) {
   /* Called under the G3 state lock from UpdatePageTable: staging only. */

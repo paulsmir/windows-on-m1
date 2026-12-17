@@ -4,6 +4,17 @@
 /* WDK types are supplied by the including driver header. Opaque bindings are
  * held by KMD allocation objects; neither kernel pointers nor MDLs cross ABI. */
 struct _ADMISSION_CONTEXT;
+#include "render_native_staging_receipt.h"
+#define ADMISSION_NATIVE_CLAIM_RINGS 4u
+/* D2: the idle rings of one KMD process, claimed (Releasing) so that the
+ * caller can prove under its GPU lock that no acknowledged page-table entry
+ * still names one of their pages. Chunks: sorted 64 KiB chunk addresses. */
+typedef struct _ADMISSION_NATIVE_CLAIM {
+  PVOID Rings[ADMISSION_NATIVE_CLAIM_RINGS];
+  ULONG Slots[ADMISSION_NATIVE_CLAIM_RINGS];
+  ULONG Count, ChunkCount;
+  PULONGLONG Chunks;
+} ADMISSION_NATIVE_CLAIM;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,6 +52,27 @@ BOOLEAN AdmissionNativeStagingAdapterIdle(struct _ADMISSION_CONTEXT *Adapter);
  * New map/bind admission must already be stopped for this KMD process. */
 VOID AdmissionNativeStagingDestroyProcess(struct _ADMISSION_CONTEXT *Adapter,
     PVOID GpuProcess);
+/* D2 early release, before DestroyProcess branches that do not concern the
+ * rings. ClaimIdle returns 0 with Claim->Count rings claimed (possibly none),
+ * or an ADMISSION_NATIVE_KEEP_* reason with nothing claimed. Never call it
+ * or Finish under a GPU/pool lock. ClaimHolds takes no lock: the claimed
+ * rings and their MDLs cannot change until Finish. Finish(0) releases the
+ * claimed rings; any other reason returns them to the process unchanged. */
+ULONG AdmissionNativeStagingClaimIdle(struct _ADMISSION_CONTEXT *Adapter,
+    PVOID GpuProcess, ADMISSION_NATIVE_CLAIM *Claim);
+BOOLEAN AdmissionNativeStagingClaimHolds(const ADMISSION_NATIVE_CLAIM *Claim,
+    ULONGLONG Ipa);
+VOID AdmissionNativeStagingClaimFinish(struct _ADMISSION_CONTEXT *Adapter,
+    ADMISSION_NATIVE_CLAIM *Claim, ULONG KeepReason);
+/* Receipt-only (Wom1NativeRingState): DestroyProcess result for every ring
+ * of GpuProcess, and a refused DestroyAllocation of a bound allocation. */
+VOID AdmissionNativeStagingNoteDestroy(struct _ADMISSION_CONTEXT *Adapter,
+    PVOID GpuProcess, ULONG Result);
+VOID AdmissionNativeStagingNoteAllocationBusy(struct _ADMISSION_CONTEXT *Adapter,
+    PVOID Binding, ULONG Reason);
+/* Implemented by the receipt owner: stage only, no registry I/O here. */
+VOID AdmissionNativeRingStateStage(struct _ADMISSION_CONTEXT *Adapter,
+    const ADMISSION_NATIVE_RING_STATE *State);
 
 BOOLEAN AdmissionMemoryPoolChargeNative(struct _ADMISSION_CONTEXT *Adapter,
     ULONGLONG Bytes);

@@ -762,15 +762,26 @@ static NTSTATUS AdmissionDestroyAllocationImpl(
         (ADMISSION_ALLOCATION_HANDLE *)Args->pAllocationList[index];
     NTSTATUS retire = AdmissionScanoutRetireAllocation(
         context, &allocation->Object);
-    if (!NT_SUCCESS(retire))
+    if (!NT_SUCCESS(retire)) {
+#ifdef APPLE_AGX_NATIVE_STAGING
+      /* D2 receipt-only: a refused destroy keeps the ring binding. */
+      AdmissionNativeStagingNoteAllocationBusy(context,
+          allocation->NativeStagingBinding, ADMISSION_NATIVE_ALLOCATION_BUSY_SCANOUT);
+#endif
       return retire;
+    }
   }
 #endif
   for (index = 0u; index < Args->NumAllocations; ++index) {
     ADMISSION_ALLOCATION_HANDLE *allocation =
         (ADMISSION_ALLOCATION_HANDLE *)Args->pAllocationList[index];
-    if (allocation->Object.OpenCount != 0u)
+    if (allocation->Object.OpenCount != 0u) {
+#ifdef APPLE_AGX_NATIVE_STAGING
+      AdmissionNativeStagingNoteAllocationBusy(context,
+          allocation->NativeStagingBinding, ADMISSION_NATIVE_ALLOCATION_BUSY_OPEN);
+#endif
       return STATUS_DEVICE_BUSY;
+    }
   }
   for (index = 0u; index < Args->NumAllocations; ++index) {
     ADMISSION_ALLOCATION_HANDLE *allocation =

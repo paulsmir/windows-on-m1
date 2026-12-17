@@ -107,6 +107,8 @@ static void ExReleaseFastMutex(FAST_MUTEX *m) {
 }
 static KIRQL KeGetCurrentIrql(void) {return RegistryDepth ? APC_LEVEL : PASSIVE_LEVEL;}
 static PEPROCESS PsGetCurrentProcess(void) {return Current;}
+static HANDLE PsGetCurrentProcessId(void) {return (HANDLE)(uintptr_t)(Current ? Current->Id : 0);}
+#define HandleToULong(h) ((ULONG)(uintptr_t)(h))
 static void ObReferenceObject(PEPROCESS p) {
   assert(!RegistryDepth); __atomic_add_fetch(&p->References,1,__ATOMIC_SEQ_CST);
 }
@@ -182,6 +184,7 @@ static void MmFreePagesFromMdl(PMDL m) {
   assert(!RegistryDepth && !m->Mapped && LiveMdls); --LiveMdls;
   free(m->Data); free(m->Pfn); m->Data=NULL; m->Pfn=NULL;
 }
+#include "render_native_staging.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -193,6 +196,15 @@ VOID AdmissionMemoryPoolUnchargeNative(ADMISSION_CONTEXT *a,ULONGLONG bytes) {
   assert(!RegistryDepth && a->Charge>=bytes);
   if(UnchargeHook) UnchargeHook(a);
   a->Charge-=bytes;
+}
+/* Wom1NativeRingState staging: outside the native mutex, last copy kept. */
+static ADMISSION_NATIVE_RING_STATE Staged;
+static unsigned StagedCount;
+VOID AdmissionNativeRingStateStage(ADMISSION_CONTEXT *a,
+                                   const ADMISSION_NATIVE_RING_STATE *state) {
+  assert(!RegistryDepth && a && state->Version==ADMISSION_NATIVE_RING_STATE_VERSION &&
+         state->Bytes==sizeof(*state));
+  Staged=*state; ++StagedCount;
 }
 #ifdef __cplusplus
 }
@@ -291,7 +303,14 @@ static void failures(void) {
 static void limits(void) {
   ULONGLONG t[5],v[5];
   for(int i=0;i<4;++i) map_pair(&t[i],&v[i],i);
+  unsigned full=Staged.MapRefusedFull;
   assert(!NT_SUCCESS(AdmissionNativeStagingMap(&Adapter,&GpuOwners[4],65536,&t[4],&v[4])));
+  /* D2 receipt: the refusal names the full global table and its owners. */
+  assert(Staged.LastEvent==ADMISSION_NATIVE_RING_EVENT_MAP_FULL &&
+         Staged.MapRefusedFull==full+1 && Staged.LastOsProcessId==(ULONG)Owner.Id);
+  for(int i=0;i<4;++i)
+    assert(Staged.Slots[i].OsProcessId==(ULONG)Owner.Id && Staged.Slots[i].Bytes==131072 &&
+           (Staged.Slots[i].Flags&ADMISSION_NATIVE_RING_MAPPED));
   AdmissionNativeStagingUnmapProcess(&Adapter,&GpuOwners[0]);
   assert(!NT_SUCCESS(AdmissionNativeStagingMap(&Adapter,&GpuOwners[0],65536,&t[4],&v[4])));
   for(int i=0;i<4;++i) clean(i);
@@ -348,6 +367,88 @@ static void races(void) {
   }
   Owner.Exited=0; Current=&Owner;
 }
+static int slot_of(ULONGLONG token) {
+  for(int i=0;i<4;++i) if(Staged.Slots[i].Token==token) return i;
+  return -1;
+}
+/* D2 (EXP3193): DestroyProcess may refuse on a branch unrelated to the rings
+ * (scene, refs, storage). An idle ring must then be released early, a bound
+ * one kept, and the receipt must say which of the three D2 paths held. */
+static void early_release(void) {
+  ULONGLONG t,v; PVOID binding=NULL; ADMISSION_NATIVE_CLAIM claim;
+  /* Idle slot (bound once, unbound, unmapped) + non-native refusal: freed. */
+  map_pair(&t,&v,5);
+  assert(AdmissionNativeStagingBind(&Adapter,t,0,65536,&binding));
+  AdmissionNativeStagingUnbind(binding); binding=NULL;
+  assert(Staged.LastEvent==ADMISSION_NATIVE_RING_EVENT_UNBIND && Staged.Unbinds>=1);
+  AdmissionNativeStagingUnmapProcess(&Adapter,&GpuOwners[5]);
+  unsigned released=Staged.EarlyReleased;
+  assert(AdmissionNativeStagingClaimIdle(&Adapter,&GpuOwners[5],&claim)==0u && claim.Count==1);
+  assert(claim.ChunkCount==2);
+  /* The mock ring's first chunk is the first PFN of the ring (0x..000). */
+  NATIVE_RING *ring=(NATIVE_RING *)claim.Rings[0];
+  ULONGLONG page=(ULONGLONG)ring->Mdl->Pfn[17]<<PAGE_SHIFT;
+  assert(AdmissionNativeStagingClaimHolds(&claim,page));
+  assert(AdmissionNativeStagingClaimHolds(&claim,page+4095));
+  assert(!AdmissionNativeStagingClaimHolds(&claim,((ULONGLONG)ring->Mdl->Pfn[15]+1)<<PAGE_SHIFT));
+  assert(!AdmissionNativeStagingClaimHolds(&claim,0));
+  /* A claimed ring accepts no binding while the caller runs its proof. */
+  assert(!AdmissionNativeStagingBind(&Adapter,t,0,65536,&binding));
+  AdmissionNativeStagingClaimFinish(&Adapter,&claim,0u);
+  assert(!LiveMdls && !Adapter.Charge && !Owner.References);
+  assert(Staged.LastEvent==ADMISSION_NATIVE_RING_EVENT_EARLY_RELEASE &&
+         Staged.EarlyReleased==released+1 && slot_of(t)<0);
+  AdmissionNativeStagingNoteDestroy(&Adapter,&GpuOwners[5],ADMISSION_NATIVE_DESTROY_SCENE);
+  assert(Staged.DestroyResults[ADMISSION_NATIVE_DESTROY_SCENE]>=1);
+  AdmissionNativeStagingDestroyProcess(&Adapter,&GpuOwners[5]); /* nothing left */
+  assert(AdmissionNativeStagingAdapterIdle(&Adapter));
+
+  /* Bound slot + the same refusal: kept, and the receipt names (ii). */
+  map_pair(&t,&v,5);
+  assert(AdmissionNativeStagingBind(&Adapter,t,0,65536,&binding));
+  AdmissionNativeStagingUnmapProcess(&Adapter,&GpuOwners[5]);
+  assert(AdmissionNativeStagingClaimIdle(&Adapter,&GpuOwners[5],&claim)==
+         ADMISSION_NATIVE_KEEP_NOT_IDLE && claim.Count==0 && !claim.Chunks);
+  assert(LiveMdls==1 && Adapter.Charge==131072);
+  assert(Staged.LastEvent==ADMISSION_NATIVE_RING_EVENT_EARLY_KEEP && slot_of(t)>=0);
+  assert(Staged.Slots[slot_of(t)].LastKeepReason==ADMISSION_NATIVE_KEEP_NOT_IDLE);
+  AdmissionNativeStagingNoteDestroy(&Adapter,&GpuOwners[5],ADMISSION_NATIVE_DESTROY_SCENE);
+  {
+    const ADMISSION_NATIVE_RING_SLOT *slot=&Staged.Slots[slot_of(t)];
+    assert(slot->DestroyCalls==1 && slot->LastDestroyResult==ADMISSION_NATIVE_DESTROY_SCENE &&
+           slot->Bindings==1 && slot->OsProcessId==(ULONG)Owner.Id &&
+           !(slot->Flags&ADMISSION_NATIVE_RING_MAPPED) &&
+           (slot->Flags&ADMISSION_NATIVE_RING_EVER_BOUND));
+  }
+
+  /* Device removed, then DestroyAllocation refused (open handle): the ring
+   * stays bound and kept; the receipt shows (iii). */
+  AdmissionNativeStagingNoteAllocationBusy(&Adapter,binding,ADMISSION_NATIVE_ALLOCATION_BUSY_OPEN);
+  assert(Staged.LastEvent==ADMISSION_NATIVE_RING_EVENT_ALLOCATION_BUSY &&
+         Staged.AllocationBusyOpen>=1 && Staged.Slots[slot_of(t)].BusyAllocations==1 &&
+         Staged.Slots[slot_of(t)].Bindings==1);
+  AdmissionNativeStagingDestroyProcess(&Adapter,&GpuOwners[5]);
+  assert(LiveMdls==1);
+  AdmissionNativeStagingUnbind(binding);
+
+  /* Idle but a shadow PTE still names a ring page: kept, released later by
+   * the ordinary end of DestroyProcess after graph retirement. */
+  assert(AdmissionNativeStagingClaimIdle(&Adapter,&GpuOwners[5],&claim)==0u && claim.Count==1);
+  AdmissionNativeStagingClaimFinish(&Adapter,&claim,ADMISSION_NATIVE_KEEP_PTE);
+  assert(LiveMdls==1 && !claim.Chunks && !claim.Count);
+  assert(Staged.Slots[slot_of(t)].LastKeepReason==ADMISSION_NATIVE_KEEP_PTE &&
+         !(Staged.Slots[slot_of(t)].Flags&ADMISSION_NATIVE_RING_RELEASING) &&
+         Staged.KeepReasons[ADMISSION_NATIVE_KEEP_PTE]>=1);
+  /* Proof table allocation failure keeps the ring too. */
+  PoolFail=1;
+  assert(AdmissionNativeStagingClaimIdle(&Adapter,&GpuOwners[5],&claim)==
+         ADMISSION_NATIVE_KEEP_NO_MEMORY && !claim.Count);
+  PoolFail=0;
+  assert(LiveMdls==1);
+  clean(5);
+  assert(!LiveMdls && !Adapter.Charge && !Owner.References && !LiveObjects);
+  assert(Staged.LastEvent==ADMISSION_NATIVE_RING_EVENT_FINAL_RELEASE);
+}
 int main(int argc,char **argv) {
   ULONGLONG t,v;
   assert(argc==2);
@@ -380,6 +481,7 @@ int main(int argc,char **argv) {
     puts("native staging lifetime PASS"); return 0;
   }
   ownership(); failures(); limits(); cancel_unexposed_to_gpu(); races();
+  early_release();
   map_pair(&t,&v,7); unsigned before=Unregisters;
   clean(7);
   AdmissionNativeStagingUninitialize(); assert(Unregisters==before+1 && !Notify);

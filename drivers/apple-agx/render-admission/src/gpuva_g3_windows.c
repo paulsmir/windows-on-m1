@@ -3287,6 +3287,49 @@ NTSTATUS AdmissionGpuvaG3NativeStagingEscape(ADMISSION_CONTEXT *adapter,
 }
 #endif
 
+#ifdef APPLE_AGX_NATIVE_STAGING
+/* D2: caller holds state->Lock and has claimed the process's idle rings.
+ * A ring page reaches the GPU only as a native leaf that UpdatePageTable
+ * admitted against a live binding (AdmissionG3NativeStagingGroup ->
+ * AdmissionNativeStagingPage) and recorded in this process's table shadows.
+ * Keep the rings while any logical, resident or pending shadow entry still
+ * names one of their pages, or while the TLB state is not settled (uncertain
+ * graph, a job in flight, or a queued/quarantined private scene). */
+static ULONG AdmissionG3NativeClaimKeepReason(const ADMISSION_G3_PROCESS *process,
+    const ADMISSION_NATIVE_CLAIM *claim) {
+  const ADMISSION_G3_TABLE_SHADOW *shadow;
+  const ADMISSION_G3_PRIVATE_SCENE *scene;
+  if (process->Graph.Uncertain || process->Graph.JobInFlight)
+    return ADMISSION_NATIVE_KEEP_UNCERTAIN;
+  for (scene = process->PrivateScenes; scene; scene = scene->Next)
+    if (scene->Queued || scene->Quarantined) return ADMISSION_NATIVE_KEEP_UNCERTAIN;
+  for (shadow = process->TableShadows; shadow != NULL; shadow = shadow->Next) {
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *tables[3];
+    UINT t, i;
+    tables[0] = shadow->LogicalPtes;
+    tables[1] = shadow->ResidentPtes;
+    tables[2] = shadow->PendingPtes;
+    for (t = 0u; t < 3u; ++t) {
+      if (tables[t] == NULL) continue;
+      for (i = 0u; i < 8192u; ++i) {
+        const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *pte = &tables[t][i];
+        if (!(pte->Flags & APPLE_AGX_GPUVA_G3_VALID) && pte->NativeIpa == 0ULL)
+          continue;
+        if (AdmissionNativeStagingClaimHolds(claim, pte->GuestIpa) ||
+            AdmissionNativeStagingClaimHolds(claim, pte->NativeIpa))
+          return ADMISSION_NATIVE_KEEP_PTE;
+      }
+    }
+  }
+  return 0u;
+}
+#define G3_DESTROY_RETURN(code, st) do { \
+    AdmissionNativeStagingNoteDestroy(adapter, KmdProcessHandle, (code)); \
+    return (st); } while (0)
+#else
+#define G3_DESTROY_RETURN(code, st) return (st)
+#endif
+
 _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
     PVOID MiniportDeviceContext, HANDLE KmdProcessHandle) {
   ADMISSION_CONTEXT *adapter = (ADMISSION_CONTEXT *)MiniportDeviceContext;
@@ -3310,41 +3353,62 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
   /* CPU teardown is independent of a later uncertain GPU retirement. */
   AdmissionNativeStagingUnmapProcess(adapter, KmdProcessHandle);
   if (!AdmissionNativeStagingProcessIdle(adapter, KmdProcessHandle))
-    return STATUS_DEVICE_BUSY;
+    G3_DESTROY_RETURN(ADMISSION_NATIVE_DESTROY_NATIVE_BUSY, STATUS_DEVICE_BUSY);
+  /* D2 (EXP3193): free idle rings before the refusals below, which do not
+   * concern them; otherwise one refused DestroyProcess keeps all four global
+   * slots for the rest of the boot. The proof is taken under the GPU lock. */
+  {
+    ADMISSION_NATIVE_CLAIM claim;
+    ULONG keep = AdmissionNativeStagingClaimIdle(adapter, KmdProcessHandle, &claim);
+    if (keep == 0u && claim.Count != 0u) {
+      ExAcquireFastMutex(&state->Lock);
+      process = AdmissionGpuvaG3FindProcess(state, KmdProcessHandle);
+      keep = process == NULL ? ADMISSION_NATIVE_KEEP_NOT_IDLE :
+          AdmissionG3NativeClaimKeepReason(process, &claim);
+      ExReleaseFastMutex(&state->Lock);
+      AdmissionNativeStagingClaimFinish(adapter, &claim, keep);
+    }
+  }
 #endif
   ExAcquireFastMutex(&state->Lock);
   process = AdmissionGpuvaG3FindProcess(state, KmdProcessHandle);
   if (process == NULL) {
     ExReleaseFastMutex(&state->Lock);
-    return STATUS_INVALID_HANDLE;
+    G3_DESTROY_RETURN(ADMISSION_NATIVE_DESTROY_HANDLE, STATUS_INVALID_HANDLE);
   }
   {
     ADMISSION_G3_PRIVATE_SCENE *s;
     for (s=process->PrivateScenes;s;s=s->Next)
       if (s->Queued || s->Quarantined) {
-        ExReleaseFastMutex(&state->Lock);return STATUS_DEVICE_BUSY;
+        ExReleaseFastMutex(&state->Lock);
+        G3_DESTROY_RETURN(ADMISSION_NATIVE_DESTROY_SCENE, STATUS_DEVICE_BUSY);
       }
   }
-  if (process->DeviceRefs || process->ContextRefs ||
+  {
+    ULONG refused = process->DeviceRefs ? ADMISSION_NATIVE_DESTROY_DEVICE_REFS :
+        process->ContextRefs ? ADMISSION_NATIVE_DESTROY_CONTEXT_REFS :
 #ifdef APPLE_AGX_NATIVE_STAGING
-      process->NativeMapRefs ||
+        process->NativeMapRefs ? ADMISSION_NATIVE_DESTROY_MAP_REFS :
 #endif
-      process->Graph.Uncertain ||
-      (process->Graph.Created &&
-       !AppleAgxGpuvaG3GraphDestroy(&process->Graph))) {
-    ExReleaseFastMutex(&state->Lock);
-    return STATUS_DEVICE_BUSY;
+        process->Graph.Uncertain ? ADMISSION_NATIVE_DESTROY_UNCERTAIN :
+        (process->Graph.Created &&
+         !AppleAgxGpuvaG3GraphDestroy(&process->Graph)) ?
+            ADMISSION_NATIVE_DESTROY_GRAPH : 0u;
+    if (refused != 0u) {
+      ExReleaseFastMutex(&state->Lock);
+      G3_DESTROY_RETURN(refused, STATUS_DEVICE_BUSY);
+    }
   }
   if (!AdmissionG3PrivateDestroyStorage(process)) {
     ExReleaseFastMutex(&state->Lock);
-    return STATUS_DEVICE_BUSY;
+    G3_DESTROY_RETURN(ADMISSION_NATIVE_DESTROY_STORAGE, STATUS_DEVICE_BUSY);
   }
   while (process->TableShadows != NULL) {
     ADMISSION_G3_TABLE_SHADOW *entry = process->TableShadows;
     if (AppleAgxMemoryRelease(&process->Io, &entry->Memory) !=
         AppleAgxMemoryResultOk) {
       ExReleaseFastMutex(&state->Lock);
-      return STATUS_DEVICE_BUSY;
+      G3_DESTROY_RETURN(ADMISSION_NATIVE_DESTROY_SHADOW, STATUS_DEVICE_BUSY);
     }
     process->TableShadows = entry->Next;
     {
@@ -3371,18 +3435,20 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyProcess(
       AppleAgxMemoryRelease(&process->Io, &process->BootstrapRoot) !=
           AppleAgxMemoryResultOk) {
     ExReleaseFastMutex(&state->Lock);
-    return STATUS_DEVICE_BUSY;
+    G3_DESTROY_RETURN(ADMISSION_NATIVE_DESTROY_BOOTSTRAP, STATUS_DEVICE_BUSY);
   }
   RemoveEntryList(&process->Link);
   --state->ProcessCount;
   process->Magic = 0u;
   ExReleaseFastMutex(&state->Lock);
 #ifdef APPLE_AGX_NATIVE_STAGING
+  AdmissionNativeStagingNoteDestroy(adapter, process, ADMISSION_NATIVE_DESTROY_OK);
   AdmissionNativeStagingDestroyProcess(adapter, process);
 #endif
   ExFreePoolWithTag(process, ADMISSION_POOL_TAG);
   return STATUS_SUCCESS;
 }
+#undef G3_DESTROY_RETURN
 
 NTSTATUS AdmissionGpuvaG3AttachDevice(ADMISSION_CONTEXT *adapter,
     ADMISSION_DEVICE *device, HANDLE handle) {
