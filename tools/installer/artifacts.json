@@ -1,0 +1,843 @@
+{
+  "schema": 1,
+  "platform": {
+    "hw_model": "MacBookAir10,1",
+    "target_type": "J313"
+  },
+  "notes": "Paths with root 'artifacts' are relative to --artifact-root (default: the main checkout that owns this worktree's .git). Paths with root 'repo' are relative to this repository; root 'git' reads <ref>:<path> from this repository's object store. Every listed file is SHA-256 verified before any use; a missing or mismatching file blocks every step that needs its group.",
+  "groups": {
+    "boot_install_vehicle": {
+      "status": "available",
+      "purpose": "Standalone stage-2 image used to boot the WinPE installer and the first boots of the installed Windows (vNVMe bridge storage, stornvme). Only standalone profile with a recorded cold boot of installed Windows (documentation/RUN.md, LIMITATIONS.md).",
+      "provenance": "dist/j313/release built 2026-08-13: root 0a7abb65a0ed, m1n1_windows dda293c5d9bf, Mu 63942398cccb, clang 22.1.8",
+      "hardware_validation": "documentation/RUN.md 'Status: both the monitor and quiet physical-only standalone profiles have cold-booted the installed Windows'; no EXPERIMENTS.md ID recorded for that cold boot",
+      "manifest_verifier": "tools/artifact_manifest.py verify <dir>/MANIFEST.json --profile release",
+      "files": [
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/boot.bin",
+          "sha256": "94852ee9e1a8265c2864d1c2220cdc80ac8bc5b2408bfb14ad16cde7686fba96"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/MANIFEST.json",
+          "sha256": "db6b304b0f3bac1a7e30f97fe1946c50c7d11cfda3a32df50c041f6692ed40cd"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/BUILD-METADATA.json",
+          "sha256": "28d7bb9c3d5572074de4f2c511b31efa9b8178b5330c6aaa33391972b072326b"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/J313_EFI.fd",
+          "sha256": "a59503244e553566d0ad8ce4c00bb3d245e7ed63b3d82bb8580b5caa8f3e33fa"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/m1n1-stage0.bin",
+          "sha256": "9b36f7d789264e0dc2626cb82060ac0b7d5b010a545aebfe44e1af2a089abd6c"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/m1n1-stage1.bin",
+          "sha256": "6f7002f74400519c9692dd7a30a5826a143698a609ea02f727f61a51fdff0df3"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/m1n1.macho",
+          "sha256": "6ead581cf73ba6e9dabd541c642b24f3d721043f522dfe64845bcaf359b4f9db"
+        },
+        {
+          "root": "artifacts",
+          "path": "dist/j313/release/SHA256SUMS",
+          "sha256": "b55b264857540cfc981570aeece63a85d278c6fca187fc2aa550065c52d4a156"
+        }
+      ],
+      "validation": {
+        "state": "validated",
+        "experiments": [],
+        "default": "on",
+        "note": "standalone cold boot of installed Windows recorded in documentation/RUN.md (Aug 2026); no EXPERIMENTS.md id"
+      },
+      "component": "boot.bin release (install vehicle)",
+      "version": "2026-08-13"
+    },
+    "boot_working_profile": {
+      "status": "missing",
+      "purpose": "Standalone stage-2 image of the bench working profile: ANS-DIRECT native storage + AGX G2 full owner + CPPC + expanded guest RAM. Required for native AppleAns boot and for any GPU binding.",
+      "provenance": "Does not exist. The working profile is an assisted-only launch: m1n1 e6ac18bb (closedv5) chainloaded over USB, then run_uefi.py + proxyclient/m1n1/hv configure the guest from the host (EXP2347 full-owner2347.sh).",
+      "hardware_validation": "none for standalone",
+      "blocker": "m1n1 autonomous runtime (hv_launch_j313.c / hv_autonomous_runtime.c) has no ANS-DIRECT stage, no CPPC/CPPC capacity scale/expanded-RAM/AGX power-broker/two-layer scanout configuration; those exist only in host Python (run_uefi.py, proxyclient/m1n1/hv/__init__.py) and the bench pair m1n1 6a9c2435 + Mu MUCPC001 is launched assisted only. See docs/installer/DESIGN.md section 'Missing artifact: working-profile boot.bin'.",
+      "files": [],
+      "interface": "When the m1n1 standalone line (session m1n1-standalone-boot-of) delivers the image: set status 'available', list boot.bin + MANIFEST.json + BUILD-METADATA.json (+ SHA256SUMS) of its dist directory with SHA-256 pins, put the m1n1/Mu commits, make flags and Mu build in 'provenance' and the cold-boot EXP id in 'hardware_validation'. The bundle tool then ships it as boot/working-profile/; 'j313-install.sh stage-esp --profile working-profile --esp <ESP>' installs it after Windows is installed with the install vehicle (WinPE needs the bridge storage); then working-profile.ps1 stages GPU + backlight and arms; one reboot. Since 2026-11-19 the standing profile runs launch contract v2 (bench launcher/proxy client 81c450e2, contract records v1 3480 / v2 5784 bytes, tools/launch_contract.py at 2d29f39ce): an image pinned here must come from an m1n1 that implements contract v2 (publish + size-0 probe) and be checked against a v2 capture; the 2026-11-17 candidate ef1f9698 predates v2.",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [],
+        "default": "off",
+        "note": "candidate dist/working of the m1n1 standalone line (boot.bin 37309f5c...) predates launch contract v2; stays 'missing' until a v2 image passes SA-1"
+      },
+      "component": "boot.bin working profile",
+      "version": "ef1f9698 candidate"
+    },
+    "reference_assisted_working_profile": {
+      "component": "m1n1+Mu standing pair",
+      "version": "23e826a5+170a91b4",
+      "status": "available",
+      "purpose": "Reference only, never installed: the standing assisted pair (STANDING.json standing_pair, 2026-12-08) that a working-profile image must reproduce.",
+      "provenance": "m1n1 m1n1-idle-l1prod.macho (57541fa9 standing flag set + HV_DEEP_WFI=1); Mu MUCPCWIFISMCIRQ01 (MUCPCWIFISMC001 40a8d7fd + AGX mailbox IRQ 887)",
+      "hardware_validation": "m1n1: EXP3065, EXP3066; Mu: EXP2969, EXP2970",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP3065",
+          "EXP3066",
+          "EXP2969",
+          "EXP2970"
+        ],
+        "default": "off",
+        "note": "reference only, never installed"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/m1n1-idle/artifact/m1n1-idle-l1prod.macho",
+          "sha256": "23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/MUCPCWIFISMCIRQ01/J313_EFI-mucpcwifismcirq01.fd",
+          "sha256": "170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b"
+        }
+      ]
+    },
+    "firmware_m1n1_integration_off": {
+      "component": "m1n1 integration/all-flags",
+      "version": "628318e7 flags-off",
+      "status": "available",
+      "purpose": "Firmware candidate (assisted macho): integration build with every feature flag off. Never installed by the installer.",
+      "provenance": "m1n1 integration/all-flags 628318e7, flags-off build, as run in EXP2612 (.local/experiments/EXP2612-int0a)",
+      "hardware_validation": "EXP2612 INT-0a: regression only, inert",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2612"
+        ],
+        "default": "off",
+        "note": "regression only, inert; not a working-profile image"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2612-int0a/m1n1-int-628318e7-off.macho",
+          "sha256": "dcf1b9b8dfff03ba9b9d1677b25ece334dd50ea0b42e10e1488df64f5c9fd88c"
+        }
+      ]
+    },
+    "firmware_mu_muint001": {
+      "component": "Mu MUINT001",
+      "version": "40a8d7fd",
+      "status": "available",
+      "purpose": "Firmware candidate: Mu MUINT001 (Wi-Fi Mu + inert SMC0). Never installed by the installer.",
+      "provenance": "Mu MUINT001 J313_EFI-muint001.fd (.local/experiments/MUINT001), mu-build-info.json 4a794e3a",
+      "hardware_validation": "EXP2613 INT-0b inconclusive: inert node appeared correctly, but the boot hung at the ordered guest restart on an EL2 abort of a Wi-Fi BAR read (cause not attributed, one occurrence)",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [
+          "EXP2613"
+        ],
+        "default": "off",
+        "note": "EXP2613 inconclusive: hang at ordered restart, repeat needed"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/MUINT001/J313_EFI-muint001.fd",
+          "sha256": "40a8d7fdbf4d9d5503a8d1e90c2722e9cc90fb0360c8596885433b549c22838d"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/MUINT001/mu-build-info.json",
+          "sha256": "4a794e3acf9123c0929da545ec0ab053210b372aec661aa53901de5c50ff80f3"
+        }
+      ]
+    },
+    "driver_appleans": {
+      "status": "available",
+      "purpose": "Native SSD StorPort miniport, ACPI\\APPL0003, boot-start (SCSI Miniport). Installed online at first boot by install-appleans.ps1 from pkg/next (records, devnode, BusType 0x11, dual-boot StartOverride guard); firstboot.ps1 then sets Parameters\\Device BounceEnable=1 as on the bench.",
+      "provenance": "AppleAns 0.4.8.9 (ANSBUILD029-AA, experiment dir ANSBOUNCE1/pkg-0489), signer CN=J313 AppleAns Storage Driver Test Signing, SHA-1 35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B; install scripts from pkg/next 04fe217c26f7; no SHA256SUMS in pkg-0489: .sys pin equals STANDING.json standard_2026_11_20.AppleAns.sys and the ANSBUILD029-AA-package.zip members (checked 2026-12-16)",
+      "hardware_validation": "EXP2482 (ANSQ-0489 all criteria met), installed on the bench by EXP2488 with BounceEnable=1",
+      "signer_sha1": "35F48BAE3E8BDCD1AC0BA7CFF66DDB6E063AF20B",
+      "signer_from_catalog": "appleans.cat",
+      "device_parameters": {
+        "BounceEnable": 1
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/ANSBOUNCE1/pkg-0489/AppleAns.inf",
+          "sha256": "567bfdec3277c9b279697a865b1cab44b34724095d68d9762c1c8bb88409a6e2"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/ANSBOUNCE1/pkg-0489/AppleAns.sys",
+          "sha256": "5acda2a371400541f09700960a5ca1b6187012c7cd5071da39f06c66251b227f"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/ANSBOUNCE1/pkg-0489/appleans.cat",
+          "sha256": "4766bb0f2c02235e29114d728293004e2c0131534a569b21f1c20fa1d7afcad6"
+        },
+        {
+          "root": "git",
+          "ref": "04fe217c26f705efd8a0028cbf2a37556351af4e",
+          "path": "drivers/storage/appleans/tools/install-appleans.ps1",
+          "sha256": "ebb08edb6bcfb51cf8bceb91a28c9737c92c4d735106ac46d790854e44154bdd"
+        },
+        {
+          "root": "git",
+          "ref": "04fe217c26f705efd8a0028cbf2a37556351af4e",
+          "path": "drivers/storage/appleans/tools/ans-dual-boot.ps1",
+          "sha256": "ec9fdedaa3862852d6b2ce043f3bffb4eefa0d9c5dd6ea6bc2f77351df945500"
+        }
+      ],
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2482",
+          "EXP2488"
+        ],
+        "default": "on"
+      },
+      "component": "AppleAns",
+      "version": "0.4.8.9"
+    },
+    "driver_appleinput": {
+      "component": "AppleInput",
+      "version": "11.32.20.182",
+      "status": "available",
+      "purpose": "Built-in keyboard and trackpad (ACPI\\APPL0001). Installed at first boot; firstboot.ps1 writes and reads back TransportOnly=0 PublishKeyboard=1 PublishTrackpad=1.",
+      "provenance": "AppleInput AI-068bbbfa (11.32.20.182), .local/handoff/kbd-backlight/box4-night/AI-068bbbfa-release (standing set .local/experiments/STANDING.json (recorded 2026-12-08T20:09Z) standard_2026_11_20.AppleInput); signer 35F48BAE",
+      "hardware_validation": "architect 2026-11-20 (EXP2799, EXP2801)",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2799",
+          "EXP2801"
+        ],
+        "default": "on"
+      },
+      "service_parameters": {
+        "TransportOnly": 0,
+        "PublishKeyboard": 1,
+        "PublishTrackpad": 1
+      },
+      "sha256sums": {
+        "path": ".local/handoff/kbd-backlight/box4-night/AI-068bbbfa-release/SHA256SUMS",
+        "sha256": "a4dff106c991fb0cb4418407c3afff00925b1c80519b2741b63577fe500b18b2"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/kbd-backlight/box4-night/AI-068bbbfa-release/AppleInput.inf",
+          "sha256": "d505d603df400983664198d4f51c3cad0c037f1ff47b7d228fe28ceccd734b4b"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/kbd-backlight/box4-night/AI-068bbbfa-release/AppleInput.sys",
+          "sha256": "4075dc0f7fe22881666446425f2494325d014808b71e86103a2ab24eb2a03212"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/kbd-backlight/box4-night/AI-068bbbfa-release/appleinput.cat",
+          "sha256": "3033377b23a9e7a37cf386d815520987e21fdb3efa585666c440b2fb58f188b7"
+        }
+      ]
+    },
+    "driver_applekbdbacklight": {
+      "component": "AppleKbdBacklight",
+      "version": "11.32.13.372",
+      "status": "available",
+      "purpose": "Keyboard backlight (ACPI\\APPL0005, KBDL in the standing Mu). Installed by working-profile.ps1.",
+      "provenance": "AppleKbdBacklight BL-dee0c2e0 (11.32.13.372), .local/handoff/kbd-backlight/box4-night/BL-dee0c2e0-signed (standing set .local/experiments/STANDING.json (recorded 2026-12-08T20:09Z) standard_2026_11_20.AppleKbdBacklight); signer 35F48BAE",
+      "hardware_validation": "EXP2783",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2783"
+        ],
+        "default": "on"
+      },
+      "sha256sums": {
+        "path": ".local/handoff/kbd-backlight/box4-night/BL-dee0c2e0-signed/SHA256SUMS",
+        "sha256": "df13e14ad32479105cb83a471be00b8d632b14ad7aa044d5d95ffe627e581ba6"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/kbd-backlight/box4-night/BL-dee0c2e0-signed/AppleKbdBacklight.inf",
+          "sha256": "3aa84f2c2f842bb0b57717c688b12c04db65ba55d686c9d8cd0f21aa1bcb883f"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/kbd-backlight/box4-night/BL-dee0c2e0-signed/AppleKbdBacklight.sys",
+          "sha256": "b51ebf5dbe532a33579c477c8b0de44b7af940af62178bdbfc1c1943a9b42868"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/kbd-backlight/box4-night/BL-dee0c2e0-signed/applekbdbacklight.cat",
+          "sha256": "c466feef5d5b02583dbba715c18d75346daeb807366eee7c0f2bff9fc9469f3f"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/handoff/kbd-backlight/box4-night/BL-dee0c2e0-signed/kbdblctl.exe",
+          "sha256": "ed04690558274731dbd0aabb380b6b938c80e5af3684f5daf6dface88e9b1fa1"
+        }
+      ]
+    },
+    "driver_appleagx": {
+      "component": "AppleAgx",
+      "version": "30.0.3067.0",
+      "status": "available",
+      "purpose": "WDDM GPU driver for ACPI\\APPL0002. Installed only by working-profile.ps1 under a working-profile image; starts by the F1-k start contract (Device Parameters Wom1StartPolicy=1), no one-shot G3Armed.",
+      "provenance": "AppleAgx 30.0.3067.0, source c7cac03a6, .local/experiments/AGX-S67-c7cac03a6-signed (standing set .local/experiments/STANDING.json (recorded 2026-12-08T20:09Z) accepted_gpu_package); signer E9BE15BD (pinned.cer of the 2481 package line, same WDKTestCert)",
+      "hardware_validation": "EXP3152 STD3067 PASS end=KEEP on the standing pair m1n1 23e826a5 + Mu 170a91b4 (valid_on_pairs)",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP3152"
+        ],
+        "default": "on",
+        "note": "valid only on the standing pair 23e826a5+170a91b4"
+      },
+      "standing_switches": {
+        "Wom1CrossProcessPairs": 1,
+        "Wom1SubmitRequeue": 1,
+        "Wom1MpoTwoPlanes": 1,
+        "Wom1StartPolicy": 1
+      },
+      "signer_sha1": "E9BE15BD2A184BFABA0C8035B3C620C58037A241",
+      "sha256sums": {
+        "path": ".local/experiments/AGX-S67-c7cac03a6-signed/SHA256SUMS",
+        "sha256": "71c4c50d6a77336f8050ed5072cf1b040b81fbc536359c4ae9e1f4fe7182f96b"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmission.inf",
+          "sha256": "1c7ff6b2d81c91e7b3de1e014ab312fd59d25315161ff813c71c27d9ec3399e0"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmission.sys",
+          "sha256": "42168d5907ff97ed7fe1324dca21140f3bb03c2db763abda8a8ee280aa4f14f6"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmd.dll",
+          "sha256": "f218b1d7e3be12645038acd5acd5e7091f76bfc983b3315b72db6c622732bee1"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmd32.dll",
+          "sha256": "ab5cf78de973de69d9c44a3fd9f85d267cbf544c66cdec9f004b363ddb6bdba9"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmdArm64.dll",
+          "sha256": "9be0ed3506b376117fc43e1904835c5580c573cf925bb39555d55af63de9c7cc"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxRenderAdmissionUmdX64.dll",
+          "sha256": "3d9b06fadb6389fd9825939c5c2f439289c87f7987efa57267972329719a2f38"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/AppleAgxOpenGL32.dll",
+          "sha256": "59a7c0dc1d27862175ffd64a3cbdab396d76a03bdcf7cf55d0ec59b5ac52e08c"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/AGX-S67-c7cac03a6-signed/appleagxrenderadmission.cat",
+          "sha256": "9332c387f6d4d2a75a9c95a9032fb1898ae76c5e05c4790cc4c767efbe089da5"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/EXP2481-benchint/pinned.cer",
+          "sha256": "97145866a1530003077eacd8457f1a7a644d662423278fd94e450f903c85cbda"
+        }
+      ]
+    },
+    "driver_applebcmwlan": {
+      "component": "AppleBcmWlan",
+      "version": "0.1.72.0",
+      "status": "available",
+      "purpose": "Wi-Fi BCM4378 fn0 (WiFiCx). Installed by working-profile.ps1 with the firmware, calibration and MAC staged on the target; CountryCode AUTO (802.11d) unless the user gives a two-letter code.",
+      "provenance": "AppleBcmWlan 0.1.72.0 (DriverVer 12/16/2026,0.1.72.0), source 0418d399f (wifi/country-0172) = 0.1.71.2 0f51aefd2 + 26001b5f3 automatic regulatory country, default AUTO; .local/experiments/BCMWLAN-W5720-0418d399f-signed (GATES.txt, SOURCE-AND-SIGNING.txt); signer 35F48BAE. Newer than STANDING.json (2026-12-08, 0.1.71.2): pinned on the architect's order after EXP3164 PASS; rollback = 0.1.71.2 BCMWLAN-W5712-0f51aefd2-signed with CountryCode=FR",
+      "hardware_validation": "EXP3164 PASS: CountryCode AUTO derived FR from the joined AP's Country IE, radio off/on re-derived, explicit FR wins, back to AUTO",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP3164"
+        ],
+        "default": "on"
+      },
+      "sha256sums": {
+        "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/SHA256SUMS",
+        "sha256": "3a4412d466eca5880964f94b039a116688fa6b144fa9b0ce09e33a4d36e8c90e"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/AppleBcmWlan.inf",
+          "sha256": "f624551b5b281599f23fa4acac55307b6996c8737cdff6690cef6212aee6a386"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/AppleBcmWlan.sys",
+          "sha256": "d40295ac11be593a467506e7cea615057ba6803e6e69aff471c984556e0adaae"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BCMWLAN-W5720-0418d399f-signed/applebcmwlan.cat",
+          "sha256": "93666951a2f00cce9e831a9cb3188a5676c0f78b6747d7d4452bdf7c4da6b5f1"
+        }
+      ]
+    },
+    "driver_applebcmbt": {
+      "component": "AppleBcmBt",
+      "version": "0.0.20.0",
+      "status": "available",
+      "purpose": "Bluetooth BCM4378 fn1, tier 4 persistent. Installed by working-profile.ps1 with firmware, BD address and calibration staged on the target.",
+      "provenance": "AppleBcmBt 0.0.20.0 signed, source 9ccab2936, .local/experiments/BTBCM-B140-9ccab2936-signed (standing set .local/experiments/STANDING.json (recorded 2026-12-08T20:09Z) standard_2026_11_20 sys 2777ddce)",
+      "hardware_validation": "EXP2729 (tier 4 standing)",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2729"
+        ],
+        "default": "on"
+      },
+      "standing_parameters": {
+        "StartMode": 1,
+        "PersistentForVersion": "0.0.20.0",
+        "RadioPolicy": 4,
+        "ClearAtShutdown": 1
+      },
+      "sha256sums": {
+        "path": ".local/experiments/BTBCM-B140-9ccab2936-signed/SHA256SUMS",
+        "sha256": "eaf58d4f9b71b06052f0c16cf130058628b0558da2101d94aea6cc2285eca669"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BTBCM-B140-9ccab2936-signed/AppleBcmBt.inf",
+          "sha256": "79a53287b380ea1e762aa5aba373c361f198f077318af7a32d53f69df16d58c5"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BTBCM-B140-9ccab2936-signed/AppleBcmBt.sys",
+          "sha256": "2777ddcef97ddce3abf1128b77980364c96383e88a8fc71201b902caa57e1099"
+        },
+        {
+          "root": "artifacts",
+          "path": ".local/experiments/BTBCM-B140-9ccab2936-signed/applebcmbt.cat",
+          "sha256": "94669150fcb497a141425b18dd63197e128fa817c38cf4a0d5653e015377726d"
+        }
+      ]
+    },
+    "driver_applesmc": {
+      "component": "AppleSmc",
+      "version": "0.1.0.23",
+      "status": "available",
+      "purpose": "Battery/SMC (polled). Installed by working-profile.ps1 (SMC0 exists only in the standing Mu).",
+      "provenance": "AppleSmc 0.1.0.23, source b8664076, power worktree drv-power-pkg-PWR-SMC-0.1.0.23 (standing set .local/experiments/STANDING.json (recorded 2026-12-08T20:09Z) standing_guest_packages.AppleSmc)",
+      "hardware_validation": "EXP2998, EXP2999, EXP3000 (restart confirmation)",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2998",
+          "EXP2999",
+          "EXP3000"
+        ],
+        "default": "on"
+      },
+      "sha256sums": {
+        "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261126/drv-power-pkg-PWR-SMC-0.1.0.23/SHA256SUMS",
+        "sha256": "a8e2b7fb25953f8e44dc998be46848773d6526dd9fbfa7627f69b9b1dbc58e78"
+      },
+      "files": [
+        {
+          "root": "artifacts",
+          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261126/drv-power-pkg-PWR-SMC-0.1.0.23/AppleSmc.inf",
+          "sha256": "6bddf7701981131ab9707ead993f9b8d65a9040853ece0249ca72b183a224a48"
+        },
+        {
+          "root": "artifacts",
+          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261126/drv-power-pkg-PWR-SMC-0.1.0.23/AppleSmc.sys",
+          "sha256": "79834c2ea26f980cb0384231e98fd6ef5f9d0b9b709a90f3c28253c540003b2f"
+        },
+        {
+          "root": "artifacts",
+          "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261126/drv-power-pkg-PWR-SMC-0.1.0.23/AppleSmc.cat",
+          "sha256": "362c8434ebeef497424679658a129990380cede8819aec3dab6ce5ac4495837c"
+        }
+      ]
+    },
+    "driver_appleaudio": {
+      "component": "AppleAudio",
+      "version": "0.1.12.15",
+      "status": "available",
+      "purpose": "Audio (ACX): headphones in use on the bench; speakers not ready. Optional: carried only with bundle --include; no installer script installs it.",
+      "provenance": "AppleAudio 0.1.12.15 from the audio line's package registry (drivers/audio/windows/PACKAGES.json at db98e860f7b9, commit 8d360d0a19d7, source_hash 1e99b560...)",
+      "hardware_validation": "EXP2768 (0.1.12.15 with MUAUDSPK001, headphones playing, speaker SDZ release B3); headphone regressions EXP2756/2757/2760 on 0.1.12.11-0.1.12.12",
+      "validation": {
+        "state": "validated",
+        "experiments": [
+          "EXP2768"
+        ],
+        "default": "off",
+        "note": "headphones only; needs the audio m1n1 guard image and MUAUDSPK001/MUAUD004, which the installer's images do not carry"
+      },
+      "registry": {
+        "ref": "db98e860f7b9aeac764227f7cf499871b9c4f791",
+        "path": "drivers/audio/windows/PACKAGES.json",
+        "version": "0.1.12.15",
+        "checkout": ".claude/worktrees/driver-audio-63dee2",
+        "source_hash": "1e99b56085c1d5f62feaaede5e195d22301a68b20664cc2373acdda8d304049a"
+      },
+      "files": [
+        {
+          "root": "registry",
+          "path": "AppleAudio.inf",
+          "sha256": "b10c05de134821a4a6cfa094f4974f282e17aa4b1b17e524827a6a231d27674a"
+        },
+        {
+          "root": "registry",
+          "path": "AppleAudio.sys",
+          "sha256": "c1777ab4b547f8fd08100cd2d8af9bd4c87ebd32274266d1e072a046906206b7"
+        },
+        {
+          "root": "registry",
+          "path": "appleaudio.cat",
+          "sha256": "b41ae66a9f87c8991b0bb2fd7ec19247c23268faa6b0896508b671e1d83b22ed"
+        }
+      ]
+    },
+    "driver_appleisp": {
+      "component": "AppleIsp",
+      "version": "none",
+      "status": "missing",
+      "purpose": "Webcam (AVStream ISP). Optional: carried only with bundle --include; no installer script installs it.",
+      "provenance": "camera line registry drivers/webcam/windows/PACKAGES.json (claude/driver-webcam-8e1efe at 5d41ab012) holds diagnostic builds only (0.9.x, S1b/S2a); no release candidate yet",
+      "hardware_validation": "none (never run on hardware); needs Mu MUISP001-cam b9ad298e",
+      "blocker": "no release package in the camera registry yet; builds before fccc1c07 must not be staged",
+      "validation": {
+        "state": "not_validated",
+        "experiments": [],
+        "default": "off"
+      },
+      "files": []
+    }
+  },
+  "bench_standard": {
+    "source": ".local/experiments/BENCH-M1N1.json recorded 2026-11-15T19:22:00Z (architect decision after EXP2481/EXP2491/EXP2492)",
+    "m1n1": "6a9c2435 (m1n1 54c329a4, gpu/bench-int)",
+    "mu": "MUCPC001 d9fe3a34",
+    "gpu_package_line": "pkg/next 04fe217c26f7",
+    "storage": "AppleAns 0.4.8.9 ANSBUILD029-AA, Services\\AppleAns\\Parameters\\Device BounceEnable=1",
+    "keyboard_backlight": "AppleKbdBacklight LVL-9c930a8f",
+    "excluded": "Wi-Fi/Bluetooth (in development)"
+  },
+  "not_to_be_staged": {
+    "source": "architect 2026-11-17 (GPU_CURRENT_STATE UPDATE 2026-11-17T11:13:53Z on 29caa8a25; BENCH-QUEUE notes 10:45Z/11:10Z): superseded after cross-review; update 2026-11-17 ~11:30Z: webcam b143e08e superseded by fccc1c07, AppleSmc 0.1.0.7 by 0.1.0.8",
+    "rules": [
+      {
+        "component": "AppleAudio",
+        "max_version": "0.1.9.0",
+        "reason": "cross-review defects in 0.1.2-0.1.9 (0.1.0/0.1.1 superseded)"
+      },
+      {
+        "component": "AppleSmc",
+        "versions": [
+          "0.1.0.5",
+          "0.1.0.6",
+          "0.1.0.7"
+        ],
+        "reason": "cross-review defects (0.1.0.7 superseded by 0.1.0.8)"
+      },
+      {
+        "component": "AppleBcmBt",
+        "max_version": "0.0.11.0",
+        "reason": "not for pairing; superseded by 0.0.12.0"
+      },
+      {
+        "component": "AppleIsp",
+        "tags": [
+          "b143e08e",
+          "2a72392f",
+          "37ad361a",
+          "ebf05048",
+          "dde13551"
+        ],
+        "reason": "webcam builds before fccc1c07"
+      },
+      {
+        "tag": "B3-09949850",
+        "reason": "AppleInput B3 superseded"
+      },
+      {
+        "tag": "PREF-d34245a9",
+        "reason": "keyboard backlight PREF superseded"
+      },
+      {
+        "sha256_prefix": "6447a295",
+        "reason": "m1n1 BD-2 macho superseded by ff5236f7"
+      },
+      {
+        "sha256_prefix": "563b9817",
+        "reason": "m1n1 off-hold macho superseded by 27a97ff0"
+      },
+      {
+        "tag": "MUAUD001",
+        "reason": "audio Mu superseded"
+      },
+      {
+        "tag": "MUAUD002",
+        "reason": "audio Mu: GSIV 889 collides with the AGX scanout vINTID"
+      }
+    ],
+    "files": [
+      {
+        "sha256": "1091156662106f86bda1b2d0303440b0c48564bb05451cb74a3a22911e55c888",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage1/AppleIsp.inf"
+      },
+      {
+        "sha256": "1764ff90ff68a144536f8f04916cbb5281274c9cc832018631088f2a33c3cee6",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.6.0-84c126ca2/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "2113d18104e5d4d70564192d4cdb9edcf96dc766415f364c7cfa49808f176576",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-90f38450/AppleAudio.sys"
+      },
+      {
+        "sha256": "26a97e1316df86c3d58d49ae84cb6f13b9680010b71f827f7f3a8a148bcfc98b",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.8.0-75b2c1b2a/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "2b647e25e3c3f0352668e02f761109723b166944147dd961cbd46e8963d8b73a",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-72cefb50/AppleAudio.sys"
+      },
+      {
+        "sha256": "3927bf4b317c78d6700c499a59a1c20aac617945b2b5436c68f238f6bb481d6a",
+        "path": ".local/experiments/webcam-pkg-dde13551/stage2/AppleIsp.sys"
+      },
+      {
+        "sha256": "3b978de06e08fe53400ba7435d7db72ce33374b4903cd56eec8af86cbcda3e8f",
+        "path": ".local/experiments/webcam-pkg-dde13551/stage2/appleisp.cat"
+      },
+      {
+        "sha256": "435ae3d861cf5eeeef6469e69261ff02d123fc0fc22b1644edb239a54641493f",
+        "path": ".local/experiments/webcam-pkg-ebf05048/stage0/appleisp.cat"
+      },
+      {
+        "sha256": "437b4f6819a3941800e323bad468fa1b1ebb2626644565e4dd5c775d4c2fda1f",
+        "path": ".local/experiments/webcam-pkg-dde13551/stage1/AppleIsp.sys"
+      },
+      {
+        "sha256": "50a9551d2a0bc38d1eb51318694b6a18d13d7ba69b89ae2e44851d36daca5124",
+        "path": ".local/handoff/night-20261117/drv-audio-pkg-1caadb20/AppleAudio.inf"
+      },
+      {
+        "sha256": "563b981740b91bc1a4cda5421c80d6e7496523cb29792f9a0eb356924bf37a09",
+        "path": ".local/experiments/m1n1-off-hold/artifact/m1n1-offhold-78442dd8.macho"
+      },
+      {
+        "sha256": "5a4fffc114fd152384eee402f1ff2ebacb63bf9392b02b93b573e10c6d469a67",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-mu-muaud002/J313_EFI-muaud002.fd"
+      },
+      {
+        "sha256": "5ed49f42eec96df8daeff58e760d8cd95f049e5e10945a54ace93afc266ac395",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-231acc11/AppleAudio.sys"
+      },
+      {
+        "sha256": "60a83313e81a1ee47e96525fb8654893648cb2c6ab7b55cbdff2273ce7fa14d6",
+        "path": ".local/handoff/night-20261117/drv-audio-pkg-1caadb20/appleaudio.cat"
+      },
+      {
+        "sha256": "6447a295f50f0c02951f0cdb1c232161582c1de819084f0e0bedc663686a4ebc",
+        "path": ".local/experiments/m1n1-bar-hook/artifact/m1n1-barbound-8f17fdfe-wifi.macho"
+      },
+      {
+        "sha256": "68137e64c9a1e0d1d27ccdac87b23d2dfd9aabab0f7b38be1b18424a47fa6e0b",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage2/AppleIsp.sys"
+      },
+      {
+        "sha256": "6db2cf6c4701cf30aa8ad7edaca535a98622c41968790e52620b26265cd7bf62",
+        "path": ".local/experiments/webcam-pkg-dde13551/stage0/appleisp.cat"
+      },
+      {
+        "sha256": "71e0e03d49dbcff9d91358584a9e7f17618685cc459419fe725a3d05e4b4ac7f",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.4.0-8ccef66dd/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "72ae2ca0022f485a91def04ab1b2a4e87a03b574d4e421b09e4dec343cb8a293",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage1/appleisp.cat"
+      },
+      {
+        "sha256": "77c88df37ada6e46d89c502cb1f4a29e8260483c77861d8f82ae930c53545b86",
+        "path": ".local/experiments/webcam-pkg-ebf05048/stage2/appleisp.cat"
+      },
+      {
+        "sha256": "78074416c8776e1cf420254b99479175b18c833e4481f12379aa7d817d0716dc",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.1.0-f9da83f63/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "7813ddfdcb4ba90ac8653008bbd10019493e5435978e39f7d8a493d9079e756c",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.7.0-e2a25a9c3/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "7b9fc0e504dce8e8acd3f95864e5e00e1a543abd8cb4e9866cd8c720a7b00f28",
+        "path": ".local/experiments/webcam-pkg-ebf05048/stage2/AppleIsp.sys"
+      },
+      {
+        "sha256": "85a89100621360de44a54678d2f37164aa814e9e6e0b4db43025c4a571b88a7c",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-eaad5616/AppleAudio.sys"
+      },
+      {
+        "sha256": "87144d5719289e159520d65da4e66738b1ca6cea3d7eb46985bb40be772ce86e",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage0/AppleIsp.inf"
+      },
+      {
+        "sha256": "876308e647b5a9aeee1bfc50dacbb7c6160d81956bf7fe1a15cb6bec0c543404",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage0/appleisp.cat"
+      },
+      {
+        "sha256": "87802766ff4e84b8d0655957ae7f9cbc8b267421b97241e7d4c84fdb695db5ad",
+        "path": ".local/handoff/kbd-backlight/box4-night/PREF-d34245a9-signed/AppleKbdBacklight.inf"
+      },
+      {
+        "sha256": "8f3fc9e19e967d6e4146b232d779beea982aa9a98d3f70cb7c6065cb82dbc935",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.10.0-f7f5132f8/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "910afed3c15446a84128c0b041562ccb60bd31be660f450fd3726483a467d35c",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-b7cb7730/AppleAudio.sys"
+      },
+      {
+        "sha256": "9148e0282bfb6d2281ea2aa2670522989d41c18a7437cb25a4abb33c5dc5dab2",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.2.0-2a677cbbb/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "97176419ad5decf7d0082cea120b59833e1363c6be78620b3024a0a14bcdb9a9",
+        "path": ".local/experiments/webcam-pkg-ebf05048/stage1/appleisp.cat"
+      },
+      {
+        "sha256": "9762e3115895f2eecaf1d44472f632e5e63a5f9ad893c94de34fbb68fe4dd3c4",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage0/AppleIsp.sys"
+      },
+      {
+        "sha256": "99a6121211e1b40d0a40144ae34869113552ffac1b680f445951b2cd2fb53787",
+        "path": ".local/experiments/webcam-pkg-dde13551/stage0/AppleIsp.sys"
+      },
+      {
+        "sha256": "a159de48a910d23e4ac38bd43127848c34f0df8aa2c051da9c1d4ee4f241144a",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.5.0-3a02a42f8/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "a927c4d48b27a59fe1baf8458be39c795d27ddc84872c4b31e448d514986912f",
+        "path": ".local/handoff/kbd-backlight/box4-night/PREF-d34245a9-signed/applekbdbacklight.cat"
+      },
+      {
+        "sha256": "ad6b2e466e20776c62ec4e177c19acdd3dcc7d463778eb17b3ced59cb618615b",
+        "path": ".local/handoff/night-20261117/drv-audio-pkg-1caadb20/AppleAudio.sys"
+      },
+      {
+        "sha256": "b19bdfca2e961ca5bb2e3dbdd0541fefe51eb6b31bbf2ed1effc943bb9f10ffb",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-a685721d/AppleAudio.sys"
+      },
+      {
+        "sha256": "b1e10c187388f4d6eda05056592999d022ce056e5687e14ae388d0eca4ee15de",
+        "path": ".local/handoff/kbd-backlight/box4-night/B3-release-09949850/AppleInput.inf"
+      },
+      {
+        "sha256": "ba4f44b95113201ccf054f70d2494f574af02a730614ea36023cb8841ccbaaae",
+        "path": ".local/handoff/kbd-backlight/box4-night/B3-release-09949850/AppleInput.sys"
+      },
+      {
+        "sha256": "ba52b3a65c76942339dfc78a7c8b79ffafbc07df0aca9d85770c3a739613c98b",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-3ecf15a1/AppleAudio.sys"
+      },
+      {
+        "sha256": "bfeffe4c4ba867b90d8e5da73f6030ee63a4c7805d58d917c9d8639b8017dfa4",
+        "path": ".local/experiments/webcam-pkg-ebf05048/stage0/AppleIsp.sys"
+      },
+      {
+        "sha256": "c1c86fde16025c14ed515b6879bfaf75071a106a1689c3214b0c4c5327cb65b0",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage2/appleisp.cat"
+      },
+      {
+        "sha256": "c82bd89a63be2b50bb8aeb7631d1e62a7be5f9f2b89cfa1b455aa850b1063776",
+        "path": ".local/handoff/kbd-backlight/box4-night/PREF-d34245a9-signed/AppleKbdBacklight.sys"
+      },
+      {
+        "sha256": "cb99d26b0b7cef4a9f31f8a65e4f2e531321baf25f7d3ff9129c75993d7254c6",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage2/AppleIsp.inf"
+      },
+      {
+        "sha256": "d1655c5166db6eea2d95e446b16b1d566211c1a5deef8d5d3e7751ddef3c5575",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.9.0-a83da6953/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "d3453277f05e05a6d824fe0225e61311b7e4589008976f79bb338a4e501a1073",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-324e214f/AppleAudio.sys"
+      },
+      {
+        "sha256": "d63c3cbc8251a9d240d6e9c85ef933969e2a650969abd740c88d0f0f6ae03559",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.3.0-0be2aba8a/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "d8dbb99ea2bb97227fd75203708709bd6cda1321c60210f864ca5d002a2d2cb9",
+        "path": ".local/handoff/kbd-backlight/box4-night/B3-release-09949850/appleinput.cat"
+      },
+      {
+        "sha256": "dbad103ab44538510ff5c7670272fbe000a6ebf25b1c257f5af1bf137232ee05",
+        "path": ".claude/worktrees/driver-audio-63dee2/.local/handoff/night-20261117/drv-audio-pkg-8d19547e/AppleAudio.sys"
+      },
+      {
+        "sha256": "dfe14d0e22ba5b97d99d6ecb58122dc40d28dee744f8f9532abaa559788d805f",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.11.0-885be0a37/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "e104c59c4cdccd25ce9082d98b63081bcaf9e42ca3e6421738d18a3869923a57",
+        "path": ".local/handoff/night-20261117/drv-audio-mu/J313_EFI-muaud001.fd"
+      },
+      {
+        "sha256": "e8822b7474ccf3455a20dce7eda296c0b4e00d44fd0bb0496b850c2d924187cc",
+        "path": ".local/experiments/webcam-pkg-dde13551/stage1/appleisp.cat"
+      },
+      {
+        "sha256": "f0c0423ce691879a907cf5772029c1a2c9ceb1d1623d337c0ae1ab8d13001d3f",
+        "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.5/AppleSmc.sys"
+      },
+      {
+        "sha256": "f56c41cd7cb031bd610235eb5f096a18e039fc90663fef4a0fce2c4f1da5bf34",
+        "path": ".claude/worktrees/driver-power-934be9/.local/handoff/night-20261117/drv-power-pkg-PWR-SMC-0.1.0.6/AppleSmc.sys"
+      },
+      {
+        "sha256": "f785d7c95e44416367cca628ead8f2fe45d185171b57cdfec151e26ba06a32c9",
+        "path": ".local/experiments/webcam-pkg-37ad361a/stage1/AppleIsp.sys"
+      },
+      {
+        "sha256": "fae28dcf2cf576b1a3846ebfc91c47aa27f4b403272166c8520a1890d5b29c37",
+        "path": ".local/handoff/night-20261117/bt-pkg-AppleBcmBt-0.0.1.0-2b383c25a/AppleBcmBt.sys"
+      },
+      {
+        "sha256": "fb73fee5360bf043bd267830f5f9b997c2bcdca6018d06f0c94bbb1cc83b92ec",
+        "path": ".local/experiments/webcam-pkg-ebf05048/stage1/AppleIsp.sys"
+      }
+    ]
+  },
+  "registry_policy": "A group backed by a line registry names it in 'registry' (40-hex ref of the line branch, path, version, checkout); the bundle tool reads the record from the git object, takes the artifact directory from it and refuses when the record's sys_sha256 differs from the pinned .sys. Lines without a registry (storage, GPU, input, Wi-Fi, Bluetooth, power, backlight, USB, display on 2026-11-19) stay pinned by path and hash until they publish one."
+}
