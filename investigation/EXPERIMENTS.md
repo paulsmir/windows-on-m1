@@ -108516,3 +108516,54 @@ EXP3213 HARDWARE ACTUAL 2026-12-22T19:35Z (K5, KIT-K5r2-6da521d94 77ae5a92; stop
 - Repair: the 8 tools restored from .local/scratchpad-tools-backup, each only with its pinned sha256 (TOOLPINS_OK 8). The D3D12 suite probe
   agx_d3d12_probe_e2459_arm64.exe was missing too and is NOT in the pin list; restored with its kit hash eb8e3291. It would have stopped the run at the suite.
 - Verdict: superseded, no data about the hypothesis. Next: the same kit, unchanged, as EXP3214, with the tool check run before arming.
+
+EXP3214 HARDWARE BEFORE 2026-12-22T19:50:40Z:
+KIT-K5r2-6da521d94 BEFORE (spec 682ce410 revision 2, line 1 2026-12-22; architect queue: K5 after the M3 run with kit 4): do L1 and L2a add up on
+traversal kernel #1, what is left against Apple's code, and is #2 execution-bound? One diagnostic boot, gate arm GP then A, LC, M, PAD, LC2, A2.
+Nothing is promoted; END = rollback to STANDING 30.0.3088.0.
+- Package: AGX-S80-6da521d94-signed 30.0.3080.0 (diagnostic replace build, never standing, as run in EXP3190), SHA256SUMS
+  ecc41087af1a836144966ede33194e23b7d3d09a0d3ff75e16b7fdb9c59bbec4. Staged over 30.0.3088.0 (BASE-3088-bench, sheet 4db04a66) with the STANDING device values.
+- Blobs in the kit: m183 f8c9793d41b8d49a1862bd095d06c3867a052f3ee21116866d2512b405586831; PAD
+  cb5c5603959fb42bf47d77e05a244c3cda204af6cb0c846b2a9ff6911c46d6e4. #1 = 97ae4b02 7aa43c6c (T1), #2 = e5ffd902 fc968f7a (T2).
+- Variable per arm, all in the GravityMark process only: A / A2 none; LC / LC2 WAIT_SINGLE_SLOT=1, WAIT_GLOBAL=1, JMP_NONE_COST=4; M replaces #1 by
+  m183; PAD replaces #2 by our own compile plus 64 FMAs. Same split and trace in every timing arm.
+- ATOMIC CONTRACT: none; separate arms of one boot, each with its own check and reading. The three LC words are one arm by the spec: L1 and L2a were
+  measured apart (EXP3188, EXP3190) and the question is their sum.
+- HYPOTHESIS (labelled): L1 (0.073 ms) and L2a (0.056 ms) save time independently, so together they save about 0.129 ms on #1; and #2 is limited by
+  executed instructions, so 9.9 % more of them cost at least 0.12 ms.
+- WHY THIS HYPOTHESIS: (1) both savings were measured, but never in one arm; (2) K2 (EXP3187) puts 0.418 ms of the #1 gap in the code, and the three
+  known forms price 0.81 of the gap they were measured in; (3) T2 stayed within drift under L1 and under L2a, so what limits #2 is unknown.
+- WINDOWS CONTRACT: unchanged from EXP3190: D3D12 ExecuteIndirect / Dispatch, TraceLogging keywords 0x3, logman sessions from the elevated SSH login.
+- AGX/ASAHI CONTRACT: LC changes wait and jump_none instructions; M and PAD swap one compute shader each. Firmware, UAT, queues and kernel driver are
+  unchanged. PAD stays in the 1024-thread tier (104 half registers instead of 80).
+- TRANSLATION: compiler words and shader replacement are read by the UMD in the GM process; receipts in the UMD log prove each arm.
+- WHAT IS STILL UNKNOWN: whether the two savings overlap; whether #2 responds to more instructions; whether PAD draws the same image (GP proves it).
+- Gate GP: K48_GATE=603, PASS_EXACT or PASS_SORTED only. Anything else, no verdict included: PAD is not timed, the other arms run.
+- Armcheck per arm (k5_arm.py, shader-stats values 5 and 13): A / A2 #1 0000045e / 00001f5a, #2 00000430 / 00001d86; LC / LC2 #1 0000045c / 00001f92,
+  #2 0000042c / 00001da2; M and PAD exactly their own replace receipt. JOIN_OK in every arm. A failed arm is not read; the rest are.
+- Start rule: each timing arm starts at 48 C or below, waiting at most 6 min; otherwise it starts anyway and is FLAGGED. Clock lowering in split mode is
+  the governor, not heat (never above 59 C), so a flag does not void an arm.
+- Registered reading Q1, raw T1, A and LC as means of two arms: gain = A - LC. ADDITIVE at 0.115 ms or more, NOT_ADDITIVE at 0.087 ms or less,
+  INCONCLUSIVE between, and INCONCLUSIVE whenever drift = max(|A - A2|, |LC - LC2|) is above 0.028 ms. Left = LC - M (about 0.29 ms if additive).
+- Registered reading Q2, T2 corrected by the unchanged kernels: d = PAD - A. EXECUTION_BOUND at 0.12 ms or more, MEMORY_OR_LATENCY_BOUND at 0.04 ms or
+  less, MIXED between. S and F against A are reported, not judged. A failed A, A2, LC or LC2 voids Q1; a failed M voids only left; a failed A or A2 or
+  no gate pass voids Q2.
+- Settle (r2, architect 2026-12-22 after Pavel's order for more tests in less time): at least 2 min after boot and 2 min quiet, polled each minute; at 13 min
+  the kit starts anyway and logs SETTLE_FLAGGED. Reason: all readings compare arms of this one boot and carry their own drift controls (A / A2, LC / LC2).
+- Difference to KIT-K5-6da521d94 (sealed, never run): the settle rule, and the pre-boot base check now names the version (without it STANDING would have
+  been read as not bound and removed by the deviation path, as in EXP3181).
+- Hard stops (KIT_STOP, rollback to STANDING): device removed, GPU fault or reset, TDR, bugcheck, pins, C: free below 5120 MB before an arm, a foreign
+  ETW session, every K1 / KIT-ONE boot gate.
+- Offline checks: k5_cases 53/53 on the real EXP3187 / 3188 / 3190 logs; k5-dry-all 28 modes; k5-real-prechecks, k1-ctl-check, k1-etw-real and k1-leg-real
+  on the live guest before the arm. Hardware-only: the runs with all three words together and with PAD.
+- Recovery: k1-end rollback to 30.0.3088.0, guard ACCEPT, diagnostic package removed; guest hang: stop only this run's run_uefi by PID, then the bench
+  rules. Evidence: .local/experiments/EXP<N>-k1/evidence/gate/. Expected bench time about 50 to 60 min.
+
+BENCH ADDENDUM (EXP3214):
+- Kit KIT-K5r2-6da521d94 SHA256SUMS 77ae5a92a4793edd619ecc66a18a902b0e0e94564cc6158ea1f483b040ae5ed6 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S80-6da521d94-signed/package, SHA256SUMS ecc41087af1a836144966ede33194e23b7d3d09a0d3ff75e16b7fdb9c59bbec4. Run: CAND_DIR=<experiments>/AGX-S80-6da521d94-signed/package k1-boot.sh 3214 3212 EXP3212-std (chain3214, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3212-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3088.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Start note: the kit staged the candidate and ended the EXP3212 boot in order (19:46-19:47Z), then the launcher refused because another session's shell command
+  only named the launcher script. The launcher now counts only a python process that runs it. The run continues at the launch step (k1-boot-resume3214.sh,
+  chain3214r.sh); kit files, package, pair, words and order of arms are unchanged.
+- Launcher launch-kbd3214.sh sha256 579a7632adebd5de (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 910bdb4be.
