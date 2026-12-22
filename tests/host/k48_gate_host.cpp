@@ -75,6 +75,7 @@ typedef struct AGX_D3D12_OWNER { struct AgxK48Gate *K48Gate; void *Context; stru
 #define AGX_GATE_PROFILE_K48 0u
 #define AGX_GATE_PROFILE_TRAV 1u
 #define AGX_GATE_PROFILE_K49 2u
+#define AGX_GATE_PROFILE_IMAGE 3u
 static unsigned g_shader_replace_profile = AGX_GATE_PROFILE_K48;
 struct OwnerLock { explicit OwnerLock(AGX_D3D12_OWNER *) {} };
 struct pipe_resource;
@@ -118,9 +119,11 @@ static HRESULT AgxD3d12OwnerCopy(AGX_D3D12_OWNER *, const AGX_D3D12_BUFFER *dst,
 }
 static const UINT kItems = 5;
 static UINT g_trav_items = 5, g_trav_leaves = 3;
+static HRESULT image_dispatch(const AGX_D3D12_COMPUTE *c, const AGX_D3D12_UAV *u);
 static HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *, const AGX_D3D12_COMPUTE *c, const AGX_D3D12_UAV *u,
                                      const AGX_D3D12_CBV *cb, const AGX_D3D12_SRV *, const AGX_D3D12_SAMPLER *, unsigned,
                                      unsigned, unsigned, const AGX_D3D12_INDIRECT *) {
+  if (u[0].Texture) return image_dispatch(c, u);
   const UINT *p = static_cast<const UINT *>(cb[1].Data);
   auto at = [&](int slot, unsigned long long byte) {
     return reinterpret_cast<UINT *>(static_cast<char *>(u[slot].Buffer->Cpu) + u[slot].Offset + byte);
@@ -156,7 +159,44 @@ static HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *, const AGX_D3D12_COMPUTE 
   }
   return S_OK;
 }
+/* a texture is host memory: 2 levels (32x16, 16x8), 3 layers, 8-byte texels; every (level, layer) its own plane */
+#define IMG_W 32u
+#define IMG_H 16u
+#define IMG_LAYERS 3u
+#define IMG_BLOCK 8u
+[[maybe_unused]] static bool g_bad_shape = false, g_fail_image = false, g_same_image = false, g_wrong_image = false;
+static unsigned char *img_plane(const AGX_D3D12_BUFFER *b, UINT level, UINT layer) {
+  return static_cast<unsigned char *>(b->Cpu) + (level * IMG_LAYERS + layer) * IMG_W * IMG_H * IMG_BLOCK;
+}
+typedef struct {
+  const AGX_D3D12_BUFFER *Texture; unsigned Level, Layer, X, Y, Width, Height, Depth; const AGX_D3D12_BUFFER *Buffer;
+  unsigned long long Offset; unsigned Pitch, SlicePitch; int ToBuffer;
+} AGX_D3D12_TEXTURE_COPY;
+static HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *, const AGX_D3D12_TEXTURE_COPY *c) {
+  if (g_fail_image || c->X || c->Y || c->Depth != 1u || c->Layer >= IMG_LAYERS || c->Level > 1u ||
+      c->Width != IMG_W >> c->Level || c->Height != IMG_H >> c->Level || c->Pitch < c->Width * IMG_BLOCK ||
+      c->Offset + 1ull * c->Pitch * c->Height > c->Buffer->Bytes)
+    return E_FAIL;
+  for (UINT y = 0; y < c->Height; ++y) {
+    unsigned char *t = img_plane(c->Texture, c->Level, c->Layer) + y * c->Width * IMG_BLOCK;
+    unsigned char *b = static_cast<unsigned char *>(c->Buffer->Cpu) + c->Offset + y * c->Pitch;
+    if (c->ToBuffer) memcpy(b, t, c->Width * IMG_BLOCK);
+    else memcpy(t, b, c->Width * IMG_BLOCK);
+  }
+  g_busy = true;
+  return S_OK;
+}
+struct AgxK48GateImage;
+static bool k48_gate_image_shape(const AGX_D3D12_UAV &u, struct AgxK48GateImage *m);
 #include "agx_d3d12_k48_gate.h"
+#ifdef AGX_K48_GATE_IMAGES
+static bool k48_gate_image_shape(const AGX_D3D12_UAV &u, struct AgxK48GateImage *m) {
+  if (g_bad_shape) return false;
+  m->Level = u.Level; m->FirstLayer = u.FirstLayer; m->Layers = u.Layers; m->Width = IMG_W >> u.Level;
+  m->Height = IMG_H >> u.Level; m->Block = IMG_BLOCK; m->Format = 97u;
+  return true;
+}
+#endif
 #ifdef AGX_D3D12_TRAV_GATE_WINDOWS_H
 #include "agx_d3d12_trav_observe.h"
 #define GATE_NTH , 600u
@@ -243,8 +283,57 @@ static int run_trav(const char *dir, const char *mode) {
 }
 #endif
 
+/* image model: adds 1 to the first byte of every second texel of the view, so it depends on the input: a variant that ran on
+ * an unrestored image would differ. The wrong variant is off in one texel of the last layer. */
+static HRESULT image_dispatch(const AGX_D3D12_COMPUTE *c, const AGX_D3D12_UAV *u) {
+  if (g_same_image) return S_OK;
+  const UINT w = IMG_W >> u[0].Level, h = IMG_H >> u[0].Level;
+  for (UINT l = 0; l < u[0].Layers; ++l)
+    for (UINT p = 0; p < w * h; p += 2u) ++img_plane(u[0].Buffer, u[0].Level, u[0].FirstLayer + l)[p * IMG_BLOCK];
+  if (g_wrong_image && c->Id == 2)
+    img_plane(u[0].Buffer, u[0].Level, u[0].FirstLayer + u[0].Layers - 1u)[(3u * w + 5u) * IMG_BLOCK + 2u] ^= 0x40u;
+  return S_OK;
+}
+#ifdef AGX_K48_GATE_IMAGES
+/* image [wrong|same|badshape|failcopy|default]: a level 1, layers 1-2 view on u0 and a large buffer view on u1 */
+static int run_image(const char *dir, const char *mode) {
+  g_wrong_image = !strcmp(mode, "wrong"); g_same_image = !strcmp(mode, "same");
+  g_bad_shape = !strcmp(mode, "badshape"); g_fail_image = !strcmp(mode, "failcopy");
+  g_shader_replace_profile = strcmp(mode, "default") ? AGX_GATE_PROFILE_IMAGE : AGX_GATE_PROFILE_K48;
+  AGX_D3D12_OWNER owner = {};
+  AGX_D3D12_BUFFER tex = {}, raw = {};
+  tex.Bytes = 2ull * IMG_LAYERS * IMG_W * IMG_H * IMG_BLOCK;
+  tex.Resource = tex.Cpu = calloc(1, tex.Bytes);
+  for (unsigned long long i = 0; i < tex.Bytes; ++i) static_cast<unsigned char *>(tex.Cpu)[i] = (unsigned char)(i * 7u);
+  raw.Bytes = strcmp(mode, "default") ? 200ull << 20 : 4096ull;
+  raw.Resource = raw.Cpu = calloc(1, raw.Bytes);
+  AGX_D3D12_UAV uavs[AGX_D3D12_UAV_SLOTS] = {};
+  uavs[0].Buffer = &tex; uavs[0].Texture = 1; uavs[0].Level = 1; uavs[0].FirstLayer = 1; uavs[0].Layers = 2;
+  uavs[1].Buffer = &raw;
+  AGX_D3D12_CBV cbvs[AGX_D3D12_CBV_SLOTS] = {};
+  AGX_D3D12_SRV srvs[AGX_D3D12_SRV_SLOTS] = {};
+  AGX_D3D12_SAMPLER samplers[AGX_D3D12_SAMPLER_SLOTS] = {};
+  AGX_D3D12_COMPUTE ours = {1}, shadow = {2};
+  std::string before(static_cast<char *>(tex.Cpu), tex.Bytes);
+  const HRESULT hr = AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 4, 2, 1, nullptr, dir,
+                                          0xbdb1944au, 7u);
+  g_wrong_image = false;
+  std::string after(static_cast<char *>(tex.Cpu), tex.Bytes);
+  memcpy(tex.Cpu, before.data(), tex.Bytes);
+  image_dispatch(&ours, uavs);
+  printf("GATE_HR 0x%08x\nAPP_IMAGE_OURS %d\nAFTER_GATE live %d\n", (unsigned)hr,
+         !memcmp(tex.Cpu, after.data(), tex.Bytes), g_live);
+  g_busy = false;
+  k48_gate_destroy(&owner);
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
+#ifdef AGX_K48_GATE_IMAGES
+  if (!strcmp(argv[2], "image")) return run_image(argv[1], argc > 3 ? argv[3] : "");
+#endif
 #ifdef AGX_D3D12_TRAV_GATE_WINDOWS_H
   if (!strncmp(argv[2], "trav", 4)) return run_trav(argv[1], argv[2]);
 #endif

@@ -46,6 +46,8 @@
  * the restore before the shadow run covers the same regions (neither kernel stores outside its core windows).
  * Profile 2 (APPLE_AGX_D3D12_GATE_PROFILE=k49): k48's windows and verdict, plus the same in-bounds refusal (reason 7) for the
  * three role windows of m207.
+ * Profile 3 (APPLE_AGX_D3D12_GATE_PROFILE=image): kernels that write an image (tools/agx_image_gate.py). In every profile a
+ * texture view is captured too, or the gate refuses (reason 9, detail = slot).
  * File version 3 adds u32 profile, u32 nth (the gated dispatch's index of this pipeline, = the launch dump seq),
  * u32 x, y, z (workgroups) after the tag. */
 #ifndef AGX_D3D12_K48_GATE_H
@@ -59,8 +61,15 @@
 #define AGX_K48_GATE_MAX_TOTAL (96ull << 20) /* per set; three sets of UAVs */
 #define AGX_K48_GATE_MIN_AVAIL_MB 256ull     /* available physical memory left after the three sets (EXP3020) */
 
+#define AGX_K48_GATE_IMAGES 1
+/* A 2D (array) texture view of one level: region kind 4. Captured and restored with AgxD3d12OwnerCopyTexture, tightly packed
+ * rows. Gate file version 4 (only when such a region or kind 5 exists): the region header is followed by the seven words. */
+struct AgxK48GateImage {
+  UINT Level, FirstLayer, Layers, Width, Height, Block, Format;
+};
 struct AgxK48GateRegion {
   UINT Kind, Slot, Sets;
+  struct AgxK48GateImage Image;
   unsigned long long Bytes, Base;
   AGX_D3D12_BUFFER Set[3];
   void *Root; /* root constants: a CPU copy instead of Set[0] */
@@ -127,7 +136,7 @@ static bool k48_gate_buffer(AGX_D3D12_OWNER *owner, unsigned long long bytes, AG
 static bool k48_gate_add(AgxK48Gate *g, UINT kind, UINT slot, UINT sets, unsigned long long bytes,
                          unsigned long long base = 0ull) {
   if (!bytes || bytes > 0xffffffffull || g->Count >= AGX_K48_GATE_REGIONS) return false;
-  if (kind == 0u) {
+  if (kind == 0u || kind == 4u) {
     if (g->Total + bytes > AGX_K48_GATE_MAX_TOTAL) return false;
     g->Total += bytes;
   }
@@ -207,6 +216,48 @@ static bool trav_gate_regions(AgxK48Gate *g, const AGX_D3D12_UAV uavs[AGX_D3D12_
   return true;
 }
 
+/* every texture view: a kind 4 region, or a refusal (reason 9, detail = slot) - never skipped without a word */
+static bool k48_gate_images(AgxK48Gate *g, const AGX_D3D12_UAV uavs[AGX_D3D12_UAV_SLOTS], UINT *reason, UINT *detail) {
+  for (UINT i = 0; i < AGX_D3D12_UAV_SLOTS; ++i) {
+    if (!uavs[i].Buffer || !uavs[i].Texture) continue;
+    AgxK48GateImage m = {};
+    if (!k48_gate_image_shape(uavs[i], &m) || !m.Width || !m.Height || !m.Block || !m.Layers ||
+        !k48_gate_add(g, 4u, i, 3u, 1ull * m.Width * m.Height * m.Block * m.Layers)) {
+      *reason = 9u;
+      *detail = i;
+      return false;
+    }
+    g->R[g->Count - 1u].Image = m;
+  }
+  return true;
+}
+
+/* one set of one written region: the application's view -> Set[set] (save) or back */
+static HRESULT k48_gate_move(AGX_D3D12_OWNER *owner, const AgxK48GateRegion &r, UINT set, const AGX_D3D12_UAV &u,
+                             bool save) {
+  if (r.Kind == 0u)
+    return save ? AgxD3d12OwnerCopy(owner, &r.Set[set], 0u, u.Buffer, u.Offset + r.Base, r.Bytes)
+                : AgxD3d12OwnerCopy(owner, u.Buffer, u.Offset + r.Base, &r.Set[set], 0u, r.Bytes);
+  if (r.Kind != 4u) return S_OK;
+  HRESULT hr = S_OK;
+  for (UINT l = 0; SUCCEEDED(hr) && l < r.Image.Layers; ++l) {
+    AGX_D3D12_TEXTURE_COPY c = {};
+    c.Texture = u.Buffer;
+    c.Level = r.Image.Level;
+    c.Layer = r.Image.FirstLayer + l;
+    c.Width = r.Image.Width;
+    c.Height = r.Image.Height;
+    c.Depth = 1u;
+    c.Buffer = &r.Set[set];
+    c.Pitch = r.Image.Width * r.Image.Block;
+    c.SlicePitch = c.Pitch * r.Image.Height;
+    c.Offset = 1ull * l * c.SlicePitch;
+    c.ToBuffer = save ? 1 : 0;
+    hr = AgxD3d12OwnerCopyTexture(owner, &c);
+  }
+  return hr;
+}
+
 static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g);
 
 extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_COMPUTE *ours,
@@ -251,6 +302,18 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
     }
   }
   if (!ok) {
+  } else if (g->Profile == AGX_GATE_PROFILE_IMAGE) {
+    /* a kernel whose output is an image: the images alone, every buffer view only named (kind 5, no data), so the reader
+     * can say which writes this file cannot show */
+    bool any = false;
+    for (UINT i = 0; ok && i < AGX_D3D12_UAV_SLOTS; ++i) {
+      if (uavs[i].Buffer && uavs[i].Texture) any = true;
+      if (!k48_uav_bytes(uavs[i])) continue;
+      const unsigned long long view = k48_uav_bytes(uavs[i]);
+      ok = k48_gate_add(g, 5u, i, 0u, view < 0xffffffffull ? view : 0xffffffffull);
+      if (!ok) { reason = 1u; detail = i; }
+    }
+    if (ok && !any) { ok = false; reason = 8u; }
   } else if (g->Profile == AGX_GATE_PROFILE_TRAV) {
     ok = trav_gate_regions(g, uavs, cbvs, &reason, &detail);
   } else if (full <= AGX_K48_GATE_MAX_TOTAL) {
@@ -284,6 +347,7 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
       }
     }
   }
+  if (ok) ok = k48_gate_images(g, uavs, &reason, &detail);
   for (UINT i = 0; ok && i < AGX_D3D12_CBV_SLOTS; ++i) {
     if (cbvs[i].Data) {
       ok = k48_gate_add(g, 1u, i, 1u, cbvs[i].Bytes);
@@ -330,8 +394,8 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   HRESULT hr = S_OK;
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i) {
     const AgxK48GateRegion &r = g->R[i];
-    if (r.Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, &r.Set[0], 0u, uavs[r.Slot].Buffer, uavs[r.Slot].Offset + r.Base, r.Bytes);
+    if (r.Kind == 0u || r.Kind == 4u)
+      hr = k48_gate_move(owner, r, 0u, uavs[r.Slot], true);
     else if (r.Kind == 1u && !r.Root)
       hr = AgxD3d12OwnerCopy(owner, &r.Set[0], 0u, cbvs[r.Slot].Buffer, cbvs[r.Slot].Offset, r.Bytes);
     else if (r.Kind == 2u)
@@ -339,22 +403,14 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   }
   if (SUCCEEDED(hr)) hr = AgxD3d12OwnerDispatch(owner, ours, uavs, cbvs, srvs, samplers, x, y, z, indirect);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i) /* B, then restore A */
-    if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, &g->R[i].Set[1], 0u, uavs[g->R[i].Slot].Buffer,
-                             uavs[g->R[i].Slot].Offset + g->R[i].Base, g->R[i].Bytes);
+    hr = k48_gate_move(owner, g->R[i], 1u, uavs[g->R[i].Slot], true);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i)
-    if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset + g->R[i].Base,
-                             &g->R[i].Set[0], 0u, g->R[i].Bytes);
+    hr = k48_gate_move(owner, g->R[i], 0u, uavs[g->R[i].Slot], false);
   if (SUCCEEDED(hr)) hr = AgxD3d12OwnerDispatch(owner, shadow, uavs, cbvs, srvs, samplers, x, y, z, indirect);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i) /* C, then restore B */
-    if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, &g->R[i].Set[2], 0u, uavs[g->R[i].Slot].Buffer,
-                             uavs[g->R[i].Slot].Offset + g->R[i].Base, g->R[i].Bytes);
+    hr = k48_gate_move(owner, g->R[i], 2u, uavs[g->R[i].Slot], true);
   for (UINT i = 0; SUCCEEDED(hr) && i < g->Count; ++i)
-    if (g->R[i].Kind == 0u)
-      hr = AgxD3d12OwnerCopy(owner, uavs[g->R[i].Slot].Buffer, uavs[g->R[i].Slot].Offset + g->R[i].Base,
-                             &g->R[i].Set[1], 0u, g->R[i].Bytes);
+    hr = k48_gate_move(owner, g->R[i], 1u, uavs[g->R[i].Slot], false);
   g->State = SUCCEEDED(hr) ? 1u : 3u;
   k48_gate_receipt(g->State, g, g->State == 3u ? 5u : 0u, g->State == 3u ? static_cast<UINT>(hr) : 0u);
   if (g->State == 3u) return hr; /* the batch may still hold the sets: freed at owner destruction, as before */
@@ -362,7 +418,7 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   UINT probe = 0u;
   const AgxK48GateRegion *last = NULL;
   for (UINT i = 0; i < g->Count; ++i)
-    if (g->R[i].Kind == 0u) last = &g->R[i];
+    if (g->R[i].Kind == 0u || g->R[i].Kind == 4u) last = &g->R[i];
   LARGE_INTEGER m0 = {}, m1 = {}, mf = {};
   QueryPerformanceCounter(&m0);
   const bool read = last && SUCCEEDED(AgxD3d12OwnerReadBuffer(owner, &last->Set[2], 0ull, 4u, &probe));
@@ -402,7 +458,10 @@ static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
   _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", g->Dir, g->Name);
   HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   bool ok = f != INVALID_HANDLE_VALUE;
-  const UINT head[9] = {0x4734384bu /* "K48G" */, 3u, g->Count, g->Tag, g->Profile, g->Nth,
+  UINT version = 3u;
+  for (UINT i = 0; i < g->Count; ++i)
+    if (g->R[i].Kind >= 4u) version = 4u;
+  const UINT head[9] = {0x4734384bu /* "K48G" */, version, g->Count, g->Tag, g->Profile, g->Nth,
                         g->Groups[0], g->Groups[1], g->Groups[2]};
   ok = ok && k48_gate_write(f, head, sizeof(head));
   UINT fnv_b = 2166136261u, fnv_c = 2166136261u;
@@ -411,6 +470,7 @@ static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
     const UINT rh[6] = {r.Kind, r.Slot, r.Sets, static_cast<UINT>(r.Bytes), static_cast<UINT>(r.Base),
                         static_cast<UINT>(r.Base >> 32)};
     ok = k48_gate_write(f, rh, sizeof(rh));
+    if (ok && r.Kind == 4u) ok = k48_gate_write(f, &r.Image, sizeof(r.Image));
     for (UINT s = 0; ok && s < r.Sets; ++s) {
       const void *data = r.Root ? r.Root : r.Set[s].Cpu;
       if (staging && !r.Root) {
@@ -424,7 +484,7 @@ static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
       ok = k48_gate_write(f, data, r.Bytes);
       QueryPerformanceCounter(&q1);
       write_us += us(q0, q1);
-      if (r.Kind == 0u && s >= 1u) {
+      if ((r.Kind == 0u || r.Kind == 4u) && s >= 1u) {
         QueryPerformanceCounter(&q0);
         const unsigned char *p = static_cast<const unsigned char *>(data);
         UINT &h = s == 1u ? fnv_b : fnv_c;

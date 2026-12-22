@@ -532,6 +532,7 @@ static unsigned g_shader_replace_gate; /* gate mode: the dispatch index (1-based
 #define AGX_GATE_PROFILE_K48 0u
 #define AGX_GATE_PROFILE_TRAV 1u
 #define AGX_GATE_PROFILE_K49 2u
+#define AGX_GATE_PROFILE_IMAGE 3u
 static unsigned g_shader_replace_profile; /* APPLE_AGX_D3D12_GATE_PROFILE=trav -> 1 (agx_d3d12_trav_gate_windows.h) */
 static unsigned g_launch_dump_tag;        /* APPLE_AGX_D3D12_LAUNCH_DUMP=<hex> */
 static unsigned g_split_after_tag;        /* APPLE_AGX_D3D12_SPLIT_AFTER=<hex> */
@@ -580,6 +581,7 @@ static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
   DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_GATE_PROFILE", knob, sizeof(knob));
   if (n && n < sizeof(knob) && !strcmp(knob, "trav")) g_shader_replace_profile = AGX_GATE_PROFILE_TRAV;
   if (n && n < sizeof(knob) && !strcmp(knob, "k49")) g_shader_replace_profile = AGX_GATE_PROFILE_K49;
+  if (n && n < sizeof(knob) && !strcmp(knob, "image")) g_shader_replace_profile = AGX_GATE_PROFILE_IMAGE;
   n = GetEnvironmentVariableA("APPLE_AGX_D3D12_LAUNCH_DUMP", knob, sizeof(knob));
   if (n && n < sizeof(knob)) g_launch_dump_tag = static_cast<unsigned>(strtoul(knob, NULL, 16));
   n = GetEnvironmentVariableA("APPLE_AGX_D3D12_SPLIT_AFTER", knob, sizeof(knob));
@@ -663,6 +665,7 @@ static BOOL CALLBACK ab_load(PINIT_ONCE, PVOID, PVOID *) {
   n = GetEnvironmentVariableA("APPLE_AGX_D3D12_GATE_PROFILE", word, sizeof(word));
   if (n && n < sizeof(word) && !strcmp(word, "trav")) g_shader_replace_profile = AGX_GATE_PROFILE_TRAV;
   if (n && n < sizeof(word) && !strcmp(word, "k49")) g_shader_replace_profile = AGX_GATE_PROFILE_K49;
+  if (n && n < sizeof(word) && !strcmp(word, "image")) g_shader_replace_profile = AGX_GATE_PROFILE_IMAGE;
   if (state != 1u) {
   } else if (g_shader_replace_data) state = 6u;
   else if (!g_ab_frame_tag) state = 2u;
@@ -2564,6 +2567,8 @@ extern "C" unsigned AgxD3d12OwnerDiagIndirectArgs(AGX_D3D12_OWNER *owner, const 
 }
 
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+struct AgxK48GateImage;
+static bool k48_gate_image_shape(const AGX_D3D12_UAV &u, struct AgxK48GateImage *m);
 #include "agx_d3d12_k48_gate.h"
 #include "agx_d3d12_trav_observe.h"
 #endif
@@ -4609,6 +4614,27 @@ static bool reserved_texture(struct pipe_resource *texture) {
          AgxWin32AsahiReservedTextureTiling(texture, &tiling.StandardMips, tiling.TilesX, tiling.TilesY,
                                             &tiling.PackedTiles);
 }
+
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* the level a texture view writes; false = a texture the gate cannot copy (samples, 3D, reserved, blocks, bad range) */
+static bool k48_gate_image_shape(const AGX_D3D12_UAV &u, struct AgxK48GateImage *m) {
+  struct pipe_resource *t = static_cast<struct pipe_resource *>(u.Buffer->Resource);
+  unsigned bw = 0, bh = 0;
+  if (!t || t->target == PIPE_BUFFER || t->target == PIPE_TEXTURE_3D || t->nr_samples > 1 || u.Level > t->last_level ||
+      reserved_texture(t))
+    return false;
+  const unsigned block = texture_block(t->format, &bw, &bh), layers = texture_layer_extent(t, u.Level);
+  if (!block || bw != 1 || bh != 1 || u.FirstLayer >= layers) return false;
+  m->Level = u.Level;
+  m->FirstLayer = u.FirstLayer;
+  m->Layers = u.Layers && u.Layers < layers - u.FirstLayer ? u.Layers : layers - u.FirstLayer;
+  m->Width = level_extent(t->width0, u.Level);
+  m->Height = level_extent(t->height0, u.Level);
+  m->Block = block;
+  m->Format = static_cast<UINT>(t->format);
+  return true;
+}
+#endif
 
 /* C53 T2D: a reserved texture has no CPU mapping. Its region goes through a
  * committed texture of the region's size: GPU copy out, CPU copy, or CPU

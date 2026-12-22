@@ -48,10 +48,10 @@ def load(path):
     if len(b) < 16:
         raise ValueError(f"gate file has {len(b)} bytes")
     magic, ver, n, tag = struct.unpack_from("<4I", b)
-    if magic != 0x4734384B or ver not in (1, 2, 3):
-        raise ValueError("not a K48G v1/v2/v3 file")
+    if magic != 0x4734384B or ver not in (1, 2, 3, 4):
+        raise ValueError("not a K48G v1/v2/v3/v4 file")
     o, regions = 16, []
-    if ver == 3:   # profile, nth, x, y, z (agx_d3d12_k48_gate.h, traversal gate)
+    if ver >= 3:   # profile, nth, x, y, z (agx_d3d12_k48_gate.h, traversal gate)
         if len(b) < 36:
             raise ValueError("truncated v3 header")
         load.meta = dict(zip(("profile", "nth", "x", "y", "z"), struct.unpack_from("<5I", b, 16)))
@@ -68,12 +68,25 @@ def load(path):
         if ver >= 2:
             base = struct.unpack_from("<Q", b, o)[0]
             o += 8
+        shape = None
+        if kind == 4:   # an image view (v4): level, first layer, layers, width, height, texel bytes, pipe format
+            if o + 28 > len(b):
+                raise ValueError("truncated image header")
+            shape = dict(zip(("level", "first", "layers", "width", "height", "block", "format"), struct.unpack_from("<7I", b, o)))
+            o += 28
+            if size != shape["layers"] * shape["width"] * shape["height"] * shape["block"]:
+                raise ValueError("image size does not match its shape")
         if o + sets * size > len(b):
             raise ValueError("truncated region data")
         data = [b[o + s * size:o + (s + 1) * size] for s in range(sets)]
         o += sets * size
-        regions.append({"kind": kind, "slot": slot, "base": base, "data": data})
+        regions.append({"kind": kind, "slot": slot, "base": base, "data": data, **({"shape": shape} if shape else {})})
     return tag, regions
+
+
+def images_equal(regions):
+    """The buffer verdicts do not look at image views (kind 4): their files may pass only when these are equal."""
+    return all(r["data"][1] == r["data"][2] for r in regions if r["kind"] == 4)
 
 
 def word(buf, i):
@@ -172,6 +185,9 @@ def verdict(path, params_slot=1, out=sys.stdout, instrument_words=None, free=Non
     except ValueError as e:
         print(f"K48_GATE_VERDICT INCONCLUSIVE ({e})", file=out)
         return "INCONCLUSIVE"
+    if not images_equal(regions):
+        print("K48_GATE_VERDICT FAIL (an image view differs)", file=out)
+        return "FAIL"
     uavs = {}
     for r in regions:
         if r["kind"] == 0 and len(r["data"]) == 3:

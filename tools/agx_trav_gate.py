@@ -181,6 +181,8 @@ def verdict(path, dump=None, launch_pos=None, params_slot=1, out=sys.stdout, ins
     meta = g.load.meta
     if meta["profile"] != 1:
         return done("INCONCLUSIVE", f"not a traversal gate file (profile {meta['profile']})")
+    if not g.images_equal(regions):
+        return done("FAIL", "an image view differs")
     cpu = next((r["data"][0] for r in regions if r["kind"] == 3), None)
     gpu = next((r["data"][0] for r in regions if r["kind"] == 1 and r["slot"] == params_slot), None)
     if cpu is None or len(cpu) < 4 * PARAM_WORDS:
