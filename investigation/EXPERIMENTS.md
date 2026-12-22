@@ -108657,3 +108657,38 @@ EXP3216 HARDWARE ACTUAL 2026-12-22T21:58Z (FAST1, first run of the frame-switche
 EXP3216 CORRECTION 2026-12-22T21:59Z (to the EXP3216 ACTUAL and its commit subject): L4 is not one of our variants and not a compiler lever. It is Apple's binary
 m183 made slower on purpose with three of our code forms (L4-DISCRIMINATOR-SPEC-2026-12-22.md). -0.1020 ms means that this slowed Apple binary is still 0.102 ms faster than
 ours. The commit subject calls L4 the best own variant; that is wrong. The best own variant is L12 with -0.0839 ms. The numbers and the verdict do not change.
+
+EXP3217 HARDWARE BEFORE 2026-12-22T22:15:09Z:
+FAST2, three kernels in one timing process. Main question: does the size of our code slow the light loop of bdb1944a (C4, FOLD)? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of the kernels 7aa43c6c, fc968f7a and bdb1944a, a new one every frame. Everything else as EXP3216.
+- 7aa43c6c and fc968f7a (8 entries each), all our own code: A, Acopy, L12, ORD, SSV, SPEC, MIX, PAD. ORD, SSV, SPEC and MIX are built on top of L12 and are read
+  against L12, not A. First time on hardware (line 1). No limits were registered for them before the run: their numbers are reported without a verdict.
+- bdb1944a variants: A, Acopy (noise), FOLD (six written-out face copies folded into a loop), FOLDSKIP (FOLD plus jumped-over bytes), SKIP (ours plus such bytes),
+  PAD (control, must be slower). WRONG (red replaced by green) runs only in the gate process and must be rejected there.
+- HYPOTHESIS (labelled): the six copies cost time because the light loop is larger than the instruction cache. WHY THIS HYPOTHESIS: (1) the loop is 22,508 bytes
+  today, 12,478 folded, and the cache is reported as 12 KB; (2) Apple's loop is 10.8 KB and its kernel is about 0.15 ms faster; (3) registers and threads of FOLD
+  equal ours (207 / 512), so a difference is not a register effect.
+- Results, registered in CODE-SIZE-TEST-C4-2026-12-22.md (d = variant minus A, e = its error): FOLD faster by 0.05 ms or more and more than 3 e = the copies cost
+  time; FOLD within 0.03 ms with e at most 0.01 = code size is not the cause for C4; FOLD slower by more than 3 e = the loop costs more than the copies;
+  anything between = undecided, one repeat. Only if FOLD is faster: FOLDSKIP equal to FOLD within 3 e = fetched code matters; equal to A = total span matters.
+- Limit (architect, before the run): the folded loop is 190 bytes above 12 KB, so no gain means no gain for C4 only and is INCONCLUSIVE for R5.
+- Output gate: image compared word by word (agx_image_gate.py). Variants 1 to 5 need PASS_EXACT, WRONG needs FAIL. If WRONG passes, all C4 results are void.
+  The gate list holds the A copy a second time (Acopy2, for the even count the driver needs); two different answers for it leave bdb1944a out.
+- Gate tools: trav gate with K5 tools (a3cc434d, 564978b8); image gate 0205e2b5 with its own agx_k48_gate.py c890366d in tools-k1/image.
+- Two gate processes: g1 profile trav at 603:5 (7aa43c6c, fc968f7a), g2 profile image at 603:10 (bdb1944a). A variant that fails its gate is replaced by A in the
+  timing list and its name is not read (architect). A kernel is left out when its gate process is not valid, or its A copy or PAD fails, or WRONG is not FAIL.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No known answer: validity rests on A copy and PAD.
+- Chain start to kit launch about 60 s instead of 5 min (architect, diagnostic fast-mode chains only); the three host load samples stay.
+- WINDOWS CONTRACT: unchanged from 3088; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings, registers and threads.
+- TRANSLATION: as EXP3216. WHAT IS STILL UNKNOWN: the time of FOLD on hardware, and whether the image gate works on hardware (first run).
+- Limits: absolute times are not compared with 3088. A NaN may lose its bit pattern in the capture; NaN words are counted.
+- Failure: list refused at load, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to STANDING 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91 SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS a84af16e1b9e695dcc331b37074b78909fff709302a26d1bd1def46abf61fa78.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3217):
+- Kit KIT-FAST91-e102efb22 SHA256SUMS e9d3a7e854ab1fc5fa4542accac23dffafa06a391f8ca654c4cef40c3f9c980e (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3217 3216 EXP3216-k1 (chain3217, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3216-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3217.sh sha256 96da79cbaed22579 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d011aac0f.
