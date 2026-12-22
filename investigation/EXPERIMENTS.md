@@ -108102,3 +108102,42 @@ EXP3204 HARDWARE ACTUAL 2026-12-22T14:38Z (std bridge, recovery after EXP3203; e
 EXP3203 CORRECTION 2026-12-22T14:40Z (to the EXP3203 ACTUAL and the EXP3204 follow-up line): the live probe proves nothing. m1n1 da116beb src/proxy.c P_DISPLAY_START_DCP calls display_start_dcp() and does not store its result; reply->retval is preset to 0, so ret=0 is returned whatever the owner state is. The statements that the owner WAS active and that an owner reaching MODESET late is the leading explanation are withdrawn (pointed out by the m1n1 session, checked in the source by the bench). Leading explanation now, inferred and not proven: a second DCP owner in one boot. stage0 reached single owner MODESET, then DCP was quiesced and stage1 had to bootstrap it again; EXP-20260901-268 and EXP2498 are the precedents. The verdict (REJECTED for this image, stop at READY) is unchanged. Next: a new image from the m1n1 session (stage0 without DCP, a print on the silent return, a launcher with the monitor at the USB detach); 71bbc592 is not rerun.
 
 HOST NOTE 2026-12-22T14:40Z (evidence cleanup, not an experiment): the architect session deleted 118 old UMD logs (15.96 GiB, 51 closed experiments, EXP2015 to EXP3149) on 2026-12-22 on the owner's direct word in that session. List: .local/experiments/DELETED-2026-12-22-umdlogs-batch1.tsv (sha256 prefix 943226dcf88032f9). Verdicts of those experiments are unchanged; the raw UMD logs can no longer be re-read. Separately the bench compresses other closed logs losslessly (umdgz2.sh; the original sha256 is kept in <log>.gz.sha256).
+
+EXP3201 CORRECTION 2026-12-22T14:47Z: the EXP3201 HARDWARE BEFORE body (107771 ff.) was produced by number substitution from an older kit text and misstates history: "EXP3189 (3086)" and "EXP3174 (3085)" were not runs of those versions, and the hypothesis, ATOMIC CONTRACT and 8-file list describe the earlier lease-release change, not 3086. What EXP3201 really changed is in its kit pins and header: 3086 = 15d17d564 = 3085 (d222bfac2) + P2a private scene limit, 6 files +329/-13. The measured results and the verdict in the ACTUAL are unaffected (they come from run logs and pinned gates).
+
+EXP3205 HARDWARE BEFORE 2026-12-22T14:47Z (STD 3087, KIT-STD3087-816d780e4 4d8c7da14f8cb2e01f5ad1abbf45b3b805a27f69df012ab201e791da36f4c6a7; chain3205 78b1293c86316829bd33a04cf7641ba180ac291b4c5a158781ee06c314e84aad, bef3205body d1832a6fbcfc51410feb6297e86d81877dd4d4df754f7e95910aa96b4c40671b, arm3205 5cc74d79698389568ff170f33833019b3dcd3a88c105a9525dd0344a7307a61a; template v9; SIGUPD runs):
+KIT-STD3087-816d780e4 BEFORE (2026-12-22, architect order item 4). This text is written for this run and replaces BEFORE-P1R.txt and the README lineage
+paragraph inside the sealed kit, where the per-version number substitution also rewrote history (they describe the 3077 -> 3085 lease change).
+CANDIDATE: 30.0.3087.0 = AGX-S87-816d780e4-signed (source 816d780e49985839a5bfca82173281aaf4999129; SHA256SUMS
+9e9aec94a5626f7d66bffe5367de3182fb1d730e01e8c39fe4587f60d9b35d7f, bad=0), staged over STANDING 30.0.3086.0 (BASE-3086-bench, source
+15d17d564a23ec587c6b5d5e9bb9d83188776e82) on the standing pair m1n1 23e826a5 + Mu 170a91b4. One boot, KEEP on pass.
+SINGLE VARIABLE: 3087 over 3086 = one commit, 7 files (+1168/-1), mesa build scripts + winsys + one test, no KMD source change: a per-process in-memory
+store for Asahi shader variants (key = Asahi's disk-cache key + stage + device inputs, full-key compare, 32 MiB LRU, geometry stage not cached), and the
+receipt measure-variant-cache every 64 lookups. ATOMIC CONTRACT: none -- one package swap.
+HYPOTHESIS: returning an already compiled variant from memory removes the repeated explorer.exe compiles on a virtual-desktop switch, without changing any
+shader binary, image or the GravityMark result.
+WHY THIS HYPOTHESIS:
+1. EXP3199 counted 894 VS and 720 FS shader-variant compile reasons in explorer.exe, repeated on every desktop switch.
+2. In 3086 the driver has no variant store at all: Asahi's disk cache is compiled out (screen->disk_cache is NULL), so each new shader object recompiles.
+3. The stored value is Asahi's own write_shader blob; the host test replays write / read byte-identically and every changed key byte misses.
+WINDOWS CONTRACT: the UMD creates shader objects on the runtime's request and may keep process-local compiled results; no DDI, capability or allocation
+changes. AGX/ASAHI CONTRACT: a variant is a function of the NIR hash, the shader key and the device key; Asahi's disk cache reuses it on exactly that key.
+TRANSLATION: agx_disk_cache_store / retrieve -> the in-process store. WHAT IS STILL UNKNOWN: whether the compiles cause the 64-125 ms present gaps after a
+switch (a high hit rate with unchanged gaps is a valid result), and what the store costs in a GravityMark launch.
+JUDGED (kit, unchanged limits from KIT-STD3086): suite 119/0; PERF gate, DISPLAYED, RCPT_LICM role=cand (compares distinct shader hashes, so cache hits do
+not affect it), OLAUNCH, ARW absent, FULL x2 VALID; launch rule p1 span <= 10572.0 ms and sum ratio <= 1.17; POOL_EQUAL; Portal 2 quota class only
+(8876017c or a new Wom1G3PrivateAcquireFailure = FAIL P2_CLAIM). All PASS -> KEEP: 3087 stays bound, read back + guard. STANDING.json only on the
+architect's word. Reference: EXP3201 FULL 9287/9264, launch 8418.5, perf +3.18 %.
+RQ-1 checkpoint around the removal of the bound 3086 (service-key Wom1StopReceipt read) as in EXP3201.
+AFTER THE CHAIN, only on KEEP, REPORT-ONLY (EXP3199 protocol): explorer.exe with the UMD log, 10 desktop switches about 2 s apart with QPC key times:
+hit rate = delta hits / delta lookups from the first measure-variant-cache row at or after switch 3 to the last (expected >= 90 %, evictions 0; no rows =
+reported, not a pass); compile reasons per switch; present gaps > 34 ms in the first second after each switch (EXP3199: 9-14 gaps, max 64-125 ms).
+FAILURE CRITERIA: any KIT_STOP, reset, TDR, bugcheck, device removal in GM or suite, image corruption, a failed gate above, failed read-back or restage.
+RECOVERY: the kit restages 3086 from BASE-3086-bench on FAIL / INCONCLUSIVE; an unreachable guest -> bench recovery to STANDING 3086 on the standing pair.
+SELFTEST: SELFTEST_PASS on the writable copy and in the sealed dir. One selftest input changed: the launch_gate2.py arithmetic check (not a gate of this
+kit) used the deleted EXP3128 / EXP3129 logs; it now uses the real EXP3127 / 3130 / 3141 / 3144 logs with one PASS and one FAIL order.
+
+BENCH ADDENDUM (EXP3205):
+- Kit KIT-STD3087-816d780e4 SHA256SUMS 4d8c7da14f8cb2e01f5ad1abbf45b3b805a27f69df012ab201e791da36f4c6a7 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S87-816d780e4-signed/package, SHA256SUMS 9e9aec94a5626f7d66bffe5367de3182fb1d730e01e8c39fe4587f60d9b35d7f. Run: CAND_DIR=<experiments>/AGX-S87-816d780e4-signed/package promo-boot.sh 3205 3204 EXP3204-std (chain3205, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the live EXP3204-std guest (standing bridge boot, STANDING 3086 bound). Pre-kit net gate: exactly eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3086.0] at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi state is reported, not judged.
