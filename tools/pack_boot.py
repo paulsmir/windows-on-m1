@@ -18,6 +18,7 @@ from launch_profile import (AGX_OFF_CODE_MARKER, Debug, Display, STANDALONE_M1N1
                             working_profile)
 from bootstrap_image import pack_bootstrap, parse_bootstrap
 from standalone_image import IMAGE_ALIGNMENT, ImageError, pack_image, parse_image
+from tools.verify_j313_agx_gpuoff_widths import WidthContractError, expand_image, verify as verify_gpuoff_widths
 
 
 def describe_stages(stage0: bytes, stage1: bytes) -> dict:
@@ -103,6 +104,11 @@ def main() -> int:
                          "(built without STANDALONE_PROFILE=1 or WIFI_PCIE_LINK=1); use --no-wifi-pcie or rebuild")
     if profile.agx_off and AGX_OFF_CODE_MARKER not in m1n1:
         raise ImageError("GPU-off bit 0x400 requested but the m1n1 image lacks the M4 GPU-off code")
+    if profile.agx_off:
+        try:
+            verify_gpuoff_widths(expand_image(firmware_bytes))
+        except WidthContractError as exc:
+            raise ImageError(f"GPU-off bit 0x400 would not hold with this Mu: {exc}") from exc
     if len(m1n1) % IMAGE_ALIGNMENT:
         raise ImageError(
             "m1n1 input does not end at its 16 KiB-aligned _payload_start; "

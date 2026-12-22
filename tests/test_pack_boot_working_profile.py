@@ -20,6 +20,8 @@ from launch_profile import (AGX_OFF_CODE_MARKER, STANDALONE_M1N1_BUILD_FLAGS, WI
 FLAGS = ("--m1n1-build-flags", " ".join(STANDALONE_M1N1_BUILD_FLAGS))
 from standalone_image import parse_image  # noqa: E402
 
+from tests.test_agx_gpuoff_widths import aml as gpuoff_aml  # noqa: E402
+
 PACK = ROOT / "tools/pack_boot.py"
 # Bench standard Mu (BENCH-M1N1.json standard_mu, validated EXP2481/2491/2492).
 BENCH_MU_SHA256 = "d9fe3a3483663f355e341c79f52f5a7a6eca25d6e726b9bce9138552765e8238"
@@ -63,6 +65,10 @@ class PackWorkingProfileTests(unittest.TestCase):
             directory = Path(directory)
             firmware = directory / "fw.fd"
             firmware.write_bytes(b"MU" * 0x1000)
+            result, _ = run_pack(directory, firmware, "--working-profile", "--gpu-off", *FLAGS)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("would not hold with this Mu", result.stderr)
+            firmware.write_bytes(gpuoff_aml() + b"MU" * 0x1000)
             result, output = run_pack(directory, firmware, "--working-profile", "--gpu-off", *FLAGS)
             self.assertEqual(result.returncode, 0, result.stderr)
             outer, inner = parse_bootstrap(output.read_bytes())
