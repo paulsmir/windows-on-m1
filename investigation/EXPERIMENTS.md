@@ -108302,3 +108302,15 @@ Outcomes:
   page-table mappings took 4674 ms (14 ms in EXP3200) against a 3000 ms limit for the whole firmware start; m1n1
   prints a line per mapping command and the consoles stay on in this kit.
 Recovery: proxy reboot, std-l1prod.sh (23e826a5). No ESP, NVRAM or disk-image write by the launcher.
+
+EXP3208 HARDWARE ACTUAL 2026-12-22T16:43Z (M3 standalone replay, kit 3; evidence .local/experiments/EXP3208-m3c/{monitor/generation-001/console.tlog,check-*.txt,end3208.out}):
+- Boot (Mac UTC): hand-over 16:21:54, SSH 16:24:06 (2 min 12 s; EXP3206: 12.4 min after guest entry). LastBootUpTime after time sync 16:23:37.6; before the sync it read 16:21:56.5, so the early guest stamps are about 101 s slow. By those stamps dwm came 18.5 s and explorer / sihost 20.5 s after the Windows boot; corrected, explorer is about 16:23:58, about 2 min 4 s after hand-over (derived). One chainload, RAM only. Guest up until the ordered restart 16:43:01Z.
+- Storage, the verdict: v960 24042 / 15233 / 7022 in the first windows; whole log v960=1746235 taken = eoi, IRQLINE rows only quiet (en=1 masked=0 aicmask=0 pending=0), no STUCK row for any line. Driver telemetry at 16:42:44Z: 2012054 submitted = completed, isr 1746383, err 0, no poll_recovered field printed (= 0). C: NOT dirty.
+- Totals of the other lines: v857=42970, v695=1862, v865=3 (EXP3206: 618, unexplained), v887=1.
+- Cost readings, report-only (read4k.ps1, readqd.ps1): 200 reads of 4 KiB 0.275 / 0.235 / 0.232 / 0.235 / 0.233 ms average, max 3.4 to 3.84. Random 4 KiB depth 1: 9853 / 9609 IOPS, p50 0.100, p99 0.123 ms, max 10.18 / 149.69; depth 32: 96003 / 95986 IOPS, p50 0.311, p99 0.496 / 0.495 ms, max 398.06 / 225.10; 1 MiB sequential 1483.1 MB/s, max 137.17 ms. The rare maxima are not explained; the standing run follows in EXP3209. Wired outbound over ssh 29.3 / 33.0 / 33.0 MB/s; inbound NOT measured (the reader hit its 90 s limit, the 1.49 printed is not a rate).
+- Two HV IRQ STORM rate warnings for v960 (57304/s and 46194/s) fell in the bench's own depth 32 read tests; no UNHANDLED, no bugcheck code line, no stop.
+- GPU, reported and not judged: 3086 bound, APPL0002 CM_PROB_FAILED_POST_START, 0xC0000483, StartStage 8, RtkitBootResult 3, RtkitReceivedCount 0; firmware I/O to context 0 map 5936 ms (EXP3207: 26.2 ms). With storage healthy, the lost interrupt is not what makes the GPU start fail.
+- Rest: 8 CPUs, wired and Wi-Fi network (SSH and SCP over Wi-Fi), battery 100 percent, Bluetooth radio, keyboard / trackpad / backlight drivers without a problem code, not tried by hand; only other non-OK device APPL8900 (camera, removed by design). Nobody has reported what the panel showed.
+- End: ordered restart, USB gone 17.2 s, proxy answer 25.6 s, 16:43:26Z.
+- Verdict: hypothesis confirmed. v960 is delivered normally with the enable bit and the AIC mask changed under one lock. The image is not usable yet: no GPU.
+- Next: std bridge EXP3209 with the same read tests; M3 kit 4 (consoles off at hand-over) on the architect's release.
