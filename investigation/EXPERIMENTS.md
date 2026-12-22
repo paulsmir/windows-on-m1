@@ -108751,3 +108751,13 @@ BENCH ADDENDUM (EXP3218):
 - Guest: the EXP3217-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3218.sh sha256 7bc2dca82b4bf87f (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b6b4c05cd.
+
+EXP3218 ACTUAL 2026-12-22T23:54Z: verdict PASS (FULL on-mean +0.45 %, both on runs above both off runs); INCLUDE = YES. One boot, 30.0.3089.0, L1 + L2a (all three words on against all three absent).
+- Chain 22:46:22Z to 23:52:45Z rc=0. Kit launched 22:51:24Z. Kit e67800b1, chain bab53eb0, run.log 38e3e97d. Suite 119/0. Settle 1014 s (17 polls, N=4 M=16 cap 30).
+- PERF fps_frames: p1 off 58.573, p2 on 58.906, p3 on 58.887, p4 off 58.528. On-mean against off-mean +0.59 %. Receipts of every PERF arm match its role. Perf gate PASS, displayed frames PASS.
+- FULL score: f1 off 9294, f2 on 9325, f3 on 9324, f4 off 9271. Means 9282.5 and 9324.5, +0.45 %. The off runs differ by 0.25 % (limit 0.3 %).
+- MARGIN: the PASS limit was +0.4 %, so the FULL result is only just above it, and the spread of the off runs is more than half of the measured gain. PERF shows the same direction with off runs 0.08 % apart.
+- All eight arms VALID: no memory refusal, no low-memory wait, no OOM. Host samples 248, foreign 0. The XCODE host kind in f4 is one git process seen in the samples; the arm is VALID by the host rule.
+- LIMITS OF THE PROOF: FULL arms have no UMD log, their words are proven by the rendered script only. The pair does not separate the three words.
+- Resets 0, TDR 0, bugcheck 0. Rollback guard ACCEPT, restore PASS, 30.0.3088.0 staged, binds at the next boot. Disk watch 0 breaches.
+- NEXT: line 1 puts the three words on by default in a collected package; that package gets its own KEEP run. STANDING stays 30.0.3088.0 until then.
