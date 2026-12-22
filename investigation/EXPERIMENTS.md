@@ -108469,3 +108469,16 @@ BENCH ADDENDUM (kit 4 run):
 - Desktop time: desktime.ps1 reads uptime, LastBootUpTime and the explorer start in one call with the Mac time next to it.
 - If the GPU starts: short check only (architect): desktop, one small D3D12 smoke, no resets, one GravityMark PERF run if the script allows it without changes; no FULL. If it fails: receipts first.
 - End: ordered restart, std bridge, latch check.
+
+EXP3211 HARDWARE ACTUAL 2026-12-22T19:14Z (M3 standalone replay, fourth image, 3088 bound; RAM only; evidence .local/experiments/EXP3211-m3d/):
+- Run: ordered end of EXP3210; REPLAY_START 18:44:33Z; hand-over 18:44:39Z; one raw chainload; no WOM1 variable. Nothing written to the ESP or a disk image.
+- Validity: the line Standalone: UART and panel consoles off, USB only appears once, directly after PREFLIGHT PASS and before the first retained op line. Then 207 op=3 and 414 op=5 lines (EXP3208: 414 op=3 and op=5 lines in total); the extra op=5 lines are read as later work of the running GPU driver, to be confirmed by the m1n1 session.
+- GPU START: HYPOTHESIS CONFIRMED. Mapping 25.4 ms (EXP3208 5936, EXP3209 17.4). Wom1RtkitBootResult 0, ReceivedCount 6, StartStage 12, StartStatus 0, APPL0002 OK. First GPU start in a standalone boot.
+- Panel: swap_id 10 applied during the start, 669 at the end (kits before stopped at 8). A look at the panel by a person was asked for through the architect; no answer yet.
+- Times: SSH 18:45:04Z, 25 s after the hand-over (EXP3208: 2 min 12 s). explorer about 9 s after Windows start by the tick counter; standing boots 8 to 9 s.
+- Interrupts at the end: v960 taken = eoi = 1732115, v887 5762 = 5762, v865 2 = 2, v695 518 = 518. No STUCK. Two STORM lines on v960, both during my own depth 32 reads.
+- Storage: right after the boot depth 1 10296 / 10158 IOPS, depth 32 86348 / 98119, sequential 1341.1 MB/s; repeat at 19:07Z depth 1 10494 / 10593, depth 32 99099 / 99307, sequential 1333.2 MB/s. Against EXP3209 (10233 / 9873, 99777 / 100038, 1467.7) the random reads are equal, so the 3 to 4 % loss of kit 3 is gone. Sequential reads are 9 % lower in both passes; one standing reference only, cause unknown. Outbound network 33.5 / 33.4 MB/s, as standing. C: scan NoErrorsFound.
+- D3D12 smoke: RC57C, RC57U, RC44D, RC63G with their checks 9/9 PASS; Display 4101 0.
+- GravityMark PERF gm3211p1: INVALID, bench error. I started it by hand at 3332 MB available; the kit gate for this run is 3700 MB (BASE_GM_GATE_MB) and would have refused it. After 15.6 s the UMD got 0x8007000e (out of memory) and GravityMark reported device removed; pool reservefail 5, peak 2774 MiB, GPU_RESET none, no 4101. Guest RAM is 6687 MiB and the segment 4096 MiB, both as in EXP3210, so this is low guest memory, not a standalone difference shown by this run. Not repeated: available memory was still only 3610 MB at 19:13Z.
+- Two open points, not judged: this boot had less free memory than EXP3210 at a similar boot age (3527 MB at about 19 min against 3813); and the driver answers low memory with a removed device.
+- Verdict: kit 4 confirmed; the consoles were the cause of the slow mapping and of the failed GPU start. GPU speed in a standalone boot is not measured. Next: ordered end, std bridge EXP3212 with latch check.
