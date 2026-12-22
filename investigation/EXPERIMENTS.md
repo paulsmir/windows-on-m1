@@ -108761,3 +108761,15 @@ EXP3218 ACTUAL 2026-12-22T23:54Z: verdict PASS (FULL on-mean +0.45 %, both on ru
 - LIMITS OF THE PROOF: FULL arms have no UMD log, their words are proven by the rendered script only. The pair does not separate the three words.
 - Resets 0, TDR 0, bugcheck 0. Rollback guard ACCEPT, restore PASS, 30.0.3088.0 staged, binds at the next boot. Disk watch 0 breaches.
 - NEXT: line 1 puts the three words on by default in a collected package; that package gets its own KEEP run. STANDING stays 30.0.3088.0 until then.
+
+EXP3219 HARDWARE BEFORE 2026-12-22T23:57:50Z:
+SRV-1 suite boot on STANDING 3088 (architect order 2026-12-23): the full D3D12 suite with raw and structured buffer SRVs read as shader buffers, then the same suite without it. No GravityMark.
+- VARIABLE CHANGED: one environment word of the suite process, APPLE_AGX_D3D12_SRV_SSBO=1 (exactly 1; read once per process, off by default). Run 1 on, run 2 absent (control). Same boot, same probe exe e2459 (eb8e3291), a new process each.
+- HYPOTHESIS (labelled): SRV-1 gives correct results in all 119 suite steps. WHY THIS HYPOTHESIS: (1) EXP2390 ran 120 buffer read cases with correct values; (2) out of range reads use the same guard as our UAV reads (source, c0429409d).
+- WHAT IS STILL UNKNOWN: the full suite has never run with the switch on. Null views and out of range reads are NOT covered here; line 1 writes a probe step for them.
+- PROOF THAT IT WAS ACTIVE: the driver has no receipt of its own for this switch. Proof = the armed task argument carries the word, AND at least one compiled shader has different measure-d3d12-shader-stats between the runs (same shader hash). If no row differs, the run proves nothing about SRV-1: INCONCLUSIVE.
+- PASS: both runs 119 PASS / 0 FAIL, activity proven, no GPU reset, TDR, bugcheck or crash dump. FAIL: a step fails with the switch on and passes in the control, or a reset during the on run. A failure in both runs is not an SRV-1 result.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: unchanged driver 30.0.3088.0; ATOMIC CONTRACT: none.
+- The same boot binds the restaged 3088 after the EXP3218 rollback. Launch: ordered end of EXP3218, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3219 EXP3219-std.
+- Expected: CONTRACT_CHECKS PASS, APPL0002 OK 30.0.3088.0. Recovery: bench rules, standing pair; the guest stays up on 3088. Evidence .local/experiments/EXP3219-std/evidence/srv1/.
+- Launcher launch-kbd3219.sh sha256 8f2542c8ac4e52f4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b448eaabf.
