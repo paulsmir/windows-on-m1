@@ -108708,3 +108708,46 @@ EXP3217 ACTUAL 2026-12-22T22:45Z: NO DATA on any of the three kernels. Verdict I
 - CORRECTIONS to the BEFORE: ORD is not new on hardware (EXP3083). Limits for the variants on L12 were registered by line 1 (AB-SECOND-RUN-SPEC-2026-12-22.md, copy 0a8e8ff2 saved before
   the first GravityMark start), so the sentence that none were registered is wrong. Neither matters for this run, which has no numbers.
 - Bench: the progress monitor delivered nothing (its filter buffered), so the guest stood idle from 22:32Z to 22:43Z.
+
+EXP3218 HARDWARE BEFORE 2026-12-22T22:53:05Z:
+KIT-PAIR3089r2-dbd0686de BEFORE (line 1 spec eeb158db, architect order 2026-12-22): do the three compiler words together make GravityMark faster? One boot,
+package 30.0.3089.0 over STANDING 30.0.3088.0, always rolled back.
+- Package: AGX-S89-dbd0686de-signed, source dbd0686de7242a67eca477791af296b8b64d56bc, SHA256SUMS
+  15b8181a03ce1b0156956d3d38ea8d7dd21893eba70bcc9c8df2f604618b934d; production build, no diagnostic class; switches off by default. Never run on hardware.
+- VARIABLE CHANGED: the environment of the GravityMark process. on = APPLE_AGX_WAIT_SINGLE_SLOT=1, APPLE_AGX_WAIT_GLOBAL=1, APPLE_AGX_JMP_NONE_COST=4;
+  off = the three names are absent. A new process for every arm.
+- Order: PERF p1 off, p2 on, p3 on, p4 off; then FULL f1 off, f2 on, f3 on, f4 off. FULL is skipped only when a PERF arm is invalid (architect: INCLUDE is decided on FULL, so a PERF drop no longer skips it).
+- ATOMIC CONTRACT: none. The three words are tested as one set on purpose (architect); this pair does not separate them.
+- HYPOTHESIS (labelled): the set shortens the frame. WHY THIS HYPOTHESIS: (1) each lever saved time on kernel 7aa43c6c in its own boot (EXP3188 0.073 ms,
+  EXP3190 0.056 ms); (2) offline the set changes 160 of 176 compute shaders, so more kernels than the measured one can gain or lose. The +0.75 % named in
+  the plan is an estimate from kernel times, not a prediction of the score.
+- Expectation after EXP3214, an ESTIMATE and not a limit: L1 and L2a together gave 72 % of the sum of their separate gains on kernel 7aa43c6c (0.0932 of 0.129 ms).
+  If the whole-frame gain shrinks in the same proportion, +0.75 % becomes about +0.54 %. The registered PASS, DROP and INCONCLUSIVE limits are unchanged.
+  EXP3216 measured the two together in unsplit frames: -0.0839 ms on 7aa43c6c. Scaled to the frame that is about +0.47 % (architect's scaling, not a measurement).
+  A result between DROP and PASS stays PARTIAL; the architect then decides with the fast-mode numbers next to it.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT: unchanged from 3088; the words only change wait and jump_none instructions in our compiler output.
+- TRANSLATION: the words are read once per process by the compiler in the UMD; the compile receipts in the UMD log prove each PERF arm.
+- WHAT IS STILL UNKNOWN: the effect on the whole frame, and whether the savings on the traversal kernels survive in unsplit frames.
+- Validity per PERF arm: off = the standing receipt rule (180 rows, one by cache hit); on = every row of receipts-on.json (3f8891e6) exact, 00b67a08 by cache
+  hit, and 144a46de / 625689175f / f22befa7 only present at tier 384. Rendered words, perf gate, displayed frames and ONE-LAUNCH as in a standard boot. FULL
+  arms have no UMD log; they are proven by their rendered script only.
+- Outcomes (architect): PASS = FULL on-mean at least +0.4 % over the off-mean and each on run above both off runs. DROP = FULL on-mean at most +0.1 %, or
+  PERF on-mean at -0.5 % or worse. INCONCLUSIVE = the FULL off runs differ by more than 0.3 %, or any arm invalid; one rerun allowed. Otherwise PARTIAL.
+- INCLUDE (owner decision of 2026-12-22, relayed by the architect and recorded before any data of this pair): a change that improves the result even a little is included.
+  YES = outputs correct, no reset, and the FULL on-mean not more than 0.3 % below the off-mean. NO = a clear loss beyond that, a wrong output or a reset.
+  Reason (architect): EXP3216 measured the gain on the kernel itself, -0.0839 +- 0.0029 ms on 7aa43c6c. The four labels above stay and are reported as they are.
+  Bench additions, told to the architect before the run: without four valid FULL runs INCLUDE is UNDECIDED (one rerun); with FULL off runs more than 0.3 % apart the
+  label is INCONCLUSIVE, a computed YES stands with the spread next to it, a computed NO becomes UNDECIDED with one rerun (architect). Correct output here means suite 119/0 and the receipts; the shader output of
+  7aa43c6c was compared in EXP3216. The boot still ends in rollback; inclusion is a later package with its own KEEP run.
+- Settle: the promotion rule (4 min quiet, 16 min boot age, 30 min cap), because this result feeds a KEEP decision. Cooling 58 C as in standard boots.
+- Hard stops (KIT_STOP, rollback): device removed, GPU reset, TDR, bugcheck, GravityMark error, suite not 119/0, C: free below 5120 MB before staging.
+- Offline checks: pair-cases 19/19 on the real EXP3210 logs and the verdict rules; pair-dry 8/8. Hardware-only: the on rows themselves (offline compile).
+- Recovery: k1-end rollback to 30.0.3088.0, guard ACCEPT; guest hang: stop only this run's run_uefi by PID, then the bench rules.
+  Evidence .local/experiments/EXP<N>-k1/evidence/gate/. Expected bench time about 70 min.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads, the D3D12 suite probe included.
+
+BENCH ADDENDUM (EXP3218):
+- Kit KIT-PAIR3089r2-dbd0686de SHA256SUMS e67800b1fdd7425e7e5bb1b2d619da67e8dcd08af7732df391bfe4def7b9dff8 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S89-dbd0686de-signed/package, SHA256SUMS 15b8181a03ce1b0156956d3d38ea8d7dd21893eba70bcc9c8df2f604618b934d. Run: CAND_DIR=<experiments>/AGX-S89-dbd0686de-signed/package k1-boot.sh 3218 3217 EXP3217-k1 (chain3218, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3217-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3218.sh sha256 7bc2dca82b4bf87f (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b6b4c05cd.
