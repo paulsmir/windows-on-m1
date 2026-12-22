@@ -186,7 +186,7 @@ def report(tag, names, frames, hz, window, known, out, keep_est=None):
     return ok
 
 
-GATE_CLASS = {'exact': ('PASS_EXACT', 'PASS_SORTED'), 'float': ('PASS_EXACT', 'PASS_SORTED', 'PASS_FLOAT_OPSCALE')}
+GATE_CLASS = {'image': ('PASS_EXACT',), 'exact': ('PASS_EXACT', 'PASS_SORTED'), 'float': ('PASS_EXACT', 'PASS_SORTED', 'PASS_FLOAT_OPSCALE')}
 
 
 def kit_args(path):

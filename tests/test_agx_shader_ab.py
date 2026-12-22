@@ -277,7 +277,8 @@ class Reader(unittest.TestCase):
         self.assertRegex(out.getvalue(), r"off +-0\.200")
         self.assertRegex(out.getvalue(), r"offcopy +-0\.200")
 
-    def kit(self, gates="PASS_EXACT PASS_FLOAT_OPSCALE PASS_SORTED", state=1, change=None, setup=1, cost=(0.0, 0.0, -0.10, 0.20)):
+    def kit(self, gates="PASS_EXACT PASS_FLOAT_OPSCALE PASS_SORTED", state=1, change=None, setup=1, cost=(0.0, 0.0, -0.10, 0.20),
+            need=None):
         """The kit form on real files: index 1 ours (version 2), 2 Apple's (version 1), 3 the control."""
         with tempfile.TemporaryDirectory() as tmp:
             d = pathlib.Path(tmp)
@@ -287,7 +288,7 @@ class Reader(unittest.TestCase):
                 code = bytes([i]) * 256
                 (d / (name + ".agxr")).write_bytes(b"AGXR" + struct.pack("<I", version) + bytes(56 if version == 2 else 24) + code)
                 rows += [r"97ae4b027aa43c6c %d C:\k48\ab\%s.agxr" % (i, name), "#name 7aa43c6c %d %s" % (i, name),
-                         "# gate 7aa43c6c %d %s" % (i, "exact" if version == 2 else "float")]
+                         "# gate 7aa43c6c %d %s" % (i, need or ("exact" if version == 2 else "float"))]
                 umd.append("measure-d3d12-ab-variant hr=0x0 pid=%d tid=1 session=1 qpc=6 7aa43c6c %08x %08x 00000068 %08x %08x" % (
                     PID, i, state if i == 2 else 1, len(code), blob.fnv(code if i != change else b"other")))
             rows += ["#control 7aa43c6c Y 0.05", "#known 7aa43c6c:X:-0.10:0.01", "#window 0 1000"]
@@ -313,6 +314,10 @@ class Reader(unittest.TestCase):
         self.assertEqual(self.kit(setup=4)[0], "AB_RESULT VOID setup_state_4")
         self.assertEqual(self.kit(gates="PASS_FLOAT_OPSCALE PASS_EXACT PASS_EXACT")[0], "AB_RESULT VOID gate_7aa43c6c_Acopy")
         self.assertEqual(self.kit(gates="PASS_EXACT")[0], "AB_RESULT VOID gate_7aa43c6c_X,gate_7aa43c6c_Y")
+        # an image is compared word for word: only PASS_EXACT counts
+        self.assertEqual(self.kit(gates="PASS_EXACT PASS_EXACT PASS_EXACT", need="image")[0], "AB_RESULT VALID 7aa43c6c")
+        self.assertEqual(self.kit(gates="PASS_EXACT PASS_SORTED INCONCLUSIVE", need="image")[0],
+                         "AB_RESULT VOID gate_7aa43c6c_X,gate_7aa43c6c_Y")
         self.assertEqual(self.kit(cost=(0.0, 0.0, -0.10, 0.0))[0], "AB_RESULT VOID control_7aa43c6c")
         self.assertEqual(self.kit(cost=(0.0, 0.05, -0.10, 0.20))[0], "AB_RESULT VOID reader")
 
