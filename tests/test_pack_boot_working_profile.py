@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from bootstrap_image import parse_bootstrap  # noqa: E402
 from guest_layout import DEFAULT_LAYOUT_PATH, load_layout  # noqa: E402
-from launch_profile import (STANDALONE_M1N1_BUILD_FLAGS, WIFI_PCIE_CODE_MARKER,  # noqa: E402
+from launch_profile import (AGX_OFF_CODE_MARKER, STANDALONE_M1N1_BUILD_FLAGS, WIFI_PCIE_CODE_MARKER,  # noqa: E402
                             profile_from_manifest_flags)
 
 FLAGS = ("--m1n1-build-flags", " ".join(STANDALONE_M1N1_BUILD_FLAGS))
@@ -42,11 +42,11 @@ def bench_mu_fd():
         return None
 
 
-def run_pack(directory, firmware, *extra, wifi_code=True):
+def run_pack(directory, firmware, *extra, wifi_code=True, gpu_off_code=True):
     stage0 = directory / "stage0.bin"
     stage1 = directory / "stage1.bin"
     stage0.write_bytes(b"0" * 0x4000)
-    body = (WIFI_PCIE_CODE_MARKER if wifi_code else b"") + b"1" * 0x8000
+    body = (WIFI_PCIE_CODE_MARKER if wifi_code else b"") + (AGX_OFF_CODE_MARKER if gpu_off_code else b"") + b"1" * 0x8000
     stage1.write_bytes(body[:0x8000])
     output = directory / "boot.bin"
     result = subprocess.run(
@@ -58,6 +58,20 @@ def run_pack(directory, firmware, *extra, wifi_code=True):
 
 
 class PackWorkingProfileTests(unittest.TestCase):
+    def test_gpu_off_sets_one_bit_and_needs_the_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            firmware = directory / "fw.fd"
+            firmware.write_bytes(b"MU" * 0x1000)
+            result, output = run_pack(directory, firmware, "--working-profile", "--gpu-off", *FLAGS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outer, inner = parse_bootstrap(output.read_bytes())
+            self.assertEqual((outer.flags, parse_image(inner)[0].flags), (0xC7E1, 0xC7E1))
+            self.assertTrue(json.loads((directory / "BUILD-METADATA.json").read_text())["gpu_off"])
+            result, _ = run_pack(directory, firmware, "--working-profile", "--gpu-off", *FLAGS, gpu_off_code=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("lacks the M4 GPU-off code", result.stderr)
+
     def test_working_profile_flags_reach_both_manifests(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)

@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from guest_layout import load_layout
 from dataclasses import replace
-from launch_profile import (Debug, Display, STANDALONE_M1N1_BUILD_FLAGS, WIFI_PCIE_CODE_MARKER, parse_profile,
+from launch_profile import (AGX_OFF_CODE_MARKER, Debug, Display, STANDALONE_M1N1_BUILD_FLAGS, WIFI_PCIE_CODE_MARKER, parse_profile,
                             working_profile)
 from bootstrap_image import pack_bootstrap, parse_bootstrap
 from standalone_image import IMAGE_ALIGNMENT, ImageError, pack_image, parse_image
@@ -52,6 +52,9 @@ def main() -> int:
                              "CPPC, expanded RAM, P-cluster P12) to the manifest flags")
     parser.add_argument("--no-wifi-pcie", action="store_true",
                         help="with --working-profile: leave the Wi-Fi/BT APCIE bit 0x200 off (default on)")
+    parser.add_argument("--gpu-off", action="store_true",
+                        help="with --working-profile: set the GPU-off escape bit 0x400 (Windows boots, AppleAgx "
+                             "refuses to start)")
     parser.add_argument("--m1n1-build-flags",
                         help="with --working-profile: the m1n1 make flags of the stage images, space separated; "
                              "must equal launch_profile.STANDALONE_M1N1_BUILD_FLAGS (recorded in BUILD-METADATA)")
@@ -66,6 +69,8 @@ def main() -> int:
         profile = working_profile(profile)
         if args.no_wifi_pcie:
             profile = replace(profile, wifi_pcie=False)
+        if args.gpu_off:
+            profile = replace(profile, agx_off=True)
         if args.m1n1_build_flags is None:
             parser.error("--working-profile requires --m1n1-build-flags")
         build_flags = args.m1n1_build_flags.split()
@@ -73,8 +78,8 @@ def main() -> int:
             raise ImageError("m1n1 build flags differ from the standalone set: "
                              f"extra {sorted(set(build_flags) - set(STANDALONE_M1N1_BUILD_FLAGS))} missing "
                              f"{sorted(set(STANDALONE_M1N1_BUILD_FLAGS) - set(build_flags))}")
-    elif args.no_wifi_pcie or args.m1n1_build_flags is not None:
-        parser.error("--no-wifi-pcie and --m1n1-build-flags need --working-profile")
+    elif args.no_wifi_pcie or args.gpu_off or args.m1n1_build_flags is not None:
+        parser.error("--no-wifi-pcie, --gpu-off and --m1n1-build-flags need --working-profile")
     firmware_bytes = args.firmware.read_bytes()
     firmware_sha256 = hashlib.sha256(firmware_bytes).hexdigest()
     if args.firmware_sha256 is not None and firmware_sha256 != args.firmware_sha256.strip().lower():
@@ -96,6 +101,8 @@ def main() -> int:
     if profile.wifi_pcie and WIFI_PCIE_CODE_MARKER not in m1n1:
         raise ImageError("Wi-Fi/BT bit 0x200 requested but the m1n1 image lacks the M2 Wi-Fi code "
                          "(built without STANDALONE_PROFILE=1 or WIFI_PCIE_LINK=1); use --no-wifi-pcie or rebuild")
+    if profile.agx_off and AGX_OFF_CODE_MARKER not in m1n1:
+        raise ImageError("GPU-off bit 0x400 requested but the m1n1 image lacks the M4 GPU-off code")
     if len(m1n1) % IMAGE_ALIGNMENT:
         raise ImageError(
             "m1n1 input does not end at its 16 KiB-aligned _payload_start; "
@@ -153,6 +160,7 @@ def main() -> int:
             "manifest_flags": f"0x{profile.manifest_flags:x}",
             "m1n1_build_flags": build_flags,
             "wifi_pcie": profile.wifi_pcie,
+            "gpu_off": profile.agx_off,
             "layout_version": layout.layout_version,
             "firmware": {"sha256": firmware_sha256, "size": len(firmware_bytes)},
             **stages,
@@ -178,7 +186,7 @@ def main() -> int:
         print(f"working profile: ans_direct={int(profile.ans_direct)} "
               f"agx_g2_broker={int(profile.agx_g2_broker)} cppc={int(profile.cppc)} "
               f"expanded_ram={int(profile.expanded_ram)} pcpu_pstate={profile.pcpu_pstate} "
-              f"wifi_pcie={int(profile.wifi_pcie)}")
+              f"wifi_pcie={int(profile.wifi_pcie)} gpu_off={int(profile.agx_off)}")
         print(f"m1n1 build flags: {' '.join(build_flags)}")
     print(f"firmware SHA-256: {firmware_sha256}")
     print(f"SHA-256: {digest}")

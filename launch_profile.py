@@ -44,10 +44,11 @@ AGX_G2_BROKER_FLAG = 0x40     # WOM1_AGX_G2_POWER_BROKER=1
 CPPC_FLAG = 0x80              # WOM1_CPPC=1
 EXPANDED_RAM_FLAG = 0x100     # --guest-ram-profile expanded
 WIFI_PCIE_FLAG = 0x200        # WOM1_WIFI_PCIE(+_BAR_TRAP,_INTX,_DMA) + WOM1_HV_SERROR_INJECT (m1n1 M2, da116beb)
+AGX_OFF_FLAG = 0x400          # GPU off escape (M4): _CRS sees no AGX reserve, the KMD refuses before GPU access
 PCPU_PSTATE_SHIFT = 12        # WOM1_PCPU_PSTATE (0 = cpufreq default)
 PCPU_PSTATE_MASK = 0xF000
 PCPU_PSTATE_MAX = 12          # 13..15 are turbo states (tools/j313_cpufreq.py)
-_KNOWN_FLAGS = 0xF3FF
+_KNOWN_FLAGS = 0xF7FF
 
 # m1n1 make flags of the standalone image (architect ruling 2026-12-16, M3 point 1): exactly the standing l1prod set
 # (image 23e826a5, m1n1-idle matrix "l1prod") plus STANDALONE_PROFILE=1. pack_boot.py refuses any other set and
@@ -59,6 +60,8 @@ STANDALONE_M1N1_BUILD_FLAGS = (
 )
 # A string only m1n1 built with the M2 Wi-Fi code contains (src/hv_autonomous_wifi.c).
 WIFI_PCIE_CODE_MARKER = b"Standalone: Wi-Fi APCIE segment 1"
+# A string only m1n1 built with the M4 GPU-off code contains (src/hv_autonomous_runtime.c).
+AGX_OFF_CODE_MARKER = b"Standalone: GPU OFF"
 
 
 @dataclass(frozen=True)
@@ -72,10 +75,13 @@ class LaunchProfile:
     expanded_ram: bool = False
     pcpu_pstate: int = 0
     wifi_pcie: bool = False
+    agx_off: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.pcpu_pstate, int) or not 0 <= self.pcpu_pstate <= PCPU_PSTATE_MAX:
             raise ValueError(f"P-cluster P-state {self.pcpu_pstate!r} is outside 0..{PCPU_PSTATE_MAX}")
+        if self.agx_off and not self.agx_g2_broker:
+            raise ValueError("GPU off (0x400) needs the AGX G2 broker bit (0x40)")
 
     @property
     def physical_display(self) -> bool:
@@ -110,6 +116,7 @@ class LaunchProfile:
             | (CPPC_FLAG if self.cppc else 0)
             | (EXPANDED_RAM_FLAG if self.expanded_ram else 0)
             | (WIFI_PCIE_FLAG if self.wifi_pcie else 0)
+            | (AGX_OFF_FLAG if self.agx_off else 0)
             | (self.pcpu_pstate << PCPU_PSTATE_SHIFT)
         )
 
@@ -160,4 +167,5 @@ def profile_from_manifest_flags(flags: int) -> LaunchProfile:
         expanded_ram=bool(flags & EXPANDED_RAM_FLAG),
         pcpu_pstate=pstate,
         wifi_pcie=bool(flags & WIFI_PCIE_FLAG),
+        agx_off=bool(flags & AGX_OFF_FLAG),
     )

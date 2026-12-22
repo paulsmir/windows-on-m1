@@ -83,7 +83,7 @@ class LaunchProfileTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     api.parse_profile(**kwargs)
 
-        for flags in (0xC, 0x14, 0x18, 0x1C, 0x400, 0x10000, 0xD001, 0xF001, 0xFFFFFFFF):
+        for flags in (0xC, 0x14, 0x18, 0x1C, 0x400, 0x800, 0x10000, 0xD001, 0xF001, 0xFFFFFFFF):
             with self.subTest(flags=flags):
                 with self.assertRaises(ValueError):
                     api.profile_from_manifest_flags(flags)
@@ -105,6 +105,10 @@ class LaunchProfileTests(unittest.TestCase):
         self.assertEqual(profile.manifest_flags, 0xC3E1)
         self.assertEqual(api.profile_from_manifest_flags(0xC3E1), profile)
         self.assertFalse(api.profile_from_manifest_flags(0xC1E1).wifi_pcie)
+        self.assertFalse(profile.agx_off)
+        gpu_off = api.profile_from_manifest_flags(0xC7E1)  # M4 escape: one bit, nothing else changes
+        self.assertTrue(gpu_off.agx_off)
+        self.assertEqual(gpu_off.manifest_flags, 0xC7E1)
         # The historical profiles keep their flag values.
         self.assertEqual(api.parse_profile().manifest_flags, 0x1)
         self.assertFalse(api.profile_from_manifest_flags(0x1).ans_direct)
@@ -145,6 +149,7 @@ class LaunchProfileTests(unittest.TestCase):
         self.assertEqual(integer("HV_AUTONOMOUS_PCPU_PSTATE_SHIFT"), api.PCPU_PSTATE_SHIFT)
         self.assertEqual(integer("HV_AUTONOMOUS_PCPU_PSTATE_MASK"), api.PCPU_PSTATE_MASK)
         self.assertEqual(integer("HV_AUTONOMOUS_PCPU_PSTATE_MAX"), api.PCPU_PSTATE_MAX)
+        self.assertEqual(integer("HV_AUTONOMOUS_AGX_OFF"), api.AGX_OFF_FLAG)
         self.assertEqual(integer("HV_AUTONOMOUS_KNOWN_FLAGS"), api._KNOWN_FLAGS)
 
 
