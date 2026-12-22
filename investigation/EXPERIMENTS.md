@@ -108190,3 +108190,40 @@ EXP3205 HARDWARE ACTUAL 2026-12-22T15:34Z (STD 3087, KIT-STD3087-816d780e4; chai
 - End state: guest up, 3086 staged from BASE-3086-bench, binds at the next boot (APPL0002 Problem 28 until then).
 - NOTE, report-only ESP census (tools/esp_census.py 0961855f, commit 41c96a10f): NO RESULT. The script stopped while listing disks (ValueError: a DISK line without a size); nothing on the disk was read by it. Sent to the m1n1 session, not worked around.
 NEXT: the architect decides the receipt rule for cached packages before 3087 runs again under a new id.
+
+EXP3206 HARDWARE BEFORE 2026-12-22T15:35Z (M3 standalone replay, second image; architect GO 2026-12-22 for one rerun; draft body 32a01b4f below, quotation marks removed):
+- Bench facts at release: SHA256SUMS c0c1e1c4 and shasum -c 7/7 OK, boot.bin 8400f236, launcher 7e674ea9, preflight e2eb0835 PASS, dry run OK, no WOM1_* variable set. Launcher selftest (replay-m3b-selftest.sh, on the real EXP3203 log): the normal USB detach is a hand-over; no detach, a detach before the decompress and BOOTSTRAP_FAILED are refused.
+- Start state: EXP3205-std guest, ordered restart to the proxy (this is the fresh proxy reboot), then exactly one raw chainload. RAM only: the launcher writes no ESP, NVRAM or partition; the booted Windows writes its own volume as in any boot.
+- DIFFERENCE from the EXP3203 start, known: 3086 is staged and not yet bound (restaged at the end of EXP3205), so this boot would also be its first bind. A failed APPL0002 bind alone is therefore not read as an M3 fault; it is repeated on the std bridge first.
+- Guest checks if Windows comes up (report): boot time, 8 CPUs, display, APPL0002 30.0.3086.0, ANS storage, Wi-Fi, Bluetooth, keyboard and trackpad, backlight, battery, SSH, then an ordered shutdown. No network alone is not a failure: display evidence and the log are read first. Stop rule: no guest entry in the log, or 10 min after the hand-over with neither SSH nor log progress. Evidence .local/experiments/EXP3206-m3b/.
+M3REPLAY-2 BEFORE (DRAFT, not committed; ID and release from the Architect)
+
+Hypothesis: with stage0 leaving DCP untouched, stage1 is the only DCP full owner of the boot, so its owner reaches
+MODESET, READY passes and the standalone image enters the guest.
+Single variable vs EXP3203: stage0 skips display_init() (m1n1 c82a49cb, gated by STANDALONE_PROFILE). The added
+refusal messages and the launcher fix are diagnostics.
+
+WHY THIS HYPOTHESIS:
+1. EXP3203 stopped at READY with no reason. By source the only silent refusal reachable there with flags 0xc3f1 is
+   display_start_dcp(): if (dcp) return -1 (DCP device exists, owner not in MODESET). Stage0 had reached MODESET.
+2. EXP-20260901-268 (hardware): full owner started, quiesced, second DCP bootstrap timed out before IOMFB init.
+3. August standalone images that reached Windows carry no IOMFB full owner; both stages used the iBoot frontend.
+Not observed: stage1's own display lines in EXP3203 (lost), so the failing step inside stage1 is inferred.
+
+Kit: /Volumes/pwdev/public_windows/.local/experiments/M3REPLAY-kit2
+  SHA256SUMS c0c1e1c4089293ee66900dceab3b76680a1a21379851bd81ca3f9cebc3852798
+  boot.bin   8400f236fa95ee64d6176e496283f83f661537bebd23c3249000b7d2e53dfe67 (13981224 B, flags 0xc3f1, Mu 170a91b4)
+Launcher:  replay-m3b.sh    7e674ea91f66c957079aae84527cf8c513bc9b52cdd6bc0c70b6fd37db62c11d
+Preflight: preflight-m3b.sh e2eb0835e04e1d6f807bee3b0759c208cc9b8b2f778c23561e213866050c7af5
+Default l1prod build at c82a49cb = 23e826a5 (unchanged). Host suite rc=0.
+
+Launch: freshly rebooted proxy (one chainload only), neutral cwd, preflight then replay-m3b.sh <evidence dir>. RAM only.
+
+Outcomes:
+- stage0 line stage0 leaves DCP untouched, stage1 single owner MODESET, POST_MAPS and PRE_GUEST PASS, guest entry:
+  cause confirmed, fix valid for the self-boot chain as well.
+- stage1 prints owner start refused reason=... or another dcp-iomfb failure: the cause is inside stage1 or in the DCP
+  state left by the resident m1n1; the printed step selects the next change.
+- MODESET but READY reason=display-surface: the present/latch step; the display: line before it names it.
+- no stage1 output: hand-over or USB; not a verdict on this hypothesis.
+Recovery: proxy reboot, std-l1prod.sh (23e826a5). No ESP, NVRAM or disk-image write by the launcher.
