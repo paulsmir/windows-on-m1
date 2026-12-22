@@ -108637,3 +108637,19 @@ BENCH ADDENDUM (EXP3216):
 - Guest: the EXP3215-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3088.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3216.sh sha256 71644425ec33fcd4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e387b12b1.
+
+EXP3216 HARDWARE ACTUAL 2026-12-22T21:58Z (FAST1, first run of the frame-switched mode; KIT-FAST90-d0165fd7e, package 30.0.3090.0 over STANDING 3088; evidence .local/experiments/EXP3216-k1/evidence/gate/):
+- Chain armed for 21:34:00Z, launch 21:41:02Z, settle ok after 129 s (N=2 M=2 cap 13), chain end 21:57:40Z rc=0. Suite 119/0. No GPU reset, no TDR, no bugcheck.
+- Setup state 1 in both processes, two kernels. All 12 output gates passed: PASS_SORTED for our nine variants that need exact output, PASS_FLOAT_OPSCALE for L4, m183 and m187.
+- Gate process 58.541 fps, timing process 58.093 fps, both VALID. One timing process of 177 s, reader window 0-130 s, AB_RESULT VALID for both kernels.
+- Method check: A copy minus A = -0.0013 +- 0.0014 ms (7aa43c6c) and +0.0000 +- 0.0004 (fc968f7a). Known answer m183 minus A = -0.3419 +- 0.0089, registered
+  -0.354 with tolerance 0.04: OK. Both slow controls visible (+0.4797 and +0.2308).
+- Kernel 7aa43c6c, variant minus A in ms of the whole job: L1 -0.0720 +- 0.0024; L2a -0.0439 +- 0.0020; L12 (both) -0.0839 +- 0.0029; L4 -0.1020 +- 0.0028; m183 -0.3419.
+- Kernel fc968f7a: m187 -0.1026 +- 0.0022; OCC832 +0.2132 +- 0.0054; OCC512 +0.7108 +- 0.0181.
+- Additivity (open since EXP3214): L1 and L2a sum to 0.1159, together they give 0.0839, which is 72 %. Not additive. The registered verdict of EXP3214 stays as it is.
+- Remark: on fc968f7a every variant except A, the A copy included, reads about 0.5 ms lower in the first 10 s, so A itself is off there. The estimate is a 10 %
+  trimmed mean over all blocks and the A copy is at zero, so the totals are not moved. Cause not examined.
+- Deviations: none in the run. The offline suite exception is in the BEFORE.
+- Limits: diagnostic package from the gpu/k4-cf line, times not compared with 3088; one process; no lever is promoted from this run.
+- End: rollback, guard ACCEPT, 30.0.3088.0 staged and binding at the next boot; C: free 24359 MB; no leftovers; no foreign heavy job on the host.
+- Verdict: confirmed, the mode measures variants in one unsplit process with errors far below 0.04 ms.
