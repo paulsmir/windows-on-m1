@@ -108332,3 +108332,49 @@ EXP3209 HARDWARE ACTUAL 2026-12-22T16:49Z (std bridge on STANDING 3086 after EXP
 - Verdict: confirmed, package, start latch and volume are undamaged after EXP3208; guest left up for EXP3210.
 
 EXP3208 NOTE 2026-12-22T17:00Z (owner observation, source: the architect's relay, received after the run; not my measurement): the architect had asked Pavel whether the desktop was visible and whether the keyboard and trackpad worked. The answer, as given: the desktop was there and everything seemed to be OK. No exact times. It is not a separate keyboard or trackpad test. This replaces the ACTUAL's statement that nobody had reported what the panel showed.
+
+EXP3210 HARDWARE BEFORE 2026-12-22T17:12:36Z:
+KIT-STD3088-c0429409d BEFORE (2026-12-22, architect order after EXP3205). Written for this run; it replaces BEFORE-P1R.txt inside the sealed kit, whose
+experiment history was changed by number substitution.
+CANDIDATE: 30.0.3088.0 = AGX-S88-c0429409d-signed (source c0429409d79d72cefa4ca7f9c00103330e14f298; SHA256SUMS
+8906355260986d3778337f6976b539ae768949527c13666fd37711134b845960, bad=0), staged over STANDING 30.0.3086.0 (BASE-3086-bench, source
+15d17d564a23ec587c6b5d5e9bb9d83188776e82) on the standing pair m1n1 23e826a5 + Mu 170a91b4. One boot, KEEP on pass.
+SINGLE VARIABLE: 3088 over 3086 = 7 files (+1553/-1), mesa build scripts + winsys + one test, no KMD source change: the per-process in-memory shader
+variant cache of 3087 (32 MiB LRU) plus one receipt per cache hit, measure-d3d12-cache-hit. Against 3087 the only driver difference is that receipt.
+ATOMIC CONTRACT: none -- one package swap.
+HYPOTHESIS: the cache changes no shader binary, image or GravityMark result, and every reference compile receipt missing in EXP3205 is explained by a
+cache hit on a shader with the same compiled result.
+WHY THIS HYPOTHESIS:
+1. EXP3205 (3087) passed suite, perf, DISPLAYED and POOL_EQUAL and stopped only on RCPT_LICM 179 of 180: hash 00b67a08ed9901f4 had no compile row in p1
+   and p2, and no other hash was missing or extra.
+2. Line 1 found offline that this shader and ca9c46b7944a504d have the same nir_blake3 and byte-identical machine code, the only such pair among the 180;
+   ca9c46b7944a504d compiled first in the p1 log.
+3. 3087 wrote no row on a hit, so the log could not show it; 3088 writes the source shader and two code hashes per hit.
+WINDOWS CONTRACT: the UMD creates shader objects on the runtime's request and may keep process-local compiled results; no DDI, capability or allocation
+changes. AGX/ASAHI CONTRACT: a variant is a function of the NIR hash, the shader key and the device key; Asahi's disk cache reuses it on exactly that key.
+TRANSLATION: agx_disk_cache_store / retrieve -> the in-process store. WHAT IS STILL UNKNOWN: whether the hit row appears as the host test predicts (no real
+row exists yet), what the store costs in a launch, and whether the compiles cause the 64-125 ms present gaps after a desktop switch.
+JUDGED (limits unchanged from KIT-STD3086): suite 119/0; PERF gate, DISPLAYED, RCPT_LICM role=cand with the new rule, OLAUNCH, ARW absent, FULL x2 VALID;
+launch rule p1 span <= 10572.0 ms and sum ratio <= 1.17; POOL_EQUAL; Portal 2 quota class only (8876017c or a new Wom1G3PrivateAcquireFailure = FAIL
+P2_CLAIM). All PASS -> KEEP: 3088 stays bound, read back + guard. STANDING.json only on the architect's word.
+RCPT RULE (architect 2026-12-22, rcpt_check.py hit_cover): a reference hash without a compile row passes only if it has a pso-eager row and cache-hit rows
+at stage 5, all with a nonzero other source, equal nonzero code hashes at the hit and at the compile, and the source compiled earlier in the same process with
+its reference row, equal to the missing hash's own reference row. Any hit row of any stage with two different code hashes fails. No extra hash. Limits: the
+reference rows hold the code size but no code hash; the pso-eager row holds only the low hash word. Selftest 22/22 on the real EXP3205 p1 and p2 logs, which
+still FAIL. BEFORE A PASS IS ACCEPTED the bench checks the field positions of a real cache-hit row against line 1's list.
+Reference: EXP3201 FULL 9287/9264, launch 8418.5, perf +3.18 %; EXP3205 perf +3.16 %, launch 7744.5 / 7208.5.
+RQ-1 checkpoint around the removal of the bound 3086 (service-key Wom1StopReceipt read) as in EXP3201 and EXP3205.
+AFTER THE CHAIN, only on KEEP, REPORT-ONLY (EXP3199 protocol): explorer.exe with the UMD log, 10 desktop switches about 2 s apart with QPC key times:
+hit rate = delta hits / delta lookups from the first measure-variant-cache row at or after switch 3 to the last (expected >= 90 %, evictions 0; no rows =
+reported, not a pass); compile reasons per switch; present gaps > 34 ms in the first second after each switch (EXP3199: 9-14 gaps, max 64-125 ms).
+FAILURE CRITERIA: any KIT_STOP, reset, TDR, bugcheck, device removal in GM or suite, image corruption, a failed gate above, failed read-back or restage.
+RECOVERY: the kit restages 3086 from BASE-3086-bench on FAIL / INCONCLUSIVE; an unreachable guest -> bench recovery to STANDING 3086 on the standing pair.
+SELFTEST: SELFTEST_PASS on the writable copy and in the sealed dir. HOST SUITE (line 1): c0429409d in rawar, 2832 tests, no failure outside the known list
+and the 7 cases the architect allowed (ledger commit 0b4490566).
+
+BENCH ADDENDUM (EXP3210):
+- Kit KIT-STD3088-c0429409d SHA256SUMS eca1c376dc5d1113aacc2e40063d70194ff01c12e5232649467c39f8d421101a (82 entries, bench re-verify bad 0, no .pyc). Candidate AGX-S88-c0429409d-signed/package, SHA256SUMS 8906355260986d3778337f6976b539ae768949527c13666fd37711134b845960. Run: CAND_DIR=<experiments>/AGX-S88-c0429409d-signed/package promo-boot.sh 3210 3209 EXP3209-std (chain3210 = chain3205 with the kit, package and numbers changed, no bridge).
+- Guest: the live EXP3209-std guest (standing bridge boot, STANDING 3086 bound). Pre-kit net gate: exactly eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3086.0] at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Since STD_DONE this guest has only run the read-only test scripts of EXP3209 and idled while the m1n1 session built kit 4 on the Mac; that build ends before the arm.
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; per-arm host table (armhost.py). Wi-Fi state is reported, not judged.
+- Launcher launch-kbd3210.sh sha256 b1d20d6e4e38b8ca (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1230e000c.
