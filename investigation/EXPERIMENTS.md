@@ -108588,3 +108588,11 @@ EXP3214 HARDWARE ACTUAL 2026-12-22T20:50Z (K5, KIT-K5r2-6da521d94, package 30.0.
 - End: rollback, guard ACCEPT, 30.0.3088.0 staged and binding at the next boot; C: free 25748 MB; no leftovers.
 - Verdict: inconclusive on additivity, confirmed on Q2. The three words together save time on this kernel; whether the whole frame gains is the question of the
   3089 pair. Not shown here: any effect on the unsplit frame or the score.
+
+EXP3215 HARDWARE BEFORE 2026-12-22T20:54:03Z:
+std bridge boot on STANDING 3088 after the K5 rollback of EXP3214: binds the restaged standing package so that the bench stands on its normal guest.
+- WHY: after the EXP3214 rollback 30.0.3088.0 is staged and binds only at the next boot. WHY THIS HYPOTHESIS: the rollback guard accepted the staged package and every earlier rollback of this kind bound at the next boot.
+- VARIABLE CHANGED: the host tools. First boot run from the durable folder .local/bench-tools/v2 (79 files, checked by check-tools.sh) with the launcher that counts only a python process as a running launcher. Guest, package and pair are the standing ones.
+- Launch: ordered end of EXP3214, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3215 EXP3215-std.
+- Expected: CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3088.0, C: clean, no event 1001. Failure: no SSH, a device problem code, a missing tool. Recovery: bench rules, standing pair. Evidence .local/experiments/EXP3215-std/.
+- Launcher launch-kbd3215.sh sha256 d5606939986700e3 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 141f41650.
