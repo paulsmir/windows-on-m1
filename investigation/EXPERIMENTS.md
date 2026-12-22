@@ -108404,3 +108404,68 @@ EXP3210 NOTE 2026-12-22T18:42Z (correction to the switch-leg NOTE above, found b
 - The rows I counted as explorer presents (measure-present-resource) are written when the driver creates a presentation surface (after pfnAllocateCb), not when a frame is presented. So the gaps over 34 ms, in this leg and in EXP3199, are pauses between surface creations. They are not frame times and do not show a pause on the panel. Read present in the NOTE above as surface creation; the cache numbers are not affected.
 - Line 1 reading of the same logs (VDSWITCH-GAPS-2026-12-22.md): explorer creates and destroys a whole D3D device for every picture, 60 devices in this leg and 180 in EXP3199; DestroyDevice takes about 22 ms per call and is the largest driver item. Whether that is CPU work or waiting, and whether the user sees it, is unknown.
 - Still valid: the compiles are gone. Open: whether DWM drops frames during a switch. That needs an ETW leg (DxgKrnl present and flip events, thread waits); not run.
+
+EXP3211 HARDWARE BEFORE 2026-12-22T18:43Z (M3 standalone replay, fourth image; architect GO 2026-12-22 for one run; draft body 17b2f9f4 below, quotation marks removed):
+M3REPLAY-4 BEFORE (released by the Architect 2026-12-22; fork 6 runs it after EXP3210 and its switch leg, before K5; ID from fork 6)
+
+Hypothesis: AppleAgx fails to start in the standalone boot because m1n1 prints one line per mapping command to the UART
+and to the framebuffer console while the guest waits; that uses up the driver's 3000 ms limit for the firmware start.
+Change vs kit 3 (EXP3208): one commit, m1n1 4135e63e on 02b15be0, only with STANDALONE_PROFILE. It has two parts:
+a. The variable under test: the UART and framebuffer consoles are off while the guest runs, and come back if hv_start()
+   returns. USB logging and the per-mapping line stay.
+b. A 100 ms limit per device on the console flush (CPU_ON, panic reboot). Before, a Mac unplugged with the port open
+   stopped the boot there forever. While a Mac reads the log the flush finishes before the limit, so b should not act in
+   this run. Keep the USB cable connected throughout.
+
+WHY THIS HYPOTHESIS:
+1. The 207 mappings (414 printed lines) took 4674 ms in EXP3206 and 5936 ms in EXP3208. Both starts then ended with
+   Wom1RtkitBootResult=3 (timeout) and no firmware message received. In EXP3200 and EXP3150 they took 14 and 28 ms,
+   and the GPU started.
+2. The assisted logs contain the same lines, sent over the same USB path. The assisted host sets the usage of every
+   other console to 0 before it enters the guest; the standalone launch did not.
+3. EXP3208 had a healthy v960 (24042, 15233 and 7022 in the first three windows) and the GPU start still timed out, so the lost
+   interrupt that kit 3 fixes is not the cause.
+
+Hand-over point: the assisted host switches the consoles off at the top of HV.start(), before its last maps and before
+hv_start(). Standalone does it after the last check that can refuse the boot, directly before hv_start(). No guest code
+runs between the two points, so a refusal before the hand-over is still readable on the panel.
+
+Kit: /Volumes/pwdev/public_windows/.local/experiments/M3REPLAY-kit4
+  SHA256SUMS 957fcca35449cf09968a06226db363c1fc0e0de0866fbade9260f66dba673af7
+  boot.bin   6a0b96acc2af0376cf4628816ac77e823a96d17242c23075854319d6a901392f (14031296 B, flags 0xc3f1, Mu 170a91b4)
+Launcher:  replay-m3d.sh    c6da670e8d0afdb36fd40a8ff06474931f08572b0953c9b147bba5faef78f764
+Preflight: preflight-m3d.sh 20ba6177bb84a482ce3e099ab882bffd1d3c6f4a54a7c8e03ac052af4e0505cb
+Default l1prod build at 4135e63e = 23e826a5 (unchanged).
+
+Launch: freshly rebooted proxy (one chainload only), neutral cwd, preflight then replay-m3d.sh <evidence dir>. RAM only.
+
+Readings:
+0. Validity: the console log has Standalone: UART and panel consoles off, USB only once, before the first guest line,
+   and still has the 414 lines HV: retained op=3 and op=5 of the start. If not, the run says nothing.
+1. Mapping time: Wom1Context0MapTime - Wom1FirmwareIoTime. Target 14 to 28 ms (EXP3209: 17.4 ms).
+2. GPU start: Wom1RtkitBootResult (healthy 0), Wom1RtkitReceivedCount (healthy 6), Wom1StartStatus, APPL0002 state.
+3. Panel: A408 APPLIED swap_id= with a number above 8 (standing boots reach 10 after GPUVA ARM_CONSUMED); one look at
+   the panel by a person.
+4. Time to desktop, as a difference on the guest clock (it ran about 100 s behind until time sync in EXP3208):
+   LastBootUpTime to the start of explorer.exe, 20.5 s in EXP3208 and 8 to 9 s in the standing boot EXP3209 (7.6 s was wrong, see the EXP3209 NOTE). On the Mac clock: hand-over to first SSH answer,
+   2 min 12 s in EXP3208. Compare with kit 3, not with EXP3206.
+5. v960, v887 and v865 per window and every IRQLINE line. Healthy quiet v960 row (EXP3208): aic=590 en=1 masked=0
+   aicmask=0 pending=0, taken = eoi.
+6. Storage, readqd.ps1, two runs. Kit 3: depth 1 9853 / 9609 IOPS, depth 32 96003 / 95986. Standing (EXP3209): 10233 / 9873
+   and 99777 / 100038. If the 3 to 4 % gap closes here, it came from the consoles or the missing GPU, not from the lock.
+
+Outcomes:
+- Mapping under 100 ms and BootResult 0: confirmed. Swap after 8 and the panel are then the next readings.
+- Mapping under 100 ms but BootResult is not 0: the consoles explain the slow mapping, not the failed start. Next is the
+  firmware start itself (v887, first mailbox message).
+- Mapping still over 1000 ms: hypothesis rejected. The time is then in the mapping code or in the USB path.
+- Anything between 100 and 1000 ms: the consoles are only part of the time; report the value, no verdict on the cause.
+Recovery: proxy reboot, std-l1prod.sh (23e826a5). No ESP, NVRAM or disk-image write by the launcher.
+
+BENCH ADDENDUM (kit 4 run):
+- Bench facts: SHA256SUMS 957fcca3 and shasum -c all OK, boot.bin 6a0b96ac, launcher c6da670e, preflight 20ba6177, body 17b2f9f4 (quotation marks removed); no WOM1_* variable. RAM only. USB cable stays connected for the whole run.
+- Difference from EXP3208 besides the consoles: the bound GPU driver is 30.0.3088.0 (EXP3208 ran on 30.0.3086.0). Accepted because the kernel driver code is the same (next line) and the GPU start fails or succeeds in the kernel driver before any user-mode code runs.
+- KMD comparison 3086 against 3088 (bench, byte compare of both .sys files, 713472 bytes each): the only differences are the version number 0xC0E / 0xC10 in five places of .text and in .rsrc, the link timestamp, the PDB id and the signature. The kernel driver code is the same.
+- Desktop time: desktime.ps1 reads uptime, LastBootUpTime and the explorer start in one call with the Mac time next to it.
+- If the GPU starts: short check only (architect): desktop, one small D3D12 smoke, no resets, one GravityMark PERF run if the script allows it without changes; no FULL. If it fails: receipts first.
+- End: ordered restart, std bridge, latch check.
