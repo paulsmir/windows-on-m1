@@ -108692,3 +108692,19 @@ BENCH ADDENDUM (EXP3217):
 - Guest: the EXP3216-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3217.sh sha256 96da79cbaed22579 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d011aac0f.
+
+EXP3217 ACTUAL 2026-12-22T22:45Z: NO DATA on any of the three kernels. Verdict INCONCLUSIVE for every question of the BEFORE; the FOLD question is untested.
+- Chain 22:12:26Z to 22:32:16Z rc=0. Suite 119/0. Resets 0, TDR 0, bugcheck 0. Rollback guard ACCEPT, 30.0.3088.0 staged, binds at the next boot. Kit e9d3a7e8, chain df4159e1.
+- Gate process g1 (trav, 7aa43c6c and fc968f7a) and g2 (image, bdb1944a) wrote no gate file; the timing process was not started (AB_TIMING_SKIPPED no kernel left).
+- CAUSE, from the driver receipts: the driver takes a version 2 file only if its push_count equals the push_count of our own compile on the guest
+  (agx_win32_replace_compatible, result 5 = BAD_ABI). Values file / guest: 7aa43c6c-SSV 134 / 146, 7aa43c6c-MIX 134 / 146, fc968f7a-SSV 264 / 274, fc968f7a-MIX 262 / 274,
+  bdb1944a Acopy, PAD, SKIP and WRONG 372 / 370, bdb1944a FOLD and FOLDSKIP 302 / 370. The driver stops at the first refused variant of a kernel (SSV at index 4, for bdb1944a
+  Acopy at index 1), and no later variant of that kernel got a receipt. No launch of any kernel was gated.
+- SPEC and MIX: in the lists, not replaced, but never compiled or run: they come after the refused SSV. SPEC and MIX were listed before the robustness probe that
+  SPECULATE-GUARDED-LOADS.md requires; error of the GPU line. The correction arrived when 3088 was already removed (22:13:42Z), so the run was left alone.
+- SECOND, independent: both gate processes had one memory floor refusal and one low-memory wait each (free memory at start 3716 and 3861 MB; EXP3216 had 3926 MB and none). By the
+  kit rule both were INVALID, so the kernels would have been dropped even with correct files.
+- NOT CAUGHT OFFLINE: the kit checked hashes, entry counts and the list parser, not push_count. The next kit compares push_count of every file with the guest receipts before it is sealed.
+- CORRECTIONS to the BEFORE: ORD is not new on hardware (EXP3083). Limits for the variants on L12 were registered by line 1 (AB-SECOND-RUN-SPEC-2026-12-22.md, copy 0a8e8ff2 saved before
+  the first GravityMark start), so the sentence that none were registered is wrong. Neither matters for this run, which has no numbers.
+- Bench: the progress monitor delivered nothing (its filter buffered), so the guest stood idle from 22:32Z to 22:43Z.
