@@ -38,6 +38,7 @@ extern "C" {
 #include "agx_d3d12_windows.h"
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
 #include "agx_win32_shader_replace.h" /* position mode: agx_win32_replace_pos_take */
+#include "agx_win32_shader_ab.h" /* in-run variant switch: agx_ab_variant */
 #endif
 #include "agx_d3d12_tile_mapping.h"
 #include "agx_d3d12_heap_backing.h"
@@ -1587,6 +1588,9 @@ struct AgxD3d12PipelineState {
     UINT pos_plus1, pos_period;
     agx_win32_replace_pos_state pos_state;
     volatile LONG pos_shadow;
+    /* in-run variant switch (APPLE_AGX_D3D12_AB_LIST): ab_count variants, ab[v - 1] = the pipeline of variant v >= 1 */
+    AGX_D3D12_COMPUTE *ab;
+    UINT ab_count;
 #endif
     UINT cs[1]; /* the CS program, then the VS, the PS, the GS (C27), the HS and the DS (C37) */
 };
@@ -5445,6 +5449,37 @@ static VOID APIENTRY SetGraphicsRootUnorderedAccessView(D3D12DDI_HCOMMANDLIST ha
     if (AgxD3d12CommandList *list = ListOf(handle)) SetRootBufferView(list, index, va, D3D12DDI_ROOT_PARAMETER_TYPE_UAV, true);
 }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+/* in-run variant switch: every variant compiled now, or none (the kernel then runs the driver's compile in every
+ * frame and the receipt names the variant that failed) */
+static void AbDestroy(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso) {
+    for (UINT v = 1; pso->ab && v < AGX_AB_VARIANTS; ++v)
+        if (pso->ab[v - 1u].State) AgxD3d12OwnerDestroyCompute(owner, &pso->ab[v - 1u]);
+    if (pso->ab) HeapFree(GetProcessHeap(), 0, pso->ab);
+    pso->ab = nullptr;
+    pso->ab_count = 0;
+}
+static void AbCompile(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso) {
+    const UINT count = AgxD3d12OwnerAbVariants(pso->cs_tag);
+    if (count < 2u || count > AGX_AB_VARIANTS || pso->ab) return;
+    pso->ab = static_cast<AGX_D3D12_COMPUTE *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (AGX_AB_VARIANTS - 1u) * sizeof(AGX_D3D12_COMPUTE)));
+    if (!pso->ab) return;
+    for (UINT v = 1; v < count; ++v) {
+        AgxD3d12OwnerAbForce(v);
+        const HRESULT hr = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->ab[v - 1u]);
+        const bool taken = SUCCEEDED(hr) && AgxD3d12OwnerAbTaken();
+        AgxD3d12OwnerAbForce(0u);
+        AgxD3d12OwnerAbReceipt(pso->cs_tag, v, taken ? 1u : 2u);
+        if (!taken) {
+            AbDestroy(owner, pso);
+            return;
+        }
+    }
+    pso->ab_count = count;
+}
+/* application frames so far: dispatches of the once-per-frame kernel (Present calls are fewer than frames) */
+static volatile LONG g_ab_frame;
+#endif
 static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
     (void)root; /* unused by the prepared-NIR owner */
     AcquireSRWLockExclusive(&pso->compile_lock);
@@ -5503,6 +5538,7 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
             pso->pos_period = pos_period;
         }
     }
+    if (pso->compiled == S_OK) AbCompile(owner, pso);
 #endif
 #endif
     const HRESULT result = pso->compiled;
@@ -5672,6 +5708,7 @@ static VOID APIENTRY DestroyPipelineState(D3D12DDI_HDEVICE handle, D3D12DDI_HPIP
         AgxD3d12OwnerDestroyGraphics(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->graphics);
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
         if (pso->shadow.State) AgxD3d12OwnerDestroyCompute(static_cast<AGX_D3D12_OWNER *>(device->owner), &pso->shadow);
+        AbDestroy(static_cast<AGX_D3D12_OWNER *>(device->owner), pso);
 #endif
     }
     if (pso && pso->minmax) {
@@ -6961,7 +6998,14 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
      * split so its copies land in the previous job */
     AgxD3d12PipelineState *gate_pso = const_cast<AgxD3d12PipelineState *>(dispatch.pso);
     const UINT dump_tag = AgxD3d12OwnerLaunchDumpTag();
-    const bool dumped = gate_pso && !variant && dump_tag && gate_pso->cs_tag == dump_tag;
+    /* in-run variant switch: the frame number, and the gate pass (its verdict tool needs the launch dump) */
+    const UINT ab_frame_tag = AgxD3d12OwnerAbFrameTag();
+    if (ab_frame_tag && gate_pso && gate_pso->cs_tag == ab_frame_tag)
+        AgxD3d12OwnerAbFrameBegin(static_cast<ULONG>(InterlockedIncrement(&g_ab_frame)));
+    const bool ab = ab_frame_tag && gate_pso && !variant && gate_pso->ab_count;
+    UINT ab_step = 0u, ab_word = 0u;
+    const UINT ab_first = ab ? AgxD3d12OwnerAbGate(&ab_step, NULL, 0u) : 0u;
+    const bool dumped = gate_pso && !variant && ((dump_tag && gate_pso->cs_tag == dump_tag) || ab_first);
     const UINT launch_seq = gate_pso && !variant && (dumped || gate_pso->gate_nth)
                                 ? static_cast<UINT>(InterlockedIncrement(&gate_pso->gate_seen)) : 0u;
     const bool gated = launch_seq && gate_pso->gate_nth && launch_seq == gate_pso->gate_nth;
@@ -6987,6 +7031,27 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
                                 launch_seq, dispatch.groups[0], dispatch.groups[1], dispatch.groups[2], bind.uavs,
                                 bind.cbvs);
     AgxD3d12OwnerK48GatePoll(owner);
+    const UINT ab_gate = ab_first ? agx_ab_gate_variant(launch_seq, ab_first, ab_step, gate_pso->ab_count) : 0u;
+    if (ab_gate) {
+        const BOOL next = AgxD3d12OwnerK48GateNext(owner, gate_pso->cs_tag, ab_gate);
+        AgxD3d12OwnerAbReceipt(gate_pso->cs_tag, ab_gate, next ? 3u : 4u);
+        if (next) {
+            char ab_dir[MAX_PATH] = {};
+            AgxD3d12OwnerAbGate(NULL, ab_dir, sizeof(ab_dir));
+            const HRESULT ab_hr = AgxD3d12OwnerK48Gate(owner, pipeline, &gate_pso->ab[ab_gate - 1u], bind.uavs, bind.cbvs,
+                                                       bind.srvs, bind.samplers, dispatch.groups[0], dispatch.groups[1],
+                                                       dispatch.groups[2], indirect.Buffer ? &indirect : nullptr, ab_dir,
+                                                       gate_pso->cs_tag, launch_seq);
+            if (heap) HeapFree(GetProcessHeap(), 0, heap);
+            return ab_hr;
+        }
+    }
+    if (ab && !ab_first) { /* timing: one variant for every launch of this kernel in the frame */
+        const ULONG frame = static_cast<ULONG>(g_ab_frame);
+        const UINT v = agx_ab_variant(gate_pso->ab_count, frame);
+        if (v) pipeline = &gate_pso->ab[v - 1u];
+        ab_word = agx_ab_word(0u, v + 1u, frame);
+    }
     if (gated) {
         char gate_dir[MAX_PATH] = {};
         AgxD3d12OwnerShaderReplaceGate(gate_pso->cs_tag, gate_dir, sizeof(gate_dir));
@@ -7014,12 +7079,19 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     /* E4 join: the Dispatch event only for the dispatch that runs below (the gate path above returned without one) */
     /* T8: the Dispatch event, after the split before it (its job starts here) */
     UINT64 etw_sequence = 0;
-    if (dispatch.pso) {
+    bool etw_dispatch = dispatch.pso != nullptr;
+    UINT etw_split = SplitAllDispatches() ? 1u : split ? 2u : 0u;
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    /* an unsplit comparison run writes events only for the tested kernels: 173 events per frame would disturb it */
+    if (ab_frame_tag && !etw_split && !ab_word) etw_dispatch = false;
+    etw_split |= ab_word;
+#endif
+    if (etw_dispatch) {
         const UINT direct[3] = {indirect.Buffer ? 0u : dispatch.groups[0], indirect.Buffer ? 0u : dispatch.groups[1],
                                 indirect.Buffer ? 0u : dispatch.groups[2]};
         etw_sequence = AdmissionUmdEtwDispatch(dispatch.pso->cs_tag, direct, pipeline->Block, indirect.Buffer ? 1u : 0u,
                                 indirect.Buffer ? indirect.Offset : 0ull,
-                                SplitAllDispatches() ? 1u : split ? 2u : 0u);
+                                etw_split);
     }
     const HRESULT hr = AgxD3d12OwnerDispatch(owner, pipeline, bind.uavs, bind.cbvs, bind.srvs, bind.samplers,
                                              dispatch.groups[0], dispatch.groups[1], dispatch.groups[2],

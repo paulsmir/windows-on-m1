@@ -35,6 +35,10 @@ FEATURES = {
     "arw-measure": ("Wom1ArrivalWakeLive".encode("utf-16-le"), "Wom1ArrivalWake".encode("utf-16-le")),
     # position-selective replace (traversal cut series; agx_win32_shader_replace.h, same define)
     "replace-pos": (b"APPLE_AGX_D3D12_SHADER_REPLACE_POS", b"measure-d3d12-replace-pos"),
+    # in-run variant switch (agx_win32_shader_ab.h, the same define)
+    "shader-ab": (b"APPLE_AGX_D3D12_AB_LIST", b"APPLE_AGX_D3D12_AB_FRAME", b"APPLE_AGX_D3D12_AB_GATE",
+                  b"APPLE_AGX_D3D12_AB_STATS", b"measure-d3d12-ab-stats",
+                  b"measure-d3d12-ab-setup", b"measure-d3d12-ab-variant"),
 }
 SUFFIXES = {".dll", ".sys", ".exe"}
 

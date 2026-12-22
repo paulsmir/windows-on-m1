@@ -210,6 +210,24 @@ static int run_trav(const char *dir, const char *mode) {
     printf("AFTER_OBS live %d\n", g_live);
     return 0;
   }
+  if (!strcmp(mode, "travnext")) { /* the in-run gate pass: two variants, then one whose synchronised read fails */
+    const BOOL a = AgxD3d12OwnerK48GateNext(&owner, 0x7aa43c6cu, 1u);
+    AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 12, 1, 1, nullptr, dir, 0x7aa43c6cu, 600u);
+    const BOOL b = AgxD3d12OwnerK48GateNext(&owner, 0x7aa43c6cu, 2u);
+    AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 12, 1, 1, nullptr, dir, 0x7aa43c6cu, 605u);
+    AgxD3d12OwnerK48GateNext(&owner, 0x7aa43c6cu, 3u);
+    g_fail_read = true;
+    AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 12, 1, 1, nullptr, dir, 0x7aa43c6cu, 610u);
+    const BOOL held = AgxD3d12OwnerK48GateNext(&owner, 0x7aa43c6cu, 4u);
+    g_fail_read = false;
+    g_busy = false;
+    AgxD3d12OwnerK48GatePoll(&owner);
+    const BOOL after = AgxD3d12OwnerK48GateNext(&owner, 0x7aa43c6cu, 4u);
+    printf("NEXT %d %d held %d after %d\n", a, b, held, after);
+    k48_gate_destroy(&owner);
+    printf("LIVE %d\n", g_live);
+    return 0;
+  }
   AgxD3d12OwnerLaunchDump(&owner, 0x7aa43c6cu, 0x1234u, 600u, 12, 1, 1, uavs, cbvs);
   const HRESULT hr = AgxD3d12OwnerK48Gate(&owner, &ours, &shadow, uavs, cbvs, srvs, samplers, 12, 1, 1, nullptr, dir,
                                           0x7aa43c6cu, 600u);

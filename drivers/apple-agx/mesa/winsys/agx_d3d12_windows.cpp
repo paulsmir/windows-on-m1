@@ -521,6 +521,7 @@ static void shader_stats_message(void *data, unsigned *id, enum util_debug_type 
  * was taken {loaded, bytes, hash hi, hash lo}, measure-d3d12-shader-replace
  * names each swap {hash hi, hash lo, result, code bytes, fnv, push count}. */
 #include "agx_win32_shader_replace.h"
+#include "agx_win32_shader_ab.h"
 static void k48_gate_destroy(AGX_D3D12_OWNER *owner); /* agx_d3d12_k48_gate.h */
 static void trav_observe_destroy(AGX_D3D12_OWNER *owner); /* agx_d3d12_trav_observe.h */
 static INIT_ONCE g_shader_replace_once = INIT_ONCE_STATIC_INIT;
@@ -601,10 +602,152 @@ static BOOL CALLBACK shader_replace_load(PINIT_ONCE, PVOID, PVOID *) {
   AdmissionUmdDiagnostic("measure-d3d12-shader-replace-setup", g_shader_replace_data ? S_OK : E_INVALIDARG, v, 4);
   return TRUE;
 }
+/* In-run variant switch (agx_win32_shader_ab.h). Everything is read once; any refusal leaves the switch off for the
+ * whole process, never a part of the list. */
+struct AbBlob { uint8_t *Data; size_t Size; };
+static INIT_ONCE g_ab_once = INIT_ONCE_STATIC_INIT;
+static struct agx_ab_list *g_ab_list; /* NULL = off */
+static AbBlob g_ab_blob[AGX_AB_KERNELS][AGX_AB_VARIANTS];
+static unsigned g_ab_frame_tag, g_ab_gate_first, g_ab_gate_step;
+static char g_ab_gate_dir[MAX_PATH];
+static thread_local unsigned t_ab_variant, t_ab_result;
+static bool g_ab_stats;
+static volatile LONG g_ab_stats_off, g_ab_stats_receipts;
+static uint8_t *ab_read(const char *path, size_t limit, size_t *size) {
+  HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (file == INVALID_HANDLE_VALUE) return NULL;
+  LARGE_INTEGER bytes = {};
+  uint8_t *data = NULL;
+  DWORD got = 0;
+  if (GetFileSizeEx(file, &bytes) && bytes.QuadPart > 0 && bytes.QuadPart <= static_cast<LONGLONG>(limit))
+    data = static_cast<uint8_t *>(malloc(static_cast<size_t>(bytes.QuadPart)));
+  if (data && (!ReadFile(file, data, static_cast<DWORD>(bytes.QuadPart), &got, NULL) ||
+               static_cast<LONGLONG>(got) != bytes.QuadPart)) {
+    free(data);
+    data = NULL;
+  }
+  CloseHandle(file);
+  *size = got;
+  return data;
+}
+/* measure-d3d12-ab-setup {state, kernels, frame tag, gate first, gate step, detail}: state 1 on, 2 no frame tag,
+ * 3 list unreadable, 4 list refused, 5 blob unreadable or malformed (detail kernel << 8 | variant),
+ * 6 combined with APPLE_AGX_D3D12_SHADER_REPLACE, 7 malformed gate word */
+static BOOL CALLBACK ab_load(PINIT_ONCE, PVOID, PVOID *) {
+  char path[MAX_PATH], word[MAX_PATH + 32];
+  const DWORD length = GetEnvironmentVariableA("APPLE_AGX_D3D12_AB_LIST", path, sizeof(path));
+  if (!length || length >= sizeof(path)) return TRUE;
+  InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
+  UINT state = 1u, detail = 0u;
+  struct agx_ab_list *list = static_cast<struct agx_ab_list *>(calloc(1, sizeof(*list)));
+  size_t size = 0;
+  uint8_t *text = ab_read(path, 65536u, &size);
+  DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_AB_FRAME", word, sizeof(word));
+  if (n && n < sizeof(word)) g_ab_frame_tag = static_cast<unsigned>(strtoul(word, NULL, 16));
+  n = GetEnvironmentVariableA("APPLE_AGX_D3D12_AB_GATE", word, sizeof(word));
+  if (n) {
+    char *rest = NULL;
+    const unsigned long first = n < sizeof(word) ? strtoul(word, &rest, 10) : 0ul;
+    const unsigned long step = first && rest && *rest == ':' ? strtoul(rest + 1, &rest, 10) : 0ul;
+    if (step && *rest == ':' && rest[1]) {
+      g_ab_gate_first = static_cast<unsigned>(first);
+      g_ab_gate_step = static_cast<unsigned>(step);
+      strncpy_s(g_ab_gate_dir, sizeof(g_ab_gate_dir), rest + 1, _TRUNCATE);
+    } else {
+      state = 7u;
+    }
+  }
+  n = GetEnvironmentVariableA("APPLE_AGX_D3D12_AB_STATS", word, sizeof(word));
+  g_ab_stats = n == 1u && word[0] == '1';
+  /* the gate profile is parsed by shader_replace_load only behind its own switch */
+  n = GetEnvironmentVariableA("APPLE_AGX_D3D12_GATE_PROFILE", word, sizeof(word));
+  if (n && n < sizeof(word) && !strcmp(word, "trav")) g_shader_replace_profile = AGX_GATE_PROFILE_TRAV;
+  if (n && n < sizeof(word) && !strcmp(word, "k49")) g_shader_replace_profile = AGX_GATE_PROFILE_K49;
+  if (state != 1u) {
+  } else if (g_shader_replace_data) state = 6u;
+  else if (!g_ab_frame_tag) state = 2u;
+  else if (!list || !text) state = 3u;
+  else if (!agx_ab_parse(reinterpret_cast<const char *>(text), size, list)) state = 4u;
+  for (unsigned k = 0; state == 1u && k < list->kernels; ++k)
+    for (unsigned v = 1; state == 1u && v < list->k[k].count; ++v) {
+      AbBlob &b = g_ab_blob[k][v];
+      struct agx_win32_replace_blob parsed;
+      b.Data = ab_read(list->k[k].path[v], AGX_WIN32_REPLACE_HEADER2 + AGX_WIN32_REPLACE_MAX_CODE, &b.Size);
+      if (!b.Data || agx_win32_replace_parse(b.Data, b.Size, &parsed) != AGX_WIN32_REPLACE_OK) {
+        state = 5u;
+        detail = k << 8 | v;
+      }
+    }
+  const UINT v[6] = {state, list ? list->kernels : 0u, g_ab_frame_tag, g_ab_gate_first, g_ab_gate_step, detail};
+  AdmissionUmdDiagnostic("measure-d3d12-ab-setup", state == 1u ? S_OK : E_INVALIDARG, v, 6);
+  free(text);
+  if (state == 1u) g_ab_list = list;
+  else free(list);
+  return TRUE;
+}
+static int ab_kernel(unsigned tag) {
+  InitOnceExecuteOnce(&g_ab_once, ab_load, NULL, NULL);
+  for (unsigned k = 0; g_ab_list && k < g_ab_list->kernels; ++k)
+    if (static_cast<unsigned>(g_ab_list->k[k].hash) == tag) return static_cast<int>(k);
+  return -1;
+}
+extern "C" unsigned AgxD3d12OwnerAbVariants(unsigned tag) {
+  const int k = ab_kernel(tag);
+  return k < 0 ? 0u : g_ab_list->k[k].count;
+}
+extern "C" void AgxD3d12OwnerAbFrameBegin(unsigned long frame) {
+  if (g_ab_list && g_ab_stats) InterlockedExchange(&g_ab_stats_off, agx_ab_variant(4u, frame) >= 2u);
+}
+/* decided at Begin, kept for the End of the same index. measure-d3d12-ab-stats {index, off}: the first 16 decisions */
+static bool ab_stats_off(unsigned index, bool begin) {
+  static volatile LONG64 kept;
+  if (!g_ab_list || !g_ab_stats || index >= 63u) return false;
+  const LONG64 bit = 1ll << index;
+  if (begin) {
+    const bool off = g_ab_stats_off != 0;
+    if (off) InterlockedOr64(&kept, bit);
+    else InterlockedAnd64(&kept, ~bit);
+    const UINT v[2] = {index, off ? 1u : 0u};
+    if (InterlockedIncrement(&g_ab_stats_receipts) <= 16) AdmissionUmdDiagnostic("measure-d3d12-ab-stats", S_OK, v, 2);
+  }
+  return (kept & bit) != 0;
+}
+extern "C" void AgxD3d12OwnerAbForce(unsigned variant) {
+  t_ab_variant = variant;
+  if (variant) t_ab_result = 0u;
+}
+extern "C" unsigned AgxD3d12OwnerAbTaken(void) { return t_ab_result == AGX_WIN32_REPLACE_OK; }
+extern "C" unsigned AgxD3d12OwnerAbFrameTag(void) {
+  InitOnceExecuteOnce(&g_ab_once, ab_load, NULL, NULL);
+  return g_ab_list ? g_ab_frame_tag : 0u;
+}
+extern "C" unsigned AgxD3d12OwnerAbGate(unsigned *step, char *dir, unsigned dir_bytes) {
+  InitOnceExecuteOnce(&g_ab_once, ab_load, NULL, NULL);
+  if (!g_ab_list || !g_ab_gate_first) return 0u;
+  if (step) *step = g_ab_gate_step;
+  if (dir && dir_bytes) strncpy_s(dir, dir_bytes, g_ab_gate_dir, _TRUNCATE);
+  return g_ab_gate_first;
+}
+/* measure-d3d12-ab-variant {tag, variant, state, registers, code bytes, fnv}: state 1 = compiled and taken, 2 = refused
+ * (the kernel then keeps the driver's compile in every frame), 3 = gated at this launch, 4 = gate skipped */
+extern "C" void AgxD3d12OwnerAbReceipt(unsigned tag, unsigned variant, unsigned state) {
+  const int k = ab_kernel(tag);
+  struct agx_win32_replace_blob b = {};
+  if (k >= 0 && variant && variant < AGX_AB_VARIANTS && g_ab_blob[k][variant].Data)
+    agx_win32_replace_parse(g_ab_blob[k][variant].Data, g_ab_blob[k][variant].Size, &b);
+  const UINT v[6] = {tag, variant, state, b.nr_gprs, b.code_size, b.code ? agx_win32_replace_fnv(b.code, b.code_size) : 0u};
+  AdmissionUmdDiagnostic("measure-d3d12-ab-variant", state == 1u || state == 3u ? S_OK : E_FAIL, v, 6);
+}
 extern "C" const uint8_t *agx_win32_shader_replace_lookup(mesa_shader_stage stage, size_t *size) {
   if (stage != MESA_SHADER_COMPUTE || !size) return NULL;
   InitOnceExecuteOnce(&g_shader_replace_once, shader_replace_load, NULL, NULL);
   const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
+  if (t_ab_variant) { /* a forced variant compile takes its blob or nothing */
+    const int k = tag ? ab_kernel(static_cast<unsigned>(tag->Hash)) : -1;
+    if (k < 0 || tag->Hash != g_ab_list->k[k].hash || t_ab_variant >= g_ab_list->k[k].count) return NULL;
+    *size = g_ab_blob[k][t_ab_variant].Size;
+    return g_ab_blob[k][t_ab_variant].Data;
+  }
   if (!g_shader_replace_data || !tag || tag->Hash != g_shader_replace_hash) return NULL;
   /* gate and position modes: only the shadow compile takes the blob */
   if ((g_shader_replace_gate || g_replace_pos) && !t_shader_replace_force) return NULL;
@@ -640,6 +783,7 @@ extern "C" unsigned AgxD3d12OwnerShaderReplacePos(unsigned tag, unsigned *period
   return g_replace_pos;
 }
 extern "C" void agx_win32_shader_replace_receipt(uint32_t result, uint32_t code_size, uint32_t fnv, uint32_t push_count) {
+  t_ab_result = result;
   const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
   const UINT v[6] = {tag ? static_cast<UINT>(tag->Hash >> 32) : 0u, tag ? static_cast<UINT>(tag->Hash) : 0u, result,
                      code_size, fnv, push_count};
@@ -3729,9 +3873,13 @@ extern "C" HRESULT AgxD3d12OwnerQuery(AGX_D3D12_OWNER *owner, AGX_D3D12_QUERY_HE
                                          &heap->Query[index * heap->Slots], kQueryStatistics);
     }
 #endif
+    bool no_ps = owner_stats_no_ps();
+#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+    if (ab_stats_off(index, begin != 0)) no_ps = true;
+#endif
     for (unsigned s = 0; s < kQueryStatistics; ++s) {
       struct pipe_query *q = heap_query(pipe, heap, index, s, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE, s);
-      if (q && s == kQueryStatisticPsInvocations && owner_stats_no_ps()) {
+      if (q && s == kQueryStatisticPsInvocations && no_ps) {
         /* STATS-NOPS: zeroed and inactive before any draw; End skips it */
         if (begin) {
           if (!pipe->begin_query(pipe, q) || !pipe->end_query(pipe, q)) return E_FAIL;

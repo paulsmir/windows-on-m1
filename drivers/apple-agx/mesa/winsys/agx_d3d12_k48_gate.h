@@ -72,7 +72,10 @@ struct AgxK48Gate {
   UINT MapUs; /* the synchronised read that waits for the gate's batch (EXP3022: phase timing) */
   struct AgxK48GateRegion R[AGX_K48_GATE_REGIONS];
   char Dir[MAX_PATH];
+  char Name[48];
 };
+/* the in-run variant gate pass names each file; empty = k48gate.bin */
+static char g_k48_gate_name[48];
 
 static void k48_gate_receipt(UINT state, const AgxK48Gate *g, UINT fnv_b, UINT fnv_c) {
   const UINT v[6] = {state, g ? g->Count : 0u, g ? static_cast<UINT>(g->Total) : 0u, g ? g->Tag : 0u, fnv_b, fnv_c};
@@ -221,6 +224,7 @@ extern "C" HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   owner->K48Gate = g; /* one shot, refused or not */
   g->Tag = tag;
   strncpy_s(g->Dir, sizeof(g->Dir), dir, _TRUNCATE);
+  strncpy_s(g->Name, sizeof(g->Name), g_k48_gate_name[0] ? g_k48_gate_name : "k48gate.bin", _TRUNCATE);
   g->Profile = g_shader_replace_profile;
   g->Nth = nth;
   g->Groups[0] = x;
@@ -394,8 +398,8 @@ static void k48_gate_finish(AGX_D3D12_OWNER *owner, AgxK48Gate *g) {
   for (UINT i = 0; i < g->Count; ++i)
     if (g->R[i].Bytes > biggest) biggest = g->R[i].Bytes;
   unsigned char *staging = biggest ? static_cast<unsigned char *>(HeapAlloc(GetProcessHeap(), 0, biggest)) : NULL;
-  char path[MAX_PATH + 16];
-  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\k48gate.bin", g->Dir);
+  char path[MAX_PATH + 64];
+  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\\%s", g->Dir, g->Name);
   HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   bool ok = f != INVALID_HANDLE_VALUE;
   const UINT head[9] = {0x4734384bu /* "K48G" */, 3u, g->Count, g->Tag, g->Profile, g->Nth,
@@ -454,6 +458,22 @@ static void k48_gate_destroy(AGX_D3D12_OWNER *owner) {
   k48_gate_free(owner, owner->K48Gate);
   HeapFree(GetProcessHeap(), 0, owner->K48Gate);
   owner->K48Gate = NULL;
+}
+
+/* the next gate of a gate pass: only when no batch can still hold the last one's buffers */
+extern "C" BOOL AgxD3d12OwnerK48GateNext(AGX_D3D12_OWNER *owner, unsigned tag, unsigned variant) {
+  OwnerLock lock(owner);
+  if (!owner) return FALSE;
+  const AgxK48Gate *g = owner->K48Gate;
+  if (g) {
+    if (g->State == 1u) return FALSE;
+    for (UINT i = 0; i < g->Count; ++i)
+      for (UINT s = 0; s < 3u; ++s)
+        if (g->R[i].Set[s].Resource) return FALSE;
+    k48_gate_destroy(owner);
+  }
+  _snprintf_s(g_k48_gate_name, sizeof(g_k48_gate_name), _TRUNCATE, "abgate-%08x-%u.bin", tag, variant);
+  return TRUE;
 }
 
 #endif

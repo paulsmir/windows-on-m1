@@ -82,6 +82,9 @@ FRAME_MARK = (
 # replay (submit order). Groups are 0 for an indirect grid. Split: 1 = the
 # every-dispatch arm (APPLE_AGX_D3D12_SPLIT_TAGS=all: the dispatch is a
 # compute job of its own), 2 = a SPLIT_TAGS match (split before it), 0 = none.
+# Only the low byte is the split mode: an in-run variant comparison
+# (agx_win32_shader_ab.h) puts variant + 1 in bits 8..15 and the low 16 bits of
+# the frame number in bits 16..31 (all 0 outside such a run).
 KEYWORD_DISPATCH = 0x2
 DISPATCH_EVENT = "Dispatch"
 DISPATCH = (
@@ -98,6 +101,7 @@ DISPATCH = (
     ("Split", "u32"),
     ("Qpc", "u64"),
 )
+SPLIT_MODE = 0xff
 SPLIT_ALL = 1
 SPLIT_TAG = 2
 

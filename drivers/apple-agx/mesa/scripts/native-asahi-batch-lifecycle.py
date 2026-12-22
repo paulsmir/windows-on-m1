@@ -1373,7 +1373,15 @@ agx_win32_shader_replace_part(struct agx_shader_part *part)
    if (!data)
       return;
    struct agx_win32_replace_blob blob;
-   const int result = agx_win32_replace_parse(data, size, &blob);
+   int result = agx_win32_replace_parse(data, size, &blob);
+   {
+      const struct agx_win32_replace_info ours = {
+         .push_count = part->info.push_count,
+         .rodata_size_16 = part->info.rodata.size_16, .rodata_base = part->info.rodata.base_uniform,
+      };
+      if (result == AGX_WIN32_REPLACE_OK && !agx_win32_replace_compatible(&blob, &ours))
+         result = AGX_WIN32_REPLACE_BAD_ABI;
+   }
    void *code = result == AGX_WIN32_REPLACE_OK ? malloc(blob.code_size) : NULL;
    if (!code) {
       agx_win32_shader_replace_receipt(result == AGX_WIN32_REPLACE_OK ? 4u : (uint32_t)result, 0, 0,
@@ -1389,7 +1397,8 @@ agx_win32_shader_replace_part(struct agx_shader_part *part)
       .preamble_scratch_size = info->preamble_scratch_size,
       .push_count = info->push_count, .nr_gprs = info->nr_gprs,
       .nr_preamble_gprs = info->nr_preamble_gprs,
-      .rodata_size_16 = info->rodata.size_16, .has_preamble = info->has_preamble,
+      .rodata_size_16 = info->rodata.size_16, .rodata_base = info->rodata.base_uniform,
+      .rodata_offset = info->rodata.offset, .has_preamble = info->has_preamble,
       .texture_state_count = info->texture_state_count,
       .sampler_state_count = info->sampler_state_count,
    };
@@ -1404,6 +1413,8 @@ agx_win32_shader_replace_part(struct agx_shader_part *part)
    info->nr_gprs = w.nr_gprs;
    info->nr_preamble_gprs = w.nr_preamble_gprs;
    info->rodata.size_16 = w.rodata_size_16;
+   info->rodata.base_uniform = w.rodata_base;
+   info->rodata.offset = w.rodata_offset;
    info->has_preamble = w.has_preamble;
    info->texture_state_count = w.texture_state_count;
    info->sampler_state_count = w.sampler_state_count;

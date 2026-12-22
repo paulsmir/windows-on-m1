@@ -149,7 +149,8 @@ class SplitArmTests(unittest.TestCase):
                                r"indirect\.Buffer \? 0u : dispatch\.groups\[2\]\};")
         self.assertRegex(body, r"etw_sequence = AdmissionUmdEtwDispatch\(dispatch\.pso->cs_tag, direct, pipeline->Block, "
                                r"indirect\.Buffer \? 1u : 0u,\s*indirect\.Buffer \? indirect\.Offset : 0ull,\s*"
-                               r"SplitAllDispatches\(\) \? 1u : split \? 2u : 0u\);")
+                               r"etw_split\);")
+        self.assertIn("UINT etw_split = SplitAllDispatches() ? 1u : split ? 2u : 0u;", body)
         self.assertEqual(schema.SPLIT_ALL, 1)
         self.assertEqual(schema.SPLIT_TAG, 2)
 

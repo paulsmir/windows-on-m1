@@ -429,7 +429,7 @@ def submit_join(events, pid):
         for i in range(first, last + 1):
             umd_qpc[js[i + offset]['Fence']] = batch[i]['Qpc']
     by_dispatch, ctx_of = {}, set()
-    split = [d for d in dispatches if d['Split'] == schema.SPLIT_ALL]
+    split = [d for d in dispatches if d['Split'] & schema.SPLIT_MODE == schema.SPLIT_ALL]
     owners = []
     for ctx, (batch, js, offset, _) in aligned.items():
         owners.extend((f['Recorded'], f['Qpc'], ctx, i) for i, f in enumerate(batch))
@@ -561,7 +561,7 @@ def dispatch_table(events, skip=0.3):
                    threads='%dx%dx%d' % (d['ThreadsX'], d['ThreadsY'], d['ThreadsZ']),
                    indirect=d['Indirect'], split=d['Split'], fence=None, gpu_ms=None, qpc=d['Qpc'])
         reason = None
-        if d['Split'] != schema.SPLIT_ALL:
+        if d['Split'] & schema.SPLIT_MODE != schema.SPLIT_ALL:
             reason = 'not_split'
         elif joined is not None:
             job = joined.get(d['Sequence'])
@@ -836,7 +836,7 @@ def group_table(events, calibration=None, groups=None, window=(14, 84), skip=0.3
                         mine = [own] if own is not None else []
                     else:
                         mine = [x[2] for x in run[k + 1:] if x[1] == 'c' and (nxt is None or x[0] < nxt[0])]
-                    if f['Split'] != schema.SPLIT_ALL:
+                    if f['Split'] & schema.SPLIT_MODE != schema.SPLIT_ALL:
                         ok, why = False, 'not_split'
                         break
                     ms = _block_ms(mine[0]) if len(mine) == 1 else None

@@ -326,6 +326,21 @@ void AgxD3d12OwnerShaderReplaceForce(int On);
 /* Position mode (APPLE_AGX_D3D12_SHADER_REPLACE_POS=<p>/<period>, agx_win32_shader_replace.h): p + 1 for the shader
  * the replace names, 0 otherwise; Period receives the period. The DDI binds the shadow pipeline at that position. */
 unsigned AgxD3d12OwnerShaderReplacePos(unsigned Tag, unsigned *Period);
+/* In-run variant switch (APPLE_AGX_D3D12_AB_LIST=<list>, agx_win32_shader_ab.h). AbVariants: the variant count of the
+ * kernel with this tag (0 = not tested, or a list or blob was refused). AbForce: compiles on this thread take variant
+ * v (0 = off); AbTaken: 1 when the last forced compile really took its blob. AbFrameTag: the kernel that runs once per
+ * application frame (APPLE_AGX_D3D12_AB_FRAME=<hex>). AbGate: the gate pass (<first>:<step>:<dir>), 0 = timing.
+ * K48GateNext: frees a finished gate and names the next gate file; FALSE = the last one still holds its buffers. */
+unsigned AgxD3d12OwnerAbVariants(unsigned Tag);
+/* AbFrameBegin: a new application frame. With APPLE_AGX_D3D12_AB_STATS=1 the pixel shader invocation statistic is off in
+ * the frames whose agx_ab_variant(4, frame) is 2 or 3 (measurement only: the application then reads 0). */
+void AgxD3d12OwnerAbFrameBegin(unsigned long Frame);
+void AgxD3d12OwnerAbForce(unsigned Variant);
+unsigned AgxD3d12OwnerAbTaken(void);
+unsigned AgxD3d12OwnerAbFrameTag(void);
+unsigned AgxD3d12OwnerAbGate(unsigned *Step, char *Dir, unsigned DirBytes);
+void AgxD3d12OwnerAbReceipt(unsigned Tag, unsigned Variant, unsigned State);
+BOOL AgxD3d12OwnerK48GateNext(AGX_D3D12_OWNER *Owner, unsigned Tag, unsigned Variant);
 HRESULT AgxD3d12OwnerK48Gate(AGX_D3D12_OWNER *Owner, const AGX_D3D12_COMPUTE *Ours, const AGX_D3D12_COMPUTE *Shadow,
                              const AGX_D3D12_UAV Uavs[AGX_D3D12_UAV_SLOTS], const AGX_D3D12_CBV Cbvs[AGX_D3D12_CBV_SLOTS],
                              const AGX_D3D12_SRV Srvs[AGX_D3D12_SRV_SLOTS],
