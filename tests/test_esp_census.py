@@ -114,12 +114,13 @@ class EspCensusTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             ssh, image = Path(directory) / "ssh", Path(directory) / "disk.img"
             image.write_bytes(raw)
-            for error, expected in (("80070015", []), ("80070005", ["disk 1 not readable as GPT"])):
+            for error, size, expected in (("80070015", "", []), ("80070005", "", []),
+                                          ("80070005", "4096", ["disk 1 not readable as GPT"])):
                 ssh.write_text(f"""#!{sys.executable}
 import base64, sys
 script = base64.b64decode(sys.argv[1].split()[-1]).decode("utf-16-le")
 if "Win32_DiskDrive" in script:
-    print("DISK 0 {len(raw)}\\r\\nDISK 1 \\r\\nEND\\r")
+    print("DISK 0 {len(raw)}\\r\\nDISK 1 {size}\\r\\nEND\\r")
     sys.exit()
 number, *ranges = sys.stdin.read().splitlines()
 if number == "1":
@@ -136,7 +137,8 @@ print("END")
                 lines = []
                 self.assertEqual(census(SshReader(str(ssh)), lines.append), expected)
                 self.assertIn(hashlib.sha256(IMAGE).hexdigest(), "\n".join(lines))
-                self.assertEqual("DISK 1: no medium, skipped" in lines, not expected)
+                skipped = [line for line in lines if line.startswith("DISK 1:") and "skipped" in line]
+                self.assertEqual(len(skipped), 0 if expected else 1)
 
     def test_strange_disk_list_stops(self):
         reader = SshReader("unused")

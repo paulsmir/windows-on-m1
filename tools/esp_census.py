@@ -10,7 +10,7 @@ The only file activity in Windows is PowerShell's own temporary files for Add-Ty
 
 Every partition is listed.  A candidate is a FAT32 volume labelled "EFI - SECON" or one holding a boot.bin.
 PASS needs exactly one candidate, with that label, and exactly one boot.bin, in m1n1.  Anything else is STOP (exit 1).
-A drive that Windows reports as holding no medium (an empty card reader) is listed and skipped.
+A drive without a medium, or one that has no size in Windows and cannot be read, is listed and skipped.
 macOS volumes (APFS) are listed but not searched: m1n1 copies inside Preboot are not visible to this tool.
 
 --image FILE reads a raw disk image instead of the Air (for tests).
@@ -270,6 +270,9 @@ def census(reader, say=print) -> list[str]:
             say(f"DISK {disk}: no medium, skipped")
             continue
         except CensusError as exc:
+            if size is None:  # a USB reader without a card: Windows gives neither a size nor data
+                say(f"DISK {disk}: Windows reports no size and it cannot be read, skipped ({exc})")
+                continue
             say(f"DISK {disk} {size} B: {exc}")
             stops.append(f"disk {disk} not readable as GPT")
             continue
