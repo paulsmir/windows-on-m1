@@ -108596,3 +108596,11 @@ std bridge boot on STANDING 3088 after the K5 rollback of EXP3214: binds the res
 - Launch: ordered end of EXP3214, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3215 EXP3215-std.
 - Expected: CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3088.0, C: clean, no event 1001. Failure: no SSH, a device problem code, a missing tool. Recovery: bench rules, standing pair. Evidence .local/experiments/EXP3215-std/.
 - Launcher launch-kbd3215.sh sha256 d5606939986700e3 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 141f41650.
+
+EXP3215 HARDWARE ACTUAL 2026-12-22T20:56Z (std bridge on STANDING 3088 after EXP3214, first boot from .local/bench-tools/v2; evidence .local/experiments/EXP3215-std/):
+- Ordered end of EXP3214: RESTART_SENT 20:53:31Z, LAUNCH_WIFI_3214_ENDED 20:53:53Z. STD_DONE 20:56:09Z.
+- CONTRACT_CHECKS PASS, AGX_GUARD without a refusal. APPL0002 OK, CM_PROB_NONE, 30.0.3088.0. PACED 0, STORM 0, UNHANDLED 0, BUGCHECK 0.
+- C: scan NoErrorsFound; no event 1001; 25760 MB free on C:.
+- Tool defect found: the Wi-Fi finder stopped with ModuleNotFoundError because its sibling module wlan_mac_stage.py was not in the new folder (WFUP_STOP; the
+  wired link carried the boot). Added after the run; the folder now has 80 files, SHA256SUMS 68221a65. The import was checked offline, not on hardware.
+- Verdict: PASS for the standing guest and the launcher from the new folder; the Wi-Fi step from the new folder is not proven yet.
