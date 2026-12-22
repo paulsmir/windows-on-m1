@@ -108251,3 +108251,54 @@ std bridge boot on STANDING 3086 after the EXP3206 M3 standalone replay (archite
 - Expected: CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3086.0, v960 in the thousands in the first window, C: not dirty, no 1001. If APPL0002 is refused by the start latch: read the receipts, reset the latch as documented, one more standing boot, all recorded. Failure: no SSH, Code 43 without a latch, dirty volume, v960 low -> stop and report.
 - After the boot, unmeasured and read-only: tools/esp_census.py d80609d5 (m1n1 session), ANS recovery events of the EXP3206 boot if the log kept them. Evidence .local/experiments/EXP3207-std/.
 - Launcher launch-kbd3207.sh sha256 a06fc59d93325939 (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6c5bde113.
+
+EXP3207 HARDWARE ACTUAL 2026-12-22T16:21Z (std bridge on STANDING 3086 after EXP3206; evidence .local/experiments/EXP3207-std/evidence/{lc,std,check-gpu.txt,check-anspoll.txt,check-events.txt,esp-census.txt}): std-bridge.sh -> std-l1prod, SSH up in 26 s (16:17:23Z), CONTRACT_CHECKS PASS, BUDGET 61/61 13/13, AGX_GUARD ACCEPT pre and post, LAUNCH_WIFI_3207_READY, STD_DONE 16:18:59Z; HV PACED=0 STORM=0 UNH=0 BUGCHECK=0; Wi-Fi WFUP_DONE; SYSCHECK appl0002 OK 30.0.3086.0, bugcheck 0, Display 4101 0.
+- GPU: APPL0002 OK, StartStage 12, StartStatus 0, no latch value present, no reset needed; RtkitBootResult 0, RtkitReceivedCount 6; firmware I/O to context 0 map 26.2 ms (EXP3206: 4674 ms).
+- Storage: v960 31747 in the first window; C: NOT dirty; driver telemetry 78516 submitted = completed, isr 78082, poll_recovered 0 at 16:19:12Z.
+- EXP3206 boot in the System log: no AppleAns event at all (this boot has the usual four id 11), no 1001, no 4101; 6006 at 15:59:30Z, so the event log closed in order. The way its I/O completed was not recorded.
+- ESP census (tools/esp_census.py d80609d5, read-only, PASS): one m1n1\boot.bin candidate, 1097728 B, sha256 4b82c29eeb2c67f9faaad040d6714522ecc2b1d43f5f6d2956e841f4b9e10daf, on a 477 MiB FAT32 partition with 377057280 B free; a second FAT32 partition (512 MiB, WINESP) has no candidate; disk 1 has no medium.
+- Verdict: confirmed, the EXP3206 Code 43 and slow storage belong to the standalone image; package, latch and volume are undamaged.
+
+EXP3208 HARDWARE BEFORE 2026-12-22T16:21Z (M3 standalone replay, third image; architect GO 2026-12-22 for one run; draft body b924648d below, quotation marks removed):
+- Bench facts: SHA256SUMS abbbfed2 and shasum -c 7/7 OK, boot.bin f482d0dc, launcher 11a53122, preflight d2f76268; no WOM1_* variable. Start: EXP3207-std guest with 3086 bound and healthy, ordered restart to the proxy, exactly one raw chainload. RAM only.
+- Difference from EXP3206 besides the lock: 3086 is already bound and has started before (EXP3206 was its first bind after a restage).
+- Verdict on storage only: v960 deliveries, I/O latency, poll_recovered, time to SSH and desktop. v887 count and the GPU mapping time are reported, not judged. APPL0002 Code 43 and a black or slow panel are expected and do not count against this image.
+- Early reads in the first minutes after SSH: check scripts anspoll.ps1, gpustart.ps1, then the EXP3206 checklist. AIC mask, pending and target come from the HV IRQLINE rows; vGIC state has no other safe live read in this image.
+- Monitor MONITOR_S=2400. End: ordered restart (not a power-off, architect agreed), then the std bridge on 3086. Evidence .local/experiments/EXP3208-m3c/.
+M3REPLAY-3 BEFORE (DRAFT, not committed; ID and release from the Architect)
+
+Hypothesis: v960 was delivered once in EXP3206 because an EOI on another CPU ran between the AIC unmask and the store
+of the GICD enable bit, saw the line as disabled and left AIC 590 masked for good.
+Single variable vs EXP3206: the enable bit and the AIC mask of a routed line change together under one lock (m1n1
+02b15be0 = c82a49cb + this one commit, only with STANDALONE_PROFILE).
+Measurement, not a variable: a read-only line HV: IRQLINE ... at most once per line and 10 s window. It reads AIC
+MASK_SET, HW_STATE and TARGET_CPU and never changes a mask. The UART and framebuffer consoles stay on, as in EXP3206.
+
+WHY THIS HYPOTHESIS:
+1. EXP3206: v960 = 1 for the whole log; v857, v865 and v695 were delivered many times through the same forward, EOI
+   and unmask code. (The log prints only the first 8 route changes and then powers of two.)
+2. Source: the standing order has a gap in which an EOI leaves the line masked for good; the host test finds it in
+   4 of 21 orderings, and in none with the lock.
+3. Standalone keeps the UART and framebuffer consoles on, so the print inside that gap is slower (a retained-command
+   line took about 11 ms in EXP3206), and all 8 CPUs were up before the 960 enable (2 to 5 in 12 standing boots).
+
+Kit: /Volumes/pwdev/public_windows/.local/experiments/M3REPLAY-kit3
+  SHA256SUMS abbbfed22ca2ff1ef8e72ba5f41c5b1c3d18aa934ae5532dce35897c27402071
+  boot.bin   f482d0dc6fd44cdc1eef7f98d642b8de990b96e27f9ca3b1e547e3fe3e16564b (14031268 B, flags 0xc3f1, Mu 170a91b4)
+Launcher:  replay-m3c.sh    11a53122daf4f45c2d36190f611b356463308d89afab39e00206c6a1ba15f2ef
+Preflight: preflight-m3c.sh d2f762686b568535282ee7cac3c40868d2959887cdb1892f2c23e21ed2f744a8
+Default l1prod build at 02b15be0 = 23e826a5 (unchanged).
+
+Launch: freshly rebooted proxy (one chainload only), neutral cwd, preflight then replay-m3c.sh <evidence dir>. RAM only.
+
+Outcomes:
+- v960 in the thousands in its first IRQSTAT window (standing boots: 23869 and 28745): confirmed.
+- v960 stays at 1: hypothesis rejected. The IRQLINE line for v960 selects the next step:
+  STUCK masked=1: still masked, another path (taken > eoi points to a dropped List Register);
+  STUCK masked=0 pending=1: asserted but not delivered, wrong target CPU or delivery;
+  quiet masked=0 pending=0: ANS did not raise it again.
+  aicmask, pending and target are raw reads not yet checked on this machine: compare with a healthy line first.
+- Expected, not part of the verdict: AppleAgx probably fails to start again and the panel stays black. In EXP3206 its
+  page-table mappings took 4674 ms (14 ms in EXP3200) against a 3000 ms limit for the whole firmware start; m1n1
+  prints a line per mapping command and the consoles stay on in this kit.
+Recovery: proxy reboot, std-l1prod.sh (23e826a5). No ESP, NVRAM or disk-image write by the launcher.
