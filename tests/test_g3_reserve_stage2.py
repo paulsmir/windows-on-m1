@@ -18,6 +18,7 @@ class ReserveStage2Test(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 typedef uint64_t u64;
+typedef uint8_t u8;
 #define BIT(n) (1ULL << (n))
 #define MASK(n) (BIT(n)-1)
 #define GENMASK(h,l) ((~0ULL << (l)) & (~0ULL >> (63-(h))))
