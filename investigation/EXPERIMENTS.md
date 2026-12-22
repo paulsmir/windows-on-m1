@@ -108507,3 +108507,12 @@ EXP3212 HARDWARE ACTUAL 2026-12-22T19:28Z (std bridge on STANDING 3088 after EXP
 - v960 32068 in the first full 10 s window; PACED 0, STORM 0, UNHANDLED 0, BUGCHECK 0; swap_id 8 applied.
 - C: scan NoErrorsFound; no event 1001; 25890 MB free on C:. Wi-Fi SSH answered.
 - Verdict: PASS. Package, start latch and volume are undamaged by the standalone boot with a running GPU. Next: K5 as EXP3213 on this guest.
+
+EXP3213 HARDWARE ACTUAL 2026-12-22T19:35Z (K5, KIT-K5r2-6da521d94 77ae5a92; stopped by its own pre-boot gate, NOTHING BOOTED; evidence .local/experiments/EXP3213-k1/):
+- No BEFORE entry was committed: the kit stopped before its ledger step. The planned text is the kit's own BEFORE and is committed with the rerun, EXP3214.
+- KIT_LAUNCH 19:34:33Z; at 19:34:37Z GATE_BOOT_3213_FAIL: all 8 pinned shared bench tools missing. The whole host folder that holds them (an older session's
+  scratchpad under /private/tmp) was gone. When and by what it was removed is not known. CHAIN3213_END rc=1 at 19:34:38Z.
+- No package staged, no reboot, no proxy contact. The guest of EXP3212 (STANDING 3088) kept running and answered over SSH afterwards.
+- Repair: the 8 tools restored from .local/scratchpad-tools-backup, each only with its pinned sha256 (TOOLPINS_OK 8). The D3D12 suite probe
+  agx_d3d12_probe_e2459_arm64.exe was missing too and is NOT in the pin list; restored with its kit hash eb8e3291. It would have stopped the run at the suite.
+- Verdict: superseded, no data about the hypothesis. Next: the same kit, unchanged, as EXP3214, with the tool check run before arming.
