@@ -108604,3 +108604,36 @@ EXP3215 HARDWARE ACTUAL 2026-12-22T20:56Z (std bridge on STANDING 3088 after EXP
 - Tool defect found: the Wi-Fi finder stopped with ModuleNotFoundError because its sibling module wlan_mac_stage.py was not in the new folder (WFUP_STOP; the
   wired link carried the boot). Added after the run; the folder now has 80 files, SHA256SUMS 68221a65. The import was checked offline, not on hardware.
 - Verdict: PASS for the standing guest and the launcher from the new folder; the Wi-Fi step from the new folder is not proven yet.
+
+EXP3216 HARDWARE BEFORE 2026-12-22T21:40:55Z:
+FAST1, first run of the frame-switched mode: several binaries of one kernel compared inside one GravityMark process (diagnostic, never a promotion).
+- VARIABLE CHANGED: package 30.0.3090.0 (d0165fd7e, diagnostic classes k48-replace, replace-pos, shader-ab), and in it the binary of kernels 7aa43c6c and fc968f7a,
+  a new one every frame, from the variant list. Compiler levers and the split mode stay unset; the variants carry the levers themselves.
+- HYPOTHESIS (labelled): one unsplit process measures up to eight binaries per kernel with an error well below 0.04 ms.
+  WHY THIS HYPOTHESIS: (1) the drift between processes was 0.011 to 0.020 ms in EXP3214, and variants that alternate by frame share one warm-up; (2) the reader
+  returns the planted differences of the sample dump within 0.002 ms; (3) binary replacement itself worked in EXP3187 and EXP3214.
+- Known answer, fixed before the run: m183 minus A = -0.354 ms, tolerance 0.04 ms, window 0-130 s. It comes from split-mode data and is applied to an unsplit job;
+  the 10 s windows of EXP3214 would give -0.401 to -0.326. list.txt carries 0.02 because the reader accepts twice that value.
+- Rules (architect): m183 clearly faster but outside the tolerance = the switch works, the ranking stands, the milliseconds do not. The A copy differs from A by
+  more than its error = nothing from the run is used.
+- Lists: list.txt; list-no-m187.txt when only m187 fails its gate (verdicts reused, same files); list-spare.txt with its own gate process for any other failure.
+- Also read: L1, L2a and L12 in the same frames, which settles the additivity left INCONCLUSIVE by EXP3214; OCC832, OCC512 and m187 on fc968f7a.
+- Order: suite 119/0, settle (2 min boot age, 2 min quiet, start at 13 min with a flag), gate process, one timing process of 175 s with ETW 0x3, rollback.
+- WINDOWS CONTRACT: unchanged from 3088; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; every binary keeps the interface of our kernel.
+- TRANSLATION: the UMD picks the binary per frame, the Dispatch event names the variant used, and the reader joins it with the job times.
+- WHAT IS STILL UNKNOWN: whether m183 minus A in unsplit frames agrees with the split measurement, and the real error per variant.
+- Limits: absolute times are not compared with 3088, because the package comes from the gpu/k4-cf line and lacks the changes 3081 to 3089. Before a lever goes into a standing package it is
+  confirmed there on its own. The pixel counter is off in half of the frames, so frame rate and score are not read.
+- Offline suite of the package: the pass rule as written FAILED (5 failing names outside both lists). The architect decided on an exception for 3090 only, after
+  that suite run (row CHG-20261222-d0165fd7-SUITE3090). First hardware run of this mode and of the binary m187.
+- Expected: setup state 1, every variant taken, every gate passed, AB_RESULT VALID, PAD slower than A. Failure: list refused at load, a gate not passed on both
+  lists, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to STANDING 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S90-d0165fd7e-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Tools only from .local/bench-tools/v2.
+  Evidence .local/experiments/EXP<N>-k1/evidence/gate/. Package SUMS 5cf65318749f067e27d20765990f9aba7abf2047fd8ea4febd2d4b6f768922c8.
+- Shared tools: .local/bench-tools/v2 (SHA256SUMS c62bf30436fc4ba2bd72848979791587a36a600b5e4004b3d7ab8c3619e0c8bf). Variants: kit-ab-d0165fd7e, SUMS 7fbf7834b31dbd3a99d7cd747c249c54acd829df7f038bb810400004b7d24728.
+
+BENCH ADDENDUM (EXP3216):
+- Kit KIT-FAST90-d0165fd7e SHA256SUMS 892a15da37edc749bc2360c820f431839016a6c476f772b6e84c259fd684679f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S90-d0165fd7e-signed/package, SHA256SUMS 5cf65318749f067e27d20765990f9aba7abf2047fd8ea4febd2d4b6f768922c8. Run: CAND_DIR=<experiments>/AGX-S90-d0165fd7e-signed/package k1-boot.sh 3216 3215 EXP3215-std (chain3216, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3215-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3088.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3216.sh sha256 71644425ec33fcd4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e387b12b1.
