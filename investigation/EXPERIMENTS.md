@@ -108330,3 +108330,5 @@ EXP3209 HARDWARE ACTUAL 2026-12-22T16:49Z (std bridge on STANDING 3086 after EXP
 - Reading: the standalone image is about 3 percent lower at depth 1 and about 4 percent lower at depth 32, two runs per boot. This is an upper limit for the lock, not its cost: that image also had the consoles on and no working GPU. The 300 ms maxima at depth 32 exist on the standing pair too. The larger depth 1 maxima of EXP3208 are one boot each and stay open.
 - Windows boot to explorer by the guest's own stamps: 7.6 s (16:43:30.4 to 16:43:38), EXP3208 20.5 s.
 - Verdict: confirmed, package, start latch and volume are undamaged after EXP3208; guest left up for EXP3210.
+
+EXP3208 NOTE 2026-12-22T17:00Z (owner observation, source: the architect's relay, received after the run; not my measurement): the architect had asked Pavel whether the desktop was visible and whether the keyboard and trackpad worked. The answer, as given: the desktop was there and everything seemed to be OK. No exact times. It is not a separate keyboard or trackpad test. This replaces the ACTUAL's statement that nobody had reported what the panel showed.
