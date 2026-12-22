@@ -108500,3 +108500,10 @@ std bridge boot on STANDING 3088 after the EXP3211 M3 standalone replay (archite
 - Expected: CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3088.0, v960 in the thousands in the first window, C: not dirty, no 1001. If APPL0002 is refused by the start latch: read the receipts, reset the latch as documented, one more standing boot, all recorded. Failure: no SSH, Code 43 without a latch, dirty volume, v960 low: stop and report.
 - Why a separate boot: the K5 chain refuses a standalone session as its previous guest (lastknown_fresh7 FAIL, no launcher record), and that gate is not bypassed. No other readings (Pavel's GravityMark-only priority): K5 follows as EXP3213 in the next boot. Evidence .local/experiments/EXP3212-std/.
 - Launcher launch-kbd3212.sh sha256 af0d7e42bc281809 (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7819e4e72.
+
+EXP3212 HARDWARE ACTUAL 2026-12-22T19:28Z (std bridge on STANDING 3088 after EXP3211; evidence .local/experiments/EXP3212-std/):
+- Ordered end of EXP3211: RESTART_SENT 19:20:58Z, proxy answered, LAUNCH_WIFI_3211_ENDED 19:21:18Z. Bridge done 19:23:40Z.
+- CONTRACT_CHECKS PASS; AGX_GUARD ACCEPT pre and post (mode standing, 30.0.3088.0). APPL0002 OK, no problem code, no latch reset needed.
+- v960 32068 in the first full 10 s window; PACED 0, STORM 0, UNHANDLED 0, BUGCHECK 0; swap_id 8 applied.
+- C: scan NoErrorsFound; no event 1001; 25890 MB free on C:. Wi-Fi SSH answered.
+- Verdict: PASS. Package, start latch and volume are undamaged by the standalone boot with a running GPU. Next: K5 as EXP3213 on this guest.
