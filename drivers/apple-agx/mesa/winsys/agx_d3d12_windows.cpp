@@ -681,6 +681,24 @@ static void owner_variant_cache(const uint32_t *values, unsigned count) {
   words[9] = static_cast<UINT>(owner_presents);
   AdmissionUmdDiagnostic("measure-variant-cache", S_OK, words, ARRAYSIZE(words));
 }
+/* EXP3205 receipt: "measure-d3d12-cache-hit" {shader hi, lo, source hi, lo,
+ * stage (| 0x100 untagged, as in the shader statistics), nir_blake3 lo, hi,
+ * binary bytes, code hash of this hit, code hash of the source's compile}, one
+ * per variant-store hit. A hit compiles nothing and has no
+ * measure-d3d12-shader-stats row: that row is the source shader's. */
+extern "C" uint64_t (*AgxWin32VariantCacheShaderHook)(unsigned stage);
+extern "C" void (*AgxWin32VariantCacheHitHook)(const uint32_t *values, unsigned count);
+static uint64_t owner_variant_shader(unsigned stage) {
+  const ShaderStatsTag *tag = stage <= MESA_SHADER_COMPUTE ? t_stats_tag[stage] : NULL;
+  return tag ? tag->Hash : 0u;
+}
+static void owner_variant_hit(const uint32_t *values, unsigned count) {
+  UINT words[10] = {0};
+  if (!values || count != ARRAYSIZE(words)) return;
+  for (UINT i = 0; i < ARRAYSIZE(words); ++i) words[i] = values[i];
+  if (!words[0] && !words[1]) words[4] |= 0x100u;
+  AdmissionUmdDiagnostic("measure-d3d12-cache-hit", S_OK, words, ARRAYSIZE(words));
+}
 /* rc110 receipt-only: measure-render-tile-layout {sample bytes, samples,
  * utile width, utile height, render width, render height}, once per distinct
  * render layout of the process (agx_win32_gpuva_batch.c note_tile_layout):
@@ -1892,6 +1910,8 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     AgxWin32FirstFaultHook = owner_first_fault;
     AgxWin32PerfHook = AdmissionUmdMeasureEnabled() ? owner_perf_note : NULL;
     AgxWin32VariantCacheHook = AdmissionUmdMeasureEnabled() ? owner_variant_cache : NULL;
+    AgxWin32VariantCacheShaderHook = AdmissionUmdMeasureEnabled() ? owner_variant_shader : NULL;
+    AgxWin32VariantCacheHitHook = AdmissionUmdMeasureEnabled() ? owner_variant_hit : NULL;
     (void)InitOnceExecuteOnce(&owner_wait_once, owner_wait_init, NULL, NULL);
     AgxWin32BoTimeHook = owner_bo_time;
     AgxWin32GpuOnlyMapHook = owner_gpu_only_map;

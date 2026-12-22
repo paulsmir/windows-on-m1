@@ -62,14 +62,50 @@ struct agx_win32_variant_cache_stats {
  * AGX_WIN32_VARIANT_CACHE_REPORT_EVERY lookups, outside the cache lock. */
 extern void (*AgxWin32VariantCacheHook)(const uint32_t *values, unsigned count);
 
-/* Returns a malloc'ed copy of the blob stored under exactly these key bytes
- * (the caller frees it), or NULL. tag: 8 bytes recorded as the last miss. */
-void *agx_win32_variant_cache_get(const void *key, size_t key_size,
-                                  const uint8_t tag[8], size_t *blob_size);
+/* EXP3205: a hit compiles nothing, so it left no compile receipt (two DXIL
+ * shaders with equal NIR share one entry). An entry remembers who filled it;
+ * no part of the key, the lookup or the eviction looks at this. */
+struct agx_win32_variant_origin {
+   uint64_t shader_hash; /* D3D shader whose compile was stored, 0 unknown */
+   uint32_t code_hash;   /* agx_win32_variant_code_hash of that compile */
+};
 
-/* Stores a copy; returns 1 when stored (or already present), 0 otherwise. */
+/* Words handed to AgxWin32VariantCacheHitHook, one call per hit. */
+enum agx_win32_variant_hit_word {
+   AGX_WIN32_VHIT_SHADER_HI, /* the shader that asked */
+   AGX_WIN32_VHIT_SHADER_LO,
+   AGX_WIN32_VHIT_SOURCE_HI, /* the shader whose compile it got */
+   AGX_WIN32_VHIT_SOURCE_LO,
+   AGX_WIN32_VHIT_STAGE,
+   AGX_WIN32_VHIT_NIR_LO, /* first 8 bytes of nir_blake3, little-endian */
+   AGX_WIN32_VHIT_NIR_HI,
+   AGX_WIN32_VHIT_CODE_SIZE,   /* bytes of the whole binary */
+   AGX_WIN32_VHIT_CODE_HASH,   /* of the executable memory of this hit */
+   AGX_WIN32_VHIT_SOURCE_CODE_HASH, /* of the compile, taken at the store */
+   AGX_WIN32_VHIT_WORDS
+};
+
+/* Installed together, and only where compile receipts are (D3D12 owner with
+ * AdmissionUmdMeasureEnabled); NULL costs one test per store and per hit.
+ * ShaderHook names the D3D shader being compiled on this thread. */
+extern uint64_t (*AgxWin32VariantCacheShaderHook)(unsigned stage);
+extern void (*AgxWin32VariantCacheHitHook)(const uint32_t *values, unsigned count);
+
+/* FNV-1a 32 */
+uint32_t agx_win32_variant_code_hash(const void *code, size_t size);
+
+/* Returns a malloc'ed copy of the blob stored under exactly these key bytes
+ * (the caller frees it), or NULL. tag: 8 bytes recorded as the last miss.
+ * origin (may be NULL) receives the entry's origin on a hit. */
+void *agx_win32_variant_cache_get(const void *key, size_t key_size,
+                                  const uint8_t tag[8], size_t *blob_size,
+                                  struct agx_win32_variant_origin *origin);
+
+/* Stores a copy; returns 1 when stored (or already present), 0 otherwise.
+ * origin may be NULL (unknown). */
 int agx_win32_variant_cache_put(const void *key, size_t key_size,
-                                const void *blob, size_t blob_size);
+                                const void *blob, size_t blob_size,
+                                const struct agx_win32_variant_origin *origin);
 
 void agx_win32_variant_cache_stats(struct agx_win32_variant_cache_stats *out);
 

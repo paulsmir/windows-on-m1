@@ -254,8 +254,17 @@ VARIANT_CACHE_STORE = r'''
 
    write_shader(&blob, binary, uncompiled->type == MESA_SHADER_GEOMETRY);
 
+   /* receipts only: which D3D shader filled the entry, with which code */
+   struct agx_win32_variant_origin origin = {0};
+   uint64_t (*shader)(unsigned) = AgxWin32VariantCacheShaderHook;
+   if (shader) {
+      origin.shader_hash = shader((unsigned)uncompiled->type);
+      origin.code_hash = agx_win32_variant_code_hash(
+         binary->b.binary, binary->b.info.binary_size);
+   }
+
    if (!blob.out_of_memory)
-      agx_win32_variant_cache_put(data, size, blob.data, blob.size);
+      agx_win32_variant_cache_put(data, size, blob.data, blob.size, &origin);
    blob_finish(&blob);
 '''
 
@@ -266,8 +275,9 @@ VARIANT_CACHE_RETRIEVE = r'''
       return NULL;
 
    size_t blob_size = 0;
+   struct agx_win32_variant_origin origin = {0};
    void *buffer = agx_win32_variant_cache_get(data, size, uncompiled->nir_blake3,
-                                              &blob_size);
+                                              &blob_size, &origin);
    if (!buffer)
       return NULL;
 
@@ -282,6 +292,31 @@ VARIANT_CACHE_RETRIEVE = r'''
    }
 
    free(buffer);
+
+   /* One receipt per hit, where a compile would have left its own. The code
+    * hash is read from the executable memory this variant will run from. */
+   void (*report)(const uint32_t *, unsigned) = AgxWin32VariantCacheHitHook;
+   uint64_t (*shader)(unsigned) = AgxWin32VariantCacheShaderHook;
+   if (binary && report && shader) {
+      const uint64_t self = shader((unsigned)uncompiled->type);
+      const uint8_t *nir = uncompiled->nir_blake3;
+      const uint32_t code_size = binary->b.info.binary_size;
+      uint32_t words[AGX_WIN32_VHIT_WORDS];
+      words[AGX_WIN32_VHIT_SHADER_HI] = (uint32_t)(self >> 32);
+      words[AGX_WIN32_VHIT_SHADER_LO] = (uint32_t)self;
+      words[AGX_WIN32_VHIT_SOURCE_HI] = (uint32_t)(origin.shader_hash >> 32);
+      words[AGX_WIN32_VHIT_SOURCE_LO] = (uint32_t)origin.shader_hash;
+      words[AGX_WIN32_VHIT_STAGE] = (uint32_t)uncompiled->type;
+      words[AGX_WIN32_VHIT_NIR_LO] = nir[0] | (uint32_t)nir[1] << 8 |
+                                     (uint32_t)nir[2] << 16 | (uint32_t)nir[3] << 24;
+      words[AGX_WIN32_VHIT_NIR_HI] = nir[4] | (uint32_t)nir[5] << 8 |
+                                     (uint32_t)nir[6] << 16 | (uint32_t)nir[7] << 24;
+      words[AGX_WIN32_VHIT_CODE_SIZE] = code_size;
+      words[AGX_WIN32_VHIT_CODE_HASH] = agx_win32_variant_code_hash(
+         code_size ? agx_bo_map(binary->bo) : NULL, code_size);
+      words[AGX_WIN32_VHIT_SOURCE_CODE_HASH] = origin.code_hash;
+      report(words, AGX_WIN32_VHIT_WORDS);
+   }
    return binary;
 '''
 

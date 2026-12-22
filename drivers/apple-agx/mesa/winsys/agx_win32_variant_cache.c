@@ -18,6 +18,18 @@ static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 void (*AgxWin32VariantCacheHook)(const uint32_t *values, unsigned count);
+uint64_t (*AgxWin32VariantCacheShaderHook)(unsigned stage);
+void (*AgxWin32VariantCacheHitHook)(const uint32_t *values, unsigned count);
+
+uint32_t
+agx_win32_variant_code_hash(const void *code, size_t size)
+{
+   const unsigned char *p = code;
+   uint32_t h = 2166136261u;
+   for (size_t i = 0; i < size; ++i)
+      h = (h ^ p[i]) * 16777619u;
+   return h;
+}
 
 #define BUCKETS 4096u
 
@@ -26,6 +38,7 @@ struct entry {
    struct entry *newer, *older; /* LRU list */
    uint64_t hash;
    size_t key_size, blob_size;
+   struct agx_win32_variant_origin origin; /* receipt only */
    /* key bytes, then blob bytes, follow the header (entry_data) */
 };
 
@@ -117,7 +130,8 @@ snapshot_words(uint32_t *values)
 
 void *
 agx_win32_variant_cache_get(const void *key, size_t key_size,
-                            const uint8_t tag[8], size_t *blob_size)
+                            const uint8_t tag[8], size_t *blob_size,
+                            struct agx_win32_variant_origin *origin)
 {
    uint32_t values[AGX_WIN32_VCACHE_WORDS];
    void *copy = NULL;
@@ -133,6 +147,8 @@ agx_win32_variant_cache_get(const void *key, size_t key_size,
       if (copy) {
          memcpy(copy, entry_data(e) + e->key_size, e->blob_size);
          *blob_size = e->blob_size;
+         if (origin)
+            *origin = e->origin;
          lru_unlink(e);
          lru_push(e);
       }
@@ -156,7 +172,8 @@ agx_win32_variant_cache_get(const void *key, size_t key_size,
 
 int
 agx_win32_variant_cache_put(const void *key, size_t key_size,
-                            const void *blob, size_t blob_size)
+                            const void *blob, size_t blob_size,
+                            const struct agx_win32_variant_origin *origin)
 {
    if (!key || !key_size || (!blob && blob_size))
       return 0;
@@ -169,6 +186,7 @@ agx_win32_variant_cache_put(const void *key, size_t key_size,
    e->hash = key_hash(key, key_size);
    e->key_size = key_size;
    e->blob_size = blob_size;
+   e->origin = origin ? *origin : (struct agx_win32_variant_origin){0};
    e->chain = e->newer = e->older = NULL;
    memcpy(entry_data(e), key, key_size);
    if (blob_size)

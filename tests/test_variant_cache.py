@@ -71,7 +71,7 @@ static void hook(const uint32_t *v, unsigned count) {
 
 static int lookup(const unsigned char *k, size_t n, const unsigned char *want, size_t want_size) {
    size_t size = 0;
-   void *blob = agx_win32_variant_cache_get(k, n, k + 4, &size);
+   void *blob = agx_win32_variant_cache_get(k, n, k + 4, &size, NULL);
    if (!blob) return 0;
    CHECK(size == want_size && !memcmp(blob, want, size));
    free(blob);
@@ -85,7 +85,7 @@ static void test_hit_and_planted_misses(void) {
    agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
    size_t n = make_key(k, 4 /* FRAGMENT */, 1, 1);
    CHECK(!lookup(k, n, blob, sizeof(blob)));          /* miss before store */
-   CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob)));
+   CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob), NULL));
    CHECK(lookup(k, n, blob, sizeof(blob)));            /* identical key: hit */
    /* planted key-incomplete lookup: the fs key omitted */
    size_t short_n = make_key(k2, 4, 1, 0);
@@ -102,7 +102,7 @@ static void test_hit_and_planted_misses(void) {
    /* last miss tag: the first 8 nir_blake3 bytes of the last lookup (k[n-1]^1) */
    CHECK(!memcmp(s.last_miss_tag, k + 4, 8));
    /* the same key again keeps the first entry */
-   CHECK(agx_win32_variant_cache_put(k, n, blob, 10));
+   CHECK(agx_win32_variant_cache_put(k, n, blob, 10, NULL));
    CHECK(lookup(k, n, blob, sizeof(blob)));
    agx_win32_variant_cache_stats(&s);
    CHECK(s.stores == 1 && s.entries == 1);
@@ -115,11 +115,11 @@ static void test_lru_and_budget(void) {
    make_key(b, 0, 11, 0); make_key(c, 0, 12, 0); make_key(d, 0, 13, 0);
    const size_t entry = n + sizeof(blob);
    agx_win32_variant_cache_reset_for_test(3 * entry);  /* room for three */
-   CHECK(agx_win32_variant_cache_put(a, n, blob, sizeof(blob)));
-   CHECK(agx_win32_variant_cache_put(b, n, blob, sizeof(blob)));
-   CHECK(agx_win32_variant_cache_put(c, n, blob, sizeof(blob)));
+   CHECK(agx_win32_variant_cache_put(a, n, blob, sizeof(blob), NULL));
+   CHECK(agx_win32_variant_cache_put(b, n, blob, sizeof(blob), NULL));
+   CHECK(agx_win32_variant_cache_put(c, n, blob, sizeof(blob), NULL));
    CHECK(lookup(a, n, blob, sizeof(blob)));            /* a is now newest */
-   CHECK(agx_win32_variant_cache_put(d, n, blob, sizeof(blob)));
+   CHECK(agx_win32_variant_cache_put(d, n, blob, sizeof(blob), NULL));
    agx_win32_variant_cache_stats(&s);
    CHECK(s.evictions == 1 && s.entries == 3 && s.bytes == 3 * entry);
    CHECK(!lookup(b, n, blob, sizeof(blob)));           /* least recent went */
@@ -129,12 +129,12 @@ static void test_lru_and_budget(void) {
    static unsigned char big[4096];
    unsigned char e[128];
    make_key(e, 0, 14, 0);
-   CHECK(!agx_win32_variant_cache_put(e, n, big, 3 * entry - n + 1));
+   CHECK(!agx_win32_variant_cache_put(e, n, big, 3 * entry - n + 1, NULL));
    agx_win32_variant_cache_stats(&s);
    CHECK(s.entries == 3 && s.evictions == 1 && s.stores == 4);
    CHECK(!lookup(e, n, big, 0));
    /* exactly the budget: stored, evicting all three */
-   CHECK(agx_win32_variant_cache_put(e, n, big, 3 * entry - n));
+   CHECK(agx_win32_variant_cache_put(e, n, big, 3 * entry - n, NULL));
    agx_win32_variant_cache_stats(&s);
    CHECK(s.entries == 1 && s.evictions == 4 && s.bytes == 3 * entry);
 }
@@ -145,7 +145,7 @@ static void test_hook(void) {
    AgxWin32VariantCacheHook = hook;
    hook_calls = 0;
    size_t n = make_key(k, 0, 20, 0);
-   CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob)));
+   CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob), NULL));
    for (int i = 0; i < 63; ++i) CHECK(lookup(k, n, blob, sizeof(blob)));
    CHECK(hook_calls == 0);
    unsigned char miss[128];
@@ -172,12 +172,12 @@ static void *worker(void *arg) {
       size_t n = make_key(k, 0, (unsigned char)(i % 200), 0);
       for (int j = 0; j < 64; ++j) blob[j] = (unsigned char)(i % 200 + j);
       size_t size = 0;
-      void *got = agx_win32_variant_cache_get(k, n, k + 4, &size);
+      void *got = agx_win32_variant_cache_get(k, n, k + 4, &size, NULL);
       if (got) {
          CHECK(size == sizeof(blob) && !memcmp(got, blob, size));
          free(got);
       } else {
-         CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob)));
+         CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob), NULL));
       }
       (void)id;
    }
@@ -203,14 +203,14 @@ int main(int argc, char **argv) {
    if (argc > 1 && !strcmp(argv[1], "lookup")) {
       /* process B: a key process A stored is not here */
       size_t size;
-      void *got = agx_win32_variant_cache_get(k, n, k + 4, &size);
+      void *got = agx_win32_variant_cache_get(k, n, k + 4, &size, NULL);
       struct agx_win32_variant_cache_stats s;
       agx_win32_variant_cache_stats(&s);
       printf("B miss=%d entries=%llu\n", got == NULL, (unsigned long long)s.entries);
       return got == NULL && s.entries == 0 ? 0 : 3;
    }
    if (argc > 1 && !strcmp(argv[1], "store-then-exec")) {
-      CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob)));
+      CHECK(agx_win32_variant_cache_put(k, n, blob, sizeof(blob), NULL));
       CHECK(lookup(k, n, blob, sizeof(blob)));          /* hit in process A */
       fflush(NULL);
       pid_t pid = fork();
@@ -353,6 +353,74 @@ static void same(const struct agx_compiled_shader *a, const struct agx_compiled_
    CHECK(a->stage == b->stage && a->so == b->so);
 }
 
+/* The D3D12 owner's side: the thread's current D3D shader and its rows. */
+static uint64_t current_shader;
+static unsigned compile_rows, hit_rows;
+static uint32_t compile_code_hash, hit_row[AGX_WIN32_VHIT_WORDS];
+static uint64_t shader_hook(unsigned stage) { CHECK(stage == MESA_SHADER_COMPUTE); return current_shader; }
+static void hit_hook(const uint32_t *v, unsigned count) {
+   CHECK(count == AGX_WIN32_VHIT_WORDS);
+   memcpy(hit_row, v, sizeof(hit_row)); hit_rows++;
+}
+/* agx_get_shader_variant's order: retrieve, else compile (one row) + store */
+static struct agx_compiled_shader *variant(struct agx_screen *screen,
+      const struct agx_uncompiled_shader *so, uint64_t d3d, unsigned char seed) {
+   union asahi_shader_key key; memset(&key, 0, sizeof(key));
+   current_shader = d3d;
+   struct agx_compiled_shader *c = agx_disk_cache_retrieve(screen, so, &key);
+   if (c) return c;
+   c = compile(screen, so, seed);
+   compile_rows++;
+   compile_code_hash = agx_win32_variant_code_hash(c->b.binary, c->b.info.binary_size);
+   agx_disk_cache_store(screen, so, &key, c);
+   return c;
+}
+
+/* EXP3205: 00b67a08ed9901f4 and ca9c46b7944a504d are different DXIL with
+ * equal NIR. The second one compiles nothing and must say whose code it got. */
+static void test_equal_nir_receipts(void) {
+   struct agx_screen screen = {{ .debug = 0x40, .features = 1 }};
+   const uint64_t a = 0xca9c46b7944a504dull, b = 0x00b67a08ed9901f4ull;
+   struct agx_uncompiled_shader so[4] = {{ MESA_SHADER_COMPUTE, {0} }};
+   for (int i = 0; i < BLAKE3_KEY_LEN; ++i) so[0].nir_blake3[i] = (uint8_t)(0xc6 + i);
+   so[1] = so[0]; so[2] = so[0]; so[3] = so[0]; so[2].nir_blake3[0] ^= 1; so[3].nir_blake3[1] ^= 1;
+   agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+   AgxWin32VariantCacheShaderHook = shader_hook; AgxWin32VariantCacheHitHook = hit_hook;
+   struct agx_compiled_shader *ca = variant(&screen, &so[0], a, 5);
+   CHECK(compile_rows == 1 && hit_rows == 0);
+   const uint32_t compiled_hash = compile_code_hash;
+   struct agx_compiled_shader *cb = variant(&screen, &so[1], b, 6);
+   CHECK(compile_rows == 1 && hit_rows == 1);           /* one compile, one hit */
+   CHECK(hit_row[AGX_WIN32_VHIT_SHADER_HI] == 0x00b67a08u && hit_row[AGX_WIN32_VHIT_SHADER_LO] == 0xed9901f4u);
+   CHECK(hit_row[AGX_WIN32_VHIT_SOURCE_HI] == 0xca9c46b7u && hit_row[AGX_WIN32_VHIT_SOURCE_LO] == 0x944a504du);
+   CHECK(hit_row[AGX_WIN32_VHIT_STAGE] == MESA_SHADER_COMPUTE);
+   CHECK(hit_row[AGX_WIN32_VHIT_NIR_LO] == 0xc9c8c7c6u && hit_row[AGX_WIN32_VHIT_NIR_HI] == 0xcdcccbcau);
+   CHECK(hit_row[AGX_WIN32_VHIT_CODE_SIZE] == ca->b.info.binary_size);
+   CHECK(hit_row[AGX_WIN32_VHIT_CODE_HASH] == compiled_hash &&
+         hit_row[AGX_WIN32_VHIT_SOURCE_CODE_HASH] == compiled_hash);
+   CHECK(!memcmp(cb->bo->map, ca->b.binary, ca->b.info.binary_size));
+   /* the entry keeps its first source: asking again as b, then as a */
+   agx_win32_free_read_shader(&screen.dev, variant(&screen, &so[1], b, 6));
+   agx_win32_free_read_shader(&screen.dev, variant(&screen, &so[0], a, 6));
+   CHECK(hit_rows == 3 && compile_rows == 1 && hit_row[AGX_WIN32_VHIT_SHADER_LO] == 0x944a504du &&
+         hit_row[AGX_WIN32_VHIT_SOURCE_LO] == 0x944a504du);
+   /* different NIR: a compile row, no hit row */
+   variant(&screen, &so[2], b, 7);
+   CHECK(compile_rows == 2 && hit_rows == 3 && compile_code_hash != compiled_hash);
+   /* receipts off: hits still work, nothing is reported or recorded */
+   AgxWin32VariantCacheShaderHook = NULL; AgxWin32VariantCacheHitHook = NULL;
+   variant(&screen, &so[3], a, 8);
+   agx_win32_free_read_shader(&screen.dev, variant(&screen, &so[3], b, 8));
+   CHECK(compile_rows == 3 && hit_rows == 3);
+   /* switched on later: the source of that older entry is unknown, not wrong */
+   AgxWin32VariantCacheShaderHook = shader_hook; AgxWin32VariantCacheHitHook = hit_hook;
+   agx_win32_free_read_shader(&screen.dev, variant(&screen, &so[3], b, 8));
+   CHECK(hit_rows == 4 && !hit_row[AGX_WIN32_VHIT_SOURCE_HI] && !hit_row[AGX_WIN32_VHIT_SOURCE_LO] &&
+         !hit_row[AGX_WIN32_VHIT_SOURCE_CODE_HASH] && hit_row[AGX_WIN32_VHIT_CODE_HASH]);
+   AgxWin32VariantCacheShaderHook = NULL; AgxWin32VariantCacheHitHook = NULL;
+   printf("equal NIR: one compile row, one hit row\n");
+}
+
 int main(void) {
    struct agx_screen screen = {{ .debug = 0x40, .features = 0 }};
    struct agx_uncompiled_shader fs = { MESA_SHADER_FRAGMENT, {0} }, vs = { MESA_SHADER_VERTEX, {0} };
@@ -426,6 +494,7 @@ int main(void) {
 
    agx_win32_variant_cache_stats(&s);
    CHECK(s.stores == 2 && s.entries == 2 && s.hits == 3);
+   test_equal_nir_receipts();
    printf("replay OK hits=%llu misses=%llu\n", (unsigned long long)s.hits,
           (unsigned long long)s.misses);
    return 0;
@@ -475,6 +544,19 @@ class VariantCacheStore(unittest.TestCase):
                           text, re.S).group(1)
         self.assertNotIn("agx_win32_variant_cache.c", gpuva)
 
+    def test_hit_receipt_has_the_compile_receipts_switch(self):
+        """Installed only where shader statistics are; D3D10 has neither."""
+        text = D3D12.read_text()
+        for hook, owner in (("ShaderHook", "owner_variant_shader"), ("HitHook", "owner_variant_hit")):
+            self.assertIn(f"AgxWin32VariantCache{hook} = AdmissionUmdMeasureEnabled() ? {owner} : NULL;", text)
+            self.assertNotIn("AgxWin32VariantCache" + hook, D3D10.read_text())
+        self.assertRegex(text, r"static void install_shader_stats\([^)]*\) \{\n[^\n]*!AdmissionUmdMeasureEnabled\(\)\) return;")
+        self.assertEqual(text.count('AdmissionUmdDiagnostic("measure-d3d12-cache-hit"'), 1)
+        words = re.search(r"enum agx_win32_variant_hit_word \{(.*?)\};", (WINSYS / "agx_win32_variant_cache.h").read_text(), re.S)
+        names = re.findall(r"AGX_WIN32_VHIT_\w+", re.sub(r"/\*.*?\*/", "", words.group(1), flags=re.S))
+        self.assertEqual((names[-1], len(names) - 1), ("AGX_WIN32_VHIT_WORDS", 10))
+        self.assertRegex(text, r"static void owner_variant_hit\([^)]*\) \{\n  UINT words\[10\]")
+
     def test_owners_report_measure_variant_cache(self):
         for path, install in ((D3D10, "AgxWin32VariantCacheHook=AgxD3d10VariantCacheReceipt;"),
                               (D3D12, "AgxWin32VariantCacheHook = AdmissionUmdMeasureEnabled() ? "
@@ -507,7 +589,7 @@ class VariantCacheProjection(unittest.TestCase):
         header = self.read("src/gallium/drivers/asahi/agx_disk_cache.h")
         state = self.read("src/gallium/drivers/asahi/agx_state.c")
         self.assertIn('#include "agx_win32_variant_cache.h"', cache)
-        self.assertIn("agx_win32_variant_cache_put(data, size, blob.data, blob.size)",
+        self.assertIn("agx_win32_variant_cache_put(data, size, blob.data, blob.size, &origin)",
                       function(cache, "agx_disk_cache_store"))
         self.assertIn("agx_win32_variant_cache_get(data, size, uncompiled->nir_blake3",
                       function(cache, "agx_disk_cache_retrieve"))
@@ -550,6 +632,7 @@ class VariantCacheProjection(unittest.TestCase):
                                   includes=[Path(tmp), WINSYS, mesa / "src", mesa / "include",
                                             mesa / "src/util"])
             self.assertIn("replay OK", out)
+            self.assertIn("equal NIR: one compile row, one hit row", out)
 
 
 # Compile-time sources: everything agx_compile_variant can build a program
