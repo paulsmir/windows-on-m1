@@ -108087,3 +108087,10 @@ EXP3203 HARDWARE ACTUAL 2026-12-22T14:34Z (M3 standalone replay, boot.bin 71bbc5
 - Alive: proxy yes; display / USB input / Wi-Fi / storage in Windows not applicable (no guest). ESP, NVRAM and partitions not written by the launcher.
 - Verdict: REJECTED for this image (the replay does not reach guest entry); the C-only configuration, golden contract to POST_HV_INIT and the Wi-Fi segment are confirmed. Next: the m1n1 session decides between a rerun of the same image with the monitor attached at the detach, and a fix; bench recovery first.
 - Hashes: console.raw 4bd5fec428ea2217, full-chainload.log ed39e15cbd588350, dcpprobe.log dc0f8ce84c76b703, dcpprobe.py 7d97b124f5da90ab.
+
+EXP3204 HARDWARE BEFORE 2026-12-22T14:35:52Z:
+std bridge boot on STANDING 3086: recovery after the EXP3203 M3 replay stopped at stage READY without guest entry.
+- WHY: EXP3203 left the machine at the failed image's proxy; the documented recovery is a proxy reboot, then std-l1prod.sh. Proxy rebooted (p.reboot) and answered again before this entry. Variable changed: none (standing pair, no package change); unmeasured.
+- Launch: std-bridge.sh -> std-l1prod.sh 92e3ba4d, m1n1 23e826a5 + Mu 170a91b4, 3204 EXP3204-std, from HOME.
+- Expected: CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3086.0, HV log shows AGX scanout ABI v2 enabled and IOMFB guest surface latched (the two lines missing in EXP3203), no 1001. Failure: no SSH, Code 43 or the DCP backend unavailable line here too -> stop and report. Evidence .local/experiments/EXP3204-std/.
+- Launcher launch-kbd3204.sh sha256 5de9b5f69d935a40 (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d23a9b790.
