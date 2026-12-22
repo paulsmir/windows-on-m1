@@ -552,5 +552,198 @@ class VariantCacheProjection(unittest.TestCase):
             self.assertIn("replay OK", out)
 
 
+# Compile-time sources: everything agx_compile_variant can build a program
+# from. A definition is keyed by its name; an identifier naming another
+# definition is an edge (NIR passes are passed by name, not called).
+COMPILE_SOURCES = ("src/asahi/compiler/*.c", "src/asahi/compiler/*.h",
+                   "src/asahi/lib/*.c", "src/asahi/lib/*.h",
+                   "src/asahi/libagx/*.cl", "src/asahi/libagx/*.h",
+                   "src/poly/*.h", "src/poly/nir/*.c", "src/poly/nir/*.h",
+                   "src/poly/cl/*.cl", "src/poly/cl/*.h",
+                   "src/gallium/drivers/asahi/*.c", "src/gallium/drivers/asahi/*.h")
+SINK_MACRO = re.compile(r"\b(AGX_ZERO_PAGE_ADDRESS|AGX_SCRATCH_PAGE_ADDRESS|agx_win32_(zero|scratch)_page_va)\b")
+SINK_INTRINSIC = re.compile(r"\b(nir_load_ro_sink_address_poly|nir_ro_to_rw_poly)\b")
+KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "do", "else"}
+
+
+def strip_comments(text):
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    return re.sub(r"//[^\n]*", " ", text)
+
+
+def definitions(text):
+    """{name: body} of the function definitions of one comment-free C/CL file."""
+    out = {}
+    for m in re.finditer(r"^(?:[A-Za-z_][^;{}#\n]*?[\s*])?([A-Za-z_]\w*)\(", text, re.M):
+        name, pos, depth = m.group(1), m.end(), 1
+        if name in KEYWORDS:
+            continue
+        while depth and pos < len(text):
+            depth += {"(": 1, ")": -1}.get(text[pos], 0)
+            pos += 1
+        opening = re.match(r"\s*\{", text[pos:])
+        if not opening:
+            continue
+        start = pos = pos + opening.end()
+        depth = 1
+        while depth and pos < len(text):
+            depth += {"{": 1, "}": -1}.get(text[pos], 0)
+            pos += 1
+        out[name] = out.get(name, "") + text[start:pos - 1]
+    # KERNEL(n) entry points and macro-generated names stay out: they are
+    # driver programs, never a pass or library call of a variant compile.
+    return out
+
+
+def reachable(graph, roots):
+    seen, todo, parent = set(), list(roots), {}
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for callee in set(re.findall(r"\b[A-Za-z_]\w*\b", graph.get(name, ""))):
+            if callee in graph and callee not in seen:
+                parent.setdefault(callee, name)
+                todo.append(callee)
+    return seen, parent
+
+
+def path_to(name, parent):
+    steps = [name]
+    while steps[-1] in parent and len(steps) < 40:
+        steps.append(parent[steps[-1]])
+    return " <- ".join(steps)
+
+
+def sink_leaks(graph, cl_functions):
+    """Ways a cached variant could carry a device's zero/scratch page address.
+
+    The addresses are per device (EXP1069) and are immediates in the binary;
+    the cache outlives the device and its key does not name them, so a hit in
+    a second device would read the first device's memory without an error.
+    """
+    leaks = []
+    variant = graph["agx_compile_variant"]
+    gs = re.search(r"\} else if \(nir->info\.stage == MESA_SHADER_GEOMETRY\) \{(.*?)"
+                   r"\} else if \(nir->info\.stage == MESA_SHADER_FRAGMENT\)", variant, re.S)
+    if not gs:
+        return ["agx_compile_variant: the GEOMETRY branch moved"]
+    # GEOMETRY (and the count/copy/pre-GS programs only it creates) is never
+    # stored: its lowering is the one branch allowed to emit a sink address.
+    cached = dict(graph)
+    cached["agx_compile_variant"] = variant.replace(gs.group(1), "")
+    seen, parent = reachable(cached, ("agx_compile_variant", "agx_shader_initialize"))
+    for name in sorted(seen):
+        body = cached[name]
+        if SINK_INTRINSIC.search(body):
+            leaks.append("sink intrinsic in a cached variant: " + path_to(name, parent))
+        # lower_sink_address is the lowering of the intrinsics above: without
+        # one in the program it emits nothing. CL sees Mesa's constants.
+        if SINK_MACRO.search(body) and name != "lower_sink_address" and name not in cl_functions:
+            leaks.append("sink address in a cached variant: " + path_to(name, parent))
+    # Only a variant may be stored: no kernel, meta or auxiliary program.
+    for callee, allowed in (("agx_disk_cache_store", {"agx_get_shader_variant"}),
+                            ("agx_win32_variant_cache_put", {"agx_disk_cache_store"})):
+        callers = {n for n, b in graph.items() if re.search(r"\b" + callee + r"\b", b)}
+        if callers != allowed:
+            leaks.append(f"{callee} is reached from {sorted(callers)}, expected {sorted(allowed)}")
+    # agx_win32_variant_key gives GEOMETRY no key, and no key means no put.
+    key = graph.get("agx_win32_variant_key", "")
+    if not re.search(r"type == MESA_SHADER_GEOMETRY\)\s*return 0;", key):
+        leaks.append("agx_win32_variant_key does not refuse GEOMETRY")
+    if not re.search(r"size = agx_win32_variant_key\([^;]*;\s*if \(!size\)\s*return;.*"
+                     r"agx_win32_variant_cache_put\(data, size,", graph.get("agx_disk_cache_store", ""), re.S):
+        leaks.append("agx_disk_cache_store puts without a key")
+    return leaks
+
+
+class VariantCacheDeviceAddresses(unittest.TestCase):
+    """No program carrying a per-device zero/scratch page address is stored."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory(prefix="vcache-sink-")
+        cls.out = project(Path(cls._tmp.name) / "out")
+        cls.graph, cls.cl = {}, set()
+        if cls.out is None:
+            return
+        mesa = local_tree("reference", "mesa")
+        files = {}
+        for base in (mesa, cls.out):               # the projection wins
+            for pattern in COMPILE_SOURCES:
+                files.update((p.relative_to(base), p) for p in base.glob(pattern))
+        for relative, path in files.items():
+            found = definitions(strip_comments(path.read_text(errors="replace")))
+            for name, body in found.items():
+                cls.graph[name] = cls.graph.get(name, "") + body
+            if "libagx" in relative.parts or relative.parts[1:2] == ("poly",) and "nir" not in relative.parts:
+                cls.cl.update(found)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        if self.out is None:
+            self.skipTest("reference Mesa tree not available")
+
+    def planted(self, name, old, new):
+        graph = dict(self.graph)
+        self.assertIn(old, graph[name])
+        graph[name] = graph[name].replace(old, new, 1)
+        return sink_leaks(graph, self.cl)
+
+    def test_no_sink_address_reaches_the_store(self):
+        self.assertEqual(sink_leaks(self.graph, self.cl), [])
+
+    def test_the_scan_sees_the_code_it_judges(self):
+        """An empty or broken graph must not pass as 'no leak'."""
+        self.assertTrue(SINK_INTRINSIC.search(self.graph["poly_index_buffer"]))
+        self.assertTrue(SINK_MACRO.search(self.graph["lower_sink_address"]))
+        seen, _ = reachable(self.graph, ("agx_compile_variant", "agx_shader_initialize"))
+        for name in ("agx_compile_nir", "agx_compile_shader_nir", "lower_sink_address",
+                     "poly_nir_lower_gs", "poly_nir_lower_vs_before_gs", "poly_nir_lower_tcs",
+                     "poly_nir_lower_tes", "poly_load_index", "libagx_txs",
+                     "agx_nir_lower_fs_output_to_epilog"):
+            self.assertIn(name, seen)
+
+    def test_offline_kernels_see_the_constant_page(self):
+        """CL library code is generated without _WIN32: a constant, not a VA."""
+        abi = (self.out / "src/asahi/lib/agx_abi.h").read_text()
+        self.assertRegex(abi, r"#else\n#define AGX_ZERO_PAGE_ADDRESS \(\(\(uint64_t\)1\) << 32\)\n#endif")
+
+    def test_planted_leaks_are_found(self):
+        address, intrinsic = "sink address in a cached variant", "sink intrinsic in a cached variant"
+        cases = (
+            # the software-VS index load starts using the sink
+            ("poly_load_index", "id = 0;", "id = 0; index_buffer = poly_index_buffer(index_buffer, 0, 0, 4);",
+             intrinsic + ": poly_index_buffer"),
+            # a pass of an ordinary variant emits the address itself
+            ("agx_nir_lower_sample_mask", "", "nir_imm_int64(b, AGX_SCRATCH_PAGE_ADDRESS);",
+             address + ": agx_nir_lower_sample_mask"),
+            # tessellation control gains a read-write sink
+            ("poly_nir_lower_tcs", "", "nir_ro_to_rw_poly(b, x);", intrinsic + ": poly_nir_lower_tcs"),
+            # the geometry lowering moves into the vertex branch
+            ("agx_compile_variant", "NIR_PASS(_, nir, poly_nir_lower_vs_before_gs);",
+             "NIR_PASS(_, nir, poly_nir_lower_gs, &gs_count, &gs_copy, &pre_gs, &gs_info);",
+             intrinsic + ": poly_pre_gs"),
+            # a driver kernel or meta shader is stored
+            ("agx_build_meta_shader_internal", "", "agx_disk_cache_store(screen, so, key, shader);",
+             "agx_disk_cache_store is reached from"),
+            ("agx_compile_nir", "", "agx_win32_variant_cache_put(data, size, blob, n);",
+             "agx_win32_variant_cache_put is reached from"),
+            # geometry becomes cacheable
+            ("agx_win32_variant_key", "MESA_SHADER_GEOMETRY", "MESA_SHADER_TASK",
+             "agx_win32_variant_key does not refuse GEOMETRY"),
+            ("agx_disk_cache_store", "if (!size)", "if (0)", "agx_disk_cache_store puts without a key"),
+        )
+        clean = sink_leaks(self.graph, self.cl)
+        for name, old, new, expected in cases:
+            with self.subTest(function=name):
+                found = [leak for leak in self.planted(name, old, new) if leak not in clean]
+                self.assertTrue(any(leak.startswith(expected) for leak in found), found)
+
+
 if __name__ == "__main__":
     unittest.main()
