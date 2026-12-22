@@ -21,4 +21,15 @@ class RequiredFormatsTests(unittest.TestCase):
  def test_unproven_lowering_rejected(self):
   v=json.loads(CONTRACT.read_text());v['entries'][1]['representations']=['invented-lowered'];r=self.run_value(v)
   self.assertNotEqual(r.returncode,0);self.assertIn('lowered set',r.stderr)
+ def test_unknown_evidence_run_rejected(self):
+  v=json.loads(CONTRACT.read_text());v['entries'][1]['evidence']=['investigation/evidence/AD04-runtime-closure/never-ran'];r=self.run_value(v)
+  self.assertNotEqual(r.returncode,0);self.assertIn(v['entries'][1]['format']+' evidence',r.stderr)
+ def test_failed_evidence_run_rejected(self):
+  sys.path.insert(0,str(ROOT/'tools'))
+  import verify_apple_agx_required_formats as m
+  source,runs=m.evidence_runs(ROOT);path=json.loads(CONTRACT.read_text())['subresource_evidence']
+  self.assertTrue(m.evidence_passed(path,source,runs))
+  for key in ('build_exit','execution_exit'):
+   bad=copy.deepcopy(runs);bad[path[len(source):]][key]=1
+   self.assertFalse(m.evidence_passed(path,source,bad),key)
 if __name__=='__main__':unittest.main()

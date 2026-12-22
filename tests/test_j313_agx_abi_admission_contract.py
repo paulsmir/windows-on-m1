@@ -3,6 +3,8 @@ from pathlib import Path
 import re
 import unittest
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.generate_j313_agx_abi_admission import (
     load_admission_contract,
     render_asl_include,

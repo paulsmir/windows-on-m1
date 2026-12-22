@@ -30,21 +30,9 @@ test_agx_m1n1_queue_backend  # rotted outside the gate (module matched no defaul
 test_agx_m1n1_render_backend  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_agx_queue_gate  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_agx_render_gate  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_air_serial_guard.AirSerialGuardTests.test_busy_port_rejects_before_command  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_air_serial_guard.AirSerialGuardTests.test_lock_rejects_before_command  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_ans_dart_census  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_direct_contract.AnsDirectContract.test_acpi_direct_variant  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_direct_contract.AnsDirectContract.test_guest_interrupt_is_unique  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_direct_contract.AnsDirectContract.test_portable_suites_pass  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_ans_gate_receipts  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_installed_boot.InstalledBoot.test_dsc_pins_the_recorded_windows_esp  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_ans_launch_lock  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_launcher_mode.AnsDirectHypervisorArmingTests.test_direct_and_window_are_exclusive  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_launcher_mode.AnsDirectHypervisorArmingTests.test_direct_arms_el2_once_after_broker_mapping  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_launcher_mode.AnsDirectHypervisorArmingTests.test_direct_value_is_strict_and_rejection_is_fatal  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_launcher_mode.AnsDirectHypervisorArmingTests.test_window_path_unchanged_without_direct  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_mu_broker_window.MuBrokerWindow.test_memory_map_adds_device_entry_with_capacity  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_ans_mu_broker_window.MuBrokerWindow.test_native_dsc_maps_exact_broker_window  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_ans_qualification  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_ans_raw_pattern.RawPatternTests.test_c_and_python_blocks_identical  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_ans_snapshot  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
@@ -138,7 +126,6 @@ test_gpuva_worker_submit_gate.GpuvaWorkerSubmitGateTests.test_ready_g3_work_and_
 test_hang_telemetry  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_hv_carveout_census.PreconditionTests.test_ranges_match_policy_on_fixture  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_j313_agx_g2_contract.J313AgxG2ContractTests.test_generated_m1n1_policy_header_is_exact_and_deterministic  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_j313_ans_contract.AnsContractTests.test_outputs_match_canonical_config  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_kd_reboot  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_proxy_event_checksum  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_public_documentation.PublicDocumentationTests.test_native_apple_input_guide_is_installable_and_hardware_validated  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
@@ -146,5 +133,6 @@ test_r145_allocation_intent.R145AllocationIntent.test_real_kmd_copy_lifetime_and
 test_r148_shared_retirement.SharedRetirement.test_frontend_flush_releases_only_native_retired_shared_resources  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_r150_backend_identity.R150BackendIdentityTests.test_worker_identity_survives_g3_begin_job_and_runtime_validation  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_rc106_vidpn_scaled_modes.VidPnScaledModeTests.test_production_vidpn_ddis_against_fake_manager  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
-test_repository_hygiene.RepositoryHygieneTests.test_public_tooling_is_english_and_location_independent  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
 test_standalone_monitor  # rotted outside the gate (module matched no default pattern until 2026-11-13); triage pending
+test_j313_agx_abi_admission_contract.J313AgxAbiAdmissionContractTests.test_all_generated_outputs_are_checked_in_and_exact  # needs Mu commit 95263b9785 (J313_AGX_MAILBOX_IRQ); the mu pin 4ffc47444f lacks it, since 9b64ec9a3 2026-11-08; goes away when the pin moves to a Mu with that option
+test_render_irq_completion_step1.MailboxInterruptContractTests.test_mu_flag_defaults_off_and_only_adds_the_aslpp_define  # needs Mu commit 95263b9785 (J313_AGX_MAILBOX_IRQ); the mu pin 4ffc47444f lacks it, since 9b64ec9a3 2026-11-08; goes away when the pin moves to a Mu with that option
