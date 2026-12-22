@@ -10,7 +10,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.esp_census import BASIC_TYPE, ESP_TYPE, READ_PS, ImageReader, census  # noqa: E402
+from tools.esp_census import (BASIC_TYPE, ESP_TYPE, READ_PS, CensusError, ImageReader, SshReader,  # noqa: E402
+                              census)  # noqa: E402
 
 SECTOR, CLUSTERS, EOC = 4096, 200, 0x0FFFFFFF
 
@@ -104,6 +105,45 @@ class EspCensusTests(unittest.TestCase):
         for name, raw in cases.items():
             with self.subTest(name):
                 self.assertNotEqual(self.run_census(raw)[0], [])
+
+    def test_drive_without_a_size(self):
+        """The Air lists an empty USB reader as "DISK 1 " (first run, 2026-12-22)."""
+        volume, _ = fat32("EFI - SECON", {(M1N1, BOOT): IMAGE})
+        raw = disk((ESP_TYPE, volume))
+        raw += bytes(-len(raw) % 8192)
+        with tempfile.TemporaryDirectory() as directory:
+            ssh, image = Path(directory) / "ssh", Path(directory) / "disk.img"
+            image.write_bytes(raw)
+            for error, expected in (("80070015", []), ("80070005", ["disk 1 not readable as GPT"])):
+                ssh.write_text(f"""#!{sys.executable}
+import base64, sys
+script = base64.b64decode(sys.argv[1].split()[-1]).decode("utf-16-le")
+if "Win32_DiskDrive" in script:
+    print("DISK 0 {len(raw)}\\r\\nDISK 1 \\r\\nEND\\r")
+    sys.exit()
+number, *ranges = sys.stdin.read().splitlines()
+if number == "1":
+    print("ERROR {error}")
+    sys.exit(1)
+with open({str(image)!r}, "rb") as stream:
+    for line in ranges:
+        offset, length = map(int, line.split())
+        stream.seek(offset)
+        print("DATA " + base64.b64encode(stream.read(length)).decode())
+print("END")
+""")
+                ssh.chmod(0o755)
+                lines = []
+                self.assertEqual(census(SshReader(str(ssh)), lines.append), expected)
+                self.assertIn(hashlib.sha256(IMAGE).hexdigest(), "\n".join(lines))
+                self.assertEqual("DISK 1: no medium, skipped" in lines, not expected)
+
+    def test_strange_disk_list_stops(self):
+        reader = SshReader("unused")
+        for lines in ([], ["DISK"], ["DISK x 5"], ["DISK 0 1 2"], ["noise"]):
+            reader._run = lambda script, stdin, lines=lines: lines
+            with self.subTest(lines), self.assertRaises(CensusError):
+                reader.disks()
 
     def test_windows_side_only_opens_for_reading(self):
         self.assertIn("[uint32]2147483648, 3, [IntPtr]::Zero, 3,", READ_PS)  # GENERIC_READ ... OPEN_EXISTING

@@ -10,6 +10,7 @@ The only file activity in Windows is PowerShell's own temporary files for Add-Ty
 
 Every partition is listed.  A candidate is a FAT32 volume labelled "EFI - SECON" or one holding a boot.bin.
 PASS needs exactly one candidate, with that label, and exactly one boot.bin, in m1n1.  Anything else is STOP (exit 1).
+A drive that Windows reports as holding no medium (an empty card reader) is listed and skipped.
 macOS volumes (APFS) are listed but not searched: m1n1 copies inside Preboot are not visible to this tool.
 
 --image FILE reads a raw disk image instead of the Air (for tests).
@@ -48,7 +49,7 @@ public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(stri
 '@
 $q = [Console]::In.ReadToEnd().Split([char[]]"`r`n", [StringSplitOptions]::RemoveEmptyEntries)
 $h = [W.K]::CreateFileW('\\.\PhysicalDrive' + [int]$q[0], [uint32]2147483648, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
-if ($h.IsInvalid) { throw ('open failed, error ' + [Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
+if ($h.IsInvalid) { 'ERROR 8007{0:X4}' -f [Runtime.InteropServices.Marshal]::GetLastWin32Error(); throw 'open failed' }
 $f = New-Object IO.FileStream($h, [IO.FileAccess]::Read, 4096)
 try {
   foreach ($r in $q[1..($q.Length - 1)]) {
@@ -59,13 +60,20 @@ try {
     while ($g -lt $b.Length) { $k = $f.Read($b, $g, $b.Length - $g); if ($k -le 0) { throw 'short read' }; $g += $k }
     [Console]::Out.WriteLine('DATA ' + [Convert]::ToBase64String($b))
   }
-} finally { $f.Close() }
+} catch { 'ERROR {0:X8}' -f $_.Exception.GetBaseException().HResult; throw } finally { $f.Close() }
 'END'
 """
 
 
 class CensusError(RuntimeError):
     """The disk could not be read or parsed completely."""
+
+
+class NoMediumError(CensusError):
+    """The drive holds no medium."""
+
+
+NO_MEDIUM = {"ERROR 80070015", "ERROR 80070458"}  # ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE
 
 
 class ImageReader:
@@ -99,12 +107,23 @@ class SshReader:
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise CensusError(f"ssh: {exc}") from exc
         lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if NO_MEDIUM & set(lines):
+            raise NoMediumError("no medium")
         if result.returncode or not lines or lines[-1] != "END":
             raise CensusError(f"Windows side failed, rc={result.returncode}: {result.stderr.strip()[-400:]}")
         return lines[:-1]
 
-    def disks(self) -> list[tuple[int, int]]:
-        return [(int(i), int(size)) for tag, i, size in (line.split() for line in self._run(LIST_PS, "")) if tag == "DISK"]
+    def disks(self) -> list[tuple[int, int | None]]:
+        """(number, size); the size is None when Windows reports none."""
+        out = []
+        for line in self._run(LIST_PS, ""):
+            tag, *fields = line.split()
+            if tag != "DISK" or len(fields) not in (1, 2) or not all(field.isdigit() for field in fields):
+                raise CensusError(f"unexpected disk line: {line}")
+            out.append((int(fields[0]), int(fields[1]) if len(fields) == 2 else None))
+        if not out:
+            raise CensusError("Windows listed no disk")
+        return out
 
     def read(self, disk: int, ranges: list[tuple[int, int]]) -> list[bytes]:
         lines = self._run(READ_PS, "\n".join([str(disk)] + [f"{o} {n}" for o, n in ranges]) + "\n")
@@ -247,6 +266,9 @@ def census(reader, say=print) -> list[str]:
     for disk, size in reader.disks():
         try:
             table = partitions(reader, disk)
+        except NoMediumError:
+            say(f"DISK {disk}: no medium, skipped")
+            continue
         except CensusError as exc:
             say(f"DISK {disk} {size} B: {exc}")
             stops.append(f"disk {disk} not readable as GPT")
