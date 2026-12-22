@@ -108012,3 +108012,68 @@ EXP3202 HARDWARE ACTUAL 2026-12-22T14:27Z (std bridge on STANDING 3086 after tha
 - Devices: APPL0002 OK 30.0.3086.0; Ethernet Up; Wi-Fi WLAN_CONNECT2 and guest Wi-Fi SSH OK, WFUP_DONE (adapter shows Disconnected in the event read before that connect); Bluetooth radio On, BtStatus 0x14; SMC DEV OK; only non-OK device ACPI APPL8900 (camera, package removed by design), CAM_LEFT 0.
 - Guest clock: the boot came up at 2026-12-17T17:11:15Z (about 4.9 days behind; no usable RTC time), corrected by w32time at 14:25:45Z. Timestamps in this boot before that are not wall time.
 - Verdict: confirmed, the volume and the bound 3086 survived the unclean stop. Guest left up. Next: M3 standalone replay (architect order 2026-12-22, item 3).
+
+EXP3203 HARDWARE BEFORE 2026-12-22T14:28Z (M3 standalone replay; architect order 2026-12-22, item 3; draft d8e556d1 below, released under this ID):
+- Bench facts at release: kit SHA256SUMS cc21f42f and shasum -c 7/7 OK, boot.bin 71bbc592, launcher 35484d19, preflight 7b271e3d PREFLIGHT PASS (manifest 0xc3f1), DRY_RUN_OK, no WOM1_* variable set; lld-ensure OK. Start state: EXP3202-std guest (STANDING 30.0.3086.0 bound), ordered restart to the proxy, then the raw chainload.
+- WHAT IS STILL UNKNOWN: whether a raw chainload of boot.bin (stage0 entry 0x800) reaches guest entry on hardware, and whether Windows comes up with no host-side configuration. RAM only: the ESP, NVRAM and disk partitions are not written by the launcher; the booted Windows writes its own volume as in any boot.
+- Guest checks after the boot (bench, report): SSH, APPL0002 OK 30.0.3086.0, ANS volume clean, Wi-Fi, keyboard / input devices, no 1001 / 4101. Not timed; other builds run on the host Mac. Stop rule: no SSH within 10 min after CHAINLOAD_DONE = failure, collect the monitor output, then recover. Evidence .local/experiments/EXP3203-m3/.
+- The draft's bench order line is superseded by the 2026-12-22 order. Recovery: proxy reboot, then std-l1prod.sh.
+Hypothesis: the standalone image (m1n1 standalone/standing-port da116beb,
+l1prod + STANDALONE_PROFILE=1, macho 67c10c6f) chainloaded as boot.bin from
+Running proxy reaches the standalone checkpoints with the EXP3163 golden
+contract reproduced (50/50 entries) and APCIE Wi-Fi segment 1 mapped.
+Single variable vs EXP3163: m1n1 source port (standing base 57541fa9 +
+8 cherry-picks + v2 golden + M2 Wi-Fi), packed with manifest bit 0x200.
+
+WHY THIS HYPOTHESIS:
+1. Host golden test: v2 golden from EXP3163 contract.bin (18b38a77...)
+   reproduces 50 entries, 0 missing, 24 HOST_TRAP design-owned.
+2. Default l1prod build of the port is byte-identical to 23e826a5 (standing),
+   so every assisted-path difference lives behind STANDALONE_PROFILE=1.
+3. Packer/pack test: flags equal STANDALONE_M1N1_BUILD_FLAGS, manifest
+   0xc3f1 in outer and nested headers, Wi-Fi marker present in stage1.
+
+Commits: root b36828ce (branch claude/optimistic-williams-06f86e, local),
+m1n1 da116beb (standalone/standing-port), Mu FD 170a91b4.
+Kit: /Volumes/pwdev/public_windows/.local/experiments/M3REPLAY-kit
+  SHA256SUMS cc21f42fa0f364017779b1bedf2866f0fc273dc43a16af0201eb2c55f802033e
+  boot.bin   71bbc5925af4087940407b1ea4ca25b661db7df0a30f8a54a397523c75c20ea1 (13981004 B, flags 0xc3f1)
+Launcher: .local/experiments/M3REPLAY-run/replay-m3.sh
+  35484d19a324f4c8d5607d72830c76fc60d8bf7024675874f3bb9d8c7d3549f7
+Preflight: .local/experiments/M3REPLAY-run/preflight-m3.sh
+  7b271e3df8d0f33315274ee82d1d5a6f020ab1a2331cd15db8f7f20f195192c3
+
+Launch: from Running proxy, env clean of WOM1_* (launcher refuses, rc 3):
+  bash .local/experiments/M3REPLAY-run/preflight-m3.sh
+  bash .local/experiments/M3REPLAY-run/replay-m3.sh
+  (chainload.py -r boot.bin via LCV2 proxyclient after shasum check of boot.bin;
+   standalone_monitor.py on the m1n1 ACM pair, MONITOR_S 1200)
+
+Expected checkpoint: monitor shows PRE_HV_INIT, POST_HV_INIT and the later
+standalone checkpoints; the Wi-Fi segment line (ECAM 0xbfe00000, BAR
+0xc0000000, INTx 695) appears; the guest reaches Windows boot.
+Failure criteria: no stage0 banner after chainload; refusal by the golden
+check; missing Wi-Fi segment line; hang before guest entry; bugcheck.
+Evidence: $b/monitor (launcher out dir), REPLAY_END line with PREFLIGHT and
+WIFI_SEGMENT counts, proxy/vUART logs.
+
+Deviations / known limits:
+- debug MONITOR bit 0x10 set (0xc3f1, not production 0xc3e1) for checkpoint
+  visibility; measured diagnostic only.
+- IOMFB_UTC_UPTIME is not in the build flags (per ruling); host anchor stays
+  in the replay.
+- Raw chainload of boot.bin is not hardware-verified. Offline: boot.bin
+  starts with stage0 (0xc0c000 B, 16K-aligned), word at 0x800 = 0xaa0003f3
+  (mov x19, x0, m1n1 entry); inner starts with stage1.
+- Bench chainlint.py does not apply as written: it expects a chainNNNN.sh with
+  a guest BOOTCALL and pre-kit guest gates (presence.sh, MoUsoCoreWorker,
+  diskgate2.sh, lastknown_fresh). This replay starts from Running proxy with
+  no running guest; those five checks fail by design. Replaced by
+  preflight-m3.sh (SUMS pin, shasum -c, no WOM1_*, bash -n, metadata flags =
+  STANDALONE_M1N1_BUILD_FLAGS, wifi_pcie true, manifest 0xc3f1, stage
+  prefixes): PREFLIGHT PASS; with WOM1_X=1 -> FAIL rc 1.
+- Launcher dry runs: DRY_RUN rc 0; WOM1_WIFI_PCIE=1 and empty WOM1_CPPC rc 3;
+  bad boot.bin pin rc 2.
+
+Recovery: proxy reboot to Running proxy, then std-l1prod.sh standard boot
+(assisted l1prod 23e826a5). No NVRAM write, no image install in this run.
