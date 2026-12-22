@@ -108485,3 +108485,10 @@ EXP3211 HARDWARE ACTUAL 2026-12-22T19:14Z (M3 standalone replay, fourth image, 3
 
 EXP3211 NOTE 2026-12-22T19:15Z (correction to the ACTUAL above):
 - The console monitor ran 1200 s, not the 2400 s planned, and ended at 19:04:39Z (run.log REPLAY_END monitor_s=1200). The values the ACTUAL calls at the end (v960, v887, v865, v695, swap_id 669, STORM and STUCK counts) are the last ones before 19:04:39Z. They cover the start, the smoke and the GravityMark run. The storage repeat at 19:07Z and the time until the ordered end have no console record; the guest answered over SSH and APPL0002 was OK at 19:13Z.
+
+EXP3212 HARDWARE BEFORE 2026-12-22T19:20:46Z:
+std bridge boot on STANDING 3088 after the EXP3211 M3 standalone replay (architect order 2026-12-22: ordered restart, std bridge, latch check).
+- WHY: EXP3211 (kit 4) started the GPU in a standalone boot. This boot shows whether the package, start latch and volume are undamaged on the standing pair before the next kit. WHY THIS HYPOTHESIS: the same bridge was healthy without a latch reset after two replays whose GPU start failed (EXP3207, EXP3209), and EXP3211 itself ended with APPL0002 OK, StartStatus 0 and a clean C: scan. Variable changed against EXP3211: the boot image only (standing assisted pair); no package change.
+- Launch: proxy freshly rebooted by the ordered restart at the end of EXP3211; std-bridge.sh -> std-l1prod.sh 92e3ba4d, m1n1 23e826a5 + Mu 170a91b4, 3212 EXP3212-std, from HOME.
+- Expected: CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3088.0, v960 in the thousands in the first window, C: not dirty, no 1001. If APPL0002 is refused by the start latch: read the receipts, reset the latch as documented, one more standing boot, all recorded. Failure: no SSH, Code 43 without a latch, dirty volume, v960 low: stop and report.
+- Why a separate boot: the K5 chain refuses a standalone session as its previous guest (lastknown_fresh7 FAIL, no launcher record), and that gate is not bypassed. No other readings (Pavel's GravityMark-only priority): K5 follows as EXP3213 in the next boot. Evidence .local/experiments/EXP3212-std/.
