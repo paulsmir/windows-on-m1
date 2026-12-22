@@ -108567,3 +108567,24 @@ BENCH ADDENDUM (EXP3214):
   only named the launcher script. The launcher now counts only a python process that runs it. The run continues at the launch step (k1-boot-resume3214.sh,
   chain3214r.sh); kit files, package, pair, words and order of arms are unchanged.
 - Launcher launch-kbd3214.sh sha256 579a7632adebd5de (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 910bdb4be.
+
+EXP3214 HARDWARE ACTUAL 2026-12-22T20:50Z (K5, KIT-K5r2-6da521d94, package 30.0.3080.0 over STANDING 3088; evidence .local/experiments/EXP3214-k1/evidence/gate/):
+- Start: two attempts did not boot. 19:40:12Z CHAIN3214_HOLD, my own dry run of another kit was seen in the start samples. Second arm, kit launch 19:46:22Z:
+  staging and the ordered end of EXP3212 done, then LAUNCH_WIFI_3214_FAIL run_uefi-running-without-ssh. No such run existed: the launcher searched all command
+  lines for the script name and matched another session's shell. The launcher now counts only a python process running the script.
+- DEVIATION: my waiting kit stopped, run continued at the launch step at 19:50:31Z with k1-boot-resume3214.sh and chain3214r.sh. Kit files, package, pair, words
+  and order unchanged. Settle ok after 129 s (N=2 M=2 cap 13). Chain end 20:46:30Z rc=0.
+- Gate arm: K5_GATE PASS_SORTED. All seven GravityMark runs VALID, all arm checks PASS, no failed arm. Suite 119/0. No GPU reset, no TDR, no bugcheck.
+- Q1 INCONCLUSIVE by the registered limits: gain +0.0932 ms on kernel 7aa43c6c (2.0010 -> 1.9078 ms, 4.7 %), between 0.087 and 0.115; drift 0.0108, limit 0.028.
+  The two order pairs give +0.0988 and +0.0877. The separate gains in their own boots (EXP3188 0.073, EXP3190 0.056) sum to 0.129, so about 72 % of the sum.
+  Left to Apple's binary m183: +0.3525 ms.
+- Q2 EXECUTION_BOUND: 64 extra multiply-adds per trip cost +0.3752 ms on kernel fc968f7a (1.6967 -> 2.0719), limit 0.12; drift 0.0200.
+- Split-mode frame rate, report only: A 21.630, LC 21.706, difference 0.076, below the drift of 0.104.
+- Cooling to 48 C: one wait of 32 s before arm a, none before the other five. No arm flagged.
+- Window check on the same traces, 14-34 s against 14-84 s: 7aa43c6c gain +0.0833 (+0.0933), A drift 0.0049 (0.0002), LC drift 0.0172 (0.0108);
+  fc968f7a drifts 0.0007 and 0.0143. Same sign and similar size, but not less noise. The registered limits apply to 14-84 s only.
+- Host: an Xcode and Simulator build of another project ran on the Mac during most arms (highest load 20.68, in arm a). Arm a2 ran without it and equals arm a
+  within 0.0002 ms, so no effect is visible. It was not controlled.
+- End: rollback, guard ACCEPT, 30.0.3088.0 staged and binding at the next boot; C: free 25748 MB; no leftovers.
+- Verdict: inconclusive on additivity, confirmed on Q2. The three words together save time on this kernel; whether the whole frame gains is the question of the
+  3089 pair. Not shown here: any effect on the unsplit frame or the score.
