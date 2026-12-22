@@ -634,6 +634,10 @@ source c7cac03a6:
 
 `DisableDDisplay` is left at the Windows default; the EXP3152 stage receipt records 0.
 
+**Crash latch and "Uninstall device".** After a crash during GPU start, or repeated unclean boots, the driver sets a latch
+in the device key and refuses to start. "Uninstall device" in Windows deletes that key, so this deliberate administrator action
+may clear the latch; a new crash sets it again.
+
 **Wi-Fi/BT data of the target (phase `wireless`, macOS, plain sh).**
 - Firmware: from the target's own `/usr/share/firmware`, for its board only (module-instance
   `shikoku`, chip 4378), using the grammar of the Wi-Fi line's `macos_firmware_extract.py`.
