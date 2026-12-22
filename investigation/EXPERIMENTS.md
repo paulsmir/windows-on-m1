@@ -108378,3 +108378,6 @@ BENCH ADDENDUM (EXP3210):
 - Since STD_DONE this guest has only run the read-only test scripts of EXP3209 and idled while the m1n1 session built kit 4 on the Mac; that build ends before the arm.
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; per-arm host table (armhost.py). Wi-Fi state is reported, not judged.
 - Launcher launch-kbd3210.sh sha256 b1d20d6e4e38b8ca (launch-kbd.sh 926af0006e844476); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1230e000c.
+
+EXP3209 NOTE 2026-12-22T18:33Z (correction to the EXP3209 ACTUAL, boot to explorer):
+- The Windows boot to explorer value of 7.6 s in the ACTUAL is too low. It used LastBootUpTime as read before the guest clock step of about 63 s, so the two times did not come from one clock. By the tick counter (desktime.ps1) the same boot took about 8 to 8.7 s. Use 8 to 9 s for the standing boot. No verdict changes.
