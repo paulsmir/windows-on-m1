@@ -108653,3 +108653,7 @@ EXP3216 HARDWARE ACTUAL 2026-12-22T21:58Z (FAST1, first run of the frame-switche
 - Limits: diagnostic package from the gpu/k4-cf line, times not compared with 3088; one process; no lever is promoted from this run.
 - End: rollback, guard ACCEPT, 30.0.3088.0 staged and binding at the next boot; C: free 24359 MB; no leftovers; no foreign heavy job on the host.
 - Verdict: confirmed, the mode measures variants in one unsplit process with errors far below 0.04 ms.
+
+EXP3216 CORRECTION 2026-12-22T21:59Z (to the EXP3216 ACTUAL and its commit subject): L4 is not one of our variants and not a compiler lever. It is Apple's binary
+m183 made slower on purpose with three of our code forms (L4-DISCRIMINATOR-SPEC-2026-12-22.md). -0.1020 ms means that this slowed Apple binary is still 0.102 ms faster than
+ours. The commit subject calls L4 the best own variant; that is wrong. The best own variant is L12 with -0.0839 ms. The numbers and the verdict do not change.
