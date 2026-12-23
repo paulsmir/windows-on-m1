@@ -108926,3 +108926,12 @@ EXP3223 ACTUAL 2026-12-23T01:02Z: CONFIRMED on hardware. On standing 3088, every
 - SRV2D, the most serious part: stores through a typed UAV land in front of the view. Word 8192 lies outside the view and must stay 0, but holds 0xb0000000; every store is shifted by the lost bytes. So the defect also writes over neighbouring data, inside the same buffer in this probe.
 - Defect class: STANDING 3088, any D3D12 program whose buffer view starts off a 16-byte boundary. Fix is in work by line 1 (remainder into buffer_offset_sw).
 - Guest program list (inventory.txt 44024f1a, 460 lines): D3D11 smoke, fl111, fl11 and D3D9 probes are present in icd-sys. The D3D12 sample programs and ModelViewer are NOT on the guest any more.
+
+EXP3225 HARDWARE BEFORE 2026-12-23T01:09:00Z:
+Reference for the other-application checks of the KEEP run, on STANDING 3088 (30.0.3088.0), in the boot of EXP3223 that is still up. No driver change, no restart.
+- PURPOSE (architect): the first collected package changes code for every D3D12 program. The KEEP run needs D3D11, D3D9 and ModelViewer results from 3088 to compare with. A reference, not a hypothesis test: a failure here is a fact about 3088 or about the old program.
+- Programs: agx_d3d11_smoke.exe (x86, 600 frames, last frame read back), agx_d3d9_probe_e1908_x86.exe (six lines), ModelViewerH (x64, MiniEngine, archive samples10.tgz from the Mac) for 45 s with two screenshots and its own frame log. Hashes in .local/keepref/PINS.
+- Not run: the small D3D12 samples (dropped by the architect for tonight), Counter-Strike and Portal 2 (no Steam permission). The old hash check compared program files, not pictures.
+- WHAT IS STILL UNKNOWN: whether the old programs still start on the guest and driver of today.
+- Expected: D3D11 PASS with 600 of 600 frames, D3D9 6 PASS, ModelViewer alive at 45 s with frame lines, app errors 0, resets 0. Failure: any FAIL line, an exit before 45 s, a reset or a crash dump.
+- Runner: bash .local/keepref/keepcheck.sh ref3088 .local/experiments/EXP3225-keepref/evidence. Writes to the guest under icd-sys only. Recovery: bench rules, standing pair.
