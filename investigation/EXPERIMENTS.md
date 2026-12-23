@@ -109764,3 +109764,13 @@ BENCH ADDENDUM (EXP3242):
 - Guest: the EXP3241-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3242.sh sha256 b81f44383308c97d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 73fa0ee6f.
+
+EXP3242 HARDWARE ACTUAL 2026-12-23T11:16:40Z: PASS, KEEP. Package 30.0.3097.0 (71251aa53, four new compiler switches off) passes every gate and stays bound. SRV2D, the step that rejected 3094 in EXP3226, passes.
+- Chain: armed 10:22:39Z, KIT_LAUNCH_ACTUAL 10:27:55Z, boot settle PASS 10:53:04Z (waited 20.0 min, MoUsoCoreWorker and AppX activity restarted the quiet timer), CHAIN3242_END rc=0 11:16:40Z. Kit c7184537, package SHA256SUMS a75e8a7b. Evidence .local/experiments/EXP3242-std/evidence.
+- Suite 126 / 0 on arm64 (10:32:49Z), x64 (11:12:50Z) and x86 (11:13:17Z). SRV steps 7 / 0 in all eight runs (switch 0: arm64 x3, x64, x86; default: arm64 x3). With SRV-1 on the probe counts wrapped=18 and 36, an answer it allows, the same numbers as in EXP3223 and EXP3226.
+- KEEPCHECK PASS: D3D11 ok, D3D9 6/0, ModelViewer alive at 45 s, application errors 0, dwm faults 0.
+- PERF p1 59.067, p2 58.831 VALID; PERF_GATE PASS worst=48.447 (+3.06%). FULL f1 9333, f2 9338 VALID, mean 9335.5. For comparison only, other boots: 3088 in EXP3210 9279 / 9289, mean 9284; the difference is +0.55 % and is a package figure across two boots, not a pair.
+- Shader reference PASS on p1 and p2: 176 rows equal, 1 by cache hit, of 177. ONE-LAUNCH PASS. POOL_EQUAL PASS runs=4 changed=0. Launch PASS: span 7677.5 ms (limit 10572.0), sum_ratio 1.02265.
+- GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2, disk breaches 0. Read-back PASS, guard ACCEPT. The edge hold was not needed in this run.
+- NOT CHECKED: Portal 2 (defect D1 open), Counter-Strike. STANDING.json is not changed by the kit; that is the architect's word.
+- Verdict: the hypothesis holds. Next: EXP3243, the suites with the switches on, on this boot.
