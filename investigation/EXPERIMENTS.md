@@ -109695,3 +109695,15 @@ EXP3239 HARDWARE NOTE 2026-12-23T09:30Z: one stall of 0.66 s in the timing proce
 - TRACE: no process submitted GPU work from about 48 ms to about 650 ms after the start of the gap. All GPU work queued before was finished about 45 ms into it. No GPU reset. The stall lies between two frames; the counted GPU times on both sides are normal (fc968f7a 1.44 to 1.73 ms, bdb1944a 0.78 to 1.24 ms).
 - LIKELY CAUSE, NOT PROVEN: the hourly Edge update task of the guest. It started at 08:48:39 and its installer logged an error at 08:48:43.8; the stall was at about 08:48:42.1 to 08:48:42.8 (from the process start time and the performance counter). The trace has no thread or flip data, so what held the thread is not known.
 - MEASURE: fast runs are not started when the timing process would cover the task. For FULL and KEEP kits a check before every GravityMark start is ready (edgehold-insert.py, tested on copies of three kits, not yet used on the bench). Nothing was changed in Windows. No further work unless it happens again.
+
+EXP3241 HARDWARE ACTUAL 2026-12-23T09:46Z: VALID. The cost model is UNDECIDED by the registered rule: three of the four predicted gains came, but ORDLAT1 on b1db88bf, the largest one it predicted, is a loss of 0.0044 +- 0.0011 ms. LAT1GAP8 is the best variant of bdb1944a so far, 0.0100 +- 0.0005 faster than NARORD.
+- Chain 09:23:50Z start, 09:46:32Z end, package 30.0.3091.0, kit 517a73a5. Suite 119 PASS, 0 FAIL. GPU resets none. b1db88bf 5 of 5 PASS_SORTED, bdb1944a 6 of 6 PASS_EXACT, WRONG refused. No low-memory wait.
+- b1db88bf, base ORD, 620 blocks, noise ORDb-ORD +0.0004 +- 0.0012: ORDLAT1 +0.0044 +- 0.0011 LOSS, ORDGAP8 +0.0022 +- 0.0011 NOT RESOLVED, PAD +0.1214 +- 0.0012.
+- bdb1944a, base NARORD, 460 blocks, noise NARORDb-NARORD +0.0000 +- 0.0004: GAP32 -0.0041 +- 0.0004 GAIN, LAT1 -0.0067 +- 0.0004 GAIN, LAT1GAP32 -0.0045 +- 0.0004 GAIN, LAT1GAP8 -0.0100 +- 0.0005 GAIN, PAD +0.1101 +- 0.0033.
+- Among the variants of bdb1944a: LAT1GAP8 against LAT1 -0.0030 +- 0.0004, LAT1GAP32 against LAT1 +0.0021 +- 0.0004. A gap of 8 helps on top of LAT1, a gap of 32 harms.
+- BY THE REGISTERED RULE one miss of four means undecided, more pairs needed. The model may not choose variants in the compiler yet.
+- BESIDE THE RULE, the order inside bdb1944a is wrong too: the model puts GAP32 first (-0.83 %) and LAT1 last (-0.10 %); measured, GAP32 gains least and LAT1 comes second after LAT1GAP8.
+- CONTROLS against older runs: bdb1944a NARORD against A -0.0846 +- 0.0025 (EXP3239 -0.0868, EXP3238 -0.0851), PAD +0.0254 (+0.0261, +0.0250), LAT1 against NARORD -0.0067 (EXP3239 -0.0063). b1db88bf ORD against A -0.0153 +- 0.0011 (EXP3237 -0.0132), PAD +0.1062 (+0.1072).
+- MEMORY: first process 3571 MB before the step, 4237 MB after it; the later processes started at 4557 and 4560 MB without the step.
+- LIMITS: paired time of one kernel's job each, not a frame rate.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
