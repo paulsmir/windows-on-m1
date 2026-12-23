@@ -110273,3 +110273,5 @@ EXP3252 HARDWARE ACTUAL 2026-12-23T21:42:01Z: PASS, KEEP. The package 30.0.3104.
 
 EXP3252 HARDWARE NOTE 2026-12-23T21:42:28Z: 3104 + m1n1 750619fa IS THE STANDING PAIR, by the architect's order of 2026-12-23 for a KEEP pass. Mu stays 170a91b4.
 - STANDING.json (sha256 89bc1a8afd2fa12e5d49132edc63e0cea51d870176d18a99be8c037b3d341cfb): accepted package 30.0.3104.0, previous 30.0.3103.0, both on m1n1 750619fa; the m1n1 entry and its previous 23e826a5 are unchanged. The pair list of 3103 still named 23e826a5 and now names 750619fa. Copy of the old file: STANDING.json.pre3104-20261223. Base folder BASE-3104-bench: its hash sheet equals the package SHA256SUMS. Fallback: 3103 with 750619fa, older 3098 with 23e826a5.
+
+EXP3251 HARDWARE NOTE 2026-12-23T21:42:37Z: the open point of the ACTUAL, answered by the architect's reading of the logs. Frame 2, off runs p1 p4 p5 against on runs p2 p3 p6: allocation 1.29 -> 0.83 s, scene escape (TVB growth) 0.57 -> 0.42 s, bind unchanged at about 0.32 s. Together that is about 0.61 of the 0.65 s by which frame 2 got shorter.
