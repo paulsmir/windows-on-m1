@@ -234,8 +234,11 @@ typedef struct _ADMISSION_POOL_SLAB_COST {
 } ADMISSION_POOL_SLAB_COST;
 
 typedef struct _ADMISSION_POOL_PARALLEL {
-  /* Fixed at pool start; 0: off. */
+  /* Helpers: threads, fixed at pool start; 0: off. Limit: how many of them a
+   * stock may use now, 0: no stock. The receipt export reads the switch
+   * again, so that one boot can compare both settings. */
   ULONG Helpers;
+  volatile LONG Limit;
   PVOID Threads[ADMISSION_POOL_PARALLEL_HELPERS];
   KSEMAPHORE Wake, Exited;
   volatile LONG Exit;
@@ -247,7 +250,7 @@ typedef struct _ADMISSION_POOL_PARALLEL {
   KSPIN_LOCK JobLock;
   KEVENT JobDone;
   BOOLEAN Open;
-  ULONG Joined, Active;
+  ULONG Joined, Active, Allowed;
   /* The open job: slots are claimed through Next, one writer each. */
   LONG Want;
   volatile LONG Next, Halt;
@@ -1001,7 +1004,7 @@ static VOID AdmissionPoolStockHelp(ADMISSION_POOL_RUNTIME *Pool) {
   KIRQL irql;
   ULONG worker = 0u;
   KeAcquireSpinLock(&job->JobLock, &irql);
-  if (job->Open && job->Joined < job->Helpers) {
+  if (job->Open && job->Joined < job->Allowed) {
     worker = ++job->Joined;
     ++job->Active;
   }
@@ -1025,7 +1028,8 @@ static ULONGLONG AdmissionPoolStockLocked(ADMISSION_POOL_RUNTIME *Pool,
   KIRQL irql;
   BOOLEAN wait;
   ULONG i, high, low;
-  if (job->Helpers == 0u || Missing < ADMISSION_POOL_PARALLEL_MIN_SLABS)
+  LONG limit = InterlockedCompareExchange(&job->Limit, 0, 0);
+  if (limit <= 0 || Missing < ADMISSION_POOL_PARALLEL_MIN_SLABS)
     return job->ReadyCount;
   if (Missing > ADMISSION_POOL_PARALLEL_MAX_SLABS)
     Missing = ADMISSION_POOL_PARALLEL_MAX_SLABS;
@@ -1053,9 +1057,10 @@ static ULONGLONG AdmissionPoolStockLocked(ADMISSION_POOL_RUNTIME *Pool,
   KeAcquireSpinLock(&job->JobLock, &irql);
   job->Joined = 0u;
   job->Active = 0u;
+  job->Allowed = (ULONG)limit;
   job->Open = TRUE;
   KeReleaseSpinLock(&job->JobLock, irql);
-  (void)KeReleaseSemaphore(&job->Wake, IO_NO_INCREMENT, (LONG)job->Helpers, FALSE);
+  (void)KeReleaseSemaphore(&job->Wake, IO_NO_INCREMENT, limit, FALSE);
   AdmissionPoolStockRun(Pool, 0u);
   KeAcquireSpinLock(&job->JobLock, &irql);
   job->Open = FALSE;
@@ -1117,7 +1122,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolTvbStock(
   BOOLEAN stocked;
   if (Context == NULL || Context->PoolDemand == NULL) return FALSE;
   pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
-  if (pool->Parallel.Helpers == 0u) return FALSE;
+  if (InterlockedCompareExchange(&pool->Parallel.Limit, 0, 0) <= 0) return FALSE;
   ExAcquireFastMutex(&pool->Lock);
   before = AdmissionPoolStockLocked(pool,
       AdmissionPoolSlabMissingPrivate(&pool->Slabs, Granules));
@@ -1139,24 +1144,29 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolTvbStockEnd(
   ExReleaseFastMutex(&pool->Lock);
 }
 
-/* Wom1PoolParallelReceipt: QWORDs version, bytes, helpers, stocks, slabs
+/* Wom1PoolParallelReceipt: QWORDs version, bytes, helpers allowed now, stocks, slabs
  * stocked, slabs unused, us summed over the allocation calls, wall us of the
  * stocks, longest stock us, stocks ended by a failed call, slabs made by
  * helpers, helper joins, stocks ended by low memory. Call us / wall us is
  * the parallelism reached. A busy pool lock skips this one export. */
+static ULONG AdmissionPoolParallelHelpers(ADMISSION_CONTEXT *Context);
 _Use_decl_annotations_ VOID AdmissionMemoryPoolParallelExport(
     ADMISSION_CONTEXT *Context, HANDLE Key) {
   ADMISSION_POOL_RUNTIME *pool;
   UNICODE_STRING name;
   ULONGLONG words[13];
+  ULONG helpers;
   if (Context == NULL || Context->PoolDemand == NULL || Key == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL)
     return;
   pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+  helpers = AdmissionPoolParallelHelpers(Context);
   if (!ExTryToAcquireFastMutex(&pool->Lock)) return;
+  if (helpers > pool->Parallel.Helpers) helpers = pool->Parallel.Helpers;
+  InterlockedExchange(&pool->Parallel.Limit, (LONG)helpers);
   words[0] = ADMISSION_POOL_PARALLEL_RECEIPT_VERSION;
   words[1] = sizeof(words);
-  words[2] = pool->Parallel.Helpers;
+  words[2] = helpers;
   words[3] = pool->Parallel.Stocks;
   words[4] = pool->Parallel.Stocked;
   words[5] = pool->Parallel.Unused;
@@ -1683,6 +1693,7 @@ static VOID AdmissionPoolParallelJoin(ADMISSION_POOL_RUNTIME *Pool,
     job->Threads[i] = NULL;
   }
   job->Helpers = 0u;
+  InterlockedExchange(&job->Limit, 0);
 }
 
 /* PASSIVE_LEVEL, before the pool is published. Without its threads the pool
@@ -1714,8 +1725,10 @@ static VOID AdmissionPoolParallelStart(ADMISSION_POOL_RUNTIME *Pool,
   }
   if (failed)
     AdmissionPoolParallelJoin(Pool, created);
-  else
+  else {
     job->Helpers = created;
+    InterlockedExchange(&job->Limit, (LONG)created);
+  }
 }
 
 /* No reclaim runs past this point: no new arm or queue, the armed timer

@@ -269,6 +269,9 @@ int main(void) {
   }
 
   /* Fewer threads than asked, and none at all. */
+  /* The live limit: 0 allocates one by one with the threads idle, 1 lets one help. */
+  start(3); pool.Parallel.Limit = 0; assert(reserve(64, &why) && live == 64 && !pool.Parallel.Stocks); stop();
+  start(3); pool.Parallel.Limit = 1; assert(reserve(64, &why) && live == 64 && pool.Parallel.Stocks == 1 && pool.Parallel.HelperJoins <= 1); stop();
   thread_limit = 1; start(3); assert(pool.Parallel.Helpers == 1 && reserve(64, &why) && live == 64); stop();
   thread_limit = 0; start(3); assert(!pool.Parallel.Helpers && reserve(64, &why) && live == 64); stop();
   /* A thread that cannot be referenced: all end, the pool runs without. */
