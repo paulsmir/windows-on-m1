@@ -109929,3 +109929,14 @@ EXP3246 HARDWARE BEFORE 2026-12-23T13:40:52Z: PIXSW, two compiler switches in th
   Memory: no ab-trim step before any FULL run. Every run needs 3700 MB available.
 - END STATE: 3098 bound, none of the five variables in the machine or user environment (read back). Recovery: the standing route to 3098, older fallback BASE-3097-bench.
   Evidence .local/experiments/EXP3246-pixsw/evidence.
+
+EXP3246 HARDWARE ACTUAL 2026-12-23T14:33:36Z: PIXSW NOT_DECIDED. The two compiler switches in pixel shaders do not change the GravityMark score: off 9555 / 9536, px 9538 / 9548, mean -0.03 %. No reset, no error.
+- Run on the live EXP3245 guest (3098 bound), kit KIT-PIXSW-0174bb9c5 (f89ca177), 13:48:40Z to 14:33:06Z, PIX3246_END rc=0. Evidence .local/experiments/EXP3246-pixsw/evidence/gate.
+- FULL in run order: f1 off 9555, f2 px 9538, f3 px 9548, f4 off 9536, all VALID. Off mean 9545.5 (spread 0.20 %), px mean 9543.0 (spread 0.10 %). GAIN needs both px above both off; LOSS needs more than 0.3 % below: neither.
+- PERF in run order: p1 off 60.366, p2 px 60.739, p3 px 60.656, p4 off 60.579 fps, all VALID.
+- R5 time (3D work, 3000 frames each): off 1.7343 / 1.7371 ms, px 1.7214 / 1.7281 ms, mean difference -0.011 ms. This is below the 0.04 ms reading limit set in the BEFORE, so it is not read as a gain.
+- Shader rows: all 179 compute rows equal. 11 of 31 pixel shaders changed (expected about 13), the same 11 in p2 and p3; p4 off equals p1 off. Planet 428487da 5718 -> 5697 instructions, 231 half registers in both (as predicted).
+  9fa12180 226 -> 227 instructions, 87 -> 71 half registers (as predicted). No changed row has another thread count (1024, planet 448), so the lower register use gives no more threads.
+- End pictures f1 to f4: off against px differs by more than 8 in 3.4 % and 4.7 % of the pixels, off against off in 6.7 %, px against px in 5.7 %: not more than between equal arms. The architect's look by eye is open.
+- DISTURBANCE: the architect reports one small compile job on the Mac (nice 19, two workers, some seconds) between 13:53:05Z and 13:55:11Z; p1 started at 13:54:37Z. p1 is the lowest short run and is weighed against p1, not against the switches.
+- GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. 3098 stays the standing package; no variable is left set.
