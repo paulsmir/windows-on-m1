@@ -523,6 +523,15 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_JOB_WINDOW_OV5W_RECEIPT Ov5WaiverReceipt;
   /* QPC of the last Wom1Ov5WaiverReceipt export without Wom1JobDiagnostics. */
   ULONGLONG Ov5WaiverExportQpc;
+  /* Wom1Ov5TaWaiver is read again every two seconds (AdmissionOv5SwitchReread),
+   * so that one boot can compare both settings: Ov5Available, the runtime can
+   * run the waiver; Ov5NoFeature, EXP2289's diagnostic; the last read. */
+  volatile LONG Ov5Available;
+  BOOLEAN Ov5NoFeature;
+  ULONGLONG Ov5SwitchQpc;
+  /* The last kick decision waits for the running compute job's start
+   * timestamp: the next poll comes within ADMISSION_OV5_START_POLL_US. */
+  BOOLEAN Ov5StartHeld;
   BOOLEAN Depth2Noted;
   ULONG Depth2Sampled;
   /* rc102: device value Wom1JobDepth2Kick = 1, on top of Wom1JobDepth2Caps
@@ -1750,8 +1759,10 @@ static VOID AdmissionJobTimingExportWindows(
       }
     }
   }
-  /* OV5 waiver: likewise; Placed is the provider's count. */
-  if (!runtime->JobDiagnostics && runtime->Ov5Waiver) {
+  /* OV5 waiver: likewise; Placed is the provider's count. Also after the
+   * switch went off again: the last counts must reach the registry. */
+  if (!runtime->JobDiagnostics &&
+      (runtime->Ov5Waiver || runtime->Ov5WaiverReceipt.Considered != 0u)) {
     LARGE_INTEGER frequency;
     const ULONGLONG now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
     if (runtime->Ov5WaiverExportQpc == 0ULL ||
@@ -2002,7 +2013,8 @@ static VOID AdmissionJobTimingExportWindows(
       status = ZwSetValueKey(key, &name, 0u, REG_BINARY, &ov5, sizeof(ov5));
     }
     /* OV5 waiver: considered / waived / placed / refused (worker-owned). */
-    if (NT_SUCCESS(status) && runtime->Ov5Waiver) {
+    if (NT_SUCCESS(status) &&
+        (runtime->Ov5Waiver || runtime->Ov5WaiverReceipt.Considered != 0u)) {
       ADMISSION_JOB_WINDOW_OV5W_RECEIPT ov5w = runtime->Ov5WaiverReceipt;
       ov5w.Placed = runtime->Provider.QueueProvider.TaLeadWaivedPlaced;
       RtlInitUnicodeString(&name, L"Wom1Ov5WaiverReceipt");
@@ -3115,6 +3127,9 @@ static APPLE_AGX_ASC_U64 AdmissionAscNow(void *Context) {
 #define ADMISSION_IRQ_RING_SLOTS 64u
 /* Step 2: a planner spin step (20 us) waits this long for the wake instead. */
 #define ADMISSION_IRQ_SPIN_WAIT_US 500u
+/* A deferred waiver kick (Ov5StartHeld) is retried this soon: without a cap the
+ * worker sleeps through the compute job it wants to run the geometry beside. */
+#define ADMISSION_OV5_START_POLL_US 50u
 /* R14: a head held by the prelude notify gate is released after this long
  * (fail-open: the pair is then kicked as it is without the gate). */
 #define ADMISSION_PRELUDE_GATE_BOUND_US 1000u
@@ -7349,6 +7364,8 @@ static VOID AdmissionRcSkippedKickWindows(ADMISSION_CONTEXT *adapter,
   AdmissionRcDecisionWindows(runtime, reason, prebindRefusal, fence, next);
 }
 
+static VOID AdmissionOv5SwitchReread(ADMISSION_CONTEXT *Context,
+    ADMISSION_PLATFORM_RUNTIME *runtime);
 /* rc102 (Wom1JobDepth2Kick, render_job_window.h): job Fence runs alone and
  * its successor is Prebound. If the window allows it (the rc95 decision,
  * plus idle-queue needs 61 and the job-word sets 62), kick the successor
@@ -7395,6 +7412,7 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   KIRQL old_irql;
   /* R14: the poll cap follows the last decision only. */
   runtime->PreludeGateHeld = FALSE;
+  runtime->Ov5StartHeld = FALSE;
   if (!runtime->JobDepth2Kick || runtime->Depth2KickedFence != 0u ||
       runtime->Backend.Phase != AppleAgxBackendRuntimeSubmitted ||
       runtime->Backend.PendingSubmission.Submission.Fence != fence ||
@@ -7590,6 +7608,7 @@ static BOOLEAN AdmissionJobWindowKickWindows(ADMISSION_CONTEXT *adapter,
   KeReleaseSpinLock(&adapter->PagingLock, old_irql);
   if (ov5Defer) {
     ++runtime->Ov5WaiverReceipt.Deferred;
+    runtime->Ov5StartHeld = TRUE;
     return FALSE;
   }
   /* C1 receipt: every final decision on a cross-process pair (4, 52, 53
@@ -8041,6 +8060,7 @@ AdoptedJob:
   kickDone = FALSE;
   kickedBehind = FALSE;
   runtime->PreludeGateHeld = FALSE;
+  runtime->Ov5StartHeld = FALSE;
   RtlZeroMemory(&runtime->Depth2Running, sizeof(runtime->Depth2Running));
   runtime->Depth2Noted = FALSE;
   runtime->Depth2Sampled = 0u;
@@ -8603,6 +8623,8 @@ AdoptedKicked:
        * 100 us (preludes last 40-90 us). */
       if (runtime->PreludeGateHeld)
         sleepCapUs = 100u;
+      if (runtime->Ov5StartHeld)
+        sleepCapUs = ADMISSION_OV5_START_POLL_US;
       pollLastUs = elapsedUs;
       action = AdmissionJobPollPlan(&runtime->JobPoll, elapsedUs,
                                     pollPredictedUs, sleepCapUs, &planUs);
@@ -8612,6 +8634,8 @@ AdoptedKicked:
       if (action != ADMISSION_JOB_POLL_TICK && AdmissionIrqWaitActive(runtime)) {
         ULONG waitUs = action == ADMISSION_JOB_POLL_SPIN
                            ? ADMISSION_IRQ_SPIN_WAIT_US : planUs;
+        if (runtime->Ov5StartHeld && waitUs > ADMISSION_OV5_START_POLL_US)
+          waitUs = ADMISSION_OV5_START_POLL_US;
         pollAfterSleep = TRUE;
         if (InterlockedExchange(&runtime->IrqWakePending, 0) != 0) {
           runtime->IrqRx.WaitSkipped++;
@@ -8760,6 +8784,9 @@ AdoptedKicked:
       (!runtime->GpuPerfOff && runtime->GpuPerf.Samples != 0u))
     AdmissionJobTimingExportWindows(runtime);
 #endif
+#if defined(ADMISSION_OV5_ON)
+  AdmissionOv5SwitchReread(adapter, runtime);
+#endif
 #if ADMISSION_ARRIVAL_MEASURE_BUILD
   AdmissionArrivalWakeExportWindows(runtime);
 #endif
@@ -8851,6 +8878,40 @@ static BOOLEAN AdmissionPlatformSwitchEnabled(ADMISSION_CONTEXT *Context,
                                              PCWSTR ValueName);
 static BOOLEAN AdmissionPlatformSwitchDisabled(ADMISSION_CONTEXT *Context,
                                               PCWSTR ValueName);
+#if defined(ADMISSION_OV5_ON)
+/* The waiver and the device feature that turns the user-mode half on, together
+ * (worker only, which owns Ov5Waiver once start is over). */
+static VOID AdmissionOv5Publish(ADMISSION_CONTEXT *Context,
+    ADMISSION_PLATFORM_RUNTIME *runtime, BOOLEAN On) {
+  if (On) {
+    runtime->Ov5Waiver = TRUE;
+    InterlockedExchange(&Context->GpuRenderTaAccepted, 1);
+    InterlockedExchange(&Context->GpuRenderTaIndependent, runtime->Ov5NoFeature ? 0 : 1);
+  } else {
+    InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
+    runtime->Ov5Waiver = FALSE;
+    runtime->Ov5StartHeld = FALSE;
+  }
+}
+/* PASSIVE, on the worker between jobs, at most every two seconds: a process
+ * reads the feature when it creates its device, so a switch change holds for
+ * the processes started after it. */
+static VOID AdmissionOv5SwitchReread(ADMISSION_CONTEXT *Context,
+    ADMISSION_PLATFORM_RUNTIME *runtime) {
+  LARGE_INTEGER frequency;
+  ULONGLONG now;
+  BOOLEAN on;
+  if (InterlockedCompareExchange(&runtime->Ov5Available, 0, 0) == 0 ||
+      InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+  now = (ULONGLONG)KeQueryPerformanceCounter(&frequency).QuadPart;
+  if (runtime->Ov5SwitchQpc != 0ULL &&
+      now - runtime->Ov5SwitchQpc < 2ULL * (ULONGLONG)frequency.QuadPart) return;
+  runtime->Ov5SwitchQpc = now;
+  on = AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov5TaWaiver");
+  if (on != runtime->Ov5Waiver) AdmissionOv5Publish(Context, runtime, on);
+}
+#endif
 static VOID AdmissionJobThreadStart(ADMISSION_CONTEXT *Context,
     ADMISSION_PLATFORM_RUNTIME *runtime) {
   OBJECT_ATTRIBUTES attributes;
@@ -9681,7 +9742,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->Ov5Waive = FALSE;
   AdmissionJobWindowOv5WaiverReceiptInitialize(&runtime->Ov5WaiverReceipt);
   runtime->Ov5WaiverExportQpc = 0ULL;
+  runtime->Ov5SwitchQpc = 0ULL;
 #endif
+  InterlockedExchange(&runtime->Ov5Available, 0);
+  runtime->Ov5NoFeature = FALSE;
+  runtime->Ov5StartHeld = FALSE;
+  InterlockedExchange(&Context->GpuRenderTaAccepted, 0);
   runtime->Ov5Waiver = FALSE;
   InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
   if (!AppleAgxRenderSharedMemoryBindRelocationObjects(
@@ -10251,10 +10317,19 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
 #endif
   /* EXP2289 (diagnostic, default off): Wom1Ov5TaWaiverNoFeature = 1 keeps the KMD waiver
    * state but does not publish the feature, so the UMD never takes its OV5 path. */
-  if (AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov5TaWaiverNoFeature"))
+  runtime->Ov5NoFeature = AdmissionPlatformSwitchEnabled(Context, L"Wom1Ov5TaWaiverNoFeature");
+  if (runtime->Ov5Waiver) InterlockedExchange(&Context->GpuRenderTaAccepted, 1);
+  if (runtime->Ov5NoFeature)
     InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
   else
     InterlockedExchange(&Context->GpuRenderTaIndependent, runtime->Ov5Waiver ? 1 : 0);
+#if defined(ADMISSION_OV5_ON)
+  /* last: from here on the worker owns the switch (AdmissionOv5SwitchReread) */
+  InterlockedExchange(&runtime->Ov5Available, (LONG)AdmissionJobWindowOv5WaiverAvailable(
+      1u, runtime->JobDepth2Kick ? 1u : 0u, runtime->Depth2KickClasses,
+      runtime->Initdata.RenderSharedMemory.ComputeOwnQueue ? 1u : 0u,
+      runtime->Provider.QueueProvider.Config.HasCompute ? 1u : 0u));
+#endif
   AdmissionRecordPlatformStage(Context, AdmissionPlatformComplete,
                                STATUS_SUCCESS);
   return STATUS_SUCCESS;
@@ -10265,6 +10340,7 @@ Fail:
   InterlockedExchange(&Context->GpuOv2CrossLead, 0);
   InterlockedExchange(&Context->GpuPrivateOnlyCompute, 0);
   InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
+  InterlockedExchange(&Context->GpuRenderTaAccepted, 0);
   {
     NTSTATUS cleanup=AdmissionPlatformDestroy(runtime);
 #ifdef APPLE_AGX_BACKEND_QUALIFICATION
@@ -10294,9 +10370,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStop(
   InterlockedExchange(&Context->GpuOv2CrossLead, 0);
   InterlockedExchange(&Context->GpuPrivateOnlyCompute, 0);
   InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
+  InterlockedExchange(&runtime->Ov5Available, 0);
   status = AdmissionPlatformDestroy(runtime);
+  /* again: the worker may have been inside AdmissionOv5SwitchReread */
+  InterlockedExchange(&Context->GpuRenderTaIndependent, 0);
   if (!NT_SUCCESS(status))
     return status;
+  InterlockedExchange(&Context->GpuRenderTaAccepted, 0);
   if (runtime->TimerResolutionRaised) {
     (void)ExSetTimerResolution(0u, FALSE);
     runtime->TimerResolutionRaised = FALSE;

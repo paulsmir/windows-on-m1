@@ -4106,11 +4106,11 @@ static unsigned int AdmissionG4ComputeParseFlags(ADMISSION_CONTEXT *adapter) {
 }
 
 /* OV5 step 2: the render parser admits CdmBarrier NONE (a TA-independent
- * render without a compute command) only while the device reports
- * AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT. */
+ * render without a compute command) once the device reported
+ * AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT in this start. */
 static unsigned int AdmissionG4RenderParseFlags(ADMISSION_CONTEXT *adapter) {
   return adapter != NULL &&
-      InterlockedCompareExchange(&adapter->GpuRenderTaIndependent, 0, 0) != 0
+      InterlockedCompareExchange(&adapter->GpuRenderTaAccepted, 0, 0) != 0
       ? APPLE_AGX_G4_PARSE_RENDER_TA_INDEPENDENT : 0u;
 }
 

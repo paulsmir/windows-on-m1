@@ -1279,6 +1279,11 @@ typedef struct _ADMISSION_CONTEXT {
    * (AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT): the render parser
    * then admits a CdmBarrier NONE render header. */
   volatile LONG GpuRenderTaIndependent;
+  /* ... and nonzero once that feature was published in this start: the switch
+   * is read again while the runtime runs, and a process that saw the feature
+   * keeps sending such headers after it is switched off. The parser admits
+   * them; without the waiver the render keeps its TA lead Barrier. */
+  volatile LONG GpuRenderTaAccepted;
   volatile LONG FeatureReadyMask;
   /* EXP1321 receipt-only: broker failure count last staged (Wom1G3BrokerFailures). */
   volatile LONG64 G3BrokerFailuresStaged;
