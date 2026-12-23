@@ -108979,3 +108979,16 @@ BENCH ADDENDUM (EXP3224):
 - Guest: the EXP3223-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3088.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3224.sh sha256 7495ff5edc417662 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5ff81b16f.
+
+EXP3224 ACTUAL 2026-12-23T01:59Z: VALID, DATA_OK on both kernels, no file refused. REJECTED: the position of the hot loop does not explain the loss of ORDER on 7aa43c6c. L1+L2a does nothing on bdb1944a.
+- Chain 01:26Z to 01:59:12Z rc=0, kit 52c5fb60, chain fc0d6fb3, package 30.0.3091.0. Suite 119/0. Resets 0, TDR 0, bugcheck 0, crash dumps 2 before and after. Rollback guard ACCEPT, 30.0.3088.0 staged, binds at the next boot. Disk watch 0 breaches, foreign host samples 0 of 123.
+- Gates: the seven files of 7aa43c6c PASS_SORTED, bdb1944a Acopy, L12 and PAD PASS_EXACT, WRONG rejected (FAIL) as it must be. No low-memory wait in g1 and g2. Processes g1, g2 and r1 VALID.
+- 7aa43c6c (A 5.7353 ms per frame, 463 blocks). Noise P0b - P0: -0.0002 +- 0.0015, OK.
+  Against P0, the registered comparison: P8 +0.0017 +- 0.0016, P28 +0.0010 +- 0.0014, P52 +0.0012 +- 0.0015, P116 +0.0012 +- 0.0015. The reader and ab_vs.py give the same values.
+  Registered rule: all four stay within 0.004 ms of P0 = rejected. A loss of 0.010 ms is also outside 3 errors for each of them.
+  Against A: P0 -0.0774 +- 0.0024, P0b -0.0780 +- 0.0026, P8 -0.0770 +- 0.0026, P28 -0.0758 +- 0.0025, P52 -0.0775 +- 0.0027, P116 -0.0783 +- 0.0026, PAD +0.4769 +- 0.0132 (control OK).
+- Consequence: the cause for ORDER is in its changed code before the loop or in something not tested here; this run does not say which. The rule covers only loop starts 0, 20, 44, 56 modulo 64 and one second position modulo 128.
+- bdb1944a (A 1.7017 ms, 918 blocks), against A: Acopy +0.0003 +- 0.0003, L12 -0.0002 +- 0.0003 NOT RESOLVED, PAD +0.0258 +- 0.0006 (control OK).
+- BENCH FAULT, mine: the shell that started the chain looped until 01:29:21Z and overwrote the first part of chain3224.out. The chain and the kit were separate processes and went on. The lines of the pre-kit gates (net gate, Defender knob, host load) are lost; the kit started, which the chain does only after they pass.
+  The loop used about 24 % of one Mac core during staging and the guest reboot, long before the first gate process (01:46Z or later). No effect on the timing. From now on chains start through a script file, armnow.sh.
+- The BEFORE stamp 01:29:25Z is the launcher's.
