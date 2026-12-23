@@ -42,6 +42,7 @@ class WaitGlobal(unittest.TestCase):
 
     def compile(self, kernel, setting):
         env = {k: v for k, v in os.environ.items() if k != 'APPLE_AGX_WAIT_GLOBAL'}
+        env['APPLE_AGX_WAIT_SINGLE_SLOT'] = '0'  # this switch alone: with one slot the static count can grow by one
         if setting is not None:
             env['APPLE_AGX_WAIT_GLOBAL'] = setting
         run = subprocess.run([str(self.binary), str(CAPTURE / f'{kernel}-s5-r0.bin'), '--print-selected'],
@@ -51,15 +52,16 @@ class WaitGlobal(unittest.TestCase):
         ops = [m.group(1) for m in re.finditer(r'^[ \t]*[0-9a-f]+:[ \t]+[0-9a-f]+[ \t]+(\S+)', main, re.M)]
         return main, ops
 
-    def test_default_is_the_local_pass(self):
+    def test_only_exactly_zero_restores_the_local_pass(self):
         for kernel in KERNELS:
-            off, _ = self.compile(kernel, None)
-            for value in ('', '0', '2', 'true'):
-                self.assertEqual(self.compile(kernel, value)[0], off, (kernel, value))
+            on, _ = self.compile(kernel, None)
+            for value in ('', '1', '2', 'true'):
+                self.assertEqual(self.compile(kernel, value)[0], on, (kernel, value))
+            self.assertNotEqual(self.compile(kernel, '0')[0], on, kernel)
 
     def test_global_state_removes_block_end_drains(self):
         for kernel in KERNELS:
-            _, old = self.compile(kernel, None)
+            _, old = self.compile(kernel, '0')
             _, new = self.compile(kernel, '1')
             self.assertLess(new.count('wait'), old.count('wait'), kernel)
             # only waits are removed: every other instruction is kept

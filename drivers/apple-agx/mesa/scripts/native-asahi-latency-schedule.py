@@ -3812,20 +3812,22 @@ agx_insert_waits(agx_context *ctx)
 
 # W1 (G1/EXP2122): agx_insert_waits_local drains every scoreboard slot at the
 # end of each non-exit block ("This should be optimized"), so no load stays in
-# flight across a branch or loop edge. Opt-in APPLE_AGX_WAIT_GLOBAL=1 carries
+# flight across a branch or loop edge. The default since EXP3218 (exactly
+# APPLE_AGX_WAIT_GLOBAL=0 restores the local pass) carries
 # the slot state (pending registers and message count) across blocks: the
 # entry state of a block is the union over its predecessors, iterated to a
 # fixed point; waits are inserted only before a read or overwrite of a
 # pending register, before a barrier, on slot overflow, as in the local pass.
 # No fixed point within the bound -> the local pass for the whole shader.
-WAITS = r'''/* W1: opt-in cross-block scoreboard state (APPLE_AGX_WAIT_GLOBAL=1). */
+WAITS = r'''/* W1: cross-block scoreboard state, default on since EXP3218; exactly "0"
+ * (APPLE_AGX_WAIT_GLOBAL=0) restores the local pass. */
 static bool
 agx_win32_wait_global(void)
 {
    static int enabled = -1;
    if (enabled < 0) {
       const char *env = getenv("APPLE_AGX_WAIT_GLOBAL");
-      enabled = env && env[0] == '1' && !env[1];
+      enabled = !(env && env[0] == '0' && !env[1]);
    }
    return enabled != 0;
 }
@@ -3982,21 +3984,22 @@ agx_insert_waits(agx_context *ctx)
 # nr_pending == 0", so two loads issued back to back land in slots 0 and 1 and
 # their consumers pay two waits. Apple's compiler issues several loads on
 # slot 0 and one wait (metal-oracle m208: four device loads, one wait).
-# Opt-in APPLE_AGX_WAIT_SINGLE_SLOT=1 queues every asynchronous op on slot 0;
+# The default since EXP3218 queues every asynchronous op on slot 0;
 # every hazard rule (read or overwrite of a pending register, barriers, the
-# AGX_MAX_PENDING overflow wait) is unchanged. Variable absent or any other
-# value: the slot choice is the upstream one.
+# AGX_MAX_PENDING overflow wait) is unchanged. Exactly
+# APPLE_AGX_WAIT_SINGLE_SLOT=0 restores the upstream slot choice.
 SINGLE_SLOT_ANCHOR = '#define AGX_MAX_PENDING (8)\n'
 SINGLE_SLOT = r'''#define AGX_MAX_PENDING (8)
 
-/* SS1: opt-in single scoreboard slot (APPLE_AGX_WAIT_SINGLE_SLOT=1). */
+/* SS1: single scoreboard slot, default on since EXP3218; exactly "0"
+ * (APPLE_AGX_WAIT_SINGLE_SLOT=0) restores the upstream slot choice. */
 static bool
 agx_win32_wait_single_slot(void)
 {
    static int enabled = -1;
    if (enabled < 0) {
       const char *env = getenv("APPLE_AGX_WAIT_SINGLE_SLOT");
-      enabled = env && env[0] == '1' && !env[1];
+      enabled = !(env && env[0] == '0' && !env[1]);
    }
    return enabled != 0;
 }
@@ -4079,18 +4082,18 @@ def project_promote_constants(text):
 # if / else / break only when the predicated cost it skips is at least COST_JMP (19) x inverse probability (2 for
 # if/else, 10 for a nest-1 break). GravityMark's traversal keeps 33/21/9-instruction ifs with loads unjumped (15 of 57
 # regions jumped in 7aa43c6c's loop; Apple's m183 skips 26 of 42). APPLE_AGX_JMP_NONE_COST=<n> (decimal 0..1000) replaces
-# the 19; absent or any other value keeps the upstream constant, so the default compile is byte-identical. Read once.
+# the 19; absent or any other value is 4 since EXP3218, and exactly 19 restores the upstream compile. Read once.
 JMP_NONE_ANCHOR = '#define COST_JMP (19)\n'
-JMP_NONE = r'''#define AGX_WIN32_COST_JMP_UPSTREAM (19)
+JMP_NONE = r'''#define AGX_WIN32_COST_JMP_DEFAULT (4) /* upstream: 19 */
 
-/* L2a (native-asahi-latency-schedule.py): opt-in jmp_exec_none cost, APPLE_AGX_JMP_NONE_COST=<0..1000>. */
+/* L2a (native-asahi-latency-schedule.py): jmp_exec_none cost, APPLE_AGX_JMP_NONE_COST=<0..1000>. */
 static uint32_t
 agx_win32_cost_jmp(void)
 {
    static int cost = -1;
    if (cost < 0) {
       const char *env = getenv("APPLE_AGX_JMP_NONE_COST");
-      int value = AGX_WIN32_COST_JMP_UPSTREAM;
+      int value = AGX_WIN32_COST_JMP_DEFAULT;
       if (env && env[0]) {
          int parsed = 0;
          const char *p = env;

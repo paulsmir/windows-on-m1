@@ -15,6 +15,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from test_d3d12_shared_load_cse import WAIT_JUMP_KILL
 
 from test_d3d12_latency_schedule import ROOT, load
 from test_dxbc_to_nir import local_tree
@@ -36,6 +37,7 @@ class SplitMemChains(unittest.TestCase):
 
     def run_fixture(self, setting, args):
         env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
+        env.update(WAIT_JUMP_KILL)  # the pins are from before EXP3218's defaults
         if setting is not None:
             env['APPLE_AGX_SPLIT_MEM_CHAINS'] = setting
         run = subprocess.run([str(self.binary), *args, '--print-selected'], env=env, capture_output=True, text=True,

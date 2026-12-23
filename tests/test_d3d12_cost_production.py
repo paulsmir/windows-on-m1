@@ -22,12 +22,16 @@ The captures are evidence outside the repository (CAPTURE below, 10476 and
 15416 bytes): the tests that need them skip with that reason when absent.
 """
 import io
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from test_d3d12_shared_load_cse import WAIT_JUMP_KILL
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -118,6 +122,10 @@ class RobustnessFilter(unittest.TestCase):
 class Compiled(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # the pinned compiler and the older guest receipts have none of EXP3218's defaults
+        words = patch.dict(os.environ, WAIT_JUMP_KILL)
+        words.start()
+        cls.addClassCleanup(words.stop)
         cls.tmp = tempfile.TemporaryDirectory(prefix='cost-production-')
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.binary = tool.build(Path(cls.tmp.name))

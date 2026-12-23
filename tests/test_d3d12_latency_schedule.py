@@ -152,6 +152,11 @@ def load_wait_distances(listing):
 class Compiled(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # the pinned compiler and the older guest receipts have none of EXP3218's defaults
+        words = patch.dict(os.environ, {'APPLE_AGX_WAIT_SINGLE_SLOT': '0', 'APPLE_AGX_WAIT_GLOBAL': '0',
+                                         'APPLE_AGX_JMP_NONE_COST': '19'})
+        words.start()
+        cls.addClassCleanup(words.stop)
         cls.tool = load(ROOT / 'tools/agx_shader_cost.py', 'agx_shader_cost')
         cls.tmp = tempfile.TemporaryDirectory(prefix='latency-schedule-')
         try:

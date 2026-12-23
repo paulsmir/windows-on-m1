@@ -52,17 +52,24 @@ KERNELS = {'k48': ('a8260e4297efffb3', '1f,3'), 'traversal': ('97ae4b027aa43c6c'
            'k49': ('6cf11e8ab1db88bf', '1f,3')}
 
 
+WAIT_JUMP_KILL = {'APPLE_AGX_WAIT_SINGLE_SLOT': '0', 'APPLE_AGX_WAIT_GLOBAL': '0', 'APPLE_AGX_JMP_NONE_COST': '19'}
+
+
 def clean_env(**extra):
     """The fixture's environment without inherited APPLE_AGX_* switches. C-ROW is on by default since its promotion
     (EXP3084); the feature tests that pin compiles against the pre-promotion standing get its kill switch
     APPLE_AGX_SCHED_ROW=0 unless they name APPLE_AGX_SCHED_ROW themselves (None there = unset = the promoted default;
     tests/test_sched_row.py tests the default). Likewise LAYER-LICM, default on since EXP3137: its kill switch
-    APPLE_AGX_LAYER_LICM=0 unless named (tests/test_layer_licm.py tests the default)."""
+    APPLE_AGX_LAYER_LICM=0 unless named (tests/test_layer_licm.py tests the default). Likewise the wait placement and
+    the jump cost, default on since EXP3218 (tests/test_wait_jump_defaults.py tests the defaults)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith('APPLE_AGX_') and k != 'AGX_MESA_DEBUG'}
     if 'APPLE_AGX_SCHED_ROW' not in extra:
         env['APPLE_AGX_SCHED_ROW'] = '0'
     if 'APPLE_AGX_LAYER_LICM' not in extra:
         env['APPLE_AGX_LAYER_LICM'] = '0'
+    for name, kill in WAIT_JUMP_KILL.items():
+        if name not in extra:
+            env[name] = kill
     env.update({k: v for k, v in extra.items() if v is not None})
     return env
 

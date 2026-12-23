@@ -60,17 +60,18 @@ class WaitSingleSlot(unittest.TestCase):
             self.cache[key] = (main, [(m.group(1), m.group(2).strip()) for m in LINE.finditer(main)])
         return self.cache[key]
 
-    def test_default_is_the_upstream_slot_choice(self):
+    def test_only_exactly_zero_restores_the_upstream_slot_choice(self):
         for kernel in KERNELS:
-            for glob in (None, '1'):
-                off = self.compile(kernel, None, glob)[0]
-                for value in ('', '0', '2', 'true'):
-                    self.assertEqual(self.compile(kernel, value, glob)[0], off, (kernel, value, glob))
+            for glob in ('0', '1'):
+                on = self.compile(kernel, None, glob)[0]
+                for value in ('', '1', '2', 'true'):
+                    self.assertEqual(self.compile(kernel, value, glob)[0], on, (kernel, value, glob))
+                self.assertNotEqual(self.compile(kernel, '0', glob)[0], on, (kernel, glob))
 
     def test_single_slot_changes_only_waits_and_slots(self):
         for kernel in KERNELS:
-            for glob in (None, '1'):
-                old = self.compile(kernel, None, glob)[1]
+            for glob in ('0', '1'):
+                old = self.compile(kernel, '0', glob)[1]
                 new = self.compile(kernel, '1', glob)[1]
                 self.assertLess(sum(o == 'wait' for o, _ in new), sum(o == 'wait' for o, _ in old), (kernel, glob))
                 # the same instructions in the same order, waits aside

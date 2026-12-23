@@ -66,22 +66,23 @@ class JmpNoneCost(unittest.TestCase):
     def others(ops):
         return [op for op in ops if op not in ('jmp_exec_none', 'jmp_none')]
 
-    def test_default_is_upstream(self):
+    def test_default_is_four_and_nineteen_is_upstream(self):
         for kernel in KERNELS:
-            off, _ = self.compile(kernel, None)
-            for value in ('', '19', 'x', '1001', '-1', '12a', '99999'):
-                self.assertEqual(self.compile(kernel, value)[0], off, (kernel, value))
+            on, _ = self.compile(kernel, None)
+            for value in ('', '4', 'x', '1001', '-1', '12a', '99999'):
+                self.assertEqual(self.compile(kernel, value)[0], on, (kernel, value))
+            self.assertNotEqual(self.compile(kernel, '19')[0], on, kernel)
 
     def test_lower_cost_adds_only_jumps(self):
         for kernel in KERNELS:
-            _, old = self.compile(kernel, None)
+            _, old = self.compile(kernel, '19')
             _, new = self.compile(kernel, '4')
             self.assertGreater(self.jumps(new), self.jumps(old), kernel)
             self.assertEqual(self.others(new), self.others(old), kernel)
 
     def test_huge_cost_removes_only_jumps(self):
         for kernel in KERNELS:
-            _, old = self.compile(kernel, None)
+            _, old = self.compile(kernel, '19')
             _, new = self.compile(kernel, '1000')
             self.assertLessEqual(self.jumps(new), self.jumps(old), kernel)
             self.assertEqual(self.others(new), self.others(old), kernel)

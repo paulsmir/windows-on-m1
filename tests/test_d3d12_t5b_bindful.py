@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from test_d3d12_shared_load_cse import WAIT_JUMP_KILL
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,7 +92,7 @@ class Compiled(unittest.TestCase):
 
     def run_fixture(self, *args):
         # LIGHTING_GUEST is a 3061-era guest receipt (LAYER-LICM off); LAYER-LICM is default on since EXP3137
-        env = dict(os.environ, APPLE_AGX_LAYER_LICM='0')
+        env = dict(os.environ, APPLE_AGX_LAYER_LICM='0', **WAIT_JUMP_KILL)
         r = subprocess.run([str(self.binary), *map(str, args)], capture_output=True, text=True, timeout=600, env=env)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return r.stdout
