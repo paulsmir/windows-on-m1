@@ -1,4 +1,4 @@
-"""KNOWN-SELECT, REPEAT-BARRIER, FLUSH-ONCE and ABS-MINMAX.
+"""KNOWN-SELECT, REPEAT-BARRIER, FLUSH-ONCE, ABS-MINMAX and LOOP-PRODUCT.
 
 KNOWN-SELECT: a select whose outcome an earlier branch already settled is replaced by the branch's result.
 
@@ -18,6 +18,9 @@ does not work; a kernel gets longer, loses threads or spills more.
 ABS-MINMAX: min/max of two absolute values selects between the signed values. Caught here: the lighting kernel loses the
 34 instructions it saves, a captured kernel loses threads, gains half registers or spills, a kernel without such a
 min/max changes, or the kill word does not work.
+LOOP-PRODUCT: factors that stay the same in a loop are multiplied once before it. Caught here: the lighting kernel's
+sample loops keep their extra multiplies, any captured kernel needs more registers, threads or spills or runs more
+instructions in its inner loops, or the kill word does not work.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -140,6 +143,38 @@ class KnownSelect(unittest.TestCase):
                 self.assertGreaterEqual(on[2]['threads'], off[2]['threads'])
                 for k in ('gprs', 'spills', 'fills'):
                     self.assertLessEqual(on[2][k], off[2][k])
+
+
+    @unittest.skipUnless(ROOT_VIEWS.exists() and CAPS.exists(), 'GravityMark captures or root views missing')
+    def test_loop_product(self):
+        views = json.loads(ROOT_VIEWS.read_text())['root_views']
+        line = re.compile(r'\s*([0-9a-f]+):\s+[0-9a-f]+\s+(\S+)\s*(.*)')
+
+        def row(name):
+            out = []
+            for words in ({'APPLE_AGX_LOOP_PRODUCT': '0'}, {}):
+                rows = self.run_fixture(str(CAPS / name), '--production', '--soft-fault-loads', '--print-selected',
+                                        f'--root-views={views[name]}', **words)
+                cost = next(l for l in rows if l.startswith('COST '))
+                get = lambda k: re.search(rf'\b{k} (\S+)', cost).group(1)
+                code = rows[rows.index('SELECTED MAIN BEGIN'):rows.index('SELECTED MAIN END')]
+                ins = [(int(m[1], 16), m[2], m[3]) for m in map(line.match, code) if m]
+                loops = [(a + int(x.split()[0]), a) for a, op, x in ins if op == 'jmp_any']
+                inside = sum(sum(b <= a <= e for b, e in loops) > 1 for a, _, _ in ins)  # loops in a loop: the samples
+                out.append((get('binary-fnv'), inside, {k: int(get(k)) for k in ('gprs', 'threads', 'spills', 'fills')}))
+            return name.split('-')[0], *out
+        with ThreadPoolExecutor(4) as pool:
+            rows = list(pool.map(row, sorted(n for n in views if (CAPS / n).exists())))
+        changed = {n: (off, on) for n, off, on in rows if off[0] != on[0]}
+        self.assertIn('806ee7b1bdb1944a', changed)
+        for name, (off, on) in changed.items():
+            with self.subTest(capture=name):
+                self.assertLess(on[1], off[1])
+                self.assertGreaterEqual(on[2]['threads'], off[2]['threads'])
+                for k in ('gprs', 'spills', 'fills'):
+                    self.assertLessEqual(on[2][k], off[2][k])
+        off, on = changed['806ee7b1bdb1944a']
+        self.assertGreaterEqual(off[1] - on[1], 32)  # 16 sample loops, two multiplies each
 
 
 if __name__ == '__main__':

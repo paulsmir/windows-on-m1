@@ -162,7 +162,8 @@ class Compiled(unittest.TestCase):
                                          'APPLE_AGX_SCHED_TIGHT': '0', 'APPLE_AGX_SHARED_MIX': '0',
                                          'APPLE_AGX_SCHED_ORDER': '0', 'APPLE_AGX_KNOWN_SELECT': '0',
                                          'APPLE_AGX_REPEAT_BARRIER': '0', 'APPLE_AGX_FLUSH_ONCE': '0',
-                                         'APPLE_AGX_ABS_MINMAX': '0'})
+                                         'APPLE_AGX_ABS_MINMAX': '0',
+                                         'APPLE_AGX_LOOP_PRODUCT': '0'})
         words.start()
         cls.addClassCleanup(words.stop)
         cls.tool = load(ROOT / 'tools/agx_shader_cost.py', 'agx_shader_cost')
