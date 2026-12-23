@@ -110071,3 +110071,5 @@ EXP3249 HARDWARE ACTUAL 2026-12-23T18:04:29Z: DATA_OK. Arm B, the five new compi
 - REPORTED, compile sum / span ms: A 16574.6 / 9185.2, 15921.8 / 7736.3; B 15737.3 / 8218.4, 15344.4 / 7978.5; C 15273.6 / 8009.5, 15243.3 / 7911.7. All inside the KEEP limits.
 - NOT PROVEN: which of the five passes gives the gain (they were switched together), and why arm C spread by 71 points.
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. 3098 restaged, binds at the next boot. SCHED_PIXEL stays off. Next by the architect's order: one KEEP run of 3103 with m1n1 750619fa (KIT-STD3103).
+
+EXP3250 HARDWARE NOTE 2026-12-23T18:13:44Z: the first start (armed 18:09:43Z) held at 18:13:32Z before the kit. Nothing was staged or launched. Cause: the bench's own log watcher ran with a kit folder as its working directory, which the host check counts as a foreign job. The Defender step of that start updated the guest from 1.467.136.0 to 1.467.141.0 (18:11:10Z). The chain starts again with the Defender step skipped by its knob.
