@@ -101,12 +101,15 @@ static bool call_with_response(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (!AppleAgxGpuvaV5ClientCall(graph->Client, request, &response)) {
     graph->LastStatus = ~0u;
     graph->Uncertain = 1u;
+    ++graph->Client->UncertainCalls;
     return false;
   }
   graph->LastStatus = response.Status;
   if (response_out) *response_out = response;
-  if (response.Flags || response.Status == 5u || response.Status == 6u)
+  if (response.Flags || response.Status == 5u || response.Status == 6u) {
     graph->Uncertain = 1u;
+    ++graph->Client->UncertainCalls;
+  }
   return response.Status == 0u && response.Flags == 0u;
 }
 
@@ -770,8 +773,10 @@ unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     (void)call_with_response(graph, &request, &response);
     if (!graph->Uncertain &&
         (response.Reserved[0] > n ||
-         (response.Reserved[0] == n) != (graph->LastStatus == 0u)))
+         (response.Reserved[0] == n) != (graph->LastStatus == 0u))) {
       graph->Uncertain = 1u;
+      ++graph->Client->UncertainCalls;
+    }
     if (!graph->Uncertain) {
       done = (unsigned int)response.Reserved[0];
       if (refused) *refused = graph->LastStatus != 0u;

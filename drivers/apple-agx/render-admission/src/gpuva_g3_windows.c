@@ -4616,6 +4616,31 @@ static BOOLEAN AdmissionG3PublishTimestampLocked(ADMISSION_CONTEXT *adapter,
   return TRUE;
 }
 
+/* Wom1BrokerRunReceipt: QWORDs version, bytes, pages per run (0: runs not in
+ * use), runs, pages mapped by runs, pages that fell back to the single calls,
+ * broker calls that left a graph uncertain (0 in a healthy boot), broker calls
+ * refused or lost. The caller is the job worker: a busy lock skips this one
+ * export instead of waiting for a paging operation. */
+VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
+  ADMISSION_G3_STATE *state;
+  UNICODE_STRING name;
+  ULONGLONG runs[8];
+  if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
+  runs[0] = 2u; runs[1] = sizeof(runs);
+  runs[2] = state->Client.RunPages;
+  runs[3] = state->Client.Runs;
+  runs[4] = state->Client.RunMappedPages;
+  runs[5] = state->Client.RunFallbackPages;
+  runs[6] = state->Client.UncertainCalls;
+  runs[7] = state->Client.FailureCount;
+  ExReleaseFastMutex(&state->Lock);
+  RtlInitUnicodeString(&name, L"Wom1BrokerRunReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, runs, sizeof(runs));
+}
+
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
     BOOLEAN dense) {
   ADMISSION_G3_STATE *state;
@@ -4626,10 +4651,6 @@ VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
    * quarantines, recovered quarantines, clock; v2: 8 release source lines
    * and their counts. */
   ULONGLONG slots[28];
-  /* Wom1BrokerRunReceipt: QWORDs version, bytes, pages per run (0: runs not
-   * in use), runs, pages mapped by runs, pages that fell back to the single
-   * calls. */
-  ULONGLONG broker_runs[6];
   ULONG site;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return;
@@ -4662,15 +4683,7 @@ VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
   slots[6] = state->Slots.Reuses; slots[7] = state->Slots.Steals;
   slots[8] = state->Slots.Releases; slots[9] = state->Slots.Quarantines;
   slots[10] = state->Slots.Recovered; slots[11] = state->Slots.Clock;
-  broker_runs[0] = 1u; broker_runs[1] = sizeof(broker_runs);
-  broker_runs[2] = state->Client.RunPages;
-  broker_runs[3] = state->Client.Runs;
-  broker_runs[4] = state->Client.RunMappedPages;
-  broker_runs[5] = state->Client.RunFallbackPages;
   ExReleaseFastMutex(&state->Lock);
-  RtlInitUnicodeString(&name, L"Wom1BrokerRunReceipt");
-  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, broker_runs,
-                      sizeof(broker_runs));
   if (slots[3]) {
     RtlInitUnicodeString(&name, L"Wom1G3RetainedSlotsReceipt");
     (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slots, sizeof(slots));

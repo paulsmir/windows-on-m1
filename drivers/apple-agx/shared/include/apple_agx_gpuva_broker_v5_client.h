@@ -43,6 +43,8 @@ typedef struct _APPLE_AGX_GPUVA_V5_CLIENT {
      * offered in a run that went back to the single calls. */
     unsigned int RunPages;
     unsigned long long Runs, RunMappedPages, RunFallbackPages;
+    /* Receipt only: calls after which the graph's broker state is unknown. */
+    unsigned long long UncertainCalls;
 } APPLE_AGX_GPUVA_V5_CLIENT;
 
 bool AppleAgxGpuvaV5ClientInit(APPLE_AGX_GPUVA_V5_CLIENT *,

@@ -1860,6 +1860,9 @@ static VOID AdmissionJobTimingExportWindows(
         RtlInitUnicodeString(&name, L"Wom1FastDieLive");
         (void)ZwSetValueKey(key, &name, 0u, REG_BINARY,
             &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+        AdmissionGpuvaG3BrokerRunExport(runtime->Adapter, key);
+#endif
         ZwClose(key);
         key = NULL;
       }
@@ -1936,6 +1939,7 @@ static VOID AdmissionJobTimingExportWindows(
     /* L1: the G3 lock profile, with a hot copy beside the dense ring. */
     AdmissionGpuvaG3LockProfileExport(runtime->Adapter, key,
         AdmissionJobTimingDense(&runtime->JobTimingSnapshot) ? TRUE : FALSE);
+    AdmissionGpuvaG3BrokerRunExport(runtime->Adapter, key);
 #endif
     if (NT_SUCCESS(status) && runtime->FwTimingSnapshot.Count != 0u) {
       RtlInitUnicodeString(&name, L"Wom1FwTiming1112");
