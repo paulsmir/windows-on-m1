@@ -109349,3 +109349,15 @@ BENCH ADDENDUM (EXP3233):
 - Guest: the EXP3232-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3233.sh sha256 0106de67ca0d9560 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5514274b7.
+
+EXP3233 HARDWARE ACTUAL 2026-12-23T06:20Z: 97efffb3 VALID, GAIN for load CSE and more with C-ORDER; c5af950a NO TIMING (its gate process had two refused allocations, so the kernel left the timing list).
+- Chain 05:54:36Z start, 06:19:36Z end, package 30.0.3091.0, kit 751464f3, chain 60743a60. Suite 119 PASS, 0 FAIL. GPU resets none. No file refused by the driver.
+- Gate g1 (k48, 97efffb3): 7 of 7 PASS_SORTED, 3 low-memory waits, accepted. Gate g2 (image, c5af950a): 6 of 6 PASS_EXACT on a 1280x720 image, WRONG refused with 921600 texels different.
+- 97efffb3, base BASE, 463 blocks, noise BASEb-BASE -0.0027 +- 0.0014: CSEORD -0.0183 +- 0.0015 GAIN, CSE -0.0116 +- 0.0014 GAIN, CSEASY -0.0108 +- 0.0014 GAIN, LAT1 +0.0105 +- 0.0014 LOSS, PAD +0.0528 +- 0.0021. Against A: CSEORD -0.0325 +- 0.0016.
+- Pairs: CSEORD against CSE -0.0074 +- 0.0012, so C-ORDER adds its own gain; CSEASY against CSE +0.0008 +- 0.0014, so RA_ASYNC_SRC adds nothing here.
+- REPEAT: CSE against BASE is -0.0116 +- 0.0014 here and -0.0120 +- 0.0015 in EXP3231.
+- HYPOTHESIS: the CSE part is met. The register part (c5af950a below 56) is not tested.
+- c5af950a: g2 started at 3847 MB available and had failed=1, fastfail=1 and 18 OOM log lines. Two allocations were refused about 12 s before its first capture, so the capture did not cause them. The driver took all files; its receipts show push count 58.
+- FIX: from EXP3234 on every GravityMark process after the first waits for 3900 MB available, gate processes included.
+- LIMITS: paired time of one kernel's job, not a frame rate.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
