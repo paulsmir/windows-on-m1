@@ -3897,6 +3897,254 @@ agx_win32_known_select(nir_shader *nir)
 '''
 
 
+# EARLY-BREAK: leave a loop at the test that decides it. A chain of early-out
+# tests inlined into a loop (`if (!inside(p0)) return false; if (!inside(p1)) ...`)
+# reaches NIR as nested ifs that build one bool, `false` in every else, and one
+# `if (!bool) break` behind them. The backend then runs an else, a constant and
+# a pop per test, and every invocation that failed a test waits for the end of
+# the nest. When the empty side of an if makes the break behind it certain, this
+# pass breaks right there and puts the other side in line; the next test of the
+# nest then stands in front of the same break, so one walk unrolls the chain.
+# The hot loop of GravityMark's traversal (7aa43c6c) has ten such ifs.
+# Which invocations run which instruction does not change, only arithmetic
+# behind the nest is no longer run by the ones that leave. Off by default until
+# timed; APPLE_AGX_EARLY_BREAK=1 (exactly "1", read once) turns it on.
+EARLY_BREAK = r"""/* EARLY-BREAK (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_early_break_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_EARLY_BREAK");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+/* The value of s in block merge when it was entered from pred, if constant */
+static bool
+agx_win32_const_from(nir_scalar s, nir_block *merge, nir_block *pred, unsigned depth, uint64_t *value)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      *value = nir_scalar_as_uint(s);
+      return true;
+   }
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->block != merge || !depth)
+      return false;
+   if (instr->type == nir_instr_type_phi) {
+      nir_foreach_phi_src(src, nir_instr_as_phi(instr)) {
+         nir_scalar from = nir_scalar_chase_movs(nir_get_scalar(src->src.ssa, s.comp));
+         if (src->pred == pred && nir_scalar_is_const(from)) {
+            *value = nir_scalar_as_uint(from);
+            return true;
+         }
+      }
+      return false;
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+   uint64_t a, b;
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_inot && s.def->bit_size == 1) {
+      if (!agx_win32_const_from(nir_scalar_chase_alu_src(s, 0), merge, pred, depth - 1, &a))
+         return false;
+      *value = !a;
+      return true;
+   }
+   if ((op == nir_op_ieq || op == nir_op_ine) &&
+       agx_win32_const_from(nir_scalar_chase_alu_src(s, 0), merge, pred, depth - 1, &a) &&
+       agx_win32_const_from(nir_scalar_chase_alu_src(s, 1), merge, pred, depth - 1, &b)) {
+      *value = (a == b) == (op == nir_op_ieq);
+      return true;
+   }
+   return false;
+}
+
+/* The block of `if (c) { break; } else { }`, or NULL */
+static nir_block *
+agx_win32_only_break(nir_if *nif)
+{
+   nir_block *then_block = nir_if_first_then_block(nif), *else_block = nir_if_first_else_block(nif);
+   if (then_block != nir_if_last_then_block(nif) || else_block != nir_if_last_else_block(nif) ||
+       !exec_list_is_empty(&else_block->instr_list))
+      return NULL;
+   nir_instr *last = nir_block_last_instr(then_block);
+   return last && last == nir_block_first_instr(then_block) && last->type == nir_instr_type_jump &&
+                nir_instr_as_jump(last)->type == nir_jump_break
+             ? then_block : NULL;
+}
+
+/* The new break asks the opposite question; a NaN must keep its answer, so the
+ * comparisons may not be turned into their complement */
+static void
+agx_win32_keep_nan(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s) || !depth)
+      return;
+   nir_alu_instr *alu = nir_def_as_alu(s.def);
+   if (alu->op == nir_op_flt || alu->op == nir_op_fge) {
+      alu->fp_math_ctrl |= nir_fp_preserve_nan;
+   } else if (alu->op == nir_op_inot || alu->op == nir_op_iand || alu->op == nir_op_ior ||
+              alu->op == nir_op_ixor) {
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         agx_win32_keep_nan(nir_scalar_chase_alu_src(s, i), depth - 1);
+   }
+}
+
+/* Nothing in the block but constants */
+static bool
+agx_win32_only_constants(nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_load_const && instr->type != nir_instr_type_undef)
+         return false;
+   }
+   return true;
+}
+
+static bool
+agx_win32_early_break_if(nir_if *nif)
+{
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_cf_node *next = nir_cf_node_next(&merge->cf_node);
+   if (!next || next->type != nir_cf_node_if)
+      return false;
+   nir_if *leave = nir_cf_node_as_if(next);
+   nir_block *old_break = agx_win32_only_break(leave);
+   if (!old_break)
+      return false;
+   nir_block *exit = old_break->successors[0];
+
+   /* The invocations that leave no longer run merge: only arithmetic there,
+    * none of it read outside the loop except a phi by the exit's phis */
+   nir_foreach_instr(instr, merge) {
+      if (instr->type != nir_instr_type_phi && instr->type != nir_instr_type_alu &&
+          instr->type != nir_instr_type_load_const && instr->type != nir_instr_type_undef)
+         return false;
+   }
+
+   for (unsigned side = 0; side < 2; ++side) {
+      /* side 0: the else does nothing and leaves; 1: the then */
+      nir_block *empty = side ? nir_if_first_then_block(nif) : nir_if_first_else_block(nif);
+      nir_block *empty_last = side ? nir_if_last_then_block(nif) : nir_if_last_else_block(nif);
+      nir_block *body_last = side ? nir_if_last_else_block(nif) : nir_if_last_then_block(nif);
+      struct exec_list *body = side ? &nif->else_list : &nif->then_list;
+      uint64_t leaves;
+      if (empty != empty_last || !agx_win32_only_constants(empty) || nir_block_ends_in_jump(body_last) ||
+          !agx_win32_const_from(nir_get_scalar(leave->condition.ssa, 0), merge, empty, 8, &leaves) || !leaves)
+         continue;
+
+      nir_loop *loop = agx_win32_parent_loop(&nif->cf_node);
+      nir_foreach_instr(instr, merge) {
+         nir_def *def = nir_instr_def(instr);
+         nir_foreach_use_including_if(use, def) {
+            nir_cf_node *node = nir_src_is_if(use) ? &nir_src_use_if(use)->cf_node
+                                                   : &nir_src_use_instr(use)->block->cf_node;
+            bool inside = false;
+            for (nir_cf_node *n = node->parent; n; n = n->parent)
+               inside |= n == &loop->cf_node;
+            /* the exit's phi for the old break may read a phi of merge */
+            if (!inside && !(instr->type == nir_instr_type_phi && !nir_src_is_if(use) &&
+                             nir_src_use_instr(use)->type == nir_instr_type_phi &&
+                             nir_src_use_instr(use)->block == exit &&
+                             list_entry(use, nir_phi_src, src)->pred == old_break))
+               return false;
+         }
+      }
+
+      nir_foreach_instr_safe(instr, empty)
+         nir_instr_move(nir_before_cf_node(&nif->cf_node), instr);
+      nir_builder b = nir_builder_at(nir_before_cf_node(&nif->cf_node));
+      agx_win32_keep_nan(nir_get_scalar(nif->condition.ssa, 0), 8);
+      nir_def *cond = side ? nif->condition.ssa : nir_inot(&b, nif->condition.ssa);
+      nir_if *early = nir_push_if(&b, cond);
+      nir_block *new_break = nir_if_first_then_block(early);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, early);
+
+      /* what the exit read from the old break, as the empty side had it */
+      nir_foreach_phi(phi, exit) {
+         nir_def *value = NULL;
+         nir_foreach_phi_src(src, phi) {
+            if (src->pred == old_break)
+               value = src->src.ssa;
+         }
+         if (nir_def_block(value) == merge) {
+            nir_phi_instr *merged = nir_instr_as_phi(nir_def_instr(value));
+            value = NULL;
+            nir_foreach_phi_src(src, merged) {
+               if (src->pred == empty)
+                  value = src->src.ssa;
+            }
+         }
+         nir_phi_src *src = nir_phi_instr_add_src(phi, new_break, value);
+         list_addtail(&src->src.use_link, &value->uses); /* phi is already inserted */
+      }
+      nir_foreach_phi_safe(phi, merge) {
+         nir_def *value = NULL;
+         nir_foreach_phi_src(src, phi) {
+            if (src->pred == body_last)
+               value = src->src.ssa;
+         }
+         nir_def_rewrite_uses(&phi->def, value);
+         nir_instr_remove(&phi->instr);
+      }
+
+      agx_win32_keep_nan(nir_get_scalar(leave->condition.ssa, 0), 8);
+
+      nir_cf_list in_line;
+      nir_cf_extract(&in_line, nir_before_cf_list(body), nir_after_cf_list(body));
+      nir_cf_reinsert(&in_line, nir_before_cf_node(&nif->cf_node));
+      nir_cf_node_remove(&nif->cf_node);
+      return true;
+   }
+   return false;
+}
+
+static bool
+agx_win32_early_break_list(struct exec_list *list)
+{
+   bool progress = false, again;
+   do {
+      again = false;
+      foreach_list_typed(nir_cf_node, node, node, list) {
+         if (node->type == nir_cf_node_loop) {
+            progress |= agx_win32_early_break_list(&nir_cf_node_as_loop(node)->body);
+         } else if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            if (agx_win32_parent_loop(node) && agx_win32_early_break_if(nif)) {
+               progress = again = true;
+               break; /* the list changed */
+            }
+            progress |= agx_win32_early_break_list(&nif->then_list);
+            progress |= agx_win32_early_break_list(&nif->else_list);
+         }
+      }
+   } while (again);
+   return progress;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-early-break calls it. */
+bool agx_win32_early_break(nir_shader *nir);
+bool
+agx_win32_early_break(nir_shader *nir)
+{
+   if (!agx_win32_early_break_enabled())
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      const bool changed = agx_win32_early_break_list(&impl->body);
+      progress |= nir_progress(changed, impl, nir_metadata_none);
+   }
+   return progress;
+}
+
+"""
+
+
 # REPEAT-BARRIER: of two identical barriers of one block with only address
 # arithmetic between them the second orders nothing new. nir_opt_combine_barriers
 # joins them only when no instruction at all stands between; GravityMark's sort
@@ -4357,7 +4605,7 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT + TRI_MERGE +
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + EARLY_BREAK + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT + TRI_MERGE +
                 'static void\nagx_optimize_nir(')
     text = once(text, '''   /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -4410,6 +4658,17 @@ agx_fminmax_to(''')
     text = once(text, LAYER_BLOCK_ANCHOR, LAYER_BLOCK)
     text = once(text, LAYER_LOOP_ANCHOR, LAYER_LOOP)
     text = once(text, SPEC_KEEP_ANCHOR, SPEC_KEEP)
+    text = once(text, '''   NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
+
+   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+''', '''   NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
+
+   /* EARLY-BREAK (native-asahi-latency-schedule.py): ifs small enough for a
+    * select are gone */
+   NIR_PASS(_, nir, agx_win32_early_break);
+
+   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+''')
     text = once(text, '''   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |''',
