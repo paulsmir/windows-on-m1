@@ -110073,3 +110073,60 @@ EXP3249 HARDWARE ACTUAL 2026-12-23T18:04:29Z: DATA_OK. Arm B, the five new compi
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. 3098 restaged, binds at the next boot. SCHED_PIXEL stays off. Next by the architect's order: one KEEP run of 3103 with m1n1 750619fa (KIT-STD3103).
 
 EXP3250 HARDWARE NOTE 2026-12-23T18:13:44Z: the first start (armed 18:09:43Z) held at 18:13:32Z before the kit. Nothing was staged or launched. Cause: the bench's own log watcher ran with a kit folder as its working directory, which the host check counts as a foreign job. The Defender step of that start updated the guest from 1.467.136.0 to 1.467.141.0 (18:11:10Z). The chain starts again with the Defender step skipped by its knob.
+
+EXP3250 HARDWARE BEFORE 2026-12-23T18:20:59Z:
+KIT-STD3103-20c7e033a BEFORE: candidate boot of 30.0.3103.0 over STANDING 30.0.3098.0, ONE boot, KEEP-on-pass, with the candidate m1n1 750619fa (architect order 2026-12-23).
+Candidate 30.0.3103.0 = AGX-S103-20c7e033a-signed (source 20c7e033a2efba2f348b9885a845395eff362f3a), SHA256SUMS sha256 a0bf8ae04c6836e6d5a45507d172271604b65ff688016523b7ff765b61a0592d, build receipt 240626e8.
+Base = STANDING 30.0.3098.0 (BASE-3098-bench, sheet 51c4a172..., source 0174bb9c5175ad7d86619aa9f95c5021dfdd0a75) on the standing pair (m1n1 23e826a5 + Mu 170a91b4).
+Kit derived from the sealed 3098 promotion kit (EXP3245) by kit3103-derive.py and std3103/std-mod.py. Fallback pair: 3098 on m1n1 23e826a5.
+
+CONTENT OF THE CANDIDATE PAIR over the standing pair (3098 + m1n1 23e826a5); 26 files changed, 2384 insertions(+), 70 deletions(-):
+ 1. KMD MAP_RUN + m1n1 750619fa (c8caa0c4: the standing flags plus the broker call for page runs): up to 48 GPU pages are mapped with one broker call. Wom1BrokerRun is
+    absent in every stage, which means on. A driver without the m1n1 call, or an m1n1 without it, maps every page the old way.
+ 2. Five compiler passes are ON by default: APPLE_AGX_KNOWN_SELECT, APPLE_AGX_REPEAT_BARRIER, APPLE_AGX_FLUSH_ONCE, APPLE_AGX_ABS_MINMAX, APPLE_AGX_LOOP_PRODUCT. "0" turns each off.
+ APPLE_AGX_SCHED_PIXEL is off by default and stays off. Every GravityMark script of this kit leaves all words empty, so the defaults act.
+
+HYPOTHESIS: the pair passes every gate below and keeps both effects: the score of arm B of EXP3249 and the shorter mapping time of EXP3248.
+WHY THIS HYPOTHESIS:
+1. EXP3249 (this package on m1n1 23e826a5, FULL A B C C B A): arm B, the package without any switch, 9652 and 9633; arm A, the five passes off, 9551 and 9541.
+2. EXP3247 / EXP3248 (3100, the same KMD, on m1n1 750619fa): map_ms 2707.3 / 2700.0 with the runs off, 1470.3 / 1401.7 on; no loss in FULL, no fallback, no uncertain call.
+3. The suites passed 126 / 0 on all three architectures in both boots. The two parts touch different layers (compiler, page mapping).
+ATOMIC CONTRACT: none -- two independent parts, each measured on its own before; the architect ordered one KEEP run for both.
+WINDOWS CONTRACT: unchanged. AGX/ASAHI CONTRACT: the same page table entries, written by m1n1 in runs. TRANSLATION: one broker call for a run of pages instead of one per page.
+WHAT IS STILL UNKNOWN: the two parts together in one boot; SRV steps, D3D11, D3D9 and ModelViewer with either of them.
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the offline 3103 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, then:
+suite x64 and x86 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE: ref/gm-receipts-3103.json (sha256 5546166b98b7adbd9d2ed406ac5aadb0db8488635668c54229ab7c06abe0cbe2): 177 of 180 compute rows, JUDGED (every row equal, same hash set). Instructions, registers, threads,
+spills and fills are arm B of the architect's offline file arms-3103.json (31ef62c4); scratch and code size are not in that file and come from the real arm B runs of EXP3249
+(p2, confirmed by p5). The runs with the five passes off (EXP3249 p1, p6) must fail against it.
+MAP_RUN GATES (new): BRUN_GATE after the arm64 suite, after the short runs, after f1, after f2 and after the other programs: receipt version 2, 48 pages per run, runs above 0,
+fallback 0, uncertain 0. The refused count and map_ms of p1 and p2 are printed, not judged.
+FULL_MEAN (new): the mean of f1 and f2 must be at least 9513.9, that is not more than 0.3 % below the standing 3098 pair (9556 / 9529 in EXP3245, mean 9542.5).
+NOT JUDGED, printed only: compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191.
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (unchanged since 3098): p1 span <= 10572.0 ms (10322.0 + 250); p1 sum of the compile times <= 18704.8 ms (1.17 x 15987.0); otherwise LAUNCH_FAIL. In EXP3249 the two
+arm B runs had 15737.3 / 8218.4 and 15344.4 / 7978.5 ms (sum / span).
+EDGE HOLD (unchanged): no GravityMark process starts when it would still run at the guest's hourly Edge update task (:48:38); the kit waits until :48:55 and repeats the
+memory and quiet checks. In EXP3239 a 0.66 s stall fell together with that task (cause not proven). The arm script refuses a start below 8192 MB free on C:.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3098 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3103 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3098 restaged from BASE-3098-bench: end=RESTAGED_3098; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3098 (BASE-3098-bench); BASE-3097-bench as the older one.
+REPORTED, NOT JUDGED: the two FULL scores one by one, map_ms, the refused count, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye with EXP3225 and EXP3245).
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S103-20c7e033a-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3250):
+- Kit KIT-STD3103-20c7e033a SHA256SUMS 6676e5973ee72bc3ab508b96fa1094eb5c7a6e63fc2adf19e7b12399e1442e2e (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S103-20c7e033a-signed/package, SHA256SUMS a0bf8ae04c6836e6d5a45507d172271604b65ff688016523b7ff765b61a0592d. Run: CAND_DIR=<experiments>/AGX-S103-20c7e033a-signed/package promo-boot.sh 3250 3249 EXP3249-cmp (chain3250, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3249-cmp guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Second start of this chain (the first held 18:13:32Z before the kit, see the NOTE). The Defender step is SKIPPED by its knob: the first start updated to 1.467.141.0 at 18:11:10Z. The runs of EXP3249 used 1.467.136.0.
+- Launcher launch-kbd3250.sh sha256 268e914c51130e6c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 37a162009.
