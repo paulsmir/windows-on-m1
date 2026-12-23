@@ -109580,3 +109580,33 @@ EXP3238 HARDWARE ACTUAL 2026-12-23T08:24Z: VALID. NARROW gives exact output on b
 - MEMORY: first process 3612 MB before the step, 4247 MB after it, started at 4219 MB; the later processes started at 4530 and 4552 MB without the step.
 - LIMITS: paired time of one kernel's job each, not a frame rate.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3239 HARDWARE BEFORE 2026-12-23T08:31:21Z:
+FASTL14 fourteenth kernel list: do narrow texture results and SCHED_ORDER hold on fc968f7a, on top of the bound scheduler, and do four small variants help bdb1944a? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of fc968f7a and of bdb1944a, a new one every frame. The two kernels are in different jobs (second and third compute job), so one kernel per job varies.
+- fc968f7a (6 entries, base TI): A (our own code), TI and TIb (the list 12 file twice, 72 registers, 25 waits), TINAR (TI and NARROW, 25 waits), TINARORD (and SCHED_ORDER, 23 waits; the code the new package would run with all switches on), PAD (control, the list 12 file, 104).
+- bdb1944a (8 entries, base NARORD): A, NARORD and NARORDb (the list 13 file twice, 66 waits), LICM0 (D3D_LICM=0), LAT1 (LATENCY_SCHED=1), ROW0 (SCHED_ROW=0), ASYNC (RA_ASYNC_SRC=1, 67 waits), PAD (control, the list 2 file), all 208 registers.
+- WHY THIS HYPOTHESIS (architect, ab-list14/REGISTER.md): NARROW gained on both kernels of EXP3238 and also changes fc968f7a, a code that was never run. Fewer waits gained on b1db88bf (EXP3237 -0.0060) and bdb1944a (EXP3238 -0.0357). LICM0, LAT1 and ROW0 are 3 to 5 instructions shorter at the same waits; ASYNC is 9 longer with one more wait.
+- READING RULES, registered before the run (ab-list14/REGISTER.md), paired, each kernel against its own base:
+  Noise: TIb - TI and NARORDb - NARORD within 3 errors, else that kernel is not judged. Control: PAD slower by more than 0.02 ms on both kernels.
+  A gain or loss needs more than 3 errors and more than the noise value.
+  If TINAR or TINARORD gives wrong output, NARROW is not adopted, whatever EXP3238 said; the bench tells the architect at once.
+  TINARORD not slower than TI: NARROW and SCHED_ORDER are confirmed for this kernel. TINAR slower than TI: NARROW needs a look at the register order before it becomes a default.
+  A gain of LICM0, LAT1, ROW0 or ASYNC on bdb1944a alone is no default: LICM0 lost 0.0224 on fc968f7a, LAT1 0.0105 on 97efffb3.
+- Bench checks before sealing: all SUMS OK, REPLACE_CHECK PASS, TI and PAD of fc968f7a byte-identical to list 12, NARORD, PAD and WRONG of bdb1944a byte-identical to list 13.
+- Output gates: g1 profile trav at 603:5 (fc968f7a, exact), g2 profile image at 603:10 (bdb1944a) with WRONG as entry 4, which must be refused. A failed gate drops only its kernel; no stop rule in this list.
+- Kit rules as EXP3238: every GravityMark process needs 3900 MB available; below that the kit once empties the working sets of idle user-session programs (ab-trim.ps1: closes nothing, changes no setting) and then waits at most 1500 s; memory before and after is logged. A refused file takes its kernel out; a low-memory wait is accepted in gate processes only; the timing run is strict. The base against A and PAD are compared with older runs before the numbers are used.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switch is internal to the UMD. AGX/ASAHI CONTRACT: as EXP3238, a masked texture result writes only its own registers in the forms run so far. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: whether NARROW is exact and not slower on fc968f7a, where the registers do not fall.
+- Limits: two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS 7ece5e4ed491b3c52bddb075405cfecf34e91e2c671841d4cb31c1872dbaf4eb.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3239):
+- Kit KIT-FASTL14-e102efb22 SHA256SUMS e7745e455228a9878f9ff2ef77ad77296cdb229b0180ae62705c1542c93123b7 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3239 3238 EXP3238-k1 (chain3239, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3238-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3239.sh sha256 54d904ee5e078887 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1e4391620.
