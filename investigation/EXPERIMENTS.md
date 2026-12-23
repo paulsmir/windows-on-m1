@@ -110275,3 +110275,43 @@ EXP3252 HARDWARE NOTE 2026-12-23T21:42:28Z: 3104 + m1n1 750619fa IS THE STANDING
 - STANDING.json (sha256 89bc1a8afd2fa12e5d49132edc63e0cea51d870176d18a99be8c037b3d341cfb): accepted package 30.0.3104.0, previous 30.0.3103.0, both on m1n1 750619fa; the m1n1 entry and its previous 23e826a5 are unchanged. The pair list of 3103 still named 23e826a5 and now names 750619fa. Copy of the old file: STANDING.json.pre3104-20261223. Base folder BASE-3104-bench: its hash sheet equals the package SHA256SUMS. Fallback: 3103 with 750619fa, older 3098 with 23e826a5.
 
 EXP3251 HARDWARE NOTE 2026-12-23T21:42:37Z: the open point of the ACTUAL, answered by the architect's reading of the logs. Frame 2, off runs p1 p4 p5 against on runs p2 p3 p6: allocation 1.29 -> 0.83 s, scene escape (TVB growth) 0.57 -> 0.42 s, bind unchanged at about 0.32 s. Together that is about 0.61 of the 0.65 s by which frame 2 got shorter.
+
+EXP3253 HARDWARE BEFORE 2026-12-23T21:53:36Z:
+KIT-PAR3105-d66f23c83 BEFORE: slabs stocked ahead of demand off / on inside ONE boot of 30.0.3105.0, never kept (architect order 2026-12-23).
+Candidate 30.0.3105.0 = AGX-S105-d66f23c83-signed (source d66f23c8354f104765fb8ab49017679c4bd032a5), SHA256SUMS sha256 86ca9888bdfc3234b87a995ad0008ab58174c376ea8b4e6648a38edb16ad5604, build receipt 91ad7ae8.
+Base = STANDING 30.0.3104.0 (BASE-3104-bench, sheet 12ce9459...) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change. Diff to the 3104 source: 5 files changed, 625 insertions(+), 23 deletions(-); KMD and tests only.
+SINGLE VARIABLE: the device value Wom1PoolStockAhead: 0 = off (as 3104), absent = on (at most 384 slabs). Wom1PoolParallel stays absent (3 helpers) in every run.
+
+HYPOTHESIS: with slabs stocked in the quiet gaps of the loading, frame 2 + frame 3 of GravityMark become shorter, and the score does not fall.
+WHY THIS HYPOTHESIS:
+1. EXP3251 with parallel allocation on: frame 2 still has 0.83 s of allocation and 0.42 s of scene escape, which is TVB growth (architect's reading of the logs).
+2. EXP3251 p2: the pool has 1,356 MiB 4.9 s before frame 2, then come quiet gaps of 2.5, 0.4, 0.4 and 0.55 s, so there is time to stock.
+ATOMIC CONTRACT: none -- one switch.
+WINDOWS CONTRACT: slabs are allocated at PASSIVE_LEVEL by the helper threads, only while HighMemoryCondition is set; the stock goes back when it clears or LowMemoryCondition is set.
+AGX/ASAHI CONTRACT: unchanged, the same slabs and the same mappings; a stocked slab is mapped nowhere.
+TRANSLATION: after a burst of growth of 64 slabs or more that is 250 ms old, the helpers allocate up to half of what the pool holds; the next slabs a user needs are taken from that stock.
+WHAT IS STILL UNKNOWN: how much of the stock frame 2 uses, whether the driver stocks a second time inside the scored window, and whether background calls delay the paging worker.
+
+STEPS: gates, staging, launch and settle as KIT-PAR3104. Suites arm64, x64, x86 126 / 0 with the value absent. MAP_RUN receipt gate after the suites and after the runs.
+p0 (off, short, warm-up, not judged), then short runs p1 to p6 = off on on off off on; then FULL f1 f2, both on, without a log. A new GravityMark process each time; memory, quiet, cold and Edge gates as usual.
+BEFORE EACH RUN: write 0 or remove the value and read it back; run the small SRV step to wake the driver's worker; read Wom1PoolStockAheadReceipt until "cap now" is 0 or 384 (15 reads, three SRV steps at most), else stop.
+VALID RUN: the cap is as wanted before and after the run, 3 helpers in Wom1PoolParallelReceipt; off: made does not grow; on: stocks > 0 and used > 0; made = used + unused + in stock;
+compute rows equal ref/gm-receipts-3103.json (no UMD change since); perf gate PASS. Else no FULL runs. A fault in p0 is only reported; a reset or a switch not taken stops the kit in p0 too.
+READ PER RUN, no gate: every counter of the receipt, after minus before, and the time of each receipt read (RCPT_READ); frame 2 and frame 3; alloc_ms, map_ms; the lowest available memory during the run (every 2 s) and
+at the start of the next process; frames over 100 ms later than 10 s after the first frame (FULL runs); the maximum of DispatchToWorker.
+WATCH: a second stock after frame 2, inside the scored window. It shows as stocks >= 2 with a high unused count. If FULL gains less than frame 2 + frame 3 predict (about 56 points per second), it is the first suspect.
+START GATE, changed against KIT-PAR3104 (which started at 3500 MB): 3900 MB, wait up to 120 s; then a start from 3700 MB is allowed and marked GM_LOWMEM, below 3700 MB no start. The same for off, on and FULL runs.
+The wait and the available memory are logged at every start (GM_GATE). Nothing is trimmed. If one of p1 to p6 is LOWMEM, the verdict line says so and the architect judges GAIN.
+READING, registered: LOSS = FULL mean below 9654.4 (0.3 % below 9683.5, the mean of EXP3252, 9693 / 9674), or a failed slab in any run; it comes first.
+GAIN = frame 2 + frame 3 of all three on runs below all three off runs. Else NO_GAIN. If an on run raises the paging-worker maximum above 100 ms, the architect is told before any promotion.
+FAILURE CRITERIA: any KIT_STOP, GPU reset, event 4101, BUGCHECK, a crash dump, a run invalid twice, the driver not taking the value.
+END: Wom1PoolStockAhead, Wom1PoolParallel and Wom1BrokerRun are removed and read back absent; STANDING 3104 restaged whatever the result (binds at the next boot).
+RECOVERY: guest unreachable -> bench recovery to STANDING 3104 on m1n1 750619fa; older fallback 3103 on the same m1n1 (BASE-3103-bench).
+SELFTEST: selftest/run-selftest.sh (dry cases on the real EXP3249 p2 log). Evidence EXP<N>-par.
+Run: CAND_DIR=<experiments>/AGX-S105-d66f23c83-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3253):
+- Kit KIT-PAR3105-d66f23c83 SHA256SUMS d2ad16cea45260c30dd6882b159ded753864daec227f1b678a7ac3f0abf71232 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S105-d66f23c83-signed/package, SHA256SUMS 86ca9888bdfc3234b87a995ad0008ab58174c376ea8b4e6648a38edb16ad5604. Run: CAND_DIR=<experiments>/AGX-S105-d66f23c83-signed/package promo-boot.sh 3253 3252 EXP3252-std (chain3253, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3252-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3104.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3253.sh sha256 ad429238cf63e892 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7337db510.
