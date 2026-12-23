@@ -91,11 +91,13 @@ class Projection(unittest.TestCase):
                 shutil.copy2(self.mesa / relative, include / Path(relative).name)
             units = [include / 'agx_compile.c', include / 'agx_pressure_schedule.c',
                      include / 'agx_register_allocate.c', include / 'agx_insert_waits.c',
-                     include / 'agx_opt_promote_constants.c', include / 'agx_opt_jmp_none.c']
+                     include / 'agx_opt_promote_constants.c', include / 'agx_opt_jmp_none.c',
+                     include / 'agx_spill.c']
             provenance = closure.prepare_latency_schedule(units, include)
             self.assertEqual(set(provenance['files']), {'agx_compiler.h', 'agx_compile.c', 'agx_pressure_schedule.c',
                                                         'agx_register_allocate.c', 'agx_insert_waits.c',
-                                                        'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c'})
+                                                        'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c',
+                                                        'agx_spill.c'})
             for entry in provenance['files'].values():
                 self.assertNotEqual(entry['before_sha256'], entry['after_sha256'])
             self.assertIn('agx_win32_compile_function', (include / 'agx_compile.c').read_text())
@@ -104,6 +106,16 @@ class Projection(unittest.TestCase):
             shutil.copy2(self.mesa / 'src/asahi/compiler/agx_compile.c', elsewhere / 'agx_compile.c')
             with self.assertRaises(RuntimeError):
                 closure.prepare_latency_schedule([elsewhere / 'agx_compile.c', units[1]], include)
+
+    def test_closure_compiles_the_ordered_nir_passes(self):
+        closure = load(CLOSURE, 'closure_nir_order')
+        with tempfile.TemporaryDirectory() as tmp:
+            units, provenance = closure.prepare_nir_order(self.mesa, Path(tmp))
+            self.assertEqual({p.name for p in units}, {'nir_opt_preamble.c', 'nir_opt_reassociate.c'})
+            for path in units:
+                self.assertIn('agx_win32_ties_pinned', path.read_text())
+                self.assertNotEqual(provenance[path.name]['before_sha256'], provenance[path.name]['after_sha256'])
+        self.assertIn('runtime += nir_units', CLOSURE.read_text())
 
     def test_the_closure_projects_after_the_bitfield_header(self):
         text = CLOSURE.read_text()

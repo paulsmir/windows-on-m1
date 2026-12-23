@@ -6,6 +6,7 @@
  * and links the three objects into the fixture. */
 #include "agx_state.h"
 #include "nir_serialize.h"
+#include <stdio.h>
 
 /* agx_shader_initialize: NIR_PASS(_, nir, agx_nir_lower_bindings,
  * &so->uses_bindless_samplers) */
@@ -43,6 +44,11 @@ agx_cost_production_sysvals(nir_shader *nir)
    compiled->stage = nir->info.stage;
    NIR_PASS(_, nir, agx_nir_lower_sysvals, nir->info.stage, true);
    NIR_PASS(_, nir, agx_nir_layout_uniforms, compiled, &reserved_preamble);
+   printf("PUSH reserved %u ranges", reserved_preamble); /* what the driver loads: uniform, table, offset, length */
+   for (unsigned i = 0; i < compiled->push_range_count; ++i)
+      printf(" %u:%u:%u:%u", (unsigned)compiled->push[i].uniform, (unsigned)compiled->push[i].table,
+             (unsigned)compiled->push[i].offset, (unsigned)compiled->push[i].length);
+   printf("\n");
    FREE(compiled);
    return reserved_preamble;
 }

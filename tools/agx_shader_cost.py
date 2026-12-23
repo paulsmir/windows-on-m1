@@ -156,6 +156,14 @@ def projected_compiler(build_tree, mesa, out, flags):
         if r.returncode:
             raise RuntimeError(f'projected {path}: ' + r.stderr[-3000:])
         objects.append(str(obj))
+    # TO1: the NIR passes with a total order, ahead of libnir's (build-asahi-runtime-closure.py prepare_nir_order)
+    for source in module.project_nir_files(mesa, out / 'nir-order'):
+        obj = source.with_suffix('.o')
+        r = subprocess.run(['clang', *flags, '-I', str(build_tree / 'src/compiler/nir'), '-I', str(mesa / 'src/compiler/nir'),
+                            '-c', str(source), '-o', str(obj)], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f'projected {source.name}: ' + r.stderr[-3000:])
+        objects.append(str(obj))
     return objects
 
 
