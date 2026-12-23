@@ -14,7 +14,7 @@ PAGING = ROOT / "drivers/apple-agx/render-admission/src/gpuva_g3_paging_windows.
 def function_body(source, name):
     matches = list(re.finditer(
         r"(?m)^(?:_Use_decl_annotations_\s+)?(?:static\s+)?"
-        r"(?:NTSTATUS|BOOLEAN|ULONG|int|void|VOID|ADMISSION_G3_PRIVATE_SCENE \*)\s*" + name +
+        r"(?:NTSTATUS|BOOLEAN|UINT|ULONG|int|void|VOID|ADMISSION_G3_PRIVATE_SCENE \*)\s*" + name +
         r"\s*\([^;]*?\)\s*\{", source, re.S))
     if not matches:
         raise AssertionError(f"missing production function {name}")

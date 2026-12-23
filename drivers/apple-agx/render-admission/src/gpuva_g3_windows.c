@@ -458,6 +458,33 @@ static ULONG AdmissionGpuPrivateCachedRequested(ADMISSION_CONTEXT *Context) {
   return enabled;
 }
 
+/* Device value Wom1BrokerRun, read once: only an explicit REG_DWORD 0 keeps
+ * every mapping on the single broker calls (no capability query then). */
+static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN disabled = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1BrokerRun");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 0u)
+    disabled = TRUE;
+  ZwClose(key);
+  return disabled;
+}
+
 /* PASSIVE_LEVEL startup only, before process creation. Accepted means the
  * capability enabled adapter topology; each process still negotiates later.
  * QWORDs: version, bytes, requested, queried, answered, status (UINT_MAX if
@@ -535,6 +562,8 @@ NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *context) {
             requested : 0u;
   }
   AdmissionG3AttachMailbox(state);
+  if (!AdmissionBrokerRunDisabled(context))
+    (void)AppleAgxGpuvaV5ClientEnableRuns(&state->Client);
   context->GpuvaG3State = state;
   return STATUS_SUCCESS;
 }
@@ -2678,6 +2707,15 @@ static UINT AdmissionG3TvbMapBlock(ADMISSION_G3_PROCESS *p,
       while (g) (void)AdmissionMemoryPoolTvbGive(p->State->Adapter,&leases[--g]);
       return APPLE_AGX_G3_TVB_FAIL_LEASE;
     }
+  if (p->State->Client.RunPages) {
+    /* The loop below finds the pages of the run already mapped. */
+    unsigned long long pages[APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK];
+    for (i=0u;i<APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;++i)
+      pages[i]=ipa[i/4u]+(ULONGLONG)(i%4u)*0x4000ULL;
+    (void)AppleAgxGpuvaG3GraphMapRun(&p->Graph,p->TvbLeafIpa[leaf],pte,pages,
+        APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK,TRUE,
+        AppleAgxGpuvaG3PrivateBacking,false,NULL);
+  }
   for (i=0u;i<APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;++i)
     if (!AppleAgxGpuvaG3GraphUpdateLeafBacking(&p->Graph,p->TvbLeafIpa[leaf],
             pte+i,ipa[i/4u]+(ULONGLONG)(i%4u)*0x4000ULL,TRUE,
@@ -4588,6 +4626,10 @@ VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
    * quarantines, recovered quarantines, clock; v2: 8 release source lines
    * and their counts. */
   ULONGLONG slots[28];
+  /* Wom1BrokerRunReceipt: QWORDs version, bytes, pages per run (0: runs not
+   * in use), runs, pages mapped by runs, pages that fell back to the single
+   * calls. */
+  ULONGLONG broker_runs[6];
   ULONG site;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return;
@@ -4620,7 +4662,15 @@ VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
   slots[6] = state->Slots.Reuses; slots[7] = state->Slots.Steals;
   slots[8] = state->Slots.Releases; slots[9] = state->Slots.Quarantines;
   slots[10] = state->Slots.Recovered; slots[11] = state->Slots.Clock;
+  broker_runs[0] = 1u; broker_runs[1] = sizeof(broker_runs);
+  broker_runs[2] = state->Client.RunPages;
+  broker_runs[3] = state->Client.Runs;
+  broker_runs[4] = state->Client.RunMappedPages;
+  broker_runs[5] = state->Client.RunFallbackPages;
   ExReleaseFastMutex(&state->Lock);
+  RtlInitUnicodeString(&name, L"Wom1BrokerRunReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, broker_runs,
+                      sizeof(broker_runs));
   if (slots[3]) {
     RtlInitUnicodeString(&name, L"Wom1G3RetainedSlotsReceipt");
     (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, slots, sizeof(slots));

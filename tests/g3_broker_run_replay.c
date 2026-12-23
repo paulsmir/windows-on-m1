@@ -1,0 +1,701 @@
+/* AGX_GPUVA_V5_MAP_RUN end to end: the actual AdmissionG3UpdateLeaf and
+ * AdmissionG3TvbMapBlock, the real graph and broker client, and the real m1n1
+ * MMIO wire, dispatch and v5 broker. Only Windows services, the pool leases
+ * and the page tables' memory (the broker's own test fixture) are modeled.
+ *
+ * WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * - a run that ends in another broker or KMD state than the single calls:
+ *   tables, records, reference counts, generations, leaves, grants, frames,
+ *   omitted-group accounting, rollback (two worlds, one random sequence);
+ * - m1n1 reading the page list again after the guest changed it;
+ * - pages published although a native-staging update must omit them;
+ * - a new KMD that behaves differently on an m1n1 without MAP_RUN, or with
+ *   runs switched off;
+ * - a run whose TLB pass failed being reported or booked as mapped. */
+#include <stdio.h>
+#define main broker_selftest
+#include "hv_agx_gpuva_v5_test.c"
+#undef main
+#include "hv_agx_gpuva_v5_mmio.h"
+#include "apple_agx_gpuva_g3_graph.h"
+#include "apple_agx_gpuva_g3_translation.h"
+#include "apple_agx_g3_native_cache.h"
+#include "apple_agx_g3_tvb.h"
+#include "render_omitted_leaves.h"
+
+typedef int NTSTATUS, BOOLEAN;
+typedef unsigned UINT, ULONG;
+typedef unsigned long long ULONGLONG;
+typedef uintptr_t ULONG_PTR;
+typedef void VOID;
+#define TRUE 1
+#define FALSE 0
+#define MAXULONGLONG (~0ULL)
+#define STATUS_SUCCESS 0
+#define STATUS_INVALID_PARAMETER (-1)
+#define STATUS_DEVICE_BUSY (-2)
+#define STATUS_INVALID_DEVICE_STATE (-3)
+#define STATUS_INSUFFICIENT_RESOURCES (-4)
+#define STATUS_INTEGER_OVERFLOW (-5)
+#define STATUS_DEVICE_HARDWARE_ERROR (-6)
+#define NT_SUCCESS(s) ((s) >= 0)
+#define POOL_FLAG_NON_PAGED 0
+#define ADMISSION_POOL_TAG 0
+#define ADMISSION_MEMORY_LOCAL_SEGMENT 2u
+#define ADMISSION_MEMORY_POOL_SEGMENT 3u
+#define ADMISSION_G3_FRAME_SEGMENT(s) ((s) == 0u || (s) == 3u)
+#define RtlZeroMemory(p, n) memset(p, 0, n)
+#define RtlCopyMemory(d, s, n) memcpy(d, s, n)
+#define ADMISSION_G3_POISON(p, file) ((p)->Poisoned = 1)
+
+/* Guest memory of the fixture (range_backing: 4 GiB from P_DATA). */
+#define LOCAL_BASE P_DATA
+#define LOCAL_BYTES UINT64_C(0x3b800000)
+#define PRIVATE_BASE (LOCAL_BASE + LOCAL_BYTES)
+#define SYSTEM_BASE UINT64_C(0x80000000)
+#define POOL_BASE UINT64_C(0xa0000000)
+#define POOL_BYTES UINT64_C(0x1000000)
+#define MAILBOX_IPA UINT64_C(0xb0000000)
+
+typedef struct { ULONGLONG GuestIpaAddress, Bytes; } ADMISSION_SCANOUT_MEMORY_VIEW;
+typedef struct { int unused; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE,
+    ADMISSION_BACKEND_MEMORY_VIEW;
+typedef struct { unsigned Granule; } ADMISSION_POOL_PRIVATE;
+typedef struct {
+  UINT Valid, Zero, CacheCoherent, NoExecute, LargePage, PhysicalAdapterIndex;
+  UINT PageTablePageSize, SystemReserved0, Reserved, Segment, ReadOnly;
+  ULONGLONG PageAddress;
+} DXGK_PTE;
+typedef struct {
+  struct { UINT Use64KBPages, Repeat; } Flags;
+  UINT NumPageTableEntries, StartIndex;
+  ULONGLONG FirstPteVirtualAddress, AllocationOffsetInBytes;
+  void *hAllocation;
+  DXGK_PTE *pPageTableEntries;
+} DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE;
+typedef struct _SHADOW {
+  struct _SHADOW *Next;
+  ULONGLONG BrokerIpa;
+  APPLE_AGX_GPUVA_G3_LOGICAL_PTE *PendingPtes, *LogicalPtes, *ResidentPtes;
+} ADMISSION_G3_TABLE_SHADOW;
+enum { AdmissionG3PagingFailureLeafGraph = 7,
+       ADMISSION_G3_PRIVATE_STAT_MAPPED_PAGES = 0,
+       ADMISSION_G3_PRIVATE_STAT_UNMAPPED_PAGES };
+typedef struct {
+  ADMISSION_CONTEXT *Adapter;
+  APPLE_AGX_GPUVA_V5_CLIENT Client;
+  ULONGLONG SystemGroups[8], UnpublishedGroups[32], PrivateStats[2];
+  ULONGLONG Omitted, GcGroups;
+  ADMISSION_OMITTED_EVENT LastOmitted;
+} ADMISSION_G3_STATE;
+typedef struct {
+  APPLE_AGX_GPUVA_G3_GRAPH Graph;
+  APPLE_AGX_G3_NATIVE_CACHE NativeReady;
+  ADMISSION_G3_TABLE_SHADOW *TableShadows;
+  ADMISSION_G3_STATE *State;
+  UINT CpuOnlyMappings, OsProcessId, Poisoned;
+  ULONGLONG TvbLeafIpa[APPLE_AGX_G3_TVB_LEAVES];
+  ADMISSION_POOL_PRIVATE *TvbLeases;
+} ADMISSION_G3_PROCESS;
+
+struct call { AGX_GPUVA_V5_REQUEST q; unsigned status, completed; };
+#define CALLS_MAX 200000u
+struct world {
+  struct fixture *f;
+  struct hv_agx_gpuva_v5_wire wire;
+  unsigned char box[AGX_GPUVA_V5_MAILBOX_BYTES];
+  bool old_broker;              /* an m1n1 without QUERY_CAPS and MAP_RUN */
+  unsigned fail_tlb;            /* invalidations that fail in the next MAP_RUN */
+  struct call *calls;
+  unsigned count, mark, runs, partial;
+  APPLE_AGX_GPUVA_G3_REGISTRY registry;
+  APPLE_AGX_GPUVA_G3_SLOTS slots;
+  ADMISSION_CONTEXT adapter;
+  ADMISSION_G3_STATE state;
+  ADMISSION_G3_PROCESS process[2];
+  ADMISSION_G3_TABLE_SHADOW shadow[2];
+  ADMISSION_POOL_PRIVATE leases[APPLE_AGX_G3_TVB_WINDOW_BLOCKS *
+                                APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK];
+};
+static struct world *W;
+static bool request_powered = true, gpuva_capacity_reported = true;
+#define gpuva_v5 (W->f->broker)
+#define gpuva_v5_wire (W->wire)
+/* GPUVA_EXECUTE */
+#undef gpuva_v5_wire
+#undef gpuva_v5
+
+static void execute(void *context, const AGX_GPUVA_V5_REQUEST *q,
+                    AGX_GPUVA_V5_RESPONSE *r) {
+  if (W->old_broker && q->Command > AGX_GPUVA_V5_ATTACH_MAILBOX) {
+    /* Its MMIO layer answers Status 1 and Epoch 0, and does not execute. */
+    W->wire.last_sequence = q->Sequence - 1u;
+  } else {
+    if (q->Command == AGX_GPUVA_V5_MAP_RUN) {
+      /* The guest changes the page while m1n1 works on the request. */
+      memset(W->box + AGX_GPUVA_V5_MAILBOX_RUN, 0x5a,
+             sizeof(AGX_GPUVA_V5_RUN_ENTRY) * AGX_GPUVA_V5_RUN_PAGES);
+      W->f->fail_once = W->fail_tlb;
+      W->fail_tlb = 0u;
+    }
+    gpuva_execute(context, q, r);
+  }
+  assert(W->count < CALLS_MAX);
+  W->calls[W->count].q = *q;
+  W->calls[W->count].status = r->Status;
+  if (q->Command == AGX_GPUVA_V5_MAP_RUN) {
+    ++W->runs;
+    W->calls[W->count].completed = (unsigned)r->Reserved[0];
+    if (r->Status && r->Reserved[0]) ++W->partial;
+  }
+  ++W->count;
+}
+static bool w64(void *opaque, unsigned offset, unsigned long long value) {
+  uint64_t word = value;
+  return hv_agx_gpuva_v5_mmio(&W->wire, offset - AGX_GPUVA_V5_OFFSET, &word,
+                              true, 3, execute, opaque);
+}
+static bool r64(void *opaque, unsigned offset, unsigned long long *value) {
+  uint64_t word = 0;
+  bool ok = hv_agx_gpuva_v5_mmio(&W->wire, offset - AGX_GPUVA_V5_OFFSET, &word,
+                                 false, 3, execute, opaque);
+  if (ok) *value = word;
+  return ok;
+}
+static bool w32(void *opaque, unsigned offset, unsigned value) {
+  uint64_t word = value;
+  return hv_agx_gpuva_v5_mmio(&W->wire, offset - AGX_GPUVA_V5_OFFSET, &word,
+                              true, 2, execute, opaque);
+}
+static void barrier(void *opaque) { (void)opaque; }
+static void *allocate(void *opaque, unsigned long long bytes) {
+  (void)opaque; return malloc((size_t)bytes);
+}
+static void release_node(void *opaque, void *p) { (void)opaque; free(p); }
+static void *ExAllocatePool2(UINT flags, size_t bytes, UINT tag) {
+  (void)flags; (void)tag; return calloc(1, bytes);
+}
+static void ExFreePoolWithTag(void *p, UINT tag) { (void)tag; free(p); }
+
+/* The boundary of UpdateLeaf and TvbMapBlock. */
+static NTSTATUS AdmissionMemoryRuntimeLocalView(ADMISSION_CONTEXT *a,
+    ADMISSION_SCANOUT_MEMORY_VIEW *v) {
+  (void)a; v->GuestIpaAddress = LOCAL_BASE; v->Bytes = LOCAL_BYTES; return 0;
+}
+static int AdmissionMemoryPoolView(ADMISSION_CONTEXT *a,
+    ADMISSION_SCANOUT_MEMORY_VIEW *v) {
+  (void)a; v->GuestIpaAddress = POOL_BASE; v->Bytes = POOL_BYTES; return 0;
+}
+static NTSTATUS AdmissionG3PoolPlace(ADMISSION_CONTEXT *a, ADMISSION_G3_PROCESS *p,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u,
+    APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count) {
+  (void)a; (void)p; (void)u; (void)ptes; (void)first; (void)count; return 0;
+}
+static void AdmissionG3NoteLocalPlacement(ADMISSION_CONTEXT *a, ADMISSION_G3_PROCESS *p,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u,
+    APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count) {
+  (void)a; (void)p; (void)u; (void)ptes; (void)first; (void)count;
+}
+static void AdmissionG3PoolPagingRefs(ADMISSION_CONTEXT *a,
+    APPLE_AGX_GPUVA_G3_LOGICAL_PTE *old, APPLE_AGX_GPUVA_G3_LOGICAL_PTE *next,
+    UINT first, UINT count) {
+  (void)a; (void)old; (void)next; (void)first; (void)count;
+}
+static void AdmissionG3CountLeaf64K(ADMISSION_G3_STATE *s,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u) { (void)s; (void)u; }
+static void AdmissionG3RecordUnmapOwners(ADMISSION_G3_PROCESS *p, ULONGLONG table,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *old,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *next, UINT first, UINT count) {
+  (void)p; (void)table; (void)u; (void)old; (void)next; (void)first; (void)count;
+}
+static void AdmissionG3RecordOmitted(ADMISSION_G3_PROCESS *p,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u,
+    const ADMISSION_OMITTED_EVENT *event) {
+  (void)u; p->State->LastOmitted = *event; p->State->Omitted += event->OmittedGroups;
+}
+static void AdmissionG3NoteSystemShape(ADMISSION_G3_STATE *s, ULONGLONG allocation,
+    BOOLEAN wide, BOOLEAN complete, BOOLEAN pool, ULONGLONG va, ULONGLONG ipa) {
+  (void)s; (void)allocation; (void)wide; (void)complete; (void)pool; (void)va; (void)ipa;
+}
+static NTSTATUS AdmissionG3RejectPaging(ADMISSION_G3_PAGING_FAILURE *f, UINT branch,
+    UINT index, const DXGK_PTE *pte, ULONGLONG ipa, NTSTATUS status) {
+  (void)f; (void)branch; (void)index; (void)pte; (void)ipa; return status;
+}
+static BOOLEAN AdmissionG3LeafGpuPrivate(const void *update) { (void)update; return FALSE; }
+static bool AdmissionG3GcSegment(const void *adapter, unsigned segment) {
+  (void)adapter; return segment == ADMISSION_MEMORY_LOCAL_SEGMENT;
+}
+static void AdmissionG3GcCount(void *adapter, const void *update,
+    ADMISSION_G3_PROCESS *process, unsigned segment, bool gpu_private, ULONGLONG ipa) {
+  (void)adapter; (void)update; (void)segment; (void)gpu_private; (void)ipa;
+  ++process->State->GcGroups;
+}
+#ifdef APPLE_AGX_NATIVE_STAGING
+/* Only the first group of a native-staging update may be published. */
+static void *native_binding_value;
+static void *AdmissionG3NativeStagingBinding(void *allocation) {
+  (void)allocation; return native_binding_value;
+}
+static void AdmissionG3NativeStagingRebase(void *binding,
+    APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT first, UINT count) {
+  (void)binding; (void)ptes; (void)first; (void)count;
+}
+static BOOLEAN AdmissionG3NativeStagingGroup(ADMISSION_G3_PROCESS *p,
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u, void *binding,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *ptes, UINT group, UINT first,
+    UINT count, UINT scale, BOOLEAN *noted) {
+  (void)p; (void)u; (void)binding; (void)ptes; (void)count; (void)scale; (void)noted;
+  return group == first / 4u;
+}
+typedef void *PVOID;
+#endif
+static UINT AdmissionG3TvbEnsureLeaf(ADMISSION_G3_PROCESS *p,
+    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT leaf) {
+  (void)view; return p->TvbLeafIpa[leaf] ? 0u : APPLE_AGX_G3_TVB_FAIL_TABLE;
+}
+/* Granule n of the private leases is the slab lease (system memory). */
+#define TVB_BASE UINT64_C(0x90000000)
+static BOOLEAN AdmissionMemoryPoolTvbTake(ADMISSION_CONTEXT *a,
+    ADMISSION_POOL_PRIVATE *lease, ULONGLONG *ipa) {
+  (void)a;
+  lease->Granule = 1u;
+  *ipa = TVB_BASE + (ULONGLONG)(lease - W->leases) * APPLE_AGX_G3_TVB_GRANULE_BYTES;
+  return TRUE;
+}
+static BOOLEAN AdmissionMemoryPoolTvbGive(ADMISSION_CONTEXT *a,
+    ADMISSION_POOL_PRIVATE *lease) {
+  (void)a; assert(lease->Granule); lease->Granule = 0u; return TRUE;
+}
+/* KMD_FUNCTIONS */
+
+static void open_process(struct world *w, unsigned n, uint64_t root, uint64_t l1,
+                         uint64_t l2) {
+  ADMISSION_G3_PROCESS *p = &w->process[n];
+  APPLE_AGX_GPUVA_G3_GRAPH *g = &p->Graph;
+  assert(AppleAgxGpuvaG3GraphInit(g, &w->state.Client, n + 1u, 1u, allocate,
+                                  release_node, 0));
+  g->SharedBackingGeneration = LOCAL_BASE; /* as AdmissionDdiCreateProcess */
+  g->Registry = &w->registry;
+  assert(AppleAgxGpuvaG3GraphCreate(g, root, false));
+  g->SlotTable = &w->slots;
+  assert(AppleAgxGpuvaG3GraphRegisterTable(g, l1, 1u));
+  assert(AppleAgxGpuvaG3GraphRegisterTable(g, l2, 2u));
+  assert(AppleAgxGpuvaG3GraphUpdateParent(g, root, 0u, l1));
+  assert(AppleAgxGpuvaG3GraphUpdateParent(g, l1, 0u, l2));
+  p->State = &w->state;
+  p->TvbLeases = w->leases;
+  w->shadow[n].BrokerIpa = l2;
+  p->TableShadows = &w->shadow[n];
+}
+
+static struct world *open_world(bool runs, bool old_broker) {
+  struct world *w = calloc(1, sizeof(*w));
+  APPLE_AGX_GPUVA_V5_IO io;
+  AGX_GPUVA_V5_REQUEST probe = {0};
+  AGX_GPUVA_V5_RESPONSE response = {0};
+  assert(w);
+  w->calls = malloc(CALLS_MAX * sizeof(*w->calls));
+  assert(w->calls);
+  W = w;
+  w->old_broker = old_broker;
+  w->f = new_fixture();
+  w->f->range_backing = true;
+  assert(hv_agx_gpuva_v5_configure_local(&w->f->broker, LOCAL_BASE, LOCAL_BYTES,
+             UINT64_C(0x4000000)) == HV_AGX_GPUVA_V5_OK);
+  assert(hv_agx_gpuva_v5_configure_system_backings(&w->f->broker, 220u) ==
+         HV_AGX_GPUVA_V5_OK); /* CAPACITY is reached now and then */
+  assert(AppleAgxGpuvaG3SlotsEnable(&w->slots, 2u, 4u));
+  io = (APPLE_AGX_GPUVA_V5_IO){w->f, w64, r64, w32, barrier, NULL};
+  w->state.Adapter = &w->adapter;
+  assert(AppleAgxGpuvaV5ClientInit(&w->state.Client, &io));
+  probe.Command = AGX_GPUVA_V5_CREATE; /* learn the epoch, as G3 start */
+  assert(AppleAgxGpuvaV5ClientCall(&w->state.Client, &probe, &response) &&
+         response.Status == 2u);
+  assert(AppleAgxGpuvaV5ClientAttachMailbox(&w->state.Client, w->box, MAILBOX_IPA));
+  assert(w->wire.mailbox == (unsigned char *)(uintptr_t)MAILBOX_IPA);
+  w->wire.mailbox = w->box;
+  if (runs)
+    assert(AppleAgxGpuvaV5ClientEnableRuns(&w->state.Client) == !old_broker);
+  assert(w->state.Client.RunPages ==
+         (runs && !old_broker ? AGX_GPUVA_V5_RUN_PAGES : 0u));
+  /* A refused query leaves the receipts of the old m1n1 as they were. */
+  assert(w->state.Client.FailureCount == 1u);
+  w->mark = w->count;
+  open_process(w, 0u, P_ROOT, P_L1, P_L2);
+  open_process(w, 1u, Q_ROOT, Q_L1, Q_L2);
+  assert(AppleAgxGpuvaG3GraphRegisterTable(&w->process[0].Graph, P_ROOT2, 2u));
+  w->process[0].TvbLeafIpa[0] = P_ROOT2;
+  return w;
+}
+
+static void close_world(struct world *w) {
+  W = w;
+  for (unsigned n = 0; n < 2u; ++n) {
+    (void)AppleAgxGpuvaG3GraphDestroy(&w->process[n].Graph);
+    free(w->shadow[n].LogicalPtes);
+    free(w->shadow[n].ResidentPtes);
+    free(w->shadow[n].PendingPtes);
+  }
+  free(w->calls);
+  free(w->f);
+  free(w);
+}
+
+static void same_nodes(const APPLE_AGX_GPUVA_G3_NODE *a,
+                       const APPLE_AGX_GPUVA_G3_NODE *b) {
+  for (; a && b; a = a->Next, b = b->Next) {
+    assert(a->Ipa == b->Ipa && a->AuxIpa == b->AuxIpa &&
+           a->Generation == b->Generation && a->Index == b->Index &&
+           a->Level == b->Level && a->References == b->References &&
+           a->Writable == b->Writable && a->Retained == b->Retained &&
+           a->PrivateCached == b->PrivateCached && a->Kind == b->Kind &&
+           !a->Frame == !b->Frame && !a->ChildTable == !b->ChildTable);
+  }
+  assert(!a && !b);
+}
+
+/* Broker and KMD state of two worlds after the same operations. */
+static void same_state(const struct world *a, struct world *b, bool full) {
+  const struct hv_agx_gpuva_v5 *x = &a->f->broker, *y = &b->f->broker;
+  const APPLE_AGX_GPUVA_G3_FRAME *f, *g;
+  unsigned n, i;
+  assert(memcmp(a->f->pages, b->f->pages, sizeof(a->f->pages)) == 0);
+  assert(memcmp(a->f->slots, b->f->slots, sizeof(a->f->slots)) == 0);
+  assert(memcmp(x->processes, y->processes, sizeof(x->processes)) == 0);
+  assert(memcmp(x->owner_backings, y->owner_backings, sizeof(x->owner_backings)) == 0);
+  assert(memcmp(x->slots, y->slots, sizeof(x->slots)) == 0);
+  assert(x->next_token == y->next_token && x->tainted == y->tainted &&
+         x->mailbox_pa == y->mailbox_pa && x->system_backings == y->system_backings &&
+         x->private_backings == y->private_backings &&
+         x->backing_high == y->backing_high &&
+         x->backing_free_count == y->backing_free_count);
+  assert(memcmp(x->builtin_backings, y->builtin_backings,
+                x->backing_high * sizeof(x->builtin_backings[0])) == 0);
+  assert(memcmp(x->builtin_free, y->builtin_free,
+                x->backing_free_count * sizeof(x->builtin_free[0])) == 0);
+  if (full) {
+    assert(memcmp(x->builtin_by_pa, y->builtin_by_pa, sizeof(x->builtin_by_pa)) == 0);
+    assert(memcmp(x->builtin_by_ipa, y->builtin_by_ipa, sizeof(x->builtin_by_ipa)) == 0);
+    assert(memcmp(x->local_grants, y->local_grants, sizeof(x->local_grants)) == 0);
+    assert(memcmp(x->local_leaf_refs, y->local_leaf_refs, sizeof(x->local_leaf_refs)) == 0);
+    for (i = 0; i < HV_AGX_GPUVA_V5_TABLES; ++i)
+      assert(x->tables[i].ipa == y->tables[i].ipa && x->tables[i].pa == y->tables[i].pa &&
+             x->tables[i].owner == y->tables[i].owner &&
+             x->tables[i].level == y->tables[i].level &&
+             x->tables[i].live == y->tables[i].live);
+  }
+  for (n = 0; n < 2u; ++n) {
+    const APPLE_AGX_GPUVA_G3_GRAPH *s = &a->process[n].Graph, *t = &b->process[n].Graph;
+    same_nodes(s->Leaves, t->Leaves);
+    same_nodes(s->Backings, t->Backings);
+    same_nodes(s->Tables, t->Tables);
+    assert(s->NextGeneration == t->NextGeneration &&
+           s->MappingGeneration == t->MappingGeneration &&
+           s->LeaseToken == t->LeaseToken && s->Slot == t->Slot &&
+           s->Uncertain == t->Uncertain && s->JobInFlight == t->JobInFlight &&
+           s->RetainedLocal == t->RetainedLocal);
+    assert(a->process[n].Poisoned == b->process[n].Poisoned);
+    assert(!a->shadow[n].ResidentPtes == !b->shadow[n].ResidentPtes &&
+           !a->shadow[n].PendingPtes == !b->shadow[n].PendingPtes);
+    if (a->shadow[n].ResidentPtes)
+      assert(memcmp(a->shadow[n].ResidentPtes, b->shadow[n].ResidentPtes,
+                    8192u * sizeof(APPLE_AGX_GPUVA_G3_LOGICAL_PTE)) == 0);
+    /* Every leaf is found through its backing's hash bucket. */
+    for (const APPLE_AGX_GPUVA_G3_NODE *l = t->Leaves; l; l = l->Next)
+      assert(AppleAgxGpuvaG3GraphLeaf(&b->process[n].Graph, l->Ipa, l->Index) == l);
+  }
+  for (f = a->registry.Frames, g = b->registry.Frames; f && g; f = f->Next, g = g->Next)
+    assert(f->Ipa == g->Ipa && f->Generation == g->Generation &&
+           f->Mappings == g->Mappings && f->Grants == g->Grants);
+  assert(!f && !g);
+  assert(a->registry.NextGeneration == b->registry.NextGeneration);
+  assert(a->slots.Leases == b->slots.Leases && a->slots.Releases == b->slots.Releases &&
+         a->slots.Clock == b->slots.Clock);
+  assert(memcmp(a->state.SystemGroups, b->state.SystemGroups,
+                sizeof(a->state.SystemGroups)) == 0);
+  assert(memcmp(a->state.UnpublishedGroups, b->state.UnpublishedGroups,
+                sizeof(a->state.UnpublishedGroups)) == 0);
+  assert(memcmp(a->state.PrivateStats, b->state.PrivateStats,
+                sizeof(a->state.PrivateStats)) == 0);
+  assert(a->state.Omitted == b->state.Omitted && a->state.GcGroups == b->state.GcGroups);
+  assert(memcmp(&a->state.LastOmitted, &b->state.LastOmitted,
+                sizeof(a->state.LastOmitted)) == 0);
+}
+
+static unsigned long long seed;
+static unsigned rnd(unsigned n) {
+  seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+  return (unsigned)(seed >> 33) % n;
+}
+
+struct op {
+  unsigned kind, process, block;
+  uint64_t blocked;
+  DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE update;
+  DXGK_PTE pte[1024];
+};
+
+static void fill_update(struct op *o) {
+  DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *u = &o->update;
+  const unsigned wide = rnd(5u) == 0u, groups = 1u + rnd(rnd(3u) ? 12u : 150u);
+  /* Pages (4 or 64 KiB) of the update and of a 16-KiB group. */
+  const unsigned per_group = wide ? 1u : 4u;
+  unsigned i, segment = 0u, readonly = 0u, unmap = rnd(4u) == 0u, table = 0u;
+  ULONGLONG page = 0u;
+  memset(u, 0, sizeof(*u));
+  u->Flags.Use64KBPages = wide;
+  u->NumPageTableEntries = wide ? 1u + groups / 4u : groups * per_group;
+  u->StartIndex = wide ? rnd(60u) : rnd(200u) * 4u;
+  if (!wide && rnd(6u) == 0u) { /* an edge inside a 16-KiB group */
+    u->StartIndex += rnd(4u);
+    u->NumPageTableEntries -= rnd(4u);
+  }
+  if (!u->NumPageTableEntries) u->NumPageTableEntries = 1u;
+  u->FirstPteVirtualAddress = (ULONGLONG)u->StartIndex * (wide ? 0x10000u : 0x1000u);
+  u->hAllocation = (void *)(uintptr_t)0x1000;
+  u->pPageTableEntries = o->pte;
+  for (i = 0; i < u->NumPageTableEntries; ++i, ++page) {
+    DXGK_PTE *p = &o->pte[i];
+    memset(p, 0, sizeof(*p));
+    if (!i || rnd(40u) == 0u) { /* a new extent */
+      static const unsigned segments[4] = {0u, 0u, 2u, 3u};
+      segment = segments[rnd(4u)];
+      readonly = rnd(4u) == 0u;
+      page = rnd(320u);
+      if (rnd(8u)) page = page / 4u * 4u + (u->StartIndex + i) % 4u;
+    }
+    p->Valid = !unmap && rnd(60u) != 0u;
+    p->Segment = segment;
+    p->ReadOnly = readonly;
+    if (wide) {
+      p->PageAddress = page % 64u * 16u +
+          (segment ? 0u : (SYSTEM_BASE >> 12));
+    } else {
+      p->PageAddress = page + (segment ? 0u : (SYSTEM_BASE >> 12));
+    }
+    if ((u->StartIndex + i) % 4u == 0u) table = rnd(60u) == 0u;
+    if (!segment && !wide && table) /* a page-table page: OWNERSHIP */
+      p->PageAddress = (Q_L1 >> 12) + (u->StartIndex + i) % 4u;
+  }
+}
+
+static int apply(struct world *w, const struct op *o) {
+  ADMISSION_G3_PROCESS *p = &w->process[o->process];
+  ADMISSION_G3_PAGING_FAILURE failure = {0};
+  ADMISSION_BACKEND_MEMORY_VIEW view = {0};
+  int result = 0;
+  unsigned leaf, pte, i;
+  W = w;
+  w->f->blocked_ipa = o->blocked;
+  switch (o->kind) {
+  case 0:
+    result = AdmissionG3UpdateLeaf(p, w->shadow[o->process].BrokerIpa, &o->update,
+                                   &w->adapter, &failure);
+    break;
+  case 1: /* a job retains its slot; the next update releases it once */
+    result = AppleAgxGpuvaG3GraphBeginJob(&p->Graph, 1u);
+    if (result && o->block & 1u) /* refused, with or without runs */
+      assert(AdmissionG3UpdateLeaf(p, w->shadow[o->process].BrokerIpa, &o->update,
+                                   &w->adapter, &failure) == STATUS_DEVICE_BUSY);
+    if (result) assert(AppleAgxGpuvaG3GraphEndJob(&p->Graph));
+    break;
+  default:
+    p = &w->process[0];
+    assert(AppleAgxG3TvbBlockSlot(o->block, &leaf, &pte) && !leaf);
+    if (AppleAgxGpuvaG3GraphLeaf(&p->Graph, P_ROOT2, pte)) {
+      assert(AdmissionG3TvbUnmapPages(p, P_ROOT2, pte, 8u));
+      for (i = 0; i < 2u; ++i)
+        (void)AdmissionMemoryPoolTvbGive(&w->adapter,
+            &w->leases[(o->block - APPLE_AGX_G3_TVB_FLOOR_BLOCKS) * 2u + i]);
+    } else {
+      result = (int)AdmissionG3TvbMapBlock(p, &view, o->block);
+    }
+    break;
+  }
+  w->f->blocked_ipa = 0;
+  return result;
+}
+
+static void next_op(struct op *o) {
+  const unsigned r = rnd(20u);
+  o->kind = r < 14u ? 0u : r < 16u ? 1u : 2u;
+  o->process = rnd(2u);
+  o->block = APPLE_AGX_G3_TVB_FLOOR_BLOCKS + rnd(40u);
+  o->blocked = 0u;
+  fill_update(o);
+  if (rnd(8u) == 0u) { /* m1n1 refuses one page of the guest */
+    const uint64_t base[4] = {SYSTEM_BASE, LOCAL_BASE, POOL_BASE,
+        TVB_BASE + (uint64_t)(o->block - APPLE_AGX_G3_TVB_FLOOR_BLOCKS) * 0x20000u};
+    o->blocked = base[o->kind == 2u ? 3u : rnd(3u)] + rnd(o->kind == 2u ? 8u : 80u) * 0x4000u;
+  }
+}
+
+static void random_equivalence(unsigned long long start, unsigned steps) {
+  unsigned done = 0u, rounds = 0u, runs = 0u, partial = 0u, failed = 0u;
+  unsigned long long omitted = 0u, refused = 0u, fallback = 0u, calls[2] = {0u, 0u};
+  static struct op o;
+  seed = start;
+  while (done < steps) {
+    struct world *single = open_world(false, false), *run = open_world(true, false);
+    unsigned i;
+    bool stop = false;
+    ++rounds;
+    for (i = 0; !stop && done < steps; ++i, ++done) {
+      int a, b;
+      next_op(&o);
+      a = apply(single, &o);
+      b = apply(run, &o);
+      assert(a == b);
+      if (a && o.kind != 1u) ++failed;
+      /* A rollback onto a page that m1n1 refuses now is uncertain, in both
+       * worlds or in none (same_state); such a process does nothing more. */
+      stop = run->process[0].Graph.Uncertain || run->process[1].Graph.Uncertain;
+      same_state(single, run, stop || i % 64u == 0u || done + 1u == steps);
+    }
+    for (i = 0; i < single->count; ++i)
+      assert(single->calls[i].q.Command <= AGX_GPUVA_V5_ATTACH_MAILBOX);
+    assert(!single->state.Client.Runs);
+    calls[0] += single->count;
+    calls[1] += run->count;
+    runs += run->runs;
+    partial += run->partial;
+    omitted += run->state.Omitted;
+    refused += run->state.SystemGroups[2] + run->state.SystemGroups[6];
+    fallback += run->state.Client.RunFallbackPages;
+    close_world(single);
+    close_world(run);
+  }
+  printf("seed %llu: %u worlds, %llu calls single, %llu with %u runs (%u partial), "
+         "%u refused updates, groups: %llu omitted, %llu unavailable\n", start,
+         rounds, calls[0], calls[1], runs, partial, failed, omitted, refused);
+  /* The sequence reached what it is for. */
+  assert(runs > steps / 4u && partial > 50u && failed > 10u);
+  assert(omitted > refused && refused > 100u && fallback && calls[1] < calls[0]);
+}
+
+/* The same operations send the same requests: an m1n1 without MAP_RUN costs
+ * the new KMD one refused QUERY_CAPS, the switch not even that. */
+static void old_broker_sequence(void) {
+  struct world *off = open_world(false, true), *on = open_world(true, true);
+  static struct op o;
+  unsigned i;
+  assert(on->count == off->count + 1u && on->mark == off->mark + 1u);
+  assert(on->calls[on->mark - 1u].q.Command == AGX_GPUVA_V5_QUERY_CAPS &&
+         on->calls[on->mark - 1u].status == 1u);
+  seed = 77u;
+  for (i = 0; i < 300u; ++i) {
+    next_op(&o);
+    assert(apply(off, &o) == apply(on, &o));
+  }
+  same_state(off, on, true);
+  assert(on->count == off->count + 1u && on->count > 2000u);
+  for (i = off->mark; i < off->count; ++i) {
+    AGX_GPUVA_V5_REQUEST q = on->calls[i + 1u].q;
+    assert(q.Sequence == off->calls[i].q.Sequence + 1u);
+    q.Sequence = off->calls[i].q.Sequence;
+    assert(memcmp(&q, &off->calls[i].q, sizeof(q)) == 0);
+    assert(on->calls[i + 1u].status == off->calls[i].status);
+  }
+  close_world(off);
+  close_world(on);
+}
+
+/* 48 fresh pages are one call; 100 are three. */
+static void full_runs(void) {
+  struct world *w = open_world(true, false);
+  static struct op o;
+  unsigned i, before;
+  memset(&o, 0, sizeof(o));
+  o.update.NumPageTableEntries = 400u; /* 100 GPU pages */
+  o.update.pPageTableEntries = o.pte;
+  for (i = 0; i < 400u; ++i) {
+    o.pte[i].Valid = 1u;
+    o.pte[i].PageAddress = (SYSTEM_BASE >> 12) + i;
+  }
+  before = w->count;
+  assert(apply(w, &o) == 0);
+  assert(w->count == before + 3u && w->calls[before].completed == 48u &&
+         w->calls[before + 2u].completed == 4u);
+  o.kind = 2u; /* a TVB block: one call instead of sixteen */
+  o.block = APPLE_AGX_G3_TVB_FLOOR_BLOCKS;
+  before = w->count;
+  assert(apply(w, &o) == 0 && w->count == before + 1u &&
+         w->calls[before].completed == 8u);
+  assert(w->state.Client.Runs == 4u && w->state.Client.RunMappedPages == 108u &&
+         !w->state.Client.RunFallbackPages);
+  close_world(w);
+}
+
+/* A failed TLB pass: nothing booked as mapped, every grant kept; the broker is
+ * tainted when the pass after its rollback fails too, as with UPDATE_LEAF. */
+static void tlb_failure(unsigned failures) {
+  struct world *w = open_world(true, false);
+  APPLE_AGX_GPUVA_G3_GRAPH *g = &w->process[0].Graph;
+  const APPLE_AGX_GPUVA_G3_NODE *n;
+  static struct op o;
+  unsigned i, grants = 0u;
+  memset(&o, 0, sizeof(o));
+  o.update.NumPageTableEntries = 40u;
+  o.update.pPageTableEntries = o.pte;
+  for (i = 0; i < 40u; ++i) {
+    o.pte[i].Valid = 1u;
+    o.pte[i].PageAddress = (SYSTEM_BASE >> 12) + i;
+  }
+  /* A leased slot of the owner that the KMD does not know about, so that the
+   * broker has an ASID to invalidate. */
+  {
+    uint64_t token = 0;
+    assert(hv_agx_gpuva_v5_lease(&w->f->broker, 1u, 1u, 9u, &token) == 0);
+  }
+  w->fail_tlb = failures;
+  assert(apply(w, &o) == STATUS_DEVICE_HARDWARE_ERROR);
+  assert(w->runs == 1u && w->calls[w->count - 1u].status == 4u + failures &&
+         !w->calls[w->count - 1u].completed);
+  assert(!w->f->fail_once && g->Uncertain && !g->Leaves &&
+         w->f->broker.tainted == (failures == 2u));
+  assert(w->shadow[0].PendingPtes);
+  for (i = 0; i < 2048u; ++i) assert(!w->f->pages[2][i]);
+  for (n = g->Backings; n; n = n->Next) {
+    assert(n->Frame && n->Frame->Grants == 1u && !n->References);
+    ++grants;
+  }
+  assert(grants == 10u);
+  close_world(w);
+}
+
+#ifdef APPLE_AGX_NATIVE_STAGING
+static void native_staging(void) {
+  struct world *w = open_world(true, false);
+  static struct op o;
+  unsigned i;
+  memset(&o, 0, sizeof(o));
+  o.update.NumPageTableEntries = 64u;
+  o.update.pPageTableEntries = o.pte;
+  for (i = 0; i < 64u; ++i) {
+    o.pte[i].Valid = 1u;
+    o.pte[i].PageAddress = (SYSTEM_BASE >> 12) + i;
+  }
+  native_binding_value = &o;
+  assert(apply(w, &o) == 0);
+  native_binding_value = NULL;
+  assert(!w->runs && w->state.Omitted == 15u);
+  for (i = 0; i < 16u; ++i)
+    assert(!AppleAgxGpuvaG3GraphLeaf(&w->process[0].Graph, P_L2, i) == (i != 0u));
+  close_world(w);
+}
+#endif
+
+int main(void) {
+  full_runs();
+  tlb_failure(1u);
+  tlb_failure(2u);
+  old_broker_sequence();
+#ifdef APPLE_AGX_NATIVE_STAGING
+  native_staging();
+#endif
+  random_equivalence(1u, 1500u);
+  random_equivalence(20261223u, 1500u);
+  puts("g3_broker_run_replay: PASS");
+  return 0;
+}

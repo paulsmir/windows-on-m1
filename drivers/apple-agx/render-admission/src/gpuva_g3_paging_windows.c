@@ -873,6 +873,57 @@ static BOOLEAN AdmissionG3LeafGpuPrivate(
          !handle->WrittenPrimary ? TRUE : FALSE;
 }
 
+/* A 16-KiB group is published only as four consecutive 4-KiB PTEs of one
+ * segment and flags inside the segment's window; anything else is omitted. */
+static BOOLEAN AdmissionG3GroupComplete(
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *pool,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *view) {
+  ULONGLONG ipa = group[0].GuestIpa;
+  UINT segment = group[0].SegmentId, flags = group[0].Flags, j;
+  BOOLEAN complete = (flags & APPLE_AGX_GPUVA_G3_VALID) && ipa &&
+      !(ipa & 0x3fffULL) && ipa <= MAXULONGLONG - 0x3fffULL;
+  for (j = 1u; complete && j < 4u; ++j)
+    if (group[j].Flags != flags || group[j].SegmentId != segment ||
+        group[j].GuestIpa != ipa + (ULONGLONG)j * 0x1000ULL) complete = FALSE;
+  if (complete && segment == ADMISSION_MEMORY_POOL_SEGMENT &&
+      !AppleAgxGpuvaG3TableSpanWithinLocal(pool->GuestIpaAddress, pool->Bytes,
+                                           ipa, 0x4000ULL)) complete = FALSE;
+  if (complete && segment != 0u && segment != ADMISSION_MEMORY_POOL_SEGMENT &&
+      (segment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
+       !AppleAgxGpuvaG3TableSpanWithinLocal(view->GuestIpaAddress, view->Bytes,
+                                            ipa, 0x4000ULL))) complete = FALSE;
+  return complete;
+}
+
+/* Map the groups from candidate[0] on that one MAP_RUN can take: complete,
+ * empty before, and with the segment and flags of the first one. Returns the
+ * mapped count; the caller's loop then finds those leaves already published. */
+static UINT AdmissionG3MapGroupRun(ADMISSION_G3_PROCESS *process,
+    ADMISSION_CONTEXT *adapter, ULONGLONG table_ipa, UINT index,
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *candidate,
+    const APPLE_AGX_GPUVA_G3_NATIVE_LEAF *before, UINT groups,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *pool,
+    const ADMISSION_SCANOUT_MEMORY_VIEW *view, bool gpu_private,
+    bool *refused) {
+  unsigned long long pages[AGX_GPUVA_V5_RUN_PAGES];
+  const UINT segment = candidate[0].SegmentId, flags = candidate[0].Flags;
+  UINT n;
+  for (n = 0u; n < groups && n < AGX_GPUVA_V5_RUN_PAGES; ++n) {
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group = candidate + n * 4u;
+    if (before[n].GuestIpa || group[0].SegmentId != segment ||
+        group[0].Flags != flags || !AdmissionG3GroupComplete(group, pool, view))
+      break;
+    pages[n] = group[0].GuestIpa;
+  }
+  if (n < 2u) return 0u;
+  return AppleAgxGpuvaG3GraphMapRun(&process->Graph, table_ipa, index, pages, n,
+      (flags & APPLE_AGX_GPUVA_G3_WRITE) != 0u,
+      ADMISSION_G3_FRAME_SEGMENT(segment) ? AppleAgxGpuvaG3SystemBacking :
+                                            AppleAgxGpuvaG3LocalBacking,
+      AdmissionG3GcSegment(adapter, segment) && gpu_private, refused);
+}
+
 static NTSTATUS AdmissionG3UpdateLeaf(
     ADMISSION_G3_PROCESS *process, ULONGLONG table_ipa,
     const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update,
@@ -883,6 +934,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   APPLE_AGX_GPUVA_G3_NATIVE_LEAF *before = NULL;
   ADMISSION_G3_TABLE_SHADOW *shadow;
   UINT i, j, first, count, first_group, groups, acquired = 0u, published = 0u;
+  UINT run_end = 0u; /* groups below it are mapped or were offered to a run */
+  BOOLEAN runs = process->State->Client.RunPages != 0u;
   UINT scale = update->Flags.Use64KBPages ? 16u : 1u;
   UINT limit = update->Flags.Use64KBPages ? 512u : 8192u;
   ULONGLONG step = (ULONGLONG)scale * 0x1000ULL;
@@ -977,8 +1030,11 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     }
   }
 #ifdef APPLE_AGX_NATIVE_STAGING
-  if (native_binding)
+  if (native_binding) {
+    /* A run does not know the per-group rule of AdmissionG3NativeStagingGroup. */
+    runs = FALSE;
     AdmissionG3NativeStagingRebase(native_binding, candidate, first, count);
+  }
 #endif
   if (process->Graph.MappingGeneration > MAXULONGLONG - (2ULL * groups + 1ULL)) {
     status = STATUS_INTEGER_OVERFLOW;
@@ -1027,18 +1083,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *group = candidate + (first_group + i) * 4u;
     ULONGLONG ipa = group[0].GuestIpa;
     UINT segment = group[0].SegmentId, flags = group[0].Flags;
-    BOOLEAN complete = (flags & APPLE_AGX_GPUVA_G3_VALID) && ipa &&
-        !(ipa & 0x3fffULL) && ipa <= MAXULONGLONG - 0x3fffULL;
-    for (j = 1u; complete && j < 4u; ++j)
-      if (group[j].Flags != flags || group[j].SegmentId != segment ||
-          group[j].GuestIpa != ipa + (ULONGLONG)j * 0x1000ULL) complete = FALSE;
-    if (complete && segment == ADMISSION_MEMORY_POOL_SEGMENT &&
-        !AppleAgxGpuvaG3TableSpanWithinLocal(pool.GuestIpaAddress, pool.Bytes,
-                                             ipa, 0x4000ULL)) complete = FALSE;
-    if (complete && segment != 0u && segment != ADMISSION_MEMORY_POOL_SEGMENT &&
-        (segment != ADMISSION_MEMORY_LOCAL_SEGMENT ||
-         !AppleAgxGpuvaG3TableSpanWithinLocal(view.GuestIpaAddress, view.Bytes,
-                                              ipa, 0x4000ULL))) complete = FALSE;
+    BOOLEAN complete = AdmissionG3GroupComplete(group, &pool, &view);
 #ifdef APPLE_AGX_NATIVE_STAGING
     /* A native-staging group is published only from its own ring pages;
      * every other legal VidMm mapping stays logical-only (omitted). */
@@ -1047,6 +1092,16 @@ static NTSTATUS AdmissionG3UpdateLeaf(
             &native_noted))
       complete = FALSE;
 #endif
+    if (runs && i >= run_end) {
+      bool run_refused = false;
+      UINT mapped = AdmissionG3MapGroupRun(process, adapter, table_ipa,
+          first_group + i, group, before + i, groups - i, &pool, &view,
+          gpu_private, &run_refused);
+      /* The single calls take the refused group and handle its refusal. After
+       * a run that mapped nothing they take the rest of this update too. */
+      run_end = i + mapped + (run_refused ? 1u : 0u);
+      if (run_refused && !mapped) runs = FALSE;
+    }
     bool unavailable = false;
     BOOLEAN refused = FALSE;
     BOOLEAN updated = AppleAgxGpuvaG3GraphTryLeafBackingEx(&process->Graph, table_ipa,

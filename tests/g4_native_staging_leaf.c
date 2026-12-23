@@ -109,6 +109,7 @@ typedef struct {
   ADMISSION_OMITTED_LEAVES OmittedLeaves;
   ADMISSION_NATIVE_PTE_REFUSAL NativePteRefusal;
   ULONGLONG SystemGroups[8], UnpublishedGroups[32];
+  struct { UINT RunPages; } Client;
 } STATE;
 typedef struct {
   GRAPH Graph;
@@ -192,6 +193,14 @@ static void AdmissionRecordG3NativePteRefusal(ADMISSION_CONTEXT *a,
     const ADMISSION_NATIVE_PTE_REFUSAL *r) {
   if (!a || r->Version != ADMISSION_NATIVE_PTE_REFUSAL_VERSION) abort();
   ++staged; last_staged=*r;
+}
+/* No MAP_RUN in this replay (tests/g3_broker_run_replay.c covers it). */
+#define AGX_GPUVA_V5_RUN_PAGES 48u
+static unsigned AppleAgxGpuvaG3GraphMapRun(GRAPH *g, ULONGLONG table,
+    unsigned index, const unsigned long long *ipa, unsigned count, bool write,
+    unsigned kind, bool gpu_private, bool *refused) {
+  (void)g;(void)table;(void)index;(void)ipa;(void)count;(void)write;(void)kind;
+  (void)gpu_private;(void)refused;abort();return 0u;
 }
 #include "native.inc"
 #include "leaf.inc"

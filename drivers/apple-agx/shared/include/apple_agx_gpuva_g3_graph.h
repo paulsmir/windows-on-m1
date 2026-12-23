@@ -192,6 +192,18 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long TableIpa, unsigned int Index,
     unsigned long long GuestIpa, bool Writable,
     APPLE_AGX_GPUVA_G3_BACKING_KIND Kind, bool *Unavailable, bool gpu_private);
+/* Map guest_ipa[0..count-1] at the leaf entries index.. of one table with
+ * AGX_GPUVA_V5_MAP_RUN. Returns the mapped prefix: the graph and the broker
+ * are then as after TryLeafBackingEx for each of those pages, which returns
+ * true for them without a call. The caller continues there with the single
+ * calls; every refusal is handled by them. 0 also when runs are not in use,
+ * a job is in flight, or fewer than two pages at the start can form a run.
+ * refused: the broker refused a page of the run. An uncertain run returns 0
+ * with Uncertain set, and the next single call fails as after a lost call. */
+unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *,
+    unsigned long long TableIpa, unsigned int Index,
+    const unsigned long long *GuestIpa, unsigned int Count, bool Writable,
+    APPLE_AGX_GPUVA_G3_BACKING_KIND Kind, bool GpuPrivate, bool *Refused);
 bool AppleAgxGpuvaG3MappingAcquire(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long GuestIpa);
 void AppleAgxGpuvaG3MappingRelease(APPLE_AGX_GPUVA_G3_GRAPH *,

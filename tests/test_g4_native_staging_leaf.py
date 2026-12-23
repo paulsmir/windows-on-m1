@@ -76,7 +76,9 @@ class NativeStagingLeaf(unittest.TestCase):
             names = ["AdmissionG3RecordOmitted", "AdmissionG3RecordUnmapOwners"]
             names += [n for n in ("AdmissionG3NativeStagingBinding",
                                   "AdmissionG3NativeStagingGroup",
-                                  "AdmissionG3NativeStagingRebase")
+                                  "AdmissionG3NativeStagingRebase",
+                                  "AdmissionG3GroupComplete",
+                                  "AdmissionG3MapGroupRun")
                       if re.search(r"\b" + n + r"\s*\([^;]*\)\s*\{", paging)]
             names.append("AdmissionG3UpdateLeaf")
             (d / "leaf.inc").write_text("\n".join(body(paging, n) for n in names))
