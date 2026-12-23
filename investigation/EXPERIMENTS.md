@@ -109315,3 +109315,37 @@ EXP3232 HARDWARE ACTUAL 2026-12-23T05:53Z: NO VERDICT, timing run not valid. One
 - NOT COUNTED, recorded only for transparency; the repeat was decided before these numbers were read. fc968f7a against LAT0: TI -0.0393 +- 0.0012, TI8 -0.0372 +- 0.0011, TIFWD -0.0256 +- 0.0009, TINLFWD -0.0226 +- 0.0008. 7aa43c6c against DEM: TI +0.0299 +- 0.0018, TISPL +0.0347 +- 0.0019, TIFWD +0.0057 +- 0.0017, TIORD +0.0062 +- 0.0017. Noise pairs and PAD controls were in order.
 - NEXT: list 10 as EXP3233 (architect), then the unchanged list 9 again under a new number. Only that run gives the verdict on the rule.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3233 HARDWARE BEFORE 2026-12-23T05:57:31Z:
+FASTL10 tenth kernel list: do registers also cost time below 56 (c5af950a), and does load CSE gain more together with another order on 97efffb3? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of 97efffb3 and of c5af950a, a new one every frame. The two kernels are in different jobs (first and fourth compute job), so one kernel per job varies.
+- 97efffb3 (8 entries, base BASE): A (our own code), BASE and BASEb (the EXP3231 file twice, 128 registers, 782 instructions), CSE (the EXP3231 file, 759), CSEORD (CSE and SCHED_ORDER, 756), CSEASY (CSE and RA_ASYNC_SRC, 759), LAT1 (LATENCY_SCHED=1, 771), all 128 registers, PAD (control).
+- c5af950a (8 entries, base BASE): A, BASE and BASEb (today's compiler defaults, one file twice, 56 registers, 158 instructions), DEM (allocator at the demand, 48, 161), TI (bound scheduler, 32, 167), TI8 (bound, limit 8 lower, 32, 163), TI8R56 (TI8 code, 56 declared), PAD (control).
+- HYPOTHESIS (labelled): registers cost time below 56 too, so TI8 with 32 beats TI8R56 and BASE; and CSE gains again on 97efffb3, more with SCHED_ORDER.
+- WHY THIS HYPOTHESIS (architect, ab-list10/REGISTER.md): 8 registers are worth 0.0959 ms on 7aa43c6c and 0.0357 ms on fc968f7a (72 to 80), but nothing on 97efffb3 (120 to 128); below 72 it is unmeasured. On 97efffb3 SHARED_LOAD_CSE=2 gained 0.0120 +- 0.0015 and SCHED_ORDER 0.0069 +- 0.0014 in EXP3231.
+- READING RULES, registered before the run (ab-list10/REGISTER.md), paired, each kernel against its own base:
+  Noise: BASEb - BASE within 3 errors, else that kernel is not judged.
+  Gain: faster than BASE by more than 3 errors and more than the noise value. TI8 - TI8R56 answers whether registers cost time below 56.
+  If TI8R56 equals TI8, registers are free down there, and the bound scheduler is judged by its code alone.
+  Gate: exact output for all files before the timing counts.
+- Output gates: g1 profile k48 at 603:5 (97efffb3), g2 profile image at 603:10 (c5af950a). The g2 list has WRONG as entry 4 (one output channel off by 0.125) in place of BASEb. WRONG must be refused; if it passes, or a capture holds no changed texel, the timing of c5af950a does not count. BASEb is the same file as BASE and takes its verdict.
+- Bench checks before sealing: all SUMS OK, REPLACE_CHECK PASS 13, TI8R56 differs from TI8 in the register byte only, 97efffb3 BASE, CSE and PAD byte-identical to EXP3231, substitution test on the real lists PASS.
+  c5af950a was never replaced on the guest. Its push count 58 and base 50 come from an offline compile whose statistics row equals the guest's; no receipt shows them. The driver compares both, so a refusal is a possible outcome.
+  c5af950a writes one image and no buffer (lowered code), so the image profile covers its whole output.
+- Bench noise estimate, made before the run: with made-up labels on the fourth compute job of EXP3230 and EXP3231 (median 0.69 ms) the error is 0.0003 ms, so PAD 0.005 can work. The made-up differences reach 0.0009 ms.
+  LIMIT from this: both kernels step through their variants on the same frames, so entry i of one always runs with entry i of the other. A difference below 0.001 ms on c5af950a is therefore not to be read as its own.
+- Kit rules as EXP3231: 1500 s wait at the memory gate of 3700 MB in the gate processes; a refused file takes its kernel out with a line naming kernel, index and field; a low-memory wait is accepted in the gate processes only; the timing run is strict and now waits, before its trace starts, for 3900 MB available (3700 before; of 51 runs EXP3190-3232 7 of 20 below 3900 MB had a low-memory wait and 0 of 31 above; EXP3232 lost its timing at 3858 MB).
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: whether registers cost time below 72 at all.
+- Limits: two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS e5d5f91aa5fd9d9f9282af83ccd2e9fb69201007af74bbf007d82b1808ffecf4.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3233):
+- Kit KIT-FASTL10-e102efb22 SHA256SUMS 751464f3c7bc7e4839721d39b61d1f99726a086a1f28c47d4b29be2e6d03e7ec (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3233 3232 EXP3232-k1 (chain3233, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3232-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3233.sh sha256 0106de67ca0d9560 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5514274b7.
