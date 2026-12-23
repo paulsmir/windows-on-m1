@@ -109262,3 +109262,15 @@ BENCH ADDENDUM (EXP3231):
 - Guest: the EXP3230-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3231.sh sha256 1b85aa486465eaba (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e04ece128.
+
+EXP3231 HARDWARE ACTUAL 2026-12-23T05:26Z: VALID. The scheduler rule is REJECTED as a general rule: 97efffb3 without the latency scheduler (LAT0) is 0.1666 +- 0.0050 ms per frame slower than BASE, although it needs 120 registers instead of 128.
+- Chain 04:55:22Z start, 05:26:41Z end, package 30.0.3091.0, kit 7d104994, chain 75a20e63. Suite 119 PASS, 0 FAIL. GPU resets none. All 14 files PASS_SORTED; one low-memory wait in g1 (gate process only, captures complete, no failed allocation), none in g2, timing run VALID.
+- 97efffb3, base BASE, 463 blocks, noise BASEb-BASE -0.0022 +- 0.0014: LAT0 +0.1666 +- 0.0050 LOSS, LAT0R128 +0.1655 +- 0.0052 LOSS, CSE -0.0120 +- 0.0015 GAIN, ORD -0.0069 +- 0.0014 GAIN, PAD +0.0517 +- 0.0022. Against A: BASE -0.0116 +- 0.0013, CSE -0.0233 +- 0.0016.
+- Registers alone on 97efffb3: LAT0R128 against LAT0 -0.0002 +- 0.0013, not resolved. 120 and 128 cost the same here; the loss is in the code.
+- fc968f7a, base LAT0, 459 blocks, noise LAT0b-LAT0 -0.0007 +- 0.0006: LAT0R80 +0.0357 +- 0.0013 LOSS, SINK80 +0.0427 +- 0.0014 LOSS, LAT0FWD -0.0003 +- 0.0006 not resolved, NLFWDLAT0 -0.0043 +- 0.0007 GAIN, PAD +0.3154 +- 0.0090. Against A: LAT0 -0.0815 +- 0.0023, NLFWDLAT0 -0.0870 +- 0.0025.
+- Registers alone on fc968f7a: 72 against 80 is worth 0.0357 ms. EXP3230 measured 0.0384 +- 0.0014 for LAT0 against SSV, so nearly all of that gain is registers (comparison across two runs, not paired).
+- REPEAT: LAT0 against A is -0.0815 +- 0.0023 here and -0.0822 +- 0.0024 in EXP3230.
+- HYPOTHESIS met: no.
+- WHAT IS STILL UNKNOWN: whether a narrower rule holds. Both kernels of this list and 7aa43c6c fit: registers cost time in the range measured so far, 72 to 104, and not between 120 and 128. That is three kernels, one of them with one step only.
+- LIMITS: paired time of one kernel's job each, not a frame rate. ORD (4.9 errors) and NLFWDLAT0 (6.1 errors) are small and measured once.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
