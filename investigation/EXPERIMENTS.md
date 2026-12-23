@@ -109537,3 +109537,34 @@ EXP3237 HARDWARE ACTUAL 2026-12-23T07:58Z: VALID. On fc968f7a the bound schedule
 - MEMORY: first process 3594 MB before the step, 4228 MB after it, started at 4233 MB; the later processes started at 4527 and 4555 MB without the step.
 - LIMITS: paired time of one kernel's job each, not a frame rate.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3238 HARDWARE BEFORE 2026-12-23T08:02:42Z:
+FASTL13 thirteenth kernel list, NARROW: may a texture result with a channel mask keep only the registers it writes? Mesa reserves 4 registers for every texture result. Measured on c5af950a and bdb1944a. Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of c5af950a and of bdb1944a, a new one every frame. The two kernels are in different jobs (fourth and third compute job), so one kernel per job varies.
+- c5af950a (8 entries, base BASE): A (our own code), BASE and BASEb (one file twice, 56 registers), DEM (48), NAR (demand limit and narrow results, 28 registers, 4 waits as today), NARR48 (the NAR code, 48 declared), NARTI (NAR and bound scheduler, 24, 6 waits), PAD (control, 56).
+- bdb1944a (6 entries, base L12): A, L12 and L12b (the list 2 file twice), NAR (L12 and narrow results, 71 instead of 72 waits), NARORD (and SCHED_ORDER, 66 waits), PAD (control), all 208 registers.
+- HYPOTHESIS (labelled): the hardware leaves the registers beyond the channel mask alone, so NAR gives exact output and c5af950a gains from 28 instead of 48 registers.
+- WHY THIS HYPOTHESIS (architect, ab-list13/REGISTER.md): Apple's code for this GPU keeps live values in the registers Mesa calls clobbered (112 of 249 masked texture instructions in GravityMark code). EXP3236: 24 registers were worth 0.0503 ms on c5af950a, and the bound order lost them again to 9 instead of 4 waits; NAR keeps 4 waits.
+- READING RULES, registered before the run (ab-list13/REGISTER.md), paired, each kernel against its own base:
+  STOP RULE: if a NAR file of c5af950a gives wrong output, gate 2 and the timing do not run and NARROW is rejected. The kit applies it more strictly: the whole first gate must pass, WRONG refused included, else no gate 2 and no timing.
+  Noise: BASEb - BASE and L12b - L12 within 3 errors, else that kernel is not judged. Control: PAD slower than its base by more than 0.005 ms on c5af950a and 0.02 ms on bdb1944a.
+  A gain or loss needs more than 3 errors and more than the noise value. NAR - NARR48 is the registers alone, NARR48 - DEM the changed code alone.
+  PREDICTION of the wait guard: NARTI has fewer registers but more waits than NAR, so it is not faster than NAR.
+  Adoption: exact output on both kernels and no loss on either; then it goes into the compiler as its own switch, with a probe over all masks and texture forms.
+- Bench checks before sealing: all SUMS OK, REPLACE_CHECK PASS, BASE, DEM, PAD and WRONG of c5af950a byte-identical to list 10, L12, PAD and WRONG of bdb1944a byte-identical to list 2.
+- Output gates: both profile image at 603:10, WRONG as entry 4 in each and it must be refused. c5af950a is first because it has no memory loads through computed addresses; a wrong register in bdb1944a could cause a GPU fault.
+- Kit rules as EXP3237: every GravityMark process needs 3900 MB available; below that the kit once empties the working sets of idle user-session programs (ab-trim.ps1: closes nothing, changes no setting) and then waits at most 1500 s; memory before and after is logged. A refused file takes its kernel out; a low-memory wait is accepted in gate processes only; the timing run is strict. The base against A and PAD are compared with older runs before the numbers are used.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switch is internal to the UMD. AGX/ASAHI CONTRACT: Mesa states that a masked texture result clobbers 4 registers (agx_validate.c); this run tests that statement. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: whether the hardware leaves the registers beyond the mask alone in the forms these two kernels use.
+- Limits: two kernels are not a frame time; exact output of two kernels is no proof for all texture forms.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS 1a5a855b88860034c2e43bf66d93d729eb13044e6fec755fe99be6ccf686b33a.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3238):
+- Kit KIT-FASTL13-e102efb22 SHA256SUMS df8851f0a36f22820634a6068bcff90c4448d35de5734a9ec6c9cdc63eba6153 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3238 3237 EXP3237-k1 (chain3238, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3237-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3238.sh sha256 14de231dbdf5d12a (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2ed966e64.
