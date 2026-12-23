@@ -108773,3 +108773,11 @@ SRV-1 suite boot on STANDING 3088 (architect order 2026-12-23): the full D3D12 s
 - The same boot binds the restaged 3088 after the EXP3218 rollback. Launch: ordered end of EXP3218, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3219 EXP3219-std.
 - Expected: CONTRACT_CHECKS PASS, APPL0002 OK 30.0.3088.0. Recovery: bench rules, standing pair; the guest stays up on 3088. Evidence .local/experiments/EXP3219-std/evidence/srv1/.
 - Launcher launch-kbd3219.sh sha256 8f2542c8ac4e52f4 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b448eaabf.
+
+EXP3219 ACTUAL 2026-12-23T00:01Z: SRV-1 suite on STANDING 30.0.3088.0: PASS. The full D3D12 suite gives 119 PASS / 0 FAIL with APPLE_AGX_D3D12_SRV_SSBO=1 and 119 / 0 without it; every step has the same verdict in both runs.
+- Boot: EXP3218 ended 23:57:41Z, STD_DONE 23:59:57Z. CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3088.0 (the package restaged by the EXP3218 rollback is bound). PACED 0, STORM 0, UNHANDLED 0, BUGCHECK 0.
+- Switch on: the armed task argument carries APPLE_AGX_D3D12_SRV_SSBO 1 in run srv1on and no such word in srv1off.
+- Switch ACTIVE: 66 shaders compiled in both runs, 3 of them have different measure-d3d12-shader-stats: 46efb9929757388a, 8dceb0524a4b6f59, 8f8a1e4cda170879. The other 63 are equal. Control of the reader: the suites of EXP3217 and EXP3218, both without the switch, differ in 0 of 66.
+- GPU resets 0, TDR 0, bugcheck 0, crash dumps 2 before and after.
+- LIMITS: only 3 of the 66 shaders change, so the suite exercises SRV-1 in few places. Null views and out of range reads are not tested here; line 1's probe step decides that. No timing was measured.
+- Guest stays up on 3088. Evidence .local/experiments/EXP3219-std/evidence/srv1/ (run.log, active.txt, both suite logs).
