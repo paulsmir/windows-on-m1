@@ -110423,3 +110423,13 @@ BENCH ADDENDUM (EXP3255):
 - Guest: the EXP3254-ov guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3255.sh sha256 16ff6220d9eaed49 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 232819b0b.
+
+EXP3255 HARDWARE ACTUAL 2026-12-23T23:42:30Z: INCONCLUSIVE, stopped by a kit defect right before the first GravityMark run. No timing, no picture pair. No GPU reset happened. 3104 is staged again.
+- Chain: KIT_LAUNCH_ACTUAL 23:16:44Z, BOOTQ_SETTLE PASS 23:38:24Z, KIT_STOP 23:39:01Z, CHAIN3255_END rc=9 23:40:11Z. Kit f63afb5d, package 5d9933cc (30.0.3106.0). Evidence .local/experiments/EXP3255-ov/evidence.
+- The stop text says guest unreachable after ov-p0. The guest was reachable: another process read its receipts at 23:39:03Z over the same link, and three more checks at 23:39:10Z passed. Bugcheck lines 0.
+- Cause: judged() in ov-run.sh wrote the run tag into T. T is the variable of kitlib.sh that holds the path to airssh, so every guest call of the kit failed at once from there on.
+- The dry cases replaced the guest check by a stub, so they could not show this.
+- With Wom1Ov5TaWaiver = 1: suites 126 / 0 on arm64, x64 and x86. KEEPCHECK PASS (D3D11 ok, D3D9 6/0, ModelViewer alive after 45 s). OV_CLEAN after the suites and after the apps: resets 0->0, event 4101 0->0, bugcheck lines 0->0.
+- ModelViewer against its EXP3252 picture mv-20: 15 and 27 pixels of 1511969 inside the scene differ.
+- Waiver receipt: after the suites Considered 3495, Waived 0, refused by class 3492 and not flagged 3. After the apps Considered 28572, Waived 0, refused by class 25833 and not flagged 2739. No waived start was exercised yet.
+- NEXT: the same package and rules as EXP3256, kit repaired. The dry cases use the real guest check, and a static check refuses a sourced file that writes a variable of kitlib.sh. The old ov-run.sh fails both.
