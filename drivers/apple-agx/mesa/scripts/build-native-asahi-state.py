@@ -28,6 +28,71 @@ def project_3d_pbe_base_depth(state):
                               '                              : view->u.tex.last_layer - layer + 1;', 1)
 
 
+def project_buffer_view_offset(state):
+    """Buffer views that do not start at a multiple of 16 bytes.
+
+    The texture and PBE address fields hold address >> 4, so a view of a
+    structured buffer (stride 12, 20, ...) or of a small typed format lost its
+    low four bits and read earlier elements (EXP3221 SRV1A).  As Honeykrisp
+    does (hk_buffer_view.c), the address keeps the multiple of 16 and
+    buffer_offset_sw the rest in elements; the buffer texture lowering adds it
+    after its bounds check.  The search also covers 12-byte elements, whose
+    rest may need a step back over a 16-byte boundary.
+    """
+    def once(text, old, new):
+        if text.count(old) != 1:
+            raise ValueError('Ambiguous native buffer view anchor: ' + old.strip()[:60])
+        return text.replace(old, new, 1)
+    state = once(state, 'static void\nagx_pack_texture(', '''/* the elements between *address, moved back to a multiple of 16, and the
+ * start of the view; a view that is not element aligned stays as it is */
+static unsigned
+agx_win32_buffer_tail_el(uint64_t *address, unsigned size_B)
+{
+   for (unsigned tail = 0; tail < 16; ++tail) {
+      if (!((*address - (uint64_t)tail * size_B) & 0xf)) {
+         *address -= (uint64_t)tail * size_B;
+         return tail;
+      }
+   }
+   return 0;
+}
+
+static unsigned
+agx_win32_buffer_height(unsigned size_el, unsigned tail_el)
+{
+   return DIV_ROUND_UP(MIN2(size_el + tail_el, AGX_TEXTURE_BUFFER_MAX_SIZE),
+                       AGX_TEXTURE_BUFFER_WIDTH);
+}
+
+static void
+agx_pack_texture(''')
+    state = once(state, '''      if (state->target == PIPE_BUFFER)
+         cfg.address += state->u.buf.offset;
+''', '''      if (state->target == PIPE_BUFFER) {
+         uint64_t address = cfg.address + state->u.buf.offset;
+         cfg.buffer_offset_sw = agx_win32_buffer_tail_el(
+            &address, util_format_get_blocksize(format));
+         cfg.address = address;
+         cfg.height =
+            agx_win32_buffer_height(cfg.buffer_size_sw, cfg.buffer_offset_sw);
+      }
+''')
+    return once(state, '''         cfg.buffer += view->u.buf.offset;
+
+         /* Use a 2D texture to increase the maximum size */
+         cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+         cfg.height = DIV_ROUND_UP(size_el, cfg.width);
+''', '''         uint64_t address = cfg.buffer + view->u.buf.offset;
+         cfg.buffer_offset_sw = agx_win32_buffer_tail_el(
+            &address, util_format_get_blocksize(view->format));
+         cfg.buffer = address;
+
+         /* Use a 2D texture to increase the maximum size */
+         cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+         cfg.height = agx_win32_buffer_height(size_el, cfg.buffer_offset_sw);
+''')
+
+
 def project_constructor_nir_consumption(state):
     """Consume admitted NIR even when the first shader allocation fails.
 
@@ -6568,6 +6633,7 @@ uint32_t AgxWin32NativeBuildPipelineTest(struct agx_batch *batch,
         state_target=out/'src/gallium/drivers/asahi/agx_state.c'
         state_text=state_target.read_text()
         state_text=project_3d_pbe_base_depth(state_text)
+        state_text=project_buffer_view_offset(state_text)
         shader_ir='''   nir_shader *nir = cso->type == PIPE_SHADER_IR_NIR
                         ? cso->ir.nir
                         : tgsi_to_nir(cso->tokens, pctx->screen, false);'''
