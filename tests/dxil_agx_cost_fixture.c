@@ -1813,11 +1813,11 @@ main(int argc, char **argv)
       nir = r.nir;
    }
 translated:
-   if (production && nir->info.stage != MESA_SHADER_COMPUTE) {
-      fprintf(stderr, "--production: compute shaders only (stage %s)\n", mesa_shader_stage_name(nir->info.stage));
+   if (production && nir->info.stage != MESA_SHADER_COMPUTE && nir->info.stage != MESA_SHADER_FRAGMENT) {
+      fprintf(stderr, "--production: compute and fragment shaders only (stage %s)\n", mesa_shader_stage_name(nir->info.stage));
       return 2;
    }
-   const bool fragment = fs_backend && nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool fragment = (fs_backend || production) && nir->info.stage == MESA_SHADER_FRAGMENT;
    if (nir->info.stage != MESA_SHADER_COMPUTE && !fragment) {
       /* other stages: the D3D lowering's in-bounds path only (no backend
        * compile: their I/O lowering is Gallium's) */
