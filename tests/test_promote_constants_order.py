@@ -9,9 +9,9 @@ only the tie order changes. The test fails if:
   (exhaustive over small sets with equal priorities, sizes 1 / 2 / 4 and distinct values), or does not keep the
   upstream ties under the kill switch APPLE_AGX_LATENCY_SCHED=0 (the pinned compiler);
 - the fixture's qsort is not the test shim (tests/agx_test_qsort.c), so the corpus check below would pass vacuously;
-- the compile of one of the four tracked kernels (k48, k49, traversal, de951f8f) depends on the qsort tie order, or more
-  than PO1_REMAINING of the 82 do (the remaining ones are the NIR sorts nir_opt_reassociate cmp_rank and nir_opt_preamble
-  candidate_sort, outside this projection: the count may only fall);
+- one of the three later fixes (TO1: nir_opt_preamble candidate_sort, nir_opt_reassociate cmp_rank, agx_spill cmp_dist)
+  leaves two distinct entries equal, is not a total order, or drops the upstream ties under the kill switch;
+- the compile of any of the 82 captured compute kernels depends on the qsort tie order (9 did before TO1);
 - the fixture's (instrs, code) of the 82 differ from the first hardware receipts of the fixed package (skipped until
   tests/data/promote_order_receipts.json exists).
 """
@@ -24,7 +24,6 @@ import unittest
 from test_d3d12_latency_schedule import ROOT, SCRIPT, load, local
 from test_d3d12_shared_load_cse import ROOT_VIEWS, CAPS, clean_env
 
-PO1_REMAINING = 9          # kernels whose binary still depends on the tie order through the two NIR sorts (2026-12-04)
 RECEIPTS = ROOT / 'tests/data/promote_order_receipts.json'
 TRACKED = {'k48': 'a8260e4297efffb3', 'k49': '6cf11e8ab1db88bf', 'traversal': '97ae4b027aa43c6c',
            'de951f8f': 'de951f8f520e6881'}
@@ -118,6 +117,95 @@ class ComparatorIsTotal(unittest.TestCase):
         self.assertLess(body.index('return pb - pa;'), body.index('align_16'))
 
 
+TO1_HARNESS = r'''
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+typedef struct { unsigned size; float value; } def_state;
+struct def { unsigned index; int divergent; };
+typedef struct { struct def *def; unsigned comp; } nir_scalar;
+static int rank(nir_scalar s) { return s.def->divergent; }
+typedef uint32_t dist_t;
+struct candidate { unsigned node; dist_t dist; };
+struct spill_ctx { void **remat; };
+%(function)s
+#define N 24
+int main(void)
+{
+   static def_state st[N]; static struct def d[N]; static void *remat[N];
+   static struct spill_ctx ctx = {remat};
+   (void)ctx; (void)st; (void)d; (void)rank;
+   %(type)s v[N];
+   for (unsigned k = 0; k < N; ++k) {
+      st[k].size = 1 + k %% 2; st[k].value = (float)((1 + k %% 3) * st[k].size); /* equal value per size, two sizes */
+      d[k / 4].index = k / 4; d[k / 4].divergent = (k / 4) %% 2;                  /* four components for each definition */
+      remat[k] = k %% 4 ? NULL : &ctx;
+      %(fill)s
+   }
+   unsigned zero = 0, asym = 0, intrans = 0;
+#define CMP(i, j) %(call)s
+   for (unsigned i = 0; i < N; ++i)
+      for (unsigned j = 0; j < N; ++j) {
+         const int ab = CMP(i, j), ba = CMP(j, i);
+         zero += i != j && ab == 0;
+         asym += (ab > 0) != (ba < 0) || (ab < 0) != (ba > 0);
+         for (unsigned k = 0; k < N; ++k)
+            intrans += ab < 0 && CMP(j, k) < 0 && CMP(i, k) >= 0;
+      }
+   printf("TOTAL zero=%%u asym=%%u intrans=%%u\n", zero, asym, intrans);
+   return 0;
+}
+'''
+TO1 = {
+    'src/compiler/nir/nir_opt_preamble.c': dict(name='candidate_sort', type='def_state *', fill='v[k] = &st[k];',
+                                                call='candidate_sort(&v[i], &v[j])'),
+    'src/compiler/nir/nir_opt_reassociate.c': dict(name='cmp_rank', type='nir_scalar', fill='v[k] = (nir_scalar){&d[k / 4], k % 4};',
+                                                   call='cmp_rank(&v[i], &v[j])'),
+    'src/asahi/compiler/agx_spill.c': dict(name='cmp_dist', type='struct candidate', fill='v[k] = (struct candidate){k, k % 3};',
+                                           call='cmp_dist(&v[i], &v[j], &ctx)'),
+}
+
+
+class LaterComparatorsAreTotal(unittest.TestCase):
+    """TO1: the comparator text itself, upstream and projected, on 24 distinct entries with many equal keys"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mesa = local('reference', 'mesa')
+        if cls.mesa is None:
+            raise unittest.SkipTest('pinned Mesa sources not available')
+        module = load(SCRIPT, 'to1_latency_schedule')
+        cls.project = {**module.NIR_FILES, **{k: module.FILES[k] for k in TO1 if k in module.FILES}}
+
+    def totals(self, path, projected, kill=None):
+        text = (self.mesa / path).read_text()
+        t = TO1[path]
+        if projected:
+            text = self.project[path](text)
+        function = text[text.index('static int\n%s(' % t['name']):]
+        function = function[:function.index('\n}\n') + 3]
+        if projected:
+            helper = text[text.index('static bool\nagx_win32_ties_pinned(void)'):]
+            function = helper[:helper.index('\n}\n') + 3] + function
+        with tempfile.TemporaryDirectory(prefix='to1-') as tmp:
+            src, exe = Path(tmp) / 'h.c', Path(tmp) / 'h'
+            src.write_text(TO1_HARNESS % dict(t, function=function))
+            r = subprocess.run(['cc', '-std=c11', '-w', str(src), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            out = subprocess.run([str(exe)], capture_output=True, text=True, check=True,
+                                 env=clean_env(APPLE_AGX_LATENCY_SCHED=kill)).stdout
+        return dict(kv.split('=') for kv in out.split()[1:])
+
+    def test_each_is_a_total_order_and_keeps_the_kill_switch(self):
+        for path in TO1:
+            with self.subTest(path=path):
+                upstream = self.totals(path, False)
+                self.assertNotEqual(upstream['zero'], '0', 'the harness must see the upstream ties')
+                self.assertEqual(self.totals(path, True), {'zero': '0', 'asym': '0', 'intrans': '0'})
+                self.assertEqual(self.totals(path, True, kill='0'), upstream)
+
+
 @unittest.skipUnless(ROOT_VIEWS.exists() and CAPS.exists(), 'GravityMark captures or root views missing')
 class TieOrderCorpus(unittest.TestCase):
     @classmethod
@@ -148,11 +236,12 @@ class TieOrderCorpus(unittest.TestCase):
 
     def test_tie_order_does_not_change_the_tracked_compiles(self):
         self.assertEqual(len(self.caps), 82)
-        moved = [h for h in self.caps if self.compile(h, 'stable')['binary-fnv'] != self.compile(h, 'reverse')['binary-fnv']]
+        # ucrt = the order of the Windows C runtime, which compiles on the guest
+        moved = [h for h in self.caps if len({self.compile(h, m)['binary-fnv'] for m in ('stable', 'reverse', 'ucrt')}) > 1]
         for name, h in TRACKED.items():
             with self.subTest(kernel=name):
                 self.assertNotIn(h, moved)
-        self.assertLessEqual(len(moved), PO1_REMAINING, [h[8:] for h in moved])
+        self.assertEqual([h[8:] for h in moved], [])
 
     @unittest.skipUnless(RECEIPTS.exists(), 'reference receipts come from the first fixed-package run')
     def test_fixture_equals_hardware_receipts(self):

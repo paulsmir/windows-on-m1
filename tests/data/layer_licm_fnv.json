@@ -1,5 +1,5 @@
 {
- "note": "Promotion line gpu/promo-3065 (30.0.3065.0): ed5bf33f5 (3061) + ONE-LAUNCH + LAYER-LICM v2 (ROW_BLOCK not included), LAYER-LICM default on, APPLE_AGX_LAYER_LICM=0 exactly disables it. off: binary-fnv with APPLE_AGX_LAYER_LICM=0 = the 3061 standing compile (tests/data/crow_promoted_fnv.json, 82 of 82). on: [instrs, code bytes, threads, half-registers, binary-fnv] of every compute kernel the default (LAYER-LICM on) changes; 806ee7b1bdb1944a = 781adfcf0 on its own base [3466, 24074, 512, 207, 7929371b]. Equal byte for byte to 30.0.3062.0 (f28aa4b33) with APPLE_AGX_SCHED_ROW_BLOCK=0 APPLE_AGX_LAYER_LICM=1 (EXP3137 KIT-COMBO3 KEEP \"all\").",
+ "note": "Promotion line gpu/promo-3065 (30.0.3065.0): ed5bf33f5 (3061) + ONE-LAUNCH + LAYER-LICM v2 (ROW_BLOCK not included), LAYER-LICM default on, APPLE_AGX_LAYER_LICM=0 exactly disables it. off: binary-fnv with APPLE_AGX_LAYER_LICM=0 = the 3061 standing compile (tests/data/crow_promoted_fnv.json, 82 of 82). on: [instrs, code bytes, threads, half-registers, binary-fnv] of every compute kernel the default (LAYER-LICM on) changes; 806ee7b1bdb1944a = 781adfcf0 on its own base [3466, 24074, 512, 207, 7929371b]. Equal byte for byte to 30.0.3062.0 (f28aa4b33) with APPLE_AGX_SCHED_ROW_BLOCK=0 APPLE_AGX_LAYER_LICM=1 (EXP3137 KIT-COMBO3 KEEP \"all\"). 2026-12-23: re-recorded after the total order of the NIR and spill sorts (TO1); the hashes named in this note are the ones before it.",
  "off": {
   "008c2d25ff3ed609": "31e0423b",
   "08f519db905a276c": "c306a82d",
@@ -28,7 +28,7 @@
   "594b0a256324d3a8": "0ff9a1bd",
   "5d536afd89bc90ac": "57dab349",
   "5fa7c58c4cb32fe4": "239f2d1a",
-  "6053b829094e0b94": "d9950606",
+  "6053b829094e0b94": "bfc2a7f0",
   "69ad4609ffc297f0": "9180e438",
   "6b0ebb891a34da57": "136e249b",
   "6b1bbe13e4d8b786": "c8384c21",
@@ -38,10 +38,10 @@
   "7918efa5d8176e32": "67c0a377",
   "7d355f20b5c046a1": "3afbe402",
   "8063383805a37650": "a2fb57cc",
-  "806ee7b1bdb1944a": "4627118d",
+  "806ee7b1bdb1944a": "26f0dbbc",
   "83170880bf4cb687": "dd5ae509",
   "84d029b6a68abe60": "2d6119d9",
-  "8aa0594c691b3ca8": "4332067d",
+  "8aa0594c691b3ca8": "3e25ed0d",
   "8e4d7eea049a5978": "8eebef68",
   "95511cc73535aaaf": "6296b267",
   "96e39c186202c3a2": "dc268ba5",
@@ -59,7 +59,7 @@
   "ba7ff599686eb3e1": "b2ce2b46",
   "bd59552039e0399a": "317ea682",
   "be44439c0b5be0a0": "f7642c59",
-  "c5d9c2515e7db638": "b1bc9c30",
+  "c5d9c2515e7db638": "33ce9f24",
   "c83c66fe1f42c8b7": "782b2db8",
   "d52281886059e734": "ec8d64c9",
   "d55b0477b1f151e3": "5c3f43e5",
@@ -90,7 +90,7 @@
    24074,
    512,
    207,
-   "7929371b"
+   "6f3e7daa"
   ]
  },
  "fs_note": "Fragment shaders of the GravityMark capture set (EXP1969 shader-capture, -s4- = MESA_SHADER_FRAGMENT), compiled by the fixture's --fs-backend path (not the production shape; --production is compute only). fs_off: binary-fnv with APPLE_AGX_LAYER_LICM=0; fs_on: the ones the default (LAYER-LICM on) changes. 8b9d69463ce0cc1a is left out: the fixture's fragment path aborts on it in NIR divergence analysis (unhandled intrinsic load_shader_part_tests_zs) with and without the switch.",
@@ -100,7 +100,7 @@
   "4b733d2a8ebb9a9c": "6abc1be3",
   "5ce5eaff59351205": "1a9f514e",
   "65a350769f3b1e8d": "6fb1d98e",
-  "71405b8756e2cea9": "cea17f06",
+  "71405b8756e2cea9": "18d3fbde",
   "9fa121805cf5ea58": "c14702fd",
   "b32725b310f243e9": "4d391a20",
   "bdb05defbf31f405": "62355c01",
@@ -108,11 +108,11 @@
  },
  "fs_on": {
   "71405b8756e2cea9": [
-   10669,
-   77698,
+   10606,
+   77334,
    384,
    255,
-   "5bb4a99e"
+   "eba43a77"
   ]
  }
 }

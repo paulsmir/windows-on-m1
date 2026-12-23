@@ -4103,6 +4103,91 @@ def project_jmp_none(text):
     return once(text, JMP_NONE_ANCHOR, JMP_NONE)
 
 
+# TO1 (architect 2026-12-22): the three sorts PO1 left with ties. A tie is ordered by the C runtime's sort, so the same
+# shader compiled to other code on the guest (UCRT) than offline (host libc): 9 of the 82 GM compute kernels depended on it
+# (tests/test_promote_constants_order.py), and EXP3217 refused bdb1944a's own-compiler copy (uniforms end at 372 offline,
+# 370 on the guest). Each comparison ends in a unique key. APPLE_AGX_LATENCY_SCHED=0 keeps the pinned ties, as PO1.
+TIES_PINNED = """/* TO1 (native-asahi-latency-schedule.py): APPLE_AGX_LATENCY_SCHED=0 stays the pinned compiler (ties as upstream) */
+static bool
+agx_win32_ties_pinned(void)
+{
+   static int pinned = -1;
+   if (pinned < 0) {
+      const char *env = getenv("APPLE_AGX_LATENCY_SCHED");
+      pinned = env && env[0] == '0' && !env[1];
+   }
+   return pinned;
+}
+
+"""
+
+PREAMBLE_SORT_ANCHOR = """   if (value1 < value2)
+      return 1;
+   else if (value1 > value2)
+      return -1;
+   else
+      return 0;
+}
+"""
+PREAMBLE_SORT = """   if (value1 < value2)
+      return 1;
+   else if (value1 > value2)
+      return -1;
+   else if (agx_win32_ties_pinned())
+      return 0;
+
+   /* TO1: the states are one array indexed by definition, so their order is the definitions' order */
+   return (state1 > state2) - (state1 < state2);
+}
+"""
+
+RANK_ANCHOR = """      return a->def->index - b->def->index;
+}
+"""
+RANK = """      return a->def->index != b->def->index || agx_win32_ties_pinned() ? a->def->index - b->def->index
+                                                                       /* TO1: two components of one vector */
+                                                                       : (int)a->comp - (int)b->comp;
+}
+"""
+
+SPILL_ANCHOR = """      return (left->dist > right->dist) - (left->dist < right->dist);
+}
+"""
+SPILL = """   if (left->dist != right->dist || agx_win32_ties_pinned())
+      return (left->dist > right->dist) - (left->dist < right->dist);
+
+   /* TO1: every node is a candidate once */
+   return (left->node > right->node) - (left->node < right->node);
+}
+"""
+
+
+def project_ties(text, function, anchor, replacement, include):
+    """one comparator: its anchor, and the kill switch before it"""
+    text = once(text, include, '#include <stdlib.h>\n' + include)
+    text = once(text, 'static int\n' + function + '(', TIES_PINNED + 'static int\n' + function + '(')
+    return once(text, anchor, replacement)
+
+
+def project_spill(text):
+    return project_ties(text, 'cmp_dist', '   else\n' + SPILL_ANCHOR, '\n' + SPILL, '#include "util/bitset.h"\n')
+
+
+def project_preamble_order(text):
+    return project_ties(text, 'candidate_sort', PREAMBLE_SORT_ANCHOR, PREAMBLE_SORT, '#include "util/set.h"\n')
+
+
+def project_reassociate_order(text):
+    return project_ties(text, 'cmp_rank', RANK_ANCHOR, RANK, '#include <stdint.h>\n')
+
+
+# NIR passes: the Windows runtime and the offline fixture take these two objects ahead of libnir's own
+NIR_FILES = {
+    'src/compiler/nir/nir_opt_preamble.c': project_preamble_order,
+    'src/compiler/nir/nir_opt_reassociate.c': project_reassociate_order,
+}
+
+
 FILES = {
     'src/asahi/compiler/agx_compiler.h': project_compiler_h,
     'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
@@ -4111,6 +4196,7 @@ FILES = {
     'src/asahi/compiler/agx_insert_waits.c': project_waits,
     'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
     'src/asahi/compiler/agx_opt_jmp_none.c': project_jmp_none,
+    'src/asahi/compiler/agx_spill.c': project_spill,
 }
 
 
@@ -4140,4 +4226,17 @@ def project_directory(directory):
         after = project_bytes(function, before)
         target.write_bytes(after)
         hashes[target.name] = (hashlib.sha256(before).hexdigest(), hashlib.sha256(after).hexdigest())
+    return hashes
+
+
+def project_nir_files(mesa, directory):
+    """Write the projected NIR passes into directory (created here); returns {path: (before_sha256, after_sha256)}."""
+    import hashlib
+    directory.mkdir()
+    hashes = {}
+    for relative, function in NIR_FILES.items():
+        before = (mesa / relative).read_bytes()
+        target = directory / relative.rsplit('/', 1)[1]
+        target.write_bytes(project_bytes(function, before))
+        hashes[target] = (hashlib.sha256(before).hexdigest(), hashlib.sha256(target.read_bytes()).hexdigest())
     return hashes

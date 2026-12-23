@@ -287,12 +287,23 @@ def prepare_latency_schedule(units, include):
     spec.loader.exec_module(module)
     names = {p.name: p for p in units}
     for name in ('agx_pressure_schedule.c', 'agx_compile.c', 'agx_register_allocate.c', 'agx_insert_waits.c',
-                 'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c'):
+                 'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c', 'agx_spill.c'):
         if names.get(name) != include / name:
             raise RuntimeError('RC96 latency schedule: ' + name + ' is not compiled beside the projected header')
     hashes = module.project_directory(include)
     return {'script': str(script), 'script_sha256': sha256(script),
             'files': {name: {'before_sha256': b, 'after_sha256': a} for name, (b, a) in hashes.items()}}
+
+
+def prepare_nir_order(mesa, out):
+    """TO1: two NIR passes with a total order. Their objects go into native_runtime.lib, which the link searches before
+    libnir; only the asahi compiler calls them, so libnir's own members are never pulled in."""
+    script = Path(__file__).with_name('native-asahi-latency-schedule.py')
+    spec = importlib.util.spec_from_file_location('native_latency_schedule_nir', script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    hashes = module.project_nir_files(mesa, out / 'nir-order')
+    return list(hashes), {p.name: {'before_sha256': b, 'after_sha256': a} for p, (b, a) in hashes.items()}
 
 
 def compile_command(compiler, flags, includes, source, obj):
@@ -684,6 +695,8 @@ def main():
                          'tgsi/tgsi_dump.c','tgsi/tgsi_text.c','tgsi/tgsi_strings.c',
                          'tgsi/tgsi_iterate.c','tgsi/tgsi_sanity.c','util/u_bitmask.c','cso_cache/cso_hash.c','cso_cache/cso_cache.c'):
             runtime.append(MESA / 'src/gallium/auxiliary' / relative)
+        nir_units, manifest['nir_order_transform'] = prepare_nir_order(MESA, out)
+        runtime += nir_units
         runtime.append(OWNER_GENERATED / 'src/poly/cl/libpoly.cpp')
         # The real prior agx_state link names poly_nir_lower_{gs,tcs,tes,vs}
         # and poly_tcs_* from these actual primary implementation units.
