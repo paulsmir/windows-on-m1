@@ -109774,3 +109774,20 @@ EXP3242 HARDWARE ACTUAL 2026-12-23T11:16:40Z: PASS, KEEP. Package 30.0.3097.0 (7
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2, disk breaches 0. Read-back PASS, guard ACCEPT. The edge hold was not needed in this run.
 - NOT CHECKED: Portal 2 (defect D1 open), Counter-Strike. STANDING.json is not changed by the kit; that is the architect's word.
 - Verdict: the hypothesis holds. Next: EXP3243, the suites with the switches on, on this boot.
+
+EXP3243 HARDWARE BEFORE 2026-12-23T11:17:13Z: D3D12 suites on package 3097 with five compiler switches on, on the running guest of EXP3242 (architect order 2026-12-23, step 2).
+- Runs only if EXP3242 ended KEEP (3097 bound, guard ACCEPT). No boot, no package change, no GravityMark run.
+- Package AGX-S97-71251aa53-signed, source 71251aa53a0c21ed637d3bff8888b778afc293ee, SHA256SUMS a75e8a7b2b6890d2c6fc6f88ddc1a9afc8bf2da27312b60dda0ddb075b1e2bb9; m1n1 23e826a5 + Mu 170a91b4.
+  Kit files used: probe/ and otherapps.sh of KIT-STD3097-71251aa53 (sealed c7184537). Script scratchpad-tools-backup/suites-on.sh sha256 30baab2391446e1b172a895ccdc79283ffeebb1139bc43b0386e4b36674ed1fb.
+- VARIABLE CHANGED: the environment of the probe process: APPLE_AGX_RA_DEMAND=1, NARROW_TEX=1, SCHED_TIGHT=1, SHARED_MIX=1, SCHED_ORDER=1. The off side is the suite of EXP3242.
+- HYPOTHESIS: the five switches change only cost, so arm64, x64 and x86 stay 126 / 0.
+- WHY THIS HYPOTHESIS: (1) narrow texture results were exact in the compute kernel measured in EXP3238;
+  (2) the host suite of
+  71251aa53 has no new failure in 903 modules. Narrow texture results and the register-demand switch have never run in pixel shaders; that is the open part.
+- ATOMIC CONTRACT: none -- the five switches are tested as one set (architect). A failure is not attributed to one switch by this run.
+- WINDOWS CONTRACT: unchanged, the suite checks results of D3D12 calls. AGX/ASAHI CONTRACT: unchanged. TRANSLATION: the words are read once per process by the compiler in the UMD.
+- WHAT IS STILL UNKNOWN: whether pixel shaders compiled with the two all-stage switches give correct results.
+- Proof that the set is active: at least one shader-stats row of the UMD log differs from the off suite of the same architecture (two suites of one package differ in 0 rows, EXP3239 / EXP3241).
+- Expected: three times 126 / 0 with the proof. FAILURE CRITERIA: any other count, no proof, a change of the health line (driver, state, event 4101, bugcheck count, boot time, dwm process).
+  A failing suite is repeated alone with RA_DEMAND=cs NARROW_TEX=cs (are pixel shaders the cause?). After a health change nothing more is started.
+- Recovery: the standing route to 3088 (BASE-3088-bench). Evidence .local/experiments/EXP3243-suiteson/evidence.
