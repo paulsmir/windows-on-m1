@@ -4196,6 +4196,39 @@ def project_reassociate_order(text):
 
 
 # NIR passes: the Windows runtime and the offline fixture take these two objects ahead of libnir's own
+# 12-byte texel buffers past their end. The hardware has no such format: Mesa
+# loads in-bounds elements from memory and sends the others to a texel fetch
+# at coordinate -1, expecting a zero texel. With the emulated channel code the
+# fetch leaves other data in the destination (EXP3223 SRV2A: two words of
+# thread 11 and of whole thread groups of four, another number in every
+# dispatch). So this format never reaches the hardware: an index past the end
+# loads element 0 and drops it for zero; a missing alpha keeps its default.
+RGB32_ANCHOR = '''   nir_if *nif = nir_push_if(
+      b, nir_iand(b, libagx_texture_is_rgb32(b, desc), nir_inot(b, oob)));
+
+   nir_def *rgb32 = nir_trim_vector(
+      b, libagx_texture_load_rgb32(b, desc, coord, nir_imm_bool(b, is_float)),
+      nir_tex_instr_result_size(tex));
+'''
+RGB32 = '''   nir_if *nif = nir_push_if(b, libagx_texture_is_rgb32(b, desc));
+
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *texel = libagx_texture_load_rgb32(
+      b, desc, nir_bcsel(b, oob, zero, coord), nir_imm_bool(b, is_float));
+   nir_def *rgb32 = nir_trim_vector(
+      b,
+      nir_vec4(b, nir_bcsel(b, oob, zero, nir_channel(b, texel, 0)),
+               nir_bcsel(b, oob, zero, nir_channel(b, texel, 1)),
+               nir_bcsel(b, oob, zero, nir_channel(b, texel, 2)),
+               nir_channel(b, texel, 3)),
+      nir_tex_instr_result_size(tex));
+'''
+
+
+def project_texel_buffer(text):
+    return once(text, RGB32_ANCHOR, RGB32)
+
+
 NIR_FILES = {
     'src/compiler/nir/nir_opt_preamble.c': project_preamble_order,
     'src/compiler/nir/nir_opt_reassociate.c': project_reassociate_order,
@@ -4211,6 +4244,7 @@ FILES = {
     'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
     'src/asahi/compiler/agx_opt_jmp_none.c': project_jmp_none,
     'src/asahi/compiler/agx_spill.c': project_spill,
+    'src/asahi/compiler/agx_nir_lower_texture.c': project_texel_buffer,
 }
 
 

@@ -151,7 +151,8 @@ def projected_compiler(build_tree, mesa, out, flags):
         # the projected agx_compiler.h must win every quoted include, also
         # those of the generated agx_builder.h: its directory goes first
         r = subprocess.run(['clang', '-I', str(projected), *flags, '-I', str(build_tree / 'src/asahi/compiler'),
-                            '-I', str(mesa / 'src/asahi/compiler'), '-c', str(source), '-o', str(obj)],
+                            '-I', str(mesa / 'src/asahi/compiler'), '-I', str(build_tree / 'src/asahi/libagx'),
+                            '-I', str(mesa / 'src/asahi/libagx'), '-c', str(source), '-o', str(obj)],
                            capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f'projected {path}: ' + r.stderr[-3000:])

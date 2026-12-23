@@ -58,6 +58,8 @@ dispatches as counts, and ignore other processes.
 """
 from pathlib import Path
 import importlib.util
+import re
+import subprocess
 import tempfile
 import unittest
 
@@ -201,6 +203,28 @@ class CompiledCost(unittest.TestCase):
         on = self.tool.cost(self.binary, source, '--root-views=0,0', '--production', '--srv-ssbo')
         self.assertEqual((off['nir-tex'], on['nir-tex']), (11, 7))
         self.assertLess(on['instrs'], off['instrs'])
+
+    def test_12_byte_texels_never_reach_the_texture_unit(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The texture unit has no 12-byte format: a fetch past the end of
+        # such a view left other data in the destination (EXP3223 SRV2A). Every 12-byte memory load must sit under a test
+        # of the format code (0x36) alone, so that the fetch in the else branch never sees the format.
+        header = (ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_cs_srv2.h').read_text()
+        data = bytes(int(x) & 255 for x in re.findall(r'(-?\d+)\s*[,}]', header[header.index('{'):]))
+        at = data.index(b'SHEX')
+        with tempfile.TemporaryDirectory(prefix='texel12-') as directory:
+            tokens = Path(directory) / 'srv2.bin'
+            tokens.write_bytes(data[at + 8:at + 8 + int.from_bytes(data[at + 4:at + 8], 'little')])
+            nir = subprocess.run([str(self.binary), str(tokens), '--print-nir'], capture_output=True, text=True, check=True)
+        lines = (nir.stdout + nir.stderr).splitlines()
+        condition, tests = None, []
+        for line in lines:
+            if match := re.match(r'\s*if (%\d+) \{', line):
+                condition = match.group(1)
+            elif re.search(r'32x3\s+%\d+ = @load_global_constant', line):
+                tests.append(next(l for l in lines if re.search(r'\s' + condition + r' = ', l)))
+        self.assertEqual(len(tests), 10) # typed4, typed8, typed12, typed2, 3 + 3 structured words
+        for line in tests:
+            self.assertRegex(line, r'= ieq %\d+, %\d+ \(0x36\)')
 
     def test_array_sample_crawls_run_in_the_preamble(self):
         asahi_rule = {'APPLE_AGX_D3D_CRAWL_SPECULATE': '0'}
