@@ -109882,3 +109882,18 @@ BENCH ADDENDUM (EXP3245):
 - Guest: the running EXP3242-std guest with STANDING 3097 bound (no rollback; EXP3243 and EXP3244 ran on it). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3097.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3245.sh sha256 7e8bdd1c02013e00 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d285e3080.
+
+EXP3245 HARDWARE ACTUAL 2026-12-23T13:39:37Z: PASS, KEEP. Package 30.0.3098.0 (0174bb9c5, five compute compiler switches on by default) passes every gate and stays bound. FULL 9556 and 9529.
+- Chain: KIT_LAUNCH_ACTUAL 12:52:46Z, boot settle PASS 13:15:16Z (waited 950 s), CHAIN3245_END rc=0 13:38:57Z. Kit 028760b2, package SHA256SUMS 049e019a. Evidence .local/experiments/EXP3245-std/evidence.
+- Suite 126 / 0 on arm64 (12:59:15Z), x64 (13:35:07Z) and x86 (13:35:34Z). SRV steps 7 / 0 in all eight runs. KEEPCHECK PASS: D3D11 ok, D3D9 6/0, ModelViewer alive at 45 s, application errors 0, dwm faults 0.
+- PERF p1 60.627, p2 60.558 VALID; PERF_GATE PASS worst=48.691 (+3.58%). FULL f1 9556, f2 9529 VALID, mean 9542.5. For comparison only, another boot: 3097 in EXP3242 9333 / 9338, mean 9335.5; the difference is
+  +2.22 % across two boots, not a pair. The gain in one boot is the one of EXP3244 (+2.13 % with order).
+- Launch rule PASS: p1 sum 16367.3 ms, span 9590.0 ms; p2 sum 15714.8 ms, span 8631.2 ms (limits 18704.8 and 10572). The rule judges p1. The span of p1 is 982 ms below its limit and longer than the 8120.1 ms of
+  EXP3244 p3 with the same switches. NOT MEASURED: sum and span of f1 and f2, because FULL runs write no UMD log.
+- Shader reference PASS on p1 and p2: 176 rows equal, 1 by cache hit, of 177. ONE-LAUNCH PASS. DISPLAYED_VERDICT PASS. POOL_EQUAL PASS runs=4 changed=0.
+- DISTURBANCE: the architect reports that two copies of his host test suite ran on the Mac at nice 19 from about 13:20Z to 13:27Z, over p2 and the first part of f1 (started 13:23:03Z). f1 is above f2, so no loss
+  from it is visible in the scores. Package 3099 was also being built on the separate builder from 13:18Z to 13:30Z.
+- ModelViewer pictures against keep-ref3088b/mv-20.png: all but 13 of the 1.8 million pixels that differ by more than 8 lie in the changing counter line at the top. The architect's own look at them is still open.
+- GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2, disk breaches 0. Read-back PASS, guard ACCEPT.
+- NOT CHECKED: Portal 2 (defect D1 open), Counter-Strike. STANDING.json is not changed by the kit; that is the architect's word.
+- Verdict: the hypothesis holds. Next: the architect's picture check, then 3098 as standing, then PIXSW.
