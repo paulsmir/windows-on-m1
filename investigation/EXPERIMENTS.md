@@ -109568,3 +109568,15 @@ BENCH ADDENDUM (EXP3238):
 - Guest: the EXP3237-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3238.sh sha256 14de231dbdf5d12a (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 2ed966e64.
+
+EXP3238 HARDWARE ACTUAL 2026-12-23T08:24Z: VALID. NARROW gives exact output on both kernels and gains on both: a masked texture result needs only the registers it writes, in the forms these two kernels use. c5af950a -0.0422 +- 0.0005 ms per frame, bdb1944a -0.0490 +- 0.0012, and -0.0850 +- 0.0022 with SCHED_ORDER.
+- Chain 07:59:47Z start, 08:24:17Z end, package 30.0.3091.0, kit df8851f0. Suite 119 PASS, 0 FAIL. GPU resets none. c5af950a 6 of 6 and bdb1944a 4 of 4 PASS_EXACT, WRONG refused in both gates. The stop rule was armed and did not fire. No low-memory wait.
+- c5af950a, base BASE (56 registers), 463 blocks, noise BASEb-BASE -0.0002 +- 0.0003: NAR (28) -0.0422 +- 0.0005 GAIN, NARTI (24) -0.0269 +- 0.0004 GAIN, NARR48 (48) -0.0197 +- 0.0004 GAIN, DEM (48) -0.0144 +- 0.0003 GAIN, PAD +0.0231 +- 0.0003.
+- c5af950a pairs: NAR against NARR48 (registers alone, 28 against 48) -0.0222 +- 0.0004; NARR48 against DEM (changed code alone) -0.0052 +- 0.0003; NARTI against NAR +0.0152 +- 0.0004.
+- bdb1944a, base L12 (208 registers), 615 blocks, noise L12b-L12 -0.0000 +- 0.0004: NAR -0.0490 +- 0.0012 GAIN, NARORD -0.0850 +- 0.0022 GAIN, PAD +0.0253 +- 0.0007. NARORD against NAR -0.0357 +- 0.0010.
+- PREDICTION of the wait guard: held a second time. NARTI has fewer registers but more waits than NAR (6 against 4) and is slower.
+- CONTROLS against older runs: c5af950a DEM against A -0.0125 +- 0.0004 (EXP3236 -0.0127), PAD against A +0.0250 (+0.0247); bdb1944a L12 against A +0.0001 +- 0.0003 (EXP3224 -0.0002), PAD against A +0.0250 +- 0.0008 (+0.0258).
+- ADOPTION RULE of the list (exact output on both kernels, no loss on either): met. NARROW still needs its own compiler switch and the probe over all masks and texture forms; exact output of two kernels is no proof for other forms.
+- MEMORY: first process 3612 MB before the step, 4247 MB after it, started at 4219 MB; the later processes started at 4530 and 4552 MB without the step.
+- LIMITS: paired time of one kernel's job each, not a frame rate.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
