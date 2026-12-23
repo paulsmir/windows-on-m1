@@ -109175,3 +109175,15 @@ BENCH ADDENDUM (EXP3229):
 - Guest: the EXP3228-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3229.sh sha256 2f58abf23bd79fc0 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6ec01ebbd.
+
+EXP3229 ACTUAL 2026-12-23T04:14Z: VALID, GAIN. 7aa43c6c with the allocator bound to its real demand (DEM, 72 registers) is 0.1339 +- 0.0038 ms per frame faster than SSV. Every 8 more declared registers cost time on both kernels, inside the 1024-thread step.
+- Chain 03:52:44Z start, package 30.0.3091.0, kit 918210a8, chain ce38ebbc. Suite 119 PASS, 0 FAIL. GPU resets none.
+- Gate process: one low-memory wait, no failed allocation, all 12 files present (accepted for gate processes only, architect 2026-12-22). All 12 PASS_SORTED. The timing process ran without a memory wait and is VALID.
+- 7aa43c6c, 462 blocks, A 5.7373 ms, noise SSVb-SSV -0.0014 +- 0.0016. Against SSV: DEM -0.1339 +- 0.0038 GAIN, DEM80 -0.0381 +- 0.0018, SSV88 +0.0972 +- 0.0031 LOSS, SSV104 +0.2290 +- 0.0064 LOSS, PAD +0.5862 +- 0.0156.
+- 7aa43c6c against A: DEM -0.2384 +- 0.0063, DEM80 -0.1425 +- 0.0041, SSV -0.1052 +- 0.0029, SSV88 -0.0076 +- 0.0015, SSV104 +0.1231 +- 0.0039.
+- fc968f7a, 610 blocks, A 2.1554 ms, noise SSVb-SSV -0.0006 +- 0.0005. Against SSV: SSV88 +0.0301 +- 0.0010 LOSS, SSV96 +0.0504 +- 0.0015 LOSS, PAD +0.2794 +- 0.0069. SSV -0.0429 +- 0.0011 against A.
+- READING by the registered rule: DEM gains, so the compiler rule (bound at the demand) goes into the next package. DEM - DEM80, the effect of 8 registers alone, is -0.0959 +- 0.0030.
+- SHAPE: no free step at 80, 88, 96 or 104. On 7aa43c6c 72 to 80 costs 0.096, 80 to 88 costs 0.097, 88 to 104 costs 0.130 ms. On fc968f7a 80 to 88 costs 0.030, 88 to 96 costs 0.020 ms. So nearly a line, a little flatter at the top.
+- UNEXPLAINED: DEM80 is faster than SSV at the same 80 registers although it has 7 more instructions. The register count alone does not explain all of the DEM gain.
+- LIMITS: the measure is the paired time of one kernel's job, not a frame rate. The rule changes 38 of 182 captured compute shaders (architect, offline); the other 37 are not measured. A pair or KEEP run has to show the whole frame.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
