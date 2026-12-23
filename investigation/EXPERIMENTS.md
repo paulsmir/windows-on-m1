@@ -109610,3 +109610,15 @@ BENCH ADDENDUM (EXP3239):
 - Guest: the EXP3238-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3239.sh sha256 54d904ee5e078887 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1e4391620.
+
+EXP3239 HARDWARE ACTUAL 2026-12-23T08:52Z: VALID. On fc968f7a NARROW is exact and changes no time (+0.0005 +- 0.0005 ms), but SCHED_ORDER on top of it loses 0.0034 +- 0.0005. On bdb1944a LAT1 gains 0.0063 +- 0.0005 over NARORD.
+- Chain 08:28:26Z start, 08:52:49Z end, package 30.0.3091.0, kit e7745e45. Suite 119 PASS, 0 FAIL. GPU resets none. fc968f7a 5 of 5 PASS_SORTED, bdb1944a 6 of 6 PASS_EXACT, WRONG refused. No low-memory wait.
+- fc968f7a, base TI, 613 blocks, noise TIb-TI +0.0001 +- 0.0005: TINAR +0.0005 +- 0.0005 NOT RESOLVED, TINARORD +0.0034 +- 0.0005 LOSS, PAD +0.3562 +- 0.0088. TINARORD against TINAR +0.0031 +- 0.0005.
+- bdb1944a, base NARORD, 460 blocks, noise NARORDb-NARORD +0.0004 +- 0.0004: LAT1 -0.0063 +- 0.0005 GAIN, ASYNC -0.0000 +- 0.0004 NOT RESOLVED, LICM0 +0.0061 +- 0.0004 LOSS, ROW0 +0.0479 +- 0.0014 LOSS, PAD +0.1120 +- 0.0033. LAT1 against A -0.0924 +- 0.0027.
+- BY THE REGISTERED RULES: NARROW stays adopted (exact, and TINAR is not slower than TI). TINARORD is slower than TI, so SCHED_ORDER is NOT confirmed for fc968f7a. LAT1 on bdb1944a alone is no default.
+- FEWER WAITS ARE NOT ALWAYS FASTER: TINARORD has 23 waits against 25 and loses. ROW0 has the same 66 waits as NARORD and loses 0.0479. The wait count can serve as a guard against a loss, not as a prediction of a gain.
+- CONTROLS against older runs: fc968f7a TI against A -0.1211 +- 0.0030 (EXP3237 -0.1203), PAD +0.2339 (+0.2323); bdb1944a NARORD against A -0.0868 +- 0.0026 (EXP3238 -0.0851), PAD +0.0261 (+0.0250).
+- MEMORY: first process 3600 MB before the step, 4232 MB after it; the later processes started at 4438 and 4450 MB without the step.
+- HOST: logs of closed runs were compressed on the Mac from 08:34Z to 08:38Z, in the settle time before the first GravityMark process, not during a gate or the timing.
+- LIMITS: paired time of one kernel's job each, not a frame rate.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
