@@ -109651,3 +109651,12 @@ BENCH ADDENDUM (EXP3240):
 - Guest: the EXP3239-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3240.sh sha256 d0f2054f2ba82e80 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 811dd75e3.
+
+EXP3240 HARDWARE ACTUAL 2026-12-23T09:18Z: NO DATA. The kit stopped before the timing process because the guest disk C: had 4470 MB free and the floor is 5120 MB. The cost model is neither confirmed nor rejected.
+- Chain 08:57:39Z start, 09:18:26Z end rc=9, package 30.0.3091.0, kit a4196376. Suite 119 PASS, 0 FAIL. GPU resets none.
+- Gate 1 (b1db88bf): 5 of 5 PASS_SORTED. ORDLAT1 and ORDGAP8 give the right output.
+- Gate 2 (bdb1944a): the files passed 6 of 6 PASS_EXACT and WRONG was refused, but the process was INVALID (Windows Update worker at its end), so the kit dropped the kernel. These gate results are not used.
+- CAUSE of the stop: every GravityMark process leaves a driver log of about 440 MB in the guest, and nothing removed or shrank them. C: free at boot fell from 17711 MB (EXP3229) to 6351 (EXP3239) and 5366 (EXP3240). The check at boot has the same floor as the check before the timing process, so it passed although the run itself needs about 900 MB more.
+- REPAIR: the guest's GravityMark driver logs of runs up to EXP3239 are now NTFS-compressed (lossless, nothing deleted). C: free 28796 MB. The contents of the EXP3216 to EXP3239 logs were compared with the host by sha256.
+- NEXT: the same list again under a new number, with a check of the guest disk before arming.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
