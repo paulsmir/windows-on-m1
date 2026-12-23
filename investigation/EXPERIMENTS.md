@@ -108935,3 +108935,10 @@ Reference for the other-application checks of the KEEP run, on STANDING 3088 (30
 - WHAT IS STILL UNKNOWN: whether the old programs still start on the guest and driver of today.
 - Expected: D3D11 PASS with 600 of 600 frames, D3D9 6 PASS, ModelViewer alive at 45 s with frame lines, app errors 0, resets 0. Failure: any FAIL line, an exit before 45 s, a reset or a crash dump.
 - Runner: bash .local/keepref/keepcheck.sh ref3088 .local/experiments/EXP3225-keepref/evidence. Writes to the guest under icd-sys only. Recovery: bench rules, standing pair.
+
+EXP3225 ACTUAL 2026-12-23T01:12Z: reference on STANDING 3088 is complete. All programs start and pass.
+- Two passes in the boot of EXP3223. D3D11 smoke PASS twice (600 of 600 frames, texel as wanted), D3D9 6 PASS / 0 FAIL twice. Application errors 0, dwm faults 0, Display 4101 events 0, crash dumps 2 as before, APPL0002 OK.
+- Correction to the BEFORE: ModelViewerH is a diagnostic build that paints one constant colour, so its picture (all blue) is right and useless as a scene. The second pass used ModelViewerC (archive samples6.tgz), the real Sponza scene; it differs from the original only by a frame time log.
+- ModelViewerC: alive at 20 s and 45 s, closed with code 0, last logged frame 720: GPU 53.569 ms, frame 53.569 ms. Picture checked by eye: walls, drapes and lights as expected. Reference pictures keep-ref3088b/mv-20.png and mv-45.png.
+- The two pictures of one run differ: 9879 of 1821369 pixels by more than 1 step (the time overlay is part of it), 374738 by at least 1. A later comparison with the package must be read against this, not against 0.
+- KEEP step: bash .local/keepref/keepcheck.sh <new tag> <evidence dir>, about 50 s once unpacked. Hashes in .local/keepref/PINS.
