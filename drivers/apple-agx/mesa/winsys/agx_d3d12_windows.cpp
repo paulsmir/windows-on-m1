@@ -701,6 +701,40 @@ static void owner_variant_hit(const uint32_t *values, unsigned count) {
   if (!words[0] && !words[1]) words[4] |= 0x100u;
   AdmissionUmdDiagnostic("measure-d3d12-cache-hit", S_OK, words, ARRAYSIZE(words));
 }
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* TRI-MERGE receipt (agx_win32_tri_merge.h), only with
+ * APPLE_AGX_D3D12_TRI_MERGE=1: "measure-d3d12-tri-merge" {outcome of this link
+ * (0 bit not set by Asahi, 1 cleared, 2 kept for the shader, 3 for another part,
+ * 4 for multisampling, 5 for the sample mask), 1 when it counts invocations,
+ * pixel shader hash hi, lo, main code bytes, then the process totals: links,
+ * links that Asahi would link with the bit set, cleared, cleared and counting,
+ * kept by reason 2, 3, 4, 5, presents}, one row per linked pixel program. */
+extern "C" void (*AgxWin32TriMergeHook)(const uint32_t *values, unsigned count);
+static void owner_tri_merge(const uint32_t *values, unsigned count) {
+  static const UINT OUTCOMES = 6u; /* AGX_WIN32_TRI_MERGE_OUTCOMES */
+  static SRWLOCK lock = SRWLOCK_INIT;
+  static UINT totals[OUTCOMES], links, cleared_counting;
+  UINT words[14] = {0};
+  if (!values || count != 3u || values[0] >= OUTCOMES) return;
+  const uint64_t shader = owner_variant_shader(MESA_SHADER_FRAGMENT);
+  words[0] = values[0];
+  words[1] = values[1];
+  words[2] = static_cast<UINT>(shader >> 32);
+  words[3] = static_cast<UINT>(shader);
+  words[4] = values[2];
+  AcquireSRWLockExclusive(&lock);
+  ++totals[values[0]];
+  if (values[0] == 1u && values[1]) ++cleared_counting;
+  words[5] = ++links;
+  words[6] = links - totals[0];
+  words[7] = totals[1];
+  words[8] = cleared_counting;
+  for (UINT i = 2; i < OUTCOMES; ++i) words[7 + i] = totals[i];
+  ReleaseSRWLockExclusive(&lock);
+  words[13] = static_cast<UINT>(owner_presents);
+  if (words[5] <= 4096u) AdmissionUmdDiagnostic("measure-d3d12-tri-merge", S_OK, words, ARRAYSIZE(words));
+}
+#endif
 /* rc110 receipt-only: measure-render-tile-layout {sample bytes, samples,
  * utile width, utile height, render width, render height}, once per distinct
  * render layout of the process (agx_win32_gpuva_batch.c note_tile_layout):
@@ -2064,6 +2098,9 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     AgxWin32VariantCacheHook = AdmissionUmdMeasureEnabled() ? owner_variant_cache : NULL;
     AgxWin32VariantCacheShaderHook = AdmissionUmdMeasureEnabled() ? owner_variant_shader : NULL;
     AgxWin32VariantCacheHitHook = AdmissionUmdMeasureEnabled() ? owner_variant_hit : NULL;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    AgxWin32TriMergeHook = AdmissionUmdMeasureEnabled() ? owner_tri_merge : NULL;
+#endif
     (void)InitOnceExecuteOnce(&owner_wait_once, owner_wait_init, NULL, NULL);
     AgxWin32BoTimeHook = owner_bo_time;
     AgxWin32GpuOnlyMapHook = owner_gpu_only_map;
