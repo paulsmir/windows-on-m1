@@ -6,10 +6,10 @@ line per arm (order off_a, C2, C3, C5, C6, off_b):
 Per conformance item (C2 C3 C5 C6):
   INVALID       its arm has defender 1, fps none, or the UMD receipt mask differs from the arm's mask; or the two off
                 arms differ by more than 2 % fps (repeat the set)
-  INCORRECT     suite fail > 0 or pass != the reference count (119), or any fault / reset / TDR in the arm
+  INCORRECT     suite fail > 0 or pass != the reference count (126), or any fault / reset / TDR in the arm
   REGRESSION    fps < off_mean x (1 - thr), thr = max(1 %, 2 x the off arms' relative spread)
   NO_REGRESSION otherwise (the conformance KEEP is decided on parity, not on fps; no performance claim)
-usage: agx_b19_verdict.py run.log [--suite-ref 119]"""
+usage: agx_b19_verdict.py run.log [--suite-ref 126]"""
 import argparse
 import re
 import sys
@@ -32,7 +32,7 @@ def parse(path):
     return arms
 
 
-def verdict(arms, suite_ref=119, out=sys.stdout):
+def verdict(arms, suite_ref=126, out=sys.stdout):
     offs = [arms.get("off_a"), arms.get("off_b")]
     if any(o is None or o["fps"] is None for o in offs):
         print("B19_VERDICT INVALID (an off arm has no fps)", file=out)
@@ -66,7 +66,7 @@ def verdict(arms, suite_ref=119, out=sys.stdout):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("runlog")
-    ap.add_argument("--suite-ref", type=int, default=119)
+    ap.add_argument("--suite-ref", type=int, default=126)
     a = ap.parse_args(argv)
     res = verdict(parse(a.runlog), a.suite_ref)
     return 0 if all(v == "NO_REGRESSION" for v in res.values()) else 1
