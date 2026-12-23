@@ -91,7 +91,8 @@ class SchedRow(unittest.TestCase):
         args = [str(CAPS / f'{h}-s5-r0.bin'), '--production', f'--root-views={self.rv[f"{h}-s5-r0.bin"]}',
                 '--soft-fault-loads', '--print-selected', f'--tag={tag or h[8:]}']
         run = subprocess.run([str(self.binary), *args],
-                             env=clean_env(APPLE_AGX_SCHED_ROW=row, APPLE_AGX_SCHED_ROW_TAGS=tags, APPLE_AGX_SCHED_ORDER=order),
+                             env=clean_env(APPLE_AGX_SCHED_ROW=row, APPLE_AGX_SCHED_ROW_TAGS=tags,
+                                           APPLE_AGX_SCHED_ORDER='0' if order is None else order),
                              capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stderr[-3000:])
         out = run.stdout

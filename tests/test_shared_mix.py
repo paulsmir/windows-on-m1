@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_d3d12_shared_load_cse import CAPS, ROOT, ROOT_VIEWS, load
+from test_d3d12_shared_load_cse import CAPS, REGISTER_KILL, ROOT, ROOT_VIEWS, load
 
 A = 'APPLE_AGX_'
 RAW = {1: {A + 'SHARED_STORE_VECTORIZE': '1'},
@@ -35,9 +35,9 @@ class SharedMix(unittest.TestCase):
         cls.views = json.loads(ROOT_VIEWS.read_text())['root_views']
 
     def compile(self, name, env):
-        # package defaults: no inherited switch and no kill switch
+        # package defaults, except the register switches (tests/test_register_defaults.py)
         run = subprocess.run([str(self.binary), str(CAPS / name), '--production', '--soft-fault-loads',
-                              '--root-views=' + self.views[name]], env={'PATH': '/usr/bin:/bin', **env},
+                              '--root-views=' + self.views[name]], env={'PATH': '/usr/bin:/bin', **REGISTER_KILL, **env},
                              capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stderr[-2000:])
         line = [l for l in run.stdout.splitlines() if l.startswith('COST ')][-1]

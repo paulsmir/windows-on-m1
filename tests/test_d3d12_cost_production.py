@@ -31,7 +31,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_d3d12_shared_load_cse import WAIT_JUMP_KILL
+from test_d3d12_shared_load_cse import REGISTER_KILL, WAIT_JUMP_KILL
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -123,7 +123,7 @@ class Compiled(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # the pinned compiler and the older guest receipts have none of EXP3218's defaults
-        words = patch.dict(os.environ, WAIT_JUMP_KILL)
+        words = patch.dict(os.environ, {**WAIT_JUMP_KILL, **REGISTER_KILL})
         words.start()
         cls.addClassCleanup(words.stop)
         cls.tmp = tempfile.TemporaryDirectory(prefix='cost-production-')

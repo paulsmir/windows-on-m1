@@ -1,7 +1,7 @@
 """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 C-DEMAND (APPLE_AGX_RA_DEMAND) bounds the allocator by the demand; C-TIGHT (APPLE_AGX_SCHED_TIGHT) keeps the full-distance
 schedule bounded by the pinned demand only if it saves registers without another wait. The test fails if:
-- a value other than the exact ones changes a compile (both must be byte-identical when off);
+- a value other than the exact "0" switches one off, or "0" does not;
 - C-DEMAND differs from the compiler's own AGX_MESA_DEBUG=demand, the form all bench runs used, or gains registers,
   spills, fills or scratch, or loses threads on a GravityMark compute kernel;
 - C-TIGHT keeps a variant with as many registers, more raw waits, fewer threads, or more spills, fills or scratch;
@@ -58,13 +58,15 @@ class DemandTight(unittest.TestCase):
     def capture(self, tag):
         return next(n for n in self.captures if n[8:16] == tag)
 
-    def test_only_the_exact_values_enable(self):
+    def test_only_exactly_zero_switches_off(self):
         name = self.capture('fc968f7a')
         off = self.compile(name, {})['fnv']
-        for value in ('0', '', '2', ' 1', '1 ', 'CS', 'on'):
+        self.assertEqual(self.compile(name, {DEMAND: '0', TIGHT: '0'})['fnv'], off)
+        on = self.compile(name, {**BASE, TIGHT: '1'})['fnv']
+        self.assertNotEqual(on, self.compile(name, {**BASE, TIGHT: '0'})['fnv'])
+        for value in (None, '', '2', ' 0', '0 ', 'on'):
             with self.subTest(value=value):
-                self.assertEqual(self.compile(name, {DEMAND: value, TIGHT: value})['fnv'], off)
-        self.assertEqual(self.compile(name, {**BASE, TIGHT: 'cs'})['fnv'], self.compile(name, BASE)['fnv'])
+                self.assertEqual(self.compile(name, {**BASE, DEMAND: value, TIGHT: value})['fnv'], on)
 
     def test_demand_is_the_debug_bound_and_costs_no_occupancy(self):
         off, on, debug = self.all({}), self.all({DEMAND: 'cs'}), self.all({}, 'demand')

@@ -155,7 +155,12 @@ class Compiled(unittest.TestCase):
     def setUpClass(cls):
         # the pinned compiler and the older guest receipts have none of EXP3218's defaults
         words = patch.dict(os.environ, {'APPLE_AGX_WAIT_SINGLE_SLOT': '0', 'APPLE_AGX_WAIT_GLOBAL': '0',
-                                         'APPLE_AGX_JMP_NONE_COST': '19'})
+                                         'APPLE_AGX_JMP_NONE_COST': '19',
+                                         # and the EXP3244 defaults (REGISTER_KILL in test_d3d12_shared_load_cse,
+                                         # which imports this module)
+                                         'APPLE_AGX_RA_DEMAND': '0', 'APPLE_AGX_NARROW_TEX': '0',
+                                         'APPLE_AGX_SCHED_TIGHT': '0', 'APPLE_AGX_SHARED_MIX': '0',
+                                         'APPLE_AGX_SCHED_ORDER': '0'})
         words.start()
         cls.addClassCleanup(words.stop)
         cls.tool = load(ROOT / 'tools/agx_shader_cost.py', 'agx_shader_cost')

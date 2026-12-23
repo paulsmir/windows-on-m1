@@ -9,7 +9,7 @@ threadgroup stores, next load, four times; Apple's m183 issues them together). T
   than off (off 14; the design target 4 is missed, K48-MT-COMPILER-DESIGN.md section P);
 - any of the 82 GravityMark compute compiles with the switch on loses threads, gains GPRs, spills / fills / scratch, gains
   a raw wait or gains reorderable rounds (the keep rule: a variant that breaks one of these must not be kept);
-- any value other than exactly "1" changes a compile, or APPLE_AGX_SCHED_ORDER_TAGS does not limit the switch to the
+- any value other than exactly "0" switches it off, "0" does not, or APPLE_AGX_SCHED_ORDER_TAGS does not limit the switch to the
   named kernels (an untagged compile and an unparsable list must give the off binary);
 - a kernel whose C-ORDER variant is refused loses its default C-ROW result (the two share one extra compile);
 - the ORDERKEEP receipt of a tagged compile does not describe the kept result (kept 1, raw waits not above off).
@@ -117,7 +117,7 @@ class SchedOrder(unittest.TestCase):
         if tag:
             args.append(f'--tag={tag}')
         run = subprocess.run([str(self.binary), *args],
-                             env=clean_env(APPLE_AGX_SCHED_ORDER=setting, APPLE_AGX_SCHED_ORDER_TAGS=tags,
+                             env=clean_env(APPLE_AGX_SCHED_ORDER='0' if setting is None else setting, APPLE_AGX_SCHED_ORDER_TAGS=tags,
                                            APPLE_AGX_SPLIT_MEM_CHAINS=mc1, APPLE_AGX_SPLIT_MEM_CHAINS_TAGS=mc1_tags,
                                            APPLE_AGX_SCHED_ROW=row),
                              capture_output=True, text=True, timeout=300)
@@ -132,12 +132,12 @@ class SchedOrder(unittest.TestCase):
         self.cache[key] = r
         return r
 
-    def test_only_exactly_one_enables(self):
-        off = self.compile(self.TRAVERSAL)['fnv']
-        for value in ('0', '2', ' 1', '1 ', 'true'):
+    def test_only_exactly_zero_kills(self):
+        on = self.compile(self.TRAVERSAL, '1')['fnv']
+        self.assertNotEqual(self.compile(self.TRAVERSAL, '0')['fnv'], on)
+        for value in ('', '2', ' 0', '0 ', 'false'):
             with self.subTest(value=value):
-                self.assertEqual(self.compile(self.TRAVERSAL, value)['fnv'], off)
-        self.assertNotEqual(self.compile(self.TRAVERSAL, '1')['fnv'], off)
+                self.assertEqual(self.compile(self.TRAVERSAL, value)['fnv'], on)
 
     def test_traversal_and_k49_lose_serial_rounds(self):
         for name, h, bound in (('traversal', self.TRAVERSAL, 3), ('k48', self.K48, 0), ('k49', self.K49, 11)):

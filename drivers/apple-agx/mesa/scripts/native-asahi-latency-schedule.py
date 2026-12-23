@@ -56,8 +56,9 @@ use (no footprint growth; else the unchanged first fit). APPLE_AGX_RA_ASYNC_SRC_
 limits it to the named kernels (the L1 tag). Default off pending hardware timing
 (K48-MT-COMPILER-DESIGN.md: H-WAR).
 
-C-ORDER: APPLE_AGX_SCHED_ORDER=1 (exactly "1"; APPLE_AGX_SCHED_ORDER_TAGS limits
-it to the named kernels, the L1 tag) compiles a compute function once more
+C-ORDER (on since EXP3244; APPLE_AGX_SCHED_ORDER=0, exactly "0", is the kill
+switch; APPLE_AGX_SCHED_ORDER_TAGS limits it to the named kernels, the L1 tag, for
+measurements only) compiles a compute function once more
 with a second-pass choice that removes serial memory rounds: when the pinned
 choice is a long-latency node and a consumer of another, not yet placed
 long-latency node of the block is ready, the consumer is placed first
@@ -65,29 +66,29 @@ long-latency node of the block is ready, the consumer is placed first
 it; that variant also splits the memory chains (MC1), so a device load can
 pass a threadgroup store. Kept only if it changed the code, holds the thread
 count, adds no register, spill, fill or scratch, at most 1/32 more instructions
-and no raw wait; receipt measure-d3d12-order-keep. Default off pending hardware timing
+and no raw wait; receipt measure-d3d12-order-keep
 (K48-MT-COMPILER-DESIGN.md section L).
 
-C-NARROW: APPLE_AGX_NARROW_TEX=1 (exactly "1": every stage; exactly "cs":
-compute only) gives a masked texture or image result only the registers it
+C-NARROW (on for compute since EXP3244; APPLE_AGX_NARROW_TEX=0, exactly "0", is
+the kill switch, exactly "1" = every stage) gives a masked texture or image result only the registers it
 writes. The pinned compiler reserves 4 channels for every such result, although
 the hardware writes the selected channels contiguously and leaves the others
 alone (exact output on two kernels, EXP3238, and on a third, EXP3239). Sparse
-and gather results keep their full width. Default off.
+and gather results keep their full width.
 
-C-DEMAND: APPLE_AGX_RA_DEMAND=1 (exactly "1": every stage; exactly "cs": compute
-only) bounds the allocator by the register demand itself, not by the largest
+C-DEMAND (on for compute since EXP3244; APPLE_AGX_RA_DEMAND=0, exactly "0", is
+the kill switch, exactly "1" = every stage) bounds the allocator by the register demand itself, not by the largest
 count of the same thread occupancy. Below 104 half registers every step of 8
 costs time although the thread count stays the same (EXP3229: 72 for 80 on
 7aa43c6c, -0.134 ms). Helper programs and forced spilling keep the full file.
-Default off.
 
-C-TIGHT: APPLE_AGX_SCHED_TIGHT=1 (exactly "1", compute only) compiles the kept
+C-TIGHT (on since EXP3244, compute only; APPLE_AGX_SCHED_TIGHT=0, exactly "0", is
+the kill switch) compiles the kept
 full-distance schedule once more within the pinned register demand. Kept only
 if it needs fewer registers, has no more raw waits and passes
 agx_win32_latency_keeps against the wide variant (fc968f7a 72 for 80 at the same
 waits: -0.077 ms, EXP3237; c5af950a 32 for 48 with 9 waits for 4: slower,
-EXP3236). It needs C-DEMAND to see the difference. Default off.
+EXP3236). It needs C-DEMAND to see the difference.
 
 C-ROW (promoted after EXP3084 KIT-CROW: on for every compute function;
 APPLE_AGX_SCHED_ROW=0, exactly "0", is the production kill switch; no tag list)
@@ -1166,7 +1167,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {'''
-ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_ORDER=1): the raw
+ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_ORDER): the raw
  * wait count of the function compiled last (every wait instruction after
  * agx_insert_waits), and the kernel's keep receipt {considered, kept, raw
  * waits off, raw waits C-ORDER, threads off, threads C-ORDER, instrs off,
@@ -1174,7 +1175,7 @@ ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_O
  * Both are declared with the L1 receipt (agx_win32_l1_begin precedes this). */
 int agx_win32_order_end(uint32_t out[8]);
 
-/* Exactly "1" enables; <name>_TAGS (8-hex list, the L1 kernel tag) limits it
+/* On unless exactly "0"; <name>_TAGS (8-hex list, the L1 kernel tag) limits it
  * to the named kernels; a set but unparsable list or an untagged compile
  * selects nothing. Read once per process (per switch). */
 struct agx_win32_tagged_switch {
@@ -1189,7 +1190,7 @@ agx_win32_tagged_switch_selected(struct agx_win32_tagged_switch *sw)
 {
    if (sw->enabled < 0) {
       const char *env = getenv(sw->name);
-      sw->enabled = env && env[0] == '1' && !env[1];
+      sw->enabled = !(env && env[0] == '0' && !env[1]);
       const char *t = getenv(sw->tags_name);
       sw->count = 0;
       if (t && *t) {
@@ -1227,14 +1228,14 @@ agx_win32_sched_order_selected(void)
    return agx_win32_mix() == 2 || agx_win32_tagged_switch_selected(&sw);
 }
 
-/* C-TIGHT: exactly "1" enables. Read once. */
+/* C-TIGHT, on by default (EXP3244): APPLE_AGX_SCHED_TIGHT=0 (exactly "0", read once) is the kill switch. */
 static bool
 agx_win32_sched_tight_selected(void)
 {
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_SCHED_TIGHT");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }
@@ -1689,7 +1690,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
       }
    }
 
-   /* C-TIGHT (opt-in APPLE_AGX_SCHED_TIGHT=1, compute only): the kept full
+   /* C-TIGHT (default on, APPLE_AGX_SCHED_TIGHT=0 kills it, compute only): the kept full
     * distance within the pinned demand itself; fewer registers and no more raw
     * waits, else the wide variant stays */
    if (kept_variant && nir->info.stage == MESA_SHADER_COMPUTE && !(chosen_target & AGX_WIN32_LATENCY_TIGHT) &&
@@ -1717,7 +1718,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
       }
    }
 
-   /* C-ORDER (opt-in APPLE_AGX_SCHED_ORDER=1 + _TAGS, compute only): the
+   /* C-ORDER (default on, APPLE_AGX_SCHED_ORDER=0 kills it, + _TAGS, compute only): the
     * chosen variant again with the C-ORDER choice in the second pass (and
     * split memory chains); kept only when it changed the code, holds the
     * thread count, adds no spill, fill or scratch, at most 1/32 more
@@ -2771,7 +2772,8 @@ static void agx_win32_compile_l1(nir_shader *nir, struct agx_shader_key *key, st
 
 /* MIX (EXP3222), APPLE_AGX_SHARED_MIX: 1 = vectorized workgroup stores; 2 = the
  * same with store forwarding, C-ORDER and split memory chains, which gain
- * together (each of the last two alone loses on 7aa43c6c). Anything else = off.
+ * together (each of the last two alone loses on 7aa43c6c). 0 = off; unset = 1,
+ * the default since EXP3244.
  * Only for compute shaders with two or more workgroup stores. The guard compiles
  * the whole shader, because the vectorizer runs before the functions are
  * compiled: as is, then state 2 (if asked for), then 1; the first state that
@@ -2791,7 +2793,7 @@ agx_win32_mix_level(void)
    static int level = -1;
    if (level < 0) {
       const char *env = getenv("APPLE_AGX_SHARED_MIX");
-      level = env && (env[0] == '1' || env[0] == '2') && !env[1] ? env[0] - '0' : 0;
+      level = env && (env[0] == '0' || env[0] == '2') && !env[1] ? env[0] - '0' : 1;
    }
    return (unsigned)level;
 }
@@ -3944,10 +3946,10 @@ RA_DEMAND = '''   /* C-DEMAND (native-asahi-latency-schedule.py) */
 RA_DEMAND_HELPER = '''static bool
 agx_win32_ra_demand(const agx_context *ctx)
 {
-   static int mode = -1; /* 0 off, 1 every stage, 2 compute only */
+   static int mode = -1; /* 0 off, 1 every stage, 2 compute only (default) */
    if (mode < 0) {
       const char *env = getenv("APPLE_AGX_RA_DEMAND");
-      mode = !env ? 0 : !strcmp(env, "1") ? 1 : !strcmp(env, "cs") ? 2 : 0;
+      mode = !env ? 2 : !strcmp(env, "0") ? 0 : !strcmp(env, "1") ? 1 : 2;
    }
    return mode == 1 || (mode == 2 && ctx->stage == MESA_SHADER_COMPUTE);
 }
@@ -4409,10 +4411,10 @@ NARROW_HELPER = '''/* C-NARROW (native-asahi-latency-schedule.py): channels to a
 static unsigned
 agx_win32_tex_channels(agx_builder *b, nir_def *def)
 {
-   static int mode = -1; /* 0 off, 1 every stage, 2 compute only */
+   static int mode = -1; /* 0 off, 1 every stage, 2 compute only (default) */
    if (mode < 0) {
       const char *env = getenv("APPLE_AGX_NARROW_TEX");
-      mode = !env ? 0 : !strcmp(env, "1") ? 1 : !strcmp(env, "cs") ? 2 : 0;
+      mode = !env ? 2 : !strcmp(env, "0") ? 0 : !strcmp(env, "1") ? 1 : 2;
    }
    if (!mode || (mode == 2 && b->shader->stage != MESA_SHADER_COMPUTE))
       return 4;
