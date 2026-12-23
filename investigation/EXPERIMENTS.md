@@ -108942,3 +108942,6 @@ EXP3225 ACTUAL 2026-12-23T01:12Z: reference on STANDING 3088 is complete. All pr
 - ModelViewerC: alive at 20 s and 45 s, closed with code 0, last logged frame 720: GPU 53.569 ms, frame 53.569 ms. Picture checked by eye: walls, drapes and lights as expected. Reference pictures keep-ref3088b/mv-20.png and mv-45.png.
 - The two pictures of one run differ: 9879 of 1821369 pixels by more than 1 step (the time overlay is part of it), 374738 by at least 1. A later comparison with the package must be read against this, not against 0.
 - KEEP step: bash .local/keepref/keepcheck.sh <new tag> <evidence dir>, about 50 s once unpacked. Hashes in .local/keepref/PINS.
+
+EXP3211 NOTE 2026-12-23T01:20Z (closes an open point of the ACTUAL):
+- The 207 op=3 and 414 op=5 lines are the normal total of a healthy start. The standing boots EXP3209 and EXP3210 have the same counts in full.log (op=3 207, op=5 414). The extra op=5 lines are therefore not later work of a running driver that is special to the standalone boot.
