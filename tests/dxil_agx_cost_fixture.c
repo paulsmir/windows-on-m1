@@ -711,6 +711,183 @@ selftest_const_licm(void)
    return 0;
 }
 
+/* KNOWN-SELECT (tests/test_known_select.py): the pass alone on ten small
+ * shaders. Prints "KNOWNSEL <case> <name> removed|kept" per case. */
+__attribute__((weak)) bool
+agx_win32_known_select(nir_shader *nir)
+{
+   return false;
+}
+
+static unsigned
+count_selects(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            n += instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_bcsel;
+      }
+   }
+   return n;
+}
+
+static int
+selftest_known_select(void)
+{
+   static const char *const names[] = {"same", "same-inverted", "store-between", "barrier-between", "other-address",
+                                       "other-way-round", "other-guard", "coherent", "other-value", "store-in-loop"};
+   enum { SAME, INVERTED, STORE, BARRIER, ADDRESS, REVERSED, GUARD, COHERENT, VALUE, LOOP, CASES };
+   for (unsigned c = 0; c < CASES; ++c) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "known-select");
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_imm_int64(&b, 0x100000), *out = nir_imm_int64(&b, 0x200000), *zero = nir_imm_int(&b, 0);
+      const enum gl_access_qualifier access = c == COHERENT ? ACCESS_COHERENT : 0;
+      nir_def *local = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x300000), .align_mul = 4);
+      nir_def *local2 = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0x300004), .align_mul = 4);
+      nir_def *guard = nir_ieq_imm(&b, nir_iand_imm(&b, x, 3), 2);
+      nir_def *guard2 = c == GUARD ? nir_ieq_imm(&b, nir_iand_imm(&b, x, 7), 2) : guard;
+      nir_loop *loop = c == LOOP ? nir_push_loop(&b) : NULL;
+
+      nir_push_if(&b, guard);
+      nir_def *first = nir_load_global(&b, 1, 32, nir_iadd(&b, base, nir_u2u64(&b, nir_amul_imm(&b, x, 4))),
+                                       .align_mul = 4, .access = access);
+      nir_pop_if(&b, NULL);
+      nir_def *flag = nir_if_phi(&b, first, zero);
+      nir_push_if(&b, nir_ieq_imm(&b, flag, 0));
+      nir_def *product = nir_fmul_imm(&b, local, 3.0);
+      nir_push_else(&b, NULL);
+      nir_def *copy = nir_mov(&b, c == VALUE ? local2 : local);
+      nir_pop_if(&b, NULL);
+      nir_def *matrix = nir_if_phi(&b, product, copy);
+
+      if (c == LOOP)
+         nir_push_loop(&b);
+      if (c == STORE)
+         nir_store_global(&b, x, base, .write_mask = 1, .align_mul = 4);
+      if (c == BARRIER)
+         nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL, nir_var_mem_global);
+      nir_push_if(&b, guard2);
+      nir_def *offset = nir_u2u64(&b, nir_amul_imm(&b, x, 4));
+      nir_def *again = nir_load_global(&b, 1, 32, nir_iadd(&b, c == ADDRESS ? out : base, offset),
+                                       .align_mul = 4, .access = access);
+      nir_def *pick = c == INVERTED   ? nir_bcsel(&b, nir_ieq_imm(&b, again, 0), matrix, local)
+                      : c == REVERSED ? nir_bcsel(&b, nir_ine_imm(&b, again, 0), matrix, local)
+                                      : nir_bcsel(&b, nir_ine_imm(&b, again, 0), local, matrix);
+      nir_pop_if(&b, NULL);
+      nir_def *result = nir_if_phi(&b, pick, matrix);
+      nir_store_global(&b, result, nir_iadd(&b, out, nir_u2u64(&b, nir_amul_imm(&b, x, 4))),
+                       .write_mask = 1, .align_mul = 4);
+      if (c == LOOP) {
+         nir_store_global(&b, x, base, .write_mask = 1, .align_mul = 4);
+         nir_break_if(&b, nir_ieq_imm(&b, nir_load_global(&b, 1, 32, base, .align_mul = 4), 9));
+         nir_pop_loop(&b, NULL);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      }
+      nir_validate_shader(b.shader, "known-select before");
+      const unsigned before = count_selects(b.shader);
+      agx_win32_known_select(b.shader);
+      nir_validate_shader(b.shader, "known-select after");
+      const unsigned after = count_selects(b.shader);
+      printf("KNOWNSEL %u %s %s\n", c, names[c], before == 1 && after == 0 ? "removed" : after == before ? "kept" : "?");
+      ralloc_free(b.shader);
+   }
+   return 0;
+}
+
+/* REPEAT-BARRIER (tests/test_repeat_barrier.py): the pass alone. Prints
+ * "REPEATBAR <case> <name> <barriers left of 2>". */
+__attribute__((weak)) bool
+agx_win32_repeat_barrier(nir_shader *nir)
+{
+   return false;
+}
+
+static int
+selftest_repeat_barrier(void)
+{
+   static const char *const names[] = {"arithmetic", "store", "load", "wider-modes", "memory-only", "other-block"};
+   enum { ARITHMETIC, STORE, LOAD, MODES, MEMORY_ONLY, BLOCK, CASES };
+   for (unsigned c = 0; c < CASES; ++c) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "repeat-barrier");
+      b.shader->info.shared_size = 64;
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_barrier(&b, SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL, nir_var_mem_shared);
+      nir_def *offset = nir_iand_imm(&b, nir_ishl_imm(&b, x, 2), 63);
+      if (c == STORE)
+         nir_store_shared(&b, x, offset, .align_mul = 4);
+      if (c == LOAD)
+         offset = nir_iand_imm(&b, nir_load_shared(&b, 1, 32, offset, .align_mul = 4), 60);
+      if (c == BLOCK) {
+         nir_push_if(&b, nir_ieq_imm(&b, x, 1));
+         nir_store_shared(&b, x, offset, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+      nir_barrier(&b, c == MEMORY_ONLY ? SCOPE_NONE : SCOPE_WORKGROUP, SCOPE_WORKGROUP, NIR_MEMORY_ACQ_REL,
+                  nir_var_mem_shared | (c == MODES ? nir_var_mem_global : 0));
+      nir_store_shared(&b, x, offset, .align_mul = 4);
+      agx_win32_repeat_barrier(b.shader);
+      nir_validate_shader(b.shader, "repeat-barrier");
+      unsigned left = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block)
+            left += instr->type == nir_instr_type_intrinsic &&
+                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier;
+      }
+      printf("REPEATBAR %u %s %u\n", c, names[c], left);
+      ralloc_free(b.shader);
+   }
+   return 0;
+}
+
+/* FLUSH-ONCE (tests/test_known_select.py): the pass alone. A chain of three
+ * fmax_agx, each followed by fadd -0.0. Prints "FLUSHONCE <case> <name>
+ * <flushes left of 3>". */
+__attribute__((weak)) bool
+agx_win32_flush_once(nir_shader *nir)
+{
+   return false;
+}
+
+static int
+selftest_flush_once(void)
+{
+   static const char *const names[] = {"stored", "ffma", "select", "compare", "middle-stored", "plain-max-stored"};
+   enum { STORED, FFMA, SELECT, COMPARE, MIDDLE, PLAIN, CASES };
+   for (unsigned c = 0; c < CASES; ++c) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "flush-once");
+      b.fp_math_ctrl = nir_fp_no_fast_math;
+      nir_def *in = nir_load_global(&b, 4, 32, nir_imm_int64(&b, 0x100000), .align_mul = 16);
+      nir_def *acc = nir_channel(&b, in, 0);
+      for (unsigned i = 1; i < 4; ++i) {
+         acc = nir_fadd(&b, nir_fmax_agx(&b, acc, nir_channel(&b, in, i)), nir_imm_float(&b, -0.0));
+         if (c == MIDDLE && i == 2)
+            nir_store_global(&b, acc, nir_imm_int64(&b, 0x200010), .write_mask = 1, .align_mul = 4);
+      }
+      nir_def *out = acc;
+      if (c == FFMA)
+         out = nir_ffma(&b, acc, nir_channel(&b, in, 0), nir_channel(&b, in, 1));
+      if (c == SELECT)
+         out = nir_bcsel(&b, nir_ieq_imm(&b, nir_channel(&b, in, 0), 0), acc, nir_channel(&b, in, 1));
+      if (c == COMPARE)
+         out = nir_b2i32(&b, nir_flt(&b, nir_channel(&b, in, 0), acc));
+      if (c == PLAIN)
+         out = nir_fmax_agx(&b, acc, nir_imm_float(&b, 1.0));
+      nir_store_global(&b, out, nir_imm_int64(&b, 0x200000), .write_mask = 1, .align_mul = 4);
+      agx_win32_flush_once(b.shader);
+      nir_validate_shader(b.shader, "flush-once");
+      unsigned left = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block)
+            left += instr->type == nir_instr_type_alu && nir_instr_as_alu(instr)->op == nir_op_fadd;
+      }
+      printf("FLUSHONCE %u %s %u\n", c, names[c], left);
+      ralloc_free(b.shader);
+   }
+   return 0;
+}
+
 /* T1: agx_win32_d3d_max_layer evaluated on packed descriptors.  The
  * helper's descriptor loads are replaced by the packed words and the NIR is
  * constant folded; the reference is libagx_txs's layer count (agx_unpack,
@@ -1716,6 +1893,12 @@ main(int argc, char **argv)
    glsl_type_singleton_init_or_ref();
    if (argc > 1 && !strcmp(argv[1], "--selftest-const-licm"))
       return selftest_const_licm();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-known-select"))
+      return selftest_known_select();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-repeat-barrier"))
+      return selftest_repeat_barrier();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-flush-once"))
+      return selftest_flush_once();
    if (argc > 1 && !strcmp(argv[1], "--selftest-index-masks"))
       return selftest_index_masks();
    if (argc > 1 && !strcmp(argv[1], "--selftest-max-layer"))

@@ -160,7 +160,8 @@ class Compiled(unittest.TestCase):
                                          # which imports this module)
                                          'APPLE_AGX_RA_DEMAND': '0', 'APPLE_AGX_NARROW_TEX': '0',
                                          'APPLE_AGX_SCHED_TIGHT': '0', 'APPLE_AGX_SHARED_MIX': '0',
-                                         'APPLE_AGX_SCHED_ORDER': '0'})
+                                         'APPLE_AGX_SCHED_ORDER': '0', 'APPLE_AGX_KNOWN_SELECT': '0',
+                                         'APPLE_AGX_REPEAT_BARRIER': '0', 'APPLE_AGX_FLUSH_ONCE': '0'})
         words.start()
         cls.addClassCleanup(words.stop)
         cls.tool = load(ROOT / 'tools/agx_shader_cost.py', 'agx_shader_cost')

@@ -3662,6 +3662,390 @@ REMAT_PASS = '''   NIR_PASS(_, nir, nir_opt_move, move_all);
    NIR_PASS(progress, nir, nir_lower_all_phis_to_scalar);'''
 
 
+# KNOWN-SELECT: a select whose outcome an earlier branch already settled.
+# GravityMark's culling kernels (97efffb3, b1db88bf) build the node matrix M as
+# `flag == 0 ? parent * local : local`, keep both M and local alive across ten
+# plane and occlusion tests, then read the same flag again and take
+# `flag != 0 ? local : M`. When the flag is set M already is local, so the
+# select is M in every case. Removing it frees 24 half registers across the
+# tests, one load with its wait and twelve selects. NIR has no pass for it: the
+# two loads do not dominate each other, so CSE cannot join them, and the select
+# needs the condition of the earlier if. The proof is on values only (no shader
+# is named); a memory write, barrier or call between the loads refuses it.
+# On by default; APPLE_AGX_KNOWN_SELECT=0 exactly disables it.
+KNOWN_SELECT = r'''/* KNOWN-SELECT (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_known_select_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_KNOWN_SELECT");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
+}
+
+/* Structurally the same pure value (address chains are not CSEd across
+ * blocks that do not dominate each other). */
+static bool
+agx_win32_same_value(nir_scalar a, nir_scalar b, unsigned depth)
+{
+   a = nir_scalar_chase_movs(a);
+   b = nir_scalar_chase_movs(b);
+   if (nir_scalar_equal(a, b))
+      return true;
+   if (a.def->bit_size != b.def->bit_size || !depth)
+      return false;
+   if (nir_scalar_is_const(a) && nir_scalar_is_const(b))
+      return nir_scalar_as_uint(a) == nir_scalar_as_uint(b);
+   if (!nir_scalar_is_alu(a) || !nir_scalar_is_alu(b) ||
+       nir_scalar_alu_op(a) != nir_scalar_alu_op(b))
+      return false;
+   const nir_op_info *info = &nir_op_infos[nir_scalar_alu_op(a)];
+   if (info->output_size)
+      return false;
+   for (unsigned i = 0; i < info->num_inputs; ++i) {
+      if (info->input_sizes[i] ||
+          !agx_win32_same_value(nir_scalar_chase_alu_src(a, i),
+                                nir_scalar_chase_alu_src(b, i), depth - 1))
+         return false;
+   }
+   return true;
+}
+
+/* cond is true exactly when *value is nonzero (*nonzero) or zero */
+static bool
+agx_win32_zero_test(nir_scalar cond, nir_scalar *value, bool *nonzero)
+{
+   cond = nir_scalar_chase_movs(cond);
+   bool invert = false;
+   while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
+      cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+      invert = !invert;
+   }
+   if (!nir_scalar_is_alu(cond))
+      return false;
+   const nir_op op = nir_scalar_alu_op(cond);
+   if (op != nir_op_ieq && op != nir_op_ine)
+      return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar zero = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, i));
+      if (nir_scalar_is_const(zero) && nir_scalar_as_uint(zero) == 0) {
+         *value = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1 - i));
+         *nonzero = (op == nir_op_ine) != invert;
+         return true;
+      }
+   }
+   return false;
+}
+
+static nir_phi_instr *
+agx_win32_if_phi(nir_scalar s, nir_if **nif)
+{
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type != nir_instr_type_phi)
+      return NULL;
+   nir_cf_node *prev = nir_cf_node_prev(&instr->block->cf_node);
+   if (!prev || prev->type != nir_cf_node_if)
+      return NULL;
+   *nif = nir_cf_node_as_if(prev);
+   return nir_instr_as_phi(instr);
+}
+
+static nir_scalar
+agx_win32_if_phi_src(nir_phi_instr *phi, nir_if *nif, unsigned comp, bool then_side)
+{
+   nir_block *pred = then_side ? nir_if_last_then_block(nif) : nir_if_last_else_block(nif);
+   nir_foreach_phi_src(src, phi) {
+      if (src->pred == pred)
+         return nir_scalar_chase_movs(nir_get_scalar(src->src.ssa, comp));
+   }
+   return (nir_scalar){0};
+}
+
+static nir_loop *
+agx_win32_parent_loop(nir_cf_node *node)
+{
+   for (node = node->parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(node);
+   }
+   return NULL;
+}
+
+static nir_intrinsic_instr *
+agx_win32_plain_load(nir_scalar s)
+{
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type != nir_instr_type_intrinsic)
+      return NULL;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != nir_intrinsic_load_global &&
+       intr->intrinsic != nir_intrinsic_load_global_constant)
+      return NULL;
+   return (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)) ? NULL : intr;
+}
+
+/* No instruction from block first to block last (source order) can change
+ * memory or order it. Both are in the same innermost loop and the first load's
+ * phi dominates the second load, so no other block runs between them. */
+static bool
+agx_win32_memory_quiet(nir_function_impl *impl, unsigned first, unsigned last)
+{
+   nir_foreach_block(block, impl) {
+      if (block->index < first || block->index > last)
+         continue;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call)
+            return false;
+         if (instr->type == nir_instr_type_intrinsic &&
+             !(nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].flags &
+               NIR_INTRINSIC_CAN_ELIMINATE))
+            return false;
+      }
+   }
+   return true;
+}
+
+/* At v's definition v equals merged = phi(if (C) load, else anything): v is
+ * the same load, read again on the side of a later if (C). */
+static bool
+agx_win32_reread(nir_function_impl *impl, nir_scalar v, nir_scalar merged)
+{
+   if (nir_scalar_equal(v, merged))
+      return true;
+   nir_if *first;
+   nir_phi_instr *phi = agx_win32_if_phi(merged, &first);
+   nir_intrinsic_instr *again = agx_win32_plain_load(v);
+   if (!phi || !again)
+      return false;
+   nir_block *block = again->instr.block;
+   if (agx_win32_parent_loop(&block->cf_node) != agx_win32_parent_loop(&first->cf_node))
+      return false;
+   for (nir_cf_node *node = &block->cf_node; node->parent; node = node->parent) {
+      if (node->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *guard = nir_cf_node_as_if(node->parent);
+      if (guard->condition.ssa != first->condition.ssa)
+         continue;
+      bool in_then = false;
+      foreach_list_typed(nir_cf_node, n, node, &guard->then_list)
+         in_then |= n == node;
+      nir_scalar once = agx_win32_if_phi_src(phi, first, merged.comp, in_then);
+      nir_intrinsic_instr *load = once.def ? agx_win32_plain_load(once) : NULL;
+      return load && load->intrinsic == again->intrinsic && once.comp == v.comp &&
+             load->def.num_components == again->def.num_components &&
+             load->def.bit_size == again->def.bit_size &&
+             agx_win32_same_value(nir_get_scalar(load->src[0].ssa, 0),
+                                  nir_get_scalar(again->src[0].ssa, 0), 12) &&
+             agx_win32_memory_quiet(impl, load->instr.block->index, block->index);
+   }
+   return false;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-known-select calls it. */
+bool agx_win32_known_select(nir_shader *nir);
+bool
+agx_win32_known_select(nir_shader *nir)
+{
+   bool progress = false;
+   if (!agx_win32_known_select_enabled())
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_metadata_require(impl, nir_metadata_block_index);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_bcsel || alu->def.num_components != 1)
+               continue;
+            nir_scalar sel = nir_get_scalar(&alu->def, 0), v, merged;
+            bool nonzero, taken;
+            if (!agx_win32_zero_test(nir_scalar_chase_alu_src(sel, 0), &v, &nonzero))
+               continue;
+            for (unsigned arm = 1; arm <= 2; ++arm) {
+               /* src[arm] is the phi, chosen when the condition is arm == 1 */
+               nir_scalar kept = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sel, arm));
+               nir_scalar other = nir_scalar_chase_movs(nir_scalar_chase_alu_src(sel, 3 - arm));
+               nir_if *nif;
+               nir_phi_instr *phi = agx_win32_if_phi(kept, &nif);
+               if (!phi || !agx_win32_zero_test(nir_get_scalar(nif->condition.ssa, 0), &merged, &taken) ||
+                   agx_win32_parent_loop(&nif->cf_node) != agx_win32_parent_loop(&block->cf_node) ||
+                   !agx_win32_reread(impl, v, merged))
+                  continue;
+               /* other is chosen when v is nonzero (other_nonzero) or zero;
+                * the earlier if then took this side */
+               const bool other_nonzero = nonzero == (arm == 2);
+               nir_scalar was = agx_win32_if_phi_src(phi, nif, kept.comp, taken == other_nonzero);
+               if (!was.def || !nir_scalar_equal(was, other))
+                  continue;
+               nir_builder b = nir_builder_at(nir_before_instr(instr));
+               nir_def_rewrite_uses(&alu->def, nir_mov_scalar(&b, kept));
+               nir_instr_remove(instr);
+               changed = true;
+               break;
+            }
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+'''
+
+
+# REPEAT-BARRIER: of two identical barriers of one block with only address
+# arithmetic between them the second orders nothing new. nir_opt_combine_barriers
+# joins them only when no instruction at all stands between; GravityMark's sort
+# kernel (ba44473b) has such a pair in its innermost loop. On by default;
+# APPLE_AGX_REPEAT_BARRIER=0 exactly disables it.
+REPEAT_BARRIER = r'''/* REPEAT-BARRIER (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_repeat_barrier_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_REPEAT_BARRIER");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-repeat-barrier calls it. */
+bool agx_win32_repeat_barrier(nir_shader *nir);
+bool
+agx_win32_repeat_barrier(nir_shader *nir)
+{
+   bool progress = false;
+   if (!agx_win32_repeat_barrier_enabled())
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_intrinsic_instr *prev = NULL;
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const ||
+                instr->type == nir_instr_type_undef)
+               continue;
+            nir_intrinsic_instr *intr =
+               instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : NULL;
+            if (!intr || intr->intrinsic != nir_intrinsic_barrier) {
+               prev = NULL;
+            } else if (prev &&
+                       nir_intrinsic_execution_scope(prev) == nir_intrinsic_execution_scope(intr) &&
+                       nir_intrinsic_memory_scope(prev) == nir_intrinsic_memory_scope(intr) &&
+                       nir_intrinsic_memory_semantics(prev) == nir_intrinsic_memory_semantics(intr) &&
+                       nir_intrinsic_memory_modes(prev) == nir_intrinsic_memory_modes(intr)) {
+               nir_instr_remove(instr);
+               changed = true;
+            } else {
+               prev = intr;
+            }
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+'''
+
+
+# FLUSH-ONCE: agx_nir_lower_fminmax follows every fmin/fmax that may return a
+# denormal with fadd(x, -0.0), because the compare-select behind them does not
+# flush. In a chain of min/max only the last flush can be seen, and none when
+# the value goes only into fadd, fmul or ffma, which flush their inputs (as for
+# any loaded value). GravityMark's depth reduction (c5af950a) has 16 such
+# instructions of 157, its lighting kernel 54. On by default;
+# APPLE_AGX_FLUSH_ONCE=0 exactly disables it.
+FLUSH_ONCE = r'''/* FLUSH-ONCE (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_flush_once_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_FLUSH_ONCE");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
+}
+
+/* No use of def can tell a denormal from the zero it flushes to. */
+static bool
+agx_win32_flush_unseen(nir_def *def, unsigned depth)
+{
+   if (!depth)
+      return false;
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src)->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *use = nir_instr_as_alu(nir_src_use_instr(src));
+      switch (use->op) {
+      case nir_op_fadd:
+      case nir_op_fmul:
+      case nir_op_ffma:
+         if (use->def.bit_size != 32)
+            return false;
+         break;
+      case nir_op_fmin_agx:
+      case nir_op_fmax_agx:
+      case nir_op_fneg:
+      case nir_op_fabs:
+      case nir_op_mov:
+         if (use->def.bit_size != 32 || !agx_win32_flush_unseen(&use->def, depth - 1))
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-flush-once calls it. */
+bool agx_win32_flush_once(nir_shader *nir);
+bool
+agx_win32_flush_once(nir_shader *nir)
+{
+   bool progress = false;
+   if (!agx_win32_flush_once_enabled())
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_fadd || alu->def.bit_size != 32 || alu->def.num_components != 1)
+               continue;
+            nir_scalar sum = nir_get_scalar(&alu->def, 0);
+            for (unsigned i = 0; i < 2; ++i) {
+               nir_scalar zero = nir_scalar_chase_alu_src(sum, i);
+               nir_scalar value = nir_scalar_chase_alu_src(sum, 1 - i);
+               if (!nir_scalar_is_const(zero) || nir_scalar_as_uint(zero) != 0x80000000u ||
+                   !nir_scalar_is_alu(value) || value.def->num_components != 1 ||
+                   (nir_scalar_alu_op(value) != nir_op_fmin_agx &&
+                    nir_scalar_alu_op(value) != nir_op_fmax_agx) ||
+                   !agx_win32_flush_unseen(&alu->def, 12))
+                  continue;
+               nir_def_replace(&alu->def, value.def);
+               changed = true;
+               break;
+            }
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+'''
+
+
 def project_compile(text):
     if 'agx_win32_compile_function' in text:
         raise RuntimeError('agx_compile.c already projected')
@@ -3672,8 +4056,26 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT +
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + REPEAT_BARRIER + FLUSH_ONCE +
                 'static void\nagx_optimize_nir(')
+    text = once(text, '''   /* This runs only once up front since other optimizations don't affect it */
+   NIR_PASS(_, nir, nir_opt_shrink_stores, true);
+''', '''   /* KNOWN-SELECT (native-asahi-latency-schedule.py) */
+   NIR_PASS(_, nir, agx_win32_known_select);
+   /* REPEAT-BARRIER (native-asahi-latency-schedule.py) */
+   NIR_PASS(_, nir, agx_win32_repeat_barrier);
+
+   /* This runs only once up front since other optimizations don't affect it */
+   NIR_PASS(_, nir, nir_opt_shrink_stores, true);
+''')
+    text = once(text, '''   /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
+    * isub but before shifts are lowered.
+''', '''   /* FLUSH-ONCE (native-asahi-latency-schedule.py) */
+   NIR_PASS(_, nir, agx_win32_flush_once);
+
+   /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
+    * isub but before shifts are lowered.
+''')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
                 LAYER_HELPERS + LAYER_SCAN + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
