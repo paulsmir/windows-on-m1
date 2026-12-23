@@ -415,13 +415,14 @@ static bool t5b_srv_static_first() {
   static const bool on = t5b_switch("APPLE_AGX_D3D12_SRV_STATIC_FIRST");
   return on;
 }
-/* SRV-1 (investigation/analysis/D3D12-SRV1-buffer-srv-loads.md): with
- * APPLE_AGX_D3D12_SRV_SSBO=1 raw/structured SRV slots below
- * DXBC_NIR_MAX_SRV_SSBOS are read as read-only shader buffers
- * (DXBC_BINDING_SRV_SSBO). bind_stage binds those buffers whatever the
+/* SRV-1 (investigation/analysis/D3D12-SRV1-buffer-srv-loads.md): raw/
+ * structured SRV slots below DXBC_NIR_MAX_SRV_SSBOS are read as read-only
+ * shader buffers (DXBC_BINDING_SRV_SSBO); APPLE_AGX_D3D12_SRV_SSBO=0 goes
+ * back to texel fetches. bind_stage binds those buffers whatever the
  * switch, so a pipeline compiled either way reads its views. */
 static bool srv1_ssbo() {
-  static const bool on = t5b_switch("APPLE_AGX_D3D12_SRV_SSBO");
+  char value[2] = {};
+  static const bool on = GetEnvironmentVariableA("APPLE_AGX_D3D12_SRV_SSBO", value, sizeof(value)) != 1 || value[0] != '0';
   return on;
 }
 /* projected agx_state.c (native-asahi-batch-lifecycle.py
