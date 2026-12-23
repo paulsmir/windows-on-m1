@@ -26,6 +26,8 @@
 #include "agx_d3d12_probe_cs_ranges.h"
 #include "agx_d3d12_probe_cs_c47b.h"
 #include "agx_d3d12_probe_cs_cb_dxil.h"
+#include "agx_d3d12_probe_cs_srv1.h"
+#include "agx_d3d12_probe_cs_srv1_dxil.h"
 #include "agx_d3d12_probe_cs_wave_dxil.h"
 #include "agx_d3d12_probe_cs_c49.h"
 #include "agx_d3d12_probe_cs_membw.h"
@@ -7304,6 +7306,163 @@ static void dump_debug_messages(ID3D12Device *device, const char *name) {
     ID3D12InfoQueue_Release(q);
 }
 static DWORD WINAPI q3_watchdog(LPVOID unused);
+/* SRV1: raw and structured buffer SRVs read inside, across and past the end of their views, and through null views.
+ * The same reads must give the same words with APPLE_AGX_D3D12_SRV_SSBO on and off, from DXBC and from DXIL.
+ * Expected values follow the Direct3D rules: every 32-bit component past the end of a raw view is 0, a structure index past
+ * the end gives 0, a null view gives 0. Three verdicts, so a failure names its rule:
+ *   SRV1A reads, SRV1B offsets near 4 GiB and indices whose byte address passes it, SRV1C GetDimensions.
+ * A structure index whose byte address passes 4 GiB may give 0 or the word at the address modulo 2^32, never one outside
+ * the view: Microsoft's software device (WARP) returns the latter. */
+#define SRV1_WORD(i) (0xA0000000u | (i))
+static int srv1_buffer_views(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    enum { RAW_FIRST = 36, RAW_COUNT = 37, S12_FIRST = 5, S12_COUNT = 9, S20_FIRST = 7, S20_COUNT = 6 };
+    /* raw_base, raw_step, base12, base20, slot. The second dispatch: 12 * 0x15555556 = 2^32 + 8, 20 * 0x0ccccccd = 2^32 + 4 */
+    static const UINT constants[2][5] = {{0, 4, 0, 0, 0}, {0xfffffff0u, 0, 0x15555556u, 0x0ccccccdu, 1}};
+    static const char *const names[2] = {"dxbc", "dxil"};
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0};
+    D3D12_ROOT_PARAMETER params[3] = {{D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE}, {D3D12_ROOT_PARAMETER_TYPE_UAV},
+                                      {D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS}};
+    D3D12_ROOT_SIGNATURE_DESC root_desc = {3, params};
+    ID3D12DescriptorHeap *heap = NULL;
+    ID3D12RootSignature *root = NULL;
+    ID3D10Blob *blob = NULL, *errors = NULL;
+    ID3D12Resource *data = committed_buffer(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    UINT *words = NULL, bad[3] = {0, 0, 0}, ran = 0;
+    char knob[8] = "unset";
+    HRESULT hr = data ? S_OK : E_FAIL;
+    params[0].DescriptorTable.NumDescriptorRanges = 1;
+    params[0].DescriptorTable.pDescriptorRanges = &range;
+    params[2].Constants.Num32BitValues = 5;
+    GetEnvironmentVariableA("APPLE_AGX_D3D12_SRV_SSBO", knob, sizeof(knob));
+    printf("SRV1 APPLE_AGX_D3D12_SRV_SSBO=%s\n", knob);
+    if (SUCCEEDED(hr)) hr = ID3D12Resource_Map(data, 0, NULL, (void **)&words);
+    if (SUCCEEDED(hr)) {
+        for (UINT i = 0; i < 16384; ++i) words[i] = SRV1_WORD(i);
+        ID3D12Resource_Unmap(data, 0, NULL);
+        hr = ID3D12Device_CreateDescriptorHeap(device, &heap_desc, &IID_ID3D12DescriptorHeap, (void **)&heap);
+    }
+    if (SUCCEEDED(hr)) {
+        static const struct { UINT first, count, stride, null_view; } views[5] = {
+            {RAW_FIRST, RAW_COUNT, 0, 0}, {S12_FIRST, S12_COUNT, 12, 0}, {S20_FIRST, S20_COUNT, 20, 0}, {0, 64, 0, 1}, {0, 64, 20, 1}};
+        const UINT inc = ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap, &cpu);
+        for (UINT i = 0; i < 5; ++i) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC view = {views[i].stride ? DXGI_FORMAT_UNKNOWN : DXGI_FORMAT_R32_TYPELESS,
+                                                    D3D12_SRV_DIMENSION_BUFFER, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+            D3D12_CPU_DESCRIPTOR_HANDLE at = {cpu.ptr + i * inc};
+            view.Buffer.FirstElement = views[i].first;
+            view.Buffer.NumElements = views[i].count;
+            view.Buffer.StructureByteStride = views[i].stride;
+            view.Buffer.Flags = views[i].stride ? D3D12_BUFFER_SRV_FLAG_NONE : D3D12_BUFFER_SRV_FLAG_RAW;
+            ID3D12Device_CreateShaderResourceView(device, views[i].null_view ? NULL : data, &view, at);
+        }
+        hr = D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    }
+    if (SUCCEEDED(hr))
+        hr = ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+                                              &IID_ID3D12RootSignature, (void **)&root);
+    for (UINT k = 0; SUCCEEDED(hr) && k < 2; ++k) {
+        ID3D12Resource *uav = uav_buffer(device);
+        ID3D12Resource *readback = committed_buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc = {0};
+        ID3D12PipelineState *pso = NULL;
+        ID3D12CommandAllocator *allocator = NULL;
+        ID3D12GraphicsCommandList *list = NULL;
+        const UINT *out = NULL;
+        UINT wrong[3] = {0, 0, 0}, wrapped = 0;
+        pso_desc.pRootSignature = root;
+        pso_desc.CS.pShaderBytecode = k ? (const void *)g_agx_d3d12_probe_cs_srv1_dxil : (const void *)g_agx_d3d12_probe_cs_srv1;
+        pso_desc.CS.BytecodeLength = k ? sizeof(g_agx_d3d12_probe_cs_srv1_dxil) : sizeof(g_agx_d3d12_probe_cs_srv1);
+        if (!uav || !readback) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = ID3D12Device_CreateComputePipelineState(device, &pso_desc, &IID_ID3D12PipelineState, (void **)&pso);
+        printf("SRV1 %s CreateComputePipelineState hr=0x%08lx\n", names[k], (unsigned long)hr);
+        if (SUCCEEDED(hr))
+            hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&allocator);
+        if (SUCCEEDED(hr))
+            hr = ID3D12Device_CreateCommandList(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, pso,
+                                                &IID_ID3D12GraphicsCommandList, (void **)&list);
+        if (SUCCEEDED(hr)) {
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+            ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap, &gpu);
+            ID3D12GraphicsCommandList_SetDescriptorHeaps(list, 1, &heap);
+            ID3D12GraphicsCommandList_SetComputeRootSignature(list, root);
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(list, 0, gpu);
+            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 1, ID3D12Resource_GetGPUVirtualAddress(uav));
+            for (UINT d = 0; d < 2; ++d) { /* the two write different ranges: no barrier between them */
+                ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(list, 2, 5, constants[d], 0);
+                ID3D12GraphicsCommandList_Dispatch(list, 1, 1, 1);
+            }
+            transition(list, uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0, uav, 0, 65536);
+            hr = run_list(queue, fence, list, base + 1 + k, names[k]);
+        }
+        if (SUCCEEDED(hr)) {
+            D3D12_RANGE all = {0, 65536};
+            hr = ID3D12Resource_Map(readback, 0, &all, (void **)&out);
+        }
+        for (UINT d = 0; SUCCEEDED(hr) && out && d < 2; ++d)
+            for (UINT i = 0; i < 64; ++i) {
+                const UINT *got = out + (d * 64 + i) * 32;
+                UINT want[32] = {0}, wrap[32] = {0};
+                if (!d) {
+                    for (UINT c = 0; c < 4; ++c)
+                        want[c] = i + c < RAW_COUNT ? SRV1_WORD(RAW_FIRST + i + c) : 0;
+                    for (UINT c = 0; c < 3; ++c) {
+                        want[4 + c] = want[c];
+                        want[8 + c] = i < S12_COUNT ? SRV1_WORD((S12_FIRST + i) * 3 + c) : 0;
+                    }
+                    want[7] = want[0];
+                    for (UINT c = 0; c < 5; ++c)
+                        want[11 + c] = i < S20_COUNT ? SRV1_WORD((S20_FIRST + i) * 5 + c) : 0;
+                    want[25] = want[0];
+                    want[26] = want[1];
+                    want[27] = want[12 + (i & 3)];
+                }
+                else {
+                    for (UINT c = 0; c < 3; ++c)
+                        wrap[8 + c] = 2 + 3 * i + c < S12_COUNT * 3 ? SRV1_WORD(S12_FIRST * 3 + 2 + 3 * i + c) : 0;
+                    for (UINT c = 0; c < 5; ++c)
+                        wrap[11 + c] = 1 + 5 * i + c < S20_COUNT * 5 ? SRV1_WORD(S20_FIRST * 5 + 1 + 5 * i + c) : 0;
+                    wrap[27] = wrap[12 + (i & 3)];
+                }
+                want[28] = RAW_COUNT * 4;
+                want[29] = S12_COUNT;
+                for (UINT w = 0; w < 32; ++w) {
+                    const UINT rule = w >= 28 ? 2 : d;
+                    if (got[w] == want[w]) continue;
+                    if (wrap[w] && got[w] == wrap[w]) {
+                        ++wrapped;
+                        continue;
+                    }
+                    if (wrong[rule]++ < 4)
+                        printf("SRV1%c %s dispatch %u thread %u word %u got 0x%08x want 0x%08x\n", "ABC"[rule], names[k], d, i, w,
+                               got[w], want[w]);
+                }
+            }
+        if (SUCCEEDED(hr) && out) {
+            ++ran;
+            ID3D12Resource_Unmap(readback, 0, NULL);
+        }
+        printf("SRV1 %s wrong reads=%u 4gib=%u dimensions=%u wrapped=%u hr=0x%08lx\n", names[k], wrong[0], wrong[1], wrong[2], wrapped,
+               (unsigned long)hr);
+        for (UINT c = 0; c < 3; ++c) bad[c] += wrong[c];
+        if (list) ID3D12GraphicsCommandList_Release(list);
+        if (allocator) ID3D12CommandAllocator_Release(allocator);
+        if (pso) ID3D12PipelineState_Release(pso);
+        if (readback) ID3D12Resource_Release(readback);
+        if (uav) ID3D12Resource_Release(uav);
+    }
+    for (UINT c = 0; c < 3; ++c) printf("AGX_D3D12_SRV1%c: %s\n", "ABC"[c], ran == 2 && !bad[c] ? "PASS" : "FAIL");
+    if (root) ID3D12RootSignature_Release(root);
+    if (errors) ID3D10Blob_Release(errors);
+    if (blob) ID3D10Blob_Release(blob);
+    if (heap) ID3D12DescriptorHeap_Release(heap);
+    if (data) ID3D12Resource_Release(data);
+    return ran != 2 || bad[0] || bad[1] || bad[2];
+}
+
 static int run_isolated(IDXGIAdapter1 *adapter, const char *name, probe_step step) {
     ID3D12Device *device = NULL;
     ID3D12CommandQueue *queue = NULL;
@@ -10173,7 +10332,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"C41A", step_c41a}, {"C41B", step_c41b},
     {"C42A", step_c42a}, {"C42B", step_c42b}, {"C42C", step_c42c}, {"C42D", step_c42d}, {"C42E", step_c42e}, {"C42F", step_c42f},
     {"C42G", step_c42g}, {"C42H", step_c42h}, {"C42J", step_c42j}, {"C42K", step_c42k}, {"C42L", step_c42l},
-    {"C42M", step_c42m}, {"C42N", step_c42n}, {"C47B", c47_binding_tier2},
+    {"C42M", step_c42m}, {"C42N", step_c42n}, {"C47B", c47_binding_tier2}, {"SRV1", srv1_buffer_views},
     {"C44A", step_c44a}, {"C44B", step_c44b}, {"C48A", step_c48a}, {"C49A", c49_typed_uav_loads}, {"C50A", step_c50a}, {"C51A", step_c51a}, {"C52A", step_c52a}, {"C53A", step_c53a}, {"C57A", step_c57a}, {"C58A", step_c58a}, {"C59A", step_c59a}, {"C59B", step_c59b}, {"C60A", step_c60a}, {"C61A", step_c61a}, {"C61B", step_c61b}, {"C61C", step_c61c}, {"C61D", step_c61d}, {"C62A", step_c62a}};
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0); /* EXP1368: a crash lost every buffered line */
@@ -10295,6 +10454,7 @@ int main(int argc, char **argv) {
                 (void)run_isolated(adapter, "C42M", step_c42m);
                 (void)run_isolated(adapter, "C42N", step_c42n);
                 (void)run_isolated(adapter, "C47B", c47_binding_tier2);
+                (void)run_isolated(adapter, "SRV1", srv1_buffer_views);
                 (void)run_isolated(adapter, "C44A", step_c44a);
                 (void)run_isolated(adapter, "C44B", step_c44b);
                 (void)run_isolated(adapter, "C48A", step_c48a);
