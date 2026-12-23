@@ -75,6 +75,20 @@ the hardware writes the selected channels contiguously and leaves the others
 alone (exact output on two kernels, EXP3238, and on a third, EXP3239). Sparse
 and gather results keep their full width. Default off.
 
+C-DEMAND: APPLE_AGX_RA_DEMAND=1 (exactly "1": every stage; exactly "cs": compute
+only) bounds the allocator by the register demand itself, not by the largest
+count of the same thread occupancy. Below 104 half registers every step of 8
+costs time although the thread count stays the same (EXP3229: 72 for 80 on
+7aa43c6c, -0.134 ms). Helper programs and forced spilling keep the full file.
+Default off.
+
+C-TIGHT: APPLE_AGX_SCHED_TIGHT=1 (exactly "1", compute only) compiles the kept
+full-distance schedule once more within the pinned register demand. Kept only
+if it needs fewer registers, has no more raw waits and passes
+agx_win32_latency_keeps against the wide variant (fc968f7a 72 for 80 at the same
+waits: -0.077 ms, EXP3237; c5af950a 32 for 48 with 9 waits for 4: slower,
+EXP3236). It needs C-DEMAND to see the difference. Default off.
+
 C-ROW (promoted after EXP3084 KIT-CROW: on for every compute function;
 APPLE_AGX_SCHED_ROW=0, exactly "0", is the production kill switch; no tag list)
 adds a second-pass choice to the same extra compile (alone or with C-ORDER): on
@@ -1209,6 +1223,18 @@ agx_win32_sched_order_selected(void)
    return agx_win32_tagged_switch_selected(&sw);
 }
 
+/* C-TIGHT: exactly "1" enables. Read once. */
+static bool
+agx_win32_sched_tight_selected(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_SCHED_TIGHT");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
 /* C-ROW, promoted (EXP3084 KIT-CROW KEEP): on for every compute function, kept by
  * the runtime keep rule; APPLE_AGX_SCHED_ROW=0 (exactly "0", read once) is the
  * production kill switch. No tag list. */
@@ -1655,6 +1681,34 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
                break;
             code = kept;
             memcpy(code, (uint8_t *)binary->data + start, bytes);
+         }
+      }
+   }
+
+   /* C-TIGHT (opt-in APPLE_AGX_SCHED_TIGHT=1, compute only): the kept full
+    * distance within the pinned demand itself; fewer registers and no more raw
+    * waits, else the wide variant stays */
+   if (kept_variant && nir->info.stage == MESA_SHADER_COMPUTE && !(chosen_target & AGX_WIN32_LATENCY_TIGHT) &&
+       agx_win32_sched_tight_selected()) {
+      const unsigned target = chosen_target | AGX_WIN32_LATENCY_TIGHT;
+      binary->size = start;
+      *out = before;
+      unsigned blocks = 0;
+      const unsigned tight = agx_compile_function_nir(nir, impl, key, binary, out, target, &blocks);
+      const unsigned tight_bytes = binary->size - start;
+      if (blocks && out->stats.gprs < chosen.stats.gprs && agx_win32_fn_waits <= chosen_waits &&
+          agx_win32_latency_keeps(out, &chosen)) {
+         void *kept = realloc(code, tight_bytes ? tight_bytes : 1);
+         if (kept) {
+            code = kept;
+            bytes = tight_bytes;
+            memcpy(code, (uint8_t *)binary->data + start, bytes);
+            chosen_target = target;
+            chosen = *out;
+            chosen_waits = agx_win32_fn_waits;
+            chosen_loop = agx_win32_fn_loop_instrs;
+            chosen_row_candidates = row_probe ? agx_win32_fn_row_candidates : ~0u;
+            offset = tight;
          }
       }
    }
@@ -3790,6 +3844,28 @@ RA_WAR_KILL = '''      /* C-WAR: quarantine the last-read register sources of an
 
 
 
+# C-DEMAND (module docstring)
+RA_DEMAND_ANCHOR = '''   /* Or, we can bound tightly for debugging */
+'''
+RA_DEMAND = '''   /* C-DEMAND (native-asahi-latency-schedule.py) */
+   if (agx_win32_ra_demand(ctx) && !ctx->key->is_helper && !force_spilling)
+      max_regs = ALIGN_POT(MAX2(demand, 12), reg_file_alignment);
+
+''' + RA_DEMAND_ANCHOR
+RA_DEMAND_HELPER = '''static bool
+agx_win32_ra_demand(const agx_context *ctx)
+{
+   static int mode = -1; /* 0 off, 1 every stage, 2 compute only */
+   if (mode < 0) {
+      const char *env = getenv("APPLE_AGX_RA_DEMAND");
+      mode = !env ? 0 : !strcmp(env, "1") ? 1 : !strcmp(env, "cs") ? 2 : 0;
+   }
+   return mode == 1 || (mode == 2 && ctx->stage == MESA_SHADER_COMPUTE);
+}
+
+'''
+
+
 def project_ra(text):
     if 'RC122' in text:
         raise RuntimeError('agx_register_allocate.c already projected')
@@ -3801,6 +3877,8 @@ def project_ra(text):
     text = once(text, RA_WAR_FIELD_ANCHOR, RA_WAR_FIELD)
     text = once(text, RA_WAR_FIND_ANCHOR, RA_WAR_FIND)
     text = once(text, RA_WAR_HELPERS_ANCHOR, RA_WAR_HELPERS)
+    text = once(text, RA_DEMAND_ANCHOR, RA_DEMAND)
+    text = once(text, 'static void\nkill_source(', RA_DEMAND_HELPER + 'static void\nkill_source(')
     text = once(text, RA_WAR_LOOP_ANCHOR, RA_WAR_LOOP)
     text = once(text, RA_WAR_KILL_ANCHOR, RA_WAR_KILL)
     return text
