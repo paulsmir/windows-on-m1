@@ -11,6 +11,7 @@ threadgroup stores, next load, four times; Apple's m183 issues them together). T
   a raw wait or gains reorderable rounds (the keep rule: a variant that breaks one of these must not be kept);
 - any value other than exactly "1" changes a compile, or APPLE_AGX_SCHED_ORDER_TAGS does not limit the switch to the
   named kernels (an untagged compile and an unparsable list must give the off binary);
+- a kernel whose C-ORDER variant is refused loses its default C-ROW result (the two share one extra compile);
 - the ORDERKEEP receipt of a tagged compile does not describe the kept result (kept 1, raw waits not above off).
 """
 from pathlib import Path
@@ -106,8 +107,8 @@ class SchedOrder(unittest.TestCase):
         cls.rv = json.load(open(ROOT_VIEWS))['root_views']
         cls.cache = {}
 
-    def compile(self, h, setting=None, tag=None, tags=None, mc1=None, mc1_tags=None):
-        key = (h, setting, tag, tags, mc1, mc1_tags)
+    def compile(self, h, setting=None, tag=None, tags=None, mc1=None, mc1_tags=None, row='0'):
+        key = (h, setting, tag, tags, mc1, mc1_tags, row)
         if key in self.cache:
             return self.cache[key]
         rv = self.rv.get(f'{h}-s5-r0.bin')
@@ -117,7 +118,8 @@ class SchedOrder(unittest.TestCase):
             args.append(f'--tag={tag}')
         run = subprocess.run([str(self.binary), *args],
                              env=clean_env(APPLE_AGX_SCHED_ORDER=setting, APPLE_AGX_SCHED_ORDER_TAGS=tags,
-                                           APPLE_AGX_SPLIT_MEM_CHAINS=mc1, APPLE_AGX_SPLIT_MEM_CHAINS_TAGS=mc1_tags),
+                                           APPLE_AGX_SPLIT_MEM_CHAINS=mc1, APPLE_AGX_SPLIT_MEM_CHAINS_TAGS=mc1_tags,
+                                           APPLE_AGX_SCHED_ROW=row),
                              capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stderr[-3000:])
         out = run.stdout
@@ -161,6 +163,24 @@ class SchedOrder(unittest.TestCase):
                     self.assertLessEqual(b[k], a[k], (h, k))
                 self.assertLessEqual(b['rounds'][1], a['rounds'][1], (h, 'raw waits'))
                 self.assertLessEqual(b['rounds'][3], a['rounds'][3], (h, 'reorderable rounds'))
+
+    def test_refused_order_keeps_the_row_result(self):
+        """C-ORDER and C-ROW (on by default, row=None) share one extra compile. A kernel that gets C-ROW by default and whose
+        C-ORDER variant the keep rule refuses must get exactly its default compile, not the plain one; that loss is
+        invisible in waits, registers and instruction counts (C-ROW changes only the order of issue)."""
+        fell_back = 0
+        for mc1 in (None, '1'):
+            for c in sorted(CAPS.glob('*-s5-r0.bin')):
+                h = c.name[:16]
+                if c.name not in self.rv:
+                    continue
+                with self.subTest(capture=h, mc1=mc1):
+                    plain, default = (self.compile(h, mc1=mc1, row=row)['fnv'] for row in ('0', None))
+                    on = self.compile(h, '1', mc1=mc1, row=None)['fnv']
+                    if default != plain:
+                        self.assertNotEqual(on, plain, 'the refused C-ORDER cost the kernel its C-ROW result')
+                        fell_back += on == default
+        self.assertGreater(fell_back, 0, 'no refused C-ORDER variant: the fallback is not exercised')
 
     def test_tags_limit_the_switch_and_fail_closed(self):
         tr, k49 = self.TRAVERSAL, self.K49
