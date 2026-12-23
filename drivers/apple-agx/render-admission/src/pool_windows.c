@@ -291,6 +291,15 @@ typedef struct _ADMISSION_POOL_PARALLEL {
 /* An application thread's priority, only inside the allocation call. */
 #define ADMISSION_POOL_AHEAD_PRIORITY 8
 #define ADMISSION_POOL_AHEAD_RECEIPT_VERSION 1ULL
+/* Refill (REG_DWORD Wom1PoolStockRefill: 1 on, absent or 0 off). A stock was
+ * renewed only by a burst of an eighth of what is held. EXP3253: 104 slabs
+ * used shortly before an application's first large frames were no such burst
+ * (about 145 needed), so by this rule the frames found about 280 slabs, not
+ * 384; the second one waited 0.20-0.25 s. With the switch on, REFILL_SLABS
+ * used since the last stock began renew it too, by the same rules. A stock
+ * that ended early is not retried without new use. */
+#define ADMISSION_POOL_AHEAD_REFILL_SLABS 32ULL
+#define ADMISSION_POOL_AHEAD_REFILL_VERSION 1ULL
 /* Why a stock (or a burst before its stock) ended. */
 enum {
   AdmissionPoolAheadFull,     /* target reached; the slabs stay */
@@ -308,6 +317,8 @@ typedef struct _ADMISSION_POOL_AHEAD {
   volatile LONG Cap;
   /* Set: the helpers run AdmissionPoolAheadStep every tick. */
   volatile LONG Armed;
+  /* 1: renew a used stock. Written like Cap. */
+  volatile LONG Refill;
   /* All below under the pool lock. */
   ADMISSION_POOL_SLAB *List;
   ULONGLONG Count;
@@ -322,6 +333,11 @@ typedef struct _ADMISSION_POOL_AHEAD {
   /* Receipt. Made = Used + Unused + Count. */
   ULONGLONG Stocks, Made, Used, Unused, Pauses, CountMax, CallUs;
   ULONGLONG Overlaps, OverlapUsMax, Ends[AdmissionPoolAheadReasons];
+  /* Refill: Used when the last stock began; this stock is a refill. */
+  ULONGLONG UsedAtStart;
+  BOOLEAN Refilling;
+  /* Receipt. Missed: slabs a user took from Windows while Cap was set. */
+  ULONGLONG Refills, RefillMade, RefillCut, Missed;
 } ADMISSION_POOL_AHEAD;
 
 /* M2-f3 demand runtime. One FAST_MUTEX guards the granule state, the MDL
@@ -679,6 +695,13 @@ static BOOLEAN AdmissionPoolAheadBurst(ULONGLONG HeldSlabs, ULONGLONG BaseSlabs)
              ? TRUE : FALSE;
 }
 
+/* Under the pool lock: enough of the stock was used to renew it. */
+static BOOLEAN AdmissionPoolAheadRefillDue(ADMISSION_POOL_AHEAD *Ahead) {
+  return InterlockedCompareExchange(&Ahead->Refill, 0, 0) != 0 &&
+                 Ahead->Used - Ahead->UsedAtStart >= ADMISSION_POOL_AHEAD_REFILL_SLABS
+             ? TRUE : FALSE;
+}
+
 /* Under the pool lock, for each new slab of a user: notes the demand, wakes
  * the helpers for a burst, and hands out a stocked slab if there is one. */
 static ADMISSION_POOL_SLAB *AdmissionPoolAheadTake(ADMISSION_POOL_RUNTIME *Pool,
@@ -701,6 +724,8 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAheadTake(ADMISSION_POOL_RUNTIME *Pool,
     --ahead->Count;
     ++ahead->Used;
     ahead->LastMs = AdmissionPoolNowMs();
+  } else if (InterlockedCompareExchange(&ahead->Cap, 0, 0) > 0 && limit > 0) {
+    ++ahead->Missed;
   }
   return slab;
 }
@@ -1262,6 +1287,8 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAheadDetachLocked(
   ahead->List = NULL;
   ahead->Unused += ahead->Count;
   ahead->Count = 0ULL;
+  if (ahead->Filling && ahead->Refilling) ++ahead->RefillCut;
+  ahead->UsedAtStart = ahead->Used;
   ahead->Filling = ahead->Paused = ahead->DropAsked = FALSE;
   ahead->BaseSlabs = Pool->Slabs.Stats.Slabs;
   InterlockedExchange(&ahead->Armed, 0);
@@ -1314,7 +1341,8 @@ static ULONG AdmissionPoolAheadStep(ADMISSION_POOL_RUNTIME *Pool) {
   }
   ahead->DropAsked = FALSE;
   if (held < ahead->BaseSlabs) ahead->BaseSlabs = held;
-  if (!ahead->Filling && !AdmissionPoolAheadBurst(held, ahead->BaseSlabs)) {
+  if (!ahead->Filling && !AdmissionPoolAheadBurst(held, ahead->BaseSlabs) &&
+      !AdmissionPoolAheadRefillDue(ahead)) {
     /* Nothing to make; without a stock to watch the helpers sleep. */
     if (ahead->Count == 0ULL) InterlockedExchange(&ahead->Armed, 0);
     ExReleaseFastMutex(&Pool->Lock);
@@ -1335,6 +1363,9 @@ static ULONG AdmissionPoolAheadStep(ADMISSION_POOL_RUNTIME *Pool) {
     cap = (ULONGLONG)InterlockedCompareExchange(&ahead->Cap, 0, 0);
     if (held / 2ULL < cap) cap = held / 2ULL;
     ahead->Filling = TRUE;
+    ahead->Refilling = AdmissionPoolAheadBurst(held, ahead->BaseSlabs) ? FALSE : TRUE;
+    if (ahead->Refilling) ++ahead->Refills;
+    ahead->UsedAtStart = ahead->Used;
     ahead->Want = cap > ahead->Count ? cap - ahead->Count : 0ULL;
     ahead->Done = 0ULL;
     ahead->HeldAtStart = held;
@@ -1377,6 +1408,7 @@ static ULONG AdmissionPoolAheadStep(ADMISSION_POOL_RUNTIME *Pool) {
   if (slab == NULL) {
     if (ahead->Filling) {
       ahead->Filling = FALSE;
+      if (ahead->Refilling) ++ahead->RefillCut;
       ++ahead->Ends[AdmissionPoolAheadFailed];
     }
   } else {
@@ -1385,6 +1417,7 @@ static ULONG AdmissionPoolAheadStep(ADMISSION_POOL_RUNTIME *Pool) {
         InterlockedCompareExchange(&Pool->Stopping, 0, 0) == 0 &&
         AdmissionPoolAheadBlocked(Pool) == AdmissionPoolAheadReasons) {
       ++ahead->Done;
+      if (ahead->Refilling) ++ahead->RefillMade;
       slab->Next = ahead->List;
       ahead->List = slab;
       slab = NULL;
@@ -1442,6 +1475,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolTvbStockEnd(
  * the parallelism reached. A busy pool lock skips this one export. */
 static ULONG AdmissionPoolParallelHelpers(ADMISSION_CONTEXT *Context);
 static ULONG AdmissionPoolAheadCap(ADMISSION_CONTEXT *Context);
+static ULONG AdmissionPoolAheadRefillOn(ADMISSION_CONTEXT *Context);
 static VOID AdmissionPoolAheadExport(ADMISSION_CONTEXT *Context, HANDLE Key);
 _Use_decl_annotations_ VOID AdmissionMemoryPoolParallelExport(
     ADMISSION_CONTEXT *Context, HANDLE Key) {
@@ -1484,15 +1518,24 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolParallelExport(
  * workers, it did not wait), 13-20 ends by reason: full, default share,
  * failed call, HighMemory clear, LowMemory set, switched off, hold expired,
  * pool halved. 4 = 5 + 6 + 7. A changed switch takes effect here; the
- * helpers return a stock switched off at their next tick. */
+ * helpers return a stock switched off at their next tick.
+ * Wom1PoolStockRefillReceipt, QWORDs: 0 version, 1 bytes, 2 switch now,
+ * 3 refills begun, 4 slabs they stocked, 5 refills cut (failed call, memory
+ * signal, switch), 6 slabs users took from Windows while the cap was set. */
 static VOID AdmissionPoolAheadExport(ADMISSION_CONTEXT *Context, HANDLE Key) {
   ADMISSION_POOL_RUNTIME *pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
   const ADMISSION_POOL_AHEAD *ahead = &pool->Ahead;
   UNICODE_STRING name;
   ULONGLONG words[13 + AdmissionPoolAheadReasons];
+  ULONGLONG refill[7];
   ULONG i, cap = AdmissionPoolAheadCap(Context);
+  ULONG on = AdmissionPoolAheadRefillOn(Context);
   if (!ExTryToAcquireFastMutex(&pool->Lock)) return;
   InterlockedExchange(&pool->Ahead.Cap, (LONG)cap);
+  /* Only use after the switch counts. */
+  if (on != 0u && InterlockedCompareExchange(&pool->Ahead.Refill, 0, 0) == 0)
+    pool->Ahead.UsedAtStart = ahead->Used;
+  InterlockedExchange(&pool->Ahead.Refill, (LONG)on);
   words[0] = ADMISSION_POOL_AHEAD_RECEIPT_VERSION;
   words[1] = sizeof(words);
   words[2] = cap;
@@ -1507,9 +1550,18 @@ static VOID AdmissionPoolAheadExport(ADMISSION_CONTEXT *Context, HANDLE Key) {
   words[11] = ahead->Overlaps;
   words[12] = ahead->OverlapUsMax;
   for (i = 0u; i < AdmissionPoolAheadReasons; ++i) words[13u + i] = ahead->Ends[i];
+  refill[0] = ADMISSION_POOL_AHEAD_REFILL_VERSION;
+  refill[1] = sizeof(refill);
+  refill[2] = on;
+  refill[3] = ahead->Refills;
+  refill[4] = ahead->RefillMade;
+  refill[5] = ahead->RefillCut;
+  refill[6] = ahead->Missed;
   ExReleaseFastMutex(&pool->Lock);
   RtlInitUnicodeString(&name, L"Wom1PoolStockAheadReceipt");
   (void)ZwSetValueKey(Key, &name, 0u, REG_BINARY, words, sizeof(words));
+  RtlInitUnicodeString(&name, L"Wom1PoolStockRefillReceipt");
+  (void)ZwSetValueKey(Key, &name, 0u, REG_BINARY, refill, sizeof(refill));
 }
 
 /* One reservation attempt (the whole pre-rc104 AdmissionMemoryPoolReserve).
@@ -2480,6 +2532,19 @@ static ULONG AdmissionPoolAheadCap(ADMISSION_CONTEXT *Context) {
   return cap < ADMISSION_POOL_AHEAD_MAX_SLABS ? cap : ADMISSION_POOL_AHEAD_MAX_SLABS;
 }
 
+/* REG_DWORD Wom1PoolStockRefill: 1 renews a used stock; else 0. */
+static ULONG AdmissionPoolAheadRefillOn(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  ULONG on = 0u;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return 0u;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockRefill", &on)) on = 0u;
+  ZwClose(key);
+  return on == 1u ? 1u : 0u;
+}
+
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
  * from (render_pool_demand.h; dxgmms2 RVA 0xaa3c8 reads the same values from
  * the same key, once, when it initializes). VidMm keeps what it read at boot,
@@ -2843,6 +2908,7 @@ static BOOLEAN AdmissionPoolDemandStart(ADMISSION_CONTEXT *Context,
     return FALSE;
   }
   InterlockedExchange(&pool->Ahead.Cap, (LONG)AdmissionPoolAheadCap(Context));
+  InterlockedExchange(&pool->Ahead.Refill, (LONG)AdmissionPoolAheadRefillOn(Context));
   /* Last: from here only AdmissionPoolDemandStop frees the runtime. */
   AdmissionPoolParallelStart(pool, AdmissionPoolParallelHelpers(Context));
   Context->PoolIpa = Window->SkipBytes;
