@@ -109477,3 +109477,16 @@ BENCH ADDENDUM (EXP3236):
 - Guest: the EXP3235-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3236.sh sha256 aa6524162b8ff555 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD af7370816.
+
+EXP3236 HARDWARE ACTUAL 2026-12-23T07:31Z: VALID. Registers cost time below 56 too: on c5af950a the same code with 32 instead of 56 registers is 0.0503 +- 0.0006 ms per frame faster. On 7aa43c6c load CSE alone loses, and the small gain of DFWDSPL is confirmed.
+- Chain 07:06:42Z start, 07:31:08Z end, package 30.0.3091.0, kit c6ecb530. Suite 119 PASS, 0 FAIL. GPU resets none. 7 of 7 files of 7aa43c6c PASS_SORTED, 6 of 6 of c5af950a PASS_EXACT, WRONG refused. No low-memory wait in any process.
+- c5af950a, 465 blocks, noise BASEb-BASE +0.0000 +- 0.0003, against BASE (56 registers): DEM (48) -0.0142 +- 0.0003 GAIN, TI8 (32) +0.0021 +- 0.0003 LOSS, TI (32) +0.0055 +- 0.0004 LOSS, TI8R56 (TI8 code, 56) +0.0523 +- 0.0005 LOSS, PAD +0.0234 +- 0.0003. DEM against A -0.0127 +- 0.0003.
+- TI8 against TI8R56, paired: -0.0503 +- 0.0006. The two files differ in the register byte only (offset 16).
+- READING c5af950a: the 24 registers are worth 0.0503 ms, but the order the bound scheduler makes costs 0.0523 ms at equal registers, so TI8 ends level with BASE. DEM saves 8 registers and is the best entry.
+- 7aa43c6c, base DEM, 467 blocks, noise DEMb-DEM -0.0016 +- 0.0015: CSE +0.0283 +- 0.0017 LOSS, CSESPL +0.0206 +- 0.0013 LOSS, SPL +0.0027 +- 0.0014 NOT RESOLVED, DFWDSPL -0.0054 +- 0.0014 GAIN (EXP3230 -0.0065 +- 0.0015, confirmed), PAD +0.7253 +- 0.0193. CSESPL against CSE -0.0073 +- 0.0012.
+- READING 7aa43c6c: load CSE is no default without a guard, by the registered rule.
+- CONTROLS against older runs: DEM against A -0.2424 +- 0.0065 (EXP3235 -0.2404, EXP3230 -0.2410), PAD against A +0.4829 +- 0.0130 (+0.4797, +0.4801). c5af950a has no older timing to compare with.
+- MEMORY: first process 3529 MB before the step, 4197 MB after it, started at 4191 MB; the later processes started at 4394 and 4563 MB without the step.
+- CONSEQUENCE for the scheduler rule of EXP3235 (bound order where it needs fewer registers): on c5af950a it would pick TI, which is 0.0055 ms slower than BASE. Fewer registers alone are not a sufficient guard.
+- LIMITS: paired time of one kernel's job each, not a frame rate.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
