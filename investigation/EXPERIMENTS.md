@@ -109791,3 +109791,10 @@ EXP3243 HARDWARE BEFORE 2026-12-23T11:17:13Z: D3D12 suites on package 3097 with 
 - Expected: three times 126 / 0 with the proof. FAILURE CRITERIA: any other count, no proof, a change of the health line (driver, state, event 4101, bugcheck count, boot time, dwm process).
   A failing suite is repeated alone with RA_DEMAND=cs NARROW_TEX=cs (are pixel shaders the cause?). After a health change nothing more is started.
 - Recovery: the standing route to 3088 (BASE-3088-bench). Evidence .local/experiments/EXP3243-suiteson/evidence.
+
+EXP3243 HARDWARE ACTUAL 2026-12-23T11:18:35Z: PASS. With RA_DEMAND=1, NARROW_TEX=1, SCHED_TIGHT=1, SHARED_MIX=1 and SCHED_ORDER=1 the D3D12 suite stays 126 / 0 on arm64, x64 and x86 (package 30.0.3097.0, same boot as EXP3242).
+- Runs: arm64 11:17:45Z, x64 11:18:09Z, x86 11:18:33Z, SUITESON_END PASS 11:18:35Z. No repeat with cs was needed. Health line unchanged: driver 30.0.3097.0, state OK, event 4101 0, bugcheck count 1 -> 1 (old record), same boot time and dwm process.
+- Proof that the set was active: 12 shader-stats rows per architecture are new against the switches-off suite of EXP3242, with the same set of shaders. By shader: 8 of 37 compute and 2 of 19 pixel shaders have other statistics.
+- Pixel shaders that changed: 513752cc 71 -> 43 half registers and 138 -> 136 instructions; 0a5b46d4 71 -> 43 and 146 -> 144. These are the first pixel shaders run with narrow texture results or register demand.
+- LIMITS: only two pixel shaders of this suite changed, so this is a correctness check of the forms they use, not of every texture form. The set was tested together; no switch is proven alone. A change of code with equal statistics is not visible in these rows.
+- Verdict: the hypothesis holds for this suite. Evidence .local/experiments/EXP3243-suiteson/evidence. Step 3 (FULL off / on / on+order) waits for the architect.
