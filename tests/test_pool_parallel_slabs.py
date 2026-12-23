@@ -62,8 +62,9 @@ HARNESS = r'''
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
-typedef void VOID, *PVOID, *HANDLE; typedef unsigned ULONG; typedef unsigned long long ULONGLONG;
+typedef void VOID, *PVOID, *HANDLE; typedef unsigned ULONG; typedef unsigned long long ULONGLONG; typedef long long LONGLONG;
 typedef int LONG, BOOLEAN; typedef int KIRQL; typedef struct { long long QuadPart; } LARGE_INTEGER;
 typedef pthread_mutex_t FAST_MUTEX, KSPIN_LOCK;
 typedef struct { pthread_mutex_t m; pthread_cond_t c; int n; } KSEMAPHORE, KEVENT;
@@ -101,6 +102,8 @@ typedef struct {
   ULONGLONG RefusalCounts[ADMISSION_POOL_REFUSAL_COUNT];
   ADMISSION_POOL_RESERVE_FAILURE LastReserveFailure, ReserveAttempt;
   ADMISSION_POOL_PARALLEL Parallel;
+  ADMISSION_POOL_AHEAD Ahead;
+  int Timer;
 } ADMISSION_POOL_RUNTIME;
 #define ADMISSION_POOL_PREFILL_MIN_BYTES 0x1000000ULL
 
@@ -122,10 +125,20 @@ static int KeReleaseSemaphore(KSEMAPHORE *s, int i, int n, int w) { (void)i; (vo
 static int KeReadStateEvent(PKEVENT e) { pthread_mutex_lock(&e->m); int n = e->n; pthread_mutex_unlock(&e->m); return n; }
 typedef struct { pthread_t t; int joined; } THREAD; static THREAD threads[8]; static int thread_count;
 static int KeWaitForSingleObject(void *o, int a, int b, int c, void *t) {
-  (void)a; (void)b; (void)c; (void)t;
+  (void)a; (void)b; (void)c;
   assert(!lock_held);
   for (int i = 0; i < 8; ++i) if (o == &threads[i]) { assert(!pthread_join(threads[i].t, 0)); threads[i].joined = 1; return 0; }
-  KEVENT *e = o; pthread_mutex_lock(&e->m); while (!e->n) pthread_cond_wait(&e->c, &e->m);
+  KEVENT *e = o; pthread_mutex_lock(&e->m);
+  while (!e->n) {
+    struct timespec until;
+    if (!t) { pthread_cond_wait(&e->c, &e->m); continue; }
+    if (((LARGE_INTEGER *)t)->QuadPart) { /* a tick: 1 ms here */
+      clock_gettime(CLOCK_REALTIME, &until); until.tv_nsec += 1000000;
+      if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; ++until.tv_sec; }
+      (void)pthread_cond_timedwait(&e->c, &e->m, &until);
+    }
+    if (!e->n) { pthread_mutex_unlock(&e->m); return 0x102; }
+  }
   if (e != &pool.Parallel.JobDone) --e->n;
   pthread_mutex_unlock(&e->m); return 0;
 }
@@ -135,7 +148,8 @@ static void KeEnterCriticalRegion(void) { ++in_region; }
 static void KeLeaveCriticalRegion(void) { assert(in_region); --in_region; }
 static LARGE_INTEGER KeQueryPerformanceCounter(void *p) { (void)p; LARGE_INTEGER x = {1}; return x; }
 static ULONGLONG AdmissionPoolElapsedUs(LARGE_INTEGER s) { (void)s; return 5; }
-static ULONGLONG AdmissionPoolNowMs(void) { return 1; }
+static ULONGLONG clock_ms = 1;
+static ULONGLONG AdmissionPoolNowMs(void) { return __atomic_load_n(&clock_ms, __ATOMIC_SEQ_CST); }
 #define KeGetCurrentThread() 0
 #define KeSetPriorityThread(t, p) (is_helper = 1)
 #define PsTerminateSystemThread(s) (__atomic_sub_fetch(&threads_live, 1, __ATOMIC_SEQ_CST), 0)
@@ -151,6 +165,9 @@ static int PsCreateSystemThread(HANDLE *h, int a, void *o, void *p, void *c, STA
 static int ObReferenceObjectByHandle(HANDLE h, int a, void *t, int m, PVOID *o, void *x) {
   (void)a; (void)t; (void)m; (void)x; if (ref_fail_at && thread_count == ref_fail_at) return -1; *o = h; return 0;
 }
+#define KeCancelTimer(t) ((void)(t))
+#define KeFlushQueuedDpcs() ((void)0)
+#define KeDelayExecutionThread(m, a, d) ((void)(d), usleep(1000))
 #define ObDereferenceObject(o) assert(((THREAD *)(o))->joined)
 #define ZwClose(h) ((void)(h), 0)
 /* The Windows page allocator. */
@@ -169,13 +186,14 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *cos
   return calloc(1, sizeof(ADMISSION_POOL_SLAB));
 }
 static VOID AdmissionPoolFreeSlab(void *o, ADMISSION_POOL_SLAB *s) { assert(o == &pool && lock_held); InterlockedDecrement(&live); free(s); }
+static ULONGLONG AdmissionPoolReturnSlab(ADMISSION_POOL_SLAB *s) { assert(!lock_held); InterlockedDecrement(&live); free(s); return 1; }
 static VOID AdmissionPoolAllocProbeLocked(ADMISSION_POOL_RUNTIME *p) { (void)p; abort(); }
 static BOOLEAN AdmissionPoolShouldReclaim(ADMISSION_POOL_RUNTIME *p) { (void)p; return 0; }
 static VOID AdmissionPoolReclaimLocked(ADMISSION_POOL_RUNTIME *p) { (void)p; }
 static ADMISSION_POOL_DEMAND *AdmissionMemoryPoolLock(ADMISSION_CONTEXT *c) { ExAcquireFastMutex(&pool.Lock); assert(c->PoolDemand == &pool); return &pool.Demand; }
 static VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *c) { (void)c; ExReleaseFastMutex(&pool.Lock); }
 @@FUNCS@@
-
+/*TESTS*/
 static void start(ULONG helpers) {
   memset(&pool, 0, sizeof(pool)); memset(threads, 0, sizeof(threads));
   calls = live = running = peak = fail_at = low_at = helper_calls = late = drops = thread_count = 0;
@@ -283,10 +301,24 @@ int main(void) {
 
 
 def types(source):
-    defines = re.findall(r'^#define ADMISSION_POOL_PARALLEL_.*$', source, re.M)
+    defines = re.findall(r'^#define ADMISSION_POOL_(?:PARALLEL|AHEAD)_.*$', source, re.M)
     begin = source.index('typedef struct _ADMISSION_POOL_SLAB_COST {')
-    end = source.index('} ADMISSION_POOL_PARALLEL;') + len('} ADMISSION_POOL_PARALLEL;')
+    end = source.index('} ADMISSION_POOL_AHEAD;') + len('} ADMISSION_POOL_AHEAD;')
     return '\n'.join(defines) + '\n' + source[begin:end]
+
+
+FUNCS = ('AdmissionPoolAddSlabCost', 'AdmissionPoolAheadBurst', 'AdmissionPoolAheadTake', 'AdmissionPoolNewSlab',
+         'AdmissionPoolMayGrow', 'AdmissionPoolAheadPressureLocked', 'AdmissionPoolStockAllowed',
+         'AdmissionPoolStockRun', 'AdmissionPoolStockHelp', 'AdmissionPoolStockLocked', 'AdmissionPoolReadyDrain',
+         'AdmissionPoolAheadBlocked', 'AdmissionPoolAheadDetachLocked', 'AdmissionPoolAheadFree',
+         'AdmissionPoolAheadStep', 'AdmissionMemoryPoolTvbStock', 'AdmissionMemoryPoolTvbStockEnd',
+         'AdmissionPoolReserveOnce', 'AdmissionPoolParallelThread', 'AdmissionPoolParallelJoin',
+         'AdmissionPoolParallelStart', 'AdmissionPoolAheadQuiesce', 'AdmissionPoolQuiesceRuntime')
+
+
+def fill(harness, source):
+    return harness.replace('@@TYPES@@', types(source)).replace(
+        '@@FUNCS@@', '\n\n'.join(function(source, n) for n in FUNCS))
 
 
 class ParallelSlabs(unittest.TestCase):
@@ -295,7 +327,7 @@ class ParallelSlabs(unittest.TestCase):
             src, exe = Path(tmp) / 't.c', Path(tmp) / 't'
             src.write_text(text)
             build = subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-g', '-Wall', '-Wextra',
-                                    '-Werror', *flags, '-I', str(RENDER / 'include'), str(src),
+                                    '-Werror', '-Wno-unused-function', *flags, '-I', str(RENDER / 'include'), str(src),
                                     str(RENDER / 'src/render_pool_slab.c'), '-o', str(exe)],
                                    capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
@@ -311,14 +343,7 @@ class ParallelSlabs(unittest.TestCase):
         self.build(MISSING, '-fsanitize=address,undefined')
 
     def harness(self):
-        source = POOL.read_text()
-        names = ('AdmissionPoolAddSlabCost', 'AdmissionPoolNewSlab', 'AdmissionPoolMayGrow',
-                 'AdmissionPoolStockAllowed', 'AdmissionPoolStockRun', 'AdmissionPoolStockHelp',
-                 'AdmissionPoolStockLocked', 'AdmissionPoolReadyDrain', 'AdmissionMemoryPoolTvbStock',
-                 'AdmissionMemoryPoolTvbStockEnd', 'AdmissionPoolReserveOnce', 'AdmissionPoolParallelThread',
-                 'AdmissionPoolParallelJoin', 'AdmissionPoolParallelStart')
-        return HARNESS.replace('@@TYPES@@', types(source)).replace(
-            '@@FUNCS@@', '\n\n'.join(function(source, n) for n in names))
+        return fill(HARNESS, POOL.read_text())
 
     def test_stock_and_reservation(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?

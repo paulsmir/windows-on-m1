@@ -120,6 +120,7 @@ static int strict_floor;
 /* Parallel stocking off here (tests/test_pool_parallel_slabs.py runs it). */
 #define AdmissionPoolStockLocked(p, missing) ((void)(p), (void)(missing), 0ULL)
 #define AdmissionPoolReadyDrain(p, keep) ((void)(p), (void)(keep))
+#define AdmissionPoolAheadPressureLocked(p) ((void)(p))
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
