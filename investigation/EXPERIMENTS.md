@@ -108900,3 +108900,19 @@ EXP3222 ACTUAL 2026-12-23T00:58Z: VALID, DATA_OK on all three kernels, no file r
 - Unexpected: ORD and FWD alone lose on 7aa43c6c, but the mix that contains them beats SSV alone. Effects do not add; not explained.
 - ESTIMATE, not a measurement: MIXN on both kernels is 0.0692 ms better than L12, about 0.4 % of a 17.25 ms frame. Whole-frame proof needs a package and a pair or KEEP run.
 - The kit also carried a new gate profile (k48) that this run did not use.
+
+EXP3223 HARDWARE BEFORE 2026-12-23T00:59:01Z:
+SRV width boot on STANDING 3088 (follow-up of EXP3221): how wide is the lost view offset of buffer views? Probe steps SRV1 and SRV2, without and with SRV-1. No GravityMark.
+- VARIABLE CHANGED: one environment word of the probe process, APPLE_AGX_D3D12_SRV_SSBO: run 1 absent, run 2 = 1. Same boot, same exe agx_d3d12_probe_suite126_arm64.exe (f3b304d5), arguments: only SRV1 SRV2.
+- HYPOTHESIS (labelled): every buffer view read through a texture or image descriptor loses the low 4 bits of its start address. WHY THIS HYPOTHESIS: (1) EXP3221: 63 wrong reads, byte 60 read at 48 and byte 140 at 128; (2) source: the descriptor address field holds address >> 4 and the
+  remainder is not put into buffer_offset_sw (line 1); (3) typed UAVs use an image descriptor with the same field.
+- Expected (line 1, before the run): switch off: SRV1A FAIL and SRV2A, B, C, D FAIL. Switch on: SRV1A, B, C PASS and SRV2A, B, C, D FAIL, because SRV-1 covers none of the SRV2 views.
+- SRV2A typed SRVs with 4, 8, 12 and 2 byte elements; SRV2B structured SRV at t17; SRV2C structured SRV from an unbounded table; SRV2D typed UAV stores and a load.
+- Any SRV2 step that passes with the switch off = that kind of view is not affected; the source reading is then wrong for it.
+- WHAT IS STILL UNKNOWN: hardware result of every SRV2 step; line 1 reports a pass on WARP for x64 and x86 only, the ARM64 build has never run.
+- Validity: the printed word is unset (run 1) or 1 (run 2) and seven verdict lines per run. The exit code is not used.
+- After the probe, read-only: a list of the old D3D12, D3D11 and D3D9 test programs still present on the guest (for the KEEP regression step).
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: unchanged driver 30.0.3088.0; ATOMIC CONTRACT: none.
+- The same boot binds the 3088 restaged by the EXP3222 rollback. Launch: ordered end of EXP3222, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3223 EXP3223-std.
+- Expected boot: CONTRACT_CHECKS PASS, APPL0002 OK 30.0.3088.0. Recovery: bench rules, standing pair; the guest stays up on 3088. Evidence .local/experiments/EXP3223-std/evidence/srv1/.
+- Launcher launch-kbd3223.sh sha256 a4b205c59691f7c9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 98987bd37.
