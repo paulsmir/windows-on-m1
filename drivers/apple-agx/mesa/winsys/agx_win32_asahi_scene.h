@@ -154,6 +154,13 @@ APPLE_AGX_U64 AgxWin32AsahiContextNewestFence(struct pipe_context *);
 /* OV2 cross-execution receipt: active render batches holding a draw or a
  * clear (the batch being submitted counts while the batch-kind hook runs) */
 unsigned AgxWin32AsahiContextOpenRenders(struct pipe_context *);
+/* R5 overlap (agx_d3d12_ta_proof.h): every CDM launch of the context so far;
+ * the driver launches in its open compute batches that are neither
+ * application dispatches nor query resolves (expansion batches left out);
+ * launches from now on are (1) / are not (0) the copies of a ResolveQueryData. */
+unsigned AgxWin32AsahiContextLaunches(struct pipe_context *);
+unsigned AgxWin32AsahiContextUnexplained(struct pipe_context *);
+void AgxWin32AsahiContextResolving(struct pipe_context *, int);
 /* rc101 receipt-only: {APPLE_AGX_D3D12_LEAN_CDM_BARRIER mode, last lean
  * word, barriers left lean, full barriers} since the last call, which resets
  * the counts. */

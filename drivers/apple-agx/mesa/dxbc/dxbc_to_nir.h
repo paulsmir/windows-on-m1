@@ -226,6 +226,13 @@ bool dxbc_nir_uav_dimensions(const struct nir_shader *nir,
 #define DXBC_NIR_MEMORY_WRITE 2u
 unsigned dxbc_nir_memory_access(const struct nir_shader *nir);
 
+/* R5 overlap (agx_d3d12_ta_proof.h): the UAV slots the translated shader stores
+ * nothing to, bit i for u-slot i (its hidden counter included), and in
+ * DXBC_NIR_NO_TABLE_STORE that it stores through no descriptor-heap view. A
+ * store the pass cannot attribute to one slot clears everything, as does a
+ * NULL shader: 0 always means "may write". Gather before native consumes NIR. */
+uint32_t dxbc_nir_uav_no_store(const struct nir_shader *nir);
+
 /* The thread-group size (dcl_thread_group) and groupshared bytes of a
  * translated compute shader: the block the frontend's Dispatch launches and
  * the static shared memory of its pipe_compute_state. */

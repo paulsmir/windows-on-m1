@@ -96,14 +96,15 @@ class Ov6cVsUavAccess(unittest.TestCase):
         self.assertIn('if (!graphics->Vs) graphics->VsMemoryAccess = DXBC_NIR_MEMORY_WRITE;', w)
         self.assertIn('unsigned VsMemoryAccess;', WINSYS_H.read_text())
         d = DDI.read_text()
-        self.assertIn('static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage, unsigned uav = 2u)', d)
+        self.assertIn('static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage, unsigned uav = 2u,\n                           unsigned no_store = 0u)', d)
         self.assertIn('const unsigned uav_write = uav >= 2u ? 1u : 0u;', d)
         self.assertIn('for (UINT u = 0; uav && u < kUavSlots; ++u)', d)
         self.assertIn('if (d.pso && d.pso->graphics.Vs && d.pso->graphics.VsMemoryAccess < 2u) vs_uav = d.pso->graphics.VsMemoryAccess;', d)
         self.assertIn('JobStageRanges(sink, d.vs_bind, vertex, vs_uav);', d)
         # the PS and compute stages keep the old (write) rule
         self.assertIn('JobStageRanges(sink, d.ps_bind, 0u);', d)
-        self.assertIn('JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u);', d)
+        self.assertIn('JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u, 2u, no_store);', d)
+        self.assertIn('const unsigned no_store = dispatch.pso ? dispatch.pso->compute.UavNoStore : 0u;', d)
         # the classification never reaches the owner draw (command stream)
         self.assertEqual(len(re.findall(r'VsMemoryAccess', d)), 2)
 

@@ -227,7 +227,8 @@ class Ov2NoHazardLead(unittest.TestCase):
         self.assertEqual(backend.count('runtime->Ov2Waive = TRUE;'), 1)
         batch = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c').read_text()
         self.assertEqual(batch.count('DRM_ASAHI_BARRIER_NONE : 0,0);'), 1)
-        self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch)) &&\n'
+        self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch) | agx_win32_expansion_kind(batch) |\n'
+                      '          (batch->windows_cdm_stream_unexplained ? AGX_WIN32_BATCH_KIND_UNEXPLAINED : 0u)) &&\n'
                       '      (AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature) ?', batch)
 
     def test_start_publishes_feature_after_reset(self):
@@ -611,7 +612,7 @@ int main(void) {
                       '                 AgxWin32Ov5Feature && AgxWin32RenderTaHook &&\n'
                       '                 AgxWin32RenderTaHook(agx_win32_fold_kind(batch) >> 8) ?\n'
                       '                           agx_cmd_header(false,0,DRM_ASAHI_BARRIER_NONE) :', batch)
-        self.assertIn('ta = AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude) == 0u ? 1u : 0u;', owner)
+        self.assertIn('ta = !owner_ta_strange() && AgxD3d12TaRefusal(&owner_ta, prelude, NULL, NULL) == 0u ? 1u : 0u;', owner)
         info = (SHARED / 'include/apple_agx_win32_device_info.h').read_text()
         self.assertIn('#define AGX_WIN32_DEVICE_FEATURE_RENDER_TA_INDEPENDENT 0x4u', info)
 

@@ -712,6 +712,38 @@ unsigned AgxWin32AsahiContextOpenRenders(struct pipe_context *ctx) {
   }
   return count;
 }
+unsigned AgxWin32AsahiContextLaunches(struct pipe_context *ctx) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  return ctx ? agx_context(ctx)->windows_cdm_total : 0u;
+#else
+  (void)ctx;
+  return 0u;
+#endif
+}
+unsigned AgxWin32AsahiContextUnexplained(struct pipe_context *ctx) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(!ctx) return ~0u;
+  struct agx_context *native=agx_context(ctx);
+  unsigned count=0;
+  for(unsigned i=0;i<AGX_MAX_BATCHES;++i) {
+    struct agx_batch *slot=&native->batches.slots[i];
+    if(BITSET_TEST(native->batches.active,i) && agx_batch_is_compute(slot) && !agx_win32_expansion_kind(slot))
+      count+=slot->windows_cdm_job_launches-slot->windows_cdm_job_apps-slot->windows_cdm_job_resolves;
+  }
+  return count;
+#else
+  (void)ctx;
+  return ~0u;
+#endif
+}
+void AgxWin32AsahiContextResolving(struct pipe_context *ctx,int on) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if(ctx) agx_context(ctx)->windows_cdm_resolve=on ? 1u : 0u;
+#else
+  (void)ctx;
+  (void)on;
+#endif
+}
 /* rc101 receipt-only: the lean CDM barrier mode and word, and the barriers
  * left lean and full since the last call (agx_win32_cdm_barrier.h). */
 void AgxWin32AsahiContextCdmBarriers(struct pipe_context *ctx, APPLE_AGX_U32 out[4]) {

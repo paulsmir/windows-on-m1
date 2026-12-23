@@ -39,6 +39,7 @@ extern "C" {
 #include "agx_d3d12_tile_mapping.h"
 #include "agx_d3d12_heap_backing.h"
 #include "agx_d3d12_job_barriers.h"
+#include "agx_d3d12_ta_proof.h"
 #include "agx_d3d12_copy_runs.h"
 static_assert(AGX_D3D12_HEAP_FLAG_BUFFERS == static_cast<unsigned>(D3D12DDI_HEAP_FLAG_BUFFERS), "rc87 heap flag");
 static_assert(AGX_D3D12_HEAP_FLAG_TEXTURES == (static_cast<unsigned>(D3D12DDI_HEAP_FLAG_NON_RT_DS_TEXTURES) |
@@ -6766,11 +6767,17 @@ static void JobIndirectRanges(JobRangeSink sink, const AgxD3d12Indirect &indirec
 /* OV6c: uav is how the stage's compiled shader reaches UAV-class memory:
  * 2 (default) its UAV bindings may be written, 1 they are only read, 0 the
  * shader accesses none of them and they are left out. */
-static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage, unsigned uav = 2u) {
+/* R5 overlap: no_store (dxbc_nir_uav_no_store) marks the u# slots the program stores nothing to; the tracker keeps
+ * them as writes, the exact proof reads the mark. A texture stays a write. */
+static void JobStageRanges(JobRangeSink sink, const AgxD3d12Dispatch &b, unsigned stage, unsigned uav = 2u,
+                           unsigned no_store = 0u) {
     const unsigned uav_write = uav >= 2u ? 1u : 0u;
     for (UINT u = 0; uav && u < kUavSlots; ++u) {
-        JobDescriptorRange(sink, b.uav_descriptor[u], uav_write | stage | AGX_D3D12_JOB_SRC_VIEW);
-        JobHeapRange(sink, b.uav_heap[u], b.uav_offset[u], 0, uav_write | stage | AGX_D3D12_JOB_SRC_ROOT);
+        const unsigned mark = u < DXBC_UAV_DIMENSION_SLOTS && (no_store >> u) & 1u ? AGX_D3D12_TA_NO_STORE : 0u;
+        const AgxD3d12Descriptor *view = b.uav_descriptor[u];
+        JobDescriptorRange(sink, view, uav_write | stage | AGX_D3D12_JOB_SRC_VIEW |
+                                           (view && view->kind == kDescriptorUavTexture ? 0u : mark));
+        JobHeapRange(sink, b.uav_heap[u], b.uav_offset[u], 0, uav_write | stage | AGX_D3D12_JOB_SRC_ROOT | mark);
     }
     for (UINT t = 0; t < kSrvSlots; ++t) {
         JobDescriptorRange(sink, b.srv_descriptor[t], stage | AGX_D3D12_JOB_SRC_VIEW);
@@ -6789,6 +6796,20 @@ static bool JobStageHeapTable(const AgxD3d12Dispatch &b) {
     for (UINT r = 0; r < b.heap_ranges; ++r)
         if (!(b.heap_sampler_mask & (1ull << r))) return true;
     return false;
+}
+/* R5 overlap: the 4-byte counters of the stage's directly bound UAVs, for the exact proof only (the tracker's sets
+ * never held them) */
+static void JobStageCounters(const AgxD3d12Dispatch &b, unsigned dispatch, unsigned flags) {
+    for (UINT u = 0; u < kUavSlots; ++u) {
+        UINT offset = 0;
+        const AgxD3d12Heap *counter = b.uav_descriptor[u] ? UavCounter(*b.uav_descriptor[u], &offset) : nullptr;
+        if (counter) AgxD3d12OwnerJobTaRange(dispatch, counter, offset, offset + 4ull, 1u | flags | AGX_D3D12_JOB_SRC_VIEW);
+    }
+}
+/* R5 overlap: may another heap map this one's memory? */
+static unsigned JobHeapAlias(const void *heap) {
+    const auto *h = static_cast<const AgxD3d12Heap *>(heap);
+    return !h ? 0u : (h->tiles ? AGX_D3D12_TA_HEAP_TILED : 0u) | (h->presentation ? AGX_D3D12_TA_HEAP_SHARED : 0u);
 }
 /* N4c-v3: the byte size of a tracker heap identity (receipt) */
 static unsigned long long JobHeapBytes(const void *heap) {
@@ -6860,7 +6881,10 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     /* N4c-v3: the heap walk places the table accesses (cross-lead feature, or the observation-only TABLE-FEED) */
     const JobRangeSink table = job && AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDispatchTableRange : nullptr;
     if (job) { /* OV5 receipt: the compute batch's accesses */
-        JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u);
+        const unsigned no_store = dispatch.pso ? dispatch.pso->compute.UavNoStore : 0u;
+        JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u, 2u, no_store);
+        JobStageCounters(dispatch, 1u, 0u);
+        if (no_store & DXBC_NIR_NO_TABLE_STORE) AgxD3d12OwnerJobTaTableReads(); /* before the heap walk */
         JobIndirectRanges(AgxD3d12OwnerJobDispatchRange, dispatch.indirect, 0u);
     }
     AgxD3d12OwnerBindings bind;
@@ -7051,6 +7075,7 @@ static void JobDrawRanges(const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &op
     if (d.pso && d.pso->graphics.Vs && d.pso->graphics.VsMemoryAccess < 2u) vs_uav = d.pso->graphics.VsMemoryAccess;
 #endif
     JobStageRanges(sink, d.vs_bind, vertex, vs_uav);
+    JobStageCounters(d.vs_bind, 0u, vertex);
     JobStageRanges(sink, d.ps_bind, 0u);
     /* VS/PS heap tables: placed by the heap walk or reported unplaced (ReplayDraw) */
 }
@@ -7378,6 +7403,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
         AgxD3d12OwnerJobExecution(known);
         AgxD3d12OwnerJobHeapBytes(JobHeapBytes); /* N4c-v3 receipt */
         AgxD3d12OwnerJobHeapResource(JobHeapResource); /* N4c-v4 receipt */
+        AgxD3d12OwnerJobHeapAlias(JobHeapAlias); /* R5 overlap */
         /* OV2 cross-execution (receipt): what the previous execution left */
         AgxD3d12OwnerJobCrossBegin(queue && queue->device ? static_cast<AGX_D3D12_OWNER *>(queue->device->owner) : nullptr,
                                    queue);
@@ -7506,6 +7532,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 if (q.op == kQueryResolve) {
                     AGX_D3D12_BUFFER dst = HeapBuffer(q.dst);
                     if (job_receipt) AgxD3d12OwnerJobResolveRange(q.dst, q.dst_offset, ~0ull);
+                    /* R5 overlap: 88 bytes per pipeline-statistics query (type 3), 8 per other one */
+                    if (job_receipt && q.count)
+                        AgxD3d12OwnerJobResolveWrite(q.dst, q.dst_offset,
+                                                     q.dst_offset + static_cast<UINT64>(q.count) * (q.type == 3u ? 88u : 8u));
                     /* N4c-v3: the destination's tracker identity, for the placed native copy */
                     if (job_command) AgxD3d12OwnerJobResolveHeap(q.dst);
                     hr = AgxD3d12OwnerResolveQueries(owner, queries, q.type, q.index, q.count, &dst, q.dst_offset);

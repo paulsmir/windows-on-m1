@@ -4214,6 +4214,49 @@ unsigned dxbc_nir_memory_access(const struct nir_shader *nir)
    return access;
 }
 
+uint32_t dxbc_nir_uav_no_store(const struct nir_shader *nir)
+{
+   uint32_t none = DXBC_NIR_NO_TABLE_STORE | ((1u << DXBC_UAV_DIMENSION_SLOTS) - 1u);
+   if (!nir) return 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic) continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            unsigned source = 0;
+            bool image = false;
+            if (!nir_intrinsic_writes_external_memory(intr)) continue;
+            switch (intr->intrinsic) {
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+               image = true;
+               break;
+            case nir_intrinsic_store_ssbo: source = 1; break;
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+               break;
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+               none &= ~DXBC_NIR_NO_TABLE_STORE;
+               continue;
+            default:
+               return 0; /* global, deref and anything new */
+            }
+            if (!nir_src_is_const(intr->src[source])) return 0;
+            unsigned slot = nir_src_as_uint(intr->src[source]);
+            if (!image && slot >= DXBC_NIR_UAV_COUNTER_SLOT &&
+                slot < DXBC_NIR_UAV_COUNTER_SLOT + DXBC_UAV_DIMENSION_SLOTS)
+               slot -= DXBC_NIR_UAV_COUNTER_SLOT;
+            if (slot >= DXBC_UAV_DIMENSION_SLOTS) return 0;
+            none &= ~(1u << slot);
+         }
+      }
+   }
+   return none;
+}
+
 /* C23: retain only the new 1D/non-1D distinction; existing other UAV
  * dimensions keep their prior owner policy. Gather before native consumes NIR. */
 bool dxbc_nir_uav_dimensions(const struct nir_shader *nir,

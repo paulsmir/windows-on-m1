@@ -161,8 +161,12 @@ def check_owner_wiring(owner, scene, emit):
         return ['verdict missing']
     if 'GetEnvironmentVariableA("APPLE_AGX_D3D12_EXPAND_BEFORE", value, sizeof(value)) == 1 && value[0] == \'1\'' not in owner:
         bad.append('switch word')
-    if 'if (!owner_expand_before_env() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;' not in verdict:
+    if 'if (!owner_expand_before_on() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;' not in verdict:
         bad.append('switch / tracker guard')
+    if 'return AgxWin32Ov5Feature || owner_expand_before_env() ? TRUE : FALSE;' not in owner:
+        bad.append('switch: the device feature or the diagnostic word')
+    if 'if (eb == AGX_D3D12_JOB_EB_HOIST)\n    eb = AgxD3d12TaExpandRefusal(&owner_ta, ' not in verdict:
+        bad.append('exact proof not asked')
     lock = verdict.find('AcquireSRWLockExclusive(&owner_job_barriers_lock);')
     gate = verdict.find('AgxD3d12JobExpandBeforeRefusal(&owner_job_barriers)')
     unlock = verdict.find('ReleaseSRWLockExclusive(&owner_job_barriers_lock);')
@@ -179,7 +183,7 @@ def check_owner_wiring(owner, scene, emit):
         bad.append('receipt row')
     if 'ctx->windows_expand_before=hoist ? 1u : 0u;' not in scene:
         bad.append('scene setter')
-    cond = emit[emit.index('   const bool before = fold && agx_win32_expand_before_enabled()'):]
+    cond = emit[emit.index('   const bool before = fold && ctx->windows_expand_before'):]
     cond = cond[:cond.index(';') + 1]
     if '!agx_win32_fold_writer(ctx, fold, in->buffer)' not in cond or \
             'agx_win32_fold_writer(ctx, fold, in->indirect_draw_count)' not in cond or 'ctx->windows_expand_before' not in cond:
@@ -192,12 +196,13 @@ class OwnerWiring(unittest.TestCase):
         o, s, e = OWNER.read_text(), SCENE.read_text(), EMIT.read_text()
         self.assertEqual(check_owner_wiring(o, s, e), [])
         planted = {
-            'unlocked gate': o.replace('  AcquireSRWLockExclusive(&owner_job_barriers_lock);\n  const unsigned eb =',
-                                       '  const unsigned eb =', 1),
+            'unlocked gate': o.replace('  AcquireSRWLockExclusive(&owner_job_barriers_lock);\n  unsigned eb =',
+                                       '  unsigned eb =', 1),
             'never cleared': o.replace('  AgxWin32AsahiSetExpandBefore(pipe, 0);\n', ''),
             'any outcome hoists': o.replace('return eb == AGX_D3D12_JOB_EB_HOIST ? 1 : 0;', 'return 1;'),
-            'no switch guard': o.replace('if (!owner_expand_before_env() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;',
+            'no switch guard': o.replace('if (!owner_expand_before_on() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;',
                                          'if (!AgxD3d12OwnerJobBarriersEnabled()) return 0;'),
+            'tracker alone': o.replace('if (eb == AGX_D3D12_JOB_EB_HOIST)\n    eb = ', 'if (0) eb = ', 1),
         }
         for name, text in planted.items():
             self.assertNotEqual(text, o, name)

@@ -145,7 +145,8 @@ agx_win32_expand_fold_enabled(void)
    return mode == 1;
 }
 
-/* B-E (APPLE_AGX_D3D12_EXPAND_BEFORE exactly "1"; default off, read once):
+/* B-E (APPLE_AGX_D3D12_EXPAND_BEFORE exactly "1", or the device feature
+ * RENDER_TA_INDEPENDENT; default off):
  * a counted draw whose fold candidate Wb holds only its render target (not
  * its arguments or count), and whose D3D12 owner gate said HOIST
  * (ctx->windows_expand_before), launches its kernels into its own expansion
@@ -155,15 +156,9 @@ agx_win32_expand_fold_enabled(void)
  * flush order is E, then Wb, then R (agx_win32_expand_flush_first). E reads
  * only inputs Wb does not write (the owner's gate) and writes fresh stream
  * outputs Wb never reads. The statistics are registered on E as on a folded
- * Wb (agx_win32_stream_query_address, launcher E). */
-static inline bool
-agx_win32_expand_before_enabled(void)
-{
-   static int mode = -1;
-   if (mode < 0)
-      mode = agx_win32_expand_ahead_parse(getenv("APPLE_AGX_D3D12_EXPAND_BEFORE")) ? 1 : 0;
-   return mode == 1;
-}
+ * Wb (agx_win32_stream_query_address, launcher E). The switch is the owner's
+ * alone (owner_expand_before_on): it sets ctx->windows_expand_before for one
+ * draw, never without the switch. */
 
 /* The prelude stays whenever the expansion writes query results: the
  * statistics addresses register the query writer on the dispatching batch
@@ -254,6 +249,19 @@ static inline unsigned
 agx_win32_fold_kind(const struct agx_batch *batch)
 {
    return batch->windows_fold_marks & ~AGX_WIN32_FOLD_MARK_SEAL ? AGX_WIN32_FOLD_KIND_FLAG : 0u;
+}
+
+/* R5 overlap (agx_d3d12_ta_proof.h), AgxWin32BatchKindHook flags of a compute
+ * batch: it holds only stream-expansion kernels for the render behind it (E),
+ * no application work; it holds driver launches nobody named. */
+#define AGX_WIN32_BATCH_KIND_EXPANSION 0x2000u
+#define AGX_WIN32_BATCH_KIND_UNEXPLAINED 0x4000u
+static inline unsigned
+agx_win32_expansion_kind(const struct agx_batch *batch)
+{
+   return batch->windows_expand_owner &&
+                !(batch->windows_fold_marks & (AGX_WIN32_FOLD_MARK_COMPUTE | AGX_WIN32_FOLD_MARK_SEAL)) ?
+             AGX_WIN32_BATCH_KIND_EXPANSION : 0u;
 }
 
 /* FOLD-SEAL (receipt only, GMCPU/OV6C follow-up): why a render's sealed

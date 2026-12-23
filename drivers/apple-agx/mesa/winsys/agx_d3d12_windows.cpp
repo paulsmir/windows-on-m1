@@ -18,6 +18,7 @@ extern "C" {
 #include "../../d3d12/agx_d3d12_shared_open.h"
 #include "../../d3d12/agx_d3d12_queue_sync.h"
 #include "../../d3d12/agx_d3d12_job_barriers.h"
+#include "../../d3d12/agx_d3d12_ta_proof.h"
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 #include "../dxil/agx_owned_nir_handoff.h"
 #endif
@@ -761,6 +762,40 @@ extern "C" BOOL AgxD3d12OwnerJobBarriersEnabled(void) {
   return owner_job_receipt_enabled() || AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature || AgxWin32Ov5Feature ? TRUE
                                                                                                             : FALSE;
 }
+/* R5 overlap (agx_d3d12_ta_proof.h): the exact proof behind the OV5 verdict and the B-E hoist. The device feature
+ * (Wom1Ov5TaWaiver, read when the process creates its screen) turns the whole lever on; APPLE_AGX_D3D12_EXPAND_BEFORE=1
+ * alone, a diagnostic, the hoist and the proof's receipts. Off, none of it runs. Under owner_job_barriers_lock. */
+static AGX_D3D12_TA_PROOF owner_ta;
+static AGX_D3D12_TA_COUNTS owner_ta_counts;
+static unsigned owner_ta_known;
+static unsigned (*owner_ta_heap_alias)(const void *);
+static BOOL owner_expand_before_env(void);
+static BOOL owner_expand_before_on(void) { return AgxWin32Ov5Feature || owner_expand_before_env() ? TRUE : FALSE; }
+static unsigned owner_ta_alias(const void *heap) {
+  return heap && owner_ta_heap_alias ? owner_ta_heap_alias(heap) : 0u;
+}
+extern "C" void AgxD3d12OwnerJobHeapAlias(unsigned (*alias)(const void *Heap)) {
+  AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  owner_ta_heap_alias = alias;
+  ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+}
+extern "C" void AgxD3d12OwnerJobTaRange(unsigned dispatch, const void *heap, unsigned long long lo,
+                                        unsigned long long hi, unsigned flags) {
+  if (!owner_expand_before_on()) return;
+  AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  if (dispatch) AgxD3d12TaCompute(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
+  else AgxD3d12TaDraw(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
+  ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+}
+extern "C" void AgxD3d12OwnerJobResolveWrite(const void *heap, unsigned long long lo, unsigned long long hi) {
+  AgxD3d12OwnerJobTaRange(1u, heap, lo, hi, 1u | AGX_D3D12_JOB_SRC_VIEW);
+}
+extern "C" void AgxD3d12OwnerJobTaTableReads(void) {
+  if (!owner_expand_before_on()) return;
+  AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  owner_ta.TableNoStore = 1u;
+  ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+}
 /* ACCESS-SET receipt: {dispatches, no-barrier, emit global, emit unknown, emit hit, skip, skip held, barrier events}
  * since the last submit, only with APPLE_AGX_D3D12_ACCESS_SET=1 and the job tracker on */
 static void owner_access_set_receipt(void) {
@@ -1103,6 +1138,7 @@ extern "C" void AgxD3d12OwnerJobDrawRange(const void *heap, unsigned long long l
                                           unsigned uav) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   AgxD3d12JobBarrierDrawRange(&owner_job_barriers, heap, lo, hi, uav);
+  if (owner_expand_before_on()) AgxD3d12TaDraw(&owner_ta, heap, lo, hi, uav, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
@@ -1116,6 +1152,7 @@ extern "C" void AgxD3d12OwnerJobDispatchRange(const void *heap, unsigned long lo
                                               unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   AgxD3d12JobBarrierDispatchRange(&owner_job_barriers, heap, lo, hi, flags);
+  if (owner_expand_before_on()) AgxD3d12TaCompute(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
@@ -1157,9 +1194,9 @@ static BOOL owner_table_feed_env(void) {
 extern "C" BOOL AgxD3d12OwnerJobTableFeed(void) {
   return owner_table_feed_env() && owner_job_receipt_enabled() ? TRUE : FALSE;
 }
-/* the heap walk's table sink: cross-lead placement or the observation-only feed */
+/* the heap walk's table sink: cross-lead placement, the observation-only feed or the R5-overlap proof */
 extern "C" BOOL AgxD3d12OwnerJobTableSink(void) {
-  return AgxD3d12OwnerJobTablePlacement() || AgxD3d12OwnerJobTableFeed() ? TRUE : FALSE;
+  return AgxD3d12OwnerJobTablePlacement() || AgxD3d12OwnerJobTableFeed() || AgxWin32Ov5Feature ? TRUE : FALSE;
 }
 /* B-E (agx_win32_expand_ahead.h; APPLE_AGX_D3D12_EXPAND_BEFORE=1, default off, read once): at a counted draw, the
  * per-draw gate AgxD3d12JobExpandBeforeRefusal on the open compute batch (RangeCompute + Cross.Compute) against the
@@ -1177,9 +1214,13 @@ static BOOL owner_expand_before_env(void) {
 }
 static UINT owner_expand_before_counts[3];
 static int owner_expand_before_verdict(void) {
-  if (!owner_expand_before_env() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;
+  if (!owner_expand_before_on() || !AgxD3d12OwnerJobBarriersEnabled()) return 0;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  const unsigned eb = AgxD3d12JobExpandBeforeRefusal(&owner_job_barriers);
+  unsigned eb = AgxD3d12JobExpandBeforeRefusal(&owner_job_barriers);
+  /* the tracker does not see a copy or a driver launch in the open compute batch; the exact proof does */
+  if (eb == AGX_D3D12_JOB_EB_HOIST)
+    eb = AgxD3d12TaExpandRefusal(&owner_ta, !owner_cross_owner || !owner_cross_owner->Context ||
+                                                AgxWin32AsahiContextUnexplained(owner_cross_owner->Context) ? 1u : 0u);
   const unsigned slot = eb == AGX_D3D12_JOB_EB_HOIST ? 0u : eb == AGX_D3D12_JOB_EB_WB_WRITES_INPUT ? 1u : 2u;
   if (owner_expand_before_counts[slot] != 0xffffffffu) ++owner_expand_before_counts[slot];
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
@@ -1189,6 +1230,7 @@ extern "C" void AgxD3d12OwnerJobDrawTableRange(const void *heap, unsigned long l
                                                unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   AgxD3d12JobCrossTableRange(&owner_job_barriers, 0u, heap, lo, hi, flags);
+  if (owner_expand_before_on()) AgxD3d12TaDraw(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
@@ -1196,6 +1238,7 @@ extern "C" void AgxD3d12OwnerJobDispatchTableRange(const void *heap, unsigned lo
                                                    unsigned flags) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   AgxD3d12JobCrossTableRange(&owner_job_barriers, 1u, heap, lo, hi, flags);
+  if (owner_expand_before_on()) AgxD3d12TaComputeTable(&owner_ta, heap, lo, hi, flags, owner_ta_alias(heap));
   owner_heap_bo_locked(heap); /* N4c-v4 receipt */
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
@@ -1237,8 +1280,11 @@ extern "C" void AgxD3d12OwnerJobSplit(AGX_D3D12_OWNER *owner) {
 #endif
 }
 /* R6-ADMIT: cumulative rows, one per position, every 64th execution that
- * held a render-after-compute batch (the last block of a log is the total) */
+ * held a render-after-compute batch (the last block of a log is the total):
+ * the tracker's verdict (before) and, with the R5-overlap proof on, its
+ * verdict (after, the one the winsys uses). No row above 32 values. */
 static void owner_admission_receipt_locked(void) {
+  owner_ta_counts.Position = 0u;
   if (!AgxD3d12JobAdmitExecution(&owner_admission) || (owner_admission.Executions & 63u) ||
       !AdmissionUmdMeasureEnabled())
     return;
@@ -1246,9 +1292,19 @@ static void owner_admission_receipt_locked(void) {
     UINT values[AGX_D3D12_JOB_ADMIT_VALUES];
     AgxD3d12JobAdmitValues(&owner_admission, p, values);
     AdmissionUmdDiagnostic("measure-d3d12-r6-admission", S_OK, values, AGX_D3D12_JOB_ADMIT_VALUES);
+    if (owner_admission.Real[p][AGX_D3D12_JOB_ADMIT_FOLDED_BUCKET]) {
+      UINT seal[AGX_D3D12_JOB_SEAL_VALUES];
+      AgxD3d12JobSealValues(&owner_admission, p, seal);
+      AdmissionUmdDiagnostic("measure-d3d12-r6-seal", S_OK, seal, AGX_D3D12_JOB_SEAL_VALUES);
+    }
+    if (owner_expand_before_on()) {
+      UINT proof[AGX_D3D12_TA_VALUES];
+      AgxD3d12TaValues(&owner_ta_counts, p, owner_admission.Executions, owner_admission.Renders, proof);
+      AdmissionUmdDiagnostic("measure-d3d12-ta-proof", S_OK, proof, AGX_D3D12_TA_VALUES);
+    }
   }
   /* B-E: cumulative per-draw gate outcomes, same cadence (receipt only) */
-  if (owner_expand_before_env())
+  if (owner_expand_before_on())
     AdmissionUmdDiagnostic("measure-d3d12-expand-before", S_OK, owner_expand_before_counts, 3u);
 }
 extern "C" void AgxD3d12OwnerJobExecution(unsigned known) {
@@ -1256,6 +1312,7 @@ extern "C" void AgxD3d12OwnerJobExecution(unsigned known) {
   owner_ov2_receipt_locked();
   owner_admission_receipt_locked();
   AgxD3d12JobBarrierExecution(&owner_job_barriers, known);
+  owner_ta_known = known;
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
 /* OV2 cross-execution (receipt): the replay of an ExecuteCommandLists of
@@ -1268,6 +1325,12 @@ extern "C" void AgxD3d12OwnerJobCrossBegin(AGX_D3D12_OWNER *owner, const void *q
   if (!AgxD3d12OwnerJobBarriersEnabled()) return;
   unsigned cause = 0u;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  /* R5 overlap: nothing of an earlier or a second replay may join this execution's batches */
+  if (owner_expand_before_on())
+    AgxD3d12TaBegin(&owner_ta, !owner_cross_depth && owner_ta_known && owner && owner->Context && !owner->PendingDraws &&
+                                   !owner->PendingCopies && !owner->PendingDispatches && !owner->UploadDeferred &&
+                                   !owner->DeferredResolves && !AgxWin32AsahiContextOpenRenders(owner->Context) &&
+                                   !AgxWin32AsahiContextUnexplained(owner->Context) ? 1u : 0u);
   if (owner_cross_depth++) {
     owner_cross_nested = 1u;
     cause = 8u;
@@ -1296,6 +1359,7 @@ extern "C" void AgxD3d12OwnerJobCrossEnd(AGX_D3D12_OWNER *owner, const void *que
   if (!AgxD3d12OwnerJobBarriersEnabled()) return;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   if (owner_cross_depth) --owner_cross_depth;
+  if (owner_expand_before_on()) AgxD3d12TaReset(&owner_ta);
   if (owner_cross_depth || owner_cross_nested || owner != owner_cross_owner || queue != owner_cross_queue ||
       GetCurrentThreadId() != owner_cross_thread)
     AgxD3d12JobCrossBreak(&owner_job_barriers, 8u);
@@ -1314,6 +1378,7 @@ extern "C" void AgxD3d12OwnerJobCrossEnd(AGX_D3D12_OWNER *owner, const void *que
 extern "C" void AgxD3d12OwnerJobUnplaced(unsigned dispatch) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   AgxD3d12JobCrossUnplaced(&owner_job_barriers, dispatch);
+  if (owner_expand_before_on()) AgxD3d12TaUnplaced(&owner_ta, dispatch);
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
 extern "C" void AgxD3d12OwnerJobBarrier(unsigned type, unsigned flags, unsigned before, unsigned after,
@@ -1326,6 +1391,12 @@ extern "C" void AgxD3d12OwnerJobCommand(unsigned kind) {
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
   if (kind) AgxD3d12JobBarrierBegin(&owner_job_barriers, kind);
   else AgxD3d12JobBarrierEnd(&owner_job_barriers);
+  if (owner_expand_before_on()) {
+    if (kind)
+      AgxD3d12TaCommandBegin(&owner_ta, kind, owner_cross_owner ?
+                             AgxWin32AsahiContextLaunches(owner_cross_owner->Context) : 0u);
+    else AgxD3d12TaCommandEnd(&owner_ta);
+  }
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
 }
 /* OV3 accounting (agx_d3d12_job_barriers.h) */
@@ -1367,8 +1438,13 @@ static UINT owner_job_values[AGX_D3D12_JOB_BARRIER_VALUES];
 static unsigned owner_job_values_valid;
 extern "C" unsigned (*AgxWin32BatchKindHook)(unsigned kind);
 extern "C" unsigned (*AgxWin32RenderTaHook)(unsigned prelude);
+/* a batch submitted outside the one followed replay, or by another thread */
+static bool owner_ta_strange(void) {
+  return owner_cross_depth != 1u || GetCurrentThreadId() != owner_cross_thread;
+}
 /* OV5 (winsys AgxWin32RenderTaHook): the render about to be submitted may
- * run its TA while the compute batch before it runs (read-only) */
+ * run its TA while the compute batch before it runs (read-only): the exact
+ * proof of agx_d3d12_ta_proof.h */
 /* PF1 (agx_d3d12_job_barriers.h AGX_D3D12_JOB_FOLDED): verdicts the fold
  * mark refused, for measure-d3d12-counted-fold (OV5 renders, OV2 computes) */
 static UINT owner_fold_refused[2];
@@ -1376,7 +1452,7 @@ static unsigned owner_render_ta(unsigned prelude) {
   unsigned ta = 0u;
   if (!AgxWin32Ov5Feature || !AgxD3d12OwnerJobBarriersEnabled()) return 0u;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
-  ta = AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude) == 0u ? 1u : 0u;
+  ta = !owner_ta_strange() && AgxD3d12TaRefusal(&owner_ta, prelude, NULL, NULL) == 0u ? 1u : 0u;
   if (AgxD3d12JobFoldRefusal(prelude)) ++owner_fold_refused[0];
   if (ta) ++owner_ov5_flagged;
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
@@ -1435,9 +1511,30 @@ static unsigned owner_batch_kind(unsigned kind) {
   /* FOLD-SEAL receipt bits (agx_win32_expand_ahead.h AGX_WIN32_FOLD_SEAL_*
    * << AGX_WIN32_FOLD_SEAL_KIND_SHIFT): args BO, count BO, bound target */
   const unsigned seal = (kind >> 10) & 7u;
+  /* R5 overlap: agx_win32_expand_ahead.h AGX_WIN32_BATCH_KIND_* */
+  const unsigned expansion = kind & 0x2000u, unexplained = kind & 0x4000u;
   kind &= 0xffu;
   if (!AgxD3d12OwnerJobBarriersEnabled()) return 0u;
   AcquireSRWLockExclusive(&owner_job_barriers_lock);
+  if (owner_expand_before_on()) {
+    if (owner_ta_strange() || !owner_cross_owner || !owner_cross_owner->Context) AgxD3d12TaReset(&owner_ta);
+    if (kind == 1u && owner_job_barriers.PreviousKind == 2u) { /* the renders of owner_admission */
+      AGX_D3D12_TA_RANGE x = {}, y = {};
+      const unsigned reason = AgxD3d12TaRefusal(&owner_ta, prelude | folded, &x, &y);
+      AgxD3d12TaNote(&owner_ta_counts, reason, &x, &y);
+    }
+    if (owner_ta.Open) {
+      struct pipe_context *pipe = owner_cross_owner->Context;
+      AgxD3d12TaSubmit(&owner_ta, kind, expansion, unexplained, AgxWin32AsahiContextLaunches(pipe),
+                       kind == 1u && AgxWin32AsahiContextOpenRenders(pipe) == 1u ? 1u : 0u);
+    }
+    /* a hoisted expansion is driver work of the render behind it: the application compute batch it was hoisted over
+     * keeps its accounting, and it never takes an independence verdict */
+    if (expansion) {
+      ReleaseSRWLockExclusive(&owner_job_barriers_lock);
+      return 0u;
+    }
+  }
   owner_cross_exact_next = 0u; /* N4c-v4: set again below for an execution-first compute */
   /* R6-ADMIT (receipt only): every render-after-compute batch, OV2 feature or not */
   if (kind == 1u && owner_job_barriers.PreviousKind == 2u)
@@ -2678,6 +2775,9 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
   }
   unsigned block[3] = {}, shared = 0;
   dxbc_nir_compute_info(nir, block, &shared);
+#ifndef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD /* a replaced binary may store anywhere */
+  compute->UavNoStore = dxbc_nir_uav_no_store(nir);
+#endif
   struct pipe_compute_state state = {};
   state.ir_type = PIPE_SHADER_IR_NIR;
   state.prog = nir;
@@ -2731,7 +2831,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
 
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 static bool compute_prepared_empty(const AGX_D3D12_COMPUTE *v) {
- if(v->State||v->Bindings.active||v->Bindings.count)return false;
+ if(v->State||v->Bindings.active||v->Bindings.count||v->UavNoStore)return false;
  for(unsigned i=0;i<3;i++)if(v->Block[i])return false;
  for(unsigned i=0;i<DXBC_BINDING_MAP_MAX;i++){
   const auto &b=v->Bindings.bindings[i];
@@ -2765,6 +2865,9 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputePrepared(AGX_D3D12_OWNER *owner,
  for(unsigned i=0;i<3;i++)local.Block[i]=state.block[i];
  memcpy(local.SrvDimensions,state.srv_dimensions,sizeof(local.SrvDimensions));
  memcpy(local.UavDimensions,state.uav_dimensions,sizeof(local.UavDimensions));
+#ifndef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
+ local.UavNoStore=state.uav_no_store;
+#endif
  *compute=local;return S_OK;
 }
 
@@ -3851,6 +3954,12 @@ extern "C" HRESULT AgxD3d12OwnerResolveQueries(AGX_D3D12_OWNER *owner, AGX_D3D12
   if (job_heap && owner->ResolveDrained == drained) owner_job_place(job_heap, offset, offset + bytes);
 #endif
   static const UINT64 zero = 0;
+  /* R5 overlap: the launches from here on write only [offset, offset + bytes) of dst (AgxD3d12OwnerJobResolveWrite) */
+  struct Resolving {
+    struct pipe_context *Pipe;
+    explicit Resolving(struct pipe_context *p) : Pipe(p) { AgxWin32AsahiContextResolving(p, 1); }
+    ~Resolving() { AgxWin32AsahiContextResolving(Pipe, 0); }
+  } resolving(pipe);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   /* GPU-COLD-3 §9 (T): a timestamp heap (one value per query) or a pipeline-statistics heap (11 single-value
    * queries per D3D12 query, result slot j = query i x 11 + value v at offset + 8 j) resolved by runs of slots */

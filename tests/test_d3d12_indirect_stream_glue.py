@@ -974,7 +974,7 @@ class ExpandFoldDependency(unittest.TestCase):
         batch=(WINSYS/'agx_win32_gpuva_batch.c').read_text()
         self.assertIn('AgxWin32RenderTaHook(agx_win32_fold_kind(batch) >> 8) ?',batch)
         self.assertIn('AgxWin32BatchKindHook(1u | (batch->cdm.bo ? 0x100u : 0u) | agx_win32_fold_kind(batch) |\n                                agx_win32_fold_seal_kind(batch));',batch)
-        self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch)) &&',batch)
+        self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch) | agx_win32_expansion_kind(batch) |',batch)
         header=(WINSYS/'agx_win32_expand_ahead.h').read_text()
         self.assertIn('#define AGX_WIN32_FOLD_KIND_FLAG 0x200u',header)
         owner=(WINSYS/'agx_d3d12_windows.cpp').read_text()
@@ -989,7 +989,7 @@ class ExpandFoldDependency(unittest.TestCase):
         self.assertEqual(hook.count('independent = '),hook[:refusal].count('independent = ')+1)
         self.assertIn('return independent;',hook[refusal:])
         ta=owner[owner.index('static unsigned owner_render_ta(unsigned prelude) {'):]
-        self.assertIn('ta = AgxD3d12JobRenderTaRefusal(&owner_job_barriers, prelude) == 0u ? 1u : 0u;',
+        self.assertIn('ta = !owner_ta_strange() && AgxD3d12TaRefusal(&owner_ta, prelude, NULL, NULL) == 0u ? 1u : 0u;',
                       ta[:ta.index('\n}\n')])
 
 

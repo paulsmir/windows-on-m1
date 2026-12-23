@@ -1359,7 +1359,8 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
    * feature and then waives its depth-two lead Barrier's wait. */
 #ifdef _MSC_VER
   command_header=agx_cmd_header(true,
-      AgxWin32BatchKindHook && AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch)) &&
+      AgxWin32BatchKindHook && AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch) | agx_win32_expansion_kind(batch) |
+          (batch->windows_cdm_stream_unexplained ? AGX_WIN32_BATCH_KIND_UNEXPLAINED : 0u)) &&
       (AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature) ? DRM_ASAHI_BARRIER_NONE : 0,0);
 #else
   command_header=agx_cmd_header(true,0,0);

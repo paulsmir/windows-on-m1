@@ -1455,7 +1455,7 @@ static inline unsigned AgxD3d12JobCrossCount(unsigned histogram, unsigned reason
   return histogram;
 }
 
-/* R6-ADMIT v2 (receipt only, measure-d3d12-r6-admission): per position of a
+/* R6-ADMIT v3 (receipt only, measure-d3d12-r6-admission): per position of a
  * render-after-compute batch inside one ExecuteCommandLists (position 2 is
  * GravityMark's R6, the render behind C5), how often each OV5 verdict
  * (AgxD3d12JobRenderTaRefusal) came out: with the render's real prelude
@@ -1591,11 +1591,13 @@ static inline unsigned AgxD3d12JobAdmitExecution(AGX_D3D12_JOB_ADMISSION *a) {
   return had;
 }
 /* receipt row for one position (hex words in the UMD log, decoded to decimal by
- * tools/agx_r6_admission_decode.py): {version 2, position, executions, renders,
- * real buckets 0-9, no-prelude buckets 0-9, seal causes 0-7, args states 0-3} */
-#define AGX_D3D12_JOB_ADMIT_VERSION 2u
-#define AGX_D3D12_JOB_ADMIT_VALUES \
-  (4u + 2u * AGX_D3D12_JOB_ADMIT_BUCKETS + AGX_D3D12_JOB_ADMIT_SEALS + AGX_D3D12_JOB_ADMIT_ARGS)
+ * tools/agx_r6_admission_decode.py): {version 3, position, executions, renders,
+ * real buckets 0-9, no-prelude buckets 0-9}. The PF1 words are their own row,
+ * measure-d3d12-r6-seal {version 3, position, seal causes 0-7, args states 0-3}:
+ * the UMD log drops a row of more than 32 values, and v2's 36 never appeared. */
+#define AGX_D3D12_JOB_ADMIT_VERSION 3u
+#define AGX_D3D12_JOB_ADMIT_VALUES (4u + 2u * AGX_D3D12_JOB_ADMIT_BUCKETS)
+#define AGX_D3D12_JOB_SEAL_VALUES (2u + AGX_D3D12_JOB_ADMIT_SEALS + AGX_D3D12_JOB_ADMIT_ARGS)
 static inline void AgxD3d12JobAdmitValues(const AGX_D3D12_JOB_ADMISSION *a, unsigned position,
                                           unsigned values[AGX_D3D12_JOB_ADMIT_VALUES]) {
   unsigned b, at = 4u;
@@ -1605,6 +1607,12 @@ static inline void AgxD3d12JobAdmitValues(const AGX_D3D12_JOB_ADMISSION *a, unsi
   values[3] = a->Renders;
   for (b = 0; b < AGX_D3D12_JOB_ADMIT_BUCKETS; ++b) values[at++] = a->Real[position][b];
   for (b = 0; b < AGX_D3D12_JOB_ADMIT_BUCKETS; ++b) values[at++] = a->NoPrelude[position][b];
+}
+static inline void AgxD3d12JobSealValues(const AGX_D3D12_JOB_ADMISSION *a, unsigned position,
+                                         unsigned values[AGX_D3D12_JOB_SEAL_VALUES]) {
+  unsigned b, at = 2u;
+  values[0] = AGX_D3D12_JOB_ADMIT_VERSION;
+  values[1] = position;
   for (b = 0; b < AGX_D3D12_JOB_ADMIT_SEALS; ++b) values[at++] = a->Seal[position][b];
   for (b = 0; b < AGX_D3D12_JOB_ADMIT_ARGS; ++b) values[at++] = a->Args[position][b];
 }

@@ -62,6 +62,7 @@ struct agx_context {
    uint32_t windows_cdm_jobs[13];
    unsigned windows_cdm_precomp, windows_cdm_blit;
    uint32_t windows_cdm_kinds[25];
+   unsigned windows_cdm_total, windows_cdm_resolve;
 };
 struct agx_encoder {uint8_t *current, *end;};
 struct agx_batch {
@@ -71,6 +72,7 @@ struct agx_batch {
    unsigned windows_cdm_lean_writer;
    unsigned windows_cdm_job_launches, windows_cdm_job_apps, windows_cdm_job_omitted;
    unsigned windows_cdm_job_blits, windows_cdm_job_others, windows_cdm_job_prog_more;
+   unsigned windows_cdm_job_resolves, windows_cdm_stream_unexplained;
    unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];
 };
 static struct agx_device *agx_device(struct agx_screen_stub *s) {return &s->dev;}
@@ -82,8 +84,8 @@ LAUNCH_INTERNAL
 FINISH
 static uint32_t stream[4096], reference[4096];
 static struct agx_screen_stub screen = {{AGX_CHIP_G13G}};
-static struct agx_context ctx = {{&screen}, 0, 0, {0, 0, 0, 0}, {0}, 0, 0, {0}};
-static struct agx_batch batch = {&ctx, {(uint8_t *)stream, (uint8_t *)(stream + 4096)}, NULL, 0, 0, 0, 0, 0, 0, 0, {0}, {0}};
+static struct agx_context ctx = {{&screen}, 0, 0, {0, 0, 0, 0}, {0}, 0, 0, {0}, 0, 0};
+static struct agx_batch batch = {&ctx, {(uint8_t *)stream, (uint8_t *)(stream + 4096)}, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}};
 static char pattern[64];
 static uint32_t *ref = reference;
 static unsigned launches;
@@ -124,7 +126,10 @@ int main(void)
    launch(memory, false);                                /* G */
    next_precomp = 8; launch(0, false);                   /* program 7 again */
    next_precomp = 3; launch(0, false); next_precomp = 0; /* program 2 */
+   ctx.windows_cdm_resolve = 1;                          /* of a query resolve: */
    next_blit = 1; launch(0, false); next_blit = 0;       /* a compute blit */
+   ctx.windows_cdm_resolve = 0;
+   assert(agx_win32_cdm_unexplained(&batch) == 3);       /* C and two programs, not the resolve */
    launch(0, false);                                     /* another driver launch (e.g. geometry) */
    launch(memory, true);                                 /* H: indirect grid */
    launch(memory, false);                                /* I */
@@ -153,6 +158,9 @@ int main(void)
       printf(" %u", ctx.windows_cdm_kinds[i]);
    printf("\n");
    assert(!batch.windows_cdm_job_launches && !batch.windows_cdm_job_omitted);
+   /* R5 overlap: the submission hook runs after this reset and reads the latched count */
+   assert(!batch.windows_cdm_job_resolves && batch.windows_cdm_stream_unexplained == 4);
+   assert(ctx.windows_cdm_total == 13);
    return 0;
 }
 '''
@@ -436,6 +444,7 @@ class LeanCdmBarrier(unittest.TestCase):
         self.assertIn('batch->windows_cdm_lean = NULL;', init)
         for field in ('launches', 'apps', 'omitted'):
             self.assertIn('batch->windows_cdm_job_%s = 0;' % field, init)
+        self.assertIn('batch->windows_cdm_job_resolves = batch->windows_cdm_stream_unexplained = 0;', init)
         flush = function(self.pipe, 'static void\nagx_flush_compute(')
         self.assertLess(flush.index('agx_win32_cdm_batch_finish(batch);'),
                         flush.index('CDM_STREAM_TERMINATE'))
@@ -444,7 +453,7 @@ class LeanCdmBarrier(unittest.TestCase):
         self.assertTrue(batch.endswith('unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];'))
         context = self.header[self.header.index('\nstruct agx_context {'):]
         context = context[:context.index('\n};')]
-        self.assertTrue(context.endswith('uint32_t windows_cdm_kinds[25];'))
+        self.assertTrue(context.endswith('unsigned windows_cdm_total, windows_cdm_resolve;'))
         self.assertIn('#define AGX_WIN32_CDM_KIND_WORDS (1 + AGX_WIN32_CDM_KIND_JOB_WORDS * AGX_WIN32_CDM_KIND_SLOTS)',
                       (WINSYS / 'agx_win32_cdm_barrier.h').read_text())
         barrier_h = (WINSYS / 'agx_win32_cdm_barrier.h').read_text()

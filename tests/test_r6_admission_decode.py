@@ -1,4 +1,4 @@
-"""OV6C verdict decoder (tools/agx_r6_admission_decode.py), receipt v1 and v2.
+"""OV6C verdict decoder (tools/agx_r6_admission_decode.py), receipt v1, v2 and v3.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 The bench's next step is chosen by this decoder: 0 % admitted with reason 9 must read UNROLL,
@@ -83,6 +83,50 @@ class Decode(unittest.TestCase):
         self.assertEqual(self.verdict(['measure-soft-faults hr=0 qpc=1 00000001\n'])[0], 'NO_RECEIPT')
 
 
+class DecodeV3(unittest.TestCase):
+    """v3 rows of at most 32 words: the seal and the proof rows join the admission row before them"""
+    @staticmethod
+    def row(tag, vals):
+        assert len(vals) <= 32
+        return words(vals).replace(d.TAG, tag, 1)
+
+    def block(self, ex, real, seal=None, proof=None, pair=None):
+        out = []
+        for p in range(8):
+            r = real if p == 2 else [0] * 10
+            out.append(self.row(d.TAG, [3, p, ex, ex * 4] + r + r))
+            if p == 2 and seal:
+                out.append(self.row(d.SEAL_TAG, [3, p] + seal))
+            if proof:
+                out.append(self.row(d.PROOF_TAG, [1, p, ex, ex * 4] + (proof if p in (2, 7) else [0] * 16) +
+                                    (pair or [0] * 8)))
+        return out
+
+    def verdict(self, lines):
+        buf = io.StringIO()
+        return d.report(d.last_block(lines), 2, out=buf), buf.getvalue()
+
+    def test_seal_row(self):
+        name, text = self.verdict(self.block(64, folded(64), seal=[0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 64]))
+        self.assertEqual(name, 'FOLDED_NO_ARGS_DEPENDENCY_UNROLL_VALID')
+        self.assertIn('folded_seal[target=64]', text)
+        # without its seal row a folded block decides nothing
+        self.assertEqual(self.verdict(self.block(64, folded(64)))[0], 'FOLDED_UNDECIDED')
+
+    def test_before_and_after(self):
+        real = [0] * 10
+        real[7] = 64
+        proof = [60] + [0] * 9 + [4] + [0] * 5
+        lines = self.block(64, real, proof=proof, pair=[0xab, 2, 64, 1, 0xab, 1, 512, 1])
+        name, text = self.verdict(lines)
+        self.assertIn('pos2 real[r12_global_uav=64]', text)
+        self.assertIn('pos2 proof[free=60 r10_conflict=4] last_conflict vertex heap=000000ab at256=2 bytes=64', text)
+        self.assertEqual(d.last_block(lines)[7]['proof'], proof)  # rows after the last admission row
+        # a proof row of another position is not taken
+        lines = [self.row(d.TAG, [3, 0, 1, 1] + real + real), self.row(d.PROOF_TAG, [1, 5, 1, 1] + proof + [0] * 8)]
+        self.assertNotIn('proof', list(d.rows(lines))[0])
+
+
 class SealWiring(unittest.TestCase):
     """the PF1 seal-cause bits reach the receipt and decide nothing"""
     ROOT = Path(__file__).resolve().parents[1] / 'drivers/apple-agx/mesa/winsys'
@@ -101,7 +145,7 @@ class SealWiring(unittest.TestCase):
         self.assertGreater(at, emit.index('   if (reason) {\n      agx_win32_fold_refused(ctx, reason);'))
         batch = (self.ROOT / 'agx_win32_gpuva_batch.c').read_text()
         self.assertIn('agx_win32_fold_kind(batch) |\n                                agx_win32_fold_seal_kind(batch));', batch)
-        self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch))', batch)  # compute kind unchanged
+        self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch) | agx_win32_expansion_kind(batch) |', batch)  # compute kind unchanged
         cpp = (self.ROOT / 'agx_d3d12_windows.cpp').read_text()
         self.assertIn('const unsigned seal = (kind >> 10) & 7u;', cpp)
         # 0x400 >> 8 = 4: neither the prelude bit (1) nor AGX_D3D12_JOB_FOLDED (2)

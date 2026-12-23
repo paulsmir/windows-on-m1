@@ -101,6 +101,17 @@ void AgxD3d12OwnerJobHeapBytes(unsigned long long (*Bytes)(const void *Heap));
  * elements, Below: that slot is below its Gallium vertex-buffer count
  * (AgxD3d12JobCrossVbDraw; once per draw). */
 void AgxD3d12OwnerJobHeapResource(void *(*Resource)(const void *Heap));
+/* R5 overlap (agx_d3d12_ta_proof.h), only for the proof: HeapAlias says
+ * whether other heaps may map a heap's memory (AGX_D3D12_TA_HEAP_*); TaRange
+ * is an access of the active draw (Dispatch 0) or dispatch (1) that the job
+ * tracker does not record (a UAV's counter); TaTableReads: the active
+ * dispatch stores through no descriptor table; ResolveWrite: the active
+ * query resolve writes exactly [Lo, Hi) of Heap. */
+void AgxD3d12OwnerJobHeapAlias(unsigned (*Alias)(const void *Heap));
+void AgxD3d12OwnerJobTaRange(unsigned Dispatch, const void *Heap, unsigned long long Lo, unsigned long long Hi,
+                             unsigned Flags);
+void AgxD3d12OwnerJobTaTableReads(void);
+void AgxD3d12OwnerJobResolveWrite(const void *Heap, unsigned long long Lo, unsigned long long Hi);
 void AgxD3d12OwnerJobVbDraw(unsigned Skipped, const void *Heap, unsigned Slot, unsigned Elements, unsigned Below);
 /* OV5 receipt:the active dispatch accesses [Lo, Hi) of Heap (Flags bit 0: may write) */
 void AgxD3d12OwnerJobDispatchRange(const void *Heap, unsigned long long Lo, unsigned long long Hi, unsigned Flags);
@@ -185,6 +196,10 @@ typedef struct {
   struct dxbc_binding_map Bindings; /* C17: immutable SM5.1 semantic-to-slot map */
   uint8_t UavDimensions[DXBC_UAV_DIMENSION_SLOTS];
   uint8_t SrvDimensions[DXBC_RESOURCE_SLOTS]; /* C19: owned direct-slot requirements */
+  /* R5 overlap (job-tracker ranges only, never the command stream): the u#
+   * slots this program stores nothing to and DXBC_NIR_NO_TABLE_STORE
+   * (dxbc_nir_uav_no_store). 0, as in a zeroed struct: may write. */
+  uint32_t UavNoStore;
 } AGX_D3D12_COMPUTE;
 HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, AGX_D3D12_COMPUTE *Compute);
 /* C65V: AGX_D3D12_SHADER_MINMAX translates heap samples with the min/max

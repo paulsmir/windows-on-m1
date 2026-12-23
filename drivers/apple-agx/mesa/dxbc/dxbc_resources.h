@@ -16,6 +16,8 @@ enum dxbc_srv_dimension {
    DXBC_SRV_1D_ARRAY = 6,
 };
 #define DXBC_UAV_DIMENSION_SLOTS 8
+/* dxbc_nir_uav_no_store (dxbc_to_nir.h), next to one bit per u-slot */
+#define DXBC_NIR_NO_TABLE_STORE 0x80000000u
 enum dxbc_uav_dimension {
    DXBC_UAV_UNUSED = 0,
    DXBC_UAV_OTHER = 1,

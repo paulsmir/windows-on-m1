@@ -32,6 +32,8 @@ def project_state_header(h):
              '   unsigned windows_cdm_job_launches, windows_cdm_job_apps, windows_cdm_job_omitted;\n'
              '   /* LAUNCH-KINDS: this CDM stream\'s driver launches by kind (receipt only) */\n'
              '   unsigned windows_cdm_job_blits, windows_cdm_job_others, windows_cdm_job_prog_more;\n'
+             '   /* R5 overlap: its query-resolve copies, and (set when the stream ends) its unexplained launches */\n'
+             '   unsigned windows_cdm_job_resolves, windows_cdm_stream_unexplained;\n'
              '   unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];\n};')
     h = once(h, '   struct agx_scratch scratch_cs;\n};',
              '   struct agx_scratch scratch_cs;\n\n'
@@ -46,7 +48,9 @@ def project_state_header(h):
              '   /* LAUNCH-KINDS: the precompiled program being launched + 1 (agx_launch_precomp), a compute blit\n'
              '    * being launched, and the per-job kinds since the last receipt (AGX_WIN32_CDM_KIND_WORDS) */\n'
              '   unsigned windows_cdm_precomp, windows_cdm_blit;\n'
-             '   uint32_t windows_cdm_kinds[25];\n};')
+             '   uint32_t windows_cdm_kinds[25];\n'
+             '   /* R5 overlap: every CDM launch of the context, and a ResolveQueryData being replayed */\n'
+             '   unsigned windows_cdm_total, windows_cdm_resolve;\n};')
     h = once(h, '#include "agx_win32_stream_scratch.h"',
              '#include "agx_win32_stream_scratch.h"\n\n'
              '/* rc101: the full barrier ends every CDM stream (agx_state.c) */\n'
@@ -127,6 +131,7 @@ def project_batch(s):
                 '   batch->incoherent_writes = false;\n   batch->windows_cdm_lean = NULL;\n'
                 '   batch->windows_cdm_job_launches = 0;\n   batch->windows_cdm_job_apps = 0;\n'
                 '   batch->windows_cdm_job_omitted = 0;\n'
+                '   batch->windows_cdm_job_resolves = batch->windows_cdm_stream_unexplained = 0;\n'
                 '   batch->windows_cdm_job_blits = batch->windows_cdm_job_others = batch->windows_cdm_job_prog_more = 0;\n'
                 '   for (unsigned k = 0; k < 4; ++k) batch->windows_cdm_job_prog[k] = batch->windows_cdm_job_prog_n[k] = 0;\n'
                 '   agx_bo_unreference(dev, batch->sampler_heap.bo);\n')

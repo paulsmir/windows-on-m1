@@ -316,7 +316,7 @@ fold:
 static struct agx_batch *
 agx_win32_before_linked(struct agx_context *ctx, struct agx_batch *render)
 {
-   if (!agx_win32_expand_before_enabled() || !ctx->windows_expand_before ||
+   if (!ctx->windows_expand_before ||
        !agx_win32_expand_seal_linked(render))
       return NULL;
    struct agx_batch *expand = agx_win32_expand_linked(render);
@@ -405,7 +405,7 @@ agx_win32_stream_flush_inputs(struct agx_context *ctx,
       agx_win32_expand_prepare(ctx);
    /* B-E: only when Wb holds the render target alone (it wrote neither the
     * arguments nor the count) and the owner's gate said HOIST */
-   const bool before = fold && agx_win32_expand_before_enabled() && ctx->windows_expand_before &&
+   const bool before = fold && ctx->windows_expand_before &&
                        !agx_win32_fold_writer(ctx, fold, in->buffer) &&
                        !(in->indirect_draw_count &&
                          agx_win32_fold_writer(ctx, fold, in->indirect_draw_count));

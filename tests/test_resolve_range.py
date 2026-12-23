@@ -159,6 +159,7 @@ static int AgxWin32AsahiQueryResolveCopyRange(pipe_context *, pipe_query **q, un
  for (unsigned i = 0; i < n; ++i) assert(q[i]->type == PIPE_QUERY_PIPELINE_STATISTICS_SINGLE);
  return range_launch(q, n, dst, at); }
 int AgxWin32AsahiQueryGroupBegin(pipe_context *, unsigned, pipe_query **, unsigned) { return 0; }
+void AgxWin32AsahiContextResolving(pipe_context *, int) {}
 """
         program = r"""
 static void dump(const char *tag, pipe_resource &r, unsigned before) {

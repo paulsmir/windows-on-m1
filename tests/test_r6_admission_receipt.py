@@ -57,7 +57,7 @@ int main(void) {
   assert(AgxD3d12JobAdmitExecution(&a) == 1u && a.Real[0][1] == 1u && a.Executions == 2u);
   assert(AgxD3d12JobAdmitExecution(&a) == 0u && a.Executions == 2u); /* empty execution */
   AgxD3d12JobAdmitValues(&a, 2u, row);
-  assert(row[0] == 2u && row[1] == 2u && row[2] == 2u && row[3] == 5u && row[4 + 1] == 1u && row[4 + 10 + 2] == 1u);
+  assert(row[0] == 3u && row[1] == 2u && row[2] == 2u && row[3] == 5u && row[4 + 1] == 1u && row[4 + 10 + 2] == 1u);
   assert(AgxD3d12JobAdmitBucket(11u) == 3u && AgxD3d12JobAdmitBucket(6u) == 4u && AgxD3d12JobAdmitBucket(1u) == 5u &&
          AgxD3d12JobAdmitBucket(2u) == 6u && AgxD3d12JobAdmitBucket(12u) == 7u && AgxD3d12JobAdmitBucket(13u) == 8u &&
          AgxD3d12JobAdmitBucket(7u) == 9u);
@@ -93,7 +93,10 @@ int main(void) {
     assert(a.Renders == before + AGX_D3D12_JOB_ADMIT_POSITIONS + 2u);
   }
   a.Real[0][0] = 0xffffffffu; AgxD3d12JobAdmitCount(&a.Real[0][0]); assert(a.Real[0][0] == 0xffffffffu);
-  assert(AGX_D3D12_JOB_ADMIT_VALUES == 36u);
+  assert(AGX_D3D12_JOB_ADMIT_VALUES == 24u && AGX_D3D12_JOB_SEAL_VALUES == 14u); /* the log drops a row above 32 */
+  a.Seal[3][7] = 5u; a.Args[3][0] = 6u; a.Args[3][3] = 7u;
+  AgxD3d12JobSealValues(&a, 3u, row);
+  assert(row[0] == 3u && row[1] == 3u && row[2 + 7] == 5u && row[10] == 6u && row[13] == 7u);
   return 0;
 }
 '''

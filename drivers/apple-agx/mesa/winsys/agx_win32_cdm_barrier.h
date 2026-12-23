@@ -242,6 +242,9 @@ agx_win32_cdm_before_launch(struct agx_batch *batch, uint32_t *out,
                             enum agx_chip chip, unsigned mode, unsigned cls)
 {
    ++batch->windows_cdm_job_launches;
+   ++batch->ctx->windows_cdm_total;
+   if (!(cls & AGX_WIN32_CDM_APP) && batch->ctx->windows_cdm_resolve)
+      ++batch->windows_cdm_job_resolves;
    if (cls & AGX_WIN32_CDM_APP)
       ++batch->windows_cdm_job_apps;
    else if (agx_win32_cdm_job_receipt())
@@ -281,6 +284,16 @@ agx_win32_cdm_after_launch(struct agx_batch *batch, uint32_t *out,
    uint32_t *end = agx_win32_cdm_lean_barrier(out, agx_win32_lean_cdm_bits(cls));
    memcpy(&batch->ctx->windows_cdm_barriers[3], out, sizeof(uint32_t));
    return end;
+}
+
+/* R5 overlap (agx_d3d12_ta_proof.h): launches of this CDM stream that are
+ * neither an application dispatch nor the native copy of a ResolveQueryData
+ * (ctx->windows_cdm_resolve, set by the D3D12 owner around the resolve). They
+ * write memory the D3D12 replay did not name. */
+static inline unsigned
+agx_win32_cdm_unexplained(const struct agx_batch *batch)
+{
+   return batch->windows_cdm_job_launches - batch->windows_cdm_job_apps - batch->windows_cdm_job_resolves;
 }
 
 /* The job's counts into the receipt ring (APPLE_AGX_D3D12_CDM_JOB_RECEIPT). */
@@ -329,6 +342,9 @@ agx_win32_cdm_finish(struct agx_batch *batch, enum agx_chip chip)
       ++batch->ctx->windows_cdm_barriers[1];
    }
    agx_win32_cdm_record_job(batch);
+   /* the submission of this stream reads it after this reset */
+   batch->windows_cdm_stream_unexplained = agx_win32_cdm_unexplained(batch);
+   batch->windows_cdm_job_resolves = 0;
    batch->windows_cdm_job_launches = 0;
    batch->windows_cdm_job_apps = 0;
    batch->windows_cdm_job_omitted = 0;

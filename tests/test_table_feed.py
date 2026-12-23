@@ -47,7 +47,7 @@ def check_owner(owner):
         bad.append('feed word')
     if 'return owner_table_feed_env() && owner_job_receipt_enabled() ? TRUE : FALSE;' not in feed:
         bad.append('feed needs the receipt environment')
-    if 'return AgxD3d12OwnerJobTablePlacement() || AgxD3d12OwnerJobTableFeed() ? TRUE : FALSE;' not in sink:
+    if 'return AgxD3d12OwnerJobTablePlacement() || AgxD3d12OwnerJobTableFeed() || AgxWin32Ov5Feature ? TRUE : FALSE;' not in sink:
         bad.append('sink')
     if 'return AgxWin32Ov2CrossFeature && AgxD3d12OwnerJobBarriersEnabled() ? TRUE : FALSE;' not in place:
         bad.append('placement changed')
