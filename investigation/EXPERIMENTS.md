@@ -109707,3 +109707,60 @@ EXP3241 HARDWARE ACTUAL 2026-12-23T09:46Z: VALID. The cost model is UNDECIDED by
 - MEMORY: first process 3571 MB before the step, 4237 MB after it; the later processes started at 4557 and 4560 MB without the step.
 - LIMITS: paired time of one kernel's job each, not a frame rate.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3242 HARDWARE BEFORE 2026-12-23T10:29:44Z:
+KIT-STD3097-71251aa53 BEFORE: candidate boot of 30.0.3097.0 over STANDING 30.0.3088.0, ONE boot, KEEP-on-pass (architect order 2026-12-23).
+Candidate 30.0.3097.0 = AGX-S97-71251aa53-signed (source 71251aa53a0c21ed637d3bff8888b778afc293ee), SHA256SUMS sha256 a75e8a7b2b6890d2c6fc6f88ddc1a9afc8bf2da27312b60dda0ddb075b1e2bb9, build receipt a3315737.
+Base = STANDING 30.0.3088.0 (BASE-3088-bench, sheet 4db04a66..., source c0429409d79d72cefa4ca7f9c00103330e14f298) on the standing pair (m1n1 23e826a5 + Mu 170a91b4).
+Kit derived from the sealed 3094 promotion kit (EXP3226) by kit3097-derive.py.
+
+CONTENT OF THE CANDIDATE over 3088 (UMD, compiler and tests; no KMD file; 46 files changed, 4315 insertions(+), 207 deletions(-)):
+ A. everything that the rejected package of EXP3226 carried: 1. L1 (wait slots) and L2a (jump cost 4) on by default; 2. buffer views whose start is not on a
+ 16-byte boundary read the elements they name; 3. SRV-1: raw and structured SRVs as shader buffers, on by default (APPLE_AGX_D3D12_SRV_SSBO=0 turns it off);
+ 4. unique last comparison in three compiler sorts; 5. 12-byte texel buffer reads past the end return zero.
+ B. new: typed buffer UAV loads and stores add the start of their view (SRV2D). Always on.
+ C. new, OFF by default and OFF in this run: APPLE_AGX_RA_DEMAND, APPLE_AGX_NARROW_TEX, APPLE_AGX_SCHED_TIGHT, APPLE_AGX_SHARED_MIX. Every GravityMark script clears them.
+
+HYPOTHESIS: the package passes every gate below, SRV2D included, and is not slower than 3088 in GravityMark.
+WHY THIS HYPOTHESIS:
+1. EXP3226: the package without B failed only SRV2D (suite arm64 125 / 1, 52 wrong words, the same as on 3088). B is the change for exactly that step, with a host
+   test on the step's own shader.
+2. EXP3218 (L1 + L2a, off/on/on/off pair): FULL +0.45 %, PERF +0.59 %, INCLUDE=YES.
+3. With the switches off, all 182 captured GravityMark compute shaders (every row of the reference) compile to the same bytes and statistics as without B and C
+   (host, checked twice: architect with SRV-1 on and off, bench with 26 pixel shaders as well).
+ATOMIC CONTRACT: none -- one package swap (3088 -> 3097). The package collects independent changes on the architect's order; each has its own evidence
+(pair EXP3218 for L1 + L2a, probe steps SRV1 / SRV2 for the view fixes and SRV-1). A FULL difference against 3088 is therefore a package figure only.
+WINDOWS CONTRACT: a D3D12 buffer view starts at FirstElement * element size; typed, raw and structured views name exactly those bytes.
+AGX/ASAHI CONTRACT: the texture descriptor holds address >> 4; the low 4 bits of the start must reach the shader another way (buffer_offset_sw).
+TRANSLATION: the remainder of the view start is kept in buffer_offset_sw; raw and structured SRVs go through the shader-buffer path.
+WHAT IS STILL UNKNOWN: whether SRV2D passes on the GPU; the package's GravityMark figure with SRV-1 on.
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the offline 3097 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, then:
+suite x64 and x86 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE: ref/gm-receipts-3097.json (line 1, sha256 4ec1524aaf7e3ba001bb449a274c4b21994e4cec526760bbd543972f3ee045dd): 177 of 180 compute rows, JUDGED (every row equal, same hash set). The real EXP3218
+logs with L1 + L2a on (p2, p3) match it in all 176 compiled rows plus one cache hit; the logs with them off (p1, p4) differ in 160 rows. NOT JUDGED, printed only:
+compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191 (EXP3218 with L1 + L2a on: instrs 2992, 2275, 5235, 5718).
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (unchanged): p1 span <= 10572.0 ms (10322.0 + 250); p1 sum / 10474.2 <= 1.17; otherwise LAUNCH_FAIL.
+EDGE HOLD (new): no GravityMark process starts when it would still run at the guest's hourly Edge update task (:48:38); the kit waits until :48:55 and repeats the
+memory and quiet checks. In EXP3239 a 0.66 s stall fell together with that task (cause not proven). The arm script refuses a start below 8192 MB free on C:.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3088 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3097 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3088 restaged from BASE-3088-bench: end=RESTAGED_3088; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3088 (BASE-3088-bench); BASE-3086-bench as the older one.
+REPORTED, NOT JUDGED: FULL scores, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye with EXP3225).
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S97-71251aa53-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3242):
+- Kit KIT-STD3097-71251aa53 SHA256SUMS c718453752852f965619e5db27c5e08c3e63ce401c1ffde9a6fbed705839297f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S97-71251aa53-signed/package, SHA256SUMS a75e8a7b2b6890d2c6fc6f88ddc1a9afc8bf2da27312b60dda0ddb075b1e2bb9. Run: CAND_DIR=<experiments>/AGX-S97-71251aa53-signed/package promo-boot.sh 3242 3241 EXP3241-k1 (chain3242, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3241-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3242.sh sha256 b81f44383308c97d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 73fa0ee6f.
