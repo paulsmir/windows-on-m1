@@ -108916,3 +108916,13 @@ SRV width boot on STANDING 3088 (follow-up of EXP3221): how wide is the lost vie
 - The same boot binds the 3088 restaged by the EXP3222 rollback. Launch: ordered end of EXP3222, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3223 EXP3223-std.
 - Expected boot: CONTRACT_CHECKS PASS, APPL0002 OK 30.0.3088.0. Recovery: bench rules, standing pair; the guest stays up on 3088. Evidence .local/experiments/EXP3223-std/evidence/srv1/.
 - Launcher launch-kbd3223.sh sha256 a4b205c59691f7c9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 98987bd37.
+
+EXP3223 ACTUAL 2026-12-23T01:02Z: CONFIRMED on hardware. On standing 3088, every kind of buffer view the probe checks loses the low 4 bits of its start address, for reads and for writes. SRV-1 repairs only a part.
+- Boot: 3088 bound (NETGATE 01:00:58Z), resets 0, TDR 0, bugcheck 0, crash dumps 2 before and after both runs. Guest left up on 3088. Both runs VALID (switch word unset, then 1; seven verdicts each). Files p1off.txt f36933c3, p2on.txt 17b9b733.
+- Switch off: SRV1A FAIL, SRV1B PASS, SRV1C PASS, SRV2A FAIL, SRV2B FAIL, SRV2C FAIL, SRV2D FAIL. As expected by line 1.
+- SRV-1 on: SRV1A, SRV1B, SRV1C PASS, SRV2A FAIL, SRV2B PASS, SRV2C FAIL, SRV2D FAIL. One difference from the expectation: SRV2B (structured SRV at t17) passes, so the limit below t16 in the EXP3221 NOTE is not right as written. Reason not known.
+- Wrong words, DXBC / DXIL: off typed 101 / 93, t17 42 / 42, table 63 / 63, stores 52 / 52. On typed 109 / 85, t17 0 / 0, table 63 / 63, stores 52 / 52.
+- The typed count is not stable (101, 93, 109, 85) while all other counts repeat. Not explained; the switch should not touch typed views.
+- SRV2D, the most serious part: stores through a typed UAV land in front of the view. Word 8192 lies outside the view and must stay 0, but holds 0xb0000000; every store is shifted by the lost bytes. So the defect also writes over neighbouring data, inside the same buffer in this probe.
+- Defect class: STANDING 3088, any D3D12 program whose buffer view starts off a 16-byte boundary. Fix is in work by line 1 (remainder into buffer_offset_sw).
+- Guest program list (inventory.txt 44024f1a, 460 lines): D3D11 smoke, fl111, fl11 and D3D9 probes are present in icd-sys. The D3D12 sample programs and ModelViewer are NOT on the guest any more.
