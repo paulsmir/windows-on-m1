@@ -109434,3 +109434,14 @@ BENCH ADDENDUM (EXP3235):
 - Guest: the EXP3234-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3235.sh sha256 f1df80853cd8aeaf (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 6288e3b82.
+
+EXP3235 HARDWARE ACTUAL 2026-12-23T07:05Z: VALID. The rule is SUPPORTED: with the scheduler bound to the register demand (TI) fc968f7a is 0.0382 +- 0.0012 ms per frame faster than LAT0, the code without the scheduler, at the same 72 registers.
+- Chain 06:41:02Z start, 07:05:40Z end, package 30.0.3091.0, kit 6aecf630. Suite 119 PASS, 0 FAIL. GPU resets none. All 14 files PASS_SORTED. No low-memory wait in either process.
+- fc968f7a, base LAT0, 464 blocks, noise LAT0b-LAT0 +0.0005 +- 0.0006: TI -0.0382 +- 0.0012 GAIN, TI8 -0.0359 +- 0.0012 GAIN, TIFWD -0.0244 +- 0.0009 GAIN, TINLFWD -0.0211 +- 0.0008 GAIN, PAD +0.3145 +- 0.0090. TI against A: -0.1194 +- 0.0031.
+- 7aa43c6c, base DEM, 468 blocks, noise DEMb-DEM -0.0014 +- 0.0013: TI +0.0308 +- 0.0014 LOSS, TISPL +0.0355 +- 0.0016 LOSS, TIFWD +0.0081 +- 0.0013 LOSS, TIORD +0.0079 +- 0.0014 LOSS, PAD +0.7190 +- 0.0191.
+- READING: the rule uses the bound order only where it needs fewer registers than the wide one. On fc968f7a it does (80 to 72). On 7aa43c6c both need 72, so the rule keeps the wide order there; the losses above show that this guard is needed.
+- CONTROLS against older runs, checked before the numbers were read as a result: DEM against A -0.2404 +- 0.0064 (EXP3229 -0.2384, EXP3230 -0.2410), LAT0 against A -0.0814 +- 0.0022 (EXP3230 -0.0822, EXP3231 -0.0815), PAD against A +0.4797 (+0.4817, +0.4801) and +0.2330 (+0.2328, +0.2327). The memory step has no visible effect on the paired numbers.
+- MEMORY: first process 3767 MB before the step, 4247 MB after it, started at 4248 MB; the timing process started at 4354 MB without the step.
+- The uncounted numbers of EXP3232 agree (TI -0.0393 and +0.0299).
+- LIMITS: paired time of one kernel's job each, not a frame rate. The gain over the 80-register default (about 0.077 ms with EXP3230's LAT0 step) is a sum over two runs, not a paired value.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
