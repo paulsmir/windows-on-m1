@@ -108822,3 +108822,17 @@ EXP3220 ACTUAL 2026-12-23T00:20Z: NO DATA. The first GravityMark process never s
 - MISLEADING LINE: KIT_STOP says GPU reset receipt unreadable. That is wrong: the guard looked for the receipts of a run that had not started. The receipts read right after it say GPU_RESET none.
 - Guest healthy: no GPU reset, TDR 0, bugcheck 0, crash dumps 2 before and after. Rollback guard ACCEPT, restore PASS, 30.0.3088.0 staged, binds at the next boot.
 - FIX for the rerun (bench, kit only): the memory gate waits up to 600 s, the threshold stays 3700 MB; a process that did not start stops the kit with its own reason.
+
+EXP3221 HARDWARE BEFORE 2026-12-23T00:21:23Z:
+SRV-1 probe boot on STANDING 3088 (architect order 2026-12-23, probe from line 1): null views and out of range reads of raw and structured buffer SRVs, without and with the switch, then the D3D12 suite with the switch. No GravityMark.
+- VARIABLE CHANGED: one environment word of the probe process, APPLE_AGX_D3D12_SRV_SSBO: run 1 absent, run 2 = 1. Same boot, same exe agx_d3d12_probe_srv1_arm64.exe (146e2fbb, gpu/srv1-probe bcccbbced), arguments: only SRV1.
+- HYPOTHESIS (labelled): with the switch on, null views and out of range reads give 0 as D3D12 requires. WHY THIS HYPOTHESIS: (1) by source each 32-bit component is range checked by itself, with the pass that already guards our UAV reads; (2) by source a null view binds nothing at its slot, so its size is 0;
+  (3) EXP3219 passed the full suite 119/0 with the switch on.
+- WHAT IS STILL UNKNOWN: hardware behavior of exactly these reads; the suite reaches SRV-1 in 3 of 66 shaders only.
+- Reference: line 1 reports that all three verdicts pass on Microsoft's software renderer.
+- Validity: each probe run prints SRV1 APPLE_AGX_D3D12_SRV_SSBO= with unset (run 1) or 1 (run 2) and three verdict lines SRV1A, SRV1B, SRV1C. A missing line = no result. The exit code is always 0 and is not used.
+- Outcomes (line 1): all pass in both runs = SRV-1 passes this probe. A verdict fails in run 2 and passes in run 1 = the switch is wrong and stays off. A verdict fails in both = an older defect of ours. The suite with the switch must give 119/0.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: unchanged driver 30.0.3088.0; ATOMIC CONTRACT: none.
+- The same boot binds the 3088 restaged by the EXP3220 rollback. Launch: ordered end of EXP3220, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3221 EXP3221-std.
+- Expected: CONTRACT_CHECKS PASS, APPL0002 OK 30.0.3088.0. Recovery: bench rules, standing pair; the guest stays up on 3088. Evidence .local/experiments/EXP3221-std/evidence/srv1/.
+- Launcher launch-kbd3221.sh sha256 9caf3ffb486ab64e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f695b04ff.
