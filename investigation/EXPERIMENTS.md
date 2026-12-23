@@ -109943,3 +109943,37 @@ EXP3246 HARDWARE ACTUAL 2026-12-23T14:33:36Z: PIXSW NOT_DECIDED. The two compile
 
 EXP3247 NOTE 2026-12-23T14:43:58Z (chain hold, no launch): KIT-BRUN3100-f7e58aefa off boot armed 14:39:35Z; CHAIN3247_START 14:41:07Z; host samples 14:42:49Z, 14:43:05Z and 14:43:22Z HOSTSUITES7 NONE, but the guest Windows Update worker MoUsoCoreWorker=1 in all three
  (started 14:42:45Z guest time, after the Defender check) -> CHAIN3247_HOLD 14:43:22Z. Nothing staged or launched, the guest keeps 3098. Re-armed with the same chain (5be3567f) when the worker has ended; the Defender step is skipped by its knob, because it ran at 14:41:01Z and found 1.467.135.0 current.
+
+EXP3247 HARDWARE BEFORE 2026-12-23T14:56:52Z:
+KIT-BRUN3100-f7e58aefa BEFORE: MAP_RUN on or off, candidate 30.0.3100.0 over STANDING 30.0.3098.0, TWO boots of one kit (architect order 2026-12-23). The candidate is never kept.
+Candidate 30.0.3100.0 = AGX-S100-f7e58aefa-signed (source f7e58aefafe6d743f6bbaeaaf7377c2bda353586), SHA256SUMS sha256 236ab937eceb0095fad481ac7d2080747438bbeb5330052566e55df5cf858a80, build receipt b110c95a. KMD-only change over 3098 (21 files changed, 1294 insertions(+), 59 deletions(-)).
+m1n1 in BOTH boots: m1n1-c8caa0c4-l1prod.macho sha256 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694 (source c8caa0c4, first time on hardware); Mu 170a91b4.
+ONLY VARIABLE between the boots: the device value Wom1BrokerRun. BR_ROLE=off: REG_DWORD 0 (one page per broker call). BR_ROLE=on: value absent (default, up to 48 pages per call).
+HYPOTHESIS: mapping several pages with one hypervisor call makes the page mapping at the start of GravityMark at least 20 % shorter.
+WHY THIS HYPOTHESIS:
+1. Seven short runs without MAP_RUN (EXP3242, EXP3244, EXP3245) spend 2551.4 to 2682.2 ms in the bind part of buffer creation in the first 60 s (mapcost.py).
+2. The driver makes one broker call for every page there; the new call takes up to 48 pages.
+WINDOWS CONTRACT: unchanged. AGX/ASAHI CONTRACT: the same page table entries; m1n1 stays the only writer of the protected tables. TRANSLATION: runs of pages go to m1n1 in one
+MAP_RUN call; a page that does not fit a run uses the old call.
+WHAT IS STILL UNKNOWN: the cost of the hypervisor calls on hardware, and whether the new m1n1 call works there at all.
+ATOMIC CONTRACT: KMD and m1n1 change together because the driver uses the new call only when m1n1 has it; both boots carry both, so the pair compares the call alone.
+STEPS in each boot: gates and staging as KIT-STD3098; validity + the registry value of the role; suites arm64, x64, x86 126 / 0 BEFORE any timing; receipt; settle; perf gate p1 / p2 with the
+compile reference of 3098; MAP_POINT and STALL_POINT of both; receipt; FULL f1 / f2 with frame times, receipt after each; then 3098 is restaged.
+RECEIPT Wom1BrokerRunReceipt version 2, eight 64-bit words: version, bytes, pages per run, runs, pages in runs, fallback pages, uncertain calls, refused or lost calls.
+off must show 0 pages per run and 0 runs; on must show 48 and more than 0 runs. Missing or another version = the comparison is INVALID (kit stop). Uncertain calls not 0 = kit stop.
+READING (brun_read.py pair, after both boots, registered before the first):
+ LOSS: on FULL mean more than 0.3 % below off (comes first). MAPPING_FASTER: both on values of map_ms are at least 20 % below the lower off value. NO_MAPPING_GAIN: anything else.
+ An off map_ms outside 2450 to 2800 ms: MAP_OFF_RANGE OUTSIDE; the architect is told before the on boot is armed.
+REPORTED, NOT JUDGED: start gap, frames 2 and 3 of FULL, alloc_ms, wait_ms, span, FULL scores, refused calls, fallback pages.
+NOT RUN here (the later KEEP run covers them): buffer steps SRV1 / SRV2, D3D11, D3D9, ModelViewer, Portal 2, CS.
+FAILURE CRITERIA: any KIT_STOP; GPU reset, TDR, bugcheck, WER; suite failure; receipt stop. After a failure the second boot is not run.
+RECOVERY: m1n1 23e826a5 + Mu 170a91b4 with 3098 from BASE-3098-bench. After the second boot the Air is started once more on the standing pair.
+Evidence EXP<N>-brun. Self-test: selftest/run-selftest.sh.
+Run: CAND_DIR=<experiments>/AGX-S100-f7e58aefa-signed/package BR_ROLE=off|on bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3247):
+- Kit KIT-BRUN3100-f7e58aefa SHA256SUMS 82f0d139fcfb5c6ce8ef467071b6fd3a3dbeab39bca04291e267188b579bac1f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S100-f7e58aefa-signed/package, SHA256SUMS 236ab937eceb0095fad481ac7d2080747438bbeb5330052566e55df5cf858a80. Run: CAND_DIR=<experiments>/AGX-S100-f7e58aefa-signed/package BR_ROLE=off promo-boot.sh 3247 3245 EXP3245-std (chain3247, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the live EXP3245-std guest with 3098 bound (EXP3246 ran on it before). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3098.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Second start of this chain (first one held 14:43:22Z by the guest Windows Update worker, nothing launched). The Defender step is SKIPPED by its knob: it ran in the first start at 14:41:01Z and found definitions 1.467.135.0 current. The on boot skips it too while they are current.
+- Launcher launch-kbd3247.sh sha256 1f6563b43a3bd5da (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 29c94e8c7.
