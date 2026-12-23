@@ -37,7 +37,9 @@ def project_buffer_view_offset(state):
     does (hk_buffer_view.c), the address keeps the multiple of 16 and
     buffer_offset_sw the rest in elements; the buffer texture lowering adds it
     after its bounds check.  The search also covers 12-byte elements, whose
-    rest may need a step back over a 16-byte boundary.
+    rest may need a step back over a 16-byte boundary.  Known limit: a view of
+    the maximum size (2^28 elements) that also starts off a multiple of 16 can
+    lose its last elements, up to 15.
     """
     def once(text, old, new):
         if text.count(old) != 1:

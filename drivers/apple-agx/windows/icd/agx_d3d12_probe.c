@@ -7510,7 +7510,7 @@ static int srv2_view_offsets(ID3D12Device *device, ID3D12CommandQueue *queue, ID
         ID3D12CommandAllocator *allocator = NULL;
         ID3D12GraphicsCommandList *list = NULL;
         const UINT *out = NULL;
-        UINT wrong[4] = {0, 0, 0, 0};
+        UINT wrong[4] = {0, 0, 0, 0}, past[14] = {0};
         if (!uav || !readback) hr = E_FAIL;
         if (SUCCEEDED(hr)) hr = ID3D12Device_CreateDescriptorHeap(device, &heap_desc, &IID_ID3D12DescriptorHeap, (void **)&heap);
         if (SUCCEEDED(hr)) {
@@ -7574,9 +7574,12 @@ static int srv2_view_offsets(ID3D12Device *device, ID3D12CommandQueue *queue, ID
             }
             if (i < N2) want[6] = SRV1_WORD(half / 2) >> (half & 1 ? 16 : 0) & 0xffffu;
             if (i < NW4) want[13] = 0xB0000000u + i;
-            for (UINT w = 0; w < 14; ++w)
+            for (UINT w = 0; w < 14; ++w) {
+                /* wrong words past the end of their view, per output word: 0 expected there */
+                if (out[i * 16 + w] != want[w] && !want[w]) ++past[w];
                 if (out[i * 16 + w] != want[w] && wrong[rule[w]]++ < 4)
                     printf("SRV2%c %s thread %u word %u got 0x%08x want 0x%08x\n", "ABCD"[rule[w]], names[k], i, w, out[i * 16 + w], want[w]);
+            }
         }
         /* everything after the 512 output words: the stored elements, and zeros around them */
         for (UINT w = 512; SUCCEEDED(hr) && out && w < 16384; ++w) {
@@ -7588,6 +7591,8 @@ static int srv2_view_offsets(ID3D12Device *device, ID3D12CommandQueue *queue, ID
             ++ran;
             ID3D12Resource_Unmap(readback, 0, NULL);
         }
+        printf("SRV2 %s wrong past the end: r32=%u rg32=%u rgb32=%u r16=%u structured=%u table=%u\n", names[k], past[0],
+               past[1] + past[2], past[3] + past[4] + past[5], past[6], past[7] + past[8] + past[9], past[10] + past[11] + past[12]);
         printf("SRV2 %s wrong typed=%u t17=%u table=%u stores=%u hr=0x%08lx\n", names[k], wrong[0], wrong[1], wrong[2], wrong[3], (unsigned long)hr);
         for (UINT c = 0; c < 4; ++c) bad[c] += wrong[c];
         if (list) ID3D12GraphicsCommandList_Release(list);
