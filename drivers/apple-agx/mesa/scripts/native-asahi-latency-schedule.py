@@ -1228,6 +1228,20 @@ agx_win32_sched_order_selected(void)
    return agx_win32_mix() == 2 || agx_win32_tagged_switch_selected(&sw);
 }
 
+/* C-TIGHT, C-ORDER and C-ROW act on compute functions. APPLE_AGX_SCHED_PIXEL=1
+ * (exactly "1", read once, default off: not timed on hardware yet) lets the
+ * same steps with the same keep rules act on fragment functions too. */
+static bool
+agx_win32_sched_stage(mesa_shader_stage stage)
+{
+   static int pixel = -1;
+   if (pixel < 0) {
+      const char *env = getenv("APPLE_AGX_SCHED_PIXEL");
+      pixel = env && env[0] == '1' && !env[1];
+   }
+   return stage == MESA_SHADER_COMPUTE || (pixel && stage == MESA_SHADER_FRAGMENT);
+}
+
 /* C-TIGHT, on by default (EXP3244): APPLE_AGX_SCHED_TIGHT=0 (exactly "0", read once) is the kill switch. */
 static bool
 agx_win32_sched_tight_selected(void)
@@ -1657,7 +1671,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
    /* C-ROW skip: the ladder variants count the blocks the row pass would
     * rewrite (AGX_WIN32_SCHED_ROW_PROBE changes nothing else); ~0u = unknown */
    const unsigned row_probe =
-      nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW_PROBE : 0u;
+      agx_win32_sched_stage(nir->info.stage) && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW_PROBE : 0u;
    unsigned chosen_row_candidates = ~0u;
    for (unsigned i = 0; i < ARRAY_SIZE(ladder) && !kept_variant; ++i) {
       /* RC123: each step with phi-web reservation first; when that variant
@@ -1693,7 +1707,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
    /* C-TIGHT (default on, APPLE_AGX_SCHED_TIGHT=0 kills it, compute only): the kept full
     * distance within the pinned demand itself; fewer registers and no more raw
     * waits, else the wide variant stays */
-   if (kept_variant && nir->info.stage == MESA_SHADER_COMPUTE && !(chosen_target & AGX_WIN32_LATENCY_TIGHT) &&
+   if (kept_variant && agx_win32_sched_stage(nir->info.stage) && !(chosen_target & AGX_WIN32_LATENCY_TIGHT) &&
        agx_win32_sched_tight_selected()) {
       const unsigned target = chosen_target | AGX_WIN32_LATENCY_TIGHT;
       binary->size = start;
@@ -1729,9 +1743,9 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
    /* C-ROW (default on, APPLE_AGX_SCHED_ROW=0 kills it) rides the same extra compile, alone or with C-ORDER; one
     * keep rule and one receipt for the variant */
    const unsigned order_sel =
-      nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected() ? AGX_WIN32_SCHED_ORDER : 0u;
+      agx_win32_sched_stage(nir->info.stage) && agx_win32_sched_order_selected() ? AGX_WIN32_SCHED_ORDER : 0u;
    const unsigned row_sel =
-      nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW : 0u;
+      agx_win32_sched_stage(nir->info.stage) && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW : 0u;
    /* When the keep rule refuses C-ORDER with C-ROW, C-ROW alone is tried as
     * if C-ORDER were off (its skip and its receipt included): a refused
     * C-ORDER must not cost the kernel its C-ROW result. */
