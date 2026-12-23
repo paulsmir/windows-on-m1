@@ -108781,3 +108781,36 @@ EXP3219 ACTUAL 2026-12-23T00:01Z: SRV-1 suite on STANDING 30.0.3088.0: PASS. The
 - GPU resets 0, TDR 0, bugcheck 0, crash dumps 2 before and after.
 - LIMITS: only 3 of the 66 shaders change, so the suite exercises SRV-1 in few places. Null views and out of range reads are not tested here; line 1's probe step decides that. No timing was measured.
 - Guest stays up on 3088. Evidence .local/experiments/EXP3219-std/evidence/srv1/ (run.log, active.txt, both suite logs).
+
+EXP3220 HARDWARE BEFORE 2026-12-23T00:10:37Z:
+FAST3 (rerun of the EXP3217 questions with files that fit), three kernels in one timing process. Main question: does the size of our code slow the light loop of bdb1944a (C4, FOLD)? Diagnostic, frame-switched mode, never a promotion.
+- WHY AGAIN: EXP3217 gave no data because the driver refused files with another push_count. All 19 files now pass replace_check.py (push_count and rodata_base against the guest values, every rule of the driver's parser).
+  bdb1944a: push_count 370 is from the EXP3217 receipt, rodata_base 336 from line 1's offline compile with the Windows sort order; no receipt shows it, so a refusal there is still possible.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of the kernels 7aa43c6c, fc968f7a and bdb1944a, a new one every frame.
+- 7aa43c6c (8 entries): A, Acopy, L12, ORD, SSV, FWD (store forwarding), MIXN (ORD + SSV + FWD), PAD. fc968f7a (8): A, Acopy, L12, ORD, SSV, MIXN, PAD, L12b. L12b is the L12 file a second time: the noise at the
+  place where the variants are compared. FWD is missing on fc968f7a (276 uniforms, the guest has 274). SPEC is in no file.
+- Rules for ORD, SSV, FWD, MIXN (line 1, AB-SECOND-RUN-SPEC-2026-12-22.md): read against L12, on top of which they are built. GAIN = d below 0, |d| above 3 e and above the A copy's own |difference|; LOSS = d above 3 e; else NOT RESOLVED.
+- bdb1944a (6 entries): A, Acopy (noise), FOLD (six written-out face copies folded into a loop), FOLDSKIP (FOLD plus jumped-over bytes), SKIP (ours plus such bytes), PAD (control, must be slower). WRONG runs only in the gate process and must be rejected there.
+- HYPOTHESIS (labelled): the six copies cost time because the light loop is larger than the instruction cache. WHY THIS HYPOTHESIS: (1) the loop is 22,508 bytes today, 12,478 folded, and the cache is reported as 12 KB;
+  (2) Apple's loop is 10.8 KB and its kernel is about 0.15 ms faster; (3) line 1 reports the same driver-loaded uniform ranges for every variant, so a difference is not an input effect.
+- Results, registered in CODE-SIZE-TEST-C4-2026-12-22.md (d = variant minus A, e = its error): FOLD faster by 0.05 ms or more and more than 3 e = the copies cost time; FOLD within 0.03 ms with e at most 0.01 = code size is not the
+  cause for C4; FOLD slower by more than 3 e = the loop costs more than the copies; anything between = undecided, one repeat. Only if FOLD is faster: FOLDSKIP equal to FOLD within 3 e = fetched code matters; equal to A = total span matters.
+- Limit (architect, before the run): the folded loop is 190 bytes above 12 KB, so no gain means no gain for C4 only and is INCONCLUSIVE for R5.
+- Output gate: g1 profile trav at 603:5 (7aa43c6c, fc968f7a), g2 profile image at 603:10 (bdb1944a), g2 list holds the A copy twice. WRONG must FAIL; if it passes, all C4 results are void.
+- Kit rules new in this run (architect 2026-12-22): a file the driver refuses takes its own kernel out, with a line naming kernel, index and field; a low-memory wait is accepted in gate processes only, without an OOM and with complete
+  gate files, and the number of waits is in the verdict line. The timing process stays as strict as before.
+- A variant that fails its gate is replaced by A in the timing list and its name is not read. A kernel is left out when its gate process is not valid, or its A copy or PAD fails, or WRONG is not FAIL.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. Chain start to kit launch about 60 s (architect, diagnostic fast-mode chains only); the three host load samples stay.
+- WINDOWS CONTRACT: unchanged from 3088; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings.
+- TRANSLATION: as EXP3216. WHAT IS STILL UNKNOWN: the time of FOLD on hardware, and whether the image gate works on hardware (first run that reaches it).
+- Limits: absolute times are not compared with 3088. A NaN may lose its bit pattern in the capture; NaN words are counted.
+- Failure: list refused at load, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to STANDING 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS 2616bd00f5191554e4022dd02ccae1e027abec3749cfeab9760371de50181d3b.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3220):
+- Kit KIT-FAST91r2-e102efb22 SHA256SUMS 0f7261d1cc2a0cc7356d4d2ea31dd81c3f9c267a67bc317a08282f62d80ccb73 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3220 3219 EXP3219-std (chain3220, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3219-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3088.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3220.sh sha256 bdd267b4c5dcdf90 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f849f6bea.
