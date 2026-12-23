@@ -109521,3 +109521,8 @@ BENCH ADDENDUM (EXP3237):
 - Guest: the EXP3236-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3237.sh sha256 4a0b2b8a6a9930f5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8958e3e09.
+
+EXP3237 HARDWARE NOTE 2026-12-23T07:35Z, written before any timing of this run exists: prediction of the architect (.local/ab-list12/WAIT-GUARD.md, sha256 e9097cace074f1ca078f4653f4918cc849ce868b4c416b3e944b99bd28d30b37).
+- New guard for the bound scheduler, fitted after EXP3236: take the bound order only if it needs fewer registers and has no more waits than the wide order.
+- PREDICTION: b1db88bf TI8 has fewer registers (104 against 112) but more waits (55 against 52), so the guard refuses it. If TI8 is still faster than BASE, the guard is safe but too strict on this kernel. ORD (50 waits, same registers) is expected not slower than BASE.
+- The lists, files and reading rules of EXP3237 are unchanged.
