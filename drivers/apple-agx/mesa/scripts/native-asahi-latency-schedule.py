@@ -4115,6 +4115,182 @@ agx_win32_emit_signed(agx_builder *b, nir_scalar s)
 '''
 
 
+# LOOP-PRODUCT: multiply loop constants together before the loop. The shadow
+# filters of GravityMark's planet and lighting shaders scale every sample by a
+# radius computed once, 2 * r * rsq(d). nir_opt_reassociate pulls that product
+# into the sample loop, because its rank only knows constant, uniform and other
+# (its own TODO names loop-invariant code motion), so each sample pays three
+# multiplies instead of one. This pass runs right after it: the factors of a
+# product in a loop that do not change there are multiplied once in the block
+# before the loop, if that frees a register for the product. The same NIR rule as nir_opt_reassociate decides which
+# multiplies may be reordered; precise ones never are. On by default;
+# APPLE_AGX_LOOP_PRODUCT=0 exactly disables it.
+LOOP_PRODUCT = r'''/* LOOP-PRODUCT (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_loop_product_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_LOOP_PRODUCT");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
+}
+
+static nir_loop *
+agx_win32_loop_of(nir_block *block)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+static bool
+agx_win32_in_loop(nir_def *def, nir_loop *loop)
+{
+   for (nir_cf_node *n = nir_def_block(def)->cf_node.parent; n; n = n->parent) {
+      if (n == &loop->cf_node)
+         return true;
+   }
+   return false;
+}
+
+struct agx_win32_product {
+   nir_loop *loop;
+   nir_scalar same[16], changing[16];
+   unsigned nr_same, nr_changing, fp_math_ctrl;
+   nir_instr *inner[16];
+   unsigned nr_inner;
+};
+
+static bool
+agx_win32_product_node(nir_alu_instr *alu)
+{
+   return alu->op == nir_op_fmul && alu->def.num_components == 1 &&
+          !nir_alu_instr_no_reassoc(alu);
+}
+
+/* The factors of alu, looking through single-use multiplies of the same loop */
+static bool
+agx_win32_collect_product(struct agx_win32_product *p, nir_alu_instr *alu)
+{
+   p->fp_math_ctrl |= alu->fp_math_ctrl;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar s = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
+      if (p->nr_same + p->nr_changing + p->nr_inner >= 14)
+         return false;
+      if (nir_scalar_is_const(s) || !agx_win32_in_loop(s.def, p->loop)) {
+         p->same[p->nr_same++] = s;
+         continue;
+      }
+      nir_alu_instr *in = nir_scalar_is_alu(s) ? nir_def_as_alu(s.def) : NULL;
+      if (in && agx_win32_product_node(in) && list_is_singular(&s.def->uses) &&
+          agx_win32_loop_of(in->instr.block) == p->loop) {
+         p->inner[p->nr_inner++] = &in->instr;
+         if (!agx_win32_collect_product(p, in))
+            return false;
+      } else {
+         p->changing[p->nr_changing++] = s;
+      }
+   }
+   return true;
+}
+
+/* Nothing but this product reads s in the loop or after it, so its register
+ * is free once the product exists */
+static bool
+agx_win32_freed_by_product(nir_scalar s, struct agx_win32_product *p, nir_instr *root)
+{
+   const unsigned first = nir_loop_first_block(p->loop)->index;
+   nir_foreach_use_including_if(use, s.def) {
+      if (nir_src_is_if(use)) {
+         if (nir_cf_node_as_block(nir_cf_node_prev(&nir_src_use_if(use)->cf_node))->index >= first)
+            return false;
+         continue;
+      }
+      nir_instr *reader = nir_src_use_instr(use);
+      bool ours = reader == root || reader->block->index < first;
+      for (unsigned i = 0; i < p->nr_inner && !ours; ++i)
+         ours = reader == p->inner[i];
+      if (!ours)
+         return false;
+   }
+   return true;
+}
+
+static bool
+agx_win32_loop_product(nir_shader *nir)
+{
+   if (!agx_win32_loop_product_enabled())
+      return false;
+
+   bool progress = false;
+   nir_shader_clear_pass_flags(nir);
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_divergence);
+      nir_foreach_block_reverse(block, impl) {
+         nir_loop *loop = agx_win32_loop_of(block);
+         if (!loop)
+            continue;
+         nir_foreach_instr_reverse(instr, block) {
+            if (instr->type != nir_instr_type_alu || instr->pass_flags)
+               continue;
+            nir_alu_instr *root = nir_instr_as_alu(instr);
+            struct agx_win32_product p = {.loop = loop};
+            if (!agx_win32_product_node(root) ||
+                !agx_win32_collect_product(&p, root))
+               continue;
+            /* Two factors that stay the same, or nothing is saved */
+            if (p.nr_same < 2 || !p.nr_changing)
+               continue;
+
+            /* The product lives through the loop: take it when a factor's
+             * register is freed for it, or when it is no register at all */
+            unsigned held = 0, freed = 0;
+            for (unsigned i = 0; i < p.nr_same; ++i) {
+               if (nir_scalar_is_const(p.same[i]) || !p.same[i].def->divergent)
+                  continue;
+               held++;
+               freed += agx_win32_freed_by_product(p.same[i], &p, instr);
+            }
+            if (held && !freed)
+               continue;
+
+            nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+            nir_builder b = nir_builder_at(nir_after_block(before));
+            b.fp_math_ctrl = p.fp_math_ctrl;
+            nir_def *once = NULL;
+            for (unsigned i = 0; i < p.nr_same; ++i) {
+               nir_scalar s = p.same[i];
+               nir_def *v = nir_scalar_is_const(s)
+                  ? nir_imm_intN_t(&b, nir_scalar_as_uint(s), s.def->bit_size)
+                  : nir_mov_scalar(&b, s);
+               once = once ? nir_build_alu2(&b, nir_op_fmul, once, v) : v;
+            }
+            b.cursor = nir_before_instr(instr);
+            nir_def *each = nir_mov_scalar(&b, p.changing[0]);
+            for (unsigned i = 1; i < p.nr_changing; ++i)
+               each = nir_build_alu2(&b, nir_op_fmul, each, nir_mov_scalar(&b, p.changing[i]));
+            nir_alu_src_rewrite_scalar(&root->src[0], nir_get_scalar(each, 0));
+            nir_alu_src_rewrite_scalar(&root->src[1], nir_get_scalar(once, 0));
+            root->fp_math_ctrl = p.fp_math_ctrl;
+            for (unsigned i = 0; i < p.nr_inner; ++i)
+               p.inner[i]->pass_flags = 1;
+            changed = true;
+         }
+      }
+      nir_progress(changed, impl, nir_metadata_control_flow);
+      progress |= changed;
+   }
+   return progress;
+}
+
+'''
+
+
 def project_compile(text):
     if 'agx_win32_compile_function' in text:
         raise RuntimeError('agx_compile.c already projected')
@@ -4125,7 +4301,7 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + REPEAT_BARRIER + FLUSH_ONCE +
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT +
                 'static void\nagx_optimize_nir(')
     text = once(text, '''   /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -4136,6 +4312,18 @@ def project_compile(text):
 
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
+''')
+    text = once(text, '''      nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic);
+''', '''      nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic);
+   /* LOOP-PRODUCT (native-asahi-latency-schedule.py) */
+   bool loop_product = false;
+   NIR_PASS(loop_product, nir, agx_win32_loop_product);
+   if (loop_product) {
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_divergence_analysis(nir);
+   }
 ''')
     text = once(text, '''   /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
     * isub but before shifts are lowered.
