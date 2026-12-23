@@ -109622,3 +109622,32 @@ EXP3239 HARDWARE ACTUAL 2026-12-23T08:52Z: VALID. On fc968f7a NARROW is exact an
 - HOST: logs of closed runs were compressed on the Mac from 08:34Z to 08:38Z, in the settle time before the first GravityMark process, not during a gate or the timing.
 - LIMITS: paired time of one kernel's job each, not a frame rate.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3240 HARDWARE BEFORE 2026-12-23T09:00:34Z:
+FASTL15 fifteenth kernel list, the first test of a cost model: do longer load groups and a shorter load distance make b1db88bf and bdb1944a faster? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of b1db88bf and of bdb1944a, a new one every frame. The two kernels are in different jobs (first and third compute job), so one kernel per job varies.
+- b1db88bf (6 entries, base ORD, all 112 registers): A (our own code), ORD and ORDb (the list 12 file twice), ORDLAT1 (ORD and LATENCY_SCHED=1), ORDGAP8 (ORD and row gap 8), PAD (control, the list 12 file).
+- bdb1944a (8 entries, base NARORD, all 208 registers): A, NARORD and NARORDb (the list 13 file twice), LAT1 (the list 14 file, measured -0.0063), GAP32 (NARORD and row gap 32), LAT1GAP32, LAT1GAP8 (both changes), PAD (control, the list 2 file).
+- WHY THIS HYPOTHESIS (architect, ab-list15/REGISTER.md): the wait count does not predict gains (EXP3239). ROW0 lost 0.0479 there with the same waits and 123 load groups instead of 78, so longer groups should gain. The model counts one cycle per instruction, a load result after 16 cycles, 8 per wait and 8 for every new group of loads, loop bodies weighted by 8. It gives the right sign in 23 of 25 measured pairs above 0.0025 ms, but its parameters were chosen on those pairs.
+- PREDICTIONS, written before the run (model cost against the base, no scale in ms): ORDLAT1 -1.25 %, ORDGAP8 -0.14 %, LAT1 -0.10 %, GAP32 -0.83 %, LAT1GAP32 -0.52 %, LAT1GAP8 -0.49 %.
+- READING RULES, registered before the run (ab-list15/REGISTER.md, sha256 00587aaad8c17a6aaa71738dd62721a6150b2faacf24aabaf01df289d7b8ea84), paired, each kernel against its own base:
+  The model passes if ORDLAT1, GAP32, LAT1GAP32 and LAT1GAP8 are all faster than their base by more than 3 errors. It fails if two or more are not faster. One miss: undecided, more pairs needed.
+  If it passes, it may choose between compiled variants inside the compiler. If it fails, it is dropped and the switches stay as they are.
+  Noise: ORDb - ORD and NARORDb - NARORD within 3 errors, else that kernel is not judged. Control: PAD slower by more than 0.005 ms on b1db88bf and 0.02 ms on bdb1944a. A gain or loss needs more than 3 errors and more than the noise value.
+- Bench checks before sealing: all SUMS OK, REPLACE_CHECK PASS, ORD and PAD of b1db88bf byte-identical to list 12, NARORD, LAT1, PAD and WRONG of bdb1944a byte-identical to list 14.
+- Output gates: g1 profile k49 at 603:5 (b1db88bf, exact), g2 profile image at 603:10 (bdb1944a) with WRONG as entry 4, which must be refused. A failed gate drops only its kernel.
+- Kit rules as EXP3239: every GravityMark process needs 3900 MB available; below that the kit once empties the working sets of idle user-session programs (ab-trim.ps1: closes nothing, changes no setting) and then waits at most 1500 s; memory before and after is logged. A refused file takes its kernel out; a low-memory wait is accepted in gate processes only; the timing run is strict. The base against A and PAD are compared with older runs before the numbers are used.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switches are internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: whether the model predicts pairs it was not fitted to.
+- Limits: two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS 29504c1588346ca1fe44e3149fba6bedb5a67a31968bf4c5e88f4a5213c2dee0.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3240):
+- Kit KIT-FASTL15-e102efb22 SHA256SUMS a419637602cf6728cc7fc18b83987602ee55d2d79179e886d514daa306fe737d (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3240 3239 EXP3239-k1 (chain3240, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3239-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3240.sh sha256 d0f2054f2ba82e80 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 811dd75e3.
