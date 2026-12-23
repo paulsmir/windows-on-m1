@@ -34,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'tests'))
 
+from test_d3d12_shared_load_cse import REGISTER_KILL  # noqa: E402
+
 
 def local(*parts):
     tree = os.environ.get('AGX_LOCAL_TREE')
@@ -115,9 +117,11 @@ class CompileReuse(unittest.TestCase):
         return [tuple(map(int, m)) for m in COUNTS.findall(r.stderr)]
 
     def test_licm_kernel_reuses_instead_of_recompiling(self):
-        on = self.run_fixture(self.c4())
+        # the count is from before the EXP3244 defaults: C-ORDER takes another path through this kernel (still no
+        # repeated target, see the corpus test)
+        on = self.run_fixture(self.c4(), **REGISTER_KILL)
         self.assertEqual(on.returncode, 0, on.stderr[-2000:])
-        off = self.run_fixture(self.c4(), APPLE_AGX_LAYER_LICM='0')
+        off = self.run_fixture(self.c4(), APPLE_AGX_LAYER_LICM='0', **REGISTER_KILL)
         self.assertEqual(off.returncode, 0, off.stderr[-2000:])
         on_counts, off_counts = self.counts(on), self.counts(off)
         self.assertTrue(on_counts and off_counts)
