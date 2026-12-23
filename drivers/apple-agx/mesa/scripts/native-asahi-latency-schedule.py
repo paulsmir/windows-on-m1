@@ -4046,6 +4046,75 @@ agx_win32_flush_once(nir_shader *nir)
 '''
 
 
+# ABS-MINMAX: the compare of fcmpsel takes |x| for free, its two values do not,
+# so max(|a|, |b|) cost two extra instructions that only build |a| and |b|.
+# Select between a and b instead and take the absolute value of the result,
+# which nearly always folds into the reader as a source modifier. GravityMark's
+# lighting and planet shaders do this about 25 times each, mostly in loops. The
+# result is bit exact: the sign goes in either case, and only float results,
+# which hold no denormals, are taken unflushed. On by default;
+# APPLE_AGX_ABS_MINMAX=0 exactly disables it.
+ABS_MINMAX = r'''/* ABS-MINMAX (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_abs_minmax_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_ABS_MINMAX");
+      on = !(env && env[0] == '0' && !env[1]);
+   }
+   return on;
+}
+
+#define AGX_WIN32_MAGNITUDE_DEPTH 5
+
+static bool
+agx_win32_signed_magnitude(nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32 || !depth || !nir_scalar_is_alu(s))
+      return false;
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_fabs) {
+      nir_scalar raw = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (!nir_scalar_is_alu(raw))
+         return false;
+      switch (nir_scalar_alu_op(raw)) {
+      case nir_op_fadd:
+      case nir_op_fmul:
+      case nir_op_ffma:
+         return raw.def->bit_size == 32;
+      default:
+         return false;
+      }
+   }
+   /* An inner min/max that something else reads too would be built twice */
+   return (op == nir_op_fmin_agx || op == nir_op_fmax_agx) &&
+          (depth == AGX_WIN32_MAGNITUDE_DEPTH || list_is_singular(&s.def->uses)) &&
+          agx_win32_signed_magnitude(nir_scalar_chase_alu_src(s, 0), depth - 1) &&
+          agx_win32_signed_magnitude(nir_scalar_chase_alu_src(s, 1), depth - 1);
+}
+
+/* A value whose magnitude is s (a repeated select is left to agx_opt_cse) */
+static agx_index
+agx_win32_emit_signed(agx_builder *b, nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_alu_op(s) == nir_op_fabs) {
+      nir_scalar raw = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      return agx_extract_nir_src(b, nir_src_for_ssa(raw.def), raw.comp);
+   }
+   agx_index x = agx_win32_emit_signed(b, nir_scalar_chase_alu_src(s, 0));
+   agx_index y = agx_win32_emit_signed(b, nir_scalar_chase_alu_src(s, 1));
+   agx_index pick = agx_temp(b->shader, AGX_SIZE_32);
+   agx_fcmpsel_to(b, pick, agx_abs(x), agx_abs(y), x, y,
+                  nir_scalar_alu_op(s) == nir_op_fmax_agx ? AGX_FCOND_GTN : AGX_FCOND_LTN);
+   return pick;
+}
+
+'''
+
+
 def project_compile(text):
     if 'agx_win32_compile_function' in text:
         raise RuntimeError('agx_compile.c already projected')
@@ -4075,6 +4144,18 @@ def project_compile(text):
 
    /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
     * isub but before shifts are lowered.
+''')
+    text = once(text, '''static agx_instr *
+agx_fminmax_to(''', ABS_MINMAX + '''static agx_instr *
+agx_fminmax_to(''')
+    text = once(text, '''   enum agx_fcond fcond = fmax ? AGX_FCOND_GTN : AGX_FCOND_LTN;
+''', '''   enum agx_fcond fcond = fmax ? AGX_FCOND_GTN : AGX_FCOND_LTN;
+
+   /* ABS-MINMAX (native-asahi-latency-schedule.py) */
+   nir_scalar whole = nir_get_scalar(&alu->def, 0);
+   if (alu->def.bit_size == 32 && agx_win32_abs_minmax_enabled() &&
+       agx_win32_signed_magnitude(whole, AGX_WIN32_MAGNITUDE_DEPTH))
+      return agx_fmov_to(b, dst, agx_abs(agx_win32_emit_signed(b, whole)));
 ''')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
