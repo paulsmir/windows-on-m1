@@ -107,7 +107,7 @@ typedef struct {
 static ADMISSION_POOL_RUNTIME pool; static ADMISSION_CONTEXT ctx;
 static KEVENT high, low;
 static __thread int lock_held, is_helper, in_region;
-static int calls, live, running, peak, fail_at, low_at, helper_calls, threads_live, drops, thread_limit = 9, ref_fail_at;
+static int calls, live, running, peak, fail_at, low_at, helper_calls, late, threads_live, drops, thread_limit = 9, ref_fail_at;
 static useconds_t pace;
 static void ev_init(KEVENT *e, int n) { pthread_mutex_init(&e->m, 0); pthread_cond_init(&e->c, 0); e->n = n; }
 #define KeInitializeSemaphore(s, n, max) ev_init((s), (n))
@@ -159,6 +159,7 @@ static ADMISSION_POOL_SLAB *AdmissionPoolAllocSlab(ADMISSION_POOL_SLAB_COST *cos
   int n = InterlockedIncrement(&calls), r = InterlockedIncrement(&running), p;
   while ((p = InterlockedCompareExchange(&peak, 0, 0)) < r && !__sync_bool_compare_and_swap(&peak, p, r)) {}
   if (is_helper) { assert(!lock_held); InterlockedIncrement(&helper_calls); }
+  if (low_at && KeReadStateEvent(&low)) InterlockedIncrement(&late);
   if (pace) usleep(pace);
   ++cost->Calls; cost->Us += 5;
   if (low_at && n == low_at) add(&low, 1, 1);
@@ -177,7 +178,7 @@ static VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *c) { (void)c; ExRelease
 
 static void start(ULONG helpers) {
   memset(&pool, 0, sizeof(pool)); memset(threads, 0, sizeof(threads));
-  calls = live = running = peak = fail_at = low_at = helper_calls = drops = thread_count = 0;
+  calls = live = running = peak = fail_at = low_at = helper_calls = late = drops = thread_count = 0;
   pthread_mutex_init(&pool.Lock, 0); ev_init(&high, 0); ev_init(&low, 0);
   pool.HighMemory = &high; pool.LowMemory = &low; ctx.PoolDemand = &pool;
   pool.BaseGranules = 200 * 32; pool.Slabs.ReserveCap = 300 * 32; pool.NeutralHeadroomGranules = 50 * 32;
@@ -233,9 +234,10 @@ int main(void) {
   assert(!reserve(64, &why) && why == ADMISSION_POOL_REFUSAL_BACKING && live == 4 && pool.Slabs.Stats.Slabs == 4 && pool.Slabs.Reserved == 128 && pool.Parallel.Failures == 1);
   stop();
 
-  /* Low memory in mid-stock stops every worker and MayGrow refuses. */
+  /* Low memory in mid-stock: each other worker may still start the one call
+   * it had passed the check for; then all stop and MayGrow refuses. */
   start(3); low_at = 10; pace = 200;
-  assert(!reserve(100, &why) && why == ADMISSION_POOL_REFUSAL_LOW_MEMORY && calls <= 14 && !live && pool.Parallel.LowStops == 1);
+  assert(!reserve(100, &why) && why == ADMISSION_POOL_REFUSAL_LOW_MEMORY && late <= 3 && calls < 100 && !live && pool.Parallel.LowStops == 1);
   /* Low memory before: no stock at all. */
   { int before = calls; assert(!reserve(100, &why) && calls == before && pool.Parallel.Stocks == 1); }
   pace = 0; stop();
