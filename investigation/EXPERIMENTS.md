@@ -109900,3 +109900,32 @@ EXP3245 HARDWARE ACTUAL 2026-12-23T13:39:37Z: PASS, KEEP. Package 30.0.3098.0 (0
 
 EXP3245 HARDWARE NOTE 2026-12-23T13:40:21Z: 3098 IS THE STANDING PACKAGE. Order of the architect 2026-12-23 after EXP3245 PASS and his comparison of the two ModelViewer pictures with keep-ref3088b/mv-20.png (0.17 % and 0.19 % of the pixels differ by more than 8, nearly all of them in the timing text at the top left, only single pixels in the scene).
 - STANDING.json (sha256 0e7d60daaa6821e95bd962ec4d2668c6ecfb18cf4510fe4dbebd9077db35ffd7): accepted package 30.0.3098.0, previous 30.0.3097.0; copy of the old file STANDING.json.pre3098-20261223; base folder BASE-3098-bench made, its hash sheet equals the package SHA256SUMS. The five compiler switches are on by default for compute shaders; pixel shaders keep their code. The packages 3097 and 3088 stay as fallbacks.
+
+EXP3246 HARDWARE BEFORE 2026-12-23T13:40:52Z: PIXSW, two compiler switches in the pixel shaders of GravityMark, on the running guest of EXP3245 with package 3098 (architect order 2026-12-23).
+- No boot, no package change. Runs only if EXP3245 ended KEEP and the architect confirmed its pictures. Package AGX-S98-0174bb9c5-signed, source 0174bb9c5175ad7d86619aa9f95c5021dfdd0a75, SHA256SUMS
+  049e019a168021a87350baab6726dc018d241c0455dff07ba994f35114779158; m1n1 23e826a5 + Mu 170a91b4. Kit KIT-PIXSW-0174bb9c5, SHA256SUMS f89ca177c146f30bb70bba6edc678bc94809a95cfe19d33c568d2cb147c46e81.
+- ARMS (process environment only): off = no compiler variable (3098: the five switches act on compute only); px = APPLE_AGX_RA_DEMAND=1 and APPLE_AGX_NARROW_TEX=1 (every stage, so
+  pixel shaders change as well; compute stays as in off). The other three switches are empty in both arms. ORDER: short runs off px px off, then FULL off px px off, a new process each.
+- VARIABLE CHANGED: the compile settings of pixel shaders.
+- HYPOTHESIS: fewer registers and narrower texture results in the pixel shaders shorten render pass R5.
+- WHY THIS HYPOTHESIS: (1) the pixel work of R5 is about 0.29 ms per frame slower than on macOS, nearly all of it in the planet shader 428487da (PLANET-SHADER-2026-12-22.md);
+  (2) compiled offline in the production shape, the two switches change 13 of the 31 captured pixel shaders that GravityMark uses. Planet shader 428487da: 5719 to 5698 instructions,
+  157 to 150 waits, still 231 half registers and 448 threads. Shader 9fa12180: 87 to 71 half registers, 227 to 228 instructions. The planet shader has no spills in either arm;
+  (3) EXP3243: suites 126 / 0 on arm64, x64 and x86 with both values at 1.
+  The offline shape matches the guest: EXP3244 p1 shows the planet shader with 5718 instructions, 231 half registers, 448 threads, 0 spills, and 9fa12180 with 226 and 87.
+- EXPECTED SHADER ROWS in px (checked by reading, not a stop): 428487da about 5697 instructions, 231 half registers; 9fa12180 about 227 instructions, 71 half registers; about 13 of 31 pixel shaders changed.
+- EXPECTED RESULT: a small effect; "not decided" is likely.
+- ATOMIC CONTRACT: none -- the two values are switched together on the architect's order; a difference is not attributed to one of them.
+- WINDOWS CONTRACT and AGX/ASAHI CONTRACT: unchanged. TRANSLATION: only register use and texture result width of pixel shaders.
+- WHAT IS STILL UNKNOWN: the time on the GPU. The suites may not cover every texture form in a pixel shader, so this run turns nothing on by default.
+- READING, registered: GAIN = both px FULL scores are above both off scores (the architect then writes the GPU probe). LOSS = the px mean is more than 0.3 % below the off mean (pixel
+  shaders stay as they are). Anything else = not decided by the scores; then the R5 time is read.
+- PROOF OF THE ARM: compute rows equal to the 3098 reference in all four short runs and equal between the arms, at least one pixel shader row different in px, none in the second off run.
+  Changed compute rows in px stop the kit. If no pixel shader row changes, there is no FULL part.
+- ALSO COLLECTED: R5 time per frame of each short run on the same 3000 frames (3D time of the longest render of the frame, from the firmware times; the two off runs of 3097 and the
+  runs of EXP3244 lie between 1.741 and 1.780 ms, so differences near 0.04 ms are noise), compile time sum and span, and the picture GravityMark saves at the end of each FULL run
+  (fixed scene, planet in view). The pictures are compared with the off-off pair as noise and looked at; short runs save no picture.
+- STOPS: device removed, GPU reset, event 4101, crash dump, a run that does not start or is not VALID twice, free space below 3500 MiB on the Mac volume or 5120 MB on the guest, temperature 94 C.
+  Memory: no ab-trim step before any FULL run. Every run needs 3700 MB available.
+- END STATE: 3098 bound, none of the five variables in the machine or user environment (read back). Recovery: the standing route to 3098, older fallback BASE-3097-bench.
+  Evidence .local/experiments/EXP3246-pixsw/evidence.
