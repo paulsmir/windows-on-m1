@@ -109798,3 +109798,5 @@ EXP3243 HARDWARE ACTUAL 2026-12-23T11:18:35Z: PASS. With RA_DEMAND=1, NARROW_TEX
 - Pixel shaders that changed: 513752cc 71 -> 43 half registers and 138 -> 136 instructions; 0a5b46d4 71 -> 43 and 146 -> 144. These are the first pixel shaders run with narrow texture results or register demand.
 - LIMITS: only two pixel shaders of this suite changed, so this is a correctness check of the forms they use, not of every texture form. The set was tested together; no switch is proven alone. A change of code with equal statistics is not visible in these rows.
 - Verdict: the hypothesis holds for this suite. Evidence .local/experiments/EXP3243-suiteson/evidence. Step 3 (FULL off / on / on+order) waits for the architect.
+
+EXP3242 HARDWARE NOTE 2026-12-23T11:20:20Z: the scores 9333 and 9338 were not taken in a pair with 3088. The gain over 3088 is the one proven in the pair EXP3218 (L1 + L2a, FULL +0.45 %); the +0.55 % in the ACTUAL compares two boots and is not a new measurement of a gain.
