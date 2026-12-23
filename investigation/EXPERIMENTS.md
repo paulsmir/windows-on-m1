@@ -110032,3 +110032,32 @@ EXP3248 HARDWARE ACTUAL 2026-12-23T16:31:59Z: MAPPING_FASTER, MAP_RUN on boot, r
 - NOT PROVEN: why the start gap of the short runs did not follow the shorter mapping time; one boot per setting, so the frame 2 difference is reported and not a verdict.
 - Memory at the starts of p1, p2, f1, f2: 3981, 4101, 4178, 4208 MB (off boot 3651, 3924, 4022, 4089).
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. 3098 restaged, binds at the next boot. 3100 still needs its KEEP run; by the architect's order that comes after the 3103 boot (EXP3249).
+
+EXP3249 HARDWARE BEFORE 2026-12-23T16:39:21Z:
+KIT-CMP3103-20c7e033a BEFORE: three compiler arms on package 30.0.3103.0, ONE boot, on the standing pair (m1n1 23e826a5 + Mu 170a91b4) (architect order 2026-12-23). The candidate is never kept.
+Candidate 30.0.3103.0 = AGX-S103-20c7e033a-signed (source 20c7e033a2efba2f348b9885a845395eff362f3a), SHA256SUMS sha256 a0bf8ae04c6836e6d5a45507d172271604b65ff688016523b7ff765b61a0592d, build receipt 240626e8. Over 3098: 26 files changed, 2384 insertions(+), 70 deletions(-). Its KMD has MAP_RUN, which the standing m1n1 does
+not offer, so every page is mapped the old way in every arm.
+ARMS (environment of the GravityMark process only): A = KNOWN_SELECT=0 REPEAT_BARRIER=0 FLUSH_ONCE=0 ABS_MINMAX=0 LOOP_PRODUCT=0 (compiles as 3098); B = no variable (the new passes act by default); C = SCHED_PIXEL=2 only.
+HYPOTHESIS B: the new compute passes shorten the compute work of a frame and raise the FULL score above arm A. HYPOTHESIS C: fewer waits in the planet's pixel shader are worth more than its threads.
+WHY THIS HYPOTHESIS:
+1. Offline rows (arms file 31ef62c4): A to B, kernels b1db88bf 784 -> 737 instructions and 896 -> 1024 threads, 97efffb3 768 -> 732 and 832 -> 1024, both in the first compute job of the frame.
+2. EXP3244: compiler switches that lowered instructions and registers in the same way raised FULL by 2.13 %.
+3. C: with this scheduler the planet has fewer waits (157 -> 127 in the build before ABS_MINMAX) but 448 -> 384 threads; EXP3246 read no gain from fewer instructions alone.
+WINDOWS CONTRACT: unchanged. AGX/ASAHI CONTRACT: unchanged. TRANSLATION: only the generated shader code changes.
+WHAT IS STILL UNKNOWN: the time on hardware; no arm has GPU timing yet.
+ATOMIC CONTRACT: none -- the passes of arm B are switched together on the architect's order; a gain is one of the set, not of a single pass.
+STEPS: gates and staging as KIT-STD3098; Wom1BrokerRun absent; suites arm64, x64, x86 126 / 0 with the defaults (arm B); post-boot settle; short runs p1 to p6 and FULL f1 to f6, both A B C C B A.
+OFFLINE CHANGES: A to B 34 compute shaders and one pixel shader (planet 5719 -> 5685 instructions; lighting kernel bdb1944a 3367 -> 3329); B to C three pixel shaders, no compute shader.
+PROOF OF THE ARMS: arm_rows.py, every short run against the arms file; for pixel shaders the change against p1 (instructions within 3 of the predicted change, all else exact). p1 not arm A = kit stop; any other mismatch = no FULL.
+READING (cmp_read.py, registered before the run): B GAIN = both B FULL above both A; C GAIN = both C above both B; LOSS = mean more than 0.3 % below the arm before; else NOT_DECIDED.
+REPORTED, NOT JUDGED: r5_3d_ms, compute_ms, median time of each of the four compute jobs of a frame (frames 600 to 3599 after the start of the scene), compile sums and spans, end pictures.
+NOT RUN here (a later KEEP run covers them): SRV1 / SRV2, D3D11, D3D9, ModelViewer, Portal 2, CS. No ab-trim before any arm.
+FAILURE CRITERIA: any KIT_STOP; GPU reset, TDR, bugcheck, WER; suite failure. END: 3098 restaged whatever the result; it binds at the next boot.
+RECOVERY: STANDING 3098 from BASE-3098-bench on m1n1 23e826a5. Evidence EXP<N>-cmp. Self-test: selftest/run-selftest.sh.
+Run: CAND_DIR=<experiments>/AGX-S103-20c7e033a-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3249):
+- Kit KIT-CMP3103-20c7e033a SHA256SUMS 759511e22e1b790770e02552d918eb41f8259a1bebf4d3b5d0c7f0b6f2e96511 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S103-20c7e033a-signed/package, SHA256SUMS a0bf8ae04c6836e6d5a45507d172271604b65ff688016523b7ff765b61a0592d. Run: CAND_DIR=<experiments>/AGX-S103-20c7e033a-signed/package promo-boot.sh 3249 3248 EXP3248-brun (chain3249, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3248-brun guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3249.sh sha256 c34a35437707d771 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD fa9a08be6.
