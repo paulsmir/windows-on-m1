@@ -1,4 +1,4 @@
-"""KNOWN-SELECT, REPEAT-BARRIER and FLUSH-ONCE.
+"""KNOWN-SELECT, REPEAT-BARRIER, FLUSH-ONCE and ABS-MINMAX.
 
 KNOWN-SELECT: a select whose outcome an earlier branch already settled is replaced by the branch's result.
 
@@ -15,6 +15,9 @@ word does not work; the pass changes a kernel by anything but one barrier.
 FLUSH-ONCE: of the denormal flushes behind a chain of min/max only the last stays, none when the value goes only into
 fadd, fmul or ffma. Caught here: a denormal reaches a store, a select, a compare or an unflushed min/max; the kill word
 does not work; a kernel gets longer, loses threads or spills more.
+ABS-MINMAX: min/max of two absolute values selects between the signed values. Caught here: the lighting kernel loses the
+34 instructions it saves, a captured kernel loses threads, gains half registers or spills, a kernel without such a
+min/max changes, or the kill word does not work.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -109,6 +112,34 @@ class KnownSelect(unittest.TestCase):
                 self.assertLess(on[1][0], every[1][0])
                 self.assertGreaterEqual(on[1][2], every[1][2])
                 self.assertLessEqual(on[2], every[2])
+
+
+    @unittest.skipUnless(ROOT_VIEWS.exists() and CAPS.exists(), 'GravityMark captures or root views missing')
+    def test_absolute_minmax(self):
+        views = json.loads(ROOT_VIEWS.read_text())['root_views']
+        bare = re.compile(r'\sfadd\s+\S+ \S+\.abs, -0\.0$', re.M)
+
+        def row(name):
+            out = []
+            for words in ({'APPLE_AGX_ABS_MINMAX': '0'}, {}):
+                rows = self.run_fixture(str(CAPS / name), '--production', '--soft-fault-loads', '--print-selected',
+                                        f'--root-views={views[name]}', **words)
+                line = next(l for l in rows if l.startswith('COST '))
+                get = lambda k: re.search(rf'\b{k} (\S+)', line).group(1)
+                out.append((get('binary-fnv'), len(bare.findall('\n'.join(rows))),
+                            {k: int(get(k)) for k in ('instrs', 'gprs', 'threads', 'spills', 'fills')}))
+            return name.split('-')[0], *out
+        with ThreadPoolExecutor(4) as pool:
+            rows = list(pool.map(row, sorted(n for n in views if (CAPS / n).exists())))
+        changed = {n: (off, on) for n, off, on in rows if off[0] != on[0]}
+        lighting = changed['806ee7b1bdb1944a']
+        self.assertEqual(lighting[0][2]['instrs'] - lighting[1][2]['instrs'], 34)
+        for name, (off, on) in changed.items():
+            with self.subTest(capture=name):
+                self.assertLess(on[1], off[1])
+                self.assertGreaterEqual(on[2]['threads'], off[2]['threads'])
+                for k in ('gprs', 'spills', 'fills'):
+                    self.assertLessEqual(on[2][k], off[2][k])
 
 
 if __name__ == '__main__':
