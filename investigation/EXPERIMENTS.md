@@ -109445,3 +109445,35 @@ EXP3235 HARDWARE ACTUAL 2026-12-23T07:05Z: VALID. The rule is SUPPORTED: with th
 - The uncounted numbers of EXP3232 agree (TI -0.0393 and +0.0299).
 - LIMITS: paired time of one kernel's job each, not a frame rate. The gain over the 80-register default (about 0.077 ms with EXP3230's LAT0 step) is a sum over two runs, not a paired value.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3236 HARDWARE BEFORE 2026-12-23T07:09:40Z:
+FASTL11C5 eleventh kernel list on 7aa43c6c, plus the c5af950a blocks of list 10 (EXP3233 gave them no timing): what do load CSE and split memory chains do alone on 7aa43c6c, and do registers cost time below 56? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of 7aa43c6c and of c5af950a, a new one every frame. The two kernels are in different jobs (first and fourth compute job), so one kernel per job varies.
+- 7aa43c6c (8 entries, base DEM): A (our own code), DEM and DEMb (the EXP3229 file twice), CSE (SHARED_LOAD_CSE=2), SPL (SPLIT_MEM_CHAINS), CSESPL (both), DFWDSPL (the EXP3230 file), all 72 registers, PAD (control, 104).
+- c5af950a (8 entries, base BASE): A, BASE and BASEb (one file twice, 56 registers, 158 instructions), DEM (48, 161), TI (32, 167), TI8 (32, 163), TI8R56 (TI8 code, 56 declared), PAD (control).
+- HYPOTHESIS (labelled): load CSE alone is not slower than DEM on 7aa43c6c, so it can be a candidate default; and registers cost time below 56 too, so TI8 beats TI8R56.
+- WHY THIS HYPOTHESIS (architect, ab-list11/REGISTER.md and ab-list10/REGISTER.md): on 97efffb3 SHARED_LOAD_CSE=2 gained twice (EXP3231 -0.0120, EXP3233 -0.0116). On 7aa43c6c it was measured only together with store forwarding (DFWDCSE +0.0249, DFWD alone +0.0040), so its own effect there is not known. 8 registers cost 0.0959 ms on 7aa43c6c and 0.0357 ms on fc968f7a (72 to 80); below 72 it is unmeasured.
+- READING RULES, registered before the run (both REGISTER.md files), paired, each kernel against its own base:
+  Noise: DEMb - DEM and BASEb - BASE within 3 errors, else that kernel is not judged.
+  CSE slower than DEM by more than 3 errors and more than the noise value: no default, a guard is needed. CSE not slower: a candidate default for a whole-frame pair. The same reading for SPL and CSESPL.
+  DFWDSPL: confirmed if it is again faster by more than 3 errors and more than the noise value (EXP3230: -0.0065 +- 0.0015).
+  c5af950a: gain if faster than BASE by more than 3 errors and more than the noise value. TI8 - TI8R56 answers whether registers cost time below 56. If they are equal, registers are free there and the bound scheduler is judged by its code alone.
+  Differences below 0.001 ms are not read, because the two kernels share the frame order.
+  Gate: exact output for all files before the timing counts.
+- Output gates: g1 profile trav at 603:5 (7aa43c6c), g2 profile image at 603:10 (c5af950a) with WRONG as entry 4 in place of BASEb; WRONG must be refused, else the timing of c5af950a does not count. In EXP3233 this gate passed 6 of 6 and refused WRONG. A failed gate or an allocation failure in a gate process drops only the kernel of that gate; a low-memory wait in the timing run voids both.
+- Bench checks before sealing: all SUMS OK, REPLACE_CHECK PASS 13, DEM, DFWDSPL and PAD of 7aa43c6c byte-identical to the measured files, c5af950a files byte-identical to list 10, substitution test on the real merged lists PASS.
+- Kit rules as EXP3235: every GravityMark process needs 3900 MB available; below that the kit once empties the working sets of idle user-session programs (ab-trim.ps1: closes nothing, changes no setting) and then waits at most 1500 s; a refused file takes its kernel out with a line naming kernel, index and field; a low-memory wait is accepted in the gate processes only; the timing run is strict.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: the cost of load CSE alone at 72 registers, and whether registers cost time below 72 at all.
+- Limits: two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS 9a65f0969273e867bafcabecd72f007ff7e1c60550bfcfa21d03834cda0c2be1.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3236):
+- Kit KIT-FASTL11C5-e102efb22 SHA256SUMS c6ecb530c7a90ce8120b9339887b7513c09fd3be1ff421542f59fb95ee8cdba8 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3236 3235 EXP3235-k1 (chain3236, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3235-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3236.sh sha256 aa6524162b8ff555 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD af7370816.
