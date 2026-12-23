@@ -109490,3 +109490,34 @@ EXP3236 HARDWARE ACTUAL 2026-12-23T07:31Z: VALID. Registers cost time below 56 t
 - CONSEQUENCE for the scheduler rule of EXP3235 (bound order where it needs fewer registers): on c5af950a it would pick TI, which is 0.0055 ms slower than BASE. Fewer registers alone are not a sufficient guard.
 - LIMITS: paired time of one kernel's job each, not a frame rate.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3237 HARDWARE BEFORE 2026-12-23T07:35:23Z:
+FASTL12 twelfth kernel list: does b1db88bf gain from 104 instead of 112 registers (1024 instead of 896 threads), and how large is the gain of the bound scheduler on fc968f7a against today's code in one pair? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of b1db88bf and of fc968f7a, a new one every frame. The two kernels are in different jobs, so one kernel per job varies.
+- b1db88bf (8 entries, base BASE): A (our own code), BASE and BASEb (same file, 112 registers), TI8 and TI16 (bound scheduler at demand -8 and -16, 104 registers), TI8R112 (the TI8 code byte for byte, 112 in the header), ORD (SCHED_ORDER, 112), PAD (control, 192 value-neutral instructions at one place, 112).
+- fc968f7a (6 entries, base SSV): A, SSV and SSVb (the EXP3230 file twice, 80 registers), TI (the EXP3235 file, 72), TINL (TI without D3D_LICM, 72), PAD (control, the EXP3230 file, 104).
+- WHY THIS HYPOTHESIS (architect, ab-list12/REGISTER.md): the bound scheduler brings b1db88bf across the step from 896 to 1024 threads; fc968f7a and 7aa43c6c gained from fewer registers. Against it: 97efffb3 did not react to 120 instead of 128 registers (EXP3231 -0.0002). On fc968f7a TI gained 0.0382 against LAT0 (EXP3235) and LAT0 0.0384 against SSV (EXP3230); their sum was never measured as one pair.
+- READING RULES, registered before the run (ab-list12/REGISTER.md), paired, each kernel against its own base:
+  Noise: BASEb - BASE and SSVb - SSV within 3 errors, else that kernel is not judged.
+  Control: PAD slower than its base by more than 0.005 ms on b1db88bf and by more than 0.02 ms on fc968f7a.
+  TI8 - TI8R112 is the effect of the register count alone; TI8R112 - BASE is the effect of the order alone. TI - SSV replaces the sum of two runs.
+  A gain or loss needs more than 3 errors and more than the noise value. Differences below 0.001 ms are not read. The kernels have 8 and 6 entries, so their variants fall on different frames.
+  Gate: exact output for every file before its timing counts; a failed gate drops only that kernel.
+- Bench checks before sealing: all SUMS OK (15 files), REPLACE_CHECK PASS, SSV, TI and PAD of fc968f7a byte-identical to the measured files, TI8 and TI8R112 differ in the register byte only. The first version of the list (SUMS 4bd7787f) had no control for fc968f7a and is void; it was never run.
+- b1db88bf push count 66 and constant base 48 come from an offline compile, not from a receipt. The driver refuses a file with other values; then the bench stops and tells the architect.
+- Output gates: first process profile k49 at 603:5 for b1db88bf (new in this kit, judged by the k48 judge, which gives PASS_FLOAT on the EXP3034 capture), second process profile trav at 603:5 for fc968f7a.
+- Kit rules as EXP3236: every GravityMark process needs 3900 MB available; below that the kit once empties the working sets of idle user-session programs (ab-trim.ps1: closes nothing, changes no setting) and then waits at most 1500 s; memory before and after is logged. A refused file takes its kernel out; a low-memory wait is accepted in gate processes only; the timing run is strict. The base against A and PAD are compared with older runs before the numbers are used.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: whether a register step above 104 costs time on this kernel.
+- Limits: two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS d95ad781e52a833d267f560ff3e14c27c6717e4ac07469d148d8bfa96b38781d.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3237):
+- Kit KIT-FASTL12-e102efb22 SHA256SUMS 5ce2f9d082df5950b0b292faac95627d1075f4ab8ba8df6f2c687ecf3f42b529 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3237 3236 EXP3236-k1 (chain3237, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3236-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3237.sh sha256 4a0b2b8a6a9930f5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8958e3e09.
