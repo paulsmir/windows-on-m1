@@ -109897,3 +109897,6 @@ EXP3245 HARDWARE ACTUAL 2026-12-23T13:39:37Z: PASS, KEEP. Package 30.0.3098.0 (0
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2, disk breaches 0. Read-back PASS, guard ACCEPT.
 - NOT CHECKED: Portal 2 (defect D1 open), Counter-Strike. STANDING.json is not changed by the kit; that is the architect's word.
 - Verdict: the hypothesis holds. Next: the architect's picture check, then 3098 as standing, then PIXSW.
+
+EXP3245 HARDWARE NOTE 2026-12-23T13:40:21Z: 3098 IS THE STANDING PACKAGE. Order of the architect 2026-12-23 after EXP3245 PASS and his comparison of the two ModelViewer pictures with keep-ref3088b/mv-20.png (0.17 % and 0.19 % of the pixels differ by more than 8, nearly all of them in the timing text at the top left, only single pixels in the scene).
+- STANDING.json (sha256 0e7d60daaa6821e95bd962ec4d2668c6ecfb18cf4510fe4dbebd9077db35ffd7): accepted package 30.0.3098.0, previous 30.0.3097.0; copy of the old file STANDING.json.pre3098-20261223; base folder BASE-3098-bench made, its hash sheet equals the package SHA256SUMS. The five compiler switches are on by default for compute shaders; pixel shaders keep their code. The packages 3097 and 3088 stay as fallbacks.
