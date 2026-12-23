@@ -108992,3 +108992,54 @@ EXP3224 ACTUAL 2026-12-23T01:59Z: VALID, DATA_OK on both kernels, no file refuse
 - BENCH FAULT, mine: the shell that started the chain looped until 01:29:21Z and overwrote the first part of chain3224.out. The chain and the kit were separate processes and went on. The lines of the pre-kit gates (net gate, Defender knob, host load) are lost; the kit started, which the chain does only after they pass.
   The loop used about 24 % of one Mac core during staging and the guest reboot, long before the first gate process (01:46Z or later). No effect on the timing. From now on chains start through a script file, armnow.sh.
 - The BEFORE stamp 01:29:25Z is the launcher's.
+
+EXP3226 HARDWARE BEFORE 2026-12-23T02:14:42Z:
+KIT-STD3094-e1d547484 BEFORE: candidate boot of 30.0.3094.0 over STANDING 30.0.3088.0, ONE boot, KEEP-on-pass (architect order 2026-12-23).
+Candidate 30.0.3094.0 = AGX-S94-e1d547484-signed (source e1d547484661abf7a93bb470cbdb7e119e4249c8), SHA256SUMS sha256 4916dbe0fc98700e71c0895cd80d4d4c0066dac534b28df9c5caec65ab531460, build receipt 155e6f5c.
+Base = STANDING 30.0.3088.0 (BASE-3088-bench, sheet 4db04a66..., source c0429409d79d72cefa4ca7f9c00103330e14f298) on the standing pair (m1n1 23e826a5 + Mu 170a91b4).
+Kit derived from the sealed 3088 promotion kit (EXP3210) by kit3094-derive.py.
+
+CONTENT OF THE CANDIDATE over 3088 (UMD, compiler and tests; no KMD file; 43 files changed, 3779 insertions(+), 203 deletions(-)):
+ 1. L1 (wait slots) and L2a (jump cost 4) on by default; 2. buffer views whose start is not on a 16-byte boundary read the elements they name;
+ 3. SRV-1: raw and structured SRVs as shader buffers, on by default (APPLE_AGX_D3D12_SRV_SSBO=0 turns it off); 4. unique last comparison in three
+ compiler sorts; 5. 12-byte texel buffer reads past the end return zero. The C-ORDER variant code is in the package and OFF.
+
+HYPOTHESIS: the package is correct in every gate below and is not slower than 3088 in GravityMark.
+WHY THIS HYPOTHESIS:
+1. EXP3218 (3089, L1 + L2a, off/on/on/off pair): FULL +0.45 %, PERF +0.59 %, INCLUDE=YES.
+2. EXP3223 on 3088: SRV steps fail without the fix (SRV2D writes in front of the view); the offline proof of the fix has 960 views and 0 wrong start
+   addresses (old code: 1096 wrong).
+ATOMIC CONTRACT: none -- one package swap (3088 -> 3094). The package collects independent changes on the architect's order; each has its own evidence
+(pair EXP3218 for L1 + L2a, probe steps SRV1 / SRV2 for the view fix and SRV-1). A FULL difference against 3088 is therefore a package figure only.
+WINDOWS CONTRACT: a D3D12 buffer view starts at FirstElement * element size; typed, raw and structured views name exactly those bytes.
+AGX/ASAHI CONTRACT: the texture descriptor holds address >> 4; the low 4 bits of the start must reach the shader another way (buffer_offset_sw).
+TRANSLATION: the remainder of the view start is kept in buffer_offset_sw; raw and structured SRVs go through the shader-buffer path.
+WHAT IS STILL UNKNOWN: the package's GravityMark figure with SRV-1 on; whether the 12-byte fix is the whole cause of the varying SRV2A count (75 constant wrong words; 26, 18, 34, 10 more in four EXP3223 runs).
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the offline 3094 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, then:
+suite x64 and x86 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE: ref/gm-receipts-3094.json (line 1, sha256 4ec1524aaf7e3ba001bb449a274c4b21994e4cec526760bbd543972f3ee045dd): 177 of 180 compute rows, JUDGED (every row equal, same hash set). The real EXP3218
+logs with L1 + L2a on (p2, p3) match it in all 176 compiled rows plus one cache hit; the logs with them off (p1, p4) differ in 160 rows. NOT JUDGED, printed only:
+compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191 (EXP3218 with L1 + L2a on: instrs 2992, 2275, 5235, 5718).
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (unchanged): p1 span <= 10572.0 ms (10322.0 + 250); p1 sum / 10474.2 <= 1.17; otherwise LAUNCH_FAIL.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3088 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3094 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3088 restaged from BASE-3088-bench: end=RESTAGED_3088; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3088 (BASE-3088-bench); BASE-3086-bench as the older one.
+REPORTED, NOT JUDGED: FULL scores, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye with EXP3225).
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S94-e1d547484-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3226):
+- Kit KIT-STD3094-e1d547484 SHA256SUMS 6976f9dc9310d0bfc55ba322584aeebb48339cf4bcc0e6f2f0df3ddfe3b57e3c (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S94-e1d547484-signed/package, SHA256SUMS 4916dbe0fc98700e71c0895cd80d4d4c0066dac534b28df9c5caec65ab531460. Run: CAND_DIR=<experiments>/AGX-S94-e1d547484-signed/package promo-boot.sh 3226 3224 EXP3224-k1 (chain3226, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3224-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3226.sh sha256 aa50b0284b8cad13 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 10243dc58.
