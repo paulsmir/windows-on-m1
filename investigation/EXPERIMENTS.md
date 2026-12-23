@@ -110433,3 +110433,45 @@ EXP3255 HARDWARE ACTUAL 2026-12-23T23:42:30Z: INCONCLUSIVE, stopped by a kit def
 - ModelViewer against its EXP3252 picture mv-20: 15 and 27 pixels of 1511969 inside the scene differ.
 - Waiver receipt: after the suites Considered 3495, Waived 0, refused by class 3492 and not flagged 3. After the apps Considered 28572, Waived 0, refused by class 25833 and not flagged 2739. No waived start was exercised yet.
 - NEXT: the same package and rules as EXP3256, kit repaired. The dry cases use the real guest check, and a static check refuses a sourced file that writes a variable of kitlib.sh. The old ov-run.sh fails both.
+
+EXP3256 HARDWARE BEFORE 2026-12-23T23:56:27Z:
+KIT-OV3106-f8a505e9b BEFORE: geometry overlap (R5) off / on inside ONE boot of 30.0.3106.0, never kept (architect order 2026-12-23).
+Candidate 30.0.3106.0 = AGX-S106-f8a505e9b-signed (source f8a505e9bc31d9e30e565b3cfb09fccb0f5266e6), SHA256SUMS sha256 5d9933cce0e7fece3a969b3d3101f4d6af95d942cdd438496bb49bd95041e16e, build receipt d8dd11d7.
+Base = STANDING 30.0.3104.0 (BASE-3104-bench, sheet 12ce9459...) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change. Diff to the 3104 source: 49 files changed, 3253 insertions(+), 101 deletions(-) (KMD, UMD, tests, tools).
+REPEAT of EXP3254 and EXP3255. Both stopped on a kit defect before any GravityMark run: EXP3254 read a reset count from a receipt that was never fetched; EXP3255 wrote the run tag into the variable that holds the path to the remote shell, so the next guest check failed at once. Package and rules are unchanged. The dry cases now use the real guest check.
+SINGLE VARIABLE: the device value Wom1Ov5TaWaiver: absent = off (default), 1 = on. Wom1PoolStockAhead and Wom1PoolParallel stay absent (both on by default) in every run.
+
+HYPOTHESIS: with the switch on, the geometry of the planet render runs beside the compute batch before it, and every frame becomes shorter.
+WHY THIS HYPOTHESIS:
+1. The lever was sized at about 0.21 ms per frame and has never been measured on this job.
+2. EXP2293: with the start deferral in the right place the waiver ran 7,436 pairs in three GravityMark starts without a reset.
+3. EXP3252: the standing setup has the depth-two kick on (counts in Wom1CrossProcessPairsReceipt), and none of the values that switch off the TA-on-compute class or the separate compute queue is set.
+ATOMIC CONTRACT: the switch turns on the driver's waiver and the device feature that the user-mode half needs; one without the other does nothing.
+WINDOWS CONTRACT: unchanged: order of submission, completion and fences stay the same.
+AGX/ASAHI CONTRACT: the render's geometry may start before the compute job before it has ended; its pixel work still waits for that compute job. The kick waits until the firmware wrote the compute job's start time.
+TRANSLATION: the user-mode driver proves per render that its vertex side reads nothing the compute batch writes and marks the render; the kernel driver then builds it without the geometry barrier.
+WHAT IS STILL UNKNOWN: whether the proof holds for the planet render (position 2), how much time the overlap saves in the whole scene, and whether the picture stays right.
+
+STEPS: gates, staging and launch as KIT-PAR3105. With the switch ON: suites arm64, x64, x86 126 / 0, SRV steps, D3D11, D3D9, ModelViewer (pictures compared by eye with its reference). A reset, event 4101 or bugcheck there stops the kit.
+Settle. Then p0 (off, warm-up) and r0 (on): whole benchmarks with the UMD log and pictures of the window at 20, 60, 110 and 150 s of the scene.
+r0 decides APPLIED: in measure-d3d12-ta-proof, position 2, reason 0 (free) is more than half of its renders, and Waived and Placed of Wom1Ov5WaiverReceipt both rise. Otherwise the verdict is NOT_APPLIED: the reasons and
+the last conflicting pair are printed and the kit ends cleanly. Then p1 to p6 = off on on off off on, whole benchmarks without a UMD log. A new GravityMark process each time.
+BEFORE EACH RUN: write or remove the value and read it back; two small D3D12 steps with 3 s after each, because the driver reads the value again at most every 2 s while jobs run. It has no receipt of the current state, so the run's own counters prove it.
+VALID RUN: off: Considered, Waived and Placed do not grow; on: all three grow. A run that is not VALID is repeated once.
+PICTURES: the kit checks only that each one exists and is not black or uniform, and never stops for them. The scene is not frame-exact between runs. The architect looks at the four pairs for missing or torn planet geometry; they decide KEEP, not the timing.
+READ PER RUN, no gate: Considered, Waived, Placed, Deferred and the refusals; frame time 10 to 160 s and 10 to 70 s after the first frame (times.txt); frame 2 + frame 3; frames over 100 ms; the slab receipts; the lowest available memory.
+START GATE as KIT-PAR3105: 3900 MB, up to 120 s, then from 3700 MB marked GM_LOWMEM, below that no start.
+READING, registered: LOSS = mean score of p2, p3, p6 more than 0.3 % below the mean of p1, p4, p5; it comes first. GAIN = mean frame time 10 to 160 s of every on run below every off run. Else NO_GAIN.
+The mean of the on runs is printed beside 9683.5 (EXP3252, 9693 / 9674), without a gate.
+FAILURE CRITERIA: any KIT_STOP, GPU reset, event 4101, BUGCHECK, a crash dump, a run invalid twice. EXP2282 to EXP2293 had GPU resets in this path before the start deferral, so any reset stops the kit.
+END: Wom1Ov5TaWaiver, Wom1PoolStockAhead, Wom1PoolParallel and Wom1BrokerRun are removed and read back absent; STANDING 3104 restaged whatever the result (binds at the next boot).
+RECOVERY: guest unreachable -> recover-ov.sh <this experiment number> (in this kit) from the proxy: standing pair, the bound 3106, then FIRST Wom1Ov5TaWaiver is deleted and counted as 0, then 3106 is removed and STANDING 3104 staged with
+stage() of this kit, which deletes and counts it again. No other boot is judged before that. The prepare step of this kit stops when the value is present or cannot be read. Older fallback 3103 (BASE-3103-bench).
+SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-ov.
+Run: CAND_DIR=<experiments>/AGX-S106-f8a505e9b-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3256):
+- Kit KIT-OV3106d-f8a505e9b SHA256SUMS a48ef3b21a200939e9d273cc04f331579694a2fbba6ab2afb1b901e6aa6a21f6 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S106-f8a505e9b-signed/package, SHA256SUMS 5d9933cce0e7fece3a969b3d3101f4d6af95d942cdd438496bb49bd95041e16e. Run: CAND_DIR=<experiments>/AGX-S106-f8a505e9b-signed/package SETTLE_M=2 promo-boot.sh 3256 3255 EXP3255-ov (chain3256, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3255-ov guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3256.sh sha256 b02c519151b6e18d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 555e37638.
