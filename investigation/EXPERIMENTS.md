@@ -109800,3 +109800,7 @@ EXP3243 HARDWARE ACTUAL 2026-12-23T11:18:35Z: PASS. With RA_DEMAND=1, NARROW_TEX
 - Verdict: the hypothesis holds for this suite. Evidence .local/experiments/EXP3243-suiteson/evidence. Step 3 (FULL off / on / on+order) waits for the architect.
 
 EXP3242 HARDWARE NOTE 2026-12-23T11:20:20Z: the scores 9333 and 9338 were not taken in a pair with 3088. The gain over 3088 is the one proven in the pair EXP3218 (L1 + L2a, FULL +0.45 %); the +0.55 % in the ACTUAL compares two boots and is not a new measurement of a gain.
+
+EXP3242 HARDWARE NOTE 2026-12-23T11:21:36Z: 3097 IS THE STANDING PACKAGE. Order of the architect 2026-12-23 after EXP3242 PASS and his comparison of the two ModelViewer pictures with keep-ref3088b/mv-20.png (largest difference 13 of 255, at most 6 of 1.5 million pixels differ by more than 8; the two new pictures differ from each other by the same amount).
+- STANDING.json (sha256 7ae04f2d0fc36c99e7f0107e73618dd0b4521c966be9f9f6cb3af9fd583d0b2b): accepted package 30.0.3097.0, previous 30.0.3088.0; copy of the old file STANDING.json.pre3097-20261223; base folder BASE-3097-bench made, its hash sheet equals the package SHA256SUMS. The compiler switches stay off by default. The 3088 package, BASE-3088-bench and its sealed kit stay as the older fallback.
+- INVALID REFERENCE: EXP3225-keepref/evidence/keep-ref3088/mv-20.png was taken before the scene was loaded (plain blue background, only the overlay). Do not compare with it; keep-ref3088b holds the valid pictures.
