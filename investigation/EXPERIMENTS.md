@@ -110145,3 +110145,42 @@ EXP3250 HARDWARE ACTUAL 2026-12-23T19:09:21Z: PASS, KEEP. The pair 30.0.3103.0 (
 EXP3250 HARDWARE NOTE 2026-12-23T19:10:39Z: 3103 + m1n1 750619fa IS THE STANDING PAIR, by the architect's order of 2026-12-23 for a KEEP pass. Mu stays 170a91b4.
 - STANDING.json (sha256 fbcb2afeb2339a5ab1d1e16254a49efb3743b23176c07ab6d455bdb4e9c370b4): accepted package 30.0.3103.0, previous 30.0.3098.0; m1n1 750619fa, previous 23e826a5. Copy of the old file: STANDING.json.pre3103-20261223. Base folder BASE-3103-bench made, its hash sheet equals the package SHA256SUMS. Fallback: 3098 with 23e826a5.
 - ModelViewer pictures against keep-ref3088b/mv-20.png: 1.08 % and 1.06 % of the pixels differ by more than 8, more than the 0.17 % and 0.19 % of EXP3245. They are the desktop behind the window border (another wallpaper) and the counter line. Inside the scene below the counter 19 and 14 pixels differ.
+
+EXP3251 HARDWARE BEFORE 2026-12-23T19:36:48Z:
+KIT-PAR3104-911ec225b BEFORE: parallel slab allocation off / on inside ONE boot of 30.0.3104.0, never kept (architect order 2026-12-23).
+Candidate 30.0.3104.0 = AGX-S104-911ec225b-signed (source 911ec225b1fbc2946aa0577845f2d17c0e91fd0c), SHA256SUMS sha256 e4b4a4512e35dcdd1d0a16573ad13ecd1d40835d4ea02f6650e720991f1224e0, build receipt c3cd76cd.
+Base = STANDING 30.0.3103.0 (BASE-3103-bench, sheet 348ffe7c...) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change. Diff to the 3103 source: 10 files changed, 832 insertions(+), 15 deletions(-); KMD and tests only.
+SINGLE VARIABLE: the device value Wom1PoolParallel: 0 = off (slabs one after the other, as 3103), 3 = on (the calling thread plus three helper threads).
+
+HYPOTHESIS: with the helpers on, frame 2 + frame 3 of GravityMark become shorter, and the score does not fall.
+WHY THIS HYPOTHESIS:
+1. EXP3248 p1: 792 slabs took 3.0 s, 3.8 ms each, one after the other (architect's reading of the log); whole 2 MiB slabs take 0.2 ms.
+2. MAP_RUN halved the mapping time (EXP3247 / EXP3248: 2707.3 / 2700.0 ms to 1470.3 / 1401.7 ms) but the start gap did not shrink with it. Allocation is what is left.
+ATOMIC CONTRACT: none -- one switch.
+WINDOWS CONTRACT: slabs are allocated at PASSIVE_LEVEL by system threads; low-memory events stop the growth as before. AGX/ASAHI CONTRACT: unchanged, the same slabs and the same mappings.
+TRANSLATION: missing slabs of one reservation are allocated by several threads before the takes instead of one by one inside them.
+WHAT IS STILL UNKNOWN: how far Windows allocates such slabs in parallel, and whether the helpers delay the paging worker (the old prefill did).
+
+STEPS: gates, staging, launch and settle as KIT-STD3103. Suites arm64, x64, x86 126 / 0 with the value absent (3 helpers). MAP_RUN receipt gate after the suites and after the runs.
+p0 (off, warm-up, not judged) is a whole benchmark with the UMD log, so that the part from 110 to 160 s is traced (architect 2026-12-23; about 420 MB, guest floor 8 GB).
+Then short runs p1 to p6 = off on on off off on; then FULL f1 f2, both on, without a log. A new GravityMark process each time; memory, quiet, cold and Edge gates as usual.
+BEFORE EACH RUN: write the value and read it back; run the small SRV step to wake the driver's worker; read Wom1PoolParallelReceipt until "helpers allowed now" is the wanted value
+(15 reads, three SRV steps at most), else stop. Measured on the idle guest on 2026-12-23: without a step the driver exported once in 80 s, with a step within about 2 s, 3 of 3.
+VALID RUN: off adds 0 stocks, on adds more than 0; the receipt still carries the value after the run; compute rows equal ref/gm-receipts-3103.json; perf gate PASS. Else no FULL runs.
+The warm-up p0 has the same checks, but a fault in it is only reported (repeated once at most); a reset, a slab failure or a switch not taken stops the kit in p0 too.
+READ PER RUN: frame 2 (the gap between two presents that holds the scene start, the counted-path event) and frame 3 (the next gap), alloc_ms, map_ms, call us / wall us, failures, low-memory stops, the maximum of
+DispatchToWorker in Wom1G3PagingProfile before and after the run, and the longest gpuva-paging-wait.
+READ PER FULL RUN and for p0, no gate: frames over 100 ms later than 10 s after the first frame (EXP3250 f1 had one of 247 ms at 97.0 s; the other FULL runs of EXP3249 and EXP3250 had none).
+READING, registered: LOSS = FULL mean below 9581.2 (0.3 % below 9610.0, the mean of EXP3250), or any slab failure, reset or event 4101; it comes first.
+GAIN = frame 2 + frame 3 of all three on runs below all three off runs. Else NO_GAIN. If an on run raises the paging-worker maximum above 100 ms, the architect is told before any promotion.
+FAILURE CRITERIA: any KIT_STOP, a slab failure, GPU reset, event 4101, BUGCHECK, a crash dump, a run invalid twice, the driver not taking the value.
+END: Wom1PoolParallel and Wom1BrokerRun are removed and read back absent; STANDING 3103 restaged whatever the result (binds at the next boot).
+RECOVERY: guest unreachable -> bench recovery to STANDING 3103 on m1n1 750619fa; older fallback 3098 on m1n1 23e826a5 (BASE-3098-bench).
+SELFTEST: selftest/run-selftest.sh (25 dry cases on the real EXP3249 p2 log). Evidence EXP<N>-par.
+Run: CAND_DIR=<experiments>/AGX-S104-911ec225b-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3251):
+- Kit KIT-PAR3104-911ec225b SHA256SUMS 5d3f0801111abcf45c527d68e628e6f26371ff0c53b38e3af7afc93473551e96 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S104-911ec225b-signed/package, SHA256SUMS e4b4a4512e35dcdd1d0a16573ad13ecd1d40835d4ea02f6650e720991f1224e0. Run: CAND_DIR=<experiments>/AGX-S104-911ec225b-signed/package promo-boot.sh 3251 3250 EXP3250-std (chain3251, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3250-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3103.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3251.sh sha256 0d5e806e0282d2d3 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD a3cf682b8.
