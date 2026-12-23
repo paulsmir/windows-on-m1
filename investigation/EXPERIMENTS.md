@@ -110255,3 +110255,18 @@ BENCH ADDENDUM (EXP3252):
 - Guest: the EXP3251-par guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3252.sh sha256 f68655c42ad4e961 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 3383b3fc5.
+
+EXP3252 HARDWARE ACTUAL 2026-12-23T21:42:01Z: PASS, KEEP. The package 30.0.3104.0 (911ec225b) on m1n1 750619fa passes every gate, and 3104 stays bound. FULL 9693 and 9674, mean 9683.5 (limit 9513.9).
+- CONTENT, corrected: a record line of the kit still describes 3104 as 3103 with a shader variant cache. The package is 3103 + parallel slab allocation in the KMD (Wom1PoolParallel absent = 3 helper threads); no UMD change.
+- Chain: KIT_LAUNCH_ACTUAL 20:55:33Z, boot settle PASS 21:17:07Z (waited 15.8 min), CHAIN3252_END rc=0 21:40:57Z. Kit 6d0da78b, package SHA256SUMS e4b4a451. Evidence .local/experiments/EXP3252-std/evidence.
+- Suite 126 / 0 on arm64, x64 and x86. SRV steps 7 / 0 in all eight runs. KEEPCHECK PASS: D3D11 ok, D3D9 6/0, ModelViewer alive at 45 s, application errors 0, dwm faults 0.
+- PERF p1 61.054, p2 60.995 VALID; PERF_GATE PASS worst=48.850 (+3.92 %). DISPLAYED_VERDICT PASS. Memory available at the starts of p1, p2, f1, f2: 3849, 4088, 4188, 4217 MB.
+- FULL mean 9683.5 is 0.76 % above EXP3250 (3103, 9610.0) and 0.22 % above EXP3251 (3104, 9662.5). These compare boots, not a pair in one boot. Frame 2 in FULL 1.539 and 1.823 s (EXP3250: 2.194 and 2.118 s), frame 3 0.325 and 0.336 s. Frame 2 + frame 3 in p1 and p2: 2.700 and 2.369 s.
+- Frames over 100 ms later than 10 s after the first frame: 0 in f1 and 0 in f2; the longest there 31.6 and 32.1 ms.
+- PSLAB_GATE OK at all four gates: helpers 3, failures 0, unused 0, low-memory stops 0; at the end 172 stocks, 5677 slabs, call us / wall us 3.87, longest stock 218.1 ms, DispatchToWorker maximum 2.5 ms (limit 100).
+- MAP_RUN: map_ms 1453.0 and 1435.2, alloc_ms 2501.8 and 1865.7. Receipt OK at all five gates; at the end 40775 runs, 1179676 pages, fallback 0, uncertain 0, refused 1.
+- Launch rule PASS: p1 sum 16449.5 ms, span 8657.2 ms; p2 15618.9 / 7766.6 ms (limits 18704.8 and 10572). Shader reference PASS on both: 176 rows equal, 1 by cache hit, of 177. POOL_EQUAL PASS runs=4 changed=0.
+- ModelViewer pictures against keep-ref3088b/mv-20.png: 1.06 % and 1.08 % of the pixels differ by more than 8 in the whole window (desktop at the border, counter line); inside the scene 57 pixels in each.
+- START GATE: the kit started GravityMark from 3500 MB, not from the 3700 MB of BASE.env: promo-steps.sh sets 3500 first. All four starts were above 3700 MB. The next STD kit repairs this.
+- HOST LOAD: package 3105 was built on the separate builder from 21:10:45Z to 21:22:18Z, over p1 and the start of p2. The Mac only waited for it.
+- GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. Read-back PASS, guard ACCEPT. NOT CHECKED: Portal 2 (defect D1 open), Counter-Strike.
