@@ -109819,3 +109819,14 @@ EXP3244 HARDWARE BEFORE 2026-12-23T11:24:36Z: GravityMark on STANDING 30.0.3097.
 - RULES: a difference inside the spread of the repeats is no gain. Limit 0.3 % below off = clear loss. SCHED_ORDER: ord above on by more than the spread = include; below by more than the spread = off; inside = not resolved, stays off. A run that is not VALID is repeated once, a FULL run at the end.
 - FAILURE CRITERIA: GPU reset, event 4101, bugcheck line, new crash dump, GravityMark error, temperature stop, pwdev below 3500 MiB or guest C: below 5120 MB: the kit stops.
 - Recovery: 3097 is STANDING and stays bound; older fallback BASE-3088-bench. Evidence .local/experiments/EXP3244-tri/evidence.
+
+EXP3244 HARDWARE ACTUAL 2026-12-23T12:24:06Z: VALID, GAIN. On 30.0.3097.0 the four compiler switches raise the GravityMark FULL score by 1.87 %, with SCHED_ORDER by 2.13 %. By the registered rule SCHED_ORDER is included.
+- FULL, in run order off, on, ord, ord, on, off: 9322, 9486, 9519, 9504, 9489, 9305. All six VALID at the first try, no arm dropped, nothing repeated.
+- Means: off 9313.5 (runs 17 points apart, 0.18 %), on 9487.5 (3 points, 0.03 %), ord 9511.5 (15 points, 0.16 %).
+- on against off +174 points, +1.87 % (spread 0.18 %). ord against off +198, +2.13 % (0.18 %). ord against on +24, +0.25 % (0.16 %): above the spread, and the lower ord run is 15 points above the higher on run. With two runs per arm this last difference is small and the least certain of the three.
+- PERF, one run per arm: off 58.894, on 60.349, ord 60.646 fps. Perf gate PASS for each (worst 48.606 / 48.763 / 49.127), displayed-frames guard PASS, ONE-LAUNCH PASS.
+- Proof of the arms: each short run matches its predicted compile rows (177: 176 equal, 1 by cache hit).
+- Conditions: one boot (that of EXP3242), no memory step, memory at the FULL starts 4160 to 4243 MB, driver temperature at the starts 60.9 to 66.6 C. One hold of 175 s before f1 for the hourly Edge task. Post-boot settle PASS after 507 s.
+- GPU resets 0, event 4101 0, bugcheck lines 0, crash dumps 2 -> 2, CLEAN_END PASS. 3097 stays bound, switches off by default.
+- NOT SHOWN: which of the four switches gives how much; the times per kernel; other programs than GravityMark; pixel shaders (their code is unchanged in on and ord).
+- Verdict: the hypothesis holds. Next: the architect decides on the defaults RA_DEMAND=cs, NARROW_TEX=cs, SCHED_TIGHT=1, SHARED_MIX=1, SCHED_ORDER=1 in the next package.
