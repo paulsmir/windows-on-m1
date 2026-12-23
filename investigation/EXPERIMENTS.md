@@ -110270,3 +110270,6 @@ EXP3252 HARDWARE ACTUAL 2026-12-23T21:42:01Z: PASS, KEEP. The package 30.0.3104.
 - START GATE: the kit started GravityMark from 3500 MB, not from the 3700 MB of BASE.env: promo-steps.sh sets 3500 first. All four starts were above 3700 MB. The next STD kit repairs this.
 - HOST LOAD: package 3105 was built on the separate builder from 21:10:45Z to 21:22:18Z, over p1 and the start of p2. The Mac only waited for it.
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. Read-back PASS, guard ACCEPT. NOT CHECKED: Portal 2 (defect D1 open), Counter-Strike.
+
+EXP3252 HARDWARE NOTE 2026-12-23T21:42:28Z: 3104 + m1n1 750619fa IS THE STANDING PAIR, by the architect's order of 2026-12-23 for a KEEP pass. Mu stays 170a91b4.
+- STANDING.json (sha256 89bc1a8afd2fa12e5d49132edc63e0cea51d870176d18a99be8c037b3d341cfb): accepted package 30.0.3104.0, previous 30.0.3103.0, both on m1n1 750619fa; the m1n1 entry and its previous 23e826a5 are unchanged. The pair list of 3103 still named 23e826a5 and now names 750619fa. Copy of the old file: STANDING.json.pre3104-20261223. Base folder BASE-3104-bench: its hash sheet equals the package SHA256SUMS. Fallback: 3103 with 750619fa, older 3098 with 23e826a5.
