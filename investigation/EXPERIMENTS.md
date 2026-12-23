@@ -108945,3 +108945,37 @@ EXP3225 ACTUAL 2026-12-23T01:12Z: reference on STANDING 3088 is complete. All pr
 
 EXP3211 NOTE 2026-12-23T01:20Z (closes an open point of the ACTUAL):
 - The 207 op=3 and 414 op=5 lines are the normal total of a healthy start. The standing boots EXP3209 and EXP3210 have the same counts in full.log (op=3 207, op=5 414). The extra op=5 lines are therefore not later work of a running driver that is special to the standalone boot.
+
+EXP3224 HARDWARE BEFORE 2026-12-23T01:29:25Z:
+FASTL3 third kernel list: does the position of the hot loop in memory explain the loss of ORDER on 7aa43c6c, and does L1+L2a reach bdb1944a? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of the kernels 7aa43c6c and bdb1944a, a new one every frame.
+- 7aa43c6c (8 entries): A (our own code), P0, P116, P8, P0b (same file as P0), P52, P28, PAD (control built on A, must be slower). Every P file is the L1+L2a code with the same 15 value-neutral instructions, part before the loop and the rest after it. The comparison is against P0, not against A.
+- Loop start, modulo 64, modulo 128: P0 and P0b 3960, 56, 120 (as L1+L2a); P8 3968, 0, 0; P28 3988, 20, 20; P52 4012, 44, 44 (as ORDER modulo 64); P116 4076, 44, 108 (as ORDER modulo 64 and 128). Positions are taken as those in GPU memory: the main code starts at 256 in a binary that starts at a page boundary (line 1, from the source).
+- bdb1944a (4 entries): A, Acopy, L12, PAD. WRONG runs only in the gate process and must be rejected there.
+- HYPOTHESIS (labelled): the loop position causes the loss. WHY THIS HYPOTHESIS (line 1, ab-list3/REGISTER.md): in EXP3222 ORDER lost 0.0165 ms on 7aa43c6c, while its hot loop is instruction for instruction the L1+L2a loop; only the code before the loop differs, and the loop starts 12 bytes earlier (3948 instead of 3960).
+- READING RULES, registered before the run (ab-list3/REGISTER.md, architect):
+  Noise: P0b - P0. If it is larger than 3 errors, the kernel is not judged.
+  Confirmed: P52 or P116 loses at least 0.010 ms against P0, by more than 3 errors.
+  Rejected: P8, P28, P52 and P116 all stay within 0.004 ms of P0.
+  Anything else: open; ORDER's reordered setup is then not excluded.
+  If only P116 loses, the 128-byte position counts; if both lose, the 64-byte position.
+  Gate: exact output for all seven files, before the timing counts.
+- Rules for bdb1944a (architect): d = variant minus A, e = its error. GAIN = d below 0, |d| above 3 e and above the A copy's own |difference|; LOSS = d above 3 e; else NOT RESOLVED.
+- Bench change for this list (tool only): the list has the extra comment line #noise 7aa43c6c P0 P0b. The older scripts take an entry named Acopy as reference and would have dropped 7aa43c6c without timing it; the reader would have taken P0 - A as noise and voided the run. Now P0 is the reference: a P file that fails its gate runs as P0 and is void; if P0 or PAD fails, the kernel leaves the timing list. The changed reader gives FWD - L12 = +0.0125 +- 0.0018 on the real EXP3222 trace, as reported then, and all its other lines unchanged.
+- Output gate: g1 profile trav at 603:5 (7aa43c6c, exact), g2 profile image at 603:10 (bdb1944a, image, exact).
+- Kit rules as EXP3222: a refused file takes only its own kernel out, with a line naming kernel, index and field; a low-memory wait is accepted in gate processes only; the memory gate asks for 3700 MB for up to 600 s, threshold not lowered. The timing process is strict.
+- If free memory stays below 3700 MB: the processes that hold it are written down (architect), the gate stays.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. Chain start to kit launch about 60 s (architect, diagnostic fast-mode chains only); the three host load samples stay.
+- WINDOWS CONTRACT: unchanged from 3088; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings.
+- TRANSLATION: as EXP3216. WHAT IS STILL UNKNOWN: whether instruction fetch depends on the position of a loop modulo 64 or 128 on this GPU.
+- Limits: absolute times are not compared with 3088. Times of two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused at load, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to STANDING 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS 1d52b60fb4ca5b1af09caf39ecc3aff624dcdb545654a60ac056c83a887eba7e.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3224):
+- Kit KIT-FASTL3-e102efb22 SHA256SUMS 52c5fb60af5ddd656007a7326d53380049a20fdf496cb7b3c97613a8d8f17159 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3224 3223 EXP3223-std (chain3224, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3223-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3088.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3224.sh sha256 7495ff5edc417662 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5ff81b16f.
