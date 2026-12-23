@@ -226,6 +226,32 @@ class CompiledCost(unittest.TestCase):
         for line in tests:
             self.assertRegex(line, r'= ieq %\d+, %\d+ \(0x36\)')
 
+    def test_typed_buffer_uavs_add_the_start_of_their_view(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? A typed buffer UAV that starts between two multiples of 16 bytes
+        # wrote up to 15 bytes too early (EXP3223 SRV2D): only a bindless buffer image adds buffer_offset_sw. Both stores
+        # and the load of the SRV2 shader must be bindless, at a coordinate computed from a descriptor load.
+        header = (ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_cs_srv2.h').read_text()
+        data = bytes(int(x) & 255 for x in re.findall(r'(-?\d+)\s*[,}]', header[header.index('{'):]))
+        at = data.index(b'SHEX')
+        with tempfile.TemporaryDirectory(prefix='typed-uav-') as directory:
+            tokens = Path(directory) / 'srv2.bin'
+            tokens.write_bytes(data[at + 8:at + 8 + int.from_bytes(data[at + 4:at + 8], 'little')])
+            nir = subprocess.run([str(self.binary), str(tokens), '--print-nir'], capture_output=True, text=True, check=True)
+        text = nir.stdout + nir.stderr
+        self.assertIsNone(re.search(r'@image_(load|store) ', text), 'a buffer UAV access without its descriptor')
+        defs = {m.group(1): m.group(2) for m in re.finditer(r'(%\d+) = (.*)', text)}
+
+        def reads_descriptor(value, seen):
+            if value in seen or value not in defs:
+                return False
+            seen.add(value)
+            line = defs[value]
+            return '@load_global_constant' in line or any(reads_descriptor(v, seen) for v in re.findall(r'%\d+', line))
+        accesses = re.findall(r'@bindless_image_(?:load|store) \(%\d+, (%\d+),', text)
+        self.assertEqual(len(accesses), 3)
+        for coordinate in accesses:
+            self.assertTrue(reads_descriptor(coordinate, set()), coordinate)
+
     def test_array_sample_crawls_run_in_the_preamble(self):
         asahi_rule = {'APPLE_AGX_D3D_CRAWL_SPECULATE': '0'}
         source = '--synthetic-array-samples=8'

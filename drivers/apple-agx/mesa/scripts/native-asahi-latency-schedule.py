@@ -4458,8 +4458,31 @@ def project_validate(text):
     return once(text, VALIDATE_ANCHOR, VALIDATE)
 
 
+# A typed buffer UAV of a D3D view starts at buffer_offset_sw elements after the
+# descriptor's 16-byte aligned address (build-native-asahi-state.py
+# project_buffer_view_offset). lower_buffer_image adds that offset only to
+# bindless images ("assume we don't need an offset (GL driver)"), so a load or
+# store through a texture state register hit earlier elements (EXP3223 SRV2D).
+# Like a buffer texture, a buffer image now needs its descriptor:
+# agx_nir_lower_bindings then keeps it bindless.
+BUFFER_IMAGE_STORE_ANCHOR = '''         return nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS;
+'''
+BUFFER_IMAGE_STORE = '''         return nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS ||
+                nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF;
+'''
+BUFFER_IMAGE_LOAD_ANCHOR = '''         return nir_intrinsic_image_array(intr) ||
+                nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_CUBE;
+'''
+BUFFER_IMAGE_LOAD = '''         return nir_intrinsic_image_array(intr) ||
+                nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_CUBE ||
+                nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF;
+'''
+
+
 def project_texel_buffer(text):
-    return once(text, RGB32_ANCHOR, RGB32)
+    text = once(text, RGB32_ANCHOR, RGB32)
+    text = once(text, BUFFER_IMAGE_STORE_ANCHOR, BUFFER_IMAGE_STORE)
+    return once(text, BUFFER_IMAGE_LOAD_ANCHOR, BUFFER_IMAGE_LOAD)
 
 
 NIR_FILES = {
