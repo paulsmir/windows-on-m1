@@ -38,22 +38,24 @@ struct pipe_query {unsigned type,index;uint64_t result;};
 struct operation {pipe_query *query;pipe_resource *dst;unsigned at;};
 static std::vector<operation> gpu;
 static bool faulted, fault_on_emit;
+static int resolving; /* R5 overlap: every launch of a resolve is marked, and the mark ends with it */
 struct pipe_context {
  pipe_query *(*create_query)(pipe_context *,unsigned,unsigned)=[](pipe_context *,unsigned type,unsigned index){return new pipe_query{type,index,0};};
  void (*destroy_query)(pipe_context *,pipe_query *)=[](pipe_context *,pipe_query *q){delete q;};
  bool (*begin_query)(pipe_context *,pipe_query *)=[](pipe_context *,pipe_query *q){q->result=0;return true;};
  bool (*end_query)(pipe_context *,pipe_query *)=[](pipe_context *,pipe_query *q){q->result=0x100000000ull+q->index+1;return true;};
- void (*get_query_result_resource)(pipe_context *,pipe_query *,unsigned,unsigned,int,pipe_resource *,unsigned)=[](pipe_context *,pipe_query *q,unsigned flags,unsigned type,int index,pipe_resource *dst,unsigned at){assert(flags==PIPE_QUERY_WAIT&&type==PIPE_QUERY_TYPE_U64&&index==0);gpu.push_back({q,dst,at});if(fault_on_emit)faulted=true;};
- void (*clear_buffer)(pipe_context *,pipe_resource *,unsigned,unsigned,const void *,unsigned)=[](pipe_context *,pipe_resource *dst,unsigned at,unsigned bytes,const void *zero,unsigned size){assert(bytes==8&&size==8&&*(const uint64_t *)zero==0);gpu.push_back({nullptr,dst,at});};
+ void (*get_query_result_resource)(pipe_context *,pipe_query *,unsigned,unsigned,int,pipe_resource *,unsigned)=[](pipe_context *,pipe_query *q,unsigned flags,unsigned type,int index,pipe_resource *dst,unsigned at){assert(resolving==1);assert(flags==PIPE_QUERY_WAIT&&type==PIPE_QUERY_TYPE_U64&&index==0);gpu.push_back({q,dst,at});if(fault_on_emit)faulted=true;};
+ void (*clear_buffer)(pipe_context *,pipe_resource *,unsigned,unsigned,const void *,unsigned)=[](pipe_context *,pipe_resource *dst,unsigned at,unsigned bytes,const void *zero,unsigned size){assert(resolving==1);assert(bytes==8&&size==8&&*(const uint64_t *)zero==0);gpu.push_back({nullptr,dst,at});};
 };
 struct AGX_D3D12_OWNER {pipe_context *Context;unsigned PendingDispatches;};
 struct AGX_D3D12_BUFFER {void *Resource;uint64_t Bytes;};
 struct OwnerLock {OwnerLock(AGX_D3D12_OWNER *){}};
+static void AgxWin32AsahiContextResolving(pipe_context *,int on){assert(resolving!=on);resolving=on;}
 static int AgxWin32AsahiContextFaulted(pipe_context *) {return faulted;}
 static HRESULT owner_failure(AGX_D3D12_OWNER *,HRESULT hr){return hr;}
 static bool owner_stats_no_ps(){return false;} /* STATS-NOPS diagnostic: default off */
 static void owner_stats_no_ps_receipt(unsigned){}
-static void run_gpu(){for(auto &op:gpu){uint64_t v=op.query?op.query->result:0; if(op.query&&op.query->type==PIPE_QUERY_OCCLUSION_PREDICATE)v=uint32_t(v)!=0;memcpy((char *)op.dst->data+op.at,&v,8);}gpu.clear();}
+static void run_gpu(){assert(!resolving);for(auto &op:gpu){uint64_t v=op.query?op.query->result:0; if(op.query&&op.query->type==PIPE_QUERY_OCCLUSION_PREDICATE)v=uint32_t(v)!=0;memcpy((char *)op.dst->data+op.at,&v,8);}gpu.clear();}
 '''
 
 
@@ -100,7 +102,7 @@ int main(){pipe_context pipe;AGX_D3D12_OWNER owner{&pipe,0};pipe_resource r;mems
 int main(){pipe_context pipe;AGX_D3D12_OWNER owner{&pipe,0};pipe_resource r={};AGX_D3D12_BUFFER dst{&r,sizeof(r)};AGX_D3D12_QUERY_HEAP *h=nullptr;
  assert(AgxD3d12OwnerCreateQueryHeap(&owner,1,1,&h)==S_OK);
  assert(AgxD3d12OwnerQuery(&owner,h,2,0,0)==S_OK);fault_on_emit=true;
- assert(AgxD3d12OwnerResolveQueries(&owner,h,2,0,1,&dst,0)==DXGI_ERROR_DEVICE_HUNG);assert(gpu.size()==1 && faulted);
+ assert(AgxD3d12OwnerResolveQueries(&owner,h,2,0,1,&dst,0)==DXGI_ERROR_DEVICE_HUNG);assert(gpu.size()==1 && faulted && !resolving);
  AgxD3d12OwnerDestroyQueryHeap(&owner,h);return 0;}
 ''')
 
