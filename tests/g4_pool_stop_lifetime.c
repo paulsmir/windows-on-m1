@@ -96,6 +96,11 @@ static void AdmissionPoolParallelJoin(ADMISSION_POOL_RUNTIME *pool,ULONG created
   assert(pool==owner && created==3 && owner->Stopping && flushed && !unmaps && !freed_slabs);
   ++joins;pool->Parallel.Helpers=0;
 }
+/* The stock ahead goes back once the helpers have ended, on every path. */
+static unsigned stock_drops;
+static void AdmissionPoolAheadQuiesce(ADMISSION_POOL_RUNTIME *pool) {
+  assert(pool==owner && joins==1 && !freed_owner);++stock_drops;
+}
 #include "stop.inc"
 
 int main(int argc,char **argv) {
@@ -127,7 +132,7 @@ int main(int argc,char **argv) {
   ctx.BrokerBase=absent?NULL:(void *)(uintptr_t)1;
   broker_result=refused?1:0;
   AdmissionPoolDemandStop(&ctx);
-  assert(ctx.PoolDemand==NULL && cancelled==1 && flushed==1 && joins==1);
+  assert(ctx.PoolDemand==NULL && cancelled==1 && flushed==1 && joins==1 && stock_drops==1);
   if(private || refused || absent || worker) {
     assert(!freed_owner && !freed_slabs && !freed_fields && ctx.PoolLeaks==1);
     assert(owner->Stopping && owner->Slabs.List);
