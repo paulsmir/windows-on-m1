@@ -112,6 +112,13 @@ int AdmissionPoolSlabHasSurplus(const ADMISSION_POOL_SLABS *Slabs,
  * the SpareLimit the ordinary Trim keeps, so Trim does not undo it. */
 unsigned long long AdmissionPoolSlabPrefillWants(const ADMISSION_POOL_SLABS *Slabs);
 int AdmissionPoolSlabAdopt(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab);
+/* How many slabs AdmissionPoolSlabReserve(Count), or Count further
+ * TakePrivate calls, would take from Windows now; 0 when the call would be
+ * refused by arithmetic or the private cap. Changes nothing. */
+unsigned long long AdmissionPoolSlabMissingReserve(
+    const ADMISSION_POOL_SLABS *Slabs, unsigned long long Count);
+unsigned long long AdmissionPoolSlabMissingPrivate(
+    const ADMISSION_POOL_SLABS *Slabs, unsigned long long Count);
 /* Frees every slab (stop); normal slots still handed out are the caller's
  * leak. With private leases outstanding retain the entire pool: a caller must
  * retire/release them first, or retain the pool and MDLs on uncertain revoke. */

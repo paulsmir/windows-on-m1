@@ -28,6 +28,7 @@ typedef struct {
 } ADMISSION_CONTEXT;
 typedef struct {
   LONG Stopping, WorkPending;
+  struct {ULONG Helpers;} Parallel;
   int Timer, Lock;
   void *HighMemory, *LowMemory, *Work, *PrefillWork, *SlotOf, *Candidates, *Granules;
   ADMISSION_POOL_SLAB **SlabOf;
@@ -89,6 +90,12 @@ static void FreeSlab(void *ctx,ADMISSION_POOL_SLAB *slab) {
   assert(ctx==owner && !freed_owner && !owner->Slabs.PrivateCount);
   ++freed_slabs;free(slab);
 }
+/* The helper threads end after the drain, on the leak paths too (RQ-1). */
+static unsigned joins;
+static void AdmissionPoolParallelJoin(ADMISSION_POOL_RUNTIME *pool,ULONG created) {
+  assert(pool==owner && created==3 && owner->Stopping && flushed && !unmaps && !freed_slabs);
+  ++joins;pool->Parallel.Helpers=0;
+}
 #include "stop.inc"
 
 int main(int argc,char **argv) {
@@ -103,6 +110,7 @@ int main(int argc,char **argv) {
   owner->Slabs.Context=owner;owner->Slabs.NewSlab=NewSlab;
   owner->Slabs.FreeSlab=FreeSlab;owner->Slabs.PrivateCap=2;
   owner->Slabs.SpareLimit=1;
+  owner->Parallel.Helpers=3;
   ADMISSION_POOL_PRIVATE lease={0};
   int private=!strcmp(argv[1],"private"), refused=!strcmp(argv[1],"refused");
   int absent=!strcmp(argv[1],"absent"), worker=!strcmp(argv[1],"worker");
@@ -119,7 +127,7 @@ int main(int argc,char **argv) {
   ctx.BrokerBase=absent?NULL:(void *)(uintptr_t)1;
   broker_result=refused?1:0;
   AdmissionPoolDemandStop(&ctx);
-  assert(ctx.PoolDemand==NULL && cancelled==1 && flushed==1);
+  assert(ctx.PoolDemand==NULL && cancelled==1 && flushed==1 && joins==1);
   if(private || refused || absent || worker) {
     assert(!freed_owner && !freed_slabs && !freed_fields && ctx.PoolLeaks==1);
     assert(owner->Stopping && owner->Slabs.List);

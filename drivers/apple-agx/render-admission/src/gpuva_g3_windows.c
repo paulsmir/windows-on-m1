@@ -2742,6 +2742,7 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
   APPLE_AGX_G3_PRIVATE_MANAGER *m=&p->PrivateManager;
   ULONGLONG now=AdmissionG3TvbNowMs();
   UINT target, step=0u, before, reason=APPLE_AGX_G3_TVB_FAIL_NONE, offset=0u;
+  BOOLEAN stocked=FALSE;
   if (!m->Generation || p->Poisoned || p->Graph.Uncertain ||
       p->Graph.JobInFlight || !p->PrivateLeafIpa) return;
   p->Tvb.LastUsedPages=AdmissionG3TvbUsedPages(p);
@@ -2762,10 +2763,14 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
           ADMISSION_POOL_TAG);
       if (!p->TvbLeases) reason=APPLE_AGX_G3_TVB_FAIL_LIST;
     }
+    if (!reason)
+      stocked=AdmissionMemoryPoolTvbStock(p->State->Adapter,
+          (ULONGLONG)(step-m->Blocks)*APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK);
     while (!reason && m->Blocks<step) {
       reason=AdmissionG3TvbMapBlock(p,view,m->Blocks);
       if (!reason) { ++m->Blocks; ++p->Tvb.LeaseBlocks; }
     }
+    if (stocked) AdmissionMemoryPoolTvbStockEnd(p->State->Adapter);
     if (!reason && m->Blocks<target) {
       /* One window step per call; keep the target due for the next one. */
       AppleAgxG3TvbNoteResult(&p->Tvb,target,before,m->Blocks,reason,now);

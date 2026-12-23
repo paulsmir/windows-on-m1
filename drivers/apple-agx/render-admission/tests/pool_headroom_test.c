@@ -117,6 +117,9 @@ __attribute__((unused)) static void ObReferenceObject(PKEVENT event) { assert(ev
 __attribute__((unused)) static void ObDereferenceObject(PKEVENT event) { assert(event && refs); --refs; }
 /* rc104: the floor itself: no Windows page is taken while LowMemory is set. */
 static int strict_floor;
+/* Parallel stocking off here (tests/test_pool_parallel_slabs.py runs it). */
+#define AdmissionPoolStockLocked(p, missing) ((void)(p), (void)(missing), 0ULL)
+#define AdmissionPoolReadyDrain(p, keep) ((void)(p), (void)(keep))
 #include "pool_policy.inc"
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {

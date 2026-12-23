@@ -2015,6 +2015,17 @@ _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN AdmissionMemoryPoolTvbTake(_In_opt_ ADMISSION_CONTEXT *Context,
                                    _Inout_ ADMISSION_POOL_PRIVATE *Lease,
                                    _Out_ ULONGLONG *GuestIpa);
+/* Allocates the slabs that Granules further TvbTake calls lack, in parallel
+ * (Wom1PoolParallel). TRUE: some wait in the pool; after the takes,
+ * TvbStockEnd returns what is left. FALSE: nothing to end. */
+_IRQL_requires_max_(APC_LEVEL)
+BOOLEAN AdmissionMemoryPoolTvbStock(_In_opt_ ADMISSION_CONTEXT *Context,
+                                    _In_ ULONGLONG Granules);
+_IRQL_requires_max_(APC_LEVEL)
+VOID AdmissionMemoryPoolTvbStockEnd(_In_opt_ ADMISSION_CONTEXT *Context);
+/* Receipt-only: writes Wom1PoolParallelReceipt; skips a busy pool lock. */
+VOID AdmissionMemoryPoolParallelExport(_In_opt_ ADMISSION_CONTEXT *Context,
+                                       _In_opt_ HANDLE Key);
 _IRQL_requires_max_(APC_LEVEL)
 BOOLEAN AdmissionMemoryPoolTvbGive(_In_opt_ ADMISSION_CONTEXT *Context,
                                    _Inout_ ADMISSION_POOL_PRIVATE *Lease);

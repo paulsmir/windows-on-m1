@@ -72,6 +72,38 @@ static ADMISSION_POOL_SLAB *AddSlab(ADMISSION_POOL_SLABS *Slabs) {
   return slab;
 }
 
+/* Slabs still to be taken from Windows for `Need` held slots. */
+static unsigned long long Missing(const ADMISSION_POOL_SLABS *Slabs,
+                                  unsigned long long Need) {
+  unsigned long long slabs = Need / ADMISSION_POOL_SLAB_SLOTS +
+                             (Need % ADMISSION_POOL_SLAB_SLOTS != 0u ? 1u : 0u);
+  return slabs > Slabs->Stats.Slabs ? slabs - Slabs->Stats.Slabs : 0u;
+}
+
+unsigned long long AdmissionPoolSlabMissingReserve(
+    const ADMISSION_POOL_SLABS *Slabs, unsigned long long Count) {
+  unsigned long long native;
+  if (Slabs == 0 || Count > ~0ULL - Slabs->Reserved) return 0u;
+  native = Slabs->Reserved + Count;
+  if (native > Slabs->ReserveCap) native = Slabs->ReserveCap;
+  if (native > ~0ULL - Slabs->PrivateCount) return 0u;
+  return Missing(Slabs, native + Slabs->PrivateCount);
+}
+
+unsigned long long AdmissionPoolSlabMissingPrivate(
+    const ADMISSION_POOL_SLABS *Slabs, unsigned long long Count) {
+  const ADMISSION_POOL_SLAB *s;
+  unsigned long long live = 0u, need;
+  if (Slabs == 0 || Slabs->PrivateCount >= Slabs->PrivateCap) return 0u;
+  if (Count > Slabs->PrivateCap - Slabs->PrivateCount)
+    Count = Slabs->PrivateCap - Slabs->PrivateCount;
+  for (s = Slabs->List; s != 0; s = s->Next) live += s->Live;
+  need = Promised(Slabs);
+  if (live > need) need = live;
+  if (Count > ~0ULL - need) return 0u;
+  return Missing(Slabs, need + Count);
+}
+
 unsigned long long AdmissionPoolSlabPrefillWants(const ADMISSION_POOL_SLABS *Slabs) {
   if (Slabs == 0 || Slabs->Empty >= Slabs->SpareLimit) return 0u;
   return Slabs->SpareLimit - Slabs->Empty;

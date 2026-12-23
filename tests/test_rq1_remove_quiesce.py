@@ -44,6 +44,7 @@ OWNERS = {
     ("pool_windows.c", "KeInitializeDpc(&pool->Dpc"): "AdmissionMemoryPoolQuiesce",
     ("pool_windows.c", "pool->Work = IoAllocateWorkItem"): "AdmissionMemoryPoolQuiesce",
     ("pool_windows.c", "pool->PrefillWork = IoAllocateWorkItem"): "AdmissionMemoryPoolQuiesce",
+    ("pool_windows.c", "PsCreateSystemThread(&thread"): "AdmissionMemoryPoolQuiesce",
     ("paging_windows.c", "Context->PagingWorkItem = IoAllocateWorkItem"): "AdmissionPagingQuiesce",
     ("backend_platform_windows.c", "runtime->WorkItem = IoAllocateWorkItem"): "AdmissionPlatformRuntimeQuiesce",
     ("backend_platform_windows.c", "AdmissionJobThread, runtime"): "AdmissionPlatformRuntimeQuiesce",
@@ -162,7 +163,8 @@ class RemoveQuiesce(unittest.TestCase):
             for token in tokens:
                 self.assertIn(token, body, "%s lacks %s" % (owner, token))
         pool = function_body(sources["pool_windows.c"], "AdmissionPoolQuiesceRuntime")
-        for token in ("Stopping", "KeCancelTimer", "KeFlushQueuedDpcs", "WorkPending"):
+        for token in ("Stopping", "KeCancelTimer", "KeFlushQueuedDpcs", "WorkPending",
+                      "AdmissionPoolParallelJoin"):
             self.assertIn(token, pool)
 
     def test_timeout_pins_the_image(self):
