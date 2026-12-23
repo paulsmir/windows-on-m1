@@ -109187,3 +109187,34 @@ EXP3229 ACTUAL 2026-12-23T04:14Z: VALID, GAIN. 7aa43c6c with the allocator bound
 - UNEXPLAINED: DEM80 is faster than SSV at the same 80 registers although it has 7 more instructions. The register count alone does not explain all of the DEM gain.
 - LIMITS: the measure is the paired time of one kernel's job, not a frame rate. The rule changes 38 of 182 captured compute shaders (architect, offline); the other 37 are not measured. A pair or KEEP run has to show the whole frame.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3230 HARDWARE BEFORE 2026-12-23T04:20:15Z:
+FASTL7 seventh kernel list: do the 72-register codes make fc968f7a faster than SSV, and do shorter 72-register codes make 7aa43c6c faster than DEM? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of 7aa43c6c and of fc968f7a, a new one every frame. The two kernels are in different jobs, so one kernel per job varies.
+- 7aa43c6c (8 entries, base DEM): A (our own code), DEM and DEMb (the EXP3229 file twice, 72 registers, 1084 instructions), DFWD (DEM with store forwarding, 1074), DFWDCSE (and LOAD_CSE=2, 1071), DFWDSPL (and SPLIT_MEM_CHAINS, 1073), DLAT0 (DEM without the latency scheduler, 1089), PAD (control).
+- fc968f7a (8 entries, base SSV): A, SSV and SSVb (the EXP3222 file twice, 80 registers, 1033 instructions), NL (allocator at the demand, no D3D_LICM, 72 registers, 1034), NLFWD (and store forwarding, 72, 1027), LAT0 (allocator at the demand, no latency scheduler, 72, 1038), NL80 (NL code, 80 declared), PAD (control).
+- HYPOTHESIS (labelled): fewer registers and fewer instructions both save time, so the 72-register codes of fc968f7a beat SSV and the shorter codes of 7aa43c6c beat DEM.
+- WHY THIS HYPOTHESIS (architect, ab-list7/REGISTER.md): EXP3229: 8 registers less are worth 0.0959 +- 0.0030 ms on 7aa43c6c, and on fc968f7a 8 more cost 0.0301 +- 0.0010 ms, with no free step between. An offline sweep finds two existing switches that lower the peak of fc968f7a from 79 to 71 halves.
+- READING RULES, registered before the run (ab-list7/REGISTER.md), paired, each kernel against its own base:
+  Noise: DEMb - DEM and SSVb - SSV within 3 errors, else that kernel is not judged.
+  Gain: faster than the base by more than 3 errors and by more than the noise value. The fastest entry of each kernel is the candidate.
+  Prediction: NL about 0.03 ms faster than SSV, if the code itself costs nothing. NL - NL80 is the registers alone.
+  Rejected for a kernel: no entry gains. A gain is not yet a compiler rule; the rule must be general, without a list of kernels.
+  Gate: exact output for all files before the timing counts.
+- Bench checks before sealing: all SUMS OK, REPLACE_CHECK PASS 12, DEM and SSV byte-identical to the files measured in EXP3229 and EXP3222, NL80 differs from NL in the register byte only. The substitution test covers a failed variant and a failed base for each kernel, with the base read from the list.
+- Output gate: one gate process, profile trav at 603:5 for both kernels, first launch from ab/params-1.env. A file that fails its gate runs as its kernel's base and is void; if the base or PAD fails, the kernel leaves the timing.
+- Kit rules as EXP3229: 1500 s wait at the memory gate of 3700 MB in the gate process; a refused file takes its kernel out with a line naming kernel, index and field; a low-memory wait is accepted in the gate process only; the timing run is strict.
+- Order: suite 119/0, settle 2/2/13, one gate process, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: whether the code changes that reach 72 registers cost more time than the registers save, and why DEM80 beat SSV in EXP3229.
+- Limits: two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS 5d9e7cddf8f1081a805c5d60e77464d772f6037191424389b4f846ce273a0c26.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3230):
+- Kit KIT-FASTL7-e102efb22 SHA256SUMS eb8fa310b36394cb045a172bdcb90e06f13ba74ddd1e345ca1cd67496831d8c7 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3230 3229 EXP3229-k1 (chain3230, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3229-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3230.sh sha256 6f4c963ce2418c67 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 62d7fe97b.
