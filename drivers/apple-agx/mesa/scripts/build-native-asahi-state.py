@@ -7272,6 +7272,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 lean_module = importlib.util.module_from_spec(lean_spec)
                 lean_spec.loader.exec_module(lean_module)
                 lean_module.project_sources(out, args.project, overlays)
+                # TRI-MERGE (APPLE_AGX_D3D12_TRI_MERGE)
+                tri_merge_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-tri-merge.py'
+                tri_merge_spec = importlib.util.spec_from_file_location('native_tri_merge', tri_merge_script)
+                tri_merge_module = importlib.util.module_from_spec(tri_merge_spec)
+                tri_merge_spec.loader.exec_module(tri_merge_module)
+                tri_merge_module.project_sources(out, args.project, overlays)
                 # rc103: whole-level texture uploads (APPLE_AGX_D3D12_LEVEL_UPLOAD)
                 level_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-level-upload.py'
                 level_spec = importlib.util.spec_from_file_location('native_level_upload', level_script)

@@ -4291,6 +4291,62 @@ agx_win32_loop_product(nir_shader *nir)
 '''
 
 
+# TRI-MERGE: why does a pixel shader need disable_tri_merging? The pinned rule
+# is one OR; the mark names the shaders whose only reason is automatic LOD (tex,
+# txb), for APPLE_AGX_D3D12_TRI_MERGE (winsys/agx_win32_tri_merge.h, same value).
+# It changes neither the code nor the bit. The final NIR decides: the info flags
+# date from before agx_preprocess_nir, and quad_ballot_agx has no NIR semantic.
+TRI_MERGE = r'''/* TRI-MERGE (native-asahi-latency-schedule.py) */
+#define AGX_WIN32_TRI_MERGE_AUTO_LOD_ONLY 0x4c4fu
+
+static bool
+agx_win32_tri_merge_auto_lod_only(nir_shader *nir)
+{
+   if (!nir->info.fs.needs_coarse_quad_helper_invocations ||
+       nir->info.uses_wide_subgroup_intrinsics || nir->info.writes_memory ||
+       nir->info.fs.uses_sample_shading || nir->info.fs.require_full_quads ||
+       nir->info.fs.quad_derivatives)
+      return false;
+
+   bool automatic = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (!nir_tex_instr_has_implicit_derivative(tex))
+                  continue;
+               /* a LOD query hands the derivative to the shader */
+               if (tex->op != nir_texop_tex && tex->op != nir_texop_txb)
+                  return false;
+               automatic = true;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) ||
+                   nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP) ||
+                   intr->intrinsic == nir_intrinsic_quad_ballot_agx)
+                  return false;
+            }
+         }
+      }
+   }
+   return automatic;
+}
+
+'''
+
+TRI_MERGE_ANCHOR = '''      info->disable_tri_merging =
+         nir->info.uses_wide_subgroup_intrinsics ||
+         nir->info.fs.needs_coarse_quad_helper_invocations ||
+         nir->info.writes_memory;
+'''
+TRI_MERGE_MARK = TRI_MERGE_ANCHOR + '''
+      /* TRI-MERGE: a field only compute shaders use */
+      info->workgroup_size[0] =
+         agx_win32_tri_merge_auto_lod_only(nir) ? AGX_WIN32_TRI_MERGE_AUTO_LOD_ONLY : 0;
+'''
+
+
 def project_compile(text):
     if 'agx_win32_compile_function' in text:
         raise RuntimeError('agx_compile.c already projected')
@@ -4301,7 +4357,7 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT +
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT + TRI_MERGE +
                 'static void\nagx_optimize_nir(')
     text = once(text, '''   /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -4346,6 +4402,7 @@ agx_fminmax_to(''')
       return agx_fmov_to(b, dst, agx_abs(agx_win32_emit_signed(b, whole)));
 ''')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
+    text = once(text, TRI_MERGE_ANCHOR, TRI_MERGE_MARK)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
                 LAYER_HELPERS + LAYER_SCAN + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
     text = once(text, LOOP_PRE_ANCHOR, LOOP_PRE)
