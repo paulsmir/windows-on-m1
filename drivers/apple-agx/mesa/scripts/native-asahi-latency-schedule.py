@@ -1228,18 +1228,38 @@ agx_win32_sched_order_selected(void)
    return agx_win32_mix() == 2 || agx_win32_tagged_switch_selected(&sw);
 }
 
-/* C-TIGHT, C-ORDER and C-ROW act on compute functions. APPLE_AGX_SCHED_PIXEL=1
- * (exactly "1", read once, default off: not timed on hardware yet) lets the
- * same steps with the same keep rules act on fragment functions too. */
-static bool
-agx_win32_sched_stage(mesa_shader_stage stage)
+/* C-TIGHT, C-ORDER and C-ROW act on compute functions. APPLE_AGX_SCHED_PIXEL
+ * (read once, default off: not timed on hardware yet) lets the same steps act
+ * on fragment functions too: "1" with the same keep rules, "2" also keeps a
+ * C-ORDER result with fewer threads when it has at least 1/8 fewer raw waits
+ * (planet shader 428487da: 150 -> 123 waits, 448 -> 384 threads). */
+static int
+agx_win32_sched_pixel(void)
 {
    static int pixel = -1;
    if (pixel < 0) {
       const char *env = getenv("APPLE_AGX_SCHED_PIXEL");
-      pixel = env && env[0] == '1' && !env[1];
+      pixel = env && (env[0] == '1' || env[0] == '2') && !env[1] ? env[0] - '0' : 0;
    }
-   return stage == MESA_SHADER_COMPUTE || (pixel && stage == MESA_SHADER_FRAGMENT);
+   return pixel;
+}
+
+static bool
+agx_win32_sched_stage(mesa_shader_stage stage)
+{
+   return stage == MESA_SHADER_COMPUTE || (agx_win32_sched_pixel() && stage == MESA_SHADER_FRAGMENT);
+}
+
+/* mode 2 above: no instruction, spill, fill or scratch more, and 1/8 fewer waits */
+static bool
+agx_win32_sched_pixel_waits(mesa_shader_stage stage, const struct agx_shader_info *out,
+                            const struct agx_shader_info *chosen, unsigned waits, unsigned chosen_waits)
+{
+   return agx_win32_sched_pixel() == 2 && stage == MESA_SHADER_FRAGMENT && waits + chosen_waits / 8 <= chosen_waits &&
+          waits < chosen_waits && out->stats.instrs <= chosen->stats.instrs &&
+          out->stats.spills <= chosen->stats.spills && out->stats.fills <= chosen->stats.fills &&
+          out->stats.scratch <= chosen->stats.scratch && out->scratch_size <= chosen->scratch_size &&
+          out->preamble_scratch_size <= chosen->preamble_scratch_size;
 }
 
 /* C-TIGHT, on by default (EXP3244): APPLE_AGX_SCHED_TIGHT=0 (exactly "0", read once) is the kill switch. */
@@ -1784,6 +1804,9 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
          bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
                      out->stats.gprs <= chosen.stats.gprs &&
                      (order_bits != AGX_WIN32_SCHED_ROW || out->stats.instrs <= chosen.stats.instrs);
+         if (blocks && changed && (order_bits & AGX_WIN32_SCHED_ORDER) &&
+             agx_win32_sched_pixel_waits(nir->info.stage, out, &chosen, order_waits, chosen_waits))
+            keep = true;
          /* promoted C-ROW alone: RC122 packs the kept variant below, so compare
           * what each side becomes after it (2308298b: the plain variant packs
           * 2329 -> 2327 instructions, the C-ROW one stays 2329). Kept only if
