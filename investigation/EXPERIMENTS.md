@@ -108836,3 +108836,12 @@ SRV-1 probe boot on STANDING 3088 (architect order 2026-12-23, probe from line 1
 - The same boot binds the 3088 restaged by the EXP3220 rollback. Launch: ordered end of EXP3220, then std-bridge.sh from bench-tools/v2, m1n1 23e826a5 + Mu 170a91b4, 3221 EXP3221-std.
 - Expected: CONTRACT_CHECKS PASS, APPL0002 OK 30.0.3088.0. Recovery: bench rules, standing pair; the guest stays up on 3088. Evidence .local/experiments/EXP3221-std/evidence/srv1/.
 - Launcher launch-kbd3221.sh sha256 9caf3ffb486ab64e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f695b04ff.
+
+EXP3221 ACTUAL 2026-12-23T00:24Z: the SRV-1 probe FAILS in the standing default and PASSES with APPLE_AGX_D3D12_SRV_SSBO=1. An older defect of ours in STANDING 30.0.3088.0; SRV-1 does not show it.
+- Boot: STD_DONE 00:23:21Z, CONTRACT_CHECKS PASS, AGX_GUARD ACCEPT, APPL0002 OK 30.0.3088.0. Probe 146e2fbb, arguments only SRV1. Both runs VALID: the printed word is unset in run 1 and 1 in run 2, three verdicts each.
+- Run 1, switch absent: SRV1A FAIL, SRV1B PASS, SRV1C PASS. 63 wrong reads with the DXBC shader and 63 with the DXIL shader. The printed ones are structured buffer views with a first element other than 0:
+  word 8 got 0xa000000c want 0xa000000f (stride 12), word 11 got 0xa0000020 want 0xa0000023 (stride 20). Offsets near 4 GiB and GetDimensions are correct.
+- Run 2, switch 1: SRV1A PASS, SRV1B PASS, SRV1C PASS, 0 wrong reads in both shaders.
+- D3D12 suite with the switch: 119 PASS / 0 FAIL, as in EXP3219. GPU resets 0, TDR 0, bugcheck 0, crash dumps 2 before and after.
+- HYPOTHESIS, not proven: the default path rounds the start of the view down to 16 bytes. Both printed cases fit: byte 60 is read at 48, byte 140 at 128. Line 1 checks the source.
+- NOT COVERED by the 119 steps of the suite: they pass in both settings. Guest stays up on 3088. Evidence .local/experiments/EXP3221-std/evidence/srv1/ (p1off.txt, p2on.txt, run.log).
