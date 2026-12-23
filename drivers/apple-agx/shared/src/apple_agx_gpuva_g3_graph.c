@@ -101,12 +101,15 @@ static bool call_with_response(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (!AppleAgxGpuvaV5ClientCall(graph->Client, request, &response)) {
     graph->LastStatus = ~0u;
     graph->Uncertain = 1u;
+    ++graph->Client->UncertainCalls;
     return false;
   }
   graph->LastStatus = response.Status;
   if (response_out) *response_out = response;
-  if (response.Flags || response.Status == 5u || response.Status == 6u)
+  if (response.Flags || response.Status == 5u || response.Status == 6u) {
     graph->Uncertain = 1u;
+    ++graph->Client->UncertainCalls;
+  }
   return response.Status == 0u && response.Flags == 0u;
 }
 
@@ -637,6 +640,185 @@ bool AppleAgxGpuvaG3GraphTryLeafBacking(APPLE_AGX_GPUVA_G3_GRAPH *graph,
       guest_ipa, writable, kind, unavailable, false);
 }
 
+/* V1 receipt: site = line | kind << 16 | gpu_private << 20 | unmap << 21 */
+static bool release_for_leaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    APPLE_AGX_GPUVA_G3_BACKING_KIND kind, bool gpu_private, bool unmap) {
+  return AppleAgxGpuvaG3GraphReleaseRetainedAt(graph, (unsigned int)__LINE__ |
+      ((unsigned int)kind << 16) | ((gpu_private ? 1u : 0u) << 20) |
+      ((unmap ? 1u : 0u) << 21));
+}
+
+/* A new grant takes the next generation unless its kind shares one. */
+static bool counts_generation(const APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    const APPLE_AGX_GPUVA_G3_NODE *backing) {
+  return backing->Kind == AppleAgxGpuvaG3PrivateBacking ||
+         !graph->SharedBackingGeneration;
+}
+
+/* Fill a new backing node and the request that registers it. */
+static bool plan_grant(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    APPLE_AGX_GPUVA_G3_NODE *backing, unsigned long long guest_ipa,
+    APPLE_AGX_GPUVA_G3_BACKING_KIND kind, AGX_GPUVA_V5_REQUEST *grant) {
+  backing->Ipa = guest_ipa;
+  backing->Kind = kind;
+  if (kind == AppleAgxGpuvaG3SystemBacking) {
+    backing->Frame = find_frame(graph, guest_ipa);
+    if (!backing->Frame || !backing->Frame->Mappings ||
+        backing->Frame->Grants == ~0ULL) return false;
+  }
+  if (kind == AppleAgxGpuvaG3PrivateBacking && graph->NextGeneration == ~0ULL)
+    return false;
+  backing->Generation = counts_generation(graph, backing) ?
+      ++graph->NextGeneration : graph->SharedBackingGeneration;
+  if (backing->Frame) backing->Generation = backing->Frame->Generation;
+  grant->Command = kind != AppleAgxGpuvaG3PrivateBacking &&
+      (backing->Frame || graph->SharedBackingGeneration) ?
+      AGX_GPUVA_V5_REGISTER_SHARED_BACKING :
+      AGX_GPUVA_V5_REGISTER_BACKING;
+  grant->AuxIpa = guest_ipa;
+  grant->AllocationGeneration = backing->Generation;
+  return true;
+}
+
+/* A published leaf at an empty slot. */
+static void link_leaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    APPLE_AGX_GPUVA_G3_NODE *table, unsigned int index,
+    APPLE_AGX_GPUVA_G3_NODE *leaf, APPLE_AGX_GPUVA_G3_NODE *backing,
+    bool writable, unsigned int cached) {
+  leaf->Ipa = table->Ipa;
+  leaf->AuxIpa = backing->Ipa;
+  leaf->Kind = backing->Kind;
+  leaf->Generation = backing->Generation;
+  leaf->Index = index;
+  leaf->Writable = writable ? 1u : 0u;
+  leaf->PrivateCached = cached;
+  push_node(&graph->Leaves, leaf);
+  table->Slots[index] = leaf;
+  reuse_backing(graph, backing);
+  ++backing->References;
+}
+
+/* The spare node stays reserved: without memory the single calls take over. */
+static APPLE_AGX_GPUVA_G3_NODE *run_node(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
+  APPLE_AGX_GPUVA_G3_NODE *item = graph->Allocate(
+      graph->MemoryContext, sizeof(*item));
+  if (item) memset(item, 0, sizeof(*item));
+  return item;
+}
+
+/* Take back a planned grant that the broker does not hold, newest first. */
+static void drop_planned(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    APPLE_AGX_GPUVA_G3_NODE *backing) {
+  if (counts_generation(graph, backing)) --graph->NextGeneration;
+  unhash_backing(graph, backing);
+  graph->Free(graph->MemoryContext, backing);
+}
+
+unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    unsigned long long table_ipa, unsigned int index,
+    const unsigned long long *guest_ipa, unsigned int count, bool writable,
+    APPLE_AGX_GPUVA_G3_BACKING_KIND kind, bool gpu_private, bool *refused) {
+  AGX_GPUVA_V5_REQUEST request = {0}, grant;
+  AGX_GPUVA_V5_RESPONSE response = {0};
+  /* Planned leaves, newest first through HashNext; until the run is booked,
+   * ChildTable is the leaf's backing and References marks a new one. New
+   * backings are hashed at once, so a page named twice finds its grant. */
+  APPLE_AGX_GPUVA_G3_NODE *planned = 0, *ordered = 0, *leaf, *backing, *table;
+  unsigned int n, done = 0u, i;
+  if (refused) *refused = false;
+  if (!graph || !graph->Client || !graph->Client->RunPages ||
+      !graph->Created || graph->Uncertain || graph->JobInFlight ||
+      (graph->PrivateCached && gpu_private) || !guest_ipa ||
+      (kind != AppleAgxGpuvaG3LocalBacking && kind != AppleAgxGpuvaG3SystemBacking &&
+       kind != AppleAgxGpuvaG3PrivateBacking) ||
+      !(table = find_table(graph, table_ipa, 2u))) return 0u;
+  if (count > graph->Client->RunPages) count = graph->Client->RunPages;
+  if (graph->MappingGeneration > ~0ULL - count) return 0u;
+  for (n = 0u; n < count; ++n) {
+    const unsigned long long ipa = guest_ipa[n];
+    if (index >= 2048u - n || !ipa || (ipa & (G3_PAGE - 1u)) ||
+        slot(table, index + n) || !(leaf = run_node(graph))) break;
+    backing = find_backing(graph, ipa);
+    if (backing && backing->Kind != kind) {
+      graph->Free(graph->MemoryContext, leaf);
+      break;
+    }
+    if (!backing) {
+      backing = run_node(graph);
+      if (!backing || !plan_grant(graph, backing, ipa, kind, &grant)) {
+        if (backing) graph->Free(graph->MemoryContext, backing);
+        graph->Free(graph->MemoryContext, leaf);
+        break;
+      }
+      hash_backing(graph, backing);
+      leaf->References = 1u;
+      /* One kind registers all its new pages with the same command. */
+      if (grant.Command == AGX_GPUVA_V5_REGISTER_SHARED_BACKING)
+        request.Flags = AGX_GPUVA_V5_RUN_SHARED;
+    }
+    leaf->ChildTable = backing;
+    leaf->HashNext = planned;
+    planned = leaf;
+    AppleAgxGpuvaV5ClientRunEntry(graph->Client, n,
+        ipa | (leaf->References ? 0ULL : AGX_GPUVA_V5_RUN_REGISTERED),
+        backing->Generation);
+  }
+  if (n >= 2u && release_for_leaf(graph, kind, gpu_private, false)) {
+    for (i = 0u; i < n; ++i) native_invalidate(graph, table_ipa, index + i);
+    request.Command = AGX_GPUVA_V5_MAP_RUN;
+    request.TableIpa = table_ipa;
+    request.Index = index;
+    request.Token = n;
+    request.WritableMask = writable ? 15u : 0u;
+    (void)call_with_response(graph, &request, &response);
+    if (!graph->Uncertain &&
+        (response.Reserved[0] > n ||
+         (response.Reserved[0] == n) != (graph->LastStatus == 0u))) {
+      graph->Uncertain = 1u;
+      ++graph->Client->UncertainCalls;
+    }
+    if (!graph->Uncertain) {
+      done = (unsigned int)response.Reserved[0];
+      if (refused) *refused = graph->LastStatus != 0u;
+      if (done) ++graph->Client->Runs;
+      graph->Client->RunMappedPages += done;
+      graph->Client->RunFallbackPages += n - done;
+    }
+    /* Uncertain: the broker may hold every grant. Keep them all, as after a
+     * lost UPDATE_LEAF. */
+  }
+  for (i = n; i > 0u; --i) {
+    leaf = planned;
+    planned = leaf->HashNext;
+    if (i > done && !(graph->Uncertain && request.Command)) {
+      if (leaf->References) drop_planned(graph, leaf->ChildTable);
+      graph->Free(graph->MemoryContext, leaf);
+    } else {
+      leaf->HashNext = ordered;
+      ordered = leaf;
+    }
+  }
+  for (i = 0u; ordered; ++i) {
+    leaf = ordered;
+    ordered = leaf->HashNext;
+    backing = leaf->ChildTable;
+    if (leaf->References) {
+      if (backing->Frame) ++backing->Frame->Grants;
+      push_node(&graph->Backings, backing);
+    }
+    leaf->HashNext = 0;
+    leaf->ChildTable = 0;
+    leaf->References = 0u;
+    if (graph->Uncertain) {
+      graph->Free(graph->MemoryContext, leaf);
+      continue;
+    }
+    link_leaf(graph, table, index + i, leaf, backing, writable, 0u);
+    ++graph->MappingGeneration;
+  }
+  return done;
+}
+
 bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     unsigned long long table_ipa, unsigned int index,
     unsigned long long guest_ipa, bool writable,
@@ -664,10 +846,7 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
       leaf->Writable == (unsigned)writable && leaf->Kind == kind &&
       leaf->PrivateCached == cached) return true;
   if (!guest_ipa && !leaf) return true;
-  /* V1 receipt: site = line | kind << 16 | gpu_private << 20 | unmap << 21 */
-  if (!AppleAgxGpuvaG3GraphReleaseRetainedAt(graph, (unsigned int)__LINE__ |
-          ((unsigned int)kind << 16) | ((gpu_private ? 1u : 0u) << 20) |
-          ((guest_ipa ? 0u : 1u) << 21))) return false;
+  if (!release_for_leaf(graph, kind, gpu_private, !guest_ipa)) return false;
   native_invalidate(graph, table_ipa, index);
   if (guest_ipa) {
     if (!leaf) {
@@ -689,32 +868,11 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
         if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
         return false;
       }
-      backing->Ipa = guest_ipa;
-      backing->Kind = kind;
-      if (kind == AppleAgxGpuvaG3SystemBacking) {
-        backing->Frame = find_frame(graph, guest_ipa);
-        if (!backing->Frame || !backing->Frame->Mappings ||
-            backing->Frame->Grants == ~0ULL) {
-          graph->Free(graph->MemoryContext, backing);
-          if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
-          return false;
-        }
-      }
-      if (kind == AppleAgxGpuvaG3PrivateBacking && graph->NextGeneration == ~0ULL) {
+      if (!plan_grant(graph, backing, guest_ipa, kind, &grant)) {
         graph->Free(graph->MemoryContext, backing);
         if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
         return false;
       }
-      backing->Generation = kind != AppleAgxGpuvaG3PrivateBacking &&
-          graph->SharedBackingGeneration ?
-          graph->SharedBackingGeneration : ++graph->NextGeneration;
-      if (backing->Frame) backing->Generation = backing->Frame->Generation;
-      grant.Command = kind != AppleAgxGpuvaG3PrivateBacking &&
-          (backing->Frame || graph->SharedBackingGeneration) ?
-          AGX_GPUVA_V5_REGISTER_SHARED_BACKING :
-          AGX_GPUVA_V5_REGISTER_BACKING;
-      grant.AuxIpa = guest_ipa;
-      grant.AllocationGeneration = backing->Generation;
       if (!call(graph, &grant)) {
         /* v5 OWNERSHIP=4 / CAPACITY=7 are acknowledged registration
          * refusals, with no grant or leaf store. Do not infer this from a
@@ -776,17 +934,7 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
       if (old_backing != backing &&
           !revoke_unused_backing(graph, old_backing)) return false;
     } else {
-      new_leaf->Ipa = table_ipa;
-      new_leaf->AuxIpa = guest_ipa;
-      new_leaf->Kind = kind;
-      new_leaf->Generation = backing->Generation;
-      new_leaf->Index = index;
-      new_leaf->Writable = writable ? 1u : 0u;
-      new_leaf->PrivateCached = cached;
-      push_node(&graph->Leaves, new_leaf);
-      table->Slots[index] = new_leaf;
-      reuse_backing(graph, backing);
-      ++backing->References;
+      link_leaf(graph, table, index, new_leaf, backing, writable, cached);
     }
   } else {
     table->Slots[index] = 0;

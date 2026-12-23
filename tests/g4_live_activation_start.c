@@ -107,6 +107,8 @@ static int AdmissionGpuvaV5ClientOpen(ADMISSION_CONTEXT *context,
 static void AdmissionG3AttachMailbox(ADMISSION_G3_STATE *state) {
     assert(state->Client.Epoch==7);++attached;
 }
+/* tests/test_g3_broker_run.py covers the switch and the query. */
+static int AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *context) {(void)context;return 1;}
 /* ACTUAL_KMD_START */
 int main(void) {
     for (unsigned scenario=0;scenario<13;++scenario) {

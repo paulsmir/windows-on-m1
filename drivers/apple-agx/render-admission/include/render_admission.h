@@ -3003,6 +3003,8 @@ BOOLEAN AdmissionGpuvaG3PrivateReset(ADMISSION_CONTEXT *);
 BOOLEAN AdmissionGpuvaG3CompleteJobTimestamp(ADMISSION_CONTEXT *,
     ADMISSION_RENDER_CONTEXT *, ULONG Fence, ULONGLONG TimestampVa,
     ULONGLONG TimestampEndNs);
+/* Receipt-only: writes Wom1BrokerRunReceipt; skips a busy G3 lock. */
+VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *, HANDLE Key);
 /* L1 receipt-only: enables the G3 lock profile on its first call and writes
  * Wom1G3LockProfile (and Wom1G3LockProfileHot when Dense) into Key. */
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *, HANDLE Key,

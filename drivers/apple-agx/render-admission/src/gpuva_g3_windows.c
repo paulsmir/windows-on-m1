@@ -458,6 +458,33 @@ static ULONG AdmissionGpuPrivateCachedRequested(ADMISSION_CONTEXT *Context) {
   return enabled;
 }
 
+/* Device value Wom1BrokerRun, read once: only an explicit REG_DWORD 0 keeps
+ * every mapping on the single broker calls (no capability query then). */
+static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN disabled = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1BrokerRun");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data == 0u)
+    disabled = TRUE;
+  ZwClose(key);
+  return disabled;
+}
+
 /* PASSIVE_LEVEL startup only, before process creation. Accepted means the
  * capability enabled adapter topology; each process still negotiates later.
  * QWORDs: version, bytes, requested, queried, answered, status (UINT_MAX if
@@ -535,6 +562,8 @@ NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *context) {
             requested : 0u;
   }
   AdmissionG3AttachMailbox(state);
+  if (!AdmissionBrokerRunDisabled(context))
+    (void)AppleAgxGpuvaV5ClientEnableRuns(&state->Client);
   context->GpuvaG3State = state;
   return STATUS_SUCCESS;
 }
@@ -2678,6 +2707,15 @@ static UINT AdmissionG3TvbMapBlock(ADMISSION_G3_PROCESS *p,
       while (g) (void)AdmissionMemoryPoolTvbGive(p->State->Adapter,&leases[--g]);
       return APPLE_AGX_G3_TVB_FAIL_LEASE;
     }
+  if (p->State->Client.RunPages) {
+    /* The loop below finds the pages of the run already mapped. */
+    unsigned long long pages[APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK];
+    for (i=0u;i<APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;++i)
+      pages[i]=ipa[i/4u]+(ULONGLONG)(i%4u)*0x4000ULL;
+    (void)AppleAgxGpuvaG3GraphMapRun(&p->Graph,p->TvbLeafIpa[leaf],pte,pages,
+        APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK,TRUE,
+        AppleAgxGpuvaG3PrivateBacking,false,NULL);
+  }
   for (i=0u;i<APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;++i)
     if (!AppleAgxGpuvaG3GraphUpdateLeafBacking(&p->Graph,p->TvbLeafIpa[leaf],
             pte+i,ipa[i/4u]+(ULONGLONG)(i%4u)*0x4000ULL,TRUE,
@@ -4576,6 +4614,31 @@ static BOOLEAN AdmissionG3PublishTimestampLocked(ADMISSION_CONTEXT *adapter,
   RtlCopyMemory((PUCHAR)view.CpuAddress + (SIZE_T)offset, &endNs, sizeof(endNs));
   KeMemoryBarrier();
   return TRUE;
+}
+
+/* Wom1BrokerRunReceipt: QWORDs version, bytes, pages per run (0: runs not in
+ * use), runs, pages mapped by runs, pages that fell back to the single calls,
+ * broker calls that left a graph uncertain (0 in a healthy boot), broker calls
+ * refused or lost. The caller is the job worker: a busy lock skips this one
+ * export instead of waiting for a paging operation. */
+VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
+  ADMISSION_G3_STATE *state;
+  UNICODE_STRING name;
+  ULONGLONG runs[8];
+  if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
+  runs[0] = 2u; runs[1] = sizeof(runs);
+  runs[2] = state->Client.RunPages;
+  runs[3] = state->Client.Runs;
+  runs[4] = state->Client.RunMappedPages;
+  runs[5] = state->Client.RunFallbackPages;
+  runs[6] = state->Client.UncertainCalls;
+  runs[7] = state->Client.FailureCount;
+  ExReleaseFastMutex(&state->Lock);
+  RtlInitUnicodeString(&name, L"Wom1BrokerRunReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, runs, sizeof(runs));
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,

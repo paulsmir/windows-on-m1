@@ -67,7 +67,7 @@ typedef struct _SHADOW {
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *PendingPtes, *LogicalPtes, *ResidentPtes;
 } ADMISSION_G3_TABLE_SHADOW;
 #include "history.inc"
-typedef struct { ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; void *Adapter; ADMISSION_OMITTED_LEAVES OmittedLeaves; ULONGLONG SystemGroups[8], UnpublishedGroups[32]; } STATE;
+typedef struct { ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; void *Adapter; ADMISSION_OMITTED_LEAVES OmittedLeaves; ULONGLONG SystemGroups[8], UnpublishedGroups[32]; struct {UINT RunPages;} Client; } STATE;
 typedef struct {
   GRAPH Graph;
   APPLE_AGX_G3_NATIVE_CACHE NativeReady;
@@ -145,6 +145,14 @@ static NTSTATUS AdmissionG3RejectPaging(ADMISSION_G3_PAGING_FAILURE *f,
 static void AdmissionG3NoteSystemShape(STATE *s, ULONGLONG allocation,
     BOOLEAN wide, BOOLEAN complete, BOOLEAN pool, ULONGLONG va, ULONGLONG ipa) {
   (void)s;(void)allocation;(void)wide;(void)complete;(void)pool;(void)va;(void)ipa;
+}
+/* No MAP_RUN in this replay (tests/g3_broker_run_replay.c covers it). */
+#define AGX_GPUVA_V5_RUN_PAGES 48u
+static unsigned AppleAgxGpuvaG3GraphMapRun(GRAPH *g, ULONGLONG table,
+    unsigned index, const unsigned long long *ipa, unsigned count, bool write,
+    unsigned kind, bool gpu_private, bool *refused) {
+  (void)g;(void)table;(void)index;(void)ipa;(void)count;(void)write;(void)kind;
+  (void)gpu_private;(void)refused;abort();return 0u;
 }
 #include "leaf.inc"
 

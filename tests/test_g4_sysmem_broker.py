@@ -138,6 +138,8 @@ bool AppleAgxGpuvaV5ClientHasSysmem(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;++que
 bool AppleAgxGpuvaV5ClientHasPrivateCached(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;assert(0);return false;}
 bool AppleAgxGpuvaV5ClientHasLiveAdditive(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;++live_queries;return live_supported;}
 static void AdmissionG3AttachMailbox(ADMISSION_G3_STATE *s) {(void)s;++attached;}
+static int AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *c) {assert(irql==0);(void)c;return 0;}
+bool AppleAgxGpuvaV5ClientEnableRuns(APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)c;return false;}
 static void AdmissionG3RecordLiveAdditiveState(ADMISSION_CONTEXT *a,int requested,
  const APPLE_AGX_GPUVA_V5_CLIENT *c) {(void)a;(void)requested;(void)c;}
 ''' + start + r'''

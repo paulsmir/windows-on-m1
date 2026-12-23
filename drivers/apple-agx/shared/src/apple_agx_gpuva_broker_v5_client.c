@@ -2,6 +2,7 @@
 #include <string.h>
 
 typedef char gpuva_v5_request_abi_size[(sizeof(AGX_GPUVA_V5_REQUEST) == 128) ? 1 : -1];
+typedef char gpuva_v5_run_entry_abi_size[(sizeof(AGX_GPUVA_V5_RUN_ENTRY) == 16) ? 1 : -1];
 typedef char gpuva_v5_response_abi_size[(sizeof(AGX_GPUVA_V5_RESPONSE) == 64) ? 1 : -1];
 
 bool AppleAgxGpuvaV5ClientInit(APPLE_AGX_GPUVA_V5_CLIENT *client,
@@ -152,7 +153,34 @@ bool AppleAgxGpuvaV5ClientDetachMailbox(APPLE_AGX_GPUVA_V5_CLIENT *client)
     q.Command = AGX_GPUVA_V5_ATTACH_MAILBOX;
     if (!AppleAgxGpuvaV5ClientCall(client, &q, &r) || r.Status) return false;
     client->Mailbox = 0;
+    client->RunPages = 0;
     return true;
+}
+
+bool AppleAgxGpuvaV5ClientEnableRuns(APPLE_AGX_GPUVA_V5_CLIENT *client)
+{
+    AGX_GPUVA_V5_REQUEST q = {0};
+    AGX_GPUVA_V5_RESPONSE r = {0};
+    if (!client || !client->Epoch || !client->Mailbox) return false;
+    client->RunPages = 0;
+    q.Command = AGX_GPUVA_V5_QUERY_CAPS;
+    if (!ClientCallUntimed(client, &q, &r) || r.Status || r.Flags ||
+        !(r.Reserved[0] & AGX_GPUVA_V5_CAP_MAP_RUN) || !r.Token) return false;
+    client->RunPages = r.Token < AGX_GPUVA_V5_RUN_PAGES ?
+        (unsigned int)r.Token : AGX_GPUVA_V5_RUN_PAGES;
+    return true;
+}
+
+void AppleAgxGpuvaV5ClientRunEntry(APPLE_AGX_GPUVA_V5_CLIENT *client,
+                                   unsigned int index, unsigned long long ipa,
+                                   unsigned long long generation)
+{
+    volatile AGX_GPUVA_V5_RUN_ENTRY *entry;
+    if (!client || !client->Mailbox || index >= client->RunPages) return;
+    entry = (volatile AGX_GPUVA_V5_RUN_ENTRY *)
+        (client->Mailbox + AGX_GPUVA_V5_MAILBOX_RUN) + index;
+    entry->Ipa = ipa;
+    entry->AllocationGeneration = generation;
 }
 
 bool AppleAgxGpuvaV5ClientHasSysmem(APPLE_AGX_GPUVA_V5_CLIENT *client)

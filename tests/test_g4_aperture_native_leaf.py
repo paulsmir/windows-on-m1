@@ -32,6 +32,8 @@ class ApertureNativeLeaf(unittest.TestCase):
             (directory / "leaf.inc").write_text(
                 function_body(PAGING.read_text(), "AdmissionG3RecordOmitted") + "\n" +
                 function_body(PAGING.read_text(), "AdmissionG3RecordUnmapOwners") + "\n" +
+                function_body(PAGING.read_text(), "AdmissionG3GroupComplete") + "\n" +
+                function_body(PAGING.read_text(), "AdmissionG3MapGroupRun") + "\n" +
                 function_body(PAGING.read_text(), "AdmissionG3UpdateLeaf"))
             types = (ROOT / "drivers/apple-agx/render-admission/include/render_admission.h").read_text()
             types = types[types.index("#define ADMISSION_G3_LEAF_RING "):]
