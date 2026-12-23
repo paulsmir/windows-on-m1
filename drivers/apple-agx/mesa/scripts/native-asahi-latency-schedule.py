@@ -1662,101 +1662,112 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
     * bounded to the pinned demand. */
    /* C-ROW (default on, APPLE_AGX_SCHED_ROW=0 kills it) rides the same extra compile, alone or with C-ORDER; one
     * keep rule and one receipt for the variant */
-   const unsigned order_bits = (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected() ? AGX_WIN32_SCHED_ORDER : 0u) |
-                               (nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW : 0u);
-   /* C-ROW alone on a ladder variant whose order no block's row pass would
-    * rewrite: the C-ROW compile is that variant byte for byte, so it is not
-    * compiled; the receipt is the one that compile would give (not kept,
-    * same waits / threads / instrs), marked skipped (receipt[0] = 2). */
-   const bool row_skip = order_bits == AGX_WIN32_SCHED_ROW && (chosen_target & AGX_WIN32_LATENCY_DISTANCE) &&
-                         chosen_row_candidates == 0;
-   if (row_skip) {
-      uint32_t *r = agx_win32_order_receipt;
-      r[0] = 2;
-      r[1] = 0;
-      r[2] = r[3] = chosen_waits;
-      r[4] = r[5] = chosen.stats.threads;
-      r[6] = r[7] = chosen.stats.instrs;
-   }
-   if (order_bits && !row_skip) {
-      const unsigned order_target =
-         ((chosen_target & AGX_WIN32_LATENCY_DISTANCE) ? chosen_target : (chosen_target | first | AGX_WIN32_LATENCY_TIGHT)) |
-         order_bits;
-      binary->size = start;
-      *out = before;
-      unsigned blocks = 0;
-      const unsigned ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
-      const unsigned order_waits = agx_win32_fn_waits;
-      const unsigned order_loop = agx_win32_fn_loop_instrs; /* before the pack comparison overwrites it */
-      const unsigned order_bytes = binary->size - start;
-      const bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
-      /* promoted C-ROW alone: no instruction growth at all (not the 1/32 of
-       * agx_win32_latency_keeps); C-ORDER keeps its opt-in rule */
-      bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
-                  out->stats.gprs <= chosen.stats.gprs &&
-                  (order_bits != AGX_WIN32_SCHED_ROW || out->stats.instrs <= chosen.stats.instrs);
-      /* promoted C-ROW alone: RC122 packs the kept variant below, so compare
-       * what each side becomes after it (2308298b: the plain variant packs
-       * 2329 -> 2327 instructions, the C-ROW one stays 2329). Kept only if
-       * the packed-or-not C-ROW result holds threads, adds no spill, fill or
-       * scratch and no instruction against the packed-or-not plain result. */
-      if (keep && order_bits == AGX_WIN32_SCHED_ROW && agx_win32_ra_pack_enabled()) {
-         const struct agx_shader_info row = *out;
-         void *row_code = malloc(order_bytes ? order_bytes : 1);
-         if (!row_code) {
-            keep = false;
-         } else {
-            memcpy(row_code, (uint8_t *)binary->data + start, order_bytes);
-            struct agx2_stats plain_final = chosen.stats, row_final = row.stats;
-            unsigned pb = 0;
-            binary->size = start;
-            *out = before;
-            const unsigned plain_packed =
-               agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &pb);
-            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, chosen_target | AGX_WIN32_RA_PACK),
-                                      chosen_target | AGX_WIN32_RA_PACK, plain_packed, binary, start, out);
-            if (agx_win32_pack_keeps(out, &chosen))
-               plain_final = out->stats;
-            binary->size = start;
-            *out = before;
-            const unsigned row_packed =
-               agx_compile_function_nir(nir, impl, key, binary, out, order_target | AGX_WIN32_RA_PACK, &pb);
-            agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, order_target | AGX_WIN32_RA_PACK),
-                                      order_target | AGX_WIN32_RA_PACK, row_packed, binary, start, out);
-            if (agx_win32_pack_keeps(out, &row))
-               row_final = out->stats;
-            keep = row_final.threads >= plain_final.threads && row_final.spills <= plain_final.spills &&
-                   row_final.fills <= plain_final.fills && row_final.scratch <= plain_final.scratch &&
-                   row_final.instrs <= plain_final.instrs;
-            /* the C-ROW compile's bytes and statistics again (the keep branch copies them) */
-            binary->size = start;
-            memcpy(util_dynarray_grow_bytes(binary, 1, order_bytes), row_code, order_bytes);
-            *out = row;
-            free(row_code);
-         }
+   const unsigned order_sel =
+      nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_order_selected() ? AGX_WIN32_SCHED_ORDER : 0u;
+   const unsigned row_sel =
+      nir->info.stage == MESA_SHADER_COMPUTE && agx_win32_sched_row_selected() ? AGX_WIN32_SCHED_ROW : 0u;
+   /* When the keep rule refuses C-ORDER with C-ROW, C-ROW alone is tried as
+    * if C-ORDER were off (its skip and its receipt included): a refused
+    * C-ORDER must not cost the kernel its C-ROW result. */
+   const unsigned order_tries[2] = {order_sel | row_sel, order_sel ? row_sel : 0u};
+   bool order_done = false;
+   for (unsigned attempt = 0; attempt < 2 && order_tries[attempt] && !order_done; ++attempt) {
+      const unsigned order_bits = order_tries[attempt];
+      /* C-ROW alone on a ladder variant whose order no block's row pass would
+       * rewrite: the C-ROW compile is that variant byte for byte, so it is not
+       * compiled; the receipt is the one that compile would give (not kept,
+       * same waits / threads / instrs), marked skipped (receipt[0] = 2). */
+      const bool row_skip = order_bits == AGX_WIN32_SCHED_ROW && (chosen_target & AGX_WIN32_LATENCY_DISTANCE) &&
+                            chosen_row_candidates == 0;
+      if (row_skip) {
+         uint32_t *r = agx_win32_order_receipt;
+         r[0] = 2;
+         r[1] = 0;
+         r[2] = r[3] = chosen_waits;
+         r[4] = r[5] = chosen.stats.threads;
+         r[6] = r[7] = chosen.stats.instrs;
       }
-      uint32_t *r = agx_win32_order_receipt;
-      r[0] = 1;
-      r[1] = keep;
-      r[2] = chosen_waits;
-      r[3] = order_waits;
-      r[4] = chosen.stats.threads;
-      r[5] = out->stats.threads;
-      r[6] = chosen.stats.instrs;
-      r[7] = out->stats.instrs;
-      if (keep) {
-         void *kept = realloc(code, order_bytes ? order_bytes : 1);
-         if (kept) {
-            code = kept;
-            bytes = order_bytes;
-            memcpy(code, (uint8_t *)binary->data + start, bytes);
-            chosen_target = order_target;
-            chosen = *out;
-            chosen_waits = order_waits;
-            chosen_loop = order_loop;
-            offset = ordered;
-         } else {
-            r[1] = 0;
+      if (order_bits && !row_skip) {
+         const unsigned order_target =
+            ((chosen_target & AGX_WIN32_LATENCY_DISTANCE) ? chosen_target : (chosen_target | first | AGX_WIN32_LATENCY_TIGHT)) |
+            order_bits;
+         binary->size = start;
+         *out = before;
+         unsigned blocks = 0;
+         const unsigned ordered = agx_compile_function_nir(nir, impl, key, binary, out, order_target, &blocks);
+         const unsigned order_waits = agx_win32_fn_waits;
+         const unsigned order_loop = agx_win32_fn_loop_instrs; /* before the pack comparison overwrites it */
+         const unsigned order_bytes = binary->size - start;
+         const bool changed = order_bytes != bytes || memcmp((const uint8_t *)binary->data + start, code, bytes);
+         /* promoted C-ROW alone: no instruction growth at all (not the 1/32 of
+          * agx_win32_latency_keeps); C-ORDER keeps its opt-in rule */
+         bool keep = blocks && changed && agx_win32_latency_keeps(out, &chosen) && order_waits <= chosen_waits &&
+                     out->stats.gprs <= chosen.stats.gprs &&
+                     (order_bits != AGX_WIN32_SCHED_ROW || out->stats.instrs <= chosen.stats.instrs);
+         /* promoted C-ROW alone: RC122 packs the kept variant below, so compare
+          * what each side becomes after it (2308298b: the plain variant packs
+          * 2329 -> 2327 instructions, the C-ROW one stays 2329). Kept only if
+          * the packed-or-not C-ROW result holds threads, adds no spill, fill or
+          * scratch and no instruction against the packed-or-not plain result. */
+         if (keep && order_bits == AGX_WIN32_SCHED_ROW && agx_win32_ra_pack_enabled()) {
+            const struct agx_shader_info row = *out;
+            void *row_code = malloc(order_bytes ? order_bytes : 1);
+            if (!row_code) {
+               keep = false;
+            } else {
+               memcpy(row_code, (uint8_t *)binary->data + start, order_bytes);
+               struct agx2_stats plain_final = chosen.stats, row_final = row.stats;
+               unsigned pb = 0;
+               binary->size = start;
+               *out = before;
+               const unsigned plain_packed =
+                  agx_compile_function_nir(nir, impl, key, binary, out, chosen_target | AGX_WIN32_RA_PACK, &pb);
+               agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, chosen_target | AGX_WIN32_RA_PACK),
+                                         chosen_target | AGX_WIN32_RA_PACK, plain_packed, binary, start, out);
+               if (agx_win32_pack_keeps(out, &chosen))
+                  plain_final = out->stats;
+               binary->size = start;
+               *out = before;
+               const unsigned row_packed =
+                  agx_compile_function_nir(nir, impl, key, binary, out, order_target | AGX_WIN32_RA_PACK, &pb);
+               agx_win32_pack_cache_save(agx_win32_pack_cache_slot(cache, order_target | AGX_WIN32_RA_PACK),
+                                         order_target | AGX_WIN32_RA_PACK, row_packed, binary, start, out);
+               if (agx_win32_pack_keeps(out, &row))
+                  row_final = out->stats;
+               keep = row_final.threads >= plain_final.threads && row_final.spills <= plain_final.spills &&
+                      row_final.fills <= plain_final.fills && row_final.scratch <= plain_final.scratch &&
+                      row_final.instrs <= plain_final.instrs;
+               /* the C-ROW compile's bytes and statistics again (the keep branch copies them) */
+               binary->size = start;
+               memcpy(util_dynarray_grow_bytes(binary, 1, order_bytes), row_code, order_bytes);
+               *out = row;
+               free(row_code);
+            }
+         }
+         uint32_t *r = agx_win32_order_receipt;
+         r[0] = 1;
+         r[1] = keep;
+         r[2] = chosen_waits;
+         r[3] = order_waits;
+         r[4] = chosen.stats.threads;
+         r[5] = out->stats.threads;
+         r[6] = chosen.stats.instrs;
+         r[7] = out->stats.instrs;
+         if (keep) {
+            void *kept = realloc(code, order_bytes ? order_bytes : 1);
+            if (kept) {
+               code = kept;
+               bytes = order_bytes;
+               memcpy(code, (uint8_t *)binary->data + start, bytes);
+               chosen_target = order_target;
+               chosen = *out;
+               chosen_waits = order_waits;
+               chosen_loop = order_loop;
+               offset = ordered;
+               order_done = true;
+            } else {
+               r[1] = 0;
+            }
          }
       }
    }
