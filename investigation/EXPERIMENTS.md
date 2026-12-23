@@ -109830,3 +109830,55 @@ EXP3244 HARDWARE ACTUAL 2026-12-23T12:24:06Z: VALID, GAIN. On 30.0.3097.0 the fo
 - GPU resets 0, event 4101 0, bugcheck lines 0, crash dumps 2 -> 2, CLEAN_END PASS. 3097 stays bound, switches off by default.
 - NOT SHOWN: which of the four switches gives how much; the times per kernel; other programs than GravityMark; pixel shaders (their code is unchanged in on and ord).
 - Verdict: the hypothesis holds. Next: the architect decides on the defaults RA_DEMAND=cs, NARROW_TEX=cs, SCHED_TIGHT=1, SHARED_MIX=1, SCHED_ORDER=1 in the next package.
+
+EXP3245 HARDWARE BEFORE 2026-12-23T12:55:22Z:
+KIT-STD3098-0174bb9c5 BEFORE: candidate boot of 30.0.3098.0 over STANDING 30.0.3097.0, ONE boot, KEEP-on-pass (architect order 2026-12-23).
+Candidate 30.0.3098.0 = AGX-S98-0174bb9c5-signed (source 0174bb9c5175ad7d86619aa9f95c5021dfdd0a75), SHA256SUMS sha256 049e019a168021a87350baab6726dc018d241c0455dff07ba994f35114779158, build receipt 0f5bff2b.
+Base = STANDING 30.0.3097.0 (BASE-3097-bench, sheet 0dc22b2c..., source 71251aa53a0c21ed637d3bff8888b778afc293ee) on the standing pair (m1n1 23e826a5 + Mu 170a91b4).
+Kit derived from the sealed 3097 promotion kit (EXP3242) by kit3098-derive.py.
+
+CONTENT OF THE CANDIDATE over 3097 (UMD compiler and tests; no KMD file; 15 files changed, 162 insertions(+), 59 deletions(-)):
+ five compiler switches for compute shaders are ON by default: APPLE_AGX_RA_DEMAND=cs, APPLE_AGX_NARROW_TEX=cs, APPLE_AGX_SCHED_TIGHT=1, APPLE_AGX_SHARED_MIX=1,
+ APPLE_AGX_SCHED_ORDER=1. "0" turns each one off. Pixel shaders keep their code. Every GravityMark script of this kit leaves the words empty, so the defaults act.
+
+HYPOTHESIS: the package passes every gate below and keeps the gain of EXP3244 without any word in the environment.
+WHY THIS HYPOTHESIS:
+1. EXP3244 (3097, one boot, FULL off on ord ord on off): the same five settings raised the FULL mean from 9313.5 to 9511.5, +2.13 %, spread 0.18 %, no reset.
+2. EXP3243: the suites stayed 126 / 0 on arm64, x64 and x86 with the switches on (RA_DEMAND and NARROW_TEX at 1 there, which includes compute).
+3. The short ord run of EXP3244 showed exactly the compile rows predicted offline; the same rows are the reference of this kit.
+ATOMIC CONTRACT: none -- the five defaults are switched together on the architect's order; EXP3244 measured them as one set and SCHED_ORDER on its own.
+WINDOWS CONTRACT: unchanged. AGX/ASAHI CONTRACT: unchanged. TRANSLATION: only the register, texture result and scheduling choices of compute shaders change.
+WHAT IS STILL UNKNOWN: whether the defaults act in every process without a word, and the other programs (SRV steps, D3D11, D3D9, ModelViewer) with the switches on.
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the offline 3098 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, then:
+suite x64 and x86 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE: ref/gm-receipts-3098.json (sha256 a60380143f39f87fb27a0a4a2a8d2e9a2d37631ac3332d1b3c12e5800deff408): 177 of 180 compute rows, JUDGED (every row equal, same hash set). The real EXP3244 log with the five
+switches on (p3) matches it in 176 compiled rows plus one cache hit; the logs with them off (EXP3244 p1, EXP3242 p1) and without SCHED_ORDER (p2) must fail.
+NOT JUDGED, printed only: compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191.
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (sum limit new, registered by the architect 2026-12-23 before this run): p1 span <= 10572.0 ms (10322.0 + 250), unchanged; p1 sum of the compile
+times <= 18704.8 ms (1.17 x 15987.0); otherwise LAUNCH_FAIL. Reason for the new sum limit: the register switches compile some functions several times. In EXP3244 the
+sum was 11700.8 ms with the switches off, 16077.6 ms on and 15987.0 ms on with order (the spans were 7843, 8282 and 8120 ms); one run per arm is the only data.
+The old limit was 12254.9 ms (1.17 x 10474.2). Sum and span of all four GravityMark processes go into the ACTUAL as the baseline.
+EDGE HOLD (unchanged): no GravityMark process starts when it would still run at the guest's hourly Edge update task (:48:38); the kit waits until :48:55 and repeats the
+memory and quiet checks. In EXP3239 a 0.66 s stall fell together with that task (cause not proven). The arm script refuses a start below 8192 MB free on C:.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3097 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3098 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3097 restaged from BASE-3097-bench: end=RESTAGED_3097; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3097 (BASE-3097-bench); BASE-3088-bench as the older one.
+REPORTED, NOT JUDGED: FULL scores, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye with EXP3225).
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S98-0174bb9c5-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3245):
+- Kit KIT-STD3098-0174bb9c5 SHA256SUMS 028760b2a71167a6d6fd0bd11eaf8d9cd7623b20be23c5e721c4e0092684456c (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S98-0174bb9c5-signed/package, SHA256SUMS 049e019a168021a87350baab6726dc018d241c0455dff07ba994f35114779158. Run: CAND_DIR=<experiments>/AGX-S98-0174bb9c5-signed/package promo-boot.sh 3245 3242 EXP3242-std (chain3245, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the running EXP3242-std guest with STANDING 3097 bound (no rollback; EXP3243 and EXP3244 ran on it). Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3097.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3245.sh sha256 7e8bdd1c02013e00 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d285e3080.
