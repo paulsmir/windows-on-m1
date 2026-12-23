@@ -159,6 +159,14 @@ def projected_compiler(build_tree, mesa, out, flags):
     return objects
 
 
+# include paths of Mesa's Asahi gallium sources: in the source tree, in the build tree
+GALLIUM_DIRS = ('src/gallium/drivers/asahi', 'src/gallium/include', 'src/gallium/auxiliary', 'src/asahi', 'src/asahi/lib',
+                'src/asahi/libagx', 'src/asahi/layout', 'src/asahi/compiler', 'src', 'include', 'include/drm-uapi',
+                'src/virtio/vdrm')
+GALLIUM_BUILD_DIRS = ('src/asahi', 'src/asahi/lib', 'src/asahi/genxml', 'src/asahi/libagx', 'src/asahi/compiler',
+                      'src/gallium/drivers/asahi')
+
+
 def production_objects(build_tree, mesa, out):
     """dxil_agx_cost_fixture --production: the Gallium Asahi sources the
     Windows build compiles for these steps. agx_nir_lower_bindings.c is the
@@ -183,12 +191,7 @@ def production_objects(build_tree, mesa, out):
     (gallium / 'stub/xf86drm.h').write_text('')  # libdrm: not on the host, nothing of it is used
     sysvals = gallium / 'agx_nir_lower_sysvals.c'
     sysvals.write_text(text)
-    dirs = [gallium / 'stub'] + [mesa / d for d in (
-        'src/gallium/drivers/asahi', 'src/gallium/include', 'src/gallium/auxiliary', 'src/asahi', 'src/asahi/lib',
-        'src/asahi/libagx', 'src/asahi/layout', 'src/asahi/compiler', 'src', 'include', 'include/drm-uapi',
-        'src/virtio/vdrm')] + [build_tree / d for d in (
-            'src/asahi', 'src/asahi/lib', 'src/asahi/genxml', 'src/asahi/libagx', 'src/asahi/compiler',
-            'src/gallium/drivers/asahi')]
+    dirs = [gallium / 'stub'] + [mesa / d for d in GALLIUM_DIRS] + [build_tree / d for d in GALLIUM_BUILD_DIRS]
     objects = []
     for source in (TESTS / 'dxil_agx_cost_gallium.c', mesa / 'src/gallium/drivers/asahi/agx_nir_lower_bindings.c',
                    sysvals):

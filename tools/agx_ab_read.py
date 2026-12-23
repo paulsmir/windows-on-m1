@@ -11,7 +11,9 @@ comment lines carry the rest: "#name TAG INDEX NAME", "#control TAG NAME MIN_MS"
 "#window FROM TO", "#stats TAG",
 "# gate TAG INDEX exact|float" (the verdict class each variant needs; every variant has one). The *.agxr files lie next to LIST. FILE has a line "TAG INDEX VERDICT" per gated variant.
 Every line then starts with AB_ and the last one is AB_RESULT VALID <kernels> or AB_RESULT VOID <reasons>.
-  AB_REFUSED <kernel> <name>: the driver did not take this variant; the kernel ran on its own code, so nothing of it counts
+  AB_REFUSED <kernel> <name>: the driver did not take this variant and ran its own code in the variant's frames. The
+                              variant has no result (AB_NOT_MEASURED); the others stand, unless it is the A copy or a control
+  AB_OWN <kernel> SAME | OTHER: the driver's own compile against the A copy's file, byte count and hash
   AB_CONTROL <kernel> <name> <d> +- <e> OK | FAIL    the known slower variant must show: d >= MIN_MS and d > 5 e
 
 Per kernel: every launch of a frame must name one variant and lie in one job, else the frame is dropped (counted). The
@@ -219,8 +221,8 @@ def kit_args(path):
 
 
 def kit_receipts(umd, files, names, pid, out):
-    """The driver took exactly the files of the list, in the traced process -> reasons against it."""
-    setup, seen, why = None, {}, []
+    """The files of the list the driver took, in the traced process -> (reasons against the run, {(tag, name)} refused)."""
+    setup, seen, why, own, refused = None, {}, [], {}, set()
     with etw.open_dump(umd) as f:
         for line in f:
             if not line.startswith('measure-d3d12-ab-') or 'pid=%d ' % pid not in line:
@@ -228,12 +230,14 @@ def kit_receipts(umd, files, names, pid, out):
             v = [int(x, 16) for x in line.split(' qpc=')[1].split()[1:]]
             if line.startswith('measure-d3d12-ab-setup '):
                 setup = v[0]
+            elif line.startswith('measure-d3d12-ab-own '):
+                own.setdefault(v[0], v[1:3])
             elif line.startswith('measure-d3d12-ab-variant '):
                 old = seen.get((v[0], v[1]))
                 if not old or old[0] == 1:      # one refusal of several pipelines is a refusal
                     seen[v[0], v[1]] = v[2:6]
     if setup != 1:
-        return ['setup_state_%s' % setup]
+        return ['setup_state_%s' % setup], refused
     for tag, fs in files.items():
         for i, path in fs.items():
             if path is None:
@@ -243,18 +247,31 @@ def kit_receipts(umd, files, names, pid, out):
             got = seen.get((int(tag, 16), i))
             if not got or got[0] != 1:
                 print('AB_REFUSED %s %s: %s' % (tag, names[tag][i], 'no receipt' if not got else 'state %d' % got[0]), file=out)
-                why.append('refused_%s_%s' % (tag, names[tag][i]))
+                refused.add((tag, names[tag][i]))
+                if not got or i == 1:       # no receipt: unknown what ran; without the A copy the noise is unknown
+                    why.append('refused_%s_%s' % (tag, names[tag][i]))
             elif got[2:] != [len(code), blob.fnv(code)]:
                 print('AB_REFUSED %s %s: another binary than the file' % (tag, names[tag][i]), file=out)
                 why.append('binary_%s_%s' % (tag, names[tag][i]))
-    return why
+            if i == 1 and int(tag, 16) in own:
+                print('AB_OWN %s %s' % (tag, 'SAME' if own[int(tag, 16)] == [len(code), blob.fnv(code)] else 'OTHER'), file=out)
+    return why, refused
 
 
 def kit(a, out):
     """The kit form -> exit code; the last line is AB_RESULT."""
     lines = io.StringIO()
     args, files, names, control, need = kit_args(a.list)
-    why, est = [], {}
+    why, est, refused = [], {}, set()
+    try:
+        if main([a.dump] + args + (['--csv', a.csv] if a.csv else []), lines, est):
+            why.append('reader')
+    except SystemExit as e:
+        print(e, file=lines)
+        why.append('reader')
+    if 'pid' in est:
+        bad, refused = kit_receipts(a.umd, files, names, est['pid'], out)
+        why += bad
     if not a.gates:
         why.append('no_gate_results')
     else:
@@ -265,21 +282,19 @@ def kit(a, out):
                     continue
                 v = verdict.get((tag, i), 'MISSING')
                 print('AB_GATE %s %s %s' % (tag, names[tag][i], v), file=out)
-                if v not in GATE_CLASS[need[tag, i]]:
+                if v not in GATE_CLASS[need[tag, i]] and (tag, names[tag][i]) not in refused:
                     why.append('gate_%s_%s' % (tag, names[tag][i]))
-    try:
-        if main([a.dump] + args + (['--csv', a.csv] if a.csv else []), lines, est):
-            why.append('reader')
-    except SystemExit as e:
-        print(e, file=lines)
-        why.append('reader')
+    current = None
     for line in lines.getvalue().splitlines():
+        head = line.split()
+        if line.startswith('AB ') and ': ' in line and head[1].endswith(':'):
+            current = head[1][:-1]
+        if line.startswith('  ') and head and (current, head[0]) in refused:
+            line = 'AB_NOT_MEASURED %s %s: these frames ran the driver\'s own code' % (current, head[0])
         print(line if line.startswith('AB_') else 'AB_ ' + line.strip(), file=out)
-    if 'pid' in est:
-        why += kit_receipts(a.umd, files, names, est['pid'], out)
     for tag, name, least in control:
         d, e = est.get((tag, name), (float('nan'),) * 2)
-        good = d >= least and d > 5 * e
+        good = d >= least and d > 5 * e and (tag, name) not in refused
         print('AB_CONTROL %s %s %+.4f +- %.4f %s' % (tag, name, d, e, 'OK' if good else 'FAIL'), file=out)
         if not good:
             why.append('control_%s' % tag)

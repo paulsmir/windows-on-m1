@@ -732,7 +732,7 @@ extern "C" unsigned AgxD3d12OwnerAbGate(unsigned *step, char *dir, unsigned dir_
   return g_ab_gate_first;
 }
 /* measure-d3d12-ab-variant {tag, variant, state, registers, code bytes, fnv}: state 1 = compiled and taken, 2 = refused
- * (the kernel then keeps the driver's compile in every frame), 3 = gated at this launch, 4 = gate skipped */
+ * (the driver's own compile runs in the frames of this variant, and it is never gated), 3 = gated at this launch, 4 = gate skipped */
 extern "C" void AgxD3d12OwnerAbReceipt(unsigned tag, unsigned variant, unsigned state) {
   const int k = ab_kernel(tag);
   struct agx_win32_replace_blob b = {};
@@ -784,6 +784,14 @@ extern "C" unsigned AgxD3d12OwnerShaderReplacePos(unsigned tag, unsigned *period
   if (!g_replace_pos || !g_shader_replace_data || static_cast<unsigned>(g_shader_replace_hash) != tag) return 0u;
   if (period) *period = g_replace_period;
   return g_replace_pos;
+}
+/* measure-d3d12-ab-own {tag, code bytes, fnv, loaded 16-bit uniforms, fnv of the loaded ranges, the blob's stated one}: our
+ * own compile before a blob replaces it, to compare with the offline compile the blob was made from */
+extern "C" void agx_win32_shader_replace_own(uint32_t code_size, uint32_t fnv, uint32_t loaded, uint32_t ranges,
+                                             uint32_t blob_ranges) {
+  const ShaderStatsTag *tag = t_stats_tag[MESA_SHADER_COMPUTE];
+  const UINT v[6] = {tag ? static_cast<UINT>(tag->Hash) : 0u, code_size, fnv, loaded, ranges, blob_ranges};
+  AdmissionUmdDiagnostic("measure-d3d12-ab-own", S_OK, v, 6);
 }
 extern "C" void agx_win32_shader_replace_receipt(uint32_t result, uint32_t code_size, uint32_t fnv, uint32_t push_count) {
   t_ab_result = result;

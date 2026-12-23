@@ -12,9 +12,10 @@
  *   uint32 nr_gprs; uint32 nr_preamble_gprs; uint32 push_count; uint32 code_size;   then code_size bytes of code.
  * Version 2 (our own compiler's output, tools/agx_ab_blob.py): a 64-byte header; the first 32 bytes as above, then
  *   uint32 main_size, scratch_size, preamble_scratch_size, rodata_base, rodata_offset, rodata_size_16,
- *   texture_states | sampler_states << 16, 0;   the code is the part's whole binary (main, preamble, constants).
+ *   texture_states | sampler_states << 16, ranges;   the code is the part's whole binary (main, preamble, constants).
  * The push ranges stay the driver's, so its push count and constant base must equal the blob's
- * (agx_win32_replace_compatible), else the swap is refused.
+ * (agx_win32_replace_compatible), else the swap is refused. ranges = agx_win32_replace_range over the push ranges the
+ * blob was compiled against, 0 = not stated; a stated hash must equal the driver's.
  */
 #ifndef AGX_WIN32_SHADER_REPLACE_H
 #define AGX_WIN32_SHADER_REPLACE_H
@@ -30,7 +31,7 @@ struct agx_win32_replace_blob {
   uint32_t preamble_offset, main_offset, nr_gprs, nr_preamble_gprs, push_count, code_size;
   /* version 2 only (0 in version 1) */
   uint32_t version, main_size, scratch_size, preamble_scratch_size, rodata_base, rodata_offset, rodata_size_16;
-  uint32_t texture_states, sampler_states;
+  uint32_t texture_states, sampler_states, ranges;
   const uint8_t *code;
 };
 
@@ -42,6 +43,7 @@ struct agx_win32_replace_info {
   uint16_t rodata_size_16, rodata_base;
   uint32_t rodata_offset;
   uint8_t has_preamble, texture_state_count, sampler_state_count;
+  uint32_t ranges; /* read only: agx_win32_replace_range over the driver's push ranges, 0 = not stated */
 };
 
 enum agx_win32_replace_result {
@@ -81,8 +83,9 @@ static inline int agx_win32_replace_parse(const uint8_t *data, size_t size, stru
     out->rodata_size_16 = agx_win32_replace_u32(data + 52);
     out->texture_states = agx_win32_replace_u32(data + 56) & 0xffffu;
     out->sampler_states = agx_win32_replace_u32(data + 56) >> 16;
+    out->ranges = agx_win32_replace_u32(data + 60);
     /* every range inside the code (sums cannot wrap: code_size is bounded and each term is checked first) */
-    if (agx_win32_replace_u32(data + 60) || !out->main_size || out->main_size > out->code_size ||
+    if (!out->main_size || out->main_size > out->code_size ||
         out->main_offset > out->code_size - out->main_size || (out->main_offset & 127u) ||
         out->preamble_offset >= out->code_size || out->rodata_size_16 > 512u || out->rodata_base > 512u ||
         out->rodata_offset > out->code_size || 2u * out->rodata_size_16 > out->code_size - out->rodata_offset ||
@@ -101,10 +104,20 @@ static inline int agx_win32_replace_parse(const uint8_t *data, size_t size, stru
   return AGX_WIN32_REPLACE_OK;
 }
 
+/* one step of the hash of the uniform ranges the driver loads (start with 2166136261, one call per range, in order):
+ * the four numbers as little endian 32-bit words, FNV-1a. tools/agx_ab_blob.py computes the same from the fixture's
+ * PUSH line. */
+static inline uint32_t agx_win32_replace_range(uint32_t h, uint32_t uniform, uint32_t table, uint32_t offset, uint32_t length) {
+  const uint32_t word[4] = {uniform, table, offset, length};
+  for (unsigned i = 0; i < 16u; ++i) h = (h ^ ((word[i / 4u] >> (8u * (i % 4u))) & 0xffu)) * 16777619u;
+  return h;
+}
+
 /* version 2 keeps the driver's push ranges: both compiles must place the constants after the same ranges */
 static inline int agx_win32_replace_compatible(const struct agx_win32_replace_blob *blob, const struct agx_win32_replace_info *info) {
   if (blob->version != 2u) return 1;
   if (blob->push_count != info->push_count) return 0;
+  if (blob->ranges && info->ranges && blob->ranges != info->ranges) return 0;
   return !blob->rodata_size_16 || !info->rodata_size_16 || blob->rodata_base == info->rodata_base;
 }
 

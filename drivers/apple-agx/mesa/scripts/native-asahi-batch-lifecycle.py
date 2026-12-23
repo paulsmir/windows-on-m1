@@ -1350,7 +1350,7 @@ def project_shader_replace(out,save):
     state=state[:a]+replace(state[a:b],'''   agx_compile_shader_nir(nir, &key, &compiled->b);
 ''','''   agx_compile_shader_nir(nir, &key, &compiled->b);
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
-   agx_win32_shader_replace_part(&compiled->b);
+   agx_win32_shader_replace_part(compiled);
 #endif
 ''')+state[b:]
     sig='\nagx_compile_nir('
@@ -1364,10 +1364,15 @@ def project_shader_replace(out,save):
 const uint8_t *agx_win32_shader_replace_lookup(mesa_shader_stage stage, size_t *size);
 void agx_win32_shader_replace_receipt(uint32_t result, uint32_t code_size, uint32_t fnv,
                                       uint32_t push_count);
+/* our own compile before the swap: code bytes and hash, uniforms the driver
+ * loads and the hash of their ranges, and the hash the blob states */
+void agx_win32_shader_replace_own(uint32_t code_size, uint32_t fnv, uint32_t loaded, uint32_t ranges,
+                                  uint32_t blob_ranges);
 
 static void
-agx_win32_shader_replace_part(struct agx_shader_part *part)
+agx_win32_shader_replace_part(struct agx_compiled_shader *compiled)
 {
+   struct agx_shader_part *part = &compiled->b;
    size_t size = 0;
    const uint8_t *data = agx_win32_shader_replace_lookup(part->info.stage, &size);
    if (!data)
@@ -1375,9 +1380,19 @@ agx_win32_shader_replace_part(struct agx_shader_part *part)
    struct agx_win32_replace_blob blob;
    int result = agx_win32_replace_parse(data, size, &blob);
    {
+      uint32_t ranges = 2166136261u, loaded = 0;
+      for (unsigned i = 0; i < compiled->push_range_count; ++i) {
+         const struct agx_push_range *r = &compiled->push[i];
+         ranges = agx_win32_replace_range(ranges, r->uniform, r->table, r->offset, r->length);
+         loaded += r->length;
+      }
+      agx_win32_shader_replace_own(part->info.binary_size,
+                                   agx_win32_replace_fnv(part->binary, part->info.binary_size), loaded, ranges,
+                                   result == AGX_WIN32_REPLACE_OK ? blob.ranges : 0);
       const struct agx_win32_replace_info ours = {
          .push_count = part->info.push_count,
          .rodata_size_16 = part->info.rodata.size_16, .rodata_base = part->info.rodata.base_uniform,
+         .ranges = ranges,
       };
       if (result == AGX_WIN32_REPLACE_OK && !agx_win32_replace_compatible(&blob, &ours))
          result = AGX_WIN32_REPLACE_BAD_ABI;

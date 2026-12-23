@@ -7,6 +7,8 @@ In-run comparison of shader variants (agx_win32_shader_ab.h, tools/agx_ab_read.p
   the constants would be loaded into other registers than the code reads;
 - a reader that gives a dispatch another frame's job at the edges of a trace, accepts frames that ran another variant than
   registered, keeps blocks with missing frames, or passes a run whose A copy differs from A;
+- one refused variant must not cost the kernel its other variants, must never be gated (it is our own code: a false PASS), and
+  must have no result of its own; a file whose loaded uniform ranges differ from the driver's must be refused;
 - the gate pass must write one file per variant and never reuse buffers of a gate that is still in flight;
 - all of it stays inside the diagnostic define.
 """
@@ -52,12 +54,20 @@ int main(int argc, char **argv) {
     for (unsigned k = 0; k < l.kernels; ++k) printf(" %016llx/%u/%s", l.k[k].hash, l.k[k].count, l.k[k].path[l.k[k].count - 1]);
     return 0;
   }
-  if (argc > 4 && !strcmp(argv[1], "blob")) { /* file, our push count, our constant base */
+  if (argc > 5 && !strcmp(argv[1], "range")) {
+    uint32_t h = 2166136261u;
+    for (int i = 2; i + 3 < argc; i += 4)
+      h = agx_win32_replace_range(h, atoi(argv[i]), atoi(argv[i + 1]), atoi(argv[i + 2]), atoi(argv[i + 3]));
+    printf("%u", h);
+    return 0;
+  }
+  if (argc > 5 && !strcmp(argv[1], "blob")) { /* file, our push count, our constant base, our ranges */
     struct agx_win32_replace_blob b;
     const size_t n = slurp(argv[2], data, sizeof(data));
     const int r = agx_win32_replace_parse((const uint8_t *)data, n, &b);
     struct agx_win32_replace_info w = {.push_count = (uint16_t)atoi(argv[3]), .rodata_base = (uint16_t)atoi(argv[4]),
-      .rodata_size_16 = 8, .nr_gprs = 9, .texture_state_count = 3};
+      .rodata_size_16 = 8, .nr_gprs = 9, .texture_state_count = 3,
+      .ranges = (uint32_t)strtoul(argv[5], NULL, 10)};
     printf("%d", r);
     if (r != AGX_WIN32_REPLACE_OK) return 0;
     printf(" %d", agx_win32_replace_compatible(&b, &w));
@@ -133,11 +143,11 @@ class Header(unittest.TestCase):
                 nr_preamble_gprs=20, push_count=66, rodata_offset=960, rodata_base=70, rodata_size_16=32, scratch=64,
                 preamble_scratch=16, texture_states=2, sampler_states=1)
 
-    def blob(self, push=66, base=70, cut=0, **change):
+    def blob(self, push=66, base=70, cut=0, ours=0, **change):
         p = self.d / "b.agxr"
         data = blob.pack({**self.PART, **change}, bytes(i & 255 for i in range(7, 1031)))
         p.write_bytes(data[:len(data) - cut])
-        return self.run_h("blob", p, push, base)
+        return self.run_h("blob", p, push, base, ours)
 
     def test_version_2_carries_the_whole_compile(self):
         self.assertEqual(self.blob(), "1 1 1024 512 128 300 113 20 66 64 16 70 960 32 513 07")
@@ -146,6 +156,15 @@ class Header(unittest.TestCase):
         self.assertEqual(self.blob(push=64).split()[:2], ["1", "0"])
         self.assertEqual(self.blob(base=72).split()[:2], ["1", "0"])
         self.assertEqual(self.blob(base=72, rodata_size_16=0).split()[:2], ["1", "1"])   # no constants: nothing to place
+
+    def test_version_2_refuses_other_uniform_ranges(self):
+        line = "PUSH reserved 40 ranges 0:8:8:8 8:8:392:28 36:8:668:4"
+        same = blob.ranges_hash(line)
+        self.assertEqual(self.run_h("range", *re.findall(r"\d+", line.split("ranges")[1])), str(same))
+        self.assertEqual(self.blob(ranges=same, ours=same).split()[:2], ["1", "1"])
+        for other in ("0:8:8:8 8:8:392:28 36:8:672:4", "0:8:8:8 8:8:392:28", "0:8:8:8 8:9:392:28 36:8:668:4"):
+            self.assertEqual(self.blob(ranges=blob.ranges_hash(other), ours=same).split()[:2], ["1", "0"], other)
+        self.assertEqual(self.blob(ranges=0, ours=same).split()[:2], ["1", "1"])     # an older file states nothing
 
     def test_version_2_refuses_ranges_outside_the_code(self):
         for change in (dict(main_size=0), dict(main_size=1000), dict(main_offset=64), dict(main_offset=1024),
@@ -277,8 +296,8 @@ class Reader(unittest.TestCase):
         self.assertRegex(out.getvalue(), r"off +-0\.200")
         self.assertRegex(out.getvalue(), r"offcopy +-0\.200")
 
-    def kit(self, gates="PASS_EXACT PASS_FLOAT_OPSCALE PASS_SORTED", state=1, change=None, setup=1, cost=(0.0, 0.0, -0.10, 0.20),
-            need=None):
+    def kit(self, gates="PASS_EXACT PASS_FLOAT_OPSCALE PASS_SORTED", refused=0, change=None, setup=1,
+            cost=(0.0, 0.0, -0.10, 0.20), need=None, known=True, own=0):
         """The kit form on real files: index 1 ours (version 2), 2 Apple's (version 1), 3 the control."""
         with tempfile.TemporaryDirectory() as tmp:
             d = pathlib.Path(tmp)
@@ -290,8 +309,11 @@ class Reader(unittest.TestCase):
                 rows += [r"97ae4b027aa43c6c %d C:\k48\ab\%s.agxr" % (i, name), "#name 7aa43c6c %d %s" % (i, name),
                          "# gate 7aa43c6c %d %s" % (i, need or ("exact" if version == 2 else "float"))]
                 umd.append("measure-d3d12-ab-variant hr=0x0 pid=%d tid=1 session=1 qpc=6 7aa43c6c %08x %08x 00000068 %08x %08x" % (
-                    PID, i, state if i == 2 else 1, len(code), blob.fnv(code if i != change else b"other")))
-            rows += ["#control 7aa43c6c Y 0.05", "#known 7aa43c6c:X:-0.10:0.01", "#window 0 1000"]
+                    PID, i, 2 if i == refused else 1, len(code), blob.fnv(code if i != change else b"other")))
+            rows += ["#control 7aa43c6c Y 0.05", "#window 0 1000"] + ["#known 7aa43c6c:X:-0.10:0.01"] * known
+            if own:
+                umd.append("measure-d3d12-ab-own hr=0x0 pid=%d tid=1 session=1 qpc=6 7aa43c6c 00000100 %08x 28 1 1" % (
+                    PID, blob.fnv(bytes([own]) * 256)))
             (d / "list.txt").write_text("\n".join(rows) + "\n")
             (d / "umd.log").write_text("\n".join(umd) + "\n")
             (d / "gates.txt").write_text("".join("7aa43c6c %d %s\n" % (i + 1, v) for i, v in enumerate(gates.split())))
@@ -307,9 +329,17 @@ class Reader(unittest.TestCase):
 
     def test_kit_form(self):
         self.assertEqual(self.kit()[0], "AB_RESULT VALID 7aa43c6c")
-        last, lines = self.kit(state=2)
-        self.assertEqual(last, "AB_RESULT VOID refused_7aa43c6c_X")
+        # a refused variant (index 2) loses only its own result, and needs no gate
+        last, lines = self.kit(refused=2, gates="PASS_EXACT MISSING PASS_EXACT", known=False)
+        self.assertEqual(last, "AB_RESULT VALID 7aa43c6c")
         self.assertIn("AB_REFUSED 7aa43c6c X: state 2", lines)
+        self.assertEqual(sum(line.startswith("AB_NOT_MEASURED 7aa43c6c X") for line in lines), 1)
+        self.assertFalse(any(re.match(r"AB_ X\b", line) for line in lines), lines)
+        self.assertTrue(any(re.match(r"AB_ Y\b", line) for line in lines), lines)
+        self.assertEqual(self.kit(refused=1, known=False)[0], "AB_RESULT VOID refused_7aa43c6c_Acopy")     # no noise without the A copy
+        self.assertEqual(self.kit(refused=3, known=False)[0], "AB_RESULT VOID control_7aa43c6c")
+        self.assertIn("AB_OWN 7aa43c6c SAME", self.kit(own=1)[1])
+        self.assertIn("AB_OWN 7aa43c6c OTHER", self.kit(own=2)[1])
         self.assertEqual(self.kit(change=3)[0], "AB_RESULT VOID binary_7aa43c6c_Y")
         self.assertEqual(self.kit(setup=4)[0], "AB_RESULT VOID setup_state_4")
         self.assertEqual(self.kit(gates="PASS_FLOAT_OPSCALE PASS_EXACT PASS_EXACT")[0], "AB_RESULT VOID gate_7aa43c6c_Acopy")
@@ -355,10 +385,19 @@ class GatePass(unittest.TestCase):
             self.assertEqual((tag, agx_trav_gate.g.load.meta["nth"]), (TAG, 605))
 
 
+class RefusedVariant(unittest.TestCase):
+    def test_the_driver_keeps_the_others_and_never_gates_it(self):
+        ddi = (ROOT / "drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp").read_text()
+        body = ddi[ddi.index("static void AbCompile("):]
+        body = body[:body.index("\n}")]
+        self.assertRegex(body, r"if \(!taken\) pso->ab_refused \|= 1u << v;\s+if \(FAILED\(hr\)\) \{\s+AbDestroy\(owner, pso\);\s+return;")
+        self.assertIn("!(gate_pso->ab_refused & (1u << ab_gate)) && AgxD3d12OwnerK48GateNext(", ddi)
+
+
 class Define(unittest.TestCase):
     def test_only_in_diagnostic_builds(self):
         ddi = (ROOT / "drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp").read_text()
-        for needle in ("AgxD3d12OwnerAb", "agx_ab_variant", "agx_win32_shader_ab.h", "g_ab_frame", "ab_count", "AbCompile",
+        for needle in ("AgxD3d12OwnerAb", "agx_ab_variant", "agx_win32_shader_ab.h", "g_ab_frame", "ab_count", "ab_refused", "AbCompile",
                        "AbDestroy", "etw_split |= ab_word"):
             self.assertTrue(inside(ddi, needle, Wiring.D), needle)
         for name, needles in (("agx_d3d12_windows.h", ("AgxD3d12OwnerAb", "AgxD3d12OwnerK48GateNext")),

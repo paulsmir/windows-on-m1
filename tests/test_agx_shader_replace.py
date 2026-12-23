@@ -199,10 +199,29 @@ class Projection(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def test_the_inserted_code_compiles_against_mesa(self):
+        """The insert reads agx_compiled_shader's push ranges; a wrong field would only show in a package build."""
+        import agx_shader_cost as cost
+        from test_dxbc_to_nir import host_flags, local_tree
+        mesa, build_tree = local_tree("reference", "mesa"), local_tree("accelerated-desktop-ad03", "mesa-build")
+        if not mesa or not build_tree:
+            self.skipTest("host Mesa build tree not available")
+        start = self.state.index('#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD\n#include "agx_win32_shader_replace.h"')
+        code = self.state[start:self.state.index("\n#endif\n", start) + 8]
+        d = pathlib.Path(self.tmp.name) / "insert"
+        (d / "stub").mkdir(parents=True)
+        (d / "stub/xf86drm.h").write_text("")
+        (d / "insert.c").write_text('#define APPLE_AGX_D3D12_SHADER_REPLACE_BUILD 1\n#include "agx_state.h"\n' + code +
+                                    "void (*const used)(struct agx_compiled_shader *) = agx_win32_shader_replace_part;\n")
+        dirs = [d / "stub", WINSYS] + [mesa / x for x in cost.GALLIUM_DIRS] + [build_tree / x for x in cost.GALLIUM_BUILD_DIRS]
+        r = subprocess.run(["clang", "-std=c11", "-Wno-c23-extensions", *host_flags(build_tree), *["-I" + str(x) for x in dirs],
+                            "-Werror=implicit-function-declaration", "-fsyntax-only", str(d / "insert.c")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+
     def test_call_right_after_the_compile_inside_the_define(self):
         self.assertRegex(self.state, r"agx_compile_shader_nir\(nir, &key, &compiled->b\);\n"
                                      r"#ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD\n"
-                                     r"   agx_win32_shader_replace_part\(&compiled->b\);\n#endif\n")
+                                     r"   agx_win32_shader_replace_part\(compiled\);\n#endif\n")
         for needle in ("agx_win32_shader_replace", "agx_win32_replace_"):
             self.assertTrue(inside(self.state, needle, Wiring.D), needle)
 

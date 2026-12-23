@@ -1591,6 +1591,7 @@ struct AgxD3d12PipelineState {
     /* in-run variant switch (APPLE_AGX_D3D12_AB_LIST): ab_count variants, ab[v - 1] = the pipeline of variant v >= 1 */
     AGX_D3D12_COMPUTE *ab;
     UINT ab_count;
+    UINT ab_refused; /* bit v: variant v is the driver's own compile */
 #endif
     UINT cs[1]; /* the CS program, then the VS, the PS, the GS (C27), the HS and the DS (C37) */
 };
@@ -5450,14 +5451,16 @@ static VOID APIENTRY SetGraphicsRootUnorderedAccessView(D3D12DDI_HCOMMANDLIST ha
 }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 #ifdef APPLE_AGX_D3D12_SHADER_REPLACE_BUILD
-/* in-run variant switch: every variant compiled now, or none (the kernel then runs the driver's compile in every
- * frame and the receipt names the variant that failed) */
+/* in-run variant switch: every variant compiled now. A refused one is the driver's own compile (the swap leaves it as it
+ * was): it runs in that variant's frames, so the order stays balanced, its receipt says refused and it is never gated.
+ * Only a compile that fails takes the whole kernel out. */
 static void AbDestroy(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso) {
     for (UINT v = 1; pso->ab && v < AGX_AB_VARIANTS; ++v)
         if (pso->ab[v - 1u].State) AgxD3d12OwnerDestroyCompute(owner, &pso->ab[v - 1u]);
     if (pso->ab) HeapFree(GetProcessHeap(), 0, pso->ab);
     pso->ab = nullptr;
     pso->ab_count = 0;
+    pso->ab_refused = 0;
 }
 static void AbCompile(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso) {
     const UINT count = AgxD3d12OwnerAbVariants(pso->cs_tag);
@@ -5470,7 +5473,8 @@ static void AbCompile(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso) {
         const bool taken = SUCCEEDED(hr) && AgxD3d12OwnerAbTaken();
         AgxD3d12OwnerAbForce(0u);
         AgxD3d12OwnerAbReceipt(pso->cs_tag, v, taken ? 1u : 2u);
-        if (!taken) {
+        if (!taken) pso->ab_refused |= 1u << v;
+        if (FAILED(hr)) {
             AbDestroy(owner, pso);
             return;
         }
@@ -7033,7 +7037,7 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AgxD3d12OwnerK48GatePoll(owner);
     const UINT ab_gate = ab_first ? agx_ab_gate_variant(launch_seq, ab_first, ab_step, gate_pso->ab_count) : 0u;
     if (ab_gate) {
-        const BOOL next = AgxD3d12OwnerK48GateNext(owner, gate_pso->cs_tag, ab_gate);
+        const BOOL next = !(gate_pso->ab_refused & (1u << ab_gate)) && AgxD3d12OwnerK48GateNext(owner, gate_pso->cs_tag, ab_gate);
         AgxD3d12OwnerAbReceipt(gate_pso->cs_tag, ab_gate, next ? 3u : 4u);
         if (next) {
             char ab_dir[MAX_PATH] = {};

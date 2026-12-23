@@ -27,6 +27,12 @@ def fnv(data):
     return h
 
 
+def ranges_hash(line):
+    """agx_win32_replace_range over the fixture's PUSH line: the uniform ranges the driver loads."""
+    words = [int(x) for r in re.findall(r'\d+:\d+:\d+:\d+', line) for x in r.split(':')]
+    return fnv(struct.pack('<%dI' % len(words), *words))
+
+
 def pack(part, code):
     """The version 2 file of one part; refuses a part the driver's parser would refuse for a reason known here."""
     missing = [f for f in FIELDS if f not in part]
@@ -37,7 +43,7 @@ def pack(part, code):
     head = struct.pack('<4s15I', b'AGXR', 2, part['preamble_offset'], part['main_offset'], part['nr_gprs'],
                        part['nr_preamble_gprs'], part['push_count'], len(code), part['main_size'], part['scratch'],
                        part['preamble_scratch'], part['rodata_base'], part['rodata_offset'], part['rodata_size_16'],
-                       part['texture_states'] | part['sampler_states'] << 16, 0)
+                       part['texture_states'] | part['sampler_states'] << 16, part.get('ranges', 0))
     return head + code
 
 
@@ -55,6 +61,9 @@ def compile_part(fixture, capture, views, switches):
         if len(line) != 1 or len(cost) != 1:
             raise SystemExit('AB_BLOB_FAIL no single PART / COST line')
         part = {k: int(v) for k, v in re.findall(r'(\w+) (\d+)', line[0][5:])}
+        push = [l for l in r.stdout.splitlines() if l.startswith('PUSH ')]
+        if len(push) == 1:  # a file without the hash is still taken, on the push count and the constants' place alone
+            part['ranges'] = ranges_hash(push[0])
         with open(out, 'rb') as f:
             return part, f.read(), cost[0]
 
