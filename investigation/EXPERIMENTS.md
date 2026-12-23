@@ -109088,3 +109088,11 @@ BENCH ADDENDUM (EXP3227):
 - Guest: the EXP3226-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3227.sh sha256 99cdc3cc42c2fa43 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 9ae500234.
+
+EXP3227 ACTUAL 2026-12-23T03:13Z: NO DATA for lists 4 and 5. The first gate process never started: the guest stayed below the 3700 MB memory gate for the full 600 s wait. Neither kernel was tested or timed.
+- First start 02:22:49Z: the chain held before the kit at 02:24:53Z (Windows Update worker in the third quiet sample). Nothing was launched. The bench then stood idle until 02:53:20Z because my monitor did not match HOLD lines (my fault, monitor corrected).
+- Second start 02:53:20Z to 03:13:25Z rc=9. Package 30.0.3091.0 booted, suite 119 PASS, 0 FAIL.
+- Memory gate: 3602 MB at 03:02:19Z, 3680 MB at best (03:09:47Z), 3667 MB at the end. The Windows Update worker ran only in the last minute (from 03:11:27Z), so memory alone had already used up most of the wait.
+- Largest private memory at the end of the wait: MsMpEng 302 MB, dwm 156, explorer 129, StartMenuExperienceHost 93, M365Copilot 67, five msedgewebview2 processes 190 together. EXP3224 had the same processes at nearly the same sizes and passed after 45 waits; here 48 waits were not enough. So this is the normal slow settling, not a new consumer.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot. Disk watch 0 breaches.
+- NEXT: the same kit content with a longer wait at the memory gate. The 3700 MB threshold stays.
