@@ -108879,3 +108879,24 @@ BENCH ADDENDUM (EXP3222):
 - Guest: the EXP3221-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3088.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3222.sh sha256 2062b3f959cba314 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD dc9a17c18.
+
+EXP3220 NOTE 2026-12-23T00:58Z: the GPU line ran host work during this chain: short test runs from 00:16Z and 28 test modules from 00:20:05Z to 00:22:33Z (its own report). Host load figures of EXP3220 are not usable. No timing was measured, so no result changes. The EXP3221 boot overlapped too; it holds functional results only.
+
+EXP3221 NOTE 2026-12-23T00:58Z: cause of the wrong reads, from the source (GPU line; confirms the hypothesis of the ACTUAL). The default path reads a raw or structured buffer SRV as an R32 buffer texture. The address field of the texture descriptor holds address >> 4 (Mesa cmdbuf.xml); the Gallium driver
+adds the view offset to the address and sets buffer_offset_sw = 0 (agx_state.c:696 and 714), so the low 4 bits are lost. 63 is every in-range structured read that the probe checks per shader. By source the defect also reaches typed buffer SRVs with small formats and typed buffer UAVs: not tested yet,
+EXP3223 measures it. SRV-1 avoids it only for raw and structured SRVs below t16. The word wrapped in the probe output counts reads past 4 GiB and is not a failure (WARP does the same).
+
+EXP3222 ACTUAL 2026-12-23T00:58Z: VALID, DATA_OK on all three kernels, no file refused. FOLD is slower: code size is not the cause for C4. New variants on top of L12 gain on both traversal kernels.
+- Chain 00:26:25Z to 00:57:31Z rc=0, kit 9b228f82, chain 0b6426a3, package 30.0.3091.0. Suite 119/0. Resets 0, TDR 0, bugcheck 0, crash dumps 2 before and after. Rollback guard ACCEPT, 30.0.3088.0 staged, binds at the next boot. Disk watch 0 breaches, foreign host samples 0 of 118.
+- Gates: every variant passes (7 + 7 traversal files PASS_SORTED, bdb1944a 1 to 5 and the second A copy PASS_EXACT). WRONG was rejected (FAIL), so the image gate works on hardware. g1 had 1 low-memory wait, accepted under the gate-only rule: no OOM, all files complete. g2 and the timing process had none.
+- The memory gate opened at 3793 MB, boot age 767 s. The rodata_base 336 of bdb1944a was right: the driver took the files.
+- 7aa43c6c (A 5.7657 ms per frame), ms against A: Acopy -0.0017 +- 0.0018, L12 -0.0858 +- 0.0030, ORD -0.0677 +- 0.0028, SSV -0.1070 +- 0.0036, FWD -0.0731 +- 0.0028, MIXN -0.1169 +- 0.0037, PAD +0.4820 +- 0.0133.
+  Against L12, the registered comparison: ORD +0.0165 +- 0.0018 LOSS, SSV -0.0211 +- 0.0019 GAIN, FWD +0.0125 +- 0.0018 LOSS, MIXN -0.0321 +- 0.0022 GAIN. MIXN against SSV: -0.0108 +- 0.0020.
+- fc968f7a (A 2.1721 ms), against A: Acopy -0.0003 +- 0.0007, L12 -0.0050 +- 0.0007, ORD -0.0111 +- 0.0008, SSV -0.0433 +- 0.0014, MIXN -0.0424 +- 0.0013, PAD +0.2311 +- 0.0066, L12b -0.0053 +- 0.0007.
+  Against L12: ORD -0.0065 +- 0.0006 GAIN, SSV -0.0381 +- 0.0012 GAIN, MIXN -0.0371 +- 0.0012 GAIN, L12b (the same file twice) -0.0002 +- 0.0006. MIXN against SSV: +0.0006 +- 0.0006, not resolved.
+- bdb1944a (A 1.7040 ms), against A: Acopy +0.0004 +- 0.0004, FOLD +0.0210 +- 0.0007, FOLDSKIP +0.0308 +- 0.0009, SKIP +0.0007 +- 0.0004, PAD +0.0250 +- 0.0008.
+- FOLD, registered rules: slower by more than 3 e = the loop costs more than the copies. The rule within 0.03 ms with e at most 0.01 = code size is not the cause for C4 is met at the same time; the two rules overlap, and both reject the hypothesis for C4. By the limit set before the run it stays
+  INCONCLUSIVE for R5. FOLDSKIP is not interpreted (registered only for a faster FOLD).
+- Unexpected: ORD and FWD alone lose on 7aa43c6c, but the mix that contains them beats SSV alone. Effects do not add; not explained.
+- ESTIMATE, not a measurement: MIXN on both kernels is 0.0692 ms better than L12, about 0.4 % of a 17.25 ms frame. Whole-frame proof needs a package and a pair or KEEP run.
+- The kit also carried a new gate profile (k48) that this run did not use.
