@@ -1852,7 +1852,7 @@ main(int argc, char **argv)
    bool production = false, root_views = false;
    bool d3d_robust = true, print_nir = false, print_lowered = false, in_bounds = false;
    bool soft_fault = false, soft_fault_loads = false, fs_backend = false, print_selected = false, hex_main = false;
-   bool print_part = false;
+   bool print_part = false, print_tri_merge = false;
    const char *emit_part = NULL;
    bool shared_store_oracle = false;
    bool shared_forward_oracle = false;
@@ -1880,6 +1880,7 @@ main(int argc, char **argv)
       if (!strncmp(argv[a], "--emit-part=", 12))
          emit_part = argv[a] + 12; /* ours-as-AGXR: the compiled part's binary bytes */
       fs_backend |= !strcmp(argv[a], "--fs-backend"); /* rc123: FS through the backend */
+      print_tri_merge |= !strcmp(argv[a], "--print-tri-merge"); /* TRI-MERGE (agx_win32_tri_merge.h) */
       print_lowered |= !strcmp(argv[a], "--print-lowered"); /* after the D3D lowering */
       crawl_bindful |= !strcmp(argv[a], "--crawl-bindful"); /* T5b step A */
       srv_static_first |= !strcmp(argv[a], "--srv-static-first"); /* T5b step B2 */
@@ -2160,6 +2161,9 @@ translated:
       if (order[0] == 2 && l1_tagged)
          printf("ROWSKIP 1\n");
    }
+   if (print_tri_merge)
+      printf("TRIMERGE bit %u auto-lod-only %u sample-mask %u\n", part.info.disable_tri_merging,
+             part.info.workgroup_size[0] == 0x4c4f, part.info.writes_sample_mask);
    if (print_part)
       printf("SPEC hoisted %u\n", agx_win32_spec_hoisted);
    if (emit_part) {
