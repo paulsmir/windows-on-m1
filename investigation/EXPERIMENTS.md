@@ -110141,3 +110141,7 @@ EXP3250 HARDWARE ACTUAL 2026-12-23T19:09:21Z: PASS, KEEP. The pair 30.0.3103.0 (
 - Launch rule PASS: p1 sum 16019.8 ms, span 8170.4 ms; p2 15129.0 / 7323.0 ms (limits 18704.8 and 10572). Shader reference PASS on both: 176 rows equal, 1 by cache hit, of 177. ONE-LAUNCH PASS. POOL_EQUAL PASS runs=4 changed=0.
 - HOST LOAD: package 3104 was built on the separate builder from about 18:32Z to 18:43Z, over the start of p1. The Mac only waited for it.
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. Read-back PASS, guard ACCEPT. NOT CHECKED: Portal 2 (defect D1 open), Counter-Strike.
+
+EXP3250 HARDWARE NOTE 2026-12-23T19:10:39Z: 3103 + m1n1 750619fa IS THE STANDING PAIR, by the architect's order of 2026-12-23 for a KEEP pass. Mu stays 170a91b4.
+- STANDING.json (sha256 fbcb2afeb2339a5ab1d1e16254a49efb3743b23176c07ab6d455bdb4e9c370b4): accepted package 30.0.3103.0, previous 30.0.3098.0; m1n1 750619fa, previous 23e826a5. Copy of the old file: STANDING.json.pre3103-20261223. Base folder BASE-3103-bench made, its hash sheet equals the package SHA256SUMS. Fallback: 3098 with 23e826a5.
+- ModelViewer pictures against keep-ref3088b/mv-20.png: 1.08 % and 1.06 % of the pixels differ by more than 8, more than the 0.17 % and 0.19 % of EXP3245. They are the desktop behind the window border (another wallpaper) and the counter line. Inside the scene below the counter 19 and 14 pixels differ.
