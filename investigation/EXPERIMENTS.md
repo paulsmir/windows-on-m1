@@ -109526,3 +109526,14 @@ EXP3237 HARDWARE NOTE 2026-12-23T07:35Z, written before any timing of this run e
 - New guard for the bound scheduler, fitted after EXP3236: take the bound order only if it needs fewer registers and has no more waits than the wide order.
 - PREDICTION: b1db88bf TI8 has fewer registers (104 against 112) but more waits (55 against 52), so the guard refuses it. If TI8 is still faster than BASE, the guard is safe but too strict on this kernel. ORD (50 waits, same registers) is expected not slower than BASE.
 - The lists, files and reading rules of EXP3237 are unchanged.
+
+EXP3237 HARDWARE ACTUAL 2026-12-23T07:58Z: VALID. On fc968f7a the bound scheduler (TI, 72 registers) is 0.0771 +- 0.0020 ms per frame faster than SSV (80 registers), in one pair. On b1db88bf 104 instead of 112 registers bring nothing that we can resolve, and SCHED_ORDER gains 0.0060 +- 0.0014 ms.
+- Chain 07:32:24Z start, 07:58:53Z end, package 30.0.3091.0, kit 5ce2f9d0. Suite 119 PASS, 0 FAIL. GPU resets none. 7 of 7 files of b1db88bf and 5 of 5 of fc968f7a passed their exact gate. No low-memory wait. The driver took the b1db88bf files, so push count 66 and constant base 48 are confirmed.
+- fc968f7a, base SSV, 614 blocks, noise SSVb-SSV +0.0003 +- 0.0005: TI -0.0771 +- 0.0020 GAIN, TINL -0.0541 +- 0.0015 GAIN, PAD +0.2764 +- 0.0068. The sum of two runs (EXP3230 and EXP3235) was 0.077.
+- b1db88bf, base BASE, 464 blocks, noise BASEb-BASE -0.0003 +- 0.0014: TI8 (104 registers) +0.0036 +- 0.0013 NOT RESOLVED, TI16 (104) +0.0019 +- 0.0012 NOT RESOLVED, TI8R112 +0.0016 +- 0.0012 NOT RESOLVED, ORD (112) -0.0060 +- 0.0014 GAIN, PAD +0.1141 +- 0.0014.
+- Registers alone on b1db88bf, TI8 against TI8R112: +0.0025 +- 0.0014 NOT RESOLVED. The step from 896 to 1024 threads gives no gain here.
+- PREDICTION of the wait guard (NOTE above, written before the timing): held. The guard refuses TI8, and TI8 is not faster than BASE. ORD, with fewer waits, is not slower than BASE.
+- CONTROLS against older runs: fc968f7a SSV against A -0.0432 +- 0.0011 (EXP3230 -0.0428), TI against A -0.1203 +- 0.0028 (EXP3235 -0.1194), PAD against A +0.2323 +- 0.0058 (+0.2328, +0.2330). b1db88bf has no older timing.
+- MEMORY: first process 3594 MB before the step, 4228 MB after it, started at 4233 MB; the later processes started at 4527 and 4555 MB without the step.
+- LIMITS: paired time of one kernel's job each, not a frame rate.
+- end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
