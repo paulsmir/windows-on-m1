@@ -109228,3 +109228,37 @@ EXP3230 ACTUAL 2026-12-23T04:47Z: VALID, GAIN on both kernels. fc968f7a at 72 re
 - FOR THE RULE: switching the latency scheduler off gains on fc968f7a, where it lowers the registers from 80 to 72, and loses on 7aa43c6c, where both codes have 72. Fewer registers alone do not pick the best code: NL, NLFWD and LAT0 all have 72 and differ by 0.035 ms. Fewer instructions do not either: DFWDCSE is the shortest code of 7aa43c6c and slower than DEM.
 - LIMITS: paired time of one kernel's job each, not a frame rate. DFWDSPL is small (4.3 errors); it needs a repeat before it drives a rule.
 - end=ROLLBACK, 3088 staged, guard ACCEPT, binds at the next boot.
+
+EXP3231 HARDWARE BEFORE 2026-12-23T04:58:17Z:
+FASTL8 eighth kernel list: does the rule "try without the latency scheduler, keep it only when it needs fewer registers" hold on a third kernel, 97efffb3 (job C0), and what makes fc968f7a LAT0 fast? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of 97efffb3 and of fc968f7a, a new one every frame. The two kernels are in different jobs, so one kernel per job varies.
+- 97efffb3 (8 entries, base BASE): A (our own code), BASE and BASEb (today's compiler defaults, one file twice, 128 registers, 782 instructions), LAT0 (no latency scheduler, 120 registers, 795), LAT0R128 (LAT0 code, 128 declared), ORD (SCHED_ORDER, 128, 768), CSE (SHARED_LOAD_CSE=2, 128, 759), PAD (control).
+- fc968f7a (8 entries, base LAT0): A, LAT0 and LAT0b (the EXP3230 file twice, 72 registers, 1038 instructions), LAT0R80 (LAT0 code, 80 declared), LAT0FWD (and store forwarding, 72, 1029), NLFWDLAT0 (and no D3D_LICM, 72, 1023), SINK80 (NLFWDLAT0 with the box depth in the sampling branch, 80, 1036), PAD (control).
+- HYPOTHESIS (labelled): the scheduler rule is general, so 97efffb3 LAT0 with 120 instead of 128 registers beats BASE.
+- WHY THIS HYPOTHESIS (architect, ab-list8/REGISTER.md): EXP3230: without the latency scheduler fc968f7a drops from 80 to 72 registers and gains 0.0384 +- 0.0014 ms; 7aa43c6c keeps 72 and loses 0.0826 +- 0.0027 ms. Offline the rule acts on 34 of 182 captured compute shaders. Two kernels do not prove it.
+- READING RULES, registered before the run (ab-list8/REGISTER.md), paired, each kernel against its own base:
+  Noise: BASEb - BASE and LAT0b - LAT0 within 3 errors, else that kernel is not judged.
+  The rule is supported if 97efffb3 LAT0 beats BASE by more than 3 errors and more than the noise value. It is rejected as a general rule if LAT0 is slower by more than 3 errors. Anything between: not resolved.
+  Gain for any other entry: faster than the base of its kernel by more than 3 errors and more than the noise value.
+  Gate: exact output for all files before the timing counts. PASS_FLOAT of the k48 judge is not accepted.
+- Output gates: g1 profile k48 at 603:5 (97efffb3), g2 profile trav at 603:5 (fc968f7a). If one gate fails, only that kernel is dropped.
+- Bench checks before sealing: all SUMS OK, REPLACE_CHECK PASS 12, LAT0R128 and LAT0R80 differ from LAT0 in the register byte only, fc968f7a LAT0 and PAD byte-identical to EXP3230.
+  k48 profile: the driver windows are the store sites of this very kernel (agx_d3d12_k48_gate.h; k48 = a8260e4297efffb3), and the kit's judge gives PASS_SORTED on the real captures EXP3068 and EXP3074 (50208 and 50486 items).
+  Push count 62: guest receipts of EXP3068 and EXP3074 show 0x3e, and the shader-stats row of our compile is the same in those runs and in 3091. Constant base 50 has no receipt; the driver compares both and refuses a mismatch.
+  97efffb3 runs once per frame (9195 launches in EXP3230), so 603:5 captures one variant every 5 frames.
+- Correction to ab-list8/REGISTER.md: 97efffb3 was replaced on the guest before, as "k48" in the transplant runs (EXP3059, EXP3068, EXP3074). New is only the frame-switched list for it.
+- Kit rules as EXP3230: 1500 s wait at the memory gate of 3700 MB in the gate processes; a refused file takes its kernel out with a line naming kernel, index and field; a low-memory wait is accepted in the gate processes only; the timing run is strict.
+- Order: suite 119/0, settle 2/2/13, two gate processes, one timing process of 175 s with ETW 0x3, rollback. No Defender step (architect, diagnostic runs).
+- WINDOWS CONTRACT: unchanged; the switch is internal to the UMD. AGX/ASAHI CONTRACT: unchanged; same bindings. TRANSLATION: as EXP3216.
+- WHAT IS STILL UNKNOWN: whether 8 registers fewer outweigh 13 more instructions on 97efffb3 at 832 threads.
+- Limits: two kernels are not a frame time; the whole frame needs a pair or KEEP run.
+- Failure: list refused, a gate not as listed, AB_RESULT VOID, a GPU reset. Recovery: the kit's rollback to the standing package 30.0.3088.0; hang rules as usual.
+- Launch: v2 chain, CAND_DIR=AGX-S91-e102efb22-signed/package bash k1-boot.sh <N> <prevN> <prevDir> <before>. Evidence .local/experiments/EXP<N>-k1/evidence/gate/.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; variant files SUMS a7c3842c32dfd7261b4f7f2448a34c123671d1bea8a82e3d89f1dd6515af2aa4.
+- Shared tools: only from .local/bench-tools/v2 (SHA256SUMS cf34ae287935820f56c4eb023e325053996df5060793850f9d73ae53be101c22); the kit pins the ones it reads.
+
+BENCH ADDENDUM (EXP3231):
+- Kit KIT-FASTL8-e102efb22 SHA256SUMS 7d104994f456b222dfee9502d8e50fb399b02eae97ae995b638ab7f674b5ebc0 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3231 3230 EXP3230-k1 (chain3231, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3230-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3231.sh sha256 1b85aa486465eaba (launch-kbd.sh 7a1e552094f7eb2c); m1n1 23e826a5c8bb6005abcfa3680268bce1c64cba5426cc4f8494ccc910e437bd40; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e04ece128.
