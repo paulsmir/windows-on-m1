@@ -109940,3 +109940,6 @@ EXP3246 HARDWARE ACTUAL 2026-12-23T14:33:36Z: PIXSW NOT_DECIDED. The two compile
 - End pictures f1 to f4: off against px differs by more than 8 in 3.4 % and 4.7 % of the pixels, off against off in 6.7 %, px against px in 5.7 %: not more than between equal arms. The architect's look by eye is open.
 - DISTURBANCE: the architect reports one small compile job on the Mac (nice 19, two workers, some seconds) between 13:53:05Z and 13:55:11Z; p1 started at 13:54:37Z. p1 is the lowest short run and is weighed against p1, not against the switches.
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. 3098 stays the standing package; no variable is left set.
+
+EXP3247 NOTE 2026-12-23T14:43:58Z (chain hold, no launch): KIT-BRUN3100-f7e58aefa off boot armed 14:39:35Z; CHAIN3247_START 14:41:07Z; host samples 14:42:49Z, 14:43:05Z and 14:43:22Z HOSTSUITES7 NONE, but the guest Windows Update worker MoUsoCoreWorker=1 in all three
+ (started 14:42:45Z guest time, after the Defender check) -> CHAIN3247_HOLD 14:43:22Z. Nothing staged or launched, the guest keeps 3098. Re-armed with the same chain (5be3567f) when the worker has ended; the Defender step is skipped by its knob, because it ran at 14:41:01Z and found 1.467.135.0 current.
