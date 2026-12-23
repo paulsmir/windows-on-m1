@@ -68,6 +68,13 @@ count, adds no register, spill, fill or scratch, at most 1/32 more instructions
 and no raw wait; receipt measure-d3d12-order-keep. Default off pending hardware timing
 (K48-MT-COMPILER-DESIGN.md section L).
 
+C-NARROW: APPLE_AGX_NARROW_TEX=1 (exactly "1": every stage; exactly "cs":
+compute only) gives a masked texture or image result only the registers it
+writes. The pinned compiler reserves 4 channels for every such result, although
+the hardware writes the selected channels contiguously and leaves the others
+alone (exact output on two kernels, EXP3238, and on a third, EXP3239). Sparse
+and gather results keep their full width. Default off.
+
 C-ROW (promoted after EXP3084 KIT-CROW: on for every compute function;
 APPLE_AGX_SCHED_ROW=0, exactly "0", is the production kill switch; no tag list)
 adds a second-pass choice to the same extra compile (alone or with C-ORDER): on
@@ -4225,6 +4232,65 @@ RGB32 = '''   nir_if *nif = nir_push_if(b, libagx_texture_is_rgb32(b, desc));
 '''
 
 
+# C-NARROW (module docstring). agx_expand_tex_to splits the whole temporary, so
+# its channel count follows the allocation: 4, or 8 for sparse, when off.
+NARROW_ANCHOR = '''static unsigned
+agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked)
+'''
+NARROW_HELPER = '''/* C-NARROW (native-asahi-latency-schedule.py): channels to allocate for a
+ * non-sparse, non-gather texture or image result */
+static unsigned
+agx_win32_tex_channels(agx_builder *b, nir_def *def)
+{
+   static int mode = -1; /* 0 off, 1 every stage, 2 compute only */
+   if (mode < 0) {
+      const char *env = getenv("APPLE_AGX_NARROW_TEX");
+      mode = !env ? 0 : !strcmp(env, "1") ? 1 : !strcmp(env, "cs") ? 2 : 0;
+   }
+   if (!mode || (mode == 2 && b->shader->stage != MESA_SHADER_COMPUTE))
+      return 4;
+   return MAX2(util_bitcount(nir_def_components_read(def)), 1u);
+}
+
+'''
+NARROW_EDITS = (
+    ('''   agx_emit_split(b, packed_channels, src,
+                  ALIGN_POT(nr_channels, 4) /* XXX: why not nr_channels */);
+''', '''   agx_emit_split(b, packed_channels, src, agx_channels(src));
+'''),
+    ('   agx_index tmp = agx_vec_temp(b->shader, dst.size, sparse ? 8 : 4);',
+     '''   agx_index tmp = agx_vec_temp(
+      b->shader, dst.size, sparse ? 8 : agx_win32_tex_channels(b, &intr->def));'''),
+    ('   agx_index tmp = agx_vec_temp(b->shader, dst.size, instr->is_sparse ? 8 : 4);',
+     '''   agx_index tmp = agx_vec_temp(
+      b->shader, dst.size,
+      instr->is_sparse ? 8
+      : instr->op == nir_texop_tg4 ? 4
+                                   : agx_win32_tex_channels(b, &instr->def));'''),
+)
+
+
+def project_narrow(text):
+    text = once(text, NARROW_ANCHOR, NARROW_HELPER + NARROW_ANCHOR)
+    for old, new in NARROW_EDITS:
+        text = once(text, old, new)
+    return text
+
+
+# The validator accepts the full width as before, or exactly the masked width.
+VALIDATE_ANCHOR = '      return (I->sparse ? 8 : 4) * size;'
+VALIDATE = '''      if (!I->sparse && !I->gather &&
+          agx_channels(I->dest[d]) == MAX2(util_bitcount(I->mask), 1u))
+         return agx_channels(I->dest[d]) * size;
+      return (I->sparse ? 8 : 4) * size;'''
+
+
+def project_validate(text):
+    if VALIDATE in text:
+        raise RuntimeError('agx_validate.c already projected')
+    return once(text, VALIDATE_ANCHOR, VALIDATE)
+
+
 def project_texel_buffer(text):
     return once(text, RGB32_ANCHOR, RGB32)
 
@@ -4238,7 +4304,8 @@ NIR_FILES = {
 FILES = {
     'src/asahi/compiler/agx_compiler.h': project_compiler_h,
     'src/asahi/compiler/agx_pressure_schedule.c': project_schedule,
-    'src/asahi/compiler/agx_compile.c': project_compile,
+    'src/asahi/compiler/agx_compile.c': lambda text: project_narrow(project_compile(text)),
+    'src/asahi/compiler/agx_validate.c': project_validate,
     'src/asahi/compiler/agx_register_allocate.c': project_ra,
     'src/asahi/compiler/agx_insert_waits.c': project_waits,
     'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
