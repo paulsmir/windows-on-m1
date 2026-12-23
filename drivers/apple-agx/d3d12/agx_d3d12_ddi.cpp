@@ -6857,8 +6857,8 @@ static void DiagIndirectArgs(AGX_D3D12_OWNER *owner, const AgxD3d12Dispatch &dis
 }
 static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const AgxD3d12Dispatch &dispatch) {
     const bool job = AgxD3d12OwnerJobBarriersEnabled() != FALSE;
-    /* N4c-v3: the heap walk places the table accesses (cross-lead feature) */
-    const JobRangeSink table = job && AgxD3d12OwnerJobTablePlacement() ? AgxD3d12OwnerJobDispatchTableRange : nullptr;
+    /* N4c-v3: the heap walk places the table accesses (cross-lead feature, or the observation-only TABLE-FEED) */
+    const JobRangeSink table = job && AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDispatchTableRange : nullptr;
     if (job) { /* OV5 receipt: the compute batch's accesses */
         JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u);
         JobIndirectRanges(AgxD3d12OwnerJobDispatchRange, dispatch.indirect, 0u);
@@ -7163,7 +7163,7 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     const bool job = AgxD3d12OwnerJobBarriersEnabled() != FALSE;
     /* N4c-v3: the heap walk places the table accesses (cross-lead feature);
      * a VS/PS table it did not place (no sink, or a failed walk) is unplaced */
-    const JobRangeSink table = job && AgxD3d12OwnerJobTablePlacement() ? AgxD3d12OwnerJobDrawTableRange : nullptr;
+    const JobRangeSink table = job && AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDrawTableRange : nullptr;
     const bool heap_tables = job && (JobStageHeapTable(d.vs_bind) || JobStageHeapTable(d.ps_bind));
     if (job) {
         bool uav = optional.gs || optional.hs || optional.ds;

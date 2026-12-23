@@ -450,12 +450,12 @@ class N4cV3Placement(unittest.TestCase):
         self.assertEqual(walk.count('if (table)'), 3)
         dispatch = ddi[ddi.index('static __declspec(noinline) HRESULT ReplayDispatch('):]
         dispatch = dispatch[:dispatch.index('\n}\n')]
-        self.assertIn('AgxD3d12OwnerJobTablePlacement() ? AgxD3d12OwnerJobDispatchTableRange : nullptr;', dispatch)
+        self.assertIn('AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDispatchTableRange : nullptr;', dispatch)  # TABLE-FEED: placement or the observation-only feed
         self.assertIn('if (job && JobStageHeapTable(dispatch) && (!table || FAILED(heap_hr))) '
                       'AgxD3d12OwnerJobUnplaced(1u);', dispatch)
         draw = ddi[ddi.index('static __declspec(noinline) HRESULT ReplayDraw('):]
         draw = draw[:draw.index('\n}\n')]
-        self.assertIn('AgxD3d12OwnerJobTablePlacement() ? AgxD3d12OwnerJobDrawTableRange : nullptr;', draw)
+        self.assertIn('AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDrawTableRange : nullptr;', draw)
         self.assertEqual(draw.count('AgxD3d12OwnerJobUnplaced(0u);'), 2)
         self.assertNotIn('AgxD3d12OwnerJobUnplaced', ddi[ddi.index('static void JobDrawRanges('):
                                                          ddi.index('static __declspec(noinline) HRESULT ReplayDraw(')])

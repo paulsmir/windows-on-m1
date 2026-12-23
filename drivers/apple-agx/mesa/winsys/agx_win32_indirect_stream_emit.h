@@ -265,6 +265,64 @@ agx_win32_fold_prepare(struct agx_context *ctx, struct agx_batch *wb,
    AgxWin32PerfNote("Expand fold: compute batch sealed");
 }
 
+/* B-E (agx_win32_expand_ahead.h), after the other writers were flushed: the
+ * draw's kernels go to R's own expansion batch E, and Wb, which holds only
+ * R's render target, is sealed without kernels (MARK_SEAL), so E, then Wb,
+ * then R are submitted in that order. Any refusal takes today's fold
+ * (agx_win32_fold_prepare), which decides and counts it. Returns true when
+ * the B-E pair is in place for this draw. */
+static bool
+agx_win32_before_prepare(struct agx_context *ctx, struct agx_batch *wb,
+                         const struct pipe_draw_indirect_info *in)
+{
+   struct agx_batch *expand = NULL;
+   struct agx_batch *render = ctx->any_faults ? NULL : agx_get_batch(ctx);
+   if (!render || ctx->any_faults || !agx_batch_is_active(wb) || agx_batch_is_submitted(wb) ||
+       render->cdm.bo)
+      goto fold;
+   /* a PF1 fold already sealed for this render keeps its kernels on Wb */
+   if (agx_win32_fold_owner(wb) && (agx_win32_fold_owner(wb) != render ||
+                                    render->windows_expand_seal != wb))
+      goto fold;
+   if (agx_win32_fold_owner(wb) != render && agx_win32_fold_render_writes(ctx, wb, render))
+      goto fold;
+   expand = agx_win32_expand_linked(render);
+   if (expand && (expand->windows_expand_fold || !agx_win32_expand_room(expand)))
+      goto fold;
+   if (!expand)
+      expand = agx_win32_expand_open(ctx, render); /* may evict or flush */
+   if (!expand || ctx->any_faults || !agx_batch_is_active(wb) || agx_batch_is_submitted(wb) ||
+       !agx_batch_is_active(render) || agx_batch_is_submitted(render) ||
+       !agx_win32_expand_room(expand))
+      goto fold;
+   if (agx_win32_fold_owner(wb) != render) {
+      wb->windows_expand_fold = true;
+      wb->windows_fold_cause = 0;
+      wb->windows_expand_owner = render;
+      wb->windows_fold_marks |= AGX_WIN32_FOLD_MARK_SEAL;
+      render->windows_expand_seal = wb;
+      agx_win32_fold_count(ctx, AGX_WIN32_FOLD_SEALS);
+      AgxWin32PerfNote("Expand before: compute batch sealed, kernels in E");
+   }
+   return true;
+fold:
+   if (!ctx->any_faults && agx_batch_is_active(wb) && !agx_batch_is_submitted(wb))
+      agx_win32_fold_prepare(ctx, wb, in);
+   return false;
+}
+
+/* B-E, at the draw: R's expansion batch E while R holds a B-E seal and the
+ * owner said HOIST for this draw; else NULL. */
+static struct agx_batch *
+agx_win32_before_linked(struct agx_context *ctx, struct agx_batch *render)
+{
+   if (!agx_win32_expand_before_enabled() || !ctx->windows_expand_before ||
+       !agx_win32_expand_seal_linked(render))
+      return NULL;
+   struct agx_batch *expand = agx_win32_expand_linked(render);
+   return expand && !expand->windows_expand_fold && agx_win32_expand_room(expand) ? expand : NULL;
+}
+
 /* PF1, at the draw: R's sealed expansion batch with room, else NULL (the
  * prelude stays in R's CDM). Switch off: NULL, nothing else. */
 static struct agx_batch *
@@ -345,7 +403,15 @@ agx_win32_stream_flush_inputs(struct agx_context *ctx,
       agx_flush_batch_for_reason(ctx, batch, "Indirect stream CDM capacity");
    if (!ctx->any_faults && agx_win32_expand_ahead_allowed(ctx))
       agx_win32_expand_prepare(ctx);
-   if (fold)
+   /* B-E: only when Wb holds the render target alone (it wrote neither the
+    * arguments nor the count) and the owner's gate said HOIST */
+   const bool before = fold && agx_win32_expand_before_enabled() && ctx->windows_expand_before &&
+                       !agx_win32_fold_writer(ctx, fold, in->buffer) &&
+                       !(in->indirect_draw_count &&
+                         agx_win32_fold_writer(ctx, fold, in->indirect_draw_count));
+   if (before)
+      (void)agx_win32_before_prepare(ctx, fold, in);
+   else if (fold)
       agx_win32_fold_prepare(ctx, fold, in);
 }
 
@@ -406,8 +472,11 @@ agx_win32_emit_indirect_stream(struct agx_batch *batch,
    /* IE1a (agx_win32_expand_ahead.h): the expansion batch opened before
     * entry, if any; without one, or without room, the prelude stays.
     * PF1: the sealed compute batch takes the kernel as its last dispatch. */
-   struct agx_batch *expand = agx_win32_expand_ahead_allowed(ctx) ?
-      agx_win32_expand_linked(batch) : agx_win32_fold_linked(ctx, batch);
+   /* B-E: R's own E ahead of its sealed Wb, when the pair is in place */
+   struct agx_batch *before = agx_win32_before_linked(ctx, batch);
+   struct agx_batch *expand = before ? before :
+      agx_win32_expand_ahead_allowed(ctx) ? agx_win32_expand_linked(batch) :
+      agx_win32_fold_linked(ctx, batch);
    if (expand && !agx_win32_expand_room(expand))
       expand = NULL;
    struct agx_batch *const launcher = expand ? expand : batch;
@@ -574,6 +643,10 @@ launched:
          agx_win32_fold_count(ctx, AGX_WIN32_FOLD_KERNELS);
          ctx->windows_indirect_fold = 1u;
          AgxWin32PerfNote("GPU stream expand fold");
+      } else if (before) {
+         /* B-E: the counted-path row's outcome 2 = kernels in E ahead of the sealed Wb */
+         ctx->windows_indirect_fold = 2u;
+         AgxWin32PerfNote("GPU stream expand before");
       } else {
          AgxWin32PerfNote("GPU stream expand ahead");
       }

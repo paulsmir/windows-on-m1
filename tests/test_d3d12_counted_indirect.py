@@ -77,6 +77,8 @@ static bool AgxWin32AsahiContextFaulted(pipe_context *){return fault;}
 static int bind_draw_heaps(void *){return 1;}
 static void AgxWin32AsahiSetDrawBindings(pipe_context *,int (*fn)(void *),void *){callbacks=fn!=nullptr;}
 static void AgxWin32AsahiSetIndirectIndexBuffer(pipe_context *,void *r,unsigned offset){assert(!r&&!offset);}
+static int owner_expand_before_verdict(void){return 0;}
+static void AgxWin32AsahiSetExpandBefore(pipe_context *,int hoist){assert(!hoist);}
 static LONGLONG qpc_now(){return 0;}
 static void draw_buffer(pipe_context *,const pipe_draw_info *,unsigned id,const pipe_draw_indirect_info *in,const pipe_draw_start_count_bias *,unsigned n){
  assert(callbacks&&!id&&n==1);++draws;

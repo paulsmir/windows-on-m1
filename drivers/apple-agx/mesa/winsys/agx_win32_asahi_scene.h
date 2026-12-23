@@ -74,6 +74,8 @@ void AgxWin32AsahiSetDrawBindings(struct pipe_context *, int (*)(void *), void *
 /* Exclusive owner scopes the IB view base to draw_vbo, then clears it.
  * Resource identity keeps native replacement index buffers unmodified. */
 void AgxWin32AsahiSetIndirectIndexBuffer(struct pipe_context *, struct pipe_resource *, unsigned);
+/* B-E: the owner scopes the per-draw HOIST verdict to draw_vbo, then clears it. */
+void AgxWin32AsahiSetExpandBefore(struct pipe_context *, int);
 /* {path, encode us, fallback reason, PF1 fold outcome}; the outcome is
  * read once (the next counted draw sets it again). */
 void AgxWin32AsahiIndirectMetrics(struct pipe_context *, unsigned out[4]);
