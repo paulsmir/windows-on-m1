@@ -110372,3 +110372,12 @@ BENCH ADDENDUM (EXP3254):
 - Guest: the EXP3253-par guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3254.sh sha256 530977e2041e0b7b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 7db5b8c4a.
+
+EXP3254 HARDWARE ACTUAL 2026-12-23T23:10:13Z: INCONCLUSIVE, stopped by a kit defect after the suites. No GravityMark run. No GPU reset happened. 3104 is staged again.
+- Chain: KIT_LAUNCH_ACTUAL 23:02:27Z, KIT_STOP 23:08:24Z, CHAIN3254_END rc=9 23:09:39Z. Kit 35167d15, package 5d9933cc (30.0.3106.0). Evidence .local/experiments/EXP3254-ov/evidence.
+- The stop text says a reset or fault after suites. The log line is OV_CLEAN suites resets=0->-1: the value -1 means unreadable. ov_clean read the reset count of a receipt file (kmd-decode-clean-suites.txt) that it never fetched.
+- The receipts read one second later (tag stop) say GPU_RESET none. Event 4101 stayed 0, bugcheck lines 0, crash dumps 2 as at the boot.
+- Suite with Wom1Ov5TaWaiver = 1: 126 / 0 on arm64, x64 and x86. BRUN_GATE OK.
+- Waiver receipt after the suites: Considered 3633, Waived 0, Placed 0, refused by class 3628 and not flagged 5, Deferred 0. No measure-d3d12-ta-proof row in the three suite logs. So the suites did not exercise a waived start.
+- The dry cases of the kit replaced the reset reader by a stub, so they could not show this.
+- NEXT: the same package and rules as EXP3255, kit repaired: ov_clean fetches the receipt first, retries once, and names an unreadable count as such. The dry cases now run the real ov_clean and the real resets().
