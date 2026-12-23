@@ -613,6 +613,8 @@ uint32_t agx_win32_cs_tag(int *tagged);
 static bool
 agx_win32_split_mem_chains(void)
 {
+   if (agx_win32_mix() == 2)
+      return true;
    static int enabled = -1;
    static unsigned count;
    static uint32_t tags[16];
@@ -813,6 +815,8 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
 #define AGX_WIN32_RA_GROUPS        0x800u
 /* C-ORDER: issue independent loads before waits (agx_pressure_schedule.c) */
 #define AGX_WIN32_SCHED_ORDER      0x1000u
+/* MIX (agx_compile.c, APPLE_AGX_SHARED_MIX): the state of the running compile */
+unsigned agx_win32_mix(void);
 /* C-ROW: issue an independent load group back to back (agx_pressure_schedule.c) */
 #define AGX_WIN32_SCHED_ROW        0x2000u
 /* C-ROW skip: count the blocks the row pass would rewrite, change nothing */
@@ -1199,7 +1203,7 @@ static bool
 agx_win32_sched_order_selected(void)
 {
    static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ORDER", "APPLE_AGX_SCHED_ORDER_TAGS", -1};
-   return agx_win32_tagged_switch_selected(&sw);
+   return agx_win32_mix() == 2 || agx_win32_tagged_switch_selected(&sw);
 }
 
 /* C-ROW, promoted (EXP3084 KIT-CROW KEEP): on for every compute function, kept by
@@ -1978,7 +1982,7 @@ agx_win32_shared_store_vectorize(void)
       const char *env = getenv("APPLE_AGX_SHARED_STORE_VECTORIZE");
       enabled = env && env[0] == '1' && !env[1];
    }
-   return enabled != 0;
+   return enabled != 0 || agx_win32_mix() >= 1;
 }
 
 static bool
@@ -2049,7 +2053,7 @@ agx_win32_shared_forward_enabled(void)
       const char *env = getenv("APPLE_AGX_SHARED_FORWARD");
       enabled = env && env[0] == '1' && !env[1];
    }
-   return enabled != 0;
+   return enabled != 0 || agx_win32_mix() == 2;
 }
 
 #define AGX_WIN32_SF_MAX_SEGMENTS 250
@@ -2702,10 +2706,95 @@ static void agx_win32_compile_spec(nir_shader *nir, struct agx_shader_key *key, 
  * the thread count and does not add a raw wait (level 1), or always (level 2,
  * measurement only). */
 static thread_local int agx_win32_l1_depth;
+static void agx_win32_compile_l1(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
+
+/* MIX (EXP3222), APPLE_AGX_SHARED_MIX: 1 = vectorized workgroup stores; 2 = the
+ * same with store forwarding, C-ORDER and split memory chains, which gain
+ * together (each of the last two alone loses on 7aa43c6c). Anything else = off.
+ * Only for compute shaders with two or more workgroup stores. The guard compiles
+ * the whole shader, because the vectorizer runs before the functions are
+ * compiled: as is, then state 2 (if asked for), then 1; the first state that
+ * holds the thread count and adds no spill, fill or scratch is kept, else the
+ * unchanged result. */
+static thread_local unsigned agx_win32_mix_state;
+
+unsigned
+agx_win32_mix(void)
+{
+   return agx_win32_mix_state;
+}
+
+static unsigned
+agx_win32_mix_level(void)
+{
+   static int level = -1;
+   if (level < 0) {
+      const char *env = getenv("APPLE_AGX_SHARED_MIX");
+      level = env && (env[0] == '1' || env[0] == '2') && !env[1] ? env[0] - '0' : 0;
+   }
+   return (unsigned)level;
+}
+
+static bool
+agx_win32_mix_applies(nir_shader *nir)
+{
+   unsigned stores = 0;
+   if (nir->info.stage != MESA_SHADER_COMPUTE || !agx_win32_mix_level() || agx_win32_mix_state)
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            stores += instr->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_shared;
+      }
+   }
+   return stores >= 2;
+}
+
+static bool
+agx_win32_mix_keeps(const struct agx_shader_info *mixed, const struct agx_shader_info *plain)
+{
+   const struct agx2_stats *v = &mixed->stats, *p = &plain->stats;
+   return v->threads >= p->threads && v->spills <= p->spills && v->fills <= p->fills &&
+          v->scratch <= p->scratch && mixed->scratch_size <= plain->scratch_size &&
+          mixed->preamble_scratch_size <= plain->preamble_scratch_size;
+}
 
 void
 agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                        struct agx_shader_part *out)
+{
+   if (!agx_win32_mix_applies(nir)) {
+      agx_win32_compile_l1(nir, key, out);
+      return;
+   }
+   nir_shader *original = nir_shader_clone(NULL, nir);
+   agx_win32_compile_l1(nir, key, out);
+   /* the keep receipts belong to the compile that is kept */
+   uint32_t order[8], l1[9];
+   memcpy(order, agx_win32_order_receipt, sizeof(order));
+   memcpy(l1, agx_win32_l1_receipt, sizeof(l1));
+   for (unsigned state = agx_win32_mix_level(); state; --state) {
+      nir_shader *clone = nir_shader_clone(NULL, original);
+      struct agx_shader_part mixed;
+      agx_win32_mix_state = state;
+      agx_win32_compile_l1(clone, key, &mixed);
+      agx_win32_mix_state = 0;
+      ralloc_free(clone);
+      if (agx_win32_mix_keeps(&mixed.info, &out->info)) {
+         free(out->binary);
+         *out = mixed;
+         break;
+      }
+      free(mixed.binary);
+      memcpy(agx_win32_order_receipt, order, sizeof(order));
+      memcpy(agx_win32_l1_receipt, l1, sizeof(l1));
+   }
+   ralloc_free(original);
+}
+
+static void
+agx_win32_compile_l1(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
 {
    const int level = agx_win32_shared_load_cse_level();
    if (agx_win32_l1_depth || nir->info.stage != MESA_SHADER_COMPUTE || !level || !agx_win32_l1_tag_selected()) {
