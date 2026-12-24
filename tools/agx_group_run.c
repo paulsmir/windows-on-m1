@@ -26,7 +26,7 @@ enum { C_eq, C_lt, C_gt, C_gte, C_lte, C_ltn, C_gtn }; /* +8: negated; ltn, gtn:
 struct operand { char file; int half, n, sx, neg, abs; uint32_t imm; }; /* file r, u, i (immediate), - (none) */
 struct ins { int off, op, cc, width, count, lsl, target, n, free; struct operand o[6]; }; /* free: result not compared */
 struct rule { uint32_t buffer, stride, first, last; char kind; };
-struct kernel { struct ins i[MAXI]; struct rule rule[32]; int count, shared, rules; uint16_t u[512]; uint64_t hits[MAXI]; };
+struct kernel { struct ins i[MAXI]; struct rule rule[96]; int count, shared, rules; uint16_t u[512]; uint64_t hits[MAXI]; };
 struct cell { uint64_t key; uint32_t value; };
 struct write { uint32_t kind, buffer, word, value; };
 struct run {
@@ -449,7 +449,7 @@ read_table(const char *path)
    struct kernel *k = calloc(1, sizeof(*k));
    FILE *f = fopen(path, "r");
    char op[32], cc[32];
-   if (!f || fscanf(f, "shared %d rules %d", &k->shared, &k->rules) != 2 || k->shared > 65536 || k->rules > 32)
+   if (!f || fscanf(f, "shared %d rules %d", &k->shared, &k->rules) != 2 || k->shared > 65536 || k->rules > 96)
       exit(2);
    for (int i = 0; i < k->rules; ++i)
       if (fscanf(f, "%u %u %u %u %c", &k->rule[i].buffer, &k->rule[i].stride, &k->rule[i].first, &k->rule[i].last,
