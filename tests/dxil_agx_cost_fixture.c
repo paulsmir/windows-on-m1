@@ -76,12 +76,12 @@
 #include "genxml/agx_pack.h"
 
 #include "agx_early_break_selftest.h"
-#include "agx_shared_narrow_selftest.h"
 
 /* --production: dxil_agx_cost_gallium.c */
 void agx_cost_production_bindings(nir_shader *nir);
 nir_shader *agx_cost_production_round_trip(nir_shader *nir);
 unsigned agx_cost_production_sysvals(nir_shader *nir);
+#include "agx_shared_narrow_selftest.h"
 
 /* Gallium agx_state.c should_lower_robustness for a robust context, minus
  * UBO/SSBO accesses (agx_win32_should_lower_robustness_d3d); data: the
@@ -1901,12 +1901,12 @@ main(int argc, char **argv)
       return selftest_known_select();
    if (argc > 1 && !strcmp(argv[1], "--selftest-early-break"))
       return selftest_early_break();
-   if (argc > 1 && !strcmp(argv[1], "--selftest-shared-narrow"))
-      return selftest_shared_narrow(argc > 2);
    if (argc > 1 && !strcmp(argv[1], "--selftest-repeat-barrier"))
       return selftest_repeat_barrier();
    if (argc > 1 && !strcmp(argv[1], "--selftest-flush-once"))
       return selftest_flush_once();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-shared-narrow"))
+      return selftest_shared_narrow(argc > 2);
    if (argc > 1 && !strcmp(argv[1], "--selftest-index-masks"))
       return selftest_index_masks();
    if (argc > 1 && !strcmp(argv[1], "--selftest-max-layer"))

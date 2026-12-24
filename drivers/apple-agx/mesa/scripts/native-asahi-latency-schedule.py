@@ -5222,7 +5222,6 @@ def project_compile(text):
    /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
     * isub but before shifts are lowered.
 ''')
-    text = once(text, 'static void\nagx_optimize_nir(', SHARED_NARROW + 'static void\nagx_optimize_nir(')
     text = once(text, '''static agx_instr *
 agx_fminmax_to(''', ABS_MINMAX + '''static agx_instr *
 agx_fminmax_to(''')
@@ -5235,6 +5234,7 @@ agx_fminmax_to(''')
        agx_win32_signed_magnitude(whole, AGX_WIN32_MAGNITUDE_DEPTH))
       return agx_fmov_to(b, dst, agx_abs(agx_win32_emit_signed(b, whole)));
 ''')
+    text = once(text, 'static void\nagx_optimize_nir(', SHARED_NARROW + 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
     text = once(text, TRI_MERGE_ANCHOR, TRI_MERGE_MARK)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
