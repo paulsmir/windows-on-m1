@@ -188,3 +188,13 @@ int bcmbt_bar_posted_ok(uint64_t win_base, uint64_t win_len, uint64_t bar0, uint
         return BCMBT_E_DMA;
     return BCMBT_OK;
 }
+
+uint32_t bcmbt_par_attr(uint64_t par)
+{
+    return (par & 1u) ? BCMBT_ATTR_NONE : (uint32_t)(par >> 56);
+}
+
+int bcmbt_attr_posted_ok(uint32_t attr)
+{
+    return attr == 0x44u || attr == 0x04u;
+}

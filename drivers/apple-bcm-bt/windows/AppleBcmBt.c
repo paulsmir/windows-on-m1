@@ -731,12 +731,36 @@ out:
     return st;
 }
 
+/* The stage-1 type Windows gave a mapping, measured (the Wi-Fi driver's BcmStage1Attr). */
+static ULONG BtStage1Attr(_In_opt_ PVOID Va)
+{
+    KIRQL irql;
+    ULONG64 par;
+    if (!Va)
+        return BCMBT_ATTR_NONE;
+    KeRaiseIrql(HIGH_LEVEL, &irql);                                 /* PAR_EL1 is per CPU */
+    (void)__sys(ARM64_SYSINSTR(1, 0, 7, 8, 0), (__int64)(ULONG_PTR)Va);   /* AT S1E1R */
+    __isb(_ARM64_BARRIER_SY);
+    par = (ULONG64)_ReadStatusReg(ARM64_SYSREG(3, 0, 7, 4, 0));     /* PAR_EL1 */
+    KeLowerIrql(irql);
+    return bcmbt_par_attr(par);
+}
+
+/* Write-combining (Normal-NC): with a stage-2 Device-nGnRE window every write is posted without a
+ * trap; behind today's trap the type has no effect.  Falls back to the non-cached mapping. */
+static PVOID BtMapBar(_In_ BOOLEAN Wc, _In_ PHYSICAL_ADDRESS Start, _In_ SIZE_T Length)
+{
+    PVOID va = Wc ? MmMapIoSpaceEx(Start, Length, PAGE_READWRITE | PAGE_WRITECOMBINE) : NULL;
+    return va ? va : MmMapIoSpaceEx(Start, Length, PAGE_READWRITE | PAGE_NOCACHE);
+}
+
 /* ---------------------------------------------------------------- B1 / B2 */
 static NTSTATUS BtResources(_In_ PBT_DEV Ctx, _In_ WDFCMRESLIST Raw, _In_ WDFCMRESLIST Xlat)
 {
     ULONG i, n = WdfCmResourceListGetCount(Xlat), mem = 0;
     PHYSICAL_ADDRESS bar[2] = { { 0 }, { 0 } };
     SIZE_T len[2] = { 0, 0 };
+    ULONG wc = 1, a0, a2;
     UNREFERENCED_PARAMETER(Raw);
 
     for (i = 0; i < n; i++) {
@@ -776,12 +800,20 @@ static NTSTATUS BtResources(_In_ PBT_DEV Ctx, _In_ WDFCMRESLIST Raw, _In_ WDFCMR
     }
     if (Ctx->Stage < 2)
         return STATUS_SUCCESS;
-    Ctx->Bar0 = (PUCHAR)MmMapIoSpaceEx(bar[0], len[0], PAGE_READWRITE | PAGE_NOCACHE);
+    if (!BtParamUlong(Ctx->Device, L"BarMapWc", &wc))
+        wc = 1;                                                     /* 0 = the mapping of 0.0.20.0 */
+    Ctx->Bar0 = (PUCHAR)BtMapBar(wc != 0, bar[0], len[0]);
     if (Ctx->Bar0)
         Ctx->Bar0Len = len[0];
-    Ctx->Bar2 = (PUCHAR)MmMapIoSpaceEx(bar[1], len[1], PAGE_READWRITE | PAGE_NOCACHE);
+    Ctx->Bar2 = (PUCHAR)BtMapBar(wc != 0, bar[1], len[1]);
     if (Ctx->Bar2)
         Ctx->Bar2Len = len[1];
+    a0 = BtStage1Attr(Ctx->Bar0);
+    a2 = BtStage1Attr(Ctx->Bar2);
+    BtReceipt(Ctx->Device, L"BarMapWc", wc ? 1u : 0u);
+    BtReceipt(Ctx->Device, L"Bar0Stage1Attr", a0);
+    BtReceipt(Ctx->Device, L"Bar2Stage1Attr", a2);
+    BtReceipt(Ctx->Device, L"BarMapPostedOk", bcmbt_attr_posted_ok(a0) && bcmbt_attr_posted_ok(a2) ? 1u : 0u);
     return (Ctx->Bar0 && Ctx->Bar2) ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 

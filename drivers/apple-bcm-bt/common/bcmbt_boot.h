@@ -94,4 +94,12 @@ int bcmbt_bdaddr_decide(const bcmbt_chip *c, const uint8_t *ret, size_t ret_len,
 int bcmbt_bar_posted_ok(uint64_t win_base, uint64_t win_len, uint64_t bar0, uint64_t bar0_len,
                         uint64_t bar2, uint64_t bar2_len);
 
+/* Stage-1 memory type of a BAR mapping, from PAR_EL1 after AT S1E1R (MAIR format): 0x00 Device-nGnRnE,
+ * 0x04 Device-nGnRE, 0x44 Normal non-cacheable (write-combining).  The Apple PCIe window takes posted
+ * writes only; under a stage-2 Device-nGnRE window that needs 0x44 or 0x04 here (the Wi-Fi driver's
+ * bcm_attr_posted_ok, same rule). */
+#define BCMBT_ATTR_NONE 0xffffffffu
+uint32_t bcmbt_par_attr(uint64_t par);
+int bcmbt_attr_posted_ok(uint32_t attr);
+
 #endif

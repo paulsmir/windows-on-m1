@@ -774,6 +774,12 @@ static void test_setup_plan(void)
 static void test_posted_gate(void)
 {
     /* EXP2579: no window declared -> no BAR write at all */
+    /* the BARs' stage-1 type from PAR_EL1 (AT S1E1R): F = bit 0, attribute = bits 63:56 */
+    CHECK(bcmbt_par_attr(0x44000006c0cf0b80ull) == 0x44u);
+    CHECK(bcmbt_par_attr(0x00000006c0cf0b80ull) == 0x00u);
+    CHECK(bcmbt_par_attr(0x44000006c0cf0b81ull) == BCMBT_ATTR_NONE);   /* translation failed */
+    CHECK(bcmbt_attr_posted_ok(0x44u) && bcmbt_attr_posted_ok(0x04u));
+    CHECK(!bcmbt_attr_posted_ok(0x00u) && !bcmbt_attr_posted_ok(0xffu) && !bcmbt_attr_posted_ok(BCMBT_ATTR_NONE));
     CHECK(bcmbt_bar_posted_ok(0, 0, 0xc0c10000ull, 0x8000, 0xc0800000ull, 0x400000) == BCMBT_E_NOENT);
     CHECK(bcmbt_bar_posted_ok(0xc0000000ull, 0x1000000, 0xc0c10000ull, 0x8000, 0xc0800000ull, 0x400000) == BCMBT_OK);
     /* BAR2 straddles the window end */
