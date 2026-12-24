@@ -111680,3 +111680,13 @@ EXP3276 HARDWARE BEFORE 2026-12-24T22:27:48Z: new programs cannot create a GPU d
 - Stop line: a second GPU reset, a guest hang, or no guest after the restart. Recovery: ordered restart with the same pair; emergency fallback package 30.0.3113.0.
 - Commands: bash phase.sh before, ordered restart, bash phase.sh after. phase.sh f23c712c533a26e99d485ed6c2e134f1d25fd75fd3eca580322cddb18b0bb2d2, gtest.ps1 b2bad64e03ad63cd95884ee371cc2c7d0fc69c531361725b80a2999178044a77.
 - Evidence: .local/experiments/EXP3276-newdev/evidence.
+
+EXP3276 NOTE 2026-12-24T22:46:00Z: first half of the run, before the restart, and the prediction for the clean boot, written down before it.
+- The four new processes passed in the reset boot, 22:28:15Z to 22:28:26Z: OpenGL x86 with the Apple renderer, D3D12 x86, x64 and arm64. The hypothesis that no new process can create a device is rejected.
+- The owner started Counter-Strike again at 22:41:18Z. It ran on our OpenGL driver at 60 fps, and at 32 fps from about 22:41:41Z on, after an Explorer crash at 22:41:33Z. The refused start of 22:07:28Z did not repeat. Its cause is open.
+- reject-copy-slot, step 3, a download of 0x1000 bytes, is absent in the log of this boot until the reset at 22:03:09Z, and present in ApplicationFrameHost and in 9 Explorer processes after it. It stands before each of the 8 Explorer crashes that were compared (twinui.pcshell.dll, c0000005, offset 0x605d0).
+- In the same Counter-Strike run reject-wgl-dxgi-device 0x80070057 appeared and no swap chain was made. An earlier full-screen run had a working swap chain and 0 failed presents.
+- The owner started Portal 2 at 22:44:34Z and 22:45:22Z. Both times the D3D12 device was created without a refusal, the process stood idle and ended with exit code 0. What it showed is not known.
+- PREDICTION for the clean boot: 0 reject-copy-slot, 0 Explorer crashes, and the OpenGL swap chain works. Then the damage comes from the reset. Anything else means that 3119 or an older package carries the fault.
+- Change against the BEFORE, by the architect: the driver trace stays on for the next boot, machine wide, new file C:/ProgramData/EXP3276-Trace/umd.log, so that both boots compare. It is switched off at the end of EXP3276. No frame rate from these boots counts as a result.
+- phase.sh was corrected after the first half (receipts read by reg query). Now d4853487c51aa5dcd20082e3207bcd3d028ddd61bec6985073ab5dedddceafe6. reboot.sh 898c3cf17ea1d3563229b62d5a370f65aa1f891c5036784bdc6cc531e0ab9ce6.
