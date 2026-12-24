@@ -111402,3 +111402,11 @@ BENCH ADDENDUM (EXP3270):
 - Guest: the EXP3268-df guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3270.sh sha256 cf7c6fa39ff8efb8 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 015608e59.
+
+EXP3270 HARDWARE ACTUAL 2026-12-24T18:24:55Z: INCONCLUSIVE. The guest booted with 3117 but had no network, so the kit never started. No switch was measured, no suite and no picture run.
+- Kit launch 18:08:14Z, launcher 18:10:13Z, chain end 18:17:28Z with rc=1 on LAUNCH_WIFI_3270_FAIL ssh-never-up. Kit KIT-FACT-f2f47d0ff (728ddcbc), package AGX-S117-f2f47d0ff-signed (fbdbc6c2), m1n1 750619fa, Mu 170a91b4.
+- Alive at the chain end: the display (swaps went on in full.log) and the storage interrupts. No bugcheck line in full.log. Not reachable: the wired address (ARP incomplete) and Wi-Fi SSH. USB input, RDP and the CPU count were not checked.
+- Interrupts: v695 never appeared in this boot, in EXP3268 it did from the first minute on; v857 stayed low after the start. This is the picture of the earlier boots without the wired adapter (EXP3011, EXP3161).
+- Cause: taken as the missing wired adapter. Not proven, because the guest could not be read. That 3117 has no part in it is likely, not proven.
+- Recovery: guest left running, no hard stop. The operator was asked to pull the hub charger and put it back.
+- Next: when the network is back, the guest is read, 3117 is removed and 3113 staged, then the same sealed kit runs as EXP3271 on a fresh boot.
