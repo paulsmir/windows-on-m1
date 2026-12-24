@@ -111245,3 +111245,22 @@ EXP3266 HARDWARE ACTUAL 2026-12-24T13:32:25Z: PASS, KEEP. 30.0.3113.0 is the sta
 - Extra run after the KEEP, not judged: VALID, 62.57 fps_frames, 574 samples in 115 s. Local memory (WDDM segment 2): limit 311 MiB, peak 124, last 102. Pool: limit 4096 MiB, peak 2925, last 194.
 - Health: resets 0, tdr4101 0, bugcheck lines 0, clean end, extra run included. Portal 2 and Counter-Strike not checked.
 - Verdict: confirmed. 30.0.3113.0 with m1n1 750619fa is standing, 30.0.3111.0 is the fallback (STANDING.json d674e622, BASE-3113-bench). The change stays as a fix without harm, not as a gain. The package stays installed.
+
+EXP3267 HARDWARE BEFORE 2026-12-24T13:43:15Z:
+SEGMENT 2 LOAD TEST on the running standing guest (30.0.3113.0 + m1n1 750619fa + Mu 170a91b4, boot of EXP3266, reserve 384 MiB). No reboot, no install, no change of the driver (architect order 2026-12-24).
+SINGLE VARIABLE: the load. Nothing is built or changed; the boot, the package and the reserve stay.
+HYPOTHESIS: two programs at full screen size plus the D3D11 and D3D9 windows need at most 210 MiB of segment 2 (limit 311 MiB).
+WHY THIS HYPOTHESIS:
+1. EXP3266: 124 MiB peak with GravityMark at 1280x720 and 102 MiB idle.
+2. EXP1252 to EXP1255: 160 to 172 MiB with Counter-Strike.
+3. Calculated: one 2560x1600 surface with 4 bytes per pixel is 15.6 MiB; two programs with three each need about 94 MiB on top of idle. Whether these surfaces are placed in segment 2 has not been checked.
+WINDOWS CONTRACT: VidMm places an allocation only in the segments of its supported set; primaries and page tables of this driver need segment 2.
+AGX/ASAHI CONTRACT: no change.
+TRANSLATION: the reserve size decides the segment 2 limit (reserve minus 72 MiB), so the peak decides how small the reserve may be.
+WHAT IS STILL UNKNOWN: the peak of segment 2 under this load.
+STEPS, agx_segstats every 200 ms over each: a idle 15 s; b ModelViewerC at 2560x1600 alone 45 s; c ModelViewerC and GravityMark both at 2560x1600 in borderless windows 75 s; d the same plus the D3D11 smoke and the D3D9 probe 45 s; e idle again 15 s, at least 20 s after closing.
+RULE, fixed before the numbers (architect), P = highest segment 2 peak of a to e: up to 180 MiB = build a 288 MiB reserve; 181 to 210 = build 320 MiB; above 210 = the size stays 384 MiB.
+STOP at once: GPU reset, 4101, DWM fault or another application error, LowMemory, a bugcheck line, or ModelViewer or GravityMark ending by itself. A stopped run gives no P. No scores are judged. Edge updater hold as in EXP3266.
+RECOVERY: nothing to roll back; after a hang the standing pair is started again.
+SCRIPTS: segload.ps1 sha256 64325fe71290545d6489d462decc376c8c05ce7dc65c138d3cb624b7d6601064; segload.sh sha256 ec5e2dde3dc76789f1c080adc23f1eba7d4e8b4f8d0051ce9d90b4d7fe4d19b4. A trial with the idle steps only (13:41Z) read 102 MiB twice.
+EVIDENCE: .local/experiments/EXP3267-segload/evidence.
