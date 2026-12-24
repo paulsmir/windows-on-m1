@@ -111232,3 +111232,16 @@ BENCH ADDENDUM (EXP3266):
 - Guest: the EXP3265-sk guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3266.sh sha256 2fb6548bcbd45a41 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1c25269e5.
+
+EXP3266 HARDWARE ACTUAL 2026-12-24T13:32:25Z: PASS, KEEP. 30.0.3113.0 is the standing package, two FULL runs 10099 and 10085, mean 10092.0.
+- Chain 12:33:52Z to 13:31:38Z, rc=0. Kit KIT-STD3113-6e3741e7d (5934b0f4), package AGX-S113-6e3741e7d-signed (3c1b440d), m1n1 750619fa, Mu 170a91b4. Kit start 12:39:08Z, package bound 12:42:54Z.
+- Settle passed after 15.8 min of waiting. No trim before p1: 3912 MB available, threshold 3900.
+- Suites: arm64, x64 and x86 126 PASS / 0 FAIL each. SRV steps, D3D9, D3D11 and the model viewer check passed; both model viewer pictures looked right by eye.
+- FULL: f1 10099, f2 10085. Mean against 10077.5 (EXP3263, 3111): +0.14 %, inside the noise. Limits: keep from 9976.7, fail below 9876.0. No frame above 0.2 s after the first ten in f1 and f2.
+- Short runs: p1 62.604, p2 62.551, p3 62.568 fps_frames. Perf gate on fps_frames PASS, worst +0.17 % against 62.445.
+- Launch: p1 span 8747.1 ms (limit 10572.0). Compile work 2932.1 ms over p1 and p2, above 2838.0, so p3 followed; final 2665.0 ms PASS.
+- Stock keep: value absent, driver receipt shows the switch 1 after the arm64 suite and after f2. HighMemory cleared during p1, p2, f1 and f2; no slab was returned for that reason. Unused slabs 3 in p1, 0 in p2, f1 and f2; failed slabs 0.
+- The printed line STOCK_POINT was INVALID no_frames for f1 and f2, because FULL runs write no UMD log. The stock numbers of f1 and f2 above were read from the receipts after the chain end.
+- Extra run after the KEEP, not judged: VALID, 62.57 fps_frames, 574 samples in 115 s. Local memory (WDDM segment 2): limit 311 MiB, peak 124, last 102. Pool: limit 4096 MiB, peak 2925, last 194.
+- Health: resets 0, tdr4101 0, bugcheck lines 0, clean end, extra run included. Portal 2 and Counter-Strike not checked.
+- Verdict: confirmed. 30.0.3113.0 with m1n1 750619fa is standing, 30.0.3111.0 is the fallback (STANDING.json d674e622, BASE-3113-bench). The change stays as a fix without harm, not as a gain. The package stays installed.
