@@ -12,22 +12,80 @@ unsigned long long AppleAgxGpuvaG3LookupStatsVisits(void) { return lookup_visits
 #define LOOKUP_VISIT() ((void)0)
 #endif
 
+static APPLE_AGX_GPUVA_G3_NODE *slab_node(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
+  APPLE_AGX_GPUVA_G3_REGISTRY *r = graph->Registry;
+  APPLE_AGX_GPUVA_G3_SLAB *slab = graph->Slabs;
+  APPLE_AGX_GPUVA_G3_NODE *item = graph->FreeNodes;
+  if (item) {
+    graph->FreeNodes = item->Next;
+  } else {
+    if (!slab || slab->Used == APPLE_AGX_GPUVA_G3_SLAB_NODES) {
+      slab = graph->Allocate(graph->MemoryContext,
+                             APPLE_AGX_GPUVA_G3_SLAB_BYTES);
+      if (!slab) {
+        if (r) ++r->SlabRefused;
+        return 0;
+      }
+      slab->Next = graph->Slabs;
+      slab->Used = 0ULL;
+      graph->Slabs = slab;
+      if (r && ++r->SlabChunks > r->SlabChunkPeak)
+        r->SlabChunkPeak = r->SlabChunks;
+    }
+    item = &slab->Nodes[slab->Used++];
+  }
+  if (r) ++r->SlabNodes;
+  return item;
+}
+
+/* A zeroed node, or NULL without memory. */
+static APPLE_AGX_GPUVA_G3_NODE *new_node(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
+  APPLE_AGX_GPUVA_G3_NODE *item = graph->NodeSlab ? slab_node(graph) : 0;
+  const unsigned int from_slab = item ? 1u : 0u;
+  if (!item) item = graph->Allocate(graph->MemoryContext, sizeof(*item));
+  if (!item) return 0;
+  memset(item, 0, sizeof(*item));
+  item->FromSlab = from_slab;
+  return item;
+}
+
+static void put_node(APPLE_AGX_GPUVA_G3_GRAPH *graph,
+    APPLE_AGX_GPUVA_G3_NODE *item) {
+  if (item->FromSlab) {
+    item->Next = graph->FreeNodes;
+    graph->FreeNodes = item;
+  } else {
+    graph->Free(graph->MemoryContext, item);
+  }
+}
+
+/* No node of the graph is left. */
+static void free_slabs(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
+  APPLE_AGX_GPUVA_G3_SLAB *slab;
+  graph->FreeNodes = 0;
+  while ((slab = graph->Slabs) != 0) {
+    graph->Slabs = slab->Next;
+    if (graph->Registry) --graph->Registry->SlabChunks;
+    graph->Free(graph->MemoryContext, slab);
+  }
+}
+
 static APPLE_AGX_GPUVA_G3_NODE *node(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
-  APPLE_AGX_GPUVA_G3_NODE *item = graph->Allocate(
-      graph->MemoryContext, sizeof(*item));
+  APPLE_AGX_GPUVA_G3_NODE *item = new_node(graph);
   if (!item && graph->SpareNode) {
+    const unsigned int from_slab = graph->SpareNode->FromSlab;
     item = graph->SpareNode;
     graph->SpareNode = 0;
+    memset(item, 0, sizeof(*item));
+    item->FromSlab = from_slab;
   }
-  if (item) memset(item, 0, sizeof(*item));
   return item;
 }
 
 bool AppleAgxGpuvaG3GraphReserveNode(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
   if (!graph) return false;
   if (!graph->SpareNode)
-    graph->SpareNode = graph->Allocate(graph->MemoryContext,
-                                       sizeof(*graph->SpareNode));
+    graph->SpareNode = new_node(graph);
   return graph->SpareNode != 0;
 }
 
@@ -438,7 +496,7 @@ static void remove_node(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (item->Next) item->Next->Prev = item->Prev;
   if (graph->TableHint == item) graph->TableHint = 0;
   if (item->Slots) graph->Free(graph->MemoryContext, item->Slots);
-  graph->Free(graph->MemoryContext, item);
+  put_node(graph, item);
 }
 
 static APPLE_AGX_GPUVA_G3_FRAME *find_frame(APPLE_AGX_GPUVA_G3_GRAPH *g,
@@ -577,7 +635,8 @@ bool AppleAgxGpuvaG3GraphCreate(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   root = node(graph);
   if (!root) return false;
   if (!allocate_slots(graph, root)) {
-    graph->Free(graph->MemoryContext, root);
+    put_node(graph, root);
+    free_slabs(graph);
     return false;
   }
   request.Command = AGX_GPUVA_V5_CREATE;
@@ -585,7 +644,8 @@ bool AppleAgxGpuvaG3GraphCreate(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   request.Flags = paging ? 1u : 0u;
   if (!call(graph, &request)) {
     graph->Free(graph->MemoryContext, root->Slots);
-    graph->Free(graph->MemoryContext, root);
+    put_node(graph, root);
+    free_slabs(graph);
     return false;
   }
   root->Ipa = root_ipa;
@@ -667,12 +727,12 @@ bool AppleAgxGpuvaG3GraphRegisterTable(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   item = node(graph);
   if (!item) return false;
   if (!allocate_slots(graph, item)) {
-    graph->Free(graph->MemoryContext, item);
+    put_node(graph, item);
     return false;
   }
   if (existing && !retire_table(graph, existing)) {
     graph->Free(graph->MemoryContext, item->Slots);
-    graph->Free(graph->MemoryContext, item);
+    put_node(graph, item);
     return false;
   }
   request.Command = AGX_GPUVA_V5_REGISTER_TABLE;
@@ -683,7 +743,7 @@ bool AppleAgxGpuvaG3GraphRegisterTable(APPLE_AGX_GPUVA_G3_GRAPH *graph,
      * forbid retry from treating the old shadow as a fresh table. */
     if (existing) graph->Uncertain = 1u;
     graph->Free(graph->MemoryContext, item->Slots);
-    graph->Free(graph->MemoryContext, item);
+    put_node(graph, item);
     return false;
   }
   item->Ipa = ipa;
@@ -738,7 +798,7 @@ bool AppleAgxGpuvaG3GraphUpdateParent(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   request.Index = index;
   request.AuxIpa = child_ipa;
   if (!call(graph, &request)) {
-    if (new_edge) graph->Free(graph->MemoryContext, new_edge);
+    if (new_edge) put_node(graph, new_edge);
     return false;
   }
   if (child_ipa && edge) {
@@ -842,10 +902,7 @@ static void link_leaf(APPLE_AGX_GPUVA_G3_GRAPH *graph,
 
 /* The spare node stays reserved: without memory the single calls take over. */
 static APPLE_AGX_GPUVA_G3_NODE *run_node(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
-  APPLE_AGX_GPUVA_G3_NODE *item = graph->Allocate(
-      graph->MemoryContext, sizeof(*item));
-  if (item) memset(item, 0, sizeof(*item));
-  return item;
+  return new_node(graph);
 }
 
 /* Take back a planned grant that the broker does not hold, newest first. */
@@ -853,7 +910,7 @@ static void drop_planned(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     APPLE_AGX_GPUVA_G3_NODE *backing) {
   if (counts_generation(graph, backing)) --graph->NextGeneration;
   unhash_backing(graph, backing);
-  graph->Free(graph->MemoryContext, backing);
+  put_node(graph, backing);
 }
 
 unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *graph,
@@ -882,14 +939,14 @@ unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *graph,
         slot(table, index + n) || !(leaf = run_node(graph))) break;
     backing = find_backing(graph, ipa);
     if (backing && backing->Kind != kind) {
-      graph->Free(graph->MemoryContext, leaf);
+      put_node(graph, leaf);
       break;
     }
     if (!backing) {
       backing = run_node(graph);
       if (!backing || !plan_grant(graph, backing, ipa, kind, &grant)) {
-        if (backing) graph->Free(graph->MemoryContext, backing);
-        graph->Free(graph->MemoryContext, leaf);
+        if (backing) put_node(graph, backing);
+        put_node(graph, leaf);
         break;
       }
       hash_backing(graph, backing);
@@ -934,7 +991,7 @@ unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     planned = leaf->HashNext;
     if (i > done && !(graph->Uncertain && request.Command)) {
       if (leaf->References) drop_planned(graph, leaf->ChildTable);
-      graph->Free(graph->MemoryContext, leaf);
+      put_node(graph, leaf);
     } else {
       leaf->HashNext = ordered;
       ordered = leaf;
@@ -952,7 +1009,7 @@ unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     leaf->ChildTable = 0;
     leaf->References = 0u;
     if (graph->Uncertain) {
-      graph->Free(graph->MemoryContext, leaf);
+      put_node(graph, leaf);
       continue;
     }
     link_leaf(graph, table, index + i, leaf, backing, writable, 0u);
@@ -1000,19 +1057,19 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     }
     backing = find_backing(graph, guest_ipa);
     if (backing && backing->Kind != kind) {
-      if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
+      if (new_leaf) put_node(graph, new_leaf);
       return false;
     }
     if (!backing) {
       AGX_GPUVA_V5_REQUEST grant = {0};
       backing = node(graph);
       if (!backing) {
-        if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
+        if (new_leaf) put_node(graph, new_leaf);
         return false;
       }
       if (!plan_grant(graph, backing, guest_ipa, kind, &grant)) {
-        graph->Free(graph->MemoryContext, backing);
-        if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
+        put_node(graph, backing);
+        if (new_leaf) put_node(graph, new_leaf);
         return false;
       }
       if (!call(graph, &grant)) {
@@ -1023,8 +1080,8 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
             !graph->Uncertain &&
             (graph->LastStatus == 4u || graph->LastStatus == 7u))
           *unavailable = true;
-        graph->Free(graph->MemoryContext, backing);
-        if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
+        put_node(graph, backing);
+        if (new_leaf) put_node(graph, new_leaf);
         return false;
       }
       new_backing = true;
@@ -1058,7 +1115,7 @@ bool AppleAgxGpuvaG3GraphTryLeafBackingEx(APPLE_AGX_GPUVA_G3_GRAPH *graph,
       else release_grant(graph, backing);
     }
     graph->LastStatus = rejected_status;
-    if (new_leaf) graph->Free(graph->MemoryContext, new_leaf);
+    if (new_leaf) put_node(graph, new_leaf);
     return false;
   }
   if (guest_ipa) {
@@ -1515,8 +1572,9 @@ bool AppleAgxGpuvaG3GraphDestroy(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
   request.Command = AGX_GPUVA_V5_DESTROY;
   if (!call(graph, &request)) return false;
   while (graph->Tables) remove_node(graph, &graph->Tables, graph->Tables);
-  if (graph->SpareNode) graph->Free(graph->MemoryContext, graph->SpareNode);
+  if (graph->SpareNode) put_node(graph, graph->SpareNode);
   graph->SpareNode = 0;
+  free_slabs(graph);
   /* No backing is left; the index goes back with the process. */
   if (graph->BackingIndex) move_backings(graph, 0, 0u);
   graph->Created = 0u;

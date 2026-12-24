@@ -82,6 +82,9 @@ class BrokerRunReplay(unittest.TestCase):
     def test_native_staging_update_never_uses_a_run(self):
         self.replay('-DAPPLE_AGX_NATIVE_STAGING')
 
+    def test_nodes_from_slabs_change_nothing(self):
+        self.replay('-DNODE_SLAB')
+
 
 class BrokerRunSwitch(unittest.TestCase):
     def test_only_dword_zero_switches_runs_off(self):

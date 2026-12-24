@@ -330,7 +330,7 @@ class NativeReadyRuns(unittest.TestCase):
         source = guard.KMD.read_text(encoding='latin1')
         defaults = dict(re.findall(r'^#define (ADMISSION_\w+_DEFAULT) (TRUE|FALSE)$', source, re.M))
         declared = 'BOOLEAN Default)' in body(source, 'AdmissionPagingSwitchOn')
-        self.assertEqual(len(defaults), 4 if declared else 0)
+        self.assertEqual(len(defaults), 5 if declared else 0)
         macros = ''.join(f'#define {n} {v}\n' for n, v in defaults.items())
         macros += f"#define DEFAULT {defaults['ADMISSION_NATIVE_READY_RUNS_DEFAULT'] if declared else 'FALSE'}\n"
         code = '\n'.join(body(source, n) for n in (

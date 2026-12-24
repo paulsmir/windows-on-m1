@@ -285,6 +285,9 @@ static void open_process(struct world *w, unsigned n, uint64_t root, uint64_t l1
                                   release_node, 0));
   g->SharedBackingGeneration = LOCAL_BASE; /* as AdmissionDdiCreateProcess */
   g->Registry = &w->registry;
+#ifdef NODE_SLAB /* Wom1PagingNodeSlab: the same calls and the same end state */
+  g->NodeSlab = 1u;
+#endif
   assert(AppleAgxGpuvaG3GraphCreate(g, root, false));
   g->SlotTable = &w->slots;
   assert(AppleAgxGpuvaG3GraphRegisterTable(g, l1, 1u));

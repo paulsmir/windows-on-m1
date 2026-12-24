@@ -43,6 +43,9 @@ typedef struct _APPLE_AGX_GPUVA_G3_REGISTRY {
    * of grown indices held now, and the most entries in one index. */
   unsigned long long IndexGrows, IndexFailures, IndexMoved, IndexTicks;
   unsigned long long IndexBytes, FramePeak, BackingPeak;
+  /* Receipt only, all graphs together: slab chunks now and at most, chunks
+   * refused for want of memory, nodes taken from slabs. */
+  unsigned long long SlabChunks, SlabChunkPeak, SlabRefused, SlabNodes;
 } APPLE_AGX_GPUVA_G3_REGISTRY;
 /* EXP1125: unreferenced shared local-reserve grants kept registered per
  * process (a broker bitmap bit each) so the next mapping of the same pages
@@ -66,10 +69,27 @@ typedef struct _APPLE_AGX_GPUVA_G3_NODE {
   /* GC (opt-in): the leaf was published GPU-private cached (UPDATE_LEAF
    * Flags bit AGX_GPUVA_V5_LEAF_PRIVATE_CACHED). */
   unsigned int PrivateCached;
+  unsigned int FromSlab; /* set for its whole life: where it goes back to */
   APPLE_AGX_GPUVA_G3_FRAME *Frame;
   APPLE_AGX_GPUVA_G3_BACKING_KIND Kind;
   struct _APPLE_AGX_GPUVA_G3_NODE *Prev, *HashNext;
 } APPLE_AGX_GPUVA_G3_NODE;
+
+/* Graph.NodeSlab (off by default). Every new 16-KiB page takes a leaf and a
+ * backing node, each an allocator call. With the switch on, a graph cuts its
+ * nodes from chunks of its own and keeps freed ones for its next page. The
+ * chunks go back when GraphDestroy has removed the last node, so nothing
+ * outlives the process; frames, which processes share, stay allocator calls.
+ * Without memory for a chunk the node comes from the allocator as before. */
+#define APPLE_AGX_GPUVA_G3_SLAB_BYTES 0x10000u
+typedef struct _APPLE_AGX_GPUVA_G3_SLAB {
+  struct _APPLE_AGX_GPUVA_G3_SLAB *Next;
+  unsigned long long Used; /* nodes ever cut from it */
+  APPLE_AGX_GPUVA_G3_NODE Nodes[1];
+} APPLE_AGX_GPUVA_G3_SLAB;
+#define APPLE_AGX_GPUVA_G3_SLAB_NODES \
+  ((APPLE_AGX_GPUVA_G3_SLAB_BYTES - 2u * sizeof(unsigned long long)) / \
+   sizeof(APPLE_AGX_GPUVA_G3_NODE))
 
 /* rc81 (EXP2011): a successful proof of a large range (at least
  * APPLE_AGX_GPUVA_G3_PROOF_MIN_PAGES pages, e.g. the grown TVB heap), keyed by
@@ -176,6 +196,10 @@ typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
    * leased last (Asahi's bind token; 0 none). */
   APPLE_AGX_GPUVA_G3_SLOTS *SlotTable;
   unsigned int PreferredSlot;
+  /* Set between GraphInit and GraphCreate, never changed afterwards. */
+  unsigned int NodeSlab;
+  APPLE_AGX_GPUVA_G3_SLAB *Slabs; /* newest first; only that one has room */
+  APPLE_AGX_GPUVA_G3_NODE *FreeNodes;
 } APPLE_AGX_GPUVA_G3_GRAPH;
 
 #ifdef APPLE_AGX_G3_LOOKUP_STATS
