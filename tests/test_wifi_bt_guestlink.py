@@ -243,5 +243,15 @@ class GuestLink(unittest.TestCase):
                 self.assertNotIn("/Users/", p.read_text(), p.name)
 
 
+class Checkout(unittest.TestCase):
+    def test_executable_in_git(self):
+        # core.fileMode is off here: a lost x bit is invisible until a fresh checkout breaks the kits
+        root = Path(__file__).resolve().parents[1]
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-s", "tools/wifi_bt/guestlink"],
+                             capture_output=True, text=True, check=True).stdout.split("\n")
+        modes = {l.split("\t")[1].rsplit("/", 1)[1]: l.split()[0] for l in out if l}
+        self.assertEqual(modes, {"airscp": "120000", "airssh": "120000", "guestlink.py": "100755"})
+
+
 if __name__ == "__main__":
     unittest.main()
