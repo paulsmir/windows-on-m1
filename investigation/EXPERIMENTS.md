@@ -111620,3 +111620,20 @@ EXP3273 HARDWARE BEFORE 2026-12-24T21:56:01Z: display off for 60 s and on again,
 - Stop line: exit 2 or 3, a bugcheck, event 4101. Recovery: no picture and no SSH after 3 min = guest reset, then the standing pair.
 - Not visible to this run: whether the panel light goes out. The sheet expects it to stay lit with this driver.
 - Evidence: .local/experiments/EXP3273-display-cycle.
+
+EXP3273 HARDWARE ACTUAL 2026-12-24T22:07:06Z: FAIL at "display on". Display off worked, coming back caused one GPU reset (LiveKernelEvent 117). The driver recovered and the guest lives.
+- 21:56:26.169Z display off. 21:56:26.171Z Kernel-Power 506: Windows entered Modern Standby at once, although display-cycle.ps1 held ES_SYSTEM_REQUIRED.
+- Windows suspended the script, so it could not wake the display. SSH over the wire worked during the whole sleep; dwm.exe was the same process.
+- Two wake attempts without a hand failed: a display request from SSH at 21:59:44Z, a bare connection to port 3389 at 22:01:15Z.
+- 22:03:07.286Z event 507, woken by hand (the architect had asked Pavel for a key press). Display state 1 at 22:03:07.293Z. The lock screen was up; whether a password was needed is not recorded.
+- 22:03:09.262Z adapter reset through DxgkDdiResetFromTimeout, 1.98 s after the wake. Receipt Wom1GpuReset: resets 1, succeeded 1, status 0, no active packet, completed fence equal to last submitted fence (0x7554a), firmware not halted, firmware recoveries 0.
+- So the GPU had no unfinished render work when Windows declared the timeout. HYPOTHESIS, not tested: a display-side wait, such as a flip or vsync that did not complete after the wake.
+- dwm.exe is a new process since 22:03:15.915Z (1304 before, 7924 after). No event 4101 in the System log, no bugcheck. Windows Error Reporting names WATCHDOG-20261224-2303.dmp, but no such file was found at 22:05Z.
+- No reset receipt existed while the guest slept, so the reset belongs to the wake and not to the display going off.
+- display-cycle.ps1 ended with exit 2 (went_off=False). That value is wrong because the script was frozen; its own log shows display=0. Exit 2 is a stop line of the sheet. The picture taken after the wake is black (pixel 0,0,0), taken behind the lock screen, so it says nothing about the panel.
+- Network: wire and Wi-Fi up right after the wake. Later the wire was unplugged on purpose for a Wi-Fi speed test.
+- m1n1: no SError, panic or emergency line in the saved tail of the host log.
+- Not known from this run: whether the panel light went out, and what the panel showed in the first seconds after the key press.
+- Verdict: hypothesis rejected for display on; confirmed for display off. No unattended step may turn the display off until a wake without a person is proven.
+- Recovery: none needed, no restart. GPU 30.0.3119.0 stays loaded. The reset count of this boot is 1 from now on.
+- Evidence: .local/experiments/EXP3273-display-cycle (receipts asleep and awake, dwm.txt, look-awake.txt, m1n1 log tails).
