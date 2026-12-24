@@ -53,6 +53,7 @@ HARNESS = r'''
 #pragma clang diagnostic ignored "-Wgnu-anonymous-struct"
 #include "libagx_dgc.h"
 #pragma clang diagnostic pop
+enum {LIBAGX_COPY_UINT4 = 19, LIBAGX_COPY_UCHAR = 20};
 struct agx_device {enum agx_chip chip;};
 struct agx_screen_stub {struct agx_device dev;};
 struct agx_context {
@@ -113,8 +114,49 @@ static void launch(unsigned cls, bool indirect)
    ref = agx_cdm_barrier(ref, AGX_CHIP_G13G);
    ++launches;
 }
+static void driver(unsigned precomp, unsigned blit)
+{
+   next_precomp = precomp; next_blit = blit;
+   launch(0, false);
+   next_precomp = next_blit = 0;
+}
+/* driver buffer copies among application dispatches and other driver launches */
+static int copies(void)
+{
+   const unsigned app = AGX_WIN32_CDM_APP;
+   const unsigned memory = app | AGX_WIN32_CDM_NO_TEXTURE_READS | AGX_WIN32_CDM_NO_IMAGE_WRITES;
+   launch(memory, false);                              /* 0 */
+   driver(LIBAGX_COPY_UINT4 + 1, 0);                   /* 1 */
+   driver(LIBAGX_COPY_UCHAR + 1, 0);                   /* 2 */
+   launch(memory, false);                              /* 3 */
+   driver(LIBAGX_COPY_UINT4 + 1, 0);                   /* 4 */
+   launch(app | AGX_WIN32_CDM_NO_IMAGE_WRITES, false); /* 5: reads textures */
+   launch(app | AGX_WIN32_CDM_NO_IMAGE_WRITES, false); /* 6: reads textures */
+   driver(LIBAGX_COPY_UINT4 + 1, 0);                   /* 7 */
+   driver(8, 0);                                       /* 8: another program */
+   driver(LIBAGX_COPY_UINT4 + 1, 0);                   /* 9 */
+   driver(0, 1);                                       /* 10: a compute blit */
+   driver(LIBAGX_COPY_UINT4 + 1, 0);                   /* 11 */
+   launch(memory, true);                               /* 12: indirect grid */
+   launch(app | AGX_WIN32_CDM_NO_TEXTURE_READS, false); /* 13: writes images */
+   driver(LIBAGX_COPY_UINT4 + 1, 0);                   /* 14 */
+   agx_win32_cdm_batch_finish(&batch);
+   size_t bytes = (uint8_t *)batch.cdm.current - (uint8_t *)stream;
+   printf("identical %d\n", bytes == (size_t)((uint8_t *)ref - (uint8_t *)reference) &&
+                            !memcmp(stream, reference, bytes));
+   printf("mode %u word %u lean %u full %u\nbarriers", ctx.windows_cdm_barriers[2],
+          ctx.windows_cdm_barriers[3], ctx.windows_cdm_barriers[0], ctx.windows_cdm_barriers[1]);
+   for (uint32_t *w = stream; (uint8_t *)w < batch.cdm.current; ++w)
+      if ((*w >> 29) == AGX_CDM_BLOCK_TYPE_BARRIER)
+         printf(" %08x", *w);
+   printf("\npattern %s\njobs %u %u\nkinds 0\n", pattern, batch.windows_cdm_stream_unexplained,
+          ctx.windows_cdm_total);
+   return 0;
+}
 int main(void)
 {
+   if (getenv("HARNESS_COPIES"))
+      return copies();
    const unsigned app = AGX_WIN32_CDM_APP;
    const unsigned memory = app | AGX_WIN32_CDM_NO_TEXTURE_READS | AGX_WIN32_CDM_NO_IMAGE_WRITES;
    launch(memory, false);                                /* A */
@@ -249,7 +291,7 @@ class LeanCdmBarrier(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def stream(self, value, bits=None, jobs=False, bits_img=None):
+    def stream(self, value, bits=None, jobs=False, bits_img=None, extra=None):
         """The harness's barrier words, receipt and identity for one setting."""
         if not hasattr(self, '_exe'):
             mesa = local_tree('reference', 'mesa')
@@ -279,6 +321,7 @@ class LeanCdmBarrier(unittest.TestCase):
             env['APPLE_AGX_D3D12_LEAN_CDM_BITS'] = bits
         if bits_img is not None:
             env['APPLE_AGX_D3D12_LEAN_CDM_BITS_IMG'] = bits_img
+        env.update(extra or {})
         r = subprocess.run([str(self._exe)], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lines = r.stdout.splitlines()
@@ -395,6 +438,45 @@ class LeanCdmBarrier(unittest.TestCase):
         identical, receipt, words = self.stream(None, bits_img='0x160')
         self.assertEqual([words[i] for i in buffer_pairs], [LEAN] * 3)
         self.assertEqual([words[i] for i in image_pairs], [0x60000160] * 2)
+
+    COPY = {'HARNESS_COPIES': '1', 'APPLE_AGX_D3D12_LEAN_CDM_COPY': '1'}
+    SPLIT = {'HARNESS_COPIES': '1', 'APPLE_AGX_D3D12_LEAN_CDM_SPLIT': '1'}
+
+    def test_copy_switch_reaches_only_buffer_copies(self):
+        """LEAN_CDM_COPY: a driver buffer copy is lean towards application
+        dispatches and copies, never towards another driver launch (8, 10) or
+        at the stream end (14); it stays a driver launch in the counters."""
+        F, L = FULL, LEAN
+        off = [F, F, F, F, F, L, F, F, F, F, F, F, L, F, F]
+        for value in (None, '0', '11', 'on', ''):
+            env = {'HARNESS_COPIES': '1'}
+            if value is not None:
+                env.update(APPLE_AGX_D3D12_LEAN_CDM_COPY=value, APPLE_AGX_D3D12_LEAN_CDM_SPLIT=value)
+            with self.subTest(value=value):
+                self.assertEqual(self.stream(None, extra=env), (False, (1, LEAN, 2, 13), off))
+                self.assertEqual(self.last_jobs, (9, 15))
+        self.assertEqual(self.stream(None, extra=self.COPY),
+                         (False, (0x101, LEAN, 10, 5), [L, L, L, L, L, L, L, F, F, F, F, L, L, L, F]))
+        self.assertEqual(self.last_jobs, (9, 15), 'copies are still driver launches')
+
+    def test_split_word_needs_both_sides_off_the_texture_path(self):
+        """LEAN_CDM_SPLIT: 0x60000160 only after a buffer-only launch AND
+        before one that reads no texture (4: a copy, then a texture reader;
+        13: an image writer, then a copy: both keep the wider word)."""
+        F, L, N = FULL, LEAN, 0x60000160
+        self.assertEqual(self.stream(None, extra={**self.COPY, **self.SPLIT}),
+                         (False, (0x301, L, (6 << 16) | 10, 5), [N, N, N, N, L, L, L, F, F, F, F, N, N, L, F]))
+        self.assertEqual(self.stream(None, extra=self.SPLIT)[2], [F, F, F, F, F, L, F, F, F, F, F, F, N, F, F])
+        # the first sequence: A-B, F writes images, H-I; D's reader E reads textures
+        identical, receipt, words = self.stream(None, extra={'APPLE_AGX_D3D12_LEAN_CDM_SPLIT': '1'})
+        self.assertEqual(words, [N if i in (0, 11) else w for i, w in enumerate(MODE1)])
+
+    def test_kill_switch_wins_over_copy_and_split(self):
+        """Mode 0 stays Asahi's stream byte for byte; mode 2 does not learn
+        about copies."""
+        both = {**self.COPY, **self.SPLIT}
+        self.assertEqual(self.stream('0', extra=both), (True, (0, 0, 0, 15), [FULL] * 15))
+        self.assertEqual(self.stream('2', extra=both), self.stream('2', extra={'HARNESS_COPIES': '1'}))
 
     def test_lean_word_is_the_batch_start_barrier(self):
         """rc101's lean word was the one Asahi already emits at the start of

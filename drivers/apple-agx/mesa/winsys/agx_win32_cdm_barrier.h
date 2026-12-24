@@ -51,8 +51,22 @@
  *   the default stream is exactly what the EXP3098 b arms ran; 0xfffff makes
  *   that lean word the full one. Other values (above 0xfffff, empty, not a
  *   number) are ignored (the default).
- * Everything else keeps the full barrier: precompiled libagx kernels (buffer
- * copies, queries, decompression, the indirect stream), compute blits and
+ * APPLE_AGX_D3D12_LEAN_CDM_COPY=1 (exactly "1", default off, mode 1 only):
+ *   libagx_copy_uint4 / _uchar (CopyBufferRegion and the buffer copies of the
+ *   driver) load and store global memory and nothing else, the class of a
+ *   buffer-only application dispatch, so their barriers follow the same rule:
+ *   lean towards application dispatches and other copies, full towards every
+ *   other driver launch and at the stream end. They are still counted as
+ *   driver launches (jobs, kinds, unexplained).
+ * APPLE_AGX_D3D12_LEAN_CDM_SPLIT=1 (exactly "1", default off): Apple's second
+ *   word, 0x60000160, between a buffer-only launch and a launch that reads no
+ *   texture or image. Apple picks it by the earlier kernel alone; D3D12 may
+ *   read a buffer through the texture unit (typed SRV), so a later texture or
+ *   image reader keeps the word it has without the switch.
+ * Receipt with either on (measure-d3d12-cdm-barriers): mode | 0x100 (COPY) |
+ *   0x200 (SPLIT), and the lean count is narrow words << 16 | all lean words.
+ * Everything else keeps the full barrier: the other precompiled libagx kernels
+ * (queries, decompression, the indirect stream; copies by default), blits and
  * geometry/tessellation launches, on both sides of them, and the last barrier
  * of every CDM stream (batch end, before any render job, copy, CPU access or
  * other submission that depends on it).
@@ -97,6 +111,13 @@ enum {
 #define AGX_WIN32_CDM_NO_TEXTURE_READS (1u << 1) /* no tex instr, no image read */
 #define AGX_WIN32_CDM_NO_IMAGE_WRITES  (1u << 2) /* no image store or atomic */
 #define AGX_WIN32_CDM_INDIRECT         (1u << 3) /* the grid is fetched from memory */
+#define AGX_WIN32_CDM_COPY             (1u << 4) /* a driver buffer copy, only with LEAN_CDM_COPY */
+#define AGX_WIN32_CDM_BUFFER_ONLY      (AGX_WIN32_CDM_NO_TEXTURE_READS | AGX_WIN32_CDM_NO_IMAGE_WRITES)
+
+#define AGX_WIN32_CDM_RECEIPT_COPY  0x100u
+#define AGX_WIN32_CDM_RECEIPT_SPLIT 0x200u
+/* Apple's word after a kernel without texture-path use: 0x60000160 */
+#define AGX_WIN32_LEAN_CDM_NARROW_BITS 0x160u
 
 #define AGX_WIN32_CDM_BARRIER_BITS 0xfffffu /* Unk 0..19, the full barrier's bits */
 /* The measured lean bits (EXP3098 KIT-BAR3 KEEP): Apple's 0x60001560 */
@@ -153,6 +174,30 @@ agx_win32_cdm_job_receipt(void)
    return on != 0;
 }
 
+static inline bool
+agx_win32_cdm_switch_is_one(const char *v)
+{
+   return v && v[0] == '1' && !v[1];
+}
+
+static inline bool
+agx_win32_lean_cdm_copy(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = agx_win32_cdm_switch_is_one(getenv("APPLE_AGX_D3D12_LEAN_CDM_COPY"));
+   return on != 0;
+}
+
+static inline bool
+agx_win32_lean_cdm_split(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = agx_win32_cdm_switch_is_one(getenv("APPLE_AGX_D3D12_LEAN_CDM_SPLIT"));
+   return on != 0;
+}
+
 /* The lean bits after an application dispatch of class `writer`: _BITS
  * after a buffer-only one, _BITS_IMG after one that used the texture path. */
 static inline uint32_t
@@ -165,14 +210,23 @@ agx_win32_lean_cdm_bits(unsigned writer)
       bits_img = agx_win32_lean_cdm_parse_bits(getenv("APPLE_AGX_D3D12_LEAN_CDM_BITS_IMG"));
       parsed = 1;
    }
-   const unsigned buffer_only = AGX_WIN32_CDM_NO_TEXTURE_READS | AGX_WIN32_CDM_NO_IMAGE_WRITES;
-   return (writer & buffer_only) == buffer_only ? bits : bits_img;
+   return (writer & AGX_WIN32_CDM_BUFFER_ONLY) == AGX_WIN32_CDM_BUFFER_ONLY ? bits : bits_img;
+}
+
+/* SPLIT: may the lean barrier of this pair be the narrow word? */
+static inline bool
+agx_win32_cdm_pair_narrow(unsigned writer, unsigned reader)
+{
+   return agx_win32_lean_cdm_split() && (reader & AGX_WIN32_CDM_NO_TEXTURE_READS) &&
+          (writer & AGX_WIN32_CDM_BUFFER_ONLY) == AGX_WIN32_CDM_BUFFER_ONLY;
 }
 
 /* May the barrier after a launch of class `writer` be lean at all? */
 static inline bool
 agx_win32_cdm_writer_lean(unsigned mode, unsigned writer)
 {
+   if (writer & AGX_WIN32_CDM_COPY)
+      return mode == AGX_WIN32_LEAN_CDM_ALL;
    if (!(writer & AGX_WIN32_CDM_APP))
       return false;
    if (mode == AGX_WIN32_LEAN_CDM_ALL || mode == AGX_WIN32_LEAN_CDM_OMIT)
@@ -184,7 +238,8 @@ agx_win32_cdm_writer_lean(unsigned mode, unsigned writer)
 static inline bool
 agx_win32_cdm_pair_lean(unsigned mode, unsigned writer, unsigned reader)
 {
-   if (!agx_win32_cdm_writer_lean(mode, writer) || !(reader & AGX_WIN32_CDM_APP))
+   if (!agx_win32_cdm_writer_lean(mode, writer) ||
+       !(reader & (AGX_WIN32_CDM_APP | AGX_WIN32_CDM_COPY)))
       return false;
    if (mode == AGX_WIN32_LEAN_CDM_ALL)
       return true;
@@ -202,6 +257,19 @@ agx_win32_cdm_lean_barrier(uint32_t *out, uint32_t bits)
    uint32_t word = ((uint32_t)AGX_CDM_BLOCK_TYPE_BARRIER << 29) | (bits & AGX_WIN32_CDM_BARRIER_BITS);
    memcpy(out, &word, sizeof(word));
    return out + 1;
+}
+
+/* COPY: the class of the launch being emitted; a driver buffer copy is known
+ * by its program (ctx->windows_cdm_precomp = program + 1). Mode 1 only. */
+static inline unsigned
+agx_win32_cdm_copy_class(const struct agx_context *ctx, unsigned mode, unsigned cls)
+{
+   const unsigned precomp = ctx->windows_cdm_precomp;
+   if (mode != AGX_WIN32_LEAN_CDM_ALL || (cls & AGX_WIN32_CDM_APP) || !agx_win32_lean_cdm_copy())
+      return cls;
+   if (precomp != (unsigned)LIBAGX_COPY_UINT4 + 1u && precomp != (unsigned)LIBAGX_COPY_UCHAR + 1u)
+      return cls;
+   return cls | AGX_WIN32_CDM_COPY | AGX_WIN32_CDM_BUFFER_ONLY;
 }
 
 /* LAUNCH-KINDS: a driver launch (not an application dispatch): a precompiled libagx program (ctx->windows_cdm_precomp =
@@ -249,6 +317,10 @@ agx_win32_cdm_before_launch(struct agx_batch *batch, uint32_t *out,
       ++batch->windows_cdm_job_apps;
    else if (agx_win32_cdm_job_receipt())
       agx_win32_cdm_note_driver_launch(batch);
+   cls = agx_win32_cdm_copy_class(batch->ctx, mode, cls);
+   if (mode == AGX_WIN32_LEAN_CDM_ALL)
+      batch->ctx->windows_cdm_barriers[2] |= (agx_win32_lean_cdm_copy() ? AGX_WIN32_CDM_RECEIPT_COPY : 0u) |
+                                             (agx_win32_lean_cdm_split() ? AGX_WIN32_CDM_RECEIPT_SPLIT : 0u);
    uint32_t *pending = batch->windows_cdm_lean;
    if (!pending)
       return out;
@@ -257,6 +329,11 @@ agx_win32_cdm_before_launch(struct agx_batch *batch, uint32_t *out,
       ++batch->ctx->windows_cdm_barriers[0];
       if (mode == AGX_WIN32_LEAN_CDM_OMIT)
          ++batch->windows_cdm_job_omitted;
+      if (mode == AGX_WIN32_LEAN_CDM_ALL && agx_win32_cdm_pair_narrow(batch->windows_cdm_lean_writer, cls)) {
+         agx_win32_cdm_lean_barrier(pending, AGX_WIN32_LEAN_CDM_NARROW_BITS);
+         memcpy(&batch->ctx->windows_cdm_barriers[3], pending, sizeof(uint32_t));
+         batch->ctx->windows_cdm_barriers[0] += 1u << 16;
+      }
       return out;
    }
    ++batch->ctx->windows_cdm_barriers[1];
@@ -271,6 +348,7 @@ static inline uint32_t *
 agx_win32_cdm_after_launch(struct agx_batch *batch, uint32_t *out,
                            enum agx_chip chip, unsigned mode, unsigned cls)
 {
+   cls = agx_win32_cdm_copy_class(batch->ctx, mode, cls);
    if (!agx_win32_cdm_writer_lean(mode, cls)) {
       ++batch->ctx->windows_cdm_barriers[1];
       return agx_cdm_barrier(out, chip);
