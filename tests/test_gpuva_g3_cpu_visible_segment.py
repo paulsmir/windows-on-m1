@@ -31,7 +31,7 @@ class G3CpuVisibleSegmentTests(unittest.TestCase):
                     os.environ.get("CC", "clang"), "-std=c11", "-Wall",
                     "-Wextra", "-Werror", "-DAPPLE_AGX_GPUVA_G3_QUALIFICATION",
                     "-I", str(RENDER / "include"), "-I", str(SHARED / "include"),
-                    "-emit-llvm", "-c", str(source), "-o", str(output),
+                    "-fno-stack-check", "-emit-llvm", "-c", str(source), "-o", str(output),
                 ], check=True, cwd=ROOT)
                 bitcode.append(output)
             linked = Path(temp) / "render_memory_g3.bc"
