@@ -2398,6 +2398,7 @@ struct agx_win32_sn {
    nir_shader *nir;
    struct hash_table *range_ht;
    unsigned budget;
+   bool shifts; /* SHARED-INDEX: bounds of shifts, too */
    unsigned words;
    uint16_t *parent; /* union-find over words: the classes */
    bool *bad, *stored, *loaded;
@@ -2508,6 +2509,12 @@ agx_win32_sn_range(struct agx_win32_sn *sn, nir_scalar s, nir_block *block, unsi
    case nir_op_u2u16:
    case nir_op_u2u32:
       a = agx_win32_sn_range(sn, nir_scalar_chase_alu_src(s, 0), block, depth - 1);
+      return a <= mask ? MIN2(bound, a) : bound;
+   case nir_op_ishl:
+      if (!sn->shifts || !nir_scalar_is_const(nir_scalar_chase_alu_src(s, 1)))
+         return bound;
+      a = agx_win32_sn_range(sn, nir_scalar_chase_alu_src(s, 0), block, depth - 1);
+      a <<= nir_scalar_as_uint(nir_scalar_chase_alu_src(s, 1)) & (s.def->bit_size - 1);
       return a <= mask ? MIN2(bound, a) : bound;
    case nir_op_umin:
    case nir_op_umax:
@@ -2920,6 +2927,124 @@ agx_win32_shared_narrow(nir_shader *nir)
 }
 
 """
+
+
+# SHARED-INDEX: Mesa emits every threadgroup load and store with the index 0
+# ("TODO: optimize address arithmetic"), so each constant field of an array
+# element costs an iadd of its own. The instruction adds a signed 16-bit index
+# in units of its format times 1, 2 or 4 (applegpu docs: "in terms of
+# elements"; in 202 kernels of Apple's G13 compiler nearly every access uses
+# it; bit 40 is the step of one element).
+# APPLE_AGX_SHARED_INDEX=1 (exactly) moves the constant there; default off.
+SHARED_INDEX = r'''/* SHARED-INDEX (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_INDEX=1):
+ * the constant part of a threadgroup address goes into the instruction.
+ * The register part is 16 bits and how the sum of both wraps is not known, so
+ * a constant k leaves an addition x + k only when x + k is proven to stay
+ * below 2^16: then neither the old nor the new form wraps. */
+static bool
+agx_win32_shared_index_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_SHARED_INDEX");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+/* accesses changed in the last compile of this thread; receipt
+ * measure-d3d12-shared-index */
+static thread_local uint32_t agx_win32_index_count;
+uint32_t agx_win32_index_end(void);
+uint32_t
+agx_win32_index_end(void)
+{
+   const uint32_t count = agx_win32_index_count;
+   agx_win32_index_count = 0;
+   return count;
+}
+
+static bool
+agx_win32_shared_index_instr(struct agx_win32_sn *sn, nir_builder *b, nir_intrinsic_instr *intr)
+{
+   const bool store = intr->intrinsic == nir_intrinsic_store_shared;
+   if (!store && intr->intrinsic != nir_intrinsic_load_shared)
+      return false;
+   nir_src *address = &intr->src[store];
+   if (address->ssa->bit_size != 16 || address->ssa->num_components != 1 || nir_intrinsic_base(intr))
+      return false;
+   const unsigned bytes = (store ? nir_src_bit_size(intr->src[0]) : intr->def.bit_size) / 8;
+
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(address->ssa, 0));
+   if (nir_scalar_is_const(s))
+      return false; /* no arithmetic to save */
+   nir_scalar best = s;
+   unsigned sum = 0, index = 0;
+   sn->budget = 256;
+   for (unsigned depth = 0; depth < 8 && nir_scalar_is_alu(s); ++depth) {
+      const nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_u2u16) {
+         /* the low half: x itself once x + k < 2^16 is proven */
+         s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+         if (s.def->bit_size != 32)
+            break;
+         continue;
+      }
+      if (op != nir_op_iadd || s.def->bit_size < 16)
+         break;
+      const nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      const nir_scalar y = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      const bool second = nir_scalar_is_const(y);
+      if (!second && !nir_scalar_is_const(x))
+         break;
+      const uint64_t k = nir_scalar_as_uint(second ? y : x);
+      s = second ? x : y;
+      if (k + sum > INT16_MAX ||
+          (uint64_t)agx_win32_sn_range(sn, s, intr->instr.block, 8) + k > UINT16_MAX)
+         break;
+      sum += k;
+      if (!(sum % bytes)) {
+         best = s;
+         index = sum;
+      }
+   }
+   if (!index)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *x = nir_mov_scalar(b, best);
+   nir_src_rewrite(address, x->bit_size == 16 ? x : nir_u2u16(b, x));
+   nir_intrinsic_set_base(intr, index);
+   ++agx_win32_index_count;
+   return true;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-shared-index calls it. */
+bool agx_win32_shared_index(nir_shader *nir);
+bool
+agx_win32_shared_index(nir_shader *nir)
+{
+   agx_win32_index_count = 0;
+   if (!agx_win32_shared_index_enabled() || nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+   void *mem = ralloc_context(NULL);
+   struct agx_win32_sn sn = {.nir = nir, .shifts = true, .range_ht = _mesa_pointer_hash_table_create(mem)};
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic)
+               changed |= agx_win32_shared_index_instr(&sn, &b, nir_instr_as_intrinsic(instr));
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   ralloc_free(mem);
+   return progress;
+}
+
+'''
 
 
 # I1 (investigation/analysis/SHARED-STORE-LOAD-FORWARD.md): compute shaders that
@@ -5976,6 +6101,30 @@ def project_compile(text):
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
+   /* SHARED-INDEX (native-asahi-latency-schedule.py): before the preamble
+    * takes the constants */
+   bool shared_index = false;
+   NIR_PASS(shared_index, nir, agx_win32_shared_index);
+   if (shared_index) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_divergence_analysis(nir);
+   }
+''')
+    for size, base in (('instr->def.bit_size', '''   agx_local_load_to(b, dst, base, index, format, mask);
+'''),
+                       ('nir_src_bit_size(instr->src[0])', '''   agx_local_store(b, value, base, index, format, mask);
+''')):
+        text = once(text, base, '''   /* SHARED-INDEX: in units of the format */
+   if (nir_intrinsic_base(instr))
+      index = agx_immediate(nir_intrinsic_base(instr) / (%s / 8));
+''' % size + base)
+    text = once(text, '''         UNREACHABLE("Disassembly error hit.");
+''', '''         /* SHARED-INDEX: Mesa's disassembler does not know the step bits of a
+          * threadgroup index (tests/test_shared_index.py decodes them) */
+         if (!agx_win32_index_count)
+            UNREACHABLE("Disassembly error hit.");
 ''')
     text = once(text, '''   /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
     * isub but before shifts are lowered.
@@ -6002,7 +6151,7 @@ agx_fminmax_to(''')
        agx_win32_signed_magnitude(whole, AGX_WIN32_MAGNITUDE_DEPTH))
       return agx_fmov_to(b, dst, agx_abs(agx_win32_emit_signed(b, whole)));
 ''')
-    text = once(text, 'static void\nagx_optimize_nir(', SHARED_NARROW + 'static void\nagx_optimize_nir(')
+    text = once(text, 'static void\nagx_optimize_nir(', SHARED_NARROW + SHARED_INDEX + 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
     text = once(text, TRI_MERGE_ANCHOR, TRI_MERGE_MARK)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
@@ -6846,6 +6995,12 @@ VALIDATE = '''      if (!I->sparse && !I->gather &&
 def project_validate(text):
     if VALIDATE in text:
         raise RuntimeError('agx_validate.c already projected')
+    # SHARED-INDEX: agx_allows_16bit_immediate would also let the optimizer
+    # change these instructions, so only the check is told
+    text = once(text, '''         bool ldst = agx_allows_16bit_immediate(I);
+''', '''         bool ldst = agx_allows_16bit_immediate(I) || (I->op == AGX_OPCODE_LOCAL_LOAD && s == 1) ||
+                     (I->op == AGX_OPCODE_LOCAL_STORE && s == 2);
+''')
     return once(text, VALIDATE_ANCHOR, VALIDATE)
 
 
@@ -6876,6 +7031,28 @@ def project_texel_buffer(text):
     return once(text, BUFFER_IMAGE_LOAD_ANCHOR, BUFFER_IMAGE_LOAD)
 
 
+# SHARED-INDEX: bits 40-42 of a threadgroup load or store hold the step of its
+# index (1, 2 or 4 elements). Mesa leaves them clear, which only ever ran with
+# the index 0; that form stays. Bit 47 is not known: Apple mostly sets it, but
+# also emits an index without it, as here.
+LOCAL_INDEX_ANCHOR = '''         (((uint64_t)(A >> 6)) << 58) | (((uint64_t)(R >> 6)) << 60);
+
+      unsigned size = L ? 8 : 6;
+'''
+LOCAL_INDEX = '''         (((uint64_t)(A >> 6)) << 58) | (((uint64_t)(R >> 6)) << 60);
+
+      /* SHARED-INDEX (native-asahi-latency-schedule.py) */
+      if (Ot && O)
+         raw |= BITFIELD64_BIT(40);
+
+      unsigned size = L ? 8 : 6;
+'''
+
+
+def project_pack(text):
+    return once(text, LOCAL_INDEX_ANCHOR, LOCAL_INDEX)
+
+
 NIR_FILES = {
     'src/compiler/nir/nir_opt_preamble.c': project_preamble_order,
     'src/compiler/nir/nir_opt_reassociate.c': project_reassociate_order,
@@ -6892,6 +7069,7 @@ FILES = {
     'src/asahi/compiler/agx_opt_promote_constants.c': project_promote_constants,
     'src/asahi/compiler/agx_opt_jmp_none.c': project_jmp_none,
     'src/asahi/compiler/agx_spill.c': project_spill,
+    'src/asahi/compiler/agx_pack.c': project_pack,
     'src/asahi/compiler/agx_nir_lower_texture.c': project_texel_buffer,
 }
 

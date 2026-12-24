@@ -9,10 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { LANES = 32, GROUPS = 4, MAXI = 4096, SLOTS = 1 << 16, TRACE = 256 };
+#ifndef SIMDGROUPS
+#define SIMDGROUPS 4 /* of 32 lanes */
+#endif
+enum { LANES = 32, GROUPS = SIMDGROUPS, MAXI = 4096, SLOTS = 1 << 16, TRACE = 256 };
 #define OPS(X) X(wait) X(stop) X(barrier) X(jnone) X(jany) X(pop) X(ificmp) X(iffcmp) X(whicmp) X(whfcmp) X(elsex) X(sload) \
    X(sstore) X(dload) X(dstore) X(atomic) X(sr) X(movi) X(iadd) X(isub) X(imadd) X(bfi) X(bfeil) X(mov) X(and) X(or) \
-   X(andn) X(popcount) X(ffs) X(icmpsel) X(fcmpsel) X(fadd) X(fmul) X(fmadd) X(rcp) X(rsqrt) X(rsqrts) X(log2) X(ceil) X(ballot) X(shuffle) \
+   X(andn) X(popcount) X(ffs) X(icmpsel) X(fcmpsel) X(fadd) X(fmul) X(fmadd) X(rcp) X(rsqrt) X(rsqrts) X(log2) X(ceil) X(ballot) X(shuffle) X(prefix) \
    X(xor) X(sample)
 #define E(x) O_##x,
 #define S(x) #x,
@@ -223,6 +226,19 @@ advance(struct run *r, struct group *s, uint32_t group_id)
          ++s->pc;
          continue;
       }
+      if (i->op == O_prefix) { /* sum of the active lanes in front */
+         uint32_t sum = 0;
+         int ok = 1;
+         for (int l = 0; l < LANES; ++l) {
+            if (!run[l])
+               continue;
+            const uint32_t v = raw(r, s, &o[1], l, &ok);
+            put(s, &o[0], l, sum, ok);
+            sum += v;
+         }
+         ++s->pc;
+         continue;
+      }
       if (i->op == O_ballot || i->op == O_shuffle) {
          uint32_t mask = 0, from = 0, any = 0;
          for (int l = 0; l < LANES; ++l) {
@@ -271,7 +287,7 @@ advance(struct run *r, struct group *s, uint32_t group_id)
          switch (i->op) {
          case O_sload:
          case O_sstore: { /* o[0] first register, o[1] base */
-            const int64_t at = integer(r, s, &o[1], l, &sure);
+            const int64_t at = integer(r, s, &o[1], l, &sure) + i->lsl; /* lsl: the index in bytes */
             for (int c = 0; c < i->count; ++c) {
                const int64_t a = at + c * i->width;
                struct operand to = o[0];
@@ -333,7 +349,7 @@ advance(struct run *r, struct group *s, uint32_t group_id)
          }
          case O_sr: {
             const int w = o[1].imm;
-            put(s, &o[0], l, w == 0 ? group_id : w == 48 ? s->g * LANES + l : w == 52 ? l : w == 58 ? order[l] : active, 1);
+            put(s, &o[0], l, w == 0 ? group_id : w == 48 ? s->g * LANES + l : w == 80 ? group_id * GROUPS * LANES + s->g * LANES + l : w == 52 ? l : w == 58 ? order[l] : active, 1);
             break;
          }
          case O_icmpsel:
@@ -372,7 +388,7 @@ advance(struct run *r, struct group *s, uint32_t group_id)
             case O_isub: v = a - (b << i->lsl); break;
             case O_imadd: v = a * b + (c << i->lsl); break;
             case O_bfi: v = (c & 127) > 31 ? 0 : b << (c & 127); break; /* a is 0 */
-            case O_bfeil: v = (c & 127) > 31 ? 0 : b >> (c & 127); break;
+            case O_bfeil: v = (c & 127) > 31 ? 0 : b >> (c & 127) & (uint32_t)i->lsl; break; /* lsl: the mask */
             case O_and: v = a & b; break;
             case O_or: v = a | b; break;
             case O_xor: v = a ^ b; break;

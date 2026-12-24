@@ -83,6 +83,7 @@ void agx_cost_production_bindings(nir_shader *nir);
 nir_shader *agx_cost_production_round_trip(nir_shader *nir);
 unsigned agx_cost_production_sysvals(nir_shader *nir);
 #include "agx_shared_narrow_selftest.h"
+#include "agx_shared_index_selftest.h"
 
 /* Gallium agx_state.c should_lower_robustness for a robust context, minus
  * UBO/SSBO accesses (agx_win32_should_lower_robustness_d3d); data: the
@@ -1563,6 +1564,13 @@ agx_win32_order_end(uint32_t out[8])
    return 0;
 }
 
+/* SHARED-INDEX receipt (weak default: the pinned compiler has none) */
+__attribute__((weak)) uint32_t
+agx_win32_index_end(void)
+{
+   return 0;
+}
+
 /* SHARED-NARROW receipt (weak default: the pinned compiler has none) */
 __attribute__((weak)) uint32_t
 agx_win32_narrow_end(uint32_t *code)
@@ -1920,6 +1928,8 @@ main(int argc, char **argv)
       return selftest_flush_once();
    if (argc > 1 && !strcmp(argv[1], "--selftest-shared-narrow"))
       return selftest_shared_narrow(argc > 2);
+   if (argc > 1 && !strcmp(argv[1], "--selftest-shared-index"))
+      return selftest_shared_index(argc > 2);
    if (argc > 1 && !strcmp(argv[1], "--selftest-index-masks"))
       return selftest_index_masks();
    if (argc > 1 && !strcmp(argv[1], "--selftest-max-layer"))
@@ -2184,6 +2194,9 @@ translated:
    {
       uint32_t code = 0;
       const uint32_t narrowed = agx_win32_narrow_end(&code); /* 0 unless APPLE_AGX_SHARED_NARROW=1 changed the kernel */
+      const uint32_t indexed = agx_win32_index_end(); /* 0 unless APPLE_AGX_SHARED_INDEX=1 changed the kernel */
+      if (indexed)
+         printf("INDEXED %u\n", indexed);
       if (narrowed)
          printf("NARROWED %u code %08x\n", narrowed, code);
    }

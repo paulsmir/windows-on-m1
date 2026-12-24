@@ -290,7 +290,7 @@ def prepare_latency_schedule(units, include):
     names = {p.name: p for p in units}
     for name in ('agx_pressure_schedule.c', 'agx_compile.c', 'agx_register_allocate.c', 'agx_insert_waits.c',
                  'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c', 'agx_spill.c', 'agx_nir_lower_texture.c',
-                 'agx_validate.c'):
+                 'agx_validate.c', 'agx_pack.c'):
         if names.get(name) != include / name:
             raise RuntimeError('RC96 latency schedule: ' + name + ' is not compiled beside the projected header')
     hashes = module.project_directory(include)

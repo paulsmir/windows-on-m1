@@ -479,6 +479,7 @@ extern "C" int agx_win32_l1_end(uint32_t out[9]);
 extern "C" int agx_win32_order_end(uint32_t out[8]);
 /* SHARED-NARROW: threadgroup accesses made 16 bits wide by the compile just done on this thread */
 extern "C" uint32_t agx_win32_narrow_end(uint32_t *code);
+extern "C" uint32_t agx_win32_index_end(void);
 static ShaderStatsTag shader_stats_tag(const UINT *tokens) {
   ShaderStatsTag tag = {};
   if (tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u) {
@@ -2862,6 +2863,12 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
     if (narrowed) {
       const UINT v[4] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), narrowed, code};
       AdmissionUmdDiagnostic("measure-d3d12-narrow", S_OK, v, 4);
+    }
+    /* {hash hi, hash lo, accesses with an index}; written only for a kernel SHARED-INDEX changed */
+    const uint32_t indexed = agx_win32_index_end();
+    if (indexed) {
+      const UINT v[3] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), indexed};
+      AdmissionUmdDiagnostic("measure-d3d12-shared-index", S_OK, v, 3);
     }
   }
   const HRESULT hr = compute->State && block[0] && block[1] && block[2] ? S_OK : E_OUTOFMEMORY;
