@@ -1563,6 +1563,13 @@ agx_win32_order_end(uint32_t out[8])
    return 0;
 }
 
+/* SHARED-NARROW receipt (weak default: the pinned compiler has none) */
+__attribute__((weak)) uint32_t
+agx_win32_narrow_end(void)
+{
+   return 0;
+}
+
 static void
 print_forward_oracle(nir_shader *nir)
 {
@@ -2172,6 +2179,11 @@ translated:
       /* C-ROW skip: receipt[0] = 2 when the C-ROW compile was not run (byte-identical by construction) */
       if (order[0] == 2 && l1_tagged)
          printf("ROWSKIP 1\n");
+   }
+   {
+      const uint32_t narrowed = agx_win32_narrow_end(); /* 0 unless APPLE_AGX_SHARED_NARROW=1 changed the kernel */
+      if (narrowed)
+         printf("NARROWED %u\n", narrowed);
    }
    if (print_tri_merge)
       printf("TRIMERGE bit %u auto-lod-only %u sample-mask %u\n", part.info.disable_tri_merging,

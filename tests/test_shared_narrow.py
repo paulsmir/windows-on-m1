@@ -119,13 +119,15 @@ class SharedNarrow(unittest.TestCase):
                 get = lambda k: re.search(rf'\b{k} (\S+)', line).group(1)
                 main = text.split('SELECTED MAIN BEGIN\n')[1].split('SELECTED MAIN END')[0]
                 op = lambda pattern: len(re.findall(rf'^\s*[0-9a-f]+:\s+{pattern}', main, re.M))
-                out.append({'fnv': get('binary-fnv'), 'waits': op(r'3800\s+wait'),
+                receipt = re.search(r'^NARROWED (\d+)$', text, re.M)  # what measure-d3d12-narrow reports
+                out.append({'fnv': get('binary-fnv'), 'narrowed': int(receipt.group(1)) if receipt else 0, 'waits': op(r'3800\s+wait'),
                             'local': op(r'[0-9a-f]+\s+l(?:load|store)\b'),
                             **{k: int(get(k)) for k in ('instrs', 'gprs', 'threads', 'spills', 'fills', 'scratch')}})
             return name.split('-')[0], *out
         with ThreadPoolExecutor(2) as pool:
             rows = list(pool.map(row, names))
         self.assertEqual([n for n, none, off, _ in rows if none != off], [])
+        self.assertEqual([n for n, _, off, on in rows if off['narrowed'] or (on['narrowed'] > 0) != (off['fnv'] != on['fnv'])], [])
         changed = {n: (off, on) for n, _, off, on in rows if off['fnv'] != on['fnv']}
         self.assertEqual({next((k for k in KERNELS if k in n), n) for n in changed}, KERNELS)
         for name, (off, on) in changed.items():
@@ -135,7 +137,8 @@ class SharedNarrow(unittest.TestCase):
                 for k in ('instrs', 'gprs', 'waits', 'local', 'spills', 'fills', 'scratch'):
                     self.assertLessEqual(on[k], off[k])
         off, on = changed['97ae4b027aa43c6c']
-        self.assertEqual({k: v for k, v in off.items() if k != 'fnv'}, {k: v for k, v in on.items() if k != 'fnv'})
+        self.assertEqual({k: v for k, v in off.items() if k not in ('fnv', 'narrowed')},
+                         {k: v for k, v in on.items() if k not in ('fnv', 'narrowed')})
         self.assertEqual((on['instrs'], on['waits']), (1052, 36))
         self.assertEqual(on['local'], 107)
 

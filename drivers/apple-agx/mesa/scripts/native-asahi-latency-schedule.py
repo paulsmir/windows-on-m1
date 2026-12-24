@@ -2350,6 +2350,18 @@ agx_win32_shared_narrow_enabled(void)
    return on;
 }
 
+/* Accesses made 16 bits wide in the last compile of this thread; receipt
+ * measure-d3d12-narrow. Instruction and register counts do not show the pass. */
+static thread_local uint32_t agx_win32_narrow_count;
+uint32_t agx_win32_narrow_end(void);
+uint32_t
+agx_win32_narrow_end(void)
+{
+   const uint32_t count = agx_win32_narrow_count;
+   agx_win32_narrow_count = 0;
+   return count;
+}
+
 #define AGX_WIN32_SN_TERMS 4
 #define AGX_WIN32_SN_MAX_BYTES 32768u
 
@@ -2841,6 +2853,7 @@ agx_win32_sn_impl(struct agx_win32_sn *sn, nir_function_impl *impl, struct util_
          nir_def *wide = nir_u2u32(&b, &intr->def);
          nir_def_rewrite_uses_after(&intr->def, wide);
       }
+      ++agx_win32_narrow_count;
       progress = true;
    }
    free(wanted);
@@ -2853,6 +2866,7 @@ bool
 agx_win32_shared_narrow(nir_shader *nir)
 {
    const unsigned bytes = nir->info.shared_size;
+   agx_win32_narrow_count = 0;
    if (!agx_win32_shared_narrow_enabled() || nir->info.stage != MESA_SHADER_COMPUTE || !bytes ||
        bytes > AGX_WIN32_SN_MAX_BYTES || nir->info.cs.has_variable_shared_mem)
       return false;
