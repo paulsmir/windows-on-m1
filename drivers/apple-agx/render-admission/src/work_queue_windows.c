@@ -266,8 +266,12 @@ _Use_decl_annotations_ BOOLEAN AdmissionPagingQuiescent(ADMISSION_CONTEXT *Conte
  * whose content is already lost; it need not submit either. EXP3273: 909 such
  * records stayed counted, so AdmissionPagingQuiescent was FALSE for the rest
  * of the boot and every CPU copy waited 3 s and was refused (predicate 62).
- * Called at the end of the reset and at the restart; the OS runs no other
- * driver call during either. Queued packets keep their own counts. */
+ * Called at the end of the reset, when Windows runs no other driver call and
+ * no paging worker is active (the reset refuses otherwise), and at the
+ * restart, when Windows has ended its cleanup. The records are only not
+ * waited for: nothing is freed or unmapped here, and the CPU, not the GPU,
+ * runs them. If Windows submits one after all, it still runs; a CPU copy
+ * waits for it from its submission on, not before. */
 _Use_decl_annotations_ void AdmissionPagingDiscardUnsubmitted(
     ADMISSION_CONTEXT *Context, BOOLEAN Restart) {
   ADMISSION_PAGING_DISCARD_RECEIPT *receipt = &Context->PagingDiscard;
