@@ -12,7 +12,8 @@
 enum { LANES = 32, GROUPS = 4, MAXI = 4096, SLOTS = 1 << 16, TRACE = 256 };
 #define OPS(X) X(wait) X(stop) X(barrier) X(jnone) X(jany) X(pop) X(ificmp) X(iffcmp) X(whicmp) X(whfcmp) X(elsex) X(sload) \
    X(sstore) X(dload) X(dstore) X(atomic) X(sr) X(movi) X(iadd) X(isub) X(imadd) X(bfi) X(bfeil) X(mov) X(and) X(or) \
-   X(andn) X(popcount) X(ffs) X(icmpsel) X(fcmpsel) X(fadd) X(fmul) X(fmadd) X(rcp) X(rsqrt) X(rsqrts) X(ballot) X(shuffle)
+   X(andn) X(popcount) X(ffs) X(icmpsel) X(fcmpsel) X(fadd) X(fmul) X(fmadd) X(rcp) X(rsqrt) X(rsqrts) X(log2) X(ceil) X(ballot) X(shuffle) \
+   X(xor) X(sample)
 #define E(x) O_##x,
 #define S(x) #x,
 enum { OPS(E) O_COUNT };
@@ -139,7 +140,14 @@ real(struct run *r, struct group *s, const struct operand *o, int lane, int *ok)
 {
    const uint32_t v = raw(r, s, o, lane, ok);
    float f;
-   memcpy(&f, &v, 4);
+   if (o->n == 1) { /* a half */
+      const uint16_t h = v;
+      _Float16 half;
+      memcpy(&half, &h, 2);
+      f = half;
+   } else {
+      memcpy(&f, &v, 4);
+   }
    if (o->abs)
       f = fabsf(f);
    return o->neg ? -f : f;
@@ -307,6 +315,12 @@ advance(struct run *r, struct group *s, uint32_t group_id)
             }
             break;
          }
+         case O_sample: { /* o[0] result, one float; o[1] texture; o[2], o[3] coordinates; o[4] level: any function of these */
+            const uint64_t at = mix(mix(mix(o[1].imm) + raw(r, s, &o[2], l, &sure)) + raw(r, s, &o[3], l, &sure)) + raw(r, s, &o[4], l, &sure);
+            s->loads[l] = mix(s->loads[l] + at);
+            put(s, &o[0], l, bits((float)((mix(at + r->seed) & 0xffff) / 65536.0)), 1);
+            break;
+         }
          case O_atomic: { /* o[0] result or none, o[1] base, o[2] index, o[3] value; cc 0 add, 1 or */
             const uint32_t at = raw(r, s, &o[2], l, &sure), v = raw(r, s, &o[3], l, &sure);
             struct cell *c = cell(r, o[1].half / 2, at);
@@ -331,13 +345,20 @@ advance(struct run *r, struct group *s, uint32_t group_id)
             put(s, &o[0], l, v, ok);
             break;
          }
-         case O_fadd: case O_fmul: case O_fmadd: case O_rcp: case O_rsqrt: case O_rsqrts: {
+         case O_fadd: case O_fmul: case O_fmadd: case O_rcp: case O_rsqrt: case O_rsqrts: case O_log2:
+         case O_ceil: {
             const double a = real(r, s, &o[1], l, &ok);
             const double b = i->op <= O_fmadd ? real(r, s, &o[2], l, &ok) : 0;
             const double c = i->op == O_fmadd ? real(r, s, &o[3], l, &ok) : 0;
-            const double v = i->op == O_fadd ? a + b : i->op == O_fmul ? a * b : i->op == O_fmadd ? a * b + c
-                             : i->op == O_rcp ? 1 / a : i->op == O_rsqrts && a == 0 ? 0 : 1 / sqrt(a);
-            put(s, &o[0], l, bits((float)v), ok);
+            double v = i->op == O_fadd ? a + b : i->op == O_fmul ? a * b : i->op == O_fmadd ? a * b + c
+                             : i->op == O_rcp ? 1 / a : i->op == O_log2 ? log2(a) : i->op == O_ceil ? ceil(a)
+                             : i->op == O_rsqrts && a == 0 ? 0 : 1 / sqrt(a);
+            if (i->n) /* saturate; a NaN becomes 0 */
+               v = v > 0 ? v < 1 ? v : 1 : 0;
+            const _Float16 half = v;
+            uint16_t h;
+            memcpy(&h, &half, 2);
+            put(s, &o[0], l, o[0].n == 1 ? (isnan(v) ? 0x7e00 : h) : bits((float)v), ok);
             break;
          }
          default: {
@@ -354,6 +375,7 @@ advance(struct run *r, struct group *s, uint32_t group_id)
             case O_bfeil: v = (c & 127) > 31 ? 0 : b >> (c & 127); break;
             case O_and: v = a & b; break;
             case O_or: v = a | b; break;
+            case O_xor: v = a ^ b; break;
             case O_andn: v = a & ~b; break;
             case O_popcount: v = __builtin_popcount((uint32_t)a); break;
             case O_ffs: v = (uint32_t)a ? 31 - __builtin_clz((uint32_t)a) : -1; break;

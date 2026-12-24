@@ -29,15 +29,18 @@ NAME = {'wait': 'wait', 'trap': 'wait', 'stop': 'stop', 'threadgroup_barrier': '
         'iadd': 'iadd', 'isub': 'isub', 'imadd': 'imadd', 'bfi': 'bfi', 'bfeil': 'bfeil', 'mov': 'mov', 'and': 'and',
         'or': 'or', 'bitop': 'andn', 'popcount': 'popcount', 'ffs': 'ffs', 'icmpsel': 'icmpsel', 'fcmpsel': 'fcmpsel',
         'fadd32': 'fadd', 'fmul32': 'fmul', 'fmadd32': 'fmadd', 'rcp': 'rcp', 'rsqrt': 'rsqrt', 'rsqrt_special': 'rsqrts',
-        'icmp_ballot': 'ballot', 'simd_shuffle': 'shuffle'}
-FLOAT = {'if_fcmp', 'while_fcmp', 'fcmpsel', 'fadd32', 'fmul32', 'fmadd32', 'rcp', 'rsqrt', 'rsqrt_special'}
+        'icmp_ballot': 'ballot', 'simd_shuffle': 'shuffle', 'xor': 'xor', 'log2': 'log2', 'ceil': 'ceil', 'fadd16': 'fadd',
+        'texture_sample': 'sample', 'update_exec': 'wait'}
+HALF = {'log2', 'ceil', 'fadd16'}   # half float sources and results are modelled for these
+FLOAT = {'if_fcmp', 'while_fcmp', 'fcmpsel', 'fadd32', 'fmul32', 'fmadd32', 'rcp', 'rsqrt', 'rsqrt_special'} | HALF
+SATURATE = {'fadd32', 'fmul32', 'fmadd32'}
 NONE = '- 0 0 0 0 0 0'
 
 
-def operand(name, is_float):
+def operand(name, is_float, half=False):
     m = re.fullmatch(r'([ru])(\d+)([lh]?)((?:\.(?:sx|neg|abs|cache|discard))*)', name)
     if m:
-        if is_float and m[3]:
+        if is_float and m[3] and not half:
             raise SystemExit('GROUP_RUN half float ' + name)
         return '%s %d %d %d %d %d 0' % (m[1], 2 * int(m[2]) + (m[3] == 'h'), 1 if m[3] else 2, '.sx' in m[4],
                                        '.neg' in m[4], '.abs' in m[4])
@@ -49,17 +52,20 @@ def operand(name, is_float):
 
 def line(ins, index, free):
     """one row of the table: off op cc width count lsl target n free, six operands"""
-    name = ins.text.split()[0]
+    name, _, sat = ins.text.split()[0].partition('.')
     op = [x.strip() for x in ins.text.partition(' ')[2].split(',') if x.strip()]
-    if name not in NAME:
+    if name not in NAME or sat not in ('', 'sat') or (sat and name not in SATURATE):
         raise SystemExit('GROUP_RUN unknown instruction ' + ins.text)
-    f, cc, width, count, n = name in FLOAT, '-', 0, 0, 0
+    f, cc, width, count, n = name in FLOAT, '-', 0, 0, int(bool(sat))
     lsl = next((int(x[4:]) for x in op if x.startswith('lsl')), 0)
     op = [x for x in op if not x.startswith('lsl')]
     form = lambda ok: ok or sys.exit('GROUP_RUN form not known: ' + ins.text)
     target = index[ins.target] if ins.target is not None else 0
     short = lambda c: c.replace('nueq', 'neq').replace('ueq', 'eq').replace('ult', 'lt').replace('ugt', 'gt')
-    if name in ('wait', 'trap', 'stop', 'threadgroup_barrier') or name.startswith('jmp'):
+    if name == 'update_exec':      # the mask is read from r0l before every instruction
+        form(op == ['r0l'])
+        o = []
+    elif name in ('wait', 'trap', 'stop', 'threadgroup_barrier') or name.startswith('jmp'):
         o = []
     elif name == 'pop_exec':
         n, o = int(op[1]), []
@@ -75,6 +81,9 @@ def line(ins, index, free):
     elif name.startswith('device'):
         form(op[1] == 'i32' and 'xyzw'.startswith(op[2]) and op[6] == 'unsigned')
         count, o = len(op[2]), [op[3].split('_')[0], op[4].split('_')[0], op[5]]
+    elif name == 'texture_sample':
+        form(op[3:6] == ['none', 'x', '0b00'] and op[7] == 'None' and op[10] == 'tex_2d' and op[12] == 'lod_min')
+        o = [op[6], re.fullmatch(r'ts(\d+)', op[8])[1], *op[11].split('_'), op[13]]
     elif name == 'atomic':
         cc = op[0]
         form(cc in ('add', 'or'))
@@ -96,7 +105,7 @@ def line(ins, index, free):
         form(name not in ('bfi', 'bfeil') or (op[1] == '0' and len(op) == 4))
         o = op
     form(len(o) <= 6)
-    value = [NONE if x == 'None' else operand(x, f and (name.startswith(('if', 'while')) or 0 < k < (3 if name == 'fcmpsel' else 9)))
+    value = [NONE if x == 'None' else operand(x, f and (name.startswith(('if', 'while')) or 0 < k < (3 if name == 'fcmpsel' else 9)), name in HALF)
              for k, x in enumerate(o)]
     return ' '.join(map(str, [ins.off, NAME[name], cc, width, count, lsl, target, n, int(free)] + value + [NONE] * (6 - len(o))))
 
