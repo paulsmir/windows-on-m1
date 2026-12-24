@@ -485,6 +485,7 @@ extern "C" int agx_win32_order_end(uint32_t out[8]);
 extern "C" uint32_t agx_win32_narrow_end(uint32_t *code);
 extern "C" uint32_t agx_win32_index_end(void);
 extern "C" uint32_t agx_win32_nest_end(void);
+extern "C" uint32_t agx_win32_store_direct_end(void);
 static ShaderStatsTag shader_stats_tag(const UINT *tokens) {
   ShaderStatsTag tag = {};
   if (tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u) {
@@ -2880,6 +2881,12 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
     if (nested) {
       const UINT v[3] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), nested};
       AdmissionUmdDiagnostic("measure-d3d12-nest-if", S_OK, v, 3);
+    }
+    /* {hash hi, hash lo, moves removed}; written only for a kernel STORE-DIRECT changed */
+    const uint32_t direct = agx_win32_store_direct_end();
+    if (direct) {
+      const UINT v[3] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), direct};
+      AdmissionUmdDiagnostic("measure-d3d12-store-direct", S_OK, v, 3);
     }
   }
   const HRESULT hr = compute->State && block[0] && block[1] && block[2] ? S_OK : E_OUTOFMEMORY;

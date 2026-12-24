@@ -23,7 +23,7 @@ enum { OPS(E) O_COUNT };
 static const char *const names[] = {OPS(S)};
 enum { C_eq, C_lt, C_gt, C_gte, C_lte, C_ltn, C_gtn }; /* +8: negated; ltn, gtn: a NaN loses */
 
-struct operand { char file; int half, n, sx, neg, abs; uint32_t imm; }; /* file r, u, i (immediate), - (none) */
+struct operand { char file; int half, n, sx, neg, abs; uint32_t imm; int last; }; /* file r, u, i (immediate), - (none) */
 struct ins { int off, op, cc, width, count, lsl, target, n, free; struct operand o[6]; }; /* free: result not compared */
 struct rule { uint32_t buffer, stride, first, last; char kind; };
 struct kernel { struct ins i[MAXI]; struct rule rule[96]; int count, shared, rules; uint16_t u[512]; uint64_t hits[MAXI]; };
@@ -40,6 +40,7 @@ struct run {
    uint64_t path; /* every step of every lane: which instruction, and what it left in registers */
    char stop[200];
 };
+/* ok: 0 undefined, 1 there, 2 on its way until the next wait */
 struct group { uint16_t r[256][LANES]; uint8_t ok[256][LANES]; int pc, done, g, free; uint64_t path[LANES], loads[LANES]; };
 
 static uint64_t
@@ -127,7 +128,7 @@ raw(struct run *r, struct group *s, const struct operand *o, int lane, int *ok)
       return o->imm;
    if (o->file == 'u')
       return r->k->u[o->half] | (o->n == 2 ? (uint32_t)r->k->u[o->half + 1] << 16 : 0);
-   *ok &= s->ok[o->half][lane] && (o->n == 1 || s->ok[o->half + 1][lane]);
+   *ok &= s->ok[o->half][lane] == 1 && (o->n == 1 || s->ok[o->half + 1][lane] == 1);
    return s->r[o->half][lane] | (o->n == 2 ? (uint32_t)s->r[o->half + 1][lane] << 16 : 0);
 }
 
@@ -184,14 +185,37 @@ record(struct run *r, struct group *s, int lane, struct write w)
    ++r->writes[l];
 }
 
+/* behind i: the registers it read for the last time are gone, except where it wrote */
+static void
+forget(struct group *s, const struct ins *i, const int *run)
+{
+   const struct operand *to = &i->o[0];
+   const int writes = to->file == 'r' && !(i->op >= O_pop && i->op <= O_elsex) && i->op != O_sstore && i->op != O_dstore;
+   for (int k = 0; k < 6; ++k) {
+      for (int h = 0; i->o[k].last && i->o[k].file == 'r' && h < i->o[k].n; ++h) {
+         const int half = i->o[k].half + h;
+         if (writes && half >= to->half && half < to->half + to->n * (i->count ? i->count : 1))
+            continue;
+         for (int l = 0; l < LANES; ++l)
+            if (run[l])
+               s->ok[half][l] = 0;
+      }
+   }
+}
+
 /* until the next barrier or the end */
 static void
 advance(struct run *r, struct group *s, uint32_t group_id)
 {
+   const struct ins *before = NULL;
+   int run[LANES];
    for (int steps = 0; !r->stop[0]; ++steps) {
       const struct ins *i = &r->k->i[s->pc];
       const struct operand *o = i->o;
-      int run[LANES], active = 0, order[LANES], jump = 0;
+      int active = 0, order[LANES], jump = 0;
+      if (before)
+         forget(s, before, run);
+      before = i;
       for (int l = 0; l < LANES; ++l) {
          run[l] = s->r[0][l] == 0;
          order[l] = active;
@@ -273,6 +297,11 @@ advance(struct run *r, struct group *s, uint32_t group_id)
       case O_barrier:
          ++s->pc;
          return;
+      case O_wait:
+         for (int h = 0; i->count && h < 256; ++h)
+            for (int l = 0; l < LANES; ++l)
+               s->ok[h][l] = s->ok[h][l] != 0;
+         break;
       case O_jnone:
          jump = !active;
          break;
@@ -322,7 +351,7 @@ advance(struct run *r, struct group *s, uint32_t group_id)
                to.half += c * to.n;
                if (i->op == O_dload) {
                   s->loads[l] = mix(s->loads[l] + ((uint64_t)o[1].half << 32 | (at + c)));
-                  put(s, &to, l, cell(r, o[1].half / 2, at + c)->value, 1);
+                  put(s, &to, l, cell(r, o[1].half / 2, at + c)->value, 2);
                } else {
                   const uint32_t v = raw(r, s, &to, l, &sure);
                   cell(r, o[1].half / 2, at + c)->value = v;
@@ -334,7 +363,7 @@ advance(struct run *r, struct group *s, uint32_t group_id)
          case O_sample: { /* o[0] result, one float; o[1] texture; o[2], o[3] coordinates; o[4] level: any function of these */
             const uint64_t at = mix(mix(mix(o[1].imm) + raw(r, s, &o[2], l, &sure)) + raw(r, s, &o[3], l, &sure)) + raw(r, s, &o[4], l, &sure);
             s->loads[l] = mix(s->loads[l] + at);
-            put(s, &o[0], l, bits((float)((mix(at + r->seed) & 0xffff) / 65536.0)), 1);
+            put(s, &o[0], l, bits((float)((mix(at + r->seed) & 0xffff) / 65536.0)), 2);
             break;
          }
          case O_atomic: { /* o[0] result or none, o[1] base, o[2] index, o[3] value; cc 0 add, 1 or */
@@ -344,7 +373,7 @@ advance(struct run *r, struct group *s, uint32_t group_id)
             c->value = i->cc ? old | v : old + v;
             record(r, s, l, (struct write){2 + i->cc, o[1].half / 2, at, v});
             if (o[0].file == 'r')
-               put(s, &o[0], l, old, 1);
+               put(s, &o[0], l, old, 2);
             break;
          }
          case O_sr: {
@@ -465,8 +494,8 @@ read_table(const char *path)
       i->op = word(names, O_COUNT, op);
       i->cc = i->op == O_atomic ? !strcmp(cc, "or") : !strcmp(cc, "-") ? 0 : word(ccs, 13, cc);
       for (int o = 0; o < 6; ++o)
-         if (fscanf(f, " %c %d %d %d %d %d %u", &i->o[o].file, &i->o[o].half, &i->o[o].n, &i->o[o].sx, &i->o[o].neg,
-                    &i->o[o].abs, &i->o[o].imm) != 7)
+         if (fscanf(f, " %c %d %d %d %d %d %u %d", &i->o[o].file, &i->o[o].half, &i->o[o].n, &i->o[o].sx, &i->o[o].neg,
+                    &i->o[o].abs, &i->o[o].imm, &i->o[o].last) != 8)
             exit(2);
       ++k->count;
    }

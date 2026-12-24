@@ -11,7 +11,9 @@ BUFFER is the number of the 32-bit uniform pair that holds its address (u6_u7: 6
 Executed are the instructions as the applegpu disassembler decodes them from the final bytes, exec mask (r0l) included,
 32 lanes per simdgroup, simdgroups in turn between barriers. Undefined registers and groupshared bytes that were never
 stored are tracked; one that reaches a store, an address, a condition or an atomic stops the run.
-Not modelled: time, wait instructions (a load is complete at once), rounding details (one rounding from double, the same
+The result of a device load, a texture sample or a device atomic is undefined until the next wait, and a register is undefined
+behind an instruction that marks it as read for the last time (.discard), unless the instruction writes it.
+Not modelled: time, which of the two wait slots is meant, rounding details (one rounding from double, the same
 for both), the preamble (its uniforms are arguments). 8- and 16-bit groupshared loads zero-extend, stores take the low bits. The sum of address and index does not wrap.
 An instruction or operand form that is not known ends the run with an error.
 """
@@ -115,7 +117,9 @@ def line(ins, index, free):
     form(len(o) <= 6)
     value = [NONE if x == 'None' else operand(x, f and (name.startswith(('if', 'while')) or 0 < k < (3 if name == 'fcmpsel' else 9)), name in HALF)
              for k, x in enumerate(o)]
-    return ' '.join(map(str, [ins.off, NAME[name], cc, width, count, lsl, target, n, int(free)] + value + [NONE] * (6 - len(o))))
+    value = [v + (' 1' if '.discard' in x else ' 0') for v, x in zip(value, o)]
+    return ' '.join(map(str, [ins.off, NAME[name], cc, width, int(name == 'wait') or count, lsl, target, n, int(free)] + value +
+                        [NONE + ' 0'] * (6 - len(o))))
 
 
 def decode(data):
