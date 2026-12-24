@@ -72,6 +72,14 @@ static ADMISSION_POOL_SLAB *AddSlab(ADMISSION_POOL_SLABS *Slabs) {
   return slab;
 }
 
+/* `Slab` was the most used slab with a free slot and has just given one:
+ * every other slab with a free slot is now used less. Later takes keep that
+ * true (they use this slab), and so do new and freed empty slabs;
+ * AdmissionPoolSlabGive ends it. */
+static void NotePacked(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab) {
+  Slabs->Packed = Slab->FreeMask != 0u ? Slab : 0;
+}
+
 /* Slabs still to be taken from Windows for `Need` held slots. */
 static unsigned long long Missing(const ADMISSION_POOL_SLABS *Slabs,
                                   unsigned long long Need) {
@@ -92,14 +100,12 @@ unsigned long long AdmissionPoolSlabMissingReserve(
 
 unsigned long long AdmissionPoolSlabMissingPrivate(
     const ADMISSION_POOL_SLABS *Slabs, unsigned long long Count) {
-  const ADMISSION_POOL_SLAB *s;
-  unsigned long long live = 0u, need;
+  unsigned long long need;
   if (Slabs == 0 || Slabs->PrivateCount >= Slabs->PrivateCap) return 0u;
   if (Count > Slabs->PrivateCap - Slabs->PrivateCount)
     Count = Slabs->PrivateCap - Slabs->PrivateCount;
-  for (s = Slabs->List; s != 0; s = s->Next) live += s->Live;
   need = Promised(Slabs);
-  if (live > need) need = live;
+  if (Slabs->LiveSlots > need) need = Slabs->LiveSlots;
   if (Count > ~0ULL - need) return 0u;
   return Missing(Slabs, need + Count);
 }
@@ -128,7 +134,13 @@ void AdmissionPoolSlabGive(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Sla
   bit = 1u << Slot;
   if (Slab->FreeMask & bit) return; /* already free */
   Slab->FreeMask |= bit;
-  if (--Slab->Live != 0u) return;
+  --Slab->Live;
+  --Slabs->LiveSlots;
+  /* The packed slab itself, or a full one that is now used at least as much:
+   * the next take searches again. */
+  if (Slabs->Packed != 0 && Slab->Live >= Slabs->Packed->Live)
+    Slabs->Packed = 0;
+  if (Slab->Live != 0u) return;
   ++Slabs->Empty;
   if (MayFree(Slabs)) FreeEmpty(Slabs, Slab);
 }
@@ -192,11 +204,14 @@ int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
   unsigned long long taken = 0u;
   if (Slabs == 0 || Slab == 0 || Slot == 0 || Count == 0u) return 0;
   while (taken < Count) {
-    ADMISSION_POOL_SLAB *best = 0, *s;
+    ADMISSION_POOL_SLAB *best = Slabs->Packed, *s;
     /* The most used slab with a free slot; an empty one only when no partly
      * used slab has room (an empty slab has Live 0). */
-    for (s = Slabs->List; s != 0; s = s->Next)
-      if (s->FreeMask != 0u && (best == 0 || s->Live > best->Live)) best = s;
+    if (best == 0) {
+      ++Slabs->Stats.PackWalks;
+      for (s = Slabs->List; s != 0; s = s->Next)
+        if (s->FreeMask != 0u && (best == 0 || s->Live > best->Live)) best = s;
+    }
     if (best == 0) {
       best = AddSlab(Slabs);
       if (best == 0) {
@@ -214,10 +229,12 @@ int AdmissionPoolSlabTake(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count,
       /* Handed out: its content is no longer the zero NewSlab supplied. */
       best->CleanMask &= ~(1u << i);
       ++best->Live;
+      ++Slabs->LiveSlots;
       Slab[taken] = best;
       Slot[taken] = i;
       ++taken;
     }
+    NotePacked(Slabs, best);
   }
   return 1;
 }
@@ -229,14 +246,13 @@ int AdmissionPoolSlabTakePrivate(ADMISSION_POOL_SLABS *Slabs,
                                  ADMISSION_POOL_PRIVATE *Lease) {
   ADMISSION_POOL_SLAB *s, *slot_slab;
   unsigned int slot;
-  unsigned long long live = 0u, need;
+  unsigned long long need;
   if (Slabs == 0 || Lease == 0 || Lease->Slab != 0 ||
       Slabs->PrivateCount >= Slabs->PrivateCap ||
       Promised(Slabs) == ~0ULL)
     return 0;
-  for (s = Slabs->List; s != 0; s = s->Next) live += s->Live;
   need = Promised(Slabs);
-  if (live > need) need = live;
+  if (Slabs->LiveSlots > need) need = Slabs->LiveSlots;
   if (need == ~0ULL) return 0;
   ++need;
   while (Slabs->Stats.Slabs * ADMISSION_POOL_SLAB_SLOTS < need) {
@@ -250,15 +266,18 @@ int AdmissionPoolSlabTakePrivate(ADMISSION_POOL_SLABS *Slabs,
    * Same choice as Take (the most used slab with a free slot, packing), but
    * among equally used slabs and within the chosen slab prefer a clean slot:
    * its bytes are still the zero NewSlab supplied, so the owner need not
-   * clear them again (rc86). */
-  slot_slab = 0;
-  for (s = Slabs->List; s != 0; s = s->Next)
-    if (s->FreeMask != 0u &&
-        (slot_slab == 0 || s->Live > slot_slab->Live ||
-         (s->Live == slot_slab->Live &&
-          (s->FreeMask & s->CleanMask) != 0u &&
-          (slot_slab->FreeMask & slot_slab->CleanMask) == 0u)))
-      slot_slab = s;
+   * clear them again (rc86). A packed slab has no equal. */
+  slot_slab = Slabs->Packed;
+  if (slot_slab == 0) {
+    ++Slabs->Stats.PackWalks;
+    for (s = Slabs->List; s != 0; s = s->Next)
+      if (s->FreeMask != 0u &&
+          (slot_slab == 0 || s->Live > slot_slab->Live ||
+           (s->Live == slot_slab->Live &&
+            (s->FreeMask & s->CleanMask) != 0u &&
+            (slot_slab->FreeMask & slot_slab->CleanMask) == 0u)))
+        slot_slab = s;
+  }
   if (slot_slab == 0) return 0;
   {
     unsigned int clean = slot_slab->FreeMask & slot_slab->CleanMask;
@@ -269,6 +288,8 @@ int AdmissionPoolSlabTakePrivate(ADMISSION_POOL_SLABS *Slabs,
   slot_slab->FreeMask &= ~(1u << slot);
   slot_slab->CleanMask &= ~(1u << slot);
   ++slot_slab->Live;
+  ++Slabs->LiveSlots;
+  NotePacked(Slabs, slot_slab);
   ++Slabs->PrivateCount;
   slot_slab->PrivateOwner[slot] = Lease;
   Lease->Slab = slot_slab;
@@ -325,6 +346,8 @@ int AdmissionPoolSlabGivePrivate(ADMISSION_POOL_SLABS *Slabs,
 
 void AdmissionPoolSlabDrain(ADMISSION_POOL_SLABS *Slabs) {
   if (Slabs == 0 || Slabs->PrivateCount != 0u) return;
+  Slabs->Packed = 0;
+  Slabs->LiveSlots = 0u;
   while (Slabs->List != 0) {
     ADMISSION_POOL_SLAB *s = Slabs->List;
     Slabs->List = s->Next;

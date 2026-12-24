@@ -36,6 +36,8 @@ typedef struct _ADMISSION_POOL_SLAB_STATS {
   /* rc88: slabs a background prefill allocated outside the pool lock and
    * added as empty spares (AdmissionPoolSlabAdopt), and those refused. */
   unsigned long long AdoptedSlabs, AdoptRefusals;
+  /* Whole-list searches for the slab the next slot comes from. */
+  unsigned long long PackWalks;
 } ADMISSION_POOL_SLAB_STATS;
 
 typedef struct _ADMISSION_POOL_SLABS {
@@ -58,6 +60,12 @@ typedef struct _ADMISSION_POOL_SLABS {
   /* Raw private slots are additional to the advertised-segment promise.
    * PrivateCap is fixed before use; zero disables acquisition. */
   unsigned long long PrivateCap, PrivateCount;
+  /* The sum of Live over List. */
+  unsigned long long LiveSlots;
+  /* The slab the last slot came from, or 0. While set it is in List, has a
+   * free slot and is used more than every other slab with one, so it is the
+   * packing choice without a walk of List (and no tie rule applies). */
+  ADMISSION_POOL_SLAB *Packed;
   ADMISSION_POOL_SLAB_STATS Stats;
 } ADMISSION_POOL_SLABS;
 
