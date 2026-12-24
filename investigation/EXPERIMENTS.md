@@ -110919,3 +110919,10 @@ BENCH ADDENDUM (EXP3262):
 - Guest: the EXP3261-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3262.sh sha256 eccf88d49c993d6d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b662211fc.
+
+EXP3262 HARDWARE ACTUAL 2026-12-24T08:04:25Z: INVALID environment (settle cap). No GravityMark process started and no score was seen, so the verdict on 30.0.3111.0 is open.
+- Chain 07:39:43Z to 08:03:30Z, rc=9. Package 30.0.3111.0, kit 423f0f29. The package was bound; suite arm64 126 PASS / 0 FAIL.
+- Stop at 08:02:23Z: the guest had no 4 quiet minutes within the 13 min cap. Windows worked in waves: USO worker, Store packages (event log: a staging of MicrosoftOfficeHub failed at 07:54:44Z), an update scan at 07:56:20Z with 0 updates, then the USO worker and a task change again. EXP3261 needed 11.6 min.
+- The kit prints STD_3111 FAIL with LAUNCH_FAIL-type reasons only because the later steps have no lines. That is not a result of the package.
+- Health: GPU_RESET none. 30.0.3104.0 staged again.
+- Verdict: inconclusive. Next: EXP3263, the same package and gates with a settle cap of 30 min (architect; the minimum of 2 + 4 quiet minutes stays).
