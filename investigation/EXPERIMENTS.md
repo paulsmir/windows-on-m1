@@ -111495,3 +111495,10 @@ EXP3271 ACTUAL 2026-12-24T20:16:49Z:
 - Alive to the end: display, storage, SSH (wire again from 20:13:10Z). No GPU reset, no event 4101, no GPU fault, no BUGCHECK, no crash dump, DWM the same process.
 - CORRECTION to the time of the EXP3270 NOTE: it carries 18:58:00Z but was written before that, at about 18:55Z to 18:56Z. Its content stands.
 - Next: architect decides between a second boot for p8 to p16 with bridge runs and all 16 again. Evidence: EXP3271-fa/evidence.
+
+EXP3271 NOTE 2026-12-24T20:30:21Z (correction to the ACTUAL above):
+- Cause of the lost wired link: the owner says, passed on by the architect, that the Ethernet cable itself had come off. So the cause is physical this time. It is not shown that Restart-NetAdapter or the disable / enable brought the link back; the cable may have been plugged in at the same time. No sign of a driver fault is claimed.
+- Temperature: the highest firmware reading per run was between 48 and 79 C for the runs up to p6, against a limit of 94. For p7 no reading exists.
+- Decision of the architect: EXP3271 is not repeated and not resumed. Verdict stays INCONCLUSIVE for the single factors. The set of all eight shortens the start: frames 2 + 3 were 0.9285 s with all off (p1) and 0.6420 s with all on (p2).
+- Fit of the architect over the runs so far (10 runs, p1 to p7 and earlier ones): frames 2 + 3 B with C -222 +-13 ms, A -27 +-13, D with G -38 +-17; frame time F -0.029 +-0.014 ms, E -0.007 +-0.013, H +0.007 +-0.014. No factor is worse. The own measures of C, D and G fall by 93, 77 and 55 to 70 %. B and C were never apart in p1 to p7 and the own measure of B falls only little, so B is not separated.
+- Next: package 30.0.3119.0 (1640072b9) = 3118 with all eight factors and the tile cache change on by default. One KEEP boot judges the set by its two FULL runs. The kit reads an empty receipt again for up to 60 s and waits for a lost link for up to 15 minutes; a temperature that was read and is above the limit still stops at once.
