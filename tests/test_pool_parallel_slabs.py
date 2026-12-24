@@ -307,11 +307,11 @@ def types(source):
     return '\n'.join(defines) + '\n' + source[begin:end]
 
 
-FUNCS = ('AdmissionPoolAddSlabCost', 'AdmissionPoolAheadBurst', 'AdmissionPoolAheadRefillDue',
+FUNCS = ('AdmissionPoolAddSlabCost', 'AdmissionPoolAheadBurst', 'AdmissionPoolAheadEvent', 'AdmissionPoolAheadSignals', 'AdmissionPoolAheadRefillDue',
          'AdmissionPoolAheadTake', 'AdmissionPoolNewSlab',
          'AdmissionPoolMayGrow', 'AdmissionPoolAheadPressureLocked', 'AdmissionPoolStockAllowed',
          'AdmissionPoolStockRun', 'AdmissionPoolStockHelp', 'AdmissionPoolStockLocked', 'AdmissionPoolReadyDrain',
-         'AdmissionPoolAheadBlocked', 'AdmissionPoolAheadDetachLocked', 'AdmissionPoolAheadFree',
+         'AdmissionPoolAheadBlocked', 'AdmissionPoolAheadEndLocked', 'AdmissionPoolAheadDetachLocked', 'AdmissionPoolAheadFree',
          'AdmissionPoolAheadStep', 'AdmissionMemoryPoolTvbStock', 'AdmissionMemoryPoolTvbStockEnd',
          'AdmissionPoolReserveOnce', 'AdmissionPoolParallelThread', 'AdmissionPoolParallelJoin',
          'AdmissionPoolParallelStart', 'AdmissionPoolAheadQuiesce', 'AdmissionPoolQuiesceRuntime')

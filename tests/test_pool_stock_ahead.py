@@ -163,8 +163,213 @@ int main(void) {
 '''
 
 
+# Wom1PoolStockKeep and the event ring.
+KEEP = (TESTS[:TESTS.index('static volatile LONG done;')] +
+        TESTS[TESTS.index('/* A stock of 200'):TESTS.index('int main(void)')]) + r'''
+#define UNICODE_NAME(n) (!strcmp((n), "Wom1PoolStockEvents"))
+static ULONGLONG ring[70]; static size_t ring_bytes;
+typedef const char *UNICODE_STRING;
+#define ExTryToAcquireFastMutex(m) (ExAcquireFastMutex(m), 1)
+#define RtlInitUnicodeString(u, s) (*(u) = (s))
+#define REG_BINARY 3
+static int ZwSetValueKey(HANDLE k, UNICODE_STRING *n, int t, int type, const void *data, size_t bytes) {
+  (void)k; (void)t; (void)type; assert(!lock_held);
+  if (UNICODE_NAME(*n)) { assert(bytes <= sizeof(ring)); memcpy(ring, data, bytes); ring_bytes = bytes; }
+  return 0;
+}
+static ULONG keep_value;
+#define AdmissionPoolAheadCap(c) 384u
+#define AdmissionPoolAheadRefillOn(c) 0u
+#define AdmissionPoolAheadKeepOn(c) keep_value
+@@EXPORT@@
+static void export(ULONG keep) { keep_value = keep; AdmissionPoolAheadExport(&ctx, 0); }
+#define SETTLE do { advance(QUIET); usleep(20000); } while (0)
+#define GONE (!A.Count && IDLE && !ARMED && !PENDING)
+#define KINDS(k) ({ int n_ = 0; for (ULONGLONG e_ = 0; e_ < A.EventCount && e_ < 16; ++e_) n_ += (ULONG)A.Events[e_].What == (k); n_; })
+/* 100 slabs held, 50 in stock, then HighMemory clears. */
+static void kept(void) {
+  start(3, 384); InterlockedExchange(&A.Keep, 1); assert(reserve(100)); advance(QUIET);
+  UNTIL(IDLE && A.Count == 50); add(&high, 0, 1); UNTIL(!(A.Signals & 1));
+}
+static volatile LONG done;
+static void *user(void *p) {
+  for (int i = 0; i < 120; ++i) {
+    BOOLEAN got = reserve(40 + i % 90); usleep(i % 4 ? 200 : 4000);
+    if (got) unreserve(40 + i % 90);
+  }
+  return p;
+}
+static void *weather(void *p) {
+  for (int i = 0; !InterlockedCompareExchange(&done, 0, 0); ++i) {
+    advance(i % 90 == 89 ? 11000 : 130);
+    add(&high, i % 37 > 3, 1); add(&low, i % 53 == 52, 1);
+    InterlockedExchange(&A.Keep, i % 31 != 30);
+    if (i % 7 == 0) { lock(); AdmissionPoolAheadPressureLocked(&pool); unlock(); }
+    usleep(300);
+  }
+  return p;
+}
+
+int main(void) {
+  /* Kept and usable; nothing new is made while the signal is clear. */
+  kept(); SETTLE; CHECK(A.Count == 50 && LIVE == 150 && !A.Ends[AdmissionPoolAheadNotHigh] && KINDS(AdmissionPoolEventHighClear) == 1);
+  assert(reserve(40)); CHECK(CALLS == 150 && A.Used == 40 && A.Count == 10);
+  InterlockedExchange(&A.Refill, 1); SETTLE; CHECK(CALLS == 150 && A.Stocks == 1);
+  /* The signal returns: the used stock is renewed by the rule of refills. */
+  add(&high, 1, 1); advance(QUIET); UNTIL(IDLE && A.Stocks == 2 && A.Count == 70); CHECK(KINDS(AdmissionPoolEventHighSet) == 2); stop();
+  /* Used to the last slab while clear: the helpers sleep, as without a stock. */
+  kept(); assert(reserve(50)); UNTIL(GONE); CHECK(CALLS == 150 && LIVE == 150); stop();
+
+  /* The signal stays clear for good: the stock still expires. */
+  kept(); advance(ADMISSION_POOL_AHEAD_HOLD_MS); UNTIL(GONE); CHECK(LIVE == 100 && A.Ends[AdmissionPoolAheadExpired] == 1 && KINDS(AdmissionPoolEventDrop) == 1); stop();
+  /* Use renews the ten seconds, and only those. */
+  kept(); advance(ADMISSION_POOL_AHEAD_HOLD_MS - 10); assert(reserve(1)); advance(ADMISSION_POOL_AHEAD_HOLD_MS - 10); usleep(20000);
+  CHECK(A.Count == 49); advance(10); UNTIL(GONE); stop();
+  /* The user leaves. */
+  kept(); unreserve(60); UNTIL(GONE); CHECK(LIVE == 40 && A.Ends[AdmissionPoolAheadShrunk] == 1); stop();
+
+  /* Calls in flight at the clear: each slab goes back once, the rest stay. */
+  for (int i = 0; i < 5; ++i) {
+    half_way(); InterlockedExchange(&A.Keep, 1); usleep(200 * i); add(&high, 0, 1); UNTIL(IDLE && !PENDING);
+    CHECK(A.Count >= 5 && A.Count < 200 && LIVE == 400 + (int)A.Count && A.Made == A.Used + A.Unused + A.Count && A.Ends[AdmissionPoolAheadNotHigh] == 1);
+    usleep(5000); CHECK(A.Ends[AdmissionPoolAheadNotHigh] == 1);
+    advance(ADMISSION_POOL_AHEAD_HOLD_MS); UNTIL(GONE); CHECK(LIVE == 400); stop();
+  }
+
+  /* LowMemory during a keep: by the tick, and asked for by the pressure path. */
+  kept(); add(&low, 1, 1); UNTIL(GONE); CHECK(LIVE == 100 && A.Ends[AdmissionPoolAheadLow] == 1); stop();
+  kept(); lock(); AdmissionPoolAheadPressureLocked(&pool); assert(!A.DropAsked);
+  add(&low, 1, 1); AdmissionPoolAheadPressureLocked(&pool); assert(A.DropAsked); unlock(); UNTIL(GONE); stop();
+  /* A request whose cause is gone again must not block the next one. */
+  kept(); lock(); A.DropAsked = TRUE; unlock(); UNTIL(!A.DropAsked); CHECK(A.Count == 50); stop();
+
+  /* Switched off during a keep: today's rule at once. */
+  kept(); InterlockedExchange(&A.Keep, 0); UNTIL(GONE); CHECK(LIVE == 100 && A.Ends[AdmissionPoolAheadNotHigh] == 1); stop();
+  /* Without a stock the switch changes nothing. */
+  start(3, 384); InterlockedExchange(&A.Keep, 1); add(&high, 0, 1); assert(reserve(100)); advance(QUIET);
+  UNTIL(A.Ends[AdmissionPoolAheadNotHigh] == 1 && !ARMED); CHECK(CALLS == 100); stop();
+  /* Quiesce during a keep. */
+  kept(); stop();
+
+  /* The receipt: switch, order, reasons, and the oldest events leave first. */
+  start(3, 384); export(1); CHECK(LOAD(A.Keep) == 1); assert(ring_bytes == 560 && ring[1] == 560 && ring[2] == 1 && !ring[3] && !ring[6]);
+  assert(reserve(100)); advance(QUIET); UNTIL(IDLE && A.Count == 50); add(&high, 0, 1); UNTIL(!(A.Signals & 1)); add(&low, 1, 1); UNTIL(GONE);
+  export(0); CHECK(!LOAD(A.Keep));
+  { static const ULONGLONG want[5][3] = {{4, 0, 0}, {2, 50, 5}, {3, 50, 0}, {5, 50, 0}, {7 | 4ULL << 32, 50, 0}};
+    assert(ring[0] == 1 && ring[3] == 5 && ring[4] == 1000);
+    for (int e = 0; e < 5; ++e) assert(ring[7 + 4 * e] == want[e][0] && ring[8 + 4 * e] == want[e][1] && ring[9 + 4 * e] == want[e][2] && (!e || ring[6 + 4 * e] > ring[2 + 4 * e]));
+    assert(ring[5] > ring[22] && !ring[26]); }
+  lock(); for (ULONG e = 0; e < 20; ++e) AdmissionPoolAheadEvent(&A, 1, 0, 1000 + e, 0); unlock(); export(0);
+  assert(ring[3] == 25); for (int e = 0; e < 16; ++e) assert(ring[8 + 4 * e] == 1004u + e);
+  stop();
+  /* A short foreground stock leaves no event, a slow one does. */
+  start(3, 0); assert(reserve(100)); CHECK(!A.EventCount); __atomic_store_n(&elapsed, 1000, __ATOMIC_SEQ_CST);
+  assert(reserve(100)); CHECK(A.EventCount == 1 && A.Events[0].What == 1 && A.Events[0].Slabs == 100 && A.Events[0].Us == 1000);
+  __atomic_store_n(&elapsed, 5, __ATOMIC_SEQ_CST); stop();
+
+  /* Everything at once; more rounds until a stock was used. */
+  ULONGLONG used = 0;
+  for (int round = 0; round < 4 || (!used && round < 40); ++round) {
+    pthread_t t[4], w; start(3, 384); InterlockedExchange(&A.Keep, 1); pace = 20; done = 0;
+    pthread_create(&w, 0, weather, 0);
+    for (int i = 0; i < 4; ++i) pthread_create(&t[i], 0, user, 0);
+    for (int i = 0; i < 4; ++i) pthread_join(t[i], 0);
+    InterlockedExchange(&done, 1); pthread_join(w, 0);
+    CHECK(A.Made == A.Used + A.Unused + A.Count); stop(); used += A.Used;
+  }
+  assert(used);
+  return 0;
+}
+'''
+
+# Each fault must fail the KEEP harness.
+FAULTS = {
+    'never expires while HighMemory is clear': ('(reason == AdmissionPoolAheadReasons || keep) && ahead->Count', 'reason == AdmissionPoolAheadReasons && ahead->Count'),
+    'goes on filling': ('  if (keep && ahead->Filling) {', '  if (0) {'),
+    'slab in flight released twice': ('      slab = NULL;\n      if (++ahead->Count', '      if (++ahead->Count'),
+    'stock released twice': ('  ahead->List = NULL;\n', ''),
+    'LowMemory ignored during a keep': ('keep = reason == AdmissionPoolAheadNotHigh &&', 'if (reason == AdmissionPoolAheadLow) reason = AdmissionPoolAheadNotHigh;\n  keep = reason == AdmissionPoolAheadNotHigh &&'),
+    'pressure path ignores LowMemory': ('      Pool->LowMemory != NULL && KeReadStateEvent(Pool->LowMemory) == 0)', '      Pool->LowMemory != NULL)'),
+    'pressure path asks without LowMemory': ('InterlockedCompareExchange(&ahead->Keep, 0, 0) != 0 &&\n      Pool->LowMemory', '0 &&\n      Pool->LowMemory'),
+    'drop request stays set': ('    ahead->DropAsked = FALSE;\n    if (held', '    if (held'),
+    'ring order': ('? ahead->EventCount - ADMISSION_POOL_AHEAD_EVENTS : 0ULL', '? 0ULL : 0ULL'),
+}
+# With the switch off the older harness, written before it, must notice.
+OFF_FAULT = ('         InterlockedCompareExchange(&ahead->Keep, 0, 0) != 0 ? TRUE : FALSE;', '         TRUE;')
+
+
 class StockAhead(unittest.TestCase):
     build = parallel.ParallelSlabs.build
+
+    def keep_harness(self, source):
+        base = parallel.HARNESS[:parallel.HARNESS.index('/*TESTS*/')]
+        for old, new in (('return 5; }', 'return __atomic_load_n(&elapsed, __ATOMIC_SEQ_CST); }'),
+                         ('static ULONGLONG AdmissionPoolElapsedUs(', 'static ULONGLONG elapsed = 5;\nstatic ULONGLONG AdmissionPoolElapsedUs('),
+                         ('static LARGE_INTEGER KeQueryPerformanceCounter(void *p) { (void)p; LARGE_INTEGER x = {1}; return x; }',
+                          'static long long ticks;\nstatic LARGE_INTEGER KeQueryPerformanceCounter(void *p) { LARGE_INTEGER x; if (p) ((LARGE_INTEGER *)p)->QuadPart = 1000; x.QuadPart = __atomic_add_fetch(&ticks, 1, __ATOMIC_SEQ_CST); return x; }')):
+            self.assertEqual(base.count(old), 1)
+            base = base.replace(old, new)
+        export = function(source, 'AdmissionPoolAheadExport').replace('L"', '"')
+        return parallel.fill(base + KEEP.replace('@@EXPORT@@', export), source)
+
+    def test_keep(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        A stock given back when HighMemory clears although the switch is on;
+        one that then never expires, grows, survives LowMemory or the pool's
+        user; a slab in flight at that moment lost or returned twice; a
+        receipt whose events are out of order.
+        """
+        self.build(self.keep_harness(parallel.POOL.read_text()), '-fsanitize=address,undefined')
+
+    def test_keep_no_data_race(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        The ring and the kept stock are shared by users, helpers and the export.
+        """
+        self.build(self.keep_harness(parallel.POOL.read_text()), '-fsanitize=thread')
+
+    def test_keep_planted_faults(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        A harness that would pass whatever the keep rule does.
+        """
+        source = parallel.POOL.read_text()
+
+        def short(text):
+            return text.replace('i_ < 100000', 'i_ < 5000')
+
+        self.build(short(self.keep_harness(source)), '-fsanitize=address')
+        for name, (old, new) in FAULTS.items():
+            with self.subTest(name):
+                self.assertEqual(source.count(old), 1)
+                with self.assertRaises(self.failureException) as caught:
+                    self.build(short(self.keep_harness(source.replace(old, new))), '-fsanitize=address')
+                self.assertNotIn('error:', str(caught.exception))
+        with self.subTest('kept with the switch off'):
+            self.assertEqual(source.count(OFF_FAULT[0]), 1)
+            harness = parallel.HARNESS[:parallel.HARNESS.index('/*TESTS*/')] + TESTS
+            with self.assertRaises(self.failureException) as caught:
+                self.build(short(parallel.fill(harness, source.replace(*OFF_FAULT))))
+            self.assertNotIn('error:', str(caught.exception))
+
+    def test_keep_wiring(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+        The switch must default to off, reach the pool before the helpers
+        exist and at each export, and no registry call may hold the pool lock.
+        """
+        source = parallel.POOL.read_text()
+        reader = function(source, 'AdmissionPoolAheadKeepOn')
+        self.assertIn('ULONG on = 0u;', reader)
+        self.assertIn('L"Wom1PoolStockKeep", &on)) on = 0u;', reader)
+        self.assertEqual(reader.count('IoOpenDeviceRegistryKey'), reader.count('ZwClose(key)'))
+        start = function(source, 'AdmissionPoolDemandStart')
+        self.assertLess(start.index('AdmissionPoolAheadKeepOn(Context)'), start.index('AdmissionPoolParallelStart('))
+        export = function(source, 'AdmissionPoolAheadExport')
+        held = export[export.index('ExTryToAcquireFastMutex'):export.index('ExReleaseFastMutex')]
+        self.assertIn('InterlockedExchange(&pool->Ahead.Keep, (LONG)keep)', held)
+        self.assertNotIn('ZwSetValueKey', held)
 
     def harness(self):
         return parallel.fill(parallel.HARNESS[:parallel.HARNESS.index('/*TESTS*/')] + TESTS, parallel.POOL.read_text())
