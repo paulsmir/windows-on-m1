@@ -356,13 +356,14 @@ class StockAhead(unittest.TestCase):
     def test_keep_wiring(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
-        The switch must default to off, reach the pool before the helpers
+        The switch must default to on, reach the pool before the helpers
         exist and at each export, and no registry call may hold the pool lock.
         """
         source = parallel.POOL.read_text()
         reader = function(source, 'AdmissionPoolAheadKeepOn')
-        self.assertIn('ULONG on = 0u;', reader)
-        self.assertIn('L"Wom1PoolStockKeep", &on)) on = 0u;', reader)
+        self.assertIn('ULONG on = 1u;', reader)
+        self.assertIn('L"Wom1PoolStockKeep", &on)) on = 1u;', reader)
+        self.assertIn('return on != 0u ? 1u : 0u;', reader)
         self.assertEqual(reader.count('IoOpenDeviceRegistryKey'), reader.count('ZwClose(key)'))
         start = function(source, 'AdmissionPoolDemandStart')
         self.assertLess(start.index('AdmissionPoolAheadKeepOn(Context)'), start.index('AdmissionPoolParallelStart('))

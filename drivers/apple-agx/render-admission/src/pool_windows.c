@@ -300,12 +300,13 @@ typedef struct _ADMISSION_POOL_PARALLEL {
  * that ended early is not retried without new use. */
 #define ADMISSION_POOL_AHEAD_REFILL_SLABS 32ULL
 #define ADMISSION_POOL_AHEAD_REFILL_VERSION 1ULL
-/* Keep (REG_DWORD Wom1PoolStockKeep: absent or 0 off, 1 on). HighMemory
+/* Keep (REG_DWORD Wom1PoolStockKeep: absent on, exactly 0 off). HighMemory
  * clear only means "do not allocate aggressively", yet it returned the whole
  * stock: EXP3263 f1 lost 187 slabs shortly before it needed them (frames 2
  * and 3: 1.44 s, 0.93 s with the stock). With the switch on a stock then only
  * stops growing; LowMemory, HOLD_MS without use, a halved pool or a switch
- * still return it. */
+ * still return it. EXP3265, 3.85 GB available at the start: off lost 292-376
+ * slabs in 4 of 4 runs, on none in 4 of 4. */
 /* Wom1PoolStockEvents: the last events of the stocks, always recorded, under
  * the pool lock. A foreground stock shorter than EVENT_MIN_US is left out:
  * a run has about 20 of them and they would push out the rest. */
@@ -2681,18 +2682,18 @@ static ULONG AdmissionPoolAheadRefillOn(ADMISSION_CONTEXT *Context) {
   return on != 0u ? 1u : 0u;
 }
 
-/* REG_DWORD Wom1PoolStockKeep: 1 keeps the stock while HighMemory is clear.
- * Absent or mistyped: 0. */
+/* REG_DWORD Wom1PoolStockKeep: 0 returns the stock when HighMemory clears.
+ * Absent or mistyped: 1. */
 static ULONG AdmissionPoolAheadKeepOn(ADMISSION_CONTEXT *Context) {
   HANDLE key = NULL;
-  ULONG on = 0u;
+  ULONG on = 1u;
   if (Context->PhysicalDeviceObject == NULL ||
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
     return on;
-  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockKeep", &on)) on = 0u;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockKeep", &on)) on = 1u;
   ZwClose(key);
-  return on == 1u ? 1u : 0u;
+  return on != 0u ? 1u : 0u;
 }
 
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics
