@@ -111607,3 +111607,16 @@ EXP3272 HARDWARE ACTUAL 2026-12-24T21:52:31Z: PASS, KEEP. 30.0.3119.0 is the sta
 - Health: resets 0, tdr4101 0, bugcheck lines 0, GPU faults 0, dwm.exe the same process, crash dumps unchanged at 2, clean end. After the extra run the receipts show no reset and no fault. Portal 2 and Counter-Strike not checked.
 - Alive at the end: display, storage, wired network and Wi-Fi, SSH.
 - Verdict: confirmed. 30.0.3119.0 with m1n1 750619fa is standing, 30.0.3113.0 is the fallback (STANDING.json 55e7b003, BASE-3119-bench). The package stays installed and the guest keeps running.
+
+EXP3273 HARDWARE BEFORE 2026-12-24T21:56:01Z: display off for 60 s and on again, PWR12 step U2a, in the running EXP3272 boot. No install, no reboot, no setting changed.
+- Hypothesis: the standing GPU driver survives Windows turning the display off and on.
+- WHY THIS HYPOTHESIS: DxgkDdiSetPowerState returns success and does nothing in the standing driver, so nothing is torn down (PWR12 section 4). Display off worked with the basic display driver (EXP2494). With our GPU driver it has never been run.
+- Single variable: one display-off request (SC_MONITORPOWER), undone by a mouse move after 60 s.
+- WINDOWS CONTRACT: the console display state goes to 0 and back to 1. AGX/ASAHI CONTRACT: the standing m1n1 has no display power command. TRANSLATION: none, the driver accepts the calls. WHAT IS STILL UNKNOWN: whether dxgkrnl, dwm and our flips continue normally afterwards.
+- Pair: GPU 30.0.3119.0 (1640072b9), m1n1 750619fa, Mu 170a91b4, AppleSmc 0.1.0.23, Wi-Fi 0.1.72.0. The sheet was written for GPU 3113; 3119 is standing now.
+- Sheet and tool: power line worktree, commit 9bd9b34e8. display-cycle.ps1 4080470a60259109942d52313d1a255366799e0abb55eb0bcc9010c04a687950, display_power_gate.py a099cf93a5e575e21ad49f97af06d8e3099726672c03c83cc5d5ea065dc43653. The package folder has an older copy of the script without the switch line; the committed one is used.
+- Command: scheduled task in the interactive session, priority 4: display-cycle.ps1 -OffSeconds 60. A small window is drawn and photographed before and after it.
+- Expected: exit 0, no event 4101, SSH up, the desktop draws, dwm.exe the same process. Gate: display_power_gate.py --step off.
+- Stop line: exit 2 or 3, a bugcheck, event 4101. Recovery: no picture and no SSH after 3 min = guest reset, then the standing pair.
+- Not visible to this run: whether the panel light goes out. The sheet expects it to stay lit with this driver.
+- Evidence: .local/experiments/EXP3273-display-cycle.
