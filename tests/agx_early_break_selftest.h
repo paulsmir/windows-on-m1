@@ -88,6 +88,18 @@ eb_block(struct eb_run *r, nir_block *block, enum eb_flow *flow)
          }
          break;
       }
+      case nir_instr_type_tex: { /* any function of its sources */
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         uint32_t hash = 2166136261u;
+         for (unsigned i = 0; i < tex->num_srcs; ++i) {
+            for (unsigned c = 0; c < nir_src_num_components(tex->src[i].src); ++c)
+               hash = (hash ^ r->values[tex->src[i].src.ssa->index * 4 + c].u32) * 16777619u;
+         }
+         memset(out, 0, 4 * sizeof(*out));
+         for (unsigned c = 0; c < def->num_components; ++c)
+            out[c].u32 = hash >> (8 + c);
+         break;
+      }
       default:
          r->failed = true;
       }

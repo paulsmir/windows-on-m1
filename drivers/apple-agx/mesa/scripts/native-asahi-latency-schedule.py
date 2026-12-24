@@ -108,6 +108,11 @@ K1: APPLE_AGX_LOCAL_LOAD_SCHED=1 also spaces shared-memory loads from their
 consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
 within the existing dependency graph and retains every post-RA keep guard.
+
+PARTIAL-UNROLL (default off, APPLE_AGX_PARTIAL_UNROLL=1): four (or three, two)
+steps per trip of a counted loop whose texture reads do not depend on each
+other. NEG-PRODUCT (default off, APPLE_AGX_NEG_PRODUCT=1): the sign of a
+product goes into a factor when a reader cannot take it.
 """
 
 ANCHOR_NODE = '''   /* Instruction this node represents */
@@ -2860,9 +2865,8 @@ agx_win32_mix_keeps(const struct agx_shader_info *mixed, const struct agx_shader
           mixed->preamble_scratch_size <= plain->preamble_scratch_size;
 }
 
-void
-agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
-                       struct agx_shader_part *out)
+static void
+agx_win32_compile_mix(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
 {
    if (!agx_win32_mix_applies(nir)) {
       agx_win32_compile_l1(nir, key, out);
@@ -2889,6 +2893,75 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       free(mixed.binary);
       memcpy(agx_win32_order_receipt, order, sizeof(order));
       memcpy(agx_win32_l1_receipt, l1, sizeof(l1));
+   }
+   ralloc_free(original);
+}
+
+/* PARTIAL-UNROLL may find something: a texture read in a loop */
+static bool
+agx_win32_unroll_applies(nir_shader *nir)
+{
+   if (!agx_win32_partial_unroll_enabled())
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         bool in_loop = false;
+         for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent)
+            in_loop |= n->type == nir_cf_node_loop;
+         nir_foreach_instr(instr, block) {
+            if (in_loop && instr->type == nir_instr_type_tex)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* With up to four steps per trip, else with up to two, else as is. A compile in
+ * which the pass finds no loop is the one as is. */
+void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
+{
+   if (!agx_win32_unroll_applies(nir)) {
+      agx_win32_compile_mix(nir, key, out);
+      return;
+   }
+   nir_shader *original = nir_shader_clone(NULL, nir);
+   uint32_t order[8], l1[9];
+   bool plain = false;
+   for (unsigned copies = 4; copies; copies -= 2) {
+      nir_shader *clone = nir_shader_clone(NULL, original);
+      struct agx_shader_part unrolled;
+      agx_win32_unroll_copies = copies;
+      agx_win32_unrolled = 0;
+      agx_win32_compile_mix(clone, key, &unrolled);
+      agx_win32_unroll_copies = 0;
+      ralloc_free(clone);
+      if (!agx_win32_unrolled) {
+         if (plain)
+            free(out->binary);
+         *out = unrolled;
+         break;
+      }
+      /* the keep receipts belong to the compile that is kept */
+      uint32_t order_unrolled[8], l1_unrolled[9];
+      memcpy(order_unrolled, agx_win32_order_receipt, sizeof(order));
+      memcpy(l1_unrolled, agx_win32_l1_receipt, sizeof(l1));
+      if (!plain) {
+         agx_win32_compile_mix(nir, key, out);
+         memcpy(order, agx_win32_order_receipt, sizeof(order));
+         memcpy(l1, agx_win32_l1_receipt, sizeof(l1));
+         plain = true;
+      }
+      const bool keep = agx_win32_mix_keeps(&unrolled.info, &out->info) &&
+                        unrolled.info.stats.gprs <= out->info.stats.gprs;
+      memcpy(agx_win32_order_receipt, keep ? order_unrolled : order, sizeof(order));
+      memcpy(agx_win32_l1_receipt, keep ? l1_unrolled : l1, sizeof(l1));
+      free(keep ? out->binary : unrolled.binary);
+      if (keep) {
+         *out = unrolled;
+         break;
+      }
    }
    ralloc_free(original);
 }
@@ -4146,6 +4219,472 @@ agx_win32_early_break(nir_shader *nir)
 """
 
 
+# PARTIAL-UNROLL: the atmosphere of GravityMark's planet shader is a loop of 24
+# equal steps, each with one texture read that does not depend on the step
+# before. Every pixel waits 24 times for one texel, and pays the loop control 24
+# times. nir_opt_loop_unroll only unrolls a loop completely, and this one is too
+# long for that. This pass puts up to four steps into one trip when the number
+# of trips is a known multiple: the steps run in the same order with the same
+# operations, only exit tests that are known to be false go. Their texture reads
+# can then be in flight together. The shader is compiled with and without it;
+# the result is kept only if it needs no more registers, spills or scratch and
+# keeps the threads. Off by default (no hardware time yet);
+# APPLE_AGX_PARTIAL_UNROLL=1 (exactly "1", read once) turns it on.
+PARTIAL_UNROLL = r"""#include "compiler/nir/nir_constant_expressions.h"
+
+/* PARTIAL-UNROLL (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_partial_unroll_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_PARTIAL_UNROLL");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+#define AGX_WIN32_UNROLL_TRIPS  1024
+#define AGX_WIN32_UNROLL_INSTRS 384
+
+/* steps per trip for the running compile (0: the pass does nothing), and the
+ * loops it changed */
+static thread_local unsigned agx_win32_unroll_copies, agx_win32_unrolled;
+
+/* loop { head; if (cond) break; tail; } without other control flow */
+struct agx_win32_counted {
+   nir_loop *loop;
+   nir_if *leave;
+   nir_block *entry, *head, *tail;
+
+   /* the phis that decide cond, and their values in the trip looked at */
+   nir_scalar counter[4];
+   nir_const_value value[4];
+   unsigned nr_counters;
+   bool first;
+
+   /* everything cond is computed from */
+   nir_def *part[16];
+   unsigned nr_parts;
+};
+
+static nir_def *
+agx_win32_phi_from(nir_phi_instr *phi, nir_block *pred)
+{
+   nir_foreach_phi_src(src, phi) {
+      if (src->pred == pred)
+         return src->src.ssa;
+   }
+   return NULL;
+}
+
+/* s in the current trip, if constants decide it. Only operations that the
+ * compiler and the GPU compute alike. */
+static bool
+agx_win32_trip_value(struct agx_win32_counted *l, nir_scalar s, unsigned depth, nir_const_value *out)
+{
+   if (nir_scalar_is_const(s)) {
+      *out = nir_scalar_as_const_value(s);
+      return true;
+   }
+   nir_instr *instr = nir_def_instr(s.def);
+   if (!depth || (instr->block != l->head && instr->block != l->tail))
+      return false;
+
+   bool known = false;
+   for (unsigned i = 0; i < l->nr_parts; ++i)
+      known |= l->part[i] == s.def;
+   if (!known) {
+      if (l->nr_parts == ARRAY_SIZE(l->part))
+         return false;
+      l->part[l->nr_parts++] = s.def;
+   }
+
+   if (instr->type == nir_instr_type_phi) {
+      for (unsigned i = 0; i < l->nr_counters; ++i) {
+         if (nir_scalar_equal(l->counter[i], s)) {
+            *out = l->value[i];
+            return true;
+         }
+      }
+      nir_def *start = agx_win32_phi_from(nir_instr_as_phi(instr), l->entry);
+      nir_scalar from = start ? nir_scalar_chase_movs(nir_get_scalar(start, s.comp)) : s;
+      if (!l->first || l->nr_counters == ARRAY_SIZE(l->counter) || !nir_scalar_is_const(from))
+         return false;
+      l->counter[l->nr_counters] = s;
+      *out = l->value[l->nr_counters++] = nir_scalar_as_const_value(from);
+      return true;
+   }
+
+   if (instr->type != nir_instr_type_alu || s.def->num_components != 1)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_inot:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ult:
+   case nir_op_uge:
+      break;
+   case nir_op_fadd:
+   case nir_op_feq:
+   case nir_op_fneu:
+   case nir_op_flt:
+   case nir_op_fge:
+      if (nir_src_bit_size(alu->src[0].src) != 32)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   nir_const_value src[2], *srcs[2] = {&src[0], &src[1]};
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (!agx_win32_trip_value(l, nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]), depth - 1, &src[i]))
+         return false;
+      /* flushed or not: the GPU and nir_eval_const_opcode may differ */
+      if (nir_alu_type_get_base_type(nir_op_infos[alu->op].input_types[i]) == nir_type_float &&
+          src[i].f32 != 0.0f && !isnormal(src[i].f32))
+         return false;
+   }
+   nir_component_mask_t poison = 0;
+   nir_eval_const_opcode(alu->op, out, &poison, 1, nir_src_bit_size(alu->src[0].src), srcs, 0);
+   return !poison;
+}
+
+/* How often head runs, or 0 if that is not known */
+static unsigned
+agx_win32_count_trips(struct agx_win32_counted *l)
+{
+   nir_const_value stop, next[ARRAY_SIZE(l->value)];
+   l->first = true;
+   for (unsigned trip = 1; trip <= AGX_WIN32_UNROLL_TRIPS; ++trip) {
+      if (!agx_win32_trip_value(l, nir_get_scalar(l->leave->condition.ssa, 0), 8, &stop))
+         return 0;
+      if (stop.b)
+         return trip;
+      /* nr_counters may grow while the first trip is looked at */
+      for (unsigned i = 0; i < l->nr_counters; ++i) {
+         nir_def *back = agx_win32_phi_from(nir_def_as_phi(l->counter[i].def), l->tail);
+         if (!back || !agx_win32_trip_value(l, nir_get_scalar(back, l->counter[i].comp), 8, &next[i]))
+            return 0;
+      }
+      memcpy(l->value, next, l->nr_counters * sizeof(next[0]));
+      l->first = false;
+   }
+   return 0;
+}
+
+static bool
+agx_win32_counted_shape(struct agx_win32_counted *l, nir_loop *loop)
+{
+   if (nir_loop_has_continue_construct(loop))
+      return false;
+   nir_cf_node *first = &nir_loop_first_block(loop)->cf_node, *second = nir_cf_node_next(first);
+   if (!second || second->type != nir_cf_node_if)
+      return false;
+   l->loop = loop;
+   l->leave = nir_cf_node_as_if(second);
+   l->entry = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   l->head = nir_cf_node_as_block(first);
+   l->tail = nir_cf_node_as_block(nir_cf_node_next(second));
+   nir_instr *last = nir_block_last_instr(l->head);
+   return last && last->type != nir_instr_type_phi && l->tail == nir_loop_last_block(loop) && !nir_block_ends_in_jump(l->tail) &&
+          nir_block_num_preds(l->head) == 2 && agx_win32_only_break(l->leave);
+}
+
+struct agx_win32_step_scan {
+   BITSET_WORD *slow; /* defs that wait for memory of this step or an earlier one */
+   bool any, changed;
+};
+
+static bool
+agx_win32_reads_slow(nir_src *src, void *data)
+{
+   struct agx_win32_step_scan *scan = data;
+   scan->any |= BITSET_TEST(scan->slow, src->ssa->index);
+   return true;
+}
+
+/* A step reads a texture at a place that no earlier read decides, and does
+ * nothing but arithmetic and reads. Counts the instructions of a step. */
+static bool
+agx_win32_steps_independent(nir_function_impl *impl, struct agx_win32_counted *l, unsigned *instrs)
+{
+   nir_block *blocks[2] = {l->head, l->tail};
+   nir_index_ssa_defs(impl);
+   struct agx_win32_step_scan scan = {.slow = rzalloc_array(NULL, BITSET_WORD, BITSET_WORDS(impl->ssa_alloc))};
+   bool ok = true, independent = false;
+   *instrs = 0;
+   for (unsigned b = 0; b < 2; ++b) {
+      nir_foreach_instr(instr, blocks[b]) {
+         switch (instr->type) {
+         case nir_instr_type_alu:
+         case nir_instr_type_tex:
+            ++*instrs;
+            break;
+         case nir_instr_type_phi:
+         case nir_instr_type_load_const:
+         case nir_instr_type_undef:
+            break;
+         case nir_instr_type_intrinsic:
+            ++*instrs;
+            ok &= nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr));
+            break;
+         default:
+            ok = false;
+         }
+      }
+   }
+   do {
+      scan.changed = independent = false;
+      for (unsigned b = 0; b < 2; ++b) {
+         nir_foreach_instr(instr, blocks[b]) {
+            nir_def *def = nir_instr_def(instr);
+            scan.any = false;
+            nir_foreach_src(instr, agx_win32_reads_slow, &scan);
+            if (instr->type == nir_instr_type_tex) {
+               independent |= !scan.any;
+               scan.any = true;
+            }
+            if (def && scan.any && !BITSET_TEST(scan.slow, def->index)) {
+               BITSET_SET(scan.slow, def->index);
+               scan.changed = true;
+            }
+         }
+      }
+   } while (scan.changed);
+   ralloc_free(scan.slow);
+   return ok && independent;
+}
+
+/* Only the exit test needs the counter */
+static bool
+agx_win32_counter_is_private(struct agx_win32_counted *l)
+{
+   for (unsigned i = 0; i < l->nr_parts; ++i) {
+      nir_foreach_use_including_if(use, l->part[i]) {
+         if (nir_src_is_if(use)) {
+            if (nir_src_use_if(use) != l->leave)
+               return false;
+            continue;
+         }
+         nir_def *reader = nir_instr_def(nir_src_use_instr(use));
+         bool ours = false;
+         for (unsigned p = 0; p < l->nr_parts; ++p)
+            ours |= l->part[p] == reader;
+         if (!ours)
+            return false;
+      }
+   }
+   return true;
+}
+
+/* Count the trips of the new loop in an integer; the old counter and its steps
+ * then are dead code */
+static void
+agx_win32_new_counter(struct agx_win32_counted *l, unsigned trips)
+{
+   nir_builder b = nir_builder_at(nir_after_block(l->entry));
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   b.cursor = nir_after_block(l->head);
+   nir_def *next = nir_iadd_imm(&b, &phi->def, 1);
+   nir_phi_instr_add_src(phi, l->entry, zero);
+   nir_phi_instr_add_src(phi, l->tail, next);
+   nir_instr_insert(nir_before_block(l->head), &phi->instr);
+   nir_src_rewrite(&l->leave->condition, nir_ieq_imm(&b, next, trips));
+}
+
+static nir_def *
+agx_win32_copy_of(struct hash_table *copies, nir_def *def)
+{
+   struct hash_entry *entry = _mesa_hash_table_search(copies, def);
+   return entry ? entry->data : def;
+}
+
+/* The instructions of the loop become the last step of a trip; the steps
+ * before it are copies in front of them. */
+static void
+agx_win32_unroll_steps(nir_function_impl *impl, struct agx_win32_counted *l, unsigned copies)
+{
+   void *mem = ralloc_context(NULL);
+   struct util_dynarray step, phis, uses;
+   util_dynarray_init(&step, mem);
+   util_dynarray_init(&phis, mem);
+   util_dynarray_init(&uses, mem);
+   nir_block *blocks[2] = {l->head, l->tail};
+   for (unsigned b = 0; b < 2; ++b) {
+      nir_foreach_instr(instr, blocks[b]) {
+         if (instr->type == nir_instr_type_phi)
+            util_dynarray_append(&phis, nir_instr_as_phi(instr));
+         else
+            util_dynarray_append(&step, instr);
+      }
+   }
+   /* what reads a phi now belongs to the last step or stands behind the loop */
+   util_dynarray_foreach(&phis, nir_phi_instr *, phi) {
+      nir_foreach_use_including_if(use, &(*phi)->def)
+         util_dynarray_append(&uses, use);
+   }
+
+   nir_instr *first = *(nir_instr **)util_dynarray_begin(&step);
+   struct hash_table *now = _mesa_pointer_hash_table_create(mem);
+   for (unsigned copy = 0; copy < copies; ++copy) {
+      struct hash_table *before = now;
+      if (copy) {
+         now = _mesa_pointer_hash_table_create(mem);
+         util_dynarray_foreach(&phis, nir_phi_instr *, phi) {
+            nir_def *back = agx_win32_phi_from(*phi, l->tail);
+            _mesa_hash_table_insert(now, &(*phi)->def, agx_win32_copy_of(before, back));
+         }
+      }
+      if (copy + 1 < copies) {
+         util_dynarray_foreach(&step, nir_instr *, instr)
+            nir_instr_insert_before(first, nir_instr_clone_deep(impl->function->shader, *instr, now));
+      }
+   }
+   util_dynarray_foreach(&uses, nir_src *, use)
+      nir_src_rewrite(*use, agx_win32_copy_of(now, (*use)->ssa));
+   ralloc_free(mem);
+}
+
+static bool
+agx_win32_partial_unroll_list(nir_function_impl *impl, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         progress |= agx_win32_partial_unroll_list(impl, &nir_cf_node_as_if(node)->then_list);
+         progress |= agx_win32_partial_unroll_list(impl, &nir_cf_node_as_if(node)->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         struct agx_win32_counted l = {0};
+         unsigned instrs;
+         if (!agx_win32_counted_shape(&l, loop)) {
+            progress |= agx_win32_partial_unroll_list(impl, &loop->body);
+            continue;
+         }
+         const unsigned trips = agx_win32_count_trips(&l);
+         if (!trips || !agx_win32_steps_independent(impl, &l, &instrs))
+            continue;
+         for (unsigned copies = agx_win32_unroll_copies; copies >= 2; --copies) {
+            if (trips % copies || trips == copies || copies * instrs > AGX_WIN32_UNROLL_INSTRS)
+               continue;
+            const bool private_counter = agx_win32_counter_is_private(&l);
+            agx_win32_unroll_steps(impl, &l, copies);
+            if (private_counter)
+               agx_win32_new_counter(&l, trips / copies);
+            ++agx_win32_unrolled;
+            progress = true;
+            break;
+         }
+      }
+   }
+   return progress;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-partial-unroll calls it. */
+bool agx_win32_partial_unroll(nir_shader *nir, unsigned copies);
+bool
+agx_win32_partial_unroll(nir_shader *nir, unsigned copies)
+{
+   if (!agx_win32_partial_unroll_enabled() || !copies)
+      return false;
+   bool progress = false;
+   agx_win32_unroll_copies = copies;
+   nir_foreach_function_impl(impl, nir) {
+      const bool changed = agx_win32_partial_unroll_list(impl, &impl->body);
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+"""
+
+
+# NEG-PRODUCT: nir_opt_algebraic moves a negation out of a multiply. A select,
+# a minimum, a phi or a texture coordinate cannot take a negated source on this
+# GPU, so the negation then costs a move; the multiply takes it for nothing.
+# GravityMark's planet shader pays two such moves in each of its 24 atmosphere
+# steps. -(a * b) and (-a) * b are the same number, sign of zero included. This
+# pass runs after the last algebraic pass. Off by default (no hardware time
+# yet); APPLE_AGX_NEG_PRODUCT=1 (exactly "1", read once) turns it on.
+NEG_PRODUCT = r"""/* NEG-PRODUCT (native-asahi-latency-schedule.py). Read once. */
+static bool
+agx_win32_neg_product_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_NEG_PRODUCT");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+/* A reader of def that has no negated form of this source */
+static bool
+agx_win32_needs_plain(nir_def *def)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
+         return true;
+      nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
+      const unsigned i = container_of(use, nir_alu_src, src) - alu->src;
+      if (alu->op == nir_op_fmin_agx || alu->op == nir_op_fmax_agx ||
+          nir_alu_type_get_base_type(nir_op_infos[alu->op].input_types[i]) != nir_type_float)
+         return true;
+   }
+   return false;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-neg-product calls it. */
+bool agx_win32_neg_product(nir_shader *nir);
+bool
+agx_win32_neg_product(nir_shader *nir)
+{
+   if (!agx_win32_neg_product_enabled())
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *neg = nir_instr_as_alu(instr);
+            if (neg->op != nir_op_fneg || neg->def.bit_size != 32 || neg->def.num_components != 1)
+               continue;
+            nir_scalar product = nir_scalar_chase_alu_src(nir_get_scalar(&neg->def, 0), 0);
+            if (!nir_scalar_is_alu(product) || nir_scalar_alu_op(product) != nir_op_fmul ||
+                product.def->num_components != 1 || !list_is_singular(&product.def->uses) ||
+                !agx_win32_needs_plain(&neg->def))
+               continue;
+            nir_alu_instr *mul = nir_def_as_alu(product.def);
+            const unsigned i = nir_src_is_const(mul->src[0].src) ? 1 : 0;
+            nir_builder b = nir_builder_at(nir_before_instr(&mul->instr));
+            nir_def *factor = nir_fneg(&b, nir_mov_scalar(&b, nir_scalar_chase_alu_src(product, i)));
+            nir_alu_src_rewrite_scalar(&mul->src[i], nir_get_scalar(factor, 0));
+            nir_def_rewrite_uses(&neg->def, &mul->def);
+            nir_instr_remove(&neg->instr);
+            changed = true;
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+"""
+
+
 # REPEAT-BARRIER: of two identical barriers of one block with only address
 # arithmetic between them the second orders nothing new. nir_opt_combine_barriers
 # joins them only when no instruction at all stands between; GravityMark's sort
@@ -4606,7 +5145,7 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + EARLY_BREAK + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT + TRI_MERGE +
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + EARLY_BREAK + PARTIAL_UNROLL + NEG_PRODUCT + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT + TRI_MERGE +
                 'static void\nagx_optimize_nir(')
     text = once(text, '''   /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -4638,6 +5177,11 @@ def project_compile(text):
    /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
     * isub but before shifts are lowered.
 ''')
+    text = once(text, '''   NIR_PASS(_, nir, agx_nir_fuse_selects);
+''', '''   NIR_PASS(_, nir, agx_nir_fuse_selects);
+   /* NEG-PRODUCT (native-asahi-latency-schedule.py) */
+   NIR_PASS(_, nir, agx_win32_neg_product);
+''')
     text = once(text, '''static agx_instr *
 agx_fminmax_to(''', ABS_MINMAX + '''static agx_instr *
 agx_fminmax_to(''')
@@ -4667,6 +5211,14 @@ agx_fminmax_to(''')
    /* EARLY-BREAK (native-asahi-latency-schedule.py): ifs small enough for a
     * select are gone */
    NIR_PASS(_, nir, agx_win32_early_break);
+   /* PARTIAL-UNROLL (native-asahi-latency-schedule.py) */
+   bool partial_unroll = false;
+   NIR_PASS(partial_unroll, nir, agx_win32_partial_unroll, agx_win32_unroll_copies);
+   if (partial_unroll) {
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_cse);
+   }
 
    NIR_PASS(_, nir, nir_opt_load_store_vectorize,
 ''')
