@@ -5152,6 +5152,217 @@ agx_win32_early_break(nir_shader *nir)
 """
 
 
+# NEST-IF: `if (a) { T; p = x; } else { p = false; } if (p) { R }`, the form a
+# chain of early-out tests has after inlining, runs an else, a constant and a
+# pop per test and then asks p again. When the empty side settles the second if,
+# R goes to the end of T: `if (a) { T; if (x) { R } }`, as Apple's compiler has
+# it (14 plane tests in GravityMark's 97efffb3 and b1db88bf). The second if then
+# stands behind the next test of the chain, so the walk nests all of them. The
+# same invocations run R together, before and after. Compute only.
+# APPLE_AGX_NEST_IF=1 (exactly, read once) turns it on; default off.
+NEST_IF = r"""
+/* NEST-IF (native-asahi-latency-schedule.py) */
+static bool
+agx_win32_nest_if_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_NEST_IF");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+/* ifs moved in the last compile of this thread; receipt measure-d3d12-nest-if */
+static thread_local uint32_t agx_win32_nest_count;
+uint32_t agx_win32_nest_end(void);
+uint32_t
+agx_win32_nest_end(void)
+{
+   const uint32_t count = agx_win32_nest_count;
+   agx_win32_nest_count = 0;
+   return count;
+}
+
+static bool
+agx_win32_node_inside(nir_cf_node *node, nir_cf_node *parent)
+{
+   for (; node; node = node->parent) {
+      if (node == parent)
+         return true;
+   }
+   return false;
+}
+
+/* def as it was when merge was entered from pred */
+static nir_def *
+agx_win32_value_from(nir_def *def, nir_block *merge, nir_block *pred)
+{
+   if (nir_def_block(def) != merge || nir_def_instr_type(def) != nir_instr_type_phi)
+      return def;
+   nir_foreach_phi_src(src, nir_def_as_phi(def)) {
+      if (src->pred == pred)
+         return src->src.ssa;
+   }
+   UNREACHABLE("phi without its predecessor");
+}
+
+static bool
+agx_win32_nest_one(nir_function_impl *impl, nir_if *nif)
+{
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_cf_node *node = nir_cf_node_next(&merge->cf_node);
+   if (!node || node->type != nir_cf_node_if)
+      return false;
+   nir_if *second = nir_cf_node_as_if(node);
+   nir_block *behind = nir_cf_node_as_block(nir_cf_node_next(node));
+
+   for (unsigned side = 0; side < 2; ++side) {
+      /* side 0: the else is empty; 1: the then */
+      nir_block *empty = side ? nir_if_first_then_block(nif) : nir_if_first_else_block(nif);
+      nir_block *empty_last = side ? nir_if_last_then_block(nif) : nir_if_last_else_block(nif);
+      nir_block *body_last = side ? nir_if_last_else_block(nif) : nir_if_last_then_block(nif);
+      struct exec_list *body = side ? &nif->else_list : &nif->then_list;
+      uint64_t taken;
+      if (empty != empty_last || !agx_win32_only_constants(empty) || nir_block_ends_in_jump(body_last) ||
+          !agx_win32_const_from(nir_get_scalar(second->condition.ssa, 0), merge, empty, 8, &taken))
+         continue;
+      /* where the empty side goes there must be nothing to do */
+      nir_block *idle = taken ? nir_if_first_then_block(second) : nir_if_first_else_block(second);
+      if (idle != (taken ? nir_if_last_then_block(second) : nir_if_last_else_block(second)) ||
+          !agx_win32_only_constants(idle))
+         continue;
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_instr *last = nir_block_last_instr(block);
+         if (last && last->type == nir_instr_type_jump) {
+            nir_cf_node *loop = &block->cf_node;
+            while (loop && loop->type != nir_cf_node_loop)
+               loop = loop->parent;
+            if (!loop || !agx_win32_node_inside(loop, node) || nir_instr_as_jump(last)->type > nir_jump_continue ||
+                nir_instr_as_jump(last)->type < nir_jump_break)
+               return false; /* leaves the second if */
+         }
+      }
+      /* merge moves with the second if: arithmetic only, for its use only */
+      nir_foreach_instr(instr, merge) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         if (instr->type != nir_instr_type_alu && instr->type != nir_instr_type_load_const &&
+             instr->type != nir_instr_type_undef)
+            return false;
+         nir_foreach_use_including_if(use, nir_instr_def(instr)) {
+            nir_cf_node *at = nir_src_is_if(use) ? &nir_src_use_if(use)->cf_node
+                                                 : &nir_src_use_instr(use)->block->cf_node;
+            if (!agx_win32_node_inside(at, node) &&
+                (nir_src_is_if(use) || nir_src_use_instr(use)->block != merge ||
+                 nir_src_use_instr(use)->type == nir_instr_type_phi))
+               return false;
+         }
+      }
+
+      /* what is read behind the second if: {value in its then, in its else,
+       * on the empty side} */
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      struct { nir_def *hold, *sides[2], *none; } out[32];
+      unsigned count = 0;
+      if (exec_list_length(&behind->instr_list) > 0) {
+         nir_foreach_phi(phi, behind)
+            ++count;
+      }
+      if (count > ARRAY_SIZE(out))
+         return false;
+      count = 0;
+      nir_foreach_phi_safe(phi, behind) {
+         nir_foreach_phi_src(src, phi) {
+            const bool other = src->pred == nir_if_last_else_block(second);
+            out[count].sides[other] = agx_win32_value_from(src->src.ssa, merge, body_last);
+            if (src->pred == idle)
+               out[count].none = agx_win32_value_from(src->src.ssa, merge, empty);
+         }
+         out[count].hold = nir_undef(&b, phi->def.num_components, phi->def.bit_size);
+         nir_def_rewrite_uses(&phi->def, out[count++].hold);
+         nir_instr_remove(&phi->instr);
+      }
+      /* constants of the idle side are read from both sides now */
+      nir_foreach_instr_safe(instr, idle)
+         nir_instr_move(nir_before_cf_node(&nif->cf_node), instr);
+
+      nir_foreach_phi(phi, merge) {
+         nir_def *value = agx_win32_value_from(&phi->def, merge, body_last);
+         nir_foreach_use_including_if_safe(use, &phi->def) {
+            nir_cf_node *at = nir_src_is_if(use) ? &nir_src_use_if(use)->cf_node
+                                                 : &nir_src_use_instr(use)->block->cf_node;
+            if (agx_win32_node_inside(at, node) ||
+                (!nir_src_is_if(use) && nir_src_use_instr(use)->block == merge &&
+                 nir_src_use_instr(use)->type != nir_instr_type_phi))
+               nir_src_rewrite(use, value);
+         }
+      }
+      nir_foreach_instr_safe(instr, merge) {
+         if (instr->type != nir_instr_type_phi)
+            nir_instr_move(nir_after_cf_list(body), instr);
+      }
+      /* a NaN must keep its answer when the condition is folded into the test */
+      agx_win32_keep_nan(nir_get_scalar(second->condition.ssa, 0), 8);
+
+      nir_cf_list moved;
+      nir_cf_extract(&moved, nir_before_cf_node(node), nir_after_cf_node(node));
+      nir_cf_reinsert(&moved, nir_after_cf_list(body));
+      for (unsigned i = 0; i < count; ++i) {
+         b.cursor = nir_after_cf_list(body);
+         nir_def *inner = nir_if_phi(&b, out[i].sides[0], out[i].sides[1]);
+         b.cursor = nir_after_phis(nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node)));
+         nir_def *outer = side ? nir_if_phi(&b, out[i].none, inner) : nir_if_phi(&b, inner, out[i].none);
+         nir_def_rewrite_uses(out[i].hold, outer);
+         nir_instr_remove(nir_def_instr(out[i].hold));
+      }
+      ++agx_win32_nest_count;
+      return true;
+   }
+   return false;
+}
+
+static bool
+agx_win32_nest_list(nir_function_impl *impl, struct exec_list *list)
+{
+   bool progress = false, again;
+   do {
+      again = false;
+      foreach_list_typed(nir_cf_node, node, node, list) {
+         if (node->type == nir_cf_node_loop) {
+            progress |= agx_win32_nest_list(impl, &nir_cf_node_as_loop(node)->body);
+         } else if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            if (agx_win32_nest_one(impl, nif)) {
+               progress = again = true;
+               break; /* the list changed */
+            }
+            progress |= agx_win32_nest_list(impl, &nif->then_list);
+            progress |= agx_win32_nest_list(impl, &nif->else_list);
+         }
+      }
+   } while (again);
+   return progress;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-nest-if calls it. */
+bool agx_win32_nest_if(nir_shader *nir);
+bool
+agx_win32_nest_if(nir_shader *nir)
+{
+   agx_win32_nest_count = 0;
+   if (!agx_win32_nest_if_enabled() || nir->info.stage != MESA_SHADER_COMPUTE)
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      const bool changed = agx_win32_nest_list(impl, &impl->body);
+      progress |= nir_progress(changed, impl, nir_metadata_none);
+   }
+   return progress;
+}
+"""
+
+
 # PARTIAL-UNROLL: the atmosphere of GravityMark's planet shader is a loop of 24
 # equal steps, each with one texture read that does not depend on the step
 # before. Every pixel waits 24 times for one texel, and pays the loop control 24
@@ -6078,7 +6289,7 @@ def project_compile(text):
     for anchor, new in DIAG_CUT_MARKS:
         text = once(text, anchor, new)
     text = once(text, 'static void\nagx_optimize_nir(',
-                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + EARLY_BREAK + PARTIAL_UNROLL + NEG_PRODUCT + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT + TRI_MERGE +
+                SHARED_VECTORIZE + SHARED_FORWARD + SHARED_LOAD_CSE + SPEC_GUARDED + REMAT + KNOWN_SELECT + EARLY_BREAK + NEST_IF + PARTIAL_UNROLL + NEG_PRODUCT + REPEAT_BARRIER + FLUSH_ONCE + LOOP_PRODUCT + TRI_MERGE +
                 'static void\nagx_optimize_nir(')
     text = once(text, '''   /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -6203,6 +6414,14 @@ agx_fminmax_to(''')
                           (agx_win32_shared_load_vectorize() ||
                            agx_win32_shared_store_vectorize())) ? nir_var_mem_shared : 0),
                .callback = agx_win32_mem_vectorize_cb,''')
+    # after the last pass that turns ifs into selects: those stay as they were
+    text = once(text, '''   NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
+   NIR_PASS(_, nir, nir_lower_int64);
+''', '''   NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
+   /* NEST-IF (native-asahi-latency-schedule.py) */
+   NIR_PASS(_, nir, agx_win32_nest_if);
+   NIR_PASS(_, nir, nir_lower_int64);
+''')
     return text
 
 

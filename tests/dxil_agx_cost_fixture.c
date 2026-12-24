@@ -76,6 +76,7 @@
 #include "genxml/agx_pack.h"
 
 #include "agx_early_break_selftest.h"
+#include "agx_nest_if_selftest.h"
 #include "agx_planet_ps_selftest.h"
 
 /* --production: dxil_agx_cost_gallium.c */
@@ -1564,6 +1565,13 @@ agx_win32_order_end(uint32_t out[8])
    return 0;
 }
 
+/* NEST-IF receipt (weak default: the pinned compiler has none) */
+__attribute__((weak)) uint32_t
+agx_win32_nest_end(void)
+{
+   return 0;
+}
+
 /* SHARED-INDEX receipt (weak default: the pinned compiler has none) */
 __attribute__((weak)) uint32_t
 agx_win32_index_end(void)
@@ -1928,6 +1936,8 @@ main(int argc, char **argv)
       return selftest_flush_once();
    if (argc > 1 && !strcmp(argv[1], "--selftest-shared-narrow"))
       return selftest_shared_narrow(argc > 2);
+   if (argc > 1 && !strcmp(argv[1], "--selftest-nest-if"))
+      return selftest_nest_if();
    if (argc > 1 && !strcmp(argv[1], "--selftest-shared-index"))
       return selftest_shared_index(argc > 2);
    if (argc > 1 && !strcmp(argv[1], "--selftest-index-masks"))
@@ -2197,6 +2207,9 @@ translated:
       const uint32_t indexed = agx_win32_index_end(); /* 0 unless APPLE_AGX_SHARED_INDEX=1 changed the kernel */
       if (indexed)
          printf("INDEXED %u\n", indexed);
+      const uint32_t nested = agx_win32_nest_end(); /* 0 unless APPLE_AGX_NEST_IF=1 changed the kernel */
+      if (nested)
+         printf("NESTED %u\n", nested);
       if (narrowed)
          printf("NARROWED %u code %08x\n", narrowed, code);
    }
