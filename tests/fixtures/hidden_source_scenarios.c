@@ -159,6 +159,7 @@ static void ticking(void) {
   if (AppleAgxVsyncDeadline(&r.Timeline, &at) && at <= fakeNow) {
     fakeIrql = 2; r.TimerArmed = 0; AdmissionScanoutTimerDpc(&r.VsyncDpc, &r, 0, 0); fakeIrql = 0; }
 }
+static void show_tick(void) { unsigned o = fakeIrql; fakeIrql = 2; r.TimerArmed = 0; AdmissionScanoutTimerDpc(&r.VsyncDpc, &r, 0, 0); fakeIrql = o; }
 static void refreshes(unsigned n) { while (n--) refresh(); }
 static int black(void) {
   return b.shown.count == 1 && b.shown.offset[0] == BLACK && b.shown.width == 64 &&
@@ -411,6 +412,24 @@ int main(int argc, char **argv) {
   refresh(); assert(last_type == DXGK_INTERRUPT_CRTC_VSYNC && last_address == (LONG64)NEW && black());
   AdmissionScanoutForget(&c, &allocations[1], 0); assert(!c.HiddenSource.HeldDropped);
   AdmissionScanoutForget(&c, &allocations[1], 1); visibility(1); refresh(); assert(black()); settled();
+  /* The tick that shows the held picture falls into its destruction: the
+   * destroyed one is never sent, whichever comes first. */
+  boot(layers); assert(!flip(OLD, 0, 10)); refresh(); visibility(0); mode_commit(); assert(!flip(NEW, 1, 20)); refresh();
+  { unsigned n = b.presents; fakeNow += 6000000; between = show_tick;
+    AdmissionScanoutForget(&c, &allocations[1], 1); assert(c.HiddenSource.HeldDropped == 1 && b.presents == n);
+    between = 0; refreshes(3); assert(black() && b.presents == n && !c.HiddenSource.ForcedShows); }
+  assert(!flip(THIRD, 2, 21)); refreshes(40); assert(shows(THIRD)); settled();
+  /* Destroyed on the panel, before any hide: a hide does not keep it. */
+  boot(layers); assert(!(layers ? set3(OLD, 10, NOT, 0) : flip(OLD, 0, 10))); refresh();
+  AdmissionScanoutForget(&c, &allocations[1], 1); visibility(0); visibility(1); refresh(); assert(shows(OLD));
+  AdmissionScanoutForget(&c, &allocations[0], 0); visibility(0); visibility(1); refresh(); assert(shows(OLD));
+  AdmissionScanoutForget(&c, &allocations[0], 1); visibility(0); visibility(1); refresh(); assert(black());
+  assert(!flip(NEW, 1, 30)); refresh(); assert(shows(NEW)); visibility(0); visibility(1); refresh(); assert(shows(NEW)); settled();
+  /* A move that lost the race to the show or to a program drops nothing. */
+  { ADMISSION_SCANOUT_FORGET_ARGS lost = {&r, &allocations[1], 0};
+    LONG n = c.HiddenSource.HeldDropped; assert(AdmissionScanoutForgetSync(&lost)); visibility(0); visibility(1); refresh(); assert(shows(NEW));
+    visibility(0); assert(!flip(NEW, 1, 31) && AdmissionScanoutForgetSync(&lost) && c.HiddenSource.HeldDropped == n);
+    refresh(); visibility(1); refresh(); assert(shows(NEW)); settled(); }
   /* A mode commit without a program: nothing old comes back. */
   boot(layers); assert(!flip(OLD, 0, 10)); refresh(); visibility(0); mode_commit(); visibility(1); refresh(); assert(black()); settled();
   puts("eviction, destruction and a show without a new frame PASS");
@@ -464,6 +483,16 @@ int main(int argc, char **argv) {
     assert(!set3(NEW, 74, THIRD, 75)); refresh(); assert(b.shown.count == 2); settled();
     /* Only the other plane listed after the hide: the primary is not on. */
     visibility(0); assert(black() && !set3(NOT, 0, OLD, 76)); refresh(); visibility(1); refresh(); assert(shows(OLD)); settled();
+    /* Destroyed on the panel, sent as planes: a hide does not keep it, nor
+     * after it was shown again; one of an older flip changes nothing. */
+    assert(!set3(NEW, 81, OLD, 82)); refresh(); AdmissionScanoutForget(&c, &allocations[2], 1); visibility(0); visibility(1); refresh(); assert(shows(NEW));
+    AdmissionScanoutForget(&c, &allocations[1], 1); visibility(0); visibility(1); refresh(); assert(black());
+    assert(!set3(THIRD, 83, NOT, 0)); refresh(); assert(shows(THIRD)); assert(!set3(NEW, 84, OLD, 85)); refresh(); assert(b.shown.count == 2);
+    AdmissionScanoutForget(&c, &allocations[2], 1); visibility(0); visibility(1); refresh(); assert(shows(NEW)); settled();
+    assert(!set3(NEW, 86, OLD, 87)); refresh(); AdmissionScanoutForget(&c, &allocations[1], 1); visibility(0); visibility(1); refresh(); assert(black()); settled();
+    /* An address flip after planes: they are not on the panel any more. */
+    assert(!set3(NEW, 88, 0, 89)); refresh(); assert(shows(NEW) && !flip(THIRD, 2, 0)); refresh(); assert(shows(THIRD));
+    AdmissionScanoutForget(&c, &allocations[1], 1); visibility(0); visibility(1); refresh(); assert(shows(THIRD)); settled();
     /* A V3 flip before the vsync of a hidden address. */
     visibility(0); assert(!program(NEW, 1)); r.Panel.DeferredValid = 0; visibility(1); assert(!set3(OLD, 77, THIRD, 78)); meanwhile();
     refresh(); refresh(); assert(b.shown.count == 2 && last_type == DXGK_INTERRUPT_CRTC_VSYNC && last_address == (LONG64)OLD); settled();
