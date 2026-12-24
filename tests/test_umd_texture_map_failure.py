@@ -81,6 +81,7 @@ static void release_transfer(void *p) { ++released; free(p); }
 #define FREE(p) release_transfer(p)
 static void *agx_map_texture_cpu(struct agx_resource *rsrc, unsigned level, unsigned z)
 @@HELPER@@
+#define agx_win32_tile_cached(...) false /* tests/test_d3d12_tile_cached.py runs the real one */
 static void agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
 @@UNMAP@@
 int main(void) {

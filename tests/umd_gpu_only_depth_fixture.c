@@ -96,6 +96,7 @@ static void agx_blit(struct pipe_context *p, const struct pipe_blit_info *b) {
    if(src==&gpu) pending_read=true;
    ++blits;
 }
+#define agx_win32_tile_cached(...) false /* tests/test_d3d12_tile_cached.py runs the real one */
 /* ACTUAL_TRANSFER_SOURCE */
 int main(void) {
    struct pipe_screen screen={.resource_create=create,.resource_destroy=destroy};

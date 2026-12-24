@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Diagnostics are outside this replay; RC5 tests their production bodies.
 #define owner_watch_resource(...) ((void)0)
 #include <cassert>
@@ -19,6 +20,7 @@ struct AGX_D3D12_OWNER {pipe_context *Context;unsigned PendingCopies;pipe_screen
 static void AgxWin32AsahiResourceRelease(pipe_resource **resource) {*resource=nullptr;}
 struct OwnerLock {explicit OwnerLock(AGX_D3D12_OWNER *) {}}; /* the owner lock (EXP1824) is not a fixture boundary */
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *, HRESULT) {} // receipt sink
+static int AgxWin32TileCachedEnabled(void) {const char *v=getenv("APPLE_AGX_D3D12_TILE_CACHED");return v&&v[0]=='1'&&!v[1];} // agx_win32_tile_cached.h
 /* ACTUAL_COPY_RECORD */
 /* C53 T2D: no reserved textures here (their staging path: the HW2 self-test) */
 static bool reserved_texture(pipe_resource *) { return false; }

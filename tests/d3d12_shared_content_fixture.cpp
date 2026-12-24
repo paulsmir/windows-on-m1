@@ -53,6 +53,7 @@ struct AGX_D3D12_BUFFER {void *Resource; unsigned long long GpuVa,Bytes;};
 struct AGX_D3D12_OWNER {pipe_context *Context; unsigned PendingCopies; pipe_screen *Screen; pipe_resource *UploadStaging,*DownloadStaging;};
 struct OwnerLock {explicit OwnerLock(AGX_D3D12_OWNER*) {}};
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *, HRESULT) {} // receipt sink
+static int AgxWin32TileCachedEnabled(void) {const char *v=getenv("APPLE_AGX_D3D12_TILE_CACHED");return v&&v[0]=='1'&&!v[1];} // agx_win32_tile_cached.h
 /* ACTUAL_COPY_RECORD */
 static bool reserved_texture(pipe_resource*) {return false;}
 static HRESULT copy_reserved_texture(AGX_D3D12_OWNER*,const AGX_D3D12_TEXTURE_COPY*) {return E_INVALIDARG;}

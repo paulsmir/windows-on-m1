@@ -32,6 +32,7 @@ struct AGX_D3D12_OWNER {pipe_context *Context;unsigned PendingCopies;pipe_screen
  bool LevelRingFailed;UINT LevelUploads,LevelRingDrains;UINT LevelPath[4],LevelUploadsSeen;struct {int unused;} Runtime;};
 struct OwnerLock {explicit OwnerLock(AGX_D3D12_OWNER *) {}};
 static void AgxD3d12OwnerRecordError(AGX_D3D12_OWNER *,HRESULT) {}
+static int AgxWin32TileCachedEnabled(void) {const char *v=getenv("APPLE_AGX_D3D12_TILE_CACHED");return v&&v[0]=='1'&&!v[1];} // agx_win32_tile_cached.h
 static void receipt(const char *,HRESULT,UINT,UINT,UINT) {}
 static void receipt(const char *,HRESULT,UINT,UINT,UINT,UINT,UINT) {}
 static unsigned GetEnvironmentVariableA(const char *name,char *out,unsigned size) {

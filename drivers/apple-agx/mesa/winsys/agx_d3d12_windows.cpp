@@ -26,6 +26,7 @@ extern "C" {
 #include "agx_win32_sampler_border.h"
 #include "agx_win32_asahi_layout.h"
 #include "agx_win32_asahi_level_upload.h"
+#include "agx_win32_tile_cached.h"
 #include "agx_d3d12_level_ring.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -94,6 +95,7 @@ struct AGX_D3D12_OWNER {
   /* Immutable CPU descriptors only. Bindings and batch handles are never cached. */
   AGX_D3D12_SAMPLER ComputeSamplerDesc[AGX_D3D12_SAMPLER_SLOTS];
   void *ComputeSamplers[AGX_D3D12_SAMPLER_SLOTS];
+  UINT TileCachedSeen, TileCachedLevels, TileCachedFailed; /* TILE-CACHED receipt */
   /* STREAM_KEEP receipt: reported, most outputs held, released, refused */
   UINT StreamKeepSeen, StreamKeepHeld, StreamKeepDropped, StreamKeepFailed;
   UINT PendingDraws; /* C6b: draws whose framebuffer/vertex bindings the submit drops */
@@ -4151,6 +4153,24 @@ static void owner_level_path_receipt(AGX_D3D12_OWNER *owner) {
   owner->LevelUploadsSeen = owner->LevelUploads;
   memset(owner->LevelPath, 0, sizeof(owner->LevelPath));
 }
+/* APPLE_AGX_D3D12_TILE_CACHED=1 (agx_win32_tile_cached.h), no line when it is
+ * off: "measure-d3d12-tile-cached" {level, texture levels stored by one
+ * memcpy, their KiB, CPU-tiled the old way, scratch failures}, process
+ * totals, at the first present and at each present after new ones.
+ * "reject-d3d12-tile-cached", same fields: a scratch allocation failed and
+ * the level took the old way. */
+static void tile_cached_receipt(AGX_D3D12_OWNER *owner) {
+  unsigned v[4] = {};
+  if (!AgxWin32TileCachedCounters(v)) return;
+  if (v[AGX_WIN32_TILE_CACHED_FAILED] != owner->TileCachedFailed) {
+    owner->TileCachedFailed = v[AGX_WIN32_TILE_CACHED_FAILED];
+    receipt("reject-d3d12-tile-cached", E_OUTOFMEMORY, 1u, v[0], v[1], v[2], v[3]);
+  }
+  if (owner->TileCachedSeen && v[AGX_WIN32_TILE_CACHED_LEVELS] == owner->TileCachedLevels) return;
+  owner->TileCachedSeen = 1u;
+  owner->TileCachedLevels = v[AGX_WIN32_TILE_CACHED_LEVELS];
+  receipt("measure-d3d12-tile-cached", S_OK, 1u, v[0], v[1], v[2], v[3]);
+}
 extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *presentation, UINT *allocation) {
   OwnerLock lock(owner);
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
@@ -4181,6 +4201,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   owner_lease_reclaim_receipt();
 #endif
   owner_level_path_receipt(owner);
+  tile_cached_receipt(owner);
   HRESULT hr = AgxWin32AsahiContextFlushForPresent(owner->Context) ? S_OK : owner_failure(owner, E_FAIL);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if (SUCCEEDED(hr) && record->RenderBuffer.Transport.Token &&
@@ -5054,7 +5075,12 @@ extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3
                                        &btransfer)
                     : NULL;
   HRESULT hr = tmap && ttransfer && bmap && btransfer ? S_OK : DXGI_ERROR_DEVICE_HUNG;
-  for (unsigned z = 0; SUCCEEDED(hr) && z < copy->Depth; ++z)
+  /* TILE-CACHED: rows without gaps on both sides are one sequential read of
+   * the write-combined upload heap. */
+  const bool whole = SUCCEEDED(hr) && !copy->ToBuffer && copy->Depth == 1 && copy->Pitch == row &&
+                     ttransfer->stride == row && AgxWin32TileCachedEnabled();
+  if (whole) memcpy(tmap, bmap, static_cast<size_t>(row) * rows);
+  for (unsigned z = 0; SUCCEEDED(hr) && !whole && z < copy->Depth; ++z)
     for (unsigned y = 0; y < rows; ++y) {
       unsigned char *t = static_cast<unsigned char *>(tmap) + z * ttransfer->layer_stride + y * ttransfer->stride;
       unsigned char *b = static_cast<unsigned char *>(bmap) + static_cast<size_t>(z) * copy->SlicePitch +
