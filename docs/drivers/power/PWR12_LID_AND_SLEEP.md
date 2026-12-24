@@ -85,15 +85,62 @@ In Modern Standby the system stays in S0. A driver changes power state only if i
 So nothing has to survive a real D3 for the first version. The state reached is: display off, keyboard light off, P cores
 in deep WFI, devices on.
 
-**First blocker: the panel backlight.**
-- The standing m1n1 panel broker knows PRESENT, RELEASE and COMMIT_LAYERS only (`hv_agx_scanout_broker.h:175-181`).
-- The brightness branch (`gpu/c1-brightness`, 7fe680d7) is not in the standing image, and it never goes below 4 nits.
-- Asahi turns the panel dark with a swap that carries backlight value 0 and power 0, and resends the value after power-on
-  (`iomfb_template.c:852-853`, `:915-931`, as recorded in COMPLETENESS-C1-brightness.md).
-- Needed: a "display power" command in the m1n1 broker, and the GPU driver calling it when Windows powers the panel down
-  and up. Owner: GPU line plus m1n1 line. This is not an AppleSmc change.
+**First blocker: the panel backlight.** The standing m1n1 broker knows PRESENT, RELEASE and COMMIT_LAYERS only, and the
+standing GPU driver does nothing on display off. Section 4a is the fix; it is built and tested on the host, not on hardware.
 
 After that: Wi-Fi and USB idle power, then SSD, then the SMC interrupt instead of polling.
+
+## 4a. Panel dark and back
+
+**What the sources say.** Asahi, firmware interface 13.5, `iomfb_template.c`:
+
+| Step | Asahi | Used now |
+|---|---|---|
+| Off 1 | one "clear" swap: all surfaces null, black background, backlight value 0 and power 0 (`:888-977`) | **yes** |
+| Off 2 | `abort_swaps_dcp` (A467), `last_client_close` (A457), `setPowerState(0)` (A472) | no |
+| On 1 | `setDisplayDevice` (A410), `setPowerState(1)` (`:808-853`) | not needed without off 2 |
+| On 2 | the next swap carries the backlight value again | **yes**: every m1n1 swap already carries it |
+
+- **Safe to turn off while presents may still arrive:** only what one swap can turn off, that is surfaces and backlight.
+  The broker does one swap at a time, so a present is either before or after it.
+- **Not safe yet:** off 2, DCP sleep, clocks, DART. Asahi does them only after its last client has stopped drawing. With
+  them the panel controller itself would go off; that is the later, bigger saving.
+- **Difference from the first idea "backlight to zero, old surface stays":** Asahi never sends that combination. The clear
+  swap is the same size of step and has a source.
+
+**m1n1** (`power/display-power-lease`, d35523b2, base = standing c8caa0c4, build flag `AGX_SCANOUT_DISPLAY_POWER`):
+- One command, 6 DISPLAY_POWER, with BLANK, ON and RENEW. Offered through capability bit 11, registers 0x150 and 0x154.
+  These numbers were given out in November (`gpu/b1-display-power`); RENEW and result 26 are new, in our own interface.
+- Flag off: byte-identical to the standing image. Flag on: `ead88d67...`.
+- While dark, presents are refused with a code of their own (25). ON does not light the panel; the next present does.
+
+**GPU driver** (`power/display-power-kmd`, base 1640072b9 = package 3119). `REG_DWORD Wom1DisplayPower`, device key, read
+when the scan-out starts:
+
+| Value | Behaviour |
+|---|---|
+| absent, or anything else | as 3119: no broker access, no receipt, same answers to Windows |
+| 1 on an m1n1 without the command | Windows' calls are recorded in `Wom1DisplayPowerReceipt`, nothing else |
+| 1 on an m1n1 with it | monitor D1-D3 → BLANK, D0 → ON; flips in between wait as for a hidden source |
+| 2 | as 1, but the lease is never renewed: a test of the fail-safe |
+
+- Compiled with the pinned MSVC (`/W4 /WX`, code analysis) without a compiler warning. **There is no installable package
+  yet**: it needs a build number and the shared build tree of the GPU line.
+
+**Who brings the picture back:**
+
+| Situation | Who | When |
+|---|---|---|
+| key, trackpad, lid opened | Windows sends D0 → ON, the next flip lights the panel | at once |
+| ON, but no flip follows | m1n1 shows the last picture | 2 s |
+| Windows refuses to work or hangs while dark | m1n1: the driver renews a 20 s lease every 5 s, and nobody renews it now | at most 20 s |
+| the dark swap itself gets lost | m1n1 lights the panel; the driver frees its queue | about 2 s |
+| ON is refused three times | the driver shows flips anyway, m1n1's lease ends | at most 20 s |
+| bugcheck | m1n1's emergency surface, as today | as today |
+| driver stopped or removed | RELEASE, as today | as today |
+| m1n1 itself is dead | nobody: hold the power key 10 s | |
+
+m1n1's clock runs from the hypervisor timer on CPU0, so it needs neither Windows nor our driver.
 
 ## 5. Test sheet
 
@@ -118,13 +165,31 @@ Off again: `reg delete ... /v ButtonsEnabled /f`, then the same restart. `restar
   `LidChanges`. Do not go on to mask 1.
 - **Recovery:** delete the mask; reinstall 0.1.0.23 (remove the newer oem first).
 
-### U2, unattended, optional: display off and on with our GPU driver
-- Run `tools/lid_sleep/display-cycle.ps1` in the interactive session. It turns the display off for 60 s, moves the mouse,
-  and logs each display state.
-- PASS: exit 0, no display reset (event 4101), SSH up, and the desktop draws afterwards.
-- **Stop line:** exit 2 or 3, or a bugcheck.
-- Written tonight; **not run anywhere yet**.
-- Why: it separates "the GPU driver does not come back" from "the lid does not work".
+### U2, unattended: display off and on with our GPU driver
+`tools/lid_sleep/display-cycle.ps1` in the interactive session turns the display off for 60 s, moves the mouse and logs
+each display state, plus the driver's receipt. `tools/lid_sleep/display_power_gate.py LOG --step ...` gives the verdict.
+Set the value, then restart Windows (it is read when the scan-out starts):
+```
+reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /v Wom1DisplayPower /t REG_DWORD /d 1 /f
+```
+
+| Step | m1n1 | GPU package | Value | Question | PASS |
+|---|---|---|---|---|---|
+| U2a | standing | standing | - | does the standing driver survive display off / on at all? | exit 0, no event 4101, SSH up, desktop draws |
+| U2b | standing | new | absent | is the new package equal to the standing one? | GPU line's own package gate, `--step off` |
+| U2c | standing | new | 1 | does Windows send the monitor off and on, and in which order? | `--step observe` |
+| U2d | **dp-on** | new | 1 | dark for 60 s and back | `--step cycle`; host log has "CAP_DISPLAY_POWER advertised" and **no** "display-power fail-safe" line |
+| U2e | dp-on | new | 2 | does the panel come back without Windows? | `--step lease`; host log: "display-power fail-safe lit the panel ... after" 20000 to 21000 ms |
+
+- Order matters: U2c decides whether U2d can work. If Windows never sends the monitor off (`ChildCalls 0`), stop; the
+  driver then has to listen to the source visibility instead.
+- U2e needs no hang: value 2 leaves the lease alone. Do not go on to A2 with the panel change before U2e passed.
+- **Stop line:** display-cycle exit 2 or 3, a bugcheck, event 4101, `ForcedOns`, `SwapTimeouts` or `Unexpected` above 0,
+  or the word FAILED in the fail-safe line.
+- **Recovery:** delete the value and restart. If there is no picture and no SSH after 3 min: guest reset, then the
+  standing m1n1 750619fa. The value does nothing there, so one boot of the standing image is always a way back.
+- Registers show that the swap was shown, not that the light is out. **Only an eye can confirm the light:** Pavel looks
+  once during U2d (1 minute, can be combined with A1).
 
 ### A1, attended, about 3 min: Pavel moves the lid, Windows is not told
 - Mask 4 is still set. Pavel closes the lid for 5 s and opens it, twice, 10 s apart.
@@ -146,7 +211,8 @@ Off again: `reg delete ... /v ButtonsEnabled /f`, then the same restart. `restar
      and step 4 was seen.
 6. If PASS, repeat once with the lid closed for 5 min, and run `powercfg /sleepstudy`.
 7. End: delete the mask, unless Pavel wants it to stay (section 6).
-- Expected and **not** a failure: the panel backlight may stay lit behind the closed lid (section 4).
+- Panel light behind the closed lid: off if U2d and U2e passed and value 1 is set, otherwise it stays lit, which is not a
+  failure of A2.
 
 **Stop line for A2:** 60 s after opening, no picture and no reaction to keys or trackpad.
 
@@ -168,7 +234,7 @@ Windows' own logs, and NTFS repairs its journal at the next boot. The SSD stays 
 | `LidChanges +2`, `LidReported` unchanged | Windows did not take our device | the ACPI lid device (section 2) |
 | `LidReported +2`, no event 506 | Windows knows the lid; its lid action is not sleep | read the recorded lid setting |
 | 506 but no 507, SSH alive | entered standby, the lid opening was not seen | AppleSmc polling in standby |
-| 506 and 507, no picture | the GPU driver does not come back | U2 with a GPU trace |
+| 506 and 507, no picture | the GPU driver does not come back | the U2 step that covers it |
 
 ## 6. For Pavel
 1. After A2 passes: should the lid stay on for good, with Windows' normal action (sleep)?
@@ -180,3 +246,5 @@ Windows' own logs, and NTFS repairs its journal at the next boot. The SSD stays 
 - `MSLD` and `bHLD` are read by name, and a machine without a lid simply has no lid (Asahi does the same).
 - The Windows side has no Apple constant. Nothing here depends on the M1: an M4 Pro needs only the SMC base address from
   its own table.
+- Panel dark: the GPU driver knows only our broker's command, no Apple number. The clear swap in m1n1 is written for the
+  firmware interface 13.5 that J313 uses; another machine or firmware needs its own record layout, as for presents.

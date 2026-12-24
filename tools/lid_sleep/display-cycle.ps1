@@ -48,5 +48,11 @@ $back = [int]((Get-Date) - $t0).TotalMilliseconds
 [DispCycle]::Log | ForEach-Object { Add-Content -Path $Out -Value $_ -Encoding ascii }
 Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; StartTime = $start } -ErrorAction SilentlyContinue |
     Sort-Object TimeCreated | ForEach-Object { Note ("event {0} {1}" -f $_.Id, $_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss')) }
+# Wom1DisplayPowerReceipt exists only while Wom1DisplayPower is set (PWR12 section 4a). Read only.
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002' -ErrorAction SilentlyContinue | ForEach-Object {
+    $k = Get-ItemProperty -LiteralPath (Join-Path $_.PSPath 'Device Parameters') -ErrorAction SilentlyContinue
+    Note ("switch={0}" -f $(if ($null -ne $k.Wom1DisplayPower) { $k.Wom1DisplayPower } else { 'absent' }))
+    if ($null -ne $k.Wom1DisplayPowerReceipt) { Note ('receipt=' + [BitConverter]::ToString($k.Wom1DisplayPowerReceipt).Replace('-', '')) }
+}
 Note "END rc=$rc went_off=$wentOff back_ms=$back"
 exit $rc
