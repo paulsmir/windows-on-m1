@@ -1238,9 +1238,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionMemoryRuntimeExecutePresent(
     return STATUS_INVALID_PARAMETER;
   *BytesCopied = 0;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-  if (command.Version == ADMISSION_PRESENT_BLT_GPUVA_VERSION)
-    return AdmissionGpuvaG3ExecutePresentVirtual(Context,
+  if (command.Version == ADMISSION_PRESENT_BLT_GPUVA_VERSION) {
+    status = AdmissionGpuvaG3ExecutePresentVirtual(Context,
         Context->PresentCopyContext, Command, Bytes, BytesCopied);
+    AdmissionPresentStagingCopyResult(Context, &command, status);
+    return status;
+  }
 #endif
   RtlZeroMemory(&io, sizeof(io));
   io.Adapter = Context;

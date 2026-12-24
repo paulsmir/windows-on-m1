@@ -40,6 +40,29 @@ typedef struct _ADMISSION_PRESENT_BLT_INPUT {
   unsigned int RectCount, MultipassOffset, SameAllocation;
 } ADMISSION_PRESENT_BLT_INPUT;
 
+/* What a blt between two D3DDDIFORMATs does to each 32-bit pixel. Allowed:
+ * A8R8G8B8 -> A8R8G8B8, A8R8G8B8 -> X8R8G8B8, X8R8G8B8 -> X8R8G8B8 unchanged
+ * (the GPU copy); X8R8G8B8 -> A8R8G8B8 with alpha 0xff; A8B8G8R8 or X8B8G8R8
+ * -> either BGRA format with red and blue exchanged (alpha 0xff when an X8
+ * source meets an A8 destination). Every other pair is refused. */
+#define ADMISSION_PRESENT_PAIR_REFUSED 0u
+#define ADMISSION_PRESENT_PAIR_COPY 1u
+#define ADMISSION_PRESENT_PAIR_SWAP 2u   /* bit: exchange red and blue */
+#define ADMISSION_PRESENT_PAIR_OPAQUE 4u /* bit: alpha 0xff */
+unsigned int AdmissionPresentFormatPair(unsigned int Source,
+                                        unsigned int Destination);
+/* Why AdmissionPresentBltEncode refuses an input, for the receipt. */
+#define ADMISSION_PRESENT_BLT_ACCEPTED 0u
+#define ADMISSION_PRESENT_BLT_BAD_ARGUMENT 1u
+#define ADMISSION_PRESENT_BLT_BAD_DESCRIPTION 2u
+#define ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR 3u
+#define ADMISSION_PRESENT_BLT_BAD_RECT 4u   /* empty, or outside a surface */
+#define ADMISSION_PRESENT_BLT_STRETCH 5u    /* source and destination size */
+#define ADMISSION_PRESENT_BLT_BAD_SUBRECT 6u
+#define ADMISSION_PRESENT_BLT_SPLIT_OVERLAP 7u
+unsigned int AdmissionPresentBltRefusal(
+    const ADMISSION_PRESENT_BLT_INPUT *Input);
+
 typedef int (*ADMISSION_PRESENT_COPY_IO)(void *Context,
     unsigned long long Offset, void *Bytes, unsigned int ByteCount);
 typedef int (*ADMISSION_PRESENT_GPUVA_TRANSLATE)(void *Context,

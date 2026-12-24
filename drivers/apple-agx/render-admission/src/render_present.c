@@ -14,20 +14,61 @@ static int RectContains(const APPLE_AGX_GDI_RECT *outer,
       inner->Bottom <= outer->Bottom;
 }
 
-static int GeometryValid(const ADMISSION_PRESENT_BLT_COMMAND *c) {
+unsigned int AdmissionPresentFormatPair(unsigned int Source,
+                                        unsigned int Destination) {
+  unsigned int swap, opaque;
+  if ((Destination != ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 &&
+       Destination != ADMISSION_ALLOCATION_FORMAT_X8R8G8B8) ||
+      (Source != ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 &&
+       Source != ADMISSION_ALLOCATION_FORMAT_X8R8G8B8 &&
+       Source != ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 &&
+       Source != ADMISSION_ALLOCATION_FORMAT_X8B8G8R8))
+    return ADMISSION_PRESENT_PAIR_REFUSED;
+  swap = Source == ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 ||
+         Source == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8;
+  opaque = Destination == ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 &&
+           (Source == ADMISSION_ALLOCATION_FORMAT_X8R8G8B8 ||
+            Source == ADMISSION_ALLOCATION_FORMAT_X8B8G8R8);
+  return ADMISSION_PRESENT_PAIR_COPY |
+         (swap ? ADMISSION_PRESENT_PAIR_SWAP : 0u) |
+         (opaque ? ADMISSION_PRESENT_PAIR_OPAQUE : 0u);
+}
+
+/* The destination rectangle may reach past the destination surface: a window
+ * smaller than its back buffer. The sub-rects are what is written, and every
+ * one of them must lie inside both (SubRectValid). */
+static unsigned int GeometryRefusal(const ADMISSION_PRESENT_BLT_COMMAND *c) {
   const ADMISSION_ALLOCATION_DESCRIPTION *s = &c->SourceDescription;
   const ADMISSION_ALLOCATION_DESCRIPTION *d = &c->DestinationDescription;
-  return AdmissionAllocationDescriptionValid(s) &&
-      AdmissionAllocationDescriptionValid(d) &&
-      s->BytesPerPixel == 4u && d->BytesPerPixel == 4u &&
-      s->Format == 21u && d->Format == 21u && c->ContextToken != 0ULL &&
-      RectValid(&c->SourceRect) && RectValid(&c->DestinationRect) &&
-      c->SourceRect.Right <= s->Width && c->SourceRect.Bottom <= s->Height &&
-      c->DestinationRect.Right <= d->Width && c->DestinationRect.Bottom <= d->Height &&
-      c->SourceRect.Right - c->SourceRect.Left ==
-          c->DestinationRect.Right - c->DestinationRect.Left &&
-      c->SourceRect.Bottom - c->SourceRect.Top ==
-          c->DestinationRect.Bottom - c->DestinationRect.Top;
+  if (c->ContextToken == 0ULL)
+    return ADMISSION_PRESENT_BLT_BAD_ARGUMENT;
+  if (!AdmissionAllocationDescriptionValid(s) ||
+      !AdmissionAllocationDescriptionValid(d) ||
+      s->BytesPerPixel != 4u || d->BytesPerPixel != 4u)
+    return ADMISSION_PRESENT_BLT_BAD_DESCRIPTION;
+  if (AdmissionPresentFormatPair(s->Format, d->Format) ==
+      ADMISSION_PRESENT_PAIR_REFUSED)
+    return ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR;
+  if (!RectValid(&c->SourceRect) || !RectValid(&c->DestinationRect) ||
+      c->SourceRect.Right > s->Width || c->SourceRect.Bottom > s->Height)
+    return ADMISSION_PRESENT_BLT_BAD_RECT;
+  if (c->SourceRect.Right - c->SourceRect.Left !=
+          c->DestinationRect.Right - c->DestinationRect.Left ||
+      c->SourceRect.Bottom - c->SourceRect.Top !=
+          c->DestinationRect.Bottom - c->DestinationRect.Top)
+    return ADMISSION_PRESENT_BLT_STRETCH;
+  return ADMISSION_PRESENT_BLT_ACCEPTED;
+}
+
+static int GeometryValid(const ADMISSION_PRESENT_BLT_COMMAND *c) {
+  return GeometryRefusal(c) == ADMISSION_PRESENT_BLT_ACCEPTED;
+}
+
+static int SubRectValid(const ADMISSION_PRESENT_BLT_COMMAND *c,
+                        const APPLE_AGX_GDI_RECT *r) {
+  return RectContains(&c->DestinationRect, r) &&
+      r->Right <= c->DestinationDescription.Width &&
+      r->Bottom <= c->DestinationDescription.Height;
 }
 
 int AdmissionPresentLocationEncode(unsigned int Segment,
@@ -61,7 +102,7 @@ int AdmissionPresentBltEncode(const ADMISSION_PRESENT_BLT_INPUT *Input,
       !GeometryValid(&Input->Command) || Capacity < sizeof(c) + sizeof(*Input->Rects))
     return 0;
   for (index = 0; index < Input->RectCount; ++index)
-    if (!RectContains(&Input->Command.DestinationRect, &Input->Rects[index]))
+    if (!SubRectValid(&Input->Command, &Input->Rects[index]))
       return 0;
   if (Capacity > ADMISSION_PRESENT_BLT_DMA_MAX)
     Capacity = ADMISSION_PRESENT_BLT_DMA_MAX;
@@ -91,6 +132,43 @@ int AdmissionPresentBltEncode(const ADMISSION_PRESENT_BLT_INPUT *Input,
   *BytesUsed = c.Bytes;
   *NextRect = Input->MultipassOffset + count;
   return 1;
+}
+
+/* For an input AdmissionPresentBltEncode has just refused with room for one
+ * rectangle: what is left for a valid input is the split overlap. */
+unsigned int AdmissionPresentBltRefusal(
+    const ADMISSION_PRESENT_BLT_INPUT *Input) {
+  unsigned int index, reason;
+  if (!Input || !Input->Rects || !Input->RectCount ||
+      Input->MultipassOffset >= Input->RectCount)
+    return ADMISSION_PRESENT_BLT_BAD_ARGUMENT;
+  reason = GeometryRefusal(&Input->Command);
+  if (reason != ADMISSION_PRESENT_BLT_ACCEPTED)
+    return reason;
+  for (index = 0u; index < Input->RectCount; ++index)
+    if (!SubRectValid(&Input->Command, &Input->Rects[index]))
+      return ADMISSION_PRESENT_BLT_BAD_SUBRECT;
+  return Input->SameAllocation ? ADMISSION_PRESENT_BLT_SPLIT_OVERLAP
+                               : ADMISSION_PRESENT_BLT_ACCEPTED;
+}
+
+/* The scratch copy of one source row, in the destination's format. */
+static void ConvertRow(unsigned char *Row, unsigned int Pixels,
+                       unsigned int Pair) {
+  unsigned int index;
+  unsigned char red;
+  if ((Pair & (ADMISSION_PRESENT_PAIR_SWAP | ADMISSION_PRESENT_PAIR_OPAQUE)) ==
+      0u)
+    return;
+  for (index = 0u; index < Pixels; ++index, Row += 4) {
+    if ((Pair & ADMISSION_PRESENT_PAIR_SWAP) != 0u) {
+      red = Row[0];
+      Row[0] = Row[2];
+      Row[2] = red;
+    }
+    if ((Pair & ADMISSION_PRESENT_PAIR_OPAQUE) != 0u)
+      Row[3] = 0xffu;
+  }
 }
 
 int AdmissionPresentBltValidate(const void *Buffer, unsigned int Bytes,
@@ -127,7 +205,7 @@ int AdmissionPresentBltValidate(const void *Buffer, unsigned int Bytes,
   }
   for (index = 0; index < c.RectCount; ++index) {
     memcpy(&rect, (const unsigned char *)Buffer + sizeof(c) + index * sizeof(rect), sizeof(rect));
-    if (!RectContains(&c.DestinationRect, &rect))
+    if (!SubRectValid(&c, &rect))
       return 0;
   }
   *Command = c;
@@ -153,7 +231,7 @@ int AdmissionPresentBltExecute(const void *Buffer, unsigned int Bytes,
     unsigned long long *BytesCopied) {
   ADMISSION_PRESENT_BLT_COMMAND c;
   APPLE_AGX_GDI_RECT rect;
-  unsigned int needed, row, width, index, row_bytes;
+  unsigned int needed, row, width, index, row_bytes, pair;
   unsigned long long source_offset, destination_offset, scratch_offset;
   if (!ReadSource || !WriteDestination || !Scratch || !BytesCopied ||
       !AdmissionPresentBltValidate(Buffer, Bytes, 1, &c) ||
@@ -162,6 +240,8 @@ int AdmissionPresentBltExecute(const void *Buffer, unsigned int Bytes,
   *BytesCopied = 0;
   width = c.SourceRect.Right - c.SourceRect.Left;
   row_bytes = width * 4u;
+  pair = AdmissionPresentFormatPair(c.SourceDescription.Format,
+                                    c.DestinationDescription.Format);
   /* Snapshot before writing: screen-to-screen overlap and multiple clipped
    * rectangles cannot overwrite source pixels still required later. */
   for (row = 0; row < c.SourceRect.Bottom - c.SourceRect.Top; ++row) {
@@ -170,6 +250,8 @@ int AdmissionPresentBltExecute(const void *Buffer, unsigned int Bytes,
     if (!ReadSource(IoContext, source_offset,
           (unsigned char *)Scratch + (unsigned long long)row * row_bytes, row_bytes))
       return 0;
+    ConvertRow((unsigned char *)Scratch + (unsigned long long)row * row_bytes,
+               width, pair);
   }
   for (index = 0; index < c.RectCount; ++index) {
     memcpy(&rect, (const unsigned char *)Buffer + sizeof(c) + index * sizeof(rect), sizeof(rect));

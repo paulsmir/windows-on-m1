@@ -2724,6 +2724,70 @@ _Use_decl_annotations_ void AdmissionRecordG2PresentPath(
   ZwClose(key);
 }
 
+/* Statics: one adapter instance, cleared at its start. A refusal detail can
+ * mix two refusals that race; the counts cannot. */
+static volatile LONG AdmissionPresentStagingCounts[
+    AdmissionPresentStagingEventCount];
+static ULONG AdmissionPresentStagingLast[
+    3][ADMISSION_PRESENT_STAGING_LAST_WORDS];
+static volatile LONGLONG AdmissionPresentStagingQpc;
+C_ASSERT(AdmissionPresentStagingEventCount == 12);
+
+_Use_decl_annotations_ void AdmissionNotePresentStaging(
+    ADMISSION_CONTEXT *Context, ADMISSION_PRESENT_STAGING_EVENT Event,
+    ULONG Reason, NTSTATUS Status, const ULONG *Detail, ULONG DetailCount) {
+  ULONG values[ADMISSION_PRESENT_STAGING_RECEIPT_WORDS];
+  LARGE_INTEGER frequency;
+  LONGLONG now, last;
+  LONG count;
+  ULONG index, *refusal = NULL;
+  HANDLE key = NULL;
+  if ((ULONG)Event >= (ULONG)AdmissionPresentStagingEventCount) return;
+  if (Event == AdmissionPresentStagingStart) {
+    for (index = 0u; index < AdmissionPresentStagingEventCount; ++index)
+      InterlockedExchange(&AdmissionPresentStagingCounts[index], 0);
+    RtlZeroMemory(AdmissionPresentStagingLast,
+                  sizeof(AdmissionPresentStagingLast));
+  }
+  count = InterlockedIncrement(&AdmissionPresentStagingCounts[Event]);
+  if (Event == AdmissionPresentStagingDescribeRefused)
+    refusal = AdmissionPresentStagingLast[0];
+  else if (Event == AdmissionPresentStagingBltRefused)
+    refusal = AdmissionPresentStagingLast[1];
+  else if (Event == AdmissionPresentStagingCopyFailed)
+    refusal = AdmissionPresentStagingLast[2];
+  if (refusal != NULL) {
+    refusal[0] = Reason;
+    refusal[1] = (ULONG)Status;
+    for (index = 0u; index < ADMISSION_PRESENT_STAGING_LAST_WORDS - 2u; ++index)
+      refusal[2u + index] =
+          Detail != NULL && index < DetailCount ? Detail[index] : 0u;
+  }
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  now = KeQueryPerformanceCounter(&frequency).QuadPart;
+  last = AdmissionPresentStagingQpc;
+  if (count != 1 && last && now - last < 2 * frequency.QuadPart) return;
+  if (InterlockedCompareExchange64(&AdmissionPresentStagingQpc, now, last) !=
+          last && count != 1)
+    return;
+  RtlZeroMemory(values, sizeof(values));
+  values[0] = 1u;
+  values[1] = Context->PresentStagingOff ? 1u : 0u;
+  values[2] = (ULONG)now;
+  values[3] = (ULONG)((ULONGLONG)now >> 32);
+  for (index = 0u; index < AdmissionPresentStagingEventCount; ++index)
+    values[4u + index] = (ULONG)InterlockedCompareExchange(
+        &AdmissionPresentStagingCounts[index], 0, 0);
+  RtlCopyMemory(&values[16], AdmissionPresentStagingLast,
+                sizeof(AdmissionPresentStagingLast));
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  WriteBinary(key, L"Wom1PresentStaging", values, sizeof(values));
+  ZwClose(key);
+}
+
 static volatile LONG AdmissionG2PresentDdiCalls, AdmissionG2PresentDdiRefused;
 static volatile LONGLONG AdmissionG2PresentDdiQpc;
 

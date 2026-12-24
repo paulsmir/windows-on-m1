@@ -1,0 +1,332 @@
+"""WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+
+Portal 2 in a window (30.0.3119.0): dxgkrnl asks the driver for a standard
+allocation of type D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE for every
+redirected (blt-model) present, the driver refused the type, and each present
+returned STATUS_GRAPHICS_PRESENT_OCCLUDED without a copy: the game ran and
+nothing was visible. The tests run the production callbacks and require the
+whole path: the surface is described with the pitch win32k will use, placed
+where a 16 KiB AGX group can map it, written by both copy paths, and refused
+by name when a blt cannot be done.
+"""
+from pathlib import Path
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+
+from test_g4_segment_placement_replay import SHIM, allocation_body
+
+ROOT = Path(__file__).resolve().parents[1]
+RENDER = ROOT / 'drivers/apple-agx/render-admission'
+
+
+def function(source, name):
+    """The definition of `name`, from its first line to the closing brace."""
+    match = re.search(r'^[A-Za-z_][^\n;]*\b%s\(' % re.escape(name), source, re.M)
+    while match and source[match.start():].find(';') < source[match.start():].find('{'):
+        match = re.compile(r'^[A-Za-z_][^\n;]*\b%s\(' % re.escape(name),
+                           re.M).search(source, match.end())
+    if not match:
+        raise AssertionError('no definition of ' + name)
+    position = source.index('{', match.start()) + 1
+    depth = 1
+    while depth:
+        depth += (source[position] == '{') - (source[position] == '}')
+        position += 1
+    return source[match.start():position] + '\n'
+
+
+def run_c(case, text, *sources):
+    with tempfile.TemporaryDirectory() as tmp:
+        program, binary = Path(tmp) / 'case.c', Path(tmp) / 'case'
+        program.write_text(text)
+        built = subprocess.run(
+            [os.environ.get('CC', 'clang'), '-std=c11', '-Wall', '-Wextra',
+             '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
+             '-Wno-unused-but-set-variable', '-fsanitize=address,undefined',
+             '-I', str(RENDER / 'include'), '-I', str(ROOT / 'drivers/apple-agx/shared/include'),
+             str(program), *[str(RENDER / 'src' / s) for s in sources],
+             '-o', str(binary)], capture_output=True, text=True)
+        case.assertEqual(built.returncode, 0, built.stderr)
+        ran = subprocess.run([str(binary)], capture_output=True, text=True)
+        case.assertEqual(ran.returncode, 0, ran.stderr)
+
+
+# The enumerator values are those of the pinned WDK d3dkmdt.h.
+DESCRIBE_SHIM = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "render_allocation.h"
+#define _Use_decl_annotations_
+#define ADMISSION_GPUVA_G1B_PAGE_PROFILE 0
+#define TRUE 1
+#define FALSE 0
+#define STATUS_SUCCESS 0
+#define STATUS_INVALID_PARAMETER ((int32_t)0xc000000d)
+#define STATUS_BUFFER_TOO_SMALL ((int32_t)0xc0000023)
+#define NT_SUCCESS(s) ((s) >= 0)
+#define RTL_NUMBER_OF(a) (sizeof(a) / sizeof((a)[0]))
+#define RtlCopyMemory memcpy
+typedef void *HANDLE;
+typedef int32_t NTSTATUS;
+typedef unsigned UINT, ULONG, *PULONG, D3DDDIFORMAT, D3DKMDT_GDISURFACETYPE;
+typedef unsigned char BOOLEAN, *PBOOLEAN;
+enum {D3DDDIFMT_A8R8G8B8=21,D3DDDIFMT_X8R8G8B8=22,D3DDDIFMT_A8=28,
+ D3DDDIFMT_A8B8G8R8=32,D3DDDIFMT_X8B8G8R8=33};
+enum {D3DKMDT_GDISURFACE_TEXTURE=1,D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE=2,
+ D3DKMDT_GDISURFACE_STAGING=3,D3DKMDT_GDISURFACE_LOOKUPTABLE=4,
+ D3DKMDT_GDISURFACE_EXISTINGSYSMEM=5};
+enum {D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE=1,
+ D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE=2,
+ D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE=3,
+ D3DKMDT_STANDARDALLOCATION_GDISURFACE=4};
+typedef struct {UINT Width,Height;D3DDDIFORMAT Format;UINT VidPnSourceId;
+} D3DKMDT_SHAREDPRIMARYSURFACEDATA;
+typedef struct {UINT Width,Height;D3DDDIFORMAT Format;UINT Pitch;} D3DKMDT_SHADOWSURFACEDATA;
+typedef struct {UINT Width,Height,Pitch;} D3DKMDT_STAGINGSURFACEDATA;
+typedef struct {UINT Width,Height;D3DDDIFORMAT Format;D3DKMDT_GDISURFACETYPE Type;
+ struct {UINT Value;} Flags;UINT Pitch;} D3DKMDT_GDISURFACEDATA;
+typedef struct {UINT StandardAllocationType;union {
+ D3DKMDT_SHAREDPRIMARYSURFACEDATA *pCreateSharedPrimarySurfaceData;
+ D3DKMDT_SHADOWSURFACEDATA *pCreateShadowSurfaceData;
+ D3DKMDT_STAGINGSURFACEDATA *pCreateStagingSurfaceData;
+ D3DKMDT_GDISURFACEDATA *pCreateGdiSurfaceData;};
+ void *pAllocationPrivateDriverData;UINT AllocationPrivateDriverDataSize;
+ void *pResourcePrivateDriverData;UINT ResourcePrivateDriverDataSize,PhysicalAdapterIndex;
+} DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA;
+typedef struct {BOOLEAN PresentStagingOff;} ADMISSION_CONTEXT;
+static int AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f){(void)c;return f==21;}
+static int AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *c,UINT w,UINT h,UINT p){
+ (void)c;return w==2560 && h==1600 && p==10240;}
+typedef enum {AdmissionPresentStagingDescribed=1,AdmissionPresentStagingDescribeRefused=2} EVENT;
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_TYPE 1u
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_DATA 2u
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_OFF 3u
+static unsigned described,refused,reason,type,width,height;
+static void AdmissionNotePresentStaging(ADMISSION_CONTEXT *c,EVENT e,ULONG r,NTSTATUS s,
+ const ULONG *d,ULONG n){assert(c && d && n==3 && NT_SUCCESS(s)==(e==1));
+ if(e==1)++described;else{++refused;reason=r;}type=d[0];width=d[1];height=d[2];}
+'''
+
+DESCRIBE_CASES = r'''
+int main(void) {
+ ADMISSION_CONTEXT adapter={0};
+ ADMISSION_ALLOCATION_DESCRIPTION d;
+ D3DKMDT_STAGINGSURFACEDATA staging={1283,720,0x12345678}, before=staging;
+ DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA a={0};
+ a.StandardAllocationType=3;a.pCreateStagingSurfaceData=&staging;
+ /* the sizing call must not write the creation data */
+ assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==0);
+ assert(a.AllocationPrivateDriverDataSize==48 && !a.ResourcePrivateDriverDataSize);
+ assert(!memcmp(&staging,&before,sizeof(staging)));
+ a.pAllocationPrivateDriverData=&d;
+ assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==0);
+ /* the pitch win32k reads with is the pitch the blt writes with */
+ assert(staging.Pitch==d.Pitch && d.Pitch==5136 && d.Pitch>=1283*4);
+ assert(staging.Width==1283 && staging.Height==720);
+ assert(d.Width==1283 && d.Height==720 && d.Size==5136ull*720);
+ assert(d.Format==D3DDDIFMT_X8R8G8B8 && d.BytesPerPixel==4 && d.CpuVisible==1);
+ assert(AdmissionAllocationDescriptionValid(&d));
+#ifdef ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING /* absent in 30.0.3119.0 */
+ assert(AdmissionAllocationPresentStaging(&d));
+ assert(described==2 && !refused && type==3 && width==1283 && height==720);
+ /* bad data is refused and named */
+ staging=before;staging.Height=0;
+ assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==STATUS_INVALID_PARAMETER);
+ assert(refused==1 && reason==ADMISSION_PRESENT_STAGING_DESCRIBE_DATA && staging.Pitch==0x12345678);
+ /* a type the driver does not know: refused, by type */
+ a.StandardAllocationType=5;
+ assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==STATUS_INVALID_PARAMETER);
+ assert(refused==2 && reason==ADMISSION_PRESENT_STAGING_DESCRIBE_TYPE && type==5);
+ /* the comparison switch restores the refusal */
+ staging=before;a.StandardAllocationType=3;adapter.PresentStagingOff=1;
+ assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==STATUS_INVALID_PARAMETER);
+ assert(refused==3 && reason==ADMISSION_PRESENT_STAGING_DESCRIBE_OFF);
+ adapter.PresentStagingOff=0;
+ /* the CDD's shadow keeps its own type, so its placement does not change */
+ D3DKMDT_SHADOWSURFACEDATA shadow={2560,1600,21,0};
+ a.StandardAllocationType=2;a.pCreateShadowSurfaceData=&shadow;
+ assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==0);
+ assert(d.Type==D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE && d.Format==21);
+ assert(!AdmissionAllocationPresentStaging(&d) && described==2);
+#endif
+ return 0;
+}
+'''
+
+PLACEMENT_CASES = r'''
+int main(void) {
+  /* The shim's validator takes class, CPU visibility and size; the type and
+   * format it leaves come from replay_type/replay_format. */
+  for (unsigned pool = 0; pool < 2; ++pool)
+  for (unsigned staging = 0; staging < 2; ++staging) {
+    ADMISSION_CONTEXT ctx = {1, 0, 0, 0};
+    INPUT in = {0, 1, 16384000};
+    DXGK_ALLOCATIONINFO info = {0};
+    DXGKARG_CREATEALLOCATION args = {1, &info, 0, 0, 0};
+    info.pPrivateDriverData = &in; info.PrivateDriverDataSize = sizeof(in);
+    replay_pool_present = pool; replay_reserved = 0; replay_reserve_fail = 0;
+    replay_staging = staging; replay_events = 0;
+    assert(AdmissionCreateAllocationImpl(&ctx, &args) == STATUS_SUCCESS);
+    if (!staging) {
+      /* CDD shadow and GDI staging: the aperture only, as before */
+      assert(info.PreferredSegment.SegmentId0 == 1u);
+      assert(info.SupportedReadSegmentSet == 1u && info.SupportedWriteSegmentSet == 1u);
+      assert(info.FlagsWddm2.AccessedPhysically && !replay_reserved && !replay_events);
+    } else {
+      assert(info.PreferredSegment.SegmentId0 == (pool ? 3u : 2u));
+      assert(info.SupportedReadSegmentSet == (pool ? 5u : 3u));
+      assert(info.SupportedWriteSegmentSet == info.SupportedReadSegmentSet);
+      assert(!info.FlagsWddm2.AccessedPhysically);
+      assert(replay_reserved == (pool ? 16384000u : 0u) && replay_events == 1u);
+    }
+    assert(info.FlagsWddm2.CpuVisible);
+    free(info.hAllocation);
+  }
+  {
+    /* no memory: a clean refusal, no handle, named */
+    ADMISSION_CONTEXT ctx = {1, 0, 0, 0};
+    INPUT in = {0, 1, 16384000};
+    DXGK_ALLOCATIONINFO info = {0};
+    DXGKARG_CREATEALLOCATION args = {1, &info, 0, 0, 0};
+    info.pPrivateDriverData = &in; info.PrivateDriverDataSize = sizeof(in);
+    replay_pool_present = 1; replay_reserve_fail = 1; replay_staging = 1; replay_events = 0;
+    assert(AdmissionCreateAllocationImpl(&ctx, &args) == STATUS_NO_MEMORY);
+    assert(!info.hAllocation && replay_events == 0x100u);
+  }
+  return 0;
+}
+'''
+
+WRITE_SHIM = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+typedef unsigned long long ULONGLONG;
+typedef unsigned ULONG;
+typedef size_t SIZE_T;
+typedef unsigned char *PUCHAR;
+#define RtlCopyMemory memcpy
+typedef struct {void *CpuAddress;ULONGLONG GuestIpaAddress,Bytes;} ADMISSION_SCANOUT_MEMORY_VIEW;
+typedef struct {ADMISSION_SCANOUT_MEMORY_VIEW Local,Pool;
+ ULONGLONG CurrentVa,FaultVa;ULONG FaultWrite;} ADMISSION_G3_PRESENT_COPY;
+'''
+
+WRITE_CASES = r'''
+int main(void) {
+ static unsigned char local[0x4000],pool[0x4000];
+ ADMISSION_G3_PRESENT_COPY c={{local,0x800000000ull,0x4000},{pool,0x900000000ull,0x4000},0x11140000ull,0,0};
+ const unsigned char p[4]={1,2,3,4};
+ assert(AdmissionG3PresentWrite(&c,0x800000010ull,p,4,1) && !memcmp(local+0x10,p,4));
+ assert(AdmissionG3PresentWrite(&c,0x900003ffcull,p,4,0) && !pool[0x3ffc]);
+ assert(AdmissionG3PresentWrite(&c,0x900003ffcull,p,4,1) && !memcmp(pool+0x3ffc,p,4));
+ assert(!c.FaultVa);
+ /* past the pool, and system memory: refused with the address, no write */
+ assert(!AdmissionG3PresentWrite(&c,0x900003ffdull,p,4,1) && c.FaultVa==0x11140000ull && c.FaultWrite);
+ c.FaultVa=0;
+ assert(!AdmissionG3PresentWrite(&c,0x1000ull,p,4,1) && c.FaultVa);
+ c.FaultVa=0;c.Pool.CpuAddress=NULL;
+ assert(!AdmissionG3PresentWrite(&c,0x900000000ull,p,4,1) && c.FaultVa);
+ return 0;
+}
+'''
+
+BLT_CASES = r'''
+#include <assert.h>
+#include <string.h>
+#include "render_present.h"
+static unsigned char src[64*64*4],dst[64*64*4];
+static int rd(void *c,unsigned long long o,void *b,unsigned n){(void)c;memcpy(b,src+o,n);return 1;}
+static int wr(void *c,unsigned long long o,void *b,unsigned n){(void)c;memcpy(dst+o,b,n);return 1;}
+static ADMISSION_PRESENT_BLT_INPUT in;
+static APPLE_AGX_GDI_RECT all;
+static void describe(unsigned sf,unsigned df,unsigned dw,unsigned dh){
+ memset(&in,0,sizeof(in));
+ assert(AdmissionAllocationDescribe(64,48,4,1,sf,0,&in.Command.SourceDescription));
+ assert(AdmissionAllocationDescribe(dw,dh,4,ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING,df,1,
+        &in.Command.DestinationDescription));
+ in.Command.ContextToken=1;
+ in.Command.SourceRect=in.Command.DestinationRect=(APPLE_AGX_GDI_RECT){0,0,64,48};
+ all=(APPLE_AGX_GDI_RECT){0,0,dw<64?dw:64,dh<48?dh:48};
+ in.Rects=&all;in.RectCount=1;
+ assert(AdmissionPresentLocationEncode(1,0x10000,&in.Command.SourceLocation));
+ assert(AdmissionPresentLocationEncode(2,0x20000,&in.Command.DestinationLocation));
+}
+int main(void) {
+ static unsigned char command[4096],scratch[64*48*4];
+ unsigned used,next,sf,df;unsigned long long copied;
+ for(sf=20;sf<40;++sf) for(df=20;df<40;++df) {
+  const int allowed=(df==21||df==22)&&(sf==21||sf==22||sf==32||sf==33);
+  describe(sf,df,64,48);
+  for(unsigned i=0;i<sizeof(src);++i) src[i]=(unsigned char)(i%4+1);
+  memset(dst,0,sizeof(dst));
+  assert((AdmissionPresentFormatPair(sf,df)!=0)==allowed);
+  assert(AdmissionPresentBltEncode(&in,command,sizeof(command),&used,&next)==allowed);
+  if(!allowed){assert(AdmissionPresentBltRefusal(&in)==ADMISSION_PRESENT_BLT_BAD_FORMAT_PAIR);continue;}
+  /* only unchanged pixels go to the GPU copy */
+  assert((AdmissionPresentFormatPair(sf,df)==ADMISSION_PRESENT_PAIR_COPY)==
+         (sf==21||(sf==22&&df==22)));
+  assert(AdmissionPresentBltExecute(command,used,rd,wr,command,scratch,sizeof(scratch),&copied));
+  assert(copied==64*48*4);
+  assert(dst[1]==2 && dst[0]==(sf>=32?3:1) && dst[2]==(sf>=32?1:3));
+  assert(dst[3]==(df==21&&(sf==22||sf==33)?0xff:4));
+ }
+ /* a window smaller than its back buffer: the sub-rects are the clip */
+ describe(21,22,40,30);
+ memset(dst,0,sizeof(dst));
+ assert(AdmissionPresentBltEncode(&in,command,sizeof(command),&used,&next));
+ assert(AdmissionPresentBltExecute(command,used,rd,wr,command,scratch,sizeof(scratch),&copied));
+ assert(copied==40*30*4 && !dst[40*30*4]);
+ all.Right=41;
+ assert(!AdmissionPresentBltEncode(&in,command,sizeof(command),&used,&next));
+ assert(AdmissionPresentBltRefusal(&in)==ADMISSION_PRESENT_BLT_BAD_SUBRECT);
+ describe(21,22,64,48);in.Command.SourceRect.Right=63;
+ assert(!AdmissionPresentBltEncode(&in,command,sizeof(command),&used,&next));
+ assert(AdmissionPresentBltRefusal(&in)==ADMISSION_PRESENT_BLT_STRETCH);
+ describe(21,22,64,48);in.Command.SourceRect.Right=65;in.Command.DestinationRect.Right=65;
+ assert(!AdmissionPresentBltEncode(&in,command,sizeof(command),&used,&next));
+ assert(AdmissionPresentBltRefusal(&in)==ADMISSION_PRESENT_BLT_BAD_RECT);
+ return 0;
+}
+'''
+
+
+class PresentStagingSurface(unittest.TestCase):
+    def test_staging_surface_is_described_with_the_pitch_the_lock_uses(self):
+        source = (RENDER / 'src/allocation_windows.c').read_text()
+        body = ''.join(function(source, name) for name in (
+            'AdmissionFormatBytesPerPixel', 'AdmissionSurfaceTypeSupported',
+            'AdmissionGetStandardAllocationDriverDataImpl',
+            'AdmissionDdiGetStandardAllocationDriverData'))
+        run_c(self, DESCRIBE_SHIM + body + DESCRIBE_CASES, 'render_allocation.c')
+
+    def test_staging_surface_lies_where_the_gpu_maps_it(self):
+        run_c(self, SHIM + allocation_body() + PLACEMENT_CASES)
+
+    def test_cpu_copy_writes_the_pool(self):
+        source = (RENDER / 'src/gpuva_g3_windows.c').read_text()
+        run_c(self, WRITE_SHIM + function(source, 'AdmissionG3PresentWrite') + WRITE_CASES)
+
+    def test_format_pairs_clip_and_named_refusals(self):
+        run_c(self, BLT_CASES, 'render_present.c', 'render_allocation.c')
+
+    def test_off_switch_is_exact_one(self):
+        """Only REG_DWORD 1 turns the fix off; an absent or damaged value keeps it."""
+        import test_g4_pool_residency_limit as policy
+        policy.PoolResidencyLimit.check_registry_reader(
+            self, 'AdmissionPresentStagingOff', 'Wom1PresentStagingOff')
+
+    def test_flip_presents_never_reach_the_blt_receipt(self):
+        """A flip has Flags.Value != 1, so it takes neither the blt nor its receipt."""
+        source = (RENDER / 'src/callbacks.c').read_text()
+        present = function(source, 'AdmissionDdiPresent')
+        self.assertEqual(present.count('AdmissionPresentBlt('), 1)
+        self.assertRegex(present, r'Present->Flags\.Value == 1u\) \{\n\s+status = AdmissionPresentBlt\(')
+        self.assertNotIn('AdmissionNotePresentStaging', source)
+
+
+if __name__ == '__main__':
+    unittest.main()

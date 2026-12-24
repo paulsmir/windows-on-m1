@@ -32,6 +32,14 @@ void AdmissionPresentResourceRefreshRate(
   *Denominator = 1u;
 }
 
+int AdmissionAllocationPresentStaging(
+    const ADMISSION_ALLOCATION_DESCRIPTION *Description) {
+  return Description != ADMISSION_ALLOCATION_NULL &&
+         Description->Type == ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING &&
+         Description->Format == ADMISSION_ALLOCATION_FORMAT_X8R8G8B8 &&
+         Description->BytesPerPixel == 4u && Description->CpuVisible == 1u;
+}
+
 int AdmissionAllocationDisplayClass(unsigned int Type,
                                     unsigned int BytesPerPixel,
                                     unsigned int CpuVisible) {

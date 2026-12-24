@@ -58,8 +58,24 @@ static ADMISSION_OPEN_ALLOCATION *AdmissionPresentOpen(
   return opened;
 }
 
-_Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
-    ADMISSION_DEVICE *Device, HANDLE Context, DXGKARG_PRESENT *Present) {
+static VOID AdmissionPresentStagingSurfaces(
+    const ADMISSION_ALLOCATION_DESCRIPTION *Source,
+    const ADMISSION_ALLOCATION_DESCRIPTION *Destination, ULONG *Detail) {
+  Detail[0] = Source->Type;
+  Detail[1] = Source->Format;
+  Detail[2] = Source->Width;
+  Detail[3] = Source->Height;
+  Detail[4] = Destination->Type;
+  Detail[5] = Destination->Format;
+  Detail[6] = Destination->Width;
+  Detail[7] = Destination->Height;
+}
+
+/* *Refusal names the check that refused (ADMISSION_PRESENT_BLT_* or
+ * ADMISSION_PRESENT_STAGING_BLT_*); Detail are the receipt's blt words. */
+static NTSTATUS AdmissionPresentBltBuild(
+    ADMISSION_DEVICE *Device, HANDLE Context, DXGKARG_PRESENT *Present,
+    ULONG *Refusal, ULONG *Detail) {
   ADMISSION_PRESENT_BLT_INPUT input;
   ADMISSION_OPEN_ALLOCATION *source, *destination;
   ADMISSION_PRESENT_OPEN_ENDPOINT sourceEvidence, destinationEvidence;
@@ -69,6 +85,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
   D3DDDI_PATCHLOCATIONLIST *patch;
   BOOLEAN virtualAddressing;
   UINT capacity, bytes, next;
+  *Refusal = ADMISSION_PRESENT_STAGING_BLT_ARGUMENTS;
   virtualAddressing = Context != NULL &&
       ((ADMISSION_RENDER_CONTEXT *)Context)->Object.Magic ==
           ADMISSION_OBJECT_CONTEXT_MAGIC &&
@@ -111,6 +128,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
   if (source == NULL || destination == NULL) {
     AdmissionRecordPresentOpenFailure(Device, Context, Present,
                                       &sourceEvidence, &destinationEvidence);
+    *Refusal = ADMISSION_PRESENT_STAGING_BLT_HANDLE;
     return STATUS_INVALID_HANDLE;
   }
   RtlZeroMemory(&input, sizeof(input));
@@ -131,6 +149,15 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
   input.Rects = (const APPLE_AGX_GDI_RECT *)Present->pDstSubRects;
   input.RectCount = Present->SubRectCnt;
   input.MultipassOffset = Present->MultipassOffset;
+  AdmissionPresentStagingSurfaces(&input.Command.SourceDescription,
+                                  &input.Command.DestinationDescription,
+                                  Detail);
+  Detail[8] = input.Command.SourceRect.Right;
+  Detail[9] = input.Command.SourceRect.Bottom;
+  Detail[10] = input.Command.DestinationRect.Right;
+  Detail[11] = input.Command.DestinationRect.Bottom;
+  Detail[12] = input.RectCount;
+  *Refusal = ADMISSION_PRESENT_STAGING_BLT_SEGMENT;
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   AdmissionDwmFrameRecordBlt(CONTAINING_RECORD(Device->Object.Adapter,
       ADMISSION_CONTEXT, ObjectAdapter), Context,
@@ -149,6 +176,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
           (ULONGLONG)Present->pAllocationList[2].PhysicalAddress.QuadPart,
           &input.Command.DestinationLocation)))
     return STATUS_INVALID_ADDRESS;
+  *Refusal = ADMISSION_PRESENT_STAGING_BLT_BUFFER;
   capacity = Present->DmaBufferPrivateDataSize -
       (UINT)sizeof(APPLE_AGX_DMA_SHADOW_HEADER) - (UINT)sizeof(APPLE_AGX_DMA_SHADOW_RECORD);
   if (capacity > Present->DmaSize)
@@ -162,8 +190,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
                       APPLE_AGX_PRESENT_MAX_RECTS * sizeof(RECT));
   if (capacity < sizeof(ADMISSION_PRESENT_BLT_COMMAND) + sizeof(RECT))
     return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
-  if (!AdmissionPresentBltEncode(&input, Present->pDmaBuffer, capacity, &bytes, &next))
+  if (!AdmissionPresentBltEncode(&input, Present->pDmaBuffer, capacity, &bytes, &next)) {
+    *Refusal = AdmissionPresentBltRefusal(&input);
     return STATUS_INVALID_PARAMETER;
+  }
   AppleAgxDmaShadowInitialize(&shadow, Present->pDmaBufferPrivateData,
                              Present->DmaBufferPrivateDataSize);
   if (!AppleAgxDmaShadowAppend(&shadow, 0u, Present->pDmaBuffer, bytes))
@@ -185,6 +215,28 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
   return next == input.RectCount
              ? STATUS_SUCCESS
              : STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+}
+
+_Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
+    ADMISSION_DEVICE *Device, HANDLE Context, DXGKARG_PRESENT *Present) {
+  ULONG refusal = 0u;
+  ULONG detail[ADMISSION_PRESENT_STAGING_LAST_WORDS - 2u] = {0};
+  const UINT passStart = Present != NULL ? Present->MultipassOffset : 0u;
+  NTSTATUS status = AdmissionPresentBltBuild(Device, Context, Present,
+                                             &refusal, detail);
+  /* A pass that filled its DMA buffer continues; it refused nothing. */
+  const BOOLEAN built = NT_SUCCESS(status) ||
+      (status == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER && Present != NULL &&
+       Present->MultipassOffset != passStart);
+  if (Device != NULL && Device->Object.Adapter != NULL &&
+      (!built || detail[4] == ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING))
+    AdmissionNotePresentStaging(
+        CONTAINING_RECORD(Device->Object.Adapter, ADMISSION_CONTEXT,
+                          ObjectAdapter),
+        built ? AdmissionPresentStagingBltBuilt
+              : AdmissionPresentStagingBltRefused,
+        refusal, status, detail, RTL_NUMBER_OF(detail));
+  return status;
 }
 
 static BOOLEAN AdmissionPresentPrivateView(PVOID Data, UINT Bytes,
@@ -382,6 +434,20 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmit(
   return AdmissionPresentSubmitTraced(Context, Args, FALSE);
 }
 
+_Use_decl_annotations_ void AdmissionPresentStagingCopyResult(
+    ADMISSION_CONTEXT *Adapter, const ADMISSION_PRESENT_BLT_COMMAND *Command,
+    NTSTATUS Status) {
+  ULONG detail[8];
+  if (!AdmissionAllocationPresentStaging(&Command->DestinationDescription))
+    return;
+  AdmissionPresentStagingSurfaces(&Command->SourceDescription,
+                                  &Command->DestinationDescription, detail);
+  AdmissionNotePresentStaging(Adapter,
+      NT_SUCCESS(Status) ? AdmissionPresentStagingCpuDone
+                         : AdmissionPresentStagingCopyFailed,
+      0u, Status, detail, RTL_NUMBER_OF(detail));
+}
+
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
 _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
     ADMISSION_CONTEXT *Adapter, ADMISSION_RENDER_CONTEXT *Context,
@@ -390,6 +456,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   APPLE_AGX_DMA_SHADOW_VIEW view;
   ADMISSION_PRESENT_BLT_COMMAND command;
   DXGKARG_SUBMITCOMMAND submit;
+  NTSTATUS status;
   if (Adapter == NULL || Context == NULL || Args == NULL ||
       (Context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
       Context->GpuvaG3Process == NULL || Context->GpuvaG3Poisoned ||
@@ -409,7 +476,16 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
         Args, &command, (const APPLE_AGX_GDI_RECT *)(
             (const unsigned char *)view.Bytes + sizeof(command)),
         command.RectCount);
-    if (gpu != STATUS_NOT_SUPPORTED) return gpu;
+    if (gpu != STATUS_NOT_SUPPORTED) {
+      if (AdmissionAllocationPresentStaging(&command.DestinationDescription)) {
+        if (NT_SUCCESS(gpu))
+          AdmissionNotePresentStaging(Adapter,
+              AdmissionPresentStagingGpuQueued, 0u, gpu, NULL, 0u);
+        else
+          AdmissionPresentStagingCopyResult(Adapter, &command, gpu);
+      }
+      return gpu;
+    }
   }
   RtlZeroMemory(&submit, sizeof(submit));
   submit.hContext = Args->hContext;
@@ -422,6 +498,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   submit.DmaBufferSize = Args->DmaBufferSize;
   submit.DmaBufferSubmissionEndOffset = view.DmaBytes;
   submit.DmaBufferPrivateDataSubmissionEndOffset = shadow.BytesUsed;
-  return AdmissionPresentSubmit(Adapter, &submit);
+  status = AdmissionPresentSubmit(Adapter, &submit);
+  if (!NT_SUCCESS(status))
+    AdmissionPresentStagingCopyResult(Adapter, &command, status);
+  else if (AdmissionAllocationPresentStaging(&command.DestinationDescription))
+    AdmissionNotePresentStaging(Adapter, AdmissionPresentStagingCpuQueued, 0u,
+                                status, NULL, 0u);
+  return status;
 }
 #endif

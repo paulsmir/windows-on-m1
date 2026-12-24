@@ -1009,6 +1009,9 @@ typedef struct _ADMISSION_CONTEXT {
   BOOLEAN SysmemSpill;
   /* RC23: requested policy only; eligible creates refuse until bridge exists. */
   BOOLEAN SysmemShadow;
+  /* Wom1PresentStagingOff=1: refuse the staging surface of redirected
+   * presents as before the fix (one comparison only). */
+  BOOLEAN PresentStagingOff;
   /* Sequence number of the last encoded paging record. */
   volatile LONG64 PagingRecordSeq;
   PVOID PlatformRuntime;
@@ -1981,6 +1984,50 @@ void AdmissionRecordG3Reservation(_In_opt_ ADMISSION_CONTEXT *Context,
 #define ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS (3u + ADMISSION_G2_PRESENT_PATH_REASONS)
 void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS) const ULONG *Values);
+/* Receipt Wom1PresentStaging: redirected (blt-model) presents, end to end.
+ * Words: 0 version 1, 1 Wom1PresentStagingOff, 2-3 QPC of the write, 4-15 a
+ * count per event below, then the last refusal of each of three kinds
+ * (16-31 surface description, 32-47 blt, 48-63 copy): reason, status, detail.
+ * Description detail: standard allocation type, width, height. Blt and copy
+ * detail: source type, format, width, height, destination type, format,
+ * width, height, and for a blt the right and bottom of the source and
+ * destination rectangle and the sub-rect count. Refused blts are counted for
+ * every destination, done ones only for a staging surface. Written at driver
+ * start, at the first of each event and then at most every 2 s. No flip
+ * reaches it. */
+typedef enum _ADMISSION_PRESENT_STAGING_EVENT {
+  AdmissionPresentStagingStart = 0,   /* clears the counts */
+  AdmissionPresentStagingDescribed,   /* two per surface: size, then data */
+  AdmissionPresentStagingDescribeRefused,
+  AdmissionPresentStagingCreatedPool,
+  AdmissionPresentStagingCreatedLocal,
+  AdmissionPresentStagingCreateRefused,
+  AdmissionPresentStagingBltBuilt,
+  AdmissionPresentStagingBltRefused,
+  AdmissionPresentStagingGpuQueued,   /* the copy runs as a GPU job */
+  AdmissionPresentStagingCpuQueued,   /* the copy runs on the CPU */
+  AdmissionPresentStagingCpuDone,
+  AdmissionPresentStagingCopyFailed,  /* refused at submit or not copied */
+  AdmissionPresentStagingEventCount
+} ADMISSION_PRESENT_STAGING_EVENT;
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_TYPE 1u /* type not supported */
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_DATA 2u /* arguments or data */
+#define ADMISSION_PRESENT_STAGING_DESCRIBE_OFF 3u  /* switched off */
+/* Blt reasons: ADMISSION_PRESENT_BLT_* (render_present.h), or */
+#define ADMISSION_PRESENT_STAGING_BLT_ARGUMENTS 16u
+#define ADMISSION_PRESENT_STAGING_BLT_HANDLE 17u
+#define ADMISSION_PRESENT_STAGING_BLT_SEGMENT 18u
+#define ADMISSION_PRESENT_STAGING_BLT_BUFFER 19u
+#define ADMISSION_PRESENT_STAGING_LAST_WORDS 16u
+#define ADMISSION_PRESENT_STAGING_RECEIPT_WORDS \
+  (4u + 12u + 3u * ADMISSION_PRESENT_STAGING_LAST_WORDS)
+void AdmissionNotePresentStaging(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_ ADMISSION_PRESENT_STAGING_EVENT Event, _In_ ULONG Reason,
+    _In_ NTSTATUS Status, _In_reads_opt_(DetailCount) const ULONG *Detail,
+    _In_ ULONG DetailCount);
+/* The outcome of a CPU copy; nothing unless Command writes a staging surface. */
+void AdmissionPresentStagingCopyResult(_In_ ADMISSION_CONTEXT *Adapter,
+    _In_ const ADMISSION_PRESENT_BLT_COMMAND *Command, _In_ NTSTATUS Status);
 /* G2 HW3 receipt: what DxgkDdiPresent Blt receives on a virtual-addressing,
  * non-system context (an OpenGL ICD's D3DKMTPresent as dxgkrnl redirects it,
  * or a D3D process's blt). Wom1G2PresentDdi: version, calls, refusals, last

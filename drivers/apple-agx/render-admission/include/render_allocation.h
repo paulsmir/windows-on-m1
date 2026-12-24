@@ -20,6 +20,17 @@
 #define ADMISSION_ALLOCATION_DISPLAY_PITCH_ALIGNMENT 64u
 /* D3DKMDT_GDISURFACE_TEXTURE (d3dkmdt.h); allocation_windows.c C_ASSERTs it. */
 #define ADMISSION_ALLOCATION_TYPE_GDI_TEXTURE 1u
+/* D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE: the surface dxgkrnl creates for
+ * a redirected (blt-model) present, copies the back buffer into through
+ * DxgkDdiPresent and locks for win32k. It is not a GDI surface, so its Type
+ * lies outside D3DKMDT_GDISURFACETYPE (1..8): the KMD places it by this value
+ * where the GPU maps it, never with the CDD's section-backed surfaces. */
+#define ADMISSION_ALLOCATION_TYPE_PRESENT_STAGING 0x100u
+/* d3dukmdt.h D3DDDIFMT_*; allocation_windows.c C_ASSERTs them. */
+#define ADMISSION_ALLOCATION_FORMAT_A8R8G8B8 21u
+#define ADMISSION_ALLOCATION_FORMAT_X8R8G8B8 22u
+#define ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 32u
+#define ADMISSION_ALLOCATION_FORMAT_X8B8G8R8 33u
 
 typedef struct _ADMISSION_ALLOCATION_DESCRIPTION {
   unsigned int Magic;
@@ -55,6 +66,11 @@ typedef struct _ADMISSION_PRESENT_RESOURCE_DATA {
   /* DXGI_DDI_PRIMARY_DESC.ModeDesc.RefreshRate of a primary; 0/0 otherwise. */
   unsigned int RefreshNumerator, RefreshDenominator;
 } ADMISSION_PRESENT_RESOURCE_DATA;
+/* Whether a description is the present staging surface the KMD itself
+ * describes: CPU visible, 32 bpp, X8R8G8B8 (win32k reads it as a 32-bpp DIB
+ * and dxgkrnl's creation data names no format). */
+int AdmissionAllocationPresentStaging(
+    const ADMISSION_ALLOCATION_DESCRIPTION *Description);
 int AdmissionPresentResourceDataValid(
     const ADMISSION_PRESENT_RESOURCE_DATA *Data);
 /* The DxgkDdiDescribeAllocation RefreshRate: the created-with rate, or 0/1. */

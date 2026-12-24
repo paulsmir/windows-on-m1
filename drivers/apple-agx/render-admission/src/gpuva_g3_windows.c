@@ -5357,22 +5357,29 @@ static int AdmissionG3PresentRead(void *Opaque, unsigned long long GuestIpa,
 static int AdmissionG3PresentWrite(void *Opaque, unsigned long long GuestIpa,
     const void *Bytes, unsigned int ByteCount, int Commit) {
   ADMISSION_G3_PRESENT_COPY *copy = Opaque;
+  /* A window surface lies in the local segment, a redirected present's
+   * staging surface in the pool; system pages have no writable view here. */
+  const ADMISSION_SCANOUT_MEMORY_VIEW *views[2];
   ULONGLONG offset;
-  if (GuestIpa < copy->Local.GuestIpaAddress) {
-    copy->FaultVa = copy->CurrentVa;
-    copy->FaultWrite = 1u;
-    return 0;
+  ULONG index;
+  views[0] = &copy->Local;
+  views[1] = &copy->Pool;
+  for (index = 0u; index < 2u; ++index) {
+    if (views[index]->CpuAddress == NULL ||
+        GuestIpa < views[index]->GuestIpaAddress)
+      continue;
+    offset = GuestIpa - views[index]->GuestIpaAddress;
+    if (offset > views[index]->Bytes ||
+        ByteCount > views[index]->Bytes - offset)
+      continue;
+    if (Commit)
+      RtlCopyMemory((PUCHAR)views[index]->CpuAddress + (SIZE_T)offset,
+          Bytes, ByteCount);
+    return 1;
   }
-  offset = GuestIpa - copy->Local.GuestIpaAddress;
-  if (offset > copy->Local.Bytes || ByteCount > copy->Local.Bytes - offset) {
-    copy->FaultVa = copy->CurrentVa;
-    copy->FaultWrite = 1u;
-    return 0;
-  }
-  if (Commit)
-    RtlCopyMemory((PUCHAR)copy->Local.CpuAddress + (SIZE_T)offset,
-        Bytes, ByteCount);
-  return 1;
+  copy->FaultVa = copy->CurrentVa;
+  copy->FaultWrite = 1u;
+  return 0;
 }
 
 _Use_decl_annotations_ NTSTATUS AdmissionGpuvaG3ExecutePresentVirtual(
@@ -6604,6 +6611,11 @@ static NTSTATUS AdmissionG3SubmitPresentComputeInner(ADMISSION_CONTEXT *adapter,
       context->GpuvaG3RootIpa == 0ULL || !context->SchedulerContext.Active ||
       (context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
       command->Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION ||
+      /* The kernel copies pixels unchanged; a pair that needs a conversion
+       * takes the CPU path. */
+      AdmissionPresentFormatPair(command->SourceDescription.Format,
+          command->DestinationDescription.Format) !=
+          ADMISSION_PRESENT_PAIR_COPY ||
       command->SourceDescription.BytesPerPixel != 4u ||
       command->DestinationDescription.BytesPerPixel != 4u ||
       count == 0u || count > APPLE_AGX_PRESENT_MAX_RECTS ||

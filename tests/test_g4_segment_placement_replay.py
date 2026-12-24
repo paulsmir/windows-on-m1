@@ -105,6 +105,22 @@ static int AdmissionMemoryPoolReserve(ADMISSION_CONTEXT *context, ULONGLONG byte
   replay_reserved += bytes;
   return 1;
 }
+/* The staging surface of a redirected present: production tells it by its
+ * description (render_allocation.c); here the case says so. */
+static int replay_staging;
+static unsigned replay_events;
+static int AdmissionAllocationPresentStaging(const ADMISSION_ALLOCATION_DESCRIPTION *d) {
+  (void)d; return replay_staging;
+}
+typedef enum { AdmissionPresentStagingCreatedPool, AdmissionPresentStagingCreatedLocal,
+               AdmissionPresentStagingCreateRefused } ADMISSION_PRESENT_STAGING_EVENT;
+static void AdmissionNotePresentStaging(ADMISSION_CONTEXT *context,
+    ADMISSION_PRESENT_STAGING_EVENT event, unsigned reason, NTSTATUS status,
+    const unsigned *detail, unsigned count) {
+  (void)context; (void)reason; (void)detail; (void)count;
+  assert((status >= 0) == (event != AdmissionPresentStagingCreateRefused));
+  replay_events += event == AdmissionPresentStagingCreateRefused ? 0x100u : 1u;
+}
 typedef struct { unsigned Value, CpuVisible, AccessedPhysically; } WDDM_FLAGS;
 typedef struct {
   void *pPrivateDriverData;
