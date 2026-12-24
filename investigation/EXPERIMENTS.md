@@ -111667,3 +111667,16 @@ EXP3274 HARDWARE ACTUAL 2026-12-24T22:24:49Z: AppleSmc 0.1.0.24, observe only: P
 - Verdict: confirmed for a 10 minute observation with the lid open. The value of MSLD with the lid closed is not measured.
 - Recovery: not needed. GPU 30.0.3119.0 loaded, no restart of the machine.
 - Evidence: .local/experiments/EXP3274-smc24 (run.log, go.out, B0 and lid files).
+
+EXP3276 HARDWARE BEFORE 2026-12-24T22:27:48Z: new programs cannot create a GPU device after the reset of EXP3273. Same four new processes before and after one ordered restart.
+- Hypothesis: the failure 0x80070057 at device creation, seen with Counter-Strike and in a second process at 22:07Z, belongs to the state left by the GPU reset of 22:03Z and is gone after a clean boot.
+- WHY THIS HYPOTHESIS: (1) before the reset, in this boot, the 32-bit D3D12 probe created its device; after it the driver log has no successful D3D12 device creation. (2) The code is the same in the OpenGL screen creation and in D3D12Core. Against it: OpenGL was not run on the packages since 30.0.2883.0 (EXP2896), so an older fault in 3119 itself is possible.
+- Variable: the restart. Same package, same programs, same order.
+- Programs, started in the desktop session, no Steam and no game: agx_gl_smoke_x86.exe (120 frames, wants an Apple renderer) and agx_d3d12_probe_suite126r2 step SRV1 as x86, x64 and arm64. 64-bit OpenGL cannot be tested: the package ships only AppleAgxOpenGL32.dll, and AppleAgxOpenGL64.dll is registered but absent.
+- Pair: GPU 30.0.3119.0 (standing base in all driver tests by the owner's order), m1n1 750619fa, Mu 170a91b4, Wi-Fi 0.1.72.0, AppleSmc 0.1.0.24 with ButtonsEnabled 4. One GPU reset in the present boot.
+- Driver trace: the machine and user settings are already empty. Running processes still inherit it from the boot of EXP3272, so the restart ends it. The four programs write their own small log.
+- Expected: before: at least gl-x86 fails with reject-wgl-screen-create. After: all four pass. If they also fail after the restart, the fault is in 3119 and not in the reset.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: unchanged. WHAT IS STILL UNKNOWN: whether the state after the reset or the package refuses the new device.
+- Stop line: a second GPU reset, a guest hang, or no guest after the restart. Recovery: ordered restart with the same pair; emergency fallback package 30.0.3113.0.
+- Commands: bash phase.sh before, ordered restart, bash phase.sh after. phase.sh f23c712c533a26e99d485ed6c2e134f1d25fd75fd3eca580322cddb18b0bb2d2, gtest.ps1 b2bad64e03ad63cd95884ee371cc2c7d0fc69c531361725b80a2999178044a77.
+- Evidence: .local/experiments/EXP3276-newdev/evidence.
