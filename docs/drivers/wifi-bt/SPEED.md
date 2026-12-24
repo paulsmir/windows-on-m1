@@ -1,6 +1,6 @@
 # Wi-Fi speed
 
-State 2026-12-24. Measured on AppleBcmWlan 0.1.72.0. Package 0.1.76.0 is built and has not run on hardware.
+State 2026-12-25. Measured on AppleBcmWlan 0.1.72.0 and 0.1.73.0. Package 0.1.76.0 is built and has not run on hardware.
 
 ## Short answer
 
@@ -9,6 +9,11 @@ The 200 came from the way we measured. The Mac at the other end is on Wi-Fi too,
 the air twice and both links shared the air time. Links of 648 and 816 Mbit/s in series carry 361 Mbit/s at most; EXP3163 got
 196 to 214, 54 to 59 % of that. Two machines without our driver got 37 to 59 % of their limit over the same access point.
 SSH copies had the same two hops.
+
+This explanation fits the numbers but has no direct proof. EXP3275 repeated the test to the Mac on 0.1.73.0 with better links
+(-60 dBm, 649 to 865 on the guest, 1225 to 1297 on the Mac): **275 and 298 up, 302 and 343 down** (1 and 4 streams), above the old
+200. It was meant to use the cable as the fast reference. The cable path turned out slower than Wi-Fi: 315 up and only 80 to 88
+down, with the processor nearly idle. That limit is outside the Wi-Fi driver and its cause is not known.
 
 ## The link
 
@@ -19,7 +24,7 @@ SSH copies had the same two hops.
 | Rates seen | 576.5, 648.5, 720.6, 864.7 Mbit/s (MCS 5 to 8) | receipts, Windows |
 | Highest rate | 1201 Mbit/s (MCS 11) | 80 MHz, 2 streams |
 | 160 MHz | offered by the access point, not by this firmware | its channel list ends at 80 MHz (EXP2564) |
-| Signal | -65 dBm in EXP3163, -70 to -72 dBm on 2026-12-24 | receipt `WlanLinkQRssi` |
+| Signal | -65 dBm in EXP3163, -60 to -72 dBm on 2026-12-24 | receipt `WlanLinkQRssi` |
 
 Just after the browser test the receive rate was 720.6 and the transmit rate 576.5 to 648.5. Download reached 66 % of its rate,
 a good value. Upload reached about 46 to 52 %. Upload is the weaker side.
@@ -30,8 +35,9 @@ a good value. Upload reached about 46 to 52 %. Upload is the weaker side.
    more than any driver change.
 2. **Upload depth.** The Windows packet ring has 256 entries and the driver kept each packet until the firmware reported it
    sent, so at most 255 wait in the radio. EXP2559 shows that edge: with the queue stopped, 255 of the 512 own buffers were in
-   use. One 802.11ax aggregate can hold 256 packets. Whether this limits the upload today is not proven;
-   `DataTxSlotsFree` near 257 during an upload would show it.
+   use. One 802.11ax aggregate can hold 256 packets. The queue does fill up in
+   use: in the 4-stream upload of EXP3275 202059 packets were posted and 201804 reported sent, exactly 255 in flight. Whether a
+   deeper queue is also faster is not measured yet.
 
 Not limits at these rates: the BAR trap (1.1 us per doorbell), the copy per packet, ring indices (host memory), power save.
 Write-combining BARs (0.1.73.0) bring no speed by themselves, because the trap stays.
