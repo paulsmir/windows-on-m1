@@ -1,60 +1,61 @@
-# Wi-Fi speed: where 200 Mbit/s comes from
+# Wi-Fi speed
 
-State 2026-12-24. Package 0.1.75.0 is built and has not run on hardware.
+State 2026-12-24. Measured on AppleBcmWlan 0.1.72.0. Package 0.1.76.0 is built and has not run on hardware.
 
 ## Short answer
 
-The flat 200 Mbit/s is mostly the measuring path. The other end of every test, the Mac, is itself on Wi-Fi on the same channel.
-Each packet crosses the air twice and both links share the air time. Two links of 648 and 816 Mbit/s in series can carry 361
-Mbit/s at most; 196 to 214 Mbit/s (EXP3163) is 54 to 59 % of that, a normal share for TCP. A control run between two machines
-without our driver, over the same access point, gave 37 to 59 % of its own limit.
+There is no 200 Mbit/s ceiling in the driver. A browser speed test on the guest gave **476 Mbit/s down and just under 300 up**.
+The 200 came from the way we measured. The Mac at the other end is on Wi-Fi too, on the same channel, so each packet crossed
+the air twice and both links shared the air time. Links of 648 and 816 Mbit/s in series carry 361 Mbit/s at most; EXP3163 got
+196 to 214, 54 to 59 % of that. Two machines without our driver got 37 to 59 % of their limit over the same access point.
+SSH copies had the same two hops.
 
-This is a calculation plus a control, not yet a direct measurement. The direct one is a test with one end on a cable.
-
-## What the link is
+## The link
 
 | Item | Value | Source |
 |---|---|---|
-| Mode | 802.11ax, 80 MHz, 2 streams | rates 648.5 / 720.6 / 864.7 Mbit/s exist only there |
-| Channel | 100, centre 106 | receipt `WlanJoinChanspec` |
-| Highest rate | 1201 Mbit/s | 80 MHz, 2 streams, MCS 11 |
+| Mode | 802.11ax, 80 MHz, 2 streams | the rates exist only there |
+| Channel | 100, centre 106 | receipt `WlanJoinChanspec` 57450 |
+| Rates seen | 576.5, 648.5, 720.6, 864.7 Mbit/s (MCS 5 to 8) | receipts, Windows |
+| Highest rate | 1201 Mbit/s (MCS 11) | 80 MHz, 2 streams |
 | 160 MHz | offered by the access point, not by this firmware | its channel list ends at 80 MHz (EXP2564) |
-| Signal in EXP3163 | -65 dBm | receipt `WlanLinkQRssi` |
+| Signal | -65 dBm in EXP3163, -70 to -72 dBm on 2026-12-24 | receipt `WlanLinkQRssi` |
 
-Estimate for the guest's radio alone: 390 to 450 Mbit/s at that signal, 700 to 800 near the access point.
+Just after the browser test the receive rate was 720.6 and the transmit rate 576.5 to 648.5. Download reached 66 % of its rate,
+a good value. Upload reached about 46 to 52 %. Upload is the weaker side.
 
-## What the driver spends at 200 Mbit/s
+## Levers, best first
 
-About 17,000 packets a second.
+1. **Signal.** At -70 dBm the link runs at half its highest rate. A better place for the access point or the machine is worth
+   more than any driver change.
+2. **Upload depth.** The Windows packet ring has 256 entries and the driver kept each packet until the firmware reported it
+   sent, so at most 255 wait in the radio. EXP2559 shows that edge: with the queue stopped, 255 of the 512 own buffers were in
+   use. One 802.11ax aggregate can hold 256 packets. Whether this limits the upload today is not proven;
+   `DataTxSlotsFree` near 257 during an upload would show it.
 
-| Item | Cost | A limit at 200? |
-|---|---|---|
-| BAR trap per doorbell | 1.1 us per write, about 18 ms per second | no |
-| Ring indices | in host memory, no BAR access | no |
-| One copy per packet each way | 25 MB/s | no |
-| Transmit depth | **255 packets**, see below | no, but it is a limit at higher rates |
-| Receive buffers posted | 575 of 640 | not proven; receipts added |
-| Power save, beamforming, mpc | same settings as brcmfmac | no |
+Not limits at these rates: the BAR trap (1.1 us per doorbell), the copy per packet, ring indices (host memory), power save.
+Write-combining BARs (0.1.73.0) bring no speed by themselves, because the trap stays.
 
-0.1.73.0 (write-combining BARs) brings no speed by itself: the trap stays until the direct window is used.
+## 0.1.76.0: two switches, both off by default
 
-## Two real limits in the transmit path, both changed in 0.1.75.0
+**`TxEarlyDone` 1.** The driver copies each frame into its own buffer anyway, so the packet can go back to Windows right after the
+copy.
+- *Waiting time.* Up to 255 packets may always wait, as today. More only while the measured rate empties the queue within
+  20 ms and the radio keeps reporting. In the host simulation nothing changes up to 150 Mbit/s; at 300 Mbit/s about 500
+  packets wait for 20 ms instead of 10. If the rate drops suddenly, what is already queued waits longer than it would today.
+- *Lifetime of the copy.* The buffer belongs to the device, not to the packet. A slot is reused only after its TX_STATUS. The
+  buffer is freed at release only, after interrupts, DPCs and posting have stopped and the chip is reset or its DMA is off.
+  After a sleep or a firmware trap the firmware is loaded again before the slots are handed out anew.
+- *EAPOL* frames keep the old order, because the key installation waits for them.
+- *Ring deletes* do not leak: after 10 and 11 deletes all 512 slots were back (EXP2728, EXP2771, EXP2773).
 
-**Depth.** The Windows packet ring has 256 entries, so 255 packets can be in flight. The driver kept each one until the firmware
-reported it sent. EXP2559 shows that edge: with the queue stopped, exactly 255 of the 512 own buffers were in use. One 802.11ax
-aggregate can hold 256 packets, so there was never a second one ready. The driver copies each frame into its own buffer
-anyway, so the packet now goes back to Windows right after the copy, and the depth is that of our own pool and ring (511).
-EAPOL frames keep the old order, because the key installation waits for them. Switch: `TxEarlyDone`.
+**`TxBellBatch` 32.** One doorbell per 32 packets, as brcmfmac does. Each pass ends with a doorbell for the rest, so the last packet
+of a burst never waits for the next one. EAPOL rings at once.
 
-**Doorbells.** The driver rang once per packet. brcmfmac rings once per batch. Now: after 32 packets and at the end of each
-pass, EAPOL at once. Switch: `TxBellBatch`.
+`tests/test_wifi_bt_tx_depth_0176.py` searches every order of events for a sender that is never woken and finds none; the same
+search finds the fault in two weaker versions. `TxRescues` counts if a wake-up was ever missed on hardware.
 
-The risk of the first change is a sender that stops on a full pool and is never woken.
-`tests/test_wifi_bt_tx_depth_0175.py` searches every order of events and finds none; the same search does find the fault in two
-weaker versions, one of them my first. A check once a second backs this up, and `TxRescues` counts if it was ever needed.
-Deeper queues do not leak on a ring delete: after 10 and 11 deletes all 512 buffers were back (EXP2728, EXP2771, EXP2773).
+Receipts: `LinkRateTxMbps`, `LinkRateRxMbps`, `TxInFlightMax`, `TxWaitAvgUs`, `TxWaitMaxUs`, `TxEarlyReturned`, `TxWakes`, `TxRescues`,
+`LiveTxBells`, `RxFreeMin`, `RxPostedMin`, `RxStarved`.
 
-## Receipts
-
-`LinkRateTxMbps`, `LinkRateRxMbps`, `TxInFlightMax`, `TxEarlyReturned`, `TxWakes`, `TxRescues`, `LiveTxBells`, `RxFreeMin`, `RxPostedMin`,
-`RxStarved`.
+0.1.75.0 was an earlier form of this package, with the switches on by default. It was withdrawn and never installed.
