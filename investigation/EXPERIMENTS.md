@@ -110721,3 +110721,9 @@ EXP3259 HARDWARE NOTE 2026-12-24T05:00:28Z: the architect confirms the verdict a
 - Sum of the compile times against 3104 (EXP3252): p1b 20344.2 against p1 16449.5 ms (+23.7 %), p2 19269.9 against p2 15618.9 ms (+23.4 %). Both runs show it, so it is not a slow first run. Span: p1b 7931.2 against 8657.2 ms (shorter), p2 7889.1 against 7766.6 ms (122.5 ms longer).
 - The architect reads this as more compile work and looks for the passes and shaders offline. The sum itself does not separate CPU work from waiting.
 - A new limit for the launch rule comes only from the architect's written derivation before the next KEEP boot, not from this result. The next KEEP takes 3110 or its successor.
+
+EXP3259 HARDWARE NOTE 2026-12-24T05:02:13Z: the architect's offline analysis of the failed launch rule. The verdict is unchanged (FAIL, LAUNCH_FAIL).
+- The sum of the 192 creation times mostly counts lock waiting: all creations share one lock, and 5 to 7 threads wait while one compiles. One to three times per launch the running compile stands still for 250 to 300 ms, each time on a different kernel, and the waiters multiply it.
+- It is already in EXP3257 p0b with triangle merging, early break and refill off (21886.0 ms) and not in 3104. Likely cause, NOT proven: the stock-ahead burst of 3105 (longest wall time 246.5 ms in PSLAB_GATE).
+- Compile work per compute kernel, minimum over the runs: 3104 2426 ms, 3109 2501 ms (+3 %). This corrects the reading in the note before, that the +23 % are compile work.
+- RULE for later KEEP boots, written before the next one: handoff/architect/LAUNCH-RULE-2026-12-24.md, sha256 a6860dd48aa4a0b754dc40b152fcfab2410c9970c77234cb7a6859e43751f271. Span limit 10572.0 ms stays; compile work per kernel, minimum over p1 and p2, limit 2838 ms (1.17 x 2426); the old sum is printed only. The bench has not recomputed these numbers yet.
