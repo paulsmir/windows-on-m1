@@ -29,10 +29,11 @@ static LONG InterlockedIncrement(volatile LONG*p){return __sync_add_and_fetch(p,
 static void *PsGetCurrentProcessId(void){return (void*)4;}static void *PsGetCurrentThreadId(void){return (void*)8;}
 static NTSTATUS result;static ADMISSION_DWM_DDI_EVENT last;
 static NTSTATUS AdmissionDestroyAllocationImpl(HANDLE a,const DXGKARG_DESTROYALLOCATION*b){(void)a;(void)b;return result;}
+static unsigned forgotten;static void AdmissionScanoutForget(ADMISSION_CONTEXT*c,HANDLE a,BOOLEAN d){(void)c;assert(a&&d);++forgotten;}
 static void AdmissionDwmDdiProbeRecordWindows(ADMISSION_CONTEXT*a,const ADMISSION_DWM_DDI_EVENT*b){(void)a;last=*b;}
 '''
         cases = r'''int main(void){ADMISSION_CONTEXT c={0};HANDLE a[2]={(void*)1,(void*)2};DXGKARG_DESTROYALLOCATION d={0};d.NumAllocations=2;d.pAllocationList=a;c.SourceAddressReceipt.Allocation=2;
-assert(AdmissionDdiDestroyAllocation(&c,&d)==0);assert(last.SourceCount==0);
+assert(AdmissionDdiDestroyAllocation(&c,&d)==0);assert(last.SourceCount==0&&forgotten==2);
 c.SourceAddressReceiptState=2;assert(AdmissionDdiDestroyAllocation(&c,&d)==0);assert(last.SourceCount==1&&last.DestinationCount==1&&last.Fence==0);
 a[1]=(void*)3;assert(AdmissionDdiDestroyAllocation(&c,&d)==0);assert(last.SourceCount==1&&last.DestinationCount==1);
 a[1]=(void*)2;result=-1;assert(AdmissionDdiDestroyAllocation(&c,&d)==-1);assert(last.SourceCount==2&&last.DestinationCount==1&&last.Fence==1);return 0;}

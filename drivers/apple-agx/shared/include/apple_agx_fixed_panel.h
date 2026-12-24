@@ -143,12 +143,30 @@ APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelScaledSourceSupported(
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelSetVisible(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SourceId,
     APPLE_AGX_SCANOUT_BOOL Visible);
+/* The black picture of a hidden source: one zeroed square of this size at a
+ * 64 KiB-aligned pool offset, unscaled in the middle of the panel; the area
+ * outside a layer is DCP's black background, as around a letterboxed mode.
+ * Needs no visible source.  A two-layer client also takes slot 1 off. */
+#define APPLE_AGX_FIXED_PANEL_BLACK_EXTENT 64u
+#define APPLE_AGX_FIXED_PANEL_BLACK_STRIDE (APPLE_AGX_FIXED_PANEL_BLACK_EXTENT * 4u)
+#define APPLE_AGX_FIXED_PANEL_BLACK_BYTES \
+  (APPLE_AGX_FIXED_PANEL_BLACK_STRIDE * APPLE_AGX_FIXED_PANEL_BLACK_EXTENT)
+APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelBlackSupported(
+    const APPLE_AGX_FIXED_PANEL *Panel);
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueueBlack(
+    APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U64 SurfaceOffset,
+    APPLE_AGX_SCANOUT_U64 *Sequence);
+
 APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelTakeDeferred(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U64 *SegmentOffset);
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelPresent(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
     APPLE_AGX_SCANOUT_U64 SegmentOffset,
     APPLE_AGX_SCANOUT_U64 DeadlineMs, APPLE_AGX_SCANOUT_U32 *SwapId);
+/* The checks of a present alone: is this surface the committed mode's? */
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelCheckPresent(
+    const APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
+    APPLE_AGX_SCANOUT_U64 SegmentOffset);
 APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueuePresent(
     APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
     APPLE_AGX_SCANOUT_U64 SegmentOffset,

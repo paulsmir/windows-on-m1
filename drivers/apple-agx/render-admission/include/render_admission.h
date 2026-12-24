@@ -152,6 +152,17 @@ typedef struct _ADMISSION_DISPLAY_MODES_RECEIPT {
   volatile LONG CommittedScaling, SourceVisible, DisplayActive;
 } ADMISSION_DISPLAY_MODES_RECEIPT;
 
+/* Wom1HiddenSourceReceipt (device key, written with the display modes): what
+ * the panel showed while the source was hidden.  HiddenFlips were reported to
+ * dxgkrnl at a vertical sync without reaching DCP. */
+#define ADMISSION_HIDDEN_SOURCE_RECEIPT_VERSION 1
+typedef struct _ADMISSION_HIDDEN_SOURCE_RECEIPT {
+  volatile LONG Version, Bytes, Enabled, Ready;
+  volatile LONG BlackSwaps, BlackLatches, BlackFailures, BlackTimeouts;
+  volatile LONG HiddenFlips, HiddenBusy;
+  volatile LONG HeldShown, HeldFailures, HeldDropped;
+} ADMISSION_HIDDEN_SOURCE_RECEIPT;
+
 /* S2 receipt (Wom1MpoReceipt, device key): the two-plane MPO path.  Written
  * with Wom1DisplayModesReceipt and touched only while the Wom1MpoTwoPlanes
  * switch is effective (switch absent or nonzero AND broker CAPABILITIES bit 9 AND the
@@ -350,6 +361,8 @@ typedef struct _ADMISSION_MPO_RECEIPT {
 #define ADMISSION_MPO_TIMING_COMMIT_TICK 6u
 #define ADMISSION_MPO_TIMING_LATCH 7u
 #define ADMISSION_MPO_TIMING_COMMIT_DEADLINE 8u
+/* Reported at a vsync without a latch: hidden source or plane off (EXP3273). */
+#define ADMISSION_MPO_TIMING_REPORT_UNSCANNED 9u
 typedef struct _ADMISSION_MPO_TIMING_ENTRY {
   ULONGLONG Qpc;
   ULONG Id;          /* low 32 bits of the first PresentId */
@@ -1366,6 +1379,7 @@ typedef struct _ADMISSION_CONTEXT {
   /* CUR-1c: cached copy of the visible block (read once from the pool). */
   UCHAR MpoScratchStage[ADMISSION_MPO_SCRATCH_BYTES];
   ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
+  ADMISSION_HIDDEN_SOURCE_RECEIPT HiddenSource;
   ADMISSION_START_POLICY_RUNTIME StartPolicy;
 } ADMISSION_CONTEXT;
 
@@ -2743,6 +2757,10 @@ NTSTATUS AdmissionScanoutCommit(
     _In_ D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling);
 NTSTATUS AdmissionScanoutSetVisible(
     _Inout_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Visible);
+/* An allocation ends (Destroyed) or VidMm moves its content: a picture held
+ * for a hidden source is no longer shown from it. */
+VOID AdmissionScanoutForget(_Inout_opt_ ADMISSION_CONTEXT *Context,
+                            _In_opt_ HANDLE Allocation, _In_ BOOLEAN Destroyed);
 NTSTATUS AdmissionScanoutQueuePresent(
     _Inout_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_SETVIDPNSOURCEADDRESS *Args);

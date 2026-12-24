@@ -12,64 +12,30 @@ from test_scanout_vsync_replay import compile_and_run, function, ROOT
 
 class ScanoutCadenceTests(unittest.TestCase):
     def test_deferred_queue_stamps_before_broker_and_skips_busy(self):
-        source = (ROOT/'drivers/apple-agx/render-admission/src/scanout_windows.c').read_text()
-        body = function(source, '_Use_decl_annotations_ NTSTATUS AdmissionScanoutQueueDeferred(')
-        shim = r"""
-#include <assert.h>
-#include <stddef.h>
-typedef unsigned long long APPLE_AGX_U64,ULONGLONG;
-typedef unsigned APPLE_AGX_SCANOUT_U32;
-typedef long long LONG64;
-typedef int NTSTATUS,APPLE_AGX_FIXED_PANEL_RESULT;
-#define _Use_decl_annotations_
-#define STATUS_SUCCESS 0
-#define STATUS_DEVICE_BUSY -1
-#define STATUS_DEVICE_HARDWARE_ERROR -2
-#define AppleAgxFixedPanelOk 0
-#define AppleAgxFixedPanelPresentPending 1
-#define ADMISSION_MEMORY_LOCAL_SEGMENT 2
-typedef struct {int SourceVisible;} ADMISSION_CONTEXT;
-typedef struct {int IrqEnabled,Stopping,PresentGate,Panel,PendingValid,DeferredFormat;
- LONG64 DeferredPrimaryAddress,PendingPhysicalAddress,PendingSequence,PendingQueuedTime100ns;} ADMISSION_SCANOUT_RUNTIME;
-static ADMISSION_SCANOUT_RUNTIME r;
-static unsigned calls,clock_calls,mpo_takes;
-/* S2: the tagged MPO identity moves with the queued flip (V2 kind). */
-#define ADMISSION_SCANOUT_MPO_KIND_V2 0
-static void AdmissionScanoutTakeNextMpo(ADMISSION_SCANOUT_RUNTIME*p,int k){
- assert(p==&r && k==ADMISSION_SCANOUT_MPO_KIND_V2 && r.PendingValid);++mpo_takes;}
-/* RQ-1: the queued V2 surface is recorded for a retry, with its sequence. */
-static unsigned retry_records;
-static void AdmissionScanoutRetryRecordV2(ADMISSION_SCANOUT_RUNTIME*p,unsigned g,unsigned long long o,int f,unsigned long long q){
- (void)g;(void)o;(void)f;assert(p==&r && q!=0ULL);++retry_records;}
-static ADMISSION_SCANOUT_RUNTIME* AdmissionScanoutGet(ADMISSION_CONTEXT*c){(void)c;return &r;}
-static int InterlockedCompareExchange(int*p,int v,int c){int o=*p;if(o==c)*p=v;return o;}
-static int InterlockedExchange(int*p,int v){int o=*p;*p=v;return o;}
-static LONG64 InterlockedExchange64(LONG64*p,LONG64 v){LONG64 o=*p;*p=v;return o;}
-static ULONGLONG AdmissionScanoutTime100ns(void){++clock_calls;return 1234;}
-static int AppleAgxFixedPanelTakeDeferred(int*p,APPLE_AGX_U64*o){(void)p;*o=42;return 1;}
-static int AppleAgxFixedPanelSetPresentFormat(int*p,unsigned f){(void)p;assert(f==1u);return 0;}
-static int AppleAgxFixedPanelQueuePresent(int*p,int s,APPLE_AGX_U64 o,APPLE_AGX_U64*q){
- (void)p;assert(s==2 && o==42);assert(r.PendingQueuedTime100ns==1234);
- ++calls;*q=99;return 0;
-}
-"""
-        scenario = r"""
-int main(void){
- ADMISSION_CONTEXT c={1}; r.IrqEnabled=1;r.DeferredPrimaryAddress=0x123000;r.DeferredFormat=1;
- assert(AdmissionScanoutQueueDeferred(&c)==0);
- assert(calls==1 && clock_calls==1 && r.PendingSequence==99 && r.PendingValid && mpo_takes==1);
- assert(AdmissionScanoutQueueDeferred(&c)==STATUS_DEVICE_BUSY);
- c.SourceVisible=0;assert(AdmissionScanoutQueueDeferred(&c)==0);
- assert(calls==1 && clock_calls==1);
+        # The timestamp must be there before the broker sees the command.
+        compile_and_run(r"""
+static ADMISSION_CONTEXT c; static ADMISSION_SCANOUT_RUNTIME r; static unsigned calls;
+static APPLE_AGX_SCANOUT_BOOL w32(void*x,unsigned o,unsigned v){(void)x;
+ if(o==APPLE_AGX_SCANOUT_MMIO_OFFSET+APPLE_AGX_SCANOUT_REG_COMMAND){
+  assert(v==APPLE_AGX_SCANOUT_CMD_PRESENT&&r.PendingQueuedTime100ns==1234);++calls;}
+ return 1;}
+static APPLE_AGX_SCANOUT_BOOL w64(void*x,unsigned o,APPLE_AGX_SCANOUT_U64 v){(void)x;(void)o;(void)v;return 1;}
+int main(void) {
+ setup(&c,&r);
+ (void)&finish_start; (void)&AdmissionScanoutTimerDpc; (void)&pending;
+ r.Panel.Visible=1; r.Panel.PoolBytes=r.Panel.Scanout.PoolBytes=0x2000000;
+ r.Panel.Scanout.NextSequence=99; r.Panel.Scanout.Io.Write32=w32; r.Panel.Scanout.Io.Write64=w64;
+ assert(AppleAgxFixedPanelCommit(&r.Panel,0,0,2560,1600,10240,APPLE_AGX_SCANOUT_FORMAT_BGRA8888)==0);
+ fakeNow=1234; r.DeferredFormat=APPLE_AGX_SCANOUT_FORMAT_BGRA8888;
+ r.DeferredPrimaryAddress=0x123000; r.Panel.DeferredOffset=0x10000; r.Panel.DeferredValid=1;
+ r.PresentGate=1; assert(AdmissionScanoutQueueDeferred(&c)==0 && !calls && r.Panel.DeferredValid);
+ r.PresentGate=0; assert(AdmissionScanoutQueueDeferred(&c)==0);
+ assert(calls==1 && r.PendingSequence==99 && r.PendingValid && r.PresentGate==1);
+ assert(r.PendingPhysicalAddress==0x123000 && r.RetryKind==ADMISSION_SCANOUT_RETRY_V2 && r.RetrySequence==99);
+ assert(AdmissionScanoutQueueDeferred(&c)==0 && calls==1);
  return 0;
 }
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp)/'queue.c'; p.write_text(shim+body+scenario)
-            out = Path(tmp)/'queue'
-            subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror',
-                            str(p), '-o', str(out)], check=True)
-            subprocess.run([str(out)], check=True)
+""")
 
     def test_exact_latch_keeps_queue_timestamp_and_identity(self):
         compile_and_run(r"""
