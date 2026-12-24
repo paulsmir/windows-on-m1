@@ -4,8 +4,9 @@
 #define ADMISSION_SCANOUT_TAG 'sRGA'
 #define ADMISSION_SCANOUT_TIMEOUT_MS 2000ULL
 #define ADMISSION_SCANOUT_MAX_POLLS 40000u
-/* Two refreshes for a flip in flight and the black swap, with margin. */
-#define ADMISSION_SCANOUT_BLACK_WAIT_MS 50u
+/* A flip in flight, three refused black swaps and slot 1's removal are five
+ * refreshes; the usual hide ends after one. */
+#define ADMISSION_SCANOUT_BLACK_WAIT_MS 100u
 
 static KDEFERRED_ROUTINE AdmissionScanoutTimerDpc;
 static KSYNCHRONIZE_ROUTINE AdmissionScanoutVsyncControl;
@@ -105,6 +106,17 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
   volatile LONG DisplayDark;
   KTIMER DisplayLeaseTimer;
   KDPC DisplayLeaseDpc;
+  /* Show without a visibility call (REG_DWORD Wom1ShowAfterFlipMs, 0 = off).
+   * EXP3273: at a wake dxgkrnl commits, programs and flips a hidden source
+   * and sent no SetVidPnSourceVisibility(TRUE) for 2.1 s.  HiddenCommit: a
+   * source mode was committed since the last visibility call; HiddenFlipTime:
+   * the first flip after it.  ForcedShow: shown that way, until the next
+   * visibility call. */
+  ULONGLONG ShowDelay100ns;
+  volatile LONG HiddenCommit;
+  volatile LONG64 HiddenFlipTime;
+  volatile LONG ForcedShow;
+  BOOLEAN TimerForShow;
   APPLE_AGX_VSYNC_TIMELINE Timeline;
   KTIMER VsyncTimer;
   KDPC VsyncDpc;
@@ -140,6 +152,11 @@ static BOOLEAN AdmissionScanoutCompleteHidden(ADMISSION_CONTEXT *Context,
                                               const ADMISSION_MPO_COMPLETION *Completion,
                                               LONG64 Address);
 static VOID AdmissionScanoutDropHeld(ADMISSION_SCANOUT_RUNTIME *Runtime);
+static VOID AdmissionScanoutNoteHiddenFlip(ADMISSION_CONTEXT *Context,
+                                           ADMISSION_SCANOUT_RUNTIME *Runtime);
+static KSYNCHRONIZE_ROUTINE AdmissionScanoutVisibleSync;
+static BOOLEAN AdmissionScanoutPrimaryRecord(ADMISSION_CONTEXT *Context,
+                                             APPLE_AGX_SCANOUT_LAYER *Record);
 
 _Use_decl_annotations_ ULONG AdmissionScanoutReceiptState(
     ADMISSION_CONTEXT *Context) {
@@ -844,6 +861,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
       Context->HiddenSource.Ready = 1;
     }
   }
+  {
+    ULONG delay = AdmissionScanoutSwitchValue(
+        Context, L"Wom1ShowAfterFlipMs", ADMISSION_SCANOUT_SHOW_DELAY_MS);
+    if (delay > ADMISSION_SCANOUT_SHOW_DELAY_MAX_MS)
+      delay = ADMISSION_SCANOUT_SHOW_DELAY_MAX_MS;
+    runtime->ShowDelay100ns = (ULONGLONG)delay * 10000ULL;
+    Context->HiddenSource.ShowDelayMs = (LONG)delay;
+  }
   Context->ScanoutRuntime = runtime;
   /* A new scan-out starts lit; the display-power machine restarts. */
   {
@@ -1306,6 +1331,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutCommit(
     ADMISSION_CONTEXT *Context, ULONG Width, ULONG Height, ULONG Stride,
     D3DDDIFORMAT Format, D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  APPLE_AGX_FIXED_PANEL_RESULT result;
   if (runtime == NULL)
     return STATUS_DEVICE_NOT_READY;
   /* A1.2: slot 1 never survives a source-mode change (rule 24 admits two
@@ -1314,26 +1340,72 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutCommit(
   /* A held picture has the old mode's geometry; dxgkrnl programs the primary
    * after every commit. */
   AdmissionScanoutDropHeld(runtime);
+  InterlockedExchange(&runtime->HiddenCommit, 0);
+  InterlockedExchange64(&runtime->HiddenFlipTime, 0);
 #if !ADMISSION_DISPLAY_SCALED_MODES
   if (Width != APPLE_AGX_SCANOUT_J313_WIDTH ||
       Height != APPLE_AGX_SCANOUT_J313_HEIGHT)
     return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
 #endif
-  return AppleAgxFixedPanelCommitMode(
-             &runtime->Panel, 0u, 0u, Width, Height, Stride,
-             Format == D3DDDIFMT_A8R8G8B8
-                 ? APPLE_AGX_SCANOUT_FORMAT_BGRA8888
-                 : Format == D3DDDIFMT_A8B8G8R8
-                       ? APPLE_AGX_SCANOUT_FORMAT_RGBA8888
-                       : 0u,
-             (APPLE_AGX_FIXED_PANEL_SCALING)Scaling) == AppleAgxFixedPanelOk
-             ? STATUS_SUCCESS
-             : STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+  result = AppleAgxFixedPanelCommitMode(
+      &runtime->Panel, 0u, 0u, Width, Height, Stride,
+      Format == D3DDDIFMT_A8R8G8B8
+          ? APPLE_AGX_SCANOUT_FORMAT_BGRA8888
+          : Format == D3DDDIFMT_A8B8G8R8 ? APPLE_AGX_SCANOUT_FORMAT_RGBA8888
+                                         : 0u,
+      (APPLE_AGX_FIXED_PANEL_SCALING)Scaling);
+  if (result != AppleAgxFixedPanelOk)
+    return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
+  if (!runtime->Panel.Visible)
+    InterlockedExchange(&runtime->HiddenCommit, 1);
+  return STATUS_SUCCESS;
+}
+
+typedef struct _ADMISSION_SCANOUT_VISIBLE_ARGS {
+  ADMISSION_SCANOUT_RUNTIME *Runtime;
+  BOOLEAN Visible;
+} ADMISSION_SCANOUT_VISIBLE_ARGS;
+
+/* Serialized with the vertical tick, which may show the source by itself. */
+_Use_decl_annotations_ static BOOLEAN AdmissionScanoutVisibleSync(PVOID Opaque) {
+  const ADMISSION_SCANOUT_VISIBLE_ARGS *args = Opaque;
+  ADMISSION_SCANOUT_RUNTIME *runtime;
+  ADMISSION_CONTEXT *context;
+  LONG64 flip;
+  LONG commit;
+  if (args == NULL || args->Runtime == NULL)
+    return FALSE;
+  runtime = args->Runtime;
+  context = runtime->Adapter;
+  if (AppleAgxFixedPanelSetVisible(
+          &runtime->Panel, 0u,
+          args->Visible && InterlockedCompareExchange(&runtime->DisplayDark, 0,
+                                                      0) == 0
+              ? APPLE_AGX_SCANOUT_TRUE
+              : APPLE_AGX_SCANOUT_FALSE) !=
+      AppleAgxFixedPanelOk)
+    return FALSE;
+  flip = InterlockedExchange64(&runtime->HiddenFlipTime, 0);
+  commit = InterlockedExchange(&runtime->HiddenCommit, 0);
+  if (InterlockedExchange(&runtime->ForcedShow, 0) != 0) {
+    if (args->Visible)
+      InterlockedIncrement(&context->HiddenSource.LateShowCalls);
+  } else if (args->Visible && commit != 0) {
+    InterlockedIncrement(&context->HiddenSource.ShowCalls);
+    InterlockedExchange(
+        &context->HiddenSource.LastShowWaitMs,
+        flip == 0 ? 0
+                  : (LONG)((AdmissionScanoutTime100ns() - (ULONGLONG)flip) /
+                           10000ULL));
+  }
+  return TRUE;
 }
 
 _Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(
     ADMISSION_CONTEXT *Context, BOOLEAN Visible) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  ADMISSION_SCANOUT_VISIBLE_ARGS args;
+  BOOLEAN done = FALSE;
   if (runtime == NULL)
     return STATUS_DEVICE_NOT_READY;
   /* A1.2: slot 1 never stays on screen once the source is hidden (the black
@@ -1341,12 +1413,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(
   if (!Visible && !runtime->BlackReady)
     AdmissionScanoutMpoRetireSlot1(Context,
                                    ADMISSION_MPO_RETIRE_STAGE_HIDE);
-  if (AppleAgxFixedPanelSetVisible(
-          &runtime->Panel, 0u,
-          Visible && InterlockedCompareExchange(&runtime->DisplayDark, 0,
-                                                0) == 0
-              ? APPLE_AGX_SCANOUT_TRUE
-              : APPLE_AGX_SCANOUT_FALSE) != AppleAgxFixedPanelOk)
+  args.Runtime = runtime;
+  args.Visible = Visible;
+  if (!NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
+          Context->Interface.DeviceHandle, AdmissionScanoutVisibleSync, &args,
+          0u, &done)) ||
+      !done)
     return STATUS_DEVICE_HARDWARE_ERROR;
   if (!Visible && runtime->BlackReady)
     AdmissionScanoutHide(Context, runtime);
@@ -1448,14 +1520,27 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoPlaneOffSet(
   return STATUS_SUCCESS;
 }
 
+/* No plane is on: nothing to show without a visibility call until the next
+ * flip. */
+_Use_decl_annotations_ VOID AdmissionScanoutMpoAllPlanesOff(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  if (runtime != NULL)
+    InterlockedExchange64(&runtime->HiddenFlipTime, 0);
+}
+
 _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoPlaneOff(
     ADMISSION_CONTEXT *Context, ULONGLONG PresentId) {
   ADMISSION_MPO_COMPLETION completion;
+  NTSTATUS status;
   RtlZeroMemory(&completion, sizeof(completion));
   completion.Count = 1u;
   completion.LayerIndex[0] = 0u;
   completion.PresentId[0] = PresentId;
-  return AdmissionScanoutMpoPlaneOffSet(Context, &completion);
+  status = AdmissionScanoutMpoPlaneOffSet(Context, &completion);
+  if (NT_SUCCESS(status))
+    AdmissionScanoutMpoAllPlanesOff(Context);
+  return status;
 }
 
 /* ---- S2: two display planes (broker ABI V3), effective-only ---- */
@@ -1600,6 +1685,8 @@ static NTSTATUS AdmissionScanoutMpoQueueHeld(
   }
   AdmissionScanoutDropHeld(Runtime);
   InterlockedExchange(&Runtime->BlackShown, 0);
+  if (RequireVisible)
+    InterlockedExchange64(&Runtime->HiddenPrimaryAddress, 0);
   InterlockedExchange64(&Runtime->LastPrimaryAddress, PrimaryAddress);
   /* Like the broker (slot1_latched at the commit), count slot 1 as shown
    * from the moment a two-layer commit is accepted. */
@@ -1649,6 +1736,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoCommit(
       runtime->HeldRecords[index] = Records[index];
     runtime->HeldPrimaryAddress = PrimaryAddress;
     InterlockedExchange(&runtime->HeldCount, (LONG)Count);
+    AdmissionScanoutNoteHiddenFlip(Context, runtime);
     return STATUS_SUCCESS;
   }
   /* One commit outstanding until its latch (broker BUSY rule). */
@@ -1672,6 +1760,21 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoCommit(
  * failure is counted in Wom1MpoReceipt and never fails the hide or the
  * mode commit.  PASSIVE_LEVEL (both callers). */
 #define ADMISSION_SCANOUT_RETIRE_WAIT_MS 50u
+/* The primary (LayerIndex 0, slot 1 of two) alone, as one opaque record in
+ * slot 0 and in the coordinates of the mode still committed. */
+static BOOLEAN AdmissionScanoutPrimaryRecord(ADMISSION_CONTEXT *Context,
+                                             APPLE_AGX_SCANOUT_LAYER *Record) {
+  ADMISSION_MPO_MODE_MAP map;
+  RtlZeroMemory(Record, sizeof(*Record));
+  return Context->MpoPlanes[0].Valid != 0u &&
+                 AdmissionMpoBuildRemoval(&Context->MpoPlanes[0].Input,
+                                          Record) == 1u &&
+                 AdmissionScanoutMpoModeMap(Context, &map) &&
+                 AdmissionMpoMapRecords(&map, Record, 1u) == 1u
+             ? TRUE
+             : FALSE;
+}
+
 static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
                                            ULONG Stage) {
   ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
@@ -1679,7 +1782,7 @@ static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
   APPLE_AGX_SCANOUT_LAYER record;
   LARGE_INTEGER interval;
   LONGLONG primary;
-  ULONG built;
+  BOOLEAN built;
   ULONG waited;
 
   if (runtime == NULL || !AppleAgxFixedPanelTwoLayers(&runtime->Panel) ||
@@ -1690,23 +1793,14 @@ static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
     return;
   }
   InterlockedExchange(&Context->Mpo.LastSlot1RetireStage, (LONG)Stage);
-  RtlZeroMemory(&record, sizeof(record));
   RtlZeroMemory(&completion, sizeof(completion));
-  built = Context->MpoPlanes[0].Valid != 0u
-              ? AdmissionMpoBuildRemoval(&Context->MpoPlanes[0].Input, &record)
-              : 0u;
   /* C2: the stored plane is in the outgoing mode's coordinates; this runs
    * before the new mode is committed, so the panel state is still that
    * mode's placement. */
-  if (built == 1u) {
-    ADMISSION_MPO_MODE_MAP map;
-    if (!AdmissionScanoutMpoModeMap(Context, &map) ||
-        AdmissionMpoMapRecords(&map, &record, 1u) != 1u)
-      built = 0u;
-  }
+  built = AdmissionScanoutPrimaryRecord(Context, &record);
   primary = Context->MpoPlanes[0].PrimaryAddress;
   RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
-  if (built != 1u) {
+  if (!built) {
     InterlockedIncrement(&Context->Mpo.Slot1RetireFailures);
     return;
   }
@@ -1751,6 +1845,9 @@ static NTSTATUS AdmissionScanoutDeferPresent(
   Runtime->Panel.DeferredOffset = Offset;
   Runtime->Panel.DeferredValid = APPLE_AGX_SCANOUT_TRUE;
   InterlockedIncrement(&Context->DisplayModes.DeferredFlips);
+  /* The primary of a mode set is programmed, not flipped. */
+  if (!Args->Flags.ModeChange)
+    AdmissionScanoutNoteHiddenFlip(Context, Runtime);
   return STATUS_SUCCESS;
 }
 
@@ -1937,6 +2034,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(
   }
   AdmissionScanoutDropHeld(runtime);
   InterlockedExchange(&runtime->BlackShown, 0);
+  InterlockedExchange64(&runtime->HiddenPrimaryAddress, 0);
   runtime->LastAllocation = Args->hAllocation;
   InterlockedExchange64(&runtime->LastPrimaryAddress,
                         Args->PrimaryAddress.QuadPart);
@@ -2038,10 +2136,17 @@ static BOOLEAN AdmissionScanoutCompleteHidden(
     return FALSE;
   }
   InterlockedIncrement(&Context->HiddenSource.HiddenFlips);
-  if (count == 0u) {
-    InterlockedExchange64(&Runtime->HiddenPrimaryAddress, Address);
-    return TRUE;
+  /* The address vertical syncs name from now on; an older one waiting is
+   * superseded, as by a newer flip on the panel. */
+  InterlockedExchange64(&Runtime->HiddenPrimaryAddress, Address);
+  /* No latch yet since the start: vertical syncs begin here, not at it. */
+  if (!Runtime->Timeline.ActiveValid) {
+    AppleAgxVsyncAnchor(&Runtime->Timeline, (ULONGLONG)Address,
+                        AdmissionScanoutTime100ns());
+    (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
   }
+  if (count == 0u)
+    return TRUE;
   for (index = 0u; index < count; ++index) {
     InterlockedExchange(&Runtime->PlaneOffLayer[index],
                         Completion != NULL
@@ -2082,12 +2187,19 @@ static VOID AdmissionScanoutQueueBlack(ADMISSION_CONTEXT *Context,
 }
 
 /* PresentGate held: the picture held for the source goes out.  Its flip was
- * reported while hidden, so its latch reports an address only. */
+ * reported while hidden, so its latch reports an address only.  Of two planes
+ * only the primary: SetVidPnSourceVisibility(TRUE) enables no other (Learn,
+ * "Multiplane overlay VidPN presentation").  Shown without that call, the
+ * flip's own planes. */
 static VOID AdmissionScanoutQueueHeld(ADMISSION_CONTEXT *Context,
                                       ADMISSION_SCANOUT_RUNTIME *Runtime) {
   APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
   APPLE_AGX_SCANOUT_U64 offset = 0ULL;
-  const LONG count = InterlockedCompareExchange(&Runtime->HeldCount, 0, 0);
+  LONG count = InterlockedCompareExchange(&Runtime->HeldCount, 0, 0);
+  const BOOLEAN restored =
+      InterlockedCompareExchange(&Runtime->HeldRestored, 0, 0) != 0 ? TRUE
+                                                                    : FALSE;
+  const BOOLEAN visible = Runtime->Panel.Visible ? TRUE : FALSE;
   const LONG format =
       InterlockedCompareExchange(&Runtime->DeferredFormat, 0, 0);
   const LONG64 address =
@@ -2099,6 +2211,15 @@ static VOID AdmissionScanoutQueueHeld(ADMISSION_CONTEXT *Context,
   InterlockedExchange64(&Runtime->PendingPhysicalAddress, address);
   InterlockedExchange64(&Runtime->PendingQueuedTime100ns,
                         (LONG64)AdmissionScanoutTime100ns());
+  if (count == 2 &&
+      InterlockedCompareExchange(&Runtime->ForcedShow, 0, 0) == 0) {
+    APPLE_AGX_SCANOUT_LAYER primary;
+    if (AdmissionScanoutPrimaryRecord(Context, &primary))
+      Runtime->HeldRecords[0] = primary;
+    RtlZeroMemory(&Context->MpoPlanes[1], sizeof(Context->MpoPlanes[1]));
+    InterlockedExchange(&Runtime->HeldCount, 1);
+    count = 1;
+  }
   if (count != 0) {
     APPLE_AGX_SCANOUT_RESULT result = AppleAgxScanoutQueueCommitLayers(
         &Runtime->Panel.Scanout, Runtime->HeldRecords,
@@ -2140,7 +2261,13 @@ static VOID AdmissionScanoutQueueHeld(ADMISSION_CONTEXT *Context,
   InterlockedExchange64(&Runtime->LastPrimaryAddress, address);
   InterlockedExchange(&Runtime->BlackShown, 0);
   AdmissionScanoutDropHeld(Runtime);
-  InterlockedIncrement(&Context->HiddenSource.HeldShown);
+  if (visible) {
+    InterlockedIncrement(&Context->HiddenSource.HeldShown);
+  } else {
+    InterlockedIncrement(&Context->Mpo.Slot1Retires);
+    if (restored)
+      RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
+  }
   InterlockedExchange(&Runtime->PendingMpoCount, 0);
   InterlockedExchange(&Runtime->PendingMpoKind,
                       count == 2   ? ADMISSION_SCANOUT_MPO_KIND_TWO_LAYERS
@@ -2150,12 +2277,70 @@ static VOID AdmissionScanoutQueueHeld(ADMISSION_CONTEXT *Context,
   InterlockedExchange(&Runtime->PendingValid, 1);
 }
 
+/* A flip after a source mode commit asks for a picture; the first one starts
+ * the wait for the visibility call.  <= device IRQL. */
+static VOID AdmissionScanoutNoteHiddenFlip(ADMISSION_CONTEXT *Context,
+                                           ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  if (InterlockedCompareExchange(&Runtime->HiddenCommit, 0, 0) == 0 ||
+      InterlockedCompareExchange64(&Runtime->HiddenFlipTime,
+                                   (LONG64)AdmissionScanoutTime100ns(), 0) != 0)
+    return;
+  /* The timer needs <= DISPATCH_LEVEL, and dxgkrnl may switch vertical syncs
+   * off as soon as this flip is reported. */
+  (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
+}
+
+static BOOLEAN AdmissionScanoutShowDue(ADMISSION_SCANOUT_RUNTIME *Runtime,
+                                       ULONGLONG *Due) {
+  const LONG64 flip =
+      InterlockedCompareExchange64(&Runtime->HiddenFlipTime, 0, 0);
+  /* A dark panel shows nothing; lighting it looks here again. */
+  if (flip == 0 || Runtime->Panel.Visible || Runtime->ShowDelay100ns == 0ULL ||
+      InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0 ||
+      InterlockedCompareExchange(&Runtime->HiddenCommit, 0, 0) == 0)
+    return FALSE;
+  *Due = (ULONGLONG)flip + Runtime->ShowDelay100ns;
+  return TRUE;
+}
+
+/* Device IRQL, from the tick.  A deliberate departure: the source is shown
+ * without SetVidPnSourceVisibility(TRUE).  Its picture was programmed by
+ * dxgkrnl after the commit, so nothing old is scanned. */
+static VOID AdmissionScanoutShowOverdue(ADMISSION_CONTEXT *Context,
+                                        ADMISSION_SCANOUT_RUNTIME *Runtime,
+                                        ULONGLONG Now) {
+  ULONGLONG due;
+  if (!AdmissionScanoutShowDue(Runtime, &due) || Now < due)
+    return;
+  if (!Context->DisplayActive ||
+      (InterlockedCompareExchange(&Runtime->HeldCount, 0, 0) == 0 &&
+       !Runtime->Panel.DeferredValid)) {
+    /* Switched off or gone since: the next flip starts the wait again. */
+    InterlockedExchange64(&Runtime->HiddenFlipTime, 0);
+    return;
+  }
+  (void)AppleAgxFixedPanelSetVisible(&Runtime->Panel, 0u,
+                                     APPLE_AGX_SCANOUT_TRUE);
+  InterlockedExchange(&Context->HiddenSource.LastShowWaitMs,
+                      (LONG)((Now - (due - Runtime->ShowDelay100ns)) / 10000ULL));
+  InterlockedExchange64(&Runtime->HiddenFlipTime, 0);
+  InterlockedExchange(&Runtime->HiddenCommit, 0);
+  InterlockedExchange(&Runtime->ForcedShow, 1);
+  Context->SourceVisible = TRUE;
+  InterlockedIncrement(&Context->HiddenSource.ForcedShows);
+  /* The flip's own publish was less than a second ago and nothing need follow
+   * on a still screen: this one is due at once. */
+  InterlockedExchange64(&Context->MpoPublishTime100ns, 0);
+  AdmissionQueueMpoPublish(Context);
+}
+
 /* What the panel owes: black under a hidden source, the held picture under a
  * visible one.  Called after every change of either and whenever a swap frees
  * PresentGate, so nothing waits for another DDI call.  Device IRQL. */
 static VOID AdmissionScanoutSettle(ADMISSION_CONTEXT *Context,
                                    ADMISSION_SCANOUT_RUNTIME *Runtime) {
   const BOOLEAN visible = Runtime->Panel.Visible ? TRUE : FALSE;
+  BOOLEAN removal = FALSE;
   if (InterlockedCompareExchange(&Runtime->IrqEnabled, 0, 0) == 0 ||
       InterlockedCompareExchange(&Runtime->Stopping, 0, 0) != 0 ||
       InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0 ||
@@ -2166,14 +2351,19 @@ static VOID AdmissionScanoutSettle(ADMISSION_CONTEXT *Context,
         !Runtime->Panel.DeferredValid)
       return;
   } else if (!Runtime->BlackReady ||
-             InterlockedCompareExchange(&Runtime->BlackShown, 0, 0) != 0 ||
-             InterlockedCompareExchange(&Runtime->BlackTries, 0, 0) >=
-                 ADMISSION_SCANOUT_BLACK_TRIES) {
+             InterlockedCompareExchange(&Runtime->BlackShown, 0, 0) != 0) {
     return;
+  } else if (InterlockedCompareExchange(&Runtime->BlackTries, 0, 0) >=
+             ADMISSION_SCANOUT_BLACK_TRIES) {
+    /* No black: at least slot 1 goes, by the held picture's primary. */
+    if (InterlockedCompareExchange(&Runtime->Slot1Shown, 0, 0) == 0 ||
+        InterlockedCompareExchange(&Runtime->HeldCount, 0, 0) == 0)
+      return;
+    removal = TRUE;
   }
   if (InterlockedCompareExchange(&Runtime->PresentGate, 1, 0) != 0)
     return;
-  if (visible)
+  if (visible || removal)
     AdmissionScanoutQueueHeld(Context, Runtime);
   else
     AdmissionScanoutQueueBlack(Context, Runtime);
@@ -2189,7 +2379,7 @@ _Use_decl_annotations_ static BOOLEAN AdmissionScanoutSettleSync(PVOID Opaque) {
 
 /* The hide, serialized with the ISR.  Unless a newer picture is held already,
  * the one leaving the panel is kept: dxgkrnl may show the source again
- * without programming it.  Of two layers the full-screen one is kept. */
+ * without programming it.  Of two planes the primary is kept. */
 _Use_decl_annotations_ static BOOLEAN AdmissionScanoutHideSync(PVOID Opaque) {
   ADMISSION_SCANOUT_RUNTIME *runtime = Opaque;
   ADMISSION_CONTEXT *context;
@@ -2206,7 +2396,9 @@ _Use_decl_annotations_ static BOOLEAN AdmissionScanoutHideSync(PVOID Opaque) {
       !runtime->Panel.DeferredValid && kind != ADMISSION_SCANOUT_RETRY_NONE &&
       address != 0) {
     if (kind == ADMISSION_SCANOUT_RETRY_V3) {
-      runtime->HeldRecords[0] = runtime->RetryRecords[0];
+      if (runtime->RetryCount != 2u ||
+          !AdmissionScanoutPrimaryRecord(context, &runtime->HeldRecords[0]))
+        runtime->HeldRecords[0] = runtime->RetryRecords[0];
       runtime->HeldPrimaryAddress = address;
       runtime->HeldAllocation[0] = context->MpoPlanes[0].hAllocation;
       runtime->HeldAllocation[1] = context->MpoPlanes[1].hAllocation;
@@ -2220,11 +2412,29 @@ _Use_decl_annotations_ static BOOLEAN AdmissionScanoutHideSync(PVOID Opaque) {
     }
     InterlockedExchange(&runtime->HeldRestored, 1);
   }
-  if (AppleAgxFixedPanelTwoLayers(&runtime->Panel) &&
-      InterlockedCompareExchange(&runtime->HeldRestored, 0, 0) != 0)
-    RtlZeroMemory(context->MpoPlanes, sizeof(context->MpoPlanes));
   AdmissionScanoutSettle(context, runtime);
   return TRUE;
+}
+
+static BOOLEAN AdmissionScanoutHideDone(ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  if (!Runtime->Panel.Committed ||
+      InterlockedCompareExchange(&Runtime->IrqEnabled, 0, 0) == 0 ||
+      InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) != 0 ||
+      InterlockedCompareExchange(&Runtime->Stopping, 0, 0) != 0)
+    return TRUE;
+  if (InterlockedCompareExchange(&Runtime->BlackSwap, 0, 0) != 0)
+    return FALSE;
+  if (InterlockedCompareExchange(&Runtime->BlackShown, 0, 0) != 0)
+    return TRUE;
+  if (InterlockedCompareExchange(&Runtime->BlackTries, 0, 0) <
+      ADMISSION_SCANOUT_BLACK_TRIES)
+    return FALSE;
+  /* No black: until slot 1 is off or its removal failed too. */
+  return InterlockedCompareExchange(&Runtime->Slot1Shown, 0, 0) == 0 ||
+                 (InterlockedCompareExchange(&Runtime->HeldCount, 0, 0) == 0 &&
+                  InterlockedCompareExchange(&Runtime->PresentGate, 0, 0) == 0)
+             ? TRUE
+             : FALSE;
 }
 
 /* PASSIVE_LEVEL.  Returns once DCP has left the old surfaces (bounded):
@@ -2233,25 +2443,19 @@ static VOID AdmissionScanoutHide(ADMISSION_CONTEXT *Context,
                                  ADMISSION_SCANOUT_RUNTIME *Runtime) {
   LARGE_INTEGER interval;
   BOOLEAN done = FALSE;
-  ULONG waited;
+  ULONGLONG deadline;
   if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
       !NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
           Context->Interface.DeviceHandle, AdmissionScanoutHideSync, Runtime,
           0u, &done)) ||
       !done)
     return;
+  /* A 1 ms sleep lasts up to a clock tick (15.6 ms): the clock decides. */
+  deadline = AdmissionScanoutTime100ns() +
+             ADMISSION_SCANOUT_BLACK_WAIT_MS * 10000ULL;
   interval.QuadPart = -10000LL;
-  for (waited = 0u;
-       Runtime->Panel.Committed &&
-       InterlockedCompareExchange(&Runtime->IrqEnabled, 0, 0) != 0 &&
-       InterlockedCompareExchange(&Runtime->Stopping, 0, 0) == 0 &&
-       InterlockedCompareExchange(&Runtime->DisplayDark, 0, 0) == 0 &&
-       InterlockedCompareExchange(&Runtime->BlackTries, 0, 0) <
-           ADMISSION_SCANOUT_BLACK_TRIES &&
-       (InterlockedCompareExchange(&Runtime->BlackSwap, 0, 0) != 0 ||
-        InterlockedCompareExchange(&Runtime->BlackShown, 0, 0) == 0);
-       ++waited) {
-    if (waited >= ADMISSION_SCANOUT_BLACK_WAIT_MS) {
+  while (!AdmissionScanoutHideDone(Runtime)) {
+    if (AdmissionScanoutTime100ns() >= deadline) {
       InterlockedIncrement(&Context->HiddenSource.BlackTimeouts);
       return;
     }
@@ -2536,6 +2740,10 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
       InterlockedExchange(&runtime->BlackTries, 0);
       InterlockedExchange(&runtime->BlackSwap, 0);
       InterlockedIncrement(&Context->HiddenSource.BlackLatches);
+      /* No flip since the hide: no plane is on, a Set3 lists what it shows. */
+      if (AppleAgxFixedPanelTwoLayers(&runtime->Panel) &&
+          InterlockedCompareExchange(&runtime->HeldRestored, 0, 0) != 0)
+        RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
       InterlockedExchange(&runtime->PresentGate, 0);
       AdmissionScanoutSettle(Context, runtime);
       AdmissionMpoQueueCommit(Context, TRUE);
@@ -2614,6 +2822,7 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
      * before the held set may go. */
     if (InterlockedCompareExchange(&runtime->RetryArmed, 0, 0) != 0)
       AdmissionScanoutSwapRetry(Context, runtime, now);
+    AdmissionScanoutShowOverdue(Context, runtime, now);
     AdmissionScanoutSettle(Context, runtime);
     /* HOLD-3c: the software tick keeps the latch phase in frames without a
      * latch (tick - learned offset, mpo_hold.h). */
@@ -2649,6 +2858,14 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
                                              : 1u << mpo_info[0].LayerIndex,
                              mpo_info[0].PresentId);
   }
+  /* A hidden flip's address belongs to the vsync after the latch that came
+   * with it; at the latter dxgkrnl still learns of the older flip. */
+  if (notify_vsync && !matched) {
+    const LONG64 hidden =
+        InterlockedExchange64(&runtime->HiddenPrimaryAddress, 0);
+    if (hidden != 0)
+      runtime->Timeline.ActiveAddress = (ULONGLONG)hidden;
+  }
   if (notify_vsync && runtime->Timeline.Running &&
       InterlockedCompareExchange(&runtime->Stopping, 0, 0) == 0) {
     RtlZeroMemory(&data, sizeof(data));
@@ -2664,9 +2881,6 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
       data.CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo =
           mpo_info;
     } else {
-      LONG64 hidden = InterlockedExchange64(&runtime->HiddenPrimaryAddress, 0);
-      if (hidden != 0 && !matched)
-        runtime->Timeline.ActiveAddress = (ULONGLONG)hidden;
       data.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
       data.CrtcVsync.VidPnTargetId = 0u;
       data.CrtcVsync.PhysicalAddress.QuadPart =
@@ -2705,6 +2919,15 @@ static BOOLEAN AdmissionScanoutVsyncTick(PVOID Opaque) {
     return FALSE;
   if (InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0)
     return TRUE;
+  if (runtime->TimerForShow) {
+    /* Armed for the show alone, off the vsync grid: a tick would teach the
+     * hold a false phase. */
+    runtime->TimerForShow = FALSE;
+    AdmissionScanoutShowOverdue(runtime->Adapter, runtime,
+                                AdmissionScanoutTime100ns());
+    AdmissionScanoutSettle(runtime->Adapter, runtime);
+    return TRUE;
+  }
   (void)AdmissionScanoutProcessInterrupt(runtime->Adapter, TRUE);
   return TRUE;
 }
@@ -2740,6 +2963,13 @@ static BOOLEAN AdmissionScanoutVsyncNext(PVOID Opaque) {
     return FALSE;
   runtime->TimerDeadlineValid = AppleAgxVsyncDeadline(
       &runtime->Timeline, &runtime->TimerDeadline) != 0;
+  /* With vertical syncs off the show still needs its moment. */
+  runtime->TimerForShow = FALSE;
+  if (!runtime->TimerDeadlineValid && runtime->Timeline.Running &&
+      AdmissionScanoutShowDue(runtime, &runtime->TimerDeadline)) {
+    runtime->TimerDeadlineValid = TRUE;
+    runtime->TimerForShow = TRUE;
+  }
   return TRUE;
 }
 
@@ -2817,12 +3047,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutControlInterrupt(
       Context->Interface.DeviceHandle, AdmissionScanoutVsyncControl,
       runtime, 0u, &done);
   if (NT_SUCCESS(status) && done) {
-    if (Enable)
-      AdmissionScanoutScheduleTimer(runtime);
-    else {
+    if (!Enable || runtime->TimerForShow) {
       (void)KeCancelTimer(&runtime->VsyncTimer);
       runtime->TimerArmed = FALSE;
     }
+    /* Off: only a show still due arms it. */
+    AdmissionScanoutScheduleTimer(runtime);
   }
   KeReleaseSpinLock(&runtime->TimerLock, oldIrql);
   return NT_SUCCESS(status) && !done ? STATUS_UNSUCCESSFUL : status;
@@ -3101,4 +3331,6 @@ _Use_decl_annotations_ VOID AdmissionScanoutDisplayPowerShow(
   /* The deferred flip or the next one lights the panel; if none comes, the
    * broker shows the last picture by itself (HV_AGX_SCANOUT_ON_LIGHT_MS). */
   (void)AdmissionScanoutQueueDeferred(Context);
+  /* A show that waited for the light may need its timer. */
+  (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
 }

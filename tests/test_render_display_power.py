@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_render_mpo_slot1_retire import typedef
 from test_scanout_vsync_replay import ROOT, compile_and_run, function
 
 RENDER = ROOT / "drivers" / "apple-agx" / "render-admission"
@@ -39,8 +40,10 @@ class DisplayPowerTests(unittest.TestCase):
         glue = (RENDER / "src" / "display_power_windows.c").read_text()
         scanout = (RENDER / "src" / "scanout_windows.c").read_text()
         scenario = (ROOT / "tests/fixtures/display_power_scenarios.c").read_text()
-        scenario = scenario.replace("/*SET_VISIBLE*/", function(
-            scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible("))
+        scenario = scenario.replace("/*SET_VISIBLE*/", "\n".join([
+            typedef(scanout, "ADMISSION_SCANOUT_VISIBLE_ARGS"),
+            function(scanout, "_Use_decl_annotations_ static BOOLEAN AdmissionScanoutVisibleSync("),
+            function(scanout, "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(")]))
         scenario = scenario.replace(
             "/*GLUE*/", glue.replace('#include "render_admission.h"', ""))
         compile_and_run(scenario)
