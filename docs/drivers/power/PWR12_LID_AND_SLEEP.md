@@ -168,15 +168,26 @@ Off again: `reg delete ... /v ButtonsEnabled /f`, then the same restart. `restar
 ### U2, attended (one key press per step): display off and on with our GPU driver
 **Corrected 2026-12-24 after EXP3273.** The first version ran unattended and was wrong. On this machine display off *is*
 Modern Standby: event 506 came in the same second although the script held `ES_SYSTEM_REQUIRED`. Windows suspends desktop
-programs there, so the script could not move the mouse and the guest stayed asleep. EXP3273 shows that "off" works
-(SSH up, no 4101, no dump). It says nothing about "on".
+programs there, so the script could not move the mouse and the guest stayed asleep.
+
+**EXP3273 result: "on" fails with the standing driver (3119).** The last picture stayed on the panel while the display was
+off. On the first mouse move artifacts showed, then the lock screen. Cause, from the driver's ring and the live dump:
+- Hide: Windows made the source invisible, and the driver told the display controller nothing. It kept scanning the old
+  picture. Windows may move or free that memory.
+- Wake: 12 ms after the commit Windows flipped, still without making the source visible. The driver accepted the flip and
+  never reported it done. 1.9 s later Windows reset the GPU: event 117, **flip queue** timeout. The GPU itself was idle.
+- The artifacts most likely are one new picture buffer that Windows showed for 3.6 ms right after the reset. Not proven.
+
+The fix is KMD commit 63665ed7 (branch `power/display-power-kmd`), for the next GPU package. It needs no new m1n1.
+**Do not switch the display off on 3119 again**; U2 starts with the new package.
 
 `tools/lid_sleep/display-cycle.ps1` in the interactive session turns the display off. **After 60 s somebody presses a key.**
 The script then runs on and logs each display state plus the driver's receipt. The user's lock screen may appear.
 `tools/lid_sleep/display_power_gate.py LOG --step ...` gives the verdict.
 - Nobody at the machine: do not start U2. The way out over SSH is `shutdown /r /t 0`, which leaves "on" untested.
-- Hands-free wake: none is known. Tried in EXP3273 without effect: a display request from SSH, and a bare connection to
-  the Remote Desktop port. Connecting the charger should light the display (Microsoft's wake list) but needs a hand too.
+- Hands-free wake: none. A wake timer, and so a task with WakeToRun, wakes the processor but
+  [cannot turn on the display](https://learn.microsoft.com/windows-hardware/design/device-experiences/modern-standby-wake-sources).
+  Tried in EXP3273 without effect: a display request from SSH, and a bare connection to the Remote Desktop port. Connecting the charger should light the display (Microsoft's wake list) but needs a hand too.
 
 Set the value, then restart Windows (it is read when the scan-out starts):
 ```
@@ -185,12 +196,23 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /
 
 | Step | m1n1 | GPU package | Value | Question | PASS |
 |---|---|---|---|---|---|
-| U2a | standing | standing | - | does the standing driver survive display off / on at all? | exit 0, no event 4101, SSH up, desktop draws |
-| U2b | standing | new | absent | is the new package equal to the standing one? | GPU line's own package gate, `--step off` |
+| U2a | standing | standing | - | does the standing driver survive display off / on at all? | **done, FAILED** (EXP3273) |
+| U2b | standing | new | absent | black while off, a clean picture on wake? | GPU line's own package gate, `--step off`, then the four checks below |
 | U2c | standing | new | 1 | does Windows send the monitor off and on, and in which order? | `--step observe` |
 | U2d | **dp-on** | new | 1 | dark for 60 s and back | `--step cycle`; host log has "CAP_DISPLAY_POWER advertised" and **no** "display-power fail-safe" line |
 | U2e | dp-on | new | 2 | does the panel come back without Windows? | `--step lease`; host log: "display-power fail-safe lit the panel ... after" 20000 to 21000 ms |
 
+- **U2b checks**, for the hidden-source fix:
+  1. Eye: the panel is black while off (the light may stay on), and the first picture after the key press is clean.
+  2. No event 4101 and no new dump in `C:\Windows\LiveKernelReports\WATCHDOG`.
+  3. `Wom1HiddenSourceReceipt` in the device's key, 13 DWORDs: Version 1, Bytes 52, Enabled 1, Ready 1, BlackSwaps,
+     BlackLatches, BlackFailures 0, BlackTimeouts 0, HiddenFlips above 0, HiddenBusy, HeldShown, HeldFailures 0, HeldDropped.
+     BlackLatches equals BlackSwaps and is above 0.
+  4. The panel does not stay black after the wake. If it does and SSH works, Windows never made the source visible: save
+     the receipts, then restart. This order was not seen yet, because EXP3273 ended in the reset.
+- `Wom1BlackOnHide` 0 (same key as below, read at start) turns the black square off. The flips are still reported.
+- First use of a 64x64 square as the only layer. If m1n1 or the display refuses it, BlackFailures counts up to 3 and the old
+  picture stays, as today.
 - Order matters: U2c decides whether U2d can work. If Windows never sends the monitor off (`ChildCalls 0`), stop; the
   driver then has to listen to the source visibility instead. This "off" half needs no key: the receipt can be read over
   SSH while the display is off, and an ordered restart ends the step.
