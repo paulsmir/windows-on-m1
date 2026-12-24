@@ -6,8 +6,10 @@ import subprocess
 import tempfile
 import unittest
 
+from m1n1_tree import m1n1_path
 
-SOURCE = Path(__file__).resolve().parents[1] / "m1n1_windows/src/hv_vm.c"
+
+SOURCE = m1n1_path("src/hv_vm.c")
 
 
 class HvVmLoadDecodeTest(unittest.TestCase):

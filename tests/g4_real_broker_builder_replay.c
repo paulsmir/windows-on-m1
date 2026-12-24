@@ -10,7 +10,7 @@
 /* Reuse the real broker test's normal-RAM/slot fixture, then publish this
  * frame through the production m1n1 broker implementation. */
 #define main broker_fixture_selftest_main
-#include "../m1n1_windows/tests/hv_agx_gpuva_v5_test.c"
+#include "hv_agx_gpuva_v5_test.c"
 #undef main
 
 #define REPLAY_MAX_PAGES 4096u

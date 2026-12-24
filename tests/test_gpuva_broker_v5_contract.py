@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from m1n1_tree import m1n1_path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -89,8 +91,8 @@ class BrokerV5ContractTests(unittest.TestCase):
             binary = Path(tmp) / "response-test"
             cmd = [os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
                    "-Werror", "-fsanitize=address,undefined",
-                   str(ROOT / "m1n1_windows/tests/hv_agx_retained_response_test.c"),
-                   str(ROOT / "m1n1_windows/src/hv_agx_retained_mmio.c"),
+                   str(m1n1_path("tests/hv_agx_retained_response_test.c")),
+                   str(m1n1_path("src/hv_agx_retained_mmio.c")),
                    "-o", str(binary)]
             subprocess.run(cmd, check=True)
             subprocess.run([str(binary)], check=True, timeout=10)
@@ -101,8 +103,8 @@ class BrokerV5ContractTests(unittest.TestCase):
             cmd = [os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
                    "-Werror", "-fsanitize=address,undefined", "-I",
                    str(ROOT / "drivers/apple-agx/shared/include"),
-                   str(ROOT / "m1n1_windows/tests/hv_agx_gpuva_v5_test.c"),
-                   str(ROOT / "m1n1_windows/src/hv_agx_gpuva_v5.c"),
+                   str(m1n1_path("tests/hv_agx_gpuva_v5_test.c")),
+                   str(m1n1_path("src/hv_agx_gpuva_v5.c")),
                    str(ROOT / "drivers/apple-agx/shared/src/apple_agx_uat.c"),
                    "-o", str(binary)]
             subprocess.run(cmd, check=True)
@@ -113,8 +115,8 @@ class BrokerV5ContractTests(unittest.TestCase):
             binary = Path(tmp) / "wire-test"
             cmd = [os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
                    "-Werror", "-fsanitize=address,undefined",
-                   str(ROOT / "m1n1_windows/tests/hv_agx_gpuva_v5_mmio_test.c"),
-                   str(ROOT / "m1n1_windows/src/hv_agx_gpuva_v5_mmio.c"),
+                   str(m1n1_path("tests/hv_agx_gpuva_v5_mmio_test.c")),
+                   str(m1n1_path("src/hv_agx_gpuva_v5_mmio.c")),
                    "-o", str(binary)]
             subprocess.run(cmd, check=True)
             subprocess.run([str(binary)], check=True, timeout=10)
@@ -125,9 +127,10 @@ class BrokerV5ContractTests(unittest.TestCase):
             cmd = [os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
                    "-Werror", "-fsanitize=address,undefined", "-I",
                    str(ROOT / "drivers/apple-agx/shared/include"),
+                   "-I", str(m1n1_path("src")),
                    str(ROOT / "drivers/apple-agx/shared/tests/apple_agx_gpuva_broker_v5_client_test.c"),
                    str(ROOT / "drivers/apple-agx/shared/src/apple_agx_gpuva_broker_v5_client.c"),
-                   str(ROOT / "m1n1_windows/src/hv_agx_gpuva_v5_mmio.c"),
+                   str(m1n1_path("src/hv_agx_gpuva_v5_mmio.c")),
                    "-o", str(binary)]
             subprocess.run(cmd, check=True)
             subprocess.run([str(binary)], check=True, timeout=10)

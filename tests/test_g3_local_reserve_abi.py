@@ -3,9 +3,11 @@ import re
 import subprocess
 import unittest
 
+from m1n1_tree import m1n1_path
+
 
 ROOT = Path(__file__).resolve().parents[1]
-M1N1 = ROOT / "m1n1_windows/src/hv_agx_local_reserve.h"
+M1N1 = m1n1_path("src/hv_agx_local_reserve.h")
 MU = ROOT / "mu/Silicon/Apple/T810XFamilyPkg/Include/Library/AgxLocalReserveValidation.h"
 KMD = ROOT / "drivers/apple-agx/shared/include/apple_agx_local_reserve_abi.h"
 

@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from m1n1_tree import m1n1_path
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "drivers/apple-agx/render-admission/src/backend_platform_windows.c"
@@ -100,8 +102,8 @@ class G3StartResourceReplay(unittest.TestCase):
                 ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror",
                  "-Wno-unused-function",
                  "-I", str(INCLUDE), "-I", str(RENDER / "include"),
-                 "-I", str(ROOT / "m1n1_windows/src"), str(source),
-                 str(ROOT / "m1n1_windows/src/hv_agx_scanout_broker.c"),
+                 "-I", str(m1n1_path("src")), str(source),
+                 str(m1n1_path("src/hv_agx_scanout_broker.c")),
                  str(RENDER / "src/render_memory.c"),
                  *[str(INCLUDE.parent / "src" / (name + ".c")) for name in (
                      "apple_agx_scanout", "apple_agx_fixed_panel",

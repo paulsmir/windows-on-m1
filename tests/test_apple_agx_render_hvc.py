@@ -4,10 +4,12 @@ import subprocess
 import tempfile
 import unittest
 
+from m1n1_tree import m1n1_path
+
 
 ROOT = Path(__file__).resolve().parents[1]
 RENDER = ROOT / "drivers" / "apple-agx" / "render-admission"
-M1N1 = ROOT / "m1n1_windows" / "src"
+M1N1 = m1n1_path() / "src"
 
 
 class AppleAgxRenderHvcTests(unittest.TestCase):

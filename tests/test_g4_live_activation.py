@@ -13,6 +13,7 @@ import unittest
 
 from test_g4_sysmem_broker import run, RENDER
 from test_apple_agx_pool_headroom import function
+from m1n1_tree import m1n1_path
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED = ROOT / 'drivers/apple-agx/shared'
@@ -60,7 +61,7 @@ class LiveActivation(unittest.TestCase):
         malformed or stale replies. Actual broker dispatch, client, readers
         and G3 startup must agree without adding a second capability query.
         """
-        m1n1 = Path(os.environ.get('Q22_M1N1_SOURCE', str(ROOT / 'm1n1_windows')))
+        m1n1 = Path(os.environ.get('Q22_M1N1_SOURCE') or m1n1_path())
         with tempfile.TemporaryDirectory(prefix='q22c-start-') as tmp:
             d = Path(tmp)
             shutil.copytree(m1n1 / 'src', d / 'm1n1/src')

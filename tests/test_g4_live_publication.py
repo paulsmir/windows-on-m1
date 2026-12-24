@@ -7,10 +7,12 @@ its OS/memory model and only the production paging closure needed here.
 from pathlib import Path
 import os, re, subprocess, tempfile, unittest, shutil
 import g3_vidmm_replay as replay
+
+from m1n1_tree import m1n1_path
 ROOT=replay.ROOT
 SRC=replay.SRC
 SHARED=replay.SHARED
-M1N1=Path(os.environ.get('Q22_M1N1_SOURCE', str(ROOT/'m1n1_windows')))/'src'
+M1N1=Path(os.environ.get('Q22_M1N1_SOURCE') or m1n1_path())/'src'
 
 class LivePublication(unittest.TestCase):
     def test_actual_build_paging_with_live_broker(self):

@@ -6,9 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+from m1n1_tree import m1n1_path
+
 ROOT = Path(__file__).resolve().parents[1]
 SHARED = ROOT / "drivers/apple-agx/shared"
-M1N1 = ROOT / "m1n1_windows"
+M1N1 = m1n1_path()
 
 
 class G4RealBrokerBuilderReplay(unittest.TestCase):
@@ -39,7 +41,7 @@ class G4RealBrokerBuilderReplay(unittest.TestCase):
                 os.environ.get("CC", "clang"), "-std=c11", "-O1", "-g",
                 "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                 "-fsanitize=address,undefined", "-I", str(tmp),
-                "-I", str(SHARED / "include"),
+                "-I", str(SHARED / "include"), "-I", str(M1N1 / "tests"),
                 *map(str, sources), "-o", str(binary),
             ], check=True, timeout=30)
             subprocess.run([str(binary)], check=True, timeout=30)
