@@ -111027,3 +111027,49 @@ EXP3263 OBSERVATION 2026-12-24T09:56:07Z: the hourly Edge updater task measured 
 - SSD in the samples of 09:54:45 to :49: 9.0, 18.6, 0.0, 0.2 and 4.9 MB/s, together about 33 MB. In the other 57 samples at most 0.28 MB/s.
 - Largest process by its own counters: AppXSvc (Store deployment service, process 4956), 3.5 MB read and 1.3 MB written in the first of these seconds. The counters of all processes add up to about 6 MB; the owner of the other bytes is not measured.
 - Correction to the observation of 09:21:19Z only in this point: the process with the largest SSD count is now measured, most of the bytes still have no owner. The cause of the blocked frames is still NOT proven: no GravityMark ran during this sample.
+
+EXP3264 HARDWARE BEFORE 2026-12-24T10:00:37Z:
+KIT-STOCKKEEP-f6f316335 BEFORE: the page stock of the pool kept (on) or returned (off) when HighMemory clears, between short GravityMark runs inside ONE boot of 30.0.3112.0, never kept (architect order 2026-12-24).
+Candidate 30.0.3112.0 = AGX-S112-f6f316335-signed (source f6f3163351a8e36c017503b2ec26ca69e118f1f2), SHA256SUMS sha256 e2d29717e8f4699a4d2001b6e2e0cd9ad56fa4a3c7ee7b326f7b14e456c27567, build receipt 2f8264b7.
+Base = STANDING 30.0.3111.0 on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change. Diff to the 3111 source:3 files changed, 366 insertions(+), 11 deletions(-); driver code only in render-admission/src/pool_windows.c.
+ONE VARIABLE: the registry value Wom1PoolStockKeep. 1 = on, absent = off (the default). Every other driver value and every process word stays absent: the defaults of 3111.
+
+HYPOTHESIS: with the switch on, the slabs already in stock survive the moment when Windows clears HighMemory, so frames 2 and 3 of the scene do not wait for new pages and take at least 0.25 s less.
+WHY THIS HYPOTHESIS:
+1. 21 full runs with refill on: in 4 the stock was dropped after HighMemory cleared, frames 2 + 3 took 1.45 s on average; in 17 it was kept, 1.00 s.
+2. EXP3263 f1 against f2 fits: 467.7 ms against 4.1 ms of foreground stock time, frames 2 + 3 1.441 s against 0.931 s.
+3. All 5 logged short runs of EXP3259 and EXP3263 dropped the stock (273 to 384 slabs unused), so short runs show the case every time.
+ATOMIC CONTRACT: none; one value, one code path.
+WINDOWS CONTRACT: HighMemory set means a driver may allocate aggressively, LowMemory set means it should free unused memory. Nothing asks it to free when HighMemory clears.
+AGX/ASAHI CONTRACT: unchanged; the slabs are ordinary pool pages, not yet given to the GPU.
+TRANSLATION: when HighMemory clears the stock stops growing and stays. LowMemory, 10 s without use, a halved pool or the switch still return it.
+WHAT IS STILL UNKNOWN: when Windows clears HighMemory against frames 1 to 4, and whether the kept slabs shorten the frames or the wait moves elsewhere. Only the bench shows that.
+
+STEPS: gates, staging and launch as KIT-TRI2. Suite arm64 126 / 0. No other application checks (the order names the suite only). Settle: 2 minutes since the launch and 4 quiet minutes, cap 30; at the cap the runs start anyway, marked SETTLE_FLAGGED (all runs are in the same boot).
+Then p0 (off, warm-up, not judged) and p1 to p8, logged short runs: off on on off on off off on. A new GravityMark process each time.
+BEFORE EACH RUN: the value is written (on) or removed (off) and read back; a small D3D12 step makes the driver export its receipts; the run starts only when the receipt itself shows the switch. On and off runs get the same step. No trim: it would hide the effect.
+START GATE: 3900 MB, up to 300 s, then from 3700 MB marked GM_LOWMEM, below that no start. A run that is not VALID or starts below 3900 MB is repeated once; the repeat counts. If the repeat starts low too it counts and is named LOWSTART.
+EDGE HOLD: no start whose run would overlap 15 s before to 45 s after a run of the Edge updater tasks, times read from the guest before each start (unreadable: fixed :54:30 to :55:30).
+PER RUN (KEEP_POINT): frame gaps 2 + 3, first frame to frame 4, wall time and slabs of the foreground stocks, unused and dropped slabs, the events of Wom1PoolStockEvents with their time after frame 1; HighMemory, LowMemory and available memory just before the start (MEMCOND); fps_frames (GM_RESULT).
+LIMIT: the event receipt holds the last 16 events. A run with more loses its first ones; that is printed as lost= and EVENTS_LOST. Dropped slabs are counted from these events, unused slabs from the counters, which lose nothing.
+READING, registered, in this order. d = mean of the four on runs minus mean of the four off runs, frames 2 + 3. Error = root of (variance on / 4 + variance off / 4).
+LOSS: fps_frames of the on runs more than 1 % lower, a LowMemory event in the on runs only, or a slab that failed. A GPU reset, event 4101 or bugcheck stops the kit; that is a failure too.
+NO_EXPOSURE: no off run dropped its stock; the boot says nothing about the switch.
+GAIN: d at most -0.25 s and below -3 errors, and unused below 50 in all four on runs.
+Else NOT_RESOLVED. The three short runs of EXP3263 took 1.819, 2.120 and 2.035 s, so with that spread 3 errors are about 0.33 s: a gain of 0.25 to 0.33 s would stay NOT_RESOLVED.
+RISK: up to 768 MB stay with the driver for up to 10 s after the last use while memory gets short. LowMemory still returns all of it.
+KIT HOLD and EARLY END (file KIT_END) as in KIT-TRI2. Driver logs are compressed after each closed run, with a byte compare.
+FAILURE CRITERIA: any KIT_STOP, GPU reset, event 4101, BUGCHECK, a crash dump, a run invalid twice, a receipt that does not show the switch.
+END: the value removed, STANDING 3111 restaged whatever the result (binds at the next boot).
+RECOVERY: guest unreachable -> recover-tr.sh <this experiment number> <before-body file> (in this kit) from the proxy: standing pair, the value deleted, then 3112 removed and STANDING 3111 staged. No other boot is judged before that.
+SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-sk.
+Run: CAND_DIR=<experiments>/AGX-S112-f6f316335-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3264):
+- Kit KIT-STOCKKEEP-f6f316335 SHA256SUMS 5301bac7460cfc59cbcf67101a7d25f71cec3796f447285f9d0acb7507820780 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S112-f6f316335-signed/package, SHA256SUMS e2d29717e8f4699a4d2001b6e2e0cd9ad56fa4a3c7ee7b326f7b14e456c27567. Run: CAND_DIR=<experiments>/AGX-S112-f6f316335-signed/package promo-boot.sh 3264 3263 EXP3263-std (chain3264, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3263-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3111.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+
+ADDED BEFORE ANY DATA (architect order with the GO, 2026-12-24; the kit is not resealed): if an off run has lost events (lost > 0) and no drop event in the ring, it still counts as exposed when its unused is 50 or more AND the AheadReceipt end counter for "HighMemory clear" (index 13 + 3) rose in that run. If the kit prints NO_EXPOSURE only for this reason, the verdict is worked out by hand with this rule and the same limits.
+If d lies between 0.25 s and 3 errors, this boot is NOT_RESOLVED and the architect decides on a second boot; the limits stay.
+- Launcher launch-kbd3264.sh sha256 aa4304ff13c83f17 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD dc722b23a.
