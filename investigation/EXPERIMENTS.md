@@ -110636,3 +110636,69 @@ EXP3258 HARDWARE ACTUAL 2026-12-24T03:35:40Z: VALID. 8-bit flags in kernel 7aa43
 - Not covered: early break changes seven kernels in GravityMark; only 7aa43c6c has the exact gate. One kernel's job time is not a frame rate.
 - Health: CLEAN_END resets=0->0 tdr4101=0->0 bugcheck_lines=0->0 crashdumps=2->2. 30.0.3104.0 restaged, guard ACCEPT.
 - Verdict: confirmed. Next: the KEEP boot of 30.0.3109.0 (early break, triangle merging and stock refill on by default); the 8-bit flags go into a later compiler pass if the architect orders it.
+
+EXP3259 HARDWARE BEFORE 2026-12-24T03:57:06Z:
+KIT-STD3109-b94ea78b2 BEFORE: candidate boot of 30.0.3109.0 over STANDING 30.0.3104.0, ONE boot, KEEP-on-pass, on the standing pair (architect order 2026-12-24).
+Candidate 30.0.3109.0 = AGX-S109-b94ea78b2-signed (source b94ea78b2c3630e32e2540616f89bd06356a04a3), SHA256SUMS sha256 14d9f4481923f7da2506686131048cfaec4335f643d4358538d2acce736b3456, build receipt e7badd37.
+Base = STANDING 30.0.3104.0 (BASE-3104-bench, sheet 12ce9459..., source 911ec225b1fbc2946aa0577845f2d17c0e91fd0c) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change.
+Kit derived from the sealed 3104 promotion kit (EXP3252) by std3109/std3109-derive.py. Fallback pair: 3104 on m1n1 750619fa; older 3103 on m1n1 750619fa.
+
+SINGLE VARIABLE over the standing pair: the package. It contains, all on by default: triangle merging (TRI), stock refill (REFILL), early break in the compiler (EB), stock-ahead of 3105, and the
+cheap slab lookup (same results, no switch). No switch and no environment word is set in any stage; Wom1Ov5TaWaiver stays absent = off. 65 files changed, 5821 insertions(+), 129 deletions(-).
+
+HYPOTHESIS: 3109 passes every gate below with nothing set and its mean score is at least 9800.
+WHY THIS HYPOTHESIS:
+1. EXP3257 (levers switched inside one boot): TRI -0.308 +- 0.019 ms per frame, EB -0.081 +- 0.019 ms, REFILL -265 +- 18 ms on frames 2 + 3; logged runs with all three 9900 and 9934, without them 9724 and 9710.
+2. EXP3253 and EXP3256: 9733.5 and 9721.0 with stock-ahead; STANDING 3104 has 9683.5 (9693 / 9674, EXP3252).
+3. EXP3257: suites 126 / 0 on three architectures, no reset, pictures accepted by eye. EXP3258, exact gate at 603:5 of kernel 7aa43c6c:
+   EB PASS_SORTED, the wrong kernel FAIL. The other six kernels EB changes have no exact gate; for them there are the suites and pictures only.
+ATOMIC CONTRACT: none -- every lever was measured alone; this boot tests the package as it would stand.
+WINDOWS CONTRACT: slabs are allocated at PASSIVE_LEVEL by system threads; low-memory events stop the growth as before. Shader results are unchanged.
+AGX/ASAHI CONTRACT: TRI clears a bit Asahi sets only for automatic LOD; EB leaves a loop at the test that decides it.
+TRANSLATION: defaults instead of switches; the value 0 turns each lever off.
+WHAT IS STILL UNKNOWN: the score of the package without a trim and in a boot of its own; SRV steps, D3D11, D3D9 and ModelViewer with the three levers on by default.
+
+MEMORY RULE (changed, architect 2026-12-24): the threshold for a GravityMark start is 3900 MB. The 3104 kit really used 3500, because promo-steps.sh set 3500 before BASE.env's 3700 could apply; that
+line is gone. p1 is not scored: after 3 minutes below 3900 it may start from 3500 MB, marked GM_LOWMEM. A p1 that was low, not VALID or not started is run once more as p1b, which then stands for p1 in every
+gate, the launch rule included; the first p1 is left out of POOL_EQUAL only when its own change is nothing or LOW_MEMORY. p1b, p2, f1 and f2 are strict: not started = INCONCLUSIVE. No trim anywhere.
+EVIDENCE, available MB at the start of p1 / p2 / f1 / f2, all 20 runs VALID without a trim:
+  EXP3242 3984 / 4129 / 4186 / 4246 | EXP3245 3822 / 4045 / 4138 / 4125 | EXP3247 3651 / 3924 / 4022 / 4089 | EXP3250 3763 / 4062 / 4101 / 4235 | EXP3252 3849 / 4088 / 4188 / 4217
+SCORE RULE (architect 2026-12-24): mean of f1 and f2 9800 or more PASS; 9654.4 (0.3 % below 9683.5) to 9800 INCONCLUSIVE_LOW: no KEEP, 3104 restaged, both runs with frame times and receipts to the architect;
+below 9654.4 FAIL.
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the 3109 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, then:
+suite x64 and x86 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE: ref/gm-receipts-3109.json (sha256 1c4b3c8f612f6c771b174f3feb9d6fbe2d8735f06f8a59f88b6cd4d24b85ac23): the 3103 reference with the rows of EXP3257 r0 (all levers on). Exactly 7 kernels differ, all by EB. 177 compute rows, JUDGED.
+p0b (all levers off) must fail against it. This is the proof that EB is on.
+TRI GATE (new): p1 and p2 print TRI_GATE with rows and cleared above 0, with no variable set.
+REFILL GATE (new): Wom1PoolStockRefillReceipt from after the arm64 suite to after f2: switch word 1 / 1, refills and made above 0, with the value absent.
+MAP_RUN GATES (unchanged): BRUN_GATE after the arm64 suite, the short runs, f1, f2 and the other programs: version 2, 48 pages per run, runs above 0, fallback 0, uncertain 0.
+PARALLEL SLAB GATES: PSLAB_GATE after the short runs, f1, f2 and the other programs: 3 helpers, stocks above 0, failures 0, the longest DispatchToWorker since boot at most 100 ms. Changed: unused slabs are
+printed and fail only above 1 % of the stocked slabs, 8 always allowed (EXP3257 had 1 of 2872 from boot on; such a slab goes back to Windows, AdmissionPoolReadyDrain).
+SWITCHES: Wom1PoolParallel, Wom1PoolStockAhead, Wom1PoolStockRefill, Wom1Ov5TaWaiver, Wom1BrokerRun absent before the boot (counted), removed and read back at staging; an unreadable key stops the kit.
+NOT JUDGED, printed only: compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191.
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (unchanged since 3098): p1 span <= 10572.0 ms (10322.0 + 250); p1 sum of the compile times <= 18704.8 ms (1.17 x 15987.0); otherwise LAUNCH_FAIL. In EXP3249 the two
+arm B runs had 15737.3 / 8218.4 and 15344.4 / 7978.5 ms (sum / span).
+EDGE HOLD (unchanged): no GravityMark process starts when it would still run at the guest's hourly Edge update task (:48:38); the kit waits until :48:55 and repeats the
+memory and quiet checks. In EXP3239 a 0.66 s stall fell together with that task (cause not proven). The arm script refuses a start below 8192 MB free on C:.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3104 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3109 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3104 restaged from BASE-3104-bench: end=RESTAGED_3104; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3104 (BASE-3104-bench); 3103 on m1n1 750619fa (BASE-3103-bench) as the older one.
+REPORTED, NOT JUDGED: the two FULL scores one by one, the mean against 9683.5 (EXP3252), map_ms, alloc_ms, the refused count, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye with EXP3252 and EXP3257).
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S109-b94ea78b2-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3259):
+- Kit KIT-STD3109-b94ea78b2 SHA256SUMS 36ad82e7ff51eac7a5a23c590220497401bc3b4a008ecd837360fa82d89cf54f (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S109-b94ea78b2-signed/package, SHA256SUMS 14d9f4481923f7da2506686131048cfaec4335f643d4358538d2acce736b3456. Run: CAND_DIR=<experiments>/AGX-S109-b94ea78b2-signed/package promo-boot.sh 3259 3258 EXP3258-k1 (chain3259, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3258-k1 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3259.sh sha256 9a52dbb3d6b60707 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 055687eb2.
