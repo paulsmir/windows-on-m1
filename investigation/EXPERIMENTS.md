@@ -111073,3 +111073,17 @@ BENCH ADDENDUM (EXP3264):
 ADDED BEFORE ANY DATA (architect order with the GO, 2026-12-24; the kit is not resealed): if an off run has lost events (lost > 0) and no drop event in the ring, it still counts as exposed when its unused is 50 or more AND the AheadReceipt end counter for "HighMemory clear" (index 13 + 3) rose in that run. If the kit prints NO_EXPOSURE only for this reason, the verdict is worked out by hand with this rule and the same limits.
 If d lies between 0.25 s and 3 errors, this boot is NOT_RESOLVED and the architect decides on a second boot; the limits stay.
 - Launcher launch-kbd3264.sh sha256 aa4304ff13c83f17 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD dc722b23a.
+
+EXP3264 HARDWARE ACTUAL 2026-12-24T10:41:27Z: NO_EXPOSURE, ended early after p2. The boot says nothing about whether Wom1PoolStockKeep helps. 30.0.3111.0 is staged again.
+- Chain 09:56:50Z to 10:35:17Z, rc=1 (the kit's own code for a boot without a full result). Kit KIT-STOCKKEEP-f6f316335 (5301bac7), package AGX-S112-f6f316335-signed (e2d29717), 30.0.3112.0 bound, m1n1 750619fa, Mu 170a91b4.
+- The kit prints: SK3112 INCONCLUSIVE invalid=[p3:ended_early] runs=2 fps=2. The architect set the verdict NO_EXPOSURE after p1 and ordered the end after p2 (file KIT_END).
+- Suite arm64 126 PASS / 0 FAIL. Settle PASS at boot age 14.2 min, 635 s of waiting.
+- p0 (warm-up) did NOT start: 3662 MB available after 300 s, below 3700. Most likely Microsoft Edge took the memory at about 10:19Z: msedge is missing in the process list of 10:15:34Z and is there at 10:21:08Z.
+- DEVIATION, ordered by the architect before any judged run: one ab-trim by hand, 10:21:50Z to 10:22:06Z, 3572 MB before, 4037 MB after, 24 programs, 0 failed.
+- p0b (off, warm-up): start 4110 MB, frames 2+3 1.197 s, foreground stocks 303.7 ms, unused 12, dropped 0, 62.162 fps.
+- p1 (off): start 4665 MB, frames 2+3 1.131 s, foreground stocks 23.4 ms, unused 10, dropped 0, 62.378 fps.
+- p2 (on): start 4719 MB, frames 2+3 1.106 s, foreground stocks 4.2 ms, unused 10, dropped 0, 62.323 fps.
+- No event for HighMemory clear or LowMemory in any run, none lost. So the off run never met the case the switch is for. Likely reason: after the trim and the warm-up 4.6 GB were available; the three logged short runs of EXP3263 that left 273 to 376 slabs unused began at 3889, 4213 and 4270 MB.
+- What it does show: the switch is written, read back and shown by the driver's receipt in both states, the event receipt works with real data, and the on path ran once without a failure.
+- Health: resets 0, tdr4101 0, bugcheck lines 0, crash dumps unchanged, ReserveFailures 0, slab failures 0, clean end.
+- Verdict: inconclusive about the switch (NO_EXPOSURE). Next: KIT-STOCKKEEP-f6f316335-r2, the same package, with a memory helper that sets 3950 MB available before every run, off and on alike.
