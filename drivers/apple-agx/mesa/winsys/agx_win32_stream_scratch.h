@@ -87,7 +87,7 @@ agx_win32_stream_keep(void)
    static int mode = -1;
    if (mode < 0) {
       const char *value = getenv("APPLE_AGX_D3D12_STREAM_KEEP");
-      mode = value && value[0] == '1' && !value[1];
+      mode = !value || value[0] != '0' || value[1]; /* on unless exactly "0" */
    }
    return mode == 1;
 }

@@ -487,13 +487,20 @@ static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
   return disabled;
 }
 
-/* A device value (REG_DWORD, absent or 0 off, else on). */
+/* The setting of a paging switch without a valid device value; a value of 0
+ * turns the switch off. */
+#define ADMISSION_PAGING_INDEX_GROW_DEFAULT TRUE
+#define ADMISSION_NATIVE_READY_RUNS_DEFAULT TRUE
+#define ADMISSION_PAGING_LEAF_BUFFER_DEFAULT TRUE
+#define ADMISSION_PRIVATE_SCENE_FIT_DEFAULT TRUE
+
+/* A device value (REG_DWORD, 0 off, else on; Default without one). */
 static BOOLEAN AdmissionPagingSwitchOn(ADMISSION_CONTEXT *Context,
-                                       PCWSTR ValueName) {
+                                       PCWSTR ValueName, BOOLEAN Default) {
   HANDLE key = NULL;
   UNICODE_STRING name;
   ULONG bytes = 0u;
-  BOOLEAN on = FALSE;
+  BOOLEAN on = Default;
   union {
     ULONGLONG Alignment;
     UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
@@ -503,13 +510,12 @@ static BOOLEAN AdmissionPagingSwitchOn(ADMISSION_CONTEXT *Context,
   if (Context->PhysicalDeviceObject == NULL ||
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
-    return FALSE;
+    return Default;
   RtlInitUnicodeString(&name, ValueName);
   if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
                                  value, sizeof(data.Buffer), &bytes)) &&
-      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
-      *(const ULONG *)value->Data != 0u)
-    on = TRUE;
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG))
+    on = *(const ULONG *)value->Data != 0u ? TRUE : FALSE;
   ZwClose(key);
   return on;
 }
@@ -517,12 +523,14 @@ static BOOLEAN AdmissionPagingSwitchOn(ADMISSION_CONTEXT *Context,
 /* Wom1PagingIndexGrow: the frame and backing lookups of page-table updates
  * use an index that grows with its entries (apple_agx_gpuva_g3_graph.h). */
 static BOOLEAN AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *Context) {
-  return AdmissionPagingSwitchOn(Context, L"Wom1PagingIndexGrow");
+  return AdmissionPagingSwitchOn(Context, L"Wom1PagingIndexGrow",
+      ADMISSION_PAGING_INDEX_GROW_DEFAULT);
 }
 
-/* Wom1NativeReadyRuns, read at every receipt export. */
+/* Wom1NativeReadyRuns, read at the start and at every receipt export. */
 static BOOLEAN AdmissionNativeReadyRunsOn(ADMISSION_CONTEXT *Context) {
-  return AdmissionPagingSwitchOn(Context, L"Wom1NativeReadyRuns");
+  return AdmissionPagingSwitchOn(Context, L"Wom1NativeReadyRuns",
+      ADMISSION_NATIVE_READY_RUNS_DEFAULT);
 }
 
 /* Under state->Lock. Wom1PagingLeafBuffer: leaf updates keep one work table
@@ -626,6 +634,7 @@ NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *context) {
     (void)AppleAgxGpuvaV5ClientEnableRuns(&state->Client);
   AppleAgxGpuvaG3RegistrySetIndexGrow(&state->Registry,
       AdmissionPagingIndexGrowOn(context) != FALSE, AdmissionG3FreeNode, NULL);
+  state->NativeReadyRuns = AdmissionNativeReadyRunsOn(context) ? 1 : 0;
   context->GpuvaG3State = state;
   return STATUS_SUCCESS;
 }
@@ -3429,8 +3438,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
     goto Fail;
   }
   pagingIndexGrow = AdmissionPagingIndexGrowOn(adapter);
-  pagingLeafBuffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer");
-  sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit");
+  pagingLeafBuffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer",
+      ADMISSION_PAGING_LEAF_BUFFER_DEFAULT);
+  sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit",
+      ADMISSION_PRIVATE_SCENE_FIT_DEFAULT);
   ExAcquireFastMutex(&state->Lock);
   AdmissionG3PagingIndexApply(state, pagingIndexGrow);
   AdmissionG3LeafBufferApply(state, pagingLeafBuffer);
@@ -4917,8 +4928,10 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
       adapter->GpuvaG3State == NULL)
     return;
   grow = AdmissionPagingIndexGrowOn(adapter);
-  buffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer");
-  sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit");
+  buffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer",
+      ADMISSION_PAGING_LEAF_BUFFER_DEFAULT);
+  sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit",
+      ADMISSION_PRIVATE_SCENE_FIT_DEFAULT);
   (void)KeQueryPerformanceCounter(&frequency);
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;

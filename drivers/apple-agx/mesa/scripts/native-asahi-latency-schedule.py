@@ -2948,7 +2948,7 @@ agx_win32_shared_index_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_SHARED_INDEX");
-      on = env && env[0] == '1' && !env[1];
+      on = !env || env[0] != '0' || env[1]; /* on unless exactly "0" */
    }
    return on;
 }
@@ -5170,7 +5170,7 @@ agx_win32_nest_if_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_NEST_IF");
-      on = env && env[0] == '1' && !env[1];
+      on = !env || env[0] != '0' || env[1]; /* on unless exactly "0" */
    }
    return on;
 }
@@ -5381,7 +5381,7 @@ agx_win32_store_direct_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_STORE_DIRECT");
-      on = env && env[0] == '1' && !env[1];
+      on = !env || env[0] != '0' || env[1]; /* on unless exactly "0" */
    }
    return on;
 }
