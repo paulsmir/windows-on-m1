@@ -10,6 +10,7 @@
  */
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "apple_audio_machine.h"
@@ -67,6 +68,7 @@ int main(void)
     double coil, mag, p, ac, am;
     uint32_t i;
 
+    memset(&r, 0, sizeof(r)); /* the driver zeroes its context at AddDevice */
     CHECK(m && m->protection);
     CHECK(sizeof(r) == AA_SHD_BYTES && AA_SHD_BYTES % 4u == 0u);
 
