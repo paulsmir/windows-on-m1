@@ -111277,3 +111277,9 @@ EXP3267 HARDWARE ACTUAL 2026-12-24T13:47:50Z: STOPPED in step d by a DWM fault. 
 - Read after the stop (idle, 5 s): segment 2 102 MiB, pool 172 MiB; the memory came back.
 - Method notes: the watcher did not see LowMemory (polled every 1.5 s), and it did not notice the lost device because the GravityMark process stayed alive. The first stop therefore came late.
 - Verdict: rejected. Next: the architect decides about the size and about the memory exhaustion with two large programs.
+
+EXP3267 NOTE 2026-12-24T13:49:02Z: decision and two open items (architect 2026-12-24).
+- Decision: the local reserve stays at 384 MiB. A reserve of 288 or 320 MiB is closed, rejected by this run; the resident peak (248 MiB) counts. No build was made.
+- OPEN ITEM 1, a defect of ours, for later: two large programs (ModelViewerC and GravityMark, both at 2560x1600) exhaust memory on the standing pair. Order: the driver refused GravityMark 31.25 MiB (0x8007000e) with 560 MiB of physical memory available; GravityMark reported device removed (0x887a0006); dwm.exe ended with 0xc00001ad and restarted; ModelViewerC got 0x887a0005 and crashed.
+- Not proven: that the refusal caused the lost device; why DWM got no memory; whether LowMemory was signalled (the watcher polled every 1.5 s and did not see it). A repeat must also watch the error file of GravityMark.
+- OPEN ITEM 2: tests/test_g3_local_reserve_aml.py does not load on arch/next-3113, two mailbox fields are missing in its contract. A patch is kept and not committed: .local/scratchpad-tools-backup/lr288/aml-test.patch. With it 4 of 5 pass in rawar; the fifth needs the AGX_MAILBOX_IRQ block, which the recorded mu commit 4ffc47444f lacks and the standing Mu 95263b97 has (5 of 5 against that source).
