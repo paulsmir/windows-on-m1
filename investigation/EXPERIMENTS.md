@@ -111715,3 +111715,13 @@ EXP3275 HARDWARE BEFORE 2026-12-24T23:24:09Z: AppleBcmWlan 0.1.73.0 over 0.1.72.
 - Control path is the wire. No reboot, no country change, no radio step. The wake request is held by a process of mine during the run.
 - Speed is measured before and after with the tool of the Wi-Fi line; it is not a pass criterion.
 - FAILURE: identity, connect in 3 attempts, SSH over Wi-Fi, an SError line, or a receipt that differs. The script then rolls back by itself.
+
+EXP3275 HARDWARE ACTUAL 2026-12-24T23:26:38Z: AppleBcmWlan 0.1.73.0: PASS. The driver stays installed, 0.1.72.0 stays in the guest folder as recovery.
+- Run 23:25:05Z to 23:26:16Z on GPU 30.0.3119.0, m1n1 750619fa, Mu 170a91b4, boot of 23:21:36Z. Identity 0.1.73.0, sys a9988d104a645354, device OK, problem 0.
+- Receipts: ProbeVersion 65609, BarMapWc 1, Bar0Stage1Attr 68, TcmStage1Attr 68, BarMapPostedOk 1. The hypothesis is confirmed.
+- Firmware download DlWriteMs 562 before and 273 after, DlVerifyMs 1264 before and 659 after. One reading each; not a throughput result.
+- Connected at the first attempt, 453 ms. SSH over Wi-Fi works. The one stored profile is kept. The wire stayed up. No SError line, BAR fault line R=0 W=0.
+- NOT MEASURED: throughput before and after. The speed tool of the Wi-Fi line did not start its server: it passes max-conn 40 and the server allows 32. Not repaired by me; reported to that line. It was not a pass criterion.
+- Before the run: after the restart Wi-Fi was disconnected on 0.1.72.0; one connect command brought it up in 329 ms. The first dry run stopped on this at 23:24:29Z, the second passed at 23:24:52Z.
+- Control plane: SSH by wire alive throughout; display on; no reboot, no GPU reset, no country change.
+- Verdict: confirmed. Evidence: .local/experiments/EXP3275-wifi73.
