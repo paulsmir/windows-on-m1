@@ -924,10 +924,18 @@ static BOOLEAN AdmissionG3PrivateTrimCache(ADMISSION_G3_PROCESS *p,
   }
 }
 
+/* Wom1PrivateSceneFit: without a scene of this geometry, a cached scene of the
+ * same context whose storage fits it is reused too: all sizes up to 512x512
+ * need the same extents, so mip chains no longer push each other (and the
+ * full-size scene) out of the cache. Reuse changes no table, so it may run
+ * beside a job. A larger scene is lent only when mapping would have to wait. */
 static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateCachedScene(
     ADMISSION_G3_PROCESS *p, HANDLE context,
     const APPLE_AGX_G3_PRIVATE_REQUEST *q) {
-  ADMISSION_G3_PRIVATE_SCENE *s;
+  ADMISSION_G3_PRIVATE_SCENE *s,*best=NULL;
+  APPLE_AGX_G4_NATIVE_RENDER render;
+  ULONGLONG bytes,best_bytes=0ULL;
+  UINT fit,best_fit=0u,i;
   if (q->Operation!=APPLE_AGX_G3_PRIVATE_ACQUIRE || !p->PrivateManager.Generation)
     return NULL;
   for (s=p->PrivateScenes;s;s=s->Next)
@@ -935,7 +943,23 @@ static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateCachedScene(
         s->Geometry.WidthPx==q->Width && s->Geometry.HeightPx==q->Height &&
         s->Geometry.UtileWidthPx==q->UtileWidth &&
         s->Geometry.UtileHeightPx==q->UtileHeight) return s;
-  return NULL;
+  if (!p->State->SceneFit.On || q->Layers!=1u || q->Width>16384u ||
+      q->Height>16384u || q->UtileWidth>32u || q->UtileHeight>32u) return NULL;
+  RtlZeroMemory(&render,sizeof(render));
+  render.WidthPx=(USHORT)q->Width;render.HeightPx=(USHORT)q->Height;
+  render.UtileWidthPx=(UCHAR)q->UtileWidth;render.UtileHeightPx=(UCHAR)q->UtileHeight;
+  render.Layers=1;render.Samples=1;
+  for (s=p->PrivateScenes;s;s=s->Next) {
+    if (!s->Cached || (HANDLE)s->Context!=context) continue;
+    fit=AppleAgxG3PrivateSceneFits(&s->Storage,&render,p->PrivateManager.Blocks);
+    if (!fit || (fit==2u && !p->Graph.JobInFlight)) continue;
+    for (bytes=0ULL,i=0u;i<6u;++i) bytes+=s->Storage.Extents[i].Bytes;
+    if (!best || fit<best_fit || (fit==best_fit && (bytes<best_bytes ||
+        (bytes==best_bytes && s->CachedAt>best->CachedAt)))) {
+      best=s;best_fit=fit;best_bytes=bytes;
+    }
+  }
+  return best;
 }
 
 /* Zero a cached scene's storage as construction does and renew every extent's
@@ -3102,6 +3126,11 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     delay.QuadPart=-10000LL;
     (void)KeWaitForSingleObject(&state->JobEvent,Executive,KernelMode,FALSE,&delay);
   }
+  if (wait_ms) { /* Wom1PrivateSceneFitReceipt: what the acquire waited for. */
+    ++state->SceneFit.Waits[growWaited ? 1u : 0u];
+    state->SceneFit.WaitTicks[growWaited ? 1u : 0u]+=
+        KeQueryInterruptTime()-(deadline-3000ULL*10000ULL);
+  }
   pressureBefore=state->PrivatePressure[1];
   if (!p || p->Poisoned || p->Graph.Uncertain) {PRIVATE_CAPTURE(1u,~0u,NULL);goto Done;}
   /* Compare handles against attached objects before dereferencing them. */
@@ -3176,6 +3205,16 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     if (!AdmissionG3PrivateReuseScene(p,scene,&view))
       {status=STATUS_DEVICE_HARDWARE_ERROR;goto Done;}
     ++state->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HIT];
+    if (scene->Geometry.WidthPx!=q.Width || scene->Geometry.HeightPx!=q.Height ||
+        scene->Geometry.UtileWidthPx!=q.UtileWidth ||
+        scene->Geometry.UtileHeightPx!=q.UtileHeight) {
+      /* The submission must name the size this lease was granted for. */
+      scene->Geometry.WidthPx=(USHORT)q.Width;scene->Geometry.HeightPx=(USHORT)q.Height;
+      scene->Geometry.UtileWidthPx=(UCHAR)q.UtileWidth;
+      scene->Geometry.UtileHeightPx=(UCHAR)q.UtileHeight;
+      ++state->SceneFit.Reused[p->Graph.JobInFlight ? 1u : 0u];
+      for (i=0;i<6;++i) state->SceneFit.Bytes+=scene->Storage.Extents[i].Bytes;
+    }
     q.ManagerId=p->Graph.ProcessId;q.ManagerGeneration=p->PrivateManager.Generation;
     q.SceneId=q.SceneGeneration=scene->Storage.Generation;
     RtlCopyMemory(q.Ranges,scene->Storage.Ranges,sizeof(q.Ranges));
@@ -3202,6 +3241,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
         (ULONGLONG)(q.Width|(q.Height<<16));
     state->PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS_SHAPE+1]=
         (ULONGLONG)(q.UtileWidth|(q.UtileHeight<<8)|(cached<<16));
+    if (state->SceneFit.On) ++state->SceneFit.Misses;
     if (!AdmissionG3PrivateTrimCache(p,&view)) {status=STATUS_DEVICE_HARDWARE_ERROR;goto Done;}
   }
   status=AdmissionG3PrivateTables(p,&view,&tablePredicate,&observed);
@@ -3299,7 +3339,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   ADMISSION_G3_PROCESS *process;
   ADMISSION_SCANOUT_MEMORY_VIEW local_view;
   NTSTATUS status;
-  BOOLEAN pagingIndexGrow, pagingLeafBuffer;
+  BOOLEAN pagingIndexGrow, pagingLeafBuffer, sceneFit;
   KIRQL irql = KeGetCurrentIrql();
   AdmissionRecordGpuvaG3CreateInput(
       adapter == NULL ? NULL : adapter->PhysicalDeviceObject, Args,
@@ -3390,9 +3430,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   }
   pagingIndexGrow = AdmissionPagingIndexGrowOn(adapter);
   pagingLeafBuffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer");
+  sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit");
   ExAcquireFastMutex(&state->Lock);
   AdmissionG3PagingIndexApply(state, pagingIndexGrow);
   AdmissionG3LeafBufferApply(state, pagingLeafBuffer);
+  state->SceneFit.On = sceneFit ? 1u : 0u;
   if (state->NextProcessId == MAXULONGLONG) {
     ExReleaseFastMutex(&state->Lock);
     status = STATUS_INTEGER_OVERFLOW;
@@ -4854,20 +4896,29 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * version, 1 bytes, 2 switch in effect, 3 bytes held now, 4 kept tables
  * allocated, 5 refused for want of memory (the update used a new table);
  * updates with a new table: 6 count, 7 bytes zeroed and copied, 8 us; updates
- * with the kept table: 9, 10, 11 the same. 4 to 11 since the driver started. */
+ * with the kept table: 9, 10, 11 the same. 4 to 11 since the driver started.
+ *
+ * Wom1PrivateSceneFit likewise. Wom1PrivateSceneFitReceipt, QWORDs: 0 version,
+ * 1 bytes, 2 switch in effect; scene acquires served by a cached scene of
+ * another size: 3 with no job running, 4 beside a running job, 5 bytes neither
+ * mapped nor unmapped for them; 6 acquires with the switch on that no cached
+ * scene fitted. With and without the switch, acquires that waited: 7 for a
+ * running job (no usable scene), 8 their us, 9 for an idle moment to grow the
+ * tiler heap, 10 their us. 3 to 10 since the driver started. */
 VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   ADMISSION_G3_STATE *state;
   APPLE_AGX_GPUVA_G3_REGISTRY *registry;
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
-  ULONGLONG words[15], leaf[12];
-  BOOLEAN grow, buffer;
+  ULONGLONG words[15], leaf[12], fit[11];
+  BOOLEAN grow, buffer, sceneFit;
   UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
       adapter->GpuvaG3State == NULL)
     return;
   grow = AdmissionPagingIndexGrowOn(adapter);
   buffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer");
+  sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit");
   (void)KeQueryPerformanceCounter(&frequency);
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
@@ -4898,6 +4949,17 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
     leaf[8u + 3u * i] = state->LeafWork.Ticks[i] * 1000000ULL /
         (ULONGLONG)frequency.QuadPart;
   }
+  state->SceneFit.On = sceneFit ? 1u : 0u;
+  fit[0] = 1u; fit[1] = sizeof(fit);
+  fit[2] = state->SceneFit.On;
+  fit[3] = state->SceneFit.Reused[0];
+  fit[4] = state->SceneFit.Reused[1];
+  fit[5] = state->SceneFit.Bytes;
+  fit[6] = state->SceneFit.Misses;
+  for (i = 0u; i < 2u; ++i) {
+    fit[7u + 2u * i] = state->SceneFit.Waits[i];
+    fit[8u + 2u * i] = state->SceneFit.WaitTicks[i] / 10ULL;
+  }
   ExReleaseFastMutex(&state->Lock);
   words[12] = (ULONGLONG)adapter->PagingProfile.Build[
       DXGK_OPERATION_UPDATE_PAGE_TABLE][0];
@@ -4909,6 +4971,8 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, words, sizeof(words));
   RtlInitUnicodeString(&name, L"Wom1PagingLeafBufferReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, leaf, sizeof(leaf));
+  RtlInitUnicodeString(&name, L"Wom1PrivateSceneFitReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, fit, sizeof(fit));
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,

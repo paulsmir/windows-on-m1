@@ -126,6 +126,13 @@ typedef struct _ADMISSION_G3_STATE {
   ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT];
   /* EXP1087 receipt-only, under Lock: ADMISSION_G3_PRIVATE_STAT_* counters. */
   ULONGLONG PrivateStats[16];
+  /* Under Lock. Wom1PrivateSceneFit: On as last read, the rest receipt-only
+   * (AdmissionGpuvaG3PagingIndexExport): [0] idle and [1] beside a job; waits
+   * [0] for a job and [1] for tiler heap growth, in 100 ns. */
+  struct {
+    ULONG On;
+    ULONGLONG Reused[2], Bytes, Misses, Waits[2], WaitTicks[2];
+  } SceneFit;
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;
@@ -269,7 +276,8 @@ typedef struct _ADMISSION_G3_PRIVATE_SCENE {
   /* EXP1115: TVB blocks backed when this scene's job was built. */
   ULONG HeapBlocks;
   /* EXP1086: released after a reported completion and kept mapped for reuse
-   * by an ACQUIRE of the same context and geometry. */
+   * by an ACQUIRE of the same context and geometry (Wom1PrivateSceneFit: or
+   * of another geometry its storage fits). */
   ULONG Cached;
   ULONGLONG CachedAt; /* EXP1087: LRU order within the process */
 } ADMISSION_G3_PRIVATE_SCENE;

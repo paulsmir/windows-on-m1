@@ -74,6 +74,29 @@ static inline unsigned AppleAgxG3PrivateSceneLimitUnits(
   return manager+APPLE_AGX_G3_SCENE_WINDOW*scene;
 }
 
+/* Wom1PrivateSceneFit: may storage prepared for one render size serve another?
+ * 0 no, 1 every extent has exactly the size this render needs, 2 all are
+ * large enough. Sizes come from AppleAgxG4ProcessRequiredBytes, the rule the
+ * submit parser and the job builder check; blocks is what the manager has
+ * backed, which construction requires too (AppleAgxG3PrivatePrepareObserved). */
+static inline unsigned AppleAgxG3PrivateSceneFits(
+    const APPLE_AGX_G3_PRIVATE_SCENE *scene,
+    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned blocks) {
+  unsigned required[9], need, fit=1u;
+  if (!scene || !scene->Generation || !render || render->Layers!=1 ||
+      render->Samples!=1 || !AppleAgxG4ProcessRequiredBytes(render,required))
+    return 0;
+  need=AppleAgxG4MinTvbBlocks(render->WidthPx,render->HeightPx);
+  if (!need || need>blocks) return 0;
+  for (unsigned i=0;i<9;++i) {
+    if (scene->Ranges[i].Bytes<required[i]) return 0;
+    if (i<3) continue;
+    if (scene->Extents[i-3].Bytes<required[i]) return 0;
+    if (scene->Extents[i-3].Bytes>required[i]) fit=2u;
+  }
+  return fit;
+}
+
 static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *pool,
     unsigned long long owner, unsigned char *cpu, unsigned long long va,
     const APPLE_AGX_G4_NATIVE_RENDER *render,

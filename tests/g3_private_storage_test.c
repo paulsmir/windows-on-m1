@@ -215,6 +215,43 @@ int main(void) {
       assert(f.VaOffset<APPLE_AGX_G3_PRIVATE_HEAP_VA_OFFSET);
     }
   }
+  /* Wom1PrivateSceneFit: storage made for one size serves another exactly when
+   * every range is at least as large as that size's own; too few backed heap
+   * blocks refuse. */
+  {
+    static const unsigned short dims[]={1,8,32,33,128,512,513,720,1024,1080,1280,1920,2560,4096,16384};
+    static const unsigned char utiles[3][2]={{32,32},{32,16},{16,16}};
+    const unsigned count=sizeof(dims)/sizeof(dims[0]);
+    unsigned seen[3]={0};
+    for(unsigned made=0;made<count*count*3;++made) {
+      APPLE_AGX_G3_PRIVATE_POOL q={0};
+      APPLE_AGX_G3_PRIVATE_MANAGER m={0};
+      APPLE_AGX_G3_PRIVATE_SCENE s={0};
+      APPLE_AGX_G4_NATIVE_RENDER a={0}, b={0};
+      a.Layers=a.Samples=1;a.WidthPx=dims[made%count];a.HeightPx=dims[made/count%count];
+      a.UtileWidthPx=utiles[made/count/count][0];a.UtileHeightPx=utiles[made/count/count][1];
+      if(!AppleAgxG3PrivatePrepare(&q,1,cpu,1ULL<<36,&a,&m,&s)) continue;
+      assert(AppleAgxG3PrivateSceneFits(&s,&a,m.Blocks)==1);
+      for(unsigned asked=0;asked<count*count*3;++asked) {
+        unsigned need[9], ok=1, same=1, fits;
+        b.Layers=b.Samples=1;b.WidthPx=dims[asked%count];b.HeightPx=dims[asked/count%count];
+        b.UtileWidthPx=utiles[asked/count/count][0];b.UtileHeightPx=utiles[asked/count/count][1];
+        assert(AppleAgxG4ProcessRequiredBytes(&b,need));
+        for(unsigned i=0;i<9;++i) {
+          if(s.Ranges[i].Bytes<need[i]) ok=0;
+          if(i>=3 && s.Ranges[i].Bytes!=need[i]) same=0;
+        }
+        fits=AppleAgxG3PrivateSceneFits(&s,&b,32u);
+        assert(fits==(ok ? same ? 1u : 2u : 0u));++seen[fits];
+        if(AppleAgxG4MinTvbBlocks(b.WidthPx,b.HeightPx)>m.Blocks)
+          assert(!AppleAgxG3PrivateSceneFits(&s,&b,m.Blocks));
+        else assert(AppleAgxG3PrivateSceneFits(&s,&b,m.Blocks)==fits);
+      }
+      b.Samples=2;assert(!AppleAgxG3PrivateSceneFits(&s,&b,32u));
+      s.Generation=0;assert(!AppleAgxG3PrivateSceneFits(&s,&a,32u));
+    }
+    assert(seen[0] && seen[1] && seen[2]);
+  }
   free(cpu);
   return 0;
 }
