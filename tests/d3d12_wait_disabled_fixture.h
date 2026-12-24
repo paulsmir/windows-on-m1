@@ -14,4 +14,12 @@ __attribute__((weak)) void AdmissionUmdWaitSetPhase(unsigned phase) { (void)phas
 #ifdef __cplusplus
 }
 #endif
+/* DEFER-MAP off: replays that extract one driver function see no pending map.
+ * tests/test_umd_defer_map_wait.py runs the real settle function. */
+#if defined(__cplusplus) && !defined(D3D12_PAGING_SETTLE_REAL)
+enum { ADMISSION_UMD_SETTLE_SUBMIT = 1, ADMISSION_UMD_SETTLE_TOUCH, ADMISSION_UMD_SETTLE_COPY,
+  ADMISSION_UMD_SETTLE_CPU_MAP, ADMISSION_UMD_SETTLE_TRIM, ADMISSION_UMD_SETTLE_FREE_VA,
+  ADMISSION_UMD_SETTLE_DESTROY };
+template <class Device> static inline int AdmissionUmdGpuvaSettlePaging(Device *, unsigned) { return 1; }
+#endif
 #endif

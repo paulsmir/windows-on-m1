@@ -456,6 +456,14 @@ static HRESULT AdmissionUmdRuntimeDeviceAttach(ADMISSION_UMD_DEVICE *device) {
         GetEnvironmentVariableA("APPLE_AGX_PAGING_WAIT_COMPLETED", option,
                                 sizeof(option)) == 1u && option[0] == '1';
   }
+  {
+    /* DEFER-MAP: exactly "1"; only the D3D12 queue owner, whose entry points
+     * are serialized by one lock and which alone uses this paging queue. */
+    char option[2] = {0};
+    device->PagingDefer = device->BorrowedContext &&
+        GetEnvironmentVariableA("APPLE_AGX_DEFER_MAP_WAIT", option,
+                                sizeof(option)) == 1u && option[0] == '1';
+  }
 #endif
   {
     D3DDDICB_CREATEPAGINGQUEUE pagingQueue;

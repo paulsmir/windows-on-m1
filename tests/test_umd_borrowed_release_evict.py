@@ -41,6 +41,7 @@ typedef unsigned long long ULONGLONG, APPLE_AGX_U64; typedef void *HANDLE;
 #define TRUE 1
 #define FALSE 0
 #define S_OK 0
+#define E_FAIL ((HRESULT)0x80004005u)
 #define FAILED(x) ((x)<0)
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define MEM_RELEASE 0x8000u

@@ -1766,6 +1766,14 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
    * EXP1124: without EvictOnlyIfNecessary VidMm paged every released
    * application surface out to system memory just before its owner freed
    * it; only drop the reference and let VidMm evict under pressure. */
+  /* DEFER-MAP: no eviction or deallocation under a pending map. */
+  if (!AdmissionUmdGpuvaSettlePaging(device, ADMISSION_UMD_SETTLE_DESTROY)) {
+    AcquireSRWLockExclusive(&device->ScreenBufferLock);
+    buffer->Transition = FALSE;
+    ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+    device->LastScreenError = E_FAIL;
+    return 0;
+  }
 #ifdef APPLE_AGX_NATIVE_STAGING
   if (buffer->NativeStagingTicket &&
       !AdmissionUmdGpuvaWaitNativeStaging(device, buffer->LastUseFence)) {

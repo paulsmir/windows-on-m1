@@ -223,6 +223,19 @@ typedef struct _ADMISSION_UMD_DEVICE {
 #ifdef APPLE_AGX_GPUVA_WINSYS
   /* Q18: opt-in read-only proof before a paging CPU wait; pending work waits. */
   BOOL PagingWaitCompleted;
+  /* DEFER-MAP: opt-in (APPLE_AGX_DEFER_MAP_WAIT=1, D3D12 owner only). A new
+   * buffer's map returns before its paging fence; Pending is the highest
+   * such fence, Done the highest paging fence a wait or poll saw reached
+   * (both monotonic). AdmissionUmdGpuvaSettlePaging closes the gap. Open:
+   * maps deferred and not yet known complete. The rest is receipt-only. */
+  BOOL PagingDefer;
+  APPLE_AGX_U64 PagingDeferToken; /* slot of the last map_va, for wait_paging */
+  volatile LONG64 PagingDeferPending;
+  volatile LONG64 PagingDeferDone;
+  volatile LONG PagingDeferOpen;
+  volatile LONG PagingDeferTotal;
+  volatile LONG PagingDeferWaits;
+  volatile LONG64 PagingDeferWaitMicros;
   UINT SubmissionWindow; /* Q19: same bound as Backend.Gpuva, set before replay */
   D3DKMT_HANDLE RenderSyncObject;
   volatile UINT64 *RenderFenceAddress;
@@ -391,6 +404,16 @@ HRESULT AdmissionUmdSubmitPresent(ADMISSION_UMD_DEVICE *Device,
 HRESULT APIENTRY AdmissionUmdSetDisplayMode(
     DXGI_DDI_ARG_SETDISPLAYMODE *Args);
 
+/* DEFER-MAP: who asked for the deferred maps to be complete. */
+enum {
+  ADMISSION_UMD_SETTLE_SUBMIT = 1,
+  ADMISSION_UMD_SETTLE_TOUCH,
+  ADMISSION_UMD_SETTLE_COPY,
+  ADMISSION_UMD_SETTLE_CPU_MAP,
+  ADMISSION_UMD_SETTLE_TRIM,
+  ADMISSION_UMD_SETTLE_FREE_VA,
+  ADMISSION_UMD_SETTLE_DESTROY
+};
 #if defined(__cplusplus)
 extern "C" {
 #endif
@@ -400,6 +423,7 @@ void AdmissionUmdVaRecordDeallocate(const void *device, ULONGLONG token,
                                     HRESULT hr);
 int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
                                        APPLE_AGX_U64 token);
+int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason);
 int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
                                            uint64_t token);
 #ifdef APPLE_AGX_NATIVE_STAGING

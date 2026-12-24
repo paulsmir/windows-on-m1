@@ -326,6 +326,8 @@ static ULONGLONG trim_residency_with(ADMISSION_UMD_DEVICE *device, ULONGLONG wan
     }
   }
   if(!n || !device->KernelCallbacks->pfnEvictCb) return 0ull;
+  /* DEFER-MAP: a slot whose map is still pending may be chosen below. */
+  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_TRIM)) return 0ull;
   auto *view=(ADMISSION_UMD_TRIM_SLOT *)HeapAlloc(GetProcessHeap(),
       HEAP_ZERO_MEMORY,(SIZE_T)n*sizeof(ADMISSION_UMD_TRIM_SLOT));
   auto *chosen=(UINT *)HeapAlloc(GetProcessHeap(),0,(SIZE_T)n*sizeof(UINT));
@@ -573,6 +575,7 @@ static int map_va(void *context, uint64_t token, uint64_t va,
   }
   va_record(device,2u,token,request.hAllocation,va,pages<<12,hr);
   device->PagingWaitToken = token;
+  device->PagingDeferToken = 0;
   if (FAILED(hr) && hr != E_PENDING) return 0;
   if (request.VirtualAddress != va) return 3;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
@@ -583,6 +586,10 @@ static int map_va(void *context, uint64_t token, uint64_t va,
   if(slot) slot->CanonicalGpuVa=va;
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   *fence = request.PagingFenceValue;
+  /* An accepted map with a fence: the bind now calls wait_paging for it. A
+   * refused one leaves no token, or the next submission's MakeResident fence
+   * would be taken for a deferred map. */
+  if (*fence) device->PagingDeferToken = token;
   return hr == E_PENDING ? 2 : 1;
 }
 
@@ -667,6 +674,8 @@ static int free_va(void *context, uint64_t va, uint64_t bytes) {
   D3DDDICB_FREEGPUVIRTUALADDRESS request = {};
   if (!device || !device->KernelCallbacks ||
       !device->KernelCallbacks->pfnFreeGpuVirtualAddressCb) return 0;
+  /* DEFER-MAP: the range may still be the target of a pending map. */
+  if (!AdmissionUmdGpuvaSettlePaging(device, ADMISSION_UMD_SETTLE_FREE_VA)) return 0;
   request.BaseAddress = va;
   request.Size = bytes;
   unsigned wait_pfnFreeGpuVirtualAddressCb=AdmissionUmdWaitBegin(AgxWaitFreeGpuVa);
@@ -896,13 +905,51 @@ static int wait_object(ADMISSION_UMD_DEVICE *device,
   return SUCCEEDED(status);
 }
 
+/* DEFER-MAP: *mark = max(*mark, fence). */
+static void paging_mark(volatile LONG64 *mark, uint64_t fence) {
+  LONG64 seen = InterlockedCompareExchange64(mark, 0, 0);
+  while ((uint64_t)seen < fence) {
+    const LONG64 prior = InterlockedCompareExchange64(mark, (LONG64)fence, seen);
+    if (prior == seen) break;
+    seen = prior;
+  }
+}
+
+/* DEFER-MAP: the paging queue reached fence. Closes every deferred map at or
+ * below it. Receipt measure-paging-defer: site (1-7 as wait_paging_at: a
+ * later paging wait covered the maps; 16 + ADMISSION_UMD_SETTLE_*: a use
+ * asked for them), maps closed, us waited (0 when the fence was already
+ * reached), fence; then totals: maps deferred, CPU waits, us waited. */
+static void paging_defer_reached(ADMISSION_UMD_DEVICE *device, uint64_t fence,
+                                 UINT site, bool waited, LONGLONG ticks) {
+  paging_mark(&device->PagingDeferDone, fence);
+  if (fence < (uint64_t)InterlockedCompareExchange64(&device->PagingDeferPending, 0, 0)) return;
+  const LONG closed = InterlockedExchange(&device->PagingDeferOpen, 0);
+  if (!closed) return;
+  const UINT us = waited ? qpc_us(ticks) : 0u;
+  const LONG waits = waited ? InterlockedIncrement(&device->PagingDeferWaits)
+                            : device->PagingDeferWaits;
+  const LONG64 total = InterlockedAdd64(&device->PagingDeferWaitMicros, (LONG64)us);
+  UINT values[7] = {site, (UINT)closed, us, (UINT)fence,
+      (UINT)device->PagingDeferTotal, (UINT)waits, (UINT)total};
+  AdmissionUmdDiagnostic("measure-paging-defer", S_OK, values, ARRAYSIZE(values));
+}
+
 static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
                           UINT site, uint64_t token) {
+  LARGE_INTEGER defer_start = {}, defer_end = {};
+  const bool deferred = device && device->PagingDefer;
+  if (deferred) (void)QueryPerformanceCounter(&defer_start);
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   LARGE_INTEGER phase_start;
   (void)QueryPerformanceCounter(&phase_start);
 #endif
   int ok=wait_object(device, device ? device->PagingSyncObject : 0, fence);
+  if (deferred && ok) {
+    (void)QueryPerformanceCounter(&defer_end);
+    paging_defer_reached(device, fence, site, true,
+                         defer_end.QuadPart - defer_start.QuadPart);
+  }
   va_record(device,7u,0,0,0,fence,ok ? S_OK : E_FAIL);
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
   ULONGLONG shape=0;
@@ -923,11 +970,74 @@ static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
   return ok;
 }
 
+/* DEFER-MAP: every map deferred so far is complete, or the device is
+ * terminal and 0 is returned. Called before anything that uses a GPU VA, its
+ * page tables or the mapped allocation: submissions (also the CPU-only
+ * touch), copy escapes, CPU maps of canonical storage, trims, VA frees and
+ * buffer destruction. One mark for the whole device, not one per buffer: a
+ * submission needs no complete reference list for the ordering to hold. The
+ * paging queue completes in order, so its highest fence covers the rest. */
+#ifdef __cplusplus
+extern "C"
+#endif
+int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
+  if (!device || !device->PagingDefer) return 1;
+  const uint64_t pending =
+      (uint64_t)InterlockedCompareExchange64(&device->PagingDeferPending, 0, 0);
+  if (pending <= (uint64_t)InterlockedCompareExchange64(&device->PagingDeferDone, 0, 0))
+    return 1;
+  if (device->DrawTerminal) return 0;
+#if defined(_WIN64)
+  if (device->PagingFenceAddress &&
+      (((ULONG_PTR)device->PagingFenceAddress & 7u) == 0u)) {
+    const uint64_t completed = (uint64_t)ReadAcquire64(
+        (const volatile LONG64 *)device->PagingFenceAddress);
+    if (completed != UINT64_MAX && completed >= pending) {
+      paging_defer_reached(device, pending, 16u + reason, false, 0);
+      return 1;
+    }
+  }
+#endif
+  if (wait_paging_at(device, pending, 16u + reason, 0)) return 1;
+  /* The maps were accepted; their completion is unknown. Same terminal state
+   * as a failed wait at the bind, reached at the first use instead. */
+  AcquireSRWLockExclusive(&device->ScreenBufferLock);
+  device->DrawTerminal = TRUE;
+  ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+  device->GpuvaFailure = E_FAIL;
+  UINT values[3] = {16u + reason, (UINT)pending, (UINT)device->PagingDeferOpen};
+  AdmissionUmdDiagnostic("reject-paging-defer", E_FAIL, values, ARRAYSIZE(values));
+  return 0;
+}
+
+/* DEFER-MAP: whether the fence of the map just made may stay pending. Only a
+ * private buffer: a borrowed, direct or shareable one can be used by another
+ * device or by a present, neither of which passes the settle points. */
+static bool defer_map(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fence) {
+  if (!device->PagingDefer || !token || !fence || fence >= (uint64_t)INT64_MAX ||
+      device->DrawTerminal) return false;
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  const auto *slot = find_slot(device, token);
+  const bool own = slot && slot->Resident && !slot->Borrowed && !slot->Direct &&
+      !(slot->Flags & AppleAgxWin32BufferShareable);
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  if (!own) return false;
+  (void)InterlockedIncrement(&device->PagingDeferTotal);
+  (void)InterlockedIncrement(&device->PagingDeferOpen);
+  paging_mark(&device->PagingDeferPending, fence);
+  return true;
+}
+
 static int wait_paging(void *context, uint64_t fence) {
   ADMISSION_UMD_DEVICE *device = (ADMISSION_UMD_DEVICE *)context;
   /* Called by the winsys after map_va (bind) or make_resident (submit). */
   uint64_t token = device ? device->PagingWaitToken : 0;
-  if (device) device->PagingWaitToken = 0;
+  if (device) {
+    const uint64_t mapped = device->PagingDeferToken;
+    device->PagingWaitToken = 0;
+    device->PagingDeferToken = 0;
+    if (mapped && mapped == token && defer_map(device, token, fence)) return 1;
+  }
   LARGE_INTEGER start = {}, end = {};
   (void)QueryPerformanceCounter(&start);
   const int ok = wait_paging_at(device, fence, token ? 1u : 5u, token);
@@ -1018,6 +1128,8 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
   if(!device->Adapter || device->Adapter->Magic!=ADMISSION_UMD_ADAPTER_MAGIC ||
      !device->Adapter->RuntimeAdapter.handle || !device->RuntimeDevice.handle ||
      !device->KernelContext || !device->KernelCallbacks->pfnEscapeCb) return 0;
+  /* DEFER-MAP: the KMD copies through this VA's page tables. */
+  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_COPY)) return 0;
   request.hDevice=device->RuntimeDevice.handle;
   request.hContext=device->KernelContext;
   /* This buffered ABI accesses host-mapped RAM and logical metadata. KMD
@@ -1144,6 +1256,7 @@ static int touch_device(ADMISSION_UMD_DEVICE *device,uint64_t va) {
      !device->KernelCallbacks->pfnSubmitCommandCb ||
      !device->KernelCallbacks->pfnSignalSynchronizationObjectFromGpu2Cb ||
      device->NextRenderFence>UINT64_MAX-2) return 0;
+  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_TOUCH)) return 0;
   request.Commands=va;request.CommandLength=sizeof(uint32_t);
   request.BroadcastContextCount=1;request.BroadcastContext[0]=device->KernelContext;
   request.pPrivateDriverData=&touch;request.PrivateDriverDataSize=sizeof(touch);
@@ -2245,6 +2358,9 @@ int AdmissionUmdGpuvaRestoreCpuMapResidency(ADMISSION_UMD_DEVICE *device,
       !device->DrawTerminal && !device->ScreenClosing;
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   if(!valid) return 0;
+  /* DEFER-MAP: MapGpuVirtualAddress allows no access to the allocation
+   * before its fence. */
+  if(!AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_CPU_MAP)) return 0;
   /* restore_residency owns accepted-work uncertainty. A clean budget
    * refusal has no paging reference to retain and must not poison the device. */
   return restore_residency(device,token);
@@ -2708,6 +2824,9 @@ static int submit(void *context, const uint64_t *written,
       device->NextRenderFence > UINT64_MAX - 2 ||
       written_count > ADMISSION_UMD_WRITTEN_LIMIT ||
       (written_count && !written)) return 0;
+  /* DEFER-MAP: before the uploads, the native proof, the preflight and the
+   * submission itself. 2: make_resident already holds this set. */
+  if (!AdmissionUmdGpuvaSettlePaging(device, ADMISSION_UMD_SETTLE_SUBMIT)) return 2;
   AcquireSRWLockShared(&device->ScreenBufferLock);
   for (unsigned i = 0; i < written_count; ++i) {
     ADMISSION_UMD_SCREEN_BUFFER *slot = NULL;

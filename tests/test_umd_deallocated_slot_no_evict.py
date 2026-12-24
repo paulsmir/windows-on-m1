@@ -47,6 +47,7 @@ typedef uintptr_t ULONG_PTR;
 #define TRUE 1
 #define FALSE 0
 #define S_OK 0
+#define E_FAIL ((HRESULT)0x80004005u)
 #define E_INVALIDARG ((HRESULT)0x80070057u)
 #define FAILED(x) ((x)<0)
 #define ARRAYSIZE(a) (sizeof(a)/sizeof((a)[0]))

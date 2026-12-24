@@ -406,10 +406,11 @@ int main() {
 #include <cassert>
 #include <cstring>
 using HRESULT = int;
-struct ADMISSION_UMD_DEVICE { int PagingWaitCompleted; };
+struct ADMISSION_UMD_DEVICE { int PagingWaitCompleted, PagingDefer, BorrowedContext; };
 static const char *option;
 static unsigned GetEnvironmentVariableA(const char *name, char *out, unsigned bytes) {
-  assert(strcmp(name, "APPLE_AGX_PAGING_WAIT_COMPLETED") == 0 && bytes == 2);
+  assert((strcmp(name, "APPLE_AGX_PAGING_WAIT_COMPLETED") == 0 ||
+          strcmp(name, "APPLE_AGX_DEFER_MAP_WAIT") == 0) && bytes == 2);
   if (!option) return 0;
   unsigned length = (unsigned)strlen(option);
   if (length >= bytes) return length + 1;
@@ -420,9 +421,14 @@ int main() {
   const char *values[] = {nullptr, "", "0", "1", "11", "true", " 1", "1 "};
   for (const char *value : values) {
     option = value;
-    ADMISSION_UMD_DEVICE d = {1};
-    assert(AdmissionUmdRuntimeDeviceAttach(&d) == 0);
-    assert(d.PagingWaitCompleted == (value && strcmp(value, "1") == 0));
+    for (int borrowed = 0; borrowed < 2; ++borrowed) {
+      ADMISSION_UMD_DEVICE d = {1, 1, borrowed};
+      assert(AdmissionUmdRuntimeDeviceAttach(&d) == 0);
+      const bool one = value && strcmp(value, "1") == 0;
+      assert(d.PagingWaitCompleted == one);
+      /* DEFER-MAP: never outside the D3D12 queue owner */
+      assert(d.PagingDefer == (one && borrowed));
+    }
   }
 }
 '''
