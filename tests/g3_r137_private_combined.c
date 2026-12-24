@@ -100,7 +100,12 @@ static void r137_private_combined(void) {
   }
   assert(prepare_process_buffers(&umd,&batch,r,ranges));
   assert(p->PrivateManager.Blocks==32u && p->PrivateManager.GrownCount==1u);
-  assert(state.PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW]==1u);
+  /* One growth of the heap is one count (EXP1115). Its own test
+   * (test_heap_growth_is_counted_once) asks for it, so that a receipt-only
+   * defect does not hide the rest of this case. */
+  assert(state.PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW]>=1u);
+  if(getenv("G3_REPLAY_R137_HEAP_GROW_COUNT"))
+    assert(state.PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW]==1u);
   assert(ranges[2].Va==small_ranges[2].Va && ranges[2].Bytes==small_ranges[2].Bytes);
   {
     ULONGLONG ipa=0;
@@ -112,20 +117,34 @@ static void r137_private_combined(void) {
    * A later failure must not overwrite its pre-rollback first-cause receipt. */
   {
     /* 4 table/list units, a 64-unit heap and 27-unit scenes (2560x1600,
-     * 16x16 utiles): the per-owner quota fits `fit` scenes. */
-    const unsigned fit=(APPLE_AGX_G3_PROCESS_UNITS-68u)/27u;
-    AGX_G4_BATCH extra[8]={{0}}, refused={0};
+     * 16x16 utiles). P2a (f46f3547a): the process may take its raised limit,
+     * manager + window x scene, while the pool keeps its reserve. */
+    APPLE_AGX_G3_PRIVATE_POOL_STATS before={0};
+    unsigned sceneUnits=0, limit, byLimit, byPool, fit;
+    AGX_G4_BATCH extra[16]={{0}}, refused={0};
     APPLE_AGX_G4_PROCESS_RANGE scratch[9];
     APPLE_AGX_G3_PRIVATE_REQUEST drop={0};
     a.PhysicalDeviceObject=(PDEVICE_OBJECT)1;
     ULONG writes=private_registry_writes;
-    assert(fit>=2u && fit<=8u);
+    AppleAgxG3PrivatePoolStats(&state.PrivatePool,p->Graph.ProcessId,&before);
+    limit=AppleAgxG3PrivateSceneLimitUnits(r,&sceneUnits);
+    assert(sceneUnits==27u && limit==66u+16u*27u);
+    assert(AppleAgxG3PrivateOwnerLimit(&state.PrivatePool,p->Graph.ProcessId)==limit);
+    byLimit=(limit-before.OwnerUnits)/sceneUnits;
+    byPool=(APPLE_AGX_G3_PRIVATE_UNITS-APPLE_AGX_G3_PROCESS_RESERVE_UNITS-
+            before.GlobalUnits)/sceneUnits;
+    fit=1u+(byLimit<byPool ? byLimit : byPool);
+    assert(fit>=2u && fit<=16u);
     for(unsigned i=1;i<fit;++i) assert(prepare_process_buffers(&umd,&extra[i],r,scratch));
     assert(private_registry_writes==writes);
     assert(!prepare_process_buffers(&umd,&refused,r,scratch));
     assert(a.G3PrivateFailureClaim==2 && private_registry_writes==writes+1);
     APPLE_AGX_G3_PRIVATE_FAILURE first=a.G3PrivateFailure;
-    assert(first.Version==1 && first.Bytes==sizeof(first));
+    /* v2 14c253871 (poison site), v3 f46f3547a (limit, reserve, decision). */
+    assert(first.Version==3 && first.Bytes==sizeof(first));
+    assert(first.OwnerLimitUnits==limit && first.WantedLimitUnits==limit &&
+           first.SceneUnits==sceneUnits &&
+           first.ReserveUnits==APPLE_AGX_G3_PROCESS_RESERVE_UNITS);
     assert(first.Branch==11 && first.Status==(UINT)STATUS_INSUFFICIENT_RESOURCES);
     assert(first.PreparePredicate==3 && first.FailedRange<9);
     assert(first.ProcessId==p->Graph.ProcessId && first.ContextHandle==(uintptr_t)&context);

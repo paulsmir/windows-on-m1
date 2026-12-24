@@ -24,18 +24,19 @@ class PrivateEscapeEntryTests(unittest.TestCase):
    checkpoint='  assert(prepare_process_buffers(&umd,&batch,r,ranges));'
    assert private.count(checkpoint)==1
    private=private.replace(checkpoint,checkpoint+r'''
-  /* A retained completion lease must block preparation before reaping a
-   * release-requested scene, even after the wait reaches its bound. */
+  /* This process's running job must block preparation before reaping a
+   * release-requested scene, even after the wait reaches its bound. Since
+   * bc72e1f5f only JobInFlight means busy: a completion lease does not. */
   ADMISSION_G3_PRIVATE_SCENE *held=p->PrivateScenes;
   ULONGLONG held_generation=held->Storage.Generation;
-  held->ReleaseRequested=1u;p->Graph.LeaseToken=1u;
+  held->ReleaseRequested=1u;p->Graph.JobInFlight=1u;
   AGX_G4_BATCH blocked={0};APPLE_AGX_G4_PROCESS_RANGE blocked_ranges[9];
   assert(!prepare_process_buffers(&umd,&blocked,r,blocked_ranges));
   assert(a.G3PrivateFailure.Status==(UINT)STATUS_DEVICE_BUSY);
   assert(a.G3PrivateFailure.Branch==7u);
   assert(p->PrivateScenes==held && held->Storage.Generation==held_generation);
   assert(held->ReleaseRequested==1u && !blocked.Lease.SceneId);
-  p->Graph.LeaseToken=0;held->ReleaseRequested=0;
+  p->Graph.JobInFlight=0;held->ReleaseRequested=0;
   a.G3PrivateFailureClaim=0;
 ''')
    # A second, unused scene must remain mapped while another real owner job

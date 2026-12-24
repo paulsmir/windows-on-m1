@@ -85,7 +85,12 @@ static void r137_reservation_cases(void) {
       q.Width=2560;q.Height=1600;q.UtileWidth=q.UtileHeight=16;q.Layers=q.Samples=1;
       DXGKARG_ESCAPE e={0}; e.hDevice=&device;e.hContext=&context;
       e.hKmdProcessHandle=p;e.pPrivateDriverData=&q;e.PrivateDriverDataSize=sizeof(q);
-      assert(!NT_SUCCESS(AdmissionDdiEscape(&a,&e))); /* HardwareAccess is required. */
+      /* Software entry (0) and HardwareAccess (1) are both valid since
+       * 6d37f17b5; any other flag is refused. */
+      e.Flags.Value=2u;
+      assert(AdmissionDdiEscape(&a,&e)==STATUS_INVALID_PARAMETER);
+      e.Flags.Value=3u;
+      assert(AdmissionDdiEscape(&a,&e)==STATUS_INVALID_PARAMETER && !q.SceneId);
       e.Flags.Value=1u;
       expect_ok("R137 production acquire",AdmissionDdiEscape(&a,&e));
       assert(q.ManagerId && q.ManagerGeneration && q.SceneId && q.SceneGeneration);
@@ -98,9 +103,35 @@ static void r137_reservation_cases(void) {
       expect_ok("R137 second scene",AdmissionDdiEscape(&a,&e));second=q;
       assert(q.ManagerGeneration==saved.ManagerGeneration && q.SceneId!=saved.SceneId);
       for(unsigned i=3;i<9;++i) assert(q.Ranges[i].Va!=saved.Ranges[i].Va);
+      /* P2a (f46f3547a): the process limit is its manager + window x scene
+       * while the pool keeps its reserve; the next scene is refused whole. */
+      APPLE_AGX_G4_NATIVE_RENDER shape={.WidthPx=2560,.HeightPx=1600,.UtileWidthPx=16,
+          .UtileHeightPx=16,.Layers=1,.Samples=1,.SampleSizeBytes=8};
+      APPLE_AGX_G3_PRIVATE_REQUEST more[16];
+      APPLE_AGX_G3_PRIVATE_POOL_STATS stats;
+      unsigned units=0,limit=AppleAgxG3PrivateSceneLimitUnits(&shape,&units),fit,byPool;
+      assert(units && limit>APPLE_AGX_G3_PROCESS_UNITS &&
+             AppleAgxG3PrivateOwnerLimit(&state.PrivatePool,p->Graph.ProcessId)==limit);
+      AppleAgxG3PrivatePoolStats(&state.PrivatePool,p->Graph.ProcessId,&stats);
+      fit=(limit-stats.OwnerUnits)/units;
+      byPool=(APPLE_AGX_G3_PRIVATE_UNITS-APPLE_AGX_G3_PROCESS_RESERVE_UNITS-
+              stats.GlobalUnits)/units;
+      if(fit>byPool) fit=byPool;
+      assert(fit && fit<=16u);
+      for(unsigned i=0;i<fit;++i) {
+        memset(q.Ranges,0,sizeof(q.Ranges));q.SceneId=q.SceneGeneration=0;
+        expect_ok("R137 scene within the limit",AdmissionDdiEscape(&a,&e));more[i]=q;
+      }
       memset(q.Ranges,0,sizeof(q.Ranges));q.SceneId=q.SceneGeneration=0;
       assert(AdmissionDdiEscape(&a,&e)==STATUS_INSUFFICIENT_RESOURCES);
       assert(!q.SceneId && !p->Graph.Uncertain);
+      for(unsigned i=0;i<fit;++i) {
+        memset(&q,0,sizeof(q));q.Magic=APPLE_AGX_G3_PRIVATE_MAGIC;q.Version=1;q.Bytes=sizeof(q);
+        q.Operation=APPLE_AGX_G3_PRIVATE_RELEASE;
+        q.ManagerId=more[i].ManagerId;q.ManagerGeneration=more[i].ManagerGeneration;
+        q.SceneId=more[i].SceneId;q.SceneGeneration=more[i].SceneGeneration;
+        expect_ok("R137 extra release",AdmissionDdiEscape(&a,&e));
+      }
       memset(&q,0,sizeof(q));q.Magic=APPLE_AGX_G3_PRIVATE_MAGIC;q.Version=1;q.Bytes=sizeof(q);
       q.Operation=APPLE_AGX_G3_PRIVATE_RELEASE;
       q.ManagerId=saved.ManagerId;q.ManagerGeneration=saved.ManagerGeneration;
