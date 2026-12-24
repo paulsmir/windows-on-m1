@@ -1428,6 +1428,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoPlaneOffSet(
     InterlockedIncrement(&Context->Mpo.S3BusyNoRuntime); /* S3-B row I */
     return STATUS_DEVICE_BUSY;
   }
+  /* One report waits for the vsync; overwritten, its PresentIds would be
+   * lost.  The caller's set is offered again by the next vertical tick. */
+  if (InterlockedCompareExchange(&runtime->PlaneOffPending, 0, 0) != 0) {
+    InterlockedIncrement(&Context->HiddenSource.HiddenBusy);
+    return STATUS_DEVICE_BUSY;
+  }
   count = Completion->Count > 2u ? 2u : Completion->Count;
   /* A fixed scanout plane cannot be detached from DCP; the last latched
    * surface keeps scanning and the request completes at the next vsync. */
@@ -2638,6 +2644,10 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
     if (mpo_count == 0u)
       mpo_count = 1u;
     mpo_flip = TRUE;
+    AdmissionMpoTimingRecord(Context, ADMISSION_MPO_TIMING_REPORT_UNSCANNED,
+                             mpo_count == 2u ? 3u
+                                             : 1u << mpo_info[0].LayerIndex,
+                             mpo_info[0].PresentId);
   }
   if (notify_vsync && runtime->Timeline.Running &&
       InterlockedCompareExchange(&runtime->Stopping, 0, 0) == 0) {

@@ -200,6 +200,26 @@ int main(int argc, char **argv) {
   visibility(1); refresh(); assert(shows(NEW)); settled();
   puts("EXP3273 order: black, flip reported, new frame shown PASS");
 
+  /* Windows switches the vsync off while the display is off, for 400 s, and
+   * on again around the wake's flip: reported at the first vsync. */
+  { int on_first; for (on_first = 0; on_first < 2; ++on_first) {
+    boot(layers); assert(!flip(OLD, 0, 10)); refresh(); visibility(0);
+    assert(!AdmissionScanoutControlInterrupt(&c, 0)); fakeNow += 4000000000ULL;
+    if (on_first) assert(!AdmissionScanoutControlInterrupt(&c, 1));
+    assert(!flip(NEW, 1, 78) && last_present_id == 10);
+    if (!on_first) assert(!AdmissionScanoutControlInterrupt(&c, 1));
+    refresh(); assert(last_present_id == 78 && black());
+    assert(timing_kind == ADMISSION_MPO_TIMING_REPORT_UNSCANNED && timing_mask == 1 && timing_id == 78);
+    visibility(1); refresh(); assert(shows(NEW)); settled(); } }
+  puts("vsync off over the sleep PASS");
+
+  /* A plane-off report does not overwrite a waiting one. */
+  boot(layers); assert(!flip(OLD, 0, 10)); refresh(); visibility(0); assert(!flip(NEW, 1, 79));
+  { ADMISSION_MPO_COMPLETION off = {1, {0, 0}, {80, 0}};
+    assert(AdmissionScanoutMpoPlaneOffSet(&c, &off) == STATUS_DEVICE_BUSY); refresh(); assert(last_present_id == 79);
+    assert(!AdmissionScanoutMpoPlaneOffSet(&c, &off)); refresh(); assert(last_present_id == 80); settled(); }
+  puts("plane off behind a hidden flip PASS");
+
   /* Many flips while hidden: each PresentId once, in order; the last shows. */
   boot(layers); assert(!flip(OLD, 0, 10)); refresh(); visibility(0);
   assert(!flip(NEW, 1, 20) && flip(THIRD, 2, 21) == STATUS_DEVICE_BUSY); refresh(); assert(last_present_id == 20);

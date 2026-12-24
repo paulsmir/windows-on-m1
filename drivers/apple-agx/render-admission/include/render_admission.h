@@ -362,6 +362,8 @@ typedef struct _ADMISSION_MPO_RECEIPT {
 #define ADMISSION_MPO_TIMING_COMMIT_TICK 6u
 #define ADMISSION_MPO_TIMING_LATCH 7u
 #define ADMISSION_MPO_TIMING_COMMIT_DEADLINE 8u
+/* Reported at a vsync without a latch: hidden source or plane off (EXP3273). */
+#define ADMISSION_MPO_TIMING_REPORT_UNSCANNED 9u
 typedef struct _ADMISSION_MPO_TIMING_ENTRY {
   ULONGLONG Qpc;
   ULONG Id;          /* low 32 bits of the first PresentId */

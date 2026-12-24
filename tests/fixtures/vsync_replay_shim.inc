@@ -106,7 +106,9 @@ static unsigned commit_latch_calls, commit_tick_calls, timing_latches;
 static VOID AdmissionMpoQueueCommit(ADMISSION_CONTEXT *Context, BOOLEAN Latch) { (void)Context; if (Latch) ++commit_latch_calls; else ++commit_tick_calls; }
 static unsigned notify_notes;
 static VOID AdmissionMpoNoteNotify(ADMISSION_CONTEXT *Context) { (void)Context; ++notify_notes; }
-static VOID AdmissionMpoTimingRecord(ADMISSION_CONTEXT *Context, ULONG Kind, ULONG Mask, ULONGLONG Id) { (void)Context; (void)Mask; (void)Id; if (Kind == ADMISSION_MPO_TIMING_LATCH) ++timing_latches; }
+static ULONG timing_kind, timing_mask; static ULONGLONG timing_id;
+#define ADMISSION_MPO_TIMING_REPORT_UNSCANNED 9u
+static VOID AdmissionMpoTimingRecord(ADMISSION_CONTEXT *Context, ULONG Kind, ULONG Mask, ULONGLONG Id) { (void)Context; timing_kind = Kind; timing_mask = Mask; timing_id = Id; if (Kind == ADMISSION_MPO_TIMING_LATCH) ++timing_latches; }
 static VOID AdmissionMpoCommitDpcStop(ADMISSION_CONTEXT *Context) { (void)Context; }
 static unsigned vsync_notes, latch_notes; /* HOLD-3 */
 static VOID AdmissionMpoNoteLatch(ADMISSION_CONTEXT *Context) { (void)Context; ++vsync_notes; ++latch_notes; }

@@ -21,6 +21,7 @@ REAL = (
     "_Use_decl_annotations_ VOID AdmissionScanoutTagMpoFlipSet(",
     "_Use_decl_annotations_ VOID AdmissionScanoutClearMpoFlip(",
     "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(",
+    "_Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoPlaneOffSet(",
     "static NTSTATUS AdmissionScanoutMpoQueueHeld(",
     "_Use_decl_annotations_ NTSTATUS AdmissionScanoutMpoCommit(",
     "static NTSTATUS AdmissionScanoutDeferPresent(",
