@@ -452,7 +452,12 @@ class ComputeOwnQueue(unittest.TestCase):
         # default on since EXP2191: only an explicit REG_DWORD 0 disables it
         read = src.index('ComputeOwnQueue =\n      !AdmissionPlatformSwitchDisabled(Context, L"Wom1ComputeOwnQueue")')
         init = src.index('AppleAgxRenderSharedMemoryInitializeComputeQueue(')
-        self.assertEqual(src.count('AppleAgxRenderSharedMemoryInitializeComputeQueue('), 1)
+        # fa4d7cf17: the warm restart rebuilds the queue, after its own bind.
+        calls = [m.start() for m in re.finditer(r'AppleAgxRenderSharedMemoryInitializeComputeQueue\(', src)]
+        self.assertEqual(len(calls), 2)
+        restart = src.index('static BOOLEAN AdmissionFwRestartRebuildGraph(')
+        self.assertTrue(restart < calls[1] < src.index('\n}\n', restart))
+        self.assertLess(restart, src.rindex('AppleAgxRenderSharedMemoryBindRelocationObjects(', 0, calls[1]))
         bind = src.rindex('AppleAgxRenderSharedMemoryBindRelocationObjects(', 0, init)
         self.assertLess(read, bind)  # the startup bind + compute queue init
         self.assertRegex(src, r'TwoNotifiers =[^;]*!runtime->Initdata\.RenderSharedMemory\.ComputeOwnQueue')
