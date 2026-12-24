@@ -3021,7 +3021,7 @@ BOOLEAN AdmissionGpuvaG3CompleteJobTimestamp(ADMISSION_CONTEXT *,
     ULONGLONG TimestampEndNs);
 /* Receipt-only: writes Wom1BrokerRunReceipt; skips a busy G3 lock. */
 VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *, HANDLE Key);
-/* Applies Wom1PagingIndexGrow and Wom1PagingLeafBuffer and writes their
+/* Applies Wom1PagingIndexGrow, Wom1PagingLeafBuffer and Wom1PrivateSceneFit and writes their
  * receipts; all wait for the next export when the G3 lock is busy. */
 VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *, HANDLE Key);
 /* L1 receipt-only: enables the G3 lock profile on its first call and writes
