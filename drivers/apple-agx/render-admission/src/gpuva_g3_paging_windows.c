@@ -939,7 +939,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   /* With the kept table: a first resident record, installed on success. */
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *resident = NULL;
   const UINT table_bytes = (UINT)(8192u * sizeof(*candidate));
-  ULONGLONG started, spent = 0ULL, touched = 0ULL;
+  ULONGLONG started, spent = 0ULL, touched = 0ULL, phase;
   UINT kept, group_bytes;
   BOOLEAN runs = process->State->Client.RunPages != 0u;
   UINT scale = update->Flags.Use64KBPages ? 16u : 1u;
@@ -1076,11 +1076,15 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     status = STATUS_INTEGER_OVERFLOW;
     goto Done;
   }
+  phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
   status = AdmissionG3PoolPlace(adapter, process, update, candidate, first,
                                 count);
   if (!NT_SUCCESS(status)) goto Done;
   AdmissionG3NoteLocalPlacement(adapter, process, update, candidate, first,
                                 count);
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_PLACE] += started - phase;
+  phase = started;
   status = STATUS_INVALID_PARAMETER;
   if (process->CpuOnlyMappings) {
     /* Only the CPU paging executor reads paging-process VAs (it resolves
@@ -1105,6 +1109,9 @@ static NTSTATUS AdmissionG3UpdateLeaf(
     }
     ++acquired;
   }
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_FRAMES] += started - phase;
+  phase = started;
   for (i = 0u; i < groups; ++i) {
     const APPLE_AGX_GPUVA_G3_NODE *leaf =
         AppleAgxGpuvaG3GraphLeaf(&process->Graph, table_ipa, first_group + i);
@@ -1237,6 +1244,9 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         process->State->UnpublishedGroups[segment] != MAXULONGLONG)
       ++process->State->UnpublishedGroups[segment];
   }
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_PUBLISH] += started - phase;
+  phase = started;
   /* Publication and TLB acknowledgement precede release of the old lifetime. */
   AdmissionG3NativeInvalidatePtes(process, shadow->ResidentPtes,
       first_group * 4u, groups * 4u);
@@ -1276,6 +1286,8 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   status = STATUS_SUCCESS;
   AdmissionG3CountLeaf64K(process->State, update);
   AdmissionG3RecordOmitted(process, update, &omitted);
+  work->Phase[APPLE_AGX_GPUVA_G3_PHASE_RECORD] +=
+      (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
 Done:
   for (i = 0u; i < acquired; ++i)
     if (candidate[first + i].Flags &&
@@ -2056,6 +2068,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
   UINT wait_ms;
   const UINT job_wait_limit_ms = 3000u; /* > TdrDelay (2 s) */
   LARGE_INTEGER delay;
+  ULONGLONG locked_at, phase, now;
   NTSTATUS status;
   if (adapter == NULL || args == NULL ||
       KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
@@ -2338,6 +2351,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
       (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - wait_start,
       timed_out, &at);
   }
+  locked_at = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
   RtlCopyMemory(unpublished_before, state->UnpublishedGroups,
                 sizeof(unpublished_before));
   RtlCopyMemory(leaf64k_before, state->Leaf64KPtes, sizeof(leaf64k_before));
@@ -2383,6 +2397,7 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
           STATUS_INVALID_ADDRESS);
       goto PagingDone;
     }
+    phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     /* GraphRegisterTable is idempotent for an existing page.  Clear only a
      * newly admitted page, before the broker sees its physical contents.  A
      * page VidMm reuses at another level (EXP846) is new at that level. */
@@ -2411,6 +2426,8 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
           AdmissionG3PagingFailureTableGraph, MAXULONG, NULL, 0ULL,
           STATUS_INVALID_ADDRESS);
     } else {
+      state->LeafWork.Phase[APPLE_AGX_GPUVA_G3_PHASE_TABLE] +=
+          (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - phase;
       if (update->PageTableLevel == 0u) {
         status = AdmissionG3UpdateLeaf(process, table_ipa, update, adapter,
                                        &failure);
@@ -2420,12 +2437,15 @@ NTSTATUS AdmissionGpuvaG3BuildPagingBuffer(ADMISSION_CONTEXT *adapter,
                                          &failure);
       }
     }
+    phase = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
     if (NT_SUCCESS(status) &&
         !NT_SUCCESS(AdmissionGpuvaG3MirrorTable(
             process, original_table_ipa, table_words)))
       status = AdmissionG3RejectPaging(&failure,
           AdmissionG3PagingFailureTableMirror, MAXULONG, NULL, 0ULL,
           STATUS_DEVICE_HARDWARE_ERROR);
+    now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+    state->LeafWork.Phase[APPLE_AGX_GPUVA_G3_PHASE_MIRROR] += now - phase;
     /* UpdatePageTable names both the owning process and the target table.
      * WDDM level2 is our native root (level0). Select its acknowledged shadow
      * here: CPU staging can precede the context's SetRootPageTable callback.
@@ -2471,6 +2491,9 @@ PagingDone:
   /* Staged under the state lock: the receipt copies the slots itself. */
   if (state->SystemShapesGeneration != shapes_before)
     AdmissionRecordGpuvaG3SystemShapes(adapter, state->SystemShapes);
+  now = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  state->LeafWork.Phase[APPLE_AGX_GPUVA_G3_PHASE_ALL] += now - locked_at;
+  ++state->LeafWork.PhaseUpdates;
   ExReleaseFastMutex(&state->Lock);
   if (unpublished_changed)
     AdmissionRecordGpuvaG3UnpublishedGroups(adapter, unpublished_after);

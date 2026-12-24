@@ -4915,13 +4915,19 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * mapped nor unmapped for them; 6 acquires with the switch on that no cached
  * scene fitted. With and without the switch, acquires that waited: 7 for a
  * running job (no usable scene), 8 their us, 9 for an idle moment to grow the
- * tiler heap, 10 their us. 3 to 10 since the driver started. */
+ * tiler heap, 10 their us. 3 to 10 since the driver started.
+ *
+ * Wom1PagingPhaseReceipt, QWORDs: 0 version, 1 bytes, 2 UpdatePageTable calls
+ * that got past their waits, then their us since the driver started in
+ * APPLE_AGX_GPUVA_G3_PHASE_* order: 3 new tables, 4 pool placement, 5 frame
+ * references, 6 leaves published, 7 records, 8 copy back to VidMm's page, 9
+ * all from the lock to its release (the rest of a call is its waits). */
 VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   ADMISSION_G3_STATE *state;
   APPLE_AGX_GPUVA_G3_REGISTRY *registry;
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
-  ULONGLONG words[15], leaf[12], fit[11];
+  ULONGLONG words[15], leaf[12], fit[11], phases[10];
   BOOLEAN grow, buffer, sceneFit;
   UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
@@ -4962,6 +4968,11 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
     leaf[8u + 3u * i] = state->LeafWork.Ticks[i] * 1000000ULL /
         (ULONGLONG)frequency.QuadPart;
   }
+  phases[0] = 1u; phases[1] = sizeof(phases);
+  phases[2] = state->LeafWork.PhaseUpdates;
+  for (i = 0u; i < 7u; ++i)
+    phases[3u + i] = state->LeafWork.Phase[i] * 1000000ULL /
+        (ULONGLONG)frequency.QuadPart;
   state->SceneFit.On = sceneFit ? 1u : 0u;
   fit[0] = 1u; fit[1] = sizeof(fit);
   fit[2] = state->SceneFit.On;
@@ -4986,6 +4997,8 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, leaf, sizeof(leaf));
   RtlInitUnicodeString(&name, L"Wom1PrivateSceneFitReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, fit, sizeof(fit));
+  RtlInitUnicodeString(&name, L"Wom1PagingPhaseReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, phases, sizeof(phases));
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
