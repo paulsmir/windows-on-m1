@@ -110727,3 +110727,58 @@ EXP3259 HARDWARE NOTE 2026-12-24T05:02:13Z: the architect's offline analysis of 
 - It is already in EXP3257 p0b with triangle merging, early break and refill off (21886.0 ms) and not in 3104. Likely cause, NOT proven: the stock-ahead burst of 3105 (longest wall time 246.5 ms in PSLAB_GATE).
 - Compile work per compute kernel, minimum over the runs: 3104 2426 ms, 3109 2501 ms (+3 %). This corrects the reading in the note before, that the +23 % are compile work.
 - RULE for later KEEP boots, written before the next one: handoff/architect/LAUNCH-RULE-2026-12-24.md, sha256 a6860dd48aa4a0b754dc40b152fcfab2410c9970c77234cb7a6859e43751f271. Span limit 10572.0 ms stays; compile work per kernel, minimum over p1 and p2, limit 2838 ms (1.17 x 2426); the old sum is printed only. The bench has not recomputed these numbers yet.
+
+EXP3260 HARDWARE BEFORE 2026-12-24T05:07:42Z:
+KIT-TRI2-c74e2a492 BEFORE: planet loop passes (P), 16-bit shared flags (N) and lean barriers around driver copies (C) off / on inside ONE boot of 30.0.3110.0, never kept (architect order 2026-12-24).
+Candidate 30.0.3110.0 = AGX-S110-c74e2a492-signed (source c74e2a4923c885a8bb6bb2680672b62fee8ccf87), SHA256SUMS sha256 63a7c1418b011d39172ab66360193306a22963a8ca90dc26c6034249a94aa21e, build receipt 815be84c.
+Base = STANDING 30.0.3104.0 on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change. Diff to the 3109 source: 16 files changed, 4139 insertions(+), 36 deletions(-).
+THREE VARIABLES in a balanced order, process words only, each 1 = on, unset = off (the default of the package):
+P = APPLE_AGX_PARTIAL_UNROLL + APPLE_AGX_NEG_PRODUCT + APPLE_AGX_LOOP_ORDER; N = APPLE_AGX_SHARED_NARROW; C = APPLE_AGX_D3D12_LEAN_CDM_COPY + APPLE_AGX_D3D12_LEAN_CDM_SPLIT.
+FIXED for the whole boot: triangle merging, early break and stock refill at their defaults in 3110 (on); every driver value absent, checked before each run.
+
+HYPOTHESIS P: several counted steps per loop trip, a sign moved into a factor and loads placed before waits make the planet's pixel shader faster, so render job R5 and the frame get shorter (architect: up to 0.12 ms per frame).
+HYPOTHESIS N: flags of 16 bits instead of 32 in shared memory make the traversal kernel 7aa43c6c shorter (architect: about 0.03 ms).
+HYPOTHESIS C: a lean barrier word around the driver's own buffer copies and Apple's second word between buffer-only launches save waiting between launches (architect: 0.02 to 0.05 ms).
+WHY THIS HYPOTHESIS:
+1. N: EXP3258 measured the same change as a replaced kernel in one process: EBF8 - EB -0.0280 +- 0.0017 ms, and 16 bits gave nearly the same as 8 bits (F16 - DEM -0.0259 +- 0.0015, F8 - DEM -0.0288 +- 0.0017).
+2. C: the receipt of EXP3257 shows 49 full barriers beside 153 lean ones in almost every submit.
+3. P: the planet's shader has 5684 instructions, and its loop passes give 5843 at the same 231 half registers and 448 threads (architect, offline). More instructions in total, fewer waits per step: whether it is faster is the question of this run.
+ATOMIC CONTRACT: P: the three words are one lever by the architect's order (the passes work on the same loop). C: COPY and SPLIT choose the word of the same barrier and share one receipt. P, N and C are independent and are separated by the balanced order.
+WINDOWS CONTRACT: unchanged. No word may change any output; Direct3D barrier semantics stay with the driver.
+AGX/ASAHI CONTRACT: every barrier towards a driver launch that is not a plain buffer copy, and the last one of a stream, stays full. Kernels keep their register and thread limits.
+TRANSLATION: compiler passes for P and N, the choice of the compute barrier word for C (agx_win32_cdm_barrier.h).
+WHAT IS STILL UNKNOWN: the gain of each lever in the whole frame, and whether lean barriers around copies are complete on this GPU in every order of launches.
+
+STEPS: gates, staging and launch as KIT-TR3108. Suite arm64 with NO word set, then arm64, x64 and x86 with all six on, each 126 / 0; the barrier receipt in the log must read mode 0x1 without and 0x301 with the words, else the kit stops.
+SRV steps, D3D11, D3D9 and ModelViewer with all six words on. A reset, event 4101 or bugcheck stops the kit.
+Settle. Then p0 (all off, warm-up) and r0 (all on): whole benchmarks with the UMD log and pictures at 20, 60, 110, 140, 150 and 158 s of the scene (140 to 158: the limb of the planet).
+Then p1 to p8, whole benchmarks without log, trace or pictures: P/N/C = 000 111 101 010 110 001 011 100. A new GravityMark process each time.
+Then t0 and t1 (P off / on, N and C off) with ETW, reported only. They are dropped first: boot age from 7200 s, C: below 9216 MB, memory below 3900 MB, or any fault of the trace tools. The result line is written before them.
+APPLIED, r0 against p0:
+P: pixel shader 428487dae22a5191 has more instructions than 5684 / 5685 (about 5843 expected) with no more than the same half registers and equal threads.
+N: r0 has rows measure-d3d12-narrow with a count above 0 for exactly 7aa43c6c, fc968f7a and 4b58caf5, p0 has none; the compile row of 7aa43c6c is equal in both (same instructions, registers and bytes).
+C: barrier receipt mode 0x301 in all submits, the narrow count above 0 and fewer full barriers than in p0; p0 reads mode 0x1.
+COMPILE ROWS: between p0 and r0 only 428487dae22a5191 (pixel), 2308298b and e0c72704 (compute) may differ, all by P. Any other changed row stops the kit after r0 with a report.
+A lever that is not applied is reported NOT_APPLIED and not judged; the others are. If none is applied, the kit ends cleanly after r0.
+LIMIT: p1 to p8 have no log, so there the kit checks that the script carries each of the six words exactly once with the value of that run. That proves the words were set, not that the compiler acted in that run.
+BEFORE EACH RUN: idle programs are trimmed once (ab-trim.ps1, own log line T2_TRIM; it closes nothing and changes no setting). The five driver values must read absent. A run that is not VALID is repeated once.
+PICTURES: the kit checks only that each one exists and is not black or uniform. The architect compares all off with all on, and the limb of the planet.
+START GATE: 3900 MB, up to 120 s, then from 3700 MB marked GM_LOWMEM, below that no start. SETTLE: 2 minutes since the launch and 4 quiet minutes, cap 13; at the cap the runs start anyway, marked SETTLE_FLAGGED (all runs are in the same boot).
+READING, registered: effect of a lever = mean of its four on runs minus mean of its four off runs, on the mean frame time 10 to 160 s; the FULL score per lever is printed beside it.
+Standard error: from the residuals of a fit of the eight values with the mean, the three effects and a linear run-order term (3 degrees of freedom). A linear drift does not enter any effect.
+GAIN = effect below zero by more than 3 standard errors. LOSS = above zero by more than 3. Else NOT_RESOLVED. With 3 degrees of freedom a lever without any effect still passes one of the two limits in about 6 of 100 cases.
+In EXP3257 the standard error was 0.019 ms, so N and C may stay NOT_RESOLVED; that is no proof against them. N has its price from EXP3258.
+READ, no gate: R1, R3 and R5 3D time of t1 against t0 at equal scene time, 5 to 165 s, 110 to 139 s and 139 to 160 s. One pair has no error estimate, so it is a number, not a verdict.
+The run with all on (p2) is printed beside 9683.5 (standing 3104: EXP3252, 3104 on the same pair: 9693 / 9674), without a gate. The trim makes this boot's absolute scores not comparable with a KEEP boot.
+RISK: a barrier that is too weak shows as wrong pictures, a suite failure or a GPU fault. KIT HOLD and EARLY END (file KIT_END) as in KIT-TR3108.
+FAILURE CRITERIA: any KIT_STOP, GPU reset, event 4101, BUGCHECK, a crash dump, a run invalid twice, a compile row changed that is not on the list of P.
+END: STANDING 3104 restaged whatever the result (binds at the next boot).
+RECOVERY: guest unreachable -> recover-tr.sh <this experiment number> <before-body file> (in this kit) from the proxy: standing pair, then 3110 removed and STANDING 3104 staged. No other boot is judged before that.
+SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-tri2.
+Run: CAND_DIR=<experiments>/AGX-S110-c74e2a492-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3260):
+- Kit KIT-TRI2-c74e2a492 SHA256SUMS fe26e24f8d2d87b704edea11debb0da318ae7f774d490e7870450f58fa71bc6a (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S110-c74e2a492-signed/package, SHA256SUMS 63a7c1418b011d39172ab66360193306a22963a8ca90dc26c6034249a94aa21e. Run: CAND_DIR=<experiments>/AGX-S110-c74e2a492-signed/package promo-boot.sh 3260 3259 EXP3259-std (chain3260, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3259-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3260.sh sha256 863be89d96dc3b52 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD acd3a74dc.
