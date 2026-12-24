@@ -3,7 +3,7 @@
 Goal: closing the lid turns the panel and the keyboard light off and puts the machine into the deepest state that is
 safe today. Opening it brings back picture, keyboard, trackpad and network.
 
-Standing images this is written for: GPU 30.0.3113.0, m1n1 750619fa (c8caa0c4), Mu 170a91b4, Wi-Fi 0.1.72.0,
+Standing images this is written for: GPU 30.0.3119.0 (base of all driver tests; 3113 is only the emergency fallback), m1n1 750619fa (c8caa0c4), Mu 170a91b4, Wi-Fi 0.1.72.0,
 AppleSmc 0.1.0.23.
 
 ## 1. Where we stood
@@ -175,8 +175,8 @@ programs there, so the script could not move the mouse and the guest stayed asle
 The script then runs on and logs each display state plus the driver's receipt. The user's lock screen may appear.
 `tools/lid_sleep/display_power_gate.py LOG --step ...` gives the verdict.
 - Nobody at the machine: do not start U2. The way out over SSH is `shutdown /r /t 0`, which leaves "on" untested.
-- Hands-free wake: none is proven. Microsoft's wake list names Remote Desktop over Ethernet and connecting the charger
-  as sources that light the display; wake timers do not.
+- Hands-free wake: none is known. Tried in EXP3273 without effect: a display request from SSH, and a bare connection to
+  the Remote Desktop port. Connecting the charger should light the display (Microsoft's wake list) but needs a hand too.
 
 Set the value, then restart Windows (it is read when the scan-out starts):
 ```
