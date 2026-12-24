@@ -5,7 +5,11 @@
 #define ADMISSION_OBJECT_DEVICE_MAGIC 0x444f4152u  /* "RAOD" */
 #define ADMISSION_OBJECT_CONTEXT_MAGIC 0x434f4152u /* "RAOC" */
 
-#define ADMISSION_OBJECT_MAX_DEVICES 64u
+/* No quota on live devices: every process that draws holds one or more, the
+ * desktop decides how many, and nonpaged pool bounds them. A quota of 64
+ * refused Portal 2 and Counter-Strike on 2026-12-24 (OBS-GAMES). The count
+ * only stops at the end of its range. */
+#define ADMISSION_OBJECT_DEVICE_COUNT_END 0xffffffffu
 #define ADMISSION_OBJECT_MAX_CONTEXTS_PER_DEVICE 64u
 
 #define ADMISSION_DEVICE_SYSTEM (1u << 0)
@@ -26,11 +30,27 @@
   (ADMISSION_CONTEXT_SYSTEM | ADMISSION_CONTEXT_GDI)
 #endif
 
+/* Wom1DeviceGate: what DxgkDdiCreateDevice answered and why. */
+#define ADMISSION_DEVICE_GATE_ADMITTED 0u
+#define ADMISSION_DEVICE_GATE_ARGUMENTS 1u
+#define ADMISSION_DEVICE_GATE_NOT_STARTED 2u
+#define ADMISSION_DEVICE_GATE_FLAGS 3u
+#define ADMISSION_DEVICE_GATE_RUNTIME_HANDLE 4u
+#define ADMISSION_DEVICE_GATE_POOL 5u
+#define ADMISSION_DEVICE_GATE_OBJECTS 6u
+#define ADMISSION_DEVICE_GATE_PROCESS 7u
+
 typedef struct _ADMISSION_OBJECT_ADAPTER {
   unsigned int Magic;
   unsigned int Started;
-  unsigned int DeviceCount;
+  /* Create/DestroyDevice are Level Zero DDIs: threads of different processes
+   * change these at the same time, so only objects.c changes them, atomically.
+   * DeviceCount == DevicesCreated - DevicesDestroyed (mod 2^32). */
+  volatile unsigned int DeviceCount;
   unsigned int PagingNode;
+  volatile unsigned int DevicePeak;
+  volatile unsigned int DevicesCreated;
+  volatile unsigned int DevicesDestroyed;
 } ADMISSION_OBJECT_ADAPTER;
 
 typedef struct _ADMISSION_OBJECT_DEVICE {

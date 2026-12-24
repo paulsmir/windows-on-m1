@@ -937,8 +937,22 @@ typedef struct _ADMISSION_START_POLICY_RUNTIME {
   PIO_WORKITEM WorkItem;
 } ADMISSION_START_POLICY_RUNTIME;
 
+/* Wom1DeviceGate v1, 64 bytes, REG_BINARY. Live devices and the last refusal
+ * of DxgkDdiCreateDevice; the refusal fields stay after later successes.
+ * Receipt only: two refusals at once may mix their Refused* words. */
+typedef struct _ADMISSION_DEVICE_GATE_RECEIPT {
+  ULONG Version, Bytes;
+  ULONG Live, Peak, Created, Destroyed;
+  volatile LONG Refused;
+  ULONG RefusedReason; /* ADMISSION_DEVICE_GATE_* */
+  ULONG RefusedStatus, RefusedFlags, RefusedProcessId, RefusedLive;
+  ULONGLONG RefusedQpc, Qpc;
+} ADMISSION_DEVICE_GATE_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_DEVICE_GATE_RECEIPT) == 64);
+
 typedef struct _ADMISSION_CONTEXT {
   ADMISSION_OBJECT_ADAPTER ObjectAdapter;
+  ADMISSION_DEVICE_GATE_RECEIPT DeviceGate;
   ADMISSION_MEMORY_CONTRACT Memory;
   PVOID MemoryRuntime;
   /* M2-f2: segment-3 pool (Windows memory the KMD allocated at start). */
@@ -1796,6 +1810,9 @@ void AdmissionRecordGpuvaG3CreateInput(
 void AdmissionRecordGpuvaG3DeviceInput(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_opt_ const DXGKARG_CREATEDEVICE *Args, KIRQL CurrentIrql);
+void AdmissionRecordDeviceGate(
+    _Inout_opt_ struct _ADMISSION_CONTEXT *Context,
+    _In_opt_ const DXGKARG_CREATEDEVICE *Args, ULONG Reason, NTSTATUS Status);
 void AdmissionRecordGpuvaG3ContextInput(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_opt_ const DXGKARG_CREATECONTEXT *Args, KIRQL CurrentIrql);
