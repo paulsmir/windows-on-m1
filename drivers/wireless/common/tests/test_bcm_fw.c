@@ -541,8 +541,41 @@ static void test_acpi_dsd_mac(void)
     memset(mac, 0, 6);
 }
 
+/* The calibration from the platform: \_SB.PCI1.RP00.WLAN.WCAL returns one Buffer.  Same V1
+ * output layout; synthetic bytes. */
+static void test_acpi_buffer(void)
+{
+    static uint8_t o[8300], src[8200];
+    const uint8_t *d = o;
+    size_t n, dn = 7, cut, i;
+    static const uint16_t sizes[] = {1, 4, 2112, 8192};
+    for (i = 0; i < sizeof src; i++)
+        src[i] = (uint8_t)(i * 37u + 11u);
+    for (i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        n = 12u + arg_put(o + 12, 2, src, sizes[i]);
+        o[0] = 'A'; o[1] = 'e'; o[2] = 'o'; o[3] = 'B';
+        o[4] = (uint8_t)n; o[5] = (uint8_t)(n >> 8); o[6] = 0; o[7] = 0;
+        o[8] = 1; o[9] = 0; o[10] = 0; o[11] = 0;
+        CHECK(bcm_acpi_buffer(o, n, 8192, &d, &dn) == 0 && dn == sizes[i] && memcmp(d, src, dn) == 0);
+        CHECK(bcm_acpi_buffer(o, n, sizes[i] - 1u, &d, &dn) != 0 && d == NULL && dn == 0);   /* over the caller's bound */
+        for (cut = 0; cut < n; cut += (cut < 32u ? 1u : 97u))
+            CHECK(bcm_acpi_buffer(o, cut, 8192, &d, &dn) != 0 && d == NULL && dn == 0);
+        o[12] = 0;                                                     /* an integer, not a buffer */
+        CHECK(bcm_acpi_buffer(o, n, 8192, &d, &dn) != 0);
+        o[12] = 2; o[8] = 2;                                           /* two arguments */
+        CHECK(bcm_acpi_buffer(o, n, 8192, &d, &dn) != 0);
+        o[8] = 1; o[0] = 'B';
+        CHECK(bcm_acpi_buffer(o, n, 8192, &d, &dn) != 0);
+    }
+    n = 12u + arg_put(o + 12, 2, NULL, 0);                             /* an empty buffer is "absent" */
+    o[0] = 'A'; o[4] = (uint8_t)n; o[5] = 0;
+    CHECK(bcm_acpi_buffer(o, n, 8192, &d, &dn) != 0);
+    CHECK(bcm_acpi_buffer(NULL, 64, 8192, &d, &dn) != 0);
+}
+
 int main(void)
 {
+    test_acpi_buffer();
     test_acpi_dsd_mac();
     test_chipid();
     test_chip_table();

@@ -1317,9 +1317,11 @@ class W5Connect(unittest.TestCase):
         # value only as the bench override, else the download refuses; the bytes appear in no
         # receipt, log or print; an old Mu without Device (WLAN) fails the evaluation cleanly
         fn = body(BUS, "static int BcmAcpiDsdMac(_In_ WDFDEVICE Device, _Out_writes_bytes_(6) UCHAR *Mac, _Out_ NTSTATUS *St)\n{")
-        self.assertIn("IOCTL_ACPI_EVAL_METHOD", fn)
-        self.assertIn("ACPI_EVAL_INPUT_BUFFER_SIGNATURE", fn)
-        self.assertIn("WDF_REQUEST_SEND_OPTION_TIMEOUT", fn)
+        self.assertIn('BcmAcpiEval(Device, "_DSD", out, BCM_ACPI_OUT_LEN, &got)', fn)
+        ev = BUS[BUS.index("static NTSTATUS BcmAcpiEval("):BUS.index("static int BcmAcpiDsdMac(")]
+        self.assertIn("IOCTL_ACPI_EVAL_METHOD", ev)
+        self.assertIn("ACPI_EVAL_INPUT_BUFFER_SIGNATURE", ev)
+        self.assertIn("WDF_REQUEST_SEND_OPTION_TIMEOUT", ev)
         self.assertIn(": BCM_ACPI_MAC_EVAL_FAILED;", fn)              # any IOCTL failure = absent
         self.assertIn("RtlSecureZeroMemory(out, BCM_ACPI_OUT_LEN);", fn)
         dl = BUS[BUS.rindex("static DOWNLOAD_STATUS BcmDownload("):]            # the definition

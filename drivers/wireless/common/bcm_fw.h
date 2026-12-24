@@ -157,5 +157,9 @@ enum { BCM_ACPI_MAC_OK = 0, BCM_ACPI_MAC_MALFORMED = -1, BCM_ACPI_MAC_NO_UUID = 
 int bcm_mac_valid(const uint8_t mac[6]);
 int bcm_acpi_dsd_mac(const uint8_t *out, size_t len, uint8_t mac[6]);
 uint32_t bcm_mac_source(int acpi_rc, int param_valid);
+/* The reply of a method that returns one Buffer (the platform calibration, WLAN.WCAL): 0 and
+ * data / data_len inside out, or non-zero (data NULL, 0).  An empty or longer than max buffer,
+ * another type or count and any overrunning length are refused. */
+int bcm_acpi_buffer(const uint8_t *out, size_t len, size_t max, const uint8_t **data, size_t *data_len);
 
 #endif

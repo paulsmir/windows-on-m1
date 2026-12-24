@@ -827,6 +827,28 @@ int bcm_acpi_dsd_mac(const uint8_t *out, size_t len, uint8_t mac[6])
     return found_uuid ? BCM_ACPI_MAC_NO_PROPERTY : rc;
 }
 
+int bcm_acpi_buffer(const uint8_t *out, size_t len, size_t max, const uint8_t **data, size_t *data_len)
+{
+    const uint8_t *p;
+    uint32_t length;
+    bcm_acpi_arg a;
+    if (!data || !data_len)
+        return -1;
+    *data = NULL;
+    *data_len = 0;
+    if (!out || len < 12u || out[0] != 'A' || out[1] != 'e' || out[2] != 'o' || out[3] != 'B')
+        return -1;
+    length = (uint32_t)out[4] | (uint32_t)out[5] << 8 | (uint32_t)out[6] << 16 | (uint32_t)out[7] << 24;
+    if (length < 12u || length > len || out[8] != 1u || out[9] || out[10] || out[11])
+        return -1;
+    p = out + 12;
+    if (acpi_arg_next(&p, out + length, &a) != 0 || a.type != 2u || a.dlen == 0u || a.dlen > max)
+        return -1;
+    *data = a.data;
+    *data_len = a.dlen;
+    return 0;
+}
+
 uint32_t bcm_mac_source(int acpi_rc, int param_valid)
 {
     if (acpi_rc == BCM_ACPI_MAC_OK)

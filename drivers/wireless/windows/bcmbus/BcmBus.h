@@ -77,7 +77,7 @@ typedef struct PROBE_BSS_ENTRY {
  *         read-only answers for R6: GET country, GET event_msgs.
  *   0x800 STAGE_BLOBS (with 0x400): clmload, txcapload and calload between revinfo and
  *         clmver, exactly brcmf_c_download_blob (1400-byte dload chunks, *_status read on
- *         failure).  Files: Parameters ClmFile / TxcapFile; calibration: Parameters CalBlob
+ *         failure).  Files: Parameters ClmFile / TxcapFile; calibration: ACPI WLAN.WCAL, else Parameters CalBlob
  *         (REG_BINARY, device-unique, staged like the MAC; only its length is recorded).
  *         A missing CalBlob is skipped, as brcmfmac skips a missing cal blob.
  * Every ioctl re-posts the response buffer it consumed and any consumed event buffer

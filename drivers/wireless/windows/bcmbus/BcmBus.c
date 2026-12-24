@@ -666,12 +666,30 @@ static BOOLEAN BcmParamMac(_In_ WDFDRIVER Driver, _Out_writes_bytes_(6) UCHAR *M
  * start.  The reply is parsed by bcm_acpi_dsd_mac (host-tested) and wiped; the address is
  * never written to a receipt, a log or a debug print. */
 #define BCM_ACPI_OUT_LEN 1024u
-static int BcmAcpiDsdMac(_In_ WDFDEVICE Device, _Out_writes_bytes_(6) UCHAR *Mac, _Out_ NTSTATUS *St)
+static NTSTATUS BcmAcpiEval(_In_ WDFDEVICE Device, _In_reads_(4) const CHAR *Name,
+                            _Out_writes_bytes_(Cap) UCHAR *Out, _In_ ULONG Cap, _Out_ SIZE_T *Got)
 {
     ACPI_EVAL_INPUT_BUFFER in;
     WDF_MEMORY_DESCRIPTOR inDesc, outDesc;
     WDF_REQUEST_SEND_OPTIONS opt;
     ULONG_PTR got = 0;
+    NTSTATUS st;
+    RtlZeroMemory(&in, sizeof(in));
+    in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
+    RtlCopyMemory(in.MethodName, Name, sizeof(in.MethodName));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, &in, sizeof(in));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outDesc, Out, Cap);
+    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt, WDF_REL_TIMEOUT_IN_SEC(2));
+    st = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device), NULL, IOCTL_ACPI_EVAL_METHOD,
+                                           &inDesc, &outDesc, &opt, &got);
+    *Got = !NT_SUCCESS(st) ? 0 : got < Cap ? (SIZE_T)got : Cap;
+    return st;
+}
+
+static int BcmAcpiDsdMac(_In_ WDFDEVICE Device, _Out_writes_bytes_(6) UCHAR *Mac, _Out_ NTSTATUS *St)
+{
+    SIZE_T got = 0;
     UCHAR *out;
     int rc;
     RtlZeroMemory(Mac, 6);
@@ -680,23 +698,33 @@ static int BcmAcpiDsdMac(_In_ WDFDEVICE Device, _Out_writes_bytes_(6) UCHAR *Mac
         *St = STATUS_INSUFFICIENT_RESOURCES;
         return BCM_ACPI_MAC_EVAL_FAILED;
     }
-    RtlZeroMemory(&in, sizeof(in));
-    in.Signature = ACPI_EVAL_INPUT_BUFFER_SIGNATURE;
-    in.MethodName[0] = '_';
-    in.MethodName[1] = 'D';
-    in.MethodName[2] = 'S';
-    in.MethodName[3] = 'D';
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&inDesc, &in, sizeof(in));
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&outDesc, out, BCM_ACPI_OUT_LEN);
-    WDF_REQUEST_SEND_OPTIONS_INIT(&opt, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&opt, WDF_REL_TIMEOUT_IN_SEC(2));
-    *St = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(Device), NULL, IOCTL_ACPI_EVAL_METHOD,
-                                            &inDesc, &outDesc, &opt, &got);
-    rc = NT_SUCCESS(*St) ? bcm_acpi_dsd_mac(out, got < BCM_ACPI_OUT_LEN ? (size_t)got : BCM_ACPI_OUT_LEN, Mac)
-                         : BCM_ACPI_MAC_EVAL_FAILED;
+    *St = BcmAcpiEval(Device, "_DSD", out, BCM_ACPI_OUT_LEN, &got);
+    rc = NT_SUCCESS(*St) ? bcm_acpi_dsd_mac(out, got, Mac) : BCM_ACPI_MAC_EVAL_FAILED;
     RtlSecureZeroMemory(out, BCM_ACPI_OUT_LEN);
     ExFreePoolWithTag(out, BCM_TAG);
     return rc;
+}
+
+/* PASSIVE: the transmit calibration from the same ACPI companion (method WCAL, one Buffer; Mu
+ * builds it from the ADT).  0 = absent: an older Mu, or a machine without the property.  The
+ * bytes are never written to a receipt, a log or a debug print. */
+static ULONG BcmAcpiCal(_In_ WDFDEVICE Device, _Out_writes_bytes_(Cap) UCHAR *Cal, _In_ ULONG Cap, _Out_ NTSTATUS *St)
+{
+    const ULONG outLen = Cap + 16u;                     /* output header 12, argument header 4 */
+    const uint8_t *data = NULL;
+    size_t n = 0;
+    SIZE_T got = 0;
+    UCHAR *out = (UCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, outLen, BCM_TAG);
+    if (!out) {
+        *St = STATUS_INSUFFICIENT_RESOURCES;
+        return 0;
+    }
+    *St = BcmAcpiEval(Device, "WCAL", out, outLen, &got);
+    if (NT_SUCCESS(*St) && bcm_acpi_buffer(out, got, Cap, &data, &n) == 0)
+        RtlCopyMemory(Cal, data, n);
+    RtlSecureZeroMemory(out, outLen);
+    ExFreePoolWithTag(out, BCM_TAG);
+    return (ULONG)n;
 }
 
 /* PASSIVE_LEVEL (PrepareHardware): one 32-bit WDF common buffer for the msgbuf rings and
@@ -3815,18 +3843,27 @@ static VOID BcmPreinit(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         BcmFileBlob(Device, Ctx, io, cap, L"TxcapFile", "txcapload", "txcapload_status",
                       L"TxcapLen", L"TxcapChunks", L"TxcapFw", L"TxcapLoadStatus");
         {
-            /* calibration: device-unique, Parameters CalBlob, only its length is recorded */
+            /* calibration: device-unique; the platform's (ACPI) first, else Parameters CalBlob
+             * (bench stage), else skipped.  Only its length and source are recorded */
             WDFKEY key = NULL;
             UNICODE_STRING name;
-            ULONG len = 0, type = 0;
+            NTSTATUS as = STATUS_SUCCESS;
+            ULONG len = 0, type = 0, src = 0;
             UCHAR *cal = (UCHAR *)ExAllocatePool2(POOL_FLAG_PAGED, 8192, BCM_TAG);
-            if (cal && NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ,
-                                                                    WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+            if (cal)
+                len = BcmAcpiCal(Device, cal, 8192, &as);
+            if (len)
+                src = 1;
+            if (cal && !len && NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(Device), KEY_READ,
+                                                                            WDF_NO_OBJECT_ATTRIBUTES, &key))) {
                 RtlInitUnicodeString(&name, L"CalBlob");
                 if (!NT_SUCCESS(WdfRegistryQueryValue(key, &name, 8192, cal, &len, &type)) || type != REG_BINARY)
                     len = 0;
                 WdfRegistryClose(key);
+                src = len ? 2u : 0u;
             }
+            BcmWriteReceipt(Device, L"CalSource", src);                 /* 1 ACPI, 2 override, 0 none */
+            BcmWriteReceipt(Device, L"CalAcpiStatus", (ULONG)as);       /* the IOCTL's NTSTATUS */
             BcmWriteReceipt(Device, L"CalLen", len);
             if (cal && len)
                 BcmBlob(Device, Ctx, io, cap, cal, len, "calload", "calload_status",
