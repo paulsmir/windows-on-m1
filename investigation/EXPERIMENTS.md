@@ -111087,3 +111087,60 @@ EXP3264 HARDWARE ACTUAL 2026-12-24T10:41:27Z: NO_EXPOSURE, ended early after p2.
 - What it does show: the switch is written, read back and shown by the driver's receipt in both states, the event receipt works with real data, and the on path ran once without a failure.
 - Health: resets 0, tdr4101 0, bugcheck lines 0, crash dumps unchanged, ReserveFailures 0, slab failures 0, clean end.
 - Verdict: inconclusive about the switch (NO_EXPOSURE). Next: KIT-STOCKKEEP-f6f316335-r2, the same package, with a memory helper that sets 3950 MB available before every run, off and on alike.
+
+EXP3265 HARDWARE BEFORE 2026-12-24T10:53:00Z:
+KIT-STOCKKEEP-f6f316335-r3 BEFORE: the page stock of the pool kept (on) or returned (off) when HighMemory clears, between short GravityMark runs inside ONE boot of 30.0.3112.0, never kept (architect order 2026-12-24).
+Candidate 30.0.3112.0 = AGX-S112-f6f316335-signed (source f6f3163351a8e36c017503b2ec26ca69e118f1f2), SHA256SUMS sha256 e2d29717e8f4699a4d2001b6e2e0cd9ad56fa4a3c7ee7b326f7b14e456c27567, build receipt 2f8264b7.
+Base = STANDING 30.0.3111.0 on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change. Diff to the 3111 source:3 files changed, 366 insertions(+), 11 deletions(-); driver code only in render-admission/src/pool_windows.c.
+ONE VARIABLE: the registry value Wom1PoolStockKeep. 1 = on, absent = off (the default). Every other driver value and every process word stays absent: the defaults of 3111.
+
+HYPOTHESIS: with the switch on, the slabs already in stock survive the moment when Windows clears HighMemory, so frames 2 and 3 of the scene do not wait for new pages and take at least 0.25 s less.
+WHY THIS HYPOTHESIS:
+1. 21 full runs with refill on: in 4 the stock was dropped after HighMemory cleared, frames 2 + 3 took 1.45 s on average; in 17 it was kept, 1.00 s.
+2. EXP3263 f1 against f2 fits: 467.7 ms against 4.1 ms of foreground stock time, frames 2 + 3 1.441 s against 0.931 s.
+3. All 5 logged short runs of EXP3259 and EXP3263 dropped the stock (273 to 384 slabs unused), so short runs show the case every time.
+4. EXP3264, the first kit, showed no case: its off run p1 started at 4665 MB available after one trim and a warm-up and kept its stock. The three logged short runs of EXP3263 with 273 to 376 unused slabs started at 3889, 4213 and 4270 MB; f2 there kept its stock from 4367 MB. So the case needs a low start.
+SECOND CHANGE TO THE TEST, NOT TO THE DRIVER: a memory helper (memhold.ps1) runs in EVERY run, off and on alike, from the warm-up on. Until the GravityMark process appears it takes or gives back locked pages so that the level (3950, 3850 or 3750 MB) plus or minus 25 is available; then it holds what it has until that process is gone. It ends after 5 minutes and when Windows sets LowMemory. Below the level minus 25 it takes nothing.
+MEANING OF A GAIN: the helper stands in for other programs that use memory. A GAIN is a gain at the level found, not at every start.
+LEVEL SEARCH in the warm-up, switch off, registered (architect order 2026-12-24), because EXP3264 p0b started at 4110 MB and dropped nothing, so 3950 MB may not be low enough:
+- p0 at 3950 MB. It is also the cold first run, so when it drops its stock it is repeated warm (p0R) and must drop again; else the search goes on with 3850.
+- p0L2 at 3850 MB, then p0L3 at 3750 MB. The first level that drops is used for all judged runs.
+- None drops: the kit ends, NO_EXPOSURE, no judged run.
+- LowMemory in a warm-up run: no lower level is tried; the kit ends with HELPER_LOW. (An earlier level that dropped without LowMemory would already be in use.)
+- A GravityMark error stops the kit. Out of memory, a memory refusal or a failed slab in a warm-up run ends it without a judged run, INCONCLUSIVE.
+- A warm-up run that is not VALID for another reason, or not within 50 MB of its level, is repeated once; twice = INCONCLUSIVE.
+ATOMIC CONTRACT: none; one value, one code path.
+WINDOWS CONTRACT: HighMemory set means a driver may allocate aggressively, LowMemory set means it should free unused memory. Nothing asks it to free when HighMemory clears.
+AGX/ASAHI CONTRACT: unchanged; the slabs are ordinary pool pages, not yet given to the GPU.
+TRANSLATION: when HighMemory clears the stock stops growing and stays. LowMemory, 10 s without use, a halved pool or the switch still return it.
+WHAT IS STILL UNKNOWN: when Windows clears HighMemory against frames 1 to 4, and whether the kept slabs shorten the frames or the wait moves elsewhere. Only the bench shows that.
+
+STEPS: gates, staging and launch as KIT-TRI2. Suite arm64 126 / 0. No other application checks (the order names the suite only). Settle: 2 minutes since the launch and 4 quiet minutes, cap 30; at the cap the runs start anyway, marked SETTLE_FLAGGED (all runs are in the same boot).
+Then the warm-up runs of the level search (off, not judged) and p1 to p8, logged short runs: off on on off on off off on. A new GravityMark process each time.
+BEFORE EACH RUN: the value is written (on) or removed (off) and read back; a small D3D12 step makes the driver export its receipts; the run starts only when the receipt itself shows the switch. On and off runs get the same step.
+TRIM: one at most, before the warm-up only, when less than 3900 MB are available then (TRIM0). Never later.
+START LEVEL: a judged run counts only when the level found minus 50 to plus 50 MB was available at the moment its process appeared (MEMLEVEL in_range=1). A run that is not VALID or not in range is repeated once; twice out of range = INCONCLUSIVE. The gate before the start stays 3900 MB, after 300 s 3700 MB.
+END AFTER P4: when neither p1 nor p4 dropped its stock, the kit ends there: NO_EXPOSURE.
+EDGE HOLD: no start whose run would overlap 15 s before to 45 s after a run of the Edge updater tasks, times read from the guest before each start (unreadable: fixed :54:30 to :55:30).
+PER RUN (KEEP_POINT): frame gaps 2 + 3, first frame to frame 4, wall time and slabs of the foreground stocks, unused and dropped slabs, the events of Wom1PoolStockEvents with their time after frame 1; MB held by the helper, available memory, HighMemory and LowMemory at the start and the lowest available memory of the run (MEMLEVEL); fps_frames (GM_RESULT).
+LIMIT: the event receipt holds the last 16 events. A run with more loses its first ones; that is printed as lost= and EVENTS_LOST. Dropped slabs are counted from these events, unused slabs from the counters, which lose nothing.
+EXPOSED: an off run counts as exposed when it dropped slabs (kind 7, detail 3), or when it lost events, left 50 or more slabs unused and the end counter for HighMemory clear rose.
+READING, registered, in this order. d = mean of the four on runs minus mean of the four off runs, frames 2 + 3. Error = root of (variance on / 4 + variance off / 4).
+HELPER_LOW: LowMemory in an off run and an on run alike. That is the helper's fault: no verdict, 100 MB less held in a new boot.
+LOSS: fps_frames of the on runs more than 1 % lower, a LowMemory event in the on runs only, or a slab that failed. A GPU reset, event 4101 or bugcheck stops the kit; that is a failure too.
+NO_EXPOSURE: no off run dropped its stock; the boot says nothing about the switch.
+GAIN: d at most -0.25 s and below -3 errors, and unused below 50 in all four on runs.
+Else NOT_RESOLVED; the architect then decides on a second boot. The three short runs of EXP3263 took 1.819, 2.120 and 2.035 s, so with that spread 3 errors are about 0.33 s: a gain of 0.25 to 0.33 s would stay NOT_RESOLVED.
+RISK: up to 768 MB stay with the driver for up to 10 s after the last use while memory gets short. LowMemory still returns all of it.
+KIT HOLD and EARLY END (file KIT_END) as in KIT-TRI2. Driver logs are compressed after each closed run, with a byte compare.
+FAILURE CRITERIA: any KIT_STOP, GPU reset, event 4101, BUGCHECK, a crash dump, a run invalid twice, a receipt that does not show the switch.
+END: the value removed, STANDING 3111 restaged whatever the result (binds at the next boot).
+RECOVERY: guest unreachable -> recover-tr.sh <this experiment number> <before-body file> (in this kit) from the proxy: standing pair, the value deleted, then 3112 removed and STANDING 3111 staged. No other boot is judged before that.
+SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-sk.
+Run: CAND_DIR=<experiments>/AGX-S112-f6f316335-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3265):
+- Kit KIT-STOCKKEEP-f6f316335-r3 SHA256SUMS 6fdc98163426d2f2a6c8298a8fee2a5bc375653f44d5baab0ae6310919a9c457 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S112-f6f316335-signed/package, SHA256SUMS e2d29717e8f4699a4d2001b6e2e0cd9ad56fa4a3c7ee7b326f7b14e456c27567. Run: CAND_DIR=<experiments>/AGX-S112-f6f316335-signed/package promo-boot.sh 3265 3264 EXP3264-sk (chain3265, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3264-sk guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3265.sh sha256 7338747819483b10 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4a3285b59.
