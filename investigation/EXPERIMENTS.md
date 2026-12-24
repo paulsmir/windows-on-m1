@@ -110716,3 +110716,8 @@ EXP3259 HARDWARE ACTUAL 2026-12-24T04:53:25Z: FAIL (LAUNCH_FAIL), no KEEP. The s
 - Suite 126 / 0 on arm64, x64 and x86; SRV steps ok; KEEPCHECK PASS: D3D11 ok, D3D9 6/0, ModelViewer alive at 45 s. POOL_EQUAL PASS runs=4 changed=0.
 - GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. BASE_RESTAGED 30.0.3104.0 at 04:48:06Z (binds at the next boot), guard ACCEPT, guest leftovers 0. Package 3110 was built on the separate builder over p1 and p1b; the Mac only waited for it. NOT CHECKED: Portal 2, Counter-Strike.
 - NEXT: the architect decides whether the higher sum is a defect or the limit is out of date. No new KEEP boot of this package before that.
+
+EXP3259 HARDWARE NOTE 2026-12-24T05:00:28Z: the architect confirms the verdict as registered: FAIL (LAUNCH_FAIL), 3104 stays STANDING, no repeat boot. Every gate except the launch rule passed; FULL 9888 / 9932, mean 9910.0.
+- Sum of the compile times against 3104 (EXP3252): p1b 20344.2 against p1 16449.5 ms (+23.7 %), p2 19269.9 against p2 15618.9 ms (+23.4 %). Both runs show it, so it is not a slow first run. Span: p1b 7931.2 against 8657.2 ms (shorter), p2 7889.1 against 7766.6 ms (122.5 ms longer).
+- The architect reads this as more compile work and looks for the passes and shaders offline. The sum itself does not separate CPU work from waiting.
+- A new limit for the launch rule comes only from the architect's written derivation before the next KEEP boot, not from this result. The next KEEP takes 3110 or its successor.
