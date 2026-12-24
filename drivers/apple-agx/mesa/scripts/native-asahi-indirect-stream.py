@@ -287,7 +287,9 @@ def project_sources(out, project, overlays):
    struct agx_bo *windows_stream_feedback;
    unsigned long long windows_stream_observed, windows_stream_reports, windows_stream_overflows;
    /* rc89: capacity in records, and stream requests (bytes) since it changed */
-   unsigned long long windows_stream_want, windows_stream_request_min[2], windows_stream_request_max[2];''')
+   unsigned long long windows_stream_want, windows_stream_request_min[2], windows_stream_request_max[2];
+   /* STREAM_KEEP (agx_win32_stream_scratch.h): receipt counters */
+   unsigned long long windows_stream_keep_counts[4];''')
     h=once(h,'struct agx_batch {', '''struct agx_batch {
    /* GPU-produced data only: never CPU-mapped or shadow-published. */
    struct agx_pool windows_stream_pool, windows_stream_usc_pool;

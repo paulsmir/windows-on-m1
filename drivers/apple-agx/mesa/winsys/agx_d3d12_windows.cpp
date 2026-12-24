@@ -94,6 +94,8 @@ struct AGX_D3D12_OWNER {
   /* Immutable CPU descriptors only. Bindings and batch handles are never cached. */
   AGX_D3D12_SAMPLER ComputeSamplerDesc[AGX_D3D12_SAMPLER_SLOTS];
   void *ComputeSamplers[AGX_D3D12_SAMPLER_SLOTS];
+  /* STREAM_KEEP receipt: reported, most outputs held, released, refused */
+  UINT StreamKeepSeen, StreamKeepHeld, StreamKeepDropped, StreamKeepFailed;
   UINT PendingDraws; /* C6b: draws whose framebuffer/vertex bindings the submit drops */
   /* the framebuffer the last draw bound: Asahi's set_framebuffer_state
    * leaves the batch and dirties every state, so an unchanged framebuffer
@@ -6252,6 +6254,25 @@ static void owner_compute_first(AGX_D3D12_OWNER *owner) {
   owner->Context->flush(owner->Context, NULL, 0);
   ++owner_compute_first_flushes;
 }
+/* APPLE_AGX_D3D12_STREAM_KEEP=1 (agx_win32_stream_scratch.h), no line when it
+ * is off: "measure-d3d12-stream-keep" {level, oversized GPU stream outputs
+ * held, their MiB, released all the same, creations refused}, at the first
+ * counted draw and when more are held or one was released.
+ * "reject-d3d12-stream-keep", same fields: an output could not be created. */
+static void stream_keep_receipt(AGX_D3D12_OWNER *owner, struct pipe_context *pipe) {
+  unsigned v[4] = {};
+  if (!AgxWin32AsahiStreamKeep(pipe, v)) return;
+  if (v[3] != owner->StreamKeepFailed) {
+    owner->StreamKeepFailed = v[3];
+    receipt("reject-d3d12-stream-keep", E_OUTOFMEMORY, 1u, v[0], v[1], v[2], v[3]);
+  }
+  if (owner->StreamKeepSeen && v[0] <= owner->StreamKeepHeld && v[2] == owner->StreamKeepDropped) return;
+  owner->StreamKeepSeen = 1u;
+  if (v[0] > owner->StreamKeepHeld) owner->StreamKeepHeld = v[0];
+  owner->StreamKeepDropped = v[2];
+  receipt("measure-d3d12-stream-keep", S_OK, 1u, v[0], v[1], v[2], v[3]);
+}
+
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
   const LONGLONG entered = qpc_now();
@@ -6598,6 +6619,7 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   unbind_stage(pipe, MESA_SHADER_FRAGMENT, ps_views, ps_view_count);
   release_samplers(pipe, vs_samplers, vs_sampler_count, ps_samplers, ps_sampler_count);
   release_optional_stages(pipe, stages, false);
+  if (in->Buffer) stream_keep_receipt(owner, pipe);
   if (FAILED(hr)) return hr;
   if (in->Buffer && (in->CountBuffer || in->MaxCount > 1)) {
     /* Per successful call, independent of the capped perf-reason table:
