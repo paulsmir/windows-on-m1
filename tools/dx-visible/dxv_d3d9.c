@@ -1,0 +1,182 @@
+/* dx-visible: Direct3D 9 and 9Ex. No shaders: pre-transformed coloured
+ * vertices, as the existing agx_d3d9_probe.c draws them. */
+#define COBJMACROS
+#define INITGUID
+#include "dxv_shared.h"
+#include <d3d9.h>
+
+typedef struct { float x, y, z, rhw; D3DCOLOR color; } vertex9;
+static struct {
+    IDirect3D9 *d3d;
+    IDirect3D9Ex *d3dex;
+    IDirect3DDevice9 *device;
+    IDirect3DDevice9Ex *deviceex;
+    D3DPRESENT_PARAMETERS pp;
+    D3DDISPLAYMODEEX modeex;
+    vertex9 v[DXV_MAX_VERTICES];
+} g;
+
+static HRESULT open9(dxv_context *x) {
+    typedef IDirect3D9 *(WINAPI *create9)(UINT);
+    typedef HRESULT (WINAPI *create9ex)(UINT, IDirect3D9Ex **);
+    const BOOL ex = x->c->api == DXV_D3D9EX, exclusive = x->c->screen == DXV_EXCLUSIVE;
+    const D3DFORMAT format = x->c->format == DXV_A8R8G8B8 ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8;
+    HMODULE dll;
+    HRESULT hr;
+    D3DADAPTER_IDENTIFIER9 id;
+    D3DDISPLAYMODE mode;
+    dxv_stage_set(x, DXV_STAGE_LOAD);
+    dll = dxv_load(L"d3d9.dll");
+    if (!dll) return HRESULT_FROM_WIN32(GetLastError());
+    if (ex) {
+        create9ex create = (create9ex)(void *)GetProcAddress(dll, "Direct3DCreate9Ex");
+        hr = create ? create(D3D_SDK_VERSION, &g.d3dex) : E_NOINTERFACE;
+        if (FAILED(hr)) return hr;
+        g.d3d = (IDirect3D9 *)g.d3dex;
+    } else {
+        create9 create = (create9)(void *)GetProcAddress(dll, "Direct3DCreate9");
+        g.d3d = create ? create(D3D_SDK_VERSION) : NULL;
+        if (!g.d3d) return E_NOINTERFACE;
+    }
+    dxv_stage_set(x, DXV_STAGE_CHECK);
+    hr = IDirect3D9_GetAdapterIdentifier(g.d3d, D3DADAPTER_DEFAULT, 0, &id);
+    if (FAILED(hr)) return hr;
+    dxv_adapter(x, id.Description, id.VendorId, id.DeviceId, 0);
+    hr = IDirect3D9_GetAdapterDisplayMode(g.d3d, D3DADAPTER_DEFAULT, &mode);
+    if (FAILED(hr)) return hr;
+    hr = IDirect3D9_CheckDeviceType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, mode.Format, format, !exclusive);
+    if (FAILED(hr)) return hr;
+    if (x->c->samples > 1) {
+        hr = IDirect3D9_CheckDeviceMultiSampleType(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, format, !exclusive,
+                                                   (D3DMULTISAMPLE_TYPE)x->c->samples, NULL);
+        if (FAILED(hr)) return hr;
+    }
+    g.pp.BackBufferWidth = exclusive ? mode.Width : x->width;
+    g.pp.BackBufferHeight = exclusive ? mode.Height : x->height;
+    g.pp.BackBufferFormat = format;
+    g.pp.BackBufferCount = x->c->present == DXV_FLIP_EX ? 2 : 1;
+    g.pp.MultiSampleType = x->c->samples > 1 ? (D3DMULTISAMPLE_TYPE)x->c->samples : D3DMULTISAMPLE_NONE;
+    g.pp.SwapEffect = x->c->present == DXV_FLIP_EX ? D3DSWAPEFFECT_FLIPEX
+                    : x->c->present == DXV_BLT_COPY ? D3DSWAPEFFECT_COPY : D3DSWAPEFFECT_DISCARD;
+    g.pp.hDeviceWindow = x->hwnd;
+    g.pp.Windowed = !exclusive;
+    g.pp.FullScreen_RefreshRateInHz = exclusive ? mode.RefreshRate : 0;
+    g.pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    g.modeex.Size = sizeof(g.modeex);
+    g.modeex.Width = mode.Width;
+    g.modeex.Height = mode.Height;
+    g.modeex.RefreshRate = mode.RefreshRate;
+    g.modeex.Format = mode.Format;
+    g.modeex.ScanLineOrdering = D3DSCANLINEORDERING_PROGRESSIVE;
+    dxv_stage_set(x, DXV_STAGE_DEVICE);
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        /* exclusive needs the foreground; ask again if another window took it */
+        const DWORD flags = D3DCREATE_HARDWARE_VERTEXPROCESSING;
+        if (ex) hr = IDirect3D9Ex_CreateDeviceEx(g.d3dex, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, x->hwnd, flags, &g.pp,
+                                                 exclusive ? &g.modeex : NULL, &g.deviceex);
+        else hr = IDirect3D9_CreateDevice(g.d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, x->hwnd, flags, &g.pp, &g.device);
+        if (!exclusive || (hr != D3DERR_DEVICELOST && hr != D3DERR_NOTAVAILABLE)) break;
+        Sleep(200);
+        dxv_foreground(x->hwnd);
+    }
+    if (FAILED(hr)) return hr;
+    if (ex) g.device = (IDirect3DDevice9 *)g.deviceex;
+    x->width = g.pp.BackBufferWidth;
+    x->height = g.pp.BackBufferHeight;
+    x->s->fullscreen = exclusive;
+    return S_OK;
+}
+
+static HRESULT draw9(dxv_context *x) {
+    const D3DCOLOR alpha = (D3DCOLOR)x->c->alpha << 24;
+    HRESULT hr;
+    for (unsigned i = 0; i < x->vertex_count; ++i) {
+        g.v[i].x = x->vertices[i].x * (float)x->width - 0.5f;
+        g.v[i].y = x->vertices[i].y * (float)x->height - 0.5f;
+        g.v[i].z = 0.5f;
+        g.v[i].rhw = 1.0f;
+        g.v[i].color = alpha | x->vertices[i].rgb;
+    }
+    hr = IDirect3DDevice9_Clear(g.device, 0, NULL, D3DCLEAR_TARGET, alpha | DXV_RGB_CLEAR, 1.0f, 0);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(g.device);
+    if (FAILED(hr)) return hr;
+    IDirect3DDevice9_SetRenderState(g.device, D3DRS_LIGHTING, FALSE);
+    IDirect3DDevice9_SetRenderState(g.device, D3DRS_CULLMODE, D3DCULL_NONE);
+    IDirect3DDevice9_SetRenderState(g.device, D3DRS_ZENABLE, D3DZB_FALSE);
+    IDirect3DDevice9_SetFVF(g.device, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    hr = IDirect3DDevice9_DrawPrimitiveUP(g.device, D3DPT_TRIANGLELIST, x->vertex_count / 3, g.v, sizeof(vertex9));
+    {
+        const HRESULT end = IDirect3DDevice9_EndScene(g.device);
+        return FAILED(hr) ? hr : end;
+    }
+}
+
+static HRESULT present9(dxv_context *x) {
+    HRESULT hr = g.deviceex ? IDirect3DDevice9Ex_PresentEx(g.deviceex, NULL, NULL, NULL, NULL, 0)
+                            : IDirect3DDevice9_Present(g.device, NULL, NULL, NULL, NULL);
+    if (hr == D3DERR_DEVICELOST && x->s->resets < 3) {
+        /* a lost device is normal when the focus moves: wait and reset, as games do */
+        for (int i = 0; i < 20; ++i) {
+            hr = IDirect3DDevice9_TestCooperativeLevel(g.device);
+            if (hr != D3DERR_DEVICELOST) break;
+            Sleep(50);
+            dxv_foreground(x->hwnd);
+        }
+        if (hr == D3DERR_DEVICENOTRESET) {
+            ++x->s->resets;
+            hr = IDirect3DDevice9_Reset(g.device, &g.pp);
+        }
+        if (SUCCEEDED(hr)) hr = S_FALSE; /* this frame was not shown */
+    }
+    return hr;
+}
+
+static HRESULT readback9(dxv_context *x) {
+    IDirect3DSurface9 *back = NULL, *plain = NULL, *sys = NULL;
+    D3DLOCKED_RECT lock = {0};
+    HRESULT hr = IDirect3DDevice9_GetBackBuffer(g.device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+    if (SUCCEEDED(hr) && x->c->samples > 1) {
+        hr = IDirect3DDevice9_CreateRenderTarget(g.device, x->width, x->height, g.pp.BackBufferFormat, D3DMULTISAMPLE_NONE,
+                                                 0, FALSE, &plain, NULL);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_StretchRect(g.device, back, NULL, plain, NULL, D3DTEXF_NONE);
+    }
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreateOffscreenPlainSurface(g.device, x->width, x->height, g.pp.BackBufferFormat,
+                                                                         D3DPOOL_SYSTEMMEM, &sys, NULL);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_GetRenderTargetData(g.device, plain ? plain : back, sys);
+    if (SUCCEEDED(hr)) hr = IDirect3DSurface9_LockRect(sys, &lock, NULL, D3DLOCK_READONLY);
+    if (SUCCEEDED(hr)) {
+        for (UINT y = 0; y < x->height; ++y)
+            for (UINT i = 0; i < x->width; ++i)
+                x->pixels[(size_t)y * x->width + i] =
+                    ((const uint32_t *)((const BYTE *)lock.pBits + (size_t)y * lock.Pitch))[i] & 0xFFFFFFu;
+        IDirect3DSurface9_UnlockRect(sys);
+    }
+    if (sys) IDirect3DSurface9_Release(sys);
+    if (plain) IDirect3DSurface9_Release(plain);
+    if (back) IDirect3DSurface9_Release(back);
+    return hr;
+}
+
+static void stats9(dxv_context *x, LONG phase) {
+    IDirect3DSwapChain9 *chain = NULL;
+    IDirect3DSwapChain9Ex *chainex = NULL;
+    /* D3D9 has no word for "composed" or "own plane" */
+    InterlockedOr(&x->s->mode[phase], dxv_is_blt(x->c) ? DXV_MODE_COMPOSED : DXV_MODE_UNKNOWN);
+    if (!g.deviceex) { x->s->stats_hr = (LONG)E_NOTIMPL; return; }
+    if (SUCCEEDED(IDirect3DDevice9_GetSwapChain(g.device, 0, &chain)) &&
+        SUCCEEDED(IDirect3DSwapChain9_QueryInterface(chain, &IID_IDirect3DSwapChain9Ex, (void **)&chainex))) {
+        D3DPRESENTSTATS st = {0};
+        const HRESULT hr = IDirect3DSwapChain9Ex_GetPresentStats(chainex, &st);
+        dxv_count_stats(x, hr, st.PresentCount, st.PresentRefreshCount);
+    }
+    if (chainex) IDirect3DSwapChain9Ex_Release(chainex);
+    if (chain) IDirect3DSwapChain9_Release(chain);
+}
+
+static void close9(dxv_context *x) {
+    (void)x;
+    if (g.device) IDirect3DDevice9_Release(g.device);
+    if (g.d3d) IDirect3D9_Release(g.d3d);
+}
+
+const dxv_module dxv_module_d3d9 = {open9, draw9, present9, readback9, stats9, close9};

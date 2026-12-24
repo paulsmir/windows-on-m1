@@ -1,0 +1,79 @@
+/* dx-visible: what the test process (child) tells the runner, through a named
+ * mapping. Fixed-size fields only: an x86 child talks to an arm64 runner. */
+#ifndef DXV_SHARED_H
+#define DXV_SHARED_H
+#include <windows.h>
+#include "dxv_cases.h"
+#include "dxv_pattern.h"
+#include "dxv_verdict.h"
+
+#define DXV_MAGIC 0x31565844u
+#define DXV_EXIT_REFUSED 10
+#define DXV_EXIT_WATCHDOG 98
+#define DXV_EXIT_ORPHAN 99
+
+typedef struct {
+    volatile LONG magic, bytes;
+    volatile LONG stage;        /* index into dxv_stage_name */
+    volatile LONG hr;           /* first failure */
+    volatile LONG presents, present_failures, occluded, resets, counter;
+    volatile LONG phase;        /* runner -> child: 0 before, 1 during the captures, 2 stop */
+    volatile LONG mode[2];      /* DXV_MODE_* seen in phase 0 and 1 */
+    volatile LONG fullscreen;   /* the runtime says so */
+    volatile LONG stats_hr, stats_count, present_count_first, present_count_last, refresh_first, refresh_last;
+    volatile LONG readback, readback_hr; /* dxv_pic of the child's own last frame */
+    volatile LONG vendor, device, software;
+    volatile LONG width, height;
+    volatile LONG64 hwnd;
+    char adapter[128];
+} dxv_shared;
+
+typedef enum {
+    DXV_STAGE_START, DXV_STAGE_WINDOW, DXV_STAGE_LOAD, DXV_STAGE_DEVICE, DXV_STAGE_CHECK, DXV_STAGE_SHADERS,
+    DXV_STAGE_SWAPCHAIN, DXV_STAGE_FULLSCREEN, DXV_STAGE_TARGETS, DXV_STAGE_DRAW, DXV_STAGE_PRESENT,
+    DXV_STAGE_READBACK, DXV_STAGE_CLOSE, DXV_STAGE_DONE, DXV_STAGE_COUNT
+} dxv_stage;
+
+typedef struct {
+    const dxv_case *c;
+    dxv_shared *s;
+    HWND hwnd;
+    UINT width, height;     /* client size in pixels */
+    uint16_t nonce;
+    int fault;              /* after five presents: 1 crash, 2 hang, 3 refuse, 4 stop counting; 5 transparent window (GDI) */
+    int offline;            /* no runner, no screen: only the drawing is checked */
+    dxv_vertex vertices[DXV_MAX_VERTICES];
+    unsigned vertex_count;
+    /* the frame read back by the API module, top row first, 0x00RRGGBB */
+    uint32_t *pixels;
+} dxv_context;
+
+/* One API. Every call returns the HRESULT of the first failing step and sets
+ * the stage before each step. */
+typedef struct {
+    HRESULT (*open)(dxv_context *x);
+    /* draws x->vertices over the clear colour */
+    HRESULT (*draw)(dxv_context *x);
+    HRESULT (*present)(dxv_context *x);
+    /* reads the frame just drawn, before it is presented, into x->pixels */
+    HRESULT (*readback)(dxv_context *x);
+    void (*stats)(dxv_context *x, LONG phase);
+    void (*close)(dxv_context *x);
+} dxv_module;
+
+extern const dxv_module dxv_module_d3d9;
+extern const dxv_module dxv_module_dxgi; /* D3D10, D3D11, D3D12 */
+extern const dxv_module dxv_module_gl;
+extern const dxv_module dxv_module_gdi;
+
+static __inline void dxv_stage_set(dxv_context *x, dxv_stage stage) { InterlockedExchange(&x->s->stage, stage); }
+HMODULE dxv_load(const wchar_t *name); /* from System32 only */
+void dxv_adapter(dxv_context *x, const char *name, DWORD vendor, DWORD device, int software);
+void dxv_count_stats(dxv_context *x, HRESULT hr, UINT presents, UINT refreshes);
+/* gives the window the foreground, as exclusive full screen needs it */
+void dxv_foreground(HWND hwnd);
+void dxv_pump(void);
+
+int dxv_child_main(int argc, wchar_t **argv);
+int dxv_offline_main(int argc, wchar_t **argv);
+#endif
