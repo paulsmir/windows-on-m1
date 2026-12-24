@@ -9,8 +9,8 @@
 #define DXGK_PAGESIZE_4KB 4096
 #define DXGK_SEGMENTTYPE_SYSMEM 1
 #define DXGK_SEGMENTTYPE_LOCAL 2
-typedef unsigned UINT;
-typedef struct { unsigned Aperture,Use64KBPages,CpuVisible,PopulatedFromSystemMemory,PopulatedByReservedDDRByFirmware,SupportsCpuHostAperture; } DXGK_SEGMENTFLAGS;
+#define ADMISSION_PAGING_PRIVATE_BYTES 4096u
+typedef struct { unsigned Aperture,Use64KBPages,CpuVisible,PopulatedFromSystemMemory,PopulatedByReservedDDRByFirmware,SupportsCpuHostAperture,LocalBudgetGroup,NonLocalBudgetGroup,DirectFlip; } DXGK_SEGMENTFLAGS;
 typedef struct { DXGK_SEGMENTFLAGS Flags; PHYSICAL_ADDRESS BaseAddress; SIZE_T Size,CommitLimit; PHYSICAL_ADDRESS CpuTranslatedAddress; } DXGK_SEGMENTDESCRIPTOR4;
 typedef struct { unsigned SegmentType; DXGK_SEGMENTFLAGS Flags; PHYSICAL_ADDRESS BaseAddress; ULONGLONG Size; unsigned SlabSize; PHYSICAL_ADDRESS CpuTranslatedAddress; } DXGK_SEGMENTDESCRIPTOR5;
 typedef struct { UINT PhysicalAdapterIndex; } DXGK_QUERYSEGMENTIN4;
@@ -37,7 +37,13 @@ static void replay_segment_queries(ADMISSION_CONTEXT *context) {
  context->Memory.PagingReady=APPLE_AGX_TRUE;
  assert(AdmissionDdiQuerySegment4(context,&q4)==STATUS_SUCCESS);
  assert(AdmissionDdiQuerySegment5(context,&q5)==STATUS_SUCCESS);
- assert(d4[1].Size==0x3b800000 && d4[1].CommitLimit==0x3b800000 && d5[1].Size==0x3b800000);
+ /* 79674aa24: VidMm's segment 2 ends 128 KiB below the scan-out pool's end. */
+ assert(d4[1].Size==0x3b7e0000 && d4[1].CommitLimit==0x3b7e0000 && d5[1].Size==0x3b7e0000);
+ /* c5ac297ec, 54b92ec96: one budget group each; segment 2 holds flips. */
+ for(unsigned n=0;n<2;++n) {
+  assert(d4[n].Flags.LocalBudgetGroup==n && d4[n].Flags.NonLocalBudgetGroup==1-n && d4[n].Flags.DirectFlip==n);
+  assert(d5[n].Flags.LocalBudgetGroup==n && d5[n].Flags.NonLocalBudgetGroup==1-n && d5[n].Flags.DirectFlip==n);
+ }
  assert(d4[1].CpuTranslatedAddress.QuadPart==(LONGLONG)context->LocalReserveReceipt.GuestIpa);
  assert(d5[1].CpuTranslatedAddress.QuadPart==d4[1].CpuTranslatedAddress.QuadPart);
  assert(d4[1].Flags.CpuVisible && d5[1].Flags.CpuVisible);

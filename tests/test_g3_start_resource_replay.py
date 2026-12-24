@@ -50,7 +50,14 @@ class G3StartResourceReplay(unittest.TestCase):
         scanout_start = function_body(SCANOUT.read_text(), "AdmissionScanoutStart")
         scanout_get = function_body(SCANOUT.read_text(), "AdmissionScanoutGet", r"ADMISSION_SCANOUT_RUNTIME \*")
         queue_present = function_body(SCANOUT.read_text(), "AdmissionScanoutQueuePresent")
+        modes = [function_body(SCANOUT.read_text(), name, returned) for name, returned in (
+            ("AdmissionScanoutFormatSupported", "BOOLEAN"), ("AdmissionScanoutFormatCode", "ULONG"),
+            ("AdmissionScanoutScaledModes", "BOOLEAN"), ("AdmissionScanoutSourceModeSupported", "BOOLEAN"),
+            ("AdmissionScanoutRetryRecordV2", "VOID"), ("AdmissionScanoutTakeNextMpo", "VOID"))]
         scanout_stop = function_body(SCANOUT.read_text(), "AdmissionScanoutStop")
+        header = HEADER.read_text()
+        mpo_types = header[header.index("typedef struct _ADMISSION_DISPLAY_MODES_RECEIPT {"):
+                           header.index("typedef enum _ADMISSION_START_STAGE {")]
         view_type = re.search(r"typedef struct _ADMISSION_SCANOUT_MEMORY_VIEW.*?} ADMISSION_SCANOUT_MEMORY_VIEW;", HEADER.read_text(), re.S).group()
         constants = "\n".join(re.findall(r"^#define ADMISSION_(?:LOCAL|PRIVATE|BACKEND)[^\n]+", memory_source, re.M))
         queries = (ROOT / "tests/fixtures/g3_segment_query_replay.inc").read_text().replace(
@@ -91,10 +98,11 @@ class G3StartResourceReplay(unittest.TestCase):
                               .replace("/* PRODUCTION_SCANOUT_VIEW */", scanout_view)
                               .replace("/* PRODUCTION_MEMORY_CONSTANTS */", constants)
                               .replace("/* PRODUCTION_VIEW_TYPE */", view_type)
+                              .replace("/* PRODUCTION_MPO_TYPES */", mpo_types)
                               .replace("/* PRODUCTION_BACKEND_VIEW */", backend_view)
                               .replace("/* PRODUCTION_SCANOUT_START */", scanout_start)
                               .replace("/* PRODUCTION_SCANOUT_STOP */", scanout_stop)
-                              .replace("/* PRODUCTION_QUEUE_PRESENT */", scanout_get + "\n" + queue_present)
+                              .replace("/* PRODUCTION_QUEUE_PRESENT */", "\n".join([scanout_get, *modes, queue_present]))
                               .replace("/* PRODUCTION_VALIDATOR */", validator)
                               .replace("/* SEGMENT_QUERY_REPLAY */", queries)
                               .replace("/* MEMORY_LIFECYCLE_REPLAY */", lifecycle))
@@ -105,6 +113,8 @@ class G3StartResourceReplay(unittest.TestCase):
                  "-I", str(m1n1_path("src")), str(source),
                  str(m1n1_path("src/hv_agx_scanout_broker.c")),
                  str(RENDER / "src/render_memory.c"),
+                 *[str(RENDER / "src" / name) for name in ("mpo_contract.c", "mpo_layers.c", "mpo_hold.c",
+                                                          "render_allocation.c")],
                  *[str(INCLUDE.parent / "src" / (name + ".c")) for name in (
                      "apple_agx_scanout", "apple_agx_fixed_panel",
                      "apple_agx_software_aperture", "apple_agx_local_segment",
