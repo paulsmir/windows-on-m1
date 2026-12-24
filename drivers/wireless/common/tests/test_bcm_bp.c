@@ -287,6 +287,18 @@ int main(void)
                BCM_BP_ERR_RANGE);
     }
 
+    /* BAR mapping proof: PAR_EL1 of an AT S1E1R, F = bit 0, attribute = bits 63:56 */
+    {
+        assert(bcm_par_attr(0x44000006c0cf0b80ull) == 0x44u);
+        assert(bcm_par_attr(0x00000006c0cf0b80ull) == 0x00u);
+        assert(bcm_par_attr(0xff000008a0100b80ull) == 0xffu);
+        assert(bcm_par_attr(0x44000006c0cf0b81ull) == BCM_ATTR_NONE); /* translation failed */
+        /* what the direct stage-2 Device-nGnRE window needs: Normal-NC or nGnRE at stage 1 */
+        assert(bcm_attr_posted_ok(0x44u) && bcm_attr_posted_ok(0x04u));
+        assert(!bcm_attr_posted_ok(0x00u));            /* Device-nGnRnE: SError on a write */
+        assert(!bcm_attr_posted_ok(0xffu) && !bcm_attr_posted_ok(BCM_ATTR_NONE));
+    }
+
     printf("test_bcm_bp: all tests passed\n");
     return 0;
 }

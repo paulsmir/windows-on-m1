@@ -572,6 +572,32 @@ static ULONG BcmParamDwordOr(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _In_ ULONG
     return v;
 }
 
+/* 0.1.73.0: the stage-1 memory type Windows really gave a mapping (MAIR format).  AT S1E1R
+ * writes PAR_EL1, a per-CPU register: no preemption or interrupt between the two. */
+static ULONG BcmStage1Attr(_In_opt_ PVOID Va)
+{
+    KIRQL irql;
+    ULONG64 par;
+    if (!Va)
+        return BCM_ATTR_NONE;
+    KeRaiseIrql(HIGH_LEVEL, &irql);
+    (void)__sys(ARM64_SYSINSTR(1, 0, 7, 8, 0), (__int64)(ULONG_PTR)Va);
+    __isb(_ARM64_BARRIER_SY);
+    par = (ULONG64)_ReadStatusReg(ARM64_SYSREG(3, 0, 7, 4, 0));
+    KeLowerIrql(irql);
+    return bcm_par_attr(par);
+}
+
+/* 0.1.73.0: BARs are mapped write-combining (Normal-NC).  Behind today's m1n1 BAR trap the type
+ * has no effect: EL2 performs every access.  Behind a stage-2 Device-nGnRE window the result is
+ * Device-nGnRE: posted, not merged, not speculated.  Never use it with a plain stage-2
+ * pass-through.  Parameters BarMapWc 0 = the old non-cached mapping. */
+static PVOID BcmMapBar(_In_ BOOLEAN Wc, _In_ PHYSICAL_ADDRESS Start, _In_ SIZE_T Length)
+{
+    PVOID va = Wc ? MmMapIoSpaceEx(Start, Length, PAGE_READWRITE | PAGE_WRITECOMBINE) : NULL;
+    return va ? va : MmMapIoSpaceEx(Start, Length, PAGE_READWRITE | PAGE_NOCACHE);
+}
+
 static NTSTATUS BcmParamPath(_In_ WDFDRIVER Driver, _In_ PCWSTR Name, _Out_ WDFSTRING *Out)
 {
     WDFKEY key = NULL;
@@ -4563,6 +4589,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
     bcm_chipid chip;
     NTSTATUS status;
     PROBE_STATUS verdict;
+    BOOLEAN wc = BcmParamDwordOr(WdfDeviceGetDriver(Device), L"BarMapWc", 1, 1) != 0;   /* 0.1.73.0 */
 
     /* PASSIVE_LEVEL: the client's EvtDevicePrepareHardware (paged there) calls this */
     InterlockedExchange(&ctx->HwStopped, 0);   /* 0.1.45.0: a fresh start, chip in D0 */
@@ -4612,7 +4639,7 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
         if (d && d->Type == CmResourceTypeMemory) {
             BcmWriteReceipt(Device, L"TcmBarRawLength", d->u.Memory.Length);
-            ctx->Tcm = MmMapIoSpaceEx(d->u.Memory.Start, d->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
+            ctx->Tcm = BcmMapBar(wc, d->u.Memory.Start, d->u.Memory.Length);
             ctx->TcmLength = ctx->Tcm ? d->u.Memory.Length : 0;
             break;
         }
@@ -4672,11 +4699,17 @@ BcmBusPrepareHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesRaw,
         BcmWriteReceipt(Device, L"ProbeStatus", BcmNoBar0);
         return STATUS_SUCCESS;
     }
-    ctx->Bar0 = MmMapIoSpaceEx(bar0->u.Memory.Start, ctx->Bar0Length,
-                               PAGE_READWRITE | PAGE_NOCACHE);
+    ctx->Bar0 = BcmMapBar(wc, bar0->u.Memory.Start, ctx->Bar0Length);
     if (!ctx->Bar0) {
         BcmWriteReceipt(Device, L"ProbeStatus", BcmMapFailed);
         return STATUS_SUCCESS;
+    }
+    {
+        ULONG a0 = BcmStage1Attr(ctx->Bar0), a2 = BcmStage1Attr(ctx->Tcm);
+        BcmWriteReceipt(Device, L"BarMapWc", wc);
+        BcmWriteReceipt(Device, L"Bar0Stage1Attr", a0);
+        BcmWriteReceipt(Device, L"TcmStage1Attr", a2);
+        BcmWriteReceipt(Device, L"BarMapPostedOk", bcm_attr_posted_ok(a0) && bcm_attr_posted_ok(a2));
     }
 
     if (!NT_SUCCESS(BcmConfigWrite32(ctx, BCM_PCIE_CFG_BAR0_WINDOW, desc->enum_base)) ||

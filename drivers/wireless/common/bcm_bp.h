@@ -167,4 +167,15 @@ typedef struct bcm_dl_plan {
 int bcm_dl_make_plan(uint32_t rambase, uint32_t ramsize, uint32_t tcm_bar_len, uint32_t fw_len,
                      uint32_t nvram_len, bcm_dl_plan *out);
 
+/*
+ * Stage-1 memory type of a BAR mapping, from PAR_EL1 after AT S1E1R: MAIR format, 0x00 =
+ * Device-nGnRnE, 0x04 = Device-nGnRE, 0x44 = Normal non-cacheable (write-combining).
+ * The Apple PCIe window takes posted writes only (EXP2499-EXP2503).  Combined with a stage-2
+ * Device-nGnRE window, stage 1 must be 0x44 or 0x04: Device wins over Normal, and the stricter
+ * Device type wins, so 0x00 would stay non-posted.
+ */
+#define BCM_ATTR_NONE 0xffffffffu
+uint32_t bcm_par_attr(uint64_t par);
+int bcm_attr_posted_ok(uint32_t attr);
+
 #endif

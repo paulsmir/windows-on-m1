@@ -374,3 +374,13 @@ int bcm_dl_make_plan(uint32_t rambase, uint32_t ramsize, uint32_t tcm_bar_len, u
     out->last_word = (uint32_t)(top - 4u);
     return BCM_BP_OK;
 }
+
+uint32_t bcm_par_attr(uint64_t par)
+{
+    return (par & 1u) ? BCM_ATTR_NONE : (uint32_t)(par >> 56);
+}
+
+int bcm_attr_posted_ok(uint32_t attr)
+{
+    return attr == 0x44u || attr == 0x04u;
+}
