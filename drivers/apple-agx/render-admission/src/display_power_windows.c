@@ -6,9 +6,10 @@
  * go away.
  *
  * REG_DWORD Wom1DisplayPower (device key, read at scan-out start):
- *   absent or not 1: every entry point returns at once;
+ *   absent or any other value: every entry point returns at once;
  *   1, broker without CAP_DISPLAY_POWER: the calls are recorded only;
- *   1, broker with it: the calls are recorded and the panel follows them.
+ *   1, broker with it: the calls are recorded and the panel follows them;
+ *   2: as 1 without lease renewals, to see the broker light the panel.
  *
  * Who brings the picture back: Windows (D0 -> ON, then the next flip); if ON
  * is refused, flips are shown again anyway and the broker's lease runs out;

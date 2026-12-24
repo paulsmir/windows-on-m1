@@ -34,7 +34,9 @@ OWNERS = {
     ("lifecycle.c", "KeInitializeDpc(&runtime->Dpc, AdmissionStartPolicyDpc"): "AdmissionStartPolicyQuiesce",
     ("lifecycle.c", "runtime->WorkItem = IoAllocateWorkItem"): "AdmissionStartPolicyQuiesce",
     ("scanout_windows.c", "KeInitializeTimer(&runtime->VsyncTimer)"): "AdmissionScanoutQuiesce",
+    ("scanout_windows.c", "KeInitializeTimer(&runtime->DisplayLeaseTimer)"): "AdmissionScanoutQuiesce",
     ("scanout_windows.c", "KeInitializeDpc(&runtime->VsyncDpc"): "AdmissionScanoutQuiesce",
+    ("scanout_windows.c", "KeInitializeDpc(&runtime->DisplayLeaseDpc"): "AdmissionScanoutQuiesce",
     ("mpo_windows.c", "KeInitializeDpc(&Context->MpoCommitDpc"): "AdmissionMpoCommitDpcStop",
     ("mpo_windows.c", "Context->MpoDeadlineTimer = ExAllocateTimer"): "AdmissionMpoCommitDpcStop",
     ("receipts.c", "KeInitializeDpc(&Context->MpoPublishDpc"): "AdmissionMpoPublishStop",
@@ -162,6 +164,11 @@ class RemoveQuiesce(unittest.TestCase):
             self.assertIsNotNone(body, owner)
             for token in tokens:
                 self.assertIn(token, body, "%s lacks %s" % (owner, token))
+        # Both teardown paths cancel the display lease timer before the drain.
+        for owner in ("AdmissionScanoutQuiesce", "AdmissionScanoutStop"):
+            body = function_body(joined, owner)
+            self.assertLess(body.index("KeCancelTimer(&runtime->DisplayLeaseTimer)"),
+                            body.index("KeFlushQueuedDpcs()"), owner)
         pool = function_body(sources["pool_windows.c"], "AdmissionPoolQuiesceRuntime")
         for token in ("Stopping", "KeCancelTimer", "KeFlushQueuedDpcs", "WorkPending",
                       "AdmissionPoolParallelJoin"):

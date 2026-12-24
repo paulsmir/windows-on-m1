@@ -175,12 +175,13 @@ static void lit(void) {
   assert(!r.DisplayDark && r.Panel.Visible && !r.PresentGate && !r.Faulted &&
          !r.DisplayLeaseTimer.Armed && c.DisplayPower.Machine.State == AppleAgxDisplayPowerOn);
 }
-static void dark(void) {
+static void dark_state(int armed) {
   MONITOR(PowerDeviceD3);
   assert(r.DisplayDark && !r.Panel.Visible && r.PresentGate == 1 && b.blanks == 1);
   swap_ends(1);
-  assert(!r.PresentGate && b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK && r.DisplayLeaseTimer.Armed);
+  assert(!r.PresentGate && b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK && r.DisplayLeaseTimer.Armed == armed);
 }
+static void dark(void) { dark_state(1); }
 
 int main(void) {
   ULONG before[sizeof(RECEIPT) / 4];
@@ -229,6 +230,15 @@ int main(void) {
   seconds(5, 1); assert(RECEIPT.LeasesLost == 1 && !r.DisplayLeaseTimer.Armed && !r.PresentGate);
   MONITOR(PowerDeviceD0); assert(b.ons == 1); lit();
   puts("guest hang: panel lit after the lease PASS");
+
+  /* Value 2: same, with the guest running and no renewals.  3 is off. */
+  boot(2, 1);
+  dark_state(0);
+  seconds(21, 1); assert(!b.dark && b.auto_lights == 1 && !RECEIPT.Renewals && !lease_sets);
+  MONITOR(PowerDeviceD0); assert(b.ons == 1); lit();
+  boot(3, 1);
+  MONITOR(PowerDeviceD3); assert(!b.accesses && !records); lit();
+  puts("lease test value PASS");
 
   /* The blank swap fails: the gate is free, nothing is retried as a flip. */
   boot(1, 1);

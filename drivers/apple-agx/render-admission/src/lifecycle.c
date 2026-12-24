@@ -1888,7 +1888,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetPowerState(
    * pass after CmShutdownSystem closed the registry: every registry call
    * returns STATUS_TOO_LATE and nothing persists (EXP2405). The next start
    * derives the clean exit from Windows' ShutdownTime instead. */
-  /* The monitor's D-state; does nothing unless Wom1DisplayPower is 1. */
+  /* The monitor's D-state; does nothing unless Wom1DisplayPower is set. */
   if (DeviceUid != DISPLAY_ADAPTER_HW_ID)
     AdmissionDisplayPowerSetChild((ADMISSION_CONTEXT *)MiniportDeviceContext,
                                   DeviceUid, DevicePowerState, ActionType);

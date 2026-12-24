@@ -942,7 +942,7 @@ typedef struct _ADMISSION_START_POLICY_RUNTIME {
  * dxgkrnl enumerates (display.c QueryChildRelations). */
 #define ADMISSION_DISPLAY_CHILD_UID 0u
 /* Wom1DisplayPowerReceipt, written only while REG_DWORD Wom1DisplayPower is
- * 1: after every child SetPowerState and source visibility change. */
+ * 1 or 2: after every child SetPowerState and source visibility change. */
 #define ADMISSION_DISPLAY_POWER_RECEIPT_VERSION 2u
 #define ADMISSION_DISPLAY_POWER_EVENTS 32u
 #define ADMISSION_DISPLAY_POWER_EVENT_CHILD_POWER 1u /* Argument D-state, Detail POWER_ACTION */
@@ -2801,7 +2801,7 @@ NTSTATUS AdmissionScanoutCommit(
 NTSTATUS AdmissionScanoutSetVisible(
     _Inout_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Visible);
 /* Display power.  All four are no-ops (the child DDI answers SUCCESS as
- * before) unless REG_DWORD Wom1DisplayPower is 1. */
+ * before) unless REG_DWORD Wom1DisplayPower is 1 or 2. */
 VOID AdmissionDisplayPowerInitialize(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionDisplayPowerSetChild(_In_opt_ ADMISSION_CONTEXT *Context,

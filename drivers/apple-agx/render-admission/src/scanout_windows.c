@@ -71,6 +71,7 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
    * flips to a hidden source.  DisplayLeaseTimer renews the broker's blank
    * lease while dark; nothing else keeps the panel dark. */
   BOOLEAN DisplayPowerEnabled;
+  BOOLEAN DisplayLeaseRenew; /* FALSE (value 2): a test of the lease itself */
   volatile LONG DisplaySwap;
   volatile LONG64 DisplaySwapSequence;
   volatile LONG DisplayDark;
@@ -785,8 +786,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
   }
   Context->ScanoutRuntime = runtime;
   /* A new scan-out starts lit; the display-power machine restarts. */
-  runtime->DisplayPowerEnabled =
-      AdmissionScanoutSwitchEnabled(Context, L"Wom1DisplayPower");
+  {
+    ULONG value = AdmissionScanoutSwitchValue(Context, L"Wom1DisplayPower", 0u);
+    runtime->DisplayPowerEnabled = value == 1u || value == 2u ? TRUE : FALSE;
+    runtime->DisplayLeaseRenew = value == 1u ? TRUE : FALSE;
+  }
   KeInitializeTimer(&runtime->DisplayLeaseTimer);
   KeInitializeDpc(&runtime->DisplayLeaseDpc, AdmissionScanoutDisplayLeaseDpc,
                   runtime);
@@ -2600,7 +2604,8 @@ static VOID AdmissionScanoutDisplayLeaseArm(ADMISSION_SCANOUT_RUNTIME *Runtime,
   KeAcquireSpinLock(&Runtime->TimerLock, &oldIrql);
   if (!Arm)
     (void)KeCancelTimer(&Runtime->DisplayLeaseTimer);
-  else if (InterlockedCompareExchange(&Runtime->Stopping, 0, 0) == 0)
+  else if (Runtime->DisplayLeaseRenew &&
+           InterlockedCompareExchange(&Runtime->Stopping, 0, 0) == 0)
     (void)KeSetTimerEx(&Runtime->DisplayLeaseTimer, due,
                        (LONG)ADMISSION_DISPLAY_LEASE_RENEW_MS,
                        &Runtime->DisplayLeaseDpc);

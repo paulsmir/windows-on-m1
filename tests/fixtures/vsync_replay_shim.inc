@@ -41,7 +41,7 @@ static void KeInitializeTimer(KTIMER*t){t->Armed=0;}
 static int KeDelayExecutionThread(int m,int a,LARGE_INTEGER*i){(void)m;(void)a;assert(fakeIrql==0&&i->QuadPart<0);fakeNow+=(ULONGLONG)-i->QuadPart;if(delay_hook)delay_hook();return 0;}
 static void KeRaiseIrql(KIRQL n,KIRQL*o){*o=fakeIrql;assert(n>=fakeIrql);fakeIrql=n;}
 static void KeLowerIrql(KIRQL o){fakeIrql=o;}
-#define AdmissionScanoutSwitchEnabled(c,n) ((void)(c),(void)sizeof(n),switch_value!=0u)
+#define AdmissionScanoutSwitchValue(c,n,d) ((void)(c),(void)sizeof(n),(void)(d),switch_value)
 static int KeRemoveQueueDpc(KDPC*d){d->Queued=0;return 1;}
 static void KeFlushQueuedDpcs(void){flushed=1;}
 static void ExFreePoolWithTag(void*p,unsigned tag){(void)p;(void)tag;assert(flushed);freed=1;}
