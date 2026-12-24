@@ -478,7 +478,7 @@ extern "C" void agx_win32_l1_begin(uint32_t tag);
 extern "C" int agx_win32_l1_end(uint32_t out[9]);
 extern "C" int agx_win32_order_end(uint32_t out[8]);
 /* SHARED-NARROW: threadgroup accesses made 16 bits wide by the compile just done on this thread */
-extern "C" uint32_t agx_win32_narrow_end(void);
+extern "C" uint32_t agx_win32_narrow_end(uint32_t *code);
 static ShaderStatsTag shader_stats_tag(const UINT *tokens) {
   ShaderStatsTag tag = {};
   if (tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u) {
@@ -2856,11 +2856,12 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
                          order[4], order[5], order[6], order[7]};
       AdmissionUmdDiagnostic("measure-d3d12-order-keep", S_OK, v, 9);
     }
-    /* {hash hi, hash lo, narrowed accesses}; written only for a kernel SHARED-NARROW changed */
-    const uint32_t narrowed = agx_win32_narrow_end();
+    /* {hash hi, hash lo, narrowed accesses, FNV-1a of the code}; written only for a kernel SHARED-NARROW changed */
+    uint32_t code = 0;
+    const uint32_t narrowed = agx_win32_narrow_end(&code);
     if (narrowed) {
-      const UINT v[3] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), narrowed};
-      AdmissionUmdDiagnostic("measure-d3d12-narrow", S_OK, v, 3);
+      const UINT v[4] = {static_cast<UINT>(tag.Hash >> 32), static_cast<UINT>(tag.Hash), narrowed, code};
+      AdmissionUmdDiagnostic("measure-d3d12-narrow", S_OK, v, 4);
     }
   }
   const HRESULT hr = compute->State && block[0] && block[1] && block[2] ? S_OK : E_OUTOFMEMORY;

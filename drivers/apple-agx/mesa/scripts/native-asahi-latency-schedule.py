@@ -2353,13 +2353,28 @@ agx_win32_shared_narrow_enabled(void)
 /* Accesses made 16 bits wide in the last compile of this thread; receipt
  * measure-d3d12-narrow. Instruction and register counts do not show the pass. */
 static thread_local uint32_t agx_win32_narrow_count;
-uint32_t agx_win32_narrow_end(void);
+/* FNV-1a (32 bits) of all bytes of the binary such a compile kept */
+static thread_local uint32_t agx_win32_narrow_code;
+uint32_t agx_win32_narrow_end(uint32_t *code);
 uint32_t
-agx_win32_narrow_end(void)
+agx_win32_narrow_end(uint32_t *code)
 {
    const uint32_t count = agx_win32_narrow_count;
+   *code = agx_win32_narrow_code;
    agx_win32_narrow_count = 0;
+   agx_win32_narrow_code = 0;
    return count;
+}
+
+static void
+agx_win32_narrow_kept(const struct agx_shader_part *out)
+{
+   if (!agx_win32_narrow_count)
+      return;
+   uint32_t hash = 2166136261u;
+   for (size_t i = 0; i < out->info.binary_size; ++i)
+      hash = (hash ^ ((const uint8_t *)out->binary)[i]) * 16777619u;
+   agx_win32_narrow_code = hash;
 }
 
 #define AGX_WIN32_SN_TERMS 4
@@ -3705,8 +3720,8 @@ agx_win32_unroll_applies(nir_shader *nir)
 
 /* With up to four steps per trip, else with up to two, else as is. A compile in
  * which the pass finds no loop is the one as is. */
-void
-agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
+static void
+agx_win32_compile_unroll(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
 {
    if (!agx_win32_unroll_applies(nir)) {
       agx_win32_compile_mix(nir, key, out);
@@ -3750,6 +3765,13 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key, struct agx_s
       }
    }
    ralloc_free(original);
+}
+
+void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out)
+{
+   agx_win32_compile_unroll(nir, key, out);
+   agx_win32_narrow_kept(out);
 }
 
 static void

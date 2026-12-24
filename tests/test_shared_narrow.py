@@ -119,7 +119,9 @@ class SharedNarrow(unittest.TestCase):
                 get = lambda k: re.search(rf'\b{k} (\S+)', line).group(1)
                 main = text.split('SELECTED MAIN BEGIN\n')[1].split('SELECTED MAIN END')[0]
                 op = lambda pattern: len(re.findall(rf'^\s*[0-9a-f]+:\s+{pattern}', main, re.M))
-                receipt = re.search(r'^NARROWED (\d+)$', text, re.M)  # what measure-d3d12-narrow reports
+                receipt = re.search(r'^NARROWED (\d+) code (\S+)$', text, re.M)  # what measure-d3d12-narrow reports
+                if receipt:
+                    self.assertEqual(receipt.group(2), get('binary-fnv'))
                 out.append({'fnv': get('binary-fnv'), 'narrowed': int(receipt.group(1)) if receipt else 0, 'waits': op(r'3800\s+wait'),
                             'local': op(r'[0-9a-f]+\s+l(?:load|store)\b'),
                             **{k: int(get(k)) for k in ('instrs', 'gprs', 'threads', 'spills', 'fills', 'scratch')}})

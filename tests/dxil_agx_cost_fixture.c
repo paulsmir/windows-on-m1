@@ -1565,8 +1565,9 @@ agx_win32_order_end(uint32_t out[8])
 
 /* SHARED-NARROW receipt (weak default: the pinned compiler has none) */
 __attribute__((weak)) uint32_t
-agx_win32_narrow_end(void)
+agx_win32_narrow_end(uint32_t *code)
 {
+   (void)code;
    return 0;
 }
 
@@ -2181,9 +2182,10 @@ translated:
          printf("ROWSKIP 1\n");
    }
    {
-      const uint32_t narrowed = agx_win32_narrow_end(); /* 0 unless APPLE_AGX_SHARED_NARROW=1 changed the kernel */
+      uint32_t code = 0;
+      const uint32_t narrowed = agx_win32_narrow_end(&code); /* 0 unless APPLE_AGX_SHARED_NARROW=1 changed the kernel */
       if (narrowed)
-         printf("NARROWED %u\n", narrowed);
+         printf("NARROWED %u code %08x\n", narrowed, code);
    }
    if (print_tri_merge)
       printf("TRIMERGE bit %u auto-lod-only %u sample-mask %u\n", part.info.disable_tri_merging,
