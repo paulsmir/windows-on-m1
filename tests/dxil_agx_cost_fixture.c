@@ -76,6 +76,7 @@
 #include "genxml/agx_pack.h"
 
 #include "agx_early_break_selftest.h"
+#include "agx_shared_narrow_selftest.h"
 
 /* --production: dxil_agx_cost_gallium.c */
 void agx_cost_production_bindings(nir_shader *nir);
@@ -1900,6 +1901,8 @@ main(int argc, char **argv)
       return selftest_known_select();
    if (argc > 1 && !strcmp(argv[1], "--selftest-early-break"))
       return selftest_early_break();
+   if (argc > 1 && !strcmp(argv[1], "--selftest-shared-narrow"))
+      return selftest_shared_narrow(argc > 2);
    if (argc > 1 && !strcmp(argv[1], "--selftest-repeat-barrier"))
       return selftest_repeat_barrier();
    if (argc > 1 && !strcmp(argv[1], "--selftest-flush-once"))
