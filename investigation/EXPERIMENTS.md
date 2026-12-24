@@ -110546,3 +110546,28 @@ BENCH ADDENDUM (EXP3257):
 - Guest: the EXP3256-ov guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3257.sh sha256 09dfbdb136c30e69 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8bc9ec1ad.
+
+EXP3257 HARDWARE ACTUAL 2026-12-24T02:56:12Z: VALID. All three levers GAIN by the registered rule: triangle merging -0.308 +- 0.019 ms, early break -0.081 +- 0.019 ms, stock refill -265 +- 18 ms on frames 2+3.
+- Chain 01:19:20Z to 02:56:12Z, rc=0. Package 30.0.3108.0, kit b958c717. Suites 126 PASS / 0 FAIL on arm64, x64 and x86, SRV steps 7 / 0, KEEPCHECK PASS. ModelViewer: 22 pixels differ from EXP3252 by more than 8, as in EXP3256.
+- INTERVENTION, not in the sealed kit: the first p0 did not start (3615 MB available, 3900 needed, 3700 after the wait). During the memory wait of its repeat, with no GravityMark process alive, ab-trim.ps1 was run once by hand: before=3551MB after=4046MB trimmed=19 failed=0. The architect ordered the same step.
+  So the absolute scores of this boot are not compared with older boots, only the runs with each other. No trim after that.
+- Judged runs, state = TRI / REFILL / EB, all VALID, none repeated:
+  p1 000 17.0114 ms, f2+f3 1.240 s, score 9710
+  p2 111 16.6596 ms, f2+f3 1.022 s, score 9934
+  p3 101 16.6351 ms, f2+f3 1.287 s, score 9924
+  p4 010 17.0616 ms, f2+f3 1.046 s, score 9696
+  p5 110 16.7293 ms, f2+f3 1.000 s, score 9893
+  p6 001 16.9859 ms, f2+f3 1.397 s, score 9715
+  p7 011 16.9439 ms, f2+f3 1.095 s, score 9758
+  p8 100 16.7467 ms, f2+f3 1.300 s, score 9866
+- TRI: scores 9719.8 to 9904.2 (+1.90 percent). EB: 9791.2 to 9832.8 (+0.42 percent). REFILL: 9803.8 to 9820.2 (+0.17 percent).
+- Frames 2+3 for REFILL: off 1240 / 1287 / 1397 / 1300 ms, on 1022 / 1046 / 1000 / 1095 ms.
+- Logged runs before them, not judged: p0b 000 16.9658 ms, f2+f3 1.517 s, 9724; r0 111 16.6548 ms, f2+f3 1.572 s, 9900. In this pair REFILL did not shorten frames 2+3.
+- APPLIED in r0: TRI rows=24 cleared=12, planet cleared, no row in p0b. REFILL refills=3 made=301 cut=0 in every on run, 0 refills in every off run. EB changed 7 kernels with fewer instructions and equal registers, 7aa43c6c 1084 to 1052 instructions and 7810 to 7634 bytes.
+  Compile rows of p0b equal the reference (0 of 177 differ); those of r0 differ for exactly these 7 kernels.
+- PICTURES: four pairs of p0b and r0, checked by eye by the architect: no seams, sparkle, holes or wrong mip levels. The frames of a pair are about 2 s apart, so this is not a pixel comparison.
+- Memory p1 to p8: lowest at a start 4295 MB, lowest during a run 857 MB (p2). Late frames over 100 ms: 0 in all runs.
+- CLEAN_END resets=0->0 tdr4101=0->0 bugcheck_lines=0->0 crashdumps=2->2. Host: the last build on the Mac was seen at 01:33:00Z, before the first run.
+- LIMITS: 3 degrees of freedom; a lever without effect passes a limit in about 6 of 100 cases, and EB is at about 4.3 standard errors. EB has no exact output gate yet; KIT-FLAG1 brings it at 603:5.
+- end=ROLLBACK, 3104 staged, guard ACCEPT, binds at the next boot.
+- NEXT (architect): KIT-FLAG1 with the exact gate for EB, then one KEEP boot with everything that gained on by default.
