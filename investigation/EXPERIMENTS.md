@@ -111587,3 +111587,23 @@ BENCH ADDENDUM (EXP3272):
 - The picture runs s1 and s2 come before the FULL runs f1 and f2.
 - The compile gates of this kit were tried on the real driver log of EXP3271 p2 (all eight on, tile cache off): reference check, levers, launch, triangle merging and deferred waits pass.
 - Launcher launch-kbd3272.sh sha256 d81252695fd6ec62 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f0e27f2c3.
+
+EXP3272 HARDWARE ACTUAL 2026-12-24T21:52:31Z: PASS, KEEP. 30.0.3119.0 is the standing package, two FULL runs 10153 and 10164, mean 10158.5.
+- Chain 20:47:00Z to 21:51:23Z, rc=0. Kit KIT-STD3119-1640072b9 (5e02fc3e), package AGX-S119-1640072b9-signed (ebf18a1a), m1n1 750619fa, Mu 170a91b4. Kit start 20:52:14Z, package bound 20:56:40Z.
+- Settle passed after 949 s of waiting. One trim before p1 (3858 MB available, 4303 MB after it).
+- FULL: f1 10153, f2 10164. Mean against 10092.0 (EXP3266, 3113): +0.66 %. Limits: keep from 9991.1, fail below 9890.2. No frame above 0.2 s after the first ten in f1 and f2.
+- Short runs: p1 62.661, p2 62.740 fps_frames. Perf gate PASS, worst +0.18 % against 62.551. The picture runs, not judged for speed: s1 62.755, s2 62.681.
+- Suites: arm64, x64 and x86 126 PASS / 0 FAIL each, and arm64 with all environment words 0 again 126 / 0. SRV steps 7 / 0 in all eight runs. D3D11, D3D9 6 / 0 and ModelViewer passed; its picture at 45 s looked right by eye.
+- Defaults: every one of the nine changes showed its line or receipt and its work in p1, p2 and s1 with nothing set. No reject line in 16 driver logs.
+- Pictures: s1 (defaults) against s2 (APPLE_AGX_SHARED_INDEX=0), six frames compared after the scene cut: PAIR IN, largest difference 0.9 % in sky and nebula, 0.6 % in the belt, all at 59.5 s; limit 3 %. The shared index change stays.
+- Compile: reference check PASS in p1 and p2 (176 rows equal, 1 by hit). Launch p1 span 9199.9 ms (limit 10572.0). Compile work 2705.5 ms over p1 and p2 (limit 2838.0), no p3.
+- Start, frames 2 + 3: f1 0.486 s, f2 0.494 s (GravityMark's own frame times), against 0.923 s and 0.915 s in EXP3266.
+- The short runs were slower there: p1 0.687, p2 0.670, s1 0.629, s2 0.590 s (from the driver log). EXP3266 had the same gap: 1.461 and 1.223 s in p1 and p2.
+- What differs between them: the short runs write the driver log (about 2 million lines, 271 MB unpacked in p2), the FULL runs write none. The two times also come from two sources. The short runs get faster from one to the next, FULL runs do not (f1 to f2 +0.008 s).
+- What does not explain it: available memory at the start was 4308 to 4418 MB in all six. No page was made in the foreground inside frames 2 and 3 in the four short runs. So the driver log is the likely cause and warm caches a part of it; no run separated the two.
+- Extra run after the KEEP, not judged: VALID, 62.652 fps_frames, 574 samples in 115 s. Local memory (WDDM segment 2): limit 311 MiB, peak 144, last 122 (EXP3266: 124 and 102). Pool: limit 4096 MiB, peak 2971, last 209.
+- Temperature: highest firmware reading of the boot 80 C after f2, limit 94.
+- Link: no loss; the new waiting and re-reading in the kit was not needed.
+- Health: resets 0, tdr4101 0, bugcheck lines 0, GPU faults 0, dwm.exe the same process, crash dumps unchanged at 2, clean end. After the extra run the receipts show no reset and no fault. Portal 2 and Counter-Strike not checked.
+- Alive at the end: display, storage, wired network and Wi-Fi, SSH.
+- Verdict: confirmed. 30.0.3119.0 with m1n1 750619fa is standing, 30.0.3113.0 is the fallback (STANDING.json 55e7b003, BASE-3119-bench). The package stays installed and the guest keeps running.
