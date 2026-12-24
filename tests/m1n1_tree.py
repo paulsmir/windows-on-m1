@@ -9,6 +9,7 @@ import atexit
 import os
 import shutil
 import tempfile
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,3 +47,14 @@ def m1n1_tree(root=ROOT):
 def m1n1_path(relative=""):
     """A path in that tree; the (missing) submodule path when there is none."""
     return (m1n1_tree() if available() else ROOT / "m1n1_windows") / relative
+
+
+def live_additive_source():
+    """The broker candidate with live additive publication (m1n1 7cce5a0e,
+    not in the production line): Q22_M1N1_SOURCE, else the m1n1 above."""
+    source = Path(os.environ.get("Q22_M1N1_SOURCE") or m1n1_path())
+    header = source / "src/hv_agx_gpuva_v5.h"
+    if "live_additive" not in header.read_text():
+        raise unittest.SkipTest(f"{source} has no live additive publication: "
+                                "set Q22_M1N1_SOURCE to m1n1 7cce5a0e")
+    return source

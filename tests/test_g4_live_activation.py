@@ -13,7 +13,7 @@ import unittest
 
 from test_g4_sysmem_broker import run, RENDER
 from test_apple_agx_pool_headroom import function
-from m1n1_tree import m1n1_path
+from m1n1_tree import live_additive_source
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED = ROOT / 'drivers/apple-agx/shared'
@@ -61,7 +61,7 @@ class LiveActivation(unittest.TestCase):
         malformed or stale replies. Actual broker dispatch, client, readers
         and G3 startup must agree without adding a second capability query.
         """
-        m1n1 = Path(os.environ.get('Q22_M1N1_SOURCE') or m1n1_path())
+        m1n1 = live_additive_source()
         with tempfile.TemporaryDirectory(prefix='q22c-start-') as tmp:
             d = Path(tmp)
             shutil.copytree(m1n1 / 'src', d / 'm1n1/src')
@@ -81,7 +81,7 @@ static struct hv_agx_gpuva_v5_wire gpuva_v5_wire;
             source += function(platform, 'gpuva_execute') + '\n#undef gpuva_v5\n'
             kmd = (RENDER / 'src/gpuva_g3_windows.c').read_text()
             names = ['AdmissionSysmemGpuMapRequested', 'AdmissionLiveAdditivePagingRequested']
-            if 'static BOOLEAN AdmissionGpuPrivateCachedRequested(' in kmd:
+            if 'static ULONG AdmissionGpuPrivateCachedRequested(' in kmd:
                 names.append('AdmissionGpuPrivateCachedRequested')  # GC experiment switch
             if 'static VOID AdmissionG3RecordLiveAdditiveState(' in kmd:
                 names.append('AdmissionG3RecordLiveAdditiveState')
