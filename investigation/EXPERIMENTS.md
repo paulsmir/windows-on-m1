@@ -110490,3 +110490,59 @@ EXP3256 HARDWARE ACTUAL 2026-12-24T01:16:41Z: LOSS. The geometry overlap is appl
 - Picture pairs p0 / r0 at 20, 60, 110 and 150 s: the architect found the geometry intact; the brightness differs because r0 is about 3 s ahead in the scene.
 - WHAT THIS DOES NOT SAY: which part of the frame gets longer with the overlap. No trace was taken.
 - NEXT: package 30.0.3108.0 with triangle merging, stock refill and early break in one boot, overlap off.
+
+EXP3257 HARDWARE BEFORE 2026-12-24T01:21:57Z:
+KIT-TR3108-80cb468ac BEFORE: triangle merging (TRI), stock refill (REFILL) and early break (EB) off / on inside ONE boot of 30.0.3108.0, never kept (architect order 2026-12-24; it replaces the 3107 kit, which was not run).
+Candidate 30.0.3108.0 = AGX-S108-80cb468ac-signed (source 80cb468ac4390358661e860ef4ecc4f76a438bb2), SHA256SUMS sha256 65a3609a044cb2a4b4da6caf1db585b8e10705b2ae1d63cd1532f618a7a7314a, build receipt d78083f9.
+Base = STANDING 30.0.3104.0 (BASE-3104-bench, sheet 12ce9459...) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change. Diff to the 3106 source: 16 files changed, 1815 insertions(+), 11 deletions(-) (KMD, UMD, compiler, tests).
+THREE VARIABLES in a balanced order: the process words APPLE_AGX_D3D12_TRI_MERGE and APPLE_AGX_EARLY_BREAK (1 = on, unset = off) and the device value Wom1PoolStockRefill (1 = on, absent = off).
+FIXED for the whole boot: Wom1Ov5TaWaiver off (absent): EXP3256 was a LOSS with it (mean frame 10 to 160 s +0.713 ms, mean score 9721.0 to 9334.0). Wom1PoolStockAhead and Wom1PoolParallel stay absent (both on by default).
+
+HYPOTHESIS TRI: with triangle merging allowed for pixel shaders whose only reason against it is automatic texture LOD, fewer pixel groups are shaded and every frame becomes shorter (architect's estimate 60 to 90 points, not measured).
+HYPOTHESIS REFILL: renewing the slab stock after 32 used slabs shortens frame 3 (ceiling 0.23 s, about 13 points).
+HYPOTHESIS EB: a loop that is left at the test that decides it makes the traversal kernel 7aa43c6c and four more kernels shorter (architect's ceiling 0.09 ms per frame, less is expected).
+WHY THIS HYPOTHESIS:
+1. Asahi's driver sets the bit that disables merging for every pixel shader with an automatic-LOD sample; the planet's pixel shader has one.
+2. EXP3253: with the stock on, frame 2 became about 1.16 s shorter but frame 3 about 0.2 s longer; the stock was used up before frame 3 and was not renewed.
+3. On the host the hot loop of 7aa43c6c falls from 574 to 542 instructions with EB; with the switch off 82 of 82 captured kernels are byte-identical (architect).
+ATOMIC CONTRACT: none -- three separate switches, each with its own evidence. TRI and EB act on the same measure, so they are separated by the balanced order, not by the measure.
+WINDOWS CONTRACT: unchanged. Direct3D does not promise a fixed number of pixel shader invocations; the pipeline statistics count may fall with TRI on. That is expected and recorded, not a failure. EB must not change any output.
+AGX/ASAHI CONTRACT: bit 26 of the fragment control word disables merging. It stays set for shaders with derivatives or quad operations of their own, multisampling, and written sample masks. EB uses only the loop control the compiler already emits.
+TRANSLATION: the linker clears the bit when automatic LOD is the only reason; the kernel pool renews its stock by use, by the same limits as before; the compiler moves the exit of a loop to the test that decides it.
+WHAT IS STILL UNKNOWN: how much merging saves in this scene, whether it changes the picture along triangle edges, whether the refill finds free large pages before frame 2, and how much of the shorter loop shows in the frame time.
+
+STEPS: gates, staging and launch as KIT-OV3106b. With ALL ON: suites arm64, x64, x86 126 / 0, each with receipt rows of TRI in its log, else the kit stops (both words are passed in one list, so a TRI row also shows that the list was read).
+SRV steps (default runs), D3D11, D3D9 and ModelViewer with both words on. A reset, event 4101 or bugcheck stops the kit.
+Settle. Then p0 (all off, warm-up) and r0 (all on): whole benchmarks with the UMD log and pictures of the window at 20, 60, 110 and 150 s of the scene. Then p1 to p8, whole benchmarks without a UMD log:
+TRI/REFILL/EB = 000 111 101 010 110 001 011 100. A new GravityMark process each time. No compiled kernel is shared between processes.
+APPLIED, from r0: TRI: rows measure-d3d12-tri-merge, their total of cleared links above 0, and pixel shader 428487dae22a5191 with outcome 1 (cleared); in p0 no row. REFILL: refills and slabs made in Wom1PoolStockRefillReceipt rise.
+EB: the compile row of 7aa43c6c has fewer instructions and fewer code bytes than in p0 at equal registers (host: 1084 to 1052 instructions, 7810 to 7634 bytes). All kernels that differ between p0 and r0 are listed.
+A lever that is not applied is reported NOT_APPLIED and not judged; the others are. If none is applied, the kit ends cleanly after r0.
+BEFORE EACH RUN: write or remove the value, read it back, wake the driver with a small D3D12 step and wait until its receipt shows the switch. Every switch read says absent only when the registry key answered.
+VALID RUN: the overlap receipt fits the boot, the script carries both right words, and the refill counters rise only with REFILL on. A run that is not VALID is repeated once.
+PICTURES: the kit checks only that each one exists and is not black or uniform. A bit-exact match is not expected with TRI on. The architect looks at the pairs for seams, sparkle or a wrong mip level along triangle edges; KEEP is decided only after that.
+NOT IN THIS KIT: an exact output gate for EB. The gate for the traversal at 603:5 belongs to the gate-list kits (replaced kernels, capture and judge); it would be new code here. EB needs that separate gate before any KEEP.
+READ PER RUN, no gate: frame time 10 to 70 s, score, late frames over 100 ms, refills cut, slabs taken from Windows, word 6 of Wom1PoolStockAheadReceipt (slabs given back unused), the lowest available memory.
+Compile rows of p0 must equal the reference; those of r0 differ for the kernels EB changes.
+RISK: REFILL takes up to about 208 MiB about 0.4 s earlier; if Windows clears its high-memory signal before frame 2, the whole stock goes back and frame 2 gets longer.
+KIT HOLD: when the kit stops on a defect of its own (the guest answers, and GPU resets, event 4101, bugcheck lines and crash dumps are as at the boot), it waits up to 15 minutes for a repaired, sealed kit before the restage.
+That kit goes on in the same boot; suites and runs that were finished and judged are not repeated. A verdict, a fault, a thermal stop, a full disk or a silent guest is never held.
+SETTLE after the boot: 2 minutes since the launch and 4 quiet minutes (Pavel's decision of 2026-12-08), cap 30.
+START GATE: 3900 MB, up to 120 s, then from 3700 MB marked GM_LOWMEM, below that no start.
+READING, registered: effect of a lever = mean of its four on runs minus mean of its four off runs; TRI and EB on the mean frame time 10 to 160 s, REFILL on frame 2 + frame 3.
+Standard error: from the residuals of a fit of the eight values with the mean, the three effects and a linear run-order term (3 degrees of freedom). The order is orthogonal: a linear drift does not enter any effect.
+GAIN = effect below zero by more than 3 standard errors. LOSS = above zero by more than 3. Else NOT_RESOLVED. With 3 degrees of freedom a lever without any effect still passes one of the two limits in about 6 of 100 cases.
+The run with all on (p2) is printed beside 9683.5 (the accepted 3104, 9693 / 9674), without a gate.
+EARLY END: a file KIT_END in the evidence folder ends the runs before the next GravityMark process; end receipts, switch removal and restage follow as usual and the result is INCONCLUSIVE.
+FAILURE CRITERIA: any KIT_STOP, GPU reset, event 4101, BUGCHECK, a crash dump, a run invalid twice.
+END: Wom1PoolStockRefill, Wom1Ov5TaWaiver, Wom1PoolStockAhead, Wom1PoolParallel and Wom1BrokerRun are removed and read back absent; STANDING 3104 restaged whatever the result (binds at the next boot).
+RECOVERY: guest unreachable -> recover-tr.sh <this experiment number> <before-body file> (in this kit) from the proxy: standing pair, the bound 3108, then FIRST both values are deleted and counted as 0, then 3108 is removed and STANDING 3104 staged with
+stage() of this kit, which deletes and counts them again. No other boot is judged before that. Older fallback 3103 (BASE-3103-bench).
+SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-tr.
+Run: CAND_DIR=<experiments>/AGX-S108-80cb468ac-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3257):
+- Kit KIT-TR3108-80cb468ac SHA256SUMS b958c7173684aff3a823879593a67ca076c19cfcfacd54d7ca55dc8eba1183df (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S108-80cb468ac-signed/package, SHA256SUMS 65a3609a044cb2a4b4da6caf1db585b8e10705b2ae1d63cd1532f618a7a7314a. Run: CAND_DIR=<experiments>/AGX-S108-80cb468ac-signed/package promo-boot.sh 3257 3256 EXP3256-ov (chain3257, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3256-ov guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3257.sh sha256 09dfbdb136c30e69 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 8bc9ec1ad.
