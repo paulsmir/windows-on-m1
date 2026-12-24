@@ -30,17 +30,25 @@ class RgbaBackbufferTests(unittest.TestCase):
 #define D3DKMDT_GDISURFACE_TEXTURE 1u /* d3dkmdt.h */
 #define D3DDDIFMT_A8R8G8B8 21u
 #define D3DDDIFMT_A8B8G8R8 32u
-struct Mip {unsigned TexelWidth,TexelHeight;};
+#define DXGI_FORMAT_B8G8R8A8_UNORM_SRGB 91u
+#define DXGI_FORMAT_A8_UNORM 65u
+#define D3D10_DDI_USAGE_DEFAULT 0u
+#define D3D10_DDI_BIND_SHADER_RESOURCE 8u
+#define D3D10_DDI_BIND_RENDER_TARGET 32u
+#define D3D10_DDI_RESOURCE_MISC_SHARED 2u
+#define D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT 8u
+#define D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE 0x20000u
+struct Mip {unsigned TexelWidth,TexelHeight,TexelDepth;};
 typedef struct {
  struct Mip *pMipInfoList;
- unsigned ResourceDimension,Format,MipLevels,ArraySize,BindFlags;
+ unsigned ResourceDimension,Format,MipLevels,ArraySize,BindFlags,Usage,MapFlags,MiscFlags;
  struct {unsigned Count,Quality;} SampleDesc;
  void *pInitialDataUP,*pPrimaryDesc;
 } D3D11DDIARG_CREATERESOURCE;
 '''
         test = r'''
 int main(void) {
- struct Mip mip={2560,1600};
+ struct Mip mip={2560,1600,1};
  D3D11DDIARG_CREATERESOURCE c={0};
  ADMISSION_UMD_DIRECT_FLIP_RESOURCE d={0};
  c.pMipInfoList=&mip;c.ResourceDimension=3;c.Format=28;

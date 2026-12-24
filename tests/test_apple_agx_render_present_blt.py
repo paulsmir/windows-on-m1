@@ -34,6 +34,7 @@ class PresentBltTests(unittest.TestCase):
 #include "render_present.h"
 #include "render_submission.h"
 #include "render_submit_trace.h"
+#include "mpo_contract.h"
 #include "apple_agx_dma_shadow.h"
 #define _Use_decl_annotations_
 #define APPLE_AGX_GPUVA_G3_QUALIFICATION
@@ -79,7 +80,17 @@ typedef struct {unsigned AllocationIndex,SlotId,DriverId,AllocationOffset,PatchO
 typedef struct {ADMISSION_OBJECT_DEVICE Object;} ADMISSION_DEVICE;
 typedef struct {ADMISSION_OBJECT_CONTEXT Object;struct {int Active;} SchedulerContext;
  void *GpuvaG3Process;int GpuvaG3Poisoned;} ADMISSION_RENDER_CONTEXT;
-typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;} ADMISSION_CONTEXT;
+typedef unsigned D3DDDIFORMAT;
+typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;
+ unsigned CommittedWidth,CommittedHeight,CommittedStride;} ADMISSION_CONTEXT;
+/* rc110: Object first, as in render_admission.h. */
+typedef struct {ADMISSION_ALLOCATION_OBJECT Object;ULONG ScanoutCapable;} ADMISSION_ALLOCATION_HANDLE;
+static BOOLEAN mpo_effective;
+static BOOLEAN AdmissionScanoutMpoEffective(ADMISSION_CONTEXT *c){(void)c;return mpo_effective;}
+static void AdmissionQueueMpoPublish(ADMISSION_CONTEXT *c){(void)c;}
+static BOOLEAN AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f){(void)c;return f==21u;}
+static BOOLEAN AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *c,unsigned w,unsigned h,unsigned stride){
+ (void)c;return w==2560u && h==1600u && stride==10240u;}
 typedef struct {unsigned Magic;ADMISSION_DEVICE *Device;unsigned RuntimeAllocation;
  ADMISSION_ALLOCATION_OBJECT *Allocation;int ReadOnly;} ADMISSION_OPEN_ALLOCATION;
 typedef struct {void *pDmaBuffer;unsigned DmaSize;void *pDmaBufferPrivateData;
@@ -154,10 +165,12 @@ int main(void){
  assert(sizeof(ADMISSION_PRESENT_OPEN_ENDPOINT)==64);
  assert(sizeof(DXGK_ALLOCATIONLIST)==24 && sizeof(DXGK_PRESENTALLOCATIONINFO)==32);
  assert(offsetof(DXGK_PRESENTALLOCATIONINFO,AllocationVirtualAddress)==8);
- ADMISSION_CONTEXT adapter={{ADMISSION_OBJECT_ADAPTER_MAGIC,1,1},1};
+ ADMISSION_CONTEXT adapter={{ADMISSION_OBJECT_ADAPTER_MAGIC,1,1,0},1,2560,1600,10240};
  ADMISSION_DEVICE device={{ADMISSION_OBJECT_DEVICE_MAGIC,2,&adapter.ObjectAdapter,0,1,2}};
  ADMISSION_RENDER_CONTEXT context={{ADMISSION_OBJECT_CONTEXT_MAGIC,2,&device.Object,0,0,1,0},{1},NULL,0};
- ADMISSION_ALLOCATION_OBJECT src={0},dst={0};
+ ADMISSION_ALLOCATION_HANDLE src_handle={0},dst_handle={0};
+#define src src_handle.Object
+#define dst dst_handle.Object
  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,1,&src.Description));
  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,0,&dst.Description));
  src.Magic=dst.Magic=ADMISSION_ALLOCATION_OBJECT_MAGIC;
@@ -322,6 +335,11 @@ int main(void){
  DXGKARG_PRESENT flip={0};
  flip.pAllocationInfo=flip_info;flip.NumSrcAllocations=1;
  flip.Flags.Value=0x4;
+ /* 45c5341ac: only a scan-out-capable linear allocation of the committed mode. */
+ assert(AdmissionDdiPresent(&context,&flip)==STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE);
+ src_handle.ScanoutCapable=1;adapter.CommittedWidth=1280;
+ assert(AdmissionDdiPresent(&context,&flip)==STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE);
+ adapter.CommittedWidth=2560;
  NTSTATUS plain_flip=AdmissionDdiPresent(&context,&flip);
  assert(plain_flip==STATUS_SUCCESS);
  flip.Flags.Value=0xC;
@@ -332,6 +350,10 @@ int main(void){
  assert(AdmissionDdiPresent(&context,&mmio)==STATUS_SUCCESS);
  mmio.Flags.Value=0x4;
  assert(AdmissionDdiPresent(&context,&mmio)==STATUS_SUCCESS);
+ /* PF-1: the MPO form (0x100c) only while MPO is reported. */
+ mmio.Flags.Value=0x100c;
+ assert(AdmissionDdiPresent(&context,&mmio)==STATUS_INVALID_PARAMETER);
+ mpo_effective=1;assert(AdmissionDdiPresent(&context,&mmio)==STATUS_SUCCESS);mpo_effective=0;
  flip.Flags.Value=0x8; /* FlipWithNoWait alone is not a flip */
  assert(AdmissionDdiPresent(&context,&flip)==STATUS_INVALID_PARAMETER);
  flip.Flags.Value=0x14; /* other modifiers stay unsupported */
@@ -347,6 +369,6 @@ int main(void){
             subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror',
                             '-fsanitize=address,undefined','-I',str(RENDER/'include'),'-I',str(SHARED/'include'),str(program),
                             str(RENDER/'src/render_allocation.c'),str(RENDER/'src/render_present.c'),
-                            str(RENDER/'src/render_submission.c'),
+                            str(RENDER/'src/render_submission.c'),str(RENDER/'src/mpo_contract.c'),
                             str(SHARED/'src/apple_agx_dma_shadow.c'),'-o',str(binary)],check=True)
             subprocess.run([str(binary)],check=True)

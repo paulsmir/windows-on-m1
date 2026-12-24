@@ -47,7 +47,7 @@ int main(void) {
   APPLE_AGX_DYNAMIC_JOB job;
   ADMISSION_DYNAMIC_OVERLAY_BINDINGS bindings = {
       1u, 2u, 3u, 9u, 10u, 4u, 5u, 6u, 7u, 8u,
-      0u, 0u, 0u, 0u, 0u, 0u, 0ULL, {0}};
+      0u, 0u, 0u, 0u, 0u, 0u, 0u, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, {0}};
   ADMISSION_DYNAMIC_DMA_VIEW view;
   ADMISSION_GDI_PREPARED prepared;
   APPLE_AGX_U32 total = 0u;
