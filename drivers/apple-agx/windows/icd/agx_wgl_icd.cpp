@@ -59,7 +59,22 @@ typedef struct AGX_WGL_ADAPTER {
   AGX_WIN32_ASAHI_OWNER_OPS OwnerOperations;
   struct pipe_screen *Screen;
   HRESULT Failure;
+  UINT Step;           /* AGX_WGL_STEP_*: the step that failed */
+  NTSTATUS StepStatus; /* what the kernel answered to a step of our own */
 } AGX_WGL_ADAPTER;
+
+/* OBS-GAMES 2026-12-24: a refused screen makes opengl32 render with
+ * Microsoft's software OpenGL 1.1, and the line carried no reason. */
+enum {
+  AGX_WGL_STEP_THUNKS = 1,     /* a gdi32 D3DKMT export is missing */
+  AGX_WGL_STEP_OPEN_ADAPTER,   /* D3DKMTOpenAdapterFromHdc */
+  AGX_WGL_STEP_CREATE_DEVICE,  /* D3DKMTCreateDevice: see Wom1DeviceGate */
+  AGX_WGL_STEP_BRIDGE,         /* bridge handles */
+  AGX_WGL_STEP_RUNTIME_ADAPTER, /* device info size, version or content */
+  AGX_WGL_STEP_RUNTIME_DEVICE, /* context, paging queue, fence */
+  AGX_WGL_STEP_SCREEN,         /* the Mesa screen */
+  AGX_WGL_STEP_RESOURCE_CREATE
+};
 
 static AGX_WGL_ADAPTER *AgxWgl;
 
@@ -196,27 +211,68 @@ static void wgl_note(const char *stage, HRESULT status) {
   AdmissionUmdDiagnostic(stage, status, values, 1u);
 }
 
+/* reject-wgl-screen-create: failed bridge op (AGX_KMT_GPUVA_OP), step, NTSTATUS
+ * of our own D3DKMT call, NTSTATUS of the failed bridge op, device info
+ * version and size this DLL was built with, adapter LUID low. */
+static void wgl_screen_refusal(const AGX_WGL_ADAPTER *a, HRESULT status) {
+  UINT values[7] = {(UINT)a->Bridge.Receipt.LastFailedOp, a->Step,
+                    (UINT)a->StepStatus,
+                    (UINT)a->Bridge.Receipt.LastFailedStatus,
+                    AGX_WIN32_DEVICE_INFO_VERSION,
+                    (UINT)sizeof(a->Runtime.DeviceInfo), a->Luid.LowPart};
+  AdmissionUmdDiagnostic("reject-wgl-screen-create", status, values, 7u);
+}
+
+/* One line per kernel call of open_adapter, once per process. Open: NTSTATUS,
+ * GetObjectType of the DC (3 display, 10 memory), its window and whether that is
+ * visible, DC width and height, adapter handle, LUID, VidPn source. */
+static void wgl_open_note(const AGX_WGL_ADAPTER *a, HDC hdc, NTSTATUS status) {
+  HWND window = WindowFromDC(hdc);
+  UINT values[10] = {(UINT)status, GetObjectType(hdc), (UINT)(UINT_PTR)window,
+                     window ? (UINT)IsWindowVisible(window) : 0u,
+                     (UINT)GetDeviceCaps(hdc, HORZRES),
+                     (UINT)GetDeviceCaps(hdc, VERTRES), a->AdapterHandle,
+                     a->Luid.LowPart, (UINT)a->Luid.HighPart, a->VidPnSourceId};
+  AdmissionUmdDiagnostic(status < 0 ? "reject-wgl-open-adapter" : "wgl-open-adapter",
+                         AgxKmtGpuvaResult(status), values, 10u);
+}
+
+/* Create: NTSTATUS, adapter handle, device handle. The KMD's own answer and
+ * the live device count are in Wom1DeviceGate. */
+static void wgl_device_note(const AGX_WGL_ADAPTER *a, NTSTATUS status) {
+  UINT values[3] = {(UINT)status, a->AdapterHandle, a->DeviceHandle};
+  AdmissionUmdDiagnostic(status < 0 ? "reject-wgl-create-device" : "wgl-create-device",
+                         AgxKmtGpuvaResult(status), values, 3u);
+}
+
 static HRESULT open_adapter(AGX_WGL_ADAPTER *a, HDC hdc) {
   HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
   D3DKMT_OPENADAPTERFROMHDC open;
   D3DKMT_CREATEDEVICE create;
   NTSTATUS status;
+  a->Step = AGX_WGL_STEP_THUNKS;
   if (!gdi || !AgxKmtThunksLoad(&a->Kmt)) return E_NOINTERFACE;
   *(FARPROC *)&a->OpenAdapterFromHdc = GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc");
   *(FARPROC *)&a->CreateDevice = GetProcAddress(gdi, "D3DKMTCreateDevice");
   if (!a->OpenAdapterFromHdc || !a->CreateDevice) return E_NOINTERFACE;
   ZeroMemory(&open, sizeof(open));
   open.hDc = hdc;
-  status = a->OpenAdapterFromHdc(&open);
+  a->Step = AGX_WGL_STEP_OPEN_ADAPTER;
+  status = a->StepStatus = a->OpenAdapterFromHdc(&open);
+  if (status >= 0) {
+    a->AdapterHandle = open.hAdapter;
+    a->Luid = open.AdapterLuid;
+    a->VidPnSourceId = open.VidPnSourceId;
+  }
+  wgl_open_note(a, hdc, status);
   if (status < 0) return AgxKmtGpuvaResult(status);
-  a->AdapterHandle = open.hAdapter;
-  a->Luid = open.AdapterLuid;
-  a->VidPnSourceId = open.VidPnSourceId;
   ZeroMemory(&create, sizeof(create));
   create.hAdapter = open.hAdapter;
-  status = a->CreateDevice(&create);
+  a->Step = AGX_WGL_STEP_CREATE_DEVICE;
+  status = a->StepStatus = a->CreateDevice(&create);
+  if (status >= 0) a->DeviceHandle = create.hDevice;
+  wgl_device_note(a, status);
   if (status < 0) return AgxKmtGpuvaResult(status);
-  a->DeviceHandle = create.hDevice;
   return S_OK;
 }
 
@@ -225,8 +281,10 @@ static HRESULT open_adapter(AGX_WGL_ADAPTER *a, HDC hdc) {
 static HRESULT open_runtime(AGX_WGL_ADAPTER *a) {
   D3D10DDIARG_OPENADAPTER open;
   D3D10DDIARG_CREATEDEVICE create;
-  HRESULT result = AgxKmtGpuvaBridgeInitialize(&a->Bridge, &a->Kmt,
-                                               a->AdapterHandle, a->DeviceHandle);
+  HRESULT result;
+  a->Step = AGX_WGL_STEP_BRIDGE;
+  result = AgxKmtGpuvaBridgeInitialize(&a->Bridge, &a->Kmt,
+                                       a->AdapterHandle, a->DeviceHandle);
   if (FAILED(result)) return result;
   a->Bridge.Receipt.ScanWaits = wgl_deep_diagnostics();
   ZeroMemory(&open, sizeof(open));
@@ -234,6 +292,7 @@ static HRESULT open_runtime(AGX_WGL_ADAPTER *a) {
   open.Interface = D3DWDDM1_3_DDI_INTERFACE_VERSION;
   open.Version = D3DWDDM1_3_DDI_BUILD_VERSION;
   open.pAdapterCallbacks = &a->Bridge.AdapterCallbacks;
+  a->Step = AGX_WGL_STEP_RUNTIME_ADAPTER;
   result = AdmissionUmdRuntimeAdapterInitialize(&a->Runtime, &open);
   if (FAILED(result)) return result;
   ZeroMemory(&create, sizeof(create));
@@ -244,6 +303,7 @@ static HRESULT open_runtime(AGX_WGL_ADAPTER *a) {
   create.pKTCallbacks = &a->Bridge.DeviceCallbacks;
   create.p11UMCallbacks = &a->Bridge.CoreCallbacks;
   create.DXGIBaseDDI.pDXGIBaseCallbacks = &a->Bridge.DxgiCallbacks;
+  a->Step = AGX_WGL_STEP_RUNTIME_DEVICE;
   return AdmissionUmdRuntimeDeviceInitialize(&a->Device, &a->Runtime, &create);
 }
 
@@ -265,6 +325,7 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
   result = open_adapter(a, hdc);
   if (SUCCEEDED(result)) result = open_runtime(a);
   if (SUCCEEDED(result)) {
+    a->Step = AGX_WGL_STEP_SCREEN;
     a->Owner.Device = &a->Device;
     a->Owner.Backend = &a->Backend;
     /* Every Mesa WGL pixel format has depth: GL windows submit ZLS. */
@@ -274,9 +335,10 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
         &a->OwnerOperations, &a->Owner, AdmissionUmdAsahiBatchOperations());
     if (!a->Screen)
       result = FAILED(a->Device.LastScreenError) ? a->Device.LastScreenError : E_FAIL;
-    else if (!a->Screen->resource_create)
+    else if (!a->Screen->resource_create) {
+      a->Step = AGX_WGL_STEP_RESOURCE_CREATE;
       result = E_NOINTERFACE;
-    else {
+    } else {
       AgxWglResourceCreate = a->Screen->resource_create;
       a->Screen->resource_create = wgl_resource_create;
       /* EXP1183: merge GL multi-draws before Asahi splits them per draw. */
@@ -285,7 +347,8 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
     }
   }
   a->Failure = result;
-  wgl_note(SUCCEEDED(result) ? "wgl-screen-create" : "reject-wgl-screen-create", result);
+  if (SUCCEEDED(result)) wgl_note("wgl-screen-create", result);
+  else wgl_screen_refusal(a, result);
   /* G2 HW3 receipt-only: which present callbacks opengl32 handed the ICD
    * (DrvSetCallbackProcs, before the first context): PresentBuffers,
    * GetAdapterLuid, CheckFullscreenSupport, PresentToRedirectionSurface,

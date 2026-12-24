@@ -1973,11 +1973,13 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
     }
   }
   if(!success) {
-    UINT values[9]={step,(UINT)download,(UINT)(slot->CanonicalGpuVa>>32),
+    /* The last value is what the kernel answered the last escape. */
+    UINT values[10]={step,(UINT)download,(UINT)(slot->CanonicalGpuVa>>32),
         (UINT)slot->CanonicalGpuVa,(UINT)slot->Bytes,(UINT)lock_hr,
         (UINT)temporary | ((UINT)locked<<1) | ((UINT)(address!=NULL)<<2) |
         ((UINT)slot->Mapped<<3) | ((UINT)slot->Borrowed<<4),
-        (UINT)payload->ProcessGeneration,(UINT)payload->MappingGeneration};
+        (UINT)payload->ProcessGeneration,(UINT)payload->MappingGeneration,
+        (UINT)device->GpuvaFailure};
     AdmissionUmdDiagnostic("reject-copy-slot",E_FAIL,values,ARRAYSIZE(values));
     va_dump(device,slot->Token,slot->CanonicalGpuVa,slot->KernelAllocation);
   }

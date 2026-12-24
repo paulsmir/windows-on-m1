@@ -118,3 +118,6 @@ static NTSTATUS AdmissionDdiResetEngine(HANDLE c,DXGKARG_RESETENGINE*a){(void)a;
 #define ADMISSION_GPU_RESET_ADAPTER 2u
 static NTSTATUS AdmissionResetEngineEntry(HANDLE c,DXGKARG_RESETENGINE*a,ULONG e){(void)e;return AdmissionDdiResetEngine(c,a);}
 static void AdmissionPlatformRuntimeTdrHaltObserve(ADMISSION_CONTEXT*c,int*o){(void)c;(void)o;} /* TDR-H0, switch off */
+/* Run for real in test_paging_reset_discard.py. */
+static void AdmissionPagingDiscardUnsubmitted(ADMISSION_CONTEXT*c,BOOLEAN restart){(void)c;(void)restart;}
+static void AdmissionRecordPagingDiscard(ADMISSION_CONTEXT*c){(void)c;}

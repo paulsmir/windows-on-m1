@@ -105,6 +105,10 @@ static void AdmissionPlatformRuntimeTdrHaltObserve(ADMISSION_CONTEXT *c,int *o){
 static LONG InterlockedExchange(LONG *p,LONG v){LONG old=*p;*p=v;return old;}
 static void KeAcquireSpinLock(int *p,KIRQL *old){assert(!*p);*p=1;*old=0;}
 static void KeReleaseSpinLock(int *p,KIRQL old){assert(*p&&!old);*p=0;}
+#define FALSE 0
+static unsigned discards;
+static void AdmissionPagingDiscardUnsubmitted(ADMISSION_CONTEXT *c,int restart){
+ assert(!restart&&c->PagingAdapterResetting&&!c->SchedulerLock);++discards;}
 static NTSTATUS AdmissionScanoutSetTimelinePaused(ADMISSION_CONTEXT *c,int paused){assert(c->PagingAdapterResetting&&paused);return 0;}
 static NTSTATUS AdmissionResetEngineEntry(ADMISSION_CONTEXT *c,DXGKARG_RESETENGINE *r,unsigned entry){
  assert(c->PagingAdapterResetting&&entry==ADMISSION_GPU_RESET_ADAPTER);
@@ -115,7 +119,8 @@ int main(void){
  for(fail_second=0;fail_second<2;++fail_second){
  ADMISSION_CONTEXT c={0};c.LiveAdditivePaging=1;calls=0;
  c.Scheduler.LastSubmittedFence=41;c.PagingScheduler.LastSubmittedFence=99;
- int s=AdmissionDdiResetFromTimeout(&c);assert(calls==2);
+ discards=0;
+ int s=AdmissionDdiResetFromTimeout(&c);assert(calls==2&&discards==(fail_second?0u:1u));
  if(fail_second){assert(s<0&&c.PagingAdapterResetting&&c.PagingScheduler.CompletedFence==0);}
  else {assert(s==0&&!c.PagingAdapterResetting&&c.Scheduler.CompletedFence==41&&c.PagingScheduler.CompletedFence==99);}
  }

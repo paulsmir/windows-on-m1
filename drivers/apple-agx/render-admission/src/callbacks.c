@@ -41,35 +41,50 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateDevice(
   ADMISSION_DEVICE *device;
   ULONG flags;
 
+/* Each refusal is named in Wom1DeviceGate: the runtimes hide it (OpenGL falls
+ * back to software, D3D12 throws before the UMD sees a device). */
+#define CREATE_DEVICE_REFUSE(Reason, Status) do { \
+    AdmissionRecordDeviceGate(adapter, Args, (Reason), (Status)); \
+    return (Status); } while (0)
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   AdmissionRecordGpuvaG3DeviceInput(
       adapter == NULL ? NULL : adapter->PhysicalDeviceObject, Args,
       KeGetCurrentIrql());
 #endif
-  if (adapter == NULL || !adapter->Started || Args == NULL)
-    return STATUS_INVALID_PARAMETER;
+  if (adapter == NULL || Args == NULL)
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_ARGUMENTS,
+                         STATUS_INVALID_PARAMETER);
+  if (!adapter->Started)
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_NOT_STARTED,
+                         STATUS_INVALID_PARAMETER);
 #if !defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   if (Args->Pasid != 0 || Args->hKmdProcess != NULL)
-    return STATUS_INVALID_PARAMETER;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_ARGUMENTS,
+                         STATUS_INVALID_PARAMETER);
 #else
   /* PASID is OS-owned process metadata, not an SVM requirement on this GPU. */
 #endif
   flags = Args->Flags.Value;
   if ((flags & ~ADMISSION_DEVICE_VALID_FLAGS) != 0u)
-    return STATUS_NOT_SUPPORTED;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_FLAGS, STATUS_NOT_SUPPORTED);
   /* VidSch supplies no runtime device handle for its SystemDevice. The
    * returned driver-owned object still has the normal lifetime/ownership. */
   if (Args->hDevice == NULL && (flags & ADMISSION_DEVICE_SYSTEM) == 0u)
-    return STATUS_INVALID_PARAMETER;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_RUNTIME_HANDLE,
+                         STATUS_INVALID_PARAMETER);
   device = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*device),
                            ADMISSION_POOL_TAG);
   if (device == NULL)
-    return STATUS_INSUFFICIENT_RESOURCES;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_POOL,
+                         STATUS_INSUFFICIENT_RESOURCES);
   RtlZeroMemory(device, sizeof(*device));
   if (!AdmissionObjectsCreateDevice(&adapter->ObjectAdapter, Args->hDevice,
                                     flags, &device->Object)) {
+    /* Every argument was checked above, so this is the count (or an adapter
+     * that is stopping): never reported as a bad argument. */
     ExFreePoolWithTag(device, ADMISSION_POOL_TAG);
-    return STATUS_INVALID_PARAMETER;
+    CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_OBJECTS,
+                         STATUS_INSUFFICIENT_RESOURCES);
   }
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   {
@@ -78,7 +93,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateDevice(
     if (!NT_SUCCESS(status)) {
       (void)AdmissionObjectsDestroyDevice(&device->Object);
       ExFreePoolWithTag(device, ADMISSION_POOL_TAG);
-      return status;
+      CREATE_DEVICE_REFUSE(ADMISSION_DEVICE_GATE_PROCESS, status);
     }
   }
 #endif
@@ -87,6 +102,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateDevice(
    * starting this adapter, i.e. after VidMm budgeted it: confirm once. */
   if ((flags & ADMISSION_DEVICE_SYSTEM) == 0u)
     AdmissionMemoryPoolRestartConfirm(adapter);
+  AdmissionRecordDeviceGate(adapter, Args, ADMISSION_DEVICE_GATE_ADMITTED,
+                            STATUS_SUCCESS);
+#undef CREATE_DEVICE_REFUSE
   return STATUS_SUCCESS;
 }
 

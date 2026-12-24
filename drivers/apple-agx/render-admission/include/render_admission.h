@@ -959,8 +959,33 @@ typedef struct _ADMISSION_START_POLICY_RUNTIME {
   PIO_WORKITEM WorkItem;
 } ADMISSION_START_POLICY_RUNTIME;
 
+/* Wom1DeviceGate v1, 64 bytes, REG_BINARY. Live devices and the last refusal
+ * of DxgkDdiCreateDevice; the refusal fields stay after later successes.
+ * Receipt only: two refusals at once may mix their Refused* words. */
+typedef struct _ADMISSION_DEVICE_GATE_RECEIPT {
+  ULONG Version, Bytes;
+  ULONG Live, Peak, Created, Destroyed;
+  volatile LONG Refused;
+  ULONG RefusedReason; /* ADMISSION_DEVICE_GATE_* */
+  ULONG RefusedStatus, RefusedFlags, RefusedProcessId, RefusedLive;
+  ULONGLONG RefusedQpc, Qpc;
+} ADMISSION_DEVICE_GATE_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_DEVICE_GATE_RECEIPT) == 64);
+
+/* Wom1PagingDiscard v1, 48 bytes, REG_BINARY, written by
+ * DxgkDdiRestartFromTimeout: the built paging records Windows never submitted
+ * across adapter resets (built before the reset, built in its cleanup). */
+typedef struct _ADMISSION_PAGING_DISCARD_RECEIPT {
+  ULONG Version, Bytes;
+  ULONG Resets, Restarts;
+  ULONG LastAtReset, LastAtRestart, Total, Reserved;
+  ULONGLONG Seq, Qpc;
+} ADMISSION_PAGING_DISCARD_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_PAGING_DISCARD_RECEIPT) == 48);
+
 typedef struct _ADMISSION_CONTEXT {
   ADMISSION_OBJECT_ADAPTER ObjectAdapter;
+  ADMISSION_DEVICE_GATE_RECEIPT DeviceGate;
   ADMISSION_MEMORY_CONTRACT Memory;
   PVOID MemoryRuntime;
   /* M2-f2: segment-3 pool (Windows memory the KMD allocated at start). */
@@ -1143,6 +1168,10 @@ typedef struct _ADMISSION_CONTEXT {
   /* R161: records encoded by BuildPagingBuffer but not yet handed to
    * SubmitCommand; their memory effects are still pending. */
   volatile LONG PagingRecordsUnsubmitted;
+  /* Records up to this Seq were built before the last adapter reset ended:
+   * no longer counted above, also when Windows submits one later. */
+  ULONGLONG PagingDiscardedSeq;
+  ADMISSION_PAGING_DISCARD_RECEIPT PagingDiscard;
   ADMISSION_PAGING_RECORD PagingRecords[ADMISSION_MAX_PAGING_RECORDS];
   ULONG PagingRecordCount;
   ULONG PresentCopyBytes;
@@ -1819,6 +1848,10 @@ void AdmissionRecordGpuvaG3CreateInput(
 void AdmissionRecordGpuvaG3DeviceInput(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_opt_ const DXGKARG_CREATEDEVICE *Args, KIRQL CurrentIrql);
+void AdmissionRecordPagingDiscard(_In_ ADMISSION_CONTEXT *Context);
+void AdmissionRecordDeviceGate(
+    _Inout_opt_ struct _ADMISSION_CONTEXT *Context,
+    _In_opt_ const DXGKARG_CREATEDEVICE *Args, ULONG Reason, NTSTATUS Status);
 void AdmissionRecordGpuvaG3ContextInput(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_opt_ const DXGKARG_CREATECONTEXT *Args, KIRQL CurrentIrql);
@@ -2420,6 +2453,8 @@ void AdmissionPagingQueueActive(_In_ ADMISSION_CONTEXT *Context);
 void AdmissionPagingUpdateIdleLocked(_In_ ADMISSION_CONTEXT *Context);
 void AdmissionPagingNoteEncoded(_In_ ADMISSION_CONTEXT *Context, _In_ UINT Records);
 BOOLEAN AdmissionPagingQuiescent(_In_ ADMISSION_CONTEXT *Context);
+void AdmissionPagingDiscardUnsubmitted(_Inout_ ADMISSION_CONTEXT *Context,
+                                       _In_ BOOLEAN Restart);
 NTSTATUS AdmissionMemoryRuntimeExecutePresent(_In_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
     _Out_ ULONGLONG *BytesCopied);

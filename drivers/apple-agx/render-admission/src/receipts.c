@@ -2015,6 +2015,52 @@ _Use_decl_annotations_ void AdmissionRecordGpuvaG3DeviceInput(
   ZwClose(key);
 }
 
+_Use_decl_annotations_ void AdmissionRecordPagingDiscard(
+    ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key)))
+    return;
+  WriteBinary(key, L"Wom1PagingDiscard", &Context->PagingDiscard,
+              sizeof(Context->PagingDiscard));
+  ZwClose(key);
+}
+
+_Use_decl_annotations_ void AdmissionRecordDeviceGate(
+    ADMISSION_CONTEXT *Context, const DXGKARG_CREATEDEVICE *Args, ULONG Reason,
+    NTSTATUS Status) {
+  ADMISSION_DEVICE_GATE_RECEIPT *gate, receipt;
+  LARGE_INTEGER now;
+  HANDLE key = NULL;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  gate = &Context->DeviceGate;
+  now = KeQueryPerformanceCounter(NULL);
+  if (Reason != ADMISSION_DEVICE_GATE_ADMITTED) {
+    gate->RefusedReason = Reason;
+    gate->RefusedStatus = (ULONG)Status;
+    gate->RefusedFlags = Args == NULL ? MAXULONG : Args->Flags.Value;
+    gate->RefusedProcessId = HandleToULong(PsGetCurrentProcessId());
+    gate->RefusedLive = Context->ObjectAdapter.DeviceCount;
+    gate->RefusedQpc = (ULONGLONG)now.QuadPart;
+    InterlockedIncrement(&gate->Refused);
+  }
+  receipt = *gate;
+  receipt.Version = 1u;
+  receipt.Bytes = sizeof(receipt);
+  receipt.Live = Context->ObjectAdapter.DeviceCount;
+  receipt.Peak = Context->ObjectAdapter.DevicePeak;
+  receipt.Created = Context->ObjectAdapter.DevicesCreated;
+  receipt.Destroyed = Context->ObjectAdapter.DevicesDestroyed;
+  receipt.Qpc = (ULONGLONG)now.QuadPart;
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key)))
+    return;
+  WriteBinary(key, L"Wom1DeviceGate", &receipt, sizeof(receipt));
+  ZwClose(key);
+}
+
 _Use_decl_annotations_ void AdmissionRecordGpuvaG3ContextInput(
     PDEVICE_OBJECT DeviceObject, const DXGKARG_CREATECONTEXT *Args,
     KIRQL CurrentIrql) {

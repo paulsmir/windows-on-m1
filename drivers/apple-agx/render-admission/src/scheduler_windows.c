@@ -997,6 +997,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiResetFromTimeout(HANDLE Adapter) {
       context->PagingScheduler.LastAbortedFence = 0u;
     }
     KeReleaseSpinLock(&context->SchedulerLock, oldIrql);
+    AdmissionPagingDiscardUnsubmitted(context, FALSE);
     InterlockedExchange(&context->PagingAdapterResetting, 0);
   }
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
@@ -1011,6 +1012,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRestartFromTimeout(HANDLE Adapter) {
       InterlockedCompareExchange(&context->SchedulerInitialized, 0, 0) == 0 ||
       InterlockedCompareExchange(&context->SchedulerFaulted, 0, 0) != 0)
     return STATUS_DEVICE_NOT_READY;
+  AdmissionPagingDiscardUnsubmitted(context, TRUE);
+  AdmissionRecordPagingDiscard(context);
   return AdmissionScanoutSetTimelinePaused(context, FALSE);
 }
 
