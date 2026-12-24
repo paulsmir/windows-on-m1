@@ -485,6 +485,44 @@ static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
   return disabled;
 }
 
+/* Device value Wom1PagingIndexGrow (REG_DWORD, absent or 0 off, else on):
+ * the frame and backing lookups of page-table updates use an index that
+ * grows with its entries (apple_agx_gpuva_g3_graph.h). */
+static BOOLEAN AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN on = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1PagingIndexGrow");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data != 0u)
+    on = TRUE;
+  ZwClose(key);
+  return on;
+}
+
+/* Under state->Lock. */
+static VOID AdmissionG3PagingIndexApply(ADMISSION_G3_STATE *State, BOOLEAN Grow) {
+  APPLE_AGX_GPUVA_G3_REGISTRY *registry = &State->Registry;
+  if ((registry->IndexGrow != 0u) == (Grow != FALSE)) return;
+  AppleAgxGpuvaG3RegistrySetIndexGrow(registry, Grow != FALSE,
+                                      AdmissionG3FreeNode, NULL);
+  registry->FramePeak = registry->FrameCount;
+  registry->BackingPeak = 0ULL;
+}
+
 /* PASSIVE_LEVEL startup only, before process creation. Accepted means the
  * capability enabled adapter topology; each process still negotiates later.
  * QWORDs: version, bytes, requested, queried, answered, status (UINT_MAX if
@@ -564,6 +602,8 @@ NTSTATUS AdmissionGpuvaG3Start(ADMISSION_CONTEXT *context) {
   AdmissionG3AttachMailbox(state);
   if (!AdmissionBrokerRunDisabled(context))
     (void)AppleAgxGpuvaV5ClientEnableRuns(&state->Client);
+  AppleAgxGpuvaG3RegistrySetIndexGrow(&state->Registry,
+      AdmissionPagingIndexGrowOn(context) != FALSE, AdmissionG3FreeNode, NULL);
   context->GpuvaG3State = state;
   return STATUS_SUCCESS;
 }
@@ -587,6 +627,8 @@ NTSTATUS AdmissionGpuvaG3Stop(ADMISSION_CONTEXT *context) {
     return STATUS_DEVICE_BUSY;
   }
   AdmissionG3DetachMailbox(state);
+  AppleAgxGpuvaG3RegistrySetIndexGrow(&state->Registry, false,
+                                      AdmissionG3FreeNode, NULL);
   context->GpuvaG3State = NULL;
   ExReleaseFastMutex(&state->Lock);
   ExFreePoolWithTag(state, ADMISSION_POOL_TAG);
@@ -3142,6 +3184,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   ADMISSION_G3_PROCESS *process;
   ADMISSION_SCANOUT_MEMORY_VIEW local_view;
   NTSTATUS status;
+  BOOLEAN pagingIndexGrow;
   KIRQL irql = KeGetCurrentIrql();
   AdmissionRecordGpuvaG3CreateInput(
       adapter == NULL ? NULL : adapter->PhysicalDeviceObject, Args,
@@ -3230,7 +3273,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
     status = STATUS_INVALID_DEVICE_STATE;
     goto Fail;
   }
+  pagingIndexGrow = AdmissionPagingIndexGrowOn(adapter);
   ExAcquireFastMutex(&state->Lock);
+  AdmissionG3PagingIndexApply(state, pagingIndexGrow);
   if (state->NextProcessId == MAXULONGLONG) {
     ExReleaseFastMutex(&state->Lock);
     status = STATUS_INTEGER_OVERFLOW;
@@ -4644,6 +4689,52 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   ExReleaseFastMutex(&state->Lock);
   RtlInitUnicodeString(&name, L"Wom1BrokerRunReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, runs, sizeof(runs));
+}
+
+/* A changed Wom1PagingIndexGrow takes effect when a process is created and
+ * here (a busy lock: at the next export). Wom1PagingIndexReceipt, QWORDs: 0 version, 1 bytes, 2 switch in
+ * effect, 3 frames now, 4 most frames and 5 most backings of one process
+ * since the switch last changed, 6 buckets of the frame index now, then
+ * totals since the driver started: 7 indices grown, 8 refused for want of
+ * memory, 9 entries moved, 10 us in moves; 11 bytes of grown indices now;
+ * totals again: 12 UpdatePageTable calls, 13 their us, 14 their entries. */
+VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
+  ADMISSION_G3_STATE *state;
+  APPLE_AGX_GPUVA_G3_REGISTRY *registry;
+  UNICODE_STRING name;
+  LARGE_INTEGER frequency;
+  ULONGLONG words[15];
+  BOOLEAN grow;
+  if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      adapter->GpuvaG3State == NULL)
+    return;
+  grow = AdmissionPagingIndexGrowOn(adapter);
+  (void)KeQueryPerformanceCounter(&frequency);
+  state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
+  if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
+  registry = &state->Registry;
+  AdmissionG3PagingIndexApply(state, grow);
+  words[0] = 1u; words[1] = sizeof(words);
+  words[2] = registry->IndexGrow;
+  words[3] = registry->FrameCount;
+  words[4] = registry->FramePeak;
+  words[5] = registry->BackingPeak;
+  words[6] = 1ULL << (registry->FrameIndex != NULL ? registry->FrameIndexBits :
+                      APPLE_AGX_GPUVA_G3_INDEX_BITS);
+  words[7] = registry->IndexGrows;
+  words[8] = registry->IndexFailures;
+  words[9] = registry->IndexMoved;
+  words[10] = registry->IndexTicks * 1000000ULL / (ULONGLONG)frequency.QuadPart;
+  words[11] = registry->IndexBytes;
+  ExReleaseFastMutex(&state->Lock);
+  words[12] = (ULONGLONG)adapter->PagingProfile.Build[
+      DXGK_OPERATION_UPDATE_PAGE_TABLE][0];
+  words[13] = (ULONGLONG)adapter->PagingProfile.Build[
+      DXGK_OPERATION_UPDATE_PAGE_TABLE][1] * 1000000ULL /
+      (ULONGLONG)frequency.QuadPart;
+  words[14] = (ULONGLONG)adapter->PagingProfile.UpdatePageTableEntries;
+  RtlInitUnicodeString(&name, L"Wom1PagingIndexReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, words, sizeof(words));
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,

@@ -1873,6 +1873,7 @@ static VOID AdmissionJobTimingExportWindows(
             &runtime->FastDieLiveSnapshot, sizeof(runtime->FastDieLiveSnapshot));
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
         AdmissionGpuvaG3BrokerRunExport(runtime->Adapter, key);
+        AdmissionGpuvaG3PagingIndexExport(runtime->Adapter, key);
         AdmissionMemoryPoolParallelExport(runtime->Adapter, key);
 #endif
         ZwClose(key);
@@ -1952,6 +1953,7 @@ static VOID AdmissionJobTimingExportWindows(
     AdmissionGpuvaG3LockProfileExport(runtime->Adapter, key,
         AdmissionJobTimingDense(&runtime->JobTimingSnapshot) ? TRUE : FALSE);
     AdmissionGpuvaG3BrokerRunExport(runtime->Adapter, key);
+    AdmissionGpuvaG3PagingIndexExport(runtime->Adapter, key);
     AdmissionMemoryPoolParallelExport(runtime->Adapter, key);
 #endif
     if (NT_SUCCESS(status) && runtime->FwTimingSnapshot.Count != 0u) {
