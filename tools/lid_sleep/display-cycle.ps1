@@ -2,9 +2,11 @@
 # Shows whether the GPU driver survives display off / on before a lid is involved. No setting is changed.
 # SOMEBODY MUST PRESS A KEY after -OffSeconds. Display off is Modern Standby on this machine (EXP3273, event 506 in
 # the same second, ES_SYSTEM_REQUIRED held or not), and Windows then suspends this script: its mouse move cannot run.
+# After the display is on again it waits -SettleSeconds: in EXP3273 the GPU reset came 2 s and the new dwm.exe 9 s after
+# the wake, when the first version of this script had already ended with a good log.
 # Run in the interactive session at Normal priority. Exit 0 = off and on seen, 2 = never went off, 3 = did not
 # come back in 60 s of running time (the caller then follows the recovery ladder of PWR12).
-param([int]$OffSeconds = 60, [string]$Out = "$env:PUBLIC\display-cycle.txt")
+param([int]$OffSeconds = 60, [int]$SettleSeconds = 20, [string]$Out = "$env:PUBLIC\display-cycle.txt")
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
@@ -35,7 +37,21 @@ public static class DispCycle {
 }
 '@
 function Note([string]$t) { Add-Content -Path $Out -Value ("{0} {1}" -f [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'), $t) -Encoding ascii }
+# What a GPU reset leaves behind. The receipt survives a restart, so only a change counts.
+function ResetMark {
+    $mark = 'absent'
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002' -ErrorAction SilentlyContinue | ForEach-Object {
+        $k = Get-ItemProperty -LiteralPath (Join-Path $_.PSPath 'Device Parameters') -ErrorAction SilentlyContinue
+        if ($null -ne $k.Wom1GpuReset) {
+            $mark = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]$k.Wom1GpuReset)).Replace('-', '').Substring(0, 16)
+        }
+    }
+    $mark
+}
+function DwmId { (Get-Process dwm -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $own } | Select-Object -First 1).Id }
+$own = (Get-Process -Id $PID).SessionId
 $rc = 0; $start = Get-Date
+$reset0 = ResetMark; $dwm0 = DwmId
 Note "START off_s=$OffSeconds watch=$([DispCycle]::Watch())"
 [void][DispCycle]::SetThreadExecutionState([uint32]2147483649) # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
 Start-Sleep -Seconds 2
@@ -48,14 +64,22 @@ $wentOff = [DispCycle]::SawOff
 if (-not $wentOff) { $rc = 2 }
 if ([DispCycle]::State -ne 1) { $rc = 3 }
 $back = [int]((Get-Date) - $t0).TotalMilliseconds
+if ($rc -ne 3) { Start-Sleep -Seconds $SettleSeconds }
 [void][DispCycle]::SetThreadExecutionState([uint32]2147483648)
 [DispCycle]::Log | ForEach-Object { Add-Content -Path $Out -Value $_ -Encoding ascii }
 Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; StartTime = $start } -ErrorAction SilentlyContinue |
     Sort-Object TimeCreated | ForEach-Object { Note ("event {0} {1}" -f $_.Id, $_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss')) }
+Note "gpu_reset before=$reset0 after=$(ResetMark)"
+Note "dwm before=$dwm0 after=$(DwmId)"
+# For the reader only: at a wake Windows also announces reports of earlier days again (EXP3273).
+$lke = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001; StartTime = $start } -ErrorAction SilentlyContinue |
+    Where-Object { $_.Message -match 'LiveKernelEvent' -and $_.Message -match 'P1: 117\b' })
+Note "live_kernel_117=$($lke.Count)"
 # Wom1DisplayPowerReceipt exists only while Wom1DisplayPower is set (PWR12 section 4a). Read only.
 Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002' -ErrorAction SilentlyContinue | ForEach-Object {
     $k = Get-ItemProperty -LiteralPath (Join-Path $_.PSPath 'Device Parameters') -ErrorAction SilentlyContinue
     Note ("switch={0}" -f $(if ($null -ne $k.Wom1DisplayPower) { $k.Wom1DisplayPower } else { 'absent' }))
+    if ($null -ne $k.Wom1HiddenSourceReceipt) { Note ('hidden=' + [BitConverter]::ToString($k.Wom1HiddenSourceReceipt).Replace('-', '')) }
     if ($null -ne $k.Wom1DisplayPowerReceipt) { Note ('receipt=' + [BitConverter]::ToString($k.Wom1DisplayPowerReceipt).Replace('-', '')) }
 }
 Note "END rc=$rc went_off=$wentOff back_ms=$back"

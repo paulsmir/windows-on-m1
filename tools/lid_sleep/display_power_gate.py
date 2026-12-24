@@ -28,6 +28,41 @@ def decode(blob):
     return r
 
 
+# ADMISSION_HIDDEN_SOURCE_RECEIPT, version 1.
+HIDDEN = ("Version Bytes Enabled Ready BlackSwaps BlackLatches BlackFailures BlackTimeouts HiddenFlips HiddenBusy "
+          "HeldShown HeldFailures HeldDropped").split()
+
+
+def judge_wake(run):
+    """A GPU reset during the wake (EXP3273) and the fix for it, for every step."""
+    bad = []
+    if not re.search(r"display=0\b.*display=1\b", run, re.S):
+        bad.append("the display was not seen off and then on")
+    for name, what in (("gpu_reset", "the GPU was reset"), ("dwm", "dwm.exe was restarted")):
+        m = re.search(rf"\b{name} before=(\S*) after=(\S*)", run)
+        if not m or not m.group(1) or not m.group(2):
+            bad.append(f"no {name} line, or a value is missing")
+        elif m.group(1) != m.group(2):
+            bad.append(f"{what}: {m.group(1)} -> {m.group(2)}")
+    m = re.search(r"\bhidden=([0-9A-Fa-f]+)", run)
+    blob = bytes.fromhex(m.group(1)) if m else b""
+    if len(blob) != 4 * len(HIDDEN):
+        return bad + ["no Wom1HiddenSourceReceipt: this GPU package has no hidden-source fix"]
+    h = dict(zip(HIDDEN, struct.unpack(f"<{len(HIDDEN)}i", blob)))
+    print("  hidden " + " ".join(f"{n}={h[n]}" for n in HIDDEN[2:]))
+    for name in ("Enabled", "Ready"):
+        if h[name] != 1:
+            bad.append(f"{name}={h[name]}, expected 1")
+    for name in ("BlackFailures", "BlackTimeouts", "HeldFailures"):
+        if h[name]:
+            bad.append(f"{name}={h[name]}, expected 0")
+    if h["BlackSwaps"] < 1 or h["BlackSwaps"] != h["BlackLatches"]:
+        bad.append(f"BlackSwaps={h['BlackSwaps']} BlackLatches={h['BlackLatches']}, expected equal and at least 1")
+    if h["HiddenFlips"] < 1:
+        bad.append("HiddenFlips=0: the order that failed in EXP3273 did not occur, nothing is proven")
+    return bad
+
+
 def last_run(text):
     start = text.rfind("START off_s=")
     if start < 0:
@@ -38,8 +73,8 @@ def last_run(text):
         raise ValueError("the last run has no END line")
     seconds = int(re.match(r"START off_s=(\d+)", run).group(1))
     switch = re.search(r"switch=(\w+)", run)
-    receipt = re.search(r"receipt=([0-9A-Fa-f]+)", run)
-    return (int(end.group(1)), seconds, switch.group(1) if switch else None,
+    receipt = re.search(r"\breceipt=([0-9A-Fa-f]+)", run)
+    return (run, int(end.group(1)), seconds, switch.group(1) if switch else None,
             decode(bytes.fromhex(receipt.group(1))) if receipt else None)
 
 
@@ -91,7 +126,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         with open(a.log, encoding="ascii", errors="replace") as f:
-            rc, seconds, switch, r = last_run(f.read())
+            run, rc, seconds, switch, r = last_run(f.read())
     except (OSError, ValueError) as e:
         print(f"DISPLAY_POWER_GATE UNUSABLE {e}")
         return 2
@@ -100,7 +135,7 @@ def main(argv=None):
         for ordinal, kind, arg, detail, states, ms in r["Ring"]:
             print(f"  {ordinal:3} {ms:10} ms {KINDS.get(kind, kind)} arg={arg} detail={detail} "
                   f"state {states & 255}->{states >> 8 & 255}")
-    bad = judge(a.step, rc, seconds, switch, r)
+    bad = judge(a.step, rc, seconds, switch, r) + judge_wake(run)
     for line in bad:
         print("  " + line)
     print(f"DISPLAY_POWER_GATE {'FAIL' if bad else 'PASS'} step={a.step}")

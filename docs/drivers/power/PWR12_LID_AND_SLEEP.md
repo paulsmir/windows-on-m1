@@ -175,10 +175,12 @@ off. On the first mouse move artifacts showed, then the lock screen. Cause, from
 - Hide: Windows made the source invisible, and the driver told the display controller nothing. It kept scanning the old
   picture. Windows may move or free that memory.
 - Wake: 12 ms after the commit Windows flipped, still without making the source visible. The driver accepted the flip and
-  never reported it done. 1.9 s later Windows reset the GPU: event 117, **flip queue** timeout. The GPU itself was idle.
+  never reported it done (PresentId 6135, 127 vertical syncs without it). 1.9 s later Windows reset the GPU: event 117,
+  **flip queue** timeout. The GPU itself was idle.
 - The artifacts most likely are one new picture buffer that Windows showed for 3.6 ms right after the reset. Not proven.
 
-The fix is KMD commit 63665ed7 (branch `power/display-power-kmd`), for the next GPU package. It needs no new m1n1.
+The fix alone is KMD commit 361b190c, directly on 3119 (branch `power/hidden-source-kmd`). It needs no new m1n1. The
+panel power branch `power/display-power-kmd` contains it since 1e726185.
 **Do not switch the display off on 3119 again**; U2 starts with the new package.
 
 `tools/lid_sleep/display-cycle.ps1` in the interactive session turns the display off. **After 60 s somebody presses a key.**
@@ -197,17 +199,22 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /
 | Step | m1n1 | GPU package | Value | Question | PASS |
 |---|---|---|---|---|---|
 | U2a | standing | standing | - | does the standing driver survive display off / on at all? | **done, FAILED** (EXP3273) |
-| U2b | standing | new | absent | black while off, a clean picture on wake? | GPU line's own package gate, `--step off`, then the four checks below |
+| U2b | standing | new | absent | black while off, a clean picture on wake? | GPU line's own package gate, `--step off`, then the checks below |
 | U2c | standing | new | 1 | does Windows send the monitor off and on, and in which order? | `--step observe` |
 | U2d | **dp-on** | new | 1 | dark for 60 s and back | `--step cycle`; host log has "CAP_DISPLAY_POWER advertised" and **no** "display-power fail-safe" line |
 | U2e | dp-on | new | 2 | does the panel come back without Windows? | `--step lease`; host log: "display-power fail-safe lit the panel ... after" 20000 to 21000 ms |
 
 - **U2b checks**, for the hidden-source fix:
-  1. Eye: the panel is black while off (the light may stay on), and the first picture after the key press is clean.
-  2. No event 4101 and no new dump in `C:\Windows\LiveKernelReports\WATCHDOG`.
+  1. Eye: the panel is black while off, and the first picture after the key press is clean.
+  2. The gate judges every step on this: `Wom1GpuReset` unchanged, the same dwm.exe process, display off and on seen by the
+     callback. No event 4101 proves nothing: EXP3273 had a reset without one. Event 117 is logged but not judged, because
+     Windows announces reports of earlier days again at a wake.
   3. `Wom1HiddenSourceReceipt` in the device's key, 13 DWORDs: Version 1, Bytes 52, Enabled 1, Ready 1, BlackSwaps,
      BlackLatches, BlackFailures 0, BlackTimeouts 0, HiddenFlips above 0, HiddenBusy, HeldShown, HeldFailures 0, HeldDropped.
-     BlackLatches equals BlackSwaps and is above 0.
+     BlackLatches equals BlackSwaps and is above 0. The gate checks this too. HiddenFlips 0 means that the failing order did
+     not occur, so the run proves nothing.
+     Proof by number, in `Wom1MpoTiming`: the wake's flip (kinds 1 and 4) is followed within a frame by kind 9 with the same
+     PresentId. On 3119 there was only kind 7, 2.1 s later, after the reset.
   4. The panel does not stay black after the wake. If it does and SSH works, Windows never made the source visible: save
      the receipts, then restart. This order was not seen yet, because EXP3273 ended in the reset.
 - `Wom1BlackOnHide` 0 (same key as below, read at start) turns the black square off. The flips are still reported.
@@ -220,7 +227,7 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /
   by more than 15 s, m1n1 lights the panel behind the closed lid. It shows as `LeasesLost` or a fail-safe line in U2d.
   Leave the display off for 5 min at least once.
 - U2e needs no hang: value 2 leaves the lease alone. Do not go on to A2 with the panel change before U2e passed.
-- **Stop line:** display-cycle exit 2 or 3, a bugcheck, event 4101, `ForcedOns`, `SwapTimeouts` or `Unexpected` above 0,
+- **Stop line:** display-cycle exit 2 or 3, a bugcheck, a GPU reset or a new dwm.exe, event 4101, `ForcedOns`, `SwapTimeouts` or `Unexpected` above 0,
   or the word FAILED in the fail-safe line.
 - **Recovery:** delete the value and restart. If there is no picture and no SSH after 3 min: guest reset, then the
   standing m1n1 750619fa. The value does nothing there, so one boot of the standing image is always a way back.
