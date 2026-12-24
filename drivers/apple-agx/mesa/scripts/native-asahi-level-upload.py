@@ -190,7 +190,30 @@ def project_blit(s):
     return s.rstrip('\n') + '\n' + FUNCTIONS
 
 
-FILES = {PATH: project_blit}
+PIPE = 'src/gallium/drivers/asahi/agx_pipe.c'
+
+
+def project_pipe(s):
+    """TILE-CACHED (mesa/winsys/agx_win32_tile_cached.h): agx_transfer_unmap
+    offers each layer of a CPU-tiled write to agx_win32_tile_cached first."""
+    if 'agx_win32_tile_cached' in s:
+        raise RuntimeError('Cached tiling already projected')
+    s = once(s, '\nstatic void\nagx_transfer_unmap(',
+             '\n#include "agx_win32_asahi_level_upload.h"\n'
+             '#define AGX_WIN32_TILE_CACHED_IMPLEMENTATION\n'
+             '#include "agx_win32_tile_cached.h"\n'
+             '\nstatic void\nagx_transfer_unmap(')
+    return once(s, """         ail_tile(map, src, &rsrc->layout, transfer->level, transfer->stride,
+""", """         if (agx_win32_tile_cached(rsrc, transfer->level, &transfer->box,
+                                   transfer->box.z + z, map, src,
+                                   transfer->stride))
+            continue;
+
+         ail_tile(map, src, &rsrc->layout, transfer->level, transfer->stride,
+""")
+
+
+FILES = {PATH: project_blit, PIPE: project_pipe}
 
 
 def project_sources(out, project, overlays):
