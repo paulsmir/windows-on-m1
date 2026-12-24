@@ -33,6 +33,17 @@ static inline APPLE_AGX_SCANOUT_BOOL AppleAgxVsyncLatch(
   return APPLE_AGX_SCANOUT_TRUE;
 }
 
+/* Vertical syncs before any latch: a flip to a source hidden since the start
+ * has none coming.  The first latch re-anchors the grid. */
+static inline void AppleAgxVsyncAnchor(APPLE_AGX_VSYNC_TIMELINE *T,
+                                       APPLE_AGX_SCANOUT_U64 Address,
+                                       APPLE_AGX_SCANOUT_U64 Now100ns) {
+  T->Phase100ns = Now100ns;
+  T->LastPeriod = 0ULL;
+  T->ActiveAddress = Address;
+  T->ActiveValid = APPLE_AGX_SCANOUT_TRUE;
+}
+
 /* Split products keep all intermediates representable for UINT64 time.
  * Missed periods are coalesced, never emitted as a fictitious burst. */
 static inline APPLE_AGX_SCANOUT_BOOL AppleAgxVsyncAdvance(

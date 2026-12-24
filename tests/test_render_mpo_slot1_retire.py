@@ -37,7 +37,7 @@ SHIM = r"""
 #include "apple_agx_vsync.h"
 #include "mpo_layers.h"
 typedef unsigned long long ULONGLONG; typedef long long LONGLONG;
-typedef unsigned ULONG; typedef unsigned UINT; typedef void *HANDLE;
+typedef unsigned ULONG; typedef unsigned UINT; typedef void *HANDLE; typedef void *PVOID;
 typedef int32_t LONG; typedef int64_t LONG64; typedef int BOOLEAN;
 typedef int NTSTATUS; typedef void VOID; typedef int KSPIN_LOCK;
 typedef unsigned long long APPLE_AGX_U64;
@@ -107,6 +107,7 @@ static void setup(int two_layers, int slot1, int stored) {
   rec_flags = rec_width = rec_dst_origin = rec_dst_size = 0; rec_offset = 0;
   receipt = 0; delays = 0; irql = 0;
   ctx.ScanoutRuntime = &run; run.Adapter = &ctx;
+  ctx.Interface.DxgkCbSynchronizeExecution = sync_exec;
   run.Panel.Started = run.Panel.Committed = run.Panel.Visible = 1;
   run.Panel.Scanout.Qualified = 1; run.Panel.Scanout.NextSequence = 5;
   run.Panel.Scanout.AbiVersion = 2;
@@ -218,7 +219,9 @@ SCANOUT_FUNCTIONS = (
     "_Use_decl_annotations_ BOOLEAN AdmissionScanoutMpoSlot1MayShow(",
     "_Use_decl_annotations_ BOOLEAN AdmissionScanoutMpoModeMap(",
     "static NTSTATUS AdmissionScanoutMpoQueueHeld(",
+    "static BOOLEAN AdmissionScanoutPrimaryRecord(ADMISSION_CONTEXT *Context,\n                                             APPLE_AGX_SCANOUT_LAYER *Record) {",
     "static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,\n                                           ULONG Stage) {",
+    "_Use_decl_annotations_ static BOOLEAN AdmissionScanoutVisibleSync(",
     "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(",
 )
 
@@ -251,13 +254,18 @@ class RenderMpoSlot1RetireTests(unittest.TestCase):
                  runtime + "\n" +
                  "struct _ADMISSION_CONTEXT { void *ScanoutRuntime; "
                  "ADMISSION_MPO_RECEIPT Mpo; ADMISSION_MPO_PLANE_STATE "
-                 "MpoPlanes[2]; };\n")
+                 "MpoPlanes[2]; struct { void *DeviceHandle; NTSTATUS (*DxgkCb"
+                 "SynchronizeExecution)(void *, BOOLEAN (*)(void *), void *, ULONG, BOOLEAN *); } "
+                 "Interface; struct { volatile LONG ShowCalls, LateShowCalls, LastShowWaitMs; } HiddenSource; };\n"
+                 "static NTSTATUS sync_exec(void *d, BOOLEAN (*f)(void *), void *c, ULONG n, BOOLEAN *done) "
+                 "{ (void)d; (void)n; *done = f(c); return 0; }\n")
         code += FAKE
         code += "static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet(ADMISSION_CONTEXT *c);\n"
         code += wait + "\n"
         code += ("/* No black surface here (Wom1BlackOnHide 0): the removal path. */\n"
                  "static VOID AdmissionScanoutDropHeld(ADMISSION_SCANOUT_RUNTIME *r) { r->HeldCount = 0; }\n"
                  "static VOID AdmissionScanoutHide(ADMISSION_CONTEXT *c, ADMISSION_SCANOUT_RUNTIME *r) { (void)c; (void)r; assert(0); }\n")
+        code += typedef(source, "ADMISSION_SCANOUT_VISIBLE_ARGS") + "\n"
         for signature in SCANOUT_FUNCTIONS:
             code += function(source, signature) + "\n"
         code += SCENARIOS

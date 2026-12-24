@@ -1036,6 +1036,8 @@ static NTSTATUS AdmissionMpoApply(ADMISSION_CONTEXT *Context,
   if (NT_SUCCESS(status) && !DryRun) {
     RtlCopyMemory(Context->MpoPlanes, next, sizeof(Context->MpoPlanes));
     InterlockedIncrement(&Context->Mpo.PlaneOffCompletions);
+    if (!next[0].Enabled && !next[1].Enabled)
+      AdmissionScanoutMpoAllPlanesOff(Context);
   }
   return status;
 }

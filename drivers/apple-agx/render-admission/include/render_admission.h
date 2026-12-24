@@ -155,12 +155,21 @@ typedef struct _ADMISSION_DISPLAY_MODES_RECEIPT {
 /* Wom1HiddenSourceReceipt (device key, written with the display modes): what
  * the panel showed while the source was hidden.  HiddenFlips were reported to
  * dxgkrnl at a vertical sync without reaching DCP. */
-#define ADMISSION_HIDDEN_SOURCE_RECEIPT_VERSION 1
+#define ADMISSION_HIDDEN_SOURCE_RECEIPT_VERSION 2
+/* Wom1ShowAfterFlipMs, absent = the first. */
+#define ADMISSION_SCANOUT_SHOW_DELAY_MS 500u
+#define ADMISSION_SCANOUT_SHOW_DELAY_MAX_MS 5000u
 typedef struct _ADMISSION_HIDDEN_SOURCE_RECEIPT {
   volatile LONG Version, Bytes, Enabled, Ready;
   volatile LONG BlackSwaps, BlackLatches, BlackFailures, BlackTimeouts;
   volatile LONG HiddenFlips, HiddenBusy;
   volatile LONG HeldShown, HeldFailures, HeldDropped;
+  /* v2.  ShowCalls: SetVidPnSourceVisibility(TRUE) came after a source mode
+   * commit; ForcedShows: it did not within ShowDelayMs of the first flip;
+   * LateShowCalls: it came after that.  LastShowWaitMs: from the first flip
+   * to either, 0 if the call came before any flip. */
+  volatile LONG ShowDelayMs, ShowCalls, ForcedShows, LateShowCalls;
+  volatile LONG LastShowWaitMs;
 } ADMISSION_HIDDEN_SOURCE_RECEIPT;
 
 /* S2 receipt (Wom1MpoReceipt, device key): the two-plane MPO path.  Written
@@ -2825,6 +2834,7 @@ NTSTATUS AdmissionScanoutMpoCommit(
 VOID AdmissionScanoutTagMpoFlipSet(
     _Inout_ ADMISSION_CONTEXT *Context,
     _In_ const ADMISSION_MPO_COMPLETION *Completion);
+VOID AdmissionScanoutMpoAllPlanesOff(_Inout_ ADMISSION_CONTEXT *Context);
 /* Planes switched off without a swap: completes on the next vsync. */
 NTSTATUS AdmissionScanoutMpoPlaneOffSet(
     _Inout_ ADMISSION_CONTEXT *Context,
