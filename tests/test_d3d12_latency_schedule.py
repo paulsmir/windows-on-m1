@@ -93,12 +93,13 @@ class Projection(unittest.TestCase):
                      include / 'agx_register_allocate.c', include / 'agx_insert_waits.c',
                      include / 'agx_opt_promote_constants.c', include / 'agx_opt_jmp_none.c',
                      include / 'agx_spill.c', include / 'agx_nir_lower_texture.c',
-                     include / 'agx_validate.c']
+                     include / 'agx_validate.c', include / 'agx_pack.c']
             provenance = closure.prepare_latency_schedule(units, include)
             self.assertEqual(set(provenance['files']), {'agx_compiler.h', 'agx_compile.c', 'agx_pressure_schedule.c',
                                                         'agx_register_allocate.c', 'agx_insert_waits.c',
                                                         'agx_opt_promote_constants.c', 'agx_opt_jmp_none.c',
-                                                        'agx_spill.c', 'agx_nir_lower_texture.c', 'agx_validate.c'})
+                                                        'agx_spill.c', 'agx_nir_lower_texture.c', 'agx_validate.c',
+                                                        'agx_pack.c'})
             for entry in provenance['files'].values():
                 self.assertNotEqual(entry['before_sha256'], entry['after_sha256'])
             self.assertIn('agx_win32_compile_function', (include / 'agx_compile.c').read_text())

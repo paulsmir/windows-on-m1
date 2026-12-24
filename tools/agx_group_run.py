@@ -12,7 +12,7 @@ Executed are the instructions as the applegpu disassembler decodes them from the
 32 lanes per simdgroup, simdgroups in turn between barriers. Undefined registers and groupshared bytes that were never
 stored are tracked; one that reaches a store, an address, a condition or an atomic stops the run.
 Not modelled: time, wait instructions (a load is complete at once), rounding details (one rounding from double, the same
-for both), the preamble (its uniforms are arguments). 8- and 16-bit groupshared loads zero-extend, stores take the low bits.
+for both), the preamble (its uniforms are arguments). 8- and 16-bit groupshared loads zero-extend, stores take the low bits. The sum of address and index does not wrap.
 An instruction or operand form that is not known ends the run with an error.
 """
 import re
@@ -23,13 +23,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NAME = {'wait': 'wait', 'trap': 'wait', 'stop': 'stop', 'threadgroup_barrier': 'barrier', 'jmp_exec_none': 'jnone',
-        'jmp_exec_any': 'jany', 'pop_exec': 'pop', 'if_icmp': 'ificmp', 'if_fcmp': 'iffcmp', 'while_icmp': 'whicmp',
+        'jmp_exec_any': 'jany', 'pop_exec': 'pop', 'if_icmp': 'ificmp', 'push_exec': 'ificmp', 'if_fcmp': 'iffcmp', 'while_icmp': 'whicmp',
         'while_fcmp': 'whfcmp', 'else_fcmp': 'elsex', 'threadgroup_load': 'sload', 'threadgroup_store': 'sstore',
         'device_load': 'dload', 'device_store': 'dstore', 'atomic': 'atomic', 'get_sr': 'sr', 'mov_imm': 'movi',
         'iadd': 'iadd', 'isub': 'isub', 'imadd': 'imadd', 'bfi': 'bfi', 'bfeil': 'bfeil', 'mov': 'mov', 'and': 'and',
         'or': 'or', 'bitop': 'andn', 'popcount': 'popcount', 'ffs': 'ffs', 'icmpsel': 'icmpsel', 'fcmpsel': 'fcmpsel',
         'fadd32': 'fadd', 'fmul32': 'fmul', 'fmadd32': 'fmadd', 'rcp': 'rcp', 'rsqrt': 'rsqrt', 'rsqrt_special': 'rsqrts',
-        'icmp_ballot': 'ballot', 'simd_shuffle': 'shuffle', 'xor': 'xor', 'log2': 'log2', 'ceil': 'ceil', 'fadd16': 'fadd',
+        'icmp_ballot': 'ballot', 'simd_shuffle': 'shuffle', 'simd_prefix_iadd': 'prefix', 'xor': 'xor', 'log2': 'log2', 'ceil': 'ceil', 'fadd16': 'fadd',
         'texture_sample': 'sample', 'update_exec': 'wait'}
 HALF = {'log2', 'ceil', 'fadd16'}   # half float sources and results are modelled for these
 FLOAT = {'if_fcmp', 'while_fcmp', 'fcmpsel', 'fadd32', 'fmul32', 'fmadd32', 'rcp', 'rsqrt', 'rsqrt_special'} | HALF
@@ -67,6 +67,8 @@ def line(ins, index, free):
         o = []
     elif name in ('wait', 'trap', 'stop', 'threadgroup_barrier') or name.startswith('jmp'):
         o = []
+    elif name == 'push_exec':     # an if that every lane takes
+        cc, n, o = 'eq', int(op[1]), ['0', '0']
     elif name == 'pop_exec':
         n, o = int(op[1]), []
     elif name == 'else_fcmp':
@@ -76,7 +78,10 @@ def line(ins, index, free):
         cc, n, o = short(op[1]), int(op[4]), op[2:4]
     elif name.startswith('threadgroup'):
         width, count = {'i8': 1, 'i16': 2, 'i32': 4}[op[0]], len(op[1])
-        form(op[4] == '0' and 'xyzw'.startswith(op[1]))
+        # the index counts elements of the format times the step (bits 40-42); without a step only 0 is known
+        step = ins.bytes[5] & 7
+        form((op[4] == '0' or step in (1, 2, 4)) and re.fullmatch(r'-?\d+', op[4]) and 'xyzw'.startswith(op[1]))
+        lsl = int(op[4]) * width * step
         o = [op[2].split('_')[0], op[3]]
     elif name.startswith('device'):
         form(op[1] == 'i32' and 'xyzw'.startswith(op[2]) and op[6] == 'unsigned')
@@ -90,7 +95,7 @@ def line(ins, index, free):
         o = [op[2], op[3].split('_')[0], op[4], op[6]]
     elif name == 'get_sr':
         number = re.match(r'sr(\d+)', op[1])[1]
-        form(number in ('0', '48', '52', '58', '59'))
+        form(number in ('0', '48', '52', '58', '59', '80'))  # 48, 80: groups of one dimension only
         o = [op[0], number]
     elif name == 'mov_imm':
         o = op[:2]
@@ -102,8 +107,11 @@ def line(ins, index, free):
             op[:2] = op[1::-1]
         cc, o = short(op[0]), op[1:]
     else:
+        mask = -1
+        if name == 'bfeil' and len(op) == 5 and op[4].startswith('mask '):
+            mask = int(op.pop()[5:], 0)     # the bits that are kept
         form(name not in ('bfi', 'bfeil') or (op[1] == '0' and len(op) == 4))
-        o = op
+        lsl, o = mask if name == 'bfeil' else lsl, op
     form(len(o) <= 6)
     value = [NONE if x == 'None' else operand(x, f and (name.startswith(('if', 'while')) or 0 < k < (3 if name == 'fcmpsel' else 9)), name in HALF)
              for k, x in enumerate(o)]
@@ -130,9 +138,9 @@ def table(data, shared, uniforms, rules, free=()):
     return 'shared %d rules %d\n%s\n%s\n%s\n' % (shared, len(rules), '\n'.join(rules), ' '.join(map(str, u)), '\n'.join(line(i, index, i.off in free) for i in ins))
 
 
-def build(out):
-    binary = Path(out) / 'agx_group_run'
-    subprocess.run(['clang', '-O2', '-std=c11', '-Wall', '-Werror', '-o', str(binary), str(HERE / 'agx_group_run.c'), '-lm'],
+def build(out, simdgroups=4):
+    binary = Path(out) / f'agx_group_run{simdgroups}'
+    subprocess.run(['clang', '-O2', '-std=c11', '-Wall', '-Werror', f'-DSIMDGROUPS={simdgroups}', '-o', str(binary), str(HERE / 'agx_group_run.c'), '-lm'],
                    check=True)
     return binary
 
