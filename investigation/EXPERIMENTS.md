@@ -111264,3 +111264,16 @@ STOP at once: GPU reset, 4101, DWM fault or another application error, LowMemory
 RECOVERY: nothing to roll back; after a hang the standing pair is started again.
 SCRIPTS: segload.ps1 sha256 64325fe71290545d6489d462decc376c8c05ce7dc65c138d3cb624b7d6601064; segload.sh sha256 ec5e2dde3dc76789f1c080adc23f1eba7d4e8b4f8d0051ce9d90b4d7fe4d19b4. A trial with the idle steps only (13:41Z) read 102 MiB twice.
 EVIDENCE: .local/experiments/EXP3267-segload/evidence.
+
+EXP3267 HARDWARE ACTUAL 2026-12-24T13:47:50Z: STOPPED in step d by a DWM fault. Hypothesis rejected: segment 2 reached 248 MiB, above 210. The reserve stays at 384 MiB under the rule fixed before the run.
+- Peaks of segment 2 (limit 311 MiB), resident / committed: a 102 / 102, b 171 / 129, c 229 / 185, d 248 / 188. Step e did not run.
+- Peaks of the pool (limit 4096 MiB): a 180, b 775, c 3555, d 3555.
+- GravityMark lost its device about 20 s after its start, in step c (device removed, cannot present), and stood with an error window from then on. So the peak in step d is without a rendering GravityMark; the true need of this load can be higher.
+- Before that its D3D12 driver was refused memory: hr=0x8007000e for a 31.25 MiB request, 560 MiB of physical memory available at that moment. KMD counters over the run: ReserveFailures 0 to 6, floor refusals 0 to 6, waits 2, failed 2, fast failures 4. newslabfail 0.
+- dwm.exe ended at 13:46:08Z with 0xc00001ad (STATUS_FATAL_MEMORY_EXHAUSTION) in dwmcore.dll and started again at 13:46:14Z. ModelViewerC then crashed (0xc0000005) after 0x887a0005.
+- D3D11 smoke PASS, 600 of 600 frames. D3D9 FAIL, CreateDevice 0x8876086a in both modes, with 0x8007000e refusals in its log.
+- What ran out was Windows memory for the pool. No refusal by segment 2 itself was seen: its peak stayed 63 MiB below the limit.
+- Health: resets 0, tdr4101 0, bugcheck lines 0. Afterwards 4430 MiB free, new DWM process, device present. No reboot, no package change.
+- Read after the stop (idle, 5 s): segment 2 102 MiB, pool 172 MiB; the memory came back.
+- Method notes: the watcher did not see LowMemory (polled every 1.5 s), and it did not notice the lost device because the GravityMark process stayed alive. The first stop therefore came late.
+- Verdict: rejected. Next: the architect decides about the size and about the memory exhaustion with two large programs.
