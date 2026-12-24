@@ -111725,3 +111725,9 @@ EXP3275 HARDWARE ACTUAL 2026-12-24T23:26:38Z: AppleBcmWlan 0.1.73.0: PASS. The d
 - Before the run: after the restart Wi-Fi was disconnected on 0.1.72.0; one connect command brought it up in 329 ms. The first dry run stopped on this at 23:24:29Z, the second passed at 23:24:52Z.
 - Control plane: SSH by wire alive throughout; display on; no reboot, no GPU reset, no country change.
 - Verdict: confirmed. Evidence: .local/experiments/EXP3275-wifi73.
+
+EXP3276 NOTE 2026-12-24T23:31:00Z: visual confirmation and two event values.
+- Portal 2, real -fullscreen start of 23:17:34Z (pid 2632): the owner saw the full Valve logo and after the main intro the desktop again (passed on by the architect). The picture was right for as long as the presents went on; the end is the refused allocation already recorded.
+- The Steam overlay was shown only by half in that start. Its size and present path are not known.
+- dxg-6536.etl, 23:03:26.0Z to 23:03:28.5Z: 450 events 104 and 450 events 184, in the printed part strictly 104 then 184. Every 184: ReturnStatus 0xC01E0006, Flags 69633, hDstAllocHandle 0. Event 104 holds only Event=0 and no task name, so this file does not itself prove that 104 is a GDI blt.
+- No paging events exist for the starts of pids 10620 and 2632. The state of the refused address before the refusal stays open.
