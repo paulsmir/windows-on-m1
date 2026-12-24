@@ -21,6 +21,23 @@ struct eb_run {
 };
 enum eb_flow { EB_NEXT, EB_BREAK, EB_CONTINUE };
 
+/* Runs an ALU instruction on values, 4 per def */
+static void
+eb_alu(nir_const_value *values, nir_alu_instr *alu)
+{
+   nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS], *srcs[NIR_ALU_MAX_INPUTS];
+   unsigned bits = alu->def.bit_size;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (!nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]))
+         bits = nir_src_bit_size(alu->src[i].src);
+      for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, i); ++c)
+         src[i][c] = values[alu->src[i].src.ssa->index * 4 + alu->src[i].swizzle[c]];
+      srcs[i] = src[i];
+   }
+   nir_component_mask_t poison = 0;
+   nir_eval_const_opcode(alu->op, &values[alu->def.index * 4], &poison, alu->def.num_components, bits, srcs, 0);
+}
+
 static void
 eb_block(struct eb_run *r, nir_block *block, enum eb_flow *flow)
 {
@@ -55,24 +72,9 @@ eb_block(struct eb_run *r, nir_block *block, enum eb_flow *flow)
       case nir_instr_type_load_const:
          memcpy(out, nir_instr_as_load_const(instr)->value, def->num_components * sizeof(*out));
          break;
-      case nir_instr_type_alu: {
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS], *srcs[NIR_ALU_MAX_INPUTS];
-         unsigned bits = def->bit_size;
-         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
-            if (!nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]) &&
-                !nir_alu_type_get_type_size(nir_op_infos[alu->op].output_type))
-               bits = nir_src_bit_size(alu->src[i].src);
-            else if (!nir_alu_type_get_type_size(nir_op_infos[alu->op].input_types[i]))
-               bits = nir_src_bit_size(alu->src[i].src);
-            for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, i); ++c)
-               src[i][c] = r->values[alu->src[i].src.ssa->index * 4 + alu->src[i].swizzle[c]];
-            srcs[i] = src[i];
-         }
-         nir_component_mask_t poison = 0;
-         nir_eval_const_opcode(alu->op, out, &poison, def->num_components, bits, srcs, 0);
+      case nir_instr_type_alu:
+         eb_alu(r->values, nir_instr_as_alu(instr));
          break;
-      }
       case nir_instr_type_jump:
          *flow = nir_instr_as_jump(instr)->type == nir_jump_break ? EB_BREAK : EB_CONTINUE;
          break;

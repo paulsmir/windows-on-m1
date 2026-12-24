@@ -2251,7 +2251,9 @@ CALL = '''      unsigned offset =
 # the AGX emitter supports dense local-load masks. K3 separately opts in dense
 # 32-bit stores: the emitter does not handle arbitrary write masks. Independent of
 # K1's scheduling experiment (EXP2080 found no timing gain from load spacing).
-SHARED_VECTORIZE = r'''/* K2/K3: independent compute shared-load/store options.
+SHARED_VECTORIZE = r'''static bool agx_win32_shared_narrow_enabled(void);
+
+/* K2/K3: independent compute shared-load/store options.
  * No holes, barrier changes or shader-specific admission. Read once per process. */
 static bool
 agx_win32_shared_load_vectorize(void)
@@ -2292,8 +2294,9 @@ agx_win32_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
       if (!agx_win32_shared_store_vectorize() ||
           low->intrinsic != nir_intrinsic_store_shared ||
           high->intrinsic != nir_intrinsic_store_shared ||
-          bit_size != 32 || nir_src_bit_size(low->src[0]) != 32 ||
-          nir_src_bit_size(high->src[0]) != 32 ||
+          (bit_size != 32 && !(bit_size == 16 && agx_win32_shared_narrow_enabled())) ||
+          nir_src_bit_size(low->src[0]) != bit_size ||
+          nir_src_bit_size(high->src[0]) != bit_size ||
           nir_intrinsic_write_mask(low) != BITFIELD_MASK(low->num_components) ||
           nir_intrinsic_write_mask(high) != BITFIELD_MASK(high->num_components))
          return false;
@@ -2307,6 +2310,587 @@ agx_win32_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 }
 
 '''
+
+
+# SHARED-NARROW: threadgroup words that only ever hold 0..65535 are stored and
+# loaded as 16 bits. A shader keeps flags as whole words (D3D has no smaller
+# threadgroup type below shader model 6.2), and a triple of them is a 12-byte
+# load. Hand-made 16-bit variants of GravityMark's traversal (7aa43c6c) saved
+# 0.030 ms per frame, 8 bits no more than that (EXP3258), so there is one width.
+# The words of one vector load must stay neighbours, or it falls apart: field c
+# of such a group moves from byte 4 c to byte 2 c. All other words, the distance
+# between array elements and the size of threadgroup memory stay.
+# Off by default; APPLE_AGX_SHARED_NARROW=1 (exactly "1", read once) turns it on.
+SHARED_NARROW = r"""/* SHARED-NARROW (native-asahi-latency-schedule.py). Read once.
+ *
+ * What is proven before anything changes:
+ *  - of every threadgroup access of the shader the set of bytes it can touch,
+ *    inside the declared size. One that is not known, or a use of threadgroup
+ *    memory that is not a load, a store or an atomic, refuses the shader:
+ *    it could reach a word that moved;
+ *  - words that one access can reach form a class, and a class moves as a whole.
+ *    It is left alone when any access to it is not one aligned 32-bit component
+ *    (a vector, an atomic, another width), or when a stored value is not proven
+ *    to be 0..65535.
+ * A narrowed word lies inside the four bytes of a narrowed word, and no two
+ * share a byte (agx_win32_sn_chain), so no other word is ever touched.
+ *
+ * A word that is read before it is written holds an undefined value in D3D. It
+ * then reads as some value in 0..65535, the same for every reader until it is
+ * written: one of the values it could have held before, so whatever a defined
+ * program does with it stays correct. Nothing here derives a range from a load. */
+static bool
+agx_win32_shared_narrow_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_SHARED_NARROW");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+#define AGX_WIN32_SN_TERMS 4
+#define AGX_WIN32_SN_MAX_BYTES 32768u
+
+struct agx_win32_sn_access {
+   nir_intrinsic_instr *intr;
+   nir_block *block;
+   bool store, whole; /* whole: one 32-bit component */
+   /* byte address = base + sum of scale * index, modulo 2^16 */
+   uint16_t base;
+   unsigned nr_terms;
+   struct {
+      nir_scalar index;
+      uint16_t scale;
+   } term[AGX_WIN32_SN_TERMS];
+   unsigned first, last; /* bytes, inclusive */
+};
+
+struct agx_win32_sn {
+   nir_shader *nir;
+   struct hash_table *range_ht;
+   unsigned budget;
+   unsigned words;
+   uint16_t *parent; /* union-find over words: the classes */
+   bool *bad, *stored, *loaded;
+   /* per class (at its root) */
+   uint16_t *count, *next, *chain, *place;
+   uint32_t *run;
+};
+
+static bool
+agx_win32_sn_same(nir_scalar a, nir_scalar b)
+{
+   return a.def == b.def && a.comp == b.comp;
+}
+
+/* Upper bound of s (unsigned) that follows from cond being truth */
+static uint32_t
+agx_win32_sn_condition(struct agx_win32_sn *sn, nir_scalar cond, bool truth, nir_scalar s, unsigned depth)
+{
+   cond = nir_scalar_chase_movs(cond);
+   if (!depth || !nir_scalar_is_alu(cond))
+      return UINT32_MAX;
+   const nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_inot && cond.def->bit_size == 1)
+      return agx_win32_sn_condition(sn, nir_scalar_chase_alu_src(cond, 0), !truth, s, depth - 1);
+   if ((op == nir_op_iand && truth && cond.def->bit_size == 1) || (op == nir_op_ior && !truth && cond.def->bit_size == 1))
+      return MIN2(agx_win32_sn_condition(sn, nir_scalar_chase_alu_src(cond, 0), truth, s, depth - 1),
+                  agx_win32_sn_condition(sn, nir_scalar_chase_alu_src(cond, 1), truth, s, depth - 1));
+   if (op != nir_op_ult && op != nir_op_uge && op != nir_op_ieq && op != nir_op_ine)
+      return UINT32_MAX;
+
+   const nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   const nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   const bool is_a = agx_win32_sn_same(a, s), is_b = agx_win32_sn_same(b, s);
+   if (is_a == is_b || s.def->bit_size > 32)
+      return UINT32_MAX;
+   const uint32_t other = nir_unsigned_upper_bound(sn->nir, sn->range_ht, is_a ? b : a);
+   if (op == nir_op_ieq || op == nir_op_ine)
+      return truth == (op == nir_op_ieq) ? other : UINT32_MAX;
+   const bool less = truth == (op == nir_op_ult); /* a < b, else a >= b */
+   if (less)
+      return is_a ? (other ? other - 1 : 0) : UINT32_MAX;
+   return is_b ? other : UINT32_MAX;
+}
+
+/* Upper bound of s from the ifs around block, and from those in front of it
+ * that left the loop with one side */
+static uint32_t
+agx_win32_sn_flow(struct agx_win32_sn *sn, nir_scalar s, nir_block *block)
+{
+   uint32_t bound = UINT32_MAX;
+   for (nir_cf_node *node = &block->cf_node; node; node = node->parent) {
+      nir_cf_node *first = node;
+      if (node->type == nir_cf_node_function)
+         break;
+      for (nir_cf_node *prev = nir_cf_node_prev(node); prev; prev = nir_cf_node_prev(prev)) {
+         first = prev;
+         if (prev->type != nir_cf_node_if)
+            continue;
+         nir_if *nif = nir_cf_node_as_if(prev);
+         const bool then_leaves = nir_block_ends_in_jump(nir_if_last_then_block(nif));
+         const bool else_leaves = nir_block_ends_in_jump(nir_if_last_else_block(nif));
+         if (then_leaves != else_leaves)
+            bound = MIN2(bound, agx_win32_sn_condition(sn, nir_get_scalar(nif->condition.ssa, 0), else_leaves, s, 8));
+      }
+      if (node->parent && node->parent->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node->parent);
+         const bool in_then = first == &nir_if_first_then_block(nif)->cf_node;
+         bound = MIN2(bound, agx_win32_sn_condition(sn, nir_get_scalar(nif->condition.ssa, 0), in_then, s, 8));
+      }
+   }
+   return bound;
+}
+
+/* Upper bound (unsigned) of s as seen in block; UINT32_MAX: none */
+static uint32_t
+agx_win32_sn_range(struct agx_win32_sn *sn, nir_scalar s, nir_block *block, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size > 32)
+      return UINT32_MAX;
+   uint32_t bound = nir_unsigned_upper_bound(sn->nir, sn->range_ht, s);
+   if (nir_scalar_is_const(s) || !depth || !sn->budget)
+      return bound;
+   --sn->budget;
+   bound = MIN2(bound, agx_win32_sn_flow(sn, s, block));
+
+   const uint32_t mask = u_uintN_max(s.def->bit_size);
+   if (nir_def_instr_type(s.def) == nir_instr_type_phi) {
+      uint32_t all = 0;
+      nir_foreach_phi_src(src, nir_def_as_phi(s.def))
+         all = MAX2(all, agx_win32_sn_range(sn, nir_get_scalar(src->src.ssa, s.comp), src->pred, depth - 1));
+      return MIN2(bound, all);
+   }
+   if (!nir_scalar_is_alu(s))
+      return bound;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   uint64_t a, b;
+   switch (op) {
+   case nir_op_bcsel: {
+      const nir_scalar cond = nir_scalar_chase_alu_src(s, 0);
+      const nir_scalar yes = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      const nir_scalar no = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      a = MIN2(agx_win32_sn_range(sn, yes, block, depth - 1), agx_win32_sn_condition(sn, cond, true, yes, 8));
+      b = MIN2(agx_win32_sn_range(sn, no, block, depth - 1), agx_win32_sn_condition(sn, cond, false, no, 8));
+      return MIN2(bound, MAX2(a, b));
+   }
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+      a = agx_win32_sn_range(sn, nir_scalar_chase_alu_src(s, 0), block, depth - 1);
+      return a <= mask ? MIN2(bound, a) : bound;
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_iadd:
+   case nir_op_imul:
+      a = agx_win32_sn_range(sn, nir_scalar_chase_alu_src(s, 0), block, depth - 1);
+      b = agx_win32_sn_range(sn, nir_scalar_chase_alu_src(s, 1), block, depth - 1);
+      if (op == nir_op_umin || op == nir_op_iand)
+         a = MIN2(a, b);
+      else if (op == nir_op_umax)
+         a = MAX2(a, b);
+      else if (op == nir_op_ior || op == nir_op_ixor)
+         a = u_uintN_max(util_last_bit64(MAX2(a, b)));
+      else
+         a = op == nir_op_iadd ? a + b : a * b;
+      return a <= mask ? MIN2(bound, a) : bound;
+   default:
+      return bound;
+   }
+}
+
+/* Adds scale * s to the address. Every step holds modulo 2^16, whatever wraps. */
+static bool
+agx_win32_sn_linear(struct agx_win32_sn *sn, struct agx_win32_sn_access *a, nir_scalar s, uint16_t scale, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      a->base += (uint32_t)scale * (uint16_t)nir_scalar_as_uint(s);
+      return true;
+   }
+   /* arithmetic of 8 bits is not arithmetic modulo 2^16, and a sum that an if
+    * bounds is an index of its own */
+   if (nir_scalar_is_alu(s) && s.def->bit_size >= 16 && depth &&
+       agx_win32_sn_flow(sn, s, a->block) == UINT32_MAX) {
+      const nir_op op = nir_scalar_alu_op(s);
+      const nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      const nir_scalar y = nir_op_infos[op].num_inputs > 1 ? nir_scalar_chase_alu_src(s, 1) : x;
+      switch (op) {
+      case nir_op_iadd:
+         return agx_win32_sn_linear(sn, a, x, scale, depth - 1) && agx_win32_sn_linear(sn, a, y, scale, depth - 1);
+      case nir_op_isub:
+         return agx_win32_sn_linear(sn, a, x, scale, depth - 1) && agx_win32_sn_linear(sn, a, y, -scale, depth - 1);
+      case nir_op_ineg:
+         return agx_win32_sn_linear(sn, a, x, -scale, depth - 1);
+      case nir_op_u2u16:
+      case nir_op_u2u32:
+         return agx_win32_sn_linear(sn, a, x, scale, depth - 1);
+      case nir_op_imul:
+      case nir_op_amul:
+         if (nir_scalar_is_const(y))
+            return agx_win32_sn_linear(sn, a, x, (uint32_t)scale * (uint16_t)nir_scalar_as_uint(y), depth - 1);
+         if (nir_scalar_is_const(x))
+            return agx_win32_sn_linear(sn, a, y, (uint32_t)scale * (uint16_t)nir_scalar_as_uint(x), depth - 1);
+         break;
+      case nir_op_ishl:
+         if (nir_scalar_is_const(y))
+            return agx_win32_sn_linear(
+               sn, a, x, (uint64_t)scale << (nir_scalar_as_uint(y) & (s.def->bit_size - 1)), depth - 1);
+         break;
+      default:
+         break;
+      }
+   }
+   for (unsigned i = 0; i < a->nr_terms; ++i) {
+      if (agx_win32_sn_same(a->term[i].index, s)) {
+         a->term[i].scale += scale;
+         return true;
+      }
+   }
+   if (a->nr_terms == AGX_WIN32_SN_TERMS)
+      return false;
+   a->term[a->nr_terms].index = s;
+   a->term[a->nr_terms++].scale = scale;
+   return true;
+}
+
+static unsigned
+agx_win32_sn_find(struct agx_win32_sn *sn, unsigned word)
+{
+   while (sn->parent[word] != word)
+      word = sn->parent[word] = sn->parent[sn->parent[word]];
+   return word;
+}
+
+/* Finds the bytes the access can touch, joins their words to one class. False:
+ * not known, or not inside threadgroup memory. */
+static bool
+agx_win32_sn_reach(struct agx_win32_sn *sn, struct agx_win32_sn_access *a, nir_def *address, unsigned bytes)
+{
+   if (address->bit_size != 16 || address->num_components != 1)
+      return false;
+   a->base = nir_intrinsic_has_base(a->intr) ? nir_intrinsic_base(a->intr) : 0;
+   if (!agx_win32_sn_linear(sn, a, nir_get_scalar(address, 0), 1, 16))
+      return false;
+
+   /* lowest address and distance to the highest, as integers. What is computed
+    * modulo 2^16 is the integer itself when all of it fits below 2^16. */
+   uint16_t low = a->base;
+   uint64_t span = 0;
+   uint32_t bound[AGX_WIN32_SN_TERMS];
+   bool aligned = true;
+   for (unsigned i = 0; i < a->nr_terms; ++i) {
+      const int scale = (int16_t)a->term[i].scale;
+      sn->budget = 256;
+      bound[i] = scale ? agx_win32_sn_range(sn, a->term[i].index, a->block, 8) : 0;
+      if (scale < 0)
+         low += (uint32_t)a->term[i].scale * (uint16_t)bound[i];
+      span += (uint64_t)abs(scale) * bound[i];
+      aligned &= !(scale & 3);
+   }
+   if (span + low + bytes > sn->nir->info.shared_size)
+      return false;
+   a->first = low;
+   a->last = low + span + bytes - 1;
+
+   const unsigned root = agx_win32_sn_find(sn, a->first / 4);
+   if (a->whole && aligned && !(low & 3)) {
+      /* exactly the words the indices can name; run: how many more steps of
+       * this index a word can still be the start of */
+      const unsigned n = a->last / 4 - a->first / 4 + 1;
+      uint32_t *run = sn->run;
+      memset(run, 0, n * sizeof(*run));
+      run[0] = 1;
+      for (unsigned i = 0; i < a->nr_terms; ++i) {
+         const unsigned step = abs((int16_t)a->term[i].scale) / 4;
+         if (!step || !bound[i])
+            continue;
+         for (unsigned w = 0; w < n; ++w)
+            run[w] = run[w] ? bound[i] + 1 : w >= step && run[w - step] ? run[w - step] - 1 : 0;
+      }
+      for (unsigned w = 0; w < n; ++w) {
+         if (run[w])
+            sn->parent[agx_win32_sn_find(sn, a->first / 4 + w)] = root;
+      }
+   } else {
+      for (unsigned w = a->first / 4; w <= a->last / 4; ++w)
+         sn->bad[w] = true;
+   }
+   return true;
+}
+
+/* An instruction that takes a 16-bit value for a 32-bit one as it is */
+static bool
+agx_win32_sn_extends(nir_def *def)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
+         return false;
+      switch (nir_instr_as_alu(nir_src_use_instr(use))->op) {
+      case nir_op_ieq:
+      case nir_op_ine:
+      case nir_op_ult:
+      case nir_op_uge:
+      case nir_op_iadd:
+      case nir_op_imul:
+      case nir_op_amul:
+      case nir_op_iand:
+      case nir_op_u2f32:
+      case nir_op_u2u16:
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+/* Chains of good classes, each one word behind the one before in all its words.
+ * Class c of a chain moves down by 2 c bytes. Its words then lie in those of
+ * class c / 2 of the chain, in the lower half for even c, in the upper for odd:
+ * no two narrowed words share a byte, and only narrowed ones made room. */
+static void
+agx_win32_sn_chain(struct agx_win32_sn *sn)
+{
+   const uint16_t none = UINT16_MAX;
+   for (unsigned w = 0; w < sn->words; ++w) {
+      sn->next[w] = none;
+      sn->chain[w] = none;
+   }
+   for (unsigned w = 0; w < sn->words; ++w) {
+      const unsigned root = agx_win32_sn_find(sn, w);
+      if (w + 1 < sn->words && sn->next[root] == none)
+         sn->next[root] = agx_win32_sn_find(sn, w + 1);
+   }
+   for (unsigned w = 0; w < sn->words; ++w) {
+      const unsigned root = agx_win32_sn_find(sn, w), next = sn->next[root];
+      if (next != none && (w + 1 == sn->words || agx_win32_sn_find(sn, w + 1) != next || next == root ||
+                           sn->count[root] != sn->count[next] || sn->bad[root] || sn->bad[next]))
+         sn->next[root] = root; /* no chain */
+   }
+   /* a class is met first at its lowest word, and the class before it earlier */
+   for (unsigned w = 0; w < sn->words; ++w) {
+      unsigned root = agx_win32_sn_find(sn, w);
+      if (sn->bad[root] || sn->chain[root] != none)
+         continue;
+      for (unsigned c = 0, head = root;; ++c) {
+         sn->chain[root] = head;
+         sn->place[root] = c;
+         if (sn->next[root] == none || sn->next[root] == root)
+            break;
+         root = sn->next[root];
+      }
+   }
+}
+
+/* b reads or writes the word behind that of a, for all values of the indices */
+static bool
+agx_win32_sn_behind(const struct agx_win32_sn_access *a, const struct agx_win32_sn_access *b)
+{
+   if (a->block != b->block || a->store != b->store || a->nr_terms != b->nr_terms ||
+       (uint16_t)(b->base - a->base) != 4)
+      return false;
+   for (unsigned i = 0; i < a->nr_terms; ++i) {
+      bool found = false;
+      for (unsigned j = 0; j < b->nr_terms; ++j)
+         found |= agx_win32_sn_same(a->term[i].index, b->term[j].index) && a->term[i].scale == b->term[j].scale;
+      if (!found)
+         return false;
+   }
+   return true;
+}
+
+/* offset - delta, with the constant in the place of the old one */
+static nir_def *
+agx_win32_sn_address(nir_builder *b, nir_def *offset, unsigned delta)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(offset, 0));
+   if (nir_scalar_is_const(s))
+      return nir_imm_intN_t(b, nir_scalar_as_uint(s) - delta, 16);
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_u2u16) {
+      const nir_scalar sum = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (nir_scalar_is_alu(sum) && nir_scalar_alu_op(sum) == nir_op_iadd && sum.def->bit_size == 32) {
+         for (unsigned i = 0; i < 2; ++i) {
+            const nir_scalar c = nir_scalar_chase_alu_src(sum, i), x = nir_scalar_chase_alu_src(sum, !i);
+            if (nir_scalar_is_const(c))
+               return nir_u2u16(b, nir_iadd(b, nir_imm_int(b, nir_scalar_as_uint(c) - delta), nir_mov_scalar(b, x)));
+         }
+      }
+   }
+   return nir_iadd_imm(b, offset, -(int64_t)delta);
+}
+
+static bool
+agx_win32_sn_impl(struct agx_win32_sn *sn, nir_function_impl *impl, struct util_dynarray *list)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call ||
+             (instr->type == nir_instr_type_deref && nir_deref_mode_may_be(nir_instr_as_deref(instr), nir_var_mem_shared)))
+            return false;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         struct agx_win32_sn_access a = {.intr = intr, .block = block};
+         unsigned bits, comps = 1, address = 0;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_shared:
+            bits = intr->def.bit_size;
+            comps = intr->def.num_components;
+            a.whole = bits == 32 && comps == 1;
+            break;
+         case nir_intrinsic_store_shared:
+            bits = nir_src_bit_size(intr->src[0]);
+            comps = nir_src_num_components(intr->src[0]);
+            address = 1;
+            a.store = true;
+            a.whole = bits == 32 && comps == 1 && nir_intrinsic_write_mask(intr) == 1;
+            break;
+         case nir_intrinsic_shared_atomic:
+         case nir_intrinsic_shared_atomic_swap:
+            bits = intr->def.bit_size;
+            break;
+         default:
+            if (strstr(nir_intrinsic_infos[intr->intrinsic].name, "shared"))
+               return false;
+            continue;
+         }
+         if (!agx_win32_sn_reach(sn, &a, intr->src[address].ssa, bits / 8 * comps))
+            return false;
+         if (a.whole && a.store) {
+            sn->budget = 256;
+            if (agx_win32_sn_range(sn, nir_get_scalar(intr->src[0].ssa, 0), block, 8) > UINT16_MAX)
+               sn->bad[a.first / 4] = true;
+         }
+         if (a.whole && !a.store && !agx_win32_sn_extends(&intr->def))
+            sn->bad[a.first / 4] = true;
+         (a.store ? sn->stored : sn->loaded)[a.first / 4] = true;
+         util_dynarray_append(list, a);
+      }
+   }
+
+   /* what holds for a word holds for its class */
+   for (unsigned w = 0; w < sn->words; ++w) {
+      const unsigned root = agx_win32_sn_find(sn, w);
+      sn->count[root]++;
+      sn->bad[root] |= sn->bad[w];
+      sn->stored[root] |= sn->stored[w];
+      sn->loaded[root] |= sn->loaded[w];
+   }
+   for (unsigned w = 0; w < sn->words; ++w)
+      sn->bad[w] |= !sn->stored[w] || !sn->loaded[w];
+
+   /* Worth it only for words that a vector load takes together, and no vector
+    * may fall apart because a part of it stays wide. */
+   const unsigned n = util_dynarray_num_elements(list, struct agx_win32_sn_access);
+   struct agx_win32_sn_access *all = util_dynarray_begin(list);
+   bool *wanted = calloc(sn->words, sizeof(bool));
+   bool again = wanted != NULL, progress = false;
+   while (again) {
+      again = false;
+      agx_win32_sn_chain(sn);
+      memset(wanted, 0, sn->words);
+      for (unsigned i = 0; i < n; ++i) {
+         if (!all[i].whole || (all[i].store && !agx_win32_shared_store_vectorize()))
+            continue;
+         const unsigned x = agx_win32_sn_find(sn, all[i].first / 4);
+         for (unsigned back = 0; back < 2; ++back) {
+            for (unsigned j = i + 1; j < n && all[j].block == all[i].block; ++j) {
+               const struct agx_win32_sn_access *lo = &all[back ? j : i], *hi = &all[back ? i : j];
+               if (!all[j].whole || !agx_win32_sn_behind(lo, hi))
+                  continue;
+               const unsigned y = agx_win32_sn_find(sn, all[j].first / 4);
+               if (sn->bad[x] && sn->bad[y])
+                  continue;
+               if (!sn->bad[x] && !sn->bad[y] && sn->chain[x] == sn->chain[y] &&
+                   sn->place[back ? x : y] == sn->place[back ? y : x] + 1) {
+                  wanted[sn->chain[x]] |= !all[i].store;
+                  continue;
+               }
+               again |= !sn->bad[x] || !sn->bad[y];
+               sn->bad[x] = sn->bad[y] = true;
+            }
+         }
+      }
+   }
+
+   for (unsigned i = 0; wanted && i < n; ++i) {
+      const unsigned root = agx_win32_sn_find(sn, all[i].first / 4);
+      if (sn->bad[root] || !wanted[sn->chain[root]])
+         continue;
+      nir_intrinsic_instr *intr = all[i].intr;
+      nir_src *address = &intr->src[all[i].store];
+      const unsigned delta = 2 * sn->place[root];
+      nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+      if (delta) {
+         nir_src_rewrite(address, agx_win32_sn_address(&b, address->ssa, delta));
+         const unsigned mul = nir_intrinsic_align_mul(intr);
+         nir_intrinsic_set_align_offset(intr, (nir_intrinsic_align_offset(intr) - delta) & (mul - 1));
+      }
+      if (all[i].store) {
+         nir_src_rewrite(&intr->src[0], nir_u2u16(&b, intr->src[0].ssa));
+      } else {
+         intr->def.bit_size = 16;
+         b.cursor = nir_after_instr(&intr->instr);
+         nir_def *wide = nir_u2u32(&b, &intr->def);
+         nir_def_rewrite_uses_after(&intr->def, wide);
+      }
+      progress = true;
+   }
+   free(wanted);
+   return progress;
+}
+
+/* Not static: tests/dxil_agx_cost_fixture.c --selftest-shared-narrow calls it. */
+bool agx_win32_shared_narrow(nir_shader *nir);
+bool
+agx_win32_shared_narrow(nir_shader *nir)
+{
+   const unsigned bytes = nir->info.shared_size;
+   if (!agx_win32_shared_narrow_enabled() || nir->info.stage != MESA_SHADER_COMPUTE || !bytes ||
+       bytes > AGX_WIN32_SN_MAX_BYTES || nir->info.cs.has_variable_shared_mem)
+      return false;
+   nir_function_impl *impl = NULL;
+   nir_foreach_function_impl(each, nir) {
+      if (impl)
+         return false;
+      impl = each;
+   }
+   if (!impl)
+      return false;
+
+   const unsigned words = DIV_ROUND_UP(bytes, 4);
+   void *mem = ralloc_context(NULL);
+   struct agx_win32_sn sn = {
+      .nir = nir,
+      .range_ht = _mesa_pointer_hash_table_create(mem),
+      .words = words,
+      .parent = rzalloc_array(mem, uint16_t, words),
+      .bad = rzalloc_array(mem, bool, words),
+      .stored = rzalloc_array(mem, bool, words),
+      .loaded = rzalloc_array(mem, bool, words),
+      .count = rzalloc_array(mem, uint16_t, words),
+      .next = rzalloc_array(mem, uint16_t, words),
+      .chain = rzalloc_array(mem, uint16_t, words),
+      .place = rzalloc_array(mem, uint16_t, words),
+      .run = rzalloc_array(mem, uint32_t, words),
+   };
+   for (unsigned w = 0; w < words; ++w)
+      sn.parent[w] = w;
+   struct util_dynarray list;
+   util_dynarray_init(&list, mem);
+   const bool progress = agx_win32_sn_impl(&sn, impl, &list);
+   ralloc_free(mem);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+"""
 
 
 # I1 (investigation/analysis/SHARED-STORE-LOAD-FORWARD.md): compute shaders that
@@ -5382,6 +5966,7 @@ agx_fminmax_to(''')
        agx_win32_signed_magnitude(whole, AGX_WIN32_MAGNITUDE_DEPTH))
       return agx_fmov_to(b, dst, agx_abs(agx_win32_emit_signed(b, whole)));
 ''')
+    text = once(text, 'static void\nagx_optimize_nir(', SHARED_NARROW + 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
     text = once(text, TRI_MERGE_ANCHOR, TRI_MERGE_MARK)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
@@ -5418,6 +6003,9 @@ agx_fminmax_to(''')
    /* L1 after I1 (a forwarded load is no longer a CSE candidate) */
    NIR_PASS(_, nir, agx_win32_shared_load_cse);
    NIR_PASS(_, nir, agx_win32_spec_guarded);
+   /* SHARED-NARROW (native-asahi-latency-schedule.py): the last before the
+    * vectorizer, which joins what this pass leaves side by side */
+   NIR_PASS(_, nir, agx_win32_shared_narrow);
    NIR_PASS(_, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |''')
