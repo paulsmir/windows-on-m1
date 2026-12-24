@@ -128,6 +128,13 @@ typedef struct _ADMISSION_G3_STATE {
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;
+  /* Wom1TvbMapRuns as last read (interlocked), and the TVB window growth steps
+   * under Lock: [0] mapped one block per broker call, [1] with the switch on. */
+  LONG TvbMapRuns;
+  struct {
+    ULONGLONG Steps, Pages, Us, UsMax, Runs, Refused;
+  } TvbGrowth[2];
+  ULONG TvbGrowthReason;
   /* G2 HW2 receipt-only: private VA reservations made and refused, present
    * arenas made and refused. */
   LONG ReserveMade, ReserveRefused, PresentArenasMade, PresentArenasRefused;

@@ -4,6 +4,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a run that ends in another broker or KMD state than the single calls, a page
   list read twice by m1n1, a changed request sequence on an m1n1 without
   MAP_RUN (tests/g3_broker_run_replay.c, with the real m1n1 broker);
+- a TVB growth in larger runs (Wom1TvbMapRuns) that ends in other blocks,
+  leases or mappings than block by block, also when memory, a page or a run is
+  refused, or that returns a granule a page table still names;
 - a Wom1BrokerRun reader that turns runs off for anything but REG_DWORD 0, or
   a start path that queries the capability although runs are switched off.
 """
@@ -34,7 +37,10 @@ def kmd_functions():
                          'AdmissionG3GroupComplete', 'AdmissionG3MapGroupRun',
                          'AdmissionG3UpdateLeaf')] +
                      [function(g3, n) for n in (
-                         'AdmissionG3TvbUnmapPages', 'AdmissionG3TvbMapBlock')])
+                         'AdmissionG3TvbTargetFor', 'AdmissionG3TvbUnmapPages',
+                         'AdmissionG3TvbMapBlock', 'AdmissionG3TvbMapBlocks',
+                         'AdmissionG3TvbNoteGrowth', 'AdmissionG3TvbGrow',
+                         'AdmissionG3TvbRelease', 'AdmissionG3TvbReturnLeases')])
 
 
 class BrokerRunReplay(unittest.TestCase):
@@ -134,6 +140,83 @@ int main(void) {
             subprocess.run([os.environ.get('CC', 'clang'), *FLAGS, str(d / 'case.c'),
                             '-o', str(d / 'case')], check=True, timeout=60)
             subprocess.run([str(d / 'case')], check=True, timeout=30)
+
+    def test_tvb_map_runs_is_read_live_and_reported(self):
+        """Wom1TvbMapRuns: absent, 0 or mistyped is off, a change counts from the
+        next receipt export in both directions, and the receipt has the layout
+        its readers use."""
+        source = (RENDER / 'src/gpuva_g3_windows.c').read_text()
+        code = '\n'.join(function(source, n) for n in (
+            'AdmissionTvbMapRunsOn', 'AdmissionG3TvbGrowthExport'))
+        with tempfile.TemporaryDirectory(prefix='tvb-runs-switch-') as tmp:
+            d = Path(tmp)
+            (d / 'case.c').write_text(r"""
+#include <assert.h>
+#include <string.h>
+#include <wchar.h>
+typedef unsigned ULONG, UINT; typedef unsigned long long ULONGLONG;
+typedef unsigned char UCHAR; typedef int BOOLEAN, LONG; typedef void *HANDLE; typedef void VOID;
+typedef struct {const wchar_t *text;} UNICODE_STRING;
+typedef struct {ULONG TitleIndex,Type,DataLength;UCHAR Data[1];}
+    KEY_VALUE_PARTIAL_INFORMATION,*PKEY_VALUE_PARTIAL_INFORMATION;
+typedef struct {void *PhysicalDeviceObject;} ADMISSION_CONTEXT;
+typedef struct {
+  int Lock; LONG TvbMapRuns;
+  struct { ULONGLONG Steps, Pages, Us, UsMax, Runs, Refused; } TvbGrowth[2];
+  ULONG TvbGrowthReason;
+} ADMISSION_G3_STATE;
+#define TRUE 1
+#define FALSE 0
+#define PLUGPLAY_REGKEY_DEVICE 1
+#define KEY_QUERY_VALUE 1
+#define KeyValuePartialInformation 2
+#define REG_DWORD 4
+#define REG_BINARY 3
+#define NT_SUCCESS(s) ((s)>=0)
+static ULONG value,type=REG_DWORD,length=4; static int query,busy,locked,opened,closed,writes;
+static ULONGLONG out[16];
+static int IoOpenDeviceRegistryKey(void *p,int k,int a,HANDLE *h) {
+  assert(k==1 && a==1 && !locked); *h=p; ++opened; return 0;}
+static void RtlInitUnicodeString(UNICODE_STRING *s,const wchar_t *t) {s->text=t;}
+static int ZwQueryValueKey(HANDLE k,UNICODE_STRING *n,int w,
+    PKEY_VALUE_PARTIAL_INFORMATION v,ULONG cap,ULONG *bytes) {
+  assert(k && w==2 && cap>=16 && !wcscmp(n->text,L"Wom1TvbMapRuns"));
+  v->Type=type;v->DataLength=length;memcpy(v->Data,&value,4);*bytes=16;return query;}
+static void ZwClose(HANDLE k) {assert(k);++closed;}
+static int ZwSetValueKey(HANDLE k,UNICODE_STRING *n,ULONG t,ULONG kind,void *p,ULONG bytes) {
+  assert(k && !t && kind==REG_BINARY && !locked && bytes==sizeof(out) &&
+         !wcscmp(n->text,L"Wom1TvbGrowthReceipt"));
+  memcpy(out,p,bytes);++writes;return 0;}
+static LONG InterlockedExchange(LONG *p,LONG v) {LONG o=*p;*p=v;return o;}
+static BOOLEAN ExTryToAcquireFastMutex(int *l) {(void)l;if(busy)return FALSE;locked=1;return TRUE;}
+static void ExReleaseFastMutex(int *l) {(void)l;assert(locked);locked=0;}
+""" + code + r"""
+int main(void) {
+  int device; ADMISSION_CONTEXT c={&device}; ADMISSION_G3_STATE s; ULONGLONG i;
+  memset(&s,0,sizeof(s));
+  for (i=0;i<12;++i) ((ULONGLONG *)s.TvbGrowth)[i]=100u+i;
+  s.TvbGrowthReason=5u;
+  query=-1; AdmissionG3TvbGrowthExport(&c,&s,&device); assert(!s.TvbMapRuns && !out[2]);
+  query=0; value=1; AdmissionG3TvbGrowthExport(&c,&s,&device);
+  assert(s.TvbMapRuns==1 && out[0]==1 && out[1]==128 && out[2]==1 && out[15]==5);
+  for (i=0;i<12;++i) assert(out[3+i]==100u+i);
+  /* A busy lock costs the receipt, not the switch. */
+  value=0; busy=1; AdmissionG3TvbGrowthExport(&c,&s,&device);
+  assert(!s.TvbMapRuns && writes==2);
+  busy=0; value=1; length=2; AdmissionG3TvbGrowthExport(&c,&s,&device); assert(!s.TvbMapRuns);
+  length=4; type=3; AdmissionG3TvbGrowthExport(&c,&s,&device); assert(!s.TvbMapRuns);
+  type=REG_DWORD; AdmissionG3TvbGrowthExport(&c,&s,&device); assert(s.TvbMapRuns==1);
+  c.PhysicalDeviceObject=0; AdmissionG3TvbGrowthExport(&c,&s,&device); assert(!s.TvbMapRuns);
+  assert(opened==closed && opened==6 && writes==6);
+  return 0;
+}
+""")
+            subprocess.run([os.environ.get('CC', 'clang'), *FLAGS, str(d / 'case.c'),
+                            '-o', str(d / 'case')], check=True, timeout=60)
+            subprocess.run([str(d / 'case')], check=True, timeout=30)
+        export = function(source, 'AdmissionGpuvaG3BrokerRunExport')
+        self.assertLess(export.index('AdmissionG3TvbGrowthExport(adapter, state, key);'),
+                        export.index('ExTryToAcquireFastMutex'))
 
     def test_start_queries_after_the_mailbox_and_only_when_allowed(self):
         start = function((RENDER / 'src/gpuva_g3_windows.c').read_text(),

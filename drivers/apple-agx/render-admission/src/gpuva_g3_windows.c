@@ -485,6 +485,34 @@ static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
   return disabled;
 }
 
+/* Device value Wom1TvbMapRuns, read at every receipt export: a REG_DWORD other
+ * than 0 maps the TVB window several blocks per broker call. Absent or
+ * mistyped: off. */
+static BOOLEAN AdmissionTvbMapRunsOn(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN on = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1TvbMapRuns");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data != 0u)
+    on = TRUE;
+  ZwClose(key);
+  return on;
+}
+
 /* PASSIVE_LEVEL startup only, before process creation. Accepted means the
  * capability enabled adapter topology; each process still negotiates later.
  * QWORDs: version, bytes, requested, queried, answered, status (UINT_MAX if
@@ -2734,6 +2762,91 @@ static UINT AdmissionG3TvbMapBlock(ADMISSION_G3_PROCESS *p,
   return APPLE_AGX_G3_TVB_FAIL_NONE;
 }
 
+/* AdmissionG3TvbMapBlock for up to Count blocks from Block on, as many as one
+ * MAP_RUN and one leaf table hold. *Mapped blocks from Block on are then as
+ * after that many single calls, also when a reason is returned: later blocks
+ * hold no granule and no mapping, unless the process is poisoned. */
+static UINT AdmissionG3TvbMapBlocks(ADMISSION_G3_PROCESS *p,
+    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT block, UINT count, UINT *mapped) {
+  ADMISSION_POOL_PRIVATE *leases;
+  unsigned long long pages[AGX_GPUVA_V5_RUN_PAGES];
+  UINT leaf=0u, pte=0u, i, taken=0u, reason;
+  *mapped=0u;
+  if (!AppleAgxG3TvbBlockSlot(block,&leaf,&pte) || !p->TvbLeases)
+    return APPLE_AGX_G3_TVB_FAIL_MAP;
+  if (count>(2048u-pte)/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK)
+    count=(2048u-pte)/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+  if (count>AGX_GPUVA_V5_RUN_PAGES/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK)
+    count=AGX_GPUVA_V5_RUN_PAGES/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+  if (count>p->State->Client.RunPages/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK)
+    count=p->State->Client.RunPages/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+  if (count<2u) {
+    reason=AdmissionG3TvbMapBlock(p,view,block);
+    if (!reason) *mapped=1u;
+    return reason;
+  }
+  reason=AdmissionG3TvbEnsureLeaf(p,view,leaf);
+  if (reason) return reason;
+  leases=&p->TvbLeases[(block-APPLE_AGX_G3_TVB_FLOOR_BLOCKS)*
+                       APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK];
+  for (;taken<count*APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK;++taken) {
+    ULONGLONG ipa=0ULL;
+    if (!AdmissionMemoryPoolTvbTake(p->State->Adapter,&leases[taken],&ipa)) {
+      /* Map the whole blocks that have their granules. */
+      reason=APPLE_AGX_G3_TVB_FAIL_LEASE;
+      while (taken%APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK)
+        (void)AdmissionMemoryPoolTvbGive(p->State->Adapter,&leases[--taken]);
+      break;
+    }
+    for (i=0u;i<4u;++i) pages[taken*4u+i]=ipa+(ULONGLONG)i*0x4000ULL;
+  }
+  count=taken/APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK;
+  if (!count) return reason;
+  /* The loop below finds the pages of the run already mapped. */
+  (void)AppleAgxGpuvaG3GraphMapRun(&p->Graph,p->TvbLeafIpa[leaf],pte,pages,
+      count*APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK,TRUE,
+      AppleAgxGpuvaG3PrivateBacking,false,NULL);
+  for (i=0u;i<count*APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;++i)
+    if (!AppleAgxGpuvaG3GraphUpdateLeafBacking(&p->Graph,p->TvbLeafIpa[leaf],
+            pte+i,pages[i],TRUE,AppleAgxGpuvaG3PrivateBacking)) {
+      const UINT first=(i/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK)*
+          APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+      const UINT end=count*APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+      reason=APPLE_AGX_G3_TVB_FAIL_MAP;
+      count=first/APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+      /* Every page whose granule goes back, mapped or not. */
+      if (p->Graph.Uncertain ||
+          !AdmissionG3TvbUnmapPages(p,p->TvbLeafIpa[leaf],pte+first,end-first)) {
+        ADMISSION_G3_POISON(p,1u);
+        break;
+      }
+      while (taken>count*APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK)
+        (void)AdmissionMemoryPoolTvbGive(p->State->Adapter,&leases[--taken]);
+      break;
+    }
+  p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_MAPPED_PAGES]+=
+      count*APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+  *mapped=count;
+  return reason;
+}
+
+/* Receipt-only, under Lock: one window growth step. */
+static VOID AdmissionG3TvbNoteGrowth(ADMISSION_G3_STATE *state, UINT kind,
+    LARGE_INTEGER start, UINT blocks, ULONGLONG runs, UINT reason) {
+  LARGE_INTEGER frequency, now=KeQueryPerformanceCounter(&frequency);
+  ULONGLONG us=0ULL;
+  if (frequency.QuadPart>0 && now.QuadPart>start.QuadPart)
+    us=(ULONGLONG)(now.QuadPart-start.QuadPart)*1000000ULL/
+        (ULONGLONG)frequency.QuadPart;
+  ++state->TvbGrowth[kind].Steps;
+  state->TvbGrowth[kind].Pages+=
+      (ULONGLONG)blocks*APPLE_AGX_G3_TVB_GPU_PAGES_PER_BLOCK;
+  state->TvbGrowth[kind].Us+=us;
+  if (us>state->TvbGrowth[kind].UsMax) state->TvbGrowth[kind].UsMax=us;
+  state->TvbGrowth[kind].Runs+=runs;
+  if (reason) { ++state->TvbGrowth[kind].Refused;state->TvbGrowthReason=reason; }
+}
+
 /* Asahi queue/render.rs auto_grow + ensure_blocks at a safe point. Fail-soft:
  * every block mapped before a refusal stays; the render is admitted with the
  * blocks backed (>= its capped minimum, which the caller still enforces). */
@@ -2754,6 +2867,10 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
           AppleAgxG3TvbStep(m->Blocks,target),&offset)))
     reason=APPLE_AGX_G3_TVB_FAIL_FLOOR;
   if (!reason && target>m->Blocks) {
+    const UINT window=m->Blocks;
+    const UINT kind=InterlockedCompareExchange(&p->State->TvbMapRuns,0,0) ? 1u : 0u;
+    const ULONGLONG runs=p->State->Client.Runs;
+    const LARGE_INTEGER start=KeQueryPerformanceCounter(NULL);
     step=AppleAgxG3TvbStep(m->Blocks,target);
     if (!p->TvbVa) reason=APPLE_AGX_G3_TVB_FAIL_NO_WINDOW;
     else if (!p->TvbLeases) {
@@ -2767,10 +2884,17 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
       stocked=AdmissionMemoryPoolTvbStock(p->State->Adapter,
           (ULONGLONG)(step-m->Blocks)*APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK);
     while (!reason && m->Blocks<step) {
-      reason=AdmissionG3TvbMapBlock(p,view,m->Blocks);
-      if (!reason) { ++m->Blocks; ++p->Tvb.LeaseBlocks; }
+      UINT mapped=0u;
+      if (kind) reason=AdmissionG3TvbMapBlocks(p,view,m->Blocks,step-m->Blocks,&mapped);
+      else {
+        reason=AdmissionG3TvbMapBlock(p,view,m->Blocks);
+        if (!reason) mapped=1u;
+      }
+      m->Blocks+=mapped;p->Tvb.LeaseBlocks+=mapped;
     }
     if (stocked) AdmissionMemoryPoolTvbStockEnd(p->State->Adapter);
+    AdmissionG3TvbNoteGrowth(p->State,kind,start,m->Blocks-window,
+        p->State->Client.Runs-runs,reason);
     if (!reason && m->Blocks<target) {
       /* One window step per call; keep the target due for the next one. */
       AppleAgxG3TvbNoteResult(&p->Tvb,target,before,m->Blocks,reason,now);
@@ -4621,6 +4745,36 @@ static BOOLEAN AdmissionG3PublishTimestampLocked(ADMISSION_CONTEXT *adapter,
   return TRUE;
 }
 
+/* Reads Wom1TvbMapRuns for the growths from now on and writes
+ * Wom1TvbGrowthReceipt, QWORDs: 0 version, 1 bytes, 2 switch now, then the TVB
+ * window growth steps made with the switch off (3-8) and on (9-14): steps,
+ * 16-KiB pages mapped, us, longest step us, MAP_RUN calls, refused steps;
+ * 15 last refusal (APPLE_AGX_G3_TVB_FAIL_*). A step that ran before the
+ * switch was read here counts as off. Window blocks belong to their process
+ * and leave with it, so no growth carries over to the next process. */
+static VOID AdmissionG3TvbGrowthExport(ADMISSION_CONTEXT *adapter,
+    ADMISSION_G3_STATE *state, HANDLE key) {
+  UNICODE_STRING name;
+  ULONGLONG words[16];
+  UINT i;
+  const BOOLEAN on = AdmissionTvbMapRunsOn(adapter);
+  InterlockedExchange(&state->TvbMapRuns, on ? 1 : 0);
+  if (!ExTryToAcquireFastMutex(&state->Lock)) return;
+  words[0] = 1u; words[1] = sizeof(words); words[2] = on ? 1u : 0u;
+  for (i = 0u; i < 2u; ++i) {
+    words[3u + 6u * i] = state->TvbGrowth[i].Steps;
+    words[4u + 6u * i] = state->TvbGrowth[i].Pages;
+    words[5u + 6u * i] = state->TvbGrowth[i].Us;
+    words[6u + 6u * i] = state->TvbGrowth[i].UsMax;
+    words[7u + 6u * i] = state->TvbGrowth[i].Runs;
+    words[8u + 6u * i] = state->TvbGrowth[i].Refused;
+  }
+  words[15] = state->TvbGrowthReason;
+  ExReleaseFastMutex(&state->Lock);
+  RtlInitUnicodeString(&name, L"Wom1TvbGrowthReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, words, sizeof(words));
+}
+
 /* Wom1BrokerRunReceipt: QWORDs version, bytes, pages per run (0: runs not in
  * use), runs, pages mapped by runs, pages that fell back to the single calls,
  * broker calls that left a graph uncertain (0 in a healthy boot), broker calls
@@ -4633,7 +4787,9 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return;
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
-  if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
+  if (state == NULL) return;
+  AdmissionG3TvbGrowthExport(adapter, state, key);
+  if (!ExTryToAcquireFastMutex(&state->Lock)) return;
   runs[0] = 2u; runs[1] = sizeof(runs);
   runs[2] = state->Client.RunPages;
   runs[3] = state->Client.Runs;
