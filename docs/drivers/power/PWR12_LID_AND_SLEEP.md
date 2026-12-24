@@ -179,9 +179,9 @@ off. On the first mouse move artifacts showed, then the lock screen. Cause, from
   **flip queue** timeout. The GPU itself was idle.
 - The artifacts most likely are one new picture buffer that Windows showed for 3.6 ms right after the reset. Not proven.
 
-The fix alone is KMD commit 929ade932 (branch `power/hidden-source-kmd`, two commits on 3119: 361b190c and the
-corrections after the independent review). It needs no new m1n1. The panel power branch `power/display-power-kmd`
-contains both since bb2a426d4. **Do not build 361b190c or 63665ed7 alone.**
+The fix alone is KMD commit 9dcc3ed4 (branch `power/hidden-source-kmd`), three commits on 3119: 361b190c, the review
+corrections 929ade932 and the destroyed-picture race. It needs no new m1n1. The panel power branch
+`power/display-power-kmd` contains all three since 49ab5285. **Do not build an earlier one alone.**
 
 **Who switches the picture on again?** In EXP3273 Windows committed the mode, programmed the picture and flipped, but sent
 no "source visible" call in the 2.1 s before the reset. In the three later mode sets of that boot the call came within
@@ -191,6 +191,8 @@ no "source visible" call in the 2.1 s before the reset. In the three later mode 
   does the recorded "off" order.
 - **This is a deliberate departure.** Microsoft's text says that a hidden source is not scanned, and does not say whether
   a driver may end that by itself. We choose it because a black panel that needs a restart is worse.
+- Limits: a picture already on the panel is not taken back when Windows destroys or moves it without hiding it first, as
+  before the fix. If that show's swap fails while Windows has vertical syncs off, the retry waits until they are on again.
 - `Wom1ShowAfterFlipMs` (REG_DWORD, same key as below, read at start) is the delay: absent = 500, 0 = off, at most 5000.
   If the run shows that Windows never sends the call at a wake, every wake costs these 500 ms, and a smaller value is the
   next thing to try.
@@ -218,7 +220,7 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /
 | U2d | **dp-on** | new | 1 | dark for 60 s and back | `--step cycle`; host log has "CAP_DISPLAY_POWER advertised" and **no** "display-power fail-safe" line |
 | U2e | dp-on | new | 2 | does the panel come back without Windows? | `--step lease`; host log: "display-power fail-safe lit the panel ... after" 20000 to 21000 ms |
 
-- **Order of U2b**, one key press each:
+- **Order of U2b**, two key presses in each of the two cycles:
   1. Before the first restart with the new package: `reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /v Wom1BlackOnHide /t REG_DWORD /d 0 /f`.
      Leave `Wom1ShowAfterFlipMs` absent (fallback on). Check after the restart that the receipt has Enabled 0 and
      ShowDelayMs 500.
@@ -228,6 +230,16 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /
      **restart Windows once**. The value is read only when the scan-out starts; without the restart U2b-2 repeats U2b-1.
      Check Enabled 1 and Ready 1.
   4. U2b-2.
+- **Each cycle is off, wake, desktop, off, wake:** run `display-cycle.ps1`, press the key, use the desktop for some seconds
+  (open a window, move it), then run the script a second time. The second "off" starts from a picture that the driver may
+  have shown by itself, a state that the first one does not have. Run the gate after **each** of the two.
+  - Before each run and about 30 s after the display went off, read over SSH (read only):
+    `reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /v Wom1HiddenSourceReceipt`.
+    ForcedShows is DWORD 15 counted from 0, hex digits 121 to 128, low byte first.
+  - **Stop if ForcedShows rises while the display is off:** the driver then lights a panel that Windows switched off.
+    Set `Wom1ShowAfterFlipMs` 0, save the receipts and restart.
+  - After each wake write down ForcedShows, LateShowCalls, LastShowWaitMs, BlackTimeouts, BlackFailures, HeldFailures and
+    HeldDropped (the gate prints them), and save `Wom1MpoTiming`.
 - **U2b checks**, for the hidden-source fix:
   1. Eye: in U2b-2 the panel is black while off, and in both the first picture after the key press is clean.
   2. The gate judges every step on this: `Wom1GpuReset` unchanged, the same dwm.exe process, display off and on seen by the
