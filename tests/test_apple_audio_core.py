@@ -169,6 +169,15 @@ class AppleAudioCoreTests(unittest.TestCase):
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_sense_test: ok", out.stdout)
 
+    def test_protection_shadow(self):
+        # SpkShadowRcpt v1: the thermal model on the captured V/I chunks, receipt only (never drives the volume).
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "spkshadow"
+            subprocess.run(CFLAGS + [str(COMMON / "tests" / "apple_audio_spk_shadow_test.c"), *SOURCES, "-lm",
+                                     "-o", str(exe)], check=True, cwd=ROOT)
+            out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
+            self.assertIn("apple_audio_spk_shadow_test: ok", out.stdout)
+
     def test_sense_receipt_analysis(self):
         # SpkSenseRcpt v1 (sense stage 1): per-chunk integer analysis - fundamental at the exact 1 kHz bin,
         # residual, THD+N, rails, raw frames - against synthetic signals with known answers.
@@ -244,7 +253,8 @@ class AppleAudioCoreTests(unittest.TestCase):
                                  ("speaker_amp_gate_test.c", "speaker_amp_gate_test: ok"),
                                  ("apple_audio_spk_stream_test.c", "apple_audio_spk_stream_test: ok"),
                                  ("apple_audio_sense_test.c", "apple_audio_sense_test: ok"),
-                                 ("apple_audio_spk_sense_test.c", "apple_audio_spk_sense_test: ok")):
+                                 ("apple_audio_spk_sense_test.c", "apple_audio_spk_sense_test: ok"),
+                                 ("apple_audio_spk_shadow_test.c", "apple_audio_spk_shadow_test: ok")):
                 out_exe = Path(d) / ("ub_" + main[:-2])
                 subprocess.run(CFLAGS + ub + [str(COMMON / "tests" / main), *SOURCES, "-lm", "-o", str(out_exe)],
                                check=True, cwd=ROOT)

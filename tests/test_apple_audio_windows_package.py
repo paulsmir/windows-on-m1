@@ -1567,6 +1567,32 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
                   "LONG SensePrevEpoch;"):
             self.assertIn(f, hdr)
 
+    def test_protection_shadow_glue(self):
+        # The shadow has its own context, runs in the sense DPC after the analysis, and nothing it computes leaves the
+        # receipt: no source but the receipt code reads SenseShadow, no protection input is called from the glue.
+        nc = lambda t: re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+        sense = nc(_src("speaker_sense.c"))
+        dpc = sense[sense.index("VOID AaSenseDpc("):]
+        dpc = dpc[:dpc.index("\n}\n")]
+        self.assertLess(dpc.index("AaSnrChunk(&Ctx->SenseRcpt,"), dpc.index("AaShdChunk(&Ctx->SenseShadow, &Ctx->ShadowRcpt,"))
+        start = sense[sense.index("NTSTATUS AaSenseStart("):]
+        self.assertIn("AaShdStart(&Ctx->SenseShadow, &Ctx->ShadowRcpt, Ctx->Machine->protection,",
+                      start[:start.index("\n}\n")])
+        for src in SOURCES:
+            text = nc(src.read_text())
+            if src.name != "speaker_sense.c":
+                self.assertNotIn("SenseShadow", text, src.name)
+                self.assertNotIn("ShadowRcpt", text, src.name)
+            for call in ("SsSenseBlock(", "SpProcessBlock(", "SpSense("):
+                self.assertNotIn(call, text, src.name)
+        self.assertIn('L"SpkShadowRcpt"', _src("speaker_sense.c"))
+        gated = re.search(r"<ItemGroup Condition=\"'\$\(AaSpeakerProtection\)' == 'true'\">(.*?)</ItemGroup>",
+                          (WIN / "AppleAudio.vcxproj").read_text(), re.S).group(1)
+        self.assertIn("apple_audio_spk_shadow.c", gated)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("'SpkShadowRcpt'", "S-SHADOW VERDICT", "never drives the volume", "coil", "magnet"):
+            self.assertIn(word, ps)
+
     def test_sense_decoder_v2_pass_lines(self):
         # v2 (architect order after EXP2780): ACTIVE-chunk lines judged, all-chunk values printed beside them; THD from
         # harmonics 2..10 judged (1a' > 30 % = distorted, stop; 1b < 1 % clean, > 5 % distorted, between = repeat
@@ -1649,7 +1675,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # service Parameters key goes through AaRcptAssign (the 24-byte instance trailer); AaInstance is written at
         # AddDevice; the decoder compares each receipt's trailer with AaInstance and does not judge a STALE one.
         names = {"StreamRcpt", "PosRcpt", "JackRcpt", "SdzGuardRcpt", "SpkB3Rcpt", "SpkAmpRcpt", "SpkCircuitRcpt",
-                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt"}
+                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt", "SpkShadowRcpt"}
         seen = set()
         for src in SOURCES:
             text = src.read_text()
