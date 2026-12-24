@@ -321,7 +321,12 @@ class LeanCdmBarrier(unittest.TestCase):
             env['APPLE_AGX_D3D12_LEAN_CDM_BITS'] = bits
         if bits_img is not None:
             env['APPLE_AGX_D3D12_LEAN_CDM_BITS_IMG'] = bits_img
-        env.update(extra or {})
+        # the stream before EXP3260 unless a test names the switches (None = unset, the default)
+        env.update(APPLE_AGX_D3D12_LEAN_CDM_COPY='0', APPLE_AGX_D3D12_LEAN_CDM_SPLIT='0')
+        for name, word in (extra or {}).items():
+            env.pop(name, None)
+            if word is not None:
+                env[name] = word
         r = subprocess.run([str(self._exe)], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lines = r.stdout.splitlines()
@@ -448,13 +453,13 @@ class LeanCdmBarrier(unittest.TestCase):
         at the stream end (14); it stays a driver launch in the counters."""
         F, L = FULL, LEAN
         off = [F, F, F, F, F, L, F, F, F, F, F, F, L, F, F]
-        for value in (None, '0', '11', 'on', ''):
-            env = {'HARNESS_COPIES': '1'}
-            if value is not None:
-                env.update(APPLE_AGX_D3D12_LEAN_CDM_COPY=value, APPLE_AGX_D3D12_LEAN_CDM_SPLIT=value)
+        self.assertEqual(self.stream(None, extra={'HARNESS_COPIES': '1'}), (False, (1, LEAN, 2, 13), off))
+        self.assertEqual(self.last_jobs, (9, 15))
+        both = self.stream(None, extra={**self.COPY, **self.SPLIT})
+        for value in (None, '', '00', '0 ', 'off'):
             with self.subTest(value=value):
-                self.assertEqual(self.stream(None, extra=env), (False, (1, LEAN, 2, 13), off))
-                self.assertEqual(self.last_jobs, (9, 15))
+                self.assertEqual(self.stream(None, extra={'HARNESS_COPIES': '1', 'APPLE_AGX_D3D12_LEAN_CDM_COPY': value,
+                                                          'APPLE_AGX_D3D12_LEAN_CDM_SPLIT': value}), both)
         self.assertEqual(self.stream(None, extra=self.COPY),
                          (False, (0x101, LEAN, 10, 5), [L, L, L, L, L, L, L, F, F, F, F, L, L, L, F]))
         self.assertEqual(self.last_jobs, (9, 15), 'copies are still driver launches')

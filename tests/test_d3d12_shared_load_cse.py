@@ -57,12 +57,15 @@ WAIT_JUMP_KILL = {'APPLE_AGX_WAIT_SINGLE_SLOT': '0', 'APPLE_AGX_WAIT_GLOBAL': '0
 
 # The register switches and C-ORDER, default on since EXP3244 (tests/test_register_defaults.py tests the defaults), and
 # KNOWN-SELECT, REPEAT-BARRIER, FLUSH-ONCE, ABS-MINMAX and LOOP-PRODUCT, on by default from their first package (tests/test_known_select.py),
-# and EARLY-BREAK, default on since EXP3257 (tests/test_early_break.py)
+# EARLY-BREAK, default on since EXP3257 (tests/test_early_break.py), and the planet passes and SHARED-NARROW, default on
+# since EXP3260 (tests/test_partial_unroll.py, test_loop_order.py, test_shared_narrow.py)
+PLANET_KILL = {'APPLE_AGX_PARTIAL_UNROLL': '0', 'APPLE_AGX_NEG_PRODUCT': '0', 'APPLE_AGX_LOOP_ORDER': '0',
+               'APPLE_AGX_SHARED_NARROW': '0'}
 REGISTER_KILL = {'APPLE_AGX_RA_DEMAND': '0', 'APPLE_AGX_NARROW_TEX': '0', 'APPLE_AGX_SCHED_TIGHT': '0',
                  'APPLE_AGX_SHARED_MIX': '0', 'APPLE_AGX_SCHED_ORDER': '0', 'APPLE_AGX_KNOWN_SELECT': '0',
                  'APPLE_AGX_REPEAT_BARRIER': '0', 'APPLE_AGX_FLUSH_ONCE': '0',
                  'APPLE_AGX_ABS_MINMAX': '0',
-                 'APPLE_AGX_LOOP_PRODUCT': '0', 'APPLE_AGX_EARLY_BREAK': '0'}
+                 'APPLE_AGX_LOOP_PRODUCT': '0', 'APPLE_AGX_EARLY_BREAK': '0', **PLANET_KILL}
 
 
 def clean_env(**extra):

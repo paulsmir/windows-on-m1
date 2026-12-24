@@ -109,12 +109,12 @@ consumers. Default off pending hardware timing: local_load has no scoreboard
 but still has a dependent-use latency. This changes only ready-node selection
 within the existing dependency graph and retains every post-RA keep guard.
 
-PARTIAL-UNROLL (default off, APPLE_AGX_PARTIAL_UNROLL=1): four (or three, two)
+PARTIAL-UNROLL (default on, APPLE_AGX_PARTIAL_UNROLL=0 off): four (or three, two)
 steps per trip of a counted loop whose texture reads do not depend on each
-other. NEG-PRODUCT (default off, APPLE_AGX_NEG_PRODUCT=1): the sign of a
+other. NEG-PRODUCT (default on, APPLE_AGX_NEG_PRODUCT=0 off): the sign of a
 product goes into a factor when a reader cannot take it.
 
-LOOP-ORDER (default off, APPLE_AGX_LOOP_ORDER=1, every stage): C-ORDER in the
+LOOP-ORDER (default on, APPLE_AGX_LOOP_ORDER=0 off, every stage): C-ORDER in the
 blocks inside loops only, where the whole-function form was not kept.
 """
 
@@ -1452,8 +1452,8 @@ static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_loop_instrs;
 /* LOOP-ORDER: the raw waits inside loops, weighted the same way */
 static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_loop_waits;
 
-/* LOOP-ORDER: APPLE_AGX_LOOP_ORDER, exactly "1" turns it on, off by default
- * (not timed on hardware yet). Read once. C-ORDER over a whole pixel shader
+/* LOOP-ORDER: on by default since EXP3260 (with PARTIAL-UNROLL and NEG-PRODUCT
+ * -0.18 ms per frame); APPLE_AGX_LOOP_ORDER=0, exactly "0", turns it off. Read once. C-ORDER over a whole pixel shader
  * raises the register demand of its widest block, which costs threads; the
  * waits that run most often are the ones inside loops, whose blocks are
  * rarely the widest. */
@@ -1463,7 +1463,7 @@ agx_win32_loop_order_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_LOOP_ORDER");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }
@@ -2034,7 +2034,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
       }
    }
 
-   /* LOOP-ORDER (opt-in, APPLE_AGX_LOOP_ORDER=1, every stage): when C-ORDER did
+   /* LOOP-ORDER (APPLE_AGX_LOOP_ORDER=0 turns it off, every stage): when C-ORDER did
     * not act on the whole function, the chosen variant again with C-ORDER in
     * the blocks inside loops. Kept only with fewer waits inside loops (each
     * counted once per enclosing loop), no more waits, registers or
@@ -2320,7 +2320,7 @@ agx_win32_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 # The words of one vector load must stay neighbours, or it falls apart: field c
 # of such a group moves from byte 4 c to byte 2 c. All other words, the distance
 # between array elements and the size of threadgroup memory stay.
-# Off by default; APPLE_AGX_SHARED_NARROW=1 (exactly "1", read once) turns it on.
+# On by default; APPLE_AGX_SHARED_NARROW=0 (exactly "0", read once) turns it off.
 SHARED_NARROW = r"""/* SHARED-NARROW (native-asahi-latency-schedule.py). Read once.
  *
  * What is proven before anything changes:
@@ -2345,7 +2345,7 @@ agx_win32_shared_narrow_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_SHARED_NARROW");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }
@@ -5036,8 +5036,8 @@ agx_win32_early_break(nir_shader *nir)
 # operations, only exit tests that are known to be false go. Their texture reads
 # can then be in flight together. The shader is compiled with and without it;
 # the result is kept only if it needs no more registers, spills or scratch and
-# keeps the threads. Off by default (no hardware time yet);
-# APPLE_AGX_PARTIAL_UNROLL=1 (exactly "1", read once) turns it on.
+# keeps the threads. On by default since EXP3260;
+# APPLE_AGX_PARTIAL_UNROLL=0 (exactly "0", read once) turns it off.
 PARTIAL_UNROLL = r"""#include "compiler/nir/nir_constant_expressions.h"
 
 /* PARTIAL-UNROLL (native-asahi-latency-schedule.py). Read once. */
@@ -5047,7 +5047,7 @@ agx_win32_partial_unroll_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_PARTIAL_UNROLL");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }
@@ -5423,8 +5423,8 @@ agx_win32_partial_unroll(nir_shader *nir, unsigned copies)
 # GPU, so the negation then costs a move; the multiply takes it for nothing.
 # GravityMark's planet shader pays two such moves in each of its 24 atmosphere
 # steps. -(a * b) and (-a) * b are the same number, sign of zero included. This
-# pass runs after the last algebraic pass. Off by default (no hardware time
-# yet); APPLE_AGX_NEG_PRODUCT=1 (exactly "1", read once) turns it on.
+# pass runs after the last algebraic pass. On by default since
+# EXP3260; APPLE_AGX_NEG_PRODUCT=0 (exactly "0", read once) turns it off.
 NEG_PRODUCT = r"""/* NEG-PRODUCT (native-asahi-latency-schedule.py). Read once. */
 static bool
 agx_win32_neg_product_enabled(void)
@@ -5432,7 +5432,7 @@ agx_win32_neg_product_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_NEG_PRODUCT");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }

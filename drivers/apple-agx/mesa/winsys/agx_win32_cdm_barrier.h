@@ -48,17 +48,17 @@
  *   the same after a dispatch that read a texture or image or wrote an image
  *   (Apple's split: 0x160 / 0x1560 by the earlier kernel's texture-path use).
  *   Both default to the measured 0x1560 (AGX_WIN32_LEAN_CDM_DEFAULT_BITS), so
- *   the default stream is exactly what the EXP3098 b arms ran; 0xfffff makes
+ *   with COPY=0 and SPLIT=0 the stream is exactly what the EXP3098 b arms ran; 0xfffff makes
  *   that lean word the full one. Other values (above 0xfffff, empty, not a
  *   number) are ignored (the default).
- * APPLE_AGX_D3D12_LEAN_CDM_COPY=1 (exactly "1", default off, mode 1 only):
+ * APPLE_AGX_D3D12_LEAN_CDM_COPY (default on, exactly "0" off, mode 1 only):
  *   libagx_copy_uint4 / _uchar (CopyBufferRegion and the buffer copies of the
  *   driver) load and store global memory and nothing else, the class of a
  *   buffer-only application dispatch, so their barriers follow the same rule:
  *   lean towards application dispatches and other copies, full towards every
  *   other driver launch and at the stream end. They are still counted as
  *   driver launches (jobs, kinds, unexplained).
- * APPLE_AGX_D3D12_LEAN_CDM_SPLIT=1 (exactly "1", default off): Apple's second
+ * APPLE_AGX_D3D12_LEAN_CDM_SPLIT (default on, exactly "0" off): Apple's second
  *   word, 0x60000160, between a buffer-only launch and a launch that reads no
  *   texture or image. Apple picks it by the earlier kernel alone; D3D12 may
  *   read a buffer through the texture unit (typed SRV), so a later texture or
@@ -66,7 +66,7 @@
  * Receipt with either on (measure-d3d12-cdm-barriers): mode | 0x100 (COPY) |
  *   0x200 (SPLIT), and the lean count is narrow words << 16 | all lean words.
  * Everything else keeps the full barrier: the other precompiled libagx kernels
- * (queries, decompression, the indirect stream; copies by default), blits and
+ * (queries, decompression, the indirect stream; copies with COPY=0), blits and
  * geometry/tessellation launches, on both sides of them, and the last barrier
  * of every CDM stream (batch end, before any render job, copy, CPU access or
  * other submission that depends on it).
@@ -175,9 +175,9 @@ agx_win32_cdm_job_receipt(void)
 }
 
 static inline bool
-agx_win32_cdm_switch_is_one(const char *v)
+agx_win32_cdm_switch_is_on(const char *v)
 {
-   return v && v[0] == '1' && !v[1];
+   return !(v && v[0] == '0' && !v[1]);
 }
 
 static inline bool
@@ -185,7 +185,7 @@ agx_win32_lean_cdm_copy(void)
 {
    static int on = -1;
    if (on < 0)
-      on = agx_win32_cdm_switch_is_one(getenv("APPLE_AGX_D3D12_LEAN_CDM_COPY"));
+      on = agx_win32_cdm_switch_is_on(getenv("APPLE_AGX_D3D12_LEAN_CDM_COPY"));
    return on != 0;
 }
 
@@ -194,7 +194,7 @@ agx_win32_lean_cdm_split(void)
 {
    static int on = -1;
    if (on < 0)
-      on = agx_win32_cdm_switch_is_one(getenv("APPLE_AGX_D3D12_LEAN_CDM_SPLIT"));
+      on = agx_win32_cdm_switch_is_on(getenv("APPLE_AGX_D3D12_LEAN_CDM_SPLIT"));
    return on != 0;
 }
 

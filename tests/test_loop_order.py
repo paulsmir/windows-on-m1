@@ -1,11 +1,11 @@
-"""LOOP-ORDER (APPLE_AGX_LOOP_ORDER=1, off by default): C-ORDER in the blocks inside loops only.
+"""LOOP-ORDER (default on, APPLE_AGX_LOOP_ORDER=0 off): C-ORDER in the blocks inside loops only.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a miscompile: every reordered block is checked by the test build against rules written apart from the scheduler's own
   graph (results before their readers, accesses of one address space, barriers, coverage, discards); a planted swap
   shows that the check fails;
 - a kept result costs registers, threads, spills, fills, scratch, instructions or waits;
-- any value but exactly "1" switches it on, or a captured shader changes with it off;
+- any value but exactly "0" switches it off, or a captured shader changes with it off;
 - the planet's loop, unrolled, again waits once per texture read, or its result loses threads.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +17,7 @@ import tempfile
 import unittest
 
 from test_d3d12_latency_schedule import ROOT, load
-from test_d3d12_shared_load_cse import CAPS, ROOT_VIEWS, clean_env
+from test_d3d12_shared_load_cse import CAPS, PLANET_KILL, ROOT_VIEWS, clean_env
 import test_partial_unroll as unroll
 from test_partial_unroll import DEFAULTS, NEG, PIXEL, PIXEL_VIEWS, PLANET, UNROLL
 
@@ -46,7 +46,7 @@ class LoopOrder(unittest.TestCase):
     def run_one(self, binary, shader, *more, **words):
         path, view = shader
         return subprocess.run([str(binary), str(path), '--production', '--soft-fault-loads', f'--root-views={view}', *more],
-                              capture_output=True, env=clean_env(**DEFAULTS, **words), text=True, timeout=300)
+                              capture_output=True, env=clean_env(**{**DEFAULTS, **words}), text=True, timeout=300)
 
     def cost(self, binary, shader, **words):
         run = self.run_one(binary, shader, '--print-selected', **words)
@@ -79,12 +79,20 @@ class LoopOrder(unittest.TestCase):
                 for k in ('spills', 'fills', 'scratch', 'waits', 'gprs'):
                     self.assertLessEqual(on[k], off[k], k)
 
-    def test_only_exactly_one_switches_on(self):
+    def test_only_exactly_zero_switches_off(self):
         off = self.cost(self.binary, self.planet)[0]['fnv']
-        self.assertNotEqual(self.cost(self.binary, self.planet, **{ORDER: '1'})[0]['fnv'], off)
-        for value in ('', '0', '2', '11', '1 ', 'true'):
+        on = self.cost(self.binary, self.planet, **{ORDER: '1'})[0]['fnv']
+        self.assertNotEqual(on, off)
+        for value in (None, '', '2', '00', '0 ', 'false'):
             with self.subTest(value=value):
-                self.assertEqual(self.cost(self.binary, self.planet, **{ORDER: value})[0]['fnv'], off)
+                self.assertEqual(self.cost(self.binary, self.planet, **{ORDER: value})[0]['fnv'], on)
+
+    def test_package_defaults_give_the_measured_planet(self):
+        """No switch set at all: the shader of EXP3260 r0 (main part 5842 instructions with the exit, 231 half registers,
+        448 threads), the same as with the three switches at 1."""
+        named = self.cost(self.binary, self.planet, **{ORDER: '1', UNROLL: '1', NEG: '1'})[0]
+        self.assertEqual(self.cost(self.binary, self.planet, **dict.fromkeys(PLANET_KILL))[0], named)
+        self.assertEqual((named['gprs'], named['threads']), (231, 448))
 
     def test_reordered_blocks_keep_every_dependence(self):
         words = {ORDER: '1', UNROLL: '1', NEG: '1'}

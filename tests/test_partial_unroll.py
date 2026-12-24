@@ -1,4 +1,4 @@
-"""PARTIAL-UNROLL (APPLE_AGX_PARTIAL_UNROLL=1) and NEG-PRODUCT (APPLE_AGX_NEG_PRODUCT=1), both off by default: several steps
+"""PARTIAL-UNROLL and NEG-PRODUCT (default on, APPLE_AGX_PARTIAL_UNROLL=0 and APPLE_AGX_NEG_PRODUCT=0 off): several steps
 of a counted loop per trip, so that their texture reads are in flight together; a negated product without a move.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
@@ -21,7 +21,7 @@ import tempfile
 import unittest
 
 from test_d3d12_latency_schedule import ROOT, load
-from test_d3d12_shared_load_cse import CAPS, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
+from test_d3d12_shared_load_cse import CAPS, PLANET_KILL, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
 from test_dxbc_to_nir import local_tree
 
 UNROLL, NEG = 'APPLE_AGX_PARTIAL_UNROLL', 'APPLE_AGX_NEG_PRODUCT'
@@ -30,9 +30,9 @@ PIXEL = local_tree('experiments', 'EXP2138-nullps', 'evidence', 'EXP2139-capture
 # the root views of the driver's receipts for these shaders
 PIXEL_VIEWS = ROOT / 'tests/data/pixel_root_views.json'
 PLANET = '428487dae22a5191'
-# the package defaults, not the pre-promotion standing of clean_env
+# the package defaults before EXP3260 (planet passes and SHARED-NARROW off), not the pre-promotion standing of clean_env
 DEFAULTS = {'APPLE_AGX_SCHED_ROW': None, 'APPLE_AGX_LAYER_LICM': None, **dict.fromkeys(WAIT_JUMP_KILL),
-            **dict.fromkeys(REGISTER_KILL)}
+            **dict.fromkeys(REGISTER_KILL), **PLANET_KILL}
 MOVED = {'float-24', 'int-8'}
 KEPT = {'trips-25', 'open-bound', 'read-of-read', 'store', 'no-read', 'two-exits', 'denormal-counter'}
 # fault: (text of the pass, its replacement)
@@ -81,7 +81,7 @@ class PlanetPasses(unittest.TestCase):
 
     def selftest(self, binary, which, value):
         switch = {'partial-unroll': UNROLL, 'neg-product': NEG}[which]
-        run = subprocess.run([str(binary), f'--selftest-{which}'], env=clean_env(**DEFAULTS, **{switch: value}),
+        run = subprocess.run([str(binary), f'--selftest-{which}'], env=clean_env(**{**DEFAULTS, switch: value}),
                              capture_output=True, text=True, timeout=300)
         rows = [l.split() for l in run.stdout.splitlines()]
         cases = {r[1]: (r[2], r[3]) for r in rows if r[0] == 'UNROLLCASE'}
@@ -99,12 +99,14 @@ class PlanetPasses(unittest.TestCase):
         self.assertEqual((code, seeds['wrong']), (0, 0))
         self.assertGreater(seeds['changed'], 1000)
 
-    def test_only_exactly_one_switches_on(self):
+    def test_only_exactly_zero_switches_off(self):
         for which in ('partial-unroll', 'neg-product'):
-            for value in (None, '', '0', '2', '11', '1 ', 'true'):
+            code, _, seeds = self.selftest(self.binary, which, '0')
+            self.assertEqual((code, seeds['changed'], seeds['wrong']), (0, 0, 0))
+            on = self.selftest(self.binary, which, '1')
+            for value in (None, '', '2', '00', '0 ', 'false'):
                 with self.subTest(which=which, value=value):
-                    code, _, seeds = self.selftest(self.binary, which, value)
-                    self.assertEqual((code, seeds['changed'], seeds['wrong']), (0, 0, 0))
+                    self.assertEqual(self.selftest(self.binary, which, value), on)
 
     def test_planted_faults_are_seen(self):
         for which, faults in (('partial-unroll', UNROLL_FAULTS), ('neg-product', NEG_FAULTS)):
@@ -132,7 +134,7 @@ class PlanetPasses(unittest.TestCase):
             out = []
             for binary, words in ((without, {}), (self.binary, {}), (self.binary, {UNROLL: '1'}), (self.binary, {NEG: '1'})):
                 text = subprocess.run([str(binary), str(path), '--production', '--soft-fault-loads', f'--root-views={view}'],
-                                      capture_output=True, env=clean_env(**DEFAULTS, **words), text=True, timeout=300,
+                                      capture_output=True, env=clean_env(**{**DEFAULTS, **words}), text=True, timeout=300,
                                       check=True).stdout
                 line = next(l for l in text.splitlines() if l.startswith('COST '))
                 get = lambda k: re.search(rf'\b{k} (\S+)', line).group(1)
