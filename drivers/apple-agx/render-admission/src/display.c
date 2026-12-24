@@ -818,6 +818,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
    * queue keeps the deferred address for the next visibility change. */
   if (context->SourceVisible)
     (void)AdmissionScanoutQueueDeferred(context);
+  AdmissionDisplayPowerVisibility(context, context->SourceVisible);
   return STATUS_SUCCESS;
 }
 

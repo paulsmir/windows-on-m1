@@ -59,6 +59,21 @@ typedef unsigned long long APPLE_AGX_SCANOUT_U64;
 #define APPLE_AGX_SCANOUT_LAYER_FLAG_PREMULTIPLIED (1u << 0u)
 #define APPLE_AGX_SCANOUT_LAYER_FLAGS_VALID                                  \
   APPLE_AGX_SCANOUT_LAYER_FLAG_PREMULTIPLIED
+/* Display power (m1n1 power/display-power-lease,
+ * src/hv_agx_scanout_broker.h; values only).  Optional capability, no
+ * negotiation.  REG_DISPLAY_POWER and REG_PANEL_DARK exist only on a broker
+ * that advertises it, so this client touches them only after the bit was
+ * read set (AppleAgxScanoutDisplayPowerAdvertised). */
+#define APPLE_AGX_SCANOUT_CAP_DISPLAY_POWER (1u << 11u)
+#define APPLE_AGX_SCANOUT_DISPLAY_POWER_MMIO_SIZE 0x160u
+/* CMD_DISPLAY_POWER arguments. */
+#define APPLE_AGX_SCANOUT_DISPLAY_ON 0u
+#define APPLE_AGX_SCANOUT_DISPLAY_BLANK 1u
+/* Restarts the broker's blank lease; never a swap. */
+#define APPLE_AGX_SCANOUT_DISPLAY_RENEW 2u
+/* The broker lights the panel itself this long after the last BLANK or
+ * RENEW (HV_AGX_SCANOUT_BLANK_LEASE_MS), whatever the guest does. */
+#define APPLE_AGX_SCANOUT_BLANK_LEASE_MS 20000u
 /* REG_ACTIVE_LAYERS bits. */
 #define APPLE_AGX_SCANOUT_ACTIVE_SLOT0 (1u << 0u)
 #define APPLE_AGX_SCANOUT_ACTIVE_SLOT1 (1u << 1u)
@@ -125,6 +140,12 @@ typedef enum _APPLE_AGX_SCANOUT_REGISTER {
   APPLE_AGX_SCANOUT_REG_ACTIVE_LAYERS = 0x130u,
   /* u64 ro: slot-1 surface offset of the applied two-layer commit. */
   APPLE_AGX_SCANOUT_REG_ACTIVE_OFFSET_1 = 0x138u,
+  /* ---- CAP_DISPLAY_POWER only; u32 ---- */
+  /* rw: a write stages the CMD_DISPLAY_POWER argument; a read returns the
+   * committed state (DISPLAY_ON / DISPLAY_BLANK). */
+  APPLE_AGX_SCANOUT_REG_DISPLAY_POWER = 0x150u,
+  /* ro: 1 from the applied blank swap until the panel is lit again. */
+  APPLE_AGX_SCANOUT_REG_PANEL_DARK = 0x154u,
 } APPLE_AGX_SCANOUT_REGISTER;
 
 /* Field offsets inside one V3 layer record (little-endian). */
@@ -152,6 +173,11 @@ typedef enum _APPLE_AGX_SCANOUT_COMMAND {
   /* V3: one DCP swap with LAYER_COUNT records; completion is the V2
    * receipt and latch of the commit, once for the whole commit. */
   APPLE_AGX_SCANOUT_CMD_COMMIT_LAYERS = 4u,
+  /* REG_DISPLAY_POWER argument.  BLANK on a lit panel (ACTIVE): one clear
+   * swap (no surface, backlight off), completed by the V2 receipt and latch
+   * like a present.  BLANK on a dark panel, ON and RENEW: receipt at once.
+   * While BLANK, PRESENT and COMMIT_LAYERS are refused (DISPLAY_BLANK). */
+  APPLE_AGX_SCANOUT_CMD_DISPLAY_POWER = 6u,
 } APPLE_AGX_SCANOUT_COMMAND;
 
 typedef enum _APPLE_AGX_SCANOUT_STATE {
@@ -190,6 +216,10 @@ typedef enum _APPLE_AGX_SCANOUT_BROKER_RESULT {
   APPLE_AGX_SCANOUT_BROKER_LAYER_SAME_SURFACE = 22u,
   APPLE_AGX_SCANOUT_BROKER_LAYER_OVERLAP = 23u,
   APPLE_AGX_SCANOUT_BROKER_SLOT1_LATCHED = 24u,
+  /* PRESENT or COMMIT_LAYERS while REG_DISPLAY_POWER reads BLANK. */
+  APPLE_AGX_SCANOUT_BROKER_DISPLAY_BLANK = 25u,
+  /* RENEW after the broker lit the panel itself (the lease ran out). */
+  APPLE_AGX_SCANOUT_BROKER_DISPLAY_LEASE_LOST = 26u,
 } APPLE_AGX_SCANOUT_BROKER_RESULT;
 
 typedef enum _APPLE_AGX_SCANOUT_RESULT {
@@ -323,6 +353,20 @@ APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutTakePresentFailure(
 /* REG_ACTIVE_LAYERS; NotNegotiated without MMIO unless negotiated. */
 APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutReadActiveLayers(
     APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 *ActiveLayers);
+/* Display power.  Advertised: qualified V2 broker with the V2 present
+ * capabilities and CAP_DISPLAY_POWER in the capabilities Qualify read; no
+ * MMIO. */
+APPLE_AGX_SCANOUT_BOOL AppleAgxScanoutDisplayPowerAdvertised(
+    const APPLE_AGX_SCANOUT_CLIENT *Client);
+/* One DISPLAY_POWER command.  *SwapPending TRUE only for a BLANK that queued
+ * its clear swap; it is then tracked exactly like QueuePresent until its
+ * latch or failure.  Otherwise Ok means stored.  Busy: anything outstanding,
+ * nothing queued.  RENEW after the broker lit the panel: BrokerRejected with
+ * LastBrokerResult DISPLAY_LEASE_LOST.  InvalidArgument for any other
+ * Argument (no MMIO). */
+APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutQueueDisplayPower(
+    APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U32 Argument,
+    APPLE_AGX_SCANOUT_U64 *Sequence, APPLE_AGX_SCANOUT_BOOL *SwapPending);
 APPLE_AGX_SCANOUT_RESULT AppleAgxScanoutRelease(
     APPLE_AGX_SCANOUT_CLIENT *Client, APPLE_AGX_SCANOUT_U64 DeadlineMs);
 

@@ -2,6 +2,7 @@
 #define APPLE_AGX_RENDER_ADMISSION_H
 
 #include "apple_agx_vsync.h"
+#include "apple_agx_display_power.h"
 
 #include <ntddk.h>
 #include <windef.h>
@@ -937,6 +938,60 @@ typedef struct _ADMISSION_START_POLICY_RUNTIME {
   PIO_WORKITEM WorkItem;
 } ADMISSION_START_POLICY_RUNTIME;
 
+/* Display power (display_power_windows.c): the one video output child
+ * dxgkrnl enumerates (display.c QueryChildRelations). */
+#define ADMISSION_DISPLAY_CHILD_UID 0u
+/* Wom1DisplayPowerReceipt, written only while REG_DWORD Wom1DisplayPower is
+ * 1: after every child SetPowerState and source visibility change. */
+#define ADMISSION_DISPLAY_POWER_RECEIPT_VERSION 2u
+#define ADMISSION_DISPLAY_POWER_EVENTS 32u
+#define ADMISSION_DISPLAY_POWER_EVENT_CHILD_POWER 1u /* Argument D-state, Detail POWER_ACTION */
+#define ADMISSION_DISPLAY_POWER_EVENT_VISIBILITY 2u  /* Argument visible */
+#define ADMISSION_DISPLAY_POWER_EVENT_TRANSITION 3u  /* Argument submit outcome, Detail action */
+#define ADMISSION_DISPLAY_POWER_EVENT_SWAP 4u        /* Argument blank swap outcome (SWAP_*) */
+typedef struct _ADMISSION_DISPLAY_POWER_EVENT {
+  ULONG Ordinal;
+  ULONG Kind;
+  ULONG Argument;
+  ULONG Detail;
+  /* APPLE_AGX_DISPLAY_POWER_STATE before | after << 8. */
+  ULONG States;
+  ULONG TimeMs;
+} ADMISSION_DISPLAY_POWER_EVENT;
+typedef struct _ADMISSION_DISPLAY_POWER_RECEIPT {
+  volatile LONG Version, Bytes;
+  /* Broker CAP_DISPLAY_POWER, machine state and the last two inputs. */
+  volatile LONG Supported, State, MonitorOff, SourceVisible;
+  volatile LONG ChildCalls, ChildIgnored, VisibilityCalls;
+  /* Broker commands and their outcomes (SUBMIT_* and SWAP_*). */
+  volatile LONG Blanks, Ons, Stored, Pending, Busy, Failed;
+  volatile LONG SwapLatches, SwapFailures, SwapTimeouts, ForcedOns;
+  /* Blank lease: renewals accepted, skipped (gate busy), lost, other. */
+  volatile LONG Renewals, RenewSkips, LeasesLost, RenewFailures;
+  volatile LONG Transitions, Unexpected, Events;
+  ADMISSION_DISPLAY_POWER_EVENT Ring[ADMISSION_DISPLAY_POWER_EVENTS];
+} ADMISSION_DISPLAY_POWER_RECEIPT;
+/* Outcome of one BLANK or ON through the scan-out runtime. */
+#define ADMISSION_DISPLAY_POWER_SUBMIT_FAILED 0u
+#define ADMISSION_DISPLAY_POWER_SUBMIT_STORED 1u  /* receipt at once */
+#define ADMISSION_DISPLAY_POWER_SUBMIT_PENDING 2u /* blank swap until latch */
+#define ADMISSION_DISPLAY_POWER_SUBMIT_BUSY 3u    /* nothing queued */
+/* The blank swap as the ISR saw it. */
+#define ADMISSION_DISPLAY_POWER_SWAP_NONE 0u
+#define ADMISSION_DISPLAY_POWER_SWAP_LATCHED 1u
+#define ADMISSION_DISPLAY_POWER_SWAP_FAILED 2u
+#define ADMISSION_DISPLAY_POWER_SWAP_PENDING 3u
+/* Lock (KMUTEX, PASSIVE_LEVEL) serializes the DDI inputs and guards Machine
+ * and Receipt (the lease counters are interlocked, written by a DPC).
+ * ScanoutGeneration counts scan-out starts: a new scan-out starts lit. */
+typedef struct _ADMISSION_DISPLAY_POWER {
+  KMUTEX Lock;
+  APPLE_AGX_DISPLAY_POWER Machine;
+  volatile LONG ScanoutGeneration;
+  LONG SeenGeneration;
+  ADMISSION_DISPLAY_POWER_RECEIPT Receipt;
+} ADMISSION_DISPLAY_POWER;
+
 typedef struct _ADMISSION_CONTEXT {
   ADMISSION_OBJECT_ADAPTER ObjectAdapter;
   ADMISSION_MEMORY_CONTRACT Memory;
@@ -1367,6 +1422,8 @@ typedef struct _ADMISSION_CONTEXT {
   UCHAR MpoScratchStage[ADMISSION_MPO_SCRATCH_BYTES];
   ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
   ADMISSION_START_POLICY_RUNTIME StartPolicy;
+  /* Display power (display_power_windows.c). */
+  ADMISSION_DISPLAY_POWER DisplayPower;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -2743,6 +2800,34 @@ NTSTATUS AdmissionScanoutCommit(
     _In_ D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling);
 NTSTATUS AdmissionScanoutSetVisible(
     _Inout_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Visible);
+/* Display power.  All four are no-ops (the child DDI answers SUCCESS as
+ * before) unless REG_DWORD Wom1DisplayPower is 1. */
+VOID AdmissionDisplayPowerInitialize(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionDisplayPowerSetChild(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_ ULONG DeviceUid,
+                                   _In_ DEVICE_POWER_STATE DevicePowerState,
+                                   _In_ POWER_ACTION ActionType);
+/* After DxgkDdiSetVidPnSourceVisibility updated Context->SourceVisible. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionDisplayPowerVisibility(_Inout_ ADMISSION_CONTEXT *Context,
+                                     _In_ BOOLEAN Visible);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionRecordDisplayPower(_In_ ADMISSION_CONTEXT *Context);
+/* Scan-out side (scanout_windows.c). */
+BOOLEAN AdmissionScanoutDisplayPowerEnabled(_In_ ADMISSION_CONTEXT *Context);
+BOOLEAN AdmissionScanoutDisplayPowerAdvertised(_In_ ADMISSION_CONTEXT *Context);
+/* One BLANK or ON under the present gate; BLANK first defers new flips. */
+_IRQL_requires_(PASSIVE_LEVEL)
+ULONG AdmissionScanoutDisplayPowerSubmit(_Inout_ ADMISSION_CONTEXT *Context,
+                                         _In_ ULONG Argument);
+/* The blank swap's outcome, once; waits up to WaitMs for a pending one. */
+_IRQL_requires_(PASSIVE_LEVEL)
+ULONG AdmissionScanoutDisplayPowerTakeSwap(_Inout_ ADMISSION_CONTEXT *Context,
+                                           _In_ ULONG WaitMs);
+/* Flips reach the broker again; a deferred primary is queued. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionScanoutDisplayPowerShow(_Inout_ ADMISSION_CONTEXT *Context);
 NTSTATUS AdmissionScanoutQueuePresent(
     _Inout_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_SETVIDPNSOURCEADDRESS *Args);
