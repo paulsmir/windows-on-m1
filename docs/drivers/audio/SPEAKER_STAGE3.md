@@ -437,6 +437,23 @@ nothing prevents it either.
   3. **The speaker's power rating.** No electrical rating exists in the sources; the comparison above uses the thermal model's allowed steady-state power (0.85 W), not a manufacturer rating.
   - **Bench measurement for (1):** the S1/S2 sense capture (the V-sense channel reads the amp's output voltage once the sense loop is mapped and its scale `vs_scale` is applied), or, before sense exists, a voltage reading at the speaker terminals with a true-RMS meter while the first-sound package plays a full-scale sine at S: expected 0.1995 Vrms (8.1 mW into 4.9 ohm), and a reading above 0.282 Vrms (the square-wave worst case) stops the series. (2) needs an impedance reading of the unpowered speaker (outside these sheets); (3) stays the thermal bound.
 
+### 4.10 Sense connected to the protection model (2026-12-24, offline; `/p:AaSpkSense=evidence`, default `diagnostic`)
+
+- **Path:** the ADMAC DPC copies each 50 ms block with its sequence number and time into a queue of four slots
+  (`apple_audio_spk_feed.[ch]`). A passive worker judges the block and feeds the thermal model (`SsSenseFeed`).
+- **Ceiling-only mode is off in this build.** Without fresh evidence the volume is the floor. Stage S (-30 dB) is unchanged.
+- **Doubt** = missing, late, early or empty block; a channel that does not move; samples at full scale; V/I outside 0.6 to 3
+  times the nominal impedance; V more than 6 dB away from what was sent. The block is not used, the volume goes to the floor
+  at once, the temperatures restart from the worst case, and 20 clean blocks (1 s) must follow before it opens again.
+- **The third implausible block latches a fault** (SDZ low until the device restarts); 10 clean minutes forgive one.
+- **Bounds in the closed-loop test:** lost block 120 ms; stopped capture, full queue or hung driver 250 ms; stuck channel,
+  rails, wrong V/I ratio 110 ms; both scales wrong together 160 ms.
+- **Provisional limits.** Only the noise floor is measured (EXP2780: 7 to 10 LSB). Level, impedance and polarity wait for
+  sheet S-SENSE v2. **Do not run this build before that sheet has passed.**
+- **Not covered:** below about 28 mV at the speaker the V/I ratio is not judged, and below 40 mV the level is not judged. Real
+  music was not used, only tones with level jumps.
+- Receipt: SpkFeedRcpt v1 (counts per reason).
+
 ## 5. Platform prerequisites (none exist today)
 
 | # | What | Owner | Blocks |
