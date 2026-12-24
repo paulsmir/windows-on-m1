@@ -1,5 +1,10 @@
 # Scan-out broker: display instances (ABI v2, 2026-11-13)
 
+> **The fixed contract for the first instance is `INSTANCE_PAGE_S1PB.md`
+> (2026-12-24). It wins where the two differ (its section 9).** In
+> particular, section 1 below is wrong that an old KMD is safe with the new
+> ACPI: the GPU driver refuses an unknown memory resource and does not start.
+
 Supersedes v1 (commit 201aed63). v2 applies the architect's review in
 `investigation/analysis/COMPLETENESS-C6-second-display.md` section 4 (on
 `origin/gpu/memory-latency`; nine changes, all accepted) and the operator's

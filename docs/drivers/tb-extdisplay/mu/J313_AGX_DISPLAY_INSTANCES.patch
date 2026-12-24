@@ -1,0 +1,59 @@
+--- a/Platform/MacBookAirMid2020Pkg/AcpiTables/J313AppleAgxAbiAdmission.asl.inc
++++ b/Platform/MacBookAirMid2020Pkg/AcpiTables/J313AppleAgxAbiAdmission.asl.inc
+@@ -24,2 +24,26 @@
+       LBYL, 32, LBYH, 32 }
++#ifdef AGX_DISPLAY_INSTANCES
++    // TBX-S1p-b: the panel scan-out block of m1n1's broker page: magic,
++    // ABI version, capabilities (bits 19:16 = displays, panel included).
++    OperationRegion (DREG, SystemMemory, 0x0000000300000400, 0x0C)
++    Field (DREG, DWordAcc, NoLock, Preserve)
++    { DMAG, 32, DVER, 32, DCAP, 32 }
++    Name (DISR, ResourceTemplate ()
++    {
++        QWordMemory (ResourceConsumer, PosDecode, MinFixed, MaxFixed,
++            NonCacheable, ReadWrite, 0x0,
++            0x0000000300030000, 0x000000030003FFFF, 0x0,
++            0x0000000000010000, ,, , AddressRangeMemory, TypeStatic)
++    })
++    // The external display pages exist only when m1n1 counts more than the
++    // panel; without them the resources are today's, byte for byte.
++    Method (ADIS, 1, Serialized)
++    {
++        If ((DMAG == 0x53584741) && (And (ShiftRight (DCAP, 0x10), 0x0F) >= 0x02))
++        {
++            Return (ConcatenateResTemplate (Arg0, DISR))
++        }
++        Return (Arg0)
++    }
++#endif
+     Name (BAS0, ResourceTemplate ()
+@@ -100,5 +124,13 @@
+             Store (LBYL, MLEN)
++#ifdef AGX_DISPLAY_INSTANCES
++            Return (ADIS (LOCR))
++#else
+             Return (LOCR)
++#endif
+         }
++#ifdef AGX_DISPLAY_INSTANCES
++        Return (ADIS (BAS0))
++#else
+         Return (BAS0)
++#endif
+     }
+--- a/Platform/MacBookAirMid2020Pkg/MacBookAirMid2020.dsc
++++ b/Platform/MacBookAirMid2020Pkg/MacBookAirMid2020.dsc
+@@ -54,2 +54,6 @@
+   J313_AGX_MAILBOX_IRQ                       = FALSE
++  # TBX-S1p-b (admission profile only): the external display pages
++  # (0x300030000, 64 KiB) in the AGX device _CRS, and only on a boot where
++  # m1n1 advertises them. Opt-in; needs a GPU driver that takes the range.
++  J313_AGX_DISPLAY_INSTANCES                 = FALSE
+ 
+@@ -69,2 +73,6 @@
+ !endif
++!endif
++!if $(J313_AGX_DISPLAY_INSTANCES) == TRUE
++  # appended to the ASLPP_FLAGS above
++  *_*_*_ASLPP_FLAGS = -DAGX_DISPLAY_INSTANCES
+ !endif

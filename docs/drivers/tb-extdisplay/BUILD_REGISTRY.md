@@ -67,6 +67,18 @@ launch contract.
 | `m1n1-tbx-s1m-mirror-71a80f85.macho` | 71a80f85 | 9e6d27c062ffe7448bf2acc20b83255e0a1d0af848deee957b5797e961ce0dab |
 | `m1n1-tbx-s1m-noscale-71a80f85.macho` | 71a80f85 | 527e0df41a983cbac71478b43cd0c497c1306c982dcd95d8ac3a2612d8648dba |
 
+## m1n1 S1p-b, display instance page (2026-12-24)
+
+Branch `tbx/v3-instance` (on `tbx/v3-flags`, base c8caa0c4), dir `TBX-S1p-v1/`, `build.sh`, standing flags of
+750619fa. None of these images has run. `instance` needs a KMD that accepts the display resource and Mu with
+`J313_AGX_DISPLAY_INSTANCES`; see INSTANCE_PAGE_S1PB.md section 7 for the order.
+
+| Image | Flags added | sha256 |
+|---|---|---|
+| `m1n1-tbxs1p-off-19cceb9d.macho` | none; equals the standing image | 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694 |
+| `m1n1-tbxs1p-coldplug-19cceb9d.macho` | cold plug; equals `m1n1-tbxv3-coldplug-e6e1ea56` | 90189ada1e7e23658a712d21372c10599198c2675d49dba4277c5799ebd01540 |
+| `m1n1-tbxs1p-instance-19cceb9d.macho` | cold plug + `TBX_INSTANCE_PAGES=1` | 81a5310937af792b5b395b4405c849a8ca503c89aa12a92e8a5e78f0bbf565ff |
+
 ## AppleAgx KMD compile-gate builds (not packages)
 
 Branch `tbx/kmd-second-target` (from pkg/next 04fe217c2, the source of the accepted package
@@ -74,11 +86,14 @@ Branch `tbx/kmd-second-target` (from pkg/next 04fe217c2, the source of the accep
 `gate.ps1`: WDK 26100, ARM64 Release, `/W4 /WX`, code analysis; flag on = the vcxproj patched with
 `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN=1` (tlog count is the evidence), `AppleAgxVersionBuild=9999`.
 500854f78 is branch `tbx/kmd-ext-3113` on 6e3741e7d (package 30.0.3113.0), built with MSBuild 17.14 by `kmdgate/gate7.ps1`.
+0b5c9f771 is branch `tbx/kmd-ext-3119` on 1640072b9 (3119), same gate.
 None of these `.sys` files is a candidate: a bench package needs the GPU line's packaging,
 version and signing.
 
 | Source | Flag | `.sys` bytes | sha256 of `.sys` |
 |---|---|---|---|
+| 0b5c9f771 | on (137 units) | 752,200 | 494626a29288d93a2af404d91f3ff8aebd461511f01aabc3f78709200c1318f0 |
+| 0b5c9f771 | off (0 units) | 736,184 | d2855e3e990cf817969856f35503fdc0424718b4111c3719efcf460744d750bc |
 | 500854f78 | on (137 units) | 744,448 | 14c0cef68796634e63ed3b589a305c803889ed5b0c2b5e1a59879248604807b2 |
 | 500854f78 | off (0 units) | 729,968 | 3a6519508f5ecece7c4c6f1de13198d1eeae665f8cf939547ea513161120fc5f |
 | fedbee6ce | on (137 units) | 724,296 | 2cbced63e10659cd705f944c852da2048d0cf957effa6801b21ee26eed27d68a |
