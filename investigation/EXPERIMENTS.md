@@ -110926,3 +110926,5 @@ EXP3262 HARDWARE ACTUAL 2026-12-24T08:04:25Z: INVALID environment (settle cap). 
 - The kit prints STD_3111 FAIL with LAUNCH_FAIL-type reasons only because the later steps have no lines. That is not a result of the package.
 - Health: GPU_RESET none. 30.0.3104.0 staged again.
 - Verdict: inconclusive. Next: EXP3263, the same package and gates with a settle cap of 30 min (architect; the minimum of 2 + 4 quiet minutes stays).
+
+EXP3262 NOTE 2026-12-24T08:06:01Z: correction of the wording above. The kit's line is STD_3111 FAIL with MISSING for every gate after the settle and launch=[FAIL p1=none ...]; it does not carry the word LAUNCH_FAIL. The verdict stays INVALID environment.
