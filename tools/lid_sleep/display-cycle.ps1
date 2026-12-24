@@ -1,8 +1,9 @@
-# display-cycle.ps1 (PWR12 step U2): turn the display off for -OffSeconds, bring it back by itself, log every
-# console display state. Shows whether the GPU driver survives display off / on before a lid is involved.
-# ES_SYSTEM_REQUIRED is held, so on AC the machine does not go past "screen off". No setting is changed.
+# display-cycle.ps1 (PWR12 step U2): turn the display off and log every console display state until it is on again.
+# Shows whether the GPU driver survives display off / on before a lid is involved. No setting is changed.
+# SOMEBODY MUST PRESS A KEY after -OffSeconds. Display off is Modern Standby on this machine (EXP3273, event 506 in
+# the same second, ES_SYSTEM_REQUIRED held or not), and Windows then suspends this script: its mouse move cannot run.
 # Run in the interactive session at Normal priority. Exit 0 = off and on seen, 2 = never went off, 3 = did not
-# come back in 60 s (the caller then follows the recovery ladder of PWR12).
+# come back in 60 s of running time (the caller then follows the recovery ladder of PWR12).
 param([int]$OffSeconds = 60, [string]$Out = "$env:PUBLIC\display-cycle.txt")
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -16,9 +17,11 @@ public static class DispCycle {
   [DllImport("powrprof.dll")] static extern uint PowerSettingRegisterNotification(ref Guid g, uint flags, ref Sub s, out IntPtr h);
   static Cb keep; static Sub sub; static IntPtr handle;
   public static volatile int State = -1;
+  public static volatile bool SawOff; /* polling can miss it: the script is suspended while the display is off */
   public static List<string> Log = new List<string>();
   static uint OnSetting(IntPtr ctx, uint type, IntPtr p) {
     State = Marshal.ReadInt32(p, 20); /* POWERBROADCAST_SETTING: GUID, DataLength, Data */
+    if (State == 0) SawOff = true;
     lock (Log) Log.Add(DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ") + " display=" + State);
     return 0;
   }
@@ -37,11 +40,12 @@ Note "START off_s=$OffSeconds watch=$([DispCycle]::Watch())"
 [void][DispCycle]::SetThreadExecutionState([uint32]2147483649) # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
 Start-Sleep -Seconds 2
 [DispCycle]::Off()
-$until = (Get-Date).AddSeconds($OffSeconds); $wentOff = $false
-while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 500; if ([DispCycle]::State -eq 0) { $wentOff = $true } }
-if (-not $wentOff) { $rc = 2 }
+$until = (Get-Date).AddSeconds($OffSeconds)
+while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 500 }
 $t0 = Get-Date
 while ([DispCycle]::State -ne 1 -and ((Get-Date) - $t0).TotalSeconds -lt 60) { [DispCycle]::Nudge(); Start-Sleep -Seconds 1 }
+$wentOff = [DispCycle]::SawOff
+if (-not $wentOff) { $rc = 2 }
 if ([DispCycle]::State -ne 1) { $rc = 3 }
 $back = [int]((Get-Date) - $t0).TotalMilliseconds
 [void][DispCycle]::SetThreadExecutionState([uint32]2147483648)

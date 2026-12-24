@@ -165,9 +165,19 @@ Off again: `reg delete ... /v ButtonsEnabled /f`, then the same restart. `restar
   `LidChanges`. Do not go on to mask 1.
 - **Recovery:** delete the mask; reinstall 0.1.0.23 (remove the newer oem first).
 
-### U2, unattended: display off and on with our GPU driver
-`tools/lid_sleep/display-cycle.ps1` in the interactive session turns the display off for 60 s, moves the mouse and logs
-each display state, plus the driver's receipt. `tools/lid_sleep/display_power_gate.py LOG --step ...` gives the verdict.
+### U2, attended (one key press per step): display off and on with our GPU driver
+**Corrected 2026-12-24 after EXP3273.** The first version ran unattended and was wrong. On this machine display off *is*
+Modern Standby: event 506 came in the same second although the script held `ES_SYSTEM_REQUIRED`. Windows suspends desktop
+programs there, so the script could not move the mouse and the guest stayed asleep. EXP3273 shows that "off" works
+(SSH up, no 4101, no dump). It says nothing about "on".
+
+`tools/lid_sleep/display-cycle.ps1` in the interactive session turns the display off. **After 60 s somebody presses a key.**
+The script then runs on and logs each display state plus the driver's receipt. The user's lock screen may appear.
+`tools/lid_sleep/display_power_gate.py LOG --step ...` gives the verdict.
+- Nobody at the machine: do not start U2. The way out over SSH is `shutdown /r /t 0`, which leaves "on" untested.
+- Hands-free wake: none is proven. Microsoft's wake list names Remote Desktop over Ethernet and connecting the charger
+  as sources that light the display; wake timers do not.
+
 Set the value, then restart Windows (it is read when the scan-out starts):
 ```
 reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /v Wom1DisplayPower /t REG_DWORD /d 1 /f
@@ -182,7 +192,11 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /
 | U2e | dp-on | new | 2 | does the panel come back without Windows? | `--step lease`; host log: "display-power fail-safe lit the panel ... after" 20000 to 21000 ms |
 
 - Order matters: U2c decides whether U2d can work. If Windows never sends the monitor off (`ChildCalls 0`), stop; the
-  driver then has to listen to the source visibility instead.
+  driver then has to listen to the source visibility instead. This "off" half needs no key: the receipt can be read over
+  SSH while the display is off, and an ordered restart ends the step.
+- **Open question for U2d:** the driver renews the lease from a 5 s kernel timer. If Windows delays that timer in standby
+  by more than 15 s, m1n1 lights the panel behind the closed lid. It shows as `LeasesLost` or a fail-safe line in U2d.
+  Leave the display off for 5 min at least once.
 - U2e needs no hang: value 2 leaves the lease alone. Do not go on to A2 with the panel change before U2e passed.
 - **Stop line:** display-cycle exit 2 or 3, a bugcheck, event 4101, `ForcedOns`, `SwapTimeouts` or `Unexpected` above 0,
   or the word FAILED in the fail-safe line.
