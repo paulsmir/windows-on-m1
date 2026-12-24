@@ -1,5 +1,28 @@
 # D17 from the Mu/ACPI side: the Wi-Fi MAC address from the platform (MUCPCWIFI002)
 
+> **Current candidate (2026-12-24): MUWLANMAC01, on the standing Mu 170a91b4.** Not built, not run.
+> The rest of this file describes MUCPCWIFI002, the same design on the older Mu fd94b781.
+>
+> - Source: `drivers/wifi-bt/mu-wireless/muwlanmac01.patch` (10 files). The same change is the local Mu
+>   branch `wifi/mac-acpi-standing`, one commit on `standing/mucpcwifismcirq01`. `mucpcwifi002.patch` is
+>   superseded.
+> - Flag: `J313_WIFI_MAC_ACPI`, default FALSE, on top of the three flags of the standing image.
+> - New against MUCPCWIFI002: the **calibration**. The DXE wraps `/arm-io/wlan wifi-calibration-msf` in its
+>   own data-only SSDT (OEM id `J313WCAL`): `Scope (\_SB.PCI1.RP00.WLAN) { Method (WCAL, 0) { Return (Buffer) } }`.
+>   A plain method replaces the `_DSM` of section 6: absent blob, absent method, nothing static to keep in step.
+> - The calibration table refers to `WLAN`. It is installed only when the wireless SSDT is found
+>   installed, after the address step, so it always comes later in the XSDT.
+> - m1n1 needs no change: the guest already gets the ADT with both properties.
+> - Driver: AppleBcmWlan 0.1.74.0. Order for both values: ACPI, then the staged Parameters, then none.
+>   None means: no address, the firmware download is refused as today; no calibration, `calload` is skipped as
+>   in brcmfmac. Receipts `MacSource` and `CalSource`: 1 ACPI, 2 staged, 0 none.
+> - Mu log on a good boot: `WLAN MAC present len 6`, `SSDT patch rc=0`, `wireless SSDT replaced: Success`,
+>   `WLAN cal present len N table N+76`, `WLAN cal: SSDT installed: Success`.
+> - Recipe: `.local/experiments/MUWLANMAC01-prep/repro-wlanmac.sh <work> [MUAUDHP001-prep]`. With the second
+>   argument it also builds the image that carries the audio device. The two changes touch different files.
+> - Windows keeps a copy of the ACPI tables in the volatile registry key `HKLM\HARDWARE\ACPI`. An
+>   administrator of the guest can read both values there, as in macOS and Linux. Do not export that key.
+
 2026-11-18, m1n1/Mu integration line. Offline only: no hardware run.
 
 **Builds on:**
