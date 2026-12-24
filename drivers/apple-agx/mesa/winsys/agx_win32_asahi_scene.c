@@ -540,6 +540,17 @@ void AgxWin32AsahiIndirectMetrics(struct pipe_context *pctx, unsigned out[4]) {
   out[0]=2;out[1]=out[2]=out[3]=0;
 #endif
 }
+int AgxWin32AsahiStreamKeep(struct pipe_context *pctx, unsigned out[4]) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  struct agx_context *ctx=pctx ? agx_context(pctx) : NULL;
+  if(!ctx || !agx_win32_stream_keep()) return 0;
+  for(unsigned i=0;i<4u;++i) out[i]=(unsigned)ctx->windows_stream_keep_counts[i];
+  return 1;
+#else
+  (void)pctx;(void)out;
+  return 0;
+#endif
+}
 typedef char agx_win32_fold_counters_match[
   AGX_WIN32_FOLD_COUNTERS==AGX_WIN32_FOLD_COUNTS ? 1 : -1];
 int AgxWin32AsahiFoldCounters(struct pipe_context *pctx, unsigned out[AGX_WIN32_FOLD_COUNTERS]) {

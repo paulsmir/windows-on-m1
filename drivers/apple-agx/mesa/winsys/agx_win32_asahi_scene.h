@@ -79,6 +79,10 @@ void AgxWin32AsahiSetExpandBefore(struct pipe_context *, int);
 /* {path, encode us, fallback reason, PF1 fold outcome}; the outcome is
  * read once (the next counted draw sets it again). */
 void AgxWin32AsahiIndirectMetrics(struct pipe_context *, unsigned out[4]);
+/* APPLE_AGX_D3D12_STREAM_KEEP=1 (agx_win32_stream_scratch.h): {oversized
+ * outputs held, their MiB, released all the same, creations refused}, the last
+ * two since the context began; 0 (nothing written) when the switch is off. */
+int AgxWin32AsahiStreamKeep(struct pipe_context *, unsigned out[4]);
 /* PF1 (agx_win32_expand_ahead.h AGX_WIN32_FOLD_COUNTS): the context's fold
  * counters since the previous call, then zeroed; 0 (nothing written) when
  * APPLE_AGX_D3D12_EXPAND_FOLD is off or there is no context. */

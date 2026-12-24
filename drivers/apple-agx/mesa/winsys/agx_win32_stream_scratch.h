@@ -42,6 +42,8 @@
  * - when it changes, retained outputs far outside the sizes requested since
  *   are given back (they would otherwise stay retained, unused or oversized),
  *   and a retiring output that finds no room replaces a smaller spare;
+ *   APPLE_AGX_D3D12_STREAM_KEEP=1 (default off) keeps the oversized ones:
+ *   see agx_win32_stream_keep;
  * - a dispatch whose GPU count exceeds its capacity draws only `capacity`
  *   records and counts an overflow, and its count then raises the capacity
  *   of every draw recorded after the batch retires. That one execution is
@@ -61,6 +63,40 @@
 typedef char agx_win32_stream_spares_match[
    sizeof(((struct agx_context *)0)->windows_stream_spare[0]) ==
       AGX_WIN32_STREAM_SPARES * sizeof(struct agx_bo *) ? 1 : -1];
+
+/* STREAM_KEEP (EXP3268, eight logged runs): the first capacity change gives
+ * back ten MaxCount-sized outputs inside one draw. They pass through the
+ * 64 MiB winsys BO cache, which evicts 85 to 97 BOs around it, and that
+ * draw takes 46 to 54 ms. With APPLE_AGX_D3D12_STREAM_KEEP=1 an oversized
+ * spare stays retained:
+ * - at most AGX_WIN32_STREAM_SPARE_BYTES of them per kind, which retention
+ *   may hold anyway; the rest are released as before;
+ * - it is idle and larger than any request, so it serves the next draw that
+ *   finds no closer fit, instead of a new BO;
+ * - it never costs a current output its place: when a retiring output finds
+ *   no room, an oversized spare goes first (agx_win32_stream_scratch_retire);
+ * - it is released with the context, like every spare.
+ * Read once per process; exactly "1" turns it on. */
+#define AGX_WIN32_STREAM_KEEP_HELD 0u    /* oversized spares kept by the last draw's check */
+#define AGX_WIN32_STREAM_KEEP_MIB 1u     /* their size */
+#define AGX_WIN32_STREAM_KEEP_DROPPED 2u /* oversized ones released all the same */
+#define AGX_WIN32_STREAM_KEEP_FAILED 3u  /* output creations refused */
+static inline bool
+agx_win32_stream_keep(void)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      const char *value = getenv("APPLE_AGX_D3D12_STREAM_KEEP");
+      mode = value && value[0] == '1' && !value[1];
+   }
+   return mode == 1;
+}
+
+static inline bool
+agx_win32_stream_oversized(uint64_t size, unsigned long long largest_request)
+{
+   return size > AGX_WIN32_STREAM_OVERSIZE * largest_request + AGX_WIN32_STREAM_GRANULE;
+}
 
 /* Kind 0: VDM records (batch->windows_stream_pool); kind 1: USC words
  * (batch->windows_stream_usc_pool, low VA). GPU-only: cpu is always NULL. */
@@ -93,11 +129,23 @@ agx_win32_stream_scratch(struct agx_batch *batch, unsigned kind, size_t bytes,
          *lo = bytes;
       if (bytes > *hi)
          *hi = bytes;
+      const bool keep = agx_win32_stream_keep();
+      unsigned long long *const counts = ctx->windows_stream_keep_counts;
+      uint64_t held = 0;
+      if (keep && !kind) /* a draw asks for kind 0, then for kind 1 */
+         counts[AGX_WIN32_STREAM_KEEP_HELD] = counts[AGX_WIN32_STREAM_KEEP_MIB] = 0;
       for (unsigned i = 0; i < AGX_WIN32_STREAM_SPARES; ++i) {
          uint64_t size = spare[i] ? spare[i]->size : 0;
-         if (spare[i] &&
-             (size > AGX_WIN32_STREAM_OVERSIZE * *hi + AGX_WIN32_STREAM_GRANULE ||
-              size < *lo)) {
+         const bool oversized = agx_win32_stream_oversized(size, *hi);
+         if (keep && oversized && size <= AGX_WIN32_STREAM_SPARE_BYTES - held) {
+            held += size;
+            ++counts[AGX_WIN32_STREAM_KEEP_HELD];
+            counts[AGX_WIN32_STREAM_KEEP_MIB] += size >> 20;
+            continue;
+         }
+         if (spare[i] && (oversized || size < *lo)) {
+            if (keep && oversized)
+               ++counts[AGX_WIN32_STREAM_KEEP_DROPPED];
             agx_bo_unreference(pool->dev, spare[i]);
             spare[i] = NULL;
             AgxWin32PerfNote("GPU stream scratch stale release");
@@ -117,8 +165,11 @@ agx_win32_stream_scratch(struct agx_batch *batch, unsigned kind, size_t bytes,
       size_t size = (bytes + AGX_WIN32_STREAM_GRANULE - 1) &
                     ~(size_t)(AGX_WIN32_STREAM_GRANULE - 1);
       bo = agx_bo_create(pool->dev, size, 0, pool->create_flags, pool->label);
-      if (!bo)
+      if (!bo) {
+         if (agx_win32_stream_keep())
+            ++ctx->windows_stream_keep_counts[AGX_WIN32_STREAM_KEEP_FAILED];
          return ptr;
+      }
       AgxWin32PerfNote("GPU stream scratch create");
    }
    util_dynarray_append_typed(&pool->bos, struct agx_bo *, bo);
@@ -276,12 +327,18 @@ agx_win32_stream_scratch_retire(struct agx_context *ctx, struct agx_pool *pool,
       while (bo) {
          uint64_t kept = 0;
          unsigned slot = AGX_WIN32_STREAM_SPARES, least = AGX_WIN32_STREAM_SPARES;
+         unsigned over = AGX_WIN32_STREAM_SPARES;
+         /* 0 right after a capacity change: nothing is known to be oversized */
+         const unsigned long long hi = ctx->windows_stream_request_max[kind & 1u];
+         const bool keep = hi && agx_win32_stream_keep();
          for (unsigned i = 0; i < AGX_WIN32_STREAM_SPARES; ++i) {
             if (spare[i]) {
                kept += spare[i]->size;
                if (least == AGX_WIN32_STREAM_SPARES ||
                    spare[i]->size < spare[least]->size)
                   least = i;
+               if (keep && agx_win32_stream_oversized(spare[i]->size, hi))
+                  over = i;
             } else if (slot == AGX_WIN32_STREAM_SPARES) {
                slot = i;
             }
@@ -290,6 +347,16 @@ agx_win32_stream_scratch_retire(struct agx_context *ctx, struct agx_pool *pool,
              bo->size <= cap - kept) {
             spare[slot] = bo;
             bo = NULL;
+         } else if (keep && agx_win32_stream_oversized(bo->size, hi)) {
+            /* STREAM_KEEP: an oversized output never displaces a spare. */
+            agx_bo_unreference(pool->dev, bo);
+            bo = NULL;
+            ++ctx->windows_stream_keep_counts[AGX_WIN32_STREAM_KEEP_DROPPED];
+         } else if (over < AGX_WIN32_STREAM_SPARES) {
+            /* STREAM_KEEP: a current output takes an oversized one's place. */
+            agx_bo_unreference(pool->dev, spare[over]);
+            spare[over] = NULL;
+            ++ctx->windows_stream_keep_counts[AGX_WIN32_STREAM_KEEP_DROPPED];
          } else if (least < AGX_WIN32_STREAM_SPARES &&
                     spare[least]->size < bo->size) {
             /* rc89: no room. Keep the larger output, which costs more to
