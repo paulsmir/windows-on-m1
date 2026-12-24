@@ -16,7 +16,7 @@ typedef struct {void *PhysicalDeviceObject,*GpuvaG3State;
     ULONG LiveAdditivePaging;ULONG GpuPrivateCached;struct {ULONG PagingNode;} ObjectAdapter;}
     ADMISSION_CONTEXT;
 typedef struct {ADMISSION_CONTEXT *Adapter;int Lock,JobEvent,Processes;
-    APPLE_AGX_GPUVA_V5_CLIENT Client;} ADMISSION_G3_STATE;
+    APPLE_AGX_GPUVA_V5_CLIENT Client;int Registry;} ADMISSION_G3_STATE;
 #define PASSIVE_LEVEL 0
 #define TRUE 1
 #define FALSE 0
@@ -109,6 +109,11 @@ static void AdmissionG3AttachMailbox(ADMISSION_G3_STATE *state) {
 }
 /* tests/test_g3_broker_run.py covers the switch and the query. */
 static int AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *context) {(void)context;return 1;}
+/* Wom1PagingIndexGrow: tests/apple_agx_gpuva_g3_graph_test.c covers the index. */
+static int AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *context) {(void)context;return 0;}
+static void AdmissionG3FreeNode(void *context,void *node) {(void)context;(void)node;}
+static void AppleAgxGpuvaG3RegistrySetIndexGrow(int *registry,bool grow,
+    void (*release)(void *,void *),void *context) {(void)release;(void)context;*registry=grow;}
 /* ACTUAL_KMD_START */
 int main(void) {
     for (unsigned scenario=0;scenario<13;++scenario) {

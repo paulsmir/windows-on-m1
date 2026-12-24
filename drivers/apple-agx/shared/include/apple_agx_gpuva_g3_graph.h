@@ -15,6 +15,16 @@ typedef void (*APPLE_AGX_GPUVA_G3_FREE)(void *, void *);
  * the buckets and Prev links make lookup and removal O(1). */
 #define APPLE_AGX_GPUVA_G3_FRAME_BUCKETS 4096u
 #define APPLE_AGX_GPUVA_G3_BACKING_BUCKETS 4096u
+/* Growing index (Registry.IndexGrow, off by default). GravityMark holds about
+ * 180000 frames and as many backings: 45 per bucket, and every new 16-KiB
+ * page walks two whole chains (EXP3268: 104 us per MiB mapped at the start,
+ * 280 us with 2.5 GiB mapped). With the switch on, an index that holds more
+ * entries than buckets moves to one eight times as large, at most
+ * 1 << APPLE_AGX_GPUVA_G3_INDEX_MAX_BITS buckets (2 MiB). Without memory the
+ * old index stays in use. Only the lookup changes: never the lists, their
+ * order, a count or a broker call. */
+#define APPLE_AGX_GPUVA_G3_INDEX_BITS 12u
+#define APPLE_AGX_GPUVA_G3_INDEX_MAX_BITS 18u
 typedef struct _APPLE_AGX_GPUVA_G3_FRAME {
   struct _APPLE_AGX_GPUVA_G3_FRAME *Next;
   unsigned long long Ipa, Generation, Mappings, Grants;
@@ -24,6 +34,15 @@ typedef struct _APPLE_AGX_GPUVA_G3_REGISTRY {
   APPLE_AGX_GPUVA_G3_FRAME *Frames;
   unsigned long long NextGeneration;
   APPLE_AGX_GPUVA_G3_FRAME *FrameBuckets[APPLE_AGX_GPUVA_G3_FRAME_BUCKETS];
+  /* The grown index of 1 << FrameIndexBits buckets, or NULL: FrameBuckets. */
+  APPLE_AGX_GPUVA_G3_FRAME **FrameIndex;
+  unsigned int FrameIndexBits, IndexGrow;
+  unsigned long long FrameCount;
+  /* Receipt only, frames and backings together: indices grown, refused for
+   * want of memory, entries moved, the client clock's ticks in moves, bytes
+   * of grown indices held now, and the most entries in one index. */
+  unsigned long long IndexGrows, IndexFailures, IndexMoved, IndexTicks;
+  unsigned long long IndexBytes, FramePeak, BackingPeak;
 } APPLE_AGX_GPUVA_G3_REGISTRY;
 /* EXP1125: unreferenced shared local-reserve grants kept registered per
  * process (a broker bitmap bit each) so the next mapping of the same pages
@@ -144,6 +163,10 @@ typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
    * fresh allocation (AppleAgxGpuvaG3GraphReserveNode). */
   struct _APPLE_AGX_GPUVA_G3_NODE *SpareNode;
   APPLE_AGX_GPUVA_G3_NODE *BackingBuckets[APPLE_AGX_GPUVA_G3_BACKING_BUCKETS];
+  /* As FrameIndex, for this process; freed by GraphDestroy. */
+  APPLE_AGX_GPUVA_G3_NODE **BackingIndex;
+  unsigned int BackingIndexBits;
+  unsigned long long BackingCount;
   APPLE_AGX_GPUVA_G3_RANGE_PROOF Proofs[APPLE_AGX_GPUVA_G3_PROOF_ENTRIES];
   unsigned int NextProof;
   /* rc102 (depth 2): a second job of this process holds the same lease
@@ -204,6 +227,11 @@ unsigned int AppleAgxGpuvaG3GraphMapRun(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long TableIpa, unsigned int Index,
     const unsigned long long *GuestIpa, unsigned int Count, bool Writable,
     APPLE_AGX_GPUVA_G3_BACKING_KIND Kind, bool GpuPrivate, bool *Refused);
+/* Under the registry's lock. Off returns the frame index to its inline
+ * buckets at once and a process's index at its next new backing. free_index
+ * is the graphs' Free. Also the last call before a registry is freed. */
+void AppleAgxGpuvaG3RegistrySetIndexGrow(APPLE_AGX_GPUVA_G3_REGISTRY *,
+    bool grow, APPLE_AGX_GPUVA_G3_FREE free_index, void *memory_context);
 bool AppleAgxGpuvaG3MappingAcquire(APPLE_AGX_GPUVA_G3_GRAPH *,
     unsigned long long GuestIpa);
 void AppleAgxGpuvaG3MappingRelease(APPLE_AGX_GPUVA_G3_GRAPH *,

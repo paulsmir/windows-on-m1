@@ -138,6 +138,127 @@ static void lookup_scale(void) {
   assert(frame_visits(8192u) <= frame_visits(64u) + 16u);
 }
 
+/* Growing index. Real bugs: an entry lost or doubled by a move (a frame or a
+ * backing registered twice, a reference never released), chains that still
+ * grow with the mapped memory, a switch-off that keeps the memory or loses an
+ * entry, a refused allocation that breaks the lookup, a leak at teardown. */
+struct counted { unsigned long long live; unsigned int refuse; };
+static void *allocate_counted(void *opaque, unsigned long long bytes) {
+  struct counted *c = opaque;
+  if (c->refuse && bytes >= 0x8000u * sizeof(void *)) return 0;
+  ++c->live;
+  return malloc((size_t)bytes);
+}
+static void release_counted(void *opaque, void *ptr) {
+  struct counted *c = opaque;
+  if (ptr) { assert(c->live); --c->live; }
+  free(ptr);
+}
+#define INDEX_LEAVES 34816u /* 17 tables: past the second growth at 32768 */
+static unsigned long long index_page(unsigned int i) {
+  /* A permutation with holes, so that no order of the entries helps. */
+  return 0x100000000ULL + (unsigned long long)(i * 7919u % 65536u) * 0x4000ULL;
+}
+static void index_leaf(APPLE_AGX_GPUVA_G3_GRAPH *g, unsigned int i, bool map) {
+  const unsigned long long table = 0x10008000ULL + (i / 2048u) * 0x4000ULL;
+  if (map) assert(AppleAgxGpuvaG3MappingAcquire(g, index_page(i)));
+  assert(AppleAgxGpuvaG3GraphUpdateLeafBacking(g, table, i % 2048u,
+      map ? index_page(i) : 0ULL, map, AppleAgxGpuvaG3SystemBacking));
+  if (!map) AppleAgxGpuvaG3MappingRelease(g, index_page(i));
+  assert(!g->Uncertain);
+}
+static unsigned int index_check(APPLE_AGX_GPUVA_G3_GRAPH *g) {
+  APPLE_AGX_GPUVA_G3_REGISTRY *r = g->Registry;
+  APPLE_AGX_GPUVA_G3_FRAME *f;
+  APPLE_AGX_GPUVA_G3_NODE *n;
+  unsigned int i, count = 0u;
+  for (i = 0u; i < (r->FrameIndex ? 1u << r->FrameIndexBits : 4096u); ++i)
+    for (f = r->FrameIndex ? r->FrameIndex[i] : r->FrameBuckets[i]; f;
+         f = f->HashNext) ++count;
+  assert(count == r->FrameCount);
+  if (r->FrameIndex)
+    for (i = 0u; i < 4096u; ++i) assert(!r->FrameBuckets[i]);
+  for (f = r->Frames; f; f = f->Next) { assert(f->Mappings == 1u && f->Grants == 1u); --count; }
+  assert(!count);
+  for (i = 0u; i < (g->BackingIndex ? 1u << g->BackingIndexBits : 4096u); ++i)
+    for (n = g->BackingIndex ? g->BackingIndex[i] : g->BackingBuckets[i]; n;
+         n = n->HashNext) ++count;
+  assert(count == g->BackingCount);
+  if (g->BackingIndex)
+    for (i = 0u; i < 4096u; ++i) assert(!g->BackingBuckets[i]);
+  for (n = g->Backings; n; n = n->Next) { assert(n->References == 1u); --count; }
+  assert(!count);
+  return (unsigned int)r->FrameCount;
+}
+/* mode 0: off, 1: on, 2: on, memory refused, 3: on, then off half way.
+ * Returns the broker calls of the whole life, which no mode may change. */
+static unsigned int index_life(unsigned int mode, unsigned long long *visits) {
+  struct fixture f = {0};
+  struct counted memory = {0};
+  APPLE_AGX_GPUVA_V5_CLIENT client;
+  APPLE_AGX_GPUVA_V5_IO io = {&f, write64, read64, write32, barrier, 0};
+  static APPLE_AGX_GPUVA_G3_GRAPH graph;
+  static APPLE_AGX_GPUVA_G3_REGISTRY registry;
+  unsigned int i;
+  f.bulk = 1u;
+  memory.refuse = mode == 2u;
+  memset(&registry, 0, sizeof(registry));
+  assert(AppleAgxGpuvaV5ClientInit(&client, &io));
+  assert(AppleAgxGpuvaG3GraphInit(&graph, &client, 1u, 1u,
+                                  allocate_counted, release_counted, &memory));
+  graph.Registry = &registry;
+  AppleAgxGpuvaG3RegistrySetIndexGrow(&registry, mode != 0u, release_counted, &memory);
+  assert(AppleAgxGpuvaG3GraphCreate(&graph, 0x10000000ULL, false));
+  assert(AppleAgxGpuvaG3GraphRegisterTable(&graph, 0x10004000ULL, 1u));
+  assert(AppleAgxGpuvaG3GraphUpdateParent(&graph, 0x10000000ULL, 0u, 0x10004000ULL));
+  for (i = 0u; i < INDEX_LEAVES; ++i) {
+    if (i % 2048u == 0u) {
+      const unsigned long long table = 0x10008000ULL + (i / 2048u) * 0x4000ULL;
+      assert(AppleAgxGpuvaG3GraphRegisterTable(&graph, table, 2u));
+      assert(AppleAgxGpuvaG3GraphUpdateParent(&graph, 0x10004000ULL, i / 2048u, table));
+    }
+    if (mode == 3u && i == INDEX_LEAVES - 1000u) {
+      assert(registry.FrameIndex && graph.BackingIndex);
+      AppleAgxGpuvaG3RegistrySetIndexGrow(&registry, false, release_counted, &memory);
+      assert(!registry.FrameIndex && graph.BackingIndex);
+    }
+    index_leaf(&graph, i, true);
+  }
+  assert(index_check(&graph) == INDEX_LEAVES);
+  if (mode == 1u) {
+    assert(registry.FrameIndexBits == 18u && graph.BackingIndexBits == 18u);
+    assert(registry.IndexGrows == 4u && !registry.IndexFailures);
+    assert(registry.IndexBytes == 2u * (1ULL << 18) * sizeof(void *));
+  } else {
+    assert(!registry.FrameIndex && !graph.BackingIndex && !registry.IndexBytes);
+    assert((registry.IndexFailures != 0u) == (mode == 2u));
+  }
+  /* One more page, mapped and unmapped. */
+  AppleAgxGpuvaG3LookupStatsReset();
+  assert(AppleAgxGpuvaG3MappingAcquire(&graph, 0x300000000ULL));
+  AppleAgxGpuvaG3MappingRelease(&graph, 0x300000000ULL);
+  for (i = 0u; i < 1024u; ++i) index_leaf(&graph, i * 16u, false);
+  *visits = AppleAgxGpuvaG3LookupStatsVisits();
+  (void)index_check(&graph);
+  for (i = 0u; i < 1024u; ++i) index_leaf(&graph, i * 16u, true);
+  assert(index_check(&graph) == INDEX_LEAVES);
+  for (i = 0u; i < INDEX_LEAVES; ++i) index_leaf(&graph, i, false);
+  assert(!registry.Frames && !registry.FrameCount && !graph.BackingCount);
+  assert(AppleAgxGpuvaG3GraphDestroy(&graph));
+  AppleAgxGpuvaG3RegistrySetIndexGrow(&registry, false, release_counted, &memory);
+  assert(!registry.IndexBytes && !memory.live);
+  return f.count;
+}
+static void index_growth(void) {
+  unsigned long long off, on, refused, back;
+  const unsigned int calls = index_life(0u, &off);
+  assert(index_life(1u, &on) == calls);
+  assert(index_life(2u, &refused) == calls);
+  assert(index_life(3u, &back) == calls);
+  assert(on * 2u < off);
+  assert(refused > on && back > on);
+}
+
 static void level_reuse(void) {
   struct fixture f = {0};
   APPLE_AGX_GPUVA_V5_CLIENT client;
@@ -324,6 +445,7 @@ int main(void) {
   for (unsigned i=0;i<f.count;i++) assert(f.commands[i] == order[i]);
   level_reuse();
   lookup_scale();
+  index_growth();
   private_attach_is_idempotent_while_busy();
   return 0;
 }

@@ -31,9 +31,140 @@ bool AppleAgxGpuvaG3GraphReserveNode(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
   return graph->SpareNode != 0;
 }
 
-static unsigned int bucket(unsigned long long ipa) {
+static unsigned int bucket(unsigned long long ipa, unsigned int bits) {
   unsigned long long key = (ipa >> 14) * 0x9e3779b97f4a7c15ULL;
-  return (unsigned int)(key >> 52); /* 4096 buckets */
+  return (unsigned int)(key >> (64u - bits));
+}
+
+/* The bucket of ipa in the grown index, else in the inline 4096 buckets. */
+static APPLE_AGX_GPUVA_G3_FRAME **frame_bucket(
+    APPLE_AGX_GPUVA_G3_REGISTRY *r, unsigned long long ipa) {
+  return r->FrameIndex ? &r->FrameIndex[bucket(ipa, r->FrameIndexBits)] :
+      &r->FrameBuckets[bucket(ipa, APPLE_AGX_GPUVA_G3_INDEX_BITS)];
+}
+
+static APPLE_AGX_GPUVA_G3_NODE **backing_bucket(
+    APPLE_AGX_GPUVA_G3_GRAPH *g, unsigned long long ipa) {
+  return g->BackingIndex ? &g->BackingIndex[bucket(ipa, g->BackingIndexBits)] :
+      &g->BackingBuckets[bucket(ipa, APPLE_AGX_GPUVA_G3_INDEX_BITS)];
+}
+
+/* Bits of the next larger index, or 0. A refused allocation is tried again
+ * 256 entries later. */
+static unsigned int index_grow_bits(const APPLE_AGX_GPUVA_G3_REGISTRY *r,
+    bool grown, unsigned int bits, unsigned long long count) {
+  if (!grown) bits = APPLE_AGX_GPUVA_G3_INDEX_BITS;
+  return r->IndexGrow && bits < APPLE_AGX_GPUVA_G3_INDEX_MAX_BITS &&
+      count > (1ULL << bits) && !(count & 255ULL) ? bits + 3u : 0u;
+}
+
+/* Every chain of the index in use moves to index (NULL: the inline buckets,
+ * which are empty while a grown index is in use). */
+static void move_frames(APPLE_AGX_GPUVA_G3_REGISTRY *r,
+    APPLE_AGX_GPUVA_G3_FRAME **index, unsigned int bits,
+    APPLE_AGX_GPUVA_G3_FREE free_index, void *memory_context) {
+  APPLE_AGX_GPUVA_G3_FRAME **old = r->FrameIndex, **from, **to, *f;
+  const unsigned int count = 1u << (old ? r->FrameIndexBits :
+                                          APPLE_AGX_GPUVA_G3_INDEX_BITS);
+  unsigned int i;
+  from = old ? old : r->FrameBuckets;
+  r->FrameIndex = index;
+  r->FrameIndexBits = index ? bits : 0u;
+  for (i = 0u; i < count; ++i)
+    while ((f = from[i]) != 0) {
+      from[i] = f->HashNext;
+      to = frame_bucket(r, f->Ipa);
+      f->HashNext = *to;
+      *to = f;
+      ++r->IndexMoved;
+    }
+  if (old) {
+    r->IndexBytes -= (unsigned long long)count * sizeof(*old);
+    free_index(memory_context, old);
+  }
+}
+
+static void move_backings(APPLE_AGX_GPUVA_G3_GRAPH *g,
+    APPLE_AGX_GPUVA_G3_NODE **index, unsigned int bits) {
+  APPLE_AGX_GPUVA_G3_NODE **old = g->BackingIndex, **from, **to, *item;
+  const unsigned int count = 1u << (old ? g->BackingIndexBits :
+                                          APPLE_AGX_GPUVA_G3_INDEX_BITS);
+  unsigned int i;
+  from = old ? old : g->BackingBuckets;
+  g->BackingIndex = index;
+  g->BackingIndexBits = index ? bits : 0u;
+  for (i = 0u; i < count; ++i)
+    while ((item = from[i]) != 0) {
+      from[i] = item->HashNext;
+      to = backing_bucket(g, item->Ipa);
+      item->HashNext = *to;
+      *to = item;
+      ++g->Registry->IndexMoved;
+    }
+  if (old) {
+    g->Registry->IndexBytes -= (unsigned long long)count * sizeof(*old);
+    g->Free(g->MemoryContext, old);
+  }
+}
+
+static unsigned long long index_clock(const APPLE_AGX_GPUVA_G3_GRAPH *g) {
+  return g->Client && g->Client->Io.Now ?
+      g->Client->Io.Now(g->Client->Io.Context) : 0ULL;
+}
+
+/* A zeroed index for g->Registry, counted; NULL without memory. */
+static void *allocate_index(APPLE_AGX_GPUVA_G3_GRAPH *g, unsigned int bits) {
+  const unsigned long long bytes = (1ULL << bits) * sizeof(void *);
+  void *index = g->Allocate(g->MemoryContext, bytes);
+  if (!index) {
+    ++g->Registry->IndexFailures;
+    return 0;
+  }
+  memset(index, 0, (size_t)bytes);
+  ++g->Registry->IndexGrows;
+  g->Registry->IndexBytes += bytes;
+  return index;
+}
+
+/* After an insertion. */
+static void grow_frames(APPLE_AGX_GPUVA_G3_GRAPH *g) {
+  APPLE_AGX_GPUVA_G3_REGISTRY *r = g->Registry;
+  const unsigned int bits = index_grow_bits(r, r->FrameIndex != 0,
+                                            r->FrameIndexBits, r->FrameCount);
+  APPLE_AGX_GPUVA_G3_FRAME **index;
+  unsigned long long start;
+  if (!bits) return;
+  start = index_clock(g);
+  index = allocate_index(g, bits);
+  if (index) move_frames(r, index, bits, g->Free, g->MemoryContext);
+  r->IndexTicks += index_clock(g) - start;
+}
+
+static void fit_backings(APPLE_AGX_GPUVA_G3_GRAPH *g) {
+  APPLE_AGX_GPUVA_G3_REGISTRY *r = g->Registry;
+  APPLE_AGX_GPUVA_G3_NODE **index;
+  unsigned long long start;
+  unsigned int bits;
+  if (!r) return;
+  if (g->BackingCount > r->BackingPeak) r->BackingPeak = g->BackingCount;
+  if (g->BackingIndex && !r->IndexGrow) {
+    move_backings(g, 0, 0u);
+    return;
+  }
+  bits = index_grow_bits(r, g->BackingIndex != 0, g->BackingIndexBits,
+                         g->BackingCount);
+  if (!bits) return;
+  start = index_clock(g);
+  index = allocate_index(g, bits);
+  if (index) move_backings(g, index, bits);
+  r->IndexTicks += index_clock(g) - start;
+}
+
+void AppleAgxGpuvaG3RegistrySetIndexGrow(APPLE_AGX_GPUVA_G3_REGISTRY *r,
+    bool grow, APPLE_AGX_GPUVA_G3_FREE free_index, void *memory_context) {
+  if (!r || !free_index) return;
+  r->IndexGrow = grow ? 1u : 0u;
+  if (!grow && r->FrameIndex) move_frames(r, 0, 0u, free_index, memory_context);
 }
 
 /* Lists keep their head-first order; Prev makes removal O(1). */
@@ -265,7 +396,7 @@ static APPLE_AGX_GPUVA_G3_NODE *find_edge(
 static APPLE_AGX_GPUVA_G3_NODE *find_backing(
     APPLE_AGX_GPUVA_G3_GRAPH *graph, unsigned long long ipa) {
   APPLE_AGX_GPUVA_G3_NODE *item;
-  for (item = graph->BackingBuckets[bucket(ipa)]; item; item = item->HashNext) {
+  for (item = *backing_bucket(graph, ipa); item; item = item->HashNext) {
     LOOKUP_VISIT();
     if (item->Ipa == ipa) return item;
   }
@@ -274,16 +405,21 @@ static APPLE_AGX_GPUVA_G3_NODE *find_backing(
 
 static void hash_backing(APPLE_AGX_GPUVA_G3_GRAPH *graph,
                          APPLE_AGX_GPUVA_G3_NODE *backing) {
-  APPLE_AGX_GPUVA_G3_NODE **head = &graph->BackingBuckets[bucket(backing->Ipa)];
+  APPLE_AGX_GPUVA_G3_NODE **head = backing_bucket(graph, backing->Ipa);
   backing->HashNext = *head;
   *head = backing;
+  ++graph->BackingCount;
+  fit_backings(graph);
 }
 
 static void unhash_backing(APPLE_AGX_GPUVA_G3_GRAPH *graph,
                            APPLE_AGX_GPUVA_G3_NODE *backing) {
-  APPLE_AGX_GPUVA_G3_NODE **link = &graph->BackingBuckets[bucket(backing->Ipa)];
+  APPLE_AGX_GPUVA_G3_NODE **link = backing_bucket(graph, backing->Ipa);
   while (*link && *link != backing) { LOOKUP_VISIT(); link = &(*link)->HashNext; }
-  if (*link) *link = backing->HashNext;
+  if (*link) {
+    *link = backing->HashNext;
+    --graph->BackingCount;
+  }
   backing->HashNext = 0;
 }
 
@@ -309,7 +445,7 @@ static APPLE_AGX_GPUVA_G3_FRAME *find_frame(APPLE_AGX_GPUVA_G3_GRAPH *g,
     unsigned long long ipa) {
   APPLE_AGX_GPUVA_G3_FRAME *f;
   if (!g->Registry) return 0;
-  for (f = g->Registry->FrameBuckets[bucket(ipa)]; f; f = f->HashNext) {
+  for (f = *frame_bucket(g->Registry, ipa); f; f = f->HashNext) {
     LOOKUP_VISIT();
     if (f->Ipa == ipa) return f;
   }
@@ -323,9 +459,12 @@ static void release_frame(APPLE_AGX_GPUVA_G3_GRAPH *g,
   if (f->Prev ? f->Prev->Next != f : g->Registry->Frames != f) return;
   if (f->Prev) f->Prev->Next = f->Next; else g->Registry->Frames = f->Next;
   if (f->Next) f->Next->Prev = f->Prev;
-  for (link = &g->Registry->FrameBuckets[bucket(f->Ipa)]; *link && *link != f;
+  for (link = frame_bucket(g->Registry, f->Ipa); *link && *link != f;
        link = &(*link)->HashNext) LOOKUP_VISIT();
-  if (*link) *link = f->HashNext;
+  if (*link) {
+    *link = f->HashNext;
+    --g->Registry->FrameCount;
+  }
   g->Free(g->MemoryContext, f);
 }
 
@@ -346,8 +485,11 @@ bool AppleAgxGpuvaG3MappingAcquire(APPLE_AGX_GPUVA_G3_GRAPH *g,
     f->Next = g->Registry->Frames;
     if (f->Next) f->Next->Prev = f;
     g->Registry->Frames = f;
-    f->HashNext = g->Registry->FrameBuckets[bucket(ipa)];
-    g->Registry->FrameBuckets[bucket(ipa)] = f;
+    f->HashNext = *frame_bucket(g->Registry, ipa);
+    *frame_bucket(g->Registry, ipa) = f;
+    if (++g->Registry->FrameCount > g->Registry->FramePeak)
+      g->Registry->FramePeak = g->Registry->FrameCount;
+    grow_frames(g);
   }
   if (f->Mappings == ~0ULL) return false;
   ++f->Mappings;
@@ -1375,6 +1517,8 @@ bool AppleAgxGpuvaG3GraphDestroy(APPLE_AGX_GPUVA_G3_GRAPH *graph) {
   while (graph->Tables) remove_node(graph, &graph->Tables, graph->Tables);
   if (graph->SpareNode) graph->Free(graph->MemoryContext, graph->SpareNode);
   graph->SpareNode = 0;
+  /* No backing is left; the index goes back with the process. */
+  if (graph->BackingIndex) move_backings(graph, 0, 0u);
   graph->Created = 0u;
   graph->LiveAdditive = 0u;
   graph->RootIpa = 0ULL;
