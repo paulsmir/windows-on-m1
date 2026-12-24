@@ -169,6 +169,27 @@ class AppleAudioCoreTests(unittest.TestCase):
             out = subprocess.run([str(exe)], check=True, text=True, capture_output=True)
             self.assertIn("apple_audio_sense_test: ok", out.stdout)
 
+    def test_sense_feeds_the_protection_model(self):
+        # Sense connected to the protection model (AA_SPK_SENSE_EVIDENCE): lost, late and stale blocks, stopped capture
+        # and clock, stuck channels, wrong scales, stream restart, D-state change, driver hang - every doubt mutes.
+        # Also under UBSan, and the closed loop and the model search in the evidence-only stage-S build.
+        with tempfile.TemporaryDirectory() as d:
+            ev = ["-DAA_SPK_STAGE_S", "-DAA_SPK_SENSE_EVIDENCE"]
+            for i, extra in enumerate(([], ["-fsanitize=undefined", "-fno-sanitize-recover=all"])):
+                exe = Path(d) / f"feed{i}"
+                subprocess.run(CFLAGS + ["-O2"] + ev + extra + [str(COMMON / "tests" / "apple_audio_spk_feed_test.c"),
+                               *SOURCES, "-lm", "-o", str(exe)], check=True, cwd=ROOT)
+                out = subprocess.run([str(exe)], text=True, capture_output=True)
+                self.assertEqual(out.returncode, 0, out.stderr[-3000:])
+                self.assertIn("apple_audio_spk_feed_test: ok", out.stdout)
+            exe = _build(d, "apple_audio_spk_loop_test.c", "loop_ev", ev)
+            out = subprocess.run([str(exe)], text=True, capture_output=True)
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            exe = _build(d, "apple_audio_spk_model_test.c", "model_ev", ev)
+            out = subprocess.run([str(exe)], text=True, capture_output=True)
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            self.assertIn("spk model mode evidence-only", out.stdout)
+
     def test_protection_shadow(self):
         # SpkShadowRcpt v1: the thermal model on the captured V/I chunks, receipt only (never drives the volume).
         with tempfile.TemporaryDirectory() as d:

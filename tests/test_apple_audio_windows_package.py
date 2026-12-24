@@ -1465,10 +1465,11 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
                           (WIN / "AppleAudio.vcxproj").read_text(), re.S).group(1)
         for mod in ("src\\speaker_sense.c", "apple_audio_spk_sense.c"):
             self.assertIn(mod, gated)
-        # diagnostic only: no sense block reaches the protection model, from any Windows source
+        # the default build is diagnostic only: no sense block reaches the protection model outside the evidence switch
+        ev = re.compile(r"#ifdef AA_SPK_SENSE_EVIDENCE\n.*?#endif[^\n]*\n", re.S)
         for src in SOURCES:
-            self.assertNotIn("SsSenseBlock(", nc(src.read_text()), src.name)
-            self.assertNotIn("AA_SE_SENSE_FRESH", nc(src.read_text()), src.name)
+            for word in ("SsSenseBlock(", "SsSenseFeed(", "AA_SE_SENSE_FRESH"):
+                self.assertNotIn(word, nc(ev.sub("", src.read_text())), src.name)
         # SENSE_START: the model's own link, then the start; SENSE_STOP: the stop (no NOT_SUPPORTED any more)
         ss = nc(_src("speaker_stream.c"))
         link = body(ss, "NTSTATUS AaSpeakerLinkAction(")
@@ -1583,7 +1584,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
             if src.name != "speaker_sense.c":
                 self.assertNotIn("SenseShadow", text, src.name)
                 self.assertNotIn("ShadowRcpt", text, src.name)
-            for call in ("SsSenseBlock(", "SpProcessBlock(", "SpSense("):
+            for call in ("SpProcessBlock(", "SpSense("):
                 self.assertNotIn(call, text, src.name)
         self.assertIn('L"SpkShadowRcpt"', _src("speaker_sense.c"))
         gated = re.search(r"<ItemGroup Condition=\"'\$\(AaSpeakerProtection\)' == 'true'\">(.*?)</ItemGroup>",
@@ -1592,6 +1593,34 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         for word in ("'SpkShadowRcpt'", "S-SHADOW VERDICT", "never drives the volume", "coil", "magnet"):
             self.assertIn(word, ps)
+
+    def test_sense_evidence_glue(self):
+        # Sense connected to the protection model only with /p:AaSpkSense=evidence (default off: 0.1.12.21's behaviour).
+        # The DPC copies the block and its time into the queue, the worker judges and feeds it under SpkLock.
+        nc = lambda t: re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        self.assertIn("<AaSpkSense Condition=\"'$(AaSpkSense)' == ''\">diagnostic</AaSpkSense>", proj)
+        self.assertRegex(proj, r"'\$\(AaSpeakerProtection\)' == 'true' And '\$\(AaSpkSense\)' == 'evidence'\">AA_SPK_SENSE_EVIDENCE=1;")
+        self.assertEqual(proj.count("AA_SPK_SENSE_EVIDENCE=1"), 1)
+        ev = re.compile(r"#ifdef AA_SPK_SENSE_EVIDENCE\n.*?#endif[^\n]*\n", re.S)
+        for src in SOURCES:
+            text = nc(ev.sub("", src.read_text()))
+            for word in ("AaFeed", "SsSenseFeed(", "SenseWork", "SsSenseBlock("):
+                self.assertNotIn(word, text, src.name)
+        sense, spk, stream = _src("speaker_sense.c"), nc(_src("speaker.c")), nc(_src("speaker_stream.c"))
+        dpc = sense[sense.index("VOID AaSenseDpc("):]
+        dpc = nc(dpc[:dpc.index("\n}\n")])
+        self.assertLess(dpc.index("AaFeedPut(&Ctx->SenseFeed,"), dpc.index("(VOID)SensePush(Ctx, buf);"))
+        self.assertIn("WdfWorkItemEnqueue(Ctx->SenseWork);", dpc)
+        work = spk[spk.index("VOID AaSenseWork("):]
+        work = work[:work.index("\n}\n")]
+        self.assertLess(work.index("WdfWaitLockAcquire(ctx->SpkLock"), work.index("SsSenseFeed(&ctx->Spk, b,"))
+        self.assertLess(work.index("SsSenseFeed("), work.index("AaFeedPop(&ctx->SenseFeed)"))
+        self.assertIn("AaFeedTx(&Ctx->SenseFeed,", stream)
+        dev = nc(_src("device.c"))
+        for fn in ("NTSTATUS AaEvtReleaseHardware(", "NTSTATUS AaEvtD0Exit("):
+            body = dev[dev.index(fn):]
+            self.assertIn("AaSenseWorkFlush(ctx);", body[:body.index("\n}\n")], fn)
 
     def test_sense_decoder_v2_pass_lines(self):
         # v2 (architect order after EXP2780): ACTIVE-chunk lines judged, all-chunk values printed beside them; THD from
