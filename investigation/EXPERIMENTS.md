@@ -111341,3 +111341,8 @@ EXP3268 HARDWARE ACTUAL 2026-12-24T16:37:40Z: PASS. With APPLE_AGX_DEFER_MAP_WAI
 - Health: GPU faults 0, resets 0, tdr4101 0, bugcheck lines 0, dwm.exe the same process throughout, no new crash dump, clean end.
 - END: 3113 staged, 3114 removed, binds at the next boot; until then APPL0002 has no driver. Guest reachable.
 - Verdict: confirmed. Next, by the order: 2 becomes the default in the next package, which needs its own KEEP kit with FULL runs.
+
+DISK NOTE 2026-12-24T16:58:58Z: with the owner's yes, 2420 raw files (21.17 GB) of closed experiments from EXP1955 to EXP3149 were deleted for good: driver logs, GPU captures, crash dumps, traces.
+- Kept: verdicts, receipts, reports, scripts, sources, package copies, macOS references, everything of the last 14 days. A re-analysis of these old raw runs is no longer possible.
+- 373 of the experiments are still named by old helper scripts in scratchpad-tools-backup; those scripts can no longer be replayed.
+- List with path, size and time of each file: .local/bench-state/gc-20261224/deleted.tsv, sha256 f9f4bc5a0bf1cf4439115eb2d94dfc82e19c604ce647e27b5d3b32177a15b5c9.
