@@ -111148,3 +111148,21 @@ BENCH ADDENDUM (EXP3265):
 EXP3265 NOTE 2026-12-24T11:44:27Z: rule fixed by the architect after p4b and before any result of p5 to p8. No run with the switch on has shown LowMemory so far.
 - The off run p4 hit LowMemory (393 MB available) and one memory refusal. It is not VALID, its timing does not count and p4b replaces it. Its LowMemory counts as LowMemory in an off run.
 - So LowMemory in a later on run gives HELPER_LOW, not LOSS. If the kit prints LOSS for that reason alone, its line is quoted and this rule is applied by hand.
+
+EXP3265 HARDWARE ACTUAL 2026-12-24T12:09:45Z: NOT_RESOLVED. With the switch on, frames 2+3 took 0.542 s less (1.842 to 1.300 s), but the error is 0.199 s; the rule asks for 3 errors (0.597 s) and it is 2.7. 30.0.3111.0 is staged again.
+- Chain 10:50:10Z to 12:09:10Z, rc=0. Kit KIT-STOCKKEEP-f6f316335-r3 (6fdc9816), package AGX-S112-f6f316335-signed (e2d29717), 30.0.3112.0 bound, m1n1 750619fa, Mu 170a91b4.
+- The kit prints: SK3112 NOT_RESOLVED f2+f3_s d=-0.542 se=0.199 off=2.306/1.785/1.387/1.891 on=1.119/1.380/1.325/1.375, exposed_off=4/4, failed=[] lowmem=[].
+- Suite arm64 126 PASS / 0 FAIL. Settle PASS at 11:07:59Z, 634 s of waiting. One automatic trim before the warm-up: 3827 MB before, 4260 MB after.
+- LEVEL SEARCH: p0 at 3950 MB (3945 at the start) dropped nothing, 1.229 s. p0L2 at 3850 MB (3847) dropped 383 slabs, 2.307 s. So the level is 3850 MB.
+- Counted runs, MB at the start / frames 2+3 / foreground stocks / unused / dropped:
+  off: p1 3841 / 2.306 s / 784.1 ms / 381 / 373; p4b 3839 / 1.785 s / 504.7 ms / 376 / 376; p6 3851 / 1.387 s / 282.4 ms / 322 / 318; p7b 3846 / 1.891 s / 540.0 ms / 297 / 292.
+  on: p2 3847 / 1.119 s / 2.4 ms / 5 / 0; p3 3834 / 1.380 s / 247.2 ms / 10 / 0; p5 3854 / 1.325 s / 234.0 ms / 4 / 0; p8 3826 / 1.375 s / 221.6 ms / 7 / 0.
+- fps_frames 62.575 off, 62.605 on (+0.05 %).
+- NOT COUNTED, both off, both INVALID(memory refusal or low-memory wait during the run), each repeated once: p4 2.043 s, dropped 359; p7 2.565 s, dropped 356. The helper saw LowMemory at 393 MB (p4) and 415 MB (p7). No on run saw LowMemory, so the rule of the NOTE of 11:44:27Z changes nothing here.
+- The spread is in the off runs (1.387 to 2.306 s); the on runs lie between 1.119 and 1.380 s.
+- Edge holds by read-out: 227 s before p2, 115 s before p7.
+- EXTRA READ, approved by the architect, in the hold before p7 (11:53:35Z to 11:53:37Z): agx_segstats for 1 s on the idle desktop. Local memory (the tool's segment 1, WDDM segment 2) 102 of 311 MiB, pool (tool segment 2) 178 of 4096 MiB, committed and resident alike. The value during GravityMark was not read.
+- Memory as Windows sees it, read after the chain end: TotalPhysicalMemory 7012511744 bytes (6688 MiB), installed 8192 MiB.
+- Health: resets 0, tdr4101 0, bugcheck lines 0, crash dumps unchanged at 2, no failed slab, clean end, 0 leftovers.
+- Verdict: inconclusive about the size of the gain; no second boot for it (architect). Not a GAIN.
+- DECISION of the architect: the switch goes on by default as a fix that does no harm, in 3113. Reason: the defect itself is shown (off runs dropped their stock 4 of 4, on runs 0 of 4, unused 344 to 7 on average), fps_frames +0.05 %, no failed slab, LowMemory only in off tries.
