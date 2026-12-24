@@ -667,7 +667,7 @@ static BOOLEAN BcmParamMac(_In_ WDFDRIVER Driver, _Out_writes_bytes_(6) UCHAR *M
  * never written to a receipt, a log or a debug print. */
 #define BCM_ACPI_OUT_LEN 1024u
 static NTSTATUS BcmAcpiEval(_In_ WDFDEVICE Device, _In_reads_(4) const CHAR *Name,
-                            _Out_writes_bytes_(Cap) UCHAR *Out, _In_ ULONG Cap, _Out_ SIZE_T *Got)
+                            _Inout_updates_bytes_(Cap) UCHAR *Out, _In_ ULONG Cap, _Out_ SIZE_T *Got)
 {
     ACPI_EVAL_INPUT_BUFFER in;
     WDF_MEMORY_DESCRIPTOR inDesc, outDesc;
