@@ -110797,3 +110797,46 @@ EXP3260 HARDWARE ACTUAL 2026-12-24T07:03:33Z: DATA_OK. The planet passes (P) are
 - Suite 126 / 0 on arm64 with the words off, and on arm64, x64 and x86 with them on. SRV steps ok, KEEPCHECK PASS: D3D11 ok, D3D9 6/0, ModelViewer alive at 45 s. Pictures of p0 and r0 are not black or uniform; the comparison is the architect's.
 - CLEAN_END PASS: GPU resets 0, event 4101 0, bugcheck lines 0, crashdumps 2 -> 2. BASE_RESTAGED 30.0.3104.0 (binds at the next boot), guard ACCEPT, guest leftovers 0.
 - NEXT: EXP3261 = KIT-FLAG2, the exact output gate for N on 7aa43c6c (architect, approved in advance). Then package 3111 with P and C on by default, and N if it passes.
+
+EXP3261 HARDWARE BEFORE 2026-12-24T07:08:13Z:
+KIT-FLAG2 (in-run kernel list): does the compiler output with 16-bit shared flags (lever N of package 3110) give the exact output on 7aa43c6c, and what does it gain against early break alone? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of 7aa43c6c, a new one every frame. No other kernel changes.
+- CONTENT: KIT-FLAG1 (EXP3258) with two list files changed. Entry 2 is N16 instead of F16. WRONG is made from N16. DEM, F8, EB, EBF8, PAD and the gate parameters are byte-equal to KIT-FLAG1.
+  WHY THIS HYPOTHESIS:
+  1. EXP3258 passed the exact gate for hand-made narrow kernels (F16, F8, EBF8) and for EB. N16 is what the compiler of c74e2a492 makes with APPLE_AGX_SHARED_NARROW=1, a new binary, so that result does not cover it.
+  2. EXP3258 measured EBF8 - EB = -0.0280 +- 0.0017 ms, and 16 bits gave nearly the same as 8 bits on DEM (F16 - DEM -0.0259 +- 0.0015, F8 - DEM -0.0288 +- 0.0017). So N16 - EB should be near -0.026 ms.
+  WINDOWS CONTRACT: groupshared words are private to the shader. Their layout may change if every load returns the same value.
+  AGX/ASAHI CONTRACT: threadgroup_load/store take i8, i16 and i32. Narrow loads zero-extend into 16-bit registers.
+  TRANSLATION: the compiler pass of c74e2a492 narrows shared flags to 16 bits; early break is on as in 3109 and 3110.
+  WHAT IS STILL UNKNOWN: whether the compiler's own output is exact on the hardware, and its gain on top of early break.
+  | # | entry | code |
+  |---|---|---|
+  | 0 | A | the driver's own code |
+  | 1, 4 | DEM, DEMb (same file) | comparison base of EXP3258 |
+  | 2 | N16 | compiler output of c74e2a492 with N on (architect) |
+  | 3 | F8 | DEM, flags 8 bits |
+  | 5 | EB | DEM + early break, the file that passed in EXP3258 |
+  | 6 | EBF8 | EB, flags 8 bits |
+  | 7 | PAD | control, slower |
+  | gate only, 4 | WRONG | made from N16, must FAIL |
+  Gate (set 1, profile trav, class exact, frame 603:5, launch position 2):
+  - N PASSES if entry 2 reads PASS_EXACT or PASS_SORTED and entry 4 reads FAIL. Entries 1, 3, 5, 6 and 7 are expected to pass as in EXP3258.
+  - If entry 2 fails, N is not exact and must not go into a KEEP. The script then runs DEM in its place, so its timing is void.
+  - Entry 4 always leaves `g1:not_all_passed` with np=[g1/7aa43c6c:4]. That text is expected and must be the only one.
+  Reading (differences in ms per frame, 5-105 s first, 110-140 s as a check):
+  1. Valid only if DEMb - DEM is within 3 errors and PAD is slower than DEM by more than 0.02.
+  2. N16 - EB: a gain counts if it is above 3 errors and above |DEMb - DEM|. This is the value of N on top of early break.
+  3. EBF8 - EB repeats EXP3258 (-0.0280 ms) and says whether 8 bits would give more than 16.
+  Files SUMS sha256 7396ac76797105a35aa4436a1e6e6defb02de732ebaa90af51166f830f2211b3.
+- ENFORCED BY THE KIT: entry 4 of the gate list must read FAIL. PASS, INCONCLUSIVE or no verdict stops the kit before the timing.
+- LIMIT: the gate compares one frame (603:5) of one kernel. fc968f7a and 4b58caf5, the two other kernels N changes, are not covered here.
+- Order: suite 119/0, settle (2 min after boot and 4 quiet min, cap 13), one gate process, one timing process of 175 s with ETW 0x3, rollback. No Defender step.
+- One kernel's job time is not a frame rate; the whole frame is judged by KIT-TRI2 and a KEEP boot.
+- Failure: list refused, gate not as listed, AB_RESULT VOID, a GPU reset. A defect of the kit holds the boot up to 15 min; KIT_END ends it early. Recovery: rollback to the standing package 30.0.3104.0; hang rules as usual.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe.
+
+BENCH ADDENDUM (EXP3261):
+- Kit KIT-FLAG2-e102efb22 SHA256SUMS 27f66f984a329cf9fb94790dc98d14ccc524ce2266c9304a60fca38c60bda610 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3261 3260 EXP3260-tri2 (chain3261, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3260-tri2 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3261.sh sha256 6235c594e249de5e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c20f28fa7.
