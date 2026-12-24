@@ -283,9 +283,33 @@ class DriverMessagePolicy(unittest.TestCase):
         self.assertEqual(code.count("WdfInterruptCreate("), 1)
         self.assertRegex(code, r"CmResourceTypeInterrupt(?:.*\n){0,30}.*WdfInterruptCreate\(")
         ev = (DRV / "windows/src/events.c").read_text()
-        for needle in ("SMC_KEY_MSLD", "SMC_KEY_BHLD", "GUID_DEVICE_LID", "GUID_DEVICE_SYS_BUTTON",
+        for needle in ("SMC_KEY_MSLD", "SMC_KEY_BHLD", "GUID_DEVICE_SYS_BUTTON",
                        "smc_event_actions", "IOCTL_GET_SYS_BUTTON_CAPS"):
             self.assertIn(needle, ev)
+
+    def test_system_button_contract_of_pdc(self):
+        """PWR12 (pdc.sys 26100.10248 read with public symbols): the only consumer opens
+        GUID_DEVICE_SYS_BUTTON, drops its file object and sends CAPS/EVENT IRPs with FileObject
+        NULL. So: one interface, nothing may depend on the file object, no file-object class that
+        makes KMDF require one, one wait queue that is not power managed, events only to kernel
+        callers, and an invalid ButtonsEnabled value means off."""
+        ev = (DRV / "windows/src/events.c").read_text()
+        code = re.sub(r"/\*.*?\*/", "", ev, flags=re.S)
+        self.assertNotIn("GUID_DEVICE_LID", code)
+        self.assertEqual(code.count("WdfDeviceCreateDeviceInterface("), 1)
+        self.assertIn("&GUID_DEVICE_SYS_BUTTON, NULL)", code)
+        for banned in ("WdfRequestGetFileObject", "WdfFileObjectGetFileName",
+                       "WdfDeviceInitSetFileObjectConfig", "WDF_FILEOBJECT_CONFIG"):
+            self.assertNotIn(banned, code)
+        self.assertEqual(code.count("WdfIoQueueCreate("), 1)
+        self.assertIn("q.PowerManaged = WdfFalse;", code)
+        ioctl = code[code.index("void AppleSmcButtonIoctl"):]
+        self.assertLess(ioctl.index("WdfRequestGetRequestorMode(Request) != KernelMode"),
+                        ioctl.index("TakeWordLocked(Ctx)"))
+        self.assertIn("smc_buttons_mask_valid(v)", code)
+        dev = (DRV / "windows/include/applesmc_device.h").read_text()
+        self.assertIn("ULONG ButtonsEnabled;", dev)
+        self.assertIn("#define APPLESMC_LID_TICKS 5", dev)
 
 
     def test_interrupt_contract_review_0105(self):
@@ -641,7 +665,7 @@ class ThermalSensorPwr11(unittest.TestCase):
 
     def test_inf_version(self):
         inf = (DRV / "windows/AppleSmc.inf").read_text()
-        self.assertIn("DriverVer=11/27/2026,0.1.0.23", inf)
+        self.assertIn("DriverVer=12/24/2026,0.1.0.24", inf)
 
     def test_dsd_names_match_generator(self):
         """Every _DSD property the sensor reads is emitted by the generator, and vice versa."""

@@ -24,6 +24,7 @@
 #define APPLESMC_QUIESCE_ACK_US SMC_QUIESCE_ACK_US /* per ack; Asahi apple_rtkit_quiesce 1 s */
 #define APPLESMC_TICK_MS 100   /* mailbox service (syslog/ioreport acks) */
 #define APPLESMC_POLL_TICKS 50 /* battery refresh every 5 s */
+#define APPLESMC_LID_TICKS 5   /* lid read every 0.5 s; a change needs two equal reads (<= 1 s) */
 #define APPLESMC_TELEMETRY_EVERY_POLLS 6u
 #define APPLESMC_TELEMETRY_TAG 'mTSA' /* telemetry snapshot buffers (v11: 1.3 KB) */
 #define APPLESMC_KEY_HOLDOFF_US 30000000u     /* PWR10 diagnostic path: retry after 30 s (EXP2967) */
@@ -94,14 +95,14 @@ typedef struct _APPLESMC_DEVICE {
     WDFWORKITEM EventWork;
     ULONG EventsSeen, EventsUnknown;
 
-    /* Lid / power key (B1 poll of MSLD/bHLD, read-only). Device key ButtonsEnabled=1,
-     * read at AddDevice; default 0 = no interface, no extra SMC message. */
-    BOOLEAN ButtonsEnabled;
+    /* Lid / power key (B1 poll of MSLD/bHLD, read-only). Device key ButtonsEnabled = SMC_BTN_*
+     * mask, read at AddDevice; default 0 = no interface, no extra SMC message. */
+    ULONG ButtonsEnabled;
     BOOLEAN ButtonsProbed;
     struct smc_buttons Buttons; /* guarded by Lock */
     ULONG ButtonReadErrors;
     ULONG LidReported, PwrReported;
-    WDFQUEUE LidWaitQueue, PwrWaitQueue;
+    WDFQUEUE ButtonWaitQueue; /* pdc.sys keeps one IOCTL_GET_SYS_BUTTON_EVENT here */
 
     /* PWR10: read-only key path for the sensor tool (IOCTL_APPLESMC_KEY). Guarded by Lock;
      * re-initialised at every PrepareHardware. A timeout holds it off for
@@ -141,10 +142,8 @@ _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsPollLocked(_Inout_ PAPPLESMC_
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcCompleteButtonWaits(_Inout_ PAPPLESMC_DEVICE Ctx);
 _IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonIoctl(_Inout_ PAPPLESMC_DEVICE Ctx, _In_ WDFREQUEST Request,
                                                        _In_ ULONG IoControlCode);
-_IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcButtonsCreate(_Inout_ PWDFDEVICE_INIT DeviceInit,
-                                                              _Out_ PBOOLEAN Enabled);
+_IRQL_requires_(PASSIVE_LEVEL) ULONG AppleSmcButtonsReadMask(_In_ PWDFDEVICE_INIT DeviceInit);
 _IRQL_requires_(PASSIVE_LEVEL) NTSTATUS AppleSmcButtonsCreateObjects(_Inout_ PAPPLESMC_DEVICE Ctx);
-_IRQL_requires_(PASSIVE_LEVEL) void AppleSmcButtonsSetInterfaces(_Inout_ PAPPLESMC_DEVICE Ctx);
 
 /* keys.c (PWR10) */
 /* Caller context (WDM preprocess): elevated administrator and SmcKeyAccess=1, else an error. */

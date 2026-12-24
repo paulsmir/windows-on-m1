@@ -1309,6 +1309,64 @@ static void test_buttons(void)
     smc_event_decode(0x71130001u, &ev);
     smc_buttons_event(&b, &ev, 0);
     CHECK(smc_buttons_take(&b, 0) == 0 && smc_buttons_take(&b, 1) == 0);
+    /* 0.1.0.24, lid by poll: one odd read must not put the machine to sleep. A new state counts
+     * only when two reads in a row agree; a failed read between them keeps the candidate. */
+    smc_buttons_init(&b, 1, 1);
+    smc_buttons_poll(&b, 1, 0, 0, 0, 0);
+    (void)smc_buttons_take(&b, 1);
+    smc_buttons_poll(&b, 1, 1, 0, 0, 0); /* glitch */
+    smc_buttons_poll(&b, 1, 0, 0, 0, 0);
+    CHECK(smc_buttons_take(&b, 1) == 0 && b.lid_changes == 0 && b.lid.closed == 0);
+    smc_buttons_poll(&b, 1, 1, 0, 0, 0);
+    CHECK(smc_buttons_take(&b, 1) == 0);
+    smc_buttons_poll(&b, 0, 0, 0, 0, 0);
+    smc_buttons_poll(&b, 1, 7, 0, 0, 0); /* any non-zero value is closed (Asahi) */
+    CHECK(smc_buttons_take(&b, 1) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_CHANGED | SMC_SYS_BUTTON_LID_CLOSED));
+    CHECK(b.lid_changes == 1);
+    /* the first reading is taken as it is: INITIAL, closed included */
+    smc_buttons_init(&b, 1, 0);
+    smc_buttons_poll(&b, 1, 1, 0, 0, 0);
+    CHECK(smc_buttons_take(&b, 1) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_INITIAL | SMC_SYS_BUTTON_LID_CLOSED));
+
+    /* 0.1.0.24, one Windows device for both buttons (pdc.sys knows only GUID_DEVICE_SYS_BUTTON):
+     * the ButtonsEnabled mask selects what is read and what Windows is told. */
+    CHECK(smc_buttons_mask_valid(0) && smc_buttons_mask_valid(SMC_BTN_LID) &&
+          smc_buttons_mask_valid(SMC_BTN_LID | SMC_BTN_PWR) && smc_buttons_mask_valid(SMC_BTN_OBSERVE));
+    CHECK(!smc_buttons_mask_valid(8) && !smc_buttons_mask_valid(0x100));
+    CHECK(!smc_buttons_mask_valid(SMC_BTN_OBSERVE | SMC_BTN_LID)); /* observe reports nothing */
+    CHECK(smc_buttons_reads_lid(SMC_BTN_LID) && !smc_buttons_reads_pwr(SMC_BTN_LID));
+    CHECK(smc_buttons_reads_lid(SMC_BTN_OBSERVE) && smc_buttons_reads_pwr(SMC_BTN_OBSERVE));
+    smc_buttons_init(&b, 1, 1);
+    CHECK(smc_buttons_device_caps(&b, SMC_BTN_LID) == SMC_SYS_BUTTON_LID);
+    CHECK(smc_buttons_device_caps(&b, SMC_BTN_LID | SMC_BTN_PWR) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_POWER | SMC_SYS_BUTTON_WAKE));
+    CHECK(smc_buttons_device_caps(&b, SMC_BTN_OBSERVE) == 0);
+    smc_buttons_poll(&b, 1, 0, 1, 0, 0);
+    smc_buttons_poll(&b, 1, 0, 1, 1, 0); /* a press while only the lid is reported */
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_OBSERVE) == 0);
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_LID) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_INITIAL | SMC_SYS_BUTTON_LID_OPEN));
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_LID) == 0);
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_LID | SMC_BTN_PWR) == SMC_SYS_BUTTON_POWER);
+    /* close and open between two takes: Windows already has "open"; a repeated state would make
+     * pdc.sys mark the lid unreliable, so nothing is reported */
+    smc_buttons_poll(&b, 1, 1, 1, 0, 0);
+    smc_buttons_poll(&b, 1, 1, 1, 0, 0);
+    smc_buttons_poll(&b, 1, 0, 1, 0, 0);
+    smc_buttons_poll(&b, 1, 0, 1, 0, 0);
+    CHECK(b.lid_changes == 2);
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_LID) == 0);
+    /* close, taken, open: both reported */
+    smc_buttons_poll(&b, 1, 1, 1, 0, 0);
+    smc_buttons_poll(&b, 1, 1, 1, 0, 0);
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_LID) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_CHANGED | SMC_SYS_BUTTON_LID_CLOSED));
+    smc_buttons_poll(&b, 1, 0, 1, 0, 0);
+    smc_buttons_poll(&b, 1, 0, 1, 0, 0);
+    CHECK(smc_buttons_device_take(&b, SMC_BTN_LID) ==
+          (SMC_SYS_BUTTON_LID | SMC_SYS_BUTTON_LID_CHANGED | SMC_SYS_BUTTON_LID_OPEN));
     /* MSLD/bHLD are the keys Asahi macsmc-input reads */
     CHECK(SMC_KEY_MSLD == smc_key_from_str("MSLD") && SMC_KEY_BHLD == smc_key_from_str("bHLD"));
 }

@@ -39,7 +39,7 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDFDEVICE device;
     PAPPLESMC_DEVICE ctx;
     NTSTATUS status;
-    BOOLEAN buttons = FALSE;
+    ULONG buttons;
     UNREFERENCED_PARAMETER(Driver);
 
     /* PWR11: the same binary serves the thermal-zone sensors (ACPI\APPL0009). The role comes from
@@ -78,9 +78,7 @@ NTSTATUS AppleSmcEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(status))
         return status;
 
-    status = AppleSmcButtonsCreate(DeviceInit, &buttons);
-    if (!NT_SUCCESS(status))
-        return status;
+    buttons = AppleSmcButtonsReadMask(DeviceInit);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, APPLESMC_DEVICE);
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
     if (!NT_SUCCESS(status))
@@ -541,7 +539,7 @@ NTSTATUS AppleSmcEvtD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousSta
     if (ctx->LastStartStatus == STATUS_SUCCESS) {
         ctx->Probed = TRUE;
         (void)AppleSmcBatteryRefreshLocked(ctx);
-        AppleSmcButtonsProbeLocked(ctx); /* ButtonsEnabled=1 only: MSLD + bHLD reads */
+        AppleSmcButtonsProbeLocked(ctx); /* ButtonsEnabled mask: MSLD / bHLD reads */
     }
     /* PWR-B0: the start receipt carries the first battery view (capacity, charge state). */
     /* EXP2788: every start gets its result receipt (any mode, also an inert one). */
@@ -610,7 +608,6 @@ NTSTATUS AppleSmcEvtSelfManagedIoInit(WDFDEVICE Device)
     NTSTATUS status = AppleSmcBatteryRegister(ctx);
     if (!NT_SUCCESS(status))
         return status;
-    AppleSmcButtonsSetInterfaces(ctx);
     WdfWaitLockAcquire(ctx->Lock, NULL);
     ctx->PollStop = FALSE;
     WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(APPLESMC_TICK_MS));
@@ -669,7 +666,7 @@ VOID AppleSmcEvtPollTimer(WDFTIMER Timer)
         smc_client_service(&ctx->Client, 32); /* syslog / ioreport acks */
         notify = AppleSmcDrainEventsLocked(ctx);   /* none unless NTAP=1 (W1) */
         if (ctx->Client.rtk.phase == RTK_READY)
-            AppleSmcButtonsPollLocked(ctx);        /* ButtonsEnabled=1 only */
+            AppleSmcButtonsPollLocked(ctx);        /* ButtonsEnabled mask */
     }
     if (++ctx->Ticks >= APPLESMC_POLL_TICKS) {
         ctx->Ticks = 0;

@@ -8,6 +8,8 @@ void smc_buttons_init(struct smc_buttons *b, int lid_present, int pwr_present)
     b->lid.known = 0;
     b->lid.closed = 0;
     b->lid_word = 0;
+    b->lid_cand = 0;
+    b->lid_told = SMC_LID_TOLD_NONE;
     b->pwr_down = 0;
     b->pwr_known = 0;
     b->pwr_word = 0;
@@ -35,10 +37,24 @@ static void lid_state(struct smc_buttons *b, smc_u8 closed)
     }
     w = smc_lid_event(&b->lid, closed);
     if (w) {
-        /* an unconsumed INITIAL is superseded by the newer state */
-        b->lid_word = w;
+        /* an unconsumed word is superseded by the newer state; a state Windows already has is
+         * not repeated (pdc.sys counts repeats against the lid's reliability) */
+        b->lid_word = b->lid_told == (closed ? SMC_LID_TOLD_CLOSED : SMC_LID_TOLD_OPEN) ? 0u : w;
         b->lid_changes++;
     }
+    b->lid_cand = b->lid.closed;
+}
+
+/* Poll path: a state that differs from the known one counts only when two reads in a row say so
+ * (one odd read must not send the machine to sleep). The first reading is taken as it is. */
+static void lid_poll(struct smc_buttons *b, smc_u8 closed)
+{
+    closed = closed != 0;
+    if (b->lid.known && closed != b->lid.closed && b->lid_cand != closed) {
+        b->lid_cand = closed;
+        return;
+    }
+    lid_state(b, closed);
 }
 
 static void pwr_state(struct smc_buttons *b, smc_u8 down, int sleeping)
@@ -61,7 +77,7 @@ void smc_buttons_poll(struct smc_buttons *b, int have_msld, smc_u8 msld, int hav
 {
     b->polls++;
     if (have_msld)
-        lid_state(b, msld);
+        lid_poll(b, msld);
     if (have_bhld)
         pwr_state(b, (smc_u8)(bhld & 1u), sleeping);
 }
@@ -81,9 +97,43 @@ smc_u32 smc_buttons_take(struct smc_buttons *b, int lid)
     if (lid) {
         w = b->lid_word;
         b->lid_word = 0;
+        if (w)
+            b->lid_told = (w & SMC_SYS_BUTTON_LID_CLOSED) ? SMC_LID_TOLD_CLOSED : SMC_LID_TOLD_OPEN;
     } else {
         w = b->pwr_word;
         b->pwr_word = 0;
     }
     return w;
+}
+
+int smc_buttons_mask_valid(smc_u32 mask)
+{
+    return mask <= (SMC_BTN_LID | SMC_BTN_PWR) || mask == SMC_BTN_OBSERVE;
+}
+
+int smc_buttons_reads_lid(smc_u32 mask)
+{
+    return (mask & (SMC_BTN_LID | SMC_BTN_OBSERVE)) != 0;
+}
+
+int smc_buttons_reads_pwr(smc_u32 mask)
+{
+    return (mask & (SMC_BTN_PWR | SMC_BTN_OBSERVE)) != 0;
+}
+
+smc_u32 smc_buttons_device_caps(const struct smc_buttons *b, smc_u32 mask)
+{
+    return ((mask & SMC_BTN_LID) ? smc_buttons_caps(b, 1) : 0u) |
+           ((mask & SMC_BTN_PWR) ? smc_buttons_caps(b, 0) : 0u);
+}
+
+smc_u32 smc_buttons_device_take(struct smc_buttons *b, smc_u32 mask)
+{
+    return ((mask & SMC_BTN_LID) ? smc_buttons_take(b, 1) : 0u) |
+           ((mask & SMC_BTN_PWR) ? smc_buttons_take(b, 0) : 0u);
+}
+
+int smc_buttons_device_pending(const struct smc_buttons *b, smc_u32 mask)
+{
+    return ((mask & SMC_BTN_LID) && b->lid_word) || ((mask & SMC_BTN_PWR) && b->pwr_word);
 }

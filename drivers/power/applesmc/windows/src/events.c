@@ -1,20 +1,22 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * PWR-E1 (docs/drivers/power/PWR4_EVENTS_LID_BUTTON_AC.md): SMC notifications, lid and power
- * key. Everything here is read-only towards the SMC:
+ * SMC notifications, lid and power key (docs/drivers/power/PWR12_LID_AND_SLEEP.md). Everything
+ * here is read-only towards the SMC:
  *  - events reach the client's event ring only if NTAP=1 was ever set (W1, a user decision;
  *    this driver never writes it); each id goes through the host-tested smc_event_actions;
- *  - lid / power key state comes from READ_KEY MSLD (1 byte) and bHLD (4 bytes) on the 100 ms
- *    tick when the device key ButtonsEnabled=1 (B1), and is reported through the poclass
- *    system-button interface: GUID_DEVICE_LID / GUID_DEVICE_SYS_BUTTON with
- *    IOCTL_GET_SYS_BUTTON_CAPS / IOCTL_GET_SYS_BUTTON_EVENT (one device, two interfaces told
- *    apart by their reference strings).
+ *  - lid state comes from READ_KEY MSLD (1 byte, every 0.5 s), power key state from bHLD
+ *    (4 bytes, every 100 ms), each only when the device key ButtonsEnabled (SMC_BTN_*) asks.
+ *
+ * Windows side: one GUID_DEVICE_SYS_BUTTON interface. Its consumer is pdc.sys (26100, read with
+ * the public symbols): it opens the interface, references the device object, DROPS the file
+ * object, then sends IOCTL_GET_SYS_BUTTON_CAPS once (caps & 7: power 1, sleep 2, lid 4; 0 = the
+ * device is forgotten) and keeps one IOCTL_GET_SYS_BUTTON_EVENT outstanding. Those IRPs carry no
+ * file object, so nothing here may look at one, and the device has no file-object class (KMDF
+ * would then require one). No inbox component listens to the separate lid interface GUID, so it
+ * is not published (0.1.0.23 and older did both and could never have worked).
  */
 #include "applesmc_device.h"
 #include "smc_events.h"
-
-#define APPLESMC_REF_LID L"LID"
-#define APPLESMC_REF_PWR L"PWRBTN"
 
 _Use_decl_annotations_
 BOOLEAN AppleSmcDrainEventsLocked(PAPPLESMC_DEVICE Ctx)
@@ -63,8 +65,8 @@ void AppleSmcButtonsProbeLocked(PAPPLESMC_DEVICE Ctx)
     int lid, pwr;
     if (!Ctx->ButtonsEnabled || Ctx->ButtonsProbed)
         return;
-    lid = ReadMsld(Ctx, &closed);
-    pwr = ReadBhld(Ctx, &held);
+    lid = smc_buttons_reads_lid(Ctx->ButtonsEnabled) && ReadMsld(Ctx, &closed);
+    pwr = smc_buttons_reads_pwr(Ctx->ButtonsEnabled) && ReadBhld(Ctx, &held);
     smc_buttons_init(&Ctx->Buttons, lid, pwr);
     smc_buttons_poll(&Ctx->Buttons, lid, closed, pwr, held, 0);
     Ctx->ButtonsProbed = TRUE;
@@ -78,7 +80,8 @@ void AppleSmcButtonsPollLocked(PAPPLESMC_DEVICE Ctx)
     int lid = 0, pwr = 0;
     if (!Ctx->ButtonsEnabled || !Ctx->ButtonsProbed)
         return;
-    if (Ctx->Buttons.lid_present && !(lid = ReadMsld(Ctx, &closed)))
+    if (Ctx->Buttons.lid_present && Ctx->Ticks % APPLESMC_LID_TICKS == 0 &&
+        !(lid = ReadMsld(Ctx, &closed)))
         Ctx->ButtonReadErrors++;
     if (Ctx->Buttons.pwr_present && !(pwr = ReadBhld(Ctx, &held)))
         Ctx->ButtonReadErrors++;
@@ -86,25 +89,32 @@ void AppleSmcButtonsPollLocked(PAPPLESMC_DEVICE Ctx)
     smc_buttons_poll(&Ctx->Buttons, lid, closed, pwr, held, 0);
 }
 
-/* Completes at most one waiting IOCTL_GET_SYS_BUTTON_EVENT per button with its pending word. */
-static void CompleteOne(PAPPLESMC_DEVICE Ctx, WDFQUEUE Queue, int lid)
+/* Under Lock: the merged pending word, counted. */
+static ULONG TakeWordLocked(PAPPLESMC_DEVICE Ctx)
+{
+    ULONG word = smc_buttons_device_take(&Ctx->Buttons, Ctx->ButtonsEnabled);
+    if (word & SMC_SYS_BUTTON_LID)
+        Ctx->LidReported++;
+    if (word & (SMC_SYS_BUTTON_POWER | SMC_SYS_BUTTON_WAKE))
+        Ctx->PwrReported++;
+    return word;
+}
+
+/* Completes the waiting IOCTL_GET_SYS_BUTTON_EVENT when a word is pending. */
+_Use_decl_annotations_
+void AppleSmcCompleteButtonWaits(PAPPLESMC_DEVICE Ctx)
 {
     WDFREQUEST request = NULL;
     ULONG word = 0;
     ULONG *out;
     size_t len = 0;
     NTSTATUS status;
-    if (!Queue)
+    if (!Ctx->ButtonWaitQueue)
         return;
     WdfWaitLockAcquire(Ctx->Lock, NULL);
-    if ((lid ? Ctx->Buttons.lid_word : Ctx->Buttons.pwr_word) != 0 &&
-        NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Queue, &request))) {
-        word = smc_buttons_take(&Ctx->Buttons, lid);
-        if (lid)
-            Ctx->LidReported++;
-        else
-            Ctx->PwrReported++;
-    }
+    if (smc_buttons_device_pending(&Ctx->Buttons, Ctx->ButtonsEnabled) &&
+        NT_SUCCESS(WdfIoQueueRetrieveNextRequest(Ctx->ButtonWaitQueue, &request)))
+        word = TakeWordLocked(Ctx);
     WdfWaitLockRelease(Ctx->Lock);
     if (!request)
         return;
@@ -118,40 +128,14 @@ static void CompleteOne(PAPPLESMC_DEVICE Ctx, WDFQUEUE Queue, int lid)
 }
 
 _Use_decl_annotations_
-void AppleSmcCompleteButtonWaits(PAPPLESMC_DEVICE Ctx)
-{
-    if (!Ctx->ButtonsEnabled)
-        return;
-    CompleteOne(Ctx, Ctx->LidWaitQueue, 1);
-    CompleteOne(Ctx, Ctx->PwrWaitQueue, 0);
-}
-
-/* Which interface the handle was opened on: "\LID", "\PWRBTN"; -1 = neither. */
-static int ButtonOfRequest(WDFREQUEST Request)
-{
-    DECLARE_CONST_UNICODE_STRING(lid, L"\\" APPLESMC_REF_LID);
-    DECLARE_CONST_UNICODE_STRING(pwr, L"\\" APPLESMC_REF_PWR);
-    WDFFILEOBJECT file = WdfRequestGetFileObject(Request);
-    PUNICODE_STRING name = file ? WdfFileObjectGetFileName(file) : NULL;
-    if (!name)
-        return -1;
-    if (RtlEqualUnicodeString(name, &lid, TRUE))
-        return 1;
-    if (RtlEqualUnicodeString(name, &pwr, TRUE))
-        return 0;
-    return -1;
-}
-
-_Use_decl_annotations_
 void AppleSmcButtonIoctl(PAPPLESMC_DEVICE Ctx, WDFREQUEST Request, ULONG IoControlCode)
 {
-    int lid = ButtonOfRequest(Request);
     ULONG *out;
     size_t len = 0;
     ULONG word;
     NTSTATUS status;
 
-    if (!Ctx->ButtonsEnabled || lid < 0) {
+    if (!Ctx->ButtonWaitQueue) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;
     }
@@ -161,93 +145,65 @@ void AppleSmcButtonIoctl(PAPPLESMC_DEVICE Ctx, WDFREQUEST Request, ULONG IoContr
         return;
     }
     if (IoControlCode == IOCTL_GET_SYS_BUTTON_CAPS) {
+        /* Before the first good probe (no SMC session, no key) this is 0: pdc.sys then drops the
+         * device until the next start, and Windows behaves as without a lid. */
         WdfWaitLockAcquire(Ctx->Lock, NULL);
-        word = smc_buttons_caps(&Ctx->Buttons, lid);
+        word = Ctx->ButtonsProbed ? smc_buttons_device_caps(&Ctx->Buttons, Ctx->ButtonsEnabled) : 0;
         WdfWaitLockRelease(Ctx->Lock);
         *out = word;
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(ULONG));
         return;
     }
+    /* A word is delivered once: a user program must not be able to take the lid event away. */
+    if (WdfRequestGetRequestorMode(Request) != KernelMode) {
+        WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
+        return;
+    }
     /* IOCTL_GET_SYS_BUTTON_EVENT: answer a pending word now, else wait in the manual queue. */
     WdfWaitLockAcquire(Ctx->Lock, NULL);
-    word = smc_buttons_take(&Ctx->Buttons, lid);
-    if (word && lid)
-        Ctx->LidReported++;
-    else if (word)
-        Ctx->PwrReported++;
+    word = TakeWordLocked(Ctx);
     WdfWaitLockRelease(Ctx->Lock);
     if (word) {
         *out = word;
         WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(ULONG));
         return;
     }
-    status = WdfRequestForwardToIoQueue(Request, lid ? Ctx->LidWaitQueue : Ctx->PwrWaitQueue);
+    status = WdfRequestForwardToIoQueue(Request, Ctx->ButtonWaitQueue);
     if (!NT_SUCCESS(status))
         WdfRequestComplete(Request, status);
     /* a word produced between take and forward is delivered by the next tick's completion */
 }
 
-/* AddDevice, before WdfDeviceCreate: read ButtonsEnabled; only then give the device file
- * objects (to tell the two interfaces apart). Default: nothing changes. */
+/* AddDevice, before WdfDeviceCreate: the ButtonsEnabled mask. Absent or not a valid mask = 0. */
 _Use_decl_annotations_
-NTSTATUS AppleSmcButtonsCreate(PWDFDEVICE_INIT DeviceInit, PBOOLEAN Enabled)
+ULONG AppleSmcButtonsReadMask(PWDFDEVICE_INIT DeviceInit)
 {
     WDFKEY key;
     ULONG v = 0;
     DECLARE_CONST_UNICODE_STRING(name, L"ButtonsEnabled");
-    *Enabled = FALSE;
-    if (NT_SUCCESS(WdfFdoInitOpenRegistryKey(DeviceInit, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
-                                             WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        if (NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
-            *Enabled = v == 1;
-        WdfRegistryClose(key);
-    }
-    if (*Enabled) {
-        WDF_FILEOBJECT_CONFIG files;
-        WDF_FILEOBJECT_CONFIG_INIT(&files, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK,
-                                   WDF_NO_EVENT_CALLBACK);
-        WdfDeviceInitSetFileObjectConfig(DeviceInit, &files, WDF_NO_OBJECT_ATTRIBUTES);
-    }
-    return STATUS_SUCCESS;
+    if (!NT_SUCCESS(WdfFdoInitOpenRegistryKey(DeviceInit, PLUGPLAY_REGKEY_DEVICE, KEY_READ,
+                                              WDF_NO_OBJECT_ATTRIBUTES, &key)))
+        return 0;
+    if (!NT_SUCCESS(WdfRegistryQueryULong(key, &name, &v)))
+        v = 0;
+    WdfRegistryClose(key);
+    return smc_buttons_mask_valid(v) ? v : 0;
 }
 
-/* AddDevice, after WdfDeviceCreate: wait queues and the two interfaces. */
+/* AddDevice, after WdfDeviceCreate: the wait queue and the one interface; none for 0 / observe. */
 _Use_decl_annotations_
 NTSTATUS AppleSmcButtonsCreateObjects(PAPPLESMC_DEVICE Ctx)
 {
     WDF_IO_QUEUE_CONFIG q;
     NTSTATUS status;
-    DECLARE_CONST_UNICODE_STRING(lid, APPLESMC_REF_LID);
-    DECLARE_CONST_UNICODE_STRING(pwr, APPLESMC_REF_PWR);
-    if (!Ctx->ButtonsEnabled)
+    if (!(Ctx->ButtonsEnabled & (SMC_BTN_LID | SMC_BTN_PWR)))
         return STATUS_SUCCESS;
     WDF_IO_QUEUE_CONFIG_INIT(&q, WdfIoQueueDispatchManual);
     q.PowerManaged = WdfFalse;
-    status = WdfIoQueueCreate(Ctx->Device, &q, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->LidWaitQueue);
-    if (NT_SUCCESS(status))
-        status = WdfIoQueueCreate(Ctx->Device, &q, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->PwrWaitQueue);
-    if (NT_SUCCESS(status))
-        status = WdfDeviceCreateDeviceInterface(Ctx->Device, &GUID_DEVICE_LID, &lid);
-    if (NT_SUCCESS(status))
-        status = WdfDeviceCreateDeviceInterface(Ctx->Device, &GUID_DEVICE_SYS_BUTTON, &pwr);
-    return status;
-}
-
-/* After the first D0 probe: hide an interface whose key does not exist (desktops: no lid). */
-_Use_decl_annotations_
-void AppleSmcButtonsSetInterfaces(PAPPLESMC_DEVICE Ctx)
-{
-    DECLARE_CONST_UNICODE_STRING(lid, APPLESMC_REF_LID);
-    DECLARE_CONST_UNICODE_STRING(pwr, APPLESMC_REF_PWR);
-    BOOLEAN haveLid, havePwr;
-    if (!Ctx->ButtonsEnabled)
-        return;
-    WdfWaitLockAcquire(Ctx->Lock, NULL);
-    haveLid = Ctx->ButtonsProbed && Ctx->Buttons.lid_present;
-    havePwr = Ctx->ButtonsProbed && Ctx->Buttons.pwr_present;
-    WdfWaitLockRelease(Ctx->Lock);
-    WdfDeviceSetDeviceInterfaceState(Ctx->Device, &GUID_DEVICE_LID, &lid, haveLid);
-    WdfDeviceSetDeviceInterfaceState(Ctx->Device, &GUID_DEVICE_SYS_BUTTON, &pwr, havePwr);
+    status = WdfIoQueueCreate(Ctx->Device, &q, WDF_NO_OBJECT_ATTRIBUTES, &Ctx->ButtonWaitQueue);
+    if (!NT_SUCCESS(status))
+        return status;
+    return WdfDeviceCreateDeviceInterface(Ctx->Device, &GUID_DEVICE_SYS_BUTTON, NULL);
 }
 
 /* Passive follow-up of the mailbox interrupt: service the client (acks, replies already
