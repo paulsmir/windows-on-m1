@@ -111007,3 +111007,10 @@ EXP3263 HARDWARE ACTUAL 2026-12-24T09:09:40Z: PASS, KEEP. 30.0.3111.0 is the sta
 - Frames 0 to 3 of the FULL runs: gaps 0.002 / 0.901 / 0.541 s in f1 and 0.015 / 0.636 / 0.294 s in f2.
 - Health: resets 0, tdr4101 0, bugcheck lines 0, slab failures 0, ReserveFailures 0, clean end. Portal 2 and Counter-Strike not checked.
 - Verdict: confirmed. 30.0.3111.0 with m1n1 750619fa is standing, 30.0.3104.0 is the fallback (STANDING.json 91d4d4b0, BASE-3111-bench). The package stays installed.
+
+EXP3263 NOTE 2026-12-24T09:11:43Z: long frames in full-length runs, read offline, not registered.
+- 67 full-length runs of EXP3230 to EXP3263 were read (over 8000 frames each; frames over 100 ms, later than 10 s after the first frame). Three runs have one such frame each: EXP3250 f1 246.8 ms at 97.0 s, EXP3260 p1 555.1 ms at 108.8 s, EXP3263 f1 245.6 ms at 69.9 s.
+- The EXP3263 ACTUAL above did not name the frame of f1. It is part of the score 10048.
+- EXP3250 ran 30.0.3103.0, which has no receipt for parallel slab stocks. So there is no stock wall time for its frame, and the comparison with the 156.0 ms of EXP3260 p1 cannot be made. Its other pool counters moved by nearly the same amount in f1 and f2.
+- EXP3263: stock wall time grew by 467.7 ms in f1 (24 stocks, 727 slabs) and by 4.1 ms in f2 (18 stocks, 566 slabs). The start of f1 was also slower: the gaps of frames 1 to 3 add up to 1442 ms against 945 ms in f2. The counters have no time per stock, so how much of the 467.7 ms belongs to the start and how much to the long frame is unknown.
+- Cause NOT proven.
