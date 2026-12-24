@@ -111144,3 +111144,7 @@ BENCH ADDENDUM (EXP3265):
 - Guest: the EXP3264-sk guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3265.sh sha256 7338747819483b10 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 4a3285b59.
+
+EXP3265 NOTE 2026-12-24T11:44:27Z: rule fixed by the architect after p4b and before any result of p5 to p8. No run with the switch on has shown LowMemory so far.
+- The off run p4 hit LowMemory (393 MB available) and one memory refusal. It is not VALID, its timing does not count and p4b replaces it. Its LowMemory counts as LowMemory in an off run.
+- So LowMemory in a later on run gives HELPER_LOW, not LOSS. If the kit prints LOSS for that reason alone, its line is quoted and this rule is applied by hand.
