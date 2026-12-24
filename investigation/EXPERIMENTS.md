@@ -111410,3 +111410,11 @@ EXP3270 HARDWARE ACTUAL 2026-12-24T18:24:55Z: INCONCLUSIVE. The guest booted wit
 - Cause: taken as the missing wired adapter. Not proven, because the guest could not be read. That 3117 has no part in it is likely, not proven.
 - Recovery: guest left running, no hard stop. The operator was asked to pull the hub charger and put it back.
 - Next: when the network is back, the guest is read, 3117 is removed and 3113 staged, then the same sealed kit runs as EXP3271 on a fresh boot.
+
+EXP3270 NOTE 2026-12-24T18:58:00Z: CORRECTION to the ACTUAL above, from a read of that boot after the network was back, and the rollback.
+- The wired adapter was not missing. Windows had it: from 19:10:23 guest time (UTC+1) it went into "Identifying" again and again without a connection, and at 19:31:22 it was connected with internet, after the operator replugged the hub charger. No event that was read names the cause.
+- Package 3117 was loaded without an error (code 0). Event 4101: 0. Bugcheck events: 0. Newest dump file: 2026-12-17T02:12:38. No reboot pending. No sign of a fault of 3117; that it has no part in the lost network is still not proven.
+- ACPI\APPL8900 showed CM_PROB_FAILED_INSTALL. Not checked against earlier boots.
+- The first watcher asked ping, which the guest does not answer, so the bench saw the network late. A watcher has to test the SSH port.
+- Rollback 18:54:07Z to 18:55:20Z: 215 receipt values saved, GPU_RESET none, trace archived, 3117 removed, no factor value left, 30.0.3113.0 staged (Problem 28 until the next boot), AGX_GUARD ACCEPT.
+- Next, changed by the architect: the factor boot runs package 3118 with eight factors as EXP3271, not the sealed 3117 kit.
