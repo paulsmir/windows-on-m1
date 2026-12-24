@@ -1185,6 +1185,9 @@ _Use_decl_annotations_ VOID AdmissionRememberDriverObject(
 static ULONG AdmissionRemoveQuiesce(ADMISSION_CONTEXT *Context) {
   ULONG failed = 0u;
   AdmissionStartPolicyQuiesce(Context);
+  /* TBX: external vsync timers, then the external instances stop scanning
+   * the pool, before any path below may free it. */
+  AdmissionDisplayTargetsQuiesce(Context);
   AdmissionScanoutQuiesce(Context);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   if (!AdmissionMemoryPoolQuiesce(Context))
@@ -1269,6 +1272,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiRemoveDevice(PVOID MiniportDeviceCon
   AdmissionMemoryPoolStop(context);
 #endif
   AdmissionStartPolicyRelease(context);
+  /* TBX: still mapped when StopDevice refused before its own unmap. */
+  AdmissionDisplayTargetsStop(context);
   AdmissionRecordDevice(context->PhysicalDeviceObject, AdmissionReceiptRemove,
                         STATUS_SUCCESS);
   AdmissionRecordRemoveOutcome(context, STATUS_SUCCESS, detail);
