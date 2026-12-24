@@ -110995,3 +110995,15 @@ BENCH ADDENDUM (EXP3263):
 - Guest: the EXP3262-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3263.sh sha256 bc5da490a282a5ac (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d0289421d.
+
+EXP3263 HARDWARE ACTUAL 2026-12-24T09:09:40Z: PASS, KEEP. 30.0.3111.0 is the standing package, two FULL runs 10048 and 10107, mean 10077.5.
+- Chain 08:07:34Z to 09:09:01Z, rc=0. Kit KIT-STD3111-b51058121-r2 (1727a8ea; the only change to r1 is the settle cap, 30 instead of 13 min), package AGX-S111-b51058121-signed (5c1d8f57), m1n1 750619fa, Mu 170a91b4.
+- Settle passed after 15.8 min of waiting, at boot age 18.6 min. The 13 min cap of EXP3262 would have stopped this boot too.
+- Suites: arm64, x64 and x86 126 PASS / 0 FAIL each. SRV steps, D3D9, D3D11 and the model viewer check passed.
+- FULL: f1 10048 (start 61.0 C, end 67.7 C, mean 1253 MHz), f2 10107 (start 65.7 C, end 68.1 C, mean 1254 MHz). Mean against 9683.5 (EXP3252, 3104): +4.07 %. Against 9910.0 (EXP3259): +1.69 %. Limits: keep from 9800.0, fail below 9654.4.
+- Short runs: p1 62.574 fps (start with 3889 MB, below 3900, so repeated), p1b 62.445, p2 62.573. Perf gate PASS, +2.66 % against its baseline (EXP3252: +3.92 %). Displayed guard PASS.
+- Levers: both short runs OK with no word set: planet kernel 5842 instructions, 231 half registers, 448 threads; five narrow kernels as expected; barrier mode 0x301.
+- Launch: span 8676.3 ms (limit 10572.0), launch work 2778.6 ms (limit 2838.0), no third short run needed.
+- Frames 0 to 3 of the FULL runs: gaps 0.002 / 0.901 / 0.541 s in f1 and 0.015 / 0.636 / 0.294 s in f2.
+- Health: resets 0, tdr4101 0, bugcheck lines 0, slab failures 0, ReserveFailures 0, clean end. Portal 2 and Counter-Strike not checked.
+- Verdict: confirmed. 30.0.3111.0 with m1n1 750619fa is standing, 30.0.3104.0 is the fallback (STANDING.json 91d4d4b0, BASE-3111-bench). The package stays installed.
