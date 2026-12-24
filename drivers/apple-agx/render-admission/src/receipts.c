@@ -3095,6 +3095,16 @@ _Use_decl_annotations_ void AdmissionFlushSourceAddressReceipt(
   }
 }
 
+/* After every traced display DDI and with the periodic Set3 receipt: a wake
+ * may flip and be shown without another display DDI (EXP3273). */
+static void AdmissionWriteHiddenSource(ADMISSION_CONTEXT *Context, HANDLE Key) {
+  ADMISSION_HIDDEN_SOURCE_RECEIPT hidden;
+  RtlCopyMemory(&hidden, (const VOID *)&Context->HiddenSource, sizeof(hidden));
+  hidden.Version = ADMISSION_HIDDEN_SOURCE_RECEIPT_VERSION;
+  hidden.Bytes = (LONG)sizeof(hidden);
+  WriteBinary(Key, L"Wom1HiddenSourceReceipt", &hidden, sizeof(hidden));
+}
+
 /* rc110: Wom1DisplayModesReceipt, after every traced display DDI. */
 _Use_decl_annotations_ void AdmissionRecordDisplayModes(
     ADMISSION_CONTEXT *Context) {
@@ -3127,6 +3137,7 @@ _Use_decl_annotations_ void AdmissionRecordDisplayModes(
                                           KEY_SET_VALUE, &key)))
     return;
   WriteBinary(key, L"Wom1DisplayModesReceipt", &snapshot, sizeof(snapshot));
+  AdmissionWriteHiddenSource(Context, key);
   ZwClose(key);
   AdmissionRecordMpo(Context);
 }
@@ -3175,6 +3186,7 @@ _Use_decl_annotations_ void AdmissionRecordMpo(ADMISSION_CONTEXT *Context) {
                                           KEY_SET_VALUE, &key)))
     return;
   WriteBinary(key, L"Wom1MpoReceipt", &snapshot, sizeof(snapshot));
+  AdmissionWriteHiddenSource(Context, key);
   /* HOLD-2: the timing ring, written in place (receipt-only; an entry being
    * written at the same time may be torn, the decoder skips Kind 0). */
   WriteBinary(key, L"Wom1MpoTiming", (const VOID *)&Context->MpoTiming,

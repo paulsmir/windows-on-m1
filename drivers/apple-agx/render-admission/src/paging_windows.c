@@ -242,6 +242,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiBuildPagingBuffer(
     /* EXP1052 receipt-only: in-memory per-operation build time. */
     LONGLONG start = KeQueryPerformanceCounter(NULL).QuadPart;
     AdmissionPagingCensusRecord(context, Args);
+    if (Args != NULL && Args->Operation == DXGK_OPERATION_VIRTUAL_TRANSFER)
+      AdmissionScanoutForget(context, Args->TransferVirtual.hAllocation, FALSE);
     status = AdmissionBuildPagingBuffer(Adapter, Args);
     if (context != NULL && operation < ADMISSION_PAGING_PROFILE_OPS) {
       AdmissionPagingProfileAdd(context->PagingProfile.Build[operation],

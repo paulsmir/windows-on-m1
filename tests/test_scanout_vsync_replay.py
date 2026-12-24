@@ -13,10 +13,15 @@ def function(source, signature):
         depth+=(source[end]=='{')-(source[end]=='}');end+=1
     return source[start:end]
 
-def compile_and_run(scenarios):
+# The callers without planes: no stored plane, so no record of the primary.
+NO_PLANES = 'static BOOLEAN AdmissionScanoutPrimaryRecord(ADMISSION_CONTEXT*c,APPLE_AGX_SCANOUT_LAYER*l){(void)c;(void)l;return FALSE;}\n'
+
+def compile_and_run(scenarios, arguments=(), edit_shim=None, sources=()):
     s=(ROOT/'drivers/apple-agx/render-admission/src/scanout_windows.c').read_text()
     struct=s[s.index('typedef struct _ADMISSION_SCANOUT_RUNTIME'):s.index('} ADMISSION_SCANOUT_RUNTIME;')+len('} ADMISSION_SCANOUT_RUNTIME;')]
     shim=(ROOT/'tests/fixtures/vsync_replay_shim.inc').read_text()
+    if edit_shim: shim=edit_shim(shim)
+    else: scenarios=NO_PLANES+scenarios
     a=shim.index('static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet')
     code=shim[:a]+struct+shim[a:]+s[s.index('/* All timeline and receipt writes'):]
     code+='\n'+function(s,'_Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(')
@@ -30,8 +35,8 @@ def compile_and_run(scenarios):
     code+=scenarios
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'replay.c';p.write_text(code);binary=Path(tmp)/'replay';shared=ROOT/'drivers/apple-agx/shared'
-        subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-DAPPLE_AGX_GPUVA_G3_QUALIFICATION','-I',str(shared/'include'),str(p),str(shared/'src/apple_agx_scanout.c'),str(shared/'src/apple_agx_fixed_panel.c'),'-o',str(binary)],check=True)
-        subprocess.run([str(binary)],check=True)
+        subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-DAPPLE_AGX_GPUVA_G3_QUALIFICATION','-I',str(shared/'include'),'-I',str(ROOT/'drivers/apple-agx/render-admission/include'),str(p),str(shared/'src/apple_agx_scanout.c'),str(shared/'src/apple_agx_fixed_panel.c'),*map(str,sources),'-o',str(binary)],check=True)
+        subprocess.run([str(binary),*arguments],check=True)
 
 class ScanoutVsyncReplayTests(unittest.TestCase):
     def test_real_kmd_vsync_state_and_timer_replay(self):

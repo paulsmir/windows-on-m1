@@ -46,14 +46,25 @@ typedef int32_t LONG; typedef int64_t LONG64; typedef int BOOLEAN; typedef int N
 #define DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 10
 typedef struct {unsigned LayerIndex;unsigned long long PresentId;struct{unsigned Value;}Flags;} DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2;
 #define RtlZeroMemory(p,n) memset(p,0,n)
-static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){LONG o=*p;if(o==c)*p=v;return o;}
+/* What a tick or an interrupt does between two unsynchronized steps. */
+static unsigned fakeIrql;static void(*between)(void);
+static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){if(between&&fakeIrql<3){void(*h)(void)=between;between=0;h();}LONG o=*p;if(o==c)*p=v;return o;}
 static LONG64 InterlockedCompareExchange64(volatile LONG64*p,LONG64 v,LONG64 c){LONG64 o=*p;if(o==c)*p=v;return o;}
 static LONG InterlockedExchange(volatile LONG*p,LONG v){LONG o=*p;*p=v;return o;}
 static LONG64 InterlockedExchange64(volatile LONG64*p,LONG64 v){LONG64 o=*p;*p=v;return o;}
-static void InterlockedIncrement(volatile LONG*p){++*p;}
+static LONG InterlockedIncrement(volatile LONG*p){return ++*p;}
 #define ADMISSION_MPO_GATE_CLEAR_STOP 1u /* S2-1b receipt (render_admission.h) */
 typedef struct {int InterruptType;struct{unsigned VidPnTargetId;struct{LONG64 QuadPart;} PhysicalAddress;}CrtcVsync;struct{unsigned VidPnTargetId,PhysicalAdapterMask,MultiPlaneOverlayVsyncInfoCount;DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2*pMultiPlaneOverlayVsyncInfo;unsigned long long GpuFrequency,GpuClockCounter;}CrtcVsyncWithMultiPlaneOverlay2;} DXGKARGCB_NOTIFY_INTERRUPT_DATA;
-typedef struct {void*ScanoutRuntime;int InterfaceValid;struct{void*DeviceHandle;void(*DxgkCbNotifyInterrupt)(void*,DXGKARGCB_NOTIFY_INTERRUPT_DATA*);int(*DxgkCbQueueDpc)(void*);void(*DxgkCbNotifyDpc)(void*);NTSTATUS(*DxgkCbSynchronizeExecution)(void*,BOOLEAN(*)(void*),void*,ULONG,BOOLEAN*);}Interface;volatile LONG LastInterruptStatus,InterruptCount,InterruptAckCount,SchedulerDpcPending,RenderDpcFence,DpcCount,SchedulerInitialized,SchedulerFaulted;KSPIN_LOCK SchedulerLock;struct{ULONG CompletedFence,LastSubmittedFence,LastAbortedFence;}Scheduler,PagingScheduler;ULONG LiveAdditivePaging;volatile LONG PagingAdapterResetting;struct{int HaltObserve;}GpuReset;struct{volatile LONG TwoPlaneLatches,RemovalLatches,HoldDropped,ReportedIds0,ReportedIds1,SwapFailures,SwapRetries,SwapRetryLatched,SwapRetryExhaustedReported,LastSwapFailureResult,ForeignErrors;}Mpo;struct{ULONG Valid;}MpoHold;volatile LONG MpoHoldLock;struct{volatile LONG EffectiveTransitions,LastEffectiveClearReason;}MpoGate;struct{ULONG Valid,Enabled;}MpoPlanes[2];} ADMISSION_CONTEXT;
+/* The hidden source (EXP3273): real code; identity types as render_admission.h. */
+#define ADMISSION_SCANOUT_BLACK_WAIT_MS 100u
+#define KernelMode 0
+static void(*delay_hook)(void); /* what happens during a PASSIVE wait */
+static int KeDelayExecutionThread(int m,int a,LARGE_INTEGER*i){(void)m;(void)a;assert(fakeIrql==0&&i->QuadPart<0);fakeNow+=156250; /* a clock tick, not the 1 ms asked for */if(delay_hook)delay_hook();return 0;}
+static ULONGLONG AdmissionScanoutTime100ns(void);
+typedef unsigned long long APPLE_AGX_U64;
+typedef struct { ULONG Count; ULONG LayerIndex[2]; ULONGLONG PresentId[2]; } ADMISSION_MPO_COMPLETION;
+typedef struct { volatile LONG BlackSwaps, BlackLatches, BlackFailures, BlackTimeouts, HiddenFlips, HiddenBusy, HeldShown, HeldFailures, HeldDropped, ShowDelayMs, ShowCalls, ForcedShows, LateShowCalls, LastShowWaitMs; } HIDDEN_COUNTS;
+typedef struct {int SourceVisible;void*ScanoutRuntime;int InterfaceValid;struct{void*DeviceHandle;void(*DxgkCbNotifyInterrupt)(void*,DXGKARGCB_NOTIFY_INTERRUPT_DATA*);int(*DxgkCbQueueDpc)(void*);void(*DxgkCbNotifyDpc)(void*);NTSTATUS(*DxgkCbSynchronizeExecution)(void*,BOOLEAN(*)(void*),void*,ULONG,BOOLEAN*);}Interface;volatile LONG LastInterruptStatus,InterruptCount,InterruptAckCount,SchedulerDpcPending,RenderDpcFence,DpcCount,SchedulerInitialized,SchedulerFaulted;KSPIN_LOCK SchedulerLock;struct{ULONG CompletedFence,LastSubmittedFence,LastAbortedFence;}Scheduler,PagingScheduler;ULONG LiveAdditivePaging;volatile LONG PagingAdapterResetting;struct{int HaltObserve;}GpuReset;struct{volatile LONG Slot1Retires,TwoPlaneLatches,RemovalLatches,HoldDropped,ReportedIds0,ReportedIds1,SwapFailures,SwapRetries,SwapRetryLatched,SwapRetryExhaustedReported,LastSwapFailureResult,ForeignErrors,Busy,NotVisible,S3BusyNotVisible,S3BusyNoRuntime,S3BusyBrokerRejected,S3BusyNotQualified,S3BusyTransport,TransportFailures,LastTransportResult,LastBrokerRefusal,LastRefusalCount,BrokerRefusals;APPLE_AGX_SCANOUT_LAYER LastRefusalRecords[2];}Mpo;struct{ULONG Valid;}MpoHold;volatile LONG MpoHoldLock;struct{volatile LONG EffectiveTransitions,LastEffectiveClearReason;}MpoGate;struct{ULONG Valid,Enabled;HANDLE hAllocation;}MpoPlanes[2];HIDDEN_COUNTS HiddenSource;volatile LONG64 MpoPublishTime100ns;int DisplayActive;ULONG CommittedWidth,CommittedHeight,CommittedStride;struct{volatile LONG LastSourceAddressFormat,LastSourceAddressWidth,LastSourceAddressHeight,LayoutRefusals,GeometryRefusals,FormatRefusals,DeferredFlips;}DisplayModes;struct{struct{struct{ULONGLONG Base;}Local;}Topology;}Memory;} ADMISSION_CONTEXT;
 static unsigned notifications,dpcs,notified_dpcs;static LONG64 last_address;static int last_type;static unsigned long long last_present_id;
 /* S2: every VSYNC_INFO2 entry of the last MPO notification. */
 static unsigned last_mpo_count,last_mpo_layer[2];static unsigned long long last_mpo_id[2];
@@ -68,9 +79,12 @@ static APPLE_AGX_SCANOUT_BOOL write32(void*c,unsigned o,unsigned v){(void)c;if(o
 static NTSTATUS sync_exec(void*d,BOOLEAN(*f)(void*),void*c,ULONG n,BOOLEAN*out){unsigned o=fakeIrql;(void)d;(void)n;fakeIrql=3;*out=f(c);fakeIrql=o;return 0;}
 
 static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet(ADMISSION_CONTEXT*c){return c?c->ScanoutRuntime:0;}
-static void setup(ADMISSION_CONTEXT*c,ADMISSION_SCANOUT_RUNTIME*r){memset(c,0,sizeof(*c));memset(r,0,sizeof(*r));c->ScanoutRuntime=r;c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=sync_exec;c->Interface.DxgkCbNotifyDpc=notify_dpc;r->Timeline.Running=1;r->Timeline.Enabled=1;r->VsyncNotifyEnabled=1;fakeNow=10000000;fakeIrql=0;freed=flushed=timer_sets=0;c->Interface.DxgkCbNotifyInterrupt=notify;c->Interface.DxgkCbQueueDpc=queue;r->Adapter=c;r->IrqEnabled=1;r->Panel.Started=1;r->Panel.Scanout.Qualified=1;r->Panel.Scanout.AbiVersion=2;r->Panel.Scanout.Capabilities=APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES;r->Panel.Scanout.Io.Read32=read32;r->Panel.Scanout.Io.Read64=read64;r->Panel.Scanout.Io.Write32=write32;notifications=dpcs=0;last_address=0;irq=0;}
+static void setup(ADMISSION_CONTEXT*c,ADMISSION_SCANOUT_RUNTIME*r){memset(c,0,sizeof(*c));memset(r,0,sizeof(*r));c->ScanoutRuntime=r;c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=sync_exec;c->Interface.DxgkCbNotifyDpc=notify_dpc;r->Panel.Visible=1;r->Timeline.Running=1;r->Timeline.Enabled=1;r->VsyncNotifyEnabled=1;fakeNow=10000000;fakeIrql=0;freed=flushed=timer_sets=0;c->Interface.DxgkCbNotifyInterrupt=notify;c->Interface.DxgkCbQueueDpc=queue;r->Adapter=c;r->IrqEnabled=1;r->Panel.Started=1;r->Panel.Scanout.Qualified=1;r->Panel.Scanout.AbiVersion=2;r->Panel.Scanout.Capabilities=APPLE_AGX_SCANOUT_V2_PRESENT_CAPABILITIES;r->Panel.Scanout.Io.Read32=read32;r->Panel.Scanout.Io.Read64=read64;r->Panel.Scanout.Io.Write32=write32;notifications=dpcs=0;last_address=0;irq=0;}
 static void pending(ADMISSION_SCANOUT_RUNTIME*r,unsigned seq,LONG64 address){r->PendingValid=1;r->PresentGate=1;r->PendingSequence=seq;r->PendingPhysicalAddress=address;r->Panel.Scanout.PresentPending=1;r->Panel.Scanout.PendingPresentSequence=seq;irq=APPLE_AGX_SCANOUT_IRQ_LATCHED;latch=seq;}
 
+static BOOLEAN AdmissionScanoutPrimaryRecord(ADMISSION_CONTEXT*c,APPLE_AGX_SCANOUT_LAYER*l); /* real or NO_PLANES */
+static unsigned publishes_due; /* receipts.c: at most one a second */
+static void AdmissionQueueMpoPublish(ADMISSION_CONTEXT*c){if(!c->MpoPublishTime100ns)++publishes_due;}
 static APPLE_AGX_SCANOUT_U64 AdmissionScanoutNow(void*p){(void)p;return fakeNow/10000;}
 
 static void AdmissionPagingDpc(ADMISSION_CONTEXT*c){(void)c;}
@@ -86,7 +100,9 @@ static unsigned commit_latch_calls, commit_tick_calls, timing_latches;
 static VOID AdmissionMpoQueueCommit(ADMISSION_CONTEXT *Context, BOOLEAN Latch) { (void)Context; if (Latch) ++commit_latch_calls; else ++commit_tick_calls; }
 static unsigned notify_notes;
 static VOID AdmissionMpoNoteNotify(ADMISSION_CONTEXT *Context) { (void)Context; ++notify_notes; }
-static VOID AdmissionMpoTimingRecord(ADMISSION_CONTEXT *Context, ULONG Kind, ULONG Mask, ULONGLONG Id) { (void)Context; (void)Mask; (void)Id; if (Kind == ADMISSION_MPO_TIMING_LATCH) ++timing_latches; }
+static ULONG timing_kind, timing_mask; static ULONGLONG timing_id;
+#define ADMISSION_MPO_TIMING_REPORT_UNSCANNED 9u
+static VOID AdmissionMpoTimingRecord(ADMISSION_CONTEXT *Context, ULONG Kind, ULONG Mask, ULONGLONG Id) { (void)Context; timing_kind = Kind; timing_mask = Mask; timing_id = Id; if (Kind == ADMISSION_MPO_TIMING_LATCH) ++timing_latches; }
 static VOID AdmissionMpoCommitDpcStop(ADMISSION_CONTEXT *Context) { (void)Context; }
 static unsigned vsync_notes, latch_notes; /* HOLD-3 */
 static VOID AdmissionMpoNoteLatch(ADMISSION_CONTEXT *Context) { (void)Context; ++vsync_notes; ++latch_notes; }
