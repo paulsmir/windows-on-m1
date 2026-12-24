@@ -29,17 +29,16 @@ The ledger line "Wi-Fi: not connected (driver scan returns 0 BSS)" in the bench 
 
 ## Closing the gap
 
-Either one is enough:
+Decided 2026-12-24: the address comes **from the platform**. Nothing is stored in the guest.
 
-- **Keep the staged MAC across restarts.** No code. It changes the privacy rule "clear before every
-  ordered end", so it needs the owner's word. Every later boot then starts Wi-Fi by itself.
-- **MAC from the platform (D17).** m1n1 and Mu hand the MAC to Windows in ACPI; nothing is stored.
-  This is also what a self-booting machine needs. Code exists on two branches, needs a Mu image and two
-  boots, and must be rebased on 0.1.73.0.
+- m1n1 already hands the ADT to the guest. Mu publishes the address and the transmit calibration in ACPI
+  (flag `J313_WIFI_MAC_ACPI`, image MUWLANMAC01, not built yet).
+- AppleBcmWlan 0.1.74.0 reads both there. Without them it takes the staged values, as today.
+- Source: branch `wifi/platform-mac-0174`, document `MU_D17_MAC.md`.
 
 Then one test decides: a cold boot with the cable out, nobody touching the guest. Pass: SSH over Wi-Fi
 within 3 minutes of the desktop, address found by `guest_wifi_find.py`. The launch gate "guest is up"
-must also accept the Wi-Fi address; today it asks the wired one only.
+must also accept the Wi-Fi address; today it asks the wired one only (patch proposed to the bench line).
 
 ## The helper: `tools/wifi_bt/guestlink`
 
