@@ -111021,3 +111021,9 @@ EXP3263 OBSERVATION 2026-12-24T09:21:19Z: the long frames of EXP3250 f1 (247 ms)
 - Its log and the event logs show the same sequence at 04:54, 05:54, 06:54, 07:54 and 08:54Z: a repair of the Copilot package registration starts, the Store deployment service stages Microsoft.MicrosoftOfficeHub and fails with 0x80073CFE (the package repository database is reported as malformed), setup.exe ends with exit code 548, about 4 s in all.
 - The hold at :48:38 in the kits up to KIT-STD3111-b51058121-r2 does not cover this minute.
 - Verdict: coincidence in time in three of three runs. The cause of the blocked frame is NOT proven, and the process that writes to the SSD is not yet measured.
+
+EXP3263 OBSERVATION 2026-12-24T09:56:07Z: the hourly Edge updater task measured on the idle guest, 2026-12-24 09:54:20Z to 09:55:22Z, one sample per second. Read-only, nothing changed in the guest. File .local/experiments/EDGE-SAMPLE-20261224/sample.txt, sha256 c5176049562d1a0e931b2d3c6124de7c541af3d3d8c2e3fe8e8ff0a4342f1b4a.
+- The task ran on time. First seen in the sample of 09:54:45.0Z, gone in the sample of 09:54:49.0Z: MicrosoftEdgeUpdate.exe, copilot_setup.exe, setup.exe, then wermgr.exe (Windows Error Reporting, started by setup.exe, 1172 ms of CPU time, the largest of all).
+- SSD in the samples of 09:54:45 to :49: 9.0, 18.6, 0.0, 0.2 and 4.9 MB/s, together about 33 MB. In the other 57 samples at most 0.28 MB/s.
+- Largest process by its own counters: AppXSvc (Store deployment service, process 4956), 3.5 MB read and 1.3 MB written in the first of these seconds. The counters of all processes add up to about 6 MB; the owner of the other bytes is not measured.
+- Correction to the observation of 09:21:19Z only in this point: the process with the largest SSD count is now measured, most of the bytes still have no owner. The cause of the blocked frames is still NOT proven: no GravityMark ran during this sample.
