@@ -124,8 +124,21 @@ class RenderDisplayTargetsTests(unittest.TestCase):
         self.assertIn("DxgkCbQueueDpc", tick)
         quiesce = vidpn[vidpn.index("VOID AdmissionDisplayInstancesQuiesce("):]
         quiesce = quiesce[:quiesce.index("\n}\n")]
-        self.assertLess(quiesce.index("KeFlushQueuedDpcs();"),
-                        quiesce.index("InstanceControl(Context, 1u, 0u)"))
+        # RQ-1: the timers stop before any return and before the detach, and
+        # that stop uses no dxgkrnl callback (Unload has no device handle).
+        timers = quiesce.index("AdmissionDisplayInstancesTimerQuiesce(Context);")
+        self.assertLess(timers, quiesce.index("return;"))
+        self.assertLess(timers, quiesce.index("InstanceControl(Context, 1u, 0u)"))
+        self.assertIn("!Context->InterfaceValid", quiesce)
+        stop = vidpn[vidpn.index("VOID AdmissionDisplayInstancesTimerQuiesce("):]
+        stop = stop[:stop.index("\n}\n")]
+        self.assertIn("KeFlushQueuedDpcs();", stop)
+        self.assertNotIn("DxgkCb", stop)
+        lifecycle = (DRIVER / "src/lifecycle.c").read_text()
+        remove = lifecycle[lifecycle.index("NTSTATUS AdmissionDdiRemoveDevice("):]
+        remove = remove[:remove.index("\n}\n")]
+        self.assertLess(remove.index("AdmissionDisplayTargetsStop(context);"),
+                        remove.index("ExFreePoolWithTag(context"))
         arm = vidpn[vidpn.index("VOID AdmissionDisplayInstancesArm("):]
         self.assertLess(arm.index("VsyncInitialize(Context);"), arm.index("InstanceControl(Context, 0u"))
         header = (DRIVER / "include/render_admission.h").read_text()

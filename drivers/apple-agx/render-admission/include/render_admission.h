@@ -2801,6 +2801,7 @@ BOOLEAN AdmissionDisplayExternalCheckPlanes(
     _In_ UINT PanelCapacity, _Out_ UINT *PanelCount, _Out_ BOOLEAN *ExternalOk,
     _Out_ UINT *FailingPlane);
 VOID AdmissionDisplayInstancesQuiesce(_In_ ADMISSION_CONTEXT *Context);
+VOID AdmissionDisplayInstancesTimerQuiesce(_In_ ADMISSION_CONTEXT *Context);
 /* review finding 6: ControlInterrupt(CRTC_VSYNC) for the external targets */
 VOID AdmissionDisplayInstancesVsyncControl(_In_ ADMISSION_CONTEXT *Context, _In_ BOOLEAN Enable);
 #endif

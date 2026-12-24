@@ -51,6 +51,10 @@ OWNERS = {
     ("backend_platform_windows.c", "runtime->JobPollTimer = ExAllocateTimer"): "AdmissionPlatformRuntimeQuiesce",
     ("render_call_correlation_windows.c", "IoAllocateWorkItem(Context->PhysicalDeviceObject)"):
         "AdmissionRenderCorrelationStopWindows",
+    ("display_targets_vidpn_windows.c", "KeInitializeTimer(&Context->DisplayVsyncTimer[k])"):
+        "AdmissionDisplayInstancesTimerQuiesce",
+    ("display_targets_vidpn_windows.c", "KeInitializeDpc(&Context->DisplayVsyncDpc[k]"):
+        "AdmissionDisplayInstancesTimerQuiesce",
 }
 # Not in the production G3 build (APPLE_AGX_SUBMIT_QUALIFICATION only); its
 # owner is AdmissionPlatformDestroy's output-thread stop.
@@ -63,6 +67,9 @@ REACH = {
     "AdmissionMpoCommitDpcStop": "AdmissionScanoutQuiesce",
     "AdmissionMpoPublishStop": "AdmissionScanoutQuiesce",
     "AdmissionPagingReceiptsStop": "AdmissionPagingQuiesce",
+    "AdmissionDisplayTargetsQuiesce": None,
+    "AdmissionDisplayInstancesQuiesce": "AdmissionDisplayTargetsQuiesce",
+    "AdmissionDisplayInstancesTimerQuiesce": "AdmissionDisplayInstancesQuiesce",
 }
 
 
@@ -157,6 +164,8 @@ class RemoveQuiesce(unittest.TestCase):
             "AdmissionPlatformRuntimeQuiesce": ("Stopping", "JobThreadStop",
                                                 "KeWaitForSingleObject", "ExDeleteTimer"),
             "AdmissionStartPolicyQuiesce": ("KeCancelTimer", "KeWaitForSingleObject"),
+            "AdmissionDisplayInstancesTimerQuiesce": ("DisplayVsyncStopping", "VsyncCancelAll",
+                                                      "KeFlushQueuedDpcs"),
         }.items():
             body = function_body(joined, owner)
             self.assertIsNotNone(body, owner)

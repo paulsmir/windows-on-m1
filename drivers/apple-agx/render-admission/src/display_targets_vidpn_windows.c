@@ -1109,7 +1109,7 @@ static BOOLEAN VsyncSynchronize(ADMISSION_CONTEXT *Context, ULONG Target, BOOLEA
   t.Context = Context;
   t.Target = Target;
   t.Tick = Tick;
-  return Context->Interface.DxgkCbSynchronizeExecution != NULL &&
+  return Context->InterfaceValid && Context->Interface.DxgkCbSynchronizeExecution != NULL &&
          NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
              Context->Interface.DeviceHandle, VsyncTickSynchronized, &t, 0u, &done)) &&
          done;
@@ -1292,6 +1292,22 @@ VOID AdmissionDisplayInstancesArm(ADMISSION_CONTEXT *Context) {
   (void)InstanceControl(Context, 0u, 0u);
 }
 
+/* RQ-1 (EXP3181): no external vsync timer or DPC runs after this returns.
+ * It uses no dxgkrnl callback, so the Unload backstop may call it when the
+ * device handle is already gone.  PASSIVE_LEVEL, idempotent. */
+VOID AdmissionDisplayInstancesTimerQuiesce(ADMISSION_CONTEXT *Context) {
+  KIRQL oldIrql;
+
+  if (!Context->DisplayVsyncInitialized)
+    return;
+  InterlockedExchange(&Context->DisplayVsyncStopping, 1);
+  KeAcquireSpinLock(&Context->DisplayVsyncLock, &oldIrql);
+  VsyncCancelAll(Context);
+  KeReleaseSpinLock(&Context->DisplayVsyncLock, oldIrql);
+  KeFlushQueuedDpcs();
+  Context->DisplayVsyncInitialized = FALSE;
+}
+
 /* Finding 4: StopDevice (PASSIVE, interrupts still connected): the ISR
  * stops using the clients and every instance interrupt is disabled
  * (synchronized), then every started instance releases its present block
@@ -1300,18 +1316,12 @@ VOID AdmissionDisplayInstancesArm(ADMISSION_CONTEXT *Context) {
 VOID AdmissionDisplayInstancesQuiesce(ADMISSION_CONTEXT *Context) {
   ULONG k, wasReady;
 
-  if (Context->DisplayInstancePages == NULL)
+  /* finding 6: no timer may notify for an instance that is being stopped;
+   * RQ-1: before any return, whatever the state of the pages */
+  AdmissionDisplayInstancesTimerQuiesce(Context);
+  /* the Unload backstop has no device handle: RemoveDevice ran this body */
+  if (Context->DisplayInstancePages == NULL || !Context->InterfaceValid)
     return;
-  /* finding 6: no timer may notify for an instance that is being stopped */
-  if (Context->DisplayVsyncInitialized) {
-    KIRQL oldIrql;
-    InterlockedExchange(&Context->DisplayVsyncStopping, 1);
-    KeAcquireSpinLock(&Context->DisplayVsyncLock, &oldIrql);
-    VsyncCancelAll(Context);
-    KeReleaseSpinLock(&Context->DisplayVsyncLock, oldIrql);
-    KeFlushQueuedDpcs();
-    Context->DisplayVsyncInitialized = FALSE;
-  }
   wasReady = InstanceControl(Context, 1u, 0u);
   for (k = 1u; k < Context->DisplayTargets.Count; ++k)
     if (wasReady & (1u << k))
