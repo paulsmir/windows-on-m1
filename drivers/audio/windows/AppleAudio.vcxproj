@@ -61,6 +61,7 @@
     <ClCompile Include="..\common\src\apple_audio_spk_rcpt.c" />
     <ClCompile Include="src\speaker_sense.c" />
     <ClCompile Include="..\common\src\apple_audio_spk_sense.c" />
+    <ClCompile Include="..\common\src\apple_audio_spk_shadow.c" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="AppleAudio.rc" />

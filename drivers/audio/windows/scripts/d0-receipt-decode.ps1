@@ -515,7 +515,7 @@ $ci = InstOf $CurInst
 'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
 'Receipt instances:'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
-               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt') {
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkShadowRcpt') {
     if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
 }
 # A receipt from another driver instance (or without an identity) is not judged: one FAIL, then SKIP.
@@ -856,3 +856,31 @@ if ($sn -and $sn.Length -ge 1288 -and $snSt -eq 'CURRENT' -and [BitConverter]::T
 } elseif ($sn -and $snSt -eq 'CURRENT') { 'SpkSenseRcpt: unknown version or size ' + $sn.Length }
 elseif (-not $sn) { 'SpkSenseRcpt none' }
 'S-SENSE ' + $SenseStep + ' VERDICT: ' + $snVerdict + ' (' + $script:SnPass + ' pass, ' + $script:SnFail + ' fail)'
+
+# SpkShadowRcpt v1 (struct aa_shd_rcpt, 112 B + trailer): the protection model on the captured V/I chunks as a shadow.
+# It never drives the volume.  Layout: 10 u32 (version, bytes, starts, chunks, active_chunks, short_chunks, faults,
+# last_fault, fault_chunk, state), then per speaker 9 i32 (coil, coil_max, magnet, magnet_max in mdegC; power last/max/
+# min in uW, ACTIVE chunks; gain, gain_min in cdB).  Own verdict line; PASS = the model could run on this hardware:
+# chunks fed, no fault, ACTIVE power not negative beyond the noise, temperatures between ambient and the limit.
+$sh = $p.SpkShadowRcpt
+$shSt = InstState $sh
+$shV = 'NO DATA'
+$SpFault = @('NONE', 'BAD_PARAMS', 'COIL_OVERTEMP', 'MAGNET_OVERTEMP', 'NEGATIVE_POWER', 'BAD_RATE', 'AMP_LATCHED', 'BAD_BLOCK')
+if ($sh -and $shSt -ne 'CURRENT') { 'SpkShadowRcpt ' + (InstText $sh) + ' - not judged' }
+if ($sh -and $sh.Length -ge 112 -and $shSt -eq 'CURRENT' -and [BitConverter]::ToUInt32($sh, 0) -eq 1) {
+    $h = 0..9 | ForEach-Object { [int64][BitConverter]::ToUInt32($sh, 4 * $_) }
+    'SpkShadowRcpt v1 (protection model as a shadow, never drives the volume) starts=' + $h[2] + ' chunks=' + $h[3] + ' active=' + $h[4] +
+        ' short=' + $h[5] + ' faults=' + $h[6] + ' lastFault=' + $SpFault[[math]::Min(7, $h[7])] + ' at chunk ' + $h[8] +
+        ' state=' + @('LOCKED', 'PROTECTED', 'FAULT', '?')[[math]::Min(3, $h[9])]
+    $shOk = ($h[3] -gt 0 -and $h[6] -eq 0 -and $h[5] -eq 0)
+    for ($c = 0; $c -lt 2; $c++) {
+        $v = 0..8 | ForEach-Object { [BitConverter]::ToInt32($sh, 40 + 36 * $c + 4 * $_) }
+        '  ' + @('L', 'R')[$c] + ': coil=' + [math]::Round($v[0] / 1000, 2) + ' C (max ' + [math]::Round($v[1] / 1000, 2) + ') magnet=' +
+            [math]::Round($v[2] / 1000, 2) + ' C (max ' + [math]::Round($v[3] / 1000, 2) + ') power=' + $v[4] + ' uW (max ' + $v[5] + ' min ' + $v[6] +
+            ') limit it would set=' + ($v[7] / 100) + ' dB (strongest ' + ($v[8] / 100) + ' dB)'
+        if ($h[4] -gt 0 -and $v[6] -lt -10000) { $shOk = $false }
+        if ($v[0] -lt 49000 -or $v[1] -gt 135000 -or $v[2] -lt 49000 -or $v[3] -gt 135000) { $shOk = $false }
+    }
+    $shV = if ($shOk) { 'PASS' } else { 'FAIL' }
+} elseif (-not $sh) { 'SpkShadowRcpt none' }
+'S-SHADOW VERDICT: ' + $shV

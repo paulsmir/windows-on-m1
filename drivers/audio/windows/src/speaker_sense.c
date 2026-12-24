@@ -254,6 +254,8 @@ static VOID SenseReadBack(PAA_DEVICE_CONTEXT Ctx, const struct aa_link_config *L
 VOID AaSenseRcptPublish(_In_ PAA_DEVICE_CONTEXT Ctx)
 {
     DECLARE_CONST_UNICODE_STRING(vSense, L"SpkSenseRcpt");
+    DECLARE_CONST_UNICODE_STRING(vShadow, L"SpkShadowRcpt");
+    struct aa_shd_rcpt shadow;
     struct aa_snr *r;
     WDFKEY key;
 
@@ -264,9 +266,11 @@ VOID AaSenseRcptPublish(_In_ PAA_DEVICE_CONTEXT Ctx)
         return;
     WdfSpinLockAcquire(Ctx->StreamLock);
     RtlCopyMemory(r, &Ctx->SenseRcpt, sizeof(*r));
+    shadow = Ctx->ShadowRcpt;
     WdfSpinLockRelease(Ctx->StreamLock);
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         (VOID)AaRcptAssign(key, &vSense, r, (ULONG)sizeof(*r));
+        (VOID)AaRcptAssign(key, &vShadow, &shadow, (ULONG)sizeof(shadow));
         WdfRegistryClose(key);
     }
     ExFreePoolWithTag(r, AA_POOL_TAG);
@@ -339,6 +343,8 @@ NTSTATUS AaSenseStart(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_link_con
             Ctx->SenseCompleted = 0;
             Ctx->SenseFirstQpc = Ctx->SenseLastQpc = 0;
             Ctx->SensePrevActive = FALSE;
+            /* the protection shadow: its own context, receipt only (apple_audio_spk_shadow.h) */
+            AaShdStart(&Ctx->SenseShadow, &Ctx->ShadowRcpt, Ctx->Machine->protection, KeQueryInterruptTime());
             InterlockedExchange(&Ctx->SenseErrPending, 0);
             if (NT_SUCCESS(status))
                 status = SensePush(Ctx, 0);
@@ -451,6 +457,9 @@ VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx)
         Ctx->SensePrevEpoch = ep;
         AaSnrChunk(&Ctx->SenseRcpt, (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL,
                    AA_SENSE_CHUNK_FRAMES, tag ? 1 : 0);
+        AaShdChunk(&Ctx->SenseShadow, &Ctx->ShadowRcpt,
+                   (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL, AA_SENSE_CHUNK_FRAMES,
+                   tag ? 1 : 0, KeQueryInterruptTime());
         Ctx->SenseCompleted++;
         (VOID)SensePush(Ctx, buf);
     }

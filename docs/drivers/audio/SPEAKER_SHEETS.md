@@ -422,6 +422,11 @@ the machine for S2 and later.
        - L and R V within 1 dB.
      - The per-harmonic list (h2..h10 in % of the fundamental) is recorded: odd harmonics of tens of percent are the
        wrap/shift signature.
+- **Protection shadow (package 0.1.12.21 and later; judged apart, stops nothing):** the thermal model runs on the same
+  captured chunks and only writes SpkShadowRcpt. Record the `S-SHADOW VERDICT` line and both speakers' lines in every
+  step. Expected: no fault; coil and magnet fall from the worst-case start (120 C); in 1b the ACTIVE power is about
+  0.8 mW per speaker (63 mV into 4.9 ohm) and not negative. A NEGATIVE_POWER fault means V and I are swapped or
+  reversed: the protection must not be connected until that is explained.
 - **Stop:**
   - the owner's stop word or anything louder than expected;
   - any FAULT, REVOKE-class or HARD outcome (`SdzGuardRcpt`, `SpkAmpRcpt`);

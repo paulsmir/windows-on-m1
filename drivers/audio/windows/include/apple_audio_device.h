@@ -31,6 +31,7 @@
 #include "apple_audio_spk_link.h" /* track B: the speaker render stream (P3 TX part) */
 #include "apple_audio_spk_rcpt.h" /* receipts package after EXP2770: SpkLinkRcpt, SpkPcmRcpt */
 #include "apple_audio_spk_sense.h" /* sense stage 1: SpkSenseRcpt (diagnostic) */
+#include "apple_audio_spk_shadow.h" /* the protection model as a shadow: SpkShadowRcpt (diagnostic) */
 #endif
 
 #define AA_POOL_TAG 'oduA'
@@ -354,6 +355,8 @@ typedef struct _AA_DEVICE_CONTEXT {
     volatile LONG SenseAmpEpoch;
     BOOLEAN SensePrevActive;
     LONG SensePrevEpoch;
+    struct aa_shd SenseShadow;        /* StreamLock: the protection model on the captured chunks, receipt only */
+    struct aa_shd_rcpt ShadowRcpt;
 #endif
 } AA_DEVICE_CONTEXT, *PAA_DEVICE_CONTEXT;
 
