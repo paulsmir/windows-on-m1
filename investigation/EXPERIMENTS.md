@@ -110840,3 +110840,15 @@ BENCH ADDENDUM (EXP3261):
 - Guest: the EXP3260-tri2 guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3261.sh sha256 6235c594e249de5e (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c20f28fa7.
+
+EXP3261 HARDWARE ACTUAL 2026-12-24T07:37:22Z: VALID. N16, the compiler's own 16-bit flags for kernel 7aa43c6c, passes the exact gate and saves 0.026 ms on top of early break (N16 - EB -0.0261 +- 0.0017 ms, 5-105 s). N stays on in package 30.0.3111.0.
+- Chain 07:05:45Z to 07:34:00Z, rc=0. Package 30.0.3091.0, kit 27f66f98. Suite arm64 119 PASS / 0 FAIL.
+- Gate at 603:5: entry 2 N16 PASS_SORTED; entries 1 DEM, 3 F8, 5 EB, 6 EBF8, 7 PAD PASS_SORTED; entry 4 WRONG FAIL NOT_PASSED, as it must. AB_RESULT VALID, AB_REASONS EXPECTED_ONLY; the text g1:not_all_passed comes from entry 4 alone.
+- Paired differences (ab_pairs.py: blocks and estimator of the kit's reader, evidence/pairs.txt), ms:
+  5 to 105 s (registered first), 376 blocks: N16-EB -0.0261 +- 0.0017, EBF8-EB -0.0262 +- 0.0017, EBF8-N16 -0.0021 +- 0.0015, EB-DEM -0.0346 +- 0.0017, DEMb-DEM -0.0017 +- 0.0014, PAD-DEM +0.6457 +- 0.0183.
+  110 to 140 s (the check), 89 blocks: N16-EB -0.0508 +- 0.0040, EBF8-EB -0.0535 +- 0.0041, EBF8-N16 -0.0016 +- 0.0034, EB-DEM -0.0554 +- 0.0037, DEMb-DEM +0.0100 +- 0.0038, PAD-DEM +1.1603 +- 0.0502.
+- Reading by the registered rules: 1 valid (noise within 3 errors in both windows, PAD slower by more than 0.02). 2 the gain counts. 3 EBF8 - EB repeats EXP3258 (-0.0280); 8 bits give no resolved gain over 16.
+- Not covered: the gate is one frame of one kernel. The four other kernels N changes (0f399815, 082ae247, fc968f7a, 4b58caf5) have no exact gate. One kernel's job time is not a frame rate.
+- Flags: settle PASS after 11.6 min, 4.2 quiet minutes. The kit trimmed once before the gate run, as registered: AB_TRIM before=3634MB after=4198MB trimmed=26 failed=0.
+- Health: CLEAN_END resets=0->0 tdr4101=0->0 bugcheck_lines=0->0 crashdumps=2->2. 30.0.3104.0 staged again, guard ACCEPT. Leftovers 0.
+- Verdict: confirmed. Next: the KEEP boot of 30.0.3111.0 (EXP3262), when the architect gives GO.
