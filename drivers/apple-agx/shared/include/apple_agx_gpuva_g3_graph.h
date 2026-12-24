@@ -43,6 +43,9 @@ typedef struct _APPLE_AGX_GPUVA_G3_REGISTRY {
    * of grown indices held now, and the most entries in one index. */
   unsigned long long IndexGrows, IndexFailures, IndexMoved, IndexTicks;
   unsigned long long IndexBytes, FramePeak, BackingPeak;
+  /* Not 0: a table link into an empty slot keeps the proofs (see
+   * AppleAgxGpuvaG3GraphUpdateParent). Off by default. */
+  unsigned int KeepProofsAtLink;
 } APPLE_AGX_GPUVA_G3_REGISTRY;
 /* EXP1125: unreferenced shared local-reserve grants kept registered per
  * process (a broker bitmap bit each) so the next mapping of the same pages
@@ -129,14 +132,27 @@ typedef struct _APPLE_AGX_GPUVA_G3_SLOTS {
   unsigned long long ReleaseSiteCount[8];
 } APPLE_AGX_GPUVA_G3_SLOTS;
 
+/* Why the topology changed: a link into an empty slot, a replaced link, a
+ * removed link, a table page registered at another level, a new root, a link
+ * the broker refused after its proofs were to be kept. */
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_LINK 0u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_REPLACE 1u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_UNLINK 2u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_REUSE 3u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_ROOT 4u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_REFUSED 5u
+#define APPLE_AGX_GPUVA_G3_TOPOLOGY_KEPT 6u
 typedef struct _APPLE_AGX_GPUVA_G3_GRAPH {
   APPLE_AGX_GPUVA_V5_CLIENT *Client;
   APPLE_AGX_GPUVA_G3_ALLOC Allocate;
   APPLE_AGX_GPUVA_G3_FREE Free;
   void *MemoryContext;
   /* Optional proof-cache invalidation, before native mutation, under the
-   * caller's graph lock. TableIpa=0 invalidates topology; otherwise Index
-   * names the 16-KiB leaf in that table. No firmware protocol change. */
+   * caller's graph lock. TableIpa=0 invalidates topology, with Index one of
+   * APPLE_AGX_GPUVA_G3_TOPOLOGY_*; otherwise Index names the 16-KiB leaf in
+   * that table. TOPOLOGY_KEPT alone invalidates nothing: a table was linked
+   * into an empty slot (Registry.KeepProofsAtLink) and the link is in force.
+   * No firmware protocol change. */
   void (*InvalidateNative)(void *Context, unsigned long long TableIpa,
                            unsigned int Index);
   void *InvalidateContext;
