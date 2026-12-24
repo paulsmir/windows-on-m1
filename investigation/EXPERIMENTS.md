@@ -111166,3 +111166,69 @@ EXP3265 HARDWARE ACTUAL 2026-12-24T12:09:45Z: NOT_RESOLVED. With the switch on, 
 - Health: resets 0, tdr4101 0, bugcheck lines 0, crash dumps unchanged at 2, no failed slab, clean end, 0 leftovers.
 - Verdict: inconclusive about the size of the gain; no second boot for it (architect). Not a GAIN.
 - DECISION of the architect: the switch goes on by default as a fix that does no harm, in 3113. Reason: the defect itself is shown (off runs dropped their stock 4 of 4, on runs 0 of 4, unused 344 to 7 on average), fps_frames +0.05 %, no failed slab, LowMemory only in off tries.
+
+EXP3266 HARDWARE BEFORE 2026-12-24T12:41:12Z:
+KIT-STD3113-6e3741e7d BEFORE: candidate boot of 30.0.3113.0 over STANDING 30.0.3111.0, ONE boot, KEEP-on-pass, on the standing pair (architect order 2026-12-24).
+Candidate 30.0.3113.0 = AGX-S113-6e3741e7d-signed (source 6e3741e7dae35eeb9c98daaadf9c8d39ce6ebd5e), SHA256SUMS sha256 3c1b440d0b66c67f72a2eb906615793ea26b68ead1c50c80c0a1436a77d2ef76, build receipt f984f9dd.
+Base = STANDING 30.0.3111.0 (BASE-3111-bench, sheet 94d17441..., source b510581214648f4257bd61b7f27ec1b07d1fe017) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change.
+Kit derived from the sealed 3111 promotion kit (EXP3263) by std3113/derive.py. Fallback pair: 3111 on m1n1 750619fa; older 3104 on m1n1 750619fa.
+
+SINGLE VARIABLE over the standing pair: the package. One driver file differs, render-admission/src/pool_windows.c: when Windows clears HighMemory, the slabs already in stock stay (Wom1PoolStockKeep, on by default; exactly 0 = off). 3 files changed, 368 insertions(+), 11 deletions(-).
+WHY IT GOES IN: as a fix that does no harm, not as a gain. EXP3265 is NOT_RESOLVED about the size (frames 2+3 0.542 s less, error 0.199 s, 2.7 errors, rule 3).
+
+HYPOTHESIS: 3113 passes every gate below with nothing set, and its mean score is at least 9976.7.
+WHY THIS HYPOTHESIS:
+1. EXP3265, one boot of 3112: the off runs dropped their stock 4 of 4, the on runs 0 of 4; unused slabs 344 to 7 on average.
+2. Same boot: fps_frames 62.575 off, 62.605 on (+0.05 %); no failed slab; LowMemory was seen only in two off tries.
+3. EXP3263: 3111, which differs only in this file, passed every gate with a mean of 10077.5.
+ATOMIC CONTRACT: none -- one change with its own switch.
+WINDOWS CONTRACT: HighMemoryCondition only says that memory is plentiful; when it is clear a driver should not take memory aggressively. It does not ask for memory back. LowMemoryCondition does, and the stock is still returned then.
+AGX/ASAHI CONTRACT: no change; the same pages, the same mappings.
+TRANSLATION: HighMemory clear = the stock stops growing; LowMemory, ten seconds without use, a halved pool or the switch = the stock is returned.
+WHAT IS STILL UNKNOWN: the full score with the switch on by default in a boot of its own.
+
+STOCKKEEP_GATE (new): the registry value Wom1PoolStockKeep is absent before the boot, removed and read back at staging and absent at the start; the driver's own receipt (Wom1PoolStockEvents) must show the switch 1 after the arm64 suite and after f2. STOCK_POINT lines of p1, p2, f1, f2 are printed, not judged.
+PERF GATE (changed, architect 2026-12-24): worst fps_frames of p1 and p2 against 62.445 (3111, EXP3263), at most 2.0 % lower. fps_presents is printed without a gate.
+MEMORY RULE: the threshold for a GravityMark start is 3900 MB. ONE TRIM at most (changed): before p1 only, when less than 3900 MB are available then (TRIM0). No trim later and no memory helper. p1 is not scored: after 3 minutes below 3900 it may start from 3500 MB, marked GM_LOWMEM.
+A p1 that was low, not VALID or not started is run once more as p1b, which then stands for p1 in every gate; the first p1 is left out of POOL_EQUAL only when its own change is nothing or LOW_MEMORY. p1b, p2, f1 and f2 are strict: not started = INCONCLUSIVE.
+SCORE RULE: mean of f1 and f2 9976.7 or more PASS; 9876.0 to 9976.7 INCONCLUSIVE_LOW: no KEEP, 3111 restaged; below 9876.0 FAIL. Reference 10077.5 (EXP3263).
+A frame above 0.2 s in mid-scene of f1 or f2 is named with its guest time (STALL_POINT); the limits stay as they are.
+SETTLE (unchanged): at least 2 minutes after the boot and 4 quiet minutes, cap 30; not quiet at the cap stops the kit.
+EDGE HOLD (changed): the times of the guest's Edge updater tasks are read from the guest before each start; no GravityMark process runs from 15 s before to 45 s after such a run. Unreadable = the fixed window :54:30 to :55:30. Nothing is changed in Windows.
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the 3113 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, then:
+suite x64 and x86 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE (unchanged): ref/gm-receipts-3111.json (sha256 40619214d69d56dff738ca9d38d823efdc175b407bbe1998db319aaeeae6a27a). No compiler file differs, so every row must be as in 3111. 177 compute rows, JUDGED.
+LEVER GATE (unchanged), p1 and p2, no word set: P: the planet's pixel shader has 5842 instructions, 231 half registers, 448 threads, 40428 bytes. N: exactly the five kernels 7aa43c6c, 0f399815, 082ae247, fc968f7a, 4b58caf5 with the code hashes of the offline compiler. C: every barrier row has mode 0x301.
+TRI GATE (unchanged): p1 and p2 print TRI_GATE with rows and cleared above 0, with no variable set.
+REFILL GATE (unchanged): Wom1PoolStockRefillReceipt from after the arm64 suite to after f2: switch word 1 / 1, refills and made above 0, with the value absent.
+MAP_RUN GATES (unchanged): BRUN_GATE after the arm64 suite, the short runs, f1, f2 and the other programs: version 2, 48 pages per run, runs above 0, fallback 0, uncertain 0.
+PARALLEL SLAB GATES: PSLAB_GATE after the short runs, f1, f2 and the other programs: 3 helpers, stocks above 0, failures 0, the longest DispatchToWorker since boot at most 100 ms; unused slabs are
+printed and fail only above 1 % of the stocked slabs, 8 always allowed (EXP3257 had 1 of 2872 from boot on; such a slab goes back to Windows, AdmissionPoolReadyDrain).
+SWITCHES: Wom1PoolParallel, Wom1PoolStockAhead, Wom1PoolStockRefill, Wom1PoolStockKeep, Wom1Ov5TaWaiver, Wom1BrokerRun absent before the boot (counted), removed and read back at staging; an unreadable key stops the kit.
+NOT JUDGED, printed only: compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191 in the reference check (the LEVER GATE judges the planet).
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (unchanged, architect 2026-12-24, sha256 eed1527dc1c18c60fa82230641a319931df0843e0736e167558a0615c4b1bcfe): p1 span <= 10572.0 ms (10322.0 + 250, unchanged); compile work <= 2838 ms = sum over
+the compute kernels of the minimum over p1 and p2 of (shader-stats row minus root-views row of the same thread). Only when it is above 2838, one more logged short run p3 follows and the minimum over all three is final.
+Otherwise LAUNCH_FAIL. The old sum is printed, not judged. Known values: EXP3252 2426.4, EXP3259 2680.0, EXP3260 2731.1.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3111 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3113 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3111 restaged from BASE-3111-bench: end=RESTAGED_3111; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3111 (BASE-3111-bench); 3104 on m1n1 750619fa (BASE-3104-bench) as the older one.
+EXTRA RUN (new, architect 2026-12-24), only after a KEEP: when the verdict is written and read back, one more short GravityMark run with agx_segstats beside it (every 200 ms for 115 s): limit, peak and last use of the local memory (WDDM segment 2, limit 311 MiB) and of the pool. Its own process and log folder (evidence/extra). It cannot change the KEEP; a reset, a 4101 or a bugcheck in it is printed (HEALTH_CHANGED) and reported at once.
+REPORTED, NOT JUDGED: the two FULL scores one by one, the mean against 10077.5 (EXP3263), STOCK_POINT, the old sum of the compile times, planet_ms, map_ms, alloc_ms, the refused count, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye), EXTRA_RUN.
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S113-6e3741e7d-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3266):
+- Kit KIT-STD3113-6e3741e7d SHA256SUMS 5934b0f498667ed933c9e44601215ef533345172daafecdfb0d8b29c704c5b25 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S113-6e3741e7d-signed/package, SHA256SUMS 3c1b440d0b66c67f72a2eb906615793ea26b68ead1c50c80c0a1436a77d2ef76. Run: CAND_DIR=<experiments>/AGX-S113-6e3741e7d-signed/package promo-boot.sh 3266 3265 EXP3265-sk (chain3266, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3265-sk guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3266.sh sha256 2fb6548bcbd45a41 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 1c25269e5.
