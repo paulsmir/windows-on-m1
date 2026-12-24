@@ -24,11 +24,21 @@ struct RuntimeHandle {HANDLE handle;};
 struct Adapter {UINT Magic;RuntimeHandle RuntimeAdapter;};
 struct Callbacks {HRESULT (*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*);};
 struct ADMISSION_UMD_DEVICE {UINT Magic;bool ScreenClosing;Adapter *Adapter;RuntimeHandle RuntimeDevice;HANDLE KernelContext;Callbacks *KernelCallbacks;};
+union LARGE_INTEGER {int64_t QuadPart;};
+static int64_t qpc=0;
+static int QueryPerformanceCounter(LARGE_INTEGER*p){p->QuadPart=++qpc;return 1;}
+static bool qpc_at_least_10ms(int64_t){return true;}
+static UINT qpc_us(int64_t ticks){return (UINT)ticks;}
+enum {AgxWaitSceneEscape=7};
+static int waits=0;
+static unsigned AdmissionUmdWaitBegin(unsigned reason){assert(reason==AgxWaitSceneEscape && !waits);return ++waits;}
+static void AdmissionUmdWaitEnd(unsigned){--waits;}
 static unsigned calls=0,lastFlags=~0u;
 static void AdmissionUmdDiagnostic(const char*,HRESULT,const UINT*,size_t){}
 static HRESULT capture(HANDLE adapter,D3DDDICB_ESCAPE *q){
  assert(adapter && q->hDevice && q->hContext);
  assert(q->pPrivateDriverData && q->PrivateDriverDataSize==sizeof(APPLE_AGX_G3_PRIVATE_REQUEST));
+ assert(waits==1);
  ++calls;lastFlags=q->Flags.Value;return 0;
 }
 '''
@@ -39,7 +49,7 @@ int main(){
  ADMISSION_UMD_DEVICE d{ADMISSION_UMD_DEVICE_MAGIC,false,&a,{&deviceToken},&contextToken,&cb};
  APPLE_AGX_G3_PRIVATE_REQUEST q{};
  for(UINT operation=1;operation<=3;++operation){
-  q.Operation=operation;assert(private_escape(&d,&q));assert(lastFlags==0);
+  q.Operation=operation;assert(private_escape(&d,&q));assert(lastFlags==0);assert(!waits);
  }
  assert(calls==3);d.ScreenClosing=true;assert(!private_escape(&d,&q));assert(calls==3);
 }

@@ -307,6 +307,15 @@ BOOLEAN AdmissionScanoutResolveScaling(ADMISSION_CONTEXT *, ULONG, ULONG,
 NTSTATUS AdmissionScanoutCommit(ADMISSION_CONTEXT *, ULONG, ULONG, ULONG,
     D3DDDIFORMAT, D3DKMDT_VIDPN_PRESENT_PATH_SCALING);
 NTSTATUS AdmissionScanoutSetVisible(ADMISSION_CONTEXT *, BOOLEAN);
+/* A1.2: plane slot 1 is retired at each mode commit and each hide. */
+#define ADMISSION_MPO_RETIRE_STAGE_HIDE 1u
+#define ADMISSION_MPO_RETIRE_STAGE_COMMIT 2u
+static unsigned slot1_retired[3];
+static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
+                                           ULONG Stage) {
+  assert(Context != NULL && Stage >= 1u && Stage <= 2u);
+  ++slot1_retired[Stage];
+}
 '''
 
 FAKE = r'''
@@ -541,6 +550,21 @@ static void start(uint32_t extra_caps) {
   assert(AdmissionScanoutCommit(&context, 2560u, 1600u, 10240u,
                                 D3DDDIFMT_A8R8G8B8, D3DKMDT_VPPS_IDENTITY) ==
          STATUS_SUCCESS);
+}
+
+static void test_slot1_never_survives_a_commit_or_a_hide(void) {
+  unsigned commits, hides;
+  start(0u);
+  commits = slot1_retired[ADMISSION_MPO_RETIRE_STAGE_COMMIT];
+  hides = slot1_retired[ADMISSION_MPO_RETIRE_STAGE_HIDE];
+  assert(AdmissionScanoutCommit(&context, 2560u, 1600u, 10240u,
+                                D3DDDIFMT_A8R8G8B8, D3DKMDT_VPPS_IDENTITY) ==
+         STATUS_SUCCESS);
+  assert(slot1_retired[ADMISSION_MPO_RETIRE_STAGE_COMMIT] == commits + 1u);
+  (void)AdmissionScanoutSetVisible(&context, TRUE);
+  assert(slot1_retired[ADMISSION_MPO_RETIRE_STAGE_HIDE] == hides);
+  (void)AdmissionScanoutSetVisible(&context, FALSE);
+  assert(slot1_retired[ADMISSION_MPO_RETIRE_STAGE_HIDE] == hides + 1u);
 }
 
 static struct FakeVidPn *vidpn(D3DKMDT_VIDPN_PRESENT_PATH_SCALING scaling) {
@@ -937,6 +961,7 @@ static void test_scaled_target_takes_the_source_of_its_size(void) {
 }
 
 int main(void) {
+  test_slot1_never_survives_a_commit_or_a_hide();
   test_fixed_broker_offers_only_native();
   test_scaled_target_takes_the_source_of_its_size();
   test_scaled_broker_offers_modes_and_scaling();
