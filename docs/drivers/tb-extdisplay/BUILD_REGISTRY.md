@@ -11,7 +11,22 @@ Recipe for every row: the integration line's `build-m1n1.sh` (archive of the com
 artwork, rust-fatfs and drivers copies, LLVM 22.1.8, `/tmp/agx-lld-dir` lld, untagged unless
 noted). Files under `.local/tbx/<dir>/` of the worktree, `SHA256SUMS` beside them.
 
-### Current: launch-contract v2 line (base 81c450e2, standing-v2 flags: GPU + Wi-Fi)
+### Current: standing profile of 2026-12-24 (base c8caa0c4 = bench image 750619fa)
+
+Branch `tbx/v3-flags`, commit e6e1ea56, dir `TBX-S1m-v3/` (its `build.sh` is the exact script). Flags of the
+standing image (GPU, Wi-Fi, `HV_SOC_PERFSTATE=1`, `HV_DEEP_WFI=1`) plus:
+
+| Image | Extra flags | Status | sha256 |
+|---|---|---|---|
+| `m1n1-tbxv3-off-e6e1ea56.macho` | none | identity proof: equals the bench image | 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694 |
+| `m1n1-tbxv3-dcpext-e6e1ea56.macho` | TBX_ATCPHY TBX_DCPEXT | proxy bring-up only, no sheet | 880d5d300c2cb908642e53640a06d8f17fd07efc10bca219ee4ae285325ba46a |
+| `m1n1-tbxv3-coldplug-e6e1ea56.macho` | + TBX_COLDPLUG | **candidate, kit TBX-V3-ATT2** | 90189ada1e7e23658a712d21372c10599198c2675d49dba4277c5799ebd01540 |
+| `m1n1-tbxv3-mirror-e6e1ea56.macho` | + TBX_MIRROR | next after the kit passes | 74089d825914ef7a8f2cd3dc05c9a38a159b0a2c34a806dc8151e21b7ec8424c |
+| `m1n1-tbxv3-noscale-e6e1ea56.macho` | + TBX_MIRROR_NOSCALE | mirror fallback | 6cfc72ff2830ab3b9c3fc204248e1ed6e99e3be3ecf19af9af4b4cd7d2315096 |
+
+None of the five has run on hardware as a TBX image.
+
+### Superseded: launch-contract v2 line (base 81c450e2, standing-v2 flags: GPU + Wi-Fi)
 
 Branch `tbx/v2-flags`, commit 23f56b94, dir `TBX-S1m-v2/` (its `build.sh` is the exact script).
 
@@ -19,9 +34,9 @@ Branch `tbx/v2-flags`, commit 23f56b94, dir `TBX-S1m-v2/` (its `build.sh` is the
 |---|---|---|---|
 | `m1n1-tbxv2-off-23f56b94.macho` | none | identity proof: equals standing-v2 | 68993d140c8fe68b24470f9c920698ca955dae1acdb6e6f40bd10919c6be2920 |
 | `m1n1-tbxv2-dcpext-23f56b94.macho` | TBX_ATCPHY TBX_DCPEXT | proxy bring-up only, no sheet | d27acac59ed9b80f5f7a224cef2bb45b39471f5ad44527bd23ba3b883cf02586 |
-| `m1n1-tbxv2-coldplug-23f56b94.macho` | + TBX_COLDPLUG | **candidate R1, R2** | 9393127258a52d86970c86cf84f5f4ce08a98119d779ecc4c459f3952e29b4b2 |
-| `m1n1-tbxv2-mirror-23f56b94.macho` | + TBX_MIRROR | **candidate R3** | 4d6aa454048378a8a7a58caa95cd526435fc719c835bf48db20632aa632e0bde |
-| `m1n1-tbxv2-noscale-23f56b94.macho` | + TBX_MIRROR_NOSCALE | **candidate R3 fallback** | 6697bc2a53b14a0d47c62c33ad406c7c21985bb5f4b6fcbbbdd8dd2bd7c070d3 |
+| `m1n1-tbxv2-coldplug-23f56b94.macho` | + TBX_COLDPLUG | never run; superseded | 9393127258a52d86970c86cf84f5f4ce08a98119d779ecc4c459f3952e29b4b2 |
+| `m1n1-tbxv2-mirror-23f56b94.macho` | + TBX_MIRROR | never run; superseded | 4d6aa454048378a8a7a58caa95cd526435fc719c835bf48db20632aa632e0bde |
+| `m1n1-tbxv2-noscale-23f56b94.macho` | + TBX_MIRROR_NOSCALE | never run; superseded | 6697bc2a53b14a0d47c62c33ad406c7c21985bb5f4b6fcbbbdd8dd2bd7c070d3 |
 
 Intermediate builds of d681720b and a8e38063 (same flags) were not kept as candidates: d681720b's
 flags-off build failed (`dptx_phy.h` nesting), a8e38063's flags-off `afk.o` differed (assert line
@@ -58,11 +73,14 @@ Branch `tbx/kmd-second-target` (from pkg/next 04fe217c2, the source of the accep
 30.0.2481.0 per EXP2481; pkg/next has not moved since). Builder directory `tbx-kmd-gate`,
 `gate.ps1`: WDK 26100, ARM64 Release, `/W4 /WX`, code analysis; flag on = the vcxproj patched with
 `APPLE_AGX_EXTERNAL_DISPLAY_VIDPN=1` (tlog count is the evidence), `AppleAgxVersionBuild=9999`.
+500854f78 is branch `tbx/kmd-ext-3113` on 6e3741e7d (package 30.0.3113.0), built with MSBuild 17.14 by `kmdgate/gate7.ps1`.
 None of these `.sys` files is a candidate: a bench package needs the GPU line's packaging,
 version and signing.
 
 | Source | Flag | `.sys` bytes | sha256 of `.sys` |
 |---|---|---|---|
+| 500854f78 | on (137 units) | 744,448 | 14c0cef68796634e63ed3b589a305c803889ed5b0c2b5e1a59879248604807b2 |
+| 500854f78 | off (0 units) | 729,968 | 3a6519508f5ecece7c4c6f1de13198d1eeae665f8cf939547ea513161120fc5f |
 | fedbee6ce | on (137 units) | 724,296 | 2cbced63e10659cd705f944c852da2048d0cf957effa6801b21ee26eed27d68a |
 | fedbee6ce | off (0 units) | 708,792 | b75f1d6a58634591c6abda8e9f31a1571f5ea53187f4806452f88ac5798e0f4b |
 | c6c876be8 | on / off | 722,216 / 708,792 | not recorded |

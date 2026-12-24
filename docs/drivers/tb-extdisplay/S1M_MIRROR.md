@@ -352,6 +352,10 @@ way on 81c450e2. `hv_launch_budget_contract_test` passes.
   guest-RAM region's `size` and the guest-RAM mapping's `size` are smaller by
   exactly `ALIGN_UP(W x H x 4, 16 KiB)` of the cold-plug mode (3440x1440:
   0x12e8000). Any other difference except `adt.sha256` is a stop.
+  *Correction (2026-12-24):* a fourth field moves. The unmapped mapping above
+  guest RAM (m1n1's top-of-RAM allocations) starts lower and grows by the same
+  amount (`ipa` minus, `size` plus). `contract_tbx_check.py` in the kit
+  `.local/tbx/TBX-V3-ATT2` checks all four.
 - R1 is proxy-only: no `run_uefi`, no contract record.
 
 ### What the sheets become
