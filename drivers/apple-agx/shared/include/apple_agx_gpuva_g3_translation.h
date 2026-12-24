@@ -56,7 +56,21 @@ typedef struct _APPLE_AGX_GPUVA_G3_LEAF_WORK {
   unsigned int On;
   unsigned long long Allocated, Refused;
   unsigned long long Updates[2], Bytes[2], Ticks[2];
+  /* Receipt only (Wom1PagingPhaseReceipt), of every UpdatePageTable that got
+   * past its waits: how many, and the clock's ticks in each part. */
+  unsigned long long PhaseUpdates, Phase[7];
 } APPLE_AGX_GPUVA_G3_LEAF_WORK;
+/* Phase[]: a new table checked, cleared and registered; pool placement (page
+ * commits); frame references; leaves published (broker calls); old mappings
+ * released and the records written; the table copied back to VidMm's page;
+ * everything from the lock to its release. */
+#define APPLE_AGX_GPUVA_G3_PHASE_TABLE 0
+#define APPLE_AGX_GPUVA_G3_PHASE_PLACE 1
+#define APPLE_AGX_GPUVA_G3_PHASE_FRAMES 2
+#define APPLE_AGX_GPUVA_G3_PHASE_PUBLISH 3
+#define APPLE_AGX_GPUVA_G3_PHASE_RECORD 4
+#define APPLE_AGX_GPUVA_G3_PHASE_MIRROR 5
+#define APPLE_AGX_GPUVA_G3_PHASE_ALL 6
 
 typedef struct _APPLE_AGX_GPUVA_G3_NATIVE_LEAF {
   unsigned long long GpuVa;
