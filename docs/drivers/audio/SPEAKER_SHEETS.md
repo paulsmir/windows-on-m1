@@ -377,7 +377,7 @@ the machine for S2 and later.
   drops SDZ within 250 ms + 50 ms, then the operator card's hang procedure; then reinstall 0.1.12.18 or the default
   package.
 
-## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.20; architect order after EXP2780)
+## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.21; architect order after EXP2780)
 
 - **WHY THIS HYPOTHESIS:**
   1. EXP2780 (0.1.12.19, 1a) proved that the capture works: 203 chunks, 48000.1 frames/s, ADMAC errors 0,
@@ -386,7 +386,8 @@ the machine for S2 and later.
      at -40 dB. The S-SENSE pass lines above therefore cannot return "clean".
   3. Harmonic bins resolve about 0.2 % per harmonic at -40 dB. The amps-off chunks of the right amp carried
      transients (R I up to 507, R V up to 212 LSB).
-- **Package 0.1.12.20** = 0.1.12.19 plus receipts only (SpkSenseRcpt v2, 1288 bytes):
+- **Package 0.1.12.21** (the package of this sitting; 0.1.12.20 was never run and is replaced by it) = 0.1.12.20 plus
+  the protection shadow below. 0.1.12.20 = 0.1.12.19 plus receipts only (SpkSenseRcpt v2, 1288 bytes):
   - every sense chunk is tagged with the amp state. A chunk is ACTIVE only when the amps were ACTIVE at its
     completion and at the previous completion, with no state change or volume write in between;
   - the floor, rails and distortion lines are judged from ACTIVE chunks only; the all-chunk values are printed beside
