@@ -2991,7 +2991,8 @@ static VOID WlanTxBlock(_In_ PWLAN_CONTEXT w, _In_ USHORT Flow)
 
 /* 0.1.75.0, <= DISPATCH: let a stopped sender go on once a useful batch fits.  Called when slots come back
  * (TX_STATUS) and when Windows asks for a notification: whichever is second sees both, so no wake-up is lost.
- * Blocked is cleared before the notification, so a pass that stops again sets it anew */
+ * TxBlocked is cleared only by the next pass: a notification the framework does not take is then repeated when
+ * it asks again */
 static BOOLEAN WlanTxWake(_In_ PWLAN_QUEUE Q)
 {
     PWLAN_CONTEXT w = WlanGetContext(Q->Device);
@@ -3001,7 +3002,6 @@ static BOOLEAN WlanTxWake(_In_ PWLAN_QUEUE Q)
         return FALSE;
     if (!(InterlockedCompareExchange(&Q->Notify, 0, 1) == 1))
         return FALSE;
-    InterlockedExchange(&w->TxBlocked, 0);
     InterlockedIncrement(&w->TxWakes);
     NetTxQueueNotifyMoreCompletedPacketsAvailable(Q->Queue);
     return TRUE;
@@ -3169,6 +3169,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
     NET_RING *pr = NetRingCollectionGetPacketRing(Q->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(Q->Rings);
     LONG gen = Q->Gen & 0x7fff;
+    InterlockedExchange(&w->TxBlocked, 0);           /* 0.1.75.0: set again below if this pass stops too */
     while (pr->NextIndex != pr->EndIndex) {
         UINT32 idx = pr->NextIndex;
         NET_PACKET *pkt;
@@ -3275,10 +3276,10 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
             Q->Done[idx] = 1;
         } else {
             InterlockedIncrement(&w->TxPosted);
-            if (early)
+            if (early) {
                 Q->Done[idx] = 1;
-            if (early)
                 InterlockedIncrement(&w->TxEarlyReturned);
+            }
             /* 0.1.17.0: Windows' exemption action of every EAPOL frame, in handshake order */
             if (t.eth[12] == 0x88 && t.eth[13] == 0x8e)
                 BcmBusTrace(bus, BCM_KT_TX_EXEMPT, bcm_eapol_key_class(bounce + t.payload_off, t.payload_len), exAction);
