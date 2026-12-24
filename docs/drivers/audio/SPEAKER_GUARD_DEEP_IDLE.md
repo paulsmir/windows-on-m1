@@ -1,7 +1,20 @@
 # Speaker guard on the standing m1n1 with deep idle: safety design (2026-12-24)
 
-**Status:** design only. No m1n1 code changed, nothing merged, nothing run. Base: standing m1n1 c8caa0c4 (HV_DEEP_WFI=1);
-guard source: bcdca88a (SDZ guard page, layout 5, SPEAKER_STAGE3 sections 4.3 to 4.7b).
+**Status (2026-12-24, late evening):** the guard is merged onto the standing m1n1 on branch `audio/guard-standing-c8caa0c4`,
+offline, behind its build flags; layer 4 is written there behind its own flag, default off (section 7). Nothing has run on
+hardware. Base: standing m1n1 c8caa0c4 (HV_DEEP_WFI=1); guard source: bcdca88a (SDZ guard page, layout 5,
+SPEAKER_STAGE3 sections 4.3 to 4.7b).
+
+| Image from m1n1 `4e261f5a` (standing flags plus) | sha256 | |
+|---|---|---|
+| nothing | 750619fa | the standing image, byte for byte |
+| headphone flags | a41c5572 | the earlier headphone image, byte for byte |
+| guard page | 876f8529 | cannot raise SDZ |
+| release level, no watchdog | 90d06dc0 | same image before and after the watchdog commit |
+| release level, `APPLE_AUDIO_SDZ_WDT=measure` | a8a08971 | writes no watchdog register |
+| release level, `APPLE_AUDIO_SDZ_WDT=1` | 46a9675f | **not for hardware** before 7.4 |
+
+The last four images also have the AP GPIO filter in deny mode, as in EXP2768.
 
 **Answer:** deep idle does not remove the event that keeps the guard alive. The guard needs no new wake source. A guest
 that hangs with the amps on is muted after at most **about 255 ms**, or **about 265 ms** when the tick CPU is stuck too.
@@ -75,11 +88,9 @@ Lease L: at most 250 ms; with the volume open on evidence, at most the evidence 
    `HV_C1_PROXY` branch, so it runs exactly when a session starts.
 3. **New, small: clock stop as the second switch.** After a drop m1n1 reads the pin word back. If it is still high, m1n1
    clears the speaker cluster's clock-generator enable once. Not on every drop: the driver owns that cluster.
-4. **New, for the unbounded case: SoC watchdog while a grant is live** (decision D7 of section 4.7b). A grant arms it for
-   500 ms, the guard tick re-arms it every 10 ms, and a drop or quiesce disarms it. If all of EL2 dies, the SoC resets
-   within 500 ms.
+4. **New, for the unbounded case: SoC watchdog while a grant is live** (decision D7 of section 4.7b). If all of EL2 dies,
+   the SoC resets within 500 ms. Where it is restarted, who stops it, and the margin: section 7.
    - Price: that hang becomes a reset, so its state is lost for debugging.
-   - It shares the one watchdog with the reset (3 s) and power-off holds, so one owner function must arbitrate.
    - Open: the level of pin 181 after a SoC reset is not recorded. If it floats high, the stopped clocks are what mutes.
 
 Layers 1 and 2 are enough for the supervised steps at or below -30 dB. Layer 4 is a condition for unattended playback at
@@ -96,3 +107,82 @@ normal volume.
    amp returns to ACTIVE by itself.
 
 **Stop line:** an uncovered gap above 40 ms, or a pin that reads high after a drop, ends the speaker work until explained.
+
+## 7. SoC watchdog while the speakers are released
+
+Flag `APPLE_AUDIO_SDZ_WDT`: absent (default) = not built; `measure` = the same logic and receipts, no register write;
+`1` = armed. It needs level RELEASE. **Not to be armed before the measurement below has run.**
+
+### 7.1 Where it is restarted: the poll, not the tick
+
+The first idea was to restart it in the guard tick on CPU0. The sources rule that out: CPU0 can legitimately stay away
+longer than any useful alarm.
+
+| What keeps CPU0 away from its tick | Longest time | Source |
+|---|---|---|
+| Measured, idle and 2 min of CPU and disk load, no host session | 0.34 ms | EXP2762, EXP2764 (`gap_max_clr`) |
+| Broker lock held under GPU load, longest in 64 bench logs (EXP32xx) | 29.7 ms (page pool), 16.9 ms (retained RAM) | `BROKERLOCK split`, `h` maxima; EXP3245, EXP3212 |
+| Forwarded PCIe access that the device never completes | **no bound** in the standing build; 16 to 55 ms only with APCIE_BAR_BOUND | `hv_apcie_ecam.c`, EXP2579 |
+| One CPU on its own before the others start (storage hand-off) | 107 to 160 ms | boot figures of EXP2762, EXP2764, EXP2768 |
+| xHCI hand-off reset | up to 1 s | `hv_vgic.c`, `poll32(..., 1000000)` |
+| A print with the USB ring full and no host reading it | **no bound** | `usb_dwc3_queue`, `while (count)` |
+| Host session | 2.06 s in EXP2762, otherwise as long as the host wants | EXP2762 |
+
+With a 500 ms alarm the tick has a margin below 1: pulling the USB cable at the wrong moment would reset a healthy Mac.
+A longer alarm does not help, because three rows have no bound.
+
+**The poll has the margin.** It is the first statement of every EL2 entry on every CPU, and it also runs inside every lock
+wait. While one CPU is away, the others keep polling: 100 Hz from their own timer, more than 1 kHz while they wait for the
+lock. The watchdog then answers the right question, "is there any CPU left that could still mute?".
+
+| Restart by the poll of any CPU | Time | Factor to 500 ms |
+|---|---|---|
+| Two CPUs online (the minimum for a grant), one of them away: the other polls at 100 Hz | 10 ms, plus the 25 ms restart spacing | **14** |
+| Measured per CPU, worst of eight, EXP2764 | 10.016 ms | 14 with the spacing |
+
+500 ms therefore stays, at the other place. These poll gaps were measured without deep idle and without GPU load.
+
+### 7.2 Who stops it
+
+It stops with every SDZ low write, so with every quiesce, before that path does anything slow.
+
+| Path | What stops it |
+|---|---|
+| Driver stops playback; lease ends; link goes off | the drop, the expiry poll, the guard tick |
+| Host session (proxy), console flush, EL2 stage-2 edit | the quiesce that is the first statement of each |
+| Chainload, `p.reboot()`, guest exit, EL2 panic or assert | the latching quiesce at the start of the path |
+| Ordered restart and power-off (PSCI) | the PSCI latch, then the reset path arms its own 3 s, or 150 s for the off hold |
+| Windows bugcheck and crash dump | the driver no longer renews. All CPUs still take their HV timer, so a poll mutes and stops the watchdog within the lease (<= 250 ms). Writing the dump takes longer, and runs without the watchdog |
+| Panel swaps, SMC, SoC performance steps | nothing to stop: these are short EL2 stays on one CPU, the others poll |
+
+- A poll restarts it only while the lease is live. Past the deadline nothing restarts it, so a mute that fails also ends in
+  the reset.
+- No watchdog registers known at boot means no release at all.
+
+### 7.3 Who else uses it
+
+Four users, none during a normal guest run: the boot code (off), the audio platform plan in `hv_init` (10 s, before the
+guest), the PSCI reset (3 s) and the power-off hold (150 s, build flag). `hv_wdt.c` is a software watchdog and does not
+touch it. Mu's GTDT publishes no watchdog (`WATCHDOG_COUNT 0`), so Windows is not told of one.
+`hv_sdz_dog_contract_test.py` pins this list.
+
+**A conflict that had to be solved:** the PSCI path runs without the big lock. A CPU that lowers the pin at the same moment
+could have switched off the 3 s reset alarm that another CPU had just armed. The guard now marks the registers as busy
+while it writes them; the PSCI latch waits for that, and no start is possible after the latch.
+
+### 7.4 Before anyone arms it
+
+1. Build with `APPLE_AUDIO_SDZ_WDT=measure` and run it with the first supervised release run (deep idle on, GPU load, one
+   host session, one ordered restart). Line to read: `HV: audio SDZ guard soc-wdt measure-only ... gap_max=`.
+   Pass: `gap_max` <= 125 ms (factor 4), `stuck=0`, `starts` equal to `stops` after the last drop.
+2. Record the level of pin 181 at the first m1n1 entry after a watchdog reset (the boot line `SDZ boot word`).
+3. Only then a build with `=1`, supervised.
+
+**Unattended playback stays forbidden until steps 1 and 2 are recorded.**
+
+### 7.5 Later SoCs
+
+m1n1's tick policy runs the secondary CPUs of a chip with ECV at 1 Hz instead of 100 Hz (the T8103 has no ECV: boot log of
+EXP3270). Their poll would then mute up to one second late. The guard's cadence check looked only at the tick CPU; it now
+covers the secondaries, so such a machine is refused a release until its secondaries tick at 25 Hz or more while a grant
+is live.
