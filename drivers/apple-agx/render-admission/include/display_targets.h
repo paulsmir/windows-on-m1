@@ -21,6 +21,14 @@
  * instance, there is one source, one child (internal panel, ChildUid 0) and
  * only the path 0 -> 0. */
 
+/* The external display pages (TBX-S1p-b, INSTANCE_PAGE_S1PB.md on the TBX
+ * line): one optional memory resource of the GPU device.  Mu publishes it
+ * only when m1n1 advertises external instances; the resource checks at
+ * StartDevice take it with or without the switch. */
+#define ADMISSION_DISPLAY_INSTANCE_BASE 0x300030000ull
+#define ADMISSION_DISPLAY_INSTANCE_SIZE 0x10000u
+#define ADMISSION_DISPLAY_INSTANCE_STRIDE 0x4000u
+
 #define ADMISSION_DISPLAY_TARGETS_MAX 4u
 #define ADMISSION_DISPLAY_MODES_MAX 32u
 #define ADMISSION_DISPLAY_EDID_BLOCK 128u
@@ -65,6 +73,14 @@ typedef struct _ADMISSION_DISPLAY_CHILD {
   ADMISSION_DISPLAY_OUTPUT Output;
   unsigned int Instance; /* broker instance that scans this target */
 } ADMISSION_DISPLAY_CHILD;
+
+/* Displays (panel included) advertised in the panel broker's capabilities
+ * bits 19:16; 1 = no external pages, and they must not be touched. */
+unsigned int AdmissionDisplayInstancesAdvertised(unsigned int Capabilities);
+/* The count to use: the page's INSTANCE register must agree with the
+ * capabilities, else 1. */
+unsigned int AdmissionDisplayInstanceCount(unsigned int Capabilities,
+                                           unsigned int InstanceRegister);
 
 /* StartDevice: Count = 1 unless SwitchOn and Instances > 1 (capped). */
 void AdmissionDisplayTargetsInit(ADMISSION_DISPLAY_TARGETS *Targets, unsigned int SwitchOn,

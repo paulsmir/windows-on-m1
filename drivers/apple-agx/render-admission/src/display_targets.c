@@ -2,6 +2,19 @@
 
 static unsigned int MinU(unsigned int A, unsigned int B) { return A < B ? A : B; }
 
+unsigned int AdmissionDisplayInstancesAdvertised(unsigned int Capabilities) {
+  unsigned int count = (Capabilities >> 16) & 0xfu;
+  return count > 1u ? count : 1u;
+}
+
+unsigned int AdmissionDisplayInstanceCount(unsigned int Capabilities,
+                                           unsigned int InstanceRegister) {
+  unsigned int count = AdmissionDisplayInstancesAdvertised(Capabilities);
+  if ((InstanceRegister & 0xffu) != 1u || ((InstanceRegister >> 8) & 0xffu) != count)
+    return 1u;
+  return count;
+}
+
 void AdmissionDisplayTargetsInit(ADMISSION_DISPLAY_TARGETS *Targets, unsigned int SwitchOn,
                                  unsigned int Instances, unsigned int Clone,
                                  const ADMISSION_DISPLAY_MODE *PanelMode) {

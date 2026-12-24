@@ -383,7 +383,22 @@ static void TestVsync(void) {
   CHECK(!AdmissionDisplayVsyncDeadline(&v, &d));
 }
 
+static void TestInstancePresence(void) {
+  /* today's m1n1: capabilities without a count, whatever the page says */
+  CHECK(AdmissionDisplayInstancesAdvertised(0x000001ffu) == 1u);
+  CHECK(AdmissionDisplayInstanceCount(0x000001ffu, 0x0201u) == 1u);
+  CHECK(AdmissionDisplayInstancesAdvertised(0x000101ffu) == 1u);
+  CHECK(AdmissionDisplayInstancesAdvertised(0x000201ffu) == 2u);
+  CHECK(AdmissionDisplayInstancesAdvertised(0xfff201ffu) == 2u);
+  CHECK(AdmissionDisplayInstanceCount(0x000201ffu, 0x0201u) == 2u);
+  /* disagreement, RAZ page, or a page that is not instance 1 */
+  CHECK(AdmissionDisplayInstanceCount(0x000201ffu, 0x0301u) == 1u);
+  CHECK(AdmissionDisplayInstanceCount(0x000201ffu, 0u) == 1u);
+  CHECK(AdmissionDisplayInstanceCount(0x000201ffu, 0x0202u) == 1u);
+}
+
 int main(void) {
+  TestInstancePresence();
   TestDefaultIsToday();
   TestEdid();
   TestMerge();

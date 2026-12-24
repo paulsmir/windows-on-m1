@@ -576,6 +576,7 @@ static BOOLEAN AdmissionG3FirmwareResourcesPresent(
   ULONG seen = 0u;
   ULONG edge_interrupts = 0u;
   ULONG level_interrupts = 0u;
+  BOOLEAN display_instances = FALSE;
   if (context == NULL)
     return FALSE;
   resources = context->DeviceInformation.TranslatedResourceList;
@@ -589,6 +590,12 @@ static BOOLEAN AdmissionG3FirmwareResourcesPresent(
     if (descriptor->Type == CmResourceTypeMemory) {
       ULONGLONG start = (ULONGLONG)descriptor->u.Memory.Start.QuadPart;
       ULONG length = descriptor->u.Memory.Length;
+      /* TBX-S1p-b: optional, never one of the five mandatory ranges. */
+      if (start == ADMISSION_DISPLAY_INSTANCE_BASE &&
+          length == ADMISSION_DISPLAY_INSTANCE_SIZE && !display_instances) {
+        display_instances = TRUE;
+        continue;
+      }
       if (start == J313_AGX_G2_SGX_MMIO_BASE &&
           length == J313_AGX_G2_SGX_MMIO_SIZE)
         bit = 1u << 0;

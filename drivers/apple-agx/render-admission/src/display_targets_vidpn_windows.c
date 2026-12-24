@@ -597,7 +597,6 @@ NTSTATUS AdmissionDisplayExternalVisibility(ADMISSION_CONTEXT *Context, ULONG So
  * pool, mapped by m1n1 into the external pipe's DARTs, BROKER_EXT_ABI
  * 8.5) and presents the flips of source k. */
 
-#define ADMISSION_INSTANCE_STRIDE 0x4000u
 #define ADMISSION_INSTANCE_BLOCK 0x200u
 #define ADMISSION_INSTANCE_IRQ_HOTPLUG (1u << 2) /* AXD_IRQ_HOTPLUG */
 #define ADMISSION_INSTANCE_IRQ_NO_SWAP (1u << 4) /* AXD_IRQ_NO_SWAP: set with LATCHED */
@@ -608,7 +607,7 @@ NTSTATUS AdmissionDisplayExternalVisibility(ADMISSION_CONTEXT *Context, ULONG So
 #define ADMISSION_INSTANCE_REGISTER_MS 2000ULL
 
 static volatile UCHAR *InstanceBlock(struct _ADMISSION_DISPLAY_INSTANCE *I) {
-  return I->Adapter->DisplayInstancePages + (SIZE_T)(I->Instance - 1u) * ADMISSION_INSTANCE_STRIDE;
+  return I->Adapter->DisplayInstancePages + (SIZE_T)(I->Instance - 1u) * ADMISSION_DISPLAY_INSTANCE_STRIDE;
 }
 
 static BOOLEAN InstanceOffset(APPLE_AGX_SCANOUT_U32 Offset, APPLE_AGX_SCANOUT_U32 Width,

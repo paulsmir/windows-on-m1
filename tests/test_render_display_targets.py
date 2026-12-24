@@ -100,6 +100,20 @@ class RenderDisplayTargetsTests(unittest.TestCase):
         project = (DRIVER / "AppleAgxRenderAdmission.vcxproj").read_text()
         self.assertNotIn("APPLE_AGX_EXTERNAL_DISPLAY_VIDPN", project)
 
+    def test_pages_are_touched_only_when_advertised(self):
+        # An m1n1 without instance pages does not trap 0x300030000: the count
+        # in the panel broker's capabilities is checked before the mapping.
+        source = (DRIVER / "src/display_targets_windows.c").read_text()
+        start = source[source.index("VOID AdmissionDisplayTargetsStart("):]
+        start = start[:start.index("\n}\n")]
+        gate = start.index("AdmissionDisplayInstancesAdvertised(capabilities) > 1u")
+        self.assertLess(start.index("PanelCapabilities(Context)"), gate)
+        self.assertLess(gate, start.index("MmMapIoSpaceEx("))
+        self.assertLess(gate, start.index("InstanceRead("))
+        # both StartDevice resource checks take the optional range
+        for name in ("lifecycle.c", "backend_platform_windows.c"):
+            self.assertIn("ADMISSION_DISPLAY_INSTANCE_BASE", (DRIVER / "src" / name).read_text(), name)
+
     def test_external_software_vsync(self):
         # Review finding 6: a committed external target gets a vsync per
         # period without flips.  The ISR latch restarts the grid, the commit

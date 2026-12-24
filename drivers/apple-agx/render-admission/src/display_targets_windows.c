@@ -3,19 +3,17 @@
  *
  * Behind Wom1ExternalDisplays (REG_DWORD 1 in the device key), default off.
  * External instances come from the m1n1 broker instance pages: one ACPI
- * memory resource of the GPU device at APPLE_AGX_DISPLAY_INSTANCE_BASE
+ * memory resource of the GPU device at ADMISSION_DISPLAY_INSTANCE_BASE
  * (provisional IPA 0x300030000, IPA-GSIV registry), instance k (k >= 1) at
- * +(k - 1) * APPLE_AGX_DISPLAY_INSTANCE_STRIDE.  The connector block layout
+ * +(k - 1) * ADMISSION_DISPLAY_INSTANCE_STRIDE.  The connector block layout
  * is the TBX broker ABI v2 (BROKER_EXT_ABI.md section 7; model
  * drivers/apple-extdisplay/common/include/axd_extconn.h on the TBX line).
- * Without the switch, the resource, or a valid page the driver keeps one
- * source and one child, exactly as before. */
+ * Without the switch, the resource, the count in the panel broker's
+ * capabilities (checked before the pages are touched: an m1n1 without them
+ * does not trap the range), or a page that agrees with it, the driver keeps
+ * one source and one child, exactly as before. */
 #include "render_admission.h"
 #include "display_targets.h"
-
-#define APPLE_AGX_DISPLAY_INSTANCE_BASE 0x300030000ULL
-#define APPLE_AGX_DISPLAY_INSTANCE_SIZE 0x10000ULL
-#define APPLE_AGX_DISPLAY_INSTANCE_STRIDE 0x4000ULL
 
 /* Connector block, ABI v2 */
 #define AXD_REG_MAGIC 0x200u
@@ -36,14 +34,14 @@
 
 static ULONG InstanceRead(ADMISSION_CONTEXT *Context, ULONG Instance, ULONG Offset) {
   volatile UCHAR *page = (volatile UCHAR *)Context->DisplayInstancePages +
-                         (SIZE_T)(Instance - 1u) * (SIZE_T)APPLE_AGX_DISPLAY_INSTANCE_STRIDE;
+                         (SIZE_T)(Instance - 1u) * (SIZE_T)ADMISSION_DISPLAY_INSTANCE_STRIDE;
   return READ_REGISTER_ULONG((volatile ULONG *)(page + Offset));
 }
 
 static VOID InstanceWrite(ADMISSION_CONTEXT *Context, ULONG Instance, ULONG Offset,
                           ULONG Value) {
   volatile UCHAR *page = (volatile UCHAR *)Context->DisplayInstancePages +
-                         (SIZE_T)(Instance - 1u) * (SIZE_T)APPLE_AGX_DISPLAY_INSTANCE_STRIDE;
+                         (SIZE_T)(Instance - 1u) * (SIZE_T)ADMISSION_DISPLAY_INSTANCE_STRIDE;
   WRITE_REGISTER_ULONG((volatile ULONG *)(page + Offset), Value);
 }
 
@@ -83,8 +81,8 @@ static BOOLEAN InstanceResourceAssigned(ADMISSION_CONTEXT *Context) {
     for (partialIndex = 0u; partialIndex < full->PartialResourceList.Count; ++partialIndex) {
       PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &full->PartialResourceList.PartialDescriptors[partialIndex];
       if (d->Type == CmResourceTypeMemory &&
-          (ULONGLONG)d->u.Memory.Start.QuadPart == APPLE_AGX_DISPLAY_INSTANCE_BASE &&
-          d->u.Memory.Length == (ULONG)APPLE_AGX_DISPLAY_INSTANCE_SIZE)
+          (ULONGLONG)d->u.Memory.Start.QuadPart == ADMISSION_DISPLAY_INSTANCE_BASE &&
+          d->u.Memory.Length == ADMISSION_DISPLAY_INSTANCE_SIZE)
         return TRUE;
     }
   }
@@ -131,9 +129,18 @@ static BOOLEAN RefreshInstance(ADMISSION_CONTEXT *Context, ULONG Instance) {
              ? TRUE : FALSE;
 }
 
+/* The panel scan-out block's capabilities; 0 without the broker. */
+static ULONG PanelCapabilities(ADMISSION_CONTEXT *Context) {
+  if (Context->BrokerBase == NULL)
+    return 0u;
+  return READ_REGISTER_ULONG(
+      (volatile ULONG *)(Context->BrokerBase + APPLE_AGX_SCANOUT_MMIO_OFFSET +
+                         APPLE_AGX_SCANOUT_REG_CAPABILITIES));
+}
+
 VOID AdmissionDisplayTargetsStart(ADMISSION_CONTEXT *Context, ULONG *Sources, ULONG *Children) {
   ADMISSION_DISPLAY_MODE panel;
-  ULONG instances = 1u, k;
+  ULONG instances = 1u, capabilities, k;
   PHYSICAL_ADDRESS base;
 
   RtlZeroMemory(&panel, sizeof(panel));
@@ -142,16 +149,17 @@ VOID AdmissionDisplayTargetsStart(ADMISSION_CONTEXT *Context, ULONG *Sources, UL
   panel.RefreshMilliHz = 60000u;
   Context->DisplayInstancePages = NULL;
   KeInitializeSpinLock(&Context->DisplayTargetsLock);
-  if (AdmissionExternalDisplaysRequested(Context) && InstanceResourceAssigned(Context)) {
-    base.QuadPart = (LONGLONG)APPLE_AGX_DISPLAY_INSTANCE_BASE;
+  capabilities = PanelCapabilities(Context);
+  if (AdmissionExternalDisplaysRequested(Context) && InstanceResourceAssigned(Context) &&
+      AdmissionDisplayInstancesAdvertised(capabilities) > 1u) {
+    base.QuadPart = (LONGLONG)ADMISSION_DISPLAY_INSTANCE_BASE;
     Context->DisplayInstancePages = (volatile UCHAR *)MmMapIoSpaceEx(
-        base, (SIZE_T)APPLE_AGX_DISPLAY_INSTANCE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        base, (SIZE_T)ADMISSION_DISPLAY_INSTANCE_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
     if (Context->DisplayInstancePages != NULL &&
         InstanceRead(Context, 1u, AXD_REG_MAGIC) == AXD_MAGIC &&
         InstanceRead(Context, 1u, AXD_REG_VERSION) == AXD_VERSION)
-      instances = (InstanceRead(Context, 1u, AXD_REG_INSTANCE) >> 8) & 0xffu;
-    if (instances < 1u)
-      instances = 1u;
+      instances = AdmissionDisplayInstanceCount(
+          capabilities, InstanceRead(Context, 1u, AXD_REG_INSTANCE));
   }
 #if !defined(APPLE_AGX_EXTERNAL_DISPLAY_VIDPN)
   /* Fail closed until the VidPN, present and vsync DDIs accept target 1
@@ -186,7 +194,7 @@ VOID AdmissionDisplayTargetsQuiesce(ADMISSION_CONTEXT *Context) {
 VOID AdmissionDisplayTargetsStop(ADMISSION_CONTEXT *Context) {
   if (Context->DisplayInstancePages != NULL)
     MmUnmapIoSpace((PVOID)Context->DisplayInstancePages,
-                   (SIZE_T)APPLE_AGX_DISPLAY_INSTANCE_SIZE);
+                   (SIZE_T)ADMISSION_DISPLAY_INSTANCE_SIZE);
   Context->DisplayInstancePages = NULL;
 }
 

@@ -3024,6 +3024,7 @@ static NTSTATUS AdmissionPlatformValidateResources(
   ULONG memory_count = 0u;
   ULONG edge_count = 0u;
   ULONG level_count = 0u;
+  BOOLEAN display_instances = FALSE;
   ULONG seen = 0u;
   ULONG full_index;
   if (Context == NULL)
@@ -3043,6 +3044,12 @@ static NTSTATUS AdmissionPlatformValidateResources(
             (ULONGLONG)descriptor->u.Memory.Start.QuadPart;
         ULONG length = descriptor->u.Memory.Length;
         ULONG bit = 0u;
+        /* TBX-S1p-b: optional, never one of the five mandatory ranges. */
+        if (start == ADMISSION_DISPLAY_INSTANCE_BASE &&
+            length == ADMISSION_DISPLAY_INSTANCE_SIZE && !display_instances) {
+          display_instances = TRUE;
+          continue;
+        }
         if (start == J313_AGX_G2_SGX_MMIO_BASE &&
             length == J313_AGX_G2_SGX_MMIO_SIZE)
           bit = 1u << 0;
