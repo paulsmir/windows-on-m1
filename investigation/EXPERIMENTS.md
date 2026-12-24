@@ -110571,3 +110571,54 @@ EXP3257 HARDWARE ACTUAL 2026-12-24T02:56:12Z: VALID. All three levers GAIN by th
 - LIMITS: 3 degrees of freedom; a lever without effect passes a limit in about 6 of 100 cases, and EB is at about 4.3 standard errors. EB has no exact output gate yet; KIT-FLAG1 brings it at 603:5.
 - end=ROLLBACK, 3104 staged, guard ACCEPT, binds at the next boot.
 - NEXT (architect): KIT-FLAG1 with the exact gate for EB, then one KEEP boot with everything that gained on by default.
+
+EXP3258 HARDWARE BEFORE 2026-12-24T03:06:23Z:
+KIT-FLAG1 (in-run kernel list): what does a byte of threadgroup memory cost on 7aa43c6c, and does early break give the exact output? Diagnostic, frame-switched mode, never a promotion.
+- VARIABLE CHANGED: package 30.0.3091.0 (e102efb22, diagnostic) and in it the binary of 7aa43c6c, a new one every frame. No other kernel changes.
+- REGISTERED BEFORE THE RUN (architect, handoff-c0/REGISTER.md):
+  WHY THIS HYPOTHESIS:
+  1. Each plane test loads 28 bytes of threadgroup memory in our code and 19 in Apple's. The whole difference is three flag words that only ever hold 0 or 1.
+  2. Fewer threadgroup operations gained before on this shader: shared store vectorize 0.105 to 0.107 ms (EXP3222, EXP3229). That was operations, not bytes. No run has priced bytes alone.
+  3. About 0.10 ms of the gap to Apple's code is still unexplained (note C0-NEXT).
+  WINDOWS CONTRACT: groupshared words are private to the shader. Their layout may change if every load returns the same value.
+  AGX/ASAHI CONTRACT: threadgroup_load/store take i8, i16 and i32. Narrow loads zero-extend into 16-bit registers (Mesa maps u2u16 and u2u32 of 8 bits to a plain move).
+  TRANSLATION: 16 loads `i32 xyz` become `i8 xyz` or `i16 xyz`, 9 stores follow, 48 selects read a 16-bit register. Everything else keeps its place.
+  WHAT IS STILL UNKNOWN: whether the hardware charges by byte, by operation, or by 16-byte line. Only a timing run answers that.
+  | # | entry | code | registers | instructions | waits | bytes per plane test |
+  |---|---|---|---|---|---|---|
+  | 0 | A | the driver's own code | | | | |
+  | 1, 4 | DEM, DEMb (same file) | the EXP3229 file, comparison base | 72 | 1084 | 36 | 28 |
+  | 2 | F16 | DEM, flags 16 bits | 72 | 1084 | 36 | 22 |
+  | 3 | F8 | DEM, flags 8 bits | 72 | 1084 | 36 | 19 |
+  | 5 | EB | DEM + APPLE_AGX_EARLY_BREAK=1 | 72 | 1052 | 36 | 28 |
+  | 6 | EBF8 | EB, flags 8 bits | 72 | 1052 | 36 | 19 |
+  | 7 | PAD | the EXP3222 file, control | 104 | 1182 | 54 | 28 |
+  | gate only, 4 | WRONG | F8 with the first 18 flag selects inverted | 72 | 1084 | 36 | 19 |
+  Gate (set 1, profile trav, class exact, frame 603:5, `agx_trav_gate.py --launch-pos 2`):
+  - Expected: entries 1, 2, 3, 5, 6, 7 PASS_EXACT or PASS_SORTED.
+  - Expected for entry 4: `AB_GATE g1 7aa43c6c 4 exact FAIL NOT_PASSED`, then `AB_GATESET 1 NOT_ALL_PASSED ... np=[g1/7aa43c6c:4]`.
+  - So the run ends with `g1:not_all_passed` in its reasons. That text is expected, and it must be the only one. Do not set AB_STOP_SET=1 and do not set AB_WRONG (its judge is the image one).
+  - If entry 4 passes or reads INCONCLUSIVE, the gate is blind and NO timing of this list counts. The script does not enforce this: check the line by hand.
+  - If F8, F16, EB or EBF8 fails, the script runs DEM in its place. That entry is then void.
+  Reading (differences in ms per frame, 5-105 s first, 110-140 s as a check):
+  1. Valid only if DEMb - DEM is within 3 errors and PAD is slower than DEM by more than 0.02.
+  2. A gain counts if it is above 3 errors and above |DEMb - DEM|.
+  3. DEM - F8 of 0.02 or more: build the compiler pass. Below 0.02: do not build it, the lever is closed.
+  4. F16 is the dose check: 6 bytes saved against 9. Price by byte predicts F16 = 2/3 of F8. F16 = F8 means the narrow form or the alignment gives the gain, not the bytes.
+  5. EB - EBF8 is the value left once early break is on. If early break becomes default, this number replaces rule 3.
+  6. F8 slower than DEM by more than 3 errors: closed.
+  Known differences besides bytes: a 12-byte triple at 12-byte stride can cross a 16-byte line, a narrow triple does not. Threadgroup size stays 548 bytes in all entries.
+  Files: bench-ab/, made by make_flags.py. SUMS sha256 28a2e4bed51dc25b037f835bccde781a31ced3b93125229a3959210437066d56.
+- ENFORCED BY THE KIT (this replaces "check the line by hand" above): entry 4 of the gate list must read FAIL. PASS, INCONCLUSIVE or no verdict stops the kit before the timing.
+- Early break (EB, EBF8): the gate at 603:5 with the wrong file is also the exact output gate that early break needs before any KEEP.
+- Order: suite 119/0, settle (2 min after boot and 4 quiet min, cap 13), one gate process, one timing process of 175 s with ETW 0x3, rollback. No Defender step.
+- Compared with EXP3229: same package 3091. The m1n1 is now 750619fa (was 23e826a5), so only differences inside this run are comparable, not absolute milliseconds.
+- Limits: one kernel's job time is not a frame rate; a KEEP run has to show the whole frame.
+- Failure: list refused, gate not as listed, AB_RESULT VOID, a GPU reset. A defect of the kit holds the boot up to 15 min; KIT_END ends it early. Recovery: rollback to the standing package 30.0.3104.0; hang rules as usual.
+- Package AGX-S91-e102efb22-signed SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe; list files SUMS 28a2e4bed51dc25b037f835bccde781a31ced3b93125229a3959210437066d56.
+
+BENCH ADDENDUM (EXP3258):
+- Kit KIT-FLAG1-e102efb22 SHA256SUMS eaa2feb5482ae4a97617eee1d33c54b10d3e4e1397e5acb41782612e177f7da9 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S91-e102efb22-signed/package, SHA256SUMS 72c44d735948bb5a5a6dfe46b2874d086fcd9c915db40d3a487f433e16a65fbe. Run: CAND_DIR=<experiments>/AGX-S91-e102efb22-signed/package k1-boot.sh 3258 3257 EXP3257-tr (chain3258, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3257-tr guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3258.sh sha256 16030b3756c75f21 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c01f2e3db.
