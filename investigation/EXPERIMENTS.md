@@ -111644,3 +111644,17 @@ EXP3273 NOTE 2026-12-24T22:08:55Z: observation of the owner, relayed by the arch
 - Event 506 gives the reason SC_MONITORPOWER. Event 507 gives a duration of 401.1 s, no low-power (DRIPS) residency, AC power, lid open.
 - LogonUI was gone at 22:08Z, so the session is unlocked.
 - Evidence added: events-wake-and-net.txt, dump2.txt, Report.wer, m1n1-tail-2156-now.log in .local/experiments/EXP3273-display-cycle.
+
+EXP3274 HARDWARE BEFORE 2026-12-24T22:10:24Z: AppleSmc 0.1.0.24, observe only (PWR12 step U1), in the running EXP3272 boot. No reboot, no display off, no SMC key written.
+- Hypothesis: 0.1.0.24 behaves as 0.1.0.23 for the battery, and the lid key MSLD answers and reads open with the lid open, without false lid moves in 10 minutes.
+- WHY THIS HYPOTHESIS: with ButtonsEnabled absent the new driver sends the same SMC messages as 0.1.0.23 (PWR12 section 3). MSLD exists on this machine (key census, EXP2937); its value was never read.
+- Variables, one per step: first the package with the mask absent, then ButtonsEnabled 4 (read and count, nothing told to Windows).
+- WINDOWS CONTRACT: with mask 4 no button interface is published, so Windows has no lid to act on. AGX/ASAHI CONTRACT: read of the SMC keys MSLD and bHLD, no write. TRANSLATION: none. WHAT IS STILL UNKNOWN: the value and the stability of MSLD.
+- Pair: GPU 30.0.3119.0 (standing base in all driver tests by the owner's order), m1n1 750619fa, Mu 170a91b4, Wi-Fi 0.1.72.0. The sheet names GPU 3113; that is only the emergency fallback now. This boot has one GPU reset, from EXP3273.
+- Package: drv-power-pkg-PWR-SMC-0.1.0.24, SHA256SUMS all OK, signer 35F48BAE. AppleSmc.sys d6a599935a2388f6ce3c6bcc210e9873c70ae12653bc9a29de25634f5d6e32e0. Source 6a4fea893ef77929d8f5f41e300608e644afcec4.
+- Recovery package: drv-power-pkg-PWR-SMC-0.1.0.23, AppleSmc.sys 79834c2ea26f980cb0384231e98fd6ef5f9d0b9b709a90f3c28253c540003b2f, sums OK.
+- Command: bash .local/experiments/EXP3274-smc24/go.sh, which waits for the wire and runs smc24.sh (fbffac63a2b7463ba0a02820e8463b52b3abba92a2094f3b77b562d90c8db35d). The read-only dry part passed at 22:10:05Z: B0 gate PASS on 0.1.0.23, StartCount 390.
+- Sleep guard: the display and sleep timeouts on AC are 0 (never). An SSH process holds an awake request as well. No Windows power setting is changed.
+- Expected: B0 gate PASS three times, powercfg /a unchanged, LID_GATE PASS with 0 changes.
+- Stop line: any FAIL, LidClosed 1 with the lid open, or any lid change. Recovery: delete the mask, remove 0.1.0.24, install 0.1.0.23, read again.
+- Evidence: .local/experiments/EXP3274-smc24.
