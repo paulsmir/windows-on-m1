@@ -163,12 +163,14 @@ class StockRefill(unittest.TestCase):
     def test_wiring(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 
-        The switch must default to off, reach the pool at start and at each
+        The switch must default to on, reach the pool at start and at each
         export under the pool lock, and leave the older receipt unchanged.
         """
         source = parallel.POOL.read_text()
         reader = function(source, 'AdmissionPoolAheadRefillOn')
-        self.assertIn('L"Wom1PoolStockRefill", &on)) on = 0u;', reader)
+        self.assertIn('ULONG on = 1u;', reader)
+        self.assertIn('L"Wom1PoolStockRefill", &on)) on = 1u;', reader)
+        self.assertNotIn('return 0u;', reader)
         self.assertEqual(reader.count('IoOpenDeviceRegistryKey'), reader.count('ZwClose(key)'))
         start = function(source, 'AdmissionPoolDemandStart')
         self.assertLess(start.index('AdmissionPoolAheadRefillOn(Context)'), start.index('AdmissionPoolParallelStart('))

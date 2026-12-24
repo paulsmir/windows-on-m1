@@ -702,8 +702,8 @@ static void owner_variant_hit(const uint32_t *values, unsigned count) {
   AdmissionUmdDiagnostic("measure-d3d12-cache-hit", S_OK, words, ARRAYSIZE(words));
 }
 #ifdef APPLE_AGX_GPUVA_WINSYS
-/* TRI-MERGE receipt (agx_win32_tri_merge.h), only with
- * APPLE_AGX_D3D12_TRI_MERGE=1: "measure-d3d12-tri-merge" {outcome of this link
+/* TRI-MERGE receipt (agx_win32_tri_merge.h), not with
+ * APPLE_AGX_D3D12_TRI_MERGE=0: "measure-d3d12-tri-merge" {outcome of this link
  * (0 bit not set by Asahi, 1 cleared, 2 kept for the shader, 3 for another part,
  * 4 for multisampling, 5 for the sample mask), 1 when it counts invocations,
  * pixel shader hash hi, lo, main code bytes, then the process totals: links,

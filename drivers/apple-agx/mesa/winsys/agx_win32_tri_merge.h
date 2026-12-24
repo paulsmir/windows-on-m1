@@ -8,8 +8,9 @@
  * agx_fast_link takes the OR of the program's parts).
  *
  * APPLE_AGX_D3D12_TRI_MERGE (read once per process):
- *   1    clear the bit when automatic LOD is the only reason for it;
- *   anything else, or unset: Asahi's word, bit for bit.
+ *   0    Asahi's word, bit for bit;
+ *   anything else, or unset: clear the bit when automatic LOD is the only
+ *        reason for it (EXP3257: -0.308 ms per frame).
  *
  * The pixel shader invocation counter is no reason for the bit, in Asahi
  * either: it writes memory in the prolog, but nothing gathers the prolog's info
@@ -67,8 +68,8 @@ enum agx_win32_tri_merge_outcome {
 static inline unsigned
 agx_win32_tri_merge_parse(const char *value)
 {
-   return value && value[0] == '1' && !value[1] ? AGX_WIN32_TRI_MERGE_LOD
-                                                : AGX_WIN32_TRI_MERGE_OFF;
+   return value && value[0] == '0' && !value[1] ? AGX_WIN32_TRI_MERGE_OFF
+                                                : AGX_WIN32_TRI_MERGE_LOD;
 }
 
 /* A benign race: every thread computes the same value. */

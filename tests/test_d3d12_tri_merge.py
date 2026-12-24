@@ -2,9 +2,9 @@
 mesa/scripts/native-asahi-tri-merge.py, TRI_MERGE in native-asahi-latency-schedule.py).
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-- With the switch off (unset or anything but exactly "1") a linked pixel
+- With the switch off (exactly "0") a linked pixel
   program must be the pinned Asahi one, code and FRAGMENT_CONTROL word.
-- With it on, only the triangle-merging bit may change, and only for one-sample
+- With it on (the default), only the triangle-merging bit may change, and only for one-sample
   programs whose single reason is automatic LOD. Clearing it for explicit derivatives, quad or wave operations,
   memory writes, sample shading, MSAA, discard or depth output would change
   results that the application can see.
@@ -137,9 +137,8 @@ class Linked(unittest.TestCase):
             raise unittest.SkipTest('host Mesa trees not available')
         cls.results = cases(cls.exe, list(CASES))
 
-    def test_only_exactly_one_switches_on(self):
-        for value, mode in ((None, 0), ('', 0), ('0', 0), ('1', 1), ('2', 0), ('3', 0), ('11', 0), ('1 ', 0), (' 1', 0),
-                            ('on', 0), ('true', 0)):
+    def test_only_exactly_zero_switches_off(self):
+        for value, mode in ((None, 1), ('', 1), ('0', 0), ('1', 1), ('2', 1), ('00', 1), ('0 ', 1), (' 0', 1), ('off', 1)):
             env = {k: v for k, v in os.environ.items() if k != 'APPLE_AGX_D3D12_TRI_MERGE'}
             if value is not None:
                 env['APPLE_AGX_D3D12_TRI_MERGE'] = value

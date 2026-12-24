@@ -291,7 +291,7 @@ typedef struct _ADMISSION_POOL_PARALLEL {
 /* An application thread's priority, only inside the allocation call. */
 #define ADMISSION_POOL_AHEAD_PRIORITY 8
 #define ADMISSION_POOL_AHEAD_RECEIPT_VERSION 1ULL
-/* Refill (REG_DWORD Wom1PoolStockRefill: 1 on, absent or 0 off). A stock was
+/* Refill (REG_DWORD Wom1PoolStockRefill: 0 off, absent or 1 on). A stock was
  * renewed only by a burst of an eighth of what is held. EXP3253: 104 slabs
  * used shortly before an application's first large frames were no such burst
  * (about 145 needed), so by this rule the frames found about 280 slabs, not
@@ -2532,17 +2532,18 @@ static ULONG AdmissionPoolAheadCap(ADMISSION_CONTEXT *Context) {
   return cap < ADMISSION_POOL_AHEAD_MAX_SLABS ? cap : ADMISSION_POOL_AHEAD_MAX_SLABS;
 }
 
-/* REG_DWORD Wom1PoolStockRefill: 1 renews a used stock; else 0. */
+/* REG_DWORD Wom1PoolStockRefill: 0 leaves a used stock alone. Absent or
+ * mistyped: 1, a used stock is renewed (EXP3257: 0.27 s of start stall). */
 static ULONG AdmissionPoolAheadRefillOn(ADMISSION_CONTEXT *Context) {
   HANDLE key = NULL;
-  ULONG on = 0u;
+  ULONG on = 1u;
   if (Context->PhysicalDeviceObject == NULL ||
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
-    return 0u;
-  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockRefill", &on)) on = 0u;
+    return on;
+  if (!AdmissionPoolReadDword(key, L"Wom1PoolStockRefill", &on)) on = 1u;
   ZwClose(key);
-  return on == 1u ? 1u : 0u;
+  return on != 0u ? 1u : 0u;
 }
 
 /* rc109: the machine policy VidMm sized TotalSystemMemoryAvailableForGraphics

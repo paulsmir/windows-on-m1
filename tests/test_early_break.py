@@ -1,4 +1,4 @@
-"""EARLY-BREAK (APPLE_AGX_EARLY_BREAK=1): a loop is left at the test that decides it, not behind the nest of tests.
+"""EARLY-BREAK (default on, APPLE_AGX_EARLY_BREAK=0 off): a loop is left at the test that decides it, not behind the nest of tests.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a miscompile: random loops with nests of early-out tests are run by a small NIR interpreter before and after the pass
@@ -6,7 +6,7 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   a wrong value behind the loop, a NaN that answers the opposite comparison differently;
 - the pass acts although something behind the nest must still run (a store, a subgroup operation), or its result is
   read after the loop, or the side that leaves is not empty;
-- any value but exactly "1" switches it on, or a captured kernel changes with the switch off;
+- any value but exactly "0" switches it off, or a captured kernel changes with the switch off;
 - a captured kernel gets longer, needs more registers or waits, loses threads or spills; or the traversal loses the gain.
 The planted faults show that the interpreter sees such errors.
 """
@@ -88,12 +88,14 @@ class EarlyBreak(unittest.TestCase):
         self.assertGreater(seeds['changed'], 500)
         self.assertEqual((seeds['wrong'], seeds['before-algebraic']), (0, 0))
 
-    def test_only_exactly_one_enables_the_pass(self):
-        for value in (None, '', '0', '2', '10', '1 ', 'true'):
+    def test_only_exactly_zero_disables_the_pass(self):
+        code, cases, seeds = self.selftest(self.binary, '0')
+        self.assertEqual((code, seeds['changed'], seeds['wrong']), (0, 0, 0))
+        self.assertEqual(cases, dict.fromkeys(MOVED | KEPT, ('kept', 'same')))
+        on = self.selftest(self.binary, '1')
+        for value in (None, '', '2', '00', '0 ', 'false'):
             with self.subTest(value=value):
-                code, cases, seeds = self.selftest(self.binary, value)
-                self.assertEqual((code, seeds['changed'], seeds['wrong']), (0, 0, 0))
-                self.assertEqual(cases, dict.fromkeys(MOVED | KEPT, ('kept', 'same')))
+                self.assertEqual(self.selftest(self.binary, value), on)
 
     def test_planted_faults_are_seen(self):
         for name, fault in FAULTS.items():
@@ -112,7 +114,7 @@ class EarlyBreak(unittest.TestCase):
 
         def row(name):
             out = []
-            for binary, value in ((without, None), (self.binary, None), (self.binary, '1')):
+            for binary, value in ((without, None), (self.binary, '0'), (self.binary, None)):
                 text = subprocess.run([str(binary), str(CAPS / name), '--production', '--soft-fault-loads',
                                        '--print-selected', f'--root-views={views[name]}'], capture_output=True,
                                       env=clean_env(**{**DEFAULTS, NAME: value}), text=True, timeout=300, check=True).stdout

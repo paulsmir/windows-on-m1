@@ -3907,8 +3907,9 @@ agx_win32_known_select(nir_shader *nir)
 # nest then stands in front of the same break, so one walk unrolls the chain.
 # The hot loop of GravityMark's traversal (7aa43c6c) has ten such ifs.
 # Which invocations run which instruction does not change, only arithmetic
-# behind the nest is no longer run by the ones that leave. Off by default until
-# timed; APPLE_AGX_EARLY_BREAK=1 (exactly "1", read once) turns it on.
+# behind the nest is no longer run by the ones that leave. On by default since
+# EXP3257 (-0.081 ms per frame); APPLE_AGX_EARLY_BREAK=0 (exactly "0", read once)
+# turns it off.
 EARLY_BREAK = r"""/* EARLY-BREAK (native-asahi-latency-schedule.py). Read once. */
 static bool
 agx_win32_early_break_enabled(void)
@@ -3916,7 +3917,7 @@ agx_win32_early_break_enabled(void)
    static int on = -1;
    if (on < 0) {
       const char *env = getenv("APPLE_AGX_EARLY_BREAK");
-      on = env && env[0] == '1' && !env[1];
+      on = !(env && env[0] == '0' && !env[1]);
    }
    return on;
 }
