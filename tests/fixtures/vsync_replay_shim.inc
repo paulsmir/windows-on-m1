@@ -46,7 +46,9 @@ typedef int32_t LONG; typedef int64_t LONG64; typedef int BOOLEAN; typedef int N
 #define DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 10
 typedef struct {unsigned LayerIndex;unsigned long long PresentId;struct{unsigned Value;}Flags;} DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2;
 #define RtlZeroMemory(p,n) memset(p,0,n)
-static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){LONG o=*p;if(o==c)*p=v;return o;}
+/* What a tick or an interrupt does between two unsynchronized steps. */
+static unsigned fakeIrql;static void(*between)(void);
+static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){if(between&&fakeIrql<3){void(*h)(void)=between;between=0;h();}LONG o=*p;if(o==c)*p=v;return o;}
 static LONG64 InterlockedCompareExchange64(volatile LONG64*p,LONG64 v,LONG64 c){LONG64 o=*p;if(o==c)*p=v;return o;}
 static LONG InterlockedExchange(volatile LONG*p,LONG v){LONG o=*p;*p=v;return o;}
 static LONG64 InterlockedExchange64(volatile LONG64*p,LONG64 v){LONG64 o=*p;*p=v;return o;}

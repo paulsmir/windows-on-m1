@@ -88,7 +88,9 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
   LONG64 HeldPrimaryAddress;
   volatile LONG HeldRestored;
   HANDLE HeldAllocation[2];
-  HANDLE LastAllocation;          /* of the last accepted V2 flip */
+  /* Of the last accepted V2 flip or restored V3 picture; NULL after a V3
+   * flip, whose planes are in MpoPlanes. */
+  HANDLE LastAllocation;
   volatile LONG64 LastPrimaryAddress;
   /* A flip without PresentId to a hidden source: its address, reported by
    * the next vsync. */
@@ -142,6 +144,7 @@ static VOID AdmissionScanoutDropHeld(ADMISSION_SCANOUT_RUNTIME *Runtime);
 static VOID AdmissionScanoutNoteHiddenFlip(ADMISSION_CONTEXT *Context,
                                            ADMISSION_SCANOUT_RUNTIME *Runtime);
 static KSYNCHRONIZE_ROUTINE AdmissionScanoutVisibleSync;
+static KSYNCHRONIZE_ROUTINE AdmissionScanoutForgetSync;
 static BOOLEAN AdmissionScanoutPrimaryRecord(ADMISSION_CONTEXT *Context,
                                              APPLE_AGX_SCANOUT_LAYER *Record);
 
@@ -1656,6 +1659,7 @@ static NTSTATUS AdmissionScanoutMpoQueueHeld(
   if (RequireVisible)
     InterlockedExchange64(&Runtime->HiddenPrimaryAddress, 0);
   InterlockedExchange64(&Runtime->LastPrimaryAddress, PrimaryAddress);
+  Runtime->LastAllocation = NULL;
   /* Like the broker (slot1_latched at the commit), count slot 1 as shown
    * from the moment a two-layer commit is accepted. */
   if (Count == 2u)
@@ -2218,6 +2222,7 @@ static VOID AdmissionScanoutQueueHeld(ADMISSION_CONTEXT *Context,
   if (count != 0) {
     if (count == 2)
       InterlockedExchange(&Runtime->Slot1Shown, 1);
+    Runtime->LastAllocation = restored ? Runtime->HeldAllocation[0] : NULL;
     AdmissionScanoutRetryRecordV3(Runtime, Runtime->HeldRecords, (ULONG)count,
                                   sequence);
   } else {
@@ -2437,32 +2442,72 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueueDeferred(
       &done);
 }
 
+typedef struct _ADMISSION_SCANOUT_FORGET_ARGS {
+  ADMISSION_SCANOUT_RUNTIME *Runtime;
+  HANDLE Allocation;
+  BOOLEAN Destroyed;
+} ADMISSION_SCANOUT_FORGET_ARGS;
+
+/* Serialized with the vertical tick and the latch, which send the held
+ * picture. */
+_Use_decl_annotations_ static BOOLEAN AdmissionScanoutForgetSync(PVOID Opaque) {
+  const ADMISSION_SCANOUT_FORGET_ARGS *args = Opaque;
+  ADMISSION_SCANOUT_RUNTIME *runtime = args->Runtime;
+  ADMISSION_CONTEXT *context = runtime->Adapter;
+  const BOOLEAN planes =
+      context->MpoPlanes[0].hAllocation == args->Allocation ||
+              context->MpoPlanes[1].hAllocation == args->Allocation
+          ? TRUE
+          : FALSE;
+  const BOOLEAN layers =
+      InterlockedCompareExchange(&runtime->HeldCount, 0, 0) != 0 ? TRUE : FALSE;
+  const BOOLEAN restored =
+      InterlockedCompareExchange(&runtime->HeldRestored, 0, 0) != 0 ? TRUE
+                                                                    : FALSE;
+  if (!layers && !runtime->Panel.DeferredValid) {
+    /* Destroyed on the panel: the next hide must not keep it for a show. */
+    if (args->Destroyed &&
+        (runtime->LastAllocation == args->Allocation ||
+         (planes && InterlockedCompareExchange(&runtime->RetryKind, 0, 0) ==
+                        ADMISSION_SCANOUT_RETRY_V3)))
+      InterlockedExchange64(&runtime->LastPrimaryAddress, 0);
+    return TRUE;
+  }
+  /* dxgkrnl programs a moved primary again; one it never programmed since
+   * the hide has no such promise. */
+  if (!args->Destroyed && !restored)
+    return TRUE;
+  if (runtime->HeldAllocation[0] != args->Allocation &&
+      runtime->HeldAllocation[1] != args->Allocation &&
+      (!layers || restored || !planes))
+    return TRUE;
+  AdmissionScanoutDropHeld(runtime);
+  InterlockedIncrement(&context->HiddenSource.HeldDropped);
+  return TRUE;
+}
+
+/* PASSIVE_LEVEL (DxgkDdiDestroyAllocation, DxgkDdiBuildPagingBuffer).  A
+ * picture already sent is not taken back: dxgkrnl ends or moves a surface on
+ * the panel only after it was hidden or replaced, as without a held one. */
 _Use_decl_annotations_ VOID AdmissionScanoutForget(ADMISSION_CONTEXT *Context,
                                                    HANDLE Allocation,
                                                    BOOLEAN Destroyed) {
-  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
-  BOOLEAN restored, layers;
-  if (runtime == NULL || Allocation == NULL)
+  ADMISSION_SCANOUT_FORGET_ARGS args;
+  BOOLEAN done = FALSE;
+  args.Runtime = AdmissionScanoutGet(Context);
+  args.Allocation = Allocation;
+  args.Destroyed = Destroyed;
+  if (args.Runtime == NULL || Allocation == NULL)
     return;
-  layers = InterlockedCompareExchange(&runtime->HeldCount, 0, 0) != 0 ? TRUE
-                                                                     : FALSE;
-  if (!layers && !runtime->Panel.DeferredValid)
+  /* Every paging copy comes here; only a restored picture concerns it. */
+  if (!Destroyed &&
+      InterlockedCompareExchange(&args.Runtime->HeldRestored, 0, 0) == 0)
     return;
-  restored = InterlockedCompareExchange(&runtime->HeldRestored, 0, 0) != 0
-                 ? TRUE
-                 : FALSE;
-  /* dxgkrnl programs a moved primary again; one it never programmed since
-   * the hide has no such promise. */
-  if (!Destroyed && !restored)
-    return;
-  if (runtime->HeldAllocation[0] != Allocation &&
-      runtime->HeldAllocation[1] != Allocation &&
-      (!layers || restored ||
-       (Context->MpoPlanes[0].hAllocation != Allocation &&
-        Context->MpoPlanes[1].hAllocation != Allocation)))
-    return;
-  AdmissionScanoutDropHeld(runtime);
-  InterlockedIncrement(&Context->HiddenSource.HeldDropped);
+  /* Refused, no interrupt runs either. */
+  if (!NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
+          Context->Interface.DeviceHandle, AdmissionScanoutForgetSync, &args,
+          0u, &done)))
+    (void)AdmissionScanoutForgetSync(&args);
 }
 
 /* IRQ_ERROR.  TRUE when it was the recorded asynchronous submission failing
