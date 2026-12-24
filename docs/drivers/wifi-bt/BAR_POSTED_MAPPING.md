@@ -1,5 +1,14 @@
 # Posted BAR access without a per-access EL2 trap (design note)
 
+**Update 2026-12-24 (NO_HV_LAYER.md): option E supersedes A as the candidate end state.**
+- **E:** Windows maps the BARs `PAGE_WRITECOMBINE` (Normal-NC), stage 2 maps the window Device-nGnRE. With
+  HCR_EL2.FWB = 0 this combines to Device-nGnRE: posted, no trap, only this window changes.
+- **Correction to option B:** Normal-NC was rejected because of merging and speculation. That holds for a
+  plain stage-2 pass-through only. With a stage-2 Device type, Device wins and neither happens.
+- **Gate 0 is answered:** with FWB = 1, stage 2 can force Device-nGnRE over a guest nGnRnE (Linux
+  `MT_S2_FWB_DEVICE_nGnRE`, QEMU `combined_attrs_fwb`). Option A would work, but re-encodes every mapping.
+- Not run on hardware yet. The full trap is still the standing mode; option D is not in the standing image.
+
 **Status:**
 - **Option D is hardware-confirmed (EXP2529).**
   - It becomes the Wi-Fi launch default after one more confirming boot with the miniport
