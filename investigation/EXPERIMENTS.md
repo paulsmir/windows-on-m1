@@ -110928,3 +110928,70 @@ EXP3262 HARDWARE ACTUAL 2026-12-24T08:04:25Z: INVALID environment (settle cap). 
 - Verdict: inconclusive. Next: EXP3263, the same package and gates with a settle cap of 30 min (architect; the minimum of 2 + 4 quiet minutes stays).
 
 EXP3262 NOTE 2026-12-24T08:06:01Z: correction of the wording above. The kit's line is STD_3111 FAIL with MISSING for every gate after the settle and launch=[FAIL p1=none ...]; it does not carry the word LAUNCH_FAIL. The verdict stays INVALID environment.
+
+EXP3263 HARDWARE BEFORE 2026-12-24T08:13:11Z:
+KIT-STD3111-b51058121 BEFORE: candidate boot of 30.0.3111.0 over STANDING 30.0.3104.0, ONE boot, KEEP-on-pass, on the standing pair (architect order 2026-12-24).
+Candidate 30.0.3111.0 = AGX-S111-b51058121-signed (source b510581214648f4257bd61b7f27ec1b07d1fe017), SHA256SUMS sha256 5c1d8f579bbef6c8531cf5ec565f42e2c026f0eb67bc8dd802f2ebc0c7d40db2, build receipt 72659ce4.
+Base = STANDING 30.0.3104.0 (BASE-3104-bench, sheet 12ce9459..., source 911ec225b1fbc2946aa0577845f2d17c0e91fd0c) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change.
+Kit derived from the sealed 3109 promotion kit (EXP3259) by std3111/derive.py. Fallback pair: 3104 on m1n1 750619fa; older 3103 on m1n1 750619fa.
+
+SINGLE VARIABLE over the standing pair: the package. It contains, on by default: what 3109 had (triangle merging, stock refill, early break, stock-ahead, cheap slab lookup) and the levers of 3110:
+P = planet passes (partial unroll, negated product, loop order), C = lean copy barriers (copy and split). N = 16-bit shared flags (value -0.059 +- 0.037, not resolved alone); KIT-FLAG2: EXP3261: the compiler's own output for 7aa43c6c gives the exact result in the frame 603:5 (the wrong file fails) and saves 0.0300 +- 0.0017 ms on that kernel; the other four kernels have no exact gate.
+No switch and no environment word is set in any stage. 75 files changed, 9975 insertions(+), 150 deletions(-).
+
+HYPOTHESIS: 3111 passes every gate below with nothing set and its mean score is at least 9800.
+WHY THIS HYPOTHESIS:
+1. EXP3260 (levers switched inside one boot, every run trimmed): P -0.182 +- 0.037 ms per frame, 9953 -> 10061; C -0.061 +- 0.037, not resolved alone. No lever showed a loss.
+2. EXP3259 (3109, no trim, a boot of its own): mean 9910.0; every gate passed except the old launch rule, whose sum counted waiting for one lock.
+3. EXP3260: suites 126 / 0, KEEPCHECK PASS, no reset, receipts of all three levers exactly as the offline compiler gives them.
+ATOMIC CONTRACT: none -- every lever was measured with its own switch; this boot tests the package as it would stand.
+WINDOWS CONTRACT: no change against 3109. Shader results are unchanged by contract; a barrier is only dropped where the copy's source and target do not need it.
+AGX/ASAHI CONTRACT: compute barriers as Asahi names them; no compile result needs more registers than before.
+TRANSLATION: defaults instead of words; the value 0 turns each lever off.
+WHAT IS STILL UNKNOWN: the score without a trim and in a boot of its own; SRV steps, D3D11, D3D9 and ModelViewer with the levers on by default.
+
+MEMORY RULE (as in the 3109 kit): the threshold for a GravityMark start is 3900 MB. The 3104 kit really used 3500, because promo-steps.sh set 3500 before BASE.env's 3700 could apply; that
+line is gone. p1 is not scored: after 3 minutes below 3900 it may start from 3500 MB, marked GM_LOWMEM. A p1 that was low, not VALID or not started is run once more as p1b, which then stands for p1 in every
+gate, the launch rule included; the first p1 is left out of POOL_EQUAL only when its own change is nothing or LOW_MEMORY. p1b, p2, f1 and f2 are strict: not started = INCONCLUSIVE. No trim anywhere.
+EVIDENCE, available MB at the start of p1 / p2 / f1 / f2, all 20 runs VALID without a trim:
+  EXP3242 3984 / 4129 / 4186 / 4246 | EXP3245 3822 / 4045 / 4138 / 4125 | EXP3247 3651 / 3924 / 4022 / 4089 | EXP3250 3763 / 4062 / 4101 / 4235 | EXP3252 3849 / 4088 / 4188 / 4217
+SCORE RULE (architect 2026-12-24): mean of f1 and f2 9800 or more PASS; 9654.4 to 9800 INCONCLUSIVE_LOW: no KEEP, 3104 restaged; below 9654.4 FAIL. 10000 is the target, not a gate.
+SETTLE (changed): at least 2 minutes after the boot and 4 quiet minutes, cap 30; not quiet at the cap stops the kit.
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the 3111 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, then:
+suite x64 and x86 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE: ref/gm-receipts-3111.json (sha256 40619214d69d56dff738ca9d38d823efdc175b407bbe1998db319aaeeae6a27a): the 3109 reference with the rows of EXP3260 r0. Exactly 3 compute kernels differ (53aff18d, 20a913b4, b1a19dab), all by P. 177 compute rows, JUDGED.
+LEVER GATE (new), p1 and p2, no word set: P: the planet's pixel shader has 5842 instructions, 231 half registers, 448 threads, 40428 bytes. N: exactly the five kernels 7aa43c6c, 0f399815, 082ae247, fc968f7a, 4b58caf5 with the code hashes of the offline compiler. C: every barrier row has mode 0x301.
+TRI GATE (unchanged): p1 and p2 print TRI_GATE with rows and cleared above 0, with no variable set.
+REFILL GATE (unchanged): Wom1PoolStockRefillReceipt from after the arm64 suite to after f2: switch word 1 / 1, refills and made above 0, with the value absent.
+MAP_RUN GATES (unchanged): BRUN_GATE after the arm64 suite, the short runs, f1, f2 and the other programs: version 2, 48 pages per run, runs above 0, fallback 0, uncertain 0.
+PARALLEL SLAB GATES: PSLAB_GATE after the short runs, f1, f2 and the other programs: 3 helpers, stocks above 0, failures 0, the longest DispatchToWorker since boot at most 100 ms; unused slabs are
+printed and fail only above 1 % of the stocked slabs, 8 always allowed (EXP3257 had 1 of 2872 from boot on; such a slab goes back to Windows, AdmissionPoolReadyDrain).
+SWITCHES: Wom1PoolParallel, Wom1PoolStockAhead, Wom1PoolStockRefill, Wom1Ov5TaWaiver, Wom1BrokerRun absent before the boot (counted), removed and read back at staging; an unreadable key stops the kit.
+NOT JUDGED, printed only: compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191 in the reference check (the LEVER GATE judges the planet).
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (new, architect 2026-12-24, sha256 eed1527dc1c18c60fa82230641a319931df0843e0736e167558a0615c4b1bcfe, written before this boot): p1 span <= 10572.0 ms (10322.0 + 250, unchanged); compile work <= 2838 ms = sum over
+the compute kernels of the minimum over p1 and p2 of (shader-stats row minus root-views row of the same thread). Only when it is above 2838, one more logged short run p3 follows and the minimum over all three is final.
+Otherwise LAUNCH_FAIL. The old sum is printed, not judged. Known values: EXP3252 2426.4, EXP3259 2680.0, EXP3260 2731.1.
+EDGE HOLD (unchanged): no GravityMark process starts when it would still run at the guest's hourly Edge update task (:48:38); the kit waits until :48:55 and repeats the
+memory and quiet checks. In EXP3239 a 0.66 s stall fell together with that task (cause not proven). The arm script refuses a start below 8192 MB free on C:.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3104 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3111 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3104 restaged from BASE-3104-bench: end=RESTAGED_3104; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3104 (BASE-3104-bench); 3103 on m1n1 750619fa (BASE-3103-bench) as the older one.
+REPORTED, NOT JUDGED: the two FULL scores one by one, the mean against 9683.5 (EXP3252) and 9910.0 (3109, EXP3259, same conditions), the old sum of the compile times, planet_ms (compile time of the planet shader) of p1 and p2, map_ms, alloc_ms, the refused count, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye with EXP3252 and EXP3260).
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S111-b51058121-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3263):
+- Kit KIT-STD3111-b51058121-r2 SHA256SUMS 1727a8eaf13ea303f641057fdb5a2bbabf3a8351ae876bf966666320e2e2ce41 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S111-b51058121-signed/package, SHA256SUMS 5c1d8f579bbef6c8531cf5ec565f42e2c026f0eb67bc8dd802f2ebc0c7d40db2. Run: CAND_DIR=<experiments>/AGX-S111-b51058121-signed/package promo-boot.sh 3263 3262 EXP3262-std (chain3263, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3262-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- Launcher launch-kbd3263.sh sha256 bc5da490a282a5ac (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d0289421d.
