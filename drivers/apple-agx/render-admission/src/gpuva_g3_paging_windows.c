@@ -935,6 +935,12 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   ADMISSION_G3_TABLE_SHADOW *shadow;
   UINT i, j, first, count, first_group, groups, acquired = 0u, published = 0u;
   UINT run_end = 0u; /* groups below it are mapped or were offered to a run */
+  APPLE_AGX_GPUVA_G3_LEAF_WORK *work = &process->State->LeafWork;
+  /* With the kept table: a first resident record, installed on success. */
+  APPLE_AGX_GPUVA_G3_LOGICAL_PTE *resident = NULL;
+  const UINT table_bytes = (UINT)(8192u * sizeof(*candidate));
+  ULONGLONG started, spent = 0ULL, touched = 0ULL;
+  UINT kept, group_bytes;
   BOOLEAN runs = process->State->Client.RunPages != 0u;
   UINT scale = update->Flags.Use64KBPages ? 16u : 1u;
   UINT limit = update->Flags.Use64KBPages ? 512u : 8192u;
@@ -973,16 +979,46 @@ static NTSTATUS AdmissionG3UpdateLeaf(
   for (shadow = process->TableShadows; shadow; shadow = shadow->Next)
     if (shadow->BrokerIpa == table_ipa) break;
   if (!shadow || shadow->PendingPtes) return STATUS_INVALID_DEVICE_STATE;
-  candidate = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+  group_bytes = (UINT)(groups * 4u * sizeof(*candidate));
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  if (work->On && !work->Buffer) {
+    work->Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        8192u * sizeof(*candidate), ADMISSION_POOL_TAG);
+    if (work->Buffer) ++work->Allocated; else ++work->Refused;
+  }
+  kept = work->On && work->Buffer ? 1u : 0u;
+  candidate = kept ? work->Buffer : ExAllocatePool2(POOL_FLAG_NON_PAGED,
       8192u * sizeof(*candidate), ADMISSION_POOL_TAG);
   before = ExAllocatePool2(POOL_FLAG_NON_PAGED,
       groups * sizeof(*before), ADMISSION_POOL_TAG);
   if (!candidate || !before) { status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
-  RtlZeroMemory(candidate, 8192u * sizeof(*candidate));
   RtlZeroMemory(before, groups * sizeof(*before));
-  if (shadow->ResidentPtes)
-    RtlCopyMemory(candidate, shadow->ResidentPtes, 8192u * sizeof(*candidate));
+  if (kept) {
+    /* Everything below reads and writes whole groups of this update only, so
+     * these are made valid here and nothing else ever is. */
+    if (!shadow->ResidentPtes && !process->CpuOnlyMappings) {
+      resident = ExAllocatePool2(POOL_FLAG_NON_PAGED,
+          8192u * sizeof(*resident), ADMISSION_POOL_TAG);
+      if (!resident) { status = STATUS_INSUFFICIENT_RESOURCES; goto Done; }
+      RtlZeroMemory(resident, 8192u * sizeof(*resident));
+      touched += table_bytes;
+    }
+    if (shadow->ResidentPtes)
+      RtlCopyMemory(candidate + first_group * 4u,
+                    shadow->ResidentPtes + first_group * 4u, group_bytes);
+    else
+      RtlZeroMemory(candidate + first_group * 4u, group_bytes);
+    touched += group_bytes;
+  } else {
+    RtlZeroMemory(candidate, 8192u * sizeof(*candidate));
+    touched += table_bytes;
+    if (shadow->ResidentPtes) {
+      RtlCopyMemory(candidate, shadow->ResidentPtes, 8192u * sizeof(*candidate));
+      touched += table_bytes;
+    }
+  }
   RtlZeroMemory(candidate + first, count * sizeof(*candidate));
+  spent = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - started;
   if (!shadow->LogicalPtes) {
     shadow->LogicalPtes = ExAllocatePool2(POOL_FLAG_NON_PAGED,
         8192u * sizeof(*candidate), ADMISSION_POOL_TAG);
@@ -1147,6 +1183,7 @@ static NTSTATUS AdmissionG3UpdateLeaf(
         RtlZeroMemory(candidate + first + count,
             (8192u - first - count) * sizeof(*candidate));
         shadow->PendingPtes = candidate;
+        if (kept) work->Buffer = NULL; /* the shadow owns it now */
         candidate = NULL;
         acquired = 0u;
       }
@@ -1210,9 +1247,22 @@ static NTSTATUS AdmissionG3UpdateLeaf(
       if (shadow->ResidentPtes[i].Flags &&
           ADMISSION_G3_FRAME_SEGMENT(shadow->ResidentPtes[i].SegmentId))
         AppleAgxGpuvaG3MappingRelease(&process->Graph, shadow->ResidentPtes[i].GuestIpa);
-    ExFreePoolWithTag(shadow->ResidentPtes, ADMISSION_POOL_TAG);
   }
-  shadow->ResidentPtes = candidate;
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  if (kept) {
+    if (!shadow->ResidentPtes) {
+      shadow->ResidentPtes = resident;
+      resident = NULL;
+    }
+    RtlCopyMemory(shadow->ResidentPtes + first_group * 4u,
+                  candidate + first_group * 4u, group_bytes);
+    touched += group_bytes;
+  } else {
+    if (shadow->ResidentPtes)
+      ExFreePoolWithTag(shadow->ResidentPtes, ADMISSION_POOL_TAG);
+    shadow->ResidentPtes = candidate;
+  }
+  spent += (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - started;
   candidate = NULL;
   acquired = 0u;
   /* M2-a: a 64-KiB PTE is sixteen 4-KiB envelope entries (an invalid one
@@ -1232,7 +1282,13 @@ Done:
         ADMISSION_G3_FRAME_SEGMENT(candidate[first + i].SegmentId))
       AppleAgxGpuvaG3MappingRelease(&process->Graph, candidate[first + i].GuestIpa);
   if (before) ExFreePoolWithTag(before, ADMISSION_POOL_TAG);
-  if (candidate) ExFreePoolWithTag(candidate, ADMISSION_POOL_TAG);
+  started = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  if (candidate && !kept) ExFreePoolWithTag(candidate, ADMISSION_POOL_TAG);
+  if (resident) ExFreePoolWithTag(resident, ADMISSION_POOL_TAG);
+  spent += (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart - started;
+  ++work->Updates[kept];
+  work->Bytes[kept] += touched;
+  work->Ticks[kept] += spent;
   return status;
 }
 

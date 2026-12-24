@@ -87,6 +87,7 @@ typedef struct {
   ULONGLONG SystemGroups[8], UnpublishedGroups[32], PrivateStats[2];
   ULONGLONG Omitted, GcGroups;
   ADMISSION_OMITTED_EVENT LastOmitted;
+  APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork;
 } ADMISSION_G3_STATE;
 typedef struct {
   APPLE_AGX_GPUVA_G3_GRAPH Graph;
@@ -172,8 +173,15 @@ static void *allocate(void *opaque, unsigned long long bytes) {
   (void)opaque; return malloc((size_t)bytes);
 }
 static void release_node(void *opaque, void *p) { (void)opaque; free(p); }
+static unsigned fail_allocation; /* the n-th one from now on, once */
 static void *ExAllocatePool2(UINT flags, size_t bytes, UINT tag) {
-  (void)flags; (void)tag; return calloc(1, bytes);
+  (void)flags; (void)tag;
+  if (fail_allocation && !--fail_allocation) return NULL;
+  return calloc(1, bytes);
+}
+typedef struct { long long QuadPart; } QPC;
+static QPC KeQueryPerformanceCounter(void *p) {
+  static long long now; (void)p; return (QPC){++now};
 }
 static void ExFreePoolWithTag(void *p, UINT tag) { (void)tag; free(p); }
 
@@ -337,6 +345,7 @@ static void close_world(struct world *w) {
     free(w->shadow[n].ResidentPtes);
     free(w->shadow[n].PendingPtes);
   }
+  free(w->state.LeafWork.Buffer);
   free(w->calls);
   free(w->f);
   free(w);
@@ -401,6 +410,13 @@ static void same_state(const struct world *a, struct world *b, bool full) {
     if (a->shadow[n].ResidentPtes)
       assert(memcmp(a->shadow[n].ResidentPtes, b->shadow[n].ResidentPtes,
                     8192u * sizeof(APPLE_AGX_GPUVA_G3_LOGICAL_PTE)) == 0);
+    if (a->shadow[n].PendingPtes)
+      assert(memcmp(a->shadow[n].PendingPtes, b->shadow[n].PendingPtes,
+                    8192u * sizeof(APPLE_AGX_GPUVA_G3_LOGICAL_PTE)) == 0);
+    assert(!a->shadow[n].LogicalPtes == !b->shadow[n].LogicalPtes);
+    if (a->shadow[n].LogicalPtes)
+      assert(memcmp(a->shadow[n].LogicalPtes, b->shadow[n].LogicalPtes,
+                    8192u * sizeof(APPLE_AGX_GPUVA_G3_LOGICAL_PTE)) == 0);
     /* Every leaf is found through its backing's hash bucket. */
     for (const APPLE_AGX_GPUVA_G3_NODE *l = t->Leaves; l; l = l->Next)
       assert(AppleAgxGpuvaG3GraphLeaf(&b->process[n].Graph, l->Ipa, l->Index) == l);
@@ -421,6 +437,30 @@ static void same_state(const struct world *a, struct world *b, bool full) {
   assert(a->state.Omitted == b->state.Omitted && a->state.GcGroups == b->state.GcGroups);
   assert(memcmp(&a->state.LastOmitted, &b->state.LastOmitted,
                 sizeof(a->state.LastOmitted)) == 0);
+}
+
+/* Wom1PagingLeafBuffer. Real bugs: an entry left by an earlier update that
+ * is read as part of a later one, a neighbour group lost, a table freed or
+ * kept twice. Between two updates the whole kept table is therefore filled
+ * with entries that look valid: an update that reads outside its own groups
+ * publishes or records them, and the two worlds differ. */
+static void poison(struct world *w) {
+  APPLE_AGX_GPUVA_G3_LOGICAL_PTE *t = w->state.LeafWork.Buffer;
+  unsigned i;
+  for (i = 0; t && i < 8192u; ++i)
+    t[i] = (APPLE_AGX_GPUVA_G3_LOGICAL_PTE){
+        .GuestIpa = SYSTEM_BASE + (i % 1280u) * 0x1000ULL, .SegmentId = 0u,
+        .Flags = APPLE_AGX_GPUVA_G3_VALID | APPLE_AGX_GPUVA_G3_WRITE,
+        .Allocation = 0xdeadULL, .AllocationOffset = i * 0x1000ULL,
+        .NativeIpa = SYSTEM_BASE + (i % 1280u) * 0x1000ULL};
+}
+
+/* The kept table as an earlier update of another table left it. */
+static void used_buffer(struct world *w) {
+  w->state.LeafWork.On = 1u;
+  w->state.LeafWork.Buffer = calloc(8192u, sizeof(*w->state.LeafWork.Buffer));
+  assert(w->state.LeafWork.Buffer);
+  poison(w);
 }
 
 static unsigned long long seed;
@@ -480,7 +520,7 @@ static void fill_update(struct op *o) {
   }
 }
 
-static int apply(struct world *w, const struct op *o) {
+static int apply_op(struct world *w, const struct op *o) {
   ADMISSION_G3_PROCESS *p = &w->process[o->process];
   ADMISSION_G3_PAGING_FAILURE failure = {0};
   ADMISSION_BACKEND_MEMORY_VIEW view = {0};
@@ -514,6 +554,12 @@ static int apply(struct world *w, const struct op *o) {
     break;
   }
   w->f->blocked_ipa = 0;
+  return result;
+}
+
+static int apply(struct world *w, const struct op *o) {
+  const int result = apply_op(w, o);
+  poison(w);
   return result;
 }
 
@@ -574,6 +620,136 @@ static void random_equivalence(unsigned long long start, unsigned steps) {
   assert(omitted > refused && refused > 100u && fallback && calls[1] < calls[0]);
 }
 
+/* The same updates with a new and with the kept table, cpu_only: process 1
+ * is the paging process. */
+static void leaf_buffer_equivalence(unsigned long long start, unsigned steps,
+                                    bool runs, bool cpu_only) {
+  unsigned done = 0u, uncertain = 0u, updates = 0u;
+  static struct op o;
+  seed = start;
+  while (done < steps) {
+    struct world *off = open_world(runs, false), *on = open_world(runs, false);
+    bool stop = false;
+    unsigned i;
+    used_buffer(on);
+    off->process[1].CpuOnlyMappings = on->process[1].CpuOnlyMappings = cpu_only;
+    for (i = 0; !stop && done < steps; ++i, ++done) {
+      next_op(&o);
+      if (on->process[o.process].CpuOnlyMappings) o.kind = 0u;
+      if (rnd(30u) == 0u) { /* the switch changes between two updates */
+        on->state.LeafWork.On = rnd(4u) != 0u;
+        if (!on->state.LeafWork.On) {
+          free(on->state.LeafWork.Buffer);
+          on->state.LeafWork.Buffer = NULL;
+        }
+      }
+      assert(apply(off, &o) == apply(on, &o));
+      stop = on->process[0].Graph.Uncertain || on->process[1].Graph.Uncertain;
+      uncertain += stop;
+      same_state(off, on, stop || i % 64u == 0u || done + 1u == steps);
+    }
+    assert(off->count == on->count);
+    for (i = 0; i < off->count; ++i)
+      assert(!memcmp(&off->calls[i].q, &on->calls[i].q, sizeof(off->calls[i].q)));
+    assert(!off->state.LeafWork.Updates[1] && !off->state.LeafWork.Buffer);
+    assert(off->state.LeafWork.Updates[0] == on->state.LeafWork.Updates[0] +
+                                             on->state.LeafWork.Updates[1]);
+    updates += (unsigned)on->state.LeafWork.Updates[1];
+    close_world(off);
+    close_world(on);
+  }
+  printf("leaf buffer, seed %llu: %u updates with the kept table, %u uncertain\n",
+         start, updates, uncertain);
+  assert(updates > steps / 3u);
+}
+
+/* The first update of a table is one page inside a group: its three
+ * neighbours are empty, whatever the kept table held before. */
+static void first_page(bool cpu_only) {
+  struct world *off = open_world(true, false), *on = open_world(true, false);
+  static struct op o;
+  used_buffer(on);
+  off->process[0].CpuOnlyMappings = on->process[0].CpuOnlyMappings = cpu_only;
+  memset(&o, 0, sizeof(o));
+  o.update.pPageTableEntries = o.pte;
+  o.update.NumPageTableEntries = 1u;
+  o.update.StartIndex = 4097u;
+  o.update.FirstPteVirtualAddress = 4097u * 0x1000ULL;
+  o.pte[0].Valid = 1u;
+  o.pte[0].PageAddress = (SYSTEM_BASE >> 12) + 1u;
+  assert(apply(off, &o) == 0 && apply(on, &o) == 0);
+  same_state(off, on, true);
+  assert(on->state.LeafWork.Updates[1] == 1u);
+  close_world(off);
+  close_world(on);
+}
+
+/* The whole table first, then one page at a time inside it. */
+static void large_then_small(bool cpu_only) {
+  struct world *off = open_world(true, false), *on = open_world(true, false);
+  static struct op o;
+  unsigned i;
+  on->state.LeafWork.On = 1u;
+  off->process[0].CpuOnlyMappings = on->process[0].CpuOnlyMappings = cpu_only;
+  memset(&o, 0, sizeof(o));
+  o.update.pPageTableEntries = o.pte;
+  o.update.hAllocation = (void *)(uintptr_t)0x1000;
+  o.update.Flags.Use64KBPages = 1u;
+  o.update.NumPageTableEntries = 512u;
+  for (i = 0; i < 512u; ++i) {
+    o.pte[i].Valid = 1u;
+    o.pte[i].PageAddress = (SYSTEM_BASE >> 12) + i % 64u * 16u;
+  }
+  assert(apply(off, &o) == 0 && apply(on, &o) == 0);
+  same_state(off, on, true);
+  o.update.Flags.Use64KBPages = 0u;
+  o.update.NumPageTableEntries = 1u;
+  for (i = 0; i < 400u; ++i) {
+    o.update.StartIndex = i * 2657u % 8192u;
+    o.update.FirstPteVirtualAddress = o.update.StartIndex * 0x1000ULL;
+    o.pte[0].Valid = i % 3u != 0u;
+    o.pte[0].PageAddress = (SYSTEM_BASE >> 12) + i % 1024u;
+    assert(apply(off, &o) == apply(on, &o));
+    same_state(off, on, i % 64u == 0u);
+  }
+  assert(on->state.LeafWork.Allocated == 1u && on->state.LeafWork.Updates[1] == 401u);
+  /* 400 small updates cost less than two whole tables. */
+  assert(on->state.LeafWork.Bytes[1] < 6u * 8192u *
+         sizeof(APPLE_AGX_GPUVA_G3_LOGICAL_PTE));
+  close_world(off);
+  close_world(on);
+}
+
+/* No memory for the kept table: a new one for this update. None for the first
+ * resident record: refused before anything is published. */
+static void leaf_buffer_memory(void) {
+  struct world *w = open_world(true, false);
+  static struct op o;
+  unsigned before;
+  memset(&o, 0, sizeof(o));
+  o.update.NumPageTableEntries = 4u;
+  o.update.pPageTableEntries = o.pte;
+  for (unsigned i = 0; i < 4u; ++i) {
+    o.pte[i].Valid = 1u;
+    o.pte[i].PageAddress = (SYSTEM_BASE >> 12) + i;
+  }
+  w->state.LeafWork.On = 1u;
+  before = w->count;
+  fail_allocation = 3u; /* kept table, before[], resident record */
+  assert(apply(w, &o) == STATUS_INSUFFICIENT_RESOURCES);
+  assert(!fail_allocation && w->count == before && !w->registry.Frames &&
+         !w->shadow[0].ResidentPtes && w->state.LeafWork.Buffer);
+  free(w->state.LeafWork.Buffer);
+  w->state.LeafWork.Buffer = NULL;
+  fail_allocation = 1u;
+  assert(apply(w, &o) == 0);
+  assert(w->state.LeafWork.Refused == 1u && w->state.LeafWork.Updates[0] == 1u &&
+         !w->state.LeafWork.Buffer && w->shadow[0].ResidentPtes);
+  assert(apply(w, &o) == 0 && w->state.LeafWork.Buffer &&
+         w->state.LeafWork.Updates[1] == 2u);
+  close_world(w);
+}
+
 /* The same operations send the same requests: an m1n1 without MAP_RUN costs
  * the new KMD one refused QUERY_CAPS, the switch not even that. */
 static void old_broker_sequence(void) {
@@ -629,7 +805,7 @@ static void full_runs(void) {
 
 /* A failed TLB pass: nothing booked as mapped, every grant kept; the broker is
  * tainted when the pass after its rollback fails too, as with UPDATE_LEAF. */
-static void tlb_failure(unsigned failures) {
+static void tlb_failure(unsigned failures, bool kept) {
   struct world *w = open_world(true, false);
   APPLE_AGX_GPUVA_G3_GRAPH *g = &w->process[0].Graph;
   const APPLE_AGX_GPUVA_G3_NODE *n;
@@ -637,6 +813,8 @@ static void tlb_failure(unsigned failures) {
   unsigned i, grants = 0u;
   memset(&o, 0, sizeof(o));
   o.update.NumPageTableEntries = 40u;
+  o.update.StartIndex = 8u;
+  o.update.FirstPteVirtualAddress = 0x8000u;
   o.update.pPageTableEntries = o.pte;
   for (i = 0; i < 40u; ++i) {
     o.pte[i].Valid = 1u;
@@ -648,13 +826,18 @@ static void tlb_failure(unsigned failures) {
     uint64_t token = 0;
     assert(hv_agx_gpuva_v5_lease(&w->f->broker, 1u, 1u, 9u, &token) == 0);
   }
+  if (kept) used_buffer(w); /* its other entries must not become pending */
   w->fail_tlb = failures;
   assert(apply(w, &o) == STATUS_DEVICE_HARDWARE_ERROR);
   assert(w->runs == 1u && w->calls[w->count - 1u].status == 4u + failures &&
          !w->calls[w->count - 1u].completed);
   assert(!w->f->fail_once && g->Uncertain && !g->Leaves &&
          w->f->broker.tainted == (failures == 2u));
-  assert(w->shadow[0].PendingPtes);
+  assert(w->shadow[0].PendingPtes && !w->state.LeafWork.Buffer);
+  for (i = 0; i < 8192u; ++i)
+    assert(!w->shadow[0].PendingPtes[i].Flags == (i < 8u || i >= 48u) &&
+           (w->shadow[0].PendingPtes[i].Flags ||
+            !w->shadow[0].PendingPtes[i].Allocation));
   for (i = 0; i < 2048u; ++i) assert(!w->f->pages[2][i]);
   for (n = g->Backings; n; n = n->Next) {
     assert(n->Frame && n->Frame->Grants == 1u && !n->References);
@@ -688,14 +871,24 @@ static void native_staging(void) {
 
 int main(void) {
   full_runs();
-  tlb_failure(1u);
-  tlb_failure(2u);
+  tlb_failure(1u, false);
+  tlb_failure(2u, false);
+  tlb_failure(1u, true);
+  tlb_failure(2u, true);
+  first_page(false);
+  first_page(true);
+  large_then_small(false);
+  large_then_small(true);
+  leaf_buffer_memory();
   old_broker_sequence();
 #ifdef APPLE_AGX_NATIVE_STAGING
   native_staging();
 #endif
   random_equivalence(1u, 1500u);
   random_equivalence(20261223u, 1500u);
+  leaf_buffer_equivalence(3u, 1200u, true, false);
+  leaf_buffer_equivalence(4u, 1200u, false, false);
+  leaf_buffer_equivalence(5u, 1200u, true, true);
   puts("g3_broker_run_replay: PASS");
   return 0;
 }

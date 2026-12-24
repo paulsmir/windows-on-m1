@@ -67,7 +67,7 @@ typedef struct _SHADOW {
   APPLE_AGX_GPUVA_G3_LOGICAL_PTE *PendingPtes, *LogicalPtes, *ResidentPtes;
 } ADMISSION_G3_TABLE_SHADOW;
 #include "history.inc"
-typedef struct { ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; void *Adapter; ADMISSION_OMITTED_LEAVES OmittedLeaves; ULONGLONG SystemGroups[8], UnpublishedGroups[32]; struct {UINT RunPages;} Client; } STATE;
+typedef struct { ADMISSION_G3_LEAF_HISTORY LeafHistory[ADMISSION_G3_LEAF_RING]; ULONG LeafHistoryNext; void *Adapter; ADMISSION_OMITTED_LEAVES OmittedLeaves; ULONGLONG SystemGroups[8], UnpublishedGroups[32]; struct {UINT RunPages;} Client; APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork; } STATE;
 typedef struct {
   GRAPH Graph;
   APPLE_AGX_G3_NATIVE_CACHE NativeReady;

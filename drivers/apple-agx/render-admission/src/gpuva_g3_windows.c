@@ -485,10 +485,9 @@ static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
   return disabled;
 }
 
-/* Device value Wom1PagingIndexGrow (REG_DWORD, absent or 0 off, else on):
- * the frame and backing lookups of page-table updates use an index that
- * grows with its entries (apple_agx_gpuva_g3_graph.h). */
-static BOOLEAN AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *Context) {
+/* A device value (REG_DWORD, absent or 0 off, else on). */
+static BOOLEAN AdmissionPagingSwitchOn(ADMISSION_CONTEXT *Context,
+                                       PCWSTR ValueName) {
   HANDLE key = NULL;
   UNICODE_STRING name;
   ULONG bytes = 0u;
@@ -503,7 +502,7 @@ static BOOLEAN AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *Context) {
       !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
           PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
     return FALSE;
-  RtlInitUnicodeString(&name, L"Wom1PagingIndexGrow");
+  RtlInitUnicodeString(&name, ValueName);
   if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
                                  value, sizeof(data.Buffer), &bytes)) &&
       value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
@@ -511,6 +510,22 @@ static BOOLEAN AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *Context) {
     on = TRUE;
   ZwClose(key);
   return on;
+}
+
+/* Wom1PagingIndexGrow: the frame and backing lookups of page-table updates
+ * use an index that grows with its entries (apple_agx_gpuva_g3_graph.h). */
+static BOOLEAN AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *Context) {
+  return AdmissionPagingSwitchOn(Context, L"Wom1PagingIndexGrow");
+}
+
+/* Under state->Lock. Wom1PagingLeafBuffer: leaf updates keep one work table
+ * (APPLE_AGX_GPUVA_G3_LEAF_WORK). Off frees it; no update holds it here. */
+static VOID AdmissionG3LeafBufferApply(ADMISSION_G3_STATE *State, BOOLEAN On) {
+  State->LeafWork.On = On ? 1u : 0u;
+  if (!On && State->LeafWork.Buffer != NULL) {
+    ExFreePoolWithTag(State->LeafWork.Buffer, ADMISSION_POOL_TAG);
+    State->LeafWork.Buffer = NULL;
+  }
 }
 
 /* Under state->Lock. */
@@ -629,6 +644,7 @@ NTSTATUS AdmissionGpuvaG3Stop(ADMISSION_CONTEXT *context) {
   AdmissionG3DetachMailbox(state);
   AppleAgxGpuvaG3RegistrySetIndexGrow(&state->Registry, false,
                                       AdmissionG3FreeNode, NULL);
+  AdmissionG3LeafBufferApply(state, FALSE);
   context->GpuvaG3State = NULL;
   ExReleaseFastMutex(&state->Lock);
   ExFreePoolWithTag(state, ADMISSION_POOL_TAG);
@@ -3184,7 +3200,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   ADMISSION_G3_PROCESS *process;
   ADMISSION_SCANOUT_MEMORY_VIEW local_view;
   NTSTATUS status;
-  BOOLEAN pagingIndexGrow;
+  BOOLEAN pagingIndexGrow, pagingLeafBuffer;
   KIRQL irql = KeGetCurrentIrql();
   AdmissionRecordGpuvaG3CreateInput(
       adapter == NULL ? NULL : adapter->PhysicalDeviceObject, Args,
@@ -3274,8 +3290,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
     goto Fail;
   }
   pagingIndexGrow = AdmissionPagingIndexGrowOn(adapter);
+  pagingLeafBuffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer");
   ExAcquireFastMutex(&state->Lock);
   AdmissionG3PagingIndexApply(state, pagingIndexGrow);
+  AdmissionG3LeafBufferApply(state, pagingLeafBuffer);
   if (state->NextProcessId == MAXULONGLONG) {
     ExReleaseFastMutex(&state->Lock);
     status = STATUS_INTEGER_OVERFLOW;
@@ -4697,18 +4715,26 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * since the switch last changed, 6 buckets of the frame index now, then
  * totals since the driver started: 7 indices grown, 8 refused for want of
  * memory, 9 entries moved, 10 us in moves; 11 bytes of grown indices now;
- * totals again: 12 UpdatePageTable calls, 13 their us, 14 their entries. */
+ * totals again: 12 UpdatePageTable calls, 13 their us, 14 their entries.
+ *
+ * Wom1PagingLeafBuffer likewise. Wom1PagingLeafBufferReceipt, QWORDs: 0
+ * version, 1 bytes, 2 switch in effect, 3 bytes held now, 4 kept tables
+ * allocated, 5 refused for want of memory (the update used a new table);
+ * updates with a new table: 6 count, 7 bytes zeroed and copied, 8 us; updates
+ * with the kept table: 9, 10, 11 the same. 4 to 11 since the driver started. */
 VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   ADMISSION_G3_STATE *state;
   APPLE_AGX_GPUVA_G3_REGISTRY *registry;
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
-  ULONGLONG words[15];
-  BOOLEAN grow;
+  ULONGLONG words[15], leaf[12];
+  BOOLEAN grow, buffer;
+  UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
       adapter->GpuvaG3State == NULL)
     return;
   grow = AdmissionPagingIndexGrowOn(adapter);
+  buffer = AdmissionPagingSwitchOn(adapter, L"Wom1PagingLeafBuffer");
   (void)KeQueryPerformanceCounter(&frequency);
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
@@ -4726,6 +4752,19 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   words[9] = registry->IndexMoved;
   words[10] = registry->IndexTicks * 1000000ULL / (ULONGLONG)frequency.QuadPart;
   words[11] = registry->IndexBytes;
+  AdmissionG3LeafBufferApply(state, buffer);
+  leaf[0] = 1u; leaf[1] = sizeof(leaf);
+  leaf[2] = state->LeafWork.On;
+  leaf[3] = state->LeafWork.Buffer != NULL ?
+      8192ULL * sizeof(*state->LeafWork.Buffer) : 0ULL;
+  leaf[4] = state->LeafWork.Allocated;
+  leaf[5] = state->LeafWork.Refused;
+  for (i = 0u; i < 2u; ++i) {
+    leaf[6u + 3u * i] = state->LeafWork.Updates[i];
+    leaf[7u + 3u * i] = state->LeafWork.Bytes[i];
+    leaf[8u + 3u * i] = state->LeafWork.Ticks[i] * 1000000ULL /
+        (ULONGLONG)frequency.QuadPart;
+  }
   ExReleaseFastMutex(&state->Lock);
   words[12] = (ULONGLONG)adapter->PagingProfile.Build[
       DXGK_OPERATION_UPDATE_PAGE_TABLE][0];
@@ -4735,6 +4774,8 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   words[14] = (ULONGLONG)adapter->PagingProfile.UpdatePageTableEntries;
   RtlInitUnicodeString(&name, L"Wom1PagingIndexReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, words, sizeof(words));
+  RtlInitUnicodeString(&name, L"Wom1PagingLeafBufferReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, leaf, sizeof(leaf));
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,
