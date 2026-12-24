@@ -111014,3 +111014,10 @@ EXP3263 NOTE 2026-12-24T09:11:43Z: long frames in full-length runs, read offline
 - EXP3250 ran 30.0.3103.0, which has no receipt for parallel slab stocks. So there is no stock wall time for its frame, and the comparison with the 156.0 ms of EXP3260 p1 cannot be made. Its other pool counters moved by nearly the same amount in f1 and f2.
 - EXP3263: stock wall time grew by 467.7 ms in f1 (24 stocks, 727 slabs) and by 4.1 ms in f2 (18 stocks, 566 slabs). The start of f1 was also slower: the gaps of frames 1 to 3 add up to 1442 ms against 945 ms in f2. The counters have no time per stock, so how much of the 467.7 ms belongs to the start and how much to the long frame is unknown.
 - Cause NOT proven.
+
+EXP3263 OBSERVATION 2026-12-24T09:21:19Z: the long frames of EXP3250 f1 (247 ms), EXP3260 p1 (555 ms) and EXP3263 f1 (246 ms) fall together in time with an hourly task of the guest. Read-only, nothing changed in the guest.
+- The architect placed all three frames at guest minute :54:46, each with a burst of SSD interrupts. Of the runs read, only these three were in the scene at that minute, and all three have the long frame.
+- Program: the Microsoft Edge updater, task MicrosoftEdgeUpdateTaskMachineUA, MicrosoftEdgeUpdate.exe /ua /installsource scheduler, hourly at :54:43 since 2026-12-23. The bench has no task of its own at that minute.
+- Its log and the event logs show the same sequence at 04:54, 05:54, 06:54, 07:54 and 08:54Z: a repair of the Copilot package registration starts, the Store deployment service stages Microsoft.MicrosoftOfficeHub and fails with 0x80073CFE (the package repository database is reported as malformed), setup.exe ends with exit code 548, about 4 s in all.
+- The hold at :48:38 in the kits up to KIT-STD3111-b51058121-r2 does not cover this minute.
+- Verdict: coincidence in time in three of three runs. The cause of the blocked frame is NOT proven, and the process that writes to the SSD is not yet measured.
