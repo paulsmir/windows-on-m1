@@ -10,7 +10,8 @@ Mesa's ail layouts, for block sizes 1 to 16, odd extents and arrays:
 - a partial box keeps the texels around it;
 - shared and depth levels, and a failed scratch allocation, keep the direct
   path with the same picture;
-- only exactly "1" turns it on, and off makes no memcpy at all;
+- "1" turns it on and "0" off, an unset or other word is the default the
+  source declares, and off makes no memcpy at all;
 - agx_pipe.c compiles with the header, and the owner's single read of rows
   without gaps gives the bytes of its row loop.
 """
@@ -20,7 +21,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_dxbc_to_nir import ROOT, local_tree, host_flags
+from test_dxbc_to_nir import ROOT, local_tree, host_flags, switch_default
 from test_d3d10_shader_fields_init import project
 from test_d3d12_level_tile_kernel import LIBS
 from test_d3d12_level_upload import build_fixture
@@ -69,7 +70,8 @@ class TileCached(unittest.TestCase):
 
     def test_levels_equal_ail_tile(self):
         exe = self.binary('tile')
-        for value, on in (('1', 1), (None, 0), ('0', 0), ('', 0), ('11', 0), ('2', 0)):
+        default = int(switch_default('drivers/apple-agx/mesa/winsys/agx_win32_tile_cached.h', 'APPLE_AGX_D3D12_TILE_CACHED'))
+        for value, on in (('1', 1), ('0', 0), *((v, default) for v in (None, '', '11', '00', '2'))):
             with self.subTest(value=value):
                 r = self.run_exe(exe, value, on)
                 self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-3000:])
@@ -115,8 +117,8 @@ class TileCached(unittest.TestCase):
             old = 'if (whole) memcpy(tmap, bmap, static_cast<size_t>(row) * rows);'
             self.assertEqual(text.count(old), 1)
             return text.replace(old, 'if (whole) memcpy(tmap, bmap, static_cast<size_t>(row) * rows - 16);')
-        for name, edit, passes in (('owner', None, {'1': True, '0': True, '11': True}),
-                                   ('owner-plant', shifted, {'1': False, '0': True, '11': True})):
+        for name, edit, passes in (('owner', None, {'1': True, '0': True}),
+                                   ('owner-plant', shifted, {'1': False, '0': True})):
             exe, err = build_fixture(self.tmp.name, name, owner_edit=edit)
             self.assertIsNone(err)
             for value, ok in passes.items():

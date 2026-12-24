@@ -13,9 +13,11 @@ agx_pool, batch init/cleanup, retention and the emitter's allocation code):
   bytes run out the kept one goes, and the steady window creates nothing;
 - a growth of the capacity still works, and context destruction releases
   every output exactly once;
-- only exactly "1" turns it on, and without it the outputs go back as before.
+- "1" turns it on and "0" off, an unset or other word is the default the source
+  declares, and without it the outputs go back as before.
 """
 import unittest
+from test_dxbc_to_nir import switch_default
 from test_rc71_stream_scratch import run_stream_harness
 from test_d3d12_rc89_stream_capacity import MAIN
 
@@ -29,7 +31,9 @@ def keep_main(value, max_count, checks):
     main = MAIN.replace('@@MAX@@', str(max_count)).replace('@@SMALL@@', str(max_count))
     main = once(main, 'int main(void) {', '''int main(void) {
   unsigned change_released = ~0u, change_created = ~0u, steady_released = 0, over_max = 0;''')
-    main = once(main, '  /* No feedback BO', '  setenv("APPLE_AGX_D3D12_STREAM_KEEP", "%s", 1);\n  /* No feedback BO' % value)
+    word = ('unsetenv("APPLE_AGX_D3D12_STREAM_KEEP");' if value is None else
+            'setenv("APPLE_AGX_D3D12_STREAM_KEEP", "%s", 1);' % value)
+    main = once(main, '  /* No feedback BO', '  ' + word + '\n  /* No feedback BO')
     main = once(main, 'before_created = created;', 'before_created = created, before_released = winsys_releases;')
     main = once(main, '        assert(!vb->busy && !ub->busy);',
                 '        assert(!vb->busy && !ub->busy);\n'
@@ -53,6 +57,12 @@ ON = '''  assert(over_max <= 2 * (AGX_WIN32_STREAM_SPARE_BYTES >> 20) && over_ma
 '''
 
 
+OFF = '''  assert(change_released > 0 && over_max == 0);
+  for (unsigned i = 0; i < 4; ++i) assert(ctx.windows_stream_keep_counts[i] == 0);
+  assert(steady_window * 3u < full_window);
+'''
+
+
 class StreamKeep(unittest.TestCase):
     def run_case(self, value, max_count, checks):
         out = run_stream_harness(self, max_count, defines=('RC89_CAPACITY',),
@@ -68,13 +78,13 @@ class StreamKeep(unittest.TestCase):
             with self.subTest(max_count=max_count):
                 self.run_case('1', max_count, ON)
 
-    def test_off_unless_exactly_one(self):
-        for value in ('0', '', '10', '2'):
+    def test_zero_is_off_and_other_words_are_the_declared_default(self):
+        self.run_case('0', 60000, OFF)
+        default = ON if switch_default('drivers/apple-agx/mesa/winsys/agx_win32_stream_scratch.h',
+                                       'APPLE_AGX_D3D12_STREAM_KEEP') else OFF
+        for value in (None, '', '10', '00', '2'):
             with self.subTest(value=value):
-                self.run_case(value, 60000, '''  assert(change_released > 0 && over_max == 0);
-  for (unsigned i = 0; i < 4; ++i) assert(ctx.windows_stream_keep_counts[i] == 0);
-  assert(steady_window * 3u < full_window);
-''')
+                self.run_case(value, 60000, default)
 
     def test_current_outputs_win_over_kept_ones(self):
         """More current outputs in flight than slots are left beside the kept

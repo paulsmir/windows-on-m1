@@ -16,7 +16,7 @@ typedef struct {void *PhysicalDeviceObject,*GpuvaG3State;
     ULONG LiveAdditivePaging;ULONG GpuPrivateCached;struct {ULONG PagingNode;} ObjectAdapter;}
     ADMISSION_CONTEXT;
 typedef struct {ADMISSION_CONTEXT *Adapter;int Lock,JobEvent,Processes;
-    APPLE_AGX_GPUVA_V5_CLIENT Client;int Registry;} ADMISSION_G3_STATE;
+    APPLE_AGX_GPUVA_V5_CLIENT Client;int Registry,NativeReadyRuns;} ADMISSION_G3_STATE;
 #define PASSIVE_LEVEL 0
 #define TRUE 1
 #define FALSE 0
@@ -111,6 +111,11 @@ static void AdmissionG3AttachMailbox(ADMISSION_G3_STATE *state) {
 static int AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *context) {(void)context;return 1;}
 /* Wom1PagingIndexGrow: tests/apple_agx_gpuva_g3_graph_test.c covers the index. */
 static int AdmissionPagingIndexGrowOn(ADMISSION_CONTEXT *context) {(void)context;return 0;}
+/* Wom1NativeReadyRuns: tests/test_g4_native_ready_runs.py covers the switch. The start reads it when the source gives the
+ * paging switches a default. */
+static int ready_reads;
+static int __attribute__((unused)) AdmissionNativeReadyRunsOn(ADMISSION_CONTEXT *context) {
+    assert(!context->GpuvaG3State);++ready_reads;return 1;}
 static void AdmissionG3FreeNode(void *context,void *node) {(void)context;(void)node;}
 static void AppleAgxGpuvaG3RegistrySetIndexGrow(int *registry,bool grow,
     void (*release)(void *,void *),void *context) {(void)release;(void)context;*registry=grow;}
@@ -129,9 +134,10 @@ int main(void) {
         active_fixture=new_fixture();
         memset(&gpuva_v5_wire,0,sizeof(gpuva_v5_wire));
         memset(receipt,0xa5,sizeof(receipt));
-        queries=attached=writes=opens=closes=0;
+        queries=attached=writes=opens=closes=ready_reads=0;
         assert(AdmissionGpuvaG3Start(&a)==0);
         ADMISSION_G3_STATE *s=a.GpuvaG3State;
+        assert(ready_reads<=1 && s->NativeReadyRuns==ready_reads);
         assert(a.LiveAdditivePaging==enabled && a.ObjectAdapter.PagingNode==enabled);
         assert(queries==(unsigned)requested && attached==1);
         assert(writes==1); /* RED: no activation receipt in EXP2116. */

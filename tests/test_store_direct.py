@@ -1,4 +1,4 @@
-"""STORE-DIRECT (default off, APPLE_AGX_STORE_DIRECT=1 on): a device store names the registers its value was copied from.
+"""STORE-DIRECT (APPLE_AGX_STORE_DIRECT=1 on, 0 off): a device store names the registers its value was copied from.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a store of other words: programs in hardware registers, by hand and at random (tests/agx_store_direct_selftest.c), go
@@ -8,7 +8,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a register marked as read for the last time that is read again, and a store that does not wait for its value: the runner
   takes a marked register away and gives a loaded one only behind a wait;
 - a wrong final program: whole workgroups of 97efffb3 and b1db88bf;
-- any value but exactly "1" switches it on, or a captured kernel changes with the switch off;
+- "1" or "0" is not obeyed, or an unset or other word is not the default the source declares; or a captured kernel
+  changes with the switch off;
 - a captured kernel gets longer, needs more registers, waits or spills, or loses threads.
 Each planted fault removes one condition or puts the pass in the wrong place and must be seen.
 """
@@ -25,7 +26,8 @@ import test_early_break
 import test_nest_if
 import test_shared_index
 from test_d3d12_shared_load_cse import CAPS, ROOT_VIEWS, clean_env
-from test_shared_index import ALL_ON
+from test_dxbc_to_nir import switch_default
+from test_shared_index import ALL_ON, SCRIPT
 from test_tg_narrow_variants import PATHS
 
 NAME = 'APPLE_AGX_STORE_DIRECT'
@@ -95,27 +97,30 @@ class StoreDirect(unittest.TestCase):
             return [r for r in pool.map(one, zip(old, new)) if r]
 
     def test_programs_do_the_same(self):
-        off, on = self.programs(self.binary, None, SEEDS), self.programs(self.binary, '1', SEEDS)
+        off, on = self.programs(self.binary, '0', SEEDS), self.programs(self.binary, '1', SEEDS)
         self.assertEqual({n: k for n, k, _ in on[:len(CASES)]}, CASES)
         self.assertEqual({k for _, k, _ in off}, {0})
         self.assertEqual([n for (n, _, a), (_, k, b) in zip(off, on) if (a != b) != (k > 0) or len(b) > len(a)], [])
         self.assertGreater(sum(k > 0 for _, k, _ in on[len(CASES):]), SEEDS // 2)
         self.assertEqual(self.wrong(off, on), [])
 
-    def test_only_exactly_one_enables_the_pass(self):
-        off = self.programs(self.binary, None, 20)
-        for value in ('', '0', '2', '11', '1 ', 'true'):
+    def test_other_words_are_the_declared_default(self):
+        off, on = self.programs(self.binary, '0', 20), self.programs(self.binary, '1', 20)
+        self.assertEqual({k for _, k, _ in off}, {0})
+        self.assertNotEqual(off, on)
+        default = on if switch_default(SCRIPT, NAME) else off
+        for value in (None, '', '2', '11', '1 ', '00', 'true'):
             with self.subTest(value=value):
-                self.assertEqual(self.programs(self.binary, value, 20), off)
+                self.assertEqual(self.programs(self.binary, value, 20), default)
 
     def test_planted_faults_are_seen(self):
-        off = self.programs(self.binary, None, SEEDS // 4)
+        off = self.programs(self.binary, '0', SEEDS // 4)
         for name, fault in FAULTS.items():
             with self.subTest(fault=name):
                 self.assertTrue(self.wrong(off, self.programs(self.build(re.sub(r'\W', '-', name), fault), '1', SEEDS // 4)))
         for order in ('marks-first', 'no-waits'):
             with self.subTest(order=order):
-                wrong = self.wrong(self.programs(self.binary, None, SEEDS // 4, order)
+                wrong = self.wrong(self.programs(self.binary, '0', SEEDS // 4, order)
                                    if order == 'marks-first' else off, self.programs(self.binary, '1', SEEDS // 4, order))
                 self.assertTrue(any('A [] B [' in why for _, why in wrong), wrong)
 
@@ -136,7 +141,7 @@ class StoreDirect(unittest.TestCase):
         runner = self.run_tool.build(self.tmp.name, 8)
         for tag, shared, writing in test_nest_if.RUNS:
             name = next(n for n in self.views() if tag in n)
-            (off, push), (on, push_on) = self.part(name, None), self.part(name, '1')
+            (off, push), (on, push_on) = self.part(name, '0'), self.part(name, '1')
             self.assertEqual(push, push_on)
             uniforms = {h: v for h, v in test_nest_if.half(test_nest_if.WORDS).items() if h < Blob(off).const_base}
             with self.subTest(kernel=tag):
@@ -158,8 +163,8 @@ class StoreDirect(unittest.TestCase):
 
         def row(name):
             out = []
-            for binary, value, more in ((without, None, {}), (self.binary, None, {}), (self.binary, '1', {}),
-                                        (self.binary, None, others), (self.binary, '1', others)):
+            for binary, value, more in ((without, '0', {}), (self.binary, '0', {}), (self.binary, '1', {}),
+                                        (self.binary, '0', others), (self.binary, '1', others)):
                 text = subprocess.run([str(binary), str(CAPS / name), '--production', '--soft-fault-loads', '--print-selected',
                                        f'--root-views={views[name]}'], capture_output=True,
                                       env=clean_env(**{**ALL_ON, NAME: value, **more}), text=True, timeout=300, check=True).stdout

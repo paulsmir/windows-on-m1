@@ -1,4 +1,4 @@
-"""NEST-IF (default off, APPLE_AGX_NEST_IF=1 on): an if behind an early-out test goes inside the test that settles it.
+"""NEST-IF (APPLE_AGX_NEST_IF=1 on, 0 off): an if behind an early-out test goes inside the test that settles it.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a miscompile: random programs with nests of tests and ifs behind them are run by a small NIR interpreter before and after
@@ -6,7 +6,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   side behind it, a store that is lost, repeated or reordered, a NaN that answers the opposite comparison differently;
 - the pass acts although there is something to do between the two ifs or on the side that is not taken;
 - a wrong final program: whole workgroups of 97efffb3 and b1db88bf are run from the final bytes (tools/agx_group_run.py);
-- any value but exactly "1" switches it on, or a captured kernel changes with the switch off;
+- "1" or "0" is not obeyed, or an unset or other word is not the default the source declares; or a captured kernel
+  changes with the switch off;
 - a captured kernel gets longer, needs more registers, waits or spills, or loses threads, also beside SHARED-INDEX.
 Each planted fault removes one condition or one step and must be seen.
 """
@@ -20,7 +21,8 @@ import unittest
 import test_early_break
 import test_shared_index
 from test_d3d12_shared_load_cse import CAPS, ROOT_VIEWS, clean_env
-from test_shared_index import ALL_ON
+from test_dxbc_to_nir import switch_default
+from test_shared_index import ALL_ON, SCRIPT
 from test_tg_narrow_variants import PATHS
 
 NAME = 'APPLE_AGX_NEST_IF'
@@ -78,12 +80,15 @@ class NestIf(unittest.TestCase):
         self.assertGreater(seeds['moved'], 2 * seeds['changed'])
         self.assertEqual((seeds['wrong'], seeds['before-algebraic']), (0, 0))
 
-    def test_only_exactly_one_enables_the_pass(self):
-        for value in (None, '', '0', '2', '11', '1 ', 'true'):
+    def test_other_words_are_the_declared_default(self):
+        off, on = self.selftest(self.binary, '0'), self.selftest(self.binary, '1')
+        self.assertEqual((off[0], off[2]['changed'], off[2]['wrong']), (0, 0, 0))
+        self.assertEqual(off[1], {n: (0, 'same') for n in CASES})
+        self.assertGreater(on[2]['changed'], 0)
+        default = on if switch_default(SCRIPT, NAME) else off
+        for value in (None, '', '2', '11', '1 ', '00', 'true'):
             with self.subTest(value=value):
-                code, cases, seeds = self.selftest(self.binary, value)
-                self.assertEqual((code, seeds['changed'], seeds['wrong']), (0, 0, 0))
-                self.assertEqual(cases, {n: (0, 'same') for n in CASES})
+                self.assertEqual(self.selftest(self.binary, value), default)
 
     def test_planted_faults_are_seen(self):
         for name, fault in FAULTS.items():
@@ -110,7 +115,7 @@ class NestIf(unittest.TestCase):
                                                   'nir_if_phi(&b, out[i].sides[0], out[i].none)'))
         for tag, shared, writing in RUNS:
             name = next(n for n in views if tag in n)
-            (off, push), (on, push_on) = part(self.binary, name, None), part(self.binary, name, '1')
+            (off, push), (on, push_on) = part(self.binary, name, '0'), part(self.binary, name, '1')
             self.assertEqual(push, push_on)
             uniforms = {h: v for h, v in half(WORDS).items() if h < Blob(off).const_base}
             with self.subTest(kernel=tag):
@@ -135,8 +140,8 @@ class NestIf(unittest.TestCase):
 
         def row(name):
             out = []
-            for binary, value, more in ((without, None, {}), (self.binary, None, {}), (self.binary, '1', {}),
-                                        (self.binary, None, index), (self.binary, '1', index)):
+            for binary, value, more in ((without, '0', {}), (self.binary, '0', {}), (self.binary, '1', {}),
+                                        (self.binary, '0', index), (self.binary, '1', index)):
                 text = subprocess.run([str(binary), str(CAPS / name), '--production', '--soft-fault-loads', '--print-selected',
                                        f'--root-views={views[name]}'], capture_output=True,
                                       env=clean_env(**{**ALL_ON, NAME: value, **more}), text=True, timeout=300, check=True).stdout

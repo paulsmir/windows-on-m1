@@ -61,11 +61,14 @@ WAIT_JUMP_KILL = {'APPLE_AGX_WAIT_SINGLE_SLOT': '0', 'APPLE_AGX_WAIT_GLOBAL': '0
 # since EXP3260 (tests/test_partial_unroll.py, test_loop_order.py, test_shared_narrow.py)
 PLANET_KILL = {'APPLE_AGX_PARTIAL_UNROLL': '0', 'APPLE_AGX_NEG_PRODUCT': '0', 'APPLE_AGX_LOOP_ORDER': '0',
                'APPLE_AGX_SHARED_NARROW': '0'}
+# SHARED-INDEX, NEST-IF and STORE-DIRECT: off here whatever their default is (tests/test_shared_index.py, test_nest_if.py
+# and test_store_direct.py test the switches and the default the source declares)
+INDEX_KILL = {'APPLE_AGX_SHARED_INDEX': '0', 'APPLE_AGX_NEST_IF': '0', 'APPLE_AGX_STORE_DIRECT': '0'}
 REGISTER_KILL = {'APPLE_AGX_RA_DEMAND': '0', 'APPLE_AGX_NARROW_TEX': '0', 'APPLE_AGX_SCHED_TIGHT': '0',
                  'APPLE_AGX_SHARED_MIX': '0', 'APPLE_AGX_SCHED_ORDER': '0', 'APPLE_AGX_KNOWN_SELECT': '0',
                  'APPLE_AGX_REPEAT_BARRIER': '0', 'APPLE_AGX_FLUSH_ONCE': '0',
                  'APPLE_AGX_ABS_MINMAX': '0',
-                 'APPLE_AGX_LOOP_PRODUCT': '0', 'APPLE_AGX_EARLY_BREAK': '0', **PLANET_KILL}
+                 'APPLE_AGX_LOOP_PRODUCT': '0', 'APPLE_AGX_EARLY_BREAK': '0', **PLANET_KILL, **INDEX_KILL}
 
 
 def clean_env(**extra):

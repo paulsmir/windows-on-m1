@@ -20,13 +20,13 @@ import tempfile
 import unittest
 
 from test_d3d12_latency_schedule import ROOT, load
-from test_d3d12_shared_load_cse import CAPS, PLANET_KILL, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
+from test_d3d12_shared_load_cse import CAPS, INDEX_KILL, PLANET_KILL, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
 
 NAME = 'APPLE_AGX_EARLY_BREAK'
 SCRIPTS = 'drivers/apple-agx/mesa/scripts'
 # the package defaults before EXP3260 (planet passes and SHARED-NARROW off), not the pre-promotion standing of clean_env
 DEFAULTS = {'APPLE_AGX_SCHED_ROW': None, 'APPLE_AGX_LAYER_LICM': None, **dict.fromkeys(WAIT_JUMP_KILL),
-            **dict.fromkeys(REGISTER_KILL), **PLANET_KILL}
+            **dict.fromkeys(REGISTER_KILL), **PLANET_KILL, **INDEX_KILL}
 MOVED = {'plain', 'then-side'}
 KEPT = {'false-stays', 'store-behind', 'side-not-empty', 'sum-used-after', 'ballot-behind'}
 # fault: (text of the pass, its replacement)

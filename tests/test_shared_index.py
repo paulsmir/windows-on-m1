@@ -1,4 +1,4 @@
-"""SHARED-INDEX (default off, APPLE_AGX_SHARED_INDEX=1 on): the constant of a threadgroup address goes into the instruction.
+"""SHARED-INDEX (APPLE_AGX_SHARED_INDEX=1 on, 0 off): the constant of a threadgroup address goes into the instruction.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a miscompile: random compute shaders and hand-written addresses are run by a NIR interpreter with 8 invocations before and
@@ -6,7 +6,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   multiple of the accessed word;
 - a wrong instruction: whole workgroups of the compiled kernels are run from the final bytes (tools/agx_group_run.py), with
   and without the switch. Caught: an index in bytes instead of elements, an index without its step;
-- any value but exactly "1" switches it on, or a captured kernel changes with the switch off;
+- "1" or "0" is not obeyed, or an unset or other word is not the default the source declares; or a captured kernel
+  changes with the switch off;
 - a captured kernel needs more registers, waits or spills, loses threads, or gets longer by more than a register shuffle.
 Each planted fault removes one condition or one step and must be seen.
 """
@@ -22,10 +23,12 @@ import tempfile
 import unittest
 
 import test_early_break
-from test_d3d12_shared_load_cse import CAPS, ROOT_VIEWS, clean_env
+from test_d3d12_shared_load_cse import CAPS, INDEX_KILL, ROOT_VIEWS, clean_env
+from test_dxbc_to_nir import switch_default
 from test_tg_narrow_variants import KERNEL, MEMORY, PATHS, UNIFORMS
 
 NAME = 'APPLE_AGX_SHARED_INDEX'
+SCRIPT = 'drivers/apple-agx/mesa/scripts/native-asahi-latency-schedule.py'
 # hand-written case: the largest index in bytes the pass may leave
 CASES = {'field': 64, 'two-sums': 100, 'half-words': 6, 'bound-by-if': 32, 'constant': 0, 'no-bound': 0, 'wraps': 0, 'minus': 0,
          'not-an-element': 0, 'part-an-element': 8, 'sum-in-16-bits': 48, '16-bit-wraps': 0}
@@ -57,8 +60,9 @@ def part(binary, capture, views, value):
     return head + code, [l for l in rows if l.startswith('PUSH ')]
 
 
-# the package defaults (every switch unset), not the pre-promotion standing of clean_env
-ALL_ON = {k: None for k in clean_env() if k.startswith('APPLE_AGX')}
+# the package defaults (every switch unset), not the pre-promotion standing of clean_env; the switches of INDEX_KILL stay
+# off unless a test names them
+ALL_ON = {k: None for k in clean_env() if k.startswith('APPLE_AGX') and k not in INDEX_KILL}
 
 
 class SharedIndex(unittest.TestCase):
@@ -82,12 +86,15 @@ class SharedIndex(unittest.TestCase):
         self.assertGreater(seeds['changed'], 1000)
         self.assertEqual((seeds['wrong'], seeds['broken']), (0, 0))
 
-    def test_only_exactly_one_enables_the_pass(self):
-        for value in (None, '', '0', '2', '11', '1 ', 'true'):
+    def test_other_words_are_the_declared_default(self):
+        off, on = self.selftest(self.binary, '0'), self.selftest(self.binary, '1')
+        self.assertEqual((off[0], off[2]['changed'], off[2]['wrong']), (0, 0, 0))
+        self.assertEqual(off[1], {n: (0, 'same') for n in CASES})
+        self.assertGreater(on[2]['changed'], 0)
+        default = on if switch_default(SCRIPT, NAME) else off
+        for value in (None, '', '2', '11', '1 ', '00', 'true'):
             with self.subTest(value=value):
-                code, cases, seeds = self.selftest(self.binary, value)
-                self.assertEqual((code, seeds['changed'], seeds['wrong']), (0, 0, 0))
-                self.assertEqual(cases, {n: (0, 'same') for n in CASES})
+                self.assertEqual(self.selftest(self.binary, value), default)
 
     def test_planted_faults_are_seen(self):
         for name, fault in FAULTS.items():
@@ -105,7 +112,7 @@ class SharedIndex(unittest.TestCase):
         for tag, shared, uniforms, memory, seeds, simdgroups, reached in RUNS:
             runner = agx_group_run.build(self.tmp.name, simdgroups)
             name = next(n for n in views if tag in n)
-            off, push = part(self.binary, CAPS / name, views[name], None)
+            off, push = part(self.binary, CAPS / name, views[name], '0')
             on, push_on = part(self.binary, CAPS / name, views[name], '1')
             self.assertEqual(push, push_on)
             run = lambda new: agx_group_run.compare(runner, off, new, shared, uniforms, memory, seeds=seeds, hits=True)
@@ -138,7 +145,7 @@ class SharedIndex(unittest.TestCase):
 
         def row(name):
             out = []
-            for binary, value in ((without, None), (self.binary, None), (self.binary, '1')):
+            for binary, value in ((without, '0'), (self.binary, '0'), (self.binary, '1')):
                 text = subprocess.run([str(binary), str(CAPS / name), '--production', '--soft-fault-loads', '--print-selected',
                                        f'--root-views={views[name]}'], capture_output=True, env=clean_env(**{NAME: value, **ALL_ON}),
                                       text=True, timeout=300, check=True).stdout

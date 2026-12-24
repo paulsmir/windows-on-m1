@@ -31,10 +31,10 @@ import tempfile
 import unittest
 
 from test_d3d12_latency_schedule import ROOT, load
-from test_d3d12_shared_load_cse import CAPS, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
+from test_d3d12_shared_load_cse import CAPS, INDEX_KILL, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
 
 DEFAULTS = {'APPLE_AGX_SCHED_ROW': None, 'APPLE_AGX_LAYER_LICM': None, **dict.fromkeys(WAIT_JUMP_KILL),
-            **dict.fromkeys(REGISTER_KILL)}
+            **dict.fromkeys(REGISTER_KILL), **INDEX_KILL}
 REMOVED = {'same', 'same-inverted'}
 KEPT = {'store-between', 'barrier-between', 'other-address', 'other-way-round', 'other-guard', 'coherent',
         'other-value', 'store-in-loop'}

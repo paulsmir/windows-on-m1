@@ -257,7 +257,10 @@ int main(void) {
     s.NativeReadyStats[i].NotReady=50+i;
   }
   s.NativeReadyFallback=60;s.NativeReadyDisagree=61;
-  query=-1; AdmissionG3NativeReadyExport(&c,&s,&device); assert(!s.NativeReadyRuns && !out[2]);
+  /* Without a valid value the default counts: the value is its opposite, so a
+   * value taken in spite of its form shows. */
+  value=!DEFAULT;
+  query=-1; AdmissionG3NativeReadyExport(&c,&s,&device); assert(s.NativeReadyRuns==DEFAULT && out[2]==DEFAULT);
   query=0; value=1; AdmissionG3NativeReadyExport(&c,&s,&device);
   assert(s.NativeReadyRuns==1 && out[0]==1 && out[1]==120 && out[2]==1);
   for (i=0;i<10;++i) assert(out[3+i]==10*(i%5+1)+i/5);
@@ -265,10 +268,10 @@ int main(void) {
   /* A busy lock costs the receipt, not the switch. */
   value=0; busy=1; AdmissionG3NativeReadyExport(&c,&s,&device);
   assert(!s.NativeReadyRuns && writes==2);
-  busy=0; value=1; length=2; AdmissionG3NativeReadyExport(&c,&s,&device); assert(!s.NativeReadyRuns);
-  length=4; type=3; AdmissionG3NativeReadyExport(&c,&s,&device); assert(!s.NativeReadyRuns);
-  type=REG_DWORD; AdmissionG3NativeReadyExport(&c,&s,&device); assert(s.NativeReadyRuns==1);
-  c.PhysicalDeviceObject=0; AdmissionG3NativeReadyExport(&c,&s,&device); assert(!s.NativeReadyRuns);
+  busy=0; value=!DEFAULT; length=2; AdmissionG3NativeReadyExport(&c,&s,&device); assert(s.NativeReadyRuns==DEFAULT);
+  length=4; type=3; AdmissionG3NativeReadyExport(&c,&s,&device); assert(s.NativeReadyRuns==DEFAULT);
+  type=REG_DWORD; AdmissionG3NativeReadyExport(&c,&s,&device); assert(s.NativeReadyRuns==!DEFAULT);
+  c.PhysicalDeviceObject=0; AdmissionG3NativeReadyExport(&c,&s,&device); assert(s.NativeReadyRuns==DEFAULT);
   assert(opened==closed && opened==6 && writes==6);
   return 0;
 }
@@ -320,15 +323,22 @@ class NativeReadyRuns(unittest.TestCase):
             guard.NativeAllocationGuard.compile_run = original
 
     def test_switch_is_read_live_and_reported(self):
-        """Absent, 0 or mistyped is off; a change counts from the next receipt
-        export in both directions."""
+        """0 is off, another number on; absent, mistyped, of a wrong length or
+        without a device object it is the default the source declares (off in a
+        source without one). A change counts from the next receipt export in
+        both directions."""
         source = guard.KMD.read_text(encoding='latin1')
+        defaults = dict(re.findall(r'^#define (ADMISSION_\w+_DEFAULT) (TRUE|FALSE)$', source, re.M))
+        declared = 'BOOLEAN Default)' in body(source, 'AdmissionPagingSwitchOn')
+        self.assertEqual(len(defaults), 4 if declared else 0)
+        macros = ''.join(f'#define {n} {v}\n' for n, v in defaults.items())
+        macros += f"#define DEFAULT {defaults['ADMISSION_NATIVE_READY_RUNS_DEFAULT'] if declared else 'FALSE'}\n"
         code = '\n'.join(body(source, n) for n in (
             'AdmissionPagingSwitchOn', 'AdmissionNativeReadyRunsOn',
             'AdmissionG3NativeReadyExport'))
         with tempfile.TemporaryDirectory(prefix='ready-runs-switch-') as tmp:
             src, exe = Path(tmp) / 'case.c', Path(tmp) / 'case'
-            src.write_text(SWITCH.replace('@@CODE@@', code))
+            src.write_text(SWITCH.replace('@@CODE@@', macros + code))
             subprocess.run([os.environ.get('CC', 'clang'), '-std=c11', '-Wall', '-Wextra', '-Werror',
                             '-fsanitize=address,undefined', str(src), '-o', str(exe)],
                            check=True, timeout=60)

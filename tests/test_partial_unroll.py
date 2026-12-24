@@ -21,7 +21,7 @@ import tempfile
 import unittest
 
 from test_d3d12_latency_schedule import ROOT, load
-from test_d3d12_shared_load_cse import CAPS, PLANET_KILL, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
+from test_d3d12_shared_load_cse import CAPS, INDEX_KILL, PLANET_KILL, REGISTER_KILL, ROOT_VIEWS, WAIT_JUMP_KILL, clean_env
 from test_dxbc_to_nir import local_tree
 
 UNROLL, NEG = 'APPLE_AGX_PARTIAL_UNROLL', 'APPLE_AGX_NEG_PRODUCT'
@@ -32,7 +32,7 @@ PIXEL_VIEWS = ROOT / 'tests/data/pixel_root_views.json'
 PLANET = '428487dae22a5191'
 # the package defaults before EXP3260 (planet passes and SHARED-NARROW off), not the pre-promotion standing of clean_env
 DEFAULTS = {'APPLE_AGX_SCHED_ROW': None, 'APPLE_AGX_LAYER_LICM': None, **dict.fromkeys(WAIT_JUMP_KILL),
-            **dict.fromkeys(REGISTER_KILL), **PLANET_KILL}
+            **dict.fromkeys(REGISTER_KILL), **PLANET_KILL, **INDEX_KILL}
 MOVED = {'float-24', 'int-8'}
 KEPT = {'trips-25', 'open-bound', 'read-of-read', 'store', 'no-read', 'two-exits', 'denormal-counter'}
 # fault: (text of the pass, its replacement)

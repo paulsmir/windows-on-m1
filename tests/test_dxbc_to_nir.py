@@ -33,6 +33,18 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def switch_default(source, name):
+    """What the driver source declares for an environment switch that is unset or no exact word: True when only "0" turns
+    it off, False when only "1" turns it on. Any other reading of the variable is an error, not a default."""
+    text = (ROOT / source).read_text(encoding='latin1')
+    at = text.index(f'getenv("{name}");')
+    rule = re.match(r'\s*\w+ = ([^;]+);', text[at + len(f'getenv("{name}");'):]).group(1)
+    word = re.search(r'\w+', rule).group()
+    forms = {f"{word} && {word}[0] == '1' && !{word}[1]": False, f"!{word} || {word}[0] != '0' || {word}[1]": True}
+    assert rule in forms, (name, rule)
+    return forms[rule]
 DXBC = ROOT / "drivers/apple-agx/mesa/dxbc"
 FIXTURES = ROOT / "tests/fixtures/dxbc"
 TRANSLATED = {"vs40": "MESA_SHADER_VERTEX", "ps40": "MESA_SHADER_FRAGMENT",
