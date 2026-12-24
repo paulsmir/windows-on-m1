@@ -110622,3 +110622,17 @@ BENCH ADDENDUM (EXP3258):
 - Guest: the EXP3257-tr guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3258.sh sha256 16030b3756c75f21 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c01f2e3db.
+
+EXP3258 HARDWARE ACTUAL 2026-12-24T03:35:40Z: VALID. 8-bit flags in kernel 7aa43c6c save 0.028 ms on top of early break (EBF8 - EB -0.0280 +- 0.0017 ms, 5-105 s), above the registered 0.02: build the compiler pass. Early break passes the exact gate for this kernel.
+- Chain 03:03:51Z to 03:35:40Z, rc=0. Package 30.0.3091.0, kit eaa2feb5. Suite arm64 119 PASS / 0 FAIL.
+- Gate at 603:5: entries 1 DEM, 2 F16, 3 F8, 5 EB, 6 EBF8, 7 PAD PASS_SORTED; entry 4 WRONG FAIL NOT_PASSED, as it must. The run ended AB_RESULT VALID with AB_REASONS EXPECTED_ONLY.
+- Judge of the kit, window 0 to 130 s, 466 complete blocks, A 5.7400 ms, against A:
+  DEM -0.2395 +- 0.0065, F16 -0.2692 +- 0.0074, F8 -0.2713 +- 0.0074, DEMb -0.2398 +- 0.0066, EB -0.2806 +- 0.0076, EBF8 -0.3114 +- 0.0082, PAD +0.4825 +- 0.0131 (control OK), DEMb - DEM +0.0003 +- 0.0014 OK.
+- Paired differences in the registered windows (flag1/pair2.py on the same dump, 10 % trimmed mean over the blocks), ms:
+  5 to 105 s, 376 blocks: DEMb-DEM +0.0006 +- 0.0016, F16-DEM -0.0259 +- 0.0015, F8-DEM -0.0288 +- 0.0017, EB-DEM -0.0349 +- 0.0018, EBF8-EB -0.0280 +- 0.0017, EBF8-DEM -0.0635 +- 0.0023.
+  110 to 140 s (the check), 90 blocks: DEMb-DEM -0.0059 +- 0.0034, F16-DEM -0.0482 +- 0.0044, F8-DEM -0.0457 +- 0.0048, EB-DEM -0.0543 +- 0.0044, EBF8-EB -0.0526 +- 0.0041, EBF8-DEM -0.1081 +- 0.0056.
+- Reading by the registered rules: 1 valid (noise within 3 errors, PAD slower by more than 0.02). 2 and 3 a gain above 0.02. 4 the byte price predicts F16 = 2/3 of F8, that is -0.019; measured -0.026, close to F8: most of the gain comes from the narrow form or the alignment, not from the bytes. 5 the value left with early break on is 0.028 ms.
+- Flags: the settle ended at the 13 min cap, last activity 2.1 min before the start (4 wanted). Windows installed a Defender signature update at 03:17:45Z in that time. Before the gate run the memory was below 3900 MB; the kit trimmed once, as registered: AB_TRIM before=3734MB after=4280MB trimmed=20 failed=0. All variants ran in one process, so neither favours one of them.
+- Not covered: early break changes seven kernels in GravityMark; only 7aa43c6c has the exact gate. One kernel's job time is not a frame rate.
+- Health: CLEAN_END resets=0->0 tdr4101=0->0 bugcheck_lines=0->0 crashdumps=2->2. 30.0.3104.0 restaged, guard ACCEPT.
+- Verdict: confirmed. Next: the KEEP boot of 30.0.3109.0 (early break, triangle merging and stock refill on by default); the 8-bit flags go into a later compiler pass if the architect orders it.
