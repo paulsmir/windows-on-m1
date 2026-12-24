@@ -111731,3 +111731,8 @@ EXP3276 NOTE 2026-12-24T23:31:00Z: visual confirmation and two event values.
 - The Steam overlay was shown only by half in that start. Its size and present path are not known.
 - dxg-6536.etl, 23:03:26.0Z to 23:03:28.5Z: 450 events 104 and 450 events 184, in the printed part strictly 104 then 184. Every 184: ReturnStatus 0xC01E0006, Flags 69633, hDstAllocHandle 0. Event 104 holds only Event=0 and no task name, so this file does not itself prove that 104 is a GDI blt.
 - No paging events exist for the starts of pids 10620 and 2632. The state of the refused address before the refusal stays open.
+
+EXP3275 NOTE 2026-12-24T23:37:42Z: speed on 0.1.73.0, measured after the run with the corrected speed kit.
+- Up, 1 and 4 streams: wire path 315 and 315 Mbit/s, Wi-Fi 275 and 298. Down: wire path 80 and 88, Wi-Fi 302 and 343. No reading on 0.1.72.0 exists, so this is no comparison of the two drivers.
+- The wire path is slower than Wi-Fi in the down direction. Cause not looked for.
+- After the restart of 23:21Z Windows logged no Wi-Fi connection attempt of its own until the bench sent a connect at 23:24:35Z.
