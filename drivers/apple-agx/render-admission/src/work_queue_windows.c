@@ -92,8 +92,14 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   if (Bytes != 0u) RtlCopyMemory(&packet->Data, Data, Bytes);
   ++*count;
   if (Kind == ADMISSION_CPU_PACKET_PAGING) {
-    LONG records = (LONG)(Bytes / sizeof(ADMISSION_PAGING_RECORD));
+    LONG records = 0;
     LONG before, after;
+    UINT i;
+    /* A record an adapter reset already wrote off is not counted again. */
+    for (i = 0u; i < Bytes / sizeof(ADMISSION_PAGING_RECORD); ++i) {
+      ULONGLONG seq = packet->Data.Paging[i].Seq;
+      if (seq == 0ULL || seq > Context->PagingDiscardedSeq) ++records;
+    }
     do {
       before = Context->PagingRecordsUnsubmitted;
       after = before > records ? before - records : 0;
@@ -253,4 +259,34 @@ _Use_decl_annotations_ BOOLEAN AdmissionPagingQuiescent(ADMISSION_CONTEXT *Conte
       InterlockedCompareExchange(&Context->PagingWorkersActive, 0, 0) == 0;
   KeReleaseSpinLock(&Context->PagingLock, oldIrql);
   return quiescent;
+}
+
+/* An adapter-wide reset (TDR) loses the paging work built before it, and
+ * Windows builds evictions in the cleanup before DxgkDdiRestartFromTimeout
+ * whose content is already lost; it need not submit either. EXP3273: 909 such
+ * records stayed counted, so AdmissionPagingQuiescent was FALSE for the rest
+ * of the boot and every CPU copy waited 3 s and was refused (predicate 62).
+ * Called at the end of the reset and at the restart; the OS runs no other
+ * driver call during either. Queued packets keep their own counts. */
+_Use_decl_annotations_ void AdmissionPagingDiscardUnsubmitted(
+    ADMISSION_CONTEXT *Context, BOOLEAN Restart) {
+  ADMISSION_PAGING_DISCARD_RECEIPT *receipt = &Context->PagingDiscard;
+  ULONG dropped;
+  KIRQL oldIrql;
+  KeAcquireSpinLock(&Context->PagingLock, &oldIrql);
+  dropped = (ULONG)InterlockedExchange(&Context->PagingRecordsUnsubmitted, 0);
+  Context->PagingDiscardedSeq = (ULONGLONG)Context->PagingRecordSeq;
+  receipt->Version = 1u;
+  receipt->Bytes = sizeof(*receipt);
+  if (Restart) {
+    ++receipt->Restarts;
+    receipt->LastAtRestart = dropped;
+  } else {
+    ++receipt->Resets;
+    receipt->LastAtReset = dropped;
+  }
+  receipt->Total += dropped;
+  receipt->Seq = Context->PagingDiscardedSeq;
+  receipt->Qpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+  KeReleaseSpinLock(&Context->PagingLock, oldIrql);
 }

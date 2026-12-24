@@ -257,6 +257,7 @@ struct _ADMISSION_CONTEXT {
   volatile LONG SchedulerInitialized, SchedulerFaulted, RenderDpcFence;
   volatile LONG PagingPending, PagingWorkersActive, PagingDpcsActive;
   volatile LONG PagingStopping, PagingRecordsUnsubmitted;
+  ULONGLONG PagingDiscardedSeq;
   PVOID PagingWorkItem;
   KEVENT PagingIdle;
   ULONG CpuQueueHead, CpuQueueCount, DispatchedFence;
@@ -305,6 +306,10 @@ static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v;
 static void KeClearEvent(KEVENT *e) { e->Signaled = 0; }
 static LARGE_INTEGER KeQueryPerformanceCounter(PVOID f) {
   LARGE_INTEGER t; (void)f; t.QuadPart = (LONGLONG)now_ms; return t; }
+/* Runs for real in test_paging_reset_discard.py. */
+static void AdmissionPagingDiscardUnsubmitted(ADMISSION_CONTEXT *c, BOOLEAN restart) {
+  (void)restart; assert(!lock_depth); c->PagingRecordsUnsubmitted = 0; }
+static void AdmissionRecordPagingDiscard(ADMISSION_CONTEXT *c) { (void)c; assert(!lock_depth); }
 static int dispatches;
 static void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *c) { (void)c; assert(!lock_depth); ++dispatches; }
 static void KeAcquireSpinLock(int *l, KIRQL *i) { (void)l; *i = 2; ++lock_depth; }

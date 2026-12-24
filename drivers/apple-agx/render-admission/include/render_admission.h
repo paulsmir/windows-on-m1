@@ -950,6 +950,17 @@ typedef struct _ADMISSION_DEVICE_GATE_RECEIPT {
 } ADMISSION_DEVICE_GATE_RECEIPT;
 C_ASSERT(sizeof(ADMISSION_DEVICE_GATE_RECEIPT) == 64);
 
+/* Wom1PagingDiscard v1, 48 bytes, REG_BINARY, written by
+ * DxgkDdiRestartFromTimeout: the built paging records Windows never submitted
+ * across adapter resets (built before the reset, built in its cleanup). */
+typedef struct _ADMISSION_PAGING_DISCARD_RECEIPT {
+  ULONG Version, Bytes;
+  ULONG Resets, Restarts;
+  ULONG LastAtReset, LastAtRestart, Total, Reserved;
+  ULONGLONG Seq, Qpc;
+} ADMISSION_PAGING_DISCARD_RECEIPT;
+C_ASSERT(sizeof(ADMISSION_PAGING_DISCARD_RECEIPT) == 48);
+
 typedef struct _ADMISSION_CONTEXT {
   ADMISSION_OBJECT_ADAPTER ObjectAdapter;
   ADMISSION_DEVICE_GATE_RECEIPT DeviceGate;
@@ -1135,6 +1146,10 @@ typedef struct _ADMISSION_CONTEXT {
   /* R161: records encoded by BuildPagingBuffer but not yet handed to
    * SubmitCommand; their memory effects are still pending. */
   volatile LONG PagingRecordsUnsubmitted;
+  /* Records up to this Seq were built before the last adapter reset ended:
+   * no longer counted above, also when Windows submits one later. */
+  ULONGLONG PagingDiscardedSeq;
+  ADMISSION_PAGING_DISCARD_RECEIPT PagingDiscard;
   ADMISSION_PAGING_RECORD PagingRecords[ADMISSION_MAX_PAGING_RECORDS];
   ULONG PagingRecordCount;
   ULONG PresentCopyBytes;
@@ -1810,6 +1825,7 @@ void AdmissionRecordGpuvaG3CreateInput(
 void AdmissionRecordGpuvaG3DeviceInput(
     _In_opt_ PDEVICE_OBJECT DeviceObject,
     _In_opt_ const DXGKARG_CREATEDEVICE *Args, KIRQL CurrentIrql);
+void AdmissionRecordPagingDiscard(_In_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordDeviceGate(
     _Inout_opt_ struct _ADMISSION_CONTEXT *Context,
     _In_opt_ const DXGKARG_CREATEDEVICE *Args, ULONG Reason, NTSTATUS Status);
@@ -2414,6 +2430,8 @@ void AdmissionPagingQueueActive(_In_ ADMISSION_CONTEXT *Context);
 void AdmissionPagingUpdateIdleLocked(_In_ ADMISSION_CONTEXT *Context);
 void AdmissionPagingNoteEncoded(_In_ ADMISSION_CONTEXT *Context, _In_ UINT Records);
 BOOLEAN AdmissionPagingQuiescent(_In_ ADMISSION_CONTEXT *Context);
+void AdmissionPagingDiscardUnsubmitted(_Inout_ ADMISSION_CONTEXT *Context,
+                                       _In_ BOOLEAN Restart);
 NTSTATUS AdmissionMemoryRuntimeExecutePresent(_In_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
     _Out_ ULONGLONG *BytesCopied);

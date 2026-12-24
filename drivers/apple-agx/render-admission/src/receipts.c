@@ -2015,6 +2015,18 @@ _Use_decl_annotations_ void AdmissionRecordGpuvaG3DeviceInput(
   ZwClose(key);
 }
 
+_Use_decl_annotations_ void AdmissionRecordPagingDiscard(
+    ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key)))
+    return;
+  WriteBinary(key, L"Wom1PagingDiscard", &Context->PagingDiscard,
+              sizeof(Context->PagingDiscard));
+  ZwClose(key);
+}
+
 _Use_decl_annotations_ void AdmissionRecordDeviceGate(
     ADMISSION_CONTEXT *Context, const DXGKARG_CREATEDEVICE *Args, ULONG Reason,
     NTSTATUS Status) {

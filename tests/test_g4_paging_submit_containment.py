@@ -84,6 +84,7 @@ typedef struct _ADMISSION_CONTEXT {
  volatile LONG SchedulerInitialized, SchedulerFaulted, PagingAdapterResetting, PagingStopping, PagingPending;
  volatile LONG PagingWorkersActive, PagingCallbacksActive, PagingDpcsActive, PagingRecordsUnsubmitted;
  void *PagingWorkItem;
+ ULONGLONG PagingDiscardedSeq;
  ULONG CpuQueueHead, CpuQueueCount, DispatchedFence, PresentCopyBytes, PagingRecordCount;
  ULONG PagingFence, G4PendingCount, G4PendingHead;
  NTSTATUS PagingCompletionStatus;
