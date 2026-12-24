@@ -841,6 +841,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiDestroyAllocation(
   }
   AdmissionDwmDdiProbeRecordWindows((ADMISSION_CONTEXT *)Adapter, &event);
 #endif
+  if (Args != NULL && Args->pAllocationList != NULL) {
+    UINT ended;
+    for (ended = 0u; ended < Args->NumAllocations; ++ended)
+      AdmissionScanoutForget((ADMISSION_CONTEXT *)Adapter,
+                             Args->pAllocationList[ended], TRUE);
+  }
   status = AdmissionDestroyAllocationImpl(Adapter, Args);
 #if ADMISSION_GPUVA_G1B_PAGE_PROFILE != 0
   /* Keep the first bounded failure after the last-event DWM probe advances. */

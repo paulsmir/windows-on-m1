@@ -20,7 +20,7 @@ static void AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *c, ULONG s) { (voi
 
 typedef struct {
   unsigned caps, state, power, dark, staged, result, commands, accesses, refuse;
-  unsigned blanks, ons, renews, auto_lights;
+  unsigned blanks, ons, renews, auto_lights, presents;
   APPLE_AGX_SCANOUT_U64 request, receipt, lease_ms;
   int never_latch;
 } BROKER;
@@ -95,17 +95,21 @@ static APPLE_AGX_SCANOUT_BOOL bwrite32(void *x, unsigned o, unsigned v) {
   case APPLE_AGX_SCANOUT_REG_IRQ_ENABLE: return 1;
   case APPLE_AGX_SCANOUT_REG_DISPLAY_POWER: b.staged = v; return 1;
   case APPLE_AGX_SCANOUT_REG_COMMAND:
+    if (v == APPLE_AGX_SCANOUT_CMD_PRESENT) {
+      ++b.presents;
+      return 1;
+    }
     assert(v == APPLE_AGX_SCANOUT_CMD_DISPLAY_POWER);
     broker_command();
     return 1;
   }
-  return 0;
+  return 1; /* the surface registers of a PRESENT */
 }
 static APPLE_AGX_SCANOUT_BOOL bwrite64(void *x, unsigned o, APPLE_AGX_SCANOUT_U64 v) {
   (void)x;
   ++b.accesses;
-  assert(o == APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE);
-  b.request = v;
+  if (o == APPLE_AGX_SCANOUT_MMIO_OFFSET + APPLE_AGX_SCANOUT_REG_REQUEST_SEQUENCE)
+    b.request = v;
   return 1;
 }
 static void isr(void) {
@@ -153,11 +157,14 @@ static void boot(unsigned value, int capability) {
   setup(&c, &r);
   memset(&b, 0, sizeof(b));
   delay_hook = 0;
-  lease_sets = records = deferred_queued = 0;
+  lease_sets = records = 0;
   b.state = APPLE_AGX_SCANOUT_STATE_ACTIVE;
   c.SourceVisible = 1;
   AdmissionDisplayPowerInitialize(&c);
-  r.Panel.Visible = r.Panel.Committed = 1;
+  r.Panel.Visible = 1;
+  r.Panel.PoolBytes = r.Panel.Scanout.PoolBytes = APPLE_AGX_SCANOUT_J313_SURFACE_SIZE;
+  assert(AppleAgxFixedPanelCommit(&r.Panel, 0, 0, 2560, 1600, 10240, APPLE_AGX_SCANOUT_FORMAT_BGRA8888) == AppleAgxFixedPanelOk);
+  r.DeferredFormat = APPLE_AGX_SCANOUT_FORMAT_BGRA8888;
   r.Panel.Scanout.NextSequence = 100;
   if (capability)
     r.Panel.Scanout.Capabilities |= APPLE_AGX_SCANOUT_CAP_DISPLAY_POWER;
@@ -214,9 +221,10 @@ int main(void) {
   seconds(60, 1);
   assert(b.power == APPLE_AGX_SCANOUT_DISPLAY_BLANK && b.dark && !b.auto_lights && RECEIPT.Renewals == 12);
   assert(AdmissionScanoutSetVisible(&c, 1) == 0 && !r.Panel.Visible);
-  r.Panel.DeferredValid = 1;
+  r.Panel.DeferredValid = 1; r.DeferredPrimaryAddress = 0x1500110000LL;
   MONITOR(PowerDeviceD0);
-  assert(b.ons == 1 && b.power == APPLE_AGX_SCANOUT_DISPLAY_ON && deferred_queued == 1); lit();
+  assert(b.ons == 1 && b.power == APPLE_AGX_SCANOUT_DISPLAY_ON && b.presents == 1 && r.PendingValid);
+  latch = b.request; irq = APPLE_AGX_SCANOUT_IRQ_LATCHED; isr(); lit();
   seconds(30, 1);
   assert(RECEIPT.Renewals == 12 && !RECEIPT.LeasesLost && !RECEIPT.ForcedOns);
   puts("off 60 s and on PASS");

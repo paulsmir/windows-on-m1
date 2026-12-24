@@ -807,6 +807,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
     return STATUS_INVALID_PARAMETER;
   AdmissionDisplayRingRecord(context, 1u, 0u,
       SetVidPnSourceVisibility->Visible ? 1u : 0u, 0ULL, 0ULL);
+  /* A flip in between finds a hidden panel either way, so it is held. */
+  if (SetVidPnSourceVisibility->Visible)
+    context->SourceVisible = TRUE;
   if (!NT_SUCCESS(AdmissionScanoutSetVisible(
           context, SetVidPnSourceVisibility->Visible ? TRUE : FALSE)))
     return STATUS_DEVICE_HARDWARE_ERROR;
@@ -814,8 +817,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
   InterlockedIncrement(&context->DisplayModes.VisibilityCalls);
   InterlockedExchange(&context->DisplayModes.LastVisible,
                       context->SourceVisible ? 1 : 0);
-  /* Show a primary that dxgkrnl set while the source was hidden. A busy
-   * queue keeps the deferred address for the next visibility change. */
+  /* Show the picture dxgkrnl set while the source was hidden; behind an
+   * outstanding swap it goes out at that swap's latch. */
   if (context->SourceVisible)
     (void)AdmissionScanoutQueueDeferred(context);
   AdmissionDisplayPowerVisibility(context, context->SourceVisible);

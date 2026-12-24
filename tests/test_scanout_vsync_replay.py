@@ -13,7 +13,7 @@ def function(source, signature):
         depth+=(source[end]=='{')-(source[end]=='}');end+=1
     return source[start:end]
 
-def compile_and_run(scenarios):
+def compile_and_run(scenarios, arguments=()):
     s=(ROOT/'drivers/apple-agx/render-admission/src/scanout_windows.c').read_text()
     struct=s[s.index('typedef struct _ADMISSION_SCANOUT_RUNTIME'):s.index('} ADMISSION_SCANOUT_RUNTIME;')+len('} ADMISSION_SCANOUT_RUNTIME;')]
     shim=(ROOT/'tests/fixtures/vsync_replay_shim.inc').read_text()
@@ -33,8 +33,8 @@ def compile_and_run(scenarios):
     code+=scenarios
     with tempfile.TemporaryDirectory() as tmp:
         p=Path(tmp)/'replay.c';p.write_text(code);binary=Path(tmp)/'replay';shared=ROOT/'drivers/apple-agx/shared'
-        subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-DAPPLE_AGX_GPUVA_G3_QUALIFICATION','-I',str(shared/'include'),str(p),str(shared/'src/apple_agx_scanout.c'),str(shared/'src/apple_agx_fixed_panel.c'),str(shared/'src/apple_agx_display_power.c'),'-o',str(binary)],check=True)
-        subprocess.run([str(binary)],check=True)
+        subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-DAPPLE_AGX_GPUVA_G3_QUALIFICATION','-I',str(shared/'include'),str(p),str(shared/'src/apple_agx_scanout.c'),str(shared/'src/apple_agx_fixed_panel.c'),str(shared/'src/apple_agx_display_power.c'),'-o',str(binary)],check=True)
+        subprocess.run([str(binary),*arguments],check=True)
 
 class ScanoutVsyncReplayTests(unittest.TestCase):
     def test_real_kmd_vsync_state_and_timer_replay(self):

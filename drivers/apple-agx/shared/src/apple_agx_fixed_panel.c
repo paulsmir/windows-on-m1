@@ -350,16 +350,12 @@ APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelPresent(
   return AppleAgxFixedPanelOk;
 }
 
-APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueuePresent(
-    APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
-    APPLE_AGX_SCANOUT_U64 SegmentOffset,
-    APPLE_AGX_SCANOUT_U64 *Sequence) {
-  APPLE_AGX_SCANOUT_RESULT result;
-
-  if (Panel == APPLE_AGX_FIXED_PANEL_NULL || Sequence == 0 ||
-      !Panel->Started || !Panel->Committed)
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelCheckPresent(
+    const APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
+    APPLE_AGX_SCANOUT_U64 SegmentOffset) {
+  if (Panel == APPLE_AGX_FIXED_PANEL_NULL || !Panel->Started ||
+      !Panel->Committed)
     return AppleAgxFixedPanelInvalidState;
-  *Sequence = 0ULL;
   if (SegmentId != APPLE_AGX_FIXED_PANEL_SEGMENT_ID)
     return AppleAgxFixedPanelInvalidSegment;
   if ((SegmentOffset & (APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL)) != 0ULL ||
@@ -367,6 +363,23 @@ APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueuePresent(
       Panel->PoolBytes < Panel->Scanout.PresentSurfaceBytes ||
       SegmentOffset > Panel->PoolBytes - Panel->Scanout.PresentSurfaceBytes)
     return AppleAgxFixedPanelInvalidSurface;
+  return AppleAgxFixedPanelOk;
+}
+
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueuePresent(
+    APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U32 SegmentId,
+    APPLE_AGX_SCANOUT_U64 SegmentOffset,
+    APPLE_AGX_SCANOUT_U64 *Sequence) {
+  APPLE_AGX_FIXED_PANEL_RESULT check;
+  APPLE_AGX_SCANOUT_RESULT result;
+
+  if (Panel == APPLE_AGX_FIXED_PANEL_NULL || Sequence == 0 ||
+      !Panel->Started || !Panel->Committed)
+    return AppleAgxFixedPanelInvalidState;
+  *Sequence = 0ULL;
+  check = AppleAgxFixedPanelCheckPresent(Panel, SegmentId, SegmentOffset);
+  if (check != AppleAgxFixedPanelOk)
+    return check;
   /* A WDDM mode set programs the new primary while the source is hidden and
    * shows it on SetVidPnSourceVisibility(TRUE); keep only the latest one. */
   if (!Panel->Visible) {
@@ -413,6 +426,71 @@ APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueueCommitLayers(
     return AppleAgxFixedPanelNotVisible;
   result = AppleAgxScanoutQueueCommitLayers(&Panel->Scanout, Layers, Count,
                                             Sequence);
+  return AppleAgxFixedPanelMapScanoutResult(result);
+}
+
+APPLE_AGX_SCANOUT_BOOL AppleAgxFixedPanelBlackSupported(
+    const APPLE_AGX_FIXED_PANEL *Panel) {
+  return AppleAgxFixedPanelTwoLayers(Panel) ||
+                 AppleAgxFixedPanelScaledSourceSupported(Panel)
+             ? APPLE_AGX_SCANOUT_TRUE
+             : APPLE_AGX_SCANOUT_FALSE;
+}
+
+APPLE_AGX_FIXED_PANEL_RESULT AppleAgxFixedPanelQueueBlack(
+    APPLE_AGX_FIXED_PANEL *Panel, APPLE_AGX_SCANOUT_U64 SurfaceOffset,
+    APPLE_AGX_SCANOUT_U64 *Sequence) {
+  const APPLE_AGX_SCANOUT_U32 extent = APPLE_AGX_FIXED_PANEL_BLACK_EXTENT;
+  const APPLE_AGX_SCANOUT_U32 origin =
+      ((APPLE_AGX_SCANOUT_J313_WIDTH - extent) / 2u) |
+      (((APPLE_AGX_SCANOUT_J313_HEIGHT - extent) / 2u) << 16u);
+  const APPLE_AGX_SCANOUT_U32 size = extent | (extent << 16u);
+  APPLE_AGX_SCANOUT_LAYER layer = {0};
+  APPLE_AGX_SCANOUT_CLIENT *client;
+  APPLE_AGX_SCANOUT_CLIENT mode;
+  APPLE_AGX_SCANOUT_RESULT result;
+
+  if (Panel == APPLE_AGX_FIXED_PANEL_NULL || Sequence == 0 ||
+      !Panel->Started || !Panel->Committed)
+    return AppleAgxFixedPanelInvalidState;
+  *Sequence = 0ULL;
+  if ((SurfaceOffset & (APPLE_AGX_SCANOUT_ALIGNMENT - 1ULL)) != 0ULL ||
+      Panel->PoolBytes < APPLE_AGX_FIXED_PANEL_BLACK_BYTES ||
+      SurfaceOffset > Panel->PoolBytes - APPLE_AGX_FIXED_PANEL_BLACK_BYTES)
+    return AppleAgxFixedPanelInvalidSurface;
+  if (!AppleAgxFixedPanelBlackSupported(Panel))
+    return AppleAgxFixedPanelInvalidMode;
+  client = &Panel->Scanout;
+  if (AppleAgxFixedPanelTwoLayers(Panel)) {
+    layer.SurfaceOffset = SurfaceOffset;
+    layer.SurfaceSize = APPLE_AGX_FIXED_PANEL_BLACK_BYTES;
+    layer.Width = extent;
+    layer.Height = extent;
+    layer.Stride = APPLE_AGX_FIXED_PANEL_BLACK_STRIDE;
+    layer.Format = APPLE_AGX_SCANOUT_FORMAT_BGRA8888;
+    layer.SrcSize = size;
+    layer.DstOrigin = origin;
+    layer.DstSize = size;
+    return AppleAgxFixedPanelMapScanoutResult(
+        AppleAgxScanoutQueueCommitLayers(client, &layer, 1u, Sequence));
+  }
+  /* V2 PRESENT carries the committed mode; lend it the square's geometry. */
+  mode = *client;
+  client->PresentFormat = APPLE_AGX_SCANOUT_FORMAT_BGRA8888;
+  client->PresentWidth = extent;
+  client->PresentHeight = extent;
+  client->PresentStride = APPLE_AGX_FIXED_PANEL_BLACK_STRIDE;
+  client->PresentSurfaceBytes = APPLE_AGX_FIXED_PANEL_BLACK_BYTES;
+  client->PresentDestOrigin = origin;
+  client->PresentDestSize = size;
+  result = AppleAgxScanoutQueuePresent(client, SurfaceOffset, Sequence);
+  client->PresentFormat = mode.PresentFormat;
+  client->PresentWidth = mode.PresentWidth;
+  client->PresentHeight = mode.PresentHeight;
+  client->PresentStride = mode.PresentStride;
+  client->PresentSurfaceBytes = mode.PresentSurfaceBytes;
+  client->PresentDestOrigin = mode.PresentDestOrigin;
+  client->PresentDestSize = mode.PresentDestSize;
   return AppleAgxFixedPanelMapScanoutResult(result);
 }
 

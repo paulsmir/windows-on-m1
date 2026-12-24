@@ -3129,6 +3129,14 @@ _Use_decl_annotations_ void AdmissionRecordDisplayModes(
                                           KEY_SET_VALUE, &key)))
     return;
   WriteBinary(key, L"Wom1DisplayModesReceipt", &snapshot, sizeof(snapshot));
+  {
+    ADMISSION_HIDDEN_SOURCE_RECEIPT hidden;
+    RtlCopyMemory(&hidden, (const VOID *)&Context->HiddenSource,
+                  sizeof(hidden));
+    hidden.Version = ADMISSION_HIDDEN_SOURCE_RECEIPT_VERSION;
+    hidden.Bytes = (LONG)sizeof(hidden);
+    WriteBinary(key, L"Wom1HiddenSourceReceipt", &hidden, sizeof(hidden));
+  }
   ZwClose(key);
   AdmissionRecordMpo(Context);
 }

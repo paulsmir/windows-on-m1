@@ -209,6 +209,20 @@ int main(void) {
 """
 
 
+SCANOUT_FUNCTIONS = (
+    "static VOID AdmissionScanoutRetryRecordV3(ADMISSION_SCANOUT_RUNTIME *Runtime,\n"
+    "                                          const APPLE_AGX_SCANOUT_LAYER *Records,\n"
+    "                                          ULONG Count, APPLE_AGX_SCANOUT_U64 Sequence) {",  # RQ-1: QueueHeld records the commit
+    "static VOID AdmissionScanoutSetNextMpo(",
+    "static VOID AdmissionScanoutTakeNextMpo(",
+    "_Use_decl_annotations_ BOOLEAN AdmissionScanoutMpoSlot1MayShow(",
+    "_Use_decl_annotations_ BOOLEAN AdmissionScanoutMpoModeMap(",
+    "static NTSTATUS AdmissionScanoutMpoQueueHeld(",
+    "static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,\n                                           ULONG Stage) {",
+    "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(",
+)
+
+
 class RenderMpoSlot1RetireTests(unittest.TestCase):
     def test_hide_removes_slot1_through_the_real_helpers(self):
         source = (DRIVER / "src/scanout_windows.c").read_text()
@@ -241,16 +255,10 @@ class RenderMpoSlot1RetireTests(unittest.TestCase):
         code += FAKE
         code += "static ADMISSION_SCANOUT_RUNTIME *AdmissionScanoutGet(ADMISSION_CONTEXT *c);\n"
         code += wait + "\n"
-        for signature in (
-            "static VOID AdmissionScanoutRetryRecordV3(",  # RQ-1: QueueHeld records the commit
-            "static VOID AdmissionScanoutSetNextMpo(",
-            "static VOID AdmissionScanoutTakeNextMpo(",
-            "_Use_decl_annotations_ BOOLEAN AdmissionScanoutMpoSlot1MayShow(",
-            "_Use_decl_annotations_ BOOLEAN AdmissionScanoutMpoModeMap(",
-            "static NTSTATUS AdmissionScanoutMpoQueueHeld(",
-            "static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,\n                                           ULONG Stage) {",
-            "_Use_decl_annotations_ NTSTATUS AdmissionScanoutSetVisible(",
-        ):
+        code += ("/* No black surface here (Wom1BlackOnHide 0): the removal path. */\n"
+                 "static VOID AdmissionScanoutDropHeld(ADMISSION_SCANOUT_RUNTIME *r) { r->HeldCount = 0; }\n"
+                 "static VOID AdmissionScanoutHide(ADMISSION_CONTEXT *c, ADMISSION_SCANOUT_RUNTIME *r) { (void)c; (void)r; assert(0); }\n")
+        for signature in SCANOUT_FUNCTIONS:
             code += function(source, signature) + "\n"
         code += SCENARIOS
         with tempfile.TemporaryDirectory() as tmp:
