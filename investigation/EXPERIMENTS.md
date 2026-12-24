@@ -111658,3 +111658,12 @@ EXP3274 HARDWARE BEFORE 2026-12-24T22:10:24Z: AppleSmc 0.1.0.24, observe only (P
 - Expected: B0 gate PASS three times, powercfg /a unchanged, LID_GATE PASS with 0 changes.
 - Stop line: any FAIL, LidClosed 1 with the lid open, or any lid change. Recovery: delete the mask, remove 0.1.0.24, install 0.1.0.23, read again.
 - Evidence: .local/experiments/EXP3274-smc24.
+
+EXP3274 HARDWARE ACTUAL 2026-12-24T22:24:49Z: AppleSmc 0.1.0.24, observe only: PASS. The driver stays installed with ButtonsEnabled 4.
+- Times from run.log: start 22:11:46Z, 0.1.0.24 installed 22:12:01Z, plain gate PASS 22:13:26Z, mask 4 and device restart 22:13:27Z, first observe gate PASS 22:14:45Z, 600 s wait, last gate PASS and lid gate rc 0 at 22:24:49Z.
+- Battery: B0 gate PASS each time, status OK, problem 0. At the end 100 percent, full, 12551 mV, 389 cycles, Timeouts 0, Errors 0, KeysMismatch 0.
+- Lid: the lid gate asked for observe mode with 0 changes and returned rc 0. Nothing was told to Windows.
+- Deviation: the guest was not quiet during the wait. A read-only search of mine through the 1.17 GB driver log ran from 22:13Z to 22:21Z, and the owner had used Steam and games until 22:08:33Z, before the start.
+- Verdict: confirmed for a 10 minute observation with the lid open. The value of MSLD with the lid closed is not measured.
+- Recovery: not needed. GPU 30.0.3119.0 loaded, no restart of the machine.
+- Evidence: .local/experiments/EXP3274-smc24 (run.log, go.out, B0 and lid files).
