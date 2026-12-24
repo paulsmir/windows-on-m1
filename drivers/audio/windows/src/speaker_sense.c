@@ -4,7 +4,9 @@
 
 /*
  * AppleAudio sense stage 1: the speaker amps' V/I sense capture as a DIAGNOSTIC (SENSE_CAPTURE_STAGE0.md, section 0
- * corrected).  The protection model never consumes it: the speaker model's SENSE_START / SENSE_STOP start and stop
+ * corrected).  The protection model never consumes it (except in an AA_SPK_SENSE_EVIDENCE build, where the DPC also
+ * hands each block to the model through apple_audio_spk_feed.h and doubt mutes the amps):
+ * the speaker model's SENSE_START / SENSE_STOP start and stop
  * the capture, ceiling-only mode stays as it is, and a sense failure is the model's ordinary sense_failed (no retry
  * until the next Prepare) - it never blocks the speakers.  Everything recorded goes to SpkSenseRcpt; the
  * speaker-path receipts (SpkLinkRcpt, SpkAmpRcpt, SpkPcmRcpt) stay byte-comparable with EXP2774.
@@ -271,6 +273,14 @@ VOID AaSenseRcptPublish(_In_ PAA_DEVICE_CONTEXT Ctx)
     if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
         (VOID)AaRcptAssign(key, &vSense, r, (ULONG)sizeof(*r));
         (VOID)AaRcptAssign(key, &vShadow, &shadow, (ULONG)sizeof(shadow));
+#ifdef AA_SPK_SENSE_EVIDENCE
+        {
+            DECLARE_CONST_UNICODE_STRING(vFeed, L"SpkFeedRcpt");
+            struct ss_feed_rcpt feed;
+            SsFeedReceipt(&Ctx->Spk, &Ctx->SenseFeed, &feed);
+            (VOID)AaRcptAssign(key, &vFeed, &feed, (ULONG)sizeof(feed));
+        }
+#endif
         WdfRegistryClose(key);
     }
     ExFreePoolWithTag(r, AA_POOL_TAG);
@@ -345,6 +355,9 @@ NTSTATUS AaSenseStart(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ const struct aa_link_con
             Ctx->SensePrevActive = FALSE;
             /* the protection shadow: its own context, receipt only (apple_audio_spk_shadow.h) */
             AaShdStart(&Ctx->SenseShadow, &Ctx->ShadowRcpt, Ctx->Machine->protection, KeQueryInterruptTime());
+#ifdef AA_SPK_SENSE_EVIDENCE
+            AaFeedStart(&Ctx->SenseFeed); /* what is still queued belongs to an earlier capture */
+#endif
             InterlockedExchange(&Ctx->SenseErrPending, 0);
             if (NT_SUCCESS(status))
                 status = SensePush(Ctx, 0);
@@ -393,6 +406,9 @@ VOID AaSenseStop(_In_ PAA_DEVICE_CONTEXT Ctx)
         SenseReadBack(Ctx, &l, AA_SNR_PT_STOP);
     WdfSpinLockAcquire(Ctx->StreamLock);
     SenseStopLocked(Ctx);
+#ifdef AA_SPK_SENSE_EVIDENCE
+    AaFeedStop(&Ctx->SenseFeed);
+#endif
     Ctx->SenseLinkValid = FALSE;
     Ctx->SenseRcpt.stops++;
     WdfSpinLockRelease(Ctx->StreamLock);
@@ -432,6 +448,10 @@ VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx)
     if (InterlockedExchange(&Ctx->SenseErrPending, 0) && Ctx->SenseRunning) {
         Ctx->SenseRcpt.admac_errors++;
         SenseStopLocked(Ctx);
+#ifdef AA_SPK_SENSE_EVIDENCE
+        (VOID)AaFeedPut(&Ctx->SenseFeed, NULL, 0, KeQueryInterruptTime()); /* no data: the volume locks now */
+        WdfWorkItemEnqueue(Ctx->SenseWork);
+#endif
         return;
     }
     if (!Ctx->SenseRunning)
@@ -460,6 +480,12 @@ VOID AaSenseDpc(_In_ PAA_DEVICE_CONTEXT Ctx)
         AaShdChunk(&Ctx->SenseShadow, &Ctx->ShadowRcpt,
                    (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL, AA_SENSE_CHUNK_FRAMES,
                    tag ? 1 : 0, KeQueryInterruptTime());
+#ifdef AA_SPK_SENSE_EVIDENCE
+        /* a copy: the buffer goes back to the DMA below */
+        (VOID)AaFeedPut(&Ctx->SenseFeed, (b->Va && b->Bytes >= AA_SENSE_CHUNK_BYTES) ? (const int16_t *)b->Va : NULL,
+                        AA_SENSE_CHUNK_FRAMES, KeQueryInterruptTime());
+        WdfWorkItemEnqueue(Ctx->SenseWork);
+#endif
         Ctx->SenseCompleted++;
         (VOID)SensePush(Ctx, buf);
     }

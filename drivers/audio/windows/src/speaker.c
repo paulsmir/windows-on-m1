@@ -322,7 +322,15 @@ static VOID DrainLocked(PAA_DEVICE_CONTEXT Ctx)
         /* run order (after EXP2774): the 32-register snapshot after the amp init, before FSM_START executes */
         snap = SsReadBackInit(&Ctx->Spk, AmpBus(Ctx), a, now);
         AaSenseAmpBefore(Ctx, a); /* sense receipts v2: no chunk straddling a teardown or volume write is ACTIVE */
-        SsActionDone(&Ctx->Spk, a, Execute(Ctx, a, now) ? 1 : 0, now, Ctx->SpkSenseSeq);
+        {
+            int done = Execute(Ctx, a, now) ? 1 : 0;
+#ifdef AA_SPK_SENSE_EVIDENCE
+            WdfSpinLockAcquire(Ctx->StreamLock);
+            Ctx->SpkSenseSeq = Ctx->SenseFeed.seq; /* the chunk running now is the last one not all ACTIVE */
+            WdfSpinLockRelease(Ctx->StreamLock);
+#endif
+            SsActionDone(&Ctx->Spk, a, done, now, Ctx->SpkSenseSeq);
+        }
         AaSenseAmpAfter(Ctx, a);
         (VOID)SsReadBackAfter(&Ctx->Spk, AmpBus(Ctx), a, now); /* the registers after ACTIVE */
         if (snap || Ctx->Spk.rb.reads + Ctx->Spk.rb.read_fail != reads)
@@ -495,6 +503,53 @@ VOID AaSpeakerTimer(_In_ WDFTIMER Timer)
     WdfWaitLockRelease(ctx->SpkLock);
 }
 
+#ifdef AA_SPK_SENSE_EVIDENCE
+/* PASSIVE: every queued sense block, judged and fed (SsSenseFeed), one model event each.  A block of an earlier stream
+ * is discarded by AaFeedPeek; one that finds the device out of D0 or the capture stopped changes nothing. */
+VOID AaSenseWork(_In_ WDFWORKITEM WorkItem)
+{
+    PAA_DEVICE_CONTEXT ctx = AaGetDeviceContext(WdfWorkItemGetParentObject(WorkItem));
+    const struct aa_feed_block *b;
+    ULONG guard = 0;
+
+    WdfWaitLockAcquire(ctx->SpkLock, NULL);
+    while (guard++ < 2u * AA_FEED_SLOTS && (b = AaFeedPeek(&ctx->SenseFeed)) != NULL) {
+        ULONGLONG now = Now100ns();
+        (VOID)SsElapse(&ctx->Spk, now);
+        SubmitLocked(ctx, SsSenseFeed(&ctx->Spk, b, now));
+        AaFeedPop(&ctx->SenseFeed);
+    }
+    WdfWaitLockRelease(ctx->SpkLock);
+}
+
+/* No sense work runs or waits after this (the interrupt is already disconnected).  SpkLock not held. */
+VOID AaSenseWorkFlush(_In_ PAA_DEVICE_CONTEXT Ctx)
+{
+    WdfWorkItemFlush(Ctx->SenseWork);
+}
+
+/* The queue's slots (non-paged, 4 x 19 KB) and its worker; a failure fails the device, it never runs unprotected. */
+static NTSTATUS SenseFeedCreate(WDFDEVICE Device, PAA_DEVICE_CONTEXT Ctx)
+{
+    WDF_WORKITEM_CONFIG wc;
+    WDF_OBJECT_ATTRIBUTES oa;
+    PVOID slots = NULL;
+    NTSTATUS status;
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&oa);
+    oa.ParentObject = Device;
+    status = WdfMemoryCreate(&oa, NonPagedPoolNx, AA_POOL_TAG, AA_FEED_SLOTS * sizeof(struct aa_feed_block),
+                             &Ctx->SenseFeedMemory, &slots);
+    if (!NT_SUCCESS(status))
+        return status;
+    RtlZeroMemory(slots, AA_FEED_SLOTS * sizeof(struct aa_feed_block));
+    AaFeedInit(&Ctx->SenseFeed, (struct aa_feed_block *)slots, AA_FEED_SLOTS);
+    WDF_WORKITEM_CONFIG_INIT(&wc, AaSenseWork);
+    wc.AutomaticSerialization = FALSE;
+    return WdfWorkItemCreate(&wc, &oa, &Ctx->SenseWork);
+}
+#endif /* AA_SPK_SENSE_EVIDENCE */
+
 NTSTATUS AaSpeakerCreate(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx)
 {
     WDF_TIMER_CONFIG tc;
@@ -504,6 +559,11 @@ NTSTATUS AaSpeakerCreate(_In_ WDFDEVICE Device, _In_ PAA_DEVICE_CONTEXT Ctx)
     status = WdfWaitLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &Ctx->SpkLock);
     if (!NT_SUCCESS(status))
         return status;
+#ifdef AA_SPK_SENSE_EVIDENCE
+    status = SenseFeedCreate(Device, Ctx);
+    if (!NT_SUCCESS(status))
+        return status;
+#endif
     WDF_TIMER_CONFIG_INIT(&tc, AaSpeakerTimer);
     WDF_OBJECT_ATTRIBUTES_INIT(&ta);
     ta.ParentObject = Device;

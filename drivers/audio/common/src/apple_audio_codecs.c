@@ -230,6 +230,19 @@ uint32_t Tas2770DvcRegForCentiDb(int32_t gain_cdb)
     return steps > TAS2770_DVC_LOCK_FLOOR ? TAS2770_DVC_LOCK_FLOOR : steps;
 }
 
+static int32_t Tas2770CentiDbForDvc(uint32_t reg)
+{
+    return reg > TAS2770_DVC_MAX_ATTEN ? -10050 : -(int32_t)(reg * 50u);
+}
+
+/* 11 dBV + 0.5 dB per step (Linux tas2770_digital_tlv), 1000 x 10^((11 + step / 2) / 20) */
+static uint32_t Tas2770FullScaleMv(uint32_t gain_step)
+{
+    static const uint16_t mv[] = {3548, 3758, 3981, 4217, 4467, 4732, 5012, 5309, 5623, 5957, 6310,
+                                  6683, 7079, 7499, 7943, 8414, 8913, 9441, 10000, 10593, 11220};
+    return gain_step < sizeof(mv) / sizeof(mv[0]) ? mv[gain_step] : 0u;
+}
+
 uint32_t Tas2770AmpGainReg(uint32_t requested_step, uint32_t cap_step)
 {
     uint32_t cap = cap_step < TAS2770_AMP_GAIN_MAX_STEP ? cap_step : TAS2770_AMP_GAIN_MAX_STEP;
@@ -595,6 +608,8 @@ static const struct aa_amp_ops g_tas2770_ops = {
     Tas2770PlanMode,
     Tas2770PlanDvc,
     Tas2770LatchedFault,
+    Tas2770CentiDbForDvc,
+    Tas2770FullScaleMv,
 };
 
 const struct aa_hp_codec_ops *AaHpCodecOps(enum aa_codec_kind kind)

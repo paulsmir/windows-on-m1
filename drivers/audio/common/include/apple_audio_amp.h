@@ -77,6 +77,9 @@ struct aa_amp_ops {
     int (*plan_mode)(uint8_t amp, uint32_t mode_value, struct aa_plan *plan);
     int (*plan_dvc)(uint8_t amp, uint32_t reg, struct aa_plan *plan);
     int (*latched_fault)(uint8_t lat0, uint8_t lat1);
+    /* for the sense plausibility check */
+    int32_t (*cdb_for_dvc)(uint32_t reg);          /* centi-dB of a volume register value (<= 0) */
+    uint32_t (*full_scale_mv)(uint32_t gain_step); /* RMS output of a full-scale sine at 0 dB volume, 0 = unknown */
 };
 
 #ifdef __cplusplus

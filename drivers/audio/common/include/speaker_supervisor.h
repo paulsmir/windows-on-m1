@@ -26,6 +26,7 @@
 #include "apple_audio_spk_model.h"
 #include "speaker_protection.h"
 #include "speaker_sdz_page.h"
+#include "apple_audio_spk_feed.h"
 #include "speaker_amp_gate.h"
 
 #ifdef __cplusplus
@@ -109,6 +110,22 @@ struct ss_ctx {
     uint32_t sense_refused;        /* sense blocks refused (capture_start in the future, F10) */
     uint64_t sdz_grace_until;      /* F7: SDZ may still be high until this time (the model's lease ran out) */
     uint64_t sdz_lease_end;        /* the model's end of the last granted RELEASE / RENEW (F7(i)) */
+    /* sense connected to the protection model (SsSenseFeed) */
+    uint32_t feed_gen;             /* generation and sequence of the last block fed (feed_any 0: none) */
+    uint32_t feed_seq;
+    uint8_t feed_any;
+    uint8_t prev_judge;            /* the previous block was played over completely: its level can be judged */
+    uint32_t prev_uv[AA_MAX_AMPS]; /* its measured V, microvolt RMS */
+    uint32_t prev_dvc;             /* the volume register held over all of it */
+    uint64_t dvc_since;            /* since when held_dvc holds */
+    uint32_t sense_hold;           /* clean blocks still to come before evidence counts again */
+    uint32_t sense_doubts;         /* blocks that locked the volume */
+    uint32_t sense_implausible;    /* of these, blocks whose data contradict the playback */
+    uint32_t sense_strikes;        /* implausible blocks not yet forgiven */
+    uint32_t sense_clean;          /* clean blocks since the last strike */
+    uint32_t sense_last_why;       /* enum ss_feed_why of the last doubt */
+    uint32_t sense_fed;            /* blocks fed */
+    uint32_t sense_why[10];        /* doubts by enum ss_feed_why */
 };
 
 /*
@@ -243,6 +260,43 @@ uint32_t SsLeaseMs(const struct ss_ctx *ss, struct aa_spk_act a, uint64_t now);
 
 /* Apply the timer periods elapsed since the last call as the model's TIME (before any event). */
 uint32_t SsElapse(struct ss_ctx *ss, uint64_t now);
+/*
+ * One block from the feed (AA_SPK_SENSE_EVIDENCE builds; the speaker lock held).  It is judged first, then fed through
+ * SsSenseBlock.  Any doubt locks the volume at once (SpDoubt, SENSE_LOCKED), restarts the thermal model from the worst
+ * case and asks for SS_FEED_HOLD clean blocks before evidence opens the volume again.  An implausible block is also a
+ * strike; the third one not forgiven (SS_FEED_FORGIVE clean blocks forgive one) latches FAULT until the device restarts.
+ * Judged only while the amps were ACTIVE over the whole block:
+ *   STUCK  a channel that does not move at all (the hardware has a noise floor of 7..10 LSB, EXP2780);
+ *   RAIL   more than SS_FEED_RAILS samples at full scale: the power would be underestimated;
+ *   RATIO  V / I outside 0.6 .. 3 times the nominal impedance, V at least SS_FEED_RATIO_UV;
+ *   LOW / HIGH  the measured V more than 6 dB away from what was sent (render level x volume x amp gain).
+ * The limits are provisional: EXP2780 measured the noise, the level and the impedance wait for sheet S-SENSE v2.
+ */
+enum ss_feed_why {
+    SS_FEED_OK = 0, SS_FEED_GAP = 1, SS_FEED_TIME = 2, SS_FEED_BAD = 3, SS_FEED_STUCK = 4, SS_FEED_RAIL = 5,
+    SS_FEED_RATIO = 6, SS_FEED_LOW = 7, SS_FEED_HIGH = 8
+};
+#define SS_FEED_HOLD 20u        /* 1 s */
+#define SS_FEED_STRIKES 3u
+#define SS_FEED_FORGIVE 12000u  /* 10 min */
+#define SS_FEED_RAILS 4u
+#define SS_FEED_RATIO_UV 28000u /* 65 LSB */
+#define SS_FEED_LEVEL_UV 40000u /* a level below this is not judged */
+#define SS_FEED_NOISE_UV 20000u
+#ifdef AA_SPK_SENSE_EVIDENCE
+struct aa_spk_ev SsSenseFeed(struct ss_ctx *ss, const struct aa_feed_block *b, uint64_t now);
+
+/* SpkFeedRcpt v1 (counts only, no decision reads it): 24 x u32 */
+struct ss_feed_rcpt {
+    uint32_t version, bytes, stage_id;
+    uint32_t fed, doubts, implausible, strikes, last_why;
+    uint32_t why[10];
+    uint32_t dropped, gaps, hold;
+    uint32_t prot_state, prot_fault, held_dvc;
+};
+void SsFeedReceipt(const struct ss_ctx *ss, const struct aa_feed *f, struct ss_feed_rcpt *r);
+#endif
+
 /* One V/I block (sequence number and capture start time from the sense DMA). */
 struct aa_spk_ev SsSenseBlock(struct ss_ctx *ss, const int16_t *frames, uint32_t nframes, uint32_t rate,
                               uint64_t now, uint32_t seq, uint64_t capture_start);

@@ -306,6 +306,8 @@ static void TestLost(void)
     CHECK(g.feed.dropped > 0u);
     g.worker_on = 1; /* a pile of old blocks arrives at once: none of them opens anything */
     Go(&g, 1);
+    CHECK(!Loud(&g));
+    Go(&g, 60); /* the first block stored after the hole shows it */
     CHECK(!Loud(&g) && g.ss.sense_doubts >= 1u);
     Go(&g, 700);
     CHECK(!Loud(&g));
@@ -342,17 +344,17 @@ static void TestStop(void)
 
 static void TestImplausible(void)
 {
-    static const struct { enum bad b; const char *n; unsigned ms; } c[] = {
-        {STUCK0, "stuck L I", 110u}, {STUCK1, "stuck L V", 110u}, {STUCK2, "stuck R I", 110u}, {STUCK3, "stuck R V", 110u},
-        {CLIP, "sense at the rails", 110u}, {I_DOWN, "current scale too small", 110u}, {I_UP, "current scale too large", 110u},
-        {V_DOWN, "both scales too small", 160u}, {V_UP, "both scales too large", 160u}, {DEAD, "sense dead while playing", 160u}};
+    static const struct { enum bad b; const char *n; unsigned ms; enum ss_feed_why why; } c[] = {
+        {STUCK0, "stuck L I", 110u, SS_FEED_STUCK}, {STUCK1, "stuck L V", 110u, SS_FEED_STUCK}, {STUCK2, "stuck R I", 110u, SS_FEED_STUCK}, {STUCK3, "stuck R V", 110u, SS_FEED_STUCK},
+        {CLIP, "sense at the rails", 110u, SS_FEED_RAIL}, {I_DOWN, "current scale too small", 110u, SS_FEED_RATIO}, {I_UP, "current scale too large", 110u, SS_FEED_RATIO},
+        {V_DOWN, "both scales too small", 160u, SS_FEED_LOW}, {V_UP, "both scales too large", 160u, SS_FEED_HIGH}, {DEAD, "sense dead while playing", 160u, SS_FEED_LOW}};
     unsigned k, t;
     for (k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
         g_case = c[k].n;
         Playable(&g, 0.7);
         g.bad = c[k].b;
         t = UntilMute(&g, 2000);
-        CHECK(t <= c[k].ms && g.ss.sense_implausible >= 1u);
+        CHECK(t <= c[k].ms && g.ss.sense_implausible >= 1u && g.ss.sense_last_why == (uint32_t)c[k].why);
         Go(&g, 30000); /* it stays wrong: a few short tries at most, then a latched fault and SDZ low */
         CHECK(!Loud(&g) && !g.sdz && g.ss.model.fault && g.ss.prot.fault == SP_FAULT_IMPLAUSIBLE);
         g.bad = OK_;
@@ -425,7 +427,7 @@ static void TestRestart(void)
  * makes the held level louder. */
 static void TestRandom(void)
 {
-    unsigned k, wrong = 0, opened = 0;
+    unsigned k, wrong = 0, opened = 0, faults = 0;
     g_case = "random";
     srand(5);
     Playable(&g, 0.7);
@@ -433,6 +435,7 @@ static void TestRandom(void)
         uint32_t before = g.dvc[0], doubts = g.ss.sense_doubts;
         int r = rand() % 100, was = Loud(&g);
         if (g.ss.model.fault) {
+            faults++;
             Playable(&g, 0.7);
             continue;
         }
@@ -450,7 +453,50 @@ static void TestRandom(void)
             CHECK(!Loud(&g));
         opened += Loud(&g) ? 1u : 0u;
     }
-    CHECK(opened > 500u);
+    printf("random: open in %u of 4000 steps, %u restarts after a latched fault\n", opened, faults);
+    CHECK(opened > 200u && faults > 5u); /* the run does cover both sides */
+}
+
+/* each defence on its own: the closed loop has two for some of these */
+static void TestUnits(void)
+{
+    const struct aa_feed_block *b;
+    struct aa_spk_ev ev;
+    uint32_t dvc;
+    g_case = "units";
+    Playable(&g, 0.7);
+    g.worker_on = 0;
+    Go(&g, 60);
+    CHECK(AaFeedPeek(&g.feed) != NULL);
+    AaFeedStart(&g.feed);
+    CHECK(AaFeedPeek(&g.feed) == NULL && g.feed.tail == g.feed.head); /* stale blocks are never handed out */
+    CHECK(AaFeedPut(&g.feed, g_frames, N, g.now) && AaFeedPut(&g.feed, g_frames, N, g.now + MS(70)));
+    AaFeedPop(&g.feed);
+    b = AaFeedPeek(&g.feed);
+    CHECK(b && !b->gap && b->capture_start == g.now); /* 70 ms after the last one: as old as it may be */
+    CHECK(AaFeedPut(&g.feed, g_frames, N, g.now + MS(146)) && AaFeedPut(&g.feed, g_frames, N, g.now + MS(147)));
+    CHECK(g.feed.gaps == 2u); /* too late, too early */
+    AaFeedStop(&g.feed);
+    CHECK(AaFeedPeek(&g.feed) == NULL);
+
+    Playable(&g, 0.7);
+    g.worker_on = 0;
+    dvc = g.dvc[0];
+    CHECK(AaFeedPut(&g.feed, NULL, 0, g.now)); /* the capture's DMA error */
+    b = AaFeedPeek(&g.feed);
+    CHECK(b && b->bad);
+    ev = SsSenseFeed(&g.ss, b, g.now);
+    CHECK(ev.kind == AA_SE_SENSE_LOCKED && g.ss.prot.state == SP_STATE_LOCKED && g.ss.prot.model_stale);
+    CHECK(SpAmpDvcReg(&g.ss.prot, g.ss.amp, 0) == FLOOR && dvc != FLOOR);
+    Submit(&g, ev);
+    CHECK(!Loud(&g) && g.ss.sense_last_why == SS_FEED_BAD);
+    {
+        struct ss_feed_rcpt r;
+        SsFeedReceipt(&g.ss, &g.feed, &r);
+        CHECK(sizeof(r) == 96u && r.bytes == 96u && r.version == 1u && r.doubts == 1u && r.why[SS_FEED_BAD] == 1u &&
+              r.prot_state == (uint32_t)SP_STATE_LOCKED && r.held_dvc == FLOOR);
+    }
+    CHECK(AaFeedSqrt(0) == 0u && AaFeedSqrt(99) == 9u && AaFeedSqrt(~0ull) == 0xffffffffu);
 }
 
 int main(void)
@@ -459,6 +505,7 @@ int main(void)
     fprintf(stderr, "this test needs the evidence-only model\n");
     return 1;
 #else
+    TestUnits();
     TestNormal();
     TestLost();
     TestStop();

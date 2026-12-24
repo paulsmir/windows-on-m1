@@ -526,7 +526,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("<AaSpkStageDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'S'\">"
                       "AA_SPK_STAGE_S=1;</AaSpkStageDefines>", proj)
         self.assertEqual(proj.count("AA_SPK_STAGE_S=1"), 1)
-        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)%(PreprocessorDefinitions)", proj)
+        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)%(PreprocessorDefinitions)", proj)
         self.assertNotIn("AA_SPK_STAGE_TEST_UNCAPPED", proj)
         hdr = (ROOT / "drivers" / "audio" / "common" / "include" / "speaker_stage.h").read_text()
         self.assertIn('#error "speaker stage ceiling louder than S', hdr)
@@ -1617,6 +1617,10 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         self.assertLess(work.index("WdfWaitLockAcquire(ctx->SpkLock"), work.index("SsSenseFeed(&ctx->Spk, b,"))
         self.assertLess(work.index("SsSenseFeed("), work.index("AaFeedPop(&ctx->SenseFeed)"))
         self.assertIn("AaFeedTx(&Ctx->SenseFeed,", stream)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        self.assertIn("$fd = $p.SpkFeedRcpt", ps)
+        gated = re.findall(r"<ItemGroup Condition=\"([^\"]+)\">\s*<ClCompile Include=\"[^\"]*apple_audio_spk_feed.c\"", proj)
+        self.assertEqual(gated, ["'$(AaSpeakerProtection)' == 'true' And '$(AaSpkSense)' == 'evidence'"])
         dev = nc(_src("device.c"))
         for fn in ("NTSTATUS AaEvtReleaseHardware(", "NTSTATUS AaEvtD0Exit("):
             body = dev[dev.index(fn):]
@@ -1704,7 +1708,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # service Parameters key goes through AaRcptAssign (the 24-byte instance trailer); AaInstance is written at
         # AddDevice; the decoder compares each receipt's trailer with AaInstance and does not judge a STALE one.
         names = {"StreamRcpt", "PosRcpt", "JackRcpt", "SdzGuardRcpt", "SpkB3Rcpt", "SpkAmpRcpt", "SpkCircuitRcpt",
-                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt", "SpkShadowRcpt"}
+                 "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt", "SpkShadowRcpt", "SpkFeedRcpt"}
         seen = set()
         for src in SOURCES:
             text = src.read_text()

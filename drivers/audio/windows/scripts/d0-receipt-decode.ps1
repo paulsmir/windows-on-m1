@@ -515,7 +515,7 @@ $ci = InstOf $CurInst
 'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
 'Receipt instances:'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
-               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkShadowRcpt') {
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt') {
     if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
 }
 # A receipt from another driver instance (or without an identity) is not judged: one FAIL, then SKIP.
@@ -884,3 +884,17 @@ if ($sh -and $sh.Length -ge 112 -and $shSt -eq 'CURRENT' -and [BitConverter]::To
     $shV = if ($shOk) { 'PASS' } else { 'FAIL' }
 } elseif (-not $sh) { 'SpkShadowRcpt none' }
 'S-SHADOW VERDICT: ' + $shV
+
+# SpkFeedRcpt v1 (struct ss_feed_rcpt, 96 B + trailer): only in a package built with AaSpkSense=evidence, where the sense
+# blocks drive the protection model and every doubt mutes.  24 u32: version, bytes, stage, fed, doubts, implausible,
+# strikes, last_why, why[10], dropped, gaps, hold, state, fault, held volume code.
+$fd = $p.SpkFeedRcpt
+if ($fd -and (InstState $fd) -ne 'CURRENT') { 'SpkFeedRcpt ' + (InstText $fd) + ' - not judged' }
+elseif ($fd -and $fd.Length -ge 96 -and [BitConverter]::ToUInt32($fd, 0) -eq 1) {
+    $h = 0..23 | ForEach-Object { [int64][BitConverter]::ToUInt32($fd, 4 * $_) }
+    $why = @('OK', 'GAP', 'TIME', 'BAD', 'STUCK', 'RAIL', 'RATIO', 'LOW', 'HIGH', '?')
+    'SpkFeedRcpt v1 (sense drives the protection) fed=' + $h[3] + ' doubts=' + $h[4] + ' implausible=' + $h[5] + ' strikes=' + $h[6] +
+        ' last=' + $why[[int][math]::Min(9, $h[7])] + ' dropped=' + $h[18] + ' gaps=' + $h[19] + ' hold=' + $h[20] +
+        ' state=' + @('LOCKED', 'PROTECTED', 'FAULT', '?')[[int][math]::Min(3, $h[21])] + ' fault=' + $h[22] + ' volume=' + (H8 $h[23])
+    '  doubts: ' + ((1..8 | ForEach-Object { $why[$_] + '=' + $h[8 + $_] }) -join ' ')
+}

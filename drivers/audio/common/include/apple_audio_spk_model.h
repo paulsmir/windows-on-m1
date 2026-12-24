@@ -61,8 +61,13 @@
  * changes: OPEN still needs fresh evidence.  Sense is no prerequisite for SDZ in this mode (a failed or
  * absent sense start does not block the release).  The default build (ceiling = the floor) and the
  * host-only uncapped build are evidence-only, as before.
+ *
+ * AA_SPK_SENSE_EVIDENCE (build property AaSpkSense=evidence, default off): the sense blocks reach the protection model
+ * (SsSenseFeed), so the ceiling-only mode is switched off whatever the stage: without fresh evidence the volume is the
+ * floor and SDZ needs a running capture.  The gate's stage ceiling stays: evidence never opens above it.
  */
-#if (AA_SPK_STAGE_CEILING_CDB > AA_SPK_STAGE_FLOOR_CDB) && (AA_SPK_STAGE_CEILING_CDB <= AA_SPK_STAGE_S_CDB)
+#if (AA_SPK_STAGE_CEILING_CDB > AA_SPK_STAGE_FLOOR_CDB) && (AA_SPK_STAGE_CEILING_CDB <= AA_SPK_STAGE_S_CDB) && \
+    !defined(AA_SPK_SENSE_EVIDENCE)
 #define AA_SPK_CEILING_ONLY 1
 #else
 #define AA_SPK_CEILING_ONLY 0

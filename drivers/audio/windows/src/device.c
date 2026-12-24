@@ -174,6 +174,9 @@ NTSTATUS AaEvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Translate
         AaJackPollStop(ctx);
         WdfWorkItemFlush(ctx->FaultWork);
         WdfWorkItemFlush(ctx->CleanupWork); /* review X1: no deferred unmap after this */
+#ifdef AA_SPK_SENSE_EVIDENCE
+        AaSenseWorkFlush(ctx);
+#endif
         /* Teardown even without a preceding D0Exit (surprise removal: ordering
          * undocumented); the last action unmaps the MMIO. */
 #ifdef AA_SPEAKER_PROTECTION
@@ -255,6 +258,9 @@ NTSTATUS AaEvtD0Exit(_In_ WDFDEVICE Device, _In_ WDF_POWER_DEVICE_STATE TargetSt
     AaJackPollStop(ctx);
     WdfWorkItemFlush(ctx->FaultWork);   /* no fault work runs in Dx (review N4) */
     WdfWorkItemFlush(ctx->CleanupWork); /* nor a deferred cleanup (review X1) */
+#ifdef AA_SPK_SENSE_EVIDENCE
+    AaSenseWorkFlush(ctx); /* nor a sense block */
+#endif
     /* Model D0_EXIT: directions down, translation off, tables/PTEs and the
      * logical stream state kept for the ACX restore; HW_OFF ends access. */
 #ifdef AA_SPEAKER_PROTECTION

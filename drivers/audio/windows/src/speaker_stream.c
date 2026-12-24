@@ -627,6 +627,11 @@ VOID AaSpeakerPcmChunk(_In_ PAA_DEVICE_CONTEXT Ctx, _In_ AA_STREAM_STATE *S, _In
     AaRtDescriptor(S->AcxPackets, (Packet + 1u) % AA_RT_RING_PACKETS, S->PacketBytes, S->ChunkBytes, &nbuf, &noff);
     if (nbuf < AA_RT_PACKETS && S->Packets[nbuf].Va && (SIZE_T)noff + S->ChunkBytes <= S->Packets[nbuf].Bytes)
         next = (const volatile uint32_t *)((PUCHAR)S->Packets[nbuf].Va + noff);
+#ifdef AA_SPK_SENSE_EVIDENCE
+    /* the level sent, for the plausibility check of the sense blocks */
+    AaFeedTx(&Ctx->SenseFeed, (const volatile int32_t *)((PUCHAR)S->Packets[buf].Va + off), S->ChunkBytes / AA_FRAME_BYTES,
+             KeQueryInterruptTime());
+#endif
     AaSprBoundary(&Ctx->SpkPcm, &Ctx->SpkPcmState, (const volatile uint32_t *)((PUCHAR)S->Packets[buf].Va + off), next,
                   S->ChunkBytes / AA_FRAME_BYTES, (uint32_t)S->CompletedPackets);
 }

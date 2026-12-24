@@ -427,9 +427,11 @@ void SsActionDone(struct ss_ctx *ss, struct aa_spk_act a, int ok, uint64_t now, 
             ss->held_dvc = 0xffffffffu; /* the part's default after power-up */
         break;
     case AA_SA_AMP_DVC:
-        if (ok)
+        if (ok) {
+            if (ss->held_dvc != ss->planned_dvc)
+                ss->dvc_since = now;
             ss->held_dvc = ss->planned_dvc;
-        else if (!revoked)
+        } else if (!revoked)
             SpAmpFault(&ss->prot); /* an amp that cannot be written is not controlled */
         break;
     case AA_SA_FSM_UNPREPARE:
@@ -567,6 +569,166 @@ struct aa_spk_ev SsSenseBlock(struct ss_ctx *ss, const int16_t *frames, uint32_t
         age = 255u;
     return Mirror(ss, 1, seq, (uint8_t)age);
 }
+
+#ifdef AA_SPK_SENSE_EVIDENCE
+/* RMS of one channel in units of its full scale / 2^23 (15 bits of the sample, 8 below), and its rails / movement. */
+static uint32_t ChannelRms(const struct aa_feed_block *b, uint32_t ch, uint32_t *rails, int *moves)
+{
+    uint64_t sum = 0;
+    uint32_t n;
+
+    *moves = 0;
+    for (n = 0; n < AA_SENSE_CHUNK_FRAMES; n++) {
+        int32_t x = b->frames[n * AA_SENSE_CHANNELS + ch];
+        sum += (uint64_t)((int64_t)x * x);
+        if (x >= 32767 || x <= -32767)
+            (*rails)++;
+        if (x != b->frames[ch])
+            *moves = 1;
+    }
+    return AaFeedSqrt((sum / AA_SENSE_CHUNK_FRAMES) << 16);
+}
+
+/* What the amp should put out for a render level, in microvolt RMS: level / 23170 (full-scale sine) x volume x gain. */
+static uint64_t SentUv(const struct ss_ctx *ss, uint32_t rms, uint32_t dvc)
+{
+    uint64_t q30 = 1ull << 30;
+    int32_t half_db = -ss->amp->cdb_for_dvc(dvc) / 50;
+
+    while (half_db-- > 0)
+        q30 = (q30 * 1013673567ull) >> 30; /* 2^30 x 10^(-0.5 / 20) */
+    return ((uint64_t)rms * ss->amp->full_scale_mv(ss->prot.p->amp_gain_step) * 1000ull / 23170ull * q30) >> 30;
+}
+
+static enum ss_feed_why Judge(struct ss_ctx *ss, const struct aa_feed_block *b)
+{
+    const struct sp_model_params *p = ss->prot.p;
+    enum ss_feed_why why = SS_FEED_OK;
+    uint32_t i, uv[AA_MAX_AMPS] = {0};
+    int judge = ss->active_seq_valid && ss->model.amp == AA_AMP_ACTIVE && (int32_t)(b->seq - ss->active_seq) > 1;
+    int same_level = judge && ss->held_dvc != 0xffffffffu && b->capture_start >= ss->dvc_since;
+
+    if (judge && p) {
+        for (i = 0; i < p->speaker_count && i < AA_MAX_AMPS; i++) {
+            const struct sp_speaker_params *s = &p->spk[i];
+            uint32_t rails = 0, vr, ir;
+            uint64_t ua;
+            int mv, mi;
+
+            vr = ChannelRms(b, s->vs_chan, &rails, &mv);
+            ir = ChannelRms(b, s->is_chan, &rails, &mi);
+            uv[i] = (uint32_t)(((uint64_t)vr * (uint32_t)s->vs_scale_milli * 1000ull) >> 23);
+            ua = ((uint64_t)ir * (uint32_t)s->is_scale_milli * 1000ull) >> 23;
+            if (why != SS_FEED_OK)
+                continue;
+            if (!mv || !mi)
+                why = SS_FEED_STUCK;
+            else if (rails > SS_FEED_RAILS)
+                why = SS_FEED_RAIL;
+            else if (uv[i] >= SS_FEED_RATIO_UV &&
+                     ((uint64_t)uv[i] * 5000ull < ua * (uint32_t)s->z_nominal_mohm * 3ull ||
+                      (uint64_t)uv[i] * 1000ull > ua * (uint32_t)s->z_nominal_mohm * 3ull))
+                why = SS_FEED_RATIO;
+            /* the previous block's level: the render data around it are known only now */
+            else if (ss->prev_judge && b->prev_known && ss->amp->cdb_for_dvc && ss->amp->full_scale_mv &&
+                     SentUv(ss, 23170u, 0) != 0) {
+                uint64_t lo = SentUv(ss, b->prev_lo[i & 1u], ss->prev_dvc);
+                uint64_t hi = SentUv(ss, b->prev_hi[i & 1u], ss->prev_dvc);
+                if (lo >= SS_FEED_LEVEL_UV && (uint64_t)ss->prev_uv[i] * 2ull < lo)
+                    why = SS_FEED_LOW;
+                else if ((uint64_t)ss->prev_uv[i] > hi * 2ull + SS_FEED_NOISE_UV)
+                    why = SS_FEED_HIGH;
+            }
+        }
+    }
+    ss->prev_judge = same_level ? 1u : 0u;
+    ss->prev_dvc = ss->held_dvc;
+    for (i = 0; i < AA_MAX_AMPS; i++)
+        ss->prev_uv[i] = uv[i];
+    return why;
+}
+
+struct aa_spk_ev SsSenseFeed(struct ss_ctx *ss, const struct aa_feed_block *b, uint64_t now)
+{
+    enum ss_feed_why why = SS_FEED_OK;
+    struct aa_spk_ev ev;
+
+    if (!ss || !b || !ss->model.enabled || !ss->model.sense)
+        return Ev(SS_NO_EVENT, 0);
+    if (!ss->feed_any || ss->feed_gen != b->gen) {
+        ss->prev_judge = 0; /* a new capture: nothing to compare with */
+        ss->sense_hold = 0;
+    } else if (b->seq != ss->feed_seq + 1u) {
+        why = SS_FEED_GAP;
+    }
+    ss->feed_any = 1;
+    ss->feed_gen = b->gen;
+    ss->feed_seq = b->seq;
+    ss->sense_fed++;
+    if (why == SS_FEED_OK && b->bad)
+        why = SS_FEED_BAD;
+    if (why == SS_FEED_OK && b->gap)
+        why = SS_FEED_TIME;
+    if (why != SS_FEED_OK)
+        ss->prev_judge = 0;
+    else
+        why = Judge(ss, b);
+    if (why != SS_FEED_OK) {
+        ss->sense_doubts++;
+        ss->sense_last_why = (uint32_t)why;
+        ss->sense_why[why]++;
+        ss->sense_hold = SS_FEED_HOLD;
+        ss->sense_clean = 0;
+        ss->prev_judge = 0;
+        if (why >= SS_FEED_STUCK) {
+            ss->sense_implausible++;
+            if (++ss->sense_strikes >= SS_FEED_STRIKES) {
+                SpImplausible(&ss->prot);
+                return Ev(AA_SE_PROT_FAULT, 0);
+            }
+        }
+        SpDoubt(&ss->prot, now); /* the block itself is not fed: its data are what is in doubt */
+        return Ev(AA_SE_SENSE_LOCKED, 0);
+    }
+    if (++ss->sense_clean >= SS_FEED_FORGIVE) {
+        ss->sense_clean = 0;
+        if (ss->sense_strikes)
+            ss->sense_strikes--;
+    }
+    ev = SsSenseBlock(ss, b->frames, AA_SENSE_CHUNK_FRAMES, ss->prot.p ? ss->prot.p->sample_rate : 0u, now, b->seq,
+                      b->capture_start);
+    if (ss->sense_hold) {
+        ss->sense_hold--;
+        if (ev.kind == AA_SE_SENSE_FRESH)
+            return Ev(SS_NO_EVENT, 0);
+    }
+    return ev;
+}
+
+void SsFeedReceipt(const struct ss_ctx *ss, const struct aa_feed *f, struct ss_feed_rcpt *r)
+{
+    uint32_t i;
+
+    if (!ss || !f || !r)
+        return;
+    r->version = 1;
+    r->bytes = (uint32_t)sizeof(*r);
+    r->stage_id = AA_SPK_STAGE_ID;
+    r->fed = ss->sense_fed;
+    r->doubts = ss->sense_doubts;
+    r->implausible = ss->sense_implausible;
+    r->strikes = ss->sense_strikes;
+    r->last_why = ss->sense_last_why;
+    for (i = 0; i < 10u; i++)
+        r->why[i] = ss->sense_why[i];
+    r->dropped = f->dropped;
+    r->gaps = f->gaps;
+    r->hold = ss->sense_hold;
+    r->prot_state = (uint32_t)ss->prot.state;
+    r->prot_fault = (uint32_t)ss->prot.fault;
+    r->held_dvc = ss->held_dvc;
+}
+#endif /* AA_SPK_SENSE_EVIDENCE */
 
 struct aa_spk_ev SsTick(struct ss_ctx *ss, uint64_t now)
 {

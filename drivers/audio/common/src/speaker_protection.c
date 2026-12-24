@@ -371,6 +371,20 @@ void SpTick(struct sp_ctx *ctx, uint64_t now_ticks)
         Evaluate(ctx, now_ticks);
 }
 
+void SpDoubt(struct sp_ctx *ctx, uint64_t now_ticks)
+{
+    if (!ctx || ctx->state == SP_STATE_FAULT)
+        return;
+    ctx->model_stale = 1;
+    Evaluate(ctx, now_ticks);
+}
+
+void SpImplausible(struct sp_ctx *ctx)
+{
+    if (ctx)
+        Latch(ctx, SP_FAULT_IMPLAUSIBLE);
+}
+
 void SpAmpFault(struct sp_ctx *ctx)
 {
     if (ctx)

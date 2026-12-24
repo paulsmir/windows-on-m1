@@ -72,7 +72,8 @@ enum sp_fault {
     SP_FAULT_NEGATIVE_POWER = 4,
     SP_FAULT_BAD_RATE = 5,
     SP_FAULT_AMP_LATCHED = 6,
-    SP_FAULT_BAD_BLOCK = 7
+    SP_FAULT_BAD_BLOCK = 7,
+    SP_FAULT_IMPLAUSIBLE = 8 /* the V/I data repeatedly contradict what the amps were told to play */
 };
 
 enum sp_lock_reason {
@@ -137,6 +138,11 @@ int32_t SpProcessBlock(struct sp_ctx *ctx, const int16_t *frames, uint32_t nfram
 
 /* Periodic watchdog (driver timer, independent of the sense path). */
 void SpTick(struct sp_ctx *ctx, uint64_t now_ticks);
+/* Something about the sense data is in doubt (a hole, a wrong time, an implausible block): LOCKED now, and the next
+ * block restarts the temperatures from the worst case.  Never unlocks anything; no effect in FAULT. */
+void SpDoubt(struct sp_ctx *ctx, uint64_t now_ticks);
+/* The doubt keeps coming back: latched FAULT. */
+void SpImplausible(struct sp_ctx *ctx);
 /* Amplifier latched OCE/OTE/brownout or I2C failure on the amp path. */
 void SpAmpFault(struct sp_ctx *ctx);
 
