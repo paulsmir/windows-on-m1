@@ -113,6 +113,9 @@ PARTIAL-UNROLL (default off, APPLE_AGX_PARTIAL_UNROLL=1): four (or three, two)
 steps per trip of a counted loop whose texture reads do not depend on each
 other. NEG-PRODUCT (default off, APPLE_AGX_NEG_PRODUCT=1): the sign of a
 product goes into a factor when a reader cannot take it.
+
+LOOP-ORDER (default off, APPLE_AGX_LOOP_ORDER=1, every stage): C-ORDER in the
+blocks inside loops only, where the whole-function form was not kept.
 """
 
 ANCHOR_NODE = '''   /* Instruction this node represents */
@@ -473,6 +476,96 @@ agx_win32_row_order(agx_instr **o, unsigned n, void *memctx)
    return rows;
 }
 
+/* LOOP-ORDER: the waits an order of a block needs, one wait completing every
+ * load issued before it (`pending` is scratch). */
+static unsigned
+agx_win32_order_waits(agx_instr **order, unsigned n, struct u_sparse_bitset *pending)
+{
+   unsigned waits = 0;
+   bool any = false;
+   u_sparse_bitset_clear_all(pending);
+   for (unsigned i = 0; i < n; ++i) {
+      if (any && agx_win32_reads_pending(order[i], pending)) {
+         waits++;
+         any = false;
+         u_sparse_bitset_clear_all(pending);
+      }
+      if (agx_win32_long_latency(order[i])) {
+         any = true;
+         agx_foreach_ssa_dest(order[i], d)
+            u_sparse_bitset_set(pending, order[i]->dest[d].value);
+      }
+   }
+   return waits;
+}
+
+#ifdef AGX_WIN32_COMPILE_TEST
+/* Test build: may `b`, behind `a` in the block, move above it? Written from
+ * the rules, not from create_dag: no read of a's result, no two accesses of
+ * one address space unless both only read, nothing across a barrier, the
+ * coverage and preload instructions in their order, no store behind a discard. */
+static bool
+agx_win32_may_swap(const agx_instr *a, const agx_instr *b)
+{
+   agx_foreach_ssa_dest(a, d) {
+      agx_foreach_ssa_src(b, s) {
+         if (a->dest[d].value == b->src[s].value)
+            return false;
+      }
+   }
+   const enum agx_schedule_class ca = agx_opcodes_info[a->op].schedule_class;
+   const enum agx_schedule_class cb = agx_opcodes_info[b->op].schedule_class;
+#define MEM(c) ((c) == AGX_SCHEDULE_CLASS_LOAD || (c) == AGX_SCHEDULE_CLASS_STORE || (c) == AGX_SCHEDULE_CLASS_ATOMIC)
+#define FIXED(c) (MEM(c) || (c) == AGX_SCHEDULE_CLASS_COVERAGE || (c) == AGX_SCHEDULE_CLASS_BARRIER)
+   if (ca == AGX_SCHEDULE_CLASS_PRELOAD)
+      return false;
+   if ((ca == AGX_SCHEDULE_CLASS_BARRIER && FIXED(cb)) || (cb == AGX_SCHEDULE_CLASS_BARRIER && FIXED(ca)))
+      return false;
+   if (ca == AGX_SCHEDULE_CLASS_COVERAGE && cb == AGX_SCHEDULE_CLASS_COVERAGE)
+      return false;
+   if ((b->op == AGX_OPCODE_SAMPLE_MASK || b->op == AGX_OPCODE_ZS_EMIT) &&
+       (ca == AGX_SCHEDULE_CLASS_STORE || ca == AGX_SCHEDULE_CLASS_ATOMIC))
+      return false;
+   if (MEM(ca) && MEM(cb) && (ca != AGX_SCHEDULE_CLASS_LOAD || cb != AGX_SCHEDULE_CLASS_LOAD)) {
+      const int x = agx_win32_mem_space(a->op), y = agx_win32_mem_space(b->op);
+      return x >= 0 && y >= 0 && x != y;
+   }
+   return true;
+#undef MEM
+#undef FIXED
+}
+
+/* AGX_WIN32_ORDER_PLANT=1 swaps the first neighbours that must not swap, so
+ * the check is proven to fail. */
+static void
+agx_win32_order_verify(agx_instr **before, agx_instr **after, unsigned n, void *memctx)
+{
+   const char *plant = getenv("AGX_WIN32_ORDER_PLANT");
+   for (unsigned i = 0; plant && plant[0] == '1' && i + 1 < n; ++i) {
+      if (!agx_win32_may_swap(after[i], after[i + 1])) {
+         agx_instr *t = after[i];
+         after[i] = after[i + 1];
+         after[i + 1] = t;
+         break;
+      }
+   }
+   unsigned *at = ralloc_array(memctx, unsigned, n); /* the new place of before[i] */
+   for (unsigned i = 0; i < n; ++i) {
+      at[i] = ~0u;
+      for (unsigned k = 0; k < n; ++k)
+         at[i] = after[k] == before[i] ? k : at[i];
+   }
+   for (unsigned i = 0; i < n; ++i) {
+      for (unsigned k = i + 1; k < n; ++k) {
+         if (at[i] == ~0u || at[k] == ~0u || (at[k] < at[i] && !agx_win32_may_swap(before[i], before[k]))) {
+            fprintf(stderr, "AGX_WIN32_ORDER_MISMATCH\n");
+            abort();
+         }
+      }
+   }
+}
+#endif
+
 /* Schedule one block for latency; the order is kept only if the block's
  * allocator demand stays within the budget. Whether the result is kept at all is decided by
  * agx_compile.c after register allocation (agx_win32_compile_function). */
@@ -500,7 +593,7 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    /* C-ORDER: the results of this block's long-latency nodes not placed yet */
    struct u_sparse_bitset pending_set, *pending = NULL;
    unsigned consumers_left = 0; /* unplaced non-long-latency readers of a pending result */
-   if (ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER) {
+   if ((ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER) || ctx->windows_order_block) {
       u_sparse_bitset_init(&pending_set, ctx->alloc, memctx);
       pending = &pending_set;
       agx_foreach_instr_in_block(block, I) {
@@ -558,9 +651,18 @@ agx_win32_latency_schedule_block(agx_context *ctx, agx_block *block, void *memct
    if (!memcmp(current, order, nr_ins * sizeof(*order)))
       return;
 
+   /* LOOP-ORDER moves nothing in a block it gives no wait back */
+   if (ctx->windows_order_block &&
+       agx_win32_order_waits(order, nr_ins, pending) >= agx_win32_order_waits(current, nr_ins, pending))
+      return;
    if (agx_win32_block_demand(ctx, block, order, nr_ins, b->width, &b->scratch, memctx) > b->max_raw)
       return;
    ctx->windows_latency_blocks++;
+#ifdef AGX_WIN32_COMPILE_TEST
+   agx_win32_order_verify(current, order, nr_ins, memctx);
+   if (ctx->windows_order_block)
+      fprintf(stderr, "AGX_WIN32_LOOP_ORDERED\n");
+#endif
 
    /* apply: reverse program order, each at the block's head */
    for (unsigned i = nr_ins; i-- > 0;) {
@@ -586,14 +688,33 @@ agx_win32_latency_schedule(agx_context *ctx, void *memctx)
       agx_win32_block_order(block, order);
       b.max_raw = MAX2(b.max_raw, agx_win32_block_demand(ctx, block, order, n, b.width, &b.scratch, memctx));
    }
+   const unsigned widest = b.max_raw;
    /* registers up to the occupancy step of that demand cost no threads
     * (agx_ra rounds the demand up to it); whether the allocation really keeps
     * the occupancy is checked after agx_ra (agx_win32_compile_function) */
    if (!(ctx->windows_latency_target & AGX_WIN32_LATENCY_TIGHT))
       b.max_raw = MAX2(b.max_raw, agx_round_registers(MIN2(b.max_raw, 256u)));
 
-   agx_foreach_block(ctx, block)
-      agx_win32_latency_schedule_block(ctx, block, memctx, &b, target);
+   unsigned depth = 0; /* loops around the block (as agx_win32_fn_loop_instrs counts them) */
+   agx_foreach_block(ctx, block) {
+      depth += block->loop_header;
+      ctx->windows_order_block = depth && (ctx->windows_latency_target & AGX_WIN32_LOOP_ORDER);
+      if (ctx->windows_order_block) {
+         /* the widest block decides the register count, and the allocator
+          * fragments near it: a loop block changes only while it stays
+          * AGX_WIN32_LOOP_ORDER_ROOM below that block */
+         struct agx_win32_budget lb = b;
+         lb.max_raw = widest > AGX_WIN32_LOOP_ORDER_ROOM ? widest - AGX_WIN32_LOOP_ORDER_ROOM : 0u;
+         agx_win32_latency_schedule_block(ctx, block, memctx, &lb, target);
+      } else if (!(ctx->windows_latency_target & AGX_WIN32_LOOP_ORDER_ALONE)) {
+         agx_win32_latency_schedule_block(ctx, block, memctx, &b, target);
+      }
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_JMP_EXEC_ANY && depth)
+            depth--;
+      }
+   }
+   ctx->windows_order_block = false;
 }
 
 '''
@@ -712,7 +833,8 @@ SPLIT_DECL_ANCHOR = """   /* Last memory store, to serialize loads and stores ag
 SPLIT_DECL = SPLIT_DECL_ANCHOR + """   /* MC1: one chain per address space when enabled */
    /* C-ORDER: a C-ORDER variant always splits (its traversal rounds are
     * device loads behind threadgroup stores of the previous load) */
-   const bool split = agx_win32_split_mem_chains() || (ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER);
+   const bool split = agx_win32_split_mem_chains() || (ctx->windows_latency_target & AGX_WIN32_SCHED_ORDER) ||
+                      ctx->windows_order_block;
    struct sched_node *space_load[AGX_WIN32_MEM_SPACES] = {NULL};
    struct sched_node *space_store[AGX_WIN32_MEM_SPACES] = {NULL};
 """
@@ -806,6 +928,9 @@ CONTEXT = '''   /* Promoted constants. These will be appended to the binary at t
     * the row pass would rewrite the order (counted, never applied) */
    unsigned windows_row_candidates;
 
+   /* LOOP-ORDER: the second pass is at a block inside a loop */
+   bool windows_order_block;
+
    /* LAYER-LICM loop bookkeeping (ported from VECLICM v2 62b97fa68 without
     * its store hoist): the agx blocks before the loops being emitted
     * (innermost last) */
@@ -852,7 +977,12 @@ unsigned agx_win32_mix(void);
 /* LAYER-LICM: emit loop-invariant array-layer chains before their loop */
 #define AGX_WIN32_LAYER_HOIST      0x10000u
 /* LAYER-LICM, second form: every chain whole before its innermost loop */
-#define AGX_WIN32_LAYER_LOOP       0x20000u'''
+#define AGX_WIN32_LAYER_LOOP       0x20000u
+/* LOOP-ORDER: C-ORDER in the blocks inside loops only; every other block is
+ * scheduled as without it, and with _ALONE not touched by the second pass */
+#define AGX_WIN32_LOOP_ORDER       0x40000u
+#define AGX_WIN32_LOOP_ORDER_ALONE 0x80000u
+#define AGX_WIN32_LOOP_ORDER_ROOM  16u'''
 
 
 def project_compiler_h(text):
@@ -1319,6 +1449,24 @@ LAYER_DECL = r'''/* LAYER-LICM: of the function compiled last, the ALU instructi
  * instructions inside loops after the whole back end */
 static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_layer_candidates;
 static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_loop_instrs;
+/* LOOP-ORDER: the raw waits inside loops, weighted the same way */
+static AGX_WIN32_DIAG_TLS unsigned agx_win32_fn_loop_waits;
+
+/* LOOP-ORDER: APPLE_AGX_LOOP_ORDER, exactly "1" turns it on, off by default
+ * (not timed on hardware yet). Read once. C-ORDER over a whole pixel shader
+ * raises the register demand of its widest block, which costs threads; the
+ * waits that run most often are the ones inside loops, whose blocks are
+ * rarely the widest. */
+static bool
+agx_win32_loop_order_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_LOOP_ORDER");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
 
 /* Default on since EXP3137 (KIT-COMBO3 KEEP); exactly "0" disables. Read once. */
 static bool
@@ -1385,13 +1533,14 @@ RETURN = '''   if (windows_latency_blocks)
     * that holds the back jump), so moving an instruction out of an inner
     * loop into the enclosing loop's body lowers the count */
    {
-      unsigned depth = 0, in_loops = 0;
+      unsigned depth = 0, in_loops = 0, loop_waits = 0;
       agx_foreach_block(ctx, block) {
          bool back = false;
          unsigned n = 0;
          depth += block->loop_header;
          agx_foreach_instr_in_block(block, I) {
             n++;
+            loop_waits += I->op == AGX_OPCODE_WAIT ? depth : 0;
             back |= I->op == AGX_OPCODE_JMP_EXEC_ANY;
          }
          in_loops += n * depth;
@@ -1399,6 +1548,7 @@ RETURN = '''   if (windows_latency_blocks)
             depth--;
       }
       agx_win32_fn_loop_instrs = in_loops;
+      agx_win32_fn_loop_waits = loop_waits;
    }
    agx_win32_diag_cut_record(ctx, binary);
    ralloc_free(ctx);
@@ -1650,6 +1800,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
    unsigned chosen_waits = agx_win32_fn_waits; /* C-ORDER: raw waits of the kept compile */
    /* compile reuse: the kept compile's loop count, so LAYER-LICM's plain side needs no recompile */
    unsigned chosen_loop = agx_win32_fn_loop_instrs;
+   unsigned chosen_loop_waits = agx_win32_fn_loop_waits; /* LOOP-ORDER's baseline */
    /* LAYER-LICM: counted at emit time from the NIR, the same in every variant */
    const unsigned layer_candidates = agx_win32_fn_layer_candidates;
    unsigned bytes = binary->size - start;
@@ -1682,6 +1833,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             base_target = web;
             chosen_waits = agx_win32_fn_waits;
             chosen_loop = agx_win32_fn_loop_instrs;
+            chosen_loop_waits = agx_win32_fn_loop_waits;
          }
       }
    }
@@ -1717,6 +1869,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             chosen = *out;
             chosen_waits = agx_win32_fn_waits;
             chosen_loop = agx_win32_fn_loop_instrs;
+            chosen_loop_waits = agx_win32_fn_loop_waits;
             chosen_row_candidates = row_probe ? agx_win32_fn_row_candidates : ~0u;
             offset = variant;
             bytes = binary->size - start;
@@ -1751,6 +1904,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
             chosen = *out;
             chosen_waits = agx_win32_fn_waits;
             chosen_loop = agx_win32_fn_loop_instrs;
+            chosen_loop_waits = agx_win32_fn_loop_waits;
             chosen_row_candidates = row_probe ? agx_win32_fn_row_candidates : ~0u;
             offset = tight;
          }
@@ -1880,6 +2034,39 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
       }
    }
 
+   /* LOOP-ORDER (opt-in, APPLE_AGX_LOOP_ORDER=1, every stage): when C-ORDER did
+    * not act on the whole function, the chosen variant again with C-ORDER in
+    * the blocks inside loops. Kept only with fewer waits inside loops (each
+    * counted once per enclosing loop), no more waits, registers or
+    * instructions in all, and no cost in threads, spills, fills or scratch. */
+   if (chosen_loop_waits > 1 && !order_done && agx_win32_loop_order_enabled()) {
+      const unsigned loop_target =
+         ((chosen_target & AGX_WIN32_LATENCY_DISTANCE)
+             ? chosen_target
+             : (chosen_target | first | AGX_WIN32_LATENCY_TIGHT | AGX_WIN32_LOOP_ORDER_ALONE)) |
+         AGX_WIN32_LOOP_ORDER;
+      binary->size = start;
+      *out = before;
+      unsigned blocks = 0;
+      const unsigned looped = agx_compile_function_nir(nir, impl, key, binary, out, loop_target, &blocks);
+      const unsigned loop_bytes = binary->size - start;
+      if (blocks && agx_win32_fn_loop_waits < chosen_loop_waits && agx_win32_fn_waits <= chosen_waits &&
+          out->stats.gprs <= chosen.stats.gprs && out->stats.instrs <= chosen.stats.instrs &&
+          agx_win32_latency_keeps(out, &chosen)) {
+         void *kept = realloc(code, loop_bytes ? loop_bytes : 1);
+         if (kept) {
+            code = kept;
+            bytes = loop_bytes;
+            memcpy(code, (uint8_t *)binary->data + start, bytes);
+            chosen_target = loop_target;
+            chosen = *out;
+            chosen_waits = agx_win32_fn_waits;
+            chosen_loop = agx_win32_fn_loop_instrs;
+            offset = looped;
+         }
+      }
+   }
+
    /* O1 (opt-in APPLE_AGX_RA_GROUPS=1): the chosen variant bounded to the
     * register count of one more resident workgroup (agx_ra spills to it);
     * kept only when it really runs more threads (and, at =1, costs at
@@ -1896,6 +2083,7 @@ agx_win32_compile_function_body(nir_shader *nir, nir_function_impl *impl, struct
          chosen_target |= AGX_WIN32_RA_GROUPS;
          chosen = *out;
          chosen_loop = agx_win32_fn_loop_instrs;
+         chosen_loop_waits = agx_win32_fn_loop_waits;
          offset = grouped;
          bytes = binary->size - start;
          void *kept = realloc(code, bytes ? bytes : 1);
