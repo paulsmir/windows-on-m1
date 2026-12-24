@@ -48,11 +48,20 @@ function ResetMark {
     }
     $mark
 }
+function HiddenHex {
+    $hex = 'absent'
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002' -ErrorAction SilentlyContinue | ForEach-Object {
+        $k = Get-ItemProperty -LiteralPath (Join-Path $_.PSPath 'Device Parameters') -ErrorAction SilentlyContinue
+        if ($null -ne $k.Wom1HiddenSourceReceipt) { $hex = [BitConverter]::ToString($k.Wom1HiddenSourceReceipt).Replace('-', '') }
+    }
+    $hex
+}
 function DwmId { (Get-Process dwm -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $own } | Select-Object -First 1).Id }
 $own = (Get-Process -Id $PID).SessionId
 $rc = 0; $start = Get-Date
-$reset0 = ResetMark; $dwm0 = DwmId
+$reset0 = ResetMark; $dwm0 = DwmId; $hidden0 = HiddenHex
 Note "START off_s=$OffSeconds watch=$([DispCycle]::Watch())"
+Note "hidden0=$hidden0" # the driver counts since its start
 [void][DispCycle]::SetThreadExecutionState([uint32]2147483649) # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
 Start-Sleep -Seconds 2
 [DispCycle]::Off()
@@ -79,8 +88,8 @@ Note "live_kernel_117=$($lke.Count)"
 Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002' -ErrorAction SilentlyContinue | ForEach-Object {
     $k = Get-ItemProperty -LiteralPath (Join-Path $_.PSPath 'Device Parameters') -ErrorAction SilentlyContinue
     Note ("switch={0}" -f $(if ($null -ne $k.Wom1DisplayPower) { $k.Wom1DisplayPower } else { 'absent' }))
-    if ($null -ne $k.Wom1HiddenSourceReceipt) { Note ('hidden=' + [BitConverter]::ToString($k.Wom1HiddenSourceReceipt).Replace('-', '')) }
     if ($null -ne $k.Wom1DisplayPowerReceipt) { Note ('receipt=' + [BitConverter]::ToString($k.Wom1DisplayPowerReceipt).Replace('-', '')) }
 }
+Note "hidden=$(HiddenHex)"
 Note "END rc=$rc went_off=$wentOff back_ms=$back"
 exit $rc

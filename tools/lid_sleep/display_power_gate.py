@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verdict of one PWR12 step U2 run from the log of display-cycle.ps1.
 
-usage: display_power_gate.py LOG --step off|observe|cycle|lease
+usage: display_power_gate.py LOG --step off|observe|cycle|lease [--black on|off]
+--black off: the run was made with Wom1BlackOnHide 0.
 Uses the last run in the log. Exit 0 = PASS, 1 = FAIL, 2 = log not usable.
 """
 import argparse
@@ -28,12 +29,21 @@ def decode(blob):
     return r
 
 
-# ADMISSION_HIDDEN_SOURCE_RECEIPT, version 1.
+# ADMISSION_HIDDEN_SOURCE_RECEIPT, version 2.
 HIDDEN = ("Version Bytes Enabled Ready BlackSwaps BlackLatches BlackFailures BlackTimeouts HiddenFlips HiddenBusy "
-          "HeldShown HeldFailures HeldDropped").split()
+          "HeldShown HeldFailures HeldDropped ShowDelayMs ShowCalls ForcedShows LateShowCalls LastShowWaitMs").split()
 
 
-def judge_wake(run):
+def hidden_receipt(run, name):
+    m = re.search(rf"\b{name}=([0-9A-Fa-f]+)", run)
+    blob = bytes.fromhex(m.group(1)) if m and len(m.group(1)) % 2 == 0 else b""
+    if len(blob) != 4 * len(HIDDEN):
+        return None
+    h = dict(zip(HIDDEN, struct.unpack(f"<{len(HIDDEN)}i", blob)))
+    return h if h["Version"] == 2 and h["Bytes"] == len(blob) else None
+
+
+def judge_wake(run, black=True):
     """A GPU reset during the wake (EXP3273) and the fix for it, for every step."""
     bad = []
     if not re.search(r"display=0\b.*display=1\b", run, re.S):
@@ -44,21 +54,29 @@ def judge_wake(run):
             bad.append(f"no {name} line, or a value is missing")
         elif m.group(1) != m.group(2):
             bad.append(f"{what}: {m.group(1)} -> {m.group(2)}")
-    m = re.search(r"\bhidden=([0-9A-Fa-f]+)", run)
-    blob = bytes.fromhex(m.group(1)) if m else b""
-    if len(blob) != 4 * len(HIDDEN):
-        return bad + ["no Wom1HiddenSourceReceipt: this GPU package has no hidden-source fix"]
-    h = dict(zip(HIDDEN, struct.unpack(f"<{len(HIDDEN)}i", blob)))
+    start, h = hidden_receipt(run, "hidden0"), hidden_receipt(run, "hidden")
+    if start is None or h is None:
+        return bad + ["no Wom1HiddenSourceReceipt version 2 before and after: this GPU package has no complete hidden-source fix"]
     print("  hidden " + " ".join(f"{n}={h[n]}" for n in HIDDEN[2:]))
     for name in ("Enabled", "Ready"):
-        if h[name] != 1:
-            bad.append(f"{name}={h[name]}, expected 1")
+        if h[name] != black:
+            bad.append(f"{name}={h[name]}, expected {int(black)}")
     for name in ("BlackFailures", "BlackTimeouts", "HeldFailures"):
         if h[name]:
             bad.append(f"{name}={h[name]}, expected 0")
-    if h["BlackSwaps"] < 1 or h["BlackSwaps"] != h["BlackLatches"]:
-        bad.append(f"BlackSwaps={h['BlackSwaps']} BlackLatches={h['BlackLatches']}, expected equal and at least 1")
-    if h["HiddenFlips"] < 1:
+    # Counters run since the driver's start; only what this run added counts.
+    new = {name: h[name] - start[name] for name in HIDDEN}
+    if h["BlackSwaps"] != h["BlackLatches"] or (new["BlackSwaps"] < 1 if black else h["BlackSwaps"]):
+        bad.append(f"BlackSwaps={h['BlackSwaps']} BlackLatches={h['BlackLatches']}, expected equal and "
+                   + ("at least 1 in this run" if black else "0"))
+    if new["ForcedShows"] > 0:
+        print(f"  shown by the driver, {h['LastShowWaitMs']} ms after the flip: Windows sent no visibility call by then"
+              f" ({new['LateShowCalls']} came later)")
+    if new["ShowCalls"] > 0:
+        print(f"  shown by Windows' visibility call ({new['ShowCalls']} times, last {h['LastShowWaitMs']} ms after the flip)")
+    if new["ForcedShows"] < 1 and new["ShowCalls"] < 1:
+        bad.append("nobody made the source visible after a flip")
+    if new["HiddenFlips"] < 1:
         bad.append("HiddenFlips=0: the order that failed in EXP3273 did not occur, nothing is proven")
     return bad
 
@@ -123,6 +141,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("log")
     p.add_argument("--step", required=True, choices=("off", "observe", "cycle", "lease"))
+    p.add_argument("--black", choices=("on", "off"), default="on")
     a = p.parse_args(argv)
     try:
         with open(a.log, encoding="ascii", errors="replace") as f:
@@ -135,7 +154,7 @@ def main(argv=None):
         for ordinal, kind, arg, detail, states, ms in r["Ring"]:
             print(f"  {ordinal:3} {ms:10} ms {KINDS.get(kind, kind)} arg={arg} detail={detail} "
                   f"state {states & 255}->{states >> 8 & 255}")
-    bad = judge(a.step, rc, seconds, switch, r) + judge_wake(run)
+    bad = judge(a.step, rc, seconds, switch, r) + judge_wake(run, a.black == "on")
     for line in bad:
         print("  " + line)
     print(f"DISPLAY_POWER_GATE {'FAIL' if bad else 'PASS'} step={a.step}")

@@ -179,8 +179,21 @@ off. On the first mouse move artifacts showed, then the lock screen. Cause, from
   **flip queue** timeout. The GPU itself was idle.
 - The artifacts most likely are one new picture buffer that Windows showed for 3.6 ms right after the reset. Not proven.
 
-The fix alone is KMD commit 361b190c, directly on 3119 (branch `power/hidden-source-kmd`). It needs no new m1n1. The
-panel power branch `power/display-power-kmd` contains it since 1e726185.
+The fix alone is KMD commit 929ade932 (branch `power/hidden-source-kmd`, two commits on 3119: 361b190c and the
+corrections after the independent review). It needs no new m1n1. The panel power branch `power/display-power-kmd`
+contains both since bb2a426d4. **Do not build 361b190c or 63665ed7 alone.**
+
+**Who switches the picture on again?** In EXP3273 Windows committed the mode, programmed the picture and flipped, but sent
+no "source visible" call in the 2.1 s before the reset. In the three later mode sets of that boot the call came within
+0.1 ms of the programming. So at a wake it may never come, and a driver that waits for it stays black for ever.
+- The driver therefore shows the source by itself when a mode was committed since the last visibility call, a flip came
+  after that commit, and no visibility call came for 500 ms. A picture that Windows only programs does not count, nor
+  does the recorded "off" order.
+- **This is a deliberate departure.** Microsoft's text says that a hidden source is not scanned, and does not say whether
+  a driver may end that by itself. We choose it because a black panel that needs a restart is worse.
+- `Wom1ShowAfterFlipMs` (REG_DWORD, same key as below, read at start) is the delay: absent = 500, 0 = off, at most 5000.
+  If the run shows that Windows never sends the call at a wake, every wake costs these 500 ms, and a smaller value is the
+  next thing to try.
 **Do not switch the display off on 3119 again**; U2 starts with the new package.
 
 `tools/lid_sleep/display-cycle.ps1` in the interactive session turns the display off. **After 60 s somebody presses a key.**
@@ -199,27 +212,38 @@ reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /
 | Step | m1n1 | GPU package | Value | Question | PASS |
 |---|---|---|---|---|---|
 | U2a | standing | standing | - | does the standing driver survive display off / on at all? | **done, FAILED** (EXP3273) |
-| U2b | standing | new | absent | black while off, a clean picture on wake? | GPU line's own package gate, `--step off`, then the checks below |
+| U2b-1 | standing | new | absent, `Wom1BlackOnHide` 0 | is there a picture on wake, and who switched it on? | GPU line's own package gate, `--step off --black off`, then the checks below |
+| U2b-2 | standing | new | absent, `Wom1BlackOnHide` deleted | black while off, a clean picture on wake? | `--step off`, then the checks below |
 | U2c | standing | new | 1 | does Windows send the monitor off and on, and in which order? | `--step observe` |
 | U2d | **dp-on** | new | 1 | dark for 60 s and back | `--step cycle`; host log has "CAP_DISPLAY_POWER advertised" and **no** "display-power fail-safe" line |
 | U2e | dp-on | new | 2 | does the panel come back without Windows? | `--step lease`; host log: "display-power fail-safe lit the panel ... after" 20000 to 21000 ms |
 
+- **Order of U2b**, one key press each:
+  1. Before the first restart with the new package: `reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /v Wom1BlackOnHide /t REG_DWORD /d 0 /f`.
+     Leave `Wom1ShowAfterFlipMs` absent (fallback on). Check after the restart that the receipt has Enabled 0 and
+     ShowDelayMs 500.
+  2. U2b-1. The old picture stays on the panel while off; that is expected here. The gate prints who showed the source:
+     "shown by Windows' visibility call" or "shown by the driver, N ms after the flip". Write that line into the report.
+  3. If it passed: `reg delete "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters" /v Wom1BlackOnHide /f`, then
+     **restart Windows once**. The value is read only when the scan-out starts; without the restart U2b-2 repeats U2b-1.
+     Check Enabled 1 and Ready 1.
+  4. U2b-2.
 - **U2b checks**, for the hidden-source fix:
-  1. Eye: the panel is black while off, and the first picture after the key press is clean.
+  1. Eye: in U2b-2 the panel is black while off, and in both the first picture after the key press is clean.
   2. The gate judges every step on this: `Wom1GpuReset` unchanged, the same dwm.exe process, display off and on seen by the
      callback. No event 4101 proves nothing: EXP3273 had a reset without one. Event 117 is logged but not judged, because
      Windows announces reports of earlier days again at a wake.
-  3. `Wom1HiddenSourceReceipt` in the device's key, 13 DWORDs: Version 1, Bytes 52, Enabled 1, Ready 1, BlackSwaps,
-     BlackLatches, BlackFailures 0, BlackTimeouts 0, HiddenFlips above 0, HiddenBusy, HeldShown, HeldFailures 0, HeldDropped.
-     BlackLatches equals BlackSwaps and is above 0. The gate checks this too. HiddenFlips 0 means that the failing order did
-     not occur, so the run proves nothing.
+  3. `Wom1HiddenSourceReceipt` in the device's key, 18 DWORDs: Version 2, Bytes 72, Enabled, Ready, BlackSwaps,
+     BlackLatches, BlackFailures 0, BlackTimeouts 0, HiddenFlips, HiddenBusy, HeldShown, HeldFailures 0, HeldDropped,
+     ShowDelayMs, ShowCalls (Windows' call came), ForcedShows (the driver showed it), LateShowCalls (the call came after
+     that), LastShowWaitMs. The counters run since the driver's start, so `display-cycle.ps1` logs them before and after,
+     and the gate judges the difference: HiddenFlips and one of the two kinds of show must have grown.
+     HiddenFlips 0 means that the failing order did not occur, so the run proves nothing.
      Proof by number, in `Wom1MpoTiming`: the wake's flip (kinds 1 and 4) is followed within a frame by kind 9 with the same
      PresentId. On 3119 there was only kind 7, 2.1 s later, after the reset.
-  4. The panel does not stay black after the wake. If it does and SSH works, Windows never made the source visible: save
-     the receipts, then restart. This order was not seen yet, because EXP3273 ended in the reset.
-- `Wom1BlackOnHide` 0 (same key as below, read at start) turns the black square off. The flips are still reported.
-- First use of a 64x64 square as the only layer. If m1n1 or the display refuses it, BlackFailures counts up to 3 and the old
-  picture stays, as today.
+  4. The panel does not stay black after the wake. If it does for 5 s and SSH works, save the receipts, then restart.
+- First use of a 64x64 square as the only layer (U2b-2). If m1n1 or the display refuses it, BlackFailures counts up to 3
+  and the old picture stays, but without the top plane.
 - Order matters: U2c decides whether U2d can work. If Windows never sends the monitor off (`ChildCalls 0`), stop; the
   driver then has to listen to the source visibility instead. This "off" half needs no key: the receipt can be read over
   SSH while the display is off, and an ordered restart ends the step.
