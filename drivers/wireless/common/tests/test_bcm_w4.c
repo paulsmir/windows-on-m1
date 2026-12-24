@@ -284,6 +284,25 @@ int main(void)
         assert(bcm_flow_create_tid(9, 1) == 9 && bcm_flow_create_tid(9, 0) == 9); /* out of range: as given */
     }
 
+    /* 0.1.75.0: doorbell per batch (brcmfmac: 32, then 96), urgent frames at once; a sender blocked on the pool or
+     * the ring goes on when a useful batch fits, and always when everything has come back */
+    {
+        uint32_t n, bells = 0, un = 0;
+        assert(bcm_tx_bell_key(0xffffffffu) == 32 && bcm_tx_bell_key(0) == 32 && bcm_tx_bell_key(97) == 32);
+        assert(bcm_tx_bell_key(1) == 1 && bcm_tx_bell_key(96) == 96);
+        assert(bcm_tx_bell_due(1, 1, 0) && !bcm_tx_bell_due(32, 31, 0) && bcm_tx_bell_due(32, 32, 0));
+        assert(bcm_tx_bell_due(32, 1, 1));
+        for (n = 0; n < 255; n++)
+            if (bcm_tx_bell_due(32, ++un, 0)) {
+                bells++;
+                un = 0;
+            }
+        assert(bells == 7 && un == 31);                       /* the end of the pass rings for the rest */
+        assert(!bcm_tx_room(0, 512, 511, 512) && !bcm_tx_room(31, 512, 511, 512) && bcm_tx_room(32, 512, 511, 512));
+        assert(!bcm_tx_room(512, 512, 31, 512) && bcm_tx_room(512, 512, 32, 512));
+        assert(bcm_tx_room(16, 16, 15, 16));                  /* small pool and ring: all back is enough */
+    }
+
     printf("test_bcm_w4: all tests passed\n");
     return 0;
 }

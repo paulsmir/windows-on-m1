@@ -53,6 +53,17 @@ int bcm_flow_is_open(const bcm_flow_table *t, uint16_t flowid);
 /* completion flow_ring_id -> flowid, BCM_FLOW_INVALID when outside the table */
 uint16_t bcm_flow_from_ring_id(const bcm_flow_table *t, uint16_t ring_id);
 
+/* 0.1.75.0: TX depth and doorbells.  brcmfmac rings once per batch (msgbuf.c: after 32, then every 96) */
+#define BCM_TX_BELL_DEFAULT 32u
+#define BCM_TX_BELL_MAX     96u
+#define BCM_TX_WAKE         32u
+/* Parameters TxBellBatch: 1 (a doorbell per packet, as before) .. 96; anything else = the default */
+uint32_t bcm_tx_bell_key(uint32_t raw);
+/* ring now? unrung = packets in the ring the firmware was not told about, this one included */
+int bcm_tx_bell_due(uint32_t batch, uint32_t unrung, int urgent);
+/* may a sender that ran out of slots or ring entries go on: a useful batch fits */
+int bcm_tx_room(uint32_t free_slots, uint32_t pool, uint32_t space, uint32_t ring_max);
+
 /* 0.1.30.0 M1: class of a ring's first DA against the joined BSSID (receipts carry the
  * class, never the address) */
 enum { BCM_DA_NONE = 0u, BCM_DA_AP = 1u, BCM_DA_GROUP = 2u, BCM_DA_OTHER = 3u };

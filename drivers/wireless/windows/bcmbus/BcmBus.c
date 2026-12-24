@@ -1568,6 +1568,13 @@ static ULONG BcmRxFillLocked(_In_ PBCM_BUS Ctx)
         bcm_mb_ring_commit_item(rp, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
         done++;
     }
+    /* 0.1.75.0 receipts: did Windows ever hold so many buffers that the firmware had to go short */
+    if (Ctx->RxFreeTop < Ctx->RxFreeMin)
+        Ctx->RxFreeMin = Ctx->RxFreeTop;
+    if (Ctx->RxPost.posted + done < Ctx->RxPostedMin)
+        Ctx->RxPostedMin = Ctx->RxPost.posted + done;
+    if (done < want && !Ctx->RxFreeTop)
+        Ctx->RxStarved++;
     if (done) {
         bcm_rxpost_posted(&Ctx->RxPost, done);
         KeMemoryBarrier();
@@ -1603,6 +1610,8 @@ NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     for (i = 0; i < BCM_RX_POOL; i++)
         Ctx->RxFree[i] = (USHORT)(BCM_RX_POOL - 1u - i);
     Ctx->RxFreeTop = BCM_RX_POOL;
+    Ctx->RxFreeMin = Ctx->RxPostedMin = BCM_RX_POOL;
+    Ctx->RxStarved = 0;
     bcm_rxpost_init(&Ctx->RxPost, Ctx->MaxRxBufPost, BCM_RXBUFPOST_THRESHOLD);
     InterlockedExchange(&Ctx->DataUp, 1);
     posted = BcmRxFillLocked(Ctx);
@@ -1612,6 +1621,8 @@ NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     for (i = 0; i < BCM_TX_POOL; i++)
         Ctx->TxFree[i] = (USHORT)(BCM_TX_POOL - 1u - i);
     Ctx->TxFreeTop = BCM_TX_POOL;
+    Ctx->TxInFlightMax = 0;
+    RtlZeroMemory(Ctx->TxUnrung, sizeof(Ctx->TxUnrung));
     bcm_flow_init(&Ctx->Flows, BCM_FLOW_SLOTS < Ctx->Mb.max_flow ? BCM_FLOW_SLOTS : Ctx->Mb.max_flow);
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     BcmWriteReceipt(Device, L"DataRxPostedInitial", posted);
@@ -1899,6 +1910,8 @@ NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In
             /* 0.1.40.0: init reset the phase to 1 (macOS: a recreated flow is a new ring object,
              * SubmissionRing::initWithOwnerAndOptions sets phase 1) */
             fr->hdr_mode = Ctx->HdrMode;
+            if (flow < BCM_FLOW_SLOTS)
+                Ctx->TxUnrung[flow] = 0;
             if (flow < 4u)
                 Ctx->FlowGen[flow]++;            /* 0.1.54.0: a new ring object in this slot */
             RtlZeroMemory(Ctx->DataVa + fr->buf_off, BCM_DATA_FLOW_LEN);
@@ -1921,6 +1934,50 @@ NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In
     return st;
 }
 
+/* 0.1.75.0, FlowLock held: publish the write index and ring, once for all unrung packets of the flow */
+static VOID BcmTxBellLocked(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId)
+{
+    bcm_mb_ring *fr;
+    if (FlowId >= BCM_FLOW_SLOTS || !Ctx->TxUnrung[FlowId])
+        return;
+    fr = &Ctx->FlowRing[FlowId];
+    Ctx->TxUnrung[FlowId] = 0;
+    KeMemoryBarrier();
+    BcmIdxWr16(Ctx, fr->w_idx_addr, (USHORT)fr->w);
+    BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
+    InterlockedIncrement(&Ctx->TxBells);              /* 0.1.28.0 */
+}
+
+VOID BcmTxFlush(_In_ PBCM_BUS Ctx)
+{
+    KIRQL irql;
+    USHORT f;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    if (BcmBusHwOk(Ctx)) {
+        for (f = 0; f < BCM_FLOW_SLOTS; f++)
+            if (Ctx->TxUnrung[f] && bcm_flow_is_open(&Ctx->Flows, f))
+                BcmTxBellLocked(Ctx, f);
+    }
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+}
+
+BOOLEAN BcmTxRoom(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId)
+{
+    KIRQL irql;
+    ULONG space = BCM_FLOWRING_CAP_ITEM, max = BCM_FLOWRING_CAP_ITEM;
+    BOOLEAN room;
+    KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    if (FlowId < BCM_FLOW_SLOTS && BcmBusHwOk(Ctx) && bcm_flow_is_open(&Ctx->Flows, FlowId)) {
+        bcm_mb_ring *fr = &Ctx->FlowRing[FlowId];
+        fr->r = BcmIdxRd16(Ctx, fr->r_idx_addr);
+        max = fr->max_item;
+        space = fr->r < max ? bcm_mb_ring_space(fr) : 0;
+    }
+    room = bcm_tx_room(Ctx->TxFreeTop, BCM_TX_POOL, space, max) ? TRUE : FALSE;
+    KeReleaseSpinLock(&Ctx->FlowLock, irql);
+    return room;
+}
+
 NTSTATUS BcmFlowDelete(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _Out_ LONG *FwStatus)
 {
     KIRQL irql;
@@ -1928,6 +1985,8 @@ NTSTATUS BcmFlowDelete(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _Out_ LONG *FwStat
     NTSTATUS st;
     *FwStatus = 0;
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
+    if (BcmBusHwOk(Ctx) && bcm_flow_is_open(&Ctx->Flows, FlowId))
+        BcmTxBellLocked(Ctx, FlowId);             /* 0.1.75.0: every posted packet gets its TX_STATUS */
     rc = bcm_flow_delete_begin(&Ctx->Flows, FlowId);
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     if (rc != 0)
@@ -1948,6 +2007,8 @@ PUCHAR BcmTxSlotAlloc(_In_ PBCM_BUS Ctx, _Out_ ULONG *Slot)
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
     if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && Ctx->TxFreeTop)
         slot = Ctx->TxFree[--Ctx->TxFreeTop];
+    if (BCM_TX_POOL - Ctx->TxFreeTop > Ctx->TxInFlightMax)
+        Ctx->TxInFlightMax = BCM_TX_POOL - Ctx->TxFreeTop;
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     *Slot = slot;
     if (slot >= BCM_TX_POOL) {
@@ -2013,10 +2074,9 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     bcm_mb_encode_tx_post(Ctx->DataVa + fr->buf_off + fr->w * fr->item_size, fr->item_size,
                           Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, la, DataLen);
     bcm_mb_ring_commit_item(fr, Ctx->DataVa);   /* 0.1.40.0: header flags per ring */
-    KeMemoryBarrier();
-    BcmIdxWr16(Ctx, fr->w_idx_addr, (USHORT)fr->w);
-    BcmPcie2Wr(Ctx, Ctx->H2dMb0, 1);
-    InterlockedIncrement(&Ctx->TxBells);              /* 0.1.28.0 */
+    /* 0.1.75.0: one doorbell per batch (EAPOL at once); BcmTxFlush rings for the rest of a pass */
+    if (bcm_tx_bell_due(Ctx->TxBellBatch, ++Ctx->TxUnrung[FlowId], eapol))
+        BcmTxBellLocked(Ctx, FlowId);
     {
         ULONG pr = BcmIdxRd16(Ctx, fr->r_idx_addr), pw = fr->w;
         KeReleaseSpinLock(&Ctx->FlowLock, irql);
@@ -2916,6 +2976,11 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"DataOtherTypes", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypes, 0, 0));
     BcmWriteReceipt(Device, L"DataOtherTypeLast", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypeLast, 0, 0));
     BcmWriteReceipt(Device, L"LiveTxBells", (ULONG)InterlockedCompareExchange(&Ctx->TxBells, 0, 0));
+    /* 0.1.75.0: depth really used, and the RX pool's low water */
+    BcmWriteReceipt(Device, L"TxInFlightMax", Ctx->TxInFlightMax);
+    BcmWriteReceipt(Device, L"RxFreeMin", Ctx->RxFreeMin);
+    BcmWriteReceipt(Device, L"RxPostedMin", Ctx->RxPostedMin);
+    BcmWriteReceipt(Device, L"RxStarved", Ctx->RxStarved);
     BcmWriteReceipt(Device, L"ScanListLast", Ctx->ScanListLast);
     BcmWriteReceipt(Device, L"ScanCsN", Ctx->ScanCsN);
     BcmWriteReceipt(Device, L"StallEpisodes", Ctx->Stall.episodes);
@@ -4278,6 +4343,8 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         Ctx->ScanEndDoorbell = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);
         Ctx->FlowMaxItems = bcm_flow_max_items_key(BcmParamDword(WdfDeviceGetDriver(Device), L"FlowCreateMaxItems", 0xffffffffu));
         BcmWriteReceipt(Device, L"FlowCreateMaxItems", Ctx->FlowMaxItems);   /* 0.1.54.0 */
+        Ctx->TxBellBatch = bcm_tx_bell_key(BcmParamDword(WdfDeviceGetDriver(Device), L"TxBellBatch", BCM_TX_BELL_MAX));
+        BcmWriteReceipt(Device, L"TxBellBatch", Ctx->TxBellBatch);           /* 0.1.75.0 */
         Ctx->ScanHomeAwayOrig = 0xffffffffu;   /* 0.1.43.0: unknown until the radio-up GET */
         Ctx->ScanHomeAwayDirty = 0;
         BcmWriteReceipt(Device, L"ScanEndDoorbell", Ctx->ScanEndDoorbell);

@@ -128,3 +128,20 @@ uint8_t bcm_flow_create_tid(uint8_t fifo, int tid_mode)
         return fifo;
     return tid[fifo];
 }
+
+uint32_t bcm_tx_bell_key(uint32_t raw)
+{
+    return raw >= 1u && raw <= BCM_TX_BELL_MAX ? raw : BCM_TX_BELL_DEFAULT;
+}
+
+int bcm_tx_bell_due(uint32_t batch, uint32_t unrung, int urgent)
+{
+    return urgent || unrung >= batch;
+}
+
+int bcm_tx_room(uint32_t free_slots, uint32_t pool, uint32_t space, uint32_t ring_max)
+{
+    uint32_t slots = pool < BCM_TX_WAKE ? pool : BCM_TX_WAKE;
+    uint32_t items = ring_max <= BCM_TX_WAKE ? ring_max - 1u : BCM_TX_WAKE;   /* a ring holds max - 1 */
+    return free_slots >= slots && space >= items;
+}
