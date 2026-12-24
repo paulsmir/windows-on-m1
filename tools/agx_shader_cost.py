@@ -157,6 +157,14 @@ def projected_compiler(build_tree, mesa, out, flags):
         if r.returncode:
             raise RuntimeError(f'projected {path}: ' + r.stderr[-3000:])
         objects.append(str(obj))
+    # a self-test in the compiler's own terms (tests/test_store_direct.py), against the projected header
+    selftest = TESTS / 'agx_store_direct_selftest.c'
+    obj = projected / 'agx_store_direct_selftest.o'
+    r = subprocess.run(['clang', '-I', str(projected), *flags, '-I', str(build_tree / 'src/asahi/compiler'),
+                        '-I', str(mesa / 'src/asahi/compiler'), '-c', str(selftest), '-o', str(obj)], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(f'{selftest.name}: ' + r.stderr[-3000:])
+    objects.append(str(obj))
     # TO1: the NIR passes with a total order, ahead of libnir's (build-asahi-runtime-closure.py prepare_nir_order)
     for source in module.project_nir_files(mesa, out / 'nir-order'):
         obj = source.with_suffix('.o')

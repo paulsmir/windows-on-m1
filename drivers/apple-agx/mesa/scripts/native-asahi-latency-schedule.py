@@ -1550,6 +1550,7 @@ RETURN = '''   if (windows_latency_blocks)
       agx_win32_fn_loop_instrs = in_loops;
       agx_win32_fn_loop_waits = loop_waits;
    }
+   agx_win32_sd_record((const uint8_t *)binary->data + offset, binary->size - offset, store_direct);
    agx_win32_diag_cut_record(ctx, binary);
    ralloc_free(ctx);
    return offset;
@@ -3897,6 +3898,7 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key, struct agx_s
 {
    agx_win32_compile_unroll(nir, key, out);
    agx_win32_narrow_kept(out);
+   agx_win32_sd_keep(out);
 }
 
 static void
@@ -5363,6 +5365,255 @@ agx_win32_nest_if(nir_shader *nir)
 """
 
 
+# STORE-DIRECT: the allocator builds the vector of a device store in fresh
+# registers with one mov per component, also when the values already stand side
+# by side: r4..r7 are copied to r16..r19 and r16..r19 are stored (8 of the 9
+# four-word stores of GravityMark's 97efffb3). The store names r4..r7 instead
+# and the copies go. After register allocation and before the waits, the jumps
+# and the last-use marks are made, so all three are derived from the new code.
+# Compute only. APPLE_AGX_STORE_DIRECT=1 (exactly, read once) turns it on;
+# default off.
+STORE_DIRECT = r"""
+/* STORE-DIRECT (native-asahi-latency-schedule.py) */
+static bool
+agx_win32_store_direct_enabled(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      const char *env = getenv("APPLE_AGX_STORE_DIRECT");
+      on = env && env[0] == '1' && !env[1];
+   }
+   return on;
+}
+
+/* One kernel is compiled several times and one result is kept: the moves
+ * removed, by the code they were removed from. Receipt
+ * measure-d3d12-store-direct */
+static thread_local struct {
+   uint32_t fnv, bytes, moves;
+} agx_win32_sd_compiles[128];
+static thread_local unsigned agx_win32_sd_count;
+static thread_local uint32_t agx_win32_sd_kept;
+
+uint32_t agx_win32_store_direct_end(void);
+uint32_t
+agx_win32_store_direct_end(void)
+{
+   const uint32_t moves = agx_win32_sd_kept;
+   agx_win32_sd_kept = 0;
+   return moves;
+}
+
+static uint32_t
+agx_win32_sd_fnv(const uint8_t *data, size_t bytes)
+{
+   uint32_t fnv = 2166136261u;
+   for (size_t i = 0; i < bytes; ++i)
+      fnv = (fnv ^ data[i]) * 16777619u;
+   return fnv;
+}
+
+static void
+agx_win32_sd_record(const uint8_t *code, size_t bytes, unsigned moves)
+{
+   if (!moves)
+      return;
+   const unsigned i = agx_win32_sd_count++ % ARRAY_SIZE(agx_win32_sd_compiles);
+   agx_win32_sd_compiles[i].fnv = agx_win32_sd_fnv(code, bytes);
+   agx_win32_sd_compiles[i].bytes = (uint32_t)bytes;
+   agx_win32_sd_compiles[i].moves = moves;
+}
+
+/* out is the result that is kept */
+static void
+agx_win32_sd_keep(const struct agx_shader_part *out)
+{
+   const unsigned n = MIN2(agx_win32_sd_count, ARRAY_SIZE(agx_win32_sd_compiles));
+   agx_win32_sd_kept = 0;
+   agx_win32_sd_count = 0;
+   if (!n || !out->binary)
+      return;
+   const uint32_t fnv =
+      agx_win32_sd_fnv((const uint8_t *)out->binary + out->info.main_offset, out->info.main_size);
+   for (unsigned i = 0; i < n; ++i) {
+      if (agx_win32_sd_compiles[i].fnv == fnv && agx_win32_sd_compiles[i].bytes == out->info.main_size)
+         agx_win32_sd_kept = agx_win32_sd_compiles[i].moves;
+   }
+}
+
+static bool
+agx_win32_sd_gpr(agx_index i)
+{
+   return i.type == AGX_INDEX_REGISTER && !i.memory;
+}
+
+static bool
+agx_win32_sd_overlap(agx_index i, unsigned first, unsigned n)
+{
+   return agx_win32_sd_gpr(i) && i.value < first + n && first < i.value + agx_index_size_16(i);
+}
+
+/* live: before I, from after I. A swap reads both of its registers. */
+static void
+agx_win32_sd_step(BITSET_WORD *live, const agx_instr *I)
+{
+   agx_foreach_dest(I, d) {
+      if (agx_win32_sd_gpr(I->dest[d]))
+         BITSET_CLEAR_COUNT(live, I->dest[d].value, agx_index_size_16(I->dest[d]));
+   }
+   agx_foreach_src(I, s) {
+      if (agx_win32_sd_gpr(I->src[s]))
+         BITSET_SET_COUNT(live, I->src[s].value, agx_index_size_16(I->src[s]));
+   }
+}
+
+/* Registers that may be read later, over every edge: the successors, and the
+ * block laid out next, into which the lanes that are off run (the else behind
+ * a then has no edge from it). */
+static void
+agx_win32_sd_liveness(agx_context *ctx)
+{
+   bool changed;
+   agx_foreach_block(ctx, block) {
+      BITSET_ZERO(block->reg_live_in);
+      BITSET_ZERO(block->reg_live_out);
+   }
+   do {
+      changed = false;
+      agx_block *next = NULL;
+      agx_foreach_block_rev(ctx, block) {
+         BITSET_DECLARE(live, AGX_NUM_REGS) = {0};
+         agx_foreach_successor(block, succ)
+            BITSET_OR(live, live, succ->reg_live_in);
+         if (next)
+            BITSET_OR(live, live, next->reg_live_in);
+         next = block;
+         memcpy(block->reg_live_out, live, sizeof(live));
+         agx_foreach_instr_in_block_rev(block, I)
+            agx_win32_sd_step(live, I);
+         if (memcmp(block->reg_live_in, live, sizeof(live))) {
+            memcpy(block->reg_live_in, live, sizeof(live));
+            changed = true;
+         }
+      }
+   } while (changed);
+}
+
+/* The moves removed for one store, 0 when it stays as it is */
+static unsigned
+agx_win32_sd_one(agx_block *block, agx_instr *store)
+{
+   const agx_index value = store->src[0];
+   const unsigned n = agx_index_size_16(value), first = value.value;
+   if (!agx_win32_sd_gpr(value) || value.size != AGX_SIZE_32 || agx_channels(value) < 2 || n > 8 || first < 2)
+      return 0;
+   for (unsigned s = 1; s < store->nr_srcs; ++s) {
+      if (agx_win32_sd_overlap(store->src[s], first, n))
+         return 0;
+   }
+
+   /* Upwards in the block: where every half register comes from. written: what
+    * changes between the instruction and the store. */
+   BITSET_DECLARE(written, AGX_NUM_REGS) = {0};
+   int from[8];
+   agx_instr *moves[8];
+   unsigned nr_moves = 0, left = n;
+   memset(from, -1, sizeof(from));
+   for (struct list_head *at = store->link.prev; left; at = at->prev) {
+      if (at == &block->instructions)
+         return 0;
+      agx_instr *I = list_entry(at, agx_instr, link);
+      /* the same lanes must run the moves and the store */
+      if (agx_opcodes_info[I->op].immediates & (AGX_IMMEDIATE_NEST | AGX_IMMEDIATE_TARGET))
+         return 0;
+      /* somebody else reads a copy */
+      agx_foreach_src(I, s) {
+         for (unsigned k = 0; k < n; ++k) {
+            if (from[k] < 0 && agx_win32_sd_overlap(I->src[s], first + k, 1))
+               return 0;
+         }
+      }
+      if (I->op == AGX_OPCODE_SWAP) {
+         agx_foreach_src(I, s) {
+            if (agx_win32_sd_overlap(I->src[s], first, n))
+               return 0;
+            if (agx_win32_sd_gpr(I->src[s]))
+               BITSET_SET_COUNT(written, I->src[s].value, agx_index_size_16(I->src[s]));
+         }
+         continue;
+      }
+      bool into = false;
+      agx_foreach_dest(I, d)
+         into |= agx_win32_sd_overlap(I->dest[d], first, n);
+      if (into) {
+         const agx_index to = I->dest[0], source = I->src[0];
+         const unsigned width = agx_index_size_16(to);
+         if (I->op != AGX_OPCODE_MOV || to.value < first || to.value + width > first + n ||
+             !agx_win32_sd_gpr(source) || source.abs || source.neg || source.value < 2 ||
+             agx_index_size_16(source) != width || BITSET_TEST_COUNT(written, source.value, width))
+            return 0;
+         for (unsigned k = 0; k < width; ++k) {
+            if (from[to.value - first + k] >= 0)
+               return 0;
+            from[to.value - first + k] = source.value + k;
+         }
+         moves[nr_moves++] = I;
+         left -= width;
+      }
+      agx_foreach_dest(I, d) {
+         if (agx_win32_sd_gpr(I->dest[d]))
+            BITSET_SET_COUNT(written, I->dest[d].value, agx_index_size_16(I->dest[d]));
+      }
+   }
+
+   /* side by side, and aligned the way the allocator aligns such a vector */
+   for (unsigned k = 0; k < n; ++k) {
+      if (from[k] != from[0] + (int)k)
+         return 0;
+   }
+   if (from[0] % (n <= 4 ? 4 : 8))
+      return 0;
+
+   /* nobody reads the copies behind the store */
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   memcpy(live, block->reg_live_out, sizeof(live));
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (I == store)
+         break;
+      agx_win32_sd_step(live, I);
+   }
+   if (BITSET_TEST_COUNT(live, first, n))
+      return 0;
+
+   store->src[0].value = from[0];
+   for (unsigned i = 0; i < nr_moves; ++i)
+      agx_remove_instruction(moves[i]);
+   return nr_moves;
+}
+
+/* Not static: tests/agx_store_direct_selftest.c calls it. */
+unsigned agx_win32_store_direct(agx_context *ctx);
+unsigned
+agx_win32_store_direct(agx_context *ctx)
+{
+   if (!agx_win32_store_direct_enabled() || ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble)
+      return 0;
+   unsigned moves = 0;
+   agx_win32_sd_liveness(ctx);
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         const unsigned removed = I->op == AGX_OPCODE_DEVICE_STORE ? agx_win32_sd_one(block, I) : 0;
+         /* the originals live longer now */
+         if (removed)
+            agx_win32_sd_liveness(ctx);
+         moves += removed;
+      }
+   }
+   return moves;
+}
+"""
+
+
 # PARTIAL-UNROLL: the atmosphere of GravityMark's planet shader is a loop of 24
 # equal steps, each with one texture read that does not depend on the step
 # before. Every pixel waits 24 times for one texel, and pays the loop control 24
@@ -6362,8 +6613,13 @@ agx_fminmax_to(''')
        agx_win32_signed_magnitude(whole, AGX_WIN32_MAGNITUDE_DEPTH))
       return agx_fmov_to(b, dst, agx_abs(agx_win32_emit_signed(b, whole)));
 ''')
-    text = once(text, 'static void\nagx_optimize_nir(', SHARED_NARROW + SHARED_INDEX + 'static void\nagx_optimize_nir(')
+    text = once(text, 'static void\nagx_optimize_nir(', SHARED_NARROW + SHARED_INDEX + STORE_DIRECT + 'static void\nagx_optimize_nir(')
     text = once(text, REMAT_PASS_ANCHOR, REMAT_PASS)
+    text = once(text, '''   agx_lower_64bit_postra(ctx);
+''', '''   agx_lower_64bit_postra(ctx);
+   /* STORE-DIRECT (native-asahi-latency-schedule.py) */
+   const unsigned store_direct = agx_win32_store_direct(ctx);
+''')
     text = once(text, TRI_MERGE_ANCHOR, TRI_MERGE_MARK)
     text = once(text, 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)',
                 LAYER_HELPERS + LAYER_SCAN + 'static void\nagx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)')
