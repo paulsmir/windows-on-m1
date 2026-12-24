@@ -1,0 +1,52 @@
+# display-cycle.ps1 (PWR12 step U2): turn the display off for -OffSeconds, bring it back by itself, log every
+# console display state. Shows whether the GPU driver survives display off / on before a lid is involved.
+# ES_SYSTEM_REQUIRED is held, so on AC the machine does not go past "screen off". No setting is changed.
+# Run in the interactive session at Normal priority. Exit 0 = off and on seen, 2 = never went off, 3 = did not
+# come back in 60 s (the caller then follows the recovery ladder of PWR12).
+param([int]$OffSeconds = 60, [string]$Out = "$env:PUBLIC\display-cycle.txt")
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices;
+public static class DispCycle {
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+  [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);
+  delegate uint Cb(IntPtr ctx, uint type, IntPtr setting);
+  [StructLayout(LayoutKind.Sequential)] struct Sub { public Cb Callback; public IntPtr Context; }
+  [DllImport("powrprof.dll")] static extern uint PowerSettingRegisterNotification(ref Guid g, uint flags, ref Sub s, out IntPtr h);
+  static Cb keep; static Sub sub; static IntPtr handle;
+  public static volatile int State = -1;
+  public static List<string> Log = new List<string>();
+  static uint OnSetting(IntPtr ctx, uint type, IntPtr p) {
+    State = Marshal.ReadInt32(p, 20); /* POWERBROADCAST_SETTING: GUID, DataLength, Data */
+    lock (Log) Log.Add(DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ") + " display=" + State);
+    return 0;
+  }
+  public static uint Watch() {
+    Guid g = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47"); /* GUID_CONSOLE_DISPLAY_STATE */
+    keep = OnSetting; sub.Callback = keep; sub.Context = IntPtr.Zero;
+    return PowerSettingRegisterNotification(ref g, 2, ref sub, out handle); /* DEVICE_NOTIFY_CALLBACK */
+  }
+  public static void Off() { PostMessage((IntPtr)0xffff, 0x112, (IntPtr)0xF170, (IntPtr)2); }
+  public static void Nudge() { mouse_event(1, 1, 0, 0, UIntPtr.Zero); mouse_event(1, -1, 0, 0, UIntPtr.Zero); }
+}
+'@
+function Note([string]$t) { Add-Content -Path $Out -Value ("{0} {1}" -f [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'), $t) -Encoding ascii }
+$rc = 0; $start = Get-Date
+Note "START off_s=$OffSeconds watch=$([DispCycle]::Watch())"
+[void][DispCycle]::SetThreadExecutionState([uint32]2147483649) # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+Start-Sleep -Seconds 2
+[DispCycle]::Off()
+$until = (Get-Date).AddSeconds($OffSeconds); $wentOff = $false
+while ((Get-Date) -lt $until) { Start-Sleep -Milliseconds 500; if ([DispCycle]::State -eq 0) { $wentOff = $true } }
+if (-not $wentOff) { $rc = 2 }
+$t0 = Get-Date
+while ([DispCycle]::State -ne 1 -and ((Get-Date) - $t0).TotalSeconds -lt 60) { [DispCycle]::Nudge(); Start-Sleep -Seconds 1 }
+if ([DispCycle]::State -ne 1) { $rc = 3 }
+$back = [int]((Get-Date) - $t0).TotalMilliseconds
+[void][DispCycle]::SetThreadExecutionState([uint32]2147483648)
+[DispCycle]::Log | ForEach-Object { Add-Content -Path $Out -Value $_ -Encoding ascii }
+Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Power'; StartTime = $start } -ErrorAction SilentlyContinue |
+    Sort-Object TimeCreated | ForEach-Object { Note ("event {0} {1}" -f $_.Id, $_.TimeCreated.ToUniversalTime().ToString('HH:mm:ss')) }
+Note "END rc=$rc went_off=$wentOff back_ms=$back"
+exit $rc

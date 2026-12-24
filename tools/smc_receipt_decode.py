@@ -24,6 +24,7 @@ Usage:
         EXP2995): law conformance, per-run step bound, stability (CPU blocks). Block times in UTC;
         the typeperf timestamps are local = UTC + offset. Exit 1 when any block FAILs, else 2 when
         any block is INCONCLUSIVE (CPU block with < 80 % of engaged samples judgeable), else 0.
+  smc_receipt_decode.py AFTER --lid-gate BEFORE --mode observe|lid --changes N   (PWR12 lid counters)
   smc_receipt_decode.py --selftest
 """
 import datetime
@@ -415,6 +416,31 @@ def b0_gate(vals, boot_id=None, start_count=None, device_status=None):
         if not ok:
             fails.append(label)
     return fails, t, r
+
+
+LID_MODE = {"observe": 4, "lid": 1}
+
+
+def lid_gate(before, after, mode, changes):
+    """PWR12: two telemetry reads of the same driver start, `changes` lid moves between them, lid open
+    at the end. observe (ButtonsEnabled 4) must report nothing to Windows; lid (1) must hand every move
+    to Windows (LidReported counts the words pdc.sys took)."""
+    d = {k: after[k] - before[k] for k in ("ButtonPolls", "ButtonReadErrors", "LidChanges", "LidReported")}
+    need = [("same boot", after["BootId"] == before["BootId"]),
+            ("same driver start", after["StartCount"] == before["StartCount"]),
+            ("ButtonsEnabled %d" % LID_MODE[mode], after["ButtonsEnabled"] == LID_MODE[mode]),
+            ("LidPresent 1 (the MSLD key answers)", after["LidPresent"] == 1),
+            ("LidClosed 0 with the lid open", after["LidClosed"] == 0),
+            ("polling runs (>= 300 ticks)", d["ButtonPolls"] >= 300),
+            ("lid read errors <= 1 per 100 ticks", 0 <= d["ButtonReadErrors"] * 100 <= d["ButtonPolls"]),
+            ("LidChanges +%d" % changes, d["LidChanges"] == changes),
+            ("SMC session clean", after["Errors"] == 0 and after["IdMismatch"] == 0 and after["RtkFault"] == 0)]
+    if mode == "observe":
+        need.append(("LidReported 0 (nothing told to Windows)", after["LidReported"] == 0))
+    else:
+        need += [("LidReported +%d (Windows took every move)" % changes, d["LidReported"] == changes),
+                 ("first state taken by Windows", before["LidReported"] >= 1)]
+    return [label for label, ok in need if not ok], d
 
 
 def show(vals):
@@ -921,6 +947,20 @@ def main(argv):
         if name not in argv or argv.index(name) + 1 >= len(argv):
             return None
         return conv(argv[argv.index(name) + 1])
+    if "--lid-gate" in argv:
+        mode, changes = arg("--mode", str), arg("--changes", int)
+        if mode not in LID_MODE or changes is None:
+            print("LID_GATE FAIL usage: --mode observe|lid and --changes N are required")
+            return 1
+        old = parse_reg(open(arg("--lid-gate", str), encoding="utf-8", errors="replace").read())
+        if "SmcTelemetry" not in vals or "SmcTelemetry" not in old:
+            print("LID_GATE FAIL SmcTelemetry missing")
+            return 1
+        fails, d = lid_gate(decode_telemetry(old["SmcTelemetry"]), decode_telemetry(vals["SmcTelemetry"]),
+                            mode, changes)
+        print("LID_DELTA " + " ".join("%s=%d" % kv for kv in d.items()))
+        print("LID_GATE PASS" if not fails else "LID_GATE FAIL " + "; ".join(fails))
+        return 0 if not fails else 1
     if "--sensor-gate" in argv:
         fails = sensor_gate(vals, arg("--boot-id", int))
         print("SENSOR_GATE PASS" if not fails else "SENSOR_GATE FAIL " + "; ".join(fails))
