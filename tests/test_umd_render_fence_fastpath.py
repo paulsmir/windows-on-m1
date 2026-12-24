@@ -405,7 +405,7 @@ int main() {
         source = r'''
 #include <cassert>
 #include <cstring>
-using HRESULT = int;
+using HRESULT = int; using UINT = unsigned;
 struct ADMISSION_UMD_DEVICE { int PagingWaitCompleted, PagingDefer, BorrowedContext; };
 static const char *option;
 static unsigned GetEnvironmentVariableA(const char *name, char *out, unsigned bytes) {
@@ -418,7 +418,7 @@ static unsigned GetEnvironmentVariableA(const char *name, char *out, unsigned by
 }
 ''' + prefix + '(void)result; return 0; }\n' + r'''
 int main() {
-  const char *values[] = {nullptr, "", "0", "1", "11", "true", " 1", "1 "};
+  const char *values[] = {nullptr, "", "0", "1", "2", "3", "11", "22", "true", " 1", "1 "};
   for (const char *value : values) {
     option = value;
     for (int borrowed = 0; borrowed < 2; ++borrowed) {
@@ -427,7 +427,7 @@ int main() {
       const bool one = value && strcmp(value, "1") == 0;
       assert(d.PagingWaitCompleted == one);
       /* DEFER-MAP: never outside the D3D12 queue owner */
-      assert(d.PagingDefer == (one && borrowed));
+      assert(d.PagingDefer == (!borrowed ? 0 : one ? 1 : value && strcmp(value, "2") == 0 ? 2 : 0));
     }
   }
 }

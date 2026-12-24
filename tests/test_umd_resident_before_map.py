@@ -76,6 +76,8 @@ static HRESULT make(void*, D3DDDI_MAKERESIDENT *r){ order+="R"; r->PagingFenceVa
 static HRESULT map(void*, D3DDDI_MAPGPUVIRTUALADDRESS *m){ order+="M"; m->VirtualAddress=m->BaseAddress; m->PagingFenceValue=10; return E_PENDING; }
 static int wait_paging(void*, uint64_t f){ order+="W"; return f==9 || f==10; }
 static int wait_paging_at(ADMISSION_UMD_DEVICE *d, uint64_t f, UINT, uint64_t){ return wait_paging(d,f); }
+/* DEFER-MAP off; test_umd_defer_map_wait.py runs the real one */
+static bool defer_residency(ADMISSION_UMD_DEVICE*, uint64_t, uint64_t) { return false; }
 static void va_record(const void*, UINT, ULONGLONG, D3DKMT_HANDLE, ULONGLONG, ULONGLONG, HRESULT) {}
 static void AdmissionUmdDiagnostic(const char*, HRESULT, const UINT*, UINT) {}
 /* residency_request (M2-f11) is one pfnMakeResidentCb call whenever VidMm

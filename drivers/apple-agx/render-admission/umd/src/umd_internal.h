@@ -228,7 +228,10 @@ typedef struct _ADMISSION_UMD_DEVICE {
    * such fence, Done the highest paging fence a wait or poll saw reached
    * (both monotonic). AdmissionUmdGpuvaSettlePaging closes the gap. Open:
    * maps deferred and not yet known complete. The rest is receipt-only. */
-  BOOL PagingDefer;
+  /* 0, 1: maps only, 2 (APPLE_AGX_DEFER_MAP_WAIT=2): the buffer's MakeResident
+   * fence too. Its map is queued behind it on the same paging queue; Pending
+   * then holds either fence, so a map that returns none hides nothing. */
+  UINT PagingDefer;
   APPLE_AGX_U64 PagingDeferToken; /* slot of the last map_va, for wait_paging */
   volatile LONG64 PagingDeferPending;
   volatile LONG64 PagingDeferDone;
@@ -236,6 +239,8 @@ typedef struct _ADMISSION_UMD_DEVICE {
   volatile LONG PagingDeferTotal;
   volatile LONG PagingDeferWaits;
   volatile LONG64 PagingDeferWaitMicros;
+  volatile LONG ResidencyDeferOpen; /* level 2: MakeResident fences, as above */
+  volatile LONG ResidencyDeferTotal;
   UINT SubmissionWindow; /* Q19: same bound as Backend.Gpuva, set before replay */
   D3DKMT_HANDLE RenderSyncObject;
   volatile UINT64 *RenderFenceAddress;
@@ -412,7 +417,8 @@ enum {
   ADMISSION_UMD_SETTLE_CPU_MAP,
   ADMISSION_UMD_SETTLE_TRIM,
   ADMISSION_UMD_SETTLE_FREE_VA,
-  ADMISSION_UMD_SETTLE_DESTROY
+  ADMISSION_UMD_SETTLE_DESTROY,
+  ADMISSION_UMD_SETTLE_RESTORE /* level 2 only: Resident found already set */
 };
 #if defined(__cplusplus)
 extern "C" {

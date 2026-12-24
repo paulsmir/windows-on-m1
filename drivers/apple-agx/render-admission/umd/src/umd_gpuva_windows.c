@@ -297,6 +297,8 @@ static int wait_paging(void *context, uint64_t fence);
  * to the slot it serves (site in the phase-2 count, slot shape in bytes). */
 static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
                           UINT site, uint64_t token);
+static bool defer_residency(ADMISSION_UMD_DEVICE *device, uint64_t token,
+                            uint64_t fence);
 
 /* M2-f11 (EXP1271): drop the persistent residency reference (EXP978) of idle
  * GPU-local (including private CPU staging) or unmapped SystemDirect slots,
@@ -503,9 +505,14 @@ static bool qpc_at_least_10ms(LONGLONG ticks) {
  * MakeResident (EXP1001 leaf ring; EXP1003 touch did not repair them). Take
  * the slot's persistent residency reference first, so the Map paging
  * operation writes valid entries. Best effort: on failure the mapping
- * proceeds as before and make_resident takes the reference later. */
+ * proceeds as before and make_resident takes the reference later.
+ * The entries EXP1001 found invalid belonged to a device already in error
+ * after a refused submission (EXP1011 re-analysis, EXP1012), so they do not
+ * show that the CPU must wait here. may_defer (map_va, never an alias): with
+ * DEFER-MAP level 2 the map is queued behind this MakeResident instead. The
+ * range's entries may be invalid until both fences are reached. */
 static void resident_before_map(ADMISSION_UMD_DEVICE *device, uint64_t token,
-                                D3DKMT_HANDLE handle) {
+                                D3DKMT_HANDLE handle, bool may_defer) {
   AcquireSRWLockShared(&device->ScreenBufferLock);
   auto *slot=find_slot(device,token);
   bool needed=slot && !slot->Resident && slot->KernelAllocation==handle;
@@ -528,6 +535,7 @@ static void resident_before_map(ADMISSION_UMD_DEVICE *device, uint64_t token,
    * also requires waiting a nonzero fence returned with S_OK. */
   if((hr==E_PENDING && !request.PagingFenceValue) ||
      (request.PagingFenceValue &&
+      !(may_defer && defer_residency(device,token,request.PagingFenceValue)) &&
       !wait_paging_at(device,request.PagingFenceValue,2u,token))) {
     AcquireSRWLockExclusive(&device->ScreenBufferLock);
     device->DrawTerminal=TRUE;
@@ -546,7 +554,7 @@ static int map_va(void *context, uint64_t token, uint64_t va,
   if (!request.hAllocation) return 0;
   LARGE_INTEGER bind_start = {}, map_start = {}, map_end = {};
   (void)QueryPerformanceCounter(&bind_start);
-  resident_before_map(device, token, request.hAllocation);
+  resident_before_map(device, token, request.hAllocation, true);
   if (device->DrawTerminal) return 3; /* Accepted residency is uncertain. */
   request.hPagingQueue = device->PagingQueue;
   request.BaseAddress = va;
@@ -635,7 +643,7 @@ static int map_va_at(void *context, uint64_t token, uint64_t va,
       device->VaAliases, device->VaAliasCount, va, pages * ADMISSION_UMD_VA_ALIAS_PAGE));
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if (!room) return 0;
-  resident_before_map(device, token, request.hAllocation);
+  resident_before_map(device, token, request.hAllocation, false);
   if (device->DrawTerminal) return 3; /* Accepted residency is uncertain. */
   request.hPagingQueue = device->PagingQueue;
   request.BaseAddress = va;
@@ -723,6 +731,7 @@ static int evict(void *context, const uint64_t *tokens, unsigned count) {
 }
 
 /* Called after the winsys waited the MakeResident fence, before Submit.
+ * DEFER-MAP: Resident may still have a deferred fence; submit() settles it.
  * SubmissionHolds excludes trim until retirement; inspect under its lock. */
 int AdmissionUmdGpuvaValidateRefResident(void *context, uint64_t token) {
   ADMISSION_UMD_DEVICE *device=(ADMISSION_UMD_DEVICE *)context;
@@ -919,19 +928,22 @@ static void paging_mark(volatile LONG64 *mark, uint64_t fence) {
  * below it. Receipt measure-paging-defer: site (1-7 as wait_paging_at: a
  * later paging wait covered the maps; 16 + ADMISSION_UMD_SETTLE_*: a use
  * asked for them), maps closed, us waited (0 when the fence was already
- * reached), fence; then totals: maps deferred, CPU waits, us waited. */
+ * reached), fence; then totals: maps deferred, CPU waits, us waited; then
+ * the level (1 or 2), MakeResident fences closed and their total. */
 static void paging_defer_reached(ADMISSION_UMD_DEVICE *device, uint64_t fence,
                                  UINT site, bool waited, LONGLONG ticks) {
   paging_mark(&device->PagingDeferDone, fence);
   if (fence < (uint64_t)InterlockedCompareExchange64(&device->PagingDeferPending, 0, 0)) return;
   const LONG closed = InterlockedExchange(&device->PagingDeferOpen, 0);
-  if (!closed) return;
+  const LONG residency = InterlockedExchange(&device->ResidencyDeferOpen, 0);
+  if (!closed && !residency) return;
   const UINT us = waited ? qpc_us(ticks) : 0u;
   const LONG waits = waited ? InterlockedIncrement(&device->PagingDeferWaits)
                             : device->PagingDeferWaits;
   const LONG64 total = InterlockedAdd64(&device->PagingDeferWaitMicros, (LONG64)us);
-  UINT values[7] = {site, (UINT)closed, us, (UINT)fence,
-      (UINT)device->PagingDeferTotal, (UINT)waits, (UINT)total};
+  UINT values[10] = {site, (UINT)closed, us, (UINT)fence,
+      (UINT)device->PagingDeferTotal, (UINT)waits, (UINT)total,
+      device->PagingDefer, (UINT)residency, (UINT)device->ResidencyDeferTotal};
   AdmissionUmdDiagnostic("measure-paging-defer", S_OK, values, ARRAYSIZE(values));
 }
 
@@ -970,8 +982,8 @@ static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
   return ok;
 }
 
-/* DEFER-MAP: every map deferred so far is complete, or the device is
- * terminal and 0 is returned. Called before anything that uses a GPU VA, its
+/* DEFER-MAP: every map (level 2: and MakeResident) deferred so far is
+ * complete, or the device is terminal and 0 is returned. Called before anything that uses a GPU VA, its
  * page tables or the mapped allocation: submissions (also the CPU-only
  * touch), copy escapes, CPU maps of canonical storage, trims, VA frees and
  * buffer destruction. One mark for the whole device, not one per buffer: a
@@ -981,7 +993,8 @@ static int wait_paging_at(ADMISSION_UMD_DEVICE *device, uint64_t fence,
 extern "C"
 #endif
 int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
-  if (!device || !device->PagingDefer) return 1;
+  if (!device || !device->PagingDefer ||
+      (reason == ADMISSION_UMD_SETTLE_RESTORE && device->PagingDefer < 2u)) return 1;
   const uint64_t pending =
       (uint64_t)InterlockedCompareExchange64(&device->PagingDeferPending, 0, 0);
   if (pending <= (uint64_t)InterlockedCompareExchange64(&device->PagingDeferDone, 0, 0))
@@ -1010,10 +1023,10 @@ int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *device, UINT reason) {
   return 0;
 }
 
-/* DEFER-MAP: whether the fence of the map just made may stay pending. Only a
+/* DEFER-MAP: whether a paging fence of this buffer may stay pending. Only a
  * private buffer: a borrowed, direct or shareable one can be used by another
  * device or by a present, neither of which passes the settle points. */
-static bool defer_map(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fence) {
+static bool defer_allowed(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fence) {
   if (!device->PagingDefer || !token || !fence || fence >= (uint64_t)INT64_MAX ||
       device->DrawTerminal) return false;
   AcquireSRWLockShared(&device->ScreenBufferLock);
@@ -1021,9 +1034,25 @@ static bool defer_map(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fen
   const bool own = slot && slot->Resident && !slot->Borrowed && !slot->Direct &&
       !(slot->Flags & AppleAgxWin32BufferShareable);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  if (!own) return false;
+  return own;
+}
+
+static bool defer_map(ADMISSION_UMD_DEVICE *device, uint64_t token, uint64_t fence) {
+  if (!defer_allowed(device, token, fence)) return false;
   (void)InterlockedIncrement(&device->PagingDeferTotal);
   (void)InterlockedIncrement(&device->PagingDeferOpen);
+  paging_mark(&device->PagingDeferPending, fence);
+  return true;
+}
+
+/* Level 2: the slot is already marked Resident (it owns the reference), so
+ * the fence is recorded here, before the map is even tried: whatever the map
+ * returns, the next use, trim, free or destruction finds it pending. */
+static bool defer_residency(ADMISSION_UMD_DEVICE *device, uint64_t token,
+                            uint64_t fence) {
+  if (device->PagingDefer < 2u || !defer_allowed(device, token, fence)) return false;
+  (void)InterlockedIncrement(&device->ResidencyDeferTotal);
+  (void)InterlockedIncrement(&device->ResidencyDeferOpen);
   paging_mark(&device->PagingDeferPending, fence);
   return true;
 }
@@ -2125,7 +2154,8 @@ static int restore_residency(ADMISSION_UMD_DEVICE *device, uint64_t token) {
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   if(terminal) return 0;
   device->GpuvaFailure = S_OK;
-  if(!handle) return 1;
+  /* Resident is an accepted reference; at level 2 its fence may be pending. */
+  if(!handle) return AdmissionUmdGpuvaSettlePaging(device,ADMISSION_UMD_SETTLE_RESTORE);
   if(!device->KernelCallbacks->pfnMakeResidentCb) return 0;
   UINT priority=D3DDDI_ALLOCATIONPRIORITY_NORMAL;
   D3DDDI_MAKERESIDENT request={};
