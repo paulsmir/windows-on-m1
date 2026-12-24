@@ -1371,7 +1371,11 @@ static void AdmissionG3NativeInvalidate(void *opaque, ULONGLONG table, UINT inde
   ADMISSION_G3_PROCESS *p = (ADMISSION_G3_PROCESS *)opaque;
   ADMISSION_G3_TABLE_SHADOW *shadow;
   ULONG bucket;
-  if (!table) { AppleAgxG3NativeCacheInvalidateAll(&p->NativeReady); return; }
+  if (!table) {
+    AppleAgxG3NativeCacheTopology(&p->NativeReady, index,
+                                  index == APPLE_AGX_GPUVA_G3_TOPOLOGY_KEPT);
+    return;
+  }
   bucket = (ULONG)((table >> 14) ^ (table >> 22) ^ (table >> 30)) & 255u;
   for (shadow = p->TableShadowBrokerBuckets[bucket]; shadow; shadow = shadow->NextBroker)
     if (shadow->BrokerIpa == table) {
@@ -1923,6 +1927,7 @@ NTSTATUS AdmissionGpuvaG3NativeQueryEscape(ADMISSION_CONTEXT *adapter,
   UINT proofKind = 0u;
   BOOLEAN proving = FALSE, proofRuns = FALSE;
 #endif
+  UINT checking = 0u;
   /* EXP2206 receipt-only: every refusing exit names its predicate
    * (apple_agx_g3_native_query_refusal.h codes 1-48, source order). The
    * predicates, their order, statuses and outputs are the previous ones. */
@@ -2072,8 +2077,18 @@ NTSTATUS AdmissionGpuvaG3NativeQueryEscape(ADMISSION_CONTEXT *adapter,
     if (AppleAgxG3NativeCacheHit(&p->NativeReady,
         (ULONGLONG)(ULONG_PTR)allocation, q.GpuVa, q.AllocationBytes,
         q.Write | (q.Reserved << 1), q.Reserved2)) {
-      q.Ready = 1u;
-      goto Output;
+      /* Now and then a proof kept at a table link is walked all the same,
+       * and the walk is the answer. */
+      checking = AppleAgxG3NativeCacheCheckDue(&p->NativeReady,
+                                               q.Reserved2) ? 1u : 0u;
+      if (!checking) {
+        if (p->NativeReady.Stats) ++p->NativeReady.Stats->Hits;
+        q.Ready = 1u;
+        goto Output;
+      }
+    } else if (p->NativeReady.Stats) {
+      if (q.Reserved2) ++p->NativeReady.Stats->MissesStale;
+      else ++p->NativeReady.Stats->MissesNew;
     }
     q.Reserved2 = 0ULL;
   }
@@ -2125,6 +2140,7 @@ Proven:
         (ULONGLONG)(ULONG_PTR)allocation, q.GpuVa, q.AllocationBytes,
         q.Write | (q.Reserved << 1));
 Output:
+  if (checking) AppleAgxG3NativeCacheChecked(&p->NativeReady, q.Ready == 1u);
 #if defined(ADMISSION_G3_NATIVE_READY_RUNS)
   if (proving)
     AdmissionG3NativeReadyNote(state, proofKind, proofRuns, q.Ready == 1u,
@@ -3412,6 +3428,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   process->Graph.Registry = &state->Registry;
   process->Graph.InvalidateNative = AdmissionG3NativeInvalidate;
   process->Graph.InvalidateContext = process;
+  process->NativeReady.Stats = &state->NativeCacheStats;
   if (!AppleAgxGpuvaG3GraphCreate(&process->Graph, process->BootstrapIpa,
                                   Args->Flags.SystemProcess != 0u)) {
     if (process->Graph.Uncertain) {
@@ -4815,6 +4832,43 @@ static VOID AdmissionG3NativeReadyExport(ADMISSION_CONTEXT *adapter,
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, words, sizeof(words));
 }
 
+/* Reads Wom1NativeProofKeep for the table links from now on and writes
+ * Wom1NativeProofReceipt, QWORDs since the driver started, all processes: 0
+ * version, 1 bytes, 2 switch in effect; lookups of a proof: 3 hits, 4 misses
+ * without a token (nothing proven yet), 5 misses with one (proven before,
+ * dropped since); table events, each count then the proofs in force at them:
+ * 6,7 links into an empty slot that dropped, 8,9 links replaced, 10,11 links
+ * removed, 12,13 tables reused, 14,15 roots moved, 16,17 links refused, 18,19
+ * links into an empty slot that kept; 20 proofs dropped by a change of their
+ * own mapping; 21 kept proofs walked again, 22 of them refused (must stay 0).
+ * A token issued with the switch on stays good when it is turned off. */
+static VOID AdmissionG3NativeProofExport(ADMISSION_CONTEXT *adapter,
+    ADMISSION_G3_STATE *state, HANDLE key) {
+  UNICODE_STRING name;
+  ULONGLONG words[23];
+  UINT i;
+  const BOOLEAN on = AdmissionPagingSwitchOn(adapter, L"Wom1NativeProofKeep");
+  /* Aligned and read once per link: no lock, so a busy one cannot keep it. */
+  InterlockedExchange((volatile LONG *)&state->Registry.KeepProofsAtLink,
+                      on ? 1 : 0);
+  if (!ExTryToAcquireFastMutex(&state->Lock)) return;
+  words[0] = 1u; words[1] = sizeof(words);
+  words[2] = state->Registry.KeepProofsAtLink;
+  words[3] = state->NativeCacheStats.Hits;
+  words[4] = state->NativeCacheStats.MissesNew;
+  words[5] = state->NativeCacheStats.MissesStale;
+  for (i = 0u; i < 7u; ++i) {
+    words[6u + 2u * i] = state->NativeCacheStats.Topology[i];
+    words[7u + 2u * i] = state->NativeCacheStats.TopologyProofs[i];
+  }
+  words[20] = state->NativeCacheStats.MappingDrops;
+  words[21] = state->NativeCacheStats.Checks;
+  words[22] = state->NativeCacheStats.ChecksFailed;
+  ExReleaseFastMutex(&state->Lock);
+  RtlInitUnicodeString(&name, L"Wom1NativeProofReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, words, sizeof(words));
+}
+
 /* Wom1BrokerRunReceipt: QWORDs version, bytes, pages per run (0: runs not in
  * use), runs, pages mapped by runs, pages that fell back to the single calls,
  * broker calls that left a graph uncertain (0 in a healthy boot), broker calls
@@ -4829,6 +4883,7 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL) return;
   AdmissionG3NativeReadyExport(adapter, state, key);
+  AdmissionG3NativeProofExport(adapter, state, key);
   if (!ExTryToAcquireFastMutex(&state->Lock)) return;
   runs[0] = 2u; runs[1] = sizeof(runs);
   runs[2] = state->Client.RunPages;

@@ -659,7 +659,8 @@ bool AppleAgxGpuvaG3GraphRegisterTable(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (existing && existing->Level == level) return true;
   if (existing && graph->JobInFlight) return false;
   if (existing && !AppleAgxGpuvaG3GraphReleaseRetained(graph)) return false;
-  if (existing) native_invalidate(graph, 0ULL, 0u);
+  if (existing)
+    native_invalidate(graph, 0ULL, APPLE_AGX_GPUVA_G3_TOPOLOGY_REUSE);
   /* VidMm reuses a freed page-table page at another level (EXP846 0x10E/0xB).
    * Retire the old table only when no parent still links it: clear its own
    * entries, revoke it, then register the page at the new level. */
@@ -700,7 +701,7 @@ bool AppleAgxGpuvaG3GraphBindRoot(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (graph->RootIpa == ipa) return true;
   if (graph->JobInFlight) return false;
   if (!AppleAgxGpuvaG3GraphReleaseRetained(graph)) return false;
-  native_invalidate(graph, 0ULL, 0u);
+  native_invalidate(graph, 0ULL, APPLE_AGX_GPUVA_G3_TOPOLOGY_ROOT);
   request.Command = AGX_GPUVA_V5_RELOCATE_ROOT;
   request.TableIpa = ipa;
   if (!call(graph, &request)) return false;
@@ -710,11 +711,18 @@ bool AppleAgxGpuvaG3GraphBindRoot(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   return true;
 }
 
+/* A proof (Proofs[], or one the caller drops in InvalidateNative) was made by a
+ * walk that read a present link in every parent slot on its way; a walk that
+ * met an empty slot failed and left no proof. A slot can only become empty
+ * again by the removal of its link, which drops every proof. So no proof in
+ * force has read a slot that is empty now, and filling one changes none of
+ * them. Replacing or removing a link can, and drops them all. */
 bool AppleAgxGpuvaG3GraphUpdateParent(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     unsigned long long table_ipa, unsigned int index,
     unsigned long long child_ipa) {
   AGX_GPUVA_V5_REQUEST request = {0};
   APPLE_AGX_GPUVA_G3_NODE *parent, *edge, *new_edge = 0, *child = 0;
+  bool keep;
   if (!graph || !graph->Created || graph->Uncertain) return false;
   if (graph->MappingGeneration == ~0ULL) return false;
   parent = find_table(graph, table_ipa, 0u);
@@ -731,13 +739,21 @@ bool AppleAgxGpuvaG3GraphUpdateParent(APPLE_AGX_GPUVA_G3_GRAPH *graph,
   if (child_ipa && edge && edge->AuxIpa == child_ipa) return true;
   if (!child_ipa && !edge) return true;
   if (!AppleAgxGpuvaG3GraphReleaseRetained(graph)) return false;
-  native_invalidate(graph, 0ULL, 0u);
+  keep = child_ipa && !edge && !parent->Slots[index] &&
+      graph->Registry && graph->Registry->KeepProofsAtLink;
+  if (!keep)
+    native_invalidate(graph, 0ULL, !child_ipa ?
+        APPLE_AGX_GPUVA_G3_TOPOLOGY_UNLINK : edge ?
+        APPLE_AGX_GPUVA_G3_TOPOLOGY_REPLACE :
+        APPLE_AGX_GPUVA_G3_TOPOLOGY_LINK);
   if (child_ipa && !edge && !(new_edge = node(graph))) return false;
   request.Command = AGX_GPUVA_V5_UPDATE_PARENT;
   request.TableIpa = table_ipa;
   request.Index = index;
   request.AuxIpa = child_ipa;
   if (!call(graph, &request)) {
+    if (keep)
+      native_invalidate(graph, 0ULL, APPLE_AGX_GPUVA_G3_TOPOLOGY_REFUSED);
     if (new_edge) graph->Free(graph->MemoryContext, new_edge);
     return false;
   }
@@ -751,6 +767,9 @@ bool AppleAgxGpuvaG3GraphUpdateParent(APPLE_AGX_GPUVA_G3_GRAPH *graph,
     new_edge->ChildTable = child;
     push_node(&graph->Parents, new_edge);
     parent->Slots[index] = new_edge;
+    if (keep && graph->InvalidateNative)
+      graph->InvalidateNative(graph->InvalidateContext, 0ULL,
+                              APPLE_AGX_GPUVA_G3_TOPOLOGY_KEPT);
   } else {
     parent->Slots[index] = 0;
     remove_node(graph, &graph->Parents, edge);

@@ -138,6 +138,7 @@ typedef struct _ADMISSION_G3_STATE {
     ULONGLONG Proofs, Pages, Ticks, TicksMax, NotReady;
   } NativeReadyStats[2];
   ULONGLONG NativeReadyFallback, NativeReadyDisagree;
+  APPLE_AGX_G3_NATIVE_CACHE_STATS NativeCacheStats; /* receipt-only, under Lock */
   /* G2 HW2 receipt-only: private VA reservations made and refused, present
    * arenas made and refused. */
   LONG ReserveMade, ReserveRefused, PresentArenasMade, PresentArenasRefused;
