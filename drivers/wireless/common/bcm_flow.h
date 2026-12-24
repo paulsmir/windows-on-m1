@@ -53,16 +53,38 @@ int bcm_flow_is_open(const bcm_flow_table *t, uint16_t flowid);
 /* completion flow_ring_id -> flowid, BCM_FLOW_INVALID when outside the table */
 uint16_t bcm_flow_from_ring_id(const bcm_flow_table *t, uint16_t ring_id);
 
-/* 0.1.75.0: TX depth and doorbells.  brcmfmac rings once per batch (msgbuf.c: after 32, then every 96) */
-#define BCM_TX_BELL_DEFAULT 32u
+/* 0.1.76.0: TX depth and doorbells.  brcmfmac rings once per batch (msgbuf.c: after 32, then every 96) */
 #define BCM_TX_BELL_MAX     96u
 #define BCM_TX_WAKE         32u
-/* Parameters TxBellBatch: 1 (a doorbell per packet, as before) .. 96; anything else = the default */
+/* TxBellBatch: 1 (a doorbell per packet, the default) .. 96; anything else = 1 */
 uint32_t bcm_tx_bell_key(uint32_t raw);
 /* ring now? unrung = packets in the ring the firmware was not told about, this one included */
 int bcm_tx_bell_due(uint32_t batch, uint32_t unrung, int urgent);
 /* may a sender that ran out of slots or ring entries go on: a useful batch fits */
 int bcm_tx_room(uint32_t free_slots, uint32_t pool, uint32_t space, uint32_t ring_max);
+
+/* 0.1.76.0: how much may wait in the radio's queue.  Up to BCM_TXQ_FLOOR packets always: that is the depth the 256-entry
+ * Windows ring gave before.  Beyond it only as many bytes as the measured rate sends in BCM_TXQ_WAIT_US, and only
+ * while TX_STATUS keeps coming.  The rate is bytes ahead of a packet / the time it waited, from deep queues only */
+#define BCM_TXQ_SLOTS   512u
+#define BCM_TXQ_FLOOR   255u
+#define BCM_TXQ_WAIT_US 20000u
+typedef struct bcm_txq {
+    uint32_t pkts, bytes;
+    uint32_t rate;                     /* bytes per ms, smoothed 1/8; 0 = not measured */
+    uint32_t last_us;                  /* the last TX_STATUS */
+    uint32_t wait_avg_us, wait_max_us;
+    uint16_t len[BCM_TXQ_SLOTS];       /* 0 = the slot is not waiting */
+    uint32_t at[BCM_TXQ_SLOTS], ahead[BCM_TXQ_SLOTS];   /* ahead 0 = no rate sample */
+} bcm_txq;
+void bcm_txq_reset(bcm_txq *q);
+void bcm_txq_post(bcm_txq *q, uint32_t slot, uint32_t len, uint32_t now_us);
+void bcm_txq_done(bcm_txq *q, uint32_t slot, uint32_t now_us);
+/* the rings are gone: what never reported does not count any more */
+void bcm_txq_forget(bcm_txq *q);
+int bcm_txq_admit(const bcm_txq *q, uint32_t now_us);
+/* a stopped sender may go on: a useful batch fits.  Implies bcm_txq_admit */
+int bcm_txq_room(const bcm_txq *q, uint32_t now_us);
 
 /* 0.1.30.0 M1: class of a ring's first DA against the joined BSSID (receipts carry the
  * class, never the address) */

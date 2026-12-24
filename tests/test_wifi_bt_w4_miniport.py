@@ -38,7 +38,7 @@ class W4Miniport(unittest.TestCase):
         ret = tx[tx.index("/* in-order return"):]
         self.assertIn("while (pr->BeginIndex != pr->NextIndex && Q->Done[pr->BeginIndex])", ret)
         hook = body("static VOID WlanTxStatusHook(")
-        self.assertIn("(LONG)(v >> 16) != (q->Gen & 0x7fff)", hook)
+        self.assertIn("(LONG)(v >> 16) == (q->Gen & 0x7fff)", hook)
 
     def test_rx_driver_managed(self):
         self.assertIn("NET_ADAPTER_RX_CAPABILITIES_INIT_DRIVER_MANAGED(&rx, WlanEvtReturnRxBuffer, BCM_RX_BUF_LEN, 1);", SRC)

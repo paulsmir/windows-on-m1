@@ -468,7 +468,9 @@ typedef struct BCM_BUS {
     ULONG RxFreeTop;
     USHORT *TxFree;                     /* TX bounce slot free stack (FlowLock) */
     ULONG TxFreeTop;
-    ULONG TxBellBatch;                  /* 0.1.75.0: doorbell after this many packets (1 = each) */
+    ULONG TxBellBatch;                  /* 0.1.76.0, set by the miniport: doorbell after this many packets (1 = each) */
+    ULONG TxDeep;                       /* 0.1.76.0, set by the miniport: the bound of bcm_txq instead of the packet ring's */
+    bcm_txq Txq;                        /* FlowLock: what waits in the radio's queue */
     ULONG TxUnrung[BCM_FLOW_SLOTS];     /* FlowLock: posted, not yet told to the firmware */
     ULONG TxInFlightMax;                /* FlowLock: most TX slots in use at once */
     ULONG RxFreeMin, RxPostedMin, RxStarved;   /* RxLock: low water of the RX pool */
@@ -582,7 +584,7 @@ PUCHAR BcmTxSlotAlloc(_In_ PBCM_BUS Ctx, _Out_ ULONG *Slot);
 VOID BcmTxSlotFree(_In_ PBCM_BUS Ctx, _In_ ULONG Slot);
 NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const UCHAR *EthHdr,
                    _In_ ULONG Slot, _In_ ULONG Off, _In_ USHORT DataLen, _In_ UCHAR Prio, _In_opt_ PVOID PktCtx);
-/* <= DISPATCH, 0.1.75.0: the end of a send pass - tell the firmware about what is still unrung */
+/* <= DISPATCH, 0.1.76.0: the end of a send pass - tell the firmware about what is still unrung */
 VOID BcmTxFlush(_In_ PBCM_BUS Ctx);
 /* <= DISPATCH: a sender stopped by STATUS_DEVICE_BUSY or an empty pool may go on.  FlowId: the flow it was
  * stopped on (BCM_FLOW_INVALID: the pool only); a flow that is gone counts as room */

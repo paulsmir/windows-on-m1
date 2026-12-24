@@ -236,6 +236,38 @@ static void test_frame(void)
     assert(bcm_frame_rx_rewrite(buf, sizeof(buf), 64, 13, AP, &off, &len) == -1);
 }
 
+/* 0.1.76.0: a sender that always has 1500-byte packets, a radio that sends aggregates of up to 128 and reports each
+ * at its end.  Returns the longest wait after the first 100 ms; *depth = most packets waiting */
+static uint32_t txq_link(uint32_t mbit, int deep, uint32_t *depth)
+{
+    static bcm_txq q;
+    static uint32_t fifo[4096];
+    uint32_t head = 0, tail = 0, now = 1000, slot = 0, i, worst = 0, rounds;
+    bcm_txq_reset(&q);
+    *depth = 0;
+    for (rounds = 0; rounds < 4000 && now < 3000000u; rounds++) {
+        uint32_t n;
+        while (q.pkts < BCM_TXQ_SLOTS - 1u && (deep ? bcm_txq_admit(&q, now) : q.pkts < BCM_TXQ_FLOOR)) {
+            while (q.len[slot % BCM_TXQ_SLOTS])
+                slot++;
+            bcm_txq_post(&q, slot % BCM_TXQ_SLOTS, 1500, now);
+            fifo[tail++ % 4096] = slot++ % BCM_TXQ_SLOTS;
+        }
+        if (q.pkts > *depth)
+            *depth = q.pkts;
+        n = tail - head < 128u ? tail - head : 128u;
+        assert(n);                                            /* never stops for good */
+        now += n * 1500u * 8u / mbit;
+        for (i = 0; i < n; i++) {
+            uint32_t s = fifo[head++ % 4096], w = now - q.at[s];
+            if (now > 100000u && w > worst)
+                worst = w;
+            bcm_txq_done(&q, s, now);
+        }
+    }
+    return worst;
+}
+
 int main(void)
 {
     test_flow();
@@ -284,11 +316,11 @@ int main(void)
         assert(bcm_flow_create_tid(9, 1) == 9 && bcm_flow_create_tid(9, 0) == 9); /* out of range: as given */
     }
 
-    /* 0.1.75.0: doorbell per batch (brcmfmac: 32, then 96), urgent frames at once; a sender blocked on the pool or
+    /* 0.1.76.0: doorbell per batch (brcmfmac: 32, then 96), urgent frames at once; a sender blocked on the pool or
      * the ring goes on when a useful batch fits, and always when everything has come back */
     {
         uint32_t n, bells = 0, un = 0;
-        assert(bcm_tx_bell_key(0xffffffffu) == 32 && bcm_tx_bell_key(0) == 32 && bcm_tx_bell_key(97) == 32);
+        assert(bcm_tx_bell_key(0xffffffffu) == 1 && bcm_tx_bell_key(0) == 1 && bcm_tx_bell_key(97) == 1);   /* as before */
         assert(bcm_tx_bell_key(1) == 1 && bcm_tx_bell_key(96) == 96);
         assert(bcm_tx_bell_due(1, 1, 0) && !bcm_tx_bell_due(32, 31, 0) && bcm_tx_bell_due(32, 32, 0));
         assert(bcm_tx_bell_due(32, 1, 1));
@@ -298,9 +330,80 @@ int main(void)
                 un = 0;
             }
         assert(bells == 7 && un == 31);                       /* the end of the pass rings for the rest */
+        {
+            uint32_t batch, burst;                            /* no burst ends with a packet not told */
+            for (batch = 1; batch <= BCM_TX_BELL_MAX; batch++)
+                for (burst = 1; burst <= 600; burst++) {
+                    uint32_t told = 0, posted = 0, u = 0;
+                    while (posted < burst) {
+                        posted++;
+                        if (bcm_tx_bell_due(batch, ++u, 0)) {
+                            told = posted;
+                            u = 0;
+                        }
+                        assert(posted - told < batch);
+                    }
+                    if (u)                                    /* BcmTxFlush */
+                        told = posted;
+                    assert(told == burst);
+                }
+        }
         assert(!bcm_tx_room(0, 512, 511, 512) && !bcm_tx_room(31, 512, 511, 512) && bcm_tx_room(32, 512, 511, 512));
         assert(!bcm_tx_room(512, 512, 31, 512) && bcm_tx_room(512, 512, 32, 512));
         assert(bcm_tx_room(16, 16, 15, 16));                  /* small pool and ring: all back is enough */
+    }
+
+    /* 0.1.76.0: how much may wait.  Up to today's 255 packets always; more only while the measured rate empties it
+     * within 20 ms and the radio is reporting */
+    {
+        static const uint32_t rate[] = {1, 6, 24, 54, 100, 150, 200, 300, 450, 600, 900};
+        static bcm_txq q;
+        uint32_t k, d0, d1, w0, w1, p, b, r, age;
+        for (k = 0; k < sizeof(rate) / sizeof(rate[0]); k++) {
+            w0 = txq_link(rate[k], 0, &d0);
+            w1 = txq_link(rate[k], 1, &d1);
+            assert(d0 == BCM_TXQ_FLOOR && d1 >= d0);
+            assert(w1 <= (w0 > BCM_TXQ_WAIT_US ? w0 : BCM_TXQ_WAIT_US) + 128u * 1500u * 8u / rate[k]);
+            if (rate[k] <= 100)
+                assert(d1 == d0 && w1 == w0);                 /* a slow link: exactly as today */
+            if (rate[k] >= 300)
+                assert(d1 >= 400);
+        }
+        /* a radio that stops reporting gets nothing beyond today's depth */
+        bcm_txq_reset(&q);
+        for (p = 0; p < 300; p++)
+            bcm_txq_post(&q, p, 1500, 1000);
+        q.rate = 100000;
+        q.last_us = 1000;
+        assert(bcm_txq_admit(&q, 1000 + BCM_TXQ_WAIT_US) && !bcm_txq_admit(&q, 1001 + BCM_TXQ_WAIT_US));
+        /* "room" must mean that the next packet is taken, or the sender spins */
+        for (p = 0; p < BCM_TXQ_SLOTS; p++)
+            for (b = 0; b < 800000; b += 40000)
+                for (r = 0; r < 80000; r += 5000)
+                    for (age = 0; age < 40000; age += 10000) {
+                        q.pkts = p;
+                        q.bytes = b;
+                        q.rate = r;
+                        q.last_us = 5;
+                        if (bcm_txq_room(&q, 5 + age))
+                            assert(bcm_txq_admit(&q, 5 + age));
+                        if (!p)
+                            assert(bcm_txq_room(&q, 5 + age));
+                    }
+        /* deleted rings: what never reports is forgotten, late reports and double ones change nothing */
+        bcm_txq_reset(&q);
+        for (p = 0; p < 255; p++)
+            bcm_txq_post(&q, p, 1500, 10);
+        assert(!bcm_txq_admit(&q, 20));
+        bcm_txq_forget(&q);
+        assert(q.pkts == 0 && q.bytes == 0 && bcm_txq_room(&q, 20));
+        bcm_txq_done(&q, 3, 30);
+        bcm_txq_done(&q, BCM_TXQ_SLOTS, 30);
+        assert(q.pkts == 0 && q.bytes == 0);
+        /* the microsecond clock wraps */
+        bcm_txq_post(&q, 1, 1500, 0xfffffff0u);
+        bcm_txq_done(&q, 1, 0x10u);
+        assert(q.wait_max_us == 0x20u);
     }
 
     printf("test_bcm_w4: all tests passed\n");

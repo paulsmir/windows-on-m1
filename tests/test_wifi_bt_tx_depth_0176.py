@@ -117,7 +117,57 @@ class TxDepth(unittest.TestCase):
         self.assertIn("if (early) {\n                Q->Done[idx] = 1;", ok)
         hook = body(MP, "static VOID WlanTxStatusHook(")
         self.assertLess(hook.index("if (!v)"), hook.index("q->Done[idx] = 1;"))
-        self.assertIn('WlanReadVarOr(Device, L"TxEarlyDone", 1, 1)', MP)
+        self.assertIn('WlanReadVarOr(Device, L"TxEarlyDone", 1, 0)', MP)       # default: as before
+        self.assertIn('bcm_tx_bell_key(WlanReadVarOr(Device, L"TxBellBatch", BCM_TX_BELL_MAX, 1))', MP)
+        d0 = body(MP, "NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(")
+        self.assertLess(d0.index('L"TxEarlyDone"'), d0.index("BcmDataStart(Device, bus)"))
+        self.assertLess(d0.index('L"TxBellBatch"'), d0.index("BcmDataStart(Device, bus)"))
+
+    def test_waiting_is_bounded_by_time(self):
+        al = body(BUS, "PUCHAR BcmTxSlotAlloc(")
+        self.assertIn("!Ctx->TxDeep || bcm_txq_admit(&Ctx->Txq, BcmNowUs())", al)
+        self.assertIn("bus->TxDeep = w->TxEarly", MP)
+        room = body(BUS, "BOOLEAN BcmTxRoom(")
+        self.assertIn("(!Ctx->TxDeep || bcm_txq_room(&Ctx->Txq, BcmNowUs()))", room)
+        tx = body(BUS, "NTSTATUS BcmTxPost(")
+        self.assertLess(tx.index("STATUS_DEVICE_BUSY"), tx.index("bcm_txq_post(&Ctx->Txq, Slot, DataLen + 14u, BcmNowUs())"))
+        self.assertLess(tx.index("bcm_txq_post("), tx.index("BcmTxBellLocked("))
+        self.assertIn("bcm_txq_done(&Ctx->Txq, (uint32_t)slot, ", body(BUS, "static VOID BcmDataDrain("))
+        self.assertIn("bcm_txq_forget(&Ctx->Txq);", body(BUS, "VOID BcmBusDeleteFlows("))
+        self.assertIn("bcm_txq_reset(&Ctx->Txq);", body(BUS, "NTSTATUS BcmDataStart("))
+
+    def test_stop_reset_and_trap(self):
+        # a stopped data path is never "room": the sender would be woken in a loop until its queue is cancelled
+        room = body(BUS, "BOOLEAN BcmTxRoom(")
+        self.assertIn("InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && BcmBusHwOk(Ctx)", room)
+        # the copies live in the device's buffer: freed only at release, after the readers stopped and DMA is off
+        self.assertEqual(BUS.count("WdfObjectDelete(ctx->DataCb)"), 1)
+        rel = body(BUS, "BcmBusReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST ResourcesTranslated)")
+        for first in ("BcmBusStopReaders(Device, ctx)", "BcmBusQuiesceChip(Device, ctx)", "BcmBusMasterOff(ctx)"):
+            self.assertLess(rel.index(first), rel.index("WdfObjectDelete(ctx->DataCb)"))
+        self.assertIn("FlowLock", body(BUS, "VOID BcmBusStopReaders("))
+        # the pool is handed out anew only after the firmware was loaded again
+        d0 = body(MP, "NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(")
+        self.assertLess(d0.index("BcmBusD0EntryPostInterruptsEnabled(Device)"), d0.index("BcmDataStart(Device, bus)"))
+        self.assertNotIn("BcmTxSlotFree(", BUS.split("VOID BcmTxSlotFree(")[0])     # no early reuse in the bus
+
+    def test_queue_not_used_after_destroy(self):
+        for sig in ("static VOID WlanTxStatusHook(", "VOID WlanEvtLiveTimer("):
+            f = body(MP, sig)
+            a = f.index("KeAcquireSpinLock(&w->TxQueueLock, &irql);")
+            self.assertLess(a, f.index("WlanQueueGetContext(w->TxQueue)"))
+            self.assertLess(f.index("WlanTxWake("), f.rindex("KeReleaseSpinLock(&w->TxQueueLock, irql);"))
+        de = body(MP, "static VOID WlanEvtQueueDestroy(")
+        i = de.index("w->TxQueue = NULL;")
+        self.assertLess(de.index("KeAcquireSpinLock(&w->TxQueueLock, &irql);"), i)
+        self.assertLess(i, de.index("KeReleaseSpinLock(&w->TxQueueLock, irql);"))
+        self.assertLess(de.index("KeReleaseSpinLock(&w->TxQueueLock, irql);"), de.index("ExFreePoolWithTag("))
+        self.assertEqual(MP.count("KeInitializeSpinLock(&WlanGetContext(device)->TxQueueLock);") +
+                         MP.count("KeInitializeSpinLock(&w->TxQueueLock);"), 1)
+        # no lock is held when the hook is called, so TxQueueLock -> FlowLock is the only order
+        dr = body(BUS, "static VOID BcmDataDrain(")
+        h = dr.index("Ctx->TxStatusHook(")
+        self.assertGreater(dr.rindex("KeReleaseSpinLock(&Ctx->FlowLock", 0, h), dr.rindex("KeAcquireSpinLock(&Ctx->FlowLock", 0, h))
 
     def test_every_pass_ends_with_a_doorbell(self):
         adv = body(MP, "static VOID WlanTxAdvance(")
@@ -138,9 +188,9 @@ class TxDepth(unittest.TestCase):
         self.assertIn("BcmBusHwOk(Ctx)", fl)
 
     def test_receipts(self):
-        for r in ("TxInFlightMax", "TxBellBatch", "RxFreeMin", "RxPostedMin", "RxStarved"):
+        for r in ("TxInFlightMax", "TxWaitAvgUs", "TxWaitMaxUs", "RxFreeMin", "RxPostedMin", "RxStarved"):
             self.assertIn(f'L"{r}"', BUS)
-        for r in ("TxEarlyReturned", "TxWakes", "TxRescues", "LinkRateTxMbps", "LinkRateRxMbps"):
+        for r in ("TxEarlyDoneUsed", "TxBellBatchUsed", "TxEarlyReturned", "TxWakes", "TxRescues", "LinkRateTxMbps", "LinkRateRxMbps"):
             self.assertIn(f'L"{r}"', MP)
 
 

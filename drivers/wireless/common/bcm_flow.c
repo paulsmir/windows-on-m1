@@ -2,6 +2,7 @@
 /* See bcm_flow.h for contracts and behaviour references. */
 #include "bcm_flow.h"
 #include "bcm_msgbuf.h"
+#include <string.h>
 
 const uint8_t bcm_prio2fifo[8] = {0, 1, 1, 0, 2, 2, 3, 3};
 
@@ -131,7 +132,7 @@ uint8_t bcm_flow_create_tid(uint8_t fifo, int tid_mode)
 
 uint32_t bcm_tx_bell_key(uint32_t raw)
 {
-    return raw >= 1u && raw <= BCM_TX_BELL_MAX ? raw : BCM_TX_BELL_DEFAULT;
+    return raw >= 1u && raw <= BCM_TX_BELL_MAX ? raw : 1u;
 }
 
 int bcm_tx_bell_due(uint32_t batch, uint32_t unrung, int urgent)
@@ -144,4 +145,64 @@ int bcm_tx_room(uint32_t free_slots, uint32_t pool, uint32_t space, uint32_t rin
     uint32_t slots = pool < BCM_TX_WAKE ? pool : BCM_TX_WAKE;
     uint32_t items = ring_max <= BCM_TX_WAKE ? ring_max - 1u : BCM_TX_WAKE;   /* a ring holds max - 1 */
     return free_slots >= slots && space >= items;
+}
+
+void bcm_txq_reset(bcm_txq *q)
+{
+    memset(q, 0, sizeof(*q));
+}
+
+void bcm_txq_forget(bcm_txq *q)
+{
+    memset(q->len, 0, sizeof(q->len));
+    q->pkts = 0;
+    q->bytes = 0;
+}
+
+void bcm_txq_post(bcm_txq *q, uint32_t slot, uint32_t len, uint32_t now_us)
+{
+    if (slot >= BCM_TXQ_SLOTS || q->len[slot] || !len || len > 0xffffu)
+        return;
+    q->pkts++;
+    q->bytes += len;
+    q->len[slot] = (uint16_t)len;
+    q->at[slot] = now_us;
+    q->ahead[slot] = q->pkts > BCM_TXQ_FLOOR / 2u ? q->bytes : 0u;
+}
+
+void bcm_txq_done(bcm_txq *q, uint32_t slot, uint32_t now_us)
+{
+    uint32_t wait;
+    if (slot >= BCM_TXQ_SLOTS || !q->len[slot])
+        return;
+    wait = now_us - q->at[slot];
+    q->pkts--;
+    q->bytes -= q->len[slot];
+    q->len[slot] = 0;
+    q->last_us = now_us;
+    if (wait > q->wait_max_us)
+        q->wait_max_us = wait;
+    q->wait_avg_us = (uint32_t)(((uint64_t)q->wait_avg_us * 15u + wait) / 16u);
+    if (q->ahead[slot]) {
+        uint32_t r = (uint32_t)((uint64_t)q->ahead[slot] * 1000u / (wait ? wait : 1u));
+        q->rate = q->rate ? (uint32_t)(((uint64_t)q->rate * 7u + r) / 8u) : r;
+    }
+}
+
+static int bcm_txq_fits(const bcm_txq *q, uint32_t now_us, uint32_t pkts, uint32_t bytes)
+{
+    if (q->pkts + pkts <= BCM_TXQ_FLOOR)
+        return 1;
+    return now_us - q->last_us <= BCM_TXQ_WAIT_US &&
+           q->bytes + bytes <= (uint64_t)q->rate * BCM_TXQ_WAIT_US / 1000u;
+}
+
+int bcm_txq_admit(const bcm_txq *q, uint32_t now_us)
+{
+    return bcm_txq_fits(q, now_us, 1, 1514u);
+}
+
+int bcm_txq_room(const bcm_txq *q, uint32_t now_us)
+{
+    return bcm_txq_fits(q, now_us, BCM_TX_WAKE, BCM_TX_WAKE * 1514u);
 }

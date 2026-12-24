@@ -66,7 +66,7 @@ void __cdecl operator delete[](void *Ptr, size_t Size) noexcept
         ExFreePool(Ptr);
 }
 
-#define WLAN_VERSION 75u
+#define WLAN_VERSION 76u
 /* W2 rev 2 (after EXP2522: ABORT_TASK refused, one message ID beyond the table):
  * OID_WDI_ABORT_TASK handled as documented (a property: M3 success at once, then the target
  * task is ended as soon as possible - a running scan through brcmfmac's firmware scan abort
@@ -227,12 +227,13 @@ typedef struct WLAN_CONTEXT {
     volatile LONG Associated;        /* set by W5 association only; 0: TX dropped, never posted */
     UCHAR Bssid[6];                  /* the AP (W5); RX frames are built FromDS with it */
     KSPIN_LOCK RxPendLock;
+    KSPIN_LOCK TxQueueLock;          /* 0.1.76.0: TxQueue is not destroyed while a DPC or the timer uses it */
     struct { USHORT Buf, Off, Len; } RxPend[BCM_RX_POOL];
     ULONG RxPendHead, RxPendCount;
     UCHAR FlowDa[4][6];              /* first DA seen per FIFO, for the create request */
     volatile LONG FlowWanted;        /* bit per FIFO: create requested */
     volatile LONG TxSeen, TxNotAssoc, TxIgnored, TxPosted, TxCompleted, TxBusy, TxNoFlow, TxTooBig;
-    /* 0.1.75.0: packets go back to Windows after the copy; a sender stopped by a full pool or ring */
+    /* 0.1.76.0: packets go back to Windows after the copy; a sender stopped by a full pool or ring */
     ULONG TxEarly;
     volatile LONG TxBlocked, TxBlockedFlow, TxEarlyReturned, TxWakes, TxRescues;
     volatile LONG TxClass[4];        /* bcm_frame_classify: unknown, 802.11 data, 802.11 QoS, Ethernet */
@@ -892,7 +893,8 @@ static VOID WlanWriteCounters(_In_ WDFDEVICE Device)
     BcmWriteReceipt(Device, L"WlanTxPosted", (ULONG)w->TxPosted);
     BcmWriteReceipt(Device, L"WlanTxCompleted", (ULONG)w->TxCompleted);
     BcmWriteReceipt(Device, L"WlanTxBusy", (ULONG)w->TxBusy);
-    BcmWriteReceipt(Device, L"TxEarlyDoneUsed", w->TxEarly);                 /* 0.1.75.0 */
+    BcmWriteReceipt(Device, L"TxEarlyDoneUsed", w->TxEarly);                 /* 0.1.76.0 */
+    BcmWriteReceipt(Device, L"TxBellBatchUsed", BcmBusGetContext(Device)->TxBellBatch);
     BcmWriteReceipt(Device, L"TxEarlyReturned", (ULONG)w->TxEarlyReturned);
     BcmWriteReceipt(Device, L"TxWakes", (ULONG)w->TxWakes);
     BcmWriteReceipt(Device, L"TxRescues", (ULONG)w->TxRescues);              /* must stay 0 */
@@ -2989,7 +2991,7 @@ static VOID WlanTxBlock(_In_ PWLAN_CONTEXT w, _In_ USHORT Flow)
     InterlockedExchange(&w->TxBlocked, 1);
 }
 
-/* 0.1.75.0, <= DISPATCH: let a stopped sender go on once a useful batch fits.  Called when slots come back
+/* 0.1.76.0, <= DISPATCH: let a stopped sender go on once a useful batch fits.  Called when slots come back
  * (TX_STATUS) and when Windows asks for a notification: whichever is second sees both, so no wake-up is lost.
  * TxBlocked is cleared only by the next pass: a notification the framework does not take is then repeated when
  * it asks again */
@@ -3015,29 +3017,30 @@ static VOID WlanTxStatusHook(_In_opt_ PVOID HookCtx, _In_opt_ PVOID PktCtx, _In_
     PWLAN_CONTEXT w;
     PWLAN_QUEUE q;
     ULONG v = (ULONG)(ULONG_PTR)PktCtx, idx;
+    KIRQL irql;
     UNREFERENCED_PARAMETER(FlowId);
     UNREFERENCED_PARAMETER(Status);
     if (!device)
         return;
     w = WlanGetContext(device);
-    if (!w->TxQueue)
-        return;
-    q = WlanQueueGetContext(w->TxQueue);
-    if (!v) {
-        InterlockedIncrement(&w->TxCompleted);
-        (VOID)WlanTxWake(q);
-        return;
+    KeAcquireSpinLock(&w->TxQueueLock, &irql);
+    if (w->TxQueue) {
+        q = WlanQueueGetContext(w->TxQueue);
+        idx = (v & 0xffffu) - 1u;
+        if (!v) {
+            InterlockedIncrement(&w->TxCompleted);
+            (VOID)WlanTxWake(q);
+        } else if ((LONG)(v >> 16) == (q->Gen & 0x7fff) && q->Done &&
+                   idx < NetRingCollectionGetPacketRing(q->Rings)->NumberOfElements) {   /* else stale: cancelled */
+            q->Done[idx] = 1;
+            InterlockedIncrement(&w->TxCompleted);
+            if (w->TxEarly)
+                (VOID)WlanTxWake(q);
+            if (InterlockedCompareExchange(&q->Notify, 0, 1) == 1)
+                NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);
+        }
     }
-    idx = (v & 0xffffu) - 1u;
-    if ((LONG)(v >> 16) != (q->Gen & 0x7fff) || !q->Done ||
-        idx >= NetRingCollectionGetPacketRing(q->Rings)->NumberOfElements)
-        return;                                      /* stale: the queue was cancelled */
-    q->Done[idx] = 1;
-    InterlockedIncrement(&w->TxCompleted);
-    if (w->TxEarly)
-        (VOID)WlanTxWake(q);
-    if (InterlockedCompareExchange(&q->Notify, 0, 1) == 1)
-        NetTxQueueNotifyMoreCompletedPacketsAvailable(w->TxQueue);
+    KeReleaseSpinLock(&w->TxQueueLock, irql);
 }
 
 /* DISPATCH (bus DPC): one received 802.3 frame at Va inside pool buffer Buf (>= 64 bytes of
@@ -3169,7 +3172,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
     NET_RING *pr = NetRingCollectionGetPacketRing(Q->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(Q->Rings);
     LONG gen = Q->Gen & 0x7fff;
-    InterlockedExchange(&w->TxBlocked, 0);           /* 0.1.75.0: set again below if this pass stops too */
+    InterlockedExchange(&w->TxBlocked, 0);           /* 0.1.76.0: set again below if this pass stops too */
     while (pr->NextIndex != pr->EndIndex) {
         UINT32 idx = pr->NextIndex;
         NET_PACKET *pkt;
@@ -3260,7 +3263,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
             BcmTxSlotFree(bus, slot);
             break;                                   /* waits for the flowring (worker notifies) */
         }
-        /* 0.1.75.0: the frame is in our own buffer, so Windows can have the packet back now.  Its ring has 256
+        /* 0.1.76.0: the frame is in our own buffer, so Windows can have the packet back now.  Its ring has 256
          * entries and one 802.11ax aggregate can take them all: waiting for TX_STATUS leaves the next one
          * empty.  EAPOL keeps the old order (key install follows its completion) */
         early = w->TxEarly && !(t.eth[12] == 0x88 && t.eth[13] == 0x8e);
@@ -3286,7 +3289,7 @@ static VOID WlanTxAdvance(_In_ PWLAN_QUEUE Q)
         }
         pr->NextIndex = NetRingIncrementIndex(pr, idx);
     }
-    BcmTxFlush(bus);                                 /* 0.1.75.0: one doorbell for the rest of the pass */
+    BcmTxFlush(bus);                                 /* 0.1.76.0: one doorbell for the rest of the pass */
     /* in-order return of completed packets */
     while (pr->BeginIndex != pr->NextIndex && Q->Done[pr->BeginIndex]) {
         NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
@@ -3314,7 +3317,7 @@ VOID WlanEvtQueueSetNotificationEnabled(_In_ NETPACKETQUEUE Queue, _In_ BOOLEAN 
         InterlockedCompareExchange(&q->Notify, 0, 1) == 1)
         NetRxQueueNotifyMoreReceivedPacketsAvailable(Queue);
     if (Enabled && !q->Rx && WlanGetContext(q->Device)->TxEarly)
-        (VOID)WlanTxWake(q);                         /* 0.1.75.0: slots may have come back meanwhile */
+        (VOID)WlanTxWake(q);                         /* 0.1.76.0: slots may have come back meanwhile */
 }
 
 VOID WlanEvtQueueCancel(_In_ NETPACKETQUEUE Queue)
@@ -3346,8 +3349,13 @@ static VOID WlanEvtQueueDestroy(_In_ WDFOBJECT Object)
         PWLAN_CONTEXT w = WlanGetContext(q->Device);
         if (q->Rx && w->RxQueue == q->Queue)
             w->RxQueue = NULL;
-        if (!q->Rx && w->TxQueue == q->Queue)
-            w->TxQueue = NULL;
+        if (!q->Rx) {
+            KIRQL irql;
+            KeAcquireSpinLock(&w->TxQueueLock, &irql);
+            if (w->TxQueue == q->Queue)
+                w->TxQueue = NULL;
+            KeReleaseSpinLock(&w->TxQueueLock, irql);
+        }
     }
     if (q->Done) {
         ExFreePoolWithTag((PVOID)q->Done, 'qWcB');
@@ -3570,9 +3578,14 @@ VOID WlanEvtLiveTimer(_In_ WDFTIMER Timer)
             KeReleaseSpinLock(&bus->FlowLock, irql);
         }
     }
-    /* 0.1.75.0: second line of defence for a stopped sender; the receipt shows whether it was ever needed */
-    if (w->TxEarly && w->TxQueue && WlanTxWake(WlanQueueGetContext(w->TxQueue)))
-        InterlockedIncrement(&w->TxRescues);
+    /* 0.1.76.0: second line of defence for a stopped sender; the receipt shows whether it was ever needed */
+    if (w->TxEarly) {
+        KIRQL irql;
+        KeAcquireSpinLock(&w->TxQueueLock, &irql);
+        if (w->TxQueue && WlanTxWake(WlanQueueGetContext(w->TxQueue)))
+            InterlockedIncrement(&w->TxRescues);
+        KeReleaseSpinLock(&w->TxQueueLock, irql);
+    }
     /* night (1): a link sample every 2 s while associated, one at a time on the worker */
     if (InterlockedCompareExchange(&w->ConnState, 0, 0) == WLAN_CONN_ASSOCIATED &&
         (InterlockedIncrement(&w->LinkQTicks) & 1) == 0 &&
@@ -3602,7 +3615,10 @@ NTSTATUS WlanEvtD0EntryPostInterruptsEnabled(_In_ WDFDEVICE Device, _In_ WDF_POW
             /* W4 4b: data path hooks, then the RX pool (proven no-transmit in EXP2527) */
             PBCM_BUS bus = BcmBusGetContext(Device);
             NTSTATUS ds;
-            w->TxEarly = WlanReadVarOr(Device, L"TxEarlyDone", 1, 1);   /* 0.1.75.0: 0 = as before */
+            /* 0.1.76.0, both default to the behaviour before; read at every start of the device */
+            w->TxEarly = WlanReadVarOr(Device, L"TxEarlyDone", 1, 0);
+            bus->TxDeep = w->TxEarly;
+            bus->TxBellBatch = bcm_tx_bell_key(WlanReadVarOr(Device, L"TxBellBatch", BCM_TX_BELL_MAX, 1));
             InterlockedExchange(&w->TxBlocked, 0);
             bus->DataHookCtx = Device;
             bus->RxHook = WlanRxHook;
@@ -3739,6 +3755,7 @@ NTSTATUS WlanEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
         ULONG v = BCM_BEACON_BODY;
         KeInitializeSpinLock(&w->Lock);
         KeInitializeSpinLock(&w->RxPendLock);
+        KeInitializeSpinLock(&w->TxQueueLock);
         KeInitializeEvent(&w->LinkEvent, NotificationEvent, FALSE);
         g_WlanDevice = device;
         w->LocationPrivacy = -1;

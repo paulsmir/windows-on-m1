@@ -136,6 +136,13 @@ VOID BcmBusMarker(_In_ PBCM_BUS Ctx, _In_ UCHAR Value)
 
 static ULONG BcmTraceMs(_In_ PBCM_BUS Ctx);
 
+/* 0.1.76.0, any IRQL: microseconds, wraps after 71 minutes (differences only) */
+static ULONG BcmNowUs(VOID)
+{
+    ULONG64 qpc;
+    return (ULONG)(KeQueryInterruptTimePrecise(&qpc) / 10ull);
+}
+
 ULONG BcmBusNowMs(_In_ PBCM_BUS Ctx)
 {
     return BcmTraceMs(Ctx);
@@ -1509,6 +1516,7 @@ static VOID BcmRingBell(_In_ PBCM_BUS Ctx, _In_ bcm_mb_ring *Ring);
 #define BCM_DATA_FLOW_LEN  (BCM_FLOWRING_CAP_ITEM * BCM_FLOWRING_ITEMSIZE)   /* 0.1.62.0: room for 768 */
 #define BCM_DATA_TX_OFF    (BCM_DATA_FLOW_OFF + BCM_FLOW_SLOTS * BCM_DATA_FLOW_LEN)
 #define BCM_DATA_LEN       (BCM_DATA_TX_OFF + BCM_TX_POOL * BCM_RX_BUF_LEN)
+C_ASSERT(BCM_TX_POOL == BCM_TXQ_SLOTS);
 
 static BOOLEAN BcmInWindow(_In_ PBCM_BUS Ctx, _In_ ULONGLONG La, _In_ ULONGLONG Len)
 {
@@ -1568,7 +1576,7 @@ static ULONG BcmRxFillLocked(_In_ PBCM_BUS Ctx)
         bcm_mb_ring_commit_item(rp, Ctx->CbVa);   /* 0.1.40.0: header flags per ring */
         done++;
     }
-    /* 0.1.75.0 receipts: did Windows ever hold so many buffers that the firmware had to go short */
+    /* 0.1.76.0 receipts: did Windows ever hold so many buffers that the firmware had to go short */
     if (Ctx->RxFreeTop < Ctx->RxFreeMin)
         Ctx->RxFreeMin = Ctx->RxFreeTop;
     if (Ctx->RxPost.posted + done < Ctx->RxPostedMin)
@@ -1623,6 +1631,7 @@ NTSTATUS BcmDataStart(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     Ctx->TxFreeTop = BCM_TX_POOL;
     Ctx->TxInFlightMax = 0;
     RtlZeroMemory(Ctx->TxUnrung, sizeof(Ctx->TxUnrung));
+    bcm_txq_reset(&Ctx->Txq);
     bcm_flow_init(&Ctx->Flows, BCM_FLOW_SLOTS < Ctx->Mb.max_flow ? BCM_FLOW_SLOTS : Ctx->Mb.max_flow);
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     BcmWriteReceipt(Device, L"DataRxPostedInitial", posted);
@@ -1795,6 +1804,7 @@ static VOID BcmDataDrain(_In_ PBCM_BUS Ctx, _In_ ULONG RingIdx)
                     ek = Ctx->TxEapol[slot];
                     bcm_eapol_on_done(&Ctx->Eapol, Ctx->TxEapol[slot]);
                     Ctx->TxEapol[slot] = 0;
+                    bcm_txq_done(&Ctx->Txq, (uint32_t)slot, BcmNowUs());
                 }
                 if (rc == 0 && slot < BCM_TX_POOL && Ctx->TxFreeTop < BCM_TX_POOL)
                     Ctx->TxFree[Ctx->TxFreeTop++] = (USHORT)slot;   /* the bounce slot comes back */
@@ -1934,7 +1944,7 @@ NTSTATUS BcmFlowCreate(_In_ PBCM_BUS Ctx, _In_ UCHAR Prio, _In_ UCHAR IfIdx, _In
     return st;
 }
 
-/* 0.1.75.0, FlowLock held: publish the write index and ring, once for all unrung packets of the flow */
+/* 0.1.76.0, FlowLock held: publish the write index and ring, once for all unrung packets of the flow */
 static VOID BcmTxBellLocked(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId)
 {
     bcm_mb_ring *fr;
@@ -1952,6 +1962,8 @@ VOID BcmTxFlush(_In_ PBCM_BUS Ctx)
 {
     KIRQL irql;
     USHORT f;
+    if (Ctx->TxBellBatch <= 1)
+        return;                                       /* nothing can be unrung */
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
     if (BcmBusHwOk(Ctx)) {
         for (f = 0; f < BCM_FLOW_SLOTS; f++)
@@ -1965,15 +1977,18 @@ BOOLEAN BcmTxRoom(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId)
 {
     KIRQL irql;
     ULONG space = BCM_FLOWRING_CAP_ITEM, max = BCM_FLOWRING_CAP_ITEM;
-    BOOLEAN room;
+    BOOLEAN room, up;
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
-    if (FlowId < BCM_FLOW_SLOTS && BcmBusHwOk(Ctx) && bcm_flow_is_open(&Ctx->Flows, FlowId)) {
+    /* a stopped data path has no room: the sender would be woken in a loop until its queue is cancelled */
+    up = InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && BcmBusHwOk(Ctx);
+    if (up && FlowId < BCM_FLOW_SLOTS && bcm_flow_is_open(&Ctx->Flows, FlowId)) {
         bcm_mb_ring *fr = &Ctx->FlowRing[FlowId];
         fr->r = BcmIdxRd16(Ctx, fr->r_idx_addr);
         max = fr->max_item;
         space = fr->r < max ? bcm_mb_ring_space(fr) : 0;
     }
-    room = bcm_tx_room(Ctx->TxFreeTop, BCM_TX_POOL, space, max) ? TRUE : FALSE;
+    room = up && (!Ctx->TxDeep || bcm_txq_room(&Ctx->Txq, BcmNowUs())) &&
+           bcm_tx_room(Ctx->TxFreeTop, BCM_TX_POOL, space, max) ? TRUE : FALSE;
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     return room;
 }
@@ -1986,7 +2001,7 @@ NTSTATUS BcmFlowDelete(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _Out_ LONG *FwStat
     *FwStatus = 0;
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
     if (BcmBusHwOk(Ctx) && bcm_flow_is_open(&Ctx->Flows, FlowId))
-        BcmTxBellLocked(Ctx, FlowId);             /* 0.1.75.0: every posted packet gets its TX_STATUS */
+        BcmTxBellLocked(Ctx, FlowId);             /* 0.1.76.0: every posted packet gets its TX_STATUS */
     rc = bcm_flow_delete_begin(&Ctx->Flows, FlowId);
     KeReleaseSpinLock(&Ctx->FlowLock, irql);
     if (rc != 0)
@@ -2005,7 +2020,8 @@ PUCHAR BcmTxSlotAlloc(_In_ PBCM_BUS Ctx, _Out_ ULONG *Slot)
     KIRQL irql;
     ULONG slot = BCM_TX_POOL;
     KeAcquireSpinLock(&Ctx->FlowLock, &irql);
-    if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && Ctx->TxFreeTop)
+    if (InterlockedCompareExchange(&Ctx->DataUp, 0, 0) && Ctx->TxFreeTop &&
+        (!Ctx->TxDeep || bcm_txq_admit(&Ctx->Txq, BcmNowUs())))              /* 0.1.76.0: bounded wait */
         slot = Ctx->TxFree[--Ctx->TxFreeTop];
     if (BCM_TX_POOL - Ctx->TxFreeTop > Ctx->TxInFlightMax)
         Ctx->TxInFlightMax = BCM_TX_POOL - Ctx->TxFreeTop;
@@ -2074,7 +2090,8 @@ NTSTATUS BcmTxPost(_In_ PBCM_BUS Ctx, _In_ USHORT FlowId, _In_reads_(14) const U
     bcm_mb_encode_tx_post(Ctx->DataVa + fr->buf_off + fr->w * fr->item_size, fr->item_size,
                           Ctx->Flows.f[FlowId].ifidx, id, Prio, EthHdr, la, DataLen);
     bcm_mb_ring_commit_item(fr, Ctx->DataVa);   /* 0.1.40.0: header flags per ring */
-    /* 0.1.75.0: one doorbell per batch (EAPOL at once); BcmTxFlush rings for the rest of a pass */
+    bcm_txq_post(&Ctx->Txq, Slot, DataLen + 14u, BcmNowUs());
+    /* 0.1.76.0: one doorbell per batch (EAPOL at once); BcmTxFlush rings for the rest of a pass */
     if (bcm_tx_bell_due(Ctx->TxBellBatch, ++Ctx->TxUnrung[FlowId], eapol))
         BcmTxBellLocked(Ctx, FlowId);
     {
@@ -2976,8 +2993,10 @@ BOOLEAN BcmBusLiveTick(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
     BcmWriteReceipt(Device, L"DataOtherTypes", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypes, 0, 0));
     BcmWriteReceipt(Device, L"DataOtherTypeLast", (ULONG)InterlockedCompareExchange(&Ctx->DataOtherTypeLast, 0, 0));
     BcmWriteReceipt(Device, L"LiveTxBells", (ULONG)InterlockedCompareExchange(&Ctx->TxBells, 0, 0));
-    /* 0.1.75.0: depth really used, and the RX pool's low water */
+    /* 0.1.76.0: depth really used, and the RX pool's low water */
     BcmWriteReceipt(Device, L"TxInFlightMax", Ctx->TxInFlightMax);
+    BcmWriteReceipt(Device, L"TxWaitAvgUs", Ctx->Txq.wait_avg_us);           /* both modes, for the comparison */
+    BcmWriteReceipt(Device, L"TxWaitMaxUs", Ctx->Txq.wait_max_us);
     BcmWriteReceipt(Device, L"RxFreeMin", Ctx->RxFreeMin);
     BcmWriteReceipt(Device, L"RxPostedMin", Ctx->RxPostedMin);
     BcmWriteReceipt(Device, L"RxStarved", Ctx->RxStarved);
@@ -3009,6 +3028,7 @@ VOID BcmBusDeleteFlows(_In_ PBCM_BUS Ctx)
         KeAcquireSpinLock(&Ctx->FlowLock, &irql);
         bcm_eapol_reset(&Ctx->Eapol);
         RtlZeroMemory(Ctx->TxEapol, sizeof(Ctx->TxEapol));
+        bcm_txq_forget(&Ctx->Txq);                /* 0.1.76.0: nor do they hold back the next ring */
         KeReleaseSpinLock(&Ctx->FlowLock, irql);
     }
 }
@@ -4343,8 +4363,6 @@ static VOID BcmMsgbufUp(_In_ WDFDEVICE Device, _In_ PBCM_BUS Ctx)
         Ctx->ScanEndDoorbell = BcmParamDword(WdfDeviceGetDriver(Device), L"ScanEndDoorbell", 1);
         Ctx->FlowMaxItems = bcm_flow_max_items_key(BcmParamDword(WdfDeviceGetDriver(Device), L"FlowCreateMaxItems", 0xffffffffu));
         BcmWriteReceipt(Device, L"FlowCreateMaxItems", Ctx->FlowMaxItems);   /* 0.1.54.0 */
-        Ctx->TxBellBatch = bcm_tx_bell_key(BcmParamDword(WdfDeviceGetDriver(Device), L"TxBellBatch", BCM_TX_BELL_MAX));
-        BcmWriteReceipt(Device, L"TxBellBatch", Ctx->TxBellBatch);           /* 0.1.75.0 */
         Ctx->ScanHomeAwayOrig = 0xffffffffu;   /* 0.1.43.0: unknown until the radio-up GET */
         Ctx->ScanHomeAwayDirty = 0;
         BcmWriteReceipt(Device, L"ScanEndDoorbell", Ctx->ScanEndDoorbell);
