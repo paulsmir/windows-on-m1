@@ -128,6 +128,15 @@ typedef struct _ADMISSION_G3_STATE {
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
   LONGLONG ProcessReceiptQpc;
+  /* Wom1NativeReadyRuns as last read (interlocked). Receipt-only, under Lock:
+   * native readiness proofs without [0] and with [1] the switch, in QPC ticks;
+   * Fallback: the 16-KiB form refused and the page loop decided; Disagree: the
+   * page loop then accepted (0 unless the 16-KiB form is wrong). */
+  LONG NativeReadyRuns;
+  struct {
+    ULONGLONG Proofs, Pages, Ticks, TicksMax, NotReady;
+  } NativeReadyStats[2];
+  ULONGLONG NativeReadyFallback, NativeReadyDisagree;
   /* G2 HW2 receipt-only: private VA reservations made and refused, present
    * arenas made and refused. */
   LONG ReserveMade, ReserveRefused, PresentArenasMade, PresentArenasRefused;

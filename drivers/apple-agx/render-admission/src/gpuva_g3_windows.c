@@ -14,6 +14,8 @@
 /* EXP2206 receipt-only: native readiness query refusal codes. */
 #include "apple_agx_g3_native_query_refusal.h"
 #define ADMISSION_G3_NATIVE_QUERY_REFUSAL_RECEIPT 1
+/* Wom1NativeReadyRuns: the native readiness proof per 16-KiB leaf. */
+#define ADMISSION_G3_NATIVE_READY_RUNS 1
 /* L1 receipt-only lock profile: every fast mutex in this file is the G3
  * state Lock (gpuva_g3_private.h). */
 #define ADMISSION_G3_LOCK_FILE 1u
@@ -483,6 +485,33 @@ static BOOLEAN AdmissionBrokerRunDisabled(ADMISSION_CONTEXT *Context) {
     disabled = TRUE;
   ZwClose(key);
   return disabled;
+}
+
+/* Device value Wom1NativeReadyRuns, read at every receipt export: a REG_DWORD
+ * other than 0 is on; absent, 0 or any other type is off. */
+static BOOLEAN AdmissionNativeReadyRunsOn(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  UNICODE_STRING name;
+  ULONG bytes = 0u;
+  BOOLEAN on = FALSE;
+  union {
+    ULONGLONG Alignment;
+    UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+  } data;
+  PKEY_VALUE_PARTIAL_INFORMATION value =
+      (PKEY_VALUE_PARTIAL_INFORMATION)data.Buffer;
+  if (Context->PhysicalDeviceObject == NULL ||
+      !NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_QUERY_VALUE, &key)))
+    return FALSE;
+  RtlInitUnicodeString(&name, L"Wom1NativeReadyRuns");
+  if (NT_SUCCESS(ZwQueryValueKey(key, &name, KeyValuePartialInformation,
+                                 value, sizeof(data.Buffer), &bytes)) &&
+      value->Type == REG_DWORD && value->DataLength == sizeof(ULONG) &&
+      *(const ULONG *)value->Data != 0u)
+    on = TRUE;
+  ZwClose(key);
+  return on;
 }
 
 /* PASSIVE_LEVEL startup only, before process creation. Accepted means the
@@ -1767,6 +1796,76 @@ static VOID AdmissionG3NativeQueryRefusalExport(ADMISSION_CONTEXT *adapter) {
 }
 #endif
 
+#if defined(ADMISSION_G3_NATIVE_READY_RUNS)
+/* The proof of AdmissionGpuvaG3NativeQueryEscape for a whole extent, with each
+ * leaf table resolved once and each 16-KiB leaf read once for its four logical
+ * pages. TRUE exactly when InspectRangeAccess and the page loop accept every
+ * page: same slots, same shadow, same predicates. FALSE says nothing more; the
+ * caller runs those two for the reason and the address. Under state->Lock,
+ * which keeps the nodes, the shadows and their PTEs unchanged and alive. */
+static BOOLEAN AdmissionG3NativeReadyRuns(const ADMISSION_G3_PROCESS *p,
+    ULONGLONG allocation, ULONGLONG va, ULONGLONG bytes, BOOLEAN write,
+    BOOLEAN poolOnly) {
+  const UINT flags = APPLE_AGX_GPUVA_G3_VALID |
+      (write ? APPLE_AGX_GPUVA_G3_WRITE : 0u);
+  const ULONGLONG end = va + bytes;
+  ULONGLONG page = va;
+  if (!bytes || (va & 0x3fffULL) || va >= (1ULL << 39) ||
+      bytes > (1ULL << 39) - va || !p->Graph.Created || p->Graph.Uncertain ||
+      !p->Graph.RootTable || !p->Graph.RootTable->Slots) return FALSE;
+  while (page < end) {
+    const APPLE_AGX_GPUVA_G3_NODE *edge =
+        p->Graph.RootTable->Slots[(UINT)((page >> 36) & 7u)];
+    const APPLE_AGX_GPUVA_G3_LOGICAL_PTE *pte;
+    APPLE_AGX_GPUVA_G3_NODE *const *leaves;
+    UINT index = (UINT)((page >> 14) & 2047u);
+    if (!edge || !edge->ChildTable || !edge->ChildTable->Slots) return FALSE;
+    edge = edge->ChildTable->Slots[(UINT)((page >> 25) & 2047u)];
+    if (!edge || !edge->ChildTable || !edge->ChildTable->Slots) return FALSE;
+    leaves = edge->ChildTable->Slots;
+    pte = AdmissionG3CopyPte(p, page);
+    if (!pte) return FALSE;
+    for (; index < 2048u && page < end; ++index) {
+      const APPLE_AGX_GPUVA_G3_NODE *leaf = leaves[index];
+      ULONGLONG ipa;
+      UINT i;
+      /* Leaf nodes are separate pool blocks: a hint, never a dereference. */
+      if (index + 16u < 2048u) __prefetch(leaves[index + 16u]);
+      if (!leaf || !leaf->AuxIpa || (write && !leaf->Writable)) return FALSE;
+      ipa = leaf->AuxIpa;
+      for (i = 0u; i < 4u && page < end; ++i) {
+        if ((pte->Flags & flags) != flags || pte->Allocation != allocation ||
+            pte->AllocationOffset != page - va ||
+            (poolOnly && pte->SegmentId != ADMISSION_MEMORY_POOL_SEGMENT) ||
+            !ipa || pte->NativeIpa != ipa || pte->GuestIpa != ipa)
+          return FALSE;
+        ++pte;
+        page += 0x1000ULL;
+        ipa += 0x1000ULL;
+      }
+    }
+  }
+  return TRUE;
+}
+
+/* Receipt-only, under Lock: one proof (never a cache hit). */
+static VOID AdmissionG3NativeReadyNote(ADMISSION_G3_STATE *state, UINT kind,
+    BOOLEAN runs, BOOLEAN ready, ULONGLONG bytes, LARGE_INTEGER start) {
+  const ULONGLONG ticks =
+      (ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - start.QuadPart);
+  ++state->NativeReadyStats[kind].Proofs;
+  state->NativeReadyStats[kind].Pages += (bytes + 0xfffULL) >> 12;
+  state->NativeReadyStats[kind].Ticks += ticks;
+  if (ticks > state->NativeReadyStats[kind].TicksMax)
+    state->NativeReadyStats[kind].TicksMax = ticks;
+  if (!ready) ++state->NativeReadyStats[kind].NotReady;
+  if (kind && !runs) {
+    ++state->NativeReadyFallback;
+    if (ready) ++state->NativeReadyDisagree;
+  }
+}
+#endif
+
 NTSTATUS AdmissionGpuvaG3NativeQueryEscape(ADMISSION_CONTEXT *adapter,
     const DXGKARG_ESCAPE *args) {
   APPLE_AGX_G3_NATIVE_QUERY q = {0};
@@ -1783,6 +1882,11 @@ NTSTATUS AdmissionGpuvaG3NativeQueryEscape(ADMISSION_CONTEXT *adapter,
   ULONGLONG poolPages = 0ULL, otherPages = 0ULL;
   ULONGLONG firstOther = 0ULL, firstAbsent = 0ULL;
   NTSTATUS status = STATUS_INVALID_PARAMETER;
+#if defined(ADMISSION_G3_NATIVE_READY_RUNS)
+  LARGE_INTEGER proofStart = {0};
+  UINT proofKind = 0u;
+  BOOLEAN proving = FALSE, proofRuns = FALSE;
+#endif
   /* EXP2206 receipt-only: every refusing exit names its predicate
    * (apple_agx_g3_native_query_refusal.h codes 1-48, source order). The
    * predicates, their order, statuses and outputs are the previous ones. */
@@ -1937,6 +2041,15 @@ NTSTATUS AdmissionGpuvaG3NativeQueryEscape(ADMISSION_CONTEXT *adapter,
     }
     q.Reserved2 = 0ULL;
   }
+#if defined(ADMISSION_G3_NATIVE_READY_RUNS)
+  proving = TRUE;
+  proofStart = KeQueryPerformanceCounter(NULL);
+  proofKind = InterlockedCompareExchange(&state->NativeReadyRuns, 0, 0) ? 1u : 0u;
+  proofRuns = proofKind && AdmissionG3NativeReadyRuns(p,
+      (ULONGLONG)(ULONG_PTR)allocation, q.GpuVa, q.AllocationBytes,
+      q.Write != 0u, (q.Reserved & APPLE_AGX_G3_NATIVE_QUERY_POOL_ONLY) != 0u);
+  if (proofRuns) goto Proven;
+#endif
   if (!AppleAgxGpuvaG3GraphInspectRangeAccess(&p->Graph, q.GpuVa,
           (UINT)q.AllocationBytes, q.Write != 0u, &walk)) {
     q.FailedVa = walk.Va;
@@ -1965,6 +2078,9 @@ NTSTATUS AdmissionGpuvaG3NativeQueryEscape(ADMISSION_CONTEXT *adapter,
         !AppleAgxGpuvaG3GraphTranslateVa(&p->Graph, page, &ipa) ||
         ipa != pte->NativeIpa) goto Output;
   }
+#if defined(ADMISSION_G3_NATIVE_READY_RUNS)
+Proven:
+#endif
   q.Ready = 1u;
   q.FailedVa = 0ULL;
   q.Reason = 0u;
@@ -1973,6 +2089,11 @@ NTSTATUS AdmissionGpuvaG3NativeQueryEscape(ADMISSION_CONTEXT *adapter,
         (ULONGLONG)(ULONG_PTR)allocation, q.GpuVa, q.AllocationBytes,
         q.Write | (q.Reserved << 1));
 Output:
+#if defined(ADMISSION_G3_NATIVE_READY_RUNS)
+  if (proving)
+    AdmissionG3NativeReadyNote(state, proofKind, proofRuns, q.Ready == 1u,
+                               q.AllocationBytes, proofStart);
+#endif
   RtlCopyMemory(args->pPrivateDriverData, &q, sizeof(q));
 Unlock:
   if (refusal) NQ_NOTE(refusal, status, 0x5u);
@@ -4621,6 +4742,38 @@ static BOOLEAN AdmissionG3PublishTimestampLocked(ADMISSION_CONTEXT *adapter,
   return TRUE;
 }
 
+/* Reads Wom1NativeReadyRuns for the proofs from now on and writes
+ * Wom1NativeReadyReceipt, QWORDs: 0 version, 1 bytes, 2 switch now, then the
+ * native readiness proofs made with the switch off (3-7) and on (8-12):
+ * proofs, 4-KiB pages, us, longest us, not ready; 13 proofs with the switch on
+ * that the page loop decided, 14 those it accepted (must stay 0). */
+static VOID AdmissionG3NativeReadyExport(ADMISSION_CONTEXT *adapter,
+    ADMISSION_G3_STATE *state, HANDLE key) {
+  UNICODE_STRING name;
+  LARGE_INTEGER frequency;
+  ULONGLONG words[15];
+  UINT i;
+  const BOOLEAN on = AdmissionNativeReadyRunsOn(adapter);
+  InterlockedExchange(&state->NativeReadyRuns, on ? 1 : 0);
+  (void)KeQueryPerformanceCounter(&frequency);
+  if (!ExTryToAcquireFastMutex(&state->Lock)) return;
+  words[0] = 1u; words[1] = sizeof(words); words[2] = on ? 1u : 0u;
+  for (i = 0u; i < 2u; ++i) {
+    words[3u + 5u * i] = state->NativeReadyStats[i].Proofs;
+    words[4u + 5u * i] = state->NativeReadyStats[i].Pages;
+    words[5u + 5u * i] = state->NativeReadyStats[i].Ticks * 1000000ULL /
+        (ULONGLONG)frequency.QuadPart;
+    words[6u + 5u * i] = state->NativeReadyStats[i].TicksMax * 1000000ULL /
+        (ULONGLONG)frequency.QuadPart;
+    words[7u + 5u * i] = state->NativeReadyStats[i].NotReady;
+  }
+  words[13] = state->NativeReadyFallback;
+  words[14] = state->NativeReadyDisagree;
+  ExReleaseFastMutex(&state->Lock);
+  RtlInitUnicodeString(&name, L"Wom1NativeReadyReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, words, sizeof(words));
+}
+
 /* Wom1BrokerRunReceipt: QWORDs version, bytes, pages per run (0: runs not in
  * use), runs, pages mapped by runs, pages that fell back to the single calls,
  * broker calls that left a graph uncertain (0 in a healthy boot), broker calls
@@ -4633,7 +4786,9 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return;
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
-  if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
+  if (state == NULL) return;
+  AdmissionG3NativeReadyExport(adapter, state, key);
+  if (!ExTryToAcquireFastMutex(&state->Lock)) return;
   runs[0] = 2u; runs[1] = sizeof(runs);
   runs[2] = state->Client.RunPages;
   runs[3] = state->Client.Runs;
