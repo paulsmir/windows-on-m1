@@ -481,3 +481,39 @@ run. Candidates A and D remain open.
   - TDM_CLK_DETC (0x77) is printed raw with its two 3-bit fields. Linux defines only its address, so the ratio and
     rate encoding needs the TI datasheet [hyp until then].
 - **The plans are unchanged:** `test_plans_identical_to_exp2770_source` still passes.
+
+## 9. Second offline pass (2026-12-24): what the later receipts exclude
+
+Sources read again: Asahi `mca.c`, `macaudio.c`, `tas2770.c`, `tas2770.h` (local reference), m1n1 `hw/mca.py`; receipts of
+EXP2772, EXP2774, EXP2780. No new hardware run (0.1.12.20 and sheet S-SENSE v2 were never run).
+
+**Every digital candidate of section 3 now has evidence against it:**
+
+| Candidate | Evidence | Status |
+|---|---|---|
+| Sample format, justification | DMA words fetched during play: 24 valid bits MSB-aligned, left = right, a pure 1 kHz sine (recurrence error 2.4e-7 of full scale), peak 0.1 dB below full scale | excluded |
+| Feed glitches (C) | SpkPcmRcpt v2, EXP2780: 377 chunk boundaries, 0 discontinuities, engine lead at most 30 ms of a 53 ms ring; ADMAC errors 0; MCA INTSTATE 0x1100 in every read: bit 5 (TX underflow, m1n1 mca.py) never set | excluded at the lowest volume step; the DMA data do not depend on the volume |
+| Kept firmware bits, slot masks, LSB-first, polarity (B) | EXP2774: TX_CONF reads 0x00027107 exactly, bit 11 (LSB first) and bit 10 (BCLK polarity) clear; every amp register of the Linux path reads as written | excluded |
+| BCLK ratio, rate (F) | TDM_CLK_DETC 0x43 = 256 fs at 44.1/48 kHz on both amps; no clock error latched, also at S | excluded |
+| Frame start off by one bit (B, the only mechanism found that is both loud and harsh) | see below | excluded by inference |
+
+**The frame-start argument.** The amp has one frame-start setting (TDM_CFG0 bit 0) for both directions. It sends V/I with
+offset 1 (TDM_CFG4 0x23) and listens with offset 1 (TDM_CFG1 0x03); the MCA uses bit start 1 in both directions.
+EXP2780's raw V/I words with the amps ACTIVE (16 frames, 64 words) show that the return direction is aligned to the bit:
+- one bit late would double every word and put the next slot's sign into the lowest bit: 26 of 64 words violate that;
+- one bit early would put the previous word's lowest bit into the sign, i.e. jumps of 16384: the largest word is 18.
+So the amp and the MCA agree on where the frame starts. The transmit side of the same MCA block with the same bit start is
+heard clean on the headphone link (EXP2743, EXP2748). [inference: it assumes the two offset fields count from the same edge,
+as the datasheet draws them; not a direct observation of the playback words inside the amp]
+
+**What is left**, in order:
+1. The electrical output is a correct sine and the harshness is acoustic or a matter of level: a full-scale 1 kHz tone on
+   small speakers without Asahi's equaliser, heard once, on a day without a reference (candidate A).
+2. Something inside the amplifier's output stage at that level (limiter, output stage): no live or latched flag was set at S,
+   the supply reads the same at idle; no mechanism found.
+3. A playback word error that the return direction does not show (sampling edge of the amp's receiver only).
+
+**The one measurement that separates 1 from 2 and 3:** harmonics 2..10 at the amp's own voltage sense, sheet S-SENSE v2
+(1a, 1a' at -60 dB, 1b at -40 dB or lower). A word error (3) gives tens of percent already at -60 dB; a clean result at -40 dB
+leaves 1, or 2 at S only. There is no source-level fix to make before it: our plan equals the driver that plays music on
+this machine.
