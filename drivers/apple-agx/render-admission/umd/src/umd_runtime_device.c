@@ -457,15 +457,15 @@ static HRESULT AdmissionUmdRuntimeDeviceAttach(ADMISSION_UMD_DEVICE *device) {
                                 sizeof(option)) == 1u && option[0] == '1';
   }
   {
-    /* DEFER-MAP: exactly "1" or "2"; only the D3D12 queue owner, whose entry
-     * points are serialized by one lock and which alone uses this paging
-     * queue. */
+    /* DEFER-MAP: level 2 (EXP3268) unless the word is exactly "0" (off) or
+     * "1" (maps only). Only the D3D12 queue owner, whose entry points are
+     * serialized by one lock and which alone uses this paging queue. */
     char option[2] = {0};
-    device->PagingDefer = 0u;
+    device->PagingDefer = device->BorrowedContext ? 2u : 0u;
     if (device->BorrowedContext &&
         GetEnvironmentVariableA("APPLE_AGX_DEFER_MAP_WAIT", option,
                                 sizeof(option)) == 1u &&
-        (option[0] == '1' || option[0] == '2'))
+        (option[0] == '0' || option[0] == '1'))
       device->PagingDefer = (UINT)(option[0] - '0');
   }
 #endif

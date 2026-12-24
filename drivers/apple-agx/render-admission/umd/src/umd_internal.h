@@ -223,12 +223,12 @@ typedef struct _ADMISSION_UMD_DEVICE {
 #ifdef APPLE_AGX_GPUVA_WINSYS
   /* Q18: opt-in read-only proof before a paging CPU wait; pending work waits. */
   BOOL PagingWaitCompleted;
-  /* DEFER-MAP: opt-in (APPLE_AGX_DEFER_MAP_WAIT=1, D3D12 owner only). A new
+  /* DEFER-MAP (APPLE_AGX_DEFER_MAP_WAIT, D3D12 owner only, default 2). A new
    * buffer's map returns before its paging fence; Pending is the highest
    * such fence, Done the highest paging fence a wait or poll saw reached
    * (both monotonic). AdmissionUmdGpuvaSettlePaging closes the gap. Open:
    * maps deferred and not yet known complete. The rest is receipt-only. */
-  /* 0, 1: maps only, 2 (APPLE_AGX_DEFER_MAP_WAIT=2): the buffer's MakeResident
+  /* 0: off, 1: maps only, 2: the buffer's MakeResident
    * fence too. Its map is queued behind it on the same paging queue; Pending
    * then holds either fence, so a map that returns none hides nothing. */
   UINT PagingDefer;

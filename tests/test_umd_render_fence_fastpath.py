@@ -427,7 +427,7 @@ int main() {
       const bool one = value && strcmp(value, "1") == 0;
       assert(d.PagingWaitCompleted == one);
       /* DEFER-MAP: never outside the D3D12 queue owner */
-      assert(d.PagingDefer == (!borrowed ? 0 : one ? 1 : value && strcmp(value, "2") == 0 ? 2 : 0));
+      assert(d.PagingDefer == (!borrowed ? 0 : one ? 1 : value && strcmp(value, "0") == 0 ? 0 : 2));
     }
   }
 }
