@@ -111502,3 +111502,88 @@ EXP3271 NOTE 2026-12-24T20:30:21Z (correction to the ACTUAL above):
 - Decision of the architect: EXP3271 is not repeated and not resumed. Verdict stays INCONCLUSIVE for the single factors. The set of all eight shortens the start: frames 2 + 3 were 0.9285 s with all off (p1) and 0.6420 s with all on (p2).
 - Fit of the architect over the runs so far (10 runs, p1 to p7 and earlier ones): frames 2 + 3 B with C -222 +-13 ms, A -27 +-13, D with G -38 +-17; frame time F -0.029 +-0.014 ms, E -0.007 +-0.013, H +0.007 +-0.014. No factor is worse. The own measures of C, D and G fall by 93, 77 and 55 to 70 %. B and C were never apart in p1 to p7 and the own measure of B falls only little, so B is not separated.
 - Next: package 30.0.3119.0 (1640072b9) = 3118 with all eight factors and the tile cache change on by default. One KEEP boot judges the set by its two FULL runs. The kit reads an empty receipt again for up to 60 s and waits for a lost link for up to 15 minutes; a temperature that was read and is above the limit still stops at once.
+
+EXP3272 HARDWARE BEFORE 2026-12-24T20:54:14Z:
+KIT-STD3119-1640072b9 BEFORE: candidate boot of 30.0.3119.0 over STANDING 30.0.3113.0, ONE boot, KEEP-on-pass, on the standing pair (architect order 2026-12-24).
+Candidate 30.0.3119.0 = AGX-S119-1640072b9-signed (source 1640072b9cea0746afd16a3b1141a74a5491b6c5), SHA256SUMS sha256 ebf18a1ae337515bb36c97695c0df993700da026ecb0a0df3f221497eb1e858f, build receipt 7f8bb470.
+Base = STANDING 30.0.3113.0 (BASE-3113-bench, sheet d322a09b..., source 6e3741e7dae35eeb9c98daaadf9c8d39ce6ebd5e) on the standing pair (m1n1 750619fa + Mu 170a91b4). No m1n1 change.
+Kit derived from the sealed, never run 3115 promotion kit by std3118/derive.py. Fallback pair: 3113 on m1n1 750619fa; older 3111 on m1n1 750619fa.
+
+SINGLE VARIABLE over the standing pair: the package. Package 30.0.3119.0 (1640072b9): 3118 (e5436c80e) with all eight start-up and shader factors of EXP3271 and the tile cache change on by default. Nothing else in the driver changed. 68 files changed, 5163 insertions(+), 94 deletions(-).
+Defaults that are new against 3113: paging waits deferred at level 2 (EXP3268) and
+- stream-keep (APPLE_AGX_D3D12_STREAM_KEEP, exactly 0 = off); letter A in EXP3271
+- paging-index (Wom1PagingIndexGrow, registry value, absent = on); letter B in EXP3271
+- native-ready (Wom1NativeReadyRuns, registry value, absent = on); letter C in EXP3271
+- leaf-buffer (Wom1PagingLeafBuffer, registry value, absent = on); letter D in EXP3271
+- shared-index (APPLE_AGX_SHARED_INDEX, exactly 0 = off); letter E in EXP3271
+- nest-if (APPLE_AGX_NEST_IF, exactly 0 = off); letter F in EXP3271
+- scene-fit (Wom1PrivateSceneFit, registry value, absent = on); letter G in EXP3271
+- store-direct (APPLE_AGX_STORE_DIRECT, exactly 0 = off); letter H in EXP3271
+- tile-cached (APPLE_AGX_D3D12_TILE_CACHED, exactly 0 = off); letter T in EXP3271
+
+HYPOTHESIS: 3119 passes every gate below with nothing set, runs with every change above in every program that can use it, and its mean score is at least 9991.1.
+WHY THIS HYPOTHESIS:
+1. EXP3271 (7 of 16 runs, stopped by a lost network link, no driver fault): frames 2 + 3 of the start took 0.9285 s with all eight off and 0.6420 s with all on. The set shortens the start.
+2. The fit over the runs so far finds no factor that costs time: F -0.029 +-0.014 ms per frame, E -0.007 +-0.013, H +0.007 +-0.014. B and C were never apart, so B is not judged alone; the two FULL runs judge the set.
+3. With all on the pictures at 20 and 60 s agreed with those with all off. The shared index change (E) is checked again in this boot with two dense picture runs.
+ATOMIC CONTRACT: none between the changes; each was measured alone against the others in one boot (2^(8-4), EXP3271) and is kept by its own result. They ship together because one full check of the sum is the smallest test of the package.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT and TRANSLATION: per change in the source commits up to 1640072b9cea0746afd16a3b1141a74a5491b6c5; none changes what an application or the firmware is told.
+WHAT IS STILL UNKNOWN: the changes in x64 and x86 programs, ModelViewer and the desktop, and the full score.
+
+WIN_GATE (new): every change above must show itself with nothing set: its driver line or its receipt in p1, p2 and s1 together with its work, no reject line or reject counter in any suite, run, FULL run or other program, and its receipt still in effect at the end. A bug counter that is not 0 stops the kit. The suite with 0 sets the word 0 for every change that has an environment word: 126 / 0 and none of their lines.
+DEFER_GATE (new): the driver's own lines measure-paging-defer must show level 2 and no other level in the arm64, x64 and x86 suites (1 map and 1 residency fence at least) and in p1, p2, p3 if it runs, and s1 (3 and 3 at least), with no word set. The suites run after that once more on arm64 with the word 0: 126 / 0 and no such line at all.
+REJECT_GATE (new): no reject-paging-defer line in any driver log of the kit, at least 15 logs read (three suites, the suite with 0, eight SRV runs, p1, p2, s1). f1, f2, ModelViewer, D3D11 and D3D9 write no driver log, as in every kit before: there the gates are the end state, device removed, resets, faults and dwm.exe.
+DWM_GATE (new, as KIT-DEFER): the GPU fault count of the driver receipts and the process number of dwm.exe are read before the arm64 suite and must be the same after the suite, the short runs, f1, f2, s1 and the other programs.
+PICTURE RUN s1 (new): two short runs after p1 / p2 and before the two FULL runs, s1 with the package defaults and s2 with APPLE_AGX_SHARED_INDEX=0, each with one frame at 20 s and one every 0.25 s from 58 to 62 s of the scene; each frame of s1 against the two frames around its moment in s2; more than 3 % outside in sky, nebula or belt, or a pair that cannot be judged = PICTURES_HELD: the FULL runs go on, the package stays bound, no STANDING before the architect decides at 20 and 60 s of the SCENE, counted from GravityMark's own Ready line (KIT-DEFER counted from the process start). Both must exist and not be empty or black (SHOTS_GATE). Its rate is not judged; it is one more run for POOL_EQUAL, resets and the end state. The pictures are also compared by eye.
+After s1 the driver logs of the short runs are compressed on the Mac, the original goes only after a byte compare.
+STOCKKEEP_GATE (unchanged): the registry value Wom1PoolStockKeep is absent before the boot, removed and read back at staging and absent at the start; the driver's own receipt (Wom1PoolStockEvents) must show the switch 1 after the arm64 suite and after f2. STOCK_POINT lines of p1, p2, f1, f2 are printed, not judged.
+PERF GATE (unchanged, new base): worst fps_frames of p1 and p2 against 62.551 (3113, EXP3266), at most 2.0 % lower. fps_presents is printed without a gate.
+MEMORY RULE: the threshold for a GravityMark start is 3900 MB. ONE TRIM at most (unchanged): before p1 only, when less than 3900 MB are available then (TRIM0). No trim later and no memory helper. p1 is not scored: after 3 minutes below 3900 it may start from 3500 MB, marked GM_LOWMEM.
+A p1 that was low, not VALID or not started is run once more as p1b, which then stands for p1 in every gate; the first p1 is left out of POOL_EQUAL only when its own change is nothing or LOW_MEMORY. p1b, p2, f1 and f2 are strict: not started = INCONCLUSIVE.
+SCORE RULE: mean of f1 and f2 9991.1 or more PASS; 9890.2 to 9991.1 INCONCLUSIVE_LOW: no KEEP, 3113 restaged; below 9890.2 FAIL. Reference 10092.0 (EXP3266).
+A frame above 0.2 s in mid-scene of f1 or f2 is named with its guest time (STALL_POINT); the limits stay as they are.
+SETTLE (unchanged): at least 2 minutes after the boot and 4 quiet minutes, cap 30; not quiet at the cap stops the kit.
+EDGE HOLD (unchanged): the times of the guest's Edge updater tasks are read from the guest before each start; no GravityMark process runs from 15 s before to 45 s after such a run. Unreadable = the fixed window :54:30 to :55:30. Nothing is changed in Windows.
+
+STEPS: PRE-BOOT GATE / START STOPS / INHERITED STOPS / BACKGROUND PROCESSES / TOOL PINS as KIT-STD3088 (TOOLPIN bench-tools/SHA256SUMS
+6ab43dda7f74562e3514458a8ee491ef159e447c975fc106901a511a0f506521; agx_diag_absent with no --expect; C: free >= 5120 MB). Then validity, quiet gate, settle,
+suite arm64 126 / 0, boot settle v2, perf gate p1 / p2 (RCPT_LICM role=cand against the 3119 reference, OLAUNCH, LAUNCH_POINT, ARW_RECEIPT_ABSENT), FULL f1 / f2, picture run s1, then:
+suite x64 and x86 126 / 0; suite arm64 with APPLE_AGX_DEFER_MAP_WAIT=0 and APPLE_AGX_D3D12_STREAM_KEEP=0 and APPLE_AGX_SHARED_INDEX=0 and APPLE_AGX_NEST_IF=0 and APPLE_AGX_STORE_DIRECT=0 and APPLE_AGX_D3D12_TILE_CACHED=0 126 / 0; steps SRV1 SRV2 eight times, 7 / 0 each: switch 0 on arm64 x3, x64, x86 and default (on) on arm64 x3; D3D11 smoke 600 of 600 frames; D3D9 6 / 6 (x86);
+ModelViewer 45 s alive, closed with code 0, no device-removed text (887a0005); application errors 0 and dwm faults 0; then the clean end.
+COMPILE REFERENCE (unchanged): ref/gm-receipts-3111.json (sha256 40619214d69d56dff738ca9d38d823efdc175b407bbe1998db319aaeeae6a27a). No compiler file differs, so every row must be as in 3111 and 3113. 177 compute rows, JUDGED.
+LEVER GATE (unchanged), p1 and p2, no word set: P: the planet's pixel shader has 5842 instructions, 231 half registers, 448 threads, 40428 bytes. N: exactly the five kernels 7aa43c6c, 0f399815, 082ae247, fc968f7a, 4b58caf5 with the code hashes of the offline compiler. C: every barrier row has mode 0x301.
+TRI GATE (unchanged): p1 and p2 print TRI_GATE with rows and cleared above 0, with no variable set.
+REFILL GATE (unchanged): Wom1PoolStockRefillReceipt from after the arm64 suite to after f2: switch word 1 / 1, refills and made above 0, with the value absent.
+MAP_RUN GATES (unchanged): BRUN_GATE after the arm64 suite, the short runs, f1, f2 and the other programs: version 2, 48 pages per run, runs above 0, fallback 0, uncertain 0.
+PARALLEL SLAB GATES: PSLAB_GATE after the short runs, f1, f2 and the other programs: 3 helpers, stocks above 0, failures 0, the longest DispatchToWorker since boot at most 100 ms; unused slabs are
+printed and fail only above 1 % of the stocked slabs, 8 always allowed (EXP3257 had 1 of 2872 from boot on; such a slab goes back to Windows, AdmissionPoolReadyDrain).
+SWITCHES: Wom1PoolParallel, Wom1PoolStockAhead, Wom1PoolStockRefill, Wom1PoolStockKeep, Wom1Ov5TaWaiver, Wom1BrokerRun absent before the boot (counted), removed and read back at staging; an unreadable key stops the kit.
+NOT JUDGED, printed only: compute ...b6ed2427, ...5f2de6d5, ...e8359f40 and the planet fragment shader ...e22a5191 in the reference check (the LEVER GATE judges the planet).
+The old witness file (sha256 8c4bc02ca6339d6ae656329102acced412c61a02d3af2ea6cbd47ccecbac4659) is used only by the self-test.
+LAUNCH RULE (unchanged, architect 2026-12-24, sha256 eed1527dc1c18c60fa82230641a319931df0843e0736e167558a0615c4b1bcfe): p1 span <= 10572.0 ms (10322.0 + 250, unchanged); compile work <= 2838 ms = sum over
+the compute kernels of the minimum over p1 and p2 of (shader-stats row minus root-views row of the same thread). Only when it is above 2838, one more logged short run p3 follows and the minimum over all three is final.
+Otherwise LAUNCH_FAIL. The old sum is printed, not judged. Known values: EXP3252 2426.4, EXP3259 2680.0, EXP3260 2731.1.
+POOL_EQUAL (unchanged): a LOW_MEMORY-only first-run change is INCONCLUSIVE; any other change is POOL_FAIL.
+Portal 2 is NOT CHECKED (no Steam permission; exclusive fullscreen at 2560x1600, present word 06400a00, is the open defect D1 on 3113 too), so the quota class
+8876017c is not checked either. CS NOT_RUN. The verdict line says: Portal 2 not checked, D1 open.
+KEEP: every gate PASS -> 3119 stays bound, read back against the candidate sheet and the package guard. STANDING.json is not written by the kit.
+FAILURE CRITERIA: any KIT_STOP; reset / TDR / BUGCHECK / WER; any gate above not PASS; LAUNCH_FAIL; POOL_FAIL; a failed read-back.
+Any FAIL or INCONCLUSIVE -> 3113 restaged from BASE-3113-bench: end=RESTAGED_3113; a failed restage -> RESTAGE_FAILED. Guest unreachable -> end=NONE.
+RECOVERY: RESTAGE_FAILED or an unreachable guest -> bench recovery to STANDING 3113 (BASE-3113-bench); 3111 on m1n1 750619fa (BASE-3111-bench) as the older one.
+EXTRA RUN (unchanged), only after a KEEP: when the verdict is written and read back, one more short GravityMark run with agx_segstats beside it (every 200 ms for 115 s): limit, peak and last use of the local memory (WDDM segment 2, limit 311 MiB) and of the pool. Its own process and log folder (evidence/extra). It cannot change the KEEP; a reset, a 4101 or a bugcheck in it is printed (HEALTH_CHANGED) and reported at once.
+REPORTED, NOT JUDGED: the two FULL scores one by one, the mean against 10092.0 (EXP3266), STOCK_POINT, DEFER_POINT, the old sum of the compile times, planet_ms, map_ms, alloc_ms, the refused count, p2 launch numbers, shaders without an offline reference row, the two ModelViewer pictures (compared by eye), EXTRA_RUN.
+REAL-LOG TABLE: end mode on the real EXP3146 / EXP3141 / EXP3142 logs with the new gate lines added; application judges on the real EXP3223 and EXP3225 output.
+THREE-TRAP SWEEP: as KIT-STD3088. SELFTEST: selftest/run-selftest.sh. Evidence EXP<N>-std.
+Run: CAND_DIR=<experiments>/AGX-S119-1640072b9-signed/package bash promo-boot.sh <N> <prevN> <prevDir> <before-file>
+
+BENCH ADDENDUM (EXP3272):
+- Kit KIT-STD3119-1640072b9 SHA256SUMS 5e02fc3e9d074f0eed3576ec92e2eb1fc5db2fbff2bae1cecfd6cf3173c928c5 (bench re-verify bad 0, no .pyc); selftest on a hash-verified writable copy (result in the start report; rerun after the chain end if a kit ends during it). Candidate AGX-S119-1640072b9-signed/package, SHA256SUMS ebf18a1ae337515bb36c97695c0df993700da026ecb0a0df3f221497eb1e858f. Run: CAND_DIR=<experiments>/AGX-S119-1640072b9-signed/package promo-boot.sh 3272 3271 EXP3271-fa (chain3272, genchain v6 + netgate_insert.py, no bridge).
+- Guest: the EXP3271-fa guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
+- Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
+- EXP3271 lost its wired link because the Ethernet cable had come off (the owner, passed on by the architect). In this kit an empty receipt after a run is read again for up to 60 s and a lost link is waited for up to 15 minutes; a value that was read is judged at once, as before. Tested with a flapping link in the dry boot.
+- Build: MSVC 17.14 pin, stack frames 4 of 4, copy on the builder equal. Host suites on 1640072b9: exactly the five known NEW.
+- Two dense picture runs after p1 and p2 and before the FULL runs: package defaults, then APPLE_AGX_SHARED_INDEX=0. They are not judged for speed. More than 3 % difference in sky, nebula or belt, or a pair that cannot be judged, is PICTURES_HELD: 3119 stays bound and the architect decides.
+- CORRECTION to two lines of the kit text above (the sealed kit is unchanged, the gates are right). ATOMIC CONTRACT: the factors were not each measured alone; 7 of 16 runs of EXP3271 were done, none of the factors costs time, B and C were never apart, so B has no result of its own, and the tile cache change was not measured. The two FULL runs judge the set. COMPILE REFERENCE: the kit judges against ref/gm-receipts-3119.json, the architect's offline compiler rows with E, F and H on, not against the 3111 file.
+- The picture runs s1 and s2 come before the FULL runs f1 and f2.
+- The compile gates of this kit were tried on the real driver log of EXP3271 p2 (all eight on, tile cache off): reference check, levers, launch, triangle merging and deferred waits pass.
+- Launcher launch-kbd3272.sh sha256 d81252695fd6ec62 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f0e27f2c3.
