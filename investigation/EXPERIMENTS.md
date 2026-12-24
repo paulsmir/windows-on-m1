@@ -110475,3 +110475,18 @@ BENCH ADDENDUM (EXP3256):
 - Guest: the EXP3255-ov guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[Error/CM_PROB_FAILED_INSTALL] drv=[]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3256.sh sha256 b02c519151b6e18d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 555e37638.
+
+EXP3256 HARDWARE ACTUAL 2026-12-24T01:16:41Z: LOSS. The geometry overlap is applied on every planet render and makes every frame longer: mean frame time 10 to 160 s +0.713 ms, mean score 9721.0 to 9334.0 (-3.98 %). It stays off. No GPU reset. 3104 is staged again.
+- Chain: KIT_LAUNCH_ACTUAL 23:54:47Z, BOOTQ_SETTLE PASS 00:16:22Z, result 01:13:52Z, CHAIN3256_END rc=9 01:15:49Z. Kit KIT-OV3106d-f8a505e9b (a48ef3b2), package 5d9933cc (30.0.3106.0), SETTLE_M=2, SETTLE_N=4. Evidence .local/experiments/EXP3256-ov/evidence.
+- Two starts were held before the kit launch and used no boot: CHAIN3256_HOLD 23:48:08Z (Windows Update worker in the guest) and ARM3256_HOLD 23:48:55Z (a compile on the Mac).
+- rc=9 is a known false stop: the last check read the reset count of post-par, a step name of the parent kit that this kit never fetches. It came after the result line. The same facts at the end of step ov: resets 0, event 4101 0, bugcheck lines 0, crash dumps 2 as at the boot.
+- Mean frame time 10 to 160 s in ms: off 16.978 / 16.983 / 17.016 (p1 p4 p5), on 17.759 / 17.667 / 17.689 (p2 p3 p6). 10 to 70 s: off 16.401 / 16.400 / 16.416, on 17.192 / 17.084 / 17.107, difference +0.722.
+- Scores: off 9731 / 9721 / 9711, on 9308 / 9353 / 9341. With the UMD log: p0 off 9701, r0 on 9376. The off runs against the accepted 9683.5 (another boot, no gate): +0.39 %.
+- Frame 2 + frame 3 in s: off 1.230 / 1.275 / 1.259, on 1.311 / 1.246 / 1.292. Frames over 100 ms after the first 10 s: 0 in all eight runs.
+- APPLIED in r0: position 2 of measure-d3d12-ta-proof free in 9340 of 9340 renders. Position 0: free 1, driver launch 4, folded 9339. Position 1: free 3, folded 9337. Position 3: free 9337.
+- Waiver receipt per run, Considered / Waived / Placed / CLASS / NOT_FLAGGED / Deferred: r0 76152 / 18669 / 18669 / 38753 / 18730 / 56325, p2 75565 / 18533 / 18533 / 38450 / 18582 / 54010, p3 75261 / 18615 / 18615 / 37966 / 18680 / 56580, p6 75133 / 18585 / 18585 / 37891 / 18657 / 55346. No other refusal. All zero in the four off runs.
+- Compile rows of p0 and r0: same, 0 differences of 177.
+- With the switch on: suites 126 / 0 on arm64, x64 and x86, SRV steps 7 / 0 in all eight processes, KEEPCHECK PASS (D3D11 ok, D3D9 6/0, ModelViewer alive after 45 s). ModelViewer against its EXP3252 picture mv-20: 22 and 22 pixels of 1511969 inside the scene differ.
+- Picture pairs p0 / r0 at 20, 60, 110 and 150 s: the architect found the geometry intact; the brightness differs because r0 is about 3 s ahead in the scene.
+- WHAT THIS DOES NOT SAY: which part of the frame gets longer with the overlap. No trace was taken.
+- NEXT: package 30.0.3108.0 with triangle merging, stock refill and early break in one boot, overlap off.
