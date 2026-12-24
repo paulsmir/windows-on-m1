@@ -111327,3 +111327,17 @@ BENCH ADDENDUM (EXP3268):
 - Guest: the EXP3266-std guest after its rollback. Pre-kit net gate: exactly "NETGATE eth=[Up] appl0002=[OK/CM_PROB_NONE] drv=[30.0.3113.0]" at chain start and right before the kit launch; anything else = HOLD, no kit, guest left running. Network loss mid-kit = STOP, guest left running, architect told. Pre-arm copy test (copytest.sh: two 14,291,968-byte copies, each <= 20 s).
 - Leftovers: postchain.sh / leftcheck.sh at the chain end before any next start. Times per the 2026-12-06 standard; settle window from settlewin2.sh; per-arm host table (armhost.py). Wi-Fi: not connected (driver scan returns 0 BSS). Standing item, not judged.
 - Launcher launch-kbd3268.sh sha256 b2dc793fc7a76d7b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f25c32726.
+
+EXP3268 HARDWARE ACTUAL 2026-12-24T16:37:40Z: PASS. With APPLE_AGX_DEFER_MAP_WAIT=2 frames 2 + 3 of GravityMark take 124.5 ms less than with it unset. 3114 is not standing; 3113 is staged again.
+- Launch 15:08:44Z, chain end 16:36:47Z, rc=0. Kit KIT-DEFER-5ff6477f2 (044b5b0f), package AGX-S114-5ff6477f2-signed (08eaa915), m1n1 750619fa, Mu 170a91b4.
+- Result: d=-124.5 ms, se=15.5, mean 1064 to 939 ms; the registered limits were 60 ms and 2.5 errors. No foreground stock time in any of the 16 runs, so the raw and the adjusted number are the same.
+- Unset 1.050 1.091 1.065 1.074 1.059 1.059 1.039 1.075 s; 2: 0.951 0.945 1.003 0.952 0.858 0.926 0.959 0.923 s. The slowest run at 2 is faster than the fastest unset run.
+- fps_frames 62.459 to 62.588, +0.21 % (se 0.06 %), short runs of about 100 s of process time. No FULL run in this kit, so no score.
+- Receipts: level 2 in every run at 2, no measure-paging-defer line in an unset run, 637 to 656 maps and as many residency fences deferred by the end of frame 3. At 2 the closing waits still took 132.3 to 236.2 ms in frames 2 + 3. Paging waits of 10 ms and more: 80 to 93 ms in the unset runs, 0 at 2.
+- Suites arm64: unset and 2 both 126 PASS / 0 FAIL, no reject-paging-defer. The fallback 1 was not used. All 16 judged runs VALID at the first try, no repeat.
+- Settle passed after 1078 s of waiting. One trim, before q0: 3628 MB available, 4079 MB after it.
+- Pictures, compared by the architect: clean. The 20 s pair shows the same view. The 60 s pair does not: 109 s against 107 s remaining, with a scene cut between, because the kit counts from the process start. The next kit takes the time from the scene.
+- Loading, read afterwards and not judged: first driver line to frame 1 is 7.448 s unset and 7.455 s at 2, d +0.007 s, se 0.077. GravityMark's own ready time: mean 8.737 s and 8.725 s. The slow q0 (12.0 s) was the first process of the boot.
+- Health: GPU faults 0, resets 0, tdr4101 0, bugcheck lines 0, dwm.exe the same process throughout, no new crash dump, clean end.
+- END: 3113 staged, 3114 removed, binds at the next boot; until then APPL0002 has no driver. Guest reachable.
+- Verdict: confirmed. Next, by the order: 2 becomes the default in the next package, which needs its own KEEP kit with FULL runs.
