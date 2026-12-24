@@ -111637,3 +111637,10 @@ EXP3273 HARDWARE ACTUAL 2026-12-24T22:07:06Z: FAIL at "display on". Display off 
 - Verdict: hypothesis rejected for display on; confirmed for display off. No unattended step may turn the display off until a wake without a person is proven.
 - Recovery: none needed, no restart. GPU 30.0.3119.0 stays loaded. The reset count of this boot is 1 from now on.
 - Evidence: .local/experiments/EXP3273-display-cycle (receipts asleep and awake, dwm.txt, look-awake.txt, m1n1 log tails).
+
+EXP3273 NOTE 2026-12-24T22:08:55Z: observation of the owner, relayed by the architect, and evidence found after the ACTUAL. The verdict in short: wake yes, picture defect, one GPU reset.
+- The owner woke the Air with the trackpad or mouse (event 507 names Input Touchpad). During the sleep the last picture stayed on the panel, not black, and without backlight. On waking artifacts appeared first, then the lock screen. What exactly he means by no backlight is still being asked.
+- Correction to the ACTUAL: the dump of LiveKernelEvent 117 exists. Windows had moved it to its report queue. Copied read only, original left in the guest: WATCHDOG-20261224-2303.dmp, 284657 bytes, SHA-256 c32470505664f73805c0f52d46efcb5b9b21433bca1095f4ac92dfd1d27c2c41, same sum in the guest.
+- Event 506 gives the reason SC_MONITORPOWER. Event 507 gives a duration of 401.1 s, no low-power (DRIPS) residency, AC power, lid open.
+- LogonUI was gone at 22:08Z, so the session is unlocked.
+- Evidence added: events-wake-and-net.txt, dump2.txt, Report.wer, m1n1-tail-2156-now.log in .local/experiments/EXP3273-display-cycle.
