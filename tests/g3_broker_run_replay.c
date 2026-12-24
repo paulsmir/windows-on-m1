@@ -60,7 +60,10 @@ typedef void VOID;
 typedef struct { ULONGLONG GuestIpaAddress, Bytes; } ADMISSION_SCANOUT_MEMORY_VIEW;
 typedef struct { int unused; } ADMISSION_CONTEXT, ADMISSION_G3_PAGING_FAILURE,
     ADMISSION_BACKEND_MEMORY_VIEW;
-typedef struct { unsigned Granule; } ADMISSION_POOL_PRIVATE;
+typedef struct { unsigned Granule; void *Slab; ULONGLONG Ipa; } ADMISSION_POOL_PRIVATE;
+typedef union { long long QuadPart; } LARGE_INTEGER;
+typedef int LONG;
+typedef size_t SIZE_T;
 typedef struct {
   UINT Valid, Zero, CacheCoherent, NoExecute, LargePage, PhysicalAdapterIndex;
   UINT PageTablePageSize, SystemReserved0, Reserved, Segment, ReadOnly;
@@ -80,15 +83,20 @@ typedef struct _SHADOW {
 } ADMISSION_G3_TABLE_SHADOW;
 enum { AdmissionG3PagingFailureLeafGraph = 7,
        ADMISSION_G3_PRIVATE_STAT_MAPPED_PAGES = 0,
-       ADMISSION_G3_PRIVATE_STAT_UNMAPPED_PAGES };
+       ADMISSION_G3_PRIVATE_STAT_UNMAPPED_PAGES,
+       ADMISSION_G3_PRIVATE_STAT_HEAP_GROW };
 typedef struct {
   ADMISSION_CONTEXT *Adapter;
   APPLE_AGX_GPUVA_V5_CLIENT Client;
-  ULONGLONG SystemGroups[8], UnpublishedGroups[32], PrivateStats[2];
+  ULONGLONG SystemGroups[8], UnpublishedGroups[32], PrivateStats[3];
   ULONGLONG Omitted, GcGroups;
   ADMISSION_OMITTED_EVENT LastOmitted;
   APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork;
+  LONG TvbMapRuns;
+  struct { ULONGLONG Steps, Pages, Us, UsMax, Runs, Refused; } TvbGrowth[2];
+  ULONG TvbGrowthReason;
 } ADMISSION_G3_STATE;
+typedef struct { ULONGLONG Generation; UINT Blocks; } APPLE_AGX_G3_PRIVATE_MANAGER;
 typedef struct {
   APPLE_AGX_GPUVA_G3_GRAPH Graph;
   APPLE_AGX_G3_NATIVE_CACHE NativeReady;
@@ -97,6 +105,9 @@ typedef struct {
   UINT CpuOnlyMappings, OsProcessId, Poisoned;
   ULONGLONG TvbLeafIpa[APPLE_AGX_G3_TVB_LEAVES];
   ADMISSION_POOL_PRIVATE *TvbLeases;
+  ULONGLONG TvbVa, PrivateLeafIpa;
+  APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
+  APPLE_AGX_G3_TVB_STATE Tvb;
 } ADMISSION_G3_PROCESS;
 
 struct call { AGX_GPUVA_V5_REQUEST q; unsigned status, completed; };
@@ -117,6 +128,8 @@ struct world {
   ADMISSION_G3_TABLE_SHADOW shadow[2];
   ADMISSION_POOL_PRIVATE leases[APPLE_AGX_G3_TVB_WINDOW_BLOCKS *
                                 APPLE_AGX_G3_TVB_GRANULES_PER_BLOCK];
+  unsigned takes_left, held, used_pages; /* takes_left ~0u: no refusal */
+  bool destroyed;               /* the graph's grants and tables are revoked */
 };
 static struct world *W;
 static bool request_powered = true, gpuva_capacity_reported = true;
@@ -267,14 +280,59 @@ static UINT AdmissionG3TvbEnsureLeaf(ADMISSION_G3_PROCESS *p,
 static BOOLEAN AdmissionMemoryPoolTvbTake(ADMISSION_CONTEXT *a,
     ADMISSION_POOL_PRIVATE *lease, ULONGLONG *ipa) {
   (void)a;
+  *ipa = 0u;
+  assert(!lease->Granule);
+  if (!W->takes_left) return FALSE;
+  if (W->takes_left != ~0u) --W->takes_left;
   lease->Granule = 1u;
-  *ipa = TVB_BASE + (ULONGLONG)(lease - W->leases) * APPLE_AGX_G3_TVB_GRANULE_BYTES;
+  lease->Slab = lease;
+  lease->Ipa = *ipa = TVB_BASE +
+      (ULONGLONG)(lease - W->leases) * APPLE_AGX_G3_TVB_GRANULE_BYTES;
+  ++W->held;
   return TRUE;
 }
+/* A granule goes back to Windows only when no page table names it. */
 static BOOLEAN AdmissionMemoryPoolTvbGive(ADMISSION_CONTEXT *a,
     ADMISSION_POOL_PRIVATE *lease) {
-  (void)a; assert(lease->Granule); lease->Granule = 0u; return TRUE;
+  (void)a;
+  assert(lease->Granule);
+  if (!W->destroyed)
+    for (unsigned t = 0; t < 9u; ++t)
+      for (unsigned i = 0; i < 2048u; ++i) {
+        const uint64_t pa = W->f->pages[t][i] & UINT64_C(0xffffffc000);
+        assert(!(W->f->pages[t][i] & 1u) || pa < lease->Ipa ||
+               pa >= lease->Ipa + APPLE_AGX_G3_TVB_GRANULE_BYTES);
+      }
+  lease->Granule = 0u;
+  lease->Slab = NULL;
+  --W->held;
+  return TRUE;
 }
+static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *frequency) {
+  static long long now;
+  LARGE_INTEGER v;
+  if (frequency) frequency->QuadPart = 1000000;
+  v.QuadPart = ++now;
+  return v;
+}
+static ULONGLONG clock_ms = 1000u;
+static ULONGLONG AdmissionG3TvbNowMs(VOID) { return clock_ms; }
+static LONG InterlockedCompareExchange(LONG *p, LONG value, LONG compare) {
+  const LONG old = *p;
+  if (old == compare) *p = value;
+  return old;
+}
+static ULONG AdmissionG3TvbUsedPages(const ADMISSION_G3_PROCESS *p) {
+  (void)p; return W->used_pages;
+}
+static NTSTATUS AdmissionG3GrowPrivateHeap(ADMISSION_G3_PROCESS *p,
+    ADMISSION_BACKEND_MEMORY_VIEW *view, UINT blocks, UINT *offset) {
+  (void)p; (void)view; (void)blocks; (void)offset; assert(0); return -1;
+}
+static BOOLEAN AdmissionMemoryPoolTvbStock(ADMISSION_CONTEXT *a, ULONGLONG n) {
+  (void)a; (void)n; return FALSE;
+}
+static void AdmissionMemoryPoolTvbStockEnd(ADMISSION_CONTEXT *a) { (void)a; }
 /* KMD_FUNCTIONS */
 
 static void open_process(struct world *w, unsigned n, uint64_t root, uint64_t l1,
@@ -334,6 +392,7 @@ static struct world *open_world(bool runs, bool old_broker) {
   open_process(w, 1u, Q_ROOT, Q_L1, Q_L2);
   assert(AppleAgxGpuvaG3GraphRegisterTable(&w->process[0].Graph, P_ROOT2, 2u));
   w->process[0].TvbLeafIpa[0] = P_ROOT2;
+  w->takes_left = ~0u;
   return w;
 }
 
@@ -847,6 +906,192 @@ static void tlb_failure(unsigned failures, bool kept) {
   close_world(w);
 }
 
+/* TVB window growth: the actual Grow, MapBlocks, Release and ReturnLeases. One
+ * world maps block by block (Wom1TvbMapRuns off), the other in larger runs. */
+static struct world *open_growth(int on) {
+  struct world *w = open_world(true, false);
+  ADMISSION_G3_PROCESS *p = &w->process[0];
+  assert(hv_agx_gpuva_v5_configure_system_backings(&w->f->broker, 20000u) ==
+         HV_AGX_GPUVA_V5_OK);
+  assert(AppleAgxGpuvaG3GraphRegisterTable(&p->Graph, Q_DATA, 2u));
+  p->TvbLeafIpa[1] = Q_DATA;
+  p->TvbVa = 0x2000000u;
+  p->PrivateLeafIpa = 1u;
+  p->PrivateManager.Generation = 1u;
+  p->PrivateManager.Blocks = APPLE_AGX_G3_TVB_FLOOR_BLOCKS;
+  w->state.TvbMapRuns = on;
+  return w;
+}
+
+static void grow(struct world *w, unsigned used_pages) {
+  ADMISSION_BACKEND_MEMORY_VIEW view = {0};
+  W = w;
+  w->used_pages = used_pages;
+  AdmissionG3TvbGrow(&w->process[0], &view, 32u);
+}
+
+/* Blocks, leases and page tables agree with each other. */
+static void growth_state(struct world *w) {
+  ADMISSION_G3_PROCESS *p = &w->process[0];
+  const unsigned n = p->Tvb.LeaseBlocks;
+  unsigned i, j;
+  assert(p->PrivateManager.Blocks == APPLE_AGX_G3_TVB_FLOOR_BLOCKS + n);
+  if (p->Poisoned) return;
+  assert(w->held == 2u * n);
+  for (i = 0; i < 512u; ++i) {
+    assert(w->leases[2u * i].Granule == (i < n) &&
+           w->leases[2u * i + 1u].Granule == (i < n));
+    for (j = 0; j < 8u; ++j) {
+      const APPLE_AGX_GPUVA_G3_NODE *l = AppleAgxGpuvaG3GraphLeaf(&p->Graph,
+          p->TvbLeafIpa[i / 256u], i % 256u * 8u + j);
+      assert(!l == (i >= n));
+      if (l) assert(l->Writable && l->AuxIpa ==
+                    w->leases[2u * i + j / 4u].Ipa + j % 4u * 0x4000u);
+    }
+  }
+}
+
+static void same_growth(struct world *off, struct world *on) {
+  growth_state(off);
+  growth_state(on);
+  assert(memcmp(&off->process[0].Tvb, &on->process[0].Tvb,
+                sizeof(off->process[0].Tvb)) == 0);
+  assert(off->held == on->held);
+  /* The runs also clear the untouched blocks of a refused run. */
+  assert(on->state.PrivateStats[1] >= off->state.PrivateStats[1]);
+  on->state.PrivateStats[1] = off->state.PrivateStats[1];
+  same_state(off, on, true);
+}
+
+static void release(struct world *w) {
+  W = w;
+  assert(AdmissionG3TvbRelease(&w->process[0]));
+  assert(!w->held && !w->process[0].Tvb.LeaseBlocks &&
+         w->process[0].PrivateManager.Blocks == APPLE_AGX_G3_TVB_FLOOR_BLOCKS);
+  assert(AdmissionG3TvbReturnLeases(&w->process[0]));
+  growth_state(w);
+}
+
+static void growth_whole(void) {
+  struct world *off = open_growth(0), *on = open_growth(1);
+  unsigned before[2] = {off->count, on->count};
+  grow(off, 720u); grow(on, 720u); /* 540 blocks: 508 of the window, two leaves */
+  assert(off->process[0].PrivateManager.Blocks == 540u);
+  same_growth(off, on);
+  /* 256 blocks in 43 runs and 252 in 42; page for page the same mapping. */
+  assert(off->count - before[0] == 508u && on->count - before[1] == 85u);
+  assert(off->state.TvbGrowth[0].Steps == 1u && off->state.TvbGrowth[0].Pages == 4064u &&
+         off->state.TvbGrowth[0].Runs == 508u && !off->state.TvbGrowth[1].Steps);
+  assert(on->state.TvbGrowth[1].Steps == 1u && on->state.TvbGrowth[1].Pages == 4064u &&
+         on->state.TvbGrowth[1].Runs == 85u && on->state.TvbGrowth[1].Us &&
+         !on->state.TvbGrowth[0].Steps && !on->state.TvbGrowth[1].Refused);
+  printf("growth of 508 blocks: %u calls off, %u on\n", off->count - before[0],
+         on->count - before[1]);
+  /* Nothing is due, and nothing grows under a job. */
+  grow(on, 720u);
+  assert(on->state.TvbGrowth[1].Steps == 1u);
+  on->process[0].Graph.JobInFlight = 1u;
+  grow(on, 1000u);
+  on->process[0].Graph.JobInFlight = 0u;
+  assert(on->process[0].PrivateManager.Blocks == 540u);
+  release(off); release(on);
+  same_growth(off, on);
+  /* Switched off, the next growth is the old one again. */
+  on->state.TvbMapRuns = 0;
+  before[1] = on->count;
+  grow(off, 720u); grow(on, 720u);
+  assert(on->count - before[1] == 508u && on->state.TvbGrowth[0].Runs == 508u);
+  same_growth(off, on);
+  release(off); release(on);
+  close_world(off); close_world(on);
+}
+
+/* No memory after n granules (also a stopping pool), then memory again. */
+static void growth_no_memory(void) {
+  for (unsigned n = 0; n < 40u; ++n) {
+    struct world *off = open_growth(0), *on = open_growth(1);
+    struct world *w[2] = {off, on};
+    for (unsigned i = 0; i < 2u; ++i) {
+      w[i]->takes_left = n;
+      grow(w[i], 66u);
+      assert(w[i]->process[0].PrivateManager.Blocks == (n / 2u < 18u ? 32u + n / 2u : 50u));
+    }
+    same_growth(off, on);
+    for (unsigned i = 0; i < 2u; ++i) { w[i]->takes_left = n; grow(w[i], 200u); }
+    same_growth(off, on);
+    for (unsigned i = 0; i < 2u; ++i) {
+      w[i]->takes_left = ~0u;
+      clock_ms += APPLE_AGX_G3_TVB_RETRY_MS;
+      grow(w[i], 200u);
+      assert(w[i]->process[0].PrivateManager.Blocks == 150u);
+    }
+    same_growth(off, on);
+    release(off); release(on);
+    close_world(off); close_world(on);
+  }
+}
+
+/* m1n1 refuses page n: the blocks before it stay, the rest goes back. */
+static void growth_refused_page(void) {
+  for (unsigned n = 0; n < 120u; ++n) {
+    struct world *off = open_growth(0), *on = open_growth(1);
+    struct world *w[2] = {off, on};
+    for (unsigned i = 0; i < 2u; ++i) {
+      w[i]->f->blocked_ipa = TVB_BASE + (uint64_t)n * 0x4000u;
+      grow(w[i], 100u);
+      assert(w[i]->process[0].PrivateManager.Blocks == 32u + n / 8u &&
+             w[i]->process[0].Tvb.LastReason == APPLE_AGX_G3_TVB_FAIL_MAP &&
+             w[i]->state.TvbGrowth[i].Refused == 1u);
+    }
+    same_growth(off, on);
+    for (unsigned i = 0; i < 2u; ++i) {
+      w[i]->f->blocked_ipa = 0u;
+      clock_ms += APPLE_AGX_G3_TVB_RETRY_MS;
+      grow(w[i], 100u);
+      assert(w[i]->process[0].PrivateManager.Blocks == 75u);
+    }
+    same_growth(off, on);
+    release(off); release(on);
+    close_world(off); close_world(on);
+  }
+}
+
+/* A lost run in the middle: the process is poisoned and keeps every granule
+ * until the graph is destroyed; the counted blocks are the proven ones. */
+static void growth_lost_run(void) {
+  struct world *w = open_growth(1);
+  ADMISSION_G3_PROCESS *p = &w->process[0];
+  uint64_t token = 0;
+  grow(w, 66u);
+  assert(p->PrivateManager.Blocks == 50u);
+  assert(hv_agx_gpuva_v5_lease(&w->f->broker, 1u, 1u, 9u, &token) == 0);
+  w->fail_tlb = 1u;
+  grow(w, 200u);
+  assert(p->Graph.Uncertain && p->Poisoned && p->PrivateManager.Blocks == 50u &&
+         p->Tvb.LeaseBlocks == 18u && w->held == 36u + 12u);
+  growth_state(w);
+  grow(w, 400u);
+  assert(w->held == 48u);
+  assert(!AdmissionG3TvbRelease(p) && w->held == 48u);
+  w->destroyed = true; /* what DestroyStorage proves before it returns them */
+  assert(AdmissionG3TvbReturnLeases(p) && !w->held);
+  close_world(w);
+}
+
+/* A broker with shorter runs, and one without. */
+static void growth_short_runs(void) {
+  static const unsigned pages[6] = {0u, 8u, 15u, 16u, 20u, 47u};
+  for (unsigned n = 0; n < 6u; ++n) {
+    struct world *off = open_growth(0), *on = open_growth(1);
+    off->state.Client.RunPages = on->state.Client.RunPages = pages[n];
+    grow(off, 400u); grow(on, 400u);
+    assert(on->process[0].PrivateManager.Blocks == 300u);
+    same_growth(off, on);
+    release(off); release(on);
+    close_world(off); close_world(on);
+  }
+}
+
 #ifdef APPLE_AGX_NATIVE_STAGING
 static void native_staging(void) {
   struct world *w = open_world(true, false);
@@ -881,6 +1126,11 @@ int main(void) {
   large_then_small(true);
   leaf_buffer_memory();
   old_broker_sequence();
+  growth_whole();
+  growth_no_memory();
+  growth_refused_page();
+  growth_lost_run();
+  growth_short_runs();
 #ifdef APPLE_AGX_NATIVE_STAGING
   native_staging();
 #endif
