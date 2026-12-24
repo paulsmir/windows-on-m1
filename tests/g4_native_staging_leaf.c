@@ -109,6 +109,7 @@ typedef struct {
   ADMISSION_OMITTED_LEAVES OmittedLeaves;
   ADMISSION_NATIVE_PTE_REFUSAL NativePteRefusal;
   ULONGLONG SystemGroups[8], UnpublishedGroups[32];
+  APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork;
   struct { UINT RunPages; } Client;
 } STATE;
 typedef struct {

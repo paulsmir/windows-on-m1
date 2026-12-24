@@ -80,6 +80,7 @@ typedef struct _ADMISSION_G3_STATE {
   /* Cached, physically contiguous broker mailbox page (NULL: MMIO window). */
   PVOID Mailbox;
   APPLE_AGX_GPUVA_G3_REGISTRY Registry;
+  APPLE_AGX_GPUVA_G3_LEAF_WORK LeafWork;
   APPLE_AGX_G3_PRIVATE_POOL PrivatePool;
   ULONGLONG NextProcessId;
   ULONG ProcessCount;
