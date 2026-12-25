@@ -567,7 +567,8 @@ int AgxWin32AsahiBlitWithShader(struct pipe_context *pctx,const struct pipe_blit
   agx_legalize_compression(ctx,agx_resource(info->src.resource),info->src.format);
   if(ctx->any_faults) return 0;
   agx_flush_writer(ctx,agx_resource(info->dst.resource),"Blit");
-  agx_blitter_save(ctx,ctx->blitter,ASAHI_BLIT|ASAHI_DISABLE_RENDER_COND);
+  /* no ASAHI_DISABLE_RENDER_COND: the blitter turns off only a saved condition */
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_BLIT);
   struct agx_query *counter=swap_ps_invocations(ctx,NULL);
   util_blitter_blit(ctx->blitter,info,shader);
   swap_ps_invocations(ctx,counter);

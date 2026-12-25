@@ -165,6 +165,53 @@ int main(int argc,char **argv) {
                     ran=subprocess.run([str(exe),str(mode)],capture_output=True,text=True)
                     self.assertEqual(ran.returncode,0,ran.stderr)
 
+    def test_shader_blit_saves_the_render_condition(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? util_blitter turns an active render condition off only when it was saved: a resolve that does not save it is dropped with the condition."""
+        source = (Path(__file__).resolve().parents[1]/'drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c').read_text()
+        body = source[source.index('int AgxWin32AsahiBlitWithShader('):]
+        body = body[:body.index('\n}\n')+3]
+        harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#define ASAHI_BLIT 1
+#define ASAHI_DISABLE_RENDER_COND 2
+struct agx_query {int x;};
+struct blitter {struct agx_query *saved;};
+struct agx_resource {int x;};
+struct pipe_blit_info {struct {struct agx_resource *resource;unsigned format;} src,dst;};
+struct pipe_context {int x;};
+struct agx_context {struct pipe_context base;bool any_faults;struct blitter *blitter;struct agx_query *cond_query;};
+#define agx_context(p) ((struct agx_context *)(p))
+#define agx_resource(r) (r)
+static struct agx_context *live;static unsigned drawn;
+static bool util_blitter_is_blit_supported(struct blitter *b,const struct pipe_blit_info *i) {(void)b;(void)i;return true;}
+static void agx_legalize_compression(struct agx_context *c,struct agx_resource *r,unsigned f) {(void)c;(void)r;(void)f;}
+static void agx_flush_writer(struct agx_context *c,struct agx_resource *r,const char *s) {(void)c;(void)r;(void)s;}
+static struct agx_query *swap_ps_invocations(struct agx_context *c,struct agx_query *q) {(void)c;return q;}
+/* agx_blit.c */
+static void agx_blitter_save(struct agx_context *c,struct blitter *b,unsigned op) {if(!(op&ASAHI_DISABLE_RENDER_COND)) b->saved=c->cond_query;}
+/* u_blitter.c, blitter_disable_render_cond and its restore; a draw under a failed condition does nothing */
+static void util_blitter_blit(struct blitter *b,const struct pipe_blit_info *i,void *fs) {
+ (void)i;(void)fs;if(b->saved) live->cond_query=NULL;
+ if(!live->cond_query) ++drawn;
+ if(b->saved) {live->cond_query=b->saved;b->saved=NULL;}
+}
+'''+body+r'''
+int main(void) {
+ struct agx_query q={0};struct blitter b={0};struct agx_resource r={0};struct agx_context c={{0},false,&b,&q};
+ struct pipe_blit_info i={{&r,1},{&r,1}};live=&c;
+ assert(AgxWin32AsahiBlitWithShader(&c.base,&i,&r));
+ assert(drawn==1 && c.cond_query==&q);
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='agx-shader-blit-') as tmp:
+            src=Path(tmp)/'blit.c';exe=Path(tmp)/'blit';src.write_text(harness)
+            built=subprocess.run(['clang','-std=c11','-fsanitize=address,undefined',str(src),'-o',str(exe)],capture_output=True,text=True)
+            self.assertEqual(built.returncode,0,built.stderr)
+            ran=subprocess.run([str(exe)],capture_output=True,text=True)
+            self.assertEqual(ran.returncode,0,ran.stderr)
+
     def test_image_binding_stops_after_failed_legalization(self):
         """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? Failed decompression must not assert writeable_image or bind a view whose layout was never legalized."""
         with tempfile.TemporaryDirectory(prefix='agx-image-transition-') as tmp:
