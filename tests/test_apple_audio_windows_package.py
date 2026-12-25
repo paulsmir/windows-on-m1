@@ -540,7 +540,14 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
                      "Pavel's own yes", "never above -30 dB", "0.15 to 0.27", "1.48 to 2.95", "jack empty",
                      f"0x{base + 0x100000:x}", f"0x{base:x}", f"0x{base + 0x80000:x}", f"0x{base + 0x180000:x}"):
             self.assertIn(word, sec)
-        self.assertNotIn("0x200000", sec)
+        for word in ("**Before** the install and before **every** restart", "system sounds off", "or a STALE receipt: stop",
+                     "Above 29 LSB rms", "headset off the ears", "`AaSpkSense=diagnostic`", "No `evidence` build"):
+            self.assertIn(word, sec)  # conditions of the review of 0350c7ab3
+        self.assertEqual(sec.count("0x200000"), 1)  # only as the old, wrong address
+        ladder = sheet[sheet.index("## S-LADDER:"):]
+        for old in ("comes up at **-30 dB** by default", "After each restart the endpoint is back at -30 dB",
+                    "After a restart the driver starts at -30 dB"):
+            self.assertNotIn(old, ladder)
         for step in ("-60 dB", "-40 dB", "-30 dB"):  # each louder step is named and has its own yes
             self.assertRegex(sec, rf"(?m)^\| \d \| {step}.*\| own yes \|$")
 

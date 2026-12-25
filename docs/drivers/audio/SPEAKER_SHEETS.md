@@ -841,10 +841,14 @@ session, with Pavel at the machine.** Not run yet.
 ### Gates (one missing: play nothing)
 
 - Installed files and decoder: the hashes in `SHA256SUMS` of the 0.1.12.29 folder. `SpeakerProtection` = 1. Neither `SpeakerDartPlace` nor
-  `SpeakerDartFlushAll` in the service's `Parameters` (0.1.12.28 only; 0.1.12.29 does not read them).
-- `SpkVolRcpt`, CURRENT: `stage=1`, `ceilingCdB=-3000`. The amplifiers stay at mute (0xc8) until Windows asks for a volume; the driver
-  offers its lowest step (-95.5 dB) first, but **Windows may bring back an older volume.** So mute the endpoint first, then read
-  `muted=1` and `appliedCdB=-10000`, then play.
+  `SpeakerDartFlushAll` in the service's `Parameters` (0.1.12.28 only; 0.1.12.29 does not read them). Built with `AaSpkStage=S` and
+  `AaSpkSense=diagnostic`, no guard test. **No `evidence` build before the SS_FEED limits are set again:** they were provisional.
+- **Mute around every device restart, the install included.** The amplifiers stay at mute (0xc8) until Windows asks for a volume, but
+  Windows may bring back an older one, at most -30 dB: audible, harmless for the coil. So:
+  1. **Before** the install and before **every** restart: mute the endpoint, set its volume to the minimum, system sounds off.
+     Note how the system sounds were set and put that back at the end.
+  2. **After** it: mute again, because the driver writes the receipt only at a volume or mute call. Then read a **CURRENT** `SpkVolRcpt`:
+     `stage=1`, `ceilingCdB=-3000`, `muted=1`, `appliedCdB=-10000`. Anything else, or a STALE receipt: stop, play nothing.
 - Only `spk.exe` plays: Steam, games, browser and players closed. m1n1 guard gates as in S-RING.
 - Restart the audio device before every run; the decoder must show `starts=1`. Save the raw receipts after every run, before anything else.
 
@@ -872,8 +876,11 @@ headphone endpoint muted, 10 s tone on the headphones. Pass: `StreamRcptTx` with
 `PosRcptTx`, no step FAIL that 0.1.12.12 did not show. Its ring is now at 0x400000. Afterwards `ForceJackPlugged` = 0, device restart, read back.
 
 **The microphone** (now at 0x480000) has no endpoint without a headset. When Pavel offers one: record 10 s, `StreamRcptRx` with
-`admacErrors=0`, the recording is not all zeros. The headphones by ear on the same occasion, and only when Pavel offers.
-Until then the microphone counts as **not tested** with 0.1.12.29.
+`admacErrors=0`, the recording is not all zeros. Until then the microphone counts as **not tested** with 0.1.12.29.
+
+**What the headphones play is not proven at 0x400000.** The silent run shows that the DMA runs, not that the right data arrives: the wrong
+data at 0x200000 caused no DART fault either. Only when Pavel offers: the first playback with the **headset off the ears**, lowest
+level, a known tone (1 kHz). On the ears only after that tone is clean.
 
 ### Part 2: audible steps, each with Pavel's own yes for that step
 
@@ -885,7 +892,7 @@ replaced by part 1 and the gates above.
 | Step | Level | Play | `appliedCdB` | PLAY_CFG2 | Pass on both sides | Yes |
 |---|---|---|---|---|---|---|
 | 1 | -80 dB | tone 60 s | -8000 | 0xa0 | the list below; nothing to hear | own yes |
-| 2 | -60 dB | tone 10 s | -6000 | 0x78 | `1a1` "not distorted"; Pavel: no buzz | own yes |
+| 2 | -60 dB | tone 10 s | -6000 | 0x78 | `1a1` "not distorted"; level, see below; Pavel: no buzz | own yes |
 | 3 | -40 dB | tone 10 s | -4000 | 0x50 | `1b`, level -40: CLEAN; Pavel: even tone | own yes |
 | 4 | -30 dB, the end | tone 5 s | -3000 | 0x3c | `1b`, level -30: CLEAN, 10 dB +-1 dB above step 3; Pavel accepts the sound | own yes |
 
@@ -901,6 +908,12 @@ replaced by part 1 and the gates above.
 
 REPEATS every 16 frames with the tone present: that is distortion of our tone, not the old block. Report, no louder step.
 A clear tone at -80 dB, or any harsh sound: mute at once.
+
+**Step 2 also judges the level.** "fundamental avg" of the L V and R V lines: about 15 LSB rms (6.3 mV) per side. **Above 29 LSB rms (12.6 mV,
++6 dB) on either side: stop.** Read it yourself, the decoder does not judge it.
+
+**What makes -30 dB safe** is the calculation: 8 mW for a sine, 16 mW for a square wave, per speaker. That EXP2770 already played at
+-30 dB proves less: it probably played the wrong block, and a real full-scale tone has about 1.5 times its power.
 
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
 
@@ -945,8 +958,8 @@ step 1s and the V floor rule (architect, 2026-12-25). Nothing here has run with 
    `SpeakerGuardTest` (UTF-16; 0.1.12.24 does), and the **device key** (`$k` of S-GTEST, where `SpeakerProtection` is) must have no
    such value. It is not in the service's Parameters.
    `SpeakerProtection` = 1, device restarted. Decoder of the same package, sha256
-   `042b34c5302acfcbd1a2a1041bea076b1639ff98660ea3bb101792babd692650`. The endpoint comes up at **-30 dB** by default,
-   so the ARMLOW step of EXP2770 must lower it at once. Then `SpkVolRcpt`: `stage=1`, `ceilingCdB=-3000`, `appliedCdB` <= -9000.
+   `042b34c5302acfcbd1a2a1041bea076b1639ff98660ea3bb101792babd692650`. The endpoint of 0.1.12.26 comes up at **-30 dB**,
+   so the ARMLOW step of EXP2770 must lower it at once. From 0.1.12.27 on it starts at the floor, but Windows may bring back an older volume. Then `SpkVolRcpt`: `stage=1`, `ceilingCdB=-3000`, `appliedCdB` <= -9000.
    Any other value, hash or text found: play nothing.
 
 ### The steps
@@ -955,8 +968,9 @@ Tone = `spk.exe tone <s>`: 1 kHz, full scale, both speakers, 48 kHz, shared mode
 play. **Restart the audio device before every step.** The driver clears the noise, voltage, distortion and rail numbers of the sense receipt
 only at a device start, not at a new tone. Without the restart they are averages over all steps so far: with correct levels
 step 3 would read 4.7 dB and step 4 7.7 dB too low, so a level that is too loud could look right. The decoder must show `starts=1`.
-After each restart the endpoint is back at -30 dB: lower it at once and wait for a **CURRENT** `SpkVolRcpt` (the driver writes it
-only at a volume or mute call, so it can be missing at first). Only then play.
+After each restart 0.1.12.26 is back at -30 dB; from 0.1.12.27 on the driver starts at the floor, but Windows may bring back an older
+volume, at most -30 dB. In both cases: mute before the restart, lower the endpoint after it and wait for a **CURRENT** `SpkVolRcpt` (the driver
+writes it only at a volume or mute call, so it can be missing at first). Only then play.
 This also holds for the muted control of step 1s. **Save the raw receipts after every stream, before the next restart or stream:**
 the raw data of the tone run of EXP3308 was lost because the control overwrote it.
 One stream per step. Mute after each step; the next one starts only after the reading. **Never skip a step.**
@@ -984,7 +998,7 @@ One stream per step. Mute after each step; the next one starts only after the re
 ### Step 1s: does the amplifier play the right words? (-80 dB, 60 s)
 
 **Before:** Pavel's yes, Pavel at the machine, step 1 passed. Restart, lower the endpoint, wait for a CURRENT `SpkVolRcpt`, set -80 dB,
-read `appliedCdB=-8000`. Any other value: play nothing. **After a restart the driver starts at -30 dB until the first volume call:
+read `appliedCdB=-8000`. Any other value: play nothing. **After a restart 0.1.12.26 starts at -30 dB until the first volume call (later versions at the floor):
 no stream and no other player before the receipt of this instance (CURRENT, not STALE) says -8000.** **5 s into the tone** read `SpkAmpRcpt`, slot PERIODIC: PLAY_CFG2 0xa0,
 PLAY_CFG0 0x0a, PWR_CTRL 0x00 on both amplifiers. Anything else: mute. **Mute at once, too, if Pavel hears a clear tone:** at -80 dB none is expected.
 
@@ -1010,7 +1024,8 @@ not count: read the number. Above 0.30, the tone does not come from the amplifie
 
 **Power:** 0.08 microwatt expected. If the volume attenuated only what EXP3308 showed at -95.5 dB (59.5 dB right, 64.1 dB left) and its
 steps are right, it would be 0.32 mW for a sine and 0.65 mW for a square wave, below 1 mW. This assumes that the senses show the
-real output, which step 1s is the first to test. Independent of that, EXP2770 has already played at -30 dB, 100 volume steps louder.
+real output, which step 1s is the first to test. EXP2770 has already played at -30 dB, 100 volume steps louder, but probably the wrong block;
+a real tone has about 1.5 times its power. The calculated 8 mW (sine) and 16 mW (square) at -30 dB are the safety case.
 
 **No tone at -80 dB:** cutting at 16 bits is then ruled out as the cause. The ladder stays closed.
 
