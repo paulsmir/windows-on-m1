@@ -6644,6 +6644,17 @@ extern "C" void AgxD3d12OwnerSplitBatch(AGX_D3D12_OWNER *owner) {
     owner->Context->flush(owner->Context, NULL, 0);
 }
 
+/* agx_d3d12_windows.h */
+extern "C" int AgxD3d12OwnerCommandRefused(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context) return 0;
+  unbind_heaps(owner, false);
+  unbind_heaps(owner, true);
+  owner->DrawClears = NULL;
+  owner->DrawClearCount = 0;
+  return !AgxWin32AsahiContextFaulted(owner->Context);
+}
+
 extern "C" HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *owner, const AGX_D3D12_COMPUTE *compute,
                                          const AGX_D3D12_UAV uavs[AGX_D3D12_UAV_SLOTS],
                                          const AGX_D3D12_CBV cbvs[AGX_D3D12_CBV_SLOTS],

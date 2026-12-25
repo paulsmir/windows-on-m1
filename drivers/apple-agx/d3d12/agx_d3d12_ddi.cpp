@@ -6976,6 +6976,9 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
 }
 #endif
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* a receipt an application can cause in every frame: the first 256 of the
+ * process, then one in 256 */
+static bool ReceiptDue(UINT count) { return count <= 256u || !(count & 255u); }
 /* A root UAV or SRV the shader accesses without bounds checks and that the
  * application never set, or whose memory it released: the access would leave
  * Mesa's 16-byte sink for unbound buffers. The shader may still never reach
@@ -8464,6 +8467,33 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
 }
 #endif
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* EXP3286: a command the owner refuses as invalid (E_INVALIDARG) or not
+ * implemented (E_NOTIMPL) is left out and the rest of the execution runs: one
+ * missing draw, not a removed device. The owner refuses before it records the
+ * command and drops what it staged for it (AgxD3d12OwnerCommandRefused); every
+ * other failure, and a faulted context, still ends the execution.
+ * APPLE_AGX_D3D12_STRICT_REPLAY=1 (probes, conformance runs) ends it at the
+ * first refusal, so that a command left out cannot pass a test. */
+static bool StrictReplay() {
+    static const bool strict = [] {
+        char value[2] = {};
+        return GetEnvironmentVariableA("APPLE_AGX_D3D12_STRICT_REPLAY", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    return strict;
+}
+static bool CommandSkippable(AGX_D3D12_OWNER *owner, HRESULT hr) {
+    return (hr == E_INVALIDARG || hr == E_NOTIMPL) && !StrictReplay() && AgxD3d12OwnerCommandRefused(owner);
+}
+/* reject-d3d12-command {list (or indirect record), command, kind, commands,
+ * 1 left out, refusals so far} (ReceiptDue). True: the replay goes on. */
+static bool CommandRefused(AGX_D3D12_OWNER *owner, HRESULT hr, UINT list, UINT index, UINT kind, UINT commands) {
+    static volatile LONG refusals;
+    const bool skip = CommandSkippable(owner, hr);
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&refusals));
+    const UINT refused[] = {list, index, kind, commands, skip ? 1u : 0u, count};
+    if (!skip || ReceiptDue(count)) AdmissionUmdDiagnostic("reject-d3d12-command", hr, refused, 6);
+    return skip;
+}
 /* C31: one CPU-expanded ExecuteIndirect. The scratch list starts as the
  * recorded state; records apply their arguments in order and each one's
  * draw or dispatch is recorded on the scratch list and replayed at once. */
@@ -8559,6 +8589,11 @@ static HRESULT ReplayIndirectExpand(AGX_D3D12_OWNER *owner, const AgxD3d12Comman
                 } else if (command.kind == kCommandDispatch) {
                     hr = ReplayDispatch(owner, command.dispatch);
                     ++drawn;
+                }
+                if (FAILED(hr) && CommandRefused(owner, hr, i, c, static_cast<UINT>(command.kind), scratch->commands)) {
+                    hr = S_OK; /* the other records still run */
+                    --drawn;
+                    ++skipped;
                 }
             }
         }
@@ -8668,6 +8703,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
         AgxD3d12OptionalBinds pending = {}; /* C27/C37 */
         UINT deferred_first = 0, deferred_end = 0, deferred_draw = 0; /* rc76: clears the draw at deferred_draw runs */
+        /* EXP3286: a refused draw may have lost clears it was to run, so its
+         * run is replayed once more from the first clear, each on its own */
+        UINT run_first = 0, plain_end = 0;
+        AgxD3d12OptionalBinds run_pending = {};
         UINT job_barrier = 0; /* OV1 receipt-only: the next list->job_barriers entry */
         bool predicated = false; /* SetPredication stops the commands; a list starts without */
         for (UINT c = 0; SUCCEEDED(hr) && c < list->commands; ++c) {
@@ -8696,7 +8735,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             AgxD3d12OwnerUploadBoundary(owner, command.kind == kCommandDispatch ? 1 : 0);
             if ((command.kind == kCommandClear || command.kind == kCommandClearDepth) && c >= deferred_end) {
                 UINT draw_index = 0;
-                UINT run = ClearAbsorbEnabled() ? DeferredClearRun(list, c, &draw_index) : 0u;
+                UINT run = ClearAbsorbEnabled() && c >= plain_end ? DeferredClearRun(list, c, &draw_index) : 0u;
                 /* the draw takes them through its scratch: no scratch, no deferral */
                 if (run && !draw_scratch) draw_scratch = NewDrawScratch();
                 if (!draw_scratch) run = 0;
@@ -8704,6 +8743,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                     deferred_first = c;
                     deferred_end = c + run;
                     deferred_draw = draw_index;
+                    run_first = c;
+                    run_pending = pending;
                     absorb.deferred += run;
                 } else {
                     ++absorb.immediate;
@@ -8725,6 +8766,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                          command.kind != kCommandDsBind)
                     AgxD3d12CopyRunsBreak(runs); /* every other command does GPU work */
             }
+            bool ran_clears = false;
             if (c >= deferred_first && c < deferred_end) {
                 /* rc76: replayed by the draw at deferred_draw (AgxD3d12OwnerDrawWithClears) */
             } else if (command.kind == kCommandCopy) {
@@ -8776,6 +8818,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();
                 if (deferred_end > deferred_first && c == deferred_draw) {
+                    ran_clears = true;
                     hr = ReplayDraw(owner, command.draw, DrawOptionalBinds(command.draw, pending), draw_scratch,
                                     &list->command[deferred_first], deferred_end - deferred_first, &absorb);
                     deferred_first = deferred_end = 0;
@@ -8836,12 +8879,19 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 hr = ReplayDispatch(owner, command.dispatch);
             }
             if (job_command) AgxD3d12OwnerJobCommand(0);
-            if (FAILED(hr)) { /* the replay stops here: name the command */
-                const UINT refused[] = {i, c, static_cast<UINT>(command.kind), list->commands};
-                AdmissionUmdDiagnostic("reject-d3d12-command", hr, refused, 4);
+            const bool accepted = SUCCEEDED(hr);
+            if (!accepted && ran_clears && CommandSkippable(owner, hr)) {
+                /* a clear runs twice to the same effect: nothing drew since */
+                hr = S_OK;
+                pending = run_pending;
+                plain_end = c;
+                c = run_first - 1u; /* ++c */
+                continue;
             }
+            /* name the command; the replay stops here or goes on without it */
+            if (!accepted && CommandRefused(owner, hr, i, c, static_cast<UINT>(command.kind), list->commands)) hr = S_OK;
             /* OV3: the draw's render batch takes the deferred resolve copies */
-            if (SUCCEEDED(hr) && (command.kind == kCommandDraw || command.kind == kCommandIndirectExpand))
+            if (accepted && (command.kind == kCommandDraw || command.kind == kCommandIndirectExpand))
                 AgxD3d12OwnerResolveAfterDraw(owner);
             if (measure) {
                 LARGE_INTEGER command_end;

@@ -1338,6 +1338,8 @@ static int minmax_step(Ctx *c, D3D12_TILED_RESOURCES_TIER tier, int mode) {
 }
 
 int main(int argc, char **argv) {
+    /* a command the driver leaves out must fail the probe (agx_d3d12_ddi.cpp StrictReplay) */
+    SetEnvironmentVariableA("APPLE_AGX_D3D12_STRICT_REPLAY", "1");
     setvbuf(stdout, NULL, _IONBF, 0);
     IDXGIFactory4 *factory = NULL;
     IDXGIAdapter1 *adapter = NULL;
