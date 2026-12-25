@@ -276,6 +276,71 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.assertNotIn("SsLeaseTest", names)
             self.assertNotIn("SsClockTest", names)
 
+    def test_a_failed_invalidate_leaves_no_entry(self):
+        # Review of e09e15ca3, D1: the page entries of a mapping whose invalidate failed stayed in the table, and the
+        # caller then freed the buffer.  The real AaDmaMap and AaDmaUnmap, compiled here with a DART that fails.
+        dart = (ROOT / "drivers" / "audio" / "windows" / "src" / "dart.c").read_text()
+        fns = dart[dart.index("NTSTATUS AaDmaMap("):dart.index("/*\n * Dx (review audio-0160 #1)")]
+        src = """
+#include <stdio.h>
+#include <string.h>
+#include "apple_audio_hw.h"
+#include "apple_audio_machine.h"
+#include "apple_dart.h"
+#define _In_
+#define _Inout_
+#define VOID void
+#define TRUE 1
+#define FALSE 0
+#define NT_SUCCESS(s) ((s) >= 0)
+#define STATUS_SUCCESS 0
+#define STATUS_INVALID_PARAMETER (-1)
+#define STATUS_INTERNAL_ERROR (-2)
+#define KeMemoryBarrier() ((void)0)
+typedef int NTSTATUS;
+typedef unsigned char BOOLEAN;
+typedef uint32_t ULONG;
+typedef uint64_t ULONGLONG;
+typedef size_t SIZE_T;
+typedef struct { void *Raw, *Va; struct { long long QuadPart; } Pa; SIZE_T Bytes; ULONGLONG Iova; BOOLEAN Mapped; } AA_RT_BUFFER;
+typedef struct { const struct aa_machine *Machine; struct { volatile uint64_t *L2; } Dart; } CTX, *PAA_DEVICE_CONTEXT;
+static uint64_t g_l2[AA_DART_TABLE_ENTRIES], g_at_run;
+static int g_runs, g_fail;
+static int Entries(void) { int i, n = 0; for (i = 0; i < (int)AA_DART_TABLE_ENTRIES; i++) n += g_l2[i] != 0; return n; }
+static NTSTATUS AaDartEnable(PAA_DEVICE_CONTEXT c) { (void)c; return 0; }
+static NTSTATUS AaRunPlan(PAA_DEVICE_CONTEXT c, const struct aa_plan *p)
+{ (void)c; (void)p; g_at_run = (uint64_t)Entries(); return ++g_runs <= g_fail ? -3 : 0; }
+""" + fns + """
+int main(void)
+{
+    static char mem[1];
+    CTX c = {0};
+    AA_RT_BUFFER b = {0};
+    c.Machine = AaMachineFind("j313", 4);
+    c.Dart.L2 = g_l2;
+    b.Va = mem; b.Pa.QuadPart = 0x9df3f0000ll; b.Bytes = 2u * AA_DART_PAGE;
+    if (!c.Machine || AaDmaMap(&c, &b, AA_RT_SPEAKER, 0) != 0 || !b.Mapped || b.Iova != 0x200000u || Entries() != 2) return 1;
+    AaDmaUnmap(&c, &b, TRUE);
+    if (b.Mapped || Entries() != 0 || g_runs != 2) return 2;
+    for (g_fail = 1; g_fail <= 2; g_fail++) { /* the second invalidate, after the entries went, works or fails too */
+        g_runs = 0;
+        if (AaDmaMap(&c, &b, AA_RT_SPEAKER, 0) != -3) return 3; /* the first error is reported */
+        if (Entries() != 0 || b.Mapped || b.Iova != 0) return 4;
+        if (g_runs != 2 || g_at_run != 0) return 5; /* once more, with the entries gone */
+        AaDmaUnmap(&c, &b, TRUE);               /* the callers do this as well */
+        if (g_runs != 2) return 6;
+    }
+    puts("dart map: ok");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "map.c").write_text(src)
+            subprocess.run(CFLAGS + [str(Path(d) / "map.c"), *SOURCES, "-lm", "-o", str(Path(d) / "map")], check=True, cwd=ROOT)
+            out = subprocess.run([str(Path(d) / "map")], text=True, capture_output=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn("dart map: ok", out.stdout)
+
     def test_dart_test_code_only_with_the_silent_ceiling(self):
         # The S-RING test switches (AA_SPK_DART_TEST) must not compile at a louder ceiling, nor with the guard test.
         with tempfile.TemporaryDirectory() as d:

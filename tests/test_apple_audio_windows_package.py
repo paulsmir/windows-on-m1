@@ -616,7 +616,8 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("STATUS_OBJECT_NAME_NOT_FOUND", rd)   # absent = 0; any other failure = no address, no stream
         self.assertIn("WdfDriverOpenParametersRegistryKey", rd)
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
-        for word in ("$p.SpkDartTestRcpt", "DART TEST: ", "'SpkGuardTestRcpt', 'SpkDartTestRcpt'"):
+        for word in ("$p.SpkDartTestRcpt", "DART TEST: ", "'SpkGuardTestRcpt', 'SpkDartTestRcpt'",
+                     "FULL INVALIDATE: ", "'GO'", "'STOP: '", "-band 0x1180", "-band 0x80000000L"):
             self.assertIn(word, ps)
         self.assertNotIn("SpeakerDart", (WIN / "AppleAudio.inf").read_text())
 
