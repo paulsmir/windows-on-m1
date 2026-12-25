@@ -38,7 +38,7 @@ def replay_functions(production):
         "AdmissionG4SubmitReject", "AdmissionGpuvaG3PrivatePreempt",
         "AdmissionG3PrivateSlotPreempted", "AdmissionG3PrivateSlotCancelled",
         "AdmissionG4GraphAccess", "AdmissionG4LogicalEnvelopeAccess",
-        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiSurfaceAccessible", "AdmissionG3GdiProve", "AdmissionG3PresentAccessible", "AdmissionG4FindPrivateScene","AdmissionG4FindPrivateResubmission","AdmissionG4ResubmissionRefusal","AdmissionG4PrivateGraphAccess","AdmissionG4PrivateGeometry","AdmissionG4PrivateUnqueue","AdmissionGpuvaG3PrivateContextBusy",
+        "AdmissionG4GraphAccessTyped", "AdmissionG3PresentSurfaceBytes", "AdmissionG3GdiSurfaceAccessible", "AdmissionG3GdiArenaProven", "AdmissionG3GdiProve", "AdmissionG3PresentAccessible", "AdmissionG4FindPrivateScene","AdmissionG4FindPrivateResubmission","AdmissionG4ResubmissionRefusal","AdmissionG4PrivateGraphAccess","AdmissionG4PrivateGeometry","AdmissionG4PrivateUnqueue","AdmissionGpuvaG3PrivateContextBusy",
         "AdmissionG4SnapshotFailure", "AdmissionG4OutputInLocal", "AdmissionG4ResolveOutput",
         "AdmissionG4PreflightLocked", "AdmissionGpuvaG4PreflightEscape",
         "AdmissionGpuvaG3PrivateCancel", "AdmissionG4PendingAdmissibleWhy", "AdmissionG4PendingAdmissible", "AdmissionG4RequeueAdmissible", "AdmissionG4SubmitAwait",
@@ -49,9 +49,9 @@ def replay_functions(production):
         "AdmissionG4SubmitComputeLocked",
         "AdmissionG4SubmitVirtualEnvelope",
         "AdmissionG3OutputMatchesLocalFor", "AdmissionG3OutputAccessibleFor", "AdmissionGpuvaG3BeginJobAs", "AdmissionGpuvaG3BeginJob", "AdmissionGpuvaG3PendingManager", "AdmissionG4SubmitTouch",
-        "AdmissionG3QueuePresentCompute", "AdmissionG3SubmitGdi",
+        "AdmissionG3QueuePresentCompute", "AdmissionG3SubmitGdiCpu", "AdmissionG3SubmitGdi",
         "AdmissionDdiSubmitCommandVirtualInner",
-        "AdmissionDdiSubmitCommandVirtual"))
+        "AdmissionG3AcceptGdiContext", "AdmissionDdiSubmitCommandVirtual"))
     functions = function_body(production, "AdmissionG4SubmitRejectDetail") + "\n" + functions
     return functions
 

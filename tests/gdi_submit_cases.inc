@@ -5,8 +5,10 @@
  * - RenderGdi returning anything but success or "buffer full" (bugcheck), or
  *   "buffer full" without progress (Windows would call it forever);
  * - drawing, or a GPU job, while the switch is off;
- * - a GDI submission whose fence nobody completes: whatever the GPU cannot
- *   take must complete through the scheduler's CPU queue;
+ * - a GDI submission that is refused: the device is Windows' own and a
+ *   refusal there is bugcheck 0x119;
+ * - a job, or one operation of it, that nobody draws: whatever the GPU cannot
+ *   take goes whole to the CPU queue, and is not drawn twice;
  * - the bound or pending job pointing into DMA private data that Windows
  *   reuses once SubmitCommandVirtual has returned;
  * - an access through a surface that is no longer mapped. */
@@ -145,19 +147,19 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   /* Switch off: nothing translated, nothing on the GPU, the fence ends. */
   gdi_idle(adapter, state, context);
   adapter->GdiAccel = 0u; offset = 0u;
-  before = replay_touch_queued; queued = dispatches;
+  before = gdi_cpu_fences; queued = dispatches;
   assert(gdi_render(context, &b, cmd, sizeof(cmd), &offset) == STATUS_SUCCESS);
   assert(b.Private.Job.OpCount == 0u && offset == 0u);
   assert(gdi_submit(adapter, context, &b, 51u) == STATUS_SUCCESS);
-  assert(replay_touch_queued == before + 1u && replay_nop.SubmissionFenceId == 51u &&
+  assert(gdi_cpu_fences == before + 1u && replay_nop.SubmissionFenceId == 51u &&
          replay_nop.hContext == context && dispatches == queued && gdi_arena_calls == 0);
-  /* a job made while it was on does not run once it is off */
+  /* a job made while it was on: the CPU draws it once it is off */
   adapter->GdiAccel = 1u;
   assert(gdi_render(context, &b, cmd, sizeof(cmd[0]), &offset) == STATUS_SUCCESS &&
          b.Private.Job.OpCount == 1u);
   adapter->GdiAccel = 0u;
   assert(gdi_submit(adapter, context, &b, 52u) == STATUS_SUCCESS);
-  assert(replay_touch_queued == before + 2u && dispatches == queued);
+  assert(gdi_cpu_jobs == 1u && gdi_cpu_job.Job.OpCount == 1u && dispatches == queued);
   adapter->GdiAccel = 1u;
 
   /* Malformed calls and commands: success, and nothing drawn. */
@@ -205,20 +207,21 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   assert(drawn == 39u + 300u && passes > 2u);
   cmd[5].u.ColorFill.NumSubRects = 1u;
 
-  /* No arena: dropped, the fence still ends; next time it is asked again. */
+  /* No arena: the CPU draws it; next time it is asked again. */
   gdi_idle(adapter, state, context);
   offset = 0u; gdi_arena_ok = 0; gdi_arena_calls = 0;
   assert(gdi_render(context, &b, cmd, 2u * sizeof(cmd[0]), &offset) == STATUS_SUCCESS);
-  before = replay_touch_queued; queued = dispatches;
+  before = gdi_cpu_jobs; queued = dispatches;
   assert(gdi_submit(adapter, context, &b, 53u) == STATUS_SUCCESS);
-  assert(gdi_arena_calls == 1 && replay_touch_queued == before + 1u &&
+  assert(gdi_arena_calls == 1 && gdi_cpu_jobs == before + 1u &&
+         !memcmp(&gdi_cpu_job, &b.Private, sizeof(gdi_cpu_job)) &&
          dispatches == queued && context->Object.FenceOutstanding == 0u &&
-         adapter->GdiJobs[AdmissionGdiJobLostWhy] == 6);
+         adapter->GdiJobs[AdmissionGdiJobCpuWhy] == 6);
 
   /* The GPU job: bound by value. */
   gdi_arena_ok = 1;
   assert(gdi_submit(adapter, context, &b, 54u) == STATUS_SUCCESS);
-  assert(replay_touch_queued == before + 1u && dispatches == queued + 1);
+  assert(gdi_cpu_jobs == before + 1u && dispatches == queued + 1);
   assert(adapter->RenderPacket.State == AdmissionRenderPacketQueued &&
          adapter->RenderPacket.Description.Kind == ADMISSION_RENDER_PACKET_KIND_COMPUTE &&
          adapter->BackendImage.PresentCompute && adapter->BackendImage.BoundFence == 54u &&
@@ -227,12 +230,27 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   memset(&b, 0xee, sizeof(b)); /* Windows reuses the buffer */
   assert(adapter->GdiBoundJob.OpCount == 2u && !adapter->GdiBoundJob.Ops[0].Skip &&
          !adapter->GdiBoundJob.Ops[1].Skip);
-  /* Surface 1 goes away before the job starts: it starts without it. */
+  /* Surface 1 leaves the GPU's reach before the job starts. Behind a running
+   * job it is refused, untouched: that job may still draw what it reads. */
   gdi_mapped_bytes = 0x10000ULL;
   before = (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped];
+  state->ActiveProcess = process; state->ActiveFence = 50u;
+  {
+    ULONG refusal = 0u;
+    assert(AdmissionGpuvaG3BeginJobAs(adapter, context, 54u, TRUE,
+               &adapter->RenderPacket.Description, &refusal) != STATUS_SUCCESS &&
+           refusal == 4u && gdi_drawn_here == 0u &&
+           !adapter->GdiBoundJob.Ops[0].Skip && !adapter->GdiBoundJob.Ops[1].Skip);
+  }
+  /* Alone, the CPU draws all of it, once, and the GPU job runs empty. */
+  state->ActiveProcess = NULL; state->ActiveFence = 0u;
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS);
-  assert(!adapter->GdiBoundJob.Ops[0].Skip && adapter->GdiBoundJob.Ops[1].Skip == 1u &&
-         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 1u);
+  assert(gdi_drawn_here == 1u && adapter->GdiBoundJob.Ops[0].Skip == 1u &&
+         adapter->GdiBoundJob.Ops[1].Skip == 1u &&
+         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 2u);
+  state->ActiveProcess = NULL; state->ActiveFence = 0u; state->ActiveContext = NULL;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS &&
+         gdi_drawn_here == 1u); /* a second start does not draw again */
   arena.Cpu = adapter->BackendImage.Present.Arena.Cpu;
   arena.Va = adapter->BackendImage.Present.Arena.Va;
   arena.Bytes = adapter->BackendImage.Present.Arena.Bytes;
@@ -272,22 +290,58 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   assert(gdi_submit(adapter, &other, &b, 59u) == STATUS_SUCCESS &&
          adapter->BackendImage.BoundFence == 59u);
 
-  /* A bind failure after the fence was claimed is a rejected submission: the
-   * scheduler, not the caller, ends its fence, and the slot is free. */
+  /* A bind failure after the fence was claimed gives the fence back, with
+   * the slot free, and the CPU draws the job. */
   gdi_idle(adapter, state, &other);
   bind_ok = 0;
-  assert(gdi_submit(adapter, &other, &b, 60u) == STATUS_INVALID_PARAMETER);
+  before = gdi_cpu_jobs;
+  assert(gdi_submit(adapter, &other, &b, 60u) == STATUS_SUCCESS);
   bind_ok = 1;
-  assert(other.Object.FenceOutstanding == 0u &&
+  assert(gdi_cpu_jobs == before + 1u && replay_nop.SubmissionFenceId == 60u &&
+         other.Object.FenceOutstanding == 0u &&
          adapter->RenderPacket.State == AdmissionRenderPacketEmpty &&
-         adapter->Scheduler.LastSubmittedFence == 60u);
+         adapter->Scheduler.LastSubmittedFence == 0u &&
+         adapter->GdiJobs[AdmissionGdiJobCpuWhy] == 9);
 
-  /* The worker cannot take it: dropped, not refused. */
+  /* Nothing the GPU path meets is a refusal: the worker is busy, a surface
+   * only the CPU can reach, a stopped or preempted scheduler, a dead process. */
+  for (i = 0u; i < 6u; ++i) {
+    static const int why[6] = {5, 7, 8, 9, 2, 1};
+    gdi_idle(adapter, state, &other);
+    if (i == 0u) adapter->RuntimeReady = adapter->RuntimeQueueable = 0;
+    if (i == 1u) gdi_mapped_bytes = 0x20000ULL; /* the job draws in surface 2 */
+    if (i == 2u) adapter->SchedulerFaulted = 1;
+    if (i == 3u) adapter->Scheduler.PreemptionPhase = AppleAgxPreemptionReadyToNotify;
+    if (i == 4u) other.GpuvaG3Poisoned = 1;
+    if (i == 5u) adapter->GdiAccel = 0u;
+    before = gdi_cpu_jobs;
+    memset(&gdi_cpu_job, 0, sizeof(gdi_cpu_job));
+    assert(gdi_submit(adapter, &other, &b, 61u + i) == STATUS_SUCCESS);
+    assert(gdi_cpu_jobs == before + 1u &&
+           !memcmp(&gdi_cpu_job, &b.Private, sizeof(gdi_cpu_job)) &&
+           adapter->GdiJobs[AdmissionGdiJobCpuWhy] == why[i] &&
+           adapter->RenderPacket.State == AdmissionRenderPacketEmpty &&
+           other.Object.FenceOutstanding == 0u && adapter->G4PendingCount == 0u);
+    other.GpuvaG3Poisoned = 0; adapter->GdiAccel = 1u;
+    gdi_mapped_bytes = 0x1000000ULL;
+  }
+  assert(adapter->GdiJobs[AdmissionGdiJobLost] == 0 &&
+         adapter->GdiJobs[AdmissionGdiJobRejected] == 0);
+
+  /* Unknown private data on a GDI context: only the fence, and counted
+   * unless Windows will repeat it. Another context keeps its refusal. */
   gdi_idle(adapter, state, &other);
-  adapter->RuntimeReady = adapter->RuntimeQueueable = 0;
-  before = replay_touch_queued;
-  assert(gdi_submit(adapter, &other, &b, 61u) == STATUS_SUCCESS);
-  assert(replay_touch_queued == before + 1u &&
-         adapter->GdiJobs[AdmissionGdiJobLostWhy] == 5);
-  adapter->RuntimeReady = 1;
+  second = b; second.Private.Magic ^= 1u;
+  before = gdi_cpu_fences;
+  assert(gdi_submit(adapter, &other, &second, 70u) == STATUS_SUCCESS &&
+         gdi_cpu_fences == before + 1u &&
+         adapter->GdiJobs[AdmissionGdiJobLost] == 1 &&
+         adapter->GdiJobs[AdmissionGdiJobLostWhy] == ADMISSION_GDI_LOST_OTHER);
+  gdi_cpu_deferred = 1;
+  assert(gdi_submit(adapter, &other, &second, 71u) == STATUS_SUCCESS &&
+         adapter->GdiJobs[AdmissionGdiJobLost] == 1);
+  gdi_cpu_deferred = 0;
+  other.Object.Flags = ADMISSION_CONTEXT_VIRTUAL_ADDRESSING;
+  assert(gdi_submit(adapter, &other, &second, 72u) == STATUS_INVALID_PARAMETER &&
+         gdi_cpu_fences == before + 2u);
 }

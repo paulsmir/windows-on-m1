@@ -457,6 +457,9 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
     status = AdmissionMemoryRuntimeExecutePresent(context,
         context->PresentCopyCommand, context->PresentCopyBytes, &copiedBytes);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* It has no status: an error here would end the display driver's device. */
+  if (context->GdiCpuBytes != 0u)
+    AdmissionGpuvaG3DrawGdi(context, &context->GdiCpuJob);
   if (NT_SUCCESS(status)) status = AdmissionPagingAcquireMutation(context, &mutationHeld);
 #endif
   for (index = 0u; NT_SUCCESS(status) && index < context->PagingRecordCount; ++index) {

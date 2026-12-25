@@ -137,7 +137,6 @@ typedef void *PIO_WORKITEM;
 static NTSTATUS KeWaitForSingleObject(int *p,int a,int b,int c,LARGE_INTEGER *t){(void)a;(void)b;(void)c;(void)t;return *p ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;}
 static void IoFreeWorkItem(void *p){(void)p;}
 static LONG InterlockedAnd(volatile LONG *p,LONG v){LONG old=*p;*p &= v;return old;}
-static LONG InterlockedIncrement(volatile LONG *p){return ++*p;}
 static LONG InterlockedDecrement(volatile LONG *p){return --*p;}
 static void KeSetEvent(int *p,int n,BOOLEAN b){(void)n;(void)b;*p=1;}
 static void AdmissionContextRetireFence(ADMISSION_RENDER_CONTEXT *c,ULONG f){assert(c->Object.FenceOutstanding==f);c->Object.FenceOutstanding=0;}
@@ -163,3 +162,46 @@ def test_worker(self):
     self.compile_run(worker_source()+WORKER_CASE,[SHARED/'src/apple_agx_scheduler.c',
         RENDER/'src/render_submission.c',RENDER/'src/render_paging.c'],[RENDER/'include',SHARED/'include'])
 LivePaging.test_actual_worker_notify_and_both_dpc_orders=test_worker
+
+# A GDI job for the CPU: drawn once, before its fence is reported, and the
+# fence is always reported as a success (a page fault would end the display
+# driver's device).
+GDI_CASE=WORKER_CASE.split('int main(void) {')[0]+r'''
+int main(void) {
+ static ADMISSION_GDI_SUBMISSION job;
+ ADMISSION_CONTEXT *c=calloc(1,sizeof(*c));DXGKARG_SUBMITCOMMAND a={0};
+ current=c;early_dpc=cpu_launches=notices=execute_count=0;
+ c->Started=c->SchedulerInitialized=c->InterfaceValid=1;c->PagingWorkItem=c;
+ c->Interface=(WORKER_INTERFACE){c,synchronize,notify,queue_dpc};
+ AppleAgxSchedulerInitialize(&c->Scheduler);AppleAgxSchedulerInitialize(&c->PagingScheduler);
+ AdmissionRenderPacketInitialize(&c->RenderPacket);
+ job.Job.OpCount=3;a.SubmissionFenceId=51;
+ assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+ a.SubmissionFenceId=52;
+ assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0);
+ assert(cpu_launches==1 && !drawn);AdmissionPagingWorker(NULL,c);
+ assert(drawn==1 && drawn_before==0 && notices==1 && noticed_fence==51 && c->PagingCompletionStatus==0);
+ AdmissionPagingDpc(c);AdmissionDispatchQueuedWork(c);
+ AdmissionPagingWorker(NULL,c);AdmissionPagingDpc(c);
+ assert(drawn==1 && notices==2 && noticed_fence==52 && c->Scheduler.CompletedFence==52);
+ assert(!c->SchedulerFaulted && !c->DispatchedFence);free(c);return 0;
+}
+'''
+
+def test_gdi_worker(self):
+    source=worker_source()
+    hook='''#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  /* It has no status'''
+    self.assertEqual(source.count(hook),1)
+    call='AdmissionGpuvaG3DrawGdi(context, &context->GdiCpuJob);\n'
+    self.assertEqual(source.count(call),1)
+    source=source.replace(hook,'#if 1\n  /* It has no status').replace(call,
+        call+'#endif\n#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)\n')
+    at=source.index('static VOID AdmissionPagingWorker(')
+    source=source[:at]+'''static unsigned drawn, drawn_before, notices;
+static void AdmissionGpuvaG3DrawGdi(ADMISSION_CONTEXT *c,ADMISSION_GDI_SUBMISSION *s){
+ assert(s->Job.OpCount==3 && c->Scheduler.ActiveFence==c->PagingFence);++drawn;drawn_before=notices;}
+'''+source[at:]
+    self.compile_run(source+GDI_CASE,[SHARED/'src/apple_agx_scheduler.c',
+        RENDER/'src/render_submission.c',RENDER/'src/render_paging.c'],[RENDER/'include',SHARED/'include'])
+LivePaging.test_gdi_job_is_drawn_before_its_fence=test_gdi_worker

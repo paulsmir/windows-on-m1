@@ -155,6 +155,7 @@ SHIM = r'''
 #include "render_gpu_fault.h"
 #include "render_paging.h"
 #include "render_present.h"
+#include "render_gdi_job.h"
 #include "apple_agx_g4_submit.h"
 #include "apple_agx_g13_queue_provider.h"
 #include "apple_agx_rtkit_session.h"
@@ -191,6 +192,7 @@ SHIM = r'''
 #define ADMISSION_CPU_PACKET_PAGING 1u
 #define ADMISSION_CPU_PACKET_PRESENT 2u
 #define ADMISSION_CPU_PACKET_NOP 3u
+#define ADMISSION_CPU_PACKET_GDI 4u
 typedef void VOID;
 typedef void *PVOID, *HANDLE;
 typedef int32_t LONG, NTSTATUS;
@@ -262,6 +264,7 @@ struct _ADMISSION_CONTEXT {
   KEVENT PagingIdle;
   ULONG CpuQueueHead, CpuQueueCount, DispatchedFence;
   ADMISSION_CPU_PACKET CpuQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
+  ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
   APPLE_AGX_SCHEDULER Scheduler, PagingScheduler;
   ULONG LiveAdditivePaging, PagingActiveNode, PagingNodeHead, PagingNodeCount, PagingNodeDispatchedFence;
   LONG PagingAdapterResetting;
@@ -302,6 +305,7 @@ static void AdmissionGpuRecoverySnapshot(const APPLE_AGX_G13_QUEUE_RUNTIME *r,
 
 static LONG InterlockedCompareExchange(volatile LONG *p, LONG v, LONG e) {
   LONG o = *p; if (o == e) *p = v; return o; }
+#define InterlockedIncrement(p) (++*(p))
 static LONG InterlockedExchange(volatile LONG *p, LONG v) { LONG o = *p; *p = v; return o; }
 static void KeClearEvent(KEVENT *e) { e->Signaled = 0; }
 static LARGE_INTEGER KeQueryPerformanceCounter(PVOID f) {
