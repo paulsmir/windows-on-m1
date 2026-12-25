@@ -112734,3 +112734,10 @@ EXP3302 HARDWARE ACTUAL 2026-12-25T12:23:12Z: 30.0.3126.0 first run. Verdict for
 - System: no GPU reset, no 4101, no bugcheck, dwm 1316 unchanged.
 - Picture defect: the owner filmed the test case d3d11-flip-exclusive-1920x1080 at 13:17 local: a band of the clear colour moves through the bars in about half of the frames. The counter check cannot see it. Not known whether 3123 has it. In that run two rotations carry the mixed note, none a held slot.
 - Next: speaker checkpoint 1 (EXP3306) with 3126 bound; KEEP, traced games set and the band on 3123 later (architect).
+
+EXP3301 HARDWARE ACTUAL 2026-12-25T12:46:07Z: speaker checkpoint 1 on the guard image 876f8529 with Mu 2f460aae, 30.0.3123.0 bound. Verdict: NOT PASSED, inconclusive for the checkpoint; the image was the cause, not the bench.
+- Boot: launched 10:15:56Z, ready, chain ended 10:18:48Z with rc 1 at the step after the boot, because the image was built without the amplifier bus (APPLE_AUDIO_AMP_BUS). No driver step ran and the amplifiers were never released.
+- Diagnostic window (architect): the idle window was ended after 252 s, because the owner came to the machine. gap_max_clr 481 us, poll gaps since the clear up to 10013 us, skips 0: inside the 40 ms limit. The load window did not run.
+- Pin 181 probe refused, word unchanged. Headset out: both jack ends read 0x8. PACED, STORM, UNHANDLED, BUGCHECK and DART all 0.
+- Display, SSH and storage were alive for the whole boot; the owner then played EXP3303 in it. Ended in order.
+- Replaced by the images b016a77a (guard) and 86cda775 (release), built with the amplifier bus. Next: the same checkpoint in full as EXP3306. EXP3307 was prepared and cancelled before its launch; it never ran.
