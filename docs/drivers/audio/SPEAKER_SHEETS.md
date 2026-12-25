@@ -490,6 +490,91 @@ harsh tone of EXP2770, and it can be repeated after every change.
 - **Stop:** as S-SENSE v2: FAULT, REVOKE class or HARD outcome, a rail hit in an ACTIVE chunk, `appliedCdB` above -9550.
 - **Rollback:** as S-SENSE v2.
 
+## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.23; Pavel at the machine)
+
+Condensed 2026-12-25 from S-SENSE v2, S-FS and `SOUND_HOUR_BENCH.md` 5.3. **Where they differ, this page counts.** No new
+limit: it collects the old ones and names who mutes. Nothing here has run with 0.1.12.23.
+
+### What protects the speakers, and what does not
+
+- **Protects:** the volume ceiling compiled into the driver (-30 dB, code 0x3c, 16 dBV gain step), whatever Windows asks; the
+  m1n1 lease, which mutes about 300 ms after the driver stops renewing; the amplifier's own fault shutdown; the person who mutes.
+- **Does not protect yet:** the temperature model. In 0.1.12.23 it is a **shadow**: it calculates, but lowers and stops nothing.
+  Its temperatures are calculated, not measured, and start at the worst case of 120 C. So **-30 dB is the end of the ladder**,
+  and somebody must read the numbers after every step.
+- The highest power at the ceiling is 8.1 mW for a sine and 16.25 mW for any signal, per speaker (SPEAKER_STAGE3 4.9). That is
+  about 0.5 C and 1 C of coil heating. It rests on TI's meaning of the gain codes, which step 3 measures for the first time.
+
+### Entry gates (one missing: no attended part today)
+
+1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
+   graphics package that is installed now.
+2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
+   INCONCLUSIVE: nobody listens; report.
+3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
+4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
+5. 0.1.12.23 (sys 8aafe109) installed, `SpeakerProtection` = 1, device restarted. The endpoint comes up at **-30 dB** by default,
+   so the ARMLOW step of EXP2770 must lower it at once. Then `SpkVolRcpt`: `stage=1`, `ceilingCdB=-3000`, `appliedCdB` <= -9000.
+   Any other value: play nothing.
+
+### The steps
+
+Tone = `spk.exe tone <s>`: 1 kHz, full scale, both speakers, 48 kHz, shared mode. Set the volume, read `appliedCdB`, **then**
+play. One stream per step. Mute after each step; the next one starts only after the reading. **Never skip a step.**
+
+| # | Level | Play | `appliedCdB` | PLAY_CFG2 | Voltage, current per speaker | Decoder | Next step only if |
+|---|---|---|---|---|---|---|---|
+| 1 | -95.5 dB | tone 10 s | -9550 | 0xbf | 0.1 mV (below the noise) | `1a` | PASS; Pavel hears nothing |
+| 2 | -60 dB | tone 10 s | -6000 | 0x78 | 6.3 mV, 1.3 mA | `1a1` | "not distorted"; Pavel: no buzz |
+| 3 | -40 dB | tone 10 s | -4000 | 0x50 | 63 mV, 13 mA | `1b`, level -40 | CLEAN on both sides, all `1b` lines pass; Pavel: even tone |
+| 4 | **-30 dB, the end** | tone **5 s** | -3000 | 0x3c | 200 mV, 41 mA | `1b`, level -30 | CLEAN on both sides; Pavel accepts the sound |
+| 5 | -30 dB | `spk.exe music 30` | -3000 | 0x3c | - | receipts only | end |
+
+- `1b` "BETWEEN" (1 to 5 %): repeat the same step once. A second BETWEEN ends the ladder as inconclusive.
+- If step 1 prints a 1b level below -40 dB, step 3 uses that level; the ladder then ends after step 3.
+- Left and right alone are not in this ladder: `spk.exe` has no recorded option for it (S2 stays open).
+
+### Read after every step (decoder with `AA_SENSE_STEP` and `AA_SENSE_LEVEL_DB`)
+
+| What | Good | **Stop** |
+|---|---|---|
+| Volume: `appliedCdB`, PLAY_CFG2, both amplifiers | as in the table | louder than the table (a **smaller** code) |
+| PLAY_CFG0, PWR_CTRL while playing | 0x0a, 0x00 | anything else |
+| Amplifier faults: `SpkAmpRcpt` | faults 0, readFail 0, LAT_INT0/1 as before the step | any fault or new latched bit |
+| Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
+| Guard line of m1n1 | attached, mute low after the stop | pin high after the stop; an uncovered gap above 40 ms since clear |
+| Voltage (steps 3, 4) | within +-3 dB | outside **+-6 dB**; 3 to 6 dB off: no next step |
+| Current (steps 3, 4) = voltage / impedance line | 2.45 to 7.35 ohm | outside that range |
+| Distortion | step 2 below 30 %, steps 3 and 4 below 1 % | step 2 above **30 %**, steps 3 and 4 above **5 %** |
+| Power (`S-SHADOW`) | at most about 8 mW, steps 3 and 4 | max above **30 mW** (16.25 mW plus noise) or min below **-10 mW** |
+| Temperature (`S-SHADOW`, calculated) | coil and magnet end below their start; coil max 120 C | coil max above **121 C**, or any model fault |
+| Sense | no rail hit, ADMAC errors 0 | rail hit in an ACTIVE chunk, any ADMAC error |
+| Pavel | what the step says | "Стоп", louder than announced, harsh, rattling, a smell |
+
+Counters count from the reading **before** the step: checkpoint 2 leaves an EXPIRED on purpose in the same boot.
+
+**Any stop ends the ladder for today.** No repeat at the same or a higher level, except the one BETWEEN repeat.
+
+### Who mutes
+
+1. **The bench session (fork 6) mutes**, always and without asking: at "Стоп", at a stop value, or if a tone lasts more than
+   2 s too long. Prepared **before** each tone in a second open SSH session: end `spk.exe`, endpoint mute, then
+   `SpeakerProtection` = 0 and device restart (the EXP2770 rollback).
+2. **Pavel can always mute on the spot:** speaker icon in the taskbar, mute.
+3. **If SSH is gone while sound plays:** the tone ends by itself (10 s at most, music 30 s). If it does not, Pavel holds the power
+   button for 10 s. Tell Pavel this before step 1.
+4. **If Windows hangs,** m1n1 mutes within about 300 ms. Checkpoint 2 must have proved that in this session.
+
+**After the last step:** endpoint muted, `SpeakerProtection` = 0, device restarted, guard line shows the pin low, back to the
+standing pair. No unattended playback at any level above S-SILENT.
+
+### Graphics package
+
+The sheets were written with 3119. They need nothing from the graphics driver except a stable screen and load for checkpoint 1.
+**3126 is fine for this block:** compared with 3119 in source, no change found to the hypervisor interface, memory ranges or audio
+registers. It has not run on the audio pair, so checkpoint 1 must run **with 3126 loaded**, and the package must not change between
+checkpoint 1 and the end of the ladder. Any GPU reset or device loss: mute first, then look.
+
 ## S2: sense mapping
 
 - **WHY:** S1 passed. The model opens only on fresh V/I data, so the sense channel map (L I/V,

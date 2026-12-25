@@ -126,6 +126,9 @@ correction. The next step separates the first from the other two, without a soun
 
 ### 5.3 With Pavel
 
+**Use the page S-LADDER in `SPEAKER_SHEETS.md` (2026-12-25): steps, stop values, who mutes. It replaces the table below
+where they differ (step 5 is 30 s, step 6 is dropped).**
+
 Driver **0.1.12.23 (stage S)**: the same source as 0.1.12.22 with the -30 dB limit. Sheet S-SENSE v2 for the first three steps.
 
 | Pavel's step | Decoder | Go on only if |
