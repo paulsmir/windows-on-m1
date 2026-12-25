@@ -534,6 +534,9 @@ HRESULT AdmissionUmdScreenBeginClose(ADMISSION_UMD_DEVICE *Device) {
       Device->ScreenClosing = TRUE;
   }
   ReleaseSRWLockExclusive(&Device->ScreenBufferLock);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (SUCCEEDED(result)) AdmissionUmdGpuvaCopyBusyTotals(Device);
+#endif
   return result;
 }
 
@@ -1833,6 +1836,7 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
   }
 #endif
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
+  if (buffer->UploadMissed) ++device->CopyBusyLost;
   if (buffer->HeapStagingShadow)
     (void)VirtualFree(buffer->HeapStagingShadow, 0, MEM_RELEASE);
   if (buffer->PrivateStaging)

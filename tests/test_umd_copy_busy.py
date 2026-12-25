@@ -1,9 +1,14 @@
-"""A busy kernel must cost time or one picture, never the device (EXP3276).
+"""A busy kernel must cost bounded time, never the GPU's or the CPU's data (EXP3276).
 
 After a GPU reset every CPU copy was refused with STATUS_DEVICE_BUSY. User mode
 saw a plain E_FAIL, replaced or failed the allocation and marked the whole
 backend failed: Explorer lost its device 11 times. The production functions run
-here against a kernel that answers busy a given number of times.
+here against a kernel that answers busy a given number of times (3 s each).
+
+The invariant: after the GPU wrote and the download was missed, no CPU map may
+succeed and no upload may touch the canonical copy until a download succeeded;
+CPU writes of a presentation surface whose upload was missed stay the newest
+content until an upload succeeded; one transfer call waits a few seconds in all.
 """
 from pathlib import Path
 import re
@@ -17,7 +22,7 @@ SRC = DRIVER / 'render-admission/umd/src/umd_gpuva_windows.c'
 
 
 def function(text, name):
-    m = re.search(r'(?m)^static (?:int|UINT|void|const BYTE \*)\s*' + name + r'\([^;{]*\)\s*\{', text)
+    m = re.search(r'(?m)^(?:static )?(?:int|UINT|void|bool)\s*' + name + r'\([^;{]*\)\s*\{', text)
     if not m:
         raise AssertionError(name + ' is missing')
     start = text.index('{', m.start()); depth = 1; end = start + 1
@@ -30,6 +35,7 @@ BODY = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include "apple_agx_g3_copy_gate.h"
 #include "umd_staging_sync.h"
@@ -58,105 +64,171 @@ static const char *setting;
 static unsigned GetEnvironmentVariableA(const char *, char *out, size_t n){
   if(!setting) return 0; strncpy(out,setting,n); return (unsigned)strlen(setting); }
 struct D3DDDICB_ESCAPE { void *hDevice,*hContext; struct { UINT Value; } Flags; void *pPrivateDriverData; UINT PrivateDriverDataSize; };
-struct CB { HRESULT (*pfnEscapeCb)(void *, D3DDDICB_ESCAPE *); };
+struct CB { HRESULT (*pfnEscapeCb)(void *, D3DDDICB_ESCAPE *); void *pfnLockCb, *pfnUnlockCb; };
 struct H { void *handle; };
 struct ADAPTER { UINT Magic; H RuntimeAdapter; };
-struct SLOT { uint64_t Bytes, CanonicalGpuVa; BOOL Direct, Mapped, DownloadMissed, Queried; ULONGLONG MissedHash;
-  BYTE *PrivateStaging, *HeapStagingShadow, *LockedBase; D3DKMT_HANDLE KernelAllocation; };
+typedef int (*RELEASE)(void *, void *, BOOL);
+struct SLOT { uint64_t Token, Bytes, CanonicalGpuVa; BOOL Active, Direct, SystemDirect, Borrowed, Mapped, Transition, CopyHeld,
+  GpuWritten, DownloadMissed, UploadMissed, Queried, UploadRingPending; UINT Flags, SubmissionHolds, SourceHolds;
+  struct { BOOL Valid; } Sync; void *NativeBo; RELEASE NativeMapRelease;
+  BYTE *PrivateStaging, *LockedBase; D3DKMT_HANDLE KernelAllocation, StagingAllocation; };
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct ADMISSION_UMD_DEVICE { ADAPTER *Adapter; H RuntimeDevice; void *KernelContext; CB *KernelCallbacks;
-  HRESULT GpuvaFailure; BOOL DrawTerminal, CopyBusy; UINT CopyBusyRetries, CopyBusySkipped; };
+  HRESULT GpuvaFailure; BOOL DrawTerminal, CopyBusy; ULONGLONG CopyBusySpent;
+  UINT CopyBusyRetries, CopyBusyMissed, CopyBusyDelayed, CopyBusyLost; int ScreenBufferLock; SLOT ScreenBuffers[3]; };
+#define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 3u
+#define AcquireSRWLockShared(x) (void)(x)
+#define ReleaseSRWLockShared(x) (void)(x)
+#define AcquireSRWLockExclusive(x) (void)(x)
+#define ReleaseSRWLockExclusive(x) (void)(x)
+#define MEM_COMMIT 1
+#define MEM_RESERVE 2
+#define MEM_RELEASE 4
+#define PAGE_READWRITE 4
+typedef size_t SIZE_T;
+static void *VirtualAlloc(void *, size_t n, int, int){ return calloc(1,n); }
+static int VirtualFree(void *p, int, int){ free(p); return 1; }
+enum { AppleAgxWin32BufferGpuWrite=1 };
+static ULONGLONG tick;
+static ULONGLONG GetTickCount64(void){ return tick; }
+static SLOT *find_slot(ADMISSION_UMD_DEVICE *d, uint64_t t){ for(auto &s:d->ScreenBuffers) if(s.Active && s.Token==t) return &s; return nullptr; }
+static int restore_residency(ADMISSION_UMD_DEVICE *, uint64_t){ return 1; }
+static int touch_device(ADMISSION_UMD_DEVICE *, uint64_t){ return 1; }
 enum { AgxWaitCopyEscape };
 static unsigned AdmissionUmdWaitBegin(int){ return 0; } static void AdmissionUmdWaitEnd(unsigned){}
 static int AdmissionUmdGpuvaSettlePaging(ADMISSION_UMD_DEVICE *, int){ return 1; }
 static void copy_escape_account(ADMISSION_UMD_DEVICE *, UINT, ULONGLONG){}
 static void copy_escape_gate_account(ADMISSION_UMD_DEVICE *, UINT, UINT, UINT, ULONGLONG){}
-static unsigned receipts; static UINT last_step;
+static UINT totals[4]; static unsigned receipts; static UINT last_step;
 static void AdmissionUmdDiagnostic(const char *n, HRESULT, const UINT *v, UINT){
+  if(!strncmp(n,"ddi-slot",8)) return;
+  if(!strcmp(n,"measure-copy-busy-total")) { memcpy(totals,v,sizeof(totals)); return; }
   assert(!strcmp(n,"measure-copy-busy")); ++receipts; last_step=v[0]; }
 static unsigned replaced;
 static int replace_canonical(ADMISSION_UMD_DEVICE *, SLOT *){ ++replaced; return 0; }
 
 /* The kernel: busy for the next `busy` requests, or refusing for good. */
-static unsigned busy, escapes; static bool broken; static BYTE canonical[64];
+static unsigned busy, served, escapes; static bool broken; static BYTE canonical[3][64];
 static HRESULT kernel(void *, D3DDDICB_ESCAPE *e){
   auto *q=(APPLE_AGX_G3_COPY_REQUEST *)e->pPrivateDriverData; ++escapes;
   if(broken) return E_FAIL;
   assert(!(q->Reserved & ~APPLE_AGX_G3_COPY_RESERVED_MASK));
-  if(busy){ --busy;
+  if(served) --served; else if(busy){ --busy; tick+=3000;
     if(!AppleAgxG3CopyAnswersBusy(62u,q->Reserved)) return E_FAIL;
     q->Reserved=APPLE_AGX_G3_COPY_RESULT_BUSY; return S_OK; }
+  BYTE *const mine=canonical[(q->GpuVa>>16)-1u];
   if(q->Operation==APPLE_AGX_G3_COPY_QUERY) q->ProcessGeneration=q->MappingGeneration=1;
-  else if(q->Operation==APPLE_AGX_G3_COPY_UPLOAD) memcpy(canonical+q->Offset,q->Data,q->TransferBytes);
-  else memcpy(q->Data,canonical+q->Offset,q->TransferBytes);
+  else if(q->Operation==APPLE_AGX_G3_COPY_UPLOAD) memcpy(mine+q->Offset,q->Data,q->TransferBytes);
+  else memcpy(q->Data,mine+q->Offset,q->TransferBytes);
   q->Reserved=0; return S_OK; }
 @@ESCAPE@@
 static APPLE_AGX_G3_COPY_REQUEST payload;
+/* Two chunks: a miss may leave the CPU copy half updated. */
 static int transfer_slot(ADMISSION_UMD_DEVICE *d, SLOT *s, bool down, UINT *, ULONGLONG *){
+  if(!down && s->Sync.Valid && !s->Mapped && !s->Direct) return 1;
+  s->Sync.Valid=FALSE;
   memset(&payload,0,sizeof(payload)); payload.GpuVa=s->CanonicalGpuVa;
-  if(!query_canonical(d,s,&payload)) return 0;
+  int ok=query_canonical(d,s,&payload);
   BYTE *cpu=s->Mapped ? s->LockedBase : s->PrivateStaging;
-  payload.Operation=down?APPLE_AGX_G3_COPY_DOWNLOAD:APPLE_AGX_G3_COPY_UPLOAD;
-  payload.TransferBytes=(UINT)s->Bytes;
-  if(!down) memcpy(payload.Data,cpu,s->Bytes);
-  if(!copy_escape(d,&payload)) return 0;
-  if(down) memcpy(cpu,payload.Data,s->Bytes);
-  return 1; }
+  for(UINT at=0;ok && at<s->Bytes;at+=32){
+    payload.Operation=down?APPLE_AGX_G3_COPY_DOWNLOAD:APPLE_AGX_G3_COPY_UPLOAD;
+    payload.Offset=at; payload.TransferBytes=32;
+    if(!down) memcpy(payload.Data,cpu+at,32);
+    ok=copy_escape(d,&payload);
+    if(ok && down) memcpy(cpu+at,payload.Data,32); }
+  if(ok) s->Sync.Valid=TRUE;
+  if(s->Borrowed && s->Mapped) { s->Mapped=FALSE; s->LockedBase=nullptr; } /* as the production release of a shadow map */
+  return ok; }
 @@SLOTS@@
+static int released(void *, void *, BOOL){ return 1; }
+static ADMISSION_UMD_DEVICE d; static BYTE cpu[3][64];
+static SLOT *fresh(void){
+  ADAPTER *a=d.Adapter; CB *cb=d.KernelCallbacks; memset(&d,0,sizeof(d));
+  d.Adapter=a; d.RuntimeDevice.handle=&d; d.KernelContext=&d; d.KernelCallbacks=cb; busy=0; replaced=0;
+  for(unsigned i=0;i<3;++i){ SLOT &s=d.ScreenBuffers[i]; s.Active=TRUE; s.Token=i+1; s.Bytes=64; s.CanonicalGpuVa=0x10000u*(i+1);
+    s.KernelAllocation=i+1; s.Queried=TRUE; s.PrivateStaging=cpu[i]; s.Flags=AppleAgxWin32BufferGpuWrite; s.Sync.Valid=TRUE;
+    memset(cpu[i],1,64); memset(canonical[i],1,64); }
+  return &d.ScreenBuffers[0]; }
+/* As ScreenMapBuffer/UnmapBuffer: no pointer without both prepare steps. */
+static BYTE *map(SLOT *s){
+  if(!AdmissionUmdGpuvaPrepareCpuMap(&d,s->Token) || !AdmissionUmdGpuvaPrepareDirectMap(&d,s->Token)) return nullptr;
+  s->Mapped=TRUE; return s->LockedBase=s->PrivateStaging; }
+static int unmap(SLOT *s){ s->Mapped=FALSE; s->LockedBase=nullptr; if(!s->Direct) s->Sync.Valid=FALSE;
+  return AdmissionUmdGpuvaFinishDirectMap(&d,s->Token); }
+static int submit(SLOT *s){ s->CopyHeld=TRUE; const int ok=transfer_held(&d,false); s->CopyHeld=FALSE; return ok; }
+static bool all(const BYTE *p, BYTE v){ for(int i=0;i<64;++i) if(p[i]!=v) return false; return true; }
 int main(int argc, char **argv){
-  ADAPTER a={ADMISSION_UMD_ADAPTER_MAGIC,{&a}}; CB cb={kernel};
-  ADMISSION_UMD_DEVICE d={}; d.Adapter=&a; d.RuntimeDevice.handle=&d; d.KernelContext=&d; d.KernelCallbacks=&cb;
-  BYTE cpu[64]; SLOT s={}; s.Bytes=64; s.CanonicalGpuVa=0x10000; s.Mapped=TRUE; s.LockedBase=cpu;
+  ADAPTER a={ADMISSION_UMD_ADAPTER_MAGIC,{&a}}; CB cb={kernel,&a,&a}; d.Adapter=&a; d.KernelCallbacks=&cb;
+  const unsigned forever=1000u; SLOT *s=fresh();
   if(argc>1){ /* the switch: the old answer, at once */
-    setting=argv[1]; busy=1; assert(!download_slot(&d,&s,nullptr,nullptr));
-    assert(escapes==1 && d.GpuvaFailure==E_FAIL && !s.DownloadMissed && replaced==1);
+    setting=argv[1]; busy=1; s->GpuWritten=TRUE;
+    assert(!map(s) && escapes==1 && d.GpuvaFailure==E_FAIL && !d.CopyBusy && replaced==1);
     puts("PASS"); return 0; }
   /* A short busy spell is only time. */
-  memset(canonical,7,64); memset(cpu,1,64); busy=3;
-  assert(download_slot(&d,&s,nullptr,nullptr)==1 && cpu[0]==7 && d.CopyBusyRetries==3 && last_step==1);
-  /* Longer than the bound: the read is put off, the device has no error, and
-   * the allocation that holds the GPU's result is not replaced. */
-  memset(canonical,9,64); busy=ADMISSION_UMD_COPY_BUSY_ATTEMPTS;
-  assert(download_slot(&d,&s,nullptr,nullptr)==2 && s.DownloadMissed && cpu[0]==7);
-  assert(d.GpuvaFailure==S_OK && !d.CopyBusy && !d.DrawTerminal && d.CopyBusySkipped==1 && !replaced);
-  /* The next submission must not upload the older copy over that result. */
-  assert(upload_slot(&d,&s,nullptr,nullptr)==1 && canonical[0]==9 && cpu[0]==9 && !s.DownloadMissed);
-  /* Unless the CPU wrote after the GPU: then its data wins. */
-  memset(canonical,11,64); busy=ADMISSION_UMD_COPY_BUSY_ATTEMPTS;
-  assert(download_slot(&d,&s,nullptr,nullptr)==2);
-  memset(cpu,12,64);
-  assert(upload_slot(&d,&s,nullptr,nullptr)==1 && canonical[0]==12 && !s.DownloadMissed);
-  /* Still busy at that submission: nothing is uploaded, nothing fails. */
-  memset(canonical,13,64); busy=2*ADMISSION_UMD_COPY_BUSY_ATTEMPTS;
-  assert(download_slot(&d,&s,nullptr,nullptr)==2 && upload_slot(&d,&s,nullptr,nullptr)==1);
-  assert(!busy && canonical[0]==13 && s.DownloadMissed);
-  assert(upload_slot(&d,&s,nullptr,nullptr)==1 && cpu[0]==13);
+  memset(canonical[0],7,64); s->GpuWritten=TRUE; busy=1;
+  BYTE *p=map(s); assert(p && all(p,7) && !s->GpuWritten && d.CopyBusyRetries==1 && last_step==1);
+  /* The GPU wrote, the download is missed, the program wants to write a byte:
+   * no pointer, a bounded wait, the pending result and its allocation kept. */
+  for(unsigned good=0;good<3;++good){
+    s=fresh(); memset(canonical[0],9,64); s->GpuWritten=TRUE;
+    served=good; /* query, first chunk: the CPU copy ends half updated */
+    busy=forever; const ULONGLONG start=tick;
+    p=map(s);
+    assert(!p && tick-start<=2u*ADMISSION_UMD_COPY_BUSY_BUDGET_MS);
+    assert(s->GpuWritten && s->DownloadMissed && d.CopyBusy && d.GpuvaFailure==DXGI_ERROR_DEVICE_HUNG);
+    assert(!replaced && !d.DrawTerminal && d.CopyBusyMissed==1 && all(canonical[0],9));
+    /* A submission that uses the surface sends nothing of the older copy. */
+    busy=0; assert(submit(s) && all(canonical[0],9) && s->DownloadMissed);
+    /* The kernel answers again: the program gets the result and may write. */
+    p=map(s); assert(p && all(p,9) && !s->DownloadMissed); p[5]=3; assert(unmap(s));
+    assert(submit(s) && canonical[0][5]==3 && canonical[0][4]==9 && canonical[0][63]==9); }
+  /* A copy already mapped cannot be hidden from the program: the submission
+   * fails, after one wait however many slots are due. */
+  s=fresh();
+  for(auto &x:d.ScreenBuffers){ x.Mapped=TRUE; x.LockedBase=x.PrivateStaging; x.GpuWritten=x.CopyHeld=TRUE; }
+  busy=forever; ULONGLONG start=tick;
+  assert(!transfer_held(&d,true) && s->GpuWritten && tick-start<=2u*ADMISSION_UMD_COPY_BUSY_BUDGET_MS);
+  /* and nothing older is uploaded over the result */
+  assert(!upload_slot(&d,s,nullptr,nullptr) && all(canonical[0],1));
   /* A batch whose own CPU data cannot reach the GPU is refused, with the
-   * documented hung-device code and without replacing the allocation. */
-  memset(cpu,14,64); busy=ADMISSION_UMD_COPY_BUSY_ATTEMPTS;
-  assert(!upload_slot(&d,&s,nullptr,nullptr) && d.GpuvaFailure==DXGI_ERROR_DEVICE_HUNG && !replaced);
-  /* CPU writes of a presentation surface: this picture only. */
-  busy=ADMISSION_UMD_COPY_BUSY_ATTEMPTS;
-  assert(upload_presentation_slot(&d,&s)==1 && d.GpuvaFailure==S_OK && last_step==4 && canonical[0]==13);
-  assert(upload_presentation_slot(&d,&s)==1 && canonical[0]==14);
+   * hung-device code and without replacing the allocation. */
+  s=fresh(); p=map(s); memset(p,14,64); assert(unmap(s)); busy=forever;
+  assert(!submit(s) && d.GpuvaFailure==DXGI_ERROR_DEVICE_HUNG && !replaced && !s->UploadMissed);
+  /* Presentation shadow: a one-time CPU write whose upload is missed stays. */
+  for(int way=0;way<3;++way){
+    s=fresh(); s->Direct=s->Borrowed=TRUE; s->NativeBo=s; s->NativeMapRelease=released; memset(canonical[0],20,64);
+    p=map(s); assert(p && all(p,20)); p[0]=21; busy=forever;
+    assert(unmap(s) && s->UploadMissed && d.GpuvaFailure==S_OK && last_step==4 && all(canonical[0],20));
+    if(way==0){ busy=0; assert(AdmissionUmdGpuvaPublishDirectMap(&d,1)); }            /* the next present */
+    else if(way==1){ busy=0; assert(submit(s)); }                                     /* the next batch */
+    else { p=map(s); assert(p && p[0]==21 && p[1]==20 && s->UploadMissed); p[1]=22;   /* mapped while still busy */
+           busy=0; assert(unmap(s) && canonical[0][1]==22); }
+    assert(!s->UploadMissed && canonical[0][0]==21 && canonical[0][2]==20 && last_step==5); }
+  /* The GPU's picture is due in the shadow and the kernel is busy: no map. */
+  s=fresh(); s->Direct=s->Borrowed=TRUE; memset(canonical[0],30,64); busy=forever;
+  assert(!map(s) && s->DownloadMissed && all(canonical[0],30));
+  busy=0; assert(map(s) && s->LockedBase[0]==30);
+  AdmissionUmdGpuvaCopyBusyTotals(&d); assert(totals[1]==1 && !totals[2]);
   /* A permanent refusal stays one, at the first answer. */
-  broken=true; escapes=0;
-  assert(!download_slot(&d,&s,nullptr,nullptr) && !s.DownloadMissed && FAILED(d.GpuvaFailure) && replaced==1);
-  assert(!upload_presentation_slot(&d,&s) && escapes==2);
+  s=fresh(); s->GpuWritten=TRUE; broken=true; escapes=0;
+  assert(!map(s) && !d.CopyBusy && FAILED(d.GpuvaFailure) && replaced==1 && escapes==1);
   puts("PASS");
 }
 '''
 
 
 class CopyBusy(unittest.TestCase):
-    def test_busy_is_bounded_time_or_one_picture(self):
+    def test_a_missed_copy_never_costs_data(self):
         text = SRC.read_text()
-        limit = re.search(r'#define ADMISSION_UMD_COPY_BUSY_ATTEMPTS \d+u', text).group(0)
+        limit = '\n'.join(re.findall(r'#define ADMISSION_UMD_COPY_BUSY_\w+ \d+u', text))
         frame = r'#if defined\(APPLE_AGX_EXP907_FRAME_RECEIPT\).*?#endif\n'
         escape = '\n'.join([limit] + [function(text, n) for n in (
             'copy_busy_request', 'copy_busy_receipt', 'copy_escape', 'query_canonical')])
         slots = '\n'.join(function(text, n) for n in (
-            'missed_copy', 'download_slot', 'upload_slot', 'upload_presentation_slot'))
+            'download_slot', 'upload_slot', 'upload_presentation_slot', 'AdmissionUmdGpuvaCopyBusyTotals',
+            'direct_shadow_slot', 'cpu_quiet', 'download_due', 'transfer_held', 'AdmissionUmdGpuvaPrepareDirectMap',
+            'AdmissionUmdGpuvaFinishDirectMap', 'AdmissionUmdGpuvaPublishDirectMap', 'AdmissionUmdGpuvaPrepareCpuMap'))
+        slots = re.sub(r'#ifdef APPLE_AGX_NATIVE_STAGING.*?#endif\n', '', re.sub(frame, '', slots, flags=re.S), flags=re.S)
         body = BODY.replace('@@ESCAPE@@', re.sub(frame, '', escape, flags=re.S)).replace('@@SLOTS@@', slots)
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'busy.cpp'; exe = Path(tmp) / 'busy'
