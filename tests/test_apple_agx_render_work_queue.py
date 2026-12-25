@@ -413,6 +413,15 @@ int main(void){
    /* A reset in between ends the fence itself: no report after it. */
    ++lost;meanwhile=other_resets;meanwhile_fence=lost;LOSE(lost);
    assert(interrupt_count==7 && !c->GdiLostReporting && !c->GdiLostFence && !c->SchedulerFaulted);
+   /* Lost while the preemption waits for the running job: its report
+    * completes the fence, which gets none of its own after it. */
+   ++lost;a.SubmissionFenceId=lost;
+   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0 && c->PagingFence==lost);
+   preempt.PreemptionFenceId=303;preemption_notified=0;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);
+   ++lost;LOSE(lost);assert(c->GdiLostFence==lost && !preemption_notified);
+   assert(AdmissionSchedulerRecordCompletion(c,lost-1u));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
+   AdmissionSchedulerDpc(c);AdmissionSchedulerDpc(c);
+   assert(preemption_notified==303 && preemption_completed==lost && !c->GdiLostFence && interrupt_count==7);
    /*NEXT*/
   }
   /* Not a job: the caller's mistake is still seen. */

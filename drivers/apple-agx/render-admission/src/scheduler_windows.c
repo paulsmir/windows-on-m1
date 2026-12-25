@@ -159,6 +159,12 @@ static BOOLEAN AdmissionSchedulerTryNotifyPreemption(
                 scheduler, &notification.Preemption)
                 ? TRUE
                 : FALSE;
+  /* This report completes every fence up to LastCompletedFence, also a GDI
+   * fence lost after the preemption began: no report of its own. */
+  if (claimed && !Node && Context->GdiLostFence != 0u &&
+      (LONG)(notification.Preemption.LastCompletedFence -
+             Context->GdiLostFence) >= 0)
+    Context->GdiLostFence = 0u;
 #if defined(ADMISSION_PREEMPT_TRACE_ON)
   if (!claimed)
     AdmissionPreemptTraceDefer(Context, Node, ADMISSION_PREEMPT_DEFER_NO_CLAIM);
