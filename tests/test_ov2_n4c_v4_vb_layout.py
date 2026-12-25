@@ -321,7 +321,7 @@ class N4cV4VbLayout(unittest.TestCase):
         self.assertEqual(owner.count('owner_heap_bo_locked(heap); /* N4c-v4 receipt */'), 4)
         hook = owner[owner.index('static unsigned owner_batch_kind(unsigned kind) {'):]
         hook = hook[:hook.index('static void owner_batch_deps(')]
-        cross = hook[hook.index('      if (AgxWin32Ov2CrossFeature) {'):]
+        cross = hook[hook.index('      if (AgxWin32Ov2CrossFeature && AdmissionUmdMeasureEnabled()) {'):]
         self.assertIn('owner_cross_exact_next = 1u;', cross[:cross.index('\n      }\n')])
         self.assertIn('AgxWin32BatchDepsExactHook = owner_batch_deps_exact; /* N4c-v4 */', owner)
         batch = BATCH.read_text()

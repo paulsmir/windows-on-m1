@@ -142,6 +142,7 @@ class D3d12CpuPoolDefault(unittest.TestCase):
             "     r->pAllocationInfo->PrivateDriverDataSize,&parsed,&cls,&flags,256ull<<20)!=AdmissionWin32TransportSuccess) return E_FAIL;")
         transfer = "\n".join(function(gpuva, name) for name in
                              ("direct_shadow_slot", "cpu_quiet", "download_due", "transfer_held"))
+        transfer = "static void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *) {}\n" + transfer
         code = prefix + ENVIRONMENT.replace("@@CONFIG@@", config).replace("@@TRANSFER@@", transfer)
         with tempfile.TemporaryDirectory(prefix="rc45-cpu-pool-") as tmp:
             src, exe = Path(tmp) / "default.cpp", Path(tmp) / "default"

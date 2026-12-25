@@ -32,7 +32,7 @@ class PostDisplayRouteTests(unittest.TestCase):
             bitcode = Path(tmp) / "route.bc"
             subprocess.run([
                 os.environ.get("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
-                "-Werror", "-emit-llvm", "-c", "-I",
+                "-Werror", "-fno-stack-check", "-emit-llvm", "-c", "-I",
                 str(ROOT / "drivers/apple-agx/shared/include"),
                 str(ROOT / "tests/apple_agx_post_display_route_test.c"),
                 "-o", str(bitcode),

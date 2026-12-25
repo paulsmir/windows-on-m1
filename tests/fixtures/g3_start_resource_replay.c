@@ -3,6 +3,10 @@
 #include "render_memory.h"
 #include "apple_agx_fixed_panel.h"
 #include "hv_agx_scanout_broker.h"
+#include "mpo_contract.h"
+#include "mpo_layers.h"
+#include "mpo_hold.h"
+#include "render_allocation.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,16 +20,21 @@ typedef uint32_t ULONG;
 typedef uint64_t ULONGLONG;
 typedef uint64_t ULONG64;
 typedef int64_t LONGLONG;
+typedef int32_t LONG;
 typedef uint8_t UCHAR, *PUCHAR;
 typedef uint16_t USHORT;
 typedef size_t SIZE_T;
 typedef void *PVOID;
 typedef int BOOLEAN;
 typedef int32_t NTSTATUS;
+typedef void *HANDLE;
+typedef unsigned UINT;
+typedef unsigned D3DDDIFORMAT;
 typedef struct { int64_t QuadPart; } PHYSICAL_ADDRESS;
 enum { CmResourceTypeMemory = 3, CmResourceTypeInterrupt = 2,
        CmResourceTypeDevicePrivate = 129, CmResourceShareDeviceExclusive = 1,
-       CM_RESOURCE_INTERRUPT_LATCHED = 1 };
+       CM_RESOURCE_INTERRUPT_LATCHED = 1,
+       CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE = 0 };
 #define STATUS_SUCCESS ((NTSTATUS)0)
 #define STATUS_INVALID_PARAMETER ((NTSTATUS)0xc000000d)
 #define STATUS_DEVICE_CONFIGURATION_ERROR ((NTSTATUS)0xc0000182)
@@ -90,6 +99,7 @@ typedef struct { CM_PARTIAL_RESOURCE_LIST PartialResourceList; }
     CM_FULL_RESOURCE_DESCRIPTOR, *PCM_FULL_RESOURCE_DESCRIPTOR;
 typedef struct { ULONG Count; CM_FULL_RESOURCE_DESCRIPTOR List[1]; }
     CM_RESOURCE_LIST, *PCM_RESOURCE_LIST;
+/* PRODUCTION_MPO_TYPES */
 typedef struct { PCM_RESOURCE_LIST TranslatedResourceList; } DXGK_DEVICE_INFO;
 typedef struct {
   ULONG Type, ShareDisposition, Flags, Length;
@@ -135,7 +145,28 @@ typedef struct {
   BOOLEAN InterfaceValid; void *PhysicalDeviceObject;
   int MemoryStartStage,MemoryStartStatus;
   APPLE_AGX_SOFTWARE_APERTURE_ENTRY *ApertureEntries;
+  ADMISSION_DISPLAY_MODES_RECEIPT DisplayModes;
+  ULONG CommittedWidth, CommittedHeight, CommittedStride;
+  ADMISSION_MPO_RECEIPT Mpo; ADMISSION_MPO_GATE_RECEIPT MpoGate;
+  ADMISSION_MPO_PLANE_STATE MpoPlanes[2]; ADMISSION_MPO_HOLD MpoHold;
+  volatile LONG MpoHoldLock; ULONG MpoLeadUs;
+  ADMISSION_MPO_SCRATCH_STATE MpoScratch;
+  ULONGLONG MpoScratchPoolOffset; PUCHAR MpoScratchCpu;
 } ADMISSION_CONTEXT;
+/* The two-plane switch is off here: the scan-out start this test checks is the
+ * one every access keeps "as before S2" (scanout_windows.c). */
+#define AdmissionScanoutSwitchValue(c, name, value) ((void)(c), 0u)
+#define AdmissionScanoutSwitchEnabled(c, name) ((void)(c), FALSE)
+#define AdmissionMpoPublishStart(c) assert(!"two planes are off")
+#define AdmissionMpoCommitDpcStart(c) assert(!"two planes are off")
+#define AdmissionMpoPublishStop(c) ((void)(c))
+#define AdmissionMpoCommitDpcStop(c) ((void)(c))
+#ifndef KeMemoryBarrier
+#define KeMemoryBarrier() ((void)0)
+#endif
+#define AdmissionMemoryRuntimeScanoutScratch(c, view, offset) \
+  ((void)(c), (void)(view), (void)(offset), STATUS_NOT_SUPPORTED)
+#define AdmissionMpoGateQpc(c) ((void)(c), 0)
 /* PRODUCTION_VIEW_TYPE */
 typedef struct {
   PVOID CpuAddress;
@@ -492,14 +523,13 @@ static APPLE_AGX_SCANOUT_BOOL AdmissionScanoutWrite32(
 #define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008)
 #define STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE ((NTSTATUS)0xc01e0304)
 #define D3DDDIFMT_A8R8G8B8 21
-#define ADMISSION_ALLOCATION_OBJECT_MAGIC 123
+#define D3DDDIFMT_A8B8G8R8 32
+#define ADMISSION_DISPLAY_SCALED_MODES 1
+#define AdmissionScanoutTime100ns() 0ull
 #define InterlockedExchange64(p,v) (*(p)=(v))
 typedef int64_t LONG64;
-typedef unsigned UINT;
-typedef struct { unsigned Width,Height,Pitch,BytesPerPixel,Format; ULONGLONG Size; } ADMISSION_ALLOCATION_DESCRIPTION;
-typedef struct { struct { unsigned Magic; ADMISSION_ALLOCATION_DESCRIPTION Description; } Object; } ADMISSION_ALLOCATION_HANDLE;
+typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG ScanoutCapable; } ADMISSION_ALLOCATION_HANDLE;
 typedef struct { unsigned VidPnSourceId; void *hAllocation; unsigned PrimarySegment; PHYSICAL_ADDRESS PrimaryAddress; } DXGKARG_SETVIDPNSOURCEADDRESS;
-static bool AdmissionAllocationDescriptionValid(const ADMISSION_ALLOCATION_DESCRIPTION *d) { return d->Size != 0; }
 /* PRODUCTION_QUEUE_PRESENT */
 /* SEGMENT_QUERY_REPLAY */
 
@@ -523,14 +553,24 @@ static int replay_scanout_start(ADMISSION_CONTEXT *context) {
   /* EXP953/M2-f2c: the DCP pool is all of the receipt-sized segment 2. */
   assert(scanout_broker.registered_pool_size == 0x3b800000ULL);
   assert(scanout_broker.pool_pa == context->LocalReserveReceipt.HostPa);
-  ADMISSION_ALLOCATION_HANDLE primary={.Object={ADMISSION_ALLOCATION_OBJECT_MAGIC,
-    {2560,1600,10240,4,D3DDDIFMT_A8R8G8B8,APPLE_AGX_SCANOUT_J313_SURFACE_SIZE}}};
+  ADMISSION_ALLOCATION_HANDLE primary={.Object={.Magic=ADMISSION_ALLOCATION_OBJECT_MAGIC},
+    .ScanoutCapable=1};
+  assert(AdmissionAllocationDescribe(2560,1600,4,ADMISSION_ALLOCATION_TYPE_GDI_TEXTURE,D3DDDIFMT_A8R8G8B8,0,
+                                     &primary.Object.Description));
+  assert(primary.Object.Description.Pitch==10240);
+  assert(primary.Object.Description.Size==APPLE_AGX_SCANOUT_J313_SURFACE_SIZE);
+  context->CommittedWidth=2560; context->CommittedHeight=1600;
+  context->CommittedStride=10240;
   /* A primary at the pool end lies outside the registered pool. */
   DXGKARG_SETVIDPNSOURCEADDRESS args={0,&primary,2,{context->Memory.Topology.Local.Base+0x3b800000}};
   context->DisplayActive=context->SourceVisible=TRUE;
   unsigned before_present=broker_accesses;
   assert(AdmissionScanoutQueuePresent(context,&args)==STATUS_INVALID_ADDRESS);
   assert(broker_accesses==before_present);
+  /* Refused for its address only, not for its layout, mode or format. */
+  assert(context->DisplayModes.LayoutRefusals==0 &&
+         context->DisplayModes.GeometryRefusals==0 &&
+         context->DisplayModes.FormatRefusals==0);
 
   assert(context->Memory.LocalAllocationBytes == 0x3b800000ULL);
   assert(context->Memory.PrivateOffset == 0x3b800000ULL);

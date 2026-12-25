@@ -51,6 +51,9 @@ void AdmissionRecordPagingInternalStatus(ADMISSION_CONTEXT *Context,
 #define ADMISSION_DISPLAY_DDI_RECEIPT_VERSION 1u
 
 C_ASSERT(sizeof(ADMISSION_SOURCE_ADDRESS_RECEIPT) == 128);
+C_ASSERT(sizeof(ADMISSION_QUERY_INTERFACE_RECORD) == 32);
+C_ASSERT(sizeof(ADMISSION_QUERY_INTERFACE_RECEIPT) == 536);
+C_ASSERT(sizeof(ADMISSION_BRIGHTNESS_RECEIPT) == 112);
 C_ASSERT(sizeof(ADMISSION_DWM_SOURCE_MAP_RECEIPT) == 136);
 C_ASSERT(sizeof(ADMISSION_PRESENT_TRANSFER_RECEIPT) == 64);
 C_ASSERT(sizeof(ADMISSION_QUEUE_INFO_RECEIPT) == 576);
@@ -2711,6 +2714,29 @@ _Use_decl_annotations_ void AdmissionRecordG2PresentArena(
   ZwClose(key);
 }
 
+/* At most one registry write every 2 s: GDI draws continuously. */
+_Use_decl_annotations_ void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *Context) {
+  HANDLE key = NULL;
+  LARGE_INTEGER frequency;
+  LONG64 now, last;
+  ULONG values[1u + AdmissionGdiJobCounters], i;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  now = KeQueryPerformanceCounter(&frequency).QuadPart;
+  last = Context->GdiJobsQpc;
+  if ((last != 0 && now - last < 2 * frequency.QuadPart) ||
+      InterlockedCompareExchange64(&Context->GdiJobsQpc, now, last) != last)
+    return;
+  values[0] = 1u;
+  for (i = 0u; i < AdmissionGdiJobCounters; ++i)
+    values[1u + i] = (ULONG)InterlockedCompareExchange(&Context->GdiJobs[i], 0, 0);
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  WriteBinary(key, L"Wom1GdiJobs", values, sizeof(values));
+  ZwClose(key);
+}
+
 _Use_decl_annotations_ void AdmissionRecordG2PresentPath(
     ADMISSION_CONTEXT *Context, const ULONG *Values) {
   HANDLE key = NULL;
@@ -2788,6 +2814,128 @@ _Use_decl_annotations_ void AdmissionNotePresentStaging(
   WriteBinary(key, L"Wom1PresentStaging", values, sizeof(values));
   ZwClose(key);
 }
+
+/* Statics as above: one adapter instance, cleared at its start. */
+static volatile LONG AdmissionGdiCounts[AdmissionGdiEventCount]
+                                       [ADMISSION_GDI_TYPES];
+static volatile LONG AdmissionGdiGroups[2];
+static volatile LONGLONG AdmissionGdiLive[3], AdmissionGdiHigh[3];
+static ULONG AdmissionGdiLastSurface[6], AdmissionGdiLastPresent[10];
+static volatile LONGLONG AdmissionGdiQpc;
+
+_Use_decl_annotations_ void AdmissionNoteGdiGroup(BOOLEAN Mapped) {
+  InterlockedIncrement(&AdmissionGdiGroups[Mapped ? 0 : 1]);
+}
+
+_Use_decl_annotations_ void AdmissionNoteGdiSurface(
+    ADMISSION_CONTEXT *Context, ADMISSION_GDI_EVENT Event, ULONG Type,
+    ULONG Segment, ULONGLONG Bytes, NTSTATUS Status, const ULONG *Detail,
+    ULONG DetailCount) {
+  ULONG values[ADMISSION_GDI_RECEIPT_WORDS];
+  LARGE_INTEGER frequency;
+  LONGLONG now, last, live, high;
+  LONG count = 1;
+  ULONG index, kind;
+  BOOLEAN urgent = FALSE;
+  HANDLE key = NULL;
+  if ((ULONG)Event >= (ULONG)AdmissionGdiEventCount) return;
+  if (Event == AdmissionGdiStart) {
+    for (index = 0u; index < AdmissionGdiEventCount; ++index)
+      for (kind = 0u; kind < ADMISSION_GDI_TYPES; ++kind)
+        InterlockedExchange(&AdmissionGdiCounts[index][kind], 0);
+    for (index = 0u; index < 3u; ++index) {
+      InterlockedExchange64(&AdmissionGdiLive[index], 0);
+      InterlockedExchange64(&AdmissionGdiHigh[index], 0);
+    }
+    InterlockedExchange(&AdmissionGdiGroups[0], 0);
+    InterlockedExchange(&AdmissionGdiGroups[1], 0);
+    RtlZeroMemory(AdmissionGdiLastSurface, sizeof(AdmissionGdiLastSurface));
+    RtlZeroMemory(AdmissionGdiLastPresent, sizeof(AdmissionGdiLastPresent));
+    urgent = TRUE;
+  } else {
+    kind = Type - 1u;
+    if (Event < AdmissionGdiPresentBuilt && kind >= ADMISSION_GDI_TYPES)
+      return;
+    if (Event >= AdmissionGdiPresentBuilt) kind = 0u;
+    count = InterlockedIncrement(&AdmissionGdiCounts[Event][kind]);
+  }
+  if ((Event == AdmissionGdiCreated || Event == AdmissionGdiDestroyed) &&
+      Segment - 1u < 3u) {
+    const LONGLONG change =
+        Event == AdmissionGdiCreated ? (LONGLONG)Bytes : -(LONGLONG)Bytes;
+    live = InterlockedExchangeAdd64(&AdmissionGdiLive[Segment - 1u], change) +
+           change;
+    high = AdmissionGdiHigh[Segment - 1u];
+    while (live > high) {
+      last = InterlockedCompareExchange64(&AdmissionGdiHigh[Segment - 1u],
+                                          live, high);
+      if (last == high) break;
+      high = last;
+    }
+  }
+  if (Event == AdmissionGdiRefused) {
+    for (index = 0u; index < 6u; ++index)
+      AdmissionGdiLastSurface[index] =
+          Detail != NULL && index < DetailCount ? Detail[index] : 0u;
+    AdmissionGdiLastSurface[0] = Type;
+    AdmissionGdiLastSurface[4] = (ULONG)Status;
+    urgent = TRUE;
+  }
+  if (Event == AdmissionGdiPresentRefused ||
+      Event == AdmissionGdiPresentSkipped ||
+      Event == AdmissionGdiPresentFailed) {
+    AdmissionGdiLastPresent[0] = Segment; /* the reason */
+    AdmissionGdiLastPresent[1] = (ULONG)Status;
+    for (index = 0u; index < 8u; ++index)
+      AdmissionGdiLastPresent[2u + index] =
+          Detail != NULL && index < DetailCount ? Detail[index] : 0u;
+  }
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  now = KeQueryPerformanceCounter(&frequency).QuadPart;
+  last = AdmissionGdiQpc;
+  /* A refusal repeats per surface: urgent only while they are few. */
+  if (urgent && count > 16) urgent = FALSE;
+  if (count != 1 && !urgent && last && now - last < 2 * frequency.QuadPart)
+    return;
+  if (InterlockedCompareExchange64(&AdmissionGdiQpc, now, last) != last &&
+      count != 1 && !urgent)
+    return;
+  RtlZeroMemory(values, sizeof(values));
+  values[0] = 1u;
+  values[1] = (Context->GdiAccelRequested ? 1u : 0u) |
+              (Context->GdiAccel ? 2u : 0u);
+  values[2] = (ULONG)now;
+  values[3] = (ULONG)((ULONGLONG)now >> 32);
+  for (index = 0u; index < ADMISSION_GDI_TYPES; ++index) {
+    values[4u + 4u * index] = (ULONG)AdmissionGdiCounts[AdmissionGdiDescribed][index];
+    values[5u + 4u * index] = (ULONG)AdmissionGdiCounts[AdmissionGdiCreated][index];
+    values[6u + 4u * index] = (ULONG)AdmissionGdiCounts[AdmissionGdiRefused][index];
+    values[7u + 4u * index] = values[5u + 4u * index] -
+        (ULONG)AdmissionGdiCounts[AdmissionGdiDestroyed][index];
+  }
+  for (index = 0u; index < 3u; ++index) {
+    live = AdmissionGdiLive[index];
+    high = AdmissionGdiHigh[index];
+    RtlCopyMemory(&values[24u + 2u * index], &live, sizeof(live));
+    RtlCopyMemory(&values[30u + 2u * index], &high, sizeof(high));
+  }
+  values[36] = (ULONG)AdmissionGdiGroups[0];
+  values[37] = (ULONG)AdmissionGdiGroups[1];
+  for (index = 0u; index < 6u; ++index)
+    values[38u + index] =
+        (ULONG)AdmissionGdiCounts[AdmissionGdiPresentBuilt + index][0];
+  RtlCopyMemory(&values[44], AdmissionGdiLastSurface,
+                sizeof(AdmissionGdiLastSurface));
+  RtlCopyMemory(&values[50], AdmissionGdiLastPresent,
+                sizeof(AdmissionGdiLastPresent));
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  WriteBinary(key, L"Wom1GdiSurface", values, sizeof(values));
+  ZwClose(key);
+}
+C_ASSERT(AdmissionGdiPresentFailed - AdmissionGdiPresentBuilt == 5);
 
 static volatile LONGLONG AdmissionLocalChargeQpc;
 
@@ -3346,6 +3494,70 @@ _Use_decl_annotations_ void AdmissionRecordMpo(ADMISSION_CONTEXT *Context) {
    * written at the same time may be torn, the decoder skips Kind 0). */
   WriteBinary(key, L"Wom1MpoTiming", (const VOID *)&Context->MpoTiming,
               sizeof(Context->MpoTiming));
+  ZwClose(key);
+}
+
+_Use_decl_annotations_ void AdmissionRecordQueryInterface(
+    ADMISSION_CONTEXT *Context, const QUERY_INTERFACE *Query,
+    NTSTATUS Status) {
+  ADMISSION_QUERY_INTERFACE_RECEIPT *receipt;
+  ADMISSION_QUERY_INTERFACE_RECEIPT snapshot;
+  ADMISSION_QUERY_INTERFACE_RECORD *record;
+  HANDLE key = NULL;
+  LONG order;
+
+  if (Context == NULL)
+    return;
+  receipt = &Context->QueryInterfaceReceipt;
+  order = InterlockedIncrement(&receipt->Calls);
+  if (Query == NULL || Query->InterfaceType == NULL)
+    InterlockedIncrement(&receipt->NullArguments);
+  if (order > 0 && (ULONG)order <= ADMISSION_QUERY_INTERFACE_RECORDS) {
+    record = &receipt->Records[(ULONG)order - 1u];
+    RtlZeroMemory(record, sizeof(*record));
+    if (Query != NULL) {
+      if (Query->InterfaceType != NULL)
+        record->InterfaceType = *Query->InterfaceType;
+      record->Size = Query->Size;
+      record->Version = Query->Version;
+      record->DeviceUid = Query->DeviceUid;
+    }
+    record->Status = (LONG)Status;
+    record->Order = (ULONG)order;
+    InterlockedIncrement(&receipt->Recorded);
+  }
+  if (Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  RtlCopyMemory(&snapshot, (const VOID *)receipt, sizeof(snapshot));
+  snapshot.Version = (LONG)ADMISSION_QUERY_INTERFACE_RECEIPT_VERSION;
+  snapshot.Bytes = (LONG)sizeof(snapshot);
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+                                          PLUGPLAY_REGKEY_DEVICE,
+                                          KEY_SET_VALUE, &key)))
+    return;
+  WriteBinary(key, L"Wom1QueryInterface", &snapshot, sizeof(snapshot));
+  ZwClose(key);
+}
+
+/* C1 step 3: Wom1Brightness (receipt only). */
+_Use_decl_annotations_ void AdmissionRecordBrightness(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_BRIGHTNESS_RECEIPT snapshot;
+  HANDLE key = NULL;
+
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  RtlCopyMemory(&snapshot, (const VOID *)&Context->Brightness.Receipt,
+                sizeof(snapshot));
+  snapshot.Version = (LONG)ADMISSION_BRIGHTNESS_RECEIPT_VERSION;
+  snapshot.Bytes = (LONG)sizeof(snapshot);
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+                                          PLUGPLAY_REGKEY_DEVICE,
+                                          KEY_SET_VALUE, &key)))
+    return;
+  WriteBinary(key, L"Wom1BrightnessReceipt", &snapshot, sizeof(snapshot));
   ZwClose(key);
 }
 

@@ -64,6 +64,7 @@ struct agx_context {
    unsigned windows_cdm_precomp, windows_cdm_blit;
    uint32_t windows_cdm_kinds[25];
    unsigned windows_cdm_total, windows_cdm_resolve;
+   unsigned windows_cdm_named;
 };
 struct agx_encoder {uint8_t *current, *end;};
 struct agx_batch {
@@ -74,6 +75,7 @@ struct agx_batch {
    unsigned windows_cdm_job_launches, windows_cdm_job_apps, windows_cdm_job_omitted;
    unsigned windows_cdm_job_blits, windows_cdm_job_others, windows_cdm_job_prog_more;
    unsigned windows_cdm_job_resolves, windows_cdm_stream_unexplained;
+   unsigned windows_cdm_job_named, windows_cdm_stream_unnamed;
    unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];
 };
 static struct agx_device *agx_device(struct agx_screen_stub *s) {return &s->dev;}
@@ -85,8 +87,8 @@ LAUNCH_INTERNAL
 FINISH
 static uint32_t stream[4096], reference[4096];
 static struct agx_screen_stub screen = {{AGX_CHIP_G13G}};
-static struct agx_context ctx = {{&screen}, 0, 0, {0, 0, 0, 0}, {0}, 0, 0, {0}, 0, 0};
-static struct agx_batch batch = {&ctx, {(uint8_t *)stream, (uint8_t *)(stream + 4096)}, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}};
+static struct agx_context ctx = {{&screen}, 0, 0, {0, 0, 0, 0}, {0}, 0, 0, {0}, 0, 0, 0};
+static struct agx_batch batch = {&ctx, {(uint8_t *)stream, (uint8_t *)(stream + 4096)}, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}, {0}};
 static char pattern[64];
 static uint32_t *ref = reference;
 static unsigned launches;
@@ -153,8 +155,32 @@ static int copies(void)
           ctx.windows_cdm_total);
    return 0;
 }
+/* CROSS-FOLD: GravityMark's first compute job as LAUNCH-KINDS counted it (EXP2872: 128 dispatches, 15 + 4 launches of
+ * 16 CopyBufferRegions, 2 expansion kernels), then a job with launches nobody named. The bits go to the owner's
+ * verdict as agx_win32_gpuva_batch.c sends them. */
+static int kinds_of_cross(void)
+{
+   const char *mode = getenv("HARNESS_CROSS");
+   ctx.windows_cdm_named = 1;
+   for (unsigned i = 0; i < 15; ++i) driver(LIBAGX_COPY_UINT4 + 1, 0);
+   for (unsigned i = 0; i < 4; ++i) driver(LIBAGX_COPY_UCHAR + 1, 0);
+   launch(AGX_WIN32_CDM_APP, false); /* an application dispatch is never a named driver launch */
+   ctx.windows_cdm_named = 0;
+   ctx.windows_cdm_resolve = 1; driver(48, 0); ctx.windows_cdm_resolve = 0;
+   ctx.windows_cdm_named = 1; driver(63, 0); driver(63, 0); ctx.windows_cdm_named = 0;
+   if (!strcmp(mode, "upload")) driver(LIBAGX_COPY_UINT4 + 1, 0); /* the driver's own copy */
+   agx_win32_cdm_batch_finish(&batch);
+   printf("%u %u\n", batch.windows_cdm_stream_unexplained, batch.windows_cdm_stream_unnamed);
+   assert(!batch.windows_cdm_job_named);
+   /* the next stream of the same batch starts from zero */
+   agx_win32_cdm_batch_finish(&batch);
+   assert(!batch.windows_cdm_stream_unexplained && !batch.windows_cdm_stream_unnamed);
+   return 0;
+}
 int main(void)
 {
+   if (getenv("HARNESS_CROSS"))
+      return kinds_of_cross();
    if (getenv("HARNESS_COPIES"))
       return copies();
    const unsigned app = AGX_WIN32_CDM_APP;
@@ -375,6 +401,19 @@ class LeanCdmBarrier(unittest.TestCase):
         self.assertEqual(closed, self.stream(None, jobs=True))
         self.assertEqual(self.stream('3', '0x168'), self.stream(None, '0x168'))
 
+    def test_unnamed_launches_of_a_folded_job(self):
+        """CROSS-FOLD: the expansion kernels and CopyBufferRegions of GravityMark's first compute job must not count
+        as unnamed (the cross lead then refused every frame), the driver's own copy must, and the R5 proof's count
+        keeps all of them."""
+        self.stream(None)  # builds the harness
+        for mode, expected in (('frame', '21 0'), ('upload', '22 1')):
+            r = subprocess.run([str(self._exe)], capture_output=True, text=True,
+                               env={**os.environ, 'HARNESS_CROSS': mode})
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, expected), r.stderr[-2000:])
+        emit = (WINSYS / 'agx_win32_indirect_stream_emit.h').read_text()
+        launches = emit[emit.index('ctx->windows_cdm_named = 1;'):emit.index('ctx->windows_cdm_named = 0;')]
+        self.assertNotIn('return', launches)
+
     def test_job_receipt(self):
         """APPLE_AGX_D3D12_CDM_JOB_RECEIPT=1: one job of 9 launches, 8 of
         them application dispatches, with its omitted barriers; any other
@@ -532,6 +571,7 @@ class LeanCdmBarrier(unittest.TestCase):
         for field in ('launches', 'apps', 'omitted'):
             self.assertIn('batch->windows_cdm_job_%s = 0;' % field, init)
         self.assertIn('batch->windows_cdm_job_resolves = batch->windows_cdm_stream_unexplained = 0;', init)
+        self.assertIn('batch->windows_cdm_job_named = batch->windows_cdm_stream_unnamed = 0;', init)
         flush = function(self.pipe, 'static void\nagx_flush_compute(')
         self.assertLess(flush.index('agx_win32_cdm_batch_finish(batch);'),
                         flush.index('CDM_STREAM_TERMINATE'))
@@ -540,7 +580,7 @@ class LeanCdmBarrier(unittest.TestCase):
         self.assertTrue(batch.endswith('unsigned windows_cdm_job_prog[4], windows_cdm_job_prog_n[4];'))
         context = self.header[self.header.index('\nstruct agx_context {'):]
         context = context[:context.index('\n};')]
-        self.assertTrue(context.endswith('unsigned windows_cdm_total, windows_cdm_resolve;'))
+        self.assertTrue(context.endswith('unsigned windows_cdm_named;'))
         self.assertIn('#define AGX_WIN32_CDM_KIND_WORDS (1 + AGX_WIN32_CDM_KIND_JOB_WORDS * AGX_WIN32_CDM_KIND_SLOTS)',
                       (WINSYS / 'agx_win32_cdm_barrier.h').read_text())
         barrier_h = (WINSYS / 'agx_win32_cdm_barrier.h').read_text()

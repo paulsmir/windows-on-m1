@@ -519,26 +519,19 @@ int main(void) {
         APPLE_AGX_WIN32_COMMAND_VERSION_NATIVE_BATCH,
         &c.Operations,c.Context)==AgxRelocOk);
     assert(AgxWin32RelocReference(&c,1,AppleAgxWin32RoleUniform,
-        AppleAgxWin32AccessRead,0,0x1000,&destination)==AgxRelocOk);
+        AppleAgxWin32AccessRead,0,(APPLE_AGX_WIN32_COMMAND_MAX_RELOCATIONS+1u)*8u,&destination)==AgxRelocOk);
     assert(AgxWin32RelocReference(&c,2,AppleAgxWin32RoleConstant,
         AppleAgxWin32AccessRead,0,16,&target)==AgxRelocOk);
-    for(unsigned i=0;i<133;++i)
+    for(unsigned i=0;i<APPLE_AGX_WIN32_COMMAND_MAX_RELOCATIONS;++i)
       assert(AgxWin32RelocField(&c,AppleAgxWin32RelocationUniformAddress64,
           destination,i*8,target,0)==AgxRelocOk);
-    assert(c.RelocationCount==133u);
+    assert(c.RelocationCount==APPLE_AGX_WIN32_COMMAND_MAX_RELOCATIONS);
     assert(AgxWin32RelocField(&c,AppleAgxWin32RelocationUniformAddress64,
         destination,0,target,0)==AgxRelocOverlap);
     assert(AgxWin32RelocField(&c,AppleAgxWin32RelocationUniformAddress64,
-        destination,133u*8u,target,0)==AgxRelocCapacity);
+        destination,APPLE_AGX_WIN32_COMMAND_MAX_RELOCATIONS*8u,target,0)==AgxRelocCapacity);
     assert(AgxWin32RelocAbort(&c)==AgxRelocOk);
-    assert(sizeof(APPLE_AGX_WIN32_COMMAND_HEADER)+
-           APPLE_AGX_WIN32_COMMAND_MAX_REFERENCES*
-               sizeof(APPLE_AGX_WIN32_ALLOCATION_REFERENCE)+
-           sizeof(APPLE_AGX_WIN32_DRAW_PAYLOAD)+
-           sizeof(APPLE_AGX_WIN32_NATIVE_BATCH_METADATA)+
-           133u*sizeof(APPLE_AGX_WIN32_RELOCATION)<=
-           APPLE_AGX_WIN32_COMMAND_MAX_BYTES);
-    puts("NATIVE v4 relocation bound: 133 pass, 134 reject, overlap priority PASS");
+    puts("NATIVE v4 relocation bound: limit pass, limit+1 reject, overlap priority PASS");
   }
   {
     unsigned encoder,indexBuffer;
@@ -592,5 +585,15 @@ int main(void) {
   }
   for(unsigned i=0;i<9;++i) assert(fixture.Holds[i]==0);
   puts("CAPTURE -> WIRE -> KMD MATERIALIZER: two placements/lifetime PASS");
+  /* The largest command must fit the wire bound. Last, so that the checks
+   * above run: 39a5bc7ba raised the relocations from 133 to 760, and 69
+   * references with 760 relocations need 32920 bytes of 32768. */
+  assert(sizeof(APPLE_AGX_WIN32_COMMAND_HEADER)+
+         APPLE_AGX_WIN32_COMMAND_MAX_REFERENCES*
+             sizeof(APPLE_AGX_WIN32_ALLOCATION_REFERENCE)+
+         sizeof(APPLE_AGX_WIN32_DRAW_PAYLOAD)+
+         sizeof(APPLE_AGX_WIN32_NATIVE_BATCH_METADATA)+
+         APPLE_AGX_WIN32_COMMAND_MAX_RELOCATIONS*sizeof(APPLE_AGX_WIN32_RELOCATION)<=
+         APPLE_AGX_WIN32_COMMAND_MAX_BYTES);
   return 0;
 }

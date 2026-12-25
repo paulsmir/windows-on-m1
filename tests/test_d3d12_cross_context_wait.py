@@ -246,7 +246,9 @@ int main() {
         self.assertNotIn('WaitForSingleObject', HEADER.read_text())
         self.assertNotIn('WaitForSynchronizationObjectFromCpu', HEADER.read_text())
         self.assertIn('AgxD3d12OwnerSubmitForQueue(owner, queue->context)', ddi)
-        self.assertIn('option[0] == \'1\'', ddi)
+        # EXP3289: the default without any variable is the GPU wait; only "0" turns it off
+        self.assertRegex(ddi, r'enabled = !\(GetEnvironmentVariableA\("APPLE_AGX_D3D12_GPU_WAIT", option, '
+                              r"sizeof\(option\)\) == 1 &&\s+option\[0\] == '0'\);")
         self.assertIn('ReplayAndSubmit(queue, count, lists)', execute)
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
         submit = body(owner, 'static HRESULT submit_owner(')

@@ -102,6 +102,9 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   initialization.DxgkDdiCreateContext = AdmissionDdiCreateContext;
   initialization.DxgkDdiDestroyContext = AdmissionDdiDestroyContext;
   initialization.DxgkDdiRenderKm = AdmissionDdiRenderKm;
+  /* Windows calls it for the GDI commands of a virtual-addressed context,
+   * and those only exist while SupportKernelModeCommandBuffer is reported. */
+  initialization.DxgkDdiRenderGdi = AdmissionDdiRenderGdi;
   initialization.DxgkDdiQueryDependentEngineGroup = AdmissionDdiQueryDependentEngineGroup;
   initialization.DxgkDdiQueryEngineStatus = AdmissionDdiQueryEngineStatus;
   initialization.DxgkDdiResetEngine = AdmissionDdiResetEngine;
@@ -125,6 +128,7 @@ _Use_decl_annotations_ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject,
   /* Mapping is optional when Windows refuses process notification setup. */
   (void)AdmissionNativeStagingInitialize();
 #endif
+  AdmissionBugcheckDisplayRegister(RegistryPath, &initialization);
   AdmissionRememberDriverObject(DriverObject);
   AdmissionRememberServicePath(RegistryPath);
   status = DxgkInitialize(DriverObject, RegistryPath, &initialization);

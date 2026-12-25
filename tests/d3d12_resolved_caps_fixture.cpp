@@ -24,6 +24,10 @@ struct D3D12DDI_D3D12_OPTIONS_DATA_0003 {int ResourceBindingTier,ConservativeRas
 struct D3D12DDI_MEMORY_ARCHITECTURE_CAPS {int UMA,IOCoherent,CacheCoherent;};
 struct D3D12DDI_SHADER_CAPS_0003 {int MinPrecision,Doubles,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs;};
 struct D3D12DDI_SHADER_CAPS_0012 {int MinPrecision,Doubles,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs,WaveOps;UINT WaveLaneCountMin,WaveLaneCountMax,TotalLaneCount;};
+struct D3D12DDI_SHADER_CAPS_0015 {int MinPrecision,DoubleOps,ShaderSpecifiedStencilRef,TypedUAVLoadAdditionalFormats,ROVs,WaveOps;UINT WaveLaneCountMin,WaveLaneCountMax,TotalLaneCount;int Int64Ops;};
+#ifndef SUCCEEDED
+#define SUCCEEDED(hr) ((hr)>=0)
+#endif
 struct AGX_WIN32_DEVICE_INFO {UINT CoresPerCluster,CoreMask;};
 static struct {AGX_WIN32_DEVICE_INFO info;int info_valid;} adapter_object;
 struct D3D12DDI_ARCHITECTURE_INFO_DATA {int TileBasedDeferredRenderer;};
@@ -31,11 +35,15 @@ struct D3D12DDI_GPUVA_CAPS_0004 {int MaxGPUVirtualAddressBitsPerResource;};
 struct D3D12DDICAPS_HARDWARE_SCHEDULING_CAPS_0050 {UINT ComputeQueuesPer3DQueue;};
 enum D3D12DDI_SHADER_MODEL {D3D12DDI_SHADER_MODEL_5_1_RELEASE_0011=0x50015,D3D12DDI_SHADER_MODEL_6_0_RELEASE_0011=0x60005,D3D12DDI_SHADER_MODEL_6_1_RELEASE_0033=0x60015,D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042=0x60025,D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054=0x60035,D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062=0x60045,D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071=0x60055};
 struct D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 {UINT *pNumShaderModelsSupported;D3D12DDI_SHADER_MODEL *pShaderModelsSupported;};
-static bool ShaderModel6Enabled(){return false;}
+static bool sm6=false;
+static bool ShaderModel6Enabled(){return sm6;}
 static int RovEnabled(){return 0;}
 static int MinPrecisionCaps(){return D3D12DDI_SHADER_MIN_PRECISION_NONE;} /* M16 default */
 static int ConservativeRasterEnabled(){return 0;}
 static int ProfileLevel(){return kProfileLevel;}
+static int LayerViewportFromAnyShader(){return 1;}
+static int Int64OpsEnabled(){return 1;}
+static int StencilRefEnabled(){return 1;}
 static int TiledEnabled(){return 0;}
 static int TiledTier2(){return 0;}
 static bool Negotiated0033(){return false;}
@@ -44,7 +52,8 @@ static bool Negotiated0076(){return false;}
 struct D3D12DDI_PROTECTED_RESOURCE_SESSION_TYPE_COUNT_DATA_0074 {UINT NodeIndex;UINT Count;};
 static bool r2=false;
 static bool NegotiatedR2(){return r2;}
-enum D3D12DDI_COMMAND_QUEUE_FLAGS {D3D12DDI_COMMAND_QUEUE_FLAG_NONE=0};
+enum D3D12DDI_COMMAND_QUEUE_FLAGS {D3D12DDI_COMMAND_QUEUE_FLAG_NONE=0,D3D12DDI_COMMAND_QUEUE_FLAG_3D=1,D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE=2,D3D12DDI_COMMAND_QUEUE_FLAG_COPY=4};
+struct D3D12DDI_D3D12_OPTIONS_DATA_0033 : D3D12DDI_D3D12_OPTIONS_DATA_0003 {int DepthBoundsTestSupported,ProgrammableSamplePositionsTier,CopyQueueTimestampQueriesSupported,WriteBufferImmediateQueueFlags,ViewInstancingTier,BarycentricsSupported;};
 struct D3D12DDICAPS_UMD_BASED_COMMAND_QUEUE_PRIORITY_DATA_0023 {D3D12DDI_COMMAND_QUEUE_FLAGS SupportedQueueFlagsForGlobalRealtimeQueues;};
 enum D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAGS_0030 {D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAG_0030_NONE=0};
 struct D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_DATA_0030 {UINT NodeIndex;D3D12DDI_PROTECTED_RESOURCE_SESSION_SUPPORT_FLAGS_0030 Support;};
@@ -94,6 +103,15 @@ int main(){
    assert(address==byte+bs*space&&address<seen.size()&&!seen[address]);seen[address]=true;
   }
  };
+ /* the SM 6 shader caps: a 0012-sized answer ends before Int64Ops, a 0042-sized
+  * one (0x2c bytes) carries it and leaves Native16BitOps zero */
+ sm6=true;
+ assert(query(D3D12DDICAPS_TYPE_SHADER,nullptr,sizeof(D3D12DDI_SHADER_CAPS_0012))==S_OK);
+ assert(query(D3D12DDICAPS_TYPE_SHADER,nullptr,0x2c)==S_OK);
+ {D3D12DDI_SHADER_CAPS_0015 c;memcpy(&c,out.data,sizeof(c));unsigned native16;memcpy(&native16,out.data+sizeof(c),4);
+  assert(sizeof(c)==0x28&&c.Int64Ops==1&&c.WaveOps==1&&c.WaveLaneCountMax==32&&!c.DoubleOps&&!native16);}
+ assert(reinterpret_cast<D3D12DDI_SHADER_CAPS_0012 *>(out.data)->ShaderSpecifiedStencilRef==1);
+ sm6=false;
  for(unsigned size: {12u,16u}){
   assert(query(D3D12DDICAPS_TYPE_TEXTURE_LAYOUT,nullptr,size)==S_OK);
   auto *c=reinterpret_cast<D3D12DDI_TEXTURE_LAYOUT_CAPS_0001 *>(out.data);

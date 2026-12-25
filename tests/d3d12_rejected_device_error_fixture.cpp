@@ -113,7 +113,7 @@ static void AdmissionUmdDiagnostic(const char *name, HRESULT status,
  * These unused value-type stand-ins do not establish native list layout. */
 using D3D12DDI_GPU_VIRTUAL_ADDRESS = UINT64;
 using FLOAT = float;
-static constexpr UINT kRootArguments = 64, kVertexBuffers = 32;
+static constexpr UINT kRootArguments = 64, kVertexBuffers = 32, kDrawVertexBuffers = 16;
 struct AgxD3d12PipelineState;
 struct AgxD3d12RootSignature;
 struct AgxD3d12Command;

@@ -64,10 +64,12 @@ typedef struct { ALLOCATION_OBJECT Object; unsigned Win32ClassId, Win32Flags;
                  int WrittenPrimary, Presentation, ScanoutCapable, NativeLayout;
                  unsigned PrimaryRefreshNumerator, PrimaryRefreshDenominator;
                  ULONGLONG PoolReserved;
-                 ULONGLONG LocalChargeBytes; unsigned LocalChargeSlot; }
+                 ULONGLONG LocalChargeBytes; unsigned LocalChargeSlot;
+                 unsigned GdiType, GdiSegment; }
     ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY 1u
 #define ADMISSION_PRESENT_RESOURCE_POOL 4u
+#define ADMISSION_PRESENT_RESOURCE_GDI 8u
 typedef struct { unsigned Magic, Version, Bytes, Flags, Reserved,
                  RefreshNumerator, RefreshDenominator; } ADMISSION_PRESENT_RESOURCE_DATA;
 static int replay_resource_valid;
@@ -140,6 +142,18 @@ static void AdmissionNotePresentStaging(ADMISSION_CONTEXT *context,
   (void)context; (void)reason; (void)detail; (void)count;
   assert((status >= 0) == (event != AdmissionPresentStagingCreateRefused));
   replay_events += event == AdmissionPresentStagingCreateRefused ? 0x100u : 1u;
+}
+/* Wom1GdiAccel: the receipt of a created GDI surface. */
+typedef enum { AdmissionGdiCreated = 2 } ADMISSION_GDI_EVENT;
+static unsigned replay_gdi_created, replay_gdi_type, replay_gdi_segment;
+static ULONGLONG replay_gdi_bytes;
+static void AdmissionNoteGdiSurface(ADMISSION_CONTEXT *context,
+    ADMISSION_GDI_EVENT event, unsigned type, unsigned segment, ULONGLONG bytes,
+    NTSTATUS status, const unsigned *detail, unsigned count) {
+  (void)context; (void)detail; (void)count;
+  assert(event == AdmissionGdiCreated && status == 0);
+  ++replay_gdi_created; replay_gdi_type = type; replay_gdi_segment = segment;
+  replay_gdi_bytes = bytes;
 }
 typedef struct { unsigned Value, CpuVisible, AccessedPhysically; } WDDM_FLAGS;
 typedef struct {

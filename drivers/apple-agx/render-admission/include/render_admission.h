@@ -2,6 +2,7 @@
 #define APPLE_AGX_RENDER_ADMISSION_H
 
 #include "apple_agx_vsync.h"
+#include "apple_agx_brightness.h"
 
 #include <ntddk.h>
 #include <windef.h>
@@ -46,6 +47,7 @@
 #include "render_visible_scanout.h"
 #include "render_submit_trace.h"
 #include "render_submission.h"
+#include "render_gdi_job.h"
 #include "render_backend_image.h"
 #include "render_dynamic_overlay.h"
 #include "render_dynamic_dma.h"
@@ -91,6 +93,7 @@ static inline const APPLE_AGX_PANEL_LIMITS *AdmissionPanelLimits(void) {
 #define ADMISSION_ALLOCATION_LIST_SIZE 64u
 #define ADMISSION_PATCH_LIST_SIZE 64u
 #define ADMISSION_GDI_DMA_PRIVATE_SIZE 0x51000u
+C_ASSERT(sizeof(ADMISSION_GDI_SUBMISSION) <= ADMISSION_GDI_DMA_PRIVATE_SIZE);
 #define ADMISSION_GDI_ALLOCATION_LIST_SIZE 256u
 #define ADMISSION_GDI_PATCH_LIST_SIZE 256u
 #define ADMISSION_MAX_PAGING_RECORDS 64u
@@ -359,6 +362,87 @@ typedef struct _ADMISSION_MPO_RECEIPT {
   volatile LONG SwapFailures, SwapRetries, SwapRetryLatched;
   volatile LONG SwapRetryExhaustedReported, LastSwapFailureResult, ForeignErrors;
 } ADMISSION_MPO_RECEIPT;
+/* C1 step 1 (instrumentation only): Wom1QueryInterface, the first
+ * ADMISSION_QUERY_INTERFACE_RECORDS DxgkDdiQueryInterface requests in call
+ * order with the status answered, written by the call itself at
+ * PASSIVE_LEVEL (dispmprt.h DXGKDDI_QUERY_INTERFACE).  Calls counts every
+ * request; NullArguments those without a QUERY_INTERFACE or GUID pointer
+ * (their record carries a zero GUID). */
+#define ADMISSION_QUERY_INTERFACE_RECEIPT_VERSION 1u
+#define ADMISSION_QUERY_INTERFACE_RECORDS 16u
+typedef struct _ADMISSION_QUERY_INTERFACE_RECORD {
+  GUID InterfaceType;
+  USHORT Size;
+  USHORT Version;
+  ULONG DeviceUid;
+  LONG Status;
+  ULONG Order; /* 1-based call ordinal */
+} ADMISSION_QUERY_INTERFACE_RECORD;
+typedef struct _ADMISSION_QUERY_INTERFACE_RECEIPT {
+  volatile LONG Version, Bytes;
+  volatile LONG Calls, Recorded, NullArguments, Reserved;
+  ADMISSION_QUERY_INTERFACE_RECORD Records[ADMISSION_QUERY_INTERFACE_RECORDS];
+} ADMISSION_QUERY_INTERFACE_RECEIPT;
+/* Wom1ColorTestReceipt: the switch Wom1ColorTest as read, the client's answer
+ * (0 = stored, 0xffffffff = the broker lacks the capability), the broker's
+ * result code, and what DCP said (0 not sent yet, 1 taken, 2 refused). */
+#define ADMISSION_COLOR_TEST_MAX_READS 64u
+typedef struct _ADMISSION_COLOR_TEST {
+  ULONG Version;
+  ULONG Bytes;
+  ULONG Requested;
+  ULONG StoreResult;
+  ULONG BrokerResult;
+  ULONG DcpStatus;
+  ULONG DcpReturn;
+  ULONG StatusReads;
+} ADMISSION_COLOR_TEST;
+
+/* C1 step 3: Wom1BrightnessReceipt, published at PASSIVE_LEVEL on bind, on every
+ * SetBrightness and on stop.  Receipt only. */
+#define ADMISSION_BRIGHTNESS_RECEIPT_VERSION 2u
+typedef struct _ADMISSION_BRIGHTNESS_RECEIPT {
+  volatile LONG Version, Bytes;
+  /* Bind: QueryInterface admitted (v1 / v2) or refused (not started, no
+   * CAP_BRIGHTNESS, broker read failed, bad range). */
+  volatile LONG BindsV1, BindsV2, BindRefusals, LastBindStatus;
+  volatile LONG References, Exposed;
+  /* Broker registers at the bind (millinits) and the seeded level. */
+  volatile LONG MinMnits, MaxMnits, TargetMnits, AppliedMnits, BootMnits;
+  volatile LONG Level;
+  /* Callbacks; submissions by outcome (ADMISSION_BRIGHTNESS_SUBMIT_*). */
+  volatile LONG Sets, Gets, SetRefusals;
+  volatile LONG Stored, Pending, Busy, Failed, Latches;
+  volatile LONG LastSubmitMnits, LastFailure;
+  /* v2: the switch Wom1Brightness; the level Windows set last, read from
+   * Wom1BrightnessLevel at the scan-out start (0 = none), and what became of
+   * it (ADMISSION_BRIGHTNESS_SUBMIT_*); swaps the broker failed. */
+  volatile LONG Enabled, SavedLevel, SavedOutcome, SwapFailures;
+} ADMISSION_BRIGHTNESS_RECEIPT;
+/* Outcome of one SET_BRIGHTNESS through the scan-out runtime. */
+#define ADMISSION_BRIGHTNESS_SUBMIT_FAILED 0u
+#define ADMISSION_BRIGHTNESS_SUBMIT_STORED 1u  /* broker took it, no swap */
+#define ADMISSION_BRIGHTNESS_SUBMIT_PENDING 2u /* one swap until its latch */
+#define ADMISSION_BRIGHTNESS_SUBMIT_BUSY 3u    /* nothing queued; retry */
+/* C1 step 3: DXGK_BRIGHTNESS_INTERFACE v1/v2 state (brightness_windows.c).
+ * Lock (DISPATCH_LEVEL) guards Range, State and Level; Rundown keeps the
+ * callbacks and the DPC out of a stopped device; Exposed is 1 between a
+ * successful bind and AdmissionBrightnessStop.  Enabled: the switch
+ * Wom1Brightness (REG_DWORD, 1 = on, absent = off) of this start.  Owed: a
+ * request met the held present gate; whatever frees the gate queues the DPC. */
+typedef struct _ADMISSION_BRIGHTNESS {
+  KSPIN_LOCK Lock;
+  EX_RUNDOWN_REF Rundown;
+  BOOLEAN RundownWaited;
+  volatile LONG Enabled;
+  volatile LONG Owed;
+  volatile LONG Exposed;
+  volatile LONG References;
+  APPLE_AGX_BRIGHTNESS_RANGE Range;
+  APPLE_AGX_BRIGHTNESS_COALESCER State;
+  UCHAR Level;
+  ADMISSION_BRIGHTNESS_RECEIPT Receipt;
+} ADMISSION_BRIGHTNESS;
 /* HOLD-2 receipt: Wom1MpoTiming, the last ADMISSION_MPO_TIMING_ENTRIES Set3
  * outcomes, commits (by source) and latches with QPC, CPU and IRQL. */
 #define ADMISSION_MPO_TIMING_VERSION 1u
@@ -940,6 +1024,7 @@ typedef struct _ADMISSION_G4_PENDING {
   /* G2 HW2b: a present blt compute entry binds this job instead. */
   BOOLEAN Present;
   ADMISSION_PRESENT_COMPUTE PresentJob;
+  APPLE_AGX_GDI_JOB GdiJob; /* PresentJob.Gdi points here */
 } ADMISSION_G4_PENDING;
 
 /* F1-k start policy runtime (lifecycle.c, apple_agx_start_policy.h).
@@ -1019,6 +1104,11 @@ typedef struct _ADMISSION_CONTEXT {
   /* D1: segment-2-only presentation bytes per process, guarded by the lock
    * (render_local_charge.h). Wom1LocalChargeOff=1: recorded, never refused. */
   BOOLEAN LocalChargeOff;
+  /* Wom1GdiAccel=1: GDI hardware acceleration, one contract: the caps
+   * (lifecycle.c), the GDI surfaces with their resource data (allocation_
+   * windows.c) and GPU-only present blts into them (present_windows.c).
+   * GdiAccel is the effective switch, GdiAccelRequested the registry's. */
+  BOOLEAN GdiAccelRequested, GdiAccel;
   KSPIN_LOCK LocalChargeLock;
   ADMISSION_LOCAL_CHARGE_TABLE LocalCharge;
   /* Sequence number of the last encoded paging record. */
@@ -1032,6 +1122,8 @@ typedef struct _ADMISSION_CONTEXT {
   DXGK_DEVICE_INFO DeviceInformation;
   APPLE_AGX_LOCAL_RESERVE_RECEIPT LocalReserveReceipt;
   DXGK_DISPLAY_INFORMATION PostDisplayInformation;
+  /* The POST surface while the scan-out runs (bugcheck_display_windows.c). */
+  PVOID BugcheckSurface;
   BOOLEAN InterfaceValid;
   BOOLEAN Started;
   BOOLEAN DisplayActive;
@@ -1289,6 +1381,10 @@ typedef struct _ADMISSION_CONTEXT {
    * ADMISSION_G4_PENDING). The worker binds the head into RenderPacket. */
   ADMISSION_G4_PENDING G4Pending[ADMISSION_G4_PENDING_CAPACITY];
   ULONG G4PendingHead, G4PendingCount;
+  /* The job BackendImage.Present.Gdi points to while one is bound. */
+  APPLE_AGX_GDI_JOB GdiBoundJob;
+  volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  volatile LONG64 GdiJobsQpc;
   /* rc90 build-ahead: fence of the head entry bound (Prebound, or Binding/
    * Dropped while the worker binds or unbinds it) into BackendImage while
    * RenderPacket still holds the running job; 0 = none. Worker-owned,
@@ -1431,6 +1527,11 @@ typedef struct _ADMISSION_CONTEXT {
   ADMISSION_MPO_PLANE_STATE MpoPlanes[2];
   ADMISSION_HIDDEN_SOURCE_RECEIPT HiddenSource;
   ADMISSION_START_POLICY_RUNTIME StartPolicy;
+  /* C1 step 1: DxgkDdiQueryInterface receipt (Wom1QueryInterface). */
+  ADMISSION_QUERY_INTERFACE_RECEIPT QueryInterfaceReceipt;
+  /* C1 step 3: brightness interface (brightness_windows.c). */
+  ADMISSION_BRIGHTNESS Brightness;
+  ADMISSION_COLOR_TEST ColorTest;
 } ADMISSION_CONTEXT;
 
 typedef struct _ADMISSION_DEVICE {
@@ -1524,6 +1625,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   /* D1: what LocalCharge counts for this allocation; slot 0: nothing. */
   ULONGLONG LocalChargeBytes;
   ULONG LocalChargeSlot;
+  /* Wom1GdiAccel: the D3DKMDT_GDISURFACETYPE of a GDI surface, else 0, and
+   * the segment it was given (the receipt's counts). */
+  ULONG GdiType, GdiSegment;
   /* CUR-1 receipt: 1 + the local-segment (segment 2) offset of the
    * allocation's base from the last user-process page-table update that
    * mapped it consistently there; 0 unknown.  Receipt input only. */
@@ -2008,6 +2112,8 @@ void AdmissionRecordG3Reservation(_In_opt_ ADMISSION_CONTEXT *Context,
 #define ADMISSION_LOCAL_CHARGE_RECEIPT_WORDS 22u
 void AdmissionRecordLocalCharge(_In_opt_ ADMISSION_CONTEXT *Context,
                                 _In_ BOOLEAN Now);
+/* Wom1GdiJobs: version 1, then the AdmissionGdiJob* counters. */
+void AdmissionRecordGdiJobs(_In_opt_ ADMISSION_CONTEXT *Context);
 void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS) const ULONG *Values);
 /* Receipt Wom1PresentStaging: redirected (blt-model) presents, end to end.
@@ -2060,6 +2166,49 @@ void AdmissionNotePresentStaging(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_ ADMISSION_PRESENT_STAGING_EVENT Event, _In_ ULONG Reason,
     _In_ NTSTATUS Status, _In_reads_opt_(DetailCount) const ULONG *Detail,
     _In_ ULONG DetailCount);
+/* DXGK_PRESENTATIONCAPS.SupportKernelModeCommandBuffer promises that every
+ * command of the WDK reaches the GPU through DxgkDdiRenderGdi (this driver's
+ * contexts use GPU virtual addresses). Without that code Wom1GdiAccel=1 has
+ * no effect but its receipt. The change that registers the DDI sets this. */
+#ifndef ADMISSION_GDI_RENDER_IMPLEMENTED
+#define ADMISSION_GDI_RENDER_IMPLEMENTED 0
+#endif
+/* Receipt Wom1GdiSurface: GDI surfaces and the present blts into them.
+ * ULONG words: 0 version 1, 1 the switch (bit 0 requested, bit 1 effective),
+ * 2-3 QPC of the write; from 4 four words per type TEXTURE, STAGING_CPU-
+ * VISIBLE, STAGING, LOOKUPTABLE, EXISTINGSYSMEM: described, created, refused,
+ * live; ULONGLONG from 24: live bytes in segment 1, 2, 3, then the highest of
+ * each (to word 35); 36, 37 the 16 KiB groups of STAGING_CPUVISIBLE surfaces
+ * mapped for the GPU and left out (scattered 4 KiB system pages); 38-43 the
+ * present events below; 44-49 last refused surface: type, format, width,
+ * height, status, creation flags; 50-59 last present refused, skipped or
+ * failed: reason, status, source type, format, width, height, destination
+ * the same. Written at driver start, at the first of each count, at a refusal
+ * and otherwise at most every 2 s. */
+typedef enum _ADMISSION_GDI_EVENT {
+  AdmissionGdiStart = 0,          /* clears the counts */
+  AdmissionGdiDescribed,          /* of a surface: Detail[0..3], [5] flags */
+  AdmissionGdiCreated,
+  AdmissionGdiRefused,
+  AdmissionGdiDestroyed,
+  AdmissionGdiPresentBuilt,
+  AdmissionGdiPresentRefused,
+  AdmissionGdiPresentQueued,      /* one GPU job, no lock, no CPU copy */
+  AdmissionGdiPresentConverted,   /* of these, with a format change */
+  AdmissionGdiPresentSkipped,     /* fence completed, nothing copied */
+  AdmissionGdiPresentFailed,
+  AdmissionGdiEventCount
+} ADMISSION_GDI_EVENT;
+#define ADMISSION_GDI_TYPES 5u
+#define ADMISSION_GDI_RECEIPT_WORDS 60u
+/* Surface events: Type, Segment and Bytes; present events: Detail as in
+ * AdmissionNotePresentStaging. */
+void AdmissionNoteGdiSurface(_In_opt_ ADMISSION_CONTEXT *Context,
+    _In_ ADMISSION_GDI_EVENT Event, _In_ ULONG Type, _In_ ULONG Segment,
+    _In_ ULONGLONG Bytes, _In_ NTSTATUS Status,
+    _In_reads_opt_(DetailCount) const ULONG *Detail, _In_ ULONG DetailCount);
+/* One published (Mapped) or omitted 16 KiB group; any IRQL, never writes. */
+void AdmissionNoteGdiGroup(_In_ BOOLEAN Mapped);
 /* G2 HW3 receipt: what DxgkDdiPresent Blt receives on a virtual-addressing,
  * non-system context (an OpenGL ICD's D3DKMTPresent as dxgkrnl redirects it,
  * or a D3D process's blt). Wom1G2PresentDdi: version, calls, refusals, last
@@ -2101,6 +2250,23 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStart(_Inout_ ADMISSION_CONTEXT *Context);
 _IRQL_requires_(PASSIVE_LEVEL)
 VOID AdmissionMemoryPoolStop(_Inout_opt_ ADMISSION_CONTEXT *Context);
+/* The stop error picture (bugcheck_display_windows.c, opt-in). */
+DXGKDDI_SYSTEM_DISPLAY_ENABLE AdmissionDdiSystemDisplayEnable;
+DXGKDDI_SYSTEM_DISPLAY_WRITE AdmissionDdiSystemDisplayWrite;
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayRegister(_In_ PUNICODE_STRING RegistryPath,
+                                      _Inout_ DRIVER_INITIALIZATION_DATA *Initialization);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayMap(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBugcheckDisplayUnmap(_Inout_ ADMISSION_CONTEXT *Context);
+/* Write-combined map of the POST surface; refused inside Windows RAM. */
+_IRQL_requires_(PASSIVE_LEVEL)
+ULONG AdmissionPostSurfaceMap(_In_ ULONGLONG Pa, _In_ ULONGLONG Bytes,
+                              _Outptr_result_maybenull_ PVOID *Cpu);
+/* Any IRQL: the broker client of the running scan-out. */
+BOOLEAN AdmissionScanoutClientCopy(_In_ ADMISSION_CONTEXT *Context,
+                                   _Out_ APPLE_AGX_SCANOUT_CLIENT *Client);
 /* RQ-1 (EXP3181): no reclaim timer, DPC or work item runs after this
  * returns; state and pages stay (AdmissionMemoryPoolStop frees them).
  * FALSE: a work item still ran after the bounded wait. */
@@ -2965,6 +3131,55 @@ NTSTATUS AdmissionMpoSetVidPnSourceAddress3(
     _Inout_ DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *Args);
 /* Wom1MpoReceipt (PASSIVE_LEVEL; only while effective). */
 void AdmissionRecordMpo(_In_ ADMISSION_CONTEXT *Context);
+/* device_values_windows.c: the display functions' device-key values. */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+ULONG AdmissionDeviceDword(_In_opt_ ADMISSION_CONTEXT *Context,
+                           _In_z_ PCWSTR ValueName, _In_ ULONG Default);
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS AdmissionDeviceValueWrite(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_z_ PCWSTR ValueName, _In_ ULONG Type,
+                                   _In_reads_bytes_(Bytes) const VOID *Data,
+                                   _In_ ULONG Bytes);
+/* C1 step 3 (brightness_windows.c).  QueryInterface: DXGK_BRIGHTNESS_
+ * INTERFACE (GUID_DEVINTERFACE_BRIGHTNESS, version 1) and _2
+ * (GUID_DEVINTERFACE_BRIGHTNESS_2, version 2) with exact Size, only on a
+ * started device whose broker advertises CAP_BRIGHTNESS; everything else
+ * (BRIGHTNESS_3 included) is STATUS_NOT_SUPPORTED. */
+VOID AdmissionBrightnessInitialize(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionBrightnessQueryInterface(_In_opt_ ADMISSION_CONTEXT *Context,
+                                           _In_opt_ PQUERY_INTERFACE Query);
+/* Fail-closed from here on; waits for running callbacks.  PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionBrightnessStop(_Inout_ ADMISSION_CONTEXT *Context);
+/* Latch completion and the coalesced resend; DISPATCH_LEVEL. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID AdmissionBrightnessDpc(_Inout_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordBrightness(_In_ ADMISSION_CONTEXT *Context);
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID AdmissionScanoutColorTestRefresh(_Inout_ ADMISSION_CONTEXT *Context);
+/* Scan-out runtime side (scanout_windows.c). */
+NTSTATUS AdmissionScanoutBrightnessInfo(
+    _In_ ADMISSION_CONTEXT *Context,
+    _Out_ APPLE_AGX_SCANOUT_BRIGHTNESS *Brightness);
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG AdmissionScanoutBrightnessSubmit(_Inout_ ADMISSION_CONTEXT *Context,
+                                       _In_ ULONG Mnits);
+_IRQL_requires_max_(DISPATCH_LEVEL)
+ULONG AdmissionScanoutBrightnessTakeOutcome(_Inout_ ADMISSION_CONTEXT *Context);
+/* Return values of TakeOutcome. */
+#define ADMISSION_BRIGHTNESS_SWAP_NONE 0u
+#define ADMISSION_BRIGHTNESS_SWAP_LATCHED 1u
+#define ADMISSION_BRIGHTNESS_SWAP_FAILED 2u
+_IRQL_requires_max_(DISPATCH_LEVEL)
+BOOLEAN AdmissionScanoutPresentGateFree(_In_ ADMISSION_CONTEXT *Context);
+/* C1 step 1: records one DxgkDdiQueryInterface request and the status it
+ * is answered with; publishes Wom1QueryInterface at PASSIVE_LEVEL. */
+_IRQL_requires_(PASSIVE_LEVEL)
+void AdmissionRecordQueryInterface(_In_opt_ ADMISSION_CONTEXT *Context,
+                                   _In_opt_ const QUERY_INTERFACE *Query,
+                                   _In_ NTSTATUS Status);
 void AdmissionRecordMpoPeriodic(_In_opt_ ADMISSION_CONTEXT *Context);
 /* NP-1: queue the periodic MPO publish from a path that may run above
  * PASSIVE_LEVEL (Set3); no-op above DISPATCH_LEVEL or without the work item. */
@@ -3239,6 +3454,7 @@ DXGKDDI_CONTROLINTERRUPT AdmissionDdiControlInterrupt;
 DXGKDDI_CREATECONTEXT AdmissionDdiCreateContext;
 DXGKDDI_DESTROYCONTEXT AdmissionDdiDestroyContext;
 DXGKDDI_RENDERKM AdmissionDdiRenderKm;
+DXGKDDI_RENDERGDI AdmissionDdiRenderGdi;
 DXGKDDI_QUERYDEPENDENTENGINEGROUP AdmissionDdiQueryDependentEngineGroup;
 DXGKDDI_QUERYENGINESTATUS AdmissionDdiQueryEngineStatus;
 DXGKDDI_RESETENGINE AdmissionDdiResetEngine;
@@ -3264,6 +3480,8 @@ NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *Context,
 /* G2 HW2b: give the context's process its present arena when it is idle;
  * failure leaves the process without one (receipt Wom1G2PresentArena). */
 NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *Context);
+/* The same for the arena of a GDI context (apple_agx_gdi_job.h). */
+NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *Context);
 /* G2 HW2b: queue a GPUVA present blt as a KMD compute job in the presenting
  * process's VM. STATUS_NOT_SUPPORTED: no job was queued and the fence is unclaimed.
  * *Path is the Wom1G2PresentPath reason. */

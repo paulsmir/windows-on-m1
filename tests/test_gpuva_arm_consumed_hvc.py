@@ -4,9 +4,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from m1n1_tree import m1n1_path
+
 
 ROOT = Path(__file__).resolve().parents[1]
-M1N1 = ROOT / "m1n1_windows/src"
+M1N1 = m1n1_path("src")
 
 
 class ArmConsumedHvcTests(unittest.TestCase):

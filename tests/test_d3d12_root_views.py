@@ -208,8 +208,10 @@ class RootViews(unittest.TestCase):
         variant = function(ddi, 'static void *MinmaxVariant(')
         self.assertIn('AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS], &pso->root_views,', variant)
         self.assertIn('AGX_D3D12_GRAPHICS_DESC desc = pso->owner_desc;', variant)
-        self.assertIn('CompileCompute(list->device, pso, root)', function(ddi, 'static void RecordDispatch('))
-        self.assertIn('CompileGraphics(list->device, pso, list->graphics_root)', ddi)
+        self.assertIn('CompileForRecord(list->device, pso, root, true)', function(ddi, 'static void RecordDispatch('))
+        self.assertIn('CompileForRecord(list->device, pso, list->graphics_root, false)', function(ddi, 'static void RecordDraw('))
+        self.assertIn('compute ? CompileCompute(device, pso, root) : CompileGraphics(device, pso, root)',
+                      function(ddi, 'static HRESULT CompileForRecord('))
         self.assertIn('RootViewsScope roots(root);', function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeRoot('))
         self.assertIn('RootViewsScope roots(desc->Root);', function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateGraphics('))
         flags = function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(')

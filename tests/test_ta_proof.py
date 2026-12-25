@@ -510,7 +510,8 @@ class Wiring(unittest.TestCase):
         d = DDI.read_text()
         for line in ('AgxD3d12OwnerJobHeapAlias(JobHeapAlias);',
                      'JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u, 2u, no_store);',
-                     'JobStageCounters(dispatch, 1u, 0u);', 'JobStageCounters(d.vs_bind, 0u, vertex);',
+                     'JobStageCounters(AgxD3d12OwnerJobDispatchRange, dispatch, 0u);',
+                     'JobStageCounters(sink, d.vs_bind, vertex);', 'JobStageCounters(sink, d.ps_bind, 0u);',
                      '(q.type == 3u ? 88u : 8u));',
                      '(h->tiles ? AGX_D3D12_TA_HEAP_TILED : 0u) | (h->presentation ? AGX_D3D12_TA_HEAP_SHARED : 0u)',
                      '(view && view->kind == kDescriptorUavTexture ? 0u : mark)'):
@@ -519,8 +520,10 @@ class Wiring(unittest.TestCase):
         replay = d[d.index('HRESULT ReplayDispatch('):]
         replay = replay[:replay.index('\n}\n')]
         self.assertLess(replay.index('AgxD3d12OwnerJobTaTableReads();'), replay.index('SetStageHeap('))
-        # a heap table holds no CBV the walk could skip in silence
-        self.assertIn('if (binding.kind == DXBC_BINDING_CBV || slot >= kHeapRanges) return 5u;', d)
+        # a heap table holds no CBV the walk could skip in silence; with
+        # binding tier 3 the walk takes CBVs too
+        self.assertIn('if ((binding.kind == DXBC_BINDING_CBV && !DirectHeaps()) || slot >= kHeapRanges) return 5u;', d)
+        self.assertIn('!(live && view->kind == kDescriptorCbv)) || !view->heap) continue;', d)
 
     def test_resolve_scope(self):
         o = OWNER.read_text()

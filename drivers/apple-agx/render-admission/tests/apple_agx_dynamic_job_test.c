@@ -154,6 +154,10 @@ static void indexed_list_patch(void) {
   draw.ConstantReference = 2u;
   draw.EncoderReference = 0u;
   draw.RelocationCount = 1u;
+  /* 39a5bc7ba: the index words are checked against the declared draw. */
+  draw.Topology = AppleAgxWin32TopologyTriangleList;
+  draw.VertexCount = 3u;
+  draw.InstanceCount = 1u;
   relocation = (APPLE_AGX_WIN32_RELOCATION){
       15u, 8u, 0u, 0u, 1u, 0u, 0u, 0u};
   facts[0].AllocationToken = 1u;

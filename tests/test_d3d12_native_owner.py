@@ -42,7 +42,9 @@ class NativeOwner(unittest.TestCase):
 
     def test_gpu_copy(self):
         text = OWNER.read_text()
-        copy = body(text, 'extern "C" HRESULT AgxD3d12OwnerCopy(')
+        self.assertIn('return owner_copy_buffer(owner, dst, dst_offset, src, src_offset, bytes, 1);',
+                      body(text, 'extern "C" HRESULT AgxD3d12OwnerCopy('))
+        copy = body(text[text.rindex('static HRESULT owner_copy_buffer('):], 'static HRESULT owner_copy_buffer(')
         self.assertIn('->resource_copy_region(', copy)
         self.assertNotIn('AgxWin32AsahiBufferCopy', text)
         self.assertIn('bytes > dst->Bytes - dst_offset', copy)
@@ -173,7 +175,8 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('&graphics->VsBindings', create)
         self.assertIn('&graphics->PsBindings', create)
         draw = body(text, 'extern "C" HRESULT AgxD3d12OwnerDraw(')
-        self.assertIn('viewport.scale[1] = -hh;', draw)
+        self.assertIn('d3d_viewport(draw->Viewport)', draw)
+        self.assertIn('viewport.scale[1] = -hh;', body(text, 'static struct pipe_viewport_state d3d_viewport('))
         self.assertIn('elements[r].src_stride = draw->Vb[slot].Stride;', draw)
         self.assertIn('->draw_vbo(', draw)
         # C6c: per-stage constant buffers / SRVs bound before draw_vbo and

@@ -72,10 +72,11 @@ static VOID AdmissionPresentStagingSurfaces(
 }
 
 /* *Refusal names the check that refused (ADMISSION_PRESENT_BLT_* or
- * ADMISSION_PRESENT_STAGING_BLT_*); Detail are the receipt's blt words. */
+ * ADMISSION_PRESENT_STAGING_BLT_*); Detail are the receipt's blt words.
+ * *GdiTexture: the destination is a window's GDI texture (Wom1GdiAccel). */
 static NTSTATUS AdmissionPresentBltBuild(
     ADMISSION_DEVICE *Device, HANDLE Context, DXGKARG_PRESENT *Present,
-    ULONG *Refusal, ULONG *Detail) {
+    ULONG *Refusal, ULONG *Detail, BOOLEAN *GdiTexture) {
   ADMISSION_PRESENT_BLT_INPUT input;
   ADMISSION_OPEN_ALLOCATION *source, *destination;
   ADMISSION_PRESENT_OPEN_ENDPOINT sourceEvidence, destinationEvidence;
@@ -147,6 +148,18 @@ static NTSTATUS AdmissionPresentBltBuild(
         allocationList[DXGK_PRESENT_SOURCE_INDEX].VirtualAddress;
     input.Command.DestinationLocation =
         allocationList[DXGK_PRESENT_DESTINATION_INDEX].VirtualAddress;
+  }
+  /* Wom1GdiAccel: dxgkrnl blts a redirected present straight into the
+   * window's texture (the surface DWM samples), with the window's rectangles.
+   * GdiType is set only for a GDI surface: neither the shared primary nor a
+   * texture of the UMD, which have the same description, change their path.
+   * A blt within one surface is no such present. */
+  if (virtualAddressing && source->Allocation != destination->Allocation &&
+      CONTAINING_RECORD(destination->Allocation, ADMISSION_ALLOCATION_HANDLE,
+                        Object)->GdiType ==
+          ADMISSION_ALLOCATION_TYPE_GDI_TEXTURE) {
+    input.Command.Version = ADMISSION_PRESENT_BLT_GPUONLY_VERSION;
+    *GdiTexture = TRUE;
   }
   input.SameAllocation = source->Allocation == destination->Allocation;
   RtlCopyMemory(&input.Command.SourceRect, &Present->SrcRect, sizeof(RECT));
@@ -239,9 +252,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
     ADMISSION_DEVICE *Device, HANDLE Context, DXGKARG_PRESENT *Present) {
   ULONG refusal = 0u;
   ULONG detail[ADMISSION_PRESENT_STAGING_LAST_WORDS - 2u] = {0};
+  BOOLEAN gdiTexture = FALSE;
   const UINT passStart = Present != NULL ? Present->MultipassOffset : 0u;
   NTSTATUS status = AdmissionPresentBltBuild(Device, Context, Present,
-                                             &refusal, detail);
+                                             &refusal, detail, &gdiTexture);
   /* A pass that filled its DMA buffer continues; it refused nothing. */
   const BOOLEAN built = NT_SUCCESS(status) ||
       (status == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER && Present != NULL &&
@@ -254,6 +268,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentBlt(
         built ? AdmissionPresentStagingBltBuilt
               : AdmissionPresentStagingBltRefused,
         refusal, status, detail, RTL_NUMBER_OF(detail));
+  if (gdiTexture)
+    AdmissionNoteGdiSurface(
+        CONTAINING_RECORD(Device->Object.Adapter, ADMISSION_CONTEXT,
+                          ObjectAdapter),
+        built ? AdmissionGdiPresentBuilt : AdmissionGdiPresentRefused,
+        detail[4], refusal, 0ULL, status, detail, RTL_NUMBER_OF(detail));
   return status;
 }
 
@@ -534,7 +554,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   DXGKARG_SUBMITCOMMAND submit;
   NTSTATUS gpu = STATUS_NOT_SUPPORTED;
   ULONG path = 1u, detail[12] = {0};
-  BOOLEAN staging;
+  BOOLEAN staging, gpu_only, converted;
   if (Adapter == NULL || Context == NULL || Args == NULL ||
       (Context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
       Context->GpuvaG3Process == NULL || Context->GpuvaG3Poisoned ||
@@ -544,8 +564,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
       Args->DmaBufferVirtualAddress >= (1ULL << 39) ||
       !AdmissionPresentPrivateView(Args->pDmaBufferPrivateData,
           Args->DmaBufferPrivateDataSize, &shadow, &view, &command, NULL) ||
-      command.Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION)
+      (command.Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION &&
+       command.Version != ADMISSION_PRESENT_BLT_GPUONLY_VERSION))
     return STATUS_INVALID_PARAMETER;
+  gpu_only = command.Version == ADMISSION_PRESENT_BLT_GPUONLY_VERSION;
+  converted = AdmissionPresentPair(&command) != ADMISSION_PRESENT_PAIR_COPY;
   /* G2 HW2b: the GPU runs the blt in the presenting process's VM when it
    * can. A virtual submission carries the whole DMA buffer (no submission
    * offsets). */
@@ -560,16 +583,21 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
    * is full, a job is late) or for a conversion: not a case for the CPU path.
    * That path is refused while the context has work in flight, and a refused
    * present or a faulted copy costs the application its device. The present
-   * completes without a copy; the window shows its last frame once more. */
-  if (gpu == STATUS_NOT_SUPPORTED &&
-      (staging ||
-       AdmissionPresentFormatPair(command.SourceDescription.Format,
-           command.DestinationDescription.Format) !=
-           ADMISSION_PRESENT_PAIR_COPY)) {
+   * completes without a copy; the window shows its last frame once more. The
+   * same for a window's GDI texture, whose present has no CPU form at all. */
+  if (gpu == STATUS_NOT_SUPPORTED && (staging || gpu_only || converted)) {
     gpu = AdmissionPresentSubmitEmpty(Adapter, Args);
     AdmissionPresentStagingSurfaces(&command.SourceDescription,
                                     &command.DestinationDescription, detail);
     if (NT_SUCCESS(gpu)) AdmissionPresentNoteRun(&command, TRUE, detail);
+    if (gpu_only) {
+      AdmissionNoteGdiSurface(Adapter,
+          NT_SUCCESS(gpu) ? AdmissionGdiPresentSkipped
+                          : AdmissionGdiPresentFailed,
+          command.DestinationDescription.Type, path, 0ULL, gpu, detail,
+          RTL_NUMBER_OF(detail));
+      return gpu;
+    }
     AdmissionNotePresentStaging(Adapter,
         NT_SUCCESS(gpu) ? AdmissionPresentStagingSkipped
                         : AdmissionPresentStagingCopyFailed,
@@ -578,12 +606,21 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   }
   if (gpu != STATUS_NOT_SUPPORTED) {
     if (NT_SUCCESS(gpu)) AdmissionPresentNoteRun(&command, FALSE, NULL);
-    if (staging && NT_SUCCESS(gpu)) {
+    if (gpu_only) {
+      AdmissionPresentStagingSurfaces(&command.SourceDescription,
+                                      &command.DestinationDescription, detail);
+      AdmissionNoteGdiSurface(Adapter,
+          NT_SUCCESS(gpu) ? AdmissionGdiPresentQueued
+                          : AdmissionGdiPresentFailed,
+          command.DestinationDescription.Type, path, 0ULL, gpu, detail,
+          RTL_NUMBER_OF(detail));
+      if (NT_SUCCESS(gpu) && converted)
+        AdmissionNoteGdiSurface(Adapter, AdmissionGdiPresentConverted,
+            command.DestinationDescription.Type, 0u, 0ULL, gpu, NULL, 0u);
+    } else if (staging && NT_SUCCESS(gpu)) {
       AdmissionNotePresentStaging(Adapter, AdmissionPresentStagingGpuQueued,
                                   0u, gpu, NULL, 0u);
-      if (AdmissionPresentFormatPair(command.SourceDescription.Format,
-              command.DestinationDescription.Format) !=
-              ADMISSION_PRESENT_PAIR_COPY)
+      if (converted)
         AdmissionNotePresentStaging(Adapter,
             AdmissionPresentStagingGpuConverted, 0u, gpu, NULL, 0u);
     } else if (staging) {

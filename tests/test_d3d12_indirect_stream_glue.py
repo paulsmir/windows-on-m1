@@ -49,7 +49,7 @@ struct agx_context {
  struct agx_batch *batch;unsigned windows_indirect_path;
  struct agx_bo *windows_stream_feedback;
  /* PF1 (agx_win32_expand_ahead.h) */
- unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];unsigned windows_expand_before;
+ unsigned windows_indirect_fold,windows_fold_counts[20];unsigned windows_one_launch_counts[3];unsigned windows_expand_before;unsigned windows_cdm_named;
 };
 struct agx_batch {struct agx_context *ctx;struct agx_pool pool,windows_stream_pool,windows_stream_usc_pool;struct agx_encoder cdm,vdm;
  /* IE1a (agx_win32_expand_ahead.h); test_active/test_submitted model the batch bitsets */
@@ -959,10 +959,11 @@ class ExpandFoldDependency(unittest.TestCase):
         A folded render reads a VDM stream that the preceding compute batch
         writes; no D3D12 range shows it. If any verdict let that render's TA
         start before the compute (OV5) or let the compute batch lead (OV2
-        same-execution, ranges rule, N4c cross lead), the render would run
-        on a stream not yet written. The mark must refuse both, whatever the
-        ranges say, and must be wired from the winsys hooks to the owner's
-        final verdicts."""
+        same-execution, ranges rule), the render would run on a stream not
+        yet written. The mark must refuse both, whatever the ranges say, and
+        must be wired from the winsys hooks to the owner's final verdicts.
+        The one exception leads the PREVIOUS execution's render, never the
+        folded one (test_ov2_cross_fold.py)."""
         d3d12=ROOT/'drivers/apple-agx/d3d12'
         with tempfile.TemporaryDirectory() as td:
             p=Path(td);(p/'dep.c').write_text(DEPENDENCY)
@@ -982,7 +983,7 @@ class ExpandFoldDependency(unittest.TestCase):
         hook=hook[:hook.index('static void owner_batch_deps(')]
         self.assertIn('const unsigned folded = (kind >> 8) & AGX_D3D12_JOB_FOLDED;',hook)
         # the fold refusal comes after every verdict that may set independent
-        refusal=hook.index('if (AgxD3d12JobFoldRefusal(folded)) {')
+        refusal=hook.index('if (AgxD3d12JobFoldRefusal(folded) && !cross_fold) {')
         for verdict in ('independent = (owner_ov2_ranges() ? ranged : reason) == 0u ? 1u : 0u;',
                         'independent = AgxD3d12JobCrossApply('):
             self.assertLess(hook.index(verdict),refusal)

@@ -51,12 +51,19 @@ static volatile LONG queue_generation;
 static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0003 *callbacks;
 static D3D12DDI_HRTDEVICE runtime_device;
 static void AdmissionUmdDiagnostic(const char *,HRESULT,const UINT *,UINT) {}
+#include "agx_d3d12_live_heaps.h"
+static bool DirectHeaps() { return false; }
+static void AgxD3d12OwnerDirectHeaps(BOOL) {}
 struct AGX_D3D12_OWNER { UINT serial; };
 struct AGX_D3D12_OWNER_ARGS {
  const void *AdapterCallbacks; void *RuntimeAdapter;
  const D3DDDI_DEVICECALLBACKS *KernelCallbacks; void *RuntimeDevice;
  void (*Error)(void *,HRESULT); void *ErrorContext; ULONG Generation;
 };
+/* The compile worker (agx_d3d12_async_pso.h) has its own test. */
+struct AgxD3d12PipelineState;
+struct AGX_D3D12_ROOT_VIEWS;
+template <typename Pso, typename Views> struct AgxD3d12AsyncPso { void *work; };
 struct AgxD3d12Device;
 static AGX_D3D12_OWNER *EnsureOwner(AgxD3d12Device *);
 static struct { const void *callbacks; struct {void *handle;} runtime; } adapter_object;
@@ -191,8 +198,8 @@ int main(int argc,char **argv) {
   check(device.shader_provider==&test_provider &&
         device.shader_provider_device.value==provider_registrations,
         "stale shader provider registration");
-  check(device.heap_count==0,"stale heap count");
-  for(auto *heap:device.heaps)check(heap==nullptr,"stale heap pointer");
+  check(device.heap_count==0&&device.heap_capacity==0&&device.heap_tiled==0,"stale heap count");
+  check(device.heaps==nullptr,"stale heap pointer");
   check(device.generation!=0,"generation missing");
   auto *owner=EnsureOwner(&device);
   check(owner_calls==before+1,"cached native owner created again");

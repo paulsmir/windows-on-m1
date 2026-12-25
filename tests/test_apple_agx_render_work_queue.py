@@ -19,6 +19,8 @@ class WorkQueueTests(unittest.TestCase):
         def function(source,name):
             return re.search(r'_Use_decl_annotations_ (?:NTSTATUS|BOOLEAN|VOID|void) '+name+r'\(.*?^}',source,re.S|re.M).group(0)
         packet=re.search(r'typedef struct _ADMISSION_CPU_PACKET.*?} ADMISSION_CPU_PACKET;',header,re.S).group(0)
+        retire=re.search(r'static __inline VOID AdmissionContextRetireFence\(.*?^}',header,re.S|re.M).group(0)
+        entry=re.search(r'static NTSTATUS AdmissionResetEngineEntry\(.*?^}',scheduler,re.S|re.M).group(0)
         shim=r'''
 #include <stdint.h>
 #include <string.h>
@@ -28,8 +30,10 @@ class WorkQueueTests(unittest.TestCase):
 #include "render_submission.h"
 #include "render_paging.h"
 #include "render_present.h"
+#include "render_gpu_fault.h"
 #define _Use_decl_annotations_
 #define __declspec(x)
+#define __inline inline
 #define ADMISSION_MAX_PAGING_RECORDS 64u
 #define ADMISSION_PRESENT_BLT_DMA_MAX 4096u
 #define ADMISSION_CPU_PACKET_PAGING 1u
@@ -54,6 +58,9 @@ typedef void VOID;
 typedef void *PVOID;
 typedef uint32_t UINT,ULONG;
 typedef unsigned long long ULONGLONG;
+typedef long long LONGLONG;
+typedef union {LONGLONG QuadPart;} LARGE_INTEGER;
+#define C_ASSERT(e) _Static_assert(e,#e)
 typedef uintptr_t ULONG_PTR;
 typedef int32_t LONG,NTSTATUS;
 typedef int BOOLEAN,KIRQL;
@@ -71,6 +78,13 @@ struct _ADMISSION_CONTEXT {
  ULONG CpuQueueHead,CpuQueueCount,DispatchedFence,PresentCopyBytes,PagingRecordCount;
  ADMISSION_RENDER_CONTEXT *PresentCopyContext;
  ULONG PagingFence,PagingLastSubmittedFence,PagingLastCompletedFence;
+ /* 99cf00cbd: CPU paging on its own node; LiveAdditivePaging 0 keeps node 0. */
+ UCHAR LiveAdditivePaging;ULONG PagingNodeHead,PagingNodeCount,PagingNodeDispatchedFence,PagingActiveNode;
+ APPLE_AGX_SCHEDULER PagingScheduler;ADMISSION_CPU_PACKET PagingNodeQueue[64];
+ volatile LONG PagingAdapterResetting,PagingCallbacksActive;
+ LONGLONG PagingDispatchQpc,PagingNotifyQpc;struct {int QueueToDispatch,NotifyToDpc;} PagingProfile;
+ ULONG PreemptBeganMs,PreemptBeganFence;ADMISSION_GPU_RESET_RECEIPT GpuReset;
+ ULONG G4PendingCount,G4PendingHead;struct {int State;ULONG Fence;} G4Pending[4];
  NTSTATUS PagingCompletionStatus;
  struct {ULONG Fence,NotifyDpc;} PresentTransferReceipt;
  APPLE_AGX_SCHEDULER Scheduler;
@@ -80,7 +94,7 @@ struct _ADMISSION_CONTEXT {
  UCHAR PresentCopyCommand[4096];ADMISSION_PAGING_RECORD PagingRecords[64];
  struct {void *DeviceHandle;void (*DxgkCbNotifyDpc)(void *);} Interface;
 };
-typedef struct {unsigned SubmissionFenceId;void *hContext;struct {unsigned Resubmission:1;} Flags;} DXGKARG_SUBMITCOMMAND;
+typedef struct {unsigned SubmissionFenceId,NodeOrdinal;void *hContext;struct {unsigned Resubmission:1;} Flags;} DXGKARG_SUBMITCOMMAND;
 typedef struct {unsigned PreemptionFenceId,NodeOrdinal,EngineOrdinal;union {unsigned Value;} Flags;} DXGKARG_PREEMPTCOMMAND;
 typedef struct {unsigned NodeOrdinal,EngineOrdinal,LastAbortedFenceId;} DXGKARG_RESETENGINE;
 typedef void *HANDLE;
@@ -94,6 +108,9 @@ static void KeAcquireSpinLock(int *p,KIRQL *irql){(void)p;*irql=2;++lock_depth;}
 static void KeReleaseSpinLock(int *p,KIRQL irql){(void)p;(void)irql;--lock_depth;}
 static void KeAcquireSpinLockAtDpcLevel(int *p){(void)p;++lock_depth;}
 static void KeReleaseSpinLockFromDpcLevel(int *p){(void)p;--lock_depth;}
+static LARGE_INTEGER KeQueryPerformanceCounter(void *f){LARGE_INTEGER q={0};(void)f;return q;}
+#define AdmissionPagingProfileAdd(a,b) ((void)(a),(void)(b))
+enum {AdmissionG4PendingQueued=1};
 static void KeClearEvent(int *p){*p=0;}
 static void KeSetEvent(int *p,int n,int w){(void)n;(void)w;*p=1;}
 static void AdmissionPagingQueueActive(ADMISSION_CONTEXT *c){assert(!lock_depth);assert(c->PagingPending);++cpu_launches;}
@@ -102,8 +119,8 @@ static int AdmissionPlatformRuntimeSubmit(ADMISSION_CONTEXT *c){(void)c;assert(!
 static int AdmissionPlatformRuntimeReady(ADMISSION_CONTEXT *c){(void)c;return !platform_busy;}
 static void AdmissionPlatformRecordPostDpcHealth(ADMISSION_CONTEXT *c,unsigned fence){(void)c;(void)fence;}
 static unsigned preemption_notified,preemption_completed,released_backend;
-static int AdmissionSchedulerTryNotifyPreemption(ADMISSION_CONTEXT *c){
- APPLE_AGX_PREEMPTION p;assert(!lock_depth);
+static int AdmissionSchedulerTryNotifyPreemption(ADMISSION_CONTEXT *c,ULONG node){
+ APPLE_AGX_PREEMPTION p;assert(!lock_depth);assert(node==0);
  if(!AppleAgxSchedulerClaimBoundaryPreemption(&c->Scheduler,&p))return 0;
  preemption_notified=p.PreemptionFence;preemption_completed=p.LastCompletedFence;
  return AppleAgxSchedulerCommitBoundaryPreemption(&c->Scheduler,p.PreemptionFence);
@@ -111,14 +128,21 @@ static int AdmissionSchedulerTryNotifyPreemption(ADMISSION_CONTEXT *c){
 static int AdmissionBackendImageReleaseSubmission(int *image,unsigned fence){(void)image;released_backend=fence;return 1;}
 #define AdmissionGdiReceiptDpcWindows(c,f) ((void)(c),(void)(f))
 #define AdmissionTerminalReceiptDpcWindows(c,f) ((void)(c),(void)(f))
-static NTSTATUS AdmissionPlatformRuntimeReset(ADMISSION_CONTEXT *c,unsigned *fence){(void)c;(void)fence;assert(0);return -4;}
+static uint64_t KeQueryInterruptTime(void){return 0;}
+/* No job is active in these cases: the quiescence has nothing to wait for. */
+static NTSTATUS AdmissionResetQuiesceActive(ADMISSION_CONTEXT *c,ULONG *unsubmitted){assert(!c->Scheduler.ActiveFence);*unsubmitted=0;return 0;}
+/* A valid preemption is never refused. */
+#define AdmissionSchedulerRecordPreemptRefusalLocked(c,p,x,a,q) assert(!"refused preemption")
+#define ADMISSION_GPU_RESET_ENGINE 1u
+#define AdmissionResetEngineRecorded(a,r,e) ((void)(e),AdmissionResetEngineInternal(a,r))
+/*RETIRE*/
 void AdmissionPagingWorker(void){}
 #define IoQueueWorkItem(a,b,c,d) ((void)(a),(void)(b),(void)(c),AdmissionPagingQueueActive(d))
 void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *Context);
-'''.replace('/*PACKET*/',packet)
+'''.replace('/*PACKET*/',packet).replace('/*RETIRE*/',retire)
         cases=r'''
 static void notify_dpc(void *opaque){
- ADMISSION_CONTEXT *c=opaque;DXGKARG_SUBMITCOMMAND a={13,NULL,{0}};unsigned char data[4]={0xd1};
+ ADMISSION_CONTEXT *c=opaque;DXGKARG_SUBMITCOMMAND a={13,0,NULL,{0}};unsigned char data[4]={0xd1};
  assert(lock_depth==0);
  assert(c->PagingPending==0 && c->PresentCopyBytes==0 && c->PagingRecordCount==0);
  if(inject_submission){inject_submission=0;assert(AdmissionPagingSubmitPresent(c,&a,data,4)==0);}
@@ -126,7 +150,7 @@ static void notify_dpc(void *opaque){
 #define RUN_PAGING_DPC(c) do { AdmissionPagingDpc(c); notify_dpc(c); } while(0)
 int main(void){
  ADMISSION_CONTEXT *c=calloc(1,sizeof(*c));assert(c);
- DXGKARG_SUBMITCOMMAND a={11,NULL,{0}};unsigned char b[4]={0xb1},d[4]={0xc1};
+ DXGKARG_SUBMITCOMMAND a={11,0,NULL,{0}};unsigned char b[4]={0xb1},d[4]={0xc1};
  ADMISSION_RENDER_CONTEXT presentContext={{0}};
  ADMISSION_PRESENT_BLT_COMMAND gpuvaPresent={0};
  gpuvaPresent.Magic=ADMISSION_PRESENT_BLT_MAGIC;
@@ -256,7 +280,7 @@ int main(void){
               function(paging,'AdmissionPagingDpc')+release_helper+
               function(scheduler,'AdmissionDdiPreemptCommand')+
               function(scheduler,'AdmissionSchedulerDpc')+
-              reset_helper+function(scheduler,'AdmissionDdiResetEngine')+cases)
+              reset_helper+entry+function(scheduler,'AdmissionDdiResetEngine')+cases)
         with tempfile.TemporaryDirectory() as tmp:
             program=Path(tmp)/'queue.c';program.write_text(body);binary=Path(tmp)/'queue'
             subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror',

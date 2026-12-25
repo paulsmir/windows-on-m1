@@ -15,10 +15,16 @@ constexpr UINT D3D12DDI_DESCRIPTOR_HEAP_TYPE_NUM_TYPES=4,D3D12DDI_DESCRIPTOR_HEA
 constexpr UINT D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE=2,D3D12DDI_MEMORY_POOL_L0=0,D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE=1;
 constexpr UINT64 kHeapPage=65536;
 constexpr UINT kCbvSrvUavDescriptorBytes=160,kHeapFormOffset=64;
-struct AgxD3d12Heap {unsigned allocation;void *native,*cpu; BYTE *mirror; UINT64 bytes,gpuva,descriptor_bytes;};
+struct AgxD3d12Heap {unsigned allocation;void *native,*cpu; BYTE *mirror; UINT64 bytes,gpuva,descriptor_bytes;struct AgxD3d12HeapReach *reach;};
 struct AgxD3d12DescriptorHeap {AgxD3d12Heap memory;void *cpu;UINT64 gpuva;UINT type,descriptors;};
 struct AGX_D3D12_OWNER {};
 struct AgxD3d12Device {AGX_D3D12_OWNER *owner;int heap_lock;AgxD3d12Heap *mirrored[64];UINT mirrored_count;};
+struct AgxD3d12HeapReach {AgxD3d12Device *device;void *reads,*writes;unsigned *read_slots,*write_slots,*compressed;};
+constexpr UINT HEAP_ZERO_MEMORY=8;static int reaches;static bool fail_reach;
+static int GetProcessHeap(){return 0;}
+static void *HeapAlloc(int,UINT,SIZE_T n){if(fail_reach)return nullptr;++reaches;return calloc(1,n);}
+static void HeapFree(int,UINT,void *p){--reaches;free(p);}
+static bool direct;static bool DirectHeaps(){return direct;}
 struct D3D12DDI_HDEVICE {AgxD3d12Device *p;};
 struct D3D12DDI_HDESCRIPTORHEAP {void *pDrvPrivate;};
 struct D3D12DDI_HHEAP {AgxD3d12Heap *p;};
@@ -44,15 +50,17 @@ static void AgxD3d12NullPbeDescriptor(void *p){memset(p,0x22,24);}
 static void AdmissionUmdDiagnostic(const char *,HRESULT,const UINT *,UINT){}
 /* CREATE */
 int main(){
- for(bool cached: {false,true}) for(UINT type: {0u,1u,2u}) for(UINT count: {1u,409u,2048u,131072u}) for(UINT flags: {0u,1u,2u,3u}) for(const char *env: {"","0","1","11"}){
-  private_map=cached;shadow_allocations=0;option=env;AgxD3d12Device d={};AgxD3d12DescriptorHeap h={};D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 a={type,count,flags};
+ for(bool tier3: {false,true}) for(bool cached: {false,true}) for(UINT type: {0u,1u,2u}) for(UINT count: {1u,409u,2048u,131072u}) for(UINT flags: {0u,1u,2u,3u}) for(const char *env: {"","0","1","11"}){
+  direct=tier3;private_map=cached;shadow_allocations=0;option=env;AgxD3d12Device d={};AgxD3d12DescriptorHeap h={};D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 a={type,count,flags};
   assert(CreateDescriptorHeap({&d},&a,{&h})==S_OK);UINT64 logical=UINT64(count)*DescriptorBytes(type);
   bool visible=(flags & D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)!=0;
   bool guard=visible && type<2 && !strcmp(env,"1");
   assert(h.descriptors==count);
   assert(static_cast<const BYTE *>(h.cpu)[0]==0); /* recycled BOs must start null */
   assert(shadow_allocations==unsigned(!visible || !cached));
-  if(visible && cached) {assert(h.cpu==h.memory.native && !h.memory.mirror && !d.mirrored_count);}
+  if(visible && cached) {assert(h.cpu==h.memory.native && !h.memory.mirror && d.mirrored_count==UINT(tier3 && type==0));}
+  /* tier 3: the heap is found by a descriptor write exactly once, its walk freed with it */
+  assert(reaches==int(visible && tier3 && type==0));if(visible && type==0 && (tier3 || !cached))assert(d.mirrored_count==1 && d.mirrored[0]==&h.memory);
   if(visible){if(!guard)assert(DescriptorHeapBytes(&h.memory)==h.memory.bytes);assert(allocated==((logical+65535)&~UINT64(65535))+(guard?65536:0));
    if(guard){assert(DescriptorHeapBytes(&h.memory)==logical);assert(h.memory.bytes-logical>=65536);
     const BYTE *gpu=h.memory.mirror ? h.memory.mirror : static_cast<const BYTE *>(h.cpu);assert(gpu);
@@ -67,9 +75,11 @@ int main(){
    const BYTE *gpu=h.memory.mirror ? h.memory.mirror : static_cast<const BYTE *>(h.cpu);
    for(UINT j=0;j<sizeof(*form);++j) assert(gpu[kHeapFormOffset+j]==0x53);
   }
-  DestroyDescriptorHeap({&d},{&h});assert(!h.cpu && !h.memory.native && !d.mirrored_count);
+  DestroyDescriptorHeap({&d},{&h});assert(!h.cpu && !h.memory.native && !d.mirrored_count && !reaches);
  }
  private_map=false;fail_map=fail_shadow=false;
- {option="1";AgxD3d12Device d={};d.mirrored_count=64;AgxD3d12DescriptorHeap h={};D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 a={0,10,3};assert(CreateDescriptorHeap({&d},&a,{&h})==E_OUTOFMEMORY);assert(!h.cpu && !h.gpuva && !h.memory.native);}
+ for(bool tier3: {false,true}) for(bool cached: {false,true}) {if(cached && !tier3)continue;direct=tier3;private_map=cached;option="1";AgxD3d12Device d={};d.mirrored_count=64;AgxD3d12DescriptorHeap h={};D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 a={0,10,3};assert(CreateDescriptorHeap({&d},&a,{&h})==E_OUTOFMEMORY);assert(!h.cpu && !h.gpuva && !h.memory.native && !reaches);}
+ direct=true;fail_reach=true;for(bool cached: {false,true}) {private_map=cached;AgxD3d12Device d={};AgxD3d12DescriptorHeap h={};D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 a={0,10,3};assert(CreateDescriptorHeap({&d},&a,{&h})==E_OUTOFMEMORY);assert(!h.cpu && !h.gpuva && !h.memory.native && !d.mirrored_count && !reaches);}
+ fail_reach=private_map=direct=false;
  for(bool map: {false,true}) {option="1";fail_map=map;fail_shadow=!map;AgxD3d12Device d={};AgxD3d12DescriptorHeap h={};D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 a={0,10,3};assert(CreateDescriptorHeap({&d},&a,{&h})==E_OUTOFMEMORY);assert(!h.cpu && !h.gpuva && !h.memory.native);}
 }

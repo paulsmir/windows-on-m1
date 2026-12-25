@@ -957,8 +957,16 @@ CopyStructureCount11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT off
    Resource *dst = CastResource(hDst);
    AgxUnorderedAccessView *view = CastUnorderedAccessView(hView);
    struct pipe_box box;
+   if (device && view && view->owner_device == device && !view->counter) {
+      /* A view made without a counter has no count to copy; the destination
+       * stays as it is. The call is the application's mistake, not a reason
+       * to remove its device. */
+      const UINT values[1] = {offset};
+      AgxD3d10WindowsDiagnostic("measure-uav-counter-none", S_OK, values, 1u);
+      return;
+   }
    if (!device || !dst || !dst->resource || dst->owner_device != device || !dst->buffer ||
-       !view || view->owner_device != device || !view->counter || (offset & 3u) ||
+       !view || view->owner_device != device || (offset & 3u) ||
        offset > dst->logical_bytes || dst->logical_bytes - offset < 4) {
       refuse(hDevice, "reject-d3d11-copy-structure-count", offset, 0);
       return;

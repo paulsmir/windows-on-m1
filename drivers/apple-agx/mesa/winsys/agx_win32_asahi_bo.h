@@ -17,6 +17,8 @@
 #define AGX_WIN32_BO_GPU_ONLY (1u << 29)
 
 #define AGX_WIN32_BO_CACHE_LIMIT 128u
+/* tries again after a refused GPU VA map or CPU map (low memory) */
+#define AGX_WIN32_PRESSURE_ATTEMPTS 6u
 #define AGX_WIN32_BO_CACHE_BYTES (64ull << 20)
 /* EXP979/RC71: released VAs deferred until their submissions retire */
 #define AGX_WIN32_PENDING_VA_LIMIT 64u
@@ -63,8 +65,8 @@ typedef struct {
   /* Depth/stencil (ZLS) attachments may be submitted: set by the OpenGL ICD
    * (CS 1.6, EXP1149) and the D3D UMD (D3D-G4). */
   int ZlsAttachments;
-  /* D3D-G5: the screen advertises 2x/4x multisampling (D3D UMD only; the
-   * OpenGL ICD keeps AGX_DBG_NOMSAA, EXP1162). */
+  /* D3D-G5: the screen advertises 2x/4x multisampling (the D3D UMDs and the
+   * OpenGL ICD set it; without it the screen has AGX_DBG_NOMSAA). */
   int Multisample;
   /* D3D-H6: the screen's contexts give D3D10/11 out-of-bounds buffer
    * semantics (D3D UMD only; the OpenGL ICD keeps the robustness its
@@ -200,6 +202,11 @@ struct agx_bo *AgxWin32AsahiEncoderCreate(struct agx_device *, size_t,
     unsigned, const char *);
 int AgxWin32AsahiClass(AGX_WIN32_ASAHI_BACKEND *, struct agx_bo *,
     APPLE_AGX_U32 *ClassId);
+#ifdef APPLE_AGX_GPUVA_WINSYS
+/* The CPU map of a BO, or NULL when memory is short: no backend fault, the
+ * caller goes on without it. */
+void *AgxWin32AsahiTryMap(struct agx_device *native,struct agx_bo *base);
+#endif
 struct agx_bo *AgxWin32AsahiImportBo(
     AGX_WIN32_ASAHI_BACKEND *, const AGX_WIN32_SCREEN_BUFFER *,
     const char *Label);

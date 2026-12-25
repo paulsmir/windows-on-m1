@@ -62,6 +62,7 @@ struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transitio
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct CB { void *pfnLockCb, *pfnUnlockCb; };
 struct ADMISSION_UMD_DEVICE { ULONGLONG CopyBusySpent; BOOL CopyBusy; HRESULT GpuvaFailure; BOOL DrawTerminal; SLOT ScreenBuffers[16]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
+static void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *) {}
 struct APPLE_AGX_G3_COPY_REQUEST { D3DKMT_HANDLE Allocation; UINT Operation; ULONGLONG Offset; UINT TransferBytes; ULONGLONG ProcessGeneration, MappingGeneration; };
 static int touches, queries, query_ok_after, remaps;
 static bool touch_ok=true;

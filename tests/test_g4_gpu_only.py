@@ -136,7 +136,9 @@ int main(void) {
 
     def test_direct_bo_map_refuses_before_lock(self):
         from test_umd_deallocated_slot_no_evict import function
-        body=function((DRIVER/'mesa/winsys/agx_win32_asahi_bo.c').read_text(),'native_map')
+        from test_g4_map_pressure import NO_RETRY
+        text=(DRIVER/'mesa/winsys/agx_win32_asahi_bo.c').read_text()
+        body=NO_RETRY+function(text,'map_native')+'\n'+function(text,'native_map')
         run_c(self, r'''
 #include <assert.h>
 #include <stdint.h>
@@ -150,7 +152,7 @@ struct agx_bo { unsigned flags,handle; int refcnt; size_t size; void *_map; };
 typedef struct { void *PrivateMap; uint64_t Bytes; } AGX_WIN32_ASAHI_CPU_STORAGE;
 typedef struct { int Failed; void *Owner; struct { int (*CpuStorage)(void *,const void *,uint64_t,AGX_WIN32_ASAHI_CPU_STORAGE *); } Ops; struct { void *Screen; } Buffers; int Gpuva; } AGX_WIN32_ASAHI_BACKEND;
 struct agx_device { AGX_WIN32_ASAHI_BACKEND *windows_private; };
-struct windows_bo { struct agx_bo Base; AGX_WIN32_ASAHI_BACKEND *Backend; int Virtual; struct { uint64_t ConstructionSerial; } Backing; struct { uint64_t Allocation; } Gpuva; void *Shadow; };
+struct windows_bo { struct agx_bo Base; AGX_WIN32_ASAHI_BACKEND *Backend; int Virtual; struct { void *CpuAddress; uint64_t ConstructionSerial; } Backing; struct { uint64_t Allocation; } Gpuva; void *Shadow; };
 static unsigned locks,receipts,retires;
 static char storage[16];
 #define AGX_WIN32_ASAHI_FAIL(b,n) ((b)->Failed=(n))

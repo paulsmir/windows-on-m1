@@ -228,7 +228,8 @@ class Ov2NoHazardLead(unittest.TestCase):
         batch = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c').read_text()
         self.assertEqual(batch.count('DRM_ASAHI_BARRIER_NONE : 0,0);'), 1)
         self.assertIn('AgxWin32BatchKindHook(2u | agx_win32_fold_kind(batch) | agx_win32_expansion_kind(batch) |\n'
-                      '          (batch->windows_cdm_stream_unexplained ? AGX_WIN32_BATCH_KIND_UNEXPLAINED : 0u)) &&\n'
+                      '          (batch->windows_cdm_stream_unexplained ? AGX_WIN32_BATCH_KIND_UNEXPLAINED : 0u) |\n'
+                      '          (batch->windows_cdm_stream_unnamed ? AGX_WIN32_BATCH_KIND_UNNAMED : 0u)) &&\n'
                       '      (AgxWin32Ov2Feature || AgxWin32Ov2CrossFeature) ?', batch)
 
     def test_start_publishes_feature_after_reset(self):
@@ -936,7 +937,7 @@ int main(void) {
                         hook.index('independent = AgxD3d12JobCrossApply('))
         # everything else keyed on the OV2 feature stays on it (N4c-v3 adds the table
         # placement, the resolve staging and the mask receipt under the cross lead)
-        self.assertEqual(owner.count('AgxWin32Ov2CrossFeature'), 10)
+        self.assertEqual(owner.count('AgxWin32Ov2CrossFeature'), 12)
         self.assertIn('if (kind == 1u && AgxWin32Ov2Feature && owner_job_barriers.PreviousKind == 2u) {', hook)
         self.assertIn('if (!owner || !AgxWin32Ov2Feature || !owner_ov4()) return;', owner)
         self.assertIn('owner->ResolveDefer = begin && known && AgxWin32Ov2Feature && ', owner)
@@ -1128,7 +1129,8 @@ int main(void) {
         self.assertIn('independent = AgxD3d12JobCrossApply(owner_ov2_cross_execution() ? 1u : 0u, 1u, shadow, independent);',
                       shadow)
         self.assertEqual(owner.count('AgxD3d12JobCrossApply('), 1)
-        self.assertEqual(owner.count('owner_ov2_cross_execution()'), 3)
+        # receipt, lead receipt, apply, applied count, and the fold verdict (test_ov2_cross_fold.py)
+        self.assertEqual(owner.count('owner_ov2_cross_execution()'), 5)
         self.assertLess(shadow.index('owner_cross_histogram = AgxD3d12JobCrossCount(owner_cross_histogram, shadow);'),
                         shadow.index('independent = AgxD3d12JobCrossApply('))
         self.assertIn('(owner_ov2_cross_execution() ? 1u : 0u) | (owner_cross_applied << 1) |', owner)

@@ -294,6 +294,10 @@ typedef struct {
 #define AGX_D3D12_HEAP_TEXTURE_BYTES 24u
 HRESULT AgxD3d12OwnerSrvDescriptor(AGX_D3D12_OWNER *Owner, const AGX_D3D12_SRV *Srv, uint8_t Dimension, void *Out,
                                    unsigned long long *Key);
+/* Process-wide, before the first shader: DXIL constant buffer ranges beyond
+ * the slots, unbounded or indexed in the heap itself (SM 6.6) read the
+ * descriptor heap, through the texture-buffer form the caller packs. */
+void AgxD3d12OwnerDirectHeaps(BOOL on);
 unsigned long long AgxD3d12OwnerLayoutKey(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer);
 /* Asahi's null texture descriptor (reads 0): unpopulated heap entries */
 void AgxD3d12NullTextureDescriptor(void *Out);
@@ -377,9 +381,14 @@ HRESULT AgxD3d12OwnerMapReservedTextureTile(AGX_D3D12_OWNER *Owner, const AGX_D3
  * blocks */
 int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
 /* C32: ResolveSubresource -- the average of a multisampled level's samples
- * into a single-sampled level of the same size (a Gallium resolve blit) */
+ * into a single-sampled level of the same size (a Gallium resolve blit), or of
+ * one source rectangle into a place of any level that holds it (Region) */
+typedef struct {
+  unsigned DstX, DstY, SrcX, SrcY, Width, Height;
+} AGX_D3D12_RESOLVE_REGION;
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
-                             const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format);
+                             const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format,
+                             const AGX_D3D12_RESOLVE_REGION *Region);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.
  * Actual creation uses the same uncompressed one-BO modifier and64KiB size. */
@@ -427,6 +436,9 @@ HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *Owner, const AGX_D3D12_TEXTURE
  * rects; buffers: [left, right) elements). */
 HRESULT AgxD3d12OwnerClearUav(AGX_D3D12_OWNER *Owner, const AGX_D3D12_UAV *Uav, const void *Values, int Float,
                               const RECT *Rects, unsigned RectCount);
+/* The next compute work runs after every command recorded so far: open draws
+ * are submitted first (it ends their render pass). Nothing without draws. */
+void AgxD3d12OwnerAfterEarlierWork(AGX_D3D12_OWNER *Owner);
 /* C11 (D3D12-C11-queries.md): a query heap of Gallium queries created on
  * first use -- HeapType 0 occlusion (OCCLUSION_COUNTER, and
  * OCCLUSION_PREDICATE for binary occlusion), 1 timestamp (TIMESTAMP),
@@ -581,6 +593,7 @@ HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAP
                                     AGX_D3D12_GRAPHICS *Graphics);
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
 #define AGX_D3D12_VB_SLOTS 16
+#define AGX_D3D12_VIEWPORTS 16
 typedef struct {
   AGX_D3D12_GRAPHICS *Pipeline;
   unsigned NumRtvs;
@@ -596,6 +609,11 @@ typedef struct {
   } Dsv;
   float Viewport[6]; /* TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth */
   RECT Scissor;
+  /* viewports and scissors 1..MoreViewportCount (SV_ViewportArrayIndex), in
+   * Viewport's layout; 0 and NULL with one viewport */
+  unsigned MoreViewportCount;
+  const float (*MoreViewports)[6];
+  const RECT *MoreScissors;
   unsigned Topology; /* D3D_PRIMITIVE_TOPOLOGY (C37: 33..64 = 1..32 control point patch lists) */
   struct {
     const AGX_D3D12_BUFFER *Buffer; /* NULL = unbound */
@@ -658,6 +676,10 @@ typedef struct {
   unsigned SamplerCount;
   const unsigned *ReadSlots, *WriteSlots; /* original descriptor indices */
   const void *RefDescriptorData; /* actual CPU-visible GPU heap mirror, diagnostic only */
+  /* Not 0: Textures and Writes are everything a whole heap reaches, and the
+   * same number always means the same lists: a batch they joined needs them
+   * once. */
+  unsigned long long WholeSerial;
 } AGX_D3D12_HEAP_BINDING;
 /* C47: a sampler-heap entry's heap form (AgxD3d12OwnerSamplerDescriptor) */
 typedef struct AGX_D3D12_HEAP_SAMPLER {

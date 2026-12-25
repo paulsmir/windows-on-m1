@@ -90,7 +90,7 @@ static AGX_WIN32_DEVICE_INFO make_info(void) {
 int main(void) {
   FAKE_SCREEN fake = {.Info = make_info()};
   AGX_WIN32_WINSYS_OPERATIONS transport_ops = {
-      unused_create, map, unmap, destroy, unused_submit, wait, retire_fence};
+      unused_create, map, unmap, destroy, unused_submit, wait, retire_fence, NULL};
   AGX_WIN32_SCREEN_OPERATIONS screen_ops = {query, create_class};
   AGX_WIN32_SCREEN screen;
   AGX_WIN32_SCREEN_BUFFER buffer;

@@ -14,6 +14,7 @@ static KSYNCHRONIZE_ROUTINE AdmissionScanoutVsyncControl;
 static KSYNCHRONIZE_ROUTINE AdmissionScanoutSettleSync;
 static KSYNCHRONIZE_ROUTINE AdmissionScanoutHideSync;
 static ULONGLONG AdmissionScanoutTime100ns(void);
+static KSYNCHRONIZE_ROUTINE AdmissionScanoutBrightnessSync;
 static VOID AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *Context,
                                            ULONG Stage);
 
@@ -108,6 +109,13 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
   volatile LONG64 HiddenFlipTime;
   volatile LONG ForcedShow;
   BOOLEAN TimerForShow;
+  /* C1: a brightness-only swap holds PresentGate from its SET_BRIGHTNESS
+   * until its latch or failure (BrightnessSequence); the ISR frees the gate,
+   * reports no flip and leaves BrightnessOutcome for the brightness DPC. */
+#define ADMISSION_SCANOUT_BRIGHTNESS_WAIT_MS 100ULL
+  volatile LONG BrightnessPending;
+  volatile LONG BrightnessOutcome;
+  volatile LONG64 BrightnessSequence;
   APPLE_AGX_VSYNC_TIMELINE Timeline;
   KTIMER VsyncTimer;
   KDPC VsyncDpc;
@@ -128,6 +136,13 @@ typedef struct _ADMISSION_SCANOUT_RUNTIME {
   ADMISSION_PRESENT_QUERY PresentHistory[ADMISSION_PRESENT_QUERY_CAPACITY];
 #endif
 } ADMISSION_SCANOUT_RUNTIME;
+
+static VOID AdmissionScanoutColorTestStart(ADMISSION_CONTEXT *Context,
+                                           ADMISSION_SCANOUT_RUNTIME *Runtime);
+static VOID AdmissionScanoutColorTestRecord(ADMISSION_CONTEXT *Context,
+                                            ADMISSION_SCANOUT_RUNTIME *Runtime);
+static VOID AdmissionScanoutBrightnessRestore(ADMISSION_CONTEXT *Context,
+                                              ADMISSION_SCANOUT_RUNTIME *Runtime);
 
 static VOID AdmissionScanoutRetryRecordV3(ADMISSION_SCANOUT_RUNTIME *Runtime,
                                           const APPLE_AGX_SCANOUT_LAYER *Records,
@@ -774,6 +789,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
     ExFreePoolWithTag(runtime, ADMISSION_SCANOUT_TAG);
     return STATUS_DEVICE_HARDWARE_ERROR;
   }
+  AdmissionScanoutBrightnessRestore(Context, runtime);
+  AdmissionScanoutColorTestStart(Context, runtime);
   if (two_planes_requested) {
     RtlZeroMemory((VOID *)&Context->Mpo, sizeof(Context->Mpo));
     RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
@@ -867,6 +884,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStart(
     Context->HiddenSource.ShowDelayMs = (LONG)delay;
   }
   Context->ScanoutRuntime = runtime;
+  AdmissionBugcheckDisplayMap(Context);
   /* Physical latch retirement is an internal runtime requirement, including
    * initial modeset before Windows subscribes to VSync notifications. */
   InterlockedExchange(&runtime->IrqEnabled, 1);
@@ -927,9 +945,23 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
   BOOLEAN wasEffective = FALSE;
   if (Context == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL)
     return STATUS_INVALID_PARAMETER;
+  /* C1: the brightness interface fails closed before scan-out goes away. */
+  AdmissionBrightnessStop(Context);
   runtime = (ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
   if (runtime == NULL)
     return STATUS_SUCCESS;
+  /* Before the RELEASE, which gives the panel back with identity. */
+  AdmissionScanoutColorTestRecord(Context, runtime);
+  /* Its last swap latches within a vsync or two; the interrupt still runs. */
+  {
+    const ULONGLONG deadline = AdmissionScanoutTime100ns() +
+        ADMISSION_SCANOUT_BRIGHTNESS_WAIT_MS * 10000ULL;
+    LARGE_INTEGER interval;
+    interval.QuadPart = -10000LL;
+    while (InterlockedCompareExchange(&runtime->BrightnessPending, 0, 0) != 0 &&
+           AdmissionScanoutTime100ns() < deadline)
+      (void)KeDelayExecutionThread(KernelMode, FALSE, &interval);
+  }
   {
     KIRQL oldIrql;
     BOOLEAN done = FALSE;
@@ -965,6 +997,10 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
   if (InterlockedCompareExchange(&runtime->PendingValid, 0, 0) != 0)
     return STATUS_DEVICE_BUSY;
   if (InterlockedCompareExchange(&runtime->BlackSwap, 0, 0) != 0)
+    return STATUS_DEVICE_BUSY;
+  /* C1: a brightness swap still owes its latch (the broker would refuse
+   * the RELEASE as BUSY). */
+  if (InterlockedCompareExchange(&runtime->BrightnessPending, 0, 0) != 0)
     return STATUS_DEVICE_BUSY;
   if (InterlockedExchange(&runtime->IrqEnabled, 0) != 0 &&
       AppleAgxScanoutDisableInterrupts(&runtime->Panel.Scanout) !=
@@ -1009,9 +1045,20 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutStop(
   }
   /* A1.2: RELEASE removed slot 1 itself (broker.c:328, :838-841). */
   RtlZeroMemory(Context->MpoPlanes, sizeof(Context->MpoPlanes));
+  AdmissionBugcheckDisplayUnmap(Context);
   Context->ScanoutRuntime = NULL;
   ExFreePoolWithTag(runtime, ADMISSION_SCANOUT_TAG);
   return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionScanoutClientCopy(
+    ADMISSION_CONTEXT *Context, APPLE_AGX_SCANOUT_CLIENT *Client) {
+  const ADMISSION_SCANOUT_RUNTIME *runtime =
+      (const ADMISSION_SCANOUT_RUNTIME *)Context->ScanoutRuntime;
+  if (runtime == NULL || Context->BrokerBase == NULL)
+    return FALSE;
+  *Client = runtime->Panel.Scanout;
+  return TRUE;
 }
 
 #if defined(APPLE_AGX_VISIBLE_AGX_QUALIFICATION)
@@ -2064,6 +2111,206 @@ _Use_decl_annotations_ NTSTATUS AdmissionScanoutQueuePresent(
   return STATUS_SUCCESS;
 }
 
+/* C1: brightness registers (CAP_BRIGHTNESS only; no MMIO without it). */
+_Use_decl_annotations_ NTSTATUS AdmissionScanoutBrightnessInfo(
+    ADMISSION_CONTEXT *Context, APPLE_AGX_SCANOUT_BRIGHTNESS *Brightness) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+
+  RtlZeroMemory(Brightness, sizeof(*Brightness));
+  if (runtime == NULL ||
+      InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0)
+    return STATUS_DEVICE_NOT_READY;
+  if (!AppleAgxScanoutBrightnessAdvertised(&runtime->Panel.Scanout))
+    return STATUS_NOT_SUPPORTED;
+  return AppleAgxScanoutReadBrightness(&runtime->Panel.Scanout, Brightness) ==
+                 AppleAgxScanoutOk
+             ? STATUS_SUCCESS
+             : STATUS_DEVICE_HARDWARE_ERROR;
+}
+
+/* C1, PASSIVE_LEVEL, pool registered and nothing presented (broker READY): the
+ * broker stores the level Windows set last, so the first picture has it. */
+static VOID AdmissionScanoutBrightnessRestore(
+    ADMISSION_CONTEXT *Context, ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  ADMISSION_BRIGHTNESS *brightness = &Context->Brightness;
+  APPLE_AGX_SCANOUT_BRIGHTNESS info;
+  APPLE_AGX_BRIGHTNESS_RANGE range;
+  APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+  APPLE_AGX_SCANOUT_BOOL pending = APPLE_AGX_SCANOUT_FALSE;
+  const ULONG enabled =
+      AdmissionDeviceDword(Context, L"Wom1Brightness", 0u) == 1u ? 1u : 0u;
+  ULONG level;
+
+  InterlockedExchange(&brightness->Enabled, (LONG)enabled);
+  InterlockedExchange(&brightness->Receipt.Enabled, (LONG)enabled);
+  InterlockedExchange(&brightness->Receipt.SavedLevel, 0);
+  InterlockedExchange(&brightness->Receipt.SavedOutcome,
+                      ADMISSION_BRIGHTNESS_SUBMIT_FAILED);
+  if (enabled == 0u ||
+      !AppleAgxScanoutBrightnessAdvertised(&Runtime->Panel.Scanout))
+    return;
+  level = AdmissionDeviceDword(Context, L"Wom1BrightnessLevel", 0u);
+  if (level < APPLE_AGX_BRIGHTNESS_MIN_PERCENT ||
+      level > APPLE_AGX_BRIGHTNESS_MAX_PERCENT ||
+      AppleAgxScanoutReadBrightness(&Runtime->Panel.Scanout, &info) !=
+          AppleAgxScanoutOk)
+    return;
+  InterlockedExchange(&brightness->Receipt.SavedLevel, (LONG)level);
+  range.MinMnits = info.MinMnits;
+  range.MaxMnits = info.MaxMnits;
+  if (!AppleAgxBrightnessRangeValid(&range))
+    return;
+  AppleAgxBrightnessRangeVisible(&range);
+  if (AppleAgxScanoutQueueSetBrightness(
+          &Runtime->Panel.Scanout,
+          AppleAgxBrightnessPercentToMillinits(&range, (UCHAR)level),
+          &sequence, &pending) == AppleAgxScanoutOk &&
+      !pending)
+    InterlockedExchange(&brightness->Receipt.SavedOutcome,
+                        ADMISSION_BRIGHTNESS_SUBMIT_STORED);
+}
+
+/* Colour matrix measurement (Wom1ColorTest, REG_DWORD 0x00RRGGBB in percent,
+ * absent or 0 = off).  It answers whether DCP takes a matrix and what it does
+ * to the picture; nothing is reported to Windows from it (no gamma or colour
+ * transform capability). */
+#define ADMISSION_COLOR_TEST_NOT_ADVERTISED 0xffffffffu
+
+static VOID AdmissionScanoutColorTestWrite(ADMISSION_CONTEXT *Context) {
+  Context->ColorTest.Version = 1u;
+  Context->ColorTest.Bytes = (ULONG)sizeof(Context->ColorTest);
+  (void)AdmissionDeviceValueWrite(Context, L"Wom1ColorTestReceipt", REG_BINARY,
+                                  &Context->ColorTest,
+                                  sizeof(Context->ColorTest));
+}
+
+/* PASSIVE_LEVEL, broker READY: stored now, sent with the first picture. */
+static VOID AdmissionScanoutColorTestStart(ADMISSION_CONTEXT *Context,
+                                           ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  APPLE_AGX_SCANOUT_U64 matrix[APPLE_AGX_SCANOUT_COLOR_ENTRIES];
+
+  RtlZeroMemory(&Context->ColorTest, sizeof(Context->ColorTest));
+  Context->ColorTest.Requested =
+      AdmissionDeviceDword(Context, L"Wom1ColorTest", 0u);
+  if (!AppleAgxScanoutColorTestMatrix(Context->ColorTest.Requested, matrix))
+    return;
+  Context->ColorTest.StoreResult =
+      AppleAgxScanoutColorAdvertised(&Runtime->Panel.Scanout)
+          ? (ULONG)AppleAgxScanoutStoreColorMatrix(&Runtime->Panel.Scanout,
+                                                   matrix)
+          : ADMISSION_COLOR_TEST_NOT_ADVERTISED;
+  Context->ColorTest.BrokerResult = Runtime->Panel.Scanout.LastBrokerResult;
+  AdmissionScanoutColorTestWrite(Context);
+}
+
+static VOID AdmissionScanoutColorTestRecord(
+    ADMISSION_CONTEXT *Context, ADMISSION_SCANOUT_RUNTIME *Runtime) {
+  APPLE_AGX_SCANOUT_U32 status = 0u, answer = 0u;
+
+  if (Context->ColorTest.Requested == 0u ||
+      Context->ColorTest.StoreResult != (ULONG)AppleAgxScanoutOk)
+    return;
+  Context->ColorTest.StatusReads++;
+  (void)AppleAgxScanoutReadColorStatus(&Runtime->Panel.Scanout,
+                                       &status, &answer);
+  Context->ColorTest.DcpStatus = status;
+  Context->ColorTest.DcpReturn = answer;
+  AdmissionScanoutColorTestWrite(Context);
+}
+
+_Use_decl_annotations_ VOID AdmissionScanoutColorTestRefresh(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  if (runtime != NULL && Context->ColorTest.DcpStatus == 0u &&
+      Context->ColorTest.StatusReads < ADMISSION_COLOR_TEST_MAX_READS)
+    AdmissionScanoutColorTestRecord(Context, runtime);
+}
+
+/* C1: one SET_BRIGHTNESS under the present gate (one swap outstanding at a
+ * time, the broker's BUSY rule).  A swap keeps the gate until its latch
+ * (ISR); a stored value or a refusal frees it at once.  A flip that meets
+ * the held gate answers DEVICE_BUSY and is offered again after the latch,
+ * as for a flip that meets a pending flip.  Device IRQL. */
+static ULONG AdmissionScanoutBrightnessSubmitLocked(
+    ADMISSION_SCANOUT_RUNTIME *runtime, ULONG Mnits) {
+  APPLE_AGX_SCANOUT_RESULT result;
+  APPLE_AGX_SCANOUT_U64 sequence = 0ULL;
+  APPLE_AGX_SCANOUT_BOOL pending = APPLE_AGX_SCANOUT_FALSE;
+
+  if (runtime == NULL || !runtime->Panel.Started ||
+      InterlockedCompareExchange(&runtime->Stopping, 0, 0) != 0 ||
+      InterlockedCompareExchange(&runtime->Faulted, 0, 0) != 0)
+    return ADMISSION_BRIGHTNESS_SUBMIT_FAILED;
+  /* Without interrupts a swap's latch would never free the gate. */
+  if (InterlockedCompareExchange(&runtime->IrqEnabled, 0, 0) == 0)
+    return ADMISSION_BRIGHTNESS_SUBMIT_BUSY;
+  if (InterlockedCompareExchange(&runtime->PresentGate, 1, 0) != 0)
+    return ADMISSION_BRIGHTNESS_SUBMIT_BUSY;
+  result = AppleAgxScanoutQueueSetBrightness(&runtime->Panel.Scanout,
+                                             (APPLE_AGX_SCANOUT_U32)Mnits,
+                                             &sequence, &pending);
+  if (result == AppleAgxScanoutOk && pending) {
+    InterlockedExchange64(&runtime->BrightnessSequence, (LONG64)sequence);
+    InterlockedExchange(&runtime->BrightnessPending, 1);
+    return ADMISSION_BRIGHTNESS_SUBMIT_PENDING;
+  }
+  InterlockedExchange(&runtime->PresentGate, 0);
+  if (result == AppleAgxScanoutOk)
+    return ADMISSION_BRIGHTNESS_SUBMIT_STORED;
+  return result == AppleAgxScanoutBusy ? ADMISSION_BRIGHTNESS_SUBMIT_BUSY
+                                       : ADMISSION_BRIGHTNESS_SUBMIT_FAILED;
+}
+
+typedef struct _ADMISSION_SCANOUT_BRIGHTNESS_ARGS {
+  ADMISSION_SCANOUT_RUNTIME *Runtime;
+  ULONG Mnits;
+  ULONG Outcome;
+} ADMISSION_SCANOUT_BRIGHTNESS_ARGS;
+
+_Use_decl_annotations_ static BOOLEAN AdmissionScanoutBrightnessSync(
+    PVOID Opaque) {
+  ADMISSION_SCANOUT_BRIGHTNESS_ARGS *args = Opaque;
+  args->Outcome =
+      AdmissionScanoutBrightnessSubmitLocked(args->Runtime, args->Mnits);
+  return TRUE;
+}
+
+/* Serialized with the interrupt: the latch cannot come before the pending
+ * swap is recorded. */
+_Use_decl_annotations_ ULONG AdmissionScanoutBrightnessSubmit(
+    ADMISSION_CONTEXT *Context, ULONG Mnits) {
+  ADMISSION_SCANOUT_BRIGHTNESS_ARGS args;
+  BOOLEAN done = FALSE;
+  args.Runtime = AdmissionScanoutGet(Context);
+  args.Mnits = Mnits;
+  args.Outcome = ADMISSION_BRIGHTNESS_SUBMIT_FAILED;
+  if (args.Runtime == NULL ||
+      !NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
+          Context->Interface.DeviceHandle, AdmissionScanoutBrightnessSync,
+          &args, 0u, &done)) ||
+      !done)
+    return ADMISSION_BRIGHTNESS_SUBMIT_FAILED;
+  return args.Outcome;
+}
+
+_Use_decl_annotations_ ULONG AdmissionScanoutBrightnessTakeOutcome(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  return runtime == NULL
+             ? ADMISSION_BRIGHTNESS_SWAP_NONE
+             : (ULONG)InterlockedExchange(&runtime->BrightnessOutcome,
+                                          ADMISSION_BRIGHTNESS_SWAP_NONE);
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionScanoutPresentGateFree(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_SCANOUT_RUNTIME *runtime = AdmissionScanoutGet(Context);
+  return runtime != NULL &&
+                 InterlockedCompareExchange(&runtime->PresentGate, 0, 0) == 0
+             ? TRUE
+             : FALSE;
+}
+
 /* All timeline and receipt writes are serialized at the adapter's DIRQL.
  * TimerLock only serializes PASSIVE/DPC timer scheduling and teardown;
  * the ISR never acquires it. First32 receipts are immutable, last32 roll. */
@@ -2561,6 +2808,26 @@ static BOOLEAN AdmissionScanoutSwapError(ADMISSION_CONTEXT *Context,
     InterlockedIncrement(&Context->Mpo.ForeignErrors);
     return TRUE;
   }
+  if (InterlockedCompareExchange(&Runtime->BrightnessPending, 0, 0) != 0) {
+    /* C1: the brightness swap holds the gate.  Failed: the panel keeps its
+     * picture and level, and the next picture carries the new one. */
+    result = AppleAgxScanoutTakePresentFailure(&Runtime->Panel.Scanout,
+                                               &failed, &broker);
+    if (result == AppleAgxScanoutOk &&
+        failed == (APPLE_AGX_SCANOUT_U64)InterlockedCompareExchange64(
+                      &Runtime->BrightnessSequence, 0, 0)) {
+      InterlockedExchange64(&Runtime->BrightnessSequence, 0);
+      InterlockedExchange(&Runtime->BrightnessPending, 0);
+      InterlockedExchange(&Runtime->BrightnessOutcome,
+                          ADMISSION_BRIGHTNESS_SWAP_FAILED);
+      InterlockedExchange(&Runtime->PresentGate, 0);
+      return TRUE;
+    }
+    if (result != AppleAgxScanoutNoInterrupt)
+      return FALSE;
+    InterlockedIncrement(&Context->Mpo.ForeignErrors);
+    return TRUE;
+  }
   if (InterlockedCompareExchange(&Runtime->PendingValid, 0, 0) == 0) {
     /* No present outstanding: a RELEASE failure or a stale error. */
     InterlockedIncrement(&Context->Mpo.ForeignErrors);
@@ -2760,6 +3027,21 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
       AdmissionScanoutSettle(Context, runtime);
       AdmissionMpoQueueCommit(Context, TRUE);
     } else if ((irq_status & APPLE_AGX_SCANOUT_IRQ_LATCHED) != 0u &&
+        InterlockedCompareExchange(&runtime->BrightnessPending, 0, 0) != 0 &&
+        latched_sequence == (ULONGLONG)InterlockedCompareExchange64(
+            &runtime->BrightnessSequence, 0, 0)) {
+      /* C1: a brightness-only swap latched.  No flip completed, nothing is
+       * reported to dxgkrnl and the vsync grid is not re-anchored; the gate
+       * is free for the next flip (a held MPO set goes out now) and the
+       * DPC completes the brightness request. */
+      InterlockedExchange64(&runtime->BrightnessSequence, 0);
+      InterlockedExchange(&runtime->BrightnessPending, 0);
+      InterlockedExchange(&runtime->BrightnessOutcome,
+                          ADMISSION_BRIGHTNESS_SWAP_LATCHED);
+      InterlockedExchange(&runtime->PresentGate, 0);
+      AdmissionScanoutSettle(Context, runtime);
+      AdmissionMpoQueueCommit(Context, TRUE);
+    } else if ((irq_status & APPLE_AGX_SCANOUT_IRQ_LATCHED) != 0u &&
         InterlockedCompareExchange(&runtime->PendingValid, 0, 0) != 0 &&
         latched_sequence == (ULONGLONG)pending_sequence &&
         latched_sequence > (ULONGLONG)InterlockedCompareExchange64(
@@ -2906,6 +3188,13 @@ static BOOLEAN AdmissionScanoutProcessInterrupt(ADMISSION_CONTEXT *Context,
     /* Arm the source from DPC even when the first latch preceded OS enable. */
     (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
   }
+  /* C1: the brightness DPC completes a swap, and sends a value that met the
+   * gate held. */
+  if (InterlockedCompareExchange(&runtime->BrightnessOutcome, 0, 0) !=
+          (LONG)ADMISSION_BRIGHTNESS_SWAP_NONE ||
+      (InterlockedCompareExchange(&Context->Brightness.Owed, 0, 0) != 0 &&
+       InterlockedCompareExchange(&runtime->PresentGate, 0, 0) == 0))
+    (void)Context->Interface.DxgkCbQueueDpc(Context->Interface.DeviceHandle);
   return result != AppleAgxScanoutNoInterrupt || VerticalTick;
 }
 

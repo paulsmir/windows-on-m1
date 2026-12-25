@@ -165,6 +165,8 @@ unsigned AgxWin32AsahiContextOpenRenders(struct pipe_context *);
 unsigned AgxWin32AsahiContextLaunches(struct pipe_context *);
 unsigned AgxWin32AsahiContextUnexplained(struct pipe_context *);
 void AgxWin32AsahiContextResolving(struct pipe_context *, int);
+/* CROSS-FOLD (agx_win32_cdm_unnamed): launches from now on are (1) / are not (0) the copy of a CopyBufferRegion */
+void AgxWin32AsahiContextNamed(struct pipe_context *, int);
 /* rc101 receipt-only: {APPLE_AGX_D3D12_LEAN_CDM_BARRIER mode, last lean
  * word, barriers left lean, full barriers} since the last call, which resets
  * the counts. */
@@ -194,6 +196,7 @@ void AgxWin32AsahiBatchReadResources(struct pipe_context *, struct pipe_resource
     unsigned Count, int Compute);
 void AgxWin32AsahiBatchWriteResources(struct pipe_context *, struct pipe_resource *const *Resources,
     unsigned Count, int Compute);
+APPLE_AGX_U64 AgxWin32AsahiBatchIdentity(struct pipe_context *, int Compute);
 int AgxWin32AsahiImageDescriptors(struct pipe_context *, const struct pipe_image_view *, void *Texture,
     void *Pbe, APPLE_AGX_U64 *Key);
 unsigned AgxWin32AsahiPbeDescriptorBytes(void);

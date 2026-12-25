@@ -47,7 +47,8 @@ class AppleAgxRenderPlatformTests(unittest.TestCase):
         memory = (RENDER / "src" / "memory_runtime_windows.c").read_text()
         self.assertIn("APPLE_AGX_RENDER_TEMPLATE_FIXED_INPUT_FIRST_OBJECT", memory)
         self.assertIn("0x1100010000ULL", memory)
-        self.assertIn("AppleAgxUatGpuSharedReadWrite", memory)
+        # 985e80815: the fixed inputs use the native pipeline attributes.
+        self.assertIn("AppleAgxUatGpuPipelineShared", memory)
         self.assertIn("AppleAgxSchedulerActiveFence", source)
         self.assertIn("AppleAgxSchedulerCompleteActiveFence", source)
         self.assertIn("AdmissionRenderPacketComplete", source)

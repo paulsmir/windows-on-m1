@@ -95,8 +95,8 @@ struct ctx {
    nir_def *outputs[MAX_REGS];
    struct output_sink sinks[MAX_REGS][4];
    unsigned num_sinks[MAX_REGS];
-   nir_def *depth_reg, *mask_reg;
-   nir_variable *depth_var, *mask_var;
+   nir_def *depth_reg, *mask_reg, *stencil_reg;
+   nir_variable *depth_var, *mask_var, *stencil_var;
    unsigned clip_slots, cull_slots;
 
    struct {
@@ -536,6 +536,12 @@ write_dst(struct ctx *c, const struct dxbc_instruction *insn,
          return;
       }
       break;
+   case DXBC_OPERAND_OUTPUT_STENCIL_REF:
+      if (c->stencil_reg) {
+         nir_build_store_reg(b, value, c->stencil_reg, .write_mask = 1);
+         return;
+      }
+      break;
    default:
       break;
    }
@@ -952,6 +958,13 @@ declare_output(struct ctx *c, const struct dxbc_instruction *insn)
          c->mask_reg = nir_decl_reg(&c->b, 4, 32, 0);
          c->mask_var = make_var(c, nir_var_shader_out, glsl_uint_type(),
                                 FRAG_RESULT_SAMPLE_MASK, "mask");
+      }
+      return;
+   case DXBC_OPERAND_OUTPUT_STENCIL_REF:
+      if (!c->stencil_reg) {
+         c->stencil_reg = nir_decl_reg(&c->b, 4, 32, 0);
+         c->stencil_var = make_var(c, nir_var_shader_out, glsl_uint_type(),
+                                   FRAG_RESULT_STENCIL, "stencil");
       }
       return;
    default:
@@ -1418,6 +1431,8 @@ store_outputs(struct ctx *c)
       nir_store_var(b, c->depth_var, nir_channel(b, nir_load_reg(b, c->depth_reg), 0), 1);
    if (c->mask_reg)
       nir_store_var(b, c->mask_var, nir_channel(b, nir_load_reg(b, c->mask_reg), 0), 1);
+   if (c->stencil_reg)
+      nir_store_var(b, c->stencil_var, nir_channel(b, nir_load_reg(b, c->stencil_reg), 0), 1);
 }
 
 /* ---------------------------------------------------------------------

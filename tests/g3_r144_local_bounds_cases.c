@@ -23,7 +23,9 @@ static void r144_local_bounds_cases(void) {
   expect_ok("R144 create",AdmissionDdiCreateProcess(&a,&create));
   ADMISSION_G3_PROCESS *p=create.hKmdProcess;
   expect_ok("R144 DCP view",AdmissionMemoryRuntimeScanoutView(&a,&scanout));
-  assert(scanout.Bytes==0x03800000ULL && scanout.PoolBytes==0x03800000ULL);
+  /* The scanout pool is the whole VidMm segment (ac21f0842, 90cf0dc5a),
+   * not its first 56 MiB. */
+  assert(scanout.Bytes==0x3b800000ULL && scanout.PoolBytes==0x3b800000ULL);
 
   /* Same boundary geometry under the current public/private partition:
    * Repeat|InitialUpdate, one zero PTE. No child IPA exists in this receipt. */
