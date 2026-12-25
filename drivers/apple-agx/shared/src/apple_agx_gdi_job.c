@@ -251,6 +251,22 @@ static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
     }
     break;
   }
+  case APPLE_AGX_GDI_OP_ALPHABLEND: {
+    const APPLE_AGX_GDI_CMD_ALPHABLEND *c = &cmd->u.AlphaBlend;
+    *rects = c->SubRects;
+    op->SourceRect = c->Src;
+    op->DestinationRect = c->Dst;
+    op->Kernel = AppleAgxGdiKernelIdAlpha;
+    op->Mapping = APPLE_AGX_GDI_MAP_NEAREST;
+    op->Parameters[0] = c->SourceConstantAlpha;
+    op->Parameters[1] = c->SourceHasAlpha ? 1u : 0u;
+    if ((why = get_surface(surfaces, c->SrcIndex, 0, c->SrcPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    break;
+  }
   default:
     return APPLE_AGX_GDI_REFUSED_OPCODE;
   }

@@ -97,7 +97,7 @@ class GdiKernels(unittest.TestCase):
         halfs = int(re.search(r"APPLE_AGX_GDI_ARG_HALFS (\d+)u", text).group(1))
         records = re.findall(
             r"static const APPLE_AGX_GDI_KERNEL AppleAgxGdiKernel(\w+) = \{(.*?)\};", text, re.S)
-        self.assertEqual(len(records), 7)
+        self.assertEqual(len(records), 8)
         for name, record in records:
             fields = [int(x) for x in re.findall(r"\b(\d+)u", record)]
             push, rodata_base, rodata_halfs = fields[5], fields[7], fields[8]

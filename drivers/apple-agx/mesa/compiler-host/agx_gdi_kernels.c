@@ -163,16 +163,56 @@ combine_kernel(nir_builder *b, nir_def *x, nir_def *y, nir_def *dx,
    nir_pop_if(b, NULL);
 }
 
+/* round(n / 255) for n <= 255 * 255. */
+static nir_def *
+div255(nir_builder *b, nir_def *n)
+{
+   nir_def *t = nir_iadd_imm(b, n, 128);
+   return nir_ushr_imm(b, nir_iadd(b, t, nir_ushr_imm(b, t, 8)), 8);
+}
+
+static nir_def *
+channel(nir_builder *b, nir_def *pixel, unsigned i)
+{
+   return nir_iand_imm(b, nir_ushr_imm(b, pixel, 8 * i), 0xff);
+}
+
+/* BLENDFUNCTION AC_SRC_OVER: P0 = SourceConstantAlpha, P1 = the source has
+ * premultiplied alpha. All four channels, the destination's alpha too. */
+static nir_def *
+alpha_blend(nir_builder *b, nir_def *s, nir_def *d)
+{
+   nir_def *constant = arg32(b, ARG_P0);
+   nir_def *per_pixel = nir_ine_imm(b, arg32(b, ARG_P1), 0);
+   nir_def *inverse_constant = nir_isub_imm(b, 255, constant);
+   nir_def *inverse_alpha = nir_isub_imm(b, 255,
+      div255(b, nir_imul(b, channel(b, s, 3), constant)));
+   nir_def *out = nir_imm_int(b, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *sc = nir_imul(b, channel(b, s, i), constant);
+      nir_def *dc = channel(b, d, i);
+      nir_def *over = nir_umin(b, nir_imm_int(b, 255),
+         nir_iadd(b, div255(b, sc), div255(b, nir_imul(b, inverse_alpha, dc))));
+      nir_def *mix = div255(b, nir_iadd(b, sc,
+                                        nir_imul(b, inverse_constant, dc)));
+      out = nir_ior(b, out,
+                    nir_ishl_imm(b, nir_bcsel(b, per_pixel, over, mix), 8 * i));
+   }
+   return out;
+}
+
 enum kernel {
    KERNEL_COPY, KERNEL_COPY8, KERNEL_ROP,
    KERNEL_FILL, KERNEL_FILL_ROP,
    KERNEL_STRETCH, KERNEL_COMBINE,
+   KERNEL_ALPHA,
    KERNEL_COUNT
 };
 static const char *const kernel_names[KERNEL_COUNT] = {
    "copy", "copy8", "rop",
    "fill", "fill_rop",
    "stretch", "combine",
+   "alpha",
 };
 
 static nir_shader *
@@ -221,6 +261,12 @@ build_nir(enum kernel kernel)
       break;
    case KERNEL_COMBINE:
       combine_kernel(&b, x, y, dx, dy);
+      break;
+   case KERNEL_ALPHA:
+      value = alpha_blend(&b,
+         source32(&b, mapped(&b, ARG_COLUMN, mapped_index(&b, ARG_COLUMN, x)),
+                  mapped(&b, ARG_ROW, mapped_index(&b, ARG_ROW, y))),
+         destination32(&b, dx, dy));
       break;
    default:
       return NULL;

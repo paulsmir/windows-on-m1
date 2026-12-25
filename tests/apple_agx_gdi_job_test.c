@@ -259,6 +259,8 @@ static U32 index_of(const unsigned char *a, U32 axis, U32 n) {
 static U32 at_index(const unsigned char *a, U32 axis, U32 i) {
   return word(a, axis) + word(a, axis + 10u) * i;
 }
+static U32 near255(U32 n) { return (2u * n + 255u) / 510u; }
+static U32 byte_of(U32 v, U32 i) { return (v >> (8u * i)) & 255u; }
 static void run_kernel(U32 id, const unsigned char *a, U32 gx, U32 gy) {
   const U32 C = APPLE_AGX_GDI_ARG_COLUMN, R = APPLE_AGX_GDI_ARG_ROW;
   const U32 p[4] = {word(a, APPLE_AGX_GDI_ARG_P0), word(a, APPLE_AGX_GDI_ARG_P1),
@@ -302,6 +304,16 @@ static void run_kernel(U32 id, const unsigned char *a, U32 gx, U32 gy) {
           }
         break;
       }
+      case AppleAgxGdiKernelIdAlpha:
+        s = NEAR; o = load(d, 4u);
+        for (i = 0; i < 4u; ++i) {
+          U32 q = byte_of(s, i) * p[0], e;
+          e = p[1] ? near255(q) +
+                  near255((255u - near255(byte_of(s, 3u) * p[0])) * byte_of(o, i))
+                   : near255(q + (255u - p[0]) * byte_of(o, i));
+          v |= (e > 255u ? 255u : e) << (8u * i);
+        }
+        break;
       default: assert(!"kernel");
       }
       store(d, bytes, v);
@@ -653,6 +665,14 @@ static void add_stretch(int s, int d, U32 flags, U32 rects) {
   c->SrcIndex = (U32)s; c->DstIndex = (U32)d;
   c->Flags = flags; c->SrcPitch = surf[s].pitch;
 }
+static void add_alpha(int s, int d, U32 constant, int has, U32 rects) {
+  APPLE_AGX_GDI_CMD_ALPHABLEND *c = &add(3)->u.AlphaBlend;
+  c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 1);
+  source_box(s, &c->Src);
+  c->SrcIndex = (U32)s; c->DstIndex = (U32)d; c->SrcPitch = surf[s].pitch;
+  c->SourceConstantAlpha = (unsigned char)constant;
+  c->SourceHasAlpha = (unsigned char)has;
+}
 int main(void) {
   APPLE_AGX_GDI_TRANSLATION t;
   U32 i, k;
@@ -728,6 +748,41 @@ int main(void) {
     assert(total_launches == (APPLE_AGX_GDI_COMBINE_PIXELS == 1024u ? 19u : 3u));
   }
 
+  /* AlphaBlend */
+  for (k = 0; k < 4u; ++k) {
+    static const U32 constants[] = {255u, 0u, 128u, 1u, 254u, 77u};
+    start();
+    for (i = 0; i < 12u; ++i) add_alpha(1 + (int)(k & 1u), 0, constants[i % 6u], i / 6u, 2u);
+    t = run("AlphaBlend"); assert(!t.Refused);
+  }
+  /* Every source byte over every destination byte (surface 6 holds x in all
+   * channels but one, surface 7 holds y): the rounding is exact. */
+  surface(6, 256, 256, 4, 0);
+  for (k = 0; k < 12u; ++k) {
+    static const U32 constants[] = {255u, 254u, 200u, 128u, 3u, 1u};
+    static const BOX square = {0, 0, 256, 256};
+    APPLE_AGX_GDI_CMD_ALPHABLEND *c;
+    surface(7, 256, 256, 4, 0);
+    for (i = 0; i < 65536u; ++i) {
+      const U32 x = i % 256u, y = i / 256u;
+      U32 n;
+      for (n = 0; n < 4u; ++n) {
+        surf[6].want[y * surf[6].pitch + 4u * x + n] =
+            surf[6].now[y * surf[6].pitch + 4u * x + n] =
+            (unsigned char)(n == 1u ? 0u : x);
+        surf[7].want[y * surf[7].pitch + 4u * x + n] =
+            surf[7].now[y * surf[7].pitch + 4u * x + n] = (unsigned char)y;
+      }
+    }
+    start();
+    c = &add(3)->u.AlphaBlend;
+    c->Src = c->Dst = square; c->SubRects = &square; c->NumSubRects = 1u;
+    c->SrcIndex = 6u; c->DstIndex = 7u; c->SrcPitch = 0u;
+    c->SourceConstantAlpha = (unsigned char)constants[k % 6u];
+    c->SourceHasAlpha = (unsigned char)(k / 6u);
+    t = run("AlphaBlend, all bytes"); assert(!t.Refused);
+  }
+
   /* All together, in order: a later command sees what an earlier one wrote. */
   for (k = 0; k < 6u; ++k) {
     start();
@@ -735,6 +790,7 @@ int main(void) {
       case 0: add_bitblt(1, 0, 5u, rnd() & 255u, 1u + rnd() % 4u); break;
       case 1: add_fill(0, 7u, rnd() & 255u, 1u); break;
       case 2: add_stretch(1, 0, rnd() & 0x30003u, 1u); break;
+      case 3: add_alpha(1, 0, rnd() & 255u, (int)(rnd() & 1u), 1u); break;
       default: add(5); /* DXGK_GDIOP_ESCAPE: the driver ignores it */
     }
     t = run("mixed"); assert(!t.Refused);
