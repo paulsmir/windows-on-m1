@@ -111884,3 +111884,8 @@ EXP3279 HARDWARE NOTE 2026-12-25T01:16:25Z: exact time of the Portal 2 refusal, 
 - In between, from 57.8984, the system worker wrote other tables of the same process.
 - The log shows one touch, 0.16 ms before the refusal. The runtime reported the device removal 105 ms after it.
 - Correction to the budget line of the ACTUAL: budget records exist only at 56.747, 1.2 s before the refusal, for this process unchanged.
+
+EXP3279 HARDWARE NOTE 2026-12-25T01:20:13Z: what is new in 3120 and what may be old, and the rest of the suite.
+- Neither of the two unpredicted defects (RGBA primary refused, DWM crash with a D3D9Ex flip surface) has been run on 3119. The code of the first reads the same in 3119. So nothing says that 3120 introduced them.
+- Evidence copied to .local/handoff/dx-visible/evidence-dwm: the three WER reports of the DWM crashes and one older DWM report of 2026-12-24 13:46 with another code (c00001ad, offset 1eb74c). No DWM dump of these crashes exists, and the smoke run had no driver trace, so there are no UMD lines of dwm or of the flipex process.
+- By the architect's order the full set runs now on 3120 case by case without every flipex case: 37 names, list full-noflipex.txt, started 01:18:21Z. The loop stops if dwm restarts, on a GPU reset or if the suite cannot run.
