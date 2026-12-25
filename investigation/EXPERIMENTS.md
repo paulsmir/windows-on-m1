@@ -111971,3 +111971,38 @@ STOP: first bugcheck, reset or device removal: save the dump, back to 3120 with 
 No GPU reset is provoked, the display stays on. The owner allowed the bench to start Portal 2 through his Steam for this night.
 Run line: CAND_DIR=AGX-S121-080e9a96d-signed/package bash KIT-VIS3121-080e9a96d/promo-boot.sh 3281 3277 EXP3277-std bef3281body.txt (chain3281.sh, gates from chain3277.sh without the Defender step and the quiet loop, because nothing is timed).
 - Launcher launch-kbd3281.sh sha256 5a61c5134f962bed (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 20e499189.
+
+EXP3281 ACTUAL 2026-12-25T02:17:07Z: first run of 30.0.3121.0, ended early by a hang and restart of the Mac (restart 03:09 local), not by the guest.
+- Boot with Wom1PresentStagingOff=1: package bound, no reset, no BUGCHECK line. dxv smoke without flipex 01:46:14Z to 01:49:19Z: 16 of 16 results equal to 3120. Staging receipt all zero except 468 in word 6.
+- Value 0 and ordered restart (guest boot 01:50:07Z). d3d9 discard x8 1280x720 arm64: PASS, counter 29 to 75, own frame valid; 69 GPU queued, 0 converted, 0 skipped, 0 failed. The kernel lock of the staging surface works.
+- Smoke with value 0: 9 of 16 changed INVISIBLE to PASS (d3d9, d3d10, d3d11 blt windows), the other 7 equal to 3120. 724 queued, 256 converted, 0 skipped, 0 failed.
+- Full set without flipex: PARTIAL, last case 02:07:37Z. Compared with 3120:
+  - RESULTS 78 SAME 30 CHANGED 48
+  - d3d10-discard-borderless       arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d10-discard-win              arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d10-sequential-win           arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d11-discard-win              arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d11-sequential-win           arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-copy-a8-win               arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-copy-x8-win               arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-discard-a8-4x-win         arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-discard-a8-win            arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-discard-x8-4x-borderless  arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-discard-x8-4x-win         arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-discard-x8-a0-win         arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-discard-x8-borderless     arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9-discard-x8-win            arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9ex-copy-x8-win             arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+  - d3d9ex-discard-x8-win          arm64/x64/x86 INVISIBLE 0x00000000 transparent -> PASS 0x00000000 counter-advances
+- After the restart of the Mac the guest was still in the same boot (read 02:12:44Z): 4308 queued, 1522 converted, 0 skipped, 0 failed, dwm the same process as at boot, no new kernel dump. The Mac saw no USB device of the guest.
+- NOT RUN: 14 cases of the full set, RGBA, odd width and resize check, Portal 2. measure-map-publish not seen yet.
+- VERDICT: hypothesis 1 confirmed for the cases that ran; hypothesis 2 not tested.
+- Evidence: .local/experiments/EXP3281-vis, EXP3281b-vis (full.log to 03:08 local), EXP3281-games (dxv-on.out, evidence).
+
+EXP3282 HARDWARE BEFORE 2026-12-25T02:17:07Z: 30.0.3121.0 again, new boot, the rest of EXP3281 (architect order 2026-12-25).
+- Package AGX-S121-080e9a96d-signed (SHA256SUMS ffc64e8eb338d5d0e32a2b4561d887a61baa6238ec40ceee4ac40976464238aa) is installed already and not staged again. Pair m1n1 750619fa + Mu 170a91b4. Wom1PresentStagingOff=0. Base of the driver line STANDING 3119; recovery 3120 (BASE-3120-bench), emergency 3113.
+- SINGLE VARIABLE: none over EXP3281; a fresh boot with the host attached again. Contracts, hypotheses, RISK, PASS and STOP as in the EXP3281 BEFORE.
+- WHY THIS HYPOTHESIS: EXP3281 showed no skipped and no failed copy in 4308. Portal 2 is the only known reproduction of the late page-table entries.
+- WHAT IS STILL UNKNOWN: whether Portal 2 runs in full screen, and whether the USB link comes back at the restart.
+- STEPS: ordered restart; the 14 open cases; pixel check in RGBA8 and BGRA8 with eight sizes and resizes (WinPix); Portal 2 in a window, borderless, full screen at least 3 minutes.
+- Launch: EXP3282-games/reboot.sh, evidence .local/experiments/EXP3282-vis and EXP3282-games.
