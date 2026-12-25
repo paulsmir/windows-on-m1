@@ -517,3 +517,15 @@ as the datasheet draws them; not a direct observation of the playback words insi
 (1a, 1a' at -60 dB, 1b at -40 dB or lower). A word error (3) gives tens of percent already at -60 dB; a clean result at -40 dB
 leaves 1, or 2 at S only. There is no source-level fix to make before it: our plan equals the driver that plays music on
 this machine.
+
+### 9.1 The same question without a sound (2026-12-25)
+
+The measurement above needs -60 dB and a person. It does not have to: a word error sits before the amplifier's digital volume,
+so its shape is the same at -95.5 dB. There the tone is 0.35 LSB peak at the V sense, 20 times below the noise, and the energy
+sums of SpkSenseRcpt v2 cannot see it. Tone and capture share one bit clock, so SpkSenseRcpt v3 adds the chunks in phase:
+60 s resolve about 0.01 LSB. Sheet S-SILENT of `SPEAKER_SHEETS.md`, package 0.1.12.22 with the volume limit compiled to
+-95.5 dB. It confirms or rejects cause 3. Causes 1 and 2 still need the sitting.
+
+A third comparison with Asahi (`mca.c`, `macaudio.c`, `tas2770.c`) found no new difference. The two known ones stay: TDM_CFG2
+RX_SCFG 01 against the reset 00, and RX word length 32 against 24. Neither changes the decoded value on paper, so neither is
+changed without a measurement.

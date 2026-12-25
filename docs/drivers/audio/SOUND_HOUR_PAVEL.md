@@ -1,59 +1,57 @@
 # The sound hour: sheet for Pavel
 
-You need the wired headset with the microphone (four metal contacts on the plug). The other session does everything on the computer
-and tells you when each step starts. Everything is prepared and checked in silence before you sit down.
+Headphones already worked in November, so they get only a short check. The hour is for the **built-in speakers**.
+You need the wired headset (four metal contacts on the plug). The other session does everything on the computer and tells
+you when each step starts.
 
-**Stop word: "Стоп" or "Stop".** You can say it at any moment. The fastest stop with the headset is to pull out the plug.
+**Stop word: "Стоп" or "Stop".** You can say it at any moment.
 
-## Three rules
-
-1. The headset stays on the desk until a tone is announced. Windows can play its own sounds at any time.
-2. At every tone, hold the headset a few centimetres from your ear for the first second.
-3. In part 1 the built-in speakers must stay silent. If they make any sound: "Стоп".
-
-## Part 1: headset (about 25 minutes)
+## Part 1: headphones, 5 minutes
 
 | # | You do | You should notice |
 |---|---|---|
-| 1 | Plug the headset in and leave it on the desk | "Headphones" appears in the Windows sound menu within a second or two |
-| 2 | Pull it out, wait 5 seconds, plug it in again | the entry goes away and comes back |
-| 3 | Check that the Windows volume is at 20 % | - |
-| 4 | Tone, 10 seconds: first second away from the ear | a quiet, even beep |
-| 5 | Say: heard or not, even or not, click at the start or the end | - |
-| 6 | Play music in the browser for 10 minutes. Raise the volume slowly to what you like | clean sound without gaps |
-| 7 | Record your voice for 30 seconds, then play it back | your voice, maybe quiet: the microphone level was never judged |
+| 1 | Plug the headset in, leave it on the desk | "Headphones" appears in the Windows sound menu |
+| 2 | Tone, 10 seconds: hold the headset away from the ear for the first second | an even beep, as in November |
+| 3 | Play music in the browser for 2 minutes | clean sound without gaps |
+| 4 | Pull the headset out and leave it out | "Headphones" goes away |
 
-After step 6 the headphones work. Everything after that is extra.
+The speakers must stay silent in this part. If they make any sound: "Стоп".
 
-## Part 2: speakers (about 20 minutes, only if the silent safety runs have passed)
+## Part 2: speakers, about 40 minutes
 
-The computer restarts once, about 5 minutes. Take the headset out. **The loudest step is -40 dB; the driver itself cannot go
-above -30 dB.** If the driver stops answering, the layer below Windows switches the speakers off within about a third of a
-second.
+The computer restarts once, about 5 minutes. **This part takes place only if the silent speaker checks have passed before you
+come.** The driver cannot play louder than -30 dB, the level of November. If the driver stops answering, the layer below
+Windows switches the speakers off within about a third of a second.
 
-| # | What happens | You should notice |
-|---|---|---|
-| 1 | A test at the lowest step, 10 seconds | nothing, or almost nothing |
-| 2 | Tone at -60 dB, 10 seconds | very quiet or nothing. Say if it is an even tone or a buzz |
-| 3 | Tone at -40 dB, 10 seconds, only if step 2 was clean | a quiet, even tone |
+Sit in front of the Mac, about half a metre away. Put your phone next to it with a voice recorder running.
 
-In November the speaker tone sounded "electric". If it does again, that is a result, not your mistake: we stop and the
-measurement of step 2 shows where to look. There will be no music from the speakers in this hour.
+| # | What happens | You should notice | Say |
+|---|---|---|---|
+| 1 | Tone at the lowest step, 10 seconds | nothing | anything you hear |
+| 2 | Tone at -60 dB, 10 seconds | very quiet or nothing | even tone or buzz |
+| 3 | Tone at -40 dB, 10 seconds, only if the measurement of step 2 was clean | a quiet tone | even tone or buzz |
+| 4 | Tone at -30 dB, 5 seconds, only if step 3 was clean. This is the November tone | a clear tone, somewhat loud | the same "electric" sound as in November, or not |
+| 5 | Music at -30 dB, 1 minute, only if step 4 was accepted | music, thin and without bass | clean, or rough |
+| 6 | Left speaker alone, then right alone | the sound changes side | which side sounds first; whether one is rougher |
+
+- The tone may sound sharp even when everything is right: these speakers have no sound correction yet.
+- If the tone is rough again, that is a result. The measurement of the same seconds then shows whether the amplifier or the
+  speaker itself makes it.
+- No step is louder than step 4.
 
 ## If something goes wrong
 
-| You notice | It means | What to do |
-|---|---|---|
-| No "Headphones" after plugging in | the jack was not detected | pull the plug, plug it in once more, then say so |
-| Loud, harsh or endless sound | a fault in the sound path | pull the plug, or "Стоп" |
-| Gaps in the music | sound data comes too late | keep it playing, say the time: we read the counters |
-| Sound from the speakers in part 1 | must not happen | "Стоп", the hour ends |
-| Blue screen or frozen picture | the driver or the new start image failed | touch nothing and say so. The usual system starts again in about 5 minutes |
-| The Mac does not come back after a minute | it needs a restart by hand | only when asked: hold the power button 10 seconds, wait 5 seconds, press it once |
+| You notice | What to do |
+|---|---|
+| Louder than announced, harsh or endless sound | "Стоп" |
+| A smell, or a rattling speaker | "Стоп", the hour ends |
+| No "Headphones" after plugging in | plug it in once more, then say so |
+| Blue screen or frozen picture | touch nothing and say so. The usual system starts again in about 5 minutes |
+| The Mac does not come back after a minute | only when asked: hold the power button 10 seconds, wait 5 seconds, press it once |
 
-**The way back is always the same:** the usual start images without sound. They are not changed by this hour, and nothing is
-written to the start partition.
+The way back is always the usual start images. Nothing is written to the start partition in this hour.
 
 ## Afterwards, your decision
 
-If part 1 was good: shall sound be part of every start? That changes the usual start images, so it needs your own yes.
+Shall the headphones be part of every start again? That changes the usual start images, so it needs your own yes. Speakers
+stay out of the usual start until their protection has passed its own tests.

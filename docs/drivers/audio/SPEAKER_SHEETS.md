@@ -379,6 +379,9 @@ the machine for S2 and later.
 
 ## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.21; architect order after EXP2780)
 
+**Update 2026-12-25:** S-SILENT (below) runs first. The sitting then uses package **0.1.12.23** (stage S), which is 0.1.12.21
+plus the coherent sums of S-SILENT. All lines of this sheet stay as they are. 0.1.12.21 was never run.
+
 - **WHY THIS HYPOTHESIS:**
   1. EXP2780 (0.1.12.19, 1a) proved that the capture works: 203 chunks, 48000.1 frames/s, ADMAC errors 0,
      read-backs as written, playback and headphones undisturbed.
@@ -436,6 +439,50 @@ the machine for S2 and later.
   - a fundamental outside +-6 dB.
 - **Rollback:** as S-SENSE: stop playback; `SpeakerProtection` = 0 and restart the device; a hung guest: m1n1's lease
   drops SDZ within 250 ms + 50 ms, then the operator card's hang procedure; reinstall 0.1.12.19 or the default package.
+
+## S-SILENT: does the amplifier receive the right words? (package 0.1.12.22, stage `silent`; nobody present)
+
+One question, **nothing audible**, no person needed. It replaces the -60 dB step of S-SENSE v2 as the first test of the
+harsh tone of EXP2770, and it can be repeated after every change.
+
+- **WHY THIS HYPOTHESIS:**
+  1. After EXP2772, EXP2774 and EXP2780 only one digital place is unproven: the words as the amplifier itself reads them
+     (`FIRST_SOUND_EXP2770_ANALYSIS.md`, second section 9). A word read one bit late is doubled and wrapped. That is the
+     only mechanism found that is loud and harsh at once.
+  2. Such an error sits **before** the amplifier's digital volume. Its shape is therefore the same at the lowest step.
+  3. The tone and the V/I capture share one bit clock (EXP2780: 48000.1 frames/s) and a chunk holds exactly 50 periods. So
+     chunks can be added in phase. At -95.5 dB the V sense should show 0.35 LSB peak under 8 LSB rms of noise; 60 s in
+     phase resolve about 0.01 LSB. Host test: clean, one bit late, one bit early and no signal are told apart.
+- **Package:** `.local/experiments/AUDIO-SPK-0.1.12.22`, sys 8ddb79496552fec0469f6707a8227d3ed5149a972a3d046bf4a03862131d709a, with its
+  own decoder. The decoder was run on the builder with synthetic receipts (clean, one bit late,
+  one bit early, no signal, muted): each got its right line.
+- **Single variable:** what the receipt measures. Speaker, sense and headphone plans are those of 0.1.12.21.
+- **Why it cannot get loud:** the `silent` build compiles the volume ceiling to -95.5 dB (code 0xbf), one step above the
+  endpoint's minimum. Windows volume at 100 % changes nothing, and the write gate raises any louder code to it. A full-scale
+  tone is then 0.11 mV rms at the speaker, 65.5 dB below the November tone.
+- **Before:** m1n1 90d06dc0 + MUAUDSPK002, after checkpoints 1 to 3 of `SPEAKER_GUARD_DEEP_IDLE.md` have passed. Headset out.
+- **Steps** (about 10 minutes after the boot):
+  1. Install 0.1.12.22, `SpeakerProtection` = 1, restart the device. Gate: `SpkVolRcpt` shows `stage=2 (silent)` and
+     `ceilingCdB=-9550`. **Any other stage or ceiling: stop, play nothing.**
+  2. Set the endpoint to its maximum. `appliedCdB` must stay -9550.
+  3. The EXP2770 client, `spk.exe tone 60`: 1 kHz, 0 dBFS, float32, 48 kHz, shared mode, **60 s in one stream**. No other sound may play.
+  4. After the stop: decoder with `AA_SENSE_STEP=1s`. Record all `coherent` lines, `S-RCPT VERDICT`, `S-SHADOW VERDICT`.
+  5. Control in the same boot: the same 60 s with the endpoint **muted** (the driver then holds the amplifiers at -100 dB,
+     code 0xc8, and they stay on). Decoder with `AA_SENSE_LEVEL_DB=-100`. The fundamental must fall by 4.5 +-1.5 dB
+     against step 4. If it stays the same, the capture picks the tone up from the bus and not from the amplifier's output,
+     and step 4 proves nothing.
+- **Pass lines, stated now** (each V channel; level 0.35 LSB peak):
+
+| Line | Rule | Meaning and next step |
+|---|---|---|
+| WORDS CORRECT | fundamental within +-3 dB of the level, harmonics 2..10 below 30 % | the amplifier reads the sine correctly. The digital path is finished. Left: its output stage at level, or a correct tone heard as harsh. Pavel's hour starts at -60 dB |
+| WORD ERROR | harmonics above the fundamental and above 5 times the noise | cause found: the receive setting of the amplifier. The change is tested with this same silent sheet before anybody listens |
+| HALF LEVEL | -6 +-1.5 dB, harmonics below 30 % | word one bit early: a clean tone at half level. Same next step |
+| INCONCLUSIVE | anything else, or noise above 1/8 of the level | repeat once with 120 s, then report. No conclusion |
+
+- **What it cannot show:** faults that appear only at a higher level (limiter, output stage), and mechanical rattle.
+- **Stop:** as S-SENSE v2: FAULT, REVOKE class or HARD outcome, a rail hit in an ACTIVE chunk, `appliedCdB` above -9550.
+- **Rollback:** as S-SENSE v2.
 
 ## S2: sense mapping
 

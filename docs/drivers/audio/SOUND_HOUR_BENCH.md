@@ -3,22 +3,30 @@
 Pavel's own sheet is `SOUND_HOUR_PAVEL.md`. All images start from the Mac over USB. **Nothing in this file writes to the
 boot partition**; making sound permanent needs Pavel's own yes.
 
-## 1. Why Windows shows no audio device, and who does what
+## 1. Headphones: what worked, why it is gone, the shortest way back
 
-The standing pair (m1n1 750619fa, Mu 170a91b4) contains no audio: the firmware tables have no device APPL0006, and m1n1
-does not power the audio blocks, set the clock muxes or route the two interrupts. The headset does not matter for this.
+**It worked with these three parts together** (Pavel's ear in EXP2743, EXP2748 and EXP2754; automatic checks in EXP2757 and
+EXP2760; again beside the speaker build in EXP2780):
 
-| # | Missing | State | Who |
-|---|---|---|---|
-| 1 | m1n1 with the audio platform | **ready:** a41c5572 (section 2) | audio line, done |
-| 2 | Mu with APPL0006 | **ready:** MUAUDHP002, 9f3c60ca | audio line, done |
-| 3 | Audio package on the guest | last record (EXP2804, 2026-11-20): 0.1.12.15 bound, device absent, older packages 0.1.12.10 to 0.1.12.12 still in the store. **Today's state is unknown** | bench: read, then clean (step A) |
-| 4 | Boot order to run this pair | not given | architect |
-| 5 | Silent check of the pair, nobody listening | not run on the standing m1n1 line | bench |
-| 6 | Pavel with the 4-pole headset | - | Pavel |
-| 7 | Speakers: silent safety boots of the new guard image | not run | bench, architect's order for each |
+| Part | November | Today's standing set |
+|---|---|---|
+| m1n1 | audio platform built in: 3ed910f0, then c21d8254 | 750619fa: **built without it** |
+| Mu | MUAUD004 d9be25cb, with the device APPL0006 | 170a91b4: **no APPL0006 in the tables** |
+| Driver | 0.1.12.7, then 0.1.12.10, accepted: 0.1.12.12 | last record (EXP2804, 2026-11-20): 0.1.12.15 in the store, device absent. **Today's state is unknown** |
 
-The 0.1.12.12 driver needs no change and no build. The power domains need nothing from Windows: m1n1 turns them on.
+**It is not a driver defect.** The audio images were only ever started for audio experiments and never became the standing
+pair. Every later standing pair was built from sources without the audio switches. Without APPL0006 Windows has no device
+to show, whatever driver is installed.
+
+**Shortest way back, for good:**
+
+1. One silent boot of the ready pair a41c5572 + 9f3c60ca (section 4). It is today's standing source plus the audio parts.
+2. Pavel's 5-minute check.
+3. The same pair passes the usual test for a standing set together with the graphics driver.
+4. **Pavel's yes**, then the pair and driver 0.1.12.12 replace the standing ones. Before that, the guard of section 6.
+
+Who does what now: steps 1 and 3 need the architect's order, steps 2 and 4 need Pavel. Nothing is left to build for
+steps 1 to 3. The guard of section 6 is a small Mu change that does not exist yet.
 
 ## 2. Artifacts
 
@@ -34,7 +42,9 @@ The 0.1.12.12 driver needs no change and no build. The power domains need nothin
 | Speakers, silent first | m1n1 guard level (cannot release the amplifiers) | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-guard.macho` | 876f85290123c32936404876c8cbbc26839c74fb24cac88f3b74bcfb426888b6 |
 | Speakers | m1n1 release level | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-release.macho` | 90d06dc0548815cc8df5f064d0915115a8bfdd1ae06d343ac9a88255d2b20ce4 |
 | Speakers | Mu MUAUDSPK002 | `X/MUCOMBO001/artifact/J313_EFI-muaudspk002.fd` | 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1 |
-| Speakers | driver 0.1.12.21 | `A/experiments/AUDIO-SHADOW-0.1.12.21` | sys 80b805ed3d0851284c85ea0cdd786a6985495dbb1db802c851068a73ce92bf94 |
+| Speakers, line 3 (silent) | driver **0.1.12.22**, limit -95.5 dB | `A/experiments/AUDIO-SPK-0.1.12.22` | sys 8ddb79496552fec0469f6707a8227d3ed5149a972a3d046bf4a03862131d709a |
+| Speakers, with Pavel | driver **0.1.12.23**, limit -30 dB, same source | `A/experiments/AUDIO-SPK-0.1.12.23` | sys 8aafe109c0b81ca054a39d5131bc4cecea4a862ce082a8172d47187256b4f193 |
+| Speakers | decoder for both packages | `d0-receipt-decode.ps1` in either folder | c880fb91c7d1573a5fe93669f94df684d48ea3b762ecb5f9a4b042368c428d11 |
 
 - **Client:** headset boots use the standing proxyclient. Speaker boots use `X/m1n1-integration/sdz-chain/b3/pc` with
   `WOM1_APGPIO_FILTER=1`: compared today, it is the standing client plus only the lines of the pin filter.
@@ -72,28 +82,66 @@ reads that list needs the audio pair added for these boots; the graphics code in
   `BEFORE_TEXTS.md`. Pass: ADMAC errors 0, 37.5 completions per second, wasapi-glitch v3 pass. Read `maxIsrToDpcUs` first:
   deep idle and the performance-state code are new against November (497 us then). Afterwards `ForceJackPlugged` = 0 and
   restart the device.
-- **E. Only when the speakers shall follow:** section 5.
+- **E. Speakers:** section 5.2, all three lines before Pavel comes.
 
 If B, C or D fails, Pavel does not need to come.
 
-## 5. Speakers: what must pass first
+## 5. Speakers
 
-The November speaker pair (4acb7e00 + f839992a) is **not** proposed: it predates the current graphics broker, and 3119 is
-validated on 750619fa + 170a91b4 only. The replacement is the same guard on the standing m1n1. It passed host tests only.
-Each line needs its own order. No line makes a sound.
+### 5.1 Where it stands
 
-1. Guard level 876f8529 + MUAUDSPK002: `SPEAKER_GUARD_DEEP_IDLE.md` section 6, checkpoint 1. This image cannot release the
-   amplifiers. Expected budget as in November (64/15); a different number is a stop.
-2. Release level 90d06dc0 + MUAUDSPK002: S1/B3 of `SPEAKER_SHEETS.md` with 0.1.12.15 (`A/handoff/night-20261117/drv-audio-pkg-8d360d0a`),
-   then checkpoints 2 and 3. The volume stays at the floor.
-3. Package 0.1.12.21, step 1a (lowest volume step, register check): needed before any audible run.
+| Part | State | Evidence |
+|---|---|---|
+| Clocks, link, slots, DMA | work; every register holds the planned value; Linux differs in two fields of TDM_CFG2 that do not change the decoded value | EXP2772, EXP2774, EXP2780 |
+| Amplifiers: power, start, volume, gain | work on both; no fault flag | EXP2768, EXP2770, EXP2774 |
+| Volume limit | held at the amplifier | EXP2770: 0x3c read back on both |
+| **Clean sound** | **failed.** The 1 kHz tone at -30 dB was harsh, "like a bare wire". Cause open | EXP2770 |
+| Measuring the amplifier's own output | capture works, never used on a visible signal | EXP2780 |
+| Protection by temperature model | written, tested on the host, **never run** | 0.1.12.21, 7b136e086 |
+| Mute from below Windows, November line | passed the silent chain up to the release image | EXP2758 to EXP2768 |
+| Mute from below Windows on today's m1n1 with deep idle | written, **never run** | 4e261f5a |
+| Pause and resume, headphones after speakers, sense mapping, sound with a live model, loss of the measurement | never run | S-FS steps 6 and 7, S2, S3, S4 |
+| Louder than -30 dB, sound correction, use without a person | not allowed, not built | - |
 
-Lines 1 and 2 are two boots with 20 minutes of measurement in the first. If they have not passed before Pavel sits down,
-**the hour is headset only**.
+Excluded as cause of the harsh tone: sample format, gaps in the data, clock rate, slot and polarity registers. Still possible:
+the amplifier reads the words wrongly, its output stage, or a correct tone that sounds harsh on small speakers without
+correction. The next step separates the first from the other two, without a sound.
 
-With Pavel: sheet S-SENSE v2 of `SPEAKER_SHEETS.md`: 1a again, then -60 dB, then -40 dB at most. The driver's compiled
-ceiling is -30 dB and the sitting stays below it. In November the speaker tone was harsh (EXP2770) and the cause is open:
-the -60 dB step decides, and more than 30 % distortion there ends the speaker part.
+### 5.2 Silent, without Pavel (each line needs the architect's order)
+
+| # | Boot | What | Pass | Time |
+|---|---|---|---|---|
+| 1 | m1n1 876f8529 + MUAUDSPK002, no speaker driver | mute guard with deep idle; this image **cannot** switch the amplifiers on | `SPEAKER_GUARD_DEEP_IDLE.md` section 6, checkpoint 1; budget as in November (64/15), another number is a stop | 25 min |
+| 2 | m1n1 90d06dc0 + MUAUDSPK002, driver 0.1.12.15 (`A/handoff/night-20261117/drv-audio-pkg-8d360d0a`) | amplifiers on, volume at the floor, no data | S1/B3 of `SPEAKER_SHEETS.md`, then checkpoints 2 and 3 | 25 min |
+| 3 | the same boot, driver **0.1.12.22 (stage silent)** | **S-SILENT:** do the amplifiers read the right words? | sheet S-SILENT: WORDS CORRECT on both sides | 15 min |
+
+- Line 3 plays a tone at -95.5 dB. The volume limit is compiled in, so it stays there even with Windows at 100 %. In November
+  Pavel heard nothing at -68 dB.
+- It is still a powered amplifier with nobody in the room. The rule is "no unattended sound", and this is not audible, but
+  **the architect decides whether it may run unattended.**
+- If line 3 says WORD ERROR, the cause is found. The fix gets a new package and the same silent test before anybody listens.
+
+### 5.3 With Pavel
+
+Driver **0.1.12.23 (stage S)**: the same source as 0.1.12.22 with the -30 dB limit. Sheet S-SENSE v2 for the first three steps.
+
+| Pavel's step | Decoder | Go on only if |
+|---|---|---|
+| 1, lowest step | `AA_SENSE_STEP=1a` | PASS |
+| 2, -60 dB | `1a1` | "not distorted" |
+| 3, -40 dB | `1b`, `AA_SENSE_LEVEL_DB=-40` | CLEAN, level within 3 dB, shadow model without a fault |
+| 4, -30 dB, 5 s | `1b`, `AA_SENSE_LEVEL_DB=-30` | CLEAN, no fault flag, **and** Pavel accepts |
+| 5, music at -30 dB, 1 min | receipts only | no fault, no revoke |
+| 6, left, right | receipts only | - |
+
+How to read step 4, together with the phone recording:
+
+| Measured at the amplifier | Pavel hears | Conclusion |
+|---|---|---|
+| clean | harsh | the amplifier is right. Speaker, enclosure or missing correction. Next: correction filters as in Asahi, no driver bug |
+| clean | even | November's tone was a matter of level or of that boot. Next: S2 to S4 |
+| distorted | harsh | the amplifier's output stage at this level. Next: its limiter and supply registers |
+| distorted | even | the measurement is wrong. Stop and check the sense scale |
 
 ## 6. Crash risk at first start: result of the review
 
