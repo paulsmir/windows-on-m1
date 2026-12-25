@@ -112443,3 +112443,17 @@ WHAT IS STILL UNKNOWN: whether the exact value 0 reaches the driver in a real pr
 CONFIRMED: line 0 0 and less than 58 frames per second. REJECTED: line 1 1, or 0 0 without the loss. FAILURE: reset, 4101, bugcheck, dead desktop.
 RECOVERY: none needed, nothing is changed in Windows; way back for the package is 3122 with the variable at 1. STANDING stays 3119, 3113 only in an emergency.
 Run: experiments/EXP3294-gw0/one.sh, run functions of the sealed kit KIT-STD3123-0bc88ffac. Evidence experiments/EXP3294-gw0/evidence.
+
+EXP3294 HARDWARE ACTUAL 2026-12-25T08:04:06Z: with APPLE_AGX_D3D12_GPU_WAIT=0 in the process 3123 ran at 55.250 frames per second, and the driver line ends with 0 0. Confirmed.
+- Run 08:00:06Z to 08:03:29Z, VALID, start memory 4367 MB. Reference in the same boot without the variable: 62.965, 62.870, 62.765, mean 62.867. The wait is worth 7.6 frames per second; without it the run is 12.1 % slower.
+- One run, no pair; the difference is far above the spread of the three reference runs (0.2). It agrees with EXP3289 on 3122 (11.6 % slower).
+- No reset, no 4101. Nothing was changed in Windows.
+Evidence: experiments/EXP3294-gw0/one.out and evidence. Verdict: the way back for a single process works in a real program.
+
+EXP3295 HARDWARE BEFORE 2026-12-25T08:04:06Z: Wi-Fi driver 0.1.77.0 over 0.1.76.0 in the running boot of EXP3293 (GPU 30.0.3123.0, m1n1 750619fa + Mu 170a91b4), no restart of Windows. Sheet handoff/wifi-bt/WIFI-NEXT-SHEET.md (sha256 cf4e369a), script run770/wifi770.sh (sha256 14187e80), package BCMWLAN-W5770-d3128a77d-signed (sys 8f52509b).
+Arms, one variable each: A1 0.1.77.0 with both switches off; B TxEarlyDone=1; C TxBellBatch=32; A2 both off. Two speed rounds each over Wi-Fi to the Mac.
+WHY THIS HYPOTHESIS: EXP3291 stopped because the driver empties the key from which it read the switches; 0.1.77.0 reads them from the service key Parameters. EXP3275 and EXP3291 had 255 packets in flight and one doorbell per packet.
+HYPOTHESIS: A1 is as fast as in EXP3291; B is taken and lets more than 255 packets fly; C is taken and writes far fewer doorbells at the same speed.
+WHAT IS STILL UNKNOWN: neither switch was ever on in hardware, so B and C are first runs of that code.
+STOP: device not OK, switch not taken, no connect in 3 attempts, wrong receipt, TxRescues, DataTxBadId or StallEpisodes above 0, an SError or bugcheck line, lost saved network. The script then restarts the device with both switches off.
+RECOVERY: 0.1.76.0 (BCMWLAN-W5760-d1e4076ed-signed). If the guest is lost during a device start in B or C, delete TxEarlyDone and TxBellBatch from the service key Parameters after the next boot. fMinimizeConnections stays unchanged. The speeds are compared inside the run only.
