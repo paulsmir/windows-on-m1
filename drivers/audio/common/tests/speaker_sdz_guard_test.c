@@ -487,7 +487,11 @@ static void TestProbe(void)
     struct sdzp p;
     struct sdzp_probe pr;
     struct sdzp_rcpt rc;
+#ifdef GUARD_SECONDARY_TICK /* m1n1 since the cadence fix also takes the secondaries' tick */
+    struct hv_sdzg_facts fa = hv_sdzg_launch_facts(true, 0, 0, true, 5000, 5000, 5000, 8);
+#else
     struct hv_sdzg_facts fa = hv_sdzg_launch_facts(true, 0, 0, true, 5000, 5000, 8);
+#endif
 
     Setup(&p, &fa);
     rt_run(&g_rt, &g_f, MS(5));

@@ -241,6 +241,8 @@ class AppleAudioCoreTests(unittest.TestCase):
         root = _guard_root()
         if root is None:
             self.skipTest("m1n1 SDZ guard worktree not present (set AA_M1N1_GUARD_ROOT)")
+        header = (root / "src" / "hv_apple_audio_guard.h").read_text()
+        tick = ["-DGUARD_SECONDARY_TICK"] if "secondary_tick_hz" in header else []
         with tempfile.TemporaryDirectory() as d:
             for level, defs, want in (("release", ["-DHV_APPLE_AUDIO_SDZ_RAISE"], "level RELEASE"),
                                       ("lease", ["-DHV_APPLE_AUDIO_SDZ_RAISE", "-DAA_SPK_STAGE_SILENT", "-DAA_SPK_GUARD_TEST"],
@@ -248,7 +250,7 @@ class AppleAudioCoreTests(unittest.TestCase):
                                       ("guard", [], "level GUARD")):
                 exe = Path(d) / ("sdzg_" + level)
                 subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(COMMON / "include"),
-                                "-DHV_APPLE_AUDIO_GUARD_HOST_TEST", *defs,
+                                "-DHV_APPLE_AUDIO_GUARD_HOST_TEST", *tick, *defs,
                                 "-I", str(root / "src"), "-I", str(root / "tests"),
                                 str(COMMON / "tests" / "speaker_sdz_guard_test.c"), *SOURCES,
                                 str(root / "src" / "hv_apple_audio_guard.c"), "-o", str(exe)],

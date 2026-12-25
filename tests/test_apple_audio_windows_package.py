@@ -395,6 +395,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\bAmpBusRead\b", glue)), 2)
         self.assertEqual(len(re.findall(r"\bAmpBus\(Ctx\)", glue)),
                          glue.count("SsAmpExecute(") + glue.count("SsAmpRead(") + glue.count("SsB3Prepare(") +
+                         glue.count("SsLeaseTest(") +
                          glue.count("SsReadBackBefore(") + glue.count("SsReadBackInit(") + glue.count("SsReadBackAfter("))
         # the amp bus exists only in the speaker build
         hdr = (WIN / "include" / "apple_audio_device.h").read_text()

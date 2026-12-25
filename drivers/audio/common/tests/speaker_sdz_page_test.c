@@ -1285,18 +1285,21 @@ static void TestB3Prepare(void)
 
 #ifdef AA_SPK_GUARD_TEST
 /* Guard checkpoints 2 and 3 (SPEAKER_GUARD_DEEP_IDLE.md section 6): test package only, stage silent. */
-static int g_gt_expire = 1; /* the page ends the lease itself, as m1n1's poll does */
-static unsigned g_gt_page_n; /* page accesses seen when the long wait began / ended */
+static uint8_t g_gt_expire = SDZP_R_EXPIRED; /* why the page ends the lease at its deadline, as m1n1's poll does; 0 = never */
+static unsigned g_gt_page_n;      /* page accesses seen so far */
+static uint32_t g_gt_quiet, g_gt_quiet_max; /* waited since the last page access; the longest such stretch */
 static void GtDelay(void *ctx, uint32_t us)
 {
     struct fake *f = g_io.ctx;
-    if (us > 100000u)
-        g_gt_page_n = f->n;
+    if (f->n != g_gt_page_n)
+        g_gt_quiet = 0;
+    g_gt_page_n = f->n;
     BusDelay(ctx, us);
+    g_gt_quiet += us;
+    if (g_gt_quiet > g_gt_quiet_max)
+        g_gt_quiet_max = g_gt_quiet;
     if (g_gt_expire && f->state == SDZP_GRANTED && f->now >= f->lease_end)
-        FRevoke(f, SDZP_R_EXPIRED);
-    if (us > 100000u)
-        CHECK(f->n == g_gt_page_n);
+        FRevoke(f, g_gt_expire);
 }
 static const struct ss_amp_bus g_gt_bus = {BusRead, BusWrite, GtDelay, BusNow, &g_bus};
 
@@ -1308,7 +1311,10 @@ static void TestLeaseTest(void)
     unsigned i, silent;
 
     B3Setup(&ss, &f, 0);
+    g_gt_page_n = f.n;
+    g_gt_quiet = g_gt_quiet_max = 0;
     CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == 0);
+    CHECK(g_gt_quiet_max >= SS_GT_SILENT_US); /* one unbroken stretch: a page read would itself end the lease */
     CHECK(r.version == SS_GT_RCPT_VERSION && r.which == SS_GT_LEASE && r.stage == AA_SPK_STAGE_ID);
     CHECK(r.result == SS_GT_OK && r.release == SDZP_OK);
     CHECK(r.dvc[0] == TAS2770_DVC_LOCK_FLOOR && r.dvc[1] == TAS2770_DVC_LOCK_FLOOR); /* never above the floor */
@@ -1328,14 +1334,15 @@ static void TestLeaseTest(void)
     g_gt_expire = 0;
     CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_NOT_EXPIRED && r.end_low == 0u);
     CHECK(f.state == SDZP_LOW && !ss.page.granted);
-    g_gt_expire = 1;
-    /* another reason is not a pass (a host session, say) */
+    /* low, but for another reason: not a pass */
     B3Setup(&ss, &f, 0);
-    g_gt_expire = 0;
-    {
-        CHECK(SsLeaseTest(&ss, NULL, &r) == -1 && r.result == SS_GT_NOT_ALLOWED && f.state == SDZP_LOW && f.generation == 0u);
-    }
-    g_gt_expire = 1;
+    g_gt_expire = SDZP_R_LINK_OFF;
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_OTHER_REASON && r.end_low == 1u &&
+          r.end_reason == SDZP_R_LINK_OFF && f.state == SDZP_LOW && !ss.page.granted);
+    g_gt_expire = SDZP_R_EXPIRED;
+    /* no bus: nothing granted */
+    B3Setup(&ss, &f, 0);
+    CHECK(SsLeaseTest(&ss, NULL, &r) == -1 && r.result == SS_GT_NOT_ALLOWED && f.state == SDZP_LOW && f.generation == 0u);
     /* refused grant: no amp access */
     B3Setup(&ss, &f, SDZP_R_AMP_BUS);
     i = g_bus.writes;
