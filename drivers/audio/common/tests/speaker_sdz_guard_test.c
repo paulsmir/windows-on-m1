@@ -576,8 +576,52 @@ static void TestMalformedDrop(void)
 }
 #endif
 
+#if defined(AA_SPK_GUARD_TEST) && defined(HV_APPLE_AUDIO_SDZ_RAISE)
+#include "speaker_supervisor.h"
+extern const struct aa_machine *const g_aa_machines[];
+/* Checkpoint 2 against m1n1's own guard: the driver goes silent, m1n1 alone ends the grant. */
+static uint32_t g_lt_reg[2][256];
+static uint64_t g_lt_high, g_lt_low;
+static int LtRead(void *c, uint32_t a, uint32_t r, uint32_t *v) { (void)c; *v = g_lt_reg[a & 1u][r & 0xffu]; return 0; }
+static int LtWrite(void *c, uint32_t a, uint32_t r, uint32_t v) { (void)c; g_lt_reg[a & 1u][r & 0xffu] = v; return 0; }
+static uint64_t LtNow(void *c) { return GNow(c) / 10u; }
+static void LtDelay(void *c, uint32_t us)
+{
+    uint64_t end = GNow(c) + (uint64_t)us * 10u, t;
+    if (!g_lt_high && g_rt.g.state == HV_SDZG_GRANTED)
+        g_lt_high = GNow(c);
+    for (t = GNow(c); t < end; t += 10000u) { /* 1 ms steps: when the pin really goes low */
+        RunTo(t + 10000u);
+        if (g_lt_high && !g_lt_low && g_rt.g.state != HV_SDZG_GRANTED)
+            g_lt_low = GNow(c);
+    }
+}
+static const struct ss_amp_bus g_lt_bus = {LtRead, LtWrite, LtDelay, LtNow, NULL};
+
+static void TestLeaseEndsWithoutTheDriver(void)
+{
+    static struct ss_ctx ss;
+    struct hv_sdzg_facts facts = Facts(true, true, true);
+    struct ss_gt_rcpt r;
+    struct sdzp p;
+
+    Setup(&p, &facts);
+    memset(&ss, 0, sizeof(ss));
+    CHECK(SsPrepare(&ss, g_aa_machines[0], 0, 0, GNow(NULL)) == 0 && SdzpAttach(&ss.page, &g_io) == 0);
+    RunTo(GNow(NULL) + SDZP_MS(20));
+    CHECK(SsLeaseTest(&ss, &g_lt_bus, &r) == 0);
+    CHECK(r.result == SS_GT_OK && r.end_reason == SDZP_R_EXPIRED && r.end_low == 1u);
+    CHECK(g_lt_high && g_lt_low && g_lt_low - g_lt_high <= SDZP_MS(260));
+    CHECK(g_rt.g.state == HV_SDZG_LOW && g_rt.g.revokes == 1u);
+    After();
+}
+#endif
+
 int main(void)
 {
+#if defined(AA_SPK_GUARD_TEST) && defined(HV_APPLE_AUDIO_SDZ_RAISE)
+    TestLeaseEndsWithoutTheDriver();
+#endif
 #ifdef HV_APPLE_AUDIO_SDZ_RAISE
     TestCycle();
     TestMalformedDrop();

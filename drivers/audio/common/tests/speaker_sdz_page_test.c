@@ -1283,6 +1283,144 @@ static void TestB3Prepare(void)
     CHECK(SsB3Prepare(&ss, NULL, 1, &r) == -1 && r.result == SS_B3_NOT_ALLOWED && f.state == SDZP_LOW);
 }
 
+#ifdef AA_SPK_GUARD_TEST
+/* Guard checkpoints 2 and 3 (SPEAKER_GUARD_DEEP_IDLE.md section 6): test package only, stage silent. */
+static int g_gt_expire = 1; /* the page ends the lease itself, as m1n1's poll does */
+static unsigned g_gt_page_n; /* page accesses seen when the long wait began / ended */
+static void GtDelay(void *ctx, uint32_t us)
+{
+    struct fake *f = g_io.ctx;
+    if (us > 100000u)
+        g_gt_page_n = f->n;
+    BusDelay(ctx, us);
+    if (g_gt_expire && f->state == SDZP_GRANTED && f->now >= f->lease_end)
+        FRevoke(f, SDZP_R_EXPIRED);
+    if (us > 100000u)
+        CHECK(f->n == g_gt_page_n);
+}
+static const struct ss_amp_bus g_gt_bus = {BusRead, BusWrite, GtDelay, BusNow, &g_bus};
+
+static void TestLeaseTest(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    struct ss_gt_rcpt r;
+    unsigned i, silent;
+
+    B3Setup(&ss, &f, 0);
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == 0);
+    CHECK(r.version == SS_GT_RCPT_VERSION && r.which == SS_GT_LEASE && r.stage == AA_SPK_STAGE_ID);
+    CHECK(r.result == SS_GT_OK && r.release == SDZP_OK);
+    CHECK(r.dvc[0] == TAS2770_DVC_LOCK_FLOOR && r.dvc[1] == TAS2770_DVC_LOCK_FLOOR); /* never above the floor */
+    CHECK(r.silent_us >= SS_GT_SILENT_US && r.end_low == 1u && r.end_reason == SDZP_R_EXPIRED);
+    CHECK(f.state == SDZP_LOW && !ss.page.granted && f.generation == 1u);
+    CHECK(g_bus.reg[0][TAS2770_REG_PWR_CTRL] != TAS2770_PWR_CTRL_ACTIVE &&
+          g_bus.reg[1][TAS2770_REG_PWR_CTRL] != TAS2770_PWR_CTRL_ACTIVE);
+    /* one RELEASE, no RENEW, and nothing between the last amp access and the end of the wait */
+    for (i = 0, silent = 0; i < f.n && i < LOG_N; i++)
+        if (f.log[i].write && f.log[i].off == SDZP_REG_CTRL) {
+            CHECK((f.log[i].val & 0xfu) != SDZP_CTRL_RENEW);
+            silent += (f.log[i].val & 0xfu) == SDZP_CTRL_RELEASE;
+        }
+    CHECK(silent == 1u);
+    /* a guard that does NOT end the lease: reported, and the driver drops at once */
+    B3Setup(&ss, &f, 0);
+    g_gt_expire = 0;
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_NOT_EXPIRED && r.end_low == 0u);
+    CHECK(f.state == SDZP_LOW && !ss.page.granted);
+    g_gt_expire = 1;
+    /* another reason is not a pass (a host session, say) */
+    B3Setup(&ss, &f, 0);
+    g_gt_expire = 0;
+    {
+        CHECK(SsLeaseTest(&ss, NULL, &r) == -1 && r.result == SS_GT_NOT_ALLOWED && f.state == SDZP_LOW && f.generation == 0u);
+    }
+    g_gt_expire = 1;
+    /* refused grant: no amp access */
+    B3Setup(&ss, &f, SDZP_R_AMP_BUS);
+    i = g_bus.writes;
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_REFUSED && r.release_reason == SDZP_R_AMP_BUS &&
+          g_bus.writes == i);
+    /* a NAK in the init: dropped, no silent wait */
+    B3Setup(&ss, &f, 0);
+    g_bus.nak_amp = 1;
+    g_bus.nak_reg = TAS2770_REG_TDM_CFG2;
+    g_bus.nak_count = 1;
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_IO && f.state == SDZP_LOW && r.silent_us == 0u);
+    /* never with the speaker model on */
+    Up(&ss, &f, 0);
+    i = f.n;
+    CHECK(SsLeaseTest(&ss, &g_gt_bus, &r) == -1 && r.result == SS_GT_NOT_ALLOWED && f.n == i);
+}
+
+struct gt_clk { int on, offs, ons, fail_off, fail_on, revoke; };
+static int GtClock(void *ctx, int on)
+{
+    struct gt_clk *c = ctx;
+    unsigned a;
+    if (on ? c->fail_on : c->fail_off)
+        return -1;
+    c->on = on;
+    on ? c->ons++ : c->offs++;
+    for (a = 0; a < 2; a++)
+        g_bus.reg[a][TAS2770_REG_LAT_INT0] = on ? 0u : 4u; /* TDM clock error while the clock stands */
+    if (!on && c->revoke)
+        FRevoke(g_io.ctx, SDZP_R_LINK_OFF);
+    return 0;
+}
+
+static void MuteAndDrain(struct ss_ctx *ss, struct fake *f)
+{
+    struct aa_spk_ev e = SsSetUserVolume(ss, SS_LOCK_CDB);
+    CHECK(AaSpkEvent(&ss->model, &e) == 0);
+    (void)Drain(ss, f->now, NULL, NULL);
+}
+
+static void TestClockTest(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    struct ss_gt_rcpt r;
+    struct gt_clk c = {1, 0, 0, 0, 0, 0};
+    unsigned a;
+
+    Up(&ss, &f, 0);
+    if (AA_SPK_CEILING_ONLY) { /* the endpoint is not muted: the clock is not touched */
+        CHECK(!SsClockTestReady(&ss));
+        CHECK(SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == -1 && r.result == SS_GT_NOT_ALLOWED && c.offs == 0);
+    }
+    MuteAndDrain(&ss, &f);
+    CHECK(ss.held_dvc >= TAS2770_DVC_LOCK_FLOOR && ss.model.amp == AA_AMP_ACTIVE && SsClockTestReady(&ss));
+    CHECK(SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == 0);
+    CHECK(r.which == SS_GT_CLOCK && r.result == SS_GT_OK && c.offs == 1 && c.ons == 1 && c.on == 1);
+    CHECK(r.stopped_us >= SS_GT_STOP_US && r.stopped_us < 100000u && r.restored == 1u);
+    for (a = 0; a < 2; a++) {
+        CHECK(r.dvc[a] == TAS2770_DVC_LOCK_FLOOR);
+        CHECK(r.sample[SS_GT_BEFORE][a][0] == 0u && r.sample[SS_GT_STOPPED][a][0] == 4u && r.sample[SS_GT_SETTLED][a][0] == 0u);
+        CHECK(r.sample[SS_GT_SETTLED][a][2] == TAS2770_PWR_CTRL_ACTIVE);
+    }
+    /* m1n1 mutes on the stopped link: the clock comes back all the same */
+    c.revoke = 1;
+    CHECK(SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == -1 && r.result == SS_GT_IO && c.on == 1 && r.restored == 1u);
+    /* a clock that cannot be switched: reported; the restart is tried whatever happened */
+    Up(&ss, &f, 0);
+    MuteAndDrain(&ss, &f);
+    memset(&c, 0, sizeof(c));
+    c.on = 1;
+    c.fail_off = 1;
+    CHECK(SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == -1 && r.result == SS_GT_IO && c.ons == 1 && r.restored == 1u);
+    memset(&c, 0, sizeof(c));
+    c.fail_on = 1;
+    CHECK(SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == -1 && r.result == SS_GT_IO && r.restored == 0u);
+    /* a latched fault, no stream, no callback: not allowed */
+    ss.model.fault = 1;
+    CHECK(!SsClockTestReady(&ss));
+    B3Setup(&ss, &f, 0);
+    CHECK(!SsClockTestReady(&ss) && SsClockTest(&ss, &g_amp_bus, GtClock, &c, &r) == -1 && r.result == SS_GT_NOT_ALLOWED);
+    CHECK(SsClockTest(&ss, &g_amp_bus, NULL, NULL, &r) == -1);
+}
+#endif /* AA_SPK_GUARD_TEST */
+
 /* F-A2 (review track A item 2): the amp buses are touched only while m1n1 holds a grant for this
  * driver.  m1n1 grants a RELEASE only after its amp-bus plan action (I2C1 power) ran cleanly (D6), so a
  * grant is the fact that the left amp's controller is powered; the right amp follows the same rule.
@@ -1883,6 +2021,10 @@ int main(void)
     TestSupervisor();
     TestVolumeWrittenOnTransfer();
     TestB3Prepare();
+#ifdef AA_SPK_GUARD_TEST
+    TestLeaseTest();
+    TestClockTest();
+#endif
     TestAmpBusNeedsGrant();
     TestLinkAllowed();
     TestReceiptGateAndClock();

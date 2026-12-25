@@ -526,7 +526,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn("<AaSpkStageDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'S'\">"
                       "AA_SPK_STAGE_S=1;</AaSpkStageDefines>", proj)
         self.assertEqual(proj.count("AA_SPK_STAGE_S=1"), 1)
-        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)%(PreprocessorDefinitions)", proj)
+        self.assertIn("$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)$(AaSpkGuardTestDefines)%(PreprocessorDefinitions)", proj)
         self.assertNotIn("AA_SPK_STAGE_TEST_UNCAPPED", proj)
         # the silent stage: unattended checks with the amps on; the volume cannot leave the lowest step
         self.assertIn("<AaSpkStageDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'silent'\">"
@@ -540,6 +540,39 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertIn('#error "AA_SPK_STAGE_TEST_UNCAPPED is a host-test switch"', hdr)
         for f in SOURCES + list((WIN / "include").glob("*.h")):
             self.assertNotIn("AA_SPK_STAGE_TEST_UNCAPPED", f.read_text(), f.name)
+
+    def test_guard_test_switches(self):
+        # Checkpoints 2 and 3: a build property, off by default, only with the silent ceiling; one registry value,
+        # deleted before it is used (no arm when the delete fails); the lease test only with the speaker model off,
+        # the clock test only with it on; every line of it behind the define.
+        proj = (WIN / "AppleAudio.vcxproj").read_text()
+        self.assertIn("<AaSpkGuardTest Condition=\"'$(AaSpkGuardTest)' == ''\">false</AaSpkGuardTest>", proj)
+        self.assertIn("<AaSpkGuardTestDefines Condition=\"'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == "
+                      "'silent' And '$(AaSpkGuardTest)' == 'true'\">AA_SPK_GUARD_TEST=1;</AaSpkGuardTestDefines>", proj)
+        self.assertEqual(proj.count("AA_SPK_GUARD_TEST=1"), 1)
+        glue = SPEAKER_GLUE.read_text()
+        arm = glue[glue.index("static ULONG GuardTestTake("):]
+        arm = arm[:arm.index("\n}\n")]
+        self.assertIn('L"SpeakerGuardTest"', arm)
+        self.assertLess(arm.index("WdfRegistryQueryULong"), arm.index("WdfRegistryRemoveValue"))
+        self.assertIn("if (!NT_SUCCESS(WdfRegistryRemoveValue(key, &vTest)))", arm)
+        self.assertIn("Ctx->SpkGtLease = (gt == SS_GT_LEASE && on != 1u && b3 != 1u)", glue)
+        self.assertIn("Ctx->SpkGtClock = (gt == SS_GT_CLOCK && on == 1u)", glue)
+        self.assertEqual(glue.count("SsLeaseTest("), 1)
+        self.assertEqual(glue.count("SsClockTest("), 1)
+        for word in ("GuardTestTake", "SpkGtLease", "SpkGtClock", "SsLeaseTest", "SsClockTest", "SpeakerGuardTest"):
+            depth, inside = 0, []
+            for line in glue.splitlines():
+                if line.startswith("#if"):
+                    inside.append("AA_SPK_GUARD_TEST" in line)
+                elif line.startswith("#endif"):
+                    inside.pop()
+                elif word in line:
+                    self.assertTrue(any(inside), line)
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        self.assertIn("$p.SpkGuardTestRcpt", ps)
+        self.assertIn("'GUARD TEST VERDICT: '", ps)
+        self.assertNotIn("SpeakerGuardTest", (WIN / "AppleAudio.inf").read_text())
 
     def test_speaker_lock_bound_never_looser_than_asahi(self):
         # Architect 2026-11-17: lock_timeout + the driver protection timer <= 250 ms (Asahi's lock).

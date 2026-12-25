@@ -228,7 +228,8 @@ class AppleAudioCoreTests(unittest.TestCase):
         # supervisor's reaction to each class, against a fake layout-3 page.
         # Built at the floor and at S (the ceiling-only model holds CEIL after ACTIVE there).
         with tempfile.TemporaryDirectory() as d:
-            for defines in ([], ["-DAA_SPK_STAGE_SILENT"], ["-DAA_SPK_STAGE_S"]):
+            for defines in ([], ["-DAA_SPK_STAGE_SILENT"], ["-DAA_SPK_STAGE_S"],
+                            ["-DAA_SPK_STAGE_SILENT", "-DAA_SPK_GUARD_TEST"]):
                 exe = _build(d, "speaker_sdz_page_test.c", "sdzp" + "".join(defines), defines)
                 out = subprocess.run([str(exe)], text=True, capture_output=True)
                 self.assertEqual(out.returncode, 0, out.stderr[-2000:])
@@ -242,6 +243,8 @@ class AppleAudioCoreTests(unittest.TestCase):
             self.skipTest("m1n1 SDZ guard worktree not present (set AA_M1N1_GUARD_ROOT)")
         with tempfile.TemporaryDirectory() as d:
             for level, defs, want in (("release", ["-DHV_APPLE_AUDIO_SDZ_RAISE"], "level RELEASE"),
+                                      ("lease", ["-DHV_APPLE_AUDIO_SDZ_RAISE", "-DAA_SPK_STAGE_SILENT", "-DAA_SPK_GUARD_TEST"],
+                                       "level RELEASE"),
                                       ("guard", [], "level GUARD")):
                 exe = Path(d) / ("sdzg_" + level)
                 subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(COMMON / "include"),
@@ -254,6 +257,22 @@ class AppleAudioCoreTests(unittest.TestCase):
                 self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
                 self.assertIn(want, out.stdout)
                 self.assertIn("speaker_sdz_guard_test: ok", out.stdout)
+
+    def test_guard_test_code_only_with_the_silent_ceiling(self):
+        # The guard-checkpoint code (AA_SPK_GUARD_TEST) must not compile at a louder ceiling, and a build without it
+        # must not contain it.
+        src = str(COMMON / "src" / "speaker_supervisor.c")
+        with tempfile.TemporaryDirectory() as d:
+            for stage, ok in (([], False), (["-DAA_SPK_STAGE_S"], False), (["-DAA_SPK_STAGE_SILENT"], True)):
+                run = subprocess.run(CFLAGS + stage + ["-DAA_SPK_GUARD_TEST", "-c", src, "-o", str(Path(d) / "t.o")],
+                                     cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(run.returncode == 0, ok, run.stderr[-800:])
+                if not ok:
+                    self.assertIn("AA_SPK_GUARD_TEST needs the silent stage", run.stderr)
+            subprocess.run(CFLAGS + ["-DAA_SPK_STAGE_S", "-c", src, "-o", str(Path(d) / "s.o")], check=True, cwd=ROOT)
+            names = subprocess.run(["nm", str(Path(d) / "s.o")], check=True, capture_output=True, text=True).stdout
+            self.assertNotIn("SsLeaseTest", names)
+            self.assertNotIn("SsClockTest", names)
 
     def test_amp_write_gate(self):
         # SPEAKER_STAGE3 4.8: the write list equals the TAS2770 plans' ops, everything else refused
