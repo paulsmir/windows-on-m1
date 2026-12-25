@@ -112724,3 +112724,13 @@ EXP3302 OBSERVATION 2026-12-25T12:18:40Z: first run of 30.0.3126.0, sheet steps 
 - rotate-identities in the traced exclusive run: status 0, mixed 1 twice; no umd-deallocate-failure.
 - Addition: share-d3d11 x64 0x887a0005 as expected; overlay-d3d9 and render-d3d9 offline x86 end with 0x8876086c at stage 9, nothing compared.
 - Portal 2: recording was ready 11:44:04Z for 600 s, neither Steam nor the game was started.
+
+EXP3302 HARDWARE ACTUAL 2026-12-25T12:23:12Z: 30.0.3126.0 first run. Verdict for the Portal 2 fix: REJECTED, the crash at level load is unchanged. KEEP not run.
+- Portal 2, started by the owner 12:20:12Z on 3126 with driver trace (tag o3302b). It stopped at the level load; the process stays alive with one busy thread, no new crash dump.
+- Trace: measure-touch ok, then measure-envelope-publish 0x80004005 for VA 0x1133cb0000, 0x118 bytes, passed 0, reason 0x103 (NOT_RESIDENT), no valid pages in the pool or elsewhere; then reject-native-envelope c000000d as on 3123, reject-batch, device removed 887a0005.
+- The first failed call is earlier: one measure-d3d12-execute 0x80070057, 0.14 s before the refusal. EXP3303 had the same order on 3123. A causal link is not shown.
+- CPU visible pool: 311 MiB limit, 177 committed and 209 resident at the time, 20 s samples.
+- New receipts during the game: PrivateAcquireFailure c000009a at 2560x1600, PrivatePressure, PagingFailure.
+- System: no GPU reset, no 4101, no bugcheck, dwm 1316 unchanged.
+- Picture defect: the owner filmed the test case d3d11-flip-exclusive-1920x1080 at 13:17 local: a band of the clear colour moves through the bars in about half of the frames. The counter check cannot see it. Not known whether 3123 has it. In that run two rotations carry the mixed note, none a held slot.
+- Next: speaker checkpoint 1 (EXP3306) with 3126 bound; KEEP, traced games set and the band on 3123 later (architect).
