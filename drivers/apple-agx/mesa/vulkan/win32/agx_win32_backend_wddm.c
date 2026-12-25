@@ -11,7 +11,8 @@
  * Submission needs the switch AGX_VK_SUBMIT. Without it no context is made and
  * no thunk that submits is loaded. With "compute" a job goes to Windows only
  * after the KMD has answered two read-only questions: that every mapping is in
- * the page tables the GPU walks, and that it would accept the envelope. */
+ * the page tables the GPU walks, and that it would accept the envelope. With
+ * "render" also renders go; for each the KMD first lends memory of its own. */
 #include "agx_win32_backend.h"
 
 #include <errno.h>
@@ -23,6 +24,7 @@
 
 #include "apple_agx_g3_copy_abi.h"
 #include "apple_agx_g3_copy_query_receipt.h"
+#include "apple_agx_g3_private_abi.h"
 #include "apple_agx_g4_preflight.h"
 #include "render_win32_transport.h"
 
@@ -30,6 +32,8 @@
 #define STATUS_NO_MEMORY_     ((NTSTATUS)0xc0000017L)
 #define STATUS_RESOURCES_     ((NTSTATUS)0xc000009aL)
 #define STATUS_NO_VIDEO_      ((NTSTATUS)0xc01e0100L)
+#define STATUS_BUSY_          ((NTSTATUS)0x80000011L)
+#define STATUS_HARDWARE_      ((NTSTATUS)0xc0000483L)
 
 struct agx_win32_device {
    D3DKMT_HANDLE adapter, device, paging_queue, paging_sync;
@@ -435,7 +439,8 @@ submit_and_signal(struct agx_win32_device *device, uint64_t va, uint32_t size,
    return signal_job(device);
 }
 
-/* A read-only question to the KMD about this context. */
+/* A private call to the KMD about this context: the two questions, which change
+ * nothing, and the scenes. */
 static NTSTATUS
 ask(struct agx_win32_device *device, void *data, uint32_t size)
 {
@@ -454,7 +459,7 @@ ask(struct agx_win32_device *device, void *data, uint32_t size)
  * when the allocation is in its pool, which the paging fence does not tell.
  * *missing: not published, and a scheduled job may change that. */
 static int
-prove(struct agx_win32_device *device, const struct agx_win32_job *job,
+ask_mappings(struct agx_win32_device *device, const struct agx_win32_job *job,
       bool *missing)
 {
    const uint32_t limit = APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX;
@@ -513,6 +518,84 @@ prove(struct agx_win32_device *device, const struct agx_win32_job *job,
    return error;
 }
 
+static int
+wddm_prove(struct agx_win32_device *device, const struct agx_win32_job *job)
+{
+   bool missing;
+   int error;
+
+   if (!device->context)
+      return ENODEV;
+   error = ask_mappings(device, job, &missing);
+   if (error && missing) {
+      /* Page table updates can wait until the device is scheduled. An empty
+       * job, which the KMD completes on the CPU, schedules it. */
+      const APPLE_AGX_G4_TOUCH touch = {APPLE_AGX_G4_TOUCH_MAGIC, sizeof(touch)};
+      error = submit_and_signal(device, job->command_va, sizeof(uint32_t), &touch,
+                                sizeof(touch));
+      if (!error)
+         error = finish_within(device, device->value, FINISH_MS);
+      if (!error)
+         error = ask_mappings(device, job, &missing);
+   }
+   return error;
+}
+
+static int
+wddm_scene_acquire(struct agx_win32_device *device, const APPLE_AGX_G4_NATIVE_RENDER *render,
+                   struct agx_win32_scene *scene)
+{
+   APPLE_AGX_G3_PRIVATE_REQUEST request = {
+      .Magic = APPLE_AGX_G3_PRIVATE_MAGIC,
+      .Version = APPLE_AGX_G3_PRIVATE_VERSION,
+      .Bytes = sizeof(request),
+      .Operation = APPLE_AGX_G3_PRIVATE_ACQUIRE,
+      .Width = render->WidthPx,
+      .Height = render->HeightPx,
+      .UtileWidth = render->UtileWidthPx,
+      .UtileHeight = render->UtileHeightPx,
+      .Layers = render->Layers,
+      .Samples = render->Samples,
+   };
+   static_assert(sizeof(request.Ranges) == sizeof(scene->ranges), "one layout");
+
+   NTSTATUS status = ask(device, &request, sizeof(request));
+   if (status == STATUS_BUSY_)
+      return EBUSY;
+   if (status == STATUS_RESOURCES_)
+      return ENOMEM;
+   if (status == STATUS_HARDWARE_)
+      return fail("the scene of a render", status, EIO);
+   if (status < 0)
+      return refused("the scene of a render", status);
+   if (!request.ManagerId || !request.ManagerGeneration || !request.SceneId ||
+       !request.SceneGeneration)
+      return fail("a scene without a name", status, EIO);
+   scene->lease = (APPLE_AGX_G4_PRIVATE_LEASE){request.ManagerId, request.ManagerGeneration,
+                                               request.SceneId, request.SceneGeneration};
+   memcpy(scene->ranges, request.Ranges, sizeof(scene->ranges));
+   return 0;
+}
+
+static int
+wddm_scene_release(struct agx_win32_device *device, const APPLE_AGX_G4_PRIVATE_LEASE *lease)
+{
+   APPLE_AGX_G3_PRIVATE_REQUEST request = {
+      .Magic = APPLE_AGX_G3_PRIVATE_MAGIC,
+      .Version = APPLE_AGX_G3_PRIVATE_VERSION,
+      .Bytes = sizeof(request),
+      .Operation = APPLE_AGX_G3_PRIVATE_RELEASE,
+      .ManagerId = lease->ManagerId,
+      .ManagerGeneration = lease->ManagerGeneration,
+      .SceneId = lease->SceneId,
+      .SceneGeneration = lease->SceneGeneration,
+   };
+   NTSTATUS status = ask(device, &request, sizeof(request));
+   /* Busy: the KMD has it back and frees it later. */
+   return status < 0 && status != STATUS_BUSY_
+             ? fail("the return of a scene", status, EIO) : 0;
+}
+
 /* Would the KMD accept this envelope? It answers without a job. */
 static int
 preflight(struct agx_win32_device *device, const struct agx_win32_job *job)
@@ -547,26 +630,8 @@ static int
 wddm_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
             uint64_t *value)
 {
-   bool missing;
-   int error;
-
-   if (!device->context)
-      return ENODEV;
-   error = prove(device, job, &missing);
-   if (error && missing) {
-      /* Page table updates can wait until the device is scheduled. An empty
-       * job, which the KMD completes on the CPU, schedules it. */
-      const APPLE_AGX_G4_TOUCH touch = {APPLE_AGX_G4_TOUCH_MAGIC, sizeof(touch)};
-      error = submit_and_signal(device, job->command_va, sizeof(uint32_t), &touch,
-                                sizeof(touch));
-      if (!error)
-         error = finish_within(device, device->value, FINISH_MS);
-      if (!error)
-         error = prove(device, job, &missing);
-   }
-   if (!error)
-      error = preflight(device, job);
-   if (!error && device->mode != AGX_WIN32_SUBMIT_COMPUTE)
+   int error = preflight(device, job);
+   if (!error && device->mode == AGX_WIN32_SUBMIT_CHECK)
       error = fail(AGX_WIN32_CHECKED, 0, ENODEV);
    if (!error)
       error = submit_and_signal(device, job->command_va, job->command_size,
@@ -653,6 +718,8 @@ wddm_open(struct agx_win32_device **out, struct agx_win32_info *out_info)
       .core_mask = info.CoreMask,
       .soft_faults = info.Features & AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS,
       .submit = device->mode != AGX_WIN32_SUBMIT_NONE,
+      .render = device->mode == AGX_WIN32_SUBMIT_CHECK ||
+                device->mode == AGX_WIN32_SUBMIT_RENDER,
       /* the description holds the size as a 32-bit width */
       .max_bo_size = limit < 0xffff0000u ? limit : 0xffff0000u,
    };
@@ -887,6 +954,9 @@ const struct agx_win32_backend agx_win32_backend_wddm = {
    .unmap = wddm_unmap,
    .queue_open = wddm_queue_open,
    .queue_close = wddm_queue_close,
+   .prove = wddm_prove,
+   .scene_acquire = wddm_scene_acquire,
+   .scene_release = wddm_scene_release,
    .submit = wddm_submit,
    .fence_finish = wddm_fence_finish,
    .fence_done = wddm_fence_done,

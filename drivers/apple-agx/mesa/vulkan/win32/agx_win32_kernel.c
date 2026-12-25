@@ -10,6 +10,7 @@
  * device is refused while the first one lives. */
 #include "agx_win32_kernel.h"
 #include "agx_win32_backend.h"
+#include "agx_win32_judge.h"
 #include "agx_win32_submit.h"
 #include "agx_win32_sync.h"
 #include "agx_win32_vm.h"
@@ -70,6 +71,8 @@ struct kernel_file {
    uint64_t slot_values[AGX_WIN32_SLOTS], slots_token;
    uint64_t last_value; /* of the newest job */
    uint32_t next_slot;
+   APPLE_AGX_G4_PRIVATE_LEASE leases[AGX_WIN32_SLOTS]; /* of renders; SceneId 0: none */
+   struct agx_win32_judge *judge;
 };
 
 static struct kernel_file files[MAX_FILES];
@@ -173,7 +176,8 @@ agx_win32_open(void)
    return token;
 }
 
-/* The queue first, then the address space, then the memory behind it. */
+/* The queue first, then the address space, then the memory behind it. The scenes
+ * go away with the queue. */
 static void
 detach(struct kernel_file *file)
 {
@@ -201,6 +205,7 @@ agx_win32_close(int fd)
    agx_win32_syncs_destroy(file->syncs);
    free(file->bos);
    free(file->objects);
+   agx_win32_judge_destroy(file->judge);
    agx_win32_vm_finish(&file->vm);
    mtx_destroy(&file->lock);
 
@@ -471,6 +476,52 @@ list_extents(struct kernel_file *file, struct agx_win32_job *job)
    return 0;
 }
 
+/* Gives back the scenes of the jobs that are done. */
+static int
+release_scenes(struct kernel_file *file)
+{
+   uint64_t done = 0;
+   int error = 0;
+
+   for (uint32_t i = 0; i < AGX_WIN32_SLOTS && !error; ++i) {
+      if (!file->leases[i].SceneId)
+         continue;
+      if (!done)
+         error = file->backend->fence_done(file->device, &done);
+      if (error || file->slot_values[i] > done)
+         continue;
+      error = file->backend->scene_release(file->device, &file->leases[i]);
+      if (!error)
+         file->leases[i] = (APPLE_AGX_G4_PRIVATE_LEASE){0};
+   }
+   return note(file, "the return of a scene", error);
+}
+
+/* The KMD has a limited number of scenes for a process. When it refuses, the
+ * oldest render that has one is waited for, and at last every job. */
+static int
+acquire_scene(struct kernel_file *file, const APPLE_AGX_G4_NATIVE_RENDER *render,
+              struct agx_win32_scene *scene)
+{
+   for (bool idle = !file->last_value;;) {
+      int error = file->backend->scene_acquire(file->device, render, scene);
+      if ((error != ENOMEM && error != EBUSY) || idle)
+         return note(file, "the scene of a render", error);
+
+      uint64_t oldest = file->last_value;
+      for (uint32_t i = 0; i < AGX_WIN32_SLOTS; ++i)
+         if (file->leases[i].SceneId && file->slot_values[i] < oldest)
+            oldest = file->slot_values[i];
+      idle = oldest == file->last_value;
+      error = note(file, "the wait for a scene",
+                   file->backend->fence_finish(file->device, oldest));
+      if (!error)
+         error = release_scenes(file);
+      if (error)
+         return error;
+   }
+}
+
 /* The point of a sync operation; 0 is a binary object. */
 static int
 sync_point(const struct drm_asahi_sync *sync, uint64_t *point)
@@ -481,7 +532,31 @@ sync_point(const struct drm_asahi_sync *sync, uint64_t *point)
                    : (sync->sync_type == DRM_ASAHI_SYNC_SYNCOBJ ? 0 : EINVAL);
 }
 
-/* One compute command. What it waits for is either reached or an earlier job
+/* The mappings of the job are proven. */
+static int
+submit_render(struct kernel_file *file, struct agx_win32_job *job,
+              struct agx_win32_render *render, uint64_t *value,
+              APPLE_AGX_G4_PRIVATE_LEASE *lease)
+{
+   struct agx_win32_scene scene;
+   int error = acquire_scene(file, &render->render, &scene);
+   if (error)
+      return error;
+
+   error = agx_win32_compose_render(render, job->command_va, &scene);
+   if (!error)
+      error = agx_win32_judge_render(&file->judge, &file->vm, &scene, job);
+   if (!error)
+      error = file->backend->submit(file->device, job, value);
+   if (!error)
+      *lease = scene.lease;
+   else if (error != EIO && /* else the job may use it */
+            file->backend->scene_release(file->device, &scene.lease))
+      error = EIO;
+   return error;
+}
+
+/* One command. What it waits for is either reached or an earlier job
  * of the same context, which Windows and the firmware run first. */
 static int
 submit(struct kernel_file *file, const struct drm_asahi_submit *submit)
@@ -508,29 +583,47 @@ submit(struct kernel_file *file, const struct drm_asahi_submit *submit)
 
    const uint32_t slot = file->next_slot;
    const uint64_t offset = (uint64_t)slot * AGX_WIN32_SLOT_SIZE;
+   const struct drm_asahi_cmd_header *header =
+      (const struct drm_asahi_cmd_header *)(uintptr_t)submit->cmdbuf;
+   const bool is_render = file->info.render && submit->cmdbuf_size >= sizeof(*header) &&
+                          header->cmd_type != DRM_ASAHI_CMD_COMPUTE;
    APPLE_AGX_G4_COMPUTE_ENVELOPE envelope;
+   struct agx_win32_render render;
    struct agx_win32_job job = {
-      .command_va = agx_win32_va_ranges[AGX_WIN32_VA_QUEUE].base + offset,
-      .command_size = sizeof(envelope.Native) + sizeof(envelope.Compute),
-      .private_data = &envelope,
-      .private_size = sizeof(envelope),
-   };
-   error = note(file, "the translation of a command",
-                agx_win32_compose_compute(submit, &file->vm, file->objects,
-                                          file->object_count, job.command_va, &envelope));
+      .command_va = agx_win32_va_ranges[AGX_WIN32_VA_QUEUE].base + offset};
+   if (is_render) {
+      error = agx_win32_read_render(submit, &file->vm, file->objects, file->object_count,
+                                    &render);
+      job.command_size = render.native_size;
+      job.private_data = &render.envelope;
+      job.private_size = sizeof(render.envelope.header) + render.native_size;
+   } else {
+      error = agx_win32_compose_compute(submit, &file->vm, file->objects, file->object_count,
+                                        job.command_va, &envelope);
+      job.command_size = sizeof(envelope.Native) + sizeof(envelope.Compute);
+      job.private_data = &envelope;
+      job.private_size = sizeof(envelope);
+   }
    if (error)
-      return error;
+      return note(file, "the translation of a command", error);
    error = note(file, "the wait for a command slot",
                 file->backend->fence_finish(file->device, file->slot_values[slot]));
+   if (!error)
+      error = release_scenes(file); /* also that of this slot */
    if (error)
       return error;
-   memcpy((uint8_t *)file->slots_map + offset, &envelope.Native, job.command_size);
+   memcpy((uint8_t *)file->slots_map + offset,
+          is_render ? (const void *)render.envelope.native : &envelope.Native,
+          job.command_size);
    atomic_thread_fence(memory_order_seq_cst);
 
    uint64_t value = 0;
    error = list_extents(file, &job);
    if (!error)
-      error = file->backend->submit(file->device, &job, &value);
+      error = file->backend->prove(file->device, &job);
+   if (!error)
+      error = is_render ? submit_render(file, &job, &render, &value, &file->leases[slot])
+                        : file->backend->submit(file->device, &job, &value);
    free(job.extents);
    if (error)
       return note(file, "submission", error);

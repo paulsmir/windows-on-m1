@@ -16,6 +16,7 @@
  * that the lines it repeats are still there. Whatever reaches SubmitCommand must
  * be a job that the driver accepts, and until the fence of the job is reached
  * nothing it could use may be unmapped, freed or written over. */
+#include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +29,10 @@
 #include "agx_win32_sync.h"
 #include "apple_agx_g3_copy_abi.h"
 #include "apple_agx_g3_copy_query_receipt.h"
+#include "apple_agx_g3_private_abi.h"
+#include "apple_agx_g4_builder.h"
 #include "apple_agx_g4_preflight.h"
+#include "apple_agx_render_template_rebase.h"
 #include "drm-uapi/drm.h"
 #include "drm-uapi/asahi_drm.h"
 #include "render_win32_transport.h"
@@ -49,12 +53,25 @@
 #define PENDING    ((NTSTATUS)0x103)
 #define REFUSED    ((NTSTATUS)0xc000000dL)
 #define NO_MEMORY_ ((NTSTATUS)0xc0000017L)
+#define RESOURCES_ ((NTSTATUS)0xc000009aL)
+#define BUSY_      ((NTSTATUS)0x80000011L)
 #define ADAPTER    0x100u /* + 0 software, 1 foreign, 2 ours */
 
 static unsigned seed, calls, fail_at;
 static const char *failed = "";
 static bool destroy_failed;
 static NTSTATUS fail_status;
+
+/* A render as it reaches the kernel driver. */
+struct render_envelope {
+   APPLE_AGX_G4_PRIVATE_HEADER_V3 header;
+   struct {
+      APPLE_AGX_G4_NATIVE_HEADER list_header;
+      APPLE_AGX_G4_ATTACHMENT list[APPLE_AGX_G4_MAX_ATTACHMENTS];
+      uint8_t rest[sizeof(APPLE_AGX_G4_NATIVE_HEADER) + sizeof(APPLE_AGX_G4_NATIVE_RENDER)];
+   } native; /* with fewer attachments the render follows them at once */
+};
+static_assert(sizeof(struct render_envelope) == 200 + 496, "no padding");
 
 /* The model */
 static struct {
@@ -77,9 +94,31 @@ static struct {
    bool late;              /* mappings are published when a job is scheduled */
    bool unsignalled;       /* a job without its signal yet */
    uint64_t signalled;     /* the last value the GPU was told to write */
-   struct job { uint64_t value; bool touch; APPLE_AGX_G4_COMPUTE_ENVELOPE envelope; } jobs[128];
-   unsigned job_count, job_total, touches;
+   struct job {
+      uint64_t value, scene; /* the scene of a render */
+      bool touch;
+      unsigned size;
+      union {
+         APPLE_AGX_G4_PRIVATE_HEADER base;
+         APPLE_AGX_G4_COMPUTE_ENVELOPE envelope;
+         struct render_envelope render;
+      };
+   } jobs[128];
+   unsigned job_count, job_total, touches, renders;
    APPLE_AGX_G4_COMPUTE_ENVELOPE last;
+   struct render_envelope last_render;
+   /* the storage of renders: what the kernel driver gives and takes back */
+   struct scene {
+      uint64_t id; /* 0: free */
+      bool queued, released;
+      unsigned width, height, utile_width, utile_height;
+      APPLE_AGX_G4_PROCESS_RANGE ranges[9];
+   } scenes[64];
+   uint8_t units[448];     /* of 64 KiB in the private window, below the heap */
+   uint64_t manager, next_scene;
+   unsigned acquired, refused_scenes;
+   bool busy;              /* some requests meet a running job */
+   unsigned render_refusals; /* that the layer should have made itself */
    struct { uint64_t token, va, size; unsigned alloc; bool write; } proofs[512];
    unsigned proof_count;
    uint64_t next_token;
@@ -437,14 +476,17 @@ model_reach(uint64_t value)
       }
       if (!job->touch && value != UINT64_MAX) {
          /* its command is still what was submitted */
-         const uint64_t va = job->envelope.Header.Base.CommandVa;
+         const uint64_t va = job->base.CommandVa;
          const unsigned p = page_at(va);
          CHECK(p != ~0u);
          const uint8_t *data = model.allocs[model.pages[p].alloc].data;
          CHECK(!memcmp(data + model.pages[p].offset + (va - model.pages[p].va),
-                       &job->envelope.Native,
-                       sizeof(job->envelope.Native) + sizeof(job->envelope.Compute)));
+                       (const uint8_t *)&job->base + job->base.HeaderBytes,
+                       job->base.CommandBytes));
       }
+      for (unsigned s = 0; s < 64 && job->scene; ++s)
+         if (model.scenes[s].id == job->scene)
+            model.scenes[s].queued = false;
       model.jobs[i] = model.jobs[--model.job_count];
    }
    for (unsigned i = 0; i < model.wait_count;) {
@@ -511,6 +553,10 @@ DestroyContext(const D3DKMT_DESTROYCONTEXT *args)
          CHECK(model.jobs[i].touch);
    INJECT("DestroyContext", true);
    --model.contexts;
+   /* AdmissionGpuvaG3PrivateCloseContext takes the scenes that nothing uses. */
+   memset(model.scenes, 0, sizeof(model.scenes));
+   memset(model.units, 0, sizeof(model.units));
+   model.manager = 0;
    return 0;
 }
 
@@ -541,6 +587,196 @@ model_parse(const void *data, unsigned bytes, uint64_t va, unsigned command_byte
    return AppleAgxG4ParseComputeFlagsEx(data, bytes, bytes, va, command_bytes,
                                         AGX_WIN32_PREEMPT_BYTES, 0, model_access, NULL, &view,
                                         failure);
+}
+
+static bool
+scene_geometry(struct scene *s, const APPLE_AGX_G3_PRIVATE_REQUEST *q)
+{
+   return s->width == q->Width && s->height == q->Height &&
+          s->utile_width == q->UtileWidth && s->utile_height == q->UtileHeight;
+}
+
+static void
+scene_free(struct scene *s)
+{
+   for (unsigned i = 3; i < 9; ++i)
+      memset(&model.units[(s->ranges[i].Va - APPLE_AGX_G4_PRIVATE_VA_BASE) / 0x10000], 0,
+             s->ranges[i].Bytes / 0x10000);
+   memset(s, 0, sizeof(*s));
+}
+
+/* A run of free units, or 448. */
+static unsigned
+find_units(unsigned count)
+{
+   for (unsigned first = 2, run = 0; first < 448; ++first) {
+      run = model.units[first] ? 0 : run + 1;
+      if (run == count)
+         return first + 1 - count;
+   }
+   return 448;
+}
+
+/* AdmissionGpuvaG3PrivateEscape. The manager has 66 of the 246 units a process may
+ * always have; a scene that was given back is kept and used again. */
+static NTSTATUS
+private_scene(APPLE_AGX_G3_PRIVATE_REQUEST *q, unsigned size)
+{
+   static const APPLE_AGX_G4_PROCESS_RANGE none[9];
+   if (size != sizeof(*q) || q->Version != 1 || q->Bytes != sizeof(*q) || q->Reserved[0] ||
+       q->Reserved[1] || memcmp(q->Ranges, none, sizeof(none)))
+      return REFUSED;
+   if (q->Operation == APPLE_AGX_G3_PRIVATE_RELEASE) {
+      if (q->Width || q->Height || q->UtileWidth || q->UtileHeight || q->Layers || q->Samples ||
+          !q->SceneId || q->SceneId != q->SceneGeneration || q->ManagerId != 77 ||
+          q->ManagerGeneration != model.manager)
+         return REFUSED;
+      for (unsigned s = 0; s < 64; ++s)
+         if (model.scenes[s].id == q->SceneId) {
+            /* A released scene is refused at SubmitCommandVirtual, which may still
+             * come for a job that Windows holds back; and nobody gives twice. */
+            CHECK(!model.scenes[s].queued && !model.scenes[s].released);
+            model.scenes[s].released = true;
+            return s % 5 ? 0 : BUSY_; /* the driver owns it again in both cases */
+         }
+      return REFUSED;
+   }
+   if (q->Operation != APPLE_AGX_G3_PRIVATE_ACQUIRE || q->SceneId || q->SceneGeneration ||
+       q->Width > 16384 || q->Height > 16384 || q->Layers != 1 ||
+       (q->Samples != 1 && q->Samples != 2 && q->Samples != 4) || q->UtileWidth > 32 ||
+       q->UtileHeight > 32 || q->ManagerId || q->ManagerGeneration)
+      return REFUSED;
+   /* The root of the process exists once its mappings are proven. */
+   CHECK(model.proof_count);
+
+   struct scene *scene = NULL;
+   for (unsigned s = 0; s < 64 && !scene; ++s)
+      if (model.scenes[s].id && model.scenes[s].released && scene_geometry(&model.scenes[s], q))
+         scene = &model.scenes[s];
+   if (!scene) {
+      const APPLE_AGX_G4_NATIVE_RENDER render = {
+         .WidthPx = q->Width, .HeightPx = q->Height, .Layers = 1, .Samples = 1,
+         .UtileWidthPx = q->UtileWidth, .UtileHeightPx = q->UtileHeight};
+      unsigned required[9], units = 0, used = 66;
+      if (!AppleAgxG4ProcessRequiredBytes(&render, required))
+         return REFUSED;
+      if (model.busy && model.job_count && model.next_token % 3 == 0) {
+         ++model.refused_scenes;
+         return BUSY_;
+      }
+      for (unsigned i = 3; i < 9; ++i)
+         units += required[i] / 0x10000;
+      for (unsigned s = 0; s < 64; ++s)
+         if (model.scenes[s].id && model.scenes[s].released)
+            scene_free(&model.scenes[s]); /* another geometry: out of the cache */
+      for (unsigned u = 0; u < 448; ++u)
+         used += model.units[u];
+      if (used + units > 246) {
+         ++model.refused_scenes;
+         return RESOURCES_;
+      }
+      scene = model.scenes;
+      while (scene->id)
+         ++scene;
+      CHECK(scene < model.scenes + 64);
+      scene->width = q->Width;
+      scene->height = q->Height;
+      scene->utile_width = q->UtileWidth;
+      scene->utile_height = q->UtileHeight;
+      const uint64_t base = APPLE_AGX_G4_PRIVATE_VA_BASE;
+      scene->ranges[0] = (APPLE_AGX_G4_PROCESS_RANGE){base, 0x10000, 0};
+      scene->ranges[1] = (APPLE_AGX_G4_PROCESS_RANGE){base + 0x10000, 0x10000, 0};
+      scene->ranges[2] = (APPLE_AGX_G4_PROCESS_RANGE){base + 0x01c00000, 0x400000, 0};
+      for (unsigned i = 3; i < 9; ++i) {
+         const unsigned first = find_units(required[i] / 0x10000);
+         CHECK(first < 448);
+         memset(&model.units[first], 1, required[i] / 0x10000);
+         scene->ranges[i] =
+            (APPLE_AGX_G4_PROCESS_RANGE){base + first * 0x10000ull, required[i], 0};
+      }
+   }
+   if (!model.manager)
+      model.manager = 5;
+   scene->released = false;
+   scene->id = ++model.next_scene;
+   ++model.acquired;
+   q->ManagerId = 77;
+   q->ManagerGeneration = model.manager;
+   q->SceneId = q->SceneGeneration = scene->id;
+   memcpy(q->Ranges, scene->ranges, sizeof(q->Ranges));
+   return 0;
+}
+
+/* AdmissionG4PrivateGraphAccess */
+static int
+scene_access(void *context, unsigned long long va, unsigned bytes, int write,
+             APPLE_AGX_G4_ACCESS_KIND kind, unsigned ordinal)
+{
+   const struct scene *scene = context;
+   if (kind == AppleAgxG4AccessProcess)
+      return ordinal < 9 && va == scene->ranges[ordinal].Va &&
+             bytes == scene->ranges[ordinal].Bytes && write;
+   return model_access(NULL, va, bytes, write, kind, ordinal);
+}
+
+/* AdmissionG4PreflightLocked for version 3; the submission repeats it. */
+static struct scene *
+render_check(const void *data, unsigned bytes, uint64_t va, unsigned command_bytes,
+             APPLE_AGX_G4_SUBMIT_VIEW *view, unsigned *result, APPLE_AGX_G4_FAILURE *failure)
+{
+   APPLE_AGX_G4_PRIVATE_HEADER_V3 header;
+   APPLE_AGX_G4_NATIVE_RENDER render;
+   APPLE_AGX_G4_ATTACHMENT output;
+   struct scene *scene = NULL;
+   if (bytes < sizeof(header))
+      return NULL;
+   memcpy(&header, data, sizeof(header));
+   if (header.Lease.ManagerId != 77 || header.Lease.ManagerGeneration != model.manager)
+      return NULL;
+   for (unsigned s = 0; s < 64; ++s)
+      if (model.scenes[s].id && model.scenes[s].id == header.Lease.SceneId)
+         scene = &model.scenes[s];
+   if (!scene || scene->id != header.Lease.SceneGeneration || scene->released || scene->queued)
+      return NULL;
+   *result = AppleAgxG4ParseSubmitComputeFlagsEx(data, bytes, bytes, va, command_bytes,
+                                                 AGX_WIN32_PREEMPT_BYTES, 0, scene_access, scene,
+                                                 view, failure);
+   if (*result != AppleAgxG4ParseOk || view->RenderBytes != sizeof(render))
+      return NULL;
+   memcpy(&render, view->Render, sizeof(render));
+   if (render.WidthPx != scene->width || render.HeightPx != scene->height ||
+       render.UtileWidthPx != scene->utile_width || render.UtileHeightPx != scene->utile_height ||
+       render.Layers != 1 || memcmp(view->Process, scene->ranges, sizeof(scene->ranges)) ||
+       !view->AttachmentCount || view->AttachmentCount > APPLE_AGX_G4_MAX_ATTACHMENTS)
+      return NULL;
+   memcpy(&output, view->Attachments, sizeof(output)); /* AdmissionG4ResolveOutput */
+   if (!model_access(NULL, output.Pointer, (unsigned)output.Size, 1, AppleAgxG4AccessAttachment,
+                     0))
+      return NULL;
+   return scene;
+}
+
+/* What BeginJob does with the job; a refusal there fails the job on the bench. */
+static void
+render_build(const APPLE_AGX_G4_SUBMIT_VIEW *view)
+{
+   static void *arena;
+   static APPLE_AGX_EXP208_RELOCATION_OBJECT
+      objects[APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT];
+   APPLE_AGX_RENDER_TEMPLATE_ROOTS roots;
+   const unsigned bytes = AppleAgxRenderTemplateBytes();
+   unsigned step = 0;
+   if (!arena)
+      arena = malloc(bytes);
+   CHECK(arena && AppleAgxRenderTemplateMaterialize(arena, bytes, &roots));
+   CHECK(AppleAgxRenderTemplateBuildRelocationObjectsRebased(
+      arena, bytes, 0x800000000ull, 0x1503800000ull, 0x1503800000ull, bytes, objects,
+      APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, &roots));
+   const bool built = AppleAgxG4BuildTa3dEx(view, arena, bytes, 1, objects,
+                                            APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT, &step);
+   if (!built)
+      printf("the builder of the kernel driver refuses the job: step %u\n", step);
+   CHECK(built);
 }
 
 /* AdmissionGpuvaG3NativeQueryEscape, version 3 */
@@ -631,9 +867,18 @@ preflight_query(APPLE_AGX_G4_PREFLIGHT *q, unsigned size)
        q->Bytes != sizeof(*q) || !q->PrivateBytes || q->PrivateBytes > sizeof(q->Private) ||
        q->Ready || q->Status || q->ParseResult || memcmp(&q->Failure, &none, sizeof(none)))
       return REFUSED;
-   q->ParseResult = model_parse(q->Private, q->PrivateBytes, q->CommandVa, q->CommandBytes,
-                                &q->Failure);
-   q->Status = q->ParseResult == AppleAgxG4ParseOk ? 0 : (unsigned)REFUSED;
+   if (q->PrivateBytes < sizeof(APPLE_AGX_G4_PRIVATE_HEADER)) {
+      q->Status = (unsigned)REFUSED;
+   } else if (AppleAgxG4IsCompute(q->Private, q->PrivateBytes)) {
+      q->ParseResult = model_parse(q->Private, q->PrivateBytes, q->CommandVa, q->CommandBytes,
+                                   &q->Failure);
+      q->Status = q->ParseResult == AppleAgxG4ParseOk ? 0 : (unsigned)REFUSED;
+   } else {
+      APPLE_AGX_G4_SUBMIT_VIEW view;
+      q->Status = render_check(q->Private, q->PrivateBytes, q->CommandVa, q->CommandBytes, &view,
+                               &q->ParseResult, &q->Failure) ? 0 : (unsigned)REFUSED;
+      model.render_refusals += q->Status != 0;
+   }
    q->Ready = !q->Status;
    return 0;
 }
@@ -648,6 +893,8 @@ KernelEscape(const D3DKMT_ESCAPE *args)
    const UINT magic = *(const UINT *)args->pPrivateDriverData;
    if (magic == APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAGIC)
       return native_query_batch(args->pPrivateDriverData, args->PrivateDriverDataSize);
+   if (magic == APPLE_AGX_G3_PRIVATE_MAGIC)
+      return private_scene(args->pPrivateDriverData, args->PrivateDriverDataSize);
    CHECK(magic == APPLE_AGX_G4_PREFLIGHT_MAGIC); /* the other escapes are not ours */
    return preflight_query(args->pPrivateDriverData, args->PrivateDriverDataSize);
 }
@@ -670,21 +917,38 @@ SubmitCommand(const D3DKMT_SUBMITCOMMAND *args)
       ++model.touches;
    } else {
       APPLE_AGX_G4_FAILURE failure;
-      CHECK(args->PrivateDriverDataSize == sizeof(job->envelope));
-      CHECK(model_parse(args->pPrivateDriverData, args->PrivateDriverDataSize, args->Commands,
-                        args->CommandLength, &failure) == AppleAgxG4ParseOk);
+      job->size = args->PrivateDriverDataSize;
+      CHECK(job->size <= sizeof(job->render));
+      memcpy(&job->base, args->pPrivateDriverData, job->size);
+      if (AppleAgxG4IsCompute(args->pPrivateDriverData, args->PrivateDriverDataSize)) {
+         CHECK(args->PrivateDriverDataSize == sizeof(job->envelope));
+         CHECK(model_parse(args->pPrivateDriverData, args->PrivateDriverDataSize, args->Commands,
+                           args->CommandLength, &failure) == AppleAgxG4ParseOk);
+         model.last = job->envelope;
+      } else {
+         APPLE_AGX_G4_SUBMIT_VIEW view;
+         unsigned result;
+         struct scene *scene =
+            render_check(args->pPrivateDriverData, args->PrivateDriverDataSize, args->Commands,
+                         args->CommandLength, &view, &result, &failure);
+         CHECK(scene);
+         render_build(&view);
+         scene->queued = true;
+         job->scene = scene->id;
+         model.last_render = job->render;
+         ++model.renders;
+      }
       /* A shader may use any address: all of it is published. */
       for (unsigned p = 0; p < model.page_count; ++p)
          CHECK(model.pages[p].published);
-      memcpy(&job->envelope, args->pPrivateDriverData, sizeof(job->envelope));
-      model.last = job->envelope;
       ++model.job_total;
       /* no two waiting jobs share a command or a preemption buffer */
       for (unsigned i = 0; i < model.job_count; ++i)
-         CHECK(model.jobs[i].touch || (model.jobs[i].envelope.Header.Base.CommandVa !=
-                                          job->envelope.Header.Base.CommandVa &&
-                                       model.jobs[i].envelope.Header.Preemption.Va !=
-                                          job->envelope.Header.Preemption.Va));
+         CHECK(model.jobs[i].touch ||
+               (model.jobs[i].base.CommandVa != job->base.CommandVa &&
+                (model.jobs[i].scene || job->scene ||
+                 model.jobs[i].envelope.Header.Preemption.Va !=
+                    job->envelope.Header.Preemption.Va)));
    }
    for (unsigned p = 0; p < model.page_count; ++p)
       model.pages[p].published = true;
@@ -1239,17 +1503,123 @@ make_command(const struct buffer *stream)
 }
 
 static int
-send_command(int fd, const struct command *command, const struct drm_asahi_sync *syncs,
-             uint32_t in, uint32_t out)
+send_bytes(int fd, const void *commands, uint32_t size, const struct drm_asahi_sync *syncs,
+           uint32_t in, uint32_t out)
 {
    struct drm_asahi_submit submit = {
-      .syncs = (uintptr_t)syncs, .cmdbuf = (uintptr_t)command, .queue_id = 1,
-      .in_sync_count = in, .out_sync_count = out, .cmdbuf_size = sizeof(*command)};
+      .syncs = (uintptr_t)syncs, .cmdbuf = (uintptr_t)commands, .queue_id = 1,
+      .in_sync_count = in, .out_sync_count = out, .cmdbuf_size = size};
    return agx_win32_ioctl(fd, DRM_IOCTL_ASAHI_SUBMIT, &submit);
 }
 
+static int
+send_command(int fd, const struct command *command, const struct drm_asahi_sync *syncs,
+             uint32_t in, uint32_t out)
+{
+   return send_bytes(fd, command, sizeof(*command), syncs, in, out);
+}
+
+/* What Honeykrisp sends for a render: the list of its attachments, where flags is
+ * the size of a colour pixel (agx_win32_kernel.h), and the render. */
+struct render_command {
+   struct drm_asahi_cmd_header list_header;
+   struct drm_asahi_attachment list[11];
+   uint32_t count;
+   struct drm_asahi_cmd_header header;
+   struct drm_asahi_cmd_render render;
+};
+
+/* One colour target that fills the start of `target`. */
+static struct render_command
+make_render(const struct buffer *stream, const struct buffer *target, uint16_t width,
+            uint16_t height, uint32_t pixel)
+{
+   return (struct render_command){
+      .list_header = {.cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+                      .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+                      .cdm_barrier = DRM_ASAHI_BARRIER_NONE},
+      .list = {{.pointer = target->va, .size = (uint64_t)width * height * pixel, .flags = pixel}},
+      .count = 1,
+      .header = {.cmd_type = DRM_ASAHI_CMD_RENDER, .size = sizeof(struct drm_asahi_cmd_render),
+                 .cdm_barrier = DRM_ASAHI_BARRIER_NONE},
+      .render = {.vdm_ctrl_stream_base = stream->va, .isp_scissor_base = stream->va + 0x100,
+                 .isp_dbias_base = stream->va + 0x200, .width_px = width, .height_px = height,
+                 /* as asahi_fill_vdm_command, although there is no depth buffer */
+                 .isp_zls_pixels = (width - 1u) | (height - 1u) << 15,
+                 .layers = 1, .samples = 1, .utile_width_px = 32, .utile_height_px = 32,
+                 .sample_size_B = pixel <= 8 ? 8 : 16}};
+}
+
+static uint32_t
+render_bytes(const struct render_command *c, uint8_t bytes[1024])
+{
+   struct drm_asahi_cmd_header header = c->list_header;
+   uint32_t size = 0;
+   header.size = c->count * sizeof(c->list[0]);
+   if (c->list_header.cmd_type == DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS) {
+      memcpy(bytes, &header, sizeof(header));
+      memcpy(bytes + sizeof(header), c->list, header.size);
+      size = sizeof(header) + header.size;
+   }
+   memcpy(bytes + size, &c->header, sizeof(c->header));
+   memcpy(bytes + size + sizeof(c->header), &c->render, sizeof(c->render));
+   return size + sizeof(c->header) + sizeof(c->render);
+}
+
+static int
+send_render(int fd, const struct render_command *c, const struct drm_asahi_sync *syncs,
+            uint32_t in, uint32_t out)
+{
+   uint8_t bytes[1024];
+   const uint32_t size = render_bytes(c, bytes);
+   return send_bytes(fd, bytes, size, syncs, in, out);
+}
+
+/* The last job is this render and differs only where it must. */
+static void
+check_render(const struct render_command *c, unsigned color_class, uint64_t timestamp)
+{
+   const struct render_envelope *e = &model.last_render;
+   const bool zls = c->render.depth.base || c->render.stencil.base;
+   APPLE_AGX_G4_NATIVE_HEADER header;
+   APPLE_AGX_G4_NATIVE_RENDER got, want;
+   CHECK(e->header.V2.Base.Version == APPLE_AGX_G4_PRIVATE_VERSION_PRIVATE_VA &&
+         e->header.V2.Base.Reserved == color_class &&
+         e->header.V2.Base.CommandBytes == 16 + c->count * 24 + sizeof(want));
+   CHECK(e->native.list_header.Type == APPLE_AGX_G4_FRAGMENT_ATTACHMENTS &&
+         e->native.list_header.Size == c->count * 24);
+   for (uint32_t i = 0; i < c->count; ++i)
+      CHECK(e->native.list[i].Pointer == c->list[i].pointer &&
+            e->native.list[i].Size == c->list[i].size && !e->native.list[i].Pad &&
+            !e->native.list[i].Flags);
+   const uint8_t *render = (const uint8_t *)&e->native.list[c->count];
+   memcpy(&header, render, sizeof(header));
+   memcpy(&got, render + sizeof(header), sizeof(got));
+   CHECK(header.Type == APPLE_AGX_G4_RENDER && header.Size == sizeof(want) &&
+         !header.VdmBarrier && !header.CdmBarrier);
+   memcpy(&want, &c->render, sizeof(want));
+   want.Flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
+   want.ZlsCtrl = zls ? want.ZlsCtrl : 0;
+   want.IspZlsPixels = zls ? want.IspZlsPixels : 0;
+   want.SamplerHeap = want.SamplerCount ? want.SamplerHeap : 0;
+   memset(&want.TimestampsFragment, 0, sizeof(want.TimestampsFragment));
+   if (timestamp)
+      AppleAgxG4TimestampPublish(&want.TimestampsFragment, timestamp);
+   CHECK(!memcmp(&got, &want, sizeof(want)));
+}
+
+/* Scenes that the kernel driver has not got back. */
 static unsigned
-submit_run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
+scenes_held(void)
+{
+   unsigned held = 0;
+   for (unsigned s = 0; s < 64; ++s)
+      held += model.scenes[s].id && !model.scenes[s].released;
+   return held;
+}
+
+static unsigned
+submit_run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status, bool renders)
 {
    struct buffer buffers[BUFFERS] = {0};
    uint32_t timeline = 0, binary = 0;
@@ -1258,6 +1628,7 @@ submit_run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
 
    begin(new_seed, new_fail_at, status);
    model.late = new_seed % 3 == 0;
+   model.busy = new_seed % 2;
    model.finish_waits = true;
    int fd = open_queue();
    if (fd < 0)
@@ -1321,9 +1692,56 @@ submit_run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
          syncs[in] = (struct drm_asahi_sync){DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ, timeline, point + 1};
          syncs[in + 1] = (struct drm_asahi_sync){DRM_ASAHI_SYNC_SYNCOBJ, binary, 0};
          const unsigned before = model.job_total;
-         result = send_command(fd, &command, syncs, in, 2);
+         const bool render = renders && random_below(2);
+         if (render) {
+            static const uint16_t sizes[][2] = {{64, 64}, {33, 47}, {100, 60}, {512, 128}};
+            static const uint8_t classes[] = {APPLE_AGX_G4_COLOR_1BYTE, APPLE_AGX_G4_COLOR_2BYTE,
+                                              APPLE_AGX_G4_COLOR_BGRA8, APPLE_AGX_G4_COLOR_8BYTE,
+                                              APPLE_AGX_G4_COLOR_16BYTE};
+            const struct buffer *target = other->handle ? other : b;
+            const uint16_t *size = sizes[random_below(4)];
+            unsigned pixel = random_below(5), color_class;
+            while (((uint64_t)size[0] * size[1] << pixel) > target->units * (uint64_t)UNIT)
+               --pixel;
+            color_class = classes[pixel];
+            struct render_command r = make_render(b, target, size[0], size[1], 1u << pixel);
+            const unsigned zls = random_below(4);
+            if (random_below(2)) { /* the whole image, not only what is drawn */
+               r.list[0].size = target->units * (uint64_t)UNIT;
+            }
+            if (zls == 1 || zls == 2) { /* with depth, or with nothing else */
+               r.list[r.count] = (struct drm_asahi_attachment){b->va, UNIT, 0, 0};
+               r.render.depth.base = b->va + 0x4000;
+               r.render.depth.stride = 1;
+               r.render.zls_ctrl = 0x80080;
+               if (zls == 2) {
+                  r.list[0] = r.list[1];
+                  r.render.sample_size_B = 0;
+                  color_class = APPLE_AGX_G4_COLOR_NONE;
+               } else {
+                  ++r.count;
+               }
+            }
+            if (random_below(3) == 0)
+               r.render.flags = DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
+            r.render.sampler_heap = b->va;
+            r.render.sampler_count = samplers ? 1024 : 0;
+            r.render.ts_frag.end = command.compute.ts.end;
+            const unsigned before_renders = model.renders;
+            result = send_render(fd, &r, syncs, in, 2);
+            CHECK(result || model.renders == before_renders + 1);
+            if (!result)
+               check_render(&r, color_class,
+                            stamp ? other->va + command.compute.ts.end.offset : 0);
+         } else {
+            result = send_command(fd, &command, syncs, in, 2);
+         }
          if (result) {
             CHECK(model.job_total == before || agx_win32_lost(fd));
+         } else if (render) {
+            CHECK(model.job_total == before + 1);
+            ++point;
+            binary_set = true;
          } else {
             const APPLE_AGX_G4_COMPUTE_ENVELOPE *e = &model.last;
             const uint64_t end = b->va + (uint64_t)b->units * UNIT;
@@ -1345,6 +1763,8 @@ submit_run(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
          }
       }
       CHECK(!result || (fail_at && calls >= fail_at));
+      /* A scene belongs to a job, or it was given back. */
+      CHECK(scenes_held() <= AGX_WIN32_SLOTS || agx_win32_lost(fd));
    }
    if (agx_win32_lost(fd)) {
       const struct command command = {0};
@@ -1503,6 +1923,138 @@ submit_refusals(void)
    }
 }
 
+/* Renders that must be refused before Windows sees them; none keeps its scene. */
+static void
+render_refusals(void)
+{
+   struct buffer a = {.units = 1}, b = {.units = 5}, c = {.units = 1};
+   const uint64_t code = AGX_WIN32_USC_BASE + AGX_WIN32_USC_FIRST;
+
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "render");
+   begin(1, 0, 0);
+   model.finish_waits = true;
+   int fd = open_queue();
+   CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) && !make_buffer(fd, &b, 1, true) &&
+         !make_buffer(fd, &c, 2, false));
+   CHECK(!bind_buffer(fd, &c, code, DRM_ASAHI_BIND_READ));
+#define REFUSE_RENDER(edit, error)                                             \
+   do {                                                                        \
+      struct render_command r = make_render(&a, &b, 64, 64, 4);                \
+      edit;                                                                    \
+      CHECK(send_render(fd, &r, NULL, 0, 0) == -1);                            \
+      CHECK(errno == (error));                                                 \
+      CHECK(!model.job_total && !agx_win32_lost(fd) && !scenes_held());        \
+      CHECK(!model.render_refusals);                                           \
+   } while (0)
+   REFUSE_RENDER(r.render.layers = 2, EOPNOTSUPP);
+   REFUSE_RENDER(r.render.layers = 0, EINVAL);
+   REFUSE_RENDER(r.header.size += 8, EINVAL);
+   REFUSE_RENDER(r.header.vdm_barrier = 1, EINVAL);
+   REFUSE_RENDER(r.header.cmd_type = 9, EINVAL);
+   REFUSE_RENDER(r.list_header.cmd_type = 0, EINVAL); /* no list */
+   REFUSE_RENDER(r.count = 0, EINVAL);
+   REFUSE_RENDER((r.count = 11), EINVAL);
+   REFUSE_RENDER(r.list[0].flags = 3, EINVAL);
+   REFUSE_RENDER(r.list[0].flags = 32, EINVAL);
+   REFUSE_RENDER(r.list[0].pad = 1, EINVAL);
+   REFUSE_RENDER(r.render.ts_vtx.end.handle = a.object, EINVAL);
+   REFUSE_RENDER(r.render.ts_vtx.start.handle = a.object, EINVAL);
+   REFUSE_RENDER(r.render.ts_frag.start.handle = a.object, EINVAL);
+   REFUSE_RENDER(r.render.ts_frag.end.handle = 7, EINVAL);
+   REFUSE_RENDER(r.render.flags = 8, EINVAL);
+   REFUSE_RENDER(r.render.width_px = 0, EINVAL);
+   REFUSE_RENDER(r.render.width_px = 16385, EINVAL);
+   REFUSE_RENDER(r.render.utile_width_px = 64, EINVAL);
+   REFUSE_RENDER(r.render.samples = 3, EINVAL);
+   /* only the parser of the kernel driver finds these */
+   REFUSE_RENDER(r.list[0].size = 6 * UNIT, EINVAL);
+   REFUSE_RENDER(r.list[0].pointer += 64ull << 30, EINVAL); /* read-only */
+   REFUSE_RENDER(r.list[0].pointer = APPLE_AGX_G4_PRIVATE_VA_BASE + 0x100000, EINVAL);
+   REFUSE_RENDER((r.list[1] = (struct drm_asahi_attachment){a.va, 2 * UNIT, 0, 0}, r.count = 2),
+                 EINVAL);
+   REFUSE_RENDER(r.render.vdm_ctrl_stream_base = 0, EINVAL);
+   REFUSE_RENDER(r.render.vdm_ctrl_stream_base = a.va + UNIT, EINVAL);
+   REFUSE_RENDER(r.render.isp_scissor_base = a.va + UNIT, EINVAL);
+   REFUSE_RENDER(r.render.isp_oclqry_base = b.va + 2 * UNIT, EINVAL); /* needs 256 KiB */
+   REFUSE_RENDER(r.render.isp_oclqry_base = b.va + (64ull << 30), EINVAL);
+   REFUSE_RENDER(r.render.bg.usc = 4 | 0x40000, EINVAL);
+   REFUSE_RENDER((r.render.depth.base = a.va + UNIT), EINVAL);
+   /* and only its builder these */
+   REFUSE_RENDER(r.render.isp_dbias_base = 0, EINVAL);
+   REFUSE_RENDER(r.render.isp_scissor_base = 0, EINVAL);
+   REFUSE_RENDER(r.list[0].size = 64 * 64 * 4 - 1, EINVAL);
+   REFUSE_RENDER((r.render.samples = 4, r.render.utile_width_px = r.render.utile_height_px = 16),
+                 EINVAL); /* the target has one sample */
+   REFUSE_RENDER(r.render.sample_size_B = 0, EINVAL);
+   REFUSE_RENDER(r.render.sample_size_B = 12, EINVAL);
+   REFUSE_RENDER(r.render.sample_size_B = 40, EINVAL); /* above the tile memory */
+   REFUSE_RENDER(r.render.flags = DRM_ASAHI_RENDER_VERTEX_SCRATCH, EINVAL);
+   REFUSE_RENDER((r.render.depth.base = a.va, r.render.isp_zls_pixels = 0), EINVAL);
+   REFUSE_RENDER((r.list[0].flags = 0, r.render.stencil.base = b.va), EINVAL);
+   REFUSE_RENDER((r.list[0].flags = 0, r.render.depth.base = a.va), EINVAL);
+   CHECK(!model.renders && model.acquired > 10);
+
+   /* four targets, depth and stencil, programs, occlusion queries */
+   struct render_command r = make_render(&a, &b, 64, 64, 4);
+   for (r.count = 1; r.count < 4; ++r.count)
+      r.list[r.count] = (struct drm_asahi_attachment){b.va + r.count * UNIT, 64 * 64 * 8, 0, 8};
+   r.list[r.count++] = (struct drm_asahi_attachment){a.va, UNIT, 0, 0};
+   r.list[r.count++] = (struct drm_asahi_attachment){a.va, UNIT, 0, 0};
+   r.render.sample_size_B = 32;
+   r.render.utile_height_px = 16;
+   r.render.depth.base = a.va;
+   r.render.stencil.base = a.va + PAGE;
+   r.render.isp_oclqry_base = b.va;
+   r.render.bg.usc = r.render.eot.usc = r.render.partial_bg.usc = r.render.partial_eot.usc =
+      (uint32_t)AGX_WIN32_USC_FIRST | 4;
+   r.render.flags = DRM_ASAHI_RENDER_VERTEX_SCRATCH;
+   r.render.vertex_helper.binary = (uint32_t)AGX_WIN32_USC_FIRST | 1;
+   r.render.vertex_helper.data = a.va + 64;
+   CHECK(!send_render(fd, &r, NULL, 0, 0) && model.renders == 1);
+   check_render(&r, APPLE_AGX_G4_COLOR_BGRA8, 0);
+   /* no target at all: a page takes the place; and a large size */
+   r = make_render(&a, &c, 8192, 8192, 0);
+   r.list[0].size = PAGE;
+   r.render.sample_size_B = 0;
+   CHECK(!send_render(fd, &r, NULL, 0, 0) && model.renders == 2);
+   check_render(&r, APPLE_AGX_G4_COLOR_NONE, 0);
+
+   /* More renders than the kernel driver has scenes for, none finished before
+    * somebody waits for it. */
+   for (unsigned i = 0; i < 100; ++i) {
+      r = make_render(&a, &b, 64, (uint16_t)(64 + 32 * (i % 3)), 4);
+      CHECK(!send_render(fd, &r, NULL, 0, 0) && model.job_count <= AGX_WIN32_SLOTS);
+   }
+   CHECK(model.renders == 102 && model.refused_scenes);
+   /* Finished jobs give their scenes back with the next job of any kind. */
+   model_reach(model.signalled);
+   const struct command compute = make_command(&a);
+   CHECK(!send_command(fd, &compute, NULL, 0, 0) && !scenes_held());
+   agx_win32_close(fd);
+   end();
+
+   /* judged but not sent */
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "check");
+   begin(2, 0, 0);
+   fd = open_queue();
+   CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) && !make_buffer(fd, &b, 1, true));
+   r = make_render(&a, &b, 64, 64, 4);
+   CHECK(send_render(fd, &r, NULL, 0, 0) == -1 && errno == ENODEV && !model.job_total &&
+         model.acquired == 1 && !scenes_held() && !agx_win32_lost(fd));
+   agx_win32_close(fd);
+   end();
+
+   /* the switch of the compute step does not let renders through */
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "compute");
+   begin(3, 0, 0);
+   fd = open_queue();
+   CHECK(fd >= 0 && !make_buffer(fd, &a, 0, true) && !make_buffer(fd, &b, 1, true));
+   CHECK(send_render(fd, &r, NULL, 0, 0) == -1 && errno == EOPNOTSUPP && !model.acquired &&
+         !model.job_total);
+   agx_win32_close(fd);
+   end();
+}
+
 /* Two owners of the address space, and descriptions of a wrong device. */
 static void
 refusals(void)
@@ -1568,7 +2120,7 @@ main(void)
    unsigned jobs = 0, touches = 0, most = 0;
    total = 0;
    for (unsigned s = 1; s <= 600; ++s) {
-      total += submit_run(s, 0, 0);
+      total += submit_run(s, 0, 0, false);
       jobs += model.job_total;
       touches += model.touches;
       most = model.job_total > most ? model.job_total : most;
@@ -1577,13 +2129,36 @@ main(void)
           total, jobs, most, touches);
    total = 0;
    for (unsigned s = 1; s <= 9; ++s) {
-      const unsigned count = submit_run(s, 0, 0);
+      const unsigned count = submit_run(s, 0, 0, false);
       for (unsigned n = 1; n <= count; ++n, total += 2) {
-         submit_run(s, n, REFUSED);
-         submit_run(s, n, NO_MEMORY_);
+         submit_run(s, n, REFUSED, false);
+         submit_run(s, n, NO_MEMORY_, false);
       }
    }
    printf("%u single failures of submissions: ok\n", total);
+
+   render_refusals();
+   printf("refused renders: none reaches Windows, none keeps a scene\n");
+   SetEnvironmentVariableA("AGX_VK_SUBMIT", "render");
+   unsigned renders = 0, waits = 0;
+   total = jobs = 0;
+   for (unsigned s = 1; s <= 200; ++s) {
+      total += submit_run(s, 0, 0, true);
+      jobs += model.job_total;
+      renders += model.renders;
+      waits += model.refused_scenes;
+   }
+   printf("200 series with renders, %u calls, %u jobs, %u renders, %u waits for a scene: "
+          "accepted\n", total, jobs, renders, waits);
+   total = 0;
+   for (unsigned s = 1; s <= 4; ++s) {
+      const unsigned count = submit_run(s, 0, 0, true);
+      for (unsigned n = 1; n <= count; ++n, total += 2) {
+         submit_run(s, n, REFUSED, true);
+         submit_run(s, n, NO_MEMORY_, true);
+      }
+   }
+   printf("%u single failures with renders: ok\n", total);
    SetEnvironmentVariableA("AGX_VK_SUBMIT", NULL);
    unsigned failures = 0;
    for (unsigned s = 1; s <= 6; ++s) {

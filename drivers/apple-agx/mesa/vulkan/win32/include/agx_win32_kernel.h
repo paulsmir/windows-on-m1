@@ -8,8 +8,8 @@
  *   wddm   BOs and GPU mappings of the AppleAgx adapter, over D3DKMT.
  * Without the variable there is no device. AGX_VK_SUBMIT=compute lets compute
  * commands through: with wddm to the GPU, with stub to the checks of the KMD
- * only. AGX_VK_SUBMIT=check stops before the last step, and fails. Every other
- * submission fails.
+ * only. AGX_VK_SUBMIT=render lets renders through too. AGX_VK_SUBMIT=check
+ * stops before the last step, and fails. Every other submission fails.
  * File descriptors are tokens of this layer, never CRT descriptors. */
 #ifndef AGX_WIN32_KERNEL_H
 #define AGX_WIN32_KERNEL_H
@@ -26,6 +26,12 @@ extern "C" {
 #define AGX_WIN32_USC_BASE        0x1100000000ull
 #define AGX_WIN32_USC_PRIVATE_TOP 0x02000000ull
 #define AGX_WIN32_USC_FIRST       0x10000ull
+
+/* One difference from the UAPI. A render needs DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS
+ * right before it: every colour target, then depth, then a separate stencil
+ * buffer, each as the whole image plane, or one writable page when there is
+ * nothing. In drm_asahi_attachment, `flags` is the bytes of a pixel of a colour
+ * target and 0 for the others. The KMD wants to know that of the first one. */
 
 struct util_sync_provider;
 

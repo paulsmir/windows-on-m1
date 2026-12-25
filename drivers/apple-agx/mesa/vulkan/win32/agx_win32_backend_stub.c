@@ -1,7 +1,7 @@
 /* A backend without a GPU: host memory for BOs, no page tables. It exists to
  * run the parts of the driver that need no GPU, and is offered only when
- * AGX_VK_DEVICE=stub. With AGX_VK_SUBMIT=compute it judges a job with the
- * parser of the kernel driver and calls it finished; nothing executes it.
+ * AGX_VK_DEVICE=stub. With AGX_VK_SUBMIT=compute or render it judges a job with
+ * the parser of the kernel driver and calls it finished; nothing executes it.
  * Also holds the choice between the backends and the submit switch. */
 #include "agx_win32_backend.h"
 
@@ -35,6 +35,8 @@ agx_win32_backend_submit_mode(void)
 
    if (length == 7 && !strcmp(mode, "compute"))
       return AGX_WIN32_SUBMIT_COMPUTE;
+   if (length == 6 && !strcmp(mode, "render"))
+      return AGX_WIN32_SUBMIT_RENDER;
    if (length == 5 && !strcmp(mode, "check"))
       return AGX_WIN32_SUBMIT_CHECK;
    return AGX_WIN32_SUBMIT_NONE;
@@ -43,6 +45,8 @@ agx_win32_backend_submit_mode(void)
 struct agx_win32_device {
    volatile LONG64 fence;
    enum agx_win32_submit_mode mode;
+   uint64_t scenes;     /* handed out so far */
+   uint32_t scene_held; /* of the last 32, bit id % 32 */
 };
 
 static int
@@ -57,6 +61,8 @@ stub_open(struct agx_win32_device **device, struct agx_win32_info *info)
       .core_mask = 0xff,
       .max_bo_size = 1ull << 32,
       .submit = (*device)->mode != AGX_WIN32_SUBMIT_NONE,
+      .render = (*device)->mode == AGX_WIN32_SUBMIT_CHECK ||
+                (*device)->mode == AGX_WIN32_SUBMIT_RENDER,
    };
    return 0;
 }
@@ -200,11 +206,56 @@ stub_stream_valid(const struct agx_win32_job *job, uint64_t base, uint64_t end)
 }
 
 static int
+stub_prove(struct agx_win32_device *device, const struct agx_win32_job *job)
+{
+   (void)device, (void)job;
+   return 0;
+}
+
+/* Every scene has the same addresses in the private window: nothing uses them. */
+static int
+stub_scene_acquire(struct agx_win32_device *device, const APPLE_AGX_G4_NATIVE_RENDER *render,
+                   struct agx_win32_scene *scene)
+{
+   unsigned bytes[APPLE_AGX_G4_PROCESS_RANGE_COUNT];
+   const uint32_t bit = 1u << ((device->scenes + 1) % 32);
+
+   if (!AppleAgxG4ProcessRequiredBytes(render, bytes))
+      return ENODEV;
+   if (device->scene_held & bit)
+      return EBUSY;
+   uint64_t va = APPLE_AGX_G4_PRIVATE_VA_BASE;
+   for (unsigned i = 0; i < APPLE_AGX_G4_PROCESS_RANGE_COUNT; ++i) {
+      scene->ranges[i] = (APPLE_AGX_G4_PROCESS_RANGE){va, bytes[i], 0};
+      va += bytes[i];
+   }
+   if (va > APPLE_AGX_G4_PRIVATE_VA_BASE + APPLE_AGX_G4_PRIVATE_VA_BYTES)
+      return ENOMEM;
+   device->scene_held |= bit;
+   ++device->scenes;
+   scene->lease = (APPLE_AGX_G4_PRIVATE_LEASE){1, 1, device->scenes, device->scenes};
+   return 0;
+}
+
+static int
+stub_scene_release(struct agx_win32_device *device, const APPLE_AGX_G4_PRIVATE_LEASE *lease)
+{
+   const uint32_t bit = 1u << (lease->SceneId % 32);
+   if (!(device->scene_held & bit))
+      return EIO;
+   device->scene_held &= ~bit;
+   return 0;
+}
+
+static int
 stub_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
             uint64_t *value)
 {
    APPLE_AGX_G4_COMPUTE_VIEW view;
    APPLE_AGX_G4_FAILURE failure;
+   /* A render was judged one layer above, with the scene. */
+   if (!AppleAgxG4IsCompute(job->private_data, job->private_size))
+      goto accepted;
    const int result = AppleAgxG4ParseComputeFlagsEx(
       job->private_data, job->private_size, job->private_size, job->command_va,
       job->command_size, AGX_WIN32_PREEMPT_BYTES, 0, stub_access, (void *)job, &view,
@@ -220,7 +271,8 @@ stub_submit(struct agx_win32_device *device, const struct agx_win32_job *job,
       fprintf(stderr, "agx_stub: the stream has no start barrier or a wrong end\n");
       return EINVAL;
    }
-   if (device->mode != AGX_WIN32_SUBMIT_COMPUTE) {
+accepted:
+   if (device->mode == AGX_WIN32_SUBMIT_CHECK) {
       fprintf(stderr, "agx_stub: " AGX_WIN32_CHECKED "\n");
       return ENODEV;
    }
@@ -253,6 +305,9 @@ const struct agx_win32_backend agx_win32_backend_stub = {
    .unmap = stub_unmap,
    .queue_open = stub_ready,
    .queue_close = stub_queue_close,
+   .prove = stub_prove,
+   .scene_acquire = stub_scene_acquire,
+   .scene_release = stub_scene_release,
    .submit = stub_submit,
    .fence_finish = stub_fence_finish,
    .fence_done = stub_fence_done,

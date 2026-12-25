@@ -1,10 +1,11 @@
-/* One compute command of the Asahi UAPI as the envelope of our KMD, and the
- * list of mappings the KMD has to prove before it runs. No kernel calls. */
+/* One command of the Asahi UAPI as the envelope of our KMD, and the list of
+ * mappings the KMD has to prove before it runs. No kernel calls. */
 #ifndef AGX_WIN32_SUBMIT_H
 #define AGX_WIN32_SUBMIT_H
 
 #include <stdint.h>
 
+#include "agx_win32_backend.h"
 #include "agx_win32_vm.h"
 #include "apple_agx_g4_submit.h"
 
@@ -26,12 +27,37 @@ struct agx_win32_object {
    uint64_t offset, range;
 };
 
+/* The envelope of a render: a list of attachments, then the render. */
+#define AGX_WIN32_RENDER_BYTES                                                 \
+   (2 * sizeof(APPLE_AGX_G4_NATIVE_HEADER) +                                   \
+    APPLE_AGX_G4_MAX_ATTACHMENTS * sizeof(APPLE_AGX_G4_ATTACHMENT) +           \
+    sizeof(APPLE_AGX_G4_NATIVE_RENDER))
+struct agx_win32_render {
+   struct {
+      APPLE_AGX_G4_PRIVATE_HEADER_V3 header;
+      uint8_t native[AGX_WIN32_RENDER_BYTES];
+   } envelope;
+   uint32_t native_size;
+   uint32_t color_class;
+   APPLE_AGX_G4_NATIVE_RENDER render; /* a copy of the one in the envelope */
+};
+
 /* 0; EOPNOTSUPP for a render; EINVAL for anything the KMD would not run. */
 int agx_win32_compose_compute(const struct drm_asahi_submit *submit,
                               const struct agx_win32_vm *vm,
                               const struct agx_win32_object *objects,
                               uint32_t object_count, uint64_t slot_va,
                               APPLE_AGX_G4_COMPUTE_ENVELOPE *envelope);
+
+/* Everything but the header, which names the scene. 0; EOPNOTSUPP for more than
+ * one layer; EINVAL. What only the KMD's own code knows is left to the judge. */
+int agx_win32_read_render(const struct drm_asahi_submit *submit,
+                          const struct agx_win32_vm *vm,
+                          const struct agx_win32_object *objects,
+                          uint32_t object_count, struct agx_win32_render *render);
+/* 0 or EINVAL. */
+int agx_win32_compose_render(struct agx_win32_render *render, uint64_t slot_va,
+                             const struct agx_win32_scene *scene);
 
 /* A run of bindings, from *index on, that shows one BO in order from offset 0.
  * Returns its size and moves *index behind it. */

@@ -48,8 +48,13 @@ NO_SPARSE = ['sparseBinding', 'sparseResidencyAliased', 'sparseResidencyImage2D'
 # The layer under win32/, and the driver's own description of an allocation.
 # abi/apple_agx_g4_submit is the KMD's parser: the stub backend judges with it.
 WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync', 'agx_win32_submit',
+                 'agx_win32_judge',
                  'agx_win32_backend_stub', 'agx_win32_backend_wddm',
-                 'agx_win32_module', 'abi/render_allocation', 'abi/apple_agx_g4_submit')
+                 'agx_win32_module', 'abi/render_allocation', 'abi/apple_agx_g4_submit',
+                 # the builder of the firmware job, with its template
+                 'abi/apple_agx_g4_builder', 'abi/apple_agx_render_template.generated',
+                 'abi/apple_agx_render_template_rebase', 'abi/apple_agx_render_template_vm_slot',
+                 'abi/apple_agx_relocation', 'abi/apple_agx_exp208_adapter')
 # The kernel driver's own checks, for the model in tests/wddm_test.c.
 TEST_SOURCES = {'wddm_test': ['abi/render_win32_transport.c']}
 ABI = ('shared/include/j313_agx_g2.generated.h', 'shared/include/apple_agx_state.h',
@@ -62,7 +67,19 @@ ABI = ('shared/include/j313_agx_g2.generated.h', 'shared/include/apple_agx_state
        'shared/include/apple_agx_g4_submit.h', 'shared/include/apple_agx_g4_preflight.h',
        'shared/include/apple_agx_g3_copy_abi.h',
        'shared/include/apple_agx_g3_copy_query_receipt.h',
-       'shared/src/apple_agx_g4_submit.c')
+       'shared/src/apple_agx_g4_submit.c', 'shared/include/apple_agx_g3_private_abi.h',
+       'shared/include/apple_agx_g4_builder.h', 'shared/src/apple_agx_g4_builder.c',
+       'shared/include/apple_agx_render_template.h',
+       'shared/src/apple_agx_render_template.generated.c',
+       'shared/include/apple_agx_render_template_rebase.h',
+       'shared/src/apple_agx_render_template_rebase.c',
+       'shared/include/apple_agx_render_template_vm_slot.h',
+       'shared/src/apple_agx_render_template_vm_slot.c',
+       'shared/include/apple_agx_relocation.h', 'shared/src/apple_agx_relocation.c',
+       'shared/include/apple_agx_exp208_relocation.h',
+       'shared/include/apple_agx_exp208_adapter.h', 'shared/src/apple_agx_exp208_adapter.c',
+       'shared/include/apple_agx_backend_runtime.h', 'shared/include/apple_agx_firmware.h',
+       'shared/include/apple_agx_submission.h')
 # Rules that only the DDI bodies have. The model in tests/wddm_test.c repeats
 # them; if one changes in the kernel driver, the projection stops here.
 DDI_RULES = {
@@ -102,7 +119,30 @@ DDI_RULES = {
         '  if (args->DmaBufferUmdPrivateDataSize == sizeof(envelope) &&\n'
         '      args->DmaBufferPrivateDataSize >= sizeof(envelope)) {\n',
         '  if (kind == AppleAgxG4AccessCpuEnvelope)\n'
-        '    return !write && AdmissionG4LogicalEnvelopeAccess(process, va, bytes);\n'],
+        '    return !write && AdmissionG4LogicalEnvelopeAccess(process, va, bytes);\n',
+        # DxgkDdiEscape, the scene of a render
+        '      !AdmissionG3PrivateCachedScene(p,args->hContext,&q) &&\n'
+        '      p->Graph.JobInFlight)\n'
+        '    {status=STATUS_DEVICE_BUSY;',
+        '    if (q.Width || q.Height || q.UtileWidth || q.UtileHeight || q.Layers || q.Samples)\n',
+        '    scene->ReleaseRequested=1u;\n',
+        '    status=AdmissionG3PrivateReleaseScene(p,scene,&view) ? STATUS_SUCCESS : '
+        'STATUS_DEVICE_BUSY;\n',
+        '      q.Layers!=1u || (q.Samples!=1u && q.Samples!=2u && q.Samples!=4u) ||\n'
+        '      q.UtileWidth>32u || q.UtileHeight>32u)\n',
+        '    q.SceneId=q.SceneGeneration=scene->Storage.Generation;\n'
+        '    RtlCopyMemory(q.Ranges,scene->Storage.Ranges,sizeof(q.Ranges));\n'
+        '    context->',
+        # the envelope of a render, asked for and submitted
+        '        v3.Lease.ManagerGeneration != context->GpuvaG3PrivateManagerGeneration)\n',
+        '        scene->ReleaseRequested || scene->Quarantined || scene->Queued ||\n'
+        '        scene->Submitting || scene->Started) return STATUS_INVALID_PARAMETER;\n',
+        '      r.UtileHeightPx==scene->Geometry.UtileHeightPx &&\n'
+        '      r.Layers==scene->Geometry.Layers &&\n',
+        '      !view.AttachmentCount || view.AttachmentCount > APPLE_AGX_G4_MAX_ATTACHMENTS)\n',
+        '  if (!AdmissionG4ResolveOutput(process, &color, &local, &packet)) {\n'
+        '    q->Failure.Subsite = AppleAgxG4FailureOutput;\n'],
+    'shared/src/apple_agx_g4_builder.c': ['  G4_REFUSE(5u, render.Layers != 1u);\n'],
 }
 
 NO_WINDOWS_EXTENSIONS = [

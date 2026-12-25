@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "apple_agx_g4_submit.h"
+
 #define AGX_WIN32_PAGE 0x4000u
 
 struct agx_win32_device;
@@ -19,6 +21,7 @@ struct agx_win32_info {
    uint32_t cores_per_cluster, core_mask;
    bool soft_faults;
    bool submit; /* submit() may be called: AGX_VK_SUBMIT */
+   bool render; /* and with renders */
    uint64_t max_bo_size;
 };
 
@@ -56,6 +59,12 @@ struct agx_win32_job {
    uint32_t extent_count;
 };
 
+/* Memory of the KMD that the firmware needs while it runs one render. */
+struct agx_win32_scene {
+   APPLE_AGX_G4_PROCESS_RANGE ranges[APPLE_AGX_G4_PROCESS_RANGE_COUNT];
+   APPLE_AGX_G4_PRIVATE_LEASE lease; /* never SceneId 0 */
+};
+
 struct agx_win32_backend {
    int (*open)(struct agx_win32_device **device, struct agx_win32_info *info);
    void (*close)(struct agx_win32_device *device);
@@ -82,6 +91,16 @@ struct agx_win32_backend {
    int (*queue_open)(struct agx_win32_device *device);
    /* Waits a limited time for the jobs. Before release. */
    void (*queue_close)(struct agx_win32_device *device);
+   /* Are the extents of the job in the page tables the GPU walks? Before the
+    * two calls below; ENOMEM when they are not. */
+   int (*prove)(struct agx_win32_device *device, const struct agx_win32_job *job);
+   /* ENOMEM, EBUSY: possible again when older scenes are given back. */
+   int (*scene_acquire)(struct agx_win32_device *device,
+                        const APPLE_AGX_G4_NATIVE_RENDER *render,
+                        struct agx_win32_scene *scene);
+   /* Only after the job that used it, or without one. 0 or EIO. */
+   int (*scene_release)(struct agx_win32_device *device,
+                        const APPLE_AGX_G4_PRIVATE_LEASE *lease);
    /* Jobs run in the order of the calls; *value is what the fence has after
     * this one. EIO: the job may run. Every other error: it was not submitted. */
    int (*submit)(struct agx_win32_device *device, const struct agx_win32_job *job,
@@ -108,12 +127,14 @@ int agx_win32_fence_signal(int fd, uint64_t value);
 /* The backend AGX_VK_DEVICE names ("stub" or "wddm"), or NULL. */
 const struct agx_win32_backend *agx_win32_backend_select(void);
 
-/* AGX_VK_SUBMIT: "compute" lets jobs leave this layer. "check" does the same
- * except for the last call: the job is judged and then refused. */
+/* AGX_VK_SUBMIT: "compute" lets compute jobs leave this layer, "render" also
+ * renders. "check" does the same except for the last call: the job is judged and
+ * then refused. */
 enum agx_win32_submit_mode {
    AGX_WIN32_SUBMIT_NONE,
    AGX_WIN32_SUBMIT_CHECK,
    AGX_WIN32_SUBMIT_COMPUTE,
+   AGX_WIN32_SUBMIT_RENDER,
 };
 enum agx_win32_submit_mode agx_win32_backend_submit_mode(void);
 /* The only sign that a check came to its end: the bench script looks for it. */
