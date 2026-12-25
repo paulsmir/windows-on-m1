@@ -113129,3 +113129,21 @@ EXP3321 HARDWARE BEFORE 2026-12-25: Vulkan step 3, first compute job on the GPU 
 - Order: check, one, all, each in its own folder, the next only after a pass. EXPECTED: STEP3 PASS for each.
 - STOP: any STOP, CHANGED or FAIL line, wrong data, a new fault or reset, dwm restarted, a frozen desktop; no second try. RECOVERY: end the test program, ordered restart to the standing pair 750619fa + 170a91b4; emergency only 3113.
 - Run: experiments/EXP3321-vk3/run.sh.
+
+EXP3321 HARDWARE ACTUAL 2026-12-25 (Vulkan step 3, compute, 30.0.3131.0, m1n1 275fec7a, boot EXP3317-vis)
+
+- check PASS, one PASS, all PASS, each ended with its STEP3 PASS line. The first launch of check began no program, the start helper lost its parameters; nothing was sent then, it was started again in a new folder.
+- one: the first compute job finished after 675 us, one word written, all others kept. all: 19 rounds: ok, 4721 ms
+- Receipts and event 4101 unchanged in every stage, GPU faults 0 to 0, 0 resets, dwm the same process.
+
+Verdict: confirmed. The KMD and the firmware run Honeykrisp compute jobs with the right results. Renders are not shown by this.
+
+EXP3322 HARDWARE BEFORE 2026-12-25: Vulkan step 4, first renders, draws 1 to 6 only (architect order, independent review of the same source passed for these draws), same boot EXP3317-vis, same package and files as EXP3321 (vulkan_asahi.dll 339e3000575ba298f5a8d389fcb135f4fa61dc7f0350f5f17e202ce8f6ad5f9d). Base STANDING 30.0.3119.0.
+
+- SINGLE VARIABLE against EXP3321: render jobs with a private scene instead of compute only.
+- HYPOTHESIS: the KMD and the firmware run a Honeykrisp render as they run ours from D3D and OpenGL.
+- WHY THIS HYPOTHESIS: 1. compute of the same layer passed in EXP3321; 2. the parser and the job builder of the KMD accept these draws offline; 3. the envelope is the one of the shipped render path.
+- WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: SHEET-step4.md. WHAT IS STILL UNKNOWN: whether the scene is lent for real mappings and whether background, end-of-tile and linked shader programs give the right pixels. Draw 3 is suspect: its background word has 4 in the low bits, the shipped path uses 8 with four targets.
+- Order: check with draws 1 to 6, then one draw at a time from 1 to 6, the next only after a pass, then all with draws 1 to 6. Draw 6 compares no pixels, its pass means only that it ran.
+- STOP: any STOP, CHANGED or FAIL line, a wrong pixel, a new fault or reset, dwm restarted; no second try. RECOVERY: end the test program, ordered restart to the standing pair; emergency only 3113.
+- Run: experiments/EXP3322-vk4/run.sh.
