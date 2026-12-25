@@ -113004,3 +113004,12 @@ NOTE: the same-build check is not asked for 3123, its 32-bit parts carry another
 STOP: a bugcheck, a GPU reset, dwm restarted: evidence, back to 3131. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S123B-0bc88ffac-signed/package promo-boot.sh 3316 3315 EXP3315-vis bef3316body.txt, started by chain3316.sh.
 - Launcher launch-kbd3316.sh sha256 36066506aca227c8 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 5224f74e7.
+
+### EXP3316 ACTUAL (2026-12-25, 30.0.3123.0 = 0bc88ffac1ad0c029f6e04b063942a3fd7cb72a5, pair 750619fa + 170a91b4)
+
+- First start at 18:55:14Z held before any action by the last-known gate: a dry run of the package guard for the next kit had written an old reading into the last-known record (the guard rewrites it on every reading). Repaired with a fresh live reading, package files identical, the gate then passed by its own rule.
+- Boot: started again after 18:56Z, dwm since 18:59:44Z, chain ended rc 0 at 19:03:29Z, 30.0.3123.0 bound. Smoke set 18 cases, 0 different from 3130. Health OK at 19:04:49Z, 0 resets, 0 bugchecks, display and SSH alive.
+- The speed script stopped once on a fixed limit of 3500 MB for the host disk. The limit measured the wrong thing: the working volume is an image that is almost fully allocated, with 34 GB free inside. The script now asks the disk gate of the chains; for the next kit spacegate.sh asks 6144 MiB inside and 2300 MiB on the host disk, with a shell test of both limits.
+- Stopped by the architect at 19:07:03Z during the settle, because the owner came back and goes first. No speed run was made.
+
+Verdict: INCONCLUSIVE, the question of the control pair stays open. Next: the silent sound test and the owner's games, then the control pair in a new boot the same evening.
