@@ -22,6 +22,7 @@ SHIM = r'''
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
@@ -41,7 +42,11 @@ enum{D3D12DDI_RD_TEXTURE1D=2,D3D12DDI_RD_TEXTURE3D=4,D3D12DDI_RD_TEXTURECUBE=5};
 enum D3D12DDI_DESCRIPTOR_HEAP_TYPE{D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,OTHER_HEAP};
 constexpr UINT kCbvSrvUavDescriptorBytes=160,kHeapFormOffset=64;
 static UINT DescriptorBytes(D3D12DDI_DESCRIPTOR_HEAP_TYPE){return 160;}
-struct AgxD3d12Heap{UINT64 layout;BYTE*cpu;BYTE*mirror;UINT64 bytes;};
+static LONG InterlockedOr(volatile LONG*p,LONG v){const LONG was=*p;*p|=v;return was;}
+constexpr UINT HEAP_ZERO_MEMORY=8;static int GetProcessHeap(){return 0;} static void*HeapAlloc(int,UINT,SIZE_T n){return calloc(1,n);}
+#include "agx_d3d12_heap_blocks.h"
+#define ARRAYSIZE(x) (sizeof(x)/sizeof((x)[0]))
+struct AgxD3d12Heap{UINT64 layout;BYTE*cpu;BYTE*mirror;UINT64 bytes;AgxD3d12HeapBlocks*blocks=nullptr;};
 struct AgxD3d12Descriptor{UINT kind,reserved;AgxD3d12Heap*heap;UINT layers;};
 struct AGX_D3D12_BUFFER{AgxD3d12Heap*heap;}; struct AGX_D3D12_OWNER{HRESULT result=S_OK;}; struct AgxD3d12Device{AGX_D3D12_OWNER*owner;};
 struct D3D12DDI_HDEVICE{void*pDrvPrivate;}; struct D3D12DDI_CPU_DESCRIPTOR_HANDLE{SIZE_T ptr;};
@@ -91,7 +96,7 @@ int main(){
 
 def functions(text):
     out = [re.search(r'struct AgxD3d12HeapForm \{.*?\n\};\n', text, re.S).group(0)]
-    for head in ('static AgxD3d12HeapForm *HeapFormOf(', 'static void MirrorHeapForms(', 'static void PackViewHeapForm(',
+    for head in ('static AgxD3d12HeapForm *HeapFormOf(', 'static bool NullHeapForm(', 'static void MirrorHeapForms(', 'static void PackViewHeapForm(',
                  'static VOID APIENTRY CopyDescriptorsSimple(', 'static HRESULT VisitHeapSlot('):
         found = re.search(r'^' + re.escape(head) + r'[^;{]*\{.*?\n\}\n', text, re.S | re.M)
         out.append(found.group(0))
@@ -103,7 +108,7 @@ class HeapSlotRepack(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             src, exe = Path(d) / 't.cpp', Path(d) / 't'
             src.write_text(SHIM + functions(DDI.read_text()) + MAIN)
-            p = subprocess.run(['c++', '-std=c++17', '-g', '-fsanitize=address,undefined', str(src), '-o', str(exe)],
+            p = subprocess.run(['c++', '-std=c++17', '-g', '-fsanitize=address,undefined', '-I', str(DDI.parent), str(src), '-o', str(exe)],
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr[-4000:])
             p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
