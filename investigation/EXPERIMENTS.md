@@ -112878,3 +112878,13 @@ EXPECTED: S-DMA VERDICT, and NOTHING REPEATS WITH THE RING on both sides (muted 
 LIMIT: with the amplifiers muted no repeat can show, so part A says nothing about the small buffers after the DMA. Part B (sound) is NOT released.
 STOP: any other volume receipt, register, jack value, amplifier fault, guard revoke, HV fault line, bugcheck, dead desktop. Every stop ends the own tone, mutes, sets SpeakerProtection=0 and restarts the audio device. RECOVERY: ordered restart, audio package removed, boot 750619fa + 170a91b4; after a hang m1n1 drops the amplifier line after 250 ms + 50 ms.
 - Launcher launch-kbd3312.sh sha256 f6d968c103c3440c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD f3bd63345.
+
+### EXP3312 ACTUAL (2026-12-25, speaker pair 86cda775 + 2f460aae, audio 0.1.12.27, GPU 30.0.3129.0)
+
+- Launch 15:24:58Z, guest ready before 15:26:19Z, chain end 15:29:24Z rc 9 (stopped by the kit). No bugcheck, no hypervisor fault line, network worked. Nothing was audible by design: volume receipt muted=1, appliedCdB=-10000, stage 1, ceiling -3000 before the stream, PLAY_CFG2 0xc8 on both amplifiers during it.
+- 60 s muted tone, 15:28:15Z to 15:29:18Z, complete. S-DMA VERDICT: ADDRESSES EQUAL, the five listed pages have the same address for the DMA, the CPU and the audio class driver. DART ERROR=0x03010400, no fault recorded.
+- Ring sum: VALID (1202 chunks, gap 50050 us, capture 1 = starts 1). Left V 0.084 LSB rms, limit 0.118, nothing repeats. RIGHT V 0.167 LSB rms, limit 0.089, REPEATS every 2560 frames. The sheet expects no repeat on both sides of the muted control: UNEXPECTED, meaning open, given to the audio session.
+- The kit stopped after the tone because of its own defect: the step "sdzg clear" before the stream was missing, so the judge saw the gap of 150112 us that the report g0 had shown before the audio package was installed. The long-gap counters did not grow during the tone; no revoke, no fault. After the stop: muted, SpeakerProtection 0, device restarted.
+- Not run: the 5 s muted tone (no comparison of the DART error register at a second start) and the FULL with the gap reading.
+- VERDICT: hypothesis (the DMA reads other memory than the CPU writes) REJECTED for the addresses in the tables. Not excluded, as the sheet says: a stale translation inside the DART. Part B is not released. Next kit: clear the gap window before every stream.
+- Evidence: .local/experiments/EXP3312-vis/evidence/spk (raw-a60.txt, dec-a60.txt, run.log; local only).
