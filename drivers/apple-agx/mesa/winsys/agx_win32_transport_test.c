@@ -492,6 +492,8 @@ static void test_v7_requires_and_preserves_external_depth_reference(void) {
   metadata.PppMultisampleControl = 0x88u;
   metadata.DepthReference = 9u;
   metadata.DepthCompressionReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
+  metadata.StencilReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
+  metadata.StencilCompressionReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
   metadata.DepthStride = 1u;
   metadata.ZlsControl = 0x80000ULL;
   metadata.IspZlsPixels = 0x00100010ULL;
@@ -517,6 +519,10 @@ static void test_v7_requires_and_preserves_external_depth_reference(void) {
          view.NativeBatch->ZlsControl == 0x80000ULL);
 
   metadata.DepthReference = APPLE_AGX_WIN32_OPTIONAL_REFERENCE;
+  assert(AgxWin32TransportBuildDrawVersion(&input,
+      APPLE_AGX_WIN32_COMMAND_VERSION_DEPTH_BATCH, bytes, sizeof(bytes),
+      &commandBytes) == AppleAgxWin32AbiAllocationIndex);
+  metadata.DepthReference = 4u;
   assert(AgxWin32TransportBuildDrawVersion(&input,
       APPLE_AGX_WIN32_COMMAND_VERSION_DEPTH_BATCH, bytes, sizeof(bytes),
       &commandBytes) == AppleAgxWin32AbiRole);
