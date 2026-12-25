@@ -74,7 +74,7 @@ struct SLOT { uint64_t Token, Bytes, CanonicalGpuVa; BOOL Active, Direct, System
   BYTE *PrivateStaging, *LockedBase; D3DKMT_HANDLE KernelAllocation, StagingAllocation; };
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct ADMISSION_UMD_DEVICE { ADAPTER *Adapter; H RuntimeDevice; void *KernelContext; CB *KernelCallbacks;
-  HRESULT GpuvaFailure; BOOL DrawTerminal, CopyBusy, CopyNoWait; UINT UploadsPending; ULONGLONG CopyBusySpent;
+  HRESULT GpuvaFailure; BOOL DrawTerminal, CopyBusy, CopyNoWait, CopyMayMiss; UINT UploadsPending; ULONGLONG CopyBusySpent;
   UINT CopyBusyRetries, CopyBusyMissed, CopyBusyDelayed, CopyBusyLost; int ScreenBufferLock; SLOT ScreenBuffers[3]; };
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 3u
 #define AcquireSRWLockShared(x) (void)(x)
@@ -91,6 +91,7 @@ static int VirtualFree(void *p, int, int){ free(p); return 1; }
 enum { AppleAgxWin32BufferGpuWrite=1 };
 static ULONGLONG tick;
 static ULONGLONG GetTickCount64(void){ return tick; }
+static void Sleep(unsigned){ tick+=16; }
 static SLOT *find_slot(ADMISSION_UMD_DEVICE *d, uint64_t t){ for(auto &s:d->ScreenBuffers) if(s.Active && s.Token==t) return &s; return nullptr; }
 static int restore_residency(ADMISSION_UMD_DEVICE *, uint64_t){ return 1; }
 static int touch_device(ADMISSION_UMD_DEVICE *, uint64_t){ return 1; }
@@ -107,15 +108,17 @@ static void AdmissionUmdDiagnostic(const char *n, HRESULT, const UINT *v, UINT){
 static unsigned replaced;
 static int replace_canonical(ADMISSION_UMD_DEVICE *, SLOT *){ ++replaced; return 0; }
 
-/* The kernel: busy for the next `busy` requests, or refusing for good. */
-static unsigned busy, served, escapes, slow; static bool broken, old; static BYTE canonical[3][64];
+/* The kernel: busy for the next `busy` requests, or refusing for good. `slow`:
+ * each wait ends well after that many ms; a question without waiting then
+ * finds it free every `poll`-th time (0 never). */
+static unsigned busy, served, escapes, slow, poll, asked; static bool broken, old; static BYTE canonical[3][64];
 static HRESULT kernel(void *, D3DDDICB_ESCAPE *e){
   auto *q=(APPLE_AGX_G3_COPY_REQUEST *)e->pPrivateDriverData; ++escapes;
   if(broken) return E_FAIL;
   assert(!(q->Reserved & ~APPLE_AGX_G3_COPY_RESERVED_MASK));
   const bool nowait=(q->Reserved & APPLE_AGX_G3_COPY_FLAG_NOWAIT)!=0;
   if(nowait && old) return E_FAIL;
-  if(!busy && slow){ if(nowait){ q->Reserved=APPLE_AGX_G3_COPY_RESULT_BUSY; return S_OK; } tick+=slow; }
+  if(!busy && slow){ if(!nowait) tick+=slow; else if(!poll || ++asked%poll){ q->Reserved=APPLE_AGX_G3_COPY_RESULT_BUSY; return S_OK; } }
   if(served) --served; else if(busy){ --busy; if(!nowait) tick+=3000;
     if(!AppleAgxG3CopyAnswersBusy(62u,q->Reserved)) return E_FAIL;
     q->Reserved=APPLE_AGX_G3_COPY_RESULT_BUSY; return S_OK; }
@@ -227,9 +230,17 @@ int main(int argc, char **argv){
   p=map(s); busy=forever; assert(unmap(s) && s->UploadMissed); busy=0; broken=true;
   AdmissionUmdGpuvaRetryUploads(&d); broken=false;
   assert(!s->UploadMissed && !d.UploadsPending && d.CopyBusyLost==1 && d.GpuvaFailure==S_OK);
-  /* Waits that end in a copy count as well: one call stays bounded. */
-  s=fresh(); s->GpuWritten=TRUE; slow=2900; start=tick;
-  assert(!map(s) && s->GpuWritten && tick-start<=2u*ADMISSION_UMD_COPY_BUSY_BUDGET_MS && d.CopyBusy); slow=0;
+  /* Waits that end in a copy use up the budget as well. Then a momentary busy
+   * answer (any paging on the adapter) costs milliseconds, not the device. */
+  s=fresh(); s->GpuWritten=TRUE; memset(canonical[0],60,64); slow=2900; poll=3; start=tick;
+  p=map(s); assert(p && all(p,60) && !s->GpuWritten && !d.CopyBusy && tick-start<=2u*ADMISSION_UMD_COPY_BUSY_BUDGET_MS);
+  /* A kernel that is never free again ends the call after the grace. */
+  s=fresh(); s->GpuWritten=TRUE; poll=0; start=tick;
+  assert(!map(s) && s->GpuWritten && d.CopyBusy && tick-start<=2u*ADMISSION_UMD_COPY_BUSY_BUDGET_MS); slow=0;
+  /* A map that sends a kept picture first: the download has its own budget. */
+  s=fresh(); s->Direct=s->Borrowed=TRUE; s->NativeBo=s; s->NativeMapRelease=released;
+  p=map(s); p[0]=61; busy=forever; assert(unmap(s) && s->UploadMissed); busy=0; slow=1500;
+  p=map(s); assert(p && p[0]==61 && canonical[0][0]==61 && !s->UploadMissed); slow=0;
   /* A map that must not block asks once; an older kernel costs one wait. */
   s=fresh(); s->GpuWritten=TRUE; busy=forever; d.CopyNoWait=TRUE; start=tick; escapes=0;
   assert(!map(s) && d.CopyBusy && escapes==1 && tick==start && !d.CopyBusyMissed && s->GpuWritten);

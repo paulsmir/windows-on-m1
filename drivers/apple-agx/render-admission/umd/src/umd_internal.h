@@ -320,10 +320,11 @@ typedef struct _ADMISSION_UMD_DEVICE {
   UINT CopyEscapeClass;
   /* Set by copy_escape when the time budget ended a busy answer. Spent: ms of
    * waiting in the current transfer call. NoWait: ask once, never wait (a map
-   * that must not block). Pending: slots with UploadMissed. Totals of the
+   * that must not block). MayMiss: the running copy may fail on a busy kernel
+   * without harm. Pending: slots with UploadMissed. Totals of the
    * device: retries, downloads missed, presentation uploads delayed, and of
    * these the ones that never went out. */
-  BOOL CopyBusy, CopyNoWait;
+  BOOL CopyBusy, CopyNoWait, CopyMayMiss;
   UINT UploadsPending;
   ULONGLONG CopyBusySpent;
   UINT CopyBusyRetries, CopyBusyMissed, CopyBusyDelayed, CopyBusyLost;
