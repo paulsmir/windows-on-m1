@@ -206,6 +206,7 @@ enum kernel {
    KERNEL_FILL, KERNEL_FILL_ROP,
    KERNEL_STRETCH, KERNEL_COMBINE,
    KERNEL_ALPHA,
+   KERNEL_TRANSPARENT,
    KERNEL_COUNT
 };
 static const char *const kernel_names[KERNEL_COUNT] = {
@@ -213,6 +214,7 @@ static const char *const kernel_names[KERNEL_COUNT] = {
    "fill", "fill_rop",
    "stretch", "combine",
    "alpha",
+   "transparent",
 };
 
 static nir_shader *
@@ -267,6 +269,18 @@ build_nir(enum kernel kernel)
          source32(&b, mapped(&b, ARG_COLUMN, mapped_index(&b, ARG_COLUMN, x)),
                   mapped(&b, ARG_ROW, mapped_index(&b, ARG_ROW, y))),
          destination32(&b, dx, dy));
+      break;
+   case KERNEL_TRANSPARENT:
+      /* P0 = the key, P1 = the bits of the source pixel compared with it. */
+      value = source32(&b, mapped(&b, ARG_COLUMN, mapped_index(&b, ARG_COLUMN, x)),
+                       mapped(&b, ARG_ROW, mapped_index(&b, ARG_ROW, y)));
+      nir_push_if(&b, nir_ine(&b, nir_iand(&b, value, arg32(&b, ARG_P1)),
+                              arg32(&b, ARG_P0)));
+      nir_store_global(&b, value,
+                       address(&b, ARG_DST, ARG_DST_PITCH, dx, dy, 2),
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      value = NULL;
       break;
    default:
       return NULL;

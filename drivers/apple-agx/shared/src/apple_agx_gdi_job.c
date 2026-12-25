@@ -267,6 +267,22 @@ static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
       return why;
     break;
   }
+  case APPLE_AGX_GDI_OP_TRANSPARENTBLT: {
+    const APPLE_AGX_GDI_CMD_TRANSPARENTBLT *c = &cmd->u.TransparentBlt;
+    *rects = c->SubRects;
+    op->SourceRect = c->Src;
+    op->DestinationRect = c->Dst;
+    op->Kernel = AppleAgxGdiKernelIdTransparent;
+    op->Mapping = APPLE_AGX_GDI_MAP_NEAREST;
+    op->Parameters[0] = c->Color;
+    op->Parameters[1] = (c->Flags & 1u) ? 0xffffffffu : 0x00ffffffu;
+    if ((why = get_surface(surfaces, c->SrcIndex, 0, c->SrcPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    break;
+  }
   default:
     return APPLE_AGX_GDI_REFUSED_OPCODE;
   }

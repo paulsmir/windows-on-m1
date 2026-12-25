@@ -314,6 +314,10 @@ static void run_kernel(U32 id, const unsigned char *a, U32 gx, U32 gy) {
           v |= (e > 255u ? 255u : e) << (8u * i);
         }
         break;
+      case AppleAgxGdiKernelIdTransparent:
+        v = NEAR;
+        if ((v & p[1]) == p[0]) continue;
+        break;
       default: assert(!"kernel");
       }
       store(d, bytes, v);
@@ -641,6 +645,12 @@ static void source_box(int s, BOX *r) {
   r->Top = between(0, (int)surf[s].v.Height - 1);
   r->Bottom = between(r->Top + 1, (int)surf[s].v.Height);
 }
+static U32 colour(int s) { /* often a colour that occurs */
+  return rnd() % 2u ? rnd() * 3u
+                    : wget(s, between(0, (int)surf[s].v.Width - 1),
+                           between(0, (int)surf[s].v.Height - 1));
+}
+
 static void add_bitblt(int s, int d, U32 rop, U32 rop3, U32 rects) {
   APPLE_AGX_GDI_CMD_BITBLT *c = &add(1)->u.BitBlt;
   c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 0);
@@ -672,6 +682,14 @@ static void add_alpha(int s, int d, U32 constant, int has, U32 rects) {
   c->SrcIndex = (U32)s; c->DstIndex = (U32)d; c->SrcPitch = surf[s].pitch;
   c->SourceConstantAlpha = (unsigned char)constant;
   c->SourceHasAlpha = (unsigned char)has;
+}
+static void add_transparent(int s, int d, U32 honor, U32 rects) {
+  APPLE_AGX_GDI_CMD_TRANSPARENTBLT *c = &add(6)->u.TransparentBlt;
+  c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 1);
+  source_box(s, &c->Src);
+  c->SrcIndex = (U32)s; c->DstIndex = (U32)d; c->SrcPitch = surf[s].pitch;
+  c->Color = honor ? colour(s) : colour(s) & 0x00ffffffu;
+  c->Flags = honor;
 }
 int main(void) {
   APPLE_AGX_GDI_TRANSLATION t;
@@ -783,6 +801,12 @@ int main(void) {
     t = run("AlphaBlend, all bytes"); assert(!t.Refused);
   }
 
+  /* TransparentBlt */
+  for (k = 0; k < 4u; ++k) {
+    start();
+    for (i = 0; i < 12u; ++i) add_transparent(1 + (int)(k & 1u), 0, i & 1u, 2u);
+    t = run("TransparentBlt"); assert(!t.Refused);
+  }
   /* All together, in order: a later command sees what an earlier one wrote. */
   for (k = 0; k < 6u; ++k) {
     start();
@@ -791,6 +815,7 @@ int main(void) {
       case 1: add_fill(0, 7u, rnd() & 255u, 1u); break;
       case 2: add_stretch(1, 0, rnd() & 0x30003u, 1u); break;
       case 3: add_alpha(1, 0, rnd() & 255u, (int)(rnd() & 1u), 1u); break;
+      case 4: add_transparent(1, 0, rnd() & 1u, 1u); break;
       default: add(5); /* DXGK_GDIOP_ESCAPE: the driver ignores it */
     }
     t = run("mixed"); assert(!t.Refused);
