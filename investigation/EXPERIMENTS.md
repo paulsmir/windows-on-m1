@@ -112072,3 +112072,13 @@ EXP3285 HARDWARE BEFORE 2026-12-25T03:07:35Z: emergency exit for 3122, tested on
 - WHAT IS STILL UNKNOWN: whether dwm, started under its own account, receives it.
 - STEPS: msaa-off.sh off (sets, reads back, restarts, launcher), dwmenv.ps1, state, then msaa-off.sh clear so that the variable cannot mask 3122. Reading for the Wi-Fi line before any connect.
 - FAIL: dwm without the variable. STOP: bugcheck, GPU reset, no return of the guest. Evidence .local/experiments/EXP3285-exit and EXP3285-vis.
+
+EXP3285 ACTUAL 2026-12-25T03:11:26Z: 30.0.3121.0, ordered restart, guest boot 03:08:23Z, nothing installed.
+- The SSH line set APPLE_AGX_D3D_MSAA_CAPS=0, read it back and restarted: RESTART_SENT 03:07:49Z, proxy answer after 20.8 s, SSH_UP 03:08:43Z, desktop seen 03:08:45Z.
+- Read in the new boot: winlogon, dwm and explorer all carry APPLE_AGX_D3D_MSAA_CAPS=0. Before the restart winlogon and dwm had no APPLE_AGX variable; explorer had and has APPLE_AGX_D3D12_GPU_WAIT=1.
+- 3121 bound, no problem code, Wom1PresentStagingOff=0, dwm running. No bugcheck.
+- The variable is removed from the registry again (read back: absent). The processes of this boot keep their copy, which is the default of 3121.
+- Reading for the Wi-Fi line before any connect, 03:09:46Z: WiFi Disconnected, cable Up 1 Gbps with IPv4Connectivity Internet, one profile (automatic), ConnectRuns 0, WlanConnectTasks 0, WlanScansSinceUp 3, WlanJoinChannel 0, CountryApplied FR, CountryState 1.
+- Prepared, not run: rollback base BASE-3121-bench (8 files equal to SHA256SUMS of the package, signer equal to 3120). The restart script is made repeatable (rb.sh) and only checked with DRY=1, not in a real restart.
+- VERDICT: hypothesis confirmed, the line reaches dwm. That dwm then behaves as before on 3122 is not tested.
+- Evidence: .local/experiments/EXP3285-exit (off.out, dwmenv-after.txt, wifiread.txt, EXIT-3122.md), EXP3285-vis.
