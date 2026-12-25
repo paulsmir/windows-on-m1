@@ -31,6 +31,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_r1_shader_transaction.h"
 /* plain C counters used by both build variants (the command list carries them unconditionally) */
 #include "agx_d3d12_barrier_stats.h"
+#include "agx_d3d12_enhanced_barrier.h"
 extern "C" {
 #include "apple_agx_win32_device_info.h"
 #include "render_win32_transport.h"
@@ -410,6 +411,16 @@ static HRESULT VolumeLayoutCaps(const D3D12DDIARG_GETCAPS *arg) {
 #endif
     return E_NOTIMPL;
 }
+/* Enhanced barriers: reported in an interface 0094 process (Barrier0094);
+ * APPLE_AGX_D3D12_ENHANCED_BARRIERS=0 keeps such a process at the legacy
+ * barriers. The tables below 0094 have no entry for them. */
+static BOOL EnhancedBarriers() {
+    static const BOOL off = [] {
+        char value[2] = {};
+        return GetEnvironmentVariableA("APPLE_AGX_D3D12_ENHANCED_BARRIERS", value, sizeof(value)) == 1 && value[0] == '0';
+    }();
+    return Negotiated0094() && !off;
+}
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 static constexpr BOOL kTypedUavLoads = TRUE; /* C49 */
 #else
@@ -482,6 +493,8 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
             d.OutputMergerLogicOp = TRUE; /* C57 */
             d.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_1;
         });
+        if (SUCCEEDED(hr) && EnhancedBarriers() && arg->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0089))
+            static_cast<D3D12DDI_D3D12_OPTIONS_DATA_0089 *>(arg->pData)->EnhancedBarriersSupported = TRUE;
         break;
     /* from 0090 each release has its own options structure, asked one by one:
      * no relaxed format casting; none of the relaxed copy pitch, vertex
@@ -8277,6 +8290,61 @@ static VOID APIENTRY ResourceBarrier0022(D3D12DDI_HCOMMANDLIST handle, UINT coun
                                  ? static_cast<unsigned>(barriers[i].Transition.StateAfter) : 0u);
     RecordJobBarriers(list, count, barriers);
 }
+/* Enhanced barriers in the terms of the ranged ResourceBarrier
+ * (agx_d3d12_enhanced_barrier.h); with the feature reported the runtime may
+ * send the application's legacy barriers through here as well */
+static VOID APIENTRY Barrier0094(D3D12DDI_HCOMMANDLIST handle, UINT32 count, const D3D12DDIARG_BARRIER_0094 *barriers) {
+    static LONG once;
+    if (barriers && count && !InterlockedExchange(&once, 1)) {
+        const UINT receipt[] = {count, static_cast<UINT>(barriers[0].Type)};
+        AdmissionUmdDiagnostic("measure-d3d12-enhanced-barrier", S_OK, receipt, 2);
+    }
+    static constexpr UINT kChunk = 16;
+    D3D12DDIARG_RESOURCE_BARRIER_0022 legacy[kChunk];
+    for (UINT32 i = 0, n = 0; barriers && i < count; ++i) {
+        const D3D12DDIARG_BARRIER_0094 &b = barriers[i];
+        D3D12DDIARG_RESOURCE_BARRIER_0022 &out = legacy[n];
+        memset(&out, 0, sizeof(out));
+        AGX_D3D12_LEGACY_BARRIER to = {};
+        D3D12DDI_HRESOURCE resource = {};
+        if (b.Type == D3D12DDI_BARRIER_TYPE_TEXTURE) {
+            const auto &t = b.TextureBarrier;
+            resource = t.hResource;
+            to = AgxD3d12EnhancedBarrier(AGX_D3D12_ENHANCED_TEXTURE, t.SyncBefore, t.SyncAfter, t.AccessBefore,
+                                         t.AccessAfter, t.LayoutBefore, t.LayoutAfter);
+        } else if (b.Type == D3D12DDI_BARRIER_TYPE_BUFFER) {
+            const auto &t = b.BufferBarrier;
+            resource = t.hResource;
+            to = AgxD3d12EnhancedBarrier(AGX_D3D12_ENHANCED_BUFFER, t.SyncBefore, t.SyncAfter, t.AccessBefore,
+                                         t.AccessAfter, 0u, 0u);
+        } else if (b.Type == D3D12DDI_BARRIER_TYPE_RANGED) {
+            resource = b.RangedBarrier.hResource;
+            to.Type = D3D12DDI_RESOURCE_BARRIER_TYPE_0022_RANGED;
+            if (b.RangedBarrier.Flags & D3D12DDI_RANGED_BARRIER_FLAG_ATOMIC_COPY_0094)
+                to.Flags = D3D12DDI_RESOURCE_BARRIER_FLAG_0022_ATOMIC_COPY;
+        } else {
+            const auto &t = b.GlobalBarrier;
+            to = AgxD3d12EnhancedBarrier(AGX_D3D12_ENHANCED_GLOBAL, t.SyncBefore, t.SyncAfter, t.AccessBefore,
+                                         t.AccessAfter, 0u, 0u);
+        }
+        out.Type = static_cast<D3D12DDI_RESOURCE_BARRIER_TYPE>(to.Type);
+        out.Flags = static_cast<D3D12DDI_RESOURCE_BARRIER_FLAGS>(to.Flags);
+        if (out.Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
+            out.Transition.hResource = resource;
+            out.Transition.StateBefore = static_cast<D3D12DDI_RESOURCE_STATES>(to.Before);
+            out.Transition.StateAfter = static_cast<D3D12DDI_RESOURCE_STATES>(to.After);
+        } else if (out.Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
+            out.UAV.hResource = resource;
+        } else {
+            out.Ranged.hResource = resource;
+        }
+        if (++n == kChunk || i + 1 == count) {
+            ResourceBarrier0022(handle, n, legacy);
+            n = 0;
+        }
+    }
+}
+static_assert(std::is_same_v<decltype(&Barrier0094), PFND3D12DDI_BARRIER_0094>);
 static VOID APIENTRY Present0028(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEUE queue,
                                  const D3D12DDIARG_PRESENT_0001 *arg, D3D12DDI_PRESENT_0028 *out) {
     D3D12DDI_PRESENT_0003 legacy = {};
@@ -8941,7 +9009,7 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0074(D3D12DDI_COMMAND_LIST_FUNCS_
 static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0094(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094 &f) {
     static_assert(offsetof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnBarrier) == sizeof(D3D12DDI_COMMAND_LIST_FUNCS_3D_0074));
     FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0074(reinterpret_cast<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074 &>(f));
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnBarrier, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnBarrier));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnBarrier, Barrier0094);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnOmSetAlphaBlendFactor, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0094, pfnOmSetAlphaBlendFactor));
 }
 static void FillD3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 &f) {
