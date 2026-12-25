@@ -112954,3 +112954,16 @@ STEPS: checks after the boot; package installed; both switches absent; per run: 
 EXPECTED: run 1 no tone. TONE = 0.15 to 0.27 LSB on both sides, NO TONE = below 0.05 on both; anything else: no conclusion. Run 1 with a tone: stop, the fault is not there in this boot.
 STOP: volume receipt not as above, revoke, long gap, fault, latched bit, volume code not mute, run not VALID, addresses not equal, ring not at the place set. Then silence and report. Entry gate 1 waived by the architect for this silent part.
 - Launcher launch-kbd3314.sh sha256 4e09dd6e7b4a27e9 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 96a6944c5.
+
+### EXP3314 ACTUAL (2026-12-25, S-RING part A4, audio 0.1.12.28 on GPU 30.0.3130.0, pair 86cda775 + 2f460aae)
+
+- Boot: up 17:26:36Z, one device restart per setting, silent only: every stream muted, applied -100 dB, ceiling -95.5 dB, stage 2. Guard OK in all runs, violations 0, link faults 0, 0 bugchecks.
+- Run r1, ring at device address 0x200000, no flush: VALID, NO TONE, coherent V fundamental L 0.0170, R 0.0019 LSB. Repeating block the same as in EXP3312 run a60, shift 2 frames, match 0.96. Full invalidate: GO.
+- The kit then stopped on a shell syntax error of its own (case inside a command substitution) and put everything back. The check behind it would also have read too few lines. Both corrected in a copy (EXP3314-vis/ring-cont.sh), runs r2 and r4 followed in the same boot. No driver fault.
+- Run r2, the same physical memory at device address 0x300000: VALID, TONE, L 0.2121, R 0.2223 LSB, expected 0.209 for a full-scale tone at -100 dB. No repeating block of the old kind.
+- Run r3 (0x100000): not run, not needed after a tone in r2.
+- Run r4, back at 0x200000 with the full invalidate of all DART streams, done, status 0: VALID, NO TONE, L 0.0145, R 0.0032 LSB. The old block is there again, shift 2376 frames, match 0.91.
+- Addresses equal in all three runs, DART ERROR 0x01010400 in all three, no fault recorded.
+- Both test switches deleted and read back, mute, speaker protection 0.
+
+Verdict: CONFIRMED that the device address decides: 0x300000 plays our data, 0x200000 does not. REJECTED that a stale translation which the full invalidate removes is the cause. Why 0x200000 fails is not known. One run per setting in one boot.
