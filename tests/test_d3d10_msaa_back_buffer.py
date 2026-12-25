@@ -48,6 +48,7 @@ static LONG InterlockedCompareExchange(volatile LONG *p,LONG value,LONG expected
 static LONG InterlockedExchange(volatile LONG *p,LONG value){const LONG old=*p;*p=value;return old;}
 #define D3D10_DDI_BIND_RENDER_TARGET 32u
 #define D3D10_DDI_BIND_PRESENT 128u
+#define D3D11_DDI_BIND_UNORDERED_ACCESS 256u
 #define D3D10_DDI_RESOURCE_MISC_SHARED 2u
 #define ADMISSION_UMD_RESOURCE_MAGIC 1u
 enum {DXGI_FORMAT_R16G16B16A16_FLOAT=10,DXGI_FORMAT_R10G10B10A2_UNORM=24,DXGI_FORMAT_R8G8B8A8_UNORM=28,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB=29,DXGI_FORMAT_B8G8R8A8_UNORM=87,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB=91};
@@ -63,7 +64,7 @@ enum {AgxD3d10DeviceReady=1};
 struct AGX_D3D10_WINDOWS_DEVICE {int Stage;pipe_context *Context;};
 struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {AGX_D3D10_WINDOWS_DEVICE *Device;struct{unsigned Magic;}Resource;pipe_resource *RenderResource,*Private;};
 struct AGX_D3D10_WINDOWS_BLT_RECT {UINT Left,Top,Right,Bottom;};
-static void AdmissionUmdDiagnostic(const char *stage,HRESULT,const UINT *,UINT){assert(!strcmp(stage,"measure-srgb-presentation"));}
+static void AdmissionUmdDiagnostic(const char *stage,HRESULT,const UINT *,UINT){assert(!strcmp(stage,"measure-srgb-presentation")||!strcmp(stage,"measure-uav-presentation"));}
 static HRESULT AgxD3d10WindowsFlushStatus(AGX_D3D10_WINDOWS_DEVICE *){return S_OK;}
 '''
 
@@ -103,6 +104,9 @@ int main(){
  assert(presentation_storage_format(&r)==DXGI_FORMAT_R8G8B8A8_UNORM);
  r.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;assert(presentation_storage_format(&r)==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
  r=back;assert(presentation_storage_format(&r)==back.Format);
+ /* a compute shader's back buffer: the allocation contract does not see it */
+ r=back;r.BindFlags|=D3D11_DDI_BIND_UNORDERED_ACCESS;assert(presentation_bind_flags(&r)==back.BindFlags);
+ assert(presentation_bind_flags(&back)==back.BindFlags);
  /* flip model: a shared primary, one sample */
  r=back;r.SampleDesc.Count=1;r.pPrimaryDesc=&r;r.MiscFlags=0x20002u;
  for(unsigned f : {DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB})
@@ -156,7 +160,7 @@ class MsaaBackBuffer(unittest.TestCase):
         source = ''.join(function(s) for s in (
             'UINT AgxD3d10WindowsMsaaProbe', 'static BOOL presentation_pipe_format',
             'static BOOL presentation_convert', 'static BOOL presentation_formats_enabled',
-            'static DXGI_FORMAT presentation_storage_format',
+            'static DXGI_FORMAT presentation_storage_format', 'static UINT presentation_bind_flags',
             r'static struct pipe_resource \*presentation_rendered',
             'static BOOL presentation_private_format', 'static void presentation_resolve',
             'static BOOL presentation_blt_box', 'HRESULT AgxD3d10WindowsPresentationBlt'))

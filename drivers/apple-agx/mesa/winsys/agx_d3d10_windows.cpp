@@ -401,7 +401,7 @@ static struct pipe_resource *presentation_rendered(
 }
 
 /* APPLE_AGX_D3D_BACK_BUFFER_FORMATS=0 in the application's environment refuses
- * 10-bit, half-float and RGBA8 sRGB back buffers, as before; read once per process, only
+ * 10-bit, half-float, RGBA8 sRGB and unordered-access back buffers, as before; read once per process, only
  * when such a buffer is created. */
 static BOOL presentation_formats_enabled(VOID) {
   static volatile LONG cached=-1;
@@ -426,6 +426,17 @@ static DXGI_FORMAT presentation_storage_format(
   const UINT values[2]={r->BindFlags,r->MiscFlags};
   AdmissionUmdDiagnostic("measure-srgb-presentation",S_OK,values,2u);
   return DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
+/* DXGI_USAGE_UNORDERED_ACCESS: a compute shader writes the back buffer. The
+ * linear storage takes such writes (AgxWin32AsahiImportLinearColor32), so the
+ * allocation contract, which has no name for the binding, does not see it. */
+static UINT presentation_bind_flags(const D3D10DDIARG_CREATERESOURCE *r) {
+  if(!(r->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) ||
+     !presentation_formats_enabled()) return r->BindFlags;
+  const UINT values[3]={(UINT)r->Format,r->BindFlags,r->MiscFlags};
+  AdmissionUmdDiagnostic("measure-uav-presentation",S_OK,values,3u);
+  return r->BindFlags & ~(UINT)D3D11_DDI_BIND_UNORDERED_ACCESS;
 }
 
 /* A back buffer the 8-bit single-sampled presentation storage cannot be:
@@ -1228,6 +1239,7 @@ HRESULT AgxD3d10WindowsPresentationCreate(
      * primary is also visible when it is flipped to directly. */
     create.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
   }
+  create.BindFlags=presentation_bind_flags(CreateResource);
   D3D10DDI_HDEVICE deviceHandle={0};D3D10DDI_HRESOURCE resourceHandle={0};
   deviceHandle.pDrvPrivate=&Device->Runtime;resourceHandle.pDrvPrivate=&record->Resource;
   AdmissionUmdCreateResourceWithMetadata(deviceHandle,&create,resourceHandle,RuntimeResource,

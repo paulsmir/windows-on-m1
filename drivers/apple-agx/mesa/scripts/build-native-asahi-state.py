@@ -3385,6 +3385,7 @@ _Present('''),
    if (!RotateResourceIdentities || RotateResourceIdentities->Resources < 2 ||
        !RotateResourceIdentities->pResources)
       return E_INVALIDARG;
+   void AgxD3d11PresentationRotated(Device *device); /* agx_d3d11_ddi.cpp */
    Device *device = CastDevice(RotateResourceIdentities->hDevice);
    if (!device || !device->pipe || !device->windows)
       return E_INVALIDARG;
@@ -3469,6 +3470,7 @@ _Present('''),
       }
       if(framebufferChanged)
          device->pipe->set_framebuffer_state(device->pipe,&device->fb);
+      if(device->agx_uav_stages) AgxD3d11PresentationRotated(device);
       bool samplerChanged[MESA_SHADER_STAGES]={};
       for(UINT i=0;i<preparedCount;++i) {
          for(UINT stage=0;stage<MESA_SHADER_STAGES;++stage)

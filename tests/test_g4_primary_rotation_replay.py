@@ -117,7 +117,9 @@ struct Device {
   pipe_context *pipe;
   pipe_sampler_view *sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
   struct { unsigned nr_cbufs; pipe_surface cbufs[PIPE_MAX_COLOR_BUFS]; } fb;
+  unsigned agx_uav_stages;
 };
+void AgxD3d11PresentationRotated(Device *) {}
 struct ShaderResourceView;
 struct RenderTargetView;
 struct Resource {
