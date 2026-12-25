@@ -472,9 +472,7 @@ int main(void){
         lost_helper=re.search(r'typedef struct _ADMISSION_LOST_FENCE_NOTIFICATION.*?(?=_Use_decl_annotations_ VOID AdmissionSchedulerDpc)',scheduler,re.S).group(0)
         release_helper=re.search(r'static VOID AdmissionCpuQueueReleaseContextsLocked\(.*?^}',scheduler,re.S|re.M).group(0)
         notify_helper=re.search(r'typedef struct _ADMISSION_PREEMPTION_NOTIFICATION.*?} ADMISSION_PREEMPTION_NOTIFICATION;',scheduler,re.S).group(0)+''.join(
-            '
-'+re.search(r'static BOOLEAN '+n+r'\(.*?^}',scheduler,re.S|re.M).group(0)+'
-' for n in
+            '\n'+re.search(r'static BOOLEAN '+n+r'\(.*?^}',scheduler,re.S|re.M).group(0)+'\n' for n in
             ('AdmissionNotifyPreemptionAtInterrupt','AdmissionSchedulerTryNotifyPreemption'))
         body=(shim+notify_helper+function(scheduler,'AdmissionSchedulerRecordCompletion')+
               function(scheduler,'AdmissionSchedulerSubmitFence')+queue+
