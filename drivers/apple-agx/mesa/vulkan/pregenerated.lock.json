@@ -1,0 +1,14 @@
+{
+  "mesa_commit": "9aa1215f878b504f66159dd2ead4c7973142126e",
+  "origin": "Mesa build on macOS: mesa_clc, vtn_bindgen2, asahi_clc from the same commit",
+  "files": {
+    "libagx.cpp": "6fcdc1569c0d1344547f4b2ebffb21f9636b0f5b73b758e468cf48ec9ba719fa",
+    "libagx.h": "d81f56ad74f6b6ac6b1a783e13a39cd8466d57e8dcc605c36118e242597fffbb",
+    "libagx.spv": "6c803d2b23228aae9f145eb650e78de61c54bc85862c52241eedca806eeeec30",
+    "libagx_shaders.c": "cc40734758a5f8c0d91567676d7af6656f21d85f76daaa3d6d8c84b97f6ee1c6",
+    "libagx_shaders.h": "b10e6ec36950ecd55878f4665f644969a93ba7bdbeb75f7c6584e8a1da11bc37",
+    "libpoly.cpp": "10e58822511afcc145cdf8fa8be6c435ceb1e65df933c796b245218cba9823d9",
+    "libpoly.h": "2abb58becda1f59d8e56f629a97aa802b9f6d22691f195147a8af2857f2caf06",
+    "libpoly.spv": "48aa3386867d4eb883f7c2a283c49beb58e2f5e7bcad6001c267d7864c7fd45f"
+  }
+}

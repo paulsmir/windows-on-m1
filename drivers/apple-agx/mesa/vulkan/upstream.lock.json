@@ -1,0 +1,27 @@
+{
+  "files": {
+    "meson.build": "d09ac4bd1f009612123f271a49c0fa4cce4d258fee27958a4e6aebb7c5652c7c",
+    "src/vulkan/runtime/meson.build": "33a5871c8e659e8f71209433a6810392a8d6cd2452e1ecb9647d71f30e6bb1cf",
+    "src/util/u_sync_provider.h": "92776c872eb4fc28c16ad5218aa1d3bce1f9c61aaf879b32f497583f4b553ae8",
+    "src/vulkan/runtime/vk_drm_syncobj.c": "5e393e1c07655e54639c4144a88a6a4b54c1ba2d2142fa08293491c8756ed6d0",
+    "src/asahi/lib/meson.build": "f14fbe1ef2feb011ccfba65b4dcd7e3fcc0b8d2bc673d5f179d8ae8dfe1a178e",
+    "src/asahi/vulkan/meson.build": "9edb04d74868698f63063a071a03fa751739191e4e2780e1e526d561e68255a7",
+    "src/vulkan/runtime/vk_image.h": "8fd4c7a5942d8d057ec9c55805469557a2b615a847f178ef9add9930fcc4d3a5",
+    "src/vulkan/runtime/vk_image.c": "fba9e64cf53c07a2fcc0e42e1b15210ffa6d029a68051a8e5e9c73aaaf3cc657",
+    "src/asahi/lib/agx_linker.h": "bd469422d642fdbd136c978446426446d85b80070378e16fece842287136c6ff",
+    "src/asahi/vulkan/hk_shader.h": "00431adc9662fe58570d6a5661b02940bbc51e68fb4991325c76066f5c2ce8d2",
+    "src/asahi/lib/agx_device.h": "e6ba76e16b2aace0ebf8b1ff2348cb800ad6cc254cef633d490de5bc203bfda3",
+    "src/asahi/lib/agx_bo.c": "4de6f392a483cd80e56a7d387d84253e632105e5276aeca4455e7ee49f4d19ce",
+    "src/asahi/lib/agx_device.c": "0f7304919dc4cd0a274817d4d02fa9e90941195cc07b2e8e17c27758c3ea7132",
+    "src/asahi/vulkan/hk_device.c": "dedc6bc876b5b931631a7b36c99dfdb6288c2519c88d3af3db2c5baf06b9e298",
+    "src/asahi/vulkan/hk_device_memory.c": "d993982a8d9005d409f1c2faeae3ec97dae3895c831a080c1397c28a80ebcb9b",
+    "src/asahi/vulkan/hk_queue.c": "8f528cdbfb9c8d44ba6a69bc99a7ca493ffc9def9649ef1d1110a6dd9d245fa0",
+    "src/asahi/vulkan/hk_wsi.c": "f61de81e09582f2b054bd831bd89325889142a7ec1c5401a496b2804b27a2fbd",
+    "src/asahi/vulkan/hk_physical_device.h": "f681d824d6fdc1a6932d30ae9772426e2a411f01aa458d36478c8ce4a64e9d33",
+    "src/asahi/vulkan/hk_physical_device.c": "aa69a4c9ebaea3aefa1c7bd0ce59a3ad1a09c80dc56a5b7f7ce45792e3f0e2f7",
+    "src/asahi/vulkan/hk_instance.c": "473282d8b7d37ca256d22ecbe389fafbce97811ae033466ebdb41eab5c712333",
+    "src/asahi/compiler/agx_compiler.h": "c41df12679c1692cc50617e81d57eb03cf906d8c5fbada482b89fc6dde0c7741",
+    "src/asahi/compiler/agx_pack.c": "f594448db4ccfe5d4f98f849c3f1e08b662264702f5de40a4c97d34be180cf00",
+    "src/util/lut.h": "23caf6713955e6d9ad6c4300a83a0421cc92e6bcef23688216172f98c9bef456"
+  }
+}

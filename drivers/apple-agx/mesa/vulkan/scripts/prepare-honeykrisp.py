@@ -1,0 +1,385 @@
+"""Project the pinned Mesa source into a tree that builds Honeykrisp on Windows.
+
+  prepare-honeykrisp.py --mesa PRISTINE --output NEW_DIRECTORY
+
+The pristine tree is only read. Every changed file is listed here with the
+SHA-256 of its upstream text (LF line ends) and exact replacements; a different
+upstream or a missing anchor stops the run. The compiler overlays are the ones
+the D3D and OpenGL drivers already use (../../windows-overlay).
+"""
+import argparse
+import hashlib
+import json
+import re
+import runpy
+import shutil
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+VULKAN = HERE.parent
+OVERLAY = VULKAN.parent / 'windows-overlay'
+
+# Not read by a Vulkan-only asahi configure; leaves the projection small.
+SKIP = {
+    'src': {'amd', 'broadcom', 'etnaviv', 'freedreno', 'gfxstream', 'imagination',
+            'intel', 'kosmickrisp', 'microsoft', 'nouveau', 'panfrost', 'egl', 'glx',
+            'loader', 'gbm', 'rusticl'},
+    'src/gallium': {'drivers', 'frontends', 'targets', 'winsys', 'tests', 'tools'},
+    '.': {'.git', '.gitlab-ci', '.ci-farms', '.ci-farms-disabled', 'docs', 'android'},
+}
+
+# src/meson.build names these as include directories in every configuration.
+EMPTY = ('src/amd/common/nir', 'src/amd/vulkan/bvh', 'src/amd/vulkan/tools',
+         'src/gallium/frontends', 'src/gallium/drivers/llvmpipe')
+
+# %m is a glibc conversion; the UCRT stops the process on it. close() on a
+# token of the kernel layer would do the same.
+PERCENT_M = (re.compile(r'(?:: | )?%m'), '')
+CLOSE = (re.compile(r'(?<![\w>.])close\('), 'agx_win32_close(')
+MUTEX = [(re.compile(r'\bpthread_mutex_(lock|unlock)\('), r'simple_mtx_\1(')]
+# vk_image::drm_format_mod exists only on DRM systems; hk reads it everywhere and
+# the runtime sets it to INVALID, which is the value Windows needs.
+IMAGE_MODIFIER = (re.compile(r'#if DETECT_OS_LINUX \|\| DETECT_OS_BSD\n'), '#if 1\n')
+
+NO_WINDOWS_EXTENSIONS = [
+    # file descriptors and dma-buf
+    'KHR_external_fence_fd', 'KHR_external_memory_fd', 'KHR_external_semaphore_fd',
+    'EXT_external_memory_dma_buf', 'EXT_image_drm_format_modifier',
+    'EXT_physical_device_drm', 'EXT_queue_family_foreign',
+    # mmap(MAP_FIXED) over a kernel mapping
+    'EXT_map_memory_placed',
+    # needs a GPU/CPU clock pair from the kernel layer
+    'KHR_calibrated_timestamps', 'EXT_calibrated_timestamps',
+]
+
+CHANGES = {
+    'meson.build': {
+        'replace': [
+            ("  with_gallium_asahi,\n  with_asahi_vk,\n",
+             "  with_gallium_asahi,\n")],  # with_vdrm: no virtio on Windows
+        'region': ('with_vdrm = [', ']'),
+    },
+    'src/vulkan/runtime/meson.build': {
+        'replace': [
+            ("if dep_libdrm.found()\n  vulkan_lite_runtime_files",
+             "if dep_libdrm.found() or with_asahi_vk\n  vulkan_lite_runtime_files")],
+    },
+    'src/util/u_sync_provider.h': {
+        'replace': [
+            ("static inline struct util_sync_provider *\nutil_sync_provider_drm(int drm_fd)\n"
+             "{\n   return NULL;\n}",
+             "struct util_sync_provider *agx_win32_sync_provider(int fd);\n"
+             "static inline struct util_sync_provider *\nutil_sync_provider_drm(int drm_fd)\n"
+             "{\n   return agx_win32_sync_provider(drm_fd);\n}")],
+    },
+    'src/vulkan/runtime/vk_drm_syncobj.c': {
+        'replace': [
+            ('#include <sched.h>\n', ''),
+            ('#include "util/libsync.h"\n',
+             '#include "c11/threads.h"\n'
+             '#define sched_yield thrd_yield\n'
+             '/* No sync files on Windows: exports fail before a merge is reached. */\n'
+             '#define sync_merge(name, a, b) (-1)\n')],
+        'regex': [PERCENT_M, CLOSE],
+    },
+    'src/asahi/lib/meson.build': {
+        'replace': [
+            ("  'agx_device_virtio.c',\n",
+             "  '../win32/agx_win32_kernel_stub.c',\n  '../win32/agx_win32_module.c',\n"),
+            ("  link_with: [libasahi_decode, libvdrm, libpoly_nir],",
+             "  link_with: [libasahi_decode, libpoly_nir],"),
+            ("[inc_asahi, inc_virtio_gpu, inc_virtio_vdrm]",
+             "[inc_asahi, inc_virtio_gpu, include_directories('../../virtio/vdrm')]")],
+    },
+    'src/asahi/vulkan/meson.build': {
+        'replace': [
+            ("    inc_virtio_vdrm,\n", "    include_directories('../../virtio/vdrm'),\n"),
+            ("  link_whole : [libhk],\n  link_args: [ld_args_build_id],\n",
+             "  link_whole : [libhk],\n  vs_module_defs : vulkan_api_def,\n"
+             "  name_prefix : '',\n")],
+    },
+    'src/vulkan/runtime/vk_image.h': {'regex': [IMAGE_MODIFIER]},
+    'src/vulkan/runtime/vk_image.c': {'regex': [IMAGE_MODIFIER]},
+    'src/asahi/lib/agx_linker.h': {
+        # MS bit-fields: a new declared type starts a new storage unit, and an
+        # enum field is signed, so its top bit reads back negative (EXP1848).
+        # Same edits as build-native-asahi-state.py.
+        'replace': [
+            ('struct agx_fs_epilog_link_info {', 'struct __attribute__((aligned(4))) agx_fs_epilog_link_info {'),
+            *[(f'   enum {kind} {name}{" " * pad}: {bits};', f'   unsigned {name} : {bits}; /* enum {kind} */')
+              for kind, name, pad, bits in (
+                  ('pipe_blend_func', 'rgb_func', 10, 3),
+                  ('pipe_blendfactor', 'rgb_src_factor', 3, 5),
+                  ('pipe_blendfactor', 'rgb_dst_factor', 3, 5),
+                  ('pipe_blend_func', 'alpha_func', 8, 3),
+                  ('pipe_blendfactor', 'alpha_src_factor', 1, 5),
+                  ('pipe_blendfactor', 'alpha_dst_factor', 1, 5),
+                  ('pipe_advanced_blend_mode', 'op', 5, 8),
+                  ('pipe_blend_overlap_mode', 'overlap', 1, 2))],
+        ],
+        'inside': [('struct __attribute__((aligned(4))) agx_fs_epilog_link_info {', '\n};',
+                    '   unsigned ', '   uint8_t ')],
+    },
+    'src/asahi/vulkan/hk_shader.h': {
+        'replace': [
+            ('   enum tess_primitive_mode mode : 8;\n   enum gl_tess_spacing spacing  : 8;',
+             '   uint8_t mode;    /* enum tess_primitive_mode */\n'
+             '   uint8_t spacing; /* enum gl_tess_spacing */')],
+    },
+    'src/asahi/lib/agx_device.h': {
+        'replace': [("   pthread_mutex_t bo_map_lock;", "   simple_mtx_t bo_map_lock;")],
+    },
+    'src/asahi/lib/agx_bo.c': {
+        'replace': [('#include "agx_bo.h"\n', '#include "agx_bo.h"\n#include "util/os_time.h"\n')],
+        'regex': [*MUTEX, (re.compile(r'clock_gettime\(CLOCK_MONOTONIC, &time\)'),
+                           'timespec_from_nsec(&time, os_time_get_nano())')],
+    },
+    'src/asahi/lib/agx_device.c': {
+        'replace': [
+            ('#include "agx_device_virtio.h"\n', ''),
+            ('#include "drm-uapi/dma-buf.h"\n', ''),
+            ('#include "util/os_mman.h"\n',
+             '#include <sys/mman.h>\n#define os_mmap mmap\n'),
+            ("   if (dev->is_virtio) {\n"
+             "      return agx_virtio_simple_ioctl(dev, cmd, req);\n"
+             "   } else {\n"
+             "      return drmIoctl(dev->fd, cmd, req);\n"
+             "   }\n",
+             "   return drmIoctl(dev->fd, cmd, req);\n"),
+            ("      bo->size = lseek(fd, 0, SEEK_END);",
+             "      bo->size = 0; /* no dma-buf on Windows; the import fails above */"),
+            ("      bo->prime_fd = os_dupfd_cloexec(fd);", "      bo->prime_fd = fd;"),
+            ("   return os_dupfd_cloexec(bo->prime_fd);", "   return bo->prime_fd;"),
+            ("      if (dev->is_virtio) {\n"
+             "         bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, bo->handle);\n"
+             "      } else {\n"
+             "         bo->uapi_handle = bo->handle;\n"
+             "      }\n",
+             "      bo->uapi_handle = bo->handle;\n"),
+            ("   pthread_mutex_init(&dev->bo_map_lock, NULL);",
+             "   simple_mtx_init(&dev->bo_map_lock, mtx_plain);"),
+        ],
+        'between': [
+            ("   /* DRM version check */\n", "   params_size = dev->ops.get_params(",
+             "   dev->is_virtio = false;\n\n"),
+            ("int\nagx_import_sync_file(", "void\nagx_debug_fault(",
+             "int\nagx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd)\n"
+             "{\n   return -1;\n}\n\n"
+             "int\nagx_export_sync_file(struct agx_device *dev, struct agx_bo *bo)\n"
+             "{\n   return -1;\n}\n\n"),
+        ],
+        'regex': [PERCENT_M, CLOSE, *MUTEX],
+    },
+    'src/asahi/vulkan/hk_device.c': {
+        'replace': [
+            ("   drmFreeDevice(&drm_device);\n   if (!succ)", "   if (!succ)"),
+        ],
+        'between': [
+            ("   drmDevicePtr drm_device = NULL;\n",
+             '   dev->perftest = debug_get_flags_option("HK_PERFTEST"',
+             "   dev->dev.fd = agx_win32_open();\n"
+             "   if (dev->dev.fd < 0) {\n"
+             "      result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,\n"
+             "                         \"failed to open the GPU\");\n"
+             "      goto fail_init;\n"
+             "   }\n\n"),
+        ],
+        'regex': [PERCENT_M, CLOSE],
+    },
+    'src/asahi/vulkan/hk_device_memory.c': {
+        'between': [
+            ("      VK_FROM_HANDLE(hk_device, dev, device);\n\n      void *err = mmap(",
+             "   } else {\n      if (mem->bo->_map) {",
+             "      return VK_ERROR_MEMORY_MAP_FAILED; /* no placed maps */\n"),
+        ],
+        'regex': [CLOSE],
+    },
+    'src/asahi/vulkan/hk_queue.c': {
+        # upstream "XXX: don't trap"; hk_queue_submit marks the queue lost
+        'replace': [('failed: %m\\n");\n      assert(0);\n', 'failed\\n");\n      return VK_ERROR_DEVICE_LOST;\n')],
+        'regex': [PERCENT_M],
+    },
+    'src/asahi/vulkan/hk_wsi.c': {
+        'replace': [
+            # GDI path of wsi_common_win32: no D3D12 queue behind this device yet
+            ("{.sw_device = false}", "{.sw_device = true}"),
+            ("supports_modifiers = true", "supports_modifiers = false")],
+    },
+    'src/asahi/vulkan/hk_physical_device.h': {
+        'replace': [
+            ("VkResult hk_create_drm_physical_device(struct vk_instance *vk_instance,\n"
+             "                                       struct _drmDevice *drm_device,\n"
+             "                                       struct vk_physical_device **pdev_out);",
+             "VkResult hk_enumerate_win32_physical_devices(struct vk_instance *vk_instance);"),
+            ("#if defined(VK_USE_PLATFORM_WAYLAND_KHR) || ",
+             "#if defined(VK_USE_PLATFORM_WIN32_KHR) || defined(VK_USE_PLATFORM_WAYLAND_KHR) || ")],
+    },
+    'src/asahi/vulkan/hk_physical_device.c': {
+        'replace': [
+            ('#include <sys/stat.h>\n#include <sys/sysmacros.h>\n', ''),
+            # A conformance claim belongs to a tested implementation; this port has none.
+            (".conformanceVersion = (VkConformanceVersion){1, 4, 0, 0},",
+             ".conformanceVersion = (VkConformanceVersion){0, 0, 0, 0},"),
+            ("VkResult\nhk_create_drm_physical_device(struct vk_instance *_instance,\n"
+             "                              drmDevicePtr drm_device,\n"
+             "                              struct vk_physical_device **pdev_out)",
+             "static VkResult\nhk_create_win32_physical_device(struct vk_instance *_instance, int fd,\n"
+             "                                struct vk_physical_device **pdev_out)"),
+            ("   pdev->render_dev = render_dev;\n", ""),
+            ("   properties.drmHasRender = true;\n"
+             "   properties.drmRenderMajor = major(render_dev);\n"
+             "   properties.drmRenderMinor = minor(render_dev);\n\n", ""),
+            ("   if (pdev->master_fd)\n      close(pdev->master_fd);\n\n"
+             "   vk_free(&instance->vk.alloc, pdev);",
+             "   vk_free(&instance->vk.alloc, pdev);"),
+            ("void\nhk_physical_device_destroy(",
+             "VkResult\nhk_enumerate_win32_physical_devices(struct vk_instance *instance)\n"
+             "{\n"
+             "   int fd = agx_win32_open();\n"
+             "   if (fd < 0)\n"
+             "      return VK_SUCCESS; /* no adapter: an empty list */\n\n"
+             "   struct vk_physical_device *pdev;\n"
+             "   VkResult result = hk_create_win32_physical_device(instance, fd, &pdev);\n"
+             "   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)\n"
+             "      return VK_SUCCESS;\n"
+             "   if (result == VK_SUCCESS)\n"
+             "      list_addtail(&pdev->link, &instance->physical_devices.list);\n"
+             "   return result;\n"
+             "}\n\n"
+             "void\nhk_physical_device_destroy(")],
+        'between': [
+            ("   if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||",
+             "   struct hk_physical_device *pdev =\n      vk_zalloc(", ""),
+        ],
+        'regex': [CLOSE] + [
+            (re.compile(r'(\n      \.' + name + r' = )true,'), r'\1false,')
+            for name in NO_WINDOWS_EXTENSIONS],
+    },
+    'src/asahi/vulkan/hk_instance.c': {
+        'replace': [
+            ('#include "util/build_id.h"\n', '#include "agx_win32_kernel.h"\n'),
+            ("#ifdef VK_USE_PLATFORM_WAYLAND_KHR\n   .KHR_wayland_surface = true,",
+             "#ifdef VK_USE_PLATFORM_WIN32_KHR\n   .KHR_win32_surface = true,\n#endif\n"
+             "#ifdef VK_USE_PLATFORM_WAYLAND_KHR\n   .KHR_wayland_surface = true,"),
+            ("   instance->vk.physical_devices.try_create_for_drm =\n"
+             "      hk_create_drm_physical_device;\n",
+             "   instance->vk.physical_devices.enumerate =\n"
+             "      hk_enumerate_win32_physical_devices;\n")],
+        'between': [
+            ("   const struct build_id_note *note =\n", "   *pInstance = hk_instance_to_handle",
+             "   static_assert(sizeof(instance->driver_build_sha) == 32);\n"
+             "   if (!agx_win32_module_identity(instance->driver_build_sha)) {\n"
+             "      result = vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED,\n"
+             "                         \"Failed to identify the driver module\");\n"
+             "      goto fail_init;\n"
+             "   }\n\n"),
+        ],
+    },
+}
+
+# Replaced whole by the files the D3D and OpenGL drivers use.
+OVERLAID = ('src/asahi/compiler/agx_compiler.h', 'src/asahi/compiler/agx_pack.c',
+            'src/util/lut.h')
+
+
+def read(path):
+    return path.read_bytes().replace(b'\r\n', b'\n').decode('utf-8')
+
+
+def digest(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def once(text, anchor, where):
+    if text.count(anchor) != 1:
+        raise SystemExit(f'{where}: anchor found {text.count(anchor)} times: {anchor[:70]!r}')
+    return text.index(anchor)
+
+
+def apply(text, change, where):
+    for start, end, new in change.get('between', []):
+        first = once(text, start, where)
+        last = text.index(end, first)
+        text = text[:first] + new + text[last:]
+    for old, new in change.get('replace', []):
+        begin, stop = 0, len(text)
+        if 'region' in change:
+            begin = once(text, change['region'][0], where)
+            stop = text.index(change['region'][1], begin)
+        part = text[begin:stop]
+        once(part, old, where)
+        text = text[:begin] + part.replace(old, new) + text[stop:]
+    for start, end, old, new in change.get('inside', []):
+        first = once(text, start, where)
+        last = text.index(end, first)
+        text = text[:first] + text[first:last].replace(old, new) + text[last:]
+    for pattern, new in change.get('regex', []):
+        text, count = pattern.subn(new, text)
+        if not count:
+            raise SystemExit(f'{where}: nothing matches {pattern.pattern}')
+    return text
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mesa', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--print-hashes', action='store_true')
+    args = parser.parse_args()
+
+    if args.print_hashes:
+        names = [*CHANGES, *OVERLAID]
+        print(json.dumps({'files': {name: digest(read(args.mesa / name)) for name in names}}, indent=2))
+        return
+    expected = json.loads((VULKAN / 'upstream.lock.json').read_text())['files']
+
+    def ignore(directory, names):
+        relative = Path(directory).relative_to(args.mesa).as_posix()
+        return SKIP.get(relative, set()) & set(names)
+
+    if args.output.exists():
+        raise SystemExit('output exists: ' + str(args.output))
+    shutil.copytree(args.mesa, args.output, ignore=ignore)
+
+    for name, change in CHANGES.items():
+        text = read(args.mesa / name)
+        if digest(text) != expected[name]:
+            raise SystemExit('upstream differs from the pin: ' + name)
+        (args.output / name).write_bytes(apply(text, change, name).encode('utf-8'))
+
+    for patch, name in (('agx-null-device.json', 'agx_compile.c'),
+                        ('agx-spill-alloca.json', 'agx_spill.c')):
+        spec = json.loads((OVERLAY / patch).read_text())
+        text = read(args.mesa / 'src/asahi/compiler' / name)
+        if digest(text) != spec['source_sha256']:
+            raise SystemExit('upstream differs from the pin: ' + name)
+        once(text, spec['old'], name)
+        (args.output / 'src/asahi/compiler' / name).write_bytes(
+            text.replace(spec['old'], spec['new']).encode('utf-8'))
+    for name in OVERLAID:
+        if digest(read(args.mesa / name)) != expected[name]:
+            raise SystemExit('upstream differs from the pin: ' + name)
+        shutil.copyfile(OVERLAY / Path(name).name, args.output / name)
+    # The shared overlay leaves three enum bit-fields signed; the values 8, 5/7
+    # and 2/3 then read back negative and spread over the instruction word.
+    name = 'src/asahi/compiler/agx_compiler.h'
+    text = read(args.output / name)
+    for old, new in (('   enum agx_dim dim       : 4;', '   unsigned dim           : 4;'),
+                     ('   enum agx_gather gather : 3;', '   unsigned gather        : 3;'),
+                     ('   enum agx_interpolation interpolation : 2;', '   unsigned interpolation : 2;')):
+        once(text, old, name)
+        text = text.replace(old, new)
+    (args.output / name).write_bytes(text.encode('utf-8'))
+    # the same signed enum bit-fields in Mesa's shader_info; this projector checks its own hash
+    project = runpy.run_path(str(VULKAN.parent / 'scripts/project-shader-info-abi.py'))['project']
+    name = 'src/compiler/shader_info.h'
+    (args.output / name).write_bytes(project(read(args.mesa / name).encode('utf-8')))
+    for name in EMPTY:
+        (args.output / name).mkdir(parents=True)
+        (args.output / name / 'empty').write_text('')
+    shutil.copytree(VULKAN / 'win32', args.output / 'src/asahi/win32')
+    print('PREPARED', args.output)
+
+
+if __name__ == '__main__':
+    main()
