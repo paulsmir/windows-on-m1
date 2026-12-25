@@ -1344,7 +1344,7 @@ draw_indirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT offset, b
 {
    Device *device = CastDevice(hDevice);
    if (indexed && device->primitive < MESA_PRIM_COUNT && !AgxD3d10HasIndices(device, 0)) {
-      AgxD3d10ZeroIndices zeros(device);
+      AgxD3d10ZeroIndices zeros(device, AGX_D3D10_ZERO_INDICES_INDIRECT);
       if (zeros.buffer)
          draw_indirect(hDevice, hArgs, offset, true);
       else

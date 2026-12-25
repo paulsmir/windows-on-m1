@@ -18,6 +18,8 @@ PREFIX=r'''
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <initializer_list>
 using UINT=unsigned;using HRESULT=int;
 #define E_NOTIMPL -1
 #define FAILED(x) ((x)<0)
@@ -68,6 +70,9 @@ int main(){pipe_context p={nullptr,draw};pipe_resource ib={64};Device d={nullptr
  call(&d,3,2,16,0,0);assert(drawn==&zero && submits==2 && d.index_buffer==&ib && d.index_size==4);
  d.index_buffer=nullptr;d.index_size=0;call(&d,3,2,5,0,0);
  assert(drawn==&zero && submits==3 && !d.index_buffer && !d.index_size && made==2 && zeroed==2 && freed==2);
+ /* one zero per index: AGX does not read 0 past the end */
+ for(unsigned n : {1u,32u,33u,1001u}){AgxD3d10ZeroIndices z(&d,n);assert(z.buffer==&zero && zero.width0>=n*2 && !(zero.width0&3));}
+ {AgxD3d10ZeroIndices z(&d,0xffffffffu);assert(!z.buffer && !d.index_buffer);}
  full=true;call(&d,3,2,5,0,0);assert(submits==3 && skipped==2 && !error);
 ''' if indexed else '')+'''
 }

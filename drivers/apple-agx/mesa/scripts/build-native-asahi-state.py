@@ -1889,20 +1889,26 @@ AgxD3d10SkippedDraw(Device *pDevice, UINT kind)
 
 /* D3D reads every index as 0 when no index buffer is bound or the draw starts
  * at or past its end; the draw still has effects (points, tessellation, stream
- * output, unordered access in the vertex stage). Binds zeros for one draw: a
- * read past the end of the bound range is 0 as well. */
+ * output, unordered access in the vertex stage). Binds one zero per index for
+ * one draw: AGX does not read 0 past the end of an index buffer (Mesa,
+ * libagx draws.cl, libagx_draw_robust_index). */
+#define AGX_D3D10_ZERO_INDICES_INDIRECT 65536u /* the count is in GPU memory */
 struct AgxD3d10ZeroIndices {
    Device *device;
    struct pipe_resource *buffer, *saved;
    unsigned size, restart, offset;
-   explicit AgxD3d10ZeroIndices(Device *d) : device(d), saved(d->index_buffer),
+   AgxD3d10ZeroIndices(Device *d, unsigned count) : device(d), buffer(NULL), saved(d->index_buffer),
       size(d->index_size), restart(d->restart_index), offset(d->ib_offset)
    {
-      static const uint8_t zeros[64] = {0};
+      if (count > 1u << 24) return; /* 32 MiB of zeros for one draw: skipped */
+      const unsigned bytes = count < 32u ? 64u : (count * 2u + 3u) & ~3u;
+      uint8_t *zeros = (uint8_t *)calloc(1, bytes);
+      if (!zeros) return;
       buffer = pipe_buffer_create(d->pipe->screen, PIPE_BIND_INDEX_BUFFER,
-                                  PIPE_USAGE_DEFAULT, sizeof(zeros));
+                                  PIPE_USAGE_DEFAULT, bytes);
+      if (buffer) pipe_buffer_write(d->pipe, buffer, 0, bytes, zeros);
+      free(zeros);
       if (!buffer) return;
-      pipe_buffer_write(d->pipe, buffer, 0, sizeof(zeros), zeros);
       d->index_buffer = buffer;
       d->index_size = 2;
       d->restart_index = 0xffff;
@@ -4892,7 +4898,7 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
       return;
    }
    if (!AgxD3d10HasIndices(pDevice, StartIndexLocation)) {
-      AgxD3d10ZeroIndices zeros(pDevice);
+      AgxD3d10ZeroIndices zeros(pDevice, IndexCount);
       if (zeros.buffer) DrawIndexed(hDevice, IndexCount, 0, BaseVertexLocation);
       else AgxD3d10SkippedDraw(pDevice, 8u);
       return;
@@ -4926,7 +4932,7 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
       AgxD3d10SkippedDraw(pDevice,3u);return;
    }
    if(!AgxD3d10HasIndices(pDevice,StartIndexLocation)) {
-      AgxD3d10ZeroIndices zeros(pDevice);
+      AgxD3d10ZeroIndices zeros(pDevice, IndexCountPerInstance);
       if(zeros.buffer) DrawIndexedInstanced(hDevice,IndexCountPerInstance,InstanceCount,
                                             0,BaseVertexLocation,StartInstanceLocation);
       else AgxD3d10SkippedDraw(pDevice,9u);
