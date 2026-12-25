@@ -105,8 +105,10 @@ class Ov6cVsUavAccess(unittest.TestCase):
         self.assertIn('JobStageRanges(sink, d.ps_bind, 0u);', d)
         self.assertIn('JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u, 2u, no_store);', d)
         self.assertIn('const unsigned no_store = dispatch.pso ? dispatch.pso->compute.UavNoStore : 0u;', d)
-        # the classification never reaches the owner draw (command stream)
-        self.assertEqual(len(re.findall(r'VsMemoryAccess', d)), 2)
+        # the classification never reaches the owner draw (command stream);
+        # it also decides whether a draw of zero indices has an effect
+        self.assertIn('pso->graphics.VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;', d)
+        self.assertEqual(len(re.findall(r'VsMemoryAccess', d)), 3)
 
 
 if __name__ == '__main__':

@@ -193,6 +193,14 @@ unsigned AgxD3d12OwnerDiagIndirectArgs(AGX_D3D12_OWNER *Owner, const AGX_D3D12_B
 /* C5 (investigation/analysis/D3D12-C5-compute.md): a compute shader
  * compiled from its D3D tokenized program (DXBC -> NIR -> Asahi), with the
  * thread-group size the program declares. */
+/* The slots a compiled stage accesses without bounds checks (root
+ * descriptors, dxbc_nir_mark_root_views): constant buffers b#, shader
+ * buffers u# and DXBC_NIR_SRV_SSBO_SLOT + t#. Unbound, such an access would
+ * leave Asahi's 16-byte sink: a call with an unbound Buffers slot must not
+ * run; an unbound Cbvs slot reads 64 KiB of zeros. */
+typedef struct {
+  uint32_t Cbvs, Buffers;
+} AGX_D3D12_UNCHECKED;
 typedef struct {
   void *State;          /* the context's compute state object */
   unsigned Block[3];
@@ -203,6 +211,7 @@ typedef struct {
    * slots this program stores nothing to and DXBC_NIR_NO_TABLE_STORE
    * (dxbc_nir_uav_no_store). 0, as in a zeroed struct: may write. */
   uint32_t UavNoStore;
+  AGX_D3D12_UNCHECKED Unchecked;
 } AGX_D3D12_COMPUTE;
 HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, AGX_D3D12_COMPUTE *Compute);
 /* C65V: AGX_D3D12_SHADER_MINMAX translates heap samples with the min/max
@@ -600,12 +609,14 @@ typedef struct {
    * (its UAV bindings are not accessed), 1 reads only, 2 writes. Read only
    * when Vs is set; a zeroed struct (not compiled) is treated as writing. */
   unsigned VsMemoryAccess;
+  AGX_D3D12_UNCHECKED Unchecked[5]; /* per stage (AGX_D3D12_HEAP_VS..DS) */
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
 #define AGX_D3D12_VB_SLOTS 16
 #define AGX_D3D12_VIEWPORTS 16
+#define AGX_D3D12_ZERO_INDICES_MAX (1u << 24) /* 32 MiB of zeros for one draw */
 typedef struct {
   AGX_D3D12_GRAPHICS *Pipeline;
   unsigned NumRtvs;
@@ -636,7 +647,8 @@ typedef struct {
   unsigned StencilRef;
   unsigned VertexCount, InstanceCount, StartVertex, StartInstance;
   /* C6d: an indexed draw (IndexSize 2 or 4): VertexCount/StartVertex count
-   * indices; RestartIndex 0 = no strip cut */
+   * indices; RestartIndex 0 = no strip cut. IndexBuffer NULL (a direct draw,
+   * IndexSize 2, at most AGX_D3D12_ZERO_INDICES_MAX indices): every index is 0 */
   const AGX_D3D12_BUFFER *IndexBuffer;
   unsigned long long IndexOffset;
   unsigned IndexSize;

@@ -93,7 +93,8 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('dxbc_nir_compute_info(', create)
         self.assertIn('->create_compute_state(', create)
         dispatch = body(text, 'extern "C" HRESULT AgxD3d12OwnerDispatch(')
-        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions)',
+        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs)',
                                              'bind_compute_state', 'launch_grid',
                                              'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
@@ -116,7 +117,8 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('room < 65536ull ? room : 65536ull', stage)
         self.assertIn('if (srvs[i].Texture) {', stage)
         self.assertIn('FormatTranslate(srvs[i].Format, FALSE) : PIPE_FORMAT_R32_UINT', stage)
-        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions)',
+        order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs)',
                                              'launch_grid', 'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
         self.assertNotIn('templ.format = PIPE_FORMAT_R32_UINT;', dispatch)
@@ -292,7 +294,7 @@ int main() {
         # far corner, rounded up, within the 16384 render window.
         ddi = (ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text()
         record = body(ddi, 'static void RecordDraw(')
-        self.assertIn(': list->rtvs && !list->rtv[0].heap && list->dsv.kind != kDescriptorDsv ? 5u', record)
+        self.assertIn('draw.rtvs = DrawTargets(list);', record)  # null views only: no target
         owner = OWNER.read_text()
         helper = body(owner, 'static unsigned no_attachment_extent(')
         draw = body(owner, 'extern "C" HRESULT AgxD3d12OwnerDraw(')
@@ -326,7 +328,7 @@ int main() {
                                OWNER.with_suffix('.h').read_text())
         self.assertEqual(limit.group(1), owner_limit.group(1))
         resolve = body(ddi, 'static UINT ResolveRoot(')
-        predicate = re.search(r'if \((p.shader_register >= kSrvSlots)\) return 5u;', resolve)
+        predicate = re.search(r'if \((p.shader_register >= kSrvSlots)\) continue;', resolve)
         self.assertIsNotNone(predicate)
         source = r"""
 static const unsigned kSrvSlots = LIMIT;
