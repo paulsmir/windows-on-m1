@@ -137,6 +137,8 @@ struct AGX_D3D12_OWNER {
   /* EXP1829 (Multithreading's shadow pass): a PSO without a pixel shader
    * draws with this empty one -- Asahi always reads the bound FS */
   void *EmptyFs;
+  unsigned SampleCount, SampleWord; /* the positions the context holds */
+  void *MinMaxFs[2][2][3][2]; /* [array][4 samples][float, unsigned, signed][min, max], made at first use */
   /* EXP1891B: a PSO without an input layout draws with this empty vertex
    * elements state -- Asahi's agx_update_vs always reads the bound one */
   void *EmptyVelems;
@@ -1914,6 +1916,11 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
     owner->Context->delete_fs_state(owner->Context, owner->EmptyFs);
     owner->EmptyFs = NULL;
   }
+  for (void **fs = &owner->MinMaxFs[0][0][0][0], **end = fs + sizeof(owner->MinMaxFs) / sizeof(*fs); fs != end; ++fs)
+    if (owner->Context && *fs) {
+      owner->Context->delete_fs_state(owner->Context, *fs);
+      *fs = NULL;
+    }
   if (owner->Context && owner->NoDepthDsa) {
     owner->Context->bind_depth_stencil_alpha_state(owner->Context, NULL);
     owner->Context->delete_depth_stencil_alpha_state(owner->Context, owner->NoDepthDsa);
@@ -4709,10 +4716,21 @@ static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsign
          region->Width <= dst_width - region->DstX && region->DstY <= dst_height &&
          region->Height <= dst_height - region->DstY;
 }
-/* C32: a resolve blit; Gallium averages colour samples */
+static bool depth_stencil_resource(const struct pipe_resource *resource) {
+  const struct util_format_description *desc = util_format_description(resource->format);
+  return desc && desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS;
+}
+/* C32: a resolve blit; Gallium averages colour samples. ResolveSubresource of a
+ * depth texture is the average of its first plane, whatever format it names. */
 extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
                                         unsigned dst_layer, const AGX_D3D12_BUFFER *src, unsigned src_layer,
                                         DXGI_FORMAT format, const AGX_D3D12_RESOLVE_REGION *region) {
+  if (src && src->Resource && depth_stencil_resource(static_cast<const struct pipe_resource *>(src->Resource))) {
+    const struct pipe_resource *depth = static_cast<const struct pipe_resource *>(src->Resource);
+    const AGX_D3D12_RESOLVE_REGION whole = {0, 0, 0, 0, depth->width0, depth->height0};
+    return AgxD3d12OwnerResolveSamples(owner, dst, dst_level, dst_layer, 0, src, src_layer, 0, format, region ? region : &whole,
+                                       AGX_D3D12_RESOLVE_AVERAGE);
+  }
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource) return E_INVALIDARG;
   struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
@@ -4760,6 +4778,80 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   ++owner->PendingCopies;
   receipt("measure-d3d12-resolve", S_OK, s->nr_samples, s->width0 | (s->height0 << 16), static_cast<UINT>(view));
   return S_OK;
+}
+
+/* The colour format a plane is resolved through: that of copy_plane, D16 also. */
+static bool resolve_plane(struct pipe_resource *resource, unsigned plane, COPY_PLANE *out) {
+  if (combined_depth_stencil(resource->format) || block_bytes(resource->format) != 2u) return copy_plane(resource, plane, out);
+  *out = {resource, PIPE_FORMAT_R16_UNORM, false};
+  return !plane;
+}
+extern "C" HRESULT AgxD3d12OwnerResolveSamples(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
+                                               unsigned dst_layer, unsigned dst_plane, const AGX_D3D12_BUFFER *src,
+                                               unsigned src_layer, unsigned src_plane, DXGI_FORMAT format,
+                                               const AGX_D3D12_RESOLVE_REGION *region, unsigned mode) {
+  if (mode == AGX_D3D12_RESOLVE_AVERAGE && !src_plane && !dst_plane && src && src->Resource &&
+      !depth_stencil_resource(static_cast<const struct pipe_resource *>(src->Resource)))
+    return AgxD3d12OwnerResolve(owner, dst, dst_level, dst_layer, src, src_layer, format, region);
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource || !region ||
+      mode < AGX_D3D12_RESOLVE_MIN || mode > AGX_D3D12_RESOLVE_AVERAGE)
+    return E_INVALIDARG;
+  struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
+  struct pipe_resource *s = static_cast<struct pipe_resource *>(src->Resource);
+  if ((s->nr_samples != 2 && s->nr_samples != 4) || d->nr_samples > 1 || d->target == PIPE_BUFFER ||
+      d->target == PIPE_TEXTURE_3D || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size ||
+      !resolve_region_valid(level_extent(d->width0, dst_level), level_extent(d->height0, dst_level), s->width0,
+                            s->height0, region))
+    return E_INVALIDARG;
+  /* Depth and stencil are read and written through their planes' colour
+   * formats, as in AgxD3d12OwnerCopyPlane; sRGB is monotonic, so MIN and MAX
+   * take the stored values as they are. */
+  COPY_PLANE to = {d, PIPE_FORMAT_NONE, false}, from = {s, PIPE_FORMAT_NONE, false};
+  if (depth_stencil_resource(s)) {
+    if (!resolve_plane(s, src_plane, &from) || !resolve_plane(d, dst_plane, &to) || to.Format != from.Format ||
+        to.Unorm24 != from.Unorm24)
+      return E_INVALIDARG;
+  } else {
+    if (src_plane || dst_plane) return E_INVALIDARG;
+    to.Format = from.Format = util_format_linear(FormatTranslate(format, FALSE));
+  }
+  const enum pipe_format view = from.Format;
+  const unsigned kind = util_format_is_pure_uint(view) ? 1u : util_format_is_pure_sint(view) ? 2u : 0u;
+  struct pipe_screen *screen = owner->Context->screen;
+  if (view == PIPE_FORMAT_NONE || (kind && mode == AGX_D3D12_RESOLVE_AVERAGE)) return E_INVALIDARG; /* stencil has no average */
+  if (!screen->is_format_supported(screen, view, to.Resource->target, 0, 0, PIPE_BIND_RENDER_TARGET) ||
+      !screen->is_format_supported(screen, view, from.Resource->target, s->nr_samples, s->nr_samples, PIPE_BIND_SAMPLER_VIEW))
+    return E_NOTIMPL;
+  struct pipe_blit_info blit = {};
+  blit.dst.resource = to.Resource;
+  blit.dst.level = dst_level;
+  blit.src.resource = from.Resource;
+  blit.dst.format = blit.src.format = view;
+  blit.dst.box.x = static_cast<int>(region->DstX);
+  blit.dst.box.y = static_cast<int>(region->DstY);
+  blit.dst.box.z = static_cast<int16_t>(dst_layer);
+  blit.src.box.x = static_cast<int>(region->SrcX);
+  blit.src.box.y = static_cast<int>(region->SrcY);
+  blit.src.box.z = static_cast<int16_t>(src_layer);
+  blit.src.box.width = blit.dst.box.width = static_cast<int>(region->Width);
+  blit.src.box.height = blit.dst.box.height = static_cast<int>(region->Height);
+  blit.src.box.depth = blit.dst.box.depth = 1;
+  blit.mask = PIPE_MASK_RGBA;
+  blit.filter = PIPE_TEX_FILTER_NEAREST;
+  HRESULT hr = S_OK;
+  if (mode == AGX_D3D12_RESOLVE_AVERAGE) {
+    owner->Context->blit(owner->Context, &blit);
+  } else {
+    const int array = from.Resource->target == PIPE_TEXTURE_2D_ARRAY, max = mode == AGX_D3D12_RESOLVE_MAX;
+    void *&fs = owner->MinMaxFs[array][s->nr_samples == 4][kind][max];
+    if (!fs) fs = AgxWin32AsahiCreateMinMaxResolve(owner->Context, array, s->nr_samples, kind, max);
+    hr = !fs ? E_OUTOFMEMORY : AgxWin32AsahiBlitShader(owner->Context, &blit, fs) ? S_OK : E_FAIL;
+  }
+  if (SUCCEEDED(hr)) ++owner->PendingCopies;
+  receipt("measure-d3d12-resolve-samples", hr, mode | (s->nr_samples << 8) | (src_plane << 16),
+          region->Width | (region->Height << 16), static_cast<UINT>(view));
+  return hr;
 }
 
 /* C6f: the D3D10 frontend's ClearDepthStencilView (OutputMerger.cpp) */
@@ -6798,6 +6890,11 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   AGX_D3D12_GRAPHICS *graphics = draw->Pipeline;
   /* RC74: the variants Asahi compiles in draw_vbo report their statistics */
   const ShaderStatsDraw stats_draw(graphics);
+  if (draw->SampleCount != owner->SampleCount || draw->SampleWord != owner->SampleWord) {
+    AgxWin32AsahiSetSamplePositions(pipe, draw->SampleCount, draw->SampleWord);
+    owner->SampleCount = draw->SampleCount;
+    owner->SampleWord = draw->SampleWord;
+  }
   /* framebuffer from the RTVs: the size is the smallest bound level */
   struct pipe_framebuffer_state fb = {};
   fb.nr_cbufs = static_cast<uint8_t>(draw->NumRtvs);

@@ -3,6 +3,7 @@
 #include "util/u_inlines.h"
 #include "util/u_helpers.h" /* rc76b: util_clamp_color, as agx_pipe.c */
 #include "util/format/u_format.h"
+#include "tgsi/tgsi_ureg.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "agx_win32_asahi_scene.h"
 #include "agx_win32_asahi_batch.h"
@@ -281,6 +282,56 @@ int AgxWin32AsahiClearDepthStencilRect(
                                    x,y,width,height);
   swap_ps_invocations(ctx,counter);
   return 1;
+}
+void AgxWin32AsahiSetSamplePositions(struct pipe_context *pctx,unsigned samples,unsigned word) {
+  struct agx_context *ctx=agx_context(pctx);
+  ctx->windows_sample_count=(uint8_t)samples;
+  ctx->windows_sample_word=word;
+  ctx->windows_sample_used=true;
+}
+/* As util_make_fs_msaa_resolve, with the extreme value in place of the sum.
+ * The caller's rectangle lies inside the level: no clamping. */
+void *AgxWin32AsahiCreateMinMaxResolve(struct pipe_context *pctx,int array,unsigned samples,unsigned kind,int max) {
+  const enum tgsi_texture_type target=array ? TGSI_TEXTURE_2D_ARRAY_MSAA : TGSI_TEXTURE_2D_MSAA;
+  const enum tgsi_return_type type=kind==1u ? TGSI_RETURN_TYPE_UINT :
+                                   kind==2u ? TGSI_RETURN_TYPE_SINT : TGSI_RETURN_TYPE_FLOAT;
+  struct ureg_program *ureg=ureg_create(MESA_SHADER_FRAGMENT);
+  if(!ureg) return NULL;
+  struct ureg_src sampler=ureg_DECL_sampler(ureg,0);
+  ureg_DECL_sampler_view(ureg,0,target,type,type,type,type);
+  struct ureg_src coord=ureg_DECL_fs_input(ureg,TGSI_SEMANTIC_GENERIC,0,
+      pctx->screen->caps.prefer_persp ? TGSI_INTERPOLATE_PERSPECTIVE : TGSI_INTERPOLATE_LINEAR);
+  struct ureg_dst out=ureg_DECL_output(ureg,TGSI_SEMANTIC_COLOR,0);
+  struct ureg_dst best=ureg_DECL_temporary(ureg),at=ureg_DECL_temporary(ureg),texel=ureg_DECL_temporary(ureg);
+  ureg_MOV(ureg,at,coord);
+  ureg_FLR(ureg,ureg_writemask(at,TGSI_WRITEMASK_XY),ureg_src(at));
+  ureg_F2I(ureg,at,ureg_src(at));
+  for(unsigned i=0;i<samples;++i) {
+    ureg_MOV(ureg,ureg_writemask(at,TGSI_WRITEMASK_W),ureg_imm1u(ureg,i));
+    ureg_TXF(ureg,i ? texel : best,target,ureg_src(at),sampler);
+    if(!i) continue;
+    if(kind==1u && max) ureg_UMAX(ureg,best,ureg_src(best),ureg_src(texel));
+    else if(kind==1u) ureg_UMIN(ureg,best,ureg_src(best),ureg_src(texel));
+    else if(kind==2u && max) ureg_IMAX(ureg,best,ureg_src(best),ureg_src(texel));
+    else if(kind==2u) ureg_IMIN(ureg,best,ureg_src(best),ureg_src(texel));
+    else if(max) ureg_MAX(ureg,best,ureg_src(best),ureg_src(texel));
+    else ureg_MIN(ureg,best,ureg_src(best),ureg_src(texel));
+  }
+  ureg_MOV(ureg,out,ureg_src(best));
+  ureg_END(ureg);
+  return ureg_create_shader_and_destroy(ureg,pctx);
+}
+int AgxWin32AsahiBlitShader(struct pipe_context *pctx,const struct pipe_blit_info *info,void *fs) {
+  struct agx_context *ctx=agx_context(pctx);
+  if(!ctx->blitter || !fs) return 0;
+  /* the steps of agx_blit, in its order */
+  agx_legalize_compression(ctx,agx_resource(info->dst.resource),info->dst.format);
+  agx_legalize_compression(ctx,agx_resource(info->src.resource),info->src.format);
+  if(!util_blitter_is_blit_supported(ctx->blitter,info)) return 0;
+  agx_flush_writer(ctx,agx_resource(info->dst.resource),"Blit");
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_BLIT|ASAHI_DISABLE_RENDER_COND);
+  util_blitter_blit(ctx->blitter,info,fs);
+  return !ctx->any_faults;
 }
 void AgxWin32AsahiResourceRelease(struct pipe_resource **resource) {
   if(resource) pipe_resource_reference(resource,NULL);

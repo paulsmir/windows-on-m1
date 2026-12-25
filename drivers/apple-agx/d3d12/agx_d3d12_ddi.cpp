@@ -67,6 +67,7 @@ int AgxWin32DeviceInfoValid(const AGX_WIN32_DEVICE_INFO *Info);
 extern "C" VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status, const UINT *Values, UINT Count);
 extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
 #include "../mesa/winsys/agx_win32_wait.h"
+#include "../mesa/winsys/agx_win32_sample_positions.h"
 #include "../mesa/winsys/agx_win32_shader_stats.h"
 
 namespace {
@@ -168,6 +169,15 @@ template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENT
 static BOOL ConservativeRasterEnabled() {
     char value[2] = {};
     return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_CR", value, sizeof(value)) == 1 && value[0] == '0');
+}
+
+/* Programmable sample positions tier 1: one pattern per pixel for 2x and 4x
+ * (PPP_MULTISAMPLECTL, one word per render pass) and every resolve mode of
+ * ResolveSubresourceRegion. Off until a hardware run has shown it:
+ * APPLE_AGX_D3D12_SAMPLE_POSITIONS=1 offers it for one process. */
+static BOOL SamplePositionsEnabled() {
+    char value[2] = {};
+    return GetEnvironmentVariableA("APPLE_AGX_D3D12_SAMPLE_POSITIONS", value, sizeof(value)) == 1 && value[0] == '1';
 }
 
 static BOOL RovEnabled() {
@@ -557,6 +567,9 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
         if (SUCCEEDED(hr) && arg->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0033))
             static_cast<D3D12DDI_D3D12_OPTIONS_DATA_0033 *>(arg->pData)->WriteBufferImmediateQueueFlags =
                 D3D12DDI_COMMAND_QUEUE_FLAG_3D | D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE | D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
+        if (SUCCEEDED(hr) && SamplePositionsEnabled() && arg->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0033))
+            static_cast<D3D12DDI_D3D12_OPTIONS_DATA_0033 *>(arg->pData)->ProgrammableSamplePositionsTier =
+                D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
 #endif
         if (SUCCEEDED(hr) && EnhancedBarriers() && arg->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0089))
             static_cast<D3D12DDI_D3D12_OPTIONS_DATA_0089 *>(arg->pData)->EnhancedBarriersSupported = TRUE;
@@ -4583,6 +4596,7 @@ struct AgxD3d12Draw {
     AgxD3d12VertexBuffer vb[kDrawVertexBuffers];
     FLOAT blend_factor[4];
     UINT stencil_ref;
+    UINT sample_count, sample_word; /* SetSamplePositions, 0 = standard */
     UINT vertices, instances, start_vertex, start_instance;
     /* C6d: indexed draws (index_size 0 = not indexed) */
     AgxD3d12Heap *index_heap;
@@ -4657,6 +4671,7 @@ struct AgxD3d12Resolve {
     UINT dst_level, dst_layer, src_layer;
     DXGI_FORMAT format;
     UINT dst_x, dst_y, src_x, src_y, width, height; /* width 0: the whole level */
+    UINT mode, dst_plane, src_plane; /* mode 0: ResolveSubresource, else D3D12DDI_RESOLVE_MODE */
 };
 /* C31: list->indirect_states[state] holds the list state and the command
  * signature at the ExecuteIndirect call */
@@ -4714,6 +4729,7 @@ struct AgxD3d12CommandList {
     AgxD3d12SoTarget so[kSoTargets]; /* C39 */
     FLOAT blend_factor[4];
     UINT stencil_ref;
+    UINT sample_count, sample_word; /* SetSamplePositions, 0 = standard */
     /* DirectHeaps: the heaps SetDescriptorHeaps named */
     AgxD3d12Heap *direct_heap, *direct_sampler_heap;
     /* C6d: the index buffer view */
@@ -4875,6 +4891,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     memset(list->so, 0, sizeof(list->so));
     memset(list->blend_factor, 0, sizeof(list->blend_factor));
     list->stencil_ref = 0;
+    list->sample_count = list->sample_word = 0;
     list->index_heap = nullptr;
     list->index_offset = 0;
     list->index_size = 0;
@@ -5042,8 +5059,8 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
 }
 /* ResolveSubresourceRegion. AVERAGE is ResolveSubresource of a rectangle.
  * DECOMPRESS is a copy between equal sample counts, and nothing in place: the
- * AGX's own compression is not visible to a D3D reader. MIN and MAX need a
- * shader over the samples that this driver does not have: refused, reason 6. */
+ * AGX's own compression is not visible to a D3D reader. MIN and MAX take any
+ * format and plane, AVERAGE all but stencil (a shader over the samples). */
 static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
                                               UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE src_handle, UINT src_sub,
                                               D3D12DDI_RECT *rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode) {
@@ -5056,8 +5073,9 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
                  : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
                  : !TextureSubresource(d, dst_sub, &dst_level, &dst_layer, &dst_plane) ||
                    !TextureSubresource(s, src_sub, &src_level, &src_layer, &src_plane) ||
-                   ((dst_plane || src_plane) && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS) ? 5u
-                 : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS ? 6u
+                   ((dst_plane || src_plane) && mode == D3D12DDI_RESOLVE_MODE_AVERAGE) ? 5u
+                 : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS &&
+                   mode != D3D12DDI_RESOLVE_MODE_MIN && mode != D3D12DDI_RESOLVE_MODE_MAX ? 6u
                  : list->commands >= kListCommands ? 3u : 0u;
     UINT x = 0, y = 0, width = 0, height = 0;
     if (!refusal) {
@@ -5114,9 +5132,12 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     AgxD3d12Resolve &r = slot->resolve;
     r.dst = d->heap;
     r.src = s->heap;
-    r.dst_level = dst_sub % d->levels;
-    r.dst_layer = dst_sub / d->levels;
-    r.src_layer = src_sub / s->levels;
+    r.dst_level = dst_level;
+    r.dst_layer = dst_layer;
+    r.src_layer = src_layer;
+    r.dst_plane = dst_plane;
+    r.src_plane = src_plane;
+    r.mode = static_cast<UINT>(mode);
     r.format = format;
     r.dst_x = dst_x;
     r.dst_y = dst_y;
@@ -7119,6 +7140,8 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     if (pso->so.declared) memcpy(draw.so, list->so, sizeof(draw.so)); /* C39 */
     memcpy(draw.blend_factor, list->blend_factor, sizeof(draw.blend_factor));
     draw.stencil_ref = list->stencil_ref;
+    draw.sample_count = list->sample_count;
+    draw.sample_word = list->sample_word;
     draw.vertices = vertices;
     draw.instances = instances;
     draw.start_vertex = start_vertex;
@@ -8342,6 +8365,8 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
         draw.So[t].FilledOffset = d.so[t].filled_offset;
     }
     draw.StencilRef = d.stencil_ref;
+    draw.SampleCount = d.sample_count;
+    draw.SampleWord = d.sample_word;
     draw.VertexCount = d.vertices;
     draw.InstanceCount = d.instances;
     draw.StartVertex = d.start_vertex;
@@ -8732,8 +8757,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 const AgxD3d12Resolve &r = command.resolve;
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
                 const AGX_D3D12_RESOLVE_REGION region = {r.dst_x, r.dst_y, r.src_x, r.src_y, r.width, r.height};
-                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format,
-                                          r.width ? &region : nullptr);
+                hr = r.mode ? AgxD3d12OwnerResolveSamples(owner, &dst, r.dst_level, r.dst_layer, r.dst_plane, &src, r.src_layer,
+                                                          r.src_plane, r.format, &region, r.mode)
+                            : AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format,
+                                                   r.width ? &region : nullptr);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();
@@ -10015,14 +10042,45 @@ static VOID APIENTRY Present0028(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMAND
     out->BackBufferMultiplicity = legacy.BackBufferMultiplicity;
 }
 /* The added list state DDIs accept only the value their absent capability
- * implies (DepthBoundsTestSupported, ProgrammableSamplePositionsTier and
- * protected sessions are 0): the defaults a list reset may set. */
+ * implies (DepthBoundsTestSupported and protected sessions are 0): the
+ * defaults a list reset may set. */
 static VOID APIENTRY OMSetDepthBounds(D3D12DDI_HCOMMANDLIST handle, FLOAT min, FLOAT max) {
     if (min != 0.0f || max != 1.0f) ReportRejectedListError(handle, E_INVALIDARG);
 }
+/* SetSamplePositions, tier 1 (DirectX-Specs, ProgrammableSamplePositions):
+ * one pattern for every pixel, kept until the next call; (0, 0, null) brings
+ * the standard positions back. A call with an invalid count or position is
+ * dropped. A pattern of 8 or 16 samples matches no pipeline of this driver:
+ * its draws are undefined, here they use the standard positions. */
 static VOID APIENTRY SetSamplePositions(D3D12DDI_HCOMMANDLIST handle, UINT samples, UINT pixels,
-                                        D3D12DDI_SAMPLE_POSITION *) {
-    if (samples || pixels) ReportRejectedListError(handle, E_INVALIDARG);
+                                        D3D12DDI_SAMPLE_POSITION *positions) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    if (!list) return;
+    UINT word = 0, refusal = 0;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    const BOOL offered = SamplePositionsEnabled();
+#else
+    const BOOL offered = FALSE;
+#endif
+    if (!samples && !pixels) {
+        list->sample_count = list->sample_word = 0;
+        return;
+    }
+    if (!offered || pixels == 4u) refusal = 1u; /* not in the tier */
+    else if (pixels != 1u) refusal = 2u;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    else if (samples == 8u || samples == 16u) samples = 0u;
+    else {
+        static_assert(sizeof(D3D12DDI_SAMPLE_POSITION) == 2 && offsetof(D3D12DDI_SAMPLE_POSITION, Y) == 1);
+        if (!AgxWin32SamplePositionsPack(samples, reinterpret_cast<const signed char *>(positions), &word)) refusal = 2u;
+    }
+#endif
+    const UINT receipt[] = {refusal, samples, pixels, word};
+    AdmissionUmdDiagnostic("measure-d3d12-sample-positions", refusal ? E_INVALIDARG : S_OK, receipt, 4);
+    if (refusal == 1u) ReportRejectedListError(handle, E_INVALIDARG);
+    if (refusal) return;
+    list->sample_count = samples;
+    list->sample_word = word;
 }
 static VOID APIENTRY SetProtectedResourceSession(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session) {
     if (session.pDrvPrivate) ReportRejectedListError(handle, E_INVALIDARG);
