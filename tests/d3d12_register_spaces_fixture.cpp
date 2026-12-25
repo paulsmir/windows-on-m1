@@ -23,7 +23,8 @@ struct AgxD3d12RootParameter {UINT type,shader_register,space,offset,dwords,visi
 struct AgxD3d12RootSignature {UINT parameters,static_samplers; AgxD3d12RootParameter parameter[3];};
 struct FakePso {struct {dxbc_binding_map Bindings;} compute;
  struct {dxbc_binding_map VsBindings,PsBindings,GsBindings,HsBindings,DsBindings;} graphics; UINT vs_dwords=1,ps_dwords=1,gs_dwords=0,hs_dwords=0,ds_dwords=0;};
-struct AgxD3d12CommandList {void *device; FakePso *pso;};
+static bool direct_heaps;static bool DirectHeaps() {return direct_heaps;}
+struct AgxD3d12CommandList {void *device; FakePso *pso; AgxD3d12Heap *direct_heap,*direct_sampler_heap;};
 struct AgxD3d12Dispatch {
  AgxD3d12Heap *uav_heap[8]={},*cb_heap[14]={},*srv_heap[128]={};
  AgxD3d12Heap *descriptors=nullptr; UINT heap_first[64]={}, heap_count[64]={}, heap_ranges=0; /* C47 */
@@ -184,6 +185,33 @@ static void extended(const char *mode) {
   RangesOf(&root)[1].space=0; map.count=2;
   root.parameters=2; RangesOf(&root)[0].space=4;
   assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out)); /* no table covers the range */
+ } else if(!std::strcmp(mode,"direct")) {
+  /* binding tier 3 and SM 6.6: a direct range is the whole current heap,
+   * whatever the root signature says; a table into another heap, or no heap,
+   * is refused, and so is every such range outside a tier 3 process */
+  BYTE big[1024]={},samplers[512]={}; heaps[0].cpu=big; heaps[0].bytes=sizeof(big); heaps[1].cpu=samplers; heaps[1].bytes=sizeof(samplers);
+  root.parameters=0; map.count=2;
+  map.bindings[0]={DXBC_BINDING_SRV,UINT_MAX,UINT_MAX,UINT_MAX,1,DXBC_BINDING_HEAP|DXBC_BINDING_DIRECT};
+  map.bindings[1]={DXBC_BINDING_SAMPLER,UINT_MAX,UINT_MAX,UINT_MAX,0,DXBC_BINDING_HEAP|DXBC_BINDING_DIRECT};
+  list.direct_heap=&heaps[0]; list.direct_sampler_heap=&heaps[1];
+  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  direct_heaps=true;
+  assert(!ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  assert(out.descriptors==&heaps[0] && out.sampler_descriptors==&heaps[1] && out.heap_ranges==2 && out.heap_sampler_mask==1);
+  assert(out.heap_first[1]==0 && out.heap_count[1]==16 && out.heap_first[0]==0 && out.heap_count[0]==16);
+  /* a constant buffer table range reads its heap index */
+  root.parameters=1;
+  root.parameter[0]={D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,0,0,0,0,D3D12DDI_SHADER_VISIBILITY_PIXEL,0,1};
+  RangesOf(&root)[0]={D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV,UINT_MAX,0,1,5};
+  map.bindings[1]={DXBC_BINDING_CBV,0,1,3,0,DXBC_BINDING_HEAP};
+  assert(!ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  assert(out.heap_first[0]==8 && out.heap_count[0]==8);
+  list.direct_heap=&heaps[1];
+  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  list.direct_heap=nullptr; map.count=1;
+  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
+  direct_heaps=false; map.bindings[0]=map.bindings[1]; list.direct_heap=&heaps[0];
+  assert(ResolveRoot(&list,&root,va,words,D3D12DDI_SHADER_VISIBILITY_PIXEL,&out));
  } else {assert(!"unknown test mode");}
 }
 /* T5b step B2: the DXIL frontend's DXBC_BINDING_SRV_STATIC_FIRST map of

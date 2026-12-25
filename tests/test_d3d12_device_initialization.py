@@ -45,7 +45,7 @@ class DeviceInitialization(unittest.TestCase):
         build = subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++17',
                                 '-fsanitize=address,undefined', '-pthread',
                                 '-DAPPLE_AGX_D3D12_NATIVE_OWNER=1',
-                                str(cpp), '-o', str(cls.exe)],
+                                '-I', str(ROOT / 'drivers/apple-agx/d3d12'), str(cpp), '-o', str(cls.exe)],
                                capture_output=True, text=True)
         if build.returncode:
             cls.tmp.cleanup()

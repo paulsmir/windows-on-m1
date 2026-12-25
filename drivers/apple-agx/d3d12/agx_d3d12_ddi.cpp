@@ -32,6 +32,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 /* plain C counters used by both build variants (the command list carries them unconditionally) */
 #include "agx_d3d12_barrier_stats.h"
 #include "agx_d3d12_enhanced_barrier.h"
+#include "agx_d3d12_live_heaps.h"
 extern "C" {
 #include "apple_agx_win32_device_info.h"
 #include "render_win32_transport.h"
@@ -411,6 +412,37 @@ static HRESULT VolumeLayoutCaps(const D3D12DDIARG_GETCAPS *arg) {
 #endif
     return E_NOTIMPL;
 }
+/* Resource binding tier 3 (and the direct heap access of SM 6.6) in an
+ * interface 0094 process with the native owner; APPLE_AGX_D3D12_BINDING_TIER3=0
+ * keeps such a process at tier 2. Every driver path it adds asks this first. */
+static bool DirectHeaps() {
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (!Negotiated0094()) return false; /* every other process: one load per draw */
+    static const bool off = [] {
+        char value[2] = {};
+        return GetEnvironmentVariableA("APPLE_AGX_D3D12_BINDING_TIER3", value, sizeof(value)) == 1 && value[0] == '0';
+    }();
+    return !off && ShaderModel6Enabled();
+#else
+    return false;
+#endif
+}
+/* SM 6.6 only on request (APPLE_AGX_D3D12_SM66=1, in a tier 3 process): a
+ * compute shader's CalculateLevelOfDetail is refused at pipeline creation,
+ * and that four consecutive threads of a group are one hardware quad is not
+ * measured. Int64Ops must stay FALSE with it: 6.6 then requires 64-bit
+ * atomics, which this GPU lacks (hk reports every Int64Atomics FALSE). */
+static bool ShaderModel66() {
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    static const bool on = [] {
+        char value[2] = {};
+        return GetEnvironmentVariableA("APPLE_AGX_D3D12_SM66", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    return on && DirectHeaps();
+#else
+    return false;
+#endif
+}
 /* Enhanced barriers: reported in an interface 0094 process (Barrier0094);
  * APPLE_AGX_D3D12_ENHANCED_BARRIERS=0 keeps such a process at the legacy
  * barriers. The tables below 0094 have no entry for them. */
@@ -456,8 +488,9 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
                                                            D3D12DDI_SHADER_MODEL_6_2_RELEASE_0042,
                                                            D3D12DDI_SHADER_MODEL_6_3_RELEASE_0054,
                                                            D3D12DDI_SHADER_MODEL_6_4_RELEASE_0062,
-                                                           D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071};
-            const UINT offered = Negotiated0094() || Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;
+                                                           D3D12DDI_SHADER_MODEL_6_5_RELEASE_0071,
+                                                           D3D12DDI_SHADER_MODEL_6_6_RELEASE_0082};
+            const UINT offered = ShaderModel66() ? 8u : Negotiated0094() || Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;
             auto *data = static_cast<D3D12DDI_D3D12_SHADER_MODELS_DATA_0011 *>(arg->pData);
             if (!data->pNumShaderModelsSupported) {
                 hr = E_INVALIDARG;
@@ -482,7 +515,7 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
             /* C47 (D3D12-C47-binding-tier2.md): SRV tables over the full heap,
              * 64 UAVs (counters included) and 2048 samplers per stage through
              * the descriptor heap; 14 CBVs per stage */
-            d.ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_2;
+            d.ResourceBindingTier = DirectHeaps() ? D3D12DDI_RESOURCE_BINDING_TIER_3 : D3D12DDI_RESOURCE_BINDING_TIER_2;
             d.ConservativeRasterizationTier = ConservativeRasterEnabled() ? D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_1
                                                                           : D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
             d.TiledResourcesTier = TiledTier2()     ? D3D12DDI_TILED_RESOURCES_TIER_2 /* C53T */
@@ -673,7 +706,11 @@ struct AgxD3d12Device {
     /* EXP1855: the shader-visible CBV/SRV/UAV descriptor heaps whose
      * shadows a CPU descriptor handle may point into (heap_lock) */
     UINT mirrored_count;
-    struct AgxD3d12Heap *mirrored[64];
+    struct AgxD3d12Heap *mirrored[256];
+    /* DirectHeaps: the heap objects descriptors name, and how many were
+     * destroyed so far (heap_lock) */
+    AGX_D3D12_LIVE_HEAPS live;
+    volatile LONG live_epoch;
     /* EXP1868: the kernel callbacks the owner uses, with the allocation
      * entries an R2+ runtime leaves empty bridged to its core-layer
      * pfnAllocateCb/pfnDeallocateCb (KernelAllocationBridge) */
@@ -861,6 +898,7 @@ static HRESULT APIENTRY CreateDevice(D3D12DDI_HADAPTER,
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
                 /* Complete the one-time native owner construction before the
                  * runtime can issue free-threaded resource creates. */
+                AgxD3d12OwnerDirectHeaps(DirectHeaps());
                 AGX_D3D12_OWNER *owner = EnsureOwner(device);
                 /* C53 HW1: off-by-default reserved-buffer self-test; receipts
                  * only, the caps are unchanged (D3D12-C53-tiled-buffers-plan.md) */
@@ -891,6 +929,7 @@ static void APIENTRY DestroyDevice(D3D12DDI_HDEVICE handle) {
         (void)AgxD3d12OwnerDestroy(static_cast<AGX_D3D12_OWNER *>(device->owner));
         device->owner = nullptr;
     }
+    if (device) AgxD3d12LiveFree(&device->live);
 #else
     (void)handle;
 #endif
@@ -1841,6 +1880,8 @@ struct AgxD3d12Heap {
      * (every user refuses such a heap) until EnsureHeapBacking gives it its
      * full-size backing for a tile mapping. nullptr for other heaps. */
     void *stub;
+    /* DirectHeaps: a shader-visible CBV/SRV/UAV heap's cached walk */
+    struct AgxD3d12HeapReach *reach;
 };
 static UINT64 DescriptorHeapBytes(const AgxD3d12Heap *heap) {
     return heap->descriptor_bytes ? heap->descriptor_bytes : heap->bytes;
@@ -2163,6 +2204,15 @@ static void UnregisterHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
         }
     ReleaseSRWLockExclusive(&device->heap_lock);
 }
+/* DirectHeaps: a heap object is about to be destroyed. The replay reads
+ * objects it found alive under the owner lock, and every object is destroyed
+ * under that lock after this, so a walk in progress keeps what it found. */
+static void HeapDies(AgxD3d12Device *device, const AgxD3d12Heap *heap) {
+    if (!DirectHeaps()) return;
+    AcquireSRWLockExclusive(&device->heap_lock);
+    if (AgxD3d12LiveRemove(&device->live, heap)) InterlockedIncrement(&device->live_epoch);
+    ReleaseSRWLockExclusive(&device->heap_lock);
+}
 static AgxD3d12Heap *HeapAt(AgxD3d12Device *device, UINT64 va, UINT64 *offset) {
     AgxD3d12Heap *result = nullptr;
     AcquireSRWLockShared(&device->heap_lock);
@@ -2197,6 +2247,7 @@ static AgxD3d12Heap *MirroredHeapAt(AgxD3d12Device *device, const void *cpu) {
 static void ReleaseHeap(AgxD3d12Device *device, AgxD3d12Heap *heap) {
     HeapFreeSpans(heap); /* OV6 */
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    HeapDies(device, heap);
     if (heap->native && heap->presentation) {
         AgxD3d12OwnerDestroyPresentationTexture(static_cast<AGX_D3D12_OWNER *>(device->owner), heap->presentation);
         memset(heap, 0, sizeof(*heap));
@@ -3407,9 +3458,72 @@ static bool UavDescriptorKind(UINT kind) {
  * array dimension: more than one layer of a 1D view, or more than one cube,
  * is an array) */
 static void PackViewHeapForm(D3D12DDI_HDEVICE handle, D3D12DDI_CPU_DESCRIPTOR_HANDLE dest, UINT resource_dimension);
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* DirectHeaps: the walk of one shader-visible CBV/SRV/UAV heap, kept while
+ * no descriptor was written (version), no object a descriptor may name was
+ * destroyed (epoch) and no compressed texture was laid out again: the
+ * resources all its descriptors reach, each once. reads holds every one,
+ * writes those a UAV (or its counter) names. */
+struct AgxD3d12HeapReach {
+    AgxD3d12Device *device;
+    volatile LONG version; /* descriptor writes so far */
+    volatile LONG high;    /* one past the highest descriptor ever written */
+    bool built;
+    LONG built_version, built_epoch;
+    LONG64 serial;         /* this build's, never given twice */
+    LONG64 user;           /* the draw or dispatch that last checked it */
+    AGX_D3D12_BUFFER *reads, *writes;
+    unsigned *read_slots, *write_slots, *compressed;
+    UINT read_count, write_count, compressed_count;
+    UINT read_capacity, write_capacity, compressed_capacity;
+};
+static void DescriptorsWritten(AgxD3d12Heap *heap, const void *first, UINT count) {
+    AgxD3d12HeapReach *reach = heap ? heap->reach : nullptr;
+    if (!reach || !count) return;
+    const UINT64 end = static_cast<UINT64>(static_cast<const BYTE *>(first) - static_cast<const BYTE *>(heap->cpu)) /
+                           kCbvSrvUavDescriptorBytes + count;
+    for (LONG high = reach->high; end > static_cast<UINT64>(high);) {
+        const LONG seen = InterlockedCompareExchange(&reach->high, static_cast<LONG>(end), high);
+        if (seen == high) break;
+        high = seen;
+    }
+    InterlockedIncrement(&reach->version);
+}
+/* DirectHeaps: a view records its objects' serials (the counter's behind the
+ * heap form), so a walk can tell when they are gone */
+static void StampView(AgxD3d12Device *device, AgxD3d12Descriptor *view) {
+    if (!device || !view || !view->heap || !DirectHeaps()) return;
+    UINT offset = 0;
+    AgxD3d12Heap *const counter = UavCounter(*view, &offset);
+    AcquireSRWLockExclusive(&device->heap_lock);
+    view->reserved = AgxD3d12LiveAdd(&device->live, view->heap);
+    const unsigned counter_serial = counter ? AgxD3d12LiveAdd(&device->live, counter) : 1u;
+    ReleaseSRWLockExclusive(&device->heap_lock);
+    if (counter) HeapFormOf(view)->reserved[0] = counter_serial;
+    if (!view->reserved || !counter_serial) {
+        D3D12DDI_HDEVICE handle = {};
+        handle.pDrvPrivate = device;
+        ReportRejectedDeviceError(handle, E_OUTOFMEMORY);
+    }
+}
+/* heap_lock is held */
+static bool ViewAlive(const AgxD3d12Device *device, AgxD3d12Descriptor *view) {
+    UINT offset = 0;
+    if (!view->reserved || AgxD3d12LiveSerial(&device->live, view->heap) != view->reserved) return false;
+    const AgxD3d12Heap *const counter = UavCounter(*view, &offset);
+    return !counter || AgxD3d12LiveSerial(&device->live, counter) == HeapFormOf(view)->reserved[0];
+}
+#endif
 static void FillHeapForm(D3D12DDI_HDEVICE handle, D3D12DDI_CPU_DESCRIPTOR_HANDLE dest, UINT resource_dimension) {
     PackViewHeapForm(handle, dest, resource_dimension);
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (DirectHeaps()) {
+        AgxD3d12Heap *const heap = MirroredHeapAt(DeviceOf(handle), reinterpret_cast<const void *>(dest.ptr));
+        StampView(DeviceOf(handle), reinterpret_cast<AgxD3d12Descriptor *>(dest.ptr));
+        MirrorHeapForms(heap, reinterpret_cast<const void *>(dest.ptr), 1u);
+        DescriptorsWritten(heap, reinterpret_cast<const void *>(dest.ptr), 1u);
+        return;
+    }
     MirrorHeapForms(MirroredHeapAt(DeviceOf(handle), reinterpret_cast<const void *>(dest.ptr)),
                     reinterpret_cast<const void *>(dest.ptr), 1u);
 #endif
@@ -3430,6 +3544,15 @@ static void PackViewHeapForm(D3D12DDI_HDEVICE handle, D3D12DDI_CPU_DESCRIPTOR_HA
     }
     if (view->kind == kDescriptorSrvBuffer && view->heap) {
         /* C47: a buffer SRV's texture-buffer descriptor */
+        form->dimension = DXBC_SRV_OTHER;
+        AgxD3d12Device *device = DeviceOf(handle);
+        AGX_D3D12_OWNER *owner = device ? EnsureOwner(device) : nullptr;
+        if (owner) PackHeapForm(owner, view);
+        return;
+    }
+    if (view->kind == kDescriptorCbv && view->heap && DirectHeaps()) {
+        /* a constant buffer a shader indexes the heap for is read as rows of
+         * four dwords through a texture buffer (agx_dxil_to_nir.c heap_cbv) */
         form->dimension = DXBC_SRV_OTHER;
         AgxD3d12Device *device = DeviceOf(handle);
         AGX_D3D12_OWNER *owner = device ? EnsureOwner(device) : nullptr;
@@ -3462,11 +3585,12 @@ static void PackHeapForm(AGX_D3D12_OWNER *owner, AgxD3d12Descriptor *view) {
     AGX_D3D12_BUFFER buffer = HeapBuffer(view->heap);
     AGX_D3D12_SRV srv = {};
     srv.Buffer = &buffer;
-    if (view->kind == kDescriptorSrvBuffer) {
+    if (view->kind == kDescriptorSrvBuffer || view->kind == kDescriptorCbv) {
+        const bool cbv = view->kind == kDescriptorCbv;
         srv.Offset = view->offset;
         srv.Bytes = view->bytes;
-        srv.ComponentMapping = view->component_mapping;
-        srv.Format = view->format;
+        srv.ComponentMapping = cbv ? AGX_D3D12_COMPONENT_MAPPING_IDENTITY : view->component_mapping;
+        srv.Format = cbv ? DXGI_FORMAT_R32G32B32A32_UINT : view->format;
         unsigned long long key = 0;
         form->key = SUCCEEDED(AgxD3d12OwnerSrvDescriptor(owner, &srv, DXBC_SRV_OTHER, form->texture, &key)) ? key : 0u;
         return;
@@ -3508,9 +3632,11 @@ static VOID APIENTRY CopyDescriptorsSimple(D3D12DDI_HDEVICE handle, UINT count, 
         memmove(reinterpret_cast<void *>(dest.ptr), reinterpret_cast<const void *>(src.ptr),
                 static_cast<SIZE_T>(count) * DescriptorBytes(type));
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-    if (count && dest.ptr && src.ptr && type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-        MirrorHeapForms(MirroredHeapAt(DeviceOf(handle), reinterpret_cast<const void *>(dest.ptr)),
-                        reinterpret_cast<const void *>(dest.ptr), count);
+    if (count && dest.ptr && src.ptr && type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        AgxD3d12Heap *const heap = MirroredHeapAt(DeviceOf(handle), reinterpret_cast<const void *>(dest.ptr));
+        MirrorHeapForms(heap, reinterpret_cast<const void *>(dest.ptr), count);
+        DescriptorsWritten(heap, reinterpret_cast<const void *>(dest.ptr), count);
+    }
 #else
     (void)handle;
 #endif
@@ -3533,13 +3659,25 @@ static VOID APIENTRY CopyDescriptors(D3D12DDI_HDEVICE handle, UINT dest_ranges, 
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     /* EXP1855: shader-visible destinations publish their heap forms */
     AgxD3d12Device *device = DeviceOf(handle);
-    for (UINT r = 0; type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dest_starts && r < dest_ranges; ++r)
-        MirrorHeapForms(MirroredHeapAt(device, reinterpret_cast<const void *>(dest_starts[r].ptr)),
-                        reinterpret_cast<const void *>(dest_starts[r].ptr), dest_sizes ? dest_sizes[r] : 1u);
+    for (UINT r = 0; type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && dest_starts && r < dest_ranges; ++r) {
+        AgxD3d12Heap *const heap = MirroredHeapAt(device, reinterpret_cast<const void *>(dest_starts[r].ptr));
+        MirrorHeapForms(heap, reinterpret_cast<const void *>(dest_starts[r].ptr), dest_sizes ? dest_sizes[r] : 1u);
+        DescriptorsWritten(heap, reinterpret_cast<const void *>(dest_starts[r].ptr), dest_sizes ? dest_sizes[r] : 1u);
+    }
 #else
     (void)handle;
 #endif
 }
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+static void FreeReach(AgxD3d12Heap *heap) {
+    AgxD3d12HeapReach *reach = heap->reach;
+    heap->reach = nullptr;
+    if (!reach) return;
+    void *const parts[] = {reach->reads, reach->writes, reach->read_slots, reach->write_slots, reach->compressed, reach};
+    for (void *part : parts)
+        if (part) HeapFree(GetProcessHeap(), 0, part);
+}
+#endif
 struct AgxD3d12DescriptorHeap {
     AgxD3d12Heap memory; /* shader-visible heaps */
     void *cpu;
@@ -3633,8 +3771,32 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
         if (heap->memory.mirror)
             memcpy(heap->memory.mirror + static_cast<SIZE_T>(bytes), tail, static_cast<SIZE_T>(heap->memory.bytes - bytes));
     }
-    if (SUCCEEDED(hr) && heap->memory.mirror) {
-        if (arg->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+    if (SUCCEEDED(hr) && heap->memory.native && arg->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && DirectHeaps()) {
+        /* heap->mirrored finds the heap of a written descriptor; a heap with
+         * a shadow is listed below */
+        auto *reach = static_cast<AgxD3d12HeapReach *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12HeapReach)));
+        bool listed = reach != nullptr;
+        if (reach) reach->device = device;
+        if (listed && !heap->memory.mirror) {
+            AcquireSRWLockExclusive(&device->heap_lock);
+            listed = device->mirrored_count < ARRAYSIZE(device->mirrored);
+            if (listed) device->mirrored[device->mirrored_count++] = &heap->memory;
+            ReleaseSRWLockExclusive(&device->heap_lock);
+        }
+        if (listed) {
+            heap->memory.reach = reach;
+        } else {
+            if (reach) HeapFree(GetProcessHeap(), 0, reach);
+            hr = E_OUTOFMEMORY;
+            if (!heap->memory.mirror) {
+                ReleaseHeap(device, &heap->memory);
+                heap->cpu = nullptr;
+                heap->gpuva = 0;
+            }
+        }
+    }
+    if (heap->memory.mirror) {
+        if (SUCCEEDED(hr) && arg->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
             memcpy(heap->memory.mirror, heap->cpu, static_cast<SIZE_T>(heap->memory.bytes));
             AcquireSRWLockExclusive(&device->heap_lock);
             if (device->mirrored_count < ARRAYSIZE(device->mirrored)) device->mirrored[device->mirrored_count++] = &heap->memory;
@@ -3642,6 +3804,7 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
             ReleaseSRWLockExclusive(&device->heap_lock);
         }
         if (FAILED(hr)) {
+            FreeReach(&heap->memory);
             VirtualFree(heap->memory.cpu, 0, MEM_RELEASE);
             heap->memory.cpu = heap->memory.mirror;
             heap->memory.mirror = nullptr;
@@ -3666,7 +3829,7 @@ static VOID APIENTRY DestroyDescriptorHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HDE
     auto *heap = static_cast<AgxD3d12DescriptorHeap *>(heap_handle.pDrvPrivate);
     if (!device || !heap) return;
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-    if (heap->memory.mirror) {
+    if (heap->memory.mirror || heap->memory.reach) {
         AcquireSRWLockExclusive(&device->heap_lock);
         for (UINT i = 0; i < device->mirrored_count; ++i)
             if (device->mirrored[i] == &heap->memory) {
@@ -3674,6 +3837,9 @@ static VOID APIENTRY DestroyDescriptorHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HDE
                 break;
             }
         ReleaseSRWLockExclusive(&device->heap_lock);
+        FreeReach(&heap->memory);
+    }
+    if (heap->memory.mirror) {
         VirtualFree(heap->memory.cpu, 0, MEM_RELEASE);
         heap->memory.cpu = heap->memory.mirror; /* the buffer's own mapping */
         heap->memory.mirror = nullptr;
@@ -4208,6 +4374,8 @@ struct AgxD3d12CommandList {
     AgxD3d12SoTarget so[kSoTargets]; /* C39 */
     FLOAT blend_factor[4];
     UINT stencil_ref;
+    /* DirectHeaps: the heaps SetDescriptorHeaps named */
+    AgxD3d12Heap *direct_heap, *direct_sampler_heap;
     /* C6d: the index buffer view */
     AgxD3d12Heap *index_heap;
     UINT64 index_offset;
@@ -4305,6 +4473,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     list->compute_root = nullptr;
     memset(list->compute_root_va, 0, sizeof(list->compute_root_va));
     memset(list->compute_root_dwords, 0, sizeof(list->compute_root_dwords));
+    list->direct_heap = list->direct_sampler_heap = nullptr;
     list->graphics_root = nullptr;
     memset(list->graphics_root_va, 0, sizeof(list->graphics_root_va));
     memset(list->graphics_root_dwords, 0, sizeof(list->graphics_root_dwords));
@@ -5887,10 +6056,23 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
         if (binding.flags & DXBC_BINDING_HEAP) {
             /* C47: a heap range reads the shader-visible heap from the heap
              * index of the table entry its first register names */
-            if (binding.kind == DXBC_BINDING_CBV || slot >= kHeapRanges) return 5u;
+            if ((binding.kind == DXBC_BINDING_CBV && !DirectHeaps()) || slot >= kHeapRanges) return 5u;
             const bool sampler = binding.kind == DXBC_BINDING_SAMPLER;
             const UINT stride = DescriptorBytes(sampler ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER
                                                         : D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (binding.flags & DXBC_BINDING_DIRECT) {
+                /* SM 6.6: the range is the list's current heap */
+                AgxD3d12Heap *const heap = sampler ? list->direct_sampler_heap : list->direct_heap;
+                AgxD3d12Heap *&bound = sampler ? out->sampler_descriptors : out->descriptors;
+                if (!DirectHeaps()) return 5u;
+                if (!heap || !heap->cpu || (bound && bound != heap)) return 6u;
+                bound = heap;
+                if (sampler) out->heap_sampler_mask |= 1ull << slot;
+                out->heap_first[slot] = 0u;
+                out->heap_count[slot] = static_cast<UINT>(DescriptorHeapBytes(heap) / stride);
+                if (slot >= out->heap_ranges) out->heap_ranges = slot + 1;
+                continue;
+            }
             bool found = false;
             for (UINT i = 0; root && i < root->parameters; ++i) {
                 const AgxD3d12RootParameter &p = root->parameter[i];
@@ -6707,6 +6889,121 @@ static bool HeapSlotReachable(const AgxD3d12Dispatch *b, UINT index) {
             index - b->heap_first[r] < b->heap_count[r]) return true;
     return false;
 }
+/* DirectHeaps: the draw or dispatch being replayed; its stages share one
+ * build of a heap's walk, whose arrays the owner reads until it is recorded */
+static volatile LONG64 g_heap_users, g_heap_builds;
+static thread_local LONG64 t_heap_user;
+static void NextHeapUser() {
+    if (DirectHeaps()) t_heap_user = InterlockedIncrement64(&g_heap_users);
+}
+/* DirectHeaps: the stage indexes the heap itself or a range of more entries
+ * than one walk per draw is good for; the job ranges do not hold what it
+ * may reach */
+static bool WideHeapTable(const AgxD3d12Dispatch &b) {
+    if (!b.descriptors || !b.descriptors->reach) return false;
+    for (UINT r = 0; r < b.heap_ranges; ++r)
+        if (!(b.heap_sampler_mask & (1ull << r)) && b.heap_count[r] > 256u) return true;
+    return false;
+}
+template<class T> static bool ReachReserve(T **array, UINT *capacity, UINT count) {
+    if (count < *capacity) return true;
+    const UINT grown = *capacity ? *capacity * 2u : 1024u;
+    void *memory = *array ? HeapReAlloc(GetProcessHeap(), 0, *array, grown * sizeof(T))
+                          : HeapAlloc(GetProcessHeap(), 0, grown * sizeof(T));
+    if (!memory) return false;
+    *array = static_cast<T *>(memory);
+    *capacity = grown;
+    return true;
+}
+/* one resource joins a list once: seen gives the owner resource an index */
+static bool ReachAdd(AGX_D3D12_LIVE_HEAPS *seen, const AgxD3d12Heap *heap, UINT slot, AGX_D3D12_BUFFER **array,
+                     unsigned **slots, UINT *capacity, UINT *count) {
+    if (!heap->native || AgxD3d12LiveSerial(seen, heap->native)) return true;
+    UINT buffers = *capacity, indices = *capacity;
+    if (!AgxD3d12LiveAdd(seen, heap->native) || !ReachReserve(array, &buffers, *count) ||
+        !ReachReserve(slots, &indices, *count))
+        return false;
+    *capacity = buffers;
+    (*slots)[*count] = slot;
+    (*array)[(*count)++] = HeapBuffer(heap);
+    return true;
+}
+static AgxD3d12Descriptor *HeapView(const AgxD3d12Heap *heap, UINT index) {
+    return reinterpret_cast<AgxD3d12Descriptor *>(static_cast<BYTE *>(heap->cpu) +
+                                                  static_cast<SIZE_T>(index) * kCbvSrvUavDescriptorBytes);
+}
+static HRESULT UpdateReach(AGX_D3D12_OWNER *owner, AgxD3d12Heap *heap) {
+    AgxD3d12HeapReach *const reach = heap->reach;
+    AgxD3d12Device *const device = reach->device;
+    if (reach->built && reach->user == t_heap_user) return S_OK;
+    reach->user = t_heap_user;
+    const LONG epoch = InterlockedCompareExchange(&device->live_epoch, 0, 0);
+    const LONG version = InterlockedCompareExchange(&reach->version, 0, 0);
+    bool current = reach->built && reach->built_epoch == epoch && reach->built_version == version;
+    /* only a compressed texture is ever laid out again (agx_decompress) */
+    for (UINT i = 0; current && i < reach->compressed_count; ++i) {
+        AgxD3d12Descriptor *view = HeapView(heap, reach->compressed[i]);
+        const AGX_D3D12_BUFFER texture = HeapBuffer(view->heap);
+        current = HeapFormOf(view)->key == AgxD3d12OwnerLayoutKey(owner, &texture);
+    }
+    if (current) return S_OK;
+    AGX_D3D12_LIVE_HEAPS read = {}, written = {};
+    HRESULT hr = S_OK;
+    UINT packs = 0;
+    reach->built = false;
+    reach->read_count = reach->write_count = reach->compressed_count = 0;
+    const UINT entries = static_cast<UINT>(DescriptorHeapBytes(heap) / kCbvSrvUavDescriptorBytes);
+    const UINT high = static_cast<UINT>(InterlockedCompareExchange(&reach->high, 0, 0));
+    const UINT count = high < entries ? high : entries;
+    for (UINT i = 0; SUCCEEDED(hr) && i < count; ++i) {
+        AgxD3d12Descriptor *view = HeapView(heap, i);
+        const bool uav = UavDescriptorKind(view->kind);
+        if ((view->kind != kDescriptorSrvTexture && view->kind != kDescriptorSrvBuffer && view->kind != kDescriptorCbv &&
+             !uav) || !view->heap)
+            continue;
+        AcquireSRWLockShared(&device->heap_lock);
+        const bool alive = ViewAlive(device, view);
+        ReleaseSRWLockShared(&device->heap_lock);
+        if (!alive) continue;
+        const AGX_D3D12_BUFFER texture = HeapBuffer(view->heap);
+        if (HeapFormOf(view)->key != AgxD3d12OwnerLayoutKey(owner, &texture)) {
+            PackHeapForm(owner, view);
+            MirrorHeapForms(heap, view, 1u);
+            ++packs;
+        }
+        UINT counter_offset = 0;
+        const AgxD3d12Heap *const counter = UavCounter(*view, &counter_offset);
+        bool ok = ReachAdd(&read, view->heap, i, &reach->reads, &reach->read_slots, &reach->read_capacity, &reach->read_count);
+        if (ok && uav)
+            ok = ReachAdd(&written, view->heap, i, &reach->writes, &reach->write_slots, &reach->write_capacity,
+                          &reach->write_count);
+        if (ok && counter)
+            ok = ReachAdd(&read, counter, i, &reach->reads, &reach->read_slots, &reach->read_capacity, &reach->read_count) &&
+                 ReachAdd(&written, counter, i, &reach->writes, &reach->write_slots, &reach->write_capacity,
+                          &reach->write_count);
+        if (ok && (HeapFormOf(view)->key >> 62) & 1u) {
+            ok = ReachReserve(&reach->compressed, &reach->compressed_capacity, reach->compressed_count);
+            if (ok) reach->compressed[reach->compressed_count++] = i;
+        }
+        if (!ok) hr = E_OUTOFMEMORY;
+    }
+    AgxD3d12LiveFree(&read);
+    AgxD3d12LiveFree(&written);
+    if (SUCCEEDED(hr)) {
+        reach->built = true;
+        reach->built_epoch = epoch;
+        reach->built_version = version;
+        reach->serial = InterlockedIncrement64(&g_heap_builds);
+    }
+    g_heap_walk.walked += count;
+    g_heap_walk.packs += packs;
+    static LONG receipts;
+    if (FAILED(hr) || InterlockedIncrement(&receipts) <= 16) {
+        const UINT receipt[] = {count, reach->read_count, reach->write_count, reach->compressed_count, packs};
+        AdmissionUmdDiagnostic("measure-d3d12-heap-reach", hr, receipt, 5);
+    }
+    return hr;
+}
 static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const AgxD3d12Dispatch *b, AgxD3d12HeapScratch **scratch,
                                 bool *minmax, JobRangeSink table) {
     if (!*scratch) *scratch = static_cast<AgxD3d12HeapScratch *>(HeapAlloc(GetProcessHeap(), 0, sizeof(AgxD3d12HeapScratch)));
@@ -6739,11 +7036,31 @@ static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const Ag
             if (((h.samplers[h.binding.SamplerCount].Valid >> 8) & 3u) >= 2u) *minmax = true;
             ++h.binding.SamplerCount;
         }
+        /* unwritten entries behind the last sampler need no map word */
+        while (DirectHeaps() && h.binding.SamplerCount > 1u && !h.samplers[h.binding.SamplerCount - 1u].Valid)
+            --h.binding.SamplerCount;
     }
     if (!b->descriptors) return AgxD3d12OwnerSetHeap(owner, stage, &h.binding);
     h.heap = HeapBuffer(b->descriptors);
     h.binding.Heap = &h.heap;
     h.binding.RefDescriptorData = b->descriptors->mirror ? b->descriptors->mirror : b->descriptors->cpu;
+    if (WideHeapTable(*b)) {
+        const HRESULT hr = UpdateReach(owner, b->descriptors);
+        if (FAILED(hr)) return hr;
+        const AgxD3d12HeapReach *const reach = b->descriptors->reach;
+        h.binding.Textures = reach->reads;
+        h.binding.ReadSlots = reach->read_slots;
+        h.binding.TextureCount = reach->read_count;
+        h.binding.WholeSerial = static_cast<unsigned long long>(reach->serial);
+        /* a kernel that stores through no heap view only reads the UAVs */
+        if (stage != AGX_D3D12_HEAP_CS || !b->pso || !(b->pso->compute.UavNoStore & DXBC_NIR_NO_TABLE_STORE)) {
+            h.binding.Writes = reach->writes;
+            h.binding.WriteSlots = reach->write_slots;
+            h.binding.WriteCount = reach->write_count;
+        }
+        return AgxD3d12OwnerSetHeap(owner, stage, &h.binding);
+    }
+    AgxD3d12Device *const live = b->descriptors->reach ? b->descriptors->reach->device : nullptr;
     const UINT count = static_cast<UINT>(DescriptorHeapBytes(b->descriptors) / kCbvSrvUavDescriptorBytes);
     /* N4c-v3: the job-range stage flag (as JobStageRanges: vertex-stage
      * accesses carry AGX_D3D12_JOB_VERTEX) */
@@ -6753,7 +7070,14 @@ static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const Ag
         auto *view = reinterpret_cast<AgxD3d12Descriptor *>(static_cast<BYTE *>(b->descriptors->cpu) +
                                                             static_cast<SIZE_T>(i) * kCbvSrvUavDescriptorBytes);
         const bool uav = UavDescriptorKind(view->kind);
-        if ((view->kind != kDescriptorSrvTexture && view->kind != kDescriptorSrvBuffer && !uav) || !view->heap) continue;
+        if ((view->kind != kDescriptorSrvTexture && view->kind != kDescriptorSrvBuffer && !uav &&
+             !(live && view->kind == kDescriptorCbv)) || !view->heap) continue;
+        if (live) {
+            AcquireSRWLockShared(&live->heap_lock);
+            const bool alive = ViewAlive(live, view);
+            ReleaseSRWLockShared(&live->heap_lock);
+            if (!alive) continue;
+        }
         const AGX_D3D12_BUFFER texture = HeapBuffer(view->heap);
         ++g_heap_walk.walked;
         /* Asahi re-laid the texture out since it was packed (agx_upload_textures re-packs bound views too) */
@@ -6929,6 +7253,7 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     const bool job = AgxD3d12OwnerJobBarriersEnabled() != FALSE;
     /* N4c-v3: the heap walk places the table accesses (cross-lead feature, or the observation-only TABLE-FEED) */
     const JobRangeSink table = job && AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDispatchTableRange : nullptr;
+    NextHeapUser();
     if (job) { /* OV5 receipt: the compute batch's accesses */
         const unsigned no_store = dispatch.pso ? dispatch.pso->compute.UavNoStore : 0u;
         JobStageRanges(AgxD3d12OwnerJobDispatchRange, dispatch, 0u, 2u, no_store);
@@ -6943,6 +7268,7 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     const HRESULT heap_hr = SetStageHeap(owner, AGX_D3D12_HEAP_CS, &dispatch, &heap, &minmax, table);
     /* a table the walk did not place (no sink, or it failed) stays unplaced */
     if (job && JobStageHeapTable(dispatch) && (!table || FAILED(heap_hr))) AgxD3d12OwnerJobUnplaced(1u);
+    if (job && WideHeapTable(dispatch)) AgxD3d12OwnerJobUnplaced(1u); /* DirectHeaps: UpdateReach places nothing */
     if (FAILED(heap_hr)) {
         if (heap) HeapFree(GetProcessHeap(), 0, heap);
         return heap_hr;
@@ -7238,6 +7564,7 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     /* N4c-v3: the heap walk places the table accesses (cross-lead feature);
      * a VS/PS table it did not place (no sink, or a failed walk) is unplaced */
     const JobRangeSink table = job && AgxD3d12OwnerJobTableSink() ? AgxD3d12OwnerJobDrawTableRange : nullptr;
+    NextHeapUser();
     const bool heap_tables = job && (JobStageHeapTable(d.vs_bind) || JobStageHeapTable(d.ps_bind));
     if (job) {
         bool uav = optional.gs || optional.hs || optional.ds;
@@ -7269,6 +7596,7 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
         }
     }
     if (heap_tables && !table) AgxD3d12OwnerJobUnplaced(0u);
+    if (heap_tables && (WideHeapTable(d.vs_bind) || WideHeapTable(d.ps_bind))) AgxD3d12OwnerJobUnplaced(0u); /* DirectHeaps */
     /* C65V/C65S: a MINIMUM/MAXIMUM heap or slot sampler draws with a min/max variant */
     AgxD3d12MinmaxKey key = {};
     key.heap = minmax;
@@ -8567,10 +8895,22 @@ static VOID APIENTRY BundledBlendFactor(D3D12DDI_HCOMMANDLIST handle, const FLOA
         },
         0u, factor ? 4u : 0u, factor);
 }
+/* DirectHeaps: SetDescriptorHeaps replaces both heaps */
+static void SetDirectHeaps(AgxD3d12CommandList *list, UINT count, const D3D12DDI_HDESCRIPTORHEAP *heaps) {
+    if (!list || !DirectHeaps()) return;
+    list->direct_heap = list->direct_sampler_heap = nullptr;
+    for (UINT i = 0; i < count; ++i) {
+        auto *heap = static_cast<AgxD3d12DescriptorHeap *>(heaps[i].pDrvPrivate);
+        if (!heap || !heap->memory.native) continue;
+        if (heap->type == static_cast<UINT>(D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)) list->direct_heap = &heap->memory;
+        if (heap->type == static_cast<UINT>(D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER)) list->direct_sampler_heap = &heap->memory;
+    }
+}
 static VOID APIENTRY BundledDescriptorHeaps(D3D12DDI_HCOMMANDLIST handle, UINT count, D3D12DDI_HDESCRIPTORHEAP *heaps) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!IsBundle(list)) {
         AGX_LIST_STATE(pfnSetDescriptorHeaps)(handle, count, heaps);
+        SetDirectHeaps(list, heaps ? count : 0u, heaps);
         return;
     }
     BundleAppendArray(
@@ -8579,6 +8919,7 @@ static VOID APIENTRY BundledDescriptorHeaps(D3D12DDI_HCOMMANDLIST handle, UINT c
             UINT n = 0;
             const auto *v = BundleArray<D3D12DDI_HDESCRIPTORHEAP>(p, &n);
             AGX_LIST_STATE(pfnSetDescriptorHeaps)(parent, n, const_cast<D3D12DDI_HDESCRIPTORHEAP *>(v));
+            SetDirectHeaps(static_cast<AgxD3d12CommandList *>(parent.pDrvPrivate), n, v);
         },
         0u, heaps ? count : 0u, heaps);
 }

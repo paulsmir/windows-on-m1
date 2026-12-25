@@ -93,6 +93,12 @@ class StaticRegisterSpaces(unittest.TestCase):
         # + k" would put views on the wrong slots.
         self.run_case('static-first')
 
+    def test_direct_heap_ranges_are_the_current_heap(self):
+        # WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? ResourceDescriptorHeap[i]
+        # must reach entry i of the heap SetDescriptorHeaps named, not an
+        # entry behind some table, and never a heap other than the tables'.
+        self.run_case('direct')
+
     def run_case(self, name):
         result = subprocess.run([str(self.binary), name], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -126,6 +126,9 @@ struct AGX_D3D12_OWNER {
   /* C47: the heap bindings the next draw or dispatch uses (AgxD3d12OwnerSetHeap)
    * and their constant buffer DXBC_HEAP_TABLE_CB (range table + sampler map) */
   AGX_D3D12_HEAP_BINDING PendingHeaps[AGX_D3D12_HEAP_STAGES];
+  /* the whole heap (AGX_D3D12_HEAP_BINDING::WholeSerial) the open render [0]
+   * and compute [1] batch hold, as reads or also as writes */
+  struct { unsigned long long Batch, Serial; bool Writes; } HeldHeap[2];
   /* C61C: + the TIR/CR viewport of a wrapped GS that reads heap ranges */
   uint32_t HeapTables[AGX_D3D12_HEAP_STAGES][4 * AGX_D3D12_HEAP_RANGES + DXBC_HEAP_SAMPLER_MAP_MAX + 4];
   float TirViewport[4];
@@ -2570,17 +2573,27 @@ static const uint32_t *dxbc_binding_limits() {
 /* T5b step B2: the DXIL frontend's limits; APPLE_AGX_D3D12_SRV_STATIC_FIRST
  * reaches it as the SRV limit flag DXBC_BINDING_SRV_STATIC_FIRST (the DXBC
  * frontend keeps shader_binding_limits()) */
+/* Binding tier 3 (AgxD3d12OwnerDirectHeaps): CBV ranges read the heap too */
+static bool g_direct_heaps;
 static const uint32_t *dxil_binding_limits() {
   const uint32_t *limits = shader_binding_limits();
-  if (!t5b_srv_static_first() && !srv1_ssbo()) return limits;
+  if (!t5b_srv_static_first() && !srv1_ssbo() && !g_direct_heaps) return limits;
   static thread_local uint32_t flagged[DXBC_BINDING_KIND_COUNT];
   memcpy(flagged, limits, sizeof(flagged));
   if (t5b_srv_static_first()) flagged[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_STATIC_FIRST;
   /* SRV-1: the DXIL frontend reads the same flag */
   if (srv1_ssbo()) flagged[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_SSBO;
+  if (g_direct_heaps) flagged[DXBC_BINDING_CBV] |= DXBC_BINDING_HEAP_RANGES;
   return flagged;
 }
 #endif
+extern "C" void AgxD3d12OwnerDirectHeaps(BOOL on) {
+#ifdef APPLE_AGX_D3D12_DXIL
+  g_direct_heaps = on != FALSE;
+#else
+  (void)on;
+#endif
+}
 /* C65S: the variant's slot-sampler min/max wrap of a translated stage */
 static void wrap_slot_minmax(struct nir_shader *nir, mesa_shader_stage stage) {
   if (!nir || !t_slot_minmax) return;
@@ -5921,6 +5934,13 @@ static HRESULT bind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
       pipe->set_constant_buffer(pipe, heap_stages[s], DXBC_HEAP_MIRROR_CB, &heap);
       if (AgxWin32AsahiContextFaulted(pipe)) return owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);
     }
+    auto &held = owner->HeldHeap[compute ? 1 : 0];
+    unsigned long long batch = 0;
+    if (h.WholeSerial) {
+      batch = AgxWin32AsahiBatchIdentity(pipe, compute ? 1 : 0);
+      if (batch && held.Batch == batch && held.Serial == h.WholeSerial && (held.Writes || !h.WriteCount)) continue;
+      held.Batch = 0;
+    }
     struct pipe_resource *resources[64];
     for (unsigned i = 0; i < h.TextureCount;) {
       unsigned n = 0;
@@ -5935,6 +5955,11 @@ static HRESULT bind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
         resources[n++] = static_cast<struct pipe_resource *>(h.Writes[i].Resource);
       AgxWin32AsahiBatchWriteResources(pipe, resources, n, compute ? 1 : 0);
       if (AgxWin32AsahiContextFaulted(pipe)) return owner_failure(owner, DXGI_ERROR_DEVICE_HUNG);
+    }
+    if (batch && batch == AgxWin32AsahiBatchIdentity(pipe, compute ? 1 : 0)) {
+      held.Batch = batch;
+      held.Serial = h.WholeSerial;
+      held.Writes = h.WriteCount != 0;
     }
   }
   return S_OK;

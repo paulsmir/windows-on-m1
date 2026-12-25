@@ -294,6 +294,10 @@ typedef struct {
 #define AGX_D3D12_HEAP_TEXTURE_BYTES 24u
 HRESULT AgxD3d12OwnerSrvDescriptor(AGX_D3D12_OWNER *Owner, const AGX_D3D12_SRV *Srv, uint8_t Dimension, void *Out,
                                    unsigned long long *Key);
+/* Process-wide, before the first shader: DXIL constant buffer ranges beyond
+ * the slots, unbounded or indexed in the heap itself (SM 6.6) read the
+ * descriptor heap, through the texture-buffer form the caller packs. */
+void AgxD3d12OwnerDirectHeaps(BOOL on);
 unsigned long long AgxD3d12OwnerLayoutKey(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer);
 /* Asahi's null texture descriptor (reads 0): unpopulated heap entries */
 void AgxD3d12NullTextureDescriptor(void *Out);
@@ -658,6 +662,10 @@ typedef struct {
   unsigned SamplerCount;
   const unsigned *ReadSlots, *WriteSlots; /* original descriptor indices */
   const void *RefDescriptorData; /* actual CPU-visible GPU heap mirror, diagnostic only */
+  /* Not 0: Textures and Writes are everything a whole heap reaches, and the
+   * same number always means the same lists: a batch they joined needs them
+   * once. */
+  unsigned long long WholeSerial;
 } AGX_D3D12_HEAP_BINDING;
 /* C47: a sampler-heap entry's heap form (AgxD3d12OwnerSamplerDescriptor) */
 typedef struct AGX_D3D12_HEAP_SAMPLER {

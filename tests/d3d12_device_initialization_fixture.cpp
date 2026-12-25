@@ -51,6 +51,9 @@ static volatile LONG queue_generation;
 static const D3D12DDI_CORELAYER_DEVICECALLBACKS_0003 *callbacks;
 static D3D12DDI_HRTDEVICE runtime_device;
 static void AdmissionUmdDiagnostic(const char *,HRESULT,const UINT *,UINT) {}
+#include "agx_d3d12_live_heaps.h"
+static bool DirectHeaps() { return false; }
+static void AgxD3d12OwnerDirectHeaps(BOOL) {}
 struct AGX_D3D12_OWNER { UINT serial; };
 struct AGX_D3D12_OWNER_ARGS {
  const void *AdapterCallbacks; void *RuntimeAdapter;

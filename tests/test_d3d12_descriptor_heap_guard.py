@@ -16,7 +16,7 @@ DDI = ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp'
 class DescriptorHeapGuard(unittest.TestCase):
     def test_actual_create_guard_on_off_and_failure(self):
         source = DDI.read_text()
-        actual = block(source, 'static UINT64 DescriptorHeapBytes(') + '\n' + block(source, 'static HRESULT APIENTRY CreateDescriptorHeap(') + '\n' + block(source, 'static VOID APIENTRY DestroyDescriptorHeap(') + '\n' + block(source, 'static void MirrorHeapForms(')
+        actual = block(source, 'static UINT64 DescriptorHeapBytes(') + '\n' + block(source, 'static void FreeReach(') + '\n' + block(source, 'static HRESULT APIENTRY CreateDescriptorHeap(') + '\n' + block(source, 'static VOID APIENTRY DestroyDescriptorHeap(') + '\n' + block(source, 'static void MirrorHeapForms(')
         fixture = (ROOT / 'tests/d3d12_descriptor_heap_guard_fixture.cpp').read_text()
         with tempfile.TemporaryDirectory() as tmp:
             cpp, exe = Path(tmp) / 'guard.cpp', Path(tmp) / 'guard'

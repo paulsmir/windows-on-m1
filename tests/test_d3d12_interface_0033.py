@@ -116,7 +116,7 @@ class D3d12Interface0033(unittest.TestCase):
         self.assertIn('if (!scanned && offered == 7u) versions[n++] = D3D12DDI_SUPPORTED_0094;', versions)
         self.assertIn('if (offered >= 5u) versions[n++] = D3D12DDI_SUPPORTED_0042;', versions)
         self.assertIn('if (offered >= 4u) versions[n++] = D3D12DDI_SUPPORTED_0033;', versions)
-        self.assertIn('const UINT offered = Negotiated0094() || Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;',
+        self.assertIn('const UINT offered = ShaderModel66() ? 8u : Negotiated0094() || Negotiated0076() ? 7u : Negotiated0042() ? 4u : Negotiated0033() ? 3u : 2u;',
                       self.source)
         # C55 (EXP1872): an SM6 process negotiates 0076 unless APPLE_AGX_D3D12_DDI
         # names 0012 (R1 build 2), 0033 or 0042; APPLE_AGX_D3D12_SM6=0 keeps 0003
