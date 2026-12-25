@@ -1014,7 +1014,8 @@ typedef struct _ADMISSION_CONTEXT {
    * presents as before the fix (one comparison only). */
   BOOLEAN PresentStagingOff;
   /* D1: segment-2-only presentation bytes per process, guarded by the lock
-   * (render_local_charge.h). */
+   * (render_local_charge.h). Wom1LocalChargeOff=1: recorded, never refused. */
+  BOOLEAN LocalChargeOff;
   KSPIN_LOCK LocalChargeLock;
   ADMISSION_LOCAL_CHARGE_TABLE LocalCharge;
   /* Sequence number of the last encoded paging record. */
@@ -1994,6 +1995,16 @@ void AdmissionRecordG3Reservation(_In_opt_ ADMISSION_CONTEXT *Context,
  * reason 0 GPU .. 9 GPU refused, last reason, last fence). */
 #define ADMISSION_G2_PRESENT_PATH_REASONS 10u
 #define ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS (3u + ADMISSION_G2_PRESENT_PATH_REASONS)
+/* Receipt Wom1LocalCharge (D1), ULONG words: 0 version 1, 1 Wom1LocalCharge-
+ * Off, 2-3 QPC, then ULONGLONG values: 4 refusal limit (segment 2), 6 highest
+ * segment-2-only presentation bytes of one process, 8 its id, 10 highest
+ * scan-out primary bytes of one process, 12 its id, 14 bytes of render targets
+ * placed in the pool, 16 of those that fell back to segment 2; then ULONG: 18
+ * refusals, 19 uncounted (table full), 20 pool count, 21 fallback count.
+ * Created since driver start, not live. At most every 2 s unless Now. */
+#define ADMISSION_LOCAL_CHARGE_RECEIPT_WORDS 22u
+void AdmissionRecordLocalCharge(_In_opt_ ADMISSION_CONTEXT *Context,
+                                _In_ BOOLEAN Now);
 void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
     _In_reads_(ADMISSION_G2_PRESENT_PATH_RECEIPT_WORDS) const ULONG *Values);
 /* Receipt Wom1PresentStaging: redirected (blt-model) presents, end to end.

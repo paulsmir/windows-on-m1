@@ -1,8 +1,10 @@
 """D1 (EXP3282): what one process may hold in the scan-out reserve.
 
 WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
-- the EXP3282 sequence: a surface that cannot be resident with the others is
-  created with success and the device is marked in error seconds later;
+- a creation refused that works today: a process (DWM, a browser) may create
+  more surfaces than segment 2 holds, because idle ones are trimmed;
+- scan-out primaries that can never be resident together created with success,
+  the device marked in error seconds later (EXP3282);
 - a charge that is not released, or released twice, so that a healthy process
   is refused after some create/destroy cycles;
 - one process refused for another one's memory;
@@ -17,6 +19,7 @@ import unittest
 from pathlib import Path
 
 from test_g4_segment_placement_replay import SHIM, allocation_body
+from test_present_staging_surface import check_start_switch
 
 ROOT = Path(__file__).resolve().parents[1]
 KMD = ROOT / 'drivers/apple-agx/render-admission'
@@ -82,13 +85,20 @@ class LocalSegmentCharge(unittest.TestCase):
     def test_creation_asks_only_for_segment_2_presentation_surfaces(self):
         run_c(self, SHIM + allocation_body() + MAIN)
 
+    def test_off_switch_is_exact_one_and_only_records(self):
+        check_start_switch(self, 'LocalChargeOff', 'Wom1LocalChargeOff')
+        source = (KMD / 'src/allocation_windows.c').read_text()
+        begin = re.search(r'^static BOOLEAN AdmissionLocalChargeBegin\(.*?^}', source, re.S | re.M).group()
+        self.assertIn('Context->LocalChargeOff ? 0ULL :', begin)
+        self.assertIn('Allocation->WrittenPrimary != 0u, limit);', begin)
+
     def test_every_counted_byte_is_released_with_the_allocation(self):
         source = (KMD / 'src/allocation_windows.c').read_text()
         destroy = re.search(r'^static NTSTATUS AdmissionDestroyAllocationImpl\(.*?^}', source, re.S | re.M).group()
         self.assertLess(destroy.index('AdmissionLocalChargeEnd(context, allocation);'),
                         destroy.index('ExFreePoolWithTag('))
         end = re.search(r'^static VOID AdmissionLocalChargeEnd\(.*?^}', source, re.S | re.M).group()
-        self.assertIn('Allocation->LocalChargeSlot, Allocation->LocalChargeBytes', end)
+        self.assertIn('Allocation->LocalChargeSlot, Allocation->LocalChargeBytes,\n      Allocation->WrittenPrimary != 0u);', end)
 
 
 if __name__ == '__main__':
