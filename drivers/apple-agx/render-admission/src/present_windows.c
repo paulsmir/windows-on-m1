@@ -546,6 +546,44 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   submit.DmaBufferSize = Args->DmaBufferSize;
   submit.DmaBufferSubmissionEndOffset = view.DmaBytes;
   submit.DmaBufferPrivateDataSubmissionEndOffset = shadow.BytesUsed;
-  return AdmissionPresentSubmit(Adapter, &submit);
+  gpu = AdmissionPresentSubmit(Adapter, &submit);
+  /* Equal pixels to another surface keep the CPU copy where the GPU has none
+   * (overlapping surfaces, no arena yet). It needs an idle context: with work
+   * in flight the queue answers STATUS_DEVICE_BUSY and has stored nothing.
+   * That is one picture, not the application's device. */
+  if (gpu == STATUS_DEVICE_BUSY && !Adapter->PresentSkipOff) {
+    gpu = AdmissionPresentSubmitEmpty(Adapter, Args);
+    AdmissionPresentStagingSurfaces(&command.SourceDescription,
+                                    &command.DestinationDescription, detail);
+    AdmissionNotePresentStaging(Adapter,
+        NT_SUCCESS(gpu) ? AdmissionPresentStagingSkipped
+                        : AdmissionPresentStagingCopyFailed,
+        path, gpu, detail, RTL_NUMBER_OF(detail));
+  }
+  return gpu;
+}
+
+/* The CPU copy proves every page of both surfaces before it writes one, so a
+ * refused copy left the destination as it was. An unmapped page or no memory
+ * for the snapshot is this picture's problem: the fence completes, as for a
+ * blt the GPU cannot reach. Reported as a DMA page fault it would put the
+ * device in error. Every other failure stays one. */
+_Use_decl_annotations_ NTSTATUS AdmissionPresentCopyOutcome(
+    ADMISSION_CONTEXT *Context, const VOID *Command, UINT Bytes,
+    ULONGLONG BytesCopied, NTSTATUS Status) {
+  ADMISSION_PRESENT_BLT_COMMAND command;
+  ULONG detail[8];
+  if (NT_SUCCESS(Status) || Context->PresentSkipOff || BytesCopied != 0ULL ||
+      (Context->PresentCopyFaultVa == 0ULL &&
+       Status != STATUS_INSUFFICIENT_RESOURCES) ||
+      !AdmissionPresentBltValidate(Command, Bytes, 1, &command) ||
+      command.Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION)
+    return Status;
+  AdmissionPresentStagingSurfaces(&command.SourceDescription,
+                                  &command.DestinationDescription, detail);
+  AdmissionNotePresentStaging(Context, AdmissionPresentStagingSkipped,
+      ADMISSION_PRESENT_STAGING_CPU_COPY, Status, detail,
+      RTL_NUMBER_OF(detail));
+  return STATUS_SUCCESS;
 }
 #endif

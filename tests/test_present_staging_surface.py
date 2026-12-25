@@ -320,8 +320,9 @@ class PresentStagingSurface(unittest.TestCase):
         run_c(self, BLT_CASES, 'render_present.c', 'render_allocation.c')
 
     def test_off_switch_is_exact_one(self):
-        """Only REG_DWORD 1 turns the fix off; an absent or damaged value keeps it."""
+        """Only REG_DWORD 1 turns a fix off; an absent or damaged value keeps it."""
         check_start_switch(self, 'PresentStagingOff', 'Wom1PresentStagingOff')
+        check_start_switch(self, 'PresentSkipOff', 'Wom1PresentSkipOff')
 
     def test_flip_presents_never_reach_the_blt_receipt(self):
         """A flip has Flags.Value != 1, so it takes neither the blt nor its receipt."""

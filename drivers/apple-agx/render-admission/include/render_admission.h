@@ -1013,6 +1013,9 @@ typedef struct _ADMISSION_CONTEXT {
   /* Wom1PresentStagingOff=1: refuse the staging surface of redirected
    * presents as before the fix (one comparison only). */
   BOOLEAN PresentStagingOff;
+  /* Wom1PresentSkipOff=1: a present that finds the CPU queue busy or a page
+   * unmapped fails its submission as before (one comparison only). */
+  BOOLEAN PresentSkipOff;
   /* D1: segment-2-only presentation bytes per process, guarded by the lock
    * (render_local_charge.h). Wom1LocalChargeOff=1: recorded, never refused. */
   BOOLEAN LocalChargeOff;
@@ -2011,7 +2014,8 @@ void AdmissionRecordG2PresentPath(_In_opt_ ADMISSION_CONTEXT *Context,
  * Words: 0 version 1, 1 Wom1PresentStagingOff, 2-3 QPC of the write, 4-15 a
  * count per event below, then the last refusal of each of three kinds
  * (16-31 surface description, 32-47 blt, 48-63 copy not made): reason, status,
- * detail. The reason of a copy is its Wom1G2PresentPath reason.
+ * detail. The reason of a copy is its Wom1G2PresentPath reason, or 10: a CPU
+ * copy found a page unmapped. Skipped counts blts to every destination.
  * Description detail: standard allocation type, width, height. Blt and copy
  * detail: source type, format, width, height, destination type, format,
  * width, height, and for a blt the right and bottom of the source and
@@ -2044,6 +2048,8 @@ typedef enum _ADMISSION_PRESENT_STAGING_EVENT {
 #define ADMISSION_PRESENT_STAGING_BLT_SEGMENT 18u
 #define ADMISSION_PRESENT_STAGING_BLT_BUFFER 19u
 #define ADMISSION_PRESENT_STAGING_BLT_LAYOUT 20u /* a native (not linear) one */
+/* Reason of a skipped copy beside the Wom1G2PresentPath reasons (0-9). */
+#define ADMISSION_PRESENT_STAGING_CPU_COPY 10u
 #define ADMISSION_PRESENT_STAGING_LAST_WORDS 16u
 #define ADMISSION_PRESENT_STAGING_RECEIPT_WORDS \
   (4u + 12u + 3u * ADMISSION_PRESENT_STAGING_LAST_WORDS)
@@ -2217,6 +2223,12 @@ NTSTATUS AdmissionPresentSubmitTraced(_In_ ADMISSION_CONTEXT *Context,
 NTSTATUS AdmissionPresentSubmitVirtual(_In_ ADMISSION_CONTEXT *Adapter,
     _In_ ADMISSION_RENDER_CONTEXT *Context,
     _In_ const DXGKARG_SUBMITCOMMANDVIRTUAL *Args);
+/* The status a finished CPU copy reports: STATUS_SUCCESS for one that found a
+ * page unmapped and wrote nothing (counted as a skipped picture). */
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS AdmissionPresentCopyOutcome(_In_ ADMISSION_CONTEXT *Context,
+    _In_reads_bytes_(Bytes) const VOID *Command, _In_ UINT Bytes,
+    _In_ ULONGLONG BytesCopied, _In_ NTSTATUS Status);
 #endif
 /* Failure evidence is required in normal builds as well as qualification. */
 _IRQL_requires_(PASSIVE_LEVEL)

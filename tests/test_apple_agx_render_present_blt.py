@@ -55,6 +55,7 @@ class PresentBltTests(unittest.TestCase):
 #define STATUS_NOT_SUPPORTED (-7)
 #define STATUS_GRAPHICS_CANNOTCOLORCONVERT (-8)
 #define STATUS_DEVICE_BUSY (-9)
+#define STATUS_INSUFFICIENT_RESOURCES (-10)
 #define APPLE_AGX_PRESENT_MAX_RECTS 64u
 #define D3DDDIFMT_A8R8G8B8 21
 #define APPLE_AGX_SCANOUT_J313_SURFACE_SIZE 0xfa0000ULL
@@ -83,7 +84,8 @@ typedef struct {ADMISSION_OBJECT_DEVICE Object;} ADMISSION_DEVICE;
 typedef struct {ADMISSION_OBJECT_CONTEXT Object;struct {int Active;} SchedulerContext;
  void *GpuvaG3Process;int GpuvaG3Poisoned;} ADMISSION_RENDER_CONTEXT;
 typedef struct {ADMISSION_OBJECT_ADAPTER ObjectAdapter;int Started;
- unsigned CommittedWidth,CommittedHeight,CommittedStride;} ADMISSION_CONTEXT;
+ unsigned CommittedWidth,CommittedHeight,CommittedStride;
+ int PresentSkipOff;ULONGLONG PresentCopyFaultVa;} ADMISSION_CONTEXT;
 typedef struct {ADMISSION_ALLOCATION_OBJECT Object;ULONG ScanoutCapable;} ADMISSION_ALLOCATION_HANDLE;
 typedef struct {unsigned Magic;ADMISSION_DEVICE *Device;unsigned RuntimeAllocation;
  ADMISSION_ALLOCATION_OBJECT *Allocation;int ReadOnly;unsigned NativeLayout;} ADMISSION_OPEN_ALLOCATION;
@@ -131,10 +133,11 @@ static NTSTATUS AdmissionGpuvaG3SubmitPresentCompute(ADMISSION_CONTEXT *a,
  rects!=NULL && n==command->RectCount);++gpu_present_calls;gpu_present_rects=n;
  return gpu_present_status;}
 static unsigned queue_calls,queued_fence,queued_bytes;
+static NTSTATUS queue_status=STATUS_SUCCESS;
 static unsigned char queued_copy[4096];
 static NTSTATUS AdmissionPagingSubmitPresent(ADMISSION_CONTEXT *c,const DXGKARG_SUBMITCOMMAND *a,
  const VOID *data,UINT bytes){assert(c->Started);assert(bytes<=4096);++queue_calls;
- queued_fence=a->SubmissionFenceId;queued_bytes=bytes;memcpy(queued_copy,data,bytes);return 0;}
+ queued_fence=a->SubmissionFenceId;queued_bytes=bytes;memcpy(queued_copy,data,bytes);return queue_status;}
 /* The empty packet: a fence completed in order, no data, nothing copied. */
 #define ADMISSION_CPU_PACKET_NOP 3u
 static unsigned empty_calls,empty_fence;
@@ -149,6 +152,7 @@ static NTSTATUS AdmissionCpuQueueSubmit(ADMISSION_CONTEXT *c,const DXGKARG_SUBMI
 #define ADMISSION_PRESENT_STAGING_BLT_SEGMENT 18u
 #define ADMISSION_PRESENT_STAGING_BLT_BUFFER 19u
 #define ADMISSION_PRESENT_STAGING_BLT_LAYOUT 20u
+#define ADMISSION_PRESENT_STAGING_CPU_COPY 10u
 #define ADMISSION_PRESENT_STAGING_LAST_WORDS 16u
 typedef enum {AdmissionPresentStagingBltBuilt,AdmissionPresentStagingBltRefused,
  AdmissionPresentStagingGpuQueued,AdmissionPresentStagingGpuConverted,
@@ -396,6 +400,50 @@ int main(void){
     assert(staging_events[AdmissionPresentStagingGpuConverted]==(i>=2));
    }
    assert(!staging_events[AdmissionPresentStagingCopyFailed]);
+  }
+  /* Equal pixels to a window surface keep the CPU copy, but its queue refuses
+   * a context with work in flight (EXP3276 follow-up): one picture is lost,
+   * not the device. The packet the queue refused is not stored. */
+  virtual_allocations[2].hDeviceSpecificAllocation=&od;
+  assert(AdmissionAllocationDescribe(2560,1600,4,1,21,0,&src.Description));
+  assert(BUILD()==STATUS_SUCCESS);
+  {
+   unsigned empty=empty_calls,skipped=staging_events[AdmissionPresentStagingSkipped];
+   gpu_present_status=STATUS_NOT_SUPPORTED;gpu_present_path=8u;queue_status=STATUS_DEVICE_BUSY;
+   virtual_submit.SubmissionFenceId=120;
+   assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_SUCCESS);
+   assert(empty_calls==empty+1 && empty_fence==120 && staging_reason==8);
+   assert(staging_events[AdmissionPresentStagingSkipped]==skipped+1);
+   /* a refusal that is not about time stays one; so does a stopped queue */
+   queue_status=STATUS_INVALID_PARAMETER;
+   assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_INVALID_PARAMETER);
+   queue_status=STATUS_DEVICE_BUSY;empty_status=STATUS_DEVICE_BUSY;
+   assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_DEVICE_BUSY);
+   assert(staging_events[AdmissionPresentStagingCopyFailed]==1);
+   empty_status=STATUS_SUCCESS;adapter.PresentSkipOff=1;empty=empty_calls;
+   assert(AdmissionPresentSubmitVirtual(&adapter,&context,&virtual_submit)==STATUS_DEVICE_BUSY);
+   assert(empty_calls==empty);adapter.PresentSkipOff=0;queue_status=STATUS_SUCCESS;
+   staging_events[AdmissionPresentStagingCopyFailed]=0;
+  }
+  /* The copy itself: a page unmapped and nothing written is a lost picture.
+   * A half-written one, a failure without a page, the switch: still errors. */
+  {
+   APPLE_AGX_DMA_SHADOW s;APPLE_AGX_DMA_SHADOW_VIEW v;
+   unsigned skipped=staging_events[AdmissionPresentStagingSkipped];
+   assert(AppleAgxDmaShadowOpen(&s,private_data,8192));
+   assert(AppleAgxDmaShadowFind(private_data,s.BytesUsed,0,200,&v));
+#define OUTCOME(copied,status) AdmissionPresentCopyOutcome(&adapter,v.Bytes,v.DmaBytes,copied,status)
+   assert(OUTCOME(64,STATUS_SUCCESS)==STATUS_SUCCESS);
+   assert(OUTCOME(0,STATUS_INVALID_ADDRESS)==STATUS_INVALID_ADDRESS);
+   assert(staging_events[AdmissionPresentStagingSkipped]==skipped);
+   assert(OUTCOME(0,STATUS_INSUFFICIENT_RESOURCES)==STATUS_SUCCESS);
+   adapter.PresentCopyFaultVa=0x201000ULL;
+   assert(OUTCOME(0,STATUS_INVALID_ADDRESS)==STATUS_SUCCESS);
+   assert(staging_reason==ADMISSION_PRESENT_STAGING_CPU_COPY && staging_status==STATUS_INVALID_ADDRESS);
+   assert(staging_events[AdmissionPresentStagingSkipped]==skipped+2);
+   assert(OUTCOME(64,STATUS_INVALID_ADDRESS)==STATUS_INVALID_ADDRESS);
+   adapter.PresentSkipOff=1;assert(OUTCOME(0,STATUS_INVALID_ADDRESS)==STATUS_INVALID_ADDRESS);
+   adapter.PresentSkipOff=0;adapter.PresentCopyFaultVa=0;
   }
   /* a stopped queue is a refusal, and is named */
   virtual_allocations[2].hDeviceSpecificAllocation=&ot;

@@ -1003,33 +1003,95 @@ static BOOLEAN AdmissionG3PrivateEvictCached(ADMISSION_G3_PROCESS *p,
   return TRUE;
 }
 
+/* A released scene of another process that is idle as a whole: its storage may
+ * be unmapped now. */
+static BOOLEAN AdmissionG3PrivateIdleScene(const ADMISSION_G3_PROCESS *p,
+    const ADMISSION_G3_PROCESS *owner, const ADMISSION_G3_PRIVATE_SCENE *s) {
+  return owner!=p && !owner->Poisoned && owner->Graph.Created &&
+      !owner->Graph.Uncertain && !owner->Graph.JobInFlight &&
+      s->Cached && s->Reported && s->ReleaseRequested && !s->Queued &&
+      !s->Submitting && !s->Quarantined;
+}
+
+/* A request above the base, refused by the pool reserve or for want of a free
+ * run: TRUE when the idle scenes of all other processes together would cure
+ * it and this second's allowance is not used up. Otherwise none is touched. */
+static BOOLEAN AdmissionG3PrivateGrownEvict(ADMISSION_G3_PROCESS *p,
+    UINT units, const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed) {
+  UCHAR idle[APPLE_AGX_G3_PRIVATE_UNITS/8u]={0};
+  LIST_ENTRY *link;
+  ULONGLONG now=KeQueryInterruptTime();
+  UINT i,j,run=0u,largest=0u,reclaim=0u;
+  for (link=p->State->Processes.Flink;link!=&p->State->Processes;link=link->Flink) {
+    ADMISSION_G3_PROCESS *owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
+    ADMISSION_G3_PRIVATE_SCENE *s;
+    for (s=owner->PrivateScenes;s;s=s->Next) {
+      if (!AdmissionG3PrivateIdleScene(p,owner,s)) continue;
+      for (i=0u;i<6u;++i) {
+        const APPLE_AGX_G3_PRIVATE_EXTENT *e=&s->Storage.Extents[i];
+        for (j=e->Offset/APPLE_AGX_G3_PRIVATE_UNIT;
+             j<(e->Offset+e->Bytes)/APPLE_AGX_G3_PRIVATE_UNIT &&
+             j<APPLE_AGX_G3_PRIVATE_UNITS;++j) {
+          idle[j/8u]|=(UCHAR)(1u<<(j%8u));
+          ++reclaim;
+        }
+      }
+    }
+  }
+  for (i=0u;i<APPLE_AGX_G3_PRIVATE_UNITS;++i) {
+    run=p->State->PrivatePool.Blocks[i].Owner && !(idle[i/8u]&(1u<<(i%8u))) ?
+        0u : run+1u;
+    if (run>largest) largest=run;
+  }
+  if (now-p->State->SceneFit.GrownWindow>=10000000ULL) {
+    p->State->SceneFit.GrownWindow=now;
+    p->State->SceneFit.GrownInWindow=0u;
+  }
+  if (!p->State->SceneFit.EvictGrown || largest<units ||
+      reclaim>failed->GlobalUnits ||
+      AppleAgxG3PrivateQuotaDecision(failed->OwnerUnits,
+          failed->GlobalUnits-reclaim,units,
+          AppleAgxG3PrivateOwnerLimit(&p->State->PrivatePool,
+              p->Graph.ProcessId))!=APPLE_AGX_G3_POOL_DECISION_GREW ||
+      p->State->SceneFit.GrownInWindow>=ADMISSION_G3_PRIVATE_GROWN_EVICTIONS) {
+    ++p->State->SceneFit.GrownRefused;
+    return FALSE;
+  }
+  ++p->State->SceneFit.GrownInWindow;
+  ++p->State->SceneFit.GrownEvicted;
+  return TRUE;
+}
+
 /* The physical pool is adapter-wide. A miss must not fail merely because
  * another idle process retains released cache entries. Keep requester LRU
  * first (it can also relieve its VA/quota); foreign eviction only addresses
- * physical pressure, never a requester quota refusal. `failed` is the exact
- * allocation-failure snapshot, before Prepare rolls back temporary extents. */
+ * physical pressure, never a requester quota refusal. The quota is the
+ * process's own limit (246 units, raised by its largest render); above 246 the
+ * pool reserve can refuse although a free run is long enough. `failed` is the
+ * exact allocation-failure snapshot, before Prepare rolls back temporary
+ * extents. */
 static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,
     ADMISSION_BACKEND_MEMORY_VIEW *view, UINT failedBytes,
     const APPLE_AGX_G3_PRIVATE_POOL_STATS *failed) {
   LIST_ENTRY *link;
-  UINT units;
+  UINT units, decision;
   if (!failedBytes || failedBytes>(8u<<20)) return FALSE; /* allocator hard limit */
   units=(failedBytes+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
   if (AdmissionG3PrivateEvictCached(p,view)) return TRUE;
-  if (p->Poisoned || p->Graph.Uncertain || !failed ||
-      failed->OwnerUnits>APPLE_AGX_G3_PROCESS_UNITS ||
-      units>APPLE_AGX_G3_PROCESS_UNITS-failed->OwnerUnits ||
-      failed->LargestFreeUnits>=units) return FALSE;
+  if (p->Poisoned || p->Graph.Uncertain || !failed) return FALSE;
+  decision=AppleAgxG3PrivateQuotaDecision(failed->OwnerUnits,failed->GlobalUnits,
+      units,AppleAgxG3PrivateOwnerLimit(&p->State->PrivatePool,p->Graph.ProcessId));
+  if (decision==APPLE_AGX_G3_POOL_DECISION_LIMIT ||
+      (decision!=APPLE_AGX_G3_POOL_DECISION_RESERVE &&
+       failed->LargestFreeUnits>=units) ||
+      (decision!=APPLE_AGX_G3_POOL_DECISION_BASE &&
+       !AdmissionG3PrivateGrownEvict(p,units,failed))) return FALSE;
   for (link=p->State->Processes.Flink;link!=&p->State->Processes;link=link->Flink) {
     ADMISSION_G3_PROCESS *owner=CONTAINING_RECORD(link,ADMISSION_G3_PROCESS,Link);
     ADMISSION_G3_PRIVATE_SCENE *s,*oldest=NULL;
     APPLE_AGX_G3_PRIVATE_POOL_STATS before,after;
-    if (owner==p || owner->Poisoned || !owner->Graph.Created ||
-        owner->Graph.Uncertain || owner->Graph.JobInFlight)
-      continue;
     for (s=owner->PrivateScenes;s;s=s->Next)
-      if (s->Cached && s->Reported && s->ReleaseRequested && !s->Queued &&
-          !s->Submitting && !s->Quarantined &&
+      if (AdmissionG3PrivateIdleScene(p,owner,s) &&
           (!oldest || s->CachedAt<oldest->CachedAt)) oldest=s;
     if (!oldest) continue;
     AppleAgxG3PrivatePoolStats(&p->State->PrivatePool,p->Graph.ProcessId,&before);
@@ -2681,6 +2743,14 @@ Free:
   if(isQuery && predicate && !captureAttempted)
     captured=AdmissionG3CaptureCopyQueryFailure(adapter,NULL,NULL,q,predicate,status,
         FALSE,0,0,NULL,NULL);
+  /* The receipts above keep the refusal; the caller learns it may ask again.
+   * q->Reserved still holds the input flags: only a success rewrites it. */
+  if(q && status==STATUS_DEVICE_BUSY && AppleAgxG3CopyAnswersBusy(predicate,q->Reserved)) {
+    const APPLE_AGX_U32 answer=APPLE_AGX_G3_COPY_RESULT_BUSY;
+    RtlCopyMemory((PUCHAR)args->pPrivateDriverData+
+        FIELD_OFFSET(APPLE_AGX_G3_COPY_REQUEST,Reserved),&answer,sizeof(answer));
+    status=STATUS_SUCCESS;
+  }
   if(q) ExFreePoolWithTag(q,ADMISSION_POOL_TAG);
   if(captured) AdmissionRecordG3CopyQueryFailure(adapter);
   if(leafHistoryCaptured) AdmissionRecordG3LeafHistory(adapter);
@@ -2931,7 +3001,7 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
     ADMISSION_BACKEND_MEMORY_VIEW *view, UINT size_blocks) {
   APPLE_AGX_G3_PRIVATE_MANAGER *m=&p->PrivateManager;
   ULONGLONG now=AdmissionG3TvbNowMs();
-  UINT target, step=0u, before, reason=APPLE_AGX_G3_TVB_FAIL_NONE, offset=0u;
+  UINT target, step=0u, before, counted, reason=APPLE_AGX_G3_TVB_FAIL_NONE, offset=0u;
   BOOLEAN stocked=FALSE;
   if (!m->Generation || p->Poisoned || p->Graph.Uncertain ||
       p->Graph.JobInFlight || !p->PrivateLeafIpa) return;
@@ -2943,6 +3013,7 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
       !NT_SUCCESS(AdmissionG3GrowPrivateHeap(p,view,
           AppleAgxG3TvbStep(m->Blocks,target),&offset)))
     reason=APPLE_AGX_G3_TVB_FAIL_FLOOR;
+  counted=m->Blocks; /* AdmissionG3GrowPrivateHeap counted its own growth */
   if (!reason && target>m->Blocks) {
     step=AppleAgxG3TvbStep(m->Blocks,target);
     if (!p->TvbVa) reason=APPLE_AGX_G3_TVB_FAIL_NO_WINDOW;
@@ -2964,12 +3035,12 @@ static VOID AdmissionG3TvbGrow(ADMISSION_G3_PROCESS *p,
     if (!reason && m->Blocks<target) {
       /* One window step per call; keep the target due for the next one. */
       AppleAgxG3TvbNoteResult(&p->Tvb,target,before,m->Blocks,reason,now);
-      if (m->Blocks>before) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
+      if (m->Blocks>counted) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
       return;
     }
   }
   AppleAgxG3TvbNoteResult(&p->Tvb,target,before,m->Blocks,reason,now);
-  if (m->Blocks>before) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
+  if (m->Blocks>counted) ++p->State->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HEAP_GROW];
 }
 
 /* Manager teardown (no job or lease of this process): unmap every window
@@ -3348,7 +3419,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
   ADMISSION_G3_PROCESS *process;
   ADMISSION_SCANOUT_MEMORY_VIEW local_view;
   NTSTATUS status;
-  BOOLEAN pagingIndexGrow, pagingLeafBuffer, sceneFit;
+  BOOLEAN pagingIndexGrow, pagingLeafBuffer, sceneFit, evictGrown;
   KIRQL irql = KeGetCurrentIrql();
   AdmissionRecordGpuvaG3CreateInput(
       adapter == NULL ? NULL : adapter->PhysicalDeviceObject, Args,
@@ -3442,10 +3513,12 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateProcess(
       ADMISSION_PAGING_LEAF_BUFFER_DEFAULT);
   sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit",
       ADMISSION_PRIVATE_SCENE_FIT_DEFAULT);
+  evictGrown = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateEvictGrown", 1u);
   ExAcquireFastMutex(&state->Lock);
   AdmissionG3PagingIndexApply(state, pagingIndexGrow);
   AdmissionG3LeafBufferApply(state, pagingLeafBuffer);
   state->SceneFit.On = sceneFit ? 1u : 0u;
+  state->SceneFit.EvictGrown = evictGrown ? 1u : 0u;
   if (state->NextProcessId == MAXULONGLONG) {
     ExReleaseFastMutex(&state->Lock);
     status = STATUS_INTEGER_OVERFLOW;
@@ -4916,14 +4989,18 @@ VOID AdmissionGpuvaG3BrokerRunExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
  * mapped nor unmapped for them; 6 acquires with the switch on that no cached
  * scene fitted. With and without the switch, acquires that waited: 7 for a
  * running job (no usable scene), 8 their us, 9 for an idle moment to grow the
- * tiler heap, 10 their us. 3 to 10 since the driver started. */
+ * tiler heap, 10 their us. 3 to 10 since the driver started.
+ * Wom1PrivateEvictGrown likewise (default on; 0: requests above 246 units take
+ * no scene from other processes, as before). Wom1PrivateEvictGrownReceipt,
+ * QWORDs: 0 version, 1 bytes, 2 switch as in use, 3 scenes such requests took,
+ * 4 times they got none (no cure, or over the allowance). */
 VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   ADMISSION_G3_STATE *state;
   APPLE_AGX_GPUVA_G3_REGISTRY *registry;
   UNICODE_STRING name;
   LARGE_INTEGER frequency;
-  ULONGLONG words[15], leaf[12], fit[11];
-  BOOLEAN grow, buffer, sceneFit;
+  ULONGLONG words[15], leaf[12], fit[11], evict[5];
+  BOOLEAN grow, buffer, sceneFit, evictGrown;
   UINT i;
   if (adapter == NULL || key == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL ||
       adapter->GpuvaG3State == NULL)
@@ -4933,6 +5010,7 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
       ADMISSION_PAGING_LEAF_BUFFER_DEFAULT);
   sceneFit = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateSceneFit",
       ADMISSION_PRIVATE_SCENE_FIT_DEFAULT);
+  evictGrown = AdmissionPagingSwitchOn(adapter, L"Wom1PrivateEvictGrown", 1u);
   (void)KeQueryPerformanceCounter(&frequency);
   state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;
   if (state == NULL || !ExTryToAcquireFastMutex(&state->Lock)) return;
@@ -4964,6 +5042,7 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
         (ULONGLONG)frequency.QuadPart;
   }
   state->SceneFit.On = sceneFit ? 1u : 0u;
+  state->SceneFit.EvictGrown = evictGrown ? 1u : 0u;
   fit[0] = 1u; fit[1] = sizeof(fit);
   fit[2] = state->SceneFit.On;
   fit[3] = state->SceneFit.Reused[0];
@@ -4974,6 +5053,10 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
     fit[7u + 2u * i] = state->SceneFit.Waits[i];
     fit[8u + 2u * i] = state->SceneFit.WaitTicks[i] / 10ULL;
   }
+  evict[0] = 1u; evict[1] = sizeof(evict);
+  evict[2] = state->SceneFit.EvictGrown;
+  evict[3] = state->SceneFit.GrownEvicted;
+  evict[4] = state->SceneFit.GrownRefused;
   ExReleaseFastMutex(&state->Lock);
   words[12] = (ULONGLONG)adapter->PagingProfile.Build[
       DXGK_OPERATION_UPDATE_PAGE_TABLE][0];
@@ -4987,6 +5070,8 @@ VOID AdmissionGpuvaG3PagingIndexExport(ADMISSION_CONTEXT *adapter, HANDLE key) {
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, leaf, sizeof(leaf));
   RtlInitUnicodeString(&name, L"Wom1PrivateSceneFitReceipt");
   (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, fit, sizeof(fit));
+  RtlInitUnicodeString(&name, L"Wom1PrivateEvictGrownReceipt");
+  (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, evict, sizeof(evict));
 }
 
 VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *adapter, HANDLE key,

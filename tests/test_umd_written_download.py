@@ -58,6 +58,9 @@ static unsigned downloads[16], uploads[16];
 static int touch_device(ADMISSION_UMD_DEVICE*, uint64_t){ ++touches; return 1; }
 static int transfer_slot(ADMISSION_UMD_DEVICE *d, SLOT *s, bool download, UINT *, ULONGLONG *) {
   unsigned i=(unsigned)(s-d->ScreenBuffers); if(download) ++downloads[i]; else ++uploads[i]; return 1; }
+/* The busy answer has its own replay (test_umd_copy_busy.py). */
+static int download_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,true,a,b); }
+static int upload_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,false,a,b); }
 static void AdmissionUmdDiagnostic(const char *, HRESULT, const UINT *, UINT) {}
 @@FUNCS@@
 int main(){

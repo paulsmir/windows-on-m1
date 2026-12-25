@@ -480,6 +480,11 @@ static VOID AdmissionPagingWorker(_In_ PDEVICE_OBJECT DeviceObject,
   if (context->PresentCopyBytes != 0u)
     AdmissionRecordPresentTransfer(context, context->PagingFence,
         context->PresentCopyCommand, context->PresentCopyBytes, copiedBytes, status);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  if (context->PresentCopyBytes != 0u && !NT_SUCCESS(status))
+    status = AdmissionPresentCopyOutcome(context, context->PresentCopyCommand,
+        context->PresentCopyBytes, copiedBytes, status);
+#endif
   if (!AdmissionPagingRecordTerminal(context, context->PagingFence, status)) {
     /* A mismatch proves neither ownership nor retirement. Keep the pending
      * packet for recovery; do not notify a fence belonging to other work. */

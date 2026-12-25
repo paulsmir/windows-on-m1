@@ -13,7 +13,7 @@ PROGRAM = r'''
 #include <stddef.h>
 #include <stdio.h>
 #include "apple_agx_g3_private_pool.h"
-typedef unsigned UINT, ULONG; typedef unsigned long long ULONGLONG;
+typedef unsigned char UCHAR; typedef unsigned UINT, ULONG; typedef unsigned long long ULONGLONG;
 typedef int BOOLEAN;
 #define TRUE 1
 #define FALSE 0
@@ -23,29 +23,91 @@ enum {ADMISSION_G3_PRIVATE_STAT_PRESSURE=3};
 typedef struct { int GpuvaG3Closing; } CONTEXT;
 typedef struct SCENE {struct SCENE *Next; CONTEXT *Context;
  unsigned Cached,Queued,Submitting,Quarantined,Reported,ReleaseRequested;
- ULONGLONG CachedAt; APPLE_AGX_G3_PRIVATE_EXTENT Extent; int Released;
+ ULONGLONG CachedAt; struct {APPLE_AGX_G3_PRIVATE_EXTENT Extents[6];} Storage; int Released;
 } ADMISSION_G3_PRIVATE_SCENE;
 typedef struct STATE {LIST_ENTRY Processes; ULONGLONG PrivateStats[16];
+ struct {ULONG EvictGrown,GrownInWindow;ULONGLONG GrownWindow,GrownEvicted,GrownRefused;} SceneFit;
  ULONG PrivatePressure[12]; APPLE_AGX_G3_PRIVATE_POOL PrivatePool;} ADMISSION_G3_STATE;
 typedef struct PROC {LIST_ENTRY Link; ADMISSION_G3_STATE *State;
  ADMISSION_G3_PRIVATE_SCENE *PrivateScenes; int Poisoned; ULONG OsProcessId;
  struct {int Uncertain,JobInFlight,LeaseToken,Created; ULONGLONG ProcessId,RootIpa;} Graph;
 } ADMISSION_G3_PROCESS;
 typedef struct {int unused;} ADMISSION_BACKEND_MEMORY_VIEW;
-static int refuse_release;
+static int refuse_release; static ULONGLONG clock_100ns=1;
+static ULONGLONG KeQueryInterruptTime(void){return clock_100ns;}
 static BOOLEAN AdmissionG3PrivateReleaseScene(ADMISSION_G3_PROCESS *p,
  ADMISSION_G3_PRIVATE_SCENE *s,ADMISSION_BACKEND_MEMORY_VIEW *v) {
  (void)v; if(refuse_release) return FALSE;
  assert(!p->Poisoned && !p->Graph.Uncertain && !p->Graph.JobInFlight && !p->Graph.LeaseToken);
  assert(s->Cached && s->Reported && s->ReleaseRequested && !s->Queued && !s->Submitting && !s->Quarantined);
- assert(AppleAgxG3PrivateFree(&p->State->PrivatePool,p->Graph.ProcessId,&s->Extent));
+ assert(AppleAgxG3PrivateFree(&p->State->PrivatePool,p->Graph.ProcessId,&s->Storage.Extents[0]));
  ADMISSION_G3_PRIVATE_SCENE **link=&p->PrivateScenes;
  while(*link!=s) link=&(*link)->Next;
  *link=s->Next;s->Released=1;return TRUE;
 }
 @@FUNCTIONS@@
 static ADMISSION_G3_STATE st;
+/* Requests above the 246-unit base (a game's limit is raised to its largest
+ * render x 16, e.g. 322): idle scenes of others are taken only when that cures
+ * the refusal, and only a few a second, so the compositor does not map its
+ * scenes anew frame after frame. */
+static void grown(void) {
+ enum {U=0x10000u,DWM=40};
+ static ADMISSION_G3_STATE t; static ADMISSION_G3_PRIVATE_SCENE s[DWM];
+ ADMISSION_G3_PROCESS game={0},dwm={0}; CONTEXT ctx={0}; ADMISSION_BACKEND_MEMORY_VIEW view={0};
+ APPLE_AGX_G3_PRIVATE_EXTENT e,held[4],mine; APPLE_AGX_G3_PRIVATE_POOL_STATS f;
+ unsigned i,taken=0,frame;
+ t.Processes.Flink=&game.Link;game.Link.Flink=&dwm.Link;dwm.Link.Flink=&t.Processes;
+ game.State=dwm.State=&t;game.Graph.Created=dwm.Graph.Created=1;
+ game.Graph.ProcessId=1;dwm.Graph.ProcessId=2;t.SceneFit.EvictGrown=1;
+ for(i=0;i<4;++i) assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,1,60*U,&held[i])); /* 240 */
+ assert(AppleAgxG3PrivateRaiseOwnerLimit(&t.PrivatePool,1,322)==322);
+#define REFUSED() (assert(!AppleAgxG3PrivateAllocate(&t.PrivatePool,1,10*U,&mine)),\
+  AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f),AdmissionG3PrivateEvictPressure(&game,&view,10*U,&f))
+ /* The compositor: 40 idle scenes of 10; others hold 300. 84 units stay free
+  * in one run, yet the reserve (10 + 82) refuses: one scene cures it. */
+ for(i=0;i<DWM;++i) {
+  assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,2+(i>=20)*7,10*U,&s[i].Storage.Extents[0]));
+  s[i].Context=&ctx;s[i].Cached=s[i].Reported=s[i].ReleaseRequested=1;s[i].CachedAt=i+1;
+  if(i<20) {s[i].Next=dwm.PrivateScenes;dwm.PrivateScenes=&s[i];}
+ }
+ assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,7,120*U,&e));
+ assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,8,120*U,&e));
+ assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,8,60*U,&e));
+ AppleAgxG3PrivatePoolStats(&t.PrivatePool,1,&f);
+ assert(1024-f.GlobalUnits==84 && f.LargestFreeUnits==84);
+ t.SceneFit.EvictGrown=0;assert(!REFUSED() && !s[0].Released);t.SceneFit.EvictGrown=1;
+ assert(REFUSED() && s[0].Released && !s[1].Released);
+ assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,1,10*U,&mine));
+ assert(AppleAgxG3PrivateFree(&t.PrivatePool,1,&mine));
+ /* 60 frames in a second: the game frees and asks again, the compositor takes
+  * its place back each time. It loses 8 scenes, not 60. */
+ t.SceneFit=(typeof(t.SceneFit)){1,0,0,0,0};clock_100ns=20000000;
+ s[0].Released=0;s[0].Next=dwm.PrivateScenes;dwm.PrivateScenes=&s[0];
+ assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,2,10*U,&s[0].Storage.Extents[0]));
+ for(frame=0;frame<60;++frame) {
+  clock_100ns+=160000;
+  if(!REFUSED()) continue;
+  ++taken;
+  for(i=0;i<20;++i) if(s[i].Released) {
+   assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,2,10*U,&s[i].Storage.Extents[0]));
+   s[i].Released=0;s[i].CachedAt=100+frame;s[i].Next=dwm.PrivateScenes;dwm.PrivateScenes=&s[i];
+  }
+ }
+ assert(taken==8 && t.SceneFit.GrownEvicted==8 && t.SceneFit.GrownRefused==52);
+ clock_100ns+=10000000; /* the next second */
+ /* No cure: all idle scenes together are too few. None is touched. */
+ dwm.PrivateScenes=NULL;
+ assert(AppleAgxG3PrivateAllocate(&t.PrivatePool,9,10*U,&e));
+ dwm.PrivateScenes=&s[5];s[5].Next=NULL;assert(!s[5].Released);
+ assert(!REFUSED() && !s[5].Released);
+ /* The process's own limit is no pressure. */
+ dwm.PrivateScenes=&s[5];s[5].Next=&s[6];s[6].Next=NULL;
+ f.OwnerUnits=320;f.LargestFreeUnits=0;
+ assert(!AdmissionG3PrivateEvictPressure(&game,&view,10*U,&f) && !s[5].Released && !s[6].Released);
+}
 int main(void) {
+ grown();
  ADMISSION_G3_PROCESS p[6]={0}; ADMISSION_G3_PRIVATE_SCENE s[6]={0};
  CONTEXT ctx={0}; ADMISSION_BACKEND_MEMORY_VIEW view={0};
  APPLE_AGX_G3_PRIVATE_EXTENT fill[6]={0},wanted={0}; APPLE_AGX_G3_PRIVATE_POOL_STATS failure;
@@ -57,7 +119,7 @@ int main(void) {
   p[i].Link.Blink=i?&p[i-1].Link:&st.Processes;
   if(i) {
    assert(AppleAgxG3PrivateAllocate(&st.PrivatePool,i+1,128*0x10000u,&fill[i]));
-   assert(AppleAgxG3PrivateAllocate(&st.PrivatePool,i+1,(i==5?20:85)*0x10000u,&s[i].Extent));
+   assert(AppleAgxG3PrivateAllocate(&st.PrivatePool,i+1,(i==5?20:85)*0x10000u,&s[i].Storage.Extents[0]));
    s[i].Context=&ctx;s[i].Cached=s[i].Reported=s[i].ReleaseRequested=1;s[i].CachedAt=i;
    p[i].PrivateScenes=&s[i];
   }
@@ -103,7 +165,11 @@ int main(void) {
 class GlobalPrivatePressure(unittest.TestCase):
     def test_full_pool_reclaims_foreign_cache_without_violating_owner_holds(self):
         text = SRC.read_text()
-        funcs = function(text, 'AdmissionG3PrivateEvictCached')
+        funcs = '\n'.join([
+            '#define ADMISSION_G3_PRIVATE_GROWN_EVICTIONS 8u',
+            function(text, 'AdmissionG3PrivateEvictCached'),
+            function(text, 'AdmissionG3PrivateIdleScene'),
+            function(text, 'AdmissionG3PrivateGrownEvict')])
         pressure = function(text, 'AdmissionG3PrivateEvictPressure')
         if not pressure:
             pressure = '''static BOOLEAN AdmissionG3PrivateEvictPressure(ADMISSION_G3_PROCESS *p,
@@ -112,7 +178,7 @@ class GlobalPrivatePressure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)/'pressure.c'; exe = Path(tmp)/'pressure'
             source.write_text(PROGRAM.replace('@@FUNCTIONS@@', funcs+'\n'+pressure))
-            build = subprocess.run([os.environ.get('CC','clang'),'-std=c11','-Wall','-Wextra','-Werror',
+            build = subprocess.run([os.environ.get('CC','clang'),'-std=gnu11','-Wall','-Wextra','-Werror',
                 '-fsanitize=address,undefined','-I',str(ROOT/'drivers/apple-agx/shared/include'),
                 str(source),'-o',str(exe)],capture_output=True,text=True)
             self.assertEqual(build.returncode,0,build.stderr)

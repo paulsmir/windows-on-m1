@@ -2820,6 +2820,8 @@ static BOOLEAN AdmissionSysmemShadowRequested(ADMISSION_CONTEXT *Context) {
  * comparison:
  *  - Wom1PresentStagingOff: redirected (blt-model) presents get their staging
  *    surface; 1 restores the refusal.
+ *  - Wom1PresentSkipOff: a present that cannot be copied completes without a
+ *    copy; 1 restores the error.
  *  - Wom1LocalChargeOff: a scan-out primary beyond segment 2 is refused at
  *    creation; 1 only records. */
 static BOOLEAN AdmissionStartSwitch(ADMISSION_CONTEXT *Context, PCWSTR Name) {
@@ -3154,6 +3156,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolStart(ADMISSION_CONTEXT *Context)
   Context->SysmemShadow = AdmissionSysmemShadowRequested(Context);
   Context->PresentStagingOff = AdmissionStartSwitch(Context, L"Wom1PresentStagingOff");
   Context->LocalChargeOff = AdmissionStartSwitch(Context, L"Wom1LocalChargeOff");
+  Context->PresentSkipOff = AdmissionStartSwitch(Context, L"Wom1PresentSkipOff");
   AdmissionNotePresentStaging(Context, AdmissionPresentStagingStart, 0u,
                               STATUS_SUCCESS, NULL, 0u);
   RtlZeroMemory(&receipt, sizeof(receipt));
