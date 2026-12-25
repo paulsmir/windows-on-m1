@@ -690,7 +690,7 @@ Decoder: `AA_SENSE_STEP=1s`, `AA_SENSE_LEVEL_DB=-80`. Each line counts for **bot
 
 **The current is only reported beside the voltage.** Both sides must show the tone in V. A low current, down to none, fails nothing: write
 it down. The real impedance at 1 kHz is not known; 2.45 to 7.35 ohm would give 3.18 to 1.06 LSB. The stop value of 2.25 is
-therefore the strict one. The noise of the I channels has no limit of its own (EXP3308: 8.8 to 26.4, checkpoint 3: 106): record it.
+therefore the strict one. The loudest I chunk has its own stop, see the current row below.
 
 The rest of the table below counts too. **Then the muted control:** restart, endpoint muted, `SpkVolRcpt` with `muted=1` and
 `appliedCdB=-10000`, the same 60 s tone, `AA_SENSE_LEVEL_DB=-100`. During the tone PLAY_CFG2 must be 0xc8. Pass: the coherent V
@@ -728,6 +728,7 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 | Baseline before ACTIVE, both amplifiers | **0x00/0x00** | anything else |
 | Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
 | Guard line of m1n1, each tone step | attached, mute low after the stop; `gap_max_clr` <= 40000us; `long` and `covered_long` unchanged since the report before the step | pin high after the stop; a gap above 40 ms in the step, **covered or uncovered** |
+| Loudest current chunk (steps 1 and 1s and the control), L I and R I: second number of "noise a..b", ACTIVE chunks | L about 10 to 16, R about 26, once 106 | above **125 LSB rms** on either side, in the first seconds and at the end |
 | V floor (steps 1 and 1s), L V and R V: "noise a..b" of the ACTIVE chunks, and `acRms` of "last chunk" | a and last chunk about 7 to 9.5 LSB rms | quietest chunk a or last chunk above **10 LSB rms**. The loudest chunk b is **recorded and stops nothing**; above **20** in step 1s: no next step until the architect has looked |
 | V fundamental (step 2), "fundamental avg" of the L V and R V lines | about 15 LSB rms (6.3 mV) | above **29 LSB rms** (12.6 mV, +6 dB) on either side. **Read it yourself: the decoder does not judge it** |
 | Voltage (steps 3, 4) | within +-3 dB | outside **+-6 dB**; 3 to 6 dB off: no next step |
@@ -737,6 +738,12 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 | Temperature (`S-SHADOW`, calculated) | coil and magnet end below their start; coil max 120 C | coil max above **121 C**, or any model fault |
 | Sense | no rail hit, ADMAC errors 0 | rail hit in an ACTIVE chunk, any ADMAC error |
 | Pavel | what the step says | "Стоп", louder than announced, harsh, rattling, a smell |
+
+**Why 125 LSB rms for the current:** this stop must work even if the V sense shows nothing. Step 1s was allowed on the condition that it stays
+below 1 mW. The heat in the coil is I x I x 4.9 ohm, and 1 mW is 14.3 mA, which is 125 LSB rms. The loudest chunk ever seen while muted was
+106 (12.1 mA, 0.72 mW, right, checkpoint 3) and 108 outside the ACTIVE chunks, so a lower number would stop falsely on the switch-on
+transient. The margin is small: a false stop is possible and safe. At full output it would be about 11,250. A small error of the volume
+does **not** reach 125 (with only 59.5 dB at -95.5 dB, step 1s would give about 71); that is what the current fundamental above 2.25 is for.
 
 **"Last chunk"** means the last ACTIVE one: read it during the tone too, because after the stop the last chunk may not be ACTIVE.
 
