@@ -3,8 +3,9 @@
 A D3D10/11 blt-model swap chain with 4x samples was refused with E_INVALIDARG:
 the frontend answered no 2x/4x quality levels, and a multisampled back buffer
 had no storage. Invariants, on the shipped winsys functions: 2x/4x are reported
-unless APPLE_AGX_D3D_MSAA_CAPS=0; only an unshared, non-primary BIND_PRESENT
-render target takes the multisampled path; BltDXGI reads the multisampled
+unless APPLE_AGX_D3D_MSAA_CAPS=0; only an unshared BIND_PRESENT render
+target takes the multisampled path, also as the primary of exclusive full screen
+(refused before, which lost the device); BltDXGI reads the multisampled
 texture (the resolve, conversion and stretch are one blit, straight into the
 destination); a single-sampled back buffer is blitted exactly as before.
 
@@ -93,7 +94,9 @@ int main(){
  r=back;r.Format=DXGI_FORMAT_R10G10B10A2_UNORM;assert(!admitted(r));
  r=back;r.SampleDesc.Quality=1;assert(!admitted(r));
  r=back;r.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED;assert(!admitted(r));
- r=back;r.pPrimaryDesc=&r;assert(!admitted(r));
+ /* exclusive full screen: the back buffer is a primary, its storage resolved */
+ r=back;r.pPrimaryDesc=&r;assert(admitted(r,PIPE_FORMAT_R8G8B8A8_UNORM));
+ r.MiscFlags=D3D10_DDI_RESOURCE_MISC_SHARED;assert(!admitted(r));
  r=back;r.BindFlags=D3D10_DDI_BIND_RENDER_TARGET;assert(!admitted(r));
  /* RGBA8 sRGB: UNORM storage, and only for a back buffer */
  r=back;r.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;assert(admitted(r,PIPE_FORMAT_R8G8B8A8_UNORM));

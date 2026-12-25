@@ -429,9 +429,11 @@ static DXGI_FORMAT presentation_storage_format(
 }
 
 /* A back buffer the 8-bit single-sampled presentation storage cannot be:
- * - 2x/4x, blt model only: DXGI passes it to BltDXGI with Flags.Resolve ("the
- *   source is a multi-sampled resource ... in which D3D10_DDI_BIND_PRESENT was
- *   set"). Neither a shared surface nor a primary;
+ * - 2x/4x, blt model only: in a window DXGI passes it to BltDXGI with
+ *   Flags.Resolve ("the source is a multi-sampled resource ... in which
+ *   D3D10_DDI_BIND_PRESENT was set"); in exclusive full screen it is a primary
+ *   (pPrimaryDesc), and what is scanned out is its resolved presentation
+ *   allocation. Never a shared surface;
  * - R10G10B10A2 and R16G16B16A16_FLOAT, blt or flip model (D3D12's C40). DWM
  *   opens the storage and views it in the swap chain's format, which
  *   CreateShaderResourceView translates. */
@@ -444,7 +446,7 @@ static BOOL presentation_private_format(
      !(r->BindFlags & D3D10_DDI_BIND_RENDER_TARGET))
     return FALSE;
   if(r->SampleDesc.Count!=1u &&
-     (r->pPrimaryDesc || (r->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
+     ((r->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
       !(AgxD3d10WindowsMsaaProbe() & 0x20u)))
     return FALSE;
   switch(r->Format) {
@@ -1214,8 +1216,9 @@ HRESULT AgxD3d10WindowsPresentationCreate(
     if(width && height && width<=ADMISSION_PRESENTATION_MAX_EXTENT &&
        height<=ADMISSION_PRESENTATION_MAX_EXTENT)
       record->Private=Device->Screen->resource_create(Device->Screen,&templ);
-    UINT values[6]={(UINT)CreateResource->Format,CreateResource->SampleDesc.Count,
-        width,height,CreateResource->BindFlags,CreateResource->MiscFlags};
+    UINT values[7]={(UINT)CreateResource->Format,CreateResource->SampleDesc.Count,
+        width,height,CreateResource->BindFlags,CreateResource->MiscFlags,
+        CreateResource->pPrimaryDesc?1u:0u};
     const HRESULT made=record->Private?S_OK:E_OUTOFMEMORY;
     AdmissionUmdDiagnostic(CreateResource->SampleDesc.Count>1u?
         "measure-msaa-presentation":"measure-wide-presentation",made,values,ARRAYSIZE(values));
