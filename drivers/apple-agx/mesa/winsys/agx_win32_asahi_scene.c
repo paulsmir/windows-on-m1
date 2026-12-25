@@ -419,6 +419,10 @@ APPLE_AGX_U32 AgxWin32AsahiResourceLayoutFacts(struct pipe_resource *resource) {
          (ail_is_drm_modifier_compressed(native->modifier) ? 0x20u : 0u) |
          (APPLE_AGX_U32)((kib>0xffffffull ? 0xffffffull : kib)<<8);
 }
+struct pipe_resource *AgxWin32AsahiStencilPlane(struct pipe_resource *resource) {
+  struct agx_resource *stencil=resource && resource->target!=PIPE_BUFFER ? agx_resource(resource)->separate_stencil : NULL;
+  return stencil ? &stencil->base : NULL;
+}
 int AgxWin32AsahiResourceBusy(struct pipe_context *ctx,struct pipe_resource *resource) {
   if(!ctx || !resource || resource->screen!=ctx->screen) return 1;
   struct agx_context *native=agx_context(ctx);
@@ -442,14 +446,21 @@ int AgxWin32AsahiResourceBusy(struct pipe_context *ctx,struct pipe_resource *res
  * texture descriptor (AGX_TEXTURE_LENGTH bytes, agx_win32_pack_sampler_view
  * in the native state) and the resource's layout key, which changes when
  * Asahi replaces the BO or changes its tiling/compression (a heap
- * descriptor is re-packed then). */
+ * descriptor is re-packed then). The stencil plane of a combined
+ * depth/stencil texture counts too: a descriptor may name that plane. */
 void agx_win32_pack_sampler_view(void *out, struct pipe_sampler_view *view);
-APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *resource) {
-  if(!resource) return 0u;
-  struct agx_resource *rsrc=agx_resource(resource);
+static APPLE_AGX_U64 layout_key(const struct agx_resource *rsrc) {
   if(!rsrc->bo || !rsrc->bo->va) return 0u;
   return rsrc->bo->va->addr ^ ((APPLE_AGX_U64)rsrc->layout.tiling<<56) ^
          ((APPLE_AGX_U64)rsrc->layout.compressed<<62);
+}
+APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *resource) {
+  if(!resource) return 0u;
+  const struct agx_resource *rsrc=agx_resource(resource);
+  const APPLE_AGX_U64 key=layout_key(rsrc);
+  if(!key || !rsrc->separate_stencil) return key;
+  const APPLE_AGX_U64 stencil=layout_key(rsrc->separate_stencil);
+  return key ^ (stencil<<1 | stencil>>63);
 }
 int AgxWin32AsahiTextureDescriptor(struct pipe_context *ctx, struct pipe_resource *resource,
     const struct pipe_sampler_view *templ, void *out, APPLE_AGX_U64 *key) {
@@ -686,7 +697,13 @@ void AgxWin32AsahiBatchReadResources(struct pipe_context *pctx, struct pipe_reso
    * draw/launch paths call agx_batch_init_state first). It is idempotent. */
   agx_batch_init_state(batch);
   for(unsigned i=0;i<count && !ctx->any_faults;++i)
-    if(resources[i] && resources[i]->screen==pctx->screen) agx_batch_reads(batch,agx_resource(resources[i]));
+    if(resources[i] && resources[i]->screen==pctx->screen) {
+      struct agx_resource *rsrc=agx_resource(resources[i]);
+      agx_batch_reads(batch,rsrc);
+      /* agx_batch_reads flushes the writer of the depth part only; a copy
+       * into the stencil plane is a writer of its own */
+      if(rsrc->separate_stencil && !ctx->any_faults) agx_batch_reads(batch,rsrc->separate_stencil);
+    }
 }
 /* D3D12 C47: resources a descriptor heap lets the draw (dispatch) write --
  * invisible to Asahi's binding-based writer tracking -- are written by its

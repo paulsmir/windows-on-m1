@@ -2032,6 +2032,20 @@ struct AgxD3d12Resource {
      * placed resource without one */
     AgxD3d12Heap own_heap;
 };
+/* Combined depth/stencil textures are planar in D3D12: subresource =
+ * mip + slice * mips + plane * mips * slices, plane 0 depth, 1 stencil. */
+static UINT TexturePlanes(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R24G8_TYPELESS || format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+           format == DXGI_FORMAT_R32G8X24_TYPELESS || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? 2u : 1u;
+}
+static bool TextureSubresource(const AgxD3d12Resource *resource, UINT64 index, UINT *level, UINT *layer, UINT *plane) {
+    const UINT64 slices = static_cast<UINT64>(resource->levels) * resource->layers;
+    if (index >= slices * TexturePlanes(resource->format)) return false;
+    *level = static_cast<UINT>(index % resource->levels);
+    *layer = static_cast<UINT>(index % slices) / resource->levels;
+    *plane = static_cast<UINT>(index / slices);
+    return true;
+}
 #ifndef APPLE_AGX_D3D12_NATIVE_OWNER
 static UINT AgxD3d12FormatBlockBytes(DXGI_FORMAT) { return 0; } /* textures need the native owner */
 static UINT AgxD3d12FormatBlock(DXGI_FORMAT, unsigned *, unsigned *) { return 0; }
@@ -3560,7 +3574,11 @@ static VOID APIENTRY CreateShaderResourceView(D3D12DDI_HDEVICE, const D3D12DDIAR
     /* C6e: 2D (array) texture SRVs of committed textures */
     if (arg && resource && resource->heap && resource->type == D3D12DDI_RT_TEXTURE2D) {
         const D3D12DDIARG_TEX2D_SHADER_RESOURCE_VIEW_0002 &v = arg->Tex2D;
-        UINT reason = arg->ResourceDimension != D3D12DDI_RD_TEXTURE2D || v.PlaneSlice ? 4u
+        /* the view format names the plane (X24_TYPELESS_G8, X32_TYPELESS_G8X24:
+         * stencil), PlaneSlice repeats it */
+        UINT reason = arg->ResourceDimension != D3D12DDI_RD_TEXTURE2D || v.PlaneSlice >= TexturePlanes(resource->format) ||
+                              (v.PlaneSlice && arg->Format != DXGI_FORMAT_X24_TYPELESS_G8_UINT &&
+                               arg->Format != DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) ? 4u
                     : v.MostDetailedMip >= resource->levels || v.FirstArraySlice >= resource->layers ? 6u : 0u;
         if (!reason) {
             out->kind = kDescriptorSrvTexture;
@@ -4402,6 +4420,7 @@ struct AgxD3d12TextureCopy {
     UINT64 offset;
     UINT pitch, slice_pitch;
     BOOL to_buffer;
+    UINT plane; /* 1: the stencil of a combined depth/stencil texture */
 };
 /* C6b: a recorded draw: the pipeline and a snapshot of the list's output
  * merger, rasterizer and input-assembler state */
@@ -4497,6 +4516,8 @@ struct AgxD3d12TextureRegionCopy {
     UINT width, height, layers;
     UINT whole_levels; /* > 0: ResourceCopy of this many levels */
     UINT volume; /* C21: minify depth per whole-resource mip */
+    BOOL planar; /* one plane of a combined depth/stencil texture on either side */
+    UINT dst_plane, src_plane;
 };
 enum : UINT { kCommandCopy = 1, kCommandDispatch = 2, kCommandClear = 3, kCommandTextureCopy = 4, kCommandDraw = 5,
               kCommandClearDepth = 6, kCommandTextureRegionCopy = 7, kCommandClearUav = 8,
@@ -4893,14 +4914,16 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     if (!list) return;
     auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
     auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+    UINT dst_level = 0, dst_layer = 0, dst_plane = 0, src_level = 0, src_layer = 0, src_plane = 0;
     UINT refusal = !d || !s || !d->heap || !s->heap || !d->heap->native || !s->heap->native ? 1u
                  : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
-                 : dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers ? 5u
+                 : !TextureSubresource(d, dst_sub, &dst_level, &dst_layer, &dst_plane) ||
+                   !TextureSubresource(s, src_sub, &src_level, &src_layer, &src_plane) ||
+                   ((dst_plane || src_plane) && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS) ? 5u
                  : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS ? 6u
                  : list->commands >= kListCommands ? 3u : 0u;
     UINT x = 0, y = 0, width = 0, height = 0;
     if (!refusal) {
-        const UINT src_level = src_sub % s->levels, dst_level = dst_sub % d->levels;
         const UINT sw = s->width >> src_level ? s->width >> src_level : 1u, sh = s->height >> src_level ? s->height >> src_level : 1u;
         const UINT dw = d->width >> dst_level ? d->width >> dst_level : 1u, dh = d->height >> dst_level ? d->height >> dst_level : 1u;
         width = sw;
@@ -4934,10 +4957,13 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
         AgxD3d12TextureRegionCopy &rc = slot->region_copy;
         rc.dst = d->heap;
         rc.src = s->heap;
-        rc.dst_level = dst_sub % d->levels;
-        rc.dst_layer = dst_sub / d->levels;
-        rc.src_level = src_sub % s->levels;
-        rc.src_layer = src_sub / s->levels;
+        rc.dst_level = dst_level;
+        rc.dst_layer = dst_layer;
+        rc.src_level = src_level;
+        rc.src_layer = src_layer;
+        rc.planar = TexturePlanes(d->format) > 1u || TexturePlanes(s->format) > 1u;
+        rc.dst_plane = dst_plane;
+        rc.src_plane = src_plane;
         rc.dst_x = dst_x;
         rc.dst_y = dst_y;
         rc.src_x = x;
@@ -5403,15 +5429,21 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
     if (!refusal && !dst.footprint && !src.footprint) {
         /* C8b: texture subresource to texture subresource */
         AgxD3d12TextureRegionCopy rc = {};
-        const UINT dsub = static_cast<UINT>(dst.offset), ssub = static_cast<UINT>(src.offset);
+        rc.planar = TexturePlanes(dst.resource->format) > 1u || TexturePlanes(src.resource->format) > 1u;
+        const bool found = TextureSubresource(dst.resource, dst.offset, &rc.dst_level, &rc.dst_layer, &rc.dst_plane) &&
+                           TextureSubresource(src.resource, src.offset, &rc.src_level, &rc.src_layer, &rc.src_plane);
+        if (!found || (rc.planar && (dst_z || (box && (box->Front || box->Back != 1))))) {
+            const UINT refused[] = {5u, 2u, static_cast<UINT>(dst.offset), static_cast<UINT>(src.offset), dst_z};
+            AdmissionUmdDiagnostic("measure-d3d12-copy-texture", E_INVALIDARG, refused, 5);
+            ListError(list, E_INVALIDARG);
+            return;
+        }
         rc.dst = dst.resource->heap;
         rc.src = src.resource->heap;
-        rc.dst_level = dsub % dst.resource->levels;
-        rc.dst_layer = dsub / dst.resource->levels + dst_z;
+        rc.dst_layer += dst_z;
         rc.dst_x = dst_x;
         rc.dst_y = dst_y;
-        rc.src_level = ssub % src.resource->levels;
-        rc.src_layer = ssub / src.resource->levels + (box ? static_cast<UINT>(box->Front) : 0u);
+        rc.src_layer += box ? static_cast<UINT>(box->Front) : 0u;
         rc.src_x = box ? static_cast<UINT>(box->Left) : 0u;
         rc.src_y = box ? static_cast<UINT>(box->Top) : 0u;
         const UINT sw = src.resource->width >> rc.src_level ? src.resource->width >> rc.src_level : 1u;
@@ -5433,12 +5465,13 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
         const AgxD3d12CopySide &texture = to_buffer ? src : dst, &buffer = to_buffer ? dst : src;
         /* C29: buffer offsets count block rows and blocks (BC1-BC7) */
         unsigned bw = 0, bh = 0;
-        const UINT block = AgxD3d12FormatBlock(texture.resource->format, &bw, &bh);
+        UINT block = AgxD3d12FormatBlock(texture.resource->format, &bw, &bh);
         if (!bw) bw = bh = 1;
-        const UINT sub = static_cast<UINT>(texture.offset);
+        const bool found = TextureSubresource(texture.resource, texture.offset, &copy.level, &copy.layer, &copy.plane);
+        /* the planes' own elements: R32_TYPELESS depth, R8_TYPELESS stencil */
+        const bool planar = TexturePlanes(texture.resource->format) > 1u;
+        if (planar) block = copy.plane ? 1u : 4u;
         copy.texture = texture.resource->heap;
-        copy.level = sub % texture.resource->levels;
-        copy.layer = sub / texture.resource->levels;
         copy.buffer = buffer.resource->heap;
         copy.pitch = buffer.footprint->Pitch;
         copy.slice_pitch = buffer.footprint->SlicePitch;
@@ -5478,8 +5511,9 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
                           static_cast<UINT64>(bz) * copy.slice_pitch + static_cast<UINT64>(by / bh) * copy.pitch +
                           static_cast<UINT64>(bx / bw) * block;
         }
-        if (!block || (buffer.footprint->Format != texture.resource->format &&
-                       (bw > 1 || AgxD3d12FormatBlockBytes(buffer.footprint->Format) != block)) ||
+        if (!found || !block ||
+            ((planar || buffer.footprint->Format != texture.resource->format) &&
+             (bw > 1 || AgxD3d12FormatBlockBytes(buffer.footprint->Format) != block)) ||
             dst_x % bw || dst_y % bh || bx % bw || by % bh ||
             copy.layer >= texture.resource->layers || !w || !h || !d)
             refusal = 5u;
@@ -8352,7 +8386,11 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             } else if (command.kind == kCommandTextureRegionCopy) {
                 const AgxD3d12TextureRegionCopy &rc = command.region_copy;
                 AGX_D3D12_BUFFER dst = HeapBuffer(rc.dst), src = HeapBuffer(rc.src);
-                if (rc.whole_levels) {
+                if (rc.planar) {
+                    const AGX_D3D12_PLANE_POINT to = {&dst, rc.dst_level, rc.dst_layer, rc.dst_x, rc.dst_y, rc.dst_plane};
+                    const AGX_D3D12_PLANE_POINT from = {&src, rc.src_level, rc.src_layer, rc.src_x, rc.src_y, rc.src_plane};
+                    hr = AgxD3d12OwnerCopyPlane(owner, &to, &from, rc.width, rc.height);
+                } else if (rc.whole_levels) {
                     for (UINT level = 0; SUCCEEDED(hr) && level < rc.whole_levels; ++level) {
                         const UINT w = rc.width >> level ? rc.width >> level : 1u, h = rc.height >> level ? rc.height >> level : 1u;
                         hr = AgxD3d12OwnerCopyTextureRegion(owner, &dst, level, 0, 0, 0, &src, level, 0, 0, 0, w, h, rc.volume ? (rc.layers>>level ? rc.layers>>level:1u):rc.layers);
@@ -8434,6 +8472,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 copy.Pitch = tc.pitch;
                 copy.SlicePitch = tc.slice_pitch;
                 copy.ToBuffer = tc.to_buffer;
+                copy.Plane = tc.plane;
                 hr = AgxD3d12OwnerCopyTexture(owner, &copy);
             } else {
                 hr = ReplayDispatch(owner, command.dispatch);

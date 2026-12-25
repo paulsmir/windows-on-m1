@@ -4554,6 +4554,97 @@ extern "C" HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *owner, const 
   return S_OK;
 }
 
+/* D3D12 addresses depth and stencil as planes 0 and 1. Asahi keeps them as
+ * two resources: Z32_FLOAT (D24 too) and S8_UINT. A copy takes one of them
+ * through its colour interchange format, as Asahi's own staging blits do
+ * (agx_staging_format). */
+static bool combined_depth_stencil(enum pipe_format format) {
+  return format == PIPE_FORMAT_Z24_UNORM_S8_UINT || format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+}
+struct COPY_PLANE {
+  struct pipe_resource *Resource;
+  enum pipe_format Format;
+  bool Unorm24; /* D24: 24 bits in a buffer, a float in the texture */
+};
+static bool copy_plane(struct pipe_resource *resource, unsigned plane, COPY_PLANE *out) {
+  *out = {resource, PIPE_FORMAT_NONE, false};
+  if (combined_depth_stencil(resource->format)) {
+    if (plane > 1u) return false;
+    out->Resource = plane ? AgxWin32AsahiStencilPlane(resource) : resource;
+    out->Format = plane ? PIPE_FORMAT_R8_UINT : PIPE_FORMAT_R32_FLOAT;
+    out->Unorm24 = !plane && resource->format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+    return out->Resource != NULL;
+  }
+  const unsigned bytes = resource->target == PIPE_BUFFER ? 0u : block_bytes(resource->format);
+  out->Format = bytes == 4u ? PIPE_FORMAT_R32_FLOAT : bytes == 1u ? PIPE_FORMAT_R8_UINT : PIPE_FORMAT_NONE;
+  return !plane && out->Format != PIPE_FORMAT_NONE;
+}
+static void gpu_copy_plane(struct pipe_context *pipe, struct pipe_resource *d, unsigned dl, const struct pipe_box &db,
+                           struct pipe_resource *s, unsigned sl, const struct pipe_box &sb, enum pipe_format format,
+                           unsigned mask) {
+  struct pipe_blit_info blit = {};
+  blit.dst.resource = d; blit.dst.level = dl; blit.dst.box = db;
+  blit.src.resource = s; blit.src.level = sl; blit.src.box = sb;
+  blit.dst.format = blit.src.format = format;
+  blit.mask = mask;
+  blit.filter = PIPE_TEX_FILTER_NEAREST;
+  pipe->blit(pipe, &blit);
+}
+/* The depth plane of D24 in a buffer: the value in bits 0..23, zeros above
+ * (DirectX-Specs, PlanarDepthStencilDDISpec). */
+static void depth24_to_buffer(void *to, const void *from, unsigned count) {
+  for (unsigned i = 0; i < count; ++i) {
+    const float f = static_cast<const float *>(from)[i];
+    static_cast<uint32_t *>(to)[i] = !(f > 0.0f) ? 0u : f >= 1.0f ? 0xffffffu
+                                                      : static_cast<uint32_t>(static_cast<double>(f) * 16777215.0 + 0.5);
+  }
+}
+static void depth24_from_buffer(void *to, const void *from, unsigned count) {
+  for (unsigned i = 0; i < count; ++i)
+    static_cast<float *>(to)[i] = static_cast<float>((static_cast<const uint32_t *>(from)[i] & 0xffffffu) / 16777215.0);
+}
+extern "C" HRESULT AgxD3d12OwnerCopyPlane(AGX_D3D12_OWNER *owner, const AGX_D3D12_PLANE_POINT *dst,
+                                          const AGX_D3D12_PLANE_POINT *src, unsigned width, unsigned height) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context || !dst || !dst->Texture || !dst->Texture->Resource || !src || !src->Texture ||
+      !src->Texture->Resource || !width || !height)
+    return E_INVALIDARG;
+  struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Texture->Resource);
+  struct pipe_resource *s = static_cast<struct pipe_resource *>(src->Texture->Resource);
+  COPY_PLANE to = {}, from = {};
+  const unsigned samples = d->nr_samples > 1 ? d->nr_samples : 1u;
+  /* D24 values are floats in the texture: only another D24 plane takes them
+   * as they are. Samples are copied by drawing: equal textures only. */
+  bool valid = copy_plane(d, dst->Plane, &to) && copy_plane(s, src->Plane, &from) && to.Format == from.Format &&
+               to.Unorm24 == from.Unorm24 && samples == (s->nr_samples > 1 ? s->nr_samples : 1u) &&
+               (samples == 1u || (combined_depth_stencil(d->format) && d->format == s->format)) &&
+               d->target != PIPE_TEXTURE_3D && s->target != PIPE_TEXTURE_3D && dst->Level <= d->last_level &&
+               src->Level <= s->last_level && dst->Layer < d->array_size && src->Layer < s->array_size;
+  if (valid) {
+    const unsigned dw = level_extent(d->width0, dst->Level), dh = level_extent(d->height0, dst->Level);
+    const unsigned sw = level_extent(s->width0, src->Level), sh = level_extent(s->height0, src->Level);
+    valid = dst->X <= dw && width <= dw - dst->X && dst->Y <= dh && height <= dh - dst->Y && src->X <= sw &&
+            width <= sw - src->X && src->Y <= sh && height <= sh - src->Y;
+  }
+  if (valid) {
+    struct pipe_box db = {}, sb = {};
+    db.x = static_cast<int>(dst->X); db.y = static_cast<int>(dst->Y); db.z = static_cast<int16_t>(dst->Layer);
+    sb.x = static_cast<int>(src->X); sb.y = static_cast<int>(src->Y); sb.z = static_cast<int16_t>(src->Layer);
+    db.width = sb.width = static_cast<int>(width);
+    db.height = sb.height = static_cast<int>(height);
+    db.depth = sb.depth = 1;
+    if (samples > 1u)
+      gpu_copy_plane(owner->Context, d, dst->Level, db, s, src->Level, sb, d->format, dst->Plane ? PIPE_MASK_S : PIPE_MASK_Z);
+    else
+      gpu_copy_plane(owner->Context, to.Resource, dst->Level, db, from.Resource, src->Level, sb, to.Format, PIPE_MASK_RGBA);
+    ++owner->PendingCopies;
+  }
+  receipt("measure-d3d12-plane-copy", valid ? S_OK : E_INVALIDARG,
+          static_cast<UINT>(d->format) | (static_cast<UINT>(s->format) << 16),
+          dst->Plane | (src->Plane << 4) | (dst->Level << 8) | (src->Level << 16), width | (height << 16));
+  return valid ? S_OK : E_INVALIDARG;
+}
+
 /* C32: the region of a resolve: a whole level needs equal extents, a
  * rectangle must lie inside both levels */
 static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsigned src_width, unsigned src_height,
@@ -5050,13 +5141,13 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
  * copy is recorded in replay order. */
 static HRESULT staged_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
                              struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox,
-                             unsigned rows, unsigned long long row) {
+                             unsigned rows, unsigned long long row, const COPY_PLANE *plane = NULL) {
   /* rc103: a whole GPU-only level takes one compute copy instead */
-  const HRESULT level = level_upload(owner, copy, texture, buffer, tbox, bbox);
+  const HRESULT level = plane ? S_FALSE : level_upload(owner, copy, texture, buffer, tbox, bbox);
   if (level != S_FALSE) return level;
   struct pipe_context *pipe = owner->Context;
-  const enum pipe_format raw = bc_staging_format(texture->format);
-  const enum pipe_format stage_format = raw == PIPE_FORMAT_NONE ? texture->format : raw;
+  const enum pipe_format raw = plane ? PIPE_FORMAT_NONE : bc_staging_format(texture->format);
+  const enum pipe_format stage_format = plane ? plane->Format : raw == PIPE_FORMAT_NONE ? texture->format : raw;
   struct pipe_box sbox = tbox;
   sbox.x = sbox.y = sbox.z = 0;
   if (raw != PIPE_FORMAT_NONE) {
@@ -5095,13 +5186,17 @@ static HRESULT staged_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COP
                                  &sbox, &stransfer);
   void *bmap = smap ? pipe->buffer_map(pipe, buffer, 0, PIPE_MAP_READ, &bbox, &btransfer) : NULL;
   HRESULT hr = smap && stransfer && bmap && btransfer ? S_OK : DXGI_ERROR_DEVICE_HUNG;
-  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y)
-    memcpy(static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride,
-           static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch, static_cast<size_t>(row));
+  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y) {
+    unsigned char *to = static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride;
+    const unsigned char *from = static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch;
+    if (plane && plane->Unorm24) depth24_from_buffer(to, from, static_cast<unsigned>(row / 4u));
+    else memcpy(to, from, static_cast<size_t>(row));
+  }
   if (btransfer) pipe->buffer_unmap(pipe, btransfer);
   if (stransfer) pipe->texture_unmap(pipe, stransfer);
   if (SUCCEEDED(hr)) {
-    if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, texture, copy->Level, tbox, staging, 0, sbox);
+    if (plane) gpu_copy_plane(pipe, texture, copy->Level, tbox, staging, 0, sbox, stage_format, PIPE_MASK_RGBA);
+    else if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, texture, copy->Level, tbox, staging, 0, sbox);
     else pipe->resource_copy_region(pipe, texture, copy->Level, tbox.x, tbox.y, tbox.z, staging, 0, &sbox);
     ++owner->PendingCopies;
   }
@@ -5121,10 +5216,10 @@ static HRESULT staged_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COP
  * the GPU writes directly); its map waits for that copy. */
 static HRESULT staged_download(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
                                struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox,
-                               unsigned rows, unsigned long long row) {
+                               unsigned rows, unsigned long long row, const COPY_PLANE *plane = NULL) {
   struct pipe_context *pipe = owner->Context;
-  const enum pipe_format raw = bc_staging_format(texture->format);
-  const enum pipe_format stage_format = raw == PIPE_FORMAT_NONE ? texture->format : raw;
+  const enum pipe_format raw = plane ? PIPE_FORMAT_NONE : bc_staging_format(texture->format);
+  const enum pipe_format stage_format = plane ? plane->Format : raw == PIPE_FORMAT_NONE ? texture->format : raw;
   struct pipe_box sbox = tbox;
   sbox.x = sbox.y = sbox.z = 0;
   if (raw != PIPE_FORMAT_NONE) {
@@ -5150,16 +5245,20 @@ static HRESULT staged_download(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_C
     if (!owner->DownloadStaging) return E_OUTOFMEMORY;
   }
   staging = owner->DownloadStaging;
-  if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, staging, 0, sbox, texture, copy->Level, tbox);
+  if (plane) gpu_copy_plane(pipe, staging, 0, sbox, texture, copy->Level, tbox, stage_format, PIPE_MASK_RGBA);
+  else if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, staging, 0, sbox, texture, copy->Level, tbox);
   else pipe->resource_copy_region(pipe, staging, 0, 0, 0, 0, texture, copy->Level, &tbox);
 
   struct pipe_transfer *stransfer = NULL, *btransfer = NULL;
   void *smap = pipe->texture_map(pipe, staging, 0, PIPE_MAP_READ, &sbox, &stransfer);
   void *bmap = smap ? pipe->buffer_map(pipe, buffer, 0, PIPE_MAP_WRITE, &bbox, &btransfer) : NULL;
   HRESULT hr = smap && stransfer && bmap && btransfer ? S_OK : DXGI_ERROR_DEVICE_HUNG;
-  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y)
-    memcpy(static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch,
-           static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride, static_cast<size_t>(row));
+  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y) {
+    unsigned char *to = static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch;
+    const unsigned char *from = static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride;
+    if (plane && plane->Unorm24) depth24_to_buffer(to, from, static_cast<unsigned>(row / 4u));
+    else memcpy(to, from, static_cast<size_t>(row));
+  }
   if (btransfer) pipe->buffer_unmap(pipe, btransfer);
   if (stransfer) pipe->texture_unmap(pipe, stransfer);
   AgxD3d12OwnerRecordError(owner, hr);
@@ -5177,8 +5276,14 @@ extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3
   struct pipe_resource *texture = static_cast<struct pipe_resource *>(copy->Texture->Resource);
   if (reserved_texture(texture)) return copy_reserved_texture(owner, copy);
   struct pipe_resource *buffer = static_cast<struct pipe_resource *>(copy->Buffer->Resource);
+  /* a combined depth/stencil texture is copied plane by plane: mapped whole,
+   * its texels hold both */
+  const bool planar = combined_depth_stencil(texture->format);
+  COPY_PLANE plane = {};
+  if (planar ? !copy_plane(texture, copy->Plane, &plane) || copy->Depth != 1 : copy->Plane != 0u) return E_INVALIDARG;
+  if (planar) texture = plane.Resource;
   unsigned bw = 0, bh = 0;
-  const unsigned block = texture_block(texture->format, &bw, &bh);
+  const unsigned block = texture_block(planar ? plane.Format : texture->format, &bw, &bh);
   if (!block || texture->nr_samples > 1) return E_INVALIDARG; /* C32: samples are not CPU-addressable */
   /* buffer rows are block rows; a box may cover a level's partial edge
    * block (block-aligned footprints of small mips) */
@@ -5213,6 +5318,9 @@ extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3
   bbox.width = static_cast<int>(span);
   bbox.height = 1;
   bbox.depth = 1;
+  if (planar)
+    return copy->ToBuffer ? staged_download(owner, copy, texture, buffer, tbox, bbox, rows, row, &plane)
+                          : staged_upload(owner, copy, texture, buffer, tbox, bbox, rows, row, &plane);
   /* C77: a linear shared allocation's native BO map is a cached Direct
    * shadow. Gallium texture_unmap does not release that BO map, so an
    * otherwise CPU-only Execute can signal completion before publishing it.
@@ -5842,6 +5950,29 @@ static bool srv_component_mapping(unsigned mapping, struct pipe_sampler_view *vi
   return true;
 }
 
+/* The view format of a texture SRV. X24_TYPELESS_G8 and X32_TYPELESS_G8X24
+ * name the stencil plane, which D3D reads in green; Asahi repeats a depth or
+ * stencil value in every channel, so the constant ones are selected here. */
+static enum pipe_format srv_plane_format(DXGI_FORMAT format, struct pipe_sampler_view *view) {
+  unsigned channel = 0u;
+  enum pipe_format out = FormatTranslate(format, FALSE);
+  switch (format) {
+  case DXGI_FORMAT_X24_TYPELESS_G8_UINT: out = PIPE_FORMAT_X24S8_UINT; channel = 1u; break;
+  case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: out = PIPE_FORMAT_X32_S8X24_UINT; channel = 1u; break;
+  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: break;
+  default: return out;
+  }
+  auto select = [channel](unsigned swizzle) -> unsigned {
+    if (swizzle > PIPE_SWIZZLE_W) return swizzle; /* 0 or 1 of the component mapping */
+    return swizzle == channel ? PIPE_SWIZZLE_X : swizzle == PIPE_SWIZZLE_W ? PIPE_SWIZZLE_1 : PIPE_SWIZZLE_0;
+  };
+  view->swizzle_r = select(view->swizzle_r);
+  view->swizzle_g = select(view->swizzle_g);
+  view->swizzle_b = select(view->swizzle_b);
+  view->swizzle_a = select(view->swizzle_a);
+  return out;
+}
+
 /* One stage's constant buffers, SRVs and (C13) UAVs: raw/structured UAVs
  * as shader buffers u#, typed UAVs as images u# (the dxbc_to_nir slots in
  * every stage); views are released and UAVs unbound by unbind_stage. */
@@ -5853,7 +5984,7 @@ static bool srv_component_mapping(unsigned mapping, struct pipe_sampler_view *vi
 static int srv_texture_template(const AGX_D3D12_SRV &srv, uint8_t dimension, struct pipe_resource **out,
                                     struct pipe_sampler_view *templ) {
   struct pipe_resource *texture = static_cast<struct pipe_resource *>(srv.Buffer->Resource);
-  const enum pipe_format format = FormatTranslate(srv.Format, FALSE);
+  const enum pipe_format format = srv_plane_format(srv.Format, templ);
   if (!texture || format == PIPE_FORMAT_NONE || !srv.Levels || !srv.Layers ||
       srv.FirstLevel > texture->last_level || srv.Levels - 1u > texture->last_level - srv.FirstLevel ||
       srv.FirstLayer >= texture->array_size || srv.Layers > texture->array_size - srv.FirstLayer)
