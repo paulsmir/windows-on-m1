@@ -9,6 +9,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_xfb_info.h"
+#include "c11/threads.h"
 #include "util/set.h"
 #include "util/u_dynarray.h"
 #include "compiler/spirv/nir_spirv.h"
@@ -1061,6 +1062,14 @@ agx_dxil_shift_of(nir_alu_instr *alu, unsigned *other)
    return 0;
 }
 
+static bool agx_dxil_index_mask_add;
+static void
+agx_dxil_index_mask_add_read(void)
+{
+   const char *off = getenv("APPLE_AGX_DXIL_INDEX_MASK_ADD");
+   agx_dxil_index_mask_add = !(off && off[0] == '0');
+}
+
 /* M1b: ((x & M) + y) * 2^s == (x + y) * 2^s in 32-bit arithmetic when M
  * keeps the low 32 - s bits: the dropped bits of x are multiplied out of the
  * 32-bit result, through the carry chain of the add as well. dxc emits this
@@ -1072,12 +1081,9 @@ static bool
 agx_dxil_drop_index_mask_add(nir_builder *b, nir_alu_instr *alu, unsigned other,
                              uint32_t need)
 {
-   static int enabled = -1;
-   if (enabled < 0) {
-      const char *off = getenv("APPLE_AGX_DXIL_INDEX_MASK_ADD");
-      enabled = !(off && off[0] == '0');
-   }
-   if (!enabled)
+   static once_flag once = ONCE_FLAG_INIT; /* several threads compile */
+   call_once(&once, agx_dxil_index_mask_add_read);
+   if (!agx_dxil_index_mask_add)
       return false;
    nir_scalar sum = nir_get_scalar(alu->src[other].src.ssa, alu->src[other].swizzle[0]);
    if (sum.def->bit_size != 32)

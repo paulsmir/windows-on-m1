@@ -145,7 +145,8 @@ agx_pressure_schedule(agx_context *ctx)
    }
 '''
 
-LATENCY = r'''/* RC96 (native-asahi-latency-schedule.py): latency-aware second pass.
+LATENCY = r'''#include "c11/threads.h"
+/* RC96 (native-asahi-latency-schedule.py): latency-aware second pass.
  * ctx->windows_latency_target: the distance, plus AGX_WIN32_LATENCY_TIGHT to
  * bound the live size by the first pass's demand itself instead of its
  * occupancy step. */
@@ -758,43 +759,48 @@ enum { AGX_WIN32_MEM_DEVICE = 0, AGX_WIN32_MEM_LOCAL = 1, AGX_WIN32_MEM_STACK = 
  * before); set but unparsable, or an untagged compile under a list = none. */
 uint32_t agx_win32_cs_tag(int *tagged);
 
+static bool agx_win32_split_mem_enabled;
+static unsigned agx_win32_split_mem_count;
+static uint32_t agx_win32_split_mem_tags[16];
+static void
+agx_win32_split_mem_chains_read(void)
+{
+   const char *env = getenv("APPLE_AGX_SPLIT_MEM_CHAINS");
+   agx_win32_split_mem_enabled = env && env[0] == '1' && !env[1];
+   const char *t = getenv("APPLE_AGX_SPLIT_MEM_CHAINS_TAGS");
+   agx_win32_split_mem_count = 0;
+   if (t && *t) {
+      const char *c = t;
+      while (*c && agx_win32_split_mem_count < 16) {
+         char *end = NULL;
+         const unsigned long v = strtoul(c, &end, 16);
+         if (end == c)
+            break;
+         agx_win32_split_mem_tags[agx_win32_split_mem_count++] = (uint32_t)v;
+         c = *end == ',' ? end + 1 : end;
+      }
+      if (!agx_win32_split_mem_count)
+         agx_win32_split_mem_count = ~0u;
+   }
+}
+
 static bool
 agx_win32_split_mem_chains(void)
 {
    if (agx_win32_mix() == 2)
       return true;
-   static int enabled = -1;
-   static unsigned count;
-   static uint32_t tags[16];
-   if (enabled < 0) {
-      const char *env = getenv("APPLE_AGX_SPLIT_MEM_CHAINS");
-      enabled = env && env[0] == '1' && !env[1];
-      const char *t = getenv("APPLE_AGX_SPLIT_MEM_CHAINS_TAGS");
-      count = 0;
-      if (t && *t) {
-         const char *c = t;
-         while (*c && count < 16) {
-            char *end = NULL;
-            const unsigned long v = strtoul(c, &end, 16);
-            if (end == c)
-               break;
-            tags[count++] = (uint32_t)v;
-            c = *end == ',' ? end + 1 : end;
-         }
-         if (!count)
-            count = ~0u;
-      }
-   }
-   if (!enabled)
+   static once_flag once = ONCE_FLAG_INIT; /* several threads compile */
+   call_once(&once, agx_win32_split_mem_chains_read);
+   if (!agx_win32_split_mem_enabled)
       return false;
-   if (!count)
+   if (!agx_win32_split_mem_count)
       return true;
    int tagged = 0;
    const uint32_t tag = agx_win32_cs_tag(&tagged);
-   if (count == ~0u || !tagged)
+   if (agx_win32_split_mem_count == ~0u || !tagged)
       return false;
-   for (unsigned i = 0; i < count; ++i)
-      if (tags[i] == tag)
+   for (unsigned i = 0; i < agx_win32_split_mem_count; ++i)
+      if (agx_win32_split_mem_tags[i] == tag)
          return true;
    return false;
 }
@@ -1011,7 +1017,8 @@ def project_compiler_h(text):
 # bytes at the cut (an instruction boundary: the pack offset of a block) are
 # overwritten with `stop`. A point that does not exist leaves the binary
 # unchanged and reports offset ~0u. Absent variable: nothing happens.
-DIAG_CUT = r'''#ifdef _MSC_VER
+DIAG_CUT = r'''#include "c11/threads.h"
+#ifdef _MSC_VER
 #define AGX_WIN32_DIAG_TLS __declspec(thread)
 #else
 #define AGX_WIN32_DIAG_TLS _Thread_local
@@ -1029,66 +1036,73 @@ static AGX_WIN32_DIAG_TLS int agx_win32_diag_cut_selected;
 /* The byte offset named by point 4 (@<offset>); written with the parse. */
 static unsigned agx_win32_diag_cut_at;
 
+static int agx_win32_diag_cut_point_read = -1, agx_win32_diag_cut_any;
+static uint32_t agx_win32_diag_cut_hash;
+
+static void
+agx_win32_diag_cut_read(void)
+{
+   const char *env = getenv("APPLE_AGX_DIAG_CUT");
+   const char *colon = env ? strchr(env, ':') : NULL;
+   int p = -1, a = 0;
+   uint32_t h = 0;
+   unsigned at = 0;
+   if (colon) {
+      const char *name = colon + 1;
+      if (!strcmp(name, "E"))
+         p = 0;
+      else if (!strcmp(name, "B1"))
+         p = 1;
+      else if (!strcmp(name, "B2"))
+         p = 2;
+      else if (!strcmp(name, "L"))
+         p = 3;
+      else if (name[0] == '@') {
+         /* one to seven decimal digits and nothing else */
+         const char *c = name + 1;
+         unsigned digits = 0;
+         while (*c >= '0' && *c <= '9' && digits < 7) {
+            at = at * 10u + (unsigned)(*c - '0');
+            ++c;
+            ++digits;
+         }
+         if (digits && !*c)
+            p = 4;
+      }
+      if (colon - env == 3 && !strncmp(env, "any", 3)) {
+         a = 1;
+      } else if (colon - env == 8) {
+         for (unsigned i = 0; i < 8 && p >= 0; ++i) {
+            const char c = env[i];
+            const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (digit < 0)
+               p = -1;
+            else
+               h = (h << 4) | (uint32_t)digit;
+         }
+      } else {
+         p = -1;
+      }
+   }
+   agx_win32_diag_cut_hash = h;
+   agx_win32_diag_cut_any = a;
+   agx_win32_diag_cut_at = at;
+   agx_win32_diag_cut_point_read = p;
+}
+
 /* The requested point for the function being compiled on this thread:
  * 0 E, 1 B1, 2 B2, 3 L, 4 @<offset>; -1 none. The variable is read once per
- * process. */
+ * process, by one of the threads that compile. */
 static int
 agx_win32_diag_cut_point(void)
 {
-   static int parsed = -1, point = -1, any = 0;
-   static uint32_t hash = 0;
-   if (parsed < 0) {
-      const char *env = getenv("APPLE_AGX_DIAG_CUT");
-      const char *colon = env ? strchr(env, ':') : NULL;
-      int p = -1, a = 0;
-      uint32_t h = 0;
-      unsigned at = 0;
-      if (colon) {
-         const char *name = colon + 1;
-         if (!strcmp(name, "E"))
-            p = 0;
-         else if (!strcmp(name, "B1"))
-            p = 1;
-         else if (!strcmp(name, "B2"))
-            p = 2;
-         else if (!strcmp(name, "L"))
-            p = 3;
-         else if (name[0] == '@') {
-            /* one to seven decimal digits and nothing else */
-            const char *c = name + 1;
-            unsigned digits = 0;
-            while (*c >= '0' && *c <= '9' && digits < 7) {
-               at = at * 10u + (unsigned)(*c - '0');
-               ++c;
-               ++digits;
-            }
-            if (digits && !*c)
-               p = 4;
-         }
-         if (colon - env == 3 && !strncmp(env, "any", 3)) {
-            a = 1;
-         } else if (colon - env == 8) {
-            for (unsigned i = 0; i < 8 && p >= 0; ++i) {
-               const char c = env[i];
-               const int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-               if (digit < 0)
-                  p = -1;
-               else
-                  h = (h << 4) | (uint32_t)digit;
-            }
-         } else {
-            p = -1;
-         }
-      }
-      hash = h;
-      any = a;
-      agx_win32_diag_cut_at = at;
-      point = p;
-      parsed = 1;
-   }
+   static once_flag once = ONCE_FLAG_INIT;
+   call_once(&once, agx_win32_diag_cut_read);
+   const int point = agx_win32_diag_cut_point_read;
    if (point < 0)
       return -1;
-   if (!any && (!agx_win32_diag_cut_tagged || agx_win32_diag_cut_tag != hash))
+   if (!agx_win32_diag_cut_any &&
+       (!agx_win32_diag_cut_tagged || agx_win32_diag_cut_tag != agx_win32_diag_cut_hash))
       return -1;
    return point;
 }
@@ -1302,7 +1316,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {'''
-ORDER_DECL = r'''/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_ORDER): the raw
+ORDER_DECL = r'''#include "util/u_call_once.h"
+/* C-ORDER (native-asahi-latency-schedule.py, APPLE_AGX_SCHED_ORDER): the raw
  * wait count of the function compiled last (every wait instruction after
  * agx_insert_waits), and the kernel's keep receipt {considered, kept, raw
  * waits off, raw waits C-ORDER, threads off, threads C-ORDER, instrs off,
@@ -1315,33 +1330,39 @@ int agx_win32_order_end(uint32_t out[8]);
  * selects nothing. Read once per process (per switch). */
 struct agx_win32_tagged_switch {
    const char *name, *tags_name;
-   int enabled; /* -1: not read yet */
+   util_once_flag once;
+   bool enabled;
    unsigned count;
    uint32_t tags[16];
 };
 
+static void
+agx_win32_tagged_switch_read(const void *data)
+{
+   struct agx_win32_tagged_switch *sw = (struct agx_win32_tagged_switch *)data;
+   const char *env = getenv(sw->name);
+   sw->enabled = !(env && env[0] == '0' && !env[1]);
+   const char *t = getenv(sw->tags_name);
+   sw->count = 0;
+   if (t && *t) {
+      const char *c = t;
+      while (*c && sw->count < 16) {
+         char *end = NULL;
+         const unsigned long v = strtoul(c, &end, 16);
+         if (end == c)
+            break;
+         sw->tags[sw->count++] = (uint32_t)v;
+         c = *end == ',' ? end + 1 : end;
+      }
+      if (!sw->count)
+         sw->count = ~0u;
+   }
+}
+
 static bool
 agx_win32_tagged_switch_selected(struct agx_win32_tagged_switch *sw)
 {
-   if (sw->enabled < 0) {
-      const char *env = getenv(sw->name);
-      sw->enabled = !(env && env[0] == '0' && !env[1]);
-      const char *t = getenv(sw->tags_name);
-      sw->count = 0;
-      if (t && *t) {
-         const char *c = t;
-         while (*c && sw->count < 16) {
-            char *end = NULL;
-            const unsigned long v = strtoul(c, &end, 16);
-            if (end == c)
-               break;
-            sw->tags[sw->count++] = (uint32_t)v;
-            c = *end == ',' ? end + 1 : end;
-         }
-         if (!sw->count)
-            sw->count = ~0u;
-      }
-   }
+   util_call_once_data(&sw->once, agx_win32_tagged_switch_read, sw);
    if (!sw->enabled)
       return false;
    if (!sw->count)
@@ -1359,7 +1380,7 @@ agx_win32_tagged_switch_selected(struct agx_win32_tagged_switch *sw)
 static bool
 agx_win32_sched_order_selected(void)
 {
-   static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ORDER", "APPLE_AGX_SCHED_ORDER_TAGS", -1};
+   static struct agx_win32_tagged_switch sw = {"APPLE_AGX_SCHED_ORDER", "APPLE_AGX_SCHED_ORDER_TAGS", UTIL_ONCE_FLAG_INIT};
    return agx_win32_mix() == 2 || agx_win32_tagged_switch_selected(&sw);
 }
 
@@ -3438,7 +3459,8 @@ agx_win32_shared_forward(nir_shader *nir)
 # forwards a store inside its own barrier segment. APPLE_AGX_SHARED_LOAD_CSE=1
 # replaces such a re-read with the earlier load's value under I1's region rule;
 # default off pending a hardware D test (I-class). Read once per process.
-SHARED_LOAD_CSE = r'''/* L1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_LOAD_CSE=1):
+SHARED_LOAD_CSE = r'''#include "c11/threads.h"
+/* L1 (native-asahi-latency-schedule.py, APPLE_AGX_SHARED_LOAD_CSE=1):
  * workgroup-memory load CSE in compute shaders. A load_shared L2 takes the
  * value of an earlier load_shared L1 only when
  *  1 both read the same bytes: equal base and either equal constant offsets or
@@ -3487,36 +3509,39 @@ static thread_local unsigned agx_win32_fn_waits;
 static thread_local unsigned agx_win32_fn_row_candidates;
 static thread_local uint32_t agx_win32_order_receipt[8];
 
+static unsigned agx_win32_l1_only_count;
+static uint32_t agx_win32_l1_only_tags[16];
+static void
+agx_win32_l1_tag_selected_read(void)
+{
+   const char *env = getenv("APPLE_AGX_SHARED_LOAD_CSE_TAGS");
+   agx_win32_l1_only_count = 0;
+   if (env && *env) {
+      const char *c = env;
+      while (*c && agx_win32_l1_only_count < 16) {
+         char *end = NULL;
+         const unsigned long v = strtoul(c, &end, 16);
+         if (end == c)
+            break;
+         agx_win32_l1_only_tags[agx_win32_l1_only_count++] = (uint32_t)v;
+         c = *end == ',' ? end + 1 : end;
+      }
+      if (!agx_win32_l1_only_count)
+         agx_win32_l1_only_count = ~0u; /* set but unparsable: select nothing */
+   }
+}
+
 static bool
 agx_win32_l1_tag_selected(void)
 {
-   static int parsed = 0;
-   static unsigned count;
-   static uint32_t tags[16];
-   if (!parsed) {
-      const char *env = getenv("APPLE_AGX_SHARED_LOAD_CSE_TAGS");
-      count = 0;
-      if (env && *env) {
-         const char *c = env;
-         while (*c && count < 16) {
-            char *end = NULL;
-            const unsigned long v = strtoul(c, &end, 16);
-            if (end == c)
-               break;
-            tags[count++] = (uint32_t)v;
-            c = *end == ',' ? end + 1 : end;
-         }
-         if (!count)
-            count = ~0u; /* set but unparsable: select nothing */
-      }
-      parsed = 1;
-   }
-   if (!count)
+   static once_flag once = ONCE_FLAG_INIT; /* several threads compile */
+   call_once(&once, agx_win32_l1_tag_selected_read);
+   if (!agx_win32_l1_only_count)
       return true;
-   if (count == ~0u || !agx_win32_l1_tagged)
+   if (agx_win32_l1_only_count == ~0u || !agx_win32_l1_tagged)
       return false;
-   for (unsigned i = 0; i < count; ++i)
-      if (tags[i] == agx_win32_l1_tag)
+   for (unsigned i = 0; i < agx_win32_l1_only_count; ++i)
+      if (agx_win32_l1_only_tags[i] == agx_win32_l1_tag)
          return true;
    return false;
 }
@@ -4215,11 +4240,11 @@ agx_win32_remat_level(void)
    static int level = -1;
    if (level < 0) {
       const char *env = getenv("APPLE_AGX_REMAT_INPUTS");
-      level = env && env[0] >= '0' && env[0] <= '2' && !env[1] ? env[0] - '0' : 2;
-      /* APPLE_AGX_LATENCY_SCHED=0 stays the pinned compiler */
+      const int asked = env && env[0] >= '0' && env[0] <= '2' && !env[1] ? env[0] - '0' : 2;
+      /* One store: another thread that compiles may read it at once.
+       * APPLE_AGX_LATENCY_SCHED=0 stays the pinned compiler */
       const char *pinned = getenv("APPLE_AGX_LATENCY_SCHED");
-      if (pinned && pinned[0] == '0' && !pinned[1])
-         level = 0;
+      level = pinned && pinned[0] == '0' && !pinned[1] ? 0 : asked;
    }
    return (unsigned)level;
 }
@@ -6844,43 +6869,49 @@ RA_WAR_FIND = '''   /* C-WAR: avoid last-read sources of pending asynchronous in
 RA_WAR_HELPERS_ANCHOR = '''static void
 kill_source(struct ra_ctx *rctx, const agx_instr *I, unsigned s)
 {'''
-RA_WAR_HELPERS = '''/* C-WAR (native-asahi-latency-schedule.py): opt-in, read once per process */
+RA_WAR_HELPERS = '''#include "c11/threads.h"
+/* C-WAR (native-asahi-latency-schedule.py): opt-in, read once per process */
 uint32_t agx_win32_cs_tag(int *tagged);
+static bool agx_win32_ra_async_enabled;
+static unsigned agx_win32_ra_async_count;
+static uint32_t agx_win32_ra_async_tags[16];
+static void
+agx_win32_ra_async_src_read(void)
+{
+   const char *env = getenv("APPLE_AGX_RA_ASYNC_SRC");
+   agx_win32_ra_async_enabled = env && env[0] == '1' && !env[1];
+   const char *t = getenv("APPLE_AGX_RA_ASYNC_SRC_TAGS");
+   agx_win32_ra_async_count = 0;
+   if (t && *t) {
+      const char *c = t;
+      while (*c && agx_win32_ra_async_count < 16) {
+         char *end = NULL;
+         const unsigned long v = strtoul(c, &end, 16);
+         if (end == c)
+            break;
+         agx_win32_ra_async_tags[agx_win32_ra_async_count++] = (uint32_t)v;
+         c = *end == ',' ? end + 1 : end;
+      }
+      if (!agx_win32_ra_async_count)
+         agx_win32_ra_async_count = ~0u; /* set but unparsable: select nothing */
+   }
+}
+
 static bool
 agx_win32_ra_async_src(void)
 {
-   static int enabled = -1;
-   static unsigned count;
-   static uint32_t tags[16];
-   if (enabled < 0) {
-      const char *env = getenv("APPLE_AGX_RA_ASYNC_SRC");
-      enabled = env && env[0] == '1' && !env[1];
-      const char *t = getenv("APPLE_AGX_RA_ASYNC_SRC_TAGS");
-      count = 0;
-      if (t && *t) {
-         const char *c = t;
-         while (*c && count < 16) {
-            char *end = NULL;
-            const unsigned long v = strtoul(c, &end, 16);
-            if (end == c)
-               break;
-            tags[count++] = (uint32_t)v;
-            c = *end == ',' ? end + 1 : end;
-         }
-         if (!count)
-            count = ~0u; /* set but unparsable: select nothing */
-      }
-   }
-   if (!enabled)
+   static once_flag once = ONCE_FLAG_INIT; /* several threads compile */
+   call_once(&once, agx_win32_ra_async_src_read);
+   if (!agx_win32_ra_async_enabled)
       return false;
-   if (!count)
+   if (!agx_win32_ra_async_count)
       return true;
    int tagged = 0;
    const uint32_t tag = agx_win32_cs_tag(&tagged);
-   if (count == ~0u || !tagged)
+   if (agx_win32_ra_async_count == ~0u || !tagged)
       return false;
-   for (unsigned i = 0; i < count; ++i)
-      if (tags[i] == tag)
+   for (unsigned i = 0; i < agx_win32_ra_async_count; ++i)
+      if (agx_win32_ra_async_tags[i] == tag)
          return true;
    return false;
 }
