@@ -4,18 +4,18 @@
 # x86), the umd_* device/screen code, the GPUVA D3DKMT bridge and the AGX WGL
 # target. Compiler flags and include directories are the ones that built the
 # closure (its result.json), so one ABI and one copy of NIR/util result.
-# build-icd-x64.ps1 links the ICD of 64-bit programs with -Architecture x64
-# (configure-x64-gl-nir.ps1's Mesa and an x64 closure).
+# -Architecture x64 or arm64 links the ICD of 64-bit programs from
+# configure-gl64-nir.ps1's Mesa and a closure of that architecture.
 param(
   [Parameter(Mandatory = $true)][string]$Repository,
   [Parameter(Mandatory = $true)][string]$Closure,
   [Parameter(Mandatory = $true)][string]$Out,
   # EXP1182: the x86 Mesa build the closure was built from (b_ndebug builds).
   [string]$MesaBuild = '',
-  [ValidateSet('x86', 'x64')][string]$Architecture = 'x86'
+  [ValidateSet('x86', 'x64', 'arm64')][string]$Architecture = 'x86'
 )
 $builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }  # builder root: APPLE AGX\active (8.3 alias, no space)
-if (!$MesaBuild) { $MesaBuild = "$builderRoot\AD04-fullcompiler-001\$(@{x86='nir-x86';x64='nir-x64-gl-ndebug'}[$Architecture])" }
+if (!$MesaBuild) { $MesaBuild = "$builderRoot\AD04-fullcompiler-001\$(@{x86='nir-x86';x64='nir-x64-gl-ndebug';arm64='nir-arm64-gl-ndebug'}[$Architecture])" }
 $ErrorActionPreference = 'Stop'
 $mesa = "$builderRoot\AD04-d3d10-frontend-build\mesa"
 $build = $MesaBuild
@@ -67,7 +67,9 @@ $libs = @('src\gallium\auxiliary\libgallium.a', 'src\compiler\nir\libnir.a', 'sr
   'src\compiler\glsl\libglsl.a', 'src\compiler\glsl\glcpp\libglcpp.a', 'src\mesa\libmesa.a',
   'src\mesa\libmesa_sse41.a', 'src\compiler\spirv\libvtn.a', 'src\mesa\glapi\glapi\libglapi_bridge.a',
   'src\mesa\glapi\shared-glapi\libglapi.a', 'src\gallium\auxiliary\libgalliumvl_stub.a',
-  'src\gallium\frontends\wgl\libwgl.a', 'src\util\libxmlconfig.a') | ForEach-Object { Join-Path $build $_ }
+  'src\gallium\frontends\wgl\libwgl.a', 'src\util\libxmlconfig.a') |
+  Where-Object { $Architecture -ne 'arm64' -or $_ -notmatch 'clflush|sse41' } |  # x86 instruction helpers
+  ForEach-Object { Join-Path $build $_ }
 $dll = Join-Path $Out 'libgallium_wgl.dll'
 $link = @('/nologo', '/DLL', "/machine:$Architecture", '/DEBUG', "/PDB:$Out\libgallium_wgl.pdb",
   "/DEF:$agx\windows\icd\agx_wgl_icd.def", "/IMPLIB:$Out\libgallium_wgl.lib",

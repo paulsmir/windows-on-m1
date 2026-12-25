@@ -77,9 +77,9 @@ HKR,,UserModeDriverNameWow,%REG_MULTI_SZ%,"<>",AppleAgxRenderAdmissionUmd32.dll,
 ; serialized CPU and GPU every frame (EXP1192/1193).
 ; EXP1160: dxgkrnl reads OpenGLVersion/Flags and their Wow values only when
 ; the native OpenGLDriverName exists, and opengl32.dll declines an ICD
-; reported as version 0. repackage-driver.ps1 -OpenGL64Icd adds the x64 ICD
-; under this name for x64 programs. No ARM64 ICD is built yet: native callers
-; cannot load it and keep Microsoft's GDI Generic implementation.
+; reported as version 0. repackage-driver.ps1 adds the file: the x64 ICD
+; (-OpenGL64Icd), or an ARM64X forwarder to an ARM64 and an x64 ICD. Without
+; either, 64-bit programs keep Microsoft's GDI Generic implementation.
 HKR,,OpenGLDriverName,%REG_SZ%,%13%\AppleAgxOpenGL64.dll
 HKR,,OpenGLVersion,%REG_DWORD%,1
 HKR,,OpenGLFlags,%REG_DWORD%,3
