@@ -199,10 +199,13 @@ static BOOLEAN AdmissionSchedulerTryNotifyPreemption(
 #endif
   if (!claimed)
     InterlockedCompareExchange(&Context->SchedulerFaulted, 0x10000L | __LINE__, 0);
-  else
+  else {
     /* A DPC may already have queued work while delivery still held the
-     * dispatch gate. Opening the gate must also supply its missed wakeup. */
+     * dispatch gate. Opening the gate must also supply its missed wakeup;
+     * the same for a GDI fence lost meanwhile. */
+    if (Context->GdiLostFence != 0u) AdmissionSchedulerEndLostFence(Context);
     AdmissionDispatchQueuedWork(Context);
+  }
   return claimed;
 }
 

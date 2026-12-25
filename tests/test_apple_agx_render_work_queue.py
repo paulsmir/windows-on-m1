@@ -422,6 +422,11 @@ int main(void){
    assert(AdmissionSchedulerRecordCompletion(c,lost-1u));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
    AdmissionSchedulerDpc(c);AdmissionSchedulerDpc(c);
    assert(preemption_notified==303 && preemption_completed==lost && !c->GdiLostFence && interrupt_count==7);
+   /* Lost while the preemption is being reported, its DPC over by then:
+    * reported once the preemption is committed, without another DPC. */
+   ++lost;meanwhile=other_loses;meanwhile_fence=lost;reports_before=interrupt_count;c->PagingStopping=1;
+   preempt.PreemptionFenceId=304;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);c->PagingStopping=0;
+   assert(preemption_notified==304 && preemption_completed==lost-1u && interrupt_count==8 && interrupts[7]==lost);
    /*NEXT*/
   }
   /* Not a job: the caller's mistake is still seen. */
