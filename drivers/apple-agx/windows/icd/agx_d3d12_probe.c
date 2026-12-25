@@ -91,6 +91,7 @@
 #include "agx_d3d12_probe_cs_c42k.h"
 #include "agx_d3d12_probe_ps_c42g.h"
 #include "agx_d3d12_probe_ps_c42h.h"
+#include "agx_d3d12_probe_n3124.h"
 
 /* C2 checkpoint (D3D12-C-implementation-plan.md): a committed upload buffer
  * and a Map/write/Unmap/Map/read round trip. Runs only after the device
@@ -10449,7 +10450,860 @@ static int mpo_kmt(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence 
     return 0;
 }
 
+/* ---- N3124: the functions new in driver package 3124, one device per step -------------------------------------------
+ * "only N3124" runs the group, "only INT64" one step. Every step prints one line
+ *   AGX_D3D12_<step>: PASS | FAIL | NOT_OFFERED (<capability>)
+ * and before a FAIL "N3124 <step> <case>: FIRST WRONG ..." with place, value read and value expected. All expected values
+ * are computed on the CPU and compared exactly (VP16 depth: 2^-22, one viewport transform in floats).
+ * The word "plant" makes one expected value of every step wrong: every offered step must then FAIL.
+ * The graphics steps run twice, with DXIL (dxc, SM 6.0) and with DXBC (fxc, SM 5.1) shaders. */
+enum { N24_PASS = 0, N24_FAIL = 1, N24_NOT_OFFERED = 2, N24_KEEP = 256 };
+static int g_plant;
+typedef struct { const void *code; SIZE_T bytes; } N24Code;
+#define N24_CODE(name) {{g_n3124_##name, sizeof(g_n3124_##name)}, {g_n3124_##name##_bc, sizeof(g_n3124_##name##_bc)}}
+static const char *const n24_flavour[2] = {"dxil", "dxbc"};
+typedef struct {
+    ID3D12Device *device;
+    ID3D12CommandQueue *queue;
+    ID3D12Fence *fence;
+    UINT64 signal;
+    const char *step;
+    ID3D12GraphicsCommandList *list;
+    HRESULT hr; /* the first failure; later calls do nothing */
+    IUnknown *keep[N24_KEEP];
+    UINT kept;
+} N24;
+typedef struct { ID3D12Resource *resource; D3D12_RESOURCE_DESC desc; } N24Texture;
+typedef struct { ID3D12Resource *buffer; UINT pitch; UINT64 bytes; const unsigned char *data; } N24Read;
+
+static int n24_ok(N24 *t, HRESULT hr, const char *what) {
+    if (SUCCEEDED(t->hr) && FAILED(hr)) {
+        t->hr = hr;
+        printf("N3124 %s: %s hr=0x%08lx device=0x%08lx\n", t->step, what, (unsigned long)hr,
+               (unsigned long)ID3D12Device_GetDeviceRemovedReason(t->device));
+    }
+    return SUCCEEDED(t->hr);
+}
+static void n24_keep(N24 *t, void *object) {
+    if (!object) return;
+    if (t->kept < N24_KEEP) t->keep[t->kept++] = (IUnknown *)object;
+    else (void)n24_ok(t, E_OUTOFMEMORY, "too many objects");
+}
+static void n24_open(N24 *t, const char *step, ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    memset(t, 0, sizeof(*t));
+    t->device = device; t->queue = queue; t->fence = fence; t->signal = base; t->step = step;
+}
+static int n24_close(N24 *t, unsigned bad) {
+    const int pass = SUCCEEDED(t->hr) && !bad;
+    if (!pass && SUCCEEDED(t->hr))
+        printf("N3124 %s: device=0x%08lx\n", t->step, (unsigned long)ID3D12Device_GetDeviceRemovedReason(t->device));
+    printf("AGX_D3D12_%s: %s%s\n", t->step, pass ? "PASS" : "FAIL", g_plant ? " (one expected value planted wrong)" : "");
+    while (t->kept) {
+        IUnknown *object = t->keep[--t->kept]; /* the macro reads its argument twice */
+        IUnknown_Release(object);
+    }
+    return pass ? N24_PASS : N24_FAIL;
+}
+static int n24_not_offered(const char *step, const char *capability) {
+    printf("AGX_D3D12_%s: NOT_OFFERED (%s)\n", step, capability);
+    return N24_NOT_OFFERED;
+}
+/* counts one wrong value and prints the first four of a step */
+static void n24_wrong(const N24 *t, unsigned *bad, const char *where, const char *flavour, UINT slice, UINT x, UINT y, UINT got, UINT want) {
+    if ((*bad)++ < 4)
+        printf("N3124 %s %s %s: %s slice %u pixel (%u,%u) got 0x%08x want 0x%08x\n", t->step, flavour, where,
+               *bad == 1 ? "FIRST WRONG" : "wrong", slice, x, y, got, want);
+}
+static ID3D12Resource *n24_buffer(N24 *t, D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
+    if (FAILED(t->hr)) return NULL;
+    ID3D12Resource *buffer = c21_buffer(t->device, type, bytes, flags, state);
+    (void)n24_ok(t, buffer ? S_OK : E_FAIL, "create buffer");
+    n24_keep(t, buffer);
+    return buffer;
+}
+static N24Texture n24_texture(N24 *t, DXGI_FORMAT format, UINT width, UINT height, UINT layers, UINT mips, UINT samples,
+                              D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear) {
+    N24Texture out = {0};
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    out.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    out.desc.Width = width; out.desc.Height = height;
+    out.desc.DepthOrArraySize = (UINT16)layers; out.desc.MipLevels = (UINT16)mips;
+    out.desc.Format = format; out.desc.SampleDesc.Count = samples; out.desc.Flags = flags;
+    if (SUCCEEDED(t->hr)) {
+        (void)n24_ok(t, ID3D12Device_CreateCommittedResource(t->device, &heap, D3D12_HEAP_FLAG_NONE, &out.desc, state, clear,
+                                                             &IID_ID3D12Resource, (void **)&out.resource), "create texture");
+        n24_keep(t, out.resource);
+    }
+    return out;
+}
+static ID3D12DescriptorHeap *n24_heap(N24 *t, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count) {
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = {type, count, type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                                                              ? D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE : D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
+    ID3D12DescriptorHeap *heap = NULL;
+    if (SUCCEEDED(t->hr)) {
+        (void)n24_ok(t, ID3D12Device_CreateDescriptorHeap(t->device, &desc, &IID_ID3D12DescriptorHeap, (void **)&heap), "create descriptor heap");
+        n24_keep(t, heap);
+    }
+    return heap;
+}
+static D3D12_CPU_DESCRIPTOR_HANDLE n24_handle(N24 *t, ID3D12DescriptorHeap *heap, D3D12_DESCRIPTOR_HEAP_TYPE type, UINT index) {
+    D3D12_CPU_DESCRIPTOR_HANDLE handle = {0};
+    if (heap) {
+        ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(heap, &handle);
+        handle.ptr += (SIZE_T)index * ID3D12Device_GetDescriptorHandleIncrementSize(t->device, type);
+    }
+    return handle;
+}
+/* one view of slices [first, first + count) of mip 0 */
+static D3D12_CPU_DESCRIPTOR_HANDLE n24_rtv(N24 *t, const N24Texture *texture, UINT first, UINT count) {
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = n24_handle(t, n24_heap(t, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 0);
+    D3D12_RENDER_TARGET_VIEW_DESC view = {0};
+    view.Format = texture->desc.Format;
+    if (texture->desc.SampleDesc.Count > 1) view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+    else if (texture->desc.DepthOrArraySize > 1) {
+        view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        view.Texture2DArray.FirstArraySlice = first; view.Texture2DArray.ArraySize = count;
+    } else view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    if (SUCCEEDED(t->hr)) ID3D12Device_CreateRenderTargetView(t->device, texture->resource, &view, rtv);
+    return rtv;
+}
+static D3D12_CPU_DESCRIPTOR_HANDLE n24_dsv(N24 *t, const N24Texture *texture, DXGI_FORMAT format) {
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = n24_handle(t, n24_heap(t, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 0);
+    D3D12_DEPTH_STENCIL_VIEW_DESC view = {0};
+    view.Format = format;
+    view.ViewDimension = texture->desc.SampleDesc.Count > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+    if (SUCCEEDED(t->hr)) ID3D12Device_CreateDepthStencilView(t->device, texture->resource, &view, dsv);
+    return dsv;
+}
+/* root signatures: constants b0 (4 words); compute adds the UAV u0 and either the buffers t0, t1 or a table with t0 */
+enum { N24_ROOT_GRAPHICS, N24_ROOT_BUFFERS, N24_ROOT_TEXTURE };
+static ID3D12RootSignature *n24_root(N24 *t, int kind) {
+    D3D12_ROOT_PARAMETER p[4] = {{D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS}, {D3D12_ROOT_PARAMETER_TYPE_UAV},
+                                 {D3D12_ROOT_PARAMETER_TYPE_SRV}, {D3D12_ROOT_PARAMETER_TYPE_SRV}};
+    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_SIGNATURE_DESC desc = {kind == N24_ROOT_GRAPHICS ? 1u : kind == N24_ROOT_BUFFERS ? 4u : 3u, p};
+    ID3DBlob *blob = NULL, *errors = NULL;
+    ID3D12RootSignature *root = NULL;
+    p[0].Constants.Num32BitValues = 4;
+    p[3].Descriptor.ShaderRegister = 1;
+    if (kind == N24_ROOT_TEXTURE) {
+        p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[2].DescriptorTable.NumDescriptorRanges = 1;
+        p[2].DescriptorTable.pDescriptorRanges = &range;
+    }
+    if (FAILED(t->hr)) return NULL;
+    if (n24_ok(t, D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "serialize root signature"))
+        (void)n24_ok(t, ID3D12Device_CreateRootSignature(t->device, 0, ID3D10Blob_GetBufferPointer(blob), ID3D10Blob_GetBufferSize(blob),
+                                                         &IID_ID3D12RootSignature, (void **)&root), "create root signature");
+    n24_keep(t, blob); n24_keep(t, errors); n24_keep(t, root);
+    return root;
+}
+/* defaults: triangles, no culling, one R8G8B8A8_UINT target, no depth, no stencil */
+static D3D12_GRAPHICS_PIPELINE_STATE_DESC n24_pipeline(ID3D12RootSignature *root, N24Code vs, N24Code ps) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {0};
+    desc.pRootSignature = root;
+    desc.VS.pShaderBytecode = vs.code; desc.VS.BytecodeLength = vs.bytes;
+    desc.PS.pShaderBytecode = ps.code; desc.PS.BytecodeLength = ps.bytes;
+    desc.BlendState.RenderTarget[0].SrcBlend = desc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+    desc.BlendState.RenderTarget[0].BlendOp = desc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    desc.BlendState.RenderTarget[0].DestBlend = desc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
+    desc.BlendState.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_NOOP;
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.SampleMask = ~0u;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.DepthStencilState.StencilReadMask = desc.DepthStencilState.StencilWriteMask = 0xff;
+    desc.DepthStencilState.FrontFace.StencilFailOp = desc.DepthStencilState.FrontFace.StencilDepthFailOp =
+        desc.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+    desc.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
+    desc.SampleDesc.Count = 1;
+    return desc;
+}
+static ID3D12PipelineState *n24_graphics(N24 *t, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, const char *what) {
+    ID3D12PipelineState *pso = NULL;
+    if (SUCCEEDED(t->hr)) (void)n24_ok(t, ID3D12Device_CreateGraphicsPipelineState(t->device, desc, &IID_ID3D12PipelineState, (void **)&pso), what);
+    n24_keep(t, pso);
+    return pso;
+}
+static ID3D12PipelineState *n24_compute(N24 *t, ID3D12RootSignature *root, N24Code cs, const char *what) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {0};
+    ID3D12PipelineState *pso = NULL;
+    desc.pRootSignature = root; desc.CS.pShaderBytecode = cs.code; desc.CS.BytecodeLength = cs.bytes;
+    if (SUCCEEDED(t->hr)) (void)n24_ok(t, ID3D12Device_CreateComputePipelineState(t->device, &desc, &IID_ID3D12PipelineState, (void **)&pso), what);
+    n24_keep(t, pso);
+    return pso;
+}
+/* a new list with its own allocator; FALSE after any failure */
+static int n24_begin(N24 *t) {
+    ID3D12CommandAllocator *allocator = NULL;
+    t->list = NULL;
+    if (FAILED(t->hr)) return 0;
+    (void)n24_ok(t, c21_commands(t->device, NULL, &allocator, &t->list), "create command list");
+    n24_keep(t, allocator); n24_keep(t, t->list);
+    return SUCCEEDED(t->hr);
+}
+static int n24_run(N24 *t) {
+    return SUCCEEDED(t->hr) && n24_ok(t, run_list(t->queue, t->fence, t->list, ++t->signal, t->step), "close, execute or wait");
+}
+/* records the copy of one subresource, whose state is COPY_SOURCE, into a new readback buffer */
+static N24Read n24_copy_out(N24 *t, const N24Texture *texture, UINT subresource) {
+    N24Read out = {0};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {0};
+    D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
+    if (FAILED(t->hr)) return out;
+    ID3D12Device_GetCopyableFootprints(t->device, &texture->desc, subresource, 1, 0, &footprint, NULL, NULL, &out.bytes);
+    out.buffer = n24_buffer(t, D3D12_HEAP_TYPE_READBACK, out.bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    out.pitch = footprint.Footprint.RowPitch;
+    from.pResource = texture->resource; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; from.SubresourceIndex = subresource;
+    to.pResource = out.buffer; to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; to.PlacedFootprint = footprint;
+    if (out.buffer) ID3D12GraphicsCommandList_CopyTextureRegion(t->list, &to, 0, 0, 0, &from, NULL);
+    return out;
+}
+static int n24_map(N24 *t, N24Read *read) {
+    const D3D12_RANGE all = {0, (SIZE_T)read->bytes};
+    if (FAILED(t->hr)) return 0;
+    if (n24_ok(t, ID3D12Resource_Map(read->buffer, 0, &all, (void **)&read->data), "map readback") && !read->data)
+        (void)n24_ok(t, E_POINTER, "map readback");
+    return SUCCEEDED(t->hr);
+}
+static UINT n24_word(const N24Read *read, UINT x, UINT y) {
+    UINT word;
+    memcpy(&word, read->data + (SIZE_T)y * read->pitch + x * 4u, 4);
+    return word;
+}
+static void n24_viewport(ID3D12GraphicsCommandList *list, UINT width, UINT height) {
+    const D3D12_VIEWPORT viewport = {0, 0, (float)width, (float)height, 0, 1};
+    const D3D12_RECT scissor = {0, 0, (LONG)width, (LONG)height};
+    ID3D12GraphicsCommandList_RSSetViewports(list, 1, &viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &scissor);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+}
+
+/* INT64: 512 operand pairs (16 x 16 edge values, then pseudo-random ones of every width), 40 operations each */
+typedef struct { UINT64 a, b, x, y; float fx, fy; UINT s, pad; } N24Int64; /* Record in agx_d3d12_probe_n3124_int64.hlsl */
+enum { N24_INT64_RECORDS = 512, N24_INT64_OPS = 40 };
+static const UINT64 n24_k = 0x00000001fffffffbull;
+static const INT64 n24_m = -0x123456789ll;
+static const char *const n24_int64_names[N24_INT64_OPS] = {
+    "add", "subtract", "multiply", "multiply u32 to u64", "multiply i32 to i64", "multiply-add", "negate", "shift left",
+    "shift right unsigned", "shift right signed", "rotate left", "and", "or", "xor", "not", "compare (bits ult ule ugt uge eq ne slt sle sgt sge)",
+    "min unsigned", "max unsigned", "min signed", "max signed", "abs", "u32 to u64", "i32 to i64", "select", "i64 to float", "u64 to float",
+    "float to i64", "float to u64", "add 64-bit root constant", "structured buffer load", "raw 64-bit load and store",
+    "divide unsigned", "remainder unsigned", "divide signed", "remainder signed", "divide unsigned by 10", "remainder unsigned by 1000",
+    "divide signed by -7", "remainder signed by 1000003", "divide unsigned by 64-bit root constant"};
+static UINT64 n24_random(UINT64 *state) { /* splitmix64 */
+    UINT64 z = (*state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+static void n24_int64_fill(N24Int64 *r) {
+    static const UINT64 edge[16] = {0, 1, 2, ~0ull, ~1ull, 0xffffffffull, 0x100000000ull, 0x1ffffffffull, 0x7fffffffffffffffull,
+                                    0x8000000000000000ull, 0x80000000ull, 0x7fffffffull, 0xffffffff00000000ull, 0x123456789abcdef0ull,
+                                    10, (UINT64)-10ll};
+    UINT64 state = 3124;
+    for (UINT i = 0; i < N24_INT64_RECORDS; ++i) {
+        const UINT64 bits = n24_random(&state);
+        /* 24 significant bits: exact as a float in both directions */
+        const UINT64 mantissa = 0x800000u | (bits & 0x7fffff);
+        const UINT shift = (UINT)(bits >> 32) % 39u;
+        r[i].a = i < 256 ? edge[i >> 4] : n24_random(&state) >> (bits >> 40 & 63);
+        r[i].b = i < 256 ? edge[i & 15] : n24_random(&state) >> (bits >> 48 & 63);
+        if (i >= 256 && (bits >> 56 & 1)) r[i].a = 0 - r[i].a;
+        if (i >= 256 && (bits >> 57 & 1)) r[i].b = 0 - r[i].b;
+        r[i].x = mantissa << shift;
+        if (bits >> 58 & 1) r[i].x = 0 - r[i].x;
+        r[i].y = mantissa << (shift + 2); /* up to 2^64 - 2^40: needs the unsigned conversion */
+        r[i].fx = (float)(INT64)r[i].x;
+        r[i].fy = (float)r[i].y;
+        r[i].s = i & 63;
+        r[i].pad = 0;
+    }
+    r[0].x = r[0].y = 0; r[0].fx = r[0].fy = 0.0f;
+}
+static UINT64 n24_sar(UINT64 v, UINT s) { return s && v >> 63 ? v >> s | ~0ull << (64 - s) : v >> s; }
+static UINT64 n24_int64_want(const N24Int64 *r, UINT op) {
+    const UINT64 a = r->a, b = r->b;
+    const INT64 sa = (INT64)a, sb = (INT64)b;
+    const UINT s = r->s;
+    const UINT64 d = b ? b : 1;
+    const INT64 sd = !b || (a == 0x8000000000000000ull && sb == -1) ? 1 : sb;
+    UINT word;
+    switch (op) {
+    case 0: return a + b;
+    case 1: return a - b;
+    case 2: return a * b;
+    case 3: return (UINT64)(UINT)a * (UINT)b;
+    case 4: return (UINT64)((INT64)(INT)(UINT)a * (INT)(UINT)b);
+    case 5: return a * b + n24_k;
+    case 6: return 0 - a;
+    case 7: return a << s;
+    case 8: return a >> s;
+    case 9: return n24_sar(a, s);
+    case 10: return a << s | a >> ((64 - s) & 63);
+    case 11: return a & b;
+    case 12: return a | b;
+    case 13: return a ^ b;
+    case 14: return ~a;
+    case 15: return (a < b ? 1u : 0u) | (a <= b ? 2u : 0u) | (a > b ? 4u : 0u) | (a >= b ? 8u : 0u) | (a == b ? 16u : 0u) | (a != b ? 32u : 0u) |
+                    (sa < sb ? 64u : 0u) | (sa <= sb ? 128u : 0u) | (sa > sb ? 256u : 0u) | (sa >= sb ? 512u : 0u);
+    case 16: return a < b ? a : b;
+    case 17: return a > b ? a : b;
+    case 18: return sa < sb ? a : b;
+    case 19: return sa > sb ? a : b;
+    case 20: return sa < 0 ? 0 - a : a;
+    case 21: return (UINT)a;
+    case 22: return (UINT64)(INT64)(INT)(UINT)a;
+    case 23: return sa < sb ? a : n24_k;
+    case 24: memcpy(&word, &r->fx, 4); return word;
+    case 25: memcpy(&word, &r->fy, 4); return word;
+    case 26: return r->x;
+    case 27: return r->y;
+    case 28: return a + (UINT64)n24_m;
+    case 29: return a ^ b;
+    case 30: return b;
+    case 31: return a / d;
+    case 32: return a % d;
+    case 33: return (UINT64)(sa / sd);
+    case 34: return (UINT64)(sa % sd);
+    case 35: return a / 10;
+    case 36: return a % 1000;
+    case 37: return (UINT64)(sa / -7);
+    case 38: return (UINT64)(sa % 1000003);
+    default: return a / n24_k;
+    }
+}
+/* Microsoft's software device (d3d10warp 10.0.26100.10248) does not convert float to 64-bit integers exactly: in some lanes a
+ * low word of the magnitude above 80000000h comes back as 80000000h, or an unsigned result is one too large. Only these two
+ * forms, only for these two operations and only with "warp" are counted apart; on any other device they are wrong. */
+static int n24_int64_warp_defect(const N24Int64 *r, UINT op, UINT64 got) {
+    if (!g_warp || (op != 26 && op != 27)) return 0;
+    const int negative = op == 26 && (INT64)r->x < 0;
+    const UINT64 value = op == 26 ? r->x : r->y, magnitude = negative ? 0 - value : value;
+    const UINT64 saturated = (magnitude & 0xffffffff00000000ull) | 0x80000000u;
+    if (op == 27 && got == value + 1) return 1;
+    return (UINT)magnitude > 0x80000000u && got == (negative ? 0 - saturated : saturated);
+}
+static int n24_int64(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    static const N24Code arith = {g_n3124_cs_arith, sizeof(g_n3124_cs_arith)}, divide = {g_n3124_cs_divide, sizeof(g_n3124_cs_divide)};
+    static N24Int64 records[N24_INT64_RECORDS];
+    const UINT64 bytes = N24_INT64_RECORDS * N24_INT64_OPS * 8u;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options = {0};
+    unsigned bad = 0, warp_defects = 0, bad_op[N24_INT64_OPS] = {0};
+    N24 t;
+    if (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS1, &options, sizeof(options))) || !options.Int64ShaderOps)
+        return n24_not_offered("INT64", "Int64ShaderOps 0");
+    n24_open(&t, "INT64", device, queue, fence, base);
+    n24_int64_fill(records);
+    ID3D12RootSignature *root = n24_root(&t, N24_ROOT_BUFFERS);
+    /* two pipelines: a division that does not compile must not hide the rest */
+    ID3D12PipelineState *pso[2];
+    pso[0] = n24_compute(&t, root, arith, "arithmetic pipeline");
+    pso[1] = n24_compute(&t, root, divide, "division pipeline");
+    ID3D12Resource *input = n24_buffer(&t, D3D12_HEAP_TYPE_UPLOAD, sizeof(records), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *output = n24_buffer(&t, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    N24Read read = {n24_buffer(&t, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST), 0, bytes};
+    if (SUCCEEDED(t.hr)) {
+        void *mapped = NULL;
+        const D3D12_RANGE none = {0, 0};
+        if (n24_ok(&t, ID3D12Resource_Map(input, 0, &none, &mapped), "map input")) {
+            memcpy(mapped, records, sizeof(records));
+            ID3D12Resource_Unmap(input, 0, NULL);
+        }
+    }
+    if (n24_begin(&t)) {
+        struct { UINT64 k; INT64 m; } constants = {n24_k, n24_m};
+        ID3D12GraphicsCommandList_SetComputeRootSignature(t.list, root);
+        ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(t.list, 0, 4, &constants, 0);
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(t.list, 1, ID3D12Resource_GetGPUVirtualAddress(output));
+        ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(t.list, 2, ID3D12Resource_GetGPUVirtualAddress(input));
+        ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(t.list, 3, ID3D12Resource_GetGPUVirtualAddress(input));
+        for (UINT p = 0; p < 2; ++p) {
+            ID3D12GraphicsCommandList_SetPipelineState(t.list, pso[p]);
+            ID3D12GraphicsCommandList_Dispatch(t.list, N24_INT64_RECORDS / 64, 1, 1);
+        }
+        transition(t.list, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyBufferRegion(t.list, read.buffer, 0, output, 0, bytes);
+        if (n24_run(&t) && n24_map(&t, &read)) {
+            const UINT64 *got = (const UINT64 *)read.data;
+            for (UINT i = 0; i < N24_INT64_RECORDS; ++i)
+                for (UINT op = 0; op < N24_INT64_OPS; ++op) {
+                    const UINT64 want = n24_int64_want(&records[i], op) ^ (g_plant && i == 300 && op == 2 ? 1ull << 40 : 0);
+                    const UINT64 value = got[i * N24_INT64_OPS + op];
+                    if (value == want) continue;
+                    if (n24_int64_warp_defect(&records[i], op, value)) { ++warp_defects; continue; }
+                    ++bad;
+                    if (!bad_op[op]++) /* the first wrong value of each operation */
+                        printf("N3124 INT64 %s: FIRST WRONG record %u a=0x%016llx b=0x%016llx shift=%u x=0x%016llx y=0x%016llx got 0x%016llx want 0x%016llx\n",
+                               n24_int64_names[op], i, records[i].a, records[i].b, records[i].s, records[i].x, records[i].y, value, want);
+                }
+            for (UINT op = 0; op < N24_INT64_OPS; ++op)
+                if (bad_op[op]) printf("N3124 INT64 %s: %u of %u wrong\n", n24_int64_names[op], bad_op[op], (unsigned)N24_INT64_RECORDS);
+            if (warp_defects) printf("N3124 INT64 WARP's own float to 64-bit integer defect: %u of 1024 values not counted\n", warp_defects);
+            printf("N3124 INT64 values %u wrong %u\n", (unsigned)(N24_INT64_RECORDS * N24_INT64_OPS), bad);
+        }
+    }
+    return n24_close(&t, bad);
+}
+
+/* VPRTVS, VPRTDS: 16 quads, one per (slice, viewport) of 4 slices and 4 viewports, each viewport with its own scissor; the
+ * vertex or the domain shader (tessellation factor 2) selects both, the pixel shader reads both back. */
+static int n24_layered(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base, int domain) {
+    static const N24Code vs[2] = N24_CODE(vs_layer), ps[2] = N24_CODE(ps_layer), patch[2] = N24_CODE(vs_patch),
+                         hs[2] = N24_CODE(hs_layer), ds[2] = N24_CODE(ds_layer);
+    const char *step = domain ? "VPRTDS" : "VPRTVS";
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {0};
+    unsigned bad = 0;
+    N24 t;
+    if (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
+        !options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation)
+        return n24_not_offered(step, "VPAndRTArrayIndexFromAnyShaderFeedingRasterizer 0");
+    n24_open(&t, step, device, queue, fence, base);
+    ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS);
+    for (UINT f = 0; f < 2; ++f) {
+        const FLOAT zero[4] = {0};
+        const N24Texture target = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UINT, 32, 32, 4, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET, NULL);
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = n24_rtv(&t, &target, 0, 4);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = n24_pipeline(root, domain ? patch[f] : vs[f], ps[f]);
+        N24Read read[4] = {0};
+        D3D12_VIEWPORT viewports[4];
+        D3D12_RECT scissors[4];
+        if (domain) {
+            desc.HS.pShaderBytecode = hs[f].code; desc.HS.BytecodeLength = hs[f].bytes;
+            desc.DS.pShaderBytecode = ds[f].code; desc.DS.BytecodeLength = ds[f].bytes;
+            desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+        }
+        for (UINT v = 0; v < 4; ++v) {
+            const LONG x = (v & 1) * 16, y = (v >> 1) * 16;
+            const D3D12_VIEWPORT viewport = {(float)x, (float)y, 16, 16, 0, 1};
+            const D3D12_RECT scissor = {x + (LONG)v, y, x + 16, y + 16};
+            viewports[v] = viewport; scissors[v] = scissor;
+        }
+        ID3D12PipelineState *pso = n24_graphics(&t, &desc, f ? "dxbc pipeline" : "dxil pipeline");
+        if (!n24_begin(&t)) break;
+        ID3D12GraphicsCommandList_ClearRenderTargetView(t.list, rtv, zero, 0, NULL);
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(t.list, root);
+        ID3D12GraphicsCommandList_SetPipelineState(t.list, pso);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(t.list, 1, &rtv, FALSE, NULL);
+        ID3D12GraphicsCommandList_RSSetViewports(t.list, 4, viewports);
+        ID3D12GraphicsCommandList_RSSetScissorRects(t.list, 4, scissors);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(t.list, domain ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST
+                                                                       : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12GraphicsCommandList_DrawInstanced(t.list, 6, 16, 0, 0);
+        transition(t.list, target.resource, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        for (UINT s = 0; s < 4; ++s) read[s] = n24_copy_out(&t, &target, s);
+        if (!n24_run(&t)) break;
+        for (UINT s = 0; s < 4; ++s) {
+            if (!n24_map(&t, &read[s])) break;
+            for (UINT y = 0; y < 32; ++y)
+                for (UINT x = 0; x < 32; ++x) {
+                    const UINT v = (y / 16) * 2 + x / 16, inst = ((3 - v) << 2) | ((s + 3) & 3);
+                    const int covered = (x & 15) < 12 && (y & 15) >= 4 && (x & 15) >= v;
+                    UINT want = covered ? (inst + 1) | (s + 0x40) << 8 | (v + 0x80) << 16 | 0xAA000000u : 0;
+                    if (g_plant && s == 2 && x == 20 && y == 8) want ^= 1;
+                    const UINT got = n24_word(&read[s], x, y);
+                    if (got != want) n24_wrong(&t, &bad, "colour (instance+1, slice+40h, viewport+80h, AAh)", n24_flavour[f], s, x, y, got, want);
+                }
+        }
+        printf("N3124 %s %s checked, wrong so far %u\n", step, n24_flavour[f], bad);
+    }
+    return n24_close(&t, bad);
+}
+static int n24_layer_vs(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return n24_layered(d, q, f, b, 0); }
+static int n24_layer_ds(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return n24_layered(d, q, f, b, 1); }
+
+/* SREF: a 64x32 D32_FLOAT_S8X24_UINT target cleared to stencil 5Ah, three draws (the reference set on the list is 11h):
+ *   x  0..15  SV_StencilRef, ALWAYS, REPLACE
+ *   x 16..31  SV_StencilRef, GREATER (reference > stored), REPLACE, write mask 0Fh
+ *   x 32..47  control: no SV_StencilRef, the reference of the list is 3Ch
+ *   x 48..63  no draw
+ * The stencil plane is read by the stencil test itself: eight draws with read mask 1 << bit, one slice each. SREFCOPY reads
+ * the plane with CopyTextureRegion instead (plane slice 1), which also needs the driver to copy a stencil plane. */
+static UINT n24_sref_value(UINT x, UINT y) { return (x * 7 + y * 29 + 3) & 255; }
+static UINT n24_sref_want(UINT x, UINT y, UINT *color) {
+    const UINT ref = n24_sref_value(x, y);
+    const int pass = x < 16 || (x < 32 && ref > 0x5A);
+    *color = pass ? ref | 0xAA221100u : x >= 32 && x < 48 ? 0xDD332211u : 0;
+    return x < 16 ? ref : x < 32 ? (pass ? 0x50 | (ref & 15) : 0x5A) : x < 48 ? 0x3C : 0x5A;
+}
+static int n24_stencil(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base, int copy) {
+    static const N24Code vs[2] = N24_CODE(vs_full), sref[2] = N24_CODE(ps_sref), fixed[2] = N24_CODE(ps_const);
+    static const UINT control[4] = {0x11, 0x22, 0x33, 0xDD}, one[4] = {1, 1, 1, 1};
+    static const char *const regions[4] = {"always/replace", "greater/mask 0Fh", "control (reference of the list)", "not drawn"};
+    const char *step = copy ? "SREFCOPY" : "SREF";
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {0};
+    unsigned bad = 0;
+    N24 t;
+    if (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
+        !options.PSSpecifiedStencilRefSupported)
+        return n24_not_offered(step, "PSSpecifiedStencilRefSupported 0");
+    n24_open(&t, step, device, queue, fence, base);
+    ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS);
+    for (UINT f = 0; f < 2; ++f) {
+        const FLOAT zero[4] = {0};
+        const N24Texture color = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UINT, 64, 32, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                             D3D12_RESOURCE_STATE_RENDER_TARGET, NULL);
+        const N24Texture bits = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UINT, 64, 32, 8, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                            D3D12_RESOURCE_STATE_RENDER_TARGET, NULL);
+        const N24Texture depth = n24_texture(&t, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 64, 32, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                             D3D12_RESOURCE_STATE_DEPTH_WRITE, NULL);
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = n24_rtv(&t, &color, 0, 1), dsv = n24_dsv(&t, &depth, DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+        ID3D12PipelineState *pso[3], *test[8] = {0};
+        N24Read color_read, bit_read[8] = {0}, plane = {0};
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = n24_pipeline(root, vs[f], sref[f]);
+        desc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        desc.DepthStencilState.StencilEnable = TRUE;
+        desc.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+        pso[0] = n24_graphics(&t, &desc, f ? "dxbc SV_StencilRef pipeline" : "dxil SV_StencilRef pipeline");
+        desc.PS.pShaderBytecode = fixed[f].code; desc.PS.BytecodeLength = fixed[f].bytes;
+        pso[2] = n24_graphics(&t, &desc, "control pipeline");
+        desc.PS.pShaderBytecode = sref[f].code; desc.PS.BytecodeLength = sref[f].bytes;
+        desc.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_GREATER;
+        desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+        desc.DepthStencilState.StencilWriteMask = 0x0f;
+        pso[1] = n24_graphics(&t, &desc, "SV_StencilRef GREATER pipeline");
+        desc.PS.pShaderBytecode = fixed[f].code; desc.PS.BytecodeLength = fixed[f].bytes;
+        desc.DepthStencilState.StencilWriteMask = 0;
+        desc.DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+        desc.DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
+        for (UINT b = 0; b < 8 && !copy; ++b) {
+            desc.DepthStencilState.StencilReadMask = (UINT8)(1u << b);
+            test[b] = n24_graphics(&t, &desc, "stencil bit pipeline");
+        }
+        if (!n24_begin(&t)) break;
+        ID3D12GraphicsCommandList_ClearRenderTargetView(t.list, rtv, zero, 0, NULL);
+        ID3D12GraphicsCommandList_ClearDepthStencilView(t.list, dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0x5A, 0, NULL);
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(t.list, root);
+        ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(t.list, 0, 4, control, 0);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(t.list, 1, &rtv, FALSE, &dsv);
+        n24_viewport(t.list, 64, 32);
+        for (UINT r = 0; r < 3; ++r) {
+            const D3D12_RECT region = {(LONG)r * 16, 0, (LONG)r * 16 + 16, 32};
+            ID3D12GraphicsCommandList_RSSetScissorRects(t.list, 1, &region);
+            ID3D12GraphicsCommandList_OMSetStencilRef(t.list, r == 2 ? 0x3C : 0x11);
+            ID3D12GraphicsCommandList_SetPipelineState(t.list, pso[r]);
+            ID3D12GraphicsCommandList_DrawInstanced(t.list, 3, 1, 0, 0);
+        }
+        transition(t.list, color.resource, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        color_read = n24_copy_out(&t, &color, 0);
+        if (!copy) {
+            n24_viewport(t.list, 64, 32);
+            ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(t.list, 0, 4, one, 0);
+            ID3D12GraphicsCommandList_OMSetStencilRef(t.list, 0xff);
+            for (UINT b = 0; b < 8; ++b) {
+                const D3D12_CPU_DESCRIPTOR_HANDLE slice = n24_rtv(&t, &bits, b, 1);
+                ID3D12GraphicsCommandList_ClearRenderTargetView(t.list, slice, zero, 0, NULL);
+                ID3D12GraphicsCommandList_OMSetRenderTargets(t.list, 1, &slice, FALSE, &dsv);
+                ID3D12GraphicsCommandList_SetPipelineState(t.list, test[b]);
+                ID3D12GraphicsCommandList_DrawInstanced(t.list, 3, 1, 0, 0);
+            }
+            transition(t.list, bits.resource, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (UINT b = 0; b < 8; ++b) bit_read[b] = n24_copy_out(&t, &bits, b);
+        } else {
+            transition(t.list, depth.resource, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            plane = n24_copy_out(&t, &depth, 1); /* mip 0, slice 0, plane 1 */
+        }
+        if (!n24_run(&t) || !n24_map(&t, &color_read) || (copy && !n24_map(&t, &plane))) break;
+        for (UINT b = 0; b < 8 && !copy; ++b) (void)n24_map(&t, &bit_read[b]);
+        if (FAILED(t.hr)) break;
+        for (UINT y = 0; y < 32; ++y)
+            for (UINT x = 0; x < 64; ++x) {
+                UINT want_color, got = 0, want = n24_sref_want(x, y, &want_color);
+                if (g_plant && x == 9 && y == 17) want ^= 0x40;
+                if (copy) got = plane.data[(SIZE_T)y * plane.pitch + x];
+                else
+                    for (UINT b = 0; b < 8; ++b) got |= (n24_word(&bit_read[b], x, y) & 1) << b;
+                if (got != want) n24_wrong(&t, &bad, regions[x / 16], n24_flavour[f], 0, x, y, got, want);
+                const UINT got_color = n24_word(&color_read, x, y);
+                if (got_color != want_color) n24_wrong(&t, &bad, "colour where the stencil test passed", n24_flavour[f], 0, x, y, got_color, want_color);
+            }
+        printf("N3124 %s %s checked, wrong so far %u\n", step, n24_flavour[f], bad);
+    }
+    return n24_close(&t, bad);
+}
+static int n24_sref(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return n24_stencil(d, q, f, b, 0); }
+static int n24_sref_copy(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return n24_stencil(d, q, f, b, 1); }
+
+/* VP16E, VP16D: sixteen viewports of 16x16 pixels with sixteen scissors, one quad at z 0.25 in each. E: every depth range is
+ * 0.25..0.75. D: viewport i has [i, i + 1 + (i & 1)] / 32, so a range taken from another viewport gives a wrong depth.
+ * The viewport is selected by a geometry shader (always allowed) and, where offered, by the vertex shader. */
+static int n24_viewports(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base, int different) {
+    static const N24Code plain[2] = N24_CODE(vs_plain), gs[2] = N24_CODE(gs_view), direct[2] = N24_CODE(vs_view), ps[2] = N24_CODE(ps_view);
+    static const char *const names[2][2] = {{"dxil, geometry shader", "dxbc, geometry shader"}, {"dxil, vertex shader", "dxbc, vertex shader"}};
+    const char *step = different ? "VP16D" : "VP16E";
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options = {0};
+    D3D12_VIEWPORT viewports[16];
+    D3D12_RECT scissors[16];
+    unsigned bad = 0;
+    float worst = 0;
+    N24 t;
+    (void)ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options));
+    const UINT routes = options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation ? 2 : 1;
+    if (routes == 1) printf("N3124 %s vertex shader: NOT_OFFERED (VPAndRTArrayIndexFromAnyShaderFeedingRasterizer 0), geometry shader only\n", step);
+    for (UINT v = 0; v < 16; ++v) {
+        const LONG x = (v & 3) * 16, y = (v >> 2) * 16;
+        const D3D12_VIEWPORT viewport = {(float)x, (float)y, 16, 16, different ? v / 32.0f : 0.25f,
+                                         different ? (v + 1 + (v & 1)) / 32.0f : 0.75f};
+        const D3D12_RECT scissor = {x + (LONG)(v % 3), y, x + 16, y + 16 - (LONG)(v % 5)};
+        viewports[v] = viewport; scissors[v] = scissor;
+    }
+    n24_open(&t, step, device, queue, fence, base);
+    ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS);
+    for (UINT n = 0; n < routes * 2; ++n) {
+        const UINT f = n & 1, route = n >> 1;
+        const FLOAT zero[4] = {0};
+        const N24Texture color = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UINT, 64, 64, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                             D3D12_RESOURCE_STATE_RENDER_TARGET, NULL);
+        const N24Texture depth = n24_texture(&t, DXGI_FORMAT_D32_FLOAT, 64, 64, 1, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                             D3D12_RESOURCE_STATE_DEPTH_WRITE, NULL);
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = n24_rtv(&t, &color, 0, 1), dsv = n24_dsv(&t, &depth, DXGI_FORMAT_D32_FLOAT);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = n24_pipeline(root, route ? direct[f] : plain[f], ps[f]);
+        N24Read color_read, depth_read;
+        if (!route) { desc.GS.pShaderBytecode = gs[f].code; desc.GS.BytecodeLength = gs[f].bytes; }
+        desc.DepthStencilState.DepthEnable = TRUE;
+        desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        ID3D12PipelineState *pso = n24_graphics(&t, &desc, names[route][f]);
+        if (!n24_begin(&t)) break;
+        ID3D12GraphicsCommandList_ClearRenderTargetView(t.list, rtv, zero, 0, NULL);
+        ID3D12GraphicsCommandList_ClearDepthStencilView(t.list, dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(t.list, root);
+        ID3D12GraphicsCommandList_SetPipelineState(t.list, pso);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(t.list, 1, &rtv, FALSE, &dsv);
+        ID3D12GraphicsCommandList_RSSetViewports(t.list, 16, viewports);
+        ID3D12GraphicsCommandList_RSSetScissorRects(t.list, 16, scissors);
+        ID3D12GraphicsCommandList_IASetPrimitiveTopology(t.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ID3D12GraphicsCommandList_DrawInstanced(t.list, 6, 16, 0, 0);
+        transition(t.list, color.resource, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(t.list, depth.resource, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        color_read = n24_copy_out(&t, &color, 0);
+        depth_read = n24_copy_out(&t, &depth, 0);
+        if (!n24_run(&t) || !n24_map(&t, &color_read) || !n24_map(&t, &depth_read)) break;
+        for (UINT y = 0; y < 64; ++y)
+            for (UINT x = 0; x < 64; ++x) {
+                const UINT v = (y / 16) * 4 + x / 16;
+                const int covered = (x & 15) < 12 && (y & 15) >= 4 && (x & 15) >= v % 3 && (y & 15) < 16 - v % 5;
+                const UINT want = covered ? (16 - v) | (v + 0x40) << 8 | 0xAA770000u : 0;
+                float want_depth = covered ? viewports[v].MinDepth + 0.25f * (viewports[v].MaxDepth - viewports[v].MinDepth) : 1.0f, got_depth;
+                const UINT got = n24_word(&color_read, x, y), got_bits = n24_word(&depth_read, x, y);
+                UINT want_bits;
+                if (g_plant && x == 53 && y == 55) want_depth += 1.0f / 1024;
+                memcpy(&got_depth, &got_bits, 4);
+                memcpy(&want_bits, &want_depth, 4);
+                if (got != want) n24_wrong(&t, &bad, "colour (instance+1, viewport+40h, 77h, AAh)", names[route][f], 0, x, y, got, want);
+                const float error = got_depth > want_depth ? got_depth - want_depth : want_depth - got_depth;
+                if (error <= 1.0f / 4194304) { if (error > worst) worst = error; }
+                else { /* also a NaN */
+                    if (bad < 4) printf("N3124 %s %s: viewport %u depth %.9g want %.9g\n", step, names[route][f], v, got_depth, want_depth);
+                    n24_wrong(&t, &bad, "depth", names[route][f], 0, x, y, got_bits, want_bits);
+                }
+            }
+        printf("N3124 %s %s checked, wrong so far %u, largest accepted depth difference %.3g\n", step, names[route][f], bad, worst);
+    }
+    return n24_close(&t, bad);
+}
+static int n24_viewports_equal(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return n24_viewports(d, q, f, b, 0); }
+static int n24_viewports_different(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return n24_viewports(d, q, f, b, 1); }
+
+/* RRGN: a 32x32 4x R8G8B8A8_UNORM source, four different samples per pixel whose average is a whole number in every channel.
+ * Each case resolves into its own 64x64 texture with 2 mips and 2 slices, filled with a pattern before; every texel of all
+ * four subresources is compared, so a write outside the rectangle is seen. The plain ResolveSubresource comes first: if it is
+ * wrong, the fault is in the source or in the old resolve, not in the region. */
+static UINT n24_resolve_average(UINT x, UINT y) {
+    return (4 * ((x * 3 + y * 5) & 31) + 12) | (4 * x + 6) << 8 | (4 * y + 24) << 16 | 218u << 24;
+}
+static UINT n24_resolve_fill(UINT subresource, UINT x, UINT y) { return 0x01020304u * (subresource + 1) + x * 0x010307u + y * 0x030b05u; }
+static int n24_resolve(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    static const N24Code vs[2] = N24_CODE(vs_full), ps[2] = N24_CODE(ps_samples);
+    static const struct { const char *name; UINT subresource, x, y; int rect; D3D12_RECT source; } cases[] = {
+        {"control: ResolveSubresource", 1, 0, 0, -1, {0, 0, 32, 32}},
+        {"whole, no rectangle, mip 1", 1, 0, 0, 0, {0, 0, 32, 32}},
+        {"rectangle (5,3)-(21,18) to (9,12)", 0, 9, 12, 1, {5, 3, 21, 18}},
+        {"rectangle (16,0)-(32,32) to (48,32) of slice 1", 2, 48, 32, 1, {16, 0, 32, 32}},
+        {"one pixel (31,31) to (1,30) of mip 1, slice 1", 3, 1, 30, 1, {31, 31, 32, 32}}};
+    ID3D12GraphicsCommandList1 *list1 = NULL;
+    ID3D12PipelineState *pso[4];
+    const FLOAT zero[4] = {0};
+    unsigned bad = 0;
+    N24 t;
+    n24_open(&t, "RRGN", device, queue, fence, base);
+    ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS);
+    const N24Texture source = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UNORM, 32, 32, 1, 1, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET, NULL);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = n24_rtv(&t, &source, 0, 1);
+    for (UINT s = 0; s < 4; ++s) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = n24_pipeline(root, vs[0], ps[0]);
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 4; desc.SampleMask = 1u << s;
+        pso[s] = n24_graphics(&t, &desc, "source pipeline");
+    }
+    if (n24_begin(&t)) {
+        ID3D12GraphicsCommandList_ClearRenderTargetView(t.list, rtv, zero, 0, NULL);
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(t.list, root);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(t.list, 1, &rtv, FALSE, NULL);
+        n24_viewport(t.list, 32, 32);
+        for (UINT s = 0; s < 4; ++s) {
+            const UINT constants[4] = {s};
+            ID3D12GraphicsCommandList_SetPipelineState(t.list, pso[s]);
+            ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(t.list, 0, 4, constants, 0);
+            ID3D12GraphicsCommandList_DrawInstanced(t.list, 3, 1, 0, 0);
+        }
+        transition(t.list, source.resource, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        (void)n24_run(&t);
+    }
+    for (UINT c = 0; c < sizeof(cases) / sizeof(cases[0]) && SUCCEEDED(t.hr); ++c) {
+        const N24Texture target = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 2, 2, 1, D3D12_RESOURCE_FLAG_NONE,
+                                              D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[4];
+        N24Read read[4] = {0};
+        UINT64 bytes = 0;
+        D3D12_RECT rect = cases[c].source;
+        const unsigned before = bad;
+        ID3D12Device_GetCopyableFootprints(device, &target.desc, 0, 4, 0, footprints, NULL, NULL, &bytes);
+        ID3D12Resource *upload = n24_buffer(&t, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        unsigned char *mapped = NULL;
+        if (SUCCEEDED(t.hr) && n24_ok(&t, ID3D12Resource_Map(upload, 0, NULL, (void **)&mapped), "map upload")) {
+            for (UINT s = 0; s < 4; ++s)
+                for (UINT y = 0; y < footprints[s].Footprint.Height; ++y)
+                    for (UINT x = 0; x < footprints[s].Footprint.Width; ++x) {
+                        const UINT value = n24_resolve_fill(s, x, y);
+                        memcpy(mapped + footprints[s].Offset + (SIZE_T)y * footprints[s].Footprint.RowPitch + x * 4u, &value, 4);
+                    }
+            ID3D12Resource_Unmap(upload, 0, NULL);
+        }
+        if (!n24_begin(&t)) break;
+        for (UINT s = 0; s < 4; ++s) {
+            D3D12_TEXTURE_COPY_LOCATION from = {upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, to = {target.resource, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            from.PlacedFootprint = footprints[s];
+            to.SubresourceIndex = s;
+            ID3D12GraphicsCommandList_CopyTextureRegion(t.list, &to, 0, 0, 0, &from, NULL);
+        }
+        transition(t.list, target.resource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        if (cases[c].rect < 0)
+            ID3D12GraphicsCommandList_ResolveSubresource(t.list, target.resource, cases[c].subresource, source.resource, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+        else {
+            if (!n24_ok(&t, ID3D12GraphicsCommandList_QueryInterface(t.list, &IID_ID3D12GraphicsCommandList1, (void **)&list1),
+                        "ID3D12GraphicsCommandList1")) break;
+            ID3D12GraphicsCommandList1_ResolveSubresourceRegion(list1, target.resource, cases[c].subresource, cases[c].x, cases[c].y,
+                source.resource, 0, cases[c].rect ? &rect : NULL, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOLVE_MODE_AVERAGE);
+            ID3D12GraphicsCommandList1_Release(list1);
+        }
+        transition(t.list, target.resource, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        for (UINT s = 0; s < 4; ++s) read[s] = n24_copy_out(&t, &target, s);
+        if (!n24_run(&t)) { printf("N3124 RRGN %s: did not run\n", cases[c].name); break; }
+        for (UINT s = 0; s < 4 && n24_map(&t, &read[s]); ++s)
+            for (UINT y = 0; y < footprints[s].Footprint.Height; ++y)
+                for (UINT x = 0; x < footprints[s].Footprint.Width; ++x) {
+                    const int inside = s == cases[c].subresource && x >= cases[c].x && y >= cases[c].y &&
+                                       x < cases[c].x + (UINT)(rect.right - rect.left) && y < cases[c].y + (UINT)(rect.bottom - rect.top);
+                    UINT want = inside ? n24_resolve_average(x - cases[c].x + (UINT)rect.left, y - cases[c].y + (UINT)rect.top)
+                                       : n24_resolve_fill(s, x, y);
+                    if (g_plant && c == 2 && s == 0 && x == 8 && y == 12) want ^= 0x100;
+                    const UINT got = n24_word(&read[s], x, y);
+                    if (got != want) n24_wrong(&t, &bad, inside ? "inside" : "OUTSIDE, must be unchanged", cases[c].name, s, x, y, got, want);
+                }
+        printf("N3124 RRGN %s: %s\n", cases[c].name, bad == before ? "right" : "wrong");
+        if (!c && bad) { puts("N3124 RRGN: the control is wrong, the region is not judged"); break; }
+    }
+    return n24_close(&t, bad);
+}
+
+/* RRGNDEP: ResolveSubresourceRegion of depth in the mode this driver offers for it, DECOMPRESS: a 4x R32_TYPELESS/D32_FLOAT
+ * texture into another one of the same kind that was cleared to 1; every sample is read by a compute shader. */
+static int n24_resolve_depth(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    static const N24Code vs[2] = N24_CODE(vs_full), ps[2] = N24_CODE(ps_depth), cs[2] = N24_CODE(cs_samples);
+    static const char *const names[2] = {"control: source", "decompressed copy"};
+    ID3D12GraphicsCommandList1 *list1 = NULL;
+    ID3D12PipelineState *pso[4];
+    N24Texture depth[2];
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv[2];
+    ID3D12Resource *output[2];
+    N24Read read[2] = {0};
+    unsigned bad = 0;
+    N24 t;
+    n24_open(&t, "RRGNDEP", device, queue, fence, base);
+    ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS), *compute_root = n24_root(&t, N24_ROOT_TEXTURE);
+    ID3D12DescriptorHeap *heap = n24_heap(&t, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2);
+    ID3D12PipelineState *reader = n24_compute(&t, compute_root, cs[0], "sample reader pipeline");
+    for (UINT i = 0; i < 2; ++i) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view = {DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+        depth[i] = n24_texture(&t, DXGI_FORMAT_R32_TYPELESS, 32, 32, 1, 1, 4, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                               D3D12_RESOURCE_STATE_DEPTH_WRITE, NULL);
+        dsv[i] = n24_dsv(&t, &depth[i], DXGI_FORMAT_D32_FLOAT);
+        if (SUCCEEDED(t.hr)) ID3D12Device_CreateShaderResourceView(device, depth[i].resource, &view,
+                                                                  n24_handle(&t, heap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, i));
+        output[i] = n24_buffer(&t, D3D12_HEAP_TYPE_DEFAULT, 16384, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        read[i].bytes = 16384; read[i].pitch = 128;
+        read[i].buffer = n24_buffer(&t, D3D12_HEAP_TYPE_READBACK, 16384, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    for (UINT s = 0; s < 4; ++s) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = n24_pipeline(root, vs[0], ps[0]);
+        desc.NumRenderTargets = 0; desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+        desc.DSVFormat = DXGI_FORMAT_D32_FLOAT; desc.DepthStencilState.DepthEnable = TRUE;
+        desc.SampleDesc.Count = 4; desc.SampleMask = 1u << s;
+        pso[s] = n24_graphics(&t, &desc, "depth source pipeline");
+    }
+    if (n24_begin(&t) && n24_ok(&t, ID3D12GraphicsCommandList_QueryInterface(t.list, &IID_ID3D12GraphicsCommandList1, (void **)&list1),
+                                "ID3D12GraphicsCommandList1")) {
+        for (UINT i = 0; i < 2; ++i) ID3D12GraphicsCommandList_ClearDepthStencilView(t.list, dsv[i], D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL);
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(t.list, root);
+        ID3D12GraphicsCommandList_OMSetRenderTargets(t.list, 0, NULL, FALSE, &dsv[0]);
+        n24_viewport(t.list, 32, 32);
+        for (UINT s = 0; s < 4; ++s) {
+            const UINT constants[4] = {s};
+            ID3D12GraphicsCommandList_SetPipelineState(t.list, pso[s]);
+            ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(t.list, 0, 4, constants, 0);
+            ID3D12GraphicsCommandList_DrawInstanced(t.list, 3, 1, 0, 0);
+        }
+        transition(t.list, depth[0].resource, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        transition(t.list, depth[1].resource, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        ID3D12GraphicsCommandList1_ResolveSubresourceRegion(list1, depth[1].resource, 0, 0, 0, depth[0].resource, 0, NULL,
+                                                            DXGI_FORMAT_D32_FLOAT, D3D12_RESOLVE_MODE_DECOMPRESS);
+        transition(t.list, depth[0].resource, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        transition(t.list, depth[1].resource, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ID3D12GraphicsCommandList_SetComputeRootSignature(t.list, compute_root);
+        ID3D12GraphicsCommandList_SetPipelineState(t.list, reader);
+        ID3D12GraphicsCommandList_SetDescriptorHeaps(t.list, 1, &heap);
+        for (UINT i = 0; i < 2; ++i) {
+            D3D12_GPU_DESCRIPTOR_HANDLE table;
+            ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap, &table);
+            table.ptr += (UINT64)i * ID3D12Device_GetDescriptorHandleIncrementSize(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(t.list, 1, ID3D12Resource_GetGPUVirtualAddress(output[i]));
+            ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(t.list, 2, table);
+            ID3D12GraphicsCommandList_Dispatch(t.list, 4, 4, 1);
+            transition(t.list, output[i], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            ID3D12GraphicsCommandList_CopyBufferRegion(t.list, read[i].buffer, 0, output[i], 0, 16384);
+        }
+        ID3D12GraphicsCommandList1_Release(list1);
+        (void)n24_run(&t);
+        for (UINT i = 0; i < 2 && n24_map(&t, &read[i]); ++i)
+            for (UINT s = 0; s < 4; ++s)
+                for (UINT y = 0; y < 32; ++y)
+                    for (UINT x = 0; x < 32; ++x) {
+                        const float value = (y * 32 + x + 1 + 1024 * s) / 8192.0f;
+                        UINT want;
+                        memcpy(&want, &value, 4);
+                        if (g_plant && i == 1 && s == 3 && x == 7 && y == 11) want ^= 1u << 20;
+                        const UINT got = n24_word(&read[i], x, s * 32 + y);
+                        if (got != want) n24_wrong(&t, &bad, "depth, slice = sample", names[i], s, x, y, got, want);
+                    }
+    }
+    return n24_close(&t, bad);
+}
+
 static const struct { const char *name; probe_step step; } named_steps[] = {
+    /* the N3124 group: these eight first, run_named counts on it */
+    {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
+    {"VP16E", n24_viewports_equal}, {"VP16D", n24_viewports_different}, {"RRGN", n24_resolve}, {"RRGNDEP", n24_resolve_depth},
+    {"SREFCOPY", n24_sref_copy},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
@@ -10481,6 +11335,26 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"C42G", step_c42g}, {"C42H", step_c42h}, {"C42J", step_c42j}, {"C42K", step_c42k}, {"C42L", step_c42l},
     {"C42M", step_c42m}, {"C42N", step_c42n}, {"C47B", c47_binding_tier2}, {"SRV1", srv1_buffer_views}, {"SRV2", srv2_view_offsets},
     {"C44A", step_c44a}, {"C44B", step_c44b}, {"C48A", step_c48a}, {"C49A", c49_typed_uav_loads}, {"C50A", step_c50a}, {"C51A", step_c51a}, {"C52A", step_c52a}, {"C53A", step_c53a}, {"C57A", step_c57a}, {"C58A", step_c58a}, {"C59A", step_c59a}, {"C59B", step_c59b}, {"C60A", step_c60a}, {"C61A", step_c61a}, {"C61B", step_c61b}, {"C61C", step_c61c}, {"C61D", step_c61d}, {"C62A", step_c62a}};
+/* the steps named by argv[from...]; the word N3124 stands for its group */
+static void run_named(IDXGIAdapter1 *adapter, int argc, char **argv, int from) {
+    enum { GROUP = 8 };
+    for (int b = from; b < argc; ++b)
+        if (!strcmp(argv[b], "plant")) g_plant = 1;
+    for (int b = from; b < argc; ++b) {
+        if (!strcmp(argv[b], "N3124")) {
+            unsigned count[3] = {0};
+            for (unsigned i = 0; i < GROUP; ++i) {
+                const int result = run_isolated(adapter, named_steps[i].name, named_steps[i].step);
+                ++count[result == N24_PASS || result == N24_NOT_OFFERED ? result : N24_FAIL];
+            }
+            printf("AGX_D3D12_N3124: %s pass=%u fail=%u not_offered=%u of %u\n", count[N24_FAIL] ? "FAIL" : count[N24_NOT_OFFERED] ? "INCOMPLETE" : "PASS",
+                   count[N24_PASS], count[N24_FAIL], count[N24_NOT_OFFERED], (unsigned)GROUP);
+            continue;
+        }
+        for (unsigned i = 0; i < sizeof(named_steps) / sizeof(named_steps[0]); ++i)
+            if (!strcmp(argv[b], named_steps[i].name)) (void)run_isolated(adapter, named_steps[i].name, named_steps[i].step);
+    }
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0); /* EXP1368: a crash lost every buffered line */
     SetUnhandledExceptionFilter(crash_dump);
@@ -10495,13 +11369,13 @@ int main(int argc, char **argv) {
         if (strcmp(argv[a], "warp")) continue;
         ID3D12Debug *debug = NULL;
         IDXGIFactory4 *factory4 = NULL;
-        if (SUCCEEDED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void **)&debug))) ID3D12Debug_EnableDebugLayer(debug);
+        int layer = 1; /* "warp nodebug ...": as on a machine without the debug layer */
+        for (int b = a + 1; b < argc; ++b) layer = layer && strcmp(argv[b], "nodebug");
+        if (layer && SUCCEEDED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void **)&debug))) ID3D12Debug_EnableDebugLayer(debug);
         if (FAILED(IDXGIFactory1_QueryInterface(factory, &IID_IDXGIFactory4, (void **)&factory4)) ||
             FAILED(IDXGIFactory4_EnumWarpAdapter(factory4, &IID_IDXGIAdapter1, (void **)&adapter))) { puts("WARP unavailable"); return 1; }
         g_warp = 1;
-        for (int b = a + 1; b < argc; ++b)
-            for (unsigned i = 0; i < sizeof(named_steps) / sizeof(named_steps[0]); ++i)
-                if (!strcmp(argv[b], named_steps[i].name)) (void)run_isolated(adapter, named_steps[i].name, named_steps[i].step);
+        run_named(adapter, argc, argv, a + 1);
         return 0;
     }
     for (UINT i = 0; IDXGIFactory1_EnumAdapters1(factory, i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
@@ -10514,10 +11388,7 @@ int main(int argc, char **argv) {
                 if (!strcmp(argv[a], "teardown")) return teardown(adapter, argv[a + 1]);
             for (int a = 1; a < argc; ++a) {
                 if (strcmp(argv[a], "only")) continue;
-                for (int b = a + 1; b < argc; ++b)
-                    for (unsigned i = 0; i < sizeof(named_steps) / sizeof(named_steps[0]); ++i)
-                        if (!strcmp(argv[b], named_steps[i].name))
-                            (void)run_isolated(adapter, named_steps[i].name, named_steps[i].step);
+                run_named(adapter, argc, argv, a + 1);
                 return 0;
             }
             hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0,
