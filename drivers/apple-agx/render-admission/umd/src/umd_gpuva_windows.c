@@ -1154,9 +1154,13 @@ static void copy_escape_gate_account(ADMISSION_UMD_DEVICE *device, UINT operatio
 /* An escape may wait 3 s in the kernel, whether it then copies or answers
  * busy. One budget covers a whole transfer call, however many slots and
  * escapes it has: once this much time went into waiting, the rest of the call
- * asks without waiting and the first busy answer ends it. So a call waits at
- * most the budget and one kernel wait. */
+ * asks without a kernel wait. Then the first busy answer ends a copy that may
+ * fail (CopyMayMiss: a presentation upload, a poll). Any other copy asks
+ * again for the grace: the kernel's paging is often busy for a moment, and
+ * that must not cost the device. A kernel that stays busy so costs a call the
+ * budget, one kernel wait and one grace. */
 #define ADMISSION_UMD_COPY_BUSY_BUDGET_MS 4000u
+#define ADMISSION_UMD_COPY_BUSY_GRACE_MS 250u
 /* An escape that took this long waited; a shorter one is work, not counted. */
 #define ADMISSION_UMD_COPY_BUSY_WAITED_MS 100u
 /* A kernel that answers busy without waiting must not be polled forever. */
@@ -1229,18 +1233,30 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
         device->Adapter->RuntimeAdapter.handle,&request);
   }
   UINT attempts = 1u;
+  ULONGLONG grace = 0ULL;
   while (SUCCEEDED(status) && (payload->Reserved & APPLE_AGX_G3_COPY_RESULT_BUSY)) {
     const ULONGLONG answered = GetTickCount64();
     device->CopyBusySpent += answered - asked;
     asked = answered;
-    if (attempts == ADMISSION_UMD_COPY_BUSY_ATTEMPTS || device->CopyNoWait ||
+    if (attempts >= ADMISSION_UMD_COPY_BUSY_ATTEMPTS || device->CopyNoWait ||
         (ask & APPLE_AGX_G3_COPY_FLAG_NOWAIT) ||
         device->CopyBusySpent >= ADMISSION_UMD_COPY_BUSY_BUDGET_MS) {
-      device->CopyBusy = TRUE;
-      status = DXGI_ERROR_DEVICE_HUNG;
-      break;
+      if (device->CopyNoWait || device->CopyMayMiss ||
+          (grace && answered >= grace)) {
+        device->CopyBusy = TRUE;
+        status = DXGI_ERROR_DEVICE_HUNG;
+        break;
+      }
+      if (!grace) {
+        grace = answered + ADMISSION_UMD_COPY_BUSY_GRACE_MS;
+        ++device->CopyBusyRetries;
+      }
+      ask |= APPLE_AGX_G3_COPY_FLAG_NOWAIT;
+      Sleep(1u);
+    } else {
+      ++device->CopyBusyRetries;
     }
-    ++attempts; ++device->CopyBusyRetries;
+    ++attempts;
     payload->Reserved = ask;
     status = device->KernelCallbacks->pfnEscapeCb(
         device->Adapter->RuntimeAdapter.handle,&request);
@@ -2050,7 +2066,9 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
       }
     }
   }
-  if(!success) {
+  /* A poll that found the kernel busy is no failure: it left no trace here
+   * and must stay cheap. */
+  if(!success && !(device->CopyBusy && device->CopyNoWait)) {
     /* The last value is what the kernel answered the last escape. */
     UINT values[10]={step,(UINT)download,(UINT)(slot->CanonicalGpuVa>>32),
         (UINT)slot->CanonicalGpuVa,(UINT)slot->Bytes,(UINT)lock_hr,
@@ -2113,7 +2131,10 @@ static int upload_slot(ADMISSION_UMD_DEVICE *device,
  * whole. */
 static int upload_presentation_slot(ADMISSION_UMD_DEVICE *device,
                                     ADMISSION_UMD_SCREEN_BUFFER *slot) {
-  if(upload_slot(device,slot,NULL,NULL)) return 1;
+  device->CopyMayMiss=TRUE;
+  const int sent=upload_slot(device,slot,NULL,NULL);
+  device->CopyMayMiss=FALSE;
+  if(sent) return 1;
   if(!device->CopyBusy || device->DrawTerminal) return 0;
   device->CopyBusy=FALSE;
   device->GpuvaFailure=S_OK;
@@ -2311,6 +2332,7 @@ int AdmissionUmdGpuvaPrepareDirectMap(ADMISSION_UMD_DEVICE *device,
   if(slot->UploadMissed) {
     if(!upload_presentation_slot(device,slot)) return 0;
     if(slot->UploadMissed) return 1;
+    device->CopyBusySpent=0ULL; /* this one must not fail for the upload's waits */
   }
   return download_slot(device,slot,NULL,NULL);
 }

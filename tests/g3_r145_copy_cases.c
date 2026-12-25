@@ -376,8 +376,20 @@ static void r145_copy_cases(void) {
   assert(q->Reserved==APPLE_AGX_G3_COPY_RESULT_BUSY && q->Data[0]==0xcd && !r145_references);
   /* and at once when the caller cannot wait. */
   q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER|APPLE_AGX_G3_COPY_FLAG_NOWAIT; replay_delay_calls=0;
+  a.G3CopyTransferFailureClaim=0; /* such a poll takes no one-shot failure receipt */
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_SUCCESS && !replay_delay_calls);
   assert(q->Reserved==APPLE_AGX_G3_COPY_RESULT_BUSY && q->Data[0]==0xcd && !r145_references);
+  assert(!a.G3CopyTransferFailureClaim);
+  /* The request comes from user mode: a bit without a meaning is refused. */
+  { static const UINT unknown[]={0x2u,0x80u,0x800u,0x10000u,0x80000000u};
+    replay_paging_pending=0;
+    for(UINT i=0;i<sizeof(unknown)/sizeof(unknown[0]);++i) {
+      q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER|unknown[i];
+      assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER);
+    }
+    q->Reserved=0; q->Reserved2=1;
+    assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER);
+    q->Reserved2=0; assert(q->Data[0]==0xcd && !r145_references); }
   /* A permanent refusal stays a failure. */
   q->Reserved=APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER; ++q->ProcessGeneration; replay_paging_pending=0;
   assert(AdmissionDdiEscape(&a,&escape)==STATUS_INVALID_PARAMETER);

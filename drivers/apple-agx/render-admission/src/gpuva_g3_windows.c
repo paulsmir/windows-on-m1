@@ -2432,6 +2432,9 @@ NTSTATUS AdmissionGpuvaG3CopyEscape(ADMISSION_CONTEXT *adapter,
   BOOLEAN pagingSnapshotCaptured = FALSE, leafHistoryCaptured = FALSE;
   ULONG predicate=0u, operation=MAXULONG;
   BOOLEAN isQuery=FALSE;
+  /* A poll (NOWAIT) answered busy: a momentary state that the caller expects.
+   * It takes none of the one-shot failure receipts below. */
+  BOOLEAN polled=FALSE;
   NTSTATUS status=STATUS_INVALID_PARAMETER;
   UINT wait_ms;
   ULONGLONG deadline;
@@ -2679,7 +2682,10 @@ Unlock:
     if(ticks>w->MaxTicks){w->MaxTicks=ticks;w->MaxIterations=pte_wait;}
     InterlockedExchange(&adapter->G3PteWaitDirty,1);
   }
-  if (predicate == 62u && q != NULL &&
+  polled = status == STATUS_DEVICE_BUSY &&
+      (q->Reserved & APPLE_AGX_G3_COPY_FLAG_NOWAIT) != 0u &&
+      AppleAgxG3CopyAnswersBusy(predicate, q->Reserved);
+  if (predicate == 62u && !polled &&
       InterlockedCompareExchange(&gCopyPagingQuiescenceClaimed, 1, 0) == 0) {
     KIRQL oldIrql;
     pagingSnapshot.Version = 1u;
@@ -2711,7 +2717,7 @@ Unlock:
     KeReleaseSpinLock(&adapter->PagingLock, oldIrql);
     pagingSnapshotCaptured = TRUE;
   }
-  if (predicate && q &&
+  if (predicate && !polled &&
       (q->Operation==APPLE_AGX_G3_COPY_UPLOAD ||
        q->Operation==APPLE_AGX_G3_COPY_DOWNLOAD) &&
       InterlockedCompareExchange(&adapter->G3CopyTransferFailureClaim,1,0)==0) {
@@ -2789,7 +2795,7 @@ Unlock:
   }
   if(isQuery && predicate) {
     captureAttempted=TRUE;
-    captured=AdmissionG3CaptureCopyQueryFailure(adapter,p,context,q,predicate,status,
+    captured=!polled && AdmissionG3CaptureCopyQueryFailure(adapter,p,context,q,predicate,status,
         TRUE,first,length,&walk,allocation);
   }
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)

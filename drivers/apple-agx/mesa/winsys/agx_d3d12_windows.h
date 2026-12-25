@@ -432,6 +432,9 @@ HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *Owner, const AGX_D3D12_TEXTURE
  * rects; buffers: [left, right) elements). */
 HRESULT AgxD3d12OwnerClearUav(AGX_D3D12_OWNER *Owner, const AGX_D3D12_UAV *Uav, const void *Values, int Float,
                               const RECT *Rects, unsigned RectCount);
+/* The next compute work runs after every command recorded so far: open draws
+ * are submitted first (it ends their render pass). Nothing without draws. */
+void AgxD3d12OwnerAfterEarlierWork(AGX_D3D12_OWNER *Owner);
 /* C11 (D3D12-C11-queries.md): a query heap of Gallium queries created on
  * first use -- HeapType 0 occlusion (OCCLUSION_COUNTER, and
  * OCCLUSION_PREDICATE for binary occlusion), 1 timestamp (TIMESTAMP),

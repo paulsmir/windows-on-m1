@@ -4120,6 +4120,7 @@ struct AgxD3d12ClearUav {
     AgxD3d12Descriptor view;
     UINT values[4]; /* UINTs, or FLOAT bits when is_float */
     UINT is_float;
+    UINT marker_out; /* WriteBufferImmediate: only after all earlier commands completed */
     UINT rects;
     RECT rect[kClearRects];
 };
@@ -4236,6 +4237,7 @@ struct AgxD3d12CommandList {
     /* OV2: a ResourceBarrier of this recording was not logged (logging off
      * when recorded, or the log could not grow): its executions never pair */
     UINT job_barriers_lost;
+    UINT immediates, immediates_out; /* receipt: WriteBufferImmediate values, MARKER_OUT ones */
 };
 /* EXP1363: creating/resetting a list makes the runtime set its default
  * state (topology, viewports, scissors, blend factor, stencil ref, PSO,
@@ -4291,7 +4293,11 @@ static VOID APIENTRY DestroyCommandList(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDLIST 
 }
 static VOID APIENTRY CloseCommandList(D3D12DDI_HCOMMANDLIST handle) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
-    if (list) list->closed = 1;
+    if (!list) return;
+    list->closed = 1;
+    if (!list->immediates) return;
+    const UINT receipt[] = {0u, list->immediates, list->immediates_out};
+    AdmissionUmdDiagnostic("measure-d3d12-write-immediate", S_OK, receipt, 3);
 }
 static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12DDIARG_RESETCOMMANDLIST *) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -4302,6 +4308,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     memset(list->barriers, 0, sizeof(list->barriers));
     list->job_barrier_count = 0;
     list->job_barriers_lost = 0;
+    list->immediates = list->immediates_out = 0;
     list->state = 0;
     list->pso = nullptr;
     list->compute_root = nullptr;
@@ -4557,10 +4564,16 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     r.height = height;
 }
 /* WriteBufferImmediate: each value is a raw one-word UAV clear, one 32-bit
- * store of the GPU in list order. The marker modes only relax that order. */
+ * store of the GPU. DEFAULT behaves as a copy: like every copy and dispatch of
+ * this driver it goes into the compute batch, in order with those, and may
+ * land before draws of the list that no barrier or resource ties to it.
+ * MARKER_IN promises only that earlier commands have started, which it treats
+ * the same. MARKER_OUT waits for all earlier commands (marker_out).
+ * measure-d3d12-write-immediate: {refusal, values, done} at a refusal,
+ * {0, values, MARKER_OUT ones} when a list that has any is closed. */
 static VOID APIENTRY WriteBufferImmediate(D3D12DDI_HCOMMANDLIST handle, UINT count,
                                           const D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 *params,
-                                          const D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 *) {
+                                          const D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 *modes) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list || !count) return;
     UINT refusal = params ? 0u : 1u, done = 0;
@@ -4579,8 +4592,12 @@ static VOID APIENTRY WriteBufferImmediate(D3D12DDI_HCOMMANDLIST handle, UINT cou
         clear.view.offset = offset;
         clear.view.bytes = 4;
         clear.values[0] = clear.values[1] = clear.values[2] = clear.values[3] = params[done].Value;
+        clear.marker_out = modes && modes[done] == D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        ++list->immediates;
+        list->immediates_out += clear.marker_out;
     }
 #else
+    (void)modes;
     if (!refusal) refusal = 2u;
 #endif
     if (!refusal) return;
@@ -7799,6 +7816,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 const AgxD3d12ClearUav &clear = command.clear_uav;
                 AGX_D3D12_BUFFER buffer = {};
                 AGX_D3D12_UAV uav = {};
+                if (clear.marker_out) AgxD3d12OwnerAfterEarlierWork(owner);
                 hr = DescriptorUav(clear.view, &buffer, &uav)
                          ? AgxD3d12OwnerClearUav(owner, &uav, clear.values, static_cast<int>(clear.is_float),
                                                  clear.rects ? clear.rect : nullptr, clear.rects)

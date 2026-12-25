@@ -42,19 +42,20 @@ struct D3D12DDI_HANDLE_AND_TYPE { void *Handle; int Type; };
 struct D3D12DDIARG_OFFERRESOURCES { UINT NumObjects; const D3D12DDI_HANDLE_AND_TYPE *pObjects; };
 struct D3D12DDIARG_RECLAIMRESOURCES_0001 { UINT NumObjects; const D3D12DDI_HANDLE_AND_TYPE *pObjects; BOOL *pDiscarded; UINT WaitMask; };
 struct D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 { UINT64 Dst; UINT32 Value; };
-enum D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 { MODE };
+enum D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 { D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_DEFAULT, D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT };
 struct AgxD3d12Heap { UINT64 gpuva, bytes; bool native; };
 struct AgxD3d12Device { AgxD3d12Heap *heap; };
 struct AgxD3d12Resource { AgxD3d12Heap *heap; int type; UINT width, height, levels, layers; };
 struct AgxD3d12Descriptor { UINT kind; AgxD3d12Heap *heap; UINT64 offset, bytes; };
-struct AgxD3d12ClearUav { AgxD3d12Descriptor view; UINT values[4], is_float, rects; };
+struct AgxD3d12ClearUav { AgxD3d12Descriptor view; UINT values[4], is_float, marker_out, rects; };
 struct AgxD3d12Resolve { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, src_layer; DXGI_FORMAT format; UINT dst_x, dst_y, src_x, src_y, width, height; };
 struct AgxD3d12TextureRegionCopy { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, dst_x, dst_y, src_level, src_layer, src_x, src_y, width, height, layers; };
 struct AgxD3d12Command { UINT kind; AgxD3d12ClearUav clear_uav; AgxD3d12Resolve resolve; AgxD3d12TextureRegionCopy region_copy; };
-struct AgxD3d12CommandList { AgxD3d12Device *device; UINT commands; AgxD3d12Command command[8]; };
+struct AgxD3d12CommandList { AgxD3d12Device *device; UINT closed, commands, immediates, immediates_out; AgxD3d12Command command[8]; };
 static UINT errors;
 static void ListError(AgxD3d12CommandList *, HRESULT) { ++errors; }
-static void AdmissionUmdDiagnostic(const char *, HRESULT, const UINT *, UINT) {}
+static UINT told[3];
+static void AdmissionUmdDiagnostic(const char *, HRESULT, const UINT *v, UINT n) { if (n == 3) memcpy(told, v, 12); }
 static void ResidencyReceipt(const char *, UINT, const D3D12DDI_HANDLE_AND_TYPE *) {}
 static AgxD3d12Command *AppendCommand(AgxD3d12CommandList *l) {
   AgxD3d12Command *c = &l->command[l->commands++]; memset(c, 0, sizeof(*c)); return c; }
@@ -62,6 +63,7 @@ static AgxD3d12Heap *HeapAt(AgxD3d12Device *d, UINT64 va, UINT64 *offset) {
   if (va < d->heap->gpuva || va >= d->heap->gpuva + d->heap->bytes) return nullptr;
   *offset = va - d->heap->gpuva; return d->heap; }
 OFFER
+CLOSE
 LISTS
 int main() {
   BOOL lost[2] = {7, 7}; D3D12DDIARG_RECLAIMRESOURCES_0001 r = {2, nullptr, lost, 9}; D3D12DDIARG_OFFERRESOURCES o = {2, nullptr};
@@ -69,7 +71,10 @@ int main() {
   AgxD3d12Heap heap = {0x10000, 0x100, true}, target = {0x20000, 0x100, true}; AgxD3d12Device device = {&heap};
   static AgxD3d12CommandList list; list.device = &device; D3D12DDI_HCOMMANDLIST h = {&list};
   D3D12DDI_WRITEBUFFERIMMEDIATE_PARAMETER_0032 w[2] = {{0x10004, 11}, {0x100fc, 22}};
-  WriteBufferImmediate(h, 2, w, nullptr);
+  D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 modes[2] = {D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+  WriteBufferImmediate(h, 2, w, modes);
+  assert(!list.command[0].clear_uav.marker_out && list.command[1].clear_uav.marker_out);
+  CloseCommandList(h); assert(list.closed && told[0] == 0 && told[1] == 2 && told[2] == 1);
   assert(!errors && list.commands == 2);
   for (UINT i = 0; i < 2; ++i) {
     const AgxD3d12Command &c = list.command[i];
@@ -102,6 +107,8 @@ class ListWrites(unittest.TestCase):
         source = PROGRAM.replace('\nOFFER\n', '\n' + cut('static HRESULT APIENTRY OfferResources(', '/* C2a (D3D12-C plan'), 1)
         source = source.replace('\nLISTS\n', '\n' + cut('static VOID APIENTRY ResolveSubresourceRegion(',
                                              'static_assert(std::is_same_v<decltype(&ResolveSubresourceRegion)'), 1)
+        source = source.replace('\nCLOSE\n', '\n' + cut('static VOID APIENTRY CloseCommandList(',
+                                                          'static VOID APIENTRY ResetCommandList('), 1)
         with tempfile.TemporaryDirectory() as tmp:
             path, binary = Path(tmp) / 'case.cpp', Path(tmp) / 'case'
             path.write_text(source)

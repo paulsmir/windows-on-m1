@@ -3955,6 +3955,23 @@ extern "C" void AgxD3d12OwnerResolveAfterDraw(AGX_D3D12_OWNER *owner) {
 
 #endif
 
+/* WriteBufferImmediate MARKER_OUT (agx_d3d12_windows.h). A compute batch is
+ * ordered against a render batch only through the resources they share, and a
+ * marker shares none with the draws: submit them. Its own batch is marked as
+ * foreign, so that OV2 does not run it beside the renders before it. */
+extern "C" void AgxD3d12OwnerAfterEarlierWork(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context) return;
+#if defined(AGX_D3D12_OWNER_OV3)
+  owner_resolve_drain(owner, kResolveDrainNative);
+#endif
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  if (AgxWin32AsahiContextOpenRenders(owner->Context))
+#endif
+    owner->Context->flush(owner->Context, NULL, 0);
+  owner_job_foreign(); /* after the flush, which starts a new compute batch */
+}
+
 /* GPU-COLD-3 §9 (T), promoted after EXP2878 (IMPROVES, RRQ identity on hardware): a timestamp or pipeline-
  * statistics heap's range is resolved with one launch per run of present query slots (<= 64) and one clear per run of
  * missing ones (agx_win32_resolve_range.h). DEFAULT ON. Exactly APPLE_AGX_D3D12_RESOLVE_RANGE=0 restores the per-query
@@ -4261,6 +4278,8 @@ static bool texture_region_copy_valid(const struct pipe_resource *d, unsigned ds
   unsigned dbw = 0, dbh = 0, sbw = 0, sbh = 0;
   if (d->target == PIPE_BUFFER || s->target == PIPE_BUFFER || dst_level > d->last_level || src_level > s->last_level)
     return false;
+  /* a copy moves samples one to one (0 means one, as in Gallium) */
+  if ((d->nr_samples > 1 ? d->nr_samples : 1) != (s->nr_samples > 1 ? s->nr_samples : 1)) return false;
   const unsigned dbytes = texture_block(d->format, &dbw, &dbh), sbytes = texture_block(s->format, &sbw, &sbh);
   if (!dbytes || dbytes != sbytes || dbw != sbw || dbh != sbh) return false;
   const unsigned sw = level_extent(s->width0, src_level), sh = level_extent(s->height0, src_level);
