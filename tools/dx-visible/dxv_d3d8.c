@@ -80,6 +80,25 @@ static void release8(object8 **o) {
     *o = NULL;
 }
 
+/* The exclusive R5G6B5 case: Direct3D 8 lists the modes of all formats together. */
+static void note_modes8(dxv_context *x) {
+    const UINT count = CALL(g.d3d, D3D8_MODE_COUNT, mode_count_fn)(g.d3d, 0);
+    UINT listed = 0, wide = 0, other = 0;
+    mode8 m;
+    for (UINT i = 0; i < count; ++i) {
+        if (FAILED(CALL(g.d3d, D3D8_ENUM_MODES, enum_modes_fn)(g.d3d, 0, i, &m))) continue;
+        if (m.format == D3DFMT_R5G6B5) dxv_mode_word(x, "%s%ux%u@%u", listed++ ? "," : " r5g6b5:", m.w, m.h, m.hz);
+        else if (m.format == D3DFMT_X8R8G8B8) ++wide;
+        else ++other;
+    }
+    dxv_mode_word(x, " all=%u r5g6b5=%u x8r8g8b8=%u other=%u", count, listed, wide, other);
+}
+
+static HRESULT failed8(dxv_context *x, const char *call, HRESULT hr) {
+    if (x->s->modes[0] && FAILED(hr)) dxv_mode_word(x, " failed-call=%s", call);
+    return hr;
+}
+
 static HRESULT open8(dxv_context *x) {
     typedef object8 *(WINAPI *create8)(UINT);
     const BOOL exclusive = x->c->screen == DXV_EXCLUSIVE;
@@ -104,6 +123,7 @@ static HRESULT open8(dxv_context *x) {
     if (exclusive) {
         const D3DFORMAT want = x->c->format == DXV_R5G6B5 ? D3DFMT_R5G6B5 : D3DFMT_X8R8G8B8;
         const UINT count = CALL(g.d3d, D3D8_MODE_COUNT, mode_count_fn)(g.d3d, 0);
+        if (want == D3DFMT_R5G6B5) note_modes8(x);
         dxv_full_size(x->c, &width, &height);
         for (UINT i = 0; i < count; ++i)
             if (SUCCEEDED(CALL(g.d3d, D3D8_ENUM_MODES, enum_modes_fn)(g.d3d, 0, i, &m)) && m.w == width && m.h == height &&
@@ -111,10 +131,10 @@ static HRESULT open8(dxv_context *x) {
                 best = m.hz;
                 mode = m;
             }
-        if (!best) return D3DERR_NOTAVAILABLE;
+        if (!best) return failed8(x, "none:size-not-listed", D3DERR_NOTAVAILABLE);
     }
     hr = CALL(g.d3d, D3D8_CHECK_TYPE, check_type_fn)(g.d3d, 0, 1 /* HAL */, mode.format, mode.format, !exclusive);
-    if (FAILED(hr)) return hr;
+    if (FAILED(failed8(x, "CheckDeviceType", hr))) return hr;
     g.pp.width = width;
     g.pp.height = height;
     g.pp.format = mode.format; /* Direct3D 8: a windowed back buffer has the desktop's format */
@@ -131,7 +151,7 @@ static HRESULT open8(dxv_context *x) {
         Sleep(200);
         dxv_foreground(x->hwnd);
     }
-    if (FAILED(hr)) return hr;
+    if (FAILED(failed8(x, "CreateDevice", hr))) return hr;
     x->width = width;
     x->height = height;
     x->s->fullscreen = exclusive;

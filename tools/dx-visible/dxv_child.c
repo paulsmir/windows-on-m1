@@ -3,6 +3,7 @@
  * visibility; it only reads back its last frame, so that a wrong drawing can be
  * told from a lost present. */
 #include "dxv_shared.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -81,6 +82,25 @@ void dxv_note_mode(dxv_context *x) {
     if (!EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &m)) return;
     x->s->full_mode[0] = (LONG)m.dmPelsWidth;
     x->s->full_mode[1] = (LONG)m.dmPelsHeight;
+}
+
+void dxv_mode_word(dxv_context *x, const char *format, ...) {
+    const size_t used = strnlen_s(x->s->modes, sizeof(x->s->modes));
+    va_list list;
+    if (used + 1 >= sizeof(x->s->modes)) return;
+    va_start(list, format);
+    _vsnprintf_s(x->s->modes + used, sizeof(x->s->modes) - used, _TRUNCATE, format, list);
+    va_end(list);
+}
+
+/* The runner photographs a frame which takes two presents only when both are done. */
+static void hold_frame(dxv_context *x) {
+    const ULONGLONG end = GetTickCount64() + 1500;
+    if (InterlockedCompareExchange(&x->s->hold, 2, 1) != 1) return;
+    while (x->s->hold == 2 && x->s->phase < 2 && GetTickCount64() < end) {
+        dxv_pump();
+        Sleep(2);
+    }
 }
 
 void dxv_window_back(dxv_context *x) {
@@ -226,6 +246,7 @@ static HRESULT run_case(dxv_context *x, int left, int top, int offline_frames) {
         }
         m->stats(x, phase);
         dxv_pump();
+        hold_frame(x);
         if (counter == 5 && x->fault == 1) *(volatile int *)(ULONG_PTR)16 = 1;
         if (counter == 5 && x->fault == 2) Sleep(INFINITE);
         if (counter == 5 && x->fault == 3) hr = DXGI_ERROR_INVALID_CALL;

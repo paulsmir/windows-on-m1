@@ -543,6 +543,18 @@ static void serve(dxv_shared *s, const dxv_case *c, LONG seen[2]) {
     rest(20);
 }
 
+/* d3d9-rects-win: each frame is two presents, and between them the window rightly shows
+ * halves of two frames. The child stops after the second one until the picture is taken. */
+static int two_presents(const dxv_case *c) { return c->special == DXV_RECTS && c->api == DXV_D3D9; }
+
+static void ask_whole_frame(dxv_shared *s, HANDLE process) {
+    const ULONGLONG end = GetTickCount64() + 1000;
+    InterlockedExchange(&s->hold, 1);
+    while (s->hold == 1 && !child_gone(process) && GetTickCount64() < end) rest(5);
+    if (s->hold == 2) rest(100); /* the present is queued: the device and the composition finish it */
+    else if (!child_gone(process)) say("DXV NOTE no whole frame within a second; this picture may show two frames");
+}
+
 static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, uint16_t nonce) {
     const dxv_verdict not_run = {DXV_NOT_RUN, ""};
     const int whole = c->screen != DXV_WINDOWED;
@@ -615,7 +627,9 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
         InterlockedExchange(&s->phase, 1);
         for (unsigned i = 0; i < DXV_SAMPLES && !child_gone(pi.hProcess); ++i) {
             rest(i ? 120 : 60);
+            if (two_presents(c)) ask_whole_frame(s, pi.hProcess);
             take(&e.gdi, &e.dup, i, hwnd, nonce, whole, &client);
+            InterlockedExchange(&s->hold, 0);
         }
         if (client.w && covered(hwnd, &client)) e.covered = 1;
         e.presents = (uint32_t)s->presents;
@@ -681,6 +695,10 @@ static dxv_verdict run_one(const char *label, const dxv_case *c, unsigned arch, 
     if (s->tiles[0]) {
         s->tiles[sizeof(s->tiles) - 1] = 0;
         say("DXV TILES %s %s %s", arch_name, c->name, s->tiles);
+    }
+    if (s->modes[0]) {
+        s->modes[sizeof(s->modes) - 1] = 0;
+        say("DXV MODES %s %s%s", arch_name, c->name, s->modes);
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);

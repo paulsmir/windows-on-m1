@@ -32,6 +32,8 @@ typedef struct {
     volatile LONG hdr10;        /* CheckColorSpaceSupport(HDR10): 0 not asked, 1 no, 2 yes */
     volatile LONG compared;     /* DXV_RENDER: 1 all tiles as the reference, 2 a tile differs */
     char tiles[640];            /* DXV_RENDER: "name=difference/tolerance ..." */
+    volatile LONG hold;         /* a frame of two presents: 1 the runner asks for a whole frame, 2 it is presented and the child waits, 0 go on */
+    char modes[640];            /* exclusive R5G6B5: the mode counts, the listed sizes and the call that failed */
 } dxv_shared;
 
 typedef enum {
@@ -89,6 +91,8 @@ void dxv_focus_away(dxv_context *x);
 void dxv_focus_back(dxv_context *x);
 /* the case is in full screen: the display mode as this process sees it */
 void dxv_note_mode(dxv_context *x);
+/* s->modes: one more word; cut at the end of the field, never beyond it */
+void dxv_mode_word(dxv_context *x, const char *format, ...);
 void dxv_window_back(dxv_context *x); /* place, size and frame as before full screen */
 HWND dxv_second_window(dxv_context *x);
 /* the full-screen size which the case asks for, else the desktop's */
