@@ -463,6 +463,175 @@ static void case_target(rig *r) {
     }
 }
 
+/* ---- video-shared: a planar texture in two devices, of this process and of another one ---- */
+
+static HRESULT open_rig(rig *r, IDXGIAdapter1 *adapter);
+static void close_rig(rig *r);
+static HRESULT open_adapter(int warp, IDXGIAdapter1 **out);
+
+enum { SHARE_LEGACY, SHARE_KEYED, SHARE_NT, SHARE_KINDS };
+static const char *const share_name[SHARE_KINDS] = {"legacy", "keyed", "nt"};
+static const UINT share_misc[SHARE_KINDS] = {D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+                                            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE};
+static int on_warp;
+
+/* OpenSharedResource: whoever updates a shared texture without a keyed mutex must flush; that the work is done, only a query tells */
+static HRESULT finish(rig *r) {
+    const D3D11_QUERY_DESC d = {D3D11_QUERY_EVENT, 0};
+    ID3D11Query *q = NULL;
+    HRESULT hr;
+    CHECK(ID3D11Device_CreateQuery(r->d, &d, &q));
+    ID3D11DeviceContext_End(r->c, (ID3D11Asynchronous *)q);
+    ID3D11DeviceContext_Flush(r->c);
+    for (int i = 0; i < 3000 && (hr = ID3D11DeviceContext_GetData(r->c, (ID3D11Asynchronous *)q, NULL, 0, 0)) == S_FALSE; ++i) Sleep(1);
+    if (hr == S_FALSE) hr = E_FAIL;
+done:
+    RELEASE(q);
+    return hr;
+}
+
+/* key 0: before the peer, 1: the peer's turn, 2: after it */
+static HRESULT take(IDXGIKeyedMutex *k, UINT64 key) {
+    const HRESULT hr = k ? IDXGIKeyedMutex_AcquireSync(k, key, 5000) : S_OK;
+    return hr == S_OK ? S_OK : FAILED(hr) ? hr : E_FAIL; /* a timeout is a success code */
+}
+static HRESULT give(rig *r, IDXGIKeyedMutex *k, UINT64 key) { return k ? IDXGIKeyedMutex_ReleaseSync(k, key) : finish(r); }
+
+/* both planes by a compute shader: the pattern without a shift */
+static HRESULT write_planes(rig *r, int p, ID3D11Texture2D *t) {
+    HRESULT hr = S_OK;
+    for (UINT plane = 0; plane < 2; ++plane) {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC d = {0};
+        ID3D11UnorderedAccessView *v = NULL;
+        d.Format = view_format[p][plane][0];
+        d.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        CHECK(ID3D11Device_CreateUnorderedAccessView(r->d, (ID3D11Resource *)t, &d, &v));
+        constants(r, 0, plane, (UINT)p, 0, p ? 65535.0f : 255.0f, 0, 0, 0);
+        ID3D11DeviceContext_CSSetShader(r->c, r->cs[CS_WRITE_UNORM], NULL, 0);
+        ID3D11DeviceContext_CSSetConstantBuffers(r->c, 0, 1, &r->cb);
+        ID3D11DeviceContext_CSSetUnorderedAccessViews(r->c, 0, 1, &v, NULL);
+        ID3D11DeviceContext_Dispatch(r->c, W / 8, H / 8, 1);
+        unbind(r);
+        RELEASE(v);
+    }
+done:
+    return hr;
+}
+
+/* The peer: opens the texture, finds the creator's picture in it (shift 5), and
+ * writes another one; first a box through the CPU, then all of it by a shader.
+ * 0, or the step that failed. */
+static int peer(rig *r, int p, int kind, HANDLE handle, HRESULT *hr) {
+    static uint8_t want[BYTES], got[BYTES];
+    const UINT bytes = size_of(planar[p], W, H);
+    ID3D11Device1 *d1 = NULL;
+    ID3D11Texture2D *t = NULL;
+    IDXGIKeyedMutex *k = NULL;
+    D3D11_TEXTURE2D_DESC d;
+    int step = 1;
+    if (kind == SHARE_NT) {
+        *hr = ID3D11Device_QueryInterface(r->d, &IID_ID3D11Device1, (void **)&d1);
+        if (SUCCEEDED(*hr)) *hr = ID3D11Device1_OpenSharedResource1(d1, handle, &IID_ID3D11Texture2D, (void **)&t);
+    } else *hr = ID3D11Device_OpenSharedResource(r->d, handle, &IID_ID3D11Texture2D, (void **)&t);
+    if (FAILED(*hr)) goto done;
+    step = 2;
+    ID3D11Texture2D_GetDesc(t, &d);
+    if (d.Format != planar[p] || d.Width != W || d.Height != H) goto done;
+    step = 3;
+    if (kind != SHARE_LEGACY && FAILED(*hr = ID3D11Texture2D_QueryInterface(t, &IID_IDXGIKeyedMutex, (void **)&k))) goto done;
+    if (FAILED(*hr = take(k, 1))) goto done;
+    step = 4;
+    pattern(planar[p], W, H, 5, want);
+    if (FAILED(*hr = read_planar(r, t, 0, got)) || memcmp(got, want, bytes)) goto done;
+    step = 5;
+    memset(want, 0x40, bytes);
+    ID3D11DeviceContext_UpdateSubresource(r->c, (ID3D11Resource *)t, 0, NULL, want, W * unit_of(planar[p]), 0);
+    if (FAILED(*hr = read_planar(r, t, 0, got)) || memcmp(got, want, bytes)) goto done;
+    step = 6;
+    if (FAILED(*hr = write_planes(r, p, t)) || FAILED(*hr = give(r, k, 2))) goto done;
+    step = 0;
+done:
+    RELEASE(k); RELEASE(t); RELEASE(d1);
+    return step;
+}
+
+static int peer_process(int p, int kind, HANDLE handle) {
+    wchar_t exe[MAX_PATH], command[MAX_PATH + 100];
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    DWORD code = 100;
+    si.cb = sizeof(si);
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf_s(command, MAX_PATH + 100, L"\"%ls\" video-peer %d %d %llu %d", exe, p, kind, (unsigned long long)(ULONG_PTR)handle, on_warp);
+    if (!CreateProcessW(exe, command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return 101;
+    if (WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else TerminateProcess(pi.hProcess, 102);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
+int dxv_video_peer_main(int argc, wchar_t **argv) {
+    static rig r;
+    IDXGIAdapter1 *adapter = NULL;
+    HRESULT hr;
+    int step = 90;
+    if (argc != 6 || _wtoi(argv[2]) > 1 || _wtoi(argv[3]) >= SHARE_KINDS) return 91;
+    SetEnvironmentVariableA("APPLE_AGX_D3D11_PLANAR", "1");
+    SetEnvironmentVariableA("APPLE_AGX_D3D11_PLANAR_SHARED", "1");
+    hr = open_adapter(_wtoi(argv[5]), &adapter);
+    if (SUCCEEDED(hr)) hr = open_rig(&r, adapter);
+    if (SUCCEEDED(hr)) step = peer(&r, _wtoi(argv[2]), _wtoi(argv[3]), (HANDLE)(ULONG_PTR)_wcstoui64(argv[4], NULL, 10), &hr);
+    close_rig(&r);
+    RELEASE(adapter);
+    return step;
+}
+
+static void case_shared(rig *r) {
+    static uint8_t want[BYTES], after[BYTES];
+    static rig other;
+    IDXGIAdapter1 *adapter = NULL;
+    HRESULT hr;
+    CHECK(open_adapter(on_warp, &adapter));
+    CHECK(open_rig(&other, adapter));
+    for (int p = 0; p < 2; ++p)
+        for (int kind = 0; kind < SHARE_KINDS; ++kind)
+            for (int process = 0; process < 2; ++process) {
+                const D3D11_TEXTURE2D_DESC d = {W, H, 1, 1, planar[p], {1, 0}, D3D11_USAGE_DEFAULT,
+                                                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, 0, share_misc[kind]};
+                const D3D11_SUBRESOURCE_DATA init = {want, W * unit_of(planar[p]), 0};
+                SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
+                ID3D11Texture2D *t = NULL;
+                IDXGIKeyedMutex *k = NULL;
+                IDXGIResource1 *shared = NULL;
+                HANDLE handle = NULL;
+                char what[48];
+                int step = -1;
+                snprintf(what, sizeof(what), "%s-%s", share_name[kind], process ? "process" : "device");
+                pattern(planar[p], W, H, 5, want);
+                pattern(planar[p], W, H, 0, after);
+                if (!made(r, what, p, ID3D11Device_CreateTexture2D(r->d, &d, &init, &t))) goto next;
+                if (kind != SHARE_LEGACY && FAILED(hr = ID3D11Texture2D_QueryInterface(t, &IID_IDXGIKeyedMutex, (void **)&k))) goto next;
+                if (FAILED(hr = ID3D11Texture2D_QueryInterface(t, &IID_IDXGIResource1, (void **)&shared))) goto next;
+                hr = kind == SHARE_NT ? IDXGIResource1_CreateSharedHandle(shared, &inherit, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &handle) :
+                                        IDXGIResource1_GetSharedHandle(shared, &handle);
+                if (FAILED(hr) || FAILED(hr = take(k, 0))) goto next;
+                same(r, what, p, t, 0, want); /* without the mutex its contents are undefined */
+                if (FAILED(hr = give(r, k, 1))) goto next;
+                step = process ? peer_process(p, kind, handle) : peer(&other, p, kind, handle, &hr);
+                if (!step && SUCCEEDED(hr = take(k, 2))) same(r, what, p, t, 0, after);
+            next:
+                judge(r, !step && SUCCEEDED(hr), "%s-%s:step%d,hr=0x%08lx", planar_name[p], what, step, (unsigned long)hr);
+                if (kind == SHARE_NT && handle) CloseHandle(handle);
+                RELEASE(shared); RELEASE(k); RELEASE(t);
+                hr = S_OK;
+                if (!alive(r, what) || !judge(r, ID3D11Device_GetDeviceRemovedReason(other.d) == S_OK, "%s-removed-the-peer", what)) goto done;
+            }
+done:
+    judge(r, SUCCEEDED(hr), "peer-device-hr=0x%08lx", (unsigned long)hr);
+    close_rig(&other);
+    RELEASE(adapter);
+}
+
 /* ---- video-refuse: what a driver need not support must fail, or work, and leave the device alive ---- */
 static void case_refuse(rig *r) {
     static uint8_t want[BYTES];
@@ -1245,6 +1414,19 @@ static int case_off(rig *r) {
 
 /* ---- the frame ---- */
 
+static HRESULT open_adapter(int warp, IDXGIAdapter1 **out) {
+    typedef HRESULT (WINAPI *create_factory)(REFIID, void **);
+    create_factory create = (create_factory)(void *)GetProcAddress(dxv_load(L"dxgi.dll"), "CreateDXGIFactory1");
+    IDXGIFactory4 *factory = NULL;
+    HRESULT hr = E_NOINTERFACE;
+    if (!create) goto done;
+    CHECK(create(&IID_IDXGIFactory4, (void **)&factory));
+    hr = warp ? IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void **)out) : IDXGIFactory4_EnumAdapters1(factory, 0, out);
+done:
+    RELEASE(factory);
+    return hr;
+}
+
 static HRESULT open_rig(rig *r, IDXGIAdapter1 *adapter) {
     static const D3D_FEATURE_LEVEL level[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     PFN_D3D11_CREATE_DEVICE create = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(dxv_load(L"d3d11.dll"), "D3D11CreateDevice");
@@ -1283,15 +1465,12 @@ static void debug_messages(rig *r) {
 }
 
 HRESULT dxv_video(dxv_context *x) {
-    typedef HRESULT (WINAPI *create_factory)(REFIID, void **);
     static const struct { const char *name; void (*run)(rig *); int needs_processor; /* 2: WARP does what is left without it */ } cases[] = {
-        {"create", case_create, 0}, {"copy", case_copy, 0}, {"views", case_views, 0}, {"target", case_target, 0}, {"refuse", case_refuse, 0},
+        {"create", case_create, 0}, {"copy", case_copy, 0}, {"views", case_views, 0}, {"target", case_target, 0}, {"shared", case_shared, 0}, {"refuse", case_refuse, 0},
         {"colour", case_colour, 1}, {"wide", case_wide, 1}, {"rects", case_rects, 1}, {"streams", case_streams, 1}, {"outputs", case_outputs, 1},
         {"state", case_state, 2}, {"media", case_media, 0}, {"off", NULL, 0}};
     static rig r[2];
     const char *what = strrchr(x->c->name, '-') + 1;
-    create_factory create = (create_factory)(void *)GetProcAddress(dxv_load(L"dxgi.dll"), "CreateDXGIFactory1");
-    IDXGIFactory4 *factory = NULL;
     IDXGIAdapter1 *adapter[2] = {NULL, NULL};
     DXGI_ADAPTER_DESC1 desc;
     char name[128], reference[32];
@@ -1304,16 +1483,17 @@ HRESULT dxv_video(dxv_context *x) {
     SetEnvironmentVariableA("APPLE_AGX_D3D11_PLANAR", strcmp(what, "off") ? "1" : "0");
     SetEnvironmentVariableA("APPLE_AGX_D3D11_VIDEO_PROCESSOR", strcmp(what, "off") ? "1" : "0");
     if (!strcmp(what, "target")) SetEnvironmentVariableA("APPLE_AGX_D3D11_PLANAR_TARGET", "1");
-    if (!create || at == sizeof(cases) / sizeof(cases[0])) goto done;
-    CHECK(create(&IID_IDXGIFactory4, (void **)&factory));
-    CHECK(IDXGIFactory4_EnumAdapters1(factory, 0, &adapter[0]));
-    CHECK(IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void **)&adapter[1]));
+    SetEnvironmentVariableA("APPLE_AGX_D3D11_PLANAR_SHARED", "1");
+    if (at == sizeof(cases) / sizeof(cases[0])) goto done;
+    CHECK(open_adapter(0, &adapter[0]));
+    CHECK(open_adapter(1, &adapter[1]));
     CHECK(IDXGIAdapter1_GetDesc1(adapter[0], &desc));
     WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name), NULL, NULL);
     dxv_adapter(x, name, desc.VendorId, desc.DeviceId, (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0);
     strcpy_s(reference, sizeof(reference), "none");
     for (int warp = 0; warp < 2; ++warp) {
         if (warp && (cases[at].needs_processor == 1 || !cases[at].run)) break; /* WARP has none; the switch is the driver's */
+        on_warp = warp;
         dxv_stage_set(x, warp ? DXV_STAGE_CHECK : DXV_STAGE_DRAW);
         hr = open_rig(&r[warp], adapter[warp]);
         if (FAILED(hr)) {
@@ -1334,6 +1514,6 @@ HRESULT dxv_video(dxv_context *x) {
     x->s->compared = !ran || !known || (r[0].wrong && r[1].wrong) ? 0 : r[0].wrong ? 2 : 1;
 done:
     for (int i = 0; i < 2; ++i) { if (offline) debug_messages(&r[i]); close_rig(&r[i]); }
-    RELEASE(adapter[0]); RELEASE(adapter[1]); RELEASE(factory);
+    RELEASE(adapter[0]); RELEASE(adapter[1]);
     return hr;
 }

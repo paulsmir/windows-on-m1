@@ -862,6 +862,7 @@ int wmain(int argc, wchar_t **argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc > 1 && !wcscmp(argv[1], L"child")) return dxv_child_main(argc, argv);
     if (argc > 1 && !wcscmp(argv[1], L"offline")) return dxv_offline_main(argc, argv);
+    if (argc > 1 && !wcscmp(argv[1], L"video-peer")) return dxv_video_peer_main(argc, argv);
     if (argc > 1 && !wcscmp(argv[1], L"list")) {
         for (unsigned i = 0; i < dxv_case_count; ++i)
             printf("%s smoke=%u full=%u extra=%u games=%u\n", dxv_cases[i].name, dxv_cases[i].smoke_archs,

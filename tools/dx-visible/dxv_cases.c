@@ -194,6 +194,7 @@ const dxv_case dxv_cases[] = {
     {"video-copy", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"video-views", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"video-target", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    {"video-shared", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"video-refuse", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"video-colour", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"video-wide", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
