@@ -8710,7 +8710,7 @@ static HRESULT ReplayIndirectExpand(AGX_D3D12_OWNER *owner, const AgxD3d12Comman
         const UINT64 bytes = static_cast<UINT64>(count - 1u) * signature.stride + signature.record_bytes;
         if (bytes > (64ULL << 20)) return E_INVALIDARG;
         auto *args = static_cast<unsigned char *>(HeapAlloc(GetProcessHeap(), 0, static_cast<SIZE_T>(bytes)));
-        auto *scratch = static_cast<AgxD3d12CommandList *>(HeapAlloc(GetProcessHeap(), 0, sizeof(AgxD3d12CommandList)));
+        auto *scratch = static_cast<AgxD3d12CommandList *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12CommandList)));
         if (!args || !scratch) hr = E_OUTOFMEMORY;
         if (SUCCEEDED(hr)) {
             AGX_D3D12_BUFFER buffer = HeapBuffer(in.args);
