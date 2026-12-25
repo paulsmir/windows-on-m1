@@ -93,6 +93,7 @@ static BOOL AdmissionUmdTraceLightStage(PCSTR Stage, HRESULT Status) {
          strcmp(Stage, "measure-d3d12-predication") == 0 ||
          strcmp(Stage, "measure-d3d12-pso-eager") == 0 ||
          strcmp(Stage, "measure-d3d12-pso-async") == 0 ||
+         strcmp(Stage, "measure-d3d12-pass-store") == 0 ||
          strcmp(Stage, "measure-d3d12-translation") == 0;
 }
 

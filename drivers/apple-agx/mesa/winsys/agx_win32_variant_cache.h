@@ -109,6 +109,36 @@ int agx_win32_variant_cache_put(const void *key, size_t key_size,
 
 void agx_win32_variant_cache_stats(struct agx_win32_variant_cache_stats *out);
 
+/* The key of a stored variant needs the shader's NIR after Asahi's passes
+ * (nir_blake3). EXP3286: Portal 2 created 1347 pipelines from 177 shaders and
+ * ran those passes for every one, 9.7 s of 12.6 s, to find code that was
+ * already here. A record keeps what the passes gave for one input (key: BLAKE3
+ * of the input NIR and of all they read besides it, native-asahi-batch-
+ * lifecycle.py project_pass_store); the passes then run only when a variant
+ * must be compiled.
+ * A fixed table: at most AGX_WIN32_PASS_RECORDS records of up to
+ * AGX_WIN32_PASS_RECORD_BYTES, the least recently used of a set goes first. */
+#define AGX_WIN32_PASS_RECORDS 2048u
+#define AGX_WIN32_PASS_RECORD_BYTES 128u
+
+enum agx_win32_pass_store_word {
+   AGX_WIN32_PASS_LOOKUPS,
+   AGX_WIN32_PASS_HITS,
+   AGX_WIN32_PASS_ENTRIES,
+   AGX_WIN32_PASS_EVICTIONS,
+   AGX_WIN32_PASS_LATE,   /* passes run after a hit: a variant was compiled */
+   AGX_WIN32_PASS_DIFFER, /* of those, with another NIR than the record's */
+   AGX_WIN32_PASS_WORDS
+};
+/* Receives the words every AGX_WIN32_VARIANT_CACHE_REPORT_EVERY lookups. */
+extern void (*AgxWin32PassStoreHook)(const uint32_t *values, unsigned count);
+
+/* 1 and the record of exactly this key and size, or 0. */
+int agx_win32_pass_store_get(const uint8_t key[32], void *record, size_t size);
+void agx_win32_pass_store_put(const uint8_t key[32], const void *record, size_t size);
+void agx_win32_pass_store_late(int differ);
+void agx_win32_pass_store_stats(uint32_t values[AGX_WIN32_PASS_WORDS]);
+
 /* Host tests only: a different budget, and an empty store. */
 void agx_win32_variant_cache_reset_for_test(size_t budget);
 

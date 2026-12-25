@@ -1007,6 +1007,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_crawl_bindful(out,save)
     project_soft_faults(out,save)
     project_compile_outside(out,save)
+    project_pass_store(out,save)
     project_wait_timing(out,save)
 
 
@@ -1368,6 +1369,173 @@ agx_win32_compile_outside(int leave)
     if state.count(call)!=2:
         raise RuntimeError('Native shader initialization callers changed')
     state=state.replace(call,'   agx_win32_compile_outside(1);\n'+call+'   agx_win32_compile_outside(0);\n')
+    save(sp,state)
+
+
+def project_pass_store(out,save):
+    """EXP3286: the NIR passes of agx_shader_initialize run once per different
+    shader, not once per pipeline (winsys/agx_win32_variant_cache.h
+    agx_win32_pass_store_*). A creation whose input was seen before takes the
+    record of that run (the hash the variant store is asked with, and the facts
+    the passes left in the shader); the passes run from the kept input NIR only
+    when agx_compile_variant needs their result.
+
+    The key is BLAKE3 over all that the passes read: the serialized input NIR,
+    the context's three robustness/bias flags, the device's debug flags, its
+    crawl-bindful and soft-fault answers. agx_nir_options is one constant and
+    the environment switches are constant in the process, as for the variant
+    store. Geometry shaders are left out: their variants are not stored either.
+    APPLE_AGX_D3D12_PASS_CACHE=0 runs the passes at every creation."""
+    hp='src/gallium/drivers/asahi/agx_state.h'
+    save(hp,replace((out/hp).read_text(),"""   uint8_t nir_blake3[BLAKE3_KEY_LEN];
+
+""","""   uint8_t nir_blake3[BLAKE3_KEY_LEN];
+   /* AGX_WIN32_PASS_*: how the passes run on early_serialized_nir */
+   uint8_t windows_passes;
+
+"""))
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    state=replace(state,'#include "agx_win32_soft_fault.h"\n',
+        '#include "agx_win32_soft_fault.h"\n#include "agx_win32_variant_cache.h"\n#include "util/mesa-blake3.h"\n')
+    a,b=function(state,'agx_shader_initialize')
+    whole=state[a:b]
+    split='   /* We need to lower robustness before bindings, since robustness lowering\n'
+    if whole.count(split)!=1: raise RuntimeError('Native lifecycle anchor mismatch: shader passes')
+    at=whole.index(split)
+    head=state.rindex('\n\n',0,a)+2
+    passes=whole[at:]
+    state=state[:head]+"""#define AGX_WIN32_PASS_LOD_BIAS 1u
+#define AGX_WIN32_PASS_ROBUST   2u
+#define AGX_WIN32_PASS_D3D      4u
+
+/* The passes of agx_shader_initialize: they write only so and nir. */
+static void
+agx_win32_shader_passes(struct agx_device *dev, struct agx_uncompiled_shader *so,
+                        nir_shader *nir, bool support_lod_bias, bool robust,
+                        bool d3d_robust)
+{
+"""+passes+"""
+
+/* What agx_win32_shader_passes leaves in so, without the NIR. */
+struct agx_win32_pass_record {
+   uint8_t nir_blake3[BLAKE3_KEY_LEN];
+   uint8_t info[sizeof(((struct agx_uncompiled_shader *)0)->info)];
+   uint32_t xfb_strides[4];
+   uint32_t type;
+   uint32_t crawl_bindful; /* receipt: samples step A moved */
+   uint8_t has_xfb_info, uses_bindless_samplers;
+};
+static_assert(sizeof(struct agx_win32_pass_record) <= AGX_WIN32_PASS_RECORD_BYTES,
+              "a pass record fits the store");
+static_assert(sizeof(((struct agx_win32_pass_record *)0)->xfb_strides) ==
+                 sizeof(((struct agx_uncompiled_shader *)0)->xfb_strides),
+              "all strides are kept");
+
+static bool
+agx_win32_pass_store_enabled(void)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *value = getenv("APPLE_AGX_D3D12_PASS_CACHE");
+      enabled = !(value && value[0] == '0' && !value[1]);
+   }
+   return enabled == 1;
+}
+
+static bool
+agx_win32_pass_key(struct agx_device *dev, const struct agx_uncompiled_shader *so,
+                   mesa_shader_stage stage, uint8_t key[BLAKE3_KEY_LEN])
+{
+   if (stage == MESA_SHADER_GEOMETRY || so->early_serialized_nir.out_of_memory ||
+       !agx_win32_pass_store_enabled())
+      return false;
+   const AGX_WIN32_ASAHI_BACKEND *windows = dev->windows_private;
+   const uint64_t state[] = {
+      so->windows_passes,
+      dev->debug,
+      windows && windows->D3dCrawlBindful ? 1u : 0u,
+      agx_win32_soft_faults(dev) ? 1u : 0u,
+      so->early_serialized_nir.size,
+   };
+   struct mesa_blake3 hash;
+   _mesa_blake3_init(&hash);
+   _mesa_blake3_update(&hash, state, sizeof(state));
+   _mesa_blake3_update(&hash, so->early_serialized_nir.data, so->early_serialized_nir.size);
+   _mesa_blake3_final(&hash, key);
+   return true;
+}
+
+/* Runs the passes a stored record stood for: a variant must be compiled. They
+ * work on a copy: another user of so may run while the owner's lock is left. */
+static void
+agx_win32_shader_passes_late(struct agx_device *dev, struct agx_uncompiled_shader *so)
+{
+   struct agx_uncompiled_shader fresh = *so;
+   const unsigned moved = agx_win32_crawl_bindful_count; /* counted at the hit */
+   struct blob_reader reader;
+   agx_win32_compile_outside(1);
+   blob_reader_init(&reader, so->early_serialized_nir.data, so->early_serialized_nir.size);
+   nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   agx_win32_shader_passes(dev, &fresh, nir, so->windows_passes & AGX_WIN32_PASS_LOD_BIAS,
+                           so->windows_passes & AGX_WIN32_PASS_ROBUST,
+                           so->windows_passes & AGX_WIN32_PASS_D3D);
+   ralloc_free(nir);
+   agx_win32_compile_outside(0);
+   agx_win32_crawl_bindful_count = moved;
+   if (so->serialized_nir.data) { /* the other user was first */
+      blob_finish(&fresh.serialized_nir);
+      return;
+   }
+   agx_win32_pass_store_late(memcmp(fresh.nir_blake3, so->nir_blake3, sizeof(so->nir_blake3)) != 0);
+   so->serialized_nir = fresh.serialized_nir;
+   memcpy(so->nir_blake3, fresh.nir_blake3, sizeof(so->nir_blake3));
+   so->info = fresh.info;
+}
+
+"""+state[head:a]+whole[:at]+"""   so->windows_passes = (support_lod_bias ? AGX_WIN32_PASS_LOD_BIAS : 0) |
+                        (robust ? AGX_WIN32_PASS_ROBUST : 0) |
+                        (d3d_robust ? AGX_WIN32_PASS_D3D : 0);
+   uint8_t key[BLAKE3_KEY_LEN];
+   struct agx_win32_pass_record record;
+   const bool keep = agx_win32_pass_key(dev, so, nir->info.stage, key);
+   if (keep && agx_win32_pass_store_get(key, &record, sizeof(record))) {
+      memcpy(so->nir_blake3, record.nir_blake3, sizeof(so->nir_blake3));
+      memcpy(&so->info, record.info, sizeof(so->info));
+      memcpy(so->xfb_strides, record.xfb_strides, sizeof(so->xfb_strides));
+      so->type = (mesa_shader_stage)record.type;
+      so->has_xfb_info = record.has_xfb_info;
+      so->uses_bindless_samplers = record.uses_bindless_samplers;
+      agx_win32_crawl_bindful_count += record.crawl_bindful;
+      return;
+   }
+
+   const unsigned moved = agx_win32_crawl_bindful_count;
+   agx_win32_shader_passes(dev, so, nir, support_lod_bias, robust, d3d_robust);
+   if (!keep || so->serialized_nir.out_of_memory)
+      return;
+   memset(&record, 0, sizeof(record));
+   memcpy(record.nir_blake3, so->nir_blake3, sizeof(record.nir_blake3));
+   memcpy(record.info, &so->info, sizeof(record.info));
+   memcpy(record.xfb_strides, so->xfb_strides, sizeof(record.xfb_strides));
+   record.type = (uint32_t)so->type;
+   record.crawl_bindful = agx_win32_crawl_bindful_count - moved;
+   record.has_xfb_info = so->has_xfb_info;
+   record.uses_bindless_samplers = so->uses_bindless_samplers;
+   agx_win32_pass_store_put(key, &record, sizeof(record));
+}"""+state[b:]
+    a,b=function(state,'agx_compile_variant')
+    head=state.rindex('\n\n',0,a)+2
+    state=state[:head]+"""static void agx_win32_shader_passes_late(struct agx_device *dev,
+                                         struct agx_uncompiled_shader *so);
+
+"""+state[head:a]+replace(state[a:b],"""   struct blob_reader reader;
+   blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
+""","""   if (!so->serialized_nir.data)
+      agx_win32_shader_passes_late(dev, so);
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, so->serialized_nir.data, so->serialized_nir.size);
+""")+state[b:]
     save(sp,state)
 
 

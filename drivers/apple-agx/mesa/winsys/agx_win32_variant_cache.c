@@ -222,6 +222,92 @@ agx_win32_variant_cache_stats(struct agx_win32_variant_cache_stats *out)
    CACHE_UNLOCK();
 }
 
+#define PASS_WAYS 4u
+struct pass_record {
+   uint64_t used; /* 0: empty */
+   uint32_t size;
+   uint8_t key[32], data[AGX_WIN32_PASS_RECORD_BYTES];
+};
+static struct pass_record pass_records[AGX_WIN32_PASS_RECORDS / PASS_WAYS][PASS_WAYS];
+static uint64_t pass_uses;
+static uint32_t pass_stats[AGX_WIN32_PASS_WORDS];
+
+void (*AgxWin32PassStoreHook)(const uint32_t *values, unsigned count);
+
+/* the key is a hash already */
+static struct pass_record *
+pass_set(const uint8_t key[32])
+{
+   return pass_records[(key[0] | (uint32_t)key[1] << 8) % (AGX_WIN32_PASS_RECORDS / PASS_WAYS)];
+}
+
+int
+agx_win32_pass_store_get(const uint8_t key[32], void *record, size_t size)
+{
+   uint32_t values[AGX_WIN32_PASS_WORDS];
+   int found = 0;
+   CACHE_LOCK();
+   struct pass_record *set = pass_set(key);
+   for (unsigned i = 0; i < PASS_WAYS && !found; ++i) {
+      if (set[i].used && set[i].size == size && !memcmp(set[i].key, key, sizeof(set[i].key))) {
+         memcpy(record, set[i].data, size);
+         set[i].used = ++pass_uses;
+         found = 1;
+      }
+   }
+   pass_stats[AGX_WIN32_PASS_HITS] += (uint32_t)found;
+   const int report = ++pass_stats[AGX_WIN32_PASS_LOOKUPS] % AGX_WIN32_VARIANT_CACHE_REPORT_EVERY == 0;
+   memcpy(values, pass_stats, sizeof(values));
+   CACHE_UNLOCK();
+   void (*hook)(const uint32_t *, unsigned) = AgxWin32PassStoreHook;
+   if (report && hook)
+      hook(values, AGX_WIN32_PASS_WORDS);
+   return found;
+}
+
+void
+agx_win32_pass_store_put(const uint8_t key[32], const void *record, size_t size)
+{
+   if (size > AGX_WIN32_PASS_RECORD_BYTES)
+      return;
+   CACHE_LOCK();
+   struct pass_record *set = pass_set(key), *slot = &set[0];
+   for (unsigned i = 0; i < PASS_WAYS; ++i) {
+      if (set[i].used && !memcmp(set[i].key, key, sizeof(set[i].key))) {
+         slot = &set[i]; /* another thread was first */
+         break;
+      }
+      if (set[i].used < slot->used)
+         slot = &set[i];
+   }
+   if (!slot->used)
+      pass_stats[AGX_WIN32_PASS_ENTRIES]++;
+   else if (memcmp(slot->key, key, sizeof(slot->key)))
+      pass_stats[AGX_WIN32_PASS_EVICTIONS]++;
+   slot->used = ++pass_uses;
+   slot->size = (uint32_t)size;
+   memcpy(slot->key, key, sizeof(slot->key));
+   memcpy(slot->data, record, size);
+   CACHE_UNLOCK();
+}
+
+void
+agx_win32_pass_store_late(int differ)
+{
+   CACHE_LOCK();
+   pass_stats[AGX_WIN32_PASS_LATE]++;
+   pass_stats[AGX_WIN32_PASS_DIFFER] += differ ? 1u : 0u;
+   CACHE_UNLOCK();
+}
+
+void
+agx_win32_pass_store_stats(uint32_t values[AGX_WIN32_PASS_WORDS])
+{
+   CACHE_LOCK();
+   memcpy(values, pass_stats, sizeof(pass_stats));
+   CACHE_UNLOCK();
+}
+
 void
 agx_win32_variant_cache_reset_for_test(size_t new_budget)
 {
@@ -229,6 +315,8 @@ agx_win32_variant_cache_reset_for_test(size_t new_budget)
    while (oldest)
       evict_oldest();
    memset(&stats, 0, sizeof(stats));
+   memset(pass_records, 0, sizeof(pass_records));
+   memset(pass_stats, 0, sizeof(pass_stats));
    budget = new_budget;
    CACHE_UNLOCK();
 }
