@@ -13,6 +13,9 @@ typedef enum { DXV_X8R8G8B8, DXV_A8R8G8B8, DXV_RGBA8, DXV_BGRA8 } dxv_format;
 #define DXV_ARM64 4u
 #define DXV_ALL 7u
 
+#define DXV_SMALL_BACK 1u  /* the back buffer has 3/4 of the window's width and height: the present stretches */
+#define DXV_OWN_RESOLVE 2u /* D3D11: drawn into a 4x RGBA16F texture, resolved by a shader with Texture2DMS.Load */
+
 typedef struct {
     const char *name;
     dxv_api api;
@@ -24,6 +27,7 @@ typedef struct {
     unsigned archs;       /* full matrix */
     unsigned smoke_archs; /* smoke subset */
     unsigned extra;       /* 1: legality on this system not established; only in the set "extra" */
+    unsigned special;     /* DXV_SMALL_BACK or DXV_OWN_RESOLVE, else 0 */
 } dxv_case;
 
 extern const dxv_case dxv_cases[];

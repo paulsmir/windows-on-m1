@@ -160,6 +160,9 @@ int main(void) {
         if (c->api == DXV_GDI) { CHECK(!c->archs && !c->smoke_archs && !c->extra); continue; }
         CHECK(!(c->smoke_archs & ~c->archs) && !(c->smoke_archs && (c->extra || c->screen == DXV_EXCLUSIVE)));
         CHECK(c->samples == 1 || c->present == DXV_BLT_DISCARD);
+        CHECK(!(c->special & ~3u) && (!c->special || c->screen == DXV_WINDOWED));
+        CHECK(c->special != DXV_SMALL_BACK || dxv_is_blt(c));
+        CHECK(c->special != DXV_OWN_RESOLVE || (c->api == DXV_D3D11 && c->samples == 1));
         CHECK(c->api != DXV_D3D12 || !dxv_is_blt(c));
         CHECK((c->api == DXV_D3D9 || c->api == DXV_D3D9EX) == (c->format == DXV_X8R8G8B8 || c->format == DXV_A8R8G8B8));
         for (unsigned a = 1; a <= 4; a <<= 1) { smoke += dxv_in_set(c, "smoke", a); full += dxv_in_set(c, "full", a); }

@@ -32,7 +32,12 @@ typedef struct { float x, y, z, w, r, g, b, a; } vertexc;
 static const char hlsl[] =
     "struct V { float4 p : SV_Position; float4 c : COLOR; };\n"
     "V vs(float4 p : POSITION, float4 c : COLOR) { V o; o.p = p; o.c = c; return o; }\n"
-    "float4 ps(V i) : SV_Target { return i.c; }\n";
+    "float4 ps(V i) : SV_Target { return i.c; }\n"
+    /* DXV_OWN_RESOLVE: one triangle over everything, the mean of the four samples */
+    "float4 vr(uint i : SV_VertexID) : SV_Position { return float4(i == 1 ? 3 : -1, i == 2 ? -3 : 1, 0, 1); }\n"
+    "Texture2DMS<float4, 4> t : register(t0);\n"
+    "float4 pr(float4 p : SV_Position) : SV_Target { int2 q = int2(p.xy);\n"
+    " return (t.Load(q, 0) + t.Load(q, 1) + t.Load(q, 2) + t.Load(q, 3)) / 4; }\n";
 
 static struct {
     IDXGIFactory2 *factory;
@@ -55,6 +60,11 @@ static struct {
     ID3D11DeviceContext *ctx;
     ID3D11RenderTargetView *rtv11;
     ID3D11Buffer *vb11;
+    /* DXV_OWN_RESOLVE */
+    ID3D11VertexShader *vs11, *vr11;
+    ID3D11PixelShader *ps11, *pr11;
+    ID3D11RenderTargetView *hdr_rtv;
+    ID3D11ShaderResourceView *hdr_srv;
     ID3D12Device *d12;
     ID3D12CommandQueue *queue;
     ID3D12CommandAllocator *allocator;
@@ -184,7 +194,18 @@ static HRESULT create_state(dxv_context *x) {
             ID3D11DeviceContext_IASetVertexBuffers(g.ctx, 0, 1, &g.vb11, &stride, &offset);
             ID3D11DeviceContext_IASetPrimitiveTopology(g.ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
-        RELEASE(il); RELEASE(ps); RELEASE(vs);
+        RELEASE(il);
+        g.ps11 = ps;
+        g.vs11 = vs;
+        if (SUCCEEDED(hr) && x->c->special == DXV_OWN_RESOLVE) {
+            ID3DBlob *b = NULL;
+            hr = compile(hlsl, sizeof(hlsl) - 1, NULL, NULL, NULL, "vr", "vs_4_0", 0, 0, &b, NULL);
+            if (SUCCEEDED(hr)) hr = ID3D11Device_CreateVertexShader(g.d11, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &g.vr11);
+            RELEASE(b);
+            if (SUCCEEDED(hr)) hr = compile(hlsl, sizeof(hlsl) - 1, NULL, NULL, NULL, "pr", "ps_4_0", 0, 0, &b, NULL);
+            if (SUCCEEDED(hr)) hr = ID3D11Device_CreatePixelShader(g.d11, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), NULL, &g.pr11);
+            RELEASE(b);
+        }
         return hr;
     }
     {
@@ -289,6 +310,24 @@ static void drop_targets(void) {
     if (g.ctx) ID3D11DeviceContext_Flush(g.ctx);
 }
 
+/* what an engine with its own resolve shader creates; a view refused here has no other way to the picture */
+static HRESULT make_hdr(dxv_context *x) {
+    D3D11_TEXTURE2D_DESC d = {0};
+    D3D11_SHADER_RESOURCE_VIEW_DESC v = {0};
+    ID3D11Texture2D *t = NULL;
+    HRESULT hr;
+    d.Width = x->width; d.Height = x->height; d.MipLevels = d.ArraySize = 1;
+    d.Format = v.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    d.SampleDesc.Count = 4;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    hr = ID3D11Device_CreateTexture2D(g.d11, &d, NULL, &t);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(g.d11, (ID3D11Resource *)t, NULL, &g.hdr_rtv);
+    if (SUCCEEDED(hr)) hr = ID3D11Device_CreateShaderResourceView(g.d11, (ID3D11Resource *)t, &v, &g.hdr_srv);
+    RELEASE(t);
+    return hr;
+}
+
 static HRESULT make_targets(dxv_context *x) {
     HRESULT hr = S_OK;
     if (x->c->api == DXV_D3D10) {
@@ -301,6 +340,7 @@ static HRESULT make_targets(dxv_context *x) {
         hr = back_buffer(0, &my_ID3D11Texture2D, (void **)&t);
         if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(g.d11, (ID3D11Resource *)t, NULL, &g.rtv11);
         RELEASE(t);
+        if (SUCCEEDED(hr) && x->c->special == DXV_OWN_RESOLVE) hr = make_hdr(x);
     } else {
         D3D12_CPU_DESCRIPTOR_HANDLE h;
         ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(g.rtvs, &h);
@@ -438,10 +478,21 @@ static HRESULT draw_dxgi(dxv_context *x) {
         if (FAILED(hr)) return hr;
         memcpy(m.pData, g.v, bytes);
         ID3D11DeviceContext_Unmap(g.ctx, (ID3D11Resource *)g.vb11, 0);
-        ID3D11DeviceContext_OMSetRenderTargets(g.ctx, 1, &g.rtv11, NULL);
+        ID3D11DeviceContext_OMSetRenderTargets(g.ctx, 1, g.hdr_rtv ? &g.hdr_rtv : &g.rtv11, NULL);
         ID3D11DeviceContext_RSSetViewports(g.ctx, 1, &vp);
-        ID3D11DeviceContext_ClearRenderTargetView(g.ctx, g.rtv11, clear);
+        ID3D11DeviceContext_ClearRenderTargetView(g.ctx, g.hdr_rtv ? g.hdr_rtv : g.rtv11, clear);
         ID3D11DeviceContext_Draw(g.ctx, x->vertex_count, 0);
+        if (g.hdr_rtv) {
+            ID3D11ShaderResourceView *none = NULL;
+            ID3D11DeviceContext_OMSetRenderTargets(g.ctx, 1, &g.rtv11, NULL);
+            ID3D11DeviceContext_VSSetShader(g.ctx, g.vr11, NULL, 0);
+            ID3D11DeviceContext_PSSetShader(g.ctx, g.pr11, NULL, 0);
+            ID3D11DeviceContext_PSSetShaderResources(g.ctx, 0, 1, &g.hdr_srv);
+            ID3D11DeviceContext_Draw(g.ctx, 3, 0);
+            ID3D11DeviceContext_PSSetShaderResources(g.ctx, 0, 1, &none);
+            ID3D11DeviceContext_VSSetShader(g.ctx, g.vs11, NULL, 0);
+            ID3D11DeviceContext_PSSetShader(g.ctx, g.ps11, NULL, 0);
+        }
         return ID3D11Device_GetDeviceRemovedReason(g.d11);
     }
     {
@@ -650,6 +701,7 @@ static void close_dxgi(dxv_context *x) {
     RELEASE(g.vb12); RELEASE(g.pso); RELEASE(g.root); RELEASE(g.list); RELEASE(g.allocator); RELEASE(g.rtvs);
     RELEASE(g.fence); RELEASE(g.queue); RELEASE(g.d12);
     RELEASE(g.off11); RELEASE(g.off10);
+    RELEASE(g.hdr_srv); RELEASE(g.hdr_rtv); RELEASE(g.pr11); RELEASE(g.vr11); RELEASE(g.ps11); RELEASE(g.vs11);
     RELEASE(g.vb11); RELEASE(g.ctx); RELEASE(g.d11);
     if (g.d10) ID3D10Device_ClearState(g.d10);
     RELEASE(g.vb10); RELEASE(g.il10); RELEASE(g.ps10); RELEASE(g.vs10); RELEASE(g.d10);

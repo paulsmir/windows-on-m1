@@ -108,6 +108,10 @@ static HRESULT run_case(dxv_context *x, int left, int top, int offline_frames) {
     uint16_t counter = 0;
     dxv_stage_set(x, DXV_STAGE_WINDOW);
     hr = make_window(x, left, top);
+    if (x->c->special == DXV_SMALL_BACK) {
+        x->width = x->width * 3 / 4;
+        x->height = x->height * 3 / 4;
+    }
     if (SUCCEEDED(hr)) hr = m->open(x);
     while (SUCCEEDED(hr) && (phase = x->s->phase) < 2 && !(offline_frames && counter >= offline_frames)) {
         if (x->fault != 4 || counter < 5) ++counter;

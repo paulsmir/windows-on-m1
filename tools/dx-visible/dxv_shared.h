@@ -38,7 +38,7 @@ typedef struct {
     const dxv_case *c;
     dxv_shared *s;
     HWND hwnd;
-    UINT width, height;     /* client size in pixels */
+    UINT width, height;     /* the back buffer: the client size but for DXV_SMALL_BACK */
     uint16_t nonce;
     int fault;              /* after five presents: 1 crash, 2 hang, 3 refuse, 4 stop counting; 5 transparent window (GDI) */
     int offline;            /* no runner, no screen: only the drawing is checked */
