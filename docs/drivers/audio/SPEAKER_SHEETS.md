@@ -493,6 +493,76 @@ harsh tone of EXP2770, and it can be repeated after every change.
 - **Stop:** as S-SENSE v2: FAULT, REVOKE class or HARD outcome, a rail hit in an ACTIVE chunk, `appliedCdB` above -9550.
 - **Rollback:** as S-SENSE v2.
 
+## S-GTEST: guard checkpoints 2 and 3 (package 0.1.12.24, stage `silent`; nothing audible)
+
+Two questions, one boot, about 10 minutes. Does m1n1 mute the speakers **by itself** when the driver goes silent? What do the
+amplifiers do when their clock stops and returns? Nothing here has run on hardware.
+
+- **WHY THIS HYPOTHESIS:**
+  1. No lease expiry has ever been seen on hardware: EXP2768 ended every grant with a DROP (`renews=0 expiries=0`). The whole
+     protection against a hang rests on this.
+  2. The same guard source (4e261f5a), compiled for the host and driven by this driver code, mutes within 260 ms with reason
+     EXPIRED when the driver stops talking.
+- **Package:** `.local/experiments/AUDIO-SPK-0.1.12.24`, sys f5d7b20f298c4a0bbaa773e0a47342343ca37145b857d3ba1690b0634bd6233a, commit 575a45c5,
+  **with its own decoder** (older ones do not know the receipt). Test package only: do not keep it, do not use it for S-SILENT or
+  S-LADDER.
+- **Difference to 0.1.12.22:** only code behind `AA_SPK_GUARD_TEST`. Without the registry value it behaves like 0.1.12.22.
+- **Why it cannot get loud:** ceiling compiled to -95.5 dB; the build stops if the switches are combined with a louder ceiling.
+  Checkpoint 2 never makes the amplifiers ACTIVE. Checkpoint 3 runs only while both amplifiers read back 0xc8 (-100 dB) or quieter.
+- **Before:** m1n1 **86cda775** + MUAUDSPK002 (b016a77a cannot raise SDZ), `audio_m1n1_preflight.py --level release` PASS for the
+  image and with `--log` for the boot. Checkpoint 1 and B3 passed. Headset out. `SpeakerB3Prepare` absent.
+- **The switch:** `SpeakerGuardTest` (REG_DWORD) in the device key. The driver deletes it at the next device start, **before** it
+  uses it; if the delete fails, nothing runs. Any value other than 2 or 3, or the wrong `SpeakerProtection`: result NOT_ALLOWED.
+
+```powershell
+$id = (Get-PnpDevice -InstanceId 'ACPI\APPL0006*').InstanceId
+$k  = "HKLM:\SYSTEM\CurrentControlSet\Enum\$id\Device Parameters"
+```
+
+### Checkpoint 2: the lease ends without the driver
+
+1. `Set-ItemProperty $k SpeakerProtection 0 -Type DWord; Set-ItemProperty $k SpeakerGuardTest 2 -Type DWord`
+2. `pnputil /restart-device "$id"`. No sound client runs. The test takes about 0.5 s at the device start: grant for 250 ms, volume at
+   the floor, then 400 ms without a page access.
+3. Decoder of the package. `(Get-ItemProperty $k).SpeakerGuardTest` must be empty.
+
+| Where | Pass |
+|---|---|
+| Receipt | `checkpoint=2 stage=silent result=OK volume amp0=0xc8 amp1=0xc8`, instance CURRENT, `low=1 reason=EXPIRED`, `GUARD TEST VERDICT: PASS` |
+| m1n1 report | `expiries=` one higher than before the test |
+| **m1n1 report, the actual proof** | the `transition` line whose status ends in `1` (granted) is followed by one that ends in `83` (revoked, EXPIRED); difference of the two `at=` values **at most 6,240,000** (hex, 24 MHz: 260 ms) |
+
+The receipt alone is **not** the proof: the driver's own look at 400 ms would also end an expired lease. Only a transition before
+that look (9,600,000 ticks) was made by m1n1 alone.
+
+`result=NOT_EXPIRED`, a transition later than 260 ms, or another reason: **the automatic mute does not work. End of the speaker
+work**, S-LADDER stays closed. `result=REFUSED` is a safe answer of the page: record the reason, repeat once.
+
+### Checkpoint 3: the clock stops and returns
+
+1. `Set-ItemProperty $k SpeakerProtection 1 -Type DWord; Set-ItemProperty $k SpeakerGuardTest 3 -Type DWord`, restart the device.
+2. `SpkVolRcpt` must show `stage=2 (silent)` and `ceilingCdB=-9550`. Otherwise stop, play nothing.
+3. Speakers endpoint **muted**. Then `spk.exe tone 60`. The test runs once, after 2 s of muted playback, and takes about 0.1 s.
+4. End the tone after 10 s, then the decoder.
+
+This is a measurement. `VERDICT: PASS` means only that the sequence ran. Record all four lines (`before`, `stopped`, `restarted`,
+`settled`) and the two `ampN:` lines.
+
+| Seen | Meaning |
+|---|---|
+| clock error while stopped, none after the restart, mode 0x00 | the amplifiers notice the loss and come back by themselves |
+| no clock error while stopped | bit 2 of INT_LTCH0 cannot be used as an alarm, or 20 ms is too short |
+| still latching after the restart, or mode not 0x00 | they do not come back by themselves: the driver must start them again after a clock loss |
+| `result=IO back on=1` and m1n1 shows LINK_OFF (`a3`) | m1n1 muted on the stopped link: valid and safe, record it |
+| `back on=0` | the clock did not return; the driver has reported a fault and shut the amplifiers down. Stop, keep the receipt |
+| `result=ARMED` | never ran: the endpoint was not muted or no stream ran for 2 s. Repeat with step 1 |
+
+A driver fault after the test is possible (the periodic read-back sees the latched clock error) and harmless; note it.
+
+- **Stop (both):** "Стоп"; any sound; stage or ceiling other than above; volume below 0xc8; the pin high after the end; a bugcheck.
+- **After:** `SpeakerProtection` = 0, `Remove-ItemProperty $k SpeakerGuardTest -ErrorAction SilentlyContinue`, restart the device, pin
+  low in the m1n1 report, then the package of the next step.
+
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.23; Pavel at the machine)
 
 Condensed 2026-12-25 from S-SENSE v2, S-FS and `SOUND_HOUR_BENCH.md` 5.3. **Where they differ, this page counts.** No new

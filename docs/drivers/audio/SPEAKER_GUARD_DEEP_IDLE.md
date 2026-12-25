@@ -129,6 +129,8 @@ source). No registry value or tool makes the driver stop renewing or stop the sp
 expiry has never been seen on hardware, November included. Both need a new test package with one-shot switches. Do not
 improvise them (hang, bugcheck, killed process, host session): those end in another reason or prove something else.
 
+**Later the same day:** package 0.1.12.24 (`AaSpkGuardTest`) has both switches. Sheet S-GTEST in `SPEAKER_SHEETS.md`. Not run yet.
+
 **Stop line:** an uncovered gap above 40 ms, or a pin that reads high after a drop, ends the speaker work until explained.
 
 ## 7. SoC watchdog while the speakers are released
