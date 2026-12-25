@@ -160,6 +160,8 @@ class DiskCache(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
             refused = int(re.search(r'FORGE OK refused (\d+) accepted \d+', r.stdout).group(1))
             self.assertGreater(refused, 250)
+            r = subprocess.run([str(fixture), '--wide', programs[0]], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout), (0, 'WIDE OK\n'), r.stderr[-800:])
 
     def test_a_second_run_translates_and_compiles_nothing(self):
         with tempfile.TemporaryDirectory(prefix='disk-runs-') as temp:

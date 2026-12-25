@@ -152,10 +152,10 @@ keep(const struct blob *key, const void *nir, size_t nir_bytes, const struct dxb
 static bool
 map_valid(const struct dxbc_binding_map *map, const uint32_t *limits)
 {
-   if (map->active > 1 || map->count > DXBC_BINDING_MAP_MAX || (!map->active && map->count))
+   if (map->active > 1 || (!map->active && map->count) || !dxbc_binding_map_whole(map))
       return false;
    for (uint32_t i = 0; i < map->count; ++i) {
-      const struct dxbc_binding *b = &map->bindings[i];
+      const struct dxbc_binding *b = dxbc_binding_at(map, i);
       if (b->kind >= DXBC_BINDING_KIND_COUNT ||
           (b->flags & ~(DXBC_BINDING_OPTIONAL | DXBC_BINDING_HEAP | DXBC_BINDING_DIRECT)))
          return false;
@@ -163,6 +163,40 @@ map_valid(const struct dxbc_binding_map *map, const uint32_t *limits)
          return false;
    }
    return true;
+}
+
+/* The bindings of a map behind its own ones: in an entry they follow the map,
+ * whose pointer to them is this process's and is stored as NULL. */
+static uint32_t
+map_tail(const struct dxbc_binding_map *map)
+{
+   return map->count > DXBC_BINDING_MAP_MAX ? map->count - DXBC_BINDING_MAP_MAX : 0;
+}
+
+/* The map at the start of a value; the bytes it takes, or 0: not a map that a
+ * translator gives for these limits, or out of memory. */
+static size_t
+map_read(const unsigned char *value, size_t size, const uint32_t *limits, struct dxbc_binding_map *map)
+{
+   if (size < sizeof(*map))
+      return 0;
+   memcpy(map, value, sizeof(*map));
+   const size_t own = sizeof(map->bindings), more = (size_t)map_tail(map) * sizeof(*map->bindings);
+   if (map->more || map_tail(map) > DXBC_HEAP_RANGE_MAX || more > size - sizeof(*map))
+      return 0;
+   if (more) {
+      struct dxbc_binding *all = malloc(own + more);
+      if (!all)
+         return 0;
+      memcpy(all, map->bindings, own);
+      memcpy((unsigned char *)all + own, value + sizeof(*map), more);
+      const uint32_t count = map->count;
+      map->more = all + DXBC_BINDING_MAP_MAX;
+      const bool good = map_valid(map, limits) && dxbc_binding_map_fill(map, all, count);
+      free(all);
+      return good ? sizeof(*map) + more : 0;
+   }
+   return map_valid(map, limits) ? sizeof(*map) : 0;
 }
 
 /* An earlier run's translation: the binding map, then the serialized NIR. */
@@ -178,13 +212,12 @@ from_disk(const struct dxbc_translation_input *in, struct dxbc_binding_map *map,
    if (write_key(&other, in, false))
       value = agx_win32_disk_get(AGX_WIN32_DISK_TRANSLATION, other.data, other.size, &size);
    if (value) {
-      if (size > sizeof(*map))
-         memcpy(map, value, sizeof(*map));
-      if (size <= sizeof(*map) || !map_valid(map, in->limits)) {
+      const size_t head = map_read(value, size, in->limits, map);
+      if (!head || head == size) {
          agx_win32_disk_reject();
-      } else if ((copy = malloc(size - sizeof(*map))) != NULL) {
-         *bytes = size - sizeof(*map);
-         memcpy(copy, value + sizeof(*map), *bytes);
+      } else if ((copy = malloc(size - head)) != NULL) {
+         *bytes = size - head;
+         memcpy(copy, value + head, *bytes);
       }
    }
    free(value);
@@ -261,10 +294,14 @@ dxbc_translation_cache_put(const struct dxbc_translation_input *in, const struct
       if (!body.out_of_memory)
          keep(&key, body.data, body.size, map);
    }
-   if (agx_win32_disk_active() && body.size && !body.out_of_memory && write_key(&other, in, false)) {
+   if (agx_win32_disk_active() && dxbc_binding_map_whole(map) && body.size && !body.out_of_memory && write_key(&other, in, false)) {
       struct blob value;
       blob_init(&value);
-      blob_write_bytes(&value, map, sizeof(*map));
+      struct dxbc_binding_map own = *map;
+      own.more = NULL;
+      blob_write_bytes(&value, &own, sizeof(own));
+      if (map_tail(map))
+         blob_write_bytes(&value, map->more, map_tail(map) * sizeof(*map->more));
       blob_write_bytes(&value, body.data, body.size);
       if (!value.out_of_memory)
          agx_win32_disk_put(AGX_WIN32_DISK_TRANSLATION, other.data, other.size, value.data, value.size);

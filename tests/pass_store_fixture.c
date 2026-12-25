@@ -410,6 +410,7 @@ static const char *forge_map(unsigned n, uint8_t *value, size_t *size)
    FORGE(true, map->active = 0);
    FORGE(true, map->count = DXBC_BINDING_MAP_MAX + 1);
    FORGE(true, map->count = UINT32_MAX);
+   FORGE(true, map->more = b);
    FORGE(true, b[0].kind = DXBC_BINDING_KIND_COUNT);
    FORGE(true, b[0].flags = 8);
    FORGE(true, (b[0].kind = DXBC_BINDING_CBV, b[0].flags = 0, b[0].slot = 14));
@@ -589,6 +590,54 @@ static void forge(int argc, char **argv)
    printf("FORGE OK refused %u accepted %u\n", forged, accepted);
 }
 
+/* A map with bindings behind its own ones: the entry holds them and not this
+ * process's address of them, and one that is out of its limits there is a miss. */
+static void wide(const char *path)
+{
+   static const struct agx_win32_disk_runtime runtime = {kept_get, kept_store, NULL};
+   static const uint32_t limits[DXBC_BINDING_KIND_COUNT] = {14, 128 | DXBC_BINDING_HEAP_RANGES,
+      8 | DXBC_BINDING_HEAP_RANGES, 16 | DXBC_BINDING_HEAP_RANGES};
+   enum { COUNT = DXBC_BINDING_MAP_MAX + 70 };
+   struct dxbc_binding all[COUNT];
+   nir_shader *nir = load(path);
+   CHECK(nir);
+   agx_win32_disk_identity("fixture", 7);
+   for (uint32_t round = 0; round < 3; ++round) {
+      const uint32_t tokens[] = {round, 1, 2, 3};
+      const struct dxbc_translation_input in = {.tokens = tokens, .bytes = sizeof(tokens), .stage = nir->info.stage,
+                                                .limits = limits, .options = &agx_nir_options};
+      struct dxbc_binding_map map, got, none = {0};
+      for (uint32_t i = 0; i < COUNT; ++i)
+         all[i] = (struct dxbc_binding){DXBC_BINDING_SRV, i, round, i, i, DXBC_BINDING_HEAP};
+      if (round) all[COUNT - 1].slot = round == 1 ? DXBC_HEAP_RANGE_MAX : UINT32_MAX;
+      CHECK(dxbc_binding_map_fill(&map, all, COUNT) && map.more);
+      struct agx_win32_disk_scope scope;
+      kept_entries = 0;
+      dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
+      agx_win32_disk_scope_begin(&scope, &runtime);
+      dxbc_translation_cache_put(&in, nir, &map);
+      agx_win32_disk_scope_end(&scope);
+      CHECK(kept_entries == 1);
+      const uint8_t *value = kept_entry[0].value;
+      for (size_t i = 0; i + sizeof(map.more) <= kept_entry[0].value_size; ++i)
+         CHECK(memcmp(value + i, &map.more, sizeof(map.more)));
+      dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
+      uint32_t before[AGX_WIN32_DISK_WORDS], after[AGX_WIN32_DISK_WORDS];
+      agx_win32_disk_stats(before);
+      got = none;
+      agx_win32_disk_scope_begin(&scope, &runtime);
+      nir_shader *back = dxbc_translation_cache_get(&in, &got);
+      agx_win32_disk_scope_end(&scope);
+      agx_win32_disk_stats(after);
+      CHECK(!back == (round > 0));
+      CHECK(after[AGX_WIN32_DISK_BAD] - before[AGX_WIN32_DISK_BAD] == (round > 0));
+      if (round) continue;
+      CHECK(got.count == COUNT && got.more == map.more);
+      for (uint32_t i = 0; i < COUNT; ++i) CHECK(!memcmp(dxbc_binding_at(&got, i), &all[i], sizeof(all[i])));
+   }
+   printf("WIDE OK\n");
+}
+
 static int by_value(const void *a, const void *b) { return *(double *)a < *(double *)b ? -1 : *(double *)a > *(double *)b; }
 
 int main(int argc, char **argv)
@@ -613,6 +662,11 @@ int main(int argc, char **argv)
    }
    if (argc > 2 && !strcmp(argv[1], "--forge")) {
       forge(argc - 2, argv + 2);
+      return 0;
+   }
+   if (argc == 3 && !strcmp(argv[1], "--wide")) {
+      name = argv[2];
+      wide(argv[2]);
       return 0;
    }
    if (argc > 3 && !strcmp(argv[1], "--disk")) {
