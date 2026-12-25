@@ -851,9 +851,9 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
    agx_screen->dev.user_timestamp_to_ns.num = 1u;
    agx_screen->dev.user_timestamp_to_ns.den = 1u;
    /* EXP1162: GoldSrc picked a 4x multisampled GL framebuffer as soon as
-    * the screen advertised one; the OpenGL ICD keeps advertising none.
-    * D3D-G5: the D3D UMD (Backend.Multisample) advertises 2x/4x, which the
-    * KMD encodes (utile_config log2, tib_blocks). */
+    * the screen advertised one, before the KMD encoded any.
+    * D3D-G5: an owner that sets Backend.Multisample advertises 2x/4x, which
+    * the KMD encodes (utile_config log2, tib_blocks). */
    if (!backend->Multisample) agx_screen->dev.debug |= AGX_DBG_NOMSAA;
    /* The Linux driver's ASAHI_MESA_DEBUG=nocompress (agx_open_device, which
     * this Windows screen does not call): no lossless compression for the

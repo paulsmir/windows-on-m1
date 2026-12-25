@@ -1,0 +1,20 @@
+EXPORTS
+    DrvCopyContext=AppleAgxOpenGLX64.DrvCopyContext
+    DrvCreateContext=AppleAgxOpenGLX64.DrvCreateContext
+    DrvCreateLayerContext=AppleAgxOpenGLX64.DrvCreateLayerContext
+    DrvDeleteContext=AppleAgxOpenGLX64.DrvDeleteContext
+    DrvDescribeLayerPlane=AppleAgxOpenGLX64.DrvDescribeLayerPlane
+    DrvDescribePixelFormat=AppleAgxOpenGLX64.DrvDescribePixelFormat
+    DrvGetLayerPaletteEntries=AppleAgxOpenGLX64.DrvGetLayerPaletteEntries
+    DrvGetProcAddress=AppleAgxOpenGLX64.DrvGetProcAddress
+    DrvPresentBuffers=AppleAgxOpenGLX64.DrvPresentBuffers
+    DrvRealizeLayerPalette=AppleAgxOpenGLX64.DrvRealizeLayerPalette
+    DrvReleaseContext=AppleAgxOpenGLX64.DrvReleaseContext
+    DrvSetCallbackProcs=AppleAgxOpenGLX64.DrvSetCallbackProcs
+    DrvSetContext=AppleAgxOpenGLX64.DrvSetContext
+    DrvSetLayerPaletteEntries=AppleAgxOpenGLX64.DrvSetLayerPaletteEntries
+    DrvSetPixelFormat=AppleAgxOpenGLX64.DrvSetPixelFormat
+    DrvShareLists=AppleAgxOpenGLX64.DrvShareLists
+    DrvSwapBuffers=AppleAgxOpenGLX64.DrvSwapBuffers
+    DrvSwapLayerBuffers=AppleAgxOpenGLX64.DrvSwapLayerBuffers
+    DrvValidateVersion=AppleAgxOpenGLX64.DrvValidateVersion

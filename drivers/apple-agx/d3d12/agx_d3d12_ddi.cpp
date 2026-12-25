@@ -169,6 +169,27 @@ static BOOL RovEnabled() {
     return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_ROV", value, sizeof(value)) == 1 && value[0] == '0');
 }
 
+/* The vertex and domain shaders may select the render target slice and the
+ * viewport: AGX vertex outputs carry both (Asahi vs_layer_viewport,
+ * tes_layer_viewport), so no geometry shader is needed.
+ * APPLE_AGX_D3D12_VPRT=0 answers "not supported" for one process. */
+static BOOL LayerViewportFromAnyShader() {
+    char value[2] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '0');
+}
+
+/* SV_StencilRef: the pixel shader's stencil value takes the place of the
+ * reference (AGX zs_emit); APPLE_AGX_D3D12_STENCIL_REF=0 answers "no". */
+static BOOL StencilRefEnabled() {
+    char value[2] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_STENCIL_REF", value, sizeof(value)) == 1 && value[0] == '0');
+}
+/* APPLE_AGX_D3D12_INT64=0 answers "no 64-bit integers" for one process. */
+static BOOL Int64OpsEnabled() {
+    char value[2] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_INT64", value, sizeof(value)) == 1 && value[0] == '0');
+}
+
 /* C53 (D3D12-C53-tiled-textures.md): Tiled Resources Tier 2 (C53T feedback,
  * C65 min/max) and the TILED format bit by default, validated on J313 by
  * EXP1902 (every C53B step; C65A heap, slot, static and cube min/max);
@@ -469,7 +490,8 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
                                    : TiledEnabled() ? D3D12DDI_TILED_RESOURCES_TIER_1 /* C53 */
                                                     : D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
             d.CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
-            d.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = FALSE;
+            d.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation =
+                LayerViewportFromAnyShader();
             d.OutputMergerLogicOp = TRUE; /* C57 */
             d.ResourceHeapTier = D3D12DDI_RESOURCE_HEAP_TIER_1;
         });
@@ -540,6 +562,7 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
         if (ShaderModel6Enabled() && arg->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0012)) {
             hr = Answer<D3D12DDI_SHADER_CAPS_0012>(arg, [](auto &d) {
                 d.MinPrecision = MinPrecisionCaps();
+                d.ShaderSpecifiedStencilRef = StencilRefEnabled();
                 d.TypedUAVLoadAdditionalFormats = kTypedUavLoads;
                 d.ROVs = RovEnabled(); /* EXP1889: SM 6 processes take this answer */
                 d.WaveOps = TRUE;
@@ -549,11 +572,15 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
                 for (UINT mask = info.CoreMask; mask; mask &= mask - 1u) ++cores;
                 d.TotalLaneCount = adapter_object.info_valid ? 128u * cores : 0u;
             });
+            /* 64-bit integers (SM 6.0, dxil Int64): the AGX compiler lowers them
+             * to 32-bit operations. 0042 only appends fields to 0012. */
+            if (SUCCEEDED(hr) && arg->DataSize >= sizeof(D3D12DDI_SHADER_CAPS_0015))
+                static_cast<D3D12DDI_SHADER_CAPS_0015 *>(arg->pData)->Int64Ops = Int64OpsEnabled();
             break;
         }
         hr = Answer<D3D12DDI_SHADER_CAPS_0003>(arg, [](auto &d) {
             d.MinPrecision = MinPrecisionCaps();
-            d.Doubles = FALSE; d.ShaderSpecifiedStencilRef = FALSE;
+            d.Doubles = FALSE; d.ShaderSpecifiedStencilRef = StencilRefEnabled();
             d.TypedUAVLoadAdditionalFormats = kTypedUavLoads; d.ROVs = RovEnabled();
         });
         break;
@@ -4082,6 +4109,16 @@ struct AgxD3d12SoTarget {
     AgxD3d12Heap *heap, *filled;
     UINT64 offset, size, filled_offset;
 };
+/* Viewports and scissors 1..15 (SV_ViewportArrayIndex) of the draws recorded
+ * while more than one viewport was set: immutable, owned by the list until its
+ * Reset. Draws with one viewport carry none. */
+static constexpr UINT kViewports = 16;
+struct AgxD3d12ViewportSet {
+    AgxD3d12ViewportSet *next;
+    UINT count; /* viewports set, 2..16; the later ones are zero */
+    D3D12DDI_VIEWPORT viewport[kViewports - 1u];
+    RECT scissor[kViewports - 1u];
+};
 struct AgxD3d12Draw {
     AgxD3d12PipelineState *pso;
     /* C6c: the VS and PS root bindings (AgxD3d12Dispatch slot records) */
@@ -4091,6 +4128,7 @@ struct AgxD3d12Draw {
     AgxD3d12Descriptor dsv; /* C6f: kind 0 = none */
     D3D12DDI_VIEWPORT viewport;
     RECT scissor;
+    const AgxD3d12ViewportSet *viewport_set; /* null: one viewport */
     UINT topology;
     AgxD3d12VertexBuffer vb[kVertexBuffers];
     FLOAT blend_factor[4];
@@ -4206,6 +4244,9 @@ struct AgxD3d12CommandList {
     AgxD3d12Descriptor dsv; /* C6f */
     D3D12DDI_VIEWPORT viewport;
     RECT scissor;
+    AgxD3d12ViewportSet more_viewports;  /* the current viewports and scissors 1..15 */
+    AgxD3d12ViewportSet *viewport_set;   /* their recorded copy, null after a setter */
+    AgxD3d12ViewportSet *viewport_sets;  /* every copy of this recording */
     UINT topology;
     AgxD3d12VertexBuffer vb[kVertexBuffers];
     AgxD3d12SoTarget so[kSoTargets]; /* C39 */
@@ -4274,9 +4315,28 @@ static HRESULT APIENTRY CreateCommandList(D3D12DDI_HDEVICE handle, const D3D12DD
     AdmissionUmdDiagnostic("measure-d3d12-command-list", S_OK, receipt, 2);
     return S_OK;
 }
+static void FreeViewportSets(AgxD3d12CommandList *list) {
+    while (AgxD3d12ViewportSet *set = list->viewport_sets) {
+        list->viewport_sets = set->next;
+        HeapFree(GetProcessHeap(), 0, set);
+    }
+    list->viewport_set = nullptr;
+}
+/* The recorded copy of the current viewports 1..15, made at the first draw
+ * after a setter; true with none while one viewport is set. */
+static bool CaptureViewportSet(AgxD3d12CommandList *list) {
+    if (list->more_viewports.count < 2u || list->viewport_set) return true;
+    auto *set = static_cast<AgxD3d12ViewportSet *>(HeapAlloc(GetProcessHeap(), 0, sizeof(AgxD3d12ViewportSet)));
+    if (!set) return false;
+    *set = list->more_viewports;
+    set->next = list->viewport_sets;
+    list->viewport_sets = list->viewport_set = set;
+    return true;
+}
 static VOID APIENTRY DestroyCommandList(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDLIST handle) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
+    FreeViewportSets(list);
     if (list->bundle) HeapFree(GetProcessHeap(), 0, list->bundle);
     list->bundle = nullptr;
     list->bundle_bytes = list->bundle_capacity = 0;
@@ -4321,6 +4381,8 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     memset(&list->dsv, 0, sizeof(list->dsv));
     memset(&list->viewport, 0, sizeof(list->viewport));
     memset(&list->scissor, 0, sizeof(list->scissor));
+    FreeViewportSets(list);
+    memset(&list->more_viewports, 0, sizeof(list->more_viewports));
     list->topology = 0;
     memset(list->vb, 0, sizeof(list->vb));
     memset(list->so, 0, sizeof(list->so));
@@ -5238,8 +5300,17 @@ static VOID APIENTRY RsSetViewports(D3D12DDI_HCOMMANDLIST handle, UINT count, co
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     list->state |= AGX_LIST_BIT(pfnRsSetViewports);
-    if (count && viewports) list->viewport = viewports[0]; /* one viewport (no SV_ViewportArrayIndex yet) */
+    if (count && viewports) list->viewport = viewports[0];
     else memset(&list->viewport, 0, sizeof(list->viewport));
+    /* one call sets them all: those it does not name are disabled (zero) */
+    const UINT set = !viewports ? 0u : count < kViewports ? count : kViewports;
+    AgxD3d12ViewportSet &more = list->more_viewports;
+    if (set > 1u || more.count > 1u) {
+        memset(more.viewport, 0, sizeof(more.viewport));
+        if (set > 1u) memcpy(more.viewport, viewports + 1, (set - 1u) * sizeof(more.viewport[0]));
+        list->viewport_set = nullptr;
+    }
+    more.count = set;
 }
 static VOID APIENTRY RsSetScissorRects(D3D12DDI_HCOMMANDLIST handle, UINT count, const D3D12DDI_RECT *rects) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -5252,6 +5323,10 @@ static VOID APIENTRY RsSetScissorRects(D3D12DDI_HCOMMANDLIST handle, UINT count,
         list->scissor.right = rects[0].right;
         list->scissor.bottom = rects[0].bottom;
     }
+    AgxD3d12ViewportSet &more = list->more_viewports;
+    for (UINT i = 1; i < kViewports; ++i)
+        more.scissor[i - 1u] = rects && i < count ? RECT{rects[i].left, rects[i].top, rects[i].right, rects[i].bottom} : RECT{};
+    list->viewport_set = nullptr;
 }
 static VOID APIENTRY IaSetTopology(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_PRIMITIVE_TOPOLOGY topology) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -6351,6 +6426,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
                  : indexed && !list->index_heap ? 6u
                  : list->commands + (pso->gs_dwords ? 1u : 0u) + (pso->hs_dwords ? 2u : 0u) >= kListCommands ? 3u : 0u;
     AgxD3d12Dispatch vs_bind = {}, ps_bind = {};
+    if (!refusal && !CaptureViewportSet(list)) refusal = 11u;
     if (!refusal && FAILED(CompileForRecord(list->device, pso, list->graphics_root, false))) refusal = 7u;
     if (!refusal) refusal = ResolveRoot(list, list->graphics_root, list->graphics_root_va, list->graphics_root_dwords,
                                         D3D12DDI_SHADER_VISIBILITY_VERTEX, &vs_bind);
@@ -6393,6 +6469,7 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     draw.dsv = list->dsv;
     draw.viewport = list->viewport;
     draw.scissor = list->scissor;
+    draw.viewport_set = list->viewport_set;
     draw.topology = list->topology;
     memcpy(draw.vb, list->vb, sizeof(draw.vb));
     if (pso->so.declared) memcpy(draw.so, list->so, sizeof(draw.so)); /* C39 */
@@ -6545,7 +6622,7 @@ static VOID APIENTRY ExecuteIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOM
     }
     if (signature->arguments > 1) {
         /* C31: the list state and signature at this call */
-        if (list->commands >= kListCommands) {
+        if (list->commands >= kListCommands || !CaptureViewportSet(list)) {
             ListError(list, E_INVALIDARG);
             return;
         }
@@ -7411,6 +7488,13 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     draw.Viewport[4] = d.viewport.MinDepth;
     draw.Viewport[5] = d.viewport.MaxDepth;
     draw.Scissor = d.scissor;
+    if (d.viewport_set) {
+        static_assert(sizeof(D3D12DDI_VIEWPORT) == sizeof(draw.MoreViewports[0]));
+        static_assert(kViewports == AGX_D3D12_VIEWPORTS);
+        draw.MoreViewportCount = d.viewport_set->count - 1u;
+        draw.MoreViewports = reinterpret_cast<const float(*)[6]>(d.viewport_set->viewport);
+        draw.MoreScissors = d.viewport_set->scissor;
+    }
     draw.Topology = d.topology;
     for (UINT v = 0; v < kVertexBuffers; ++v) {
         if (!d.vb[v].heap) continue;

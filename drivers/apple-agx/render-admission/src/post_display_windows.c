@@ -4,16 +4,13 @@
  * the shared stop path (lifecycle.c AdmissionStopDeviceInternal). */
 #include "render_admission.h"
 
-/* Clear the returned surface to black before the hand-back, through a
- * write-combined map, only when the range is not Windows RAM (clearing is "if
- * possible" in the release contract; a skipped fill does not fail the release). */
-static ULONG AdmissionStopFillBlack(ULONGLONG Pa, ULONGLONG Bytes, ULONG *FillUs) {
+/* A write-combined map of the POST surface, only when it is not Windows RAM. */
+_Use_decl_annotations_ ULONG AdmissionPostSurfaceMap(ULONGLONG Pa, ULONGLONG Bytes,
+                                                      PVOID *Cpu) {
   PPHYSICAL_MEMORY_RANGE ranges;
   PHYSICAL_ADDRESS base;
-  LARGE_INTEGER frequency, t0, t1;
-  PVOID cpu;
   ULONG i;
-  *FillUs = 0u;
+  *Cpu = NULL;
   if (Pa == 0ULL || Bytes == 0ULL || Pa + Bytes < Pa)
     return ADMISSION_STOP_FILL_NA;
   ranges = MmGetPhysicalMemoryRangesEx2(NULL, 0u);
@@ -30,10 +27,21 @@ static ULONG AdmissionStopFillBlack(ULONGLONG Pa, ULONGLONG Bytes, ULONG *FillUs
   }
   ExFreePool(ranges);
   base.QuadPart = (LONGLONG)Pa;
+  *Cpu = MmMapIoSpaceEx(base, (SIZE_T)Bytes, PAGE_READWRITE | PAGE_WRITECOMBINE);
+  return *Cpu == NULL ? ADMISSION_STOP_FILL_MAP_FAIL : ADMISSION_STOP_FILL_DONE;
+}
+
+/* Clear the returned surface to black before the hand-back (clearing is "if
+ * possible" in the release contract; a skipped fill does not fail the release). */
+static ULONG AdmissionStopFillBlack(ULONGLONG Pa, ULONGLONG Bytes, ULONG *FillUs) {
+  LARGE_INTEGER frequency, t0, t1;
+  PVOID cpu;
+  ULONG result;
+  *FillUs = 0u;
   t0 = KeQueryPerformanceCounter(&frequency);
-  cpu = MmMapIoSpaceEx(base, (SIZE_T)Bytes, PAGE_READWRITE | PAGE_WRITECOMBINE);
-  if (cpu == NULL)
-    return ADMISSION_STOP_FILL_MAP_FAIL;
+  result = AdmissionPostSurfaceMap(Pa, Bytes, &cpu);
+  if (result != ADMISSION_STOP_FILL_DONE)
+    return result;
   RtlZeroMemory(cpu, (SIZE_T)Bytes); /* black in X8R8G8B8 / A8R8G8B8 */
   KeMemoryBarrier();
   MmUnmapIoSpace(cpu, (SIZE_T)Bytes);

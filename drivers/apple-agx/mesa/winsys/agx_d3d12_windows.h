@@ -377,8 +377,8 @@ HRESULT AgxD3d12OwnerMapReservedTextureTile(AGX_D3D12_OWNER *Owner, const AGX_D3
  * blocks */
 int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
 /* C32: ResolveSubresource -- the average of a multisampled level's samples
- * into a single-sampled level of the same size (a Gallium resolve blit), or
- * with Region of one rectangle, for levels of any size. */
+ * into a single-sampled level of the same size (a Gallium resolve blit), or of
+ * one source rectangle into a place of any level that holds it (Region) */
 typedef struct {
   unsigned DstX, DstY, SrcX, SrcY, Width, Height;
 } AGX_D3D12_RESOLVE_REGION;
@@ -589,6 +589,7 @@ HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAP
                                     AGX_D3D12_GRAPHICS *Graphics);
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
 #define AGX_D3D12_VB_SLOTS 16
+#define AGX_D3D12_VIEWPORTS 16
 typedef struct {
   AGX_D3D12_GRAPHICS *Pipeline;
   unsigned NumRtvs;
@@ -604,6 +605,11 @@ typedef struct {
   } Dsv;
   float Viewport[6]; /* TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth */
   RECT Scissor;
+  /* viewports and scissors 1..MoreViewportCount (SV_ViewportArrayIndex), in
+   * Viewport's layout; 0 and NULL with one viewport */
+  unsigned MoreViewportCount;
+  const float (*MoreViewports)[6];
+  const RECT *MoreScissors;
   unsigned Topology; /* D3D_PRIMITIVE_TOPOLOGY (C37: 33..64 = 1..32 control point patch lists) */
   struct {
     const AGX_D3D12_BUFFER *Buffer; /* NULL = unbound */

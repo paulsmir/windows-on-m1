@@ -130,6 +130,7 @@ struct AGX_D3D12_OWNER {
   uint32_t HeapTables[AGX_D3D12_HEAP_STAGES][4 * AGX_D3D12_HEAP_RANGES + DXBC_HEAP_SAMPLER_MAP_MAX + 4];
   float TirViewport[4];
   bool TirViewportValid;
+  UINT MoreViewports; /* viewports 1..n the context holds from the last draw */
   /* EXP1829 (Multithreading's shadow pass): a PSO without a pixel shader
    * draws with this empty one -- Asahi always reads the bound FS */
   void *EmptyFs;
@@ -4465,7 +4466,17 @@ extern "C" HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *owner, const 
   return S_OK;
 }
 
-/* C32: a whole-level resolve blit; Gallium averages colour samples */
+/* C32: the region of a resolve: a whole level needs equal extents, a
+ * rectangle must lie inside both levels */
+static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsigned src_width, unsigned src_height,
+                                 const AGX_D3D12_RESOLVE_REGION *region) {
+  if (!region) return dst_width == src_width && dst_height == src_height;
+  return region->Width && region->Height && region->SrcX <= src_width && region->Width <= src_width - region->SrcX &&
+         region->SrcY <= src_height && region->Height <= src_height - region->SrcY && region->DstX <= dst_width &&
+         region->Width <= dst_width - region->DstX && region->DstY <= dst_height &&
+         region->Height <= dst_height - region->DstY;
+}
+/* C32: a resolve blit; Gallium averages colour samples */
 extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
                                         unsigned dst_layer, const AGX_D3D12_BUFFER *src, unsigned src_layer,
                                         DXGI_FORMAT format, const AGX_D3D12_RESOLVE_REGION *region) {
@@ -4476,14 +4487,9 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   const enum pipe_format view = FormatTranslate(format, FALSE);
   const struct util_format_description *desc = view != PIPE_FORMAT_NONE ? util_format_description(view) : NULL;
   if (!desc || desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS || s->nr_samples <= 1 || d->nr_samples > 1 ||
-      d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size)
-    return E_INVALIDARG;
-  const unsigned dst_width = level_extent(d->width0, dst_level), dst_height = level_extent(d->height0, dst_level);
-  const AGX_D3D12_RESOLVE_REGION whole = {0u, 0u, 0u, 0u, s->width0, s->height0};
-  const AGX_D3D12_RESOLVE_REGION &r = region ? *region : whole;
-  if ((!region && (dst_width != s->width0 || dst_height != s->height0)) || !r.Width || !r.Height ||
-      r.SrcX > s->width0 || r.Width > s->width0 - r.SrcX || r.SrcY > s->height0 || r.Height > s->height0 - r.SrcY ||
-      r.DstX > dst_width || r.Width > dst_width - r.DstX || r.DstY > dst_height || r.Height > dst_height - r.DstY)
+      d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size ||
+      !resolve_region_valid(level_extent(d->width0, dst_level), level_extent(d->height0, dst_level), s->width0,
+                            s->height0, region))
     return E_INVALIDARG;
   /* the formats u_blitter needs (is_blit_generic_supported): agx_blit
    * traps on an unsupported blit instead of failing */
@@ -4497,19 +4503,24 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   blit.dst.resource = d;
   blit.dst.level = dst_level;
   blit.dst.format = view;
-  blit.dst.box.x = static_cast<int>(r.DstX);
-  blit.dst.box.y = static_cast<int>(r.DstY);
+  blit.dst.box.x = blit.dst.box.y = 0;
   blit.dst.box.z = static_cast<int16_t>(dst_layer);
-  blit.dst.box.width = static_cast<int>(r.Width);
-  blit.dst.box.height = static_cast<int>(r.Height);
+  blit.dst.box.width = static_cast<int>(s->width0);
+  blit.dst.box.height = static_cast<int>(s->height0);
   blit.dst.box.depth = 1;
   blit.src.resource = s;
   blit.src.level = 0;
   blit.src.format = view;
   blit.src.box = blit.dst.box;
-  blit.src.box.x = static_cast<int>(r.SrcX);
-  blit.src.box.y = static_cast<int>(r.SrcY);
   blit.src.box.z = static_cast<int16_t>(src_layer);
+  if (region) {
+    blit.dst.box.x = static_cast<int>(region->DstX);
+    blit.dst.box.y = static_cast<int>(region->DstY);
+    blit.src.box.x = static_cast<int>(region->SrcX);
+    blit.src.box.y = static_cast<int>(region->SrcY);
+    blit.src.box.width = blit.dst.box.width = static_cast<int>(region->Width);
+    blit.src.box.height = blit.dst.box.height = static_cast<int>(region->Height);
+  }
   blit.mask = PIPE_MASK_RGBA;
   blit.filter = PIPE_TEX_FILTER_NEAREST;
   owner->Context->blit(owner->Context, &blit);
@@ -6360,6 +6371,48 @@ static void stream_keep_receipt(AGX_D3D12_OWNER *owner, struct pipe_context *pip
   owner->StreamKeepDropped = v[2];
   receipt("measure-d3d12-stream-keep", S_OK, 1u, v[0], v[1], v[2], v[3]);
 }
+/* A D3D viewport (TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth) as
+ * Gallium's transform: y flipped, half-z. */
+static struct pipe_viewport_state d3d_viewport(const float v[6]) {
+  struct pipe_viewport_state viewport = {};
+  const float hw = v[2] / 2.0f, hh = v[3] / 2.0f;
+  viewport.scale[0] = hw;
+  viewport.scale[1] = -hh;
+  viewport.scale[2] = v[5] - v[4];
+  viewport.translate[0] = hw + v[0];
+  viewport.translate[1] = hh + v[1];
+  viewport.translate[2] = v[4];
+  viewport.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+  viewport.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+  viewport.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+  viewport.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+  return viewport;
+}
+static struct pipe_scissor_state d3d_scissor(const RECT *rect) {
+  struct pipe_scissor_state scissor = {};
+  scissor.minx = static_cast<uint16_t>(rect->left < 0 ? 0 : rect->left);
+  scissor.miny = static_cast<uint16_t>(rect->top < 0 ? 0 : rect->top);
+  scissor.maxx = static_cast<uint16_t>(rect->right < 0 ? 0 : rect->right);
+  scissor.maxy = static_cast<uint16_t>(rect->bottom < 0 ? 0 : rect->bottom);
+  return scissor;
+}
+/* Viewports 1..15 of a draw; those a previous draw left and this one does not
+ * set become empty. */
+static void set_more_viewports(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
+  struct pipe_viewport_state viewports[AGX_D3D12_VIEWPORTS - 1u];
+  struct pipe_scissor_state scissors[AGX_D3D12_VIEWPORTS - 1u];
+  static const float none[6] = {};
+  static const RECT empty = {};
+  const UINT set = draw->MoreViewportCount < AGX_D3D12_VIEWPORTS - 1u ? draw->MoreViewportCount : AGX_D3D12_VIEWPORTS - 1u;
+  const UINT count = set > owner->MoreViewports ? set : owner->MoreViewports;
+  for (UINT i = 0; i < count; ++i) {
+    viewports[i] = d3d_viewport(i < set ? draw->MoreViewports[i] : none);
+    scissors[i] = d3d_scissor(i < set ? &draw->MoreScissors[i] : &empty);
+  }
+  owner->Context->set_viewport_states(owner->Context, 1, count, viewports);
+  owner->Context->set_scissor_states(owner->Context, 1, count, scissors);
+  owner->MoreViewports = set;
+}
 
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
@@ -6482,25 +6535,12 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   if (!count && !owner->EmptyVelems) return E_OUTOFMEMORY;
   pipe->bind_vertex_elements_state(pipe, count ? graphics->Velems : owner->EmptyVelems);
   pipe->set_vertex_buffers(pipe, vb_count, buffers);
-  struct pipe_viewport_state viewport = {};
   const float hw = draw->Viewport[2] / 2.0f, hh = draw->Viewport[3] / 2.0f;
-  viewport.scale[0] = hw;
-  viewport.scale[1] = -hh;
-  viewport.scale[2] = draw->Viewport[5] - draw->Viewport[4];
-  viewport.translate[0] = hw + draw->Viewport[0];
-  viewport.translate[1] = hh + draw->Viewport[1];
-  viewport.translate[2] = draw->Viewport[4];
-  viewport.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
-  viewport.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
-  viewport.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-  viewport.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+  const struct pipe_viewport_state viewport = d3d_viewport(draw->Viewport);
   pipe->set_viewport_states(pipe, 0, 1, &viewport);
-  struct pipe_scissor_state scissor = {};
-  scissor.minx = static_cast<uint16_t>(draw->Scissor.left < 0 ? 0 : draw->Scissor.left);
-  scissor.miny = static_cast<uint16_t>(draw->Scissor.top < 0 ? 0 : draw->Scissor.top);
-  scissor.maxx = static_cast<uint16_t>(draw->Scissor.right < 0 ? 0 : draw->Scissor.right);
-  scissor.maxy = static_cast<uint16_t>(draw->Scissor.bottom < 0 ? 0 : draw->Scissor.bottom);
+  const struct pipe_scissor_state scissor = d3d_scissor(&draw->Scissor);
   pipe->set_scissor_states(pipe, 0, 1, &scissor);
+  if (draw->MoreViewportCount || owner->MoreViewports) set_more_viewports(owner, draw);
   struct pipe_blend_color blend_color = {};
   for (unsigned i = 0; i < 4; ++i) blend_color.color[i] = draw->BlendFactor[i];
   pipe->set_blend_color(pipe, &blend_color);

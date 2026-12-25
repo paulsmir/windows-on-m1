@@ -65,8 +65,8 @@ typedef struct {
   /* Depth/stencil (ZLS) attachments may be submitted: set by the OpenGL ICD
    * (CS 1.6, EXP1149) and the D3D UMD (D3D-G4). */
   int ZlsAttachments;
-  /* D3D-G5: the screen advertises 2x/4x multisampling (D3D UMD only; the
-   * OpenGL ICD keeps AGX_DBG_NOMSAA, EXP1162). */
+  /* D3D-G5: the screen advertises 2x/4x multisampling (the D3D UMDs and the
+   * OpenGL ICD set it; without it the screen has AGX_DBG_NOMSAA). */
   int Multisample;
   /* D3D-H6: the screen's contexts give D3D10/11 out-of-bounds buffer
    * semantics (D3D UMD only; the OpenGL ICD keeps the robustness its
