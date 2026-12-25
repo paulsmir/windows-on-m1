@@ -2547,6 +2547,13 @@ static HRESULT CreateReservedTexture(AgxD3d12Device *device, AgxD3d12Heap *heap,
     return hr;
 }
 #endif
+/* The D3D10/11 frontend's switch (agx_d3d10_windows.cpp); read only when a
+ * half-float PRIMARY buffer is created. */
+static bool FloatBackBuffers() {
+    char value[4] = {};
+    return !(GetEnvironmentVariableA("APPLE_AGX_D3D_BACK_BUFFER_FORMATS", value, sizeof(value)) == 1 && value[0] == '0');
+}
+
 static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATEHEAP_0001 *heap_arg,
                                               D3D12DDI_HHEAP heap_handle, D3D12DDI_HRTRESOURCE runtime_resource,
                                               const D3D12DDIARG_CREATERESOURCE_0003 *resource_arg,
@@ -2659,7 +2666,11 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
                                   resource_arg->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
                                   /* C40: an RGBA8 presentation allocation converted at present */
-                                  resource_arg->Format == DXGI_FORMAT_R10G10B10A2_UNORM);
+                                  resource_arg->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                                  /* the same for half-float, only for a swapchain's buffer (BP-1):
+                                   * every engine renders into half-float targets of its own */
+                                  (resource_arg->Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                                   (heap_arg->Flags & D3D12DDI_HEAP_FLAG_PRIMARY) != 0 && FloatBackBuffers()));
         /* BP-1: a swapchain back buffer's committed heap carries
          * D3D12DDI_HEAP_FLAG_PRIMARY (EXP2361: Flags 0x30); its kernel
          * allocation is created as a primary (umd_primary_backbuffer.h). */

@@ -331,9 +331,10 @@ struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {
   ADMISSION_UMD_RESOURCE Resource;
   AGX_WIN32_SCREEN_BUFFER RenderBuffer;
   struct pipe_resource *RenderResource;
-  /* A multisampled back buffer (BltDXGI source): what the application renders
-   * into; resolved into RenderResource or the Blt destination. Else NULL. */
-  struct pipe_resource *Multisampled;
+  /* What the application renders into when RenderResource cannot be it: a
+   * multisampled, 10-bit or half-float back buffer. Resolved and converted into
+   * RenderResource or the Blt destination. Else NULL. */
+  struct pipe_resource *Private;
   AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Next;
 };
 
@@ -370,47 +371,120 @@ static BOOL presentation_pipe_format(const struct pipe_resource *resource,
   switch(resource->format) {
   case PIPE_FORMAT_B8G8R8A8_UNORM:
   case PIPE_FORMAT_R8G8B8A8_UNORM:
+  case PIPE_FORMAT_R10G10B10A2_UNORM:
+  case PIPE_FORMAT_R16G16B16A16_FLOAT:
     *format=resource->format;return TRUE;
   default: return FALSE;
   }
 }
 
+/* DXGI ("Converting data for the color space"): integer display formats hold
+ * sRGB-encoded values, R16G16B16A16_FLOAT linear ones. Between two integer
+ * formats the stored values are copied; half-float into 8 bits is encoded. */
+static BOOL presentation_convert(enum pipe_format source,
+                                 enum pipe_format *destination) {
+  if(source==*destination ||
+     (source!=PIPE_FORMAT_R16G16B16A16_FLOAT &&
+      *destination!=PIPE_FORMAT_R16G16B16A16_FLOAT)) return TRUE;
+  if(*destination==PIPE_FORMAT_B8G8R8A8_UNORM)
+    *destination=PIPE_FORMAT_B8G8R8A8_SRGB;
+  else if(*destination==PIPE_FORMAT_R8G8B8A8_UNORM)
+    *destination=PIPE_FORMAT_R8G8B8A8_SRGB;
+  else return FALSE;
+  return TRUE;
+}
+
 /* What the application renders into and copies from. */
 static struct pipe_resource *presentation_rendered(
     const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record) {
-  return record->Multisampled?record->Multisampled:record->RenderResource;
+  return record->Private?record->Private:record->RenderResource;
 }
 
-/* A 2x/4x back buffer of a blt-model swap chain: DXGI passes it to BltDXGI
- * with Flags.Resolve ("the source is a multi-sampled resource ... in which
- * D3D10_DDI_BIND_PRESENT was set"). Neither a shared surface nor a primary. */
-static BOOL presentation_multisampled_format(
+/* APPLE_AGX_D3D_BACK_BUFFER_FORMATS=0 in the application's environment refuses
+ * 10-bit, half-float, RGBA8 sRGB and unordered-access back buffers, as before; read once per process, only
+ * when such a buffer is created. */
+static BOOL presentation_formats_enabled(VOID) {
+  static volatile LONG cached=-1;
+  LONG value=InterlockedCompareExchange(&cached,-1,-1);
+  if(value<0) {
+    char text[2];
+    value=GetEnvironmentVariableA("APPLE_AGX_D3D_BACK_BUFFER_FORMATS",text,sizeof(text))==1 &&
+        text[0]=='0'?0:1;
+    InterlockedExchange(&cached,value);
+  }
+  return value!=0;
+}
+
+/* The storage of an sRGB back buffer (blt model; DXGI refuses sRGB in the flip
+ * model) is the UNORM one, as BGRA8's already is: its render target views
+ * encode and a present copies the bytes. */
+static DXGI_FORMAT presentation_storage_format(
+    const D3D10DDIARG_CREATERESOURCE *r) {
+  if(r->Format!=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+     !(r->BindFlags & D3D10_DDI_BIND_PRESENT) || !presentation_formats_enabled())
+    return r->Format;
+  const UINT values[2]={r->BindFlags,r->MiscFlags};
+  AdmissionUmdDiagnostic("measure-srgb-presentation",S_OK,values,2u);
+  return DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
+/* DXGI_USAGE_UNORDERED_ACCESS: a compute shader writes the back buffer. The
+ * linear storage takes such writes (AgxWin32AsahiImportLinearColor32), so the
+ * allocation contract, which has no name for the binding, does not see it. */
+static UINT presentation_bind_flags(const D3D10DDIARG_CREATERESOURCE *r) {
+  if(!(r->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS) ||
+     !presentation_formats_enabled()) return r->BindFlags;
+  const UINT values[3]={(UINT)r->Format,r->BindFlags,r->MiscFlags};
+  AdmissionUmdDiagnostic("measure-uav-presentation",S_OK,values,3u);
+  return r->BindFlags & ~(UINT)D3D11_DDI_BIND_UNORDERED_ACCESS;
+}
+
+/* A back buffer the 8-bit single-sampled presentation storage cannot be:
+ * - 2x/4x, blt model only: in a window DXGI passes it to BltDXGI with
+ *   Flags.Resolve ("the source is a multi-sampled resource ... in which
+ *   D3D10_DDI_BIND_PRESENT was set"); in exclusive full screen it is a primary
+ *   (pPrimaryDesc), and what is scanned out is its resolved presentation
+ *   allocation. Never a shared surface;
+ * - R10G10B10A2 and R16G16B16A16_FLOAT, blt or flip model (D3D12's C40). DWM
+ *   opens the storage and views it in the swap chain's format, which
+ *   CreateShaderResourceView translates. */
+static BOOL presentation_private_format(
     const D3D10DDIARG_CREATERESOURCE *r,enum pipe_format *format) {
-  if((r->SampleDesc.Count!=2u && r->SampleDesc.Count!=4u) ||
-     r->SampleDesc.Quality!=0u || r->pPrimaryDesc || r->pInitialDataUP ||
+  const BOOL single=r->SampleDesc.Count==1u;
+  if((!single && r->SampleDesc.Count!=2u && r->SampleDesc.Count!=4u) ||
+     r->SampleDesc.Quality!=0u || r->pInitialDataUP ||
      !(r->BindFlags & D3D10_DDI_BIND_PRESENT) ||
-     !(r->BindFlags & D3D10_DDI_BIND_RENDER_TARGET) ||
-     (r->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
-     !(AgxD3d10WindowsMsaaProbe() & 0x20u))
+     !(r->BindFlags & D3D10_DDI_BIND_RENDER_TARGET))
+    return FALSE;
+  if(r->SampleDesc.Count!=1u &&
+     ((r->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
+      !(AgxD3d10WindowsMsaaProbe() & 0x20u)))
     return FALSE;
   switch(r->Format) {
   case DXGI_FORMAT_B8G8R8A8_UNORM:
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    *format=PIPE_FORMAT_B8G8R8A8_UNORM;return TRUE;
+    *format=PIPE_FORMAT_B8G8R8A8_UNORM;return !single;
   case DXGI_FORMAT_R8G8B8A8_UNORM:
-    *format=PIPE_FORMAT_R8G8B8A8_UNORM;return TRUE;
+  case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    *format=PIPE_FORMAT_R8G8B8A8_UNORM;return !single;
+  case DXGI_FORMAT_R10G10B10A2_UNORM: /* no 2x/4x levels reported */
+    *format=PIPE_FORMAT_R10G10B10A2_UNORM;
+    return single && presentation_formats_enabled();
+  case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    *format=PIPE_FORMAT_R16G16B16A16_FLOAT;return presentation_formats_enabled();
   default: return FALSE;
   }
 }
 
-/* Presents show the resolved image. */
+/* Presents show the resolved and converted image. */
 static void presentation_resolve(struct pipe_context *context,
     const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record) {
   struct pipe_blit_info info={};
-  info.src.resource=record->Multisampled;
-  info.src.format=record->Multisampled->format;
+  info.src.resource=record->Private;
+  info.src.format=record->Private->format;
   info.dst.resource=record->RenderResource;
   info.dst.format=record->RenderResource->format;
+  if(!presentation_convert(info.src.format,&info.dst.format)) return;
   info.src.box.width=info.dst.box.width=(int32_t)record->RenderResource->width0;
   info.src.box.height=info.dst.box.height=(int32_t)record->RenderResource->height0;
   info.src.box.depth=info.dst.box.depth=1;
@@ -1131,19 +1205,19 @@ HRESULT AgxD3d10WindowsPresentationCreate(
   create.ResourceDimension=CreateResource->ResourceDimension;
   create.Usage=CreateResource->Usage;create.BindFlags=CreateResource->BindFlags;
   create.MapFlags=CreateResource->MapFlags;create.MiscFlags=CreateResource->MiscFlags;
-  create.Format=CreateResource->Format;create.SampleDesc=CreateResource->SampleDesc;
+  create.Format=presentation_storage_format(CreateResource);create.SampleDesc=CreateResource->SampleDesc;
   create.MipLevels=CreateResource->MipLevels;create.ArraySize=CreateResource->ArraySize;
   create.pPrimaryDesc=CreateResource->pPrimaryDesc;
-  /* A multisampled back buffer gets its own texture and a single-sampled
-   * presentation allocation (D3D12's C66). A refused one keeps its sample
-   * count and is refused with the reject-primary receipt as before. */
-  enum pipe_format multisampledFormat=PIPE_FORMAT_NONE;
-  if(CreateResource->SampleDesc.Count>1u && CreateResource->pMipInfoList &&
-     presentation_multisampled_format(CreateResource,&multisampledFormat)) {
+  /* A multisampled, 10-bit or half-float back buffer gets its own texture and a
+   * single-sampled 8-bit presentation allocation (D3D12's C66 and C40). A
+   * refused one is refused with the reject-primary receipt as before. */
+  enum pipe_format privateFormat=PIPE_FORMAT_NONE;
+  if(CreateResource->pMipInfoList &&
+     presentation_private_format(CreateResource,&privateFormat)) {
     struct pipe_resource templ={};
     const UINT width=CreateResource->pMipInfoList[0].TexelWidth;
     const UINT height=CreateResource->pMipInfoList[0].TexelHeight;
-    templ.target=PIPE_TEXTURE_2D;templ.format=multisampledFormat;
+    templ.target=PIPE_TEXTURE_2D;templ.format=privateFormat;
     templ.width0=width;templ.height0=(uint16_t)height;
     templ.depth0=1;templ.array_size=1;
     templ.nr_samples=templ.nr_storage_samples=
@@ -1152,20 +1226,27 @@ HRESULT AgxD3d10WindowsPresentationCreate(
     templ.bind=PIPE_BIND_RENDER_TARGET|PIPE_BIND_SAMPLER_VIEW;
     if(width && height && width<=ADMISSION_PRESENTATION_MAX_EXTENT &&
        height<=ADMISSION_PRESENTATION_MAX_EXTENT)
-      record->Multisampled=Device->Screen->resource_create(Device->Screen,&templ);
-    UINT values[6]={(UINT)CreateResource->Format,CreateResource->SampleDesc.Count,
-        width,height,CreateResource->BindFlags,CreateResource->MiscFlags};
-    const HRESULT made=record->Multisampled?S_OK:E_OUTOFMEMORY;
-    AdmissionUmdDiagnostic("measure-msaa-presentation",made,values,ARRAYSIZE(values));
+      record->Private=Device->Screen->resource_create(Device->Screen,&templ);
+    UINT values[7]={(UINT)CreateResource->Format,CreateResource->SampleDesc.Count,
+        width,height,CreateResource->BindFlags,CreateResource->MiscFlags,
+        CreateResource->pPrimaryDesc?1u:0u};
+    const HRESULT made=record->Private?S_OK:E_OUTOFMEMORY;
+    AdmissionUmdDiagnostic(CreateResource->SampleDesc.Count>1u?
+        "measure-msaa-presentation":"measure-wide-presentation",made,values,ARRAYSIZE(values));
     if(FAILED(made)) { HeapFree(GetProcessHeap(),0,record);return made; }
     create.SampleDesc.Count=1u;
+    /* BGRA8: the storage the display scans out in every mode, so that a
+     * primary is also visible when it is flipped to directly. */
+    create.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
   }
+  create.BindFlags=presentation_bind_flags(CreateResource);
   D3D10DDI_HDEVICE deviceHandle={0};D3D10DDI_HRESOURCE resourceHandle={0};
   deviceHandle.pDrvPrivate=&Device->Runtime;resourceHandle.pDrvPrivate=&record->Resource;
-  AdmissionUmdCreateResource(deviceHandle,&create,resourceHandle,RuntimeResource);
+  AdmissionUmdCreateResourceWithMetadata(deviceHandle,&create,resourceHandle,RuntimeResource,
+      record->Private?ADMISSION_PRESENT_RESOURCE_CONVERTED:0u,0u);
   if(record->Resource.Magic!=ADMISSION_UMD_RESOURCE_MAGIC ||
      !record->Resource.Retirement) {
-    if(record->Multisampled) AgxWin32AsahiResourceRelease(&record->Multisampled);
+    if(record->Private) AgxWin32AsahiResourceRelease(&record->Private);
     HeapFree(GetProcessHeap(),0,record);
     AdmissionUmdDiagnostic("g4-create-resource-exit",E_INVALIDARG,NULL,0u);
     return E_INVALIDARG;
@@ -1174,7 +1255,7 @@ HRESULT AgxD3d10WindowsPresentationCreate(
   AdmissionUmdDiagnostic("presentation-import",result,NULL,0u);
   if(FAILED(result)) {
     AdmissionUmdDiagnostic("g4-create-resource-exit",result,NULL,0u);
-    if(record->Multisampled) AgxWin32AsahiResourceRelease(&record->Multisampled);
+    if(record->Private) AgxWin32AsahiResourceRelease(&record->Private);
     AdmissionUmdDestroyResource(deviceHandle,resourceHandle);
     HeapFree(GetProcessHeap(),0,record);return result;
   }
@@ -1202,8 +1283,8 @@ HRESULT AgxD3d10WindowsPresentationDestroy(
         (UINT)(ULONG_PTR)Device->Runtime.KernelContext};
     AdmissionUmdDiagnostic("measure-presentation-destroy",S_OK,values,5u);
   }
-  if(record->Multisampled)
-    AgxWin32AsahiResourceRelease(&record->Multisampled);
+  if(record->Private)
+    AgxWin32AsahiResourceRelease(&record->Private);
   if(record->RenderResource) {
     AgxWin32AsahiResourceRelease(&record->RenderResource);
   }
@@ -1242,7 +1323,7 @@ static HRESULT flush_for_present(AGX_D3D10_WINDOWS_DEVICE *Device,
   InterlockedIncrement(&AgxD3d10Presents);
   InterlockedIncrement(&AgxD3d10DdiWindowPresents);
   for(UINT i=0;i<Count;++i)
-    if(Resources[i]->Multisampled) presentation_resolve(Device->Context,Resources[i]);
+    if(Resources[i]->Private) presentation_resolve(Device->Context,Resources[i]);
   APPLE_AGX_U32 before[16],after[16],bindings[16];
   AgxWin32AsahiContextDiagnostic(Device->Context,before,bindings);
   int flushed=AgxWin32AsahiContextFlushForPresent(Device->Context);
@@ -1420,7 +1501,7 @@ struct pipe_resource *AgxD3d10WindowsPresentationPipeResource(
 
 BOOL AgxD3d10WindowsPresentationMultisampled(
     const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource) {
-  return Resource && Resource->Multisampled;
+  return Resource && Resource->Private && Resource->Private->nr_samples>1;
 }
 
 int AgxD3d10WindowsClearRenderTargetRect(
@@ -1476,7 +1557,7 @@ HRESULT AgxD3d10WindowsPresentationRotate(
   D3DKMT_HANDLE saved=Resources[0]->Resource.KernelAllocation;
   AGX_WIN32_SCREEN_BUFFER savedBuffer=Resources[0]->RenderBuffer;
   struct pipe_resource *savedTarget=Resources[0]->RenderResource;
-  struct pipe_resource *savedMultisampled=Resources[0]->Multisampled;
+  struct pipe_resource *savedPrivate=Resources[0]->Private;
   for(UINT i=0;i+1u<Count;++i) {
     Resources[i]->Resource.KernelAllocation=
         Resources[i+1u]->Resource.KernelAllocation;
@@ -1484,13 +1565,13 @@ HRESULT AgxD3d10WindowsPresentationRotate(
         Resources[i+1u]->Resource.KernelAllocation;
     Resources[i]->RenderBuffer=Resources[i+1u]->RenderBuffer;
     Resources[i]->RenderResource=Resources[i+1u]->RenderResource;
-    Resources[i]->Multisampled=Resources[i+1u]->Multisampled;
+    Resources[i]->Private=Resources[i+1u]->Private;
   }
   Resources[Count-1u]->Resource.KernelAllocation=saved;
   Resources[Count-1u]->Resource.Retirement->KernelAllocation=saved;
   Resources[Count-1u]->RenderBuffer=savedBuffer;
   Resources[Count-1u]->RenderResource=savedTarget;
-  Resources[Count-1u]->Multisampled=savedMultisampled;
+  Resources[Count-1u]->Private=savedPrivate;
   ReleaseSRWLockExclusive(&Device->Runtime.ScreenBufferLock);
   return S_OK;
 }
@@ -1599,13 +1680,14 @@ HRESULT AgxD3d10WindowsPresentationBlt(
      source->Resource.Magic!=ADMISSION_UMD_RESOURCE_MAGIC ||
      !device->Context || !device->Context->blit)
     return E_INVALIDARG;
-  /* A multisampled source resolves, converts and stretches in this one blit
+  /* A private source resolves, converts and stretches in this one blit
    * (BltDXGI: no multi-pass approach for a present). */
   struct pipe_resource *target=presentation_rendered(destination);
   struct pipe_resource *rendered=presentation_rendered(source);
   enum pipe_format destinationFormat,sourceFormat;
   if(!presentation_pipe_format(target,&destinationFormat) ||
      !presentation_pipe_format(rendered,&sourceFormat) ||
+     !presentation_convert(sourceFormat,&destinationFormat) ||
      (target->nr_samples>1 && target->nr_samples!=rendered->nr_samples))
     return E_INVALIDARG;
   UINT dstX,dstY,dstWidth,dstHeight,srcX,srcY,srcWidth,srcHeight;

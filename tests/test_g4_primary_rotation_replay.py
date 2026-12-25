@@ -90,7 +90,7 @@ struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {
   NativeResource Resource;
   RenderBuffer RenderBuffer;
   pipe_resource *RenderResource;
-  pipe_resource *Multisampled;
+  pipe_resource *Private;
 };
 inline HRESULT AgxD3d10WindowsFlushRetire(AGX_D3D10_WINDOWS_DEVICE *) {
   return S_OK;
@@ -117,7 +117,9 @@ struct Device {
   pipe_context *pipe;
   pipe_sampler_view *sampler_views[MESA_SHADER_STAGES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
   struct { unsigned nr_cbufs; pipe_surface cbufs[PIPE_MAX_COLOR_BUFS]; } fb;
+  unsigned agx_uav_stages;
 };
+void AgxD3d11PresentationRotated(Device *) {}
 struct ShaderResourceView;
 struct RenderTargetView;
 struct Resource {
@@ -228,8 +230,8 @@ int main() {
   auto &identity = device.Runtime.ScreenBuffers[0].KernelAllocation;
 #endif
   pipe_resource samples[2]{};
-  records[0].Multisampled = &samples[0];
-  records[1].Multisampled = &samples[1];
+  records[0].Private = &samples[0];
+  records[1].Private = &samples[1];
   identity = 999;
   assert(AgxD3d10WindowsPresentationRotate(&device, order, 2) ==
          HRESULT_FROM_WIN32(ERROR_BUSY));
@@ -244,9 +246,9 @@ int main() {
   assert(records[1].RenderBuffer.Transport.Token == 1);
   assert(records[1].RenderResource == &targets[0]);
   /* a 4x back buffer's own texture moves with its presentation allocation */
-  assert(records[0].Multisampled == &samples[1]);
-  assert(records[1].Multisampled == &samples[0]);
-  records[0].Multisampled = records[1].Multisampled = nullptr;
+  assert(records[0].Private == &samples[1]);
+  assert(records[1].Private == &samples[0]);
+  records[0].Private = records[1].Private = nullptr;
 #ifdef APPLE_AGX_GPUVA_WINSYS
 #ifdef TEST_DIRECT_PRIMARY
   assert(device.Runtime.ScreenBuffers[0].KernelAllocation == 101);
