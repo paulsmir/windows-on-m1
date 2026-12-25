@@ -93,6 +93,11 @@ dxbc_to_nir_hs(const struct dxbc_program *program,
 /* RC74: a compute shader's run-time indexed temp arrays larger than this go
  * to the AGX stack (dxbc_nir_finalize) */
 #define DXBC_NIR_SCRATCH_ARRAY_BYTES 64
+/* agx_preprocess_nir's own limit for one array, in any stage */
+#define DXBC_NIR_ASAHI_SCRATCH_ARRAY_BYTES 256
+/* In any stage, arrays too small for the stack one by one go there when
+ * together they hold more than the register file (128 dwords). */
+#define DXBC_NIR_SCRATCH_SUM_BYTES 512
 
 /* The finalization tgsi_to_nir applies before handing NIR to a driver
  * without screen->finalize_nir (Asahi): lower returns and continue

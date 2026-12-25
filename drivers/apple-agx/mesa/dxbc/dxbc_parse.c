@@ -737,18 +737,25 @@ binding_tail(const struct dxbc_binding *bindings, uint32_t count)
 {
    const size_t bytes = count * sizeof(*bindings);
    struct binding_tail *head = __atomic_load_n(&binding_tails, __ATOMIC_ACQUIRE);
-   for (struct binding_tail *t = head; t; t = t->next)
-      if (t->count == count && !memcmp(t->at, bindings, bytes))
-         return t->at;
-   struct binding_tail *tail = malloc(sizeof(*tail) + bytes);
-   if (!tail)
-      return NULL;
-   tail->count = count;
-   memcpy(tail->at, bindings, bytes);
-   do
-      tail->next = head;
-   while (!__atomic_compare_exchange_n(&binding_tails, &head, tail, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE));
-   return tail->at;
+   struct binding_tail *searched = NULL, *tail = NULL;
+   for (;;) {
+      /* after a lost exchange: what other threads added meanwhile, which may
+       * be this content (maps are compared by the pointer) */
+      for (struct binding_tail *t = head; t != searched; t = t->next)
+         if (t->count == count && !memcmp(t->at, bindings, bytes)) {
+            free(tail);
+            return t->at;
+         }
+      if (!tail) {
+         if (!(tail = malloc(sizeof(*tail) + bytes)))
+            return NULL;
+         tail->count = count;
+         memcpy(tail->at, bindings, bytes);
+      }
+      tail->next = searched = head;
+      if (__atomic_compare_exchange_n(&binding_tails, &head, tail, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+         return tail->at;
+   }
 }
 
 int

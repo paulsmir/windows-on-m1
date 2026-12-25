@@ -21,7 +21,7 @@
  * (measure-soft-faults).  The COST line ends in "shape production" or
  * "shape stand-in": only the former may be compared with guest receipts.
  *
- * usage: dxil_agx_cost_fixture <dxil>|--synthetic-uav-reads=K|--synthetic-local-array=N|
+ * usage: dxil_agx_cost_fixture <dxil>|--synthetic-uav-reads=K|--synthetic-local-array=N[xK]|
  *        --synthetic-array-samples=N[,heap]|--synthetic-break-loops=N|--synthetic-shared-reads=K
  *        [--no-d3d-robust] [--assume-in-bounds] [--root-views=UAV,CBV]
  *        [--print-lowered] [--print-nir] [--print-selected] [--soft-fault|--soft-fault-loads]
@@ -1669,30 +1669,33 @@ print_shared_oracle(nir_shader *nir)
    }
 }
 
-/* --synthetic-local-array=N: an indexable temp of N dwords (DXBC x#, a
+/* --synthetic-local-array=N[xK]: K (1) indexable temps of N dwords each (DXBC x#, a
  * DXIL alloca) filled from u0 and read at a per-thread index, through the
  * frontend tail (dxbc_nir_finalize) as every translated shader */
 static nir_shader *
-synthetic_local_array(unsigned elements)
+synthetic_local_array(unsigned elements, unsigned arrays)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options, "rc74-local-array");
    b.shader->info.internal = false; /* an application shader (agx_compile treats internal scratch specially) */
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.num_ssbos = 2;
+   nir_def *thread = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0), *sum = NULL;
+   for (unsigned a = 0; a < arrays; ++a) {
    nir_variable *array = nir_local_variable_create(b.impl, glsl_array_type(glsl_uint_type(), elements, 4), "x0");
-   nir_def *thread = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_deref_instr *base = nir_build_deref_var(&b, array);
    for (unsigned i = 0; i < elements; ++i)
       nir_store_deref(&b, nir_build_deref_array_imm(&b, base, i),
-                      nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, (int)(4 * i)),
+                      nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, (int)(4 * (a * elements + i))),
                                     .access = ACCESS_NON_WRITEABLE, .align_mul = 4, .align_offset = 0),
                       1);
    nir_def *index = nir_umod_imm(&b, thread, elements);
    nir_def *value = nir_load_deref(&b, nir_build_deref_array(&b, base, index));
    nir_store_deref(&b, nir_build_deref_array(&b, base, nir_iadd_imm(&b, index, 1)), thread, 1);
    value = nir_iadd(&b, value, nir_load_deref(&b, nir_build_deref_array(&b, base, nir_umod_imm(&b, nir_iadd_imm(&b, thread, 7), elements))));
-   nir_store_ssbo(&b, value, nir_imm_int(&b, 1), nir_amul_imm(&b, thread, 4), .write_mask = 1,
+   sum = sum ? nir_iadd(&b, sum, value) : value;
+   }
+   nir_store_ssbo(&b, sum, nir_imm_int(&b, 1), nir_amul_imm(&b, thread, 4), .write_mask = 1,
                   .access = ACCESS_NON_READABLE, .align_mul = 4, .align_offset = 0);
    dxbc_nir_finalize(b.shader);
    return b.shader;
@@ -1967,7 +1970,7 @@ main(int argc, char **argv)
    }
    nir_shader *nir = NULL;
    void *bytes = NULL;
-   unsigned reads = 0;
+   unsigned reads = 0, arrays = 1;
    if (argc > 1 && sscanf(argv[1], "--synthetic-uav-reads=%u", &reads) == 1 && reads && reads <= 64) {
       nir = synthetic_uav_reads(reads);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-shared-reads=%u", &reads) == 1 && reads && reads <= 32) {
@@ -1988,8 +1991,9 @@ main(int argc, char **argv)
       nir = synthetic_shared_cse(reads);
       shared_forward_oracle = true;
       shared_cse_check = true;
-   } else if (argc > 1 && sscanf(argv[1], "--synthetic-local-array=%u", &reads) == 1 && reads && reads <= 256) {
-      nir = synthetic_local_array(reads);
+   } else if (argc > 1 && sscanf(argv[1], "--synthetic-local-array=%ux%u", &reads, &arrays) >= 1 && reads && reads <= 256 &&
+              arrays && arrays <= 80) {
+      nir = synthetic_local_array(reads, arrays);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-array-samples=%u", &reads) == 1 && reads && reads <= 16) {
       nir = synthetic_array_samples(reads, strstr(argv[1], ",heap") != NULL);
    } else if (argc > 1 && sscanf(argv[1], "--synthetic-loop-samples=%u", &reads) == 1 && reads && reads <= 8) {

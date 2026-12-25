@@ -203,6 +203,7 @@ class BindlessShaders(unittest.TestCase):
         # the probe's MANYARRAYS: x0-x79, written and read at run-time indices
         for name, binary, flags in (('arrays', self.dxil, ['--srv-ssbo']), ('arrays_bc', self.dxbc, ['--d3d12-heap'])):
             printed = self.run_fixture(binary, self.probe_shader(name), *flags, '--print-final')
+            self.assertIn('@load_scratch', printed)  # 80 arrays of 16 bytes are too much for the registers
             for thread in range(8):
                 got = nir_values.stores(printed, {}, None, [1], thread)
                 element = thread + 1 & 3
@@ -245,10 +246,10 @@ class BindlessShaders(unittest.TestCase):
                         words(heap)[4 * thread:][:4])
                 for shift in (0, -1, -2, 1, 7, -1003):
                     self.assertEqual(run(shift, -shift, flags, thread), want, (flags, thread, shift))
-            # below the range: the constant buffers' last one, not the buffer in the slot before
-            # (the texture query reaches the raw buffer before the textures, which D3D leaves undefined)
-            edge = run(0, -1, flags, 0, lambda k: nir_values.Texture((0, 0), 0) if k == 1012 else view(k))
-            self.assertEqual(edge[8:12], words(5006)[:4])
+            # below the range and past it: its last register, not what lies in the slots around it
+            for root in (-1, 5):
+                self.assertEqual(run(0, root, flags, 0)[:12], words(7)[4:8] + words(1012)[:4] + words(5006)[:4], (flags, root))
+                self.assertEqual(run(0, root, flags, 0)[12:15], [len(words(7)) // 8, 2016, 2016 & 7], (flags, root))
 
     def test_far_sampler_ranges(self):
         # 16 samplers in slots, 84 heap ranges before the 32 of the textures
@@ -314,6 +315,68 @@ int main(void) {
                             str(dxbc / 'dxbc_parse.c'), '-o', str(exe)], check=True, capture_output=True)
             r = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
+
+    def test_threads_that_add_one_tail_get_one_pointer(self):
+        # maps are compared with memcmp, their tails so by the pointer: two equal tails refuse a pipeline variant.
+        # The allocation of a new tail is where the other thread wins the race here, each time; then eight real ones.
+        code = '''#include <assert.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+static void *hooked_malloc(size_t);
+#define malloc hooked_malloc
+#include "dxbc_parse.c"
+#undef malloc
+enum { COUNT = DXBC_BINDING_MAP_MAX + 8, THREADS = 8, ROUNDS = 2000 };
+static struct dxbc_binding rival[COUNT];
+static struct dxbc_binding_map won;
+static int race; /* 1: the rival adds the same tail, 2: another one */
+static void *hooked_malloc(size_t bytes) {
+   if (race) { race = 0; assert(dxbc_binding_map_fill(&won, rival, COUNT)); }
+   return malloc(bytes);
+}
+static struct dxbc_binding_map maps[THREADS][ROUNDS];
+static uint32_t ready;
+static void *work(void *arg) {
+   const size_t t = (size_t)arg;
+   struct dxbc_binding b[COUNT] = {0};
+   for (uint32_t r = 0; r < ROUNDS; ++r) {
+      __atomic_add_fetch(&ready, 1, __ATOMIC_ACQ_REL);
+      while (__atomic_load_n(&ready, __ATOMIC_ACQUIRE) < (r + 1) * THREADS) ;
+      b[COUNT - 1].reg = 1000 + r;
+      assert(dxbc_binding_map_fill(&maps[t][r], b, COUNT));
+   }
+   return NULL;
+}
+int main(void) {
+   struct dxbc_binding b[COUNT] = {0};
+   struct dxbc_binding_map map;
+   b[COUNT - 1].reg = rival[COUNT - 1].reg = 1; race = 1;
+   assert(dxbc_binding_map_fill(&map, b, COUNT) && map.more == won.more && !memcmp(&map, &won, sizeof(map)));
+   b[COUNT - 1].reg = 2; rival[COUNT - 1].reg = 3; race = 2;
+   assert(dxbc_binding_map_fill(&map, b, COUNT) && map.more != won.more && map.more[7].reg == 2 && won.more[7].reg == 3);
+   struct dxbc_binding_map again;
+   assert(dxbc_binding_map_fill(&again, rival, COUNT) && again.more == won.more);
+   pthread_t threads[THREADS];
+   for (size_t t = 0; t < THREADS; ++t) assert(!pthread_create(&threads[t], NULL, work, (void *)t));
+   for (size_t t = 0; t < THREADS; ++t) pthread_join(threads[t], NULL);
+   for (int r = 0; r < ROUNDS; ++r) {
+      assert(maps[0][r].more[7].reg == 1000 + r);
+      for (int t = 1; t < THREADS; ++t) assert(maps[t][r].more == maps[0][r].more);
+   }
+   return 0;
+}
+'''
+        dxbc = base.ROOT / 'drivers/apple-agx/mesa/dxbc'
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'race.c').write_text(code)
+            for sanitizer in ('address,undefined', 'thread'):
+                exe = Path(tmp) / sanitizer[:6]
+                subprocess.run(['clang', '-std=gnu11', '-g', '-O1', f'-fsanitize={sanitizer}', '-I', str(dxbc),
+                                str(Path(tmp) / 'race.c'), '-o', str(exe)], check=True, capture_output=True)
+                r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, r.stderr[-2000:])
 
 
 class BindingTierSwitch(unittest.TestCase):

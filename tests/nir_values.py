@@ -47,7 +47,7 @@ def stores(printed, table, view, root, thread, more_ranges=None):
         (ranges if flags & 2 else slots)[slot if flags & 2 else (kind, slot)] = entry
     offset_of = more_ranges or (lambda r: 16 * r)
     first = {offset_of(r): entry for r, entry in ranges.items()}
-    value, out = {}, {}
+    value, out, stack = {}, {}, {}
 
     def src(text):
         name, _, swizzle = text.partition('.')
@@ -104,6 +104,16 @@ def stores(printed, table, view, root, thread, more_ranges=None):
             assert src(slot) == [0] and 'wrmask=' in line
             for c in re.search(r'wrmask=(\w+)', line)[1]:
                 out[src(at)[0] + 4 * 'xyzw'.index(c)] = src(data)['xyzw'.index(c)]
+            continue
+        if line.startswith('@store_scratch'):
+            data, at = re.match(r'@store_scratch \((%[\w.]+) *, (%\d+) *\)', line).groups()
+            for c in re.search(r'wrmask=(\w+)', line)[1]:
+                stack[src(at)[0] + 4 * 'xyzw'.index(c)] = src(data)['xyzw'.index(c)]
+            continue
+        if '@load_scratch ' in line:
+            dest, at = re.search(r'(%\d+) = @load_scratch \((%\d+) *\)', line).groups()
+            width = int((re.search(r'32x(\d)', line) or [0, 1])[1])
+            value[dest] = [stack.get(src(at)[0] + 4 * i) for i in range(width)]
             continue
         if '@load_ssbo ' in line:  # a raw SRV slot follows the 16 UAV shader buffers (DXBC_SRV_SSBO_BASE)
             dest, slot, at = re.search(r'(%\d+) = @load_ssbo \((%\d+) *, (%\d+) *\)', line).groups()

@@ -319,14 +319,16 @@ dxbc_nir_heap_cbv_row(nir_builder *b, nir_def *heap, nir_def *row)
 }
 
 /* C34: an SM5.1 range index at run time, from the range's first slot (which
- * is the texture/sampler index); NULL for a constant one */
+ * is the texture/sampler index); NULL for a constant one. An index outside
+ * the range takes its last register, as Mesa's nir_lower_samplers does for
+ * the DXIL frontend: never a neighbour, nor a slot without an address. */
 static nir_def *
 range_register(struct ctx *c, const struct dxbc_instruction *insn, const struct dxbc_operand *o)
 {
    if (index_direct(&o->index[0]))
       return NULL;
-   return nir_iadd_imm(&c->b, nir_channel(&c->b, read_src(c, insn, o->index[0].relative, nir_type_int32), 0),
-                       (int32_t)o->range_offset);
+   nir_def *index = nir_channel(&c->b, read_src(c, insn, o->index[0].relative, nir_type_int32), 0);
+   return nir_umin_imm(&c->b, nir_iadd_imm(&c->b, index, (int32_t)o->range_offset), o->range_last);
 }
 
 static nir_def *
@@ -345,10 +347,8 @@ load_cb(struct ctx *c, const struct dxbc_instruction *insn,
       fail(c, insn, "constant buffer operand form");
       return zero4(c);
    }
-   /* an index outside the range reads its last register: a slot no buffer can
-    * have holds no address, and the read could fault the GPU */
    slot = range_register(c, insn, o);
-   slot = slot ? nir_iadd_imm(&c->b, nir_umin_imm(&c->b, slot, o->range_last), o->index[0].imm)
+   slot = slot ? nir_iadd_imm(&c->b, slot, o->index[0].imm)
                : index_value(c, insn, &o->index[0]);
    offset = nir_ishl_imm(&c->b, index_value(c, insn, &o->index[1]), 4);
    return nir_load_ubo(&c->b, 4, 32, slot, offset, .align_mul = 16,
@@ -3895,6 +3895,24 @@ dxbc_nir_lower_fragment_position(nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_wpos_center);
 }
 
+/* The run-time indexed arrays that leave the registers (dxbc_nir_finalize).
+ * One of more than 256 bytes outside compute stays for agx_preprocess_nir. */
+static void
+dxbc_nir_scratch_arrays(struct util_dynarray *vars, void *data)
+{
+   const bool compute = *(const bool *)data;
+   const unsigned one = compute ? DXBC_NIR_SCRATCH_ARRAY_BYTES : DXBC_NIR_ASAHI_SCRATCH_ARRAY_BYTES;
+   unsigned small = 0, size, align;
+   util_dynarray_foreach(vars, nir_variable *, var) {
+      glsl_get_natural_size_align_bytes((*var)->type, &size, &align);
+      small += size <= one ? size : 0;
+   }
+   util_dynarray_foreach(vars, nir_variable *, var) {
+      glsl_get_natural_size_align_bytes((*var)->type, &size, &align);
+      (*var)->data.pass_flags = size > one ? compute : small > DXBC_NIR_SCRATCH_SUM_BYTES;
+   }
+}
+
 void
 dxbc_nir_finalize(nir_shader *nir)
 {
@@ -3973,9 +3991,10 @@ dxbc_nir_finalize(nir_shader *nir)
     * APPLE_AGX_D3D_SCRATCH_ARRAYS=0 keeps Asahi's rule alone, for a hardware
     * comparison. */
    const char *scratch_arrays = getenv("APPLE_AGX_D3D_SCRATCH_ARRAYS");
-   if (nir->info.stage == MESA_SHADER_COMPUTE && (!scratch_arrays || strcmp(scratch_arrays, "0")))
-      NIR_PASS(_, nir, nir_lower_vars_to_scratch, DXBC_NIR_SCRATCH_ARRAY_BYTES, glsl_get_natural_size_align_bytes,
-               glsl_get_word_size_align_bytes);
+   bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
+   if (!scratch_arrays || strcmp(scratch_arrays, "0"))
+      NIR_PASS(_, nir, nir_lower_vars_to_scratch_global, glsl_get_word_size_align_bytes, dxbc_nir_scratch_arrays,
+               &compute);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    nir_validate_shader(nir, "dxbc_nir_finalize");
 }
