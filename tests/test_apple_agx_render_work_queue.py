@@ -427,6 +427,26 @@ int main(void){
    ++lost;meanwhile=other_loses;meanwhile_fence=lost;reports_before=interrupt_count;c->PagingStopping=1;
    preempt.PreemptionFenceId=304;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);c->PagingStopping=0;
    assert(preemption_notified==304 && preemption_completed==lost-1u && interrupt_count==8 && interrupts[7]==lost);
+   /* Lost behind the running job A, before a successor K that is already
+    * kicked: K may end and be reported at any time, so nothing is sent for
+    * the lost fence, and the report of K covers it. */
+   {
+    const unsigned A=++lost,K=A+2u;const ULONG sent=interrupt_count;
+    assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,A) &&
+           AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,A));c->DispatchedFence=A;
+    LOSE(A+1u);assert(c->GdiLostFence==A+1u);
+    assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,K) &&
+           AppleAgxSchedulerKickQueuedFence(&c->Scheduler,0,0,K));
+    assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,A) &&
+           c->Scheduler.CompletedFence==A+1u);
+    c->RenderDpcFence=A;c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+    assert(!c->DispatchedFence && interrupt_count==sent && c->GdiLostFence==A+1u && !c->GdiLostReporting);
+    assert(AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,K));c->DispatchedFence=K;
+    assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,K));
+    c->RenderDpcFence=K;c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+    assert(interrupt_count==sent && !c->GdiLostFence && !c->SchedulerFaulted);
+    lost=K;
+   }
    /* The context of a job stays held while the job waits or is drawn. */
    {
     int running,waiting;
