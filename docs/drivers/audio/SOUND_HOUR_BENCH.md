@@ -40,13 +40,15 @@ steps 1 to 3. The guard of section 6 is built as its own image, MUAUDHP003 (not 
 | Headset | driver 0.1.12.12 | `A/handoff/night-20261117/drv-audio-pkg-a5bcd24f` | sys 524bcb3cc055f10f78c4e5bafe6ce237ae6f0fed55d03231377349f359a215ba |
 | Headset, for good | Mu MUAUDHP003 = MUAUDHP002 + power guard (section 6) | `X/MUCOMBO001/artifact/J313_EFI-muaudhp003.fd` | c863f78fa0fce5ef4fc3bf6a4c9220d030f80d892f4b55410413c5047beeb988 |
 | Later | Mu MUCOMBO001 (audio + Wi-Fi address) | `X/MUCOMBO001/artifact/J313_EFI-mucombo001.fd` | 82947f8205e6ce7f5e461acd542c9b58aff96d34323b1ea74063c627d5f8597b |
-| Speakers, silent first | m1n1 guard level (cannot release the amplifiers) | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-guard.macho` | 876f85290123c32936404876c8cbbc26839c74fb24cac88f3b74bcfb426888b6 |
-| Speakers | m1n1 release level | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-release.macho` | 90d06dc0548815cc8df5f064d0915115a8bfdd1ae06d343ac9a88255d2b20ce4 |
+| Speakers, silent first | m1n1 guard level (cannot release the amplifiers) | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-guard-amp.macho` | b016a77ae8436d1e5ab64508484303c016892aa6a23f7acf4528e5b96ad70d2f |
+| Speakers | m1n1 release level | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-release-amp.macho` | 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654 |
 | Speakers | Mu MUAUDSPK002 | `X/MUCOMBO001/artifact/J313_EFI-muaudspk002.fd` | 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1 |
 | Speakers, line 3 (silent) | driver **0.1.12.22**, limit -95.5 dB | `A/experiments/AUDIO-SPK-0.1.12.22` | sys 8ddb79496552fec0469f6707a8227d3ed5149a972a3d046bf4a03862131d709a |
 | Speakers, with Pavel | driver **0.1.12.23**, limit -30 dB, same source | `A/experiments/AUDIO-SPK-0.1.12.23` | sys 8aafe109c0b81ca054a39d5131bc4cecea4a862ce082a8172d47187256b4f193 |
 | Speakers | decoder for both packages | `d0-receipt-decode.ps1` in either folder | c880fb91c7d1573a5fe93669f94df684d48ea3b762ecb5f9a4b042368c428d11 |
 
+- **Not these:** 876f8529 and 90d06dc0, the first speaker pair, lack the amplifier bus (EXP3301). Run
+  `tools/audio_m1n1_preflight.py` on every m1n1 image here before its boot.
 - **Client:** headset boots use the standing proxyclient. Speaker boots use `X/m1n1-integration/sdz-chain/b3/pc` with
   `WOM1_APGPIO_FILTER=1`: compared today, it is the standing client plus only the lines of the pin filter.
 - **Mu source:** mu branch `audio/combined-standing`, local, no pin changed. One flag each, all off by default:
@@ -112,14 +114,14 @@ correction. The next step separates the first from the other two, without a soun
 
 | # | Boot | What | Pass | Time |
 |---|---|---|---|---|
-| 1 | m1n1 876f8529 + MUAUDSPK002, no speaker driver | mute guard with deep idle; this image **cannot** switch the amplifiers on | `SPEAKER_GUARD_DEEP_IDLE.md` section 6, checkpoint 1; budget as in November (64/15), another number is a stop | 25 min |
-| 2 | m1n1 90d06dc0 + MUAUDSPK002, driver 0.1.12.15 (`A/handoff/night-20261117/drv-audio-pkg-8d360d0a`) | amplifiers on, volume at the floor, no data | S1/B3 of `SPEAKER_SHEETS.md`, then checkpoints 2 and 3 | 25 min |
+| 1 | m1n1 b016a77a + MUAUDSPK002, no speaker driver | mute guard with deep idle; this image **cannot** switch the amplifiers on | `SPEAKER_GUARD_DEEP_IDLE.md` section 6, checkpoint 1; budget as in November (64/15), another number is a stop | 25 min |
+| 2 | m1n1 86cda775 + MUAUDSPK002, driver 0.1.12.15 (`A/handoff/night-20261117/drv-audio-pkg-8d360d0a`) | amplifiers on, volume at the floor, no data | S1/B3 of `SPEAKER_SHEETS.md`, then checkpoints 2 and 3 | 25 min |
 | 3 | the same boot, driver **0.1.12.22 (stage silent)** | **S-SILENT:** do the amplifiers read the right words? | sheet S-SILENT: WORDS CORRECT on both sides | 15 min |
 
 - Line 3 plays a tone at -95.5 dB. The volume limit is compiled in, so it stays there even with Windows at 100 %. In November
   Pavel heard nothing at -68 dB.
-- It is still a powered amplifier with nobody in the room. The rule is "no unattended sound", and this is not audible, but
-  **the architect decides whether it may run unattended.**
+- It is still a powered amplifier with nobody in the room. **Pavel has allowed this -95.5 dB test** (2026-12-25, passed on by the
+  architect). Louder steps only with Pavel at the machine.
 - If line 3 says WORD ERROR, the cause is found. The fix gets a new package and the same silent test before anybody listens.
 
 ### 5.3 With Pavel

@@ -9,12 +9,27 @@ SPEAKER_STAGE3 sections 4.3 to 4.7b).
 |---|---|---|
 | nothing | 750619fa | the standing image, byte for byte |
 | headphone flags | a41c5572 | the earlier headphone image, byte for byte |
-| guard page | 876f8529 | cannot raise SDZ |
-| release level, no watchdog | 90d06dc0 | same image before and after the watchdog commit |
+| **guard page + `APPLE_AUDIO_AMP_BUS=1`** | **b016a77a** | cannot raise SDZ; **use this one** |
+| **release level + `APPLE_AUDIO_AMP_BUS=1`**, no watchdog | **86cda775** | **use this one** |
+| guard page, no amplifier bus | 876f8529 | **wrong build** (EXP3301), only for the poll gap measurement |
+| release level, no amplifier bus | 90d06dc0 | **wrong build**, never booted; the guard refuses every release |
 | release level, `APPLE_AUDIO_SDZ_WDT=measure` | a8a08971 | writes no watchdog register |
 | release level, `APPLE_AUDIO_SDZ_WDT=1` | 46a9675f | **not for hardware** before 7.4 |
 
-The last four images also have the AP GPIO filter in deny mode, as in EXP2768.
+All images from the guard page on have the AP GPIO filter in deny mode, as in EXP2768. The two watchdog images were built
+without the amplifier bus as well and need a new build before use.
+
+**Correction (2026-12-25, EXP3301):** the images of 2026-12-24 lacked `APPLE_AUDIO_AMP_BUS=1`. Without it m1n1 never powers the
+left amplifier's bus, and the guard refuses every release (reason AMP_BUS). The boot showed it: `flags=3 actions=10`, no line
+`audio amp bus planned`, `amp_getter=0`. The mistake was in the list of flags for the build, not in the source.
+
+- **New pair, same source 4e261f5a:** guard b016a77a, release 86cda775. The flags are those of November's L5 and B3
+  (`sdz-chain/b3/matrix.txt`) plus the two later standing flags `HV_DEEP_WFI` and `HV_SOC_PERFSTATE`; nothing else differs.
+  In the same run the old flags gave 876f8529 again bit for bit, so the added flag is the only change.
+- **Before every speaker or headset boot:** `tools/audio_m1n1_preflight.py --level guard|release|headset --standing <750619fa> --sha256 <hash> IMAGE`.
+  It passes November's images (77b1c92f, 9ae0c56a, 4acb7e00) and the headset image a41c5572, and refuses 876f8529 and
+  90d06dc0. After the boot, `--log full.log` checks the launch lines: it passes EXP2763, EXP2768 and EXP3299 and refuses EXP3301.
+- **Limit:** it proves what was compiled in, by the texts in the image. A flag without a text of its own does not show.
 
 **Answer:** deep idle does not remove the event that keeps the guard alive. The guard needs no new wake source. A guest
 that hangs with the amps on is muted after at most **about 255 ms**, or **about 265 ms** when the tick CPU is stuck too.
@@ -102,6 +117,8 @@ normal volume.
    10 minutes load. Pass: no uncovered tick gap above 40 ms, and the since-clear poll gap <= 40 ms on every CPU that stayed
    online. Fail: any P core above 40 ms, meaning deep idle does lose the HV timer.
    Recovery: the standing m1n1 750619fa.
+   Image: b016a77a. Poll gaps measured on 876f8529 are a diagnostic: tick and poll code are the same source, but the boot
+   lines (`flags=7 actions=11`, `amp bus planned`, `amp_getter=1`) must be seen on b016a77a itself.
 2. **At the volume floor, no data:** the driver stops renewing. Pass: SDZ low with reason EXPIRED within 260 ms.
 3. **At the volume floor, amps ACTIVE:** stop the speaker clocks, then restart them. Record INT_LTCH0 bit 2 and whether the
    amp returns to ACTIVE by itself.

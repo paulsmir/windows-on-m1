@@ -460,7 +460,13 @@ harsh tone of EXP2770, and it can be repeated after every change.
 - **Why it cannot get loud:** the `silent` build compiles the volume ceiling to -95.5 dB (code 0xbf), one step above the
   endpoint's minimum. Windows volume at 100 % changes nothing, and the write gate raises any louder code to it. A full-scale
   tone is then 0.11 mV rms at the speaker, 65.5 dB below the November tone.
-- **Before:** m1n1 90d06dc0 + MUAUDSPK002, after checkpoints 1 to 3 of `SPEAKER_GUARD_DEEP_IDLE.md` have passed. Headset out.
+- **Image correction (2026-12-25, EXP3301):** the release image is **86cda775** (sha256 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654),
+  the guard image **b016a77a** (sha256 b016a77ae8436d1e5ab64508484303c016892aa6a23f7acf4528e5b96ad70d2f). The former pair 90d06dc0 / 876f8529 was
+  built without `APPLE_AUDIO_AMP_BUS=1`; its guard refuses every release, so no speaker step can work on it.
+- **Before:** m1n1 86cda775 + MUAUDSPK002, after checkpoints 1 to 3 of `SPEAKER_GUARD_DEEP_IDLE.md` have passed. Headset out.
+  `tools/audio_m1n1_preflight.py --level release` must say PASS for the image before the boot, and with `--log` for its launch log
+  after the boot (`flags=7 actions=11`, `amp bus planned`, `amp_getter=1`). REFUSED: stop, install no driver.
+- **Permission:** Pavel has allowed this -95.5 dB test (2026-12-25, passed on by the architect). Anything louder only with Pavel at the machine.
 - **Steps** (about 10 minutes after the boot):
   1. Install 0.1.12.22, `SpeakerProtection` = 1, restart the device. Gate: `SpkVolRcpt` shows `stage=2 (silent)` and
      `ceilingCdB=-9550`. **Any other stage or ceiling: stop, play nothing.**
