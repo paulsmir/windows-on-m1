@@ -113052,3 +113052,13 @@ EXPECTED: no refused screen creation, no reset, no hang; the line device-buffer-
 STOP: a bugcheck, a GPU reset, dwm restarted, a dead desktop: evidence first, then the way back.
 Launch: CAND_DIR=AGX-S131-a2b540d0d-signed/package promo-boot.sh 3319 3318 EXP3318-vis bef3319body.txt, started by chain3319.sh.
 - Launcher launch-kbd3319.sh sha256 9c129070eb12596b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD e5617e20a.
+
+EXP3319 HARDWARE ACTUAL 2026-12-25 (30.0.3131.0 = a2b540d0d5047f28b94c49cd4aa880c4f83f81e2, pair 750619fa + 170a91b4, desktop for the owner)
+
+- Boot clean, chain rc 0 19:45:25Z, package bound, 0 resets, 0 bugchecks, dwm the same process from the boot to 20:27:26Z.
+- Portal 2 run 1 (owner, heavy recorder with a context-switch trace): ended by itself while loading the level, 37 s after the start, exit code 0x64, crash dump written by Steam. Cause: the KMD pool refused with reason 1, LowMemoryCondition set, 12 refusals, pool reserved 1590 MiB, about 350 MB physical memory available, commit about 4.6 GB free. The refusal went through a 1024x1024 texture and the command list to 887a0005 in the game. The 32-bit address space was not the limit, largest free block 1712 MB.
+- Portal 2 run 2 (owner, light recorder, no context-switch trace): level loaded, exit code 0 after about 7 min. Lowest available memory 617 MB, 0 new refusals, pool peak 1806 MiB. 42 to 50 frames per second in the level. The eight longest freezes after the first minute, 125 to 331 ms, all contain shader translation and pipeline builds. Owner: no crash, small freezes, playable.
+- Portal 2 run 3 (owner, P2-record): exit code 0, 138 s, lowest available memory 563 MB. No demo file written: the engine drops the record command at every level load, read in engine.dll by the architect. Tool defect, no driver fault. A corrected starter is on the desktop, not tried with the game.
+- CS 1.6 recorded walk, 3771 frames, started by the bench with the owner's word: 52.366, 55.953, 56.132 fps, first run cold. The last reference in this ledger, EXP2896 with 30.0.2883.0, had 70.448 warm. Conditions of the two boots differ and were not compared, so this is a lead and no verdict.
+
+Verdict: Portal 2 is playable on 3131, but its memory margin is small. That the recorder caused the end of run 1 is likely, one run each, not proven.
