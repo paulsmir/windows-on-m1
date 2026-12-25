@@ -13,7 +13,7 @@ import ring_pattern as rp  # noqa: E402
 F = 2560
 
 
-def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture=1, laps=562, noise=8.0, cut=0):
+def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture=1, laps=562, noise=8.0, cut=0, band=None, amp=0.15):
     """The text of `reg query` for a capture whose V words repeat `pattern` (left, right) under white noise."""
     rnd = random.Random(seed)
     sense = [3, 2000, 2400, chunks, 0, starts, 0, 1, 0, 2, (chunks - 1) * 50000 - 160 if elapsed is None else elapsed, gap]
@@ -21,7 +21,10 @@ def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture
     ring += struct.pack("<%dH" % (2 * F), *[laps] * (2 * F))
     for _ in range(2):
         for v in range(2):
-            ring += struct.pack("<%di" % F, *[round(laps * pattern[v][i] + rnd.gauss(0, noise * math.sqrt(laps))) for i in range(F)])
+            # `band`: narrow-band noise (EXP3312, right side): another amplitude and phase in each bank
+            lines = [(k, rnd.gauss(0, amp / 1.4), rnd.gauss(0, amp / 1.4)) for k in (band or ())]
+            wave = [sum(c * math.cos(math.tau * k * i / F) + d * math.sin(math.tau * k * i / F) for k, c, d in lines) for i in range(F)]
+            ring += struct.pack("<%di" % F, *[round(laps * (pattern[v][i] + wave[i]) + rnd.gauss(0, noise * math.sqrt(laps))) for i in range(F)])
     ring += bytes(24)
     text = "    SpkSenseRcpt    REG_BINARY    " + (struct.pack("<12I", *sense) + bytes(1976)).hex().upper() + "\r\n"
     return text + "    SpkRingRcpt    REG_BINARY    " + ring.hex().upper()[:len(ring) * 2 - cut] + "\r\n"
@@ -65,6 +68,34 @@ class RingPatternTests(unittest.TestCase):
                 self.assertAlmostEqual(side["rms"], math.sqrt(sum(x * x for x in b) / F - (sum(b) / F) ** 2), delta=0.1)
         for side in rp.folds(rp.read(raw(ZERO))):
             self.assertFalse(side["repeats"])
+
+    def test_narrow_band_noise_is_no_repeat(self):
+        # EXP3312, muted: the right V sense has noise at 8.68..8.83 kHz.  It is not the same in both banks, so nothing
+        # repeats, but its power is far above a limit made for white noise.
+        for seed in range(8):
+            for side in rp.folds(rp.read(raw(ZERO, seed, band=range(463, 472)))):
+                self.assertFalse(side["repeats"], (seed, side))
+                self.assertFalse(side["unclear"])
+                self.assertTrue(any(lo <= 8700 and hi >= 8800 for lo, hi in side["unstable"]), side["unstable"])
+
+    def test_repeat_is_found_beside_narrow_band_noise(self):
+        for period in (2560, 256, 16):
+            for seed in range(4):
+                for side in rp.folds(rp.read(raw(block(3, 0.5, period), seed, band=range(463, 472)))):
+                    self.assertEqual((side["repeats"], side["period"]), (True, period))
+        b = block(5)
+        r = rp.compare(rp.read(raw(b, 1, band=range(463, 472))), rp.read(raw(turn(b, 777), 2, band=range(74, 79))))
+        self.assertEqual((r["verdict"], r["shift"]), ("SAME", 777))
+
+    def test_white_noise_alone_never_repeats(self):
+        for seed in range(40):
+            for side in rp.folds(rp.read(raw(ZERO, 100 + seed))):
+                self.assertFalse(side["repeats"], (seed, side))
+
+    def test_a_pattern_unstable_everywhere_is_unclear(self):
+        # not "nothing repeats": a block that changes during the run must not be hidden
+        for side in rp.folds(rp.read(raw(ZERO, 9, band=range(100, 1200, 7), amp=0.3))):
+            self.assertTrue(side["unclear"])
 
     def test_same_block_found_at_any_shift(self):
         b = block(5)
