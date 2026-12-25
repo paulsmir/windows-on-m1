@@ -44,7 +44,7 @@ steps 1 to 3. The guard of section 6 is built as its own image, MUAUDHP003 (not 
 | Speakers | m1n1 release level | `X/m1n1-audio-guard-c8caa0c4/artifact/m1n1-4e261f5a-release-amp.macho` | 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654 |
 | Speakers | Mu MUAUDSPK002 | `X/MUCOMBO001/artifact/J313_EFI-muaudspk002.fd` | 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1 |
 | Speakers, line 3 (silent) | driver **0.1.12.22**, limit -95.5 dB | `A/experiments/AUDIO-SPK-0.1.12.22` | sys 8ddb79496552fec0469f6707a8227d3ed5149a972a3d046bf4a03862131d709a |
-| Speakers, with Pavel: **BLOCKED**, can lose a short amplifier fault | driver **0.1.12.23**, limit -30 dB, same source | `A/experiments/AUDIO-SPK-0.1.12.23` | sys 8aafe109c0b81ca054a39d5131bc4cecea4a862ce082a8172d47187256b4f193 |
+| Speakers, with Pavel; **only after its review** | driver **0.1.12.25**, limit -30 dB, same source plus the latched-fault fix | `A/experiments/AUDIO-SPK-0.1.12.25` | sys 119f6ff0973966731cc792f1c24fe1c632490a272748c7812b536437ede1da32 |
 | Speakers | decoder for both packages | `d0-receipt-decode.ps1` in either folder | c880fb91c7d1573a5fe93669f94df684d48ea3b762ecb5f9a4b042368c428d11 |
 
 - **Not these:** 876f8529 and 90d06dc0, the first speaker pair, lack the amplifier bus (EXP3301). Run
@@ -133,8 +133,8 @@ correction. The next step separates the first from the other two, without a soun
 **Use the page S-LADDER in `SPEAKER_SHEETS.md` (2026-12-25): steps, stop values, who mutes. It replaces the table below
 where they differ (step 5 is 30 s, step 6 is dropped).**
 
-**BLOCKED 2026-12-25:** 0.1.12.23 can lose a short amplifier fault (S-LADDER, gate 1); wait for the corrected package.
-Driver **0.1.12.23 (stage S)**: the same source as 0.1.12.22 with the -30 dB limit. Sheet S-SENSE v2 for the first three steps.
+**0.1.12.23 is withdrawn (2026-12-25)**, it can lose a short amplifier fault. Its replacement waits for a review (S-LADDER, gate 1).
+Driver **0.1.12.25 (stage S)**: the source of 0.1.12.22 with the -30 dB limit and the latched-fault fix. Sheet S-SENSE v2 for the first three steps.
 
 | Pavel's step | Decoder | Go on only if |
 |---|---|---|

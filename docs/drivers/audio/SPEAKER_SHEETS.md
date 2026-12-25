@@ -379,10 +379,11 @@ the machine for S2 and later.
 
 ## S-SENSE v2: one sitting with Pavel - 1a again, 1a', 1b (package 0.1.12.21; architect order after EXP2780)
 
-**BLOCKED 2026-12-25: do not install 0.1.12.23 for sound** (it can lose a short amplifier fault, see the entry gates of S-LADDER).
+**0.1.12.23 is withdrawn (2026-12-25)**, it can lose a short amplifier fault. **0.1.12.25** replaces it, once its review is done
+(entry gates of S-LADDER).
 
-**Update 2026-12-25:** S-SILENT (below) runs first. The sitting then uses package **0.1.12.23** (stage S), which is 0.1.12.21
-plus the coherent sums of S-SILENT. All lines of this sheet stay as they are. 0.1.12.21 was never run.
+**Update 2026-12-25:** S-SILENT (below) runs first. The sitting then uses package **0.1.12.25** (stage S), which is 0.1.12.21
+plus the coherent sums of S-SILENT and the latched-fault fix. All lines of this sheet stay as they are. 0.1.12.21 was never run.
 
 - **WHY THIS HYPOTHESIS:**
   1. EXP2780 (0.1.12.19, 1a) proved that the capture works: 203 chunks, 48000.1 frames/s, ADMAC errors 0,
@@ -585,16 +586,16 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 - **After:** `SpeakerProtection` = 0, `Remove-ItemProperty $k SpeakerGuardTest -ErrorAction SilentlyContinue`, restart the device, pin
   low in the m1n1 report, then the package of the next step.
 
-## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.23; Pavel at the machine)
+## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.25; Pavel at the machine)
 
 Condensed 2026-12-25 from S-SENSE v2, S-FS and `SOUND_HOUR_BENCH.md` 5.3. **Where they differ, this page counts.** No new
-limit: it collects the old ones and names who mutes. Nothing here has run with 0.1.12.23.
+limit: it collects the old ones and names who mutes. Nothing here has run with 0.1.12.25.
 
 ### What protects the speakers, and what does not
 
 - **Protects:** the volume ceiling compiled into the driver (-30 dB, code 0x3c, 16 dBV gain step), whatever Windows asks; the
   m1n1 lease, which mutes about 300 ms after the driver stops renewing; the amplifier's own fault shutdown; the person who mutes.
-- **Does not protect yet:** the temperature model. In 0.1.12.23 it is a **shadow**: it calculates, but lowers and stops nothing.
+- **Does not protect yet:** the temperature model. In 0.1.12.25 it is a **shadow**: it calculates, but lowers and stops nothing.
   Its temperatures are calculated, not measured, and start at the worst case of 120 C. So **-30 dB is the end of the ladder**,
   and somebody must read the numbers after every step.
 - The highest power at the ceiling is 8.1 mW for a sine and 16.25 mW for any signal, per speaker (SPEAKER_STAGE3 4.9). That is
@@ -604,14 +605,17 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 
 1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
    graphics package that is installed now. 2 and 3: sheet S-GTEST with 0.1.12.24, not run yet.
-   **This ladder is closed (architect, 2026-12-25), and 0.1.12.23 must not be used for it:** once a second it checks the amplifiers'
-   latched faults, then reads the same registers again for the receipt and ignores that second answer. Reading clears them, so a
-   short over-current or over-temperature fault between the two reads is lost. Corrected in source c77f8d439; no package built yet.
+   **This ladder stays closed until the independent review of 0.1.12.25 is done and the architect opens it.**
+   **0.1.12.23 is withdrawn (architect, 2026-12-25); never install it for sound.** Once a second it checks the amplifiers' latched
+   faults, then reads the same registers again for the receipt and ignores that second answer. Reading clears them, so a short
+   over-current or over-temperature fault between the two reads is lost. 0.1.12.25 is the same source plus only this fix: every
+   read of the two registers is judged and its bits are kept. An over-temperature, over-current or supply fault mutes the
+   amplifiers, and they stay muted until the audio device restarts. A fault bit already set before the start prevents the start.
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
    INCONCLUSIVE: nobody listens; report.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
 4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
-5. The corrected successor of 0.1.12.23 (**not** 0.1.12.23 itself, see gate 1) installed, `SpeakerProtection` = 1, device restarted. The endpoint comes up at **-30 dB** by default,
+5. **0.1.12.25** (sys 119f6ff0..., **not** 0.1.12.23, see gate 1) installed, `SpeakerProtection` = 1, device restarted. The endpoint comes up at **-30 dB** by default,
    so the ARMLOW step of EXP2770 must lower it at once. Then `SpkVolRcpt`: `stage=1`, `ceilingCdB=-3000`, `appliedCdB` <= -9000.
    Any other value: play nothing.
 
