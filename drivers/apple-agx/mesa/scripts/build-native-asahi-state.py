@@ -2262,8 +2262,7 @@ void APIENTRY
        * runtime derives resolve support, ResolveSubresource blits. */
    } else if (Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
        Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-      /* EXP1285: MULTISAMPLE_LOAD only where the frontend admits a sampled
-       * view (the BGRA8 family); these targets are not sampled here. */
+      /* MULTISAMPLE_LOAD comes with the 2x/4x policy below. */
       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                      D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
                      D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
@@ -2325,7 +2324,14 @@ void APIENTRY
       *pFormatCaps &= ~(UINT)D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       if (AgxD3d10WindowsMsaaRenderTarget(Format, probe))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-      if (probe)
+      /* A 2x/4x colour format is also a Texture2DMS source (ld2dms reaches
+       * native txf_ms for any sampled format), when the screen has the view. */
+      if (AgxD3d10WindowsMsaaLoad(Format, probe) && agx_screen &&
+          FormatTranslate(Format, false) != PIPE_FORMAT_NONE &&
+          agx_screen->is_format_supported(agx_screen, FormatTranslate(Format, false),
+                                          PIPE_TEXTURE_2D, 4, 4, PIPE_BIND_SAMPLER_VIEW))
+         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+      if (probe & AGX_D3D10_MSAA_TRACE)
          AgxD3d10WindowsMsaaReceipt(1u, (UINT)Format, 0u, *pFormatCaps);
    }'''),
         ('''   /* XXX: Disable MSAA */
@@ -2354,7 +2360,7 @@ void APIENTRY
        * (EXP1289 probe: the APPLE_AGX_D3D_MSAA_CAPS policy selects it). */
       AgxD3d10WindowsMsaaFormat(Format, AgxD3d10WindowsMsaaProbe()) &&
       (SampleCount == 2 || SampleCount == 4) ? 1 : 0;
-   if (AgxD3d10WindowsMsaaProbe())
+   if (AgxD3d10WindowsMsaaProbe() & AGX_D3D10_MSAA_TRACE)
       AgxD3d10WindowsMsaaReceipt(2u, (UINT)Format, SampleCount, *pNumQualityLevels);'''),
         # D3D-H2a: accept the D3D11 interface and fill its table
         ('''#include "Draw.h"
@@ -3506,13 +3512,14 @@ _Present('''),
        destination->owner_device != device || source->owner_device != device ||
        !destination->presentation || !source->presentation)
       return E_INVALIDARG;
-   /* Resolve (0x1) needs a multisampled presentable source, which resource
-    * admission never creates. The runtime does not pass Flags 0 with the
+   /* Resolve (0x1) comes with a multisampled presentable source, whose blit
+    * resolves. The runtime does not pass Flags 0 with the
     * identity rotation, and passes no other rotation while CreateResource
     * does not answer DXGI_DDI_ERR_UNSUPPORTED for a primary (it does not).
     * Convert (0x2), Stretch (0x4) and Present (0x8) are one pipe blit
     * between the two resources' own formats. */
-   if (!Blt->Flags.Value || (Blt->Flags.Value & 0x1u) ||
+   if (!Blt->Flags.Value || ((Blt->Flags.Value & 0x1u) &&
+        !AgxD3d10WindowsPresentationMultisampled(source->presentation)) ||
        Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY)
       return E_NOTIMPL;
    const AGX_D3D10_WINDOWS_BLT_RECT destinationRect = {
@@ -4001,10 +4008,23 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       pCreateSRView->Format==DXGI_FORMAT_R10G10B10A2_UNORM &&
       (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+   /* EXP3280: an X8R8G8B8 FLIPEX swapchain buffer (B8G8R8X8, on D3D12) is
+    * presented from BGRA8 storage; DWM opens and views it as B8G8R8X8.
+    * Refused, the runtime removed DWM's device on every frame until DWM
+    * crashed. The view keeps its own format: the X8 view of the same bytes
+    * reads alpha as 1. */
+   const bool windowsX8Storage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      (pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM ||
+       pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) &&
+      (windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM ||
+       windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
+      AgxD3d10WindowsX8ViewEnabled();
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))||
       (pCreateSRView->ResourceDimension!=D3D10DDIRESOURCE_BUFFER && !windowsPresentedStorage &&
+       !windowsX8Storage &&
        !AgxD3d10FormatViewCompatible(windowsResource->Format,
            pCreateSRView->Format,FALSE,
            windowsResource->presentation &&
@@ -4017,6 +4037,11 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
          windowsResource?(UINT)windowsResource->bind_flags:~0u,(UINT)windowsDimOK};
       AgxD3d10WindowsDiagnostic("reject-d3d10-srv",E_NOTIMPL,refused,6u);
       SetError(hDevice,E_NOTIMPL);return;
+   }
+   if(windowsX8Storage) {
+      const UINT accepted[4]={(UINT)windowsResource->Format,(UINT)pCreateSRView->Format,
+         (UINT)windowsTexture->width0,(UINT)windowsTexture->height0};
+      AgxD3d10WindowsDiagnostic("measure-x8-presented-view",S_OK,accepted,4u);
    }
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);

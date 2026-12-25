@@ -11,8 +11,10 @@ answers MULTISAMPLE_RENDERTARGET; EXP1289: or any levels.
 Bug caught, for every probe policy: a render/depth member whose levels
 differ from its parent's, a read-only member with levels, MULTISAMPLE_RENDERTARGET on a read-only member or without 4x
 levels, a render/depth member with levels but no MULTISAMPLE_RENDERTARGET,
-any multisample answer with the policy off, MULTISAMPLE_LOAD without
-SHADER_SAMPLE.
+any multisample answer with the policy off; a colour member that answers 4x
+but not MULTISAMPLE_LOAD (an engine's own resolve of an RGBA16F target would
+be refused its Texture2DMS view), and MULTISAMPLE_LOAD on a typeless, depth
+or read-only member or, apart from BGRA8/BGRX8, without 4x levels.
 """
 from pathlib import Path
 import os
@@ -70,7 +72,8 @@ class MsaaCapsConsistency(unittest.TestCase):
                                 WDK.read_text(errors="replace")))
         program = ["#include <stdio.h>", "typedef unsigned UINT;", "typedef void *D3D10DDI_HDEVICE;",
                    "typedef int BOOL;", "#define TRUE 1", "#define FALSE 0", "#define VOID void",
-                   "static UINT probe;",
+                   "static UINT probe;", "#define AGX_D3D10_MSAA_TRACE 0x100u",
+                   "#define AGX_D3D10_MSAA_NO_LOAD 0x80u",
                    "typedef int bool;", "#define true 1", "#define false 0",
                    "enum pipe_format { PIPE_FORMAT_NONE, PIPE_FORMAT_COLOUR, PIPE_FORMAT_INTEGER, PIPE_FORMAT_DEPTH };",
                    "enum { PIPE_TEXTURE_2D = 2, PIPE_BIND_RENDER_TARGET = 2, PIPE_BIND_SAMPLER_VIEW = 8 };",
@@ -115,7 +118,7 @@ class MsaaCapsConsistency(unittest.TestCase):
         program.append(r'''static UINT levels(DXGI_FORMAT f, UINT n) { UINT q = 0; quality(0, f, n, &q); return q; }
 int main(void) {
   int bad = 0, reported = 0;
-  for (probe = 0; probe < 0x80; ++probe)
+  for (probe = 0; probe < 0x100; ++probe)
   for (int f = 0; f < FORMAT_COUNT; ++f) {
     UINT c = 0;
     caps(0, (DXGI_FORMAT)f, &c);
@@ -124,8 +127,15 @@ int main(void) {
     reported += ms;
     if (ms && !q4) { printf("MS_WITHOUT_4X probe %x format %d\n", probe, f); ++bad; }
     if (!(probe & 0x30) && (ms || q2 || q4)) { printf("MS_WITH_POLICY_OFF probe %x format %d\n", probe, f); ++bad; }
-    if ((c & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD) && !(c & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE)) {
-      printf("LOAD_WITHOUT_SAMPLE %d caps %x\n", f, c); ++bad; }
+    int load = (c & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD) != 0;
+    int bgra = f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+               f == DXGI_FORMAT_B8G8R8X8_UNORM || f == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    int colour = 0;
+    for (unsigned i = 0; i < sizeof(family) / sizeof(family[0]); ++i)
+      if (family[i].f == (DXGI_FORMAT)f && family[i].f != family[i].parent && !family[i].readonly)
+        colour = FormatTranslate((DXGI_FORMAT)f, 0) != PIPE_FORMAT_DEPTH;
+    if (load != (bgra || (colour && q4 && !(probe & 0x80)))) {
+      printf("LOAD_DIFFERS probe %x format %d caps %x\n", probe, f, c); ++bad; }
     for (unsigned i = 0; i < sizeof(family) / sizeof(family[0]); ++i) {
       if (family[i].f != (DXGI_FORMAT)f) continue;
       for (UINT n = 2; n < 32; ++n) {
