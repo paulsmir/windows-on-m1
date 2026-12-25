@@ -2736,9 +2736,11 @@ static bool root_view_of(const AGX_D3D12_ROOT_VIEWS *root, unsigned stage_bit, u
  * descriptor tables), or for an identity map (SM5.0) is the register of
  * space 0, as ResolveRoot binds them. The root signature must match the
  * pipeline's (D3D12), so every dispatch or draw of it binds those slots
- * from the same root descriptors. */
+ * from the same root descriptors. *unchecked receives the slots whose
+ * accesses now have no check. */
 static void mark_root_views(struct nir_shader *nir, mesa_shader_stage stage, const struct dxbc_binding_map *bindings,
-                            const UINT *tokens) {
+                            const UINT *tokens, AGX_D3D12_UNCHECKED *unchecked) {
+  *unchecked = {};
   const int heap_stage = root_view_stage(stage);
   if (!nir || !t_root_views_set || heap_stage < 0) return;
   const unsigned bit = 1u << heap_stage;
@@ -2771,8 +2773,10 @@ static void mark_root_views(struct nir_shader *nir, mesa_shader_stage stage, con
   root_uav &= (1u << AGX_D3D12_UAV_SLOTS) - 1u;
   char keep[2] = {};
   const bool checked = GetEnvironmentVariableA("APPLE_AGX_D3D12_ROOT_BOUNDS", keep, sizeof(keep)) == 1 && keep[0] == '1';
+  uint32_t used[2] = {};
   const bool applied = !checked && (root_cbv || root_uav || root_srv) &&
-                       dxbc_nir_mark_root_views(nir, root_cbv, root_uav | (root_srv << DXBC_NIR_SRV_SSBO_SLOT));
+                       dxbc_nir_mark_root_views(nir, root_cbv, root_uav | (root_srv << DXBC_NIR_SRV_SSBO_SLOT), used);
+  *unchecked = {used[0], used[1]};
   const ShaderStatsTag tag = shader_stats_tag(tokens);
   const UINT values[] = {static_cast<UINT>(stage), static_cast<UINT>(tag.Hash), root_cbv, root_uav, cbv, uav,
                          applied ? 1u : checked ? 2u : 0u, root_srv};
@@ -2904,7 +2908,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
   struct nir_shader *nir = translate_shader(tokens, MESA_SHADER_COMPUTE, pipe->screen->nir_options[MESA_SHADER_COMPUTE],
                                             &compute->Bindings, 0u, 0u, NULL, &error);
   wrap_slot_minmax(nir, MESA_SHADER_COMPUTE);
-  mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens);
+  mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens, &compute->Unchecked);
   dump_shader_nir(tokens, MESA_SHADER_COMPUTE, nir);
   if (!nir) {
     receipt("measure-d3d12-compute", E_NOTIMPL, 0u, error.opcode, error.offset);
@@ -2999,7 +3003,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
 
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 static bool compute_prepared_empty(const AGX_D3D12_COMPUTE *v) {
- if(v->State||v->Bindings.active||v->Bindings.count||v->UavNoStore)return false;
+ if(v->State||v->Bindings.active||v->Bindings.count||v->UavNoStore||v->Unchecked.Cbvs||v->Unchecked.Buffers)return false;
  for(unsigned i=0;i<3;i++)if(v->Block[i])return false;
  for(unsigned i=0;i<DXBC_BINDING_MAP_MAX;i++){
   const auto &b=v->Bindings.bindings[i];
@@ -5454,7 +5458,8 @@ static unsigned stencil_op(unsigned op) {
 }
 static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_shader_stage stage,
                            struct dxbc_binding_map *bindings, uint8_t dimensions[DXBC_RESOURCE_SLOTS],
-                           uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], uint32_t passthrough_registers = 0,
+                           uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], AGX_D3D12_UNCHECKED *unchecked,
+                           uint32_t passthrough_registers = 0,
                            uint32_t passthrough_positions = 0, const struct dxbc_nir_xfb *xfb = NULL,
                            unsigned tir_samples = 0, struct nir_shader **tir_clone = NULL,
                            const struct nir_shader *tir_wrap_ps = NULL, unsigned *memory_access = NULL) {
@@ -5465,7 +5470,7 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
   struct nir_shader *nir = translate_shader(tokens, stage, pipe->screen->nir_options[stage], bindings, passthrough_registers,
                                             passthrough_positions, xfb, &error);
   wrap_slot_minmax(nir, stage);
-  mark_root_views(nir, stage, bindings, tokens);
+  mark_root_views(nir, stage, bindings, tokens, unchecked);
   dump_shader_nir(tokens, stage, nir);
   receipt("measure-d3d12-graphics-shader", nir ? S_OK : E_NOTIMPL, static_cast<UINT>(stage), error.opcode, error.offset);
   if (!nir) {
@@ -5639,15 +5644,15 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
             (desc->Gs ? 1u : 0u) | (desc->Hs ? 2u : 0u) | (so ? 4u : 0u) | (desc->ConservativeRaster ? 8u : 0u), 0u);
   struct nir_shader *vs_io = NULL, *ds_io = NULL, *fs_io = NULL;
   graphics->Vs = create_shader(pipe, desc->Vs, MESA_SHADER_VERTEX, &graphics->VsBindings, graphics->VsSrvDimensions,
-                               graphics->VsUavDimensions, 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL,
+                               graphics->VsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_VS], 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL,
                                NULL, &graphics->VsMemoryAccess);
   if (!graphics->Vs) graphics->VsMemoryAccess = DXBC_NIR_MEMORY_WRITE;
   graphics->Hs = desc->Hs ? create_shader(pipe, desc->Hs, MESA_SHADER_TESS_CTRL, &graphics->HsBindings, graphics->HsSrvDimensions,
-                                          graphics->HsUavDimensions, desc->HsPassthroughRegisters, desc->HsPassthroughPositions) : NULL;
+                                          graphics->HsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_HS], desc->HsPassthroughRegisters, desc->HsPassthroughPositions) : NULL;
   graphics->Ds = desc->Ds ? create_shader(pipe, desc->Ds, MESA_SHADER_TESS_EVAL, &graphics->DsBindings, graphics->DsSrvDimensions,
-                                          graphics->DsUavDimensions, 0, 0, NULL, 0, tir && !desc->Gs ? &ds_io : NULL) : NULL;
+                                          graphics->DsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_DS], 0, 0, NULL, 0, tir && !desc->Gs ? &ds_io : NULL) : NULL;
   graphics->Fs = desc->Ps ? create_shader(pipe, desc->Ps, MESA_SHADER_FRAGMENT, &graphics->PsBindings, graphics->PsSrvDimensions,
-                                          graphics->PsUavDimensions, 0, 0, NULL,
+                                          graphics->PsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_PS], 0, 0, NULL,
                                           forced ? desc->ForcedSampleCount : conservative ? 1u : 0u,
                                           tir ? &fs_io : NULL) : NULL;
   if (tir) {
@@ -5660,7 +5665,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
     struct nir_shader *gs = keyed ? dxbc_tir_gs(pipe->screen->nir_options[MESA_SHADER_GEOMETRY], &key) : NULL;
     if (desc->Gs && fs_io)
       graphics->Gs = create_shader(pipe, desc->Gs, MESA_SHADER_GEOMETRY, &graphics->GsBindings, graphics->GsSrvDimensions,
-                                   graphics->GsUavDimensions, 0, 0, NULL, conservative ? 1u : 0u, NULL, fs_io);
+                                   graphics->GsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_GS], 0, 0, NULL, conservative ? 1u : 0u, NULL, fs_io);
     ralloc_free(vs_io);
     ralloc_free(ds_io);
     ralloc_free(fs_io);
@@ -5678,7 +5683,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
   }
   if (!tir)
     graphics->Gs = desc->Gs ? create_shader(pipe, desc->Gs, MESA_SHADER_GEOMETRY, &graphics->GsBindings, graphics->GsSrvDimensions,
-                                            graphics->GsUavDimensions, 0, 0, gs_xfb) : NULL;
+                                            graphics->GsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_GS], 0, 0, gs_xfb) : NULL;
 
   struct pipe_blend_state blend = {};
   blend.independent_blend_enable = desc->IndependentBlend ? 1 : 0;
@@ -6309,7 +6314,10 @@ static void view_mismatch(mesa_shader_stage stage, unsigned slot, unsigned dimen
 static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, const AGX_D3D12_CBV *cbvs,
                           const AGX_D3D12_SRV *srvs, const AGX_D3D12_UAV *uavs, struct pipe_sampler_view **views,
                           unsigned *view_count, const uint8_t *dimensions, const uint8_t *uav_dimensions,
-                          unsigned srv_count = AGX_D3D12_SRV_SLOTS) {
+                          unsigned srv_count = AGX_D3D12_SRV_SLOTS, uint32_t unchecked_cbvs = 0u) {
+  /* read by an unbound root constant buffer, which has no size: a shader may
+   * index all 64 KiB; the device zero page of other unbound slots is 16 KiB */
+  static const uint32_t zeros[16384] = {};
   *view_count = 0;
   for (unsigned i = 0; i < AGX_D3D12_CBV_SLOTS; ++i) {
     struct pipe_constant_buffer cb = {};
@@ -6324,6 +6332,9 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
       if (!cbvs[i].Bytes || cbvs[i].Bytes > 65536u) return E_INVALIDARG;
       cb.user_buffer = cbvs[i].Data;
       cb.buffer_size = cbvs[i].Bytes;
+    } else if (unchecked_cbvs & (1u << i)) {
+      cb.user_buffer = zeros;
+      cb.buffer_size = sizeof(zeros);
     }
     pipe->set_constant_buffer(pipe, stage, i, cb.buffer || cb.user_buffer ? &cb : NULL);
   }
@@ -6555,7 +6566,8 @@ extern "C" HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *owner, const AGX_D3D12
    * UAVs as images);
    * Asahi uploads a user buffer when it is set, so root constants are
    * captured here */
-  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions);
+  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,
+                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs);
   void *none[AGX_D3D12_SAMPLER_SLOTS] = {};
   if (FAILED(hr)) {
     timing.Mark(DispatchTiming::Bind);
@@ -6872,9 +6884,11 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   if (ps_sampler_count) pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, ps_sampler_count, ps_samplers);
   struct pipe_sampler_view *vs_views[AGX_D3D12_SRV_SLOTS] = {}, *ps_views[AGX_D3D12_SRV_SLOTS] = {};
   unsigned vs_view_count = 0, ps_view_count = 0;
-  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_VERTEX, draw->Vs.Cbvs, draw->Vs.Srvs, draw->Vs.Uavs, vs_views, &vs_view_count, draw->Pipeline->VsSrvDimensions, draw->Pipeline->VsUavDimensions, draw->Vs.SrvCount);
+  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_VERTEX, draw->Vs.Cbvs, draw->Vs.Srvs, draw->Vs.Uavs, vs_views, &vs_view_count, draw->Pipeline->VsSrvDimensions, draw->Pipeline->VsUavDimensions, draw->Vs.SrvCount,
+                                     draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS].Cbvs);
   if (SUCCEEDED(hr))
-    hr = bind_stage(pipe, MESA_SHADER_FRAGMENT, draw->Ps.Cbvs, draw->Ps.Srvs, draw->Ps.Uavs, ps_views, &ps_view_count, draw->Pipeline->PsSrvDimensions, draw->Pipeline->PsUavDimensions, draw->Ps.SrvCount);
+    hr = bind_stage(pipe, MESA_SHADER_FRAGMENT, draw->Ps.Cbvs, draw->Ps.Srvs, draw->Ps.Uavs, ps_views, &ps_view_count, draw->Pipeline->PsSrvDimensions, draw->Pipeline->PsUavDimensions, draw->Ps.SrvCount,
+                    draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS].Cbvs);
   /* C27/C37: the optional stages' bindings and samplers */
   const struct {
     mesa_shader_stage stage;
@@ -6904,7 +6918,8 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
     if (o.sampler_count) pipe->bind_sampler_states(pipe, o.stage, 0, o.sampler_count, o.samplers);
     if (SUCCEEDED(hr))
       hr = bind_stage(pipe, o.stage, optional[s].bind->Cbvs, optional[s].bind->Srvs, optional[s].bind->Uavs, o.views,
-                      &o.view_count, optional[s].srv_dimensions, optional[s].uav_dimensions, optional[s].bind->SrvCount);
+                      &o.view_count, optional[s].srv_dimensions, optional[s].uav_dimensions,
+                      optional[s].bind->SrvCount, graphics->Unchecked[root_view_stage(o.stage)].Cbvs);
   }
   /* FL 11_1: viewport 0 for the TIR expansion GS (after the GS stage's
    * own constant buffers): viewport = ndc * scale + offset */

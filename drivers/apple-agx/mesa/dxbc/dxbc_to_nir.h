@@ -101,8 +101,10 @@ void dxbc_nir_finalize(struct nir_shader *nir);
  * uav_slots (constant slot indices only) ACCESS_IN_BOUNDS, which the D3D
  * buffer-robustness lowering (winsys/agx_win32_d3d_robustness.h) leaves
  * unchecked and whole (vector). Descriptor-table views keep their checks.
- * Returns whether anything was marked. */
-bool dxbc_nir_mark_root_views(struct nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots);
+ * used (or NULL) receives the slots that now have an unchecked access, [0]
+ * constant buffers and [1] shader buffers: such a slot must never run
+ * unbound. Returns whether anything was marked. */
+bool dxbc_nir_mark_root_views(struct nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots, uint32_t used[2]);
 
 /* A driver-internal shader beside an application's bindings: constant buffer
  * `from` is read from slot `to`. False, with the shader unchanged, when a

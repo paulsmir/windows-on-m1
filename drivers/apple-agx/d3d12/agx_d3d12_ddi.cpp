@@ -52,6 +52,7 @@ static_assert(AGX_D3D12_HEAP_FLAG_TEXTURES == (static_cast<unsigned>(D3D12DDI_HE
 static_assert(AGX_D3D12_CPU_PAGE_NOT_AVAILABLE == static_cast<unsigned>(D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE),
               "rc87 page property");
 #include "../mesa/dxbc/dxbc_minmax_bits.h"
+#include "../mesa/dxbc/dxbc_to_nir.h" /* the shader-buffer slots */
 #include "agx_d3d12_volume_registry.h"
 #endif
 /* agx_win32_screen.c (compiled into this UMD) */
@@ -6907,6 +6908,24 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
     return 0u;
 }
 #endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* A root UAV or SRV the shader accesses without bounds checks and that the
+ * application never set, or whose memory it released: the access would leave
+ * Mesa's 16-byte sink for unbound buffers. D3D12 leaves such a call
+ * undefined; it is dropped with this receipt, the device stays. (An unset
+ * root CBV reads zeros: AgxD3d12OwnerDraw/Dispatch bind 64 KiB of them.) */
+static bool UnboundRoot(UINT stage, const AGX_D3D12_UNCHECKED &unchecked, const AgxD3d12Dispatch &bound, UINT tag) {
+    UINT missing = unchecked.Buffers;
+    for (UINT u = 0; u < kUavSlots; ++u)
+        if (bound.uav_heap[u] && bound.uav_heap[u]->native) missing &= ~(1u << u);
+    for (UINT s = 0; s < DXBC_NIR_MAX_SRV_SSBOS; ++s)
+        if (bound.srv_heap[s] && bound.srv_heap[s]->native) missing &= ~(1u << (DXBC_NIR_SRV_SSBO_SLOT + s));
+    if (!missing) return false;
+    const UINT receipt[] = {stage, missing, unchecked.Buffers, tag};
+    AdmissionUmdDiagnostic("measure-d3d12-unbound-root", S_OK, receipt, 4);
+    return true;
+}
+#endif
 /* Dispatch resolves the compute root signature now: root UAVs (C5), root
  * CBVs and root constants (C5b), CBV/UAV descriptor tables (C5c); root SRVs
  * and SRV/sampler ranges refuse the dispatch with a receipt naming the
@@ -6928,6 +6947,7 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
         ListError(list, refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL);
         return;
     }
+    if (UnboundRoot(AGX_D3D12_HEAP_CS, pso->compute.Unchecked, dispatch, pso->cs_tag)) return;
     dispatch.pso = pso;
     dispatch.groups[0] = x;
     dispatch.groups[1] = y;
@@ -6991,10 +7011,15 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
      * AgxD3d12Dispatch records would take the frame past STACK_FRAMES,
      * EXP1834 build: 21552 bytes); a refusal drops the slots again */
     const UINT first_slot = list->commands;
-    const struct { UINT dwords, kind, visibility; } optional[] = {
-        {pso ? pso->gs_dwords : 0u, kCommandGsBind, D3D12DDI_SHADER_VISIBILITY_GEOMETRY},
-        {pso ? pso->hs_dwords : 0u, kCommandHsBind, D3D12DDI_SHADER_VISIBILITY_HULL},
-        {pso ? pso->ds_dwords : 0u, kCommandDsBind, D3D12DDI_SHADER_VISIBILITY_DOMAIN}};
+    bool unbound = false;
+    if (!refusal) {
+        unbound = UnboundRoot(AGX_D3D12_HEAP_VS, pso->graphics.Unchecked[AGX_D3D12_HEAP_VS], vs_bind, pso->ps_tag);
+        unbound |= UnboundRoot(AGX_D3D12_HEAP_PS, pso->graphics.Unchecked[AGX_D3D12_HEAP_PS], ps_bind, pso->ps_tag);
+    }
+    const struct { UINT dwords, kind, visibility, stage; } optional[] = {
+        {pso ? pso->gs_dwords : 0u, kCommandGsBind, D3D12DDI_SHADER_VISIBILITY_GEOMETRY, AGX_D3D12_HEAP_GS},
+        {pso ? pso->hs_dwords : 0u, kCommandHsBind, D3D12DDI_SHADER_VISIBILITY_HULL, AGX_D3D12_HEAP_HS},
+        {pso ? pso->ds_dwords : 0u, kCommandDsBind, D3D12DDI_SHADER_VISIBILITY_DOMAIN, AGX_D3D12_HEAP_DS}};
     for (const auto &stage : optional) {
         if (refusal || !stage.dwords) continue;
         AgxD3d12Command *bind_slot = AppendCommand(list);
@@ -7002,6 +7027,8 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         bind_slot->kind = stage.kind;
         refusal = ResolveRoot(list, list->graphics_root, list->graphics_root_va, list->graphics_root_dwords,
                               stage.visibility, &bind_slot->dispatch);
+        if (!refusal)
+            unbound |= UnboundRoot(stage.stage, pso->graphics.Unchecked[stage.stage], bind_slot->dispatch, pso->ps_tag);
     }
     const UINT receipt[] = {refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
                             pso ? pso->ps_tag : 0u};
@@ -7009,6 +7036,10 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     if (refusal) {
         list->commands = first_slot;
         ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL);
+        return;
+    }
+    if (unbound) {
+        list->commands = first_slot;
         return;
     }
     AgxD3d12Command *slot = AppendCommand(list);

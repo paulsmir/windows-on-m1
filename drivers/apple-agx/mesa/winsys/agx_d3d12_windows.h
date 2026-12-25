@@ -193,6 +193,14 @@ unsigned AgxD3d12OwnerDiagIndirectArgs(AGX_D3D12_OWNER *Owner, const AGX_D3D12_B
 /* C5 (investigation/analysis/D3D12-C5-compute.md): a compute shader
  * compiled from its D3D tokenized program (DXBC -> NIR -> Asahi), with the
  * thread-group size the program declares. */
+/* The slots a compiled stage accesses without bounds checks (root
+ * descriptors, dxbc_nir_mark_root_views): constant buffers b#, shader
+ * buffers u# and DXBC_NIR_SRV_SSBO_SLOT + t#. Unbound, such an access would
+ * leave Asahi's 16-byte sink: a call with an unbound Buffers slot must not
+ * run; an unbound Cbvs slot reads 64 KiB of zeros. */
+typedef struct {
+  uint32_t Cbvs, Buffers;
+} AGX_D3D12_UNCHECKED;
 typedef struct {
   void *State;          /* the context's compute state object */
   unsigned Block[3];
@@ -203,6 +211,7 @@ typedef struct {
    * slots this program stores nothing to and DXBC_NIR_NO_TABLE_STORE
    * (dxbc_nir_uav_no_store). 0, as in a zeroed struct: may write. */
   uint32_t UavNoStore;
+  AGX_D3D12_UNCHECKED Unchecked;
 } AGX_D3D12_COMPUTE;
 HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, AGX_D3D12_COMPUTE *Compute);
 /* C65V: AGX_D3D12_SHADER_MINMAX translates heap samples with the min/max
@@ -600,6 +609,7 @@ typedef struct {
    * (its UAV bindings are not accessed), 1 reads only, 2 writes. Read only
    * when Vs is set; a zeroed struct (not compiled) is treated as writing. */
   unsigned VsMemoryAccess;
+  AGX_D3D12_UNCHECKED Unchecked[5]; /* per stage (AGX_D3D12_HEAP_VS..DS) */
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);

@@ -8,7 +8,9 @@ draw without an index buffer, and with SM 5.0 bytecode a root signature with a
 register or space the shader cannot name. The driver's own recorders run: every
 rectangle is recorded once and in order, eight or fewer stay one command (the
 render pass absorbs those), an empty copy records nothing, a released view is
-unbound, and calls that are really wrong still report their error.
+unbound, and calls that are really wrong still report their error. A root UAV or
+SRV is compiled without bounds checks: a call whose shader accesses an unbound
+one is dropped, or its store would land in the driver's own batch memory.
 """
 from pathlib import Path
 import subprocess
@@ -42,7 +44,7 @@ struct D3D12DDI_STREAM_OUTPUT_BUFFER_VIEW { UINT64 BufferLocation, SizeInBytes, 
 struct D3D12DDIARG_BUFFER_PLACEMENT {struct {struct {struct {void *pDrvPrivate;} hResource;UINT64 Offset;} UMD;} BaseAddress;};
 enum { D3D12DDI_RT_BUFFER = 1, DXGI_FORMAT_R16_UINT = 57, DXGI_FORMAT_R32_UINT = 42 };
 enum { kDescriptorRtv = 1, kDescriptorDsv = 2, kDescriptorUavBuffer = 5, kDescriptorUavTypedBuffer = 6, kDescriptorUavTexture = 7 };
-enum { kCommandCopy = 1, kCommandClear = 3, kCommandDraw = 5, kCommandClearDepth = 6, kCommandClearUav = 8,
+enum { kCommandCopy = 1, kCommandClear = 3, kCommandDraw = 5, kCommandClearDepth = 6, kCommandClearUav = 8, kCommandDispatch = 9,
        kCommandGsBind = 20, kCommandHsBind, kCommandDsBind, kListCommands = 40 };
 enum { D3D12DDI_SHADER_VISIBILITY_VERTEX = 1, D3D12DDI_SHADER_VISIBILITY_HULL, D3D12DDI_SHADER_VISIBILITY_DOMAIN,
        D3D12DDI_SHADER_VISIBILITY_GEOMETRY, D3D12DDI_SHADER_VISIBILITY_PIXEL };
@@ -52,8 +54,13 @@ struct AgxD3d12Resource { AgxD3d12Heap *heap; UINT type; UINT64 gpuva, bytes; };
 struct AgxD3d12Descriptor { UINT kind; AgxD3d12Heap *heap; UINT id; };
 struct AgxD3d12VertexBuffer { AgxD3d12Heap *heap; UINT64 offset; UINT stride, size; };
 struct AgxD3d12SoTarget { AgxD3d12Heap *heap, *filled; UINT64 offset, size, filled_offset; };
-struct AgxD3d12Indirect { int unused; }; struct AgxD3d12Dispatch { int unused; }; struct D3D12DDI_VIEWPORT { float f[6]; };
-struct AgxD3d12PipelineState { UINT vs_dwords, hs_dwords, ds_dwords, gs_dwords, ps_tag, vb_packed, vb_slot[16]; struct { UINT declared; } so; };
+struct AgxD3d12Indirect { int unused; };
+enum { kUavSlots = 8, kSrvSlots = 128, DXBC_NIR_SRV_SSBO_SLOT = 16, DXBC_NIR_MAX_SRV_SSBOS = 16, kAnyStage = 0x7fffffff };
+enum { AGX_D3D12_HEAP_VS, AGX_D3D12_HEAP_PS, AGX_D3D12_HEAP_GS, AGX_D3D12_HEAP_HS, AGX_D3D12_HEAP_DS, AGX_D3D12_HEAP_CS };
+struct AGX_D3D12_UNCHECKED { uint32_t Cbvs, Buffers; }; struct AgxD3d12PipelineState; struct AgxD3d12RootSignature { UINT parameters; };
+struct AgxD3d12Dispatch { AgxD3d12PipelineState *pso; UINT groups[3]; AgxD3d12Heap *uav_heap[kUavSlots], *srv_heap[kSrvSlots]; AgxD3d12Indirect indirect; }; struct D3D12DDI_VIEWPORT { float f[6]; };
+struct AgxD3d12PipelineState { UINT vs_dwords, hs_dwords, ds_dwords, gs_dwords, ps_tag, vb_packed, vb_slot[16]; struct { UINT declared; } so;
+  UINT cs_dwords, cs_tag; struct { AGX_D3D12_UNCHECKED Unchecked; } compute; struct { AGX_D3D12_UNCHECKED Unchecked[5]; } graphics; };
 struct AgxD3d12Draw { AgxD3d12PipelineState *pso; AgxD3d12Dispatch vs_bind, ps_bind; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
   D3D12DDI_VIEWPORT viewport; RECT scissor; void *viewport_set; UINT topology; AgxD3d12VertexBuffer vb[16]; FLOAT blend_factor[4];
   UINT stencil_ref, vertices, instances, start_vertex, start_instance; AgxD3d12Heap *index_heap; UINT64 index_offset;
@@ -63,27 +70,31 @@ struct AgxD3d12Command { UINT kind; struct { AgxD3d12Heap *dst; UINT64 dst_offse
   AgxD3d12Clear clear; AgxD3d12ClearDepth clear_depth; AgxD3d12ClearUav clear_uav; AgxD3d12Draw draw; AgxD3d12Dispatch dispatch; };
 struct AgxD3d12Device { AgxD3d12Heap *heap; };
 struct AgxD3d12CommandList { AgxD3d12Device *device; UINT64 state; UINT commands; AgxD3d12PipelineState *pso;
-  void *graphics_root; UINT64 graphics_root_va[2]; UINT graphics_root_dwords[2]; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
+  AgxD3d12RootSignature *compute_root; UINT64 compute_root_va[2]; UINT compute_root_dwords[2]; void *graphics_root; UINT64 graphics_root_va[2]; UINT graphics_root_dwords[2]; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
   D3D12DDI_VIEWPORT viewport; RECT scissor; void *viewport_set; UINT topology; AgxD3d12VertexBuffer vb[16]; UINT vb_high_live;
   AgxD3d12SoTarget so[4]; FLOAT blend_factor[4]; UINT stencil_ref; AgxD3d12Heap *index_heap; UINT64 index_offset;
   UINT index_size, index_bytes; AgxD3d12VertexBuffer vb_high[16]; AgxD3d12Command command[64]; };
 static UINT errors, compiled;
 static void ListError(AgxD3d12CommandList *, HRESULT) { ++errors; }
-static void AdmissionUmdDiagnostic(const char *, HRESULT, const UINT *, UINT) {}
+static UINT unbound[8], unbounds; /* {stage, missing} of measure-d3d12-unbound-root */
+static void AdmissionUmdDiagnostic(const char *name, HRESULT, const UINT *v, UINT) {
+  if (!strcmp(name, "measure-d3d12-unbound-root")) { unbound[0] = v[0]; unbound[1] = v[1]; ++unbounds; } }
 static AgxD3d12Command *AppendCommand(AgxD3d12CommandList *l) {
   assert(l->commands < 64); AgxD3d12Command *c = &l->command[l->commands++]; memset(c, 0, sizeof(*c)); return c; }
 static AgxD3d12Heap *HeapAt(AgxD3d12Device *d, UINT64 va, UINT64 *offset) {
   if (va < d->heap->gpuva || va >= d->heap->gpuva + d->heap->bytes) return nullptr;
   *offset = va - d->heap->gpuva; return d->heap; }
 static bool CaptureViewportSet(AgxD3d12CommandList *) { return true; }
-static HRESULT CompileForRecord(AgxD3d12Device *, AgxD3d12PipelineState *, void *, bool) { ++compiled; return S_OK; }
-static UINT ResolveRoot(AgxD3d12CommandList *, void *, UINT64 *, UINT *, UINT, AgxD3d12Dispatch *) { return 0; }
+static HRESULT CompileForRecord(AgxD3d12Device *, AgxD3d12PipelineState *, const void *, bool) { ++compiled; return S_OK; }
+static AgxD3d12Dispatch bound[6]; /* by shader visibility, 0 compute */
+static UINT ResolveRoot(AgxD3d12CommandList *, const void *, UINT64 *, UINT *, UINT stage, AgxD3d12Dispatch *out) {
+  const UINT s = stage == kAnyStage ? 0 : stage; memcpy(out->uav_heap, bound[s].uav_heap, sizeof(out->uav_heap)); memcpy(out->srv_heap, bound[s].srv_heap, sizeof(out->srv_heap)); return 0; }
 FUNCTIONS
 static AgxD3d12Heap heap = {0x10000, 0x1000, true};
 static AgxD3d12Device device = {&heap};
 static AgxD3d12CommandList list;
 static const D3D12DDI_HCOMMANDLIST h = {&list};
-static void reset() { memset(&list, 0, sizeof(list)); list.device = &device; errors = compiled = 0; }
+static void reset() { memset(&list, 0, sizeof(list)); list.device = &device; errors = compiled = unbounds = 0; memset(bound, 0, sizeof(bound)); }
 /* every rectangle once and in order, no command over 8, state repeated */
 template <class F> static void pieces(UINT rects, UINT kind, F clear) {
   UINT seen = 0;
@@ -157,11 +168,40 @@ int main() {
   reset(); list.topology = 4; draw(false); assert(errors == 1 && !list.commands); /* no pipeline */
   reset(); list.topology = 4; draw(true); assert(errors == 1 && !list.commands);
   reset(); list.pso = &pso; list.topology = 33; draw(false); assert(errors == 1 && !list.commands); /* patches without a hull shader */
+  /* root UAVs and SRVs without bounds checks: every slot the shader accesses must be bound */
+  static AgxD3d12Heap released = {0x90000, 0x1000, false}; AgxD3d12RootSignature root = {1};
+  AgxD3d12PipelineState cs = {}; cs.cs_dwords = 1;
+  const auto dispatch = [&](UINT uav, AgxD3d12Heap *u, UINT srv, AgxD3d12Heap *s) {
+    reset(); list.pso = &cs; list.compute_root = &root; if (uav < 8) bound[0].uav_heap[uav] = u; if (srv < 128) bound[0].srv_heap[srv] = s;
+    RecordDispatch(&list, 2, 3, 4, nullptr); assert(!errors); return list.commands; };
+  assert(dispatch(~0u, nullptr, ~0u, nullptr) == 1 && !unbounds); /* checked (table) slots may stay unbound */
+  for (UINT u : {0u, 5u, 7u}) {
+    cs.compute.Unchecked = {0, 1u << u};
+    assert(!dispatch(~0u, nullptr, ~0u, nullptr) && unbounds == 1 && unbound[0] == AGX_D3D12_HEAP_CS && unbound[1] == 1u << u);
+    assert(!dispatch(u, &released, ~0u, nullptr) && !dispatch(u ^ 1u, &heap, u, &heap));
+    assert(dispatch(u, &heap, ~0u, nullptr) == 1 && !unbounds && list.command[0].dispatch.pso == &cs);
+  }
+  for (UINT s : {0u, 9u, 15u}) {
+    cs.compute.Unchecked = {0, 1u << (16 + s)};
+    assert(!dispatch(s & 7u, &heap, ~0u, nullptr) && unbound[1] == 1u << (16 + s) && !dispatch(~0u, nullptr, s, &released));
+    assert(dispatch(~0u, nullptr, s, &heap) == 1 && !unbounds);
+  }
+  cs.compute.Unchecked = {0xffffffffu, 0}; assert(dispatch(~0u, nullptr, ~0u, nullptr) == 1); /* constant buffers read zeros */
+  AgxD3d12PipelineState full = {}; full.vs_dwords = full.gs_dwords = full.hs_dwords = full.ds_dwords = 1;
+  const UINT visibility[5] = {D3D12DDI_SHADER_VISIBILITY_VERTEX, D3D12DDI_SHADER_VISIBILITY_PIXEL, D3D12DDI_SHADER_VISIBILITY_GEOMETRY,
+                              D3D12DDI_SHADER_VISIBILITY_HULL, D3D12DDI_SHADER_VISIBILITY_DOMAIN};
+  const auto patches = [&] { list.pso = &full; list.topology = 35; draw(false); assert(!errors); return list.commands; };
+  reset(); assert(patches() == 4 && !unbounds);
+  for (UINT s = 0; s < 5; ++s) {
+    memset(&full.graphics, 0, sizeof(full.graphics)); full.graphics.Unchecked[s].Buffers = 2;
+    reset(); assert(!patches() && unbounds == 1 && unbound[0] == s && unbound[1] == 2); /* no stage of the draw stays behind */
+    reset(); bound[visibility[s]].uav_heap[1] = &heap; assert(patches() == 4 && !unbounds);
+  }
 }
 '''
 TYPES = ['static constexpr UINT kClearRects = 8;', 'struct AgxD3d12Clear {', 'struct AgxD3d12ClearDepth {', 'struct AgxD3d12ClearUav {']
 FUNCTIONS = ['static UINT ClearPieces(', 'static AgxD3d12VertexBuffer &SetVertexSlot(', 'static AgxD3d12VertexBuffer VertexSlot(',
-             'static UINT DrawTargets(', 'static VOID APIENTRY CopyBufferRegion(', 'static VOID APIENTRY ClearRenderTargetView(',
+             'static UINT DrawTargets(', 'static bool UnboundRoot(', 'static void RecordDispatch(', 'static VOID APIENTRY CopyBufferRegion(', 'static VOID APIENTRY ClearRenderTargetView(',
              'static VOID APIENTRY ClearDepthStencilView(', 'static void RecordClearUav(', 'static VOID APIENTRY IASetVertexBuffers(',
              'static VOID APIENTRY SoSetTargets(', 'static VOID APIENTRY IASetIndexBuffer(', 'static void RecordDraw(']
 

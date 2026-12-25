@@ -18,6 +18,8 @@
 #include "asahi/compiler/agx_compile.h"
 
 #include "agx_win32_d3d_robustness.h"
+#include "dxbc_to_nir.h"
+#include "mark_root_views.inc" /* dxbc_to_nir.c */
 
 static nir_builder
 begin(void)
@@ -447,6 +449,33 @@ root_view_case(void)
    ralloc_free(b.shader);
 }
 
+/* The slots with an unchecked access after dxbc_nir_mark_root_views:
+ * constant buffers 1 (read) and 4 (declared root, not accessed), shader
+ * buffers 0 (written), 2 (read), 17 (read, a root SRV), 3 (not accessed),
+ * 5 (accessed, not a root view), 6 (atomic only: stays checked), a run-time
+ * slot; a second pass reports the same slots though it marks nothing. */
+static void
+marked_slots_case(void)
+{
+   nir_builder b = begin();
+   sink(&b, nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0), .align_mul = 4, .range = ~0u));
+   nir_store_ssbo(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0), nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
+   nir_def *index = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 2), nir_imm_int(&b, 0), .align_mul = 4);
+   sink(&b, nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 17), nir_imm_int(&b, 0), .align_mul = 4));
+   sink(&b, nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 5), nir_imm_int(&b, 0), .align_mul = 4));
+   sink(&b, nir_load_ssbo(&b, 1, 32, index, nir_imm_int(&b, 0), .align_mul = 4));
+   sink(&b, nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 6), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                            .atomic_op = nir_atomic_op_iadd));
+   uint32_t used[2] = {~0u, ~0u}, again[2] = {~0u, ~0u}, none[2] = {~0u, ~0u};
+   const uint32_t cbvs = 1u << 1 | 1u << 4, buffers = 1u << 0 | 1u << 2 | 1u << 3 | 1u << 6 | 1u << 17;
+   const bool marked = dxbc_nir_mark_root_views(b.shader, cbvs, buffers, used);
+   const bool second = dxbc_nir_mark_root_views(b.shader, cbvs, buffers, again);
+   dxbc_nir_mark_root_views(b.shader, 0u, 0u, none);
+   dxbc_nir_mark_root_views(b.shader, cbvs, buffers, NULL);
+   printf("marked_slots %d %x %x %d %x %x %x %x\n", marked, used[0], used[1], second, again[0], again[1], none[0], none[1]);
+   ralloc_free(b.shader);
+}
+
 static void
 atomic_case(void)
 {
@@ -482,6 +511,7 @@ main(void)
    ssbo_store_case("ssbo_store_wrapping_offset", 0xfffffffcu, 0x3, 16);
    atomic_case();
    root_view_case();
+   marked_slots_case();
    unsigned load_ifs;
    const unsigned load_wrong = ssbo_load_sweep(&load_ifs);
    printf("ssbo_load_sweep wrong %u ifs %u\n", load_wrong, load_ifs);

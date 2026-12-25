@@ -3904,25 +3904,26 @@ dxbc_nir_finalize(nir_shader *nir)
    nir_validate_shader(nir, "dxbc_nir_finalize");
 }
 
-/* RC75: masks[0] constant-buffer slots, masks[1] UAV (shader-buffer) slots */
+/* RC75: masks[0] constant-buffer slots, masks[1] UAV (shader-buffer) slots;
+ * masks[2] and masks[3]: those with an unchecked access */
 static bool
 dxbc_nir_mark_root_view(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   const uint32_t *masks = (const uint32_t *)data;
-   uint32_t mask;
+   uint32_t *masks = (uint32_t *)data;
+   unsigned kind;
    unsigned src;
    (void)b;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ubo:
-      mask = masks[0];
+      kind = 0;
       src = 0;
       break;
    case nir_intrinsic_load_ssbo:
-      mask = masks[1];
+      kind = 1;
       src = 0;
       break;
    case nir_intrinsic_store_ssbo:
-      mask = masks[1];
+      kind = 1;
       src = 1;
       break;
    default:
@@ -3931,24 +3932,34 @@ dxbc_nir_mark_root_view(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (!nir_src_is_const(intr->src[src]))
       return false;
    const uint64_t slot = nir_src_as_uint(intr->src[src]);
-   if (slot >= 32u || !(mask & (1u << slot)) || (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS))
+   if (slot >= 32u || !(masks[kind] & (1u << slot)))
+      return false;
+   masks[2 + kind] |= 1u << slot;
+   if (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
       return false;
    nir_intrinsic_set_access(intr, (enum gl_access_qualifier)(nir_intrinsic_access(intr) | ACCESS_IN_BOUNDS));
    return true;
 }
 
 bool
-dxbc_nir_mark_root_views(nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots)
+dxbc_nir_mark_root_views(nir_shader *nir, uint32_t cbv_slots, uint32_t uav_slots, uint32_t used[2])
 {
+   if (used)
+      used[0] = used[1] = 0u;
    /* root UAVs have no counter (their slots are below DXBC_NIR_UAV_COUNTER_SLOT);
     * SRV-1: root SRVs read as shader buffers sit at DXBC_NIR_SRV_SSBO_SLOT + t */
    const uint32_t srv_bits = ((1u << DXBC_NIR_MAX_SRV_SSBOS) - 1u) << DXBC_NIR_SRV_SSBO_SLOT;
-   const uint32_t masks[2] = {cbv_slots, uav_slots & (((1u << DXBC_NIR_MAX_UAVS) - 1u) | srv_bits)};
+   uint32_t masks[4] = {cbv_slots, uav_slots & (((1u << DXBC_NIR_MAX_UAVS) - 1u) | srv_bits), 0u, 0u};
    if (!nir || (!masks[0] && !masks[1]))
       return false;
    /* slot indices built as base + array index fold to constants */
    NIR_PASS(_, nir, nir_opt_constant_folding);
-   return nir_shader_intrinsics_pass(nir, dxbc_nir_mark_root_view, nir_metadata_all, (void *)masks);
+   const bool marked = nir_shader_intrinsics_pass(nir, dxbc_nir_mark_root_view, nir_metadata_all, masks);
+   if (used) {
+      used[0] = masks[2];
+      used[1] = masks[3];
+   }
+   return marked;
 }
 
 bool
