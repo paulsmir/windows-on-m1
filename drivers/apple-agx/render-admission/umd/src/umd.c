@@ -260,6 +260,70 @@ static BOOLEAN AdmissionUmdDescribePrimary(
   return TRUE;
 }
 
+/* A shared NV12, P010 or P016 texture (umd_planar_share.h). Its two planes
+ * and their bindings are the D3D11 frontend's matter (agx_d3d11_planar.cpp). */
+static BOOLEAN AdmissionUmdDescribePlanar(
+    const D3D11DDIARG_CREATERESOURCE *CreateResource,
+    ADMISSION_UMD_DIRECT_FLIP_RESOURCE *Description) {
+  if (CreateResource->pMipInfoList == NULL ||
+      CreateResource->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+      CreateResource->MiscFlags != D3D10_DDI_RESOURCE_MISC_SHARED ||
+      CreateResource->Usage != D3D10_DDI_USAGE_DEFAULT ||
+      CreateResource->MapFlags != 0u || CreateResource->MipLevels != 1u ||
+      CreateResource->ArraySize != 1u ||
+      CreateResource->SampleDesc.Count != 1u ||
+      CreateResource->SampleDesc.Quality != 0u ||
+      (CreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u ||
+      CreateResource->pPrimaryDesc != NULL ||
+      CreateResource->pInitialDataUP != NULL)
+    return FALSE;
+  ZeroMemory(Description, sizeof(*Description));
+  Description->Magic = ADMISSION_UMD_DIRECT_FLIP_RESOURCE_MAGIC;
+  Description->Version = ADMISSION_UMD_DIRECT_FLIP_RESOURCE_VERSION;
+  Description->SegmentId = 2u;
+  Description->Linear = 1u;
+  return AdmissionUmdPlanarDescribe((UINT)CreateResource->Format,
+                                    CreateResource->pMipInfoList[0].TexelWidth,
+                                    CreateResource->pMipInfoList[0].TexelHeight,
+                                    &Description->Allocation)
+             ? TRUE
+             : FALSE;
+}
+
+static BOOLEAN AdmissionUmdDescribeShared(
+    const D3D11DDIARG_CREATERESOURCE *CreateResource,
+    ADMISSION_UMD_DIRECT_FLIP_RESOURCE *Description) {
+  UINT fourCc;
+  return CreateResource != NULL &&
+                 AdmissionUmdPlanarStorage((UINT)CreateResource->Format, &fourCc) != 0u
+             ? AdmissionUmdDescribePlanar(CreateResource, Description)
+             : AdmissionUmdDescribePrimary(CreateResource, Description);
+}
+
+/* The storage formats an opener takes, for the format the creator names. */
+static BOOLEAN AdmissionUmdOpenedStorage(
+    const ADMISSION_PRESENT_RESOURCE_DATA *ResourceData,
+    const ADMISSION_ALLOCATION_DESCRIPTION *Description) {
+  UINT fourCc;
+  if (ResourceData != NULL &&
+      AdmissionUmdPlanarStorage(ResourceData->Format, &fourCc) != 0u)
+    return AdmissionUmdPlanarDescribed(ResourceData->Format, Description)
+               ? TRUE : FALSE;
+  return (Description->Format == (UINT)D3DDDIFMT_A8R8G8B8 ||
+          Description->Format == (UINT)D3DDDIFMT_A8B8G8R8 ||
+          /* only a GDI texture names its DXGI_FORMAT for an X8 storage */
+          (ResourceData != NULL &&
+           (ResourceData->Flags & ADMISSION_PRESENT_RESOURCE_GDI) != 0u &&
+           (Description->Format == (UINT)D3DDDIFMT_X8R8G8B8 ||
+            Description->Format == (UINT)D3DDDIFMT_X8B8G8R8))) &&
+                 Description->BytesPerPixel == 4u &&
+                 (ResourceData == NULL || ResourceData->Format == 0u ||
+                  AdmissionUmdSharedFormatStorage(ResourceData->Format,
+                                                  Description->Format))
+             ? TRUE
+             : FALSE;
+}
+
 /* Where the KMD places a presentation allocation (ADMISSION_PRESENT_RESOURCE_
  * POOL). Direct flip and identity rotation admit segment 2 only
  * (direct_flip_contract.c), so a pool surface answers "no" there; a blt
@@ -961,7 +1025,7 @@ VOID AdmissionUmdCreateResourceWithMetadata(
   HRESULT result;
   if (device == NULL || resource == NULL ||
       RuntimeResource.handle == NULL ||
-      !AdmissionUmdDescribePrimary(CreateResource, &description)) {
+      !AdmissionUmdDescribeShared(CreateResource, &description)) {
     if (CreateResource != NULL) {
       UINT values[8] = {
           (UINT)CreateResource->Format,
@@ -1180,24 +1244,14 @@ VOID APIENTRY AdmissionUmdOpenResource(
   if (description == NULL ||
       info->PrivateDriverDataSize != sizeof(*description) ||
       !AdmissionAllocationDescriptionValid(description) ||
-      (description->Format != (UINT)D3DDDIFMT_A8R8G8B8 &&
-       description->Format != (UINT)D3DDDIFMT_A8B8G8R8 &&
-       /* only a GDI texture names its DXGI_FORMAT for an X8 storage */
-       (resourceData == NULL ||
-        (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_GDI) == 0u ||
-        (description->Format != (UINT)D3DDDIFMT_X8R8G8B8 &&
-         description->Format != (UINT)D3DDDIFMT_X8B8G8R8))) ||
+      !AdmissionUmdOpenedStorage(resourceData, description) ||
       description->Type != (UINT)D3DKMDT_GDISURFACE_TEXTURE ||
-      description->BytesPerPixel != 4u ||
       /* PITCH-2: the create path's size rule, not a separate cap */
       AdmissionPresentationSizeCheck(
           description->Width, description->Height, description->Size,
           AdmissionUmdPresentationClassMaximumBytes(device)) !=
           ADMISSION_PRESENTATION_SIZE_OK ||
-      info->hAllocation == 0u ||
-      (resourceData != NULL && resourceData->Format != 0u &&
-       !AdmissionUmdSharedFormatStorage(resourceData->Format,
-                                        description->Format))) {
+      info->hAllocation == 0u) {
     AdmissionUmdRetirementFree(retirement);
     AdmissionUmdSetError(device, E_INVALIDARG);
     return;
