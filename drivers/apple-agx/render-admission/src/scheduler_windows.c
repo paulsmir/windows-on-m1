@@ -105,6 +105,11 @@ static BOOLEAN AdmissionSchedulerTryNotifyPreemption(
   notification.Node = Node;
   scheduler = Node ? &Context->PagingScheduler : &Context->Scheduler;
   KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  if (!Node && Context->GdiLostReporting != 0) {
+    /* That fence is reported first; the DPC of its report comes back. */
+    KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+    return TRUE;
+  }
   /* A discarded queued render can still own a delayed IO work item.
    * Do not offer its slot back to Windows until that callback has retired. */
   if ((!Node && AdmissionPlatformRenderWorkerScheduled(Context)) ||
@@ -154,6 +159,12 @@ static BOOLEAN AdmissionSchedulerTryNotifyPreemption(
                 scheduler, &notification.Preemption)
                 ? TRUE
                 : FALSE;
+  /* This report completes every fence up to LastCompletedFence, also a GDI
+   * fence lost after the preemption began: no report of its own. */
+  if (claimed && !Node && Context->GdiLostFence != 0u &&
+      (LONG)(notification.Preemption.LastCompletedFence -
+             Context->GdiLostFence) >= 0)
+    Context->GdiLostFence = 0u;
 #if defined(ADMISSION_PREEMPT_TRACE_ON)
   if (!claimed)
     AdmissionPreemptTraceDefer(Context, Node, ADMISSION_PREEMPT_DEFER_NO_CLAIM);
@@ -188,10 +199,13 @@ static BOOLEAN AdmissionSchedulerTryNotifyPreemption(
 #endif
   if (!claimed)
     InterlockedCompareExchange(&Context->SchedulerFaulted, 0x10000L | __LINE__, 0);
-  else
+  else {
     /* A DPC may already have queued work while delivery still held the
-     * dispatch gate. Opening the gate must also supply its missed wakeup. */
+     * dispatch gate. Opening the gate must also supply its missed wakeup;
+     * the same for a GDI fence lost meanwhile. */
+    if (Context->GdiLostFence != 0u) AdmissionSchedulerEndLostFence(Context);
     AdmissionDispatchQueuedWork(Context);
+  }
   return claimed;
 }
 
@@ -337,6 +351,83 @@ _Use_decl_annotations_ BOOLEAN AdmissionSchedulerSubmitFence(
   return submitted;
 }
 
+typedef struct _ADMISSION_LOST_FENCE_NOTIFICATION {
+  ADMISSION_CONTEXT *Context;
+  ULONG Fence;
+} ADMISSION_LOST_FENCE_NOTIFICATION;
+
+static BOOLEAN AdmissionNotifyLostFenceAtInterrupt(_In_ PVOID Opaque) {
+  const ADMISSION_LOST_FENCE_NOTIFICATION *notification =
+      (const ADMISSION_LOST_FENCE_NOTIFICATION *)Opaque;
+  ADMISSION_CONTEXT *context = notification->Context;
+  DXGKARGCB_NOTIFY_INTERRUPT_DATA data;
+  /* An engine reset came first: the fence ended with the engine. */
+  if ((ULONG)InterlockedCompareExchange(&context->GdiLostReporting, 0, 0) !=
+      notification->Fence)
+    return TRUE;
+  RtlZeroMemory(&data, sizeof(data));
+  data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+  data.DmaCompleted.SubmissionFenceId = notification->Fence;
+  data.DmaCompleted.NodeOrdinal = 0u;
+  data.DmaCompleted.EngineOrdinal = ADMISSION_SCHEDULER_ENGINE;
+  context->Interface.DxgkCbNotifyInterrupt(
+      context->Interface.DeviceHandle, &data);
+  /* Whatever was held back meanwhile starts from the DPC queued after this. */
+  InterlockedCompareExchange(&context->GdiLostReporting, 0,
+                             (LONG)notification->Fence);
+  InterlockedExchange(&context->SchedulerDpcPending, 1);
+  (void)context->Interface.DxgkCbQueueDpc(context->Interface.DeviceHandle);
+  return TRUE;
+}
+
+/* Fences have to be reported in order, so this one waits while the end of an
+ * earlier one is known here and not yet to Windows: DispatchedFence and
+ * PagingPending stay set until then, and the DPC of that report comes back
+ * here. GdiLostReporting keeps later reports behind this one: whoever finds
+ * it set returns at once, and the DPC of this report does that work. A job
+ * already kicked behind the last one needs no dispatch and could be reported
+ * first: then nothing is sent here, its own report covers this fence. */
+_Use_decl_annotations_ void AdmissionSchedulerEndLostFence(
+    ADMISSION_CONTEXT *Context) {
+  ADMISSION_LOST_FENCE_NOTIFICATION notification;
+  BOOLEAN synchronized = FALSE;
+  ULONG completed;
+  KIRQL oldIrql;
+  if (!Context->InterfaceValid ||
+      Context->Interface.DxgkCbSynchronizeExecution == NULL ||
+      Context->Interface.DxgkCbNotifyInterrupt == NULL ||
+      Context->Interface.DxgkCbQueueDpc == NULL)
+    return;
+  notification.Context = Context;
+  notification.Fence = 0u;
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  completed = AppleAgxSchedulerCurrentFence(&Context->Scheduler, 0u, 0u);
+  if (Context->GdiLostFence != 0u && Context->GdiLostReporting == 0 &&
+      (LONG)(completed - Context->GdiLostFence) >= 0) {
+    if (completed != Context->GdiLostFence) {
+      Context->GdiLostFence = 0u; /* the report of a later one covers it */
+    } else if (AppleAgxSchedulerPreemptionPhase(&Context->Scheduler) ==
+                   AppleAgxPreemptionIdle &&
+               AppleAgxSchedulerKickedFence(&Context->Scheduler) == 0u &&
+               Context->DispatchedFence == 0u &&
+               (Context->PagingActiveNode != 0u ||
+                InterlockedCompareExchange(&Context->PagingPending, 0, 0) == 0)) {
+      notification.Fence = Context->GdiLostFence;
+      InterlockedExchange(&Context->GdiLostReporting, (LONG)notification.Fence);
+      Context->GdiLostFence = 0u;
+    }
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  if (notification.Fence == 0u) return;
+  if (!NT_SUCCESS(Context->Interface.DxgkCbSynchronizeExecution(
+          Context->Interface.DeviceHandle, AdmissionNotifyLostFenceAtInterrupt,
+          &notification, 0u, &synchronized)) || !synchronized) {
+    InterlockedCompareExchange(&Context->SchedulerFaulted, 0x10000L | __LINE__, 0);
+    InterlockedCompareExchange(&Context->GdiLostReporting, 0,
+                               (LONG)notification.Fence);
+  }
+}
+
 _Use_decl_annotations_ VOID AdmissionSchedulerDpc(
     ADMISSION_CONTEXT *Context) {
   APPLE_AGX_PREEMPTION_PHASE phase;
@@ -378,6 +469,7 @@ _Use_decl_annotations_ VOID AdmissionSchedulerDpc(
       Context->DispatchedFence = 0u;
     KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
   }
+  if (Context->GdiLostFence != 0u) AdmissionSchedulerEndLostFence(Context);
   if (notified && renderFence != 0u)
     AdmissionPlatformRecordPostDpcHealth(Context, renderFence);
   AdmissionDispatchQueuedWork(Context);
@@ -558,6 +650,8 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiPreemptCommand(
 #endif
   AdmissionCpuQueueReleaseContextsLocked(context);
   context->CpuQueueHead = context->CpuQueueCount = 0u;
+  /* The preemption report completes it, or Windows repeats its job. */
+  context->GdiLostFence = 0u;
   if (activeFence == 0u && queuedFence != 0u && context->DispatchedFence == queuedFence)
     context->DispatchedFence = 0u;
   AdmissionPagingUpdateIdleLocked(context);
@@ -836,6 +930,8 @@ static __declspec(noinline) NTSTATUS AdmissionResetEngineInternal(
     AdmissionG4PendingDropLocked(context, TRUE);
 #endif
     context->CpuQueueHead = context->CpuQueueCount = context->DispatchedFence = 0u;
+    context->GdiLostFence = 0u; /* aborted with the engine */
+    InterlockedExchange(&context->GdiLostReporting, 0);
     InterlockedExchange(&context->RenderDpcFence, 0);
     AdmissionPagingUpdateIdleLocked(context);
   }

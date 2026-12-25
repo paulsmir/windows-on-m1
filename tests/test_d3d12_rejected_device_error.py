@@ -36,7 +36,7 @@ class RejectedDeviceError(unittest.TestCase):
         list_table = re.search(r'typedef struct D3D12DDI_COMMAND_LIST_FUNCS_3D_0003\s*\{(.*?)\}\s*D3D12DDI_COMMAND_LIST_FUNCS_3D_0003', wdk, re.S)
         list_slots = re.findall(r'\b(pfn\w+)\s*;', list_table.group(1))
         self.assertEqual(len(list_slots), 51)
-        self.assertEqual(list_slots.index('pfnExecuteBundle'), 15)
+        self.assertEqual(list_slots.index('pfnBlt'), 18)
         queue_table = re.search(r'typedef struct D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001\s*\{(.*?)\}\s*D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001', wdk, re.S)
         queue_slots = re.findall(r'\b(pfn\w+)\s*;', queue_table.group(1))
         self.assertEqual(len(queue_slots), 7)
@@ -44,19 +44,41 @@ class RejectedDeviceError(unittest.TestCase):
         source = SOURCE.read_text()
         selected = 'AGX_ASSIGN(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnGetImplicitPhysicalAdapterMask, AGX_REJECT(D3D12DDI_DEVICE_FUNCS_CORE_0003, pfnGetImplicitPhysicalAdapterMask));'
         self.assertEqual(source.count(selected), 1)
-        rejected = source[source.index('template<class T> struct TableOf;'):source.index('\nstatic HRESULT APIENTRY GetVersions(')]
+        rejected = source[source.index('template<class T> struct TableOf;'):source.index('#ifdef APPLE_AGX_D3D12_NATIVE_OWNER\n#define AGX_TILED_QUEUE(')]
+        # Every table revision reports the type of its own table; the fixture
+        # knows the records of the three tables whose slots it calls.
+        types = {'DEVICE_FUNCS_CORE': 'DEVICE_CORE', 'COMMAND_LIST_FUNCS_3D': 'COMMAND_LIST_3D',
+                 'COMMAND_QUEUE_FUNCS_CORE': 'COMMAND_QUEUE_3D'}
+        known = {'DEVICE_FUNCS_CORE_0003', 'COMMAND_LIST_FUNCS_3D_0003', 'COMMAND_QUEUE_FUNCS_CORE_0001'}
+        mapping = re.compile(r'template<> struct TableOf<D3D12DDI_(\w+)_(\d{4})> '
+                             r'\{ static constexpr UINT value = D3D12DDI_TABLE_TYPE_(\w+); \};\n')
+        found = mapping.findall(rejected)
+        self.assertEqual(len(found), rejected.count('template<> struct TableOf<'))
+        for table_name, revision, kind in found:
+            self.assertEqual(kind, types[table_name], table_name + '_' + revision)
+        self.assertLessEqual(known, {name + '_' + revision for name, revision, _ in found})
+        rejected = mapping.sub(lambda m: m[0] if m[1] + '_' + m[2] in known else '', rejected)
+        # The one owner of the device error, once the queue ingress worker exists.
+        setter = 'static void SetDeviceError('
         actual = (block(source, 'struct AgxD3d12Device {') + ';\n' +
+                  ('static thread_local bool t_ingress_worker;\n' + block(source, setter) + '\n'
+                   if setter in source else '') +
                   block(source, 'static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error) {') + '\n' +
                   block(source, 'static HRESULT APIENTRY CreateDevice(') + '\n' +
+                  re.search(r'\nstatic constexpr UINT kSoEntries = [^;]*;', source)[0] + '\n' +
+                  block(source, 'struct AgxD3d12StreamOutput {') + ';\n' +
                   block(source, 'struct AgxD3d12Shader {') + ';\n' +
                   block(source, 'static void StoreShader(') + '\n' +
                   block(source, 'static VOID APIENTRY CreateShader(') + '\n' +
                   block(source, 'static VOID APIENTRY CreateComputeShader(') + '\n' +
                   block(source, 'template<class Desc, UINT Kind> struct AgxD3d12State {') + ';\n' +
-                  source[source.index('using BlendState ='):source.index('struct AgxD3d12ElementLayout {')] +
+                  re.search(r'\nusing BlendState = AgxD3d12State<[^;]*;\n', source)[0] +
                   block(source, 'struct AgxD3d12ElementLayout {') + ';\n' +
                   block(source, 'static VOID APIENTRY CreateElementLayout(') + '\n')
-        actual += block(source, 'struct AgxD3d12CommandList {') + ';\n'
+        for name in ('kSoTargets', 'kViewports'):
+            actual += re.search(r'\nstatic constexpr UINT ' + name + ' = [^;]*;', source)[0] + '\n'
+        for name in ('AgxD3d12SoTarget', 'AgxD3d12ViewportSet', 'AgxD3d12CommandList'):
+            actual += block(source, 'struct ' + name + ' {') + ';\n'
         actual += block(source, 'static void ListError(') + '\n'
         list_helper = 'static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error) {'
         if list_helper in source:
@@ -68,7 +90,7 @@ class RejectedDeviceError(unittest.TestCase):
         queue_helper = 'static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error) {'
         if queue_helper in source:
             actual += block(source, queue_helper) + '\n'
-        selected_list = 'AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnExecuteBundle, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnExecuteBundle));'
+        selected_list = 'AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnBlt, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnBlt));'
         self.assertEqual(source.count(selected_list), 1)
         selected_queue = 'AGX_ASSIGN(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001, pfnSignalFence, AGX_REJECT(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001, pfnSignalFence));'
         self.assertEqual(source.count(selected_queue), 1)
@@ -83,7 +105,7 @@ class RejectedDeviceError(unittest.TestCase):
             exe = Path(directory) / 'fixture'
             cpp.write_text(fixture)
             build = subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++17',
-                                    '-fsanitize=address,undefined', str(cpp), '-o', str(exe)],
+                                    '-fsanitize=address,undefined', '-I', str(SOURCE.parent), str(cpp), '-o', str(exe)],
                                    capture_output=True, text=True, timeout=60)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)

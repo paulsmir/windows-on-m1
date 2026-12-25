@@ -70,6 +70,10 @@ int AgxD3d10WindowsClearRenderTargetRect(
     struct pipe_context *Pipe, struct pipe_surface *Surface,
     const union pipe_color_union *Color, UINT X, UINT Y, UINT Width,
     UINT Height);
+/* the same for the depth of a depth-stencil view; a stencil keeps its values */
+int AgxD3d10WindowsClearDepthRect(
+    struct pipe_context *Pipe, struct pipe_surface *Surface, double Depth,
+    UINT X, UINT Y, UINT Width, UINT Height);
 BOOL AgxD3d10WindowsIdentity(AGX_D3D10_WINDOWS_DEVICE *Device,
                              ULONGLONG *OwnerCookie,
                              ULONG *DeviceGeneration);
@@ -134,6 +138,28 @@ HRESULT AgxD3d10WindowsPresentationCreate(
     const D3D10DDIARG_CREATERESOURCE *CreateResource,
     D3D10DDI_HRTRESOURCE RuntimeResource,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource);
+/* The same for a shared NV12, P010 or P016 texture (umd_planar_share.h),
+ * which the two functions above refuse: its caller must know that the resource
+ * is two textures. Create ignores the bind flags of the description. */
+BOOL AgxD3d10WindowsPlanarFormat(DXGI_FORMAT Format);
+/* Whether a shared planar texture of this size can be created and opened. */
+BOOL AgxD3d10WindowsPlanarShareable(AGX_D3D10_WINDOWS_DEVICE *,
+    DXGI_FORMAT Format,UINT Width,UINT Height);
+/* The DXGI_FORMAT when the creator shared a planar texture, else UNKNOWN. */
+DXGI_FORMAT AgxD3d10WindowsPlanarOpened(const D3D10DDIARG_OPENRESOURCE *);
+HRESULT AgxD3d10WindowsPlanarOpen(
+    AGX_D3D10_WINDOWS_DEVICE *Device,
+    const D3D10DDIARG_OPENRESOURCE *OpenResource,
+    D3D10DDI_HRTRESOURCE RuntimeResource,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource);
+HRESULT AgxD3d10WindowsPlanarCreate(
+    AGX_D3D10_WINDOWS_DEVICE *Device,
+    const D3D11DDIARG_CREATERESOURCE *CreateResource,
+    D3D10DDI_HRTRESOURCE RuntimeResource,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource);
+/* Plane 0 or 1 of such a resource, held by it; NULL for every other one. */
+struct pipe_resource *AgxD3d10WindowsPlanarPlane(
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource, UINT Plane);
 HRESULT AgxD3d10WindowsPresentationDestroy(
     AGX_D3D10_WINDOWS_DEVICE *Device,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resource);
@@ -174,10 +200,11 @@ BOOL AgxD3d10WindowsPresentationMultisampled(
  * learns it from the creator's resource data). */
 UINT AgxD3d10WindowsPresentationFormat(
     const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource);
+/* *Moved: the identities were exchanged, which a failure does not exclude. */
 HRESULT AgxD3d10WindowsPresentationRotate(
     AGX_D3D10_WINDOWS_DEVICE *Device,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resources,
-    UINT Count);
+    UINT Count, BOOL *Moved);
 HRESULT AgxD3d10WindowsSetResourcePriority(
     AGX_D3D10_WINDOWS_DEVICE *,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *, struct pipe_resource *, UINT);

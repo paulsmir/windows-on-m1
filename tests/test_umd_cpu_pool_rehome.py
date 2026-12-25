@@ -23,6 +23,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 from g3_vidmm_replay import body
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -264,10 +266,11 @@ struct CALLBACKS {
  void (*pfnSignalSynchronizationObjectFromGpu2Cb)();
 };
 struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
  ADAPTER *Adapter; struct { HANDLE handle; } RuntimeDevice; HANDLE KernelContext,PagingQueue;
  D3DKMT_HANDLE RenderSyncObject; CALLBACKS *KernelCallbacks; int ScreenBufferLock;
- ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[SLOTS]; uint64_t NextRenderFence; UINT RenderCbSequence;
+ ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,SLOTS> ScreenBuffers; uint64_t NextRenderFence; UINT RenderCbSequence;
  BOOL DrawTerminal,ScreenClosing,BorrowedContext,DirectCpuPool; HRESULT GpuvaFailure;
 };
 static int locks;
@@ -359,7 +362,6 @@ static int transfer_held(ADMISSION_UMD_DEVICE *,bool) {return 1;}
 static int g4_preflight(ADMISSION_UMD_DEVICE *,uint64_t,uint32_t,const void *,uint32_t) {return 1;}
 static int finish_submission(ADMISSION_UMD_DEVICE *,uint64_t n,UINT,uint64_t *f) {*f=n;return 1;}
 #define D3DDDI_MAX_WRITTEN_PRIMARIES 16u
-#define ADMISSION_UMD_WRITTEN_LIMIT 128u
 static void AdmissionUmdScreenCpuAccessSnapshot(ADMISSION_UMD_DEVICE *,HRESULT,UINT) {}
 static void AdmissionUmdVaRecordDeallocate(const void *,ULONGLONG,ULONGLONG,ULONGLONG,HRESULT) {}
 @@UMD@@

@@ -19,9 +19,12 @@ typedef struct _ADMISSION_GDI_SUBMISSION {
  * submission on it to fail (bugcheck 0x119, parameter 1 = 2). A job the GPU
  * cannot take is drawn by the CPU, in fence order; nothing here waits, and a
  * CPU job ends after this time whatever it still had to draw. */
-#define ADMISSION_GDI_CPU_LIMIT_100NS 10000000ull
+#define ADMISSION_GDI_CPU_LIMIT_MS 1000
+/* It holds the graph lock for one slice at a time, then leaves this gap. */
+#define ADMISSION_GDI_CPU_SLICE_US 2000
+#define ADMISSION_GDI_CPU_GAP_US 50u
 #define ADMISSION_GDI_LOST_PIXELS 1u  /* AdmissionGdiJobCpuPixelsLost */
-#define ADMISSION_GDI_LOST_CONTEXT 2u /* no process to draw in */
+#define ADMISSION_GDI_LOST_CONTEXT 2u /* no process, or stale tables */
 #define ADMISSION_GDI_LOST_QUEUE 3u   /* queue full, or the adapter stops */
 #define ADMISSION_GDI_LOST_OTHER 4u   /* a submission that is no GDI job */
 

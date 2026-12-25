@@ -26,7 +26,9 @@ typedef struct {int Active,Transition,Mapped,HeapStaging,SystemDirect,StagingAll
  APPLE_AGX_U64 NativeBoSerial,Bytes;} ADMISSION_UMD_SCREEN_BUFFER;
 typedef struct {int ScreenClosing,ScreenBufferLock;ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[2];} ADMISSION_UMD_DEVICE;
 typedef struct {ADMISSION_UMD_DEVICE *Device;void *Backend;} ADMISSION_UMD_ASAHI_OWNER;
-#define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 2u
+static ADMISSION_UMD_SCREEN_BUFFER *find_native(ADMISSION_UMD_SCREEN_BUFFER *s,const void *key){
+ return s[0].Active && s[0].NativeBo==key?s:s[1].Active && s[1].NativeBo==key?s+1:0;}
+#define AdmissionUmdSlotFindNative(table,key) find_native(*(table),key)
 #define ZeroMemory(p,n) memset(p,0,n)
 static void AcquireSRWLockShared(int *p){++*p;}
 static void ReleaseSRWLockShared(int *p){--*p;}

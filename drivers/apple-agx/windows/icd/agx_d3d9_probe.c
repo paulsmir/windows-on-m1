@@ -178,6 +178,8 @@ static int run(const char *tag, IDirect3D9 *d3d, HWND window) {
 }
 
 int main(void) {
+    /* a command the driver leaves out must fail the probe (agx_d3d12_ddi.cpp StrictReplay) */
+    SetEnvironmentVariableA("APPLE_AGX_D3D12_STRICT_REPLAY", "1");
     HWND window = make_window();
     int failures = 0;
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);

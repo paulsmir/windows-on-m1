@@ -163,4 +163,6 @@ static int KeGetCurrentIrql(void)''')
 '''
         cap.Depth2PacketCap().build_run(code, sources=[RA / 'src/render_job_ahead.c',
                                                    SHARED / 'src/apple_agx_g4_submit.c',
+                                                   SHARED / 'src/apple_agx_gdi_job.c',
+                                                   SHARED / 'src/apple_agx_cdm.c',
                                                    SHARED / 'src/apple_agx_scheduler.c'])

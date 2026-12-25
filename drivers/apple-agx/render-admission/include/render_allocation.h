@@ -77,6 +77,11 @@ typedef struct _ADMISSION_ALLOCATION_DESCRIPTION {
  * window's GDI texture from the shared primary: both are Type 1. A v4 flag;
  * never a written primary, never converted. */
 #define ADMISSION_PRESENT_RESOURCE_GDI 8u
+/* Converted storage whose original is a half-float texture: its linear values
+ * are stored here as sRGB-encoded 8-bit pixels. Only for such a source is the
+ * conversion a LinearToSrgb present asks for already done. A v4 flag, always
+ * with CONVERTED. */
+#define ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED 16u
 typedef struct _ADMISSION_PRESENT_RESOURCE_DATA {
   unsigned int Magic, Version, Bytes, Flags, Format;
   /* DXGI_DDI_PRIMARY_DESC.ModeDesc.RefreshRate of a primary; 0/0 otherwise. */

@@ -52,7 +52,9 @@ class G3StartResourceReplay(unittest.TestCase):
         queue_present = function_body(SCANOUT.read_text(), "AdmissionScanoutQueuePresent")
         modes = [function_body(SCANOUT.read_text(), name, returned) for name, returned in (
             ("AdmissionScanoutFormatSupported", "BOOLEAN"), ("AdmissionScanoutFormatCode", "ULONG"),
-            ("AdmissionScanoutScaledModes", "BOOLEAN"), ("AdmissionScanoutSourceModeSupported", "BOOLEAN"),
+            ("AdmissionScanoutScaledModes", "BOOLEAN"), ("AdmissionScanoutModeSwitchedOn", "BOOLEAN"),
+            ("AdmissionScanoutSourceModeSupported", "BOOLEAN"),
+            ("AdmissionScanoutDropHeld", "VOID"),
             ("AdmissionScanoutRetryRecordV2", "VOID"), ("AdmissionScanoutTakeNextMpo", "VOID"))]
         scanout_stop = function_body(SCANOUT.read_text(), "AdmissionScanoutStop")
         header = HEADER.read_text()

@@ -1,5 +1,6 @@
 #include "agx_device.h"
 #include "agx_win32_asahi_bo.h"
+#include "agx_win32_shader_code.h"
 #ifdef APPLE_AGX_GPUVA_WINSYS
 #include "agx_win32_sparse.h"
 #endif
@@ -653,6 +654,45 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
   return &bo->Base;
 }
 
+#ifdef APPLE_AGX_GPUVA_WINSYS
+static int shader_pack_enabled(void) {
+  static int enabled=-1;
+  if(enabled<0) {
+    const char *value=getenv("APPLE_AGX_SHADER_PACK");
+    enabled=!(value && value[0]=='0' && !value[1]);
+  }
+  return enabled;
+}
+#endif
+struct agx_bo *AgxWin32AsahiShaderCode(struct agx_device *native,size_t bytes,
+    const char *label,unsigned *offset) {
+  *offset=0;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+  AGX_WIN32_ASAHI_BACKEND *b=native?native->windows_private:NULL;
+  if(b && b->Native==native && b->ShaderPackSerial && bytes && bytes<=AGX_WIN32_SHADER_PACK_MAX &&
+     shader_pack_enabled()) {
+    const unsigned size=((unsigned)bytes+AGX_WIN32_SHADER_PACK_ALIGN-1u)&~(AGX_WIN32_SHADER_PACK_ALIGN-1u);
+    if(b->ShaderPack && (b->ShaderPackSubmissions!=b->Gpuva.Submissions ||
+        size>AGX_WIN32_SHADER_PACK_BYTES-b->ShaderPackUsed)) {
+      agx_bo_unreference(native,b->ShaderPack);
+      b->ShaderPack=NULL;
+    }
+    if(!b->ShaderPack) {
+      b->ShaderPack=agx_bo_create(native,AGX_WIN32_SHADER_PACK_BYTES,0,
+          AGX_BO_EXEC|AGX_BO_LOW_VA,label);
+      if(!b->ShaderPack) return NULL;
+      b->ShaderPackUsed=0;
+      b->ShaderPackSubmissions=b->Gpuva.Submissions;
+    }
+    agx_bo_reference(b->ShaderPack);
+    *offset=b->ShaderPackUsed;
+    b->ShaderPackUsed+=size;
+    return b->ShaderPack;
+  }
+#endif
+  return agx_bo_create(native,bytes,0,AGX_BO_EXEC|AGX_BO_LOW_VA,label);
+}
+
 struct agx_bo *AgxWin32AsahiEncoderCreate(struct agx_device *native,
     size_t bytes,unsigned align,const char *label) {
   AGX_WIN32_ASAHI_BACKEND *b=native?native->windows_private:NULL;
@@ -686,6 +726,12 @@ struct agx_bo *AgxWin32AsahiImportBo(
   bo->Base.handle=(uint32_t)buffer->Transport.Token;
   bo->Base.align=(unsigned)buffer->Alignment;bo->Base.prime_fd=-1;
   bo->Base.refcnt=1;bo->Base.label=label;
+  /* Other devices and processes name this storage: a CPU write while a batch
+   * uses it must wait, never move the texture to new storage (agx_shadow).
+   * Not AGX_BO_SHARED: that also makes the contents always valid, so a back
+   * buffer nobody has drawn yet would be loaded; AgxWin32AsahiImportLinearColor32
+   * decides that. */
+  bo->Base.flags=AGX_BO_SHAREABLE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if(!b->GpuvaReady ||
      !gpuva_bind_pressure(b,bo,buffer->Transport.Bytes,0,AGX_GPUVA_MAP_WRITE)) {
@@ -1232,6 +1278,7 @@ int AgxWin32AsahiDetach(AGX_WIN32_ASAHI_BACKEND *b) {
   /* before the cache flush: a released tile scratch may enter the cache */
   if(b->TileScratch) { agx_bo_unreference(b->Native,b->TileScratch); b->TileScratch=NULL; }
   if(b->TileZero) { agx_bo_unreference(b->Native,b->TileZero); b->TileZero=NULL; }
+  if(b->ShaderPack) { agx_bo_unreference(b->Native,b->ShaderPack); b->ShaderPack=NULL; }
   cache_flush(b);
 #endif
   if(!AgxWin32AsahiCollect(b)) return 0;

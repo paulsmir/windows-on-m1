@@ -2079,7 +2079,7 @@ translated:
    const unsigned shared = nir->info.shared_size;
 
    /* RC75: the owner marks root-descriptor slots after translation */
-   dxbc_nir_mark_root_views(nir, root_cbvs, root_uavs);
+   dxbc_nir_mark_root_views(nir, root_cbvs, root_uavs, NULL);
    const unsigned marked = count_marked(nir);
    /* agx_shader_initialize (native projection, D3D context) */
    if (d3d_robust)

@@ -12,6 +12,8 @@ int main(void) {
   assert(AppleAgxG13CoreTopology(g13 | 0x1100u, 0x00010008u, one_cluster | 0x12u, 0xfeu, 0u,
                                  &cores, &mask));
   assert(cores == 8u && mask == 0xfeu);
+  assert(AppleAgxSgxClusters(one_cluster | 0xf00fffu) == 1u && AppleAgxSgxClusters(8u << 12) == 8u);
+  assert(AppleAgxSgxClusters(0u) == 0u && AppleAgxSgxClusters(0xffffffffu) == 0u); /* unread, no answer */
   /* Refused, and reported as 0/0: no core, a bit beyond the cluster, a
    * leftover second mask, another generation, more than one cluster, no
    * or too many cores. */

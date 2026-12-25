@@ -57,7 +57,8 @@ FRONTEND_CPP = ('Adapter.cpp','Debug.cpp','Device.cpp','Draw.cpp','DxgiFns.cpp',
 FRONTEND_C = ('ShaderParse.c','ShaderTGSI.c')
 # D3D-H3: the DXBC parser and DXBC -> NIR translator (drivers/apple-agx/mesa/dxbc)
 # the frontend uses behind APPLE_AGX_D3D_SHADER_NIR.
-DXBC_C = ('dxbc_parse.c','dxbc_to_nir.c','dxbc_tir_gs.c','dxbc_minmax.c')  # C65: min/max filtering
+DXBC_C = ('dxbc_parse.c','dxbc_to_nir.c','dxbc_tir_gs.c','dxbc_minmax.c',  # C65: min/max filtering
+          'dxbc_translation_cache.c')  # EXP3286: repeated translations of one shader
 # D3D12 C44: the DXIL frontend (drivers/apple-agx/mesa/dxil) of the 64-bit D3D12
 # UMDs, Mesa's spirv_to_nir (libvtn of the --mesa-build that provides libnir) and
 # the dxil-spirv C library (8434b063, D3D12-C15-dxil-license-review.md; built
@@ -75,7 +76,8 @@ DXIL_SPIRV_LIBRARIES = ('dxil-spirv-c-static.lib', 'dxil-converter.lib', 'spirv-
                         'bc/llvm-bc.lib', 'third_party/bc-decoder.lib', 'third_party/dxbc-spirv.lib',
                         'third_party/glslang-spirv-builder.lib', 'dxil-utils.lib', 'dxil-debug.lib')
 # D3D-H2a: the D3D11 DDI table over the D3D10 frontend (drivers/apple-agx/mesa/d3d11).
-D3D11_CPP = ('agx_d3d11_ddi.cpp', 'agx_wddm2_ddi.cpp')
+D3D11_CPP = ('agx_d3d11_ddi.cpp', 'agx_wddm2_ddi.cpp',
+             'agx_d3d11_planar.cpp', 'agx_d3d11_video.cpp')
 # Actual Gallium helpers required by native context/resource/state construction.
 # Further additions must follow real compile/link diagnostics, not dummy symbols.
 AUX_UNITS = ('util/u_framebuffer.c', 'util/u_helpers.c', 'util/u_prim.c',
@@ -276,6 +278,38 @@ def prepare_unsigned_bitfield_header(units, out):
                   'after_sha256': sha256(projected), 'fields': replaced,
                   'relocated': sorted(str(p) for p, q in zip(relocated, units) if p != q)}
     return relocated, destination, provenance
+
+
+def refuse_signed_enum_bitfields(project, native, evidence, mesa, generated):
+    """No enum bit-field that reaches this build may lose a value under the
+    MSVC ABI: of the compiler sources beside the projected header, the prepared
+    native tree, the Mesa headers and sources of the pinned libraries, and the
+    project's own code. A repair is an unsigned bit-field of the same width
+    (SIGNED_ENUM_BITFIELDS, build-native-asahi-state.py for agx_linker.h,
+    project-shader-info-abi.py). An enumerator that cannot be evaluated refuses."""
+    script = Path(__file__).with_name('enum_bitfield_scan.py')
+    spec = importlib.util.spec_from_file_location('enum_bitfield_scan', script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def superseded(path):
+        # the evidence directory replaces the compiler; Vulkan is not in this
+        # build; windows-overlay holds inputs and probes of older compilers
+        name = path.as_posix()
+        return (evidence not in path.parents and '/asahi/compiler/' in name) or '/asahi/vulkan/' in name or \
+            '/windows-overlay/' in name
+    roots = [evidence, native / 'src', project / 'drivers/apple-agx/mesa', project / 'drivers/apple-agx/shared',
+             project / 'drivers/apple-agx/d3d12', *generated]
+    roots += [mesa / 'src' / name for name in ('compiler', 'util', 'poly', 'mesa', 'gallium/include',
+                                               'gallium/auxiliary', 'gallium/frontends/wgl')]
+    found = module.scan([root for root in roots if root.exists()], superseded)
+    bad = [entry for entry in found if module.overflows(entry)]
+    if bad:
+        raise RuntimeError('Signed enum bit-fields lose values under the MSVC ABI: ' +
+                           '; '.join('%s: %s %s:%s (largest %s)' % entry for entry in bad))
+    if not found:
+        raise RuntimeError('Enum bit-field scan found nothing at all')
+    return {'script_sha256': sha256(script), 'checked': len(found)}
 
 
 def prepare_latency_schedule(units, include):
@@ -514,6 +548,9 @@ def main():
         # side by side (native-asahi-latency-schedule.py)
         manifest['compiler_latency_schedule_transform'] = prepare_latency_schedule(
             compiler_units, bitfield_include)
+        manifest['enum_bitfields'] = refuse_signed_enum_bitfields(
+            args.project, native, bitfield_include, MESA,
+            [build / 'src/util/format', GENERATED / 'src/asahi/compiler', OWNER_GENERATED / 'src'])
         libraries = []
         for relative in LIBRARIES:
             library = build / relative

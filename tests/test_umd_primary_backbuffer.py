@@ -10,7 +10,10 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a D3D12 primary turned into a device-associated mode-setting primary,
   which PL-1 would retain past DestroyResource and release by HandleList;
 - create and open disagreeing on Displayable for the same storage;
-- any change for resources created without the request.
+- any change for resources created without the request;
+- EXP3302: an RGBA8 full-screen D3D11 buffer (pPrimaryDesc) missing from
+  WrittenPrimaries, so that the scheduler lets the next frame be drawn into
+  the buffer the display is still scanning (a band of the clear colour).
 The mapping and the actual umd.c serialization are executed on the host.
 """
 import os
@@ -62,6 +65,8 @@ class PrimaryBackBufferTests(unittest.TestCase):
         segment = re.search(r'static UINT AdmissionUmdPresentationSegment\(.*?^}', umd, re.S | re.M).group()
         self.assertIn('AdmissionUmdPresentationSegment(resourceData.Flags);', create)
         self.assertIn('AdmissionUmdPresentationSegment(\n      resourceData != NULL ? resourceData->Flags : 0u);', opened)
+        # EXP3302: what the submissions report, from the same mapping
+        written = re.search(r'^  resource->WrittenPrimary =[^;]*;', create, re.S | re.M).group()
         shim = r'''
 #include <cassert>
 #include <cstring>
@@ -106,13 +111,16 @@ static int RgbaPrimary=1;static int AdmissionUmdRgbaPrimaryEnabled(void){return 
 int main() {
  static_assert(ADMISSION_UMD_STORAGE_A8R8G8B8 == D3DDDIFMT_A8R8G8B8, "storage");
  for (unsigned format : {87u,91u,28u}) for (UINT CreateFlags : {0u,ADMISSION_UMD_CREATE_RUNTIME_PRIMARY})
- for (UINT Converted : {0u,ADMISSION_PRESENT_RESOURCE_CONVERTED}) {
-  // the D3D12 owner's rule: the pool unless the runtime marked a primary
-  const UINT MetadataFlags = Converted | (CreateFlags ? 0u : ADMISSION_PRESENT_RESOURCE_POOL);
+ for (UINT Converted : {0u,ADMISSION_PRESENT_RESOURCE_CONVERTED}) for (int desc : {0,1}) {
+  if (desc && CreateFlags) continue; // D3D12 has no pPrimaryDesc
+  // the D3D12 owner's rule: the pool unless the runtime marked a primary;
+  // the D3D11 frontend (desc) never asks for the pool
+  const UINT MetadataFlags = Converted | (CreateFlags || desc ? 0u : ADMISSION_PRESENT_RESOURCE_POOL);
   Mip mip={1280,720,1}; D3D11DDIARG_CREATERESOURCE create={};
   create.pMipInfoList=&mip; create.ResourceDimension=3; create.Format=format;
   create.MipLevels=create.ArraySize=create.SampleDesc.Count=1;
   create.BindFlags=D3D10_DDI_BIND_RENDER_TARGET|D3D10_DDI_BIND_PRESENT|D3D10_DDI_BIND_SHADER_RESOURCE;
+  Primary full={}; if (desc) create.pPrimaryDesc=&full;
   const auto *CreateResource=&create;
   ADMISSION_UMD_DIRECT_FLIP_RESOURCE description={};
   assert(AdmissionUmdDescribePrimary(CreateResource,&description));
@@ -129,16 +137,21 @@ SERIALIZE
   assert((resourceData.Flags&~(ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY|ADMISSION_PRESENT_RESOURCE_CONVERTED|
                                ADMISSION_PRESENT_RESOURCE_POOL))==0u);
   assert((resourceData.Flags&~ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY)==MetadataFlags);
-  assert(AdmissionUmdPresentationSegment(resourceData.Flags)==(CreateFlags?2u:3u));
+  assert(AdmissionUmdPresentationSegment(resourceData.Flags)==(CreateFlags || desc?2u:3u));
   const bool written=(resourceData.Flags&ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY)!=0u;
-  assert(written==(bgra && CreateFlags!=0u));
-  assert(primary.AllocationPrimary==(CreateFlags?1u:0u) && primary.VidPnSourceId==0u);
-  assert(primary.DeviceAssociated==0u && primary.RetirementPrimary==0u);
+  assert(written==(bgra && (desc || CreateFlags!=0u)));
+  assert(primary.AllocationPrimary==(desc||CreateFlags?1u:0u) && primary.VidPnSourceId==0u);
+  assert(primary.DeviceAssociated==unsigned(desc) && primary.RetirementPrimary==unsigned(desc));
+  // EXP3302: RGBA8 with pPrimaryDesc is reported by the submissions although
+  // the KMD is not asked for the mark; the D3D12 RGBA8 buffers are as before
+  struct {int WrittenPrimary;} made={-1}, *resource=&made;
+WRITTEN
+  assert(made.WrittenPrimary==(desc || (bgra && CreateFlags!=0u) ? 1 : 0));
   assert(resourceData.RefreshNumerator==0u && resourceData.RefreshDenominator==0u);
   assert(allocate.pPrivateDriverData==&resourceData && allocationInfo.pPrivateDriverData==&description.Allocation);
  }
 }
-'''.replace('SERIALIZE', serialize)
+'''.replace('SERIALIZE', serialize).replace('WRITTEN\n', written + '\n')
         with tempfile.TemporaryDirectory(prefix='bp1-serialize-') as tmp:
             src = Path(tmp) / 'test.cpp'; exe = Path(tmp) / 'test'; obj = Path(tmp) / 'allocation.o'
             src.write_text(shim + describe + '\n' + segment + main)
@@ -168,6 +181,12 @@ SERIALIZE
         # D1: every target the runtime did not mark leaves the scan-out reserve
         self.assertIn('(runtime_primary ? 0u : ADMISSION_PRESENT_RESOURCE_POOL),', present)
         self.assertEqual(owner.count('ADMISSION_UMD_CREATE_RUNTIME_PRIMARY'), 1)
+        # EXP3310: without the mark the kernel refuses every present of a half-float window
+        self.assertIn('record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT', present)
+        self.assertIn('? ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED : 0u) |', present)
+        d3d11 = (AGX / 'mesa/winsys/agx_d3d10_windows.cpp').read_text()
+        self.assertIn('(record->Private && record->Private->format==PIPE_FORMAT_R16G16B16A16_FLOAT?', d3d11)
+        self.assertIn('ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED:0u),0u);', d3d11)
 
 
 if __name__ == '__main__':

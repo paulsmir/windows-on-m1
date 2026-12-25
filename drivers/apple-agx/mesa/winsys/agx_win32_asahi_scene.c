@@ -122,7 +122,7 @@ struct pipe_context *AgxWin32AsahiContextCreate(struct pipe_screen *screen,void 
 struct pipe_resource *AgxWin32AsahiImportLinearColor32(
     struct pipe_screen *screen,const AGX_WIN32_SCREEN_BUFFER *buffer,
     APPLE_AGX_U32 width,APPLE_AGX_U32 height,APPLE_AGX_U32 pitch,
-    APPLE_AGX_U64 bytes,AGX_WIN32_ASAHI_LINEAR_FORMAT format) {
+    APPLE_AGX_U64 bytes,AGX_WIN32_ASAHI_LINEAR_FORMAT format,int contents) {
   AGX_WIN32_ASAHI_BACKEND *backend=screen?
       agx_device(screen)->windows_private:NULL;
   if(!screen || !buffer || !width || !height ||
@@ -170,12 +170,82 @@ struct pipe_resource *AgxWin32AsahiImportLinearColor32(
   if(backend->Failed) {
     agx_bo_unreference(agx_device(screen),imported);free(resource);return NULL;
   }
+  if(contents) BITSET_SET(resource->data_valid,0);
   return &resource->base;
+}
+int AgxWin32AsahiImportLinearPlanes(
+    struct pipe_screen *screen,const AGX_WIN32_SCREEN_BUFFER *buffer,
+    APPLE_AGX_U32 width,APPLE_AGX_U32 height,APPLE_AGX_U32 pitch,
+    APPLE_AGX_U64 bytes,APPLE_AGX_U32 luma_bytes,struct pipe_resource *planes[2]) {
+  static const enum pipe_format formats[2][2]={
+      {PIPE_FORMAT_R8_UNORM,PIPE_FORMAT_R8G8_UNORM},
+      {PIPE_FORMAT_R16_UNORM,PIPE_FORMAT_R16G16_UNORM}};
+  AGX_WIN32_ASAHI_BACKEND *backend=screen?
+      agx_device(screen)->windows_private:NULL;
+  if(!planes) return 0;
+  planes[0]=planes[1]=NULL;
+  if(!backend || !buffer || !width || !height || (width&1u) || (height&1u) ||
+     (luma_bytes!=1u && luma_bytes!=2u) ||
+     pitch<(APPLE_AGX_U64)width*luma_bytes || (pitch&15u) ||
+     buffer->Transport.Bytes!=bytes ||
+     buffer->Transport.Generation!=backend->Buffers.Generation) return 0;
+  struct agx_resource *made[2]={NULL,NULL};
+  for(unsigned p=0;p<2;++p) {
+    const APPLE_AGX_U64 offset=p?(APPLE_AGX_U64)pitch*height:0;
+    const enum pipe_format format=formats[luma_bytes-1u][p];
+    struct agx_resource *plane=made[p]=calloc(1,sizeof(*plane));
+    if(!plane) goto fail;
+    plane->base=(struct pipe_resource){.target=PIPE_TEXTURE_2D,.format=format,
+        .width0=width>>p,.height0=height>>p,.depth0=1,.array_size=1,
+        .nr_samples=1,.nr_storage_samples=1,.usage=PIPE_USAGE_DEFAULT,
+        .bind=PIPE_BIND_RENDER_TARGET|PIPE_BIND_SAMPLER_VIEW|
+              PIPE_BIND_SHADER_IMAGE|PIPE_BIND_SHARED,
+        .flags=PIPE_RESOURCE_FLAG_UNMAPPABLE};
+    plane->base.screen=screen;
+    plane->modifier=DRM_FORMAT_MOD_LINEAR;
+    plane->layout=(struct ail_layout){
+        .tiling=AIL_TILING_LINEAR,.format=format,
+        .width_px=width>>p,.height_px=height>>p,.depth_px=1,.sample_count_sa=1,
+        .levels=1,.renderable=true,.linear_stride_B=pitch};
+    plane->layout.level_offsets_B[0]=offset;
+    pipe_reference_init(&plane->base.reference,1);
+    ail_make_miptree(&plane->layout);
+    if(plane->layout.size_B>bytes ||
+       ail_get_linear_stride_B(&plane->layout,0)!=pitch ||
+       plane->layout.level_offsets_B[0]!=offset) goto fail;
+    /* as for the imported primary: image writes must not reallocate it */
+    plane->layout.writeable_image=true;
+    BITSET_SET(plane->data_valid,0);
+  }
+  struct agx_bo *imported=AgxWin32AsahiImportBo(backend,buffer,"Shared planes");
+  if(!imported) goto fail;
+  if(backend->Failed) {
+    agx_bo_unreference(agx_device(screen),imported);goto fail;
+  }
+  made[0]->bo=imported;
+  agx_bo_reference(imported);
+  made[1]->bo=imported;
+  planes[0]=&made[0]->base;planes[1]=&made[1]->base;
+  return 1;
+fail:
+  free(made[0]);free(made[1]);
+  return 0;
+}
+/* A clear is no draw of the application: set_active_query_state(false), which
+ * u_blitter calls, stops every counter but PSInvocations, whose shader prolog
+ * looks only at the bound statistic (agx_update_fs). Unbinds it, or binds
+ * Counter again; the framebuffer the blitter restores in between dirties the
+ * shaders, so the next draw has its prolog. */
+static struct agx_query *swap_ps_invocations(struct agx_context *ctx,struct agx_query *counter) {
+  struct agx_query *was=ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS];
+  ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS]=counter;
+  return was;
 }
 /* EXP1330: Asahi has no pipe->clear_render_target (and no scissored
  * clears), so a rectangle of a render-target view is cleared by the
  * driver's blitter with the context's state saved around it, unaffected by
- * any render condition (D3D11.1 ClearView). */
+ * any render condition (D3D11.1 ClearView). The colour is clamped to the
+ * view's format as agx_clear clamps a whole clear's. */
 int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *pctx,struct pipe_surface *surface,
     const union pipe_color_union *color,unsigned x,unsigned y,
@@ -185,7 +255,31 @@ int AgxWin32AsahiClearRenderTargetRect(
   struct agx_context *ctx=agx_context(pctx);
   if(!ctx->blitter) return 0;
   agx_blitter_save(ctx,ctx->blitter,ASAHI_CLEAR|ASAHI_SAVE_FRAMEBUFFER);
-  util_blitter_clear_render_target(ctx->blitter,surface,color,x,y,width,height);
+  const union pipe_color_union clamped=util_clamp_color(surface->format,color);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
+  util_blitter_clear_render_target(ctx->blitter,surface,&clamped,x,y,width,height);
+  swap_ps_invocations(ctx,counter);
+  return 1;
+}
+/* The same for a rectangle of the planes Buffers (PIPE_CLEAR_DEPTH and
+ * PIPE_CLEAR_STENCIL) names of a one-layer depth-stencil view; the other
+ * plane is neither tested nor written. */
+int AgxWin32AsahiClearDepthStencilRect(
+    struct pipe_context *pctx,struct pipe_surface *surface,unsigned buffers,
+    double depth,unsigned stencil,unsigned x,unsigned y,
+    unsigned width,unsigned height) {
+  if(!pctx || !surface || !surface->texture || !width || !height ||
+     !(buffers & PIPE_CLEAR_DEPTHSTENCIL) ||
+     (buffers & ~(unsigned)PIPE_CLEAR_DEPTHSTENCIL))
+    return 0;
+  struct agx_context *ctx=agx_context(pctx);
+  if(!ctx->blitter) return 0;
+  /* no constant buffer: the depth clear binds none and never releases a saved one */
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_SAVE_FRAGMENT_STATE|ASAHI_SAVE_FRAMEBUFFER);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
+  util_blitter_clear_depth_stencil(ctx->blitter,surface,buffers,depth,stencil,
+                                   x,y,width,height);
+  swap_ps_invocations(ctx,counter);
   return 1;
 }
 void AgxWin32AsahiResourceRelease(struct pipe_resource **resource) {
@@ -419,6 +513,67 @@ APPLE_AGX_U32 AgxWin32AsahiResourceLayoutFacts(struct pipe_resource *resource) {
          (ail_is_drm_modifier_compressed(native->modifier) ? 0x20u : 0u) |
          (APPLE_AGX_U32)((kib>0xffffffull ? 0xffffffull : kib)<<8);
 }
+struct pipe_resource *AgxWin32AsahiStencilPlane(struct pipe_resource *resource) {
+  struct agx_resource *stencil=resource && resource->target!=PIPE_BUFFER ? agx_resource(resource)->separate_stencil : NULL;
+  return stencil ? &stencil->base : NULL;
+}
+/* The blitter's varying holds the source texel in x and y and the layer in z. */
+static nir_shader *minmax_resolve_shader(enum pipe_format format,unsigned samples,int array,int max) {
+  const int is_uint=util_format_is_pure_uint(format),is_sint=util_format_is_pure_sint(format);
+  const enum glsl_base_type type=is_uint?GLSL_TYPE_UINT:is_sint?GLSL_TYPE_INT:GLSL_TYPE_FLOAT;
+  const nir_op op=is_uint?(max?nir_op_umax:nir_op_umin):is_sint?(max?nir_op_imax:nir_op_imin):(max?nir_op_fmax:nir_op_fmin);
+  nir_builder b=nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,&agx_nir_options,"Windows min max resolve");
+  nir_variable *in=nir_variable_create(b.shader,nir_var_shader_in,glsl_vec4_type(),"texel");
+  in->data.location=VARYING_SLOT_VAR0;
+  in->data.interpolation=INTERP_MODE_NOPERSPECTIVE;
+  nir_variable *out=nir_variable_create(b.shader,nir_var_shader_out,glsl_vector_type(type,4),"value");
+  out->data.location=FRAG_RESULT_DATA0;
+  nir_def *at=nir_load_var(&b,in);
+  /* pixel centres, but a whole layer number */
+  nir_def *x=nir_f2i32(&b,nir_ffloor(&b,nir_channel(&b,at,0))),*y=nir_f2i32(&b,nir_ffloor(&b,nir_channel(&b,at,1)));
+  nir_def *texel=array?nir_vec3(&b,x,y,nir_f2i32(&b,nir_ffloor(&b,nir_fadd_imm(&b,nir_channel(&b,at,2),0.5)))):nir_vec2(&b,x,y);
+  nir_def *value=NULL;
+  for(unsigned i=0;i<samples;++i) {
+    nir_def *sample=nir_txf_ms(&b,texel,nir_imm_int(&b,(int)i),.dim=GLSL_SAMPLER_DIM_MS,.is_array=array!=0,
+                               .dest_type=nir_get_nir_type_for_glsl_base_type(type));
+    value=value?nir_build_alu2(&b,op,value,sample):sample;
+  }
+  nir_store_var(&b,out,value,0xf);
+  nir_shader_gather_info(b.shader,nir_shader_get_entrypoint(b.shader));
+  /* gather_info counts texture variables only; without these the driver binds
+   * no texture (as agx_blit.c, asahi_blit_compute_shader) */
+  b.shader->info.num_textures=1;
+  BITSET_SET(b.shader->info.textures_used,0);
+  BITSET_SET(b.shader->info.textures_used_by_txf,0);
+  BITSET_SET(b.shader->info.samplers_used,0);
+  return b.shader;
+}
+void *AgxWin32AsahiMinmaxResolveShader(struct pipe_context *pctx,enum pipe_format format,unsigned samples,int array,int max) {
+  if(!pctx || samples<2) return NULL;
+  struct pipe_shader_state state={0};
+  state.type=PIPE_SHADER_IR_NIR;
+  state.ir.nir=minmax_resolve_shader(format,samples,array,max);
+  void *shader=pctx->create_fs_state(pctx,&state);
+  if(!shader) ralloc_free(state.ir.nir);
+  return shader;
+}
+int AgxWin32AsahiBlitWithShader(struct pipe_context *pctx,const struct pipe_blit_info *info,void *shader) {
+  if(!pctx || !info || !shader) return 0;
+  struct agx_context *ctx=agx_context(pctx);
+  if(!ctx->blitter || !util_blitter_is_blit_supported(ctx->blitter,info)) return 0;
+  /* as agx_blit: the blitter must not be entered twice, and a resolve inside
+   * one resource reads what was drawn before */
+  agx_legalize_compression(ctx,agx_resource(info->dst.resource),info->dst.format);
+  agx_legalize_compression(ctx,agx_resource(info->src.resource),info->src.format);
+  if(ctx->any_faults) return 0;
+  agx_flush_writer(ctx,agx_resource(info->dst.resource),"Blit");
+  /* no ASAHI_DISABLE_RENDER_COND: the blitter turns off only a saved condition */
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_BLIT);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
+  util_blitter_blit(ctx->blitter,info,shader);
+  swap_ps_invocations(ctx,counter);
+  return 1;
+}
 int AgxWin32AsahiResourceBusy(struct pipe_context *ctx,struct pipe_resource *resource) {
   if(!ctx || !resource || resource->screen!=ctx->screen) return 1;
   struct agx_context *native=agx_context(ctx);
@@ -442,14 +597,21 @@ int AgxWin32AsahiResourceBusy(struct pipe_context *ctx,struct pipe_resource *res
  * texture descriptor (AGX_TEXTURE_LENGTH bytes, agx_win32_pack_sampler_view
  * in the native state) and the resource's layout key, which changes when
  * Asahi replaces the BO or changes its tiling/compression (a heap
- * descriptor is re-packed then). */
+ * descriptor is re-packed then). The stencil plane of a combined
+ * depth/stencil texture counts too: a descriptor may name that plane. */
 void agx_win32_pack_sampler_view(void *out, struct pipe_sampler_view *view);
-APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *resource) {
-  if(!resource) return 0u;
-  struct agx_resource *rsrc=agx_resource(resource);
+static APPLE_AGX_U64 layout_key(const struct agx_resource *rsrc) {
   if(!rsrc->bo || !rsrc->bo->va) return 0u;
   return rsrc->bo->va->addr ^ ((APPLE_AGX_U64)rsrc->layout.tiling<<56) ^
          ((APPLE_AGX_U64)rsrc->layout.compressed<<62);
+}
+APPLE_AGX_U64 AgxWin32AsahiResourceLayoutKey(struct pipe_resource *resource) {
+  if(!resource) return 0u;
+  const struct agx_resource *rsrc=agx_resource(resource);
+  const APPLE_AGX_U64 key=layout_key(rsrc);
+  if(!key || !rsrc->separate_stencil) return key;
+  const APPLE_AGX_U64 stencil=layout_key(rsrc->separate_stencil);
+  return key ^ (stencil<<1 | stencil>>63);
 }
 int AgxWin32AsahiTextureDescriptor(struct pipe_context *ctx, struct pipe_resource *resource,
     const struct pipe_sampler_view *templ, void *out, APPLE_AGX_U64 *key) {
@@ -686,7 +848,13 @@ void AgxWin32AsahiBatchReadResources(struct pipe_context *pctx, struct pipe_reso
    * draw/launch paths call agx_batch_init_state first). It is idempotent. */
   agx_batch_init_state(batch);
   for(unsigned i=0;i<count && !ctx->any_faults;++i)
-    if(resources[i] && resources[i]->screen==pctx->screen) agx_batch_reads(batch,agx_resource(resources[i]));
+    if(resources[i] && resources[i]->screen==pctx->screen) {
+      struct agx_resource *rsrc=agx_resource(resources[i]);
+      agx_batch_reads(batch,rsrc);
+      /* agx_batch_reads flushes the writer of the depth part only; a copy
+       * into the stencil plane is a writer of its own */
+      if(rsrc->separate_stencil && !ctx->any_faults) agx_batch_reads(batch,rsrc->separate_stencil);
+    }
 }
 /* D3D12 C47: resources a descriptor heap lets the draw (dispatch) write --
  * invisible to Asahi's binding-based writer tracking -- are written by its

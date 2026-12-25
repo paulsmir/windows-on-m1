@@ -2,6 +2,7 @@
 #include <assert.h>
 #include "render_memory.h"
 #include "apple_agx_fixed_panel.h"
+#include "apple_agx_fixed_panel_modes.h"
 #include "hv_agx_scanout_broker.h"
 #include "mpo_contract.h"
 #include "mpo_layers.h"
@@ -99,6 +100,10 @@ typedef struct { CM_PARTIAL_RESOURCE_LIST PartialResourceList; }
     CM_FULL_RESOURCE_DESCRIPTOR, *PCM_FULL_RESOURCE_DESCRIPTOR;
 typedef struct { ULONG Count; CM_FULL_RESOURCE_DESCRIPTOR List[1]; }
     CM_RESOURCE_LIST, *PCM_RESOURCE_LIST;
+/* Host stand-ins for what the display part of render_admission.h names. */
+#include "apple_agx_brightness.h"
+typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } GUID;
+typedef int KSPIN_LOCK, EX_RUNDOWN_REF;
 /* PRODUCTION_MPO_TYPES */
 typedef struct { PCM_RESOURCE_LIST TranslatedResourceList; } DXGK_DEVICE_INFO;
 typedef struct {
@@ -152,6 +157,7 @@ typedef struct {
   volatile LONG MpoHoldLock; ULONG MpoLeadUs;
   ADMISSION_MPO_SCRATCH_STATE MpoScratch;
   ULONGLONG MpoScratchPoolOffset; PUCHAR MpoScratchCpu;
+  ADMISSION_HIDDEN_SOURCE_RECEIPT HiddenSource;
 } ADMISSION_CONTEXT;
 /* The two-plane switch is off here: the scan-out start this test checks is the
  * one every access keeps "as before S2" (scanout_windows.c). */
@@ -449,7 +455,7 @@ static int expect(ADMISSION_CONTEXT *context, NTSTATUS expected,
 typedef int32_t LONG;
 typedef int64_t LONG64;
 typedef unsigned KIRQL;
-typedef int KTIMER, KDPC, KSPIN_LOCK;
+typedef int KTIMER, KDPC;
 #define KeInitializeSpinLock(p) (*(p)=0)
 #define KeInitializeTimer(p) (*(p)=0)
 #define KeInitializeDpc(p,f,c) ((void)(p),(void)(f),(void)(c))
@@ -517,6 +523,23 @@ static APPLE_AGX_SCANOUT_BOOL AdmissionScanoutWrite32(
   return hv_agx_scanout_broker_mmio(&scanout_broker,
       offset - APPLE_AGX_SCANOUT_MMIO_OFFSET, &wire, true, 2);
 }
+/* Brightness, the color test and the bugcheck picture have their own tests;
+ * here only that they live exactly as long as the scan-out. */
+static int scanout_extras;
+#define AdmissionScanoutBrightnessRestore(c, r) ((void)(c), (void)(r))
+#define AdmissionScanoutColorTestStart(c, r) ((void)(c), (void)(r), ++scanout_extras)
+#define AdmissionScanoutColorTestRecord(c, r) \
+  (assert((c)->ScanoutRuntime == (r)), --scanout_extras)
+#define AdmissionBugcheckDisplayMap(c) \
+  (assert((c)->ScanoutRuntime != NULL), ++scanout_extras)
+#define AdmissionBugcheckDisplayUnmap(c) \
+  (assert((c)->ScanoutRuntime != NULL), --scanout_extras)
+#define AdmissionBrightnessStop(c) ((void)(c))
+#define AdmissionScanoutTime100ns() 0ull
+typedef union { int64_t QuadPart; } LARGE_INTEGER;
+#define KernelMode 0
+#define KeDelayExecutionThread(mode, alertable, interval) \
+  (assert(!"no brightness swap is pending here"), (void)(interval), 0)
 /* PRODUCTION_SCANOUT_START */
 /* PRODUCTION_SCANOUT_STOP */
 
@@ -525,11 +548,14 @@ static APPLE_AGX_SCANOUT_BOOL AdmissionScanoutWrite32(
 #define D3DDDIFMT_A8R8G8B8 21
 #define D3DDDIFMT_A8B8G8R8 32
 #define ADMISSION_DISPLAY_SCALED_MODES 1
-#define AdmissionScanoutTime100ns() 0ull
 #define InterlockedExchange64(p,v) (*(p)=(v))
 typedef int64_t LONG64;
 typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG ScanoutCapable; } ADMISSION_ALLOCATION_HANDLE;
-typedef struct { unsigned VidPnSourceId; void *hAllocation; unsigned PrimarySegment; PHYSICAL_ADDRESS PrimaryAddress; } DXGKARG_SETVIDPNSOURCEADDRESS;
+typedef struct { unsigned VidPnSourceId; void *hAllocation; unsigned PrimarySegment; PHYSICAL_ADDRESS PrimaryAddress; struct { unsigned FlipImmediate:1, FlipOnNextVSync:1; } Flags; } DXGKARG_SETVIDPNSOURCEADDRESS;
+/* The source is visible in every present here; a hidden one has its own tests. */
+static NTSTATUS replay_no_defer(void) { assert(!"the source is visible"); return STATUS_NOT_SUPPORTED; }
+#define AdmissionScanoutDeferPresent(c, r, a, o, f) \
+  ((void)(c), (void)(r), (void)(a), (void)(o), (void)(f), replay_no_defer())
 /* PRODUCTION_QUEUE_PRESENT */
 /* SEGMENT_QUERY_REPLAY */
 
@@ -562,7 +588,7 @@ static int replay_scanout_start(ADMISSION_CONTEXT *context) {
   context->CommittedWidth=2560; context->CommittedHeight=1600;
   context->CommittedStride=10240;
   /* A primary at the pool end lies outside the registered pool. */
-  DXGKARG_SETVIDPNSOURCEADDRESS args={0,&primary,2,{context->Memory.Topology.Local.Base+0x3b800000}};
+  DXGKARG_SETVIDPNSOURCEADDRESS args={0,&primary,2,{context->Memory.Topology.Local.Base+0x3b800000},{0}};
   context->DisplayActive=context->SourceVisible=TRUE;
   unsigned before_present=broker_accesses;
   assert(AdmissionScanoutQueuePresent(context,&args)==STATUS_INVALID_ADDRESS);
@@ -584,8 +610,9 @@ static int replay_scanout_start(ADMISSION_CONTEXT *context) {
   assert(backend.CpuAddress == (PUCHAR)view.CpuAddress + 0x3f800000ULL);
   assert(backend.Bytes == 0x800000ULL);
   assert(AppleAgxLocalReserveBackendOffset(APPLE_AGX_LOCAL_RESERVE_MAX_BYTES) == context->Memory.BackendOffset);
+  assert(scanout_extras == 2);
   assert(AdmissionScanoutStop(context) == STATUS_SUCCESS);
-  assert(context->ScanoutRuntime == NULL);
+  assert(context->ScanoutRuntime == NULL && scanout_extras == 0);
   assert(scanout_broker.registered_pool_size == 0);
   /* Same real bounds used by QueuePresent and local CPU/paging consumers:
    * exact end succeeds; crossing into private/backend storage fails. */

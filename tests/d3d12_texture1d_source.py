@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 from test_dxbc_to_nir import ROOT
-from test_d3d12_view_mapping import block
+from test_d3d12_view_mapping import block, plane_formats, plane_views
 from test_d3d12_volume_native_owner import actual_native_source
 
 def sources():
@@ -66,7 +66,7 @@ def copy_source():
     ddi,_,_=sources();s=(ROOT/'tests/d3d12_volume_record_fixture.cpp').read_text().split('int main()')[0]
     if 'D3D12DDI_RT_TEXTURE1D' not in s:s=s.replace('D3D12DDI_RT_BUFFER=1,','D3D12DDI_RT_TEXTURE1D=2,D3D12DDI_RT_BUFFER=1,')
     s=s.replace('/* ACTUAL_RECORD_TYPES */',block(ddi,'struct AgxD3d12TextureCopy {')+';\n'+block(ddi,'struct AgxD3d12TextureRegionCopy {')+';')
-    code=block(ddi,'struct AgxD3d12CopySide {')+';\n'+'\n'.join(block(ddi,m) for m in ['static bool CopySide(','static bool LineSubresource(','static void CopyLineTextureRegion(','static void CopyVolumeTextureRegion(','static VOID APIENTRY CopyTextureRegion('])
+    code=plane_formats(ddi)+block(ddi,'struct AgxD3d12CopySide {')+';\n'+'\n'.join(block(ddi,m) for m in ['static bool CopySide(','static bool LineSubresource(','static void CopyLineTextureRegion(','static void CopyVolumeTextureRegion(','static VOID APIENTRY CopyTextureRegion('])
     return s.replace('/* ACTUAL_RECORDING */',code)+(ROOT/'tests/d3d12_texture1d_copy_fixture.cpp').read_text()
 
 def view_source():
@@ -88,7 +88,7 @@ struct D3D12DDIARG_CREATE_UNORDERED_ACCESS_VIEW_0002{
 };
 #define D3D12DDI_BUFFER_UAV_FLAG_RAW 1
 '''
-    s+=block(ddi,'struct AgxD3d12Descriptor {')+';\n'+block(ddi,'static void SetUavCounter(')+'\n'+block(ddi,'static bool VolumeViewRange(')+'\n'
+    s+=plane_formats(ddi)+plane_views(owner)+block(ddi,'struct AgxD3d12Descriptor {')+';\n'+block(ddi,'static void SetUavCounter(')+'\n'+block(ddi,'static bool VolumeViewRange(')+'\n'
     for m in ['static VOID APIENTRY CreateShaderResourceView(','static VOID APIENTRY CreateUnorderedAccessView(']:s+=block(ddi,m)+'\n'
-    for m in ['static unsigned level_extent(unsigned extent, unsigned level) {','static unsigned texture_layer_extent(const struct pipe_resource *resource,unsigned level) {','static bool uav_dimension_matches(','static bool uav_image(','static bool srv_component_mapping(','static int srv_texture_template(','static HRESULT bind_stage(']:s+=block(owner,m)+'\n'
+    for m in ['static unsigned level_extent(unsigned extent, unsigned level) {','static unsigned texture_layer_extent(const struct pipe_resource *resource,unsigned level) {','static bool uav_dimension_matches(','static bool uav_image(','static bool srv_component_mapping(','static int srv_texture_template(','static void view_mismatch(','static HRESULT bind_stage(']:s+=block(owner,m)+'\n'
     return s+(ROOT/'tests/d3d12_texture1d_view_fixture.cpp').read_text()

@@ -147,6 +147,17 @@ int main(void) {
     assert(paging.ContextInfo.PatchLocationListSize==64u);
     assert(paging.ContextInfo.Caps.Value==0u);
     assert(paging.ContextInfo.PagingCompanionNodeId==0u);
+    {
+      /* Neither while the CPU draws a GDI job of the context, nor while one
+       * waits; the context of no job is not held. */
+      ADMISSION_CONTEXT *held=CONTAINING_RECORD(device.Object.Adapter,ADMISSION_CONTEXT,ObjectAdapter);
+      held->GdiCpuJob.ContextToken=(ULONG_PTR)gdi.hContext;held->GdiCpuBytes=1u;
+      assert(AdmissionDdiDestroyContext(gdi.hContext)==STATUS_DEVICE_BUSY);
+      held->GdiCpuBytes=0u;held->CpuQueueHead=63u;held->CpuQueueCount=2u;
+      held->CpuQueue[0]=(ADMISSION_CPU_PACKET){ADMISSION_CPU_PACKET_GDI,1u,{held->GdiCpuJob}};
+      assert(AdmissionDdiDestroyContext(gdi.hContext)==STATUS_DEVICE_BUSY);
+      held->CpuQueueHead=held->CpuQueueCount=0u;
+    }
     expect_ok("destroy GDI virtual context",AdmissionDdiDestroyContext(gdi.hContext));
     expect_ok("destroy G4 render context",AdmissionDdiDestroyContext(render.hContext));
     expect_ok("destroy nonvirtual paging context",AdmissionDdiDestroyContext(paging.hContext));

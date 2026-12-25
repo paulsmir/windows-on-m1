@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c'
 KMD = ROOT / 'drivers/apple-agx/render-admission/src/gpuva_g3_windows.c'
@@ -61,7 +63,8 @@ struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transitio
   UINT Flags; D3DKMT_HANDLE KernelAllocation; SYNC Sync; uint64_t CanonicalGpuVa;  unsigned char *PrivateStaging; D3DKMT_HANDLE StagingAllocation; const void *NativeBo; int (*NativeMapRelease)(const void*,const void*,int); BOOL UploadRingPending; };
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct CB { void *pfnLockCb, *pfnUnlockCb; };
-struct ADMISSION_UMD_DEVICE { ULONGLONG CopyBusySpent; BOOL CopyBusy; HRESULT GpuvaFailure; BOOL DrawTerminal; SLOT ScreenBuffers[16]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { ULONGLONG CopyBusySpent; BOOL CopyBusy; HRESULT GpuvaFailure; BOOL DrawTerminal; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
 static void AdmissionUmdGpuvaRetryUploads(ADMISSION_UMD_DEVICE *) {}
 struct APPLE_AGX_G3_COPY_REQUEST { D3DKMT_HANDLE Allocation; UINT Operation; ULONGLONG Offset; UINT TransferBytes; ULONGLONG ProcessGeneration, MappingGeneration; };
 static int touches, queries, query_ok_after, remaps;

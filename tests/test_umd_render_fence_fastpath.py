@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c'
@@ -66,6 +68,7 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
   BOOL CopyHeld, Direct, SystemDirect, GpuWritten, Mapped, Borrowed;
   UINT Flags;
 };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
   const KERNEL_CALLBACKS *KernelCallbacks;
   struct { uintptr_t handle; } RuntimeDevice;
@@ -74,7 +77,7 @@ struct ADMISSION_UMD_DEVICE {
   volatile UINT64 *PagingFenceAddress;
   BOOL PagingWaitCompleted;
   int ScreenBufferLock;
-  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[2];
+  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,2> ScreenBuffers;
   UINT ScreenBufferHighWater;
   UINT64 NextRenderFence, PendingRenderFence;
   UINT PendingRenderSequence;

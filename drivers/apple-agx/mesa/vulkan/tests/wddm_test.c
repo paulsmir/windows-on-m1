@@ -117,6 +117,7 @@ static struct {
    uint8_t units[448];     /* of 64 KiB in the private window, below the heap */
    uint64_t manager, next_scene;
    unsigned acquired, refused_scenes;
+   unsigned clusters; /* 0: not read yet, larger scenes */
    bool busy;              /* some requests meet a running job */
    unsigned render_refusals; /* that the layer should have made itself */
    struct { uint64_t token, va, size; unsigned alloc; bool write; } proofs[512];
@@ -658,7 +659,7 @@ private_scene(APPLE_AGX_G3_PRIVATE_REQUEST *q, unsigned size)
          .WidthPx = q->Width, .HeightPx = q->Height, .Layers = 1, .Samples = 1,
          .UtileWidthPx = q->UtileWidth, .UtileHeightPx = q->UtileHeight};
       unsigned required[9], units = 0, used = 66;
-      if (!AppleAgxG4ProcessRequiredBytes(&render, required))
+      if (!AppleAgxG4SceneRequiredBytes(&render, model.clusters, required))
          return REFUSED;
       if (model.busy && model.job_count && model.next_token % 3 == 0) {
          ++model.refused_scenes;
@@ -746,7 +747,8 @@ render_check(const void *data, unsigned bytes, uint64_t va, unsigned command_byt
    memcpy(&render, view->Render, sizeof(render));
    if (render.WidthPx != scene->width || render.HeightPx != scene->height ||
        render.UtileWidthPx != scene->utile_width || render.UtileHeightPx != scene->utile_height ||
-       render.Layers != 1 || memcmp(view->Process, scene->ranges, sizeof(scene->ranges)) ||
+       render.Layers != 1 || !AppleAgxG4SceneHoldsRender(&render, model.clusters, scene->ranges) ||
+       memcmp(view->Process, scene->ranges, sizeof(scene->ranges)) ||
        !view->AttachmentCount || view->AttachmentCount > APPLE_AGX_G4_MAX_ATTACHMENTS)
       return NULL;
    memcpy(&output, view->Attachments, sizeof(output)); /* AdmissionG4ResolveOutput */
@@ -1044,6 +1046,7 @@ begin(unsigned new_seed, unsigned new_fail_at, NTSTATUS status)
    memset(want, 0, sizeof(want));
    memset(&model, 0, sizeof(model));
    model.state = D3DKMT_DEVICEEXECUTION_ACTIVE;
+   model.clusters = seed & 1;
    model.info = (AGX_WIN32_DEVICE_INFO){
       .Magic = AGX_WIN32_DEVICE_INFO_MAGIC, .Version = AGX_WIN32_DEVICE_INFO_VERSION,
       .Bytes = sizeof(model.info), .BootGeneration = 1, .GpuGeneration = 13,
@@ -2032,13 +2035,22 @@ render_refusals(void)
    CHECK(!send_render(fd, &r, NULL, 0, 0) && model.renders == 2);
    check_render(&r, APPLE_AGX_G4_COLOR_NONE, 0);
 
+   /* Small utiles: the scene has the size for the clusters of the GPU. */
+   r = make_render(&a, &b, 128, 128, 4);
+   r.list[0].size *= 4;
+   r.render.samples = 4;
+   r.render.utile_width_px = r.render.utile_height_px = 16;
+   CHECK(!send_render(fd, &r, NULL, 0, 0) && model.renders == 3);
+   check_render(&r, APPLE_AGX_G4_COLOR_BGRA8, 0);
+   CHECK(model.last_render.header.V2.Process[3].Bytes == 0x10000 && model.clusters == 1);
+
    /* More renders than the kernel driver has scenes for, none finished before
     * somebody waits for it. */
    for (unsigned i = 0; i < 100; ++i) {
       r = make_render(&a, &b, 64, (uint16_t)(64 + 32 * (i % 3)), 4);
       CHECK(!send_render(fd, &r, NULL, 0, 0) && model.job_count <= AGX_WIN32_SLOTS);
    }
-   CHECK(model.renders == 102 && model.refused_scenes);
+   CHECK(model.renders == 103 && model.refused_scenes);
    /* Finished jobs give their scenes back with the next job of any kind. */
    model_reach(model.signalled);
    const struct command compute = make_command(&a);

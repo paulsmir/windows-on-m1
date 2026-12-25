@@ -46,7 +46,6 @@ struct drm_asahi_cmd_compute {
   struct { uint32_t binary,cfg; uint64_t data; } helper;
   struct { struct { uint32_t handle,offset; } start,end; } ts;
 };
-#define AGX_G4_WRITTEN_LIMIT 16u
 struct agx_va { uint64_t addr; };
 struct agx_bo {
   struct agx_va *va;

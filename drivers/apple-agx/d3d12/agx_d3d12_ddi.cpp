@@ -23,6 +23,7 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "agx_d3d12_view_mapping.h"
 #include "agx_d3d12_shared_open.h"
 #include "agx_d3d12_queue_sync.h"
+#include "agx_d3d12_ingress_gate.h"
 #include "agx_d3d12_r1_blend_projection.h"
 #include "agx_d3d12_r1_shader_span.h"
 #include "agx_d3d12_zero_cache_library.h"
@@ -51,6 +52,7 @@ static_assert(AGX_D3D12_HEAP_FLAG_TEXTURES == (static_cast<unsigned>(D3D12DDI_HE
 static_assert(AGX_D3D12_CPU_PAGE_NOT_AVAILABLE == static_cast<unsigned>(D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE),
               "rc87 page property");
 #include "../mesa/dxbc/dxbc_minmax_bits.h"
+#include "../mesa/dxbc/dxbc_to_nir.h" /* the shader-buffer slots */
 #include "agx_d3d12_volume_registry.h"
 #endif
 /* agx_win32_screen.c (compiled into this UMD) */
@@ -176,10 +178,12 @@ static BOOL RovEnabled() {
 /* The vertex and domain shaders may select the render target slice and the
  * viewport: AGX vertex outputs carry both (Asahi vs_layer_viewport,
  * tes_layer_viewport), so no geometry shader is needed.
- * APPLE_AGX_D3D12_VPRT=0 answers "not supported" for one process. */
+ * Off by default: the kernel driver accepts scenes of one layer only
+ * (gpuva_g3_windows.c, Layers != 1), so a draw into several slices removes the
+ * device (EXP3297). APPLE_AGX_D3D12_VPRT=1 offers it for one process. */
 static BOOL LayerViewportFromAnyShader() {
     char value[2] = {};
-    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '0');
+    return GetEnvironmentVariableA("APPLE_AGX_D3D12_VPRT", value, sizeof(value)) == 1 && value[0] == '1';
 }
 
 /* SV_StencilRef: the pixel shader's stencil value takes the place of the
@@ -747,6 +751,7 @@ struct AgxD3d12Device {
      * destroyed so far (heap_lock) */
     AGX_D3D12_LIVE_HEAPS live;
     volatile LONG live_epoch;
+    volatile LONG worker_error; /* C84: SetDeviceError on a queue's worker */
     /* EXP1868: the kernel callbacks the owner uses, with the allocation
      * entries an R2+ runtime leaves empty bridged to its core-layer
      * pfnAllocateCb/pfnDeallocateCb (KernelAllocationBridge) */
@@ -894,13 +899,24 @@ extern "C" const void *AgxD3d12ZeroCacheResolveDevice(D3D12DDI_HDEVICE handle) {
     ReleaseSRWLockShared(&identity_registry_lock);
     return result;
 }
+/* C84: a queue's worker never enters the runtime's error callback. The runtime may hold a lock the callback wants
+ * while it destroys the queue and with that waits for the worker. The first error waits in the device for the
+ * application's next Execute, Present, tile mapping or queue destruction (IngressReportError). */
+static thread_local bool t_ingress_worker;
+static void SetDeviceError(AgxD3d12Device *device, HRESULT error) {
+    if (!device) return;
+    if (t_ingress_worker) {
+        (void)InterlockedCompareExchange(&device->worker_error, error, S_OK);
+        return;
+    }
+    if (device->callbacks && device->callbacks->pfnSetErrorCb) device->callbacks->pfnSetErrorCb(device->runtime, error);
+}
 static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error) {
     auto *device = static_cast<AgxD3d12Device *>(handle.pDrvPrivate);
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (device) AgxD3d12OwnerRecordError(static_cast<AGX_D3D12_OWNER *>(device->owner), error);
 #endif
-    if (device && device->callbacks && device->callbacks->pfnSetErrorCb)
-        device->callbacks->pfnSetErrorCb(device->runtime, error);
+    SetDeviceError(device, error);
 }
 static SIZE_T APIENTRY CalcPrivateDeviceSize(D3D12DDI_HADAPTER,
                                              const D3D12DDIARG_CALCPRIVATEDEVICESIZE *arg) {
@@ -2032,6 +2048,20 @@ struct AgxD3d12Resource {
      * placed resource without one */
     AgxD3d12Heap own_heap;
 };
+/* Combined depth/stencil textures are planar in D3D12: subresource =
+ * mip + slice * mips + plane * mips * slices, plane 0 depth, 1 stencil. */
+static UINT TexturePlanes(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R24G8_TYPELESS || format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+           format == DXGI_FORMAT_R32G8X24_TYPELESS || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? 2u : 1u;
+}
+static bool TextureSubresource(const AgxD3d12Resource *resource, UINT64 index, UINT *level, UINT *layer, UINT *plane) {
+    const UINT64 slices = static_cast<UINT64>(resource->levels) * resource->layers;
+    if (index >= slices * TexturePlanes(resource->format)) return false;
+    *level = static_cast<UINT>(index % resource->levels);
+    *layer = static_cast<UINT>(index % slices) / resource->levels;
+    *plane = static_cast<UINT>(index / slices);
+    return true;
+}
 #ifndef APPLE_AGX_D3D12_NATIVE_OWNER
 static UINT AgxD3d12FormatBlockBytes(DXGI_FORMAT) { return 0; } /* textures need the native owner */
 static UINT AgxD3d12FormatBlock(DXGI_FORMAT, unsigned *, unsigned *) { return 0; }
@@ -2252,8 +2282,7 @@ static void OwnerError(void *context, HRESULT error) {
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (device) AgxD3d12OwnerRecordError(static_cast<AGX_D3D12_OWNER *>(device->owner), error);
 #endif
-    if (device && device->callbacks && device->callbacks->pfnSetErrorCb)
-        device->callbacks->pfnSetErrorCb(device->runtime, error);
+    SetDeviceError(device, error);
 }
 static AGX_D3D12_OWNER *EnsureOwner(AgxD3d12Device *device) {
     auto *cached = static_cast<AGX_D3D12_OWNER *>(
@@ -2916,14 +2945,19 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
          * C32A: never the single-sampled allocation itself). */
         const bool presentable = !placed && (bind & AGX_D3D12_BIND_RENDER_TARGET) && runtime_resource.handle &&
                                  resource_arg->MipLevels == 1 && resource_arg->DepthOrArraySize == 1 &&
+                                 /* a larger target is an ordinary texture: the presentation contract ends here */
+                                 resource_arg->Width <= AGX_D3D12_PRESENTATION_MAX_EXTENT &&
+                                 resource_arg->Height <= AGX_D3D12_PRESENTATION_MAX_EXTENT &&
                                  (resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                                   /* C66b: D3D9On12's X8R8G8B8 back buffers, converted at present */
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
                                   resource_arg->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
                                   resource_arg->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-                                  /* EXP3292: D3D9On12's R5G6B5 back buffers, the same */
+                                  /* EXP3292: D3D9On12's 16-bit back buffers, the same: R5G6B5,
+                                   * and X1R5G5B5 or A1R5G5B5 */
                                   resource_arg->Format == DXGI_FORMAT_B5G6R5_UNORM ||
+                                  resource_arg->Format == DXGI_FORMAT_B5G5R5A1_UNORM ||
                                   /* C40: an RGBA8 presentation allocation converted at present */
                                   resource_arg->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
                                   /* the same for half-float, only for a swapchain's buffer (BP-1):
@@ -3018,6 +3052,8 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
 }
 /* C76: runtime-opened handles and the existing D3D11 linear wire format. */
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* C84: textures of another device or process this process has opened */
+static volatile LONG g_foreign_textures;
 static bool DecodeOpenedTexture(const D3D12DDIARG_OPENHEAP_0003 *arg, AgxD3d12SharedDescription *description) {
     return arg && arg->NumAllocations == 1 && arg->pOpenAllocationInfo && arg->hKMResource.handle &&
            arg->pOpenAllocationInfo[0].hAllocation &&
@@ -3068,6 +3104,9 @@ static HRESULT APIENTRY OpenHeapAndResource(D3D12DDI_HDEVICE handle, const D3D12
                                 description.Pitch};
         AdmissionUmdDiagnostic("d3d12-open-heap-resource", hr, receipt, 5);
         if (FAILED(hr)) return hr;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+        InterlockedIncrement(&g_foreign_textures); /* C84: from now on this process honours its queues' waits */
+#endif
         heap->native = texture.Resource;
         heap->gpuva = texture.GpuVa;
         heap->bytes = bytes;
@@ -3285,7 +3324,11 @@ struct AgxD3d12HeapForm {
     BYTE counter[24]; /* a structured UAV counter's PBE */
     UINT64 key;
     UINT dimension;
-    UINT reserved[3];
+    UINT reserved[2]; /* [0]: DirectHeaps, the counter's serial */
+    /* C84: written and not walked since. D3D12 lets an application write a slot only while no executed work can read
+     * it, and every draw walks the slots it may read before it is recorded: a fresh slot has no reader. Set when the
+     * view is created; a copy brings it along, its source being a heap no draw walks. */
+    UINT fresh;
 };
 static_assert(kHeapFormOffset + sizeof(AgxD3d12HeapForm) == kCbvSrvUavDescriptorBytes, "the heap form ends the descriptor");
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
@@ -3562,7 +3605,11 @@ static VOID APIENTRY CreateShaderResourceView(D3D12DDI_HDEVICE, const D3D12DDIAR
     /* C6e: 2D (array) texture SRVs of committed textures */
     if (arg && resource && resource->heap && resource->type == D3D12DDI_RT_TEXTURE2D) {
         const D3D12DDIARG_TEX2D_SHADER_RESOURCE_VIEW_0002 &v = arg->Tex2D;
-        UINT reason = arg->ResourceDimension != D3D12DDI_RD_TEXTURE2D || v.PlaneSlice ? 4u
+        /* the view format names the plane (X24_TYPELESS_G8, X32_TYPELESS_G8X24:
+         * stencil), PlaneSlice repeats it */
+        UINT reason = arg->ResourceDimension != D3D12DDI_RD_TEXTURE2D || v.PlaneSlice >= TexturePlanes(resource->format) ||
+                              (v.PlaneSlice && arg->Format != DXGI_FORMAT_X24_TYPELESS_G8_UINT &&
+                               arg->Format != DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) ? 4u
                     : v.MostDetailedMip >= resource->levels || v.FirstArraySlice >= resource->layers ? 6u : 0u;
         if (!reason) {
             out->kind = kDescriptorSrvTexture;
@@ -3703,6 +3750,7 @@ static void PackViewHeapForm(D3D12DDI_HDEVICE handle, D3D12DDI_CPU_DESCRIPTOR_HA
     if (!view) return;
     AgxD3d12HeapForm *form = HeapFormOf(view);
     memset(form, 0, sizeof(*form));
+    form->fresh = 1u;
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     AgxD3d12NullTextureDescriptor(form->texture);
     if (UavDescriptorKind(view->kind) && view->heap) {
@@ -4052,7 +4100,18 @@ struct AgxD3d12CommandQueue {
     UINT flags;
     HANDLE context;
     AgxD3d12Device *device;
+    /* C84: null until the bridge is needed (IngressGate) */
+    struct AgxD3d12Ingress *ingress;
+    SRWLOCK ingress_admission; /* zeroed = initialised */
+    bool ingress_tried;
 };
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+static bool IngressWanted(const AgxD3d12CommandQueue *queue);
+static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
+                           void *payload);
+static void IngressStop(AgxD3d12CommandQueue *queue);
+static void IngressFree(AgxD3d12Device *device, struct AgxD3d12Ingress *in);
+#endif
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error) {
     auto *queue = static_cast<AgxD3d12CommandQueue *>(handle.pDrvPrivate);
     if (!queue) return;
@@ -4106,6 +4165,113 @@ static int EmitTileRun(void *context, const AGX_TILE_RUN *run) {
     }
     return 1;
 }
+/* One UpdateTileMappings or CopyTileMappings call with its own copy of the arguments: behind deferred work of its queue
+ * (C84) it runs after the call returned. */
+struct AgxTileWork {
+    bool copy;
+    AgxD3d12Heap *reserved, *heap; /* copy: destination and source */
+    UINT regions, ranges;
+    AGX_TILE_COORD *coord;
+    AGX_TILE_REGION *size;
+    unsigned *kind, *heap_starts, *counts;
+    AGX_TILE_COORD dst_at, src_at;
+    AGX_TILE_REGION region;
+};
+static void FreeTileWork(AgxTileWork *work) {
+    if (!work) return;
+    free(work->coord);
+    free(work->size);
+    free(work->kind);
+    free(work->heap_starts);
+    free(work->counts);
+    free(work);
+}
+static bool CopyTileArray(unsigned **to, const UINT *from, UINT count) {
+    if (!from) return true;
+    *to = static_cast<unsigned *>(calloc(count, sizeof(unsigned)));
+    if (!*to) return false;
+    for (UINT i = 0; i < count; ++i) (*to)[i] = from[i];
+    return true;
+}
+/* The tiling of a reserved resource: its texture geometry, or one row of
+ * 64 KiB tiles for a buffer. */
+static AGX_TILE_GEOMETRY ReservedGeometry(const AgxD3d12Heap *heap) {
+    if (heap->geometry) return *heap->geometry;
+    AGX_TILE_GEOMETRY buffer = {1u, 1u, 1u, 0u, {heap->tile_count}, {1u}};
+    return buffer;
+}
+static HRESULT RunTileUpdate(AGX_D3D12_OWNER *owner, const AgxTileWork &w) {
+    AgxTileEmit emit = {owner, w.reserved, w.heap, S_OK};
+    AgxD3d12OwnerLock(owner);
+    const unsigned heap_tiles = w.heap ? static_cast<unsigned>(w.heap->bytes / 0x10000ull) : 0u;
+    const int walked = w.reserved->geometry
+        ? AgxTileMappingWalkGeometry(w.reserved->geometry, w.regions, w.coord, w.size, w.ranges, w.kind, w.heap_starts,
+                                     w.counts, heap_tiles, EmitTileRun, &emit)
+        : AgxTileMappingWalk(w.reserved->tile_count, w.regions, w.coord, w.size, w.ranges, w.kind, w.heap_starts, w.counts,
+                             heap_tiles, EmitTileRun, &emit);
+    AgxD3d12OwnerUnlock(owner);
+    return walked ? S_OK : FAILED(emit.hr) ? emit.hr : E_INVALIDARG;
+}
+static HRESULT RunTileCopy(AGX_D3D12_OWNER *owner, const AgxTileWork &w) {
+    AgxD3d12Heap *dst = w.reserved, *src = w.heap;
+    const UINT tiles = w.region.NumTiles;
+    HRESULT hr = S_OK;
+    /* C53 T2D: both regions walk their own resource's tile order (a box is
+     * rows of its start's standard mip) */
+    const AGX_TILE_GEOMETRY dst_geometry = ReservedGeometry(dst), src_geometry = ReservedGeometry(src);
+    AgxD3d12OwnerLock(owner);
+    /* the source snapshot first, with the destination indices: the regions
+     * may overlap (one resource) */
+    auto *snapshot = static_cast<AgxD3d12Heap::AgxD3d12TileMapping *>(calloc(tiles, sizeof(AgxD3d12Heap::AgxD3d12TileMapping)));
+    UINT *targets = static_cast<UINT *>(calloc(tiles, sizeof(UINT)));
+    if (!snapshot || !targets) hr = E_OUTOFMEMORY;
+    for (UINT k = 0; SUCCEEDED(hr) && k < tiles; ++k) {
+        unsigned long long s = 0, d = 0;
+        if (!AgxTileRegionTile(&src_geometry, &w.src_at, &w.region, k, &s) ||
+            !AgxTileRegionTile(&dst_geometry, &w.dst_at, &w.region, k, &d) || s >= src->tile_count || d >= dst->tile_count) {
+            hr = E_INVALIDARG;
+            break;
+        }
+        snapshot[k] = src->tiles[s];
+        targets[k] = static_cast<UINT>(d);
+    }
+    for (UINT k = 0; SUCCEEDED(hr) && k < tiles;) {
+        /* runs of consecutive destination tiles onto consecutive heap tiles */
+        UINT n = 1;
+        while (k + n < tiles && targets[k + n] == targets[k] + n && snapshot[k + n].heap == snapshot[k].heap &&
+               (!snapshot[k].heap || snapshot[k + n].tile == snapshot[k].tile + n)) ++n;
+        AgxTileEmit emit = {owner, dst, snapshot[k].heap, S_OK};
+        const AGX_TILE_RUN run = {targets[k], n,
+                                  static_cast<unsigned>(snapshot[k].heap ? AGX_TILE_RANGE_HEAP : AGX_TILE_RANGE_NULL),
+                                  snapshot[k].tile};
+        hr = EmitTileRun(&emit, &run) ? S_OK : emit.hr;
+        k += n;
+    }
+    AgxD3d12OwnerUnlock(owner);
+    free(snapshot);
+    free(targets);
+    return hr;
+}
+static HRESULT RunTileWork(AGX_D3D12_OWNER *owner, const AgxTileWork &w) {
+    const HRESULT hr = w.copy ? RunTileCopy(owner, w) : RunTileUpdate(owner, w);
+    if (w.copy) {
+        const UINT receipt[] = {w.region.NumTiles, w.dst_at.X, w.src_at.X};
+        AdmissionUmdDiagnostic("measure-d3d12-copy-tile-mappings", hr, receipt, 3);
+    } else {
+        const UINT receipt[] = {w.regions, w.ranges, w.reserved->tile_count, w.heap ? 1u : 0u};
+        AdmissionUmdDiagnostic("measure-d3d12-update-tiles", hr, receipt, 4);
+    }
+    return hr;
+}
+/* Takes work. Now, or as an entry of the queue's deferred work (C84), whose failures the bridge reports. */
+static void QueueTileWork(AgxD3d12CommandQueue *queue, AGX_D3D12_OWNER *owner, AgxTileWork *work) {
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    if (IngressWanted(queue) && IngressGate(queue, AGX_C2_KIND_TILES, 0, nullptr, work) != S_FALSE) return;
+#endif
+    const HRESULT hr = RunTileWork(owner, *work);
+    FreeTileWork(work);
+    if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+}
 static VOID APIENTRY UpdateTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_HRESOURCE resource_handle, UINT regions,
                                         const D3D12DDI_TILED_RESOURCE_COORDINATE *starts,
                                         const D3D12DDI_TILE_REGION_SIZE *sizes, D3D12DDI_HHEAP heap_handle, UINT ranges,
@@ -4122,40 +4288,33 @@ static VOID APIENTRY UpdateTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_
     HRESULT hr = FAILED(backing) ? backing
                : owner && reserved && reserved->tiles && (!heap || heap->native) && regions && ranges &&
                  regions <= 0x10000u && ranges <= 0x10000u ? S_OK : E_INVALIDARG;
-    AGX_TILE_COORD *coord = SUCCEEDED(hr) && starts ? static_cast<AGX_TILE_COORD *>(calloc(regions, sizeof(*coord))) : nullptr;
-    AGX_TILE_REGION *size = SUCCEEDED(hr) && sizes ? static_cast<AGX_TILE_REGION *>(calloc(regions, sizeof(*size))) : nullptr;
-    unsigned *kind = SUCCEEDED(hr) && flags ? static_cast<unsigned *>(calloc(ranges, sizeof(*kind))) : nullptr;
-    if (SUCCEEDED(hr) && ((starts && !coord) || (sizes && !size) || (flags && !kind))) hr = E_OUTOFMEMORY;
-    for (UINT i = 0; SUCCEEDED(hr) && i < regions; ++i) {
-        if (coord) coord[i] = {starts[i].X, starts[i].Y, starts[i].Z, starts[i].Subresource};
-        if (size) size[i] = {sizes[i].NumTiles, sizes[i].UseBox ? 1u : 0u, sizes[i].Width, sizes[i].Height, sizes[i].Depth};
+    AgxTileWork *work = SUCCEEDED(hr) ? static_cast<AgxTileWork *>(calloc(1, sizeof(AgxTileWork))) : nullptr;
+    if (work) {
+        work->reserved = reserved;
+        work->heap = heap;
+        work->regions = regions;
+        work->ranges = ranges;
+        if (starts) work->coord = static_cast<AGX_TILE_COORD *>(calloc(regions, sizeof(*work->coord)));
+        if (sizes) work->size = static_cast<AGX_TILE_REGION *>(calloc(regions, sizeof(*work->size)));
+        if (flags) work->kind = static_cast<unsigned *>(calloc(ranges, sizeof(*work->kind)));
     }
-    for (UINT i = 0; SUCCEEDED(hr) && kind && i < ranges; ++i) kind[i] = static_cast<unsigned>(flags[i]);
-    if (SUCCEEDED(hr)) {
-        AgxTileEmit emit = {owner, reserved, heap, S_OK};
-        AgxD3d12OwnerLock(owner);
-        const unsigned heap_tiles = heap ? static_cast<unsigned>(heap->bytes / 0x10000ull) : 0u;
-        const int walked = reserved->geometry
-            ? AgxTileMappingWalkGeometry(reserved->geometry, regions, coord, size, ranges, kind, heap_starts, counts,
-                                         heap_tiles, EmitTileRun, &emit)
-            : AgxTileMappingWalk(reserved->tile_count, regions, coord, size, ranges, kind, heap_starts, counts, heap_tiles,
-                                 EmitTileRun, &emit);
-        AgxD3d12OwnerUnlock(owner);
-        hr = walked ? S_OK : FAILED(emit.hr) ? emit.hr : E_INVALIDARG;
+    if (SUCCEEDED(hr) && (!work || (starts && !work->coord) || (sizes && !work->size) || (flags && !work->kind) ||
+                          !CopyTileArray(&work->heap_starts, heap_starts, ranges) ||
+                          !CopyTileArray(&work->counts, counts, ranges)))
+        hr = E_OUTOFMEMORY;
+    if (FAILED(hr)) {
+        FreeTileWork(work);
+        const UINT receipt[] = {regions, ranges, reserved ? reserved->tile_count : 0u, heap ? 1u : 0u};
+        AdmissionUmdDiagnostic("measure-d3d12-update-tiles", hr, receipt, 4);
+        ReportRejectedQueueError(handle, hr);
+        return;
     }
-    free(coord);
-    free(size);
-    free(kind);
-    const UINT receipt[] = {regions, ranges, reserved ? reserved->tile_count : 0u, heap ? 1u : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-update-tiles", hr, receipt, 4);
-    if (FAILED(hr)) ReportRejectedQueueError(handle, hr);
-}
-/* The tiling of a reserved resource: its texture geometry, or one row of
- * 64 KiB tiles for a buffer. */
-static AGX_TILE_GEOMETRY ReservedGeometry(const AgxD3d12Heap *heap) {
-    if (heap->geometry) return *heap->geometry;
-    AGX_TILE_GEOMETRY buffer = {1u, 1u, 1u, 0u, {heap->tile_count}, {1u}};
-    return buffer;
+    for (UINT i = 0; i < regions; ++i) {
+        if (starts) work->coord[i] = {starts[i].X, starts[i].Y, starts[i].Z, starts[i].Subresource};
+        if (sizes) work->size[i] = {sizes[i].NumTiles, sizes[i].UseBox ? 1u : 0u, sizes[i].Width, sizes[i].Height, sizes[i].Depth};
+    }
+    for (UINT i = 0; flags && i < ranges; ++i) work->kind[i] = static_cast<unsigned>(flags[i]);
+    QueueTileWork(queue, owner, work);
 }
 static VOID APIENTRY CopyTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_HRESOURCE dst_handle,
                                       const D3D12DDI_TILED_RESOURCE_COORDINATE *dst_start, D3D12DDI_HRESOURCE src_handle,
@@ -4167,56 +4326,23 @@ static VOID APIENTRY CopyTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_HR
     AgxD3d12Device *device = queue ? queue->device : nullptr;
     AGX_D3D12_OWNER *owner = device ? static_cast<AGX_D3D12_OWNER *>(device->owner) : nullptr;
     AgxD3d12Heap *dst = dst_resource ? dst_resource->heap : nullptr, *src = src_resource ? src_resource->heap : nullptr;
-    const UINT tiles = size ? size->NumTiles : 0u;
-    HRESULT hr = owner && dst && src && dst->tiles && src->tiles && dst_start && src_start && tiles ? S_OK : E_INVALIDARG;
-    /* C53 T2D: both regions walk their own resource's tile order (a box is
-     * rows of its start's standard mip) */
-    const AGX_TILE_GEOMETRY dst_geometry = SUCCEEDED(hr) ? ReservedGeometry(dst) : AGX_TILE_GEOMETRY{};
-    const AGX_TILE_GEOMETRY src_geometry = SUCCEEDED(hr) ? ReservedGeometry(src) : AGX_TILE_GEOMETRY{};
-    const AGX_TILE_COORD dst_at = dst_start ? AGX_TILE_COORD{dst_start->X, dst_start->Y, dst_start->Z, dst_start->Subresource}
-                                            : AGX_TILE_COORD{};
-    const AGX_TILE_COORD src_at = src_start ? AGX_TILE_COORD{src_start->X, src_start->Y, src_start->Z, src_start->Subresource}
-                                            : AGX_TILE_COORD{};
-    const AGX_TILE_REGION region = size ? AGX_TILE_REGION{size->NumTiles, size->UseBox ? 1u : 0u, size->Width, size->Height,
-                                                          size->Depth}
-                                        : AGX_TILE_REGION{};
-    /* the source snapshot first, with the destination indices: the regions
-     * may overlap (one resource) */
-    AgxD3d12Heap::AgxD3d12TileMapping *snapshot = SUCCEEDED(hr) ? static_cast<AgxD3d12Heap::AgxD3d12TileMapping *>(
-        calloc(tiles, sizeof(AgxD3d12Heap::AgxD3d12TileMapping))) : nullptr;
-    UINT *targets = SUCCEEDED(hr) ? static_cast<UINT *>(calloc(tiles, sizeof(UINT))) : nullptr;
-    if (SUCCEEDED(hr) && (!snapshot || !targets)) hr = E_OUTOFMEMORY;
-    for (UINT k = 0; SUCCEEDED(hr) && k < tiles; ++k) {
-        unsigned long long s = 0, d = 0;
-        if (!AgxTileRegionTile(&src_geometry, &src_at, &region, k, &s) ||
-            !AgxTileRegionTile(&dst_geometry, &dst_at, &region, k, &d) || s >= src->tile_count || d >= dst->tile_count) {
-            hr = E_INVALIDARG;
-            break;
-        }
-        snapshot[k] = src->tiles[s];
-        targets[k] = static_cast<UINT>(d);
+    HRESULT hr = owner && dst && src && dst->tiles && src->tiles && dst_start && src_start && size && size->NumTiles
+                     ? S_OK : E_INVALIDARG;
+    AgxTileWork *work = SUCCEEDED(hr) ? static_cast<AgxTileWork *>(calloc(1, sizeof(AgxTileWork))) : nullptr;
+    if (SUCCEEDED(hr) && !work) hr = E_OUTOFMEMORY;
+    if (FAILED(hr)) {
+        const UINT receipt[] = {size ? size->NumTiles : 0u, dst_start ? dst_start->X : 0u, src_start ? src_start->X : 0u};
+        AdmissionUmdDiagnostic("measure-d3d12-copy-tile-mappings", hr, receipt, 3);
+        ReportRejectedQueueError(handle, hr);
+        return;
     }
-    if (SUCCEEDED(hr)) {
-        AgxD3d12OwnerLock(owner);
-        for (UINT k = 0; SUCCEEDED(hr) && k < tiles;) {
-            /* runs of consecutive destination tiles onto consecutive heap tiles */
-            UINT n = 1;
-            while (k + n < tiles && targets[k + n] == targets[k] + n && snapshot[k + n].heap == snapshot[k].heap &&
-                   (!snapshot[k].heap || snapshot[k + n].tile == snapshot[k].tile + n)) ++n;
-            AgxTileEmit emit = {owner, dst, snapshot[k].heap, S_OK};
-            const AGX_TILE_RUN run = {targets[k], n,
-                                      static_cast<unsigned>(snapshot[k].heap ? AGX_TILE_RANGE_HEAP : AGX_TILE_RANGE_NULL),
-                                      snapshot[k].tile};
-            hr = EmitTileRun(&emit, &run) ? S_OK : emit.hr;
-            k += n;
-        }
-        AgxD3d12OwnerUnlock(owner);
-    }
-    free(snapshot);
-    free(targets);
-    const UINT receipt[] = {tiles, dst_start ? dst_start->X : 0u, src_start ? src_start->X : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-copy-tile-mappings", hr, receipt, 3);
-    if (FAILED(hr)) ReportRejectedQueueError(handle, hr);
+    work->copy = true;
+    work->reserved = dst;
+    work->heap = src;
+    work->dst_at = {dst_start->X, dst_start->Y, dst_start->Z, dst_start->Subresource};
+    work->src_at = {src_start->X, src_start->Y, src_start->Z, src_start->Subresource};
+    work->region = {size->NumTiles, size->UseBox ? 1u : 0u, size->Width, size->Height, size->Depth};
+    QueueTileWork(queue, owner, work);
 }
 /* C53 T2D: D3D12_PACKED_MIP_INFO's NumPackedMips and NumTilesForPackedMips
  * (per array slice) of a reserved texture; 0 and 0 for anything else */
@@ -4273,10 +4399,18 @@ static VOID APIENTRY DestroyCommandQueue(D3D12DDI_HDEVICE handle, D3D12DDI_HCOMM
     AgxD3d12Device *device = DeviceOf(handle);
     auto *queue = static_cast<AgxD3d12CommandQueue *>(queue_handle.pDrvPrivate);
     if (!device || !queue || !queue->context || !device->callbacks || !device->callbacks->pfnDestroyContextCb) return;
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+    IngressStop(queue); /* C84 */
+#endif
     D3DDDICB_DESTROYCONTEXT destroy = {};
     destroy.hContext = queue->context;
     (void)device->callbacks->pfnDestroyContextCb(queue->runtime, &destroy);
     queue->context = nullptr;
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+    /* the bridge's fences last: the runtime's signals behind dropped work must not pass because a fence went */
+    IngressFree(device, queue->ingress);
+    queue->ingress = nullptr;
+#endif
 }
 struct AgxD3d12Fence {
     UINT count;
@@ -4361,6 +4495,7 @@ struct AgxD3d12Dispatch {
     AgxD3d12Heap *uav_heap[kUavSlots];
     UINT64 uav_offset[kUavSlots];
     UINT groups[3];
+    UINT checked; /* 1: runs the variant with bounds checks (UnboundRoot); a draw's is in vs_bind */
     AgxD3d12Heap *cb_heap[kCbSlots];
     UINT64 cb_offset[kCbSlots];
     UINT cb_constants[kCbSlots]; /* root constants: DWORD offset + 1 into root_dwords (0 = none) */
@@ -4404,6 +4539,7 @@ struct AgxD3d12TextureCopy {
     UINT64 offset;
     UINT pitch, slice_pitch;
     BOOL to_buffer;
+    UINT plane; /* 1: the stencil of a combined depth/stencil texture */
 };
 /* C6b: a recorded draw: the pipeline and a snapshot of the list's output
  * merger, rasterizer and input-assembler state */
@@ -4499,17 +4635,28 @@ struct AgxD3d12TextureRegionCopy {
     UINT width, height, layers;
     UINT whole_levels; /* > 0: ResourceCopy of this many levels */
     UINT volume; /* C21: minify depth per whole-resource mip */
+    BOOL planar; /* one plane of a combined depth/stencil texture on either side */
+    UINT dst_plane, src_plane;
 };
 enum : UINT { kCommandCopy = 1, kCommandDispatch = 2, kCommandClear = 3, kCommandTextureCopy = 4, kCommandDraw = 5,
               kCommandClearDepth = 6, kCommandTextureRegionCopy = 7, kCommandClearUav = 8,
               kCommandQuery = 9, kCommandGsBind = 10 /* C27: the GS bindings of the next draw */,
               kCommandIndirectExpand = 11 /* C31: ExecuteIndirect with root or IA arguments */,
               kCommandResolve = 12 /* C32: ResolveSubresource */,
-              kCommandHsBind = 13, kCommandDsBind = 14 /* C37: the HS and DS bindings of the next draw */ };
+              kCommandHsBind = 13, kCommandDsBind = 14 /* C37: the HS and DS bindings of the next draw */,
+              kCommandPredicate = 15 /* SetPredication */ };
+/* a recorded SetPredication: heap null ends predication */
+struct AgxD3d12Predicate {
+    AgxD3d12Heap *heap;
+    UINT64 offset;
+    UINT op; /* D3D12DDI_PREDICATION_OP */
+};
 /* C32: a recorded ResolveSubresource (subresources decoded at record time) */
 struct AgxD3d12Resolve {
     AgxD3d12Heap *dst, *src;
     UINT dst_level, dst_layer, src_layer;
+    UINT dst_plane, src_plane;
+    D3D12DDI_RESOLVE_MODE mode; /* AVERAGE, MIN or MAX */
     DXGI_FORMAT format;
     UINT dst_x, dst_y, src_x, src_y, width, height; /* width 0: the whole level */
 };
@@ -4521,6 +4668,7 @@ struct AgxD3d12IndirectExpand {
 };
 struct AgxD3d12Command {
     UINT kind;
+    UINT unpredicated; /* its call is not one that predication stops */
     union {
         AgxD3d12Copy copy;
         AgxD3d12Dispatch dispatch;
@@ -4533,6 +4681,7 @@ struct AgxD3d12Command {
         AgxD3d12QueryCommand query;
         AgxD3d12IndirectExpand indirect_expand;
         AgxD3d12Resolve resolve;
+        AgxD3d12Predicate predicate;
     };
 };
 /* C8a: commands live in a growing process-heap array owned by the list
@@ -4596,6 +4745,7 @@ struct AgxD3d12CommandList {
     /* OV2: a ResourceBarrier of this recording was not logged (logging off
      * when recorded, or the log could not grow): its executions never pair */
     UINT job_barriers_lost;
+    UINT predicated; /* the last SetPredication named a buffer */
     UINT immediates, immediates_out; /* receipt: WriteBufferImmediate values, MARKER_OUT ones */
     /* slots 16..31; the last member: CopyListState leaves it out while it is
      * not live, so lists that use 16 slots or fewer copy what they did */
@@ -4706,6 +4856,7 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     list->job_barrier_count = 0;
     list->job_barriers_lost = 0;
     list->immediates = list->immediates_out = 0;
+    list->predicated = 0;
     list->state = 0;
     list->pso = nullptr;
     list->compute_root = nullptr;
@@ -4810,9 +4961,9 @@ static VOID APIENTRY CopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     auto *d = static_cast<AgxD3d12Resource *>(dst.BaseAddress.UMD.hResource.pDrvPrivate);
     auto *r = static_cast<AgxD3d12Resource *>(src.BaseAddress.UMD.hResource.pDrvPrivate);
-    if (!list) return;
+    if (!list || !bytes) return; /* no bytes is no copy */
     const UINT64 dst_offset = dst.BaseAddress.UMD.Offset, src_offset = src.BaseAddress.UMD.Offset;
-    if (!d || !r || !d->heap || !r->heap || !d->heap->native || !r->heap->native || !bytes ||
+    if (!d || !r || !d->heap || !r->heap || !d->heap->native || !r->heap->native ||
         d->type != D3D12DDI_RT_BUFFER || r->type != D3D12DDI_RT_BUFFER || dst_offset > d->bytes || bytes > d->bytes - dst_offset || src_offset > r->bytes ||
         bytes > r->bytes - src_offset || list->commands >= kListCommands) {
         ListError(list, E_INVALIDARG);
@@ -4826,31 +4977,51 @@ static VOID APIENTRY CopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_
      * heap (EXP1371 C8C: copying from the heap start read the wrong bytes) */
     command.copy = {d->heap, d->gpuva - d->heap->gpuva + dst_offset, r->heap, r->gpuva - r->heap->gpuva + src_offset, bytes};
 }
+/* AtomicCopyBufferUINT(64): the device's queues share one native owner, so no
+ * other GPU work runs into the middle of the copy, and list order puts the
+ * dependent copies before it. A CPU that polls a mapped destination can see
+ * the bytes of the value arrive separately. Unlike CopyBufferRegion it is not
+ * among the operations that can be predicated. */
+static VOID APIENTRY AtomicCopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_BUFFER_PLACEMENT dst,
+                                            D3D12DDIARG_BUFFER_PLACEMENT src, UINT64 bytes) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    const UINT first = list ? list->commands : 0u;
+    CopyBufferRegion(handle, dst, src, bytes);
+    if (list && list->commands > first) list->command[first].unpredicated = 1;
+}
+/* A clear with more rectangles than a command holds is several clears of the
+ * same view and value; no rectangles is one, the whole view. */
+static UINT ClearPieces(UINT rects) {
+    return rects ? (rects - 1u) / kClearRects + 1u : 1u;
+}
 /* C6a (investigation/analysis/D3D12-C6-graphics.md) */
 static VOID APIENTRY ClearRenderTargetView(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_CPU_DESCRIPTOR_HANDLE view,
                                            const FLOAT color[4], UINT rects, const D3D12DDI_RECT *rect) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     const auto *rtv = reinterpret_cast<const AgxD3d12Descriptor *>(view.ptr);
-    if (!rtv || rtv->kind != kDescriptorRtv || !rtv->heap || !color || rects > kClearRects || (rects && !rect) ||
-        list->commands >= kListCommands) {
+    if (!rtv || rtv->kind != kDescriptorRtv || !rtv->heap || !color || (rects && !rect) ||
+        list->commands + ClearPieces(rects) > kListCommands) {
         const UINT receipt[] = {rtv ? rtv->kind : 0u, rects};
         AdmissionUmdDiagnostic("measure-d3d12-clear-refused", E_INVALIDARG, receipt, 2);
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    AgxD3d12Command &command = *slot;
-    command.kind = kCommandClear;
-    command.clear.rtv = *rtv;
-    memcpy(command.clear.color, color, sizeof(command.clear.color));
-    command.clear.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        command.clear.rect[i].left = rect[i].left;
-        command.clear.rect[i].top = rect[i].top;
-        command.clear.rect[i].right = rect[i].right;
-        command.clear.rect[i].bottom = rect[i].bottom;
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClear;
+        AgxD3d12Clear &clear = slot->clear;
+        clear.rtv = *rtv;
+        memcpy(clear.color, color, sizeof(clear.color));
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 /* C8b: CopyResource -- whole buffers (the smaller size) or whole 2D
@@ -4863,9 +5034,11 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     if (!list) return;
     auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
     auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+    UINT dst_level = 0, dst_layer = 0, dst_plane = 0, src_level = 0, src_layer = 0, src_plane = 0;
     const UINT refusal = !d || !s || !d->heap || !s->heap || !d->heap->native || !s->heap->native ? 1u
                        : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
-                       : dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers ? 5u
+                       : !TextureSubresource(d, dst_sub, &dst_level, &dst_layer, &dst_plane) ||
+                         !TextureSubresource(s, src_sub, &src_level, &src_layer, &src_plane) ? 5u
                        : list->commands >= kListCommands ? 3u : 0u;
     const UINT receipt[] = {refusal, dst_sub, src_sub, static_cast<UINT>(format)};
     AdmissionUmdDiagnostic("measure-d3d12-resolve-record", refusal ? E_INVALIDARG : S_OK, receipt, 4);
@@ -4879,15 +5052,20 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
     AgxD3d12Resolve &r = slot->resolve;
     r.dst = d->heap;
     r.src = s->heap;
-    r.dst_level = dst_sub % d->levels;
-    r.dst_layer = dst_sub / d->levels;
-    r.src_layer = src_sub / s->levels;
+    r.dst_level = dst_level;
+    r.dst_layer = dst_layer;
+    r.src_layer = src_layer;
+    r.dst_plane = dst_plane;
+    r.src_plane = src_plane;
+    r.mode = D3D12DDI_RESOLVE_MODE_AVERAGE;
     r.format = format;
 }
 /* ResolveSubresourceRegion. AVERAGE is ResolveSubresource of a rectangle.
  * DECOMPRESS is a copy between equal sample counts, and nothing in place: the
- * AGX's own compression is not visible to a D3D reader. MIN and MAX need a
- * shader over the samples that this driver does not have: refused, reason 6. */
+ * AGX's own compression is not visible to a D3D reader. MIN and MAX take any
+ * plane; a stencil has no average (reason 5). Sampler feedback: reason 6.
+ * Unlike ResolveSubresource it is not among the operations that can be
+ * predicated. */
 static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
                                               UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE src_handle, UINT src_sub,
                                               D3D12DDI_RECT *rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode) {
@@ -4895,14 +5073,17 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     if (!list) return;
     auto *d = static_cast<AgxD3d12Resource *>(dst_handle.pDrvPrivate);
     auto *s = static_cast<AgxD3d12Resource *>(src_handle.pDrvPrivate);
+    UINT dst_level = 0, dst_layer = 0, dst_plane = 0, src_level = 0, src_layer = 0, src_plane = 0;
     UINT refusal = !d || !s || !d->heap || !s->heap || !d->heap->native || !s->heap->native ? 1u
                  : d->type != D3D12DDI_RT_TEXTURE2D || s->type != D3D12DDI_RT_TEXTURE2D ? 4u
-                 : dst_sub >= d->levels * d->layers || src_sub >= s->levels * s->layers ? 5u
-                 : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS ? 6u
+                 : !TextureSubresource(d, dst_sub, &dst_level, &dst_layer, &dst_plane) ||
+                   !TextureSubresource(s, src_sub, &src_level, &src_layer, &src_plane) ||
+                   ((dst_plane || src_plane) && mode == D3D12DDI_RESOLVE_MODE_AVERAGE) ? 5u
+                 : mode != D3D12DDI_RESOLVE_MODE_AVERAGE && mode != D3D12DDI_RESOLVE_MODE_DECOMPRESS &&
+                   mode != D3D12DDI_RESOLVE_MODE_MIN && mode != D3D12DDI_RESOLVE_MODE_MAX ? 6u
                  : list->commands >= kListCommands ? 3u : 0u;
     UINT x = 0, y = 0, width = 0, height = 0;
     if (!refusal) {
-        const UINT src_level = src_sub % s->levels, dst_level = dst_sub % d->levels;
         const UINT sw = s->width >> src_level ? s->width >> src_level : 1u, sh = s->height >> src_level ? s->height >> src_level : 1u;
         const UINT dw = d->width >> dst_level ? d->width >> dst_level : 1u, dh = d->height >> dst_level ? d->height >> dst_level : 1u;
         width = sw;
@@ -4931,15 +5112,19 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     if (mode == D3D12DDI_RESOLVE_MODE_DECOMPRESS && d == s && dst_sub == src_sub && dst_x == x && dst_y == y) return;
     AgxD3d12Command *slot = AppendCommand(list);
     if (!slot) return;
+    slot->unpredicated = 1;
     if (mode == D3D12DDI_RESOLVE_MODE_DECOMPRESS) {
         slot->kind = kCommandTextureRegionCopy;
         AgxD3d12TextureRegionCopy &rc = slot->region_copy;
         rc.dst = d->heap;
         rc.src = s->heap;
-        rc.dst_level = dst_sub % d->levels;
-        rc.dst_layer = dst_sub / d->levels;
-        rc.src_level = src_sub % s->levels;
-        rc.src_layer = src_sub / s->levels;
+        rc.dst_level = dst_level;
+        rc.dst_layer = dst_layer;
+        rc.src_level = src_level;
+        rc.src_layer = src_layer;
+        rc.planar = TexturePlanes(d->format) > 1u || TexturePlanes(s->format) > 1u;
+        rc.dst_plane = dst_plane;
+        rc.src_plane = src_plane;
         rc.dst_x = dst_x;
         rc.dst_y = dst_y;
         rc.src_x = x;
@@ -4953,9 +5138,12 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     AgxD3d12Resolve &r = slot->resolve;
     r.dst = d->heap;
     r.src = s->heap;
-    r.dst_level = dst_sub % d->levels;
-    r.dst_layer = dst_sub / d->levels;
-    r.src_layer = src_sub / s->levels;
+    r.dst_level = dst_level;
+    r.dst_layer = dst_layer;
+    r.src_layer = src_layer;
+    r.dst_plane = dst_plane;
+    r.src_plane = src_plane;
+    r.mode = mode;
     r.format = format;
     r.dst_x = dst_x;
     r.dst_y = dst_y;
@@ -4993,6 +5181,7 @@ static VOID APIENTRY WriteBufferImmediate(D3D12DDI_HCOMMANDLIST handle, UINT cou
         clear.view.offset = offset;
         clear.view.bytes = 4;
         clear.values[0] = clear.values[1] = clear.values[2] = clear.values[3] = params[done].Value;
+        slot->unpredicated = 1;
         clear.marker_out = modes && modes[done] == D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
         ++list->immediates;
         list->immediates_out += clear.marker_out;
@@ -5076,7 +5265,17 @@ static VOID APIENTRY Present(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMANDQUEU
     if (!reason) {
         if (AsyncPsoEnabled()) InterlockedExchange(&list->device->present_thread, static_cast<LONG>(GetCurrentThreadId()));
         AGX_D3D12_OWNER *owner = static_cast<AGX_D3D12_OWNER *>(list->device->owner);
-        hr = owner ? AgxD3d12OwnerPreparePresent(owner, source->heap->presentation, &allocation) : E_INVALIDARG;
+        HRESULT gate = S_FALSE;
+#ifdef APPLE_AGX_GPUVA_WINSYS
+        /* C84: behind the queue's deferred work; the runtime's present waits for it on the queue context */
+        if (owner && IngressWanted(queue)) gate = IngressGate(queue, AGX_C2_KIND_PRESENT, 0, nullptr, source->heap->presentation);
+#endif
+        if (gate == S_FALSE)
+            hr = owner ? AgxD3d12OwnerPreparePresent(owner, source->heap->presentation, &allocation) : E_INVALIDARG;
+        else {
+            hr = gate;
+            allocation = source->heap->allocation; /* what PreparePresent answers */
+        }
         if (FAILED(hr)) reason = 4u;
     }
 #else
@@ -5108,28 +5307,31 @@ static void RecordClearUav(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_CPU_DESCRIPTOR
     const bool uav = view && (view->kind == kDescriptorUavBuffer || view->kind == kDescriptorUavTypedBuffer ||
                               view->kind == kDescriptorUavTexture);
     const UINT refusal = !uav || !view->heap || !values ? 1u
-                       : rects > kClearRects || (rects && !rect) ? 2u
+                       : rects && !rect ? 2u
                        : is_float && view->kind == kDescriptorUavBuffer ? 4u /* float clears need a format */
-                       : list->commands >= kListCommands ? 3u : 0u;
+                       : list->commands + ClearPieces(rects) > kListCommands ? 3u : 0u;
     const UINT receipt[] = {refusal, view ? view->kind : 0u, is_float, rects};
     AdmissionUmdDiagnostic("measure-d3d12-clear-uav", refusal ? E_INVALIDARG : S_OK, receipt, 4);
     if (refusal) {
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    slot->kind = kCommandClearUav;
-    AgxD3d12ClearUav &clear = slot->clear_uav;
-    clear.view = *view;
-    memcpy(clear.values, values, sizeof(clear.values));
-    clear.is_float = is_float;
-    clear.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        clear.rect[i].left = rect[i].left;
-        clear.rect[i].top = rect[i].top;
-        clear.rect[i].right = rect[i].right;
-        clear.rect[i].bottom = rect[i].bottom;
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClearUav;
+        AgxD3d12ClearUav &clear = slot->clear_uav;
+        clear.view = *view;
+        memcpy(clear.values, values, sizeof(clear.values));
+        clear.is_float = is_float;
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 static VOID APIENTRY ClearUnorderedAccessViewUint(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_GPU_DESCRIPTOR_HANDLE,
@@ -5215,6 +5417,35 @@ static VOID APIENTRY ResolveQueryData(D3D12DDI_HCOMMANDLIST list, D3D12DDI_HQUER
     RecordQuery(list, heap, kQueryResolve, type, start, count, buffer ? dst->heap : nullptr,
                 buffer ? dst->gpuva - dst->heap->gpuva + offset : 0);
 }
+/* SetPredication: the replay reads the 64 bits when it reaches this command
+ * (PredicationStep). The runtime sets NULL on every new list; a list that
+ * never names a buffer records nothing. A bundle inherits predication
+ * because ExecuteBundle records its calls into the calling list, and cannot
+ * set it. */
+static VOID APIENTRY SetPredication(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE resource, UINT64 offset,
+                                    D3D12DDI_PREDICATION_OP op) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    AGX_LIST_STATE(pfnSetPredication)(handle, resource, offset, op);
+    if (!list || IsBundle(list)) return;
+    const auto *buffer = static_cast<const AgxD3d12Resource *>(resource.pDrvPrivate);
+    if (!buffer && !list->predicated) return;
+    const UINT refusal = list->commands >= kListCommands ? 1u
+                       : !buffer ? 0u
+                       : !buffer->heap || !buffer->heap->native || buffer->type != D3D12DDI_RT_BUFFER ? 2u
+                       : (offset & 7u) || buffer->bytes < 8u || offset > buffer->bytes - 8u ? 3u
+                       : op != D3D12DDI_PREDICATION_OP_EQUAL_ZERO && op != D3D12DDI_PREDICATION_OP_NOT_EQUAL_ZERO ? 4u : 0u;
+    if (refusal) {
+        const UINT receipt[] = {refusal, static_cast<UINT>(op), static_cast<UINT>(offset)};
+        AdmissionUmdDiagnostic("measure-d3d12-predication-refused", E_INVALIDARG, receipt, 3);
+        ListError(list, E_INVALIDARG);
+        return;
+    }
+    AgxD3d12Command *slot = AppendCommand(list);
+    if (!slot) return;
+    slot->kind = kCommandPredicate;
+    if (buffer) slot->predicate = {buffer->heap, buffer->gpuva - buffer->heap->gpuva + offset, static_cast<UINT>(op)};
+    list->predicated = buffer ? 1u : 0u;
+}
 /* C10: DiscardResource only declares the contents undefined -- keeping
  * them is a valid implementation; SetMarker is for tools (PIX). */
 static VOID APIENTRY DiscardResource(D3D12DDI_HCOMMANDLIST, D3D12DDI_HRESOURCE, const D3D12DDIARG_DISCARD_RESOURCE_0003 *) {}
@@ -5225,27 +5456,31 @@ static VOID APIENTRY ClearDepthStencilView(D3D12DDI_HCOMMANDLIST handle, D3D12DD
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
     const auto *dsv = reinterpret_cast<const AgxD3d12Descriptor *>(view.ptr);
-    if (!dsv || dsv->kind != kDescriptorDsv || !dsv->heap || !(flags & 3u) || rects > kClearRects || (rects && !rect) ||
-        list->commands >= kListCommands) {
+    if (!dsv || dsv->kind != kDescriptorDsv || !dsv->heap || (rects && !rect) ||
+        list->commands + ClearPieces(rects) > kListCommands) {
         const UINT receipt[] = {dsv ? dsv->kind : 0u, flags, rects};
         AdmissionUmdDiagnostic("measure-d3d12-clear-depth-refused", E_INVALIDARG, receipt, 3);
         ListError(list, E_INVALIDARG);
         return;
     }
-    AgxD3d12Command *slot = AppendCommand(list);
-    if (!slot) return;
-    AgxD3d12Command &command = *slot;
-    command.kind = kCommandClearDepth;
-    command.clear_depth.dsv = *dsv;
-    command.clear_depth.flags = flags & 3u;
-    command.clear_depth.depth = depth;
-    command.clear_depth.stencil = stencil;
-    command.clear_depth.rects = rects;
-    for (UINT i = 0; i < rects; ++i) {
-        command.clear_depth.rect[i].left = rect[i].left;
-        command.clear_depth.rect[i].top = rect[i].top;
-        command.clear_depth.rect[i].right = rect[i].right;
-        command.clear_depth.rect[i].bottom = rect[i].bottom;
+    if (!(flags & 3u)) return; /* neither plane named */
+    for (UINT piece = 0; piece < ClearPieces(rects); ++piece) {
+        const UINT first = piece * kClearRects, count = rects - first < kClearRects ? rects - first : kClearRects;
+        AgxD3d12Command *slot = AppendCommand(list);
+        if (!slot) return;
+        slot->kind = kCommandClearDepth;
+        AgxD3d12ClearDepth &clear = slot->clear_depth;
+        clear.dsv = *dsv;
+        clear.flags = flags & 3u;
+        clear.depth = depth;
+        clear.stencil = stencil;
+        clear.rects = count;
+        for (UINT i = 0; i < count; ++i) {
+            clear.rect[i].left = rect[first + i].left;
+            clear.rect[i].top = rect[first + i].top;
+            clear.rect[i].right = rect[first + i].right;
+            clear.rect[i].bottom = rect[first + i].bottom;
+        }
     }
 }
 /* One side of CopyTextureRegion: a texture subresource
@@ -5392,6 +5627,8 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
                                        D3D12DDIARG_PLACED_RESOURCE src_layout, const D3D12DDI_BOX *box) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
+    /* D3D12: a copy of an empty box does nothing */
+    if (box && (box->Right <= box->Left || box->Bottom <= box->Top || box->Back <= box->Front)) return;
     AgxD3d12CopySide dst = {}, src = {};
     UINT refusal = !CopySide(dst_placement, dst_layout, &dst) || !CopySide(src_placement, src_layout, &src) ? 1u
                  : dst.footprint && src.footprint ? 4u /* buffer <-> buffer footprints */
@@ -5405,15 +5642,21 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
     if (!refusal && !dst.footprint && !src.footprint) {
         /* C8b: texture subresource to texture subresource */
         AgxD3d12TextureRegionCopy rc = {};
-        const UINT dsub = static_cast<UINT>(dst.offset), ssub = static_cast<UINT>(src.offset);
+        rc.planar = TexturePlanes(dst.resource->format) > 1u || TexturePlanes(src.resource->format) > 1u;
+        const bool found = TextureSubresource(dst.resource, dst.offset, &rc.dst_level, &rc.dst_layer, &rc.dst_plane) &&
+                           TextureSubresource(src.resource, src.offset, &rc.src_level, &rc.src_layer, &rc.src_plane);
+        if (!found || (rc.planar && (dst_z || (box && (box->Front || box->Back != 1))))) {
+            const UINT refused[] = {5u, 2u, static_cast<UINT>(dst.offset), static_cast<UINT>(src.offset), dst_z};
+            AdmissionUmdDiagnostic("measure-d3d12-copy-texture", E_INVALIDARG, refused, 5);
+            ListError(list, E_INVALIDARG);
+            return;
+        }
         rc.dst = dst.resource->heap;
         rc.src = src.resource->heap;
-        rc.dst_level = dsub % dst.resource->levels;
-        rc.dst_layer = dsub / dst.resource->levels + dst_z;
+        rc.dst_layer += dst_z;
         rc.dst_x = dst_x;
         rc.dst_y = dst_y;
-        rc.src_level = ssub % src.resource->levels;
-        rc.src_layer = ssub / src.resource->levels + (box ? static_cast<UINT>(box->Front) : 0u);
+        rc.src_layer += box ? static_cast<UINT>(box->Front) : 0u;
         rc.src_x = box ? static_cast<UINT>(box->Left) : 0u;
         rc.src_y = box ? static_cast<UINT>(box->Top) : 0u;
         const UINT sw = src.resource->width >> rc.src_level ? src.resource->width >> rc.src_level : 1u;
@@ -5435,12 +5678,13 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
         const AgxD3d12CopySide &texture = to_buffer ? src : dst, &buffer = to_buffer ? dst : src;
         /* C29: buffer offsets count block rows and blocks (BC1-BC7) */
         unsigned bw = 0, bh = 0;
-        const UINT block = AgxD3d12FormatBlock(texture.resource->format, &bw, &bh);
+        UINT block = AgxD3d12FormatBlock(texture.resource->format, &bw, &bh);
         if (!bw) bw = bh = 1;
-        const UINT sub = static_cast<UINT>(texture.offset);
+        const bool found = TextureSubresource(texture.resource, texture.offset, &copy.level, &copy.layer, &copy.plane);
+        /* the planes' own elements: R32_TYPELESS depth, R8_TYPELESS stencil */
+        const bool planar = TexturePlanes(texture.resource->format) > 1u;
+        if (planar) block = copy.plane ? 1u : 4u;
         copy.texture = texture.resource->heap;
-        copy.level = sub % texture.resource->levels;
-        copy.layer = sub / texture.resource->levels;
         copy.buffer = buffer.resource->heap;
         copy.pitch = buffer.footprint->Pitch;
         copy.slice_pitch = buffer.footprint->SlicePitch;
@@ -5480,8 +5724,9 @@ static VOID APIENTRY CopyTextureRegion(D3D12DDI_HCOMMANDLIST handle, const D3D12
                           static_cast<UINT64>(bz) * copy.slice_pitch + static_cast<UINT64>(by / bh) * copy.pitch +
                           static_cast<UINT64>(bx / bw) * block;
         }
-        if (!block || (buffer.footprint->Format != texture.resource->format &&
-                       (bw > 1 || AgxD3d12FormatBlockBytes(buffer.footprint->Format) != block)) ||
+        if (!found || !block ||
+            ((planar || buffer.footprint->Format != texture.resource->format) &&
+             (bw > 1 || AgxD3d12FormatBlockBytes(buffer.footprint->Format) != block)) ||
             dst_x % bw || dst_y % bh || bx % bw || by % bh ||
             copy.layer >= texture.resource->layers || !w || !h || !d)
             refusal = 5u;
@@ -5725,10 +5970,11 @@ static VOID APIENTRY IASetVertexBuffers(D3D12DDI_HCOMMANDLIST handle, UINT start
         AgxD3d12VertexBuffer &vb = SetVertexSlot(list, start + i);
         vb = {};
         if (!bound) continue;
+        /* a released address is an unbound slot: only a draw that reads it is wrong */
         vb.heap = HeapAt(list->device, views[i].BufferLocation, &vb.offset);
+        if (!vb.heap) continue;
         vb.stride = views[i].StrideInBytes;
         vb.size = views[i].SizeInBytes;
-        if (!vb.heap) ListError(list, E_INVALIDARG);
     }
 }
 /* C39: stream-output views; a zero BufferLocation unbinds the slot */
@@ -5745,13 +5991,10 @@ static VOID APIENTRY SoSetTargets(D3D12DDI_HCOMMANDLIST handle, UINT start, UINT
         t.filled = views[i].BufferFilledSizeLocation
                        ? HeapAt(list->device, views[i].BufferFilledSizeLocation, &t.filled_offset) : nullptr;
         t.size = views[i].SizeInBytes;
-        if (!t.heap || !t.filled) {
-            t = {};
-            ListError(list, E_INVALIDARG);
-        }
+        if (!t.heap || !t.filled) t = {}; /* a released address is an unbound slot */
     }
 }
-/* C6d: R16_UINT/R32_UINT index buffers; a null view unbinds */
+/* C6d: R16_UINT/R32_UINT index buffers; a null view or a released address unbinds */
 static VOID APIENTRY IASetIndexBuffer(D3D12DDI_HCOMMANDLIST handle, const D3D12DDI_INDEX_BUFFER_VIEW *view) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
     if (!list) return;
@@ -5765,7 +6008,7 @@ static VOID APIENTRY IASetIndexBuffer(D3D12DDI_HCOMMANDLIST handle, const D3D12D
     list->index_heap = size ? HeapAt(list->device, view->BufferLocation, &list->index_offset) : nullptr;
     list->index_size = list->index_heap ? size : 0u;
     list->index_bytes = list->index_heap ? view->SizeInBytes : 0u;
-    if (!list->index_heap) ListError(list, E_INVALIDARG);
+    if (!size) ListError(list, E_INVALIDARG);
 }
 /* RC75: the root CBVs and UAVs (SRV-1: and SRVs) of a root signature, with the stages that
  * see them (compute sees every parameter, as ResolveRoot with kAnyStage).
@@ -6072,9 +6315,12 @@ static HRESULT CompileCompute(AgxD3d12Device *device, AgxD3d12PipelineState *pso
  * heap samplers' reduction (run-time map bits) and, per stage and slot, the
  * bound slot or static sampler's dxbc_minmax_bits (compile-time constants).
  * A variant's slots must be the plain compile's: root bindings were resolved
- * against those. NULL = draw with the plain pipeline (standard filtering). */
+ * against those. NULL = draw with the plain pipeline (standard filtering).
+ * checked: root views keep their bounds checks, for a call with an unset root
+ * UAV or SRV (UnboundRoot); such a call cannot use the plain pipeline. */
 struct AgxD3d12MinmaxKey {
     UINT heap;
+    UINT checked;
     unsigned char slot[AGX_D3D12_HEAP_STAGES][kSamplerSlots];
 };
 struct AgxD3d12MinmaxVariant {
@@ -6111,8 +6357,8 @@ static void *MinmaxVariant(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso, c
         bool same;
         const unsigned flags = key.heap ? AGX_D3D12_SHADER_MINMAX : 0u;
         if (compute) {
-            hr = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS], &pso->root_views,
-                                                &v->compute);
+            hr = AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS],
+                                                key.checked ? nullptr : &pso->root_views, &v->compute);
             same = SUCCEEDED(hr) && SameSlots(v->compute.Bindings, pso->compute.Bindings) &&
                    SameSlots(v->compute.SrvDimensions, pso->compute.SrvDimensions) &&
                    SameSlots(v->compute.UavDimensions, pso->compute.UavDimensions);
@@ -6120,6 +6366,7 @@ static void *MinmaxVariant(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso, c
         } else {
             AGX_D3D12_GRAPHICS_DESC desc = pso->owner_desc;
             desc.Flags = flags;
+            if (key.checked) desc.Root = nullptr;
             static_assert(sizeof(desc.SlotMinmax) == AGX_D3D12_HEAP_CS * sizeof(key.slot[0]), "graphics stages");
             memcpy(desc.SlotMinmax, key.slot, sizeof(desc.SlotMinmax));
             hr = AgxD3d12OwnerCreateGraphics(owner, &desc, &v->graphics);
@@ -6127,8 +6374,9 @@ static void *MinmaxVariant(AGX_D3D12_OWNER *owner, AgxD3d12PipelineState *pso, c
             if (SUCCEEDED(hr) && !same) AgxD3d12OwnerDestroyGraphics(owner, &v->graphics);
         }
         v->state = same ? 1u : 2u;
-        const UINT receipt[] = {compute ? 1u : 0u, same ? 1u : 0u, key.heap, pso->minmax_count};
-        AdmissionUmdDiagnostic("measure-d3d12-minmax-variant", hr, receipt, 4);
+        const UINT receipt[] = {compute ? 1u : 0u, same ? 1u : 0u, key.heap, pso->minmax_count, key.checked,
+                                compute ? pso->cs_tag : pso->ps_tag};
+        AdmissionUmdDiagnostic("measure-d3d12-minmax-variant", hr, receipt, 6);
     } else if (!v) {
         const UINT receipt[] = {compute ? 1u : 0u, pso->minmax_count};
         AdmissionUmdDiagnostic("reject-d3d12-minmax-variants", E_OUTOFMEMORY, receipt, 2);
@@ -6441,28 +6689,26 @@ static HRESULT APIENTRY CreateDeserializedObject(D3D12DDI_HDEVICE handle, D3D12D
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 /* C5c: a table's CBV/UAV ranges become slots b#/u# pointing at their
  * descriptors in the shader-visible heap (an owner heap, resolved by the
- * table's GPU handle); the descriptors are read at execution. SRV and
- * sampler ranges refuse (reason 4); a table outside its heap refuses
- * (reason 6). */
+ * table's GPU handle); the descriptors are read at execution. Only
+ * SM 5.0 shaders come here: they name no space and no register past the
+ * slots, so such ranges are nothing they read, and what a table names
+ * outside its heap stays unbound (D3D12 requires only what is read). */
 static UINT BindTable(AgxD3d12CommandList *list, const AgxD3d12RootSignature *root, const AgxD3d12RootParameter &p,
                       UINT64 base, AgxD3d12Dispatch *dispatch) {
     UINT64 offset = 0;
     AgxD3d12Heap *heap = HeapAt(list->device, base, &offset);
-    if (!heap || !heap->cpu) return 6u;
+    if (!heap || !heap->cpu) return 0u;
     const AgxD3d12Range *ranges = RangesOf(root) + p.first_range;
     for (UINT r = 0; r < p.ranges; ++r) {
         const AgxD3d12Range &range = ranges[r];
         if (range.type == D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
             /* C6e: a sampler table (sampler heaps hold only samplers) */
-            if (range.space || range.base_register >= kSamplerSlots) return 5u;
+            if (range.space || range.base_register >= kSamplerSlots) continue;
             const UINT count = range.count == UINT_MAX || range.count > kSamplerSlots - range.base_register
                                    ? kSamplerSlots - range.base_register : range.count;
             for (UINT d = 0; d < count; ++d) {
                 const UINT64 at = offset + (static_cast<UINT64>(range.offset) + d) * DescriptorBytes(D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-                if (range.offset == UINT_MAX || at + sizeof(AgxD3d12SamplerDescriptor) > DescriptorHeapBytes(heap)) {
-                    if (range.count == UINT_MAX) break;
-                    return 6u;
-                }
+                if (range.offset == UINT_MAX || at + sizeof(AgxD3d12SamplerDescriptor) > DescriptorHeapBytes(heap)) break;
                 dispatch->sampler[range.base_register + d] =
                     reinterpret_cast<const AgxD3d12SamplerDescriptor *>(static_cast<const BYTE *>(heap->cpu) + at);
             }
@@ -6472,15 +6718,12 @@ static UINT BindTable(AgxD3d12CommandList *list, const AgxD3d12RootSignature *ro
         const bool srv = range.type == D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV;
         if (!uav && !srv && range.type != D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV) return 4u;
         const UINT slots = uav ? kUavSlots : srv ? kSrvSlots : kCbSlots;
-        if (range.space || range.base_register >= slots) return 5u;
+        if (range.space || range.base_register >= slots) continue;
         const UINT count = range.count == UINT_MAX || range.count > slots - range.base_register
                                ? slots - range.base_register : range.count;
         for (UINT d = 0; d < count; ++d) {
             const UINT64 at = offset + (static_cast<UINT64>(range.offset) + d) * DescriptorBytes(D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            if (range.offset == UINT_MAX || at + sizeof(AgxD3d12Descriptor) > DescriptorHeapBytes(heap)) {
-                if (range.count == UINT_MAX) break; /* an unbounded range ends with its heap */
-                return 6u;
-            }
+            if (range.offset == UINT_MAX || at + sizeof(AgxD3d12Descriptor) > DescriptorHeapBytes(heap)) break; /* a range ends with its heap */
             auto *descriptor = reinterpret_cast<const AgxD3d12Descriptor *>(static_cast<const BYTE *>(heap->cpu) + at);
             (uav ? dispatch->uav_descriptor : srv ? dispatch->srv_descriptor : dispatch->cb_descriptor)[range.base_register + d] =
                 descriptor;
@@ -6515,6 +6758,10 @@ static UINT MappedRangeKind(UINT type) {
     default: return DXBC_BINDING_KIND_COUNT;
     }
 }
+/* A bindless range whose table was never set, was released or starts past its
+ * heap: nothing bounds the shader's index into such a range, so the call is
+ * dropped (receipt reason 12) and the device stays. */
+static constexpr UINT kUnboundTable = 12u;
 static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *root,
                               const UINT64 *va, const UINT *dwords, UINT stage,
                               const struct dxbc_binding_map &map, AgxD3d12Dispatch *out) {
@@ -6565,12 +6812,13 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     UINT64 offset = 0;
                     AgxD3d12Heap *heap = HeapAt(list->device, va[i], &offset);
                     AgxD3d12Heap *&bound = sampler ? out->sampler_descriptors : out->descriptors;
-                    if (!heap || !heap->cpu || offset % stride || (bound && bound != heap)) return 6u;
+                    if (!heap || !heap->cpu) return kUnboundTable;
+                    if (offset % stride || (bound && bound != heap)) return 6u;
                     bound = heap;
                     if (sampler) out->heap_sampler_mask |= 1ull << slot;
                     const UINT64 first = offset / stride + range.offset + static_cast<UINT64>(delta);
                     const UINT64 entries = DescriptorHeapBytes(heap) / stride;
-                    if (first >= entries || first > UINT_MAX) return 6u;
+                    if (first >= entries || first > UINT_MAX) return kUnboundTable;
                     const UINT64 available = entries - first;
                     const UINT64 declared = range.count == UINT_MAX ? available : range.count - delta;
                     out->heap_first[slot] = static_cast<UINT>(first);
@@ -6605,15 +6853,17 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
                     if (matched || range.offset == UINT_MAX) return 5u;
                     UINT64 offset = 0;
                     AgxD3d12Heap *heap = HeapAt(list->device, va[i], &offset);
-                    if (!heap || !heap->cpu) return 6u;
+                    if (!heap || !heap->cpu) { /* never set or released: unbound, reads zero */
+                        matched = true;
+                        continue;
+                    }
                     const bool sampler = binding.kind == DXBC_BINDING_SAMPLER;
                     const UINT stride = DescriptorBytes(sampler ? D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER
                                                                 : D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                     const UINT64 at = offset + (static_cast<UINT64>(range.offset) + delta) * stride;
                     const UINT64 bytes = sampler ? sizeof(AgxD3d12SamplerDescriptor) : sizeof(AgxD3d12Descriptor);
                     if (at > DescriptorHeapBytes(heap) || bytes > DescriptorHeapBytes(heap) - at) {
-                        /* C34: an unbounded range's tail past the heap stays unbound */
-                        if (!(binding.flags & DXBC_BINDING_OPTIONAL)) return 6u;
+                        /* C34: what a table names past its heap stays unbound */
                     matched = true;
                         continue;
                     }
@@ -6647,7 +6897,10 @@ static UINT ResolveMappedRoot(AgxD3d12CommandList *list, const AgxD3d12RootSigna
             } else {
                 UINT64 *offset = uav ? &out->uav_offset[slot] : srv ? &out->srv_offset[slot] : &out->cb_offset[slot];
                 AgxD3d12Heap **heap = uav ? &out->uav_heap[slot] : srv ? &out->srv_heap[slot] : &out->cb_heap[slot];
-                if (!(*heap = HeapAt(list->device, va[i], offset))) return 6u;
+                if (!(*heap = HeapAt(list->device, va[i], offset))) { /* never set or released: unbound */
+                    matched = true;
+                    continue;
+                }
             }
 #ifdef APPLE_AGX_GPUVA_WINSYS
             if(!constants) (cbv ? out->ref_cb_root : srv ? out->ref_srv_root : out->ref_uav_root)[slot]=(uint8_t)(i+1);
@@ -6688,29 +6941,28 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
     for (UINT i = 0; root && i < root->parameters; ++i) {
         const AgxD3d12RootParameter &p = root->parameter[i];
         if (stage != kAnyStage && p.visibility != D3D12DDI_SHADER_VISIBILITY_ALL && p.visibility != stage) continue;
-        if (p.space || i >= kRootArguments) return 5u;
+        if (i >= kRootArguments) return 5u;
+        if (p.space && p.type != D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) continue; /* SM 5.0 names no space */
         /* EXP1835: a root descriptor or table the application never set
          * leaves its slots unbound; D3D12 requires only the arguments the
          * shader reads, which identity (SM5.0) bindings cannot tell */
         if (p.type != D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS && !va[i]) continue;
         if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_UAV) {
-            if (p.shader_register >= kUavSlots) return 5u;
-            if (!(out->uav_heap[p.shader_register] = HeapAt(list->device, va[i], &out->uav_offset[p.shader_register])))
-                return 6u;
+            if (p.shader_register >= kUavSlots) continue;
+            if (!(out->uav_heap[p.shader_register] = HeapAt(list->device, va[i], &out->uav_offset[p.shader_register]))) continue; /* released: unbound */
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_CBV) {
-            if (p.shader_register >= kCbSlots) return 5u;
-            if (!(out->cb_heap[p.shader_register] = HeapAt(list->device, va[i], &out->cb_offset[p.shader_register])))
-                return 6u;
+            if (p.shader_register >= kCbSlots) continue;
+            if (!(out->cb_heap[p.shader_register] = HeapAt(list->device, va[i], &out->cb_offset[p.shader_register]))) continue; /* released: unbound */
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-            if (p.shader_register >= kCbSlots || p.offset + p.dwords > kRootArguments) return 5u;
+            if (p.offset > kRootArguments || p.dwords > kRootArguments - p.offset) return 5u;
+            if (p.shader_register >= kCbSlots) continue;
             out->cb_constants[p.shader_register] = p.offset + 1u;
             out->cb_count[p.shader_register] = p.dwords;
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
             if (const UINT refusal = BindTable(list, root, p, va[i], out)) return refusal;
         } else if (p.type == D3D12DDI_ROOT_PARAMETER_TYPE_SRV) {
-            if (p.shader_register >= kSrvSlots) return 5u;
-            if (!(out->srv_heap[p.shader_register] = HeapAt(list->device, va[i], &out->srv_offset[p.shader_register])))
-                return 6u;
+            if (p.shader_register >= kSrvSlots) continue;
+            if (!(out->srv_heap[p.shader_register] = HeapAt(list->device, va[i], &out->srv_offset[p.shader_register]))) continue; /* released: unbound */
         } else {
             return 4u;
         }
@@ -6727,11 +6979,48 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
         if (stage != kAnyStage && s.ShaderVisibility != D3D12DDI_SHADER_VISIBILITY_ALL &&
             static_cast<UINT>(s.ShaderVisibility) != stage)
             continue;
-        if (s.RegisterSpace || s.ShaderRegister >= kSamplerSlots) return 5u;
+        if (s.RegisterSpace || s.ShaderRegister >= kSamplerSlots) continue;
         out->static_sampler[s.ShaderRegister] = &s;
     }
     memcpy(out->root_dwords, dwords, kRootArguments * sizeof(UINT));
     return 0u;
+}
+#endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* a receipt an application can cause in every frame: the first 256 of the
+ * process, then one in 256 */
+static bool ReceiptDue(UINT count) { return count <= 256u || !(count & 255u); }
+/* A recorded call that does nothing, and why; the device stays. A name of its
+ * own, because trace level 2 leaves the per-call receipts out.
+ * measure-d3d12-dropped-call {0 draw | 1 dispatch, reason (6 nothing to draw
+ * without an index buffer, 12 a table without its heap), the call's first two
+ * counts, shader tag, dropped so far} (ReceiptDue) */
+static void DroppedCall(UINT dispatch, UINT reason, UINT x, UINT y, UINT tag) {
+    static volatile LONG calls;
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&calls));
+    const UINT receipt[] = {dispatch, reason, x, y, tag, count};
+    if (ReceiptDue(count)) AdmissionUmdDiagnostic("measure-d3d12-dropped-call", S_OK, receipt, 6);
+}
+/* A root UAV or SRV the shader accesses without bounds checks and that the
+ * application never set, or whose memory it released: the access would leave
+ * Mesa's 16-byte sink for unbound buffers. The shader may still never reach
+ * it (EXP1835), so the call runs a variant compiled with bounds checks
+ * (AgxD3d12MinmaxKey::checked): reads give 0, stores do nothing. The receipt
+ * names the shader by its tag. (An unset root CBV reads zeros:
+ * AgxD3d12OwnerDraw/Dispatch bind 64 KiB of them.) */
+static bool UnboundRoot(UINT stage, const AGX_D3D12_UNCHECKED &unchecked, const AgxD3d12Dispatch &bound, UINT tag) {
+    UINT missing = unchecked.Buffers;
+    if (!missing) return false; /* one test for a stage without unchecked root buffers */
+    for (UINT u = 0; u < kUavSlots; ++u)
+        if (bound.uav_heap[u] && bound.uav_heap[u]->native) missing &= ~(1u << u);
+    for (UINT s = 0; s < DXBC_NIR_MAX_SRV_SSBOS; ++s)
+        if (bound.srv_heap[s] && bound.srv_heap[s]->native) missing &= ~(1u << (DXBC_NIR_SRV_SSBO_SLOT + s));
+    if (!missing) return false;
+    static volatile LONG calls;
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&calls));
+    const UINT receipt[] = {stage, missing, unchecked.Buffers, tag, count};
+    if (ReceiptDue(count)) AdmissionUmdDiagnostic("measure-d3d12-unbound-root", S_OK, receipt, 5);
+    return true;
 }
 #endif
 /* Dispatch resolves the compute root signature now: root UAVs (C5), root
@@ -6750,11 +7039,16 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
     if (!refusal) refusal = ResolveRoot(list, root, list->compute_root_va, list->compute_root_dwords, kAnyStage, &dispatch);
     /* RC74: the 6th value names the compute shader (cs_tag) for a per-shader ranking */
     const UINT receipt[] = {refusal, x, y, z, root ? root->parameters : 0u, pso ? pso->cs_tag : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal ? E_NOTIMPL : S_OK, receipt, 6);
+    AdmissionUmdDiagnostic("measure-d3d12-dispatch", refusal && refusal != kUnboundTable ? E_NOTIMPL : S_OK, receipt, 6);
+    if (refusal == kUnboundTable) {
+        DroppedCall(1u, refusal, x, y, pso->cs_tag);
+        return;
+    }
     if (refusal) {
         ListError(list, refusal == 3u || refusal == 6u ? E_INVALIDARG : E_NOTIMPL);
         return;
     }
+    dispatch.checked = UnboundRoot(AGX_D3D12_HEAP_CS, pso->compute.Unchecked, dispatch, pso->cs_tag);
     dispatch.pso = pso;
     dispatch.groups[0] = x;
     dispatch.groups[1] = y;
@@ -6773,6 +7067,28 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
 static VOID APIENTRY Dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT y, UINT z) {
     RecordDispatch(ListOf(handle), x, y, z, nullptr);
 }
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* The render targets a draw names. Null views only and no depth buffer is a
+ * draw without targets (pixel shader UAVs); D3D12 allows it with any count. */
+static UINT DrawTargets(const AgxD3d12CommandList *list) {
+    if (list->dsv.kind == kDescriptorDsv) return list->rtvs;
+    for (UINT i = 0; i < list->rtvs; ++i)
+        if (list->rtv[i].heap) return list->rtvs;
+    return 0;
+}
+#endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* Without an index buffer (never set, or its memory released) D3D12 reads
+ * every index as 0: each triangle and line is one point and covers no
+ * sample. Such a draw may be dropped unless another stage sees the vertices:
+ * tessellation, a geometry shader, stream output or the vertex shader's own
+ * unordered-access writes. The pipeline must be compiled. */
+static bool DegenerateDraw(const AgxD3d12PipelineState *pso, UINT topology) {
+    const bool lines_or_triangles = (topology >= 2u && topology <= 5u) || (topology >= 10u && topology <= 13u);
+    return lines_or_triangles && !pso->gs_dwords && !pso->hs_dwords && !pso->so.declared && pso->graphics.Vs &&
+           pso->graphics.VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;
+}
+#endif
 /* C6b: DrawInstanced snapshots the graphics state; C6c resolves the
  * graphics root signature for the VS and the PS (C27: and the GS, recorded
  * as a kCommandGsBind slot just before the draw so draws without a GS keep
@@ -6787,8 +7103,6 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
                  : !pso->hs_dwords != !pso->ds_dwords ? 4u
                  : (list->topology >= 33u && list->topology <= 64u) != (pso->hs_dwords != 0) ? 9u /* C37: patches <=> HS+DS */
                  : pso->so.declared && pso->hs_dwords ? 10u /* C39: stream output after tessellation */
-                 : list->rtvs && !list->rtv[0].heap && list->dsv.kind != kDescriptorDsv ? 5u /* EXP1889: 0 RTVs = UAV-only */
-                 : indexed && !list->index_heap ? 6u
                  : list->commands + (pso->gs_dwords ? 1u : 0u) + (pso->hs_dwords ? 2u : 0u) >= kListCommands ? 3u : 0u;
     AgxD3d12Dispatch vs_bind = {}, ps_bind = {};
     if (!refusal && !CaptureViewportSet(list)) refusal = 11u;
@@ -6801,10 +7115,15 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
      * AgxD3d12Dispatch records would take the frame past STACK_FRAMES,
      * EXP1834 build: 21552 bytes); a refusal drops the slots again */
     const UINT first_slot = list->commands;
-    const struct { UINT dwords, kind, visibility; } optional[] = {
-        {pso ? pso->gs_dwords : 0u, kCommandGsBind, D3D12DDI_SHADER_VISIBILITY_GEOMETRY},
-        {pso ? pso->hs_dwords : 0u, kCommandHsBind, D3D12DDI_SHADER_VISIBILITY_HULL},
-        {pso ? pso->ds_dwords : 0u, kCommandDsBind, D3D12DDI_SHADER_VISIBILITY_DOMAIN}};
+    bool unbound = false;
+    if (!refusal) {
+        unbound = UnboundRoot(AGX_D3D12_HEAP_VS, pso->graphics.Unchecked[AGX_D3D12_HEAP_VS], vs_bind, pso->ps_tag);
+        unbound |= UnboundRoot(AGX_D3D12_HEAP_PS, pso->graphics.Unchecked[AGX_D3D12_HEAP_PS], ps_bind, pso->ps_tag);
+    }
+    const struct { UINT dwords, kind, visibility, stage; } optional[] = {
+        {pso ? pso->gs_dwords : 0u, kCommandGsBind, D3D12DDI_SHADER_VISIBILITY_GEOMETRY, AGX_D3D12_HEAP_GS},
+        {pso ? pso->hs_dwords : 0u, kCommandHsBind, D3D12DDI_SHADER_VISIBILITY_HULL, AGX_D3D12_HEAP_HS},
+        {pso ? pso->ds_dwords : 0u, kCommandDsBind, D3D12DDI_SHADER_VISIBILITY_DOMAIN, AGX_D3D12_HEAP_DS}};
     for (const auto &stage : optional) {
         if (refusal || !stage.dwords) continue;
         AgxD3d12Command *bind_slot = AppendCommand(list);
@@ -6812,13 +7131,25 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         bind_slot->kind = stage.kind;
         refusal = ResolveRoot(list, list->graphics_root, list->graphics_root_va, list->graphics_root_dwords,
                               stage.visibility, &bind_slot->dispatch);
+        if (!refusal)
+            unbound |= UnboundRoot(stage.stage, pso->graphics.Unchecked[stage.stage], bind_slot->dispatch, pso->ps_tag);
     }
-    const UINT receipt[] = {refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
+    const bool no_indices = indexed && !list->index_heap;
+    /* reason 6 is no error: the draw changes nothing (or, for more zero
+     * indices than the owner keeps, cannot be drawn) */
+    const bool nothing = !refusal && no_indices && (DegenerateDraw(pso, list->topology) || vertices > AGX_D3D12_ZERO_INDICES_MAX);
+    const UINT receipt[] = {nothing ? 6u : refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
                             pso ? pso->ps_tag : 0u};
-    AdmissionUmdDiagnostic("measure-d3d12-draw", refusal ? E_NOTIMPL : S_OK, receipt, 7);
+    AdmissionUmdDiagnostic("measure-d3d12-draw", refusal && refusal != kUnboundTable ? E_NOTIMPL : S_OK, receipt, 7);
+    if (nothing || refusal == kUnboundTable) DroppedCall(0u, nothing ? 6u : refusal, vertices, instances, pso->ps_tag);
     if (refusal) {
         list->commands = first_slot;
+        if (refusal == kUnboundTable) return;
         ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL);
+        return;
+    }
+    if (nothing) {
+        list->commands = first_slot;
         return;
     }
     AgxD3d12Command *slot = AppendCommand(list);
@@ -6828,8 +7159,9 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
     AgxD3d12Draw &draw = command.draw;
     draw.pso = pso;
     draw.vs_bind = vs_bind;
+    draw.vs_bind.checked = unbound; /* any stage */
     draw.ps_bind = ps_bind;
-    draw.rtvs = list->rtvs;
+    draw.rtvs = DrawTargets(list);
     memcpy(draw.rtv, list->rtv, sizeof(draw.rtv));
     draw.dsv = list->dsv;
     draw.viewport = list->viewport;
@@ -6853,6 +7185,10 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
         draw.index_size = list->index_size;
         draw.index_bytes = list->index_bytes;
         draw.base_vertex = base_vertex;
+    }
+    if (no_indices) { /* the owner's zero indices (IndexBuffer NULL) */
+        draw.index_size = 2u;
+        draw.start_vertex = 0;
     }
     if (indirect) draw.indirect = *indirect;
 #else
@@ -6886,7 +7222,8 @@ static VOID APIENTRY DrawIndexedInstanced(D3D12DDI_HCOMMANDLIST handle, UINT ind
  * list executes, and each record applies its arguments to a copy of the
  * list state through the ordinary setters, then records and replays one
  * draw or dispatch. */
-static constexpr UINT kSignatureArguments = 8;
+/* every root argument, vertex buffer slot, the index buffer and the operation once */
+static constexpr UINT kSignatureArguments = kRootArguments + kVertexBuffers + 2u;
 struct AgxD3d12SignatureArgument {
     UINT type, param, dest, count, offset;
 };
@@ -6988,7 +7325,14 @@ static VOID APIENTRY ExecuteIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOM
         indirect.count = c->heap;
         indirect.count_offset = c->gpuva - c->heap->gpuva + count.BaseAddress.UMD.Offset;
     }
-    if (signature->arguments > 1) {
+    bool expand = signature->arguments > 1;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    /* zero indices need their count on the CPU */
+    if (!expand && signature->kind == 2u && !list->index_heap && list->pso && list->pso->vs_dwords &&
+        SUCCEEDED(CompileForRecord(list->device, list->pso, list->graphics_root, false)))
+        expand = !DegenerateDraw(list->pso, list->topology);
+#endif
+    if (expand) {
         /* C31: the list state and signature at this call */
         if (list->commands >= kListCommands || !CaptureViewportSet(list)) {
             ListError(list, E_INVALIDARG);
@@ -7008,7 +7352,8 @@ static VOID APIENTRY ExecuteIndirect(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOM
         }
         AgxD3d12IndirectState &state = list->indirect_states[list->indirect_state_count];
         CopyListState(&state.list, list);
-        state.signature = *signature;
+        memcpy(&state.signature, signature, offsetof(AgxD3d12CommandSignature, argument) +
+                                                signature->arguments * sizeof(signature->argument[0]));
         AgxD3d12Command *slot = AppendCommand(list);
         if (!slot) return;
         slot->kind = kCommandIndirectExpand;
@@ -7412,6 +7757,37 @@ static AgxD3d12Descriptor *HeapView(const AgxD3d12Heap *heap, UINT index) {
     return reinterpret_cast<AgxD3d12Descriptor *>(static_cast<BYTE *>(heap->cpu) +
                                                   static_cast<SIZE_T>(index) * kCbvSrvUavDescriptorBytes);
 }
+/* One descriptor a draw may read, before it is recorded: packed again when Asahi re-laid its texture out since
+ * (agx_upload_textures re-packs bound views too). Draws that walked the slot before, of this or an earlier Execute, may
+ * still read it: they finish first, once per walk (drained). A fresh slot has no such draw. */
+static HRESULT VisitHeapSlot(AGX_D3D12_OWNER *owner, const AgxD3d12Heap *heap, AgxD3d12Descriptor *view,
+                             const AGX_D3D12_BUFFER *texture, UINT slot, bool *drained, UINT *packs) {
+    AgxD3d12HeapForm *form = HeapFormOf(view);
+    const bool fresh = form->fresh != 0u;
+    if (fresh) form->fresh = 0u;
+    if (form->key == AgxD3d12OwnerLayoutKey(owner, texture)) return S_OK;
+    if (form->key && !fresh && !*drained) {
+        LARGE_INTEGER hz = {}, start = {}, end = {};
+        QueryPerformanceFrequency(&hz);
+        QueryPerformanceCounter(&start);
+        const HRESULT hr = AgxD3d12OwnerSubmitAndWait(owner);
+        QueryPerformanceCounter(&end);
+        /* {waits so far, slot, us of this one}: the 1st, 2nd, 4th, 8th ... */
+        static volatile LONG waits;
+        const UINT count = static_cast<UINT>(InterlockedIncrement(&waits));
+        if (FAILED(hr) || !(count & (count - 1u))) {
+            const UINT receipt[] = {count, slot, static_cast<UINT>((end.QuadPart - start.QuadPart) * 1000000 /
+                                                                   (hz.QuadPart ? hz.QuadPart : 1))};
+            AdmissionUmdDiagnostic("measure-d3d12-heap-repack-wait", hr, receipt, 3);
+        }
+        if (FAILED(hr)) return hr;
+        *drained = true;
+    }
+    PackHeapForm(owner, view);
+    MirrorHeapForms(heap, view, 1u);
+    ++*packs;
+    return S_OK;
+}
 static HRESULT UpdateReach(AGX_D3D12_OWNER *owner, AgxD3d12Heap *heap) {
     AgxD3d12HeapReach *const reach = heap->reach;
     AgxD3d12Device *const device = reach->device;
@@ -7430,6 +7806,7 @@ static HRESULT UpdateReach(AGX_D3D12_OWNER *owner, AgxD3d12Heap *heap) {
     AGX_D3D12_LIVE_HEAPS read = {}, written = {};
     HRESULT hr = S_OK;
     UINT packs = 0;
+    bool drained = false;
     reach->built = false;
     reach->read_count = reach->write_count = reach->compressed_count = 0;
     const UINT entries = static_cast<UINT>(DescriptorHeapBytes(heap) / kCbvSrvUavDescriptorBytes);
@@ -7446,11 +7823,8 @@ static HRESULT UpdateReach(AGX_D3D12_OWNER *owner, AgxD3d12Heap *heap) {
         ReleaseSRWLockShared(&device->heap_lock);
         if (!alive) continue;
         const AGX_D3D12_BUFFER texture = HeapBuffer(view->heap);
-        if (HeapFormOf(view)->key != AgxD3d12OwnerLayoutKey(owner, &texture)) {
-            PackHeapForm(owner, view);
-            MirrorHeapForms(heap, view, 1u);
-            ++packs;
-        }
+        hr = VisitHeapSlot(owner, heap, view, &texture, i, &drained, &packs);
+        if (FAILED(hr)) break;
         UINT counter_offset = 0;
         const AgxD3d12Heap *const counter = UavCounter(*view, &counter_offset);
         bool ok = ReachAdd(&read, view->heap, i, &reach->reads, &reach->read_slots, &reach->read_capacity, &reach->read_count);
@@ -7545,6 +7919,7 @@ static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const Ag
     /* N4c-v3: the job-range stage flag (as JobStageRanges: vertex-stage
      * accesses carry AGX_D3D12_JOB_VERTEX) */
     const unsigned job_stage = stage == AGX_D3D12_HEAP_PS || stage == AGX_D3D12_HEAP_CS ? 0u : AGX_D3D12_JOB_VERTEX;
+    bool drained = false;
     for (UINT i = lowest; i < count; ++i) {
         if (!HeapSlotReachable(b, i)) continue;
         auto *view = reinterpret_cast<AgxD3d12Descriptor *>(static_cast<BYTE *>(b->descriptors->cpu) +
@@ -7560,12 +7935,8 @@ static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const Ag
         }
         const AGX_D3D12_BUFFER texture = HeapBuffer(view->heap);
         ++g_heap_walk.walked;
-        /* Asahi re-laid the texture out since it was packed (agx_upload_textures re-packs bound views too) */
-        if (HeapFormOf(view)->key != AgxD3d12OwnerLayoutKey(owner, &texture)) {
-            PackHeapForm(owner, view);
-            MirrorHeapForms(b->descriptors, view, 1u);
-            ++g_heap_walk.packs;
-        }
+        const HRESULT visited = VisitHeapSlot(owner, b->descriptors, view, &texture, i, &drained, &g_heap_walk.packs);
+        if (FAILED(visited)) return visited;
         if (uav) {
             /* C47: what heap UAVs write joins the batch as written */
             if (h.binding.WriteCount == kHeapTextures) {
@@ -7756,7 +8127,12 @@ static __declspec(noinline) HRESULT ReplayDispatch(AGX_D3D12_OWNER *owner, const
     AgxD3d12MinmaxKey key = {};
     key.heap = minmax;
     const bool slots = SlotMinmax(bind, key.slot[AGX_D3D12_HEAP_CS]);
-    const void *variant = minmax || slots ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;
+    key.checked = dispatch.checked;
+    const void *variant = minmax || slots || key.checked ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;
+    if (key.checked && !variant) { /* only the unchecked shader is there: nothing may run (receipt in MinmaxVariant) */
+        if (heap) HeapFree(GetProcessHeap(), 0, heap);
+        return AgxD3d12OwnerSetHeap(owner, AGX_D3D12_HEAP_CS, nullptr);
+    }
     const AGX_D3D12_COMPUTE *pipeline = variant ? static_cast<const AGX_D3D12_COMPUTE *>(variant) : &dispatch.pso->compute;
     /* AgxD3d12OwnerDispatch reads every SRV slot */
     memset(bind.srvs + bind.srv_count, 0, (kSrvSlots - bind.srv_count) * sizeof(bind.srvs[0]));
@@ -8032,7 +8408,10 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     draw.StartVertex = d.start_vertex;
     draw.StartInstance = d.start_instance;
     AGX_D3D12_BUFFER &index_buffer = scratch->index_buffer;
-    if (d.index_size && d.index_heap) {
+    if (d.index_size && !d.index_heap) { /* zero indices: no strip cut */
+        draw.IndexSize = d.index_size;
+        draw.BaseVertex = d.base_vertex;
+    } else if (d.index_size) {
         index_buffer = HeapBuffer(d.index_heap);
         draw.IndexBuffer = &index_buffer;
         draw.IndexOffset = d.index_offset;
@@ -8092,8 +8471,15 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
     if (optional.gs) slots |= SlotMinmax(scratch->gs_bind, key.slot[AGX_D3D12_HEAP_GS]);
     if (optional.hs) slots |= SlotMinmax(scratch->hs_bind, key.slot[AGX_D3D12_HEAP_HS]);
     if (optional.ds) slots |= SlotMinmax(scratch->ds_bind, key.slot[AGX_D3D12_HEAP_DS]);
-    if (minmax || slots)
-        if (void *variant = MinmaxVariant(owner, d.pso, key, false)) draw.Pipeline = static_cast<AGX_D3D12_GRAPHICS *>(variant);
+    key.checked = d.vs_bind.checked;
+    if (minmax || slots || key.checked) {
+        void *const variant = MinmaxVariant(owner, d.pso, key, false);
+        if (variant) draw.Pipeline = static_cast<AGX_D3D12_GRAPHICS *>(variant);
+        else if (key.checked) { /* only the unchecked shaders are there: the draw is dropped, its clears run */
+            for (unsigned s = 0; s < AGX_D3D12_HEAP_CS; ++s) (void)AgxD3d12OwnerSetHeap(owner, s, nullptr);
+            return clear_count ? AgxD3d12OwnerDrawWithClears(owner, nullptr, scratch->clears, clear_count, nullptr, nullptr) : S_OK;
+        }
+    }
     if (!clear_count) return AgxD3d12OwnerDraw(owner, &draw);
     UINT absorbed = 0, reason = 0;
     const HRESULT hr = AgxD3d12OwnerDrawWithClears(owner, &draw, scratch->clears, clear_count, &absorbed, &reason);
@@ -8109,6 +8495,33 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
 }
 #endif
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* EXP3286: a command the owner refuses as invalid (E_INVALIDARG) or not
+ * implemented (E_NOTIMPL) is left out and the rest of the execution runs: one
+ * missing draw, not a removed device. The owner refuses before it records the
+ * command and drops what it staged for it (AgxD3d12OwnerCommandRefused); every
+ * other failure, and a faulted context, still ends the execution.
+ * APPLE_AGX_D3D12_STRICT_REPLAY=1 (probes, conformance runs) ends it at the
+ * first refusal, so that a command left out cannot pass a test. */
+static bool StrictReplay() {
+    static const bool strict = [] {
+        char value[2] = {};
+        return GetEnvironmentVariableA("APPLE_AGX_D3D12_STRICT_REPLAY", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    return strict;
+}
+static bool CommandSkippable(AGX_D3D12_OWNER *owner, HRESULT hr) {
+    return (hr == E_INVALIDARG || hr == E_NOTIMPL) && !StrictReplay() && AgxD3d12OwnerCommandRefused(owner);
+}
+/* reject-d3d12-command {list (or indirect record), command, kind, commands,
+ * 1 left out, refusals so far} (ReceiptDue). True: the replay goes on. */
+static bool CommandRefused(AGX_D3D12_OWNER *owner, HRESULT hr, UINT list, UINT index, UINT kind, UINT commands) {
+    static volatile LONG refusals;
+    const bool skip = CommandSkippable(owner, hr);
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&refusals));
+    const UINT refused[] = {list, index, kind, commands, skip ? 1u : 0u, count};
+    if (!skip || ReceiptDue(count)) AdmissionUmdDiagnostic("reject-d3d12-command", hr, refused, 6);
+    return skip;
+}
 /* C31: one CPU-expanded ExecuteIndirect. The scratch list starts as the
  * recorded state; records apply their arguments in order and each one's
  * draw or dispatch is recorded on the scratch list and replayed at once. */
@@ -8205,6 +8618,11 @@ static HRESULT ReplayIndirectExpand(AGX_D3D12_OWNER *owner, const AgxD3d12Comman
                     hr = ReplayDispatch(owner, command.dispatch);
                     ++drawn;
                 }
+                if (FAILED(hr) && CommandRefused(owner, hr, i, c, static_cast<UINT>(command.kind), scratch->commands)) {
+                    hr = S_OK; /* the other records still run */
+                    --drawn;
+                    ++skipped;
+                }
             }
         }
         if (scratch && scratch->command) HeapFree(GetProcessHeap(), 0, scratch->command);
@@ -8231,9 +8649,43 @@ static unsigned ReplayTimingBucket(UINT kind) {
     }
 }
 #endif
-static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3D12DDI_HCOMMANDLIST *lists) {
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+/* Predication (D3D12 "Predication"): true when the replay is done with this
+ * command -- a SetPredication, or a command *Off stops. The value is read on
+ * the CPU like a counted ExecuteIndirect's (C31): the read submits and waits
+ * for the work before it that writes the buffer, so it is the value at this
+ * point of the queue, and later writes do not change it. "Equal to the
+ * operation" is not performed. Queries, WriteBufferImmediate, AtomicCopyBuffer
+ * and ResolveSubresourceRegion are not among the operations that can be
+ * predicated. Receipt measure-d3d12-predication {op, low, high, stopped,
+ * reads so far} (ReceiptDue; a failed read always). */
+static bool PredicationStep(AGX_D3D12_OWNER *owner, const AgxD3d12Command &command, bool job, bool *off, HRESULT *hr) {
+    if (command.kind != kCommandPredicate)
+        return *off && command.kind != kCommandQuery && !command.unpredicated;
+    const AgxD3d12Predicate &p = command.predicate;
+    *off = false;
+    if (!p.heap) return true;
+    UINT64 value = 0;
+    AGX_D3D12_BUFFER buffer = HeapBuffer(p.heap);
+    AgxD3d12OwnerUploadBoundary(owner, 0); /* rc94: deferred upload copies first */
+    if (job) AgxD3d12OwnerJobCommand(command.kind);
+    *hr = AgxD3d12OwnerReadBuffer(owner, &buffer, p.offset, sizeof(value), &value);
+    if (job) AgxD3d12OwnerJobCommand(0);
+    *off = (value == 0) == (p.op == D3D12DDI_PREDICATION_OP_EQUAL_ZERO);
+    static volatile LONG reads;
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&reads));
+    const UINT receipt[] = {p.op, static_cast<UINT>(value), static_cast<UINT>(value >> 32), *off ? 1u : 0u, count};
+    if (FAILED(*hr) || ReceiptDue(count))
+        AdmissionUmdDiagnostic(FAILED(*hr) ? "reject-d3d12-predication" : "measure-d3d12-predication", *hr, receipt, 5);
+    return true;
+}
+#endif
+/* wait_context: where the wait for the submission goes, the queue's own context without one */
+static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
+                               HANDLE wait_context = nullptr) {
 #ifndef APPLE_AGX_D3D12_NATIVE_OWNER
     (void)queue;
+    (void)wait_context;
 #endif
     UINT commands = 0;
     HRESULT hr = S_OK;
@@ -8283,7 +8735,12 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
         AgxD3d12OptionalBinds pending = {}; /* C27/C37 */
         UINT deferred_first = 0, deferred_end = 0, deferred_draw = 0; /* rc76: clears the draw at deferred_draw runs */
+        /* EXP3286: a refused draw may have lost clears it was to run, so its
+         * run is replayed once more from the first clear, each on its own */
+        UINT run_first = 0, plain_end = 0;
+        AgxD3d12OptionalBinds run_pending = {};
         UINT job_barrier = 0; /* OV1 receipt-only: the next list->job_barriers entry */
+        bool predicated = false; /* SetPredication stops the commands; a list starts without */
         for (UINT c = 0; SUCCEEDED(hr) && c < list->commands; ++c) {
             const AgxD3d12Command &command = list->command[c];
             for (; job_barrier < list->job_barrier_count && list->job_barriers[job_barrier].position <= c; ++job_barrier) {
@@ -8302,11 +8759,15 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             device = list->device;
             auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
             AgxD3d12OwnerRefCommand(owner,i,c+1);
+            if (PredicationStep(owner, command, job_receipt, &predicated, &hr)) {
+                AgxD3d12CopyRunsBreak(runs);
+                continue;
+            }
             /* rc94: deferred upload copies stay ahead of every other command */
             AgxD3d12OwnerUploadBoundary(owner, command.kind == kCommandDispatch ? 1 : 0);
             if ((command.kind == kCommandClear || command.kind == kCommandClearDepth) && c >= deferred_end) {
                 UINT draw_index = 0;
-                UINT run = ClearAbsorbEnabled() ? DeferredClearRun(list, c, &draw_index) : 0u;
+                UINT run = ClearAbsorbEnabled() && c >= plain_end ? DeferredClearRun(list, c, &draw_index) : 0u;
                 /* the draw takes them through its scratch: no scratch, no deferral */
                 if (run && !draw_scratch) draw_scratch = NewDrawScratch();
                 if (!draw_scratch) run = 0;
@@ -8314,6 +8775,8 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                     deferred_first = c;
                     deferred_end = c + run;
                     deferred_draw = draw_index;
+                    run_first = c;
+                    run_pending = pending;
                     absorb.deferred += run;
                 } else {
                     ++absorb.immediate;
@@ -8335,6 +8798,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                          command.kind != kCommandDsBind)
                     AgxD3d12CopyRunsBreak(runs); /* every other command does GPU work */
             }
+            bool ran_clears = false;
             if (c >= deferred_first && c < deferred_end) {
                 /* rc76: replayed by the draw at deferred_draw (AgxD3d12OwnerDrawWithClears) */
             } else if (command.kind == kCommandCopy) {
@@ -8354,7 +8818,11 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
             } else if (command.kind == kCommandTextureRegionCopy) {
                 const AgxD3d12TextureRegionCopy &rc = command.region_copy;
                 AGX_D3D12_BUFFER dst = HeapBuffer(rc.dst), src = HeapBuffer(rc.src);
-                if (rc.whole_levels) {
+                if (rc.planar) {
+                    const AGX_D3D12_PLANE_POINT to = {&dst, rc.dst_level, rc.dst_layer, rc.dst_x, rc.dst_y, rc.dst_plane};
+                    const AGX_D3D12_PLANE_POINT from = {&src, rc.src_level, rc.src_layer, rc.src_x, rc.src_y, rc.src_plane};
+                    hr = AgxD3d12OwnerCopyPlane(owner, &to, &from, rc.width, rc.height);
+                } else if (rc.whole_levels) {
                     for (UINT level = 0; SUCCEEDED(hr) && level < rc.whole_levels; ++level) {
                         const UINT w = rc.width >> level ? rc.width >> level : 1u, h = rc.height >> level ? rc.height >> level : 1u;
                         hr = AgxD3d12OwnerCopyTextureRegion(owner, &dst, level, 0, 0, 0, &src, level, 0, 0, 0, w, h, rc.volume ? (rc.layers>>level ? rc.layers>>level:1u):rc.layers);
@@ -8376,12 +8844,16 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 const AgxD3d12Resolve &r = command.resolve;
                 AGX_D3D12_BUFFER dst = HeapBuffer(r.dst), src = HeapBuffer(r.src);
                 const AGX_D3D12_RESOLVE_REGION region = {r.dst_x, r.dst_y, r.src_x, r.src_y, r.width, r.height};
-                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, &src, r.src_layer, r.format,
-                                          r.width ? &region : nullptr);
+                hr = AgxD3d12OwnerResolve(owner, &dst, r.dst_level, r.dst_layer, r.dst_plane, &src, r.src_layer,
+                                          r.src_plane, r.format, r.width ? &region : nullptr,
+                                          r.mode == D3D12DDI_RESOLVE_MODE_MIN   ? AgxD3d12ResolveMin
+                                          : r.mode == D3D12DDI_RESOLVE_MODE_MAX ? AgxD3d12ResolveMax
+                                                                                : AgxD3d12ResolveAverage);
             } else if (TakeOptionalBind(command, &pending)) { /* C27/C37: consumed by the next draw */
             } else if (command.kind == kCommandDraw) {
                 if (!draw_scratch) draw_scratch = NewDrawScratch();
                 if (deferred_end > deferred_first && c == deferred_draw) {
+                    ran_clears = true;
                     hr = ReplayDraw(owner, command.draw, DrawOptionalBinds(command.draw, pending), draw_scratch,
                                     &list->command[deferred_first], deferred_end - deferred_first, &absorb);
                     deferred_first = deferred_end = 0;
@@ -8436,13 +8908,25 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                 copy.Pitch = tc.pitch;
                 copy.SlicePitch = tc.slice_pitch;
                 copy.ToBuffer = tc.to_buffer;
+                copy.Plane = tc.plane;
                 hr = AgxD3d12OwnerCopyTexture(owner, &copy);
             } else {
                 hr = ReplayDispatch(owner, command.dispatch);
             }
             if (job_command) AgxD3d12OwnerJobCommand(0);
+            const bool accepted = SUCCEEDED(hr);
+            if (!accepted && ran_clears && CommandSkippable(owner, hr)) {
+                /* a clear runs twice to the same effect: nothing drew since */
+                hr = S_OK;
+                pending = run_pending;
+                plain_end = c;
+                c = run_first - 1u; /* ++c */
+                continue;
+            }
+            /* name the command; the replay stops here or goes on without it */
+            if (!accepted && CommandRefused(owner, hr, i, c, static_cast<UINT>(command.kind), list->commands)) hr = S_OK;
             /* OV3: the draw's render batch takes the deferred resolve copies */
-            if (SUCCEEDED(hr) && (command.kind == kCommandDraw || command.kind == kCommandIndirectExpand))
+            if (accepted && (command.kind == kCommandDraw || command.kind == kCommandIndirectExpand))
                 AgxD3d12OwnerResolveAfterDraw(owner);
             if (measure) {
                 LARGE_INTEGER command_end;
@@ -8476,11 +8960,10 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
     if (SUCCEEDED(hr) && device && device->owner) {
         auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
         hr = queue && queue->gpu_wait
-                 ? AgxD3d12OwnerSubmitForQueue(owner, queue->context)
+                 ? AgxD3d12OwnerSubmitForQueue(owner, wait_context ? wait_context : queue->context)
                  : AgxD3d12OwnerSubmitAndWait(owner);
     }
-    if (FAILED(hr) && device && device->callbacks && device->callbacks->pfnSetErrorCb)
-        device->callbacks->pfnSetErrorCb(device->runtime, hr);
+    if (FAILED(hr)) SetDeviceError(device, hr);
     /* OV2 cross-execution (receipt): the execution is over and submitted */
     if (job_receipt)
         AgxD3d12OwnerJobCrossEnd(queue && queue->device ? static_cast<AGX_D3D12_OWNER *>(queue->device->owner) : nullptr,
@@ -8545,6 +9028,478 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
 #endif
     return hr;
 }
+#if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+/* C84: work of an Execute starts only after the waits its queue has taken.
+ *
+ * The runtime puts ID3D12CommandQueue::Wait on the queue's kernel context and does not tell the driver; the owner
+ * submits every queue's work on its own context, so nothing held it back. A wait on the owner context is no cure: it
+ * would also hold the other queues, and with them perhaps the work that ends the wait.
+ *
+ * Bridge, per queue: each Execute, Present and tile mapping signals a private monitored fence on the queue context (ingress). It
+ * passes when everything the queue took before has passed. Passed at once and nothing pending: today's path.
+ * Otherwise the lists are copied (a list may be Reset as soon as Execute returns) into the queue's FIFO
+ * (agx_d3d12_ingress_gate.h), the queue context waits for a second private fence (egress), so that the runtime's next
+ * Signal or Present on the queue follows the deferred work, and the call returns. The queue's worker, woken by the OS
+ * when the ingress passes, replays the entry as Execute does; its submission's wait and the egress signal go on a
+ * context of the device that no runtime wait can hold. No CPU wait anywhere in the application's thread.
+ *
+ * When: only in a process that has opened a texture of another device or process (OpenHeapAndResource; textures are
+ * all this driver shares), from the queue's next Execute on. The swapchain's buffer release is a wait on the queue as
+ * well, taken every frame, so without that condition every game would pay for it. In such a process the ingress signal
+ * stands behind the queue's own earlier GPU work: replay no longer overlaps it, as with APPLE_AGX_D3D12_GPU_WAIT=0.
+ * APPLE_AGX_D3D12_QUEUE_INGRESS: absent as described, 0 off, 2 always. */
+struct AgxD3d12Ingress {
+    SRWLOCK lock; /* the gate only; never held across a wait, a replay or a runtime callback */
+    AgxC2Gate gate;
+    HANDLE wake, stop, worker;
+    HANDLE egress_context;
+    D3DKMT_HANDLE ingress_fence, egress_fence;
+    const volatile UINT64 *ingress_value; /* the OS's mapping of the completed value */
+    UINT64 ingress;  /* last value signalled */
+    UINT64 sequence; /* Execute and Present calls */
+};
+struct AgxD3d12IngressLists {
+    UINT count;
+    UINT64 bytes;
+    D3D12DDI_HCOMMANDLIST handle[1];
+};
+enum : UINT {
+    kIngressRemovedDrop = 1, kIngressShutdownDrop = 2, kIngressArmReplay = 3, kIngressSignalRefused = 4,
+    kIngressNoMemory = 5, kIngressFull = 6, kIngressEgressWait = 7, kIngressRemoved = 8, kIngressReplay = 9,
+    kIngressEgressSignal = 10, kIngressWorkerWait = 11
+};
+static UINT IngressMode() {
+    static const UINT mode = [] {
+        char option[2] = {};
+        if (GetEnvironmentVariableA("APPLE_AGX_D3D12_QUEUE_INGRESS", option, sizeof(option)) != 1) return 1u;
+        return option[0] == '0' ? 0u : option[0] == '2' ? 2u : 1u;
+    }();
+    return mode;
+}
+/* {reason, call, kind, ingress, egress, state}: work dropped, refused or replayed without its wait */
+static void IngressFail(UINT reason, const AgxC2Entry &e, int state, HRESULT status) {
+    const UINT values[] = {reason, static_cast<UINT>(e.sequence), e.kind, static_cast<UINT>(e.ingress),
+                           static_cast<UINT>(e.egress), static_cast<UINT>(state)};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-fail", status, values, 6);
+}
+static void IngressFreeLists(AgxD3d12IngressLists *lists) {
+    if (!lists) return;
+    for (UINT i = 0; i < lists->count; ++i) {
+        auto *list = static_cast<AgxD3d12CommandList *>(lists->handle[i].pDrvPrivate);
+        if (!list) continue;
+        FreeViewportSets(list);
+        if (list->command) HeapFree(GetProcessHeap(), 0, list->command);
+        if (list->indirect_states) HeapFree(GetProcessHeap(), 0, list->indirect_states);
+        if (list->job_barriers) HeapFree(GetProcessHeap(), 0, list->job_barriers);
+        HeapFree(GetProcessHeap(), 0, list);
+    }
+    HeapFree(GetProcessHeap(), 0, lists);
+}
+template<class T> static bool IngressCopy(T **to, const T *from, UINT count, UINT64 *total) {
+    *to = nullptr;
+    if (!from || !count) return true;
+    const SIZE_T bytes = static_cast<SIZE_T>(count) * sizeof(T);
+    *to = static_cast<T *>(HeapAlloc(GetProcessHeap(), 0, bytes));
+    if (!*to) return false;
+    memcpy(*to, from, bytes);
+    *total += bytes;
+    return true;
+}
+/* The list as recorded now, with its own copy of everything a Reset frees. */
+static bool IngressCopyList(AgxD3d12CommandList *to, const AgxD3d12CommandList *from, UINT64 *total) {
+    memcpy(to, from, sizeof(*to));
+    to->command = nullptr;
+    to->indirect_states = nullptr;
+    to->job_barriers = nullptr;
+    to->viewport_set = to->viewport_sets = nullptr;
+    to->bundle = nullptr; /* ExecuteBundle recorded its commands into the list */
+    to->bundle_bytes = to->bundle_capacity = 0;
+    to->replay = 1; /* its runtime handle may be gone: no list errors through it */
+    *total += sizeof(*to);
+    if (!IngressCopy(&to->command, from->command, from->commands, total) ||
+        !IngressCopy(&to->indirect_states, from->indirect_states, from->indirect_state_count, total) ||
+        !IngressCopy(&to->job_barriers, from->job_barriers, from->job_barrier_count, total))
+        return false;
+    to->capacity = to->commands;
+    to->indirect_state_capacity = to->indirect_state_count;
+    to->job_barrier_capacity = to->job_barrier_count;
+    /* viewports 1..15 belong to the list: draws and indirect states name the copies */
+    for (const AgxD3d12ViewportSet *set = from->viewport_sets; set; set = set->next) {
+        AgxD3d12ViewportSet *copy = nullptr;
+        if (!IngressCopy(&copy, set, 1u, total)) return false;
+        copy->next = to->viewport_sets;
+        to->viewport_sets = copy;
+        for (UINT c = 0; c < to->commands; ++c)
+            if (to->command[c].kind == kCommandDraw && to->command[c].draw.viewport_set == set)
+                to->command[c].draw.viewport_set = copy;
+        for (UINT s = 0; s < to->indirect_state_count; ++s)
+            if (to->indirect_states[s].list.viewport_set == set) to->indirect_states[s].list.viewport_set = copy;
+    }
+    return true;
+}
+static AgxD3d12IngressLists *IngressCopyLists(UINT count, const D3D12DDI_HCOMMANDLIST *lists) {
+    const SIZE_T bytes = offsetof(AgxD3d12IngressLists, handle) + static_cast<SIZE_T>(count) * sizeof(D3D12DDI_HCOMMANDLIST);
+    auto *copy = static_cast<AgxD3d12IngressLists *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes));
+    if (!copy) return nullptr;
+    copy->count = count;
+    for (UINT i = 0; i < count; ++i) {
+        auto *to = static_cast<AgxD3d12CommandList *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12CommandList)));
+        copy->handle[i].pDrvPrivate = to;
+        if (!to || !IngressCopyList(to, static_cast<const AgxD3d12CommandList *>(lists[i].pDrvPrivate), &copy->bytes)) {
+            IngressFreeLists(copy);
+            return nullptr;
+        }
+    }
+    return copy;
+}
+static HRESULT IngressSignalGpu(AgxD3d12Device *device, HANDLE context, D3DKMT_HANDLE fence, UINT64 value) {
+    D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU signal = {};
+    signal.hContext = context;
+    signal.ObjectCount = 1;
+    signal.ObjectHandleArray = &fence;
+    signal.MonitoredFenceValueArray = &value;
+    return device->kernel->pfnSignalSynchronizationObjectFromGpuCb(device->runtime.handle, &signal);
+}
+/* for work that will not run: the queue context never stays blocked on it */
+static HRESULT IngressSignalCpu(AgxD3d12Device *device, D3DKMT_HANDLE fence, UINT64 value) {
+    D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMCPU signal = {};
+    signal.ObjectCount = 1;
+    signal.ObjectHandleArray = &fence;
+    signal.FenceValueArray = &value;
+    return device->kernel->pfnSignalSynchronizationObjectFromCpuCb(device->runtime.handle, &signal);
+}
+static void IngressRelease(const AgxC2Entry &e) {
+    if (e.kind == AGX_C2_KIND_EXECUTE) IngressFreeLists(static_cast<AgxD3d12IngressLists *>(e.payload));
+    if (e.kind == AGX_C2_KIND_TILES) FreeTileWork(static_cast<AgxTileWork *>(e.payload));
+    if (e.event) CloseHandle(static_cast<HANDLE>(e.event));
+}
+/* Takes the head without replaying it; false when the FIFO is empty.
+ * Device removed: every fence passes and the application learns of it, so the queue context is released as well.
+ * Queue destroyed (the application may do that only after its work has finished): the head stands behind a wait of the
+ * runtime, or unfinished GPU work, on the queue context. The work never ran, so nothing says it did: the egress stays
+ * unsignalled and the runtime's own signals behind it go with the context, as they do for a plain unfinished wait. */
+static bool IngressDrop(AgxD3d12CommandQueue *queue, UINT reason) {
+    AgxD3d12Ingress *in = queue->ingress;
+    AgxC2Entry e = {};
+    AcquireSRWLockExclusive(&in->lock);
+    const int taken = agx_c2_take(&in->gate, &e);
+    const int state = in->gate.state;
+    ReleaseSRWLockExclusive(&in->lock);
+    if (!taken) return false;
+    IngressFail(reason, e, state, reason == kIngressRemovedDrop
+                                      ? IngressSignalCpu(queue->device, in->egress_fence, e.egress) : S_FALSE);
+    IngressRelease(e);
+    return true;
+}
+/* Execute's own sequence, on the worker */
+static HRESULT IngressReplay(AgxD3d12CommandQueue *queue, const AgxC2Entry &e) {
+    auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
+    if (!owner) return E_INVALIDARG;
+    HRESULT hr = S_OK;
+    const int wait_profile = AdmissionUmdWaitExecuteBegin();
+    {
+        AgxUmdWaitScope lock_timing(AgxWaitOwnerLock);
+        AgxD3d12OwnerLock(owner);
+    }
+    if (e.kind == AGX_C2_KIND_EXECUTE) {
+        const auto *lists = static_cast<const AgxD3d12IngressLists *>(e.payload);
+        AgxD3d12OwnerMeasureHeapStaging(owner, TRUE);
+        AgxD3d12OwnerStageUploads(owner);
+        hr = ReplayAndSubmit(queue, lists->count, lists->handle, queue->ingress->egress_context);
+        AgxD3d12OwnerMeasureHeapStaging(owner, FALSE);
+    } else if (e.kind == AGX_C2_KIND_TILES) {
+        hr = RunTileWork(owner, *static_cast<const AgxTileWork *>(e.payload));
+        if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+    } else {
+        /* the Present's own owner work (conversion, resolve) */
+        UINT allocation = 0;
+        hr = AgxD3d12OwnerPreparePresent(owner, e.payload, &allocation);
+        if (SUCCEEDED(hr))
+            hr = queue->gpu_wait ? AgxD3d12OwnerSubmitForQueue(owner, queue->ingress->egress_context)
+                                 : AgxD3d12OwnerSubmitAndWait(owner);
+        if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+    }
+    AgxD3d12OwnerUnlock(owner);
+    if (wait_profile) AdmissionUmdWaitExecuteEnd(hr);
+    return hr;
+}
+static DWORD WINAPI IngressWorker(void *context) {
+    auto *queue = static_cast<AgxD3d12CommandQueue *>(context);
+    AgxD3d12Ingress *in = queue->ingress;
+    t_ingress_worker = true; /* SetDeviceError */
+    LARGE_INTEGER hz = {};
+    QueryPerformanceFrequency(&hz);
+    for (;;) {
+        AgxC2Entry head = {};
+        UINT ended = 0;
+        const bool stop = WaitForSingleObject(in->stop, 0) == WAIT_OBJECT_0;
+        const UINT64 completed = *in->ingress_value;
+        AcquireSRWLockExclusive(&in->lock);
+        if (stop) (void)agx_c2_stop(&in->gate); /* only what has passed still runs */
+        const int step = agx_c2_step(&in->gate, completed, &head, &ended);
+        ReleaseSRWLockExclusive(&in->lock);
+        if (step == AGX_C2_STEP_EXIT || (stop && step == AGX_C2_STEP_SLEEP)) break;
+        if (step == AGX_C2_STEP_DROP) {
+            (void)IngressDrop(queue, kIngressRemovedDrop);
+            continue;
+        }
+        if (step == AGX_C2_STEP_SLEEP || step == AGX_C2_STEP_WAIT) {
+            const HANDLE wait[3] = {in->stop, in->wake, static_cast<HANDLE>(head.event)};
+            const DWORD count = step == AGX_C2_STEP_WAIT && head.event ? 3u : 2u;
+            if (WaitForMultipleObjects(count, wait, FALSE, INFINITE) == WAIT_FAILED) {
+                IngressFail(kIngressWorkerWait, head, step, HRESULT_FROM_WIN32(GetLastError()));
+                Sleep(1);
+            }
+            continue;
+        }
+        LARGE_INTEGER start = {}, end = {};
+        QueryPerformanceCounter(&start);
+        const HRESULT hr = IngressReplay(queue, head);
+        QueryPerformanceCounter(&end);
+        const bool removed = hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DEVICE_RESET;
+        /* The egress stands behind the submission's own wait on the same context; that of a failed replay behind the
+         * entries before it, which may still be on the GPU: signalled from the CPU it would pass them, and their own
+         * signals would set the fence back. The CPU lets the queue go only when the context cannot. */
+        HRESULT egress = removed ? hr : IngressSignalGpu(queue->device, in->egress_context, in->egress_fence, head.egress);
+        if (FAILED(hr) && FAILED(egress)) egress = IngressSignalCpu(queue->device, in->egress_fence, head.egress);
+        AcquireSRWLockExclusive(&in->lock);
+        (void)agx_c2_replayed(&in->gate, removed ? 1 : 0, &ended);
+        const UINT pending = in->gate.count;
+        const int state = in->gate.state;
+        ReleaseSRWLockExclusive(&in->lock);
+        /* {call, kind, us from the call to its replay, us of the replay, still pending} */
+        const LONGLONG ticks = hz.QuadPart ? hz.QuadPart : 1;
+        const UINT values[] = {static_cast<UINT>(head.sequence), head.kind,
+                               static_cast<UINT>((start.QuadPart - static_cast<LONGLONG>(head.qpc)) * 1000000 / ticks),
+                               static_cast<UINT>((end.QuadPart - start.QuadPart) * 1000000 / ticks), pending};
+        AdmissionUmdDiagnostic("measure-d3d12-ingress-replay", hr, values, 5);
+        if (head.flags & (AGX_C2_ENTRY_ARM_FAILED | AGX_C2_ENTRY_NO_INGRESS)) IngressFail(kIngressArmReplay, head, state, S_OK);
+        if (FAILED(hr)) IngressFail(kIngressReplay, head, state, hr);
+        if (FAILED(egress)) {
+            IngressFail(kIngressEgressSignal, head, state, egress);
+            ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, egress);
+        }
+        IngressRelease(head);
+    }
+    while (IngressDrop(queue, kIngressShutdownDrop)) {} /* their waits have not passed */
+    return 0;
+}
+static HRESULT IngressCreateFence(AgxD3d12Device *device, D3DKMT_HANDLE *fence, const volatile UINT64 **value) {
+    D3DDDICB_CREATESYNCHRONIZATIONOBJECT2 create = {};
+    create.Info.Type = D3DDDI_MONITORED_FENCE;
+    create.Info.MonitoredFence.EngineAffinity = 1;
+    const HRESULT hr = device->kernel->pfnCreateSynchronizationObject2Cb(device->runtime.handle, &create);
+    if (FAILED(hr)) return hr;
+    *fence = create.hSyncObject;
+    if (value) *value = static_cast<const volatile UINT64 *>(create.Info.MonitoredFence.FenceValueCPUVirtualAddress);
+    return create.hSyncObject && create.Info.MonitoredFence.FenceValueCPUVirtualAddress ? S_OK : E_FAIL;
+}
+static void IngressFree(AgxD3d12Device *device, AgxD3d12Ingress *in) {
+    if (!in) return;
+    if (in->worker) CloseHandle(in->worker);
+    if (in->wake) CloseHandle(in->wake);
+    if (in->stop) CloseHandle(in->stop);
+    const D3DKMT_HANDLE fences[] = {in->ingress_fence, in->egress_fence};
+    for (const D3DKMT_HANDLE fence : fences) {
+        if (!fence) continue;
+        D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT destroy = {};
+        destroy.hSyncObject = fence;
+        (void)device->kernel->pfnDestroySynchronizationObjectCb(device->runtime.handle, &destroy);
+    }
+    if (in->egress_context) {
+        D3DDDICB_DESTROYCONTEXT destroy = {};
+        destroy.hContext = in->egress_context;
+        (void)device->kernel->pfnDestroyContextCb(device->runtime.handle, &destroy);
+    }
+    HeapFree(GetProcessHeap(), 0, in);
+}
+/* Under the queue's admission lock. A refusal is final for the queue: it goes on as without the bridge (receipt). */
+static void IngressStart(AgxD3d12CommandQueue *queue) {
+    AgxD3d12Device *device = queue->device;
+    const D3DDDI_DEVICECALLBACKS *k = device->kernel;
+    AgxD3d12Ingress *in = nullptr;
+    HRESULT hr = k && k->pfnCreateContextVirtualCb && k->pfnDestroyContextCb && k->pfnCreateSynchronizationObject2Cb &&
+                         k->pfnDestroySynchronizationObjectCb && k->pfnSignalSynchronizationObjectFromGpuCb &&
+                         k->pfnSignalSynchronizationObjectFromCpuCb && k->pfnWaitForSynchronizationObjectFromCpuCb &&
+                         k->pfnWaitForSynchronizationObjectFromGpuCb
+                     ? S_OK : E_NOINTERFACE;
+    if (SUCCEEDED(hr)) {
+        in = static_cast<AgxD3d12Ingress *>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(AgxD3d12Ingress)));
+        if (!in) hr = E_OUTOFMEMORY;
+    }
+    if (SUCCEEDED(hr)) {
+        ADMISSION_WIN32_CONTEXT_CREATE contract = {};
+        contract.Magic = ADMISSION_WIN32_CONTEXT_MAGIC;
+        contract.Version = ADMISSION_WIN32_CONTEXT_VERSION;
+        contract.Bytes = sizeof(contract);
+        contract.Generation = device->generation;
+        D3DDDICB_CREATECONTEXTVIRTUAL context = {};
+        context.EngineAffinity = 1;
+        context.pPrivateDriverData = &contract;
+        context.PrivateDriverDataSize = sizeof(contract);
+        /* the device's, not the queue's: the runtime's waits never reach it */
+        hr = k->pfnCreateContextVirtualCb(device->runtime.handle, &context);
+        if (SUCCEEDED(hr) && !context.hContext) hr = E_FAIL;
+        if (SUCCEEDED(hr)) in->egress_context = context.hContext;
+    }
+    if (SUCCEEDED(hr)) hr = IngressCreateFence(device, &in->ingress_fence, &in->ingress_value);
+    if (SUCCEEDED(hr)) hr = IngressCreateFence(device, &in->egress_fence, nullptr);
+    if (SUCCEEDED(hr)) {
+        InitializeSRWLock(&in->lock);
+        in->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        in->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        queue->ingress = in; /* the worker reads it */
+        if (in->wake && in->stop) in->worker = CreateThread(nullptr, 0, IngressWorker, queue, 0, nullptr);
+        if (!in->worker) hr = E_OUTOFMEMORY;
+    }
+    if (FAILED(hr) && in) {
+        queue->ingress = nullptr;
+        IngressFree(device, in);
+    }
+    queue->ingress_tried = true;
+    const UINT values[] = {IngressMode(), static_cast<UINT>(g_foreign_textures), queue->flags};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress", hr, values, 3);
+}
+/* An error of a worker, on the application's thread. S_OK: there is none. */
+static HRESULT IngressReportError(AgxD3d12Device *device) {
+    const HRESULT error = static_cast<HRESULT>(InterlockedExchange(&device->worker_error, S_OK));
+    if (FAILED(error)) SetDeviceError(device, error);
+    return error;
+}
+/* Queue destroy, before the queue's context goes (IngressFree after it). The worker's waits all include stop, a running
+ * replay is bounded by the owner's own timeout, and the worker never calls the runtime's error callback. */
+static void IngressStop(AgxD3d12CommandQueue *queue) {
+    AgxD3d12Ingress *in = queue->ingress;
+    if (!in) return;
+    SetEvent(in->stop);
+    WaitForSingleObject(in->worker, INFINITE);
+    /* {calls, run at once, deferred, replayed, dropped, refused, most pending} */
+    const AgxC2Gate &g = in->gate;
+    const UINT values[] = {static_cast<UINT>(in->sequence), static_cast<UINT>(g.immediate), static_cast<UINT>(g.deferred),
+                           static_cast<UINT>(g.replayed), static_cast<UINT>(g.dropped), static_cast<UINT>(g.refused),
+                           g.max_depth};
+    AdmissionUmdDiagnostic("measure-d3d12-ingress-total", S_OK, values, 7);
+    (void)IngressReportError(queue->device);
+}
+/* Arms the OS's event for a value that has not passed; a refusal leaves the entry to replay as head (receipt). */
+static void IngressArm(AgxD3d12Device *device, const AgxD3d12Ingress *in, AgxC2Entry *e) {
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HRESULT hr = E_OUTOFMEMORY;
+    if (event) {
+        D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {};
+        wait.ObjectCount = 1;
+        wait.ObjectHandleArray = &in->ingress_fence;
+        wait.FenceValueArray = &e->ingress;
+        wait.hAsyncEvent = event; /* returns at once */
+        hr = device->kernel->pfnWaitForSynchronizationObjectFromCpuCb(device->runtime.handle, &wait);
+    }
+    if (SUCCEEDED(hr)) {
+        e->flags |= AGX_C2_ENTRY_ARMED;
+        e->event = event;
+        return;
+    }
+    if (event) CloseHandle(event);
+    e->flags |= AGX_C2_ENTRY_ARM_FAILED;
+}
+/* S_FALSE: the caller runs the work now. S_OK: deferred. Otherwise the error.
+ * payload: a Present's presentation record, or an AgxTileWork, which is the bridge's unless the answer is S_FALSE. */
+static HRESULT IngressAdmit(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
+                            void *payload) {
+    AgxD3d12Device *device = queue->device;
+    AgxD3d12Ingress *in = queue->ingress;
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    AgxC2Entry e = {};
+    e.kind = kind;
+    e.payload = payload;
+    e.lists = count;
+    e.qpc = static_cast<UINT64>(now.QuadPart);
+    e.sequence = ++in->sequence;
+    e.ingress = in->ingress + 1u;
+    const HRESULT signalled = IngressSignalGpu(device, queue->context, in->ingress_fence, e.ingress);
+    if (SUCCEEDED(signalled)) in->ingress = e.ingress;
+    else {
+        e.ingress = in->ingress;
+        e.flags |= AGX_C2_ENTRY_NO_INGRESS;
+    }
+    const UINT64 completed = *in->ingress_value;
+    AcquireSRWLockExclusive(&in->lock);
+    /* a refused signal tells nothing: at once when nothing is pending, else behind it */
+    int admit = agx_c2_admit(&in->gate, completed, SUCCEEDED(signalled) ? e.ingress : 0u);
+    if (admit == AGX_C2_ADMIT_IMMEDIATE) agx_c2_immediate(&in->gate);
+    if (admit == AGX_C2_ADMIT_REMOVED) (void)agx_c2_remove(&in->gate);
+    int state = in->gate.state;
+    ReleaseSRWLockExclusive(&in->lock);
+    if (admit == AGX_C2_ADMIT_IMMEDIATE) {
+        if (FAILED(signalled)) IngressFail(kIngressSignalRefused, e, state, signalled);
+        return S_FALSE;
+    }
+    HRESULT hr = S_OK;
+    UINT reason = 0;
+    UINT64 bytes = 0;
+    if (admit == AGX_C2_ADMIT_REMOVED || admit == AGX_C2_ADMIT_STOPPED) {
+        hr = DXGI_ERROR_DEVICE_REMOVED;
+        reason = kIngressRemoved;
+    } else if (kind == AGX_C2_KIND_EXECUTE) {
+        AgxD3d12IngressLists *copy = IngressCopyLists(count, lists);
+        e.payload = copy;
+        if (copy) bytes = copy->bytes;
+        else {
+            hr = E_OUTOFMEMORY;
+            reason = kIngressNoMemory;
+        }
+    }
+    bool pushed = false;
+    if (SUCCEEDED(hr)) {
+        if (SUCCEEDED(signalled)) {
+            if (agx_c2_passed(completed, e.ingress)) e.flags |= AGX_C2_ENTRY_PASSED;
+            else IngressArm(device, in, &e);
+        }
+        AcquireSRWLockExclusive(&in->lock);
+        pushed = agx_c2_push(&in->gate, &e) != 0;
+        state = in->gate.state;
+        ReleaseSRWLockExclusive(&in->lock);
+        if (!pushed) {
+            hr = state == AGX_C2_REMOVED ? DXGI_ERROR_DEVICE_REMOVED : E_OUTOFMEMORY;
+            reason = kIngressFull;
+        } else {
+            hr = AgxD3d12QueueWaitForOwner(device->kernel, device->runtime.handle, queue->context, in->egress_fence, e.egress);
+            if (hr != S_OK) {
+                /* the application's fence would pass before the work */
+                if (SUCCEEDED(hr)) hr = E_FAIL;
+                reason = kIngressEgressWait;
+            }
+            /* {call, kind, ingress, pending with this one, lists, KiB copied} */
+            const UINT values[] = {static_cast<UINT>(e.sequence), e.kind, static_cast<UINT>(e.ingress), e.depth, count,
+                                   static_cast<UINT>(bytes >> 10)};
+            AdmissionUmdDiagnostic("measure-d3d12-ingress-defer", hr, values, 6);
+        }
+    }
+    if (!pushed) IngressRelease(e);
+    SetEvent(in->wake);
+    if (reason) IngressFail(reason, e, state, hr);
+    return hr;
+}
+/* The one test in Execute and Present of every other process. */
+static bool IngressWanted(const AgxD3d12CommandQueue *queue) {
+    return queue->ingress || queue->device->worker_error || (!queue->ingress_tried && IngressMode() && (g_foreign_textures || IngressMode() == 2u));
+}
+static HRESULT IngressGate(AgxD3d12CommandQueue *queue, UINT kind, UINT count, const D3D12DDI_HCOMMANDLIST *lists,
+                           void *payload) {
+    HRESULT hr = IngressReportError(queue->device);
+    if (FAILED(hr)) {
+        if (kind == AGX_C2_KIND_TILES) FreeTileWork(static_cast<AgxTileWork *>(payload));
+        return hr;
+    }
+    /* calls on one queue from several threads: signalled and queued in one order. The worker never takes it. */
+    AcquireSRWLockExclusive(&queue->ingress_admission);
+    if (!queue->ingress && !queue->ingress_tried) IngressStart(queue);
+    hr = queue->ingress ? IngressAdmit(queue, kind, count, lists, payload) : S_FALSE;
+    ReleaseSRWLockExclusive(&queue->ingress_admission);
+    if (FAILED(hr)) ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE{queue}, hr);
+    return hr;
+}
+#endif
 /* EXP1822: one replay and its submission run under the device owner's lock,
  * so lists executed from several threads (the nBody async compute thread
  * and its render thread) never interleave on the one pipe_context. */
@@ -8563,6 +9518,9 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
             return;
         }
     }
+#ifdef APPLE_AGX_GPUVA_WINSYS
+    if (IngressWanted(queue) && IngressGate(queue, AGX_C2_KIND_EXECUTE, count, lists, nullptr) != S_FALSE) return; /* C84 */
+#endif
     auto *owner = static_cast<AGX_D3D12_OWNER *>(queue->device->owner);
     const int wait_profile = AdmissionUmdWaitExecuteBegin();
     {
@@ -9477,7 +10435,7 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0003(D3D12DDI_COMMAND_LIST_FUNCS_
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnBeginQuery, BeginQuery);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnEndQuery, EndQuery);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnResolveQueryData, ResolveQueryData);
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnSetPredication, AGX_LIST_STATE(pfnSetPredication));
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnSetPredication, SetPredication);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnIaSetTopology, Bundled<IaSetTopology>::call);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnRsSetViewports, RsSetViewports);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnRsSetScissorRects, RsSetScissorRects);
@@ -9799,11 +10757,7 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0033(D3D12DDI_COMMAND_LIST_FUNCS_
     FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0003(reinterpret_cast<D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 &>(f));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceBarrier, ResourceBarrier0022);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnPresent, Present0028);
-    /* AtomicCopyBufferUINT(64): the device's queues share one native owner, so
-     * no other GPU work runs into the middle of the copy, and list order puts
-     * the dependent copies before it. A CPU that polls a mapped destination
-     * can see the bytes of the value arrive separately. */
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, CopyBufferRegion);
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, AtomicCopyBufferRegion);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnOMSetDepthBounds, OMSetDepthBounds);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetSamplePositions, SetSamplePositions);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, ResolveSubresourceRegion);

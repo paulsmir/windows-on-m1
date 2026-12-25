@@ -79,14 +79,18 @@ _Use_decl_annotations_ NTSTATUS AdmissionCpuQueueSubmit(
   if (gdi && preempted)
     InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobDeferred]);
   if (gdi && !queued && !preempted) {
-    /* The last resort, not expected: the fence ends with the one before it. */
-    (void)AppleAgxSchedulerRejectFence(scheduler, 0u, 0u,
-                                       Args->SubmissionFenceId);
+    /* The last resort, not expected: the fence ends with the one before it,
+     * or at once. Windows took it for submitted and waits for its own
+     * completion interrupt: AdmissionSchedulerEndLostFence sends it. */
+    if (AppleAgxSchedulerRejectFence(scheduler, 0u, 0u,
+                                     Args->SubmissionFenceId))
+      Context->GdiLostFence = Args->SubmissionFenceId;
     InterlockedIncrement(&Context->GdiJobs[AdmissionGdiJobLost]);
     InterlockedExchange(&Context->GdiJobs[AdmissionGdiJobLostWhy],
                         ADMISSION_GDI_LOST_QUEUE);
     KeReleaseSpinLockFromDpcLevel(&Context->SchedulerLock);
     KeReleaseSpinLock(&Context->PagingLock, oldIrql);
+    AdmissionSchedulerEndLostFence(Context);
     return STATUS_SUCCESS;
   }
   if (preempted) {
@@ -184,6 +188,7 @@ Retry:
           : ADMISSION_PREEMPT_DISPATCH_HEAD;
 #endif
   if (fence != 0u && *dispatched == 0u &&
+      (node != 0u || Context->GdiLostReporting == 0) &&
       (InterlockedCompareExchange(&Context->PagingPending, 0, 0) == 0 ||
        Context->PagingActiveNode != node) &&
       AppleAgxSchedulerActiveFence(scheduler, 0u, 0u) == 0u &&
@@ -262,6 +267,24 @@ Retry:
       goto Retry;
     }
   }
+}
+
+_Use_decl_annotations_ BOOLEAN AdmissionGdiCpuHoldsContext(
+    ADMISSION_CONTEXT *Context, const VOID *RenderContext) {
+  const ULONGLONG token = (ULONGLONG)(ULONG_PTR)RenderContext;
+  BOOLEAN held;
+  KIRQL oldIrql;
+  ULONG i;
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  held = Context->GdiCpuBytes != 0u && Context->GdiCpuJob.ContextToken == token;
+  for (i = 0u; !held && i < Context->CpuQueueCount; ++i) {
+    const ADMISSION_CPU_PACKET *packet = &Context->CpuQueue[
+        (Context->CpuQueueHead + i) % APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
+    held = packet->Kind == ADMISSION_CPU_PACKET_GDI && packet->Bytes != 0u &&
+        packet->Data.Gdi.ContextToken == token;
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  return held;
 }
 
 _Use_decl_annotations_ void AdmissionPagingNoteEncoded(ADMISSION_CONTEXT *Context,

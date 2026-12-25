@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+import umd_slot_mock  # umd_slot_array.h is on the include path
 from test_umd_deallocated_slot_no_evict import function
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,10 +65,11 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
   D3DKMT_HANDLE KernelAllocation;
   ADMISSION_UMD_CPU_ACCESS CpuAccess;
 };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
   UINT Magic; CB *KernelCallbacks; struct {void *handle;} RuntimeDevice;
   ADMISSION_UMD_DRAW_SUBMISSION *DrawSubmission; HRESULT LastScreenError;
-  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[80];
+  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,80> ScreenBuffers;
   SRWLOCK ScreenBufferLock;
   UINT CpuAccessSnapshots;
   APPLE_AGX_U64 OwnerCookie;

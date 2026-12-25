@@ -35,6 +35,8 @@
 #include "util/format/u_format.h"
 
 #include "agx_d3d11_ddi.h"
+#include "agx_d3d11_planar.h"
+#include "agx_d3d11_video.h"
 #define AGX_DXGI_MPO_DDI_TYPES
 #include "agx_dxgi_mpo.h"
 
@@ -79,6 +81,17 @@ refuse_from(const char *origin, D3D10DDI_HDEVICE hDevice, const char *stage, HRE
    AgxSetErrorWithOrigin(hDevice, hr, origin, __LINE__);
 }
 #define refuse(...) refuse_from(__func__, __VA_ARGS__)
+
+/* For what the Create* entries share with their CalcPrivate*Size: `create` is
+ * the Create entry's name, which makes the refusal one a creation may report
+ * (AgxCreateRefusal); under a helper's name it removed the device. NULL while
+ * the runtime only asks for a size: the creation that follows reports. */
+void
+refuse_create(const char *create, D3D10DDI_HDEVICE hDevice, const char *stage, HRESULT hr, UINT detail)
+{
+   if (create)
+      refuse_from(create, hDevice, stage, hr, detail);
+}
 
 /* ----- 11.1 constant-buffer ranges, copy and update flags ----- */
 
@@ -128,6 +141,18 @@ copy_region(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT dstSub, UINT
             UINT dz, D3D10DDI_HRESOURCE hSrc, UINT srcSub, const D3D10_DDI_BOX *box,
             PFND3D10DDI_RESOURCECOPYREGION copy)
 {
+   if (AgxD3d11PlanarResource(hDst) || AgxD3d11PlanarResource(hSrc)) {
+      for (UINT p = 0; p < 2; ++p) {
+         AgxPlanarCopy plane;
+         if (!AgxD3d11PlanarCopy(p, hDst, dx, dy, hSrc, box, &plane)) {
+            refuse(hDevice, "reject-wddm2-planar-copy", E_NOTIMPL, dstSub);
+            return;
+         }
+         copy_region(hDevice, plane.dst, dstSub, plane.x, plane.y, dz, plane.src, srcSub, plane.box,
+                     copy);
+      }
+      return;
+   }
    Resource *dst = CastResource(hDst);
    if (hDst.pDrvPrivate != hSrc.pDrvPrivate || dstSub != srcSub || !dst || !dst->resource) {
       copy(hDevice, hDst, dstSub, dx, dy, dz, hSrc, srcSub, box);
@@ -219,10 +244,10 @@ RelocateDeviceFuncsWDDM2_0(D3D10DDI_HDEVICE, struct D3DWDDM2_0DDI_DEVICEFUNCS *)
 /* ----- 11.1 blend, WDDM 2.0 rasterizer ----- */
 
 bool
-blend10_1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *in, D3D10_1_DDI_BLEND_DESC *out)
+blend10_1(const char *create, D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *in, D3D10_1_DDI_BLEND_DESC *out)
 {
    if (!in) {
-      refuse(hDevice, "reject-wddm2-blend", E_INVALIDARG, 0);
+      refuse_create(create, hDevice, "reject-wddm2-blend", E_INVALIDARG, 0);
       return false;
    }
    out->AlphaToCoverageEnable = in->AlphaToCoverageEnable;
@@ -246,7 +271,7 @@ SIZE_T APIENTRY
 CalcPrivateBlendStateSize1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *desc)
 {
    D3D10_1_DDI_BLEND_DESC blend = {};
-   blend10_1(hDevice, desc, &blend);
+   blend10_1(NULL, hDevice, desc, &blend);
    return base11.pfnCalcPrivateBlendStateSize(hDevice, &blend);
 }
 
@@ -257,7 +282,7 @@ CalcPrivateBlendStateSize1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DES
  * use a logic op at once (the runtime refuses that too). Returns the
  * PIPE_LOGICOP, -1 without logic ops, -2 for a refused state. */
 static int
-logic_op(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *in)
+logic_op(const char *create, D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *in)
 {
    static const unsigned char logic_ops[16] = {
       PIPE_LOGICOP_CLEAR, PIPE_LOGICOP_SET, PIPE_LOGICOP_COPY, PIPE_LOGICOP_COPY_INVERTED,
@@ -272,7 +297,7 @@ logic_op(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *in)
       const int mine = rt.LogicOpEnable ? (int)rt.LogicOp : -1;
       if ((rt.LogicOpEnable && (rt.BlendEnable || (UINT)rt.LogicOp >= 16u)) ||
           (i && mine != op)) {
-         refuse(hDevice, "reject-wddm2-logicop", E_INVALIDARG, i);
+         refuse_create(create, hDevice, "reject-wddm2-logicop", E_INVALIDARG, i);
          return -2;
       }
       op = mine;
@@ -285,9 +310,9 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *desc,
                   D3D10DDI_HBLENDSTATE hState, D3D10DDI_HRTBLENDSTATE hRTState)
 {
    D3D10_1_DDI_BLEND_DESC blend = {};
-   if (!blend10_1(hDevice, desc, &blend))
+   if (!blend10_1(__func__, hDevice, desc, &blend))
       return;
-   const int op = logic_op(hDevice, desc);
+   const int op = logic_op(__func__, hDevice, desc);
    if (op == -2)
       return;
    if (op == -1) {
@@ -308,7 +333,7 @@ CreateBlendState1(D3D10DDI_HDEVICE hDevice, const D3D11_1_DDI_BLEND_DESC *desc,
 }
 
 bool
-rasterizer10(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDI_RASTERIZER_DESC *in,
+rasterizer10(const char *create, D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDI_RASTERIZER_DESC *in,
              D3D10_DDI_RASTERIZER_DESC *out)
 {
    /* No conservative rasterization tier is reported. EXP1324: a forced
@@ -321,7 +346,7 @@ rasterizer10(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDI_RASTERIZER_DESC *in,
    if (!in || (in->ForcedSampleCount > 1u && in->ForcedSampleCount != 4u &&
                in->ForcedSampleCount != 8u && in->ForcedSampleCount != 16u) ||
        in->ConservativeRasterizationMode != D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_OFF) {
-      refuse(hDevice, "reject-wddm2-rasterizer", E_NOTIMPL, in ? in->ForcedSampleCount : 0u);
+      refuse_create(create, hDevice, "reject-wddm2-rasterizer", E_NOTIMPL, in ? in->ForcedSampleCount : 0u);
       return false;
    }
    out->FillMode = in->FillMode;
@@ -342,7 +367,7 @@ CalcPrivateRasterizerStateSizeWDDM2_0(D3D10DDI_HDEVICE hDevice,
                                       const D3DWDDM2_0DDI_RASTERIZER_DESC *desc)
 {
    D3D10_DDI_RASTERIZER_DESC rs = {};
-   rasterizer10(hDevice, desc, &rs);
+   rasterizer10(NULL, hDevice, desc, &rs);
    return base11.pfnCalcPrivateRasterizerStateSize(hDevice, &rs);
 }
 
@@ -351,7 +376,7 @@ CreateRasterizerStateWDDM2_0(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDI_RASTE
                              D3D10DDI_HRASTERIZERSTATE hState, D3D10DDI_HRTRASTERIZERSTATE hRTState)
 {
    D3D10_DDI_RASTERIZER_DESC rs = {};
-   if (!rasterizer10(hDevice, desc, &rs))
+   if (!rasterizer10(__func__, hDevice, desc, &rs))
       return;
    base11.pfnCreateRasterizerState(hDevice, &rs, hState, hRTState);
    /* FL 11_1: the forced count the draws' TIR variants use */
@@ -480,14 +505,14 @@ CheckMultisampleQualityLevelsWDDM1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT forma
 }
 
 /* ----- WDDM 2.0 views and queries (plane slices only on planar formats,
- * which are not supported) ----- */
+ * whose views the format places: agx_d3d11_planar.cpp) ----- */
 
 bool
-srv11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW *in,
+srv11(const char *create, D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW *in,
       D3D11DDIARG_CREATESHADERRESOURCEVIEW *out)
 {
    if (!in) {
-      refuse(hDevice, "reject-wddm2-srv", E_INVALIDARG, 0);
+      refuse_create(create, hDevice, "reject-wddm2-srv", E_INVALIDARG, 0);
       return false;
    }
    out->hDrvResource = in->hDrvResource;
@@ -497,8 +522,9 @@ srv11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW 
    case D3D10DDIRESOURCE_BUFFER: out->Buffer = in->Buffer; break;
    case D3D10DDIRESOURCE_TEXTURE1D: out->Tex1D = in->Tex1D; break;
    case D3D10DDIRESOURCE_TEXTURE2D:
-      if (in->Tex2D.PlaneSlice) {
-         refuse(hDevice, "reject-wddm2-srv-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
+      if (in->Tex2D.PlaneSlice &&
+          !AgxD3d11PlanarSlice(in->hDrvResource, in->Format, in->Tex2D.PlaneSlice)) {
+         refuse_create(create, hDevice, "reject-wddm2-srv-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
          return false;
       }
       out->Tex2D.MostDetailedMip = in->Tex2D.MostDetailedMip;
@@ -510,7 +536,7 @@ srv11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW 
    case D3D10DDIRESOURCE_TEXTURECUBE: out->TexCube = in->TexCube; break;
    case D3D11DDIRESOURCE_BUFFEREX: out->BufferEx = in->BufferEx; break;
    default:
-      refuse(hDevice, "reject-wddm2-srv", E_INVALIDARG, in->ResourceDimension);
+      refuse_create(create, hDevice, "reject-wddm2-srv", E_INVALIDARG, in->ResourceDimension);
       return false;
    }
    return true;
@@ -521,7 +547,7 @@ CalcPrivateShaderResourceViewSizeWDDM2_0(D3D10DDI_HDEVICE hDevice,
                                          const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW *in)
 {
    D3D11DDIARG_CREATESHADERRESOURCEVIEW view = {};
-   srv11(hDevice, in, &view);
+   srv11(NULL, hDevice, in, &view);
    return base11.pfnCalcPrivateShaderResourceViewSize(hDevice, &view);
 }
 
@@ -532,16 +558,16 @@ CreateShaderResourceViewWDDM2_0(D3D10DDI_HDEVICE hDevice,
                                 D3D10DDI_HRTSHADERRESOURCEVIEW hRTView)
 {
    D3D11DDIARG_CREATESHADERRESOURCEVIEW view = {};
-   if (srv11(hDevice, in, &view))
+   if (srv11(__func__, hDevice, in, &view))
       base11.pfnCreateShaderResourceView(hDevice, &view, hView, hRTView);
 }
 
 bool
-rtv10(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW *in,
+rtv10(const char *create, D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW *in,
       D3D10DDIARG_CREATERENDERTARGETVIEW *out)
 {
    if (!in) {
-      refuse(hDevice, "reject-wddm2-rtv", E_INVALIDARG, 0);
+      refuse_create(create, hDevice, "reject-wddm2-rtv", E_INVALIDARG, 0);
       return false;
    }
    out->hDrvResource = in->hDrvResource;
@@ -551,8 +577,9 @@ rtv10(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW *i
    case D3D10DDIRESOURCE_BUFFER: out->Buffer = in->Buffer; break;
    case D3D10DDIRESOURCE_TEXTURE1D: out->Tex1D = in->Tex1D; break;
    case D3D10DDIRESOURCE_TEXTURE2D:
-      if (in->Tex2D.PlaneSlice) {
-         refuse(hDevice, "reject-wddm2-rtv-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
+      if (in->Tex2D.PlaneSlice &&
+          !AgxD3d11PlanarSlice(in->hDrvResource, in->Format, in->Tex2D.PlaneSlice)) {
+         refuse_create(create, hDevice, "reject-wddm2-rtv-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
          return false;
       }
       out->Tex2D.MipSlice = in->Tex2D.MipSlice;
@@ -562,7 +589,7 @@ rtv10(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW *i
    case D3D10DDIRESOURCE_TEXTURE3D: out->Tex3D = in->Tex3D; break;
    case D3D10DDIRESOURCE_TEXTURECUBE: out->TexCube = in->TexCube; break;
    default:
-      refuse(hDevice, "reject-wddm2-rtv", E_INVALIDARG, in->ResourceDimension);
+      refuse_create(create, hDevice, "reject-wddm2-rtv", E_INVALIDARG, in->ResourceDimension);
       return false;
    }
    return true;
@@ -573,7 +600,7 @@ CalcPrivateRenderTargetViewSizeWDDM2_0(D3D10DDI_HDEVICE hDevice,
                                        const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW *in)
 {
    D3D10DDIARG_CREATERENDERTARGETVIEW view = {};
-   rtv10(hDevice, in, &view);
+   rtv10(NULL, hDevice, in, &view);
    return base11.pfnCalcPrivateRenderTargetViewSize(hDevice, &view);
 }
 
@@ -583,16 +610,16 @@ CreateRenderTargetViewWDDM2_0(D3D10DDI_HDEVICE hDevice,
                               D3D10DDI_HRENDERTARGETVIEW hView, D3D10DDI_HRTRENDERTARGETVIEW hRTView)
 {
    D3D10DDIARG_CREATERENDERTARGETVIEW view = {};
-   if (rtv10(hDevice, in, &view))
+   if (rtv10(__func__, hDevice, in, &view))
       base11.pfnCreateRenderTargetView(hDevice, &view, hView, hRTView);
 }
 
 bool
-uav11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW *in,
+uav11(const char *create, D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW *in,
       D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *out)
 {
    if (!in) {
-      refuse(hDevice, "reject-wddm2-uav", E_INVALIDARG, 0);
+      refuse_create(create, hDevice, "reject-wddm2-uav", E_INVALIDARG, 0);
       return false;
    }
    out->hDrvResource = in->hDrvResource;
@@ -602,8 +629,9 @@ uav11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW
    case D3D10DDIRESOURCE_BUFFER: out->Buffer = in->Buffer; break;
    case D3D10DDIRESOURCE_TEXTURE1D: out->Tex1D = in->Tex1D; break;
    case D3D10DDIRESOURCE_TEXTURE2D:
-      if (in->Tex2D.PlaneSlice) {
-         refuse(hDevice, "reject-wddm2-uav-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
+      if (in->Tex2D.PlaneSlice &&
+          !AgxD3d11PlanarSlice(in->hDrvResource, in->Format, in->Tex2D.PlaneSlice)) {
+         refuse_create(create, hDevice, "reject-wddm2-uav-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
          return false;
       }
       out->Tex2D.MipSlice = in->Tex2D.MipSlice;
@@ -612,7 +640,7 @@ uav11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW
       break;
    case D3D10DDIRESOURCE_TEXTURE3D: out->Tex3D = in->Tex3D; break;
    default:
-      refuse(hDevice, "reject-wddm2-uav", E_INVALIDARG, in->ResourceDimension);
+      refuse_create(create, hDevice, "reject-wddm2-uav", E_INVALIDARG, in->ResourceDimension);
       return false;
    }
    return true;
@@ -623,7 +651,7 @@ CalcPrivateUnorderedAccessViewSizeWDDM2_0(D3D10DDI_HDEVICE hDevice,
                                           const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW *in)
 {
    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW view = {};
-   uav11(hDevice, in, &view);
+   uav11(NULL, hDevice, in, &view);
    return base11.pfnCalcPrivateUnorderedAccessViewSize(hDevice, &view);
 }
 
@@ -634,7 +662,7 @@ CreateUnorderedAccessViewWDDM2_0(D3D10DDI_HDEVICE hDevice,
                                  D3D11DDI_HRTUNORDEREDACCESSVIEW hRTView)
 {
    D3D11DDIARG_CREATEUNORDEREDACCESSVIEW view = {};
-   if (uav11(hDevice, in, &view))
+   if (uav11(__func__, hDevice, in, &view))
       base11.pfnCreateUnorderedAccessView(hDevice, &view, hView, hRTView);
 }
 
@@ -691,14 +719,43 @@ CheckDirectFlipSupport(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE,
       *supported = FALSE;
 }
 
-/* ClearView: render-target and unordered-access views, whole or by
- * rectangles (clipped to the view by the runtime). */
+/* ClearView: render-target, depth-stencil and unordered-access views, whole or
+ * by rectangles (clipped to the view by the runtime). Of a depth-stencil view
+ * the runtime admits those without a stencil; Color[0] is the depth. */
 void APIENTRY
 ClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE type, VOID *hView, const FLOAT color[4],
           const D3D10_DDI_RECT *rects, UINT nRects)
 {
    if (!hView || !color) {
       refuse(hDevice, "reject-wddm2-clearview", E_INVALIDARG, (UINT)type);
+      return;
+   }
+   if (type == D3D10DDI_HT_DEPTHSTENCILVIEW) {
+      D3D10DDI_HDEPTHSTENCILVIEW dsv = {hView};
+      struct pipe_surface *surface = &CastDepthStencilView(dsv)->surface;
+      const double depth = !(color[0] > 0.0f) ? 0.0 : color[0] < 1.0f ? color[0] : 1.0;
+      D3D10_DDI_RECT full = {};
+      if (!nRects) {
+         full.right = (LONG)pipe_surface_width(surface);
+         full.bottom = (LONG)pipe_surface_height(surface);
+         rects = &full;
+         nRects = 1;
+      }
+      for (UINT i = 0; rects && i < nRects; ++i) {
+         const D3D10_DDI_RECT &r = rects[i];
+         if (r.right <= r.left || r.bottom <= r.top)
+            continue;
+         /* one slice at a time and without the predicate, as below */
+         for (unsigned layer = surface->first_layer; layer <= surface->last_layer; ++layer) {
+            struct pipe_surface slice = *surface;
+            slice.first_layer = slice.last_layer = layer;
+            if (!AgxD3d10WindowsClearDepthRect(CastDevice(hDevice)->pipe, &slice, depth, r.left, r.top,
+                                               r.right - r.left, r.bottom - r.top)) {
+               refuse(hDevice, "reject-wddm2-clearview", E_FAIL, (UINT)type);
+               return;
+            }
+         }
+      }
       return;
    }
    if (type == D3D10DDI_HT_RENDERTARGETVIEW) {
@@ -1299,8 +1356,11 @@ AgxWddm2_0RetrieveSubObject(D3D10DDI_HDEVICE, UINT32 id, SIZE_T paramSize, void 
          AgxD3d10WindowsDiagnostic("measure-wddm2-retrieve-subobject", E_INVALIDARG, values, 2u);
          return E_INVALIDARG;
       }
-      if (!input->Relocate)
+      if (!input->Relocate) {
          agx_video_ddi_fill(input->pWDDM2_0VideoDeviceFuncs);
+         if (AgxD3d11VideoProcessorEnabled())
+            AgxD3d11VideoProcessorFill(input->pWDDM2_0VideoDeviceFuncs);
+      }
       AgxD3d10WindowsDiagnostic("measure-wddm2-retrieve-subobject", S_OK, values, 2u);
       return S_OK;
    }

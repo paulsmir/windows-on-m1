@@ -34,6 +34,11 @@ static ULONG AdmissionUmdNextGeneration(VOID) {
 static INIT_ONCE AdmissionUmdTraceOnce = INIT_ONCE_STATIC_INIT;
 static WCHAR AdmissionUmdTracePath[MAX_PATH];
 static BOOL AdmissionUmdTraceRefusalsOnly;
+/* APPLE_AGX_UMD_REFUSALS_ONLY=2: refusals only, and of the measure-* lines
+ * just the ones AdmissionUmdTraceLightStage names (EXP3286: three
+ * per-draw receipts were 61 % of 1,062,704 lines and slow the run a stutter
+ * is measured in). */
+static BOOL AdmissionUmdTraceLight;
 /* EXP1920: a hung GravityMark thread never appended again, so the buffered
  * tail (the hang point) was lost when the process was killed. Opt-in
  * APPLE_AGX_UMD_TRACE_SYNC=1 writes every line at once (diagnostic runs). */
@@ -46,9 +51,10 @@ static BOOL CALLBACK AdmissionUmdTraceLoad(PINIT_ONCE Once, PVOID Parameter,
   UNREFERENCED_PARAMETER(Once);
   UNREFERENCED_PARAMETER(Parameter);
   UNREFERENCED_PARAMETER(Context);
+  length = GetEnvironmentVariableW(L"APPLE_AGX_UMD_REFUSALS_ONLY", only, 2);
+  AdmissionUmdTraceLight = length == 1u && only[0] == L'2';
   AdmissionUmdTraceRefusalsOnly =
-      GetEnvironmentVariableW(L"APPLE_AGX_UMD_REFUSALS_ONLY", only, 2) == 1u &&
-      only[0] == L'1';
+      AdmissionUmdTraceLight || (length == 1u && only[0] == L'1');
   AdmissionUmdTraceSync =
       GetEnvironmentVariableW(L"APPLE_AGX_UMD_TRACE_SYNC", only, 2) == 1u &&
       only[0] == L'1';
@@ -65,6 +71,26 @@ static PCWSTR AdmissionUmdTraceConfig(BOOL *RefusalsOnly) {
                             NULL, NULL);
   *RefusalsOnly = AdmissionUmdTraceRefusalsOnly;
   return AdmissionUmdTracePath[0] != L'\0' ? AdmissionUmdTracePath : NULL;
+}
+
+/* The lines level 2 keeps: refusals, errors, device lifetime, every failed
+ * status, the frame's own lines (present, wait, frame), shader statistics,
+ * the calls left out (dropped-call, unbound-root, predication) and lines
+ * written once, rarely or once per pipeline or shader. */
+static BOOL AdmissionUmdTraceLightStage(PCSTR Stage, HRESULT Status) {
+  return FAILED(Status) || strncmp(Stage, "reject-", 7u) == 0 ||
+         strncmp(Stage, "device-", 7u) == 0 ||
+         strcmp(Stage, "runtime-set-error") == 0 ||
+         strstr(Stage, "present") != NULL || strstr(Stage, "wait") != NULL ||
+         strstr(Stage, "frame") != NULL ||
+         strstr(Stage, "shader-stats") != NULL ||
+         strcmp(Stage, "measure-d3d12-view-mismatch") == 0 ||
+         strcmp(Stage, "measure-d3d12-clear-rect") == 0 ||
+         strcmp(Stage, "measure-d3d12-dropped-call") == 0 ||
+         strcmp(Stage, "measure-d3d12-unbound-root") == 0 ||
+         strcmp(Stage, "measure-d3d12-predication") == 0 ||
+         strcmp(Stage, "measure-d3d12-pso-eager") == 0 ||
+         strcmp(Stage, "measure-d3d12-translation") == 0;
 }
 
 /* Opt-in, process-local diagnostics for standard-runtime admission. Never
@@ -235,7 +261,9 @@ VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status,
     goto done;
   path = AdmissionUmdTraceConfig(&refusalsOnly);
   if (path == NULL) goto done;
-  if (refusalsOnly && strncmp(Stage,"reject-",7u)!=0 &&
+  if (AdmissionUmdTraceLight) {
+    if (!AdmissionUmdTraceLightStage(Stage, Status)) goto done;
+  } else if (refusalsOnly && strncmp(Stage,"reject-",7u)!=0 &&
       strncmp(Stage,"measure-",8u)!=0 &&
       strcmp(Stage,"runtime-set-error")!=0 &&
       strncmp(Stage,"device-",7u)!=0 &&
@@ -309,6 +337,23 @@ VOID AdmissionUmdSetError(ADMISSION_UMD_DEVICE *Device, HRESULT Error) {
   AdmissionUmdDiagnostic("runtime-set-error", Error, &caller, 1u);
   if (Device != NULL && Device->SetErrorCallback != NULL)
     Device->SetErrorCallback(Device->RuntimeCoreLayer, Error);
+}
+
+/* For CreateResource and OpenResource. The runtime takes only E_OUTOFMEMORY or
+ * a removed device from them; any other code is a critical error and removes
+ * the device (WDK "Handling Errors", AllowOutOfMemory). The frontend's own
+ * report comes after this one, so its AgxCreateRefusal is too late. The receipt
+ * keeps the first code; its second value is the code the runtime gets. */
+VOID AdmissionUmdSetCreateError(ADMISSION_UMD_DEVICE *Device, HRESULT Error) {
+  const HRESULT reported =
+      Error == E_INVALIDARG || Error == E_FAIL || Error == E_NOTIMPL
+          ? E_OUTOFMEMORY : Error;
+  UINT values[2] = {
+      (UINT)((ULONG_PTR)_ReturnAddress() - (ULONG_PTR)&__ImageBase),
+      (UINT)reported};
+  AdmissionUmdDiagnostic("runtime-set-error", Error, values, 2u);
+  if (Device != NULL && Device->SetErrorCallback != NULL)
+    Device->SetErrorCallback(Device->RuntimeCoreLayer, reported);
 }
 
 BOOL AdmissionUmdNextRenderSequence(

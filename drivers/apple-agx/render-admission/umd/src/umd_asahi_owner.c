@@ -37,15 +37,12 @@ static int associate(void *context,APPLE_AGX_U64 token,const void *key,
   ADMISSION_UMD_DEVICE *d=c->Device;
   AcquireSRWLockExclusive(&d->ScreenBufferLock);
   if(!d->ScreenClosing) {
-    BOOL duplicate=FALSE;
-    for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(d);++i)
-      if(d->ScreenBuffers[i].Active && d->ScreenBuffers[i].NativeBo==key) duplicate=TRUE;
-    for(UINT i=0;!duplicate && i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(d);++i) {
-      ADMISSION_UMD_SCREEN_BUFFER *b=&d->ScreenBuffers[i];
-      if(b->Active && b->Token==token && !b->Transition && !b->NativeBo && !b->SubmissionHolds) {
-        b->NativeBo=key; b->NativeBoSerial=serial; b->NativeBackend=c->Backend;
-        b->NativeMapRelease=releaseMap; result=1; break;
-      }
+    ADMISSION_UMD_SCREEN_BUFFER *b=AdmissionUmdSlotFind(&d->ScreenBuffers,token);
+    if(b && !b->Transition && !b->NativeBo && !b->SubmissionHolds &&
+       !AdmissionUmdSlotFindNative(&d->ScreenBuffers,key)) {
+      AdmissionUmdSlotSetNative(&d->ScreenBuffers,b,key);
+      b->NativeBoSerial=serial; b->NativeBackend=c->Backend;
+      b->NativeMapRelease=releaseMap; result=1;
     }
   }
   ReleaseSRWLockExclusive(&d->ScreenBufferLock);
@@ -56,13 +53,12 @@ static int detach(void *context,APPLE_AGX_U64 token,const void *key,APPLE_AGX_U6
   ADMISSION_UMD_DEVICE *d=c->Device;
   int result=0;
   AcquireSRWLockExclusive(&d->ScreenBufferLock);
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(d);++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *b=&d->ScreenBuffers[i];
-    if(b->Active && b->Token==token && b->NativeBo==key && b->NativeBoSerial==serial &&
-       b->NativeBackend==c->Backend && !b->Transition && !b->SubmissionHolds && !b->SourceHolds) {
-      b->NativeBo=NULL; b->NativeBoSerial=0; b->NativeBackend=NULL;
-      b->NativeMapRelease=NULL; result=1; break;
-    }
+  ADMISSION_UMD_SCREEN_BUFFER *b=AdmissionUmdSlotFind(&d->ScreenBuffers,token);
+  if(b && b->NativeBo==key && b->NativeBoSerial==serial &&
+     b->NativeBackend==c->Backend && !b->Transition && !b->SubmissionHolds && !b->SourceHolds) {
+    AdmissionUmdSlotSetNative(&d->ScreenBuffers,b,NULL);
+    b->NativeBoSerial=0; b->NativeBackend=NULL;
+    b->NativeMapRelease=NULL; result=1;
   }
   ReleaseSRWLockExclusive(&d->ScreenBufferLock);
   return result;
@@ -78,30 +74,15 @@ static int identity(void *context,const void *key,APPLE_AGX_U64 serial,AGX_WIN32
   int result=0;
   if(!key || !out) return 0;
   AcquireSRWLockShared(&d->ScreenBufferLock);
-  /* Only associate sets NativeBackend and it refuses a BO already held by an
-   * active slot, so at most one slot matches: a verified hint is the one. */
-  UINT first=0;
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-  volatile LONG *hint=&d->NativeBoSlotHint[ADMISSION_UMD_SLOT_HASH((ULONG_PTR)key)];
-  UINT cached=(UINT)*hint;
-  if(cached && cached<=ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) &&
-     identity_match(&d->ScreenBuffers[cached-1u],key,c->Backend,serial))
-    first=cached-1u;
-#endif
-  for(UINT i=first;!d->ScreenClosing && i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(d);++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *b=&d->ScreenBuffers[i];
-    if(identity_match(b,key,c->Backend,serial)) {
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-      *hint=(LONG)(i+1u);
-#endif
-      ZeroMemory(out,sizeof(*out)); out->Owner=d->OwnerCookie; out->Token=b->Token;
-      out->Serial=b->Serial; out->Generation=d->Win32Generation; out->Bytes=b->Bytes;
-      out->AllocationIndex=~0u;
-      if(b->Flags&AppleAgxWin32BufferGpuRead) out->Access|=AppleAgxWin32AccessRead;
-      if(b->Flags&AppleAgxWin32BufferGpuWrite) out->Access|=AppleAgxWin32AccessWrite;
-      if(b->ClassId==AgxWin32BufferClassShader) out->Access|=AppleAgxWin32AccessExecute;
-      result=1; break;
-    }
+  const ADMISSION_UMD_SCREEN_BUFFER *b=AdmissionUmdSlotFindNative(&d->ScreenBuffers,key);
+  if(b && !d->ScreenClosing && identity_match(b,key,c->Backend,serial)) {
+    ZeroMemory(out,sizeof(*out)); out->Owner=d->OwnerCookie; out->Token=b->Token;
+    out->Serial=b->Serial; out->Generation=d->Win32Generation; out->Bytes=b->Bytes;
+    out->AllocationIndex=~0u;
+    if(b->Flags&AppleAgxWin32BufferGpuRead) out->Access|=AppleAgxWin32AccessRead;
+    if(b->Flags&AppleAgxWin32BufferGpuWrite) out->Access|=AppleAgxWin32AccessWrite;
+    if(b->ClassId==AgxWin32BufferClassShader) out->Access|=AppleAgxWin32AccessExecute;
+    result=1;
   }
   ReleaseSRWLockShared(&d->ScreenBufferLock);
   return result;
@@ -127,16 +108,15 @@ static int cpu_storage(void *context,const void *key,APPLE_AGX_U64 serial,
   ADMISSION_UMD_DEVICE *d=c->Device;
   int found=0;
   AcquireSRWLockShared(&d->ScreenBufferLock);
-  for(UINT i=0;!d->ScreenClosing && i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(d);++i) {
-    const ADMISSION_UMD_SCREEN_BUFFER *b=&d->ScreenBuffers[i];
-    if(!identity_match(b,key,c->Backend,serial)) continue;
+  const ADMISSION_UMD_SCREEN_BUFFER *b=AdmissionUmdSlotFindNative(&d->ScreenBuffers,key);
+  if(b && !d->ScreenClosing && identity_match(b,key,c->Backend,serial)) {
 #ifdef APPLE_AGX_GPUVA_WINSYS
     out->Bytes=b->Bytes*((b->PrivateStaging?1ull:0ull)+(b->HeapStagingShadow?1ull:0ull));
     if(b->HeapStaging && b->Mapped && !b->SystemDirect && !b->StagingAllocation &&
        b->PrivateStaging && b->LockedBase==b->PrivateStaging)
       out->PrivateMap=b->PrivateStaging;
 #endif
-    found=1; break;
+    found=1;
   }
   ReleaseSRWLockShared(&d->ScreenBufferLock);
   return found;

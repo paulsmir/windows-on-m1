@@ -93,7 +93,7 @@ static NTSTATUS AdmissionPresentBltBuild(
       (((ADMISSION_RENDER_CONTEXT *)Context)->Object.Flags &
        ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) != 0u;
   if (Device == NULL || Context == NULL || Present == NULL ||
-      Present->Flags.Value != 1u || Present->pDmaBuffer == NULL ||
+      !AdmissionPresentBltFlags(Present->Flags.Value) || Present->pDmaBuffer == NULL ||
       Present->pDmaBufferPrivateData == NULL || Present->pAllocationList == NULL ||
       (!virtualAddressing &&
        (Present->pPatchLocationListOut == NULL ||
@@ -131,6 +131,14 @@ static NTSTATUS AdmissionPresentBltBuild(
                                       &sourceEvidence, &destinationEvidence);
     *Refusal = ADMISSION_PRESENT_STAGING_BLT_HANDLE;
     return STATUS_INVALID_HANDLE;
+  }
+  /* DxgkDdiPresent: this status answers a blt whose color conversion the
+   * driver cannot do. */
+  if (!AdmissionPresentColourReady(Present->Flags.Value,
+          CONTAINING_RECORD(source->Allocation, ADMISSION_ALLOCATION_HANDLE,
+                            Object)->SrgbEncoded)) {
+    *Refusal = ADMISSION_PRESENT_BLT_NOT_ENCODED;
+    return STATUS_GRAPHICS_CANNOTCOLORCONVERT;
   }
   /* The copy reads and writes pictures of the described pitch. Any other
    * layout would come out as noise, so it is refused, not copied. */

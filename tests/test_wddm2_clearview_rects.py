@@ -8,7 +8,9 @@ clear_render_target (and no scissored clears). The rectangles are cleared
 through the winsys blitter helper, once per non-empty rectangle, with the
 colour converted for the view's format; a helper failure is refused, the
 whole-view clears use the unconditional blitter path, and typed UAVs
-route through their view-aware helper. Runs the real ClearView against stubs.
+route through their view-aware helper. A depth-stencil view was refused,
+which removes the device: its depth is cleared to Color[0] in the same
+rectangles and slices, clamped to 0..1 (not a number: 0). Runs the real ClearView against stubs.
 """
 from pathlib import Path
 import os
@@ -30,9 +32,10 @@ typedef long HRESULT; typedef unsigned UINT; typedef float FLOAT; typedef void V
 #define E_INVALIDARG ((HRESULT)0x80070057L)
 #define E_NOTIMPL ((HRESULT)0x80004001L)
 #define E_FAIL ((HRESULT)0x80004005L)
-enum D3D11DDI_HANDLETYPE { D3D10DDI_HT_RENDERTARGETVIEW = 4, D3D11DDI_HT_UNORDEREDACCESSVIEW = 13, OTHER = 99 };
+enum D3D11DDI_HANDLETYPE { D3D10DDI_HT_RENDERTARGETVIEW = 4, D3D10DDI_HT_DEPTHSTENCILVIEW = 5, D3D11DDI_HT_UNORDEREDACCESSVIEW = 13, OTHER = 99 };
 struct D3D10DDI_HDEVICE { void *pDrvPrivate; };
 struct D3D10DDI_HRENDERTARGETVIEW { void *pDrvPrivate; };
+struct D3D10DDI_HDEPTHSTENCILVIEW { void *pDrvPrivate; };
 struct D3D11DDI_HUNORDEREDACCESSVIEW { void *pDrvPrivate; };
 struct D3D10_DDI_RECT { LONG left, top, right, bottom; };
 enum pipe_format { FMT_UNORM, FMT_UINT, FMT_SINT };
@@ -46,6 +49,8 @@ struct pipe_context { void (*clear_render_target)(pipe_context *, pipe_surface *
   unsigned, unsigned, unsigned, unsigned, bool); };
 struct Device { pipe_context *pipe; };
 struct RenderTargetView { pipe_surface surface; UINT buffer_first_element,buffer_num_elements; };
+struct DepthStencilView { pipe_surface surface; };
+static DepthStencilView *CastDepthStencilView(D3D10DDI_HDEPTHSTENCILVIEW h) { return static_cast<DepthStencilView *>(h.pDrvPrivate); }
 static bool AgxD3d11ClearBufferRtv(Device*,RenderTargetView*,const pipe_color_union*,UINT,UINT){assert(false);return false;}
 static Device *CastDevice(D3D10DDI_HDEVICE h) { return static_cast<Device *>(h.pDrvPrivate); }
 static RenderTargetView *CastRenderTargetView(D3D10DDI_HRENDERTARGETVIEW h) {
@@ -59,6 +64,10 @@ static std::vector<Rect> cleared; static bool helperFails;
 static int AgxD3d10WindowsClearRenderTargetRect(pipe_context *p, pipe_surface *s, const pipe_color_union *c,
     UINT x, UINT y, UINT w, UINT h) {
   assert(p && s && c && s->first_layer==s->last_layer); if (helperFails) return 0; cleared.push_back({x, y, w, h, *c}); return 1; }
+struct DepthRect { double z; unsigned layer, x, y, w, h; };
+static std::vector<DepthRect> depths;
+static int AgxD3d10WindowsClearDepthRect(pipe_context *p, pipe_surface *s, double z, UINT x, UINT y, UINT w, UINT h) {
+  assert(p && s->first_layer==s->last_layer); if (helperFails) return 0; depths.push_back({z, s->first_layer, x, y, w, h}); return 1; }
 static void wholeRtv(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW, FLOAT *) { ++wholeClears; }
 static void wholeUav(D3D10DDI_HDEVICE, D3D11DDI_HUNORDEREDACCESSVIEW, const FLOAT *) { ++uavClears; }
 static struct { void (*pfnClearRenderTargetView)(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW, FLOAT *);
@@ -102,6 +111,18 @@ int main() {
   ClearView(h, OTHER, &rtv, color, nullptr, 0);
   ClearView(h, D3D10DDI_HT_RENDERTARGETVIEW, nullptr, color, nullptr, 0);
   assert(refusals == 3 && uavClears == 2);
+  /* depth: every slice, each non-empty rectangle, Color[0] alone */
+  DepthStencilView dsv = {{FMT_UNORM, nullptr, 1, 2}}; cleared.clear();
+  ClearView(h, D3D10DDI_HT_DEPTHSTENCILVIEW, &dsv, color, nullptr, 0);
+  assert(depths.size() == 2 && depths[0].layer == 1 && depths[1].layer == 2);
+  for (const auto &d : depths) assert(d.z == 0.25 && !d.x && !d.y && d.w == 64 && d.h == 32);
+  depths.clear(); ClearView(h, D3D10DDI_HT_DEPTHSTENCILVIEW, &dsv, color, rects, 3);
+  assert(depths.size() == 4 && depths[1].layer == 2 && depths[1].x == 1 && depths[1].y == 2 && depths[1].w == 32 && depths[1].h == 16 && depths[3].w == 32);
+  const float in[] = {-2.0f, 0.0f, 1.0f, 7.0f, 0.0f / 0.0f}; const double out[] = {0.0, 0.0, 1.0, 1.0, 0.0};
+  for (unsigned i = 0; i < 5; ++i) { const FLOAT c[4] = {in[i], 0.5f, 0.5f, 0.5f}; depths.clear();
+    ClearView(h, D3D10DDI_HT_DEPTHSTENCILVIEW, &dsv, c, rects, 1); assert(depths.size() == 2 && depths[0].z == out[i]); }
+  assert(cleared.empty() && refusals == 3 && uavClears == 2);
+  depths.clear(); helperFails = true; ClearView(h, D3D10DDI_HT_DEPTHSTENCILVIEW, &dsv, color, nullptr, 0); assert(refusals == 4 && depths.empty());
   return 0;
 }
 '''

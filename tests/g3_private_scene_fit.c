@@ -11,6 +11,8 @@
  * - a scene lent twice, to another context, from a poisoned process, or while
  *   it still belongs to a job; an old lease that stays valid;
  * - mip chains that still push the full-size scene out of the cache;
+ * - a 16-submission burst at 2560x1600 4x whose last scene is refused, storage
+ *   smaller than what the firmware is told, or changed 32x32-utile storage;
  * - anything left mapped or owned after a teardown right behind the job. */
 static ADMISSION_CONTEXT a;
 static ADMISSION_G3_STATE state;
@@ -88,6 +90,7 @@ static void start(void) {
   ReplayBrokerInit(&broker);InitializeListHead(&state.Processes);
   assert(AppleAgxGpuvaV5ClientInit(&state.Client,&io));
   q.Command=AGX_GPUVA_V5_CREATE;assert(AppleAgxGpuvaV5ClientCall(&state.Client,&q,&reply));
+  a.GpuIdRegisters[2]=1u<<12;a.GpuCoreMask=0xffu; /* one cluster, as M1 answers */
   a.Started=TRUE;a.GpuvaG3State=&state;state.Adapter=&a;a.ObjectAdapter=&a;
   process.State=&state;process.Magic=ADMISSION_G3_PROCESS_MAGIC;
   process.PrivateVa=APPLE_AGX_G4_PRIVATE_VA_BASE;
@@ -116,12 +119,58 @@ static unsigned mip_chains(void) {
   assert(acquire(1280,720));give_back(check(1280,720,32,32));
   return (unsigned)(state.PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS]-before);
 }
+/* Portal 2 at 2560x1600 4x (EXP3286 o3309): the submission window is 16, the
+ * other processes hold 614 units. Sized for the GPU, all 16 scenes are granted
+ * within the base limit; sized for an unknown GPU the 16th was refused. */
+static void burst(BOOLEAN known) {
+  APPLE_AGX_G3_PRIVATE_EXTENT held[5];
+  APPLE_AGX_G3_PRIVATE_POOL_STATS stats;
+  ADMISSION_G3_PRIVATE_SCENE *s[16], *one;
+  APPLE_AGX_G4_NATIVE_RENDER r={0};
+  APPLE_AGX_G4_SUBMIT_VIEW view={0};
+  static const unsigned full[6]={2,1,1,5,1,1}, sized[6]={1,1,1,2,1,1}, reserved[6]={2,1,1,10,1,1};
+  /* a chip that AppleAgxG13CoreTopology refused, whatever its register says */
+  if(!known) a.GpuCoreMask=0u;
+  /* 32x32 utiles keep their storage, and so their place, either way */
+  assert(acquire(2560,1600));one=check(2560,1600,32,32);
+  for(unsigned i=0;i<6;++i) assert(one->Storage.Extents[i].Bytes==full[i]*APPLE_AGX_G3_PRIVATE_UNIT);
+  give_back(one);
+  assert(AdmissionGpuvaG3PrivateRetireContext(&context));context.GpuvaG3Closing=0;
+  for(unsigned i=0;i<5;++i)
+    assert(AppleAgxG3PrivateAllocate(&state.PrivatePool,99+i,(i<4 ? 128u : 102u)*APPLE_AGX_G3_PRIVATE_UNIT,&held[i]));
+  for(unsigned i=0;i<16;++i) {
+    if(!known && i==15) {assert(!acquire_as(&context,2560,1600,32,16) && a.G3PrivateFailure.ReserveDecision==
+        APPLE_AGX_G3_POOL_DECISION_LIMIT);break;}
+    assert(acquire_as(&context,2560,1600,32,16));s[i]=check(2560,1600,32,16);
+    for(unsigned j=0;j<6;++j)
+      assert(s[i]->Storage.Extents[j].Bytes==(known ? sized : reserved)[j]*APPLE_AGX_G3_PRIVATE_UNIT);
+  }
+  AppleAgxG3PrivatePoolStats(&state.PrivatePool,process.Graph.ProcessId,&stats);
+  if(known) {
+    assert(stats.OwnerUnits<=APPLE_AGX_G3_PROCESS_UNITS &&
+        AppleAgxG3PrivateOwnerLimit(&state.PrivatePool,process.Graph.ProcessId)==APPLE_AGX_G3_PROCESS_UNITS);
+    /* the KMD refuses a job whose TPC range is below the firmware's size */
+    r.WidthPx=2560;r.HeightPx=1600;r.UtileWidthPx=32;r.UtileHeightPx=16;r.Layers=r.Samples=1;
+    view.Render=(const void *)&r;view.RenderBytes=sizeof(r);
+    memcpy(view.Process,s[0]->Storage.Ranges,sizeof(view.Process));
+    assert(AdmissionG4PrivateGeometry(s[0],&view));
+    s[0]->Storage.Ranges[6].Bytes-=APPLE_AGX_G3_PRIVATE_UNIT;view.Process[6].Bytes-=APPLE_AGX_G3_PRIVATE_UNIT;
+    assert(!AdmissionG4PrivateGeometry(s[0],&view));
+    s[0]->Storage.Ranges[6].Bytes+=APPLE_AGX_G3_PRIVATE_UNIT;view.Process[6].Bytes+=APPLE_AGX_G3_PRIVATE_UNIT;
+    /* storage made for one cluster does not serve a GPU of two */
+    state.PrivatePool.Clusters=2;assert(!AdmissionG4PrivateGeometry(s[0],&view));
+    state.PrivatePool.Clusters=1;assert(AdmissionG4PrivateGeometry(s[0],&view));
+  }
+  for(unsigned i=0;i<(known ? 16u : 15u);++i) give_back(s[i]);
+  for(unsigned i=0;i<5;++i) assert(AppleAgxG3PrivateFree(&state.PrivatePool,99+i,&held[i]));
+}
 int main(int argc, char **argv) {
   const char *mode=argc>1 ? argv[1] : "end";
   ADMISSION_G3_PRIVATE_SCENE *big, *little, *job;
   ULONGLONG waits, reused, mapping;
   UINT commands;
   start();
+  if(!strcmp(mode,"burst") || !strcmp(mode,"unknown")) {burst(mode[0]=='b');goto Teardown;}
   if(!strcmp(mode,"chains")) {
     const unsigned off=mip_chains();
     assert(off==20u && !state.SceneFit.Reused[0]); /* The 8-entry cache is pushed out. */
@@ -187,7 +236,7 @@ int main(int argc, char **argv) {
   assert(!acquire(8,8) && !acquire(1920,1080));
   /* Small storage never serves a size that needs more. */
   give_back(little);
-  assert(!acquire(1280,720) && !acquire_as(&context,1280,720,16,16) && little->Cached);
+  assert(!acquire(1280,720) && !acquire_as(&context,2560,1600,16,16) && little->Cached);
   assert(acquire(300,500) && check(300,500,32,32)==little);
   give_back(little);
   assert(broker.commands==commands && process.Graph.MappingGeneration==mapping);

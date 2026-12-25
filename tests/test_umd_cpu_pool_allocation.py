@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+import umd_slot_mock  # umd_slot_array.h is on the include path
 from test_umd_staging_write_watch import function
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,11 +57,12 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
  UINT KernelAllocation,StagingAllocation,ClassId,Flags;
  BYTE *PrivateStaging;
 };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
  UINT Magic;CB *KernelCallbacks;struct {void *handle;} RuntimeDevice;
  int ScreenBufferLock;BOOL ScreenClosing,DrawTerminal,HeapStaging,DirectCpuPool;
  APPLE_AGX_U64 NextScreenToken,NextScreenSerial;
- HRESULT LastScreenError;ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4];
+ HRESULT LastScreenError;ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers;
 };
 static void AcquireSRWLockShared(int *l){assert(!*l);*l=1;}
 static void ReleaseSRWLockShared(int *l){assert(*l);*l=0;}

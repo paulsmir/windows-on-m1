@@ -42,6 +42,27 @@ def project_viewport_depth_range(state):
         old, '      util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);')
 
 
+def project_depth_staging_tiled(pipe):
+    """A staging texture with a depth or stencil format is GPU tiled.
+
+    agx_linear_allowed refuses linear only for PIPE_BIND_DEPTH_STENCIL. A
+    staging texture has no such bind, so it became linear, but a copy into it
+    draws depth, and the hardware always stores depth tiled: the CPU then read
+    tiled data as rows (EXP3297, D3D12 depth texture to buffer). Tiled without
+    compression, the CPU map needs no second staging texture.
+    """
+    old = ('   if (agx_linear_allowed(pres) && pres->base.usage == PIPE_USAGE_STAGING)\n'
+           '      return DRM_FORMAT_MOD_LINEAR;\n')
+    if pipe.count(old) != 1:
+        raise SystemExit('Ambiguous staging modifier anchor')
+    return pipe.replace(old, """   if (pres->base.usage == PIPE_USAGE_STAGING &&
+       util_format_is_depth_or_stencil(pres->base.format) &&
+       agx_twiddled_allowed(pres))
+      return DRM_FORMAT_MOD_APPLE_GPU_TILED;
+
+""" + old)
+
+
 def project_buffer_view_offset(state):
     """Buffer views that do not start at a multiple of 16 bytes.
 
@@ -2070,6 +2091,9 @@ struct Query
     * structure stride (D3D11DDIARG_CREATERESOURCE::ByteStride). */
    UINT agx_misc_flags;
    UINT agx_structure_stride;
+   /* The planes of an NV12, P010 or P016 texture (agx_d3d11_planar.cpp),
+    * whose own `resource` is NULL; NULL for every other resource. */
+   void *agx_planar;
 };'''),
         ('''struct SamplerState
 {
@@ -2147,7 +2171,9 @@ AgxResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
    Device *device=args?CastDevice(args->hDevice):NULL;
    Resource *resource=args?CastResource(args->hResource):NULL;
    HRESULT result=E_INVALIDARG;
-   if(device && resource && resource->owner_device==device && resource->resource)
+   /* a shared planar texture is a presentation resource without a texture of its own */
+   if(device && resource && resource->owner_device==device &&
+      (resource->resource || resource->presentation))
       result=AgxD3d10WindowsFlushRetire(device->windows);
    if(FAILED(result)) {
       UINT values[3]={args?(UINT)(UINT_PTR)args->hResource:0,
@@ -2529,6 +2555,11 @@ void APIENTRY
    if (FAILED(result)) SetError(hDevice, result);''')
     change('src/gallium/frontends/d3d10umd/Rasterizer.cpp',
         'ac147983d5e22231be020606d395278a07fd7f8222297102ba5fd5baf237cd0d',[
+        # The scissor descriptor has 16 bits for each edge: a left or top edge
+        # of 65536 became 0, so an empty rectangle showed the whole target.
+        *[(f'      states[i].{to} = pRect->{edge}< 0 ? 0 : pRect->{edge.strip()};',
+           f'      states[i].{to} = pRect->{edge}< 0 ? 0 : pRect->{edge.strip()} > 65535 ? 65535 : pRect->{edge.strip()};')
+          for to, edge in (('minx', 'left   '), ('miny', 'top    '), ('maxx', 'right  '), ('maxy', 'bottom '))],
         ('''   state.line_smooth = (pRasterizerDesc->AntialiasedLineEnable ? 1 : 0);''',
          '''   /* D3D10.1+/11: MultisampleEnable selects the line algorithm.
     * D3D10.0 keeps its legacy all-primitives switch. */
@@ -3507,17 +3538,17 @@ _Present('''),
    if (!records) return E_OUTOFMEMORY;
    HRESULT result = S_OK;
    UINT viewCount=0;
+   /* The runtime has already exchanged its side and does not undo it on a
+    * failure: with known resources the identities move in every case. */
+   bool known=true;
    for (UINT i = 0; i < count; ++i) {
       Resource *resource = CastResource(RotateResourceIdentities->pResources[i]);
       if (!resource || resource->owner_device != device ||
-          !resource->presentation || !resource->resource) {
-         result = E_INVALIDARG;
-         break;
-      }
+          !resource->presentation || !resource->resource) known=false;
       for(UINT j=0;j<i;++j)
          if(RotateResourceIdentities->pResources[j]==
-            RotateResourceIdentities->pResources[i]) result=E_INVALIDARG;
-      if(FAILED(result)) break;
+            RotateResourceIdentities->pResources[i]) known=false;
+      if(!known) { result=E_INVALIDARG;break; }
       records[i] = resource->presentation;
       for(RenderTargetView *view=resource->first_presentation_rtv;
           view;view=view->next_presentation)
@@ -3530,7 +3561,6 @@ _Present('''),
             viewCount==~0u) result=E_INVALIDARG;
          else ++viewCount;
       }
-      if(FAILED(result)) break;
    }
    struct PreparedView {
       ShaderResourceView *View;
@@ -3555,9 +3585,13 @@ _Present('''),
          prepared[preparedCount++]={view,view->handle,candidate};
       }
    }
-   if(SUCCEEDED(result)) result=AgxD3d10WindowsPresentationRotate(
-      device->windows,records,count);
-   if (SUCCEEDED(result)) {
+   BOOL moved=FALSE;
+   if(known) {
+      const HRESULT rotated=AgxD3d10WindowsPresentationRotate(
+         device->windows,records,count,&moved);
+      if(SUCCEEDED(result)) result=rotated;
+   }
+   if (moved) {
       bool framebufferChanged=false;
       for(UINT slot=0;slot<device->fb.nr_cbufs;++slot) {
          struct pipe_resource *old=device->fb.cbufs[slot].texture;
@@ -3627,12 +3661,13 @@ _Present('''),
        !destination->presentation || !source->presentation)
       return E_INVALIDARG;
    /* Resolve (0x1) comes with a multisampled presentable source, whose blit
-    * resolves. The runtime does not pass Flags 0 with the
-    * identity rotation, and passes no other rotation while CreateResource
+    * resolves. Flags 0 is a plain copy: leaving exclusive full screen, DXGI
+    * copies the old back buffer of a 4x swap chain into the new one so
+    * (EXP3302). The runtime passes no other rotation while CreateResource
     * does not answer DXGI_DDI_ERR_UNSUPPORTED for a primary (it does not).
     * Convert (0x2), Stretch (0x4) and Present (0x8) are one pipe blit
     * between the two resources' own formats. */
-   if (!Blt->Flags.Value || ((Blt->Flags.Value & 0x1u) &&
+   if (((Blt->Flags.Value & 0x1u) &&
         !AgxD3d10WindowsPresentationMultisampled(source->presentation)) ||
        Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY)
       return E_NOTIMPL;
@@ -5914,9 +5949,36 @@ AgxD3d10ResourceWithinRequiredLimits(
    unsigned width = u_minify(dst->width0, dstLevel);
    unsigned height = u_minify(dst->height0, dstLevel);
    enum pipe_format format = FormatTranslate(ResolveFormat, FALSE);
+   /* A depth texture resolves as colour, its depth averaged; a stencil has no
+    * average and the blitter takes sample 0. Colour writes cannot reach a
+    * destination view in a depth format. */
+   const bool srcDepth = util_format_is_depth_or_stencil(src->format);
+   const bool dstDepth = util_format_is_depth_or_stencil(dst->format);
+   struct pipe_resource *dstStencil = NULL, *srcStencil = NULL;
+   if (srcDepth || dstDepth) {
+      format = (srcDepth ? src : dst)->format == PIPE_FORMAT_Z16_UNORM ?
+         PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R32_FLOAT;
+      if (srcDepth && dstDepth ? src->format != dst->format :
+          util_format_get_blocksize((srcDepth ? dst : src)->format) !=
+             util_format_get_blocksize(format)) {
+         SetError(hDevice, E_INVALIDARG); return;
+      }
+      if (srcDepth && dstDepth) {
+         dstStencil = AgxWin32AsahiStencilPlane(dst);
+         srcStencil = AgxWin32AsahiStencilPlane(src);
+      }
+   }
    if (width != src->width0 || height != src->height0 ||
        format == PIPE_FORMAT_NONE) {
       SetError(hDevice, E_INVALIDARG); return;
+   }
+   /* the blit traps on a format that the blitter cannot draw or sample */
+   struct pipe_screen *screen = device->pipe->screen;
+   if (!screen->is_format_supported(screen, format, dst->target, dst->nr_samples,
+                                    dst->nr_storage_samples, PIPE_BIND_RENDER_TARGET) ||
+       !screen->is_format_supported(screen, format, src->target, src->nr_samples,
+                                    src->nr_storage_samples, PIPE_BIND_SAMPLER_VIEW)) {
+      SetError(hDevice, E_NOTIMPL); return;
    }
    struct pipe_blit_info info;
    memset(&info, 0, sizeof(info));
@@ -5928,7 +5990,12 @@ AgxD3d10ResourceWithinRequiredLimits(
    info.dst.box.height = (int)height; info.dst.box.depth = 1;
    info.mask = PIPE_MASK_RGBA;
    info.filter = PIPE_TEX_FILTER_NEAREST;
-   device->pipe->blit(device->pipe, &info);''')
+   device->pipe->blit(device->pipe, &info);
+   if (srcStencil && dstStencil) {
+      info.src.resource = srcStencil; info.dst.resource = dstStencil;
+      info.src.format = info.dst.format = PIPE_FORMAT_R8_UINT;
+      device->pipe->blit(device->pipe, &info);
+   }''')
     replace_function_body('src/gallium/frontends/d3d10umd/Resource.cpp','ResourceCopy','''   Device *device = CastDevice(hDevice);
    if (device && !CheckPredicate(device)) return;
    Resource *destination = CastResource(hDstResource);
@@ -6341,8 +6408,14 @@ AgxD3d10ResourceWithinRequiredLimits(
       pMappedSubResource->DepthPitch=resource->logical_bytes;
       return;
    }
+   /* MAP_WRITE keeps the texels that the program does not write. A tiled
+    * texture (depth formats, mipmaps, volumes) and a translated format are
+    * mapped through a copy that starts from zero and is written back whole:
+    * they need PIPE_MAP_READ. A linear one is mapped in place; there it
+    * changes nothing. */
    unsigned usage = DDIMap == D3D10_DDI_MAP_READ ? PIPE_MAP_READ :
-      DDIMap == D3D10_DDI_MAP_WRITE ? PIPE_MAP_WRITE :
+      DDIMap == D3D10_DDI_MAP_WRITE ?
+       (resource->buffer ? PIPE_MAP_WRITE : PIPE_MAP_READ|PIPE_MAP_WRITE) :
       DDIMap == D3D10_DDI_MAP_READWRITE ? PIPE_MAP_READ|PIPE_MAP_WRITE :
       PIPE_MAP_WRITE | (DDIMap == D3D10_DDI_MAP_WRITE_DISCARD ?
        (resource->NumSubResources == 1 ? PIPE_MAP_DISCARD_WHOLE_RESOURCE :
@@ -7426,6 +7499,7 @@ agx_win32_pack_image_view(void *texture, void *pbe, const struct pipe_image_view
          return NULL;
       }
 """, 1)
+            pipe_text = project_depth_staging_tiled(pipe_text)
             pipe_target.write_text(pipe_text)
             overlays.setdefault('src/gallium/drivers/asahi/agx_pipe.c', {})[
                 'after_staging_failure'] = hashlib.sha256(
@@ -7626,6 +7700,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
                 order_module = importlib.util.module_from_spec(order_spec)
                 order_spec.loader.exec_module(order_module)
                 order_module.project_sources(out, args.project, overlays)
+                # EXP3286: small shader programs share a buffer (APPLE_AGX_SHADER_PACK)
+                pack_script = args.project/'drivers/apple-agx/mesa/scripts/native-asahi-shader-pack.py'
+                pack_spec = importlib.util.spec_from_file_location('native_shader_pack', pack_script)
+                pack_module = importlib.util.module_from_spec(pack_spec)
+                pack_spec.loader.exec_module(pack_module)
+                pack_module.project_sources(out, args.project, overlays)
 
             # The last source transform is authoritative for runtime compilation.
             for key, record in overlays.items():

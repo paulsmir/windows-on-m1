@@ -262,7 +262,7 @@ struct D3DDDICB_UNLOCK { UINT NumAllocations; D3DKMT_HANDLE *phAllocations; };
 struct CB {''')
         prefix = prefix.replace('HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*);',
                                 'HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnLockCb)(HANDLE,D3DDDICB_LOCK*); HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);')
-        prefix = prefix.replace('UINT Magic; SLOT ScreenBuffers', 'HRESULT LastScreenError; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; SLOT ScreenBuffers')
+        prefix = prefix.replace('UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers', 'HRESULT LastScreenError; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,16> ScreenBuffers')
         prefix = prefix.replace('struct CB {', 'struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };\nstruct D3DDDICB_ESCAPE { HANDLE hDevice,hContext; void *pPrivateDriverData; UINT PrivateDriverDataSize; };\nstruct CB {')
         prefix = prefix.replace('HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);', 'HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*); HRESULT(*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*);')
         prefix += '#include "apple_agx_g3_copy_abi.h"\n#define ADMISSION_UMD_ADAPTER_MAGIC 0x66u\n#define AppleAgxG3WalkLeafAbsent 1u\n#define AppleAgxG3WalkLeafNotPublished 2u\n'

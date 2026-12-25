@@ -113,6 +113,9 @@ DDI_RULES = {
         '  state = (ADMISSION_G3_STATE *)adapter->GpuvaG3State;\n',
         '      !q.PrivateBytes || q.PrivateBytes > sizeof(q.Private) ||\n'
         '      q.Ready || q.Status || q.ParseResult || q.Failure.Subsite ||\n',
+        # the size of a scene, for the clusters of the GPU
+        '  if (!AppleAgxG4SceneRequiredBytes(&render,state->PrivatePool.Clusters,required)) {',
+        '      AppleAgxG4SceneHoldsRender(&r,\n',
         # DxgkDdiSubmitCommandVirtual
         '      AppleAgxG4IsTouch(Args->pDmaBufferPrivateData,\n'
         '                        Args->DmaBufferUmdPrivateDataSize))\n',

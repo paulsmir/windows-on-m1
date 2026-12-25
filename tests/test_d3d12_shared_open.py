@@ -245,7 +245,7 @@ int main() {
         Asahi's 6 MiB copy-shadow bound or APPLE_AGX_D3D12_STAGED_DISCARD=0.
         Gallium storage callbacks stand in for hardware; this is not a GPU test.
         """
-        from test_d3d12_view_mapping import block
+        from test_d3d12_view_mapping import block, plane_copies
         from test_dxbc_to_nir import local_tree, host_flags
         build=local_tree('accelerated-desktop-ad03','mesa-build')
         mesa=local_tree('reference','mesa')
@@ -263,7 +263,7 @@ int main() {
         funcs='\n'.join(block(owner, signature) for signature in signatures)
         # rc103: a shared texture never takes the whole-level path (level_upload
         # refuses PIPE_BIND_SHARED before any work); test_d3d12_level_upload runs it
-        funcs=funcs.replace('static HRESULT staged_upload(', '#define S_FALSE 1\n'
+        funcs=funcs.replace('static HRESULT staged_upload(', plane_copies(owner)+'#define S_FALSE 1\n'
             'static HRESULT level_upload(AGX_D3D12_OWNER *,const AGX_D3D12_TEXTURE_COPY *,pipe_resource *texture,'
             'pipe_resource *,const pipe_box &,const pipe_box &) {assert(texture->bind & PIPE_BIND_SHARED);return S_FALSE;}\n'
             'static HRESULT staged_upload(', 1)

@@ -792,7 +792,8 @@ static NTSTATUS AdmissionG3PreparePrivateStorageObserved(ADMISSION_G3_PROCESS *p
   /* P2a: raise (never lower) this process's limit to what this render asks
    * for its in-flight window; the pool enforces it and the reserve. */
   (void)AppleAgxG3PrivateRaiseOwnerLimit(&process->State->PrivatePool,
-      process->Graph.ProcessId, AppleAgxG3PrivateSceneLimitUnits(render, NULL));
+      process->Graph.ProcessId, AppleAgxG3PrivateSceneLimitUnits(render,
+          process->State->PrivatePool.Clusters, NULL));
   if (!AppleAgxG3PrivatePrepareObserved(&process->State->PrivatePool,
       process->Graph.ProcessId, view.CpuAddress, process->PrivateVa, render,
       manager, scene, diagnostic)) return STATUS_INSUFFICIENT_RESOURCES;
@@ -961,7 +962,8 @@ static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateCachedScene(
   render.Layers=1;render.Samples=1;
   for (s=p->PrivateScenes;s;s=s->Next) {
     if (!s->Cached || (HANDLE)s->Context!=context) continue;
-    fit=AppleAgxG3PrivateSceneFits(&s->Storage,&render,p->PrivateManager.Blocks);
+    fit=AppleAgxG3PrivateSceneFits(&s->Storage,&render,p->PrivateManager.Blocks,
+        p->State->PrivatePool.Clusters);
     if (!fit || (fit==2u && !p->Graph.JobInFlight)) continue;
     for (bytes=0ULL,i=0u;i<6u;++i) bytes+=s->Storage.Extents[i].Bytes;
     if (!best || fit<best_fit || (fit==best_fit && (bytes<best_bytes ||
@@ -3403,6 +3405,10 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
         KeQueryInterruptTime()-(deadline-3000ULL*10000ULL);
   }
   pressureBefore=state->PrivatePressure[1];
+  /* Only of a chip whose topology is accepted (AppleAgxG13CoreTopology);
+   * otherwise 0, the sizes for an unknown count. */
+  state->PrivatePool.Clusters=adapter->GpuCoreMask ?
+      AppleAgxSgxClusters(adapter->GpuIdRegisters[2]) : 0u;
   if (!p || p->Poisoned || p->Graph.Uncertain) {PRIVATE_CAPTURE(1u,~0u,NULL);goto Done;}
   /* Compare handles against attached objects before dereferencing them. */
   for (context=p->Contexts;context && (HANDLE)context!=args->hContext;
@@ -3496,7 +3502,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   render.WidthPx=(USHORT)q.Width;render.HeightPx=(USHORT)q.Height;
   render.UtileWidthPx=(UCHAR)q.UtileWidth;render.UtileHeightPx=(UCHAR)q.UtileHeight;
   render.Layers=1;render.Samples=1;
-  if (!AppleAgxG4ProcessRequiredBytes(&render,required)) {PRIVATE_CAPTURE(8u,~0u,NULL);goto Done;}
+  if (!AppleAgxG4SceneRequiredBytes(&render,state->PrivatePool.Clusters,required)) {PRIVATE_CAPTURE(8u,~0u,NULL);goto Done;}
   if (q.Operation==APPLE_AGX_G3_PRIVATE_ACQUIRE) {
     ADMISSION_G3_PRIVATE_SCENE *s;
     UINT cached=0u,same_context=0u;
@@ -4398,6 +4404,9 @@ static BOOLEAN AdmissionG4PrivateGeometry(ADMISSION_G3_PRIVATE_SCENE *scene,
       r.UtileWidthPx==scene->Geometry.UtileWidthPx &&
       r.UtileHeightPx==scene->Geometry.UtileHeightPx &&
       r.Layers==scene->Geometry.Layers &&
+      AppleAgxG4SceneHoldsRender(&r,
+          ((ADMISSION_G3_PROCESS *)scene->Context->GpuvaG3Process)->State->PrivatePool.Clusters,
+          scene->Storage.Ranges) &&
       RtlCompareMemory(view->Process,scene->Storage.Ranges,sizeof(view->Process))==sizeof(view->Process);
 }
 
@@ -4770,11 +4779,12 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       /* A surface left the GPU's reach since the submit. A GDI job cannot
        * fail: alone, the CPU draws it here and the GPU job runs empty; behind
        * a running job it is refused, and comes back when that has ended. */
-      if (present->Gdi != NULL && !successor && state->ActiveProcess == NULL &&
-          state->PrivateCompletionFence == 0u && !process->Poisoned &&
-          AdmissionG3GdiArenaProven(process, present))
-        AdmissionG3DrawGdiLocked(process, present->Gdi);
-      else
+      if (present->Gdi == NULL || successor || state->ActiveProcess != NULL ||
+          state->PrivateCompletionFence != 0u ||
+          !AdmissionG3GdiArenaProven(process, present) ||
+          !AdmissionG3DrawGdiLocked(state, context, present->Gdi) ||
+          /* It gave the lock up now and then; the rest is read below. */
+          !AdmissionG3PresentAccessible(process, present))
         g4_valid = FALSE;
     }
   } else if (adapter->BackendImage.G4Compute) {
@@ -7297,6 +7307,8 @@ static NTSTATUS AdmissionG3SubmitGdi(ADMISSION_CONTEXT *adapter,
                context->GpuvaG3RootIpa == 0ULL ||
                !context->SchedulerContext.Active) {
       reason = 2u;
+    } else if (AppleAgxGdiJobOverlaps(&submission->Job)) {
+      reason = 4u; /* as for a present: the kernels have no order */
     } else {
       RtlZeroMemory(&present, sizeof(present));
       present.Gdi = &submission->Job;
@@ -7924,6 +7936,7 @@ static NTSTATUS AdmissionG3AcceptGdiContext(ADMISSION_CONTEXT *adapter,
   NTSTATUS accepted;
   LONG deferred;
   if (adapter == NULL || args == NULL || !adapter->Started ||
+      adapter->GdiAccel == 0u || /* off: exactly the driver before it */
       args->hContext == NULL || args->SubmissionFenceId == 0u ||
       args->Flags.Paging || args->NodeOrdinal != 0u || args->EngineOrdinal != 0u)
     return status;

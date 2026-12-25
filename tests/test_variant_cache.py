@@ -289,6 +289,7 @@ struct agx_compiled_shader {
    struct agx_shader_part b;
    const struct agx_uncompiled_shader *so;
    struct agx_bo *bo;
+   unsigned bo_offset;
    unsigned push_range_count;
    struct agx_push_range push[512];
    struct agx_unlinked_uvs_layout uvs;
@@ -317,6 +318,11 @@ static struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size, int a, 
    return bo;
 }
 static void *agx_bo_map(struct agx_bo *bo) { return bo->map; }
+/* a program lies at an offset of a shared buffer (agx_win32_shader_code.h) */
+static struct agx_bo *AgxWin32AsahiShaderCode(struct agx_device *dev, size_t size, const char *l, unsigned *offset) {
+   *offset = 384;
+   return agx_bo_create(dev, size + 384, 0, 0, l);
+}
 static void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo) {
    (void)dev; if (bo) { free(bo->map); free(bo); bo_live--; }
 }
@@ -344,7 +350,7 @@ static struct agx_compiled_shader *compile(struct agx_screen *screen,
 static void same(const struct agx_compiled_shader *a, const struct agx_compiled_shader *b) {
    CHECK(!memcmp(&a->b.info, &b->b.info, sizeof(a->b.info)));
    CHECK(!memcmp(a->b.binary, b->b.binary, a->b.info.binary_size));
-   CHECK(b->bo && !memcmp(b->bo->map, a->b.binary, a->b.info.binary_size));
+   CHECK(b->bo && !memcmp((char *)b->bo->map + b->bo_offset, a->b.binary, a->b.info.binary_size));
    CHECK(a->push_range_count == b->push_range_count &&
          !memcmp(a->push, b->push, sizeof(a->push[0]) * a->push_range_count));
    CHECK(!memcmp(&a->uvs, &b->uvs, sizeof(a->uvs)) &&
@@ -398,7 +404,7 @@ static void test_equal_nir_receipts(void) {
    CHECK(hit_row[AGX_WIN32_VHIT_CODE_SIZE] == ca->b.info.binary_size);
    CHECK(hit_row[AGX_WIN32_VHIT_CODE_HASH] == compiled_hash &&
          hit_row[AGX_WIN32_VHIT_SOURCE_CODE_HASH] == compiled_hash);
-   CHECK(!memcmp(cb->bo->map, ca->b.binary, ca->b.info.binary_size));
+   CHECK(!memcmp((char *)cb->bo->map + cb->bo_offset, ca->b.binary, ca->b.info.binary_size));
    /* the entry keeps its first source: asking again as b, then as a */
    agx_win32_free_read_shader(&screen.dev, variant(&screen, &so[1], b, 6));
    agx_win32_free_read_shader(&screen.dev, variant(&screen, &so[0], a, 6));

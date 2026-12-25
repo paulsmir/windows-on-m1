@@ -680,9 +680,17 @@ int AppleAgxGdiJobBuild(const APPLE_AGX_GDI_ARENA *Arena,
 
 /* ---- The same job on the CPU --------------------------------------------- */
 
+/* Work is counted in pixels; a page counts as this many, so that Stop is
+ * asked often enough whatever the job is made of. */
+#define CPU_PAGE_WORK 512u
+#define CPU_STOP_WORK 4096u
+
 typedef struct {
   APPLE_AGX_GDI_CPU_MAP Map;
+  APPLE_AGX_GDI_CPU_STOP Stop;
   void *Opaque;
+  APPLE_AGX_GDI_CPU_CURSOR *Cursor;
+  unsigned int Work;
   unsigned long long Page[APPLE_AGX_GDI_CPU_ROLES];
   unsigned char *Cpu[APPLE_AGX_GDI_CPU_ROLES];
 } CPU_MEMORY;
@@ -694,10 +702,17 @@ static unsigned char *cpu_at(CPU_MEMORY *m, unsigned int role,
   const unsigned int offset = (unsigned int)(va - page);
   if (m->Page[role] != page) {
     unsigned char *p = m->Map(m->Opaque, va, role);
+    m->Work += CPU_PAGE_WORK;
     m->Page[role] = page;
     m->Cpu[role] = p ? p - offset : 0;
   }
   return m->Cpu[role] ? m->Cpu[role] + offset : 0;
+}
+
+static int cpu_stop(CPU_MEMORY *m) {
+  if (m->Work < CPU_STOP_WORK) return 0;
+  m->Work = 0u;
+  return m->Stop(m->Opaque);
 }
 
 /* Pixels are aligned (surface_valid), so none crosses a page. */
@@ -777,9 +792,13 @@ static int cpu_text(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
   return 1;
 }
 
+enum { CPU_LOST = 0, CPU_DRAWN = 1, CPU_STOPPED = 2 };
+
+/* One pixel may stand for a whole large source: it can stop in the middle. */
 static int cpu_combine(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
                        const AXIS *axis, unsigned int x, unsigned int y,
                        unsigned int *value) {
+  APPLE_AGX_GDI_CPU_CURSOR *at = m->Cursor;
   unsigned int first[2], end[2], n[2], i, c, r, s;
   n[0] = x;
   n[1] = y;
@@ -788,18 +807,34 @@ static int cpu_combine(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
     end[i] = (op->Parameters[1] >> i) & 1u ? axis_index(&axis[i], n[i] + 1u)
                                            : first[i] + 1u;
   }
+  r = first[1];
+  c = first[0];
   *value = op->Parameters[0] ? 0u : 0xffffffffu;
-  for (r = first[1]; r < end[1]; ++r)
-    for (c = first[0]; c < end[0]; ++c) {
+  if (at->Combining) {
+    r += at->Row;
+    c += at->Column;
+    *value = at->Value;
+    at->Combining = 0u;
+  }
+  for (; r < end[1]; ++r, c = first[0])
+    for (; c < end[0]; ++c) {
+      if (cpu_stop(m)) {
+        at->Combining = 1u;
+        at->Row = r - first[1];
+        at->Column = c - first[0];
+        at->Value = *value;
+        return CPU_STOPPED;
+      }
       if (!cpu_source(m, op, axis[0].B + axis[0].Sign * c,
                       axis[1].B + axis[1].Sign * r, &s))
-        return 0;
+        return CPU_LOST;
+      ++m->Work;
       *value = op->Parameters[0] ? *value | s : *value & s;
     }
-  return 1;
+  return CPU_DRAWN;
 }
 
-/* 1: drawn (or left alone by a colour key), 0: something is out of reach. */
+/* CPU_DRAWN also for a pixel a colour key leaves alone. */
 static int cpu_pixel(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
                      const AXIS *axis, unsigned int x, unsigned int y,
                      unsigned char *out) {
@@ -823,8 +858,11 @@ static int cpu_pixel(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
     value = cpu_rop(op->Parameters[0], op->Parameters[1], s, CPU_TARGET);
     break;
   case AppleAgxGdiKernelIdCombine:
-    if (!cpu_combine(m, op, axis, x, y, &value)) return 0;
+  {
+    const int combined = cpu_combine(m, op, axis, x, y, &value);
+    if (combined != CPU_DRAWN) return combined;
     break;
+  }
   case AppleAgxGdiKernelIdAlpha: value = cpu_alpha(op->Parameters, s, CPU_TARGET); break;
   case AppleAgxGdiKernelIdTransparent:
     if ((s & op->Parameters[1]) == op->Parameters[0]) return 1;
@@ -841,45 +879,220 @@ static int cpu_pixel(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB_OP *op,
   return 1;
 }
 
-unsigned long long AppleAgxGdiJobDrawCpu(const APPLE_AGX_GDI_JOB *Job,
-                                         APPLE_AGX_GDI_CPU_MAP Map,
-                                         void *Opaque) {
-  unsigned long long lost = 0ULL;
-  unsigned int o, i, x, y;
+/* ---- Source and destination in one surface ---- */
+
+static APPLE_AGX_GDI_JOB_RECT op_box(const APPLE_AGX_GDI_JOB *job,
+                                     const APPLE_AGX_GDI_JOB_OP *op) {
+  APPLE_AGX_GDI_JOB_RECT box = job->Rects[op->FirstRect];
+  unsigned int i;
+  for (i = 1u; i < op->RectCount; ++i) {
+    const APPLE_AGX_GDI_JOB_RECT *r = &job->Rects[op->FirstRect + i];
+    box.Left = min_int(box.Left, r->Left);
+    box.Top = min_int(box.Top, r->Top);
+    box.Right = max_int(box.Right, r->Right);
+    box.Bottom = max_int(box.Bottom, r->Bottom);
+  }
+  return box;
+}
+
+/* May the operation read a pixel it also writes? */
+static int op_overlaps(const APPLE_AGX_GDI_JOB *job,
+                       const APPLE_AGX_GDI_JOB_OP *op) {
+  const APPLE_AGX_GDI_JOB_RECT *dr = &op->DestinationRect;
+  APPLE_AGX_GDI_JOB_RECT d, s = op->SourceRect;
+  if (op->Mapping == APPLE_AGX_GDI_MAP_NONE ||
+      op->Source.Va != op->Destination.Va)
+    return 0;
+  d = op_box(job, op);
+  if (op->Mapping == APPLE_AGX_GDI_MAP_OFFSET) {
+    const int x = s.Left - dr->Left, y = s.Top - dr->Top;
+    s.Left = d.Left + x;
+    s.Right = d.Right + x;
+    s.Top = d.Top + y;
+    s.Bottom = d.Bottom + y;
+  }
+  return s.Left < d.Right && d.Left < s.Right && s.Top < d.Bottom &&
+         d.Top < s.Bottom;
+}
+
+int AppleAgxGdiJobOverlaps(const APPLE_AGX_GDI_JOB *Job) {
+  unsigned int o;
+  if (!job_valid(Job)) return 0;
+  for (o = 0u; o < Job->OpCount; ++o)
+    if (op_overlaps(Job, &Job->Ops[o])) return 1;
+  return 0;
+}
+
+/* GDI's result is that of a copy of the source made first. Without the copy
+ * it takes an order in which every pixel is read before it is written. Along
+ * one axis source(n) - n only falls when the picture grows (or keeps its
+ * size) and only rises when it shrinks, so the pixels that read to their left
+ * form one run at one end: they go from right to left, the others from left
+ * to right, and the run whose sources lie in the other one goes first.
+ * Rows in such an order, and the pixels of a row, make it right for the
+ * plane: a row reads itself and rows not yet written. A mirrored axis has no
+ * such order; Windows does not send one (NoSameBitmapOverlappedStretchBlt). */
+typedef struct {
+  unsigned int Size, Backward; /* pixels that go from right to left */
+  int Shrinks;
+} CPU_ORDER;
+
+static void cpu_order(const APPLE_AGX_GDI_JOB_OP *op, const AXIS *axis,
+                      const APPLE_AGX_GDI_JOB_RECT *box, unsigned int i,
+                      CPU_ORDER *order) {
+  const APPLE_AGX_GDI_JOB_RECT *sr = &op->SourceRect, *dr = &op->DestinationRect;
+  const unsigned int origin = (unsigned int)(i ? box->Top : box->Left);
+  const int combined = op->Mapping == APPLE_AGX_GDI_MAP_COMBINE &&
+                       ((op->Parameters[1] >> i) & 1u);
+  unsigned int n;
+  order->Size = i ? extent(box->Top, box->Bottom) : extent(box->Left, box->Right);
+  order->Backward = 0u;
+  order->Shrinks = op->Mapping != APPLE_AGX_GDI_MAP_OFFSET &&
+      (i ? extent(sr->Top, sr->Bottom) > extent(dr->Top, dr->Bottom)
+         : extent(sr->Left, sr->Right) > extent(dr->Left, dr->Right));
+  if (axis->Sign != 1u && op->Mapping != APPLE_AGX_GDI_MAP_OFFSET) return;
+  for (n = 0u; n < order->Size; ++n) {
+    /* The last source pixel n reads, relative to n itself. */
+    const unsigned int last = op->Mapping == APPLE_AGX_GDI_MAP_OFFSET
+        ? axis->B + n
+        : axis->B + (combined ? axis_index(axis, n + 1u) - 1u
+                              : axis_index(axis, n));
+    const int to = (int)(last - (origin + n));
+    if (to < 0) ++order->Backward;
+  }
+}
+
+/* The k-th pixel to draw. */
+static unsigned int cpu_ordered(const CPU_ORDER *order, unsigned int k) {
+  const unsigned int forward = order->Size - order->Backward;
+  if (order->Shrinks) /* the run at the start goes backward, and last */
+    return k < forward ? order->Backward + k : order->Size - 1u - k;
+  return k < order->Backward ? order->Size - 1u - k : k - order->Backward;
+}
+
+/* All rects of the operation together, pixel by pixel: a rect may read what
+ * another one writes. 0: stopped. */
+static int cpu_draw_overlapping(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB *job,
+                                const APPLE_AGX_GDI_JOB_OP *op) {
+  const APPLE_AGX_GDI_JOB_RECT box = op_box(job, op);
+  const APPLE_AGX_GDI_JOB_RECT *rects = &job->Rects[op->FirstRect];
+  APPLE_AGX_GDI_CPU_CURSOR *at = m->Cursor;
+  const unsigned int bytes = op->Destination.BytesPerPixel;
+  CPU_ORDER order[2];
+  AXIS axis[2];
+  unsigned int i, hit = 0u;
+  for (i = 0u; i < 2u; ++i) {
+    job_axis(op, &box, i, &axis[i]);
+    cpu_order(op, &axis[i], &box, i, &order[i]);
+  }
+  for (; at->Y < order[1].Size; ++at->Y, at->X = 0u)
+    for (; at->X < order[0].Size; ++at->X) {
+      const unsigned int x = cpu_ordered(&order[0], at->X);
+      const unsigned int y = cpu_ordered(&order[1], at->Y);
+      const int left = box.Left + (int)x, top = box.Top + (int)y;
+      unsigned char *out;
+      int drawn;
+      if (cpu_stop(m)) return 0;
+      ++m->Work;
+      for (i = 0u; i < op->RectCount; ++i) {
+        const APPLE_AGX_GDI_JOB_RECT *r = &rects[hit];
+        if (left >= r->Left && left < r->Right && top >= r->Top &&
+            top < r->Bottom)
+          break;
+        hit = hit + 1u < op->RectCount ? hit + 1u : 0u;
+      }
+      m->Work += i;
+      if (i == op->RectCount) continue; /* between the rects */
+      out = cpu_at(m, APPLE_AGX_GDI_CPU_DESTINATION, op->Destination.Va +
+          (unsigned long long)(unsigned int)top * op->Destination.Pitch +
+          (unsigned long long)(unsigned int)left * bytes);
+      if (!out) at->Combining = 0u; /* left between two parts of a pixel */
+      drawn = out ? cpu_pixel(m, op, axis, x, y, out) : CPU_LOST;
+      if (drawn == CPU_STOPPED) return 0;
+      if (drawn == CPU_LOST) ++at->Lost;
+    }
+  for (i = 0u; i < op->RectCount; ++i)
+    at->Done += (unsigned long long)extent(rects[i].Left, rects[i].Right) *
+                extent(rects[i].Top, rects[i].Bottom);
+  at->X = at->Y = 0u;
+  return 1;
+}
+
+int AppleAgxGdiJobDrawCpu(const APPLE_AGX_GDI_JOB *Job,
+                          APPLE_AGX_GDI_CPU_MAP Map,
+                          APPLE_AGX_GDI_CPU_STOP Stop, void *Opaque,
+                          APPLE_AGX_GDI_CPU_CURSOR *At) {
+  unsigned int i;
   CPU_MEMORY memory;
-  if (!Map || !job_valid(Job)) return ~0ULL;
+  if (!Map || !Stop || !job_valid(Job)) {
+    At->Lost = ~0ULL;
+    return 1;
+  }
   zero_bytes(&memory, sizeof(memory));
   memory.Map = Map;
+  memory.Stop = Stop;
   memory.Opaque = Opaque;
+  memory.Cursor = At;
   for (i = 0u; i < APPLE_AGX_GDI_CPU_ROLES; ++i) memory.Page[i] = ~0ULL;
-  for (o = 0u; o < Job->OpCount; ++o) {
-    const APPLE_AGX_GDI_JOB_OP *op = &Job->Ops[o];
-    for (i = 0u; i < op->RectCount; ++i) {
-      const APPLE_AGX_GDI_JOB_RECT *r = &Job->Rects[op->FirstRect + i];
+  for (; At->Op < Job->OpCount; ++At->Op, At->Rect = 0u) {
+    const APPLE_AGX_GDI_JOB_OP *op = &Job->Ops[At->Op];
+    if (op_overlaps(Job, op)) {
+      if (!cpu_draw_overlapping(&memory, Job, op)) return 0;
+      continue;
+    }
+    for (; At->Rect < op->RectCount; ++At->Rect, At->Y = 0u) {
+      const APPLE_AGX_GDI_JOB_RECT *r = &Job->Rects[op->FirstRect + At->Rect];
       const unsigned int width = extent(r->Left, r->Right);
       const unsigned int height = extent(r->Top, r->Bottom);
+      const unsigned int bytes = op->Destination.BytesPerPixel;
       AXIS axis[2];
       job_axis(op, r, 0u, &axis[0]);
       job_axis(op, r, 1u, &axis[1]);
-      for (y = 0u; y < height; ++y)
-        for (x = 0u; x < width;) {
-          const unsigned int bytes = op->Destination.BytesPerPixel;
+      for (; At->Y < height; ++At->Y, At->X = 0u)
+        while (At->X < width) {
           const unsigned long long va = op->Destination.Va +
-              (unsigned long long)((unsigned int)r->Top + y) *
+              (unsigned long long)((unsigned int)r->Top + At->Y) *
                   op->Destination.Pitch +
-              (unsigned long long)((unsigned int)r->Left + x) * bytes;
-          unsigned char *out = cpu_at(&memory, APPLE_AGX_GDI_CPU_DESTINATION, va);
-          unsigned int count = (APPLE_AGX_GDI_CPU_PAGE_BYTES -
+              (unsigned long long)((unsigned int)r->Left + At->X) * bytes;
+          unsigned char *out;
+          unsigned int x = At->X, end = x + (APPLE_AGX_GDI_CPU_PAGE_BYTES -
               (unsigned int)(va & (APPLE_AGX_GDI_CPU_PAGE_BYTES - 1u))) / bytes;
-          if (count > width - x) count = width - x;
-          if (!out) lost += count;
-          for (; count; --count, ++x)
-            if (out) {
-              if (!cpu_pixel(&memory, op, axis, x, y, out)) ++lost;
-              out += bytes;
-            }
+          int drawn = CPU_DRAWN;
+          if (end > width) end = width;
+          if (cpu_stop(&memory)) return 0;
+          out = cpu_at(&memory, APPLE_AGX_GDI_CPU_DESTINATION, va);
+          if (!out) { /* nothing to do in this page */
+            At->Combining = 0u; /* it left between two parts of a pixel */
+            At->Lost += end - x;
+            At->Done += end - x;
+            At->X = end;
+            continue;
+          }
+          while (x < end) {
+            drawn = cpu_pixel(&memory, op, axis, x, At->Y, out);
+            if (drawn == CPU_STOPPED) break;
+            if (drawn == CPU_LOST) ++At->Lost;
+            out += bytes;
+            ++x;
+            if (memory.Work >= CPU_STOP_WORK) break; /* asked above */
+          }
+          memory.Work += x - At->X;
+          At->Done += x - At->X;
+          At->X = x;
+          if (drawn == CPU_STOPPED) return 0;
         }
     }
   }
-  return lost;
+  return 1;
+}
+
+unsigned long long AppleAgxGdiJobCpuRest(const APPLE_AGX_GDI_JOB *Job,
+                                         const APPLE_AGX_GDI_CPU_CURSOR *At) {
+  unsigned long long pixels = 0ULL;
+  unsigned int i;
+  if (At->Lost == ~0ULL || !job_valid(Job)) return 0ULL;
+  for (i = 0u; i < Job->RectCount; ++i)
+    pixels += (unsigned long long)extent(Job->Rects[i].Left, Job->Rects[i].Right) *
+              extent(Job->Rects[i].Top, Job->Rects[i].Bottom);
+  return pixels > At->Done ? pixels - At->Done : 0ULL;
 }

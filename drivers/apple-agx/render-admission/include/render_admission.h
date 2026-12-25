@@ -1390,6 +1390,12 @@ typedef struct _ADMISSION_CONTEXT {
   /* The job BackendImage.Present.Gdi points to while one is bound. */
   APPLE_AGX_GDI_JOB GdiBoundJob;
   volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  /* A GDI fence that was accepted and has no packet of its own (the last
+   * resort of AdmissionCpuQueueSubmit), until it is reported; 0: none. */
+  ULONG GdiLostFence;
+  /* The one being reported, 0: none. Set under SchedulerLock; until its
+   * report is out nothing starts on node 0 and no preemption is claimed. */
+  volatile LONG GdiLostReporting;
   volatile LONG64 GdiJobsQpc;
   /* rc90 build-ahead: fence of the head entry bound (Prebound, or Binding/
    * Dropped while the worker binds or unbinds it) into BackendImage while
@@ -1611,6 +1617,9 @@ typedef struct _ADMISSION_ALLOCATION_HANDLE {
   /* EXP1060: a classless allocation created with presentation resource data
    * (a swapchain or primary surface); the copy escape may access it. */
   ULONG Presentation;
+  /* ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED: a LinearToSrgb present of this
+   * source is a plain copy. */
+  ULONG SrgbEncoded;
   /* rc110 (EXP2049): the only allocations the scanout gates accept: a plain
    * linear description (the D3D11 UMD's AIL-linear textures, the D3D12
    * presentation storage and the standard allocations the KMD describes
@@ -2705,6 +2714,10 @@ NTSTATUS AdmissionCpuQueueSubmit(_In_ ADMISSION_CONTEXT *Context,
     _In_ const DXGKARG_SUBMITCOMMAND *Args, ULONG Kind,
     _In_reads_bytes_(Bytes) const VOID *Data, UINT Bytes);
 void AdmissionDispatchQueuedWork(_In_ ADMISSION_CONTEXT *Context);
+/* A CPU packet not yet done draws a GDI job of this render context. Such a
+ * packet does not set the context's FenceOutstanding. */
+BOOLEAN AdmissionGdiCpuHoldsContext(_In_ ADMISSION_CONTEXT *Context,
+                                    _In_ const VOID *RenderContext);
 void AdmissionPagingQueueActive(_In_ ADMISSION_CONTEXT *Context);
 /* Caller holds PagingLock. */
 void AdmissionPagingUpdateIdleLocked(_In_ ADMISSION_CONTEXT *Context);
@@ -2716,6 +2729,9 @@ NTSTATUS AdmissionMemoryRuntimeExecutePresent(_In_ ADMISSION_CONTEXT *Context,
     _In_reads_bytes_(Bytes) const VOID *Command, UINT Bytes,
     _Out_ ULONGLONG *BytesCopied);
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* Reports GdiLostFence to Windows once every fence before it has ended and
+ * been reported. IRQL <= DISPATCH_LEVEL, no lock held. */
+void AdmissionSchedulerEndLostFence(_Inout_ ADMISSION_CONTEXT *Context);
 void AdmissionGpuvaG3DrawGdi(_In_ ADMISSION_CONTEXT *Adapter,
                              _Inout_ ADMISSION_GDI_SUBMISSION *Submission);
 NTSTATUS AdmissionGpuvaG3ExecutePresentVirtual(_In_ ADMISSION_CONTEXT *Adapter,

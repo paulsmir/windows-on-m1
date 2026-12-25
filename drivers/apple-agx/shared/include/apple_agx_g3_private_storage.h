@@ -5,7 +5,7 @@
 #include <string.h>
 
 /* TVB heap blocks are 128 KiB (Asahi buffer.rs BLOCK_SIZE); the process
- * window holds 32, matching AppleAgxG4ProcessRequiredBytes. rc80: the KMD
+ * window holds 32, matching AppleAgxG4SceneRequiredBytes. rc80: the KMD
  * continues the heap into its TVB window (apple_agx_g3_tvb.h), backed from
  * slab leases; the lists below already name those blocks. */
 #define APPLE_AGX_G3_PRIVATE_HEAP_BLOCK 0x20000u
@@ -60,10 +60,11 @@ static inline void AppleAgxG3PrivatePrepareFailure(
  * ranges. The scene ranges follow the tile count, so they follow the sample
  * count through the utile. 0 when the render has no valid shape. */
 static inline unsigned AppleAgxG3PrivateSceneLimitUnits(
-    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned *scene_units) {
+    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned clusters,
+    unsigned *scene_units) {
   unsigned required[9], scene=0, manager;
   if (scene_units) *scene_units=0;
-  if (!render || !AppleAgxG4ProcessRequiredBytes(render,required)) return 0;
+  if (!render || !AppleAgxG4SceneRequiredBytes(render,clusters,required)) return 0;
   for (unsigned i=3;i<9;++i)
     scene+=(required[i]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT;
   manager=(required[0]+APPLE_AGX_G3_PRIVATE_UNIT-1u)/APPLE_AGX_G3_PRIVATE_UNIT+
@@ -76,15 +77,16 @@ static inline unsigned AppleAgxG3PrivateSceneLimitUnits(
 
 /* Wom1PrivateSceneFit: may storage prepared for one render size serve another?
  * 0 no, 1 every extent has exactly the size this render needs, 2 all are
- * large enough. Sizes come from AppleAgxG4ProcessRequiredBytes, the rule the
- * submit parser and the job builder check; blocks is what the manager has
+ * large enough. Sizes come from AppleAgxG4SceneRequiredBytes, the rule of
+ * construction, for the GPU's clusters; blocks is what the manager has
  * backed, which construction requires too (AppleAgxG3PrivatePrepareObserved). */
 static inline unsigned AppleAgxG3PrivateSceneFits(
     const APPLE_AGX_G3_PRIVATE_SCENE *scene,
-    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned blocks) {
+    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned blocks,
+    unsigned clusters) {
   unsigned required[9], need, fit=1u;
   if (!scene || !scene->Generation || !render || render->Layers!=1 ||
-      render->Samples!=1 || !AppleAgxG4ProcessRequiredBytes(render,required))
+      render->Samples!=1 || !AppleAgxG4SceneRequiredBytes(render,clusters,required))
     return 0;
   need=AppleAgxG4MinTvbBlocks(render->WidthPx,render->HeightPx);
   if (!need || need>blocks) return 0;
@@ -109,7 +111,7 @@ static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *po
   if (diagnostic) memset(diagnostic,0,sizeof(*diagnostic));
   if (!pool || !owner || !cpu || !manager || !scene || scene->Generation ||
       va < (1ULL<<25) || va >= (1ULL<<39) || (va&0x01ffffffULL) ||
-      !AppleAgxG4ProcessRequiredBytes(render,required) ||
+      !AppleAgxG4SceneRequiredBytes(render,pool->Clusters,required) ||
       render->Layers!=1 || render->Samples!=1 ||
       required[2]!=APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK ||
       required[0]<APPLE_AGX_G4_TVB_HEAP_BLOCKS*16u ||

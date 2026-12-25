@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -99,8 +101,9 @@ struct RuntimeHandle { HANDLE handle; };
 struct ADMISSION_UMD_ADAPTER {RuntimeHandle RuntimeAdapter;};
 struct Callbacks { HRESULT (*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*); };
 struct ScreenBuffer { bool Active; UINT KernelAllocation; ULONGLONG CanonicalGpuVa; };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
- int ScreenBufferLock; ScreenBuffer ScreenBuffers[2]; bool DwmFrameArmAttempted;
+ int ScreenBufferLock; ADMISSION_UMD_SLOT_ARRAY<ScreenBuffer,2> ScreenBuffers; bool DwmFrameArmAttempted;
  UINT DwmFrameLastAllocation; ULONGLONG DwmFrameLastVa; UINT DwmFrameArmAttempts;
  Callbacks *KernelCallbacks; ADMISSION_UMD_ADAPTER *Adapter;
  RuntimeHandle RuntimeDevice; HANDLE KernelContext;

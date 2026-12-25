@@ -26,7 +26,7 @@ import tempfile
 import unittest
 
 from test_dxbc_to_nir import ROOT, local_tree, host_flags
-from test_d3d12_view_mapping import block
+from test_d3d12_view_mapping import block, plane_copies
 
 OWNER = ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp'
 RING = ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_level_ring.h'
@@ -43,7 +43,8 @@ FUNCTIONS = ('static unsigned block_bytes(',
 
 def owner_functions(text):
     defines = ''.join(line + '\n' for line in text.splitlines() if line.startswith('#define AGX_D3D12_LEVEL_PATH_'))
-    return defines + '\n'.join(block(text, n) for n in FUNCTIONS if n in text)
+    code = '\n'.join(block(text, n) for n in FUNCTIONS if n in text)
+    return defines + code.replace('static HRESULT staged_upload(', plane_copies(text) + 'static HRESULT staged_upload(', 1)
 
 
 def build_fixture(tmp, name, flags=(), owner_edit=None):
@@ -192,13 +193,14 @@ int main(void) {
                 self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
 
     def test_owner_wiring(self):
-        """The level path is tried first in the staging blit, its ring is an
+        """The level path is tried first in the staging blit (not for one
+        plane of a depth/stencil texture), its ring is an
         UPLOAD-heap buffer, it drains through the synchronous submit, and the
         owner releases the ring and the scratch."""
         text = OWNER.read_text()
         staged = block(text, 'static HRESULT staged_upload(')
         self.assertIn('{\n  /* rc103: a whole GPU-only level takes one compute copy instead */\n'
-                      '  const HRESULT level = level_upload(owner, copy, texture, buffer, tbox, bbox);\n'
+                      '  const HRESULT level = plane ? S_FALSE : level_upload(owner, copy, texture, buffer, tbox, bbox);\n'
                       '  if (level != S_FALSE) return level;\n', staged)
         self.assertLess(text.index('static HRESULT level_upload('), text.index('static HRESULT staged_upload('))
         level = block(text, 'static HRESULT level_upload(')

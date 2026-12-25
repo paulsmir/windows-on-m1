@@ -16,8 +16,10 @@ using HANDLE = void *;
 using HRESULT = int32_t; using D3DKMT_HANDLE = unsigned;
 #define APIENTRY
 #define SUCCEEDED(hr) ((hr) >= 0)
+#define FAILED(hr) ((hr) < 0)
 static constexpr HRESULT S_OK = 0;
 static constexpr HRESULT E_INVALIDARG = static_cast<HRESULT>(0x80070057u);
+static constexpr HRESULT E_OUTOFMEMORY = static_cast<HRESULT>(0x8007000eu);
 static constexpr HRESULT E_NOTIMPL = static_cast<HRESULT>(0x80004001u);
 static constexpr HRESULT E_FAIL = static_cast<HRESULT>(0x80004005u);
 static constexpr UINT D3D12DDI_TABLE_TYPE_DEVICE_CORE = 0;
@@ -31,6 +33,7 @@ struct D3D12DDI_HRTCOMMANDLIST { void *handle; };
 struct D3D12DDI_HCOMMANDQUEUE { void *pDrvPrivate; };
 struct D3D12DDI_HRTCOMMANDQUEUE { void *handle; };
 struct D3D12DDIARG_FENCE_OPERATION { UINT unused; };
+struct D3D12DDIARG_BLT { UINT unused; };
 struct D3DDDICB_CREATECONTEXTVIRTUAL {
     UINT NodeOrdinal, EngineAffinity;
     void *pPrivateDriverData;
@@ -64,8 +67,8 @@ struct D3D12DDIARG_CREATEELEMENTLAYOUT {
     UINT NumElements;
 };
 struct D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 {
-    void *preceding_wdk_pointer_slots[15];
-    VOID (APIENTRY *pfnExecuteBundle)(D3D12DDI_HCOMMANDLIST, D3D12DDI_HCOMMANDLIST);
+    void *preceding_wdk_pointer_slots[18];
+    VOID (APIENTRY *pfnBlt)(D3D12DDI_HCOMMANDLIST, const D3D12DDIARG_BLT *);
 };
 struct D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 {
     void *preceding_wdk_pointer_slots[5];
@@ -100,6 +103,11 @@ static UINT expected_offset = 84 * sizeof(void *);
 static void OutputDebugStringA(const char *) {}
 static UINT GetCurrentProcessId() { return 17; }
 static LONG InterlockedIncrement(volatile LONG *value) { return ++*value; }
+[[maybe_unused]] static LONG InterlockedCompareExchange(volatile LONG *value, LONG next, LONG expected) {
+    const LONG old = *value;
+    if (old == expected) *value = next;
+    return old;
+}
 static void AdmissionUmdDiagnostic(const char *name, HRESULT status,
                                    const UINT *values, UINT count) {
     if (std::strcmp(name, "measure-d3d12-rejected")) return;
@@ -123,6 +131,27 @@ struct D3D12DDI_VIEWPORT { FLOAT unused; };
 struct RECT { LONG unused; };
 struct AgxD3d12Device;
 static void PublishDeviceIdentity(AgxD3d12Device *) {}
+#include "agx_d3d12_live_heaps.h"
+/* The CPU shader provider and the kernel callback bridge take no part in the
+ * error route; test_d3d12_device_initialization covers CreateDevice itself. */
+struct AgxCpuProvider {};
+struct AgxCpuDevice { uint64_t value; };
+enum class AgxCpuProviderStatus { Ok, ProjectOOM, Exhausted };
+static AgxCpuProvider test_provider;
+static AgxCpuProvider *AgxCpuProviderCreate() { return &test_provider; }
+static AgxCpuProviderStatus AgxCpuRegisterDevice(AgxCpuProvider *, D3D12DDI_HDEVICE, void *, void *,
+                                                 AgxCpuDevice *out) {
+    out->value = 1;
+    return AgxCpuProviderStatus::Ok;
+}
+static AgxCpuProviderStatus AgxCpuProviderDestroy(AgxCpuProvider **provider) {
+    *provider = nullptr;
+    return AgxCpuProviderStatus::Ok;
+}
+static const D3DDDI_DEVICECALLBACKS *AdmitKernelCallbacks(AgxD3d12Device *,
+                                                          const D3D12DDIARG_CREATEDEVICE_0003 *arg) {
+    return arg->pKTCallbacks;
+}
 /* ACTUAL_DEVICE */
 static void Fill(D3D12DDI_DEVICE_FUNCS_CORE_0003 &f) {
     /* ACTUAL_TABLE_ASSIGNMENT */
@@ -239,9 +268,10 @@ int main() {
     }
     expected_status = E_NOTIMPL;
     expected_table = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D;
-    expected_offset = 15 * sizeof(void *);
+    expected_offset = 18 * sizeof(void *);
     calls[0] = calls[1] = wrong_handle = diagnostics = 0;
-    for (unsigned i : {0u, 1u, 0u}) lists.pfnExecuteBundle(handles[i], handles[1-i]);
+    const D3D12DDIARG_BLT blt{};
+    for (unsigned i : {0u, 1u, 0u}) lists.pfnBlt(handles[i], &blt);
     if (calls[0] || calls[1] || list_calls[0] != 2 || list_calls[1] != 1 || wrong_handle || diagnostics != 3) {
         std::fprintf(stderr, "list-route deviceA=%u deviceB=%u listA=%u listB=%u wrong=%u receipts=%u\n",
                      calls[0], calls[1], list_calls[0], list_calls[1], wrong_handle, diagnostics);
@@ -249,8 +279,8 @@ int main() {
     }
     callback_tables[1].pfnSetCommandListErrorCb = nullptr;
     list_calls[0] = list_calls[1] = diagnostics = 0;
-    lists.pfnExecuteBundle(handles[0], handles[1]);
-    lists.pfnExecuteBundle(handles[1], handles[0]);
+    lists.pfnBlt(handles[0], &blt);
+    lists.pfnBlt(handles[1], &blt);
     if (list_calls[0] != 1 || list_calls[1] || calls[0] || calls[1] || diagnostics != 2) return 13;
     D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue_table{};
     FillQueue(queue_table);

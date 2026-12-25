@@ -88,8 +88,10 @@ static bool srv1_ssbo() { return g_srv1; }
 #define DXBC_NIR_SRV_SSBO_SLOT 16
 #define DXBC_NIR_MAX_SRV_SSBOS 16
 #endif
-static bool dxbc_nir_mark_root_views(struct nir_shader *, uint32_t cbv, uint32_t uav) {
+static uint32_t g_accessed = ~0u; /* the slots the shader accesses */
+static bool dxbc_nir_mark_root_views(struct nir_shader *, uint32_t cbv, uint32_t uav, uint32_t used[2]) {
   ++g_marks; g_cbv = cbv; g_uav = uav;
+  used[0] = cbv & g_accessed; used[1] = uav & g_accessed;
   return true;
 }
 '''
@@ -130,42 +132,49 @@ int main() {
   bind(&map, DXBC_BINDING_SRV, 0, 4, 0);                    /* root SRV: a texel buffer */
   const UINT tokens[2] = {0x77, 2};
   nir_shader nir = {};
+  AGX_D3D12_UNCHECKED unchecked = {7, 7};
   /* no root signature in scope: nothing marked, no receipt */
-  mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens);
-  CHECK(g_marks == 0 && g_receipts.empty());
+  mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens, &unchecked);
+  CHECK(g_marks == 0 && g_receipts.empty() && !unchecked.Cbvs && !unchecked.Buffers);
   {
     RootViewsScope roots(&views);
-    mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens);
+    mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens, &unchecked);
     CHECK(g_marks == 1 && g_uav == 0x5u && g_cbv == 0x1u);
     CHECK(g_receipts.size() == 1);
     const std::vector<UINT> want = {MESA_SHADER_COMPUTE, 0x77u, 0x1u, 0x5u, 0x3u, 0xfu, 1u, 0u};
     CHECK(g_receipts.back() == want);
-    mark_root_views(&nir, MESA_SHADER_VERTEX, &map, tokens);
+    CHECK(unchecked.Cbvs == 0x1u && unchecked.Buffers == 0x5u);
+    /* only what the shader accesses may keep a call from running */
+    g_accessed = 0x4u;
+    mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens, &unchecked);
+    CHECK(!unchecked.Cbvs && unchecked.Buffers == 0x4u);
+    g_accessed = ~0u;
+    mark_root_views(&nir, MESA_SHADER_VERTEX, &map, tokens, &unchecked);
     CHECK(g_uav == 0x5u && g_cbv == 0u);
-    mark_root_views(&nir, MESA_SHADER_FRAGMENT, &map, tokens);
+    mark_root_views(&nir, MESA_SHADER_FRAGMENT, &map, tokens, &unchecked);
     CHECK(g_uav == 0x1u && g_cbv == 0x1u);
     const int marks = g_marks;
-    mark_root_views(&nir, MESA_SHADER_GEOMETRY, &map, tokens);
+    mark_root_views(&nir, MESA_SHADER_GEOMETRY, &map, tokens, &unchecked);
     CHECK(g_marks == marks + 1 && g_uav == 0x1u && g_cbv == 0u);
     /* SM5.0 identity bindings: the register of space 0 is the slot */
     struct dxbc_binding_map identity = {};
-    mark_root_views(&nir, MESA_SHADER_COMPUTE, &identity, tokens);
+    mark_root_views(&nir, MESA_SHADER_COMPUTE, &identity, tokens, &unchecked);
     CHECK(g_uav == 0x2u && g_cbv == 0x1u);
     /* SRV-1: with APPLE_AGX_D3D12_SRV_SSBO the root SRV slot 0 is unchecked at shader buffer 16 */
     g_srv1 = true;
-    mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens);
-    CHECK(g_uav == (0x5u | 1u << 16) && g_receipts.back()[7] == 1u);
+    mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens, &unchecked);
+    CHECK(g_uav == (0x5u | 1u << 16) && g_receipts.back()[7] == 1u && unchecked.Buffers == (0x5u | 1u << 16));
     g_srv1 = false;
     /* the opt-out keeps every check and still receipts */
     g_env = "1";
     const int before = g_marks;
-    mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens);
-    CHECK(g_marks == before && g_receipts.back()[6] == 2u && g_receipts.back()[3] == 0x5u);
+    mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens, &unchecked);
+    CHECK(g_marks == before && g_receipts.back()[6] == 2u && g_receipts.back()[3] == 0x5u && !unchecked.Cbvs && !unchecked.Buffers);
     g_env = NULL;
   }
   /* the scope is restored */
   const size_t receipts = g_receipts.size();
-  mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens);
+  mark_root_views(&nir, MESA_SHADER_COMPUTE, &map, tokens, &unchecked);
   CHECK(g_receipts.size() == receipts);
   if (!failures) printf("ROOT_VIEWS_OK\n");
   return failures != 0;
@@ -178,12 +187,13 @@ class RootViews(unittest.TestCase):
         owner, header, ddi = OWNER.read_text(), HEADER.read_text(), DDI.read_text()
         views = re.search(r'#define AGX_D3D12_ROOT_VIEWS_MAX \d+\ntypedef struct AGX_D3D12_ROOT_VIEWS \{.*?\} AGX_D3D12_ROOT_VIEWS;',
                           header, re.S).group()
+        unchecked = re.search(r'typedef struct \{\n  uint32_t Cbvs, Buffers;\n\} AGX_D3D12_UNCHECKED;', header).group()
         stages = re.search(r'enum \{ AGX_D3D12_HEAP_VS.*?\};', header, re.S).group()
         slots = '\n'.join(re.search(r'#define %s \d+' % n, header).group()
                           for n in ('AGX_D3D12_CBV_SLOTS', 'AGX_D3D12_UAV_SLOTS'))
         start = owner.index('static thread_local const AGX_D3D12_ROOT_VIEWS *t_root_views;')
         end = owner.index('\n}\n', owner.index('static void mark_root_views(')) + 3
-        source = '\n'.join([PRELUDE, slots, stages, views,
+        source = '\n'.join([PRELUDE, slots, stages, unchecked, views,
                             struct(ddi, 'struct AgxD3d12RootParameter {'),
                             struct(ddi, 'struct AgxD3d12RootSignature {'),
                             function(ddi, 'static void RootViews('),
@@ -206,7 +216,7 @@ class RootViews(unittest.TestCase):
         graphics = function(ddi, 'static HRESULT CompileGraphics(')
         self.assertLess(graphics.index('memset(&desc, 0, sizeof(desc));'), graphics.index('desc.Root = &pso->root_views;'))
         variant = function(ddi, 'static void *MinmaxVariant(')
-        self.assertIn('AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS], &pso->root_views,', variant)
+        self.assertIn('AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS],\n                                                key.checked ? nullptr : &pso->root_views, &v->compute);', variant)
         self.assertIn('AGX_D3D12_GRAPHICS_DESC desc = pso->owner_desc;', variant)
         self.assertIn('CompileForRecord(list->device, pso, root, true)', function(ddi, 'static void RecordDispatch('))
         self.assertIn('CompileForRecord(list->device, pso, list->graphics_root, false)', function(ddi, 'static void RecordDraw('))
@@ -215,10 +225,24 @@ class RootViews(unittest.TestCase):
         self.assertIn('RootViewsScope roots(root);', function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeRoot('))
         self.assertIn('RootViewsScope roots(desc->Root);', function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateGraphics('))
         flags = function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(')
-        self.assertLess(flags.index('translate_shader('), flags.index('mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens);'))
+        self.assertLess(flags.index('translate_shader('), flags.index('mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens, &compute->Unchecked);'))
         self.assertLess(flags.index('mark_root_views('), flags.index('create_compute_state('))
         shader = function(owner, 'static void *create_shader(')
-        self.assertLess(shader.index('translate_shader('), shader.index('mark_root_views(nir, stage, bindings, tokens);'))
+        self.assertLess(shader.index('translate_shader('), shader.index('mark_root_views(nir, stage, bindings, tokens, unchecked);'))
+
+    def test_every_stage_keeps_its_unchecked_slots(self):
+        # A stage whose slots go to another stage's record would run with an
+        # unbound root UAV: the draw recorder asks per stage.
+        graphics = function(OWNER.read_text(), 'extern "C" HRESULT AgxD3d12OwnerCreateGraphics(')
+        calls = graphics.split('create_shader(pipe, desc->')[1:]
+        self.assertEqual(len(calls), 6)
+        for call in calls:
+            self.assertIn('&graphics->Unchecked[AGX_D3D12_HEAP_%s]' % call[:2].upper(), call.split(';')[0])
+        draw = OWNER.read_text().split('extern "C" HRESULT AgxD3d12OwnerDraw(')[1]
+        for stage in ('draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS]', 'draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS]',
+                      'graphics->Unchecked[root_view_stage(o.stage)]'):
+            self.assertIn(stage + '.Cbvs,', draw)
+            self.assertIn('zero_constants(owner, ' + stage + '.Cbvs))', draw)
 
 
 if __name__ == '__main__':

@@ -15,6 +15,9 @@
 extern "C" {
 #endif
 
+/* The largest side of a presentation allocation (ADMISSION_PRESENTATION_MAX_EXTENT). */
+#define AGX_D3D12_PRESENTATION_MAX_EXTENT 8192u
+
 typedef struct AGX_D3D12_OWNER AGX_D3D12_OWNER;
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 struct AgxOwnedNir;
@@ -190,6 +193,14 @@ unsigned AgxD3d12OwnerDiagIndirectArgs(AGX_D3D12_OWNER *Owner, const AGX_D3D12_B
 /* C5 (investigation/analysis/D3D12-C5-compute.md): a compute shader
  * compiled from its D3D tokenized program (DXBC -> NIR -> Asahi), with the
  * thread-group size the program declares. */
+/* The slots a compiled stage accesses without bounds checks (root
+ * descriptors, dxbc_nir_mark_root_views): constant buffers b#, shader
+ * buffers u# and DXBC_NIR_SRV_SSBO_SLOT + t#. Unbound, such an access would
+ * leave Asahi's 16-byte sink: a call with an unbound Buffers slot must not
+ * run; an unbound Cbvs slot reads 64 KiB of zeros. */
+typedef struct {
+  uint32_t Cbvs, Buffers;
+} AGX_D3D12_UNCHECKED;
 typedef struct {
   void *State;          /* the context's compute state object */
   unsigned Block[3];
@@ -200,6 +211,7 @@ typedef struct {
    * slots this program stores nothing to and DXBC_NIR_NO_TABLE_STORE
    * (dxbc_nir_uav_no_store). 0, as in a zeroed struct: may write. */
   uint32_t UavNoStore;
+  AGX_D3D12_UNCHECKED Unchecked;
 } AGX_D3D12_COMPUTE;
 HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, AGX_D3D12_COMPUTE *Compute);
 /* C65V: AGX_D3D12_SHADER_MINMAX translates heap samples with the min/max
@@ -386,9 +398,11 @@ int AgxD3d12FormatMultisample(DXGI_FORMAT Format, unsigned Samples);
 typedef struct {
   unsigned DstX, DstY, SrcX, SrcY, Width, Height;
 } AGX_D3D12_RESOLVE_REGION;
+typedef enum { AgxD3d12ResolveAverage, AgxD3d12ResolveMin, AgxD3d12ResolveMax } AGX_D3D12_RESOLVE_KIND;
+/* DstPlane, SrcPlane: 1 = the stencil of a combined depth/stencil texture. */
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
-                             const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format,
-                             const AGX_D3D12_RESOLVE_REGION *Region);
+                             unsigned DstPlane, const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, unsigned SrcPlane, DXGI_FORMAT Format,
+                             const AGX_D3D12_RESOLVE_REGION *Region, AGX_D3D12_RESOLVE_KIND Kind);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.
  * Actual creation uses the same uncompressed one-BO modifier and64KiB size. */
@@ -426,6 +440,7 @@ typedef struct {
   unsigned long long Offset;
   unsigned Pitch, SlicePitch;
   int ToBuffer; /* 1: texture -> buffer, 0: buffer -> texture */
+  unsigned Plane; /* of a combined depth/stencil texture: 0 depth (4 bytes a texel), 1 stencil (1 byte) */
 } AGX_D3D12_TEXTURE_COPY;
 HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *Owner, const AGX_D3D12_TEXTURE_COPY *Copy);
 /* C10 (D3D12-C10-uav-clears.md): ClearUnorderedAccessView{Uint,Float} of
@@ -487,6 +502,14 @@ HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_B
                                        unsigned DstLayer, unsigned DstX, unsigned DstY, const AGX_D3D12_BUFFER *Src,
                                        unsigned SrcLevel, unsigned SrcLayer, unsigned SrcX, unsigned SrcY,
                                        unsigned Width, unsigned Height, unsigned Layers);
+/* One plane of a combined depth/stencil texture to or from a plane of
+ * another one, or a colour or depth texture of the same element (R32, R8). */
+typedef struct {
+  const AGX_D3D12_BUFFER *Texture;
+  unsigned Level, Layer, X, Y, Plane;
+} AGX_D3D12_PLANE_POINT;
+HRESULT AgxD3d12OwnerCopyPlane(AGX_D3D12_OWNER *Owner, const AGX_D3D12_PLANE_POINT *Dst, const AGX_D3D12_PLANE_POINT *Src,
+                               unsigned Width, unsigned Height);
 /* C6f: clears depth (Flags bit 0) and/or stencil (bit 1) of a depth view */
 HRESULT AgxD3d12OwnerClearDepthStencil(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Texture, DXGI_FORMAT ViewFormat,
                                        unsigned Level, unsigned FirstLayer, unsigned Layers, unsigned Flags,
@@ -588,12 +611,17 @@ typedef struct {
    * (its UAV bindings are not accessed), 1 reads only, 2 writes. Read only
    * when Vs is set; a zeroed struct (not compiled) is treated as writing. */
   unsigned VsMemoryAccess;
+  AGX_D3D12_UNCHECKED Unchecked[5]; /* per stage (AGX_D3D12_HEAP_VS..DS) */
+  /* receipt-only: bit 0 depth test, 1 depth write, 2 stencil, from bit 4 the
+   * D3D12 comparison */
+  unsigned DepthReceipt;
 } AGX_D3D12_GRAPHICS;
 HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHICS_DESC *Desc,
                                     AGX_D3D12_GRAPHICS *Graphics);
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
 #define AGX_D3D12_VB_SLOTS 16
 #define AGX_D3D12_VIEWPORTS 16
+#define AGX_D3D12_ZERO_INDICES_MAX (1u << 24) /* 32 MiB of zeros for one draw */
 typedef struct {
   AGX_D3D12_GRAPHICS *Pipeline;
   unsigned NumRtvs;
@@ -624,7 +652,8 @@ typedef struct {
   unsigned StencilRef;
   unsigned VertexCount, InstanceCount, StartVertex, StartInstance;
   /* C6d: an indexed draw (IndexSize 2 or 4): VertexCount/StartVertex count
-   * indices; RestartIndex 0 = no strip cut */
+   * indices; RestartIndex 0 = no strip cut. IndexBuffer NULL (a direct draw,
+   * IndexSize 2, at most AGX_D3D12_ZERO_INDICES_MAX indices): every index is 0 */
   const AGX_D3D12_BUFFER *IndexBuffer;
   unsigned long long IndexOffset;
   unsigned IndexSize;
@@ -745,6 +774,10 @@ HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *Owner, HANDLE Context);
  * the next command starts a new KMD job; the firmware times each job.
  * Caller holds the owner lock across replay. */
 void AgxD3d12OwnerSplitBatch(AGX_D3D12_OWNER *Owner);
+/* EXP3286: the command just replayed was refused and will be left out: drops
+ * the heap bindings and clears staged for it, which point into the caller's
+ * freed scratch. 0: the context is faulted, no command after it may run. */
+int AgxD3d12OwnerCommandRefused(AGX_D3D12_OWNER *Owner);
 
 #ifdef __cplusplus
 }

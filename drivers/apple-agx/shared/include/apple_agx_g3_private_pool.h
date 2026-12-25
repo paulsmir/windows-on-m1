@@ -67,6 +67,8 @@ typedef struct {
   unsigned long long NextGeneration;
   /* P2a: raised per-process limits; an owner absent here has 246. */
   APPLE_AGX_G3_PRIVATE_LIMIT Limits[APPLE_AGX_G3_PRIVATE_LIMITS];
+  /* GPU clusters, which scene storage is sized for; 0: not known yet. */
+  unsigned Clusters;
 } APPLE_AGX_G3_PRIVATE_POOL;
 typedef struct {
   unsigned long long Generation;

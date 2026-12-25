@@ -71,6 +71,11 @@ typedef unsigned char UCHAR;
 typedef struct _ADMISSION_RENDER_CONTEXT {struct {unsigned FenceOutstanding;} Object;} ADMISSION_RENDER_CONTEXT;
 /*PACKET*/
 typedef struct _ADMISSION_CONTEXT ADMISSION_CONTEXT;
+typedef struct _INTERRUPT_DATA {int InterruptType;struct {UINT SubmissionFenceId,NodeOrdinal,EngineOrdinal;} DmaCompleted;
+ struct {UINT PreemptionFenceId,LastCompletedFenceId,NodeOrdinal,EngineOrdinal;} DmaPreempted;} DXGKARGCB_NOTIFY_INTERRUPT_DATA;
+enum {DXGK_INTERRUPT_DMA_COMPLETED=1,DXGK_INTERRUPT_DMA_PREEMPTED};
+#define _In_
+#define _Inout_
 struct _ADMISSION_CONTEXT {
  int Started,InterfaceValid,PagingLock,SchedulerLock,PagingIdle;
  volatile LONG SchedulerInitialized,SchedulerFaulted,SchedulerDpcPending,RenderDpcFence;
@@ -94,15 +99,29 @@ struct _ADMISSION_CONTEXT {
  ADMISSION_RENDER_PACKET RenderPacket;
  int BackendImage;
  ADMISSION_CPU_PACKET CpuQueue[64];
- ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
+ ULONG GdiLostFence;volatile LONG GdiLostReporting;ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
  UCHAR PresentCopyCommand[4096];ADMISSION_PAGING_RECORD PagingRecords[64];
- struct {void *DeviceHandle;void (*DxgkCbNotifyDpc)(void *);} Interface;
+ struct {void *DeviceHandle;void (*DxgkCbNotifyDpc)(void *);
+  NTSTATUS (*DxgkCbSynchronizeExecution)(void *,BOOLEAN (*)(void *),void *,ULONG,BOOLEAN *);
+  void (*DxgkCbNotifyInterrupt)(void *,const struct _INTERRUPT_DATA *);BOOLEAN (*DxgkCbQueueDpc)(void *);} Interface;
 };
 typedef struct {unsigned SubmissionFenceId,NodeOrdinal;void *hContext;struct {unsigned Resubmission:1;} Flags;} DXGKARG_SUBMITCOMMAND;
 typedef struct {unsigned PreemptionFenceId,NodeOrdinal,EngineOrdinal;union {unsigned Value;} Flags;} DXGKARG_PREEMPTCOMMAND;
 typedef struct {unsigned NodeOrdinal,EngineOrdinal,LastAbortedFenceId;} DXGKARG_RESETENGINE;
 typedef void *HANDLE;
 static int lock_depth,cpu_launches,render_launches,platform_busy,inject_submission,finish_during_attempt;
+#define RtlZeroMemory(p,n) memset(p,0,n)
+static ULONG interrupts[16],interrupt_count,dpcs_queued;
+static unsigned preemption_notified,preemption_completed,released_backend;
+/* What another CPU does between the unlock and the report. */
+static void (*meanwhile)(ADMISSION_CONTEXT *);
+static void notify_interrupt(void *h,const DXGKARGCB_NOTIFY_INTERRUPT_DATA *d){(void)h;assert(!lock_depth);
+ if(d->InterruptType==DXGK_INTERRUPT_DMA_PREEMPTED){
+  preemption_notified=d->DmaPreempted.PreemptionFenceId;preemption_completed=d->DmaPreempted.LastCompletedFenceId;return;}
+ assert(d->InterruptType==DXGK_INTERRUPT_DMA_COMPLETED && !d->DmaCompleted.NodeOrdinal && interrupt_count<16);interrupts[interrupt_count++]=d->DmaCompleted.SubmissionFenceId;}
+static BOOLEAN queue_dpc(void *h){(void)h;++dpcs_queued;return 1;}
+static NTSTATUS synchronize(void *h,BOOLEAN (*f)(void *),void *o,ULONG m,BOOLEAN *r){
+ void (*other)(ADMISSION_CONTEXT *)=meanwhile;(void)m;assert(!lock_depth);meanwhile=NULL;if(other)other(h);*r=f(o);return 0;}
 static int InterlockedCompareExchange(volatile LONG *p,LONG value,LONG expected){LONG old=*p;if(old==expected)*p=value;return old;}
 static int InterlockedExchange(volatile LONG *p,LONG value){LONG old=*p;*p=value;return old;}
 static int InterlockedIncrement(volatile LONG *p){return ++*p;}
@@ -122,13 +141,7 @@ static int AdmissionPlatformRuntimeSubmit(ADMISSION_CONTEXT *c){(void)c;assert(!
  if(platform_busy){if(finish_during_attempt){platform_busy=0;finish_during_attempt=0;}return 0;}++render_launches;return 1;}
 static int AdmissionPlatformRuntimeReady(ADMISSION_CONTEXT *c){(void)c;return !platform_busy;}
 static void AdmissionPlatformRecordPostDpcHealth(ADMISSION_CONTEXT *c,unsigned fence){(void)c;(void)fence;}
-static unsigned preemption_notified,preemption_completed,released_backend;
-static int AdmissionSchedulerTryNotifyPreemption(ADMISSION_CONTEXT *c,ULONG node){
- APPLE_AGX_PREEMPTION p;assert(!lock_depth);assert(node==0);
- if(!AppleAgxSchedulerClaimBoundaryPreemption(&c->Scheduler,&p))return 0;
- preemption_notified=p.PreemptionFence;preemption_completed=p.LastCompletedFence;
- return AppleAgxSchedulerCommitBoundaryPreemption(&c->Scheduler,p.PreemptionFence);
-}
+#define AdmissionPlatformRenderWorkerScheduled(c) ((void)(c),0)
 static int AdmissionBackendImageReleaseSubmission(int *image,unsigned fence){(void)image;released_backend=fence;return 1;}
 #define AdmissionGdiReceiptDpcWindows(c,f) ((void)(c),(void)(f))
 #define AdmissionTerminalReceiptDpcWindows(c,f) ((void)(c),(void)(f))
@@ -143,6 +156,7 @@ static NTSTATUS AdmissionResetQuiesceActive(ADMISSION_CONTEXT *c,ULONG *unsubmit
 void AdmissionPagingWorker(void){}
 #define IoQueueWorkItem(a,b,c,d) ((void)(a),(void)(b),(void)(c),AdmissionPagingQueueActive(d))
 void AdmissionDispatchQueuedWork(ADMISSION_CONTEXT *Context);
+void AdmissionSchedulerEndLostFence(ADMISSION_CONTEXT *Context);
 '''.replace('/*PACKET*/',discard+packet).replace('/*RETIRE*/',retire)
         cases=r'''
 static void notify_dpc(void *opaque){
@@ -151,6 +165,24 @@ static void notify_dpc(void *opaque){
  assert(c->PagingPending==0 && c->PresentCopyBytes==0 && c->PagingRecordCount==0);
  if(inject_submission){inject_submission=0;assert(AdmissionPagingSubmitPresent(c,&a,data,4)==0);}
 }
+/* Another CPU while a lost fence is taken and not yet reported. */
+static int launches_before;static ULONG reports_before;static unsigned meanwhile_fence;
+static void other_submits(ADMISSION_CONTEXT *c){
+ DXGKARG_SUBMITCOMMAND a={0};a.SubmissionFenceId=meanwhile_fence;c->PagingStopping=0;
+ assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_NOP,NULL,0)==0);AdmissionSchedulerDpc(c);
+ assert(cpu_launches==launches_before && c->CpuQueueCount==1 && interrupt_count==reports_before);}
+static void other_preempts(ADMISSION_CONTEXT *c){
+ DXGKARG_PREEMPTCOMMAND p={0};p.PreemptionFenceId=meanwhile_fence;preemption_notified=0;
+ assert(AdmissionDdiPreemptCommand(c,&p)==0);AdmissionSchedulerDpc(c);
+ assert(!preemption_notified && !c->SchedulerFaulted);}
+static void other_loses(ADMISSION_CONTEXT *c){
+ DXGKARG_SUBMITCOMMAND a={0};a.SubmissionFenceId=meanwhile_fence;
+ assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0);AdmissionSchedulerDpc(c);
+ assert(c->GdiLostFence==meanwhile_fence && interrupt_count==reports_before);}
+static void other_resets(ADMISSION_CONTEXT *c){
+ DXGKARG_RESETENGINE r={0};assert(AdmissionResetEngineInternal(c,&r)==0 && r.LastAbortedFenceId==meanwhile_fence);}
+#define LOSE(fence) do {c->PagingStopping=1;a.SubmissionFenceId=(fence);reports_before=interrupt_count;launches_before=cpu_launches; \
+  assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0);c->PagingStopping=0;} while(0)
 #define RUN_PAGING_DPC(c) do { AdmissionPagingDpc(c); notify_dpc(c); } while(0)
 int main(void){
  ADMISSION_CONTEXT *c=calloc(1,sizeof(*c));assert(c);
@@ -162,6 +194,7 @@ int main(void){
  gpuvaPresent.ContextToken=(unsigned long long)(uintptr_t)&presentContext;
  c->Started=c->InterfaceValid=c->SchedulerInitialized=1;c->PagingWorkItem=c;
  c->Interface.DeviceHandle=c;c->Interface.DxgkCbNotifyDpc=notify_dpc;
+ c->Interface.DxgkCbSynchronizeExecution=synchronize;c->Interface.DxgkCbNotifyInterrupt=notify_interrupt;c->Interface.DxgkCbQueueDpc=queue_dpc;
  AppleAgxSchedulerInitialize(&c->Scheduler);AdmissionRenderPacketInitialize(&c->RenderPacket);
  assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,10));
  assert(AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,10));c->DispatchedFence=10;
@@ -230,6 +263,7 @@ int main(void){
   * even if preemption and an unrelated VSync DPC intervene. */
  c=calloc(1,sizeof(*c));assert(c);c->Started=c->InterfaceValid=c->SchedulerInitialized=1;c->PagingWorkItem=c;
  c->Interface.DeviceHandle=c;c->Interface.DxgkCbNotifyDpc=notify_dpc;
+ c->Interface.DxgkCbSynchronizeExecution=synchronize;c->Interface.DxgkCbNotifyInterrupt=notify_interrupt;c->Interface.DxgkCbQueueDpc=queue_dpc;
  AppleAgxSchedulerInitialize(&c->Scheduler);AdmissionRenderPacketInitialize(&c->RenderPacket);
  assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,1));assert(AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,1));
  c->DispatchedFence=1;assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,1));
@@ -255,6 +289,8 @@ int main(void){
  c=calloc(1,sizeof(*c));assert(c);c->Started=c->SchedulerInitialized=1;
  c->PagingWorkItem=c;c->Interface.DeviceHandle=c;
  c->Interface.DxgkCbNotifyDpc=notify_dpc;
+ c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=synchronize;
+ c->Interface.DxgkCbNotifyInterrupt=notify_interrupt;c->Interface.DxgkCbQueueDpc=queue_dpc;
  AppleAgxSchedulerInitialize(&c->Scheduler);
  unsigned char pagingRecord[sizeof(ADMISSION_PAGING_RECORD)]={0};
  a.hContext=NULL;a.Flags.Resubmission=0;a.SubmissionFenceId=20;
@@ -280,6 +316,8 @@ int main(void){
   c=calloc(1,sizeof(*c));assert(c);c->Started=c->SchedulerInitialized=1;
   c->PagingWorkItem=c;c->Interface.DeviceHandle=c;c->Interface.DxgkCbNotifyDpc=notify_dpc;
   AppleAgxSchedulerInitialize(&c->Scheduler);
+  c->InterfaceValid=1;c->Interface.DxgkCbSynchronizeExecution=synchronize;
+  c->Interface.DxgkCbNotifyInterrupt=notify_interrupt;c->Interface.DxgkCbQueueDpc=queue_dpc;
   memset(&job,0x5a,sizeof(job));job.Job.OpCount=7;cpu_launches=0;
   a.hContext=NULL;a.Flags.Resubmission=0;
   assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,40));
@@ -324,6 +362,107 @@ int main(void){
   assert(c->CpuQueueCount==64 && c->GdiJobs[AdmissionGdiJobLost]==1 &&
          c->GdiJobs[AdmissionGdiJobLostWhy]==ADMISSION_GDI_LOST_QUEUE &&
          c->Scheduler.LastSubmittedFence==a.SubmissionFenceId);
+  /* ... and Windows is told, by its own fence, after the one before it. */
+  {
+   unsigned lost=a.SubmissionFenceId;unsigned f;
+   assert(!interrupt_count && c->GdiLostFence==lost);
+   for(f=45;;++f){
+    assert(c->Scheduler.ActiveFence==f && !interrupt_count);
+    assert(AdmissionSchedulerRecordCompletion(c,f));
+    /* The end of f is known here, not yet to Windows. */
+    AdmissionSchedulerDpc(c);assert(!interrupt_count);
+    c->PagingDpcPending=1;RUN_PAGING_DPC(c);AdmissionSchedulerDpc(c);
+    if(f+1u==lost) break;
+   }
+   assert(interrupt_count==1 && interrupts[0]==lost && dpcs_queued && !c->GdiLostFence);
+   AdmissionSchedulerDpc(c);assert(interrupt_count==1);
+   /* Nothing before it: at once. */
+   c->PagingStopping=1;a.SubmissionFenceId=lost+1u;
+   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+   assert(interrupt_count==2 && interrupts[1]==lost+1u && c->Scheduler.CompletedFence==lost+1u);
+   /* A render job before it whose end Windows has not heard of yet. */
+   lost+=2u;c->PagingStopping=0;
+   assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,lost) &&
+          AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,lost));c->DispatchedFence=lost;
+   c->PagingStopping=1;a.SubmissionFenceId=lost+1u;
+   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0);
+   assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,lost));AdmissionSchedulerEndLostFence(c);
+   assert(interrupt_count==2 && c->DispatchedFence==lost);
+   c->RenderDpcFence=lost;c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+   assert(!c->DispatchedFence && interrupt_count==3 && interrupts[2]==lost+1u);
+   /* A preemption takes it along: not reported a second time. */
+   c->PagingStopping=0;a.SubmissionFenceId=lost+2u;
+   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0);
+   c->PagingStopping=1;a.SubmissionFenceId=lost+3u;
+   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0 && c->GdiLostFence==lost+3u);
+   c->PagingStopping=0;preempt.PreemptionFenceId=301;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);
+   assert(AdmissionSchedulerRecordCompletion(c,lost+2u));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
+   AdmissionSchedulerDpc(c);AdmissionSchedulerDpc(c);
+   assert(preemption_notified==301 && preemption_completed==lost+3u && interrupt_count==3);
+   /* The report of a lost fence is out before anything later starts ... */
+   lost+=4u;meanwhile=other_submits;meanwhile_fence=lost+1u;LOSE(lost);
+   assert(interrupt_count==4 && interrupts[3]==lost && !c->GdiLostReporting && cpu_launches==launches_before);
+   dpcs_queued=0;AdmissionSchedulerDpc(c);assert(cpu_launches==launches_before+1 && c->PagingFence==lost+1u);
+   assert(AdmissionSchedulerRecordCompletion(c,lost+1u));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
+   /* ... or a preemption is reported, ... */
+   lost+=2u;meanwhile=other_preempts;meanwhile_fence=302;LOSE(lost);
+   assert(interrupt_count==5 && interrupts[4]==lost && !preemption_notified);
+   AdmissionSchedulerDpc(c);assert(preemption_notified==302 && preemption_completed==lost && interrupt_count==5);
+   AdmissionSchedulerDpc(c);
+   /* ... or a second lost fence. */
+   ++lost;meanwhile=other_loses;meanwhile_fence=lost+1u;LOSE(lost);
+   assert(interrupt_count==6 && interrupts[5]==lost);
+   AdmissionSchedulerDpc(c);++lost;assert(interrupt_count==7 && interrupts[6]==lost && !c->GdiLostFence);
+   /* A reset in between ends the fence itself: no report after it. */
+   ++lost;meanwhile=other_resets;meanwhile_fence=lost;LOSE(lost);
+   assert(interrupt_count==7 && !c->GdiLostReporting && !c->GdiLostFence && !c->SchedulerFaulted);
+   /* Lost while the preemption waits for the running job: its report
+    * completes the fence, which gets none of its own after it. */
+   ++lost;a.SubmissionFenceId=lost;
+   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,NULL,0)==0 && c->PagingFence==lost);
+   preempt.PreemptionFenceId=303;preemption_notified=0;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);
+   ++lost;LOSE(lost);assert(c->GdiLostFence==lost && !preemption_notified);
+   assert(AdmissionSchedulerRecordCompletion(c,lost-1u));c->PagingDpcPending=1;RUN_PAGING_DPC(c);
+   AdmissionSchedulerDpc(c);AdmissionSchedulerDpc(c);
+   assert(preemption_notified==303 && preemption_completed==lost && !c->GdiLostFence && interrupt_count==7);
+   /* Lost while the preemption is being reported, its DPC over by then:
+    * reported once the preemption is committed, without another DPC. */
+   ++lost;meanwhile=other_loses;meanwhile_fence=lost;reports_before=interrupt_count;c->PagingStopping=1;
+   preempt.PreemptionFenceId=304;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);c->PagingStopping=0;
+   assert(preemption_notified==304 && preemption_completed==lost-1u && interrupt_count==8 && interrupts[7]==lost);
+   /* Lost behind the running job A, before a successor K that is already
+    * kicked: K may end and be reported at any time, so nothing is sent for
+    * the lost fence, and the report of K covers it. */
+   {
+    const unsigned A=++lost,K=A+2u;const ULONG sent=interrupt_count;
+    assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,A) &&
+           AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,A));c->DispatchedFence=A;
+    LOSE(A+1u);assert(c->GdiLostFence==A+1u);
+    assert(AppleAgxSchedulerQueueFence(&c->Scheduler,0,0,K) &&
+           AppleAgxSchedulerKickQueuedFence(&c->Scheduler,0,0,K));
+    assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,A) &&
+           c->Scheduler.CompletedFence==A+1u);
+    c->RenderDpcFence=A;c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+    assert(!c->DispatchedFence && interrupt_count==sent && c->GdiLostFence==A+1u && !c->GdiLostReporting);
+    assert(AppleAgxSchedulerActivateFence(&c->Scheduler,0,0,K));c->DispatchedFence=K;
+    assert(AppleAgxSchedulerCompleteActiveFence(&c->Scheduler,0,0,K));
+    c->RenderDpcFence=K;c->SchedulerDpcPending=1;AdmissionSchedulerDpc(c);
+    assert(interrupt_count==sent && !c->GdiLostFence && !c->SchedulerFaulted);
+    lost=K;
+   }
+   /* The context of a job stays held while the job waits or is drawn. */
+   {
+    int running,waiting;
+    job.ContextToken=(uintptr_t)&running;assert(!AdmissionGdiCpuHoldsContext(c,&running));
+    a.SubmissionFenceId=++lost;assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+    job.ContextToken=(uintptr_t)&waiting;
+    a.SubmissionFenceId=++lost;assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+    assert(c->CpuQueueCount==1 && AdmissionGdiCpuHoldsContext(c,&running) &&
+           AdmissionGdiCpuHoldsContext(c,&waiting) && !AdmissionGdiCpuHoldsContext(c,c));
+    c->GdiCpuBytes=0; /* the worker, drawn */
+    assert(!AdmissionGdiCpuHoldsContext(c,&running) && AdmissionGdiCpuHoldsContext(c,&waiting));
+   }
+  }
   /* Not a job: the caller's mistake is still seen. */
   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,8)==STATUS_INVALID_PARAMETER);
   assert(lock_depth==0);free(c);
@@ -333,14 +472,18 @@ int main(void){
 '''
         queue=(RENDER/'src/work_queue_windows.c').read_text().replace('#include "render_admission.h"','')
         reset_helper=re.search(r'static __declspec\(noinline\) NTSTATUS AdmissionResetEngineInternal\(.*?^}',scheduler,re.S|re.M).group(0)
+        lost_helper=re.search(r'typedef struct _ADMISSION_LOST_FENCE_NOTIFICATION.*?(?=_Use_decl_annotations_ VOID AdmissionSchedulerDpc)',scheduler,re.S).group(0)
         release_helper=re.search(r'static VOID AdmissionCpuQueueReleaseContextsLocked\(.*?^}',scheduler,re.S|re.M).group(0)
-        body=(shim+function(scheduler,'AdmissionSchedulerRecordCompletion')+
+        notify_helper=re.search(r'typedef struct _ADMISSION_PREEMPTION_NOTIFICATION.*?} ADMISSION_PREEMPTION_NOTIFICATION;',scheduler,re.S).group(0)+''.join(
+            '\n'+re.search(r'static BOOLEAN '+n+r'\(.*?^}',scheduler,re.S|re.M).group(0)+'\n' for n in
+            ('AdmissionNotifyPreemptionAtInterrupt','AdmissionSchedulerTryNotifyPreemption'))
+        body=(shim+notify_helper+function(scheduler,'AdmissionSchedulerRecordCompletion')+
               function(scheduler,'AdmissionSchedulerSubmitFence')+queue+
               function(paging,'AdmissionPagingSubmitPresent')+
               function(paging,'AdmissionPagingUpdateIdleLocked')+
               function(paging,'AdmissionPagingDpc')+release_helper+
               function(scheduler,'AdmissionDdiPreemptCommand')+
-              function(scheduler,'AdmissionSchedulerDpc')+
+              lost_helper+function(scheduler,'AdmissionSchedulerDpc')+
               reset_helper+entry+function(scheduler,'AdmissionDdiResetEngine')+cases)
         with tempfile.TemporaryDirectory() as tmp:
             program=Path(tmp)/'queue.c';program.write_text(body);binary=Path(tmp)/'queue'

@@ -264,7 +264,7 @@ struct _ADMISSION_CONTEXT {
   KEVENT PagingIdle;
   ULONG CpuQueueHead, CpuQueueCount, DispatchedFence;
   ADMISSION_CPU_PACKET CpuQueue[APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
-  ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
+  ULONG GdiLostFence;volatile LONG GdiLostReporting;ULONG GdiCpuBytes;ADMISSION_GDI_SUBMISSION GdiCpuJob;volatile LONG GdiJobs[AdmissionGdiJobCounters];
   APPLE_AGX_SCHEDULER Scheduler, PagingScheduler;
   ULONG LiveAdditivePaging, PagingActiveNode, PagingNodeHead, PagingNodeCount, PagingNodeDispatchedFence;
   LONG PagingAdapterResetting;
@@ -275,6 +275,8 @@ struct _ADMISSION_CONTEXT {
   PVOID PlatformRuntime;
   ADMISSION_GPU_RESET_RECEIPT GpuReset;
 };
+/* Only what follows a refused fence. */
+static void AdmissionSchedulerEndLostFence(ADMISSION_CONTEXT *c) { (void)c; }
 typedef struct { UINT NodeOrdinal, EngineOrdinal, LastAbortedFenceId; } DXGKARG_RESETENGINE;
 typedef struct {
   HANDLE hContext; UINT SubmissionFenceId; UINT NodeOrdinal;

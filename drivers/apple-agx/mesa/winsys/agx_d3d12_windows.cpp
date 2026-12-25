@@ -37,6 +37,7 @@ extern "C" {
 #ifdef APPLE_AGX_D3D12_DXIL
 #include "../dxil/agx_dxil_to_nir.h"
 #endif
+#include "../dxbc/dxbc_translation_cache.h"
 #include "util/format/u_format.h"
 #include "util/u_surface.h"
 #include "util/u_simple_shaders.h"
@@ -137,11 +138,15 @@ struct AGX_D3D12_OWNER {
   /* EXP1829 (Multithreading's shadow pass): a PSO without a pixel shader
    * draws with this empty one -- Asahi always reads the bound FS */
   void *EmptyFs;
+  void *ResolveFs[2][3][2][2]; /* max; float, uint, sint; 2 or 4 samples; array */
   /* EXP1891B: a PSO without an input layout draws with this empty vertex
    * elements state -- Asahi's agx_update_vs always reads the bound one */
   void *EmptyVelems;
+  /* 16-bit zeros: the indices of a draw without an index buffer */
+  struct pipe_resource *ZeroIndices, *ZeroConstants; /* zero_buffer */
   /* depth and stencil tests off: every draw without a depth-stencil view */
   void *NoDepthDsa;
+  UINT StripReceipts; /* strip_receipt lines since the last present */
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
   /* C70 (EXP1905/1906 GravityMark D3D12): the linear texture every upload
    * into a compressed texture stages through. Asahi's texture_map made a
@@ -330,11 +335,14 @@ static BOOL collect_presentations(AGX_D3D12_OWNER *owner) {
 }
 
 /* The GPUVA transport returns bool to Mesa, but retains the callback cause.
- * Accepted work with uncertain completion is never a recoverable OOM. */
+ * Accepted work with uncertain completion is never a recoverable OOM.
+ * E_INVALIDARG and E_NOTIMPL are the codes of a refused command, which the
+ * replay leaves out: a failed submission or wait never returns them. */
 static HRESULT owner_failure(AGX_D3D12_OWNER *owner, HRESULT fallback) {
   const HRESULT cause = owner->Runtime.GpuvaFailure;
   if (cause == E_OUTOFMEMORY && owner->Runtime.DrawTerminal)
     return DXGI_ERROR_DEVICE_HUNG;
+  if (cause == E_INVALIDARG || cause == E_NOTIMPL) return DXGI_ERROR_DEVICE_HUNG;
   return FAILED(cause) ? cause : fallback;
 }
 
@@ -1888,6 +1896,8 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   }
   owner->Backend.Closing = 1;
   if (owner->UploadStaging) AgxWin32AsahiResourceRelease(&owner->UploadStaging);
+  if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);
+  if (owner->ZeroConstants) AgxWin32AsahiResourceRelease(&owner->ZeroConstants);
   if (owner->DownloadStaging) AgxWin32AsahiResourceRelease(&owner->DownloadStaging);
   if (owner->LevelRing.Resource) AgxD3d12OwnerDestroyBuffer(owner, &owner->LevelRing);
   for (UINT i = 0; i < AGX_D3D12_DIAG_ARGS_SLOTS; ++i) /* K48G */
@@ -1910,6 +1920,10 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
     owner->Context->bind_fs_state(owner->Context, NULL);
     owner->Context->delete_fs_state(owner->Context, owner->EmptyFs);
     owner->EmptyFs = NULL;
+  }
+  for (void **fs = &owner->ResolveFs[0][0][0][0], **end = fs + sizeof(owner->ResolveFs) / sizeof(*fs); owner->Context && fs < end; ++fs) {
+    if (*fs) owner->Context->delete_fs_state(owner->Context, *fs);
+    *fs = NULL;
   }
   if (owner->Context && owner->NoDepthDsa) {
     owner->Context->bind_depth_stencil_alpha_state(owner->Context, NULL);
@@ -2154,6 +2168,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
      * refuses multisampled formats and u_blitter's resolve hits
      * UNREACHABLE("Unsupported blit") in agx_blit */
     owner->Backend.Multisample = 1;
+    owner->Backend.ShaderPackSerial = 1; /* OwnerLock (agx_win32_shader_code.h) */
     /* T5b step A: exactly "1" (read once per process) */
     owner->Backend.D3dCrawlBindful = t5b_crawl_bindful() ? 1 : 0;
     owner->Screen = AgxWin32AsahiScreenCreateForWindows(&owner->Backend, &owner->Runtime.Screen,
@@ -2736,9 +2751,11 @@ static bool root_view_of(const AGX_D3D12_ROOT_VIEWS *root, unsigned stage_bit, u
  * descriptor tables), or for an identity map (SM5.0) is the register of
  * space 0, as ResolveRoot binds them. The root signature must match the
  * pipeline's (D3D12), so every dispatch or draw of it binds those slots
- * from the same root descriptors. */
+ * from the same root descriptors. *unchecked receives the slots whose
+ * accesses now have no check. */
 static void mark_root_views(struct nir_shader *nir, mesa_shader_stage stage, const struct dxbc_binding_map *bindings,
-                            const UINT *tokens) {
+                            const UINT *tokens, AGX_D3D12_UNCHECKED *unchecked) {
+  *unchecked = {};
   const int heap_stage = root_view_stage(stage);
   if (!nir || !t_root_views_set || heap_stage < 0) return;
   const unsigned bit = 1u << heap_stage;
@@ -2771,8 +2788,10 @@ static void mark_root_views(struct nir_shader *nir, mesa_shader_stage stage, con
   root_uav &= (1u << AGX_D3D12_UAV_SLOTS) - 1u;
   char keep[2] = {};
   const bool checked = GetEnvironmentVariableA("APPLE_AGX_D3D12_ROOT_BOUNDS", keep, sizeof(keep)) == 1 && keep[0] == '1';
+  uint32_t used[2] = {};
   const bool applied = !checked && (root_cbv || root_uav || root_srv) &&
-                       dxbc_nir_mark_root_views(nir, root_cbv, root_uav | (root_srv << DXBC_NIR_SRV_SSBO_SLOT));
+                       dxbc_nir_mark_root_views(nir, root_cbv, root_uav | (root_srv << DXBC_NIR_SRV_SSBO_SLOT), used);
+  *unchecked = {used[0], used[1]};
   const ShaderStatsTag tag = shader_stats_tag(tokens);
   const UINT values[] = {static_cast<UINT>(stage), static_cast<UINT>(tag.Hash), root_cbv, root_uav, cbv, uav,
                          applied ? 1u : checked ? 2u : 0u, root_srv};
@@ -2846,11 +2865,11 @@ static void dump_shader_nir(const UINT *tokens, mesa_shader_stage stage, struct 
  * (agx_dxil_nir_xfb, the R1 runtime converts every DXBC shader); a DXIL hull shader
  * always has its control point function, so the pass-through registers
  * (a DXBC hull shader without a control point phase) do not apply. */
-static struct nir_shader *translate_shader(const UINT *tokens, mesa_shader_stage stage,
-                                           const nir_shader_compiler_options *options, struct dxbc_binding_map *bindings,
-                                           uint32_t passthrough_registers, uint32_t passthrough_positions,
-                                           const struct dxbc_nir_xfb *xfb, struct dxbc_nir_error *error) {
-  dump_shader_input(tokens, stage, 0u);
+static struct nir_shader *translate_shader_now(const UINT *tokens, mesa_shader_stage stage,
+                                               const nir_shader_compiler_options *options,
+                                               struct dxbc_binding_map *bindings, uint32_t passthrough_registers,
+                                               uint32_t passthrough_positions, const struct dxbc_nir_xfb *xfb,
+                                               struct dxbc_nir_error *error) {
 #ifdef APPLE_AGX_D3D12_DXIL
   if (tokens && tokens[1] >= 6 && tokens[1] < 0x4000000u &&
       agx_dxil_is_program(tokens, static_cast<size_t>(tokens[1]) * 4u)) {
@@ -2881,6 +2900,60 @@ static struct nir_shader *translate_shader(const UINT *tokens, mesa_shader_stage
   return dxbc_translate_tokens_bindings_xfb(tokens, options, dxbc_binding_limits(), bindings, passthrough_registers,
                                             passthrough_positions, xfb, error);
 }
+/* EXP3286: a program this process already translated with the same inputs comes
+ * from the store (dxbc_translation_cache.h). APPLE_AGX_D3D12_TRANSLATION_CACHE=0
+ * translates every time. Receipt: {stage, hash lo, from the store, us, entries,
+ * bytes, evictions}. */
+static struct nir_shader *translate_shader(const UINT *tokens, mesa_shader_stage stage,
+                                           const nir_shader_compiler_options *options, struct dxbc_binding_map *bindings,
+                                           uint32_t passthrough_registers, uint32_t passthrough_positions,
+                                           const struct dxbc_nir_xfb *xfb, struct dxbc_nir_error *error) {
+  dump_shader_input(tokens, stage, 0u);
+  char off[2] = {};
+  const bool cached = tokens && tokens[1] >= 2 && tokens[1] < 0x4000000u &&
+                      !(GetEnvironmentVariableA("APPLE_AGX_D3D12_TRANSLATION_CACHE", off, sizeof(off)) == 1 && off[0] == '0');
+  struct dxbc_translation_input input = {};
+  LARGE_INTEGER from, to, frequency;
+  QueryPerformanceCounter(&from);
+  struct nir_shader *nir = NULL;
+  bool dxil = false;
+  if (cached) {
+    input.tokens = tokens;
+    input.bytes = static_cast<size_t>(tokens[1]) * 4u;
+    input.stage = static_cast<uint32_t>(stage);
+    input.limits = dxbc_binding_limits();
+#ifdef APPLE_AGX_D3D12_DXIL
+    dxil = tokens[1] >= 6 && agx_dxil_is_program(tokens, input.bytes);
+    if (dxil) input.limits = dxil_binding_limits();
+#endif
+    input.passthrough_registers = passthrough_registers;
+    input.passthrough_positions = passthrough_positions;
+    input.xfb = xfb;
+    input.options = options;
+    nir = dxbc_translation_cache_get(&input, bindings);
+  }
+  const bool hit = nir != NULL;
+  if (hit && dxil) { /* the receipt words of an accepted DXIL program */
+    error->opcode = 0x10000u;
+    error->offset = static_cast<uint32_t>(stage);
+  }
+  if (!hit) {
+    nir = translate_shader_now(tokens, stage, options, bindings, passthrough_registers, passthrough_positions, xfb, error);
+    if (nir && cached) dxbc_translation_cache_put(&input, nir, bindings);
+  }
+  if (nir && cached && AdmissionUmdMeasureEnabled()) {
+    QueryPerformanceCounter(&to);
+    QueryPerformanceFrequency(&frequency);
+    struct dxbc_translation_stats stats = {};
+    dxbc_translation_cache_stats(&stats);
+    const UINT values[] = {static_cast<UINT>(stage), static_cast<UINT>(agx_win32_shader_hash(tokens, input.bytes)),
+                           hit ? 1u : 0u,
+                           static_cast<UINT>((to.QuadPart - from.QuadPart) * 1000000 / frequency.QuadPart),
+                           stats.entries, stats.bytes, stats.evictions};
+    AdmissionUmdDiagnostic("measure-d3d12-translation", S_OK, values, ARRAYSIZE(values));
+  }
+  return nir;
+}
 extern "C" HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *owner, const UINT *tokens,
                                               AGX_D3D12_COMPUTE *compute) {
   OwnerLock lock(owner);
@@ -2904,7 +2977,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
   struct nir_shader *nir = translate_shader(tokens, MESA_SHADER_COMPUTE, pipe->screen->nir_options[MESA_SHADER_COMPUTE],
                                             &compute->Bindings, 0u, 0u, NULL, &error);
   wrap_slot_minmax(nir, MESA_SHADER_COMPUTE);
-  mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens);
+  mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens, &compute->Unchecked);
   dump_shader_nir(tokens, MESA_SHADER_COMPUTE, nir);
   if (!nir) {
     receipt("measure-d3d12-compute", E_NOTIMPL, 0u, error.opcode, error.offset);
@@ -2999,7 +3072,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(AGX_D3D12_OWNER *owner, const
 
 #if defined(APPLE_AGX_D3D12_PREPARED_NIR_OWNER) && APPLE_AGX_D3D12_PREPARED_NIR_OWNER
 static bool compute_prepared_empty(const AGX_D3D12_COMPUTE *v) {
- if(v->State||v->Bindings.active||v->Bindings.count||v->UavNoStore)return false;
+ if(v->State||v->Bindings.active||v->Bindings.count||v->UavNoStore||v->Unchecked.Cbvs||v->Unchecked.Buffers)return false;
  for(unsigned i=0;i<3;i++)if(v->Block[i])return false;
  for(unsigned i=0;i<DXBC_BINDING_MAP_MAX;i++){
   const auto &b=v->Bindings.bindings[i];
@@ -3440,38 +3513,57 @@ static unsigned texture_layer_extent(const struct pipe_resource *resource,unsign
 /* Asahi has no clear_render_target/clear_depth_stencil (EXP1368: the
  * C6a clear called a NULL entry); like the D3D10 frontend overlay
  * (build-native-asahi-state.py ClearRenderTargetView, D3D-G10a) the view is
- * bound as a one-layer framebuffer per layer and cleared with pipe->clear,
- * D3D rects as the scissor. The submit drops the framebuffer binding.
+ * bound as a one-layer framebuffer per layer and cleared with pipe->clear.
  * EXP1882: the Windows agx_clear refuses a scissor (upstream asserts
- * clear_scissored is unsupported) and faults the context -- D3D9On12's
- * first Clear did that. A rect covering the whole surface clears without a
- * scissor; a partial rect is refused (returns false) before pipe->clear. */
+ * clear_scissored is unsupported), so only a whole level goes there. Part of
+ * a level (EXP3286: one 128x128 tile of a 1024x1024 target) is drawn with
+ * the driver's blitter, whose render pass loads the level first: what the
+ * rects leave out, and the plane the flags leave out, keep their content.
+ * Rects are clipped to the level; empty ones clear nothing. */
 static bool clear_view_layers(AGX_D3D12_OWNER *owner, const struct pipe_surface &surface, bool depth, unsigned buffers,
                               const union pipe_color_union *color, double z, unsigned stencil, const RECT *rects,
                               unsigned rect_count) {
   struct pipe_context *pipe = owner->Context;
   struct pipe_resource *resource = surface.texture;
-  const unsigned width = level_extent(resource->width0, surface.level), height = level_extent(resource->height0, surface.level);
-  bool whole = !rect_count;
+  const LONG width = static_cast<LONG>(level_extent(resource->width0, surface.level));
+  const LONG height = static_cast<LONG>(level_extent(resource->height0, surface.level));
+  bool whole = !rect_count, part = false;
   for (unsigned i = 0; i < rect_count; ++i) {
     const RECT &r = rects[i];
-    if (r.left <= 0 && r.top <= 0 && r.right >= static_cast<LONG>(width) && r.bottom >= static_cast<LONG>(height))
+    if (r.left <= 0 && r.top <= 0 && r.right >= width && r.bottom >= height)
       whole = true;
-    else if (r.right > r.left && r.bottom > r.top && r.left < static_cast<LONG>(width) && r.top < static_cast<LONG>(height) &&
-             r.right > 0 && r.bottom > 0) {
-      const UINT receipt[] = {i, rect_count, static_cast<UINT>(r.left), static_cast<UINT>(r.top),
-                              static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), width, height};
-      AdmissionUmdDiagnostic("measure-d3d12-clear-rect", E_NOTIMPL, receipt, 8u);
-      return false;
-    }
+    else if (r.right > r.left && r.bottom > r.top && r.left < width && r.top < height && r.right > 0 && r.bottom > 0)
+      part = true;
   }
-  if (!whole) return true; /* every rect empty or outside: nothing to clear */
+  if (!whole && !part) return true; /* every rect empty or outside: nothing to clear */
   for (unsigned layer = surface.first_layer; layer <= surface.last_layer; ++layer) {
-    struct pipe_framebuffer_state fb = {};
     struct pipe_surface slice = surface;
     slice.first_layer = slice.last_layer = static_cast<uint16_t>(layer);
-    fb.width = width;
-    fb.height = height;
+    if (!whole) {
+      /* u_blitter binds the slice itself and restores the draw's framebuffer */
+      for (unsigned i = 0; i < rect_count; ++i) {
+        const RECT &r = rects[i];
+        const LONG left = r.left > 0 ? r.left : 0, top = r.top > 0 ? r.top : 0;
+        const LONG right = r.right < width ? r.right : width, bottom = r.bottom < height ? r.bottom : height;
+        if (right <= left || bottom <= top) continue;
+        const unsigned x = static_cast<unsigned>(left), y = static_cast<unsigned>(top);
+        const unsigned w = static_cast<unsigned>(right - left), h = static_cast<unsigned>(bottom - top);
+        const int cleared = depth ? AgxWin32AsahiClearDepthStencilRect(pipe, &slice, buffers, z, stencil, x, y, w, h)
+                                  : AgxWin32AsahiClearRenderTargetRect(pipe, &slice, color, x, y, w, h);
+        static volatile LONG reported;
+        if (!cleared || !InterlockedExchange(&reported, 1)) { /* the first one, and every failure */
+          const UINT receipt[] = {i, rect_count, static_cast<UINT>(r.left), static_cast<UINT>(r.top),
+                                  static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), static_cast<UINT>(width),
+                                  static_cast<UINT>(height), depth ? buffers : 0u, static_cast<UINT>(surface.format)};
+          AdmissionUmdDiagnostic("measure-d3d12-clear-rect", cleared ? S_OK : E_FAIL, receipt, 10u);
+        }
+        if (!cleared) return false;
+      }
+      continue;
+    }
+    struct pipe_framebuffer_state fb = {};
+    fb.width = static_cast<uint16_t>(width);
+    fb.height = static_cast<uint16_t>(height);
     fb.layers = 1;
     if (depth) {
       fb.zsbuf = slice;
@@ -3537,11 +3629,12 @@ extern "C" HRESULT AgxD3d12OwnerClearRenderTarget(AGX_D3D12_OWNER *owner, const 
     else
       value.f[i] = f;
   }
-  return clear_view_layers(owner, surface, false, PIPE_CLEAR_COLOR0, &value, 0.0, 0, rects, rect_count) ? S_OK : E_NOTIMPL;
+  return clear_view_layers(owner, surface, false, PIPE_CLEAR_COLOR0, &value, 0.0, 0, rects, rect_count) ? S_OK : E_FAIL;
 }
 
 /* C7b: the D3D10 frontend's presentation resources for D3D12 swapchain
  * buffers (AgxD3d10WindowsPresentationCreate + attach_presentation_render_resource) */
+static_assert(AGX_D3D12_PRESENTATION_MAX_EXTENT == ADMISSION_PRESENTATION_MAX_EXTENT, "one presentation contract");
 extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner, DXGI_FORMAT format, unsigned width,
                                                           unsigned height, int shader_resource, unsigned samples,
                                                           unsigned long long bytes, HANDLE runtime_resource,
@@ -3568,8 +3661,9 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
    * same as a 10-bit one, but its linear values are sRGB-encoded. */
   const bool wide = format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R16G16B16A16_FLOAT;
   const bool bgrx = format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
-  /* EXP3292: D3D9On12 presents an R5G6B5 back buffer the same way. */
-  const bool packed = format == DXGI_FORMAT_B5G6R5_UNORM;
+  /* EXP3292: D3D9On12 presents its 16-bit back buffers the same way
+   * (B5G5R5A1 is X1R5G5B5 and A1R5G5B5). */
+  const bool packed = format == DXGI_FORMAT_B5G6R5_UNORM || format == DXGI_FORMAT_B5G5R5A1_UNORM;
   AGX_D3D12_BUFFER converted = {};
   if (wide || bgrx || packed || samples > 1u) {
     const HRESULT made = AgxD3d12OwnerCreateTexture2D(owner, format, width, height, 1u, 1u,
@@ -3618,6 +3712,8 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
    * shared or blt-presented later, but leaves the scan-out reserve. */
   AdmissionUmdCreateResourceWithMetadata(device, &create, resource, runtime,
                                          (record->Converted ? ADMISSION_PRESENT_RESOURCE_CONVERTED : 0u) |
+                                             (record->Converted && record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT
+                                                  ? ADMISSION_PRESENT_RESOURCE_SRGB_ENCODED : 0u) |
                                              (runtime_primary ? 0u : ADMISSION_PRESENT_RESOURCE_POOL),
                                          runtime_primary ? ADMISSION_UMD_CREATE_RUNTIME_PRIMARY : 0u);
   HRESULT hr = record->Resource.Magic == ADMISSION_UMD_RESOURCE_MAGIC && record->Resource.Retirement
@@ -3628,6 +3724,10 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
                                                                                           : AgxWin32AsahiLinearFormatRgba8Unorm;
     const APPLE_AGX_U32 access = AppleAgxWin32BufferCpuRead | AppleAgxWin32BufferCpuWrite | AppleAgxWin32BufferGpuRead |
                                  AppleAgxWin32BufferGpuWrite;
+    /* The DDI does not say which target is shared: another device may write any
+     * but a back buffer first. Converted storage is only written whole, at a
+     * present. */
+    const int contents = !runtime_primary && !record->Converted;
     if (desc->Format != (UINT)D3DDDIFMT_A8R8G8B8 && desc->Format != (UINT)D3DDDIFMT_A8B8G8R8) hr = E_INVALIDARG;
     if (SUCCEEDED(hr))
       hr = AdmissionUmdScreenAdoptAllocation(&owner->Runtime, record->Resource.KernelAllocation, desc->Size, 0x10000ULL,
@@ -3635,7 +3735,7 @@ extern "C" HRESULT AgxD3d12OwnerCreatePresentationTexture(AGX_D3D12_OWNER *owner
                                              desc->CpuVisible == 0u, &record->RenderBuffer);
     if (SUCCEEDED(hr)) {
       record->RenderResource = AgxWin32AsahiImportLinearColor32(owner->Screen, &record->RenderBuffer, desc->Width,
-                                                                desc->Height, desc->Pitch, desc->Size, linear);
+                                                                desc->Height, desc->Pitch, desc->Size, linear, contents);
       if (!record->RenderResource) {
         (void)AgxWin32ScreenDestroyBuffer(&owner->Runtime.Screen, &record->RenderBuffer);
         memset(&record->RenderBuffer, 0, sizeof(record->RenderBuffer));
@@ -3713,7 +3813,7 @@ extern "C" HRESULT AgxD3d12OwnerOpenSharedTexture(AGX_D3D12_OWNER *owner, UINT k
       const auto linear = decoded.Format == DXGI_FORMAT_R8G8B8A8_UNORM
                               ? AgxWin32AsahiLinearFormatRgba8Unorm : AgxWin32AsahiLinearFormatBgra8Unorm;
       record->RenderResource = AgxWin32AsahiImportLinearColor32(owner->Screen, &record->RenderBuffer,
-          decoded.Width, decoded.Height, decoded.Pitch, decoded.Bytes, linear);
+          decoded.Width, decoded.Height, decoded.Pitch, decoded.Bytes, linear, 1);
       if (!record->RenderResource) {
         (void)AgxWin32ScreenDestroyBuffer(&owner->Runtime.Screen, &record->RenderBuffer);
         memset(&record->RenderBuffer, 0, sizeof(record->RenderBuffer));
@@ -4323,6 +4423,7 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
   auto *record = static_cast<struct AGX_D3D12_PRESENTATION *>(presentation);
   if (allocation) *allocation = 0;
   if (!owner || !owner->Context || !record || !allocation || !record->Resource.KernelAllocation) return E_INVALIDARG;
+  owner->StripReceipts = 0;
   if (record->Converted && record->RenderResource) {
     /* C40: the rendered 10-bit texture into the RGBA8 presentation storage;
      * C66: the multisampled one resolved into it; C66b: BGRX into BGRA;
@@ -4330,7 +4431,11 @@ extern "C" HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER *owner, void *pre
      * the RGBA8 storage encoded */
     struct pipe_blit_info blit = {};
     blit.src.resource = record->Converted;
-    blit.src.format = record->Converted->format;
+    /* Direct3D 9 leaves the fourth byte or bit of an X format undefined and
+     * the window stays opaque. The DDI has one format for X1R5G5B5 and
+     * A1R5G5B5, so its bit is never shown as transparency. */
+    blit.src.format = record->Converted->format == PIPE_FORMAT_B5G5R5A1_UNORM ? PIPE_FORMAT_B5G5R5X1_UNORM
+                                                                              : record->Converted->format;
     blit.dst.resource = record->RenderResource;
     blit.dst.format = record->Converted->format == PIPE_FORMAT_R16G16B16A16_FLOAT ? PIPE_FORMAT_R8G8B8A8_SRGB
                                                                                  : record->RenderResource->format;
@@ -4564,6 +4669,105 @@ extern "C" HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *owner, const 
   return S_OK;
 }
 
+/* D3D12 addresses depth and stencil as planes 0 and 1. Asahi keeps them as
+ * two resources: Z32_FLOAT (D24 too) and S8_UINT. A copy takes one of them
+ * through its colour interchange format, as Asahi's own staging blits do
+ * (agx_staging_format). */
+static bool combined_depth_stencil(enum pipe_format format) {
+  return format == PIPE_FORMAT_Z24_UNORM_S8_UINT || format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+}
+/* every depth format goes through a colour staging texture: a copy into one
+ * with a depth format is a depth pass, stored tiled (EXP3297) */
+static bool depth_texture(enum pipe_format format) {
+  return combined_depth_stencil(format) || format == PIPE_FORMAT_Z32_FLOAT || format == PIPE_FORMAT_Z16_UNORM;
+}
+struct COPY_PLANE {
+  struct pipe_resource *Resource;
+  enum pipe_format Format;
+  bool Unorm24; /* D24: 24 bits in a buffer, a float in the texture */
+};
+static bool copy_plane(struct pipe_resource *resource, unsigned plane, COPY_PLANE *out) {
+  *out = {resource, PIPE_FORMAT_NONE, false};
+  if (combined_depth_stencil(resource->format)) {
+    if (plane > 1u) return false;
+    out->Resource = plane ? AgxWin32AsahiStencilPlane(resource) : resource;
+    out->Format = plane ? PIPE_FORMAT_R8_UINT : PIPE_FORMAT_R32_FLOAT;
+    out->Unorm24 = !plane && resource->format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+    return out->Resource != NULL;
+  }
+  const unsigned bytes = resource->target == PIPE_BUFFER ? 0u : block_bytes(resource->format);
+  out->Format = bytes == 4u                                ? PIPE_FORMAT_R32_FLOAT
+              : bytes == 1u                                ? PIPE_FORMAT_R8_UINT
+              : resource->format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R16_UNORM
+                                                           : PIPE_FORMAT_NONE;
+  return !plane && out->Format != PIPE_FORMAT_NONE;
+}
+static void gpu_copy_plane(struct pipe_context *pipe, struct pipe_resource *d, unsigned dl, const struct pipe_box &db,
+                           struct pipe_resource *s, unsigned sl, const struct pipe_box &sb, enum pipe_format format,
+                           unsigned mask) {
+  struct pipe_blit_info blit = {};
+  blit.dst.resource = d; blit.dst.level = dl; blit.dst.box = db;
+  blit.src.resource = s; blit.src.level = sl; blit.src.box = sb;
+  blit.dst.format = blit.src.format = format;
+  blit.mask = mask;
+  blit.filter = PIPE_TEX_FILTER_NEAREST;
+  pipe->blit(pipe, &blit);
+}
+/* The depth plane of D24 in a buffer: the value in bits 0..23, zeros above
+ * (DirectX-Specs, PlanarDepthStencilDDISpec). */
+static void depth24_to_buffer(void *to, const void *from, unsigned count) {
+  for (unsigned i = 0; i < count; ++i) {
+    const float f = static_cast<const float *>(from)[i];
+    static_cast<uint32_t *>(to)[i] = !(f > 0.0f) ? 0u : f >= 1.0f ? 0xffffffu
+                                                      : static_cast<uint32_t>(static_cast<double>(f) * 16777215.0 + 0.5);
+  }
+}
+static void depth24_from_buffer(void *to, const void *from, unsigned count) {
+  for (unsigned i = 0; i < count; ++i)
+    static_cast<float *>(to)[i] = static_cast<float>((static_cast<const uint32_t *>(from)[i] & 0xffffffu) / 16777215.0);
+}
+extern "C" HRESULT AgxD3d12OwnerCopyPlane(AGX_D3D12_OWNER *owner, const AGX_D3D12_PLANE_POINT *dst,
+                                          const AGX_D3D12_PLANE_POINT *src, unsigned width, unsigned height) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context || !dst || !dst->Texture || !dst->Texture->Resource || !src || !src->Texture ||
+      !src->Texture->Resource || !width || !height)
+    return E_INVALIDARG;
+  struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Texture->Resource);
+  struct pipe_resource *s = static_cast<struct pipe_resource *>(src->Texture->Resource);
+  COPY_PLANE to = {}, from = {};
+  const unsigned samples = d->nr_samples > 1 ? d->nr_samples : 1u;
+  /* D24 values are floats in the texture: only another D24 plane takes them
+   * as they are. Samples are copied by drawing: equal textures only. */
+  bool valid = copy_plane(d, dst->Plane, &to) && copy_plane(s, src->Plane, &from) && to.Format == from.Format &&
+               to.Unorm24 == from.Unorm24 && samples == (s->nr_samples > 1 ? s->nr_samples : 1u) &&
+               (samples == 1u || (combined_depth_stencil(d->format) && d->format == s->format)) &&
+               d->target != PIPE_TEXTURE_3D && s->target != PIPE_TEXTURE_3D && dst->Level <= d->last_level &&
+               src->Level <= s->last_level && dst->Layer < d->array_size && src->Layer < s->array_size;
+  if (valid) {
+    const unsigned dw = level_extent(d->width0, dst->Level), dh = level_extent(d->height0, dst->Level);
+    const unsigned sw = level_extent(s->width0, src->Level), sh = level_extent(s->height0, src->Level);
+    valid = dst->X <= dw && width <= dw - dst->X && dst->Y <= dh && height <= dh - dst->Y && src->X <= sw &&
+            width <= sw - src->X && src->Y <= sh && height <= sh - src->Y;
+  }
+  if (valid) {
+    struct pipe_box db = {}, sb = {};
+    db.x = static_cast<int>(dst->X); db.y = static_cast<int>(dst->Y); db.z = static_cast<int16_t>(dst->Layer);
+    sb.x = static_cast<int>(src->X); sb.y = static_cast<int>(src->Y); sb.z = static_cast<int16_t>(src->Layer);
+    db.width = sb.width = static_cast<int>(width);
+    db.height = sb.height = static_cast<int>(height);
+    db.depth = sb.depth = 1;
+    if (samples > 1u)
+      gpu_copy_plane(owner->Context, d, dst->Level, db, s, src->Level, sb, d->format, dst->Plane ? PIPE_MASK_S : PIPE_MASK_Z);
+    else
+      gpu_copy_plane(owner->Context, to.Resource, dst->Level, db, from.Resource, src->Level, sb, to.Format, PIPE_MASK_RGBA);
+    ++owner->PendingCopies;
+  }
+  receipt("measure-d3d12-plane-copy", valid ? S_OK : E_INVALIDARG,
+          static_cast<UINT>(d->format) | (static_cast<UINT>(s->format) << 16),
+          dst->Plane | (src->Plane << 4) | (dst->Level << 8) | (src->Level << 16), width | (height << 16));
+  return valid ? S_OK : E_INVALIDARG;
+}
+
 /* C32: the region of a resolve: a whole level needs equal extents, a
  * rectangle must lie inside both levels */
 static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsigned src_width, unsigned src_height,
@@ -4575,17 +4779,42 @@ static bool resolve_region_valid(unsigned dst_width, unsigned dst_height, unsign
          region->Height <= dst_height - region->DstY;
 }
 /* C32: a resolve blit; Gallium averages colour samples */
+/* the kept shader that gives the smallest or largest sample, made on first use */
+static void *resolve_shader(AGX_D3D12_OWNER *owner, enum pipe_format format, const struct pipe_resource *source, bool max) {
+  if (source->nr_samples != 2 && source->nr_samples != 4) return NULL;
+  const bool array = source->target == PIPE_TEXTURE_2D_ARRAY;
+  void **fs = &owner->ResolveFs[max][util_format_is_pure_uint(format) ? 1 : util_format_is_pure_sint(format) ? 2 : 0]
+                               [source->nr_samples == 4][array];
+  if (!*fs) *fs = AgxWin32AsahiMinmaxResolveShader(owner->Context, format, source->nr_samples, array, max);
+  return *fs;
+}
 extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
-                                        unsigned dst_layer, const AGX_D3D12_BUFFER *src, unsigned src_layer,
-                                        DXGI_FORMAT format, const AGX_D3D12_RESOLVE_REGION *region) {
+                                        unsigned dst_layer, unsigned dst_plane, const AGX_D3D12_BUFFER *src,
+                                        unsigned src_layer, unsigned src_plane, DXGI_FORMAT format,
+                                        const AGX_D3D12_RESOLVE_REGION *region, AGX_D3D12_RESOLVE_KIND kind) {
   OwnerLock lock(owner);
   if (!owner || !owner->Context || !dst || !dst->Resource || !src || !src->Resource) return E_INVALIDARG;
   struct pipe_resource *d = static_cast<struct pipe_resource *>(dst->Resource);
   struct pipe_resource *s = static_cast<struct pipe_resource *>(src->Resource);
-  const enum pipe_format view = FormatTranslate(format, FALSE);
+  if (dst_level > d->last_level) return E_INVALIDARG;
+  enum pipe_format view = FormatTranslate(format, FALSE);
+  /* A depth pass takes one sample. The planes of a depth texture resolve as
+   * colours instead: the depth is averaged, and the blitter takes sample 0
+   * of a stencil, which has no average. */
+  if (depth_texture(s->format) || depth_texture(d->format)) {
+    COPY_PLANE to = {}, from = {};
+    if (!copy_plane(d, dst_plane, &to) || !copy_plane(s, src_plane, &from) || to.Format != from.Format ||
+        to.Unorm24 != from.Unorm24)
+      return E_INVALIDARG;
+    d = to.Resource;
+    s = from.Resource;
+    view = from.Format;
+  } else if (dst_plane || src_plane) {
+    return E_INVALIDARG;
+  }
   const struct util_format_description *desc = view != PIPE_FORMAT_NONE ? util_format_description(view) : NULL;
   if (!desc || desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS || s->nr_samples <= 1 || d->nr_samples > 1 ||
-      d->target == PIPE_BUFFER || dst_level > d->last_level || dst_layer >= d->array_size || src_layer >= s->array_size ||
+      d->target == PIPE_BUFFER || dst_layer >= d->array_size || src_layer >= s->array_size ||
       !resolve_region_valid(level_extent(d->width0, dst_level), level_extent(d->height0, dst_level), s->width0,
                             s->height0, region))
     return E_INVALIDARG;
@@ -4621,7 +4850,14 @@ extern "C" HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *owner, const AGX_D3D12_
   }
   blit.mask = PIPE_MASK_RGBA;
   blit.filter = PIPE_TEX_FILTER_NEAREST;
-  owner->Context->blit(owner->Context, &blit);
+  if (kind == AgxD3d12ResolveAverage) {
+    owner->Context->blit(owner->Context, &blit);
+  } else {
+    void *fs = resolve_shader(owner, view, s, kind == AgxD3d12ResolveMax);
+    if (!fs) return E_OUTOFMEMORY;
+    if (!AgxWin32AsahiBlitWithShader(owner->Context, &blit, fs))
+      return AgxWin32AsahiContextFaulted(owner->Context) ? owner_failure(owner, DXGI_ERROR_DEVICE_HUNG) : E_NOTIMPL;
+  }
   ++owner->PendingCopies;
   receipt("measure-d3d12-resolve", S_OK, s->nr_samples, s->width0 | (s->height0 << 16), static_cast<UINT>(view));
   return S_OK;
@@ -4652,7 +4888,7 @@ extern "C" HRESULT AgxD3d12OwnerClearDepthStencil(AGX_D3D12_OWNER *owner, const 
   surface.last_layer = static_cast<uint16_t>(first_layer + layers - 1);
   surface.texture = resource;
   union pipe_color_union none = {};
-  return clear_view_layers(owner, surface, true, buffers, &none, z, stencil, rects, rect_count) ? S_OK : E_NOTIMPL;
+  return clear_view_layers(owner, surface, true, buffers, &none, z, stencil, rects, rect_count) ? S_OK : E_FAIL;
 }
 
 /* rc76: the colour clear_view_layers clears a view of Format with: the
@@ -4678,7 +4914,7 @@ static union pipe_color_union clear_color_value(DXGI_FORMAT format, const float 
  * AgxD3d12OwnerDraw). Gallium's pipe->clear clears the selected buffers over
  * the whole framebuffer area, so each clear must
  * - cover its whole level (no rect, or a rect covering it, as
- *   clear_view_layers decides; a partial rect keeps its refusal),
+ *   clear_view_layers decides; a partial rect is drawn there),
  * - pass the checks of its one-layer path (else that path reports the error),
  * - be one layer of a resource that is exactly one attachment of Fb, in the
  *   draw view's format, level and layer (a second binding of the resource
@@ -4686,8 +4922,8 @@ static union pipe_color_union clear_color_value(DXGI_FORMAT format, const float 
  * - have Fb's size as its level size.
  * Later clears of an attachment override earlier ones, as in order;
  * Color[n] is colour buffer n's final value (rc76b: each attachment keeps
- * its own, AgxWin32AsahiSetFastClearColor). The Windows agx_clear takes
- * stencil only with depth. Returns AGX_D3D12_ABSORB_OK or the first reason
+ * its own, AgxWin32AsahiSetFastClearColor). Stencil without depth keeps
+ * its one-layer path. Returns AGX_D3D12_ABSORB_OK or the first reason
  * against. */
 static unsigned clear_absorb_plan(const AGX_D3D12_DRAW *draw, const struct pipe_framebuffer_state *fb,
                                   const AGX_D3D12_DRAW_CLEAR *clears, unsigned count, unsigned *buffers,
@@ -5060,13 +5296,13 @@ static HRESULT level_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY
  * copy is recorded in replay order. */
 static HRESULT staged_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
                              struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox,
-                             unsigned rows, unsigned long long row) {
+                             unsigned rows, unsigned long long row, const COPY_PLANE *plane = NULL) {
   /* rc103: a whole GPU-only level takes one compute copy instead */
-  const HRESULT level = level_upload(owner, copy, texture, buffer, tbox, bbox);
+  const HRESULT level = plane ? S_FALSE : level_upload(owner, copy, texture, buffer, tbox, bbox);
   if (level != S_FALSE) return level;
   struct pipe_context *pipe = owner->Context;
-  const enum pipe_format raw = bc_staging_format(texture->format);
-  const enum pipe_format stage_format = raw == PIPE_FORMAT_NONE ? texture->format : raw;
+  const enum pipe_format raw = plane ? PIPE_FORMAT_NONE : bc_staging_format(texture->format);
+  const enum pipe_format stage_format = plane ? plane->Format : raw == PIPE_FORMAT_NONE ? texture->format : raw;
   struct pipe_box sbox = tbox;
   sbox.x = sbox.y = sbox.z = 0;
   if (raw != PIPE_FORMAT_NONE) {
@@ -5105,13 +5341,17 @@ static HRESULT staged_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COP
                                  &sbox, &stransfer);
   void *bmap = smap ? pipe->buffer_map(pipe, buffer, 0, PIPE_MAP_READ, &bbox, &btransfer) : NULL;
   HRESULT hr = smap && stransfer && bmap && btransfer ? S_OK : DXGI_ERROR_DEVICE_HUNG;
-  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y)
-    memcpy(static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride,
-           static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch, static_cast<size_t>(row));
+  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y) {
+    unsigned char *to = static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride;
+    const unsigned char *from = static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch;
+    if (plane && plane->Unorm24) depth24_from_buffer(to, from, static_cast<unsigned>(row / 4u));
+    else memcpy(to, from, static_cast<size_t>(row));
+  }
   if (btransfer) pipe->buffer_unmap(pipe, btransfer);
   if (stransfer) pipe->texture_unmap(pipe, stransfer);
   if (SUCCEEDED(hr)) {
-    if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, texture, copy->Level, tbox, staging, 0, sbox);
+    if (plane) gpu_copy_plane(pipe, texture, copy->Level, tbox, staging, 0, sbox, stage_format, PIPE_MASK_RGBA);
+    else if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, texture, copy->Level, tbox, staging, 0, sbox);
     else pipe->resource_copy_region(pipe, texture, copy->Level, tbox.x, tbox.y, tbox.z, staging, 0, &sbox);
     ++owner->PendingCopies;
   }
@@ -5131,10 +5371,10 @@ static HRESULT staged_upload(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COP
  * the GPU writes directly); its map waits for that copy. */
 static HRESULT staged_download(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_COPY *copy, struct pipe_resource *texture,
                                struct pipe_resource *buffer, const struct pipe_box &tbox, const struct pipe_box &bbox,
-                               unsigned rows, unsigned long long row) {
+                               unsigned rows, unsigned long long row, const COPY_PLANE *plane = NULL) {
   struct pipe_context *pipe = owner->Context;
-  const enum pipe_format raw = bc_staging_format(texture->format);
-  const enum pipe_format stage_format = raw == PIPE_FORMAT_NONE ? texture->format : raw;
+  const enum pipe_format raw = plane ? PIPE_FORMAT_NONE : bc_staging_format(texture->format);
+  const enum pipe_format stage_format = plane ? plane->Format : raw == PIPE_FORMAT_NONE ? texture->format : raw;
   struct pipe_box sbox = tbox;
   sbox.x = sbox.y = sbox.z = 0;
   if (raw != PIPE_FORMAT_NONE) {
@@ -5160,16 +5400,20 @@ static HRESULT staged_download(AGX_D3D12_OWNER *owner, const AGX_D3D12_TEXTURE_C
     if (!owner->DownloadStaging) return E_OUTOFMEMORY;
   }
   staging = owner->DownloadStaging;
-  if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, staging, 0, sbox, texture, copy->Level, tbox);
+  if (plane) gpu_copy_plane(pipe, staging, 0, sbox, texture, copy->Level, tbox, stage_format, PIPE_MASK_RGBA);
+  else if (raw != PIPE_FORMAT_NONE) gpu_copy_blocks(pipe, staging, 0, sbox, texture, copy->Level, tbox);
   else pipe->resource_copy_region(pipe, staging, 0, 0, 0, 0, texture, copy->Level, &tbox);
 
   struct pipe_transfer *stransfer = NULL, *btransfer = NULL;
   void *smap = pipe->texture_map(pipe, staging, 0, PIPE_MAP_READ, &sbox, &stransfer);
   void *bmap = smap ? pipe->buffer_map(pipe, buffer, 0, PIPE_MAP_WRITE, &bbox, &btransfer) : NULL;
   HRESULT hr = smap && stransfer && bmap && btransfer ? S_OK : DXGI_ERROR_DEVICE_HUNG;
-  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y)
-    memcpy(static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch,
-           static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride, static_cast<size_t>(row));
+  for (unsigned y = 0; SUCCEEDED(hr) && y < rows; ++y) {
+    unsigned char *to = static_cast<unsigned char *>(bmap) + static_cast<size_t>(y) * copy->Pitch;
+    const unsigned char *from = static_cast<unsigned char *>(smap) + static_cast<size_t>(y) * stransfer->stride;
+    if (plane && plane->Unorm24) depth24_to_buffer(to, from, static_cast<unsigned>(row / 4u));
+    else memcpy(to, from, static_cast<size_t>(row));
+  }
   if (btransfer) pipe->buffer_unmap(pipe, btransfer);
   if (stransfer) pipe->texture_unmap(pipe, stransfer);
   AgxD3d12OwnerRecordError(owner, hr);
@@ -5187,8 +5431,14 @@ extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3
   struct pipe_resource *texture = static_cast<struct pipe_resource *>(copy->Texture->Resource);
   if (reserved_texture(texture)) return copy_reserved_texture(owner, copy);
   struct pipe_resource *buffer = static_cast<struct pipe_resource *>(copy->Buffer->Resource);
+  /* a depth/stencil texture is copied plane by plane: mapped whole, the
+   * texels of a combined one hold both */
+  const bool planar = depth_texture(texture->format);
+  COPY_PLANE plane = {};
+  if (planar ? !copy_plane(texture, copy->Plane, &plane) || copy->Depth != 1 : copy->Plane != 0u) return E_INVALIDARG;
+  if (planar) texture = plane.Resource;
   unsigned bw = 0, bh = 0;
-  const unsigned block = texture_block(texture->format, &bw, &bh);
+  const unsigned block = texture_block(planar ? plane.Format : texture->format, &bw, &bh);
   if (!block || texture->nr_samples > 1) return E_INVALIDARG; /* C32: samples are not CPU-addressable */
   /* buffer rows are block rows; a box may cover a level's partial edge
    * block (block-aligned footprints of small mips) */
@@ -5223,6 +5473,9 @@ extern "C" HRESULT AgxD3d12OwnerCopyTexture(AGX_D3D12_OWNER *owner, const AGX_D3
   bbox.width = static_cast<int>(span);
   bbox.height = 1;
   bbox.depth = 1;
+  if (planar)
+    return copy->ToBuffer ? staged_download(owner, copy, texture, buffer, tbox, bbox, rows, row, &plane)
+                          : staged_upload(owner, copy, texture, buffer, tbox, bbox, rows, row, &plane);
   /* C77: a linear shared allocation's native BO map is a cached Direct
    * shadow. Gallium texture_unmap does not release that BO map, so an
    * otherwise CPU-only Execute can signal completion before publishing it.
@@ -5328,7 +5581,8 @@ static unsigned stencil_op(unsigned op) {
 }
 static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_shader_stage stage,
                            struct dxbc_binding_map *bindings, uint8_t dimensions[DXBC_RESOURCE_SLOTS],
-                           uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], uint32_t passthrough_registers = 0,
+                           uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], AGX_D3D12_UNCHECKED *unchecked,
+                           uint32_t passthrough_registers = 0,
                            uint32_t passthrough_positions = 0, const struct dxbc_nir_xfb *xfb = NULL,
                            unsigned tir_samples = 0, struct nir_shader **tir_clone = NULL,
                            const struct nir_shader *tir_wrap_ps = NULL, unsigned *memory_access = NULL) {
@@ -5339,7 +5593,7 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
   struct nir_shader *nir = translate_shader(tokens, stage, pipe->screen->nir_options[stage], bindings, passthrough_registers,
                                             passthrough_positions, xfb, &error);
   wrap_slot_minmax(nir, stage);
-  mark_root_views(nir, stage, bindings, tokens);
+  mark_root_views(nir, stage, bindings, tokens, unchecked);
   dump_shader_nir(tokens, stage, nir);
   receipt("measure-d3d12-graphics-shader", nir ? S_OK : E_NOTIMPL, static_cast<UINT>(stage), error.opcode, error.offset);
   if (!nir) {
@@ -5513,15 +5767,15 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
             (desc->Gs ? 1u : 0u) | (desc->Hs ? 2u : 0u) | (so ? 4u : 0u) | (desc->ConservativeRaster ? 8u : 0u), 0u);
   struct nir_shader *vs_io = NULL, *ds_io = NULL, *fs_io = NULL;
   graphics->Vs = create_shader(pipe, desc->Vs, MESA_SHADER_VERTEX, &graphics->VsBindings, graphics->VsSrvDimensions,
-                               graphics->VsUavDimensions, 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL,
+                               graphics->VsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_VS], 0, 0, vs_xfb, 0, tir && !desc->Ds && !desc->Gs ? &vs_io : NULL,
                                NULL, &graphics->VsMemoryAccess);
   if (!graphics->Vs) graphics->VsMemoryAccess = DXBC_NIR_MEMORY_WRITE;
   graphics->Hs = desc->Hs ? create_shader(pipe, desc->Hs, MESA_SHADER_TESS_CTRL, &graphics->HsBindings, graphics->HsSrvDimensions,
-                                          graphics->HsUavDimensions, desc->HsPassthroughRegisters, desc->HsPassthroughPositions) : NULL;
+                                          graphics->HsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_HS], desc->HsPassthroughRegisters, desc->HsPassthroughPositions) : NULL;
   graphics->Ds = desc->Ds ? create_shader(pipe, desc->Ds, MESA_SHADER_TESS_EVAL, &graphics->DsBindings, graphics->DsSrvDimensions,
-                                          graphics->DsUavDimensions, 0, 0, NULL, 0, tir && !desc->Gs ? &ds_io : NULL) : NULL;
+                                          graphics->DsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_DS], 0, 0, NULL, 0, tir && !desc->Gs ? &ds_io : NULL) : NULL;
   graphics->Fs = desc->Ps ? create_shader(pipe, desc->Ps, MESA_SHADER_FRAGMENT, &graphics->PsBindings, graphics->PsSrvDimensions,
-                                          graphics->PsUavDimensions, 0, 0, NULL,
+                                          graphics->PsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_PS], 0, 0, NULL,
                                           forced ? desc->ForcedSampleCount : conservative ? 1u : 0u,
                                           tir ? &fs_io : NULL) : NULL;
   if (tir) {
@@ -5534,7 +5788,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
     struct nir_shader *gs = keyed ? dxbc_tir_gs(pipe->screen->nir_options[MESA_SHADER_GEOMETRY], &key) : NULL;
     if (desc->Gs && fs_io)
       graphics->Gs = create_shader(pipe, desc->Gs, MESA_SHADER_GEOMETRY, &graphics->GsBindings, graphics->GsSrvDimensions,
-                                   graphics->GsUavDimensions, 0, 0, NULL, conservative ? 1u : 0u, NULL, fs_io);
+                                   graphics->GsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_GS], 0, 0, NULL, conservative ? 1u : 0u, NULL, fs_io);
     ralloc_free(vs_io);
     ralloc_free(ds_io);
     ralloc_free(fs_io);
@@ -5552,7 +5806,7 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
   }
   if (!tir)
     graphics->Gs = desc->Gs ? create_shader(pipe, desc->Gs, MESA_SHADER_GEOMETRY, &graphics->GsBindings, graphics->GsSrvDimensions,
-                                            graphics->GsUavDimensions, 0, 0, gs_xfb) : NULL;
+                                            graphics->GsUavDimensions, &graphics->Unchecked[AGX_D3D12_HEAP_GS], 0, 0, gs_xfb) : NULL;
 
   struct pipe_blend_state blend = {};
   blend.independent_blend_enable = desc->IndependentBlend ? 1 : 0;
@@ -5585,6 +5839,8 @@ extern "C" HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *owner, const AGX
   dsa.depth_enabled = desc->DepthEnable ? 1 : 0;
   dsa.depth_writemask = desc->DepthEnable && desc->DepthWrite ? 1 : 0;
   dsa.depth_func = comparison(desc->DepthFunc);
+  graphics->DepthReceipt = (desc->DepthEnable ? 1u : 0u) | (desc->DepthWrite ? 2u : 0u) | (desc->StencilEnable ? 4u : 0u) |
+                           desc->DepthFunc << 4;
   if (desc->StencilEnable) {
     for (unsigned f = 0; f < 2; ++f) {
       const auto &face = f ? desc->Back : desc->Front;
@@ -5852,19 +6108,46 @@ static bool srv_component_mapping(unsigned mapping, struct pipe_sampler_view *vi
   return true;
 }
 
+/* The view format of a texture SRV. X24_TYPELESS_G8 and X32_TYPELESS_G8X24
+ * name the stencil plane, which D3D reads in green; Asahi repeats a depth or
+ * stencil value in every channel, so the constant ones are selected here. */
+static enum pipe_format srv_plane_format(DXGI_FORMAT format, struct pipe_sampler_view *view) {
+  unsigned channel = 0u;
+  enum pipe_format out = FormatTranslate(format, FALSE);
+  switch (format) {
+  case DXGI_FORMAT_X24_TYPELESS_G8_UINT: out = PIPE_FORMAT_X24S8_UINT; channel = 1u; break;
+  case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: out = PIPE_FORMAT_X32_S8X24_UINT; channel = 1u; break;
+  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: break;
+  default: return out;
+  }
+  auto select = [channel](unsigned swizzle) -> unsigned {
+    if (swizzle > PIPE_SWIZZLE_W) return swizzle; /* 0 or 1 of the component mapping */
+    return swizzle == channel ? PIPE_SWIZZLE_X : swizzle == PIPE_SWIZZLE_W ? PIPE_SWIZZLE_1 : PIPE_SWIZZLE_0;
+  };
+  view->swizzle_r = select(view->swizzle_r);
+  view->swizzle_g = select(view->swizzle_g);
+  view->swizzle_b = select(view->swizzle_b);
+  view->swizzle_a = select(view->swizzle_a);
+  return out;
+}
+
 /* One stage's constant buffers, SRVs and (C13) UAVs: raw/structured UAVs
  * as shader buffers u#, typed UAVs as images u# (the dxbc_to_nir slots in
  * every stage); views are released and UAVs unbound by unbind_stage. */
 /* C47: the sampler-view template of a texture SRV for a shader dimension
  * (the slot path takes the dimension from the compiled shader, a heap
  * descriptor from its D3D12 view): 1, 0 to leave the view unbound (a
- * 1D/3D/cube view no shader declaration reads), or -1 when invalid. The
+ * 1D/3D/cube view no shader declaration reads), -1 when the view itself is
+ * invalid, or -2 when it is valid but of another dimension than the shader
+ * reads (undefined values in D3D12, never an error). A cube view read as
+ * Texture2D/Texture2DArray is the array of its faces, first face first. The
  * component mapping is already in templ. */
 static int srv_texture_template(const AGX_D3D12_SRV &srv, uint8_t dimension, struct pipe_resource **out,
                                     struct pipe_sampler_view *templ) {
   struct pipe_resource *texture = static_cast<struct pipe_resource *>(srv.Buffer->Resource);
-  const enum pipe_format format = FormatTranslate(srv.Format, FALSE);
-  if (!texture || format == PIPE_FORMAT_NONE || !srv.Levels || !srv.Layers ||
+  const enum pipe_format format = srv_plane_format(srv.Format, templ);
+  if (!texture) return -2;
+  if (format == PIPE_FORMAT_NONE || !srv.Levels || !srv.Layers ||
       srv.FirstLevel > texture->last_level || srv.Levels - 1u > texture->last_level - srv.FirstLevel ||
       srv.FirstLayer >= texture->array_size || srv.Layers > texture->array_size - srv.FirstLayer)
     return -1;
@@ -5873,22 +6156,23 @@ static int srv_texture_template(const AGX_D3D12_SRV &srv, uint8_t dimension, str
   if(texture->target==PIPE_TEXTURE_1D || texture->target==PIPE_TEXTURE_1D_ARRAY) {
     if(dimension==DXBC_SRV_UNUSED) return 0;
     if(srv.Cube || (dimension!=DXBC_SRV_1D && dimension!=DXBC_SRV_1D_ARRAY) ||
-       (dimension==DXBC_SRV_1D && srv.Layers!=1)) return -1;
+       (dimension==DXBC_SRV_1D && srv.Layers!=1)) return -2;
     templ->target=dimension==DXBC_SRV_1D_ARRAY?PIPE_TEXTURE_1D_ARRAY:PIPE_TEXTURE_1D;
-  } else if(dimension==DXBC_SRV_1D || dimension==DXBC_SRV_1D_ARRAY) return -1;
+  } else if(dimension==DXBC_SRV_1D || dimension==DXBC_SRV_1D_ARRAY) return -2;
   if(texture->target==PIPE_TEXTURE_3D) {
     if(dimension==DXBC_SRV_UNUSED) return 0;
-    if(dimension!=DXBC_SRV_3D || srv.Cube || srv.FirstLayer || srv.Layers!=1) return -1;
-  } else if(dimension==DXBC_SRV_3D) return -1;
+    if(srv.Cube || srv.FirstLayer || srv.Layers!=1) return -1;
+    if(dimension!=DXBC_SRV_3D) return -2;
+  } else if(dimension==DXBC_SRV_3D) return -2;
   if (srv.Cube) {
     if (dimension == DXBC_SRV_UNUSED) return 0;
     if ((texture->target != PIPE_TEXTURE_2D_ARRAY && texture->target != PIPE_TEXTURE_2D) ||
-        texture->width0 != texture->height0 || texture->nr_samples > 1 || srv.Layers % 6u ||
-        (dimension != DXBC_SRV_CUBE && dimension != DXBC_SRV_CUBE_ARRAY) ||
-        (dimension == DXBC_SRV_CUBE && srv.Layers != 6u)) return -1;
-    templ->target = dimension == DXBC_SRV_CUBE ? PIPE_TEXTURE_CUBE : PIPE_TEXTURE_CUBE_ARRAY;
+        texture->width0 != texture->height0 || texture->nr_samples > 1 || srv.Layers % 6u) return -1;
+    if (dimension == DXBC_SRV_CUBE && srv.Layers != 6u) return -2;
+    if (dimension != DXBC_SRV_OTHER)
+      templ->target = dimension == DXBC_SRV_CUBE ? PIPE_TEXTURE_CUBE : PIPE_TEXTURE_CUBE_ARRAY;
   } else if (dimension == DXBC_SRV_CUBE || dimension == DXBC_SRV_CUBE_ARRAY) {
-    return -1;
+    return -2;
   }
   templ->u.tex.first_level = static_cast<uint8_t>(srv.FirstLevel);
   templ->u.tex.last_level = static_cast<uint8_t>(srv.FirstLevel + srv.Levels - 1);
@@ -6142,10 +6426,64 @@ static void unbind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
     memset(&owner->PendingHeaps[s], 0, sizeof(owner->PendingHeaps[s]));
   }
 }
+/* *slot: a buffer of at least bytes zeros that stays until the owner goes.
+ * Batches keep their references to a smaller one it replaces. */
+static struct pipe_resource *zero_buffer(AGX_D3D12_OWNER *owner, struct pipe_resource **slot, unsigned bytes,
+                                         unsigned bind) {
+  if (*slot && (*slot)->width0 >= bytes) return *slot;
+  if (*slot) AgxWin32AsahiResourceRelease(slot);
+  struct pipe_resource templ = {};
+  templ.target = PIPE_BUFFER;
+  templ.format = PIPE_FORMAT_R8_UNORM;
+  templ.width0 = bytes;
+  templ.height0 = 1;
+  templ.depth0 = 1;
+  templ.array_size = 1;
+  templ.usage = PIPE_USAGE_DEFAULT;
+  templ.bind = bind;
+  *slot = owner->Screen->resource_create(owner->Screen, &templ);
+  if (!*slot) return NULL;
+  struct pipe_context *pipe = owner->Context;
+  struct pipe_transfer *transfer = NULL;
+  struct pipe_box box = {};
+  box.width = static_cast<int>(bytes);
+  box.height = 1;
+  box.depth = 1;
+  void *map = pipe->buffer_map(pipe, *slot, 0, PIPE_MAP_WRITE, &box, &transfer);
+  if (map) memset(map, 0, bytes);
+  if (transfer) pipe->buffer_unmap(pipe, transfer);
+  if (!map) AgxWin32AsahiResourceRelease(slot); /* sets it NULL */
+  return *slot;
+}
+/* At least count 16-bit zeros. AGX does not read 0 past the end of an index
+ * buffer (Mesa libagx draws.cl, libagx_draw_robust_index), so every index of
+ * the draw has its own. */
+static struct pipe_resource *zero_indices(AGX_D3D12_OWNER *owner, unsigned count) {
+  unsigned bytes = 65536u;
+  while (bytes / 2u < count) bytes *= 2u;
+  return zero_buffer(owner, &owner->ZeroIndices, bytes, PIPE_BIND_INDEX_BUFFER);
+}
+/* What a stage's unbound root constant buffers read. They have no size and no
+ * bounds check, and a shader may index all 64 KiB; the device zero page of
+ * other unbound slots is 16 KiB. A resource, so no draw uploads the zeros. */
+static struct pipe_resource *zero_constants(AGX_D3D12_OWNER *owner, uint32_t unchecked_cbvs) {
+  return unchecked_cbvs ? zero_buffer(owner, &owner->ZeroConstants, 65536u, PIPE_BIND_CONSTANT_BUFFER) : NULL;
+}
+/* A view that does not fit the shader's declaration stays unbound: Asahi's
+ * null descriptor reads zero (a cube read as Texture2D is bound as an array).
+ * The process's first one is named. */
+static void view_mismatch(mesa_shader_stage stage, unsigned slot, unsigned dimension, unsigned cube, unsigned format,
+                          unsigned layers, unsigned uav) {
+  static volatile LONG named;
+  if (InterlockedExchange(&named, 1)) return;
+  const UINT values[] = {static_cast<UINT>(stage), slot, dimension, cube, format, layers, uav};
+  AdmissionUmdDiagnostic("measure-d3d12-view-mismatch", S_OK, values, 7);
+}
 static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, const AGX_D3D12_CBV *cbvs,
                           const AGX_D3D12_SRV *srvs, const AGX_D3D12_UAV *uavs, struct pipe_sampler_view **views,
                           unsigned *view_count, const uint8_t *dimensions, const uint8_t *uav_dimensions,
-                          unsigned srv_count = AGX_D3D12_SRV_SLOTS) {
+                          unsigned srv_count = AGX_D3D12_SRV_SLOTS, uint32_t unchecked_cbvs = 0u,
+                          struct pipe_resource *zeros = NULL /* zero_constants */) {
   *view_count = 0;
   for (unsigned i = 0; i < AGX_D3D12_CBV_SLOTS; ++i) {
     struct pipe_constant_buffer cb = {};
@@ -6160,6 +6498,10 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
       if (!cbvs[i].Bytes || cbvs[i].Bytes > 65536u) return E_INVALIDARG;
       cb.user_buffer = cbvs[i].Data;
       cb.buffer_size = cbvs[i].Bytes;
+    } else if (unchecked_cbvs & (1u << i)) {
+      if (!zeros) return E_OUTOFMEMORY;
+      cb.buffer = zeros;
+      cb.buffer_size = zeros->width0;
     }
     pipe->set_constant_buffer(pipe, stage, i, cb.buffer || cb.user_buffer ? &cb : NULL);
   }
@@ -6176,6 +6518,9 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
       /* C6e: a texture view (gallium/frontends/d3d10umd CreateShaderResourceView) */
       struct pipe_resource *texture = NULL;
       const int shaped = srv_texture_template(srvs[i], dimensions ? dimensions[i] : DXBC_SRV_UNUSED, &texture, &templ);
+      if (shaped == -2 || (shaped > 0 && srvs[i].Cube && templ.target != PIPE_TEXTURE_CUBE && templ.target != PIPE_TEXTURE_CUBE_ARRAY))
+        view_mismatch(stage, i, dimensions ? dimensions[i] : DXBC_SRV_UNUSED, srvs[i].Cube, srvs[i].Format, srvs[i].Layers, 0u);
+      if (shaped == -2) continue;
       if (shaped < 0) return E_INVALIDARG;
       if (!shaped) continue;
       views[i] = pipe->create_sampler_view(pipe, texture, &templ);
@@ -6183,8 +6528,11 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
       *view_count = i + 1;
       continue;
     }
-    if (dimensions && (dimensions[i] == DXBC_SRV_CUBE || dimensions[i] == DXBC_SRV_CUBE_ARRAY || dimensions[i] == DXBC_SRV_3D || dimensions[i] == DXBC_SRV_1D || dimensions[i] == DXBC_SRV_1D_ARRAY)) return E_INVALIDARG;
-    if (!buffer->Resource || srvs[i].Offset >= buffer->Bytes) return E_INVALIDARG;
+    if (!buffer->Resource || (dimensions && dimensions[i] != DXBC_SRV_UNUSED && dimensions[i] != DXBC_SRV_OTHER)) {
+      view_mismatch(stage, i, dimensions ? dimensions[i] : DXBC_SRV_UNUSED, 0u, srvs[i].Format, 0u, 0u);
+      continue;
+    }
+    if (srvs[i].Offset >= buffer->Bytes) return E_INVALIDARG;
     const unsigned long long room = buffer->Bytes - srvs[i].Offset;
     /* C9: a typed buffer SRV reads texels of its format */
     templ.format = srvs[i].Format ? FormatTranslate(srvs[i].Format, FALSE) : PIPE_FORMAT_R32_UINT;
@@ -6216,7 +6564,10 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
   for (unsigned i = 0; i < AGX_D3D12_UAV_SLOTS; ++i) {
     const AGX_D3D12_BUFFER *buffer = uavs[i].Buffer;
     if (!buffer) continue;
-    if (!buffer->Resource) return E_INVALIDARG;
+    if (!buffer->Resource) {
+      view_mismatch(stage, i, uav_dimensions ? uav_dimensions[i] : DXBC_UAV_UNUSED, 0u, uavs[i].Format, uavs[i].Layers, 1u);
+      continue;
+    }
     if (const AGX_D3D12_BUFFER *counter = uavs[i].Counter) {
       if (!counter->Resource || counter->Bytes > 0xffffffffull || uavs[i].CounterOffset > counter->Bytes - 4u)
         return E_INVALIDARG;
@@ -6227,7 +6578,10 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
     if (uav_dimensions && uav_dimensions[i] == DXBC_UAV_UNUSED &&
         (static_cast<const struct pipe_resource *>(buffer->Resource)->target == PIPE_TEXTURE_1D ||
          static_cast<const struct pipe_resource *>(buffer->Resource)->target == PIPE_TEXTURE_1D_ARRAY)) continue;
-    if (uav_dimensions && !uav_dimension_matches(uav_dimensions[i], &uavs[i])) return E_INVALIDARG;
+    if (uav_dimensions && !uav_dimension_matches(uav_dimensions[i], &uavs[i])) {
+      view_mismatch(stage, i, uav_dimensions[i], 0u, uavs[i].Format, uavs[i].Layers, 1u);
+      continue;
+    }
     if (uavs[i].Format) {
       if (!uav_image(&uavs[i], &images[i])) return E_INVALIDARG;
       const auto target=static_cast<const struct pipe_resource *>(buffer->Resource)->target;
@@ -6337,6 +6691,17 @@ extern "C" void AgxD3d12OwnerSplitBatch(AGX_D3D12_OWNER *owner) {
     owner->Context->flush(owner->Context, NULL, 0);
 }
 
+/* agx_d3d12_windows.h */
+extern "C" int AgxD3d12OwnerCommandRefused(AGX_D3D12_OWNER *owner) {
+  OwnerLock lock(owner);
+  if (!owner || !owner->Context) return 0;
+  unbind_heaps(owner, false);
+  unbind_heaps(owner, true);
+  owner->DrawClears = NULL;
+  owner->DrawClearCount = 0;
+  return !owner->Runtime.DrawTerminal && !AgxWin32AsahiContextFaulted(owner->Context);
+}
+
 extern "C" HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *owner, const AGX_D3D12_COMPUTE *compute,
                                          const AGX_D3D12_UAV uavs[AGX_D3D12_UAV_SLOTS],
                                          const AGX_D3D12_CBV cbvs[AGX_D3D12_CBV_SLOTS],
@@ -6379,7 +6744,9 @@ extern "C" HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *owner, const AGX_D3D12
    * UAVs as images);
    * Asahi uploads a user buffer when it is set, so root constants are
    * captured here */
-  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions);
+  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,
+                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,
+                                     zero_constants(owner, compute->Unchecked.Cbvs));
   void *none[AGX_D3D12_SAMPLER_SLOTS] = {};
   if (FAILED(hr)) {
     timing.Mark(DispatchTiming::Bind);
@@ -6498,12 +6865,14 @@ static struct pipe_viewport_state d3d_viewport(const float v[6]) {
   viewport.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
   return viewport;
 }
+/* The scissor descriptor has 16 bits for each edge: 65536 must not become 0. */
+static unsigned scissor_edge(LONG edge) { return edge < 0 ? 0u : edge > 65535 ? 65535u : static_cast<unsigned>(edge); }
 static struct pipe_scissor_state d3d_scissor(const RECT *rect) {
   struct pipe_scissor_state scissor = {};
-  scissor.minx = static_cast<uint16_t>(rect->left < 0 ? 0 : rect->left);
-  scissor.miny = static_cast<uint16_t>(rect->top < 0 ? 0 : rect->top);
-  scissor.maxx = static_cast<uint16_t>(rect->right < 0 ? 0 : rect->right);
-  scissor.maxy = static_cast<uint16_t>(rect->bottom < 0 ? 0 : rect->bottom);
+  scissor.minx = scissor_edge(rect->left);
+  scissor.miny = scissor_edge(rect->top);
+  scissor.maxx = scissor_edge(rect->right);
+  scissor.maxy = scissor_edge(rect->bottom);
   return scissor;
 }
 /* Viewports 1..15 of a draw; those a previous draw left and this one does not
@@ -6536,7 +6905,25 @@ static void *draw_depth_stencil(AGX_D3D12_OWNER *owner, void *pipeline_state, bo
   }
   return owner->NoDepthDsa;
 }
-
+/* EXP3303: half of an overlay's message was missing in a windowed game, and
+ * the trace could not say whether its draws were cut. Receipt
+ * measure-d3d12-strip, only in a full trace, for the first 64 triangle strips
+ * of four vertices after a present:
+ * {number, width | height << 16, samples, viewport x, y, width, height (the
+ * bits of the floats), scissor left, top, right, bottom, DepthReceipt with
+ * bit 3 = a depth buffer is bound, first pixel shader hash word}. */
+static void strip_receipt(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw, const struct pipe_framebuffer_state *fb) {
+  if (draw->Topology != 5u || draw->VertexCount != 4u || draw->Indirect.Buffer || owner->StripReceipts >= 64u ||
+      !AdmissionUmdDiagnosticEnabled())
+    return;
+  const struct pipe_resource *target = draw->NumRtvs && fb->cbufs[0].texture ? fb->cbufs[0].texture : fb->zsbuf.texture;
+  UINT values[13] = {owner->StripReceipts++, fb->width | (static_cast<UINT>(fb->height) << 16), target ? target->nr_samples : 0u};
+  memcpy(values + 3, draw->Viewport, 4 * sizeof(UINT));
+  memcpy(values + 7, &draw->Scissor, 4 * sizeof(UINT));
+  values[11] = draw->Pipeline->DepthReceipt | (fb->zsbuf.texture ? 8u : 0u);
+  values[12] = static_cast<UINT>(draw->Pipeline->StatsHash[4]);
+  AdmissionUmdDiagnostic("measure-d3d12-strip", S_OK, values, 13u);
+}
 
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
@@ -6599,6 +6986,7 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   fb.width = width;
   fb.height = height;
   fb.layers = 1;
+  strip_receipt(owner, draw, &fb);
   /* vertex elements with this draw's strides (cached per pipeline) */
   struct pipe_vertex_element elements[AGX_D3D12_MAX_ELEMENTS] = {};
   unsigned count = 0, vb_count = 0;
@@ -6694,9 +7082,13 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   if (ps_sampler_count) pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, ps_sampler_count, ps_samplers);
   struct pipe_sampler_view *vs_views[AGX_D3D12_SRV_SLOTS] = {}, *ps_views[AGX_D3D12_SRV_SLOTS] = {};
   unsigned vs_view_count = 0, ps_view_count = 0;
-  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_VERTEX, draw->Vs.Cbvs, draw->Vs.Srvs, draw->Vs.Uavs, vs_views, &vs_view_count, draw->Pipeline->VsSrvDimensions, draw->Pipeline->VsUavDimensions, draw->Vs.SrvCount);
+  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_VERTEX, draw->Vs.Cbvs, draw->Vs.Srvs, draw->Vs.Uavs, vs_views, &vs_view_count, draw->Pipeline->VsSrvDimensions, draw->Pipeline->VsUavDimensions, draw->Vs.SrvCount,
+                                     draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS].Cbvs,
+                                     zero_constants(owner, draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS].Cbvs));
   if (SUCCEEDED(hr))
-    hr = bind_stage(pipe, MESA_SHADER_FRAGMENT, draw->Ps.Cbvs, draw->Ps.Srvs, draw->Ps.Uavs, ps_views, &ps_view_count, draw->Pipeline->PsSrvDimensions, draw->Pipeline->PsUavDimensions, draw->Ps.SrvCount);
+    hr = bind_stage(pipe, MESA_SHADER_FRAGMENT, draw->Ps.Cbvs, draw->Ps.Srvs, draw->Ps.Uavs, ps_views, &ps_view_count, draw->Pipeline->PsSrvDimensions, draw->Pipeline->PsUavDimensions, draw->Ps.SrvCount,
+                    draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS].Cbvs,
+                    zero_constants(owner, draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS].Cbvs));
   /* C27/C37: the optional stages' bindings and samplers */
   const struct {
     mesa_shader_stage stage;
@@ -6726,7 +7118,9 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
     if (o.sampler_count) pipe->bind_sampler_states(pipe, o.stage, 0, o.sampler_count, o.samplers);
     if (SUCCEEDED(hr))
       hr = bind_stage(pipe, o.stage, optional[s].bind->Cbvs, optional[s].bind->Srvs, optional[s].bind->Uavs, o.views,
-                      &o.view_count, optional[s].srv_dimensions, optional[s].uav_dimensions, optional[s].bind->SrvCount);
+                      &o.view_count, optional[s].srv_dimensions, optional[s].uav_dimensions,
+                      optional[s].bind->SrvCount, graphics->Unchecked[root_view_stage(o.stage)].Cbvs,
+                      zero_constants(owner, graphics->Unchecked[root_view_stage(o.stage)].Cbvs));
   }
   /* FL 11_1: viewport 0 for the TIR expansion GS (after the GS stage's
    * own constant buffers): viewport = ndc * scale + offset */
@@ -6756,15 +7150,23 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   if (draw->IndexSize) {
     /* Direct draws fold the view base into StartIndex. Indirect arguments
      * supply StartIndex on the GPU, so the native IB address carries it. */
-    const AGX_D3D12_BUFFER *ib = draw->IndexBuffer;
-    if (!ib || !ib->Resource || (draw->IndexSize != 2 && draw->IndexSize != 4) || draw->IndexOffset % draw->IndexSize ||
+    AGX_D3D12_BUFFER zeros = {};
+    const bool no_indices = !draw->IndexBuffer && !draw->Indirect.Buffer && draw->IndexSize == 2 &&
+                            draw->VertexCount <= AGX_D3D12_ZERO_INDICES_MAX;
+    if (no_indices) {
+      struct pipe_resource *resource = zero_indices(owner, draw->VertexCount);
+      zeros.Resource = resource;
+      zeros.Bytes = resource ? resource->width0 : 0u;
+    }
+    const AGX_D3D12_BUFFER *ib = draw->IndexBuffer ? draw->IndexBuffer : &zeros;
+    if (!ib->Resource || (draw->IndexSize != 2 && draw->IndexSize != 4) || draw->IndexOffset % draw->IndexSize ||
         draw->IndexOffset >= ib->Bytes ||
         draw->IndexOffset >= static_cast<struct pipe_resource *>(ib->Resource)->width0) {
       unbind_stage(pipe, MESA_SHADER_VERTEX, vs_views, vs_view_count);
       unbind_stage(pipe, MESA_SHADER_FRAGMENT, ps_views, ps_view_count);
       release_samplers(pipe, vs_samplers, vs_sampler_count, ps_samplers, ps_sampler_count);
       release_optional_stages(pipe, stages, false);
-      return E_INVALIDARG;
+      return no_indices && !ib->Resource ? E_OUTOFMEMORY : E_INVALIDARG;
     }
     info.index_size = static_cast<uint16_t>(draw->IndexSize);
     info.index.resource = static_cast<struct pipe_resource *>(ib->Resource);
@@ -6913,7 +7315,7 @@ extern "C" HRESULT AgxD3d12OwnerDrawWithClears(AGX_D3D12_OWNER *owner, const AGX
   owner->DrawClearCount = count;
   owner->DrawClearsAbsorbed = 0;
   owner->DrawClearReason = AGX_D3D12_ABSORB_EARLY;
-  HRESULT hr = AgxD3d12OwnerDraw(owner, draw);
+  HRESULT hr = draw ? AgxD3d12OwnerDraw(owner, draw) : S_OK; /* no draw: the clears alone */
   if (owner->DrawClears) {
     /* The draw returned before binding its framebuffer, so it changed no
      * GPU state: its clears run now as they would have run before it. */

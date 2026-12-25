@@ -74,6 +74,10 @@ void AgxSetConstantBuffersRange(mesa_shader_stage stage, D3D10DDI_HDEVICE hDevic
                                 UINT count, const D3D10DDI_HRESOURCE *buffers,
                                 const UINT *firstConstant, const UINT *numConstants);
 
+/* Rebinds the compute shader, sampler views, sampler 0 and unordered-access
+ * views the application has bound, after a dispatch of the driver's own. */
+void AgxD3d11RestoreCompute(struct Device *device);
+
 /* Typed UAV ClearView, including rectangles, independent of predication. */
 bool AgxD3d11ClearUavView(D3D10DDI_HDEVICE, D3D11DDI_HUNORDEREDACCESSVIEW,
                          const FLOAT color[4], const D3D10_DDI_RECT *, UINT);

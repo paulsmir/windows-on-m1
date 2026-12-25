@@ -91,16 +91,33 @@ int AgxWin32AsahiFoldCounters(struct pipe_context *, unsigned out[AGX_WIN32_FOLD
 /* ONE-LAUNCH: {tables opened, draws appended, stream draws, switch state} since the previous call; 0 = no context */
 #define AGX_WIN32_ONE_LAUNCH_WORDS 4u
 int AgxWin32AsahiOneLaunchCounters(struct pipe_context *, unsigned out[AGX_WIN32_ONE_LAUNCH_WORDS]);
+/* Contents: someone else may have written the storage before this context does
+ * (another device, GDI, DWM). The first render pass, which on Windows is also
+ * every blit and copy, then loads it; otherwise all it does not draw is lost.
+ * 0: a new buffer which only this device writes; loading it would be waste. */
 struct pipe_resource *AgxWin32AsahiImportLinearColor32(
     struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
     APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
-    APPLE_AGX_U64 Bytes, AGX_WIN32_ASAHI_LINEAR_FORMAT);
+    APPLE_AGX_U64 Bytes, AGX_WIN32_ASAHI_LINEAR_FORMAT, int Contents);
+/* The two planes of a linear 4:2:0 image in one allocation: Width x Height
+ * texels of LumaBytes (1 or 2) bytes, then half as many chroma pairs each way
+ * at Pitch * Height, with the same pitch. Both textures hold the allocation's
+ * one BO. Their contents count as written (another device may have drawn
+ * them), and CPU transfers go through a staging copy. 0: nothing created. */
+int AgxWin32AsahiImportLinearPlanes(
+    struct pipe_screen *, const AGX_WIN32_SCREEN_BUFFER *,
+    APPLE_AGX_U32 Width, APPLE_AGX_U32 Height, APPLE_AGX_U32 Pitch,
+    APPLE_AGX_U64 Bytes, APPLE_AGX_U32 LumaBytes, struct pipe_resource *Planes[2]);
 void AgxWin32AsahiResourceRelease(struct pipe_resource **);
 struct pipe_surface;
 union pipe_color_union;
 int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *, struct pipe_surface *,
     const union pipe_color_union *, unsigned x, unsigned y,
+    unsigned width, unsigned height);
+int AgxWin32AsahiClearDepthStencilRect(
+    struct pipe_context *, struct pipe_surface *, unsigned buffers,
+    double depth, unsigned stencil, unsigned x, unsigned y,
     unsigned width, unsigned height);
 int AgxWin32AsahiResourceIdentity(
     struct pipe_resource *, AGX_WIN32_RELOC_ALLOCATION *);
@@ -121,6 +138,19 @@ APPLE_AGX_U64 AgxWin32AsahiBufferGpuAddress(struct pipe_resource *);
 /* rc110 receipt-only: tiling | compressed << 4 | compressed modifier << 5 |
  * layout KiB << 8 (agx_win32_asahi_scene.c) */
 APPLE_AGX_U32 AgxWin32AsahiResourceLayoutFacts(struct pipe_resource *);
+/* the S8 resource Asahi keeps beside a combined depth/stencil one, or NULL */
+struct pipe_resource *AgxWin32AsahiStencilPlane(struct pipe_resource *);
+/* A fragment shader for AgxWin32AsahiBlitWithShader that gives the smallest
+ * or, with Max, the largest of a texel's Samples in the type of Format. The
+ * caller deletes it. NULL: not made. */
+void *AgxWin32AsahiMinmaxResolveShader(
+    struct pipe_context *, enum pipe_format Format, unsigned Samples,
+    int Array, int Max);
+/* pipe->blit with the caller's fragment shader, for one that the blitter has
+ * not; 0 when the blitter cannot draw or sample the formats. */
+struct pipe_blit_info;
+int AgxWin32AsahiBlitWithShader(
+    struct pipe_context *, const struct pipe_blit_info *, void *Shader);
 #ifdef APPLE_AGX_GPUVA_WINSYS
 /* C53 B1: reserved buffers over virtual BOs (agx_win32_asahi_bo.h) */
 struct pipe_resource *AgxWin32AsahiCreateReservedBuffer(struct pipe_screen *, APPLE_AGX_U64 Bytes);

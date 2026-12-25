@@ -54,6 +54,7 @@ FUNCTIONS = {
         "AdmissionG3MapPagingIpa", "AdmissionG3FillPattern", "AdmissionG3ExecuteVirtualPaging",
         "AdmissionG3NotePagingWait", "AdmissionG3SnapPagingWait", "AdmissionG3LiveWaitSnapshot", "AdmissionG3LiveTable", "AdmissionG3LiveUpdateReason", "AdmissionGpuvaG3NoteAllocationPaging", "AdmissionGpuvaG3BuildPagingBuffer",
     ],
+    "work_queue_windows.c": ["AdmissionGdiCpuHoldsContext"],
     "callbacks.c": ["AdmissionDdiEscape", "AdmissionDdiCreateContext", "AdmissionDdiDestroyContext"],
     "render_paging.c": ["AdmissionPagingContiguousRun", "AdmissionPagingRecordsValid"],
 }
@@ -79,6 +80,10 @@ def body(source, name):
         if not line or line.startswith("#"):
             break
         start = previous
+    # A comment line may end in ";" too: never begin inside a comment.
+    comment = source.rfind("/*", 0, start)
+    if comment > source.rfind("*/", 0, start):
+        start = comment
     result = source[start:pos]
     if "{" not in result:
         raise ValueError(name)
@@ -119,8 +124,9 @@ def generate(revision=None, function_revisions=None):
                                      current.index("NTSTATUS AdmissionGpuvaG3CopyEscape", marker)])
             if name == "AdmissionG3GdiArenaProven":
                 # Real in test_gdi_cpu_draw.py; no GDI job runs here.
-                parts.append("static void AdmissionG3DrawGdiLocked(ADMISSION_G3_PROCESS *p, "
-                             "APPLE_AGX_GDI_JOB *j) { (void)p; (void)j; assert(0); }\n")
+                parts.append("static BOOLEAN AdmissionG3DrawGdiLocked(ADMISSION_G3_STATE *p, "
+                             "ADMISSION_RENDER_CONTEXT *c, APPLE_AGX_GDI_JOB *j) "
+                             "{ (void)p; (void)c; (void)j; assert(0); return FALSE; }\n")
             parts.append(f'#line 1 "{filename}:{name}"\n')
             function_source = source
             if revision is not None and name in (

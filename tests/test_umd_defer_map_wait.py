@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 UMD = ROOT / 'drivers/apple-agx/render-admission/umd/src'
 GPUVA = (UMD / 'umd_gpuva_windows.c').read_text()
@@ -64,7 +66,6 @@ typedef uintptr_t ULONG_PTR; typedef void *HANDLE;
 #define ZeroMemory(p,n) memset((void*)(p),0,(n))
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define ADMISSION_UMD_IN_FLIGHT_SETS 4u
-#define ADMISSION_UMD_WRITTEN_LIMIT 64u
 #define ADMISSION_UMD_VA_ALIAS_INITIAL 4u
 #define ADMISSION_UMD_SOURCE_HOLD_LIMIT 2u
 #define ADMISSION_UMD_SCREEN_FENCE_LIMIT 2u
@@ -128,7 +129,8 @@ struct CB { HRESULT (*pfnMakeResidentCb)(void *, D3DDDI_MAKERESIDENT *); HRESULT
   HRESULT (*pfnDestroySynchronizationObjectCb)(void *, D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *); HRESULT (*pfnDestroyContextCb)(void *, D3DDDICB_DESTROYCONTEXT *); void *pfnEscapeCb; };
 struct ADMISSION_UMD_SCREEN_FENCE { BOOL Active; UINT Token; };
 #define AdmissionUmdGpuvaLastUpload(d, s) ((void)0)
-struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost, UploadsPending; UINT Magic; uint64_t NextRenderFence; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks;
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost, UploadsPending; UINT Magic; uint64_t NextRenderFence; ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers; SRWLOCK ScreenBufferLock; CB *KernelCallbacks;
   struct { void *handle; } RuntimeDevice; D3DKMT_HANDLE PagingQueue, PagingSyncObject, RenderSyncObject; volatile UINT64 *PagingFenceAddress, *RenderFenceAddress; HANDLE KernelContext;
   volatile LONG RenderCbSequence; BOOL DrawTerminal, ScreenClosing; HRESULT GpuvaFailure; uint64_t PagingWaitToken, PagingDeferToken;
   UINT PagingDefer; volatile LONG ResidencyDeferOpen, ResidencyDeferTotal; volatile LONG64 PagingDeferPending, PagingDeferDone; volatile LONG PagingDeferOpen, PagingDeferTotal, PagingDeferWaits; volatile LONG64 PagingDeferWaitMicros;

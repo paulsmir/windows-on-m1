@@ -32,7 +32,6 @@ static unsigned util_format_get_blocksize(unsigned format) {
 }
 #define DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS 3u
 #define DRM_ASAHI_BARRIER_NONE 0xffffu
-#define AGX_G4_WRITTEN_LIMIT 16u
 #define AGX_WIN32_ENCODER_TAIL 0x100u
 #define drm_asahi_cmd_render _APPLE_AGX_G4_NATIVE_RENDER_HOST
 struct drm_asahi_cmd_render { APPLE_AGX_G4_NATIVE_RENDER native; };

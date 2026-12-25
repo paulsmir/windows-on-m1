@@ -113,6 +113,15 @@ static int SubRectValid(const ADMISSION_PRESENT_BLT_COMMAND *c,
       r->Bottom <= c->DestinationDescription.Height;
 }
 
+int AdmissionPresentBltFlags(unsigned int Flags) {
+  return (Flags & ~ADMISSION_PRESENT_FLAG_LINEAR_TO_SRGB) == 1u;
+}
+
+int AdmissionPresentColourReady(unsigned int Flags, unsigned int SrgbEncoded) {
+  return (Flags & ADMISSION_PRESENT_FLAG_LINEAR_TO_SRGB) == 0u ||
+      SrgbEncoded != 0u;
+}
+
 int AdmissionPresentLocationEncode(unsigned int Segment,
     unsigned long long Address, unsigned long long *Location) {
   if (!Location || (Segment != 1u && Segment != 2u) ||

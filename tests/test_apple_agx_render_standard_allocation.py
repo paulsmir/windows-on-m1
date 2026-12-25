@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_present_staging_surface import DESCRIBE_SHIM
+
 ROOT = Path(__file__).resolve().parents[1]
 RENDER = ROOT / 'drivers/apple-agx/render-admission'
 
@@ -55,7 +57,7 @@ typedef struct {int Memory;} ADMISSION_CONTEXT;
 static int AdmissionMemoryReady(const int *m) {return *m;}
 typedef unsigned int D3DDDIFORMAT;
 typedef struct {ADMISSION_ALLOCATION_OBJECT Object;
- UINT Win32ClassId,Win32Flags,WrittenPrimary,Presentation,ScanoutCapable;
+ UINT Win32ClassId,Win32Flags,WrittenPrimary,Presentation,SrgbEncoded,ScanoutCapable,NativeLayout;
  UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator;} ADMISSION_ALLOCATION_HANDLE;
 static int AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f) {(void)c;return f==21||f==22;}
 static ULONGLONG AdmissionGeneralMaximumBytes(ADMISSION_CONTEXT *c) {(void)c;return ADMISSION_WIN32_ALLOCATION_LEGACY_MAX_BYTES;}
@@ -91,7 +93,7 @@ int main(void) {
  ADMISSION_ALLOCATION_HANDLE *h=info.hAllocation;
  assert(AdmissionAllocationDescriptionValid(&h->Object.Description));
  assert(info.Size==16384000 && info.Alignment==65536);
- assert(h->ScanoutCapable==1 && h->Presentation==0 && h->Win32ClassId==0);
+ assert(h->ScanoutCapable==1 && h->Presentation==0 && h->Win32ClassId==0 && h->NativeLayout==0);
  assert(info.PreferredSegment.Value==2);
  assert(info.SupportedReadSegmentSet==2 && info.SupportedWriteSegmentSet==2);
  assert(info.FlagsWddm2.Value==0x8000);
@@ -136,60 +138,11 @@ int main(void) {
         source = (RENDER / 'src/allocation_windows.c').read_text()
         callback = source[source.index('static BOOLEAN AdmissionFormatBytesPerPixel'):
                           source.index('/* EXP1123 receipt-only')]
-        shim = r'''
-#include <stdint.h>
-#include <string.h>
-#include <assert.h>
-#include "render_allocation.h"
-#define _Use_decl_annotations_
-#define TRUE 1
-#define FALSE 0
-#define STATUS_SUCCESS 0
-#define STATUS_INVALID_PARAMETER ((int32_t)0xc000000d)
-#define STATUS_BUFFER_TOO_SMALL ((int32_t)0xc0000023)
-#define RtlCopyMemory memcpy
-#define APPLE_AGX_SCANOUT_J313_WIDTH 2560u
-#define APPLE_AGX_SCANOUT_J313_HEIGHT 1600u
-typedef void *HANDLE;
-typedef int32_t NTSTATUS;
-typedef unsigned int UINT, ULONG, *PULONG;
-typedef unsigned char BOOLEAN, *PBOOLEAN;
-typedef unsigned int D3DDDIFORMAT, D3DKMDT_GDISURFACETYPE;
-#define ADMISSION_GPUVA_G1B_PAGE_PROFILE 0
-typedef int ADMISSION_CONTEXT;
-/* 83c2a689c, rc106: the offered modes come from the broker; here only the panel's. */
-static BOOLEAN AdmissionScanoutFormatSupported(ADMISSION_CONTEXT *c,D3DDDIFORMAT f) {(void)c;return f==21||f==22;}
-static BOOLEAN AdmissionScanoutSourceModeSupported(ADMISSION_CONTEXT *c,UINT w,UINT h,UINT stride) {
- (void)c;return w==APPLE_AGX_SCANOUT_J313_WIDTH&&h==APPLE_AGX_SCANOUT_J313_HEIGHT&&stride==w*4u;}
-enum {D3DDDIFMT_A8R8G8B8=21,D3DDDIFMT_X8R8G8B8=22,D3DDDIFMT_A8=28,
- D3DDDIFMT_A8B8G8R8=32,D3DDDIFMT_X8B8G8R8=33};
-enum {D3DKMDT_GDISURFACE_TEXTURE=1,D3DKMDT_GDISURFACE_STAGING=2,
- D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE=3,D3DKMDT_GDISURFACE_LOOKUPTABLE=4,
- D3DKMDT_GDISURFACE_EXISTINGSYSMEM=5};
-enum {D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE=1,
- D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE=2,
- D3DKMDT_STANDARDALLOCATION_GDISURFACE=4};
-typedef struct {UINT Width,Height;D3DDDIFORMAT Format;
- struct {UINT Numerator,Denominator;} RefreshRate;UINT VidPnSourceId;
-} D3DKMDT_SHAREDPRIMARYSURFACEDATA;
-typedef struct {UINT Width,Height;D3DDDIFORMAT Format;UINT Pitch;
-} D3DKMDT_SHADOWSURFACEDATA;
-typedef struct {UINT Width,Height;D3DDDIFORMAT Format;
- D3DKMDT_GDISURFACETYPE Type;struct {UINT Value;} Flags;UINT Pitch;
-} D3DKMDT_GDISURFACEDATA;
-typedef struct {UINT StandardAllocationType;union {
- D3DKMDT_SHAREDPRIMARYSURFACEDATA *pCreateSharedPrimarySurfaceData;
- D3DKMDT_SHADOWSURFACEDATA *pCreateShadowSurfaceData;
- D3DKMDT_GDISURFACEDATA *pCreateGdiSurfaceData;};
- void *pAllocationPrivateDriverData;UINT AllocationPrivateDriverDataSize;
- void *pResourcePrivateDriverData;UINT ResourcePrivateDriverDataSize;
- UINT PhysicalAdapterIndex;
-} DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA;
-'''
+        shim = DESCRIBE_SHIM
         cases = r'''
 int main(void) {
- int adapter=1;
- D3DKMDT_SHAREDPRIMARYSURFACEDATA primary={2560,1600,21,{60,1},0};
+ ADMISSION_CONTEXT adapter={0};
+ D3DKMDT_SHAREDPRIMARYSURFACEDATA primary={2560,1600,21,0};
  D3DKMDT_SHAREDPRIMARYSURFACEDATA before=primary;
  ADMISSION_ALLOCATION_DESCRIPTION desc, sentinel;
  DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA a={0};
@@ -236,7 +189,7 @@ int main(void) {
  assert(shadow.Pitch==10240 && desc.Pitch==10240);
  assert(desc.Width==2560 && desc.Height==1600 && desc.Size==16384000ULL);
  assert(desc.BytesPerPixel==4 && desc.Format==21);
- assert(desc.Type==3 && desc.CpuVisible==1);
+ assert(desc.Type==D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE && desc.CpuVisible==1);
  assert(AdmissionAllocationDescriptionValid(&desc));
  shadow=shadowBefore;shadow.Format=28;sentinel=desc;
  assert(AdmissionDdiGetStandardAllocationDriverData(&adapter,&a)==STATUS_INVALID_PARAMETER);
