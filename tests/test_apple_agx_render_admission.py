@@ -254,7 +254,6 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("caps->FlipCaps.FlipOnVSyncMmIo = 1u", lifecycle)
         self.assertIn("caps->SchedulingCaps.PreemptionAware = 1u", lifecycle)
         self.assertIn("caps->SchedulingCaps.MultiEngineAware = 1u", lifecycle)
-        self.assertNotIn("SupportSoftwareDeviceBitmaps", lifecycle)
         self.assertNotIn("MapAperture2Supported = 1", lifecycle)
 
     def test_query_adapter_info_cases_check_output_size_before_writing(self):
@@ -609,7 +608,16 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
     def test_reserved_presentation_caps_remain_zero(self):
         lifecycle = self.read("src/lifecycle.c")
 
-        self.assertNotIn("SupportSoftwareDeviceBitmaps", lifecycle)
+        # Only the GDI acceleration contract (Wom1GdiAccel=1) reports GDI caps.
+        start = lifecycle.index("static VOID AdmissionGdiAccelCaps(")
+        end = lifecycle.index("\n}\n", start)
+        self.assertIn("SupportSoftwareDeviceBitmaps", lifecycle[start:end])
+        rest = lifecycle[:start] + lifecycle[end:]
+        self.assertNotIn("SupportSoftwareDeviceBitmaps", rest)
+        self.assertIn("caps->PresentationCaps.SupportKernelModeCommandBuffer = 0u;", rest)
+        self.assertEqual(rest.count("AdmissionGdiAccelCaps("), 1)
+        self.assertRegex(rest, r"if \(context->GdiAccel\)\n\s+"
+                               r"AdmissionGdiAccelCaps\(&caps->PresentationCaps\);")
 
 
 if __name__ == "__main__":
