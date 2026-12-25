@@ -7005,8 +7005,10 @@ static bool UnboundRoot(UINT stage, const AGX_D3D12_UNCHECKED &unchecked, const 
     for (UINT s = 0; s < DXBC_NIR_MAX_SRV_SSBOS; ++s)
         if (bound.srv_heap[s] && bound.srv_heap[s]->native) missing &= ~(1u << (DXBC_NIR_SRV_SSBO_SLOT + s));
     if (!missing) return false;
-    const UINT receipt[] = {stage, missing, unchecked.Buffers, tag};
-    AdmissionUmdDiagnostic("measure-d3d12-unbound-root", S_OK, receipt, 4);
+    static volatile LONG calls;
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&calls));
+    const UINT receipt[] = {stage, missing, unchecked.Buffers, tag, count};
+    if (ReceiptDue(count)) AdmissionUmdDiagnostic("measure-d3d12-unbound-root", S_OK, receipt, 5);
     return true;
 }
 #endif
@@ -8644,7 +8646,8 @@ static unsigned ReplayTimingBucket(UINT kind) {
  * point of the queue, and later writes do not change it. "Equal to the
  * operation" is not performed. Queries, WriteBufferImmediate, AtomicCopyBuffer
  * and ResolveSubresourceRegion are not among the operations that can be
- * predicated. Receipt measure-d3d12-predication {op, low, high, stopped}. */
+ * predicated. Receipt measure-d3d12-predication {op, low, high, stopped,
+ * reads so far} (ReceiptDue; a failed read always). */
 static bool PredicationStep(AGX_D3D12_OWNER *owner, const AgxD3d12Command &command, bool job, bool *off, HRESULT *hr) {
     if (command.kind != kCommandPredicate)
         return *off && command.kind != kCommandQuery && !command.unpredicated;
@@ -8658,8 +8661,11 @@ static bool PredicationStep(AGX_D3D12_OWNER *owner, const AgxD3d12Command &comma
     *hr = AgxD3d12OwnerReadBuffer(owner, &buffer, p.offset, sizeof(value), &value);
     if (job) AgxD3d12OwnerJobCommand(0);
     *off = (value == 0) == (p.op == D3D12DDI_PREDICATION_OP_EQUAL_ZERO);
-    const UINT receipt[] = {p.op, static_cast<UINT>(value), static_cast<UINT>(value >> 32), *off ? 1u : 0u};
-    AdmissionUmdDiagnostic(FAILED(*hr) ? "reject-d3d12-predication" : "measure-d3d12-predication", *hr, receipt, 4);
+    static volatile LONG reads;
+    const UINT count = static_cast<UINT>(InterlockedIncrement(&reads));
+    const UINT receipt[] = {p.op, static_cast<UINT>(value), static_cast<UINT>(value >> 32), *off ? 1u : 0u, count};
+    if (FAILED(*hr) || ReceiptDue(count))
+        AdmissionUmdDiagnostic(FAILED(*hr) ? "reject-d3d12-predication" : "measure-d3d12-predication", *hr, receipt, 5);
     return true;
 }
 #endif

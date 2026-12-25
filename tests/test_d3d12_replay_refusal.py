@@ -196,7 +196,7 @@ class ReplayRefusal(unittest.TestCase):
         # the heap arrays staged by SetStageHeap live in scratch the replay frees
         refused = block(owner, 'extern "C" int AgxD3d12OwnerCommandRefused(')
         for line in ('unbind_heaps(owner, false);', 'unbind_heaps(owner, true);', 'owner->DrawClears = NULL;',
-                     'return !AgxWin32AsahiContextFaulted(owner->Context);'):
+                     'return !owner->Runtime.DrawTerminal && !AgxWin32AsahiContextFaulted(owner->Context);'):
             self.assertIn(line, refused)
         self.assertIn('memset(&owner->PendingHeaps[s], 0', block(owner, 'static void unbind_heaps('))
 

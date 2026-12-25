@@ -265,6 +265,9 @@ int main() {
   reset(); table[0] = kUnboundTable; list.pso = &cs; list.compute_root = &root;
   for (UINT i = 0; i < 2000; ++i) RecordDispatch(&list, 1, 1, 1, nullptr);
   assert(drops > 200 && drops < 270);
+  reset(); cs.compute.Unchecked = {0, 1};
+  UINT lines = 0; for (UINT i = 0; i < 2000; ++i) { assert(checked(~0u, nullptr, ~0u, nullptr)); lines += unbounds; }
+  assert(lines > 200 && lines < 270);
 }
 '''
 TYPES = ['static constexpr UINT kClearRects = 8;', 'struct AgxD3d12Clear {', 'struct AgxD3d12ClearDepth {', 'struct AgxD3d12ClearUav {']

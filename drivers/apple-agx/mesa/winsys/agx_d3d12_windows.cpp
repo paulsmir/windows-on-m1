@@ -36,8 +36,8 @@ extern "C" {
 #include "../dxbc/dxbc_minmax_bits.h"
 #ifdef APPLE_AGX_D3D12_DXIL
 #include "../dxil/agx_dxil_to_nir.h"
-#include "../dxbc/dxbc_translation_cache.h"
 #endif
+#include "../dxbc/dxbc_translation_cache.h"
 #include "util/format/u_format.h"
 #include "util/u_surface.h"
 #include "util/u_simple_shaders.h"
@@ -333,11 +333,14 @@ static BOOL collect_presentations(AGX_D3D12_OWNER *owner) {
 }
 
 /* The GPUVA transport returns bool to Mesa, but retains the callback cause.
- * Accepted work with uncertain completion is never a recoverable OOM. */
+ * Accepted work with uncertain completion is never a recoverable OOM.
+ * E_INVALIDARG and E_NOTIMPL are the codes of a refused command, which the
+ * replay leaves out: a failed submission or wait never returns them. */
 static HRESULT owner_failure(AGX_D3D12_OWNER *owner, HRESULT fallback) {
   const HRESULT cause = owner->Runtime.GpuvaFailure;
   if (cause == E_OUTOFMEMORY && owner->Runtime.DrawTerminal)
     return DXGI_ERROR_DEVICE_HUNG;
+  if (cause == E_INVALIDARG || cause == E_NOTIMPL) return DXGI_ERROR_DEVICE_HUNG;
   return FAILED(cause) ? cause : fallback;
 }
 
@@ -6653,7 +6656,7 @@ extern "C" int AgxD3d12OwnerCommandRefused(AGX_D3D12_OWNER *owner) {
   unbind_heaps(owner, true);
   owner->DrawClears = NULL;
   owner->DrawClearCount = 0;
-  return !AgxWin32AsahiContextFaulted(owner->Context);
+  return !owner->Runtime.DrawTerminal && !AgxWin32AsahiContextFaulted(owner->Context);
 }
 
 extern "C" HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *owner, const AGX_D3D12_COMPUTE *compute,
