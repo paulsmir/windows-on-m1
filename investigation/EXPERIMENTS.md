@@ -112289,3 +112289,5 @@ EXP3291 HARDWARE ACTUAL 2026-12-25T06:01:07Z: Wi-Fi driver 0.1.76.0 is installed
 - C (TxBellBatch=32) and A2 were not run. The cause of the missing effect is not known; the value is read in the D0 entry after the rings are up (AppleBcmWlan.cpp:3619 in d1e4076ed).
 - The script removed both values and restarted the device: 0.1.76.0, status OK, connected, no SError or bugcheck line. No rollback.
 - VERDICT: A1 confirmed (not slower than P); the hypotheses of B and C are not tested.
+
+NOTE 2026-12-25T06:02:07Z to EXP3291, cause given by the Wi-Fi line from its source: at every device start 0.1.76.0 deletes all values in Device Parameters except Wdf* (BcmClearReceipts) and reads TxEarlyDone and TxBellBatch from the same key only later. Neither switch can take effect in this package. Arm B was a second run with both switches off, so EXP3291 says nothing about either switch. 0.1.76.0 stays installed and is not run again; a corrected package with the switches in the Parameters key of the service follows.
