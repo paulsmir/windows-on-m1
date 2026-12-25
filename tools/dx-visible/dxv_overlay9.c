@@ -5,7 +5,8 @@
  * vertices). The textures are changed in parts and in every way which Direct3D 9
  * has; between two changes in one frame the texture is drawn. The game leaves a
  * scissor rectangle and a small viewport behind, a state block brings them back.
- * Every pixel is compared with a picture computed here. */
+ * Every third frame, the colour of every pixel is compared with a picture
+ * computed here; a channel may differ by 3 of 255, alpha is not compared. */
 #define COBJMACROS
 #include "dxv_render.h"
 #include <d3d9.h>
