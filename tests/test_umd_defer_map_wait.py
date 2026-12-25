@@ -120,14 +120,14 @@ struct D3DDDI_MAPGPUVIRTUALADDRESS { D3DKMT_HANDLE hPagingQueue; ULONGLONG BaseA
 struct D3DDDICB_FREEGPUVIRTUALADDRESS { ULONGLONG BaseAddress, Size; };
 struct D3DDDICB_SUBMITCOMMAND { ULONGLONG Commands; UINT CommandLength, BroadcastContextCount; HANDLE BroadcastContext[1]; void *pPrivateDriverData; UINT PrivateDriverDataSize, RenderCBSequence; };
 struct APPLE_AGX_G4_TOUCH { unsigned Magic, Bytes; };
-struct ADMISSION_UMD_SCREEN_BUFFER { uint64_t Token; BOOL Active, Transition, Resident, Borrowed, Direct, SystemDirect, Mapped, CopyHeld, KmtResidencyHeld, HeapStaging; UINT Flags, SourceHolds, SubmissionHolds;
+struct ADMISSION_UMD_SCREEN_BUFFER { BOOL UploadMissed; uint64_t Token; BOOL Active, Transition, Resident, Borrowed, Direct, SystemDirect, Mapped, CopyHeld, KmtResidencyHeld, HeapStaging; UINT Flags, SourceHolds, SubmissionHolds;
   D3DKMT_HANDLE KernelAllocation, StagingAllocation; uint64_t CanonicalGpuVa, TrimRecency, LastUseFence, Bytes; void *NativeBo, *NativeBackend, *NativeMapRelease; unsigned char *PrivateStaging, *HeapStagingShadow; ADMISSION_UMD_CPU_ACCESS CpuAccess; };
 struct CB { HRESULT (*pfnMakeResidentCb)(void *, D3DDDI_MAKERESIDENT *); HRESULT (*pfnMapGpuVirtualAddressCb)(void *, D3DDDI_MAPGPUVIRTUALADDRESS *);
   HRESULT (*pfnFreeGpuVirtualAddressCb)(void *, D3DDDICB_FREEGPUVIRTUALADDRESS *); HRESULT (*pfnSubmitCommandCb)(void *, D3DDDICB_SUBMITCOMMAND *); void *pfnSignalSynchronizationObjectFromGpu2Cb;
   HRESULT (*pfnEvictCb)(void *, D3DDDICB_EVICT *); HRESULT (*pfnDeallocateCb)(void *, D3DDDICB_DEALLOCATE *); HRESULT (*pfnDestroyPagingQueueCb)(void *, D3DDDI_DESTROYPAGINGQUEUE *);
   HRESULT (*pfnDestroySynchronizationObjectCb)(void *, D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT *); HRESULT (*pfnDestroyContextCb)(void *, D3DDDICB_DESTROYCONTEXT *); void *pfnEscapeCb; };
 struct ADMISSION_UMD_SCREEN_FENCE { BOOL Active; UINT Token; };
-struct ADMISSION_UMD_DEVICE { UINT Magic; uint64_t NextRenderFence; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks;
+struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost; UINT Magic; uint64_t NextRenderFence; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks;
   struct { void *handle; } RuntimeDevice; D3DKMT_HANDLE PagingQueue, PagingSyncObject, RenderSyncObject; volatile UINT64 *PagingFenceAddress, *RenderFenceAddress; HANDLE KernelContext;
   volatile LONG RenderCbSequence; BOOL DrawTerminal, ScreenClosing; HRESULT GpuvaFailure; uint64_t PagingWaitToken, PagingDeferToken;
   UINT PagingDefer; volatile LONG ResidencyDeferOpen, ResidencyDeferTotal; volatile LONG64 PagingDeferPending, PagingDeferDone; volatile LONG PagingDeferOpen, PagingDeferTotal, PagingDeferWaits; volatile LONG64 PagingDeferWaitMicros;

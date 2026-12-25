@@ -43,6 +43,7 @@ struct D3D11DDIARG_CREATERESOURCE {
  void *pInitialDataUP; Primary *pPrimaryDesc;
 };
 #include "direct_flip_contract.h"
+static int RgbaPrimary=1;static int AdmissionUmdRgbaPrimaryEnabled(void){return RgbaPrimary;}
 /* ACTUAL_DESCRIBE */
 #define S_OK 0
 #define E_INVALIDARG (-1)

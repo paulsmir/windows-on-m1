@@ -22,6 +22,7 @@
  */
 #include "gallium/frontends/d3d10umd/Device.h"
 #include "gallium/frontends/d3d10umd/OutputMerger.h"
+#include "gallium/frontends/d3d10umd/Query.h"
 #include "gallium/frontends/d3d10umd/Resource.h"
 #include "gallium/frontends/d3d10umd/State.h"
 
@@ -71,12 +72,13 @@ D3D11DDI_DEVICEFUNCS base11;
 std::once_flag base11_once;
 
 void
-refuse(D3D10DDI_HDEVICE hDevice, const char *stage, HRESULT hr, UINT detail)
+refuse_from(const char *origin, D3D10DDI_HDEVICE hDevice, const char *stage, HRESULT hr, UINT detail)
 {
    UINT values[1] = {detail};
    AgxD3d10WindowsDiagnostic(stage, hr, values, 1u);
-   SetError(hDevice, hr);
+   AgxSetErrorWithOrigin(hDevice, hr, origin, __LINE__);
 }
+#define refuse(...) refuse_from(__func__, __VA_ARGS__)
 
 /* ----- 11.1 constant-buffer ranges, copy and update flags ----- */
 
@@ -138,11 +140,16 @@ copy_region(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT dstSub, UINT
    whole.bottom = res->target == PIPE_BUFFER ? 1u : u_minify(res->height0, level);
    whole.back = res->target == PIPE_TEXTURE_3D ? u_minify(res->depth0, level) : 1u;
    const D3D10_DDI_BOX src = box ? *box : whole;
-   if (!boxes_overlap((LONG)dx, (LONG)dy, (LONG)dz, src)) {
+   /* The base copy takes two different buffers only. */
+   const bool buffer_fits = res->target == PIPE_BUFFER && src.left < src.right &&
+      src.right <= whole.right && dx <= whole.right && src.right - src.left <= whole.right - dx;
+   if (!buffer_fits && !boxes_overlap((LONG)dx, (LONG)dy, (LONG)dz, src)) {
       copy(hDevice, hDst, dstSub, dx, dy, dz, hSrc, srcSub, box);
       return;
    }
    Device *device = CastDevice(hDevice);
+   if (!CheckPredicate(device))
+      return; /* as the base copy */
    struct pipe_context *pipe = device->pipe;
    struct pipe_resource templ = *res;
    templ.width0 = src.right - src.left;

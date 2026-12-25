@@ -119,6 +119,12 @@ static int AdmissionLocalChargeBegin(ADMISSION_CONTEXT *context,
   allocation->LocalChargeSlot = 7u; allocation->LocalChargeBytes = bytes;
   return 1;
 }
+static int replay_target_pool, replay_target_fallback;
+static void AdmissionLocalChargeTarget(ADMISSION_CONTEXT *context,
+    ULONGLONG bytes, int placed) {
+  (void)context; assert(bytes);
+  if (placed) ++replay_target_pool; else ++replay_target_fallback;
+}
 /* The staging surface of a redirected present: production tells it by its
  * description (render_allocation.c); here the case says so. */
 static int replay_staging;
@@ -415,13 +421,22 @@ int main(void) {
              made->WrittenPrimary == 0 && made->ScanoutCapable == 0);
     }
     ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
-    /* Full pool: an ordinary out-of-memory at creation. */
+    assert(replay_target_pool == 1 && replay_target_fallback == 0);
+    /* No memory for the pool: the surface keeps the place and the shape it
+     * had before, so nothing fails that ran; still no scan-out. */
     replay_reserve_fail = 1;
     memset(&info, 0, sizeof(info));
     info.pPrivateDriverData = &target;
     info.PrivateDriverDataSize = sizeof(target);
-    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_NO_MEMORY);
-    assert(info.hAllocation == NULL);
+    assert(AdmissionCreateAllocationImpl(&context, &args) == STATUS_SUCCESS);
+    assert(info.SupportedReadSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+    assert(info.SupportedWriteSegmentSet == ADMISSION_LOCAL_SEGMENT_SET);
+    assert(info.PreferredSegment.SegmentId0 == ADMISSION_MEMORY_LOCAL_SEGMENT);
+    assert(info.FlagsWddm2.AccessedPhysically == 1u);
+    assert(((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->PoolReserved == 0u &&
+           ((ADMISSION_ALLOCATION_HANDLE *)info.hAllocation)->ScanoutCapable == 0);
+    assert(replay_target_pool == 1 && replay_target_fallback == 1);
+    ExFreePoolWithTag(info.hAllocation, ADMISSION_POOL_TAG);
     replay_reserve_fail = 0;
     /* Back buffers (written primary or not) keep segment 2. */
     for (unsigned flags = 0; flags <= 1u; ++flags) {

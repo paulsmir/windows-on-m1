@@ -468,6 +468,63 @@ static NTSTATUS AdmissionPresentSubmitEmpty(
                                  NULL, 0u);
 }
 
+/* A skipped picture is harmless once; a window whose every picture is skipped
+ * is frozen, and only a run of them shows it. Per destination (address and
+ * submitting context) the pictures skipped since the last one that was copied.
+ * Detail words 8-11 of the skipped copy: this destination's run, the longest
+ * run since the driver was loaded, the destination address. */
+#define ADMISSION_PRESENT_SKIP_RUNS 8u
+static struct {
+  ULONGLONG Destination, Context;
+  ULONG Run, Used;
+} AdmissionPresentSkipRuns[ADMISSION_PRESENT_SKIP_RUNS];
+static ULONG AdmissionPresentSkipLongest, AdmissionPresentSkipClock;
+static volatile LONG AdmissionPresentSkipActive;
+static KSPIN_LOCK AdmissionPresentSkipLock; /* zero is initialized */
+
+static VOID AdmissionPresentNoteRun(const ADMISSION_PRESENT_BLT_COMMAND *Command,
+                                    BOOLEAN Skipped, ULONG *Detail) {
+  KIRQL irql;
+  ULONG index, slot = 0u;
+  /* Nothing was skipped lately: the ordinary present pays one read. */
+  if (!Skipped && !InterlockedCompareExchange(&AdmissionPresentSkipActive, 0, 0))
+    return;
+  KeAcquireSpinLock(&AdmissionPresentSkipLock, &irql);
+  for (index = 0u; index < ADMISSION_PRESENT_SKIP_RUNS; ++index) {
+    if (AdmissionPresentSkipRuns[index].Run != 0u &&
+        AdmissionPresentSkipRuns[index].Destination == Command->DestinationLocation &&
+        AdmissionPresentSkipRuns[index].Context == Command->ContextToken) {
+      slot = index;
+      break;
+    }
+    if (AdmissionPresentSkipRuns[index].Run == 0u ||
+        (AdmissionPresentSkipRuns[slot].Run != 0u &&
+         AdmissionPresentSkipRuns[index].Used < AdmissionPresentSkipRuns[slot].Used))
+      slot = index;
+  }
+  if (index == ADMISSION_PRESENT_SKIP_RUNS && Skipped) {
+    if (AdmissionPresentSkipRuns[slot].Run == 0u)
+      InterlockedIncrement(&AdmissionPresentSkipActive);
+    AdmissionPresentSkipRuns[slot].Destination = Command->DestinationLocation;
+    AdmissionPresentSkipRuns[slot].Context = Command->ContextToken;
+    AdmissionPresentSkipRuns[slot].Run = 0u;
+  }
+  if (Skipped) {
+    ++AdmissionPresentSkipRuns[slot].Run;
+    AdmissionPresentSkipRuns[slot].Used = ++AdmissionPresentSkipClock;
+    if (AdmissionPresentSkipRuns[slot].Run > AdmissionPresentSkipLongest)
+      AdmissionPresentSkipLongest = AdmissionPresentSkipRuns[slot].Run;
+    Detail[8] = AdmissionPresentSkipRuns[slot].Run;
+    Detail[9] = AdmissionPresentSkipLongest;
+    Detail[10] = (ULONG)Command->DestinationLocation;
+    Detail[11] = (ULONG)(Command->DestinationLocation >> 32);
+  } else if (index != ADMISSION_PRESENT_SKIP_RUNS) {
+    AdmissionPresentSkipRuns[slot].Run = 0u;
+    InterlockedDecrement(&AdmissionPresentSkipActive);
+  }
+  KeReleaseSpinLock(&AdmissionPresentSkipLock, irql);
+}
+
 _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
     ADMISSION_CONTEXT *Adapter, ADMISSION_RENDER_CONTEXT *Context,
     const DXGKARG_SUBMITCOMMANDVIRTUAL *Args) {
@@ -476,7 +533,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   ADMISSION_PRESENT_BLT_COMMAND command;
   DXGKARG_SUBMITCOMMAND submit;
   NTSTATUS gpu = STATUS_NOT_SUPPORTED;
-  ULONG path = 1u, detail[8];
+  ULONG path = 1u, detail[12] = {0};
   BOOLEAN staging;
   if (Adapter == NULL || Context == NULL || Args == NULL ||
       (Context->Object.Flags & ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) == 0u ||
@@ -512,6 +569,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
     gpu = AdmissionPresentSubmitEmpty(Adapter, Args);
     AdmissionPresentStagingSurfaces(&command.SourceDescription,
                                     &command.DestinationDescription, detail);
+    if (NT_SUCCESS(gpu)) AdmissionPresentNoteRun(&command, TRUE, detail);
     AdmissionNotePresentStaging(Adapter,
         NT_SUCCESS(gpu) ? AdmissionPresentStagingSkipped
                         : AdmissionPresentStagingCopyFailed,
@@ -519,6 +577,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
     return gpu;
   }
   if (gpu != STATUS_NOT_SUPPORTED) {
+    if (NT_SUCCESS(gpu)) AdmissionPresentNoteRun(&command, FALSE, NULL);
     if (staging && NT_SUCCESS(gpu)) {
       AdmissionNotePresentStaging(Adapter, AdmissionPresentStagingGpuQueued,
                                   0u, gpu, NULL, 0u);
@@ -546,6 +605,52 @@ _Use_decl_annotations_ NTSTATUS AdmissionPresentSubmitVirtual(
   submit.DmaBufferSize = Args->DmaBufferSize;
   submit.DmaBufferSubmissionEndOffset = view.DmaBytes;
   submit.DmaBufferPrivateDataSubmissionEndOffset = shadow.BytesUsed;
-  return AdmissionPresentSubmit(Adapter, &submit);
+  gpu = AdmissionPresentSubmit(Adapter, &submit);
+  /* Equal pixels to another surface keep the CPU copy where the GPU has none
+   * (overlapping surfaces, no arena yet). It needs an idle context: with work
+   * in flight the queue answers STATUS_DEVICE_BUSY and has stored nothing.
+   * That is one picture, not the application's device. */
+  if (gpu == STATUS_DEVICE_BUSY && !Adapter->PresentSkipOff) {
+    gpu = AdmissionPresentSubmitEmpty(Adapter, Args);
+    AdmissionPresentStagingSurfaces(&command.SourceDescription,
+                                    &command.DestinationDescription, detail);
+    if (NT_SUCCESS(gpu)) AdmissionPresentNoteRun(&command, TRUE, detail);
+    AdmissionNotePresentStaging(Adapter,
+        NT_SUCCESS(gpu) ? AdmissionPresentStagingSkipped
+                        : AdmissionPresentStagingCopyFailed,
+        path, gpu, detail, RTL_NUMBER_OF(detail));
+  }
+  return gpu;
+}
+
+/* The CPU copy proves every page of both surfaces before it writes one, so a
+ * refused copy left the destination as it was. An unmapped page or no memory
+ * for the snapshot is this picture's problem: the fence completes, as for a
+ * blt the GPU cannot reach. Reported as a DMA page fault it would put the
+ * device in error. Every other failure stays one. */
+_Use_decl_annotations_ NTSTATUS AdmissionPresentCopyOutcome(
+    ADMISSION_CONTEXT *Context, const VOID *Command, UINT Bytes,
+    ULONGLONG BytesCopied, NTSTATUS Status) {
+  ADMISSION_PRESENT_BLT_COMMAND command;
+  ULONG detail[12] = {0};
+  if (NT_SUCCESS(Status)) {
+    if (InterlockedCompareExchange(&AdmissionPresentSkipActive, 0, 0) &&
+        AdmissionPresentBltValidate(Command, Bytes, 1, &command))
+      AdmissionPresentNoteRun(&command, FALSE, NULL);
+    return Status;
+  }
+  if (Context->PresentSkipOff || BytesCopied != 0ULL ||
+      (Context->PresentCopyFaultVa == 0ULL &&
+       Status != STATUS_INSUFFICIENT_RESOURCES) ||
+      !AdmissionPresentBltValidate(Command, Bytes, 1, &command) ||
+      command.Version != ADMISSION_PRESENT_BLT_GPUVA_VERSION)
+    return Status;
+  AdmissionPresentStagingSurfaces(&command.SourceDescription,
+                                  &command.DestinationDescription, detail);
+  AdmissionPresentNoteRun(&command, TRUE, detail);
+  AdmissionNotePresentStaging(Context, AdmissionPresentStagingSkipped,
+      ADMISSION_PRESENT_STAGING_CPU_COPY, Status, detail,
+      RTL_NUMBER_OF(detail));
+  return STATUS_SUCCESS;
 }
 #endif

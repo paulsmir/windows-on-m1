@@ -49,12 +49,12 @@ SCANOUT_FUNCTIONS = (
     "AdmissionScanoutGet",
     "AdmissionScanoutFormatSupported",
     "AdmissionScanoutScaledModes",
+    "AdmissionScanoutModeSwitchedOn",
     "AdmissionScanoutSourceModeAt",
     "AdmissionScanoutSourceModeSupported",
     "AdmissionScanoutScalingSupport",
     "AdmissionScanoutResolveScaling",
     "AdmissionScanoutCommit",
-    "AdmissionScanoutSetVisible",
 )
 
 SHIM = r'''
@@ -64,6 +64,7 @@ SHIM = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "apple_agx_fixed_panel.h"
+#include "apple_agx_fixed_panel_modes.h"
 
 #define _Use_decl_annotations_
 #define CONST const
@@ -272,6 +273,9 @@ typedef struct _ADMISSION_CONTEXT ADMISSION_CONTEXT;
 typedef struct {
   ADMISSION_CONTEXT *Adapter;
   APPLE_AGX_FIXED_PANEL Panel;
+  BOOLEAN GameModes;
+  volatile int32_t HiddenCommit;
+  volatile int64_t HiddenFlipTime;
 } ADMISSION_SCANOUT_RUNTIME;
 typedef int32_t LONG;
 static LONG InterlockedIncrement(volatile LONG *p) { return ++*p; }
@@ -306,7 +310,18 @@ BOOLEAN AdmissionScanoutResolveScaling(ADMISSION_CONTEXT *, ULONG, ULONG,
     D3DKMDT_VIDPN_PRESENT_PATH_SCALING, D3DKMDT_VIDPN_PRESENT_PATH_SCALING *);
 NTSTATUS AdmissionScanoutCommit(ADMISSION_CONTEXT *, ULONG, ULONG, ULONG,
     D3DDDIFORMAT, D3DKMDT_VIDPN_PRESENT_PATH_SCALING);
-NTSTATUS AdmissionScanoutSetVisible(ADMISSION_CONTEXT *, BOOLEAN);
+/* The hidden-source and second-plane work has its own tests; here only the
+ * panel's own state counts. */
+#define ADMISSION_MPO_RETIRE_STAGE_COMMIT 2u
+static void AdmissionScanoutMpoRetireSlot1(ADMISSION_CONTEXT *c, ULONG s) { (void)c; (void)s; }
+static void AdmissionScanoutDropHeld(ADMISSION_SCANOUT_RUNTIME *r) { (void)r; }
+static int64_t InterlockedExchange64(volatile int64_t *p, int64_t v) { int64_t o = *p; *p = v; return o; }
+static NTSTATUS AdmissionScanoutSetVisible(ADMISSION_CONTEXT *c, BOOLEAN v) {
+  return AppleAgxFixedPanelSetVisible(
+             &((ADMISSION_SCANOUT_RUNTIME *)c->ScanoutRuntime)->Panel, 0u,
+             v ? APPLE_AGX_SCANOUT_TRUE : APPLE_AGX_SCANOUT_FALSE) ==
+         AppleAgxFixedPanelOk ? STATUS_SUCCESS : -1;
+}
 '''
 
 FAKE = r'''
@@ -529,6 +544,7 @@ static void start(uint32_t extra_caps) {
   assert(AppleAgxFixedPanelStart(&runtime.Panel, 100ULL) ==
          AppleAgxFixedPanelOk);
   runtime.Adapter = &context;
+  runtime.GameModes = TRUE;
   context.ScanoutRuntime = &runtime;
   context.Started = TRUE;
   context.Interface.DxgkCbQueryVidPnInterface = query_vidpn;
@@ -695,7 +711,7 @@ static void test_scaled_broker_offers_modes_and_scaling(void) {
          !s.Custom);
   /* rc110: one target (and monitor) mode of every offered size; the native
    * signal is preferred and first, the others not preferred. */
-  assert(v->target->count == 11u);
+  assert(v->target->count == 17u);
   assert(v->target->modes[0].VideoSignalInfo.ActiveSize.cx == 2560u &&
          v->target->modes[0].Preference == D3DKMDT_MP_PREFERRED);
   assert(v->target->modes[3].VideoSignalInfo.ActiveSize.cx == 1920u &&
@@ -706,19 +722,29 @@ static void test_scaled_broker_offers_modes_and_scaling(void) {
          v->target->modes[3].VideoSignalInfo.VSyncFreq.Denominator == 2642u * 1682u);
   assert(v->target->modes[3].VideoSignalInfo.HSyncFreq.Numerator == 69719u);
   assert(v->target->modes[3].VideoSignalInfo.PixelRate == 69719ull * 2002ull);
-  assert(context.DisplayModes.LastEnumTargetModes == 11);
+  assert(context.DisplayModes.LastEnumTargetModes == 17);
   {
     struct FakeMonitorSet monitor; memset(&monitor, 0, sizeof(monitor));
     assert(recommend_monitor_modes(&monitor) == STATUS_SUCCESS);
-    assert(monitor.count == 11u && monitor.live == 0u);
+    assert(monitor.count == 17u && monitor.live == 0u);
     assert(monitor.modes[0].Preference == D3DKMDT_MP_PREFERRED);
     assert(monitor.modes[3].VideoSignalInfo.ActiveSize.cx == 1920u &&
            monitor.modes[3].Preference == D3DKMDT_MP_NOTPREFERRED &&
            monitor.modes[3].Origin == D3DKMDT_MCO_DRIVER);
-    assert(context.DisplayModes.LastMonitorModesAdded == 11);
+    assert(context.DisplayModes.LastMonitorModesAdded == 17);
     /* A second recommendation finds every mode already present. */
     assert(recommend_monitor_modes(&monitor) == STATUS_SUCCESS);
+    assert(monitor.count == 17u && monitor.live == 0u);
+    /* Wom1GameModes=0: the eleven sizes offered before, and 640x480, which
+     * older games ask for by number, is refused again. */
+    assert(AdmissionScanoutSourceModeSupported(&context, 640u, 480u, 2560u));
+    runtime.GameModes = FALSE;
+    memset(&monitor, 0, sizeof(monitor));
+    assert(recommend_monitor_modes(&monitor) == STATUS_SUCCESS);
     assert(monitor.count == 11u && monitor.live == 0u);
+    assert(!AdmissionScanoutSourceModeSupported(&context, 640u, 480u, 2560u));
+    assert(AdmissionScanoutSourceModeSupported(&context, 1280u, 720u, 5120u));
+    runtime.GameModes = TRUE;
   }
   done(v);
 

@@ -77,17 +77,29 @@ BOOL AgxD3d10WindowsIdentity(AGX_D3D10_WINDOWS_DEVICE *Device,
  * off = the EXP1284 answers): the D3D screen's multisampling and the
  * frontend's multisample caps/quality reporting. */
 BOOL AgxD3d10WindowsDiagnosticSwitch(const char *Name);
-/* EXP1289 probe (default 0 = the EXP1284 answers): the hex mask
+/* EXP3280: B8G8R8X8 views of BGRA8 presentation storage (DWM and X8R8G8B8
+ * FLIPEX buffers). On unless APPLE_AGX_D3D_X8_VIEW=0; read once per process. */
+BOOL AgxD3d10WindowsX8ViewEnabled(VOID);
+/* D3D10/11 multisampling. Default AGX_D3D10_MSAA_DEFAULT: 2x/4x for the cast
+ * families of policy 0x20, which rendered exactly in EXP1310/1336/1337 (until
+ * then off: the EXP1284 answers). APPLE_AGX_D3D_MSAA_CAPS=0 turns it off.
+ * An explicit non-zero mask also receipts every answer (_TRACE): the hex mask
  * APPLE_AGX_D3D_MSAA_CAPS selects a multisample reporting policy by cast
  * family (agx_d3d10_windows.cpp; EXP1288 measured the runtime's rule) --
  * 0x10 BGRA8/BGRX8/D24S8/D32S8, 0x20 also RGBA8/RGBA16/R32/R16; 0x02 one
- * quality level at sample count 1 for every format. With any bit set every
- * Check* answer is receipted (measure-msaa-check: kind 1 caps / 2 levels,
+ * quality level at sample count 1 for every format; 0x80 (with a family bit,
+ * e.g. A0) leaves MULTISAMPLE_LOAD to the BGRA8/BGRX8 formats only. The
+ * Check* answers are receipted as (measure-msaa-check: kind 1 caps / 2 levels,
  * format, sample count, answer). MsaaFormat: the format answers 2x/4x
- * levels; MsaaRenderTarget: it answers MULTISAMPLE_RENDERTARGET. */
+ * levels; MsaaRenderTarget: it answers MULTISAMPLE_RENDERTARGET; MsaaLoad:
+ * it answers MULTISAMPLE_LOAD (Texture2DMS views). */
+#define AGX_D3D10_MSAA_DEFAULT 0x20u
+#define AGX_D3D10_MSAA_NO_LOAD 0x80u
+#define AGX_D3D10_MSAA_TRACE 0x100u
 UINT AgxD3d10WindowsMsaaProbe(VOID);
 BOOL AgxD3d10WindowsMsaaFormat(DXGI_FORMAT Format, UINT Probe);
 BOOL AgxD3d10WindowsMsaaRenderTarget(DXGI_FORMAT Format, UINT Probe);
+BOOL AgxD3d10WindowsMsaaLoad(DXGI_FORMAT Format, UINT Probe);
 /* D3D-G10a: the DXGI cast family of Format (its typeless parent; a parent
  * names itself), DXGI_FORMAT_UNKNOWN for a format without one; ReadOnly is
  * set for members that cannot be render or depth targets. */
@@ -98,6 +110,10 @@ HRESULT AgxD3d10WindowsFlushStatus(AGX_D3D10_WINDOWS_DEVICE *Device);
 HRESULT AgxD3d10WindowsFlushDeferredResources(AGX_D3D10_WINDOWS_DEVICE *Device);
 HRESULT AgxD3d10WindowsFlushRetire(AGX_D3D10_WINDOWS_DEVICE *Device);
 HRESULT AgxD3d10WindowsTryFlushRetire(AGX_D3D10_WINDOWS_DEVICE *Device);
+/* A DONOTWAIT map after TryFlushRetire: WASSTILLDRAWING when the kernel is too
+ * busy to hand the GPU's result to the CPU, S_OK otherwise. */
+HRESULT AgxD3d10WindowsTryMapReady(AGX_D3D10_WINDOWS_DEVICE *Device,
+    struct pipe_resource *Resource);
 HRESULT AgxD3d10WindowsQuerySignal(AGX_D3D10_WINDOWS_DEVICE *Device,
     ULONGLONG OwnerCookie, ULONG DeviceGeneration, ULONG Issue, ULONG *Fence);
 HRESULT AgxD3d10WindowsQueryPoll(AGX_D3D10_WINDOWS_DEVICE *Device,
@@ -151,6 +167,9 @@ HRESULT AgxD3d10WindowsPresentationSetDisplayMode(
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource);
 struct pipe_resource *AgxD3d10WindowsPresentationPipeResource(
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource);
+/* A 2x/4x back buffer (its PipeResource is the multisampled texture). */
+BOOL AgxD3d10WindowsPresentationMultisampled(
+    const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *Resource);
 /* The DXGI_FORMAT the shared resource was created with (an opened resource
  * learns it from the creator's resource data). */
 UINT AgxD3d10WindowsPresentationFormat(

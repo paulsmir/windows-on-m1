@@ -132,6 +132,10 @@ typedef struct _ADMISSION_G3_STATE {
   struct {
     ULONG On;
     ULONGLONG Reused[2], Bytes, Misses, Waits[2], WaitTicks[2];
+    /* Wom1PrivateEvictGrown (AdmissionG3PrivateGrownVictim): as last read; the
+     * start of the running second (100 ns) and the scenes taken in it; totals. */
+    ULONG EvictGrown, GrownInWindow;
+    ULONGLONG GrownWindow, GrownEvicted, GrownRefused;
   } SceneFit;
   ULONG PrivatePressure[12]; /* successful foreign-cache reclaim, version 1 */
   /* EXP1114 receipt-only, under Lock: last per-process snapshot (QPC). */
@@ -296,6 +300,10 @@ typedef struct _ADMISSION_G3_PRIVATE_SCENE {
  * misses/s); a scene takes at least six 64 KiB units of the 8 MiB process
  * budget, so pool pressure evicts the oldest entries one at a time. */
 #define ADMISSION_G3_PRIVATE_SCENE_CACHE 8u
+/* Scenes per second that requests above the 246-unit base may take from other
+ * processes. Their owner (the desktop compositor) maps a new scene for each,
+ * so a game at the edge of the pool must not take them frame after frame. */
+#define ADMISSION_G3_PRIVATE_GROWN_EVICTIONS 8u
 
 /* EXP1114 receipt-only: 8 header words, then 16 words for each of the 16
  * processes holding the most private units. */

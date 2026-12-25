@@ -48,6 +48,7 @@ static int error;
 static pipe_transfer transfer;
 static HRESULT AgxD3d10WindowsFlushRetire(void *) { ++drains; return E_FAIL; }
 static HRESULT AgxD3d10WindowsTryFlushRetire(void *) { ++polls; return E_FAIL; }
+static HRESULT AgxD3d10WindowsTryMapReady(void *, void *) { return error; }
 static HRESULT AgxD3d10WindowsFlushStatus(void *) { return error; }
 static void SetError(void *, HRESULT h) { error=h; }
 static void *map_resource(pipe_context *, void *, unsigned, unsigned usage,

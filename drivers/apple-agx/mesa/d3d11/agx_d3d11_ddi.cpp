@@ -135,12 +135,13 @@ AgxWddm2_0DdiEnabled(void)
 #define AGX_D3D11_UAV_SLOTS DXBC_NIR_UAV11_SLOTS
 
 static void
-refuse(D3D10DDI_HDEVICE hDevice, const char *what, UINT a, UINT b)
+refuse_from(const char *origin, D3D10DDI_HDEVICE hDevice, const char *what, UINT a, UINT b)
 {
    UINT values[2] = {a, b};
    AgxD3d10WindowsDiagnostic(what, E_NOTIMPL, values, 2u);
-   SetError(hDevice, E_NOTIMPL);
+   AgxSetErrorWithOrigin(hDevice, E_NOTIMPL, origin, __LINE__);
 }
+#define refuse(...) refuse_from(__func__, __VA_ARGS__)
 
 /* ------------------------------------------------------------------ */
 /* Resources and views                                                */
@@ -544,6 +545,17 @@ uav_image(const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *args, Resource *resource,
    return true;
 }
 
+/* DXGI rotates the identities of a flip-model swap chain's buffers after each
+ * present: a view stays with its resource, whose storage is then another. */
+static void
+follow_rotation(AgxUnorderedAccessView *view)
+{
+   const Resource *resource = view->owner_resource;
+   if (view->typed && resource && resource->presentation &&
+       view->image.resource != resource->resource)
+      pipe_resource_reference(&view->image.resource, resource->resource);
+}
+
 static void APIENTRY
 CreateUnorderedAccessView11(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATEUNORDEREDACCESSVIEW *args,
                             D3D11DDI_HUNORDEREDACCESSVIEW hView, D3D11DDI_HRTUNORDEREDACCESSVIEW)
@@ -645,9 +657,10 @@ apply_uavs(Device *device, mesa_shader_stage stage)
    device->agx_uav_stages = any ? device->agx_uav_stages | (1u << stage) :
                                   device->agx_uav_stages & ~(1u << stage);
    for (unsigned u = 0; u < AGX_D3D11_UAV_SLOTS; ++u) {
-      const AgxUnorderedAccessView *view = static_cast<const AgxUnorderedAccessView *>(views[u]);
+      AgxUnorderedAccessView *view = static_cast<AgxUnorderedAccessView *>(views[u]);
       if (!view)
          continue;
+      follow_rotation(view);
       if (view->typed) {
          const unsigned image = map ? map->image[u] : u < DXBC_NIR_MAX_UAVS ? u : DXBC_NIR_UAV_UNUSED;
          if (image < DXBC_NIR_UAV11_IMAGES)
@@ -682,6 +695,14 @@ apply_pipeline_uavs(Device *device, bool compute)
    }
    for (mesa_shader_stage stage : graphics)
       apply_uavs(device, stage);
+}
+
+/* After RotateResourceIdentities: bound views name the rotated storage. */
+void
+AgxD3d11PresentationRotated(Device *device)
+{
+   apply_pipeline_uavs(device, false);
+   apply_pipeline_uavs(device, true);
 }
 
 /* A stage's shader changed: its map places the pipeline's views. */
@@ -754,6 +775,7 @@ static void
 clear_typed(Device *device, AgxUnorderedAccessView *view, const uint8_t pixel[16])
 {
    struct pipe_context *pipe = device->pipe;
+   follow_rotation(view);
    struct pipe_resource *res = view->image.resource;
    if (res->target == PIPE_BUFFER) {
       pipe->clear_buffer(pipe, res, view->image.u.buf.offset, view->image.u.buf.size, pixel,
@@ -831,6 +853,7 @@ AgxD3d11ClearUavView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HUNORDEREDACCESSVIEW hVi
        !view->image.resource || (nRects && !rects))
       return false;
    struct pipe_context *pipe = device->pipe;
+   follow_rotation(view);
    struct pipe_resource *res = view->image.resource;
    unsigned element = util_format_get_blocksize(view->image.format);
    if (!element || element > 16)
@@ -1319,13 +1342,24 @@ CreatePixelShader11(D3D10DDI_HDEVICE hDevice, const UINT *code, D3D10DDI_HSHADER
 static void
 draw_indirect(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT offset, bool indexed)
 {
-   AgxTirScope tir(hDevice);
    Device *device = CastDevice(hDevice);
+   if (indexed && device->primitive < MESA_PRIM_COUNT && !AgxD3d10HasIndices(device, 0)) {
+      AgxD3d10ZeroIndices zeros(device, AGX_D3D10_ZERO_INDICES_INDIRECT);
+      if (zeros.buffer)
+         draw_indirect(hDevice, hArgs, offset, true);
+      else
+         AgxD3d10SkippedDraw(device, 10u);
+      return;
+   }
+   AgxTirScope tir(hDevice);
    Resource *args = indirect_args(device, hArgs, offset, indexed ? 20u : 16u);
    struct pipe_resource *indices = NULL;
-   if (!args || device->primitive >= MESA_PRIM_COUNT ||
-       (indexed && (!device->index_buffer || (device->index_size != 2 && device->index_size != 4)))) {
+   if (!args) {
       refuse(hDevice, "reject-d3d11-draw-indirect", indexed, offset);
+      return;
+   }
+   if (device->primitive >= MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(device, 6u);
       return;
    }
    if (!CheckPredicate(device))

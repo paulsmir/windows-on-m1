@@ -60,12 +60,12 @@ static void *VirtualAlloc(void *, SIZE_T bytes, unsigned, unsigned) {
   if (fail_alloc) return nullptr; ++allocs; return calloc(1, bytes); }
 static int VirtualFree(void *p, SIZE_T, unsigned) { ++frees; free(p); return 1; }
 struct SYNC { BOOL Valid; };
-struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transition,CopyHeld,Direct,GpuWritten,Mapped,Borrowed,Queried;
+struct SLOT { uint64_t Token; uint64_t Bytes; BOOL SystemDirect,Active,Transition,CopyHeld,Direct,GpuWritten,Mapped,Borrowed,Queried,DownloadMissed,UploadMissed;
   UINT Flags,SubmissionHolds,SourceHolds; D3DKMT_HANDLE KernelAllocation,StagingAllocation; SYNC Sync; uint64_t CanonicalGpuVa;
   BYTE *PrivateStaging; const void *NativeBo; int (*NativeMapRelease)(const void*,const void*,int); BOOL UploadRingPending; };
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct CB { void *pfnLockCb, *pfnUnlockCb; };
-struct ADMISSION_UMD_DEVICE { SLOT ScreenBuffers[8]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
+struct ADMISSION_UMD_DEVICE { ULONGLONG CopyBusySpent; SLOT ScreenBuffers[8]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; };
 static unsigned downloads[8], uploads[8];
 static int touch_device(ADMISSION_UMD_DEVICE*, uint64_t){ return 1; }
 static int release(const void*,const void*,int){ return 1; }
@@ -74,6 +74,10 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *d, SLOT *s, bool download, UINT *
   unsigned i=(unsigned)(s-d->ScreenBuffers); if(download) ++downloads[i]; else ++uploads[i];
   if(!download && s->Borrowed && s->Mapped) s->Mapped=FALSE;
   s->Sync.Valid=TRUE; return 1; }
+/* The busy answer has its own replay (test_umd_copy_busy.py). */
+static int download_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,true,a,b); }
+static int upload_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, ULONGLONG *b) { return transfer_slot(d,s,false,a,b); }
+static int upload_presentation_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s) { return transfer_slot(d,s,false,nullptr,nullptr); }
 static SLOT *find_slot(ADMISSION_UMD_DEVICE *d,uint64_t t){
   for(unsigned i=0;i<8;++i) if(d->ScreenBuffers[i].Active && d->ScreenBuffers[i].Token==t) return &d->ScreenBuffers[i];
   return nullptr; }

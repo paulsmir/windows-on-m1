@@ -42,6 +42,9 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *, ADMISSION_UMD_SCREEN_BUFFER *, 
  if (down) ++transfers_down; else ++transfers_up;
  return 1;
 }
+/* The busy answer has its own replay (test_umd_copy_busy.py). */
+static int download_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, unsigned long long *b) { return transfer_slot(d,s,true,a,b); }
+static int upload_slot(ADMISSION_UMD_DEVICE *d, ADMISSION_UMD_SCREEN_BUFFER *s, UINT *a, unsigned long long *b) { return transfer_slot(d,s,false,a,b); }
 @@TRANSFER@@
 int main() {
  CB cb = {allocate, deallocate, lock_unused, unlock_unused};
@@ -120,7 +123,7 @@ class D3d12CpuPoolDefault(unittest.TestCase):
         prefix = prefix.replace("#include <cassert>", "#include <cassert>\n#include <cstdio>\n#include <cstdint>")
         prefix = prefix.replace("using UINT=unsigned;", "using ULONGLONG=unsigned long long;\nusing UINT=unsigned;")
         prefix = prefix.replace("BOOL ScreenClosing,DrawTerminal,HeapStaging,DirectCpuPool;",
-                                "BOOL ScreenClosing,DrawTerminal,HeapStaging,DirectCpuPool,NativeStagingDisabled;\n"
+                                "BOOL ScreenClosing,DrawTerminal,HeapStaging,DirectCpuPool,NativeStagingDisabled; unsigned long long CopyBusySpent;\n"
                                 " UINT NativeReadbackReserve; /* rc99 */\n"
                                 "#define ADMISSION_UMD_NATIVE_READBACK_RESERVE (2u<<20)\n")
         prefix = prefix.replace("struct CB {", "static int lock_unused() {return 1;}\nstatic int unlock_unused() {return 1;}\nstruct CB {")
@@ -128,7 +131,7 @@ class D3d12CpuPoolDefault(unittest.TestCase):
                                 "HRESULT (*pfnDeallocateCb)(void*,D3DDDICB_DEALLOCATE*); int (*pfnLockCb)(); int (*pfnUnlockCb)();")
         prefix = prefix.replace("BOOL Active,Transition,Borrowed,WriteWatch,HeapStaging,SystemDirect;",
                                 "BOOL Active,Transition,Borrowed,WriteWatch,HeapStaging,SystemDirect;\n"
-                                " BOOL Direct,Mapped,CopyHeld,GpuWritten,Queried,UploadRingPending;\n"
+                                " BOOL Direct,Mapped,CopyHeld,GpuWritten,Queried,UploadRingPending,DownloadMissed,UploadMissed;\n"
                                 " unsigned long long CanonicalGpuVa; void *NativeBo; int (*NativeMapRelease)();\n"
                                 " struct {bool Valid;} Sync;")
         prefix = prefix.replace("@@FUNCTION@@", function(screen, "AdmissionUmdScreenCreateClassBufferImpl"))

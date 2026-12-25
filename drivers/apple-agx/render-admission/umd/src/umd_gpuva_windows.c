@@ -1151,6 +1151,41 @@ static void copy_escape_gate_account(ADMISSION_UMD_DEVICE *device, UINT operatio
   }
 }
 
+/* Each busy answer already waited 3 s in the kernel. One budget covers a whole
+ * transfer call, however many slots and escapes it has: once this much time
+ * went into busy answers, the next one ends the call. */
+#define ADMISSION_UMD_COPY_BUSY_BUDGET_MS 4000u
+/* A kernel that answers busy without waiting must not be polled forever. */
+#define ADMISSION_UMD_COPY_BUSY_ATTEMPTS 4u
+
+/* APPLE_AGX_COPY_BUSY_RETRY=0: a busy kernel fails the copy at once, as
+ * before. */
+static UINT copy_busy_request(void) {
+  static volatile LONG mode; /* 0 unread, 1 on, 2 off */
+  LONG value = mode;
+  if (!value) {
+    char option[2] = {};
+    value = GetEnvironmentVariableA("APPLE_AGX_COPY_BUSY_RETRY", option,
+                sizeof(option)) == 1u && option[0] == '0' ? 2 : 1;
+    mode = value;
+  }
+  return value == 1 ? APPLE_AGX_G3_COPY_FLAG_BUSY_ANSWER : 0u;
+}
+
+/* step 1 answered after a retry, 2 budget used up, 3 a download failed on it
+ * (the map or the submission fails), 4 presentation upload kept for later,
+ * 5 that upload done. The first 64 per process; the totals go out with
+ * measure-copy-busy-total at device destruction. */
+static void copy_busy_receipt(ADMISSION_UMD_DEVICE *device, UINT step,
+                              HRESULT result, UINT operation, uint64_t va,
+                              UINT attempts) {
+  static volatile LONG reported;
+  if (InterlockedIncrement(&reported) > 64) return;
+  UINT values[7] = {step, operation, (UINT)va, (UINT)(va >> 32), attempts,
+      device->CopyBusyRetries, device->CopyBusyMissed};
+  AdmissionUmdDiagnostic("measure-copy-busy", result, values, ARRAYSIZE(values));
+}
+
 static int copy_escape(ADMISSION_UMD_DEVICE *device,
                         APPLE_AGX_G3_COPY_REQUEST *payload) {
   D3DDDICB_ESCAPE request={};
@@ -1170,14 +1205,36 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
    * outcome out (success only); restore the proof for the next escape of
    * this transfer, which reuses the request. */
   const UINT proof = payload->Reserved & APPLE_AGX_G3_COPY_FLAG_UNREFERENCED;
-  payload->Reserved = proof;
+  const UINT ask = proof | copy_busy_request();
+  device->CopyBusy = FALSE;
+  payload->Reserved = ask;
   EXP1016_START(escape_start);
   LARGE_INTEGER class_start = {}, class_end = {};
+  ULONGLONG asked = GetTickCount64();
   (void)QueryPerformanceCounter(&class_start);
   unsigned wait_pfnEscapeCb_2=AdmissionUmdWaitBegin(AgxWaitCopyEscape);
   HRESULT status = device->KernelCallbacks->pfnEscapeCb(
       device->Adapter->RuntimeAdapter.handle,&request);
+  UINT attempts = 1u;
+  while (SUCCEEDED(status) && (payload->Reserved & APPLE_AGX_G3_COPY_RESULT_BUSY)) {
+    const ULONGLONG answered = GetTickCount64();
+    device->CopyBusySpent += answered - asked;
+    asked = answered;
+    if (attempts == ADMISSION_UMD_COPY_BUSY_ATTEMPTS ||
+        device->CopyBusySpent >= ADMISSION_UMD_COPY_BUSY_BUDGET_MS) {
+      device->CopyBusy = TRUE;
+      status = DXGI_ERROR_DEVICE_HUNG;
+      break;
+    }
+    ++attempts; ++device->CopyBusyRetries;
+    payload->Reserved = ask;
+    status = device->KernelCallbacks->pfnEscapeCb(
+        device->Adapter->RuntimeAdapter.handle,&request);
+  }
   AdmissionUmdWaitEnd(wait_pfnEscapeCb_2);
+  if (attempts > 1u || device->CopyBusy)
+    copy_busy_receipt(device, device->CopyBusy ? 2u : 1u, status,
+                      payload->Operation, payload->GpuVa, attempts);
   (void)QueryPerformanceCounter(&class_end);
   copy_escape_account(device, payload->Operation,
                       (ULONGLONG)(class_end.QuadPart - class_start.QuadPart));
@@ -1438,7 +1495,8 @@ static int query_canonical(ADMISSION_UMD_DEVICE *device,
   int ok=copy_escape(device,payload) && payload->ProcessGeneration &&
       payload->MappingGeneration;
   const HRESULT cause = device->GpuvaFailure;
-  if (!ok && (device->DrawTerminal || cause == D3DDDIERR_DEVICEREMOVED ||
+  /* A busy kernel says nothing against the allocation: keep its content. */
+  if (!ok && (device->CopyBusy || device->DrawTerminal || cause == D3DDDIERR_DEVICEREMOVED ||
       cause == DXGI_ERROR_DEVICE_REMOVED || cause == DXGI_ERROR_DEVICE_HUNG ||
       cause == DXGI_ERROR_DEVICE_RESET || cause == DXGI_ERROR_DRIVER_INTERNAL_ERROR))
     return 0;
@@ -1986,6 +2044,66 @@ static int transfer_slot(ADMISSION_UMD_DEVICE *device,
   HeapFree(GetProcessHeap(),0,payload);return success;
 }
 
+/* Reads a slot's GPU result into its CPU copy. A failure is the caller's: no
+ * CPU may read or write that copy, which is older than the canonical one, so
+ * the map or the submission fails. The canonical allocation and GpuWritten
+ * keep the result; DownloadMissed keeps every upload off it until a later
+ * download succeeds. */
+static int download_slot(ADMISSION_UMD_DEVICE *device,
+                         ADMISSION_UMD_SCREEN_BUFFER *slot,
+                         UINT *transfer_count,ULONGLONG *transfer_bytes) {
+  device->CopyBusy=FALSE;
+  if(transfer_slot(device,slot,true,transfer_count,transfer_bytes)) {
+    slot->DownloadMissed=FALSE;
+    return 1;
+  }
+  slot->DownloadMissed=TRUE;
+  if(device->CopyBusy) {
+    ++device->CopyBusyMissed;
+    copy_busy_receipt(device,3u,device->GpuvaFailure,APPLE_AGX_G3_COPY_DOWNLOAD,
+                      slot->CanonicalGpuVa,0u);
+  }
+  return 0;
+}
+
+/* Uploads a slot's CPU copy; never one that a missed download left stale. */
+static int upload_slot(ADMISSION_UMD_DEVICE *device,
+                       ADMISSION_UMD_SCREEN_BUFFER *slot,
+                       UINT *transfer_count,ULONGLONG *transfer_bytes) {
+  if(slot->DownloadMissed) return 0;
+  device->CopyBusy=FALSE;
+  if(!transfer_slot(device,slot,false,transfer_count,transfer_bytes)) return 0;
+  if(slot->UploadMissed) {
+    slot->UploadMissed=FALSE;
+    copy_busy_receipt(device,5u,S_OK,APPLE_AGX_G3_COPY_UPLOAD,slot->CanonicalGpuVa,0u);
+  }
+  return 1;
+}
+
+/* The CPU writes of a presentation surface, at unmap or before its present: a
+ * busy kernel delays the picture and does not fail the device. The shadow then
+ * holds the newest content (UploadMissed): the next map, the next present or
+ * the next submission that uses the surface sends the whole of it first. */
+static int upload_presentation_slot(ADMISSION_UMD_DEVICE *device,
+                                    ADMISSION_UMD_SCREEN_BUFFER *slot) {
+  if(upload_slot(device,slot,NULL,NULL)) return 1;
+  if(!device->CopyBusy || device->DrawTerminal) return 0;
+  device->CopyBusy=FALSE;
+  device->GpuvaFailure=S_OK;
+  slot->UploadMissed=TRUE;
+  ++device->CopyBusyDelayed;
+  copy_busy_receipt(device,4u,S_OK,APPLE_AGX_G3_COPY_UPLOAD,slot->CanonicalGpuVa,0u);
+  return 1;
+}
+
+void AdmissionUmdGpuvaCopyBusyTotals(ADMISSION_UMD_DEVICE *device) {
+  if(!device || !(device->CopyBusyRetries | device->CopyBusyMissed |
+                  device->CopyBusyDelayed | device->CopyBusyLost)) return;
+  UINT values[4]={device->CopyBusyRetries,device->CopyBusyMissed,
+      device->CopyBusyDelayed,device->CopyBusyLost};
+  AdmissionUmdDiagnostic("measure-copy-busy-total",S_OK,values,ARRAYSIZE(values));
+}
+
 /* EXP1059: a Direct slot (an imported presentation surface) has no
  * CPU-visible allocation, so a CPU map used to fail and callers such as
  * UpdateSubresourceUP wrote through a null view (ApplicationFrameHost
@@ -2031,13 +2149,14 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
 #endif
   if(!device->KernelCallbacks->pfnLockCb || !device->KernelCallbacks->pfnUnlockCb)
     return 0;
+  device->CopyBusySpent=0ULL;
   /* EXP1003: one touch before the first copy into any never-queried slot. */
   if(!download) {
     uint64_t fresh=0;
     for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) && !fresh;++i) {
       auto *slot=&device->ScreenBuffers[i];
       if(slot->CopyHeld && !slot->Direct && !slot->SystemDirect && !slot->Queried &&
-         !(cpu_quiet(slot) && slot->Sync.Valid)) fresh=slot->CanonicalGpuVa;
+         !(cpu_quiet(slot) && (slot->Sync.Valid || slot->DownloadMissed))) fresh=slot->CanonicalGpuVa;
     }
     if(fresh && !touch_device(device,fresh)) return 0;
   }
@@ -2052,13 +2171,15 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
     /* EXP1059: upload a CPU-mapped Direct shadow before the GPU uses the
      * surface and drop the map; the next map downloads the GPU result. */
     bool shadow=!download && direct_shadow_slot(slot) && slot->PrivateStaging &&
-        slot->Mapped && slot->NativeBo && slot->NativeMapRelease;
+        ((slot->Mapped && slot->NativeBo && slot->NativeMapRelease) ||
+         (!slot->Mapped && slot->UploadMissed));
     /* RC65: an upload-ring slot's snapshot reaches canonical storage by the
      * GPU copy this submission carries. Its later stores stay watched and
      * upload with the next submission, after that copy in GPU order. */
     if(download ? !download_due(slot) :
        (!slot->CopyHeld || (slot->Direct && !shadow) || slot->SystemDirect ||
-        slot->UploadRingPending || (cpu_quiet(slot) && slot->Sync.Valid))) {
+        slot->UploadRingPending ||
+        (cpu_quiet(slot) && (slot->Sync.Valid || slot->DownloadMissed)))) {
       if(slot->CopyHeld && !download) {
         UINT values[4]={(UINT)slot->Token,(UINT)(slot->Token>>32),
             (UINT)slot->Direct|((UINT)slot->SystemDirect<<1)|
@@ -2068,7 +2189,10 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
       }
       continue;
     }
-    if(!transfer_slot(device,slot,download,&measured_count,&measured_bytes)) {
+    const int moved=download ?
+        download_slot(device,slot,&measured_count,&measured_bytes) :
+        upload_slot(device,slot,&measured_count,&measured_bytes);
+    if(!moved) {
 #if defined(APPLE_AGX_EXP907_FRAME_RECEIPT)
       measure_g4_phase(download ? 6u : 3u,phase_start,measured_count,
           measured_bytes,E_FAIL);
@@ -2118,7 +2242,11 @@ int AdmissionUmdGpuvaPrepareDirectMap(ADMISSION_UMD_DEVICE *device,
     ReleaseSRWLockExclusive(&device->ScreenBufferLock);
     if(shadow) {(void)VirtualFree(shadow,0,MEM_RELEASE);return 0;}
   }
-  return transfer_slot(device,slot,true,NULL,NULL);
+  device->CopyBusySpent=0ULL;
+  /* No submission used the surface since (it would have uploaded first): the
+   * shadow is the whole newest content, whether or not this upload works. */
+  if(slot->UploadMissed) return upload_presentation_slot(device,slot);
+  return download_slot(device,slot,NULL,NULL);
 }
 
 int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
@@ -2128,7 +2256,9 @@ int AdmissionUmdGpuvaFinishDirectMap(ADMISSION_UMD_DEVICE *device,
   bool direct=direct_shadow_slot(slot) && slot->PrivateStaging &&
       !slot->Mapped && !slot->Transition;
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  return direct ? transfer_slot(device,slot,false,NULL,NULL) : 1;
+  if(!direct) return 1;
+  device->CopyBusySpent=0ULL;
+  return upload_presentation_slot(device,slot);
 }
 
 /* EXP1059: a presented Direct surface may carry CPU writes that no
@@ -2138,10 +2268,12 @@ int AdmissionUmdGpuvaPublishDirectMap(ADMISSION_UMD_DEVICE *device,
   AcquireSRWLockShared(&device->ScreenBufferLock);
   auto *slot=find_slot(device,token);
   bool publish=direct_shadow_slot(slot) && slot->PrivateStaging &&
-      slot->Mapped && !slot->Transition && !slot->SubmissionHolds &&
-      !slot->SourceHolds && slot->NativeBo && slot->NativeMapRelease;
+      !slot->Transition && !slot->SubmissionHolds && !slot->SourceHolds &&
+      (slot->Mapped ? slot->NativeBo && slot->NativeMapRelease : slot->UploadMissed);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  return publish ? transfer_slot(device,slot,false,NULL,NULL) : 1;
+  if(!publish) return 1;
+  device->CopyBusySpent=0ULL;
+  return upload_presentation_slot(device,slot);
 }
 
 /* EXP995: before the first CPU map of a slot, bring a pending GPU result
@@ -2482,7 +2614,8 @@ int AdmissionUmdGpuvaPrepareCpuMap(ADMISSION_UMD_DEVICE *device,uint64_t token) 
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   if(!pending) return 1;
   if(!restore_residency(device,token)) return 0;
-  if(!transfer_slot(device,slot,true,NULL,NULL)) return 0;
+  device->CopyBusySpent=0ULL;
+  if(!download_slot(device,slot,NULL,NULL)) return 0;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   slot->GpuWritten=FALSE;
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);

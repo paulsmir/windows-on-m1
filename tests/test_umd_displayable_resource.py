@@ -64,6 +64,7 @@ typedef struct {
  struct {unsigned Count,Quality;} SampleDesc;
  void *pInitialDataUP,*pPrimaryDesc;
 } D3D11DDIARG_CREATERESOURCE;
+static int RgbaPrimary=1;static int AdmissionUmdRgbaPrimaryEnabled(void){return RgbaPrimary;}
 '''
         replay = r'''
 int main(void) {

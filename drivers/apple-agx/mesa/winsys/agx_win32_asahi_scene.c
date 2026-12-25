@@ -160,6 +160,10 @@ struct pipe_resource *AgxWin32AsahiImportLinearColor32(
      resource->layout.level_offsets_B[0]!=0) {
     free(resource);return NULL;
   }
+  /* Linear storage takes shader image writes as it is. Without the mark Asahi
+   * "decompresses" it at the first unordered-access binding: it reallocates,
+   * and the imported allocation, which is what is presented, stays stale. */
+  resource->layout.writeable_image=true;
   struct agx_bo *imported=AgxWin32AsahiImportBo(backend,buffer,"Display primary");
   if(!imported) {free(resource);return NULL;}
   resource->bo=imported;

@@ -54,6 +54,7 @@ static void*map(pipe_context*,pipe_resource*,unsigned l,unsigned flags,const pip
 }
 static void unmap(pipe_context*,pipe_transfer*){++unmaps;memcpy(&pixel,mapped,4);}
 static void clearbuf(pipe_context*,pipe_resource*,unsigned o,unsigned s,const void*p,int e){assert(e==4);++calls;offset=o;size=s;memcpy(&pixel,p,4);}
+static void follow_rotation(AgxUnorderedAccessView*){}
 static void u_default_clear_texture(pipe_context*,pipe_resource*,unsigned l,const pipe_box*b,const void*p){++calls;level=l;last=*b;memcpy(&pixel,p,4);}
 '''+'bool AgxD3d11ClearUavView(D3D10DDI_HDEVICE hDevice,D3D11DDI_HUNORDEREDACCESSVIEW hView,const FLOAT color[4],const D3D10_DDI_RECT *rects,UINT nRects)\n'+body(source,'AgxD3d11ClearUavView')+r'''
 int main(){pipe_context p={clearbuf,nullptr,map,unmap};Device d={&p};pipe_resource r={2,32,16,99};AgxUnorderedAccessView v={&d,true,{&r,1,{}}};

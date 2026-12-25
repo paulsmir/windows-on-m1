@@ -5350,6 +5350,15 @@ static void test_displayable_composition_buffer(void) {
   CHECK(AdmissionUmdDescribePrimary(&create,&observed));
   CHECK(observed.Displayable==0u &&
         observed.Allocation.Format==(UINT)D3DDDIFMT_A8B8G8R8);
+  {
+    /* EXP3279: the same buffer with pPrimaryDesc (D3D11 flip model) */
+    DXGI_DDI_PRIMARY_DESC primary={0};
+    create.pPrimaryDesc=&primary;
+    CHECK(AdmissionUmdDescribePrimary(&create,&observed));
+    CHECK(observed.Displayable==0u &&
+          observed.Allocation.Format==(UINT)D3DDDIFMT_A8B8G8R8);
+    create.pPrimaryDesc=NULL;
+  }
   create.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
   create.MiscFlags|=D3DWDDM2_0DDI_RESOURCE_MISC_HW_PROTECTED;
   CHECK(!AdmissionUmdDescribePrimary(&create,&observed));

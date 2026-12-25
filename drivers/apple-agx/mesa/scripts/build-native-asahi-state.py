@@ -1841,18 +1841,97 @@ SetError(D3D10DDI_HDEVICE hDevice, HRESULT hr)
       Device *pDevice = CastDevice(hDevice);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
-}''','''static inline void
+}''','''/* A Create* or OpenResource DDI may report only E_OUTOFMEMORY or a removed
+ * device (WDK "Handling Errors", AllowOutOfMemory); the runtime takes any
+ * other code as a critical error and removes the device. An object that is
+ * refused must cost the application this one creation. That helps programs that
+ * check their creations; the desktop compositor ends itself on E_OUTOFMEMORY
+ * from CreateResource as well (EXP877, EXP879, EXP881, EXP1057), so a refusal
+ * it can meet needs its own cure. The receipt (reject-seterror) keeps the first
+ * code. APPLE_AGX_CREATE_REFUSAL_REMOVES=1 reports that code as before. */
+static inline HRESULT
+AgxCreateRefusal(const char *origin, HRESULT hr)
+{
+   if (strncmp(origin, "Create", 6) && strncmp(origin, "create_", 7) &&
+       strcmp(origin, "OpenResource"))
+      return hr;
+   if (hr != E_NOTIMPL && hr != E_INVALIDARG && hr != E_FAIL)
+      return hr;
+   return AgxD3d10WindowsDiagnosticSwitch("APPLE_AGX_CREATE_REFUSAL_REMOVES") ?
+      hr : E_OUTOFMEMORY;
+}
+
+static inline void
 AgxSetErrorWithOrigin(D3D10DDI_HDEVICE hDevice, HRESULT hr,
                       const char *origin, UINT line)
 {
    if (FAILED(hr)) {
       AgxD3d10WindowsDiagnosticSetError(origin, line, hr);
+      hr = AgxCreateRefusal(origin, hr);
       Device *pDevice = CastDevice(hDevice);
       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
    }
 }
 #define SetError(device, hr) \
    AgxSetErrorWithOrigin((device), (hr), __func__, __LINE__)
+
+/* A draw that D3D allows but that draws nothing: no topology, no stream-output
+ * target to take the count from. Skipped; an error here would remove the
+ * device. Kinds 8 to 10: no memory for the zero indices of a draw. */
+static inline void
+AgxD3d10SkippedDraw(Device *pDevice, UINT kind)
+{
+   static volatile LONG records;
+   if (InterlockedIncrement(&records) > 24) return;
+   UINT values[3] = {kind, (UINT)pDevice->primitive, pDevice->index_size};
+   AgxD3d10WindowsDiagnostic("measure-skipped-draw", S_OK, values, 3u);
+}
+
+/* D3D reads every index as 0 when no index buffer is bound or the draw starts
+ * at or past its end; the draw still has effects (points, tessellation, stream
+ * output, unordered access in the vertex stage). Binds one zero per index for
+ * one draw: AGX does not read 0 past the end of an index buffer (Mesa,
+ * libagx draws.cl, libagx_draw_robust_index). */
+#define AGX_D3D10_ZERO_INDICES_INDIRECT 65536u /* the count is in GPU memory */
+struct AgxD3d10ZeroIndices {
+   Device *device;
+   struct pipe_resource *buffer, *saved;
+   unsigned size, restart, offset;
+   AgxD3d10ZeroIndices(Device *d, unsigned count) : device(d), buffer(NULL), saved(d->index_buffer),
+      size(d->index_size), restart(d->restart_index), offset(d->ib_offset)
+   {
+      if (count > 1u << 24) return; /* 32 MiB of zeros for one draw: skipped */
+      const unsigned bytes = count < 32u ? 64u : (count * 2u + 3u) & ~3u;
+      uint8_t *zeros = (uint8_t *)calloc(1, bytes);
+      if (!zeros) return;
+      buffer = pipe_buffer_create(d->pipe->screen, PIPE_BIND_INDEX_BUFFER,
+                                  PIPE_USAGE_DEFAULT, bytes);
+      if (buffer) pipe_buffer_write(d->pipe, buffer, 0, bytes, zeros);
+      free(zeros);
+      if (!buffer) return;
+      d->index_buffer = buffer;
+      d->index_size = 2;
+      d->restart_index = 0xffff;
+      d->ib_offset = 0;
+   }
+   ~AgxD3d10ZeroIndices()
+   {
+      if (!buffer) return;
+      device->index_buffer = saved;
+      device->index_size = size;
+      device->restart_index = restart;
+      device->ib_offset = offset;
+      pipe_resource_reference(&buffer, NULL);
+   }
+   AgxD3d10ZeroIndices(const AgxD3d10ZeroIndices &) = delete;
+   AgxD3d10ZeroIndices &operator=(const AgxD3d10ZeroIndices &) = delete;
+};
+static inline bool
+AgxD3d10HasIndices(const Device *d, UINT start)
+{
+   return d->index_buffer && (d->index_size == 2 || d->index_size == 4) &&
+      (uint64_t)start * d->index_size + d->ib_offset < d->index_buffer->width0;
+}
 
 /* EXP1064 receipt-only: a draw reaching the pipe with neither a color nor a
  * depth target (EXP1063 kind-6 drops: text quads), with the last binding. */
@@ -1961,6 +2040,9 @@ struct Query
    bool shadow_stale;
    /* EXP1037: client-format CPU views of lowered textures (Resource.cpp). */
    void *client_maps;
+   /* The format the runtime knows a blt swap chain's window surface by, where
+    * Format is that of its 8-bit storage; UNKNOWN for every other resource. */
+   DXGI_FORMAT runtime_format;
    Device *owner_device;
    ULONGLONG owner_cookie;
    ULONG device_generation;
@@ -2262,8 +2344,7 @@ void APIENTRY
        * runtime derives resolve support, ResolveSubresource blits. */
    } else if (Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
        Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-      /* EXP1285: MULTISAMPLE_LOAD only where the frontend admits a sampled
-       * view (the BGRA8 family); these targets are not sampled here. */
+      /* MULTISAMPLE_LOAD comes with the 2x/4x policy below. */
       *pFormatCaps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
                      D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
                      D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
@@ -2325,7 +2406,14 @@ void APIENTRY
       *pFormatCaps &= ~(UINT)D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       if (AgxD3d10WindowsMsaaRenderTarget(Format, probe))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-      if (probe)
+      /* A 2x/4x colour format is also a Texture2DMS source (ld2dms reaches
+       * native txf_ms for any sampled format), when the screen has the view. */
+      if (AgxD3d10WindowsMsaaLoad(Format, probe) && agx_screen &&
+          FormatTranslate(Format, false) != PIPE_FORMAT_NONE &&
+          agx_screen->is_format_supported(agx_screen, FormatTranslate(Format, false),
+                                          PIPE_TEXTURE_2D, 4, 4, PIPE_BIND_SAMPLER_VIEW))
+         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+      if (probe & AGX_D3D10_MSAA_TRACE)
          AgxD3d10WindowsMsaaReceipt(1u, (UINT)Format, 0u, *pFormatCaps);
    }'''),
         ('''   /* XXX: Disable MSAA */
@@ -2354,7 +2442,7 @@ void APIENTRY
        * (EXP1289 probe: the APPLE_AGX_D3D_MSAA_CAPS policy selects it). */
       AgxD3d10WindowsMsaaFormat(Format, AgxD3d10WindowsMsaaProbe()) &&
       (SampleCount == 2 || SampleCount == 4) ? 1 : 0;
-   if (AgxD3d10WindowsMsaaProbe())
+   if (AgxD3d10WindowsMsaaProbe() & AGX_D3D10_MSAA_TRACE)
       AgxD3d10WindowsMsaaReceipt(2u, (UINT)Format, SampleCount, *pNumQualityLevels);'''),
         # D3D-H2a: accept the D3D11 interface and fill its table
         ('''#include "Draw.h"
@@ -2554,21 +2642,37 @@ SetRenderTargets(D3D10DDI_HDEVICE hDevice,'''),
       view->buffer_first_element=first;view->buffer_num_elements=count;
       return;
    }
+   /* An opened swap chain buffer, viewed in the swap chain's format. */
+   const enum pipe_format windowsPresented=windowsResource &&
+      windowsResource->presentation &&
+      !(windowsResource->bind_flags&D3D10_DDI_BIND_PRESENT) ?
+      AgxD3d10PresentedStorageFormat(windowsResource->Format,
+         pCreateRenderTargetView->Format) : PIPE_FORMAT_NONE;
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_RENDER_TARGET))||
-      !AgxD3d10FormatViewCompatible(windowsResource->Format,
+      (windowsPresented==PIPE_FORMAT_NONE && !AgxD3d10FormatViewCompatible(windowsResource->Format,
           pCreateRenderTargetView->Format,FALSE,
           windowsResource->presentation &&
-          (windowsResource->bind_flags & D3D10_DDI_BIND_PRESENT))) {
+          (windowsResource->bind_flags & D3D10_DDI_BIND_PRESENT)))) {
+      const UINT refused[4]={windowsResource?(UINT)windowsResource->Format:~0u,
+         (UINT)pCreateRenderTargetView->Format,
+         windowsResource?(UINT)(windowsResource->presentation!=NULL):~0u,
+         windowsResource?(UINT)windowsResource->bind_flags:~0u};
+      AgxD3d10WindowsDiagnostic("reject-d3d10-rtv",E_NOTIMPL,refused,4u);
       SetError(hDevice,E_NOTIMPL);return;
+   }
+   if(windowsPresented!=PIPE_FORMAT_NONE) {
+      const UINT accepted[2]={(UINT)windowsResource->Format,(UINT)pCreateRenderTargetView->Format};
+      AgxD3d10WindowsDiagnostic("measure-presented-target",S_OK,accepted,2u);
    }
    struct pipe_resource *resource = windowsResource->resource;'''),
         ('''   desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);''',
          '''   desc.format = FormatTranslate(pCreateRenderTargetView->Format, false);
    enum pipe_format lowered=AgxD3d10LoweredTextureFormat(
       pCreateRenderTargetView->Format);
-   if(lowered!=PIPE_FORMAT_NONE) desc.format=lowered;'''),
+   if(lowered!=PIPE_FORMAT_NONE) desc.format=lowered;
+   if(windowsPresented!=PIPE_FORMAT_NONE) desc.format=windowsPresented;'''),
         ('''   pRTView->surface = desc;
 }''','''   pRTView->surface = desc;
    pRTView->owner_resource=NULL;
@@ -3379,6 +3483,7 @@ _Present('''),
    if (!RotateResourceIdentities || RotateResourceIdentities->Resources < 2 ||
        !RotateResourceIdentities->pResources)
       return E_INVALIDARG;
+   void AgxD3d11PresentationRotated(Device *device); /* agx_d3d11_ddi.cpp */
    Device *device = CastDevice(RotateResourceIdentities->hDevice);
    if (!device || !device->pipe || !device->windows)
       return E_INVALIDARG;
@@ -3463,6 +3568,7 @@ _Present('''),
       }
       if(framebufferChanged)
          device->pipe->set_framebuffer_state(device->pipe,&device->fb);
+      if(device->agx_uav_stages) AgxD3d11PresentationRotated(device);
       bool samplerChanged[MESA_SHADER_STAGES]={};
       for(UINT i=0;i<preparedCount;++i) {
          for(UINT stage=0;stage<MESA_SHADER_STAGES;++stage)
@@ -3506,13 +3612,14 @@ _Present('''),
        destination->owner_device != device || source->owner_device != device ||
        !destination->presentation || !source->presentation)
       return E_INVALIDARG;
-   /* Resolve (0x1) needs a multisampled presentable source, which resource
-    * admission never creates. The runtime does not pass Flags 0 with the
+   /* Resolve (0x1) comes with a multisampled presentable source, whose blit
+    * resolves. The runtime does not pass Flags 0 with the
     * identity rotation, and passes no other rotation while CreateResource
     * does not answer DXGI_DDI_ERR_UNSUPPORTED for a primary (it does not).
     * Convert (0x2), Stretch (0x4) and Present (0x8) are one pipe blit
     * between the two resources' own formats. */
-   if (!Blt->Flags.Value || (Blt->Flags.Value & 0x1u) ||
+   if (!Blt->Flags.Value || ((Blt->Flags.Value & 0x1u) &&
+        !AgxD3d10WindowsPresentationMultisampled(source->presentation)) ||
        Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY)
       return E_NOTIMPL;
    const AGX_D3D10_WINDOWS_BLT_RECT destinationRect = {
@@ -4001,10 +4108,37 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       pCreateSRView->Format==DXGI_FORMAT_R10G10B10A2_UNORM &&
       (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+   /* The same for an R16G16B16A16_FLOAT swapchain buffer, whose storage is
+    * sRGB-encoded: DWM expects linear values, so the view decodes. */
+   const bool windowsLinearStorage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      pCreateSRView->Format==DXGI_FORMAT_R16G16B16A16_FLOAT &&
+      (windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM ||
+       windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM);
+   /* EXP3280: an X8R8G8B8 FLIPEX swapchain buffer (B8G8R8X8, on D3D12) is
+    * presented from BGRA8 storage; DWM opens and views it as B8G8R8X8.
+    * Refused, the runtime removed DWM's device on every frame until DWM
+    * crashed. The view keeps its own format: the X8 view of the same bytes
+    * reads alpha as 1. */
+   const bool windowsX8Storage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      (pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM ||
+       pCreateSRView->Format==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) &&
+      (windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM ||
+       windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) &&
+      AgxD3d10WindowsX8ViewEnabled();
+   /* An sRGB view of an opened window surface (UNORM storage). */
+   const bool windowsEncodedStorage=windowsResource && windowsResource->presentation &&
+      pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_TEXTURE2D &&
+      ((pCreateSRView->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM) ||
+       (pCreateSRView->Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+        windowsResource->Format==DXGI_FORMAT_B8G8R8A8_UNORM));
    if(!windowsDevice||!windowsResource||windowsResource->owner_device!=windowsDevice||
       (!windowsResource->presentation&&
        !(windowsResource->bind_flags&D3D10_DDI_BIND_SHADER_RESOURCE))||
       (pCreateSRView->ResourceDimension!=D3D10DDIRESOURCE_BUFFER && !windowsPresentedStorage &&
+       !windowsX8Storage && !windowsLinearStorage && !windowsEncodedStorage &&
        !AgxD3d10FormatViewCompatible(windowsResource->Format,
            pCreateSRView->Format,FALSE,
            windowsResource->presentation &&
@@ -4018,6 +4152,11 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
       AgxD3d10WindowsDiagnostic("reject-d3d10-srv",E_NOTIMPL,refused,6u);
       SetError(hDevice,E_NOTIMPL);return;
    }
+   if(windowsX8Storage) {
+      const UINT accepted[4]={(UINT)windowsResource->Format,(UINT)pCreateSRView->Format,
+         (UINT)windowsTexture->width0,(UINT)windowsTexture->height0};
+      AgxD3d10WindowsDiagnostic("measure-x8-presented-view",S_OK,accepted,4u);
+   }
    struct pipe_context *pipe = CastPipeContext(hDevice);
    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
    struct pipe_resource *resource;
@@ -4030,6 +4169,12 @@ AGX_D3D11_STAGE_SETTERS(Ds, MESA_SHADER_TESS_EVAL)
    enum pipe_format lowered=AgxD3d10LoweredTextureFormat(pCreateSRView->Format);
    if(lowered!=PIPE_FORMAT_NONE) format=lowered;
    if(windowsPresentedStorage) format=resource->format;
+   if(windowsLinearStorage) {
+      const UINT opened[2]={resource->width0,resource->height0};
+      AgxD3d10WindowsDiagnostic("measure-linear-presented-view",S_OK,opened,2u);
+      format=windowsResource->Format==DXGI_FORMAT_R8G8B8A8_UNORM?
+         PIPE_FORMAT_R8G8B8A8_SRGB:PIPE_FORMAT_B8G8R8A8_SRGB;
+   }
    u_sampler_view_default_template(&desc, resource, format);
    if(pCreateSRView->ResourceDimension==D3D10DDIRESOURCE_BUFFER) {
       UINT element=util_format_get_blocksize(format);
@@ -4527,6 +4672,11 @@ BOOL AgxD3d10FormatViewCompatible(
 #ifdef __cplusplus
 extern "C"
 #endif
+enum pipe_format AgxD3d10PresentedStorageFormat(DXGI_FORMAT Storage, DXGI_FORMAT View);
+
+#ifdef __cplusplus
+extern "C"
+#endif
 enum pipe_format AgxD3d10LoweredTextureFormat(DXGI_FORMAT Format);''')])
     change('src/gallium/frontends/d3d10umd/Format.cpp',
         '26215278ae7e566dc5973fb932daaa9142b7b11bd5dcfff8c574f37991e8fdf0',[
@@ -4575,6 +4725,35 @@ extern "C" BOOL AgxD3d10FormatViewCompatible(
        AgxD3d10WindowsCastParent(view, NULL) == resource)
       return FormatTranslate(view, depth) != PIPE_FORMAT_NONE;
    return FALSE;
+}
+
+/* An opened swap chain buffer (DWM's) is 8-bit storage, while the runtime
+ * knows it in the swap chain's format. How storage is accessed in such a
+ * format: half float decodes and encodes sRGB (DWM's values are linear),
+ * 10-bit takes the 8-bit values, X8 is the same bytes. PIPE_FORMAT_NONE: the
+ * storage cannot stand for that format. */
+extern "C" enum pipe_format
+AgxD3d10PresentedStorageFormat(DXGI_FORMAT storage, DXGI_FORMAT view)
+{
+   const bool bgra = storage == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                     storage == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+   if (!bgra && storage != DXGI_FORMAT_R8G8B8A8_UNORM)
+      return PIPE_FORMAT_NONE;
+   switch (view) {
+   case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_SRGB : PIPE_FORMAT_NONE;
+   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      return bgra ? PIPE_FORMAT_NONE : PIPE_FORMAT_R8G8B8A8_SRGB;
+   case DXGI_FORMAT_R10G10B10A2_UNORM:
+      return bgra ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
+   case DXGI_FORMAT_B8G8R8X8_UNORM:
+   case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+      return bgra ? FormatTranslate(view, false) : PIPE_FORMAT_NONE;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
 }
 
 extern "C" enum pipe_format
@@ -4667,8 +4846,9 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    LOG_ENTRYPOINT();''','''DrawAuto(D3D10DDI_HDEVICE hDevice)  // IN
 {
    Device *windows_device=CastDevice(hDevice);
-   if(!windows_device||!windows_device->draw_so_target) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!windows_device) return;
+   if(!windows_device->draw_so_target) {
+      AgxD3d10SkippedDraw(windows_device,5u);return; /* no vertex count: nothing to draw */
    }
    LOG_ENTRYPOINT();''')])
     # EXP1065: Notepad and the atlas probe crashed at agx_update_vs reading a
@@ -4712,10 +4892,15 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawIndexed','''   Device *pDevice = CastDevice(hDevice);
    /* EXP1064: DrawIndexed(0) is a D3D no-op, not an error. */
    if (pDevice && !IndexCount) return;
-   if (!pDevice || pDevice->primitive >= MESA_PRIM_COUNT ||
-       !pDevice->index_buffer ||
-       (pDevice->index_size != 2 && pDevice->index_size != 4)) {
-      SetError(hDevice, E_NOTIMPL);
+   if (!pDevice) return;
+   if (pDevice->primitive >= MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(pDevice, 2u);
+      return;
+   }
+   if (!AgxD3d10HasIndices(pDevice, StartIndexLocation)) {
+      AgxD3d10ZeroIndices zeros(pDevice, IndexCount);
+      if (zeros.buffer) DrawIndexed(hDevice, IndexCount, 0, BaseVertexLocation);
+      else AgxD3d10SkippedDraw(pDevice, 8u);
       return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
@@ -4742,10 +4927,16 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    pDevice->pipe->draw_vbo(pDevice->pipe, &info, 0, NULL, &draw, 1);''')
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawIndexedInstanced','''   Device *pDevice=CastDevice(hDevice);
    if(pDevice && (!InstanceCount || !IndexCountPerInstance)) return;
-   if(!pDevice || !pDevice->index_buffer ||
-      (pDevice->index_size!=2 && pDevice->index_size!=4) ||
-      pDevice->primitive>=MESA_PRIM_COUNT) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!pDevice) return;
+   if(pDevice->primitive>=MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(pDevice,3u);return;
+   }
+   if(!AgxD3d10HasIndices(pDevice,StartIndexLocation)) {
+      AgxD3d10ZeroIndices zeros(pDevice, IndexCountPerInstance);
+      if(zeros.buffer) DrawIndexedInstanced(hDevice,IndexCountPerInstance,InstanceCount,
+                                            0,BaseVertexLocation,StartInstanceLocation);
+      else AgxD3d10SkippedDraw(pDevice,9u);
+      return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
     * to the bound geometry shader or a passthrough one (agx_state.c
@@ -4766,8 +4957,9 @@ MesaD3d10FrontendFormatMappedForTest(DXGI_FORMAT format)
    pDevice->pipe->draw_vbo(pDevice->pipe,&info,0,NULL,&draw,1);''')
     replace_function_body('src/gallium/frontends/d3d10umd/Draw.cpp','DrawInstanced','''   Device *pDevice=CastDevice(hDevice);
    if(pDevice && (!InstanceCount || !VertexCountPerInstance)) return;
-   if(!pDevice || pDevice->primitive>=MESA_PRIM_COUNT) {
-      SetError(hDevice,E_NOTIMPL);return;
+   if(!pDevice) return;
+   if(pDevice->primitive>=MESA_PRIM_COUNT) {
+      AgxD3d10SkippedDraw(pDevice,4u);return;
    }
    /* D3D-G10c: adjacency topologies are drawn natively; Asahi feeds them
     * to the bound geometry shader or a passthrough one (agx_state.c
@@ -4880,6 +5072,28 @@ AgxD3d10ClientFormat(const Resource *resource)
       return PIPE_FORMAT_NONE;
    enum pipe_format client = FormatTranslate(resource->Format, false);
    return client != resource->resource->format ? client : PIPE_FORMAT_NONE;
+}
+
+/* CPU data for a window surface arrives in the runtime's format, which has
+ * other bits than the 8-bit storage when it is half float or 10-bit. The other
+ * formats of such a surface (sRGB, X8) share the storage's bytes. */
+static bool
+AgxD3d10WindowSurfaceUpload(const Resource *resource, enum pipe_format *client,
+                            enum pipe_format *stored)
+{
+   switch (resource->presentation ? resource->runtime_format : DXGI_FORMAT_UNKNOWN) {
+   case DXGI_FORMAT_R16G16B16A16_FLOAT: *client = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
+   case DXGI_FORMAT_R10G10B10A2_UNORM: *client = PIPE_FORMAT_R10G10B10A2_UNORM; break;
+   default: return false;
+   }
+   *stored = AgxD3d10PresentedStorageFormat(resource->Format, resource->runtime_format);
+   static volatile LONG receipts;
+   if (!receipts && InterlockedIncrement(&receipts) == 1) {
+      const UINT values[4] = {(UINT)resource->runtime_format, (UINT)resource->Format,
+         resource->resource->width0, resource->resource->height0};
+      AgxD3d10WindowsDiagnostic("measure-window-surface-upload", S_OK, values, 4u);
+   }
+   return true;
 }
 
 static HRESULT
@@ -5135,6 +5349,55 @@ AgxD3d10CopyRawFormat(const Resource *source, const Resource *destination,
    }
 }
 
+/* A copy between an opened swap chain buffer (8-bit storage, see
+ * AgxD3d10PresentedStorageFormat) and a resource of the swap chain's own
+ * format. The runtime admits only copies inside one cast family, so a pair
+ * that differs here is such a buffer. Copying the stored bits is impossible
+ * and refusing the copy costs the opener (DWM) its device: convert. */
+static bool
+AgxD3d10PresentedCopyFormats(const Resource *source, const Resource *destination,
+                             enum pipe_format *read, enum pipe_format *write)
+{
+   const bool sourceOpened = source->presentation &&
+      !(source->bind_flags & D3D10_DDI_BIND_PRESENT);
+   const bool destinationOpened = destination->presentation &&
+      !(destination->bind_flags & D3D10_DDI_BIND_PRESENT);
+   if (sourceOpened == destinationOpened) return false;
+   const Resource *other = sourceOpened ? destination : source;
+   enum pipe_format otherFormat;
+   DXGI_FORMAT view;
+   switch (AgxD3d10WindowsCastParent(other->Format, NULL)) {
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+      view = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      otherFormat = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+      view = DXGI_FORMAT_R10G10B10A2_UNORM;
+      otherFormat = PIPE_FORMAT_R10G10B10A2_UNORM; break;
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS: /* the bytes, the X byte included */
+      view = DXGI_FORMAT_B8G8R8X8_UNORM;
+      otherFormat = PIPE_FORMAT_B8G8R8A8_UNORM; break;
+   default: return false;
+   }
+   enum pipe_format storage = AgxD3d10PresentedStorageFormat(
+      sourceOpened ? source->Format : destination->Format, view);
+   if (storage == PIPE_FORMAT_NONE) return false;
+   if (view == DXGI_FORMAT_B8G8R8X8_UNORM) storage = PIPE_FORMAT_B8G8R8A8_UNORM;
+   *read = sourceOpened ? storage : otherFormat;
+   *write = sourceOpened ? otherFormat : storage;
+   return true;
+}
+
+/* The first copies of a process only: DWM can copy on every frame. */
+static void
+AgxD3d10PresentedCopyReceipt(const Resource *source, const Resource *destination,
+                             UINT width, UINT height)
+{
+   static volatile LONG receipts;
+   if (receipts >= 16 || InterlockedIncrement(&receipts) > 16) return;
+   const UINT values[4] = {(UINT)source->Format, (UINT)destination->Format, width, height};
+   AgxD3d10WindowsDiagnostic("measure-presented-copy", S_OK, values, 4u);
+}
+
 /* EXP1030: CPU Map/Unmap of a texture needs only a known texel layout.
  * EXP1029 text probe: Map of a dynamic A8 glyph texture returned
  * E_INVALIDARG, so Direct2D/DirectWrite text never reached the GPU.
@@ -5356,7 +5619,13 @@ AgxD3d10ResourceWithinRequiredLimits(
          SetError(hDevice, E_FAIL);
          return;
       }
-      pResource->Format = pCreateResource->Format;
+      /* A shared surface without PRESENT is viewed like an opened one, by its
+       * storage format (presentation_window_surface_format). */
+      pResource->Format = (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) ?
+         pCreateResource->Format : (DXGI_FORMAT)AgxD3d10WindowsPresentationFormat(
+            pResource->presentation);
+      if (!(pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT))
+         pResource->runtime_format = pCreateResource->Format;
       pResource->MipLevels = 1;
       pResource->NumSubResources = 1;
       return;
@@ -5660,12 +5929,15 @@ AgxD3d10ResourceWithinRequiredLimits(
     * and sample count; formats of one copy group. Copy every subresource. */
    enum pipe_format raw = dst && src ?
       AgxD3d10CopyRawFormat(source, destination, src, dst) : PIPE_FORMAT_NONE;
+   enum pipe_format readFormat = raw, writeFormat = raw;
+   bool convert = raw == PIPE_FORMAT_NONE && dst && src &&
+      AgxD3d10PresentedCopyFormats(source, destination, &readFormat, &writeFormat);
    bool compressed = dst && src && src->format == dst->format &&
       util_format_is_compressed(src->format);
    bool blockCopy = dst && src &&
       AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
-   if (!dst || !src || (raw==PIPE_FORMAT_NONE && !compressed && !blockCopy) ||
+   if (!dst || !src || (raw==PIPE_FORMAT_NONE && !convert && !compressed && !blockCopy) ||
        dst->target!=src->target || dst->target==PIPE_BUFFER ||
        (blockCopy ? !AgxD3d10WholeBlockCopy(src, dst) :
         (dst->width0!=src->width0 || dst->height0!=src->height0)) ||
@@ -5684,7 +5956,8 @@ AgxD3d10ResourceWithinRequiredLimits(
       SetError(hDevice, E_NOTIMPL); return;
    }
    HRESULT result;
-   if (destination->presentation && source->presentation) {
+   if (convert) AgxD3d10PresentedCopyReceipt(source, destination, src->width0, src->height0);
+   if (destination->presentation && source->presentation && !convert) {
       /* Whole subresource to whole subresource; the sizes are equal here. */
       result=AgxD3d10WindowsPresentationBlt(device->windows,
          destination->presentation,NULL,source->presentation,NULL);
@@ -5717,14 +5990,14 @@ AgxD3d10ResourceWithinRequiredLimits(
                continue;
             }
             struct pipe_blit_info info={};
-            info.src.resource=src;info.src.format=raw;info.src.level=level;
-            info.dst.resource=dst;info.dst.format=raw;info.dst.level=level;
+            info.src.resource=src;info.src.format=readFormat;info.src.level=level;
+            info.dst.resource=dst;info.dst.format=writeFormat;info.dst.level=level;
             info.src.box.z=info.dst.box.z=(int)layer;
             info.src.box.width=info.dst.box.width=u_minify(src->width0,level);
             info.src.box.height=info.dst.box.height=u_minify(src->height0,level);
             info.src.box.depth=info.dst.box.depth=
                dst->target==PIPE_TEXTURE_3D ? u_minify(src->depth0,level) : 1;
-            info.mask=util_format_get_mask(raw);info.filter=PIPE_TEX_FILTER_NEAREST;
+            info.mask=util_format_get_mask(writeFormat);info.filter=PIPE_TEX_FILTER_NEAREST;
             device->pipe->blit(device->pipe,&info);
          }
       }
@@ -5777,6 +6050,9 @@ AgxD3d10ResourceWithinRequiredLimits(
    unsigned dstLevel = DstSubResource % destination->MipLevels;
    unsigned dstLayer = DstSubResource / destination->MipLevels;
    enum pipe_format raw = AgxD3d10CopyRawFormat(source, destination, src, dst);
+   enum pipe_format readFormat = raw, writeFormat = raw;
+   bool convert = raw == PIPE_FORMAT_NONE &&
+      AgxD3d10PresentedCopyFormats(source, destination, &readFormat, &writeFormat);
    bool compressed = src->format == dst->format && util_format_is_compressed(src->format);
    bool blockCopy = AgxD3d10BlockCopyCompatible(source->Format, destination->Format) &&
       util_format_get_blocksize(src->format) == util_format_get_blocksize(dst->format);
@@ -5801,10 +6077,14 @@ AgxD3d10ResourceWithinRequiredLimits(
       AgxD3d10CopyBlockAxis(srcH, dstH,
          util_format_get_blockheight(src->format), util_format_get_blockheight(dst->format),
          top, bottom, DstY, &copyH, &dstCopyH);
-   bool valid = (raw != PIPE_FORMAT_NONE || compressed || blockCopy) &&
+   bool valid = (raw != PIPE_FORMAT_NONE || convert || compressed || blockCopy) &&
       AgxD3d10CopyTargetFamily(src->target) &&
       AgxD3d10CopyTargetFamily(src->target) == AgxD3d10CopyTargetFamily(dst->target) &&
-      src->nr_samples <= 1 && dst->nr_samples <= 1 &&
+      /* a multisampled subresource is only copied whole, at its count */
+      MAX2(src->nr_samples, 1) == MAX2(dst->nr_samples, 1) &&
+      (src->nr_samples <= 1 ||
+       (!compressed && !blockCopy && !left && !top && !DstX && !DstY &&
+        right == srcW && bottom == srcH && srcW == dstW && srcH == dstH)) &&
       back <= srcD &&
       (blockCopy ? blockBox :
        (right <= srcWa && bottom <= srcHa &&
@@ -5840,8 +6120,9 @@ AgxD3d10ResourceWithinRequiredLimits(
          dst->target==PIPE_TEXTURE_3D ? DstZ : dstLayer,src,srcLevel,&box);
    } else {
    struct pipe_blit_info info={};
-   info.src.resource=src;info.src.format=raw;info.src.level=srcLevel;
-   info.dst.resource=dst;info.dst.format=raw;info.dst.level=dstLevel;
+   if (convert) AgxD3d10PresentedCopyReceipt(source, destination, right-left, bottom-top);
+   info.src.resource=src;info.src.format=readFormat;info.src.level=srcLevel;
+   info.dst.resource=dst;info.dst.format=writeFormat;info.dst.level=dstLevel;
    info.src.box.x=(int)left;info.src.box.y=(int)top;
    info.src.box.z=(int)(src->target==PIPE_TEXTURE_3D ? front : srcLayer);
    info.dst.box.x=(int)DstX;info.dst.box.y=(int)DstY;
@@ -5849,7 +6130,7 @@ AgxD3d10ResourceWithinRequiredLimits(
    info.src.box.width=info.dst.box.width=(int)(right-left);
    info.src.box.height=info.dst.box.height=(int)(bottom-top);
    info.src.box.depth=info.dst.box.depth=(int)(back-front);
-   info.mask=util_format_get_mask(raw);info.filter=PIPE_TEX_FILTER_NEAREST;
+   info.mask=util_format_get_mask(writeFormat);info.filter=PIPE_TEX_FILTER_NEAREST;
    device->pipe->blit(device->pipe,&info);
    }
    device->pipe->flush(device->pipe,NULL,0);
@@ -5988,6 +6269,8 @@ AgxD3d10ResourceWithinRequiredLimits(
       (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) ?
        AgxD3d10WindowsTryFlushRetire(device->windows) :
        AgxD3d10WindowsFlushRetire(device->windows);
+   if (SUCCEEDED(status) && (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT))
+      status = AgxD3d10WindowsTryMapReady(device->windows, resource->resource);
    if (FAILED(status)) { SetError(hDevice, status); return; }
    struct pipe_box box;
    unsigned level = 0;
@@ -6130,15 +6413,19 @@ AgxD3d10ResourceWithinRequiredLimits(
       if (pDstBox->right <= pDstBox->left || pDstBox->bottom <= pDstBox->top ||
           pDstBox->back <= pDstBox->front)
          return;
-      if (pDstBox->right > width || pDstBox->bottom > height || pDstBox->back > depth) {
+      /* As in ResourceCopyRegion (C72): the box of a block-compressed level
+       * covers whole blocks, 4x4 for a 2x2 or 1x1 level. */
+      if (pDstBox->right > AgxD3d10CopyExtent(width, util_format_get_blockwidth(dst->format)) ||
+          pDstBox->bottom > AgxD3d10CopyExtent(height, util_format_get_blockheight(dst->format)) ||
+          pDstBox->back > depth || pDstBox->left >= width || pDstBox->top >= height) {
          SetError(hDevice, E_INVALIDARG);
          return;
       }
       box.x = pDstBox->left;
       box.y = pDstBox->top;
       box.z = pDstBox->front + layer;
-      box.width = pDstBox->right - pDstBox->left;
-      box.height = pDstBox->bottom - pDstBox->top;
+      box.width = MIN2((unsigned)pDstBox->right, width) - pDstBox->left;
+      box.height = MIN2((unsigned)pDstBox->bottom, height) - pDstBox->top;
       box.depth = pDstBox->back - pDstBox->front;
    } else {
       box.x = 0;
@@ -6160,9 +6447,11 @@ AgxD3d10ResourceWithinRequiredLimits(
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
-   enum pipe_format client = AgxD3d10ClientFormat(resource);
+   enum pipe_format client = AgxD3d10ClientFormat(resource), stored = dst->format;
+   if (client == PIPE_FORMAT_NONE)
+      AgxD3d10WindowSurfaceUpload(resource, &client, &stored);
    for (int z = 0; client != PIPE_FORMAT_NONE && z < box.depth; ++z) {
-      if (!util_format_translate(dst->format,
+      if (!util_format_translate(stored,
              (uint8_t *)map + z * transfer->layer_stride, transfer->stride, 0, 0,
              client, (const uint8_t *)pSysMemUP + z * DepthPitch, RowPitch, 0, 0,
              box.width, box.height))
@@ -6322,6 +6611,15 @@ AgxD3d10ResourceWithinRequiredLimits(
     replace_function_body('src/gallium/frontends/d3d10umd/InputAssembly.cpp','IaSetIndexBuffer','''   Device *pDevice = CastDevice(hDevice);
    Resource *resource = CastResource(hBuffer);
    if (!resource) {
+      pipe_resource_reference(&pDevice->index_buffer, NULL);
+      pDevice->index_size = 0;
+      pDevice->restart_index = 0;
+      pDevice->ib_offset = 0;
+      return;
+   }
+   if (Offset >= resource->logical_bytes) {
+      /* No index lies in the buffer, so every index reads 0, as with none
+       * bound (a ring buffer filled to its end is bound like this). */
       pipe_resource_reference(&pDevice->index_buffer, NULL);
       pDevice->index_size = 0;
       pDevice->restart_index = 0;
