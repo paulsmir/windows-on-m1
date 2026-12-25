@@ -98,7 +98,8 @@ int main() {
         q->Shutdown();
         CHECK(maps.size() == 40 && compiles.size() == 40);
         for (auto &x : p) CHECK(x.mapped == 1 && x.compiled == 1);
-        CHECK(compiles[1] == &p[0] || compiles[0] == &p[0]);
+        // oldest first; the other worker may overtake the one that has p[0]
+        CHECK(compiles[0] == &p[0] || compiles[0] == &p[1]);
     }
     { // bounded
         auto q = std::make_unique<Queue>();

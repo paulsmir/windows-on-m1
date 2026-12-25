@@ -27,6 +27,7 @@ extern void (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);
  * owner association. The owner sets the hook (defined in every build). */
 #endif
 void (*AgxWin32BoTimeHook)(unsigned mib, unsigned cls, unsigned create_us, unsigned bind_us, unsigned associate_us);
+void (*AgxWin32BoPressureHook)(unsigned attempts, unsigned waits, unsigned us, unsigned pages, unsigned served);
 /* BO census (receipt-only; agx_win32_asahi_bo.h). Defined in every build. */
 unsigned (*AgxWin32BoCensusHook)(unsigned event, uint32_t *values, unsigned count);
 #include <stdarg.h>
@@ -486,6 +487,40 @@ static int pressure_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned attempt,int64_t st
   AgxWin32PerfNote("BO map pressure retry");
   return 1;
 }
+/* What can be destroyed now: refused releases, then idle cache entries. */
+static unsigned create_reclaim(AGX_WIN32_ASAHI_BACKEND *b) {
+  const unsigned live=b->LiveBos;
+  AgxWin32AsahiDrainPendingVa(b);
+  const unsigned drained=live-b->LiveBos;
+  return drained+cache_reclaim(b);
+}
+/* A refused creation: 1 when trying again is worth it, until `deadline`.
+ * Memory that our own submissions hold comes back when they end, so the oldest
+ * is waited for, one at a time, until something could be destroyed. The fence
+ * wait of the runtime has no timeout: completion is polled, and a submission
+ * is retired only when it has ended. Else a short sleep as in pressure_retry:
+ * a destruction may return before Windows has reclaimed the memory
+ * (D3DDDICB_DESTROYALLOCATION2FLAGS, SynchronousDestroy FALSE), and the kernel
+ * driver sees no destruction of this process while it waits itself. Never
+ * after a backend fault. */
+static int create_retry(AGX_WIN32_ASAHI_BACKEND *b,unsigned attempt,int64_t deadline,unsigned *waits) {
+  if(b->Failed || b->Closing || b->Gpuva.Terminal ||
+     attempt>=AGX_WIN32_PRESSURE_ATTEMPTS || os_time_get_nano()>=deadline) return 0;
+  unsigned released=create_reclaim(b);
+  while(!released && !b->Failed && !b->Closing) {
+    const uint64_t oldest=b->Gpuva.OlderCount ? b->Gpuva.Older[0].Fence :
+        b->Gpuva.Held ? b->Gpuva.RenderFence : 0u;
+    if(!oldest) break;
+    while(!AgxWin32GpuvaComplete(&b->Gpuva,oldest) && os_time_get_nano()<deadline) os_time_sleep(1000);
+    if(!AgxWin32GpuvaComplete(&b->Gpuva,oldest) || !AgxWin32GpuvaRetire(&b->Gpuva,oldest)) break;
+    ++*waits;
+    released=create_reclaim(b);
+  }
+  if(b->Failed || b->Closing || b->Gpuva.Terminal) return 0;
+  if(!released) os_time_sleep((int64_t)2000<<attempt);
+  AgxWin32PerfNote("BO create pressure retry");
+  return 1;
+}
 /* The bind gives back its own VA on a clean refusal; only a Terminal space
  * leaves the mapping uncertain. */
 static int gpuva_bind_pressure(AGX_WIN32_ASAHI_BACKEND *b,struct windows_bo *bo,
@@ -576,14 +611,25 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
   AGX_WIN32_NATIVE_DEVICE_RESULT created=
       AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
 #ifdef APPLE_AGX_GPUVA_WINSYS
-  /* Asahi also releases its BO cache on allocation failure. Retry once,
-   * only after a clean callback refusal and real reclamation. A retained
-   * rollback resource or backend fault must keep the fail-closed path. */
-  if(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live &&
-     !b->Failed && !b->Closing && cache_reclaim(b) && !b->Failed && !b->Closing) {
-    AgxWin32PerfNote("BO cache pressure retry");
-    created=AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
+  /* Asahi also releases its BO cache on allocation failure. Retry only after
+   * a clean callback refusal (create_retry). A retained rollback resource or
+   * backend fault must keep the fail-closed path. */
+  unsigned attempts=0,waits=0;
+  if(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live) {
+    /* From here: the kernel may have waited two seconds before it refused. */
+    const int64_t refused=os_time_get_nano(),deadline=refused+
+        (refused<b->CreateShortUntil ? AGX_WIN32_CREATE_RETRY_SHORT_NS : AGX_WIN32_CREATE_RETRY_NS);
+    while(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live &&
+          create_retry(b,attempts,deadline,&waits)) {
+      ++attempts;
+      created=AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
+    }
+    b->CreateShortUntil=created==AgxWin32NativeDeviceSuccess ? 0 :
+        os_time_get_nano()+AGX_WIN32_CREATE_SHORT_WINDOW_NS;
   }
+  if(attempts && AgxWin32BoPressureHook)
+    AgxWin32BoPressureHook(attempts,waits,(unsigned)((os_time_get_nano()-timed_start)/1000),
+        (unsigned)(bytes>>12),created==AgxWin32NativeDeviceSuccess);
 #endif
   if(created!=AgxWin32NativeDeviceSuccess) {
 #ifdef APPLE_AGX_GPUVA_WINSYS

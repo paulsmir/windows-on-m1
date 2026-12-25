@@ -42,6 +42,7 @@ typedef struct {
     ULONGLONG LeaseZeroCount, LeaseZeroUs, LeaseZeroSkips;
     ULONGLONG LastLargeReserveMs; /* rc88 prefill trigger */
     ADMISSION_POOL_PRESSURE Pressure; /* rc104 floor wait */
+    ULONGLONG HoldUntilMs;
     ULONGLONG ReservedAllocations;
     BOOLEAN StageExact; /* rc104: the worker asks for an exact receipt */
     ULONGLONG BaseGranules, HeadroomRefusals; /* rc109 headroom floor */
@@ -103,6 +104,10 @@ static void AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *ctx) {
 static unsigned sleeps, refs;
 static ULONGLONG clear_low_at, slept_ms, set_high_at;
 static int stop_after_sleeps;
+/* Another process ends promises while a creation waits: at this sleep,
+ * drop_granules go through the real Unreserve (outside the pool lock). */
+static unsigned drop_at_sleep, drop_granules;
+static void drop_promises(void);
 ULONGLONG AdmissionPoolPressureSleep(PKEVENT high_event, ULONGLONG ms) {
     assert(!locked && high_event == &high && ms != 0 && ms <= 50);
     ++sleeps;
@@ -111,6 +116,7 @@ ULONGLONG AdmissionPoolPressureSleep(PKEVENT high_event, ULONGLONG ms) {
     if (clear_low_at && now >= clear_low_at) low = 0;
     if (set_high_at && now >= set_high_at) high = 1;
     if (stop_after_sleeps && sleeps == (unsigned)stop_after_sleeps) pool.Stopping = 1;
+    if (drop_at_sleep && sleeps == drop_at_sleep) drop_promises();
     return ms;
 }
 __attribute__((unused)) static void ObReferenceObject(PKEVENT event) { assert(event); ++refs; }
@@ -122,6 +128,9 @@ static int strict_floor;
 #define AdmissionPoolReadyDrain(p, keep) ((void)(p), (void)(keep))
 #define AdmissionPoolAheadPressureLocked(p) ((void)(p))
 #include "pool_policy.inc"
+static void drop_promises(void) {
+    AdmissionMemoryPoolUnreserve(&context, drop_granules * G);
+}
 
 static ADMISSION_POOL_SLAB *new_slab(void *opaque) {
     (void)opaque;
@@ -184,6 +193,7 @@ static void reset(void) {
     /* The pre-rc104 contract (Wom1PoolPressureWaitMs=0) unless a test opts in. */
     memset(&pool.Pressure, 0, sizeof(pool.Pressure));
     sleeps = refs = 0; clear_low_at = slept_ms = set_high_at = 0; stop_after_sleeps = 0;
+    drop_at_sleep = drop_granules = 0;
     /* No extension (the pre-rc109 segment) unless a test opts in. */
     pool.BaseGranules = N;
     strict_floor = 0;
@@ -673,11 +683,21 @@ static void test_pressure_wait_budget_and_fast_fail(void) {
     assert(pool.Pressure.TimedOut == 1 && pool.Pressure.Waits == 1);
     assert(pool.Slabs.Reserved == 32 && allocations == 1);
     assert(pool.Pressure.FastFailUntilMs == now + ADMISSION_POOL_PRESSURE_FAST_FAIL_MS);
-    assert(!AdmissionMemoryPoolReserve(&context, G));
-    assert(sleeps == 40 && pool.Pressure.FastFails == 1);
+    /* Inside the window a creation waits one step, the window has
+     * WINDOW_STEPS of them, and none of that prolongs the window. */
+    {
+        const ULONGLONG until = pool.Pressure.FastFailUntilMs;
+        for (unsigned i = 0; i != ADMISSION_POOL_PRESSURE_WINDOW_STEPS + 3; ++i)
+            assert(!AdmissionMemoryPoolReserve(&context, G));
+        assert(sleeps == 40 + ADMISSION_POOL_PRESSURE_WINDOW_STEPS);
+        assert(pool.Pressure.WindowWaits == ADMISSION_POOL_PRESSURE_WINDOW_STEPS);
+        assert(pool.Pressure.FastFails == 3 && pool.Pressure.TimedOut == 1);
+        assert(pool.Pressure.FastFailUntilMs == until && allocations == 1);
+    }
     low = 0;                                   /* recovered inside the window */
     assert(AdmissionMemoryPoolReserve(&context, 32 * G));
-    assert(sleeps == 40 && allocations == 2);
+    assert(allocations == 2);
+    sleeps = 40;
     low = 1; now += ADMISSION_POOL_PRESSURE_FAST_FAIL_MS;
     clear_low_at = now + 100;                  /* window over: waits again */
     assert(AdmissionMemoryPoolReserve(&context, 32 * G));
@@ -702,6 +722,77 @@ static void test_pressure_wait_budget_and_fast_fail(void) {
     assert(!AdmissionMemoryPoolReserve(&context, 32 * G));
     assert(sleeps == 3 && !refs && pool.Pressure.TimedOut == 1);
     pool.Stopping = 0;
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * EXP3286 o3319: the user driver freed 19.4 MiB after a refusal and its 1.4
+ * MiB retry was refused again, because the emptied slabs went back to Windows
+ * at once and LowMemory forbids taking them again. Slabs freed after a
+ * refusal stay up to the refused size, for a bounded time; no page is taken. */
+static void test_refused_size_is_held(void) {
+    reset();
+    strict_floor = 1;
+    pool.Pressure.BudgetMs = 50;
+    assert(AdmissionMemoryPoolReserve(&context, 128 * G));
+    pool.Slabs.ReserveCap = 256;
+    high = 0; low = 1;
+    assert(!AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(pool.Slabs.Stats.Slabs == 4 && allocations == 4);
+    AdmissionMemoryPoolUnreserve(&context, 96 * G);
+    assert(pool.Slabs.Stats.Slabs == 2);       /* one promised, one held */
+    assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(allocations == 4 && pool.Slabs.Stats.Slabs == 2);
+    /* Served: the next surplus is not held. */
+    AdmissionMemoryPoolUnreserve(&context, 32 * G);
+    assert(pool.Slabs.Stats.Slabs == 1);
+    /* Not served: the periodic worker gives it back once the time is over. */
+    assert(!AdmissionMemoryPoolReserve(&context, 32 * G));
+    AdmissionMemoryPoolUnreserve(&context, 32 * G);
+    assert(pool.Slabs.Stats.Slabs == 1 && pool.Slabs.Reserved == 0);
+    worker_tick();
+    assert(pool.Slabs.Stats.Slabs == 1);
+    now += ADMISSION_POOL_HOLD_MS;
+    worker_tick();
+    assert(pool.Slabs.Stats.Slabs == 0 && !pool.Slabs.HoldSlots);
+    /* A refusal past the cap holds nothing: it could not be served by it. */
+    low = 0;
+    pool.Slabs.ReserveCap = ADMISSION_POOL_HOLD_MAX_GRANULES * 2;
+    assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+    low = 1;
+    assert(!AdmissionMemoryPoolReserve(&context, (ADMISSION_POOL_HOLD_MAX_GRANULES + 1) * G));
+    assert(!pool.Slabs.HoldSlots);
+    /* The kill switch restores the old return at once. */
+    pool.Pressure.BudgetMs = 0;
+    assert(!AdmissionMemoryPoolReserve(&context, 32 * G));
+    AdmissionMemoryPoolUnreserve(&context, 32 * G);
+    assert(!pool.Slabs.HoldSlots && pool.Slabs.Stats.Slabs == 0);
+}
+
+/* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
+ * A creation that waits must take the backing of a promise that ended, also
+ * while LowMemory stays set and inside the window after a timeout. */
+static void test_wait_takes_a_dropped_promise(void) {
+    reset();
+    strict_floor = 1;
+    pool.Pressure.BudgetMs = 2000;
+    assert(AdmissionMemoryPoolReserve(&context, 128 * G));
+    pool.Slabs.ReserveCap = 256;
+    high = 0; low = 1;
+    drop_at_sleep = 3; drop_granules = 32;
+    assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+    assert(sleeps == 3 && allocations == 4 && pool.Slabs.Reserved == 128);
+    assert(pool.Pressure.Recovered == 1 && pool.Pressure.DropRetries == 1);
+    assert(pool.Slabs.Stats.FloorRefusals == 1 && !refs && !locked);
+    drop_at_sleep = 0;
+    assert(!AdmissionMemoryPoolReserve(&context, 32 * G)); /* opens the window */
+    {
+        const ULONGLONG until = pool.Pressure.FastFailUntilMs;
+        drop_at_sleep = sleeps + 1;
+        assert(AdmissionMemoryPoolReserve(&context, 32 * G));
+        assert(allocations == 4 && pool.Pressure.DropRetries == 2);
+        /* The memory state did not change: the window stays. */
+        assert(pool.Pressure.FastFailUntilMs == until && until > now);
+    }
 }
 
 /* WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
@@ -813,6 +904,8 @@ int main(void) {
     test_pressure_wait_recovers();
     test_pressure_wait_budget_and_fast_fail();
     test_pressure_kill_switch();
+    test_refused_size_is_held();
+    test_wait_takes_a_dropped_promise();
     AdmissionPoolSlabDrain(&pool.Slabs);
     return 0;
 }

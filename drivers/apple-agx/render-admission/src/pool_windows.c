@@ -445,6 +445,7 @@ typedef struct _ADMISSION_POOL_RUNTIME {
    * and receipt staging: the pressure counters last staged, the slabs last
    * staged, and a request from the periodic worker to stage exact values. */
   ADMISSION_POOL_PRESSURE Pressure;
+  ULONGLONG HoldUntilMs; /* end of Slabs.HoldSlots */
   ULONGLONG ReservedAllocations;
   ULONGLONG StagedPressure, StagedSlabs;
   BOOLEAN StageExact;
@@ -983,6 +984,8 @@ static VOID AdmissionPoolAheadPressureLocked(ADMISSION_POOL_RUNTIME *Pool) {
  * and empty-slab cache: Reclaim still enforces owner/pin/paging/sequence and
  * broker-unmap safety, and slab trimming still preserves promised backing. */
 static VOID AdmissionPoolReclaimLocked(ADMISSION_POOL_RUNTIME *Pool) {
+  if (Pool->Slabs.HoldSlots != 0ULL && AdmissionPoolNowMs() >= Pool->HoldUntilMs)
+    AdmissionPoolSlabHold(&Pool->Slabs, 0ULL);
   if (!AdmissionPoolShouldReclaim(Pool)) {
     (void)AdmissionPoolDemandReclaimAged(&Pool->Demand, AdmissionPoolNowMs());
   } else {
@@ -1114,6 +1117,9 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     receipt.PolicyCpuOnlyMiB = pool->Policy.CpuOnlyMiB;
     receipt.PolicyFlags = pool->PolicyFlags;
     receipt.HeadroomRefusals = pool->HeadroomRefusals;
+    receipt.HoldBytes = pool->Slabs.HoldSlots * ADMISSION_POOL_DEMAND_GRANULE;
+    receipt.PressureWindowWaits = pool->Pressure.WindowWaits;
+    receipt.PressureDropRetries = pool->Pressure.DropRetries;
     pool->StagedPressure = pressure;
     pool->StagedSlabs = pool->Slabs.Stats.Slabs;
     pool->StagedGranules = stats->CommittedGranules;
@@ -1122,7 +1128,7 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolUnlock(ADMISSION_CONTEXT *Context
     pool->StagedNativeBytes = pool->NativeStagingBytes;
   }
   /* Idle granules and cached empty slabs wait for the periodic reclaim. */
-  if ((pool->Demand.Candidates != 0u ||
+  if ((pool->Demand.Candidates != 0u || pool->Slabs.HoldSlots != 0u ||
        AdmissionPoolSlabHasSurplus(&pool->Slabs, ADMISSION_POOL_SPARE_SLABS)) &&
       InterlockedCompareExchange(&pool->Stopping, 0, 0) == 0 &&
       InterlockedCompareExchange(&pool->TimerArmed, 1, 0) == 0) {
@@ -1700,6 +1706,13 @@ static VOID AdmissionPoolAheadExport(ADMISSION_CONTEXT *Context, HANDLE Key) {
   (void)ZwSetValueKey(Key, &name, 0u, REG_BINARY, events, sizeof(events));
 }
 
+/* rc104: the refusals that wait for the memory manager (rc109: also the
+ * headroom floor of an enlarged segment, which waits for HighMemory). */
+static BOOLEAN AdmissionPoolPressureWaits(ULONG Reason) {
+  return Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY ||
+         Reason == ADMISSION_POOL_REFUSAL_HEADROOM;
+}
+
 /* One reservation attempt (the whole pre-rc104 AdmissionMemoryPoolReserve).
  * *Reason: the refusal reason, ADMISSION_POOL_REFUSAL_NONE when reserved. */
 static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
@@ -1748,6 +1761,12 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
     pool->LastReserveFailure.CommittedBytes =
         pool->Demand.Stats.CommittedGranules * ADMISSION_POOL_DEMAND_GRANULE;
     *Reason = pool->LastReserveFailure.Reason;
+    /* What the caller frees now is for this request: keep it a while. */
+    if (AdmissionPoolPressureWaits(*Reason) && pool->Pressure.BudgetMs != 0ULL &&
+        granules <= ADMISSION_POOL_HOLD_MAX_GRANULES) {
+      AdmissionPoolSlabHold(&pool->Slabs, granules);
+      pool->HoldUntilMs = AdmissionPoolNowMs() + ADMISSION_POOL_HOLD_MS;
+    }
   } else {
     ++pool->ReservedAllocations;
   }
@@ -1762,13 +1781,6 @@ static BOOLEAN AdmissionPoolReserveOnce(ADMISSION_CONTEXT *Context,
     pool->LastLargeReserveMs = pool->LastReserveMs;
   AdmissionMemoryPoolUnlock(Context);
   return reserved;
-}
-
-/* rc104: the refusals that wait for the memory manager (rc109: also the
- * headroom floor of an enlarged segment, which waits for HighMemory). */
-static BOOLEAN AdmissionPoolPressureWaits(ULONG Reason) {
-  return Reason == ADMISSION_POOL_REFUSAL_LOW_MEMORY ||
-         Reason == ADMISSION_POOL_REFUSAL_HEADROOM;
 }
 
 /* rc104: sampled without the pool lock on a referenced event. */
@@ -1800,23 +1812,34 @@ static ULONGLONG AdmissionPoolPressureSleep(PKEVENT HighMemory, ULONGLONG Ms) {
  * slab is taken while LowMemory is set, and a still-set LowMemory is not
  * retried (one FloorRefusal per dip, not per step). rc109: a headroom
  * refusal (growth past the default share without HighMemoryCondition) waits
- * the same way and is retried once HighMemory is set. Other refusals
+ * the same way and is retried once HighMemory is set. Either is also retried
+ * when ended promises cover it: that takes no slab. No driver lock is held in
+ * the wait. dxgkrnl calls this DDI at synchronization level zero: other
+ * processes (DWM, the display path) enter the driver meanwhile, other threads
+ * of the calling process do not, so its own frees show only in its next
+ * creation (AdmissionPoolSlabHold keeps them for it). Other refusals
  * (backing, no signal, arithmetic) never wait. Microsoft (DxgkDdiCreateAllocation):
  * STATUS_NO_MEMORY only when memory the call needs cannot be allocated. */
 _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
     ADMISSION_CONTEXT *Context, ULONGLONG Bytes) {
   ADMISSION_POOL_RUNTIME *pool;
   ULONG reason = ADMISSION_POOL_REFUSAL_NONE;
-  ULONGLONG charged = 0ULL, wall = 0ULL, step;
+  ULONGLONG charged = 0ULL, wall = 0ULL, grant = 0ULL, step;
   PKEVENT high = NULL, low = NULL;
+  int granted = 0, inWindow = 0;
+  BOOLEAN dropped = FALSE;
   BOOLEAN reserved = AdmissionPoolReserveOnce(Context, Bytes, &reason);
   if (reserved || !AdmissionPoolPressureWaits(reason)) return reserved;
   for (;;) {
     if (AdmissionMemoryPoolLock(Context) == NULL) break;
     pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+    if (!granted) {
+      grant = AdmissionPoolPressureGrant(&pool->Pressure, AdmissionPoolNowMs(),
+                                         &inWindow);
+      granted = 1;
+    }
     step = InterlockedCompareExchange(&pool->Stopping, 0, 0) != 0 ? 0ULL :
-        AdmissionPoolPressureNextWait(&pool->Pressure, AdmissionPoolNowMs(),
-                                      charged);
+        AdmissionPoolPressureNextWait(grant, charged);
     if (step != 0ULL && low == NULL && pool->LowMemory != NULL) {
       /* Hold the events across the unlocked wait. */
       low = pool->LowMemory;
@@ -1828,8 +1851,17 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
     if (step == 0ULL || low == NULL) break;
     wall += AdmissionPoolPressureSleep(high, step);
     charged += step;
+    dropped = FALSE;
+    if (AdmissionMemoryPoolLock(Context) == NULL) break;
+    pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
+    dropped = AdmissionPoolSlabMissingReserve(&pool->Slabs,
+        (Bytes + ADMISSION_POOL_DEMAND_GRANULE - 1ULL) /
+            ADMISSION_POOL_DEMAND_GRANULE) == 0ULL ? TRUE : FALSE;
+    AdmissionMemoryPoolUnlock(Context);
     /* Retry once the event that refused it has changed. */
-    if (AdmissionPoolPressureEventSet(low) ||
+    if (dropped) {
+      /* Covered by slabs already held. */
+    } else if (AdmissionPoolPressureEventSet(low) ||
         (reason == ADMISSION_POOL_REFUSAL_HEADROOM &&
          !AdmissionPoolPressureEventSet(high)))
       continue;
@@ -1839,7 +1871,7 @@ _Use_decl_annotations_ BOOLEAN AdmissionMemoryPoolReserve(
   if (AdmissionMemoryPoolLock(Context) != NULL) {
     pool = (ADMISSION_POOL_RUNTIME *)Context->PoolDemand;
     AdmissionPoolPressureDone(&pool->Pressure, AdmissionPoolNowMs(), charged,
-                              wall, reserved ? 1 : 0);
+                              wall, inWindow, reserved ? 1 : 0, dropped ? 1 : 0);
     AdmissionMemoryPoolUnlock(Context);
   }
   if (high != NULL) ObDereferenceObject(high);

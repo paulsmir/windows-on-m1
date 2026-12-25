@@ -355,20 +355,28 @@ unsigned long long AdmissionPoolPressureBudget(unsigned long long RequestedMs) {
       RequestedMs : ADMISSION_POOL_PRESSURE_MAX_BUDGET_MS;
 }
 
-unsigned long long AdmissionPoolPressureNextWait(ADMISSION_POOL_PRESSURE *Pressure,
-                                                 unsigned long long NowMs,
-                                                 unsigned long long ChargedMs) {
-  unsigned long long left;
-  if (Pressure == 0 || Pressure->BudgetMs == 0u ||
-      ChargedMs >= Pressure->BudgetMs)
-    return 0u;
-  /* Only a creation that has not waited yet looks at the window: one that
-   * is already waiting keeps its budget. */
-  if (ChargedMs == 0u && NowMs < Pressure->FastFailUntilMs) {
+unsigned long long AdmissionPoolPressureGrant(ADMISSION_POOL_PRESSURE *Pressure,
+                                              unsigned long long NowMs,
+                                              int *InWindow) {
+  *InWindow = 0;
+  if (Pressure == 0 || Pressure->BudgetMs == 0u) return 0u;
+  if (NowMs >= Pressure->FastFailUntilMs) return Pressure->BudgetMs;
+  *InWindow = 1;
+  if (Pressure->WindowStepsLeft == 0u) {
     ++Pressure->FastFails;
     return 0u;
   }
-  left = Pressure->BudgetMs - ChargedMs;
+  --Pressure->WindowStepsLeft;
+  ++Pressure->WindowWaits;
+  return Pressure->BudgetMs < ADMISSION_POOL_PRESSURE_STEP_MS ?
+      Pressure->BudgetMs : ADMISSION_POOL_PRESSURE_STEP_MS;
+}
+
+unsigned long long AdmissionPoolPressureNextWait(unsigned long long GrantMs,
+                                                 unsigned long long ChargedMs) {
+  unsigned long long left;
+  if (ChargedMs >= GrantMs) return 0u;
+  left = GrantMs - ChargedMs;
   return left < ADMISSION_POOL_PRESSURE_STEP_MS ? left :
                                                   ADMISSION_POOL_PRESSURE_STEP_MS;
 }
@@ -376,17 +384,20 @@ unsigned long long AdmissionPoolPressureNextWait(ADMISSION_POOL_PRESSURE *Pressu
 void AdmissionPoolPressureDone(ADMISSION_POOL_PRESSURE *Pressure,
                                unsigned long long NowMs,
                                unsigned long long ChargedMs,
-                               unsigned long long WallMs, int Reserved) {
+                               unsigned long long WallMs, int InWindow,
+                               int Reserved, int Dropped) {
   if (Pressure == 0 || ChargedMs == 0u) return;
   ++Pressure->Waits;
   Pressure->WaitMs += WallMs;
   if (WallMs > Pressure->WaitMsMax) Pressure->WaitMsMax = WallMs;
   if (Reserved) {
     ++Pressure->Recovered;
-    Pressure->FastFailUntilMs = 0u;
-  } else {
+    if (Dropped) ++Pressure->DropRetries;
+    else Pressure->FastFailUntilMs = 0u;
+  } else if (!InWindow) {
     ++Pressure->TimedOut;
     Pressure->FastFailUntilMs = NowMs + ADMISSION_POOL_PRESSURE_FAST_FAIL_MS;
+    Pressure->WindowStepsLeft = ADMISSION_POOL_PRESSURE_WINDOW_STEPS;
   }
 }
 

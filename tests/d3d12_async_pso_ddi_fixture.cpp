@@ -71,7 +71,9 @@ static void AdmissionUmdDiagnostic(const char *stage, HRESULT, const UINT *, UIN
 static std::mutex gate_lock;
 static std::condition_variable gate_changed;
 static bool gate_open = true;
+static void (*on_compile)();
 static void gate(bool open) { std::lock_guard<std::mutex> g(gate_lock); gate_open = open; gate_changed.notify_all(); }
+static std::atomic<bool> gate_mine{false}; // the executing thread passes a closed gate
 static void at_gate() { std::unique_lock<std::mutex> g(gate_lock); gate_changed.wait(g, [] { return gate_open; }); }
 static AgxD3d12PipelineState *of(const UINT *tokens) {
     return reinterpret_cast<AgxD3d12PipelineState *>(reinterpret_cast<uintptr_t>(tokens) - offsetof(AgxD3d12PipelineState, cs));
@@ -96,11 +98,12 @@ static HRESULT compile(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const
     AcquireSRWLockExclusive(&pso->compile_lock);
     if (pso->compiled == S_FALSE) {
         if (!pso->prepared) { (void)(pso->cs_dwords ? (PrepareCompute(pso, root), S_OK) : PrepareGraphics(pso, root)); pso->prepared = 1; }
-        at_gate();
+        if (pool_thread || !gate_mine) at_gate();
         // its buffers: a replay that waited for this thread under the owner's lock would never end
         std::lock_guard<std::recursive_mutex> buffers(static_cast<AGX_D3D12_OWNER *>(device->owner)->lock);
         // an error here must not call the runtime from a worker a destruction waits for, nor be delayed elsewhere
         if (t_ingress_worker != pool_thread) std::abort();
+        if (on_compile) on_compile();
         ++pso->compiles;
         pso->compute.Bindings = pso->graphics.VsBindings = pso->root_views.Count * (pso->bad == 3 ? 3 : 2);
         pso->compiled = pso->bad == 2 ? E_OUTOFMEMORY : S_OK;
@@ -189,6 +192,40 @@ int main() {
         for (auto &x : p) CHECK(x->map_calls <= 1);
         for (auto &x : p) t.destroy(std::move(x));
         CHECK(!allocated);
+    }
+    { // the workers are raised before the execution compiles what nobody started: it may meet their locks there
+        Test t;
+        AgxD3d12CommandList list = {};
+        std::vector<std::unique_ptr<AgxD3d12PipelineState>> p;
+        gate(false);
+        for (UINT i = 0; i < 6; ++i) p.push_back(t.create(i + 1, true));
+        for (auto &x : p) CHECK(t.record(&list, x.get()) == S_OK);
+        static AgxD3d12Device *device;
+        static std::atomic<int> low, own;
+        device = t.device.get();
+        for (;;) { // both workers are in a compile of the list
+            bool mapped = true;
+            for (auto &x : p) mapped = mapped && now(x->maps->done);
+            AcquireSRWLockExclusive(&device->async_pso.lock);
+            const bool busy = mapped && device->async_pso.running[0] && device->async_pso.running[1];
+            ReleaseSRWLockExclusive(&device->async_pso.lock);
+            if (busy) break;
+            std::this_thread::yield();
+        }
+        on_compile = [] {
+            if (pool_thread) return;
+            if (own++) return;
+            AcquireSRWLockExclusive(&device->async_pso.lock);
+            for (UINT i = 0; i < 2; ++i) low += device->async_pso.running[i] && !device->async_pso.raised[i];
+            ReleaseSRWLockExclusive(&device->async_pso.lock);
+        };
+        gate_mine = true;
+        std::thread opener([] { while (!own) std::this_thread::yield(); gate(true); });
+        CHECK(t.execute(&list) == S_OK && own && !low);
+        opener.join();
+        gate_mine = false;
+        on_compile = nullptr;
+        for (auto &x : p) t.destroy(std::move(x));
     }
     { // failures are told: at the record when the program does not translate, else at the execution, and stay
         for (int bad = 1; bad <= 3; ++bad) {

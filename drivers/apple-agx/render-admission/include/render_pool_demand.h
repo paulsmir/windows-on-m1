@@ -111,7 +111,7 @@ typedef struct _ADMISSION_POOL_RESERVE_FAILURE {
   unsigned long long PrivateGranules;
 } ADMISSION_POOL_RESERVE_FAILURE;
 
-#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 15u /* v15: graphics policy */
+#define ADMISSION_POOL_DEMAND_RECEIPT_VERSION 17u /* v17: held slabs */
 #define ADMISSION_POOL_DEMAND_RECEIPT_STEP 256u /* 16 MiB */
 typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned int Version, Bytes, GranuleBytes, LastWindowResult;
@@ -187,6 +187,10 @@ typedef struct _ADMISSION_POOL_DEMAND_RECEIPT {
   unsigned int PoolPercent, PolicyPercent, PolicyMaxPercent, PolicyCpuOnlyMiB;
   unsigned int PolicyFlags, PolicyReserved;
   unsigned long long HeadroomRefusals;
+  /* v17 (v16 was the rejected pool ladder): bytes held now for a refused
+   * creation (ADMISSION_POOL_HOLD_MS), one-step waits inside the FastFail
+   * window, and creations that a dropped promise served while they waited. */
+  unsigned long long HoldBytes, PressureWindowWaits, PressureDropRetries;
 } ADMISSION_POOL_DEMAND_RECEIPT;
 
 /* POOL-PROBE diagnostic receipt Wom1PoolAllocProbe (pool_windows.c,
@@ -452,10 +456,12 @@ unsigned long long AdmissionPoolDemandReclaimAged(ADMISSION_POOL_DEMAND *Pool,
  * waits (backing, missing signal and arithmetic refusals fail at once).
  * BudgetMs bounds the wait of one creation (0: never wait, the pre-rc104
  * behaviour). A creation that waited its whole budget and still failed opens
- * a FastFail window in which later floor refusals do not wait (a doomed
- * workload fails in about one budget, not one budget per creation); the
- * floor is still sampled fresh by every creation, so memory that recovers
- * inside the window is used at once. All calls under the pool lock. */
+ * a FastFail window in which a later floor refusal waits one step at most,
+ * and WINDOW_STEPS of them in the whole window (a doomed workload fails in
+ * about one budget, not one budget per creation); the floor is still sampled
+ * fresh by every creation, so memory that recovers inside the window is used
+ * at once. A waiting creation also retries, without taking a slab, as soon as
+ * ended promises cover it. All calls under the pool lock. */
 #define ADMISSION_POOL_PRESSURE_STEP_MS 50ULL
 /* rc115: growth past the default share allowed while Windows reports
  * neutral memory (neither HighMemory nor LowMemoryCondition set). */
@@ -463,6 +469,13 @@ unsigned long long AdmissionPoolDemandReclaimAged(ADMISSION_POOL_DEMAND *Pool,
 #define ADMISSION_POOL_PRESSURE_DEFAULT_BUDGET_MS 2000ULL
 #define ADMISSION_POOL_PRESSURE_MAX_BUDGET_MS 10000ULL
 #define ADMISSION_POOL_PRESSURE_FAST_FAIL_MS 5000ULL
+#define ADMISSION_POOL_PRESSURE_WINDOW_STEPS 10u /* 500 ms per window */
+/* EXP3286 o3319: 19.4 MiB freed after a refusal went back to Windows, and the
+ * retry of 1.4 MiB was refused. After a floor refusal the pool keeps freed
+ * slabs up to the refused size, for this long after the last such refusal.
+ * The cap bounds what LowMemory can be denied; a larger request holds nothing. */
+#define ADMISSION_POOL_HOLD_MS 5000ULL
+#define ADMISSION_POOL_HOLD_MAX_GRANULES 2048ULL /* 128 MiB */
 typedef struct _ADMISSION_POOL_PRESSURE {
   unsigned long long BudgetMs;
   unsigned long long FastFailUntilMs;
@@ -471,19 +484,28 @@ typedef struct _ADMISSION_POOL_PRESSURE {
    * later non-floor refusal), and floor refusals that did not wait because
    * of the FastFail window. */
   unsigned long long Waits, WaitMs, WaitMsMax, Recovered, TimedOut, FastFails;
+  unsigned long long WindowWaits, DropRetries;
+  unsigned int WindowStepsLeft;
 } ADMISSION_POOL_PRESSURE;
 /* Registry value -> budget: 0 stays 0, larger values are clamped. */
 unsigned long long AdmissionPoolPressureBudget(unsigned long long RequestedMs);
-/* The next wait (ms) of a creation that the floor refused after it was
- * charged ChargedMs of waiting; 0: stop waiting and fail. */
-unsigned long long AdmissionPoolPressureNextWait(ADMISSION_POOL_PRESSURE *Pressure,
-                                                 unsigned long long NowMs,
+/* What a creation the floor just refused may wait in all: the budget, one
+ * step inside the FastFail window (*InWindow 1) or 0. */
+unsigned long long AdmissionPoolPressureGrant(ADMISSION_POOL_PRESSURE *Pressure,
+                                              unsigned long long NowMs,
+                                              int *InWindow);
+/* The next wait (ms) of a creation granted GrantMs that was charged ChargedMs
+ * of waiting; 0: stop waiting and fail. */
+unsigned long long AdmissionPoolPressureNextWait(unsigned long long GrantMs,
                                                  unsigned long long ChargedMs);
 /* End of a creation the floor refused at least once: ChargedMs as above,
- * WallMs the time it actually slept, Reserved its outcome. */
+ * WallMs the time it actually slept, Reserved its outcome, Dropped 1 when
+ * ended promises served it (that says nothing about Windows' memory, so an
+ * open window stays). */
 void AdmissionPoolPressureDone(ADMISSION_POOL_PRESSURE *Pressure,
                                unsigned long long NowMs,
                                unsigned long long ChargedMs,
-                               unsigned long long WallMs, int Reserved);
+                               unsigned long long WallMs, int InWindow,
+                               int Reserved, int Dropped);
 
 #endif

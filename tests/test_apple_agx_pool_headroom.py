@@ -71,12 +71,12 @@ class PoolHeadroomTest(unittest.TestCase):
         names = ['AdmissionPoolMayGrow', 'AdmissionPoolShouldReclaim']
         if 'static VOID AdmissionPoolReclaimLocked(' in source:
             names.append('AdmissionPoolReclaimLocked')
-        # rc104: the floor wait wraps one reservation attempt.
-        if 'static BOOLEAN AdmissionPoolReserveOnce(' in source:
-            names += ['AdmissionPoolReserveOnce', 'AdmissionPoolPressureEventSet']
         # rc109: the waiting refusal reasons.
         if 'static BOOLEAN AdmissionPoolPressureWaits(' in source:
             names.append('AdmissionPoolPressureWaits')
+        # rc104: the floor wait wraps one reservation attempt.
+        if 'static BOOLEAN AdmissionPoolReserveOnce(' in source:
+            names += ['AdmissionPoolReserveOnce', 'AdmissionPoolPressureEventSet']
         names += ['AdmissionMemoryPoolExecuted', 'AdmissionMemoryPoolReserve',
                   'AdmissionMemoryPoolUnreserve',
                   'AdmissionMemoryPoolReclaim', 'AdmissionPoolReclaimWork',

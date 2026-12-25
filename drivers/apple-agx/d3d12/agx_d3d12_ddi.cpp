@@ -3404,7 +3404,25 @@ static void MirrorHeapForms(const AgxD3d12Heap *heap, const void *first, UINT co
         return;
     for (UINT i = 0; i < count; ++i) {
         const SIZE_T at = offset + static_cast<SIZE_T>(i) * kCbvSrvUavDescriptorBytes + kHeapFormOffset;
-        memcpy(heap->mirror + at, static_cast<const BYTE *>(heap->cpu) + at, sizeof(AgxD3d12HeapForm));
+        AgxD3d12HeapForm *const out = reinterpret_cast<AgxD3d12HeapForm *>(heap->mirror + at);
+        memcpy(out, static_cast<const BYTE *>(heap->cpu) + at, sizeof(*out));
+        /* a slot nobody wrote is zero in the shadow (CreateDescriptorHeap) */
+        UINT64 words[3];
+        static_assert(sizeof(words) == sizeof(out->texture), "the packed texture descriptor");
+        memcpy(words, static_cast<const BYTE *>(heap->cpu) + at, sizeof(words));
+        if (!words[1] && !words[0] && !words[2]) AgxD3d12NullTextureDescriptor(out->texture);
+    }
+}
+/* count CBV/SRV/UAV descriptors nobody wrote, for the GPU: Asahi's null texture, else zero. All zero would be no null
+ * texture: its address is that of Asahi's zero page, never 0. Whole blocks, the memory being write-combined. */
+static void NullHeapForms(BYTE *out, UINT64 count) {
+    constexpr UINT kBlock = 32u;
+    alignas(8) BYTE block[kBlock * kCbvSrvUavDescriptorBytes] = {};
+    for (UINT i = 0; i < kBlock; ++i)
+        AgxD3d12NullTextureDescriptor(HeapFormOf(block + static_cast<SIZE_T>(i) * kCbvSrvUavDescriptorBytes)->texture);
+    for (UINT n; count; count -= n, out += static_cast<SIZE_T>(n) * kCbvSrvUavDescriptorBytes) {
+        n = count < kBlock ? static_cast<UINT>(count) : kBlock;
+        memcpy(out, block, static_cast<SIZE_T>(n) * kCbvSrvUavDescriptorBytes);
     }
 }
 #endif
@@ -3949,6 +3967,16 @@ static void FreeReach(AgxD3d12Heap *heap) {
         if (part) HeapFree(GetProcessHeap(), 0, part);
 }
 #endif
+static UINT64 PsoClock() {
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    return static_cast<UINT64>(now.QuadPart);
+}
+static UINT PsoMicroseconds(UINT64 from, UINT64 to) {
+    LARGE_INTEGER frequency = {};
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart ? static_cast<UINT>((to - from) * 1000000u / static_cast<UINT64>(frequency.QuadPart)) : 0u;
+}
 struct AgxD3d12DescriptorHeap {
     AgxD3d12Heap memory; /* shader-visible heaps */
     void *cpu;
@@ -3958,6 +3986,11 @@ struct AgxD3d12DescriptorHeap {
 };
 static SIZE_T APIENTRY CalcPrivateDescriptorHeapSize(D3D12DDI_HDEVICE, const D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 *) {
     return sizeof(AgxD3d12DescriptorHeap);
+}
+static UINT DescriptorHeapKib(const AgxD3d12DescriptorHeap *heap) {
+    const UINT64 bytes = heap->memory.allocation ? heap->memory.bytes
+        : static_cast<UINT64>(heap->descriptors) * DescriptorBytes(static_cast<D3D12DDI_DESCRIPTOR_HEAP_TYPE>(heap->type));
+    return static_cast<UINT>((bytes + 1023u) >> 10);
 }
 static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 *arg,
                                              D3D12DDI_HDESCRIPTORHEAP heap_handle) {
@@ -3975,6 +4008,7 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
         GetEnvironmentVariableA("APPLE_AGX_D3D12_DESCRIPTOR_HEAP_GUARD", guard_option, sizeof(guard_option)) == 1 &&
         guard_option[0] == '1';
     HRESULT hr = S_OK;
+    const UINT64 start = PsoClock();
     if (arg->Flags & D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
         D3D12DDIARG_CREATEHEAP_0001 memory = {};
         /* One extra 64 KiB in the same BO: residency/retirement covers the
@@ -4021,8 +4055,10 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
         if (!heap->cpu) hr = E_OUTOFMEMORY;
     }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-    /* C47: unpopulated entries read as Asahi's null texture */
-    if (SUCCEEDED(hr) && heap->cpu && arg->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+    /* C47: unpopulated entries read as Asahi's null texture. A shadow stays zero, so that only the pages of written
+     * descriptors take memory (1,000,000 descriptors are 153 MiB): its GPU buffer gets the null textures below, and
+     * MirrorHeapForms publishes a zero form as null. */
+    if (SUCCEEDED(hr) && heap->cpu && !heap->memory.mirror && arg->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         for (UINT i = 0; i < heap->descriptors; ++i)
             AgxD3d12NullTextureDescriptor(HeapFormOf(static_cast<BYTE *>(heap->cpu) + static_cast<SIZE_T>(i) * kCbvSrvUavDescriptorBytes)->texture);
     if (SUCCEEDED(hr) && guard && heap->cpu) {
@@ -4068,7 +4104,9 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
     }
     if (heap->memory.mirror) {
         if (SUCCEEDED(hr) && arg->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            memcpy(heap->memory.mirror, heap->cpu, static_cast<SIZE_T>(heap->memory.bytes));
+            NullHeapForms(heap->memory.mirror, heap->descriptors);
+            if (!guard)
+                memset(heap->memory.mirror + static_cast<SIZE_T>(bytes), 0, static_cast<SIZE_T>(heap->memory.bytes - bytes));
             AcquireSRWLockExclusive(&device->heap_lock);
             if (device->mirrored_count < ARRAYSIZE(device->mirrored)) device->mirrored[device->mirrored_count++] = &heap->memory;
             else hr = E_OUTOFMEMORY;
@@ -4091,14 +4129,21 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
             static_cast<UINT>(begin), static_cast<UINT>(begin >> 32), static_cast<UINT>(end), static_cast<UINT>(end >> 32)};
         AdmissionUmdDiagnostic("measure-d3d12-descriptor-guard", hr, receipt, ARRAYSIZE(receipt));
     }
-    const UINT receipt[] = {heap->type, heap->descriptors, static_cast<UINT>(arg->Flags), heap->gpuva != 0};
-    AdmissionUmdDiagnostic("measure-d3d12-descriptor-heap", hr, receipt, 4);
+    /* {type, descriptors, flags, visible, KiB, KiB of the shadow's address range, us} */
+    const UINT receipt[] = {heap->type, heap->descriptors, static_cast<UINT>(arg->Flags), heap->gpuva != 0,
+                            DescriptorHeapKib(heap), heap->memory.mirror ? DescriptorHeapKib(heap) : 0u,
+                            PsoMicroseconds(start, PsoClock())};
+    AdmissionUmdDiagnostic("measure-d3d12-descriptor-heap", hr, receipt, ARRAYSIZE(receipt));
     return hr;
 }
 static VOID APIENTRY DestroyDescriptorHeap(D3D12DDI_HDEVICE handle, D3D12DDI_HDESCRIPTORHEAP heap_handle) {
     AgxD3d12Device *device = DeviceOf(handle);
     auto *heap = static_cast<AgxD3d12DescriptorHeap *>(heap_handle.pDrvPrivate);
     if (!device || !heap) return;
+    /* {type, descriptors, KiB, KiB of the shadow's address range} */
+    const UINT receipt[] = {heap->type, heap->descriptors, heap->cpu ? DescriptorHeapKib(heap) : 0u,
+                            heap->memory.mirror ? DescriptorHeapKib(heap) : 0u};
+    AdmissionUmdDiagnostic("measure-d3d12-descriptor-heap-destroy", S_OK, receipt, ARRAYSIZE(receipt));
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
     if (heap->memory.mirror || heap->memory.reach) {
         AcquireSRWLockExclusive(&device->heap_lock);
@@ -6575,16 +6620,6 @@ static bool AsyncPsoEnabled() {
     }
     return value == 1;
 }
-static UINT64 PsoClock() {
-    LARGE_INTEGER now = {};
-    QueryPerformanceCounter(&now);
-    return static_cast<UINT64>(now.QuadPart);
-}
-static UINT PsoMicroseconds(UINT64 from, UINT64 to) {
-    LARGE_INTEGER frequency = {};
-    QueryPerformanceFrequency(&frequency);
-    return frequency.QuadPart ? static_cast<UINT>((to - from) * 1000000u / static_cast<UINT64>(frequency.QuadPart)) : 0u;
-}
 /* The slot maps: by a worker, or by the first record that needs them. */
 static HRESULT MapPipeline(AgxD3d12Device *device, AgxD3d12PipelineState *pso) {
     AgxD3d12PipelineMaps *maps = pso->maps;
@@ -8884,13 +8919,14 @@ static HRESULT PipelinesReady(AgxD3d12Device *device, UINT count, const D3D12DDI
         device->async_pso.Front(pso);
     });
     if (needed) {
+        /* before the own compiles: one may wait for a lock a worker holds */
+        each([&](AgxD3d12PipelineState *pso) { if (waiting(pso)) device->async_pso.Hurry(pso); });
         each([&](AgxD3d12PipelineState *pso) {
             if (!waiting(pso) || !device->async_pso.Take(pso)) return;
             ++own;
             AsyncPsoCompile(device, pso, start, false);
         });
     }
-    if (needed) each([&](AgxD3d12PipelineState *pso) { if (waiting(pso)) device->async_pso.Hurry(pso); });
     HRESULT hr = S_OK;
     each([&](AgxD3d12PipelineState *pso) {
         const HRESULT result = waiting(pso) ? FinishPipeline(device, pso, false) : pso->async_result;

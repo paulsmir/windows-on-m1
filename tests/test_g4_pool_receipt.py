@@ -48,7 +48,9 @@ int main(void) {
                    "v14 prefix changed");
     _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, HeadroomRefusals) == 744,
                    "v15 layout changed");
-    _Static_assert(sizeof(r) == 752, "v15 wire ABI changed");
+    _Static_assert(offsetof(ADMISSION_POOL_DEMAND_RECEIPT, HoldBytes) == 752,
+                   "v15 prefix changed");
+    _Static_assert(sizeof(r) == 776, "v17 wire ABI changed");
     r.Version = ADMISSION_POOL_DEMAND_RECEIPT_VERSION; r.Bytes = sizeof(r);
     r.GranuleBytes = 65536; r.LastWindowResult = 9;
     r.SegmentBytes = 1409286144ULL;
@@ -89,6 +91,7 @@ int main(void) {
     r.PoolPercent = 75; r.PolicyPercent = 75; r.PolicyMaxPercent = 80;
     r.PolicyCpuOnlyMiB = 16384; r.PolicyFlags = 1u | 2u | 8u;
     r.HeadroomRefusals = 6;
+    r.HoldBytes = 1441792; r.PressureWindowWaits = 10; r.PressureDropRetries = 3;
     return fwrite(&r, sizeof(r), 1, stdout) == 1 ? 0 : 1;
 }
 '''
@@ -100,12 +103,18 @@ int main(void) {
                             str(src), '-o', str(exe)], check=True)
             raw = subprocess.check_output([str(exe)])
         got = decoder.decode_pool(raw)
-        self.assertEqual(got['version'], 15)
+        self.assertEqual(got['version'], 17)
+        self.assertEqual({k: v for k, v in got['held_slabs'].items() if k != 'meaning'},
+                         dict(hold_bytes=1441792, window_waits=10, drop_retries=3))
+        v15 = bytearray(raw[:752])
+        struct.pack_into('<II', v15, 0, 15, 752)
+        self.assertIsNone(decoder.decode_pool(v15)['held_slabs'])
+        self.assertEqual(decoder.decode_pool(v15)['graphics_policy']['headroom_refusals'], 6)
         self.assertIsNone(got['pool_ladder'])
         # The rejected POOL-LADDER receipt (v16, archived EXP2336 evidence) must
         # stay decodable after its removal from the KMD: literal v16 layout from
         # 098a9c60b, Rung256Calls..Rung256Skipped at 752, PoolLadder at 800, 808 bytes.
-        v16 = bytearray(raw) + bytearray(56)
+        v16 = bytearray(raw[:752]) + bytearray(56)
         struct.pack_into('<II', v16, 0, 16, 808)
         struct.pack_into('<7Q', v16, 752, 12, 8, 30000, 5000, 6000, 64, 1)
         ladder = {k: v for k, v in decoder.decode_pool(v16)['pool_ladder'].items()

@@ -25,10 +25,12 @@ static unsigned long long Promised(const ADMISSION_POOL_SLABS *Slabs) {
 }
 
 /* An empty slab may go back to Windows beyond SpareLimit empty slabs, and
- * only while the rest still covers the promised slots. */
+ * only while the rest still covers the promised and the held slots. */
 static int MayFree(const ADMISSION_POOL_SLABS *Slabs) {
-  return Slabs->Empty > Slabs->SpareLimit &&
-         (Slabs->Stats.Slabs - 1u) * ADMISSION_POOL_SLAB_SLOTS >= Promised(Slabs);
+  unsigned long long rest = (Slabs->Stats.Slabs - 1u) * ADMISSION_POOL_SLAB_SLOTS;
+  unsigned long long need = Promised(Slabs);
+  return Slabs->Empty > Slabs->SpareLimit && rest >= need &&
+         rest - need >= Slabs->HoldSlots;
 }
 
 static void FreeEmpty(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Slab) {
@@ -145,6 +147,11 @@ void AdmissionPoolSlabGive(ADMISSION_POOL_SLABS *Slabs, ADMISSION_POOL_SLAB *Sla
   if (MayFree(Slabs)) FreeEmpty(Slabs, Slab);
 }
 
+void AdmissionPoolSlabHold(ADMISSION_POOL_SLABS *Slabs, unsigned long long Count) {
+  if (Slabs == 0) return;
+  if (Count == 0u || Count > Slabs->HoldSlots) Slabs->HoldSlots = Count;
+}
+
 int AdmissionPoolSlabHasSurplus(const ADMISSION_POOL_SLABS *Slabs,
                                 unsigned long long Keep) {
   return Slabs != 0 && Slabs->Stats.Slabs != 0u && Slabs->Empty > Keep &&
@@ -187,6 +194,7 @@ int AdmissionPoolSlabReserve(ADMISSION_POOL_SLABS *Slabs, unsigned long long Cou
       return 0;
     }
   }
+  Slabs->HoldSlots = Count < Slabs->HoldSlots ? Slabs->HoldSlots - Count : 0u;
   if (Slabs->Reserved > Slabs->Stats.PeakReserved)
     Slabs->Stats.PeakReserved = Slabs->Reserved;
   if (Slabs->Stats.NewSlabs == new_slabs) ++Slabs->Stats.ReserveNoGrowth;
