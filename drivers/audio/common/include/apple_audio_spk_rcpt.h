@@ -201,32 +201,6 @@ struct aa_spk_dart_rcpt {
     uint32_t running;                  /* 1: the stream still ran just before the stop; 0: it had stopped by itself */
     uint32_t rsvd;
 };
-/*
- * SpkDartTestRcpt v1, S-RING test build only (/p:AaSpkDartTest=true): what the two switches did at the last mapping of
- * the speaker ring, and TCR and TTBR of all 16 streams as they stood just before it.  Registers are read only.
- */
-#ifdef AA_SPK_DART_TEST
-#if !defined(AA_SPK_STAGE_SILENT)
-#error "AA_SPK_DART_TEST: needs the silent stage"
-#endif
-#if defined(AA_SPK_GUARD_TEST)
-#error "AA_SPK_DART_TEST: one test at a time"
-#endif
-#endif
-#define AA_SDT_VERSION 1u
-#define AA_SDT_BYTES 352u
-#define AA_SDT_NOT_RUN 0xffffffffu
-struct aa_spk_dart_test_rcpt {
-    uint32_t version, bytes;
-    uint32_t seq;          /* mappings of the speaker ring since the device started */
-    uint32_t place;        /* SpeakerDartPlace: enum aa_spk_place; 0xffffffff: not readable, no stream */
-    uint32_t flush_all;    /* SpeakerDartFlushAll: 1 = every stream's cached translations dropped after the mapping */
-    uint32_t map_status;   /* NTSTATUS of the mapping */
-    uint32_t flush_status; /* NTSTATUS of the full invalidate; AA_SDT_NOT_RUN */
-    uint32_t enabled;      /* ENABLED_STREAMS */
-    uint32_t tcr[16];
-    uint32_t ttbr[16][4];
-};
 /* The 4 KiB pages listed for a ring: all of them, or the first seven and the last. */
 uint32_t AaSdrPageCount(uint32_t ring_bytes);
 uint32_t AaSdrPageOffset(uint32_t ring_bytes, uint32_t i);

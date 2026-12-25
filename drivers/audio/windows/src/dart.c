@@ -94,67 +94,6 @@ VOID AaDmaFree(_Inout_ AA_RT_BUFFER *Buffer)
     Buffer->Raw = Buffer->Va = NULL;
 }
 
-#ifdef AA_SPK_DART_TEST
-/* S-RING test build: two DWORDs in the service's Parameters key, read at every mapping of the speaker ring.  A value
- * that is not there is 0 (nothing changes); one that cannot be read leaves no address, so no stream starts. */
-static VOID DartTestRead(PAA_DEVICE_CONTEXT Ctx)
-{
-    DECLARE_CONST_UNICODE_STRING(vPlace, L"SpeakerDartPlace");
-    DECLARE_CONST_UNICODE_STRING(vFlush, L"SpeakerDartFlushAll");
-    struct aa_spk_dart_test_rcpt *t = &Ctx->SpkDartTest;
-    ULONG place = 0, flush = 0, seq = t->seq;
-    NTSTATUS a, b;
-    WDFKEY key;
-
-    RtlZeroMemory(t, sizeof(*t));
-    t->version = AA_SDT_VERSION;
-    t->bytes = AA_SDT_BYTES;
-    t->seq = seq + 1u;
-    t->place = AA_SDT_NOT_RUN;
-    t->flush_status = AA_SDT_NOT_RUN;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key)))
-        return;
-    a = WdfRegistryQueryULong(key, &vPlace, &place);
-    b = WdfRegistryQueryULong(key, &vFlush, &flush);
-    WdfRegistryClose(key);
-    if ((!NT_SUCCESS(a) && a != STATUS_OBJECT_NAME_NOT_FOUND) || (!NT_SUCCESS(b) && b != STATUS_OBJECT_NAME_NOT_FOUND) ||
-        flush > 1u)
-        return;
-    t->place = NT_SUCCESS(a) ? place : 0;
-    t->flush_all = NT_SUCCESS(b) ? flush : 0;
-}
-
-/* Every stream's TCR and table registers before this mapping (what the firmware left, and ours).  Reads only. */
-static VOID DartTestLook(PAA_DEVICE_CONTEXT Ctx)
-{
-    struct aa_spk_dart_test_rcpt *t = &Ctx->SpkDartTest;
-    ULONG s, i;
-
-    t->enabled = READ_REGISTER_ULONG(DartReg(Ctx, AA_DART_REG_ENABLED_STREAMS));
-    for (s = 0; s < RTL_NUMBER_OF(t->tcr); s++) {
-        t->tcr[s] = READ_REGISTER_ULONG(DartReg(Ctx, AA_DART_REG_TCR(s)));
-        for (i = 0; i < RTL_NUMBER_OF(t->ttbr[0]); i++)
-            t->ttbr[s][i] = READ_REGISTER_ULONG(DartReg(Ctx, AA_DART_REG_TTBR(s, i)));
-    }
-}
-
-static NTSTATUS DartTestDone(PAA_DEVICE_CONTEXT Ctx, enum aa_rt_dir Dir, NTSTATUS Status)
-{
-    DECLARE_CONST_UNICODE_STRING(vRcpt, L"SpkDartTestRcpt");
-    WDFKEY key;
-
-    if (Dir != AA_RT_SPEAKER || KeGetCurrentIrql() != PASSIVE_LEVEL)
-        return Status;
-    Ctx->SpkDartTest.map_status = (uint32_t)Status;
-    if (NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfGetDriver(), KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
-        (VOID)AaRcptAssign(key, &vRcpt, &Ctx->SpkDartTest, (ULONG)sizeof(Ctx->SpkDartTest));
-        WdfRegistryClose(key);
-    }
-    return Status;
-}
-#endif /* AA_SPK_DART_TEST */
-
 NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In_ enum aa_rt_dir Dir,
                   _In_ ULONG Index)
 {
@@ -167,25 +106,10 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
     if (!Buffer->Va || AaRtIovaOffset(Dir, Index, Ctx->Machine->dma_window_bytes, &slot_off) ||
         Buffer->Bytes > AaRtSlotBytes(Ctx->Machine->dma_window_bytes))
         return STATUS_INVALID_PARAMETER;
-#ifdef AA_SPK_DART_TEST
-    if (Dir == AA_RT_SPEAKER) {
-        if (Index == 0) /* one reading for both packets */
-            DartTestRead(Ctx);
-        if (AaRtSpeakerTestOffset(Ctx->SpkDartTest.place, Index, Ctx->Machine->dma_window_bytes, &slot_off))
-            return DartTestDone(Ctx, Dir, STATUS_INVALID_PARAMETER);
-    }
-#endif
     status = AaDartEnable(Ctx);
     if (!NT_SUCCESS(status))
         return status;
     iova = Ctx->Machine->dma.iova_base + slot_off;
-#ifdef AA_SPK_DART_TEST
-    if (Dir == AA_RT_SPEAKER && Index == 0)
-        DartTestLook(Ctx);
-    /* the speaker ring can stand at the headphones' address: whoever comes second is refused, in either order */
-    if (AaDartRangeBusy(Ctx->Dart.L2, iova, (uint64_t)Buffer->Pa.QuadPart, Buffer->Bytes))
-        return DartTestDone(Ctx, Dir, STATUS_DEVICE_BUSY);
-#endif
     for (off = 0; off < Buffer->Bytes; off += AA_DART_PAGE) {
         ULONGLONG pte = AaDartPte((uint64_t)Buffer->Pa.QuadPart + off);
         if (!pte || AaDartL1Index(iova + off) != AaDartL1Index(Ctx->Machine->dma.iova_base))
@@ -200,16 +124,6 @@ NTSTATUS AaDmaMap(_In_ PAA_DEVICE_CONTEXT Ctx, _Inout_ AA_RT_BUFFER *Buffer, _In
         AaDmaUnmap(Ctx, Buffer, TRUE); /* the caller frees the buffer: no entry may stay (review D1) */
         return status;
     }
-#ifdef AA_SPK_DART_TEST
-    if (Dir == AA_RT_SPEAKER) {
-        if (Ctx->SpkDartTest.flush_all) { /* after the stream's own invalidate: the only thing this switch adds */
-            status = AaDartPlanInvalidateAll(&plan) ? STATUS_INTERNAL_ERROR : AaRunPlan(Ctx, &plan);
-            Ctx->SpkDartTest.flush_status = (uint32_t)status;
-        }
-        if (!NT_SUCCESS(DartTestDone(Ctx, Dir, status)))
-            return status; /* mapped: the caller's unmap clears the entries */
-    }
-#endif
 #ifdef AA_SPEAKER_PROTECTION
     if (Dir == AA_RT_SPEAKER) /* receipts only: every page entry of the buffer (SpkLinkRcpt keeps those it lists) */
         for (off = 0; off < Buffer->Bytes; off += AA_DART_PAGE)

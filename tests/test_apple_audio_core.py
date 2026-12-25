@@ -342,19 +342,6 @@ int main(void)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertIn("dart map: ok", out.stdout)
 
-    def test_dart_test_code_only_with_the_silent_ceiling(self):
-        # The S-RING test switches (AA_SPK_DART_TEST) must not compile at a louder ceiling, nor with the guard test.
-        with tempfile.TemporaryDirectory() as d:
-            src = str(COMMON / "src" / "apple_audio_spk_rcpt.c")
-            for stage, want in (([], "needs the silent stage"), (["-DAA_SPK_STAGE_S"], "needs the silent stage"),
-                                (["-DAA_SPK_STAGE_SILENT"], None),
-                                (["-DAA_SPK_STAGE_SILENT", "-DAA_SPK_GUARD_TEST"], "one test at a time")):
-                run = subprocess.run(CFLAGS + stage + ["-DAA_SPK_DART_TEST", "-c", src, "-o", str(Path(d) / "t.o")],
-                                     cwd=ROOT, capture_output=True, text=True)
-                self.assertEqual(run.returncode == 0, want is None, run.stderr[-800:])
-                if want:
-                    self.assertIn("AA_SPK_DART_TEST: " + want, run.stderr)
-
     def test_amp_write_gate(self):
         # SPEAKER_STAGE3 4.8: the write list equals the TAS2770 plans' ops, everything else refused
         # (whole plan), volume/gain clamped to the protection limit, ACTIVE only after a volume write.

@@ -363,10 +363,6 @@ uint32_t AaRtSlotBytes(uint32_t window_bytes);
 uint64_t AaRtIovaSpan(uint32_t window_bytes);
 /* IOVA offset (from the window base) for a direction's packet: slot dir * packets + packet. */
 int AaRtIovaOffset(enum aa_rt_dir dir, uint32_t packet, uint32_t window_bytes, uint64_t *offset);
-/* S-RING test build only: the speaker packet at another device address.  NORMAL = AaRtIovaOffset, FREE = the first
- * two slots after the sense chunks (no other user), HEADPHONE = the render slots.  -1 for any other place. */
-enum aa_spk_place { AA_SPK_PLACE_NORMAL = 0, AA_SPK_PLACE_FREE = 1, AA_SPK_PLACE_HEADPHONE = 2 };
-int AaRtSpeakerTestOffset(uint32_t place, uint32_t packet, uint32_t window_bytes, uint64_t *offset);
 /* Ring index of the packet the n-th completion belongs to. */
 uint32_t AaRtPacketIndex(uint64_t completion);
 /* Frames moved after `completed` packets. */

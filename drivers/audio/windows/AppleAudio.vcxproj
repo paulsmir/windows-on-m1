@@ -32,14 +32,11 @@
     <!-- Guard checkpoints 2 and 3 (one-shot registry value SpeakerGuardTest): test package only, only with the silent ceiling. -->
     <AaSpkGuardTest Condition="'$(AaSpkGuardTest)' == ''">false</AaSpkGuardTest>
     <AaSpkGuardTestDefines Condition="'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'silent' And '$(AaSpkGuardTest)' == 'true'">AA_SPK_GUARD_TEST=1;</AaSpkGuardTestDefines>
-    <!-- S-RING test switches (registry values SpeakerDartPlace, SpeakerDartFlushAll): test package only, only with the silent ceiling. -->
-    <AaSpkDartTest Condition="'$(AaSpkDartTest)' == ''">false</AaSpkDartTest>
-    <AaSpkDartTestDefines Condition="'$(AaSpeakerProtection)' == 'true' And '$(AaSpkStage)' == 'silent' And '$(AaSpkDartTest)' == 'true'">AA_SPK_DART_TEST=1;</AaSpkDartTestDefines>
   </PropertyGroup>
   <PropertyGroup><ConfigurationType>Driver</ConfigurationType><DriverType>KMDF</DriverType><PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset><KMDF_VERSION_MAJOR>1</KMDF_VERSION_MAJOR><KMDF_VERSION_MINOR>33</KMDF_VERSION_MINOR><TargetVersion>Windows10</TargetVersion></PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <ItemDefinitionGroup>
-    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(WDKContentRoot)\Include\$(TargetPlatformVersion)\km\acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)$(AaSpkGuardTestDefines)$(AaSpkDartTestDefines)%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
+    <ClCompile><AdditionalIncludeDirectories>include;..\common\include;$(WDKContentRoot)\Include\$(TargetPlatformVersion)\km\acx\km\1.1;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><PreprocessorDefinitions>AA_KERNEL_MODE;ACX_VERSION_MAJOR=1;ACX_VERSION_MINOR=1;$(AaSpeakerDefines)$(AaSdzL7Defines)$(AaSpkStageDefines)$(AaSpkSenseDefines)$(AaSpkGuardTestDefines)%(PreprocessorDefinitions)</PreprocessorDefinitions><TreatWarningAsError>true</TreatWarningAsError><WarningLevel>Level4</WarningLevel></ClCompile>
     <Link><AdditionalLibraryDirectories>$(WDKContentRoot)\Lib\$(TargetPlatformVersion)\km\$(Platform)\acx\km\1.1;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories><AdditionalDependencies>acxstub.lib;%(AdditionalDependencies)</AdditionalDependencies></Link>
   </ItemDefinitionGroup>
   <ItemGroup>

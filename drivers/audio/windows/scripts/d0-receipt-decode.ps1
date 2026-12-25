@@ -517,36 +517,9 @@ $ci = InstOf $CurInst
 'AaInstance ' + $(if ($ci) { '0x' + $ci[0].ToString('x16') + ' boot=' + [DateTime]::FromFileTimeUtc([int64]$ci[1]).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { 'none (a package before 0.1.12.18)' })
 'Receipt instances:'
 foreach ($n in 'StreamRcptTx', 'StreamRcptRx', 'StreamRcptSpk', 'PosRcptTx', 'PosRcptRx', 'PosRcptSpk', 'JackRcpt', 'SdzGuardRcpt',
-               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkRingRcpt', 'SpkDmaRcpt', 'SpkDartRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt', 'SpkGuardTestRcpt', 'SpkDartTestRcpt') {
+               'SpkB3Rcpt', 'SpkAmpRcpt', 'SpkCircuitRcpt', 'SpkVolRcpt', 'SpkLinkRcpt', 'SpkPcmRcpt', 'SpkSenseRcpt', 'SpkRingRcpt', 'SpkDmaRcpt', 'SpkDartRcpt', 'SpkShadowRcpt', 'SpkFeedRcpt', 'SpkGuardTestRcpt') {
     if ($p.$n) { '  ' + $n.PadRight(15) + ' ' + (InstText $p.$n) }
 }
-# SpkDartTestRcpt v1 (S-RING test package only, struct aa_spk_dart_test_rcpt, 352 B + trailer): the two switches at the last
-# mapping of the speaker ring, and TCR/TTBR of all 16 streams just before it.  8 u32, tcr[16] at 32, ttbr[16][4] at 96.
-$dt = $p.SpkDartTestRcpt
-if ($dt -and (InstState $dt) -ne 'CURRENT') { 'SpkDartTestRcpt ' + (InstText $dt) + ' - not judged' }
-elseif ($dt -and $dt.Length -ge 352 -and [BitConverter]::ToUInt32($dt, 0) -eq 1) {
-    $g = 0..87 | ForEach-Object { [int64][BitConverter]::ToUInt32($dt, 4 * $_) }
-    $dtP = if ($g[3] -le 2) { @('normal 0x200000', 'free 0x300000', 'headphones 0x100000')[[int]$g[3]] } else { 'NOT USABLE (0x' + $g[3].ToString('x8') + ')' }
-    $dtF = if ($g[4] -eq 0) { 'no' } elseif ($g[6] -eq 0) { 'yes, done' } elseif ($g[6] -eq 0xffffffffL) { 'yes, NOT RUN' } else { 'yes, FAILED 0x' + $g[6].ToString('x8') }
-    'DART TEST: mapping ' + $g[2] + ', device address: ' + $dtP + ', all streams invalidated: ' + $dtF + ', status 0x' + $g[5].ToString('x8') + $(if ($g[5] -eq 0x80000011L) { ' (address in use)' })
-    '  before it: ENABLED_STREAMS=0x' + $g[7].ToString('x8')
-    for ($s = 0; $s -lt 16; $s++) {
-        $t4 = 0..3 | ForEach-Object { $g[24 + 4 * $s + $_] }
-        if ($g[8 + $s] -or ($t4 | Where-Object { $_ })) { '  stream ' + $s + ': TCR=0x' + $g[8 + $s].ToString('x8') + ' TTBR=' + (($t4 | ForEach-Object { '0x' + $_.ToString('x8') }) -join ' ') }
-    }
-    # Sheet S-RING part A4, gate before the run with SpeakerDartFlushAll=1 (review C1): judged on the baseline run only.  A
-    # stream other than the driver's that translates or bypasses AND has a valid table may still use tables in memory that
-    # has been given away; dropping its cached translations would make the hardware read them again.
-    $why = @()
-    if ($g[3] -ne 0 -or $g[4] -ne 0 -or $g[5] -ne 0) { $why += 'not the receipt of a good baseline run (place 0, FlushAll 0, status 0)' }
-    if ($g[7] -eq 0xffffffffL) { $why += 'registers not read' }
-    for ($s = 0; $s -lt 16; $s++) {
-        $v = @(0..3 | Where-Object { $g[24 + 4 * $s + $_] -band 0x80000000L }).Count
-        if ($s -ne 2 -and ($g[8 + $s] -band 0x1180) -and $v) { $why += 'stream ' + $s + ' is on and has a table' }
-        if ($s -eq 2 -and (($g[8 + $s] -band 0x1180) -ne 0x80 -or -not $v)) { $why += 'stream 2 is not the working speaker stream' }
-    }
-    'FULL INVALIDATE: ' + $(if ($why.Count) { 'STOP: ' + ($why -join '; ') } else { 'GO' })
-} elseif ($dt) { 'SpkDartTestRcpt: unknown version or size ' + $dt.Length }
 # SpkGuardTestRcpt (guard test package only): guard checkpoints 2 and 3 (struct ss_gt_rcpt, speaker_supervisor.h).
 $gt = $p.SpkGuardTestRcpt
 $gtVer = $(if ($gt -and $gt.Length -ge 152) { [BitConverter]::ToUInt32($gt, 0) } else { 0 })
