@@ -164,6 +164,14 @@ class PassStore(unittest.TestCase):
                 self.assertEqual([l for l in out.splitlines() if l.startswith('DIFFER')],
                                  ['DIFFER OK FS 0', 'DIFFER OK VS 1', 'DIFFER OK CS 0'])
 
+    def test_switches_are_read_with_call_once(self):
+        """Several threads create shaders; a plain static int is a race."""
+        a = self.state.index('\nagx_win32_pass_store_read(')
+        part = self.state[a:self.state.index('\nagx_shader_initialize(')]
+        self.assertEqual(part.count('call_once(&agx_win32_pass_store_once, agx_win32_pass_store_read);'), 2)
+        self.assertEqual(part.count('getenv('), 2)
+        self.assertNotRegex(part, r'\n[ \t]+static (int|bool|unsigned)\b')
+
     def test_every_library_reports(self):
         """The store is in the shared agx_state.c: each owner installs the
         receipt and gives the last row, which waits for no lock."""

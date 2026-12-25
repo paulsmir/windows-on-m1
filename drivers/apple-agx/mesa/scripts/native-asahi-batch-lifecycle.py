@@ -1459,7 +1459,7 @@ def project_pass_store(out,save):
 """))
     sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
     state=replace(state,'#include "agx_win32_soft_fault.h"\n',
-        '#include "agx_win32_soft_fault.h"\n#include "agx_win32_variant_cache.h"\n#include "util/mesa-blake3.h"\n')
+        '#include "agx_win32_soft_fault.h"\n#include "agx_win32_variant_cache.h"\n#include "c11/threads.h"\n#include "util/mesa-blake3.h"\n')
     a,b=function(state,'agx_shader_initialize')
     whole=state[a:b]
     split='   /* We need to lower robustness before bindings, since robustness lowering\n'
@@ -1487,33 +1487,47 @@ struct agx_win32_pass_record {
    uint32_t type;
    uint32_t crawl_bindful; /* receipt: samples step A moved */
    uint8_t has_xfb_info, uses_bindless_samplers;
+   uint8_t zero[2];
 };
+/* Records are compared as bytes: no byte may be padding, whose value the
+ * compiler is free to change. A new field of info belongs into this sum. */
+static_assert(sizeof(((struct agx_uncompiled_shader *)0)->info) ==
+                 2 * sizeof(uint64_t) + 4 * sizeof(uint8_t) + 3 * sizeof(uint32_t),
+              "info has no padding");
+static_assert(sizeof(struct agx_win32_pass_record) ==
+                 BLAKE3_KEY_LEN + sizeof(((struct agx_uncompiled_shader *)0)->info) +
+                    6 * sizeof(uint32_t) + 4 * sizeof(uint8_t),
+              "a pass record has no padding");
 static_assert(sizeof(struct agx_win32_pass_record) <= AGX_WIN32_PASS_RECORD_BYTES,
               "a pass record fits the store");
 static_assert(sizeof(((struct agx_win32_pass_record *)0)->xfb_strides) ==
                  sizeof(((struct agx_uncompiled_shader *)0)->xfb_strides),
               "all strides are kept");
 
+/* Read once, by several creating threads at a time. */
+static bool agx_win32_pass_store_on, agx_win32_pass_store_checks;
+static void
+agx_win32_pass_store_read(void)
+{
+   const char *value = getenv("APPLE_AGX_D3D12_PASS_CACHE");
+   agx_win32_pass_store_on = !(value && value[0] == '0' && !value[1]);
+   value = getenv("APPLE_AGX_D3D12_PASS_CACHE_CHECK");
+   agx_win32_pass_store_checks = value && value[0] == '1' && !value[1];
+}
+
+static once_flag agx_win32_pass_store_once = ONCE_FLAG_INIT;
 static bool
 agx_win32_pass_store_enabled(void)
 {
-   static int enabled = -1;
-   if (enabled < 0) {
-      const char *value = getenv("APPLE_AGX_D3D12_PASS_CACHE");
-      enabled = !(value && value[0] == '0' && !value[1]);
-   }
-   return enabled == 1;
+   call_once(&agx_win32_pass_store_once, agx_win32_pass_store_read);
+   return agx_win32_pass_store_on;
 }
 
 static bool
 agx_win32_pass_store_check(void)
 {
-   static int check = -1;
-   if (check < 0) {
-      const char *value = getenv("APPLE_AGX_D3D12_PASS_CACHE_CHECK");
-      check = value && value[0] == '1' && !value[1];
-   }
-   return check == 1;
+   call_once(&agx_win32_pass_store_once, agx_win32_pass_store_read);
+   return agx_win32_pass_store_checks;
 }
 
 static void

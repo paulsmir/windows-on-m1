@@ -225,7 +225,13 @@ class D3dBufferRobustnessProjection(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for call in calls:
             self.assertRegex(call, r"ctx->robust,\s*ctx->windows_d3d_robust$")
-        body = function_body(self.state, "agx_shader_initialize")
+        # The passes are in a function of their own since the pass store; both
+        # levels reach it, at creation and when it runs them late.
+        self.assertRegex(function_body(self.state, "agx_shader_initialize"),
+                         r"agx_win32_shader_passes\(dev, so, nir, support_lod_bias, robust, d3d_robust\);")
+        self.assertRegex(function_body(self.state, "agx_win32_shader_passes_again"),
+                         r"AGX_WIN32_PASS_ROBUST,\s*so->windows_passes & AGX_WIN32_PASS_D3D\);")
+        body = function_body(self.state, "agx_win32_shader_passes")
         d3d = re.search(r"if \(d3d_robust\)\s+NIR_PASS\(_, nir, agx_win32_lower_d3d_buffer_access\);", body)
         gl = re.search(r"NIR_PASS\(_, nir, nir_lower_robust_access,\s+d3d_robust \? "
                        r"agx_win32_should_lower_robustness_d3d : should_lower_robustness,\s+&robust\);",
