@@ -10,7 +10,7 @@ import test_g4_native_allocation_guard as guard
 from test_umd_async_render_completion import function
 
 
-def replay(cases):
+def replay(cases, preflight=False):
     fixture = guard.UMD_FIXTURE[:guard.UMD_FIXTURE.index('int main() {')]
     old_touch = function(fixture.replace('[[maybe_unused]] ', ''), 'touch_device')
     fixture = fixture.replace('[[maybe_unused]] ' + old_touch, '')
@@ -50,6 +50,39 @@ static int wait_object(ADMISSION_UMD_DEVICE *,D3DKMT_HANDLE object,uint64_t n) {
         'q->FailedVa=q->Ready?0:q->GpuVa+(outside_va?q->AllocationBytes:32768);')
     funcs = '\n'.join(function(guard.UMD.read_text(), n) for n in
                       ('touch_device', 'native_held_ready', 'submit'))
+    if preflight:
+        fixture = fixture.replace('#include "apple_agx_g4_submit.h"',
+                                  '#include "apple_agx_g4_preflight.h"')
+        fixture = fixture.replace(function(fixture, 'g4_preflight'), '')
+        funcs = '\n'.join(function(guard.UMD.read_text(), n) for n in (
+            'placement_query', 'touch_device', 'native_held_ready',
+            'unpublished_envelope', 'g4_preflight', 'submit'))
+        at = fixture.index('++escapes;', fixture.index('static HRESULT escape_cb('))
+        fixture = fixture[:at] + r'''if(*(unsigned *)e->pPrivateDriverData==APPLE_AGX_G4_PREFLIGHT_MAGIC) {
+ auto *q=(APPLE_AGX_G4_PREFLIGHT *)e->pPrivateDriverData;
+ assert(!q->Ready && !q->Status && !q->ParseResult && !q->Failure.Subsite &&
+        !q->Failure.Kind && !q->Failure.Ordinal && !q->Failure.Va && !q->Failure.Bytes);
+ ++preflights;
+ if(variant==9 || (publish && touches)) {q->Ready=1;return S_OK;}
+ q->Status=0xc000000du;q->ParseResult=AppleAgxG4ParseUnmapped;
+ q->Failure={AppleAgxG4FailureAccess,AppleAgxG4AccessCpuEnvelope,ordinal,q->CommandVa,q->CommandBytes,0};
+ if(variant==1)q->ParseResult=AppleAgxG4ParseInvalid;
+ if(variant==2)q->Failure.Kind=AppleAgxG4AccessProcess;
+ if(variant==3)q->Failure.Va+=4096;
+ if(variant==4)q->Failure.Write=1;
+ if(variant==5)q->Failure.Subsite=AppleAgxG4FailureOutput;
+ if(variant==6)q->Failure.Bytes+=1;
+ return variant==8 ? E_FAIL : S_OK;
+ }
+ if(*(unsigned *)e->pPrivateDriverData==APPLE_AGX_G3_NATIVE_QUERY_MAGIC) {
+ auto *q=(APPLE_AGX_G3_NATIVE_QUERY *)e->pPrivateDriverData;
+ assert(q->Version==APPLE_AGX_G3_NATIVE_QUERY_PLACEMENT_VERSION && q->Allocation==1 && q->GpuVa==0x10000);
+ ++placements;q->Reason=APPLE_AGX_G3_NATIVE_QUERY_NOT_RESIDENT;return S_OK;
+ }
+ if(lose && touches) {bad=2;reason=APPLE_AGX_G3_NATIVE_QUERY_IDENTITY;}
+ ''' + fixture[at:]
+        fixture = fixture.replace('static HRESULT escape_cb(',
+            'static unsigned preflights, placements, variant, publish, ordinal; static bool lose;\nstatic HRESULT escape_cb(', 1)
     fixture = fixture.replace('@@FUNCS@@', funcs)
     fixture += r'''
 static void init(ADMISSION_UMD_DEVICE &d, CALLBACKS &cbks, ADAPTER &a) {
@@ -140,6 +173,41 @@ class NativeReadyRecovery(unittest.TestCase):
   assert(escapes==1 && d.GpuvaFailure==E_FAIL && !allocations);
  }
 ''')
+
+    def test_new_command_buffer_is_published_by_one_touch(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The held proof
+        leaves out the command buffer. A new one whose entries VidMm has not
+        written yet lost the device when no other allocation needed a touch
+        (EXP3286). One touch, a new proof of the held set, one more preflight;
+        every other refusal, and a second one, stays final.
+        """
+        replay(r'''
+ auto run=[&](unsigned v,unsigned how) {
+  init(d,cbks,a);bad=0;variant=v;publish=how;preflights=placements=0;fence=0;d.GpuvaFailure=S_OK;
+  if(v==7)d.ScreenBuffers[0].CopyHeld=false;
+  if(how==2)signal_fail=true;
+  if(how==3)submit_fail=true;
+  if(how==4)lose=true;
+  return submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence);
+ };
+ for(ordinal=0;ordinal<10;ordinal+=9) { /* compute, render */
+  assert(run(0,1)==1);
+  assert(preflights==2 && touches==1 && escapes==2 && placements==1 && !d.DrawTerminal && fence==13 && d.GpuvaFailure==S_OK);
+ }
+ assert(run(9,1)==1); /* published: the usual path costs nothing more */
+ assert(preflights==1 && !touches && escapes==1 && !placements && fence==12);
+ assert(run(0,0)==0); /* still missing after the touch */
+ assert(preflights==2 && touches==1 && submits==1 && !d.DrawTerminal && !fence && d.GpuvaFailure==E_FAIL);
+ for(unsigned v=1;v<9;++v) { /* anything else is never touched */
+  assert(run(v,1)==0);
+  assert(preflights==1 && !touches && !placements && !submits && !fence && d.GpuvaFailure==E_FAIL);
+ }
+ assert(run(0,2)==2 && d.DrawTerminal && preflights==1 && !fence); /* accepted, unknown */
+ assert(run(0,3)==0 && !d.DrawTerminal && preflights==1 && d.GpuvaFailure==-17);
+ assert(run(0,4)==0 && !d.DrawTerminal && preflights==1 && !fence); /* another held one was lost meanwhile */
+ lose=false;
+ assert(!allocations);
+''', preflight=True)
 
 
 if __name__ == '__main__':

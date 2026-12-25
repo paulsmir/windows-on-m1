@@ -2990,7 +2990,39 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
 
 /* A malformed AGX4 envelope is an application-device failure, not a
  * scheduled DMA. Prove it through a fallible escape after residency/upload;
- * keep the ordinary submit/BeginJob validation for changes after this check. */
+ * keep the ordinary submit/BeginJob validation for changes after this check.
+ *
+ * native_held_ready leaves the command buffer out of its proof, so a new one
+ * can still have the invalid entries of its Map: VidMm writes the entries of
+ * a new residency only when the device is scheduled next (touch_device). If
+ * nothing else needed a touch, the envelope is refused here, render or
+ * compute. A held command buffer then gets one touch, and the whole held set
+ * and the envelope are proven again. Once: the touch returns after its packet
+ * was scheduled and completed, so a second one has nothing to add. No other
+ * refusal is retried. Receipt measure-envelope-publish: command VA lo/hi,
+ * bytes, whether the second check passed; then the entries before the touch
+ * (placement_query): reason, valid pages in the pool, valid pages elsewhere. */
+static D3DKMT_HANDLE unpublished_envelope(ADMISSION_UMD_DEVICE *device,
+    const APPLE_AGX_G4_PREFLIGHT *q, uint64_t *slot_bytes) {
+  if (q->Ready || q->ParseResult != AppleAgxG4ParseUnmapped ||
+      q->Failure.Subsite != AppleAgxG4FailureAccess ||
+      q->Failure.Kind != AppleAgxG4AccessCpuEnvelope || q->Failure.Write ||
+      q->Failure.Va != q->CommandVa || q->Failure.Bytes != q->CommandBytes) return 0;
+  D3DKMT_HANDLE handle = 0;
+  AcquireSRWLockShared(&device->ScreenBufferLock);
+  for (UINT i = 0u; !handle && i < ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++i) {
+    const auto *slot = &device->ScreenBuffers[i];
+    if (slot->CanonicalGpuVa == q->CommandVa && slot->Active &&
+        !slot->Transition && slot->CopyHeld && slot->SubmissionHolds &&
+        q->CommandBytes <= slot->Bytes) {
+      handle = slot->KernelAllocation;
+      *slot_bytes = slot->Bytes;
+    }
+  }
+  ReleaseSRWLockShared(&device->ScreenBufferLock);
+  return handle;
+}
+
 static int g4_preflight(ADMISSION_UMD_DEVICE *device, uint64_t va,
     uint32_t bytes, const void *private_data, uint32_t private_bytes) {
   if (!private_data || !private_bytes ||
@@ -3012,10 +3044,42 @@ static int g4_preflight(ADMISSION_UMD_DEVICE *device, uint64_t va,
   request.hContext = device->KernelContext;
   request.pPrivateDriverData = q;
   request.PrivateDriverDataSize = sizeof(*q);
-  HRESULT hr = device->KernelCallbacks->pfnEscapeCb(
-      device->Adapter->RuntimeAdapter.handle, &request);
-  const int ready = SUCCEEDED(hr) && q->Ready == 1u && q->Status == 0u &&
-      q->ParseResult == AppleAgxG4ParseOk;
+  HRESULT hr = S_OK;
+  int ready = 0;
+  bool touched = false;
+  UINT published[7] = {(UINT)va, (UINT)(va >> 32), bytes};
+  for (;;) {
+    hr = device->KernelCallbacks->pfnEscapeCb(
+        device->Adapter->RuntimeAdapter.handle, &request);
+    ready = SUCCEEDED(hr) && q->Ready == 1u && q->Status == 0u &&
+        q->ParseResult == AppleAgxG4ParseOk;
+    if (ready || touched || FAILED(hr)) break;
+    uint64_t slot_bytes = 0;
+    const D3DKMT_HANDLE handle = unpublished_envelope(device, q, &slot_bytes);
+    if (!handle) break;
+    APPLE_AGX_G3_NATIVE_QUERY placement;
+    published[4] = ~0u; /* no answer */
+    if (placement_query(device, handle, va, slot_bytes, &placement)) {
+      published[4] = placement.Reason;
+      published[5] = (UINT)placement.Reserved2;
+      published[6] = (UINT)(placement.Reserved2 >> 32);
+    }
+    touched = true;
+    if (!touch_device(device, va) || !native_held_ready(device, va)) {
+      AdmissionUmdDiagnostic("measure-envelope-publish", E_FAIL,
+          published, ARRAYSIZE(published));
+      HeapFree(GetProcessHeap(), 0, q); /* GpuvaFailure is theirs. */
+      return 0;
+    }
+    /* The KMD takes only a request with empty results. */
+    q->Ready = q->Status = q->ParseResult = 0u;
+    q->Failure = {};
+  }
+  if (touched) {
+    published[3] = (UINT)ready;
+    AdmissionUmdDiagnostic("measure-envelope-publish", ready ? S_OK : E_FAIL,
+        published, ARRAYSIZE(published));
+  }
   if (!ready) {
     device->GpuvaFailure = FAILED(hr) ? hr : E_FAIL;
     UINT values[] = {q->Status, q->ParseResult, q->Failure.Subsite,
@@ -3140,8 +3204,10 @@ static int submit(void *context, const uint64_t *written,
     return device->DrawTerminal ? 2 : 0;
   }
   if (!native_held_ready(device, va)) return device->DrawTerminal ? 2 : 0;
-  /* Return 0, never the accepted/uncertain result 2: no DMA was scheduled. */
-  if (!g4_preflight(device, va, bytes, private_data, private_bytes)) return 0;
+  /* 2 only when its touch was accepted and never seen to complete; otherwise
+   * no DMA was scheduled. */
+  if (!g4_preflight(device, va, bytes, private_data, private_bytes))
+    return device->DrawTerminal ? 2 : 0;
   request.Commands = va;
   request.CommandLength = bytes;
   request.BroadcastContextCount = 1;
