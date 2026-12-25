@@ -174,6 +174,8 @@ void kmd_place(unsigned i, unsigned where) {
  AppleAgxG3NativeCacheInvalidate(&p.NativeReady,(ULONGLONG)(ULONG_PTR)&allocation[i]);
  ++kmd_placements;
 }
+/* The middle entry of the (shared) leaf table: absent, the walk says NoTable. */
+void kmd_table(unsigned on) { ms[(VA0>>25)&2047]=on ? &me : NULL; }
 void kmd_foreign(unsigned i) { ptes[((VA0+(ULONGLONG)i*65536u)>>12)&8191].AllocationOffset+=4096u; }
 /* DxgkDdiOpenAllocation Flags.ReadOnly of allocation i for this device. */
 void kmd_read_only(unsigned i, unsigned ro) { opened[i].ReadOnly=ro; }
@@ -214,6 +216,7 @@ UMD_SIDE = r'''
 #pragma clang diagnostic pop
 #include "umd_residency_trim.h"
 #include "umd_cpu_pool_rehome.h"
+#include "umd_map_publish_wait.h"
 using UINT=unsigned;using ULONGLONG=unsigned long long;using HRESULT=int;using LONG=int;
 using D3DKMT_HANDLE=unsigned;using HANDLE=void*;using BOOL=int;using BYTE=unsigned char;
 using SIZE_T=size_t;using PVOID=void*;
@@ -236,7 +239,7 @@ using SIZE_T=size_t;using PVOID=void*;
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) SLOTS
 extern "C" {
 void kmd_init(void); void kmd_place(unsigned,unsigned); void kmd_foreign(unsigned);
-void kmd_withdraw(unsigned); void kmd_read_only(unsigned,unsigned);
+void kmd_withdraw(unsigned); void kmd_read_only(unsigned,unsigned); void kmd_table(unsigned);
 int kmd_escape(void*,unsigned);
 extern unsigned kmd_escapes, kmd_batches, kmd_placements;
 }
@@ -284,11 +287,17 @@ static unsigned GetEnvironmentVariableA(const char *name,char *out,unsigned size
  if(n>=size)return n+1;memcpy(out,v,n+1);return n;
 }
 static unsigned sleeps;
-static void Sleep(unsigned) {++sleeps;}
+static ULONGLONG clock_ms;
+static void Sleep(unsigned ms) {++sleeps;clock_ms+=ms;}
+static ULONGLONG GetTickCount64() {return clock_ms;}
 static bool AdmissionUmdMeasureEnabled() {return false;}
 static unsigned long long AdmissionUmdWatchVa() {return 0;}
+static unsigned publish_receipts; static HRESULT last_publish_hr; static UINT last_publish[10];
 static unsigned rehome_receipts; static HRESULT last_rehome_hr; static UINT last_rehome[11];
 static void AdmissionUmdDiagnostic(const char *name,HRESULT hr,const UINT *v,size_t n) {
+ if(!strcmp(name,"measure-map-publish")) {
+  assert(n==10);++publish_receipts;last_publish_hr=hr;memcpy(last_publish,v,sizeof(last_publish));
+ }
  if(!strcmp(name,"measure-cpu-pool-rehome")) {
   assert(n==11);++rehome_receipts;last_rehome_hr=hr;memcpy(last_rehome,v,sizeof(last_rehome));
  }
@@ -306,6 +315,8 @@ enum { PLACE_POOL=3u, PLACE_SYSTEM=0u, PLACE_NONE=~0u };
 static const D3DKMT_HANDLE handle_of[3]={0x41u,0x42u,0x43u};
 static unsigned where[3], refcount[3], pending_evict[3];
 static uint64_t pool_free;           /* free bytes in segment 3 */
+static ULONGLONG publish_at;         /* late entries appear with a touch from then on */
+static unsigned late_place;          /* where VidMm puts them */
 static bool stuck_eviction;          /* VidMm never processes an eviction */
 static bool keep_demoting;           /* someone else refills the pool */
 static bool leaves_withheld;         /* pool PTEs whose native leaves never publish */
@@ -345,6 +356,10 @@ static HRESULT submit_cb(HANDLE,D3DDDICB_SUBMITCOMMAND *r) {
  auto *t=(const APPLE_AGX_G4_TOUCH *)r->pPrivateDriverData;
  if(t && r->PrivateDriverDataSize==sizeof(*t) && t->Magic==APPLE_AGX_G4_TOUCH_MAGIC) {
   ++touches;
+  if(publish_at && clock_ms>=publish_at) {
+   kmd_table(1);
+   for(unsigned i=0;i<3;++i) if(where[i]==PLACE_NONE && refcount[i]) place(i,late_place);
+  }
   /* Scheduling the device lets VidMm run its queued page-outs. */
   for(unsigned i=0;i<3 && !stuck_eviction;++i)
    if(pending_evict[i]) {pending_evict[i]=0;place(i,PLACE_NONE);}
@@ -373,7 +388,7 @@ static void init(ADMISSION_UMD_DEVICE &d) {
  d={};d.Adapter=&adapter;d.KernelCallbacks=&cbks;d.KernelContext=(HANDLE)7;
  d.RuntimeDevice.handle=(HANDLE)3;d.RenderSyncObject=8;d.NextRenderFence=20;d.PagingQueue=(HANDLE)5;
  d.DirectCpuPool=TRUE;
- kmd_init();
+ kmd_table(1);kmd_init();publish_receipts=0;clock_ms=5000;publish_at=0;late_place=PLACE_POOL;
  for(unsigned i=0;i<3;++i) {where[i]=PLACE_POOL;refcount[i]=1;pending_evict[i]=0;}
  pool_free=0;stuck_eviction=keep_demoting=leaves_withheld=false;
  makes=evicts=eager_evicts=lazy_evicts=touches=jobs=sleeps=rehome_receipts=0;
@@ -413,7 +428,7 @@ class CpuPoolRehome(unittest.TestCase):
         umd = umd_text if umd_text is not None else UMD.read_text()
         names = ('find_slot', 'trim_residency_with', 'trim_residency',
                  'residency_request', 'touch_device', 'placement_query',
-                 'evict_now', 'rehome_cpu_pool', 'native_held_ready') + tuple(extra_names) + (
+                 'evict_now', 'wait_map_publication', 'rehome_cpu_pool', 'native_held_ready') + tuple(extra_names) + (
                  'submit', 'AdmissionUmdGpuvaValidateCpuPoolMap')
         umd_funcs = '\n'.join(umd_function(umd, n) for n in names
                               if n in umd or n == 'find_slot')
@@ -452,6 +467,7 @@ class CpuPoolRehome(unittest.TestCase):
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             run_env = dict(os.environ)
             run_env.pop('APPLE_AGX_CPU_POOL_REHOME', None)
+            run_env.pop('APPLE_AGX_MAP_PUBLISH_WAIT', None)
             run_env.update(env or {})
             run = subprocess.run([str(exe)], capture_output=True, text=True,
                                  timeout=60, env=run_env)
@@ -676,6 +692,64 @@ class CpuPoolRehome(unittest.TestCase):
  assert(submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence)==1);
  for(unsigned i=1;i<4;++i) assert(d.ScreenBuffers[i].Flags & AppleAgxWin32BufferGpuWrite);
 ''')
+
+    LATE = r'''
+ /* EXP3276: slot 2, a GPU-only allocation just made resident, has no entry. */
+ init(d);place(1,PLACE_NONE);publish_at=5000+900;hold(d);
+ const int late_result=submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence);
+'''
+
+    def test_entries_published_late_are_awaited_not_refused(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? EXP3276: a process
+        idle on the GPU for seconds used a new allocation; VidMm had published
+        no entry for it when one touch had passed, and the proof was refused
+        1.8 ms later (device removed, Portal 2 gone). A resident allocation
+        with no entry anywhere must be awaited (bounded), for every slot kind
+        and a missing table too, without an eviction, and only the complete
+        native proof may then admit the job."""
+        self.build(self.LATE + r'''
+ assert(late_result==1 && jobs==1 && d.GpuvaFailure==S_OK && !d.DrawTerminal);
+ assert(!evicts && !makes && !rehome_receipts && publish_receipts==1 && last_publish_hr==S_OK);
+ assert(last_publish[0]==ADMISSION_UMD_REHOME_SUBMIT && last_publish[2]>=900 && last_publish[2]<=916);
+ assert(last_publish[1]==sleeps && sleeps<64 && !last_publish[3] && last_publish[4]==16);
+ assert(!last_publish[5] && !last_publish[6] && last_publish[7]==0x42 && last_publish[9]==0x11);
+ /* All held allocations and their leaf table late together (reason NoTable). */
+ init(d);for(unsigned i=0;i<3;++i) place(i,PLACE_NONE);
+ kmd_table(0);publish_at=5000+300;hold(d);
+ assert(submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence)==1 && jobs==1);
+ assert(!evicts && !makes && publish_receipts==1);
+ /* A CPU map finds the same state. */
+ init(d);d.ScreenBuffers[0].Active=FALSE;
+ auto &heap=d.ScreenBuffers[1];heap.Mapped=FALSE;heap.LockedBase=nullptr;heap.Transition=TRUE;
+ place(0,PLACE_NONE);kmd_table(0);publish_at=5000+40;
+ assert(AdmissionUmdGpuvaValidateCpuPoolMap(&d,101)==1 && d.GpuvaFailure==S_OK);
+ assert(!evicts && !makes && publish_receipts==1 && last_publish[0]==ADMISSION_UMD_REHOME_MAP);
+ /* Late and then outside the pool: the placement repair takes over. */
+ init(d);place(0,PLACE_NONE);pool_free=0;late_place=PLACE_SYSTEM;publish_at=5000+40;hold(d);
+ assert(submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence)==1 && where[0]==PLACE_POOL);
+ assert(publish_receipts==1 && rehome_receipts==1 && last_rehome[2]==APPLE_AGX_G3_NATIVE_QUERY_NOT_POOL);
+''')
+
+    def test_entries_that_never_come_end_in_a_bounded_refusal(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? The wait must end:
+        an allocation VidMm never publishes is refused as before, after about
+        ADMISSION_UMD_PUBLISH_WAIT_MS, and no job runs without its proof."""
+        self.build(r'''
+ init(d);place(1,PLACE_NONE);hold(d);
+ assert(submit(&d,nullptr,0,0x10000,256,&private_data,4,&fence)==0);
+ assert(!jobs && !evicts && d.GpuvaFailure==E_OUTOFMEMORY && !d.DrawTerminal);
+ assert(publish_receipts==1 && last_publish_hr==E_OUTOFMEMORY);
+ assert(clock_ms>=7000 && clock_ms<=7000+ADMISSION_UMD_PUBLISH_PAUSE_MAX_MS);
+ assert(last_publish[6]==APPLE_AGX_G3_NATIVE_QUERY_NOT_RESIDENT);
+''')
+
+    def test_switch_off_reproduces_the_exp3276_refusal(self):
+        """WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH? RED control: with
+        the kill switch the same late entries are refused after one touch."""
+        self.build(self.LATE + r'''
+ assert(late_result==0 && !jobs && d.GpuvaFailure==E_OUTOFMEMORY && touches==1 && !sleeps);
+ assert(!publish_receipts);
+''', env={'APPLE_AGX_MAP_PUBLISH_WAIT': '0'})
 
 
 if __name__ == '__main__':
