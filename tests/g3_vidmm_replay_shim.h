@@ -282,7 +282,7 @@ typedef struct _ADMISSION_OBJECT_DEVICE { UINT Magic; void *Adapter; } ADMISSION
 typedef struct { UINT Magic,Flags; ADMISSION_OBJECT_DEVICE *Device;
   UINT FenceOutstanding, NodeOrdinal; } ADMISSION_OBJECT_CONTEXT;
 typedef struct _ADMISSION_DEVICE { ADMISSION_OBJECT_DEVICE Object; LONG Win32Generation; ADMISSION_G3_PROCESS *GpuvaG3Process; } ADMISSION_DEVICE;
-typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG QualificationCookie,Win32ClassId,Win32Flags,WrittenPrimary,Presentation; UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator; ADMISSION_POOL_PLACEMENT PoolPlacement; volatile LONGLONG LocalPlacement; } ADMISSION_ALLOCATION_HANDLE;
+typedef struct { ADMISSION_ALLOCATION_OBJECT Object; ULONG QualificationCookie,Win32ClassId,Win32Flags,WrittenPrimary,Presentation; UINT PrimaryRefreshNumerator,PrimaryRefreshDenominator; ADMISSION_POOL_PLACEMENT PoolPlacement; volatile LONGLONG LocalPlacement; ULONG GdiType,GdiSegment; } ADMISSION_ALLOCATION_HANDLE;
 #define ADMISSION_G3_SYSTEM_SHAPE_COUNT 16u
 typedef struct { ULONG ClassId,Win32Flags,Traits,SizeLog2; ULONGLONG Groups[4]; ULONGLONG UnpublishedVa,UnpublishedIpa; } ADMISSION_G3_SYSTEM_SHAPE;
 #define ADMISSION_OPEN_ALLOCATION_MAGIC 0x4f504152u
@@ -490,7 +490,7 @@ typedef struct {
 typedef struct { int Valid; } ADMISSION_BACKEND_IMAGE_SNAPSHOT;
 typedef struct { ULONG Fence; ULONGLONG ContextToken; } ADMISSION_RENDER_PACKET_DESCRIPTION;
 typedef struct { unsigned State; ADMISSION_RENDER_PACKET_DESCRIPTION Description; } REPLAY_PACKET;
-struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid; LONG RenderDpcFence,SchedulerDpcPending; DXGKRNL_INTERFACE Interface; void *GpuvaG3State; BOOLEAN Started;
+struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid,GdiAccel; LONG RenderDpcFence,SchedulerDpcPending; DXGKRNL_INTERFACE Interface; void *GpuvaG3State; BOOLEAN Started;
   PDEVICE_OBJECT PhysicalDeviceObject; ADMISSION_CONTEXT *ObjectAdapter;
   volatile LONG G3CopyQueryFailureClaim;
   ULONG G3CopyQueryFailurePredicate,G3CopyQueryFailureStatus;
@@ -874,6 +874,8 @@ static NTSTATUS AdmissionGpuvaG3BrokerTable(ADMISSION_G3_PROCESS *,ULONGLONG,BOO
 static NTSTATUS AdmissionGpuvaG3MirrorTable(ADMISSION_G3_PROCESS *,ULONGLONG,PVOID);
 static NTSTATUS AdmissionGpuvaG3AttachContext(ADMISSION_RENDER_CONTEXT *,ADMISSION_DEVICE *);
 static NTSTATUS AdmissionGpuvaG3EnsurePresentArena(ADMISSION_RENDER_CONTEXT *);
+/* No surface of Wom1GdiAccel here (tests/g4_aperture_native_leaf.c counts). */
+static void AdmissionNoteGdiGroup(BOOLEAN mapped) { (void)mapped; abort(); }
 static NTSTATUS AdmissionGpuvaG3EnsureGdiArena(ADMISSION_RENDER_CONTEXT *);
 static void AdmissionGpuvaG3DetachContext(ADMISSION_RENDER_CONTEXT *);
 #if defined(G3_PRIVATE_COMBINED)
