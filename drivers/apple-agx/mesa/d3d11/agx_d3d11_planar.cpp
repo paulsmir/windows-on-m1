@@ -102,11 +102,12 @@ planar_view_plane(const AgxPlanar *planar, DXGI_FORMAT format, bool uav, UINT *p
 D3D11DDI_DEVICEFUNCS inner; /* the table before the hook */
 std::once_flag inner_once;
 
-/* Render targets on the planes work through the frontend but are opt-in:
- * Chromium's D3DImageBackingFactory takes NV12 with D3D11_FORMAT_SUPPORT_
- * RENDER_TARGET as "shared NV12 images work" and then creates shared
- * textures, which are not implemented, where it converts with its own
- * shaders today. */
+/* Render targets on the planes work through the frontend but are opt-in
+ * until a bench run has shown them.  Programs cannot see that: the runtime
+ * answers CheckFormatSupport for NV12 and P010 with SHADER_SAMPLE,
+ * RENDER_TARGET and TYPED_UNORDERED_ACCESS_VIEW whatever the driver says
+ * (measured with a driver that reports no bit at all); of the DDI's bits only
+ * the decoder's, the encoder's and the video processor's reach a program. */
 bool
 planar_targets(void)
 {

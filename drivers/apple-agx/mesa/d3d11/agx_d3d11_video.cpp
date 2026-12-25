@@ -13,6 +13,9 @@
  * (agx_video_cs.hlsl) into a texture of the processor, then the frontend's
  * ordinary blit to the output.
  *
+ * The DDI's documented failures are DXGI_ERROR_UNSUPPORTED for a view and
+ * E_OUTOFMEMORY for a blit: any other code is a driver error to the runtime.
+ *
  * Only what is implemented is reported: no decoder profiles, no
  * deinterlacing (interlaced streams are shown as whole frames), no PQ, HLG
  * or linear-light content, no planar output.
@@ -447,8 +450,8 @@ CreateVideoProcessorInputView(D3D10DDI_HDEVICE hDevice,
             pipe_sampler_view_reference(&view->views[p], NULL);
       UINT values[4] = {view->resource ? (UINT)view->resource->Format : ~0u, args->FourCC,
                         args->MipSlice, args->FirstArraySlice};
-      AgxD3d10WindowsDiagnostic("reject-video-processor-input", E_INVALIDARG, values, 4u);
-      return E_INVALIDARG;
+      AgxD3d10WindowsDiagnostic("reject-video-processor-input", DXGI_ERROR_UNSUPPORTED, values, 4u);
+      return DXGI_ERROR_UNSUPPORTED;
    }
    return S_OK;
 }
@@ -478,8 +481,8 @@ CreateVideoProcessorOutputView(D3D10DDI_HDEVICE hDevice,
       return S_OK;
    UINT values[3] = {view->resource ? (UINT)view->resource->Format : ~0u, args->MipSlice,
                      args->FirstArraySlice};
-   AgxD3d10WindowsDiagnostic("reject-video-processor-output", E_INVALIDARG, values, 3u);
-   return E_INVALIDARG;
+   AgxD3d10WindowsDiagnostic("reject-video-processor-output", DXGI_ERROR_UNSUPPORTED, values, 3u);
+   return DXGI_ERROR_UNSUPPORTED;
 }
 
 void APIENTRY
@@ -547,8 +550,8 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
    if (!processor || !processor->shader || !destination || (streamCount && !streams) ||
        streamCount > AGX_VIDEO_STREAMS) {
       UINT values[2] = {destination != NULL, streamCount};
-      AgxD3d10WindowsDiagnostic("reject-video-processor-blt", E_INVALIDARG, values, 2u);
-      return E_INVALIDARG;
+      AgxD3d10WindowsDiagnostic("reject-video-processor-blt", E_OUTOFMEMORY, values, 2u);
+      return E_OUTOFMEMORY;
    }
    struct agx_video_rect whole = {0, 0, (int32_t)u_minify(destination->width0, output->level),
                                   (int32_t)u_minify(destination->height0, output->level)};

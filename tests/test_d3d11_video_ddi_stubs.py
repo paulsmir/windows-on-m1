@@ -22,6 +22,17 @@ class VideoDdiStubs(unittest.TestCase):
         filled = re.findall(r'f->(pfn\w+) = ', INC.read_text())
         self.assertEqual(sorted(members), sorted(filled))
         self.assertIn('#define AGX_VIDEO_DDI_ENTRIES %du' % len(members), INC.read_text())
+    def test_documented_failures_only(self):
+        """The video DDIs return their HRESULT: Microsoft documents DXGI_ERROR_UNSUPPORTED for a refused view and
+        E_OUTOFMEMORY for a failed blit. E_INVALIDARG, as it was, is a driver error to the runtime."""
+        text = (INC.parent / 'agx_d3d11_video.cpp').read_text()
+        allowed = {'CreateVideoProcessorInputView': {'S_OK', 'DXGI_ERROR_UNSUPPORTED'},
+                   'CreateVideoProcessorOutputView': {'S_OK', 'DXGI_ERROR_UNSUPPORTED'},
+                   'VideoProcessorBlt': {'S_OK', 'E_OUTOFMEMORY', 'hr'}}
+        for name, codes in allowed.items():
+            body = re.search(r'^HRESULT APIENTRY\n%s\(.*?^}' % name, text, re.S | re.M).group(0)
+            self.assertEqual(set(re.findall(r'return (\w+);', body)), codes, name)
+
 
 if __name__ == '__main__':
     unittest.main()
