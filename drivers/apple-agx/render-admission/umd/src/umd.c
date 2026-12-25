@@ -1614,33 +1614,27 @@ static HRESULT APIENTRY AdmissionUmdRotateResourceIdentities(
     DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *Args) {
   ADMISSION_UMD_DEVICE *device;
   ADMISSION_UMD_RESOURCE *first;
-  D3DKMT_HANDLE saved;
   UINT index;
   if (Args == NULL || Args->Resources < 2u || Args->pResources == NULL)
     return E_INVALIDARG;
   device = AdmissionUmdDeviceFromDxgi(Args->hDevice);
   first = AdmissionUmdResourceFromDxgi(Args->pResources[0]);
-  if (device == NULL || !AdmissionUmdResourceIsExact(first))
+  if (device == NULL || !AdmissionUmdResourceIsExact(first) ||
+      first->Retirement == NULL)
     return E_INVALIDARG;
   for (index = 1u; index < Args->Resources; ++index) {
     ADMISSION_UMD_RESOURCE *resource =
         AdmissionUmdResourceFromDxgi(Args->pResources[index]);
-    if (resource == NULL ||
+    if (resource == NULL || resource->Retirement == NULL ||
         !AdmissionUmdDirectFlipCompatible(
             &first->DirectFlip, &resource->DirectFlip, 0u,
             (UINT)D3DDDIFMT_A8R8G8B8))
       return E_INVALIDARG;
   }
-  saved = first->KernelAllocation;
-  for (index = 0u; index + 1u < Args->Resources; ++index) {
-    ADMISSION_UMD_RESOURCE *to =
-        AdmissionUmdResourceFromDxgi(Args->pResources[index]);
-    ADMISSION_UMD_RESOURCE *from =
-        AdmissionUmdResourceFromDxgi(Args->pResources[index + 1u]);
-    to->KernelAllocation = from->KernelAllocation;
-  }
-  AdmissionUmdResourceFromDxgi(
-      Args->pResources[Args->Resources - 1u])->KernelAllocation = saved;
+  for (index = 0u; index + 1u < Args->Resources; ++index)
+    AdmissionUmdResourceExchangeIdentity(
+        AdmissionUmdResourceFromDxgi(Args->pResources[index]),
+        AdmissionUmdResourceFromDxgi(Args->pResources[index + 1u]));
   return S_OK;
 }
 

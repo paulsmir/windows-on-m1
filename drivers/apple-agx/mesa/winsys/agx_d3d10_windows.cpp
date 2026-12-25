@@ -1585,6 +1585,29 @@ UINT AgxD3d10WindowsPresentationFormat(
   return Resource ? Resource->Resource.DxgiFormat : 0u;
 }
 
+/* What each resource shows AFTER the rotation: {count, mixed (window and
+ * full-screen buffers in one rotation), device low/high, then for the first
+ * eight resources allocation, release class (AdmissionUmdRetirementClass),
+ * hRTResource low}.  An exclusive DISCARD chain rotates at every present, so
+ * the first 8 rotations of a process are written and the first 64 mixed. */
+static void rotation_receipt(const AGX_D3D10_WINDOWS_DEVICE *Device,
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *const *Resources,UINT Count,
+    BOOL Mixed) {
+  static volatile LONG uniform,mixed;
+  if(Mixed ? InterlockedIncrement(&mixed)>64 : InterlockedIncrement(&uniform)>8)
+    return;
+  UINT values[28]={Count,Mixed?1u:0u,(UINT)(ULONG_PTR)&Device->Runtime,
+      (UINT)(((ULONG_PTR)&Device->Runtime>>16)>>16)};
+  const UINT shown=Count<8u?Count:8u;
+  for(UINT i=0;i<shown;++i) {
+    const ADMISSION_UMD_RETIREMENT *record=Resources[i]->Resource.Retirement;
+    values[4u+3u*i]=(UINT)record->KernelAllocation;
+    values[5u+3u*i]=(UINT)AdmissionUmdRetirementClass(record);
+    values[6u+3u*i]=(UINT)(ULONG_PTR)record->RuntimeResource;
+  }
+  AdmissionUmdDiagnostic("measure-rotate-identities",S_OK,values,4u+3u*shown);
+}
+
 HRESULT AgxD3d10WindowsPresentationRotate(
     AGX_D3D10_WINDOWS_DEVICE *Device,
     AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE **Resources,UINT Count) {
@@ -1623,25 +1646,21 @@ HRESULT AgxD3d10WindowsPresentationRotate(
       return HRESULT_FROM_WIN32(ERROR_BUSY);
     }
   }
-  D3DKMT_HANDLE saved=Resources[0]->Resource.KernelAllocation;
-  AGX_WIN32_SCREEN_BUFFER savedBuffer=Resources[0]->RenderBuffer;
-  struct pipe_resource *savedTarget=Resources[0]->RenderResource;
-  struct pipe_resource *savedPrivate=Resources[0]->Private;
+  /* X,Y,Z -> Y,Z,X as exchanges of neighbours, the runtime's own order. */
+  BOOL mixed=FALSE;
   for(UINT i=0;i+1u<Count;++i) {
-    Resources[i]->Resource.KernelAllocation=
-        Resources[i+1u]->Resource.KernelAllocation;
-    Resources[i]->Resource.Retirement->KernelAllocation=
-        Resources[i+1u]->Resource.KernelAllocation;
-    Resources[i]->RenderBuffer=Resources[i+1u]->RenderBuffer;
-    Resources[i]->RenderResource=Resources[i+1u]->RenderResource;
-    Resources[i]->Private=Resources[i+1u]->Private;
+    AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *a=Resources[i],*b=Resources[i+1u];
+    if(AdmissionUmdRetirementClass(a->Resource.Retirement)!=
+       AdmissionUmdRetirementClass(b->Resource.Retirement)) mixed=TRUE;
+    AdmissionUmdResourceExchangeIdentity(&a->Resource,&b->Resource);
+    const AGX_WIN32_SCREEN_BUFFER buffer=a->RenderBuffer;
+    a->RenderBuffer=b->RenderBuffer;b->RenderBuffer=buffer;
+    struct pipe_resource *target=a->RenderResource;
+    a->RenderResource=b->RenderResource;b->RenderResource=target;
+    target=a->Private;a->Private=b->Private;b->Private=target;
   }
-  Resources[Count-1u]->Resource.KernelAllocation=saved;
-  Resources[Count-1u]->Resource.Retirement->KernelAllocation=saved;
-  Resources[Count-1u]->RenderBuffer=savedBuffer;
-  Resources[Count-1u]->RenderResource=savedTarget;
-  Resources[Count-1u]->Private=savedPrivate;
   ReleaseSRWLockExclusive(&Device->Runtime.ScreenBufferLock);
+  rotation_receipt(Device,Resources,Count,mixed);
   return S_OK;
 }
 
