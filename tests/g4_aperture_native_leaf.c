@@ -12,7 +12,10 @@
 #include "render_omitted_leaves.h"
 #define VOID void
 #define ADMISSION_ALLOCATION_OBJECT_MAGIC 42
-typedef struct { struct { unsigned Magic; struct {uint64_t Size;} Description;} Object;} ADMISSION_ALLOCATION_HANDLE;
+typedef struct { struct { unsigned Magic; struct {uint64_t Size;} Description;} Object;unsigned GdiType;} ADMISSION_ALLOCATION_HANDLE;
+#define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
+static unsigned gdi_groups[2];
+static void AdmissionNoteGdiGroup(int mapped) {++gdi_groups[mapped?0:1];}
 typedef struct {long long QuadPart;} QPC;
 static QPC KeQueryPerformanceCounter(void *p) {(void)p;return (QPC){123};}
 static void AdmissionRecordG4OmittedLeaves(void *a,const ADMISSION_OMITTED_LEAVES *r) {(void)a;assert(r->Version==1 && r->Bytes==2976);}
@@ -135,6 +138,11 @@ static int AppleAgxGpuvaG3GraphTryLeafBackingEx(GRAPH *g, ULONGLONG table,
   return AppleAgxGpuvaG3GraphTryLeafBacking(g,table,index,ipa,write,kind,unavailable);
 }
 static BOOLEAN AdmissionG3LeafGpuPrivate(const void *update) {(void)update;return FALSE;}
+static const ADMISSION_ALLOCATION_HANDLE *AdmissionG3LeafHandle(
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update) {
+  const ADMISSION_ALLOCATION_HANDLE *handle=update->hAllocation;
+  return handle && handle->Object.Magic==ADMISSION_ALLOCATION_OBJECT_MAGIC ? handle : NULL;
+}
 /* GC scope and the MP-1/MP-2 receipts: not part of this replay */
 static bool AdmissionG3GcSegment(const void *adapter,unsigned segment) {(void)adapter;(void)segment;return true;}
 static void AdmissionG3GcCount(void *adapter,const void *update,const void *process,unsigned segment,bool gpu_private,unsigned long long ipa) {(void)adapter;(void)update;(void)process;(void)segment;(void)gpu_private;(void)ipa;}
@@ -252,10 +260,13 @@ int main(int argc,char **argv) {
   DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE update={0};
   shadow.BrokerIpa=0x90000000; process.TableShadows=&shadow; process.State=&state;
   update.NumPageTableEntries=4; update.pPageTableEntries=ptes;
-  ADMISSION_ALLOCATION_HANDLE allocation={.Object={42,{0x10000}}};
+  /* Wom1GdiSurface words 36 and 37: does VidMm back the CDD's CPU-visible
+   * staging surface with whole 16 KiB groups? */
+  ADMISSION_ALLOCATION_HANDLE allocation={.Object={42,{0x10000}},.GdiType=2};
   update.hAllocation=&allocation;
   for (UINT i=0;i<4;++i) { ptes[i].Valid=1; ptes[i].PageAddress=0x10000+i; }
   assert(AdmissionG3UpdateLeaf(&process,shadow.BrokerIpa,&update,&adapter,&failure)==0);
+  assert(gdi_groups[0]==1 && gdi_groups[1]==0);
   assert(process.Graph.Leaf.AuxIpa==0x10000000 && process.Graph.Leaf.Writable);
   assert(process.Graph.Mappings==4);
 
@@ -269,6 +280,8 @@ int main(int argc,char **argv) {
   ptes[1].PageAddress=0x20001;
   assert(AdmissionG3UpdateLeaf(&process,shadow.BrokerIpa,&update,&adapter,&failure)==0);
   assert(process.Graph.Leaf.AuxIpa==0 && process.Graph.Mappings==4);
+  assert(gdi_groups[0]==1 && gdi_groups[1]==1);
+  allocation.GdiType=0; /* any other allocation is not counted */
   assert(state.UnpublishedGroups[0]==1);
   assert(state.OmittedLeaves.TotalEvents==1 && state.OmittedLeaves.TotalGroups==1);
   const ADMISSION_OMITTED_EVENT *event=&state.OmittedLeaves.Events[0];
@@ -387,6 +400,7 @@ int main(int argc,char **argv) {
   for (UINT i=0;i<4;++i) assert(!shadow.LogicalPtes[i].Flags);
   assert(!process.Graph.Mappings && !process.Graph.Publications);
   free(shadow.LogicalPtes);
+  assert(gdi_groups[0]==1 && gdi_groups[1]==1);
   puts("T7d native-leaf safety: PASS; scattered GPU residency remains unsupported");
   return 0;
 }

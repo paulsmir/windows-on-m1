@@ -267,7 +267,7 @@ static NTSTATUS AdmissionGetStandardAllocationDriverDataImpl(
   D3DKMDT_SHADOWSURFACEDATA *shadow = NULL;
   D3DKMDT_STAGINGSURFACEDATA *staging = NULL;
   ADMISSION_ALLOCATION_DESCRIPTION description;
-  ADMISSION_PRESENT_RESOURCE_DATA resource;
+  ADMISSION_PRESENT_RESOURCE_DATA resource = {0};
   ULONG bytesPerPixel;
   UINT suppliedBytes, suppliedResource;
   BOOLEAN cpuVisible;

@@ -1486,6 +1486,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiQueryAdapterInfo(
           caps->CursorScaledWithMultiPlaneOverlayPlane0 = FALSE;
           caps->MaxQueuedMultiPlaneOverlayFlipVSync = 1u;
         }
+        caps->PresentationCaps.SupportKernelModeCommandBuffer = 0u;
         /* GDI acceleration only as one contract behind Wom1GdiAccel=1:
          * these bits, the surfaces and the command DDI. 0 leaves every bit
          * of PresentationCaps clear. */
