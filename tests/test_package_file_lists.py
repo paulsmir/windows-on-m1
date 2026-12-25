@@ -21,6 +21,7 @@ INF = read(AGX / 'render-admission/AppleAgxRenderAdmission.inf')
 REPACK = read(AGX / 'render-admission/scripts/repackage-driver.ps1')
 VERIFY = read(AGX / 'render-admission/scripts/verify-package-version.ps1')
 REMOVE = read(ROOT / 'scripts/agx-remove-experiment-driver.ps1')
+REMOVE_OLD = read(AGX / 'windows/scripts/remove-experiment-driver.ps1')
 SYSTEM32 = ['AppleAgxRenderAdmissionUmd.dll', 'AppleAgxOpenGLArm64.dll', 'AppleAgxOpenGLX64.dll',
             'AppleAgxRenderAdmissionUmdArm64.dll', 'AppleAgxRenderAdmissionUmdX64.dll']
 STORE = ['AppleAgxRenderAdmission.sys', 'AppleAgxOpenGL32.dll', 'AppleAgxOpenGL64.dll']
@@ -91,6 +92,20 @@ class PackageFileLists(unittest.TestCase):
         self.assertLess(REMOVE.index('$copies = @(Get-InfCopiedFile'), REMOVE.index('/remove-device'))
         self.assertLess(REMOVE.index('/delete-driver $Expected'), REMOVE.index('foreach ($file in @($sys) + $copies)'))
         self.assertIn('-or $result.Copies.Count', REMOVE)
+
+    def test_a_held_file_does_not_stop_the_removal(self):
+        # The behavior is in scripts/test-agx-remove-left-files.ps1 (Windows); here: both scripts have that code and
+        # nothing between the deleted package and the receipt deletes a file in another way.
+        block = r'(?ms)^\$LeftFiles = .*?^function Clear-LeftFile.*?^\}\n'
+        self.assertEqual(re.search(block, REMOVE).group(0), re.search(block, REMOVE_OLD).group(0))
+        for text in (REMOVE, REMOVE_OLD):
+            after = text[text.index('/delete-driver $Expected'):]
+            order = [after.index(s) for s in ('{ Remove-InstalledFile $file })', 'try { Write-LeftFile', 'sc.exe delete',
+                                              'Cert:', 'FilesLeft = @($earlier + $left)', 'Set-Content -LiteralPath $ReceiptPath',
+                                              'exact driver files remain')]
+            self.assertEqual(order, sorted(order))
+            self.assertEqual(re.findall(r'Remove-Item (\S+)', after), ['$cert'])
+            self.assertLess(text.index('$earlier = @(Clear-LeftFile)'), text.index('Get-PnpDevice -InstanceId'))
 
     def test_the_forwarder_and_the_arm64_icd_are_told_apart_before_the_output_is_touched(self):
         # Swapped arguments: render-admission/scripts/test-repackage-opengl.ps1 (Windows).

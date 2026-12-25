@@ -16,6 +16,63 @@ $key = 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters'
 $sys = 'C:\Windows\System32\drivers\AppleAgxRenderAdmission.sys'
 $umd = 'C:\Windows\System32\AppleAgxRenderAdmissionUmd.dll'
 
+# A program that runs keeps the DLLs that it has loaded: Windows refuses to delete
+# them, but a loaded file can get another name. It then no longer answers for the
+# package, the next package can copy its own file, and Windows deletes the old one
+# at the next restart. What is left is in $LeftFiles for the next run.
+$LeftFiles = Join-Path $env:ProgramData 'AppleAgx\files-left.json'
+function Request-DeleteAtRestart([string]$Path, [uint32]$Flags = 4) {
+    # MoveFileEx with MOVEFILE_DELAY_UNTIL_REBOOT and no new name
+    if (!('AppleAgx.Restart' -as [type])) {
+        Add-Type -Namespace AppleAgx -Name Restart -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool MoveFileEx(string existing, IntPtr none, uint flags);'
+    }
+    return [AppleAgx.Restart]::MoveFileEx($Path, [IntPtr]::Zero, $Flags)
+}
+function Remove-InstalledFile([string]$Path) {
+    # Nothing when the file is gone, else the record of the file that is left.
+    if (!(Test-Path -LiteralPath $Path)) { return }
+    try { Remove-Item -LiteralPath $Path -Force -ErrorAction Stop; return } catch { $reason = "$($_.Exception.Message)" }
+    $left = [ordered]@{ Utc = [DateTime]::UtcNow.ToString('o'); Original = $Path; Path = $Path; Sha256 = $null;
+        DeleteAtRestart = $false; Reason = $reason }
+    try { $left.Sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash } catch { $left.Reason += " / hash: $($_.Exception.Message)" }
+    try {
+        $aside = "$Path.left-" + [guid]::NewGuid().ToString('N')
+        [IO.File]::Move($Path, $aside)
+        $left.Path = $aside
+        # Only the new name: the old one may belong to the next package by then.
+        $left.DeleteAtRestart = Request-DeleteAtRestart $aside
+    } catch { $left.Reason += " / rename: $($_.Exception.Message)" }
+    [pscustomobject]$left
+}
+function Read-LeftFile {
+    if (!(Test-Path -LiteralPath $LeftFiles)) { return }
+    try { $entries = Get-Content -LiteralPath $LeftFiles -Raw | ConvertFrom-Json }
+    catch { Write-Warning "$LeftFiles is not readable: $($_.Exception.Message)"; return }
+    foreach ($entry in $entries) { $entry }
+}
+function Write-LeftFile([object[]]$Entries) {
+    if (!$Entries.Count) { Remove-Item -LiteralPath $LeftFiles -Force -ErrorAction SilentlyContinue; return }
+    New-Item -ItemType Directory -Force (Split-Path $LeftFiles -Parent) | Out-Null
+    ConvertTo-Json -InputObject $Entries -Depth 3 | Set-Content -LiteralPath $LeftFiles -Encoding UTF8
+}
+function Clear-LeftFile {
+    # The files of an earlier run. Another file under the same name (a newer
+    # package) is not ours to delete: its entry is dropped.
+    $kept = @()
+    foreach ($entry in @(Read-LeftFile)) {
+        # The list lies where other users can write: only names of this package.
+        if ((Split-Path $entry.Path -Leaf) -notmatch '^AppleAgx\w+\.(dll|sys)(\.left-[0-9a-f]{32})?$') { continue }
+        if (!(Test-Path -LiteralPath $entry.Path)) { continue }
+        try {
+            if ($entry.Path -eq $entry.Original -and
+                (!$entry.Sha256 -or (Get-FileHash -LiteralPath $entry.Path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $entry.Sha256)) { continue }
+            Remove-Item -LiteralPath $entry.Path -Force -ErrorAction Stop
+        } catch { $kept += $entry }
+    }
+    Write-LeftFile $kept
+    $kept
+}
+
 function Assert-Hex([string]$Value, [int]$Digits) {
     if ($Value -cnotmatch "^[0-9A-Fa-f]{$Digits}$") { throw "invalid exact hash or thumbprint: $Value" }
 }
@@ -28,6 +85,7 @@ function Assert-Hash([string]$Path, [string]$Expected) {
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
     $env:COMPUTERNAME -ne 'J313-WIN') { throw 'wrong host or privilege' }
+$earlier = @(Clear-LeftFile)
 if ($ExpectedPublishedName -notmatch '^oem[0-9]+\.inf$') { throw 'invalid exact published name' }
 foreach ($hash in @($ExpectedInfSha256, $ExpectedSysSha256, $ExpectedUmdSha256)) { Assert-Hex $hash 64 }
 Assert-Hex $ExpectedSignerThumbprint 40
@@ -70,9 +128,9 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { throw "delete-driver fail
 if (@(Get-WindowsDriver -Online -All | Where-Object OriginalFileName -match 'AppleAgxRenderAdmission\.inf$').Count -ne 0) {
     throw 'staged package remains'
 }
-foreach ($file in @($sys, $umd)) {
-    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
-}
+# The package is gone: from here on nothing may stop the rest of the removal.
+$left = @(foreach ($file in @($sys, $umd)) { Remove-InstalledFile $file })
+try { Write-LeftFile ($earlier + $left) } catch { Write-Warning "$LeftFiles not written: $($_.Exception.Message)" }
 if ($service) { & sc.exe delete AppleAgxAdmission | Out-Null }
 foreach ($store in @('Root', 'TrustedPublisher')) {
     $cert = "Cert:\LocalMachine\$store\$ExpectedSignerThumbprint"
@@ -82,9 +140,10 @@ foreach ($store in @('Root', 'TrustedPublisher')) {
 $result = [ordered]@{ Utc = [DateTime]::UtcNow.ToString('o'); DeviceId = $id;
     PublishedName = $ExpectedPublishedName; Remove = $remove; Delete = $delete;
     Staged = 0; Arm = $null; Sys = (Test-Path $sys); Umd = (Test-Path $umd);
+    FilesLeft = @($earlier + $left);
     CleanupComplete = $false; Durability = 'PendingOrderedGuestRestart';
     NextRequiredAction = 'Ordered Windows restart scheduled; run durable preflight after reboot before any SoC reset' }
 $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
-if ($result.Sys -or $result.Umd) { throw 'exact driver files remain' }
+if ($result.Sys -or $result.Umd) { throw 'exact driver files remain: restart Windows, run this script again (it removes them, then stops at the device check), then commit the durable transition' }
 Get-Content -LiteralPath $ReceiptPath
 & (Join-Path $PSScriptRoot 'durable-transition.ps1') -Mode Commit -ManifestPath $DurabilityManifestPath
