@@ -6370,8 +6370,14 @@ AgxD3d10ResourceWithinRequiredLimits(
       pMappedSubResource->DepthPitch=resource->logical_bytes;
       return;
    }
+   /* MAP_WRITE keeps the texels that the program does not write. A tiled
+    * texture (depth formats, mipmaps, volumes) and a translated format are
+    * mapped through a copy that starts from zero and is written back whole:
+    * they need PIPE_MAP_READ. A linear one is mapped in place; there it
+    * changes nothing. */
    unsigned usage = DDIMap == D3D10_DDI_MAP_READ ? PIPE_MAP_READ :
-      DDIMap == D3D10_DDI_MAP_WRITE ? PIPE_MAP_WRITE :
+      DDIMap == D3D10_DDI_MAP_WRITE ?
+       (resource->buffer ? PIPE_MAP_WRITE : PIPE_MAP_READ|PIPE_MAP_WRITE) :
       DDIMap == D3D10_DDI_MAP_READWRITE ? PIPE_MAP_READ|PIPE_MAP_WRITE :
       PIPE_MAP_WRITE | (DDIMap == D3D10_DDI_MAP_WRITE_DISCARD ?
        (resource->NumSubResources == 1 ? PIPE_MAP_DISCARD_WHOLE_RESOURCE :
