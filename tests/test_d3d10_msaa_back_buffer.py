@@ -113,6 +113,9 @@ int main(){
   {r.Format=f;assert(!admitted(r));}
  r.Format=DXGI_FORMAT_R10G10B10A2_UNORM;assert(admitted(r,PIPE_FORMAT_R10G10B10A2_UNORM));
  r.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;assert(admitted(r,PIPE_FORMAT_R16G16B16A16_FLOAT));
+ /* written by a compute shader or a copy only: no render target binding */
+ for(unsigned bind : {D3D10_DDI_BIND_PRESENT|D3D11_DDI_BIND_UNORDERED_ACCESS,D3D10_DDI_BIND_PRESENT})
+  {r.BindFlags=bind;assert(admitted(r,PIPE_FORMAT_R16G16B16A16_FLOAT));}
 
  pipe_context context={blit};AGX_D3D10_WINDOWS_DEVICE device={AgxD3d10DeviceReady,&context};
  pipe_resource shared={1280,720,PIPE_FORMAT_B8G8R8A8_UNORM,0},single={1280,720,PIPE_FORMAT_R8G8B8A8_UNORM,0},

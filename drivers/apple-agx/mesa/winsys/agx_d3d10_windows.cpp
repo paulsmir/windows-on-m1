@@ -454,7 +454,8 @@ static BOOL presentation_private_format(
   if((!single && r->SampleDesc.Count!=2u && r->SampleDesc.Count!=4u) ||
      r->SampleDesc.Quality!=0u || r->pInitialDataUP ||
      !(r->BindFlags & D3D10_DDI_BIND_PRESENT) ||
-     !(r->BindFlags & D3D10_DDI_BIND_RENDER_TARGET))
+     /* a compute shader or a copy can fill a single-sampled one */
+     (!single && !(r->BindFlags & D3D10_DDI_BIND_RENDER_TARGET)))
     return FALSE;
   if(r->SampleDesc.Count!=1u &&
      ((r->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
