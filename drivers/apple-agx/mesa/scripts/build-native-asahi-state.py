@@ -2325,7 +2325,7 @@ void APIENTRY
       *pFormatCaps &= ~(UINT)D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
       if (AgxD3d10WindowsMsaaRenderTarget(Format, probe))
          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
-      if (probe)
+      if (probe & AGX_D3D10_MSAA_TRACE)
          AgxD3d10WindowsMsaaReceipt(1u, (UINT)Format, 0u, *pFormatCaps);
    }'''),
         ('''   /* XXX: Disable MSAA */
@@ -2354,7 +2354,7 @@ void APIENTRY
        * (EXP1289 probe: the APPLE_AGX_D3D_MSAA_CAPS policy selects it). */
       AgxD3d10WindowsMsaaFormat(Format, AgxD3d10WindowsMsaaProbe()) &&
       (SampleCount == 2 || SampleCount == 4) ? 1 : 0;
-   if (AgxD3d10WindowsMsaaProbe())
+   if (AgxD3d10WindowsMsaaProbe() & AGX_D3D10_MSAA_TRACE)
       AgxD3d10WindowsMsaaReceipt(2u, (UINT)Format, SampleCount, *pNumQualityLevels);'''),
         # D3D-H2a: accept the D3D11 interface and fill its table
         ('''#include "Draw.h"
@@ -3506,13 +3506,14 @@ _Present('''),
        destination->owner_device != device || source->owner_device != device ||
        !destination->presentation || !source->presentation)
       return E_INVALIDARG;
-   /* Resolve (0x1) needs a multisampled presentable source, which resource
-    * admission never creates. The runtime does not pass Flags 0 with the
+   /* Resolve (0x1) comes with a multisampled presentable source, whose blit
+    * resolves. The runtime does not pass Flags 0 with the
     * identity rotation, and passes no other rotation while CreateResource
     * does not answer DXGI_DDI_ERR_UNSUPPORTED for a primary (it does not).
     * Convert (0x2), Stretch (0x4) and Present (0x8) are one pipe blit
     * between the two resources' own formats. */
-   if (!Blt->Flags.Value || (Blt->Flags.Value & 0x1u) ||
+   if (!Blt->Flags.Value || ((Blt->Flags.Value & 0x1u) &&
+        !AgxD3d10WindowsPresentationMultisampled(source->presentation)) ||
        Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY)
       return E_NOTIMPL;
    const AGX_D3D10_WINDOWS_BLT_RECT destinationRect = {

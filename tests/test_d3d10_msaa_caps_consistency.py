@@ -70,7 +70,7 @@ class MsaaCapsConsistency(unittest.TestCase):
                                 WDK.read_text(errors="replace")))
         program = ["#include <stdio.h>", "typedef unsigned UINT;", "typedef void *D3D10DDI_HDEVICE;",
                    "typedef int BOOL;", "#define TRUE 1", "#define FALSE 0", "#define VOID void",
-                   "static UINT probe;",
+                   "static UINT probe;", "#define AGX_D3D10_MSAA_TRACE 0x100u",
                    "typedef int bool;", "#define true 1", "#define false 0",
                    "enum pipe_format { PIPE_FORMAT_NONE, PIPE_FORMAT_COLOUR, PIPE_FORMAT_INTEGER, PIPE_FORMAT_DEPTH };",
                    "enum { PIPE_TEXTURE_2D = 2, PIPE_BIND_RENDER_TARGET = 2, PIPE_BIND_SAMPLER_VIEW = 8 };",
