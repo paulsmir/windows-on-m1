@@ -269,7 +269,8 @@ class ImportKeepsContents(unittest.TestCase):
         d3d12 = WINSYS / "agx_d3d12_windows.cpp"
         self.assertEqual(import_arguments(d3d11), ["contents"])
         self.assertIn("attach_presentation_render_resource(Device,record,TRUE)",
-                      function(d3d11, "HRESULT AgxD3d10WindowsPresentationOpen("))
+                      function(d3d11, "static HRESULT presentation_open("))
+        self.assertIn("presentation_open(Device,OpenResource,RuntimeResource,FALSE,Resource)", function(d3d11, "HRESULT AgxD3d10WindowsPresentationOpen("))
         # creation: a shared texture yes; a back buffer (BIND_PRESENT or a primary) no
         self.assertIn("!(create.BindFlags & D3D10_DDI_BIND_PRESENT) && !create.pPrimaryDesc);",
                       function(d3d11, "HRESULT AgxD3d10WindowsPresentationCreate("))

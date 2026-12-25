@@ -45,7 +45,7 @@ def plane_views(owner):
 def plane_copies(owner):
     """What the staged copies need for depth/stencil planes, over fixtures whose textures have none."""
     code = 'static struct pipe_resource *AgxWin32AsahiStencilPlane(struct pipe_resource *) {return nullptr;}\n'
-    for m in ('static bool combined_depth_stencil(', 'struct COPY_PLANE {', 'static bool copy_plane(',
+    for m in ('static bool combined_depth_stencil(', 'static bool depth_texture(', 'struct COPY_PLANE {', 'static bool copy_plane(',
               'static void gpu_copy_plane(', 'static void depth24_to_buffer(', 'static void depth24_from_buffer('):
         code += block(owner, m) + (';' if m.startswith('struct') else '') + '\n'
     return code
