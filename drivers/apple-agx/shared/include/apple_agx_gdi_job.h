@@ -140,8 +140,8 @@ typedef struct {
   APPLE_AGX_GDI_SURFACE_VIEW Source, Destination;
   APPLE_AGX_GDI_JOB_RECT SourceRect, DestinationRect;
   unsigned int FirstRect, RectCount;
-  /* The surfaces are not mapped now: the launches run and touch nothing, so
-   * the job still completes. Decided last, right before the job starts. */
+  /* The launches run and touch nothing: the GPU cannot reach a surface now,
+   * or the CPU drew the job. Decided last, right before the job starts. */
   unsigned int Skip;
 } APPLE_AGX_GDI_JOB_OP;
 
@@ -155,6 +155,7 @@ enum {
 #define APPLE_AGX_GDI_JOB_MAGIC 0x4a494447u /* "GDIJ" */
 typedef struct {
   unsigned int Magic, OpCount, RectCount, LaunchCount;
+  unsigned int Drawn; /* by the CPU: never draw it again (raster ops, alpha) */
   APPLE_AGX_GDI_JOB_OP Ops[APPLE_AGX_GDI_JOB_MAX_OPS];
   APPLE_AGX_GDI_JOB_RECT Rects[APPLE_AGX_GDI_JOB_MAX_RECTS];
 } APPLE_AGX_GDI_JOB;
@@ -207,5 +208,20 @@ int AppleAgxGdiJobValidate(const APPLE_AGX_GDI_ARENA *Arena,
 int AppleAgxGdiJobBuild(const APPLE_AGX_GDI_ARENA *Arena,
                         const APPLE_AGX_GDI_JOB *Job,
                         APPLE_AGX_GDI_BUILT_JOB *Built);
+
+/* The same job drawn by the CPU, for when the GPU cannot take it. The
+ * callback returns the CPU address of Va, good to the end of its 4 KiB page
+ * until the next call with the same Role, or 0: that page cannot be reached.
+ * Destinations are read and written. Returns the pixels that could not be
+ * drawn; a job the GPU path would refuse is all of them (~0). */
+#define APPLE_AGX_GDI_CPU_PAGE_BYTES 0x1000u
+enum { APPLE_AGX_GDI_CPU_SOURCE = 0, APPLE_AGX_GDI_CPU_DESTINATION = 1,
+       APPLE_AGX_GDI_CPU_TABLE = 2, APPLE_AGX_GDI_CPU_ROLES = 3 };
+typedef unsigned char *(*APPLE_AGX_GDI_CPU_MAP)(void *Opaque,
+                                                unsigned long long Va,
+                                                unsigned int Role);
+unsigned long long AppleAgxGdiJobDrawCpu(const APPLE_AGX_GDI_JOB *Job,
+                                         APPLE_AGX_GDI_CPU_MAP Map,
+                                         void *Opaque);
 
 #endif
