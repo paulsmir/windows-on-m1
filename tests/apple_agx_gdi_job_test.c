@@ -252,6 +252,13 @@ static U32 word(const unsigned char *a, U32 half) { return get32(a + 2u * half);
 static U64 address64(const unsigned char *a, U32 half) {
   return word(a, half) | ((U64)word(a, half + 2u) << 32);
 }
+static U32 index_of(const unsigned char *a, U32 axis, U32 n) {
+  return n * word(a, axis + 2u) +
+         (word(a, axis + 4u) + n * word(a, axis + 6u)) / word(a, axis + 8u);
+}
+static U32 at_index(const unsigned char *a, U32 axis, U32 i) {
+  return word(a, axis) + word(a, axis + 10u) * i;
+}
 static void run_kernel(U32 id, const unsigned char *a, U32 gx, U32 gy) {
   const U32 C = APPLE_AGX_GDI_ARG_COLUMN, R = APPLE_AGX_GDI_ARG_ROW;
   const U32 p[4] = {word(a, APPLE_AGX_GDI_ARG_P0), word(a, APPLE_AGX_GDI_ARG_P1),
@@ -266,6 +273,7 @@ static void run_kernel(U32 id, const unsigned char *a, U32 gx, U32 gy) {
       const U64 sbase = address64(a, APPLE_AGX_GDI_ARG_SRC);
       const U32 sp = word(a, APPLE_AGX_GDI_ARG_SRC_PITCH);
 #define SRC(cx, cy) load(sbase + (cy) * sp + (cx) * bytes, bytes)
+#define NEAR SRC(at_index(a, C, index_of(a, C, x)), at_index(a, R, index_of(a, R, y)))
 #define SAME SRC(word(a, C) + x, word(a, R) + y)
       U32 v = 0u, s = 0u, o;
       switch (id) {
@@ -279,6 +287,21 @@ static void run_kernel(U32 id, const unsigned char *a, U32 gx, U32 gy) {
                           (o >> i & 1u))) & 1u) << i;
         break;
       case AppleAgxGdiKernelIdFill: v = p[1]; break;
+      case AppleAgxGdiKernelIdStretch: v = NEAR; break;
+      case AppleAgxGdiKernelIdCombine: {
+        const U32 c0 = index_of(a, C, x), r0 = index_of(a, R, y) + p[2];
+        const U32 c1 = p[1] & 1u ? index_of(a, C, x + 1u) : c0 + 1u;
+        U32 r1 = p[1] & 2u ? index_of(a, R, y + 1u) : r0 - p[2] + 1u, c, r;
+        if (r1 > r0 + p[3]) r1 = r0 + p[3];
+        if (r0 >= r1) continue;
+        v = p[2] ? load(d, 4u) : p[0] ? 0u : 0xffffffffu;
+        for (r = r0; r < r1; ++r)
+          for (c = c0; c < c1; ++c) {
+            s = SRC(at_index(a, C, c), at_index(a, R, r));
+            v = p[0] ? v | s : v & s;
+          }
+        break;
+      }
       default: assert(!"kernel");
       }
       store(d, bytes, v);
@@ -600,6 +623,12 @@ static U32 make_rects(int d, BOX *dst, const BOX **out, U32 want, int over) {
   rects_used += want;
   return want;
 }
+static void source_box(int s, BOX *r) {
+  r->Left = between(0, (int)surf[s].v.Width - 1);
+  r->Right = between(r->Left + 1, (int)surf[s].v.Width);
+  r->Top = between(0, (int)surf[s].v.Height - 1);
+  r->Bottom = between(r->Top + 1, (int)surf[s].v.Height);
+}
 static void add_bitblt(int s, int d, U32 rop, U32 rop3, U32 rects) {
   APPLE_AGX_GDI_CMD_BITBLT *c = &add(1)->u.BitBlt;
   c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 0);
@@ -616,6 +645,13 @@ static void add_fill(int d, U32 rop, U32 rop3, U32 rects) {
   c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 1);
   c->DstIndex = (U32)d; c->Color = rnd() * 7u;
   c->Rop = (unsigned short)rop; c->Rop3 = (unsigned short)rop3;
+}
+static void add_stretch(int s, int d, U32 flags, U32 rects) {
+  APPLE_AGX_GDI_CMD_STRETCHBLT *c = &add(4)->u.StretchBlt;
+  c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 1);
+  source_box(s, &c->Src);
+  c->SrcIndex = (U32)s; c->DstIndex = (U32)d;
+  c->Flags = flags; c->SrcPitch = surf[s].pitch;
 }
 int main(void) {
   APPLE_AGX_GDI_TRANSLATION t;
@@ -668,12 +704,37 @@ int main(void) {
   for (i = 0; i < 256u; ++i) add_fill(0, 7u, i, 1u);
   t = run("ColorFill Rop3"); assert(!t.Refused);
 
+  /* StretchBlt: modes 0, COLORONCOLOR, both monochrome ones, mirrored. */
+  for (k = 0; k < 6u; ++k) {
+    start();
+    for (i = 0; i < 16u; ++i)
+      add_stretch(1 + (int)(k & 1u), 0, (i & 3u) | ((i >> 2) << 16), 2u);
+    t = run("StretchBlt"); assert(!t.Refused);
+  }
+  { /* far larger than any surface: the mapping must stay exact */
+    APPLE_AGX_GDI_CMD_STRETCHBLT *c;
+    static const BOX huge = {-200000000, -70001, 200000000, 90001};
+    static const BOX part = {3, 5, 90, 50}, source = {1, 2, 118, 69};
+    static const BOX tiny = {10, 10, 11, 11}, all = {0, 0, 120, 70};
+    start();
+    c = &add(4)->u.StretchBlt; c->Src = source; c->Dst = huge; c->Flags = 3u;
+    c->SubRects = &part; c->NumSubRects = 1u; c->SrcIndex = 1u; c->DstIndex = 0u;
+    c = &add(4)->u.StretchBlt; c->Src = all; c->Dst = tiny; c->Flags = 1u;
+    c->SubRects = &tiny; c->NumSubRects = 1u; c->SrcIndex = 1u; c->DstIndex = 0u;
+    c = &add(4)->u.StretchBlt; c->Src = all; c->Dst = tiny; c->Flags = 0x30002u;
+    c->SubRects = &tiny; c->NumSubRects = 1u; c->SrcIndex = 1u; c->DstIndex = 0u;
+    t = run("StretchBlt extremes"); assert(!t.Refused);
+    /* 120 x 70 pixels into one, split so that no launch runs long */
+    assert(total_launches == (APPLE_AGX_GDI_COMBINE_PIXELS == 1024u ? 19u : 3u));
+  }
+
   /* All together, in order: a later command sees what an earlier one wrote. */
   for (k = 0; k < 6u; ++k) {
     start();
     for (i = 0; i < 40u; ++i) switch (rnd() % 3u) {
       case 0: add_bitblt(1, 0, 5u, rnd() & 255u, 1u + rnd() % 4u); break;
       case 1: add_fill(0, 7u, rnd() & 255u, 1u); break;
+      case 2: add_stretch(1, 0, rnd() & 0x30003u, 1u); break;
       default: add(5); /* DXGK_GDIOP_ESCAPE: the driver ignores it */
     }
     t = run("mixed"); assert(!t.Refused);

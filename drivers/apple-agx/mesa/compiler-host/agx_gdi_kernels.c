@@ -90,14 +90,89 @@ rop3(nir_builder *b, nir_def *code, nir_def *p, nir_def *s, nir_def *d)
    return value[0];
 }
 
+/* Stretched source position: B + SIGN * (n * Q + (R0 + n * R) / DEN). */
+static nir_def *
+mapped_index(nir_builder *b, unsigned axis, nir_def *n)
+{
+   return nir_iadd(b, nir_imul(b, n, arg32(b, axis + MAP_Q)),
+      nir_udiv(b, nir_iadd(b, arg32(b, axis + MAP_R0),
+                           nir_imul(b, n, arg32(b, axis + MAP_R))),
+               arg32(b, axis + MAP_DEN)));
+}
+
+static nir_def *
+mapped(nir_builder *b, unsigned axis, nir_def *index)
+{
+   return nir_iadd(b, arg32(b, axis + MAP_B),
+                   nir_imul(b, arg32(b, axis + MAP_SIGN), index));
+}
+
+/* BLACKONWHITE (P0 = 0, AND) and WHITEONBLACK (P0 = 1, OR). On an axis that
+ * shrinks (P1 bit 0 column, bit 1 row) the pixel combines the source range
+ * [index(n), index(n + 1)); on the other axis it replicates index(n). P2 and
+ * P3 bound the rows of the range one launch combines; P2 = 0 starts from the
+ * neutral value, a later launch continues from the destination pixel. */
+static void
+combine_kernel(nir_builder *b, nir_def *x, nir_def *y, nir_def *dx,
+               nir_def *dy)
+{
+   nir_def *mode = nir_ine_imm(b, arg32(b, ARG_P0), 0);
+   nir_def *shrink = arg32(b, ARG_P1);
+   nir_def *first[2], *end[2], *position[2] = {x, y};
+   for (unsigned i = 0; i < 2; ++i) {
+      const unsigned axis = i ? ARG_ROW : ARG_COLUMN;
+      first[i] = mapped_index(b, axis, position[i]);
+      end[i] = nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, shrink, 1u << i), 0),
+         mapped_index(b, axis, nir_iadd_imm(b, position[i], 1)),
+         nir_iadd_imm(b, first[i], 1));
+   }
+   nir_def *row_first = nir_iadd(b, first[1], arg32(b, ARG_P2));
+   nir_def *row_end = nir_umin(b, end[1],
+                               nir_iadd(b, row_first, arg32(b, ARG_P3)));
+   nir_push_if(b, nir_ult(b, row_first, row_end));
+   nir_variable *value = nir_local_variable_create(b->impl, glsl_uint_type(), "v");
+   nir_variable *row = nir_local_variable_create(b->impl, glsl_uint_type(), "r");
+   nir_variable *column = nir_local_variable_create(b->impl, glsl_uint_type(), "c");
+   nir_store_var(b, value, nir_bcsel(b, nir_ieq_imm(b, arg32(b, ARG_P2), 0),
+      nir_bcsel(b, mode, nir_imm_int(b, 0), nir_imm_int(b, -1)),
+      destination32(b, dx, dy)), 1);
+   nir_store_var(b, row, row_first, 1);
+   nir_push_loop(b);
+   {
+      nir_def *r = nir_load_var(b, row);
+      nir_break_if(b, nir_uge(b, r, row_end));
+      nir_store_var(b, column, first[0], 1);
+      nir_push_loop(b);
+      {
+         nir_def *c = nir_load_var(b, column);
+         nir_break_if(b, nir_uge(b, c, end[0]));
+         nir_def *s = source32(b, mapped(b, ARG_COLUMN, c),
+                               mapped(b, ARG_ROW, r));
+         nir_def *v = nir_load_var(b, value);
+         nir_store_var(b, value, nir_bcsel(b, mode, nir_ior(b, v, s),
+                                           nir_iand(b, v, s)), 1);
+         nir_store_var(b, column, nir_iadd_imm(b, c, 1), 1);
+      }
+      nir_pop_loop(b, NULL);
+      nir_store_var(b, row, nir_iadd_imm(b, r, 1), 1);
+   }
+   nir_pop_loop(b, NULL);
+   nir_store_global(b, nir_load_var(b, value),
+                    address(b, ARG_DST, ARG_DST_PITCH, dx, dy, 2),
+                    .align_mul = 4);
+   nir_pop_if(b, NULL);
+}
+
 enum kernel {
    KERNEL_COPY, KERNEL_COPY8, KERNEL_ROP,
    KERNEL_FILL, KERNEL_FILL_ROP,
+   KERNEL_STRETCH, KERNEL_COMBINE,
    KERNEL_COUNT
 };
 static const char *const kernel_names[KERNEL_COUNT] = {
    "copy", "copy8", "rop",
    "fill", "fill_rop",
+   "stretch", "combine",
 };
 
 static nir_shader *
@@ -139,6 +214,13 @@ build_nir(enum kernel kernel)
    case KERNEL_FILL_ROP:
       value = rop3(&b, arg32(&b, ARG_P0), arg32(&b, ARG_P1),
                    nir_imm_int(&b, 0), destination32(&b, dx, dy));
+      break;
+   case KERNEL_STRETCH:
+      value = source32(&b, mapped(&b, ARG_COLUMN, mapped_index(&b, ARG_COLUMN, x)),
+                       mapped(&b, ARG_ROW, mapped_index(&b, ARG_ROW, y)));
+      break;
+   case KERNEL_COMBINE:
+      combine_kernel(&b, x, y, dx, dy);
       break;
    default:
       return NULL;

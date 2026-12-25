@@ -180,7 +180,7 @@ static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
                              const SURFACES *surfaces,
                              APPLE_AGX_GDI_JOB_OP *op,
                              const APPLE_AGX_GDI_JOB_RECT **rects) {
-  unsigned int why, code;
+  unsigned int why, code, mode;
   zero_bytes(op, sizeof(*op));
   switch (cmd->OpCode) {
   case APPLE_AGX_GDI_OP_BITBLT: {
@@ -221,6 +221,34 @@ static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
     if ((why = get_surface(surfaces, c->DstIndex, 1, 0u,
                            &op->Destination)) != 0u)
       return why;
+    break;
+  }
+  case APPLE_AGX_GDI_OP_STRETCHBLT: {
+    const APPLE_AGX_GDI_CMD_STRETCHBLT *c = &cmd->u.StretchBlt;
+    *rects = c->SubRects;
+    op->SourceRect = c->Src;
+    op->DestinationRect = c->Dst;
+    op->Mirror = (c->Flags >> 16) & 3u;
+    if ((why = get_surface(surfaces, c->SrcIndex, 0, c->SrcPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    if (!rect_ordered(&c->Src) || !rect_ordered(&c->Dst))
+      return APPLE_AGX_GDI_REFUSED_RECT;
+    mode = c->Flags & 0xffffu; /* 1 BLACKONWHITE, 2 WHITEONBLACK */
+    op->Kernel = AppleAgxGdiKernelIdStretch;
+    op->Mapping = APPLE_AGX_GDI_MAP_NEAREST;
+    op->Parameters[1] =
+        (extent(c->Src.Left, c->Src.Right) > extent(c->Dst.Left, c->Dst.Right)
+             ? 1u : 0u) |
+        (extent(c->Src.Top, c->Src.Bottom) > extent(c->Dst.Top, c->Dst.Bottom)
+             ? 2u : 0u);
+    if ((mode == 1u || mode == 2u) && op->Parameters[1]) {
+      op->Kernel = AppleAgxGdiKernelIdCombine;
+      op->Mapping = APPLE_AGX_GDI_MAP_COMBINE;
+      op->Parameters[0] = mode - 1u;
+    }
     break;
   }
   default:
