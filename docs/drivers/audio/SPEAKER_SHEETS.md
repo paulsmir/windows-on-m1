@@ -779,6 +779,24 @@ ring is not there.
 If the block of run 1 is SAME as in `raw-a60.txt` although the machine was started anew, its source is fixed content and
 not leftover memory.
 
+**Result of part A4 (EXP3314, 2026-12-25): the device address decides.** Judged from the raw receipts, all runs muted and VALID, no DART fault:
+
+| Run | Device address | V tone L / R, expected 0.209 LSB | Block |
+|---|---|---|---|
+| 1 | 0x200000 | 0.017 / 0.002: NO TONE | there, SAME as in EXP3312 (another boot): shift 2, match 0.96 |
+| 2 | 0x300000, same physical memory | 0.212 / 0.222: **TONE** | gone |
+| 4 | 0x200000, all 16 streams invalidated | 0.015 / 0.003: NO TONE | back, SAME as run 1: match 0.94 |
+
+Run 3 was not needed. One run per setting, one boot. Ruled out: ADMAC channel 4, its SRAM and the way to MCA cluster 1 (run 2 uses all of them);
+a stale translation, as far as an invalidate of all streams clears it (run 4).
+
+**Likely cause (ADT of J313; the first two lines are facts, the third is not proven).**
+- `/arm-io/sio` `segment-ranges`: `__TEXT` physical 0x801530000, remap address 0x200000, size 0x1c000; `__DATA` remap 0x220000, size 0xf8000.
+- `/arm-io/dart-sio` `vm-base` = 0x21c000 = the end of `__TEXT`. Our ring 0x200000..0x205000 lies inside `__TEXT`; the slots of the headphones,
+  the microphone and the sense channel do not. 0x300000 and the sense slots lie in the range of `__DATA` and work.
+- Hypothesis: at 0x200000 the ADMAC gets the SIO firmware's code whatever our page table says. Which mechanism does that is not known.
+  Proof: the first 0x5000 bytes of `__TEXT` (address from the live ADT, read at the m1n1 proxy, file stays local) are the recorded block.
+
 ### Part B: -80 dB, Pavel at the machine
 
 Level and limits of step 1s (`appliedCdB=-8000`, PLAY_CFG2 0xa0, same stop values). Order fixed, 60 s each, mute between them:
