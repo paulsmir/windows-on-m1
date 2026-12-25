@@ -237,6 +237,10 @@ int main(int argc, char **argv){
   /* A kernel that is never free again ends the call after the grace. */
   s=fresh(); s->GpuWritten=TRUE; poll=0; start=tick;
   assert(!map(s) && s->GpuWritten && d.CopyBusy && tick-start<=2u*ADMISSION_UMD_COPY_BUSY_BUDGET_MS); slow=0;
+  /* An older kernel that refuses the bit: still busy, never a bad allocation. */
+  s=fresh(); s->GpuWritten=TRUE; memset(canonical[0],62,64); busy=forever; old=true;
+  assert(!map(s) && d.CopyBusy && !replaced && s->GpuWritten && d.GpuvaFailure==DXGI_ERROR_DEVICE_HUNG);
+  old=false; busy=0; p=map(s); assert(p && all(p,62));
   /* A map that sends a kept picture first: the download has its own budget. */
   s=fresh(); s->Direct=s->Borrowed=TRUE; s->NativeBo=s; s->NativeMapRelease=released;
   p=map(s); p[0]=61; busy=forever; assert(unmap(s) && s->UploadMissed); busy=0; slow=1500;

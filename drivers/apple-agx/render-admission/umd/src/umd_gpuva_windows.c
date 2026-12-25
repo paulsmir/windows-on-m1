@@ -1260,6 +1260,12 @@ static int copy_escape(ADMISSION_UMD_DEVICE *device,
     payload->Reserved = ask;
     status = device->KernelCallbacks->pfnEscapeCb(
         device->Adapter->RuntimeAdapter.handle,&request);
+    if (FAILED(status) && grace) {
+      /* An older kernel that refuses the bit was busy a moment ago. A plain
+       * failure would count against the allocation and drop its content. */
+      device->CopyBusy = TRUE;
+      status = DXGI_ERROR_DEVICE_HUNG;
+    }
   }
   const ULONGLONG last = GetTickCount64() - asked;
   if (last >= ADMISSION_UMD_COPY_BUSY_WAITED_MS) device->CopyBusySpent += last;
