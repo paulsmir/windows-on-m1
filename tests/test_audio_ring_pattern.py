@@ -13,18 +13,18 @@ import ring_pattern as rp  # noqa: E402
 F = 2560
 
 
-def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture=1, laps=562, noise=8.0, cut=0, band=None, amp=0.15):
+def raw(pattern, seed=1, chunks=1202, elapsed=None, gap=50040, starts=1, capture=1, laps=562, noise=8.0, cut=0, band=None, amp=0.15, frames=F):
     """The text of `reg query` for a capture whose V words repeat `pattern` (left, right) under white noise."""
     rnd = random.Random(seed)
     sense = [3, 2000, 2400, chunks, 0, starts, 0, 1, 0, 2, (chunks - 1) * 50000 - 160 if elapsed is None else elapsed, gap]
-    ring = struct.pack("<8I2BHI", 1, 51240, capture, F, 2400, chunks, chunks - 2, 0, 1, 3, 0, 0)
-    ring += struct.pack("<%dH" % (2 * F), *[laps] * (2 * F))
+    ring = struct.pack("<8I2BHI", 1, 51240, capture, frames, 2400, chunks, chunks - 2, 0, 1, 3, 0, 0)
+    ring += struct.pack("<%dH" % (2 * F), *([laps] * frames + [0] * (F - frames)) * 2)
     for _ in range(2):
         for v in range(2):
             # `band`: narrow-band noise (EXP3312, right side): another amplitude and phase in each bank
             lines = [(k, rnd.gauss(0, amp / 1.4), rnd.gauss(0, amp / 1.4)) for k in (band or ())]
             wave = [sum(c * math.cos(math.tau * k * i / F) + d * math.sin(math.tau * k * i / F) for k, c, d in lines) for i in range(F)]
-            ring += struct.pack("<%di" % F, *[round(laps * (pattern[v][i] + wave[i]) + rnd.gauss(0, noise * math.sqrt(laps))) for i in range(F)])
+            ring += struct.pack("<%di" % F, *[round(laps * (pattern[v][i] + wave[i]) + rnd.gauss(0, noise * math.sqrt(laps))) for i in range(frames)] + [0] * (F - frames))
     ring += bytes(24)
     text = "    SpkSenseRcpt    REG_BINARY    " + (struct.pack("<12I", *sense) + bytes(1976)).hex().upper() + "\r\n"
     return text + "    SpkRingRcpt    REG_BINARY    " + ring.hex().upper()[:len(ring) * 2 - cut] + "\r\n"
@@ -111,6 +111,36 @@ class RingPatternTests(unittest.TestCase):
                 if side["repeats"]:
                     self.assertLess(side["near_tone"], 0.1)
                     self.assertEqual(side["kind"], "NOT THE TONE")
+
+    def test_two_packets_at_two_device_addresses(self):
+        # an event-driven stream (sheet S-RING, A3): 2 x 480 frames, each packet at its own device address.  Which half
+        # of the ring carries the tone, and is the other one the known block?
+        foreign = block(77, 0.112)
+        ref = rp.read(raw(foreign, 5, noise=6.7))
+        for seed in range(4):
+            start = 137 * seed  # the capture starts anywhere in the ring
+
+            def ring(first, second):
+                out = []
+                for v in (0, 1):
+                    x = [first(v, i) for i in range(480)] + [second(v, i) for i in range(480)]
+                    out.append(x[start:] + x[:start] + [0.0] * (F - 960))
+                return rp.read(raw(out, 20 + seed, noise=6.7, laps=1500, frames=960))
+
+            def tone(v, i):
+                return 0.209 * math.sin(math.tau * i / 48)
+
+            def alien(v, i):
+                return foreign[v][(600 + i) % F]
+            one, both, none = ring(alien, tone), ring(tone, tone), ring(alien, lambda v, i: foreign[v][(1800 + i) % F])
+            for x in (one, both, none):
+                self.assertEqual(rp.problems(x), [])
+            h = rp.halves(one, ref)
+            self.assertEqual(h["verdict"], "TONE IN ONE HALF")
+            self.assertEqual([x["block_at"] for x in h["sides"]], [600, 600])
+            self.assertLess(min(abs(h["cut"] - c) for c in ((480 - start) % 480, (480 - start) % 480 + 480)), 40)
+            self.assertEqual(rp.halves(both, ref)["verdict"], "TONE IN BOTH HALVES")
+            self.assertEqual(rp.halves(none, ref)["verdict"], "NO TONE")
 
     def test_white_noise_alone_never_repeats(self):
         for seed in range(40):
