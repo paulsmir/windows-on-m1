@@ -4,7 +4,8 @@ SetPredication was noted and never applied: a predicated draw, dispatch, copy,
 resolve, clear or ExecuteIndirect always ran. Runs the driver's recorder and
 replay step: the 64 bits are read once, when the replay reaches the command,
 all of them count, "equal to the operation" means not performed, queries,
-WriteBufferImmediate and a later SetPredication always run, a list starts
+WriteBufferImmediate, AtomicCopyBuffer, ResolveSubresourceRegion and a later
+SetPredication always run, a list starts
 without predication, and a list that never uses it records nothing for it.
 """
 import os
@@ -35,7 +36,7 @@ struct AgxD3d12Resource { AgxD3d12Heap *heap; int type; UINT64 gpuva, bytes; };
 KINDS
 static constexpr UINT kListCommands = 40;
 PREDICATE
-struct AgxD3d12Command { UINT kind; struct { UINT immediate; } clear_uav; AgxD3d12Predicate predicate; };
+struct AgxD3d12Command { UINT kind, unpredicated; AgxD3d12Predicate predicate; };
 struct AgxD3d12CommandList { UINT type, commands, predicated; UINT64 state; AgxD3d12Command command[kListCommands]; };
 static bool IsBundle(const AgxD3d12CommandList *l) { return l->type == 1; }
 static UINT errors, reads, boundaries, rejects, active; static HRESULT read_result;
@@ -53,7 +54,7 @@ static HRESULT AgxD3d12OwnerReadBuffer(AGX_D3D12_OWNER *, const AGX_D3D12_BUFFER
 CODE
 static AgxD3d12CommandList list; static const D3D12DDI_HCOMMANDLIST h = {&list}; static AGX_D3D12_OWNER owner;
 static void reset() { memset(&list, 0, sizeof(list)); errors = reads = boundaries = rejects = 0; }
-static void add(UINT kind, UINT immediate = 0) { auto *c = AppendCommand(&list); c->kind = kind; c->clear_uav.immediate = immediate; }
+static void add(UINT kind, UINT unpredicated = 0) { auto *c = AppendCommand(&list); c->kind = kind; c->unpredicated = unpredicated; }
 template<class F> static std::vector<UINT> replay(F between) { /* the commands performed */
   std::vector<UINT> ran; bool off = false; HRESULT hr = S_OK;
   for (UINT c = 0; !FAILED(hr) && c < list.commands; ++c) {
@@ -72,10 +73,11 @@ int main() {
     reset(); memset(data, 0xff, sizeof(data)); memcpy(data + 0x18, &value, 8);
     SetPredication(h, hb, 8, op); assert(list.commands == 1 && list.state);
     for (UINT k : work) add(k);
-    add(kCommandQuery); add(kCommandClearUav, 1);
+    /* WriteBufferImmediate, AtomicCopyBuffer and the two forms of ResolveSubresourceRegion */
+    add(kCommandQuery); for (UINT k : {kCommandClearUav, kCommandCopy, kCommandResolve, kCommandTextureRegionCopy}) add(k, 1);
     const auto ran = replay(); const bool performed = (value == 0) != (op == zero);
-    assert(ran.size() == (performed ? 15u : 2u) && reads == 1 && !errors);
-    assert(ran[ran.size() - 2] == kCommandQuery && ran.back() == kCommandClearUav);
+    assert(ran.size() == (performed ? 18u : 5u) && reads == 1 && !errors);
+    assert(ran[ran.size() - 5] == kCommandQuery && ran.back() == kCommandTextureRegionCopy);
   }
   /* read when the replay reaches it; later writes change nothing; NULL ends it */
   reset(); memset(data, 0, sizeof(data)); add(kCommandCopy); SetPredication(h, hb, 0, zero); add(kCommandDraw); SetPredication(h, hb, 0, other); add(kCommandDispatch);
@@ -127,7 +129,10 @@ class Predication(unittest.TestCase):
             self.assertLess(step, replay.index(later))
         self.assertIn('list->predicated = 0;', block(DDI, 'static VOID APIENTRY ResetCommandList('))
         self.assertIn('pfnSetPredication, SetPredication);', DDI)
-        self.assertIn('clear.immediate = 1;', block(DDI, 'static VOID APIENTRY WriteBufferImmediate('))
+        # only the calls Microsoft's list of operations that can be predicated leaves out
+        for name in ('WriteBufferImmediate', 'ResolveSubresourceRegion', 'AtomicCopyBufferRegion'):
+            self.assertEqual(block(DDI, f'static VOID APIENTRY {name}(').count('unpredicated = 1;'), 1, name)
+        self.assertEqual(DDI.count('unpredicated = 1;'), 3)
 
 
 if __name__ == '__main__':

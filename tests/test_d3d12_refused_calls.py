@@ -67,7 +67,7 @@ struct AgxD3d12Draw { AgxD3d12PipelineState *pso; AgxD3d12Dispatch vs_bind, ps_b
   UINT stencil_ref, vertices, instances, start_vertex, start_instance; AgxD3d12Heap *index_heap; UINT64 index_offset;
   UINT index_size, index_bytes; INT base_vertex; AgxD3d12Indirect indirect; AgxD3d12SoTarget so[4]; };
 TYPES
-struct AgxD3d12Command { UINT kind; struct { AgxD3d12Heap *dst; UINT64 dst_offset; AgxD3d12Heap *src; UINT64 src_offset, bytes; } copy;
+struct AgxD3d12Command { UINT kind, unpredicated; struct { AgxD3d12Heap *dst; UINT64 dst_offset; AgxD3d12Heap *src; UINT64 src_offset, bytes; } copy;
   AgxD3d12Clear clear; AgxD3d12ClearDepth clear_depth; AgxD3d12ClearUav clear_uav; AgxD3d12Draw draw; AgxD3d12Dispatch dispatch; struct { UINT state; AgxD3d12Indirect indirect; } indirect_expand; };
 struct AgxD3d12SignatureArgument { UINT type; }; struct AgxD3d12CommandSignature { UINT kind, arguments, stride, record_bytes; AgxD3d12SignatureArgument argument[2]; };
 struct AgxD3d12IndirectState { int list; AgxD3d12CommandSignature signature; }; struct D3D12DDI_HCOMMANDSIGNATURE { void *pDrvPrivate; };
@@ -150,7 +150,10 @@ int main() {
   AgxD3d12Resource buffer = {&heap, D3D12DDI_RT_BUFFER, 0x10000, 0x1000};
   D3D12DDIARG_BUFFER_PLACEMENT place = {}; place.BaseAddress.UMD.hResource.pDrvPrivate = &buffer;
   reset(); CopyBufferRegion(h, place, place, 0); assert(!errors && !list.commands);
-  reset(); CopyBufferRegion(h, place, place, 16); assert(!errors && list.commands == 1 && list.command[0].copy.bytes == 16);
+  reset(); CopyBufferRegion(h, place, place, 16); assert(!errors && list.commands == 1 && list.command[0].copy.bytes == 16 && !list.command[0].unpredicated);
+  /* the atomic form is the same copy, which predication does not stop; no copy marks nothing */
+  AtomicCopyBufferRegion(h, place, place, 8); assert(!errors && list.commands == 2 && list.command[1].copy.bytes == 8 && list.command[1].unpredicated && !list.command[0].unpredicated);
+  AtomicCopyBufferRegion(h, place, place, 0); assert(!errors && list.commands == 2);
   reset(); CopyBufferRegion(h, place, place, 0x1001); assert(errors == 1 && !list.commands);
   /* views of released memory are unbound; the neighbours stay */
   reset();
@@ -251,7 +254,7 @@ int main() {
 '''
 TYPES = ['static constexpr UINT kClearRects = 8;', 'struct AgxD3d12Clear {', 'struct AgxD3d12ClearDepth {', 'struct AgxD3d12ClearUav {']
 FUNCTIONS = ['static UINT ClearPieces(', 'static AgxD3d12VertexBuffer &SetVertexSlot(', 'static AgxD3d12VertexBuffer VertexSlot(',
-             'static UINT DrawTargets(', 'static bool UnboundRoot(', 'static void RecordDispatch(', 'static VOID APIENTRY CopyBufferRegion(', 'static VOID APIENTRY ClearRenderTargetView(',
+             'static UINT DrawTargets(', 'static bool UnboundRoot(', 'static void RecordDispatch(', 'static VOID APIENTRY CopyBufferRegion(', 'static VOID APIENTRY AtomicCopyBufferRegion(', 'static VOID APIENTRY ClearRenderTargetView(',
              'static VOID APIENTRY ClearDepthStencilView(', 'static void RecordClearUav(', 'static VOID APIENTRY IASetVertexBuffers(',
              'static VOID APIENTRY SoSetTargets(', 'static VOID APIENTRY IASetIndexBuffer(', 'static bool DegenerateDraw(', 'static void RecordDraw(', 'static VOID APIENTRY ExecuteIndirect(']
 

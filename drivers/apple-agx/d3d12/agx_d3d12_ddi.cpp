@@ -4609,7 +4609,6 @@ struct AgxD3d12ClearUav {
     UINT values[4]; /* UINTs, or FLOAT bits when is_float */
     UINT is_float;
     UINT marker_out; /* WriteBufferImmediate: only after all earlier commands completed */
-    UINT immediate;  /* WriteBufferImmediate, which predication does not stop */
     UINT rects;
     RECT rect[kClearRects];
 };
@@ -4666,6 +4665,7 @@ struct AgxD3d12IndirectExpand {
 };
 struct AgxD3d12Command {
     UINT kind;
+    UINT unpredicated; /* its call is not one that predication stops */
     union {
         AgxD3d12Copy copy;
         AgxD3d12Dispatch dispatch;
@@ -4974,6 +4974,18 @@ static VOID APIENTRY CopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_
      * heap (EXP1371 C8C: copying from the heap start read the wrong bytes) */
     command.copy = {d->heap, d->gpuva - d->heap->gpuva + dst_offset, r->heap, r->gpuva - r->heap->gpuva + src_offset, bytes};
 }
+/* AtomicCopyBufferUINT(64): the device's queues share one native owner, so no
+ * other GPU work runs into the middle of the copy, and list order puts the
+ * dependent copies before it. A CPU that polls a mapped destination can see
+ * the bytes of the value arrive separately. Unlike CopyBufferRegion it is not
+ * among the operations that can be predicated. */
+static VOID APIENTRY AtomicCopyBufferRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDIARG_BUFFER_PLACEMENT dst,
+                                            D3D12DDIARG_BUFFER_PLACEMENT src, UINT64 bytes) {
+    auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
+    const UINT first = list ? list->commands : 0u;
+    CopyBufferRegion(handle, dst, src, bytes);
+    if (list && list->commands > first) list->command[first].unpredicated = 1;
+}
 /* A clear with more rectangles than a command holds is several clears of the
  * same view and value; no rectangles is one, the whole view. */
 static UINT ClearPieces(UINT rects) {
@@ -5043,7 +5055,9 @@ static VOID APIENTRY ResolveSubresource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_H
 /* ResolveSubresourceRegion. AVERAGE is ResolveSubresource of a rectangle.
  * DECOMPRESS is a copy between equal sample counts, and nothing in place: the
  * AGX's own compression is not visible to a D3D reader. MIN and MAX need a
- * shader over the samples that this driver does not have: refused, reason 6. */
+ * shader over the samples that this driver does not have: refused, reason 6.
+ * Unlike ResolveSubresource it is not among the operations that can be
+ * predicated. */
 static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE dst_handle, UINT dst_sub,
                                               UINT dst_x, UINT dst_y, D3D12DDI_HRESOURCE src_handle, UINT src_sub,
                                               D3D12DDI_RECT *rect, DXGI_FORMAT format, D3D12DDI_RESOLVE_MODE mode) {
@@ -5089,6 +5103,7 @@ static VOID APIENTRY ResolveSubresourceRegion(D3D12DDI_HCOMMANDLIST handle, D3D1
     if (mode == D3D12DDI_RESOLVE_MODE_DECOMPRESS && d == s && dst_sub == src_sub && dst_x == x && dst_y == y) return;
     AgxD3d12Command *slot = AppendCommand(list);
     if (!slot) return;
+    slot->unpredicated = 1;
     if (mode == D3D12DDI_RESOLVE_MODE_DECOMPRESS) {
         slot->kind = kCommandTextureRegionCopy;
         AgxD3d12TextureRegionCopy &rc = slot->region_copy;
@@ -5154,7 +5169,7 @@ static VOID APIENTRY WriteBufferImmediate(D3D12DDI_HCOMMANDLIST handle, UINT cou
         clear.view.offset = offset;
         clear.view.bytes = 4;
         clear.values[0] = clear.values[1] = clear.values[2] = clear.values[3] = params[done].Value;
-        clear.immediate = 1;
+        slot->unpredicated = 1;
         clear.marker_out = modes && modes[done] == D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
         ++list->immediates;
         list->immediates_out += clear.marker_out;
@@ -8555,11 +8570,12 @@ static unsigned ReplayTimingBucket(UINT kind) {
  * the CPU like a counted ExecuteIndirect's (C31): the read submits and waits
  * for the work before it that writes the buffer, so it is the value at this
  * point of the queue, and later writes do not change it. "Equal to the
- * operation" is not performed. Queries and WriteBufferImmediate are not
+ * operation" is not performed. Queries, WriteBufferImmediate, AtomicCopyBuffer
+ * and ResolveSubresourceRegion are not among the operations that can be
  * predicated. Receipt measure-d3d12-predication {op, low, high, stopped}. */
 static bool PredicationStep(AGX_D3D12_OWNER *owner, const AgxD3d12Command &command, bool job, bool *off, HRESULT *hr) {
     if (command.kind != kCommandPredicate)
-        return *off && command.kind != kCommandQuery && !(command.kind == kCommandClearUav && command.clear_uav.immediate);
+        return *off && command.kind != kCommandQuery && !command.unpredicated;
     const AgxD3d12Predicate &p = command.predicate;
     *off = false;
     if (!p.heap) return true;
@@ -10634,11 +10650,7 @@ static void FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0033(D3D12DDI_COMMAND_LIST_FUNCS_
     FillD3D12DDI_COMMAND_LIST_FUNCS_3D_0003(reinterpret_cast<D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 &>(f));
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceBarrier, ResourceBarrier0022);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnPresent, Present0028);
-    /* AtomicCopyBufferUINT(64): the device's queues share one native owner, so
-     * no other GPU work runs into the middle of the copy, and list order puts
-     * the dependent copies before it. A CPU that polls a mapped destination
-     * can see the bytes of the value arrive separately. */
-    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, CopyBufferRegion);
+    AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnAtomicCopyBufferRegion, AtomicCopyBufferRegion);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnOMSetDepthBounds, OMSetDepthBounds);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnSetSamplePositions, SetSamplePositions);
     AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0033, pfnResourceResolveSubresourceRegion, ResolveSubresourceRegion);
