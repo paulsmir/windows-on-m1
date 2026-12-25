@@ -3405,7 +3405,10 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
         KeQueryInterruptTime()-(deadline-3000ULL*10000ULL);
   }
   pressureBefore=state->PrivatePressure[1];
-  state->PrivatePool.Clusters=AppleAgxSgxClusters(adapter->GpuIdRegisters[2]);
+  /* Only of a chip whose topology is accepted (AppleAgxG13CoreTopology);
+   * otherwise 0, the sizes for an unknown count. */
+  state->PrivatePool.Clusters=adapter->GpuCoreMask ?
+      AppleAgxSgxClusters(adapter->GpuIdRegisters[2]) : 0u;
   if (!p || p->Poisoned || p->Graph.Uncertain) {PRIVATE_CAPTURE(1u,~0u,NULL);goto Done;}
   /* Compare handles against attached objects before dereferencing them. */
   for (context=p->Contexts;context && (HANDLE)context!=args->hContext;

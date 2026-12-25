@@ -90,7 +90,7 @@ static void start(void) {
   ReplayBrokerInit(&broker);InitializeListHead(&state.Processes);
   assert(AppleAgxGpuvaV5ClientInit(&state.Client,&io));
   q.Command=AGX_GPUVA_V5_CREATE;assert(AppleAgxGpuvaV5ClientCall(&state.Client,&q,&reply));
-  a.GpuIdRegisters[2]=1u<<12; /* one cluster, as M1 answers */
+  a.GpuIdRegisters[2]=1u<<12;a.GpuCoreMask=0xffu; /* one cluster, as M1 answers */
   a.Started=TRUE;a.GpuvaG3State=&state;state.Adapter=&a;a.ObjectAdapter=&a;
   process.State=&state;process.Magic=ADMISSION_G3_PROCESS_MAGIC;
   process.PrivateVa=APPLE_AGX_G4_PRIVATE_VA_BASE;
@@ -129,7 +129,8 @@ static void burst(BOOLEAN known) {
   APPLE_AGX_G4_NATIVE_RENDER r={0};
   APPLE_AGX_G4_SUBMIT_VIEW view={0};
   static const unsigned full[6]={2,1,1,5,1,1}, sized[6]={1,1,1,2,1,1}, reserved[6]={2,1,1,10,1,1};
-  if(!known) a.GpuIdRegisters[2]=0u;
+  /* a chip that AppleAgxG13CoreTopology refused, whatever its register says */
+  if(!known) a.GpuCoreMask=0u;
   /* 32x32 utiles keep their storage, and so their place, either way */
   assert(acquire(2560,1600));one=check(2560,1600,32,32);
   for(unsigned i=0;i<6;++i) assert(one->Storage.Extents[i].Bytes==full[i]*APPLE_AGX_G3_PRIVATE_UNIT);
