@@ -113147,3 +113147,12 @@ EXP3322 HARDWARE BEFORE 2026-12-25: Vulkan step 4, first renders, draws 1 to 6 o
 - Order: check with draws 1 to 6, then one draw at a time from 1 to 6, the next only after a pass, then all with draws 1 to 6. Draw 6 compares no pixels, its pass means only that it ran.
 - STOP: any STOP, CHANGED or FAIL line, a wrong pixel, a new fault or reset, dwm restarted; no second try. RECOVERY: end the test program, ordered restart to the standing pair; emergency only 3113.
 - Run: experiments/EXP3322-vk4/run.sh.
+
+EXP3322 HARDWARE ACTUAL 2026-12-25T22:49:55Z: Vulkan step 4: check for draws 1 to 6 PASS, draw 1 ended in a Windows stop error (bugcheck). FAIL at draw 1, draws 2 to 6 not run.
+- check: PASS at 22:43:13Z, no GPU reset, no fault, dwm 1384 unchanged.
+- draw 1: started 22:43:22Z (step 4, until one). The loader log ends at 2026-12-25T22:45:10Z with PSCI RESET after a kernel BUGCHECK line. The machine is back at the proxy, both USB endpoints present, no SSH, no display, no Windows.
+- Stop code and parameters: not known yet. The m1n1 log does not print them. They need the System event and the memory dump after the next start.
+- No guest result of draw 1 was copied before the stop; whether the render was submitted, completed or faulted is not established.
+- Evidence: experiments/EXP3322-vk4/ (series.out, d1.out, evidence/check, evidence/d1, evidence/bugcheck/full.log).
+- Verdict: check confirmed, first render rejected, cause open. No further Vulkan render before the dump is read. OpenGL step A was not run on this boot.
+- Next: ordered start of the standing pair, then stop code and dump first.
