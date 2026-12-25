@@ -11507,6 +11507,7 @@ static int pl_view(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT6
 static int pl_box(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_BOX); }
 
 #include "agx_d3d12_probe_msabi.h"
+#include "agx_d3d12_probe_layers.h"
 static const struct { const char *name; probe_step step; } named_steps[] = {
     /* the groups N3124 (eight) and PLANES (six) first, run_named counts on it */
     {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
@@ -11517,6 +11518,8 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"QWAITLIFE", qwait_life}, {"QWAITDROP", qwait_drop},
     {"QWAITX", qwaitx},
     {"GATHER", step_gather}, {"MSARRAY", step_msarray}, {"CENTROID", step_centroid},
+    {"GSLAYER2", lay_two}, {"GSLAYER", lay_six}, {"GSLAYERM", lay_samples}, {"GSLAYERX", lay_most}, {"GSLAYERP", lay_partial},
+    {"GSLAYERD", lay_cube_step}, {"D16READ", lay_d16_step},
     {"OVPAIR", ov_pair},
     {"OVPAIRH", ov_pair_heavy},
     {"MEMBW", mem_bw},
