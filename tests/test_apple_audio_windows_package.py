@@ -1745,6 +1745,33 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         push = push[push.index("static NTSTATUS AdPushDescriptor("):push.index("NTSTATUS AaAdmacStart(")]
         self.assertLess(push.index("AA_ADMAC_REG_DESC_WRITE"), push.index("AaSpeakerRcptDesc(Ctx, Packet, words);"))
 
+    def test_dart_error_at_the_stop(self):
+        # SpkDartRcpt: the DART's fault register and its address registers at the stream start, before the stop (the
+        # DMA still runs) and after it.  Reads only: the driver never clears a recorded fault.
+        text = _src("speaker_stream.c")
+        nc = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        act = nc[nc.index("NTSTATUS AaSpeakerLinkAction("):]
+        start = act[act.index("    case AA_SA_FSM_START:"):act.index("    case AA_SA_FSM_STOP:")]
+        stop = act[act.index("    case AA_SA_FSM_STOP:"):act.index("    case AA_SA_FSM_UNPREPARE:")]
+        self.assertLess(start.index("SpkDmaCapture(Ctx);"), start.index("SpkDartSample(Ctx, AA_SDE_START);"))
+        self.assertLess(stop.index("SpkDartSample(Ctx, AA_SDE_BEFORE_STOP);"), stop.index("DataStop("))
+        self.assertLess(stop.index("DataStop("), stop.index("SpkDartSample(Ctx, AA_SDE_AFTER_STOP);"))
+        fn = nc[nc.index("static VOID SpkDartSample(PAA_DEVICE_CONTEXT Ctx, ULONG Point)\n{"):]
+        fn = fn[:fn.index("\n}\n")]
+        for word in ("AA_DART_REG_ERROR)", "AA_DART_REG_ERROR_ADDR_LO)", "AA_DART_REG_ERROR_ADDR_HI)", 'L"SpkDartRcpt"',
+                     "AaRcptAssign(", "PASSIVE_LEVEL"):
+            self.assertIn(word, fn)
+        for src in ("speaker_stream.c", "dart.c"):
+            self.assertNotRegex(_src(src), r"WRITE_REGISTER_ULONG\([^;]*AA_DART_REG_ERROR")
+        cap = nc[nc.index("static VOID SpkDmaCapture(PAA_DEVICE_CONTEXT Ctx)\n{"):]
+        self.assertLess(cap.index("++Ctx->SpkDmaSeq"), cap.index("ExAllocatePool2("))  # both receipts name one start
+
+    def test_dart_error_decoder(self):
+        ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
+        for word in ("$p.SpkDartRcpt", "'SpkDmaRcpt', 'SpkDartRcpt'", "S-DART VERDICT: ", "'NO FAULT'", "'NEW FAULT DURING THE STREAM'",
+                     "'NEW FAULT AT THE STOP'", "'OLD FAULT, NOTHING NEW SEEN'", "'INCOMPLETE'"):
+            self.assertIn(word, ps)
+
     def test_ring_and_address_decoder(self):
         ps = (WIN / "scripts" / "d0-receipt-decode.ps1").read_text()
         for word in ("$p.SpkRingRcpt", "51240", "$p.SpkDmaRcpt", "S-DMA VERDICT: ", "ADDRESSES EQUAL", "ADDRESSES DIFFER",
@@ -1829,7 +1856,7 @@ class AppleAudioReceiptsExp2770Tests(unittest.TestCase):
         # AddDevice; the decoder compares each receipt's trailer with AaInstance and does not judge a STALE one.
         names = {"StreamRcpt", "PosRcpt", "JackRcpt", "SdzGuardRcpt", "SpkB3Rcpt", "SpkAmpRcpt", "SpkCircuitRcpt",
                  "SpkVolRcpt", "SpkLinkRcpt", "SpkPcmRcpt", "SpkSenseRcpt", "SpkShadowRcpt", "SpkFeedRcpt",
-                 "SpkRingRcpt", "SpkDmaRcpt"}
+                 "SpkRingRcpt", "SpkDmaRcpt", "SpkDartRcpt"}
         seen = set()
         for src in SOURCES:
             text = src.read_text()

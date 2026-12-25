@@ -279,6 +279,7 @@ static void TestDmaWalk(void)
     uint32_t ttbr = AA_DART_TTBR_VALID | (uint32_t)(l1_pa >> 12);
     struct aa_sdr_page p;
     struct aa_spk_dma_rcpt r;
+    struct aa_spk_dart_rcpt e;
 
     CHECK(ttbr == 0x809df3d0u); /* EXP3308's TTBR2_0 */
     l1[0] = AaDartL1Entry(l2_pa);
@@ -302,6 +303,12 @@ static void TestDmaWalk(void)
     CHECK((size_t)((const char *)&r.admac_ch - (const char *)&r) == 72u);
     CHECK((size_t)((const char *)&r.desc[0][0] - (const char *)&r) == 96u);
     CHECK((size_t)((const char *)&r.page[0] - (const char *)&r) == 128u);
+    /* SpkDartRcpt: the fault register and its address at three points of a stream (m1n1 dart.c, T8020 layout) */
+    CHECK(AA_DART_REG_ERROR == 0x40u && AA_DART_REG_ERROR_ADDR_LO == 0x50u && AA_DART_REG_ERROR_ADDR_HI == 0x54u);
+    CHECK(sizeof(struct aa_spk_dart_rcpt) == 64u && AA_SDE_BYTES == 64u);
+    CHECK((size_t)((const char *)&e.sample[0][0] - (const char *)&e) == 16u);
+    CHECK((size_t)((const char *)&e.points - (const char *)&e) == 52u);
+    CHECK(AA_SDE_START == 0u && AA_SDE_BEFORE_STOP == 1u && AA_SDE_AFTER_STOP == 2u);
     /* the 4 KiB pages of the ring: all of them, or the first ones and the last */
     CHECK(AaSdrPageCount(20480u) == 5u && AaSdrPageOffset(20480u, 4u) == 0x4000u);
     CHECK(AaSdrPageCount(4096u) == 1u && AaSdrPageOffset(4096u, 0u) == 0u);
