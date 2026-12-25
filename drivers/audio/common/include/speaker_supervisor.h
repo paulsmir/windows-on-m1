@@ -106,6 +106,7 @@ struct ss_ctx {
     uint8_t sdz_fresh;             /* bit 0: sdz_release, bit 1: sdz_renew not yet consumed by SsActionDone */
     struct ag_gate gate;           /* amp-write gate state (SsAmpGate) */
     struct ss_amp_rb rb;           /* C3: the stream-path amp read-back receipt (SsReadBack*) */
+    uint8_t lat_seen[AA_MAX_AMPS][2]; /* LAT0/LAT1 bits seen by any read since SsPrepare (reading clears them) */
     uint64_t rb_last;              /* clock of the last read-back (100 ns; the 1 Hz bound) */
     uint32_t sense_refused;        /* sense blocks refused (capture_start in the future, F10) */
     uint64_t sdz_grace_until;      /* F7: SDZ may still be high until this time (the model's lease ran out) */

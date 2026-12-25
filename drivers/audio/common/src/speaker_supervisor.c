@@ -283,6 +283,36 @@ int SsAmpExecute(struct ss_ctx *ss, const struct ss_amp_bus *bus, const struct a
     return SS_AMP_OK;
 }
 
+/* The two latched-interrupt registers clear when they are read. */
+static int IsLatch(const struct ss_ctx *ss, uint32_t reg)
+{
+    return ss->amp && (reg == ss->amp->reg[AA_AMP_REG_LAT0] || reg == ss->amp->reg[AA_AMP_REG_LAT1]);
+}
+
+/* A fault the reference names (over-temperature, over-current; brownout, supply low, supply high) in any value read
+ * from any amp since SsPrepare. */
+static int NamedFault(const struct ss_ctx *ss)
+{
+    uint32_t i;
+
+    for (i = 0; ss->amp && i < ss->amp_count; i++)
+        if (ss->amp->latched_fault(ss->lat_seen[i][0], ss->lat_seen[i][1]))
+            return 1;
+    return 0;
+}
+
+/* Every read of the two registers comes through SsAmpRead and so through here: the bits are kept until the device
+ * restarts (SsPrepare) and a named fault latches the protection at once, whatever the reader does with the value.
+ * The model hears of it from the next ReadBack or tick. */
+static void LatchSeen(struct ss_ctx *ss, uint32_t amp, uint32_t reg, uint32_t value)
+{
+    if (!IsLatch(ss, reg) || amp >= AA_MAX_AMPS)
+        return;
+    ss->lat_seen[amp][reg == ss->amp->reg[AA_AMP_REG_LAT0] ? 0 : 1] |= (uint8_t)value;
+    if (NamedFault(ss))
+        SpAmpFault(&ss->prot);
+}
+
 int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uint32_t reg, uint32_t *value)
 {
     if (!ss || !value)
@@ -296,6 +326,7 @@ int SsAmpRead(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t amp, uin
         Inc32(&ss->gate.io_failed);
         return SS_AMP_IO;
     }
+    LatchSeen(ss, amp, reg, *value);
     return SS_AMP_OK;
 }
 
@@ -1094,12 +1125,6 @@ static uint32_t ModelWord(const struct ss_ctx *ss)
            ((uint32_t)(m->lease & 0xfu) << 24) | ((uint32_t)(AaFsmDesired(&m->fsm) & 0xfu) << 28);
 }
 
-/* The two latched-interrupt registers clear when they are read: only ReadBack reads them, and judges what it read. */
-static int IsLatch(const struct ss_ctx *ss, uint32_t reg)
-{
-    return reg == ss->amp->reg[AA_AMP_REG_LAT0] || reg == ss->amp->reg[AA_AMP_REG_LAT1];
-}
-
 /* The values ReadBack judged, into the occasion's receipt slot. */
 static void SlotLatches(struct ss_ctx *ss, uint32_t why)
 {
@@ -1111,27 +1136,12 @@ static void SlotLatches(struct ss_ctx *ss, uint32_t why)
 
     if (!s)
         return; /* right after ACTIVE: the v1 values only */
-
     for (i = 0; i < ss->amp_count && i < AA_MAX_AMPS; i++)
         for (k = 0; k < r->regs_count; k++)
             if (IsLatch(ss, r->regs[k])) {
                 s->val[i][k] = (uint8_t)r->amp[i][r->regs[k] == ss->amp->reg[AA_AMP_REG_LAT0] ? SS_RB_LAT0 : SS_RB_LAT1];
                 s->ok[i] |= 1u << k;
             }
-}
-
-/* A fault the reference names in anything this ReadBack has read so far (a register not read is all ones). */
-static int NamedFault(const struct ss_ctx *ss)
-{
-    uint32_t i, l0, l1;
-
-    for (i = 0; i < ss->amp_count; i++) {
-        l0 = ss->rb.amp[i][SS_RB_LAT0];
-        l1 = ss->rb.amp[i][SS_RB_LAT1];
-        if (ss->amp->latched_fault(l0 == 0xffffffffu ? 0u : (uint8_t)l0, l1 == 0xffffffffu ? 0u : (uint8_t)l1))
-            return 1;
-    }
-    return 0;
 }
 
 /* SpkAmpRcpt v2: every listed register into the occasion's slot, after the v1 reads and decisions, except the
@@ -1224,8 +1234,8 @@ static int ReadBack(struct ss_ctx *ss, const struct ss_amp_bus *bus, uint32_t wh
             r->base_lat[i][0] = r->amp[i][SS_RB_LAT0];
             r->base_lat[i][1] = r->amp[i][SS_RB_LAT1];
         }
-        if (ss->amp->latched_fault((uint8_t)r->amp[i][SS_RB_LAT0], (uint8_t)r->amp[i][SS_RB_LAT1]))
-            named = 1;
+        if (NamedFault(ss))
+            named = 1; /* read now, or by any reader before */
         else if (why != SS_RB_PRE_ACTIVE && ((r->amp[i][SS_RB_LAT0] & ~r->base_lat[i][0]) ||
                                              (r->amp[i][SS_RB_LAT1] & ~r->base_lat[i][1])))
             fresh = 1; /* a bit the reference does not name (a clock error, say), new since ACTIVE */
