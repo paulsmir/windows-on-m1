@@ -178,7 +178,9 @@ VARIANT_CACHE_KEY = r'''
 /* Windows: a process-lifetime, in-memory variant store
  * (winsys/agx_win32_variant_cache.h) stands in for Mesa's disk cache, which
  * this build does not have (no ENABLE_SHADER_CACHE; agx_disk_cache_init is
- * removed, screen->disk_cache is NULL). No file, no cross-process sharing.
+ * removed, screen->disk_cache is NULL). With APPLE_AGX_D3D12_DISK_CACHE=1 the
+ * same entries also go to the D3D12 runtime's cache (agx_win32_disk_cache.h),
+ * whose own key adds the driver build, the GPU and every environment switch.
  *
  * Key completeness. agx_compile_variant(dev, pctx, so, key) reads:
  *  - so->serialized_nir: covered by so->nir_blake3, which
@@ -201,7 +203,7 @@ VARIANT_CACHE_KEY = r'''
  *    so->variants only names the variant number in perf_debug;
  *  - process-constant compiler state (the latency scheduler's environment
  *    switches, read once) cannot change within the store's lifetime, which
- *    is the process. With compiler debug flags (AGX_MESA_DEBUG) nothing is
+ *    is the process; between processes it is in the disk identity. With compiler debug flags (AGX_MESA_DEBUG) nothing is
  *    stored or found, as Asahi's agx_disk_cache_init disables its cache;
  *    dev->debug is keyed instead of gating (the Windows screen sets
  *    AGX_DBG_NOMSAA by default).
@@ -342,6 +344,110 @@ fail:
    return NULL;
 '''
 
+# An entry of an earlier run: nothing the driver's processor side later uses as
+# a size, an index or an offset may be beyond what the compiler can give. The
+# asserts of the readers are compiled out in the shipped driver. The code itself
+# cannot be checked (agx_win32_disk_cache.h).
+VARIANT_CACHE_VALID = r'''
+/* a bool read from outside, as the byte it is */
+#define AGX_WIN32_BOOL(field) (*(const uint8_t *)&(field) <= 1)
+
+static bool
+agx_win32_uvs_valid(const struct agx_unlinked_uvs_layout *uvs)
+{
+   static const struct agx_unlinked_uvs_layout none;
+   if (!memcmp(uvs, &none, sizeof(none)))
+      return true; /* not a hardware vertex shader */
+   uint64_t written = 0;
+   unsigned user = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(uvs->components); ++i) {
+      if (uvs->components[i] > 4)
+         return false;
+      if (uvs->components[i] && i != VARYING_SLOT_POS && i != VARYING_SLOT_PSIZ &&
+          i != VARYING_SLOT_LAYER) {
+         written |= BITFIELD64_BIT(i);
+         user += uvs->components[i];
+      }
+   }
+   const uint8_t *at = uvs->group_offs;
+   return uvs->written == written && uvs->user_size == user &&
+          at[UVS_POSITION] == 0 && at[UVS_VARYINGS] == 4 &&
+          at[UVS_PSIZ] == 4 + user &&
+          (unsigned)(at[UVS_LAYER_VIEWPORT] - at[UVS_PSIZ]) <= 1 &&
+          (unsigned)(at[UVS_CLIP_DIST] - at[UVS_LAYER_VIEWPORT]) <= 1 &&
+          (unsigned)(uvs->size - at[UVS_CLIP_DIST]) <= 8;
+}
+
+static bool
+agx_win32_disk_shader_valid(const struct agx_compiled_shader *shader)
+{
+   const struct agx_shader_info *info = &shader->b.info;
+   const bool fragment = shader->stage == MESA_SHADER_FRAGMENT;
+   const uint32_t size = info->binary_size;
+
+   if ((unsigned)info->stage >= MESA_SHADER_STAGES ||
+       (info->stage == MESA_SHADER_FRAGMENT) != fragment)
+      return false;
+   /* a linked main part may be empty (a null pixel shader); a compute program
+    * runs from its own buffer, and there is none for no bytes */
+   if (!size && info->stage == MESA_SHADER_COMPUTE)
+      return false;
+
+   /* the linker copies main_size bytes from main_offset */
+   if (info->main_offset > size || info->main_size > size - info->main_offset ||
+       !AGX_WIN32_BOOL(info->has_preamble) ||
+       (info->has_preamble && info->preamble_offset >= size))
+      return false;
+   if (info->rodata.size_16 &&
+       (info->rodata.offset > size ||
+        2u * info->rodata.size_16 > size - info->rodata.offset ||
+        (unsigned)info->rodata.base_uniform + info->rodata.size_16 > 512))
+      return false;
+
+   /* 512 uniforms and 256 registers of 16 bits; agx_scratch.c: 128 Ki dwords */
+   if (info->push_count > 512 || info->nr_gprs > 256 ||
+       info->nr_preamble_gprs > 256 || info->scratch_size > 131072 ||
+       info->preamble_scratch_size > 131072 || info->local_size > 32768 ||
+       (info->local_size && info->imageblock_stride) ||
+       (unsigned)info->depth_layout > FRAG_DEPTH_LAYOUT_UNCHANGED)
+      return false;
+   if (!AGX_WIN32_BOOL(info->reads_tib) ||
+       !AGX_WIN32_BOOL(info->early_fragment_tests) ||
+       !AGX_WIN32_BOOL(info->nonzero_viewport) ||
+       !AGX_WIN32_BOOL(info->writes_layer_viewport) ||
+       !AGX_WIN32_BOOL(info->writes_sample_mask) ||
+       !AGX_WIN32_BOOL(info->tag_write_disable) ||
+       !AGX_WIN32_BOOL(info->disable_tri_merging) ||
+       !AGX_WIN32_BOOL(info->uses_draw_id) ||
+       !AGX_WIN32_BOOL(info->uses_base_param) ||
+       !AGX_WIN32_BOOL(info->uses_txf) ||
+       !AGX_WIN32_BOOL(info->uses_sampler_heap))
+      return false;
+
+   if (fragment) {
+      /* the linker adds up to 8 bindings and registers for cull distances */
+      const struct agx_varyings_fs *fs = &info->varyings.fs;
+      if (fs->nr_bindings > ARRAY_SIZE(fs->bindings) - 8 || fs->nr_cf > 256 - 8 ||
+          !AGX_WIN32_BOOL(fs->reads_z))
+         return false;
+      for (unsigned i = 0; i < fs->nr_bindings; ++i) {
+         const struct agx_cf_binding *b = &fs->bindings[i];
+         if ((unsigned)b->slot >= VARYING_SLOT_MAX ||
+             (unsigned)b->cf_base + b->count > fs->nr_cf)
+            return false;
+      }
+   }
+
+   for (unsigned i = 0; i < shader->push_range_count; ++i) {
+      const struct agx_push_range *p = &shader->push[i];
+      if (p->table >= AGX_NUM_SYSVAL_TABLES || p->uniform + p->length > 512 ||
+          p->offset + 2u * p->length > sizeof(struct agx_stage_uniforms))
+         return false;
+   }
+   return agx_win32_uvs_valid(&shader->uvs);
+}
+'''
+
 VARIANT_CACHE_STORE = r'''
    if (!screen || !binary)
       return;
@@ -365,8 +471,10 @@ VARIANT_CACHE_STORE = r'''
          binary->b.binary, binary->b.info.binary_size);
    }
 
-   if (!blob.out_of_memory)
+   if (!blob.out_of_memory) {
       agx_win32_variant_cache_put(data, size, blob.data, blob.size, &origin);
+      agx_win32_disk_put(AGX_WIN32_DISK_NATIVE, data, size, blob.data, blob.size);
+   }
    blob_finish(&blob);
 '''
 
@@ -380,6 +488,9 @@ VARIANT_CACHE_RETRIEVE = r'''
    struct agx_win32_variant_origin origin = {0};
    void *buffer = agx_win32_variant_cache_get(data, size, uncompiled->nir_blake3,
                                               &blob_size, &origin);
+   const bool disk = !buffer; /* an earlier run of the program made it */
+   if (disk)
+      buffer = agx_win32_disk_get(AGX_WIN32_DISK_NATIVE, data, size, &blob_size);
    if (!buffer)
       return NULL;
 
@@ -388,10 +499,15 @@ VARIANT_CACHE_RETRIEVE = r'''
 
    struct agx_compiled_shader *binary =
       read_shader(screen, &blob, uncompiled, true);
-   if (binary && blob.current != blob.end) {
+   if (binary && (blob.current != blob.end ||
+                  (disk && !agx_win32_disk_shader_valid(binary)))) {
       agx_win32_free_read_shader(&screen->dev, binary);
       binary = NULL;
    }
+   if (disk && binary)
+      agx_win32_variant_cache_put(data, size, buffer, blob_size, &origin);
+   else if (disk)
+      agx_win32_disk_reject();
 
    free(buffer);
 
@@ -433,7 +549,8 @@ def project_variant_cache(state, disk_cache, disk_cache_h):
     read_shader (with allocation failures checked); the key is Asahi's
     agx_disk_cache_compute_key material plus the stage and the device inputs
     of agx_compile_variant, compared on its full bytes (VARIANT_CACHE_KEY).
-    agx_disk_cache_init stays removed: there is no filesystem cache.
+    agx_disk_cache_init stays removed: no filesystem cache of our own; across
+    process runs the D3D12 runtime's cache is asked (agx_win32_disk_cache.h).
     """
     def replace_once(source, old, new):
         if source.count(old) != 1:
@@ -457,7 +574,7 @@ def project_variant_cache(state, disk_cache, disk_cache_h):
         'void agx_disk_cache_store(struct disk_cache *cache,',
         'void agx_disk_cache_store(struct agx_screen *screen,')
     disk_cache = replace_once(disk_cache, '#include "agx_state.h"\n',
-        '#include "agx_state.h"\n#include "agx_win32_variant_cache.h"\n')
+        '#include "agx_state.h"\n#include "agx_win32_disk_cache.h"\n#include "agx_win32_variant_cache.h"\n')
     disk_cache = replace_once(disk_cache, '''static void
 write_shader(''', VARIANT_CACHE_KEY.lstrip('\n') + '''
 static void
@@ -466,6 +583,10 @@ write_shader(''')
 read_shader(struct agx_screen *screen, struct blob_reader *blob,
             const struct agx_uncompiled_shader *uncompiled, bool is_root)''',
         VARIANT_CACHE_READ)
+    disk_cache = replace_once(disk_cache, '''void
+agx_disk_cache_store(struct disk_cache *cache,''', VARIANT_CACHE_VALID.lstrip('\n') + '''
+void
+agx_disk_cache_store(struct disk_cache *cache,''')
     disk_cache = replace_once(disk_cache, '''void
 agx_disk_cache_store(struct disk_cache *cache,''', '''void
 agx_disk_cache_store(struct agx_screen *screen,''')

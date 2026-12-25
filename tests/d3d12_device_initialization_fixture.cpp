@@ -18,6 +18,7 @@ using UINT64=uint64_t; using HRESULT=int32_t; using D3DKMT_HANDLE=unsigned;
 static constexpr HRESULT S_OK=0, E_INVALIDARG=static_cast<HRESULT>(0x80070057u),
                          E_OUTOFMEMORY=static_cast<HRESULT>(0x8007000eu);
 struct D3D12DDI_HRTDEVICE { void *handle; };
+typedef void *PFND3D12DDI_SHADERCACHEGETVALUE_CB_0021, *PFND3D12DDI_SHADERCACHESTOREVALUE_CB_0021;
 struct D3D12DDI_HADAPTER {};
 struct D3D12DDI_HDEVICE { void *pDrvPrivate; };
 struct D3D12DDI_CORELAYER_DEVICECALLBACKS_0003 { void (*pfnSetErrorCb)(D3D12DDI_HRTDEVICE,HRESULT); };

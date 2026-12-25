@@ -42,6 +42,9 @@ extern "C" {
 #include "util/u_surface.h"
 #include "util/u_simple_shaders.h"
 #include "agx_win32_shader_stats.h"
+#include "agx_win32_disk_cache.h"
+#include "util/blob.h"
+#include "util/mesa-blake3.h"
 #include "util/u_debug.h"
 /* OV3 (agx_d3d12_windows.h AgxD3d12OwnerResolve*): host tests that slice
  * single owner functions compile them without this switch */
@@ -3009,6 +3012,86 @@ static struct nir_shader *translate_shader(const UINT *tokens, mesa_shader_stage
     AdmissionUmdDiagnostic("measure-d3d12-translation", S_OK, values, ARRAYSIZE(values));
   }
   return nir;
+}
+/* APPLE_AGX_D3D12_DISK_CACHE: what an entry of the runtime's cache depends on
+ * besides its own key (agx_win32_disk_cache.h): this DLL's build (its PDB
+ * identity, time stamp and size), the GPU, and every switch of the environment
+ * that is not a trace. A shader dump wants the compiles: no identity, no
+ * cache. FALSE: off for the process. */
+static BOOL disk_build_identity(struct blob *out) {
+  HMODULE module = NULL;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&disk_build_identity), &module)) return FALSE;
+  const auto *base = reinterpret_cast<const unsigned char *>(module);
+  const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
+  const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE) return FALSE;
+  const IMAGE_DATA_DIRECTORY &debug = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+  const auto *entry = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY *>(base + debug.VirtualAddress);
+  for (DWORD i = 0; debug.VirtualAddress && i < debug.Size / sizeof(*entry); ++i) {
+    /* "RSDS", GUID, age, path */
+    if (entry[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW || entry[i].SizeOfData < 24u || !entry[i].AddressOfRawData ||
+        memcmp(base + entry[i].AddressOfRawData, "RSDS", 4)) continue;
+    blob_write_bytes(out, base + entry[i].AddressOfRawData, 24u);
+    blob_write_uint32(out, nt->FileHeader.TimeDateStamp);
+    blob_write_uint32(out, nt->FileHeader.Machine);
+    blob_write_uint32(out, nt->OptionalHeader.SizeOfImage);
+    return TRUE;
+  }
+  return FALSE;
+}
+static BOOL disk_switches(struct blob *out) {
+  static const wchar_t *const prefixes[] = {L"APPLE_AGX_", L"AGX_", L"ASAHI_", L"DXIL_", L"MESA_", L"NIR_", L"GALLIUM_"};
+  static const wchar_t *const traces[] = {
+      L"APPLE_AGX_UMD_TRACE_FILE=",     L"APPLE_AGX_UMD_TRACE_SYNC=",        L"APPLE_AGX_UMD_REFUSALS_ONLY=",
+      L"APPLE_AGX_UMD_DDI_TRACE=",      L"APPLE_AGX_D3D12_DISK_CACHE=",      L"APPLE_AGX_D3D12_PASS_CACHE=",
+      L"APPLE_AGX_D3D12_ASYNC_PSO=",    L"APPLE_AGX_D3D12_TRANSLATION_CACHE=",
+      L"APPLE_AGX_D3D12_PASS_CACHE_CHECK="}; /* it checks what the other runs stored */
+  uint8_t all[BLAKE3_KEY_LEN] = {}; /* the order of the block does not matter */
+  LPWCH block = GetEnvironmentStringsW();
+  BOOL usable = block != NULL;
+  for (const wchar_t *line = block; line && *line; line += wcslen(line) + 1u) {
+    bool ours = false, trace = false;
+    for (const wchar_t *prefix : prefixes) ours |= !_wcsnicmp(line, prefix, wcslen(prefix));
+    for (const wchar_t *name : traces) trace |= !_wcsnicmp(line, name, wcslen(name));
+    if (!ours || trace) continue;
+    if (!_wcsnicmp(line, L"APPLE_AGX_D3D12_SHADER_DUMP_", 28)) usable = FALSE;
+    uint8_t one[BLAKE3_KEY_LEN];
+    _mesa_blake3_compute(line, wcslen(line) * sizeof(*line), one);
+    for (UINT i = 0; i < BLAKE3_KEY_LEN; ++i) all[i] ^= one[i];
+  }
+  if (block) FreeEnvironmentStringsW(block);
+  blob_write_bytes(out, all, sizeof(all));
+  return usable;
+}
+extern "C" BOOL AgxD3d12OwnerDiskIdentity(AGX_D3D12_OWNER *owner) {
+  static SRWLOCK lock = SRWLOCK_INIT;
+  static volatile LONG state; /* 0 unread, 1 usable, 2 not */
+  LONG value = InterlockedCompareExchange(&state, 0, 0);
+  if (value || !owner) return value == 1;
+  AcquireSRWLockExclusive(&lock);
+  value = InterlockedCompareExchange(&state, 0, 0);
+  if (!value) {
+    struct blob identity;
+    blob_init(&identity);
+    const AGX_WIN32_DEVICE_INFO &gpu = owner->Runtime.Screen.Info;
+    BOOL usable = disk_build_identity(&identity);
+    usable = disk_switches(&identity) && usable;
+    blob_write_uint32(&identity, gpu.GpuGeneration);
+    blob_write_uint32(&identity, gpu.GpuVariant);
+    blob_write_uint32(&identity, gpu.PageBytes);
+    blob_write_uint32(&identity, gpu.Features);
+    usable = usable && !identity.out_of_memory;
+    if (usable) agx_win32_disk_identity(identity.data, identity.size);
+    const UINT values[] = {usable ? 1u : 0u, static_cast<UINT>(identity.size)};
+    AdmissionUmdDiagnostic("measure-d3d12-disk-identity", S_OK, values, ARRAYSIZE(values));
+    blob_finish(&identity);
+    value = usable ? 1 : 2;
+    InterlockedExchange(&state, value);
+  }
+  ReleaseSRWLockExclusive(&lock);
+  return value == 1;
 }
 extern "C" HRESULT AgxD3d12OwnerCreateCompute(AGX_D3D12_OWNER *owner, const UINT *tokens,
                                               AGX_D3D12_COMPUTE *compute) {

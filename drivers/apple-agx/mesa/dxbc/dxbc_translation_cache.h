@@ -5,7 +5,8 @@
  * the whole translation again. The variant store (agx_win32_variant_cache.h)
  * comes later: its key is the translated NIR.
  *
- * - In memory only: no file, nothing to read back from another driver build.
+ * - In memory. Behind it, for the next run of the program and only inside a
+ *   pipeline's scope, the runtime's cache (../winsys/agx_win32_disk_cache.h).
  * - A lookup compares every key byte (the hash only pre-selects), and the key
  *   holds everything the translators read: the program, stage, slot limits
  *   (with the frontend flags in them), pass-through registers, stream output,

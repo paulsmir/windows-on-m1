@@ -1459,7 +1459,8 @@ def project_pass_store(out,save):
 """))
     sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
     state=replace(state,'#include "agx_win32_soft_fault.h"\n',
-        '#include "agx_win32_soft_fault.h"\n#include "agx_win32_variant_cache.h"\n#include "c11/threads.h"\n#include "util/mesa-blake3.h"\n')
+        '#include "agx_win32_disk_cache.h"\n#include "agx_win32_soft_fault.h"\n#include "agx_win32_variant_cache.h"\n'
+        '#include "c11/threads.h"\n#include "util/mesa-blake3.h"\n')
     a,b=function(state,'agx_shader_initialize')
     whole=state[a:b]
     split='   /* We need to lower robustness before bindings, since robustness lowering\n'
@@ -1556,6 +1557,28 @@ agx_win32_pass_record_apply(struct agx_uncompiled_shader *so,
    so->uses_bindless_samplers = record->uses_bindless_samplers;
 }
 
+/* A record of an earlier run, whose checksum does not say who wrote it
+ * (agx_win32_disk_cache.h): what is later a size, a count or an index is within
+ * the state it indexes. */
+static bool
+agx_win32_pass_record_valid(const struct agx_win32_pass_record *record, mesa_shader_stage stage)
+{
+   struct agx_uncompiled_shader so;
+   memcpy(&so.info, record->info, sizeof(so.info));
+   if (record->type != (uint32_t)stage || record->has_xfb_info > 1 ||
+       record->uses_bindless_samplers > 1 || record->zero[0] || record->zero[1])
+      return false;
+   for (unsigned i = 0; i < ARRAY_SIZE(record->xfb_strides); ++i)
+      if (record->xfb_strides[i] > (record->has_xfb_info ? 2048u : 0u))
+         return false;
+   return so.info.cull_distance_size <= 8 &&
+          *(const uint8_t *)&so.info.has_edgeflags <= 1 &&
+          *(const uint8_t *)&so.info.uses_fbfetch <= 1 &&
+          *(const uint8_t *)&so.info.windows_uses_draw_id <= 1 &&
+          so.info.nr_bindful_textures <= PIPE_MAX_SHADER_SAMPLER_VIEWS &&
+          so.info.nr_bindful_images <= PIPE_MAX_SHADER_IMAGES;
+}
+
 static bool
 agx_win32_pass_key(struct agx_device *dev, const struct agx_uncompiled_shader *so,
                    mesa_shader_stage stage, uint8_t key[BLAKE3_KEY_LEN])
@@ -1631,7 +1654,21 @@ agx_win32_shader_passes_late(struct agx_device *dev, struct agx_uncompiled_shade
    uint8_t key[BLAKE3_KEY_LEN];
    struct agx_win32_pass_record record;
    const bool keep = agx_win32_pass_key(dev, so, nir->info.stage, key);
-   if (keep && agx_win32_pass_store_get(key, &record, sizeof(record))) {
+   bool found = keep && agx_win32_pass_store_get(key, &record, sizeof(record));
+   if (keep && !found) { /* an earlier run of the program made it */
+      size_t size = 0;
+      void *kept = agx_win32_disk_get(AGX_WIN32_DISK_PASSES, key, sizeof(key), &size);
+      if (kept && size == sizeof(record)) {
+         memcpy(&record, kept, sizeof(record));
+         found = agx_win32_pass_record_valid(&record, nir->info.stage);
+      }
+      if (found)
+         agx_win32_pass_store_put(key, &record, sizeof(record));
+      else if (kept)
+         agx_win32_disk_reject();
+      free(kept);
+   }
+   if (found) {
       bool differ = false;
       if (agx_win32_pass_store_check()) {
          struct agx_uncompiled_shader fresh;
@@ -1654,6 +1691,7 @@ agx_win32_shader_passes_late(struct agx_device *dev, struct agx_uncompiled_shade
       return;
    agx_win32_pass_record_fill(&record, so, agx_win32_crawl_bindful_count - moved);
    agx_win32_pass_store_put(key, &record, sizeof(record));
+   agx_win32_disk_put(AGX_WIN32_DISK_PASSES, key, sizeof(key), &record, sizeof(record));
 }"""+state[b:]
     a,b=function(state,'agx_compile_variant')
     head=state.rindex('\n\n',0,a)+2

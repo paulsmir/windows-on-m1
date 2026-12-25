@@ -46,7 +46,9 @@ BRIDGES = ('agx_win32_asahi_bo.c', 'agx_win32_asahi_capture.c',
            'agx_win32_asahi_scene.c',
            'agx_win32_asahi_runtime_test.c',
            # EXP3199: in-memory shader variant store (agx_disk_cache.c projection)
-           'agx_win32_variant_cache.c')
+           'agx_win32_variant_cache.c',
+           # EXP3286: finished shaders in the D3D12 runtime's cache
+           'agx_win32_disk_cache.c')
 GPUVA_BRIDGES = tuple(name for name in BRIDGES if name not in (
     'agx_win32_asahi_batch.c', 'agx_win32_asahi_runtime_test.c')) + (
     'agx_win32_gpuva.c', 'agx_win32_gpuva_batch.c',

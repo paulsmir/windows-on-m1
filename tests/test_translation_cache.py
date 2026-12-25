@@ -59,6 +59,7 @@ class TranslationCache(unittest.TestCase):
                  '-I', str(build / 'src/asahi'), '-I', str(mesa / 'src/asahi'), '-I', str(mesa / 'src'),
                  '-I', str(build / 'src'), '-I', str(mesa / 'src/compiler/nir'), '-I', str(DXBC), '-I', str(DXIL),
                  '-I', str(spirv), str(ROOT / 'tests/translation_cache_fixture.c'), str(CACHE),
+                 str(ROOT / 'drivers/apple-agx/mesa/winsys/agx_win32_disk_cache.c'),
                  str(DXIL / 'agx_dxil_to_nir.c'), str(DXIL / 'agx_dxil_program.c'), str(DXBC / 'dxbc_to_nir.c'),
                  str(DXBC / 'dxbc_parse.c'), str(DXBC / 'dxbc_minmax.c'), str(tmp / 'checked.o'),
                  '-o', str(tmp / 'fixture'), *[str(build / p) for p in MESA_LIBS], *dlibs, *dlibs,

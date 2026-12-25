@@ -82,7 +82,8 @@ def build(tmp):
     objects = []
     for source in [ROOT / 'tests/pass_store_fixture.c', asahi / 'agx_nir_lower_bindings.c',
                    asahi / 'agx_nir_lower_sysvals.c', asahi / 'agx_disk_cache.c',
-                   asahi / 'agx_nir_lower_point_size.c',
+                   asahi / 'agx_nir_lower_point_size.c', WINSYS / 'agx_win32_disk_cache.c',
+                   DXBC / 'dxbc_translation_cache.c',
                    *[farm / 'asahi/lib' / n for n in LIB]]:
         objects.append(tmp / (source.stem + '.o'))
         run('clang', *flags, '-c', source, '-o', objects[-1])
