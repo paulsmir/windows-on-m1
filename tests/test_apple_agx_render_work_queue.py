@@ -427,7 +427,18 @@ int main(void){
    ++lost;meanwhile=other_loses;meanwhile_fence=lost;reports_before=interrupt_count;c->PagingStopping=1;
    preempt.PreemptionFenceId=304;assert(AdmissionDdiPreemptCommand(c,&preempt)==0);c->PagingStopping=0;
    assert(preemption_notified==304 && preemption_completed==lost-1u && interrupt_count==8 && interrupts[7]==lost);
-   /*NEXT*/
+   /* The context of a job stays held while the job waits or is drawn. */
+   {
+    int running,waiting;
+    job.ContextToken=(uintptr_t)&running;assert(!AdmissionGdiCpuHoldsContext(c,&running));
+    a.SubmissionFenceId=++lost;assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+    job.ContextToken=(uintptr_t)&waiting;
+    a.SubmissionFenceId=++lost;assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,sizeof(job))==0);
+    assert(c->CpuQueueCount==1 && AdmissionGdiCpuHoldsContext(c,&running) &&
+           AdmissionGdiCpuHoldsContext(c,&waiting) && !AdmissionGdiCpuHoldsContext(c,c));
+    c->GdiCpuBytes=0; /* the worker, drawn */
+    assert(!AdmissionGdiCpuHoldsContext(c,&running) && AdmissionGdiCpuHoldsContext(c,&waiting));
+   }
   }
   /* Not a job: the caller's mistake is still seen. */
   assert(AdmissionCpuQueueSubmit(c,&a,ADMISSION_CPU_PACKET_GDI,&job,8)==STATUS_INVALID_PARAMETER);

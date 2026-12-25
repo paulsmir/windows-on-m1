@@ -269,6 +269,24 @@ Retry:
   }
 }
 
+_Use_decl_annotations_ BOOLEAN AdmissionGdiCpuHoldsContext(
+    ADMISSION_CONTEXT *Context, const VOID *RenderContext) {
+  const ULONGLONG token = (ULONGLONG)(ULONG_PTR)RenderContext;
+  BOOLEAN held;
+  KIRQL oldIrql;
+  ULONG i;
+  KeAcquireSpinLock(&Context->SchedulerLock, &oldIrql);
+  held = Context->GdiCpuBytes != 0u && Context->GdiCpuJob.ContextToken == token;
+  for (i = 0u; !held && i < Context->CpuQueueCount; ++i) {
+    const ADMISSION_CPU_PACKET *packet = &Context->CpuQueue[
+        (Context->CpuQueueHead + i) % APPLE_AGX_SCHEDULER_QUEUE_CAPACITY];
+    held = packet->Kind == ADMISSION_CPU_PACKET_GDI && packet->Bytes != 0u &&
+        packet->Data.Gdi.ContextToken == token;
+  }
+  KeReleaseSpinLock(&Context->SchedulerLock, oldIrql);
+  return held;
+}
+
 _Use_decl_annotations_ void AdmissionPagingNoteEncoded(ADMISSION_CONTEXT *Context,
                                                        UINT Records) {
   if (Context != NULL && Records != 0u)
