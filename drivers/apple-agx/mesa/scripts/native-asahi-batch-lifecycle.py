@@ -191,6 +191,11 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
       ((compute != NULL) == (batch->cdm.bo != NULL)) &&
          AgxWin32AsahiBatchFinish(batch, render, compute) :
       compute != NULL && AgxWin32AsahiBatchFinishCompute(batch, compute);
+   /* A layered render that does not fit costs its own batch, not the device. */
+   if (!entered && render && AgxWin32AsahiBatchDropped(batch)) {
+      agx_batch_reset(ctx, batch);
+      return;
+   }
    if (!entered && !AgxWin32AsahiBatchAbort(batch)) { ctx->any_faults = true; return; }
    agx_batch_mark_submitted(batch);
    if (ctx->batch == batch) ctx->batch = NULL;

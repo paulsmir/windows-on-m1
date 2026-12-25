@@ -9,6 +9,7 @@
 #include "util/os_time.h"
 #include "util/format/u_format.h"
 #include "agx_win32_lease_reclaim.h"
+#include "agx_win32_layered.h"
 
 #ifndef APPLE_AGX_GPUVA_WINSYS
 #error This batch path is only for APPLE_AGX_GPUVA_WINSYS
@@ -86,6 +87,7 @@ typedef struct {
   uint64_t Fence;
   AGX_WIN32_REF_LIST Expected;
   unsigned Entered, ComputeEntered, Submitted, Retired, Rejected;
+  unsigned Dropped; /* a layered render refused by size: this batch only */
   /* GPU timestamps: where Mesa's timestamp buffer takes each value
    * (TimestampEnd 0: the job's start, 1: its end). */
 } AGX_G4_BATCH;
@@ -992,6 +994,37 @@ static unsigned gpuva_color_class(unsigned format) {
   }
 }
 
+/* A render of several layers: 0, or the reason to drop this batch. */
+static unsigned layered_refusal(struct agx_batch *batch,
+                                const APPLE_AGX_G4_NATIVE_RENDER *render) {
+  AGX_G4_PRIVATE list={0};
+  APPLE_AGX_G4_NATIVE_HEADER header;
+  APPLE_AGX_G4_ATTACHMENT attachments[PIPE_MAX_COLOR_BUFS+2];
+  if(!append_attachments(batch,&list)) return AGX_WIN32_LAYERED_TARGET;
+  memcpy(&header,list.Native,sizeof(header));
+  if(header.Size>sizeof(attachments)) return AGX_WIN32_LAYERED_TARGET;
+  memcpy(attachments,list.Native+sizeof(header),header.Size);
+  return agx_win32_layered_refusal(agx_win32_layered_enabled(),render,attachments,
+      header.Size/(unsigned)sizeof(attachments[0]),batch->key.nr_cbufs ?
+      util_format_get_blocksize(batch->key.cbufs[0].format) : 0u);
+}
+
+/* Not a fault: the batch takes the path of one Mesa resets (nothing was
+ * submitted; its lease, BOs and writer records are returned), and neither the
+ * context nor the backend is marked failed. reject-batch kind 11: reason,
+ * width | height << 16, layers | samples << 16. */
+static int batch_drop(AGX_G4_BATCH *g,const APPLE_AGX_G4_NATIVE_RENDER *render,
+                      unsigned reason) {
+  g->Rejected=1;
+  g->Dropped=1;
+  return batch_refuse(11u,reason,render->WidthPx|((unsigned)render->HeightPx<<16),
+      render->Layers|((unsigned)render->Samples<<16));
+}
+int AgxWin32AsahiBatchDropped(struct agx_batch *batch) {
+  AGX_G4_BATCH *g=capsule(batch);
+  return g && g->Dropped;
+}
+
 static int batch_has_render_work(const struct agx_batch *batch) {
   return batch && (batch->draws || batch->clear);
 }
@@ -1114,7 +1147,15 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   /* The first G13 scene constructor uses one cluster. Asahi selects this
    * firmware path with the UAPI NO_VERTEX_CLUSTERING bit. */
   native_render.Flags|=1u<<2;
-  if(!lease_reclaim_prepare(batch,b,g,&native_render,ranges)) { fail_site=__LINE__; goto fail; }
+  if(native_render.Layers>1) {
+    const unsigned reason=layered_refusal(batch,&native_render);
+    if(reason) return batch_drop(g,&native_render,reason);
+  }
+  if(!lease_reclaim_prepare(batch,b,g,&native_render,ranges)) {
+    if(native_render.Layers>1 && !b->Failed && !b->Gpuva.Terminal)
+      return batch_drop(g,&native_render,AGX_WIN32_LAYERED_NO_ROOM);
+    fail_site=__LINE__; goto fail;
+  }
 #ifdef _MSC_VER
   /* rc110 receipt (MSVC only, like the render trace: the host models extract
    * this function's body without the file-scope helper) */

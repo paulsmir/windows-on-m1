@@ -339,6 +339,7 @@ static int batch_reject(AGX_WIN32_ASAHI_BATCH *c,unsigned line) {
   (void)c; (void)line;
   return 0;
 }
+int AgxWin32AsahiBatchDropped(struct agx_batch *b) { (void)b; return 0; }
 /* The construction-address path has no compute submission (G2 is GPUVA). */
 int AgxWin32AsahiBatchFinishCompute(struct agx_batch *b,
                                     const struct drm_asahi_cmd_compute *c) {

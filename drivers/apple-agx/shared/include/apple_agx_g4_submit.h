@@ -361,7 +361,11 @@ static inline int AppleAgxG4ProcessRequiredBytes(
   blocks = APPLE_AGX_G4_TVB_WINDOW_BLOCKS;
   tilemap_words = (5ULL * per_mtile * utiles + 3ULL) / 4ULL;
   tilemap = 4ULL * tilemap_words * 16ULL * render->Layers;
-  tpc = 8ULL * utiles * per_mtile * 16ULL * render->Layers * 8ULL;
+  /* A layered render reserves the one cluster the builder names (it clears
+   * every cluster object, AppleAgxG4TpcBytes): times eight, 2048 layers
+   * would ask for 32 MiB at any size. One layer keeps its reservation. */
+  tpc = 8ULL * utiles * per_mtile * 16ULL * render->Layers *
+        (render->Layers > 1u ? 1ULL : 8ULL);
   raw[0] = blocks * 4ULL * 4ULL; /* page numbers, four per block */
   raw[1] = blocks * 2ULL * 4ULL; /* two words per block */
   raw[2] = blocks * 0x20000ULL;

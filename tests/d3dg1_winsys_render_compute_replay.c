@@ -121,7 +121,7 @@ typedef struct {
   APPLE_AGX_G4_PRIVATE_LEASE Lease;
   uint64_t Fence;
   AGX_WIN32_REF_LIST Expected;
-  unsigned Entered, ComputeEntered, Submitted, Retired, Rejected;
+  unsigned Entered, ComputeEntered, Submitted, Retired, Rejected, Dropped;
 } AGX_G4_BATCH;
 
 static AGX_WIN32_ASAHI_BACKEND owner;
@@ -191,8 +191,17 @@ static int gpu_timestamps(void *ctx, uint64_t va, uint64_t *start, uint64_t *end
   *start = 0x1111ULL; *end = 0x2222ULL; *frequency = 24000000ULL; *qpc = 0x200ULL;
   return 1;
 }
+static unsigned acquires, no_room, layers_asked;
+static unsigned refused[4];
+static void refusal(unsigned kind, unsigned a, unsigned b, unsigned c) {
+  refused[0] = kind; refused[1] = a; refused[2] = b; refused[3] = c;
+}
 static int private_escape(void *ctx, APPLE_AGX_G3_PRIVATE_REQUEST *r) {
   (void)ctx;
+  if (r->Operation != APPLE_AGX_G3_PRIVATE_RELEASE) {
+    ++acquires; layers_asked = r->Layers;
+    if (no_room) return 0;
+  }
   if (r->Operation == APPLE_AGX_G3_PRIVATE_RELEASE) { ++release_count; return 1; }
   APPLE_AGX_G4_NATIVE_RENDER render = {.WidthPx = r->Width, .HeightPx = r->Height,
     .Layers = r->Layers, .Samples = r->Samples, .UtileWidthPx = r->UtileWidth,
@@ -444,6 +453,48 @@ int main(void) {
     assert(sub.written_count == 3u && written_has(4) && written_has(15) && written_has(7));
     assert(AgxWin32AsahiBatchPoll(&mrt, 1000) && AgxWin32AsahiBatchRelease(&mrt));
     assert(!bos[7].refs);
+  }
+  /* Layers: a render of six. Off, too big, a target of one layer and no room
+   * each give up this batch alone; then the same render is submitted. */
+  {
+    struct agx_resource six = {.bo = &bos[4], .layout = {.size_B = 0x40000}};
+    struct agx_batch cube = batch;
+    APPLE_AGX_G4_NATIVE_RENDER *r = &native.native;
+    const APPLE_AGX_G4_NATIVE_RENDER keep = *r;
+    unsigned submitted, asked;
+    cube.cdm = (struct agx_encoder){NULL, NULL};
+    cube.key.cbufs[0].texture = &six;
+    cube.bo_list.count = 1; cube.bo_list.handles[0] = 3;
+    AgxWin32BatchRefusalHook = refusal;
+    r->Layers = 6;
+    for (unsigned reason = AGX_WIN32_LAYERED_OFF; reason <= AGX_WIN32_LAYERED_NO_ROOM + 1u; ++reason) {
+      const int fits = reason > AGX_WIN32_LAYERED_NO_ROOM;
+      cube.windows_batch = calloc(1, sizeof(AGX_G4_BATCH)); assert(cube.windows_batch);
+      capsule(&cube)->Timestamp = &bos[7]; ++bos[7].refs;
+      if (reason == AGX_WIN32_LAYERED_OFF) unsetenv("APPLE_AGX_LAYERED_RENDER");
+      else setenv("APPLE_AGX_LAYERED_RENDER", "1", 1);
+      *r = keep; r->Layers = 6;
+      if (reason == AGX_WIN32_LAYERED_TOO_BIG) { r->WidthPx = r->HeightPx = 16384; r->Layers = 2048; }
+      six.layout.size_B = reason == AGX_WIN32_LAYERED_TARGET ? 31 * 17 * 4 : 0x40000;
+      no_room = reason == AGX_WIN32_LAYERED_NO_ROOM;
+      submitted = submit_count; asked = acquires; memset(refused, 0, sizeof(refused));
+      assert(AgxWin32AsahiBatchFinish(&cube, &native, NULL) == fits);
+      assert(!owner.Failed && !owner.Gpuva.Terminal);
+      assert(AgxWin32AsahiBatchDropped(&cube) == !fits && submit_count == submitted + (unsigned)fits);
+      if (fits) assert(layers_asked == 6 && sub.v5_result == AppleAgxG4ParseOk);
+      else {
+        assert(refused[0] == 11 && refused[1] == reason && refused[3] == (r->Layers | 1u << 16));
+        /* Only "no room" asked the KMD at all. */
+        assert((acquires != asked) == (reason == AGX_WIN32_LAYERED_NO_ROOM));
+        /* What agx_batch_reset does: nothing stays behind. */
+        assert(AgxWin32AsahiBatchAbort(&cube));
+      }
+      assert(AgxWin32AsahiBatchPoll(&cube, 1000) && AgxWin32AsahiBatchRelease(&cube));
+      assert(!bos[7].refs && !bos[1].refs);
+    }
+    unsetenv("APPLE_AGX_LAYERED_RENDER");
+    /* One layer never asks the switch. */
+    *r = keep;
   }
   puts("D3D-G1 winsys render+compute envelope: PASS");
   return 0;

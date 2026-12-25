@@ -91,7 +91,7 @@ static void FrontendFlush(Device *hDevice) {
     assert(AgxWin32AsahiBatchPoll(&batch,0));
   } else { assert(!frontend_errors); }
 """)
-        names = ("batch_refuse", "batch_has_render_work", "submitted_at", "retire_held", "gpuva_color_format_supported", "gpuva_color_formats_supported", "gpuva_color_class", "render_compute", "add_bo", "add_written", "append_native", "append_attachments", "prepare_process_buffers", "AgxWin32AsahiLeaseReclaimWords", "lease_older_count", "lease_older_fence", "lease_complete", "release_lease", "lease_release", "lease_acquire", "lease_reclaim_prepare", "pool_extent", "publish_shadows", "strip_timestamps",
+        names = ("batch_refuse", "batch_has_render_work", "submitted_at", "retire_held", "gpuva_color_format_supported", "gpuva_color_formats_supported", "gpuva_color_class", "render_compute", "add_bo", "add_written", "append_native", "append_attachments", "layered_refusal", "batch_drop", "prepare_process_buffers", "AgxWin32AsahiLeaseReclaimWords", "lease_older_count", "lease_older_fence", "lease_complete", "release_lease", "lease_release", "lease_acquire", "lease_reclaim_prepare", "pool_extent", "publish_shadows", "strip_timestamps",
                  "AgxWin32AsahiBatchFinish", "AgxWin32AsahiBatchPoll",
                  "AgxWin32AsahiBatchAbort", "AgxWin32AsahiBatchRelease")
         with tempfile.TemporaryDirectory(prefix="r149-submit-error-") as directory:
@@ -99,7 +99,9 @@ static void FrontendFlush(Device *hDevice) {
             (tmp / "g4_mesa_pool_functions.inc").write_text("#include \"agx_win32_lease_reclaim.h\"\nvoid (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);\n#define AGX_WIN32_ASAHI_FAIL(b, f) ((b)->Failed = 1)\n" + "\n".join(body(batch, n) for n in names))
             (tmp / "replay.c").write_text(source)
             binary = tmp / "replay"
-            subprocess.run([os.environ.get("CC", "clang"), "-std=c11", '-include', str(ROOT/'tests/d3d12_wait_disabled_fixture.h'), "-Wall", "-Wextra",
+            subprocess.run([os.environ.get("CC", "clang"), "-std=c11", '-include', str(ROOT/'tests/d3d12_wait_disabled_fixture.h'),
+                # before the fixture's macro named owner
+                '-include', str(ROOT/'drivers/apple-agx/mesa/winsys/agx_win32_layered.h'), "-Wall", "-Wextra",
                 "-Werror", "-fsanitize=address,undefined", "-I", str(tmp),
                 "-I", str(ROOT / "drivers/apple-agx/shared/include"),
                 "-I", str(ROOT / "drivers/apple-agx/mesa/winsys"), str(tmp / "replay.c"),

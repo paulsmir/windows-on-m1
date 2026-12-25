@@ -1,5 +1,6 @@
 #include "apple_agx_render_shared_memory.h"
 #include "apple_agx_exp208_adapter.h"
+#include "apple_agx_g4_layers.h"
 #include "apple_agx_relocation.h"
 #include <string.h>
 
@@ -1390,6 +1391,12 @@ static APPLE_AGX_BOOL apply_active_relocations(
                    ActiveObjects, ObjectCount, r, 1u))
       return APPLE_AGX_FALSE;
   }
+  /* The last writer of the job's pointers: a layered render's layer metadata
+   * must survive it. Every G4 build relocates objects 18 and 19. */
+  if (G4Native &&
+      !AppleAgxG4PlaceLayerMetadata(ActiveObjects[18u].Data, ActiveObjects[18u].Size,
+          ActiveObjects[19u].Data, ActiveObjects[19u].Size, ActiveObjects[66u].GpuVa))
+    return APPLE_AGX_FALSE;
   return APPLE_AGX_TRUE;
 }
 

@@ -74,6 +74,26 @@ static inline unsigned AppleAgxG3PrivateSceneLimitUnits(
   return manager+APPLE_AGX_G3_SCENE_WINDOW*scene;
 }
 
+/* Can a scene of this shape be backed at all: every range within one pool
+ * extent (8 MiB), and all of them beside the process's manager and its two
+ * table extents below the heap window and within the largest process limit?
+ * What a layered render is asked first: the ranges grow with the layer count,
+ * and no eviction or wait helps one that cannot fit. */
+#define APPLE_AGX_G3_PRIVATE_EXTENT_MAX (8u<<20)
+#define APPLE_AGX_G3_PRIVATE_TABLE_UNITS 2u
+static inline int AppleAgxG3PrivateSceneCanFit(const APPLE_AGX_G4_NATIVE_RENDER *render) {
+  unsigned required[9], scene=0, lists;
+  if (!render || !AppleAgxG4ProcessRequiredBytes(render,required)) return 0;
+  for (unsigned i=3;i<9;++i) {
+    if (required[i]>APPLE_AGX_G3_PRIVATE_EXTENT_MAX) return 0;
+    scene+=required[i]/APPLE_AGX_G3_PRIVATE_UNIT;
+  }
+  lists=(required[0]+required[1])/APPLE_AGX_G3_PRIVATE_UNIT+APPLE_AGX_G3_PRIVATE_TABLE_UNITS;
+  return lists+scene<=APPLE_AGX_G3_PRIVATE_GENERAL_VA_UNITS &&
+      lists+scene+APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK/
+          APPLE_AGX_G3_PRIVATE_UNIT<=APPLE_AGX_G3_PROCESS_UNITS_MAX;
+}
+
 /* Wom1PrivateSceneFit: may storage prepared for one render size serve another?
  * 0 no, 1 every extent has exactly the size this render needs, 2 all are
  * large enough. Sizes come from AppleAgxG4ProcessRequiredBytes, the rule the
@@ -83,7 +103,7 @@ static inline unsigned AppleAgxG3PrivateSceneFits(
     const APPLE_AGX_G3_PRIVATE_SCENE *scene,
     const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned blocks) {
   unsigned required[9], need, fit=1u;
-  if (!scene || !scene->Generation || !render || render->Layers!=1 ||
+  if (!scene || !scene->Generation || !render ||
       render->Samples!=1 || !AppleAgxG4ProcessRequiredBytes(render,required))
     return 0;
   need=AppleAgxG4MinTvbBlocks(render->WidthPx,render->HeightPx);
@@ -110,7 +130,7 @@ static inline int AppleAgxG3PrivatePrepareObserved(APPLE_AGX_G3_PRIVATE_POOL *po
   if (!pool || !owner || !cpu || !manager || !scene || scene->Generation ||
       va < (1ULL<<25) || va >= (1ULL<<39) || (va&0x01ffffffULL) ||
       !AppleAgxG4ProcessRequiredBytes(render,required) ||
-      render->Layers!=1 || render->Samples!=1 ||
+      (render->Layers>1 && !AppleAgxG3PrivateSceneCanFit(render)) || render->Samples!=1 ||
       required[2]!=APPLE_AGX_G3_PRIVATE_HEAP_BLOCKS*APPLE_AGX_G3_PRIVATE_HEAP_BLOCK ||
       required[0]<APPLE_AGX_G4_TVB_HEAP_BLOCKS*16u ||
       required[1]<APPLE_AGX_G4_TVB_HEAP_BLOCKS*8u)

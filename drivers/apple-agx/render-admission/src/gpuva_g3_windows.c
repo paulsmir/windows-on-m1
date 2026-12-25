@@ -952,13 +952,14 @@ static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateCachedScene(
     if (s->Cached && (HANDLE)s->Context==context &&
         s->Geometry.WidthPx==q->Width && s->Geometry.HeightPx==q->Height &&
         s->Geometry.UtileWidthPx==q->UtileWidth &&
-        s->Geometry.UtileHeightPx==q->UtileHeight) return s;
-  if (!p->State->SceneFit.On || q->Layers!=1u || q->Width>16384u ||
+        s->Geometry.UtileHeightPx==q->UtileHeight &&
+        s->Geometry.Layers==q->Layers) return s;
+  if (!p->State->SceneFit.On || !q->Layers || q->Layers>2048u || q->Width>16384u ||
       q->Height>16384u || q->UtileWidth>32u || q->UtileHeight>32u) return NULL;
   RtlZeroMemory(&render,sizeof(render));
   render.WidthPx=(USHORT)q->Width;render.HeightPx=(USHORT)q->Height;
   render.UtileWidthPx=(UCHAR)q->UtileWidth;render.UtileHeightPx=(UCHAR)q->UtileHeight;
-  render.Layers=1;render.Samples=1;
+  render.Layers=(USHORT)q->Layers;render.Samples=1;
   for (s=p->PrivateScenes;s;s=s->Next) {
     if (!s->Cached || (HANDLE)s->Context!=context) continue;
     fit=AppleAgxG3PrivateSceneFits(&s->Storage,&render,p->PrivateManager.Blocks);
@@ -3446,7 +3447,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     goto Done;
   }
   if (q.SceneId || q.SceneGeneration || q.Width>16384u || q.Height>16384u ||
-      q.Layers!=1u || (q.Samples!=1u && q.Samples!=2u && q.Samples!=4u) ||
+      !q.Layers || q.Layers>2048u || (q.Samples!=1u && q.Samples!=2u && q.Samples!=4u) ||
       q.UtileWidth>32u || q.UtileHeight>32u)
     {PRIVATE_CAPTURE(5u,~0u,NULL);goto Done;}
   if (q.Operation==APPLE_AGX_G3_PRIVATE_ACQUIRE) {
@@ -3478,11 +3479,13 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
     ++state->PrivateStats[ADMISSION_G3_PRIVATE_STAT_HIT];
     if (scene->Geometry.WidthPx!=q.Width || scene->Geometry.HeightPx!=q.Height ||
         scene->Geometry.UtileWidthPx!=q.UtileWidth ||
-        scene->Geometry.UtileHeightPx!=q.UtileHeight) {
+        scene->Geometry.UtileHeightPx!=q.UtileHeight ||
+        scene->Geometry.Layers!=q.Layers) {
       /* The submission must name the size this lease was granted for. */
       scene->Geometry.WidthPx=(USHORT)q.Width;scene->Geometry.HeightPx=(USHORT)q.Height;
       scene->Geometry.UtileWidthPx=(UCHAR)q.UtileWidth;
       scene->Geometry.UtileHeightPx=(UCHAR)q.UtileHeight;
+      scene->Geometry.Layers=(USHORT)q.Layers;
       ++state->SceneFit.Reused[p->Graph.JobInFlight ? 1u : 0u];
       for (i=0;i<6;++i) state->SceneFit.Bytes+=scene->Storage.Extents[i].Bytes;
     }
@@ -3495,8 +3498,10 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   RtlZeroMemory(&render,sizeof(render));
   render.WidthPx=(USHORT)q.Width;render.HeightPx=(USHORT)q.Height;
   render.UtileWidthPx=(UCHAR)q.UtileWidth;render.UtileHeightPx=(UCHAR)q.UtileHeight;
-  render.Layers=1;render.Samples=1;
-  if (!AppleAgxG4ProcessRequiredBytes(&render,required)) {PRIVATE_CAPTURE(8u,~0u,NULL);goto Done;}
+  render.Layers=(USHORT)q.Layers;render.Samples=1;
+  /* A layered scene that can never be backed: before heap growth and eviction. */
+  if (!AppleAgxG4ProcessRequiredBytes(&render,required) ||
+      (render.Layers>1u && !AppleAgxG3PrivateSceneCanFit(&render))) {PRIVATE_CAPTURE(8u,~0u,NULL);goto Done;}
   if (q.Operation==APPLE_AGX_G3_PRIVATE_ACQUIRE) {
     ADMISSION_G3_PRIVATE_SCENE *s;
     UINT cached=0u,same_context=0u;

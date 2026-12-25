@@ -55,6 +55,9 @@ int AgxWin32AsahiBatchDrawRefused(struct agx_context *,const struct pipe_draw_in
 /* The compute command is non-NULL exactly when the batch has a CDM encoder. */
 int AgxWin32AsahiBatchFinish(struct agx_batch *,const struct drm_asahi_cmd_render *,
                              const struct drm_asahi_cmd_compute *);
+/* After a Finish that returned 0: only this batch is given up (a layered
+ * render that does not fit). Reset it; the context stays healthy. */
+int AgxWin32AsahiBatchDropped(struct agx_batch *);
 int AgxWin32AsahiBatchFinishCompute(struct agx_batch *,const struct drm_asahi_cmd_compute *);
 int AgxWin32AsahiBatchPoll(struct agx_batch *,APPLE_AGX_U32);
 /* GPU timestamps: after Poll, write the KMD's values where Mesa's timestamp

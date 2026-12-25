@@ -113,7 +113,7 @@ typedef struct {
   APPLE_AGX_G4_PRIVATE_LEASE Lease;
   uint64_t Fence;
   AGX_WIN32_REF_LIST Expected;
-  unsigned Entered, ComputeEntered, Submitted, Retired, Rejected;
+  unsigned Entered, ComputeEntered, Submitted, Retired, Rejected, Dropped;
 } AGX_G4_BATCH;
 static AGX_WIN32_ASAHI_BACKEND owner;
 static struct agx_bo bos[16];

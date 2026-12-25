@@ -11,6 +11,9 @@
  * - a scene lent twice, to another context, from a poisoned process, or while
  *   it still belongs to a job; an old lease that stays valid;
  * - mip chains that still push the full-size scene out of the cache;
+ * - layered rendering: a scene of one layer lent to a render of six, a
+ *   submission of another layer count accepted, or a render that can never
+ *   fit evicting every cached scene before it is refused;
  * - anything left mapped or owned after a teardown right behind the job. */
 static ADMISSION_CONTEXT a;
 static ADMISSION_G3_STATE state;
@@ -19,6 +22,7 @@ static ADMISSION_DEVICE device;
 static ADMISSION_RENDER_CONTEXT context, other;
 static ADMISSION_G3_PROCESS process;
 static APPLE_AGX_G3_PRIVATE_REQUEST last;
+static unsigned layers=1;
 
 static int escape(ADMISSION_RENDER_CONTEXT *c, APPLE_AGX_G3_PRIVATE_REQUEST *q) {
   DXGKARG_ESCAPE e={.hDevice=&device,.hContext=c,.hKmdProcessHandle=&process};
@@ -34,7 +38,7 @@ static int acquire_as(ADMISSION_RENDER_CONTEXT *c, unsigned w, unsigned h,
     unsigned uw, unsigned uh) {
   last=request(APPLE_AGX_G3_PRIVATE_ACQUIRE);
   last.Width=w;last.Height=h;last.UtileWidth=uw;last.UtileHeight=uh;
-  last.Layers=last.Samples=1;
+  last.Layers=layers;last.Samples=1;
   return escape(c,&last);
 }
 static int acquire(unsigned w, unsigned h) { return acquire_as(&context,w,h,32,32); }
@@ -50,7 +54,7 @@ static ADMISSION_G3_PRIVATE_SCENE *check(unsigned w, unsigned h, unsigned uw, un
   APPLE_AGX_G4_NATIVE_RENDER r={0};
   APPLE_AGX_G4_SUBMIT_VIEW view={0};
   unsigned need[9];
-  r.WidthPx=(unsigned short)w;r.HeightPx=(unsigned short)h;r.Layers=r.Samples=1;
+  r.WidthPx=(unsigned short)w;r.HeightPx=(unsigned short)h;r.Layers=(unsigned short)layers;r.Samples=1;
   r.UtileWidthPx=(unsigned char)uw;r.UtileHeightPx=(unsigned char)uh;
   assert(AppleAgxG4ProcessRequiredBytes(&r,need));
   for(unsigned i=0;i<9;++i) {
@@ -71,6 +75,7 @@ static ADMISSION_G3_PRIVATE_SCENE *check(unsigned w, unsigned h, unsigned uw, un
   memcpy(view.Process,last.Ranges,sizeof(view.Process));
   assert(AdmissionG4PrivateGeometry(s,&view));
   r.WidthPx^=1;assert(!AdmissionG4PrivateGeometry(s,&view));
+  r.WidthPx^=1;r.Layers^=2;assert(!AdmissionG4PrivateGeometry(s,&view));
   return s;
 }
 /* The scene's job completed and was reported; the UMD returns the lease. */
@@ -116,12 +121,61 @@ static unsigned mip_chains(void) {
   assert(acquire(1280,720));give_back(check(1280,720,32,32));
   return (unsigned)(state.PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS]-before);
 }
+static int acquire_layers(unsigned w, unsigned h, unsigned n) {
+  layers=n;return acquire(w,h);
+}
+static void layered(void) {
+  ADMISSION_G3_PRIVATE_SCENE *one, *six, *job;
+  ULONGLONG misses, reused;
+  UINT commands;
+  assert(acquire_layers(2048,2048,1));one=check(2048,2048,32,32);give_back(one);
+  assert(acquire_layers(2048,2048,6));six=check(2048,2048,32,32);give_back(six);
+  assert(six!=one);
+  /* Each count finds its own scene again, nothing is mapped. */
+  misses=state.PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS];
+  assert(acquire_layers(2048,2048,1) && check(2048,2048,32,32)==one);give_back(one);
+  assert(acquire_layers(2048,2048,6) && check(2048,2048,32,32)==six);give_back(six);
+  assert(state.PrivateStats[ADMISSION_G3_PRIVATE_STAT_MISS]==misses);
+  /* Never possible: refused at once, the cache and the process stay. */
+  commands=broker.commands;
+  /* 8192 would first grow the heap, for nothing. */
+  assert(!acquire_layers(8192,8192,2048));
+  assert(!acquire_layers(1024,1024,2048) && !acquire_layers(64,64,0) &&
+         !acquire_layers(64,64,2049) && !acquire_layers(64,64,65537));
+  assert(broker.commands==commands && one->Cached && six->Cached && !process.Poisoned);
+  /* The most D3D allows, at a size that fits. */
+  assert(acquire_layers(512,512,2048));
+  {
+    ADMISSION_G3_PRIVATE_SCENE *full=check(512,512,32,32);
+    ADMISSION_BACKEND_MEMORY_VIEW view;
+    assert(NT_SUCCESS(AdmissionMemoryRuntimePrivateView(&a,&view)));
+    assert(AdmissionG3PrivateReleaseScene(&process,full,&view));
+  }
+  assert(AdmissionGpuvaG3PrivateRetireContext(&context));context.GpuvaG3Closing=0;
+  assert(acquire_layers(2048,2048,1));one=check(2048,2048,32,32);
+  assert(acquire_layers(2048,2048,6));six=check(2048,2048,32,32);
+  assert(acquire_layers(128,128,1));job=check(128,128,32,32);
+  give_back(one);
+  /* Beside a job, any size: six layers never get one layer's storage, two get six's. */
+  job->Queued=1;job->Fence=42;context.GpuvaG3PrivateFence=42;
+  assert(AppleAgxGpuvaG3GraphBeginJob(&process.Graph,ADMISSION_GPUVA_G3_JOB_VM_SLOT));
+  job->Started=1;state.SceneFit.On=1;reused=state.SceneFit.Reused[1];
+  assert(!acquire_layers(2048,2048,64) && one->Cached);
+  give_back(six);
+  assert(acquire_layers(2000,2048,6) && check(2000,2048,32,32)==six);
+  assert(state.SceneFit.Reused[1]==reused+1);
+  give_back(six);
+  assert(AppleAgxGpuvaG3GraphEndJob(&process.Graph));job->GpuDone=1;
+  assert(AdmissionGpuvaG3PrivateReported(&a,&context,42) && job->Reported);
+  layers=1;
+}
 int main(int argc, char **argv) {
   const char *mode=argc>1 ? argv[1] : "end";
   ADMISSION_G3_PRIVATE_SCENE *big, *little, *job;
   ULONGLONG waits, reused, mapping;
   UINT commands;
   start();
+  if(!strcmp(mode,"layers")) { layered();goto Teardown; }
   if(!strcmp(mode,"chains")) {
     const unsigned off=mip_chains();
     assert(off==20u && !state.SceneFit.Reused[0]); /* The 8-entry cache is pushed out. */

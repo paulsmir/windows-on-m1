@@ -1,4 +1,5 @@
 #include "apple_agx_g4_builder.h"
+#include "apple_agx_g4_layers.h"
 #include "apple_agx_relocation.h"
 #include "apple_agx_render_template_vm_slot.h"
 #include <string.h>
@@ -30,7 +31,7 @@ APPLE_AGX_BOOL AppleAgxG4BindProcessObjects(
   if (Render == 0 || Process == 0 || Objects == 0 ||
       ObjectCount < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT ||
       !AppleAgxG4ProcessRequiredBytes(Render, required) ||
-      Render->Layers != 1u || !g4_samples_valid(Render->Samples) ||
+      !g4_samples_valid(Render->Samples) ||
       (Render->Flags & (1u << 2)) == 0u)
     return APPLE_AGX_FALSE;
   for (i = 0u; i < APPLE_AGX_G4_PROCESS_RANGE_COUNT; ++i) {
@@ -105,7 +106,9 @@ APPLE_AGX_BOOL AppleAgxG4ApplySceneRelocations(
     for (j = 0u; j < 8u; ++j)
       Objects[r->SourceObject].Data[r->SourceOffset + j] = 0u;
   }
-  return APPLE_AGX_TRUE;
+  return AppleAgxG4PlaceLayerMetadata(Objects[18].Data, Objects[18].Size,
+      Objects[19].Data, Objects[19].Size, Objects[66].GpuVa)
+          ? APPLE_AGX_TRUE : APPLE_AGX_FALSE;
 }
 
 /* CS 1.6 ICD (EXP1149): G13 depth/stencil (ZLS) attachments. Each buffer
@@ -148,7 +151,7 @@ APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
     APPLE_AGX_EXP208_RELOCATION_OBJECT *Objects,
     APPLE_AGX_U32 ObjectCount, APPLE_AGX_U32 *Refused) {
   APPLE_AGX_G4_NATIVE_RENDER render;
-  APPLE_AGX_G4_ATTACHMENT color;
+  APPLE_AGX_G4_ATTACHMENT color, all[APPLE_AGX_G4_MAX_ATTACHMENTS];
   APPLE_AGX_U64 minimum;
   APPLE_AGX_U32 refused = 0u;
 #define G4_REFUSE(n, expression) if (!refused && (expression)) refused = (n)
@@ -163,6 +166,7 @@ APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
   }
   memcpy(&render, View->Render, sizeof(render));
   memcpy(&color, View->Attachments, sizeof(color));
+  memcpy(all, View->Attachments, View->AttachmentCount * sizeof(all[0]));
   /* A multisampled colour target holds every sample. D3D-G7: a depth-only
    * render's attachment 0 is the buffer holding its depth (the template
    * names object 40 only in the firmware attachment list). D3D-G11: a
@@ -178,7 +182,7 @@ APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
   /* EXP1287: only a render without colour has a zero-byte sample. */
   G4_REFUSE(3u, !render.SampleSizeBytes && View->ColorFormat != APPLE_AGX_G4_COLOR_NONE);
   G4_REFUSE(4u, !render.WidthPx || !render.HeightPx || !minimum);
-  G4_REFUSE(5u, render.Layers != 1u);
+  G4_REFUSE(5u, !render.Layers || render.Layers > APPLE_AGX_G4_MAX_LAYERS);
   G4_REFUSE(6u, !g4_samples_valid(render.Samples));
   G4_REFUSE(7u, !AppleAgxG4TileBufferValid(render.SampleSizeBytes, render.Samples,
           render.UtileWidthPx, render.UtileHeightPx));
@@ -193,6 +197,9 @@ APPLE_AGX_BOOL AppleAgxG4BindNativeObjectsEx(
   G4_REFUSE(14u, color.Pointer < 0x10000ULL);
   G4_REFUSE(15u, color.Size < minimum);
   G4_REFUSE(16u, color.Size > 0xffffffffULL);
+  G4_REFUSE(17u, !AppleAgxG4LayersInAttachments(&render, all, View->AttachmentCount,
+      View->ColorFormat == APPLE_AGX_G4_COLOR_NONE ? 0u :
+      AppleAgxG4ColorBytes(View->ColorFormat)));
 #undef G4_REFUSE
   if (Refused != 0) *Refused = refused;
   if (refused) return APPLE_AGX_FALSE;
@@ -282,7 +289,8 @@ APPLE_AGX_BOOL AppleAgxG4PatchRenderScalars(
       ObjectCount < APPLE_AGX_RENDER_TEMPLATE_RUNTIME_OBJECT_COUNT ||
       Objects[18].Data == 0 || Objects[18].Size < 0x900u ||
       Objects[19].Data == 0 || Objects[19].Size < 0x56cu ||
-      !Render->WidthPx || !Render->HeightPx || Render->Layers != 1u ||
+      !Render->WidthPx || !Render->HeightPx || !Render->Layers ||
+      Render->Layers > APPLE_AGX_G4_MAX_LAYERS ||
       !g4_samples_valid(Render->Samples) || !Render->UtileWidthPx ||
       !Render->UtileHeightPx ||
       (Render->Flags & (1u << 2)) == 0u)
@@ -303,7 +311,8 @@ APPLE_AGX_BOOL AppleAgxG4PatchRenderScalars(
   blocks = ((((APPLE_AGX_U32)Render->SampleSizeBytes *
       Render->UtileWidthPx * Render->UtileHeightPx) << samples_log2) +
       2047u) / 2048u;
-  tile_config = 0x280u | ((Render->Flags & (1u << 1)) ? 0x10000u : 0u);
+  tile_config = 0x280u | ((Render->Flags & (1u << 1)) ? 0x10000u : 0u) |
+      (Render->Layers > 1u ? APPLE_AGX_G4_TILE_CONFIG_LAYERED : 0u);
   tile_counts = ((tiles_y - 1u) << 12) | (tiles_x - 1u);
   rgn_size = g4_align4(5u * mtile_x * mtile_y *
       (32u / Render->UtileWidthPx) *
@@ -389,7 +398,9 @@ APPLE_AGX_BOOL AppleAgxG4PatchRenderScalars(
   g4_put32(ta + 0x3e0u, mtile_x * mtile_y);
   g4_put32(ta + 0x3e4u, tpc_stride);
   g4_put32(ta + 0x3e8u, 0x100u);
-  g4_put32(ta + 0x3ecu, 0x8000u);
+  g4_put32(ta + APPLE_AGX_G4_TA_LAYERS_OFFSET, AppleAgxG4TaLayersWord(Render->Layers));
+  if (!AppleAgxG4PlaceLayerMetadata(work, Objects[18].Size, ta, Objects[19].Size,
+          Objects[66].GpuVa)) return APPLE_AGX_FALSE;
   g4_put32(ta + 0x3f0u, Render->VertexHelper.Cfg);
   g4_put32(ta + 0xe8u, g4_get32(ta + 0xe8u) | 1u);
   g4_put32(ta + 0x140u, Render->VertexHelper.Binary);
