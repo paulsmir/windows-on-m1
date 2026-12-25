@@ -213,7 +213,87 @@ int main(){
 '''
 
 
+PRESENT_CASES = r'''
+#include "render_present.h"
+#include "apple_agx_present_job.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+static unsigned seed=1;
+static int pick(int low,int high){seed=seed*1103515245u+12345u;
+ return low+(int)((seed>>8)%(unsigned)(high-low+1));}
+int main(void){
+ static const unsigned formats[]={21,22,32,33};
+ static unsigned char arena[APPLE_AGX_PRESENT_ARENA_BYTES],buffer[4096];
+ const APPLE_AGX_PRESENT_ARENA a={arena,0x1100000000ULL,sizeof(arena),0x1100000000ULL};
+ unsigned round,accepted=0,stretched=0,beyond=0;
+ for(round=0;round<200000;++round){
+  ADMISSION_PRESENT_BLT_INPUT in;ADMISSION_PRESENT_BLT_COMMAND c;
+  APPLE_AGX_PRESENT_SURFACE s={0},d={0};APPLE_AGX_PRESENT_RECT sr,dr,sub;
+  int source[4],target[4],clip[4];unsigned used,next;
+  memset(&in,0,sizeof(in));
+  assert(AdmissionAllocationDescribe((unsigned)pick(1,2560),(unsigned)pick(1,1600),4,1,
+   formats[pick(0,3)],0,&in.Command.SourceDescription));
+  assert(AdmissionAllocationDescribe((unsigned)pick(1,2560),(unsigned)pick(1,1600),4,1,
+   formats[pick(0,3)],0,&in.Command.DestinationDescription));
+  source[0]=source[1]=0;source[2]=pick(1,2560);source[3]=pick(1,1600);
+  if(pick(0,1)){source[2]=(int)in.Command.SourceDescription.Width;
+   source[3]=(int)in.Command.SourceDescription.Height;}
+  target[0]=pick(-400,400);target[1]=pick(-400,400);
+  target[2]=pick(0,3)?target[0]+source[2]:pick(-300,17000);
+  target[3]=pick(0,3)?target[1]+source[3]:pick(-300,17000);
+  clip[0]=pick(-2,300);clip[1]=pick(-2,300);clip[2]=pick(0,1600);clip[3]=pick(0,1600);
+  if(pick(0,3)){int k; /* a clip inside the window and its texture */
+   const int size[2]={(int)in.Command.DestinationDescription.Width,
+    (int)in.Command.DestinationDescription.Height};
+   for(k=0;k<2;++k){if(clip[k]<0)clip[k]=0;if(clip[k]<target[k])clip[k]=target[k];
+    clip[k+2]=size[k]<target[k+2]?size[k]:target[k+2];}}
+  memcpy(&in.Command.SourceRect,source,16);memcpy(&in.Command.DestinationRect,target,16);
+  in.Command.Version=ADMISSION_PRESENT_BLT_GPUONLY_VERSION;in.Command.ContextToken=7;
+  in.Command.SourceLocation=0x10000000ULL;in.Command.DestinationLocation=0x20000000ULL;
+  in.Rects=(const APPLE_AGX_GDI_RECT *)clip;in.RectCount=1;
+  if(!AdmissionPresentBltEncode(&in,buffer,sizeof(buffer),&used,&next)){
+   assert(AdmissionPresentBltRefusal(&in)!=ADMISSION_PRESENT_BLT_ACCEPTED);continue;}
+  assert(AdmissionPresentBltValidate(buffer,used,1,&c) && c.Version==3u);
+  assert(!AdmissionPresentBltScratchBytes(&c,&used)); /* the CPU never copies it */
+  s.Va=c.SourceLocation;s.Pitch=c.SourceDescription.Pitch;
+  s.Width=c.SourceDescription.Width;s.Height=c.SourceDescription.Height;
+  d.Va=c.DestinationLocation;d.Pitch=c.DestinationDescription.Pitch;
+  d.Width=c.DestinationDescription.Width;d.Height=c.DestinationDescription.Height;
+  memcpy(&sr,&c.SourceRect,16);memcpy(&dr,&c.DestinationRect,16);memcpy(&sub,clip,16);
+  assert(AppleAgxPresentValidate(&a,AdmissionPresentPair(&c)==ADMISSION_PRESENT_PAIR_COPY?
+   APPLE_AGX_PRESENT_MODE_COPY:APPLE_AGX_PRESENT_MODE_CONVERT,&s,&sr,&d,&dr,&sub,1));
+  ++accepted;stretched+=dr.Right-dr.Left!=sr.Right;beyond+=dr.Left<0||dr.Top<0;
+  /* today's versions refuse a window beyond its surface and a stretch */
+  if(dr.Left<0||dr.Top<0||dr.Right-dr.Left!=sr.Right||dr.Bottom-dr.Top!=sr.Bottom){
+   in.Command.Version=ADMISSION_PRESENT_BLT_GPUVA_VERSION;
+   assert(!AdmissionPresentBltEncode(&in,buffer,sizeof(buffer),&used,&next));}
+ }
+ if(accepted<=10000 || stretched<=1000 || beyond<=1000){
+  fprintf(stderr,"%u %u %u\n",accepted,stretched,beyond);return 2;}
+ return 0;
+}
+'''
+
+
 class GdiAccelSurfaces(unittest.TestCase):
+    def test_every_accepted_window_present_is_a_gpu_job(self):
+        shared = RENDER.parent / 'shared'
+        with tempfile.TemporaryDirectory() as tmp:
+            source, binary = Path(tmp) / 'present.c', Path(tmp) / 'present'
+            source.write_text(PRESENT_CASES)
+            built = subprocess.run(
+                [os.environ.get('CC', 'clang'), '-std=c11', '-O1', '-Wall', '-Wextra',
+                 '-Werror', '-fsanitize=address,undefined', '-I', str(RENDER / 'include'),
+                 '-I', str(shared / 'include'), str(source),
+                 str(RENDER / 'src/render_allocation.c'), str(RENDER / 'src/render_present.c'),
+                 str(shared / 'src/apple_agx_present_job.c'),
+                 str(shared / 'src/apple_agx_cdm.c'), '-o', str(binary)],
+                capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+
     def test_every_window_texture_opens_in_d3d11_and_d3d12(self):
         agx = RENDER.parent
         text = (OPENERS +
