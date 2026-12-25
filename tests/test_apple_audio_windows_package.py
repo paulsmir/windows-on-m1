@@ -540,7 +540,7 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
                      "Pavel's own yes", "never above -30 dB", "0.15 to 0.27", "1.48 to 2.95", "jack empty",
                      f"0x{base + 0x100000:x}", f"0x{base:x}", f"0x{base + 0x80000:x}", f"0x{base + 0x180000:x}"):
             self.assertIn(word, sec)
-        for word in ("**Before** the install and before **every** restart", "system sounds off", "or a STALE receipt: stop",
+        for word in ("**Before** the install and before **every** restart", "The Windows sound scheme stays as it is", "or a STALE receipt: stop",
                      "Above 29 LSB rms", "headset off the ears", "`AaSpkSense=diagnostic`", "No `evidence` build"):
             self.assertIn(word, sec)  # conditions of the review of 0350c7ab3
         self.assertEqual(sec.count("0x200000"), 1)  # only as the old, wrong address

@@ -790,12 +790,23 @@ not leftover memory.
 Run 3 was not needed. One run per setting, one boot. Ruled out: ADMAC channel 4, its SRAM and the way to MCA cluster 1 (run 2 uses all of them);
 a stale translation, as far as an invalidate of all streams clears it (run 4).
 
-**Likely cause (ADT of J313; the first two lines are facts, the third is not proven).**
+**Cause, proven with the firmware bytes read at the proxy stop of EXP3318 (2026-12-25).**
 - `/arm-io/sio` `segment-ranges`: `__TEXT` physical 0x801530000, remap address 0x200000, size 0x1c000; `__DATA` remap 0x220000, size 0xf8000.
 - `/arm-io/dart-sio` `vm-base` = 0x21c000 = the end of `__TEXT`. Our ring 0x200000..0x205000 lies inside `__TEXT`; the slots of the headphones,
   the microphone and the sense channel do not. 0x300000 and the sense slots lie in the range of `__DATA` and work.
-- Hypothesis: at 0x200000 the ADMAC gets the SIO firmware's code whatever our page table says. Which mechanism does that is not known.
-  Proof: the first 0x5000 bytes of `__TEXT` (address from the live ADT, read at the m1n1 proxy, file stays local) are the recorded block.
+- At 0x200000 the ADMAC gets the SIO firmware's code, whatever our page table says. **Which mechanism does that is still not known.**
+- **Proof:** the first 0x5000 bytes of `__TEXT` (physical address from the live ADT, read only; the file stays local) are the recorded block, read
+  as 2560 frames of two 32-bit words. The left amplifier plays the even words, the right one the odd words:
+
+| Run | Place in the ring, left / right (frames) | Match with its own words, left / right | Share of the repeating power explained |
+|---|---|---|---|
+| EXP3312 a60, 0x200000 | 573.6 / 573.7 | 12.6 / 17.5 sigma | 100 % / 96 % |
+| EXP3314 run 1, 0x200000 | 575.7 / 575.5 | 13.3 / 16.5 sigma | 145 % / 92 % |
+| EXP3314 run 4, 0x200000 | 389.7 / 389.6 | 13.7 / 14.6 sigma | 107 % / 100 % |
+| EXP3314 run 2, 0x300000 (control) | none | 3.2 / 3.3 sigma = chance | - |
+
+  The gain from the words to the V sense is 0.17 to 0.27 LSB per full scale up to 18 kHz; our own tone gives 0.209. The same words in random order
+  reach at most 4.1 sigma. The shares scatter because the noise is as strong as the block at mute.
 
 ### Part B: -80 dB, Pavel at the machine (replaced by S-FIRST, part 2; not to be run)
 
@@ -845,8 +856,8 @@ session, with Pavel at the machine.** Not run yet.
   `AaSpkSense=diagnostic`, no guard test. **No `evidence` build before the SS_FEED limits are set again:** they were provisional.
 - **Mute around every device restart, the install included.** The amplifiers stay at mute (0xc8) until Windows asks for a volume, but
   Windows may bring back an older one, at most -30 dB: audible, harmless for the coil. So:
-  1. **Before** the install and before **every** restart: mute the endpoint, set its volume to the minimum, system sounds off.
-     Note how the system sounds were set and put that back at the end.
+  1. **Before** the install and before **every** restart: mute the endpoint, set its volume to the minimum. The Windows sound scheme stays as it is
+     (Pavel, 2026-12-25), so a system sound can play at the volume that is set: the mute is what keeps this silent.
   2. **After** it: mute again, because the driver writes the receipt only at a volume or mute call. Then read a **CURRENT** `SpkVolRcpt`:
      `stage=1`, `ceilingCdB=-3000`, `muted=1`, `appliedCdB=-10000`. Anything else, or a STALE receipt: stop, play nothing.
 - Only `spk.exe` plays: Steam, games, browser and players closed. m1n1 guard gates as in S-RING.
