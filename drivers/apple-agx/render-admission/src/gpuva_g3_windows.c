@@ -7925,6 +7925,7 @@ static NTSTATUS AdmissionG3AcceptGdiContext(ADMISSION_CONTEXT *adapter,
   NTSTATUS accepted;
   LONG deferred;
   if (adapter == NULL || args == NULL || !adapter->Started ||
+      adapter->GdiAccel == 0u || /* off: exactly the driver before it */
       args->hContext == NULL || args->SubmissionFenceId == 0u ||
       args->Flags.Paging || args->NodeOrdinal != 0u || args->EngineOrdinal != 0u)
     return status;

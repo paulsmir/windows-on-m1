@@ -358,7 +358,13 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   assert(gdi_submit(adapter, &other, &second, 71u) == STATUS_SUCCESS &&
          adapter->GdiJobs[AdmissionGdiJobLost] == 1);
   gdi_cpu_deferred = 0;
+  /* The switch is off: a GDI context gets the status it always got. */
+  before = gdi_cpu_fences;
+  adapter->GdiAccel = 0u;
+  assert(gdi_submit(adapter, &other, &second, 72u) == STATUS_INVALID_PARAMETER &&
+         gdi_cpu_fences == before && adapter->GdiJobs[AdmissionGdiJobLost] == 1);
+  adapter->GdiAccel = 1u;
   other.Object.Flags = ADMISSION_CONTEXT_VIRTUAL_ADDRESSING;
   assert(gdi_submit(adapter, &other, &second, 72u) == STATUS_INVALID_PARAMETER &&
-         gdi_cpu_fences == before + 2u);
+         gdi_cpu_fences == before);
 }
