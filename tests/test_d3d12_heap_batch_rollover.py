@@ -3,6 +3,8 @@ A later stage's sampler rollover must not strand earlier CB14 handles and BO
 references in a submitted batch. Exercise actual owner binding and native
 sampler selection, with allocation/flush callbacks as the platform boundary.
 Deduplication must preserve stage-local metadata and room for native samplers.
+A whole heap (tier 3) joins a batch once: a new batch, another list or a first
+writer must join it again, or the GPU reaches memory the batch does not hold.
 """
 from pathlib import Path
 import subprocess
@@ -79,8 +81,10 @@ struct AGX_D3D12_HEAP_BINDING {
  const AGX_D3D12_BUFFER *Textures;unsigned TextureCount;
  const AGX_D3D12_BUFFER *Writes;unsigned WriteCount;
  const AGX_D3D12_HEAP_SAMPLER *Samplers;unsigned SamplerCount;
+ unsigned long long WholeSerial;
 };
 struct AGX_D3D12_OWNER {pipe_context *Context;AGX_D3D12_HEAP_BINDING PendingHeaps[6];
+ struct {unsigned long long Batch,Serial;bool Writes;} HeldHeap[2];
  uint32_t HeapTables[6][24];bool TirViewportValid;float TirViewport[4];};
 static const mesa_shader_stage heap_stages[6]={0,1,2,3,4,5};
 static struct agx_device dev;
@@ -111,6 +115,7 @@ void AgxWin32AsahiMarkContextFault(struct agx_context *c,unsigned){c->any_faults
 }
 static int AgxWin32AsahiContextFaulted(pipe_context *p){return agx_context(p)->any_faults;}
 static void AdmissionUmdDiagnostic(const char *,HRESULT,const UINT *,unsigned){}
+static unsigned long long AgxWin32AsahiBatchIdentity(pipe_context *,int){return current+1u;}
 static void AgxWin32AsahiBatchReadResources(pipe_context *,pipe_resource **r,unsigned n,int){
  for(unsigned i=0;i<n;++i)batches[current].reads|=1u<<r[i]->id;
 }
@@ -165,6 +170,18 @@ int main(int argc,char **argv){
    for(unsigned i=0;i<count;++i){ss[s][i].Packed[0]=(uint8_t)i;ss[s][i].Bias=(uint16_t)(s+2);ss[s][i].Valid=(uint16_t)(1u|(s<<8));}}
   ctx.stage[0].valid_samplers=1u;ctx.stage[0].shader=mode==13?&ordinary:nullptr;
  }
+ if(mode==14){
+  auto &h=o.PendingHeaps[0];o.PendingHeaps[1]={};h.Samplers=nullptr;h.SamplerCount=0;
+  const AGX_D3D12_BUFFER *writes=h.Writes;h.Writes=nullptr;h.WriteCount=0;h.WholeSerial=7;
+  auto again=[&]{batches[current].reads=batches[current].writes=0;assert(bind_heaps(&o,false)==S_OK);return batches[current].reads|batches[current].writes<<4;};
+  assert(again()==0x1u);assert(again()==0u);                        // held
+  h.Writes=writes;h.WriteCount=1;assert(again()==0x11u);assert(again()==0u); // the first writer
+  h.Writes=nullptr;h.WriteCount=0;assert(again()==0u);              // written covers read
+  h.WholeSerial=8;assert(again()==0x1u);                            // another list
+  ++current;assert(again()==0x1u);assert(again()==0u);              // another batch
+  h.WholeSerial=0;assert(again()==0x1u);assert(again()==0x1u);      // an ordinary table: every time
+  return 0;
+ }
  HRESULT hr=bind_heaps(&o,mode==2);
  bool failure=mode>=4 && mode<=8 || mode==10 || mode==11;
  if(failure){assert(FAILED(hr));assert(!sets);assert(!batches[current].reads && !batches[current].writes);}
@@ -205,7 +222,7 @@ class HeapBatchRollover(unittest.TestCase):
                 ['clang++','-std=c++17','-Wall','-Wextra','-Wno-unused-function','-Wno-logical-op-parentheses','-Werror','-fsanitize=address,undefined',str(p/'owner.cpp'),str(p/'native.o'),'-o',str(p/'replay')]]:
                 result = subprocess.run(command,capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
-            for mode in range(14):
+            for mode in range(15):
                 with self.subTest(mode=mode):
                     run = subprocess.run([str(p/'replay'),str(mode)],capture_output=True,text=True)
                     self.assertEqual(run.returncode,0,run.stdout+run.stderr)

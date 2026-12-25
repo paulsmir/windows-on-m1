@@ -2823,7 +2823,8 @@ static BOOLEAN AdmissionSysmemShadowRequested(ADMISSION_CONTEXT *Context) {
  *  - Wom1PresentSkipOff: a present that cannot be copied completes without a
  *    copy; 1 restores the error.
  *  - Wom1LocalChargeOff: a scan-out primary beyond segment 2 is refused at
- *    creation; 1 only records. */
+ *    creation; 1 only records.
+ * Wom1GdiAccel is the opposite kind: 1 turns GDI acceleration on. */
 static BOOLEAN AdmissionStartSwitch(ADMISSION_CONTEXT *Context, PCWSTR Name) {
   HANDLE key = NULL;
   UNICODE_STRING name;
@@ -3157,8 +3158,13 @@ _Use_decl_annotations_ VOID AdmissionMemoryPoolStart(ADMISSION_CONTEXT *Context)
   Context->PresentStagingOff = AdmissionStartSwitch(Context, L"Wom1PresentStagingOff");
   Context->LocalChargeOff = AdmissionStartSwitch(Context, L"Wom1LocalChargeOff");
   Context->PresentSkipOff = AdmissionStartSwitch(Context, L"Wom1PresentSkipOff");
+  Context->GdiAccelRequested = AdmissionStartSwitch(Context, L"Wom1GdiAccel");
+  Context->GdiAccel =
+      Context->GdiAccelRequested && ADMISSION_GDI_RENDER_IMPLEMENTED != 0;
   AdmissionNotePresentStaging(Context, AdmissionPresentStagingStart, 0u,
                               STATUS_SUCCESS, NULL, 0u);
+  AdmissionNoteGdiSurface(Context, AdmissionGdiStart, 0u, 0u, 0ULL,
+                          STATUS_SUCCESS, NULL, 0u);
   RtlZeroMemory(&receipt, sizeof(receipt));
   receipt.Version = ADMISSION_POOL_PROBE_VERSION;
   receipt.Bytes = sizeof(receipt);

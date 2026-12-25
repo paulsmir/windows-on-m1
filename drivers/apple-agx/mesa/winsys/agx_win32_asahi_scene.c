@@ -708,6 +708,17 @@ void AgxWin32AsahiBatchWriteResources(struct pipe_context *pctx, struct pipe_res
     batch->incoherent_writes=true;
   }
 }
+/* The batch the next draw (or dispatch) uses, as a number no other batch of
+ * the context ever has: its slot and that slot's generation, which
+ * agx_finish_batch_queries raises when a batch is cleaned up. 0 on a fault. */
+APPLE_AGX_U64 AgxWin32AsahiBatchIdentity(struct pipe_context *pctx, int compute) {
+  if(!pctx) return 0u;
+  struct agx_context *ctx=agx_context(pctx);
+  struct agx_batch *batch=heap_batch(ctx,compute);
+  if(!batch) return 0u;
+  const unsigned slot=(unsigned)(batch-ctx->batches.slots);
+  return (APPLE_AGX_U64)ctx->batches.generation[slot]<<8 | (slot+1u);
+}
 /* D3D12 C46 receipt-only: the completion fence of the context's newest
  * accepted submission; fences increase with every submission. */
 APPLE_AGX_U64 AgxWin32AsahiContextNewestFence(struct pipe_context *ctx) {

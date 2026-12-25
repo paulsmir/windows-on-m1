@@ -65,7 +65,10 @@ typedef struct { PFN_NUMBER *Pfn; } MDL, *PMDL;
 typedef struct {
   struct { ULONG Magic; struct { ULONGLONG Size; } Description; } Object;
   PVOID NativeStagingBinding;
+  ULONG GdiType;
 } ADMISSION_ALLOCATION_HANDLE;
+#define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
+static void AdmissionNoteGdiGroup(int mapped) {(void)mapped;abort();}
 typedef struct _DXGK_PTE {
   union {
     struct {
@@ -174,6 +177,11 @@ static int AppleAgxGpuvaG3GraphTryLeafBackingEx(GRAPH *g, ULONGLONG table,
   return AppleAgxGpuvaG3GraphTryLeafBacking(g,table,index,ipa,write,kind,unavailable);
 }
 static BOOLEAN AdmissionG3LeafGpuPrivate(const void *update) {(void)update;return FALSE;}
+static const ADMISSION_ALLOCATION_HANDLE *AdmissionG3LeafHandle(
+    const DXGK_BUILDPAGINGBUFFER_UPDATEPAGETABLE *update) {
+  const ADMISSION_ALLOCATION_HANDLE *handle=update->hAllocation;
+  return handle && handle->Object.Magic==ADMISSION_ALLOCATION_OBJECT_MAGIC ? handle : NULL;
+}
 /* GC scope (not part of the containment replay: the stub leaves are never cached) */
 static bool AdmissionG3GcSegment(const void *adapter,unsigned segment) {(void)adapter;(void)segment;return true;}
 /* MP-1 coverage receipt: not part of the containment replay */

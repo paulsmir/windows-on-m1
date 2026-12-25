@@ -25,7 +25,13 @@ class DescriptorShadow(unittest.TestCase):
         for head in ('static void FillHeapForm(D3D12DDI_HDEVICE handle',
                      'static VOID APIENTRY CopyDescriptorsSimple(D3D12DDI_HDEVICE handle',
                      'static VOID APIENTRY CopyDescriptors(D3D12DDI_HDEVICE handle'):
-            self.assertIn('MirrorHeapForms(MirroredHeapAt(', function(text, head), head)
+            body = function(text, head)
+            self.assertIn('MirroredHeapAt(', body, head)
+            # tier 3: a write the kept heap walk does not hear of leaves the
+            # new descriptor's resource out of the batch's residency list
+            self.assertEqual(body.count('MirrorHeapForms('), body.count('DescriptorsWritten(') +
+                             ('static void FillHeapForm' in head), head)
+            self.assertGreater(body.count('DescriptorsWritten('), 0, head)
         walk = function(text, 'static HRESULT SetStageHeapWalk(AGX_D3D12_OWNER *owner, unsigned stage, const AgxD3d12Dispatch *b, AgxD3d12HeapScratch **scratch,\n                                bool *minmax, JobRangeSink table) {')
         self.assertRegex(walk, r'PackHeapForm\(owner, view\);\s*MirrorHeapForms\(b->descriptors, view, 1u\);')
         # a slot packed before may still be read by submitted or recorded work: that ends before the slot changes

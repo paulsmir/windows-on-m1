@@ -14,6 +14,7 @@
 #include "apple_agx_g13_compute_work.h"
 #include "apple_agx_present_job.h"
 #include "render_job_ahead.h"
+#include "render_gdi_job.h"
 /* render_backend_image.h: a KMD present blt compute job (G2 HW2b). */
 typedef struct _ADMISSION_PRESENT_COMPUTE {
   APPLE_AGX_PRESENT_ARENA Arena;
@@ -21,6 +22,7 @@ typedef struct _ADMISSION_PRESENT_COMPUTE {
   APPLE_AGX_PRESENT_RECT SourceRect, DestinationRect;
   APPLE_AGX_PRESENT_RECT Rects[APPLE_AGX_PRESENT_MAX_RECTS];
   unsigned RectCount, Fill, Colour;
+  APPLE_AGX_GDI_JOB *Gdi;
 } ADMISSION_PRESENT_COMPUTE;
 
 typedef int NTSTATUS;
@@ -98,6 +100,7 @@ typedef struct _ADMISSION_G3_ALLOC_TRACK {
 } ADMISSION_G3_ALLOC_TRACK;
 
 typedef struct _ADMISSION_G3_STATE {
+  struct REPLAY_ADAPTER *Adapter;
   struct _ADMISSION_G3_PROCESS *Process;
   ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT];
   int Lock;
@@ -130,7 +133,7 @@ typedef struct _ADMISSION_G3_PROCESS {
   ADMISSION_RENDER_CONTEXT *Contexts;
   ULONGLONG PrivateVa;
   ULONGLONG TvbVa; /* rc80: 0, no TVB window in this replay */
-  APPLE_AGX_G3_PRIVATE_EXTENT PresentArena;
+  APPLE_AGX_G3_PRIVATE_EXTENT PresentArena, GdiArena;
   APPLE_AGX_G3_PRIVATE_MANAGER PrivateManager;
   APPLE_AGX_RENDER_MANAGER_STATE FirmwareManager;
   ADMISSION_G3_PRIVATE_SCENE *PrivateScenes;
@@ -196,6 +199,7 @@ typedef struct {
   APPLE_AGX_G4_COMPUTE_ENVELOPE ComputeEnvelope;
   BOOLEAN Present;
   ADMISSION_PRESENT_COMPUTE PresentJob;
+  APPLE_AGX_GDI_JOB GdiJob;
 } ADMISSION_G4_PENDING;
 typedef struct {
   APPLE_AGX_G4_PRIVATE_HEADER_V2 G4Header;
@@ -219,7 +223,8 @@ typedef struct {
   PVOID CpuAddress;
   ULONGLONG GuestIpaAddress, HostPhysicalAddress, Bytes;
 } ADMISSION_SCANOUT_MEMORY_VIEW;
-typedef struct {
+typedef ADMISSION_SCANOUT_MEMORY_VIEW ADMISSION_BACKEND_MEMORY_VIEW;
+typedef struct REPLAY_ADAPTER {
   void *GpuvaG3State;
   int Started;
   int ObjectAdapter;
@@ -257,6 +262,9 @@ typedef struct {
   ULONG G3CrossProcessRenderPairs; /* K1: off here */
   ADMISSION_RENDER_PACKET RenderPacket;
   ADMISSION_G4_PENDING G4Pending[ADMISSION_G4_PENDING_CAPACITY];
+  ULONG GdiAccel;
+  APPLE_AGX_GDI_JOB GdiBoundJob;
+  volatile LONG GdiJobs[AdmissionGdiJobCounters];
   ULONG G4PendingHead, G4PendingCount, DispatchedFence;
   ULONG G4PrebindFence; /* rc90 */
   volatile int PagingPending;
@@ -330,9 +338,10 @@ static int AppleAgxDmaShadowOpen(APPLE_AGX_DMA_SHADOW *s,
     const void *p, unsigned n) { (void)s;(void)p;(void)n;return 0; }
 #define ADMISSION_CPU_PACKET_NOP 3u
 static unsigned replay_touch_queued;
+static DXGKARG_SUBMITCOMMAND replay_nop;
 static NTSTATUS AdmissionCpuQueueSubmit(ADMISSION_CONTEXT *a,
     const DXGKARG_SUBMITCOMMAND *args, ULONG kind, const void *data, UINT bytes) {
-  (void)a; (void)args; assert(kind == ADMISSION_CPU_PACKET_NOP && !data && !bytes);
+  (void)a; replay_nop = *args; assert(kind == ADMISSION_CPU_PACKET_NOP && !data && !bytes);
   ++replay_touch_queued; return STATUS_SUCCESS;
 }
 static NTSTATUS AdmissionDdiSubmitRender(ADMISSION_CONTEXT *a,
@@ -357,6 +366,9 @@ static void AdmissionJobTimingNoteWindows(ADMISSION_CONTEXT *a, unsigned fence,
 static int replay_irql, dispatches, bind_ok=1, compute_preempt_mapped=1;
 static unsigned v5_dma_bytes;
 static int graph_begin_calls;
+#define GDI_REPLAY_VA 0x70000000ULL
+#define GDI_REPLAY_READONLY_VA 0x70800000ULL
+static ULONGLONG gdi_mapped_bytes;
 static int output_mapped=1;
 static ULONGLONG output_va_only; static unsigned output_va_only_bytes;
 static ULONGLONG output_ipa=0x90001000ULL;
@@ -591,6 +603,10 @@ static int AppleAgxGpuvaG3GraphContainsRangeAccess(
     APPLE_AGX_GPUVA_G3_GRAPH *graph, ULONGLONG va, unsigned bytes,
     int write) {
   if (!graph || !bytes) return 0;
+  /* the GDI cases' surfaces; the last ones are read-only */
+  if (gdi_mapped_bytes && va >= GDI_REPLAY_VA)
+    return va - GDI_REPLAY_VA + bytes <= gdi_mapped_bytes &&
+        (!write || va < GDI_REPLAY_READONLY_VA);
   if (va == 0x20000 && !write && bytes == 280) return 1;
   /* D3D-G1: a v5 DMA buffer (compute prelude + the same render). */
   if (va == 0x20000 && !write && v5_dma_bytes && bytes == v5_dma_bytes) return 1;
@@ -618,6 +634,38 @@ static ADMISSION_G3_PROCESS *AdmissionGpuvaG3FindProcess(ADMISSION_G3_STATE *s,H
  assert(s->Lock);return h==s->Process ? s->Process : NULL;
 }
 static BOOLEAN AdmissionG3PrivateReap(ADMISSION_G3_PROCESS *p) {(void)p;return TRUE;}
+static NTSTATUS AdmissionMemoryRuntimePrivateView(ADMISSION_CONTEXT *adapter,
+    ADMISSION_BACKEND_MEMORY_VIEW *view) {
+  static unsigned char memory[APPLE_AGX_GDI_ARENA_BYTES];
+  (void)adapter; memset(view, 0, sizeof(*view));
+  view->CpuAddress = memory; view->Bytes = sizeof(memory);
+  return STATUS_SUCCESS;
+}
+static int gdi_arena_ok, gdi_arena_calls;
+static NTSTATUS AdmissionG3GdiArenaEnsureLocked(ADMISSION_G3_PROCESS *process) {
+  assert(process->State->Lock);
+  ++gdi_arena_calls;
+  if (!gdi_arena_ok) return STATUS_INVALID_DEVICE_STATE;
+  process->GdiArena.Generation = 1u;
+  return STATUS_SUCCESS;
+}
+static int gdi_receipts;
+static void AdmissionRecordGdiJobs(ADMISSION_CONTEXT *adapter) {
+  (void)adapter; ++gdi_receipts;
+}
+/* render_backend_image.c */
+static int AdmissionPresentComputeValid(const ADMISSION_PRESENT_COMPUTE *present) {
+#ifdef REPLAY_GDI
+  APPLE_AGX_GDI_ARENA arena = {present->Arena.Cpu, present->Arena.Va,
+                               present->Arena.Bytes, present->Arena.UscBase};
+  assert(present->Gdi);
+  return AppleAgxGdiJobValidate(&arena, present->Gdi);
+#else
+  (void)present; return 1;
+#endif
+}
+#define ADMISSION_PRESENT_CPU(why) \
+  do { *reason = (why); return STATUS_NOT_SUPPORTED; } while (0)
 /* The Python driver inserts the unmodified production KMD functions here. */
 /* R162 upload re-hash is evidence-only and compiled out in production. */
 #if ADMISSION_G3_VERIFY_UPLOADS_ON_BEGIN_JOB
@@ -1457,6 +1505,9 @@ static void compute_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
   puts("g2 compute envelope admission: PASS");
 }
 
+#ifdef REPLAY_GDI
+#include "gdi_submit_cases.inc"
+#endif
 int main(void) {
   PACKET packet = {0};
   phase5b_private_slots();
@@ -1962,6 +2013,9 @@ int main(void) {
   render_compute_cases(&adapter, &state, &context, &scene, &packet, &lease,
                        args.DmaBufferVirtualAddress);
   compute_cases(&adapter, &state, &context);
+#ifdef REPLAY_GDI
+  gdi_cases(&adapter, &state, &context);
+#endif
   puts("g4_submit_virtual_replay: PASS");
   return 0;
 }

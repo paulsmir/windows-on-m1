@@ -12,15 +12,56 @@ int AdmissionPresentResourceDataValid(
       Data->Bytes == sizeof(*Data) &&
       (Data->Flags & ~(ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
                        ADMISSION_PRESENT_RESOURCE_CONVERTED |
-                       ADMISSION_PRESENT_RESOURCE_POOL)) == 0u &&
+                       ADMISSION_PRESENT_RESOURCE_POOL |
+                       ADMISSION_PRESENT_RESOURCE_GDI)) == 0u &&
       (Data->Version != 3u ||
        (Data->Flags & (ADMISSION_PRESENT_RESOURCE_CONVERTED |
-                       ADMISSION_PRESENT_RESOURCE_POOL)) == 0u) &&
+                       ADMISSION_PRESENT_RESOURCE_POOL |
+                       ADMISSION_PRESENT_RESOURCE_GDI)) == 0u) &&
+      ((Data->Flags & ADMISSION_PRESENT_RESOURCE_GDI) == 0u ||
+       (Data->Flags & (ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
+                       ADMISSION_PRESENT_RESOURCE_CONVERTED)) == 0u) &&
       (Data->Flags & (ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
                       ADMISSION_PRESENT_RESOURCE_POOL)) !=
           (ADMISSION_PRESENT_RESOURCE_WRITTEN_PRIMARY |
            ADMISSION_PRESENT_RESOURCE_POOL) &&
       (Data->RefreshDenominator != 0u || Data->RefreshNumerator == 0u);
+}
+
+int AdmissionGdiSurfaceResource(ADMISSION_ALLOCATION_DESCRIPTION *Description,
+                                ADMISSION_PRESENT_RESOURCE_DATA *Data) {
+  unsigned int format;
+  if (Data == ADMISSION_ALLOCATION_NULL ||
+      !AdmissionAllocationDescriptionValid(Description) ||
+      Description->Type > ADMISSION_ALLOCATION_TYPE_GDI_LOOKUPTABLE)
+    return 0;
+  switch (Description->Format) {
+  case ADMISSION_ALLOCATION_FORMAT_A8R8G8B8:
+    format = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    break;
+  case ADMISSION_ALLOCATION_FORMAT_X8R8G8B8:
+    format = 88u; /* DXGI_FORMAT_B8G8R8X8_UNORM */
+    break;
+  case ADMISSION_ALLOCATION_FORMAT_A8B8G8R8:
+  case ADMISSION_ALLOCATION_FORMAT_X8B8G8R8:
+    format = 28u; /* DXGI_FORMAT_R8G8B8A8_UNORM; DXGI has no RGBX8 */
+    break;
+  case ADMISSION_ALLOCATION_FORMAT_A8:
+    format = 65u; /* DXGI_FORMAT_A8_UNORM */
+    break;
+  default:
+    return 0;
+  }
+  Description->Size = (Description->Size + 127ULL) & ~127ULL;
+  Data->Magic = ADMISSION_PRESENT_RESOURCE_MAGIC;
+  Data->Version = ADMISSION_PRESENT_RESOURCE_VERSION;
+  Data->Bytes = (unsigned int)sizeof(*Data);
+  Data->Flags = ADMISSION_PRESENT_RESOURCE_GDI |
+      (Description->CpuVisible == 0u ? ADMISSION_PRESENT_RESOURCE_POOL : 0u);
+  Data->Format = format;
+  Data->RefreshNumerator = 0u;
+  Data->RefreshDenominator = 0u;
+  return 1;
 }
 
 void AdmissionPresentResourceRefreshRate(

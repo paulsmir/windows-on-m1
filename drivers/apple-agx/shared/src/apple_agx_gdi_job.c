@@ -1,0 +1,668 @@
+#include "apple_agx_gdi_job.h"
+#include "apple_agx_gdi_kernels.generated.h"
+
+#define USC_IN_BLOCK 128u
+#define MAX_COORDINATE 0x0fffffff /* GDI device coordinates have 28 bits */
+
+typedef char gdi_layout_fits[
+    (AppleAgxGdiKernelCount * APPLE_AGX_GDI_KERNEL_SLOT_BYTES <=
+         APPLE_AGX_GDI_STREAM_OFFSET &&
+     APPLE_AGX_GDI_JOB_MAX_LAUNCHES *
+             (APPLE_AGX_CDM_LAUNCH_WORDS + APPLE_AGX_CDM_BARRIER_WORDS) * 4u +
+         APPLE_AGX_CDM_TERMINATE_WORDS * 4u <=
+         APPLE_AGX_GDI_BLOCKS_OFFSET - APPLE_AGX_GDI_STREAM_OFFSET &&
+     APPLE_AGX_GDI_BLOCKS_OFFSET +
+             APPLE_AGX_GDI_JOB_MAX_LAUNCHES * APPLE_AGX_GDI_BLOCK_BYTES <=
+         APPLE_AGX_GDI_PREEMPT_OFFSET &&
+     APPLE_AGX_GDI_PREEMPT_OFFSET + APPLE_AGX_GDI_PREEMPT_BYTES <=
+         APPLE_AGX_GDI_ARENA_BYTES &&
+     APPLE_AGX_GDI_ARG_HALFS * 2u <= USC_IN_BLOCK) ? 1 : -1];
+
+static void put32(unsigned char *out, unsigned int value) {
+  out[0] = (unsigned char)value; out[1] = (unsigned char)(value >> 8);
+  out[2] = (unsigned char)(value >> 16); out[3] = (unsigned char)(value >> 24);
+}
+
+static void put_arg(unsigned char *args, unsigned int half, unsigned int value) {
+  put32(args + 2u * half, value);
+}
+
+static void zero_bytes(void *memory, unsigned int bytes) {
+  unsigned char *p = (unsigned char *)memory;
+  while (bytes--) *p++ = 0u;
+}
+
+static int min_int(int a, int b) { return a < b ? a : b; }
+static int max_int(int a, int b) { return a > b ? a : b; }
+
+/* ---- One sub-rect of one operation -------------------------------------- */
+
+typedef struct {
+  unsigned int B, Q, R0, R, Den, Sign;
+} AXIS;
+
+/* The source index of destination offset d is floor((M * d + A) / D). With
+ * d = x + (rect start), split into 32-bit terms: index(x) = first + x * Q +
+ * (R0 + x * R) / D, where R0 < D <= 2^30, R <= M <= 2^15 and x <= 2^14, so
+ * R0 + x * R stays below 2^31. */
+static void axis_map(AXIS *axis, unsigned long long multiplier,
+                     unsigned long long offset, unsigned long long divisor,
+                     unsigned int start, int source_first, int source_end,
+                     int mirrored) {
+  const unsigned long long n = multiplier * start + offset;
+  const unsigned int first = (unsigned int)(n / divisor);
+  axis->Q = (unsigned int)(multiplier / divisor);
+  axis->R = (unsigned int)(multiplier % divisor);
+  axis->R0 = (unsigned int)(n % divisor);
+  axis->Den = (unsigned int)divisor;
+  axis->B = mirrored ? (unsigned int)(source_end - 1) - first
+                     : (unsigned int)source_first + first;
+  axis->Sign = mirrored ? 0xffffffffu : 1u;
+}
+
+static unsigned int extent(int first, int end) {
+  return (unsigned int)(end - first);
+}
+
+static int surface_valid(const APPLE_AGX_GDI_SURFACE_VIEW *s) {
+  return s->Va && (s->BytesPerPixel == 1u ||
+                   (s->BytesPerPixel == 4u && !(s->Va & 3ULL) &&
+                    !(s->Pitch & 3u))) &&
+         s->Width && s->Height && s->Width <= APPLE_AGX_GDI_MAX_EXTENT * 4u &&
+         s->Height <= APPLE_AGX_GDI_MAX_EXTENT &&
+         s->Pitch >= s->Width * s->BytesPerPixel &&
+         (unsigned long long)(s->Height - 1u) * s->Pitch +
+                 (unsigned long long)s->Width * s->BytesPerPixel <= s->Bytes &&
+         s->Bytes <= 0xffffffffULL;
+}
+
+static int rect_ordered(const APPLE_AGX_GDI_JOB_RECT *r) {
+  return r->Left < r->Right && r->Top < r->Bottom &&
+         r->Left >= -MAX_COORDINATE && r->Top >= -MAX_COORDINATE &&
+         r->Right <= MAX_COORDINATE && r->Bottom <= MAX_COORDINATE;
+}
+
+static int rect_inside_surface(const APPLE_AGX_GDI_JOB_RECT *r,
+                               const APPLE_AGX_GDI_SURFACE_VIEW *s) {
+  return r->Left >= 0 && r->Top >= 0 && r->Left < r->Right &&
+         r->Top < r->Bottom && (unsigned int)r->Right <= s->Width &&
+         (unsigned int)r->Bottom <= s->Height;
+}
+
+/* The rows one launch of a reduction combines per pixel. */
+static unsigned int combine_rows(const APPLE_AGX_GDI_JOB_OP *op) {
+  const unsigned int sw = extent(op->SourceRect.Left, op->SourceRect.Right);
+  const unsigned int dw =
+      extent(op->DestinationRect.Left, op->DestinationRect.Right);
+  const unsigned int columns = sw > dw ? (sw + dw - 1u) / dw : 1u;
+  return APPLE_AGX_GDI_COMBINE_PIXELS / columns;
+}
+
+/* Launches of a rect, 0 when the operation cannot run on it. */
+static unsigned int rect_launches(const APPLE_AGX_GDI_JOB_OP *op,
+                                  const APPLE_AGX_GDI_JOB_RECT *r) {
+  const APPLE_AGX_GDI_JOB_RECT *sr = &op->SourceRect, *dr = &op->DestinationRect;
+  unsigned int i, sh, dh;
+  if (!rect_inside_surface(r, &op->Destination) ||
+      extent(r->Left, r->Right) > APPLE_AGX_GDI_MAX_EXTENT)
+    return 0u;
+  if (op->Mapping == APPLE_AGX_GDI_MAP_NONE) return 1u;
+  if (op->Mapping == APPLE_AGX_GDI_MAP_OFFSET) {
+    APPLE_AGX_GDI_JOB_RECT s;
+    s.Left = r->Left - dr->Left + sr->Left;
+    s.Right = r->Right - dr->Left + sr->Left;
+    s.Top = r->Top - dr->Top + sr->Top;
+    s.Bottom = r->Bottom - dr->Top + sr->Top;
+    return rect_inside_surface(&s, &op->Source) ? 1u : 0u;
+  }
+  if (!rect_inside_surface(sr, &op->Source)) return 0u;
+  for (i = 0u; i < 2u; ++i) {
+    const int from = i ? r->Top - dr->Top : r->Left - dr->Left;
+    const int to = i ? r->Bottom - dr->Top : r->Right - dr->Left;
+    const int target = i ? dr->Bottom - dr->Top : dr->Right - dr->Left;
+    if (from < 0 || to > target) return 0u;
+  }
+  if (op->Mapping == APPLE_AGX_GDI_MAP_NEAREST) return 1u;
+  sh = extent(sr->Top, sr->Bottom);
+  dh = extent(dr->Top, dr->Bottom);
+  i = combine_rows(op);
+  return sh > dh ? ((sh + dh - 1u) / dh + i - 1u) / i : 1u;
+}
+
+/* ---- Translation -------------------------------------------------------- */
+
+/* Rop3 codes of the simple operations: bit (P << 2 | S << 1 | D). */
+static const unsigned char bitblt_codes[] = {0u, 0xccu, 0x66u, 0x88u, 0xeeu};
+static const unsigned char fill_codes[] = {0u, 0xf0u, 0x5au, 0xa5u, 0x55u,
+                                           0xa0u, 0xfau};
+
+static int rop_uses_source(unsigned int code) {
+  return ((code >> 2) & 0x33u) != (code & 0x33u);
+}
+/* The pattern colour is known in a ColorFill only, the source in a BitBlt
+ * only; the missing operand reads as 0. */
+static void set_rop(APPLE_AGX_GDI_JOB_OP *op, unsigned int code,
+                    unsigned int pattern, int has_source) {
+  op->Parameters[0] = code;
+  op->Parameters[1] = pattern;
+  op->Mapping = APPLE_AGX_GDI_MAP_NONE;
+  op->Kernel = AppleAgxGdiKernelIdFillRop;
+  if (code == 0xf0u) {
+    op->Kernel = AppleAgxGdiKernelIdFill;
+  } else if (has_source && rop_uses_source(code)) {
+    op->Mapping = APPLE_AGX_GDI_MAP_OFFSET;
+    op->Kernel = code == 0xccu ? AppleAgxGdiKernelIdCopy
+                               : AppleAgxGdiKernelIdRop;
+  }
+}
+
+typedef struct {
+  APPLE_AGX_GDI_SURFACE_LOOKUP Lookup;
+  void *Opaque;
+} SURFACES;
+
+static unsigned int get_surface(const SURFACES *surfaces, unsigned int index,
+                                int write, unsigned int pitch,
+                                APPLE_AGX_GDI_SURFACE_VIEW *view) {
+  zero_bytes(view, sizeof(*view));
+  if (!surfaces->Lookup(surfaces->Opaque, index, write, view))
+    return APPLE_AGX_GDI_REFUSED_SURFACE;
+  if (view->CommandPitch) {
+    if (pitch < view->Width * view->BytesPerPixel)
+      return APPLE_AGX_GDI_REFUSED_SURFACE;
+    view->Pitch = pitch;
+  }
+  return surface_valid(view) ? 0u : APPLE_AGX_GDI_REFUSED_SURFACE;
+}
+
+/* Fill op from a command; returns 0 or the refusal. */
+static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
+                             const SURFACES *surfaces,
+                             APPLE_AGX_GDI_JOB_OP *op,
+                             const APPLE_AGX_GDI_JOB_RECT **rects) {
+  unsigned int why, code, mode;
+  APPLE_AGX_GDI_SURFACE_VIEW table;
+  zero_bytes(op, sizeof(*op));
+  switch (cmd->OpCode) {
+  case APPLE_AGX_GDI_OP_BITBLT: {
+    const APPLE_AGX_GDI_CMD_BITBLT *c = &cmd->u.BitBlt;
+    *rects = c->SubRects;
+    op->SourceRect = c->Src;
+    op->DestinationRect = c->Dst;
+    if (c->Rop == 5u) code = c->Rop3 & 0xffu;
+    else if (c->Rop >= 1u && c->Rop <= 4u) code = bitblt_codes[c->Rop];
+    else return APPLE_AGX_GDI_REFUSED_ROP;
+    set_rop(op, code, 0u, 1);
+    if ((why = get_surface(surfaces, c->DstIndex, 1, c->DstPitch,
+                           &op->Destination)) != 0u)
+      return why;
+    if (op->Mapping == APPLE_AGX_GDI_MAP_OFFSET &&
+        (why = get_surface(surfaces, c->SrcIndex, 0, c->SrcPitch,
+                           &op->Source)) != 0u)
+      return why;
+    if (op->Destination.BytesPerPixel == 1u) {
+      /* The gamma table is filled by a copy into an A8 surface: bytes. */
+      if (op->Kernel != AppleAgxGdiKernelIdCopy)
+        return APPLE_AGX_GDI_REFUSED_FORMAT;
+      op->Kernel = AppleAgxGdiKernelIdCopy8;
+      op->Source.Width *= op->Source.BytesPerPixel;
+      op->Source.BytesPerPixel = 1u;
+      return 0u;
+    }
+    break;
+  }
+  case APPLE_AGX_GDI_OP_COLORFILL: {
+    const APPLE_AGX_GDI_CMD_COLORFILL *c = &cmd->u.ColorFill;
+    *rects = c->SubRects;
+    op->DestinationRect = c->Dst;
+    if (c->Rop == 7u) code = c->Rop3 & 0xffu;
+    else if (c->Rop >= 1u && c->Rop <= 6u) code = fill_codes[c->Rop];
+    else return APPLE_AGX_GDI_REFUSED_ROP;
+    set_rop(op, code, c->Color, 0);
+    if ((why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    break;
+  }
+  case APPLE_AGX_GDI_OP_STRETCHBLT: {
+    const APPLE_AGX_GDI_CMD_STRETCHBLT *c = &cmd->u.StretchBlt;
+    *rects = c->SubRects;
+    op->SourceRect = c->Src;
+    op->DestinationRect = c->Dst;
+    op->Mirror = (c->Flags >> 16) & 3u;
+    if ((why = get_surface(surfaces, c->SrcIndex, 0, c->SrcPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    if (!rect_ordered(&c->Src) || !rect_ordered(&c->Dst))
+      return APPLE_AGX_GDI_REFUSED_RECT;
+    mode = c->Flags & 0xffffu; /* 1 BLACKONWHITE, 2 WHITEONBLACK */
+    op->Kernel = AppleAgxGdiKernelIdStretch;
+    op->Mapping = APPLE_AGX_GDI_MAP_NEAREST;
+    op->Parameters[1] =
+        (extent(c->Src.Left, c->Src.Right) > extent(c->Dst.Left, c->Dst.Right)
+             ? 1u : 0u) |
+        (extent(c->Src.Top, c->Src.Bottom) > extent(c->Dst.Top, c->Dst.Bottom)
+             ? 2u : 0u);
+    if ((mode == 1u || mode == 2u) && op->Parameters[1]) {
+      op->Kernel = AppleAgxGdiKernelIdCombine;
+      op->Mapping = APPLE_AGX_GDI_MAP_COMBINE;
+      op->Parameters[0] = mode - 1u;
+    }
+    break;
+  }
+  case APPLE_AGX_GDI_OP_ALPHABLEND: {
+    const APPLE_AGX_GDI_CMD_ALPHABLEND *c = &cmd->u.AlphaBlend;
+    *rects = c->SubRects;
+    op->SourceRect = c->Src;
+    op->DestinationRect = c->Dst;
+    op->Kernel = AppleAgxGdiKernelIdAlpha;
+    op->Mapping = APPLE_AGX_GDI_MAP_NEAREST;
+    op->Parameters[0] = c->SourceConstantAlpha;
+    op->Parameters[1] = c->SourceHasAlpha ? 1u : 0u;
+    if ((why = get_surface(surfaces, c->SrcIndex, 0, c->SrcPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    break;
+  }
+  case APPLE_AGX_GDI_OP_TRANSPARENTBLT: {
+    const APPLE_AGX_GDI_CMD_TRANSPARENTBLT *c = &cmd->u.TransparentBlt;
+    *rects = c->SubRects;
+    op->SourceRect = c->Src;
+    op->DestinationRect = c->Dst;
+    op->Kernel = AppleAgxGdiKernelIdTransparent;
+    op->Mapping = APPLE_AGX_GDI_MAP_NEAREST;
+    op->Parameters[0] = c->Color;
+    op->Parameters[1] = (c->Flags & 1u) ? 0xffffffffu : 0x00ffffffu;
+    if ((why = get_surface(surfaces, c->SrcIndex, 0, c->SrcPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    break;
+  }
+  case APPLE_AGX_GDI_OP_CLEARTYPE: {
+    const APPLE_AGX_GDI_CMD_CLEARTYPE *c = &cmd->u.ClearType;
+    *rects = c->SubRects;
+    op->DestinationRect = c->Dst;
+    if (!rect_ordered(&c->Dst) || c->DstToAlphaOffsetX > MAX_COORDINATE ||
+        c->DstToAlphaOffsetX < -MAX_COORDINATE ||
+        c->DstToAlphaOffsetY > MAX_COORDINATE ||
+        c->DstToAlphaOffsetY < -MAX_COORDINATE)
+      return APPLE_AGX_GDI_REFUSED_RECT;
+    op->SourceRect.Left = c->Dst.Left + c->DstToAlphaOffsetX;
+    op->SourceRect.Top = c->Dst.Top + c->DstToAlphaOffsetY;
+    op->SourceRect.Right = c->Dst.Right + c->DstToAlphaOffsetX;
+    op->SourceRect.Bottom = c->Dst.Bottom + c->DstToAlphaOffsetY;
+    op->Kernel = AppleAgxGdiKernelIdClearType;
+    op->Mapping = APPLE_AGX_GDI_MAP_OFFSET;
+    op->Parameters[2] = c->Color;
+    op->Parameters[3] = c->Color2;
+    if ((why = get_surface(surfaces, c->AlphaIndex, 0, c->AlphaPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    if (c->Gamma != 0xffffffffu) {
+      if (c->Gamma > 15u ||
+          (why = get_surface(surfaces, c->GammaIndex, 0, 0u, &table)) != 0u)
+        return APPLE_AGX_GDI_REFUSED_SURFACE;
+      if (table.BytesPerPixel != 1u || table.Width < APPLE_AGX_GDI_GAMMA_ROW_BYTES ||
+          table.Height <= c->Gamma)
+        return APPLE_AGX_GDI_REFUSED_FORMAT;
+      op->Kernel = AppleAgxGdiKernelIdClearTypeGamma;
+      op->Table = table.Va + (unsigned long long)c->Gamma * table.Pitch;
+    }
+    break;
+  }
+  default:
+    return APPLE_AGX_GDI_REFUSED_OPCODE;
+  }
+  if (op->Destination.BytesPerPixel != 4u ||
+      (op->Mapping != APPLE_AGX_GDI_MAP_NONE &&
+       op->Source.BytesPerPixel != 4u))
+    return APPLE_AGX_GDI_REFUSED_FORMAT;
+  if (!rect_ordered(&op->DestinationRect) ||
+      (op->Mapping != APPLE_AGX_GDI_MAP_NONE && !rect_ordered(&op->SourceRect)))
+    return APPLE_AGX_GDI_REFUSED_RECT;
+  return 0u;
+}
+
+static unsigned int sub_rect_count(const APPLE_AGX_GDI_CMD *cmd) {
+  switch (cmd->OpCode) {
+  case APPLE_AGX_GDI_OP_BITBLT: return cmd->u.BitBlt.NumSubRects;
+  case APPLE_AGX_GDI_OP_COLORFILL: return cmd->u.ColorFill.NumSubRects;
+  case APPLE_AGX_GDI_OP_ALPHABLEND: return cmd->u.AlphaBlend.NumSubRects;
+  case APPLE_AGX_GDI_OP_STRETCHBLT: return cmd->u.StretchBlt.NumSubRects;
+  case APPLE_AGX_GDI_OP_TRANSPARENTBLT: return cmd->u.TransparentBlt.NumSubRects;
+  case APPLE_AGX_GDI_OP_CLEARTYPE: return cmd->u.ClearType.NumSubRects;
+  default: return 0u;
+  }
+}
+
+/* The command's own bytes; the buffer may end right after its last member. */
+static unsigned int command_bytes(unsigned int opcode) {
+  const unsigned int head = 8u;
+  switch (opcode) {
+  case APPLE_AGX_GDI_OP_BITBLT:
+    return head + sizeof(APPLE_AGX_GDI_CMD_BITBLT);
+  case APPLE_AGX_GDI_OP_COLORFILL:
+    return head + sizeof(APPLE_AGX_GDI_CMD_COLORFILL);
+  case APPLE_AGX_GDI_OP_ALPHABLEND:
+    return head + sizeof(APPLE_AGX_GDI_CMD_ALPHABLEND);
+  case APPLE_AGX_GDI_OP_STRETCHBLT:
+    return head + sizeof(APPLE_AGX_GDI_CMD_STRETCHBLT);
+  case APPLE_AGX_GDI_OP_TRANSPARENTBLT:
+    return head + sizeof(APPLE_AGX_GDI_CMD_TRANSPARENTBLT);
+  case APPLE_AGX_GDI_OP_CLEARTYPE:
+    return head + sizeof(APPLE_AGX_GDI_CMD_CLEARTYPE);
+  default:
+    return head;
+  }
+}
+
+static void refuse(APPLE_AGX_GDI_TRANSLATION *result, unsigned int why,
+                   unsigned int opcode) {
+  ++result->Refused;
+  result->RefusedReason = why;
+  result->RefusedOpCode = opcode;
+}
+
+static int overlaps(const APPLE_AGX_GDI_JOB_OP *op) {
+  return op->Mapping != APPLE_AGX_GDI_MAP_NONE &&
+         op->Source.Va == op->Destination.Va &&
+         op->SourceRect.Left < op->DestinationRect.Right &&
+         op->DestinationRect.Left < op->SourceRect.Right &&
+         op->SourceRect.Top < op->DestinationRect.Bottom &&
+         op->DestinationRect.Top < op->SourceRect.Bottom;
+}
+
+int AppleAgxGdiTranslate(const void *Commands, unsigned int CommandBytes,
+                         APPLE_AGX_GDI_SURFACE_LOOKUP Lookup, void *Opaque,
+                         unsigned int *Cursor, APPLE_AGX_GDI_JOB *Job,
+                         APPLE_AGX_GDI_TRANSLATION *Result) {
+  const unsigned char *bytes = (const unsigned char *)Commands;
+  unsigned int at = 0u, position = 0u;
+  SURFACES surfaces;
+  surfaces.Lookup = Lookup;
+  surfaces.Opaque = Opaque;
+  zero_bytes(Result, sizeof(*Result));
+  Job->Magic = APPLE_AGX_GDI_JOB_MAGIC;
+  Job->OpCount = Job->RectCount = Job->LaunchCount = 0u;
+  while (at < CommandBytes) {
+    const APPLE_AGX_GDI_CMD *cmd = (const APPLE_AGX_GDI_CMD *)(bytes + at);
+    const APPLE_AGX_GDI_JOB_RECT *rects = 0;
+    APPLE_AGX_GDI_JOB_OP *op;
+    unsigned int count, i, why;
+    if (CommandBytes - at < 8u || (cmd->CommandSize & 7u) ||
+        cmd->CommandSize > CommandBytes - at ||
+        cmd->CommandSize < command_bytes(cmd->OpCode)) {
+      refuse(Result, APPLE_AGX_GDI_REFUSED_STREAM,
+             CommandBytes - at < 8u ? 0u : cmd->OpCode);
+      return 1;
+    }
+    at += cmd->CommandSize;
+    if (cmd->OpCode == APPLE_AGX_GDI_OP_ESCAPE) continue;
+    if (!cmd->OpCode || cmd->OpCode > APPLE_AGX_GDI_OP_CLEARTYPE) {
+      if (*Cursor <= position)
+        refuse(Result, APPLE_AGX_GDI_REFUSED_OPCODE, cmd->OpCode);
+      continue;
+    }
+    count = sub_rect_count(cmd);
+    if (count > 0xffffffffu - position) {
+      refuse(Result, APPLE_AGX_GDI_REFUSED_STREAM, cmd->OpCode);
+      return 1;
+    }
+    if (position + count <= *Cursor) { /* finished in an earlier pass */
+      position += count;
+      continue;
+    }
+    i = *Cursor > position ? *Cursor - position : 0u;
+    if (Job->OpCount == APPLE_AGX_GDI_JOB_MAX_OPS ||
+        Job->RectCount == APPLE_AGX_GDI_JOB_MAX_RECTS)
+      return 0;
+    op = &Job->Ops[Job->OpCount];
+    why = describe(cmd, &surfaces, op, &rects);
+    if (!why && !rects) why = APPLE_AGX_GDI_REFUSED_RECT;
+    if (why) {
+      refuse(Result, why, cmd->OpCode);
+      position += count;
+      *Cursor = position;
+      continue;
+    }
+    if (!i && overlaps(op)) ++Result->Overlapped;
+    op->FirstRect = Job->RectCount;
+    for (; i < count; ++i) {
+      APPLE_AGX_GDI_JOB_RECT r = rects[i];
+      unsigned int launches;
+      /* Windows promises rects inside the destination surface; never write
+       * beyond it. */
+      r.Left = max_int(r.Left, 0);
+      r.Top = max_int(r.Top, 0);
+      r.Right = min_int(r.Right, (int)op->Destination.Width);
+      r.Bottom = min_int(r.Bottom, (int)op->Destination.Height);
+      if (r.Left < r.Right && r.Top < r.Bottom) {
+        launches = rect_launches(op, &r);
+        if (!launches || launches > APPLE_AGX_GDI_JOB_MAX_LAUNCHES) {
+          refuse(Result, APPLE_AGX_GDI_REFUSED_SOURCE, cmd->OpCode);
+        } else if (Job->RectCount == APPLE_AGX_GDI_JOB_MAX_RECTS ||
+                   launches > APPLE_AGX_GDI_JOB_MAX_LAUNCHES -
+                                  Job->LaunchCount) {
+          break;
+        } else {
+          Job->Rects[Job->RectCount++] = r;
+          Job->LaunchCount += launches;
+          ++op->RectCount;
+        }
+      }
+      *Cursor = position + i + 1u;
+    }
+    if (op->RectCount) {
+      ++Job->OpCount;
+      Result->OpcodeMask |= 1u << cmd->OpCode;
+    }
+    if (i < count) return 0;
+    ++Result->Commands;
+    position += count;
+  }
+  return 1;
+}
+
+/* ---- The CDM stream ------------------------------------------------------ */
+
+static int arena_valid(const APPLE_AGX_GDI_ARENA *a) {
+  return a && a->Cpu && a->Va && !(a->Va & 0xffffULL) &&
+         a->Bytes >= APPLE_AGX_GDI_ARENA_BYTES && a->Va >= a->UscBase &&
+         a->Va - a->UscBase <= 0xffffffffULL - APPLE_AGX_GDI_ARENA_BYTES;
+}
+
+int AppleAgxGdiArenaInstall(const APPLE_AGX_GDI_ARENA *Arena) {
+  unsigned int k, i;
+  if (!arena_valid(Arena)) return 0;
+  for (k = 0u; k < AppleAgxGdiKernelCount; ++k)
+    if (AppleAgxGdiKernels[k]->BinaryBytes > APPLE_AGX_GDI_KERNEL_SLOT_BYTES)
+      return 0;
+  for (k = 0u; k < AppleAgxGdiKernelCount; ++k)
+    for (i = 0u; i < AppleAgxGdiKernels[k]->BinaryBytes; ++i)
+      Arena->Cpu[k * APPLE_AGX_GDI_KERNEL_SLOT_BYTES + i] =
+          AppleAgxGdiKernels[k]->Binary[i];
+  return 1;
+}
+
+int AppleAgxGdiJobValidate(const APPLE_AGX_GDI_ARENA *Arena,
+                           const APPLE_AGX_GDI_JOB *Job) {
+  unsigned int o, i, launches = 0u, rects = 0u;
+  if (!arena_valid(Arena) || !Job || Job->Magic != APPLE_AGX_GDI_JOB_MAGIC ||
+      !Job->OpCount || Job->OpCount > APPLE_AGX_GDI_JOB_MAX_OPS ||
+      Job->RectCount > APPLE_AGX_GDI_JOB_MAX_RECTS)
+    return 0;
+  for (o = 0u; o < Job->OpCount; ++o) {
+    const APPLE_AGX_GDI_JOB_OP *op = &Job->Ops[o];
+    const unsigned int bytes =
+        op->Kernel == AppleAgxGdiKernelIdCopy8 ? 1u : 4u;
+    if (op->Kernel >= AppleAgxGdiKernelCount || op->FirstRect != rects ||
+        !op->RectCount || op->RectCount > Job->RectCount - rects ||
+        op->Mapping > APPLE_AGX_GDI_MAP_COMBINE ||
+        !rect_ordered(&op->DestinationRect) ||
+        !surface_valid(&op->Destination) ||
+        op->Destination.BytesPerPixel != bytes ||
+        (op->Mapping != APPLE_AGX_GDI_MAP_NONE &&
+         (!rect_ordered(&op->SourceRect) || !surface_valid(&op->Source) ||
+          op->Source.BytesPerPixel != bytes)))
+      return 0;
+    for (i = 0u; i < op->RectCount; ++i) {
+      const unsigned int n = rect_launches(op, &Job->Rects[rects + i]);
+      if (!n || n > APPLE_AGX_GDI_JOB_MAX_LAUNCHES - launches) return 0;
+      launches += n;
+    }
+    rects += op->RectCount;
+  }
+  return rects == Job->RectCount && launches == Job->LaunchCount;
+}
+
+/* Arguments of launch number `part` of a rect. */
+static void write_arguments(const APPLE_AGX_GDI_JOB_OP *op,
+                            const APPLE_AGX_GDI_JOB_RECT *r, unsigned int part,
+                            unsigned char *args) {
+  const APPLE_AGX_GDI_JOB_RECT *sr = &op->SourceRect, *dr = &op->DestinationRect;
+  unsigned int parameters[6], i;
+  put_arg(args, APPLE_AGX_GDI_ARG_SRC, (unsigned int)op->Source.Va);
+  put_arg(args, APPLE_AGX_GDI_ARG_SRC + 2u, (unsigned int)(op->Source.Va >> 32));
+  put_arg(args, APPLE_AGX_GDI_ARG_DST, (unsigned int)op->Destination.Va);
+  put_arg(args, APPLE_AGX_GDI_ARG_DST + 2u,
+          (unsigned int)(op->Destination.Va >> 32));
+  put_arg(args, APPLE_AGX_GDI_ARG_SRC_PITCH, op->Source.Pitch);
+  put_arg(args, APPLE_AGX_GDI_ARG_DST_PITCH, op->Destination.Pitch);
+  put_arg(args, APPLE_AGX_GDI_ARG_LEFT, (unsigned int)r->Left);
+  put_arg(args, APPLE_AGX_GDI_ARG_TOP, (unsigned int)r->Top);
+  put_arg(args, APPLE_AGX_GDI_ARG_WIDTH,
+          op->Skip ? 0u : extent(r->Left, r->Right));
+  put_arg(args, APPLE_AGX_GDI_ARG_HEIGHT,
+          op->Skip ? 0u : extent(r->Top, r->Bottom));
+  for (i = 0u; i < 2u; ++i) {
+    const unsigned int at = i ? APPLE_AGX_GDI_ARG_ROW : APPLE_AGX_GDI_ARG_COLUMN;
+    const int s0 = i ? sr->Top : sr->Left, s1 = i ? sr->Bottom : sr->Right;
+    const int d0 = i ? dr->Top : dr->Left, d1 = i ? dr->Bottom : dr->Right;
+    const int from = i ? r->Top : r->Left;
+    AXIS axis;
+    zero_bytes(&axis, sizeof(axis));
+    if (op->Mapping == APPLE_AGX_GDI_MAP_OFFSET) {
+      axis.B = (unsigned int)(from - d0 + s0);
+    } else if (op->Mapping != APPLE_AGX_GDI_MAP_NONE) {
+      const unsigned int source = extent(s0, s1), target = extent(d0, d1);
+      const unsigned int start = (unsigned int)(from - d0);
+      const int mirrored = (int)((op->Mirror >> i) & 1u);
+      if (op->Mapping == APPLE_AGX_GDI_MAP_COMBINE &&
+          ((op->Parameters[1] >> i) & 1u))
+        axis_map(&axis, source, 0u, target, start, s0, s1, mirrored);
+      else
+        axis_map(&axis, 2ULL * source, source, 2ULL * target, start, s0, s1,
+                 mirrored);
+    }
+    put_arg(args, at, axis.B);
+    put_arg(args, at + 2u, axis.Q);
+    put_arg(args, at + 4u, axis.R0);
+    put_arg(args, at + 6u, axis.R);
+    put_arg(args, at + 8u, axis.Den);
+    put_arg(args, at + 10u, axis.Sign);
+  }
+  zero_bytes(parameters, sizeof(parameters));
+  for (i = 0u; i < 4u; ++i) parameters[i] = op->Parameters[i];
+  if (op->Mapping == APPLE_AGX_GDI_MAP_COMBINE) {
+    parameters[3] = combine_rows(op);
+    parameters[2] = part * parameters[3];
+  }
+  if (op->Table) {
+    parameters[0] = (unsigned int)op->Table;
+    parameters[1] = (unsigned int)(op->Table >> 32);
+  }
+  for (i = 0u; i < 6u; ++i)
+    put_arg(args, APPLE_AGX_GDI_ARG_P0 + 2u * i, parameters[i]);
+}
+
+/* The argument block at u0, the kernel's constants, the program. */
+static unsigned int usc_words(const APPLE_AGX_GDI_ARENA *a, unsigned int kernel,
+                              unsigned long long args_va, unsigned char *out) {
+  const APPLE_AGX_GDI_KERNEL *k = AppleAgxGdiKernels[kernel];
+  const unsigned long long kernel_va =
+      a->Va + kernel * APPLE_AGX_GDI_KERNEL_SLOT_BYTES;
+  APPLE_AGX_USC_PROGRAM program;
+  unsigned int used, n, range;
+  used = AppleAgxUscUniform(out, USC_IN_BLOCK, 0u, APPLE_AGX_GDI_ARG_HALFS,
+                            args_va);
+  if (!used) return 0u;
+  for (range = 0u; range * 64u < k->RodataHalfs; ++range) {
+    const unsigned int halfs = k->RodataHalfs - range * 64u;
+    n = AppleAgxUscUniform(out + used, USC_IN_BLOCK - used,
+                           k->RodataBaseUniform + range * 64u,
+                           halfs > 64u ? 64u : halfs,
+                           kernel_va + k->RodataOffset + range * 128u);
+    if (!n) return 0u;
+    used += n;
+  }
+  program.CodeOffset = (unsigned int)(kernel_va + k->MainOffset - a->UscBase);
+  program.PreambleOffset = k->PreambleGprs ?
+      (unsigned int)(kernel_va + k->PreambleOffset - a->UscBase) : 0u;
+  program.Gprs = k->Gprs;
+  program.SharedBytes = 0u;
+  n = AppleAgxUscProgram(out + used, USC_IN_BLOCK - used, &program);
+  return n ? used + n : 0u;
+}
+
+int AppleAgxGdiJobBuild(const APPLE_AGX_GDI_ARENA *Arena,
+                        const APPLE_AGX_GDI_JOB *Job,
+                        APPLE_AGX_GDI_BUILT_JOB *Built) {
+  unsigned int words[APPLE_AGX_CDM_LAUNCH_WORDS + APPLE_AGX_CDM_BARRIER_WORDS];
+  unsigned int o, i, part, n, w, launch = 0u, at = APPLE_AGX_GDI_STREAM_OFFSET;
+  if (!Built || !AppleAgxGdiJobValidate(Arena, Job)) return 0;
+  for (o = 0u; o < Job->OpCount; ++o) {
+    const APPLE_AGX_GDI_JOB_OP *op = &Job->Ops[o];
+    const APPLE_AGX_GDI_KERNEL *k = AppleAgxGdiKernels[op->Kernel];
+    for (i = 0u; i < op->RectCount; ++i) {
+      const APPLE_AGX_GDI_JOB_RECT *r = &Job->Rects[op->FirstRect + i];
+      const unsigned int parts = rect_launches(op, r);
+      for (part = 0u; part < parts; ++part, ++launch) {
+        const unsigned int block = APPLE_AGX_GDI_BLOCKS_OFFSET +
+            launch * APPLE_AGX_GDI_BLOCK_BYTES;
+        APPLE_AGX_CDM_DISPATCH dispatch;
+        zero_bytes(Arena->Cpu + block, APPLE_AGX_GDI_BLOCK_BYTES);
+        write_arguments(op, r, part, Arena->Cpu + block);
+        if (!usc_words(Arena, op->Kernel, Arena->Va + block,
+                       Arena->Cpu + block + USC_IN_BLOCK))
+          return 0;
+        dispatch.UniformHalfs = k->PushCount;
+        dispatch.PreshaderGprs = k->PreambleGprs;
+        dispatch.TextureStates = 8u; /* as Mesa's precompiled kernels */
+        dispatch.SamplerStates = 1u;
+        dispatch.PipelineOffset = (unsigned int)(Arena->Va + block +
+            USC_IN_BLOCK - Arena->UscBase);
+        dispatch.Global[0] = (extent(r->Left, r->Right) +
+            APPLE_AGX_GDI_LOCAL_X - 1u) / APPLE_AGX_GDI_LOCAL_X *
+            APPLE_AGX_GDI_LOCAL_X;
+        dispatch.Global[1] = (extent(r->Top, r->Bottom) +
+            APPLE_AGX_GDI_LOCAL_Y - 1u) / APPLE_AGX_GDI_LOCAL_Y *
+            APPLE_AGX_GDI_LOCAL_Y;
+        dispatch.Global[2] = 1u;
+        dispatch.Local[0] = APPLE_AGX_GDI_LOCAL_X;
+        dispatch.Local[1] = APPLE_AGX_GDI_LOCAL_Y;
+        dispatch.Local[2] = 1u;
+        n = AppleAgxCdmLaunch(words, APPLE_AGX_CDM_LAUNCH_WORDS, &dispatch);
+        if (!n) return 0;
+        n += AppleAgxCdmBarrier(words + n, APPLE_AGX_CDM_BARRIER_WORDS);
+        for (w = 0u; w < n; ++w, at += 4u) put32(Arena->Cpu + at, words[w]);
+      }
+    }
+  }
+  /* The end excludes the terminator (agx_flush_compute). */
+  Built->CdmStreamEnd = Arena->Va + at;
+  n = AppleAgxCdmTerminate(words, APPLE_AGX_CDM_TERMINATE_WORDS);
+  for (w = 0u; w < n; ++w, at += 4u) put32(Arena->Cpu + at, words[w]);
+  Built->CdmStreamBase = Arena->Va + APPLE_AGX_GDI_STREAM_OFFSET;
+  Built->PreemptionVa = Arena->Va + APPLE_AGX_GDI_PREEMPT_OFFSET;
+  Built->PreemptionBytes = APPLE_AGX_GDI_PREEMPT_BYTES;
+  Built->Launches = launch;
+  return launch == Job->LaunchCount;
+}

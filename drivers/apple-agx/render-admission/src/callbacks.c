@@ -25,8 +25,19 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiNotifyAcpiEvent(
   return STATUS_NOT_SUPPORTED;
 }
 
-FAIL2(AdmissionDdiQueryInterface, PVOID, MiniportDeviceContext,
-      PQUERY_INTERFACE, QueryInterface)
+/* C1: DXGK_BRIGHTNESS_INTERFACE v1/v2 when the broker advertises
+ * CAP_BRIGHTNESS on a started device (brightness_windows.c); every other
+ * interface is refused.  Each request (GUID, Size, Version, DeviceUid) and
+ * its answer is recorded in Wom1QueryInterface.  PASSIVE_LEVEL
+ * (dispmprt.h). */
+_Use_decl_annotations_ NTSTATUS AdmissionDdiQueryInterface(
+    PVOID MiniportDeviceContext, PQUERY_INTERFACE QueryInterface) {
+  ADMISSION_CONTEXT *context = (ADMISSION_CONTEXT *)MiniportDeviceContext;
+  NTSTATUS status = AdmissionBrightnessQueryInterface(context, QueryInterface);
+
+  AdmissionRecordQueryInterface(context, QueryInterface, status);
+  return status;
+}
 
 _Use_decl_annotations_ VOID AdmissionDdiControlEtwLogging(
     BOOLEAN Enable, ULONG Flags, UCHAR Level) {
@@ -584,6 +595,9 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiCreateContext(
      * arena is made here, before this context submits anything. */
     if (Args->Flags.VirtualAddressing && !systemOrGdi)
       (void)AdmissionGpuvaG3EnsurePresentArena(context);
+    if (Args->Flags.VirtualAddressing && Args->Flags.GdiContext &&
+        adapter->GdiAccel != 0u)
+      (void)AdmissionGpuvaG3EnsureGdiArena(context);
   }
 #endif
 

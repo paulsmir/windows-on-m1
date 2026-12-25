@@ -814,6 +814,7 @@ _Use_decl_annotations_ NTSTATUS AdmissionDdiSetVidPnSourceVisibility(
           context, SetVidPnSourceVisibility->Visible ? TRUE : FALSE)))
     return STATUS_DEVICE_HARDWARE_ERROR;
   context->SourceVisible = SetVidPnSourceVisibility->Visible ? TRUE : FALSE;
+  AdmissionScanoutColorTestRefresh(context);
   InterlockedIncrement(&context->DisplayModes.VisibilityCalls);
   InterlockedExchange(&context->DisplayModes.LastVisible,
                       context->SourceVisible ? 1 : 0);

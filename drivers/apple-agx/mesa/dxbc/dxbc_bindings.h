@@ -36,6 +36,15 @@ enum dxbc_binding_kind {
  * through a bindless handle marked DXBC_HEAP_HANDLE_MARK. */
 #define DXBC_BINDING_HEAP 2u
 #define DXBC_BINDING_HEAP_RANGES 0x80000000u
+/* SM 6.6 dynamic resources (ResourceDescriptorHeap/SamplerDescriptorHeap): a
+ * heap range no root signature names; its first register is entry 0 of the
+ * bound CBV/SRV/UAV (or sampler) heap. space and reg are UINT32_MAX. */
+#define DXBC_BINDING_DIRECT 4u
+/* binding tier 3 and dynamic resources: with DXBC_BINDING_HEAP_RANGES in the
+ * CBV limit the DXIL frontend also places CBV ranges in the heap. A heap CBV
+ * is read through the texture descriptor of its heap form, one R32G32B32A32
+ * texel per constant register, so whoever sets the flag must also have the
+ * CBVs written with that form. */
 /* C65: a caller sets DXBC_BINDING_MINMAX in the sampler limit to emulate
  * min/max reduction filtering for heap samplers (dxbc_minmax.h); without it
  * a heap sample keeps the standard filter and no emulation code (the

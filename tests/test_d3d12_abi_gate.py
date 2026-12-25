@@ -82,7 +82,10 @@ class D3d12AbiGate(unittest.TestCase):
                       'D3D12DDICAPS_TYPE_0073_SUPPORT_BATCHED_MARKERS',
                       # EXP1870: the R2+ forms of the C21 layout registry
                       'D3D12DDICAPS_TYPE_0022_TEXTURE_LAYOUT', 'D3D12DDICAPS_TYPE_0022_SWIZZLE_PATTERN',
-                      'D3D12DDICAPS_TYPE_0074_PROTECTED_RESOURCE_SESSION_TYPE_COUNT'})
+                      'D3D12DDICAPS_TYPE_0074_PROTECTED_RESOURCE_SESSION_TYPE_COUNT',
+                      # interface 0094: nothing in them is supported (all zero)
+                      'D3D12DDICAPS_TYPE_OPTIONS_0090', 'D3D12DDICAPS_TYPE_OPTIONS_0091',
+                      'D3D12DDICAPS_TYPE_OPTIONS_0093'})
         # C44: SM 6.0 and the R1 interface by default since EXP1865;
         # APPLE_AGX_D3D12_SM6=0 is the only way back to 0003/SM 5.1
         gate = source[source.index('static bool ShaderModel6Enabled() {'):]
@@ -112,9 +115,11 @@ class D3d12AbiGate(unittest.TestCase):
             self.assertIn(f'case DXGI_FORMAT_{fmt}:', typed, fmt)
         self.assertIn('if (TypedUavLoadFormat(format)) *support |= D3D12DDI_FORMAT_SUPPORT_UAV_READS;', source)
         # nothing optional is claimed beyond resource binding tier 2 (C47: heap
-        # ranges for SRVs, UAVs and samplers)
-        self.assertIn('d.ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_2;', caps)
-        for claim in ('D3D12DDI_RESOURCE_BINDING_TIER_3', 'D3D12DDI_RESOURCE_HEAP_TIER_2',
+        # ranges for SRVs, UAVs and samplers); tier 3 only where constant
+        # buffer ranges read the heap too (DirectHeaps, interface 0094)
+        self.assertIn('d.ResourceBindingTier = DirectHeaps() ? D3D12DDI_RESOURCE_BINDING_TIER_3 : D3D12DDI_RESOURCE_BINDING_TIER_2;', caps)
+        self.assertEqual(caps.count('D3D12DDI_RESOURCE_BINDING_TIER_3'), 1)
+        for claim in ('D3D12DDI_RESOURCE_HEAP_TIER_2',
                       'Doubles = TRUE', 'ROVs = TRUE', 'D3D12DDI_TILED_RESOURCES_TIER_3',
                       'D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_2'):
             self.assertNotIn(claim, caps)
@@ -688,7 +693,7 @@ class D3d12AbiGate(unittest.TestCase):
         self.assertIn('ReplayDraw(owner, command.draw, DrawOptionalBinds(command.draw, pending), draw_scratch);', replay_loop)
         self.assertIn('pending = {};', replay_loop)
         self.assertIn('"measure-d3d12-draw"', draw)
-        self.assertIn('memcpy(draw.vb, list->vb, sizeof(draw.vb));', draw)
+        self.assertIn('if (!pso->vb_packed) memcpy(draw.vb, list->vb, sizeof(draw.vb));', draw)
         self.assertIn('AgxD3d12OwnerDraw(', fn('static __declspec(noinline) HRESULT ReplayDraw('))
         # recorded commands share storage
         self.assertIn('    union {\n        AgxD3d12Copy copy;', source)

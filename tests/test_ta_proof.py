@@ -520,8 +520,10 @@ class Wiring(unittest.TestCase):
         replay = d[d.index('HRESULT ReplayDispatch('):]
         replay = replay[:replay.index('\n}\n')]
         self.assertLess(replay.index('AgxD3d12OwnerJobTaTableReads();'), replay.index('SetStageHeap('))
-        # a heap table holds no CBV the walk could skip in silence
-        self.assertIn('if (binding.kind == DXBC_BINDING_CBV || slot >= kHeapRanges) return 5u;', d)
+        # a heap table holds no CBV the walk could skip in silence; with
+        # binding tier 3 the walk takes CBVs too
+        self.assertIn('if ((binding.kind == DXBC_BINDING_CBV && !DirectHeaps()) || slot >= kHeapRanges) return 5u;', d)
+        self.assertIn('!(live && view->kind == kDescriptorCbv)) || !view->heap) continue;', d)
 
     def test_resolve_scope(self):
         o = OWNER.read_text()
