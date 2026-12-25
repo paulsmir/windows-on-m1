@@ -57,6 +57,8 @@ static void AdmissionUmdDiagnostic(const char *stage,HRESULT,const UINT *v,UINT 
  if(!strcmp(stage,"measure-d3d12-descriptor-heap-destroy")){assert(n==7);memcpy(destroyed,v,sizeof(destroyed));++destructions;}
  if(!strcmp(stage,"measure-d3d12-descriptor-heap-blocks")){assert(n==4);memcpy(grown,v,sizeof(grown));++growths;}}
 static UINT64 PsoClock(){return 0;} static UINT PsoMicroseconds(UINT64,UINT64){return 7;}
+struct AGX_D3D12_BUFFER {void *Resource;};static AGX_D3D12_BUFFER HeapBuffer(const AgxD3d12Heap *h){return {h->native};}
+static void *labelled;static void AgxD3d12OwnerLabelDescriptorHeap(AGX_D3D12_OWNER *,const AGX_D3D12_BUFFER *b){assert(b->Resource);labelled=b->Resource;}
 /* CREATE */
 /* The receipt that decides whether a heap should back only its written blocks: a block counts once, a copy counts
  * every block it crosses, null views do not count as filled, and nothing is counted without the trace. */
@@ -87,7 +89,7 @@ int main(){
   assert(CreateDescriptorHeap({&d},&a,{&h})==S_OK);UINT64 logical=UINT64(count)*DescriptorBytes(type);
   bool visible=(flags & D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)!=0;
   bool guard=visible && type<2 && !strcmp(env,"1");
-  assert(h.descriptors==count);
+  assert(h.descriptors==count);assert(!visible || labelled==h.memory.native);
   assert(static_cast<const BYTE *>(h.cpu)[0]==0); /* recycled BOs must start null */
   assert(shadow_allocations==unsigned(!visible || !cached));
   if(visible && cached) {assert(h.cpu==h.memory.native && !h.memory.mirror && d.mirrored_count==UINT(tier3 && type==0));}

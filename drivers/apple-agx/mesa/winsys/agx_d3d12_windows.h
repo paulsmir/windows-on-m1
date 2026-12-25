@@ -152,6 +152,7 @@ HRESULT AgxD3d12OwnerCreateBuffer(AGX_D3D12_OWNER *Owner, unsigned long long Byt
                                   AGX_D3D12_BUFFER *Buffer);
 /* rc99: mark the BOs created next as READBACK-heap storage (native
  * readback reserve). Hold AgxD3d12OwnerLock from TRUE to FALSE. */
+void AgxD3d12OwnerLabelDescriptorHeap(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer);
 void AgxD3d12OwnerSetReadbackIntent(AGX_D3D12_OWNER *Owner, BOOL Readback);
 /* Receipt-only persistent pointer and API MapHeap/UnmapHeap observations. */
 void AgxD3d12OwnerRecordHeapMap(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer, BOOL Map);

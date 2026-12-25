@@ -28,6 +28,7 @@ extern void (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);
 #endif
 void (*AgxWin32BoTimeHook)(unsigned mib, unsigned cls, unsigned create_us, unsigned bind_us, unsigned associate_us);
 void (*AgxWin32BoPressureHook)(unsigned attempts, unsigned waits, unsigned us, unsigned pages, unsigned served);
+void (*AgxWin32BoKindsHook)(const unsigned values[2*AgxWin32KindCount]);
 /* BO census (receipt-only; agx_win32_asahi_bo.h). Defined in every build. */
 unsigned (*AgxWin32BoCensusHook)(unsigned event, uint32_t *values, unsigned count);
 #include <stdarg.h>
@@ -397,6 +398,36 @@ static int cache_in_flight(const AGX_WIN32_ASAHI_BACKEND *b,const struct windows
       if(b->Gpuva.Older[k].Handles[i]==bo->Gpuva.Allocation) return 1;
   return 0;
 }
+static unsigned bo_kind(const struct windows_bo *bo) {
+  static const struct { const char *Label; unsigned Kind; } labels[]={
+    {"GPU indirect VDM",AgxWin32KindStream},{"GPU indirect USC",AgxWin32KindStream},
+    {AGX_WIN32_LABEL_UPLOAD_RING,AgxWin32KindUploadRing},
+    {AGX_WIN32_LABEL_DESCRIPTOR_HEAP,AgxWin32KindDescriptors},
+    /* agx_resource_create_with_modifiers labels a resource by its first bind */
+    {"Index buffer",AgxWin32KindBuffer},{"Vertex buffer",AgxWin32KindBuffer},
+    {"Texture",AgxWin32KindTexture},{"Render target",AgxWin32KindTexture},
+    {"Depth/stencil buffer",AgxWin32KindTexture},{"Shader image",AgxWin32KindTexture}};
+  if(bo->Cached) return AgxWin32KindRetired;
+  if(bo->Base.flags&AGX_BO_EXEC) return AgxWin32KindShader;
+  for(unsigned i=0;bo->Base.label && i<sizeof(labels)/sizeof(labels[0]);++i)
+    if(!strcmp(bo->Base.label,labels[i].Label)) return labels[i].Kind;
+  return AgxWin32KindOther;
+}
+static void refusal_kinds(AGX_WIN32_ASAHI_BACKEND *b) {
+  APPLE_AGX_U64 bytes[2*AgxWin32KindCount]={0};
+  unsigned values[2*AgxWin32KindCount];
+  if(!AgxWin32BoKindsHook || b->RefusalKinds>=AGX_WIN32_REFUSAL_KINDS) return;
+  ++b->RefusalKinds;
+  for(APPLE_AGX_U32 i=0;i<b->HandleMapCap;++i) {
+    const struct windows_bo *bo=(const struct windows_bo *)b->HandleMap[i];
+    if(!bo || bo->Virtual) continue;
+    const unsigned kind=bo_kind(bo);
+    bytes[2*kind]+=bo->Base.size;
+    if(!cache_in_flight(b,bo)) bytes[2*kind+1]+=bo->Base.size;
+  }
+  for(unsigned i=0;i<2*AgxWin32KindCount;++i) values[i]=(unsigned)(bytes[i]>>10);
+  AgxWin32BoKindsHook(values);
+}
 /* Cache[] is kept in release order, oldest first. A refused dispose leaves
  * the BO for AgxWin32AsahiCollect, as cache_flush does. */
 static void cache_evict_oldest(AGX_WIN32_ASAHI_BACKEND *b) {
@@ -616,6 +647,7 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
    * backend fault must keep the fail-closed path. */
   unsigned attempts=0,waits=0;
   if(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live) {
+    refusal_kinds(b);
     /* From here: the kernel may have waited two seconds before it refused. */
     const int64_t refused=os_time_get_nano(),deadline=refused+
         (refused<b->CreateShortUntil ? AGX_WIN32_CREATE_RETRY_SHORT_NS : AGX_WIN32_CREATE_RETRY_NS);

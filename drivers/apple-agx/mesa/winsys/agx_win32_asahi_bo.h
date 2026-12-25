@@ -26,6 +26,26 @@
  * follows. That bounds one creation, not a row of them: about seven refusals in
  * a row pass the 5 s after which Windows calls a window hung. */
 #define AGX_WIN32_CREATE_RETRY_NS 500000000ll
+/* What the BOs of this backend are when a creation is refused, before anything
+ * is given back (receipt, the first AGX_WIN32_REFUSAL_KINDS refusals). Labels
+ * tell them apart, so nothing is counted on the way there. Virtual BOs own no
+ * memory of their size and are left out. */
+#define AGX_WIN32_REFUSAL_KINDS 4u
+#define AGX_WIN32_LABEL_UPLOAD_RING "Upload ring"
+#define AGX_WIN32_LABEL_DESCRIPTOR_HEAP "Descriptor heap"
+enum {
+  AgxWin32KindRetired,     /* the cache of released BOs */
+  AgxWin32KindStream,      /* geometry stream outputs: idle ones are the spares */
+  AgxWin32KindUploadRing,
+  AgxWin32KindDescriptors, /* shader-visible descriptor heaps */
+  AgxWin32KindShader,      /* shader code and its open pack */
+  AgxWin32KindBuffer,      /* heaps and buffers of the application */
+  AgxWin32KindTexture,     /* textures and targets of the application */
+  AgxWin32KindOther,       /* command pools and small buffers of the driver */
+  AgxWin32KindCount
+};
+/* values: {KiB, KiB of those no submission in flight names} of each kind */
+extern void (*AgxWin32BoKindsHook)(const unsigned values[2*AgxWin32KindCount]);
 #define AGX_WIN32_CREATE_RETRY_SHORT_NS 100000000ll
 #define AGX_WIN32_CREATE_SHORT_WINDOW_NS 5000000000ll
 #define AGX_WIN32_BO_CACHE_BYTES (64ull << 20)
@@ -123,6 +143,7 @@ typedef struct {
    * drain that makes room (AgxWin32AsahiDrainPendingVa). */
   int RefusedRelease;
   int64_t CreateShortUntil; /* AGX_WIN32_CREATE_RETRY_SHORT_NS applies until then */
+  unsigned RefusalKinds; /* AgxWin32BoKindsHook receipts written */
   /* C53 B1/B4: distinct backing BOs of live virtual BOs -- an upper bound
    * on the references a submission adds by expanding them. */
   APPLE_AGX_U32 VirtualBackingRefs;

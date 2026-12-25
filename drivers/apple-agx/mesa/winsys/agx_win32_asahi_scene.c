@@ -499,6 +499,9 @@ APPLE_AGX_U64 AgxWin32AsahiBufferGpuAddress(struct pipe_resource *resource) {
   struct agx_resource *native=agx_resource(resource);
   return native->bo ? agx_map_gpu(native) : 0;
 }
+void AgxWin32AsahiResourceLabel(struct pipe_resource *resource,const char *label) {
+  if(resource && agx_resource(resource)->bo) agx_resource(resource)->bo->label=label;
+}
 /* rc110 receipt-only: {tiling (ail_tiling: 0 linear, 1 GPU tiled), bit 4 the
  * layout is compressed (ail_layout.compressed), bit 5 the modifier is the
  * compressed one, bits 8.. the layout size in KiB} of a created resource, so

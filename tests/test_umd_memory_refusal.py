@@ -282,6 +282,11 @@ class MemoryRefusal(unittest.TestCase):
             self.assertIsNone(old2[0]['state'])
             self.assertEqual(old2[0]['system'],first['system'])
             self.assertEqual(decoder.decode('\n'.join(reversed(lines))),decoded)
+            row='measure-bo-kinds hr=0x8007000e pid=7 tid=8 session=1 qpc=9 '+' '.join('%08x'%n for n in range(16))+'\n'
+            seen=decoder.kinds(run.stdout+row)
+            self.assertEqual([seen[0]['pid'],seen[0]['kinds']['stream'],seen[0]['kinds']['other_driver']],
+                             [7,dict(kib=2,idle_kib=3),dict(kib=14,idle_kib=15)])
+            self.assertEqual(decoder.decode(run.stdout+row),decoded)
             other=run.stdout.replace('pid=7','pid=17')
             self.assertEqual(len(decoder.decode(run.stdout+other)),8)
             script=ROOT/'tools/decode_umd_memory.py'

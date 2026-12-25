@@ -737,6 +737,11 @@ static void owner_bo_pressure(unsigned attempts, unsigned waits, unsigned us, un
   const UINT values[] = {attempts, waits, us, pages, served};
   AdmissionUmdDiagnostic("measure-bo-pressure-wait", S_OK, values, 5u);
 }
+/* measure-bo-kinds {KiB, idle KiB} of each AgxWin32Kind*, at a refused creation before memory is given back
+ * (tools/decode_umd_memory.py) */
+static void owner_bo_kinds(const unsigned values[2 * AgxWin32KindCount]) {
+  AdmissionUmdDiagnostic("measure-bo-kinds", E_OUTOFMEMORY, values, 2u * AgxWin32KindCount);
+}
 extern "C" void (*AgxWin32GpuOnlyMapHook)(unsigned token, unsigned flags);
 static void owner_gpu_only_map(unsigned token, unsigned flags) {
   const UINT values[] = {token, 0u, flags};
@@ -2093,6 +2098,7 @@ static void create_upload_ring(AGX_D3D12_OWNER *owner) {
   }
   if (status && resource) AgxWin32AsahiResourceRelease(&resource);
   if (!status) {
+    AgxWin32AsahiResourceLabel(resource, AGX_WIN32_LABEL_UPLOAD_RING);
     owner->UploadRingResource = resource;
     owner->UploadRing.Cpu = static_cast<unsigned char *>(cpu);
     owner->UploadRing.Disabled = 0u;
@@ -2253,6 +2259,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
     (void)InitOnceExecuteOnce(&owner_wait_once, owner_wait_init, NULL, NULL);
     AgxWin32BoTimeHook = owner_bo_time;
     AgxWin32BoPressureHook = owner_bo_pressure;
+    AgxWin32BoKindsHook = owner_bo_kinds;
     AgxWin32GpuOnlyMapHook = owner_gpu_only_map;
     AgxWin32TileLayoutHook = owner_tile_layout;
     AgxWin32BatchDepsHook = owner_batch_deps;
@@ -2315,6 +2322,12 @@ extern "C" HRESULT AgxD3d12OwnerCreateBuffer(AGX_D3D12_OWNER *owner, unsigned lo
   buffer->Bytes = bytes;
   owner_cpu_pointer(owner, buffer, AdmissionCpuOwnerPointer);
   return S_OK;
+}
+
+/* for the refusal receipt measure-bo-kinds */
+extern "C" void AgxD3d12OwnerLabelDescriptorHeap(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *buffer) {
+  OwnerLock lock(owner);
+  AgxWin32AsahiResourceLabel(static_cast<struct pipe_resource *>(buffer->Resource), AGX_WIN32_LABEL_DESCRIPTOR_HEAP);
 }
 
 /* rc99: the BOs created while the intent is set are READBACK-heap storage

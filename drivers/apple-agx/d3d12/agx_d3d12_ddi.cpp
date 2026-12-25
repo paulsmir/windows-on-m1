@@ -4131,6 +4131,12 @@ static HRESULT APIENTRY CreateDescriptorHeap(D3D12DDI_HDEVICE handle, const D3D1
             static_cast<UINT>(begin), static_cast<UINT>(begin >> 32), static_cast<UINT>(end), static_cast<UINT>(end >> 32)};
         AdmissionUmdDiagnostic("measure-d3d12-descriptor-guard", hr, receipt, ARRAYSIZE(receipt));
     }
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (SUCCEEDED(hr) && heap->memory.native) {
+        const AGX_D3D12_BUFFER buffer = HeapBuffer(&heap->memory);
+        AgxD3d12OwnerLabelDescriptorHeap(static_cast<AGX_D3D12_OWNER *>(device->owner), &buffer);
+    }
+#endif
     /* {type, descriptors, flags, visible, KiB, KiB of the shadow's address range, us} */
     const UINT receipt[] = {heap->type, heap->descriptors, static_cast<UINT>(arg->Flags), heap->gpuva != 0,
                             DescriptorHeapKib(heap), heap->memory.mirror ? DescriptorHeapKib(heap) : 0u,
