@@ -1961,6 +1961,9 @@ struct Query
    bool shadow_stale;
    /* EXP1037: client-format CPU views of lowered textures (Resource.cpp). */
    void *client_maps;
+   /* The format the runtime knows a blt swap chain's window surface by, where
+    * Format is that of its 8-bit storage; UNKNOWN for every other resource. */
+   DXGI_FORMAT runtime_format;
    Device *owner_device;
    ULONGLONG owner_cookie;
    ULONG device_generation;
@@ -4979,6 +4982,28 @@ AgxD3d10ClientFormat(const Resource *resource)
    return client != resource->resource->format ? client : PIPE_FORMAT_NONE;
 }
 
+/* CPU data for a window surface arrives in the runtime's format, which has
+ * other bits than the 8-bit storage when it is half float or 10-bit. The other
+ * formats of such a surface (sRGB, X8) share the storage's bytes. */
+static bool
+AgxD3d10WindowSurfaceUpload(const Resource *resource, enum pipe_format *client,
+                            enum pipe_format *stored)
+{
+   switch (resource->presentation ? resource->runtime_format : DXGI_FORMAT_UNKNOWN) {
+   case DXGI_FORMAT_R16G16B16A16_FLOAT: *client = PIPE_FORMAT_R16G16B16A16_FLOAT; break;
+   case DXGI_FORMAT_R10G10B10A2_UNORM: *client = PIPE_FORMAT_R10G10B10A2_UNORM; break;
+   default: return false;
+   }
+   *stored = AgxD3d10PresentedStorageFormat(resource->Format, resource->runtime_format);
+   static volatile LONG receipts;
+   if (!receipts && InterlockedIncrement(&receipts) == 1) {
+      const UINT values[4] = {(UINT)resource->runtime_format, (UINT)resource->Format,
+         resource->resource->width0, resource->resource->height0};
+      AgxD3d10WindowsDiagnostic("measure-window-surface-upload", S_OK, values, 4u);
+   }
+   return true;
+}
+
 static HRESULT
 AgxD3d10ClientMapBegin(Resource *resource, UINT SubResource, void *target,
                        const struct pipe_transfer *transfer, unsigned width,
@@ -5507,6 +5532,8 @@ AgxD3d10ResourceWithinRequiredLimits(
       pResource->Format = (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) ?
          pCreateResource->Format : (DXGI_FORMAT)AgxD3d10WindowsPresentationFormat(
             pResource->presentation);
+      if (!(pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT))
+         pResource->runtime_format = pCreateResource->Format;
       pResource->MipLevels = 1;
       pResource->NumSubResources = 1;
       return;
@@ -6318,9 +6345,11 @@ AgxD3d10ResourceWithinRequiredLimits(
       SetError(hDevice, E_OUTOFMEMORY);
       return;
    }
-   enum pipe_format client = AgxD3d10ClientFormat(resource);
+   enum pipe_format client = AgxD3d10ClientFormat(resource), stored = dst->format;
+   if (client == PIPE_FORMAT_NONE)
+      AgxD3d10WindowSurfaceUpload(resource, &client, &stored);
    for (int z = 0; client != PIPE_FORMAT_NONE && z < box.depth; ++z) {
-      if (!util_format_translate(dst->format,
+      if (!util_format_translate(stored,
              (uint8_t *)map + z * transfer->layer_stride, transfer->stride, 0, 0,
              client, (const uint8_t *)pSysMemUP + z * DepthPitch, RowPitch, 0, 0,
              box.width, box.height))
