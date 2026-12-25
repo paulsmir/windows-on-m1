@@ -113080,3 +113080,13 @@ STOP: a bugcheck, a GPU reset, dwm restarted: evidence, back to 3131. No GPU res
 Launch: CAND_DIR=AGX-S123B-0bc88ffac-signed/package promo-boot.sh 3320 3319 EXP3319-vis bef3320body.txt, started by chain3320.sh.
 REPEAT: EXP3316 booted the same package cleanly but was stopped before its speed runs; this is the same plan under a new number. Between them were the sound boot EXP3318 and the desktop boot EXP3319 (3131, Portal 2 by the owner).
 - Launcher launch-kbd3320.sh sha256 988348fa0d7cc93d (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD af2716bf0.
+
+EXP3320 HARDWARE ACTUAL 2026-12-25 (control pair of 30.0.3123.0 = 0bc88ffac1ad0c029f6e04b063942a3fd7cb72a5, standing pair 750619fa + 170a91b4)
+
+- Boot 20:46:06Z, chain rc 0 20:49:50Z, package read back bound. Smoke set the same as on 3130, 18 of 18; the line UNEXPECTED in first.out is a tool defect, its report folder did not exist. Settle 573 s: Windows Update installed something at 20:56Z (events 43, 44, 19), quiet after it. One trim, memory at the start 4225 MB, before the FULL runs 4444 and 4441 MB.
+- Three short runs: 62.755, 62.702, 62.820 fps. DRAM fast share 47, 22, 48 percent, mean GPU clock 1228, 1239, 1239 MHz. GPU busy 99.99 to 100.00 percent of the frame in the middle part.
+- Two FULL runs: 10099 and 10107, mean 10103.0. DRAM fast share 16 and 16 percent, mean GPU clock 1255 MHz both. The missing frames against the morning runs of EXP3293 are spread over all sections.
+- For comparison 3131 in EXP3315 the same evening: short 62.649, 62.632, 62.832; FULL 10113 and 10133, mean 10123.0; DRAM fast share 9 and 18 percent, 1255 and 1257 MHz; memory before the FULL runs 4186 MB.
+- 0 resets, 0 bugchecks, dwm the same process to the end.
+
+Verdict: hypothesis rejected. 3123 is 20 points below 3131 on the same evening although it had more free memory, so the packages 3126 to 3131 do not explain the lower FULL results of this day; one pair each. The score of 3123 itself moved from 10149 in the morning to 10103, 0.45 percent, with the same package. The cause of the day effect is not known; the DRAM fast share goes with it. Next: EXP3317, DRAM rule test on 3131.
