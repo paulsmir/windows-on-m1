@@ -10165,9 +10165,10 @@ static VOID APIENTRY OMSetDepthBounds(D3D12DDI_HCOMMANDLIST handle, FLOAT min, F
 }
 /* SetSamplePositions, tier 1 (DirectX-Specs, ProgrammableSamplePositions):
  * one pattern for every pixel, kept until the next call; (0, 0, null) brings
- * the standard positions back. A call with an invalid count or position is
- * dropped. A pattern of 8 or 16 samples matches no pipeline of this driver:
- * its draws are undefined, here they use the standard positions. */
+ * the standard positions back. A call with an invalid count or position, or
+ * with the 2x2 pixels of tier 2, is dropped; it is no list error, which would
+ * remove the device. Tier 1 does not program one sample, and 8 or 16 match no
+ * pipeline of this driver: the standard positions. */
 static VOID APIENTRY SetSamplePositions(D3D12DDI_HCOMMANDLIST handle, UINT samples, UINT pixels,
                                         D3D12DDI_SAMPLE_POSITION *positions) {
     auto *list = static_cast<AgxD3d12CommandList *>(handle.pDrvPrivate);
@@ -10182,10 +10183,10 @@ static VOID APIENTRY SetSamplePositions(D3D12DDI_HCOMMANDLIST handle, UINT sampl
         list->sample_count = list->sample_word = 0;
         return;
     }
-    if (!offered || pixels == 4u) refusal = 1u; /* not in the tier */
+    if (!offered) refusal = 1u;
     else if (pixels != 1u) refusal = 2u;
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
-    else if (samples == 8u || samples == 16u) samples = 0u;
+    else if (samples == 1u || samples == 8u || samples == 16u) samples = 0u;
     else {
         static_assert(sizeof(D3D12DDI_SAMPLE_POSITION) == 2 && offsetof(D3D12DDI_SAMPLE_POSITION, Y) == 1);
         if (!AgxWin32SamplePositionsPack(samples, reinterpret_cast<const signed char *>(positions), &word)) refusal = 2u;

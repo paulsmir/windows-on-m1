@@ -10,7 +10,7 @@ from pathlib import Path
 
 PROBE = Path(__file__).resolve().parents[1] / 'drivers/apple-agx/windows/icd/agx_d3d12_probe.c'
 GROUPS = {'N3124': ('INT64', 'RRGNDEP', 8), 'PLANES': ('SREFCOPY', 'PLVIEW', 6),
-          'SAMPOS': ('SPCOVER', 'RRMODEZS', 4)}
+          'SAMPOS': ('SPCOVER', 'RRMODEZS', 5)}
 
 
 class ProbeGroups(unittest.TestCase):

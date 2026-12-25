@@ -11519,11 +11519,11 @@ static int pl_box(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64
 #include "agx_d3d12_probe_msabi.h"
 #include "agx_d3d12_probe_soak.h"
 static const struct { const char *name; probe_step step; } named_steps[] = {
-    /* the groups N3124 (eight), PLANES (six) and SAMPOS (four) first, run_named counts on it */
+    /* the groups N3124 (eight), PLANES (six) and SAMPOS (five) first, run_named counts on it */
     {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
     {"VP16E", n24_viewports_equal}, {"VP16D", n24_viewports_different}, {"RRGN", n24_resolve}, {"RRGNDEP", n24_resolve_depth},
     {"SREFCOPY", n24_sref_copy}, {"PLUP", pl_upload}, {"PLCOPY", pl_copy}, {"PLRES", pl_resource}, {"PLCLEAR", pl_clear}, {"PLVIEW", pl_view},
-    {"SPCOVER", sp_cover}, {"SPDEPTH", sp_depth}, {"RRMODE", sp_resolve}, {"RRMODEZS", sp_resolve_zs},
+    {"SPCOVER", sp_cover}, {"SPDEPTH", sp_depth}, {"SPCLEAR", sp_clear}, {"RRMODE", sp_resolve}, {"RRMODEZS", sp_resolve_zs},
     {"PLBOX", pl_box}, /* part of a depth-stencil subresource: outside the documented API */
     {"QWAIT", qwait},
     {"QWAITLIFE", qwait_life}, {"QWAITDROP", qwait_drop},
@@ -11563,7 +11563,7 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"C44A", step_c44a}, {"C44B", step_c44b}, {"C48A", step_c48a}, {"C49A", c49_typed_uav_loads}, {"C50A", step_c50a}, {"C51A", step_c51a}, {"C52A", step_c52a}, {"C53A", step_c53a}, {"C57A", step_c57a}, {"C58A", step_c58a}, {"C59A", step_c59a}, {"C59B", step_c59b}, {"C60A", step_c60a}, {"C61A", step_c61a}, {"C61B", step_c61b}, {"C61C", step_c61c}, {"C61D", step_c61d}, {"C62A", step_c62a}};
 /* the steps named by argv[from...]; the word N3124 stands for its group */
 static void run_named(IDXGIAdapter1 *adapter, int argc, char **argv, int from) {
-    static const struct { const char *name; unsigned first, count; } groups[] = {{"N3124", 0, 8}, {"PLANES", 8, 6}, {"SAMPOS", 14, 4}};
+    static const struct { const char *name; unsigned first, count; } groups[] = {{"N3124", 0, 8}, {"PLANES", 8, 6}, {"SAMPOS", 14, 5}};
     for (int b = from; b < argc; ++b)
         if (!strcmp(argv[b], "plant")) g_plant = 1;
         else if (!strncmp(argv[b], "minutes=", 8)) g_minutes = (UINT)strtoul(argv[b] + 8, NULL, 10);

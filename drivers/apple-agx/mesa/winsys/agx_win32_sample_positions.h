@@ -7,10 +7,11 @@
 #ifndef AGX_WIN32_SAMPLE_POSITIONS_H
 #define AGX_WIN32_SAMPLE_POSITIONS_H
 
-/* xy: x, y of each sample. 0: a count or position the AGX does not have. */
+/* xy: x, y of each sample. 0: a count that tier 1 does not program, or a
+ * position that does not exist. */
 static inline int AgxWin32SamplePositionsPack(unsigned samples, const signed char *xy, unsigned *word) {
   unsigned packed = 0, i;
-  if ((samples != 1u && samples != 2u && samples != 4u) || !xy) return 0;
+  if ((samples != 2u && samples != 4u) || !xy) return 0;
   for (i = 0; i < samples; ++i) {
     const int x = xy[2u * i] + 8, y = xy[2u * i + 1u] + 8;
     if (x < 0 || x > 15 || y < 0 || y > 15) return 0;

@@ -58,7 +58,9 @@ union pipe_color_union { float f[4]; };
 struct pipe_scissor_state { int unused; };
 struct pipe_context { int unused; };
 struct agx_batch { int entered; };
-struct agx_context { struct pipe_context base; bool any_faults; struct agx_batch batch; };
+struct agx_context { struct pipe_context base; bool any_faults, windows_sample_used; struct agx_batch batch; };
+/* no SetSamplePositions here: tests/test_d3d12_sample_positions.py */
+static void agx_win32_sample_positions(struct agx_context *ctx) { (void)ctx; assert(0); }
 static unsigned bodies, body_buffers;
 static struct agx_context *agx_context(struct pipe_context *p) { return (struct agx_context *)p; }
 static bool agx_render_condition_check(struct agx_context *ctx) { (void)ctx; return true; }

@@ -7,11 +7,13 @@
  *             halves with two patterns, and the standard positions again after SetSamplePositions(0, 0, NULL).
  *   SPDEPTH   a depth slope in 2x and 4x: the depth of each sample is the slope at its position; after another render
  *             target, the same slope with EQUAL must pass at every sample.
+ *   SPCLEAR   a depth-stencil buffer alone: a depth slope with one pattern, then in the same submission a clear of both planes
+ *             and half a slope with another pattern: every stencil and the depths of the other half are the clear's.
  *   RRMODE    MIN and MAX of R32 uint, sint, float: a rectangle to another place, the rest of the target unchanged.
  *   RRMODEZS  MIN and MAX of both planes of D24S8 and D32S8X24 and of D32, AVERAGE of the depths.
  * No other device passes all of it (2026-12-25), but all that is not an integer MIN or MAX is right on one of two:
- *   an AMD GPU ("vendor 1002 SAMPOS") passes SPCOVER and SPDEPTH, but not MIN and MAX of the integers and AVERAGE of depth;
- *   WARP (10.0.26100) averages the depths, but it takes an access violation or mixes up the samples in the first two steps,
+ *   an AMD GPU ("vendor 1002 SAMPOS") passes SPCOVER, SPDEPTH and SPCLEAR, but not MIN and MAX of the integers and AVERAGE of depth;
+ *   WARP (10.0.26100) averages the depths, but it takes an access violation or mixes up the samples in the first three steps,
  *   resolves integers through floats (above 2^31 it returns a tenth) and overwrites the stencil with an AVERAGE of the depth. */
 #include "agx_d3d12_probe_sampos_shaders.h"
 #define SP_CODE(name) {{g_sampos_##name, sizeof(g_sampos_##name)}, {g_sampos_##name##_bc, sizeof(g_sampos_##name##_bc)}}
@@ -68,11 +70,14 @@ static void sp_read(N24 *t, const N24Texture *textures, UINT count, UINT samples
         out[i].bytes = bytes; out[i].pitch = 64;
         out[i].buffer = n24_buffer(t, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         if (FAILED(t->hr)) return;
+        if (view_format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || view_format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT) /* the stencil is green */
+            view.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 1, 1, 1);
         ID3D12Device_CreateShaderResourceView(t->device, textures[i].resource, &view, n24_handle(t, heap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, i));
         ID3D12DescriptorHeap_GetGPUDescriptorHandleForHeapStart(heap, &table);
         table.ptr += (UINT64)i * ID3D12Device_GetDescriptorHandleIncrementSize(t->device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         if (patterns) sp_set(list1, patterns[i], samples);
-        transition(t->list, textures[i].resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            transition(t->list, textures[i].resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(t->list, 1, ID3D12Resource_GetGPUVirtualAddress(output));
         ID3D12GraphicsCommandList_SetComputeRootDescriptorTable(t->list, 2, table);
         ID3D12GraphicsCommandList_Dispatch(t->list, 1, 1, 1);
@@ -224,6 +229,69 @@ static int sp_depth(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence
                             n24_wrong(&t, &bad, "EQUAL at the same positions, slice = sample,", sp_patterns[order[i]].name, s, x, y, passed, constants[0]);
                     }
         printf("N3124 SPDEPTH %ux %s checked, wrong so far %u\n", samples, n24_flavour[f], bad);
+    }
+    return n24_close(&t, bad);
+}
+
+static int sp_clear(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base) {
+    static const N24Code vs[2] = SP_CODE(vs_slope), words[2] = SP_CODE(cs_words), depths[2] = SP_CODE(cs_depths);
+    static const struct { DXGI_FORMAT typeless, typed, depth, stencil; const char *name; } kinds[2] = {
+        {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_X24_TYPELESS_G8_UINT, "D24S8"},
+        {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, "D32S8X24"}};
+    enum { FIRST = 0x11, SECOND = 0x5A };
+    static const D3D12_CLEAR_FLAGS both = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
+    static const D3D12_RECT all = {0, 0, 16, 16}, half = {0, 0, 16, 8};
+    static const UINT pattern[1] = {SP_INNER};
+    unsigned bad = 0;
+    N24 t;
+    SP_NEEDS_TIER("SPCLEAR");
+    SP_NOT_ON_WARP("SPCLEAR");
+    n24_open(&t, "SPCLEAR", device, queue, fence, base);
+    for (UINT c = 0; c < 8; ++c) {
+        const UINT f = c & 1, samples = c & 2 ? 4 : 2, kind = c >> 2;
+        N24Read read[2] = {0};
+        ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = n24_pipeline(root, vs[f], vs[f]);
+        desc.PS.pShaderBytecode = NULL; desc.PS.BytecodeLength = 0;
+        desc.NumRenderTargets = 0; desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN; desc.DSVFormat = kinds[kind].typed; desc.SampleDesc.Count = samples;
+        desc.DepthStencilState.DepthEnable = TRUE; desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        ID3D12PipelineState *slope = n24_graphics(&t, &desc, "slope pipeline"); /* does not touch the stencil */
+        const N24Texture target = n24_texture(&t, kinds[kind].typeless, 16, 16, 1, 1, samples, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                              D3D12_RESOURCE_STATE_DEPTH_WRITE, NULL);
+        const D3D12_CPU_DESCRIPTOR_HANDLE dsv = n24_dsv(&t, &target, kinds[kind].typed);
+        if (!n24_begin(&t)) break;
+        ID3D12GraphicsCommandList1 *list1 = sp_list1(&t);
+        if (!list1) break;
+        ID3D12GraphicsCommandList_SetGraphicsRootSignature(t.list, root);
+        ID3D12GraphicsCommandList_SetPipelineState(t.list, slope);
+        n24_viewport(t.list, 16, 16);
+        for (UINT pass = 0; pass < 2; ++pass) {
+            sp_set(list1, pass ? SP_INNER : SP_CORNERS, samples);
+            ID3D12GraphicsCommandList_ClearDepthStencilView(t.list, dsv, both, pass ? 0.75f : 1.0f, pass ? SECOND : FIRST, 0, NULL);
+            ID3D12GraphicsCommandList_OMSetRenderTargets(t.list, 0, NULL, FALSE, &dsv);
+            ID3D12GraphicsCommandList_RSSetScissorRects(t.list, 1, pass ? &half : &all);
+            ID3D12GraphicsCommandList_DrawInstanced(t.list, 3, 1, 0, 0);
+        }
+        sp_read(&t, &target, 1, samples, kinds[kind].depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, depths[f], list1, pattern, &read[0]);
+        sp_read(&t, &target, 1, samples, kinds[kind].stencil, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, words[f], NULL, NULL, &read[1]);
+        if (!n24_run(&t)) break;
+        if (n24_map(&t, &read[0]) && n24_map(&t, &read[1]))
+            for (UINT s = 0; s < samples; ++s)
+                for (UINT y = 0; y < 16; ++y)
+                    for (UINT x = 0; x < 16; ++x) {
+                        const D3D12_SAMPLE_POSITION at = sp_at(SP_INNER, samples, s);
+                        const UINT got_word = n24_word(&read[0], x, s * 16 + y), stencil = n24_word(&read[1], x, s * 16 + y);
+                        float want = y < 8 ? 0.25f + ((float)x + (at.X + 8) / 16.0f) / 64.0f + ((float)y + (at.Y + 8) / 16.0f) / 128.0f : 0.75f, got;
+                        UINT want_stencil = SECOND, want_word;
+                        if (g_plant && c == 6 && s == 1 && x == 3 && y == 5) want_stencil ^= 1;
+                        memcpy(&got, &got_word, 4); memcpy(&want_word, &want, 4);
+                        if (!(fabsf(got - want) <= 1 / 1048576.0f))
+                            n24_wrong(&t, &bad, y < 8 ? "depth drawn after the clear, slice = sample," : "depth of the clear, slice = sample,", kinds[kind].name, s, x, y, got_word, want_word);
+                        if (stencil != want_stencil)
+                            n24_wrong(&t, &bad, "stencil of the clear, slice = sample,", kinds[kind].name, s, x, y, stencil, want_stencil);
+                    }
+        printf("N3124 SPCLEAR %s %ux %s checked, wrong so far %u\n", kinds[kind].name, samples, n24_flavour[f], bad);
     }
     return n24_close(&t, bad);
 }
