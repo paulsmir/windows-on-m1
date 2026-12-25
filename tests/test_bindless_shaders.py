@@ -29,12 +29,15 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
   every descriptor of its heap from binding tier 2 on.
 - A DXBC shader with more than 64 indexable arrays (x64 and up) was refused;
   D3D bounds only their elements, 4096 with the temporaries.
-- A constant buffer index past its range reads the range's last register: past
+- A range's kind and stride came from the slot that the immediate part of its
+  index names, which may lie before the range: another stride, or a refusal.
+- A constant buffer index outside its range reads the range's last register: past
   the slots it took an address that no buffer has.
 """
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -205,6 +208,47 @@ class BindlessShaders(unittest.TestCase):
                 element = thread + 1 & 3
                 self.assertEqual(got, {4 * (80 * thread + n): ((100 + n) << 16 | 100 * element + thread) +
                                        (0x1000 if thread + n & 3 == element else 0) for n in range(80)}, (name, thread))
+
+    def test_a_range_is_its_declaration_whatever_the_immediate(self):
+        # T[r0.x + 1003] of a range that begins at t1003: FXC keeps the range's first register as the immediate, the
+        # token format takes any split. The slot of the immediate alone may be a neighbour of another stride or kind.
+        code = (DXBC / 'cs51rangebase.dxbc').read_bytes()
+        bases = (1003, 2009, 3014, 4004, 5000)
+        words = lambda k: [k << 16 | j for j in range(64 + 4 * (k & 7))]
+
+        def view(k):
+            if 2014 <= k <= 2016:
+                return nir_values.Texture((k, k + 100), k & 7)
+            return nir_values.Rows(words(k)[:64]) if 5000 <= k < 9000 else words(k)
+
+        table = {(1, 0): (1000, 0), (0, 0): (4000, 5000), (1, 1): (5000, 9000)}
+
+        def run(shift, root, flags, thread, view=view):
+            tokens = list(struct.unpack(f'<{len(code) // 4}I', code))
+            for first in bases:
+                uses = [i for i, v in enumerate(tokens) if v == first][2:]  # not RDEF's and the declaration
+                self.assertTrue(uses, first)
+                for i in uses:
+                    tokens[i] = first + shift & 0xffffffff
+            path = Path(self.tmp.name) / 'base.dxbc'
+            path.write_bytes(struct.pack(f'<{len(tokens)}I', *tokens))
+            printed = self.run_fixture(self.dxbc, path, *flags, '--print-final')
+            self.assertIn('TRANSLATED', printed, (shift, flags))
+            got = nir_values.stores(printed, table, view, [root & 0xffffffff], thread)
+            return [got[80 * thread + 4 * w] for w in range(20)]
+
+        for flags in (['--d3d12-heap'], ['--d3d12-heap', '--d3d12-srv-ssbo'], ['--d3d12-tier3']):
+            for thread in range(3):
+                item, raw, tex, rows, heap = 3 + thread, 1009 + thread, 2014 + thread, 5004 + thread, 9000 + thread
+                want = (words(item)[8 * thread + 4:][:4] + words(raw)[4 * thread:][:4] + words(rows)[4 * thread:][:4] +
+                        [len(words(item)) // 8, tex, tex & 7, words(0)[4 * thread] + words(5000)[4 * thread + 1]] +
+                        words(heap)[4 * thread:][:4])
+                for shift in (0, -1, -2, 1, 7, -1003):
+                    self.assertEqual(run(shift, -shift, flags, thread), want, (flags, thread, shift))
+            # below the range: the constant buffers' last one, not the buffer in the slot before
+            # (the texture query reaches the raw buffer before the textures, which D3D leaves undefined)
+            edge = run(0, -1, flags, 0, lambda k: nir_values.Texture((0, 0), 0) if k == 1012 else view(k))
+            self.assertEqual(edge[8:12], words(5006)[:4])
 
     def test_far_sampler_ranges(self):
         # 16 samplers in slots, 84 heap ranges before the 32 of the textures

@@ -143,7 +143,7 @@ def stores(printed, table, view, root, thread, more_ranges=None):
         elif op in ('txf', 'txs', 'query_levels'):
             srcs = {kind: src(n)[0] for n, kind in re.findall(r'(%\d+(?:\.\w+)?) *\((\w+)\)', rest)}
             base = int(re.search(r'(\d+) \(texture\)', rest)[1])
-            entry = srcs['texture_handle'] if 'texture_handle' in srcs else slots[SRV, base + srcs.get('texture_offset', 0)]
+            entry = srcs['texture_handle'] if 'texture_handle' in srcs else slots[SRV, base + srcs.get('texture_offset', 0) & M]
             got = view(entry)
             if op == 'txf':
                 texel = 4 if isinstance(got, Rows) else 1

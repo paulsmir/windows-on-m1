@@ -242,6 +242,10 @@ struct dxbc_operand {
    uint8_t min_precision;
    bool nonuniform;          /* shader model 5.1 */
    struct dxbc_index index[3];
+   /* a slot range of SM 5.1 at a run-time index (dxbc_prepare_static_bindings):
+    * index[0].imm is the range's first slot, so its declaration, and the
+    * register plus range_offset counts from there, up to range_last */
+   uint32_t range_offset, range_last;
    uint32_t imm32[4];        /* DXBC_OPERAND_IMMEDIATE32 */
    uint64_t imm64[2];        /* DXBC_OPERAND_IMMEDIATE64 (one or two doubles) */
 };

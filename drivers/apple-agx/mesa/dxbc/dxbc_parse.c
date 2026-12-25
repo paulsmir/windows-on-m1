@@ -811,17 +811,16 @@ binding_operand_valid(const struct binding_list *map, const struct dxbc_operand 
          o->index[2].representation != DXBC_INDEX_IMM32_PLUS_RELATIVE)))
       return false;
    if (binding->flags & DXBC_BINDING_HEAP)
-      /* C47: any register at or above the range's first one */
-      return o->index[1].imm <= UINT32_MAX && o->index[1].imm >= binding->reg &&
+      /* C47: any register at or above the range's first one; with a run-time
+       * part the immediate alone may lie anywhere */
+      return o->index[1].imm <= UINT32_MAX && (o->index[1].relative || o->index[1].imm >= binding->reg) &&
              (!o->index[1].relative || o->index[1].representation == DXBC_INDEX_RELATIVE ||
               o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE);
    if (o->index[1].relative) {
-      /* C34: base slot + (immediate - lower register) + register, never
-       * below the range's first slot by construction of the immediate */
+      /* C34: base slot + (immediate - lower register) + register */
       return (binding_dynamic_kind(kind) || kind == DXBC_BINDING_CBV) && o->index[1].imm <= UINT32_MAX &&
              (o->index[1].representation == DXBC_INDEX_RELATIVE ||
-              o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE) &&
-             (int64_t)binding->slot + (int64_t)o->index[1].imm - (int64_t)binding->reg >= 0;
+              o->index[1].representation == DXBC_INDEX_IMM32_PLUS_RELATIVE);
    }
    if (o->nonuniform || !static_index(&o->index[1]) ||
        !binding_register(map, (unsigned)kind, (uint32_t)o->index[0].imm, o->index[1].imm))
@@ -843,7 +842,9 @@ normalize_binding_operand(const struct binding_list *map, struct dxbc_operand *o
       o->index[0].imm = binding->slot;
       o->index[0].representation = DXBC_INDEX_IMM32;
       o->index[0].relative = NULL;
-      o->index[1].imm -= binding->reg;
+      o->index[1].imm = (uint32_t)(o->index[1].imm - binding->reg);
+      if (o->index[1].relative)
+         o->index[1].representation = DXBC_INDEX_IMM32_PLUS_RELATIVE;
       if (kind == DXBC_BINDING_CBV)
          return;
       memset(&o->index[2], 0, sizeof(o->index[2]));
@@ -852,20 +853,18 @@ normalize_binding_operand(const struct binding_list *map, struct dxbc_operand *o
    }
    if (o->index[1].relative) {
       /* C34: the slot is base + immediate - lower register + the register */
+      o->range_offset = (uint32_t)(o->index[1].imm - binding->reg);
+      o->range_last = 0;
+      for (unsigned i = 0; i < map->count; ++i)
+         if (map->at[i].kind == (uint32_t)kind && map->at[i].id == binding->id &&
+             map->at[i].slot - binding->slot > o->range_last)
+            o->range_last = map->at[i].slot - binding->slot;
       o->index[0] = o->index[1];
-      o->index[0].imm = binding->slot + o->index[1].imm - binding->reg;
+      o->index[0].imm = binding->slot;
       o->index[0].representation = DXBC_INDEX_IMM32_PLUS_RELATIVE;
       o->index[1] = o->index[2]; /* a constant buffer's vector */
       memset(&o->index[2], 0, sizeof(o->index[2]));
       o->index_dimension = kind == DXBC_BINDING_CBV ? 2 : 1;
-      if (kind == DXBC_BINDING_CBV) {
-         /* the range's last slot, which bounds the index */
-         o->index[2].imm = binding->slot;
-         for (unsigned i = 0; i < map->count; ++i)
-            if (map->at[i].kind == (uint32_t)kind && map->at[i].id == binding->id &&
-                map->at[i].slot > o->index[2].imm)
-               o->index[2].imm = map->at[i].slot;
-      }
       return;
    }
    o->index[0].imm = binding_register(map, (unsigned)kind, binding->id, o->index[1].imm)->slot;

@@ -318,6 +318,17 @@ dxbc_nir_heap_cbv_row(nir_builder *b, nir_def *heap, nir_def *row)
    return &tex->def;
 }
 
+/* C34: an SM5.1 range index at run time, from the range's first slot (which
+ * is the texture/sampler index); NULL for a constant one */
+static nir_def *
+range_register(struct ctx *c, const struct dxbc_instruction *insn, const struct dxbc_operand *o)
+{
+   if (index_direct(&o->index[0]))
+      return NULL;
+   return nir_iadd_imm(&c->b, nir_channel(&c->b, read_src(c, insn, o->index[0].relative, nir_type_int32), 0),
+                       (int32_t)o->range_offset);
+}
+
 static nir_def *
 load_cb(struct ctx *c, const struct dxbc_instruction *insn,
         const struct dxbc_operand *o)
@@ -334,11 +345,11 @@ load_cb(struct ctx *c, const struct dxbc_instruction *insn,
       fail(c, insn, "constant buffer operand form");
       return zero4(c);
    }
-   slot = index_value(c, insn, &o->index[0]);
-   /* an index past the range reads its last register: a slot no buffer can
+   /* an index outside the range reads its last register: a slot no buffer can
     * have holds no address, and the read could fault the GPU */
-   if (!index_direct(&o->index[0]))
-      slot = nir_umin_imm(&c->b, slot, o->index[2].imm);
+   slot = range_register(c, insn, o);
+   slot = slot ? nir_iadd_imm(&c->b, nir_umin_imm(&c->b, slot, o->range_last), o->index[0].imm)
+               : index_value(c, insn, &o->index[0]);
    offset = nir_ishl_imm(&c->b, index_value(c, insn, &o->index[1]), 4);
    return nir_load_ubo(&c->b, 4, 32, slot, offset, .align_mul = 16,
                        .align_offset = 0, .range_base = 0, .range = ~0u);
@@ -1995,16 +2006,6 @@ tex_shape(unsigned dim, struct tex_shape *s)
    case DXBC_DIM_TEXTURECUBEARRAY: s->dim = GLSL_SAMPLER_DIM_CUBE; s->array = true; s->coords = 4; return true;
    default: return false;
    }
-}
-
-/* C34: the register part of an SM5.1 range index (the slot's immediate
- * part is the texture/sampler index) */
-static nir_def *
-range_register(struct ctx *c, const struct dxbc_instruction *insn, const struct dxbc_operand *o)
-{
-   if (index_direct(&o->index[0]))
-      return NULL;
-   return nir_channel(&c->b, read_src(c, insn, o->index[0].relative, nir_type_int32), 0);
 }
 
 static unsigned
