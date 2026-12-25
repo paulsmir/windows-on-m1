@@ -318,6 +318,20 @@ static void run_kernel(U32 id, const unsigned char *a, U32 gx, U32 gy) {
         v = NEAR;
         if ((v & p[1]) == p[0]) continue;
         break;
+      case AppleAgxGdiKernelIdClearType: case AppleAgxGdiKernelIdClearTypeGamma:
+        s = SAME; o = load(d, 4u);
+        v = o & 0xff000000u;
+        for (i = 0; i < 3u; ++i) {
+          const int gamma = id == AppleAgxGdiKernelIdClearTypeGamma;
+          const U64 table = p[0] | ((U64)p[1] << 32);
+          const U32 e = byte_of(o, i), f = byte_of(p[2], i);
+          const U32 k = gamma ? byte_of(s, i) : byte_of(s, f >= e ? 2u : 1u);
+          const U32 from = gamma ? load(table + e, 1u) : e;
+          U32 q = near255(from * (255u - k) + f * k);
+          if (gamma) q = load(table + 256u + q, 1u);
+          v |= (k == 0u ? e : k == 255u ? byte_of(p[3], i) : q) << (8u * i);
+        }
+        break;
       default: assert(!"kernel");
       }
       store(d, bytes, v);
@@ -691,6 +705,18 @@ static void add_transparent(int s, int d, U32 honor, U32 rects) {
   c->Color = honor ? colour(s) : colour(s) & 0x00ffffffu;
   c->Flags = honor;
 }
+static void add_text(int a, int g, int d, U32 gamma, U32 rects) {
+  APPLE_AGX_GDI_CMD_CLEARTYPE *c = &add(7)->u.ClearType;
+  int w, h;
+  c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 0);
+  w = c->Dst.Right - c->Dst.Left; h = c->Dst.Bottom - c->Dst.Top;
+  c->DstToAlphaOffsetX = between(0, (int)surf[a].v.Width - w) - c->Dst.Left;
+  c->DstToAlphaOffsetY = between(0, (int)surf[a].v.Height - h) - c->Dst.Top;
+  c->TmpIndex = 99u; c->GammaIndex = (U32)g; c->AlphaIndex = (U32)a;
+  c->DstIndex = (U32)d; c->Gamma = gamma; c->AlphaPitch = surf[a].pitch;
+  c->Color = rnd() * 5u; c->Color2 = rnd() * 5u;
+}
+
 int main(void) {
   APPLE_AGX_GDI_TRANSLATION t;
   U32 i, k;
@@ -807,15 +833,24 @@ int main(void) {
     for (i = 0; i < 12u; ++i) add_transparent(1 + (int)(k & 1u), 0, i & 1u, 2u);
     t = run("TransparentBlt"); assert(!t.Refused);
   }
+  /* ClearTypeBlend, every gamma row and none */
+  for (k = 0; k < 2u; ++k) {
+    start();
+    for (i = 0; i < 17u; ++i) add_text(1 + (int)k, 3, 0, i == 16u ? 0xffffffffu : i, 1u);
+    for (i = 0; i < 8u; ++i) add_text(1 + (int)k, 3, 0, i & 1u ? 0xffffffffu : i, 1u);
+    t = run("ClearTypeBlend"); assert(!t.Refused);
+  }
+
   /* All together, in order: a later command sees what an earlier one wrote. */
   for (k = 0; k < 6u; ++k) {
     start();
-    for (i = 0; i < 40u; ++i) switch (rnd() % 3u) {
+    for (i = 0; i < 40u; ++i) switch (rnd() % 7u) {
       case 0: add_bitblt(1, 0, 5u, rnd() & 255u, 1u + rnd() % 4u); break;
       case 1: add_fill(0, 7u, rnd() & 255u, 1u); break;
       case 2: add_stretch(1, 0, rnd() & 0x30003u, 1u); break;
       case 3: add_alpha(1, 0, rnd() & 255u, (int)(rnd() & 1u), 1u); break;
       case 4: add_transparent(1, 0, rnd() & 1u, 1u); break;
+      case 5: add_text(1, 3, 0, rnd() % 16u, 1u); break;
       default: add(5); /* DXGK_GDIOP_ESCAPE: the driver ignores it */
     }
     t = run("mixed"); assert(!t.Refused);

@@ -181,6 +181,7 @@ static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
                              APPLE_AGX_GDI_JOB_OP *op,
                              const APPLE_AGX_GDI_JOB_RECT **rects) {
   unsigned int why, code, mode;
+  APPLE_AGX_GDI_SURFACE_VIEW table;
   zero_bytes(op, sizeof(*op));
   switch (cmd->OpCode) {
   case APPLE_AGX_GDI_OP_BITBLT: {
@@ -281,6 +282,40 @@ static unsigned int describe(const APPLE_AGX_GDI_CMD *cmd,
         (why = get_surface(surfaces, c->DstIndex, 1, 0u,
                            &op->Destination)) != 0u)
       return why;
+    break;
+  }
+  case APPLE_AGX_GDI_OP_CLEARTYPE: {
+    const APPLE_AGX_GDI_CMD_CLEARTYPE *c = &cmd->u.ClearType;
+    *rects = c->SubRects;
+    op->DestinationRect = c->Dst;
+    if (!rect_ordered(&c->Dst) || c->DstToAlphaOffsetX > MAX_COORDINATE ||
+        c->DstToAlphaOffsetX < -MAX_COORDINATE ||
+        c->DstToAlphaOffsetY > MAX_COORDINATE ||
+        c->DstToAlphaOffsetY < -MAX_COORDINATE)
+      return APPLE_AGX_GDI_REFUSED_RECT;
+    op->SourceRect.Left = c->Dst.Left + c->DstToAlphaOffsetX;
+    op->SourceRect.Top = c->Dst.Top + c->DstToAlphaOffsetY;
+    op->SourceRect.Right = c->Dst.Right + c->DstToAlphaOffsetX;
+    op->SourceRect.Bottom = c->Dst.Bottom + c->DstToAlphaOffsetY;
+    op->Kernel = AppleAgxGdiKernelIdClearType;
+    op->Mapping = APPLE_AGX_GDI_MAP_OFFSET;
+    op->Parameters[2] = c->Color;
+    op->Parameters[3] = c->Color2;
+    if ((why = get_surface(surfaces, c->AlphaIndex, 0, c->AlphaPitch,
+                           &op->Source)) != 0u ||
+        (why = get_surface(surfaces, c->DstIndex, 1, 0u,
+                           &op->Destination)) != 0u)
+      return why;
+    if (c->Gamma != 0xffffffffu) {
+      if (c->Gamma > 15u ||
+          (why = get_surface(surfaces, c->GammaIndex, 0, 0u, &table)) != 0u)
+        return APPLE_AGX_GDI_REFUSED_SURFACE;
+      if (table.BytesPerPixel != 1u || table.Width < 512u ||
+          table.Height <= c->Gamma)
+        return APPLE_AGX_GDI_REFUSED_FORMAT;
+      op->Kernel = AppleAgxGdiKernelIdClearTypeGamma;
+      op->Table = table.Va + (unsigned long long)c->Gamma * table.Pitch;
+    }
     break;
   }
   default:

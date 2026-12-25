@@ -201,12 +201,48 @@ alpha_blend(nir_builder *b, nir_def *s, nir_def *d)
    return out;
 }
 
+/* ClearType: the source surface holds the coverage A, one byte per channel.
+ * P0/P1 = address of the gamma row (256 gamma, then 256 inverse gamma
+ * entries), P2 = Color, P3 = Color2. */
+static nir_def *
+table8(nir_builder *b, nir_def *index)
+{
+   return nir_u2u32(b, nir_load_global(b, 1, 8,
+      nir_iadd(b, arg64(b, ARG_P0), nir_u2u64(b, index)), .align_mul = 1));
+}
+
+static nir_def *
+clear_type(nir_builder *b, nir_def *a, nir_def *d, bool gamma)
+{
+   nir_def *out = nir_iand_imm(b, d, 0xff000000u);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *dc = channel(b, d, i), *cc = channel(b, arg32(b, ARG_P2), i);
+      nir_def *from = dc, *coverage = channel(b, a, i);
+      if (gamma)
+         from = table8(b, dc);
+      else
+         coverage = nir_bcsel(b, nir_uge(b, cc, dc), channel(b, a, 2),
+                              channel(b, a, 1));
+      nir_def *blend = div255(b, nir_iadd(b,
+         nir_imul(b, from, nir_isub_imm(b, 255, coverage)),
+         nir_imul(b, cc, coverage)));
+      if (gamma)
+         blend = table8(b, nir_iadd_imm(b, blend, 256));
+      blend = nir_bcsel(b, nir_ieq_imm(b, coverage, 0), dc,
+         nir_bcsel(b, nir_ieq_imm(b, coverage, 255),
+                   channel(b, arg32(b, ARG_P3), i), blend));
+      out = nir_ior(b, out, nir_ishl_imm(b, blend, 8 * i));
+   }
+   return out;
+}
+
 enum kernel {
    KERNEL_COPY, KERNEL_COPY8, KERNEL_ROP,
    KERNEL_FILL, KERNEL_FILL_ROP,
    KERNEL_STRETCH, KERNEL_COMBINE,
    KERNEL_ALPHA,
    KERNEL_TRANSPARENT,
+   KERNEL_CLEAR_TYPE, KERNEL_CLEAR_TYPE_GAMMA,
    KERNEL_COUNT
 };
 static const char *const kernel_names[KERNEL_COUNT] = {
@@ -215,6 +251,7 @@ static const char *const kernel_names[KERNEL_COUNT] = {
    "stretch", "combine",
    "alpha",
    "transparent",
+   "clear_type", "clear_type_gamma",
 };
 
 static nir_shader *
@@ -281,6 +318,11 @@ build_nir(enum kernel kernel)
                        .align_mul = 4);
       nir_pop_if(&b, NULL);
       value = NULL;
+      break;
+   case KERNEL_CLEAR_TYPE:
+   case KERNEL_CLEAR_TYPE_GAMMA:
+      value = clear_type(&b, source32(&b, sx, sy), destination32(&b, dx, dy),
+                         kernel == KERNEL_CLEAR_TYPE_GAMMA);
       break;
    default:
       return NULL;
