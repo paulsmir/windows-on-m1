@@ -112711,3 +112711,5 @@ PASS for the speed: every short run at least 62.034, mean of the two FULL runs a
 STOP: a bugcheck, a GPU reset, dwm restarted, a removed device outside a case that names it, a wrong desktop picture: evidence, back to 3123. No GPU reset is provoked, the display stays on.
 Launch: CAND_DIR=AGX-S126-3ea07ba95-signed/package promo-boot.sh 3302 3305 EXP3305-vis bef3302body.txt, started by chain3302.sh.
 - Launcher launch-kbd3302.sh sha256 9b0ac2b78064c81b (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD c99926ff2.
+
+EXP3305 OBSERVATION 2026-12-25T11:44:18Z: the owner on the second off and wake (passed on by the architect): black again, everything clean. So the wake test U2b is passed on 30.0.3123.0 by gate and by eye in EXP3304 and EXP3305. STANDING stays 3119 until the package decision after EXP3302 (architect).
