@@ -2056,6 +2056,9 @@ struct Query
     * structure stride (D3D11DDIARG_CREATERESOURCE::ByteStride). */
    UINT agx_misc_flags;
    UINT agx_structure_stride;
+   /* The planes of an NV12, P010 or P016 texture (agx_d3d11_planar.cpp),
+    * whose own `resource` is NULL; NULL for every other resource. */
+   void *agx_planar;
 };'''),
         ('''struct SamplerState
 {

@@ -39,6 +39,7 @@
 #include "util/u_surface.h"
 
 #include "agx_d3d11_ddi.h"
+#include "agx_d3d11_planar.h"
 #include "dxbc_to_nir.h"
 #include "dxbc_tir_gs.h"
 
@@ -1826,4 +1827,5 @@ AgxD3d11FillDeviceFuncs(D3D11DDI_DEVICEFUNCS *f, const D3D10DDI_DEVICEFUNCS *bas
    /* not provided yet: fail closed, unbinding accepted */
    f->pfnCalcPrivateTessellationShaderSize = CalcPrivateTessellationShaderSize11;
    /* deferred contexts and command lists stay NULL (THREADING caps 0) */
+   AgxD3d11PlanarHook(f);
 }

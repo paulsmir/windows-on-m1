@@ -35,6 +35,7 @@
 #include "util/format/u_format.h"
 
 #include "agx_d3d11_ddi.h"
+#include "agx_d3d11_planar.h"
 #define AGX_DXGI_MPO_DDI_TYPES
 #include "agx_dxgi_mpo.h"
 
@@ -128,6 +129,18 @@ copy_region(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst, UINT dstSub, UINT
             UINT dz, D3D10DDI_HRESOURCE hSrc, UINT srcSub, const D3D10_DDI_BOX *box,
             PFND3D10DDI_RESOURCECOPYREGION copy)
 {
+   if (AgxD3d11PlanarResource(hDst) || AgxD3d11PlanarResource(hSrc)) {
+      for (UINT p = 0; p < 2; ++p) {
+         AgxPlanarCopy plane;
+         if (!AgxD3d11PlanarCopy(p, hDst, dx, dy, hSrc, box, &plane)) {
+            refuse(hDevice, "reject-wddm2-planar-copy", E_NOTIMPL, dstSub);
+            return;
+         }
+         copy_region(hDevice, plane.dst, dstSub, plane.x, plane.y, dz, plane.src, srcSub, plane.box,
+                     copy);
+      }
+      return;
+   }
    Resource *dst = CastResource(hDst);
    if (hDst.pDrvPrivate != hSrc.pDrvPrivate || dstSub != srcSub || !dst || !dst->resource) {
       copy(hDevice, hDst, dstSub, dx, dy, dz, hSrc, srcSub, box);
@@ -480,7 +493,7 @@ CheckMultisampleQualityLevelsWDDM1_3(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT forma
 }
 
 /* ----- WDDM 2.0 views and queries (plane slices only on planar formats,
- * which are not supported) ----- */
+ * whose views the format places: agx_d3d11_planar.cpp) ----- */
 
 bool
 srv11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW *in,
@@ -497,7 +510,8 @@ srv11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW 
    case D3D10DDIRESOURCE_BUFFER: out->Buffer = in->Buffer; break;
    case D3D10DDIRESOURCE_TEXTURE1D: out->Tex1D = in->Tex1D; break;
    case D3D10DDIRESOURCE_TEXTURE2D:
-      if (in->Tex2D.PlaneSlice) {
+      if (in->Tex2D.PlaneSlice &&
+          !AgxD3d11PlanarSlice(in->hDrvResource, in->Format, in->Tex2D.PlaneSlice)) {
          refuse(hDevice, "reject-wddm2-srv-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
          return false;
       }
@@ -551,7 +565,8 @@ rtv10(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW *i
    case D3D10DDIRESOURCE_BUFFER: out->Buffer = in->Buffer; break;
    case D3D10DDIRESOURCE_TEXTURE1D: out->Tex1D = in->Tex1D; break;
    case D3D10DDIRESOURCE_TEXTURE2D:
-      if (in->Tex2D.PlaneSlice) {
+      if (in->Tex2D.PlaneSlice &&
+          !AgxD3d11PlanarSlice(in->hDrvResource, in->Format, in->Tex2D.PlaneSlice)) {
          refuse(hDevice, "reject-wddm2-rtv-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
          return false;
       }
@@ -602,7 +617,8 @@ uav11(D3D10DDI_HDEVICE hDevice, const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW
    case D3D10DDIRESOURCE_BUFFER: out->Buffer = in->Buffer; break;
    case D3D10DDIRESOURCE_TEXTURE1D: out->Tex1D = in->Tex1D; break;
    case D3D10DDIRESOURCE_TEXTURE2D:
-      if (in->Tex2D.PlaneSlice) {
+      if (in->Tex2D.PlaneSlice &&
+          !AgxD3d11PlanarSlice(in->hDrvResource, in->Format, in->Tex2D.PlaneSlice)) {
          refuse(hDevice, "reject-wddm2-uav-plane", E_NOTIMPL, in->Tex2D.PlaneSlice);
          return false;
       }

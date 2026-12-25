@@ -121,6 +121,13 @@ static void u_box_3d(int x, int y, int z, int w, int h, int d, pipe_box *b) { *b
 static void pipe_resource_reference(pipe_resource **p, pipe_resource *v) { *p = v; }
 static bool predicate = true; static bool CheckPredicate(Device *) { return predicate; }
 static void refuse(D3D10DDI_HDEVICE, const char *, int, UINT) { assert(false); }
+enum { E_NOTIMPL = -1 };
+struct AgxPlanarCopy { D3D10DDI_HRESOURCE dst, src; UINT x, y; const D3D10_DDI_BOX *box; };
+static Resource *planar, planes[2]; /* a planar resource has one resource for each plane */
+static bool AgxD3d11PlanarResource(D3D10DDI_HRESOURCE r) { return planar && r.pDrvPrivate == planar; }
+static bool AgxD3d11PlanarCopy(UINT p, D3D10DDI_HRESOURCE, UINT x, UINT y, D3D10DDI_HRESOURCE src,
+                               const D3D10_DDI_BOX *box, AgxPlanarCopy *out) {
+  *out = {{&planes[p]}, src, x, y, box}; return true; }
 typedef void (*PFND3D10DDI_RESOURCECOPYREGION)(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT, UINT, UINT,
   D3D10DDI_HRESOURCE, UINT, const D3D10_DDI_BOX *);
 BODY
@@ -150,6 +157,9 @@ int main() {
   Resource other = {&buffer}; D3D10DDI_HRESOURCE o = {&other};
   copy_region(d, r, 0, 0, 0, 0, o, 0, &box, baseCopy);
   assert(base == 2 && regions == 4);
+  Resource nv12 = {nullptr}; planar = &nv12; D3D10DDI_HRESOURCE n = {&nv12};
+  copy_region(d, n, 0, 0, 0, 0, o, 0, &box, baseCopy);     /* both planes */
+  assert(base == 4 && regions == 4);
   return 0;
 }
 '''
