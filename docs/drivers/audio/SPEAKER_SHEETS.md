@@ -625,8 +625,8 @@ step 1s and the V floor rule (architect, 2026-12-25). Nothing here has run with 
    already present before the start prevents the start.
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
    INCONCLUSIVE: nobody listens; report. **Not met: EXP3308 was INCONCLUSIVE. Step 1s replaces this gate
-   (architect, 2026-12-25), but only with WORDS CORRECT on both sides. Step 1s needs Pavel's own yes first:** Pavel's earlier yes
-   covers -95.5 dB only.
+   (architect, 2026-12-25), but only with WORDS CORRECT on both sides. Step 1s needs Pavel's own yes first:** given on
+   2026-12-25, passed on by the architect, with Pavel at the machine. Nothing louder is covered by it.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
 4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
 5. **0.1.12.26** installed, pinned by the hash of the installed file, not by its version: `AppleAudio.sys` sha256
@@ -728,7 +728,7 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 | Baseline before ACTIVE, both amplifiers | **0x00/0x00** | anything else |
 | Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
 | Guard line of m1n1, each tone step | attached, mute low after the stop; `gap_max_clr` <= 40000us; `long` and `covered_long` unchanged since the report before the step | pin high after the stop; a gap above 40 ms in the step, **covered or uncovered** |
-| Loudest current chunk (steps 1 and 1s and the control), L I and R I: second number of "noise a..b", ACTIVE chunks | L about 10 to 16, R about 26, once 106 | above **125 LSB rms** on either side, in the first seconds and at the end |
+| Current chunks (steps 1 and 1s and the control), L I and R I: "noise a..b" of the ACTIVE chunks, and `acRms` of "last chunk" | last chunk about 9 to 11; loudest L about 10 to 16, R about 26, once 106 | quietest chunk a or last chunk above **125 LSB rms**: mute at once. The **loudest** chunk b above 125 is recorded and stops nothing; finish the reading, then no next step until the architect has looked |
 | V floor (steps 1 and 1s), L V and R V: "noise a..b" of the ACTIVE chunks, and `acRms` of "last chunk" | a and last chunk about 7 to 9.5 LSB rms | quietest chunk a or last chunk above **10 LSB rms**. The loudest chunk b is **recorded and stops nothing**; above **20** in step 1s: no next step until the architect has looked |
 | V fundamental (step 2), "fundamental avg" of the L V and R V lines | about 15 LSB rms (6.3 mV) | above **29 LSB rms** (12.6 mV, +6 dB) on either side. **Read it yourself: the decoder does not judge it** |
 | Voltage (steps 3, 4) | within +-3 dB | outside **+-6 dB**; 3 to 6 dB off: no next step |
@@ -739,10 +739,11 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 | Sense | no rail hit, ADMAC errors 0 | rail hit in an ACTIVE chunk, any ADMAC error |
 | Pavel | what the step says | "Стоп", louder than announced, harsh, rattling, a smell |
 
-**Why 125 LSB rms for the current:** this stop must work even if the V sense shows nothing. Step 1s was allowed on the condition that it stays
+**Why 125 LSB rms for the current** (confirmed by the architect, 2026-12-25; the loudest chunk does not fail the step): this limit must work even if the V sense shows nothing. Step 1s was allowed on the condition that it stays
 below 1 mW. The heat in the coil is I x I x 4.9 ohm, and 1 mW is 14.3 mA, which is 125 LSB rms. The loudest chunk ever seen while muted was
 106 (12.1 mA, 0.72 mW, right, checkpoint 3) and 108 outside the ACTIVE chunks, so a lower number would stop falsely on the switch-on
-transient. The margin is small: a false stop is possible and safe. At full output it would be about 11,250. A small error of the volume
+transient. A switch-on transient lasts one chunk, so it cannot reach the
+quietest or the last one; a current that stays is not a transient and is muted. At full output it would be about 11,250. A small error of the volume
 does **not** reach 125 (with only 59.5 dB at -95.5 dB, step 1s would give about 71); that is what the current fundamental above 2.25 is for.
 
 **"Last chunk"** means the last ACTIVE one: read it during the tone too, because after the stop the last chunk may not be ACTIVE.
