@@ -2159,6 +2159,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
      * refuses multisampled formats and u_blitter's resolve hits
      * UNREACHABLE("Unsupported blit") in agx_blit */
     owner->Backend.Multisample = 1;
+    owner->Backend.ShaderPackSerial = 1; /* OwnerLock (agx_win32_shader_code.h) */
     /* T5b step A: exactly "1" (read once per process) */
     owner->Backend.D3dCrawlBindful = t5b_crawl_bindful() ? 1 : 0;
     owner->Screen = AgxWin32AsahiScreenCreateForWindows(&owner->Backend, &owner->Runtime.Screen,

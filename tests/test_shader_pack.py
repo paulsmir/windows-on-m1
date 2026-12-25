@@ -13,6 +13,7 @@ projected linker writes and points at a program at an offset.
 import importlib.util
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -38,7 +39,7 @@ PLACE = r'''
 struct agx_device { void *windows_private; };
 struct agx_bo { int refcnt; size_t size; };
 typedef struct { struct agx_device *Native; AGX_WIN32_GPUVA_SPACE Gpuva;
-  struct agx_bo *ShaderPack; unsigned ShaderPackUsed; uint64_t ShaderPackSubmissions; } AGX_WIN32_ASAHI_BACKEND;
+  struct agx_bo *ShaderPack; unsigned ShaderPackUsed; int ShaderPackSerial; uint64_t ShaderPackSubmissions; } AGX_WIN32_ASAHI_BACKEND;
 static int live, fail; static unsigned created;
 static struct agx_bo *agx_bo_create(struct agx_device *d, size_t size, unsigned align, unsigned flags, const char *l) {
   assert(d && !align && flags == (AGX_BO_EXEC | AGX_BO_LOW_VA) && l);
@@ -56,6 +57,11 @@ static void submit(void) { /* even a refused one: its commands may have run */
 int main(int argc, char **argv) {
   (void)argv; unsigned at, end = 0, n = 0;
   dev.windows_private = &b; b.Native = &dev;
+  /* a screen shared by threads (OpenGL): no program shares its buffer */
+  { struct agx_bo *x = place(100, &at), *y = place(100, &at);
+    assert(x && y && x != y && !at && !b.ShaderPack); agx_bo_unreference(&dev, x); agx_bo_unreference(&dev, y);
+    assert(!live); created = 0; }
+  b.ShaderPackSerial = 1;
   if (argc > 1) { /* the switch is off */
     struct agx_bo *x = place(100, &at), *y = place(100, &at);
     assert(x && y && x != y && !at && !b.ShaderPack && x->size == 100);
@@ -75,6 +81,11 @@ int main(int argc, char **argv) {
   /* the last byte of a buffer is usable */
   for (unsigned i = 0; i < 8; ++i) { held[i] = place(8192, &at); assert(held[i] == held[0] && at == i * 8192u); }
   assert(live == 1); held[8] = place(8192, &at); assert(held[8] != held[0] && !at);
+  for (unsigned i = 0; i < 9; ++i) agx_bo_unreference(&dev, held[i]);
+  /* full to the last 128 bytes: one byte more than the rest goes to a new buffer */
+  submit(); for (unsigned i = 0; i < 7; ++i) held[i] = place(8192, &at);
+  held[7] = place(8000, &at); assert(held[7] == held[0] && at == 7 * 8192u); /* 128 bytes are left */
+  held[8] = place(129, &at); assert(held[8] != held[0] && !at);
   for (unsigned i = 0; i < 9; ++i) agx_bo_unreference(&dev, held[i]);
   /* a submission closes the buffer; a program keeps it alive, nothing else */
   submit(); struct agx_bo *a = place(100, &at); assert(!at);
@@ -175,6 +186,12 @@ class ShaderPack(unittest.TestCase):
         out = project(self.base / 'out')
         if out is None:
             self.skipTest('pinned Mesa source unavailable')
+        # every CPU write or read of a compiled or cached program is at its offset
+        for name, variable, count in (('agx_state.c', 'compiled', 1), ('agx_disk_cache.c', 'binary', 3)):
+            text = (out / 'src/gallium/drivers/asahi' / name).read_text()
+            self.assertNotRegex(text, r'memcpy\(mapped,|blob_copy_bytes\(blob, mapped,')
+            self.assertEqual(len(re.findall(r'\(uint8_t \*\)(?:mapped|agx_bo_map\(binary->bo\)) \+ %s->bo_offset' % variable,
+                                            text)), count, name)
         path = out / 'src/asahi/lib/agx_linker.c'
         text = path.read_text()
         code = text[text.index('static const uint8_t sample_loop_header'):text.index('\nvoid\nagx_fast_link')]

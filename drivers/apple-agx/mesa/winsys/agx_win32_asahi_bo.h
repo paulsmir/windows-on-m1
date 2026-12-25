@@ -123,6 +123,8 @@ typedef struct {
   /* The open buffer of small shader programs, its used bytes and the
    * submission count it was opened at (agx_win32_shader_code.h). */
   struct agx_bo *ShaderPack;
+  int ShaderPackSerial; /* the front end runs compiles and submissions of
+                         * this screen one at a time: programs may share */
   unsigned ShaderPackUsed;
   uint64_t ShaderPackSubmissions;
   /* C53 T2D: the next agx_bo_create makes a virtual BO (a reserved

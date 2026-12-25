@@ -14,6 +14,11 @@
  *   (agx_compile.c AGX_CODE_ALIGN) and of Asahi's own program pool.
  * - A program above AGX_WIN32_SHADER_PACK_MAX keeps its own buffer and with
  *   it its 64 KiB alignment: the long kernels do not move.
+ * - Only for a front end that serialises all use of the screen
+ *   (ShaderPackSerial: D3D12, under its owner lock). OpenGL contexts of
+ *   several threads share one screen; there one thread could submit the
+ *   buffer while another still writes its program into it, and no lock inside
+ *   the placement prevents that: each program keeps its own buffer.
  * APPLE_AGX_SHADER_PACK=0 gives every program its own buffer. */
 #ifndef AGX_WIN32_SHADER_CODE_H
 #define AGX_WIN32_SHADER_CODE_H

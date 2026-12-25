@@ -669,7 +669,8 @@ struct agx_bo *AgxWin32AsahiShaderCode(struct agx_device *native,size_t bytes,
   *offset=0;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   AGX_WIN32_ASAHI_BACKEND *b=native?native->windows_private:NULL;
-  if(b && b->Native==native && bytes && bytes<=AGX_WIN32_SHADER_PACK_MAX && shader_pack_enabled()) {
+  if(b && b->Native==native && b->ShaderPackSerial && bytes && bytes<=AGX_WIN32_SHADER_PACK_MAX &&
+     shader_pack_enabled()) {
     const unsigned size=((unsigned)bytes+AGX_WIN32_SHADER_PACK_ALIGN-1u)&~(AGX_WIN32_SHADER_PACK_ALIGN-1u);
     if(b->ShaderPack && (b->ShaderPackSubmissions!=b->Gpuva.Submissions ||
         size>AGX_WIN32_SHADER_PACK_BYTES-b->ShaderPackUsed)) {
