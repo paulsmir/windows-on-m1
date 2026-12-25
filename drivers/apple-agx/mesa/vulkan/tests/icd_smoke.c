@@ -1,12 +1,12 @@
 /* Loads the driver DLL the way the Vulkan loader does and walks the first
  * calls, with no loader, SDK import library or GPU.
  *
- *   icd_smoke.exe DRIVER.dll [device]
+ *   icd_smoke.exe DRIVER.dll [stub|wddm]
  *
- * Without "device" the stub kernel layer has no adapter and the driver must
- * return an empty list. With it (AGX_VK_STUB_DEVICE=1) the one stub device is
- * created, memory is mapped, a compute pipeline is compiled, host fences and
- * timelines are checked and a submit must fail. Exit code 0 = all passed. */
+ * The second argument is the value of AGX_VK_DEVICE. Without it the driver must
+ * return an empty list. With it the one device is created, memory is mapped, a
+ * compute pipeline is compiled, host fences and timelines are checked and a
+ * submit must fail, on the real adapter too. Exit code 0 = all passed. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +54,7 @@ static const uint32_t shader[] = {
 
 static int
 device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
-            VkPhysicalDevice physical)
+            VkPhysicalDevice physical, int exclusive)
 {
    INSTANCE(vkGetPhysicalDeviceProperties2);
    INSTANCE(vkGetPhysicalDeviceQueueFamilyProperties);
@@ -104,6 +104,15 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
    VkResult result = vkCreateDevice(physical, &device_info, NULL, &device);
    printf("vkCreateDevice: %d\n", result);
    CHECK(!result);
+
+   /* One GPU address space per process: a second device is refused. */
+   VkDevice second = VK_NULL_HANDLE;
+   if (exclusive) {
+      result = vkCreateDevice(physical, &device_info, NULL, &second);
+      printf("second vkCreateDevice: %d (must be %d)\n", result,
+             VK_ERROR_INITIALIZATION_FAILED);
+      CHECK(result == VK_ERROR_INITIALIZATION_FAILED);
+   }
 
    DEVICE(vkAllocateMemory);
    DEVICE(vkMapMemory);
@@ -227,7 +236,7 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
    submit.commandBufferCount = 1;
    submit.pCommandBuffers = &commands;
    result = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
-   printf("submit without a GPU: %d (must be %d)\n", result, VK_ERROR_DEVICE_LOST);
+   printf("submit: %d (must be %d)\n", result, VK_ERROR_DEVICE_LOST);
    CHECK(result == VK_ERROR_DEVICE_LOST);
 
    vkDestroyCommandPool(device, pool, NULL);
@@ -244,11 +253,11 @@ device_test(PFN_vk_icdGetInstanceProcAddr gipa, VkInstance instance,
 int
 main(int argc, char **argv)
 {
-   const int with_device = argc > 2 && !strcmp(argv[2], "device");
+   const int with_device = argc > 2;
    setvbuf(stdout, NULL, _IONBF, 0);
    CHECK(argc > 1);
    /* Before the DLL loads: the driver reads the process environment. */
-   SetEnvironmentVariableA("AGX_VK_STUB_DEVICE", with_device ? "1" : NULL);
+   SetEnvironmentVariableA("AGX_VK_DEVICE", with_device ? argv[2] : NULL);
 
    HMODULE driver = LoadLibraryA(argv[1]);
    CHECK(driver);
@@ -295,7 +304,7 @@ main(int argc, char **argv)
    if (with_device) {
       VkPhysicalDevice physical;
       CHECK(!vkEnumeratePhysicalDevices(instance, &count, &physical));
-      if (device_test(gipa, instance, physical))
+      if (device_test(gipa, instance, physical, !strcmp(argv[2], "wddm")))
          return 1;
    }
    vkDestroyInstance(instance, NULL);

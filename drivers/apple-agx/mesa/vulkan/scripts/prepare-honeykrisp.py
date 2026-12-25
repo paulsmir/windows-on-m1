@@ -41,6 +41,21 @@ MUTEX = [(re.compile(r'\bpthread_mutex_(lock|unlock)\('), r'simple_mtx_\1(')]
 # the runtime sets it to INVALID, which is the value Windows needs.
 IMAGE_MODIFIER = (re.compile(r'#if DETECT_OS_LINUX \|\| DETECT_OS_BSD\n'), '#if 1\n')
 
+# Sparse binding repeats the zero and scratch pages, one kernel call per page.
+NO_SPARSE = ['sparseBinding', 'sparseResidencyAliased', 'sparseResidencyImage2D',
+             'sparseResidencyBuffer']
+
+# The layer under win32/, and the driver's own description of an allocation.
+WIN32_SOURCES = ('agx_win32_kernel', 'agx_win32_vm', 'agx_win32_sync_host',
+                 'agx_win32_backend_stub', 'agx_win32_backend_wddm',
+                 'agx_win32_module', 'abi/render_allocation')
+ABI = ('shared/include/j313_agx_g2.generated.h', 'shared/include/apple_agx_state.h',
+       'shared/include/apple_agx_win32_abi.h',
+       'shared/include/apple_agx_win32_device_info.h',
+       'render-admission/include/render_allocation.h',
+       'render-admission/include/render_win32_transport.h',
+       'render-admission/src/render_allocation.c')
+
 NO_WINDOWS_EXTENSIONS = [
     # file descriptors and dma-buf
     'KHR_external_fence_fd', 'KHR_external_memory_fd', 'KHR_external_semaphore_fd',
@@ -85,11 +100,18 @@ CHANGES = {
     'src/asahi/lib/meson.build': {
         'replace': [
             ("  'agx_device_virtio.c',\n",
-             "  '../win32/agx_win32_kernel_stub.c',\n  '../win32/agx_win32_module.c',\n"),
+             ''.join(f"  '../win32/{name}.c',\n" for name in WIN32_SOURCES)),
             ("  link_with: [libasahi_decode, libvdrm, libpoly_nir],",
              "  link_with: [libasahi_decode, libpoly_nir],"),
             ("[inc_asahi, inc_virtio_gpu, inc_virtio_vdrm]",
-             "[inc_asahi, inc_virtio_gpu, include_directories('../../virtio/vdrm')]")],
+             "[inc_asahi, inc_virtio_gpu, include_directories('../../virtio/vdrm', '../win32/abi')]"),
+            ("if with_tests\n  test(\n    'libasahi_tests',",
+             "foreach name : ['kernel_smoke', 'wddm_test']\n"
+             "  executable(\n    name, '../win32/tests/' + name + '.c',\n"
+             "    include_directories : [inc_asahi, include_directories('../win32', '../win32/abi')],\n"
+             "    dependencies : [idep_mesautil], link_with : libasahi_lib,\n"
+             "    build_by_default : false)\nendforeach\n\n"
+             "if with_tests\n  test(\n    'libasahi_tests',")],
     },
     'src/asahi/vulkan/meson.build': {
         'replace': [
@@ -158,6 +180,14 @@ CHANGES = {
              "      bo->uapi_handle = bo->handle;\n"),
             ("   pthread_mutex_init(&dev->bo_map_lock, NULL);",
              "   simple_mtx_init(&dev->bo_map_lock, mtx_plain);"),
+            # The top of the window belongs to the KMD, see agx_win32_kernel.h.
+            ("   util_vma_heap_init(&dev->usc_heap, dev->shader_base, shader_size);",
+             "   assert(dev->shader_base == AGX_WIN32_USC_BASE);\n"
+             "   util_vma_heap_init(&dev->usc_heap, dev->shader_base + AGX_WIN32_USC_FIRST,\n"
+             "                      shader_size - AGX_WIN32_USC_FIRST - AGX_WIN32_USC_PRIVATE_TOP);"),
+            # Refused while another VkDevice has the address space of the process.
+            ('      fprintf(stderr, "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %m\\n");\n      assert(0);\n',
+             '      queue_create.queue_id = 0; /* the caller checks it */\n'),
         ],
         'between': [
             ("   /* DRM version check */\n", "   params_size = dev->ops.get_params(",
@@ -196,7 +226,15 @@ CHANGES = {
     },
     'src/asahi/vulkan/hk_queue.c': {
         # upstream "XXX: don't trap"; hk_queue_submit marks the queue lost
-        'replace': [('failed: %m\\n");\n      assert(0);\n', 'failed\\n");\n      return VK_ERROR_DEVICE_LOST;\n')],
+        'replace': [
+            ('failed: %m\\n");\n      assert(0);\n', 'failed\\n");\n      return VK_ERROR_DEVICE_LOST;\n'),
+            ("   queue->drm.virt_ring_idx = drm_priority + 1;\n",
+             "   queue->drm.virt_ring_idx = drm_priority + 1;\n"
+             "   if (!queue->drm.id) {\n"
+             "      vk_queue_finish(&queue->vk);\n"
+             "      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,\n"
+             "                       \"the GPU address space is not available\");\n"
+             "   }\n")],
         'regex': [PERCENT_M],
     },
     'src/asahi/vulkan/hk_wsi.c': {
@@ -246,14 +284,15 @@ CHANGES = {
              "      list_addtail(&pdev->link, &instance->physical_devices.list);\n"
              "   return result;\n"
              "}\n\n"
-             "void\nhk_physical_device_destroy(")],
+             "void\nhk_physical_device_destroy("),
+            ("VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,", "VK_QUEUE_TRANSFER_BIT,")],
         'between': [
             ("   if (!(drm_device->available_nodes & (1 << DRM_NODE_RENDER)) ||",
              "   struct hk_physical_device *pdev =\n      vk_zalloc(", ""),
         ],
         'regex': [CLOSE] + [
             (re.compile(r'(\n      \.' + name + r' = )true,'), r'\1false,')
-            for name in NO_WINDOWS_EXTENSIONS],
+            for name in NO_WINDOWS_EXTENSIONS + NO_SPARSE],
     },
     'src/asahi/vulkan/hk_instance.c': {
         'replace': [
@@ -377,7 +416,12 @@ def main():
     for name in EMPTY:
         (args.output / name).mkdir(parents=True)
         (args.output / name / 'empty').write_text('')
-    shutil.copytree(VULKAN / 'win32', args.output / 'src/asahi/win32')
+    layer = args.output / 'src/asahi/win32'
+    shutil.copytree(VULKAN / 'win32', layer)
+    shutil.copytree(VULKAN / 'tests', layer / 'tests')
+    (layer / 'abi').mkdir()
+    for name in ABI:
+        shutil.copyfile(VULKAN.parent.parent / name, layer / 'abi' / Path(name).name)
     print('PREPARED', args.output)
 
 

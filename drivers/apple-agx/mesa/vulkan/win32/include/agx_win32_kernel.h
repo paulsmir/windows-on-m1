@@ -2,11 +2,12 @@
  *
  * Honeykrisp and libasahi talk to the GPU through the Asahi DRM UAPI
  * (include/drm-uapi/asahi_drm.h). On Windows that UAPI ends here, in user
- * mode. Two implementations are planned behind this one interface:
- *   agx_win32_kernel_stub.c  no GPU: host memory for BOs, host fences,
- *                            submission always fails;
- *   a WDDM one               D3DKMT thunks and the AppleAgx KMD envelopes
- *                            (not written yet).
+ * mode: agx_win32_kernel.c checks the calls and gives them to a backend, which
+ * the environment variable AGX_VK_DEVICE selects:
+ *   stub   no GPU: host memory for BOs;
+ *   wddm   BOs and GPU mappings of the AppleAgx adapter, over D3DKMT.
+ * Without the variable there is no device. No backend can submit yet: every
+ * submission fails, and there is no code that would send one to the kernel.
  * File descriptors are tokens of this layer, never CRT descriptors. */
 #ifndef AGX_WIN32_KERNEL_H
 #define AGX_WIN32_KERNEL_H
@@ -17,6 +18,12 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* The 4 GiB window the KMD executes shaders in. Its last 32 MiB belong to the
+ * KMD (APPLE_AGX_G4_PRIVATE_VA_BYTES), and offset 0 means "no program". */
+#define AGX_WIN32_USC_BASE        0x1100000000ull
+#define AGX_WIN32_USC_PRIVATE_TOP 0x02000000ull
+#define AGX_WIN32_USC_FIRST       0x10000ull
 
 struct util_sync_provider;
 

@@ -1,0 +1,466 @@
+/* BOs and GPU mappings of the AppleAgx adapter through the D3DKMT thunks.
+ *
+ * WINDOWS CONTRACT (d3dkmthk.h, WDDM 2 GPU virtual addressing): an allocation
+ * needs MakeResident before the GPU or a lock uses it; MakeResident and
+ * MapGpuVirtualAddress finish at a fence value of the paging queue; a range
+ * reserved with ReserveGpuVirtualAddress can be mapped, mapped over, and put
+ * back with Protection.NoAccess; the address space belongs to the process.
+ * AGX CONTRACT (render-admission): 16 KiB pages, 39 address bits, allocations
+ * described by ADMISSION_WIN32_ALLOCATION_CREATE.
+ *
+ * No command queue is made here and no thunk that submits is loaded. */
+#include "agx_win32_backend.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "agx_win32_backend_wddm.h"
+
+#include "render_win32_transport.h"
+
+#define STATUS_PENDING_       ((NTSTATUS)0x00000103L)
+#define STATUS_NO_MEMORY_     ((NTSTATUS)0xc0000017L)
+#define STATUS_RESOURCES_     ((NTSTATUS)0xc000009aL)
+#define STATUS_NO_VIDEO_      ((NTSTATUS)0xc01e0100L)
+
+struct agx_win32_device {
+   D3DKMT_HANDLE adapter, device, paging_queue, paging_sync;
+   const volatile LONG64 *paging_fence;
+   unsigned reserved; /* how many of agx_win32_va_ranges are ours */
+};
+
+struct agx_win32_alloc {
+   D3DKMT_HANDLE handle;
+   uint64_t size;
+   bool locked;
+};
+
+static struct agx_wddm_thunks kmt;
+static INIT_ONCE kmt_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK
+load_thunks(PINIT_ONCE once, PVOID parameter, PVOID *context)
+{
+   (void)once, (void)parameter, (void)context;
+   HMODULE gdi = LoadLibraryExW(L"gdi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (!gdi)
+      return FALSE;
+#define LOAD(name, type)                                                       \
+   if (!(*(FARPROC *)&kmt.name = GetProcAddress(gdi, "D3DKMT" #name)))         \
+      return FALSE;
+   AGX_WDDM_THUNKS(LOAD)
+#undef LOAD
+   return TRUE;
+}
+
+void
+agx_wddm_set_thunks(const struct agx_wddm_thunks *thunks)
+{
+   BOOL pending;
+   InitOnceBeginInitialize(&kmt_once, 0, &pending, NULL);
+   if (pending)
+      InitOnceComplete(&kmt_once, 0, NULL);
+   kmt = *thunks;
+}
+
+static int
+fail(const char *what, NTSTATUS status, int error)
+{
+   fprintf(stderr, "agx_wddm: %s: status 0x%08lx\n", what, (unsigned long)status);
+   return error;
+}
+
+/* The errno of a call that was refused and so changed nothing. */
+static int
+refused(const char *what, NTSTATUS status)
+{
+   const bool memory = status == STATUS_NO_MEMORY_ ||
+                       status == STATUS_RESOURCES_ || status == STATUS_NO_VIDEO_;
+   return fail(what, status, memory ? ENOMEM : ENODEV);
+}
+
+/* The call that returned `status` and `value` was accepted. Its memory and
+ * page tables may be used only after the fence, so any doubt is EIO. */
+static int
+wait_paging(struct agx_win32_device *device, NTSTATUS status, UINT64 value)
+{
+   if (!value)
+      return status == STATUS_PENDING_ ? fail("paging without a fence", status, EIO) : 0;
+
+   const UINT64 done = (UINT64)ReadAcquire64(device->paging_fence);
+   if (done != UINT64_MAX && done >= value)
+      return 0;
+
+   D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU wait = {
+      .hDevice = device->device,
+      .ObjectCount = 1,
+      .ObjectHandleArray = &device->paging_sync,
+      .FenceValueArray = &value,
+   };
+   status = kmt.WaitForSynchronizationObjectFromCpu(&wait);
+   return status < 0 ? fail("wait for the paging fence", status, EIO) : 0;
+}
+
+static bool
+info_valid(const AGX_WIN32_DEVICE_INFO *info)
+{
+   const AGX_WIN32_BUFFER_CLASS_INFO *general = &info->Classes[0];
+   const uint32_t cpu_gpu = AppleAgxWin32BufferCpuRead | AppleAgxWin32BufferCpuWrite |
+                            AppleAgxWin32BufferGpuRead | AppleAgxWin32BufferGpuWrite;
+   return info->Magic == AGX_WIN32_DEVICE_INFO_MAGIC &&
+          info->Version == AGX_WIN32_DEVICE_INFO_VERSION &&
+          info->Bytes == sizeof(*info) && info->GpuGeneration == 13 &&
+          info->GpuVariant == AgxWin32GpuG13G &&
+          info->PageBytes == AGX_WIN32_PAGE &&
+          !(info->Features & ~AGX_WIN32_DEVICE_FEATURES_KNOWN) &&
+          general->ClassId == AgxWin32BufferClassGeneral &&
+          general->MinimumAlignment == AGX_WIN32_PAGE &&
+          (general->Flags & cpu_gpu) == cpu_gpu && general->MaximumBytes;
+}
+
+static bool
+query_info(D3DKMT_HANDLE adapter, AGX_WIN32_DEVICE_INFO *info)
+{
+   D3DKMT_ADAPTERTYPE type = {0};
+   D3DKMT_QUERYADAPTERINFO query = {
+      .hAdapter = adapter,
+      .Type = KMTQAITYPE_ADAPTERTYPE,
+      .pPrivateDriverData = &type,
+      .PrivateDriverDataSize = sizeof(type),
+   };
+   if (kmt.QueryAdapterInfo(&query) < 0 || !type.RenderSupported ||
+       type.SoftwareDevice)
+      return false;
+
+   memset(info, 0, sizeof(*info));
+   query.Type = KMTQAITYPE_UMDRIVERPRIVATE;
+   query.pPrivateDriverData = info;
+   query.PrivateDriverDataSize = sizeof(*info);
+   return kmt.QueryAdapterInfo(&query) >= 0 && info_valid(info);
+}
+
+static void
+close_adapter(D3DKMT_HANDLE adapter)
+{
+   D3DKMT_CLOSEADAPTER close = {adapter};
+   (void)kmt.CloseAdapter(&close);
+}
+
+/* The enumeration opens every adapter; all but ours are closed again. */
+static D3DKMT_HANDLE
+find_adapter(AGX_WIN32_DEVICE_INFO *info)
+{
+   D3DKMT_ADAPTERINFO adapters[MAX_ENUM_ADAPTERS] = {0};
+   D3DKMT_ENUMADAPTERS2 list = {MAX_ENUM_ADAPTERS, adapters};
+   D3DKMT_HANDLE found = 0;
+
+   NTSTATUS status = kmt.EnumAdapters2(&list);
+   if (status < 0) {
+      fail("EnumAdapters2", status, 0);
+      return 0;
+   }
+   for (ULONG i = 0; i < list.NumAdapters; ++i) {
+      AGX_WIN32_DEVICE_INFO candidate;
+      if (!found && query_info(adapters[i].hAdapter, &candidate)) {
+         found = adapters[i].hAdapter;
+         *info = candidate;
+      } else {
+         close_adapter(adapters[i].hAdapter);
+      }
+   }
+   return found;
+}
+
+static int
+wddm_release(struct agx_win32_device *device)
+{
+   int error = 0;
+
+   while (device->reserved) {
+      const struct agx_win32_va_range *range = &agx_win32_va_ranges[--device->reserved];
+      D3DKMT_FREEGPUVIRTUALADDRESS request = {
+         .hAdapter = device->adapter,
+         .BaseAddress = range->base,
+         .Size = range->size,
+      };
+      NTSTATUS status = kmt.FreeGpuVirtualAddress(&request);
+      if (status < 0)
+         error = fail("FreeGpuVirtualAddress", status, EIO);
+   }
+   return error;
+}
+
+static void
+wddm_close(struct agx_win32_device *device)
+{
+   (void)wddm_release(device);
+   if (device->paging_queue) {
+      D3DDDI_DESTROYPAGINGQUEUE queue = {device->paging_queue};
+      (void)kmt.DestroyPagingQueue(&queue);
+   }
+   if (device->device) {
+      D3DKMT_DESTROYDEVICE destroy = {device->device};
+      (void)kmt.DestroyDevice(&destroy);
+   }
+   close_adapter(device->adapter);
+   free(device);
+}
+
+static int
+wddm_open(struct agx_win32_device **out, struct agx_win32_info *out_info)
+{
+   AGX_WIN32_DEVICE_INFO info;
+   NTSTATUS status;
+
+   if (!InitOnceExecuteOnce(&kmt_once, load_thunks, NULL, NULL))
+      return ENOSYS;
+   struct agx_win32_device *device = calloc(1, sizeof(*device));
+   if (!device)
+      return ENOMEM;
+   device->adapter = find_adapter(&info);
+   if (!device->adapter) {
+      free(device);
+      return ENODEV;
+   }
+
+   /* 0/0 until the KMD has read the topology at the first power-on. */
+   if (!info.CoreMask || !info.CoresPerCluster || info.CoresPerCluster > 32) {
+      wddm_close(device);
+      return fail("the core topology is not known yet", 0, ENODEV);
+   }
+
+   D3DKMT_CREATEDEVICE create = {.hAdapter = device->adapter};
+   status = kmt.CreateDevice(&create);
+   if (status < 0) {
+      wddm_close(device);
+      return refused("CreateDevice", status);
+   }
+   device->device = create.hDevice;
+
+   D3DKMT_CREATEPAGINGQUEUE queue = {
+      .hDevice = device->device,
+      .Priority = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL,
+   };
+   status = kmt.CreatePagingQueue(&queue);
+   if (status < 0) {
+      wddm_close(device);
+      return refused("CreatePagingQueue", status);
+   }
+   device->paging_queue = queue.hPagingQueue;
+   device->paging_sync = queue.hSyncObject;
+   device->paging_fence = queue.FenceValueCPUVirtualAddress;
+   if (!device->paging_fence) {
+      wddm_close(device);
+      return fail("no paging fence address", 0, ENODEV);
+   }
+
+   uint64_t limit = info.Classes[0].MaximumBytes & ~(uint64_t)(AGX_WIN32_PAGE - 1);
+   *out_info = (struct agx_win32_info){
+      .cores_per_cluster = info.CoresPerCluster,
+      .core_mask = info.CoreMask,
+      .soft_faults = info.Features & AGX_WIN32_DEVICE_FEATURE_SOFT_FAULTS,
+      /* the description holds the size as a 32-bit width */
+      .max_bo_size = limit < 0xffffc000u ? limit : 0xffffc000u,
+   };
+   *out = device;
+   return 0;
+}
+
+static int
+destroy(struct agx_win32_device *device, D3DKMT_HANDLE handle)
+{
+   D3DKMT_DESTROYALLOCATION2 request = {
+      .hDevice = device->device,
+      .phAllocationList = &handle,
+      .AllocationCount = 1,
+   };
+   NTSTATUS status = kmt.DestroyAllocation2(&request);
+   return status < 0 ? fail("DestroyAllocation2", status, EIO) : 0;
+}
+
+/* Residency is held until the allocation is destroyed. The current budget is
+ * not the most VidMm can give: CantTrimFurther asks for the rest once. */
+static int
+make_resident(struct agx_win32_device *device, D3DKMT_HANDLE handle)
+{
+   NTSTATUS status = 0;
+
+   for (unsigned last = 0; last < 2; ++last) {
+      D3DDDI_MAKERESIDENT request = {
+         .hPagingQueue = device->paging_queue,
+         .NumAllocations = 1,
+         .AllocationList = &handle,
+         .Flags.CantTrimFurther = last,
+      };
+      status = kmt.MakeResident(&request);
+      if (status >= 0)
+         return wait_paging(device, status, request.PagingFenceValue);
+      if (status != STATUS_NO_MEMORY_ && status != STATUS_NO_VIDEO_)
+         break;
+   }
+   return refused("MakeResident", status);
+}
+
+static int
+wddm_alloc(struct agx_win32_device *device, uint64_t size,
+           struct agx_win32_alloc **out)
+{
+   ADMISSION_WIN32_ALLOCATION_CREATE description = {
+      .Magic = ADMISSION_WIN32_ALLOCATION_MAGIC,
+      .Version = ADMISSION_WIN32_ALLOCATION_VERSION,
+      .Bytes = sizeof(description),
+      .ClassId = AgxWin32BufferClassGeneral,
+      .Flags = AppleAgxWin32BufferCpuRead | AppleAgxWin32BufferCpuWrite |
+               AppleAgxWin32BufferGpuRead | AppleAgxWin32BufferGpuWrite,
+   };
+   if (!AdmissionAllocationDescribe((unsigned)size, 1, 1,
+                                    ADMISSION_WIN32_ALLOCATION_STAGING_CPUVISIBLE,
+                                    ADMISSION_WIN32_ALLOCATION_FORMAT_A8, 1,
+                                    &description.Allocation))
+      return EINVAL;
+
+   struct agx_win32_alloc *alloc = calloc(1, sizeof(*alloc));
+   if (!alloc)
+      return ENOMEM;
+
+   D3DDDI_ALLOCATIONINFO2 info = {
+      .pPrivateDriverData = &description,
+      .PrivateDriverDataSize = sizeof(description),
+   };
+   D3DKMT_CREATEALLOCATION create = {
+      .hDevice = device->device,
+      .NumAllocations = 1,
+      .pAllocationInfo2 = &info,
+   };
+   NTSTATUS status = kmt.CreateAllocation2(&create);
+   int error = 0;
+   if (status < 0)
+      error = refused("CreateAllocation2", status);
+   else if (!info.hAllocation)
+      error = fail("CreateAllocation2 without a handle", status, ENODEV);
+   else
+      error = make_resident(device, info.hAllocation);
+
+   if (error) {
+      /* A failed call may still have returned a handle. */
+      if (info.hAllocation && destroy(device, info.hAllocation))
+         error = EIO;
+      free(alloc);
+      return error;
+   }
+   alloc->handle = info.hAllocation;
+   alloc->size = size;
+   *out = alloc;
+   return 0;
+}
+
+static int
+wddm_free(struct agx_win32_device *device, struct agx_win32_alloc *alloc)
+{
+   int error = 0;
+
+   if (alloc->locked) {
+      D3DKMT_UNLOCK2 unlock = {device->device, alloc->handle};
+      NTSTATUS status = kmt.Unlock2(&unlock);
+      if (status < 0)
+         error = fail("Unlock2", status, EIO);
+   }
+   if (destroy(device, alloc->handle))
+      error = EIO;
+   free(alloc);
+   return error;
+}
+
+static int
+wddm_cpu_map(struct agx_win32_device *device, struct agx_win32_alloc *alloc,
+             void **address)
+{
+   D3DKMT_LOCK2 lock = {.hDevice = device->device, .hAllocation = alloc->handle};
+   NTSTATUS status = kmt.Lock2(&lock);
+
+   if (status < 0)
+      return refused("Lock2", status);
+   alloc->locked = true;
+   if (!lock.pData)
+      return fail("Lock2 without an address", status, ENOMEM);
+   *address = lock.pData;
+   return 0;
+}
+
+static int
+wddm_reserve(struct agx_win32_device *device)
+{
+   for (unsigned i = 0; i < AGX_WIN32_VA_COUNT; ++i) {
+      D3DDDI_RESERVEGPUVIRTUALADDRESS request = {
+         .hAdapter = device->adapter,
+         .BaseAddress = agx_win32_va_ranges[i].base,
+         .Size = agx_win32_va_ranges[i].size,
+      };
+      NTSTATUS status = kmt.ReserveGpuVirtualAddress(&request);
+      if (status < 0) {
+         fail("ReserveGpuVirtualAddress", status, 0);
+         return wddm_release(device) ? EIO : EBUSY;
+      }
+      ++device->reserved;
+      if (request.VirtualAddress != agx_win32_va_ranges[i].base)
+         return fail("reservation at another address", status, EIO);
+   }
+   return 0;
+}
+
+static int
+map_request(struct agx_win32_device *device, const char *what,
+            D3DDDI_MAPGPUVIRTUALADDRESS *request)
+{
+   const UINT64 va = request->BaseAddress;
+
+   request->hPagingQueue = device->paging_queue;
+   NTSTATUS status = kmt.MapGpuVirtualAddress(request);
+   if (status < 0)
+      return refused(what, status);
+   if (request->VirtualAddress != va)
+      return fail("mapping at another address", status, EIO);
+   return wait_paging(device, status, request->PagingFenceValue);
+}
+
+static int
+wddm_map(struct agx_win32_device *device, struct agx_win32_alloc *alloc,
+         uint64_t va, uint64_t offset, uint64_t size, bool write, bool execute)
+{
+   D3DDDI_MAPGPUVIRTUALADDRESS request = {
+      .BaseAddress = va,
+      .hAllocation = alloc->handle,
+      .OffsetInPages = offset >> 12,
+      .SizeInPages = size >> 12,
+      .Protection.Write = write,
+      .Protection.Execute = execute,
+   };
+   return map_request(device, "MapGpuVirtualAddress", &request);
+}
+
+static int
+wddm_unmap(struct agx_win32_device *device, uint64_t va, uint64_t size)
+{
+   D3DDDI_MAPGPUVIRTUALADDRESS request = {
+      .BaseAddress = va,
+      .SizeInPages = size >> 12,
+      .Protection.NoAccess = 1,
+   };
+   int error = map_request(device, "MapGpuVirtualAddress(NoAccess)", &request);
+   /* The memory behind a mapping that stays must not be freed. */
+   return error ? EIO : 0;
+}
+
+const struct agx_win32_backend agx_win32_backend_wddm = {
+   .open = wddm_open,
+   .close = wddm_close,
+   .alloc = wddm_alloc,
+   .free = wddm_free,
+   .cpu_map = wddm_cpu_map,
+   .reserve = wddm_reserve,
+   .release = wddm_release,
+   .map = wddm_map,
+   .unmap = wddm_unmap,
+};
