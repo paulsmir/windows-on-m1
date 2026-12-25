@@ -9,7 +9,9 @@ clang-cl x86 build (PORTAL2-DIAG-2026-12-16). This test catches:
 - a walk that follows a zero link inside the throw information;
 - a wrong type-name decode for a valid record on either link layout;
 - a receipt whose __try body loads from the record itself instead of calling
-  the non-inlined walk helper (the clang-cl x86/x64 fault-coverage contract).
+  the non-inlined walk helper (the clang-cl x86/x64 fault-coverage contract);
+- a process's last fault or throw hidden behind repeats of an earlier one
+  (EXP3286: the lines of a game that vanished ended before its last cause).
 """
 from pathlib import Path
 import re
@@ -125,6 +127,53 @@ def receipt_functions(text):
     return text[start:receipt], text[receipt:end]
 
 
+FAULT_SHIM = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+typedef unsigned UINT; typedef int BOOL, HRESULT, SRWLOCK; typedef void *PVOID; typedef uintptr_t ULONG_PTR;
+#define FALSE 0
+#define TRUE 1
+#define SRWLOCK_INIT 0
+#define EXCEPTION_ACCESS_VIOLATION 0xc0000005u
+#define EXCEPTION_ILLEGAL_INSTRUCTION 0xc000001du
+#define EXCEPTION_INT_DIVIDE_BY_ZERO 0xc0000094u
+typedef struct { UINT ExceptionCode, NumberParameters; PVOID ExceptionAddress; ULONG_PTR ExceptionInformation[15]; } EXCEPTION_RECORD;
+static void AcquireSRWLockExclusive(SRWLOCK *l) { (void)l; }
+static void ReleaseSRWLockExclusive(SRWLOCK *l) { (void)l; }
+static PVOID InterlockedCompareExchangePointer(PVOID volatile *p, PVOID v, PVOID c) { PVOID old = *p; if (old == c) *p = v; return old; }
+static UINT GetCurrentThreadId(void) { return 7; }
+static UINT lines, last;
+static void AdmissionUmdModuleOffset(ULONG_PTR a, UINT *n, UINT *o) { n[0] = n[1] = 1; *o = (UINT)a; }
+static void AdmissionUmdDiagnostic(const char *s, HRESULT hr, const UINT *v, UINT n) {
+  assert(!strcmp(s, "reject-fault") && hr < 0 && n == 7u); ++lines; last = v[3];
+}
+static void AdmissionUmdDiagnosticFlush(void) {}
+'''
+
+FAULT_MAIN = r'''
+int main(void) {
+  EXCEPTION_RECORD r = {EXCEPTION_ACCESS_VIOLATION, 2, (PVOID)0x1000, {0, 4}};
+  for (int i = 0; i < 1000; ++i) AdmissionUmdFaultSite(&r);  /* a probe that repeats */
+  assert(lines == 1u && last == 0x1000u);
+  r.ExceptionAddress = (PVOID)0x2000;                        /* the fatal one */
+  AdmissionUmdFaultSite(&r);
+  assert(lines == 2u && last == 0x2000u);
+  r.ExceptionCode = 0xE06D7363u; r.ExceptionAddress = (PVOID)0x3000;
+  AdmissionUmdFaultSite(&r);                                 /* a C++ throw is not a fault */
+  assert(lines == 2u);
+  r.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+  for (uintptr_t i = 0; i < 200; ++i) { r.ExceptionAddress = (PVOID)(0x10000 + i); AdmissionUmdFaultSite(&r); }
+  assert(lines == 64u);                                      /* bounded */
+  UINT a[3] = {1, 2, 3}, b[3] = {1, 2, 4};
+  assert(AdmissionUmdCxxSiteCount(a, 0));
+  for (int i = 0; i < 40; ++i) assert(!AdmissionUmdCxxSiteCount(a, 0));
+  assert(AdmissionUmdCxxSiteCount(b, 0));
+  return 0;
+}
+'''
+
+
 class CxxThrowInfo(unittest.TestCase):
     def test_decision_and_walk_on_host(self):
         self.assertTrue((INC / 'umd_cxx_throw_info.h').exists(),
@@ -159,6 +208,25 @@ class CxxThrowInfo(unittest.TestCase):
         self.assertNotIn('ExceptionInformation', receipt)
         self.assertIn('static __declspec(noinline) void AdmissionUmdCxxString(', text,
                       'string copy must stay a callee of its __try')
+
+    def test_each_fault_and_throw_site_is_named_once(self):
+        text = SRC.read_text()
+
+        def function(marker):
+            start = text.index(marker)
+            return text[start:text.index('\n}\n', start) + 3]
+        table = text[text.index('#define ADMISSION_UMD_CXX_SITES'):text.index('static UINT AdmissionUmdCxxCycle;')]
+        body = FAULT_SHIM + table + function('static BOOL AdmissionUmdCxxSiteCount(') + \
+            '#define ADMISSION_UMD_FAULT_SITES 64u\n' + function('static void AdmissionUmdFaultSite(') + FAULT_MAIN
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'fault.c'
+            src.write_text(body)
+            exe = Path(tmp) / 'fault'
+            subprocess.run(['clang', '-std=c11', '-Wall', '-Werror', '-fsanitize=address,undefined',
+                            str(src), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+        # the 33rd throw and later are kept when their site is new
+        self.assertIn('(ddisplayResult || d3d11Com || first)', function('static void AdmissionUmdCxxThrowReceipt('))
 
 
 if __name__ == '__main__':

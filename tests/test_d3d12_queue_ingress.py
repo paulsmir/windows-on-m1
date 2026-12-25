@@ -145,6 +145,7 @@ static const D3DDDI_DEVICECALLBACKS kernel={k_context,k_context_gone,k_fence,k_f
 struct AGX_D3D12_OWNER{std::recursive_mutex lock;HANDLE context=context_new();D3DKMT_HANDLE fence=fence_new();UINT64 value=0;HRESULT result=S_OK;};
 struct D3D12DDI_HCOMMANDLIST{void*pDrvPrivate;}; struct D3D12DDI_HCOMMANDQUEUE{void*pDrvPrivate;};
 using LONG_=int; static LONG InterlockedExchange(volatile LONG*p,LONG v){return __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST);}
+static LONG InterlockedIncrement(volatile LONG*p){return __atomic_add_fetch(p,1,__ATOMIC_SEQ_CST);}
 static LONG InterlockedCompareExchange(volatile LONG*p,LONG v,LONG c){__atomic_compare_exchange_n(p,&c,v,false,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST);return c;}
 struct Runtime{HANDLE handle;}; struct Callbacks{void(*pfnSetErrorCb)(Runtime,HRESULT);HRESULT(*pfnDestroyContextCb)(HANDLE,const D3DDDICB_DESTROYCONTEXT*);};
 struct AgxD3d12Device{const D3DDDI_DEVICECALLBACKS*kernel;Runtime runtime;UINT generation;void*owner;const Callbacks*callbacks;volatile LONG worker_error;};
@@ -173,6 +174,9 @@ static HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER*o,HANDLE c){put(o->co
 static HRESULT AgxD3d12OwnerSubmitAndWait(AGX_D3D12_OWNER*){abort();}
 static HRESULT AgxD3d12OwnerPreparePresent(AGX_D3D12_OWNER*o,void*record,UINT*){put(o->context,{2,0,0,*(int*)record});return S_OK;}
 static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE q,HRESULT e){SetDeviceError(((AgxD3d12CommandQueue*)q.pDrvPrivate)->device,e);}
+/* ASYNC_PSO: the compiles an Execute waits for; a failed one is its answer */
+static std::atomic<HRESULT> pipelines{S_OK};
+static HRESULT PipelinesReady(AgxD3d12Device*,UINT,const D3D12DDI_HCOMMANDLIST*){return pipelines;}
 /* the replay: one piece of GPU work per command, on the owner's context */
 static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue*q,UINT n,const D3D12DDI_HCOMMANDLIST*l,HANDLE c=nullptr){
  auto*o=(AGX_D3D12_OWNER*)q->device->owner;if(FAILED(o->result)){SetDeviceError(q->device,o->result);return o->result;}
@@ -309,6 +313,10 @@ int main(int argc,char**argv){
   while(!held)Sleep(1);
   cpu_signal(f,1);q.gone();t.join();assert(done()==V({53,54}));}
  assert(errors.empty());
+ {/* a pipeline of a deferred Execute did not compile: nothing of it runs, the error is reported, the queue goes on */
+  Queue q(&d);auto f=fence_new(),g=fence_new();q.wait(f,1);assert(once(q,{57})==S_OK);q.signal(g,1);
+  pipelines=E_OUTOFMEMORY;cpu_signal(f,1);assert(until(g,1)&&done().empty()&&errors.empty());pipelines=S_OK;
+  q.gone();assert(errors==std::vector<HRESULT>({E_OUTOFMEMORY})&&!d.worker_error);errors.clear();}
  {/* the device is lost in a deferred replay: the error is reported, later work refused, nothing hangs */
   Queue q(&d);auto f=fence_new(),g=fence_new();q.wait(f,1);assert(once(q,{61})==S_OK&&once(q,{62})==S_OK);q.signal(g,1);
   owner.result=DXGI_ERROR_DEVICE_HUNG;cpu_signal(f,1);assert(until(g,1)&&done().empty());
@@ -337,7 +345,8 @@ def bridge():
 def device_error():
     text = DDI.read_text()
     start = text.index('static thread_local bool t_ingress_worker;')
-    return text[start:text.index('\n}\n', start) + 3]
+    setter = text.index('static void SetDeviceError(', start)
+    return text[start:text.index('\n}\n', setter) + 3]
 
 
 class QueueIngress(unittest.TestCase):

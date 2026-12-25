@@ -1,34 +1,41 @@
 #pragma once
-/* START-REST (EXP3271, frames 2 and 3 of a scored run): a pipeline created
- * by the thread that presents is compiled inside its CreatePipelineState,
- * and the whole frame waits for it (three compute pipelines, 47 ms), while
- * the same thread then works for 51 ms without a driver call.
- * APPLE_AGX_D3D12_ASYNC_PSO=1 gives such a compile to one worker thread.
+/* The compile workers of APPLE_AGX_D3D12_ASYNC_PSO=1.
  *
- * This driver already compiles lazily at the first record (EAGER_PSO=0), so
- * a creation that returns before its compile is a supported state.
+ * START-REST (EXP3271): a pipeline created by the thread that presents was
+ * compiled inside its CreatePipelineState and the whole frame waited for it.
+ * EXP3286: a game that creates pipelines while it is played had 186 such
+ * compiles, 45 of them (1.1 s) in one frame, on the thread that records and
+ * executes as well; a queue of 4 was full at once.
+ *
+ * A pipeline takes two steps. The map step translates its shaders and gives
+ * recording the slots its root arguments go to; the compile step makes the
+ * programs. Workers do all waiting map steps first, so recording seldom
+ * waits; an execution brings the pipelines it needs to the front and compiles
+ * those nobody has started itself.
  * Invariants:
- * - the pipeline's own compile_lock and S_FALSE state decide who compiles: a
- *   record that comes first compiles itself, one that comes in between waits,
- *   and the worker then finds the result (it never compiles twice);
- * - a job holds a copy of what the compile needs from the root signature,
- *   which the application may destroy after the creation;
- * - Forget() returns only when the worker no longer uses the pipeline, so
- *   its storage can go; Shutdown() likewise for the whole device;
- * - at most kDepth pipelines wait. When the queue is full Submit() refuses
- *   and the caller compiles at once, as without the switch: a long load
- *   cannot pile compiles up in front of the frame that follows it.
- * Win32 thread pool API only (a private pool of one thread, so its stack
- * size is ours and nobody waits for the loader lock at shutdown). */
-template <typename Pso, typename Views>
+ * - the pipeline's own locks and states decide who maps and who compiles: a
+ *   second thread waits for the first and finds the result, nothing is done
+ *   twice, and a job may be taken away at any time before its compile;
+ * - a job is only the pipeline: what the compile needs from the root
+ *   signature, which the application may destroy after the creation, is copied
+ *   into the pipeline before Submit();
+ * - Forget() returns only when no worker uses the pipeline, so its storage can
+ *   go; Shutdown() likewise for the whole device;
+ * - when kDepth pipelines wait, Submit() refuses and the caller compiles at
+ *   once, as without the switch.
+ * Two workers: tests/test_compile_threads.py compiles on several threads.
+ * Win32 thread pool API only (a private pool, so its stack size and priority
+ * are ours and nobody waits for the loader lock at shutdown). */
+enum AgxPsoStep { kAgxPsoMap, kAgxPsoCompile };
+template <typename Pso>
 struct AgxD3d12AsyncPso {
-    static constexpr UINT kDepth = 4;
+    static constexpr UINT kDepth = 256, kWorkers = 2;
     static constexpr SIZE_T kStackReserve = 8u << 20;
-    typedef void (*Run)(void *context, Pso *pso, const Views &views, UINT64 queued_at);
+    typedef void (*Run)(void *context, Pso *pso, AgxPsoStep step, UINT64 queued_at);
     struct Job {
         Pso *pso;
         UINT64 queued_at;
-        Views views;
+        BOOL mapped; /* a worker has the map step, or had it */
     };
     /* All zero is the valid empty state (the device memsets itself). */
     SRWLOCK lock;
@@ -37,29 +44,54 @@ struct AgxD3d12AsyncPso {
     PTP_WORK work;
     Run run;
     void *context;
-    Pso *running;
-    BOOL active;  /* a callback is submitted or runs */
-    BOOL refused; /* no worker could be made, or the device is going away */
-    UINT head, count;
+    Pso *running[kWorkers];
+    BOOL present[kWorkers]; /* the callback that owns running[i] is inside */
+    UINT active;            /* callbacks submitted or inside */
+    BOOL refused;           /* no worker could be made, or the device is going away */
+    UINT count, urgent;     /* job[0..urgent) are needed by an execution */
     Job job[kDepth];
 
+    /* lock held */
+    void Remove(UINT i) {
+        for (--count; i < count; ++i) job[i] = job[i + 1u];
+    }
+    UINT Find(const Pso *pso) const {
+        UINT i = 0;
+        while (i < count && job[i].pso != pso) ++i;
+        return i;
+    }
     static VOID CALLBACK Callback(PTP_CALLBACK_INSTANCE, PVOID self_pointer, PTP_WORK) {
         auto *self = static_cast<AgxD3d12AsyncPso *>(self_pointer);
+        /* the game's threads first; the pool and its threads are ours */
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         AcquireSRWLockExclusive(&self->lock);
+        UINT slot = 0;
+        while (self->present[slot]) ++slot; /* active <= kWorkers */
+        self->present[slot] = TRUE;
         while (self->count) {
-            const Job job = self->job[self->head];
-            self->head = (self->head + 1u) % kDepth;
-            --self->count;
-            self->running = job.pso;
+            UINT i = 0;
+            if (!self->urgent)
+                while (i < self->count && self->job[i].mapped) ++i;
+            const AgxPsoStep step = self->urgent || i == self->count ? kAgxPsoCompile : kAgxPsoMap;
+            if (step == kAgxPsoCompile) i = 0;
+            const Job job = self->job[i];
+            if (step == kAgxPsoMap) {
+                self->job[i].mapped = TRUE;
+            } else {
+                self->Remove(0);
+                if (self->urgent) --self->urgent;
+            }
+            self->running[slot] = job.pso;
             const Run run = self->run;
             void *const context = self->context;
             ReleaseSRWLockExclusive(&self->lock);
-            run(context, job.pso, job.views, job.queued_at);
+            run(context, job.pso, step, job.queued_at);
             AcquireSRWLockExclusive(&self->lock);
-            self->running = nullptr;
+            self->running[slot] = nullptr;
             WakeAllConditionVariable(&self->idle);
         }
-        self->active = FALSE;
+        self->present[slot] = FALSE;
+        --self->active;
         ReleaseSRWLockExclusive(&self->lock);
     }
     /* lock held */
@@ -72,7 +104,7 @@ struct AgxD3d12AsyncPso {
             TP_POOL_STACK_INFORMATION stack = {};
             stack.StackReserve = kStackReserve;
             stack.StackCommit = 64u << 10;
-            SetThreadpoolThreadMaximum(pool, 1);
+            SetThreadpoolThreadMaximum(pool, kWorkers);
             InitializeThreadpoolEnvironment(&environment);
             SetThreadpoolCallbackPool(&environment, pool);
             if (SetThreadpoolStackInformation(pool, &stack) && SetThreadpoolThreadMinimum(pool, 1))
@@ -86,7 +118,7 @@ struct AgxD3d12AsyncPso {
         return false;
     }
     /* 1 queued, 0 queue full (compile now), -1 no worker (compile now) */
-    int Submit(Run function, void *function_context, Pso *pso, const Views &views, UINT64 now) {
+    int Submit(Run function, void *function_context, Pso *pso, UINT64 now) {
         int result = 0;
         AcquireSRWLockExclusive(&lock);
         if (!Start()) {
@@ -94,38 +126,58 @@ struct AgxD3d12AsyncPso {
         } else if (count < kDepth) {
             run = function;
             context = function_context;
-            Job &slot = job[(head + count) % kDepth];
-            slot.pso = pso;
-            slot.queued_at = now;
-            slot.views = views;
-            ++count;
+            job[count++] = {pso, now, FALSE};
             result = 1;
-            if (!active) {
-                active = TRUE;
+            if (active < kWorkers) {
+                ++active;
                 SubmitThreadpoolWork(work);
             }
         }
         ReleaseSRWLockExclusive(&lock);
         return result;
     }
+    /* An execution needs the pipeline: behind the ones it named before. */
+    void Front(const Pso *pso) {
+        AcquireSRWLockExclusive(&lock);
+        UINT i = Find(pso);
+        if (i < count && i >= urgent) {
+            const Job needed = job[i];
+            for (; i > urgent; --i) job[i] = job[i - 1u];
+            job[urgent++] = needed;
+        }
+        ReleaseSRWLockExclusive(&lock);
+    }
+    /* True when no worker had started its compile: the caller does it. Forget
+     * for a pipeline that is going away. */
+    bool Take(const Pso *pso) {
+        AcquireSRWLockExclusive(&lock);
+        const UINT i = Find(pso);
+        const bool found = i < count;
+        if (found) {
+            Remove(i);
+            if (i < urgent) --urgent;
+        }
+        ReleaseSRWLockExclusive(&lock);
+        return found;
+    }
     /* The pipeline is destroyed: drop its job, or wait until it is done. */
     void Forget(const Pso *pso) {
+        (void)Take(pso);
         AcquireSRWLockExclusive(&lock);
-        UINT kept = 0;
-        for (UINT i = 0; i < count; ++i) {
-            const UINT from = (head + i) % kDepth, to = (head + kept) % kDepth;
-            if (job[from].pso == pso) continue;
-            if (from != to) job[to] = job[from];
-            ++kept;
+        for (UINT i = 0; i < kWorkers;) {
+            if (running[i] != pso) {
+                ++i;
+                continue;
+            }
+            SleepConditionVariableSRW(&idle, &lock, INFINITE, 0);
+            i = 0;
         }
-        count = kept;
-        while (running == pso) SleepConditionVariableSRW(&idle, &lock, INFINITE, 0);
         ReleaseSRWLockExclusive(&lock);
     }
     /* The device goes away; its owner still lives. No Submit afterwards. */
     void Shutdown() {
         AcquireSRWLockExclusive(&lock);
-        count = 0;
+        count = urgent = 0;
         refused = TRUE;
         PTP_WORK last_work = work;
         PTP_POOL last_pool = pool;

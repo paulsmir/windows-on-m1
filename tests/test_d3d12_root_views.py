@@ -211,9 +211,10 @@ class RootViews(unittest.TestCase):
     def test_the_pipeline_root_views_reach_every_compile(self):
         ddi, owner = DDI.read_text(), OWNER.read_text()
         compute = function(ddi, 'static HRESULT CompileCompute(')
-        self.assertIn('RootViews(root, &pso->root_views);', compute)
+        self.assertIn('RootViews(root, &pso->root_views);', function(ddi, 'static void PrepareCompute('))
+        self.assertLess(compute.index('PrepareCompute(pso, root);'), compute.index('AgxD3d12OwnerCreateComputeRoot('))
         self.assertIn('AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, 0u, NULL, &pso->root_views, &pso->compute)', compute)
-        graphics = function(ddi, 'static HRESULT CompileGraphics(')
+        graphics = function(ddi, 'static HRESULT PrepareGraphics(')
         self.assertLess(graphics.index('memset(&desc, 0, sizeof(desc));'), graphics.index('desc.Root = &pso->root_views;'))
         variant = function(ddi, 'static void *MinmaxVariant(')
         self.assertIn('AgxD3d12OwnerCreateComputeRoot(owner, pso->cs, flags, key.slot[AGX_D3D12_HEAP_CS],\n                                                key.checked ? nullptr : &pso->root_views, &v->compute);', variant)
@@ -225,9 +226,10 @@ class RootViews(unittest.TestCase):
         self.assertIn('RootViewsScope roots(root);', function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeRoot('))
         self.assertIn('RootViewsScope roots(desc->Root);', function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateGraphics('))
         flags = function(owner, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(')
-        self.assertLess(flags.index('translate_shader('), flags.index('mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens, &compute->Unchecked);'))
-        self.assertLess(flags.index('mark_root_views('), flags.index('create_compute_state('))
-        shader = function(owner, 'static void *create_shader(')
+        self.assertLess(flags.index('translate_compute(pipe, tokens, compute)'), flags.index('create_compute_state('))
+        compute = function(owner, 'static struct nir_shader *translate_compute(')
+        self.assertLess(compute.index('translate_shader('), compute.index('mark_root_views(nir, MESA_SHADER_COMPUTE, &compute->Bindings, tokens, &compute->Unchecked);'))
+        shader = function(owner, 'static struct nir_shader *translate_stage(')
         self.assertLess(shader.index('translate_shader('), shader.index('mark_root_views(nir, stage, bindings, tokens, unchecked);'))
 
     def test_every_stage_keeps_its_unchecked_slots(self):

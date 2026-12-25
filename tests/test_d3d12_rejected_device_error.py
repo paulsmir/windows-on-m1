@@ -61,9 +61,9 @@ class RejectedDeviceError(unittest.TestCase):
         # The one owner of the device error, once the queue ingress worker exists.
         setter = 'static void SetDeviceError('
         actual = (block(source, 'struct AgxD3d12Device {') + ';\n' +
-                  ('static thread_local bool t_ingress_worker;\n' + block(source, setter) + '\n'
+                  ('static thread_local bool t_ingress_worker;\n' + block(source, 'static void ErrorReceipt(') + '\n' + block(source, setter) + '\n'
                    if setter in source else '') +
-                  block(source, 'static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error) {') + '\n' +
+                  block(source, 'static void ReportRejectedDeviceError(D3D12DDI_HDEVICE handle, HRESULT error, UINT line) {') + '\n' +
                   block(source, 'static HRESULT APIENTRY CreateDevice(') + '\n' +
                   re.search(r'\nstatic constexpr UINT kSoEntries = [^;]*;', source)[0] + '\n' +
                   block(source, 'struct AgxD3d12StreamOutput {') + ';\n' +
@@ -88,7 +88,7 @@ class RejectedDeviceError(unittest.TestCase):
         actual += block(source, 'struct AgxD3d12CommandQueue {') + ';\n'
         actual += block(source, 'static SIZE_T APIENTRY CalcPrivateCommandQueueSize(') + '\n'
         actual += block(source, 'static HRESULT APIENTRY CreateCommandQueue(') + '\n'
-        queue_helper = 'static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error) {'
+        queue_helper = 'static void ReportRejectedQueueError(D3D12DDI_HCOMMANDQUEUE handle, HRESULT error, UINT line) {'
         if queue_helper in source:
             actual += block(source, queue_helper) + '\n'
         selected_list = 'AGX_ASSIGN(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnBlt, AGX_REJECT(D3D12DDI_COMMAND_LIST_FUNCS_3D_0003, pfnBlt));'

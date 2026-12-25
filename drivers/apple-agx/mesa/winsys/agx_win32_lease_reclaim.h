@@ -58,7 +58,38 @@ typedef struct {
   void *batch, *backend, *capsule;
   const void *render;
   void *ranges;
+  /* Receipt: the last fence waited for, how many waits, and the scenes (and
+   * their units) the older submissions held when that wait began. */
+  uint64_t waited;
+  unsigned waits, held, units;
 } AGX_WIN32_LEASE_RECLAIM_BINDING;
+
+/* Receipt only: the 64 KiB units of a scene by its id, from its ACQUIRE. A
+ * scene keeps its storage and id for life, so one word per entry (id << 16 |
+ * units, written whole) needs no lock; a displaced entry reads as 0. units 0
+ * looks up. */
+#define AGX_WIN32_SCENE_USE_WORDS 8u
+static inline unsigned
+agx_win32_scene_units(uint64_t scene, unsigned units)
+{
+   static volatile uint64_t known[256];
+   const uint64_t key = scene << 16;
+   if (units)
+      known[scene % 256u] = key | (units & 0xffffu);
+   const uint64_t entry = known[scene % 256u];
+   return (entry & ~(uint64_t)0xffffu) == key ? (unsigned)(entry & 0xffffu) : 0u;
+}
+
+/* Receipt only: whether `scenes` or `units` in use is more than ever before. */
+static inline int
+agx_win32_scene_peak(unsigned scenes, unsigned units)
+{
+   static volatile unsigned most_scenes, most_units;
+   const int peak = scenes > most_scenes || units > most_units;
+   if (scenes > most_scenes) most_scenes = scenes;
+   if (units > most_units) most_units = units;
+   return peak;
+}
 
 /* Release the leases of completed older submissions, oldest first; stop at the
  * first one the GPU has not completed. Entries whose lease is already back are

@@ -42,6 +42,8 @@ static AgxD3d12Range *RangesOf(const AgxD3d12RootSignature *) {static AgxD3d12Ra
 static D3D12DDI_STATIC_SAMPLER *StaticSamplersOf(const AgxD3d12RootSignature *) {static D3D12DDI_STATIC_SAMPLER s[1];return s;}
 static UINT DescriptorBytes(UINT type) {return type==D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 32 : 64;}
 static UINT BindTable(AgxD3d12CommandList *,const AgxD3d12RootSignature *,const AgxD3d12RootParameter &,UINT64,AgxD3d12Dispatch *) {return 0;}
+static const decltype(FakePso::compute) &RecordCompute(const FakePso *p) {return p->compute;}
+static const decltype(FakePso::graphics) &RecordGraphics(const FakePso *p) {return p->graphics;}
 /* PRODUCTION_ROOT_RESOLUTION */
 
 static void root_descriptors(bool missing) {

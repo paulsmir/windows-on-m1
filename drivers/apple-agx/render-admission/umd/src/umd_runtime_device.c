@@ -84,12 +84,15 @@ static BOOL AdmissionUmdTraceLightStage(PCSTR Stage, HRESULT Status) {
          strstr(Stage, "present") != NULL || strstr(Stage, "wait") != NULL ||
          strstr(Stage, "frame") != NULL ||
          strstr(Stage, "shader-stats") != NULL ||
+         strcmp(Stage, "measure-process-exit") == 0 ||
+         strcmp(Stage, "measure-d3d12-queue-context") == 0 ||
          strcmp(Stage, "measure-d3d12-view-mismatch") == 0 ||
          strcmp(Stage, "measure-d3d12-clear-rect") == 0 ||
          strcmp(Stage, "measure-d3d12-dropped-call") == 0 ||
          strcmp(Stage, "measure-d3d12-unbound-root") == 0 ||
          strcmp(Stage, "measure-d3d12-predication") == 0 ||
          strcmp(Stage, "measure-d3d12-pso-eager") == 0 ||
+         strcmp(Stage, "measure-d3d12-pso-async") == 0 ||
          strcmp(Stage, "measure-d3d12-translation") == 0;
 }
 

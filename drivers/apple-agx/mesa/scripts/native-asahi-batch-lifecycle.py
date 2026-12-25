@@ -1066,6 +1066,7 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
     project_d3d_robustness(out,save)
     project_crawl_bindful(out,save)
     project_soft_faults(out,save)
+    project_compile_outside(out,save)
     project_wait_timing(out,save)
 
 
@@ -1391,6 +1392,42 @@ agx_has_soft_fault(struct agx_device *dev)
 
    agx_compile_shader_nir(nir, &key, &compiled->b);
 ''')+state[b:]
+    save(sp,state)
+
+
+def project_compile_outside(out,save):
+    """ASYNC_PSO: name the parts of a shader's creation that touch only that
+    shader (the NIR passes of agx_shader_initialize and the compiler). An owner
+    whose compile may run beside other work leaves its lock there
+    (winsys/agx_d3d12_windows.cpp owner_compile_outside); buffers, variant
+    tables, statistics and debug notes stay outside the brackets."""
+    sp='src/gallium/drivers/asahi/agx_state.c';state=(out/sp).read_text()
+    a,b=function(state,'agx_compile_nir')
+    head=state.rindex('\n\n',0,a)+1
+    body=replace(state[a:b],'''   if (agx_win32_soft_faults(dev))
+''','''   agx_win32_compile_outside(1);
+   if (agx_win32_soft_faults(dev))
+''')
+    body=replace(body,'''   agx_compile_shader_nir(nir, &key, &compiled->b);
+''','''   agx_compile_shader_nir(nir, &key, &compiled->b);
+   agx_win32_compile_outside(0);
+''')
+    state=state[:head]+'''
+void (*AgxWin32CompileOutsideHook)(int leave);
+static void
+agx_win32_compile_outside(int leave)
+{
+   void (*hook)(int) = AgxWin32CompileOutsideHook;
+   if (hook)
+      hook(leave);
+}
+'''+state[head:a]+body+state[b:]
+    call='''   agx_shader_initialize(dev, so, nir, ctx->support_lod_bias, ctx->robust,
+                         ctx->windows_d3d_robust);
+'''
+    if state.count(call)!=2:
+        raise RuntimeError('Native shader initialization callers changed')
+    state=state.replace(call,'   agx_win32_compile_outside(1);\n'+call+'   agx_win32_compile_outside(0);\n')
     save(sp,state)
 
 

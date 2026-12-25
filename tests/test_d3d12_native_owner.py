@@ -66,8 +66,10 @@ class NativeOwner(unittest.TestCase):
                       body(text, 'extern "C" HRESULT AgxD3d12OwnerCreateCompute('))
         create = body(text, 'extern "C" HRESULT AgxD3d12OwnerCreateComputeFlags(')
         # C44: DXBC tokens or a DXIL program part, one translation entry
-        self.assertIn('translate_shader(tokens, MESA_SHADER_COMPUTE,', create)
-        self.assertIn('&compute->Bindings, 0u, 0u, NULL, &error)', create)
+        self.assertIn('translate_compute(pipe, tokens, compute)', create)
+        shader = body(text, 'static struct nir_shader *translate_compute(')
+        self.assertIn('translate_shader(tokens, MESA_SHADER_COMPUTE,', shader)
+        self.assertIn('&compute->Bindings, 0u, 0u, NULL, &error)', shader)
         # EXP3286: the store's miss path; translate_shader looks a repeated program up first
         translate = body(text, 'static struct nir_shader *translate_shader_now(')
         # SRV-1: shader_binding_limits() plus only DXBC_BINDING_SRV_SSBO (APPLE_AGX_D3D12_SRV_SSBO)
@@ -180,7 +182,8 @@ class NativeOwner(unittest.TestCase):
         create = body(text, 'extern "C" HRESULT AgxD3d12OwnerCreateGraphics(')
         self.assertIn('rast.scissor = 1;', create)
         self.assertIn('rast.clip_halfz = 1;', create)
-        self.assertIn('translate_shader(tokens, stage,', body(text, 'static void *create_shader('))
+        self.assertIn('translate_stage(pipe, tokens, stage,', body(text, 'static void *create_shader('))
+        self.assertIn('translate_shader(tokens, stage,', body(text, 'static struct nir_shader *translate_stage('))
         self.assertIn('&graphics->VsBindings', create)
         self.assertIn('&graphics->PsBindings', create)
         draw = body(text, 'extern "C" HRESULT AgxD3d12OwnerDraw(')

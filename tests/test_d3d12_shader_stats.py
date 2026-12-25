@@ -197,10 +197,11 @@ class ShaderStatsReceipt(unittest.TestCase):
         # the statistics' HASH_LO: both must hash the same bytes, the whole
         # CS program (its dword count from the token header).
         text = DDI.read_text()
-        compile_fn = function(text, 'static HRESULT CompileCompute(')
+        body = function(text, 'static HRESULT CompileCompute(')
+        compile_fn = function(text, 'static void PrepareCompute(')
         self.assertIn('pso->cs_tag = static_cast<UINT>(agx_win32_shader_hash(pso->cs, '
                       'static_cast<size_t>(pso->cs_dwords) * sizeof(UINT)));', compile_fn)
-        self.assertLess(compile_fn.index('pso->cs_tag ='), compile_fn.index('pso->compiled ='))
+        self.assertLess(body.index('PrepareCompute(pso, root);'), body.index('pso->compiled ='))
         dispatch = function(text, 'static void RecordDispatch(')
         self.assertIn('const UINT receipt[] = {refusal, x, y, z, root ? root->parameters : 0u, pso ? pso->cs_tag : 0u};',
                       dispatch)

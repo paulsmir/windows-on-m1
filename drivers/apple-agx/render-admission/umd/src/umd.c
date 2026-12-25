@@ -498,6 +498,42 @@ static LONG CALLBACK AdmissionUmdNullCall(EXCEPTION_POINTERS *Info) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* A fault in any module of the process (EXP3286: the D3D9 layer read
+ * through a bad pointer after a failure, and only a crash dump said so).
+ * Programs also raise and handle such faults on purpose, so each site gets
+ * one line and the last, fatal one is not lost behind a repeated one:
+ * reject-fault {tid, module name prefix (2 words), offset, access (0 read,
+ * 1 write, 8 execute), address low word, site number}, hr the exception
+ * code. */
+#define ADMISSION_UMD_FAULT_SITES 64u
+static void AdmissionUmdFaultSite(const EXCEPTION_RECORD *Record) {
+  static PVOID volatile sites[ADMISSION_UMD_FAULT_SITES];
+  PVOID address = Record->ExceptionAddress;
+  UINT values[7] = {0};
+  UINT i;
+  if (address == NULL ||
+      (Record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
+       Record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION &&
+       Record->ExceptionCode != EXCEPTION_INT_DIVIDE_BY_ZERO))
+    return;
+  for (i = 0u; i < ADMISSION_UMD_FAULT_SITES; ++i) {
+    PVOID seen = InterlockedCompareExchangePointer(&sites[i], address, NULL);
+    if (seen == address) return;
+    if (seen == NULL) break;
+  }
+  if (i == ADMISSION_UMD_FAULT_SITES) return;
+  values[0] = GetCurrentThreadId();
+  AdmissionUmdModuleOffset((ULONG_PTR)address, &values[1], &values[3]);
+  if (Record->NumberParameters >= 2u) {
+    values[4] = (UINT)Record->ExceptionInformation[0];
+    values[5] = (UINT)Record->ExceptionInformation[1];
+  }
+  values[6] = i;
+  AdmissionUmdDiagnostic("reject-fault", (HRESULT)Record->ExceptionCode,
+                         values, 7u);
+  AdmissionUmdDiagnosticFlush();
+}
+
 /* EXP1332 receipt-only: on the FL 11_0 desktop WindowsTerminal.exe fails
  * fast in ucrtbase (abort from std::terminate), closing the consoles it
  * hosts, with no driver refusal recorded. The unhandled C++ exception passes
@@ -525,8 +561,10 @@ static ADMISSION_UMD_CXX_SITE AdmissionUmdCxxSites[ADMISSION_UMD_CXX_SITES];
 static UINT AdmissionUmdCxxSiteOverflow;
 static UINT AdmissionUmdCxxCycle;
 
-static void AdmissionUmdCxxSiteCount(const UINT *Frame, UINT Line) {
+/* TRUE: the first throw of its site since the last flush */
+static BOOL AdmissionUmdCxxSiteCount(const UINT *Frame, UINT Line) {
   UINT i;
+  BOOL first = FALSE;
   AcquireSRWLockExclusive(&AdmissionUmdCxxSiteLock);
   for (i = 0u; i < ADMISSION_UMD_CXX_SITES; ++i) {
     ADMISSION_UMD_CXX_SITE *site = &AdmissionUmdCxxSites[i];
@@ -542,11 +580,13 @@ static void AdmissionUmdCxxSiteCount(const UINT *Frame, UINT Line) {
       site->Offset = Frame[2];
       site->Line = Line;
       site->Count = 1u;
+      first = TRUE;
       break;
     }
   }
   if (i == ADMISSION_UMD_CXX_SITES) ++AdmissionUmdCxxSiteOverflow;
   ReleaseSRWLockExclusive(&AdmissionUmdCxxSiteLock);
+  return first;
 }
 
 /* One row per throw site seen since the previous SetDisplayMode:
@@ -657,7 +697,7 @@ static void AdmissionUmdCxxThrowReceipt(EXCEPTION_POINTERS *Info) {
   UINT more[16] = {0};
   UINT found = 0u;
   const void *strings[4] = {NULL, NULL, NULL, NULL};
-  BOOL keep;
+  BOOL keep, first;
   thrown[0] = frames[0] = GetCurrentThreadId();
   __try {
     AdmissionUmdCxxThrowWalk(record, thrown, more, strings);
@@ -679,14 +719,16 @@ static void AdmissionUmdCxxThrowReceipt(EXCEPTION_POINTERS *Info) {
     frames[3u + 3u * found] = offset;
     ++found;
   }
-  AdmissionUmdCxxSiteCount(&frames[1],
+  first = AdmissionUmdCxxSiteCount(&frames[1],
                            thrown[1] == 0x75736552u ? more[14] : 0u);
   keep = InterlockedIncrement(&AdmissionUmdCxxThrows) <= 32;
   if (!keep) {
     UINT lower = frames[1] | 0x20202020u;
     BOOL ddisplayResult = thrown[1] == 0x75736552u && lower == 0x70736964u; /* "ddis" */
     BOOL d3d11Com = thrown[1] == 0x6d6f635fu /* "_com" */ && lower == 0x31643364u; /* "d3d1" */
-    keep = (ddisplayResult || d3d11Com) &&
+    /* a game's last throw came from a place not seen before (EXP3286), behind
+     * 32 repeats of an earlier one */
+    keep = (ddisplayResult || d3d11Com || first) &&
            InterlockedIncrement(&AdmissionUmdCxxExtra) <= 256;
   }
   if (!keep) return;
@@ -802,6 +844,9 @@ static LONG CALLBACK AdmissionUmdFaultReceipt(EXCEPTION_POINTERS *Info) {
       Info->ExceptionRecord->NumberParameters >= 3u &&
       Info->ExceptionRecord->ExceptionInformation[0] == 0x19930520u)
     AdmissionUmdCxxThrowReceipt(Info);
+  if (Info != NULL && Info->ExceptionRecord != NULL &&
+      AdmissionUmdMeasureEnabled())
+    AdmissionUmdFaultSite(Info->ExceptionRecord);
   return AdmissionUmdNullCall(Info);
 }
 
@@ -820,6 +865,12 @@ BOOL WINAPI DllMain(HINSTANCE Instance, DWORD Reason, LPVOID Reserved) {
     }
   }
   if (Reason == DLL_PROCESS_DETACH) {
+    /* The process leaves by itself (ExitProcess). Without this line at the end
+     * of a trace it was killed, faulted, or still runs. */
+    if (Reserved != NULL) {
+      const UINT values[] = {GetCurrentThreadId()};
+      AdmissionUmdDiagnostic("measure-process-exit", S_OK, values, 1u);
+    }
     if (AdmissionUmdNullCallHandler != NULL && Reserved == NULL)
       RemoveVectoredExceptionHandler(AdmissionUmdNullCallHandler);
     /* Unloaded while the process runs: give SIGABRT back, keeping a handler

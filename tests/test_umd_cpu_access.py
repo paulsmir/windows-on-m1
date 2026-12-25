@@ -73,13 +73,14 @@ struct ADMISSION_UMD_DEVICE {
   SRWLOCK ScreenBufferLock;
   UINT CpuAccessSnapshots;
   APPLE_AGX_U64 OwnerCookie;
-  BOOL DrawTerminal;
+  BOOL DrawTerminal, GpuvaFailure;
 };
 static void AcquireSRWLockExclusive(SRWLOCK *l) { assert(!*l); *l=1; }
 static void ReleaseSRWLockExclusive(SRWLOCK *l) { assert(*l==1); *l=0; }
 static std::vector<std::array<UINT,16>> rows;
 static unsigned flushed;
 static void AdmissionUmdDiagnostic(const char *stage,HRESULT,const UINT *v,UINT n) {
+  if (!strcmp(stage,"reject-d3d12-owner-state")) return;
   assert(strcmp(stage,"measure-bo-cpu-access")==0 && n==16);
   std::array<UINT,16> row; memcpy(row.data(),v,sizeof(row));
   if(((row[0]>>8)&0xffu)==4u) return; /* reason 4: live rows (EXP1918U3), not part of the snapshot contract */
@@ -89,11 +90,15 @@ static void AdmissionUmdDiagnosticFlush() { ++flushed; }
 static void AdmissionUmdStagingInvalidate(int *) {}
 @@SCREEN@@
 struct pipe_resource { uint64_t Token; };
+struct pipe_context;
+using LONG = int;
+static LONG InterlockedIncrement(volatile LONG *p) { return *p = *p + 1; }
+static bool AgxWin32AsahiContextFaulted(pipe_context *) { return false; }
 static int AgxWin32AsahiResourceIdentity(pipe_resource *r,AGX_WIN32_RELOC_ALLOCATION *i) {
   i->Token=r->Token;return r->Token!=0;
 }
 struct AGX_D3D12_BUFFER { void *Resource; unsigned long long GpuVa; void *Cpu; unsigned long long Bytes; };
-struct AGX_D3D12_OWNER { ADMISSION_UMD_DEVICE Runtime; };
+struct AGX_D3D12_OWNER { ADMISSION_UMD_DEVICE Runtime; pipe_context *Context; };
 struct OwnerLock { explicit OwnerLock(AGX_D3D12_OWNER *) {} };
 @@OWNER@@
 struct AgxD3d12Device { void *owner; CB *kernel; struct { void *handle; } runtime; };

@@ -107,7 +107,7 @@ class Ov6cVsUavAccess(unittest.TestCase):
         self.assertIn('const unsigned no_store = dispatch.pso ? dispatch.pso->compute.UavNoStore : 0u;', d)
         # the classification never reaches the owner draw (command stream);
         # it also decides whether a draw of zero indices has an effect
-        self.assertIn('pso->graphics.VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;', d)
+        self.assertIn('RecordGraphics(pso).VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;', d)
         self.assertEqual(len(re.findall(r'VsMemoryAccess', d)), 3)
 
 

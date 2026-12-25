@@ -109,6 +109,13 @@ static LONG InterlockedIncrement(volatile LONG *value) { return ++*value; }
     return old;
 }
 static unsigned list_errors, list_error_line, list_error_replay;
+/* EXP3286: a game ended after errors the trace did not name. Each one handed
+ * to the runtime leaves its status, kind and the line of its report. */
+static unsigned error_lines[3];
+static UINT error_line;
+union LARGE_INTEGER { int64_t QuadPart; };
+static void QueryPerformanceFrequency(LARGE_INTEGER *v) { v->QuadPart = 1000000; }
+static void QueryPerformanceCounter(LARGE_INTEGER *v) { static int64_t now; v->QuadPart = ++now; }
 static void AdmissionUmdDiagnostic(const char *name, HRESULT status,
                                    const UINT *values, UINT count) {
     if (!std::strcmp(name, "measure-d3d12-list-error")) {
@@ -116,6 +123,12 @@ static void AdmissionUmdDiagnostic(const char *name, HRESULT status,
         ++list_errors;
         list_error_line = values[0];
         list_error_replay = values[1];
+        return;
+    }
+    if (!std::strcmp(name, "reject-d3d12-error")) {
+        if (count != 4 || status >= 0 || values[0] < 1 || values[0] > 2 || !values[1]) std::abort();
+        ++error_lines[values[0]];
+        error_line = values[1];
         return;
     }
     if (std::strcmp(name, "measure-d3d12-rejected")) return;
@@ -243,6 +256,7 @@ int main() {
         std::fprintf(stderr, "compute-invalid A=%u B=%u wrong=%u\n", calls[0], calls[1], wrong_handle);
         return 6;
     }
+    const UINT compute_line = error_line;
     calls[0] = calls[1] = wrong_handle = 0;
     if (CreateDevice({}, &args[1]) != S_OK || CreateDevice({}, &args[0]) != S_OK) return 7;
     CreateShader(args[1].hDrvDevice, nullptr, {}, {}, nullptr, 0);
@@ -252,6 +266,7 @@ int main() {
     }
     calls[0] = calls[1] = wrong_handle = 0;
     BlendState::create(args[1].hDrvDevice, nullptr, D3D12DDI_HBLENDSTATE{});
+    if (error_line == compute_line) return 19; /* the caller's line, not a shared one */
     if (calls[0] != 0 || calls[1] != 1 || wrong_handle) {
         std::fprintf(stderr, "state-invalid A=%u B=%u wrong=%u\n", calls[0], calls[1], wrong_handle);
         return 9;
@@ -332,6 +347,10 @@ int main() {
     queue_table.pfnSignalFence(queue_args[0].hDrvCommandQueue, &operation);
     queue_table.pfnSignalFence(queue_args[1].hDrvCommandQueue, &operation);
     if (calls[0] != 1 || calls[1] || diagnostics != 2) return 17;
+    if (error_lines[1] != 17 || error_lines[2] != 5) {
+        std::fprintf(stderr, "error lines device=%u list=%u\n", error_lines[1], error_lines[2]);
+        return 20;
+    }
     std::free(queue_storage[0]);
     std::free(queue_storage[1]);
     std::puts("DEVICE_LIST_QUEUE_ERROR_ROUTE_PASS");

@@ -62,7 +62,7 @@ enum { kUavSlots = 8, kSrvSlots = 128, DXBC_NIR_SRV_SSBO_SLOT = 16, DXBC_NIR_MAX
 enum { AGX_D3D12_HEAP_VS, AGX_D3D12_HEAP_PS, AGX_D3D12_HEAP_GS, AGX_D3D12_HEAP_HS, AGX_D3D12_HEAP_DS, AGX_D3D12_HEAP_CS };
 struct AGX_D3D12_UNCHECKED { uint32_t Cbvs, Buffers; }; struct AgxD3d12PipelineState; struct AgxD3d12RootSignature { UINT parameters; };
 struct AgxD3d12Dispatch { AgxD3d12PipelineState *pso; UINT groups[3], checked; AgxD3d12Heap *uav_heap[kUavSlots], *srv_heap[kSrvSlots]; AgxD3d12Indirect indirect; }; struct D3D12DDI_VIEWPORT { float f[6]; };
-struct AgxD3d12PipelineState { UINT vs_dwords, hs_dwords, ds_dwords, gs_dwords, ps_tag, vb_packed, vb_slot[16]; struct { UINT declared; } so;
+struct AgxD3d12PipelineState { void *maps; UINT vs_dwords, hs_dwords, ds_dwords, gs_dwords, ps_tag, vb_packed, vb_slot[16]; struct { UINT declared; } so;
   UINT cs_dwords, cs_tag; struct { AGX_D3D12_UNCHECKED Unchecked; } compute; struct { AGX_D3D12_UNCHECKED Unchecked[5]; void *Vs; UINT VsMemoryAccess; } graphics; };
 struct AgxD3d12Draw { AgxD3d12PipelineState *pso; AgxD3d12Dispatch vs_bind, ps_bind; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
   D3D12DDI_VIEWPORT viewport; RECT scissor; void *viewport_set; UINT topology; AgxD3d12VertexBuffer vb[16]; FLOAT blend_factor[4];
@@ -103,6 +103,8 @@ static AgxD3d12Heap *HeapAt(AgxD3d12Device *d, UINT64 va, UINT64 *offset) {
   *offset = va - d->heap->gpuva; return d->heap; }
 static bool CaptureViewportSet(AgxD3d12CommandList *) { return true; }
 static HRESULT CompileForRecord(AgxD3d12Device *, AgxD3d12PipelineState *, const void *, bool) { ++compiled; return S_OK; }
+static const decltype(AgxD3d12PipelineState::compute) &RecordCompute(const AgxD3d12PipelineState *p) { return p->compute; }
+static const decltype(AgxD3d12PipelineState::graphics) &RecordGraphics(const AgxD3d12PipelineState *p) { return p->graphics; }
 static UINT table[6]; enum { kUnboundTable = 12 };
 static AgxD3d12Dispatch bound[6]; /* by shader visibility, 0 compute */
 static UINT ResolveRoot(AgxD3d12CommandList *, const void *, UINT64 *, UINT *, UINT stage, AgxD3d12Dispatch *out) {
