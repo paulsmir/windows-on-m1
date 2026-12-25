@@ -1018,7 +1018,7 @@ int main(void) {
         self.assertLess(ddi.index('AgxD3d12OwnerJobExecution(known);'), ddi.index('AgxD3d12OwnerJobCrossBegin('))
         self.assertLess(ddi.index('AgxD3d12OwnerJobCrossBegin('), ddi.index(
             'AgxD3d12OwnerResolveExecution(static_cast<AGX_D3D12_OWNER *>(queue->device->owner), 1, known);'))
-        self.assertLess(ddi.index('AgxD3d12OwnerSubmitForQueue(owner, queue->context)'),
+        self.assertLess(ddi.index('AgxD3d12OwnerSubmitForQueue(owner, wait_context ? wait_context : queue->context)'),
                         ddi.index('AgxD3d12OwnerJobCrossEnd('))
         self.assertIn('queue, SUCCEEDED(hr) ? 1u : 0u);', ddi)
         # heap-table accesses are in no range set: they refuse (11) unless the heap
