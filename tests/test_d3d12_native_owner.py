@@ -68,7 +68,8 @@ class NativeOwner(unittest.TestCase):
         # C44: DXBC tokens or a DXIL program part, one translation entry
         self.assertIn('translate_shader(tokens, MESA_SHADER_COMPUTE,', create)
         self.assertIn('&compute->Bindings, 0u, 0u, NULL, &error)', create)
-        translate = body(text, 'static struct nir_shader *translate_shader(')
+        # EXP3286: the store's miss path; translate_shader looks a repeated program up first
+        translate = body(text, 'static struct nir_shader *translate_shader_now(')
         # SRV-1: shader_binding_limits() plus only DXBC_BINDING_SRV_SSBO (APPLE_AGX_D3D12_SRV_SSBO)
         self.assertIn('return dxbc_translate_tokens_bindings_xfb(tokens, options, dxbc_binding_limits(), bindings,', translate)
         limits = body(text, 'static const uint32_t *dxbc_binding_limits(')

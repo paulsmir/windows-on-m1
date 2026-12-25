@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / 'drivers/apple-agx'
 SRC = DRIVER / 'render-admission/umd/src/umd_gpuva_windows.c'
@@ -73,9 +75,10 @@ struct SLOT { uint64_t Token, Bytes, CanonicalGpuVa; BOOL Active, Direct, System
   struct { BOOL Valid; } Sync; void *NativeBo; RELEASE NativeMapRelease;
   BYTE *PrivateStaging, *LockedBase; D3DKMT_HANDLE KernelAllocation, StagingAllocation; };
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE { ADAPTER *Adapter; H RuntimeDevice; void *KernelContext; CB *KernelCallbacks;
   HRESULT GpuvaFailure; BOOL DrawTerminal, CopyBusy, CopyNoWait, CopyMayMiss; UINT UploadsPending; ULONGLONG CopyBusySpent;
-  UINT CopyBusyRetries, CopyBusyMissed, CopyBusyDelayed, CopyBusyLost; int ScreenBufferLock; SLOT ScreenBuffers[3]; };
+  UINT CopyBusyRetries, CopyBusyMissed, CopyBusyDelayed, CopyBusyLost; int ScreenBufferLock; ADMISSION_UMD_SLOT_ARRAY<SLOT,3> ScreenBuffers; };
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 3u
 #define AcquireSRWLockShared(x) (void)(x)
 #define ReleaseSRWLockShared(x) (void)(x)

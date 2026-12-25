@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c'
 
@@ -69,7 +71,8 @@ struct SLOT { uint64_t Token; BOOL Active,Transition,Resident; D3DKMT_HANDLE Ker
 typedef SLOT ADMISSION_UMD_SCREEN_BUFFER;
 struct HANDLE_ { void *handle; };
 struct CB { HRESULT (*pfnMakeResidentCb)(void*, D3DDDI_MAKERESIDENT*); HRESULT (*pfnMapGpuVirtualAddressCb)(void*, D3DDDI_MAPGPUVIRTUALADDRESS*); };
-struct ADMISSION_UMD_DEVICE { uint64_t NextRenderFence; UINT Magic; SLOT ScreenBuffers[4]; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; HANDLE_ RuntimeDevice; D3DKMT_HANDLE PagingQueue; BOOL ScreenClosing,DrawTerminal; uint64_t PagingWaitToken, PagingDeferToken; ADMISSION_UMD_VA_ALIAS VaAliases[4]; UINT VaAliasCount, VaAliasCapacity; };
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { uint64_t NextRenderFence; UINT Magic; ADMISSION_UMD_SLOT_ARRAY<SLOT,4> ScreenBuffers; SRWLOCK ScreenBufferLock; CB *KernelCallbacks; HANDLE_ RuntimeDevice; D3DKMT_HANDLE PagingQueue; BOOL ScreenClosing,DrawTerminal; uint64_t PagingWaitToken, PagingDeferToken; ADMISSION_UMD_VA_ALIAS VaAliases[4]; UINT VaAliasCount, VaAliasCapacity; };
 static int alias_reserve(ADMISSION_UMD_DEVICE *d, unsigned need) { d->VaAliasCapacity=4; return need<=4; }
 static std::string order; static HRESULT make_hr=E_PENDING;
 static HRESULT make(void*, D3DDDI_MAKERESIDENT *r){ order+="R"; r->PagingFenceValue=9; return make_hr; }

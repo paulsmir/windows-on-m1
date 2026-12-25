@@ -116,7 +116,7 @@ int main(void) {
   assert(!AdmissionUmdScreenCreateClassBuffer(d,1,65536,65536,15,&token));
   assert(!token && Allocations[before+1].Live && d->DrawTerminal);
   bool found=false;
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_LIMIT;++i)
+  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(d);++i)
     if(d->ScreenBuffers[i].Active && d->ScreenBuffers[i].KernelAllocation==before+1) found=true;
   assert(found); free(Allocations[before+1].Data);free(d);
   puts("R145 screen allocation/staging/import/rollback: PASS");

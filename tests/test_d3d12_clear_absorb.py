@@ -427,7 +427,7 @@ class ClearAbsorbWiring(unittest.TestCase):
         self.assertIn('end - c > kDeferredClears', run)
         replay = block(ddi, 'static HRESULT ReplayAndSubmit(')
         loop = replay[replay.index('UINT deferred_first = 0'):replay.index('QueryPerformanceCounter(&replayed);')]
-        self.assertIn('ClearAbsorbEnabled() ? DeferredClearRun(list, c, &draw_index) : 0u', loop)
+        self.assertIn('ClearAbsorbEnabled() && c >= plain_end ? DeferredClearRun(list, c, &draw_index) : 0u', loop)
         # deferred clears skip their own branch and go to that draw only
         self.assertLess(loop.index('if (c >= deferred_first && c < deferred_end) {'), loop.index('command.kind == kCommandClear) {'))
         self.assertIn('if (deferred_end > deferred_first && c == deferred_draw) {', loop)

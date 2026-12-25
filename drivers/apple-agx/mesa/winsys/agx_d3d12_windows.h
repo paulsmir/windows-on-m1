@@ -774,6 +774,10 @@ HRESULT AgxD3d12OwnerSubmitForQueue(AGX_D3D12_OWNER *Owner, HANDLE Context);
  * the next command starts a new KMD job; the firmware times each job.
  * Caller holds the owner lock across replay. */
 void AgxD3d12OwnerSplitBatch(AGX_D3D12_OWNER *Owner);
+/* EXP3286: the command just replayed was refused and will be left out: drops
+ * the heap bindings and clears staged for it, which point into the caller's
+ * freed scratch. 0: the context is faulted, no command after it may run. */
+int AgxD3d12OwnerCommandRefused(AGX_D3D12_OWNER *Owner);
 
 #ifdef __cplusplus
 }

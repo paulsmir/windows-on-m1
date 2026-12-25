@@ -3,24 +3,21 @@
 
 #include "apple_agx_state.h"
 
-/* EXP1060: 256 live buffers per device were exhausted by DWM and apps
- * (CreateBo refused, backend failed). Also the UMD screen-buffer capacity. */
-#define AGX_WIN32_CONSTRUCTION_MAX_OBJECTS 4096u
-
+/* One object per live BO. No fixed number: 256 were not enough for DWM
+ * (EXP1060), 4096 not for a game (EXP3286 o3311). */
 typedef struct _AGX_WIN32_CONSTRUCTION_OBJECT {
   APPLE_AGX_U64 Token;
   APPLE_AGX_U64 Serial;
   APPLE_AGX_U64 Address;
   APPLE_AGX_U64 Bytes;
   APPLE_AGX_U32 Generation;
-  APPLE_AGX_BOOL Active;
 } AGX_WIN32_CONSTRUCTION_OBJECT;
 
 typedef struct _AGX_WIN32_CONSTRUCTION_SPACE {
   APPLE_AGX_U64 Base;
   APPLE_AGX_U64 Next;
-  APPLE_AGX_U32 Generation;
-  AGX_WIN32_CONSTRUCTION_OBJECT Objects[AGX_WIN32_CONSTRUCTION_MAX_OBJECTS];
+  APPLE_AGX_U32 Generation, Count, Capacity;
+  AGX_WIN32_CONSTRUCTION_OBJECT *Objects; /* freed with the last object */
 } AGX_WIN32_CONSTRUCTION_SPACE;
 
 typedef enum _AGX_WIN32_CONSTRUCTION_RESULT {

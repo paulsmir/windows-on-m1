@@ -27,7 +27,7 @@ PROGRAM = r'''
 #define S_OK 0
 #define E_INVALIDARG -1
 #define FAILED(x) ((x) < 0)
-typedef unsigned UINT; typedef int HRESULT; typedef uint64_t UINT64; typedef int DXGI_FORMAT;
+typedef unsigned UINT; typedef int HRESULT; typedef int LONG; typedef uint64_t UINT64; typedef int DXGI_FORMAT;
 enum { D3D12DDI_RT_BUFFER = 1, D3D12DDI_RT_TEXTURE2D = 3 };
 enum D3D12DDI_PREDICATION_OP : int { D3D12DDI_PREDICATION_OP_EQUAL_ZERO = 0, D3D12DDI_PREDICATION_OP_NOT_EQUAL_ZERO = 1 };
 struct D3D12DDI_HCOMMANDLIST { void *pDrvPrivate; }; struct D3D12DDI_HRESOURCE { void *pDrvPrivate; };
@@ -39,9 +39,10 @@ PREDICATE
 struct AgxD3d12Command { UINT kind, unpredicated; AgxD3d12Predicate predicate; };
 struct AgxD3d12CommandList { UINT type, commands, predicated; UINT64 state; AgxD3d12Command command[kListCommands]; };
 static bool IsBundle(const AgxD3d12CommandList *l) { return l->type == 1; }
-static UINT errors, reads, boundaries, rejects, active; static HRESULT read_result;
+static LONG InterlockedIncrement(volatile LONG *v) { return *v = *v + 1; }
+static UINT errors, reads, boundaries, rejects, active, lines; static HRESULT read_result;
 static void ListError(AgxD3d12CommandList *, HRESULT) { ++errors; }
-static void AdmissionUmdDiagnostic(const char *s, HRESULT, const UINT *, UINT) { if (!strncmp(s, "reject-", 7)) ++rejects; }
+static void AdmissionUmdDiagnostic(const char *s, HRESULT, const UINT *, UINT) { if (!strncmp(s, "reject-", 7)) ++rejects; else ++lines; }
 static AgxD3d12Command *AppendCommand(AgxD3d12CommandList *l) { auto *c = &l->command[l->commands++]; memset(c, 0, sizeof(*c)); return c; }
 struct AGX_D3D12_BUFFER { AgxD3d12Heap *heap; }; struct AGX_D3D12_OWNER {};
 static AGX_D3D12_BUFFER HeapBuffer(AgxD3d12Heap *h) { return {h}; }
@@ -97,6 +98,10 @@ int main() {
   list.commands = kListCommands; SetPredication(h, hb, 0, zero); assert(errors == 7);
   /* a failed read stops the replay and is named */
   reset(); SetPredication(h, hb, 0, zero); add(kCommandDraw); read_result = -5; assert(replay().empty() && reads == 1 && rejects == 1);
+  /* a predicate in every frame does not flood the trace; its failure is always named */
+  read_result = 0; lines = 0; for (UINT i = 0; i < 2000; ++i) replay(), boundaries = reads = 0;
+  assert(lines > 200 && lines < 270); read_result = -5; rejects = 0;
+  for (UINT i = 0; i < 300; ++i) replay(), boundaries = reads = 0; assert(rejects == 300);
 }
 '''
 
@@ -105,7 +110,7 @@ class Predication(unittest.TestCase):
     def test_record_and_replay(self):
         kinds = DDI[DDI.index('enum : UINT { kCommandCopy = 1'):]
         kinds = kinds[:kinds.index('};') + 2]
-        code = '\n'.join(block(DDI, m) for m in ('static VOID APIENTRY SetPredication(', 'static bool PredicationStep('))
+        code = '\n'.join(block(DDI, m) for m in ('static bool ReceiptDue(', 'static VOID APIENTRY SetPredication(', 'static bool PredicationStep('))
         source = PROGRAM.replace('KINDS', kinds, 1).replace('PREDICATE', block(DDI, 'struct AgxD3d12Predicate {') + ';', 1).replace('CODE', code, 1)
         with tempfile.TemporaryDirectory(prefix='d3d12-predication-') as tmp:
             path, binary = Path(tmp) / 'a.cpp', Path(tmp) / 'a'

@@ -23,6 +23,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 from test_umd_staging_write_watch import function
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,8 +111,9 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
   unsigned KernelAllocation; ULONGLONG CanonicalGpuVa; SYNC Sync;
 };
 struct SRWLOCK { int shared, exclusive; };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
-  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; UINT ScreenBufferHighWater;
+  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers; UINT ScreenBufferHighWater;
   volatile ULONGLONG *RenderFenceAddress; SRWLOCK ScreenBufferLock;
 };
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) ((d)->ScreenBufferHighWater)
@@ -270,7 +273,8 @@ struct SRWLOCK { int x; };
 static void AcquireSRWLockExclusive(SRWLOCK *) {}
 static void ReleaseSRWLockExclusive(SRWLOCK *) {}
 struct ADMISSION_UMD_SCREEN_BUFFER { uint64_t Token; BOOL Active, Transition, CopyHeld, GpuWritten, UploadRingPending; };
-struct ADMISSION_UMD_DEVICE { ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[2]; UINT ScreenBufferHighWater; SRWLOCK ScreenBufferLock; };
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,2> ScreenBuffers; UINT ScreenBufferHighWater; SRWLOCK ScreenBufferLock; };
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) ((d)->ScreenBufferHighWater)
 ''' + body + r'''
 int main() {

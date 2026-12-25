@@ -213,23 +213,13 @@ void AdmissionUmdVaRecordDeallocate(const void *device, ULONGLONG token,
 
 static ADMISSION_UMD_SCREEN_BUFFER *find_slot(ADMISSION_UMD_DEVICE *device,
                                              uint64_t token) {
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-  volatile LONG *hint = &device->TokenSlotHint[ADMISSION_UMD_SLOT_HASH(token)];
-  UINT cached = (UINT)*hint;
-  if (cached && cached <= ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) &&
-      device->ScreenBuffers[cached - 1u].Active &&
-      device->ScreenBuffers[cached - 1u].Token == token)
-    return &device->ScreenBuffers[cached - 1u];
-#endif
-  for (UINT i=0; i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++i)
-    if (device->ScreenBuffers[i].Active && device->ScreenBuffers[i].Token==token) {
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-      *hint = (LONG)(i + 1u);
-#endif
-      return &device->ScreenBuffers[i];
-    }
-  return NULL;
+  return AdmissionUmdSlotFind(&device->ScreenBuffers, token);
 }
+
+/* The slots of the submission being built: all that have CopyHeld. */
+#define HELD_COUNT(device) ((device)->ScreenBuffers.Held.Count)
+#define HELD_SLOT(device, i) \
+  (&(device)->ScreenBuffers[(device)->ScreenBuffers.Held.Items[i]])
 
 static void release_copies(ADMISSION_UMD_DEVICE *device,
                            const uint64_t *tokens,unsigned count) {
@@ -757,7 +747,8 @@ static int make_resident(void *context, const uint64_t *tokens,
   D3DKMT_HANDLE *handles = translate_handles(device, tokens, count);
   if (!handles) return 0;
   UINT *priorities = (UINT *)HeapAlloc(GetProcessHeap(), 0,
-                                      (SIZE_T)count * sizeof(*priorities));
+                                      (SIZE_T)count * 2u * sizeof(*priorities));
+  UINT *order = priorities ? priorities + count : NULL; /* slot of handles[i] */
   if (!priorities) {
     device->GpuvaFailure = E_OUTOFMEMORY;
     HeapFree(GetProcessHeap(), 0, handles);
@@ -767,8 +758,8 @@ static int make_resident(void *context, const uint64_t *tokens,
     priorities[i] = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   bool valid=!device->DrawTerminal && !device->ScreenClosing;
-  for(UINT i=0;valid && i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i)
-    if(device->ScreenBuffers[i].CopyHeld) valid=false;
+  for(UINT i=0;valid && i<HELD_COUNT(device);++i)
+    if(HELD_SLOT(device,i)->CopyHeld) valid=false;
   for(unsigned i=0;valid && i<count;++i) {
     auto *slot=find_slot(device,tokens[i]);
     /* EXP1093: only the other submissions still in flight may hold it
@@ -783,8 +774,15 @@ static int make_resident(void *context, const uint64_t *tokens,
         (!slot->Mapped || slot->SystemDirect ||
          (slot->NativeBo && slot->NativeMapRelease));
   }
+  auto *held=&device->ScreenBuffers.Held;
+  if(valid) {
+    held->Count=0u;
+    valid=AdmissionUmdSlotListReserve(held,count);
+    if(!valid) device->GpuvaFailure=E_OUTOFMEMORY;
+  }
   if(valid) for(unsigned i=0;i<count;++i) {
     auto *slot=find_slot(device,tokens[i]);slot->CopyHeld=TRUE;++slot->SubmissionHolds;
+    held->Items[held->Count++]=AdmissionUmdSlotIndexOf(&device->ScreenBuffers,slot);
   }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if(!valid) {
@@ -796,7 +794,10 @@ static int make_resident(void *context, const uint64_t *tokens,
   AcquireSRWLockShared(&device->ScreenBufferLock);
   for(unsigned i=0;i<count;++i) {
     auto *slot=find_slot(device,tokens[i]);
-    if(slot && !slot->Resident) handles[pending++]=handles[i];
+    if(slot && !slot->Resident) {
+      order[pending]=AdmissionUmdSlotIndexOf(&device->ScreenBuffers,slot);
+      handles[pending++]=handles[i];
+    }
   }
   watch_slots(device,1u,tokens,count,handles,pending,0,S_OK);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
@@ -822,13 +823,11 @@ static int make_resident(void *context, const uint64_t *tokens,
   unsigned accepted = (SUCCEEDED(hr) || hr == E_PENDING) ? pending :
       (request.NumAllocations < pending ? request.NumAllocations : 0u);
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  for(unsigned i=0;i<accepted;++i)
-    for(UINT j=0;j<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++j) {
-      auto *slot=&device->ScreenBuffers[j];
-      if(slot->Active && !slot->Resident &&
-         slot->KernelAllocation==handles[i])
-        {slot->Resident=TRUE;slot->TrimRecency=device->NextRenderFence+1u;break;}
-    }
+  for(unsigned i=0;i<accepted;++i) {
+    auto *slot=&device->ScreenBuffers[order[i]];
+    if(slot->Active && !slot->Resident && slot->KernelAllocation==handles[i])
+      {slot->Resident=TRUE;slot->TrimRecency=device->NextRenderFence+1u;}
+  }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   AcquireSRWLockShared(&device->ScreenBufferLock);
   watch_slots(device,2u,tokens,count,handles,pending,request.PagingFenceValue,hr);
@@ -1827,8 +1826,13 @@ static int upload_ring_stage_slot(ADMISSION_UMD_DEVICE *device, uint64_t token,
   }
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   auto *owned = find_slot(device, token);
-  const bool kept = owned && owned->PrivateStaging == cpu && upload_ring_eligible(owned);
-  if (kept) owned->UploadRingPending = TRUE;
+  auto *pending = &device->ScreenBuffers.RingPending;
+  const bool kept = owned && owned->PrivateStaging == cpu && upload_ring_eligible(owned) &&
+      AdmissionUmdSlotListReserve(pending, pending->Count + 1u);
+  if (kept) {
+    owned->UploadRingPending = TRUE;
+    pending->Items[pending->Count++] = AdmissionUmdSlotIndexOf(&device->ScreenBuffers, owned);
+  }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if (!kept) {
     (void)AdmissionUmdRingCancel(&ring->Ring, slice.Ticket);
@@ -1851,13 +1855,15 @@ static unsigned int upload_ring_finish(ADMISSION_UMD_DEVICE *device,
   unsigned int cleared = 0u;
   if (!device || !ring) return 0u;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  for (UINT i = 0; i < ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++i) {
-    auto *slot = &device->ScreenBuffers[i];
+  auto *pending = &device->ScreenBuffers.RingPending;
+  for (UINT i = 0; i < pending->Count; ++i) {
+    auto *slot = &device->ScreenBuffers[pending->Items[i]];
     if (!slot->UploadRingPending) continue;
     slot->UploadRingPending = FALSE;
     if (!accepted) AdmissionUmdStagingInvalidate(&slot->Sync);
     ++cleared;
   }
+  pending->Count = 0u;
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   if (ring->Ring.Pending &&
       (!accepted || !AdmissionUmdRingCommitAll(&ring->Ring, fence))) {
@@ -2241,15 +2247,15 @@ static int transfer_held(ADMISSION_UMD_DEVICE *device,bool download) {
   /* EXP1003: one touch before the first copy into any never-queried slot. */
   if(!download) {
     uint64_t fresh=0;
-    for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) && !fresh;++i) {
-      auto *slot=&device->ScreenBuffers[i];
+    for(UINT i=0;i<HELD_COUNT(device) && !fresh;++i) {
+      auto *slot=HELD_SLOT(device,i);
       if(slot->CopyHeld && !slot->Direct && !slot->SystemDirect && !slot->Queried &&
          !(cpu_quiet(slot) && (slot->Sync.Valid || slot->DownloadMissed))) fresh=slot->CanonicalGpuVa;
     }
     if(fresh && !touch_device(device,fresh)) return 0;
   }
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i) {
-    auto *slot=&device->ScreenBuffers[i];
+  for(UINT i=0;i<HELD_COUNT(device);++i) {
+    auto *slot=HELD_SLOT(device,i);
 #ifdef APPLE_AGX_NATIVE_STAGING
     if (slot->CopyHeld && slot->NativeStagingAddress) {
       ++nativeCount;
@@ -2736,11 +2742,7 @@ static int mark_written(ADMISSION_UMD_DEVICE *device, const uint64_t *written,
   int ok=1;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
   for(unsigned i=0;i<written_count && ok;++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *slot=NULL;
-    for(UINT j=0;j<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++j)
-      if(device->ScreenBuffers[j].Active && device->ScreenBuffers[j].Token==written[i]) {
-        slot=&device->ScreenBuffers[j];break;
-      }
+    auto *slot=find_slot(device,written[i]);
     if(!slot || slot->Transition || !slot->CopyHeld) ok=0;
     /* RC65: the upload-ring copy stores bytes the staging already holds;
      * downloading them could only erase newer CPU stores. */
@@ -2755,8 +2757,8 @@ static int mark_written(ADMISSION_UMD_DEVICE *device, const uint64_t *written,
 static bool completion_needs_download(ADMISSION_UMD_DEVICE *device) {
   bool due=false;
   AcquireSRWLockShared(&device->ScreenBufferLock);
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device) && !due;++i)
-    due=download_due(&device->ScreenBuffers[i]);
+  for(UINT i=0;i<HELD_COUNT(device) && !due;++i)
+    due=download_due(HELD_SLOT(device,i));
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   return due;
 }
@@ -2845,7 +2847,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       !device->KernelCallbacks->pfnEscapeCb) return 0;
   device->GpuvaFailure = E_FAIL;
   AcquireSRWLockShared(&device->ScreenBufferLock);
-  const UINT capacity = ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);
+  const UINT capacity = HELD_COUNT(device);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
   if (capacity > APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX) return 0;
   const UINT bytes = (UINT)(sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
@@ -2861,17 +2863,17 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
     *batch = {};
     bool valid = true;
     AcquireSRWLockShared(&device->ScreenBufferLock);
-    const UINT limit = ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);
+    const UINT limit = HELD_COUNT(device);
     if (limit > capacity) valid = false;
     for (UINT i = 0u; valid && i < limit; ++i) {
-      const auto *slot = &device->ScreenBuffers[i];
+      const auto *slot = HELD_SLOT(device, i);
       if (!slot->CopyHeld || slot->CanonicalGpuVa == command_va) continue;
       if (!slot->Active || slot->Transition || !slot->SubmissionHolds ||
           !slot->KernelAllocation || !slot->CanonicalGpuVa || !slot->Bytes) {
         valid = false;
         break;
       }
-      indices[batch->Count] = i;
+      indices[batch->Count] = device->ScreenBuffers.Held.Items[i];
       auto *q = &entries[batch->Count++];
       *q = {};
       q->Magic = APPLE_AGX_G3_NATIVE_QUERY_MAGIC;
@@ -3010,8 +3012,8 @@ static D3DKMT_HANDLE unpublished_envelope(ADMISSION_UMD_DEVICE *device,
       q->Failure.Va != q->CommandVa || q->Failure.Bytes != q->CommandBytes) return 0;
   D3DKMT_HANDLE handle = 0;
   AcquireSRWLockShared(&device->ScreenBufferLock);
-  for (UINT i = 0u; !handle && i < ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++i) {
-    const auto *slot = &device->ScreenBuffers[i];
+  for (UINT i = 0u; !handle && i < HELD_COUNT(device); ++i) {
+    const auto *slot = HELD_SLOT(device, i);
     if (slot->CanonicalGpuVa == q->CommandVa && slot->Active &&
         !slot->Transition && slot->CopyHeld && slot->SubmissionHolds &&
         q->CommandBytes <= slot->Bytes) {
@@ -3152,13 +3154,7 @@ static int submit(void *context, const uint64_t *written,
   if (!AdmissionUmdGpuvaSettlePaging(device, ADMISSION_UMD_SETTLE_SUBMIT)) return 2;
   AcquireSRWLockShared(&device->ScreenBufferLock);
   for (unsigned i = 0; i < written_count; ++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *slot = NULL;
-    for (UINT j = 0; j < ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++j)
-      if (device->ScreenBuffers[j].Active &&
-          device->ScreenBuffers[j].Token == written[i]) {
-        slot = &device->ScreenBuffers[j];
-        break;
-      }
+    const auto *slot = find_slot(device, written[i]);
     if (!slot || slot->Transition || !slot->CopyHeld || !slot->KernelAllocation) {
       ReleaseSRWLockShared(&device->ScreenBufferLock);
       return 0;
@@ -3284,8 +3280,8 @@ static int submit(void *context, const uint64_t *written,
    * retirement but may join the next submission; remember the fence an
    * upload into them must wait for. */
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i) {
-    auto *slot=&device->ScreenBuffers[i];
+  for(UINT i=0;i<HELD_COUNT(device);++i) {
+    auto *slot=HELD_SLOT(device,i);
     if(slot->CopyHeld) {slot->CopyHeld=FALSE;slot->LastUseFence=*fence;}
   }
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);

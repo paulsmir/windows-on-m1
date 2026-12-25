@@ -9,6 +9,8 @@ import os
 import subprocess
 import tempfile
 import unittest
+
+import umd_slot_mock  # umd_slot_array.h is on the include path
 from g3_vidmm_replay import body
 from test_umd_async_render_completion import function
 
@@ -367,9 +369,10 @@ struct D3DDDICB_ESCAPE {UINT hDevice,hContext;struct {UINT Value;} Flags;void *p
 struct CALLBACKS {HRESULT (*pfnSubmitCommandCb)(UINT,D3DDDICB_SUBMITCOMMAND*);
  void (*pfnSignalSynchronizationObjectFromGpu2Cb)();HRESULT (*pfnEscapeCb)(UINT,D3DDDICB_ESCAPE*);};
 struct ADAPTER {UINT Magic;struct {UINT handle;} RuntimeAdapter;};
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {UINT KernelContext,RenderSyncObject;CALLBACKS *KernelCallbacks;
  uint64_t NextRenderFence;struct {UINT handle;} RuntimeDevice;int ScreenBufferLock;
- ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4];UINT RenderCbSequence;bool DrawTerminal;HRESULT GpuvaFailure;ADAPTER *Adapter;};
+ ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers;UINT RenderCbSequence;bool DrawTerminal;HRESULT GpuvaFailure;ADAPTER *Adapter;};
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 4u
 #define HEAP_ZERO_MEMORY 8u
 static int allocations;static bool allocation_fail;

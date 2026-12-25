@@ -20,6 +20,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 from test_r148_shared_retirement import function
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +75,8 @@ struct D3D10DDI_HRTRESOURCE {HANDLE handle;};
 struct D3DDDICB_DEALLOCATE {HANDLE hResource;UINT NumAllocations;const D3DKMT_HANDLE*HandleList;};
 struct CALLBACKS {HRESULT(*pfnDeallocateCb)(HANDLE,const D3DDDICB_DEALLOCATE*);};
 struct ADMISSION_UMD_SCREEN_BUFFER {BOOL Active,Borrowed,Transition,Direct;UINT SubmissionHolds,SourceHolds;unsigned long long Token;D3DKMT_HANDLE KernelAllocation,StagingAllocation;};
-struct ADMISSION_UMD_DEVICE {ADMISSION_UMD_RETIREMENT_QUEUE Retirement;ADMISSION_UMD_PRIMARY_RETENTION PrimaryRetention;CALLBACKS*KernelCallbacks;struct{HANDLE handle;}RuntimeDevice;SRWLOCK ScreenBufferLock;ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4];};
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE {ADMISSION_UMD_RETIREMENT_QUEUE Retirement;ADMISSION_UMD_PRIMARY_RETENTION PrimaryRetention;CALLBACKS*KernelCallbacks;struct{HANDLE handle;}RuntimeDevice;SRWLOCK ScreenBufferLock;ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers;};
 #define ADMISSION_UMD_SCREEN_BUFFER_SCAN(d) 4u
 struct D3D10DDI_HDEVICE {void*pDrvPrivate;}; struct D3D10DDI_HRESOURCE {void*pDrvPrivate;};
 static ADMISSION_UMD_DEVICE*AdmissionUmdDeviceFromHandle(D3D10DDI_HDEVICE x){return (ADMISSION_UMD_DEVICE*)x.pDrvPrivate;}

@@ -26,10 +26,6 @@
 #define ADMISSION_UMD_ADAPTER_MAGIC 0x50414455u /* "UDAP" */
 #define ADMISSION_UMD_DEVICE_MAGIC 0x56454455u  /* "UDEV" */
 #define ADMISSION_UMD_RESOURCE_MAGIC 0x53455255u /* "URES" */
-/* A single D3D10 stage can bind128 SRVs, in addition to compiled/linker BOs.
- * EXP749 measured47 live executables plus resources reaching the old64 slots.
- * This is the device registry, not the per-command reference/wire limit. */
-#define ADMISSION_UMD_SCREEN_BUFFER_LIMIT AGX_WIN32_CONSTRUCTION_MAX_OBJECTS
 /* EXP1203: submissions that may be in flight at once (the newest included);
  * equals AGX_GPUVA_IN_FLIGHT (agx_win32_gpuva.h). When a submission is
  * built at most ADMISSION_UMD_IN_FLIGHT_SETS - 1 others are in flight (the
@@ -38,19 +34,11 @@
  * bound in both owners with AgxSubmissionWindowLimit. */
 #define ADMISSION_UMD_IN_FLIGHT_SETS 4u
 #include "../../../mesa/winsys/agx_win32_submission_window.h"
-/* EXP1061: live slots stay below ScreenBufferHighWater (FreeSlot hands out
- * the lowest free index), so a scan costs the peak live count, not capacity. */
-#define ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device) ((Device)->ScreenBufferHighWater)
-/* EXP1174: CS 1.6 spent ~10% of its game thread in linear scans of the
- * screen-buffer slots (make_resident, evict, allocation_handle, identity:
- * buffers per submission x live slots). Lookups by token or native BO go
- * through a direct-mapped hint (slot index + 1) that is verified against the
- * slot on every use and refilled by the linear scan on a miss: active tokens
- * and native BOs are unique, so a verified hint is the slot the scan finds.
- * Stale hints are harmless and need no maintenance. */
-#define ADMISSION_UMD_SLOT_CACHE_SIZE 8192u
-#define ADMISSION_UMD_SLOT_HASH(Key) \
-  ((UINT)((((APPLE_AGX_U64)(Key)) * 0x9E3779B97F4A7C15ULL) >> 51))
+/* The end of a loop over every buffer slot of the device: rare paths only.
+ * Lookups and submissions use umd_slot_table.h (EXP1174: linear scans took
+ * ~10% of the CS 1.6 game thread). */
+#define ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device) \
+  AdmissionUmdSlotCount(&(Device)->ScreenBuffers)
 #define ADMISSION_UMD_SCREEN_FENCE_LIMIT 64u
 #define ADMISSION_UMD_SOURCE_HOLD_LIMIT 64u
 
@@ -65,6 +53,7 @@ typedef struct _ADMISSION_UMD_NATIVE_ARENA {
 #endif
 
 typedef struct _ADMISSION_UMD_SCREEN_BUFFER {
+  UINT NextFree, NextByToken, NextByNative; /* umd_slot_table.h */
   APPLE_AGX_U64 Token;
   APPLE_AGX_U64 Serial;
   const void *NativeBo;
@@ -154,6 +143,7 @@ typedef struct _ADMISSION_UMD_SCREEN_BUFFER {
   BOOL UploadRingPending;
 #endif
 } ADMISSION_UMD_SCREEN_BUFFER;
+#include "umd_slot_table.h"
 
 typedef struct _ADMISSION_UMD_SCREEN_SOURCE {
   APPLE_AGX_U64 Token;
@@ -271,10 +261,7 @@ typedef struct _ADMISSION_UMD_DEVICE {
 #endif
 #endif
   AGX_WIN32_SCREEN Screen;
-  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
-  UINT ScreenBufferHighWater;
-  volatile LONG TokenSlotHint[ADMISSION_UMD_SLOT_CACHE_SIZE];
-  volatile LONG NativeBoSlotHint[ADMISSION_UMD_SLOT_CACHE_SIZE];
+  ADMISSION_UMD_SLOT_TABLE ScreenBuffers;
   ADMISSION_UMD_SCREEN_FENCE ScreenFences[ADMISSION_UMD_SCREEN_FENCE_LIMIT];
   APPLE_AGX_U64 NextScreenToken;
   APPLE_AGX_U64 NextScreenSerial;

@@ -103,7 +103,7 @@ typedef struct {
   void (*RefReport)(void *, const AGX_WIN32_REF *, unsigned);
   int (*RefResident)(void *, uint64_t); /* UMD token has a residency + submit hold */
   unsigned RefRefuse, RefReported;
-
+  uint64_t Submissions; /* calls of AgxWin32GpuvaSubmit, refused ones too */
 } AGX_WIN32_GPUVA_SPACE;
 
 int AgxWin32GpuvaInit(AGX_WIN32_GPUVA_SPACE *, const AGX_WIN32_GPUVA_OPS *, void *);

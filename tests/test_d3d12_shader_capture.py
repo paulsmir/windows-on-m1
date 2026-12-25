@@ -89,6 +89,20 @@ static char nir_text[]="shader: MESA_SHADER_COMPUTE\n";
 static unsigned nir_texts;
 static char *nir_shader_as_str(nir_shader *nir,void *){assert(nir==&translated);++nir_texts;return nir_text;}
 static void ralloc_free(void *p){assert(p==nir_text);}
+union LARGE_INTEGER {long long QuadPart;};
+#define ARRAYSIZE(a) (sizeof(a)/sizeof((a)[0]))
+static void QueryPerformanceCounter(LARGE_INTEGER *t){t->QuadPart=0;}
+static void QueryPerformanceFrequency(LARGE_INTEGER *t){t->QuadPart=1;}
+// EXP3286: an always empty translation store (test_translation_cache.py covers it)
+struct dxbc_translation_input {const UINT *tokens;size_t bytes;uint32_t stage;const unsigned *limits;
+ uint32_t passthrough_registers,passthrough_positions;const dxbc_nir_xfb *xfb;const nir_shader_compiler_options *options;};
+struct dxbc_translation_stats {uint32_t entries,bytes,evictions;};
+static nir_shader *dxbc_translation_cache_get(const dxbc_translation_input *,dxbc_binding_map *){return nullptr;}
+static void dxbc_translation_cache_put(const dxbc_translation_input *in,const nir_shader *nir,const dxbc_binding_map *){
+ assert(in->bytes==24 && nir==&translated);}
+static void dxbc_translation_cache_stats(dxbc_translation_stats *){}
+static bool AdmissionUmdMeasureEnabled(){return false;}
+template<class T> static void AdmissionUmdDiagnostic(const char *,int,const T *,size_t){}
 static void reset(){env.clear();files.clear();writes=creates=translations=receipts=nir_texts=0;fail_open=fail_write=short_write=false;}
 static const UINT tokens[]={0x10065,6,0x4c495844,0x100,0x10,0};
 static void translate(unsigned stage){
@@ -106,6 +120,7 @@ class ShaderCapture(unittest.TestCase):
         code+=function(text,'static void '+name+'(')+'\n'
         code+='#define APPLE_AGX_D3D12_NIR_TEXT_DUMP 1\n'
         code+=function(text,'static void dump_shader_nir(')+'\n'
+        code+=function(text,'static struct nir_shader *translate_shader_now(')+'\n'
         code+=function(text,'static struct nir_shader *translate_shader(')+'\n'
         code+=PRELUDE[PRELUDE.index('static void translate(unsigned stage)'):]
         code+=main.replace('DUMP_INPUT',name)

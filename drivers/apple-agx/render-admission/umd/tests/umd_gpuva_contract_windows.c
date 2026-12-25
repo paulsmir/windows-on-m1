@@ -292,11 +292,11 @@ static void run_copy_scenario(UINT failure,UINT persistent,UINT displayableDirec
   device->PagingQueue = 1;
   device->PagingSyncObject = 2;
   device->RenderSyncObject = 4;
-  device->ScreenBuffers[0].Active = TRUE;
-  device->ScreenBuffers[0].Token = 17;
+  for(UINT i=0;i<2;++i) {
+    ADMISSION_UMD_SCREEN_BUFFER *slot=AdmissionUmdSlotPeek(&device->ScreenBuffers);
+    assert(slot);AdmissionUmdSlotTake(&device->ScreenBuffers,slot,i ? 19 : 17);
+  }
   device->ScreenBuffers[0].KernelAllocation = 99;
-  device->ScreenBuffers[1].Active = TRUE;
-  device->ScreenBuffers[1].Token = 19;
   device->ScreenBuffers[1].KernelAllocation = 100;
   device->ScreenBuffers[1].WrittenPrimary = TRUE;
   for(UINT i=0;i<2;++i) {device->ScreenBuffers[i].StagingAllocation=199+i;device->ScreenBuffers[i].Bytes=98317;device->ScreenBuffers[i].Flags=i ? 15 : 7;}
@@ -307,7 +307,7 @@ static void run_copy_scenario(UINT failure,UINT persistent,UINT displayableDirec
   }
   if(persistent) for(UINT i=0;i<2;++i) {
     device->ScreenBuffers[i].Mapped=TRUE;device->ScreenBuffers[i].LockedBase=fixture.staging[i];
-    device->ScreenBuffers[i].NativeBo=&fixture;device->ScreenBuffers[i].NativeMapRelease=ReleaseNativeMap;
+    AdmissionUmdSlotSetNative(&device->ScreenBuffers,&device->ScreenBuffers[i],i ? (void *)&fixture : (void *)&callbacks);device->ScreenBuffers[i].NativeMapRelease=ReleaseNativeMap;
   }
   InitializeSRWLock(&device->ScreenBufferLock);
   assert(AgxWin32GpuvaInit(&space,AdmissionUmdGpuvaOperations(),device));
@@ -320,7 +320,7 @@ static void run_copy_scenario(UINT failure,UINT persistent,UINT displayableDirec
     assert(fixture.signal==1 && !fixture.evict);
     for(UINT i=0;i<2;++i) assert(device->ScreenBuffers[i].CopyHeld && device->ScreenBuffers[i].SubmissionHolds==1);
     assert(!AgxWin32GpuvaUnbind(&space,&color));
-    free(space.Held);HeapFree(GetProcessHeap(),0,device);return;
+    free(space.Held);AdmissionUmdSlotTableFree(&device->ScreenBuffers);HeapFree(GetProcessHeap(),0,device);return;
   }
   for(fixture.Round=0;fixture.Round<2;++fixture.Round) {
   assert(AgxWin32GpuvaSubmit(&space,references,2,&command,64,
@@ -344,6 +344,7 @@ static void run_copy_scenario(UINT failure,UINT persistent,UINT displayableDirec
       fixture.signal == 4 && fixture.wait_render == 4 &&
       fixture.evict == 2 && fixture.free_va == 2);
   assert(submit_diagnostics == 2 && signal_diagnostics == 4);
+  AdmissionUmdSlotTableFree(&device->ScreenBuffers);
   HeapFree(GetProcessHeap(),0,device);
 }
 int main(void) {

@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "drivers/apple-agx/mesa/winsys/agx_d3d10_windows.cpp"
@@ -78,9 +80,10 @@ constexpr int AgxD3d10DeviceReady = 4;
 constexpr HRESULT S_OK = 0;
 constexpr HRESULT E_INVALIDARG = -1;
 inline BOOL FAILED(HRESULT value) { return value < 0; }
+#include "umd_slot_array.h"
 struct Runtime {
   int ScreenBufferLock;
-  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
+  ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,ADMISSION_UMD_SCREEN_BUFFER_LIMIT> ScreenBuffers;
 };
 struct AGX_D3D10_WINDOWS_DEVICE { int Stage; Runtime Runtime; };
 struct NativeResource { UINT Magic; Retirement *Retirement; D3DKMT_HANDLE KernelAllocation; };

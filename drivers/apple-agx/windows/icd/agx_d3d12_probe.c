@@ -11578,6 +11578,8 @@ static void run_named(IDXGIAdapter1 *adapter, int argc, char **argv, int from) {
     }
 }
 int main(int argc, char **argv) {
+    /* a command the driver leaves out must fail the probe (agx_d3d12_ddi.cpp StrictReplay) */
+    SetEnvironmentVariableA("APPLE_AGX_D3D12_STRICT_REPLAY", "1");
     setvbuf(stdout, NULL, _IONBF, 0); /* EXP1368: a crash lost every buffered line */
     SetUnhandledExceptionFilter(crash_dump);
     AddVectoredExceptionHandler(1, first_access_violation);
