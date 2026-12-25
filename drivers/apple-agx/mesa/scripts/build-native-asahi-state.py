@@ -3661,12 +3661,13 @@ _Present('''),
        !destination->presentation || !source->presentation)
       return E_INVALIDARG;
    /* Resolve (0x1) comes with a multisampled presentable source, whose blit
-    * resolves. The runtime does not pass Flags 0 with the
-    * identity rotation, and passes no other rotation while CreateResource
+    * resolves. Flags 0 is a plain copy: leaving exclusive full screen, DXGI
+    * copies the old back buffer of a 4x swap chain into the new one so
+    * (EXP3302). The runtime passes no other rotation while CreateResource
     * does not answer DXGI_DDI_ERR_UNSUPPORTED for a primary (it does not).
     * Convert (0x2), Stretch (0x4) and Present (0x8) are one pipe blit
     * between the two resources' own formats. */
-   if (!Blt->Flags.Value || ((Blt->Flags.Value & 0x1u) &&
+   if (((Blt->Flags.Value & 0x1u) &&
         !AgxD3d10WindowsPresentationMultisampled(source->presentation)) ||
        Blt->Rotate != DXGI_DDI_MODE_ROTATION_IDENTITY)
       return E_NOTIMPL;

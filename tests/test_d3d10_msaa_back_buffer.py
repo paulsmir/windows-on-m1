@@ -9,6 +9,11 @@ target takes the multisampled path, also as the primary of exclusive full screen
 texture (the resolve, conversion and stretch are one blit, straight into the
 destination); a single-sampled back buffer is blitted exactly as before.
 
+Leaving exclusive full screen lost the device: DXGI copies the 4x back buffer into
+the new one with BltDXGI and Flags 0, which the frontend refused (E_NOTIMPL).
+Invariant: that copy is one blit between the multisampled textures; a rotation,
+unknown flags and unequal multisample counts are still refused.
+
 10-bit and half-float back buffers of D3D10/11 lost the device at creation
 (reject-primary). Invariants: they render into their own texture in both present
 models; half-float values, which DXGI defines as linear, are sRGB-encoded on the
@@ -23,6 +28,7 @@ from test_d3d10_copy_bc_reinterpret import compile_run
 
 ROOT = Path(__file__).resolve().parents[1]
 WINSYS = ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d10_windows.cpp'
+OVERLAY = ROOT / 'drivers/apple-agx/mesa/scripts/build-native-asahi-state.py'
 HEADER = ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d10_windows.h'
 
 SHIM = r'''
@@ -68,6 +74,18 @@ struct AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE {AGX_D3D10_WINDOWS_DEVICE *Device
 struct AGX_D3D10_WINDOWS_BLT_RECT {UINT Left,Top,Right,Bottom;};
 static void AdmissionUmdDiagnostic(const char *stage,HRESULT,const UINT *,UINT){assert(!strcmp(stage,"measure-srgb-presentation")||!strcmp(stage,"measure-window-surface")||!strcmp(stage,"measure-uav-presentation"));}
 static HRESULT AgxD3d10WindowsFlushStatus(AGX_D3D10_WINDOWS_DEVICE *){return S_OK;}
+'''
+
+FRONTEND = r'''
+#define E_NOTIMPL ((int)0x80004001)
+enum {DXGI_DDI_MODE_ROTATION_IDENTITY=1};
+struct Device {AGX_D3D10_WINDOWS_DEVICE *windows;};
+struct Resource {Device *owner_device;AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *presentation;};
+struct DXGI_DDI_ARG_BLT {Device *hDevice;Resource *hDstResource;UINT DstSubresource,DstLeft,DstTop,DstRight,DstBottom;
+ Resource *hSrcResource;UINT SrcSubresource;struct{UINT Value;}Flags;int Rotate;};
+static Device *CastDevice(Device *d){return d;}
+static Resource *CastResource(Resource *r){return r;}
+static HRESULT
 '''
 
 MAIN = r'''
@@ -146,8 +164,21 @@ int main(){
  assert(Blits==2&&Last.src.resource==&samples&&Last.dst.box.width==640&&Last.filter==PIPE_TEX_FILTER_LINEAR);
  assert(AgxD3d10WindowsPresentationBlt(&device,&window,&whole,&plain,nullptr)==S_OK);
  assert(Blits==3&&Last.src.resource==&single);
- /* nothing writes one sample per pixel into a multisampled back buffer */
- assert(AgxD3d10WindowsPresentationBlt(&device,&msaa,nullptr,&plain,nullptr)==E_INVALIDARG&&Blits==3);
+ /* leaving exclusive full screen: BltDXGI with Flags 0 into the new 4x back buffer, from the old one or from a primary */
+ pipe_resource old={1280,720,PIPE_FORMAT_R8G8B8A8_UNORM,4},two={1280,720,PIPE_FORMAT_R8G8B8A8_UNORM,2};
+ AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE before={&device,{1u},&single,&old},other={&device,{1u},&single,&two};
+ Device frontend={&device},stranger={&device};
+ Resource to={&frontend,&msaa},from={&frontend,&before},primary={&frontend,&plain},foreign={&stranger,&plain},texture={&frontend,nullptr};
+ const auto blt=[&](Resource &d,Resource &s,UINT flags,int rotate=DXGI_DDI_MODE_ROTATION_IDENTITY){
+  DXGI_DDI_ARG_BLT b={&frontend,&d,0,0,0,1280,720,&s,0,{flags},rotate};return AgxDxgiBltRect(&b,nullptr);};
+ assert(blt(to,from,0)==S_OK&&Blits==4&&Last.src.resource==&old&&Last.dst.resource==&samples&&Last.filter==PIPE_TEX_FILTER_NEAREST);
+ assert(blt(to,primary,0)==S_OK&&Blits==5&&Last.src.resource==&single&&Last.dst.resource==&samples);
+ assert(blt(primary,from,1)==S_OK&&Blits==6&&Last.src.resource==&old&&Last.dst.resource==&single);
+ assert(blt(to,primary,1)==E_NOTIMPL); /* nothing to resolve */
+ assert(blt(primary,from,1,2)==E_NOTIMPL&&blt(to,from,16)==E_INVALIDARG&&blt(to,to,0)==E_INVALIDARG);
+ assert(blt(to,foreign,0)==E_INVALIDARG&&blt(to,texture,0)==E_INVALIDARG&&Blits==6);
+ assert(AgxD3d10WindowsPresentationBlt(&device,&msaa,nullptr,&other,nullptr)==E_INVALIDARG&&Blits==6);
+ Blits=3;
  presentation_resolve(&context,&msaa);
  assert(Blits==4&&Last.src.resource==&samples&&Last.dst.resource==&single&&Last.dst.box.width==1280);
  /* half-float is linear, the 8-bit formats are encoded; 10 bits are copied */
@@ -183,7 +214,11 @@ class MsaaBackBuffer(unittest.TestCase):
             'static unsigned presentation_private_bind',
             r'static struct pipe_resource \*presentation_rendered',
             'static BOOL presentation_private_format', 'static void presentation_resolve',
-            'static BOOL presentation_blt_box', 'HRESULT AgxD3d10WindowsPresentationBlt'))
+            'static BOOL presentation_blt_box', 'HRESULT AgxD3d10WindowsPresentationBlt',
+            'BOOL AgxD3d10WindowsPresentationMultisampled'))
+        overlay = OVERLAY.read_text()
+        start = overlay.index('AgxDxgiBltRect(DXGI_DDI_ARG_BLT *Blt,\n')
+        source += FRONTEND + overlay[start:overlay.index('\n}\n', start) + 3]
         for mode in ('', '#define CAPS_OFF 1\n', '#define CAPS_TRACED 1\n'):
             with self.subTest(mode=mode.strip()):
                 compile_run(mode + SHIM + defines + source + MAIN)

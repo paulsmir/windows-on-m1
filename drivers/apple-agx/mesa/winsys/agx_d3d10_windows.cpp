@@ -1911,14 +1911,16 @@ HRESULT AgxD3d10WindowsPresentationBlt(
      !device->Context || !device->Context->blit)
     return E_INVALIDARG;
   /* A private source resolves, converts and stretches in this one blit
-   * (BltDXGI: no multi-pass approach for a present). */
+   * (BltDXGI: no multi-pass approach for a present). Equal sample counts are
+   * copied sample by sample; a single-sampled source fills every sample. */
   struct pipe_resource *target=presentation_rendered(destination);
   struct pipe_resource *rendered=presentation_rendered(source);
   enum pipe_format destinationFormat,sourceFormat;
   if(!presentation_pipe_format(target,&destinationFormat) ||
      !presentation_pipe_format(rendered,&sourceFormat) ||
      !presentation_convert(sourceFormat,&destinationFormat) ||
-     (target->nr_samples>1 && target->nr_samples!=rendered->nr_samples))
+     (target->nr_samples>1 && rendered->nr_samples>1 &&
+      target->nr_samples!=rendered->nr_samples))
     return E_INVALIDARG;
   UINT dstX,dstY,dstWidth,dstHeight,srcX,srcY,srcWidth,srcHeight;
   if(!presentation_blt_box(destination->RenderResource->width0,
