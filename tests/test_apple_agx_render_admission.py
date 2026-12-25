@@ -521,6 +521,8 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("HKR,,OpenGLDriverName,%REG_SZ%,%13%\\AppleAgxOpenGL64.dll", inf)
         self.assertIn("HKR,,OpenGLVersion,%REG_DWORD%,1", inf)
         self.assertIn("HKR,,OpenGLFlags,%REG_DWORD%,3", inf)
+        # The build stage has no 64-bit ICD: repackage-driver.ps1 adds the file
+        # with its lines (tests/test_package_file_lists.py).
         self.assertNotIn("AppleAgxOpenGL64.dll=1", inf)
         self.assertIn('<FilesToPackage Include="%s" />' % name, project)
         self.assertIn('(Join-Path $root "%s")' % name, build)
@@ -566,7 +568,7 @@ class AppleAgxRenderAdmissionTests(unittest.TestCase):
         self.assertIn("[Diagnostics.FileVersionInfo]::GetVersionInfo($sys)", script)
         self.assertRegex(script, r"stampinf\.exe\" .*-v \$version ")
         self.assertTrue(script.rstrip().endswith(
-            "& (Join-Path $PSScriptRoot 'verify-package-version.ps1') -PackageDirectory $Out"))
+            "& (Join-Path $PSScriptRoot 'verify-package-version.ps1') -PackageDirectory $Out -RequireWowVersion:$RequireWowVersion"))
 
     def test_project_links_only_admission_and_selected_provider_sources(self):
         project = self.read("AppleAgxRenderAdmission.vcxproj")

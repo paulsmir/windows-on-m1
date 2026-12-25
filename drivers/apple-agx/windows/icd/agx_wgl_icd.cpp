@@ -1002,8 +1002,10 @@ static AGX_WGL_KMT_SOURCE *wgl_kmt_get(HWND window, unsigned width, unsigned hei
   return free_source;
 }
 
-#if WINVER >= 0xA00 && defined(_M_IX86)
-/* The x86 layout opengl32 reads (EXP1227, SysWOW64\opengl32.dll). */
+#if WINVER >= 0xA00
+/* The layout opengl32 reads (EXP1227, SysWOW64\opengl32.dll). The structure of
+ * gldrv.h (10.0.26100 and the pinned 10.0.28000 WDK) has these offsets for x86
+ * and for 64-bit processes: its two pointers stand on 8-byte bounds. */
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, hContext) == 0x4, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, hSource) == 0x8, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, hDestination) == 0xc, "opengl32 ABI");
@@ -1014,6 +1016,12 @@ static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, broadcastContextCount) == 
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, broadcastSrcAllocation) == 0x134, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, cbPrivateDriverDataSize) == 0x334, "opengl32 ABI");
 static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, pPrivateDriverData) == 0x338, "opengl32 ABI");
+static_assert(sizeof(PRESENTTOREDIRECTIONSURFACECB) == 0x340, "opengl32 ABI");
+static_assert(offsetof(PRESENTTOREDIRECTIONSURFACECB, broadcastDstAllocation) == 0x234, "opengl32 ABI");
+/* PRESENTBUFFERSCB differs: a pointer stands before the rectangle. */
+static_assert(offsetof(PRESENTBUFFERSCB, pPrivData) == 0x10, "opengl32 ABI");
+static_assert(offsetof(PRESENTBUFFERSCB, updateRect) == 0x10 + sizeof(void *), "opengl32 ABI");
+static_assert(sizeof(PRESENTBUFFERSCB) == 0x20 + sizeof(void *), "opengl32 ABI");
 #endif
 
 /* G2 HW3b: open the window's redirection surface (opengl32's hSurface) on

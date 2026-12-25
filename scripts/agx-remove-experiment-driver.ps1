@@ -30,6 +30,35 @@ function Resolve-ExactDriverStoreSysPath([string]$StoreInfPath, [string]$ImagePa
     return $sysPath
 }
 
+function Get-InfCopiedFile([string]$Text) {
+    # The files that the INF's CopyFiles sections install, with the DirID of
+    # their section. The same text stands in verify-package-version.ps1 and
+    # agx-remove-experiment-driver.ps1 (the guest gets that one alone).
+    $section = ''; $dirs = @{}; $files = @{}; $wanted = @()
+    foreach ($raw in ($Text -split '\r?\n')) {
+        $line = ($raw -replace ';.*$', '').Trim()
+        if (!$line) { continue }
+        if ($line -match '^\[(.+)\]$') { $section = $Matches[1].Trim(); continue }
+        if ($section -eq 'DestinationDirs') {
+            $name, $value = $line -split '=', 2
+            $dirs[$name.Trim()] = ($value -replace '\s', '')
+        } elseif ($line -match '^CopyFiles\s*=\s*(.+)$') {
+            $wanted += @($Matches[1] -split ',' | ForEach-Object { $_.Trim() })
+        } else {
+            if (!$files.ContainsKey($section)) { $files[$section] = @() }
+            $files[$section] += ($line -split ',')[0].Trim()
+        }
+    }
+    if (!$wanted.Count) { throw 'INF without CopyFiles' }
+    foreach ($name in $wanted) {
+        if (!$dirs.ContainsKey($name) -or !$files.ContainsKey($name)) { throw "INF CopyFiles section incomplete: $name" }
+        if (@('11', '13', '10,SysWOW64') -notcontains $dirs[$name]) { throw "INF destination not known: $name=$($dirs[$name])" }
+        foreach ($file in $files[$name]) {
+            if ($file -notmatch '^[A-Za-z0-9_.-]+$') { throw "INF file name not known: $file" }
+            [pscustomobject]@{ Name = $file; Directory = $dirs[$name] }
+        }
+    }
+}
 
 function Assert-Hex([string]$Value, [int]$Digits) {
     if ($Value -cnotmatch "^[0-9A-Fa-f]{$Digits}$") { throw "invalid exact hash or thumbprint: $Value" }
@@ -59,6 +88,13 @@ Assert-Hash $staged[0].OriginalFileName $ExpectedInfSha256
 $sys = Resolve-ExactDriverStoreSysPath $staged[0].OriginalFileName (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\AppleAgxAdmission" -Name ImagePath).ImagePath $env:windir
 Assert-Hash $sys $ExpectedSysSha256
 Assert-Hash $umd $ExpectedUmdSha256
+# pnputil /delete-driver leaves the copies outside the driver store (EXP2777):
+# the bound INF, hash-checked above, says which ones there are.
+$copies = @(Get-InfCopiedFile (Get-Content -LiteralPath $staged[0].OriginalFileName -Raw) |
+    Where-Object Directory -ne '13' | ForEach-Object {
+        $directory = if ($_.Directory -eq '11') { 'System32' } else { 'SysWOW64' }
+        Join-Path (Join-Path $env:windir $directory) $_.Name })
+if ($copies -notcontains $umd) { throw 'the INF does not copy the UMD' }
 $service = Get-CimInstance Win32_SystemDriver -Filter "Name='AppleAgxAdmission'" -ErrorAction SilentlyContinue
 
 # EXP821: deleting the package while APPL0002 still existed left a phantom
@@ -87,9 +123,7 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { throw "delete-driver fail
 if (@(Get-WindowsDriver -Online -All | Where-Object OriginalFileName -match 'AppleAgxRenderAdmission\.inf$').Count -ne 0) {
     throw 'staged package remains'
 }
-# EXP1820: an ARM64X forwarder package also copies the ARM64 and x64 UMDs.
-foreach ($file in @($sys, $umd, 'C:\Windows\SysWOW64\AppleAgxRenderAdmissionUmd32.dll',
-        'C:\Windows\System32\AppleAgxRenderAdmissionUmdArm64.dll', 'C:\Windows\System32\AppleAgxRenderAdmissionUmdX64.dll')) {
+foreach ($file in @($sys) + $copies) {
     if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
 }
 if ($service) { & sc.exe delete AppleAgxAdmission | Out-Null }
@@ -101,9 +135,10 @@ foreach ($store in @('Root', 'TrustedPublisher')) {
 $result = [ordered]@{ Utc = [DateTime]::UtcNow.ToString('o'); DeviceId = $id;
     PublishedName = $ExpectedPublishedName; Remove = $remove; Delete = $delete;
     Staged = 0; Arm = $null; Sys = (Test-Path $sys); Umd = (Test-Path $umd);
+    Copies = @($copies | Where-Object { Test-Path -LiteralPath $_ });
     CleanupComplete = $false; Durability = 'PendingOrderedGuestRestart';
     NextRequiredAction = 'Ordered Windows restart scheduled; run durable preflight after reboot before any SoC reset' }
 $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
-if ($result.Sys -or $result.Umd) { throw 'exact driver files remain' }
+if ($result.Sys -or $result.Umd -or $result.Copies.Count) { throw 'exact driver files remain' }
 Get-Content -LiteralPath $ReceiptPath
 & (Join-Path $PSScriptRoot 'durable-transition.ps1') -Mode Commit -ManifestPath $DurabilityManifestPath
