@@ -75,6 +75,9 @@ class NativeOwner(unittest.TestCase):
         limits = body(text, 'static const uint32_t *dxbc_binding_limits(')
         self.assertIn('const uint32_t *limits = shader_binding_limits();', limits)
         self.assertIn('flagged[DXBC_BINDING_SRV] |= DXBC_BINDING_SRV_SSBO;', limits)
+        # tier 3: both frontends read CBV ranges through the heap, or DXBC shaders contradict the reported tier
+        for tier3 in (limits, body(text, 'static const uint32_t *dxil_binding_limits(')):
+            self.assertIn('if (g_direct_heaps) flagged[DXBC_BINDING_CBV] |= DXBC_BINDING_HEAP_RANGES;', tier3)
         # on by default (EXP3221), off with =0
         self.assertIn("sizeof(value)) != 1 || value[0] != '0';", body(text, 'static bool srv1_ssbo('))
         # T5b B2: the DXIL frontend gets shader_binding_limits() plus only the SRV slot-order flag

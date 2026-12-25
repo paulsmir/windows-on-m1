@@ -69,6 +69,13 @@ class BindlessShaders(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r'^BINDING kind 2 id \d+ space 0 reg (\d+) slot \d+ flags 2$', out, re.M)),
                          ['1', '4', '6', '8'])
 
+    def test_a_range_indexed_by_constants_stays_shader_buffers(self):
+        # one load of four dwords, not four texel fetches (SRV-1)
+        out = self.run_fixture(self.dxil, DXIL / 'static_buffer_array_cs.dxil', '--srv-ssbo', '--print-final')
+        constants = dict(re.findall(r'(%\d+) = load_const \((0x[0-9a-f]+)', out))
+        self.assertEqual(sorted(int(constants[b], 16) for b in re.findall(r'32x4 .*@load_ssbo \((%\d+) ', out)), [17, 19])
+        self.assertNotIn('txf %', out)
+
     def test_translation_without_shader_buffers_is_the_same(self):
         # the second translation is the one a process without SRV shader
         # buffers always had
@@ -91,14 +98,19 @@ class BindlessShaders(unittest.TestCase):
         self.assertIn('TRANSLATED', out)
         self.assertIn('BINDING kind 0 id 2 space 1 reg 0 slot 0 flags 2', out)
         self.assertIn('BINDING kind 0 id 3 space 2 reg 2 slot 1 flags 2', out)
-        self.assertEqual(len(re.findall(r'\(uint32\)txf .*\(texture_handle\)', out)), 4)
+        # many[..].a, many[5].b[..], twenty[..].b[2], twenty[19].b[1]
         constants = dict(re.findall(r'(%\d+) = load_const \((0x[0-9a-f]+)', out))
+        rows = re.findall(r'\(uint32\)txf (%\d+).* \(coord\), %\d+ .*\(texture_handle\)', out)
+        self.assertEqual(sorted(constants.get(r, 'computed') for r in rows),
+                         ['0x00000000', '0x00000002', '0x00000003', 'computed'])
         named = {int(constants[b], 16) for b in re.findall(r'@load_ubo \((%\d+) ', out)}
         self.assertEqual(named, {0, 3, 14})  # Root, three[2] and the heap table
 
     def test_unbounded_constant_buffer_range_needs_tier_3(self):
-        for tier in ('--d3d12', '--d3d12-heap'):
-            self.assertIn('REFUSED', self.run_fixture(self.dxbc, DXBC / 'cs51cbvrange.dxbc', tier), tier)
+        for name in ('cs51cbvrange', 'cs51cbvopen'):
+            for tier in ('--d3d12', '--d3d12-heap'):
+                self.assertIn('REFUSED', self.run_fixture(self.dxbc, DXBC / f'{name}.dxbc', tier), (name, tier))
+            self.assertIn('TRANSLATED', self.run_fixture(self.dxbc, DXBC / f'{name}.dxbc', '--d3d12-tier3'), name)
         self.assertIn('REFUSED status 2 unbounded register range outside the heap (space 1 register 0 ',
                       self.run_fixture(self.dxil, DXIL / 'heap_cbv_types_cs.dxil', '--srv-ssbo'))
 
