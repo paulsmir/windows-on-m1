@@ -112888,3 +112888,14 @@ STOP: any other volume receipt, register, jack value, amplifier fault, guard rev
 - Not run: the 5 s muted tone (no comparison of the DART error register at a second start) and the FULL with the gap reading.
 - VERDICT: hypothesis (the DMA reads other memory than the CPU writes) REJECTED for the addresses in the tables. Not excluded, as the sheet says: a stale translation inside the DART. Part B is not released. Next kit: clear the gap window before every stream.
 - Evidence: .local/experiments/EXP3312-vis/evidence/spk (raw-a60.txt, dec-a60.txt, run.log; local only).
+
+### EXP3312 ADDENDUM A2 BEFORE (2026-12-25, same boot, architect order; silent part A2 of S-RING, sheet commit a993d2592)
+
+- The hold of the kit after part A was lifted by the architect for the FULL with the gap reading, because the stop was the kit's own missing "sdzg clear". The first run of the FULL is running while this is written.
+- A2: package 0.1.12.27 and spk.exe as installed in this boot, no new package, GPU 30.0.3129.0. One device start, both streams muted (-100 dB). Clear of the gap window, tone 60 s; clear, zeros 60 s. Kit KIT-SPK6B, SHA256SUMS sha256 1d9f00f81bbbe5a7ea3b2e6a29b1907548a77f40953b3d1833a05c008769e73e, with the corrected ring_pattern.py of the audio session. Entry gate 1 is waived for A2 by the architect, as for part A.
+- SINGLE VARIABLE between the two streams: the data written by the player, tone against zeros.
+- HYPOTHESIS: the block that repeats on the right side does not depend on what we write.
+- WHY THIS HYPOTHESIS: 1. all addresses are equal (part A); 2. the corrected judge gives the right side 0.112 LSB rms, 14 sigma, every 2560 frames, the whole ring; 3. at -80 dB in EXP3308 the tone was missing.
+- EXPECTED: with zeros the right side REPEATS. Nothing repeats with zeros: the hypothesis is rejected, the block depends on our data. The left side is at the limit and not judged.
+- STOP: revoke, long gap, fault, latched bit, volume receipt not muted=1 / -10000 / stage 1 / -3000, volume code below mute, a run that is not VALID, addresses not equal. Then silence, no repeat, on to the 3130 boot. Limit: A2 must be running within 5 minutes after the FULL.
+- Evidence: .local/experiments/EXP3312-vis/evidence/spk, files b60 and z60.
