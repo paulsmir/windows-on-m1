@@ -1980,6 +1980,68 @@ static void TestLatchNeverLost(void)
     g_lat_revoke = 0;
     (void)Drain(&ss, f.now, NULL, NULL);
     CHECK(ss.model.fault && !ss.model.sdz && ss.prot.state == SP_STATE_FAULT);
+    /* the start reads each register once before and once after ACTIVE, the snapshot not at all */
+    g_lat_reads = 0;
+    UpLat(&ss, &f, 0);
+    CHECK(ss.model.amp == AA_AMP_ACTIVE && g_lat_reads == 8u);
+    g_lat_cor = 0;
+}
+
+/* Architect's order for 0.1.12.25: every read of the two registers, whoever makes it, is judged and kept.  Each named
+ * bit (over-temperature, over-current; brownout, supply low, supply high), on each amp, seen only by a reader that
+ * throws the value away: the amps still go down, and stay down until the device restarts. */
+static void TestLatchAnyReader(void)
+{
+    static struct ss_ctx ss;
+    struct fake f;
+    static const struct { uint32_t reg, bit; } bits[] = {{TAS2770_REG_LAT_INT0, 0x01u}, {TAS2770_REG_LAT_INT0, 0x02u},
+        {TAS2770_REG_LAT_INT1, 0x02u}, {TAS2770_REG_LAT_INT1, 0x04u}, {TAS2770_REG_LAT_INT1, 0x08u}};
+    unsigned a, b, gen;
+    uint32_t v;
+
+    g_lat_cor = 1;
+    for (a = 0; a < 2u; a++)
+        for (b = 0; b < sizeof(bits) / sizeof(bits[0]); b++) {
+            UpLat(&ss, &f, 0);
+            g_bus.reg[a][bits[b].reg] = bits[b].bit;
+            CHECK(SsAmpRead(&ss, &g_amp_bus, a, bits[b].reg, &v) == SS_AMP_OK && v == bits[b].bit);
+            CHECK(g_bus.reg[a][bits[b].reg] == 0u); /* gone from the part */
+            CHECK(ss.prot.state == SP_STATE_FAULT);
+            f.now += SDZP_MS(1000);
+            CHECK(SsReadBackTick(&ss, &g_amp_bus, f.now) == 1 && ss.rb.last_result == SS_RB_FAULT);
+            (void)Drain(&ss, f.now, NULL, NULL);
+            CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW);
+        }
+    /* a bit the reference does not name is no such fault */
+    UpLat(&ss, &f, 0);
+    g_bus.reg[0][TAS2770_REG_LAT_INT0] = 0x04u;
+    CHECK(SsAmpRead(&ss, &g_amp_bus, 0, TAS2770_REG_LAT_INT0, &v) == SS_AMP_OK && ss.prot.state != SP_STATE_FAULT);
+    /* the read before a stop counts too */
+    UpLat(&ss, &f, 0);
+    f.now += SDZP_MS(10);
+    (void)SsElapse(&ss, f.now);
+    g_bus.reg[1][TAS2770_REG_LAT_INT0] = 0x02u;
+    Submit(&ss, AA_SE_PAUSE, f.now);
+    CHECK(ss.model.fault && !ss.model.sdz && ss.prot.state == SP_STATE_FAULT);
+    /* still down: play again, a new stream, standby and back */
+    gen = f.generation;
+    f.now += SDZP_MS(2000);
+    Submit(&ss, AA_SE_RUN, f.now);
+    CHECK(ss.model.fault && !ss.model.sdz && f.generation == gen);
+    Submit(&ss, AA_SE_PAUSE, f.now);
+    Submit(&ss, AA_SE_RELEASE, f.now);
+    Submit(&ss, AA_SE_CLEANUP, f.now);
+    Submit(&ss, AA_SE_PRE_IRQ, f.now);
+    Submit(&ss, AA_SE_D0_EXIT, f.now);
+    Submit(&ss, AA_SE_D0_ENTRY, f.now);
+    Submit(&ss, AA_SE_POST_IRQ, f.now);
+    Submit(&ss, AA_SE_CREATE, f.now);
+    Submit(&ss, AA_SE_PREPARE, f.now);
+    Submit(&ss, AA_SE_RUN, f.now);
+    CHECK(ss.model.fault && !ss.model.sdz && f.state == SDZP_LOW && f.generation == gen && ss.prot.state == SP_STATE_FAULT);
+    /* the device restart (PrepareHardware) starts clean */
+    UpLat(&ss, &f, 0);
+    CHECK(ss.model.amp == AA_AMP_ACTIVE && !ss.model.fault && ss.prot.state != SP_STATE_FAULT);
     g_lat_cor = 0;
 }
 
@@ -2133,6 +2195,7 @@ int main(void)
     TestAmpReadBack();
     TestAmpReadBackV2();
     TestLatchNeverLost();
+    TestLatchAnyReader();
     TestLateLandingCorrected();
     TestGateResetOnPowerEdges();
     TestSenseFromTheFuture();
