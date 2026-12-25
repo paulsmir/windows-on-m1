@@ -737,17 +737,27 @@ read at **every** speaker stream (no restart needed); not there = 0:
   Any other value: the stream does not start. With 2, headphones and speakers refuse each other.
 - `SpeakerDartFlushAll`: 1 = after the normal mapping, one invalidate for all 16 streams, as Linux does. It drops cached translations, nothing else.
 
-**Runs**, each `spk.exe tone 60`, endpoint muted, gates as for part A2, one variable against run 1:
+**Runs**, each `spk.exe tone 60`, endpoint muted, one variable against run 1:
 
 | Run | Place | FlushAll | Question |
 |---|---|---|---|
 | 1 | 0 | 0 | the fault is still there with this build: REPEATS on the right side, no tone |
 | 2 | 1 | 0 | does another device address bring the tone? |
 | 3 | 2 | 0 | only if run 2 brought no tone: does the headphones' proven address? Headset out |
-| 4 | 0 | 1 | always **last**: an invalidate cannot be undone, so no run after it is a baseline |
+| 4 | 0 | 1 | only on **GO** (below), always **last**: an invalidate cannot be undone, so no run after it is a baseline |
 
-Run 4 is done in every case, also after a TONE in run 2 or 3: only it tells whether a stale translation is the cause. Set `SpeakerDartPlace`
-back to 0 for it. Before run 1: `SpkVolRcpt` shows `stage=2 (silent)` and `ceilingCdB=-9550`; otherwise stop, play nothing.
+**Gates before run 1.** Not those of part A2: they name stage 1, -3000 and the files of 0.1.12.27.
+- The installed files have the hashes of the 0.1.12.28 folder (`SHA256SUMS`); decoder from the same folder.
+- `SpkVolRcpt`: `stage=2 (silent)`, `ceilingCdB=-9550`, after the mute `muted=1`, `appliedCdB=-10000`. Anything else: stop, play nothing.
+- `SpeakerProtection` = 1, one device restart, both switches absent. During every run PLAY_CFG2 is 0xc8 on both amplifiers.
+
+**Hard gate before run 4 (review C1).** Decode the receipts saved after **run 1**. Only the line `FULL INVALIDATE: GO` allows run 4. `STOP`, or no such
+line: no run 4, ask the architect. STOP means that another stream (SIO, AES) is on and has a table: its table could lie in memory that
+has been given away, and the invalidate would make the hardware read it again.
+With GO, run 4 is done also after a TONE in run 2 or 3: only it tells whether a stale translation is the cause. Set `SpeakerDartPlace` back to 0 for it.
+
+**After the last run, also after a stop (review C3):** delete `SpeakerDartPlace` and `SpeakerDartFlushAll`, read the key again and record that
+both are gone.
 
 Per run: `DART TEST:` line with the place set, status 0x00000000 and a new mapping number; `S-DMA VERDICT: ADDRESSES EQUAL` with the device
 address of that place; `ring_pattern.py <run.txt> <raw-a60.txt>`. Rows `PTE.SLOT4*` of S-RCPT do not count in runs 2 and 3: the
