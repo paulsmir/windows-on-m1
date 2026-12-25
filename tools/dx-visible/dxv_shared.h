@@ -104,6 +104,7 @@ void dxv_raster(const dxv_context *x, void *bits, size_t pitch, UINT width, UINT
 HRESULT dxv_render(dxv_context *x);
 HRESULT dxv_next(dxv_context *x); /* the cases "next-", dxv_next.c */
 HRESULT dxv_video(dxv_context *x); /* the cases "video-", dxv_video.c */
+HRESULT dxv_share(dxv_context *x); /* the cases "share-", dxv_share.c */
 void dxv_pump(void);
 
 int dxv_child_main(int argc, wchar_t **argv);

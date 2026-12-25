@@ -217,7 +217,8 @@ static HRESULT run_case(dxv_context *x, int left, int top, int offline_frames) {
     uint16_t counter = 0;
     x->view[2] = x->view[3] = 1.0f;
     if (x->c->special == DXV_RENDER) {
-        hr = !strncmp(x->c->name, "next-", 5) ? dxv_next(x) : !strncmp(x->c->name, "video-", 6) ? dxv_video(x) : dxv_render(x);
+        hr = !strncmp(x->c->name, "next-", 5) ? dxv_next(x) : !strncmp(x->c->name, "video-", 6) ? dxv_video(x)
+           : !strncmp(x->c->name, "share-", 6) ? dxv_share(x) : dxv_render(x);
         x->s->hr = (LONG)hr;
         if (SUCCEEDED(hr)) dxv_stage_set(x, DXV_STAGE_DONE);
         return hr;

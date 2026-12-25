@@ -203,6 +203,8 @@ const dxv_case dxv_cases[] = {
     {"video-state", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"video-media", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
     {"video-off", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_RGBA8, 1, 255, DXV_X64 | DXV_ARM64, 0, 1, DXV_RENDER, 0, 0, 0},
+    /* one texture, two devices (dxv_share.c): a partial drawing, copy or write keeps what the other device drew */
+    {"share-d3d11", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_BGRA8, 1, 255, DXV_X64, 0, 0, DXV_RENDER, 0, 0, DXV_X64},
 };
 const unsigned dxv_case_count = sizeof(dxv_cases) / sizeof(dxv_cases[0]);
 

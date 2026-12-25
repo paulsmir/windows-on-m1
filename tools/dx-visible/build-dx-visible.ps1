@@ -3,7 +3,7 @@ param([string]$Source = $PSScriptRoot, [string]$Out = "$PSScriptRoot\out")
 $ErrorActionPreference = 'Stop'
 $tool = 'C:\VS2022Community\VC\Tools\MSVC\14.44.35207'; $kit = 'C:\Program Files (x86)\Windows Kits\10'; $v = '10.0.26100.0'
 $env:INCLUDE = "$tool\include;$kit\Include\$v\ucrt;$kit\Include\$v\shared;$kit\Include\$v\um"
-$files = 'dxv_runner.c', 'dxv_child.c', 'dxv_d3d8.c', 'dxv_d3d9.c', 'dxv_dxgi.c', 'dxv_render.c', 'dxv_render9.c', 'dxv_next.c', 'dxv_video.c', 'dxv_gl.c', 'dxv_gdi.c', 'dxv_pattern.c', 'dxv_verdict.c', 'dxv_cases.c'
+$files = 'dxv_runner.c', 'dxv_child.c', 'dxv_d3d8.c', 'dxv_d3d9.c', 'dxv_dxgi.c', 'dxv_render.c', 'dxv_render9.c', 'dxv_next.c', 'dxv_video.c', 'dxv_share.c', 'dxv_gl.c', 'dxv_gdi.c', 'dxv_pattern.c', 'dxv_verdict.c', 'dxv_cases.c'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $ErrorActionPreference = 'Continue'; $failed = 0
 foreach ($arch in 'x86', 'x64', 'arm64') {
