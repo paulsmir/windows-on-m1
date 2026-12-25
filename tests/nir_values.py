@@ -1,5 +1,5 @@
 """Computes what a compute shader stores, from the final NIR the translation
-fixtures print (--print-final): straight-line code, 32-bit integers.
+fixtures print (--print-final): 32-bit integers, branches but no loops.
 
 The bindings are a model of the driver's: slots and heap ranges come from the
 fixture's BINDING lines, every descriptor is an entry of one table, and the
@@ -64,9 +64,40 @@ def stores(printed, table, view, root, thread, more_ranges=None):
         return [words[at // 4 + i] if at // 4 + i < len(words) else 0 for i in range(n)]
 
     body = printed[printed.index('block b0:'):]
-    for printed_line in body[:body.index('\n}')].splitlines()[1:]:
+    lines, at_line, block, came_from = body[:body.index('\n}')].splitlines(), 0, 'b0', None
+
+    def past(i):
+        # the line that closes the arm which begins behind line i
+        depth = 1
+        while depth:
+            i += 1
+            closes = lines[i].strip()
+            depth += closes.startswith('if ') - (closes == '}' or closes == '} else {' and depth == 1)
+        return i
+
+    while at_line + 1 < len(lines):
+        at_line += 1
+        printed_line = lines[at_line]
+        flow = re.sub(r'//.*', '', printed_line).strip()
+        assert not flow.startswith('loop'), 'a loop'
+        if flow.startswith('if '):
+            if not src(re.match(r'if (%\d+)', flow)[1])[0]:
+                at_line = past(at_line)
+            continue
+        if flow == '} else {':
+            at_line = past(at_line)
+            continue
+        if flow == '}':
+            continue
+        if re.fullmatch(r'block b\d+:', flow):
+            block, came_from = flow[6:-1], block
+            continue
+        phi = re.match(r'.*?(%\d+) = phi (.*)', flow)
+        if phi:
+            value[phi[1]] = src(re.search(r'\b' + came_from + r': (%\d+)', phi[2])[1])
+            continue
         line = re.sub(r'\((0x[0-9a-f]+[^)]*|-?\d[^)]*)\)', '', re.sub(r'//.*', '', printed_line)).strip()
-        if not line or line == 'block b1:':
+        if not line:
             continue
         if line.startswith('@store_ssbo'):
             data, slot, at = re.match(r'@store_ssbo \((%[\w.]+) *, (%\d+) *, (%\d+) *\)', line).groups()
@@ -78,7 +109,7 @@ def stores(printed, table, view, root, thread, more_ranges=None):
             dest, slot, at = re.search(r'(%\d+) = @load_ssbo \((%\d+) *, (%\d+) *\)', line).groups()
             value[dest] = row(dwords(slots[SRV, src(slot)[0] - 16]), src(at)[0], int((re.search(r'32x(\d)', line) or [0, 1])[1]))
             continue
-        dest, op, rest = re.match(r'(?:con |div )?\s*32\S*\s+(%\d+) = (?:\(u?int32\))?(\S+) ?(.*)', line).groups()
+        dest, op, rest = re.match(r'(?:con |div )?\s*(?:32|1)\S*\s+(%\d+) = (?:\(u?int32\))?(\S+) ?(.*)', line).groups()
         names = re.findall(r'%\d+(?:\.\w+)?', rest)
         if op == 'load_const':
             value[dest] = [int(v, 16) for v in re.findall(r'0x[0-9a-f]+', printed_line.split('load_const')[1].split('=')[0])]
@@ -89,6 +120,11 @@ def stores(printed, table, view, root, thread, more_ranges=None):
         elif op in OPS:
             a, b = (src(n) for n in names)
             value[dest] = [OPS[op](x, y) & M for x, y in zip(a, b)]
+        elif op == 'undefined':
+            value[dest] = [None] * 4
+        elif op == 'ilt':
+            a, b = ((v ^ 1 << 31) for v in (src(names[0])[0], src(names[1])[0]))
+            value[dest] = [a < b]
         elif op == '@load_global_invocation_id':
             value[dest] = [thread, 0, 0]
         elif op == '@bindless_image_agx':

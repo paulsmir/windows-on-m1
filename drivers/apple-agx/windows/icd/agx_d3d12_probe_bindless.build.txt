@@ -4,6 +4,8 @@ dxc -nologo -Qstrip_debug -T cs_6_0 -E main -D HEAPCBV -Fh heapcbv.h    -Vn g_bi
 dxc -nologo -Qstrip_debug -T cs_6_0 -E main -D WIDE    -Fh wide.h       -Vn g_bindless_wide       agx_d3d12_probe_bindless.hlsl
 dxc -nologo -Qstrip_debug -T cs_6_6 -E main -D DIRECT  -Fh direct.h     -Vn g_bindless_direct     agx_d3d12_probe_bindless.hlsl
 dxc -nologo -Qstrip_debug -T cs_6_0 -E main -D MANY    -Fh many.h       -Vn g_bindless_many       agx_d3d12_probe_bindless.hlsl
+dxc -nologo -Qstrip_debug -T cs_6_0 -E main -D ARRAYS  -Fh arrays.h     -Vn g_bindless_arrays     agx_d3d12_probe_bindless.hlsl
 fxc /nologo /Qstrip_debug /T cs_5_1 /E main /D RANGES  /Fh ranges_bc.h  /Vn g_bindless_ranges_bc  agx_d3d12_probe_bindless.hlsl
 fxc /nologo /Qstrip_debug /T cs_5_1 /E main /D HEAPCBV /Fh heapcbv_bc.h /Vn g_bindless_heapcbv_bc agx_d3d12_probe_bindless.hlsl
 fxc /nologo /Qstrip_debug /T cs_5_1 /E main /D MANY    /Fh many_bc.h    /Vn g_bindless_many_bc    agx_d3d12_probe_bindless.hlsl
+fxc /nologo /Qstrip_debug /T cs_5_1 /E main /D ARRAYS  /Fh arrays_bc.h  /Vn g_bindless_arrays_bc  agx_d3d12_probe_bindless.hlsl

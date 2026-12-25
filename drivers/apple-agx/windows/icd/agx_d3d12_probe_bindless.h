@@ -1,4 +1,4 @@
-/* BUFRANGE, CBVHEAP, CBVWIDE, DIRECTHEAP, MANYBUFFERS: descriptor arrays a compute shader indexes at run time (agx_d3d12_probe_bindless.hlsl).
+/* BUFRANGE, CBVHEAP, CBVWIDE, DIRECTHEAP, MANYBUFFERS, MANYARRAYS: descriptor arrays a compute shader indexes at run time (agx_d3d12_probe_bindless.hlsl).
  * Every descriptor k of the heap views its own 256 bytes of one buffer, whose word j is k << 16 | j, so a value read through a
  * wrong descriptor names it; buffer views reach k * 16 (raw) or k - 4 elements (structured) further, so a size names it too. Entries 0-3 are raw buffers, 4-8 structured buffers of 32 bytes, 9-47 constant buffers; 48-63
  * stay unwritten, as binding tier 3 allows for a table over the whole heap.
@@ -7,15 +7,21 @@
  *   CBVWIDE    64-bit, 32-bit and row-major values of a heap constant buffer (tier 3, Int64ShaderOps)
  *   DIRECTHEAP ResourceDescriptorHeap[] (SM 6.6, tier 3)
  *   MANYBUFFERS 304 raw buffers a shader declares one by one (tier 2: the full heap); its heap has them from entry 128 on,
- *              and word w of row y is word 1 of buffer 16 y + w */
+ *              and word w of row y is word 1 of buffer 16 y + w
+ *   MANYARRAYS 80 local arrays (DXBC x0-x79), written and read at run-time indices: five rows per thread, a word per array
+ *              (100 + array) << 16 | 100 * element + thread, + 0x1000 where the thread wrote */
 #include "agx_d3d12_probe_bindless_cs.h"
-enum { BL_RANGES, BL_HEAPCBV, BL_WIDE, BL_DIRECT, BL_MANY, BL_KINDS, BL_THREADS = 8, BL_ENTRIES = 64, BL_VIEWS = 48, BL_FIRST = 1,
+enum { BL_RANGES, BL_HEAPCBV, BL_WIDE, BL_DIRECT, BL_MANY, BL_ARRAYS, BL_KINDS, BL_THREADS = 8, BL_ENTRIES = 64, BL_VIEWS = 48, BL_FIRST = 1,
        BL_MANY_AT = 128, BL_MANY_VIEWS = 304 };
 static UINT bl_word(UINT region, UINT word) { return region << 16 | word; }
 /* word w (0-15) of thread id */
 static UINT bl_want(int kind, UINT id, UINT w) {
     const UINT part = w >> 2, c = w & 3, row = ((id * 3) & 15) * 4 + c;
     if (kind == BL_MANY) return bl_word(BL_MANY_AT + id * 16 + w, BL_FIRST);
+    if (kind == BL_ARRAYS) {
+        const UINT thread = id / 5, n = 100 + id % 5 * 16 + w, element = (thread + BL_FIRST) & 3;
+        return (n << 16 | (100 * element + thread)) + (((thread + n) & 3) == element ? 0x1000 : 0);
+    }
     if (kind == BL_WIDE) {
         const UINT region = 32 + BL_FIRST + id;
         static const UINT scalar[4] = {32, 34, 35, 51};
@@ -91,20 +97,21 @@ static ID3D12DescriptorHeap *bl_heap(N24 *t, ID3D12Resource *input, UINT views) 
     return heap;
 }
 static int bl_step(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 base, int kind) {
-    static const char *const steps[BL_KINDS] = {"BUFRANGE", "CBVHEAP", "CBVWIDE", "DIRECTHEAP", "MANYBUFFERS"};
+    static const char *const steps[BL_KINDS] = {"BUFRANGE", "CBVHEAP", "CBVWIDE", "DIRECTHEAP", "MANYBUFFERS", "MANYARRAYS"};
     static const N24Code codes[BL_KINDS][2] = {{{g_bindless_ranges, sizeof(g_bindless_ranges)}, {g_bindless_ranges_bc, sizeof(g_bindless_ranges_bc)}},
                                         {{g_bindless_heapcbv, sizeof(g_bindless_heapcbv)}, {g_bindless_heapcbv_bc, sizeof(g_bindless_heapcbv_bc)}},
                                         {{g_bindless_wide, sizeof(g_bindless_wide)}},
                                         {{g_bindless_direct, sizeof(g_bindless_direct)}},
-                                        {{g_bindless_many, sizeof(g_bindless_many)}, {g_bindless_many_bc, sizeof(g_bindless_many_bc)}}};
-    const UINT rows = kind == BL_MANY ? BL_MANY_VIEWS / 16 : BL_THREADS, views = kind == BL_MANY ? BL_MANY_AT + BL_MANY_VIEWS : BL_VIEWS;
+                                        {{g_bindless_many, sizeof(g_bindless_many)}, {g_bindless_many_bc, sizeof(g_bindless_many_bc)}},
+                                        {{g_bindless_arrays, sizeof(g_bindless_arrays)}, {g_bindless_arrays_bc, sizeof(g_bindless_arrays_bc)}}};
+    const UINT rows = kind == BL_MANY ? BL_MANY_VIEWS / 16 : kind == BL_ARRAYS ? BL_THREADS * 5 : BL_THREADS, views = kind == BL_MANY ? BL_MANY_AT + BL_MANY_VIEWS : BL_VIEWS;
     const UINT64 bytes = rows * 64u;
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {0};
     D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1 = {0};
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
     unsigned bad = 0;
     N24 t;
-    if (kind != BL_RANGES && (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
+    if (kind != BL_RANGES && kind != BL_ARRAYS && (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
                               options.ResourceBindingTier < (kind == BL_MANY ? D3D12_RESOURCE_BINDING_TIER_2 : D3D12_RESOURCE_BINDING_TIER_3)))
         return n24_not_offered(steps[kind], kind == BL_MANY ? "ResourceBindingTier below 2" : "ResourceBindingTier below 3");
     if (kind == BL_WIDE && (FAILED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS1, &options1, sizeof(options1))) ||
@@ -156,3 +163,4 @@ static int bl_heapcbv(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UI
 static int bl_wide(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return bl_step(d, q, f, b, BL_WIDE); }
 static int bl_direct(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return bl_step(d, q, f, b, BL_DIRECT); }
 static int bl_many(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return bl_step(d, q, f, b, BL_MANY); }
+static int bl_arrays(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return bl_step(d, q, f, b, BL_ARRAYS); }

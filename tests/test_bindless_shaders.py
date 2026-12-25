@@ -27,6 +27,8 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - A shader that declares more registers one by one than the slots and 64 heap
   ranges hold was refused ("heap ranges exhausted"), though a stage may use
   every descriptor of its heap from binding tier 2 on.
+- A DXBC shader with more than 64 indexable arrays (x64 and up) was refused;
+  D3D bounds only their elements, 4096 with the temporaries.
 - A constant buffer index past its range reads the range's last register: past
   the slots it took an address that no buffer has.
 """
@@ -133,18 +135,19 @@ class BindlessShaders(unittest.TestCase):
     def probe_shader(self, name):
         header = (base.ROOT / 'drivers/apple-agx/windows/icd/agx_d3d12_probe_bindless_cs.h').read_text()
         arrays = dict(re.findall(r'g_bindless_(\w+)\[\] = \{(.*?)\};', header, re.S))
-        self.assertEqual(list(arrays), ['ranges', 'heapcbv', 'wide', 'direct', 'many', 'ranges_bc', 'heapcbv_bc', 'many_bc'])
+        self.assertEqual(list(arrays), ['ranges', 'heapcbv', 'wide', 'direct', 'many', 'arrays', 'ranges_bc', 'heapcbv_bc', 'many_bc',
+                                        'arrays_bc'])
         path = Path(self.tmp.name) / name
         path.write_bytes(bytes(int(v, 16) for v in re.findall(r'0x[0-9a-f]{2}', arrays[name])))
         return path
 
     def test_probe_shaders_translate_at_their_tier(self):
-        for name in ('ranges', 'heapcbv', 'wide', 'direct', 'many', 'ranges_bc', 'heapcbv_bc', 'many_bc'):
+        for name in ('ranges', 'heapcbv', 'wide', 'direct', 'many', 'arrays', 'ranges_bc', 'heapcbv_bc', 'many_bc', 'arrays_bc'):
             path, dxbc = self.probe_shader(name), name.endswith('_bc')
             binary, tier3 = (self.dxbc, ['--d3d12-tier3']) if dxbc else (self.dxil, ['--srv-ssbo', '--sm66'])
             self.assertIn('TRANSLATED', self.run_fixture(binary, path, *tier3), name)
             below = self.run_fixture(binary, path, *(['--d3d12-heap'] if dxbc else ['--srv-ssbo']))
-            self.assertIn('TRANSLATED' if name.startswith(('ranges', 'many')) else 'REFUSED', below, name)
+            self.assertIn('TRANSLATED' if name.startswith(('ranges', 'many', 'arrays')) else 'REFUSED', below, name)
 
     def test_probe_shaders_compute_what_they_say(self):
         # the probe's heap (agx_d3d12_probe_bindless.h): entry k views dwords k << 16 | j, 64 for a constant buffer,
@@ -192,6 +195,16 @@ class BindlessShaders(unittest.TestCase):
             self.assertEqual(len(re.findall(r'^BINDING kind 1 .* flags 2$', printed, re.M)), 176)
             got = nir_values.stores(printed, {(1, 3): (100, 128)}, view, [1], 0, offset)
             self.assertEqual(got, {4 * k: (128 + k) << 16 | 1 for k in range(304)}, (name, flags))
+
+    def test_a_shader_may_have_more_than_64_indexed_arrays(self):
+        # the probe's MANYARRAYS: x0-x79, written and read at run-time indices
+        for name, binary, flags in (('arrays', self.dxil, ['--srv-ssbo']), ('arrays_bc', self.dxbc, ['--d3d12-heap'])):
+            printed = self.run_fixture(binary, self.probe_shader(name), *flags, '--print-final')
+            for thread in range(8):
+                got = nir_values.stores(printed, {}, None, [1], thread)
+                element = thread + 1 & 3
+                self.assertEqual(got, {4 * (80 * thread + n): ((100 + n) << 16 | 100 * element + thread) +
+                                       (0x1000 if thread + n & 3 == element else 0) for n in range(80)}, (name, thread))
 
     def test_far_sampler_ranges(self):
         # 16 samplers in slots, 84 heap ranges before the 32 of the textures

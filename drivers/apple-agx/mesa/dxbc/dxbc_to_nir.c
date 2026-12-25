@@ -20,7 +20,7 @@
 
 #define MAX_TEMPS 4096
 #define MAX_REGS 32          /* input/output registers per stage */
-#define MAX_ITEMPS 64
+#define MAX_ITEMPS 4096 /* D3D: r# and the elements of all x# together */
 #define MAX_RESOURCES 128
 #define MAX_SAMPLERS 16
 #define MAX_CF 64
@@ -80,8 +80,8 @@ struct ctx {
 
    nir_def *temps[MAX_TEMPS];
    unsigned num_temps;
-   nir_variable *itemps[MAX_ITEMPS];
-   unsigned itemp_count[MAX_ITEMPS];
+   nir_variable **itemps; /* x#, up to the highest one declared */
+   unsigned num_itemps;
    nir_variable *icb;
    unsigned icb_count;
 
@@ -184,6 +184,7 @@ struct ctx {
 static void
 ctx_free(struct ctx *c)
 {
+   free(c->itemps);
    free(c->res);
    free(c->samp);
    free(c->uav);
@@ -406,7 +407,7 @@ load_file(struct ctx *c, const struct dxbc_instruction *insn,
    case DXBC_OPERAND_INDEXABLE_TEMP: {
       unsigned x = (unsigned)o->index[0].imm;
       if (o->index_dimension != 2 || !index_direct(&o->index[0]) ||
-          x >= MAX_ITEMPS || !c->itemps[x]) {
+          x >= c->num_itemps || !c->itemps[x]) {
          fail(c, insn, "indexable temp operand");
          return zero4(c);
       }
@@ -554,7 +555,7 @@ write_dst(struct ctx *c, const struct dxbc_instruction *insn,
    case DXBC_OPERAND_INDEXABLE_TEMP: {
       unsigned x = (unsigned)o->index[0].imm;
       if (o->index_dimension == 2 && index_direct(&o->index[0]) &&
-          x < MAX_ITEMPS && c->itemps[x]) {
+          x < c->num_itemps && c->itemps[x]) {
          nir_store_deref(b, nir_build_deref_array(b,
             nir_build_deref_var(b, c->itemps[x]), index_value(c, insn, &o->index[1])),
             value, mask);
@@ -1133,7 +1134,16 @@ declare(struct ctx *c, const struct dxbc_instruction *insn)
          fail(c, insn, "indexable temp declaration");
          return;
       }
-      c->itemp_count[x] = insn->payload[1];
+      if (x >= c->num_itemps) {
+         nir_variable **itemps = realloc(c->itemps, (x + 1) * sizeof(*itemps));
+         if (!itemps) {
+            fail(c, insn, "no memory for indexable temps");
+            return;
+         }
+         memset(itemps + c->num_itemps, 0, (x + 1 - c->num_itemps) * sizeof(*itemps));
+         c->itemps = itemps;
+         c->num_itemps = x + 1;
+      }
       c->itemps[x] = nir_local_variable_create(b->impl,
          glsl_array_type(glsl_uvec4_type(), insn->payload[1], 0), "x");
       return;
@@ -3475,7 +3485,8 @@ hs_begin_phase(struct ctx *c, const struct dxbc_instruction *insn, unsigned kind
    /* registers and indexable temporaries are phase-local */
    memset(c->temps, 0, sizeof(c->temps));
    memset(c->outputs, 0, sizeof(c->outputs));
-   memset(c->itemps, 0, sizeof(c->itemps));
+   if (c->num_itemps)
+      memset(c->itemps, 0, c->num_itemps * sizeof(*c->itemps));
    c->num_temps = 0;
    c->main_done = false;
 }
