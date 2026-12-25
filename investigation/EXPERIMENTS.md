@@ -113026,3 +113026,18 @@ STEPS: checks after the boot; the Windows sound scheme stays as it is, by the ow
 EXPECTED: r1 and r2 0.15 to 0.27 LSB on both sides, words correct, nothing repeats; r3 below 0.05 LSB and nothing repeats.
 STOP: volume receipt not as above, revoke, long gap, fault, latched bit, volume code not mute, any judge line not passed. Then silence and report.
 - Launcher launch-kbd3318.sh sha256 c1a0af27f644b572 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 86cda77560ebac7d8ca86479f9b1ed2a1ba11558514ab14c5d23fefad77ce654; Mu 2f460aae0592b4f0f6c1ace12798c642c72c0c70f2e7bd68dc4ba068678c9ec1; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD 54f22a6f0.
+
+EXP3318 HARDWARE ACTUAL 2026-12-25 (S-FIRST parts 1 and 2, audio 0.1.12.29 on GPU 30.0.3123.0, pair 86cda775 + 2f460aae)
+
+- Boot: launch 19:14:38Z, driver started, 0 bugchecks. At the proxy stop the optional read-only SIO text read went through without a fault, 0x5000 bytes at 0x801530000, sha256 7d8f236026ee2c445b6488d8e3e7ff28a7523e75338ce061a6d0e50f5f0aa3bb. The audio session found that the old foreign block of EXP3312 and EXP3314 is exactly these bytes, even words left, odd words right.
+- Part 1, silent (owner's yes ~19:14Z). Ring at device address 0x500000. All streams muted, receipts before each: ceiling -3000, muted 1, applied -10000. Run 1 tone L 0.2177 R 0.2207 LSB peak; run 2 tone after a device restart L 0.2137 R 0.2254; run 3 zeros L 0.0156 R 0.0040; expected 0.209. Words correct, nothing repeats, addresses equal, no DART fault. PASS.
+- The kit stopped between run 1 and run 2 on its own restart order (the endpoint watcher needs the speaker endpoint gone first). No driver fault. Corrected copy KIT-SPK9B/ring-cont.sh, same boot.
+- Headphone path, jack empty, forced on, muted, 10 s: ADMAC errors 0, 377 completions. What the headphones play is not proven.
+- Part 2 step 1, -80 dB, 60 s, 19:31:02Z (owner's own yes): PASS. V L 2.1527 R 2.0829 LSB peak, expected 2.089. 3, 6, 9 kHz at most 0.0145. The owner heard nothing.
+- Part 2 step 2, -60 dB, 10 s, 19:36:17Z (owner's own yes): V L 20.9773 R 20.6966 LSB peak, expected 20.887; THD L 5.197 % R 2.894 %; applied -6000. The owner heard a clear, very quiet tone. One limit missed: left 3 kHz 0.2399 LSB peak, allowed 0.20. No stop value reached. NOT PASSED.
+- Left alone has harmonics above the noise of 0.0203: 2 kHz 0.5302, 3 kHz 0.2399, 4 kHz 0.1063. The left 2 kHz line was 0.0052 at -80 dB. Cause unknown.
+- Right current has one loud chunk, 24 to 27.4 LSB rms, in every run including muted zeros: amplifier switch-on, judgement of the audio session.
+- Load from the coherent values: L 4.51 R 4.25 ohm at -80 dB, L 4.38 R 4.17 ohm at -60 dB, against 4.9 ohm assumed.
+- m1n1 guard after every step: violations 0, link faults 0, expiries 0. End state muted, speaker model off.
+
+Verdict: CONFIRMED that at device address 0x500000 both speakers get our data at the calculated level, up to -60 dB. NOT PASSED for step 2 because of the left harmonics; no louder step before the cause is known.
