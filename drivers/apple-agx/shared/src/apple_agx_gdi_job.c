@@ -1006,6 +1006,7 @@ static int cpu_draw_overlapping(CPU_MEMORY *m, const APPLE_AGX_GDI_JOB *job,
       out = cpu_at(m, APPLE_AGX_GDI_CPU_DESTINATION, op->Destination.Va +
           (unsigned long long)(unsigned int)top * op->Destination.Pitch +
           (unsigned long long)(unsigned int)left * bytes);
+      if (!out) at->Combining = 0u; /* left between two parts of a pixel */
       drawn = out ? cpu_pixel(m, op, axis, x, y, out) : CPU_LOST;
       if (drawn == CPU_STOPPED) return 0;
       if (drawn == CPU_LOST) ++at->Lost;
@@ -1061,6 +1062,7 @@ int AppleAgxGdiJobDrawCpu(const APPLE_AGX_GDI_JOB *Job,
           if (cpu_stop(&memory)) return 0;
           out = cpu_at(&memory, APPLE_AGX_GDI_CPU_DESTINATION, va);
           if (!out) { /* nothing to do in this page */
+            At->Combining = 0u; /* it left between two parts of a pixel */
             At->Lost += end - x;
             At->Done += end - x;
             At->X = end;
