@@ -9,8 +9,10 @@ register or space the shader cannot name. The driver's own recorders run: every
 rectangle is recorded once and in order, eight or fewer stay one command (the
 render pass absorbs those), an empty copy records nothing, a released view is
 unbound, and calls that are really wrong still report their error. A root UAV or
-SRV is compiled without bounds checks: a call whose shader accesses an unbound
-one is dropped, or its store would land in the driver's own batch memory.
+SRV is compiled without bounds checks: a call whose shader names an unbound one
+runs the variant compiled with them, or its store would land in the driver's own
+batch memory. The shader may never reach that access, so the call is not lost;
+it is dropped, with its clears kept, only when that variant does not compile.
 """
 from pathlib import Path
 import subprocess
@@ -59,7 +61,7 @@ enum { DXBC_NIR_MEMORY_READ = 1, DXBC_NIR_MEMORY_WRITE = 2, AGX_D3D12_ZERO_INDIC
 enum { kUavSlots = 8, kSrvSlots = 128, DXBC_NIR_SRV_SSBO_SLOT = 16, DXBC_NIR_MAX_SRV_SSBOS = 16, kAnyStage = 0x7fffffff };
 enum { AGX_D3D12_HEAP_VS, AGX_D3D12_HEAP_PS, AGX_D3D12_HEAP_GS, AGX_D3D12_HEAP_HS, AGX_D3D12_HEAP_DS, AGX_D3D12_HEAP_CS };
 struct AGX_D3D12_UNCHECKED { uint32_t Cbvs, Buffers; }; struct AgxD3d12PipelineState; struct AgxD3d12RootSignature { UINT parameters; };
-struct AgxD3d12Dispatch { AgxD3d12PipelineState *pso; UINT groups[3]; AgxD3d12Heap *uav_heap[kUavSlots], *srv_heap[kSrvSlots]; AgxD3d12Indirect indirect; }; struct D3D12DDI_VIEWPORT { float f[6]; };
+struct AgxD3d12Dispatch { AgxD3d12PipelineState *pso; UINT groups[3], checked; AgxD3d12Heap *uav_heap[kUavSlots], *srv_heap[kSrvSlots]; AgxD3d12Indirect indirect; }; struct D3D12DDI_VIEWPORT { float f[6]; };
 struct AgxD3d12PipelineState { UINT vs_dwords, hs_dwords, ds_dwords, gs_dwords, ps_tag, vb_packed, vb_slot[16]; struct { UINT declared; } so;
   UINT cs_dwords, cs_tag; struct { AGX_D3D12_UNCHECKED Unchecked; } compute; struct { AGX_D3D12_UNCHECKED Unchecked[5]; void *Vs; UINT VsMemoryAccess; } graphics; };
 struct AgxD3d12Draw { AgxD3d12PipelineState *pso; AgxD3d12Dispatch vs_bind, ps_bind; UINT rtvs; AgxD3d12Descriptor rtv[8], dsv;
@@ -218,16 +220,19 @@ int main() {
     reset(); list.pso = &cs; list.compute_root = &root; if (uav < 8) bound[0].uav_heap[uav] = u; if (srv < 128) bound[0].srv_heap[srv] = s;
     RecordDispatch(&list, 2, 3, 4, nullptr); assert(!errors); return list.commands; };
   assert(dispatch(~0u, nullptr, ~0u, nullptr) == 1 && !unbounds); /* checked (table) slots may stay unbound */
+  const auto checked = [&](UINT uav, AgxD3d12Heap *u, UINT srv, AgxD3d12Heap *s) {
+    assert(dispatch(uav, u, srv, s) == 1); return list.command[0].dispatch.checked != 0; };
+  assert(!checked(~0u, nullptr, ~0u, nullptr));
   for (UINT u : {0u, 5u, 7u}) {
     cs.compute.Unchecked = {0, 1u << u};
-    assert(!dispatch(~0u, nullptr, ~0u, nullptr) && unbounds == 1 && unbound[0] == AGX_D3D12_HEAP_CS && unbound[1] == 1u << u);
-    assert(!dispatch(u, &released, ~0u, nullptr) && !dispatch(u ^ 1u, &heap, u, &heap));
-    assert(dispatch(u, &heap, ~0u, nullptr) == 1 && !unbounds && list.command[0].dispatch.pso == &cs);
+    assert(checked(~0u, nullptr, ~0u, nullptr) && unbounds == 1 && unbound[0] == AGX_D3D12_HEAP_CS && unbound[1] == 1u << u);
+    assert(checked(u, &released, ~0u, nullptr) && checked(u ^ 1u, &heap, u, &heap));
+    assert(!checked(u, &heap, ~0u, nullptr) && !unbounds && list.command[0].dispatch.pso == &cs);
   }
   for (UINT s : {0u, 9u, 15u}) {
     cs.compute.Unchecked = {0, 1u << (16 + s)};
-    assert(!dispatch(s & 7u, &heap, ~0u, nullptr) && unbound[1] == 1u << (16 + s) && !dispatch(~0u, nullptr, s, &released));
-    assert(dispatch(~0u, nullptr, s, &heap) == 1 && !unbounds);
+    assert(checked(s & 7u, &heap, ~0u, nullptr) && unbound[1] == 1u << (16 + s) && checked(~0u, nullptr, s, &released));
+    assert(!checked(~0u, nullptr, s, &heap) && !unbounds);
   }
   /* a bindless table that is not there drops the call; every other reason stays an error */
   cs.compute.Unchecked = {};
@@ -235,16 +240,16 @@ int main() {
     reset(); list.pso = &cs; list.compute_root = &root; table[0] = reason; RecordDispatch(&list, 1, 1, 1, nullptr);
     assert(!list.commands && errors == (reason == kUnboundTable ? 0u : 1u));
   }
-  cs.compute.Unchecked = {0xffffffffu, 0}; assert(dispatch(~0u, nullptr, ~0u, nullptr) == 1); /* constant buffers read zeros */
+  cs.compute.Unchecked = {0xffffffffu, 0}; assert(!checked(~0u, nullptr, ~0u, nullptr)); /* constant buffers read zeros */
   AgxD3d12PipelineState full = {}; full.vs_dwords = full.gs_dwords = full.hs_dwords = full.ds_dwords = 1;
   const UINT visibility[5] = {D3D12DDI_SHADER_VISIBILITY_VERTEX, D3D12DDI_SHADER_VISIBILITY_PIXEL, D3D12DDI_SHADER_VISIBILITY_GEOMETRY,
                               D3D12DDI_SHADER_VISIBILITY_HULL, D3D12DDI_SHADER_VISIBILITY_DOMAIN};
   const auto patches = [&] { list.pso = &full; list.topology = 35; draw(false); assert(!errors); return list.commands; };
-  reset(); assert(patches() == 4 && !unbounds);
+  reset(); assert(patches() == 4 && !unbounds && !list.command[3].draw.vs_bind.checked);
   for (UINT s = 0; s < 5; ++s) {
     memset(&full.graphics, 0, sizeof(full.graphics)); full.graphics.Unchecked[s].Buffers = 2;
-    reset(); assert(!patches() && unbounds == 1 && unbound[0] == s && unbound[1] == 2); /* no stage of the draw stays behind */
-    reset(); bound[visibility[s]].uav_heap[1] = &heap; assert(patches() == 4 && !unbounds);
+    reset(); assert(patches() == 4 && unbounds == 1 && unbound[0] == s && unbound[1] == 2 && list.command[3].draw.vs_bind.checked);
+    reset(); bound[visibility[s]].uav_heap[1] = &heap; assert(patches() == 4 && !unbounds && !list.command[3].draw.vs_bind.checked);
     for (UINT reason : {5u, 6u, 12u}) {
       reset(); table[visibility[s]] = reason; list.pso = &full; list.topology = 35; draw(false);
       assert(!list.commands && errors == (reason == kUnboundTable ? 0u : 1u));
@@ -326,6 +331,64 @@ int main() {
 '''
 
 
+# The replay's choice of a pipeline, cut out of ReplayDispatch and ReplayDraw.
+REPLAY = r'''
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+#define S_OK 0
+typedef unsigned UINT; typedef int HRESULT;
+enum { AGX_D3D12_HEAP_VS, AGX_D3D12_HEAP_PS, AGX_D3D12_HEAP_GS, AGX_D3D12_HEAP_HS, AGX_D3D12_HEAP_DS, AGX_D3D12_HEAP_CS, AGX_D3D12_HEAP_STAGES };
+enum { kSamplerSlots = 16 };
+KEY
+struct AGX_D3D12_OWNER {}; struct AGX_D3D12_COMPUTE { int id; }; struct AGX_D3D12_GRAPHICS { int id; };
+struct AgxD3d12PipelineState { AGX_D3D12_COMPUTE compute; AGX_D3D12_GRAPHICS graphics; };
+struct AgxD3d12Dispatch { AgxD3d12PipelineState *pso; UINT checked; }; struct Bind { bool minmax; };
+struct AgxD3d12HeapScratch {}; static AgxD3d12HeapScratch scratch_heap; static UINT freed, unset, cleared, asked; static bool compiles;
+static void *GetProcessHeap() { return nullptr; }
+static void HeapFree(void *, int, void *p) { assert(p == &scratch_heap); ++freed; }
+static bool SlotMinmax(const Bind &b, unsigned char *slot) { slot[0] = b.minmax ? 2 : 0; return b.minmax; }
+static AGX_D3D12_COMPUTE cs_variant; static AGX_D3D12_GRAPHICS gs_variant; static AgxD3d12MinmaxKey last;
+static void *MinmaxVariant(AGX_D3D12_OWNER *, AgxD3d12PipelineState *, const AgxD3d12MinmaxKey &key, bool compute) {
+  ++asked; last = key; return !compiles ? nullptr : compute ? static_cast<void *>(&cs_variant) : static_cast<void *>(&gs_variant); }
+static HRESULT AgxD3d12OwnerSetHeap(AGX_D3D12_OWNER *, unsigned stage, void *binding) { assert(!binding); unset |= 1u << stage; return S_OK; }
+struct AGX_D3D12_DRAW { AGX_D3D12_GRAPHICS *Pipeline; };
+static HRESULT AgxD3d12OwnerDrawWithClears(AGX_D3D12_OWNER *, const AGX_D3D12_DRAW *draw, const int *clears, unsigned count, unsigned *, unsigned *) {
+  assert(!draw && clears && count == 3); ++cleared; return -7; }
+/* 1: runs *used; else the returned HRESULT */
+static HRESULT replay_dispatch(AgxD3d12PipelineState *pso, UINT checked, bool minmax, bool slot, const AGX_D3D12_COMPUTE **used) {
+  AGX_D3D12_OWNER o, *owner = &o; const AgxD3d12Dispatch dispatch = {pso, checked}; const Bind bind = {slot}; AgxD3d12HeapScratch *heap = &scratch_heap;
+DISPATCH
+  *used = pipeline; (void)heap; return 1;
+}
+static HRESULT replay_draw(AgxD3d12PipelineState *pso, UINT checked, bool minmax, bool slot, UINT clear_count, const AGX_D3D12_GRAPHICS **used) {
+  AGX_D3D12_OWNER o, *owner = &o; const struct { AgxD3d12PipelineState *pso; AgxD3d12Dispatch vs_bind; } d = {pso, {nullptr, checked}};
+  const Bind vs_bind = {false}, ps_bind = {slot}; const struct { const void *gs, *hs, *ds; } optional = {};
+  struct { Bind gs_bind, hs_bind, ds_bind; int clears[3]; } s = {}, *scratch = &s; AGX_D3D12_DRAW draw = {&pso->graphics};
+DRAW
+  *used = draw.Pipeline; return 1;
+}
+int main() {
+  AgxD3d12PipelineState pso = {}; const AGX_D3D12_COMPUTE *c; const AGX_D3D12_GRAPHICS *g;
+  for (int variant : {0, 1}) for (int slots : {0, 1}) for (int minmax : {0, 1}) {
+    compiles = variant; freed = unset = cleared = asked = 0; const bool wants = slots || minmax;
+    /* every root view bound: as before, and without a variant the plain pipeline */
+    assert(replay_dispatch(&pso, 0, minmax, slots, &c) == 1 && c == (variant && wants ? &cs_variant : &pso.compute) && asked == wants);
+    assert(replay_draw(&pso, 0, minmax, slots, 3, &g) == 1 && g == (variant && wants ? &gs_variant : &pso.graphics) && asked == 2u * wants);
+    assert(!freed && !unset && !cleared && (!wants || !last.checked));
+    /* an unset one: the checked variant or nothing, never the plain pipeline; no error, the clears run */
+    c = nullptr; g = nullptr;
+    assert(replay_dispatch(&pso, 1, minmax, slots, &c) == variant && c == (variant ? &cs_variant : nullptr) && last.checked == 1);
+    assert(last.heap == UINT(minmax) && last.slot[AGX_D3D12_HEAP_CS][0] == (slots ? 2 : 0));
+    assert(freed == !variant && unset == (variant ? 0u : 1u << AGX_D3D12_HEAP_CS)); unset = 0;
+    assert(replay_draw(&pso, 1, minmax, slots, 0, &g) == variant && g == (variant ? &gs_variant : nullptr) && !cleared && last.checked == 1);
+    assert(unset == (variant ? 0u : (1u << AGX_D3D12_HEAP_CS) - 1u));
+    assert(replay_draw(&pso, 1, minmax, slots, 3, &g) == (variant ? 1 : -7) && cleared == !variant); /* the clears' result */
+  }
+}
+'''
+
+
 class RefusedCalls(unittest.TestCase):
     def run_program(self, source, std='-std=c++17'):
         with tempfile.TemporaryDirectory(prefix='d3d12-refused-') as t:
@@ -341,6 +404,15 @@ class RefusedCalls(unittest.TestCase):
         types = '\n'.join(m if m.endswith(';') else block(DDI, m) + ';' for m in TYPES)
         functions = '\n'.join(block(DDI, m) for m in FUNCTIONS if m in DDI)
         self.run_program(RECORD.replace('TYPES', types, 1).replace('FUNCTIONS', functions, 1))
+
+    def test_replay_never_runs_an_unchecked_shader_with_an_unset_root_view(self):
+        def cut(signature, start, end):
+            text = block(DDI, signature)
+            return text[text.index(start):text.index(end)]
+        dispatch = cut('static __declspec(noinline) HRESULT ReplayDispatch(', '    AgxD3d12MinmaxKey key = {};', '    /* AgxD3d12OwnerDispatch reads every SRV slot */')
+        draw = cut('static __declspec(noinline) HRESULT ReplayDraw(', '    AgxD3d12MinmaxKey key = {};', '    if (!clear_count) return AgxD3d12OwnerDraw(owner, &draw);')
+        self.run_program(REPLAY.replace('KEY', block(DDI, 'struct AgxD3d12MinmaxKey {') + ';', 1)
+                         .replace('DISPATCH', dispatch, 1).replace('DRAW\n', draw, 1))
 
     def test_empty_boxes(self):
         base = (ROOT / 'tests/d3d12_volume_record_fixture.cpp').read_text().split('int main()')[0]

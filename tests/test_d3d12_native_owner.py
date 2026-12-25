@@ -94,7 +94,7 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('->create_compute_state(', create)
         dispatch = body(text, 'extern "C" HRESULT AgxD3d12OwnerDispatch(')
         order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
-                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs)',
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,',
                                              'bind_compute_state', 'launch_grid',
                                              'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
@@ -118,7 +118,7 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('if (srvs[i].Texture) {', stage)
         self.assertIn('FormatTranslate(srvs[i].Format, FALSE) : PIPE_FORMAT_R32_UINT', stage)
         order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
-                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs)',
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,',
                                              'launch_grid', 'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
         self.assertNotIn('templ.format = PIPE_FORMAT_R32_UINT;', dispatch)
@@ -367,9 +367,9 @@ int main() {
         slot = body(ddi, 'static bool SlotMinmax(')
         self.assertIn('dxbc_minmax_bits(b.samplers[s].Filter)', slot)
         draw = body(ddi, 'static __declspec(noinline) HRESULT ReplayDraw(')
-        self.assertIn('if (minmax || slots)\n        if (void *variant = MinmaxVariant(owner, d.pso, key, false))', draw)
+        self.assertIn('void *const variant = MinmaxVariant(owner, d.pso, key, false);', draw)
         dispatch = body(ddi, 'static __declspec(noinline) HRESULT ReplayDispatch(')
-        self.assertIn('const void *variant = minmax || slots ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;', dispatch)
+        self.assertIn('const void *variant = minmax || slots || key.checked ? MinmaxVariant(owner, dispatch.pso, key, true) : nullptr;', dispatch)
         self.assertIn('wrap_slot_minmax(nir, stage);', owner)
         self.assertIn('wrap_slot_minmax(nir, MESA_SHADER_COMPUTE);', owner)
 

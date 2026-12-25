@@ -141,7 +141,7 @@ struct AGX_D3D12_OWNER {
    * elements state -- Asahi's agx_update_vs always reads the bound one */
   void *EmptyVelems;
   /* 16-bit zeros: the indices of a draw without an index buffer */
-  struct pipe_resource *ZeroIndices;
+  struct pipe_resource *ZeroIndices, *ZeroConstants; /* zero_buffer */
   /* depth and stencil tests off: every draw without a depth-stencil view */
   void *NoDepthDsa;
   struct AGX_D3D12_PRESENTATION *PendingPresentations; /* C7b: released, kernel allocation still registered */
@@ -1891,6 +1891,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
   owner->Backend.Closing = 1;
   if (owner->UploadStaging) AgxWin32AsahiResourceRelease(&owner->UploadStaging);
   if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);
+  if (owner->ZeroConstants) AgxWin32AsahiResourceRelease(&owner->ZeroConstants);
   if (owner->DownloadStaging) AgxWin32AsahiResourceRelease(&owner->DownloadStaging);
   if (owner->LevelRing.Resource) AgxD3d12OwnerDestroyBuffer(owner, &owner->LevelRing);
   for (UINT i = 0; i < AGX_D3D12_DIAG_ARGS_SLOTS; ++i) /* K48G */
@@ -6323,6 +6324,49 @@ static void unbind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
     memset(&owner->PendingHeaps[s], 0, sizeof(owner->PendingHeaps[s]));
   }
 }
+/* *slot: a buffer of at least bytes zeros that stays until the owner goes.
+ * Batches keep their references to a smaller one it replaces. */
+static struct pipe_resource *zero_buffer(AGX_D3D12_OWNER *owner, struct pipe_resource **slot, unsigned bytes,
+                                         unsigned bind) {
+  if (*slot && (*slot)->width0 >= bytes) return *slot;
+  if (*slot) AgxWin32AsahiResourceRelease(slot);
+  struct pipe_resource templ = {};
+  templ.target = PIPE_BUFFER;
+  templ.format = PIPE_FORMAT_R8_UNORM;
+  templ.width0 = bytes;
+  templ.height0 = 1;
+  templ.depth0 = 1;
+  templ.array_size = 1;
+  templ.usage = PIPE_USAGE_DEFAULT;
+  templ.bind = bind;
+  *slot = owner->Screen->resource_create(owner->Screen, &templ);
+  if (!*slot) return NULL;
+  struct pipe_context *pipe = owner->Context;
+  struct pipe_transfer *transfer = NULL;
+  struct pipe_box box = {};
+  box.width = static_cast<int>(bytes);
+  box.height = 1;
+  box.depth = 1;
+  void *map = pipe->buffer_map(pipe, *slot, 0, PIPE_MAP_WRITE, &box, &transfer);
+  if (map) memset(map, 0, bytes);
+  if (transfer) pipe->buffer_unmap(pipe, transfer);
+  if (!map) AgxWin32AsahiResourceRelease(slot); /* sets it NULL */
+  return *slot;
+}
+/* At least count 16-bit zeros. AGX does not read 0 past the end of an index
+ * buffer (Mesa libagx draws.cl, libagx_draw_robust_index), so every index of
+ * the draw has its own. */
+static struct pipe_resource *zero_indices(AGX_D3D12_OWNER *owner, unsigned count) {
+  unsigned bytes = 65536u;
+  while (bytes / 2u < count) bytes *= 2u;
+  return zero_buffer(owner, &owner->ZeroIndices, bytes, PIPE_BIND_INDEX_BUFFER);
+}
+/* What a stage's unbound root constant buffers read. They have no size and no
+ * bounds check, and a shader may index all 64 KiB; the device zero page of
+ * other unbound slots is 16 KiB. A resource, so no draw uploads the zeros. */
+static struct pipe_resource *zero_constants(AGX_D3D12_OWNER *owner, uint32_t unchecked_cbvs) {
+  return unchecked_cbvs ? zero_buffer(owner, &owner->ZeroConstants, 65536u, PIPE_BIND_CONSTANT_BUFFER) : NULL;
+}
 /* A view that does not fit the shader's declaration stays unbound: Asahi's
  * null descriptor reads zero (a cube read as Texture2D is bound as an array).
  * The process's first one is named. */
@@ -6336,10 +6380,8 @@ static void view_mismatch(mesa_shader_stage stage, unsigned slot, unsigned dimen
 static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, const AGX_D3D12_CBV *cbvs,
                           const AGX_D3D12_SRV *srvs, const AGX_D3D12_UAV *uavs, struct pipe_sampler_view **views,
                           unsigned *view_count, const uint8_t *dimensions, const uint8_t *uav_dimensions,
-                          unsigned srv_count = AGX_D3D12_SRV_SLOTS, uint32_t unchecked_cbvs = 0u) {
-  /* read by an unbound root constant buffer, which has no size: a shader may
-   * index all 64 KiB; the device zero page of other unbound slots is 16 KiB */
-  static const uint32_t zeros[16384] = {};
+                          unsigned srv_count = AGX_D3D12_SRV_SLOTS, uint32_t unchecked_cbvs = 0u,
+                          struct pipe_resource *zeros = NULL /* zero_constants */) {
   *view_count = 0;
   for (unsigned i = 0; i < AGX_D3D12_CBV_SLOTS; ++i) {
     struct pipe_constant_buffer cb = {};
@@ -6355,8 +6397,9 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
       cb.user_buffer = cbvs[i].Data;
       cb.buffer_size = cbvs[i].Bytes;
     } else if (unchecked_cbvs & (1u << i)) {
-      cb.user_buffer = zeros;
-      cb.buffer_size = sizeof(zeros);
+      if (!zeros) return E_OUTOFMEMORY;
+      cb.buffer = zeros;
+      cb.buffer_size = zeros->width0;
     }
     pipe->set_constant_buffer(pipe, stage, i, cb.buffer || cb.user_buffer ? &cb : NULL);
   }
@@ -6589,7 +6632,8 @@ extern "C" HRESULT AgxD3d12OwnerDispatch(AGX_D3D12_OWNER *owner, const AGX_D3D12
    * Asahi uploads a user buffer when it is set, so root constants are
    * captured here */
   if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,
-                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs);
+                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,
+                                     zero_constants(owner, compute->Unchecked.Cbvs));
   void *none[AGX_D3D12_SAMPLER_SLOTS] = {};
   if (FAILED(hr)) {
     timing.Mark(DispatchTiming::Bind);
@@ -6749,38 +6793,6 @@ static void *draw_depth_stencil(AGX_D3D12_OWNER *owner, void *pipeline_state, bo
   return owner->NoDepthDsa;
 }
 
-
-/* At least count 16-bit zeros. AGX does not read 0 past the end of an index
- * buffer (Mesa libagx draws.cl, libagx_draw_robust_index), so every index of
- * the draw has its own. Batches keep their references to a smaller one. */
-static struct pipe_resource *zero_indices(AGX_D3D12_OWNER *owner, unsigned count) {
-  unsigned bytes = 65536u;
-  while (bytes / 2u < count) bytes *= 2u;
-  if (owner->ZeroIndices && owner->ZeroIndices->width0 >= bytes) return owner->ZeroIndices;
-  if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);
-  struct pipe_resource templ = {};
-  templ.target = PIPE_BUFFER;
-  templ.format = PIPE_FORMAT_R8_UNORM;
-  templ.width0 = bytes;
-  templ.height0 = 1;
-  templ.depth0 = 1;
-  templ.array_size = 1;
-  templ.usage = PIPE_USAGE_DEFAULT;
-  templ.bind = PIPE_BIND_INDEX_BUFFER;
-  owner->ZeroIndices = owner->Screen->resource_create(owner->Screen, &templ);
-  if (!owner->ZeroIndices) return NULL;
-  struct pipe_context *pipe = owner->Context;
-  struct pipe_transfer *transfer = NULL;
-  struct pipe_box box = {};
-  box.width = static_cast<int>(bytes);
-  box.height = 1;
-  box.depth = 1;
-  void *map = pipe->buffer_map(pipe, owner->ZeroIndices, 0, PIPE_MAP_WRITE, &box, &transfer);
-  if (map) memset(map, 0, bytes);
-  if (transfer) pipe->buffer_unmap(pipe, transfer);
-  if (!map) AgxWin32AsahiResourceRelease(&owner->ZeroIndices); /* sets it NULL */
-  return owner->ZeroIndices;
-}
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
   const LONGLONG entered = qpc_now();
@@ -6938,10 +6950,12 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   struct pipe_sampler_view *vs_views[AGX_D3D12_SRV_SLOTS] = {}, *ps_views[AGX_D3D12_SRV_SLOTS] = {};
   unsigned vs_view_count = 0, ps_view_count = 0;
   if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_VERTEX, draw->Vs.Cbvs, draw->Vs.Srvs, draw->Vs.Uavs, vs_views, &vs_view_count, draw->Pipeline->VsSrvDimensions, draw->Pipeline->VsUavDimensions, draw->Vs.SrvCount,
-                                     draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS].Cbvs);
+                                     draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS].Cbvs,
+                                     zero_constants(owner, draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS].Cbvs));
   if (SUCCEEDED(hr))
     hr = bind_stage(pipe, MESA_SHADER_FRAGMENT, draw->Ps.Cbvs, draw->Ps.Srvs, draw->Ps.Uavs, ps_views, &ps_view_count, draw->Pipeline->PsSrvDimensions, draw->Pipeline->PsUavDimensions, draw->Ps.SrvCount,
-                    draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS].Cbvs);
+                    draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS].Cbvs,
+                    zero_constants(owner, draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS].Cbvs));
   /* C27/C37: the optional stages' bindings and samplers */
   const struct {
     mesa_shader_stage stage;
@@ -6972,7 +6986,8 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
     if (SUCCEEDED(hr))
       hr = bind_stage(pipe, o.stage, optional[s].bind->Cbvs, optional[s].bind->Srvs, optional[s].bind->Uavs, o.views,
                       &o.view_count, optional[s].srv_dimensions, optional[s].uav_dimensions,
-                      optional[s].bind->SrvCount, graphics->Unchecked[root_view_stage(o.stage)].Cbvs);
+                      optional[s].bind->SrvCount, graphics->Unchecked[root_view_stage(o.stage)].Cbvs,
+                      zero_constants(owner, graphics->Unchecked[root_view_stage(o.stage)].Cbvs));
   }
   /* FL 11_1: viewport 0 for the TIR expansion GS (after the GS stage's
    * own constant buffers): viewport = ndc * scale + offset */
@@ -7167,7 +7182,7 @@ extern "C" HRESULT AgxD3d12OwnerDrawWithClears(AGX_D3D12_OWNER *owner, const AGX
   owner->DrawClearCount = count;
   owner->DrawClearsAbsorbed = 0;
   owner->DrawClearReason = AGX_D3D12_ABSORB_EARLY;
-  HRESULT hr = AgxD3d12OwnerDraw(owner, draw);
+  HRESULT hr = draw ? AgxD3d12OwnerDraw(owner, draw) : S_OK; /* no draw: the clears alone */
   if (owner->DrawClears) {
     /* The draw returned before binding its framebuffer, so it changed no
      * GPU state: its clears run now as they would have run before it. */

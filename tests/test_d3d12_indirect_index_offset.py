@@ -133,19 +133,20 @@ int main(){pipe_resource resource={4096};AGX_D3D12_BUFFER ib={&resource,4096},ar
 #include <initializer_list>
 #include <cstdlib>
 #include <cstring>
-enum {PIPE_BUFFER,PIPE_FORMAT_R8_UNORM,PIPE_USAGE_DEFAULT,PIPE_BIND_INDEX_BUFFER=4,PIPE_MAP_WRITE=2};
+#include <cstdint>
+enum {PIPE_BUFFER,PIPE_FORMAT_R8_UNORM,PIPE_USAGE_DEFAULT,PIPE_BIND_INDEX_BUFFER=4,PIPE_BIND_CONSTANT_BUFFER=8,PIPE_MAP_WRITE=2};
 struct pipe_resource {unsigned width0,height0,depth0,array_size,target,format,usage,bind;unsigned char *memory;};
 struct pipe_box {int x,width,height,depth;};struct pipe_transfer {};
-static unsigned live,mapped,fail;static pipe_transfer one;
+static unsigned live,mapped,fail,bind=PIPE_BIND_INDEX_BUFFER;static pipe_transfer one;
 struct pipe_screen {pipe_resource *resource_create(pipe_screen *,const pipe_resource *t){if(fail==1)return nullptr;
- assert(t->bind==PIPE_BIND_INDEX_BUFFER&&t->target==PIPE_BUFFER);auto *r=new pipe_resource(*t);r->memory=(unsigned char*)malloc(t->width0);memset(r->memory,0xcc,t->width0);++live;return r;}};
+ assert(t->bind==bind&&t->target==PIPE_BUFFER);auto *r=new pipe_resource(*t);r->memory=(unsigned char*)malloc(t->width0);memset(r->memory,0xcc,t->width0);++live;return r;}};
 struct pipe_context {void *buffer_map(pipe_context *,pipe_resource *r,int,int usage,const pipe_box *b,pipe_transfer **t){
   assert(usage==PIPE_MAP_WRITE&&!b->x&&unsigned(b->width)==r->width0);if(fail==2)return nullptr;++mapped;*t=&one;return r->memory;}
  void buffer_unmap(pipe_context *,pipe_transfer *){--mapped;}};
 static void AgxWin32AsahiResourceRelease(pipe_resource **r){free((*r)->memory);delete *r;*r=nullptr;--live;}
-struct AGX_D3D12_OWNER {pipe_screen *Screen;pipe_context *Context;pipe_resource *ZeroIndices;};
-''' + function(text, 'static struct pipe_resource *zero_indices(') + r'''
-int main(){pipe_screen screen;pipe_context context;AGX_D3D12_OWNER o={&screen,&context,nullptr};
+struct AGX_D3D12_OWNER {pipe_screen *Screen;pipe_context *Context;pipe_resource *ZeroIndices,*ZeroConstants;};
+''' + function(text, 'static struct pipe_resource *zero_buffer(') + function(text, 'static struct pipe_resource *zero_indices(') + function(text, 'static struct pipe_resource *zero_constants(') + r'''
+int main(){pipe_screen screen;pipe_context context;AGX_D3D12_OWNER o={&screen,&context,nullptr,nullptr};
  pipe_resource *last=nullptr;
  for(unsigned count:{1u,32768u,32769u,100000u,3u,1u<<24}){auto *r=zero_indices(&o,count);
   assert(r&&r==o.ZeroIndices&&live==1&&!mapped&&r->width0>=count*2ull&&r->width0>=65536);
@@ -153,11 +154,17 @@ int main(){pipe_screen screen;pipe_context context;AGX_D3D12_OWNER o={&screen,&c
   if(count==32768||count==3)assert(r==last);last=r;}
  assert(o.ZeroIndices->width0==1u<<25);AgxWin32AsahiResourceRelease(&o.ZeroIndices);
  for(fail=1;fail<3;++fail)assert(!zero_indices(&o,1)&&!o.ZeroIndices&&!live&&!mapped);
+ /* 64 KiB for unbound root constant buffers: only for a stage that has them, made once */
+ bind=PIPE_BIND_CONSTANT_BUFFER;for(fail=1;fail<3;++fail)assert(!zero_constants(&o,1)&&!o.ZeroConstants&&!live);fail=0;
+ assert(!zero_constants(&o,0)&&!live);auto *c=zero_constants(&o,4);
+ assert(c&&c==o.ZeroConstants&&!o.ZeroIndices&&c->width0==65536&&live==1&&!mapped);
+ for(unsigned i=0;i<65536;++i)assert(!c->memory[i]);
+ fail=1;assert(zero_constants(&o,8)==c&&live==1);AgxWin32AsahiResourceRelease(&o.ZeroConstants);
 }
 '''
         with tempfile.TemporaryDirectory() as td:
             run(self, Path(td), code, True)
-        self.assertIn('if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);',
+        self.assertIn('if (owner->ZeroIndices) AgxWin32AsahiResourceRelease(&owner->ZeroIndices);\n  if (owner->ZeroConstants) AgxWin32AsahiResourceRelease(&owner->ZeroConstants);',
                       text[text.index('  owner->Backend.Closing = 1;'):text.index('AgxWin32AsahiScreenDestroy(owner->Screen)')])
         replay = function((ROOT / 'drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp').read_text(), 'static __declspec(noinline) HRESULT ReplayDraw(')
         self.assertIn('if (d.index_size && !d.index_heap) { /* zero indices: no strip cut */\n        draw.IndexSize = d.index_size;\n'
