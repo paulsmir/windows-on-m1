@@ -7211,7 +7211,7 @@ static UINT DrawTargets(const AgxD3d12CommandList *list) {
 static bool DegenerateDraw(const AgxD3d12PipelineState *pso, UINT topology) {
     const bool lines_or_triangles = (topology >= 2u && topology <= 5u) || (topology >= 10u && topology <= 13u);
     return lines_or_triangles && !pso->gs_dwords && !pso->hs_dwords && !pso->so.declared &&
-           RecordGraphics(pso).VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;
+           (pso->maps || pso->graphics.Vs) && RecordGraphics(pso).VsMemoryAccess < DXBC_NIR_MEMORY_WRITE;
 }
 #endif
 /* C6b: DrawInstanced snapshots the graphics state; C6c resolves the

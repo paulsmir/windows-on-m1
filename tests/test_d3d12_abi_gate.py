@@ -577,7 +577,15 @@ class D3d12AbiGate(unittest.TestCase):
         owner = (ROOT / 'drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp').read_text()
         import re
         for m in re.finditer(r'extern "C" [^\n(]*\bAgxD3d12Owner(\w+)\(AGX_D3D12_OWNER \*owner[^{;]*\{\n(.*)\n', owner):
-            if m.group(1) in ('Destroy', 'Lock', 'Unlock'):
+            # CompileOutside names the owner for this thread and touches nothing of it
+            if m.group(1) in ('Destroy', 'Lock', 'Unlock', 'CompileOutside'):
+                continue
+            # Map*: translation only, on a worker beside a replay; it reads the
+            # context's screen and must create no state on the context
+            if m.group(1) in ('MapCompute', 'MapGraphics'):
+                text = owner[m.start():owner.index('\n}\n', m.start())]
+                self.assertNotIn('pipe->', text)
+                self.assertNotIn('Context->', text)
                 continue
             first = m.group(2).strip()
             # a forwarder: the function it only calls takes the lock itself
