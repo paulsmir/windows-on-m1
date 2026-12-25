@@ -115,6 +115,8 @@ static void slots() {
     /* 0..15: same numbers, same bytes as a plain copy; the state copy leaves vb_high out */
     AgxD3d12PipelineState low = layout({0, 15, 3, 3});
     CHECK(!low.vb_packed && low.element[1].InputSlot == 15);
+    IASetVertexBuffers({&l}, 0, 32, nullptr); /* a reset that names every slot */
+    CHECK(!l.error && !l.vb_high_live);
     set(l, 0, {1, 2, 3, 4}); set(l, 15, {16});
     CHECK(!l.error && !l.vb_high_live);
     copied = 0; gather(&low, &l, d);
@@ -180,6 +182,7 @@ PLANTED = {
     'slots not packed': ('high |= pso->element[i].InputSlot >= kPipelineElements;', ''),
     'vb_high read before it is set': ('return list->vb_high_live ? ', 'return true ? '),
     'state copy drops live high slots': ('from->vb_high_live ? sizeof(*to) : offsetof(', 'false ? sizeof(*to) : offsetof('),
+    'unbinding makes the upper half live': ('if (!bound && start + i >= kDrawVertexBuffers && !list->vb_high_live) continue;', ''),
     'state copy always whole': ('from->vb_high_live ? sizeof(*to) : offsetof(', 'true ? sizeof(*to) : offsetof('),
     'serialized with packed slots': ('i = 0; pso->vb_packed && i < pso->elements; ++i) /*', 'i = 0; false && i < pso->elements; ++i) /*'),
     'four variants': ('v || pso->compiled != S_OK ? nullptr', 'v || pso->minmax_count >= 4u || pso->compiled != S_OK ? nullptr'),
