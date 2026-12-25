@@ -59,7 +59,6 @@ sync. The DCP code is still a separate library with no Windows types.
 | M1 | Four level-triggered rows in `hv_irq_routes`: 469 (mailbox), 481 (DART faults), 627 (I2C0), one AP GPIO group (proposal: group 0, 190) | Windows needs a GIC, Apple has an AIC. m1n1 opens an AIC line for the guest only if the line has a row, and reopens a level line at end of interrupt only if the row says level (`hv_vgic.c`, `hv_irq_route_level_eoi_target`) [SRC] |
 | M2 | CPU start (PSCI), stage 2, timers | Existing; not specific to this driver |
 | M3 | Standalone profile only: one stage-2 map of the iBoot page-table region | The assisted profile already maps it: the launcher maps RAM up to 0xa00000000 and removes only 0x9df708000-0x9e1337fff and 0x9e6e20000-0x9ffe1ffff [HW, launch logs]; the tables of both DARTs are at 0x9ffeac000-0x9fff04000. The standalone runtime maps only up to `ram_end` [SRC `hv_autonomous_runtime.c`] |
-
 | M4 | Existing USB code on port 1, to be switched off when E3 is used: at the first enable of line 857 m1n1 resets the xHCI and programs both `dart-usb1` instances (`hv_prepare_j313_xhci_handoff`, `hv_prepare_j313_xhci_darts`) | Not a permanent remainder. It is needed today because the inbox USB driver knows nothing of the DART, and because Windows sees a low memory window that the DART does not. It runs **once per boot** (`static int state`), so it cannot restore the DART after the port loses power. The port driver must take it over |
 | M5 | m1n1 hides the 64-bit addressing bit (`HCCPARAMS1.AC64`) of the USB controller when Windows reads it | The DART accepts 32-bit addresses only, and the inbox USB driver would otherwise use memory above 4 GiB [SRC `hv_usb_dma_policy.h`]. A Windows driver cannot change what the inbox driver reads from the register. It is a capability read, not the data path. Possible way out: an address limit in the ACPI IORT table [HYP], to be checked in E3 |
 
@@ -77,8 +76,8 @@ read or write any memory. The SSD and audio drivers already work this way by
 decision. For USB the earlier design refused it (threat D1 of the USB line).
 Today's m1n1 view of `dart-usb1` is a translation, not a protection: it maps
 all guest memory in the 32-bit view for the device. The port driver would
-use the USB line's stricter plan (guest memory below 4 GiB only). What is lost by moving it is
-that a faulty Windows driver could also reach m1n1's own memory. **The
+use the USB line's stricter plan (guest memory below 4 GiB only). What is
+lost by moving it is that a faulty Windows driver could also reach m1n1's own memory. **The
 architect decides this point before E3**; the alternative is that m1n1 keeps
 the DART and restores it on each power-up, which needs a call from Windows.
 
