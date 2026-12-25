@@ -20,8 +20,11 @@
 /* tries again after a refused GPU VA map or CPU map (low memory) */
 #define AGX_WIN32_PRESSURE_ATTEMPTS 6u
 /* How long a refused creation is tried again, from its first refusal on; the
- * short time while an earlier one failed for good a moment ago, so that many
- * refused creations in a row do not add up to a hang. */
+ * short time while an earlier one failed for good a moment ago. The creation
+ * runs under the D3D12 owner's lock, so replay and present stand still with it:
+ * up to 3.1 s for one (the kernel's wait included), under 0.3 s for each that
+ * follows. That bounds one creation, not a row of them: about seven refusals in
+ * a row pass the 5 s after which Windows calls a window hung. */
 #define AGX_WIN32_CREATE_RETRY_NS 500000000ll
 #define AGX_WIN32_CREATE_RETRY_SHORT_NS 100000000ll
 #define AGX_WIN32_CREATE_SHORT_WINDOW_NS 5000000000ll
