@@ -74,7 +74,8 @@ struct AGX_D3D12_OWNER {pipe_context *Context;unsigned PendingDispatches;AGX_D3D
 struct OwnerLock {OwnerLock(AGX_D3D12_OWNER *){}};
 static void *create_sampler(pipe_context *,const AGX_D3D12_SAMPLER *) {return allocate();}
 static int AgxWin32AsahiContextFaulted(pipe_context *) {return faulted;}
-static HRESULT bind_stage(pipe_context *,int,const AGX_D3D12_CBV *,const AGX_D3D12_SRV *,const AGX_D3D12_UAV *,pipe_sampler_view **,unsigned *,const uint8_t *,const uint8_t *,unsigned=4,uint32_t=0) {return S_OK;}
+static HRESULT bind_stage(pipe_context *,int,const AGX_D3D12_CBV *,const AGX_D3D12_SRV *,const AGX_D3D12_UAV *,pipe_sampler_view **,unsigned *,const uint8_t *,const uint8_t *,unsigned=4,uint32_t=0,void * =nullptr) {return S_OK;}
+template <class T> static void *zero_constants(T *,uint32_t) {return nullptr;}
 static void unbind_stage(pipe_context *,int,pipe_sampler_view **,unsigned) {}
 static HRESULT bind_heaps(AGX_D3D12_OWNER *,bool) {return faulted?DXGI_ERROR_DEVICE_HUNG:S_OK;}
 static void unbind_heaps(AGX_D3D12_OWNER *,bool) {}
@@ -271,6 +272,7 @@ const unsigned kOptionalStages=3;
 struct Bind {AGX_D3D12_SAMPLER Samplers[4];AGX_D3D12_CBV Cbvs[4];AGX_D3D12_SRV Srvs[4];AGX_D3D12_UAV Uavs[4];unsigned SrvCount;};
 struct {struct {uint32_t Cbvs;} Unchecked[3];} pipeline={},*graphics=&pipeline;
 static int root_view_stage(int stage) {return stage;}
+static void *owner;
 '''
         self.run_cpp(prefix+function(text,'static void release_optional_stages(')+r'''
 int main() {

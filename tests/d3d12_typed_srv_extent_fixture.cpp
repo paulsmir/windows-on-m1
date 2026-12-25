@@ -61,13 +61,14 @@ int main(int argc,char **argv) {
  pipe.set_sampler_views=sv;pipe.set_shader_buffers=sb;pipe.set_shader_images=si;
  assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&view_count,dimensions,nullptr)==S_OK);
  for(bool set:cb_set)assert(!set);
- /* an unbound root constant buffer is read without a bounds check: all 64 KiB read zero;
+ /* an unbound root constant buffer is read without a bounds check: it takes the owner's 64 KiB of zeros, never an upload;
   * a bound one and every other unbound slot stay as they are */
  const uint32_t words[4]={1,2,3,4};cbvs[3].Data=words;cbvs[3].Bytes=16;
- assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&view_count,dimensions,nullptr,AGX_D3D12_SRV_SLOTS,1u<<2|1u<<3)==S_OK);
+ assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&view_count,dimensions,nullptr,AGX_D3D12_SRV_SLOTS,1u<<2|1u<<3)==E_OUTOFMEMORY);
+ pipe_resource zeros={};zeros.target=PIPE_BUFFER;zeros.width0=65536;
+ assert(bind_stage(&pipe,MESA_SHADER_COMPUTE,cbvs,srvs,uavs,views,&view_count,dimensions,nullptr,AGX_D3D12_SRV_SLOTS,1u<<2|1u<<3,&zeros)==S_OK);
  for(unsigned i=0;i<AGX_D3D12_CBV_SLOTS;++i)assert(cb_set[i]==(i==2||i==3));
- assert(bound_cb[3].user_buffer==words && bound_cb[3].buffer_size==16 && bound_cb[2].buffer_size==65536 && !bound_cb[2].buffer);
- for(unsigned i=0;i<16384;++i)assert(!static_cast<const uint32_t *>(bound_cb[2].user_buffer)[i]);
+ assert(bound_cb[3].user_buffer==words && bound_cb[3].buffer_size==16 && bound_cb[2].buffer_size==65536 && bound_cb[2].buffer==&zeros && !bound_cb[2].user_buffer && !bound_cb[2].buffer_offset);
  assert(view_count==1 && captured.target==PIPE_BUFFER && captured.u.buf.offset==64);
  unsigned elements=agx_texture_buffer_size_el(captured.format,captured.u.buf.size);
  std::printf("typed component_bytes=%u captured_bytes=%u expected_bytes=%u actual_Asahi_elements=%u expected_elements=3 trailing_index2_addressable=%u\n",

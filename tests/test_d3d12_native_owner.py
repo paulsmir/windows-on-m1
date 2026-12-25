@@ -94,7 +94,7 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('->create_compute_state(', create)
         dispatch = body(text, 'extern "C" HRESULT AgxD3d12OwnerDispatch(')
         order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
-                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs)',
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,',
                                              'bind_compute_state', 'launch_grid',
                                              'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
@@ -118,7 +118,7 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('if (srvs[i].Texture) {', stage)
         self.assertIn('FormatTranslate(srvs[i].Format, FALSE) : PIPE_FORMAT_R32_UINT', stage)
         order = [dispatch.index(k) for k in ('bind_stage(pipe, MESA_SHADER_COMPUTE, cbvs, srvs, uavs, views, &view_count, compute->SrvDimensions, compute->UavDimensions,\n'
-                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs)',
+                                             '                                     AGX_D3D12_SRV_SLOTS, compute->Unchecked.Cbvs,',
                                              'launch_grid', 'unbind_stage(pipe, MESA_SHADER_COMPUTE, views, view_count)')]
         self.assertEqual(order, sorted(order))
         self.assertNotIn('templ.format = PIPE_FORMAT_R32_UINT;', dispatch)

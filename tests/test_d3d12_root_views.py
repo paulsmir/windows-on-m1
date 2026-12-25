@@ -241,7 +241,8 @@ class RootViews(unittest.TestCase):
         draw = OWNER.read_text().split('extern "C" HRESULT AgxD3d12OwnerDraw(')[1]
         for stage in ('draw->Pipeline->Unchecked[AGX_D3D12_HEAP_VS]', 'draw->Pipeline->Unchecked[AGX_D3D12_HEAP_PS]',
                       'graphics->Unchecked[root_view_stage(o.stage)]'):
-            self.assertIn(stage + '.Cbvs)', draw)
+            self.assertIn(stage + '.Cbvs,', draw)
+            self.assertIn('zero_constants(owner, ' + stage + '.Cbvs))', draw)
 
 
 if __name__ == '__main__':
