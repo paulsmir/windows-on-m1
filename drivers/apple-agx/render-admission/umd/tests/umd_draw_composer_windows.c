@@ -56,9 +56,9 @@ static int Composer_lookup(void *ctx, APPLE_AGX_U32 index, ADMISSION_WIN32_ALLOC
   unsigned slot;
   if(index>=8) return 0;
   for(slot=0;slot<8;++slot)
-    if(d->ScreenBuffers[slot].KernelAllocation==d->AllocationList[index].hAllocation) break;
+    if(ADMISSION_UMD_SLOT_AT(&d->ScreenBuffers,slot)->KernelAllocation==d->AllocationList[index].hAllocation) break;
   if(slot==8) return 0;
-  b=&d->ScreenBuffers[slot];
+  b=ADMISSION_UMD_SLOT_AT(&d->ScreenBuffers,slot);
   memset(fact,0,sizeof(*fact));
   fact->AllocationToken=d->AllocationList[index].hAllocation;
   fact->Bytes=0x8000; fact->Generation=d->Win32Generation;
@@ -85,16 +85,16 @@ static HRESULT APIENTRY Composer_render(HANDLE h, D3DDDICB_RENDER *r) {
     unsigned before=Composer_unexpectedCallbacks;
     REQUIRE(!Composer_device.Screen.Transport.Operations.DestroyBuffer(&Composer_device,11));
     REQUIRE(!Composer_device.Screen.Transport.Operations.MapBuffer(&Composer_device,11,0,16,AppleAgxWin32BufferCpuRead,&mapped));
-    Composer_device.ScreenBuffers[0].Mapped=TRUE;
+    ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,0)->Mapped=TRUE;
     REQUIRE(!Composer_device.Screen.Transport.Operations.UnmapBuffer(&Composer_device,10));
-    Composer_device.ScreenBuffers[0].Mapped=FALSE;
+    ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,0)->Mapped=FALSE;
     REQUIRE(FAILED(AdmissionUmdScreenDetachNativeBo(&Composer_device,10,&Composer_data[0],1)));
     REQUIRE(AdmissionUmdScreenFinalize(&Composer_device,&undeallocated)==HRESULT_FROM_WIN32(ERROR_BUSY));
     REQUIRE(Composer_device.Magic==ADMISSION_UMD_DEVICE_MAGIC);
     REQUIRE(Composer_unexpectedCallbacks==before);
   }
   for (i=0; i<8; ++i) {
-    REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds == 1);
+    REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds == 1);
     unsigned expected=Composer_reordered && i<2?1-i:i;
     REQUIRE(Composer_device.AllocationList[i].hAllocation == 101+expected);
     REQUIRE(Composer_device.AllocationList[i].Value == (expected == 0 ? 1u : 0u));
@@ -168,17 +168,15 @@ static void Composer_setup(void) {
   Composer_device.AllocationList=Composer_list; Composer_device.AllocationListSize=16;
   Composer_device.PatchList=Composer_patches; Composer_device.PatchListSize=16;
   for(i=0;i<8;++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *b=&Composer_device.ScreenBuffers[i];
-    b->Active=TRUE; b->Token=10+i; b->Serial=20+i;
+    ADMISSION_UMD_SCREEN_BUFFER *b=AdmissionUmdSlotPeek(&Composer_device.ScreenBuffers);
+    REQUIRE(b != NULL && b == ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i));
+    AdmissionUmdSlotTake(&Composer_device.ScreenBuffers,b,10+i); b->Serial=20+i;
     b->KernelAllocation=101+i; b->Bytes=0x8000;
-    b->NativeBo=&Composer_data[i]; b->NativeBoSerial=1;
+    AdmissionUmdSlotSetNative(&Composer_device.ScreenBuffers,b,&Composer_data[i]); b->NativeBoSerial=1;
     b->Flags=AppleAgxWin32BufferGpuRead|AppleAgxWin32BufferGpuWrite;
     b->ClassId=i==2?AgxWin32BufferClassShader:
       (i>=3?AgxWin32BufferClassEncoder:AgxWin32BufferClassGeneral);
   }
-  /* EXP1061: slot scans stop at the high-water mark that FreeSlot keeps;
-   * these slots are filled directly, so publish the mark FreeSlot would. */
-  Composer_device.ScreenBufferHighWater=8u;
 }
 
 unsigned AdmissionUmdDrawComposerTests(void) {
@@ -220,13 +218,13 @@ unsigned AdmissionUmdDrawComposerTests(void) {
     if(attempt==5) ids[8].Serial++;
     if(attempt==6) ids[8].Owner++;
     if(attempt==7) refs[8].Bytes=0x9000;
-    if(attempt==8) Composer_device.ScreenBuffers[7].KernelAllocation=101;
+    if(attempt==8) ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,7)->KernelAllocation=101;
     if(attempt==9) ids[8].Generation++;
-    if(attempt==10) Composer_device.ScreenBuffers[0].Flags=AppleAgxWin32BufferGpuRead;
-    if(attempt==11) Composer_device.ScreenBuffers[7].Transition=TRUE;
-    if(attempt==12) Composer_device.ScreenBuffers[7].SubmissionHolds=MAXUINT32;
+    if(attempt==10) ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,0)->Flags=AppleAgxWin32BufferGpuRead;
+    if(attempt==11) ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,7)->Transition=TRUE;
+    if(attempt==12) ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,7)->SubmissionHolds=MAXUINT32;
     if(attempt==13) request.Draw.VertexCount=0;
-    if(attempt==14) Composer_device.ScreenBuffers[3].ClassId=AgxWin32BufferClassGeneral;
+    if(attempt==14) ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,3)->ClassId=AgxWin32BufferClassGeneral;
     if(attempt==18) ids[8].Token=999;
     if(attempt==19) refs[3].Offset=0x2000; /* overlapping reads are legal; overlapping relocation writes are not */
     if(attempt==19) relocs[5].DestinationOffset=4;
@@ -239,15 +237,15 @@ unsigned AdmissionUmdDrawComposerTests(void) {
       REQUIRE(Composer_calls==0 && Composer_device.DrawSubmission==NULL);
       REQUIRE(Composer_tx.Phase==AdmissionDrawEmpty && Composer_tx.Count==0);
       if(attempt==12) {
-        REQUIRE(Composer_device.ScreenBuffers[7].SubmissionHolds==MAXUINT32);
-        Composer_device.ScreenBuffers[7].SubmissionHolds=0;
+        REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,7)->SubmissionHolds==MAXUINT32);
+        ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,7)->SubmissionHolds=0;
       }
     } else {
       REQUIRE(AdmissionUmdDrawSeal(&Composer_device,1,1,&request,ids,&Composer_tx)==S_OK);
       if(attempt==17) {
         REQUIRE(Composer_tx.Count==7 && Composer_tx.Allocations[0].Value==1);
         REQUIRE(AdmissionUmdDrawAbort(&Composer_device,&Composer_tx)==S_OK);
-        for(i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==0);
+        for(i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==0);
         continue;
       }
       REQUIRE(Composer_tx.Count==8 && refs[8].AllocationIndex==55);
@@ -261,7 +259,7 @@ unsigned AdmissionUmdDrawComposerTests(void) {
         Composer_device.AllocationListSize=7;
         REQUIRE(FAILED(AdmissionUmdDrawDispatch(&Composer_device,&Composer_tx)));
         REQUIRE(Composer_device.DrawSubmission==NULL && Composer_calls==0);
-        for(i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==0);
+        for(i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==0);
         continue;
       }
       memcpy(savedRefs,refs,sizeof(refs)); memcpy(savedIds,ids,sizeof(ids));
@@ -295,12 +293,12 @@ unsigned AdmissionUmdDrawComposerTests(void) {
           Composer_device.LastScreenError=S_OK;
           REQUIRE(FAILED(AdmissionUmdDrawRetire(&Composer_device,&Composer_tx,0,FALSE)));
           REQUIRE(Composer_tx.Phase==AdmissionDrawAccepted);
-          for(i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==1);
+          for(i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==1);
           Composer_device.ScreenFences[0].Event=event;
         }
         if(attempt==4) {
           REQUIRE(AdmissionUmdDrawRetire(&Composer_device,&Composer_tx,0,FALSE)==HRESULT_FROM_WIN32(ERROR_TIMEOUT));
-          for(i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==1);
+          for(i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==1);
           SetEvent(Composer_device.ScreenFences[0].Event);
         }
         Composer_mode=0;
@@ -330,7 +328,7 @@ unsigned AdmissionUmdDrawComposerTests(void) {
         }
       }
     }
-    for(i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==0);
+    for(i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==0);
   }
   printf("UMD COMPOSER: Composer_failures=%u\n",Composer_failures);
   return Composer_failures;
@@ -349,7 +347,7 @@ static int Composer_capture_query(void *context, APPLE_AGX_U64 token,
   (void)owner;
   if(!out || token<10 || token>17) return 0;
   slot=(unsigned)(token-10);
-  if(!Composer_device.ScreenBuffers[slot].Active) return 0;
+  if(!ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,slot)->Active) return 0;
   *out=(AGX_WIN32_RELOC_ALLOCATION){Composer_device.OwnerCookie,token,
     20+slot,0x8000,Composer_device.Win32Generation,slot,
     slot==2 ? (AppleAgxWin32AccessRead|AppleAgxWin32AccessExecute) :
@@ -453,7 +451,7 @@ unsigned AdmissionUmdAsahiBatchAdapterTests(void) {
   REQUIRE(AdmissionUmdAsahiBatchDispatch(&Composer_device,batch)==HRESULT_FROM_WIN32(ERROR_BUSY));
   REQUIRE(FAILED(AdmissionUmdAsahiBatchAbort(&Composer_device,batch)));
   REQUIRE(Composer_calls==1 && owner.Holds==10 && owner.Releases==0);
-  for(unsigned i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==1);
+  for(unsigned i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==1);
   if(attempt==0) {
     HANDLE live=Composer_device.KernelContext;
     APPLE_AGX_U64 savedOwner=batch->Owner,savedRequest=batch->RequestId;
@@ -500,7 +498,7 @@ unsigned AdmissionUmdAsahiBatchAdapterTests(void) {
     REQUIRE(FAILED(AdmissionUmdAsahiBatchRetire(&Composer_device,batch,0)));
     REQUIRE(batch->Phase==AdmissionAsahiBatchSubmitted);
     REQUIRE(Composer_calls==1 && owner.Holds==10 && owner.Releases==0);
-    for(unsigned i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==1);
+    for(unsigned i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==1);
     /* Retry enqueues an unsignalled event: acquiring a fence alone is not
      * completion and must not release either ownership set. */
     Composer_mode=4;
@@ -510,13 +508,13 @@ unsigned AdmissionUmdAsahiBatchAdapterTests(void) {
     REQUIRE(batch->Phase==AdmissionAsahiBatchSubmitted);
     REQUIRE(batch->Submission.Fence!=0 && capture.Fence==batch->Submission.Fence);
     REQUIRE(Composer_calls==1 && owner.Holds==10 && owner.Releases==0);
-    for(unsigned i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==1);
+    for(unsigned i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==1);
     SetEvent(Composer_device.ScreenFences[0].Event);
   }
   Composer_mode=0;
   REQUIRE(AdmissionUmdAsahiBatchRetire(&Composer_device,batch,0)==S_OK);
   REQUIRE(owner.Holds==0 && owner.Releases==10 && Composer_calls==1);
-  for(unsigned i=0;i<8;++i) REQUIRE(Composer_device.ScreenBuffers[i].SubmissionHolds==0);
+  for(unsigned i=0;i<8;++i) REQUIRE(ADMISSION_UMD_SLOT_AT(&Composer_device.ScreenBuffers,i)->SubmissionHolds==0);
   REQUIRE(AdmissionUmdAsahiBatchRetire(&Composer_device,batch,0)==E_INVALIDARG);
   }
   HeapFree(GetProcessHeap(),0,batch);

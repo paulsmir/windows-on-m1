@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 from test_umd_staging_write_watch import function
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,8 +33,9 @@ using ULONGLONG=unsigned long long; using HRESULT=int;
 struct ADMISSION_UMD_SCREEN_BUFFER {
   BOOL Active; UINT ClassId; ULONGLONG Bytes; BYTE *NativeStagingAddress;
 };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
-  int ScreenBufferLock; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[8];
+  int ScreenBufferLock; ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,8> ScreenBuffers;
 };
 static int depth;
 static void AcquireSRWLockShared(int *l) {assert(!*l && !depth); *l=1; ++depth;}

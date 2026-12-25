@@ -14,6 +14,8 @@ import importlib.util
 import subprocess
 import tempfile
 import unittest
+
+import umd_slot_mock  # umd_slot_array.h is on the include path
 from test_umd_staging_write_watch import function
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,9 +50,10 @@ struct ADMISSION_UMD_SCREEN_BUFFER {
 };
 struct D3DDDICB_DEALLOCATE { UINT NumAllocations; const UINT *HandleList; };
 struct CALLBACKS { HRESULT (*pfnDeallocateCb)(void *,D3DDDICB_DEALLOCATE *); };
+#include "umd_slot_array.h"
 struct ADMISSION_UMD_DEVICE {
  int ScreenBufferLock; APPLE_AGX_U64 OwnerCookie; UINT MemoryRefusalSnapshots;
- ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[8]; CALLBACKS *KernelCallbacks;
+ ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,8> ScreenBuffers; CALLBACKS *KernelCallbacks;
  struct { void *handle; } RuntimeDevice; BOOL DrawTerminal; HRESULT LastScreenError; BOOL ScreenClosing;
 };
 static void AcquireSRWLockExclusive(int *p) {assert(!*p);*p=1;}
@@ -155,7 +158,7 @@ int main() {
  assert(rows[2].v[7]==2 && wide(rows[2],8)==0x140000000ull);
  assert(rows[2].v[13]==1 && wide(rows[2],14)==0x80000000);
  assert(rows[3].v[7]==1 && wide(rows[3],8)==0x80000000 && !rows[3].v[10]);
- assert(!memcmp(d.ScreenBuffers,before.ScreenBuffers,7*sizeof(d.ScreenBuffers[0])));
+ assert(!memcmp(d.ScreenBuffers.Slot,before.ScreenBuffers.Slot,7*sizeof(d.ScreenBuffers[0])));
  assert(!d.ScreenBuffers[7].Active && !d.DrawTerminal && !d.ScreenBufferLock);
  // OS samples use full-width values and preserve the allocation caller's error.
  assert(!strcmp(rows[4].name,"measure-memory-system") && rows[4].v[6]==1 && !rows[4].v[7]);

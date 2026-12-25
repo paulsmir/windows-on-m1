@@ -30,27 +30,7 @@ static D3DKMT_HANDLE AdmissionUmdScreenCpuAllocation(
 
 static ADMISSION_UMD_SCREEN_BUFFER *AdmissionUmdScreenFind(
     ADMISSION_UMD_DEVICE *Device, APPLE_AGX_U64 Token) {
-  UINT index;
-  if (Device == NULL || Token == 0ULL)
-    return NULL;
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-  volatile LONG *hint = &Device->TokenSlotHint[ADMISSION_UMD_SLOT_HASH(Token)];
-  index = (UINT)*hint;
-  if (index && index <= ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device) &&
-      Device->ScreenBuffers[index - 1u].Active &&
-      Device->ScreenBuffers[index - 1u].Token == Token)
-    return &Device->ScreenBuffers[index - 1u];
-#endif
-  for (index = 0u; index < ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device); ++index) {
-    ADMISSION_UMD_SCREEN_BUFFER *buffer = &Device->ScreenBuffers[index];
-    if (buffer->Active && buffer->Token == Token) {
-#ifdef ADMISSION_UMD_SLOT_CACHE_SIZE
-      *hint = (LONG)(index + 1u);
-#endif
-      return buffer;
-    }
-  }
-  return NULL;
+  return Device ? AdmissionUmdSlotFind(&Device->ScreenBuffers, Token) : NULL;
 }
 
 /* One fixed-size record per large slot. OwnerCookie + Token is a lifetime
@@ -108,7 +88,7 @@ VOID AdmissionUmdScreenCpuAccessSnapshot(ADMISSION_UMD_DEVICE *Device,
   if (!(Device->CpuAccessSnapshots & bit)) {
     Device->CpuAccessSnapshots |= bit;
     /* All >16 MiB slots includes ALL >64 MiB candidates, without a top-N
-     * cutoff. Work and output are bounded by the existing 4096-slot table. */
+     * cutoff. */
     for (UINT i = 0; i < ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device); ++i)
       AdmissionUmdScreenCpuAccessReceipt(Device, &Device->ScreenBuffers[i], Status, Reason);
   }
@@ -116,18 +96,23 @@ VOID AdmissionUmdScreenCpuAccessSnapshot(ADMISSION_UMD_DEVICE *Device,
   AdmissionUmdDiagnosticFlush();
 }
 
-static ADMISSION_UMD_SCREEN_BUFFER *AdmissionUmdScreenFreeSlot(
-    ADMISSION_UMD_DEVICE *Device) {
-  UINT index;
-  if (Device == NULL)
-    return NULL;
-  for (index = 0u; index < ADMISSION_UMD_SCREEN_BUFFER_LIMIT; ++index)
-    if (!Device->ScreenBuffers[index].Active) {
-      if (Device->ScreenBufferHighWater <= index)
-        Device->ScreenBufferHighWater = index + 1u;
-      return &Device->ScreenBuffers[index];
-    }
-  return NULL;
+/* device-buffer-slots {live, most ever in use at once, created, released}: at
+ * every 1024 more in use at once and at the device's end. Released near
+ * created: plain demand. Live near created: buffers are kept or leak. */
+static void AdmissionUmdScreenSlotReceipt(ADMISSION_UMD_DEVICE *Device) {
+  const ADMISSION_UMD_SLOT_TABLE *table = &Device->ScreenBuffers;
+  const UINT values[] = {table->Live, AdmissionUmdSlotCount(table), table->Created,
+                         table->Created - table->Live};
+  AdmissionUmdDiagnostic("device-buffer-slots", S_OK, values, ARRAYSIZE(values));
+}
+
+/* ScreenBufferLock is held exclusive; Slot is AdmissionUmdSlotPeek's. */
+static void AdmissionUmdScreenTakeSlot(ADMISSION_UMD_DEVICE *Device,
+    ADMISSION_UMD_SCREEN_BUFFER *Slot, APPLE_AGX_U64 Token) {
+  const UINT before = AdmissionUmdSlotCount(&Device->ScreenBuffers);
+  AdmissionUmdSlotTake(&Device->ScreenBuffers, Slot, Token);
+  const UINT count = AdmissionUmdSlotCount(&Device->ScreenBuffers);
+  if (count != before && !(count % 1024u)) AdmissionUmdScreenSlotReceipt(Device);
 }
 
 static ADMISSION_UMD_SOURCE_HOLD_RECORD *AdmissionUmdScreenFreeHold(
@@ -318,7 +303,7 @@ HRESULT AdmissionUmdScreenAssociateNativeBo(
   buffer = AdmissionUmdScreenFind(Device, Token);
   if (buffer != NULL && !Device->ScreenClosing && !buffer->Transition &&
       buffer->NativeBo == NULL) {
-    buffer->NativeBo = NativeBo;
+    AdmissionUmdSlotSetNative(&Device->ScreenBuffers, buffer, NativeBo);
     buffer->NativeBoSerial = NativeBoSerial;
     result = S_OK;
   }
@@ -329,7 +314,6 @@ HRESULT AdmissionUmdScreenAssociateNativeBo(
 HRESULT AdmissionUmdScreenQueryNativeBo(
     ADMISSION_UMD_DEVICE *Device, const void *NativeBo,
     APPLE_AGX_U64 NativeBoSerial, ADMISSION_UMD_SCREEN_SOURCE *Source) {
-  UINT index;
   HRESULT result = E_INVALIDARG;
   if (Source != NULL)
     ZeroMemory(Source, sizeof(*Source));
@@ -337,17 +321,14 @@ HRESULT AdmissionUmdScreenQueryNativeBo(
       NativeBo == NULL || NativeBoSerial == 0ULL || Source == NULL)
     return E_INVALIDARG;
   AcquireSRWLockShared(&Device->ScreenBufferLock);
-  if (!Device->ScreenClosing)
-    for (index = 0u; index < ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device); ++index) {
-      ADMISSION_UMD_SCREEN_BUFFER *buffer = &Device->ScreenBuffers[index];
-      if (buffer->Active && !buffer->Transition &&
-          buffer->NativeBo == NativeBo &&
-          buffer->NativeBoSerial == NativeBoSerial) {
-        result = AdmissionUmdScreenSourceFromBuffer(
-            Device, buffer, 0ULL, buffer->Bytes, Source);
-        break;
-      }
-    }
+  if (!Device->ScreenClosing) {
+    ADMISSION_UMD_SCREEN_BUFFER *buffer =
+        AdmissionUmdSlotFindNative(&Device->ScreenBuffers, NativeBo);
+    if (buffer != NULL && !buffer->Transition &&
+        buffer->NativeBoSerial == NativeBoSerial)
+      result = AdmissionUmdScreenSourceFromBuffer(
+          Device, buffer, 0ULL, buffer->Bytes, Source);
+  }
   ReleaseSRWLockShared(&Device->ScreenBufferLock);
   return result;
 }
@@ -366,7 +347,7 @@ HRESULT AdmissionUmdScreenDetachNativeBo(
       buffer->SubmissionHolds == 0u &&
       buffer->NativeBo == NativeBo &&
       buffer->NativeBoSerial == NativeBoSerial) {
-    buffer->NativeBo = NULL;
+    AdmissionUmdSlotSetNative(&Device->ScreenBuffers, buffer, NULL);
     buffer->NativeBoSerial = 0ULL;
     result = S_OK;
   }
@@ -381,7 +362,7 @@ HRESULT AdmissionUmdScreenPrepareSubmissionMaps(
   D3DKMT_HANDLE allocations[APPLE_AGX_WIN32_COMMAND_MAX_REFERENCES];
   PVOID addresses[APPLE_AGX_WIN32_COMMAND_MAX_REFERENCES];
   D3DDDICB_UNLOCK unlock;
-  UINT index, slot, count = 0u;
+  UINT index, count = 0u;
   HRESULT result = E_INVALIDARG;
   if (Device == NULL || Submission == NULL ||
       Device->Magic != ADMISSION_UMD_DEVICE_MAGIC ||
@@ -401,14 +382,8 @@ HRESULT AdmissionUmdScreenPrepareSubmissionMaps(
   for (index = 0u; index < Submission->Count; ++index) {
     const AGX_WIN32_RELOC_ALLOCATION *identity =
         &Submission->Identities[index];
-    ADMISSION_UMD_SCREEN_BUFFER *buffer = NULL;
-    for (slot = 0u; slot < ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device); ++slot) {
-      ADMISSION_UMD_SCREEN_BUFFER *candidate = &Device->ScreenBuffers[slot];
-      if (candidate->Active && candidate->Token == identity->Token) {
-        buffer = candidate;
-        break;
-      }
-    }
+    ADMISSION_UMD_SCREEN_BUFFER *buffer =
+        AdmissionUmdScreenFind(Device, identity->Token);
     if (buffer == NULL || buffer->Serial != identity->Serial ||
         buffer->Bytes != identity->Bytes || buffer->Transition ||
         buffer->KernelAllocation != Submission->Allocations[index].hAllocation)
@@ -1017,7 +992,7 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
   allocate.NumAllocations = 1u;
   allocate.pAllocationInfo = &allocationInfo;
   AcquireSRWLockExclusive(&device->ScreenBufferLock);
-  slot=AdmissionUmdScreenFreeSlot(device);
+  slot=AdmissionUmdSlotPeek(&device->ScreenBuffers);
 #ifdef APPLE_AGX_GPUVA_WINSYS
   if(BorrowedStaging) for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);++i)
     if(device->ScreenBuffers[i].Active &&
@@ -1032,9 +1007,8 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
     return 0;
   }
   token=++device->NextScreenToken;
-  ZeroMemory(slot,sizeof(*slot));
-  slot->Token=token; slot->Serial=++device->NextScreenSerial;
-  slot->Active=TRUE; slot->Transition=TRUE;
+  AdmissionUmdScreenTakeSlot(device,slot,token);
+  slot->Serial=++device->NextScreenSerial; slot->Transition=TRUE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   slot->StagingAllocation=BorrowedStaging;
   slot->Borrowed=BorrowedStaging!=0;
@@ -1170,7 +1144,7 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
         AcquireSRWLockExclusive(&device->ScreenBufferLock);
       }
 #endif
-      ZeroMemory(slot, sizeof(*slot));
+      AdmissionUmdSlotRelease(&device->ScreenBuffers, slot);
     }
     else {
       slot->KernelAllocation = owned[0];
@@ -1208,7 +1182,6 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
   slot->Alignment = Alignment;
   slot->ClassId = ClassId;
   slot->Flags = Flags;
-  slot->Active = TRUE;
   slot->Transition = FALSE;
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   {
@@ -1302,12 +1275,11 @@ static int AdmissionUmdScreenCreateClassBuffer(
    * when a buffer cannot be created (EXP1056 Notepad, asahi_bo.c site 184).
    * Name the slot occupancy and device state of the refusal. */
   if (!created && device != NULL) {
-    UINT active = 0u, values[7];
+    UINT values[7];
     AcquireSRWLockShared(&device->ScreenBufferLock);
-    for (UINT i = 0u; i < ADMISSION_UMD_SCREEN_BUFFER_SCAN(device); ++i)
-      if (device->ScreenBuffers[i].Active) ++active;
+    values[0] = device->ScreenBuffers.Live;
     ReleaseSRWLockShared(&device->ScreenBufferLock);
-    values[0] = active; values[1] = ClassId;
+    values[1] = ClassId;
     values[2] = (UINT)Bytes; values[3] = (UINT)(Bytes >> 32);
     values[4] = (UINT)device->LastScreenError;
     values[5] = (UINT)(device->DrawTerminal != FALSE) |
@@ -1351,7 +1323,7 @@ HRESULT AdmissionUmdScreenAdoptAllocation(
      * E_INVALIDARG on a non-CPU-visible allocation (EXP871), so no frame ever
      * reached the surface. One registration per handle; aliases share it. */
     AcquireSRWLockExclusive(&Device->ScreenBufferLock);
-    slot=AdmissionUmdScreenFreeSlot(Device);
+    slot=AdmissionUmdSlotPeek(&Device->ScreenBuffers);
     for (UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device);++i)
       if (Device->ScreenBuffers[i].Active &&
           (Device->ScreenBuffers[i].StagingAllocation==KernelAllocation ||
@@ -1363,11 +1335,11 @@ HRESULT AdmissionUmdScreenAdoptAllocation(
       return HRESULT_FROM_WIN32(ERROR_BUSY);
     }
     token=++Device->NextScreenToken;
-    ZeroMemory(slot,sizeof(*slot));
-    slot->Token=token;slot->Serial=++Device->NextScreenSerial;
+    AdmissionUmdScreenTakeSlot(Device,slot,token);
+    slot->Serial=++Device->NextScreenSerial;
     slot->KernelAllocation=KernelAllocation;slot->Bytes=Bytes;
     slot->Alignment=Alignment;slot->ClassId=ClassId;slot->Flags=Flags;
-    slot->Active=TRUE;slot->Borrowed=TRUE;slot->Direct=TRUE;
+    slot->Borrowed=TRUE;slot->Direct=TRUE;
     slot->WrittenPrimary=WrittenPrimary;
   } else {
   /* CPU-visible imports live in the aperture (system memory, not UAT
@@ -1393,7 +1365,7 @@ HRESULT AdmissionUmdScreenAdoptAllocation(
   }
 #else
   AcquireSRWLockExclusive(&Device->ScreenBufferLock);
-  slot=AdmissionUmdScreenFreeSlot(Device);
+  slot=AdmissionUmdSlotPeek(&Device->ScreenBuffers);
   for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device);++i)
     if(Device->ScreenBuffers[i].Active &&
        Device->ScreenBuffers[i].KernelAllocation==KernelAllocation)
@@ -1404,11 +1376,11 @@ HRESULT AdmissionUmdScreenAdoptAllocation(
     return HRESULT_FROM_WIN32(ERROR_BUSY);
   }
   token=++Device->NextScreenToken;
-  ZeroMemory(slot,sizeof(*slot));
-  slot->Token=token;slot->Serial=++Device->NextScreenSerial;
+  AdmissionUmdScreenTakeSlot(Device,slot,token);
+  slot->Serial=++Device->NextScreenSerial;
   slot->KernelAllocation=KernelAllocation;slot->Bytes=Bytes;
   slot->Alignment=Alignment;slot->ClassId=ClassId;slot->Flags=Flags;
-  slot->Active=TRUE;slot->Borrowed=TRUE;
+  slot->Borrowed=TRUE;
 #ifdef APPLE_AGX_GPUVA_WINSYS
   slot->WrittenPrimary=WrittenPrimary;
 #endif
@@ -1462,8 +1434,7 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
                                         APPLE_AGX_U32 Access,
                                         void **Address) {
   ADMISSION_UMD_DEVICE *device = (ADMISSION_UMD_DEVICE *)Context;
-  ADMISSION_UMD_SCREEN_BUFFER *buffer =
-      AdmissionUmdScreenFind(device, Token);
+  ADMISSION_UMD_SCREEN_BUFFER *buffer;
   D3DDDICB_LOCK lock;
   HRESULT result;
   if (Address) *Address = NULL;
@@ -1653,8 +1624,7 @@ static int AdmissionUmdScreenMapBuffer(void *Context, APPLE_AGX_U64 Token,
 static int AdmissionUmdScreenUnmapBuffer(void *Context,
                                           APPLE_AGX_U64 Token) {
   ADMISSION_UMD_DEVICE *device = (ADMISSION_UMD_DEVICE *)Context;
-  ADMISSION_UMD_SCREEN_BUFFER *buffer =
-      AdmissionUmdScreenFind(device, Token);
+  ADMISSION_UMD_SCREEN_BUFFER *buffer;
   D3DDDICB_UNLOCK unlock;
   D3DKMT_HANDLE allocation;
   HRESULT result;
@@ -1738,8 +1708,7 @@ static int AdmissionUmdScreenUnmapBuffer(void *Context,
 static int AdmissionUmdScreenDestroyBuffer(void *Context,
                                             APPLE_AGX_U64 Token) {
   ADMISSION_UMD_DEVICE *device = (ADMISSION_UMD_DEVICE *)Context;
-  ADMISSION_UMD_SCREEN_BUFFER *buffer =
-      AdmissionUmdScreenFind(device, Token);
+  ADMISSION_UMD_SCREEN_BUFFER *buffer;
   D3DDDICB_DEALLOCATE deallocate;
   D3DKMT_HANDLE allocation;
   HRESULT result;
@@ -1845,12 +1814,12 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
     (void)VirtualFree(buffer->HeapStagingShadow, 0, MEM_RELEASE);
   if (buffer->PrivateStaging)
     (void)VirtualFree(buffer->PrivateStaging, 0, MEM_RELEASE);
-  ZeroMemory(buffer,sizeof(*buffer));
+  AdmissionUmdSlotRelease(&device->ScreenBuffers, buffer);
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   device->LastScreenError=S_OK; return 1;
 #else
   if(buffer->Borrowed) {
-    ZeroMemory(buffer,sizeof(*buffer));
+    AdmissionUmdSlotRelease(&device->ScreenBuffers, buffer);
     ReleaseSRWLockExclusive(&device->ScreenBufferLock);
     device->LastScreenError=S_OK;
     return 1;
@@ -1883,7 +1852,7 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
     device->LastScreenError = E_FAIL;
     return 0;
   }
-  ZeroMemory(buffer, sizeof(*buffer));
+  AdmissionUmdSlotRelease(&device->ScreenBuffers, buffer);
   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
   device->LastScreenError = S_OK;
   return 1;
@@ -2133,6 +2102,7 @@ HRESULT AdmissionUmdScreenFinalize(ADMISSION_UMD_DEVICE *Device,
     Device->LastScreenError = HRESULT_FROM_WIN32(ERROR_BUSY);
     return Device->LastScreenError;
   }
+  AdmissionUmdScreenSlotReceipt(Device);
   for (index = 0u; index < ADMISSION_UMD_SCREEN_BUFFER_SCAN(Device); ++index) {
     ADMISSION_UMD_SCREEN_BUFFER *buffer = &Device->ScreenBuffers[index];
     if (!buffer->Active)
@@ -2167,6 +2137,11 @@ HRESULT AdmissionUmdScreenFinalize(ADMISSION_UMD_DEVICE *Device,
     (void)AgxWin32ScreenInvalidate(
         &Device->Screen, Device->Win32Generation + 1u != 0u
                              ? Device->Win32Generation + 1u : 1u);
+  if (!undeallocated) {
+    AcquireSRWLockExclusive(&Device->ScreenBufferLock);
+    if (!Device->ScreenBuffers.Live) AdmissionUmdSlotTableFree(&Device->ScreenBuffers);
+    ReleaseSRWLockExclusive(&Device->ScreenBufferLock);
+  }
   *Undeallocated = undeallocated;
   return firstError;
 }

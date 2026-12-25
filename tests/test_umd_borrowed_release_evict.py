@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import unittest
 
+import umd_slot_mock  # umd_slot_array.h is on the include path
+
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "drivers/apple-agx/render-admission/umd/src/umd_win32_screen.c"
 
@@ -61,7 +63,8 @@ static HRESULT ev(HANDLE,const D3DDDICB_EVICT*e){++evicts;onlyIfNecessary+=e->Fl
 static HRESULT de(HANDLE,const D3DDDICB_DEALLOCATE*){++deallocations;return S_OK;}
 struct CB { HRESULT(*pfnEvictCb)(HANDLE,const D3DDDICB_EVICT*); HRESULT(*pfnDeallocateCb)(HANDLE,const D3DDDICB_DEALLOCATE*); };
 #define AdmissionUmdGpuvaLastUpload(d, s) ((void)0)
-struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost, UploadsPending; ULONGLONG OwnerCookie; ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[4]; SRWLOCK ScreenBufferLock; BOOL DrawTerminal;
+#include "umd_slot_array.h"
+struct ADMISSION_UMD_DEVICE { UINT CopyBusyLost, UploadsPending; ULONGLONG OwnerCookie; ADMISSION_UMD_SLOT_ARRAY<ADMISSION_UMD_SCREEN_BUFFER,4> ScreenBuffers; SRWLOCK ScreenBufferLock; BOOL DrawTerminal;
   CB *KernelCallbacks; struct { HANDLE handle; } RuntimeDevice; HRESULT LastScreenError; };
 static void AdmissionUmdVaRecordDeallocate(const void*,ULONGLONG,D3DKMT_HANDLE,ULONGLONG,HRESULT){}
 static unsigned cpu_receipts;

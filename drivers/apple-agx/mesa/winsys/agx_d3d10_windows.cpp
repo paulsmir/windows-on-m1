@@ -297,8 +297,6 @@ enum {
   AgxD3d10TerminalCountMask=0xffffu,
   AgxD3d10TerminalQueryShift=16u
 };
-static_assert(ADMISSION_UMD_SCREEN_BUFFER_LIMIT<=AgxD3d10TerminalCountMask,
-              "terminal active-buffer field is too small");
 static_assert(ADMISSION_UMD_SCREEN_FENCE_LIMIT<=AgxD3d10TerminalCountMask,
               "terminal query-marker field is too small");
 
@@ -862,8 +860,7 @@ static HRESULT terminalize_device(AGX_D3D10_WINDOWS_DEVICE **inout,HRESULT error
   static_assert(sizeof(*owner)>=sizeof(AGX_D3D10_WINDOWS_TERMINAL),
                 "terminal record must fit the consumed owner allocation");
   if(SUCCEEDED(error)) error=E_FAIL;
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(&owner->Runtime);++i)
-    if(owner->Runtime.ScreenBuffers[i].Active) ++activeBuffers;
+  activeBuffers=owner->Runtime.ScreenBuffers.Live;
   for(UINT i=0;i<ADMISSION_UMD_SCREEN_FENCE_LIMIT;++i)
     if(owner->Runtime.ScreenFences[i].Active &&
        owner->Runtime.ScreenFences[i].Kind!=AdmissionUmdFenceDraw)
@@ -1772,10 +1769,7 @@ HRESULT AgxD3d10WindowsPresentationRotate(
     if(!presentation_pipe_format(r->RenderResource,&format) ||
        (i && format!=rotationFormat)) notes|=ROTATE_FORMAT;
     else if(!i) rotationFormat=format;
-    for(UINT j=0;j<ADMISSION_UMD_SCREEN_BUFFER_SCAN(&Device->Runtime);++j)
-      if(r->RenderBuffer.Transport.Token && Device->Runtime.ScreenBuffers[j].Active &&
-         Device->Runtime.ScreenBuffers[j].Token==r->RenderBuffer.Transport.Token)
-        slot=&Device->Runtime.ScreenBuffers[j];
+    slot=AdmissionUmdSlotFind(&Device->Runtime.ScreenBuffers,r->RenderBuffer.Transport.Token);
     if(!slot || !slot->Borrowed ||
 #ifdef APPLE_AGX_GPUVA_WINSYS
        (slot->Direct ? slot->KernelAllocation : slot->StagingAllocation)!=
@@ -1823,13 +1817,10 @@ static HRESULT resource_allocation(
   if(!resource || !AgxWin32AsahiResourceIdentity(resource,&identity))
     return E_INVALIDARG;
   AcquireSRWLockShared(&device->Runtime.ScreenBufferLock);
-  for(UINT i=0;i<ADMISSION_UMD_SCREEN_BUFFER_SCAN(&device->Runtime);++i) {
-    ADMISSION_UMD_SCREEN_BUFFER *slot=&device->Runtime.ScreenBuffers[i];
-    if(slot->Active && !slot->Transition && slot->Token==identity.Token &&
-       slot->Serial==identity.Serial && slot->Bytes==identity.Bytes) {
-      *allocation=slot->KernelAllocation;break;
-    }
-  }
+  const ADMISSION_UMD_SCREEN_BUFFER *slot=
+      AdmissionUmdSlotFind(&device->Runtime.ScreenBuffers,identity.Token);
+  if(slot && !slot->Transition && slot->Serial==identity.Serial &&
+     slot->Bytes==identity.Bytes) *allocation=slot->KernelAllocation;
   ReleaseSRWLockShared(&device->Runtime.ScreenBufferLock);
   return *allocation ? S_OK : E_INVALIDARG;
 }
