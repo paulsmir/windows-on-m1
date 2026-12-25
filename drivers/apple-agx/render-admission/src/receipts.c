@@ -2789,6 +2789,50 @@ _Use_decl_annotations_ void AdmissionNotePresentStaging(
   ZwClose(key);
 }
 
+static volatile LONGLONG AdmissionLocalChargeQpc;
+
+_Use_decl_annotations_ void AdmissionRecordLocalCharge(
+    ADMISSION_CONTEXT *Context, BOOLEAN Now) {
+  ULONG values[ADMISSION_LOCAL_CHARGE_RECEIPT_WORDS];
+  ULONGLONG wide[7];
+  LARGE_INTEGER frequency;
+  LONGLONG now, last;
+  HANDLE key = NULL;
+  KIRQL irql;
+  if (Context == NULL || Context->PhysicalDeviceObject == NULL ||
+      KeGetCurrentIrql() != PASSIVE_LEVEL)
+    return;
+  now = KeQueryPerformanceCounter(&frequency).QuadPart;
+  last = AdmissionLocalChargeQpc;
+  if (!Now && last && now - last < 2 * frequency.QuadPart) return;
+  if (InterlockedCompareExchange64(&AdmissionLocalChargeQpc, now, last) !=
+          last && !Now)
+    return;
+  RtlZeroMemory(values, sizeof(values));
+  values[0] = 1u;
+  values[1] = Context->LocalChargeOff ? 1u : 0u;
+  values[2] = (ULONG)now;
+  values[3] = (ULONG)((ULONGLONG)now >> 32);
+  wide[0] = AdmissionMemoryVidMmLocalBytes(&Context->Memory);
+  KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
+  wide[1] = Context->LocalCharge.HighBytes;
+  wide[2] = Context->LocalCharge.HighProcess;
+  wide[3] = Context->LocalCharge.HighPrimaryBytes;
+  wide[4] = Context->LocalCharge.HighPrimaryProcess;
+  wide[5] = Context->LocalCharge.PoolBytes;
+  wide[6] = Context->LocalCharge.FallbackBytes;
+  values[18] = Context->LocalCharge.Refusals;
+  values[19] = Context->LocalCharge.Uncounted;
+  values[20] = Context->LocalCharge.PoolCount;
+  values[21] = Context->LocalCharge.FallbackCount;
+  KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  RtlCopyMemory(&values[4], wide, sizeof(wide));
+  if (!NT_SUCCESS(IoOpenDeviceRegistryKey(Context->PhysicalDeviceObject,
+          PLUGPLAY_REGKEY_DEVICE, KEY_SET_VALUE, &key))) return;
+  WriteBinary(key, L"Wom1LocalCharge", values, sizeof(values));
+  ZwClose(key);
+}
+
 static volatile LONG AdmissionG2PresentDdiCalls, AdmissionG2PresentDdiRefused;
 static volatile LONGLONG AdmissionG2PresentDdiQpc;
 

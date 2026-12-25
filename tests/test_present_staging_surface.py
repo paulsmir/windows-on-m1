@@ -293,6 +293,17 @@ int main(void) {
 '''
 
 
+def check_start_switch(case, field, value):
+    """The start-time reader every such switch shares, run for this value."""
+    import test_g4_pool_residency_limit as policy
+    source = (RENDER / 'src/pool_windows.c').read_text()
+    case.assertEqual(source.count(f'Context->{field} = AdmissionStartSwitch(Context, L"{value}");'), 1)
+    reader = function(source, 'AdmissionStartSwitch').replace(
+        ', PCWSTR Name)', ')').replace('&name, Name)', f'&name, L"{value}")')
+    policy.PoolResidencyLimit.check_registry_reader(
+        case, 'AdmissionStartSwitch', value, source=reader)
+
+
 class PresentStagingSurface(unittest.TestCase):
     def test_staging_surface_is_described_with_the_pitch_the_lock_uses(self):
         source = (RENDER / 'src/allocation_windows.c').read_text()
@@ -310,9 +321,7 @@ class PresentStagingSurface(unittest.TestCase):
 
     def test_off_switch_is_exact_one(self):
         """Only REG_DWORD 1 turns the fix off; an absent or damaged value keeps it."""
-        import test_g4_pool_residency_limit as policy
-        policy.PoolResidencyLimit.check_registry_reader(
-            self, 'AdmissionPresentStagingOff', 'Wom1PresentStagingOff')
+        check_start_switch(self, 'PresentStagingOff', 'Wom1PresentStagingOff')
 
     def test_flip_presents_never_reach_the_blt_receipt(self):
         """A flip has Flags.Value != 1, so it takes neither the blt nor its receipt."""

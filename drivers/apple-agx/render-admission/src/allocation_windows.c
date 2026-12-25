@@ -441,20 +441,21 @@ static ULONGLONG AdmissionLocalPlacementMinBytes(ADMISSION_CONTEXT *Context) {
 #endif
 
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-/* D1: FALSE when the calling process would hold more in segment 2 than can be
- * resident beside DWM's flip chain (render_local_charge.h). DxgkDdiCreate-
- * Allocation runs in the context of the creating process. */
+/* D1: records what the creating process holds in segment 2; FALSE only when
+ * its scan-out primaries alone exceed the segment (render_local_charge.h).
+ * DxgkDdiCreateAllocation runs in the context of the creating process. */
 static BOOLEAN AdmissionLocalChargeBegin(ADMISSION_CONTEXT *Context,
     ADMISSION_ALLOCATION_HANDLE *Allocation, ULONGLONG Bytes) {
-  const ULONGLONG limit = AdmissionLocalChargeLimit(
-      AdmissionMemoryVidMmLocalBytes(&Context->Memory),
-      APPLE_AGX_SCANOUT_J313_SURFACE_SIZE);
+  const ULONGLONG limit = Context->LocalChargeOff ? 0ULL :
+      AdmissionMemoryVidMmLocalBytes(&Context->Memory);
   const ULONGLONG process = (ULONGLONG)(ULONG_PTR)PsGetCurrentProcessId();
   KIRQL irql;
   UINT slot;
   KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
-  slot = AdmissionLocalChargeAdd(&Context->LocalCharge, process, Bytes, limit);
+  slot = AdmissionLocalChargeAdd(&Context->LocalCharge, process, Bytes,
+                                 Allocation->WrittenPrimary != 0u, limit);
   KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  AdmissionRecordLocalCharge(Context, slot == ADMISSION_LOCAL_CHARGE_REFUSED);
   if (slot == ADMISSION_LOCAL_CHARGE_REFUSED) return FALSE;
   if (slot != ADMISSION_LOCAL_CHARGE_UNCOUNTED) {
     Allocation->LocalChargeSlot = slot;
@@ -469,9 +470,20 @@ static VOID AdmissionLocalChargeEnd(ADMISSION_CONTEXT *Context,
   if (Allocation->LocalChargeSlot == 0u) return;
   KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
   AdmissionLocalChargeRelease(&Context->LocalCharge,
-      Allocation->LocalChargeSlot, Allocation->LocalChargeBytes);
+      Allocation->LocalChargeSlot, Allocation->LocalChargeBytes,
+      Allocation->WrittenPrimary != 0u);
   KeReleaseSpinLock(&Context->LocalChargeLock, irql);
   Allocation->LocalChargeSlot = 0u;
+  AdmissionRecordLocalCharge(Context, FALSE); /* the totals after a burst */
+}
+
+static VOID AdmissionLocalChargeTarget(ADMISSION_CONTEXT *Context,
+                                       ULONGLONG Bytes, BOOLEAN Placed) {
+  KIRQL irql;
+  KeAcquireSpinLock(&Context->LocalChargeLock, &irql);
+  AdmissionLocalChargePool(&Context->LocalCharge, Bytes, Placed);
+  KeReleaseSpinLock(&Context->LocalChargeLock, irql);
+  AdmissionRecordLocalCharge(Context, !Placed);
 }
 #endif
 
@@ -720,8 +732,10 @@ static NTSTATUS AdmissionCreateAllocationImpl(
    * present blt of a virtual-addressing context, DWM's shared open), as the
    * class BOs and the staging surface already there. Segment 2 alone is what
    * a flip may scan out (scanout_windows.c, mpo_windows.c), so it is not
-   * ScanoutCapable, not even in the no-pool fallback: user mode answers "no
-   * direct flip" for it either way. */
+   * ScanoutCapable, not even in the fallback: user mode answers "no direct
+   * flip" for it either way. Fallback: a pool that is absent or, after its
+   * own reclaim and pressure wait, has no memory for it leaves the surface in
+   * segment 2 with the shape it had there before this change. */
   poolTarget = classId == 0u && !r105Enabled && resourceData != NULL &&
       (resourceData->Flags & ADMISSION_PRESENT_RESOURCE_POOL) != 0u &&
       description->CpuVisible == 0u;
@@ -736,7 +750,9 @@ static NTSTATUS AdmissionCreateAllocationImpl(
      * the paging process) never fails for memory. Microsoft
      * (DxgkDdiCreateAllocation): STATUS_NO_MEMORY when memory the call needs
      * cannot be allocated; the runtime reports E_OUTOFMEMORY. */
-    if (!AdmissionMemoryPoolReserve(context, aligned)) {
+    if (AdmissionMemoryPoolReserve(context, aligned)) {
+      allocation->PoolReserved = aligned;
+    } else if (!poolTarget) {
       if (presentStaging)
         AdmissionNotePresentStaging(context,
             AdmissionPresentStagingCreateRefused, 0u, STATUS_NO_MEMORY,
@@ -745,7 +761,8 @@ static NTSTATUS AdmissionCreateAllocationImpl(
       ExFreePoolWithTag(allocation, ADMISSION_POOL_TAG);
       return STATUS_NO_MEMORY;
     }
-    allocation->PoolReserved = aligned;
+  }
+  if (allocation->PoolReserved != 0u) {
     info->PreferredSegment.Value = 0u;
     info->PreferredSegment.SegmentId0 = ADMISSION_MEMORY_POOL_SEGMENT;
     info->SupportedReadSegmentSet = ADMISSION_POOL_SEGMENT_SET;
@@ -805,7 +822,12 @@ static NTSTATUS AdmissionCreateAllocationImpl(
    * clear. Class0 surfaces (CDD/GDI staging, primaries) keep it. */
   info->FlagsWddm2.AccessedPhysically = classId == 0u;
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
-  if (poolTarget) info->FlagsWddm2.AccessedPhysically = 0u;
+  if (poolTarget) {
+    if (allocation->PoolReserved != 0u)
+      info->FlagsWddm2.AccessedPhysically = 0u;
+    AdmissionLocalChargeTarget(context, aligned,
+                               allocation->PoolReserved != 0u);
+  }
   /* The present blt addresses its staging surface through the GPU VA. */
   if (presentStaging) {
     info->FlagsWddm2.AccessedPhysically = 0u;
@@ -843,8 +865,8 @@ static NTSTATUS AdmissionCreateAllocationImpl(
 #endif
 #if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
   /* D1: a back buffer (or a D3D10/11 shared surface) has no other place than
-   * segment 2. One that cannot be resident with the others of its process is
-   * refused here; accepted, it would cost the process its device later.
+   * segment 2. All are recorded; refused is a scan-out primary that can never
+   * be resident with the other primaries of its process.
    * dxgkrnl's own standard allocations carry no resource data. */
   if (classId == 0u && !r105Enabled && resourceData != NULL &&
       description->CpuVisible == 0u &&
