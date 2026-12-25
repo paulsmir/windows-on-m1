@@ -2017,13 +2017,16 @@ static void TestLevelCompared(void)
         UpLat(&ss, &f, 0);
         CHECK(ss.model.fault && !ss.model.sdz && ss.rb.last_why == SS_RB_ACTIVE && ss.rb.last_result == 6u);
         g_jump_reg = -1;
-        /* at the stop */
+        /* at the stop: the register holds 0 dB and does not take the floor either */
         UpLat(&ss, &f, 0);
         g_bus.reg[a][TAS2770_REG_PLAY_CFG2] = 0;
+        g_bend_reg = TAS2770_REG_PLAY_CFG2;
+        g_bend_to = 0;
         f.now += SDZP_MS(10);
         (void)SsElapse(&ss, f.now);
         Submit(&ss, AA_SE_PAUSE, f.now);
-        CHECK(ss.model.fault && !ss.model.sdz && ss.rb.last_result == 6u);
+        CHECK(ss.model.fault && !ss.model.sdz && ss.rb.last_why == SS_RB_STOP && ss.rb.last_result == 6u);
+        g_bend_reg = -1;
     }
     /* untouched: comes up */
     UpLat(&ss, &f, 0);
