@@ -69,6 +69,7 @@ static void *test_realloc(void *p, size_t n) { return fail_growth ? nullptr : st
 /* CURRENT_TYPES */
 struct AgxD3d12Resource { AgxD3d12Heap *heap; UINT64 gpuva, bytes; UINT type; int format; UINT width, height, layers, levels; };
 static void HeapFreeSpans(AgxD3d12Heap *) {}
+static void HeapDies(AgxD3d12Device *, const AgxD3d12Heap *) {} // tier 3 live list: tests/test_d3d12_live_heaps
 /* CURRENT_FUNCTIONS */
 #undef realloc
 
