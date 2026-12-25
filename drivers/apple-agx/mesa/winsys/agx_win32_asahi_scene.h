@@ -111,6 +111,10 @@ int AgxWin32AsahiImportLinearPlanes(
 void AgxWin32AsahiResourceRelease(struct pipe_resource **);
 struct pipe_surface;
 union pipe_color_union;
+/* SetSamplePositions for the draws from here on: the packed word (agx_win32_
+ * sample_positions.h) of batches with Samples samples; Samples 0 = the
+ * standard positions. */
+void AgxWin32AsahiSetSamplePositions(struct pipe_context *Context,unsigned Samples,unsigned Word);
 int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *, struct pipe_surface *,
     const union pipe_color_union *, unsigned x, unsigned y,

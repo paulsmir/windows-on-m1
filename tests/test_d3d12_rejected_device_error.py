@@ -79,8 +79,9 @@ class RejectedDeviceError(unittest.TestCase):
             actual += re.search(r'\nstatic constexpr UINT ' + name + ' = [^;]*;', source)[0] + '\n'
         for name in ('AgxD3d12SoTarget', 'AgxD3d12ViewportSet', 'AgxD3d12CommandList'):
             actual += block(source, 'struct ' + name + ' {') + ';\n'
+        actual += block(source, 'static bool ReceiptDue(') + '\n'
         actual += block(source, 'static void ListError(') + '\n'
-        list_helper = 'static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error) {'
+        list_helper = 'static void ReportRejectedListError(D3D12DDI_HCOMMANDLIST handle, HRESULT error, UINT line) {'
         if list_helper in source:
             actual += block(source, list_helper) + '\n'
         actual += block(source, 'static AgxD3d12Device *DeviceOf(') + '\n'

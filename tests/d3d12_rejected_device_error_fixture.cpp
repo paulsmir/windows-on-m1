@@ -108,8 +108,16 @@ static LONG InterlockedIncrement(volatile LONG *value) { return ++*value; }
     if (old == expected) *value = next;
     return old;
 }
+static unsigned list_errors, list_error_line, list_error_replay;
 static void AdmissionUmdDiagnostic(const char *name, HRESULT status,
                                    const UINT *values, UINT count) {
+    if (!std::strcmp(name, "measure-d3d12-list-error")) {
+        if (SUCCEEDED(status) || count != 4 || !values) std::abort();
+        ++list_errors;
+        list_error_line = values[0];
+        list_error_replay = values[1];
+        return;
+    }
     if (std::strcmp(name, "measure-d3d12-rejected")) return;
     if (status != E_NOTIMPL ||
         count != 2 || !values || values[0] != expected_table ||
@@ -179,7 +187,7 @@ static void callback_b(D3D12DDI_HRTDEVICE runtime, HRESULT hr) {
 }
 static void list_callback_a(D3D12DDI_HRTCOMMANDLIST runtime, HRESULT hr) {
     ++list_calls[0];
-    if (runtime.handle != &list_tokens[0] || hr != E_NOTIMPL) ++wrong_handle;
+    if (runtime.handle != &list_tokens[0] || (hr != E_NOTIMPL && hr != E_INVALIDARG)) ++wrong_handle;
 }
 static void list_callback_b(D3D12DDI_HRTCOMMANDLIST runtime, HRESULT hr) {
     ++list_calls[1];
@@ -282,6 +290,16 @@ int main() {
     lists.pfnBlt(handles[0], &blt);
     lists.pfnBlt(handles[1], &blt);
     if (list_calls[0] != 1 || list_calls[1] || calls[0] || calls[1] || diagnostics != 2) return 13;
+    /* every refusal of a list leaves one line that names its place, also
+     * where the runtime is not told: during a replay */
+    list_errors = 0;
+    ListError(&owned_lists[0], E_INVALIDARG); const UINT first_line = __LINE__;
+    if (list_errors != 1 || list_error_line != first_line || list_error_replay) return 19;
+    list_calls[0] = 0;
+    owned_lists[0].replay = 1;
+    ListError(&owned_lists[0], E_INVALIDARG); const UINT second_line = __LINE__;
+    owned_lists[0].replay = 0;
+    if (list_errors != 2 || list_error_line != second_line || !list_error_replay || list_calls[0]) return 20;
     D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 queue_table{};
     FillQueue(queue_table);
     const SIZE_T queue_bytes = CalcPrivateCommandQueueSize(args[0].hDrvDevice, nullptr);

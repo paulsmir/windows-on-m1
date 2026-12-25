@@ -67,7 +67,14 @@ def project_sources(out,project,overlays):
     * one owner draw and keyed to the original resource so native lowering
     * can replace the IB without inheriting its offset. */
    struct pipe_resource *windows_indirect_index_resource;
-   unsigned windows_indirect_index_offset;''')
+   unsigned windows_indirect_index_offset;
+   /* SetSamplePositions: the packed word and its sample count, 0 = the
+    * standard positions. Used stays set after the first call: batches with
+    * other positions may still be open. */
+   uint32_t windows_sample_word;
+   uint8_t windows_sample_count;
+   bool windows_sample_used;''')
+    h=replace(h,'void agx_batch_init_state(struct agx_batch *batch);','void agx_batch_init_state(struct agx_batch *batch);\nvoid agx_win32_sample_positions(struct agx_context *ctx);')
     # EXP1070: on Windows every perf_debug message (flush/sync reasons,
     # shadowing, fallbacks) is counted per process, whatever AGX_DBG_PERF says.
     h,n=re.subn(r'#define perf_debug\(dev, \.\.\.\)[^\n]*\\\n(?:[^\n]*\\\n)*[^\n]*while \(0\)\n',
@@ -331,8 +338,52 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
    }
    return agx_map_gpu(rsrc) + offset;''')+s[b:]
     s=replace(s,'#include "agx_win32_pipeline.inc"','#include "agx_win32_pipeline.inc"\n#include "agx_win32_asahi_batch.h"')
+    sample_count='''
+/* The sample count of the positions in force; 0, the standard ones, for
+ * u_blitter's own draws: clears, copies and resolves cover whole pixels. */
+static unsigned
+agx_win32_sample_count(const struct agx_context *ctx)
+{
+   return ctx->blitter && ctx->blitter->running ? 0 : ctx->windows_sample_count;
+}
+'''
+    s=replace(s,'#include "agx_win32_asahi_batch.h"','#include "agx_win32_asahi_batch.h"\n#include "agx_win32_sample_positions.h"\n'+sample_count)
+    s=replace(s,'''   batch->uniforms.ppp_multisamplectl =
+      agx_default_sample_positions(batch->tilebuffer_layout.nr_samples);''','''   batch->uniforms.ppp_multisamplectl = AgxWin32SamplePositionsWord(
+      batch->tilebuffer_layout.nr_samples, agx_win32_sample_count(batch->ctx),
+      batch->ctx->windows_sample_word,
+      agx_default_sample_positions(batch->tilebuffer_layout.nr_samples));''')
     a,b=function(s,'agx_draw_vbo');decl=s.rfind('static void',0,a);signature=s[decl:a]
     renamed=signature.replace('agx_draw_vbo(','agx_draw_vbo_windows_body(')
+    sample_positions='''/* Before an application's draw or clear takes its batch: ends a batch that
+ * drew with other positions. A draw of u_blitter joins the batch as it is:
+ * its caller (agx_clear) may hold that batch. */
+void
+agx_win32_sample_positions(struct agx_context *ctx)
+{
+   if (ctx->blitter && ctx->blitter->running)
+      return;
+   struct agx_batch *batch = agx_get_batch(ctx);
+   if (!batch || !batch->initialized)
+      return;
+   unsigned samples = batch->tilebuffer_layout.nr_samples;
+   uint32_t wanted = AgxWin32SamplePositionsWord(
+      samples, agx_win32_sample_count(ctx), ctx->windows_sample_word,
+      agx_default_sample_positions(samples));
+   switch (AgxWin32SamplePositionsStep(batch->initialized, batch->draws,
+                                       batch->uniforms.ppp_multisamplectl, wanted)) {
+   case AGX_WIN32_SAMPLES_REWRITE:
+      batch->uniforms.ppp_multisamplectl = wanted;
+      break;
+   case AGX_WIN32_SAMPLES_SPLIT:
+      agx_flush_batch_for_reason(ctx, batch, "Sample positions");
+      break;
+   default:
+      break;
+   }
+}
+
+'''
     wrapper=signature+'''{
    struct agx_context *ctx = agx_context(pctx);
    AgxWin32AsahiPublishPages(agx_device(pctx->screen));
@@ -380,6 +431,10 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
    ctx->windows_draw_bindings = NULL;
    agx_legalize_feedback_loops(ctx);
    agx_legalize_xfb(ctx);
+   /* Like the legalization, before the application's bindings: it may end
+    * the batch they would join. */
+   if (unlikely(ctx->windows_sample_used) && !ctx->any_faults)
+      agx_win32_sample_positions(ctx);
    bool bound = !ctx->any_faults &&
                 (!bindings || bindings(ctx->windows_draw_bindings_data));
    ctx->windows_draw_bindings = bindings;
@@ -437,7 +492,7 @@ extern int AgxWin32AsahiDrawPhasesOn;
 #define AGX_WIN32_DRAW_PHASE(i) ((void)0)
 #endif
 '''
-    s=s[:decl]+phase_decl+signature.rstrip()+';\n'+renamed+drawbody+'\n'+wrapper+s[b:]
+    s=s[:decl]+phase_decl+signature.rstrip()+';\n'+renamed+drawbody+'\n'+sample_positions+wrapper+s[b:]
     # A graphics GS batch temporarily owns the real CDM encoder. Switch the
     # active capture scope only around the upstream preraster launches.
     a,b=function(s,'agx_launch_gs_prerast');part=s[a:b]
@@ -778,6 +833,11 @@ agx_flush(struct pipe_context *pctx,''')
     * retire it). A clear it skips touches no state. */
    if (!ctx->any_faults && unlikely(!agx_render_condition_check(ctx)))
       return;
+   /* The draw this clear precedes may have other sample positions. The batch
+    * must end here: agx_clear holds it across its slow clears' draws and
+    * writes the fast ones into it afterwards. */
+   if (unlikely(ctx->windows_sample_used) && !ctx->any_faults)
+      agx_win32_sample_positions(ctx);
    if (ctx->any_faults || !shape || !color_ok || !depth_ok || !stencil_ok ||
        !color || scissor_state) { ctx->any_faults = true; return; }
    struct agx_batch *batch = agx_get_batch(ctx);

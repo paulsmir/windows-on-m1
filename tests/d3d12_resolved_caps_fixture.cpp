@@ -40,6 +40,7 @@ static bool ShaderModel6Enabled(){return sm6;}
 static int RovEnabled(){return 0;}
 static int MinPrecisionCaps(){return D3D12DDI_SHADER_MIN_PRECISION_NONE;} /* M16 default */
 static int ConservativeRasterEnabled(){return 0;}
+static int SamplePositionsEnabled(){return 0;}
 static int ProfileLevel(){return kProfileLevel;}
 static int LayerViewportFromAnyShader(){return 1;}
 static int Int64OpsEnabled(){return 1;}
