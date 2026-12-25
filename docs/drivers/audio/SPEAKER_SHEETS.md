@@ -839,8 +839,8 @@ Report left and right separately. No step after part B, whatever it shows.
 ## S-FIRST: 0.1.12.29, from the silent proof to the first sound
 
 Order of the acting architect, 2026-12-25, after EXP3314 (S-RING, part A4). 0.1.12.29 moves the audio window to 0x400000, away
-from the SIO firmware. Part 1 is silent and needs nobody. **Part 2 is closed until Pavel's own yes, given in the chat of the bench
-session, with Pavel at the machine.** Not run yet.
+from the SIO firmware. Part 1 is silent and needs nobody; **it passed in EXP3318.** **Part 2 is closed until Pavel's own yes, given in the chat of the bench
+session, with Pavel at the machine.** Part 2 has not run.
 
 | Slots | Device address |
 |---|---|
@@ -892,6 +892,22 @@ headphone endpoint muted, 10 s tone on the headphones. Pass: `StreamRcptTx` with
 **What the headphones play is not proven at 0x400000.** The silent run shows that the DMA runs, not that the right data arrives: the wrong
 data at 0x200000 caused no DART fault either. Only when Pavel offers: the first playback with the **headset off the ears**, lowest
 level, a known tone (1 kHz). On the ears only after that tone is clean.
+
+**Result of part 1 (EXP3318, 2026-12-25, 19:18 to 19:23Z, one boot, all muted): PASSED.** V fundamental in LSB peak:
+
+| Run | Left | Right | Ring | SIO firmware bytes |
+|---|---|---|---|---|
+| 1, tone | 0.2177 | 0.2207 | NOTHING REPEATS | not found |
+| 2, tone after device restarts | 0.2137 | 0.2254 | NOTHING REPEATS | not found |
+| 3, zeros after device restarts | 0.0156 | 0.0040 | NOTHING REPEATS | not found |
+
+- All runs: WORDS CORRECT in runs 1 and 2, `or` = 0 in run 3, S-DMA ADDRESSES EQUAL, S-DART NO FAULT, one grant and one drop, no amplifier fault,
+  no violation, no expiry. "Not found": the firmware words reach at most 4.2 sigma, as much as chance; in EXP3312 and EXP3314 it was 12.6 to 17.5.
+- Run 2 has one `SpkPcmRcpt` jump. It lies in the last completed chunk (2251), 160 frames before its end: the player had stopped, and the end
+  of the tone meets older data in the ring. It can only click at the end of a stream. A jump at any **other** completion is a finding.
+- **Headphone path:** all stream steps status 0, 377 completions in 10 s = 48000 frames per second, `admacErrors=0`. What it plays stays unproven.
+  Its Windows volume stood at **0 dB, the maximum** (muted): before anybody listens, set the lowest level first.
+- **Microphone:** not tested.
 
 ### Part 2: audible steps, each with Pavel's own yes for that step
 
