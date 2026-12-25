@@ -9,12 +9,14 @@
 param(
   [Parameter(Mandatory = $true)][string]$Out,
   [Parameter(Mandatory = $true)][int]$PackageBuild,
-  [string]$Definitions = $PSScriptRoot,
+  [string]$Definitions = '',
   [string]$Name = 'AppleAgxRenderAdmissionUmd.dll'
 )
 $ErrorActionPreference = 'Stop'
 if ($env:VSCMD_ARG_TGT_ARCH -ne 'arm64') { throw 'run inside VsDevCmd -arch=arm64' }
 $here = $PSScriptRoot
+# Windows PowerShell 5.1 with -File leaves $PSScriptRoot empty in a parameter default
+if (!$Definitions) { $Definitions = $here }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $dll = Join-Path $Out $Name
 # Native tools report through stderr and exit codes; judge the exit codes.
