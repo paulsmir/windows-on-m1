@@ -586,6 +586,7 @@ HRESULT AgxD3d12OwnerCreateGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAP
                                     AGX_D3D12_GRAPHICS *Graphics);
 void AgxD3d12OwnerDestroyGraphics(AGX_D3D12_OWNER *Owner, AGX_D3D12_GRAPHICS *Graphics);
 #define AGX_D3D12_VB_SLOTS 16
+#define AGX_D3D12_VIEWPORTS 16
 typedef struct {
   AGX_D3D12_GRAPHICS *Pipeline;
   unsigned NumRtvs;
@@ -601,6 +602,11 @@ typedef struct {
   } Dsv;
   float Viewport[6]; /* TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth */
   RECT Scissor;
+  /* viewports and scissors 1..MoreViewportCount (SV_ViewportArrayIndex), in
+   * Viewport's layout; 0 and NULL with one viewport */
+  unsigned MoreViewportCount;
+  const float (*MoreViewports)[6];
+  const RECT *MoreScissors;
   unsigned Topology; /* D3D_PRIMITIVE_TOPOLOGY (C37: 33..64 = 1..32 control point patch lists) */
   struct {
     const AGX_D3D12_BUFFER *Buffer; /* NULL = unbound */

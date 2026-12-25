@@ -173,7 +173,8 @@ class NativeOwner(unittest.TestCase):
         self.assertIn('&graphics->VsBindings', create)
         self.assertIn('&graphics->PsBindings', create)
         draw = body(text, 'extern "C" HRESULT AgxD3d12OwnerDraw(')
-        self.assertIn('viewport.scale[1] = -hh;', draw)
+        self.assertIn('d3d_viewport(draw->Viewport)', draw)
+        self.assertIn('viewport.scale[1] = -hh;', body(text, 'static struct pipe_viewport_state d3d_viewport('))
         self.assertIn('elements[r].src_stride = draw->Vb[slot].Stride;', draw)
         self.assertIn('->draw_vbo(', draw)
         # C6c: per-stage constant buffers / SRVs bound before draw_vbo and

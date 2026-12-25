@@ -130,6 +130,7 @@ struct AGX_D3D12_OWNER {
   uint32_t HeapTables[AGX_D3D12_HEAP_STAGES][4 * AGX_D3D12_HEAP_RANGES + DXBC_HEAP_SAMPLER_MAP_MAX + 4];
   float TirViewport[4];
   bool TirViewportValid;
+  UINT MoreViewports; /* viewports 1..n the context holds from the last draw */
   /* EXP1829 (Multithreading's shadow pass): a PSO without a pixel shader
    * draws with this empty one -- Asahi always reads the bound FS */
   void *EmptyFs;
@@ -6343,6 +6344,48 @@ static void stream_keep_receipt(AGX_D3D12_OWNER *owner, struct pipe_context *pip
   owner->StreamKeepDropped = v[2];
   receipt("measure-d3d12-stream-keep", S_OK, 1u, v[0], v[1], v[2], v[3]);
 }
+/* A D3D viewport (TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth) as
+ * Gallium's transform: y flipped, half-z. */
+static struct pipe_viewport_state d3d_viewport(const float v[6]) {
+  struct pipe_viewport_state viewport = {};
+  const float hw = v[2] / 2.0f, hh = v[3] / 2.0f;
+  viewport.scale[0] = hw;
+  viewport.scale[1] = -hh;
+  viewport.scale[2] = v[5] - v[4];
+  viewport.translate[0] = hw + v[0];
+  viewport.translate[1] = hh + v[1];
+  viewport.translate[2] = v[4];
+  viewport.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
+  viewport.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
+  viewport.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
+  viewport.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+  return viewport;
+}
+static struct pipe_scissor_state d3d_scissor(const RECT *rect) {
+  struct pipe_scissor_state scissor = {};
+  scissor.minx = static_cast<uint16_t>(rect->left < 0 ? 0 : rect->left);
+  scissor.miny = static_cast<uint16_t>(rect->top < 0 ? 0 : rect->top);
+  scissor.maxx = static_cast<uint16_t>(rect->right < 0 ? 0 : rect->right);
+  scissor.maxy = static_cast<uint16_t>(rect->bottom < 0 ? 0 : rect->bottom);
+  return scissor;
+}
+/* Viewports 1..15 of a draw; those a previous draw left and this one does not
+ * set become empty. */
+static void set_more_viewports(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
+  struct pipe_viewport_state viewports[AGX_D3D12_VIEWPORTS - 1u];
+  struct pipe_scissor_state scissors[AGX_D3D12_VIEWPORTS - 1u];
+  static const float none[6] = {};
+  static const RECT empty = {};
+  const UINT set = draw->MoreViewportCount < AGX_D3D12_VIEWPORTS - 1u ? draw->MoreViewportCount : AGX_D3D12_VIEWPORTS - 1u;
+  const UINT count = set > owner->MoreViewports ? set : owner->MoreViewports;
+  for (UINT i = 0; i < count; ++i) {
+    viewports[i] = d3d_viewport(i < set ? draw->MoreViewports[i] : none);
+    scissors[i] = d3d_scissor(i < set ? &draw->MoreScissors[i] : &empty);
+  }
+  owner->Context->set_viewport_states(owner->Context, 1, count, viewports);
+  owner->Context->set_scissor_states(owner->Context, 1, count, scissors);
+  owner->MoreViewports = set;
+}
 
 extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRAW *draw) {
   OwnerLock lock(owner);
@@ -6465,25 +6508,12 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
   if (!count && !owner->EmptyVelems) return E_OUTOFMEMORY;
   pipe->bind_vertex_elements_state(pipe, count ? graphics->Velems : owner->EmptyVelems);
   pipe->set_vertex_buffers(pipe, vb_count, buffers);
-  struct pipe_viewport_state viewport = {};
   const float hw = draw->Viewport[2] / 2.0f, hh = draw->Viewport[3] / 2.0f;
-  viewport.scale[0] = hw;
-  viewport.scale[1] = -hh;
-  viewport.scale[2] = draw->Viewport[5] - draw->Viewport[4];
-  viewport.translate[0] = hw + draw->Viewport[0];
-  viewport.translate[1] = hh + draw->Viewport[1];
-  viewport.translate[2] = draw->Viewport[4];
-  viewport.swizzle_x = PIPE_VIEWPORT_SWIZZLE_POSITIVE_X;
-  viewport.swizzle_y = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Y;
-  viewport.swizzle_z = PIPE_VIEWPORT_SWIZZLE_POSITIVE_Z;
-  viewport.swizzle_w = PIPE_VIEWPORT_SWIZZLE_POSITIVE_W;
+  const struct pipe_viewport_state viewport = d3d_viewport(draw->Viewport);
   pipe->set_viewport_states(pipe, 0, 1, &viewport);
-  struct pipe_scissor_state scissor = {};
-  scissor.minx = static_cast<uint16_t>(draw->Scissor.left < 0 ? 0 : draw->Scissor.left);
-  scissor.miny = static_cast<uint16_t>(draw->Scissor.top < 0 ? 0 : draw->Scissor.top);
-  scissor.maxx = static_cast<uint16_t>(draw->Scissor.right < 0 ? 0 : draw->Scissor.right);
-  scissor.maxy = static_cast<uint16_t>(draw->Scissor.bottom < 0 ? 0 : draw->Scissor.bottom);
+  const struct pipe_scissor_state scissor = d3d_scissor(&draw->Scissor);
   pipe->set_scissor_states(pipe, 0, 1, &scissor);
+  if (draw->MoreViewportCount || owner->MoreViewports) set_more_viewports(owner, draw);
   struct pipe_blend_color blend_color = {};
   for (unsigned i = 0; i < 4; ++i) blend_color.color[i] = draw->BlendFactor[i];
   pipe->set_blend_color(pipe, &blend_color);
