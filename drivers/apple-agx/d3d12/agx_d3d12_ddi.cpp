@@ -2547,12 +2547,14 @@ static HRESULT CreateReservedTexture(AgxD3d12Device *device, AgxD3d12Heap *heap,
     return hr;
 }
 #endif
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 /* The D3D10/11 frontend's switch (agx_d3d10_windows.cpp); read only when a
  * half-float PRIMARY buffer is created. */
 static bool FloatBackBuffers() {
     char value[4] = {};
     return !(GetEnvironmentVariableA("APPLE_AGX_D3D_BACK_BUFFER_FORMATS", value, sizeof(value)) == 1 && value[0] == '0');
 }
+#endif
 
 static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATEHEAP_0001 *heap_arg,
                                               D3D12DDI_HHEAP heap_handle, D3D12DDI_HRTRESOURCE runtime_resource,
