@@ -20,6 +20,9 @@
 #define ADMISSION_ALLOCATION_DISPLAY_PITCH_ALIGNMENT 64u
 /* D3DKMDT_GDISURFACE_TEXTURE (d3dkmdt.h); allocation_windows.c C_ASSERTs it. */
 #define ADMISSION_ALLOCATION_TYPE_GDI_TEXTURE 1u
+/* D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE, _LOOKUPTABLE (C_ASSERTed there). */
+#define ADMISSION_ALLOCATION_TYPE_GDI_STAGING_CPUVISIBLE 2u
+#define ADMISSION_ALLOCATION_TYPE_GDI_LOOKUPTABLE 4u
 /* D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE: the surface dxgkrnl creates for
  * a redirected (blt-model) present, copies the back buffer into through
  * DxgkDdiPresent and locks for win32k. It is not a GDI surface, so its Type
@@ -31,6 +34,7 @@
 #define ADMISSION_ALLOCATION_FORMAT_X8R8G8B8 22u
 #define ADMISSION_ALLOCATION_FORMAT_A8B8G8R8 32u
 #define ADMISSION_ALLOCATION_FORMAT_X8B8G8R8 33u
+#define ADMISSION_ALLOCATION_FORMAT_A8 28u
 
 typedef struct _ADMISSION_ALLOCATION_DESCRIPTION {
   unsigned int Magic;
@@ -68,6 +72,11 @@ typedef struct _ADMISSION_ALLOCATION_DESCRIPTION {
  * never by size, format or name. Such a surface is linear and shareable as
  * before, but never scanned out. A v4 flag; a written primary has none. */
 #define ADMISSION_PRESENT_RESOURCE_POOL 4u
+/* A GDI surface (D3DKMDT_STANDARDALLOCATION_GDISURFACE) the KMD described
+ * itself with Wom1GdiAccel=1. Its creation data has no other way to tell a
+ * window's GDI texture from the shared primary: both are Type 1. A v4 flag;
+ * never a written primary, never converted. */
+#define ADMISSION_PRESENT_RESOURCE_GDI 8u
 typedef struct _ADMISSION_PRESENT_RESOURCE_DATA {
   unsigned int Magic, Version, Bytes, Flags, Format;
   /* DXGI_DDI_PRIMARY_DESC.ModeDesc.RefreshRate of a primary; 0/0 otherwise. */
@@ -80,6 +89,14 @@ int AdmissionAllocationPresentStaging(
     const ADMISSION_ALLOCATION_DESCRIPTION *Description);
 int AdmissionPresentResourceDataValid(
     const ADMISSION_PRESENT_RESOURCE_DATA *Data);
+/* The resource data of a GDI surface, and the description made ready for
+ * the openers: Size rounded up to 128 bytes, the cache line to which the
+ * Mesa layout of a linear texture is padded (Pitch does not change). The
+ * surfaces the CPU never sees ask for the pool, not for the scan-out reserve.
+ * 0: no GDI surface type (1..4), or a format this driver has no
+ * DXGI_FORMAT for. */
+int AdmissionGdiSurfaceResource(ADMISSION_ALLOCATION_DESCRIPTION *Description,
+                                ADMISSION_PRESENT_RESOURCE_DATA *Data);
 /* The DxgkDdiDescribeAllocation RefreshRate: the created-with rate, or 0/1. */
 void AdmissionPresentResourceRefreshRate(
     const ADMISSION_PRESENT_RESOURCE_DATA *Data, unsigned int *Numerator,
