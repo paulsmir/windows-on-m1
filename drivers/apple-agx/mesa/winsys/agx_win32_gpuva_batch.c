@@ -65,17 +65,6 @@ _Static_assert(offsetof(struct drm_asahi_cmd_compute,ts)==
                offsetof(APPLE_AGX_G4_NATIVE_COMPUTE,Timestamps), "compute timestamps");
 _Static_assert(offsetof(APPLE_AGX_G4_COMPUTE_ENVELOPE,Native)==
                sizeof(APPLE_AGX_G4_PRIVATE_HEADER_COMPUTE), "compute envelope layout");
-/* The UMD bridge marks at most this many written allocations per submission
- * (ADMISSION_UMD_WRITTEN_LIMIT in umd_gpuva_windows.c submit). EXP1851: 16
- * (the WDK's written-primaries bound) refused a D3D12 compute batch with the
- * frame's dispatches; only direct displayable slots count as primaries.
- * EXP1994 RC73B: 128 refused one compute batch writing 128 UAV buffers, the
- * readback copy target and the timestamp (130; reject-batch {3, line of the
- * writer add_written in AgxWin32AsahiBatchFinishCompute}). The list is only
- * the UMD's CPU-copy refresh set (distinct active slots, no WDK bound); 1024
- * entries are 8 KiB of stack per submission. */
-#define AGX_G4_WRITTEN_LIMIT 1024u
-
 typedef struct {
   struct agx_bo *Command;
   struct agx_bo *Timestamp;
@@ -783,21 +772,25 @@ static int add_bo(AGX_WIN32_ASAHI_BACKEND *b,
 }
 
 /* A BO the batch writes, for the UMD's CPU-copy refresh; a virtual BO
- * (C53 B1) marks its backing BOs. */
+ * (C53 B1) marks its backing BOs. Every written BO is also a reference of the
+ * submission, so the written list has the room of the reference list and no
+ * limit of its own (16, then 128, then 1024 entries each refused a batch or
+ * could: EXP1851, EXP1994). Only direct displayable slots are the WDK's
+ * written primaries; the UMD bounds those. */
 static int add_written(AGX_WIN32_ASAHI_BACKEND *b,const AGX_WIN32_GPUVA_BO **written,
-                       unsigned *written_count,struct agx_bo *bo) {
+                       unsigned *written_count,unsigned limit,struct agx_bo *bo) {
   const AGX_WIN32_GPUVA_BO *mapped=AgxWin32AsahiGpuvaBo(b,bo);
   unsigned duplicate=0;
   if(!mapped) return 0;
   for(unsigned j=0;j<*written_count;++j)
     if(written[j]==mapped) duplicate=1;
   if(!duplicate) {
-    if(*written_count==AGX_G4_WRITTEN_LIMIT) return 0;
+    if(*written_count==limit) return 0;
     written[(*written_count)++]=mapped;
   }
   for(unsigned i=0,n=AgxWin32AsahiVirtualBackingCount(bo);i<n;++i) {
     struct agx_bo *backing=AgxWin32AsahiVirtualBacking(bo,i);
-    if(!AgxWin32AsahiIsTileScratch(b,backing) && !add_written(b,written,written_count,backing))
+    if(!AgxWin32AsahiIsTileScratch(b,backing) && !add_written(b,written,written_count,limit,backing))
       return 0;
   }
   return 1;
@@ -1036,7 +1029,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
   AGX_WIN32_ASAHI_BACKEND *b=backend(batch);
   AGX_G4_BATCH *g=capsule(batch);
   const AGX_WIN32_GPUVA_BO **refs=NULL;
-  const AGX_WIN32_GPUVA_BO *written[AGX_G4_WRITTEN_LIMIT]={0};
+  const AGX_WIN32_GPUVA_BO **written=NULL; /* second half of refs */
   unsigned written_count=0;
   unsigned count=0,limit;
   size_t pool_count, pipeline_count;
@@ -1194,10 +1187,11 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
     private_bytes=with_compute->Header.V3.V2.Base.HeaderBytes+
         packet.Header.V2.Base.CommandBytes;
   }
-  refs=calloc(limit,sizeof(*refs));
+  refs=calloc(limit,2u*sizeof(*refs));
   if(!refs) { fail_site=__LINE__; goto fail; }
+  written=refs+limit;
   if(!add_bo(b,refs,&count,limit,g->Timestamp) ||
-     !add_written(b,written,&written_count,g->Timestamp) ||
+     !add_written(b,written,&written_count,limit,g->Timestamp) ||
      !add_bo(b,refs,&count,limit,g->Command) ||
      !add_bo(b,refs,&count,limit,batch->vdm.bo) ||
      !add_bo(b,refs,&count,limit,agx_screen(batch->ctx->base.screen)->rodata) ||
@@ -1220,7 +1214,10 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
       unsigned duplicate=0;
       for(unsigned j=0;j<written_count;++j)
         if(written[j]==mapped) duplicate=1;
-      if(!duplicate) written[written_count++]=mapped;
+      if(!duplicate) {
+        if(written_count==limit) { fail_site=__LINE__; goto fail; }
+        written[written_count++]=mapped;
+      }
     }
   }
   if(batch->key.zsbuf.texture) {
@@ -1239,7 +1236,10 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
       unsigned duplicate=0;
       for(unsigned j=0;j<written_count;++j)
         if(written[j]==mapped) duplicate=1;
-      if(!duplicate) written[written_count++]=mapped;
+      if(!duplicate) {
+        if(written_count==limit) { fail_site=__LINE__; goto fail; }
+        written[written_count++]=mapped;
+      }
     }
   }
   int handle;
@@ -1252,7 +1252,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
      * writer of, as for a G2 compute batch, so the UMD refreshes their CPU
      * copies after the job. */
     if(compute && agx_writer_get(batch->ctx,(unsigned)handle)==batch) {
-      if(!add_written(b,written,&written_count,referenced)) { fail_site=__LINE__; goto fail; }
+      if(!add_written(b,written,&written_count,limit,referenced)) { fail_site=__LINE__; goto fail; }
     }
   }
   util_dynarray_foreach(&batch->pool.bos,struct agx_bo *,bo) {
@@ -1314,7 +1314,7 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   AGX_WIN32_ASAHI_BACKEND *b=backend(batch);
   AGX_G4_BATCH *g=capsule(batch);
   const AGX_WIN32_GPUVA_BO **refs=NULL;
-  const AGX_WIN32_GPUVA_BO *written[AGX_G4_WRITTEN_LIMIT]={0};
+  const AGX_WIN32_GPUVA_BO **written=NULL; /* second half of refs */
   unsigned written_count=0,count=0,limit;
   size_t pool_count,pipeline_count;
   APPLE_AGX_G4_COMPUTE_ENVELOPE envelope;
@@ -1378,13 +1378,14 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
   if(!cpu || !AppleAgxG4ComposeHeaderCompute(&envelope.Header,
       g->Command->va->addr,command_bytes,&preemption)) { fail_site=__LINE__; goto fail; }
   memcpy(cpu,&envelope.Native,command_bytes);
-  refs=calloc(limit,sizeof(*refs));
+  refs=calloc(limit,2u*sizeof(*refs));
   if(!refs) { fail_site=__LINE__; goto fail; }
+  written=refs+limit;
 #ifdef _MSC_VER
   AgxWin32PrivateOnlyBegin(&b->PrivateOnly); /* C2a: every add_bo below counts */
 #endif
   if(!add_bo(b,refs,&count,limit,g->Timestamp) ||
-     !add_written(b,written,&written_count,g->Timestamp) ||
+     !add_written(b,written,&written_count,limit,g->Timestamp) ||
      !add_bo(b,refs,&count,limit,g->Command) ||
      !add_bo(b,refs,&count,limit,batch->cdm.bo) ||
      !add_bo(b,refs,&count,limit,g->Preemption) ||
@@ -1398,7 +1399,7 @@ int AgxWin32AsahiBatchFinishCompute(struct agx_batch *batch,
     if(!referenced || !add_bo(b,refs,&count,limit,referenced))
       { fail_site=__LINE__; goto fail; }
     if(agx_writer_get(batch->ctx,(unsigned)handle)==batch) {
-      if(!add_written(b,written,&written_count,referenced)) { fail_site=__LINE__; goto fail; }
+      if(!add_written(b,written,&written_count,limit,referenced)) { fail_site=__LINE__; goto fail; }
     }
   }
   util_dynarray_foreach(&batch->pool.bos,struct agx_bo *,bo) {

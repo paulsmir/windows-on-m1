@@ -66,7 +66,6 @@ typedef uintptr_t ULONG_PTR; typedef void *HANDLE;
 #define ZeroMemory(p,n) memset((void*)(p),0,(n))
 #define APPLE_AGX_GPUVA_WINSYS 1
 #define ADMISSION_UMD_IN_FLIGHT_SETS 4u
-#define ADMISSION_UMD_WRITTEN_LIMIT 64u
 #define ADMISSION_UMD_VA_ALIAS_INITIAL 4u
 #define ADMISSION_UMD_SOURCE_HOLD_LIMIT 2u
 #define ADMISSION_UMD_SCREEN_FENCE_LIMIT 2u

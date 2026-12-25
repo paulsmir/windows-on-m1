@@ -362,7 +362,6 @@ static int transfer_held(ADMISSION_UMD_DEVICE *,bool) {return 1;}
 static int g4_preflight(ADMISSION_UMD_DEVICE *,uint64_t,uint32_t,const void *,uint32_t) {return 1;}
 static int finish_submission(ADMISSION_UMD_DEVICE *,uint64_t n,UINT,uint64_t *f) {*f=n;return 1;}
 #define D3DDDI_MAX_WRITTEN_PRIMARIES 16u
-#define ADMISSION_UMD_WRITTEN_LIMIT 128u
 static void AdmissionUmdScreenCpuAccessSnapshot(ADMISSION_UMD_DEVICE *,HRESULT,UINT) {}
 static void AdmissionUmdVaRecordDeallocate(const void *,ULONGLONG,ULONGLONG,ULONGLONG,HRESULT) {}
 @@UMD@@
