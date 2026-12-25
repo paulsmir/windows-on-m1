@@ -22,6 +22,7 @@
 #include "apple_agx_vsync.h"
 #include "apple_agx_g3_private_abi.h"
 #include "apple_agx_g3_private_failure.h"
+#include "apple_agx_core_topology.h"
 #include "apple_agx_g3_private_storage.h"
 #include "apple_agx_g3_tvb.h"
 #include "apple_agx_render_manager.h"
@@ -495,7 +496,7 @@ typedef struct { unsigned State; ADMISSION_RENDER_PACKET_DESCRIPTION Description
 #define ADMISSION_CPU_PACKET_GDI 4u
 typedef struct { ULONG Kind,Bytes; struct { ADMISSION_GDI_SUBMISSION Gdi; } Data; } ADMISSION_CPU_PACKET;
 #endif
-struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid,GdiAccel; LONG RenderDpcFence,SchedulerDpcPending; DXGKRNL_INTERFACE Interface; void *GpuvaG3State; BOOLEAN Started;
+struct _ADMISSION_CONTEXT { REPLAY_PACKET RenderPacket; BOOLEAN InterfaceValid,GdiAccel; ULONG GpuIdRegisters[5]; LONG RenderDpcFence,SchedulerDpcPending; DXGKRNL_INTERFACE Interface; void *GpuvaG3State; BOOLEAN Started;
   PDEVICE_OBJECT PhysicalDeviceObject; ADMISSION_CONTEXT *ObjectAdapter;
   volatile LONG G3CopyQueryFailureClaim;
   ULONG G3CopyQueryFailurePredicate,G3CopyQueryFailureStatus;

@@ -792,7 +792,8 @@ static NTSTATUS AdmissionG3PreparePrivateStorageObserved(ADMISSION_G3_PROCESS *p
   /* P2a: raise (never lower) this process's limit to what this render asks
    * for its in-flight window; the pool enforces it and the reserve. */
   (void)AppleAgxG3PrivateRaiseOwnerLimit(&process->State->PrivatePool,
-      process->Graph.ProcessId, AppleAgxG3PrivateSceneLimitUnits(render, NULL));
+      process->Graph.ProcessId, AppleAgxG3PrivateSceneLimitUnits(render,
+          process->State->PrivatePool.Clusters, NULL));
   if (!AppleAgxG3PrivatePrepareObserved(&process->State->PrivatePool,
       process->Graph.ProcessId, view.CpuAddress, process->PrivateVa, render,
       manager, scene, diagnostic)) return STATUS_INSUFFICIENT_RESOURCES;
@@ -961,7 +962,8 @@ static ADMISSION_G3_PRIVATE_SCENE *AdmissionG3PrivateCachedScene(
   render.Layers=1;render.Samples=1;
   for (s=p->PrivateScenes;s;s=s->Next) {
     if (!s->Cached || (HANDLE)s->Context!=context) continue;
-    fit=AppleAgxG3PrivateSceneFits(&s->Storage,&render,p->PrivateManager.Blocks);
+    fit=AppleAgxG3PrivateSceneFits(&s->Storage,&render,p->PrivateManager.Blocks,
+        p->State->PrivatePool.Clusters);
     if (!fit || (fit==2u && !p->Graph.JobInFlight)) continue;
     for (bytes=0ULL,i=0u;i<6u;++i) bytes+=s->Storage.Extents[i].Bytes;
     if (!best || fit<best_fit || (fit==best_fit && (bytes<best_bytes ||
@@ -3403,6 +3405,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
         KeQueryInterruptTime()-(deadline-3000ULL*10000ULL);
   }
   pressureBefore=state->PrivatePressure[1];
+  state->PrivatePool.Clusters=AppleAgxSgxClusters(adapter->GpuIdRegisters[2]);
   if (!p || p->Poisoned || p->Graph.Uncertain) {PRIVATE_CAPTURE(1u,~0u,NULL);goto Done;}
   /* Compare handles against attached objects before dereferencing them. */
   for (context=p->Contexts;context && (HANDLE)context!=args->hContext;
@@ -3496,7 +3499,7 @@ NTSTATUS AdmissionGpuvaG3PrivateEscape(ADMISSION_CONTEXT *adapter,
   render.WidthPx=(USHORT)q.Width;render.HeightPx=(USHORT)q.Height;
   render.UtileWidthPx=(UCHAR)q.UtileWidth;render.UtileHeightPx=(UCHAR)q.UtileHeight;
   render.Layers=1;render.Samples=1;
-  if (!AppleAgxG4ProcessRequiredBytes(&render,required)) {PRIVATE_CAPTURE(8u,~0u,NULL);goto Done;}
+  if (!AppleAgxG4SceneRequiredBytes(&render,state->PrivatePool.Clusters,required)) {PRIVATE_CAPTURE(8u,~0u,NULL);goto Done;}
   if (q.Operation==APPLE_AGX_G3_PRIVATE_ACQUIRE) {
     ADMISSION_G3_PRIVATE_SCENE *s;
     UINT cached=0u,same_context=0u;
@@ -4398,6 +4401,9 @@ static BOOLEAN AdmissionG4PrivateGeometry(ADMISSION_G3_PRIVATE_SCENE *scene,
       r.UtileWidthPx==scene->Geometry.UtileWidthPx &&
       r.UtileHeightPx==scene->Geometry.UtileHeightPx &&
       r.Layers==scene->Geometry.Layers &&
+      AppleAgxG4SceneHoldsRender(&r,
+          ((ADMISSION_G3_PROCESS *)scene->Context->GpuvaG3Process)->State->PrivatePool.Clusters,
+          scene->Storage.Ranges) &&
       RtlCompareMemory(view->Process,scene->Storage.Ranges,sizeof(view->Process))==sizeof(view->Process);
 }
 

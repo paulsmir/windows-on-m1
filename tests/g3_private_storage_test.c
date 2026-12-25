@@ -230,25 +230,26 @@ int main(void) {
       APPLE_AGX_G4_NATIVE_RENDER a={0}, b={0};
       a.Layers=a.Samples=1;a.WidthPx=dims[made%count];a.HeightPx=dims[made/count%count];
       a.UtileWidthPx=utiles[made/count/count][0];a.UtileHeightPx=utiles[made/count/count][1];
+      q.Clusters=made&1u; /* unknown, and one */
       if(!AppleAgxG3PrivatePrepare(&q,1,cpu,1ULL<<36,&a,&m,&s)) continue;
-      assert(AppleAgxG3PrivateSceneFits(&s,&a,m.Blocks)==1);
+      assert(AppleAgxG3PrivateSceneFits(&s,&a,m.Blocks,q.Clusters)==1);
       for(unsigned asked=0;asked<count*count*3;++asked) {
         unsigned need[9], ok=1, same=1, fits;
         b.Layers=b.Samples=1;b.WidthPx=dims[asked%count];b.HeightPx=dims[asked/count%count];
         b.UtileWidthPx=utiles[asked/count/count][0];b.UtileHeightPx=utiles[asked/count/count][1];
-        assert(AppleAgxG4ProcessRequiredBytes(&b,need));
+        assert(AppleAgxG4SceneRequiredBytes(&b,q.Clusters,need));
         for(unsigned i=0;i<9;++i) {
           if(s.Ranges[i].Bytes<need[i]) ok=0;
           if(i>=3 && s.Ranges[i].Bytes!=need[i]) same=0;
         }
-        fits=AppleAgxG3PrivateSceneFits(&s,&b,32u);
+        fits=AppleAgxG3PrivateSceneFits(&s,&b,32u,q.Clusters);
         assert(fits==(ok ? same ? 1u : 2u : 0u));++seen[fits];
         if(AppleAgxG4MinTvbBlocks(b.WidthPx,b.HeightPx)>m.Blocks)
-          assert(!AppleAgxG3PrivateSceneFits(&s,&b,m.Blocks));
-        else assert(AppleAgxG3PrivateSceneFits(&s,&b,m.Blocks)==fits);
+          assert(!AppleAgxG3PrivateSceneFits(&s,&b,m.Blocks,q.Clusters));
+        else assert(AppleAgxG3PrivateSceneFits(&s,&b,m.Blocks,q.Clusters)==fits);
       }
-      b.Samples=2;assert(!AppleAgxG3PrivateSceneFits(&s,&b,32u));
-      s.Generation=0;assert(!AppleAgxG3PrivateSceneFits(&s,&a,32u));
+      b.Samples=2;assert(!AppleAgxG3PrivateSceneFits(&s,&b,32u,q.Clusters));
+      s.Generation=0;assert(!AppleAgxG3PrivateSceneFits(&s,&a,32u,q.Clusters));
     }
     assert(seen[0] && seen[1] && seen[2]);
   }
