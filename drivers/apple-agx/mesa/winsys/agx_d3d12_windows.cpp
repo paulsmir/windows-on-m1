@@ -6351,8 +6351,8 @@ static HRESULT bind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
     if (heap_stages[s] == MESA_SHADER_GEOMETRY && owner->TirViewportValid) {
       /* C61C: a wrapped GS reading heap ranges reads the viewport here */
       memcpy(words + DXBC_TIR_GS_HEAP_VIEWPORT_BYTES / 4u, owner->TirViewport, sizeof(owner->TirViewport));
-      const unsigned end = DXBC_TIR_GS_HEAP_VIEWPORT_BYTES + sizeof(owner->TirViewport);
-      if (bytes < end) bytes = end;
+      const unsigned with_viewport = DXBC_TIR_GS_HEAP_VIEWPORT_BYTES + sizeof(owner->TirViewport);
+      if (bytes < with_viewport) bytes = with_viewport;
     }
     struct pipe_constant_buffer table = {};
     table.user_buffer = words;
