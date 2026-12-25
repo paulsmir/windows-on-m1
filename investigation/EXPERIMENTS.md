@@ -112434,3 +112434,12 @@ EXP3293 HARDWARE ACTUAL 2026-12-25T07:59:27Z: 30.0.3123.0 (0bc88ffac) passed its
 - No reset, no 4101, no GPU fault, dwm.exe the same process (1316). Extra run 62.863, peak of the local memory 150 of 311 MiB.
 - Not checked: Portal 2, Counter-Strike. Open and known from EXP3292: the D3D11 device loss at the change to full screen, D3D11On12, 16-bit back buffers.
 Evidence: .local/experiments/EXP3293-std, chain output bench-state/chain3293.out. Verdict: confirmed, 3123 stays bound. No promotion: STANDING stays 3119 until the wake test and the word of the owner.
+
+EXP3294 HARDWARE BEFORE 2026-12-25T07:59:52Z: one short GravityMark run on 3123 with APPLE_AGX_D3D12_GPU_WAIT=0 in the process, in the running boot of EXP3293 (GPU 30.0.3123.0, m1n1 750619fa + Mu 170a91b4).
+HYPOTHESIS: the way back for one process works in 3123: the driver line ends with 0 0 and the speed falls to about 55 frames per second.
+WHY THIS HYPOTHESIS: EXP3289 measured 55.429 without the wait and 62.734 with it on 3122; 3123 only turned the default round.
+SINGLE VARIABLE: APPLE_AGX_D3D12_GPU_WAIT=0 in the environment of the GravityMark process. References: the short runs of EXP3293 in the same boot (62.965, 62.870, 62.765).
+WHAT IS STILL UNKNOWN: whether the exact value 0 reaches the driver in a real program; until now it was shown in the QWAIT probe only.
+CONFIRMED: line 0 0 and less than 58 frames per second. REJECTED: line 1 1, or 0 0 without the loss. FAILURE: reset, 4101, bugcheck, dead desktop.
+RECOVERY: none needed, nothing is changed in Windows; way back for the package is 3122 with the variable at 1. STANDING stays 3119, 3113 only in an emergency.
+Run: experiments/EXP3294-gw0/one.sh, run functions of the sealed kit KIT-STD3123-0bc88ffac. Evidence experiments/EXP3294-gw0/evidence.
