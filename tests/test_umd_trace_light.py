@@ -66,7 +66,8 @@ int main(int argc, char **argv) {
     "measure-d3d12-prepare-present", "measure-present-destroy", "measure-d3d12-wait", "measure-d3d12-wait-path", "measure-d3d12-queue-wait",
     "measure-frame-arm", "measure-d3d12-shader-stats", "measure-d3d12-view-mismatch", "measure-d3d12-clear-rect",
     "measure-d3d12-dropped-call", "measure-d3d12-unbound-root", "measure-d3d12-predication", "measure-d3d12-pso-eager",
-    "measure-d3d12-pass-store", "measure-d3d12-translation"};
+    "measure-d3d12-pass-store", "measure-d3d12-disk-cache", "measure-d3d12-disk-feature", "measure-d3d12-disk-identity",
+    "measure-d3d12-translation"};
   const char *drop[] = {"measure-d3d12-cbv", "measure-d3d12-subresource-info", "measure-d3d12-draw", "measure-umd-submit", "measure-batch-deps",
     "measure-gpu-stages", "measure-d3d12-execute", "measure-d3d12-shader", "measure-d3d12-copy-texture"};
   for (unsigned i = 0; i < ARRAYSIZE(keep); ++i) assert(writes(keep[i], S_OK));

@@ -68,6 +68,7 @@ extern "C" VOID AdmissionUmdDiagnostic(PCSTR Stage, HRESULT Status, const UINT *
 extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
 #include "../mesa/winsys/agx_win32_wait.h"
 #include "../mesa/winsys/agx_win32_shader_stats.h"
+#include "../mesa/winsys/agx_win32_disk_cache.h"
 
 namespace {
 /* D3D12 A3 (EXP1343: OpenAdapter12 returned a NULL driver adapter handle
@@ -720,6 +721,9 @@ static HRESULT APIENTRY GetCaps(D3D12DDI_HADAPTER, const D3D12DDIARG_GETCAPS *ar
 struct AgxD3d12PipelineState;
 struct AgxD3d12Device {
     D3D12DDI_HRTDEVICE runtime;
+    /* the runtime's shader cache, once it enabled the feature (AgxD3d12DiskScope); both or none */
+    PFND3D12DDI_SHADERCACHEGETVALUE_CB_0021 disk_get;
+    PFND3D12DDI_SHADERCACHESTOREVALUE_CB_0021 disk_store;
     const D3D12DDI_CORELAYER_DEVICECALLBACKS_0003 *callbacks;
     const D3DDDI_DEVICECALLBACKS *kernel;
     /* C2: created with the first heap, so device creation is unchanged */
@@ -1721,6 +1725,7 @@ struct AgxD3d12PipelineState {
      * for a worker, else by the first compile under compile_lock */
     UINT prepared;
     HRESULT prepare_result, async_result;
+    void *runtime; /* D3D12DDI_HRTPIPELINESTATE for the shader cache's callbacks, or null */
     AgxD3d12PipelineMaps *maps; /* ASYNC_PSO: set by the creation when a worker gets the pipeline */
     struct AgxD3d12MinmaxVariant *minmax; /* a chain, oldest first */
     UINT minmax_count;
@@ -1826,6 +1831,7 @@ static SIZE_T APIENTRY CalcPrivatePipelineStateSize(D3D12DDI_HDEVICE, const D3D1
 }
 #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
 static void EagerCompilePipeline(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root);
+static thread_local void *t_runtime_pso; /* the pipeline CreatePipelineState0033 is creating */
 static bool AsyncPsoEnabled(); /* APPLE_AGX_D3D12_ASYNC_PSO */
 #endif
 static HRESULT APIENTRY CreatePipelineState(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_PIPELINE_STATE_0001 *arg) {
@@ -6501,8 +6507,89 @@ static bool SplitBeforeTag(UINT tag) {
         if (tags[i] == tag) return true;
     return false;
 }
+/* EXP3286: finished shaders across process runs (agx_win32_disk_cache.h), in
+ * the runtime's cache: D3D12DDI_FEATURE_0021_SHADERCACHING. Read once per
+ * process: APPLE_AGX_D3D12_DISK_CACHE=1 offers the feature, anything else
+ * offers none and changes nothing. Receipts: measure-d3d12-disk-feature
+ * {1 asked | 2 versions asked | 3 enabled | 4 callbacks, detail};
+ * measure-d3d12-disk-cache {AGX_WIN32_DISK_WORDS words, last HRESULT of a get
+ * that failed, of a store that failed, us in the callbacks} every 32 calls and
+ * at the first; measure-d3d12-disk-identity. */
+static bool DiskCacheEnabled() {
+    static volatile LONG state; /* 0 unread, 1 on, 2 off */
+    LONG value = state;
+    if (!value) {
+        char flag[2] = {};
+        value = GetEnvironmentVariableA("APPLE_AGX_D3D12_DISK_CACHE", flag, sizeof(flag)) == 1 && flag[0] == '1' ? 1 : 2;
+        InterlockedExchange(&state, value);
+    }
+    return value == 1;
+}
+static volatile LONG disk_get_error, disk_store_error, disk_us, disk_calls;
+/* While it lives, this thread's compile of `pso` may use the runtime's cache.
+ * No driver lock may be held where it ends: the stores happen there. */
+struct AgxD3d12DiskScope {
+    AgxD3d12Device *device;
+    AgxD3d12PipelineState *pso;
+    agx_win32_disk_runtime runtime;
+    agx_win32_disk_scope scope;
+    bool on;
+    AgxD3d12DiskScope(AgxD3d12Device *device_, AgxD3d12PipelineState *pso_)
+        : device(device_), pso(pso_), runtime{Get, Store, this}, scope{},
+          on(device->disk_get && pso->runtime && AgxD3d12OwnerDiskIdentity(static_cast<AGX_D3D12_OWNER *>(device->owner))) {
+        if (on) agx_win32_disk_scope_begin(&scope, &runtime);
+    }
+    ~AgxD3d12DiskScope() {
+        if (on) agx_win32_disk_scope_end(&scope);
+    }
+    AgxD3d12DiskScope(const AgxD3d12DiskScope &) = delete;
+    AgxD3d12DiskScope &operator=(const AgxD3d12DiskScope &) = delete;
+    static void Done(HRESULT hr, volatile LONG *error, const LARGE_INTEGER &start) {
+        LARGE_INTEGER end = {}, frequency = {};
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        if (frequency.QuadPart)
+            InterlockedExchangeAdd(&disk_us, static_cast<LONG>((end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart));
+        if (FAILED(hr)) InterlockedExchange(error, static_cast<LONG>(hr));
+        if (InterlockedIncrement(&disk_calls) % 32 != 1) return;
+        uint32_t words[AGX_WIN32_DISK_WORDS] = {};
+        agx_win32_disk_stats(words);
+        UINT receipt[AGX_WIN32_DISK_WORDS + 3] = {};
+        for (UINT i = 0; i < AGX_WIN32_DISK_WORDS; ++i) receipt[i] = words[i];
+        receipt[AGX_WIN32_DISK_WORDS] = static_cast<UINT>(disk_get_error);
+        receipt[AGX_WIN32_DISK_WORDS + 1] = static_cast<UINT>(disk_store_error);
+        receipt[AGX_WIN32_DISK_WORDS + 2] = static_cast<UINT>(disk_us);
+        AdmissionUmdDiagnostic("measure-d3d12-disk-cache", S_OK, receipt, ARRAYSIZE(receipt));
+    }
+    static int Get(void *user, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size) {
+        const auto *self = static_cast<const AgxD3d12DiskScope *>(user);
+        D3D12DDI_SHADERCACHE_HASH precomputed;
+        static_assert(sizeof(precomputed) == 16);
+        memcpy(&precomputed, hash, sizeof(precomputed));
+        SIZE_T size = *value_size;
+        LARGE_INTEGER start = {};
+        QueryPerformanceCounter(&start);
+        const HRESULT hr = self->device->disk_get(self->device->runtime, D3D12DDI_HRTPIPELINESTATE{self->pso->runtime},
+                                                  &precomputed, key, key_size, value, &size);
+        Done(hr, &disk_get_error, start);
+        *value_size = size;
+        return SUCCEEDED(hr) ? 0 : 1;
+    }
+    static int Store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size) {
+        const auto *self = static_cast<const AgxD3d12DiskScope *>(user);
+        D3D12DDI_SHADERCACHE_HASH precomputed;
+        memcpy(&precomputed, hash, sizeof(precomputed));
+        LARGE_INTEGER start = {};
+        QueryPerformanceCounter(&start);
+        const HRESULT hr = self->device->disk_store(self->device->runtime, D3D12DDI_HRTPIPELINESTATE{self->pso->runtime},
+                                                    &precomputed, key, key_size, value, value_size);
+        Done(hr, &disk_store_error, start);
+        return SUCCEEDED(hr) ? 0 : 1;
+    }
+};
 static HRESULT EagerCompileNow(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
     const bool compute = pso->cs_dwords != 0;
+    AgxD3d12DiskScope disk(device, pso);
     LARGE_INTEGER frequency = {}, start = {}, end = {};
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&start);
@@ -6552,6 +6639,7 @@ static UINT PsoMicroseconds(UINT64 from, UINT64 to) {
 static HRESULT MapPipeline(AgxD3d12Device *device, AgxD3d12PipelineState *pso) {
     AgxD3d12PipelineMaps *maps = pso->maps;
     if (InterlockedCompareExchange(&maps->done, 0, 0)) return maps->result;
+    AgxD3d12DiskScope disk(device, pso);
     AcquireSRWLockExclusive(&maps->lock);
     if (!InterlockedCompareExchange(&maps->done, 0, 0)) {
         auto *owner = static_cast<AGX_D3D12_OWNER *>(device->owner);
@@ -6632,6 +6720,7 @@ static bool AsyncPsoSubmit(AgxD3d12Device *device, AgxD3d12PipelineState *pso, c
 static void EagerCompilePipeline(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
     if (!device || !pso || !root || !device->owner || !EagerPsoEnabled()) return;
     if (!pso->cs_dwords && !pso->vs_dwords) return;
+    pso->runtime = t_runtime_pso;
     if (AsyncPsoSubmit(device, pso, root)) return;
     (void)EagerCompileNow(device, pso, root);
 }
@@ -10020,10 +10109,18 @@ static SIZE_T APIENTRY CalcPrivatePipelineStateSize0033(D3D12DDI_HDEVICE device,
 }
 static HRESULT APIENTRY CreatePipelineState0033(D3D12DDI_HDEVICE device,
     const D3D12DDIARG_CREATE_PIPELINE_STATE_0033 *arg, D3D12DDI_HPIPELINESTATE destination,
-    D3D12DDI_HRTPIPELINESTATE) {
+    D3D12DDI_HRTPIPELINESTATE runtime) {
     D3D12DDIARG_CREATE_PIPELINE_STATE_0010 legacy = {};
     if (!ProjectR3PipelineState(arg, &legacy)) return E_INVALIDARG;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    t_runtime_pso = runtime.handle;
+    const HRESULT hr = CreatePipelineState0010(device, &legacy, destination);
+    t_runtime_pso = nullptr;
+    return hr;
+#else
+    (void)runtime;
     return CreatePipelineState0010(device, &legacy, destination);
+#endif
 }
 static_assert(std::is_same_v<decltype(&CalcPrivatePipelineStateSize0033),
                              PFND3D12DDI_CALC_PRIVATE_PIPELINE_STATE_SIZE_0033>);
@@ -11162,21 +11259,80 @@ static void FillD3D12DDI_DEVICE_FUNCS_CORE_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 
 /* EXP1868: after the 0033 core and list tables the runtime asked for
  * D3D12DDI_TABLE_TYPE_0020_EXTENDED_FEATURES (0x20 bytes, the _0021 table)
  * although GetOptionalDDITables lists nothing, and failed device creation
- * when it was refused. No extended feature (video, shader caching, content
- * protection, render passes, downlevel support) is offered. */
-static HRESULT APIENTRY GetSupportedExtendedFeatures0020(D3D12DDI_HDEVICE, UINT32 *count, D3D12DDI_FEATURE_0020 *) {
+ * when it was refused. No extended feature (video, content protection, render
+ * passes, downlevel support) is offered, except shader caching with
+ * APPLE_AGX_D3D12_DISK_CACHE=1 (AgxD3d12DiskScope). */
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+static void DiskFeatureReceipt(UINT step, UINT detail) {
+    const UINT receipt[] = {step, detail};
+    AdmissionUmdDiagnostic("measure-d3d12-disk-feature", S_OK, receipt, 2);
+}
+#endif
+static HRESULT APIENTRY GetSupportedExtendedFeatures0020(D3D12DDI_HDEVICE, UINT32 *count, D3D12DDI_FEATURE_0020 *features) {
     if (!count) return E_INVALIDARG;
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (DiskCacheEnabled()) {
+        DiskFeatureReceipt(1u, features ? *count : 0u);
+        if (features && !*count) return E_INVALIDARG;
+        if (features) features[0] = D3D12DDI_FEATURE_0021_SHADERCACHING;
+        *count = 1;
+        return S_OK;
+    }
+#else
+    (void)features;
+#endif
     *count = 0;
     return S_OK;
 }
-static HRESULT APIENTRY GetSupportedExtendedFeatureVersions0020(D3D12DDI_HDEVICE, D3D12DDI_FEATURE_0020, UINT32 *count,
-                                                                UINT32 *) {
+static HRESULT APIENTRY GetSupportedExtendedFeatureVersions0020(D3D12DDI_HDEVICE, D3D12DDI_FEATURE_0020 feature, UINT32 *count,
+                                                                UINT32 *versions) {
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (count && feature == D3D12DDI_FEATURE_0021_SHADERCACHING && DiskCacheEnabled()) {
+        DiskFeatureReceipt(2u, versions ? *count : 0u);
+        if (versions && !*count) return E_INVALIDARG;
+        if (versions) versions[0] = D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0;
+        *count = 1;
+        return S_OK;
+    }
+#else
+    (void)feature;
+    (void)versions;
+#endif
     if (count) *count = 0;
     return E_INVALIDARG;
 }
-static HRESULT APIENTRY EnableExtendedFeature0020(D3D12DDI_HDEVICE, D3D12DDI_FEATURE_0020, UINT32) { return E_INVALIDARG; }
-/* callbacks belong to enabled features; none is enabled, nothing is kept */
-static HRESULT APIENTRY SetExtendedFeatureCallbacks0021(D3D12DDI_HDEVICE, D3D12DDI_TABLE_TYPE, const void *, SIZE_T) {
+static HRESULT APIENTRY EnableExtendedFeature0020(D3D12DDI_HDEVICE, D3D12DDI_FEATURE_0020 feature, UINT32 version) {
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    if (feature == D3D12DDI_FEATURE_0021_SHADERCACHING && version == D3D12DDI_FEATURE_VERSION_SHADERCACHE_0021_0 &&
+        DiskCacheEnabled()) {
+        DiskFeatureReceipt(3u, version);
+        return S_OK;
+    }
+#else
+    (void)feature;
+    (void)version;
+#endif
+    return E_INVALIDARG;
+}
+/* callbacks belong to enabled features; of any other nothing is kept */
+static HRESULT APIENTRY SetExtendedFeatureCallbacks0021(D3D12DDI_HDEVICE handle, D3D12DDI_TABLE_TYPE type, const void *table,
+                                                        SIZE_T size) {
+#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
+    auto *device = static_cast<AgxD3d12Device *>(handle.pDrvPrivate);
+    if (type == D3D12DDI_TABLE_TYPE_0021_SHADERCACHE_CALLBACKS && DiskCacheEnabled()) {
+        DiskFeatureReceipt(4u, static_cast<UINT>(size));
+        if (!device || !table || size < sizeof(D3D12DDI_SHADERCACHE_CALLBACKS_0021)) return E_INVALIDARG;
+        const auto *callbacks = static_cast<const D3D12DDI_SHADERCACHE_CALLBACKS_0021 *>(table);
+        const bool both = callbacks->pfnShaderCacheGetValueCb && callbacks->pfnShaderCacheStoreValueCb;
+        device->disk_get = both ? callbacks->pfnShaderCacheGetValueCb : nullptr;
+        device->disk_store = both ? callbacks->pfnShaderCacheStoreValueCb : nullptr;
+    }
+#else
+    (void)handle;
+    (void)type;
+    (void)table;
+    (void)size;
+#endif
     return S_OK;
 }
 static void FillD3D12DDI_EXTENDED_FEATURES_FUNCS_0021(D3D12DDI_EXTENDED_FEATURES_FUNCS_0021 &f) {

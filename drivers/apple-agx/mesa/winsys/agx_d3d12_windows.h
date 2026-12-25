@@ -628,6 +628,9 @@ HRESULT AgxD3d12OwnerMapGraphics(AGX_D3D12_OWNER *Owner, const AGX_D3D12_GRAPHIC
 HRESULT AgxD3d12OwnerMapCompute(AGX_D3D12_OWNER *Owner, const UINT *Tokens, const AGX_D3D12_ROOT_VIEWS *Root,
                                 AGX_D3D12_COMPUTE *Compute);
 void AgxD3d12OwnerCompileOutside(AGX_D3D12_OWNER *Owner);
+/* APPLE_AGX_D3D12_DISK_CACHE: names this build, GPU and set of switches to
+ * agx_win32_disk_cache.h, once per process. FALSE: no such cache. */
+BOOL AgxD3d12OwnerDiskIdentity(AGX_D3D12_OWNER *Owner);
 #define AGX_D3D12_VB_SLOTS 16
 #define AGX_D3D12_VIEWPORTS 16
 #define AGX_D3D12_ZERO_INDICES_MAX (1u << 24) /* 32 MiB of zeros for one draw */

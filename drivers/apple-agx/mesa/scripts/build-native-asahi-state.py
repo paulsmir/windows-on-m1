@@ -178,7 +178,9 @@ VARIANT_CACHE_KEY = r'''
 /* Windows: a process-lifetime, in-memory variant store
  * (winsys/agx_win32_variant_cache.h) stands in for Mesa's disk cache, which
  * this build does not have (no ENABLE_SHADER_CACHE; agx_disk_cache_init is
- * removed, screen->disk_cache is NULL). No file, no cross-process sharing.
+ * removed, screen->disk_cache is NULL). With APPLE_AGX_D3D12_DISK_CACHE=1 the
+ * same entries also go to the D3D12 runtime's cache (agx_win32_disk_cache.h),
+ * whose own key adds the driver build, the GPU and every environment switch.
  *
  * Key completeness. agx_compile_variant(dev, pctx, so, key) reads:
  *  - so->serialized_nir: covered by so->nir_blake3, which
@@ -201,7 +203,7 @@ VARIANT_CACHE_KEY = r'''
  *    so->variants only names the variant number in perf_debug;
  *  - process-constant compiler state (the latency scheduler's environment
  *    switches, read once) cannot change within the store's lifetime, which
- *    is the process. With compiler debug flags (AGX_MESA_DEBUG) nothing is
+ *    is the process; between processes it is in the disk identity. With compiler debug flags (AGX_MESA_DEBUG) nothing is
  *    stored or found, as Asahi's agx_disk_cache_init disables its cache;
  *    dev->debug is keyed instead of gating (the Windows screen sets
  *    AGX_DBG_NOMSAA by default).
@@ -365,8 +367,10 @@ VARIANT_CACHE_STORE = r'''
          binary->b.binary, binary->b.info.binary_size);
    }
 
-   if (!blob.out_of_memory)
+   if (!blob.out_of_memory) {
       agx_win32_variant_cache_put(data, size, blob.data, blob.size, &origin);
+      agx_win32_disk_put(AGX_WIN32_DISK_NATIVE, data, size, blob.data, blob.size);
+   }
    blob_finish(&blob);
 '''
 
@@ -380,6 +384,11 @@ VARIANT_CACHE_RETRIEVE = r'''
    struct agx_win32_variant_origin origin = {0};
    void *buffer = agx_win32_variant_cache_get(data, size, uncompiled->nir_blake3,
                                               &blob_size, &origin);
+   if (!buffer) { /* an earlier run of the program made it */
+      buffer = agx_win32_disk_get(AGX_WIN32_DISK_NATIVE, data, size, &blob_size);
+      if (buffer)
+         agx_win32_variant_cache_put(data, size, buffer, blob_size, &origin);
+   }
    if (!buffer)
       return NULL;
 
@@ -433,7 +442,8 @@ def project_variant_cache(state, disk_cache, disk_cache_h):
     read_shader (with allocation failures checked); the key is Asahi's
     agx_disk_cache_compute_key material plus the stage and the device inputs
     of agx_compile_variant, compared on its full bytes (VARIANT_CACHE_KEY).
-    agx_disk_cache_init stays removed: there is no filesystem cache.
+    agx_disk_cache_init stays removed: no filesystem cache of our own; across
+    process runs the D3D12 runtime's cache is asked (agx_win32_disk_cache.h).
     """
     def replace_once(source, old, new):
         if source.count(old) != 1:
@@ -457,7 +467,7 @@ def project_variant_cache(state, disk_cache, disk_cache_h):
         'void agx_disk_cache_store(struct disk_cache *cache,',
         'void agx_disk_cache_store(struct agx_screen *screen,')
     disk_cache = replace_once(disk_cache, '#include "agx_state.h"\n',
-        '#include "agx_state.h"\n#include "agx_win32_variant_cache.h"\n')
+        '#include "agx_state.h"\n#include "agx_win32_disk_cache.h"\n#include "agx_win32_variant_cache.h"\n')
     disk_cache = replace_once(disk_cache, '''static void
 write_shader(''', VARIANT_CACHE_KEY.lstrip('\n') + '''
 static void

@@ -587,6 +587,13 @@ class D3d12AbiGate(unittest.TestCase):
                 self.assertNotIn('pipe->', text)
                 self.assertNotIn('Context->', text)
                 continue
+            # DiskIdentity: also on such a worker; of the owner it reads only the
+            # screen's device info, which nothing changes after the owner's creation
+            if m.group(1) == 'DiskIdentity':
+                text = owner[m.start():owner.index('\n}\n', m.start())]
+                self.assertEqual(re.findall(r'owner->[\w.]+', text), ['owner->Runtime.Screen.Info'])
+                self.assertIn('const AGX_WIN32_DEVICE_INFO &gpu = owner->Runtime.Screen.Info;', text)
+                continue
             first = m.group(2).strip()
             # a forwarder: the function it only calls takes the lock itself
             forward = re.fullmatch(r'return (owner_\w+)\(owner, .*\);', first)

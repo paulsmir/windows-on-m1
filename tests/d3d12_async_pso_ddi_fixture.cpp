@@ -49,6 +49,7 @@ struct AgxD3d12PipelineState {
     AGX_D3D12_ROOT_VIEWS root_views;
     UINT prepared;
     HRESULT prepare_result, async_result;
+    void *runtime;
     AgxD3d12PipelineMaps *maps;
     HRESULT compiled;
     volatile LONG async_state;
@@ -57,6 +58,8 @@ struct AgxD3d12PipelineState {
     int bad; // 1 does not translate, 2 does not compile, 3 compiles to other slots
     std::atomic<int> compiles, map_calls;
 };
+static thread_local void *t_runtime_pso;
+struct AgxD3d12DiskScope { AgxD3d12DiskScope(AgxD3d12Device *, AgxD3d12PipelineState *) {} ~AgxD3d12DiskScope() {} }; // tests/test_disk_cache.py
 template <typename T> static bool SameSlots(const T &a, const T &b) { return !memcmp(&a, &b, sizeof(a)); }
 static bool SameGraphicsSlots(const AGX_D3D12_GRAPHICS &a, const AGX_D3D12_GRAPHICS &b) { return a.VsBindings == b.VsBindings; }
 static thread_local bool t_ingress_worker; // set: an owner error waits in the device for the next Execute

@@ -262,6 +262,7 @@ REPLAY_SHIM = r"""
 #include <stdlib.h>
 #include <string.h>
 #include "util/blob.h"
+#include "agx_win32_disk_cache.h"
 #include "agx_win32_variant_cache.h"
 
 #define BLAKE3_KEY_LEN 32
@@ -325,6 +326,18 @@ static struct agx_bo *AgxWin32AsahiShaderCode(struct agx_device *dev, size_t siz
 }
 static void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo) {
    (void)dev; if (bo) { free(bo->map); free(bo); bo_live--; }
+}
+
+/* a disk with one entry (the real unit: tests/test_disk_cache.py) */
+static struct { unsigned char key[256], data[4096]; size_t key_size, size; int gets, puts; } disk;
+void agx_win32_disk_put(enum agx_win32_disk_kind kind, const void *key, size_t key_size, const void *data, size_t size) {
+   assert(kind == AGX_WIN32_DISK_NATIVE && key_size <= sizeof(disk.key) && size <= sizeof(disk.data));
+   memcpy(disk.key, key, disk.key_size = key_size); memcpy(disk.data, data, disk.size = size); disk.puts++;
+}
+void *agx_win32_disk_get(enum agx_win32_disk_kind kind, const void *key, size_t key_size, size_t *size) {
+   assert(kind == AGX_WIN32_DISK_NATIVE); disk.gets++;
+   if (disk.key_size != key_size || memcmp(disk.key, key, key_size)) return NULL;
+   void *copy = malloc(disk.size); memcpy(copy, disk.data, *size = disk.size); return copy;
 }
 
 #include "projected.inc"
@@ -503,6 +516,18 @@ int main(void) {
    test_equal_nir_receipts();
    printf("replay OK hits=%llu misses=%llu\n", (unsigned long long)s.hits,
           (unsigned long long)s.misses);
+
+   /* the next process: memory is empty, the disk has the variant; from then on memory answers */
+   agx_disk_cache_store(&screen, &fs, &fkey, compiled);
+   agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+   const int gets = disk.gets, puts = disk.puts;
+   hit = agx_disk_cache_retrieve(&screen, &fs, &fkey);
+   CHECK(hit && disk.gets == gets + 1); same(compiled, hit); agx_win32_free_read_shader(&screen.dev, hit);
+   hit = agx_disk_cache_retrieve(&screen, &fs, &fkey);
+   CHECK(hit && disk.gets == gets + 1 && disk.puts == puts); same(compiled, hit); agx_win32_free_read_shader(&screen.dev, hit);
+   disk.size = 5; /* a cut entry whose key is right: no shader, no crash */
+   agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+   CHECK(!agx_disk_cache_retrieve(&screen, &fs, &fkey));
    return 0;
 }
 """
@@ -733,10 +758,21 @@ def sink_leaks(graph, cl_functions):
             leaks.append("sink address in a cached variant: " + path_to(name, parent))
     # Only a variant may be stored: no kernel, meta or auxiliary program.
     for callee, allowed in (("agx_disk_cache_store", {"agx_get_shader_variant"}),
-                            ("agx_win32_variant_cache_put", {"agx_disk_cache_store"})):
+                            ("agx_win32_variant_cache_put", {"agx_disk_cache_store", "agx_disk_cache_retrieve"})):
         callers = {n for n, b in graph.items() if re.search(r"\b" + callee + r"\b", b)}
         if callers != allowed:
             leaks.append(f"{callee} is reached from {sorted(callers)}, expected {sorted(allowed)}")
+    # retrieve puts one thing only: what the disk gave for the same key. And the
+    # disk has native code from agx_disk_cache_store alone, so it has no more
+    # than the memory store was allowed to keep.
+    retrieve = graph.get("agx_disk_cache_retrieve", "")
+    if not (retrieve.count("agx_win32_variant_cache_put") == 1 and
+            re.search(r"if \(!buffer\) \{\s*buffer = agx_win32_disk_get\(AGX_WIN32_DISK_NATIVE, data, size, &blob_size\);\s*"
+                      r"if \(buffer\)\s*agx_win32_variant_cache_put\(data, size, buffer, blob_size, &origin\);", retrieve)):
+        leaks.append("agx_disk_cache_retrieve stores something else than the disk's entry")
+    native = {n for n, b in graph.items() if re.search(r"agx_win32_disk_put\(\s*AGX_WIN32_DISK_NATIVE", b)}
+    if native != {"agx_disk_cache_store"}:
+        leaks.append(f"native code goes to the disk from {sorted(native)}")
     # agx_win32_variant_key gives GEOMETRY no key, and no key means no put.
     key = graph.get("agx_win32_variant_key", "")
     if not re.search(r"type == MESA_SHADER_GEOMETRY\)\s*return 0;", key):
@@ -826,6 +862,11 @@ class VariantCacheDeviceAddresses(unittest.TestCase):
             ("agx_win32_variant_key", "MESA_SHADER_GEOMETRY", "MESA_SHADER_TASK",
              "agx_win32_variant_key does not refuse GEOMETRY"),
             ("agx_disk_cache_store", "if (!size)", "if (0)", "agx_disk_cache_store puts without a key"),
+            # what is not the disk's entry gets into the store, and the other way round
+            ("agx_disk_cache_retrieve", "buffer = agx_win32_disk_get(", "buffer = compile_again(",
+             "agx_disk_cache_retrieve stores something else"),
+            ("agx_compile_nir", "", "agx_win32_disk_put(AGX_WIN32_DISK_NATIVE, data, size, blob, n);",
+             "native code goes to the disk from"),
         )
         clean = sink_leaks(self.graph, self.cl)
         for name, old, new, expected in cases:

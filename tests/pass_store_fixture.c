@@ -2,6 +2,9 @@
  * shader created from a pass record must be the shader the passes give.
  * usage: pass_store_fixture <file>[,uavs,cbvs]...   (hex root view masks)
  *        pass_store_fixture --keys <file>
+ *        pass_store_fixture --disk <store> <file>[,uavs,cbvs]...
+ *           (tests/test_disk_cache.py: one process run; the runtime's cache is
+ *           the file <store>)
  *        pass_store_fixture --differ <file>...   a wrong record must be seen
  * PASS_STORE_FLAGS: gl (a context of the OpenGL library: no robustness),
  * bindful (APPLE_AGX_D3D12_CRAWL_BINDFUL), xfb (each vertex shader gets one
@@ -13,6 +16,7 @@
 
 #include <time.h>
 #include "agx_dxil_to_nir.h"
+#include "dxbc_translation_cache.h"
 #include "dxbc_to_nir.h"
 
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s (%s)\n", __LINE__, #x, name); exit(1); } } while (0)
@@ -44,6 +48,7 @@ static struct agx_context *ctx;
 static AGX_WIN32_ASAHI_BACKEND backend;
 
 static const char *flags = "";
+static bool through_store; /* translate as the D3D12 owner does */
 static nir_shader *load(const char *arg)
 {
    char path[1024];
@@ -68,7 +73,21 @@ static nir_shader *load(const char *arg)
    const bool container = size >= 4 && !memcmp(bytes, "DXBC", 4) &&
       (dxbc_container_find_chunk(bytes, size, DXBC_FOURCC('S', 'H', 'E', 'X'), &shex, &shex_bytes) ||
        dxbc_container_find_chunk(bytes, size, DXBC_FOURCC('S', 'H', 'D', 'R'), &shex, &shex_bytes));
-   if (container) {
+   struct dxbc_translation_input in = {.tokens = container ? shex : bytes, .bytes = container ? shex_bytes : size,
+                                       .limits = limits, .options = &agx_nir_options};
+   if (through_store) { /* the owner knows the stage; here the kind in the version word */
+      const void *part = in.tokens;
+      if (!container && !memcmp(bytes, "DXBC", 4))
+         (void)dxbc_container_find_chunk(bytes, size, DXBC_FOURCC('D', 'X', 'I', 'L'), &part, &shex_bytes);
+      const uint32_t kind = *(const uint32_t *)part >> 16;
+      static const uint32_t stages[] = {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX, MESA_SHADER_GEOMETRY,
+                                        MESA_SHADER_TESS_CTRL, MESA_SHADER_TESS_EVAL, MESA_SHADER_COMPUTE};
+      if (kind < ARRAY_SIZE(stages)) in.stage = stages[kind];
+      nir = dxbc_translation_cache_get(&in, &map);
+   }
+   const bool translated = !nir;
+   if (nir) {
+   } else if (container) {
       struct dxbc_nir_error err;
       nir = dxbc_translate_tokens_bindings(shex, &agx_nir_options, limits, &map, &err);
    } else {
@@ -78,6 +97,7 @@ static nir_shader *load(const char *arg)
          map = r.bindings;
       }
    }
+   if (through_store && translated && nir && nir->info.stage == in.stage) dxbc_translation_cache_put(&in, nir, &map);
    free(bytes);
    if (!nir) return NULL;
    dxbc_nir_mark_root_views(nir, cbvs, uavs, NULL);
@@ -276,6 +296,85 @@ static void differ(const char *arg)
    printf("DIFFER OK %s %u\n", _mesa_shader_stage_to_abbrev(nir->info.stage), so->has_xfb_info);
 }
 
+/* a runtime cache that outlives the process */
+static struct { uint8_t *key, *value; size_t key_size, value_size; } kept_entry[8192];
+static unsigned kept_entries;
+static int kept_get(void *user, const uint8_t hash[16], const void *key, size_t key_size, void *value, size_t *value_size)
+{
+   (void)user; (void)hash;
+   for (unsigned i = 0; i < kept_entries; ++i) {
+      if (kept_entry[i].key_size != key_size || memcmp(kept_entry[i].key, key, key_size)) continue;
+      if (value) memcpy(value, kept_entry[i].value, kept_entry[i].value_size);
+      *value_size = kept_entry[i].value_size;
+      return 0;
+   }
+   return 1;
+}
+static int kept_store(void *user, const uint8_t hash[16], const void *key, size_t key_size, const void *value, size_t value_size)
+{
+   (void)user; (void)hash;
+   CHECK(kept_entries < ARRAY_SIZE(kept_entry));
+   kept_entry[kept_entries].key = malloc(key_size);
+   memcpy(kept_entry[kept_entries].key, key, kept_entry[kept_entries].key_size = key_size);
+   kept_entry[kept_entries].value = malloc(value_size);
+   memcpy(kept_entry[kept_entries].value, value, kept_entry[kept_entries].value_size = value_size);
+   ++kept_entries;
+   return 0;
+}
+/* Every program created and compiled once inside its scope; then what the runtime's cache answered. */
+static void disk_run(const char *path, int argc, char **argv)
+{
+   static const struct agx_win32_disk_runtime runtime = {kept_get, kept_store, NULL};
+   FILE *f = fopen(path, "rb");
+   size_t sizes[2];
+   while (f && fread(sizes, sizeof(sizes), 1, f) == 1) {
+      uint8_t *data = malloc(sizes[0] + sizes[1]);
+      CHECK(fread(data, 1, sizes[0] + sizes[1], f) == sizes[0] + sizes[1]);
+      kept_store(NULL, NULL, data, sizes[0], data + sizes[0], sizes[1]);
+      free(data);
+   }
+   if (f) fclose(f);
+   agx_win32_disk_identity("fixture", 7);
+   through_store = true;
+   double us = 0;
+   uint32_t late = 0, wrong = 0;
+   for (int i = 0; i < argc; ++i) {
+      struct agx_win32_disk_scope scope;
+      uint8_t d[32];
+      name = argv[i];
+      const double from = now();
+      agx_win32_disk_scope_begin(&scope, &runtime);
+      nir_shader *nir = load(argv[i]);
+      struct agx_uncompiled_shader *so = nir ? create(nir) : NULL;
+      us += now() - from;
+      if (so) digest(so, d);
+      agx_win32_disk_scope_end(&scope);
+      if (!so) continue;
+      printf("%s %s ", argv[i], _mesa_shader_stage_to_abbrev(nir->info.stage));
+      for (unsigned k = 0; k < 32; ++k) printf("%02x", d[k]);
+      printf(" DISK\n");
+      uint32_t p[AGX_WIN32_PASS_WORDS];
+      agx_win32_pass_store_stats(p);
+      late += p[AGX_WIN32_PASS_LATE];
+      wrong += p[AGX_WIN32_PASS_DIFFER];
+      /* nothing kept in memory between programs: only the runtime's cache */
+      agx_win32_variant_cache_reset_for_test(AGX_WIN32_VARIANT_CACHE_BUDGET);
+      dxbc_translation_cache_reset_for_test(DXBC_TRANSLATION_CACHE_BUDGET);
+   }
+   uint32_t s[AGX_WIN32_DISK_WORDS];
+   agx_win32_disk_stats(s);
+   printf("RUNTIME gets %u hits %u bad %u stores %u KB %u ms %.1f late %u differ %u\n", s[0], s[1], s[2], s[3], s[5] + s[6], us / 1e3, late, wrong);
+   f = fopen(path, "wb");
+   CHECK(f);
+   for (unsigned i = 0; i < kept_entries; ++i) {
+      sizes[0] = kept_entry[i].key_size;
+      sizes[1] = kept_entry[i].value_size;
+      CHECK(fwrite(sizes, sizeof(sizes), 1, f) == 1 && fwrite(kept_entry[i].key, 1, sizes[0], f) == sizes[0] &&
+            fwrite(kept_entry[i].value, 1, sizes[1], f) == sizes[1]);
+   }
+   CHECK(!fclose(f));
+}
+
 static int by_value(const void *a, const void *b) { return *(double *)a < *(double *)b ? -1 : *(double *)a > *(double *)b; }
 
 int main(int argc, char **argv)
@@ -296,6 +395,10 @@ int main(int argc, char **argv)
    if (argc == 3 && !strcmp(argv[1], "--keys")) {
       name = argv[2];
       keys(argv[2]);
+      return 0;
+   }
+   if (argc > 3 && !strcmp(argv[1], "--disk")) {
+      disk_run(argv[2], argc - 3, argv + 3);
       return 0;
    }
    const bool on = agx_win32_pass_store_enabled(), check = agx_win32_pass_store_check();
