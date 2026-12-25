@@ -198,8 +198,8 @@ int main(int argc,char **argv) {
   check(device.shader_provider==&test_provider &&
         device.shader_provider_device.value==provider_registrations,
         "stale shader provider registration");
-  check(device.heap_count==0,"stale heap count");
-  for(auto *heap:device.heaps)check(heap==nullptr,"stale heap pointer");
+  check(device.heap_count==0&&device.heap_capacity==0&&device.heap_tiled==0,"stale heap count");
+  check(device.heaps==nullptr,"stale heap pointer");
   check(device.generation!=0,"generation missing");
   auto *owner=EnsureOwner(&device);
   check(owner_calls==before+1,"cached native owner created again");
