@@ -59,6 +59,10 @@ int main(int argc, char **argv) {
       float m[3][4];
       if (!agx_video_primaries(a[0], a[1], m)) { puts("none"); return 0; }
       for (int i = 0; i < 12; ++i) printf("%.9g ", m[i / 4][i % 4]);
+   } else if (what[0] == 'a') { /* enabled pixel-alpha planar-percent */
+      float out[2];
+      const bool blends = agx_video_blend(a[0], a[1], a[2] / 100.0f, out);
+      printf("%g %g %d", out[0], out[1], blends);
    } else if (what[0] == 'z') printf("%zu", sizeof(struct agx_video_constants));
    return 0;
 }
@@ -139,6 +143,14 @@ class D3d11VideoMath(unittest.TestCase):
             for c in range(3):
                 self.assertAlmostEqual(sum(narrow[4 * r + k] * wide[4 * k + c] for k in range(3)),
                                        float(r == c), places=4)
+
+    def test_blending_is_off_until_enabled(self):
+        """BGRA pictures whose alpha nobody wrote are 0 there: with blending always on they vanished."""
+        for pixel_alpha in (0, 1):
+            self.assertEqual(self.ask("a", 0, pixel_alpha, 25), [1, 0, 0])
+        self.assertEqual(self.ask("a", 1, 1, 100), [1, 1, 1])
+        self.assertEqual(self.ask("a", 1, 0, 100), [1, 0, 0])
+        self.assertEqual(self.ask("a", 1, 0, 25), [0.25, 0, 1])
 
     def test_plane_layout(self):
         self.assertEqual(self.ask("l", 1, 1920, 1080, 2048), [1, 1920, 1080, 2, 960, 540, 2048 * 1080])

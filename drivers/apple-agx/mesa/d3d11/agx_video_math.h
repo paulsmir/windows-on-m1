@@ -204,6 +204,20 @@ agx_video_primaries(bool from_wide, bool to_wide, float m[3][4])
    return true;
 }
 
+/* ----- blending ----- */
+
+/* VideoProcessorSetStreamAlpha: blending is off until it is enabled, and then
+ * a stream weighs its pixels' alpha times the planar alpha. out: the planar
+ * weight, and 1 when the pixels' alpha counts. True when the stream blends,
+ * false when it replaces what is below it. */
+static inline bool
+agx_video_blend(bool enabled, bool pixel_alpha, float planar, float out[2])
+{
+   out[0] = enabled ? planar : 1.0f;
+   out[1] = enabled && pixel_alpha ? 1.0f : 0.0f;
+   return out[1] != 0.0f || out[0] < 1.0f;
+}
+
 /* ----- geometry ----- */
 
 struct agx_video_rect {

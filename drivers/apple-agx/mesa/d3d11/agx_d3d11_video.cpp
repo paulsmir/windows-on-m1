@@ -78,7 +78,8 @@ struct VideoStream {
    bool has_source, has_dest;
    struct agx_video_rect source, dest;
    struct agx_video_colour ycbcr, rgb; /* by the kind of the input format */
-   float alpha;                        /* planar alpha, 1 when disabled */
+   bool blend;                         /* off until asked for */
+   float alpha;                        /* planar alpha */
    UINT rotation;                      /* quarter turns clockwise */
 };
 
@@ -357,8 +358,10 @@ SetStreamAlpha(D3D10DDI_HDEVICE, D3D11_1DDI_HVIDEOPROCESSOR hProcessor, UINT ind
                FLOAT alpha)
 {
    VideoStream *stream = video_stream(hProcessor, index);
-   if (stream)
-      stream->alpha = !enable || alpha > 1.0f ? 1.0f : alpha > 0.0f ? alpha : 0.0f;
+   if (stream) {
+      stream->blend = enable != FALSE;
+      stream->alpha = alpha > 1.0f ? 1.0f : alpha > 0.0f ? alpha : 0.0f;
+   }
 }
 
 void APIENTRY
@@ -594,7 +597,8 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
          continue;
       const struct agx_video_rect clipped =
          agx_video_rect_clip(state.has_dest ? state.dest : whole, target);
-      covered = !input->format->alpha && state.alpha >= 1.0f &&
+      float weights[2];
+      covered = !agx_video_blend(state.blend, input->format->alpha, state.alpha, weights) &&
                 !memcmp(&clipped, &target, sizeof(target));
       break; /* only the first stream can replace the background */
    }
@@ -651,9 +655,7 @@ VideoProcessorBlt(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HVIDEOPROCESSOR hProcesso
          agx_video_primaries(colour.wide, processor->colour.wide, constants.primaries) ? 1.0f : 0.0f;
       constants.output[0] = range[0];
       constants.output[1] = range[1];
-      constants.output[2] = state.alpha;
-      constants.output[3] = input->format->alpha ? 1.0f : 0.0f;
-      constants.mode[1] = input->format->alpha || state.alpha < 1.0f;
+      constants.mode[1] = agx_video_blend(state.blend, input->format->alpha, state.alpha, &constants.output[2]);
       constants.mode[2] = target.left;
       constants.mode[3] = target.top;
       struct pipe_sampler_view *views[2] = {input->views[0],
