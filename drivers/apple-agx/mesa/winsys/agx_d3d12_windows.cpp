@@ -946,6 +946,36 @@ static BOOL owner_ov2_cross_execution(void) {
   return enabled;
 }
 static UINT owner_cross_applied; /* execution-first compute batches made independent by it */
+/* CROSS-FOLD: APPLE_AGX_D3D12_OV2_CROSS_EXECUTION exactly "0" leaves the cross
+ * lead out of this process although the device offers it (Wom1Ov2CrossLead = 1):
+ * no tracker, no receipts, today's submissions. So one boot compares off ("0"),
+ * tracking alone (unset) and applied ("1"). */
+static BOOL owner_ov2_cross_off(void) {
+  char value[2] = {};
+  return GetEnvironmentVariableA("APPLE_AGX_D3D12_OV2_CROSS_EXECUTION", value, sizeof(value)) == 1 && value[0] == '0'
+             ? TRUE
+             : FALSE;
+}
+/* measure-d3d12-ov2-cross-lead, run totals, every 64 execution-first compute
+ * batches and when the owner is destroyed: {such batches, apply switch, sent
+ * independent, refused by the ranges verdict (AgxD3d12JobCrossRefusal), then
+ * refused by AgxD3d12JobCrossFold 1 (input not placed), 2 (the kept render may
+ * write an input), 3 (unnamed driver launches), batches with folded kernels,
+ * batches both verdicts would let lead}. */
+static UINT owner_cross_lead[9];
+static void owner_cross_lead_note(unsigned shadow, unsigned fold, unsigned folded, unsigned sent) {
+  ++owner_cross_lead[0];
+  owner_cross_lead[1] = owner_ov2_cross_execution() ? 1u : 0u;
+  if (sent) ++owner_cross_lead[2];
+  if (shadow) ++owner_cross_lead[3];
+  else if (fold && fold < AGX_D3D12_JOB_CROSS_FOLD_REASONS) ++owner_cross_lead[3u + fold];
+  if (folded) ++owner_cross_lead[7];
+  if (!shadow && !fold) ++owner_cross_lead[8];
+}
+static void owner_cross_lead_receipt(void) {
+  if (owner_cross_lead[0] && AdmissionUmdMeasureEnabled())
+    AdmissionUmdDiagnostic("measure-d3d12-ov2-cross-lead", S_OK, owner_cross_lead, ARRAYSIZE(owner_cross_lead));
+}
 /* N4c-v2 copy rule receipt (only with the cross-lead feature), of the
  * execution-first compute batch: copies placed before it; their ranges |
  * range-set overflow << 16; copy ranges conflicting with the kept render;
@@ -1546,6 +1576,7 @@ static void owner_ov6b_conflict_receipt(void) {
 }
 static unsigned owner_batch_kind(unsigned kind) {
   unsigned independent = 0u;
+  unsigned cross_fold = 0u; /* CROSS-FOLD: this batch leads by both cross-execution verdicts */
   unsigned cross_clean = 0u;
   /* winsys: kind | 0x100 for a render batch with a CDM prelude, | 0x200
    * (PF1, AGX_D3D12_JOB_FOLDED << 8) for a batch that took part in a fold */
@@ -1631,8 +1662,17 @@ static unsigned owner_batch_kind(unsigned kind) {
                          ((kinds >> 31) << 31);
       /* apply (opt-in): this batch takes the shadow verdict */
       independent = AgxD3d12JobCrossApply(owner_ov2_cross_execution() ? 1u : 0u, 1u, shadow, independent);
+      /* CROSS-FOLD: the expansion kernels' own inputs against the kept render */
+      const unsigned fold = AgxD3d12JobCrossFold(&owner_job_barriers, folded, unexplained);
+      if (owner_ov2_cross_execution()) {
+        if (fold) independent = 0u;
+        cross_fold = independent;
+      }
+      owner_cross_lead_note(shadow, fold, AgxD3d12JobFoldRefusal(folded), cross_fold);
+      if (!(owner_cross_lead[0] & 63u)) owner_cross_lead_receipt();
       if (owner_ov2_cross_execution() && independent && owner_cross_applied < 0x7fu) ++owner_cross_applied;
-      if (AgxWin32Ov2CrossFeature) {
+      /* receipts only: nothing below reaches a submission */
+      if (AgxWin32Ov2CrossFeature && AdmissionUmdMeasureEnabled()) {
         const AGX_D3D12_JOB_RANGE *copy, *render;
         memset(owner_cross_copy, 0, sizeof(owner_cross_copy));
         owner_cross_copy[0] = owner_job_barriers.Cross.Copies;
@@ -1659,8 +1699,9 @@ static unsigned owner_batch_kind(unsigned kind) {
       }
     }
     /* PF1: a compute batch holding folded stream kernels never leads the
-     * render before it (OV2, ranges rule, cross lead all end here) */
-    if (AgxD3d12JobFoldRefusal(folded)) {
+     * render before it (OV2, ranges rule), except an execution-first one
+     * whose kernels' inputs AgxD3d12JobCrossFold compared with that render */
+    if (AgxD3d12JobFoldRefusal(folded) && !cross_fold) {
       if (independent) ++owner_fold_refused[1];
       independent = 0u;
     }
@@ -1799,6 +1840,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
     owner_cross_owner = NULL;
     owner_cross_valid = 0u;
     owner_cross_mask_summary_locked(); /* N4c-v3: the end of the run */
+    owner_cross_lead_receipt();
   }
   ReleaseSRWLockExclusive(&owner_job_barriers_lock);
   AdmissionUmdScreenCpuAccessSnapshot(&owner->Runtime, S_OK, 3u);
@@ -2086,6 +2128,7 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
                                                        &owner->OwnerOperations, &owner->Owner,
                                                        AdmissionUmdAsahiBatchOperations());
     if (!owner->Screen) hr = FAILED(owner->Runtime.LastScreenError) ? owner->Runtime.LastScreenError : E_OUTOFMEMORY;
+    if (owner_ov2_cross_off()) AgxWin32Ov2CrossFeature = 0u; /* before any batch of this owner */
   }
   if (SUCCEEDED(hr)) {
     owner->Context = AgxWin32AsahiContextCreate(owner->Screen, &owner->Owner);

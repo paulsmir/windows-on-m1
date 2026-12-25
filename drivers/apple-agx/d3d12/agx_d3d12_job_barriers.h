@@ -1445,6 +1445,46 @@ static inline unsigned AgxD3d12JobCrossApply(unsigned enabled, unsigned first, u
   if (!enabled || !first) return independent;
   return shadow == 0u ? 1u : 0u;
 }
+/* CROSS-FOLD: the execution-first compute batch may hold the stream-expansion
+ * kernels of the render behind it as its last dispatches (PF1, on by default
+ * since EXP2335). AgxD3d12JobFoldRefusal then refuses every lead, because no
+ * D3D12 range shows what those kernels access. Against the kept render of the
+ * previous execution (not the render the kernels serve) their accesses are
+ * known:
+ * - they read the arguments, the count and the index buffer of the counted
+ *   draws, which the draws recorded: every draw ended in this execution is in
+ *   Cross.Render (this is its first batch), the active one in RangeDraw;
+ * - they write stream outputs, parameters and statistics storage the driver
+ *   hands out only when no unretired batch uses it (agx_win32_stream_scratch.h,
+ *   agx_win32_query_group.h), so never storage the kept render uses, and the
+ *   context's feedback words, which only expansion kernels access (atomics).
+ * So the batch may lead the kept render when no such input overlaps what the
+ * kept render may write. Valid only next to a zero AgxD3d12JobCrossRefusal.
+ * 0 no conflict; 1 an input is not placed, or none was recorded; 2 the kept
+ * render may write an input; 3 the batch holds driver launches nobody named. */
+#define AGX_D3D12_JOB_CROSS_FOLD_REASONS 4u
+static inline unsigned AgxD3d12JobCrossFold(const AGX_D3D12_JOB_BARRIERS *j, unsigned folded, unsigned unexplained) {
+  const unsigned inputs = AGX_D3D12_JOB_SRC_IND_ARGS | AGX_D3D12_JOB_SRC_IND_CNT | AGX_D3D12_JOB_SRC_IB;
+  const AGX_D3D12_JOB_RANGE_SET *kept = &j->Cross.KeptRender;
+  unsigned s, i, k, any = 0u;
+  if (unexplained) return 3u;
+  if (!AgxD3d12JobFoldRefusal(folded)) return 0u;
+  for (s = 0; s < 2u; ++s) {
+    const AGX_D3D12_JOB_RANGE_SET *set = s ? &j->RangeDraw : &j->Cross.Render;
+    /* a table is never a kernel input */
+    if (set->Overflow & (AGX_D3D12_JOB_RANGE_FULL | AGX_D3D12_JOB_RANGE_NULL)) return 1u;
+    for (i = 0; i < set->Count; ++i) {
+      const AGX_D3D12_JOB_RANGE *x = &set->R[i];
+      if (!(x->Uav & inputs)) continue;
+      any = 1u;
+      for (k = 0; k < kept->Count; ++k) {
+        const AGX_D3D12_JOB_RANGE *y = &kept->R[k];
+        if (y->Heap == x->Heap && x->Lo < y->Hi && y->Lo < x->Hi && AgxD3d12JobCrossRenderWrites(y)) return 2u;
+      }
+    }
+  }
+  return any ? 0u : 1u;
+}
 /* the receipt's histogram of shadow reasons, saturating nibbles: bits 0-3
  * independent, 4-7 reason 1, 8-11 reason 2, 12-15 reason 6, 16-19 reason 8,
  * 20-23 any other */
