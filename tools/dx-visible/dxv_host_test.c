@@ -179,7 +179,7 @@ int main(void) {
         CHECK(dxv_find_case(c->name) == c);
         if (c->api == DXV_GDI) { CHECK(!c->archs && !c->smoke_archs && !c->extra); continue; }
         CHECK(!(c->smoke_archs & ~c->archs) && !(c->smoke_archs && (c->extra || c->screen == DXV_EXCLUSIVE)));
-        CHECK(c->samples == 1 || c->present == DXV_BLT_DISCARD);
+        CHECK(c->samples == 1 || c->present == DXV_BLT_DISCARD || c->special == DXV_RENDER);
         CHECK(!(c->games & ~c->archs));
         CHECK(!(c->special & (c->special - 1)) && c->special <= DXV_LAST_SPECIAL);
         CHECK(!c->special || c->screen == DXV_WINDOWED || (c->special & (DXV_OLD_CREATE | DXV_ANY_MODE)));

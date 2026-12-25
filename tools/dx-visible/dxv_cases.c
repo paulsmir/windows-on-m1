@@ -208,6 +208,8 @@ const dxv_case dxv_cases[] = {
     {"share-d3d11", DXV_D3D11, DXV_NO_PRESENT, WIN, DXV_BGRA8, 1, 255, DXV_X64, 0, 0, DXV_RENDER, 0, 0, DXV_X64},
     /* an in-game overlay over a Direct3D 9 game (dxv_overlay9.c): textures changed in parts, drawn with alpha */
     {"overlay-d3d9", DXV_D3D9, DXV_NO_PRESENT, WIN, DXV_A8R8G8B8, 1, 255, DXV_X86, 0, 0, DXV_RENDER, 0, 0, DXV_X86},
+    /* the same over a 16:9 picture with black bars, in a back buffer with 4 samples and depth */
+    {"overlay-d3d9-bars", DXV_D3D9, DXV_NO_PRESENT, WIN, DXV_A8R8G8B8, 4, 255, DXV_X86, 0, 0, DXV_RENDER, 0, 0, DXV_X86},
 };
 const unsigned dxv_case_count = sizeof(dxv_cases) / sizeof(dxv_cases[0]);
 
