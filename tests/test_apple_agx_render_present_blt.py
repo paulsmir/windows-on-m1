@@ -225,8 +225,23 @@ int main(void){
  RECT rects[2]={{10,20,76,88},{100,120,140,160}};DXGKARG_PRESENT p={0};
  p.pDmaBuffer=dma;p.DmaSize=4096;p.pDmaBufferPrivateData=private_data;p.DmaBufferPrivateDataSize=8192;
  p.pAllocationList=a;p.pPatchLocationListOut=patches;p.PatchLocationListOutSize=256;
- p.SrcRect=p.DstRect=(RECT){10,20,140,160};p.SubRectCnt=2;p.pDstSubRects=rects;p.Flags.Value=1;
+ p.SrcRect=p.DstRect=(RECT){10,20,140,160};p.SubRectCnt=2;p.pDstSubRects=rects;
+ /* EXP3310: Windows presents a half-float window with Blt | LinearToSrgb. The
+  * driver took only Blt, so nothing was ever shown. The pixels are encoded
+  * before the present: the job is that of a plain blt. Every other flag beside
+  * Blt asks for something the copy does not do. */
+ unsigned char srgb_dma[4096];
+ {DXGKARG_PRESENT q=p;unsigned bit;q.Flags.Value=0x41;
+  assert(AdmissionDdiPresent(&context,&q)==STATUS_SUCCESS && q.MultipassOffset==2);
+  memcpy(srgb_dma,dma,sizeof(dma));memset(dma,0,sizeof(dma));
+  memset(private_data,0,sizeof(private_data));memset(patches,0,sizeof(patches));
+  for(bit=1;bit<32;++bit){if(bit==6)continue;
+   q=p;q.Flags.Value=1u|1u<<bit;assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);
+   q=p;q.Flags.Value=0x41u|1u<<bit;assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);}
+  q=p;q.Flags.Value=0x40;assert(AdmissionDdiPresent(&context,&q)==STATUS_INVALID_PARAMETER);}
+ p.Flags.Value=1;
  assert(AdmissionDdiPresent(&context,&p)==STATUS_SUCCESS);
+ assert(!memcmp(srgb_dma,dma,sizeof(dma)));
  assert(ddi_receipt_calls==0); /* a physical context is not a GL/D3D blt */
  assert((unsigned char *)p.pDmaBuffer>dma && (unsigned char *)p.pDmaBuffer<=dma+4096);
  assert(p.pPatchLocationListOut==patches+2);

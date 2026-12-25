@@ -93,7 +93,7 @@ static NTSTATUS AdmissionPresentBltBuild(
       (((ADMISSION_RENDER_CONTEXT *)Context)->Object.Flags &
        ADMISSION_CONTEXT_VIRTUAL_ADDRESSING) != 0u;
   if (Device == NULL || Context == NULL || Present == NULL ||
-      Present->Flags.Value != 1u || Present->pDmaBuffer == NULL ||
+      !AdmissionPresentBltFlags(Present->Flags.Value) || Present->pDmaBuffer == NULL ||
       Present->pDmaBufferPrivateData == NULL || Present->pAllocationList == NULL ||
       (!virtualAddressing &&
        (Present->pPatchLocationListOut == NULL ||

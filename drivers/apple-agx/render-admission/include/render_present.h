@@ -86,6 +86,13 @@ typedef int (*ADMISSION_PRESENT_GPUVA_WRITE)(void *Context,
     unsigned long long GuestIpa, const void *Bytes, unsigned int ByteCount,
     int Commit);
 
+/* DXGK_PRESENTFLAGS of a blt that this driver copies: Blt alone, or with
+ * LinearToSrgb (d3dkmddi.h, 0x40), which Windows adds for the half-float back
+ * buffer of a window (EXP3310: refused, every present came back as occluded).
+ * Its allocation holds 8-bit pixels which the user-mode driver has encoded as
+ * sRGB before the present (presentation_convert in agx_d3d10_windows.cpp), so
+ * the copy is the same one. */
+int AdmissionPresentBltFlags(unsigned int Flags);
 int AdmissionPresentLocationEncode(unsigned int Segment,
     unsigned long long Address, unsigned long long *Location);
 int AdmissionPresentLocationDecode(unsigned long long Location,
