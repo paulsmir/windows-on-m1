@@ -162,7 +162,7 @@ typedef void VOID;typedef unsigned UINT;
 %s
 int main(void){DXGK_PRESENTATIONCAPS c;c.Value=0;AdmissionGdiAccelCaps(&c);
  assert(sizeof(c)==4);
- assert(c.Value==((1u<<2)|(0x1fu<<3)|(4u<<10)|(2u<<14)|(2u<<17)|(3u<<24)|(1u<<29)));
+ assert(c.Value==((1u<<2)|(0x1fu<<3)|(4u<<10)|(2u<<14)|(2u<<17)|(7u<<20)|(3u<<24)|(1u<<27)|(1u<<29)));
  return 0;}
 '''
 

@@ -1334,10 +1334,16 @@ static VOID AdmissionGdiAccelCaps(DXGK_PRESENTATIONCAPS *Caps) {
   Caps->NoSameBitmapOverlappedStretchBlt = 1u;
   Caps->NoSameBitmapBitBlt = 1u;
   Caps->NoSameBitmapOverlappedBitBlt = 1u;
-  /* Left 0: SupportAllBltRops, SupportMirrorStretchBlt, SupportMonoStretch-
-   * BltModes, NoTempSurfaceForClearTypeBlend (each needs its kernel), Support-
-   * SoftwareDeviceBitmaps (reserved), SupportLinearHeap, and DriverSupports-
-   * CddDwmInterop, which is ignored with GDI acceleration. */
+  /* DxgkDdiRenderGdi has a kernel for each of these (apple_agx_gdi_job.h):
+   * every ROP3 of BitBlt and ColorFill, both mirrored axes and the two
+   * monochrome modes of StretchBlt; its ClearType blend reads and writes only
+   * the pixel it draws, so it needs no temporary surface. */
+  Caps->SupportAllBltRops = 1u;
+  Caps->SupportMirrorStretchBlt = 1u;
+  Caps->SupportMonoStretchBltModes = 1u;
+  Caps->NoTempSurfaceForClearTypeBlend = 1u;
+  /* Left 0: SupportSoftwareDeviceBitmaps (reserved), SupportLinearHeap, and
+   * DriverSupportsCddDwmInterop, which is ignored with GDI acceleration. */
 }
 C_ASSERT(ADMISSION_PRESENTATION_MAX_EXTENT == 1u << (2 + 11));
 C_ASSERT(ADMISSION_ALLOCATION_PITCH_ALIGNMENT == 1u << 4);
