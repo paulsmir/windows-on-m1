@@ -34,7 +34,7 @@ G3 = ('AdmissionG3AllocateNode', 'AdmissionG3FreeNode', 'AdmissionGpuvaG3FindPro
       'AdmissionG3CapturePrivateFailure', 'AdmissionG3GrowPrivateHeap',
       'AdmissionG3ManagerWord', 'AdmissionG3TvbUsedPages', 'AdmissionG3TvbTargetFor',
       'AdmissionG3TvbNowMs', 'AdmissionG3TvbWantsIdle', 'AdmissionG3TvbEnsureLeaf',
-      'AdmissionG3TvbMapBlock', 'AdmissionG3TvbGrow', 'AdmissionG3SnapshotProcesses',
+      'AdmissionG3TvbMapBlock', 'AdmissionG3TvbMapBlocks', 'AdmissionG3TvbNoteGrowth', 'AdmissionG3TvbGrow', 'AdmissionG3SnapshotProcesses',
       'AdmissionG4PrivateGeometry', 'AdmissionGpuvaG3PrivateEscape')
 RECEIPTS = ('AdmissionRecordG3PrivateFailure', 'AdmissionRecordG3PrivateProcesses',
             'AdmissionRecordG3PrivatePressure')
