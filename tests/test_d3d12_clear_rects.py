@@ -84,7 +84,7 @@ class ClearRects(unittest.TestCase):
         sdk = local_tree('reference', 'winsdk26100')
         if not build or not mesa or not sdk:
             self.skipTest('host Mesa unavailable')
-        scene = '\n'.join(block(SCENE, m) for m in ('int AgxWin32AsahiClearRenderTargetRect(', 'int AgxWin32AsahiClearDepthStencilRect('))
+        scene = '\n'.join(block(SCENE, m) for m in ('static struct agx_query *swap_ps_invocations(', 'int AgxWin32AsahiClearRenderTargetRect(', 'int AgxWin32AsahiClearDepthStencilRect('))
         owner = '\n'.join(block(OWNER, m) for m in (
             'static unsigned level_extent(unsigned extent, unsigned level) {',
             'static unsigned texture_layer_extent(const struct pipe_resource *resource,unsigned level) {',

@@ -77,22 +77,27 @@ static void clear(pipe_context *, unsigned buffers, uint32_t cm, uint8_t sm, con
   paint(s, buffers, &k, z, st, 0, 0, bound.width, bound.height);
 }
 /* the blitter as u_blitter.c defines it */
-struct blitter_context { int saved; };
-struct agx_context { pipe_context base; blitter_context *blitter; };
+struct blitter_context { int saved; int constant; };
+struct agx_query { int unused; };
+struct agx_context { pipe_context base; blitter_context *blitter; agx_query *pipeline_statistics[PIPE_STAT_QUERY_MS_INVOCATIONS + 1]; };
 #define ASAHI_CLEAR 12
+#define ASAHI_SAVE_FRAGMENT_STATE 4
 #define ASAHI_SAVE_FRAMEBUFFER 2
+static struct agx_context ctx;
+/* the PS prolog counts whenever the statistic is bound (agx_update_fs) */
+static void uncounted() { assert(!ctx.pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS]); }
 static agx_context *agx_context_(pipe_context *p) { return reinterpret_cast<struct agx_context *>(p); }
 static void agx_blitter_save(struct agx_context *, blitter_context *b, int op) {
-  assert(op == (ASAHI_CLEAR | ASAHI_SAVE_FRAMEBUFFER)); ++b->saved; ++blitters; }
+  assert((op & 6) == 6); b->constant += (op & 8) != 0; ++b->saved; ++blitters; }
 static void util_blitter_clear_render_target(blitter_context *b, pipe_surface *s, const pipe_color_union *c, unsigned x, unsigned y, unsigned w, unsigned h) {
-  assert(b->saved-- == 1); ++quads; paint(*s, PIPE_CLEAR_COLOR0, c, 0, 0, x, y, w, h); }
+  assert(b->saved-- == 1 && b->constant-- == 1); uncounted(); ++quads; paint(*s, PIPE_CLEAR_COLOR0, c, 0, 0, x, y, w, h); }
 static void util_blitter_clear_depth_stencil(blitter_context *b, pipe_surface *s, unsigned f, double z, unsigned st, unsigned x, unsigned y, unsigned w, unsigned h) {
-  assert(b->saved-- == 1 && (f & PIPE_CLEAR_DEPTHSTENCIL)); ++quads; paint(*s, f, nullptr, z, st, x, y, w, h); }
+  assert(b->saved-- == 1 && !b->constant && (f & PIPE_CLEAR_DEPTHSTENCIL)); uncounted(); ++quads; paint(*s, f, nullptr, z, st, x, y, w, h); }
 #define agx_context(p) agx_context_(p)
 /* SCENE */
 #undef agx_context
 /* OWNER */
-static struct agx_context ctx; static blitter_context blitter; static AGX_D3D12_OWNER owner;
+static blitter_context blitter; static AGX_D3D12_OWNER owner;
 static void reset() { memory.clear(); fast = quads = blitters = failures = 0; owner.PendingDraws = 0; owner.DrawFramebufferValid = true; blitter.saved = 0; ctx.blitter = &blitter; }
 static pipe_resource tex(unsigned w, unsigned h, unsigned layers = 1, unsigned levels = 1, pipe_texture_target t = PIPE_TEXTURE_2D_ARRAY) {
   pipe_resource r = {}; r.target = t; r.width0 = w; r.height0 = h; r.depth0 = 1; r.array_size = layers; r.last_level = levels - 1; return r; }
@@ -165,5 +170,12 @@ int main() {
     const RECT r = {1, 1, 3, 3};
     reset(); ctx.blitter = nullptr; assert(AgxD3d12OwnerClearRenderTarget(&owner, &b, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 1, color, &r, 1) == E_FAIL && failures == 1);
     reset(); ctx.blitter = nullptr; assert(AgxD3d12OwnerClearDepthStencil(&owner, &b, DXGI_FORMAT_D32_FLOAT, 0, 0, 1, 1, 0, 0, &r, 1) == E_FAIL && failures == 1);
+  }
+  { /* an open statistics query does not count a clear, and counts on after it */
+    pipe_resource t = tex(8, 8); b.Resource = &t; const RECT part = {1, 1, 3, 3}; static agx_query q;
+    for (auto &p : ctx.pipeline_statistics) p = &q;
+    reset(); assert(AgxD3d12OwnerClearRenderTarget(&owner, &b, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 1, color, &part, 1) == S_OK);
+    assert(AgxD3d12OwnerClearDepthStencil(&owner, &b, DXGI_FORMAT_D32_FLOAT, 0, 0, 1, 1, 0.5f, 3, &part, 1) == S_OK && quads == 2);
+    for (auto &p : ctx.pipeline_statistics) { assert(p == &q); p = nullptr; }
   }
 }

@@ -231,6 +231,16 @@ fail:
   free(made[0]);free(made[1]);
   return 0;
 }
+/* A clear is no draw of the application: set_active_query_state(false), which
+ * u_blitter calls, stops every counter but PSInvocations, whose shader prolog
+ * looks only at the bound statistic (agx_update_fs). Unbinds it, or binds
+ * Counter again; the framebuffer the blitter restores in between dirties the
+ * shaders, so the next draw has its prolog. */
+static struct agx_query *swap_ps_invocations(struct agx_context *ctx,struct agx_query *counter) {
+  struct agx_query *was=ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS];
+  ctx->pipeline_statistics[PIPE_STAT_QUERY_PS_INVOCATIONS]=counter;
+  return was;
+}
 /* EXP1330: Asahi has no pipe->clear_render_target (and no scissored
  * clears), so a rectangle of a render-target view is cleared by the
  * driver's blitter with the context's state saved around it, unaffected by
@@ -246,7 +256,9 @@ int AgxWin32AsahiClearRenderTargetRect(
   if(!ctx->blitter) return 0;
   agx_blitter_save(ctx,ctx->blitter,ASAHI_CLEAR|ASAHI_SAVE_FRAMEBUFFER);
   const union pipe_color_union clamped=util_clamp_color(surface->format,color);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
   util_blitter_clear_render_target(ctx->blitter,surface,&clamped,x,y,width,height);
+  swap_ps_invocations(ctx,counter);
   return 1;
 }
 /* The same for a rectangle of the planes Buffers (PIPE_CLEAR_DEPTH and
@@ -262,9 +274,12 @@ int AgxWin32AsahiClearDepthStencilRect(
     return 0;
   struct agx_context *ctx=agx_context(pctx);
   if(!ctx->blitter) return 0;
-  agx_blitter_save(ctx,ctx->blitter,ASAHI_CLEAR|ASAHI_SAVE_FRAMEBUFFER);
+  /* no constant buffer: the depth clear binds none and never releases a saved one */
+  agx_blitter_save(ctx,ctx->blitter,ASAHI_SAVE_FRAGMENT_STATE|ASAHI_SAVE_FRAMEBUFFER);
+  struct agx_query *counter=swap_ps_invocations(ctx,NULL);
   util_blitter_clear_depth_stencil(ctx->blitter,surface,buffers,depth,stencil,
                                    x,y,width,height);
+  swap_ps_invocations(ctx,counter);
   return 1;
 }
 void AgxWin32AsahiResourceRelease(struct pipe_resource **resource) {
