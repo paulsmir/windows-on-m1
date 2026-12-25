@@ -112021,3 +112021,15 @@ EXP3282 ACTUAL 2026-12-25T02:36:52Z: 30.0.3121.0, guest boot 02:18:03Z, host att
 - READING: the wait does not only miss the entries, they are held back while it runs. A longer wait cannot help. INFERENCE: something the game thread does after the refusal lets VidMm go on. Which call that is, is not known.
 - VERDICT: hypothesis 1 confirmed (window visible, all blt cases). Hypothesis 2 REJECTED: the wait does not repair the full-screen case.
 - Evidence: .local/experiments/EXP3282-games/evidence (win1, bless1, full1 with dxg-6104.etl, ev-6104.txt, umd-p6104.txt), dxv runs smoke-3121-on, full-3121-on, rest-3121-on.
+
+EXP3283 HARDWARE BEFORE 2026-12-25T02:38:17Z: Portal 2 full screen on 3121 with the deferred paging waits off (architect order 2026-12-25). Same boot as EXP3282 (02:18:03Z), nothing installed.
+- State: 30.0.3121.0 (080e9a96d), Wom1PresentStagingOff=0, m1n1 750619fa + Mu 170a91b4, host reader attached. Base of the driver line STANDING 3119; recovery 3120, emergency 3113.
+- SINGLE VARIABLE over the full-screen run of EXP3282: APPLE_AGX_DEFER_MAP_WAIT=0 in the environment of this one Steam start (default 2). No machine setting.
+- HYPOTHESIS: the refused range has no page-table entry because the UMD goes on without waiting for the paging fence of MakeResident and map. With the wait in place the entries are there at the first use and no refusal comes.
+- WHY THIS HYPOTHESIS: in EXP3279 and EXP3282 none of the new reservations had an entry at the refusal, and measure-paging-defer shows fences open just before the wait.
+- AGAINST IT: the UMD notes say paging fences had completed in EXP3276.
+- WINDOWS CONTRACT: the paging fence value of MakeResident and MapGpuVirtualAddress must be reached before the GPU uses the range. AGX/ASAHI CONTRACT: a job may only use addresses with native leaves. TRANSLATION: level 0 waits on the CPU after each call, level 2 collects the waits up to the first use.
+- WHAT IS STILL UNKNOWN: whether VidMm writes the entries before that fence is signalled.
+- READ: refusal or not, delay of the page-table writes against the reservation, silence or not, frame rate.
+- STEPS: one start, 215 s, recorder as in EXP3282, closed by the engine command. Proof of the switch: no measure-paging-defer line of the game. Then the parts B and C of the order under the same number.
+- STOP: bugcheck, GPU reset, or a Steam window that asks for anything. Evidence .local/experiments/EXP3283-defer/evidence.
