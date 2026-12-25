@@ -662,7 +662,7 @@ One stream per step. Mute after each step; the next one starts only after the re
 | 6 | -30 dB | `spk.exe music 20` | -3000 | 0x3c | - | receipts, full stop table | end |
 
 - **Order: 1, 1s, muted control of 1s, 2, and so on.** Step 1s is the first measurement of a known tone on this machine.
-- If the floor in step 1 is between 10 and 20, the decoder prints no 1b level and `S-SENSE 1a VERDICT: FAIL`. If "V noise floor" is
+- If the loudest ACTIVE chunk of step 1 is above 10, the decoder prints no 1b level and `S-SENSE 1a VERDICT: FAIL`. If "V noise floor" is
   its **only** FAIL line and the floor row below is met, step 1 counts as passed; step 3 then uses -40 dB.
 - **Music only if the volume really works:** the measured voltage must rise from step 3 (-40 dB) to step 4 (-30 dB) by **10 dB
   +-1 dB, on each side**. Otherwise no step 5. If step 3 ran at another level, there is no music.
@@ -673,18 +673,24 @@ One stream per step. Mute after each step; the next one starts only after the re
 ### Step 1s: does the amplifier play the right words? (-80 dB, 60 s)
 
 **Before:** Pavel's yes, Pavel at the machine, step 1 passed. Restart, lower the endpoint, wait for a CURRENT `SpkVolRcpt`, set -80 dB,
-read `appliedCdB=-8000`. Any other value: play nothing. **5 s into the tone** read `SpkAmpRcpt`, slot PERIODIC: PLAY_CFG2 0xa0,
-PLAY_CFG0 0x0a, PWR_CTRL 0x00 on both amplifiers. Anything else: mute.
+read `appliedCdB=-8000`. Any other value: play nothing. **After a restart the driver starts at -30 dB until the first volume call:
+no stream and no other player before the receipt of this instance (CURRENT, not STALE) says -8000.** **5 s into the tone** read `SpkAmpRcpt`, slot PERIODIC: PLAY_CFG2 0xa0,
+PLAY_CFG0 0x0a, PWR_CTRL 0x00 on both amplifiers. Anything else: mute. **Mute at once, too, if Pavel hears a clear tone:** at -80 dB none is expected.
 
 Decoder: `AA_SENSE_STEP=1s`, `AA_SENSE_LEVEL_DB=-80`. Each line counts for **both** sides, "coherent L V" and "coherent R V":
 
 | What | Expected | Pass | Stop and report, no louder step |
 |---|---|---|---|
 | Fundamental | 2.09 LSB peak | **1.48 to 2.95** (+-3 dB) | outside, or no tone |
+| Current fundamental, "coherent L I" and "R I" | 1.59 LSB peak (0.13 mA rms at 4.9 ohm) | at most **2.25** (+3 dB) | above 2.25 on either side |
 | Harmonics 2 to 10 | a few % (noise); about 15 % if the amplifier cuts at 16 bits | **below 30 %** | 30 % or more |
 | Noise per bin | 0.005 to 0.008 LSB | at most **0.26** (1/8 of the level) | above |
 | Verdict per side | WORDS CORRECT | WORDS CORRECT, twice | WORD ERROR, HALF LEVEL, INCONCLUSIVE, or one side only |
-| V floor | about 7 to 9.5 LSB rms | as in the floor row below | as in the floor row below |
+| V floor, quietest and last ACTIVE chunk | about 7 to 9.5 LSB rms | at most **10** | above 10 (loudest chunk: floor row below) |
+
+**The current is only reported beside the voltage.** Both sides must show the tone in V. A low current, down to none, fails nothing: write
+it down. The real impedance at 1 kHz is not known; 2.45 to 7.35 ohm would give 3.18 to 1.06 LSB. The stop value of 2.25 is
+therefore the strict one. The noise of the I channels has no limit of its own (EXP3308: 8.8 to 26.4, checkpoint 3: 106): record it.
 
 The rest of the table below counts too. **Then the muted control:** restart, endpoint muted, `SpkVolRcpt` with `muted=1` and
 `appliedCdB=-10000`, the same 60 s tone, `AA_SENSE_LEVEL_DB=-100`. During the tone PLAY_CFG2 must be 0xc8. Pass: the coherent V
@@ -697,6 +703,21 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 
 **No tone at -80 dB:** cutting at 16 bits is then ruled out as the cause. The ladder stays closed.
 
+**What the harmonics say** (calculated, V in LSB peak, tone 3.23 steps of 16 bits; noise per bin 0.005 to 0.008):
+
+| Behind the volume | Fundamental | h3 | h5 | h7 | Sum of h2 to h10 |
+|---|---|---|---|---|---|
+| not cut at 16 bits | 2.06 | 0 | 0 | 0 | noise only |
+| cut towards zero | 1.71 | **0.21** | 0.02 | 0.13 | about 15 % |
+| rounded to nearest | 2.04 | 0.05 | 0.06 | 0.07 | about 6 % |
+
+- **Cutting towards zero is confirmed** by h3 near 0.21 and h7 near 0.13 on both sides, with a fundamental near 1.71, and it would explain
+  EXP3308. It is **refuted** by h3 and h7 at the noise. The fundamental alone decides nothing: a gain error looks the same.
+- **It cannot be the harsh tone of EXP2770.** At -30 dB the tone is 1021 steps high, and cutting at 16 bits then makes only 0.03 % of
+  harmonics. For 10 % at -30 dB only about 8 bits could be left, and then nothing at all would come out at -80 dB. So a visible
+  tone at -80 dB also refutes that. A clean step 1s speaks against wrong words as such; it leaves what appears only at higher level
+  (output stage, limiter, mechanical rattle), which steps 2 to 4 measure.
+
 ### Read after every step (decoder with `AA_SENSE_STEP` and `AA_SENSE_LEVEL_DB`)
 
 | What | Good | **Stop** |
@@ -706,8 +727,8 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 | Amplifier faults: `SpkAmpRcpt` | faults 0, readFail 0, LAT_INT0/1 0x00 | any fault (`FAULT`, `LEVEL`) or latched bit |
 | Baseline before ACTIVE, both amplifiers | **0x00/0x00** | anything else |
 | Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
-| Guard line of m1n1 | attached, mute low after the stop | pin high after the stop; an uncovered gap above 40 ms since clear |
-| V floor (steps 1 and 1s), "noise a..b" of the L V and R V lines, ACTIVE chunks | a about 7 to 9, b at most 20 LSB rms | loudest chunk b above **20 LSB rms** or quietest chunk a above **10 LSB rms**, on either side |
+| Guard line of m1n1, each tone step | attached, mute low after the stop; `gap_max_clr` <= 40000us; `long` and `covered_long` unchanged since the report before the step | pin high after the stop; a gap above 40 ms in the step, **covered or uncovered** |
+| V floor (steps 1 and 1s), L V and R V: "noise a..b" of the ACTIVE chunks, and `acRms` of "last chunk" | a and last chunk about 7 to 9.5 LSB rms | quietest chunk a or last chunk above **10 LSB rms**. The loudest chunk b is **recorded and stops nothing**; above **20** in step 1s: no next step until the architect has looked |
 | V fundamental (step 2), "fundamental avg" of the L V and R V lines | about 15 LSB rms (6.3 mV) | above **29 LSB rms** (12.6 mV, +6 dB) on either side. **Read it yourself: the decoder does not judge it** |
 | Voltage (steps 3, 4) | within +-3 dB | outside **+-6 dB**; 3 to 6 dB off: no next step |
 | Current (steps 3, 4) = voltage / impedance line | 2.45 to 7.35 ohm | outside that range |
@@ -717,11 +738,12 @@ real output, which step 1s is the first to test. Independent of that, EXP2770 ha
 | Sense | no rail hit, ADMAC errors 0 | rail hit in an ACTIVE chunk, any ADMAC error |
 | Pavel | what the step says | "Стоп", louder than announced, harsh, rattling, a smell |
 
-**Why 20 and 10 LSB rms for the V floor** (architect, 2026-12-25): the reason is hazard. 20 LSB rms is about 8.5 mV, about 15 microwatt,
-in one 50 ms chunk; full output is near 14,700 LSB rms. The quietest chunk shows whether the floor itself is high (10, unchanged).
-**A stop by the right loudest chunk can be a false one:** the right amplifier has a short transient when it switches on. It was 64 LSB
-rms (27 mV, about 0.15 mW) in EXP3308, outside the ACTIVE chunks in the tone run, but inside one in checkpoint 3, where the clock
-also stopped once. It is still a stop: read, report, do not repeat on your own.
+**"Last chunk"** means the last ACTIVE one: read it during the tone too, because after the stop the last chunk may not be ACTIVE.
+
+**Why 10 and 20 LSB rms for the V floor** (architect, 2026-12-25): the quietest and the last chunk show whether the floor itself is
+high (10, unchanged). The loudest chunk is judged by hazard: 20 LSB rms is about 8.5 mV, about 15 microwatt, in one 50 ms chunk, while full
+output is near 14,700 LSB rms. It does not stop a step, because the right side has shown one loud chunk while muted: 64 LSB rms (27 mV,
+about 0.15 mW) in checkpoint 3, where the clock also stopped once. In the tone run of EXP3308 its 64 lay outside the ACTIVE chunks.
 
 **Steps 5 and 6 use this whole table too**, power and calculated temperature included. Only three rows need a sine and cannot be
 read with music: voltage, current, distortion. For these, steps 3 and 4 and the 10 dB rule stand in.
@@ -730,7 +752,9 @@ read with music: voltage, current, distortion. For these, steps 3 and 4 and the 
 FE.TX_STATUS, ENABLES, CLOCK_SEL and DATA_SEL of P0 and P1, and NCO.CTRL, each read as expected with `written=` 0: the stop
 sequence has already written its zeros over the start values. The same ten appeared in EXP2780; during play it passed there.
 
-**Clear the m1n1 gap counters before step 1.** In EXP3308 they held an uncovered 96 ms gap since before S1, above the 40 ms stop value.
+**Clear the m1n1 gap window before each tone step**, while muted: `hv_sdzg_report(clear=True)`. In EXP3308 it held an uncovered 96 ms gap
+since before S1. The clear resets **only** `gap_max_clr` and the poll figures. `covered_max` (70.9 ms in EXP3308) and both `long` counters run on
+since the boot, so for these the change between the report before and the report after the step counts, not the value.
 
 **m1n1 report only while muted and with no stream open**, so after the mute, never during a tone or music.
 
@@ -751,6 +775,9 @@ REVOKE, which is a stop value anyway.
 Counters count from the reading **before** the step: checkpoint 2 leaves an EXPIRED on purpose in the same boot.
 
 **Any stop ends the ladder for today.** No repeat at the same or a higher level, except the one BETWEEN repeat.
+
+**For the next package, not ordered yet** (architect, 2026-12-25): the driver starts at the floor instead of -30 dB; the sense averages are
+cleared at each tone, so that a step no longer depends on a device restart.
 
 ### Who mutes
 
