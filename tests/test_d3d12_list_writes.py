@@ -26,6 +26,7 @@ PROGRAM = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #define APPLE_AGX_D3D12_NATIVE_OWNER 1
 #define VOID void
 #define APIENTRY
@@ -35,7 +36,7 @@ PROGRAM = r'''
 typedef unsigned UINT, UINT32; typedef int HRESULT, BOOL; typedef uint64_t UINT64; typedef int DXGI_FORMAT;
 enum { kDescriptorUavBuffer = 5, kCommandClearUav = 8, kCommandTextureRegionCopy = 7, kCommandResolve = 12, kListCommands = 6 };
 enum { D3D12DDI_RT_BUFFER = 1, D3D12DDI_RT_TEXTURE2D = 3 };
-enum D3D12DDI_RESOLVE_MODE { D3D12DDI_RESOLVE_MODE_DECOMPRESS, D3D12DDI_RESOLVE_MODE_MIN, D3D12DDI_RESOLVE_MODE_MAX, D3D12DDI_RESOLVE_MODE_AVERAGE };
+enum D3D12DDI_RESOLVE_MODE { D3D12DDI_RESOLVE_MODE_DECOMPRESS, D3D12DDI_RESOLVE_MODE_MIN, D3D12DDI_RESOLVE_MODE_MAX, D3D12DDI_RESOLVE_MODE_AVERAGE, D3D12DDI_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK_0073 };
 struct D3D12DDI_RECT { long left, top, right, bottom; };
 struct D3D12DDI_HDEVICE { void *pDrvPrivate; }; struct D3D12DDI_HCOMMANDLIST { void *pDrvPrivate; };
 struct D3D12DDI_HRESOURCE { void *pDrvPrivate; };
@@ -50,7 +51,7 @@ struct AgxD3d12Resource { AgxD3d12Heap *heap; int type; UINT width, height, leve
 PLANES
 struct AgxD3d12Descriptor { UINT kind; AgxD3d12Heap *heap; UINT64 offset, bytes; };
 struct AgxD3d12ClearUav { AgxD3d12Descriptor view; UINT values[4], is_float, marker_out, rects; };
-struct AgxD3d12Resolve { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, src_layer; DXGI_FORMAT format; UINT dst_x, dst_y, src_x, src_y, width, height; };
+struct AgxD3d12Resolve { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, src_layer, dst_plane, src_plane; D3D12DDI_RESOLVE_MODE mode; DXGI_FORMAT format; UINT dst_x, dst_y, src_x, src_y, width, height; };
 struct AgxD3d12TextureRegionCopy { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, dst_x, dst_y, src_level, src_layer, src_x, src_y, width, height, layers, planar, dst_plane, src_plane; };
 struct AgxD3d12Command { UINT kind, unpredicated; AgxD3d12ClearUav clear_uav; AgxD3d12Resolve resolve; AgxD3d12TextureRegionCopy region_copy; };
 struct AgxD3d12CommandList { AgxD3d12Device *device; UINT closed, commands, immediates, immediates_out; AgxD3d12Command command[8]; };
@@ -90,10 +91,10 @@ int main() {
   ResolveSubresourceRegion(h, hd, 1, 40, 10, hs, 1, &rect, 28, D3D12DDI_RESOLVE_MODE_AVERAGE);
   const AgxD3d12Resolve &v = list.command[2].resolve;
   assert(errors == 2 && list.commands == 3 && list.command[2].kind == kCommandResolve && v.dst_level == 1 && v.src_layer == 1 &&
-         v.dst_x == 40 && v.dst_y == 10 && v.src_x == 8 && v.src_y == 4 && v.width == 16 && v.height == 16);
+         v.dst_x == 40 && v.dst_y == 10 && v.src_x == 8 && v.src_y == 4 && v.width == 16 && v.height == 16 && v.mode == D3D12DDI_RESOLVE_MODE_AVERAGE);
   ResolveSubresourceRegion(h, hd, 1, 49, 10, hs, 1, &rect, 28, D3D12DDI_RESOLVE_MODE_AVERAGE); /* 49 + 16 > 64 */
   assert(errors == 3 && list.commands == 3);
-  ResolveSubresourceRegion(h, hd, 0, 0, 0, hs, 0, nullptr, 28, D3D12DDI_RESOLVE_MODE_MIN); assert(errors == 4);
+  ResolveSubresourceRegion(h, hd, 0, 0, 0, hs, 0, nullptr, 28, D3D12DDI_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK_0073); assert(errors == 4);
   ResolveSubresourceRegion(h, hs, 1, 0, 0, hs, 1, nullptr, 28, D3D12DDI_RESOLVE_MODE_DECOMPRESS);
   assert(errors == 4 && list.commands == 3);
   ResolveSubresourceRegion(h, hd, 0, 1, 2, hs, 1, nullptr, 28, D3D12DDI_RESOLVE_MODE_DECOMPRESS);
@@ -108,6 +109,17 @@ int main() {
          p.dst_layer == 0 && p.src_layer == 1 && p.width == 32 && p.height == 16);
   ResolveSubresourceRegion(h, hz, 5, 0, 0, hz, 7, nullptr, 45, D3D12DDI_RESOLVE_MODE_AVERAGE); assert(errors == 5 && list.commands == 5);
   ResolveSubresourceRegion(h, hz, 5, 0, 0, hz, 8, nullptr, 45, D3D12DDI_RESOLVE_MODE_DECOMPRESS); assert(errors == 6 && list.commands == 5);
+  /* ResolveSubresource takes either plane: subresource 5 is the stencil of mip 1 slice 0 */
+  ResolveSubresource(h, hz, 5, hz, 6, 45);
+  const AgxD3d12Resolve &w1 = list.command[5].resolve;
+  assert(errors == 6 && list.commands == 6 && w1.dst_plane == 1 && w1.dst_level == 1 && w1.dst_layer == 0 && w1.src_plane == 1 && w1.src_layer == 1 && !w1.width && w1.mode == D3D12DDI_RESOLVE_MODE_AVERAGE);
+  /* the smallest and largest sample, of a stencil too, in a rectangle */
+  for (D3D12DDI_RESOLVE_MODE m : {D3D12DDI_RESOLVE_MODE_MIN, D3D12DDI_RESOLVE_MODE_MAX}) {
+    list.commands = 5; ResolveSubresourceRegion(h, hz, 4, 2, 3, hz, 6, &rect, 45, m);
+    const AgxD3d12Resolve &q = list.command[5].resolve;
+    assert(errors == 6 && list.commands == 6 && q.mode == m && q.dst_plane == 1 && q.src_plane == 1 && q.src_layer == 1 && q.dst_x == 2 && q.dst_y == 3 && q.src_x == 8 && q.width == 16);
+  }
+  list.commands = 5; ResolveSubresource(h, hz, 8, hz, 0, 45); ResolveSubresource(h, hz, 0, hz, 8, 45); assert(errors == 8 && list.commands == 5);
   return 0;
 }
 '''
@@ -117,7 +129,7 @@ class ListWrites(unittest.TestCase):
     def test_recorders(self):
         source = PROGRAM.replace('\nPLANES\n', '\n' + plane_formats(DDI) + '\n', 1)
         source = source.replace('\nOFFER\n', '\n' + cut('static HRESULT APIENTRY OfferResources(', '/* C2a (D3D12-C plan'), 1)
-        source = source.replace('\nLISTS\n', '\n' + cut('static VOID APIENTRY ResolveSubresourceRegion(',
+        source = source.replace('\nLISTS\n', '\n' + cut('static VOID APIENTRY ResolveSubresource(',
                                              'static_assert(std::is_same_v<decltype(&ResolveSubresourceRegion)'), 1)
         source = source.replace('\nCLOSE\n', '\n' + cut('static VOID APIENTRY CloseCommandList(',
                                                           'static VOID APIENTRY ResetCommandList('), 1)

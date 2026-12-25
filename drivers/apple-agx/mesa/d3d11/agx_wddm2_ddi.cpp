@@ -719,14 +719,43 @@ CheckDirectFlipSupport(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE,
       *supported = FALSE;
 }
 
-/* ClearView: render-target and unordered-access views, whole or by
- * rectangles (clipped to the view by the runtime). */
+/* ClearView: render-target, depth-stencil and unordered-access views, whole or
+ * by rectangles (clipped to the view by the runtime). Of a depth-stencil view
+ * the runtime admits those without a stencil; Color[0] is the depth. */
 void APIENTRY
 ClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE type, VOID *hView, const FLOAT color[4],
           const D3D10_DDI_RECT *rects, UINT nRects)
 {
    if (!hView || !color) {
       refuse(hDevice, "reject-wddm2-clearview", E_INVALIDARG, (UINT)type);
+      return;
+   }
+   if (type == D3D10DDI_HT_DEPTHSTENCILVIEW) {
+      D3D10DDI_HDEPTHSTENCILVIEW dsv = {hView};
+      struct pipe_surface *surface = &CastDepthStencilView(dsv)->surface;
+      const double depth = !(color[0] > 0.0f) ? 0.0 : color[0] < 1.0f ? color[0] : 1.0;
+      D3D10_DDI_RECT full = {};
+      if (!nRects) {
+         full.right = (LONG)pipe_surface_width(surface);
+         full.bottom = (LONG)pipe_surface_height(surface);
+         rects = &full;
+         nRects = 1;
+      }
+      for (UINT i = 0; rects && i < nRects; ++i) {
+         const D3D10_DDI_RECT &r = rects[i];
+         if (r.right <= r.left || r.bottom <= r.top)
+            continue;
+         /* one slice at a time and without the predicate, as below */
+         for (unsigned layer = surface->first_layer; layer <= surface->last_layer; ++layer) {
+            struct pipe_surface slice = *surface;
+            slice.first_layer = slice.last_layer = layer;
+            if (!AgxD3d10WindowsClearDepthRect(CastDevice(hDevice)->pipe, &slice, depth, r.left, r.top,
+                                               r.right - r.left, r.bottom - r.top)) {
+               refuse(hDevice, "reject-wddm2-clearview", E_FAIL, (UINT)type);
+               return;
+            }
+         }
+      }
       return;
    }
    if (type == D3D10DDI_HT_RENDERTARGETVIEW) {

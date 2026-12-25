@@ -70,6 +70,10 @@ int AgxD3d10WindowsClearRenderTargetRect(
     struct pipe_context *Pipe, struct pipe_surface *Surface,
     const union pipe_color_union *Color, UINT X, UINT Y, UINT Width,
     UINT Height);
+/* the same for the depth of a depth-stencil view; a stencil keeps its values */
+int AgxD3d10WindowsClearDepthRect(
+    struct pipe_context *Pipe, struct pipe_surface *Surface, double Depth,
+    UINT X, UINT Y, UINT Width, UINT Height);
 BOOL AgxD3d10WindowsIdentity(AGX_D3D10_WINDOWS_DEVICE *Device,
                              ULONGLONG *OwnerCookie,
                              ULONG *DeviceGeneration);
