@@ -50,7 +50,7 @@ struct AgxD3d12Resource { AgxD3d12Heap *heap; int type; UINT width, height, leve
 PLANES
 struct AgxD3d12Descriptor { UINT kind; AgxD3d12Heap *heap; UINT64 offset, bytes; };
 struct AgxD3d12ClearUav { AgxD3d12Descriptor view; UINT values[4], is_float, marker_out, rects; };
-struct AgxD3d12Resolve { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, src_layer; DXGI_FORMAT format; UINT dst_x, dst_y, src_x, src_y, width, height; };
+struct AgxD3d12Resolve { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, src_layer; DXGI_FORMAT format; UINT dst_x, dst_y, src_x, src_y, width, height, mode, dst_plane, src_plane; };
 struct AgxD3d12TextureRegionCopy { AgxD3d12Heap *dst, *src; UINT dst_level, dst_layer, dst_x, dst_y, src_level, src_layer, src_x, src_y, width, height, layers, planar, dst_plane, src_plane; };
 struct AgxD3d12Command { UINT kind; AgxD3d12ClearUav clear_uav; AgxD3d12Resolve resolve; AgxD3d12TextureRegionCopy region_copy; };
 struct AgxD3d12CommandList { AgxD3d12Device *device; UINT closed, commands, immediates, immediates_out; AgxD3d12Command command[8]; };
@@ -93,7 +93,7 @@ int main() {
          v.dst_x == 40 && v.dst_y == 10 && v.src_x == 8 && v.src_y == 4 && v.width == 16 && v.height == 16);
   ResolveSubresourceRegion(h, hd, 1, 49, 10, hs, 1, &rect, 28, D3D12DDI_RESOLVE_MODE_AVERAGE); /* 49 + 16 > 64 */
   assert(errors == 3 && list.commands == 3);
-  ResolveSubresourceRegion(h, hd, 0, 0, 0, hs, 0, nullptr, 28, D3D12DDI_RESOLVE_MODE_MIN); assert(errors == 4);
+  ResolveSubresourceRegion(h, hd, 0, 0, 0, hs, 0, nullptr, 28, static_cast<D3D12DDI_RESOLVE_MODE>(4)); assert(errors == 4); /* sampler feedback */
   ResolveSubresourceRegion(h, hs, 1, 0, 0, hs, 1, nullptr, 28, D3D12DDI_RESOLVE_MODE_DECOMPRESS);
   assert(errors == 4 && list.commands == 3);
   ResolveSubresourceRegion(h, hd, 0, 1, 2, hs, 1, nullptr, 28, D3D12DDI_RESOLVE_MODE_DECOMPRESS);
@@ -107,6 +107,10 @@ int main() {
          p.dst_layer == 0 && p.src_layer == 1 && p.width == 32 && p.height == 16);
   ResolveSubresourceRegion(h, hz, 5, 0, 0, hz, 7, nullptr, 45, D3D12DDI_RESOLVE_MODE_AVERAGE); assert(errors == 5 && list.commands == 5);
   ResolveSubresourceRegion(h, hz, 5, 0, 0, hz, 8, nullptr, 45, D3D12DDI_RESOLVE_MODE_DECOMPRESS); assert(errors == 6 && list.commands == 5);
+  ResolveSubresourceRegion(h, hz, 5, 0, 0, hz, 7, nullptr, 45, D3D12DDI_RESOLVE_MODE_MAX);
+  const AgxD3d12Resolve &m = list.command[5].resolve;
+  assert(errors == 6 && list.commands == 6 && list.command[5].kind == kCommandResolve && m.mode == 2 && m.dst_plane == 1 && m.src_plane == 1 &&
+         m.dst_level == 1 && m.dst_layer == 0 && m.src_layer == 1 && v.mode == 3 && !v.dst_plane && !v.src_plane);
   return 0;
 }
 '''

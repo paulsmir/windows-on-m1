@@ -10496,6 +10496,13 @@ static void n24_open(N24 *t, const char *step, ID3D12Device *device, ID3D12Comma
     memset(t, 0, sizeof(*t));
     t->device = device; t->queue = queue; t->fence = fence; t->signal = base; t->step = step;
 }
+/* ResolveSubresourceRegion belongs to tier 1 of programmable sample positions (DirectX-Specs, ProgrammableSamplePositions):
+ * without the tier the runtime itself fails the list and never calls the driver. */
+static int n24_region_offered(ID3D12Device *device) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 options = {0};
+    return SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS2, &options, sizeof(options))) &&
+           options.ProgrammableSamplePositionsTier >= D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+}
 static int n24_close(N24 *t, unsigned bad) {
     const int pass = SUCCEEDED(t->hr) && !bad;
     if (!pass && SUCCEEDED(t->hr))
@@ -11138,6 +11145,7 @@ static int n24_resolve(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12Fe
     const FLOAT zero[4] = {0};
     unsigned bad = 0;
     N24 t;
+    if (!n24_region_offered(device)) return n24_not_offered("RRGN", "ProgrammableSamplePositionsTier 0");
     n24_open(&t, "RRGN", device, queue, fence, base);
     ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS);
     const N24Texture source = n24_texture(&t, DXGI_FORMAT_R8G8B8A8_UNORM, 32, 32, 1, 1, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
@@ -11232,6 +11240,7 @@ static int n24_resolve_depth(ID3D12Device *device, ID3D12CommandQueue *queue, ID
     N24Read read[2] = {0};
     unsigned bad = 0;
     N24 t;
+    if (!n24_region_offered(device)) return n24_not_offered("RRGNDEP", "ProgrammableSamplePositionsTier 0");
     n24_open(&t, "RRGNDEP", device, queue, fence, base);
     ID3D12RootSignature *root = n24_root(&t, N24_ROOT_GRAPHICS), *compute_root = n24_root(&t, N24_ROOT_TEXTURE);
     ID3D12DescriptorHeap *heap = n24_heap(&t, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2);
@@ -11506,12 +11515,14 @@ static int pl_clear(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT
 static int pl_view(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_VIEW); }
 static int pl_box(ID3D12Device *d, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 b) { return pl_step(d, q, f, b, PL_BOX); }
 
+#include "agx_d3d12_probe_sampos.h"
 #include "agx_d3d12_probe_msabi.h"
 static const struct { const char *name; probe_step step; } named_steps[] = {
-    /* the groups N3124 (eight) and PLANES (six) first, run_named counts on it */
+    /* the groups N3124 (eight), PLANES (six) and SAMPOS (four) first, run_named counts on it */
     {"INT64", n24_int64}, {"VPRTVS", n24_layer_vs}, {"VPRTDS", n24_layer_ds}, {"SREF", n24_sref},
     {"VP16E", n24_viewports_equal}, {"VP16D", n24_viewports_different}, {"RRGN", n24_resolve}, {"RRGNDEP", n24_resolve_depth},
     {"SREFCOPY", n24_sref_copy}, {"PLUP", pl_upload}, {"PLCOPY", pl_copy}, {"PLRES", pl_resource}, {"PLCLEAR", pl_clear}, {"PLVIEW", pl_view},
+    {"SPCOVER", sp_cover}, {"SPDEPTH", sp_depth}, {"RRMODE", sp_resolve}, {"RRMODEZS", sp_resolve_zs},
     {"PLBOX", pl_box}, /* part of a depth-stencil subresource: outside the documented API */
     {"QWAIT", qwait},
     {"QWAITLIFE", qwait_life}, {"QWAITDROP", qwait_drop},
@@ -11550,11 +11561,11 @@ static const struct { const char *name; probe_step step; } named_steps[] = {
     {"C44A", step_c44a}, {"C44B", step_c44b}, {"C48A", step_c48a}, {"C49A", c49_typed_uav_loads}, {"C50A", step_c50a}, {"C51A", step_c51a}, {"C52A", step_c52a}, {"C53A", step_c53a}, {"C57A", step_c57a}, {"C58A", step_c58a}, {"C59A", step_c59a}, {"C59B", step_c59b}, {"C60A", step_c60a}, {"C61A", step_c61a}, {"C61B", step_c61b}, {"C61C", step_c61c}, {"C61D", step_c61d}, {"C62A", step_c62a}};
 /* the steps named by argv[from...]; the word N3124 stands for its group */
 static void run_named(IDXGIAdapter1 *adapter, int argc, char **argv, int from) {
-    static const struct { const char *name; unsigned first, count; } groups[] = {{"N3124", 0, 8}, {"PLANES", 8, 6}};
+    static const struct { const char *name; unsigned first, count; } groups[] = {{"N3124", 0, 8}, {"PLANES", 8, 6}, {"SAMPOS", 14, 4}};
     for (int b = from; b < argc; ++b)
         if (!strcmp(argv[b], "plant")) g_plant = 1;
     for (int b = from; b < argc; ++b) {
-        for (unsigned g = 0; g < 2; ++g) {
+        for (unsigned g = 0; g < sizeof(groups) / sizeof(groups[0]); ++g) {
             unsigned count[3] = {0};
             if (strcmp(argv[b], groups[g].name)) continue;
             for (unsigned i = groups[g].first; i < groups[g].first + groups[g].count; ++i) {

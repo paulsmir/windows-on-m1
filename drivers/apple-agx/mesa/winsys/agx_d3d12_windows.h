@@ -392,6 +392,14 @@ typedef struct {
 HRESULT AgxD3d12OwnerResolve(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel, unsigned DstLayer,
                              const AGX_D3D12_BUFFER *Src, unsigned SrcLayer, DXGI_FORMAT Format,
                              const AGX_D3D12_RESOLVE_REGION *Region);
+/* ResolveSubresourceRegion's modes that need a shader or a plane: MIN and MAX
+ * of colour, depth and stencil, AVERAGE of depth (colour goes to
+ * AgxD3d12OwnerResolve). Mode is D3D12_RESOLVE_MODE. */
+enum { AGX_D3D12_RESOLVE_MIN = 1, AGX_D3D12_RESOLVE_MAX = 2, AGX_D3D12_RESOLVE_AVERAGE = 3 };
+HRESULT AgxD3d12OwnerResolveSamples(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Dst, unsigned DstLevel,
+                                    unsigned DstLayer, unsigned DstPlane, const AGX_D3D12_BUFFER *Src, unsigned SrcLayer,
+                                    unsigned SrcPlane, DXGI_FORMAT Format, const AGX_D3D12_RESOLVE_REGION *Region,
+                                    unsigned Mode);
 /* C21 LIMITED: POT square1..32,depth1..2048,levels1/2,R32_UINT/RGBA8.
  * Pure allocation query; no owner/Screen/device creation.
  * Actual creation uses the same uncompressed one-BO modifier and64KiB size. */
@@ -634,6 +642,9 @@ typedef struct {
   } Vb[AGX_D3D12_VB_SLOTS];
   float BlendFactor[4];
   unsigned StencilRef;
+  /* SetSamplePositions: PPP_MULTISAMPLECTL for targets of SampleCount
+   * samples; SampleCount 0 = the standard positions */
+  unsigned SampleCount, SampleWord;
   unsigned VertexCount, InstanceCount, StartVertex, StartInstance;
   /* C6d: an indexed draw (IndexSize 2 or 4): VertexCount/StartVertex count
    * indices; RestartIndex 0 = no strip cut */

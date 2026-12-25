@@ -111,6 +111,15 @@ int AgxWin32AsahiImportLinearPlanes(
 void AgxWin32AsahiResourceRelease(struct pipe_resource **);
 struct pipe_surface;
 union pipe_color_union;
+/* SetSamplePositions for the draws from here on: the packed word (agx_win32_
+ * sample_positions.h) of batches with Samples samples; Samples 0 = the
+ * standard positions. */
+void AgxWin32AsahiSetSamplePositions(struct pipe_context *Context,unsigned Samples,unsigned Word);
+/* The fragment shader of a MIN (Max 0) or MAX resolve: every sample of the
+ * texel fetched, Kind 0 float, 1 unsigned, 2 signed integer. */
+void *AgxWin32AsahiCreateMinMaxResolve(struct pipe_context *Context,int Array,unsigned Samples,unsigned Kind,int Max);
+/* agx_blit with that fragment shader (util_blitter_blit's fs_override). */
+int AgxWin32AsahiBlitShader(struct pipe_context *Context,const struct pipe_blit_info *Blit,void *Fs);
 int AgxWin32AsahiClearRenderTargetRect(
     struct pipe_context *, struct pipe_surface *,
     const union pipe_color_union *, unsigned x, unsigned y,

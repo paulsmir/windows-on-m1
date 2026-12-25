@@ -56,6 +56,7 @@ static void agx_legalize_xfb(agx_context *c){
   agx_flush_batch_for_reason(c,&batches[current],"simulated XFB readers");
  agx_legalize_feedback_loops(c);
 }
+static void agx_win32_sample_positions(agx_context *){assert(false);}
 static void perf_debug_ctx(agx_context *,const char *,...){}
 static void agx_win32_draw_indirect_count(agx_context *,const pipe_draw_info *,unsigned,const pipe_draw_indirect_info *,const pipe_draw_start_count_bias *){assert(false);}
 static void agx_draw_vbo_windows_body(pipe_context *,const pipe_draw_info *,unsigned,const pipe_draw_indirect_info *,const pipe_draw_start_count_bias *,unsigned);
@@ -140,7 +141,7 @@ class HeapDrawHazards(unittest.TestCase):
             start=h.index('struct agx_context {')
             # Compile the actual layout prefix, including base and callbacks.
             prefix=h[start:h.index('   struct agx_compiled_shader *vs',start)]+'};\n'
-            source='#include <stddef.h>\nstruct pipe_context {void *screen;};\n'+prefix
+            source='#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\nstruct pipe_context {void *screen;};\n'+prefix
             source+='_Static_assert(offsetof(struct agx_context,base)==0,"pipe downcast ABI");\n'
             source+='int main(void){return 0;}\n'
             (p/'layout.c').write_text(source)
@@ -165,7 +166,7 @@ class HeapDrawHazards(unittest.TestCase):
             callback=function(owner,'static void validate_heap_refs(')+owner[a:owner.index('static void unbind_heaps',a)]
         setter=body(scene,'AgxWin32AsahiSetDrawBindings') if 'AgxWin32AsahiSetDrawBindings(' in scene else ''
         header=HEADER.replace('struct pipe_context {','struct pipe_draw_info;struct pipe_draw_indirect_info;struct pipe_draw_start_count_bias;\nstruct pipe_context {void (*draw_vbo)(struct pipe_context *,const struct pipe_draw_info *,unsigned,const struct pipe_draw_indirect_info *,const struct pipe_draw_start_count_bias *,unsigned);')
-        header=header.replace('bool any_faults;','bool any_faults;struct agx_batch *batch;int (*windows_draw_bindings)(void *);void *windows_draw_bindings_data;struct agx_win32_indirect_stream *windows_indirect_stream;unsigned windows_indirect_path,windows_indirect_reason,windows_indirect_encode_us,dirty;')
+        header=header.replace('bool any_faults;','bool any_faults,windows_sample_used;struct agx_batch *batch;int (*windows_draw_bindings)(void *);void *windows_draw_bindings_data;struct agx_win32_indirect_stream *windows_indirect_stream;unsigned windows_indirect_path,windows_indirect_reason,windows_indirect_encode_us,dirty;')
         prelude=PROGRAM[:PROGRAM.index('int main(')].replace('@@OWNER@@',function(owner,'static HRESULT bind_heap_samplers(')+function(owner,'static HRESULT bind_heaps('))
         native=function(scene,'static unsigned heap_sampler_headroom(')+body(scene,'AgxWin32AsahiBatchSamplerHandles')
         draw=DRAW.replace('@@COUNT_HELPER@@','').replace('@@WRAPPER@@',wrapper).replace('@@CALLBACK@@',callback).replace('@@SETTER@@',setter).replace('@@CALLSITE@@',owner[start:end]).replace('@@BODY_PREPARE@@',preparation)
