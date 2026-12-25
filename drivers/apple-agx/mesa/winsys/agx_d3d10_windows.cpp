@@ -511,6 +511,15 @@ static BOOL presentation_private_format(
   }
 }
 
+/* Asahi compresses a render target and cannot write a compressed image: the
+ * first dispatch into it would copy the whole texture into a new, writable one
+ * (agx_decompress). With the image bind it is writable from the start, as every
+ * other unordered-access texture of this frontend is. */
+static unsigned presentation_private_bind(const D3D10DDIARG_CREATERESOURCE *r) {
+  return PIPE_BIND_RENDER_TARGET|PIPE_BIND_SAMPLER_VIEW|
+      ((r->BindFlags & D3D11_DDI_BIND_UNORDERED_ACCESS)?PIPE_BIND_SHADER_IMAGE:0u);
+}
+
 /* Presents show the resolved and converted image. */
 static void presentation_resolve(struct pipe_context *context,
     const AGX_D3D10_WINDOWS_PRESENTATION_RESOURCE *record) {
@@ -1274,7 +1283,7 @@ HRESULT AgxD3d10WindowsPresentationCreate(
     templ.nr_samples=templ.nr_storage_samples=
         (uint8_t)CreateResource->SampleDesc.Count;
     templ.usage=PIPE_USAGE_DEFAULT;
-    templ.bind=PIPE_BIND_RENDER_TARGET|PIPE_BIND_SAMPLER_VIEW;
+    templ.bind=presentation_private_bind(CreateResource);
     if(width && height && width<=ADMISSION_PRESENTATION_MAX_EXTENT &&
        height<=ADMISSION_PRESENTATION_MAX_EXTENT)
       record->Private=Device->Screen->resource_create(Device->Screen,&templ);

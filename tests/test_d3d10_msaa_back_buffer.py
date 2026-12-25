@@ -55,6 +55,7 @@ static LONG InterlockedExchange(volatile LONG *p,LONG value){const LONG old=*p;*
 enum {DXGI_FORMAT_UNKNOWN=0,DXGI_FORMAT_B8G8R8X8_UNORM=88,DXGI_FORMAT_B8G8R8X8_UNORM_SRGB=93,DXGI_FORMAT_R16G16B16A16_FLOAT=10,DXGI_FORMAT_R10G10B10A2_UNORM=24,DXGI_FORMAT_R8G8B8A8_UNORM=28,DXGI_FORMAT_R8G8B8A8_UNORM_SRGB=29,DXGI_FORMAT_B8G8R8A8_UNORM=87,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB=91};
 enum pipe_format : int {PIPE_FORMAT_NONE,PIPE_FORMAT_B8G8R8A8_UNORM,PIPE_FORMAT_R8G8B8A8_UNORM,PIPE_FORMAT_R32_FLOAT,PIPE_FORMAT_R10G10B10A2_UNORM,
  PIPE_FORMAT_R16G16B16A16_FLOAT,PIPE_FORMAT_B8G8R8A8_SRGB,PIPE_FORMAT_R8G8B8A8_SRGB};
+enum {PIPE_BIND_RENDER_TARGET=2,PIPE_BIND_SAMPLER_VIEW=8,PIPE_BIND_SHADER_IMAGE=0x8000};
 enum {PIPE_MASK_RGBA=15,PIPE_TEX_FILTER_NEAREST=0,PIPE_TEX_FILTER_LINEAR=1};
 struct pipe_resource {unsigned width0,height0;enum pipe_format format;unsigned nr_samples;};
 struct pipe_box {int x,y,z,width,height,depth;};
@@ -125,6 +126,11 @@ int main(){
  /* written by a compute shader or a copy only: no render target binding */
  for(unsigned bind : {D3D10_DDI_BIND_PRESENT|D3D11_DDI_BIND_UNORDERED_ACCESS,D3D10_DDI_BIND_PRESENT})
   {r.BindFlags=bind;assert(admitted(r,PIPE_FORMAT_R16G16B16A16_FLOAT));}
+ /* Asahi cannot write a compressed image, and compresses one without the image bind */
+ assert(!(presentation_private_bind(&r) & PIPE_BIND_SHADER_IMAGE));
+ for(unsigned bind : {0u,D3D10_DDI_BIND_RENDER_TARGET})
+  {r.BindFlags=bind|D3D10_DDI_BIND_PRESENT|D3D11_DDI_BIND_UNORDERED_ACCESS;
+   assert(presentation_private_bind(&r)==(PIPE_BIND_RENDER_TARGET|PIPE_BIND_SAMPLER_VIEW|PIPE_BIND_SHADER_IMAGE));}
 
  pipe_context context={blit};AGX_D3D10_WINDOWS_DEVICE device={AgxD3d10DeviceReady,&context};
  pipe_resource shared={1280,720,PIPE_FORMAT_B8G8R8A8_UNORM,0},single={1280,720,PIPE_FORMAT_R8G8B8A8_UNORM,0},
@@ -174,6 +180,7 @@ class MsaaBackBuffer(unittest.TestCase):
             'static BOOL presentation_convert', 'static BOOL presentation_formats_enabled',
             'static DXGI_FORMAT presentation_window_surface_format',
             'static DXGI_FORMAT presentation_storage_format', 'static UINT presentation_bind_flags',
+            'static unsigned presentation_private_bind',
             r'static struct pipe_resource \*presentation_rendered',
             'static BOOL presentation_private_format', 'static void presentation_resolve',
             'static BOOL presentation_blt_box', 'HRESULT AgxD3d10WindowsPresentationBlt'))
