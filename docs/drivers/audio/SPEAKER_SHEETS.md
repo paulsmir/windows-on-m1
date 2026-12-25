@@ -797,7 +797,7 @@ a stale translation, as far as an invalidate of all streams clears it (run 4).
 - Hypothesis: at 0x200000 the ADMAC gets the SIO firmware's code whatever our page table says. Which mechanism does that is not known.
   Proof: the first 0x5000 bytes of `__TEXT` (address from the live ADT, read at the m1n1 proxy, file stays local) are the recorded block.
 
-### Part B: -80 dB, Pavel at the machine
+### Part B: -80 dB, Pavel at the machine (replaced by S-FIRST, part 2; not to be run)
 
 Level and limits of step 1s (`appliedCdB=-8000`, PLAY_CFG2 0xa0, same stop values). Order fixed, 60 s each, mute between them:
 
@@ -824,6 +824,83 @@ The length points to the place: **2560** frames = the whole ring, **1280** = one
 buffer after the DMA (ADMAC SRAM, MCA), **16** = distortion. Expected strength for full-scale random data: 1.2 LSB rms; detection limit
 about 0.1. Later package: the DART ERROR and its address registers at the stop too.
 Report left and right separately. No step after part B, whatever it shows.
+
+## S-FIRST: 0.1.12.29, from the silent proof to the first sound
+
+Order of the acting architect, 2026-12-25, after EXP3314 (S-RING, part A4). 0.1.12.29 moves the audio window to 0x400000, away
+from the SIO firmware. Part 1 is silent and needs nobody. **Part 2 is closed until Pavel's own yes, given in the chat of the bench
+session, with Pavel at the machine.** Not run yet.
+
+| Slots | Device address |
+|---|---|
+| headphones | 0x400000, 0x440000 |
+| microphone | 0x480000, 0x4c0000 |
+| speakers | 0x500000, 0x540000 |
+| V/I sense | 0x580000, 0x5c0000 |
+
+### Gates (one missing: play nothing)
+
+- Installed files and decoder: the hashes in `SHA256SUMS` of the 0.1.12.29 folder. `SpeakerProtection` = 1. Neither `SpeakerDartPlace` nor
+  `SpeakerDartFlushAll` in the service's `Parameters` (0.1.12.28 only; 0.1.12.29 does not read them).
+- `SpkVolRcpt`, CURRENT: `stage=1`, `ceilingCdB=-3000`. The amplifiers stay at mute (0xc8) until Windows asks for a volume; the driver
+  offers its lowest step (-95.5 dB) first, but **Windows may bring back an older volume.** So mute the endpoint first, then read
+  `muted=1` and `appliedCdB=-10000`, then play.
+- Only `spk.exe` plays: Steam, games, browser and players closed. m1n1 guard gates as in S-RING.
+- Restart the audio device before every run; the decoder must show `starts=1`. Save the raw receipts after every run, before anything else.
+
+### Part 1: silent, nobody needed
+
+| Run | Play, endpoint muted | Question |
+|---|---|---|
+| 1 | `spk.exe tone 60` | does our tone arrive? |
+| 2 | device restart, `spk.exe tone 60` | again, with new tables and new memory? |
+| 3 | device restart, `spk.exe zero 60` | is it really our data? |
+
+**Judge**, `AA_SENSE_STEP=1s`, `AA_SENSE_LEVEL_DB=-100`:
+- **Runs 1 and 2, both sides:** coherent V fundamental 0.15 to 0.27 LSB (right data 0.209), WORDS CORRECT, and `ring_pattern.py <run.txt>
+  <raw-a60.txt of EXP3312>`: NOTHING REPEATS. The decoder does not judge the ring any more.
+- **Run 3, both sides:** V fundamental below 0.05 LSB, NOTHING REPEATS. `SpkPcmRcpt` shows `or` = 0 for both channels.
+- **Every run:** `S-DMA VERDICT: ADDRESSES EQUAL`, descriptor 0 at 0x00500000; `PTE.SLOT4.*`, `PTE.SLOT4B.*`, `DESC0.*` and `DESC1.*` PASS;
+  `S-DART VERDICT: NO FAULT`; no guard violation, link fault or lease expiry. The V/I sense channel is tested by this too: its words
+  arrive at 0x580000.
+- `S-RCPT VERDICT` is no gate here. After a stop it says FAIL for ten clock and port rows whose written value is the stop's zero, although
+  the value read is right (EXP3314, all runs).
+- Anything else: report, no further run, no part 2.
+
+**Regression of the headphone path, silent:** jack empty, nobody's headset in it. `ForceJackPlugged` = 1 in the device key, device restart,
+headphone endpoint muted, 10 s tone on the headphones. Pass: `StreamRcptTx` with `admacErrors=0` and about 48000 frames per second in
+`PosRcptTx`, no step FAIL that 0.1.12.12 did not show. Its ring is now at 0x400000. Afterwards `ForceJackPlugged` = 0, device restart, read back.
+
+**The microphone** (now at 0x480000) has no endpoint without a headset. When Pavel offers one: record 10 s, `StreamRcptRx` with
+`admacErrors=0`, the recording is not all zeros. The headphones by ear on the same occasion, and only when Pavel offers.
+Until then the microphone counts as **not tested** with 0.1.12.29.
+
+### Part 2: audible steps, each with Pavel's own yes for that step
+
+Before the first: part 1 passed, Pavel at the machine, headset out, stop word "Стоп" / "Stop". The start state is muted. Set the level, read
+`appliedCdB`, then play. Mute after every step; read before asking for the next. Never skip a step, **never above -30 dB**. "No
+sound" is a reading, not a reason to go louder. Protection, stop values and the row for the current: S-LADDER; its gates 2 and 5 are
+replaced by part 1 and the gates above.
+
+| Step | Level | Play | `appliedCdB` | PLAY_CFG2 | Pass on both sides | Yes |
+|---|---|---|---|---|---|---|
+| 1 | -80 dB | tone 60 s | -8000 | 0xa0 | the list below; nothing to hear | own yes |
+| 2 | -60 dB | tone 10 s | -6000 | 0x78 | `1a1` "not distorted"; Pavel: no buzz | own yes |
+| 3 | -40 dB | tone 10 s | -4000 | 0x50 | `1b`, level -40: CLEAN; Pavel: even tone | own yes |
+| 4 | -30 dB, the end | tone 5 s | -3000 | 0x3c | `1b`, level -30: CLEAN, 10 dB +-1 dB above step 3; Pavel accepts the sound | own yes |
+
+**Step 1, numbers only** (`AA_SENSE_STEP=1s`, `AA_SENSE_LEVEL_DB=-80`), left and right:
+
+| What | Expected | Pass |
+|---|---|---|
+| 1 kHz in V | 2.09 LSB peak | 1.48 to 2.95, WORDS CORRECT |
+| 3, 6 and 9 kHz in V | noise, about 0.01 LSB each | each at most 0.10 LSB (5 % of the tone); EXP3308 had 0.034 to 0.073 **without** any tone |
+| Repeated data, `ring_pattern.py <run.txt> <raw-a60.txt>` | NOTHING REPEATS | NOTHING REPEATS. The old block would be 1.2 LSB rms here, over ten times the limit |
+| Harmonics 2 to 10 together | a few % | below 30 % |
+| 1 kHz in I | 1.59 LSB peak | at most 2.25; a low current is only written down |
+
+REPEATS every 16 frames with the tone present: that is distortion of our tone, not the old block. Report, no louder step.
+A clear tone at -80 dB, or any harsh sound: mute at once.
 
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
 

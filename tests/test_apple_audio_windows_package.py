@@ -6,6 +6,7 @@ SpeakerProtection (written 0 at every install) can enable the speaker model.  Ou
 src/speaker.c, speaker code exists only inside #ifdef AA_SPEAKER_PROTECTION blocks.
 """
 from pathlib import Path
+import json
 import re
 import unittest
 
@@ -526,6 +527,22 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         self.assertNotIn("detection limit", ps)
         self.assertIn("SpkRingRcpt v1 capture=", ps)
         self.assertIn("judge: tools/audio/ring_pattern.py", ps)
+
+    def test_first_sound_sheet(self):
+        # Order of the acting architect 2026-12-25: silent proof twice, regression, then -80 dB; every audible step needs
+        # Pavel's own yes for that step, nothing above -30 dB.  The addresses are the machine table's.
+        sheet = (ROOT / "docs" / "drivers" / "audio" / "SPEAKER_SHEETS.md").read_text()
+        sec = sheet[sheet.index("## S-FIRST:"):sheet.index("## S-LADDER:")]
+        dma = json.loads((ROOT / "config" / "j313-audio.json").read_text())["dma"]
+        base = int(dma["iova_base"], 16)
+        for word in ("0.1.12.29", "`stage=1`", "`ceilingCdB=-3000`", "`muted=1`", "`appliedCdB=-10000`", "WORDS CORRECT",
+                     "NOTHING REPEATS", "S-DART VERDICT: NO FAULT", "AA_SENSE_LEVEL_DB=-100", "AA_SENSE_LEVEL_DB=-80",
+                     "Pavel's own yes", "never above -30 dB", "0.15 to 0.27", "1.48 to 2.95", "jack empty",
+                     f"0x{base + 0x100000:x}", f"0x{base:x}", f"0x{base + 0x80000:x}", f"0x{base + 0x180000:x}"):
+            self.assertIn(word, sec)
+        self.assertNotIn("0x200000", sec)
+        for step in ("-60 dB", "-40 dB", "-30 dB"):  # each louder step is named and has its own yes
+            self.assertRegex(sec, rf"(?m)^\| \d \| {step}.*\| own yes \|$")
 
     def test_no_switch_moves_the_speaker_ring(self):
         # The test switches of 0.1.12.28 are gone after EXP3314: no registry value decides about a device address.
