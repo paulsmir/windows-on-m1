@@ -702,7 +702,12 @@ static void add_transparent(int s, int d, U32 honor, U32 rects) {
   c->NumSubRects = make_rects(d, &c->Dst, &c->SubRects, rects, 1);
   source_box(s, &c->Src);
   c->SrcIndex = (U32)s; c->DstIndex = (U32)d; c->SrcPitch = surf[s].pitch;
-  c->Color = honor ? colour(s) : colour(s) & 0x00ffffffu;
+  /* Half the time the colour of the first pixel drawn: it must stay out,
+   * without HonorAlpha whatever its alpha is. */
+  c->Color = rnd() % 2u ? colour(s) : wget(s,
+      stretched(c->SubRects[0].Left, c->Dst.Left, c->Dst.Right, c->Src.Left, c->Src.Right, 0),
+      stretched(c->SubRects[0].Top, c->Dst.Top, c->Dst.Bottom, c->Src.Top, c->Src.Bottom, 0));
+  if (!honor) c->Color &= 0x00ffffffu;
   c->Flags = honor;
 }
 static void add_text(int a, int g, int d, U32 gamma, U32 rects) {
@@ -887,6 +892,18 @@ int main(void) {
       assert(!job.OpCount && t.Refused == 1u && t.RefusedReason == want[i]);
       *c = saved;
     }
+    /* A gamma row the table does not have: the kernel would read past it. */
+    { const U32 rows = surf[3].v.Height;
+      start(); add_text(1, 3, 0, 4u, 1u);
+      surf[3].v.Height = 5u; k = 0;
+      assert(AppleAgxGdiTranslate(stream, stream_bytes, lookup, NULL, &k, &job, &t));
+      assert(job.OpCount == 1u && !t.Refused);
+      surf[3].v.Height = 4u; k = 0;
+      assert(AppleAgxGdiTranslate(stream, stream_bytes, lookup, NULL, &k, &job, &t));
+      assert(!job.OpCount && t.Refused == 1u &&
+             t.RefusedReason == APPLE_AGX_GDI_REFUSED_FORMAT);
+      surf[3].v.Height = rows;
+      start(); add_fill(0, 1u, 0u, 1u); }
     /* A rect beyond the surface is cut, one outside it draws nothing. */
     c->u.ColorFill.SubRects = &outside;
     k = 0;
