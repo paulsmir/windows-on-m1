@@ -6,6 +6,9 @@ WHAT REAL BUG OR INVARIANT WILL THIS TEST CATCH?
 - a system page used through its aperture address instead of its real one;
 - a write through a read-only page;
 - a kernel mapping left behind, or used after it was removed;
+- a write into pages Windows may have given away: a process whose page table
+  update was refused (Windows was told SUCCESS), a graph left half changed, a
+  context whose new root was refused, or one that is being closed;
 - a job without an end: past the time limit it stops, and says what is missing;
 - a job drawn twice, by the CPU and then by the GPU (Skip).
 Runs the production bodies with the real drawer.
@@ -58,8 +61,8 @@ typedef struct {void *CpuAddress;ULONGLONG GuestIpaAddress,Bytes;} ADMISSION_SCA
 typedef struct _SHADOW {struct _SHADOW *Next;ULONGLONG BrokerIpa;APPLE_AGX_GPUVA_G3_LOGICAL_PTE *LogicalPtes;} ADMISSION_G3_TABLE_SHADOW;
 typedef struct {void *GpuvaG3State;struct {int Aperture;} Memory;volatile LONG GdiJobs[AdmissionGdiJobCounters];} ADMISSION_CONTEXT;
 typedef struct {ADMISSION_CONTEXT *Adapter;int Lock;} ADMISSION_G3_STATE;
-typedef struct {ADMISSION_G3_STATE *State;struct {int Created,Uncertain;ULONGLONG RootIpa;APPLE_AGX_GPUVA_G3_NODE *Parents;} Graph;ADMISSION_G3_TABLE_SHADOW *TableShadows;} ADMISSION_G3_PROCESS;
-typedef struct {void *GpuvaG3Process;} ADMISSION_RENDER_CONTEXT;
+typedef struct {ADMISSION_G3_STATE *State;BOOLEAN Poisoned;struct {int Created,Uncertain;ULONGLONG RootIpa;APPLE_AGX_GPUVA_G3_NODE *Parents;} Graph;ADMISSION_G3_TABLE_SHADOW *TableShadows;} ADMISSION_G3_PROCESS;
+typedef struct {void *GpuvaG3Process;ULONGLONG GpuvaG3RootIpa;BOOLEAN GpuvaG3Poisoned,GpuvaG3Closing;} ADMISSION_RENDER_CONTEXT;
 #define LOCAL 0x900000000ULL
 #define SYSTEM 0x40000000ULL
 #define APERTURE 0x7000000ULL /* where the aperture segment says they are */
@@ -105,7 +108,7 @@ static void map(ULONGLONG va,ULONGLONG ipa,UINT segment,UINT flags){
 int main(void){
  ADMISSION_CONTEXT adapter={0};ADMISSION_G3_STATE state={&adapter,0};
  APPLE_AGX_GPUVA_G3_NODE middle={0},root={0};ADMISSION_G3_TABLE_SHADOW shadow={NULL,3,ptes};
- ADMISSION_G3_PROCESS process={0};ADMISSION_RENDER_CONTEXT context={&process};
+ ADMISSION_G3_PROCESS process={0};ADMISSION_RENDER_CONTEXT context={&process,1,0,0};
  static ADMISSION_GDI_SUBMISSION s,fresh;APPLE_AGX_GDI_TRANSLATION t;
  APPLE_AGX_GDI_JOB_RECT full={0,0,(int)W,(int)H};APPLE_AGX_GDI_CMD cmd;
  unsigned i,cursor=0,done;
@@ -149,6 +152,22 @@ int main(void){
  tick=ADMISSION_GDI_CPU_LIMIT_100NS/2u;DRAW();NOLEAK();tick=0;
  for(done=i=0;i<8;++i) for(unsigned k=0;k<1024;++k) done+=PAGE(i)[k]!=0;
  assert(done>0 && done<8*1024 && adapter.GdiJobs[AdmissionGdiJobCpuPixelsLost]==(LONG)(2048+8*1024-done));
+ /* The tables are not Windows' any more: not one page is touched. */
+ memset(sys,0,sizeof(sys));memset(local+0x5000,0,4096);memset(pool,0,sizeof(pool));
+ adapter.GdiJobs[AdmissionGdiJobLost]=0;
+ for(i=0;i<4;++i){
+  const LONG cpu=adapter.GdiJobs[AdmissionGdiJobCpu];const int before=maps;
+  process.Poisoned=i==0;process.Graph.Uncertain=i==1;context.GpuvaG3Closing=i==2;
+  if(i==3){context.GpuvaG3Poisoned=1;context.GpuvaG3RootIpa=0;}
+  adapter.GdiJobs[AdmissionGdiJobLostWhy]=0;DRAW();NOLEAK();
+  assert(adapter.GdiJobs[AdmissionGdiJobLostWhy]==ADMISSION_GDI_LOST_CONTEXT &&
+         adapter.GdiJobs[AdmissionGdiJobLost]==(LONG)i+1 && maps==before && adapter.GdiJobs[AdmissionGdiJobCpu]==cpu);
+  for(unsigned p=0;p<8;++p) for(unsigned k=0;k<1024;++k) assert(!PAGE(p)[k]);
+ }
+ process.Graph.Uncertain=context.GpuvaG3Closing=0;
+ /* A reset of the GPU poisons the context alone: its tables are good. */
+ context.GpuvaG3RootIpa=1;DRAW();NOLEAK();for(i=0;i<8;++i) CHECK(i);
+ context.GpuvaG3Poisoned=0;adapter.GdiJobs[AdmissionGdiJobLost]=2;
  /* The context lost its process: nothing to draw in, no crash. */
  context.GpuvaG3Process=NULL;DRAW();NOLEAK();
  assert(adapter.GdiJobs[AdmissionGdiJobLostWhy]==ADMISSION_GDI_LOST_CONTEXT && adapter.GdiJobs[AdmissionGdiJobLost]==3);
@@ -168,9 +187,12 @@ class GdiCpuDraw(unittest.TestCase):
         funcs = "\n".join(body(source, n) for n in (
             "AdmissionG3FindPagingEdge", "AdmissionG3ResolveLogicalVa",
             "AdmissionG3SnapshotAperture", "AdmissionG3MapPagingIpa"))
+        current = re.search(r"static BOOLEAN AdmissionG3GdiTableCurrent\(.*?^}",
+                            source, re.S | re.M).group(0)
         stop = re.search(r"static int AdmissionG3GdiCpuStop\(.*?^}",
                          source, re.S | re.M).group(0)
         funcs += state + page + "\n" + stop + "\n" + \
+            current + "\n" + \
             body(source, "AdmissionG3DrawGdiLocked") + \
             "\n" + body(source, "AdmissionGpuvaG3DrawGdi")
         code = FIXTURE.replace("@@FUNCS@@", funcs).replace("@@SRCCOPY@@", "1")

@@ -242,12 +242,18 @@ static void gdi_cases(ADMISSION_CONTEXT *adapter, ADMISSION_G3_STATE *state,
            refusal == 4u && gdi_drawn_here == 0u &&
            !adapter->GdiBoundJob.Ops[0].Skip && !adapter->GdiBoundJob.Ops[1].Skip);
   }
-  /* Alone, the CPU draws all of it, once, and the GPU job runs empty. */
   state->ActiveProcess = NULL; state->ActiveFence = 0u;
+  /* The CPU has no mappings it may use either: refused, nothing touched. */
+  gdi_draw_refused = 1;
+  assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) != STATUS_SUCCESS &&
+         state->ActiveProcess == NULL && !adapter->GdiBoundJob.Ops[0].Skip &&
+         gdi_drawn_here == 0u);
+  gdi_draw_refused = 0;
+  /* Alone, the CPU draws all of it, once, and the GPU job runs empty. */
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS);
   assert(gdi_drawn_here == 1u && adapter->GdiBoundJob.Ops[0].Skip == 1u &&
          adapter->GdiBoundJob.Ops[1].Skip == 1u &&
-         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 2u);
+         (unsigned)adapter->GdiJobs[AdmissionGdiJobSkipped] == before + 3u);
   state->ActiveProcess = NULL; state->ActiveFence = 0u; state->ActiveContext = NULL;
   assert(AdmissionGpuvaG3BeginJob(adapter, context, 54u) == STATUS_SUCCESS &&
          gdi_drawn_here == 1u); /* a second start does not draw again */

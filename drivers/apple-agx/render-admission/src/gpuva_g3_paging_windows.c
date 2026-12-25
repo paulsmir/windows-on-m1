@@ -1789,21 +1789,45 @@ static unsigned char *AdmissionG3GdiCpuPage(void *opaque, unsigned long long va,
   return address;
 }
 
+/* Whether the page tables kept here are the ones Windows believes in; under
+ * state->Lock. They are not once an update was refused: Windows is told
+ * SUCCESS all the same (BuildPagingBufferChecked poisons the process) and may
+ * give the pages away. The other ways to a stale table:
+ * - Graph.Uncertain: a change of the graph ended half done;
+ * - a refused SetRootPageTable before the process was reached: the context
+ *   has no root and is poisoned, the process still has the old one. (A GPU
+ *   reset poisons the context too, but leaves its root: the table is good.)
+ * - teardown: the context is closing or has left its process.
+ * An update still being refused has not been answered yet: Windows owns its
+ * pages until then, and the poison waits for this lock. */
+static BOOLEAN AdmissionG3GdiTableCurrent(const ADMISSION_G3_STATE *state,
+    const ADMISSION_RENDER_CONTEXT *context) {
+  const ADMISSION_G3_PROCESS *process =
+      (const ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
+  return process != NULL && process->State == state && !process->Poisoned &&
+      process->Graph.Created && !process->Graph.Uncertain &&
+      !context->GpuvaG3Closing &&
+      !(context->GpuvaG3Poisoned && context->GpuvaG3RootIpa == 0ULL)
+      ? TRUE : FALSE;
+}
+
 /* APPLE_AGX_GDI_CPU_STOP */
 static int AdmissionG3GdiCpuStop(void *opaque) {
   return KeQueryInterruptTime() >= ((ADMISSION_G3_GDI_CPU *)opaque)->Deadline;
 }
 
-_Use_decl_annotations_ void AdmissionG3DrawGdiLocked(
-    ADMISSION_G3_PROCESS *process, APPLE_AGX_GDI_JOB *job) {
-  ADMISSION_CONTEXT *adapter = process->State->Adapter;
+_Use_decl_annotations_ BOOLEAN AdmissionG3DrawGdiLocked(
+    ADMISSION_G3_STATE *state, ADMISSION_RENDER_CONTEXT *context,
+    APPLE_AGX_GDI_JOB *job) {
+  ADMISSION_CONTEXT *adapter = state->Adapter;
   ADMISSION_G3_GDI_CPU cpu;
   APPLE_AGX_GDI_CPU_CURSOR at;
   ULONGLONG lost = ~0ULL;
   UINT i;
+  if (!AdmissionG3GdiTableCurrent(state, context)) return FALSE;
   RtlZeroMemory(&cpu, sizeof(cpu));
   RtlZeroMemory(&at, sizeof(at));
-  cpu.Process = process;
+  cpu.Process = (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
   cpu.Deadline = KeQueryInterruptTime() + ADMISSION_GDI_CPU_LIMIT_100NS;
   if (NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &cpu.Local))) {
     (void)AppleAgxGdiJobDrawCpu(job, AdmissionG3GdiCpuPage,
@@ -1817,12 +1841,13 @@ _Use_decl_annotations_ void AdmissionG3DrawGdiLocked(
   for (i = 0u; i < job->OpCount && i < APPLE_AGX_GDI_JOB_MAX_OPS; ++i)
     job->Ops[i].Skip = 1u;
   InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobCpu]);
-  if (lost == 0ULL) return;
+  if (lost == 0ULL) return TRUE;
   InterlockedExchangeAdd(&adapter->GdiJobs[AdmissionGdiJobCpuPixelsLost],
                          lost > 0xffffffULL ? 0xffffff : (LONG)lost);
   InterlockedIncrement(&adapter->GdiJobs[AdmissionGdiJobLost]);
   InterlockedExchange(&adapter->GdiJobs[AdmissionGdiJobLostWhy],
                       ADMISSION_GDI_LOST_PIXELS);
+  return TRUE;
 }
 
 /* The paging worker, for an ADMISSION_CPU_PACKET_GDI: its fence is active on
@@ -1832,16 +1857,16 @@ _Use_decl_annotations_ void AdmissionGpuvaG3DrawGdi(
   ADMISSION_RENDER_CONTEXT *context =
       (ADMISSION_RENDER_CONTEXT *)(ULONG_PTR)Submission->ContextToken;
   ADMISSION_G3_STATE *state = (ADMISSION_G3_STATE *)Adapter->GpuvaG3State;
-  ADMISSION_G3_PROCESS *process =
-      (ADMISSION_G3_PROCESS *)context->GpuvaG3Process;
-  if (state == NULL || process == NULL || process->State != state) {
+  BOOLEAN drawn = FALSE;
+  if (state != NULL) {
+    ExAcquireFastMutex(&state->Lock);
+    drawn = AdmissionG3DrawGdiLocked(state, context, &Submission->Job);
+    ExReleaseFastMutex(&state->Lock);
+  }
+  if (!drawn) {
     InterlockedIncrement(&Adapter->GdiJobs[AdmissionGdiJobLost]);
     InterlockedExchange(&Adapter->GdiJobs[AdmissionGdiJobLostWhy],
                         ADMISSION_GDI_LOST_CONTEXT);
-  } else {
-    ExAcquireFastMutex(&state->Lock);
-    AdmissionG3DrawGdiLocked(process, &Submission->Job);
-    ExReleaseFastMutex(&state->Lock);
   }
   AdmissionRecordGdiJobs(Adapter);
 }

@@ -4770,11 +4770,10 @@ static NTSTATUS AdmissionGpuvaG3BeginJobAs(ADMISSION_CONTEXT *adapter,
       /* A surface left the GPU's reach since the submit. A GDI job cannot
        * fail: alone, the CPU draws it here and the GPU job runs empty; behind
        * a running job it is refused, and comes back when that has ended. */
-      if (present->Gdi != NULL && !successor && state->ActiveProcess == NULL &&
-          state->PrivateCompletionFence == 0u && !process->Poisoned &&
-          AdmissionG3GdiArenaProven(process, present))
-        AdmissionG3DrawGdiLocked(process, present->Gdi);
-      else
+      if (present->Gdi == NULL || successor || state->ActiveProcess != NULL ||
+          state->PrivateCompletionFence != 0u ||
+          !AdmissionG3GdiArenaProven(process, present) ||
+          !AdmissionG3DrawGdiLocked(state, context, present->Gdi))
         g4_valid = FALSE;
     }
   } else if (adapter->BackendImage.G4Compute) {

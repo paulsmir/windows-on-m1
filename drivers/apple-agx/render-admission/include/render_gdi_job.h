@@ -21,7 +21,7 @@ typedef struct _ADMISSION_GDI_SUBMISSION {
  * CPU job ends after this time whatever it still had to draw. */
 #define ADMISSION_GDI_CPU_LIMIT_100NS 10000000ull
 #define ADMISSION_GDI_LOST_PIXELS 1u  /* AdmissionGdiJobCpuPixelsLost */
-#define ADMISSION_GDI_LOST_CONTEXT 2u /* no process to draw in */
+#define ADMISSION_GDI_LOST_CONTEXT 2u /* no process, or stale tables */
 #define ADMISSION_GDI_LOST_QUEUE 3u   /* queue full, or the adapter stops */
 #define ADMISSION_GDI_LOST_OTHER 4u   /* a submission that is no GDI job */
 
