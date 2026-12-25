@@ -112564,3 +112564,15 @@ EXP3298 HARDWARE ACTUAL 2026-12-25T09:55:31Z: Vulkan step 1 NOT PASSED: the firs
 - No new fault, reset, 4101 or display event, dwm the same process, no test process left, D3D12 suite afterwards 126 / 0.
 - The test programs ran once. Two earlier starts of my script (run-try1.out, run-try2.out) stopped in the script's own checks before any test program was started.
 VERDICT: rejected; not repeated, the architect has the files. Evidence: experiments/EXP3298-vk1.
+
+EXP3299 HARDWARE BEFORE 2026-12-25T09:57:26Z:
+AU1, silent headset audio boot, together with the way back from 3124 (architect orders 2026-12-25; sheet docs/drivers/audio/SOUND_HOUR_BENCH.md on audio/receipts-exp2770 106e79c4, section 4 A to D). GPU package 30.0.3123.0 (0bc88ffac) restaged over 30.0.3124.0, first boot of 3123 after 3124. STANDING stays 3119, 3113 only the emergency fallback.
+SINGLE VARIABLE of the images: the audio pair m1n1 a41c5572 (standing source c8caa0c4 plus three audio commits, speaker amplifiers held in hardware shutdown) with Mu 9f3c60ca (MUAUDHP002, standing table plus the device APPL0006). Started from the Mac only, nothing is written to the boot partition.
+HYPOTHESIS: the pair boots with contract PASS, maps 61/61, routes 15/15 and failed_mask=0x0; graphics, Wi-Fi and storage are as on the standing pair; APPL0006 is present without a driver. Then AppleAudio 0.1.12.12 (sys 524bcb3c) starts with AddStep 301 and D0Step 499, and Headphones and Headset Microphone exist and read unplugged.
+WHY THIS HYPOTHESIS: the same driver passed on the November base (EXP2757, EXP2760); the table was proven offline as the standing one plus one device; the same m1n1 source with the standing flags rebuilds 750619fa bit for bit.
+WINDOWS CONTRACT, AGX/ASAHI CONTRACT, TRANSLATION: as in the audio design; nothing in the driver changes.
+WHAT IS STILL UNKNOWN: whether deep idle and the performance-state code of today's base disturb the audio interrupts (November: maxIsrToDpcUs 497).
+SILENT: Windows volume 0 and muted as soon as an endpoint is active, only zero samples, no tone, jack must read unplugged before ForceJackPlugged is set. No speaker code in the driver.
+PREPARATION on the running guest: the old package 0.1.12.15 (oem32.inf, archived on the Mac as drv-audio-pkg-8d360d0a) and the absent device APPL0006 are removed, both read back.
+STOP: failed_mask not 0, a different budget, IRQ STORM or PACED, SError, DART fault, bugcheck, reset, ADMAC errors, jack not empty. RECOVERY: disable APPL0006, remove the audio package, ordered restart, boot 750619fa + 170a91b4.
+- Launcher launch-kbd3299.sh sha256 61fdf1eddef3373c (launch-kbd.sh 7a1e552094f7eb2c); m1n1 a41c5572451b7d3885b07cc774b059bf7572e09cf6b87d436046614cf0e2a64c; Mu 9f3c60cacdc1c8d3d8526f69526d20a13aa9d98c3e2ff6b85ccbe42ce8dfdd78; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD d12bcbb5f.
