@@ -146,9 +146,9 @@ int main(void){
  /* Time is over after some pages: it returns, and the rest is counted. */
  map(DST+2*4096ULL,LOCAL+0x5000,2,RW);map(DST+5*4096ULL,APERTURE+7*4096ULL,1,RW);
  memset(sys,0,sizeof(sys));memset(local+0x5000,0,4096);memset(pool,0,sizeof(pool));
- tick=ADMISSION_GDI_CPU_LIMIT_100NS/7u;DRAW();NOLEAK();tick=0;
- for(done=i=0;i<8;++i) done+=PAGE(i)[1023]!=0;
- assert(done==3 && adapter.GdiJobs[AdmissionGdiJobCpuPixelsLost]==2048+5*1024);
+ tick=ADMISSION_GDI_CPU_LIMIT_100NS/2u;DRAW();NOLEAK();tick=0;
+ for(done=i=0;i<8;++i) for(unsigned k=0;k<1024;++k) done+=PAGE(i)[k]!=0;
+ assert(done>0 && done<8*1024 && adapter.GdiJobs[AdmissionGdiJobCpuPixelsLost]==(LONG)(2048+8*1024-done));
  /* The context lost its process: nothing to draw in, no crash. */
  context.GpuvaG3Process=NULL;DRAW();NOLEAK();
  assert(adapter.GdiJobs[AdmissionGdiJobLostWhy]==ADMISSION_GDI_LOST_CONTEXT && adapter.GdiJobs[AdmissionGdiJobLost]==3);
@@ -168,7 +168,10 @@ class GdiCpuDraw(unittest.TestCase):
         funcs = "\n".join(body(source, n) for n in (
             "AdmissionG3FindPagingEdge", "AdmissionG3ResolveLogicalVa",
             "AdmissionG3SnapshotAperture", "AdmissionG3MapPagingIpa"))
-        funcs += state + page + "\n" + body(source, "AdmissionG3DrawGdiLocked") + \
+        stop = re.search(r"static int AdmissionG3GdiCpuStop\(.*?^}",
+                         source, re.S | re.M).group(0)
+        funcs += state + page + "\n" + stop + "\n" + \
+            body(source, "AdmissionG3DrawGdiLocked") + \
             "\n" + body(source, "AdmissionGpuvaG3DrawGdi")
         code = FIXTURE.replace("@@FUNCS@@", funcs).replace("@@SRCCOPY@@", "1")
         with tempfile.TemporaryDirectory() as tmp:

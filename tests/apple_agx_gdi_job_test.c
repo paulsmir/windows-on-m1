@@ -609,6 +609,108 @@ static unsigned char *cpu_map(void *o, U64 va, U32 role) {
   assert(!"CPU access outside every surface");
   return NULL;
 }
+/* Stops the drawer at random, and always at the first question: the rest must
+ * go on at the same pixel, with every page mapped again. */
+static U32 stops;
+static int cpu_stop_any(void *o) { (void)o; ++stops; return between(0, 2) != 0; }
+static U64 draw_cpu(const APPLE_AGX_GDI_JOB *j) {
+  APPLE_AGX_GDI_CPU_CURSOR at;
+  U64 pixels = 0u;
+  U32 i;
+  memset(&at, 0, sizeof(at));
+  while (!AppleAgxGdiJobDrawCpu(j, cpu_map, cpu_stop_any, drawn, &at))
+    assert(AppleAgxGdiJobCpuRest(j, &at));
+  for (i = 0; at.Lost != ~0ULL && i < j->RectCount; ++i)
+    pixels += (U64)(j->Rects[i].Right - j->Rects[i].Left) *
+              (U64)(j->Rects[i].Bottom - j->Rects[i].Top);
+  assert(at.Done == pixels && !AppleAgxGdiJobCpuRest(j, &at));
+  return at.Lost;
+}
+
+/* One page of memory behind every address; none while `flat_gone`. */
+static U32 flat[1024];
+static int flat_gone;
+static U32 flat_maps, flat_low, flat_high;
+static U64 flat_last;
+static unsigned char *flat_map(void *o, U64 va, U32 role) {
+  static U32 target[1024];
+  U32 i;
+  (void)o;
+  ++flat_maps;
+  if (flat_gone) return NULL;
+  if (role == APPLE_AGX_GDI_CPU_DESTINATION)
+    return (unsigned char *)target + (va & 0xfffu);
+  /* The first and the last row of the source differ from all the others. */
+  for (i = 0; i < 1024u; ++i)
+    flat[i] = va < 0x40000000ULL + 0x1000u ? flat_low
+              : va >= flat_last ? flat_high : 0xffffffffu;
+  return (unsigned char *)flat + (va & 0xfffu);
+}
+static int flat_stop(void *o) { ++stops; return *(int *)o; }
+
+/* What one stretch of drawing costs before Stop is asked again. */
+static void bounded(void) {
+  static APPLE_AGX_GDI_JOB j;
+  APPLE_AGX_GDI_CPU_CURSOR at;
+  APPLE_AGX_GDI_JOB_OP *op = &j.Ops[0];
+  U32 calls = 0u;
+  int stop = 0;
+  memset(&j, 0, sizeof(j));
+  memset(&at, 0, sizeof(at));
+  j.Magic = APPLE_AGX_GDI_JOB_MAGIC;
+  j.OpCount = j.RectCount = j.LaunchCount = 1u;
+  op->RectCount = 1u;
+  op->Kernel = AppleAgxGdiKernelIdFill;
+  op->Destination.Va = 0x80000000ULL;
+  op->Destination.Width = op->Destination.Height = 16384u;
+  op->Destination.Pitch = 65536u;
+  op->Destination.Bytes = 65536ULL * 16384u;
+  op->Destination.BytesPerPixel = 4u;
+  op->DestinationRect.Right = op->DestinationRect.Bottom = 16384;
+  j.Rects[0] = op->DestinationRect;
+  /* A large surface out of reach: one question to Map a page, and not one
+   * step for each of its pixels. */
+  flat_gone = 1;
+  stops = 0u;
+  assert(AppleAgxGdiJobDrawCpu(&j, flat_map, flat_stop, &stop, &at));
+  assert(at.Lost == 16384ULL * 16384u && at.Done == at.Lost);
+  assert(flat_maps == 16384u * 16u && stops <= flat_maps / 8u);
+  flat_gone = 0;
+  /* One pixel combined from 1024 x 512: it stops inside the pixel, goes on
+   * there, and forgets nothing of the part before. */
+  op->Kernel = AppleAgxGdiKernelIdCombine;
+  op->Mapping = APPLE_AGX_GDI_MAP_COMBINE;
+  op->Parameters[1] = 3u;
+  op->Source = op->Destination;
+  op->Source.Va = 0x40000000ULL;
+  op->Source.Width = 1024u;
+  op->Source.Height = 512u;
+  op->Source.Pitch = 4096u;
+  op->Source.Bytes = 4096ULL * 512u;
+  op->SourceRect.Right = 1024;
+  op->SourceRect.Bottom = 512;
+  op->DestinationRect.Right = op->DestinationRect.Bottom = 1;
+  j.Rects[0] = op->DestinationRect;
+  j.LaunchCount = 512u / (APPLE_AGX_GDI_COMBINE_PIXELS / 1024u);
+  if (!j.LaunchCount) j.LaunchCount = 1u;
+  flat_low = 0xfffffffeu;
+  flat_high = 0xfffffffdu;
+  flat_last = 0x40000000ULL + 4096u * 511u;
+  memset(&at, 0, sizeof(at));
+  stops = 0u;
+  stop = 1;
+  while (!AppleAgxGdiJobDrawCpu(&j, flat_map, flat_stop, &stop, &at)) {
+    ++calls;
+    assert(!at.Done && AppleAgxGdiJobCpuRest(&j, &at) == 1u);
+    assert(calls < 3000u);
+  }
+  if (calls != stops || calls < 1024u * 512u / 4096u)
+    fprintf(stderr, "combine: %u calls, %u stops, lost %llx\n", calls, stops, at.Lost);
+  assert(calls == stops && calls >= 1024u * 512u / 4096u);
+  assert(at.Done == 1u && !at.Lost);
+  assert(get32(flat_map(NULL, 0x80000000ULL, APPLE_AGX_GDI_CPU_DESTINATION)) ==
+         0xfffffffcu);
+}
 static void drawn_begin(void) {
   int i;
   for (i = 0; i < SURFACES_MAX; ++i) {
@@ -661,7 +763,7 @@ static APPLE_AGX_GDI_TRANSLATION run(const char *what) {
              built.Launches == job.LaunchCount);
       total_launches += built.Launches;
       job.Ops[0].Skip = 1u; /* it is the GPU's word, the CPU draws anyway */
-      assert(AppleAgxGdiJobDrawCpu(&job, cpu_map, drawn) == 0u);
+      assert(draw_cpu(&job) == 0u);
     }
     sum.Refused += t.Refused;
     if (t.Refused) sum.RefusedReason = t.RefusedReason;
@@ -974,7 +1076,7 @@ int main(void) {
       assert(AppleAgxGdiTranslate(stream, stream_bytes, lookup, NULL, &k, &job, &t));
       drawn_begin();
       missing_page = (s->v.Va + 0x2000ULL) & ~0xfffULL;
-      lost = AppleAgxGdiJobDrawCpu(&job, cpu_map, drawn);
+      lost = draw_cpu(&job);
       for (n = y = 0; y < s->v.Height; ++y)
         for (x = 0; x < s->v.Width; ++x) {
           const U32 at = y * s->pitch + 4u * x;
@@ -986,13 +1088,18 @@ int main(void) {
       assert(n && lost == n);
       missing_page = 0;
       job.LaunchCount = 7u; /* and trusts no more than the builder */
-      assert(AppleAgxGdiJobDrawCpu(&job, cpu_map, drawn) == ~0ULL);
-      assert(AppleAgxGdiJobDrawCpu(&job, NULL, drawn) == ~0ULL); }
+      assert(draw_cpu(&job) == ~0ULL);
+      { APPLE_AGX_GDI_CPU_CURSOR at;
+        memset(&at, 0, sizeof(at));
+        job.LaunchCount = 1u;
+        assert(AppleAgxGdiJobDrawCpu(&job, NULL, cpu_stop_any, drawn, &at) &&
+               at.Lost == ~0ULL); } }
     c->u.ColorFill.SubRects = &away;
     k = 0;
     assert(AppleAgxGdiTranslate(stream, stream_bytes, lookup, NULL, &k, &job, &t));
     assert(!job.OpCount && !t.Refused);
   }
+  bounded();
   puts("gdi job: PASS");
   return 0;
 }

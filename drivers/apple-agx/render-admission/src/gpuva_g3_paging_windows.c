@@ -1777,8 +1777,7 @@ static unsigned char *AdmissionG3GdiCpuPage(void *opaque, unsigned long long va,
     MmUnmapIoSpace(cpu->Mapping[role], APPLE_AGX_GDI_CPU_PAGE_BYTES);
     cpu->Mapping[role] = NULL;
   }
-  if (KeQueryInterruptTime() >= cpu->Deadline ||
-      !NT_SUCCESS(AdmissionG3ResolveLogicalVa(cpu->Process,
+  if (!NT_SUCCESS(AdmissionG3ResolveLogicalVa(cpu->Process,
           cpu->Process->Graph.RootIpa, va,
           role == APPLE_AGX_GDI_CPU_DESTINATION ? TRUE : FALSE, &ipa,
           &segment)) ||
@@ -1790,17 +1789,27 @@ static unsigned char *AdmissionG3GdiCpuPage(void *opaque, unsigned long long va,
   return address;
 }
 
+/* APPLE_AGX_GDI_CPU_STOP */
+static int AdmissionG3GdiCpuStop(void *opaque) {
+  return KeQueryInterruptTime() >= ((ADMISSION_G3_GDI_CPU *)opaque)->Deadline;
+}
+
 _Use_decl_annotations_ void AdmissionG3DrawGdiLocked(
     ADMISSION_G3_PROCESS *process, APPLE_AGX_GDI_JOB *job) {
   ADMISSION_CONTEXT *adapter = process->State->Adapter;
   ADMISSION_G3_GDI_CPU cpu;
+  APPLE_AGX_GDI_CPU_CURSOR at;
   ULONGLONG lost = ~0ULL;
   UINT i;
   RtlZeroMemory(&cpu, sizeof(cpu));
+  RtlZeroMemory(&at, sizeof(at));
   cpu.Process = process;
   cpu.Deadline = KeQueryInterruptTime() + ADMISSION_GDI_CPU_LIMIT_100NS;
-  if (NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &cpu.Local)))
-    lost = AppleAgxGdiJobDrawCpu(job, AdmissionG3GdiCpuPage, &cpu);
+  if (NT_SUCCESS(AdmissionMemoryRuntimeLocalView(adapter, &cpu.Local))) {
+    (void)AppleAgxGdiJobDrawCpu(job, AdmissionG3GdiCpuPage,
+                                AdmissionG3GdiCpuStop, &cpu, &at);
+    lost = at.Lost + AppleAgxGdiJobCpuRest(job, &at);
+  }
   KeMemoryBarrier();
   for (i = 0u; i < APPLE_AGX_GDI_CPU_ROLES; ++i)
     if (cpu.Mapping[i] != NULL)
