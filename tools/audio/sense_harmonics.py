@@ -4,7 +4,8 @@
 Input: the text of `reg query HKLM\\SYSTEM\\CurrentControlSet\\Services\\AppleAudio\\Parameters`, saved after the stream.
 SpkSenseRcpt v4 (AppleAudio 0.1.12.30) has harmonics 2..10 of the V and I sense of both amplifiers.  A harmonic of the
 amplifier's output drives a current through the speaker, so V and I both show it; one that only the V sense makes is not
-in the current.  Prints amplitude (LSB peak) and phase to the tone, the verdict per side and, given several runs, the
+in the current.  "IN THE OUTPUT" is the weaker verdict: a shared reference or supply, or a speaker whose own current is
+bent, can look the same.  Prints amplitude (LSB peak) and phase to the tone, the verdict per side and, given several runs, the
 gain and the law of growth from each to the next.  v3 is read too, without a verdict on the source.
 """
 import cmath
@@ -59,33 +60,42 @@ def below(tone, noise):
     return "CLEAN" if 5 * noise <= 0.01 * tone else "UNCLEAR"
 
 
+def line(r, v, i, h):
+    """One V harmonic over the limit.  A bent output drives |V_h| x |I_1| / |V_1| through a load as at 1 kHz; a speaker
+    may take half to one and a half times that, within 45 degrees.  V and I each count from their own tone, so a fixed
+    delay between the two senses drops out (3 to 6 degrees at 1 kHz in EXP3318)."""
+    x, y, ni = relative(r, v, h), relative(r, i, h), r["noise"][i]
+    want = abs(x) * abs(r["tone"][i]) / abs(r["tone"][v])
+    d = dict(h=h, v=abs(x), i=abs(y), expected=want, angle=math.degrees(cmath.phase(x * y.conjugate())))
+    if 0.5 * want < d["i"] < 1.5 * want and d["i"] > 5 * ni and abs(d["angle"]) <= 45:
+        d["verdict"] = "IN THE OUTPUT"
+    elif d["i"] + 2 * ni < 0.25 * want:
+        d["verdict"] = "ONLY IN THE V SENSE"
+    else:
+        d["verdict"] = "UNCLEAR"
+    return d
+
+
 def source(r):
-    """Per side.  The strongest V harmonic h over the limit decides: the output would drive |V_h| x |I_1| / |V_1|."""
+    """Per side: 2 kHz, 3 kHz and the strongest harmonic of V, those over the limit, must all say the same."""
     out = []
     for v, i in zip(r["v"], r["i"]):
         tv, ti, nv, ni = abs(r["tone"][v]), abs(r["tone"][i]), r["noise"][v], r["noise"][i]
-        h = max(HARMONICS, key=lambda k: abs(r["harm"][v, k]))
-        d = dict(limit=limit(tv, nv), h=h, v=abs(r["harm"][v, h]), i=None, expected=None)
-        if (i, 2) not in r["harm"]:
-            d["verdict"] = "CURRENT NOT RECORDED" if d["v"] > d["limit"] else below(tv, nv)
-            out.append(d)
-            continue
-        if d["v"] <= d["limit"]:
-            h = max(HARMONICS, key=lambda k: abs(r["harm"][i, k]))
-            d.update(h=h, i=abs(r["harm"][i, h]))
-            d["verdict"] = "ONLY IN THE CURRENT" if d["i"] > limit(ti, ni) else \
-                "CLEAN" if below(tv, nv) == below(ti, ni) == "CLEAN" else "UNCLEAR"
-            out.append(d)
-            continue
-        got, want = abs(r["harm"][i, h]), d["v"] * ti / tv
-        d.update(i=got, expected=want)
-        if got > 0.5 * want and got > 5 * ni:
-            d["verdict"] = "IN THE OUTPUT"
-        elif got + 2 * ni < 0.2 * want:
-            d["verdict"] = "ONLY IN THE V SENSE"
-        else:
-            d["verdict"] = "UNCLEAR"
+        size = {h: abs(r["harm"][v, h]) for h in HARMONICS}
+        top = max(size, key=size.get)
+        judged = [h for h in sorted({2, 3, top}) if size[h] > limit(tv, nv)]
+        d = dict(limit=limit(tv, nv), top=top, seen=[h for h in HARMONICS if size[h] > 5 * nv], lines=[])
         out.append(d)
+        if (i, 2) not in r["harm"]:
+            d["verdict"] = "CURRENT NOT RECORDED" if judged else below(tv, nv)
+            continue
+        alone = [h for h in HARMONICS if abs(r["harm"][i, h]) > limit(ti, ni) and size[h] <= limit(tv, nv)]
+        d["lines"] = [line(r, v, i, h) for h in judged]
+        said = {x["verdict"] for x in d["lines"]}
+        if not judged:
+            d["verdict"] = "ONLY IN THE CURRENT" if alone else "CLEAN" if below(tv, nv) == below(ti, ni) == "CLEAN" else "UNCLEAR"
+        else:
+            d["verdict"] = said.pop() if len(said) == 1 and not alone else "UNCLEAR"
     return out
 
 
@@ -117,8 +127,12 @@ def main(names):
                         z = relative(r, c, h)
                         line += " | h%d %.4f" % (h, abs(z)) + (" @%+.0f" % math.degrees(cmath.phase(z)) if abs(z) > 5 * r["noise"][c] else "")
                 print(line)
-            print("  %-5s limit %.4f; h%d V %.4f%s: %s" % (side, d["limit"], d["h"], d["v"], "" if d["expected"] is None else
-                  ", I %.4f, from the output it would be %.4f" % (d["i"], d["expected"]), d["verdict"]))
+            for x in d["lines"]:
+                print("  %-5s h%d: V %.4f, I %.4f, from the output it would be %.4f; V against I %+.0f degrees: %s" % (
+                    side, x["h"], x["v"], x["i"], x["expected"], x["angle"], x["verdict"]))
+            hidden = "" if d["verdict"] != "CLEAN" or not d["seen"] else " by the limit, but there: %s - judge the growth" % ", ".join(
+                "h%d" % h for h in d["seen"])
+            print("  %-5s limit %.4f, strongest h%d: %s%s" % (side, d["limit"], d["top"], d["verdict"], hidden))
     for a, b, na, nb in zip(runs, runs[1:], names, names[1:]):
         db = 5 * round(4 * math.log10(abs(b["tone"][b["v"][1]]) / abs(a["tone"][a["v"][1]])))
         print("%s -> %s: %+d dB" % (na, nb, db))

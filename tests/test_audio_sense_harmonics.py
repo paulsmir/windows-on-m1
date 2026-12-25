@@ -63,8 +63,38 @@ class SenseHarmonicsTests(unittest.TestCase):
         less = {k: (0.7 * a, p) for k, (a, p) in i.items()}
         self.assertEqual(sh.source(sh.read(raw({**V, **less})))[0]["verdict"], "IN THE OUTPUT")
 
+    def test_a_current_no_speaker_would_draw_is_not_the_output(self):
+        # review of b84a10d2c: V and I each against its own tone; the size alone is not enough
+        i = {(0, h): (a * 17.88 / 20.98, p) for (_, h), (a, p) in V.items()}
+        for turn, verdict in ((0, "IN THE OUTPUT"), (30, "IN THE OUTPUT"), (-30, "IN THE OUTPUT"), (70, "UNCLEAR"), (180, "UNCLEAR"), (-90, "UNCLEAR")):
+            x = {k: (a, p + turn) for k, (a, p) in i.items()}
+            for start in (0.0, 0.7, 2.9):  # the start of the capture drops out of the phase
+                self.assertEqual(sh.source(sh.read(raw({**V, **x}, start=start)))[0]["verdict"], verdict, (turn, start))
+        much = {k: (2 * a, p) for k, (a, p) in i.items()}  # an impedance below the resistance of the coil
+        self.assertEqual(sh.source(sh.read(raw({**V, **much})))[0]["verdict"], "UNCLEAR")
+
+    def test_two_and_three_khz_must_agree(self):
+        i = {(0, h): (a * 17.88 / 20.98, p) for (_, h), (a, p) in V.items()}
+        left = sh.source(sh.read(raw({**V, (0, 2): i[0, 2]})))[0]  # 2 kHz in the current, 3 kHz not
+        self.assertEqual(left["verdict"], "UNCLEAR")
+        self.assertEqual({x["h"]: x["verdict"] for x in left["lines"]}, {2: "IN THE OUTPUT", 3: "ONLY IN THE V SENSE"})
+        left = sh.source(sh.read(raw({**V, (0, 3): i[0, 3]})))[0]
+        self.assertEqual(left["verdict"], "UNCLEAR")
+        # a line in the current that V does not have spoils "only in the V sense"
+        self.assertEqual(sh.source(sh.read(raw({**V, (0, 5): (0.4, 0)})))[0]["verdict"], "UNCLEAR")
+        # the strongest line counts too, wherever it is
+        left = sh.source(sh.read(raw({**V, (1, 7): (0.9, 0)})))[0]
+        self.assertEqual([x["h"] for x in left["lines"]], [2, 3, 7])
+
+    def test_clean_says_when_a_smaller_line_is_there(self):
+        # -70 dB: a square law gives 0.053 LSB at 2 kHz, below 1 % of the tone: clean by the limit, the fault is not gone
+        k = 10 ** -0.5
+        left, right = sh.source(sh.read(raw({(1, 2): (0.053, 5)}, tone={c: a * k for c, a in TONE.items()})))
+        self.assertEqual((left["verdict"], left["seen"]), ("CLEAN", [2]))
+        self.assertEqual((right["verdict"], right["seen"]), ("CLEAN", []))
+
     def test_the_voltage_sense_makes_them(self):
-        for seed in range(20):
+        for seed in range(100):
             self.assertEqual(sh.source(sh.read(raw(V, seed=seed)))[0]["verdict"], "ONLY IN THE V SENSE")
 
     def test_the_right_side_and_other_channels(self):

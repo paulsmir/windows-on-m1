@@ -571,7 +571,9 @@ class AppleAudioWindowsPackageTests(unittest.TestCase):
         for verdict in ("IN THE OUTPUT", "ONLY IN THE V SENSE", "UNCLEAR", "CLEAN"):
             self.assertIn(f"| {verdict} |", sec)
             self.assertIn(f'"{verdict}"', tool)
-        for word in ("Pavel's own yes for that run", "Silent first", "nothing louder than -60 dB", "never believe a V lower than the one we sent"):
+        for word in ("Pavel's own yes for that run", "Silent first", "nothing louder than -60 dB", "never believe a V lower than the one we sent",
+                     "17.6 %", "the weaker verdict", "does not mean that the fault is gone", "read back", "sent V squared over the coil resistance",
+                     "never per sample", "-40 dB stays closed until"):
             self.assertIn(word, sec.replace("**", ""))
 
     def test_no_switch_moves_the_speaker_ring(self):

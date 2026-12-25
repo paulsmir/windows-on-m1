@@ -1031,14 +1031,18 @@ or lease expiry; a buzz or any harsh sound; Pavel says stop.
 ### Judge
 
 `python3 tools/audio/sense_harmonics.py <run1.txt> <run2.txt>`: amplitude, phase to the tone, one verdict per side, and the law of growth.
+**2 kHz, 3 kHz and the strongest line must all say the same**, otherwise UNCLEAR. Expected in the left current: 0.45 LSB at 2 kHz, 0.20 at 3 kHz.
 
-| Verdict, left, run 2 | 2 kHz in the left current | Meaning | Then |
+| Verdict, left, run 2 | Left current, each judged line | Meaning | Then |
 |---|---|---|---|
-| IN THE OUTPUT | above half of the expected 0.45 LSB | the amplifier's output is bent | the settings are equal already: registers we do not read yet, against Linux. No louder step |
-| ONLY IN THE V SENSE | below 0.09 | the sound is right, the measurement is not | the rule for the protection, below. Then the architect may decide about -40 dB |
-| UNCLEAR | between | no conclusion | no louder step |
-| CLEAN | | it has gone; the start or the package matters | repeat run 2 |
+| IN THE OUTPUT | 0.5 to 1.5 times the expected value, **and** its phase within 45 degrees of V, each against its own tone | the output is bent, most likely | the settings are equal already: registers we do not read yet, against Linux. No louder step |
+| ONLY IN THE V SENSE | below a quarter of the expected value | the sound is right, the measurement is not | the rule for the protection, below. Then the architect may decide about -40 dB |
+| UNCLEAR | anything else | no conclusion | no louder step |
+| CLEAN | | nothing above the limit | run 2: it has gone, the start or the package matters; repeat run 2 |
 
+- IN THE OUTPUT is **the weaker verdict**: a reference or supply that both senses share, or a speaker whose own current is bent, can look the same.
+- The phase: no speaker takes a current that is turned by more than that, or one above what its coil resistance allows. At 1 kHz V and I are 3 to 6 degrees apart (EXP3318).
+- **CLEAN at -70 dB does not mean that the fault is gone:** a square law gives 0.053 LSB there, below the limit of 0.066. The tool then names the line; judge the growth.
 - **Growth, runs 1 and 2, 2 kHz:** power 2 gives 0.053 LSB at -70 dB, power 1.4 gives 0.106. Three levels with EXP3318, not two.
 - **Run 3:** the harmonics stay: the left side alone. They vanish: the right side takes part.
 - **Run 4:** the tool's verdict for a silent side does not count. Left V and I at 1 kHz: below 0.21 LSB, more is crosstalk.
@@ -1047,11 +1051,17 @@ or lease expiry; a buzz or any harsh sound; Pavel says stop.
 ### If it is the sense: what the protection must do before -40 dB
 
 - The model multiplies V and I. A left V that reads 2.55 % low makes the power 2.55 % low, and at the limit (70 K above the start of 50 C) the coil 1.8 K hotter than
-  calculated. The 15 K of headroom cover up to about 20 %. **But at -40 dB the error is unknown:** 25 % if the square goes on.
+  calculated. The 15 K of headroom cover a V error up to 17.6 % (70 K / (1 - e) = 85 K). **At -40 dB the error is unknown:** 25 % if the square goes on, that is
+  23 K, more than the headroom.
 - Today this harms nothing: the model is a shadow. The volume ceiling protects, and it does not use the sense.
-- **Rule for the model, before it may protect:** never believe a V lower than the one we sent. The driver knows samples, volume and gain; it takes the larger of measured and sent V
-  for the power. Today the check against the sent level reacts only below half (`SS_FEED_LOW`).
-- Until then, at -40 dB: the left V is judged against the sent level (within 10 %), and the power is calculated from the sent V.
+- **Rule for the model, before it may protect** (review of b84a10d2c; not coded, not in 0.1.12.30): never believe a V lower than the one we sent.
+  1. Per block the power is the largest of: measured V times I; sent V times I; sent V squared over the coil resistance (in case I reads low).
+     The maximum is taken on the power of the block, never per sample.
+  2. Sent V comes from the samples and from the volume and gain **read back** from the amplifier, plus a tolerance.
+  3. The measured V stays one half of the maximum, and a large difference to the sent V is a fault: EXP2770 played firmware although we "sent" something else.
+     Today that check reacts only below half (`SS_FEED_LOW`).
+  4. The sent V is never used to calculate the coil resistance.
+- **-40 dB stays closed until S-HARM is judged.**
 
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
 
