@@ -3419,6 +3419,8 @@ VOID AdmissionGpuvaG3LockProfileExport(ADMISSION_CONTEXT *, HANDLE Key,
 __declspec(noinline) VOID AdmissionGpuvaG3PrivateCancel(ADMISSION_RENDER_CONTEXT *, ULONG, BOOLEAN);
 VOID AdmissionGpuvaG3PrivatePreempt(ADMISSION_RENDER_CONTEXT *, ULONG);
 BOOLEAN AdmissionGpuvaG3PrivateReported(ADMISSION_CONTEXT *, ADMISSION_RENDER_CONTEXT *, ULONG);
+VOID AdmissionGpuvaG3CaptureHangStreams(ADMISSION_CONTEXT *,
+    ADMISSION_GPU_HANG_CAPTURE *);
 VOID AdmissionGpuvaG3CaptureFaultMapping(ADMISSION_CONTEXT *,
     const ADMISSION_GPU_FAULT_EVENT *, ADMISSION_GPU_FAULT_MAPPING *);
 /* Phase 5a: bind the head pending submission into the empty render slot

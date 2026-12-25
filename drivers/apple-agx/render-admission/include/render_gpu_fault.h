@@ -342,6 +342,7 @@ typedef struct _ADMISSION_GPU_FW_RESTART_RECEIPT {
 #define ADMISSION_TDR_HALT_SKIP_RECOVER 5u
 #define ADMISSION_TDR_HALT_SKIP_HALTED 6u /* halted or resume was not 0 */
 #define ADMISSION_TDR_HALT_SKIP_COUNT 7u  /* halt_count was not N */
+#define ADMISSION_TDR_HALT_SKIP_ENDED 8u  /* every queue of the job retired */
 #define ADMISSION_TDR_HALT_NOT_SENT 0xffffffffu
 #define ADMISSION_TDR_HALT_NO_CHANGE 0xffffffffu
 typedef struct _ADMISSION_GPU_TDR_HALT_OBSERVE {
@@ -451,6 +452,70 @@ unsigned int AdmissionTdrHaltRecoverOutcome(
  * ADMISSION_TDR_RECOVER_NO_QUEUE without a captured job. */
 unsigned int AdmissionTdrHaltRecoverHungQueue(
     const ADMISSION_GPU_RECOVERY_SNAPSHOT *Before);
+
+/* Recovery (pure): 1 when every queue of the captured job was read and stands
+ * at its expected end, so the job has ended and no halt is needed: the reset's
+ * own wait takes the completion. Anything unread counts as not ended. */
+unsigned int AdmissionTdrHaltRecoverJobEnded(
+    const ADMISSION_GPU_RECOVERY_SNAPSHOT *Before);
+
+/* Wom1GpuHangStream (opt-in device value of the same name = 1): where the hung
+ * job's command streams are and their first and last bytes, copied once per
+ * fence before the firmware is resumed, or at the reset when no event came.
+ * Head and Tail are a program's command words: local evidence, never a
+ * tracked file. Nothing is waited for: a busy lock, a job that no longer owns
+ * its page tables or a page without proof is recorded as such and not read. */
+#define ADMISSION_GPU_HANG_STREAM_VERSION 1u
+#define ADMISSION_GPU_HANG_STREAM_BYTES 256u
+#define ADMISSION_GPU_HANG_JOB_SLOTS 8u
+#define ADMISSION_GPU_HANG_SOURCE_EVENT 1u /* firmware event, or host halt */
+#define ADMISSION_GPU_HANG_SOURCE_RESET 2u /* a reset's wait, no event before */
+typedef enum _ADMISSION_GPU_HANG_STATUS {
+  AdmissionGpuHangNone = 0,      /* no such stream in this job */
+  AdmissionGpuHangCopied,        /* all bytes copied */
+  AdmissionGpuHangUnknownJob,    /* no stream was noted for the fence */
+  AdmissionGpuHangBusy,          /* page-table lock held elsewhere */
+  AdmissionGpuHangIdentity,      /* the fence is not a running job */
+  AdmissionGpuHangUncertain,     /* the job does not own its page tables */
+  AdmissionGpuHangNoNative,      /* the GPU has no page at FailVa */
+  AdmissionGpuHangNoLogical,     /* no valid Windows page behind FailVa */
+  AdmissionGpuHangMismatch,      /* the two name different memory */
+  AdmissionGpuHangCopyFailed     /* the physical copy was refused */
+} ADMISSION_GPU_HANG_STATUS;
+/* Noted when the job is built; one of ADMISSION_GPU_HANG_JOB_SLOTS. */
+typedef struct _ADMISSION_GPU_HANG_JOB {
+  unsigned long long CdmVa, CdmBytes, VdmVa;
+  unsigned int Fence, Reserved;
+} ADMISSION_GPU_HANG_JOB;
+typedef struct _ADMISSION_GPU_HANG_STREAM {
+  unsigned long long Va, Length;  /* Length 0: ends in the stream (VDM) */
+  unsigned long long HeadIpa, TailVa, FailVa;
+  unsigned int HeadStatus, HeadBytes, TailStatus, TailBytes;
+  unsigned char Head[ADMISSION_GPU_HANG_STREAM_BYTES];
+  unsigned char Tail[ADMISSION_GPU_HANG_STREAM_BYTES];
+} ADMISSION_GPU_HANG_STREAM;
+typedef struct _ADMISSION_GPU_HANG_CAPTURE {
+  unsigned int Sequence, Source, EventKind, Fence;
+  unsigned int ProcessId, VmSlot, Status, Reserved;
+  ADMISSION_GPU_HANG_STREAM Cdm, Vdm;
+} ADMISSION_GPU_HANG_CAPTURE;
+typedef struct _ADMISSION_GPU_HANG_RECEIPT {
+  unsigned int Version, Bytes, Captures, Reserved;
+  ADMISSION_GPU_HANG_CAPTURE First, Last;
+} ADMISSION_GPU_HANG_RECEIPT;
+/* The slot of Fence, emptied when Restart; a new fence takes the oldest. */
+ADMISSION_GPU_HANG_JOB *AdmissionGpuHangJobSlot(ADMISSION_GPU_HANG_JOB *Slots,
+    unsigned int *Next, unsigned int Fence, unsigned int Restart);
+const ADMISSION_GPU_HANG_JOB *AdmissionGpuHangJobFind(
+    const ADMISSION_GPU_HANG_JOB *Slots, unsigned int Fence);
+/* Fills the stream ranges of Capture from Job (NULL: UnknownJob). */
+void AdmissionGpuHangCapturePrepare(ADMISSION_GPU_HANG_CAPTURE *Capture,
+    const ADMISSION_GPU_HANG_JOB *Job, unsigned int Source,
+    unsigned int EventKind, unsigned int Fence);
+/* 1 when Fence still needs a capture: none yet, or the lock was busy. */
+unsigned int AdmissionGpuHangNeeded(const ADMISSION_GPU_HANG_RECEIPT *Receipt,
+    unsigned int Fence);
+void AdmissionGpuHangRecord(ADMISSION_GPU_HANG_RECEIPT *Receipt);
 
 typedef struct _ADMISSION_GPU_RESET_RECEIPT {
   unsigned int Version, Bytes;

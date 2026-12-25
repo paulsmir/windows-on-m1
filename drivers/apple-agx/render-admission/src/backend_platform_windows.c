@@ -370,6 +370,13 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   /* RecoverChannel commands counted in FirmwareRecoveries: the firmware did
    * not halt for them, so they are no part of N. */
   volatile LONG ChannelRecoveries;
+  /* Wom1GpuHangStream (render_gpu_fault.h). Jobs: written where a job is
+   * built, read by the same thread or by a reset with the worker idle. */
+  BOOLEAN HangStream;
+  BOOLEAN HangUnpublished;
+  unsigned int HangJobNext;
+  ADMISSION_GPU_HANG_JOB HangJobs[ADMISSION_GPU_HANG_JOB_SLOTS];
+  ADMISSION_GPU_HANG_RECEIPT Hang;
   /* TDR-3H-R1: Wom1TdrHaltRecover switch; TdrRecoverArmed from the resume
    * written at ResetFromTimeout entry until the end of the reset's wait
    * (owned by the Resetting holder), TdrRecoverResumeMs its time. */
@@ -4295,6 +4302,21 @@ static VOID AdmissionGpuFaultCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
   }
 }
 
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+/* Wom1GpuHangStream: once per fence; the caller owns the runtime. */
+static VOID AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *Runtime,
+    ULONG Fence, ULONG Source, ULONG EventKind) {
+  if (!Runtime->HangStream || !AdmissionGpuHangNeeded(&Runtime->Hang, Fence))
+    return;
+  AdmissionGpuHangCapturePrepare(&Runtime->Hang.Last,
+      AdmissionGpuHangJobFind(Runtime->HangJobs, Fence), Source, EventKind,
+      Fence);
+  AdmissionGpuvaG3CaptureHangStreams(Runtime->Adapter, &Runtime->Hang.Last);
+  AdmissionGpuHangRecord(&Runtime->Hang);
+  Runtime->HangUnpublished = TRUE;
+}
+#endif
+
 static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
     void *Context, APPLE_AGX_BACKEND_U32 Fence, APPLE_AGX_BACKEND_U32 EventKind) {
   ADMISSION_PLATFORM_RUNTIME *runtime = Context;
@@ -4333,6 +4355,8 @@ static APPLE_AGX_BACKEND_BOOL AdmissionTransportRecover(
       runtime->GpuFaultMappingLast = mapping;
     }
   }
+  AdmissionHangStreamCapture(runtime, Fence, ADMISSION_GPU_HANG_SOURCE_EVENT,
+                             EventKind);
 #endif
   deadline = AdmissionPlatformNowMs() + 100u;
   KeMemoryBarrier();
@@ -5091,6 +5115,12 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildComputeJob(
     (void)AdmissionGpuvaG3FaultDrillApply(runtime->Adapter, fence,
         &input.CdmStreamBase, &input.CdmStreamBytes);
 #endif
+  if (runtime->HangStream) {
+    ADMISSION_GPU_HANG_JOB *slot = AdmissionGpuHangJobSlot(
+        runtime->HangJobs, &runtime->HangJobNext, fence, 1u);
+    slot->CdmVa = input.CdmStreamBase;
+    slot->CdmBytes = input.CdmStreamBytes;
+  }
   if (!AppleAgxRenderSharedMemoryBuildCompute(
           &runtime->Initdata.RenderSharedMemory, &input, &output))
     return APPLE_AGX_BACKEND_FALSE;
@@ -5320,6 +5350,11 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
            AdmissionDynamicOverlaySuccess))
     goto BuildFailure;
   runtime->Depth2BuildStep = ADMISSION_KICK_BUILD_RENDER_BUILT;
+  /* Template object 37 is the VDM stream (apple_agx_g4_builder.c). */
+  if (runtime->HangStream && runtime->Adapter->BackendImage.G4Native)
+    AdmissionGpuHangJobSlot(runtime->HangJobs, &runtime->HangJobNext,
+        Submission->Submission.Fence, 1u)->VdmVa =
+            runtime->Adapter->BackendImage.Objects[37].GpuVa;
   if(dynamic && dynamicView.Bindings->CommandVersion==
        APPLE_AGX_WIN32_COMMAND_VERSION_MIXED_BATCH) {
     const ADMISSION_DYNAMIC_OVERLAY_ENTRY *compute=NULL;
@@ -5402,6 +5437,12 @@ static APPLE_AGX_BACKEND_BOOL AdmissionExternalBuildJob(
     (void)AdmissionGpuvaG3FaultDrillApply(runtime->Adapter,
         Submission->Submission.Fence, &input.CdmStreamBase, &input.CdmStreamBytes);
 #endif
+    if (runtime->HangStream) {
+      ADMISSION_GPU_HANG_JOB *slot = AdmissionGpuHangJobSlot(runtime->HangJobs,
+          &runtime->HangJobNext, Submission->Submission.Fence, 0u);
+      slot->CdmVa = input.CdmStreamBase;
+      slot->CdmBytes = input.CdmStreamBytes;
+    }
     if (!AppleAgxRenderSharedMemoryBuildCompute(
             &runtime->Initdata.RenderSharedMemory, &input, &output))
       goto BuildFailure;
@@ -6660,13 +6701,15 @@ static VOID AdmissionPublishFirmwareRecovery(
       runtime->Provider.QueueProvider.Runtime.DeadlineExpiries !=
           runtime->PublishedDeadlineExpiries;
   BOOLEAN fault = runtime->GpuFaultUnpublished;
+  BOOLEAN hang = runtime->HangUnpublished;
   HANDLE key = NULL;
   UNICODE_STRING name;
   ULONG value[8];
   ADMISSION_GPU_FAULT_RECEIPT receipt;
-  if (!recovery && !fault)
+  if (!recovery && !fault && !hang)
     return;
   runtime->FirmwareRecoveryUnpublished = FALSE;
+  runtime->HangUnpublished = FALSE;
   runtime->GpuFaultUnpublished = FALSE;
   runtime->PublishedDeadlineExpiries =
       runtime->Provider.QueueProvider.Runtime.DeadlineExpiries;
@@ -6698,6 +6741,11 @@ static VOID AdmissionPublishFirmwareRecovery(
     RtlInitUnicodeString(&name, L"Wom1GpuFaultMappingLast");
     (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->GpuFaultMappingLast,
         sizeof(runtime->GpuFaultMappingLast));
+  }
+  if (hang) {
+    RtlInitUnicodeString(&name, L"Wom1GpuHangStream");
+    (void)ZwSetValueKey(key, &name, 0u, REG_BINARY, &runtime->Hang,
+                        sizeof(runtime->Hang));
   }
   (void)ZwFlushKey(key);
   ZwClose(key);
@@ -9960,6 +10008,13 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeStart(
   runtime->GpuFaultUnpublished = FALSE;
   runtime->ReadFaultInfo =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1GpuFaultInfoRead");
+  /* Absent or anything but REG_DWORD 1: nothing is noted, read or written. */
+  runtime->HangStream =
+      AdmissionPlatformSwitchEnabled(Context, L"Wom1GpuHangStream");
+  runtime->HangUnpublished = FALSE;
+  runtime->HangJobNext = 0u;
+  RtlZeroMemory(runtime->HangJobs, sizeof(runtime->HangJobs));
+  RtlZeroMemory(&runtime->Hang, sizeof(runtime->Hang));
   runtime->PreludeTimestampsOff =
       AdmissionPlatformSwitchEnabled(Context, L"Wom1PreludeTimestampsOff");
   runtime->TaStartTimestamps =
@@ -11157,6 +11212,11 @@ _Use_decl_annotations_ NTSTATUS AdmissionPlatformRuntimeQuiesceActive(
   if (Receipt != NULL)
     AdmissionGpuRecoverySnapshot(&runtime->Provider.QueueProvider.Runtime,
                                  &Receipt->RetirementBefore);
+#if defined(APPLE_AGX_GPUVA_G3_QUALIFICATION)
+  AdmissionHangStreamCapture(runtime,
+      runtime->Provider.QueueProvider.Runtime.PendingFence,
+      ADMISSION_GPU_HANG_SOURCE_RESET, 0u);
+#endif
   if (runtime->PostResume.Fence != Fence) {
     /* A new job: the force state of Wom1GpuFaultPostResume belongs to the
      * previous one. Owned here: Resetting is set and the worker is idle. */
@@ -11468,6 +11528,7 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
   ADMISSION_GPU_TDR_HALT_RECOVER *recover = NULL;
   APPLE_AGX_G13_QUEUE_RUNTIME *queue;
   APPLE_AGX_G13_QUEUE_RUNTIME_RESULT queued;
+  ADMISSION_GPU_RECOVERY_SNAPSHOT before;
   LARGE_INTEGER interval;
   ULONGLONG start;
   ULONGLONG now;
@@ -11557,6 +11618,13 @@ _Use_decl_annotations_ VOID AdmissionPlatformRuntimeTdrHaltObserve(
         ADMISSION_REGIONC_PENDING_STAMPS_BYTES >
             regionC->Length - ADMISSION_REGIONC_PENDING_STAMPS_OFFSET) {
       Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_RECOVER;
+      InterlockedExchange(&runtime->Resetting, 0);
+      return;
+    }
+    /* A job that has ended needs no halt: the reset's wait completes it. */
+    AdmissionGpuRecoverySnapshot(queue, &before);
+    if (AdmissionTdrHaltRecoverJobEnded(&before) != 0u) {
+      Observe->SkipReason = ADMISSION_TDR_HALT_SKIP_ENDED;
       InterlockedExchange(&runtime->Resetting, 0);
       return;
     }

@@ -46,6 +46,7 @@ SHIM = r'''
 #include "render_gpu_fault.h"
 #include "apple_agx_asc_transport.h"
 #include "apple_agx_g13_queue_runtime.h"
+#include "render_gpu_recovery_snapshot.h"
 #define _Use_decl_annotations_
 #define TRUE 1
 #define FALSE 0
@@ -366,6 +367,14 @@ int main(void) {
          status_words[8] == 1u && status_words[12] == 0u);
   setup(0, 1); status_words[12] = 1u; run();
   assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_HALTED);
+
+  /* The job ended meanwhile (done == write == its end): no halt. */
+  setup(0, 1); queue_words[2][0] = 2u; run();
+  assert(sends == 0 && routine_calls == 0 && o->SkipReason == ADMISSION_TDR_HALT_SKIP_ENDED);
+  /* An unreadable pointer proves nothing: the halt is sent. */
+  setup(0, 1); queue_words[2][0] = 2u;
+  runtime.Provider.QueueProvider.Runtime.Config.Compute.CpuWritePointer = NULL; run();
+  assert(sends == 1);
 
   /* Acknowledged but the routine refused: counted once, still halted. */
   setup(0, 1); routine_result = 0; run();

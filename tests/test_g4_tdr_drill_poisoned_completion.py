@@ -264,6 +264,12 @@ typedef struct {
   struct { APPLE_AGX_RENDER_SHARED_MEMORY_OWNER RenderSharedMemory; } Initdata;
   ADMISSION_RC_SAMPLE RcCurrent;
 } ADMISSION_PLATFORM_RUNTIME;
+/* Wom1GpuHangStream: test_gpu_hang_stream.py runs it. */
+#define ADMISSION_GPU_HANG_SOURCE_RESET 2u
+static void AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *r, unsigned fence,
+                                       unsigned source, unsigned kind) {
+  (void)r; (void)fence; (void)source; (void)kind;
+}
 /* Read-only GPU diagnostic is tested with real mapped words in test_render_rc_progress. */
 static void AdmissionRcSampleWindows(ADMISSION_PLATFORM_RUNTIME *r, unsigned stage,
                                      unsigned fence, unsigned status) {

@@ -52,6 +52,12 @@ Receipts (REG_BINARY under the APPL0002 device key):
                         PTEs, captured before recovery. Unknown capture state
                         is distinct from an absent mapping; CPU metadata only.
                         v2 freezes up to eight matching paging-ring records.
+  Wom1GpuHangStream     v1, 2320 bytes (Wom1GpuHangStream=1): the hung job's
+                        process, stream addresses and lengths, and the first
+                        and last 256 bytes of each stream (first and latest
+                        captured job of the boot). The words are a program's
+                        content: printed only with --stream-words, and never
+                        to be stored in a tracked file.
 Dump blackbox:
   --dbginfo HEX         the DxgkDdiCollectDbgInfo snapshot (v1 32 or v2 56
                         bytes; dxgkrnl trims trailing zero bytes) from the
@@ -84,8 +90,10 @@ MAPPING_LAST_NAME = 'Wom1GpuFaultMappingLast'
 POST_RESUME_NAME = 'Wom1GpuFaultPostResume'
 # rc82: whether the KMD reports soft faults to the UMD (Wom1SoftFaults = 1).
 SOFT_FAULTS_NAME = 'Wom1SoftFaultState'
+# The hung job's command streams (Wom1GpuHangStream = 1).
+HANG_NAME = 'Wom1GpuHangStream'
 NAMES = (FAULT_NAME, RESET_NAME, RECOVERY_NAME, OMITTED_NAME, MAPPING_NAME, MAPPING_LAST_NAME,
-         POST_RESUME_NAME, SOFT_FAULTS_NAME)
+         POST_RESUME_NAME, SOFT_FAULTS_NAME, HANG_NAME)
 RAW_NAMES = NAMES + (POOL_NAME,)
 
 FAULT_INFO_NOT_READ = 0xacce5515abad1dea
@@ -140,7 +148,7 @@ HALT_OBSERVE = struct.Struct('<20I')
 RESET_V6 = RESET_V5 + HALT_OBSERVE.size
 HALT_OBSERVE_STATES = ('off', 'ran', 'skipped')
 HALT_SKIP_REASONS = ('none', 'state', 'status', 'busy', 'worker', 'recover',
-                     'already-halted', 'count-mismatch')
+                     'already-halted', 'count-mismatch', 'job-ended')
 # APPLE_AGX_ASC_RESULT (apple_agx_asc_transport.h)
 ASC_RESULTS = ('ok', 'invalid-argument', 'timeout', 'clock-regression', 'transport-failed')
 HALT_NOT_SENT = 0xffffffff
@@ -940,7 +948,61 @@ def decode_soft_faults(data):
     }
 
 
-DECODERS = {MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
+HANG_STATUS = ('none', 'copied', 'unknown-job', 'lock-busy', 'not-a-running-job',
+               'page-tables-not-owned', 'no-gpu-page', 'no-windows-page', 'pages-differ',
+               'copy-failed')
+HANG_SOURCES = {1: 'firmware_event', 2: 'reset'}
+HANG_STREAM = struct.Struct('<5Q4I256s256s')
+HANG_CAPTURE = struct.Struct('<8I')
+
+
+def decode_hang(data, words=False):
+    capture_bytes = HANG_CAPTURE.size + 2 * HANG_STREAM.size
+    if len(data) != 16 + 2 * capture_bytes:
+        raise ValueError('unsupported Wom1GpuHangStream length')
+    version, size, captures, _ = struct.unpack_from('<4I', data, 0)
+    if (version, size) != (1, len(data)):
+        raise ValueError('unsupported Wom1GpuHangStream version')
+
+    def status(value):
+        if value >= len(HANG_STATUS):
+            raise ValueError('invalid hang stream status')
+        return HANG_STATUS[value]
+
+    def part(state, count, content):
+        result = {'status': status(state), 'bytes': count}
+        if words and count:
+            result['words'] = [f'{w:08x}' for w in
+                               struct.unpack_from(f'<{count // 4}I', content, 0)]
+        return result
+
+    def stream(offset):
+        (va, length, ipa, tail_va, fail_va, head_status, head_bytes, tail_status, tail_bytes,
+         head, tail) = HANG_STREAM.unpack_from(data, offset)
+        if va == 0:
+            return None
+        if head_bytes > 256 or tail_bytes > 256:
+            raise ValueError('invalid hang stream size')
+        return {'address': f'{va:#x}', 'length': length or None,
+                'memory': f'{ipa:#x}' if ipa else None,
+                'first_unproven_address': f'{fail_va:#x}' if fail_va else None,
+                'head': part(head_status, head_bytes, head),
+                'tail': dict(address=f'{tail_va:#x}', **part(tail_status, tail_bytes, tail))
+                        if tail_va else None}
+
+    def capture(offset):
+        sequence, source, kind, fence, pid, slot, state, _ = HANG_CAPTURE.unpack_from(data, offset)
+        return {'sequence': sequence, 'source': HANG_SOURCES.get(source, source),
+                'event': EVENT_KINDS.get(kind, kind) if source == 1 else None,
+                'fence': f'{fence:#x}', 'process_id': pid or None, 'vm_slot': slot,
+                'status': status(state), 'cdm': stream(offset + HANG_CAPTURE.size),
+                'vdm': stream(offset + HANG_CAPTURE.size + HANG_STREAM.size)}
+
+    return {'version': version, 'captures': captures,
+            'first': capture(16), 'last': capture(16 + capture_bytes)}
+
+
+DECODERS = {HANG_NAME: decode_hang, MAPPING_NAME: decode_fault_mapping, MAPPING_LAST_NAME: decode_fault_mapping,
             OMITTED_NAME: decode_omitted_leaves, FAULT_NAME: decode_fault, RESET_NAME: decode_reset,
             RECOVERY_NAME: decode_recovery, POOL_NAME: decode_pool,
             POST_RESUME_NAME: decode_post_resume, SOFT_FAULTS_NAME: decode_soft_faults}
@@ -975,11 +1037,14 @@ def main():
     parser.add_argument('inputs', nargs='*', type=Path)
     parser.add_argument('--dbginfo', help='CollectDbgInfo snapshot bytes as hex')
     parser.add_argument('--enumtag', type=Path, help='cdb .enumtag output of a 0x116 dump')
+    parser.add_argument('--stream-words', action='store_true',
+                        help='also print the command words of Wom1GpuHangStream (keep them local)')
     args = parser.parse_args()
     result = {}
     for path in args.inputs:
         for name, data in read_receipts(path).items():
-            result[name] = DECODERS[name](data)
+            result[name] = (decode_hang(data, args.stream_words) if name == HANG_NAME
+                            else DECODERS[name](data))
     if args.dbginfo:
         result['CollectDbgInfo'] = decode_dbginfo(bytes.fromhex(re.sub(r'\s', '', args.dbginfo)))
     if args.enumtag:

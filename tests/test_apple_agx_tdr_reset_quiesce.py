@@ -255,6 +255,12 @@ typedef struct _ADMISSION_PLATFORM_RUNTIME {
   ADMISSION_GPU_POST_RESUME_RECEIPT PostResume;
   ULONG Depth2KickedFence; /* rc102: the successor kicked behind the job */
 } ADMISSION_PLATFORM_RUNTIME;
+/* Wom1GpuHangStream: test_gpu_hang_stream.py runs it. */
+#define ADMISSION_GPU_HANG_SOURCE_RESET 2u
+static void AdmissionHangStreamCapture(ADMISSION_PLATFORM_RUNTIME *r, ULONG fence, ULONG source,
+                                       ULONG kind) {
+  (void)r; (void)fence; (void)source; (void)kind;
+}
 struct _ADMISSION_CONTEXT {
   int SchedulerLock, PagingLock, BackendImage;
   volatile LONG SchedulerInitialized, SchedulerFaulted, RenderDpcFence;

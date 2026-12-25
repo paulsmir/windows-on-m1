@@ -97,3 +97,93 @@ unsigned int AdmissionTdrHaltRecoverHungQueue(
       return index;
   return ADMISSION_TDR_RECOVER_NO_QUEUE;
 }
+
+unsigned int AdmissionTdrHaltRecoverJobEnded(
+    const ADMISSION_GPU_RECOVERY_SNAPSHOT *Before) {
+  unsigned int index;
+  if (Before == (const ADMISSION_GPU_RECOVERY_SNAPSHOT *)0 ||
+      Before->Captured == 0u || (Before->QueueMask & 7u) == 0u)
+    return 0u;
+  for (index = 0u; index < 3u; ++index)
+    if ((Before->QueueMask & (1u << index)) != 0u &&
+        ((Before->Queues[index].ReadMask & 6u) != 6u ||
+         Before->Queues[index].Done != Before->Queues[index].ExpectedDone ||
+         Before->Queues[index].Done != Before->Queues[index].Write))
+      return 0u;
+  return 1u;
+}
+
+ADMISSION_GPU_HANG_JOB *AdmissionGpuHangJobSlot(ADMISSION_GPU_HANG_JOB *Slots,
+    unsigned int *Next, unsigned int Fence, unsigned int Restart) {
+  static const ADMISSION_GPU_HANG_JOB empty = {0};
+  ADMISSION_GPU_HANG_JOB *slot = (ADMISSION_GPU_HANG_JOB *)0;
+  unsigned int index;
+  for (index = 0u; index < ADMISSION_GPU_HANG_JOB_SLOTS; ++index)
+    if (Slots[index].Fence == Fence)
+      slot = &Slots[index];
+  if (slot == (ADMISSION_GPU_HANG_JOB *)0) {
+    slot = &Slots[*Next % ADMISSION_GPU_HANG_JOB_SLOTS];
+    *Next = (*Next + 1u) % ADMISSION_GPU_HANG_JOB_SLOTS;
+    Restart = 1u;
+  }
+  if (Restart != 0u) {
+    *slot = empty;
+    slot->Fence = Fence;
+  }
+  return slot;
+}
+
+const ADMISSION_GPU_HANG_JOB *AdmissionGpuHangJobFind(
+    const ADMISSION_GPU_HANG_JOB *Slots, unsigned int Fence) {
+  unsigned int index;
+  for (index = 0u; Fence != 0u && index < ADMISSION_GPU_HANG_JOB_SLOTS; ++index)
+    if (Slots[index].Fence == Fence)
+      return &Slots[index];
+  return (const ADMISSION_GPU_HANG_JOB *)0;
+}
+
+static void HangStreamPrepare(ADMISSION_GPU_HANG_STREAM *Stream,
+    unsigned long long Va, unsigned long long Length) {
+  if (Va == 0ULL)
+    return;
+  Stream->Va = Va;
+  Stream->Length = Length;
+  Stream->HeadBytes = Length != 0ULL && Length < ADMISSION_GPU_HANG_STREAM_BYTES
+      ? (unsigned int)Length : ADMISSION_GPU_HANG_STREAM_BYTES;
+  if (Length != 0ULL) {
+    Stream->TailBytes = Stream->HeadBytes;
+    Stream->TailVa = Va + Length - Stream->TailBytes;
+  }
+}
+
+void AdmissionGpuHangCapturePrepare(ADMISSION_GPU_HANG_CAPTURE *Capture,
+    const ADMISSION_GPU_HANG_JOB *Job, unsigned int Source,
+    unsigned int EventKind, unsigned int Fence) {
+  static const ADMISSION_GPU_HANG_CAPTURE empty = {0};
+  *Capture = empty;
+  Capture->Source = Source;
+  Capture->EventKind = EventKind;
+  Capture->Fence = Fence;
+  Capture->Status = AdmissionGpuHangUnknownJob;
+  if (Job == (const ADMISSION_GPU_HANG_JOB *)0 || Job->Fence != Fence)
+    return;
+  Capture->Status = AdmissionGpuHangNone;
+  HangStreamPrepare(&Capture->Cdm, Job->CdmVa, Job->CdmBytes);
+  HangStreamPrepare(&Capture->Vdm, Job->VdmVa, 0ULL);
+}
+
+unsigned int AdmissionGpuHangNeeded(const ADMISSION_GPU_HANG_RECEIPT *Receipt,
+    unsigned int Fence) {
+  return Fence != 0u && (Receipt->Captures == 0u ||
+      Receipt->Last.Fence != Fence ||
+      Receipt->Last.Status == AdmissionGpuHangBusy) ? 1u : 0u;
+}
+
+void AdmissionGpuHangRecord(ADMISSION_GPU_HANG_RECEIPT *Receipt) {
+  Receipt->Version = ADMISSION_GPU_HANG_STREAM_VERSION;
+  Receipt->Bytes = sizeof(*Receipt);
+  Receipt->Last.Sequence = ++Receipt->Captures;
+  if (Receipt->Captures == 1u || (Receipt->First.Fence == Receipt->Last.Fence &&
+      Receipt->First.Status == AdmissionGpuHangBusy))
+    Receipt->First = Receipt->Last;
+}
