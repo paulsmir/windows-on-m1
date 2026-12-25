@@ -33,6 +33,8 @@ address space and the driver uses fixed addresses. Sparse binding is off.
 - `tests/wddm_test.c`: the WDDM backend and the sync objects against a model of the
   D3DKMT calls, with every single call failing once. Runs on any Windows.
 - `tests/kernel_smoke.c`: 1000 real memory and mapping cycles without Vulkan.
+- `tests/blit_layers_test.py`: the split of a blit into layers, against the layered
+  formula of Mesa; host only.
 - `tests/run-steps.ps1`: the series for the guest; stops at the first failure.
 
 Licence: Mesa is MIT (recorded in `../mesa-source.lock.json`);
