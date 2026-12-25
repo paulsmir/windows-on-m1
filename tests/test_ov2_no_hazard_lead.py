@@ -937,7 +937,7 @@ int main(void) {
                         hook.index('independent = AgxD3d12JobCrossApply('))
         # everything else keyed on the OV2 feature stays on it (N4c-v3 adds the table
         # placement, the resolve staging and the mask receipt under the cross lead)
-        self.assertEqual(owner.count('AgxWin32Ov2CrossFeature'), 11)
+        self.assertEqual(owner.count('AgxWin32Ov2CrossFeature'), 12)
         self.assertIn('if (kind == 1u && AgxWin32Ov2Feature && owner_job_barriers.PreviousKind == 2u) {', hook)
         self.assertIn('if (!owner || !AgxWin32Ov2Feature || !owner_ov4()) return;', owner)
         self.assertIn('owner->ResolveDefer = begin && known && AgxWin32Ov2Feature && ', owner)
