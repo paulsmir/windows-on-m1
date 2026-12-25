@@ -286,10 +286,6 @@ static inline unsigned int AppleAgxG4MinTvbBlocks(unsigned int width,
              ? APPLE_AGX_G4_TVB_WINDOW_BLOCKS : blocks;
 }
 
-/* The TVB and per-scene capacities follow Asahi buffer.rs/render.rs.  The
- * TPC reserves the t600x maximum of eight GPU clusters, so the UMD can
- * allocate before the KMD supplies a measured cluster count.  All returned
- * allocation extents are 64 KiB multiples for the G1b16 Windows profile. */
 /* D3D-G6: the tile buffer holds every sample of a utile. Mesa
  * agx_tilebuffer.c aligns a sample to 8 bytes and picks the largest utile
  * whose samples fit MAX_BYTES_PER_TILE (32767 bytes). EXP1287: a
@@ -307,7 +303,7 @@ static inline int AppleAgxG4TileBufferValid(unsigned int sample_bytes,
           APPLE_AGX_G4_TILE_BUFFER_BYTES;
 }
 
-/* C2: Asahi queue/render.rs get_tiling_params tpc_size for one cluster:
+/* C2: Asahi queue/render.rs get_tiling_params tpc_size for one cluster (times num_clusters for more):
  * 4 * tpc_mtile_stride * mtiles * layers, tpc_mtile_stride = 8 * utiles_per_tile * tiles_per_mtile / 4. 0 = invalid. */
 static inline unsigned long long AppleAgxG4TpcBytes(const APPLE_AGX_G4_NATIVE_RENDER *render) {
   unsigned long long tiles_x, tiles_y, tpm_x, tpm_y, utiles;
@@ -332,13 +328,22 @@ static inline unsigned long long AppleAgxG4Unk290(unsigned gpu_generation, int *
   return gpu_generation == 14u ? 0x4040404ULL : 0ULL;
 }
 
-static inline int AppleAgxG4ProcessRequiredBytes(
-    const APPLE_AGX_G4_NATIVE_RENDER *render,
+/* The sizes the KMD allocates for a render on a GPU of `clusters` clusters
+ * (0: not read yet), as 64 KiB multiples. After Asahi:
+ * - user buffer: buffer.rs new_scene, 0x80 bytes with one cluster, else 0x10080;
+ * - TPC: queue/render.rs get_tiling_params tpc_size, times num_clusters.
+ * Unknown clusters take the larger user buffer and the TPC of eight, the most
+ * of the t600x. So do 32x32 utiles, whose storage keeps its measured size and
+ * place; only smaller utiles (multisampling) are sized for the GPU. */
+#define APPLE_AGX_G4_CLUSTERS_UNKNOWN 0u
+#define APPLE_AGX_G4_CLUSTERS_RESERVED 8u
+static inline int AppleAgxG4SceneRequiredBytes(
+    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned int clusters,
     unsigned int bytes[APPLE_AGX_G4_PROCESS_RANGE_COUNT]) {
   unsigned long long tiles_x, tiles_y, mtiles_x, mtiles_y, per_mtile;
   unsigned long long utiles, blocks, tilemap_words, tilemap, tpc;
   unsigned long long raw[APPLE_AGX_G4_PROCESS_RANGE_COUNT];
-  unsigned int i;
+  unsigned int i, sized;
   if (!render || !bytes || !render->WidthPx || !render->HeightPx ||
       !render->Layers || render->WidthPx > 16384u ||
       render->HeightPx > 16384u || render->Layers > 2048u ||
@@ -361,11 +366,13 @@ static inline int AppleAgxG4ProcessRequiredBytes(
   blocks = APPLE_AGX_G4_TVB_WINDOW_BLOCKS;
   tilemap_words = (5ULL * per_mtile * utiles + 3ULL) / 4ULL;
   tilemap = 4ULL * tilemap_words * 16ULL * render->Layers;
-  tpc = 8ULL * utiles * per_mtile * 16ULL * render->Layers * 8ULL;
+  sized = clusters != APPLE_AGX_G4_CLUSTERS_UNKNOWN && utiles > 1ULL;
+  tpc = AppleAgxG4TpcBytes(render) *
+      (sized || clusters > APPLE_AGX_G4_CLUSTERS_RESERVED ? clusters : APPLE_AGX_G4_CLUSTERS_RESERVED);
   raw[0] = blocks * 4ULL * 4ULL; /* page numbers, four per block */
   raw[1] = blocks * 2ULL * 4ULL; /* two words per block */
   raw[2] = blocks * 0x20000ULL;
-  raw[3] = 0x10080ULL;           /* upper bound for clustered user buffer */
+  raw[3] = sized && clusters == 1u ? 0x80ULL : 0x10080ULL;
   raw[4] = tilemap;
   raw[5] = 0x200ULL + (render->Layers > 1u ? 0x100ULL : 0ULL);
   raw[6] = tpc;
@@ -375,6 +382,33 @@ static inline int AppleAgxG4ProcessRequiredBytes(
     if (!raw[i] || raw[i] > 0xffff0000ULL) return 0;
     bytes[i] = (unsigned int)((raw[i] + 0xffffULL) & ~0xffffULL);
   }
+  return 1;
+}
+
+/* The least a process may name for a render, on any GPU: what the UMD and the
+ * parser, which do not know the clusters, can require. The ranges themselves
+ * are the KMD's, and AppleAgxG4SceneHoldsRender checks them for the GPU. */
+static inline int AppleAgxG4ProcessRequiredBytes(
+    const APPLE_AGX_G4_NATIVE_RENDER *render,
+    unsigned int bytes[APPLE_AGX_G4_PROCESS_RANGE_COUNT]) {
+  return AppleAgxG4SceneRequiredBytes(render, 1u, bytes);
+}
+
+/* The GPU writes the TPC buffer up to the size the firmware is given: a job
+ * whose range is smaller overwrites its neighbour, so it must not be queued. */
+static inline int AppleAgxG4TpcHolds(const APPLE_AGX_G4_NATIVE_RENDER *render,
+    unsigned int clusters, const APPLE_AGX_G4_PROCESS_RANGE *tpc) {
+  const unsigned long long needed = AppleAgxG4TpcBytes(render);
+  return needed && tpc && tpc->Bytes >= needed * (clusters ? clusters : 1u);
+}
+static inline int AppleAgxG4SceneHoldsRender(
+    const APPLE_AGX_G4_NATIVE_RENDER *render, unsigned int clusters,
+    const APPLE_AGX_G4_PROCESS_RANGE ranges[APPLE_AGX_G4_PROCESS_RANGE_COUNT]) {
+  unsigned int required[APPLE_AGX_G4_PROCESS_RANGE_COUNT], i;
+  if (!ranges || !AppleAgxG4SceneRequiredBytes(render, clusters ? clusters : 1u, required) ||
+      !AppleAgxG4TpcHolds(render, clusters, &ranges[6])) return 0;
+  for (i = 0u; i < APPLE_AGX_G4_PROCESS_RANGE_COUNT; ++i)
+    if (ranges[i].Bytes < required[i]) return 0;
   return 1;
 }
 

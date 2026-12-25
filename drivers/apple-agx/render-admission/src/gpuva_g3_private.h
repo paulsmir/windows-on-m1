@@ -2,6 +2,7 @@
 #define ADMISSION_GPUVA_G3_PRIVATE_H
 
 #include "render_admission.h"
+#include "apple_agx_core_topology.h"
 #include "apple_agx_g3_private_storage.h"
 #include "apple_agx_g3_tvb.h"
 #include "apple_agx_render_manager.h"

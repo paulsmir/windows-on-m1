@@ -127,7 +127,7 @@ static void r137_private_combined(void) {
     a.PhysicalDeviceObject=(PDEVICE_OBJECT)1;
     ULONG writes=private_registry_writes;
     AppleAgxG3PrivatePoolStats(&state.PrivatePool,p->Graph.ProcessId,&before);
-    limit=AppleAgxG3PrivateSceneLimitUnits(r,&sceneUnits);
+    limit=AppleAgxG3PrivateSceneLimitUnits(r,0u,&sceneUnits);
     assert(sceneUnits==27u && limit==66u+16u*27u);
     assert(AppleAgxG3PrivateOwnerLimit(&state.PrivatePool,p->Graph.ProcessId)==limit);
     byLimit=(limit-before.OwnerUnits)/sceneUnits;

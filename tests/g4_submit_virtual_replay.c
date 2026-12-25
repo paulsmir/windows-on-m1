@@ -102,6 +102,7 @@ typedef struct _ADMISSION_G3_ALLOC_TRACK {
 typedef struct _ADMISSION_G3_STATE {
   struct REPLAY_ADAPTER *Adapter;
   struct _ADMISSION_G3_PROCESS *Process;
+  APPLE_AGX_G3_PRIVATE_POOL PrivatePool;
   ADMISSION_G3_ALLOC_TRACK AllocTrack[ADMISSION_G3_ALLOC_TRACK_COUNT];
   int Lock;
   struct _ADMISSION_G3_PROCESS *ActiveProcess;

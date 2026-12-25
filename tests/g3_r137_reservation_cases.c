@@ -132,7 +132,7 @@ static void r137_reservation_cases(void) {
           .UtileHeightPx=16,.Layers=1,.Samples=1,.SampleSizeBytes=8};
       APPLE_AGX_G3_PRIVATE_REQUEST more[16];
       APPLE_AGX_G3_PRIVATE_POOL_STATS stats;
-      unsigned units=0,limit=AppleAgxG3PrivateSceneLimitUnits(&shape,&units),fit,byPool;
+      unsigned units=0,limit=AppleAgxG3PrivateSceneLimitUnits(&shape,0u,&units),fit,byPool;
       assert(units && limit>APPLE_AGX_G3_PROCESS_UNITS &&
              AppleAgxG3PrivateOwnerLimit(&state.PrivatePool,p->Graph.ProcessId)==limit);
       AppleAgxG3PrivatePoolStats(&state.PrivatePool,p->Graph.ProcessId,&stats);

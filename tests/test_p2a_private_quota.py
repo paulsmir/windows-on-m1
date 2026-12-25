@@ -52,12 +52,13 @@ static int one(unsigned long long owner) {
   APPLE_AGX_G3_PRIVATE_EXTENT e;
   return AppleAgxG3PrivateAllocate(&pool, owner, APPLE_AGX_G3_PRIVATE_UNIT, &e);
 }
-static unsigned limit_for(unsigned w, unsigned h, unsigned uh, unsigned *scene) {
+static unsigned limit_on(unsigned clusters, unsigned w, unsigned h, unsigned uh, unsigned *scene) {
   APPLE_AGX_G4_NATIVE_RENDER r; memset(&r, 0, sizeof(r));
   r.WidthPx = (unsigned short)w; r.HeightPx = (unsigned short)h; r.Layers = 1;
   r.UtileWidthPx = 32; r.UtileHeightPx = (unsigned char)uh; r.Samples = 1;
-  return AppleAgxG3PrivateSceneLimitUnits(&r, scene);
+  return AppleAgxG3PrivateSceneLimitUnits(&r, clusters, scene);
 }
+static unsigned limit_for(unsigned w, unsigned h, unsigned uh, unsigned *scene) { return limit_on(0, w, h, uh, scene); }
 
 static void *grow(void *arg) {
   unsigned long long owner = (unsigned long long)(size_t)arg;
@@ -78,6 +79,8 @@ int main(void) {
   const unsigned l1 = limit_for(2560, 1600, 32, &s1), l4 = limit_for(2560, 1600, 16, &s4);
   assert(s1 == 11 && l1 == 66 + 16 * 11);       /* DWM/GM 1x full screen: 242 */
   assert(s4 == 16 && l4 == 66 + 16 * 16);       /* EXP3194 Portal 4x: 322 */
+  assert(limit_on(1, 2560, 1600, 32, &s1) == l1 && s1 == 11);
+  assert(limit_on(1, 2560, 1600, 16, &s4) == 66 + 16 * 7 && s4 == 7);  /* sized for M1's one cluster */
 
   /* EXP3194: Portal (owner 7) at 246, others 608 -> global 854. */
   take(7, 246); take(100, 128); take(101, 128); take(102, 128); take(103, 128); take(104, 96);

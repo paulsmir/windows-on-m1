@@ -94,6 +94,12 @@ class PrivateSceneFit(unittest.TestCase):
     def test_mip_chains_keep_the_full_size_scene(self):
         self.run_case('chains')
 
+    def test_window_of_multisampled_scenes(self):
+        self.run_case('burst')
+
+    def test_window_with_unknown_clusters(self):
+        self.run_case('unknown')
+
     def test_switch_is_read_live(self):
         g3 = (SRC / 'gpuva_g3_windows.c').read_text()
         for name in ('AdmissionDdiCreateProcess', 'AdmissionGpuvaG3PagingIndexExport'):
