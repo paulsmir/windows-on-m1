@@ -593,8 +593,8 @@ A driver fault after the test is possible (the periodic read-back sees the latch
 
 ## S-LADDER: the attended part after S-SILENT, on one page (package 0.1.12.26; Pavel at the machine)
 
-Condensed 2026-12-25 from S-SENSE v2, S-FS and `SOUND_HOUR_BENCH.md` 5.3. **Where they differ, this page counts.** No new
-limit: it collects the old ones and names who mutes. Nothing here has run with 0.1.12.26.
+Condensed 2026-12-25 from S-SENSE v2, S-FS and `SOUND_HOUR_BENCH.md` 5.3. **Where they differ, this page counts.** New limits: only
+step 1s and the V floor rule (architect, 2026-12-25). Nothing here has run with 0.1.12.26.
 
 ### What protects the speakers, and what does not
 
@@ -613,7 +613,8 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
 ### Entry gates (one missing: no attended part)
 
 1. Checkpoint 1 on b016a77a and checkpoints 2 and 3 on 86cda775 passed (`SPEAKER_GUARD_DEEP_IDLE.md` section 6), with the
-   graphics package that is installed now. 2 and 3: sheet S-GTEST with 0.1.12.24, not run yet.
+   graphics package that is installed now. 2 and 3 (S-GTEST, 0.1.12.24): **passed in EXP3308.** 2: m1n1 took the grant away by
+   itself 250.1 ms after it (transitions 8 and 9, EXPIRED). 3: only the clock error 0x04 during 22.6 ms without a clock, none after it.
    **Review of 0.1.12.26 (2026-12-25): yes with conditions, no code defect; the conditions are on this page. The ladder stays
    closed until all gates have passed and the architect opens it.**
    **0.1.12.23 and 0.1.12.25 are withdrawn (architect, 2026-12-25); never install them for sound.**
@@ -623,7 +624,9 @@ limit: it collects the old ones and names who mutes. Nothing here has run with 0
    supply fault, or a wrong level, mutes the amplifiers, and they stay muted until the audio device restarts. A fault
    already present before the start prevents the start.
 2. S-SILENT: **WORDS CORRECT on both sides**, and the muted control fell by 4.5 +-1.5 dB. WORD ERROR, HALF LEVEL or
-   INCONCLUSIVE: nobody listens; report. **Not met: EXP3308 was INCONCLUSIVE. The architect decides what replaces it.**
+   INCONCLUSIVE: nobody listens; report. **Not met: EXP3308 was INCONCLUSIVE. Step 1s replaces this gate
+   (architect, 2026-12-25), but only with WORDS CORRECT on both sides. Step 1s needs Pavel's own yes first:** Pavel's earlier yes
+   covers -95.5 dB only.
 3. Pavel at the Mac, headset out, stop word "Стоп" / "Stop" agreed, each step announced with a clock time.
 4. Steam, games, browser and players closed: only `spk.exe` may play. The endpoint also carries game and system sounds.
 5. **0.1.12.26** installed, pinned by the hash of the installed file, not by its version: `AppleAudio.sys` sha256
@@ -643,23 +646,56 @@ only at a device start, not at a new tone. Without the restart they are averages
 step 3 would read 4.7 dB and step 4 7.7 dB too low, so a level that is too loud could look right. The decoder must show `starts=1`.
 After each restart the endpoint is back at -30 dB: lower it at once and wait for a **CURRENT** `SpkVolRcpt` (the driver writes it
 only at a volume or mute call, so it can be missing at first). Only then play.
+This also holds for the muted control of step 1s. **Save the raw receipts after every stream, before the next restart or stream:**
+the raw data of the tone run of EXP3308 was lost because the control overwrote it.
 One stream per step. Mute after each step; the next one starts only after the reading. **Never skip a step.**
 **"No sound" is a reading, not a reason to go louder:** read the receipt; never repeat at, or go to, a louder step to hear something.
 
 | # | Level | Play | `appliedCdB` | PLAY_CFG2 | Voltage, current per speaker | Decoder | Next step only if |
 |---|---|---|---|---|---|---|---|
 | 1 | -95.5 dB | tone 10 s | -9550 | 0xbf | 0.1 mV (below the noise) | `1a` | PASS; Pavel hears nothing |
+| **1s** | **-80 dB** | tone **60 s** | -8000 | 0xa0 | 0.63 mV, 0.13 mA | `1s`, level -80 | WORDS CORRECT on **both** sides and the muted control passes (below) |
 | 2 | -60 dB | tone 10 s | -6000 | 0x78 | 6.3 mV, 1.3 mA | `1a1` | "not distorted"; Pavel: no buzz |
 | 3 | -40 dB | tone 10 s | -4000 | 0x50 | 63 mV, 13 mA | `1b`, level -40 | CLEAN on both sides, all `1b` lines pass; Pavel: even tone |
 | 4 | **-30 dB, the end** | tone **5 s** | -3000 | 0x3c | 200 mV, 41 mA | `1b`, level -30 | CLEAN on both sides; Pavel accepts the sound |
 | 5 | -30 dB | `spk.exe music 10` | -3000 | 0x3c | - | receipts, full stop table | no stop value |
 | 6 | -30 dB | `spk.exe music 20` | -3000 | 0x3c | - | receipts, full stop table | end |
 
+- **Order: 1, 1s, muted control of 1s, 2, and so on.** Step 1s is the first measurement of a known tone on this machine.
+- If the floor in step 1 is between 10 and 20, the decoder prints no 1b level and `S-SENSE 1a VERDICT: FAIL`. If "V noise floor" is
+  its **only** FAIL line and the floor row below is met, step 1 counts as passed; step 3 then uses -40 dB.
 - **Music only if the volume really works:** the measured voltage must rise from step 3 (-40 dB) to step 4 (-30 dB) by **10 dB
   +-1 dB, on each side**. Otherwise no step 5. If step 3 ran at another level, there is no music.
 - `1b` "BETWEEN" (1 to 5 %): repeat the same step once. A second BETWEEN ends the ladder as inconclusive.
 - If step 1 prints a 1b level below -40 dB, step 3 uses that level; the ladder then ends after step 3.
 - Left and right alone are not in this ladder: `spk.exe` has no recorded option for it (S2 stays open).
+
+### Step 1s: does the amplifier play the right words? (-80 dB, 60 s)
+
+**Before:** Pavel's yes, Pavel at the machine, step 1 passed. Restart, lower the endpoint, wait for a CURRENT `SpkVolRcpt`, set -80 dB,
+read `appliedCdB=-8000`. Any other value: play nothing. **5 s into the tone** read `SpkAmpRcpt`, slot PERIODIC: PLAY_CFG2 0xa0,
+PLAY_CFG0 0x0a, PWR_CTRL 0x00 on both amplifiers. Anything else: mute.
+
+Decoder: `AA_SENSE_STEP=1s`, `AA_SENSE_LEVEL_DB=-80`. Each line counts for **both** sides, "coherent L V" and "coherent R V":
+
+| What | Expected | Pass | Stop and report, no louder step |
+|---|---|---|---|
+| Fundamental | 2.09 LSB peak | **1.48 to 2.95** (+-3 dB) | outside, or no tone |
+| Harmonics 2 to 10 | a few % (noise); about 15 % if the amplifier cuts at 16 bits | **below 30 %** | 30 % or more |
+| Noise per bin | 0.005 to 0.008 LSB | at most **0.26** (1/8 of the level) | above |
+| Verdict per side | WORDS CORRECT | WORDS CORRECT, twice | WORD ERROR, HALF LEVEL, INCONCLUSIVE, or one side only |
+| V floor | about 7 to 9.5 LSB rms | as in the floor row below | as in the floor row below |
+
+The rest of the table below counts too. **Then the muted control:** restart, endpoint muted, `SpkVolRcpt` with `muted=1` and
+`appliedCdB=-10000`, the same 60 s tone, `AA_SENSE_LEVEL_DB=-100`. During the tone PLAY_CFG2 must be 0xc8. Pass: the coherent V
+fundamental is **at most 0.30 LSB peak** on both sides (0.21 calculated for -100 dB, plus 3 dB). `1s ... FAIL` is expected here and does
+not count: read the number. Above 0.30, the tone does not come from the amplifier's output, and step 1s proves nothing: stop.
+
+**Power:** 0.08 microwatt expected. If the volume attenuated only what EXP3308 showed at -95.5 dB (59.5 dB right, 64.1 dB left) and its
+steps are right, it would be 0.32 mW for a sine and 0.65 mW for a square wave, below 1 mW. This assumes that the senses show the
+real output, which step 1s is the first to test. Independent of that, EXP2770 has already played at -30 dB, 100 volume steps louder.
+
+**No tone at -80 dB:** cutting at 16 bits is then ruled out as the cause. The ladder stays closed.
 
 ### Read after every step (decoder with `AA_SENSE_STEP` and `AA_SENSE_LEVEL_DB`)
 
@@ -671,7 +707,7 @@ One stream per step. Mute after each step; the next one starts only after the re
 | Baseline before ACTIVE, both amplifiers | **0x00/0x00** | anything else |
 | Guard: `SdzGuardRcpt` | grants = drops after the stop, hard false, clamped 0, refused 0 | hard, REVOKE, EXPIRED, clamped or refused above 0 |
 | Guard line of m1n1 | attached, mute low after the stop | pin high after the stop; an uncovered gap above 40 ms since clear |
-| V floor (step 1), "noise" of the L V and R V lines, ACTIVE chunks | at most 10 LSB rms | above **10 LSB rms** on either side; the decoder prints it |
+| V floor (steps 1 and 1s), "noise a..b" of the L V and R V lines, ACTIVE chunks | a about 7 to 9, b at most 20 LSB rms | loudest chunk b above **20 LSB rms** or quietest chunk a above **10 LSB rms**, on either side |
 | V fundamental (step 2), "fundamental avg" of the L V and R V lines | about 15 LSB rms (6.3 mV) | above **29 LSB rms** (12.6 mV, +6 dB) on either side. **Read it yourself: the decoder does not judge it** |
 | Voltage (steps 3, 4) | within +-3 dB | outside **+-6 dB**; 3 to 6 dB off: no next step |
 | Current (steps 3, 4) = voltage / impedance line | 2.45 to 7.35 ohm | outside that range |
@@ -680,6 +716,12 @@ One stream per step. Mute after each step; the next one starts only after the re
 | Temperature (`S-SHADOW`, calculated) | coil and magnet end below their start; coil max 120 C | coil max above **121 C**, or any model fault |
 | Sense | no rail hit, ADMAC errors 0 | rail hit in an ACTIVE chunk, any ADMAC error |
 | Pavel | what the step says | "Стоп", louder than announced, harsh, rattling, a smell |
+
+**Why 20 and 10 LSB rms for the V floor** (architect, 2026-12-25): the reason is hazard. 20 LSB rms is about 8.5 mV, about 15 microwatt,
+in one 50 ms chunk; full output is near 14,700 LSB rms. The quietest chunk shows whether the floor itself is high (10, unchanged).
+**A stop by the right loudest chunk can be a false one:** the right amplifier has a short transient when it switches on. It was 64 LSB
+rms (27 mV, about 0.15 mW) in EXP3308, outside the ACTIVE chunks in the tone run, but inside one in checkpoint 3, where the clock
+also stopped once. It is still a stop: read, report, do not repeat on your own.
 
 **Steps 5 and 6 use this whole table too**, power and calculated temperature included. Only three rows need a sine and cannot be
 read with music: voltage, current, distortion. For these, steps 3 and 4 and the 10 dB rule stand in.
@@ -716,7 +758,7 @@ Counters count from the reading **before** the step: checkpoint 2 leaves an EXPI
    2 s too long. Prepared **before** each tone in a second open SSH session: end `spk.exe`, endpoint mute, then
    `SpeakerProtection` = 0 and device restart (the EXP2770 rollback).
 2. **Pavel can always mute on the spot:** speaker icon in the taskbar, mute.
-3. **If SSH is gone while sound plays:** the tone ends by itself (10 s at most, music 20 s). If it does not, Pavel holds the power
+3. **If SSH is gone while sound plays:** the tone ends by itself (10 s at most, music 20 s, step 1s 60 s). If it does not, Pavel holds the power
    button for 10 s. Tell Pavel this before step 1.
 4. **If Windows hangs,** m1n1 mutes within about 300 ms. Checkpoint 2 must have proved that in this session.
 
