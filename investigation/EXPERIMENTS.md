@@ -113211,3 +113211,11 @@ EXP3325 HARDWARE BEFORE 2026-12-25T23:00:48Z: control pair of 30.0.3131.0 (a2b54
 - EXPECTED: FULL mean near 10149 supports the hypothesis, near 10123 (EXP3315) does not. One pair proves neither. For 3132 this pair is the control under the rule of the same evening.
 - The reset receipt of the EXP3322 crash is still in the registry. The scripts count it as 0 only while it is byte for byte the saved one; any other content counts.
 - STOP: reset, bugcheck, dwm restarted, disk gate, a program opened by the owner. RECOVERY: standing pair, 3131. Scripts experiments/EXP3325-n3131/SHA256SUMS.
+
+EXP3325 HARDWARE ACTUAL 2026-12-25 (control of 30.0.3131.0 = a2b540d0d5047f28b94c49cd4aa880c4f83f81e2, boot EXP3323-std, standing pair 750619fa + 170a91b4)
+- Smoke set 18 of 18 the same as on 3130. Settle 321 s, memory at the start 4166 MB, 4765 MB before the second FULL run.
+- Three short runs: 62.650, 62.636, 62.732 fps. FULL runs: 10084 valid; 10094 INVALID by the quiet gate, TiWorker.exe and MoUsoCoreWorker.exe were active at its end (Windows Update).
+- The host Mac was NOT quiet: builds of another project ran during the series, first seen at 23:09:45Z in the first short run. The load log evidence/macload.txt starts about 23:10Z, so the first run is covered only in part. The 1-minute load reached about 28 in the short runs, about 51 in the first and about 37 in the second FULL run.
+- 0 resets counted, 0 bugchecks, dwm the same process. The reset receipt of the EXP3322 crash stayed unchanged.
+- Differences from EXP3315 that were not controlled: the boot follows a bugcheck, it was started from the proxy without a kit, the loader test EXP3324 and an in-place compression of old traces ran on it before.
+Verdict: inconclusive for the hypothesis, because the single variable (a quiet Mac) was not achieved. FULL is lower than in EXP3315 (10113, 10133) with a more loaded Mac, the short runs are equal; one pair proves nothing. The FULL control for 3132 is repeated right before that package; the short control stays, worst 62.636.
