@@ -10,7 +10,6 @@ typedef _Return_type_success_(return >= 0) LONG NTSTATUS;
 #include "../../../mesa/winsys/agx_win32_wait.h"
 #include "umd_residency_trim.h"
 #include "umd_cpu_pool_rehome.h"
-#include "umd_map_publish_wait.h"
 #include "apple_agx_g3_copy_abi.h"
 #include "apple_agx_g3_copy_gate.h"
 #include "apple_agx_g3_copy_query_receipt.h"
@@ -2249,53 +2248,16 @@ static HRESULT evict_now(ADMISSION_UMD_DEVICE *device, D3DKMT_HANDLE handle) {
   return hr;
 }
 
-/* EXP3276 (umd_map_publish_wait.h): the allocation is resident for us, but
- * VidMm has not yet published the entries of some page, and none outside the
- * pool. Touch and ask again, bounded in time. *q is the caller's census and
- * the last one on return. Returns 1 when no page is missing any more or VidMm
- * placed one outside the pool, 0 at the bound or on a failed touch or query.
- * Receipt measure-map-publish: mode, polls, ms, pool pages before and after,
- * non-pool pages after, census reason after, handle, VA. */
-static int wait_map_publication(ADMISSION_UMD_DEVICE *device, D3DKMT_HANDLE handle,
-                                uint64_t va, uint64_t bytes, uint64_t touch_va,
-                                UINT mode, APPLE_AGX_G3_NATIVE_QUERY *q) {
-  char option[2] = {};
-  /* Exact 0 restores the refusal after one touch for comparison. */
-  if (GetEnvironmentVariableA("APPLE_AGX_MAP_PUBLISH_WAIT", option,
-                              sizeof(option)) == 1u && option[0] == '0')
-    return 0;
-  const UINT before = (UINT)q->Reserved2;
-  const ULONGLONG start = GetTickCount64();
-  ULONGLONG elapsed = 0u;
-  UINT polls = 0u;
-  bool asked = true;
-  while (asked && AdmissionUmdPublishPending(q) &&
-         elapsed < ADMISSION_UMD_PUBLISH_WAIT_MS) {
-    Sleep(AdmissionUmdPublishPause(polls++));
-    asked = touch_device(device, touch_va) &&
-        placement_query(device, handle, va, bytes, q);
-    elapsed = GetTickCount64() - start;
-  }
-  const bool published = asked && !AdmissionUmdPublishPending(q);
-  UINT values[10] = {mode, polls, (UINT)elapsed, before, (UINT)q->Reserved2,
-      (UINT)(q->Reserved2 >> 32), q->Reason, handle, (UINT)va, (UINT)(va >> 32)};
-  AdmissionUmdDiagnostic("measure-map-publish", published ? S_OK : E_OUTOFMEMORY,
-                         values, ARRAYSIZE(values));
-  return published ? 1 : 0;
-}
-
 /* rc107 (EXP1974, umd_cpu_pool_rehome.h): the slot is a CPU-visible pool
  * canonical allocation that VidMm republished outside the pool while it is
  * still resident (segment-0 system pages; no native leaf can exist there).
  * Page it back in while the pool has room. Returns 1 when the census then
  * finds every page in the pool, 2 when the page-in ran but VidMm placed it
- * outside the pool again (a later round frees more), 3 when nothing had to
- * move because the missing entries were only late (any slot, not a round of
- * this repair), 0 when the repair does not apply or failed. The caller still
- * runs the complete native proof. A clean MakeResident refusal leaves
- * Resident=FALSE, the ordinary state a later submission or map restores.
- * Accepted work whose completion is unknown sets DrawTerminal, as everywhere
- * else.
+ * outside the pool again (a later round frees more), 0 when the repair does
+ * not apply or failed. The caller still runs the complete native proof. A
+ * clean MakeResident refusal leaves Resident=FALSE, the ordinary state a
+ * later submission or map restores. Accepted work whose completion is
+ * unknown sets DrawTerminal, as everywhere else.
  * Receipt measure-cpu-pool-rehome: mode, pass, census reason, pool pages,
  * non-pool pages before; eager-trim slots and MiB; polls | gone << 8;
  * census reason, pool pages, non-pool pages after. */
@@ -2310,8 +2272,9 @@ static int rehome_cpu_pool(ADMISSION_UMD_DEVICE *device, uint64_t token,
   UINT values[11] = {mode, pass, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
   char option[2] = {};
   /* Exact 0 restores the pre-rc107 refusal for comparison. */
-  const bool enabled = !(GetEnvironmentVariableA("APPLE_AGX_CPU_POOL_REHOME",
-      option, sizeof(option)) == 1u && option[0] == '0');
+  if (GetEnvironmentVariableA("APPLE_AGX_CPU_POOL_REHOME", option,
+                              sizeof(option)) == 1u && option[0] == '0')
+    return 0;
   if (!touch_va || !device->KernelCallbacks->pfnMakeResidentCb) return 0;
   AcquireSRWLockShared(&device->ScreenBufferLock);
   auto *slot = find_slot(device, token);
@@ -2333,19 +2296,10 @@ static int rehome_cpu_pool(ADMISSION_UMD_DEVICE *device, uint64_t token,
     handle = slot->KernelAllocation; va = slot->CanonicalGpuVa;
     bytes = slot->Bytes; last = slot->LastUseFence; holds = slot->SubmissionHolds;
   }
-  const bool usable = slot && !device->DrawTerminal && !device->ScreenClosing;
-  const bool eligible = enabled && usable && AdmissionUmdRehomeEligible(&view, mode);
+  const bool eligible = slot && !device->DrawTerminal && !device->ScreenClosing &&
+      AdmissionUmdRehomeEligible(&view, mode);
   ReleaseSRWLockShared(&device->ScreenBufferLock);
-  /* The caller owns the slot, whatever its kind, so it stays resident here. */
-  if (!usable || !view.Active || !view.Resident ||
-      !placement_query(device, handle, va, bytes, &q)) return 0;
-  /* A slot the repair moves has waited at the end of the round before. */
-  if ((pass == 0u || !eligible) && AdmissionUmdPublishPending(&q)) {
-    if (wait_map_publication(device, handle, va, bytes, touch_va, mode, &q) &&
-        q.Ready == 1u) return 3;
-    if (device->DrawTerminal) return 0;
-  }
-  if (!eligible) return 0;
+  if (!eligible || !placement_query(device, handle, va, bytes, &q)) return 0;
   values[2] = q.Reason; values[3] = (UINT)q.Reserved2;
   values[4] = (UINT)(q.Reserved2 >> 32);
   /* Pool-resident pages with a missing leaf, or a foreign page, are not a
@@ -2414,11 +2368,7 @@ static int rehome_cpu_pool(ADMISSION_UMD_DEVICE *device, uint64_t token,
   }
   /* Deferred PTE publication (EXP1003) needs one scheduled touch. */
   if (!touch_device(device, touch_va)) return 0;
-  bool counted = placement_query(device, handle, va, bytes, &q) != 0;
-  if (counted && AdmissionUmdPublishPending(&q)) {
-    counted = wait_map_publication(device, handle, va, bytes, touch_va, mode, &q) != 0;
-    if (device->DrawTerminal) return 0;
-  }
+  const bool counted = placement_query(device, handle, va, bytes, &q) != 0;
   const bool home = counted && q.Ready == 1u;
   values[8] = q.Reason; values[9] = (UINT)q.Reserved2;
   values[10] = (UINT)(q.Reserved2 >> 32);
@@ -2486,8 +2436,7 @@ int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
   if (!touch_device(device, identity.GpuVa)) return 0;
   APPLE_AGX_G3_NATIVE_QUERY q = identity;
   HRESULT hr = E_FAIL;
-  UINT late = 0u;
-  for (UINT pass = 0u;;) {
+  for (UINT pass = 0u;; ++pass) {
     q = identity;
     D3DDDICB_ESCAPE request = {};
     request.hDevice = device->RuntimeDevice.handle;
@@ -2507,16 +2456,11 @@ int AdmissionUmdGpuvaValidateCpuPoolMap(ADMISSION_UMD_DEVICE *device,
      * under the same lock and Transition, then repeat the full pool proof. */
     if (!SUCCEEDED(hr) || pass >= ADMISSION_UMD_REHOME_ROUNDS ||
         (q.Reason != APPLE_AGX_G3_NATIVE_QUERY_NOT_POOL &&
-         q.Reason != AppleAgxG3WalkNoRoot && q.Reason != AppleAgxG3WalkNoTable &&
          q.Reason != AppleAgxG3WalkLeafAbsent &&
-         q.Reason != AppleAgxG3WalkLeafNotPublished &&
-         q.Reason != AppleAgxG3WalkTailShort))
+         q.Reason != AppleAgxG3WalkLeafNotPublished) ||
+        !rehome_cpu_pool(device, token, identity.GpuVa,
+                         ADMISSION_UMD_REHOME_MAP, pass))
       break;
-    const int repaired = rehome_cpu_pool(device, token, identity.GpuVa,
-                                         ADMISSION_UMD_REHOME_MAP, pass);
-    if (!repaired) break;
-    /* Late entries (3) are no repair round, once. */
-    if (repaired != 3 || late++) ++pass;
   }
   if (device->DrawTerminal) return 0;
   device->GpuvaFailure = FAILED(hr) ? hr :
@@ -2685,7 +2629,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
   auto *entries = (APPLE_AGX_G3_NATIVE_QUERY *)(batch + 1);
   auto *indices = (UINT *)((unsigned char *)batch + bytes);
   int ready = 0;
-  unsigned rehomes = 0u, read_only_marks = 0u, late = 0u;
+  unsigned rehomes = 0u, read_only_marks = 0u;
   for (unsigned attempt = 0u; attempt < 2u + ADMISSION_UMD_REHOME_ROUNDS; ++attempt) {
     *batch = {};
     bool valid = true;
@@ -2796,17 +2740,9 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va) 
       ReleaseSRWLockShared(&device->ScreenBufferLock);
       /* 1: back in the pool; 2: placed outside again, the next round
        * frees more idle residency. Either way prove everything again. */
-      const int repaired = token ? rehome_cpu_pool(device, token, command_va,
-          ADMISSION_UMD_REHOME_SUBMIT, rehomes) : 0;
-      /* Late entries (3) are neither a repair round nor an attempt, at most
-       * once per held slot: several new allocations can be late together. */
-      if (repaired == 3 && late < batch->Count) {
-        ++late;
-        --attempt;
+      if (token && rehome_cpu_pool(device, token, command_va,
+                                   ADMISSION_UMD_REHOME_SUBMIT, rehomes++))
         continue;
-      }
-      ++rehomes;
-      if (repaired) continue;
       if (device->DrawTerminal) break;
     }
     UINT values[9] = {q->Allocation, (UINT)q->GpuVa, (UINT)(q->GpuVa >> 32),

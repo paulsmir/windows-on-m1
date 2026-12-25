@@ -265,7 +265,7 @@ struct CB {''')
         prefix = prefix.replace('UINT Magic; SLOT ScreenBuffers', 'HRESULT LastScreenError; BOOL DirectCpuPool; ADAPTER *Adapter; HANDLE KernelContext; UINT Magic; SLOT ScreenBuffers')
         prefix = prefix.replace('struct CB {', 'struct ADAPTER { UINT Magic; struct { HANDLE handle; } RuntimeAdapter; };\nstruct D3DDDICB_ESCAPE { HANDLE hDevice,hContext; void *pPrivateDriverData; UINT PrivateDriverDataSize; };\nstruct CB {')
         prefix = prefix.replace('HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*);', 'HRESULT(*pfnUnlockCb)(HANDLE,D3DDDICB_UNLOCK*); HRESULT(*pfnEscapeCb)(HANDLE,D3DDDICB_ESCAPE*);')
-        prefix += '#include "apple_agx_g3_copy_abi.h"\n#define ADMISSION_UMD_ADAPTER_MAGIC 0x66u\n#define AppleAgxG3WalkLeafAbsent 1u\n#define AppleAgxG3WalkLeafNotPublished 2u\n#define AppleAgxG3WalkNoRoot 11u\n#define AppleAgxG3WalkNoTable 12u\n#define AppleAgxG3WalkTailShort 13u\n'
+        prefix += '#include "apple_agx_g3_copy_abi.h"\n#define ADMISSION_UMD_ADAPTER_MAGIC 0x66u\n#define AppleAgxG3WalkLeafAbsent 1u\n#define AppleAgxG3WalkLeafNotPublished 2u\n'
         # rc107: the placement repair has its own replay (test_umd_cpu_pool_rehome).
         prefix += ('#include "umd_cpu_pool_rehome.h"\nstatic unsigned rehome_requests;\n'
                    'static int rehome_cpu_pool(ADMISSION_UMD_DEVICE *,uint64_t,uint64_t,UINT,UINT)'
