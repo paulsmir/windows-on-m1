@@ -112507,3 +112507,29 @@ EXP3296 HARDWARE ACTUAL 2026-12-25T09:16:22Z: cross-frame lead on 3123: NO GAIN,
 - Suites 126 / 0 with and without the word. All runs VALID, no reset, no 4101, no bugcheck, GPU faults unchanged, dwm the same process. Display, SSH and storage alive throughout.
 - The value Wom1Ov2CrossLead was deleted and read back absent; the driver drops it at the next start, which is the boot of the first run of 3124.
 Evidence: experiments/EXP3296-lead (l0.out, l1.out, l1b.out, l1c.out, l1d.out, evidence).
+
+EXP3297 HARDWARE BEFORE 2026-12-25T09:22:08Z:
+First run of 30.0.3124.0 (AGX-S124C-3e374be9f-signed, source 3e374be9f59d5613d1f0ca2fe7486b1507396c12, SHA256SUMS sha256 81ad9f2e00aeb7bb2dbdff57daca4da532dc48efda708eb930a502aac4bd2736), own boot (architect order 2026-12-25, sheet handoff/next-3124/SHEET.md). Base of the driver line is STANDING 30.0.3119.0; the package before this one is 30.0.3123.0, accepted in EXP3293.
+Pair: m1n1 750619fa + Mu 170a91b4, unchanged. Installed by KIT-VIS3124-3e374be9f: the sealed 3123 first-run kit with the new candidate. The 32-bit OpenGL library is the one of 3123. Recovery: 3123 (BASE-3123-bench, SHA256SUMS 7a591d42), no variable needed; then 3122 with APPLE_AGX_D3D12_GPU_WAIT=1, STANDING 3119, emergency only 3113.
+ATOMIC CONTRACT: none. Separate changes over 3123, each with its own probe step or receipt:
+1. 64-bit integers in shaders (APPLE_AGX_D3D12_INT64=0 turns the answer off), probe INT64.
+2. Layer and viewport index from vertex and domain shaders (APPLE_AGX_D3D12_VPRT=0), probes VPRTVS and VPRTDS.
+3. Stencil reference from a pixel shader (APPLE_AGX_D3D12_STENCIL_REF=0), probe SREF.
+4. Depth range of viewports 1 to 15, probes VP16E and VP16D.
+5. Region resolve for colour and depth, probes RRGN and RRGNDEP.
+6. Robustness in the kernel driver and the user-mode driver, receipts of the sheet; no probe forces it here.
+Absent and checked before the boot: Wom1Ov2CrossLead, Wom1NativeProofKeep, Wom1TvbMapRuns, Wom1PagingNodeSlab, Wom1BugcheckDisplay, the other lead and pair values, all APPLE_AGX variables of the sheet.
+HYPOTHESIS 1: the group N3124 passes with 8 of 8 on arm64, x64 and x86. SREFCOPY is expected to fail and is not a stop.
+HYPOTHESIS 2: no case of the dxv full set and no case of the D3D12 suites is worse than on 3123.
+HYPOTHESIS 3: GravityMark uses the same shaders as on 3123.
+WHY THIS HYPOTHESIS: the probe steps pass on WARP and on an AMD GPU and fail when a wrong value is planted; the changes add nothing per draw; the new capability answers could still make a program choose other shaders, which is why the hashes are compared before any score.
+WINDOWS CONTRACT: Int64ShaderOps, VPAndRTArrayIndexFromAnyShaderFeedingRasterizer, PSSpecifiedStencilRefSupported and ResolveSubresourceRegion as documented by Microsoft; an answer is given only for an implemented path.
+AGX/ASAHI CONTRACT: the compiler lowers 64-bit integers; layer and viewport index and the stencil value are outputs of the hardware pipeline; viewports are an array with a depth range each.
+TRANSLATION: the D3D12 driver answers the capability and passes the matching outputs and arrays to the Mesa driver.
+WHAT IS STILL UNKNOWN: whether these paths give the right values on this GPU; the arm64 probe has never run on it.
+STEPS: 1 desktop, dwm the same process for 5 minutes. 2 probes on three architectures. 3 dxv smoke and full. 4 D3D12 suites on three architectures. 5 one short GravityMark run with the driver log, shader hashes against 3123. No FULL run, no KEEP decision.
+PASS: the three hypotheses; no reset; dwm the same process; receipts readable.
+STOP: a bugcheck, a GPU reset, a removed device outside a probe that names it, or a dead desktop: save the evidence, back to 3123.
+No GPU reset is provoked, the display stays on.
+Launch: CAND_DIR=AGX-S124C-3e374be9f-signed/package promo-boot.sh 3297 3296 EXP3296-vis bef3297body.txt, started by chain3297.sh.
+- Launcher launch-kbd3297.sh sha256 4039b2c4db415fb5 (launch-kbd.sh 7a1e552094f7eb2c); m1n1 750619fa75d6d0b6c1b9d0a2c987725a187f2f7572bef1986352d286e9186694; Mu 170a91b4d7470450640e25d915785afcb1719b58deb69c07f2c2a8fae6369b6b; run_uefi.py f20d9a2d15fe7c77; no AppleAgx package (APPL0002 inert, basic display driver); integration HEAD b27f009c9.
